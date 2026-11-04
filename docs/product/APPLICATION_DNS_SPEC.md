@@ -8,8 +8,10 @@ Plane 规格：[SAKAMOTO-309](http://192.168.4.22:2080/work/projects/f55a54bf-16
 [S328 组合验收范围](../testing/2026-11-01_S328_DNS_COMBINED.md)。
 关联事实已采集，关联执法及跨 App/profile 范围仍后置；观察背压、换网及 N>1
 视图／语义／容量矩阵保留明确未覆盖，不把接受范围扩大为这些项目通过。
-父项并未随 S328 关闭；[现状入口](../current/README.md)和[分项证据](../testing/README.md)
-说明实际已实现范围。下文的问题陈述和施工顺序保留规格形成时的语境。
+[现状入口](../current/README.md)和[分项证据](../testing/README.md)说明实际已实现范围。
+2026-11-04 用户决定关联执法及跨 App/profile 范围明确后置，转入
+[SAKAMOTO-333](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/6276d207-8eb8-48cc-9399-9440bb811248)；
+S309 以上述已交付范围结项。下文的问题陈述和施工顺序保留规格形成时的语境。
 
 ## Problem Statement
 
