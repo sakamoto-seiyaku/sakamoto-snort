@@ -22,7 +22,8 @@ The user accepted [S328 DNS combined qualification](../testing/2026-11-01_S328_D
 on 2026-11-01: one artifact, Root/VPN × N1/N3, two generations and scoped per-capability
 runs. Observation backpressure, handover and the N>1 view/semantics/capacity matrices remain
 explicitly uncovered. The result does not qualify association enforcement. On 2026-11-04 the user
-closed S309 on this scope and deferred association enforcement and its cross-App/profile scope to S333.
+deferred association enforcement and its cross-App/profile scope to S333; S309 now carries the
+November release-material requirements.
 S290's subsequent refactor and fixes have their own narrower qualification above.
 
 ## Code responsibilities
@@ -75,9 +76,10 @@ TCP batch/readiness experiments remain opt-in; dated throughput results do not p
 
 Use Plane for priorities, dependencies and acceptance decisions; these are topic routes, not a second backlog:
 
-- DNS scope: [S309](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/0b382ead-4049-4448-8d4a-149a05aef43e); deferred association use: [S333](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/6276d207-8eb8-48cc-9399-9440bb811248).
+- DNS scope and November release materials: [S309](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/0b382ead-4049-4448-8d4a-149a05aef43e); deferred association use: [S333](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/6276d207-8eb8-48cc-9399-9440bb811248).
+- November Linux C delivery with installer and system service: [S334](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/baa8b6c1-084d-42f9-9fa5-65af75ce9f46).
 - Planned activity-data query contract: [S329 specification](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/6c736721-8779-4888-8853-d57881ac146d); recognition facts remain associated with [S61](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/c7e0c179-b64c-47d3-99b7-e0dd05bf2842). Specification publication is not implementation evidence.
-- Product/Protocol release contracts: [S59](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/32a7eb03-f251-4070-a43e-1c3ddb5c0699), [S63](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/aec4ffdf-7a27-4fde-9f49-95e5c51afb10).
+- Product release contract: [S59](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/32a7eb03-f251-4070-a43e-1c3ddb5c0699). The protocol-identification gate S63 was cancelled on 2026-11-04; its display and feedback UI moved to [S335](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/5b4bbc28-c3a1-4338-8e66-13283c298748) (in design).
 - Separate performance questions: [Root whole-path S291](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/e03a4efc-32c0-4b7a-b529-12e06ee730bc), [VPN scheduling S292](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/0a35cbe1-ce1e-4531-b413-d6d8edc8a94c), [worker-notification S248](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/e0fa48f8-bde5-40c4-b2a0-31a67fe7428f).
 
 Read the [documentation map](../README.md), [accepted decisions](../decisions/README.md),

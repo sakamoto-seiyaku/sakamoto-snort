@@ -11,7 +11,8 @@ Plane 规格：[SAKAMOTO-309](http://192.168.4.22:2080/work/projects/f55a54bf-16
 [现状入口](../current/README.md)和[分项证据](../testing/README.md)说明实际已实现范围。
 2026-11-04 用户决定关联执法及跨 App/profile 范围明确后置，转入
 [SAKAMOTO-333](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/6276d207-8eb8-48cc-9399-9440bb811248)；
-S309 以上述已交付范围结项。下文的问题陈述和施工顺序保留规格形成时的语境。
+DNS 首版以上述已交付范围结项；S309 随后重开，承接 11 月交付的发布材料要求（见 Plane）。
+下文的问题陈述和施工顺序保留规格形成时的语境。
 
 ## Problem Statement
 
