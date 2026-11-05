@@ -749,25 +749,26 @@ typedef struct {
 #endif
 '''
 
-with tempfile.TemporaryDirectory(prefix="sakamoto-policy-batch-") as temporary:
-    directory = Path(temporary)
-    (directory / "vlib").mkdir()
-    (directory / "vlib/vlib.h").write_text(vlib_stub)
-    test = directory / "test.c"
-    code = prefix + mark_fixture() + private_types + hooks + snapshot_code + publisher + stubs + projection + flow_commit + stage + http_targets + owner
-    code += function(GRAPH, "product_metadata_set_terminal_intent", "static void")
-    test.write_text(code + node + flag_wrappers + completion + suffix)
-    failures = []
-    for experiment in (False, True):
-        binary = directory / ("test-batch" if experiment else "test-baseline")
-        definitions = ["-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1"] if experiment else []
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-pthread", *definitions,
-                        "-I" + str(directory), "-I" + str(ROOT / "src/product/include"),
-                        "-I" + str(ROOT / "src/product/vpp"), str(test),
-                        str(ROOT / "src/product/vpp/product_l4_policy.c"),
-                        str(ROOT / "src/product/vpp/product_packet.c"), "-o", str(binary)], check=True)
-        result = subprocess.run([str(binary)], timeout=10)
-        if result.returncode:
-            failures.append(binary.name)
-    if failures:
-        raise SystemExit("policy batch semantic regression failed: " + ", ".join(failures))
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="sakamoto-policy-batch-") as temporary:
+        directory = Path(temporary)
+        (directory / "vlib").mkdir()
+        (directory / "vlib/vlib.h").write_text(vlib_stub)
+        test = directory / "test.c"
+        code = prefix + mark_fixture() + private_types + hooks + snapshot_code + publisher + stubs + projection + flow_commit + stage + http_targets + owner
+        code += function(GRAPH, "product_metadata_set_terminal_intent", "static void")
+        test.write_text(code + node + flag_wrappers + completion + suffix)
+        failures = []
+        for experiment in (False, True):
+            binary = directory / ("test-batch" if experiment else "test-baseline")
+            definitions = ["-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1"] if experiment else []
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-pthread", *definitions,
+                            "-I" + str(directory), "-I" + str(ROOT / "src/product/include"),
+                            "-I" + str(ROOT / "src/product/vpp"), str(test),
+                            str(ROOT / "src/product/vpp/product_l4_policy.c"),
+                            str(ROOT / "src/product/vpp/product_packet.c"), "-o", str(binary)], check=True)
+            result = subprocess.run([str(binary)], timeout=10)
+            if result.returncode:
+                failures.append(binary.name)
+        if failures:
+            raise SystemExit("policy batch semantic regression failed: " + ", ".join(failures))

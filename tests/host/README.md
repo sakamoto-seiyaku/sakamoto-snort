@@ -42,3 +42,15 @@ read submission threshold64 and callback budget64 independently of that
 experiment; an empty graph accepts explicit limits1..64, and a new generation
 resets the limit to64. Partial EAGAIN/EINTR/EOF/error/capacity exits publish
 ready original buffer indexes, with exactly-once rejection reclamation.
+
+`product_http_policy_integration_test.py` runs source-linked production target
+batching/projection with the real FlowRuntime, HTTP/SOCKS parsers, domain table,
+matcher and policy cache. Only VPP buffers/owner placement are controlled. Run
+CTest `sakamoto-product-http-policy-integration-test` in the existing Host tree;
+it uses that tree's batch compile mode and persistent libraries. Cases cover a
+sixth-head denial, split/retransmitted HTTP heads, unavailable targets after a
+framing stop, retained denial and policy-revision release/rejection, and SOCKS4a/5
+targets. Three temporary negative variants must fail their specific verdict
+assertions (missing batch continuation, stale target, missing denial retention)
+before the unchanged production path passes. These are Host cooperation checks,
+not native graph scheduling, Root/VPN I/O or Android qualification.

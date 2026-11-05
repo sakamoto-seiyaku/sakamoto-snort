@@ -565,6 +565,17 @@ add_executable(sakamoto-product-flow-http-test tests/host/product_flow_http_test
 target_compile_options(sakamoto-product-flow-http-test PRIVATE -Wall -Wextra -Werror -pedantic)
 target_link_libraries(sakamoto-product-flow-http-test PRIVATE sakamoto_product_flow_entry sakamoto_product_l4_policy sakamoto_product_domains)
 add_test(NAME sakamoto-product-flow-http-test COMMAND sakamoto-product-flow-http-test)
+add_test(NAME sakamoto-product-http-policy-integration-test
+  COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_http_policy_integration_test.py"
+    --batch=$<BOOL:${SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT}>
+    $<TARGET_FILE:sakamoto_product_flow_entry>
+    $<TARGET_FILE:sakamoto_product_l4_policy>
+    $<TARGET_FILE:sakamoto_product_domains>
+    $<TARGET_FILE:sakamoto_product_dns>
+    $<TARGET_FILE:sakamoto_dns_wire>
+    $<TARGET_FILE:sakamoto_lpi>
+    $<TARGET_FILE:sakamoto_quic_crypto>)
+
 add_executable(sakamoto-product-flow-dtls-test tests/host/product_flow_dtls_test.c
   src/product/vpp/product_packet.c)
 target_compile_options(sakamoto-product-flow-dtls-test PRIVATE -Wall -Wextra -Werror)
