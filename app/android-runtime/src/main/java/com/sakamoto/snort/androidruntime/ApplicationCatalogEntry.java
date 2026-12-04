@@ -28,6 +28,11 @@ public final class ApplicationCatalogEntry implements Comparable<ApplicationCata
         this.available = available;
     }
 
+    @Override
+    public String toString() {
+        return label + " (" + packageName + ", UID " + subjectId.uid + ")";
+    }
+
     private static String bounded(String value) {
         return BoundedText.value(value, RuntimeSnapshot.MAX_TEXT_LENGTH);
     }

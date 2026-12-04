@@ -15,6 +15,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 GRAPH = (ROOT / "src/product/vpp/product_packet_graph.c").read_text()
+FIXTURES = (ROOT / "src/product/vpp/product_packet_graph_host_fixtures.inc").read_text()
+EVIDENCE = (ROOT / "src/product/vpp/product_packet_graph_host_evidence.c").read_text()
 ADAPTER = (ROOT / "src/product/vpp/product_root_nfqueue_adapter.c").read_text()
 
 
@@ -62,7 +64,8 @@ snapshot_functions = "".join(function(GRAPH, name, "static void") for name in (
 publisher = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_policy_writer_lock", "static void"),
     ("product_packet_graph_policy_writer_unlock", "static void"),
-    ("product_packet_graph_publish_policy_bundle", "product_packet_result_t")))
+    ("product_packet_graph_publish_rule_snapshot", "product_packet_result_t")))
+fixture_cli = function(FIXTURES, "product_packet_graph_policy_fixture_cli", "static clib_error_t *")
 projection = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_l4_direction_from_platform", "static void"),
     ("product_packet_graph_l4_packet_projection", "static void"),
@@ -96,7 +99,7 @@ completion = "".join(function(ADAPTER, name, result) for name, result in (
 # graph storage is irrelevant to these seams and is not synthesized as a model.
 main_type = typedef(GRAPH, "product_packet_graph_main_t")
 plain_main = re.sub(r'/\*.*?\*/', '', main_type, flags=re.S)
-required = sorted(set(re.findall(r'graph->(\w+)', snapshot_functions + publisher + projection + stage + owner + node)))
+required = sorted(set(re.findall(r'graph->(\w+)', snapshot_functions + publisher + projection + stage + owner + node + fixture_cli)))
 members = []
 for member in required:
     match = re.search(r'(?m)^\s*([^\n;]*\b' + re.escape(member) + r'\b[^\n;]*;)', plain_main)
@@ -307,9 +310,9 @@ static product_l4_policy_rule_t source_rule(u8 action) {
 }
 static void publish_revision(u64 revision) {
   product_l4_policy_rule_t rule=source_rule(PRODUCT_L4_POLICY_ACTION_ALLOW);
-  product_packet_graph_policy_bundle_t bundle={.generation=7,.revision=revision,
+  product_packet_graph_rule_snapshot_t snapshot={.generation=7,.revision=revision,
     .snapshot_hash=revision+100,.l4_rule_count=1,.l4_rules=&rule};
-  assert(product_packet_graph_publish_policy_bundle(&bundle)==PRODUCT_PACKET_OK);
+  assert(product_packet_graph_publish_rule_snapshot(&snapshot)==PRODUCT_PACKET_OK);
 }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 static product_packet_batch_stats_t *product_packet_batch_counters(vlib_main_t *vm) {
@@ -469,6 +472,31 @@ static void project_completion(vlib_main_t *vm,product_buffer_metadata_t metadat
 }
 '''
 
+fixture_cli_seams = r'''
+typedef const char *unformat_input_t;
+typedef char clib_error_t;
+typedef struct { int unused; } vlib_cli_command_t;
+#define UNFORMAT_END_OF_INPUT 0
+#define vec_free free
+#define unformat_check_input(input) (*(input) != NULL)
+static int unformat(unformat_input_t *input, const char *format, u8 **word) {
+  assert(strcmp(format, "%s") == 0 && *input);
+  *word=(u8 *)strdup(*input);
+  *input=NULL;
+  return *word != NULL;
+}
+static clib_error_t *clib_error_return(void *unused, const char *message) {
+  (void)unused;
+  fprintf(stderr,"%s\n",message);
+  static clib_error_t error;
+  return &error;
+}
+static void vlib_cli_output(vlib_main_t *vm, const char *format, const u8 *fixture) {
+  (void)vm;(void)format;(void)fixture;
+}
+''' + "\n".join(re.findall(r"^#define PRODUCT_GRAPH_POLICY_FIXTURE_(?:UID|CONTEXT) .*$",
+                         EVIDENCE, re.MULTILINE)) + "\n"
+
 suffix = r'''
 static void reset_graph(void) {
   product_packet_graph_main_t *g=&product_packet_graph_main;
@@ -483,6 +511,25 @@ static void reset_graph(void) {
   flow_interface_mode=flow_observe_calls=decision_submissions=tcp_fixture_mode=0;
   memset(&controlled_entry,0,sizeof(controlled_entry));memset(&submitted_identity,0,sizeof(submitted_identity));
   submitted_winner=submitted_reason=submitted_decision=0;
+}
+static void clear_replaces_l4_matrix(void) {
+  reset_graph();
+  product_packet_graph_main.enabled=1;
+  vlib_main_t vm={0};
+  unformat_input_t input="l4-matrix";
+  product_policy_snapshot_t snapshot;
+  assert(product_packet_graph_policy_fixture_cli(&vm,&input,NULL)==NULL);
+  product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
+  u64 matrix_revision=snapshot.identity.revision;
+  assert(matrix_revision==19205 && snapshot.bank->view.rule_count==5);
+  product_policy_snapshot_release(&product_packet_graph_main,&snapshot);
+
+  input="clear";
+  assert(product_packet_graph_policy_fixture_cli(&vm,&input,NULL)==NULL);
+  product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
+  assert(snapshot.identity.revision>matrix_revision && snapshot.bank->view.rule_count==0);
+  product_policy_snapshot_release(&product_packet_graph_main,&snapshot);
+  puts("PASS Host l4-matrix -> clear: newer snapshot, zero active rules");
 }
 static void *writer(void *unused) { (void)unused; publish_revision(3); atomic_store(&writer_done,1); return NULL; }
 static void *reader(void *argument) { product_policy_snapshot_acquire(&product_packet_graph_main,argument); return NULL; }
@@ -715,6 +762,7 @@ static void dns_dependency_advances_do_not_duplicate_flow_or_verdict(void) {
   }
 }
 int main(void) {
+  clear_replaces_l4_matrix();
   reader_protection();
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   bounded_node();
@@ -757,7 +805,7 @@ if __name__ == "__main__":
         test = directory / "test.c"
         code = prefix + mark_fixture() + private_types + hooks + snapshot_code + publisher + stubs + projection + flow_commit + stage + http_targets + owner
         code += function(GRAPH, "product_metadata_set_terminal_intent", "static void")
-        test.write_text(code + node + flag_wrappers + completion + suffix)
+        test.write_text(code + fixture_cli_seams + fixture_cli + node + flag_wrappers + completion + suffix)
         failures = []
         for experiment in (False, True):
             binary = directory / ("test-batch" if experiment else "test-baseline")

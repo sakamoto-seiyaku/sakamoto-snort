@@ -678,9 +678,9 @@ OVS 提供了依据当前规则重新验证缓存的参考，但不能把它概�
 | L4 conntrack working decisions | 保留真实前置 DROP 不观察、后置 DROP 不回滚；维护约束须具体成立，不新增全轨迹等价或应用级观察门槛，也不能机械沿用“前置 ALLOW 后同组重新裁决” |
 | LpiRecognitionState / 产品计划 | 部分“获胜协议 DROP 终止 flow”的表述，不应沿用为 NFQUEUE 的共享策略能力 |
 | 产品 UI 计划 | 需要承接自动编排方向，但尚不能直接冻结新的分区、默认入口或编辑器 |
-| 当前 AuthoringPolicyCompiler | 现有实现编译 Gate / L4，并拒绝尚不支持的协议规则；不能当成已有完整通用引擎或自动编排能力 |
-| 当前 Rust 配置保存与旧 Draft / Commit / Apply 术语 | 第 29.1 节确认 VPP 集中管理规则实体、API 与唯一配置文件；第 29.3 节确认先完成保存再编译应用、编译失败保留新配置与旧运行快照，区别于当前 Rust staged 文件 → native Apply → 提交文件接线。保存 / 生效分别报告；API 拆分和草稿交互未定，不据此默删旧术语或承诺磁盘与内存跨介质原子性 |
-| 当前 RuntimeService 启动策略恢复失败路径 | 当前恢复失败会调用 failProductCoreGeneration 关闭会话并停止 VPP 实例；第 31.3 节已确认配置编译失败时保持管理 API、不启用产品流量接管，供用户修复。具体生命周期接线需实现，不是现有能力声明 |
+| 历史 Java `AuthoringPolicyCompiler` | 旧实现编译 Gate / L4，并拒绝当时尚不支持的协议规则；所属 Java → Rust → VPP `policy_bundle` 链路已在 SAKAMOTO-343 Phase 1a 移除 |
+| 历史 Rust 配置保存与旧 Draft / Commit / Apply 术语 | 第 29.1 节确认 VPP 集中管理规则实体、API 与唯一配置文件；第 29.3 节确认先完成保存再编译应用、编译失败保留新配置与旧运行快照，区别于旧 Rust staged 文件 → native Apply → 提交文件接线。保存 / 生效分别报告；API 拆分和草稿交互未定，不据此默删旧术语或承诺磁盘与内存跨介质原子性 |
+| 历史 RuntimeService 启动策略恢复失败路径 | 旧链路恢复失败会调用 failProductCoreGeneration 关闭会话并停止 VPP 实例；第 31.3 节讨论的是配置编译失败时保持管理 API、不启用产品流量接管，供用户修复，不是对当时实现的描述 |
 | 当前规则身份与 typed API / ABI | 当前规则引用为 `u64`；第 27.6 节初版默认沿用 64 位宽度，但固定部分 / 修订号的生成、导入校验和身份语义仍需接入，不能因宽度相同就声称已实现 |
 | S209 快照与 owner-private 状态 | 复用已有一包一快照、受保护双缓冲、owner-local 惰性失效边界；新通用编译产物仍待接入和验证，既有 PASS 不自动覆盖它 |
 | 产品识别及域名能力范围 | 本轮把 TLS / QUIC SNI 和域名谓词列入本版；独立 DNS 过滤及 DNS-IP 关联留后续，不以讨论记录默改现行 DNS 边界 |
@@ -703,7 +703,7 @@ OVS 提供了依据当前规则重新验证缓存的参考，但不能把它概�
 - [S209：受保护快照与 owner-private FlowEntry](../testing/SAKAMOTO_209_POLICY_SNAPSHOT.md)：已有发布边界，不是新通用引擎的验收结果。
 - [Android L4 产品计划及 UI 基线](../archived/product/ANDROID_L4_PRODUCT_PLAN.md)。
 - [领域术语与累积背景](../archived/handoffs/CONTEXT_v1_legacy.md)。
-- [现有 AuthoringPolicyCompiler](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/AuthoringPolicyCompiler.java)。
+- `fed0c2c3` 中的 `AuthoringPolicyCompiler.java`（SAKAMOTO-343 已移除）。
 - [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)：产品实现边界，不因本轮讨论改变。
 - [保留的旧规则引擎讨论](SNORT_10_DISCUSSION_NOTES.md)：仅作次要经验对照，不复用旧 C++ 源码、线程 / QSBR 方案或旧运行时布局。
 
@@ -1703,13 +1703,13 @@ VPP 也提供 `bihash_8_8`，键和值各为一个 `u64`，可复用已有的 8 
 
 ## 28. 配置校验与 VPP 编译的职责（用户修正，接入分工继续细化）
 
-在 SNI、规则标识和常态历史解释收口后，用户要求继续讨论。助手转入第 12 节第 6 项的 Interface 接入设计，先核对当前实现，避免把已有执行分工重新列成开放问题。
+在 SNI、规则标识和常态历史解释收口后，用户要求继续讨论。助手转入第 12 节第 6 项的 Interface 接入设计，先核对当时的实现，避免把已有执行分工重新列成开放问题。
 
-当前主线的相关过程为：
+以下是讨论时的 Java → Rust → VPP `policy_bundle` 链路，已在 SAKAMOTO-343 Phase 1a 移除。现行入口见 [VPP RuleConfiguration](../interfaces/T01_RULE_CONFIGURATION.md)。
 
-- Java `AuthoringPolicyCompiler` 将当前支持的 Gate / L4 authoring 配置按 subject 组织，形成 Apply payload 与完整 native bundle；遇到协议规则仍明确拒绝。这是现有转换职责，不是本轮通用表达式、组引用拍平和自动编排已经实现。[编译入口](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/AuthoringPolicyCompiler.java#L16)、[Apply 调用](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductPolicyTransactions.java#L212)
-- Rust Product Core 校验 typed bundle，维护保存与 native Apply 的处理流程；底层通过 native/VAPI 提交给 VPP。Rust Apply (`../../crates/product-core/src/session.rs:551`)、保存处理 (`../../crates/product-core/src/policy.rs:1240`)
-- VPP C 将配置转换为本地规则表示，调用 `product_l4_policy_compile` 构建查询视图，并经现有快照发布过程使 worker 使用新配置。[VPP Apply](../../src/product/vpp/product_core_plugin.c#L724)、[查询视图与发布](../../src/product/vpp/product_packet_graph.c#L3474)
+- Java `AuthoringPolicyCompiler` 将当时支持的 Gate / L4 authoring 配置按 subject 组织，形成 Apply payload 与完整 native bundle；遇到协议规则则拒绝。历史源码见 `e9356b11` 的 Android runtime 源码目录：`AuthoringPolicyCompiler.java:134`（编译入口）及 `ProductPolicyTransactions.java:217`（Apply 调用）。
+- Rust Product Core 校验 typed bundle，维护保存与 native Apply 的处理流程；底层通过 native/VAPI 提交给 VPP。历史源码见 `e9356b11:crates/product-core/src/session.rs:551`（`apply_policy_bundle`）及 `e9356b11:crates/product-core/src/policy.rs:1239`（`stage_policy_bundle`）。
+- VPP C 将配置转换为本地规则表示，调用 `product_l4_policy_compile` 构建查询视图，再发布快照供 worker 使用。历史源码见 `e9356b11:src/product/vpp/product_core_plugin.c:724`（Apply handler）及 `e9356b11:src/product/vpp/product_packet_graph.c:3474`（`product_packet_graph_publish_policy_bundle`）。
 
 助手最初建议将有效规则拍平、Rank 和自动前后置规划集中到 Rust。用户随后指出：Rust 的规划应限定为输入格式、内容等校验，而自动分配前后置应在 VPP 内，属于编译的一环，并要求说明考虑。助手核对依赖后赞同该划分，撤回将自动编排放在 Rust 的建议。
 
@@ -1741,7 +1741,7 @@ VPP 编译发生在配置提交 / 发布前的路径，不进入逐包 worker �
 
 **代价与批评：** VPP 的输入面会从直接适用规则扩大到规则、组和应用绑定等逻辑关系；C 编译器需要处理缺失引用、循环 / 深度限制、同源模式冲突、展开预算和可回溯的错误。Rust 的配置库、导入格式解析及基本校验仍存在，移动展开过程主要减轻职责，并不自动降低同一设备的总 CPU 或内存；配置侧检查不能代替 VPP 对输入与资源的必要验证。
 
-**执行路径事实：** 当前 `product_core_policy_bundle_apply` 是主线程 API handler，在初始化时被 `vl_api_set_msg_thread_safe(..., 1)` 标记，因此不因普通 API 分发机制自动取得全 worker barrier；它构建查询视图并沿既有受保护快照发布。不能据此声称编译零影响：更大的展开仍会占用主线程时间及临时内存，可能延迟该线程其他工作，需要在实际规模下验证；本轮不预先增加专用编译线程或新调度系统。[handler](../../src/product/vpp/product_core_plugin.c#L724)、[thread-safe 注册](../../src/product/vpp/product_core_plugin.c#L1104)、[视图构建与发布](../../src/product/vpp/product_packet_graph.c#L3474)
+**历史执行路径（已移除）：** 当时的 `product_core_policy_bundle_apply` 是主线程 API handler，注册时以 `vl_api_set_msg_thread_safe(..., 1)` 标记，因此普通 API 分发不会自动取得全 worker barrier。该 handler 曾构建查询视图并沿受保护快照发布。这一观察不等于编译零影响：更大的展开仍会占用主线程时间和临时内存。现行入口为 [ADR-0003](../adr/0003-control-unified-rule-priority-and-ownership.md) 的 VPP RuleConfiguration。
 
 综合当前用户目标，助手更倾向将规则组引用展开、同源去重及其后的执行编译放在 VPP 内，作为一次编译调用的内部过程。此前偏向 Rust 的理由是让 VPP 收到更简单的输入；在本轮原本就需要扩展通用规则编译输入的前提下，集中规则执行语义、减轻 Rust 职责的收益更符合当前目标。该判断不表示 C 比 Rust 更快，也不把已有 VPP 支持当作新编译器的验收证据。
 
@@ -1773,7 +1773,7 @@ VPP 编译发生在配置提交 / 发布前的路径，不进入逐包 worker �
 
 提交与生效状态仍须保持既有区别：已提交源配置不等于 worker 已采用的新版本；候选编译失败保留旧运行快照，控制结果如实报告失败和生效身份。该后端事实不冻结 UI 文案或展示。Rust 持久化和 VPP 发布沿现有控制处理继续接入，不新增两侧各自改写规则的后台同步协议，也不在本节选择每字段 CRUD 或新的事务框架。
 
-源码核对支持当前发布机制与恢复职责：现有 VPP 已在发布函数中编译后写入受保护 bank，再切换可见版本；Rust 的 `apply_policy_bundle` 负责 staged 保存与 native Apply，`reconcile_policy` 从持久配置恢复 / 核对运行状态。当前还没有用户所述的完整规则组常驻模型，不能将职责提案描述为已经交付。[当前发布](../../src/product/vpp/product_packet_graph.c#L3474)、Rust 提交与恢复 (`../../crates/product-core/src/session.rs:551`)
+当时的实现已在 VPP 中编译并写入受保护的 bank，再切换可见版本。旧 Rust 路径中，`apply_policy_bundle` 负责暂存文件与 native Apply，`reconcile_policy` 负责恢复和核对；两者均已移除。[ADR-0003](../adr/0003-control-unified-rule-priority-and-ownership.md) 将规则保存和生效状态归于 VPP RuleConfiguration。下文职责划分是讨论时的提案。
 
 本节记录用户方向及助手建议；配置持久化是否继续按该分工、运行模型管理与查询接口仍待进一步确认，UI 相关决定明确后置。未修改正式 ADR / CONTEXT、产品代码或运行实验。
 
@@ -1813,7 +1813,7 @@ VPP 未运行时，规则管理请求应如实返回运行时不可用，不伪�
 
 核对第 12 节后，剩余大部分是已定范围下的接口、布局、容量与实验事项，不逐项请求用户选择。与新职责直接相关、仍影响行为的一项是：是否保留“保存配置但暂不应用”的独立后端状态。
 
-现有 [CONTEXT 的 Draft / Commit / Apply 术语](../archived/handoffs/CONTEXT_v1_legacy.md#L934) 将可编辑草稿、已保存配置与生效快照分开，Commit 本身不改变数据路径。这是现有文档中的设计，不等于当前代码已完整实现三层管理；当前 Rust apply_policy_bundle (`../../crates/product-core/src/session.rs:551`) 实际执行 staged 文件 → native Apply → 成功后提交文件，并处理结果不明等情况。两者不能混称为本轮已确认的接口。
+历史 [CONTEXT 的 Draft / Commit / Apply 术语](../archived/handoffs/CONTEXT_v1_legacy.md#L934) 将可编辑草稿、已保存配置与生效快照分开，Commit 本身不改变数据路径。这是当时的设计；同期 Rust `apply_policy_bundle` 实际执行暂存文件 → native Apply → 成功后提交文件，并处理结果不明等情况。该 Rust 函数已移除，不能将这两者混称为现行接口。
 
 助手建议首版对外收敛为一个提交入口：一次请求可以包含一条或一批关联修改，按修改后的完整配置校验、编译并整体发布；只有该配置已经保存且已生效，才返回成功。例如创建规则并将其加入组可放在同一次请求，不要求把中间配置分别发布。首版暂不增加可长期保留的“只保存、稍后应用”后端配置状态；这不决定 UI 编辑、草稿或按钮如何设计，也不要求每次输入操作都调用提交。
 

@@ -8,12 +8,11 @@ import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
 import android.net.ConnectivityManager;
-import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Bundle;
+import android.os.ResultReceiver;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.UserHandle;
@@ -68,8 +67,6 @@ public class DebugControlActivity extends Activity {
             "runtimeVpnFaultMode";
     private static final String EXTRA_RUNTIME_VPN_FAULT_EVENT =
             "runtimeVpnFaultEvent";
-    private static final String EXTRA_RUNTIME_POLICY_MUTATION_FAULT_MODE =
-            "runtimePolicyMutationFaultMode";
     private static final String EXTRA_DEBUG_REFRESH = "debugRefresh";
     private static final String EXTRA_DEBUG_TRAFFIC = "debugTraffic";
     private static final String EXTRA_DEBUG_TRAFFIC_HOST = "debugTrafficHost";
@@ -95,8 +92,6 @@ public class DebugControlActivity extends Activity {
     private static final String EXTRA_DEBUG_DOWNLOAD_TIMEOUT_MILLIS =
             "debugDownloadTimeoutMillis";
     private static final String EXTRA_DEBUG_DOWNLOAD_MAX_BYTES = "debugDownloadMaxBytes";
-    private static final String EXTRA_DEBUG_APPLY_GATE_AND_PROBE = "debugApplyGateAndProbe";
-    private static final String EXTRA_DEBUG_APPLY_EMPTY_POLICY = "debugApplyEmptyPolicy";
     private static final String EXTRA_DEBUG_EXPORT_RELEASE_DIAGNOSTICS =
             "debugExportReleaseDiagnostics";
     private static final String EXTRA_DEBUG_LISTEN = "debugListen";
@@ -111,44 +106,12 @@ public class DebugControlActivity extends Activity {
     private static final String EXTRA_DEBUG_UDP_LISTEN_NONCE = "debugUdpListenNonce";
     private static final String EXTRA_DEBUG_UDP_LISTEN_TIMEOUT_MILLIS =
             "debugUdpListenTimeoutMillis";
-    private static final String EXTRA_DEBUG_BIND_APPLICATION_SUBJECT =
-            "debugBindApplicationSubject";
-    private static final String EXTRA_DEBUG_UNBIND_APPLICATION_SUBJECT =
-            "debugUnbindApplicationSubject";
     private static final String EXTRA_DEBUG_SET_NETWORK_GATE_SUBJECT =
             "debugSetNetworkGateSubject";
     private static final String EXTRA_DEBUG_SET_NETWORK_GATE_CONTEXT =
             "debugSetNetworkGateContext";
     private static final String EXTRA_DEBUG_SET_NETWORK_GATE_BLOCKED =
             "debugSetNetworkGateBlocked";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_SUBJECT =
-            "debugSetL4RuleSubject";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_FAMILY =
-            "debugSetL4RuleFamily";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_SOURCE_CIDR =
-            "debugSetL4RuleSourceCidr";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_DESTINATION_CIDR =
-            "debugSetL4RuleDestinationCidr";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_SOURCE_PORT_FIRST =
-            "debugSetL4RuleSourcePortFirst";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_SOURCE_PORT_LAST =
-            "debugSetL4RuleSourcePortLast";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_DESTINATION_PORT_FIRST =
-            "debugSetL4RuleDestinationPortFirst";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_DESTINATION_PORT_LAST =
-            "debugSetL4RuleDestinationPortLast";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_IP_PROTOCOL =
-            "debugSetL4RuleIpProtocol";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_DIRECTION =
-            "debugSetL4RuleDirection";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_NETWORK_CONTEXT =
-            "debugSetL4RuleNetworkContext";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_ACTION =
-            "debugSetL4RuleAction";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_PRIORITY =
-            "debugSetL4RulePriority";
-    private static final String EXTRA_DEBUG_SET_L4_RULE_ORDER =
-            "debugSetL4RuleOrder";
     private static final String DEBUG_TRAFFIC_PROBE_RESULT_PATH =
             "debug/traffic-probe.properties";
     private static final String DEBUG_UDP_TRAFFIC_PROBE_RESULT_PATH =
@@ -173,20 +136,14 @@ public class DebugControlActivity extends Activity {
     private static final int DEBUG_DOWNLOAD_MAX_BYTES = 500000;
     private static final int DEBUG_LISTEN_PORT = 18080;
     private static final int DEBUG_LISTEN_TIMEOUT_MILLIS = 5000;
-    private static final String CONTROL_SOCKET_NAME = "sucre-snort-control-vnext";
-    private static final int CONTROL_SOCKET_TIMEOUT_MILLIS = 2000;
-    private static final int CONTROL_MAX_PAYLOAD_BYTES = 65536;
-    private static final long DEBUG_POLICY_REVISION = 68L;
-    private static final long DEBUG_POLICY_RULE_ID = 6801L;
-    private static final int DEBUG_POLICY_REASON_ID = 6801;
-    private static final int DEBUG_POLICY_NETWORK_CONTEXT = 0;
 
     private final RuntimeControlBackend backend = new RuntimeControlBackend();
     private final Handler main = new Handler(Looper.getMainLooper());
     private Spinner profileSpinner;
+    private Button startButton;
+    private TextView profileStatus;
     private TextView statusView;
     private TextView actionView;
-    private TextView productView;
     private TextView ruleConfigView, completeRuleView, historyView, dashboardView;
     private final java.util.concurrent.atomic.AtomicBoolean historyQueryRunning =
             new java.util.concurrent.atomic.AtomicBoolean();
@@ -200,8 +157,6 @@ public class DebugControlActivity extends Activity {
     private long ruleSavedRevision;
     private Spinner appSpinner;
     private ImageView selectedAppIcon;
-    private Button bindSelectedButton;
-    private Button unbindSelectedButton;
     private Button wifiGateButton;
     private Button mobileGateButton;
     private Button vpnGateButton;
@@ -209,12 +164,11 @@ public class DebugControlActivity extends Activity {
     private ApplicationSubjectId selectedApplicationSubjectId;
     private boolean pendingStart;
     private boolean pendingVpnStart;
-    private boolean suppressProfileSelectionPersist;
-    private int productCatalogGeneration;
-    private ProductCatalogFormatter.Projection productProjection =
-            ProductCatalogFormatter.loading(ProductStateSnapshot.empty());
-    /** Keeps an explicit user selection visible until the service publishes it. */
-    private RuntimeProfile requestedProfile;
+    private RuntimeProfile displayedSelection;
+    private boolean profilePreferenceReady;
+    private boolean profileSavePending;
+    // A passive read started before a save must not overwrite the save receipt.
+    private long profileRequestSequence;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -224,7 +178,6 @@ public class DebugControlActivity extends Activity {
             return;
         }
         setContentView(buildUi());
-        refreshProductCatalog();
         refreshStatus();
         applyControlIntent(getIntent());
     }
@@ -350,11 +303,6 @@ public class DebugControlActivity extends Activity {
                     intent.getStringExtra(EXTRA_RUNTIME_VPN_FAULT_EVENT));
             handled = true;
         }
-        if (intent.hasExtra(EXTRA_RUNTIME_POLICY_MUTATION_FAULT_MODE)) {
-            backend.setPolicyMutationFaultMode(this,
-                    intent.getStringExtra(EXTRA_RUNTIME_POLICY_MUTATION_FAULT_MODE));
-            handled = true;
-        }
         if (intent.getBooleanExtra(EXTRA_RUNTIME_PAUSE, false)) {
             backend.pauseProtection(this);
             handled = true;
@@ -376,10 +324,6 @@ public class DebugControlActivity extends Activity {
         }
         if (intent.getBooleanExtra(EXTRA_DEBUG_REFRESH, false)) {
             backend.queryService(this);
-            handled = true;
-        }
-        if (intent.getBooleanExtra(EXTRA_DEBUG_APPLY_EMPTY_POLICY, false)) {
-            backend.applyEmptyPolicy(this);
             handled = true;
         }
         return handled;
@@ -526,14 +470,10 @@ public class DebugControlActivity extends Activity {
                 || intent.getBooleanExtra(EXTRA_DEBUG_TRAFFIC, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_UDP_TRAFFIC, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_DOWNLOAD, false)
-                || intent.getBooleanExtra(EXTRA_DEBUG_APPLY_GATE_AND_PROBE, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_EXPORT_RELEASE_DIAGNOSTICS, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_LISTEN, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_UDP_LISTEN, false)
-                || intent.getStringExtra(EXTRA_DEBUG_BIND_APPLICATION_SUBJECT) != null
-                || intent.getStringExtra(EXTRA_DEBUG_UNBIND_APPLICATION_SUBJECT) != null
-                || intent.getStringExtra(EXTRA_DEBUG_SET_NETWORK_GATE_SUBJECT) != null
-                || intent.getStringExtra(EXTRA_DEBUG_SET_L4_RULE_SUBJECT) != null;
+                || intent.getStringExtra(EXTRA_DEBUG_SET_NETWORK_GATE_SUBJECT) != null;
     }
 
     private void applyControlIntent(Intent intent) {
@@ -562,10 +502,6 @@ public class DebugControlActivity extends Activity {
             backend.sendVpnFaultEvent(this,
                     intent.getStringExtra(EXTRA_RUNTIME_VPN_FAULT_EVENT));
         }
-        if (intent.hasExtra(EXTRA_RUNTIME_POLICY_MUTATION_FAULT_MODE)) {
-            backend.setPolicyMutationFaultMode(this,
-                    intent.getStringExtra(EXTRA_RUNTIME_POLICY_MUTATION_FAULT_MODE));
-        }
         if (intent.getBooleanExtra(EXTRA_RUNTIME_PAUSE, false)) {
             main.post(this::pauseProtection);
         } else if (intent.getBooleanExtra(EXTRA_RUNTIME_RESUME, false)) {
@@ -574,32 +510,20 @@ public class DebugControlActivity extends Activity {
             main.post(this::stopRuntime);
         } else if (intent.getBooleanExtra(EXTRA_RUNTIME_START, false)) {
             String profile = intent.getStringExtra(EXTRA_RUNTIME_PROFILE);
-            RuntimeProfile selected = profileFromSpinner();
-            if (profileSpinner != null && profile != null) {
-                selected = RuntimeProfile.VPN.wireName.equalsIgnoreCase(profile)
-                        ? RuntimeProfile.VPN : RuntimeProfile.ROOT;
-                requestedProfile = selected;
-                setProfileSpinnerSelection(selected);
+            if (profile != null || profileControlsReady()) {
+                RuntimeProfile selected = profile == null ? displayedSelection
+                        : RuntimeProfile.VPN.wireName.equalsIgnoreCase(profile)
+                                ? RuntimeProfile.VPN : RuntimeProfile.ROOT;
+                startProfile(selected, rootNfqueueFaultMode, vpnFaultMode, false,
+                        intent.getStringExtra(RuntimeControlProtocol.EXTRA_WORKER_CPU_IDS),
+                        intent.getStringExtra(RuntimeControlProtocol.EXTRA_TUN_IO_CPU_ID));
             }
-            final String requestedRootNfqueueFaultMode = rootNfqueueFaultMode;
-            final String requestedVpnFaultMode = vpnFaultMode;
-            final RuntimeProfile requestedRuntimeProfile = selected;
-            startProfile(requestedRuntimeProfile, requestedRootNfqueueFaultMode,
-                    requestedVpnFaultMode, false,
-                    intent.getStringExtra(RuntimeControlProtocol.EXTRA_WORKER_CPU_IDS),
-                    intent.getStringExtra(RuntimeControlProtocol.EXTRA_TUN_IO_CPU_ID));
         }
         if (intent.getBooleanExtra(EXTRA_DEBUG_REFRESH, false)) {
             main.post(() -> {
+                backend.queryService(this);
                 refreshStatus();
-                refreshProductCatalog();
-            });
-        }
-        if (intent.getBooleanExtra(EXTRA_DEBUG_APPLY_EMPTY_POLICY, false)) {
-            main.post(() -> {
-                backend.applyEmptyPolicy(this);
-                action("Debug empty policy apply requested.");
-                refreshStatus();
+                refreshApplicationCatalog();
             });
         }
         if (intent.getBooleanExtra(EXTRA_DEBUG_TRAFFIC, false)) {
@@ -706,27 +630,12 @@ public class DebugControlActivity extends Activity {
             main.post(() -> runDebugUdpTrafficListener(
                     listenHost, port, timeoutMillis, listenNonce));
         }
-        String bindSubject = intent.getStringExtra(EXTRA_DEBUG_BIND_APPLICATION_SUBJECT);
-        if (bindSubject != null && !bindSubject.trim().isEmpty()) {
-            main.post(() -> requestDebugProductBinding(bindSubject, true));
-        }
-        String unbindSubject = intent.getStringExtra(EXTRA_DEBUG_UNBIND_APPLICATION_SUBJECT);
-        if (unbindSubject != null && !unbindSubject.trim().isEmpty()) {
-            main.post(() -> requestDebugProductBinding(unbindSubject, false));
-        }
         String gateSubject = intent.getStringExtra(EXTRA_DEBUG_SET_NETWORK_GATE_SUBJECT);
         if (gateSubject != null && !gateSubject.trim().isEmpty()) {
             String context = intent.getStringExtra(EXTRA_DEBUG_SET_NETWORK_GATE_CONTEXT);
             boolean blocked = intent.getBooleanExtra(
                     EXTRA_DEBUG_SET_NETWORK_GATE_BLOCKED, true);
             main.post(() -> requestDebugNetworkGate(gateSubject, context, blocked));
-        }
-        String l4Subject = intent.getStringExtra(EXTRA_DEBUG_SET_L4_RULE_SUBJECT);
-        if (l4Subject != null && !l4Subject.trim().isEmpty()) {
-            main.post(this::rejectDebugL4Rule);
-        }
-        if (intent.getBooleanExtra(EXTRA_DEBUG_APPLY_GATE_AND_PROBE, false)) {
-            main.post(this::runDebugApplyGateAndProbe);
         }
         if (intent.getBooleanExtra(EXTRA_DEBUG_EXPORT_RELEASE_DIAGNOSTICS, false)) {
             main.post(this::exportReleaseDiagnostics);
@@ -753,14 +662,13 @@ public class DebugControlActivity extends Activity {
         profileSpinner.setAdapter(new ArrayAdapter<String>(this,
                 android.R.layout.simple_spinner_dropdown_item,
                 new String[]{RuntimeProfile.ROOT.displayName, RuntimeProfile.VPN.displayName}));
-        setProfileSpinnerSelection(ProductCatalogProjectionStore.read(getFilesDir()).selectedProfile);
         profileSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (suppressProfileSelectionPersist) {
-                    return;
+                RuntimeProfile selected = profileFromSpinner();
+                if (profileControlsReady() && selected != displayedSelection) {
+                    requestProductProfile(selected);
                 }
-                requestSelectedProductProfile(profileFromSpinner(), "Product profile selected");
             }
 
             @Override
@@ -768,13 +676,17 @@ public class DebugControlActivity extends Activity {
             }
         });
         root.addView(profileSpinner, fillWrap());
+        profileStatus = new TextView(this);
+        showProfileStatus("Loading selected profile…");
+        root.addView(profileStatus, fillWrap());
 
         LinearLayout buttons = new LinearLayout(this);
-        Button start = new Button(this);
-        start.setText("Start");
-        start.setAllCaps(false);
-        start.setOnClickListener(view -> startSelected());
-        buttons.addView(start, weighted());
+        startButton = new Button(this);
+        startButton.setText("Start");
+        startButton.setAllCaps(false);
+        startButton.setOnClickListener(view -> startSelected());
+        updateProfileControls();
+        buttons.addView(startButton, weighted());
         Button stop = new Button(this);
         stop.setText("Stop");
         stop.setAllCaps(false);
@@ -784,8 +696,10 @@ public class DebugControlActivity extends Activity {
         query.setText("Refresh");
         query.setAllCaps(false);
         query.setOnClickListener(view -> {
+            requestProductProfile(null);
+            backend.queryService(this);
             refreshStatus();
-            refreshProductCatalog();
+            refreshApplicationCatalog();
         });
         buttons.addView(query, weighted());
         Button traffic = new Button(this);
@@ -793,12 +707,6 @@ public class DebugControlActivity extends Activity {
         traffic.setAllCaps(false);
         traffic.setOnClickListener(view -> runDebugTrafficProbe());
         buttons.addView(traffic, weighted());
-        Button gateProbe = new Button(this);
-        gateProbe.setText("Gate+probe");
-        gateProbe.setEnabled(false); // Stage-owned Gate authoring is retired by ADR-0009.
-        gateProbe.setAllCaps(false);
-        gateProbe.setOnClickListener(view -> runDebugApplyGateAndProbe());
-        buttons.addView(gateProbe, weighted());
         root.addView(buttons, fillWrap());
 
         TextView ruleTitle = new TextView(this);
@@ -885,7 +793,7 @@ public class DebugControlActivity extends Activity {
                 if (suppressAppSelection) {
                     return;
                 }
-                ProductCatalogFormatter.EntryRow row = selectedApplicationRow();
+                ApplicationCatalogEntry row = selectedApplicationRow();
                 selectedApplicationSubjectId = row == null ? null : row.subjectId;
                 renderSelectedApplicationIcon(row);
                 updateSelectedApplicationButtons(row);
@@ -902,33 +810,23 @@ public class DebugControlActivity extends Activity {
         root.addView(appSelector, fillWrap());
 
         LinearLayout productButtons = new LinearLayout(this);
-        bindSelectedButton = new Button(this);
-        bindSelectedButton.setText("Bind selected");
-        bindSelectedButton.setAllCaps(false);
-        bindSelectedButton.setOnClickListener(view -> bindSelectedApplication());
-        productButtons.addView(bindSelectedButton, weighted());
-        unbindSelectedButton = new Button(this);
-        unbindSelectedButton.setText("Unbind selected");
-        unbindSelectedButton.setAllCaps(false);
-        unbindSelectedButton.setOnClickListener(view -> unbindSelectedApplication());
-        productButtons.addView(unbindSelectedButton, weighted());
         wifiGateButton = new Button(this);
         wifiGateButton.setText("Block wifi");
         wifiGateButton.setAllCaps(false);
         wifiGateButton.setOnClickListener(view -> toggleSelectedNetworkGate(
-                AuthoringPolicyBundle.NetworkContextId.WIFI));
+                NetworkContextId.WIFI));
         productButtons.addView(wifiGateButton, weighted());
         mobileGateButton = new Button(this);
         mobileGateButton.setText("Block mobile");
         mobileGateButton.setAllCaps(false);
         mobileGateButton.setOnClickListener(view -> toggleSelectedNetworkGate(
-                AuthoringPolicyBundle.NetworkContextId.MOBILE));
+                NetworkContextId.MOBILE));
         productButtons.addView(mobileGateButton, weighted());
         vpnGateButton = new Button(this);
         vpnGateButton.setText("Block vpn");
         vpnGateButton.setAllCaps(false);
         vpnGateButton.setOnClickListener(view -> toggleSelectedNetworkGate(
-                AuthoringPolicyBundle.NetworkContextId.VPN));
+                NetworkContextId.VPN));
         productButtons.addView(vpnGateButton, weighted());
         root.addView(productButtons, fillWrap());
 
@@ -944,10 +842,6 @@ public class DebugControlActivity extends Activity {
         statusView.setTextSize(15);
         statusView.setPadding(0, dp(12), 0, dp(8));
         root.addView(statusView, fillWrap());
-        productView = new TextView(this);
-        productView.setTextSize(14);
-        productView.setPadding(0, dp(8), 0, dp(8));
-        root.addView(productView, fillWrap());
         actionView = new TextView(this);
         root.addView(actionView, fillWrap());
         return scroller;
@@ -1302,16 +1196,7 @@ public class DebugControlActivity extends Activity {
     }
 
     private void startSelected() {
-        startSelected(null, null);
-    }
-
-    private void startSelected(String rootNfqueueFaultMode) {
-        startSelected(rootNfqueueFaultMode, null);
-    }
-
-    private void startSelected(String rootNfqueueFaultMode, String vpnFaultMode) {
-        RuntimeProfile profile = profileFromSpinner();
-        startProfile(profile, rootNfqueueFaultMode, vpnFaultMode);
+        if (profileControlsReady()) startProfile(displayedSelection, null, null);
     }
 
     private void startProfile(RuntimeProfile profile, String rootNfqueueFaultMode,
@@ -1333,7 +1218,6 @@ public class DebugControlActivity extends Activity {
     private void startProfile(RuntimeProfile profile, String rootNfqueueFaultMode,
                               String vpnFaultMode, boolean requireVpnPrepare,
                               String workerCpuIds, String tunIoCpuId) {
-        requestedProfile = profile;
         if (requireVpnPrepare && profile == RuntimeProfile.VPN
                 && !ensureVpnPreparedForStart()) {
             return;
@@ -1343,7 +1227,6 @@ public class DebugControlActivity extends Activity {
             result = backend.start(this, profile, rootNfqueueFaultMode, vpnFaultMode,
                     workerCpuIds, tunIoCpuId);
         } catch (RuntimeException error) {
-            requestedProfile = null;
             action("Start failed: runtime_start_failed"
                     + (error.getMessage() == null ? "" : ": " + error.getMessage()));
             refreshStatus();
@@ -1401,13 +1284,10 @@ public class DebugControlActivity extends Activity {
         }
         if (resultCode == RESULT_OK && pendingVpnStart) {
             pendingVpnStart = false;
-            requestedProfile = RuntimeProfile.VPN;
-            setProfileSpinnerSelection(RuntimeProfile.VPN);
-            startSelected();
+            startProfile(RuntimeProfile.VPN, null, null);
             return;
         }
         pendingVpnStart = false;
-        requestedProfile = null;
         action("VPN authorization denied.");
         refreshStatus();
     }
@@ -1425,8 +1305,10 @@ public class DebugControlActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (profileSpinner != null) requestProductProfile(null);
+        if (appSpinner != null) backend.queryService(this);
         refreshStatus();
-        refreshProductCatalog();
+        refreshApplicationCatalog();
         main.postDelayed(statusPoll, STATUS_POLL_MILLIS);
     }
 
@@ -1456,29 +1338,8 @@ public class DebugControlActivity extends Activity {
         refreshCompleteRules();
         if (statusView != null) {
             RuntimeSnapshot current = backend.query(this);
-            if (requestedProfile != null
-                    && current.profile == requestedProfile && current.isActive()) {
-                requestedProfile = null;
-            } else if (requestedProfile != null
-                    && RuntimeSnapshot.STATE_ERROR.equals(current.state)
-                    && !current.isActive()) {
-                requestedProfile = null;
-            }
-            // Activity recreation must reflect the durable service projection,
-            // including an active VPN profile. Selection is presentation-only;
-            // changing it never sends a START request.
-            if (requestedProfile == null && profileSpinner != null && current.isActive()) {
-                if (current.profile == RuntimeProfile.VPN) {
-                    setProfileSpinnerSelection(RuntimeProfile.VPN);
-                } else {
-                    setProfileSpinnerSelection(RuntimeProfile.ROOT);
-                }
-            }
             setTextIfChanged(statusView, current.displayText() + "\n\n"
                     + initializationPlanText(current));
-        }
-        if (productView != null) {
-            renderProductProjection(ProductCatalogProjectionStore.read(getFilesDir()), false);
         }
         updateSelectedApplicationButtons(selectedApplicationRow());
     }
@@ -1601,17 +1462,77 @@ public class DebugControlActivity extends Activity {
         if (profileSpinner == null) {
             return;
         }
+        displayedSelection = profile;
         int position = profile == RuntimeProfile.VPN ? 1 : 0;
-        if (profileSpinner.getSelectedItemPosition() == position) return;
-        suppressProfileSelectionPersist = true;
-        profileSpinner.setSelection(position);
-        suppressProfileSelectionPersist = false;
+        if (profileSpinner.getSelectedItemPosition() != position) {
+            profileSpinner.setSelection(position);
+        }
     }
 
-    private void requestSelectedProductProfile(RuntimeProfile profile, String successPrefix) {
-        backend.selectProductProfile(this, profile);
-        action(successPrefix + " requested: " + profile.wireName + ".");
-        refreshProductCatalog();
+    private void requestProductProfile(RuntimeProfile profile) {
+        // A foreground refresh must not supersede a save that still owes a receipt.
+        if (profileSavePending) return;
+        long sequence = ++profileRequestSequence;
+        if (profile != null) {
+            profileSavePending = true;
+            updateProfileControls();
+            showProfileStatus("Saving selected profile…");
+        }
+        ResultReceiver reply = new ResultReceiver(main) {
+            @Override
+            protected void onReceiveResult(int resultCode, Bundle values) {
+                if (sequence != profileRequestSequence || isFinishing() || isDestroyed()) return;
+                profileSavePending = false;
+                if (resultCode == RESULT_OK) {
+                    RuntimeProfile selected = RuntimeProfile.parse(
+                            values.getString(RuntimeControlProtocol.EXTRA_PROFILE));
+                    setProfileSpinnerSelection(selected);
+                    if (profile != null) {
+                        showProfileStatus("Selected profile saved: " + selected.wireName + ".");
+                    } else if (!profilePreferenceReady) {
+                        showProfileStatus("");
+                    }
+                    profilePreferenceReady = true;
+                } else {
+                    showProfileFailure(profile,
+                            values.getString(RuntimeControlProtocol.EXTRA_PROFILE_ERROR));
+                }
+                updateProfileControls();
+            }
+        };
+        try {
+            if (profile == null) backend.queryProductProfile(this, reply);
+            else backend.selectProductProfile(this, profile, reply);
+        } catch (RuntimeException error) {
+            profileSavePending = false;
+            showProfileFailure(profile, error.getMessage());
+            updateProfileControls();
+        }
+    }
+
+    private boolean profileControlsReady() {
+        return profilePreferenceReady && !profileSavePending;
+    }
+
+    private void updateProfileControls() {
+        boolean enabled = profileControlsReady();
+        profileSpinner.setEnabled(enabled);
+        startButton.setEnabled(enabled);
+    }
+
+    private void showProfileFailure(RuntimeProfile profile, String detail) {
+        if (profile == null) {
+            profilePreferenceReady = false;
+            showProfileStatus("Cannot read selected profile: " + detail + ". Tap Refresh to retry.");
+        } else {
+            setProfileSpinnerSelection(displayedSelection);
+            showProfileStatus("Profile not saved: " + detail);
+        }
+    }
+
+    private void showProfileStatus(String message) {
+        profileStatus.setText(message);
+        profileStatus.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private boolean ensureVpnPreparedForStart() {
@@ -1625,40 +1546,23 @@ public class DebugControlActivity extends Activity {
         return false;
     }
 
-    private void refreshProductCatalog() {
-        if (productView == null) {
-            return;
-        }
-        final int generation = ++productCatalogGeneration;
-        backend.queryService(this);
-        renderProductProjection(ProductCatalogProjectionStore.read(getFilesDir()));
-        main.postDelayed(() -> {
-            if (generation == productCatalogGeneration) {
-                renderProductProjection(ProductCatalogProjectionStore.read(getFilesDir()));
+    private void refreshApplicationCatalog() {
+        if (appSpinner == null) return;
+        new Thread(() -> {
+            List<ApplicationCatalogEntry> entries =
+                    new PackageManagerApplicationCatalogProvider(this).listApplications();
+            ArrayList<ApplicationCatalogEntry> available = new ArrayList<>();
+            for (ApplicationCatalogEntry entry : entries) {
+                if (entry.available) available.add(entry);
             }
-        }, STATUS_POLL_MILLIS);
+            main.post(() -> {
+                if (!isFinishing() && !isDestroyed()) renderApplicationSelector(available);
+            });
+        }, "sakamoto-app-catalog").start();
     }
 
-    private void renderProductProjection(ProductCatalogFormatter.Projection projection) {
-        renderProductProjection(projection, true);
-    }
-
-    private void renderProductProjection(ProductCatalogFormatter.Projection projection,
-                                         boolean updateSelector) {
-        productProjection = projection;
-        if (productView != null) {
-            setTextIfChanged(productView, projection.displayText);
-        }
-        if (updateSelector) renderApplicationSelector(projection);
-    }
-
-    private void renderApplicationSelector(ProductCatalogFormatter.Projection projection) {
-        if (appSpinner == null) {
-            return;
-        }
-        ArrayList<ProductCatalogFormatter.EntryRow> rows =
-                new ArrayList<>(projection.selectableRows);
-        ArrayAdapter<ProductCatalogFormatter.EntryRow> adapter =
+    private void renderApplicationSelector(List<ApplicationCatalogEntry> rows) {
+        ArrayAdapter<ApplicationCatalogEntry> adapter =
                 new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, rows);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
 
@@ -1681,54 +1585,48 @@ public class DebugControlActivity extends Activity {
         }
         suppressAppSelection = false;
 
-        ProductCatalogFormatter.EntryRow row = selectedPosition < 0 ? null : rows.get(selectedPosition);
+        ApplicationCatalogEntry row = selectedPosition < 0 ? null : rows.get(selectedPosition);
         selectedApplicationSubjectId = row == null ? null : row.subjectId;
         renderSelectedApplicationIcon(row);
         updateSelectedApplicationButtons(row);
     }
 
-    private ProductCatalogFormatter.EntryRow selectedApplicationRow() {
+    private ApplicationCatalogEntry selectedApplicationRow() {
         if (appSpinner == null) {
             return null;
         }
         Object selected = appSpinner.getSelectedItem();
-        if (selected instanceof ProductCatalogFormatter.EntryRow) {
-            return (ProductCatalogFormatter.EntryRow) selected;
+        if (selected instanceof ApplicationCatalogEntry) {
+            return (ApplicationCatalogEntry) selected;
         }
         return null;
     }
 
-    private void updateSelectedApplicationButtons(ProductCatalogFormatter.EntryRow row) {
-        if (bindSelectedButton != null) {
-            bindSelectedButton.setEnabled(false);
-        }
-        if (unbindSelectedButton != null) {
-            unbindSelectedButton.setEnabled(false);
-        }
+    private void updateSelectedApplicationButtons(ApplicationCatalogEntry row) {
         updateNetworkGateButton(wifiGateButton, row,
-                AuthoringPolicyBundle.NetworkContextId.WIFI);
+                NetworkContextId.WIFI);
         updateNetworkGateButton(mobileGateButton, row,
-                AuthoringPolicyBundle.NetworkContextId.MOBILE);
+                NetworkContextId.MOBILE);
         updateNetworkGateButton(vpnGateButton, row,
-                AuthoringPolicyBundle.NetworkContextId.VPN);
+                NetworkContextId.VPN);
     }
 
-    private void updateNetworkGateButton(Button button, ProductCatalogFormatter.EntryRow row,
-                                         AuthoringPolicyBundle.NetworkContextId context) {
+    private void updateNetworkGateButton(Button button, ApplicationCatalogEntry row,
+                                         NetworkContextId context) {
         if (button == null) {
             return;
         }
         boolean available = row != null && completeRuleProjection != null;
         boolean disabled = false;
         if (available) {
-            try { disabled = RuleConfiguration.networkDisabled(completeRuleProjection, row.fullUid, context.wireId); }
+            try { disabled = RuleConfiguration.networkDisabled(completeRuleProjection, row.subjectId.uid, context.wireId); }
             catch (IllegalArgumentException error) { available = false; }
         }
         button.setEnabled(available);
         button.setText((disabled ? "Open " : "Block ") + context.wireName);
     }
 
-    private void renderSelectedApplicationIcon(ProductCatalogFormatter.EntryRow row) {
+    private void renderSelectedApplicationIcon(ApplicationCatalogEntry row) {
         if (selectedAppIcon == null) {
             return;
         }
@@ -1743,9 +1641,9 @@ public class DebugControlActivity extends Activity {
         }
     }
 
-    private Drawable loadApplicationIcon(ProductCatalogFormatter.EntryRow row) {
+    private Drawable loadApplicationIcon(ApplicationCatalogEntry row) {
         LauncherApps launcherApps = getSystemService(LauncherApps.class);
-        UserHandle user = UserHandle.getUserHandleForUid(row.fullUid);
+        UserHandle user = UserHandle.getUserHandleForUid(row.subjectId.uid);
         if (launcherApps != null && user != null) {
             try {
                 List<LauncherActivityInfo> activities =
@@ -1768,32 +1666,8 @@ public class DebugControlActivity extends Activity {
         }
     }
 
-    private void bindSelectedApplication() {
-        ProductCatalogFormatter.EntryRow row = selectedApplicationRow();
-        ApplicationSubjectId subjectId = row == null ? selectedApplicationSubjectId : row.subjectId;
-        if (subjectId == null || row == null || !row.canBind()) {
-            action("No selected available catalog app to bind.");
-            return;
-        }
-        backend.bindProductApplication(this, subjectId);
-        action("Bind requested for application subject " + subjectId.encode() + ".");
-        refreshProductCatalog();
-    }
-
-    private void unbindSelectedApplication() {
-        ProductCatalogFormatter.EntryRow row = selectedApplicationRow();
-        ApplicationSubjectId subjectId = row == null ? selectedApplicationSubjectId : row.subjectId;
-        if (subjectId == null || row == null || !row.canUnbind()) {
-            action("No selected bound application subject to unbind.");
-            return;
-        }
-        backend.unbindProductApplication(this, subjectId);
-        action("Unbind requested for application subject " + subjectId.encode() + ".");
-        refreshProductCatalog();
-    }
-
-    private void toggleSelectedNetworkGate(AuthoringPolicyBundle.NetworkContextId context) {
-        ProductCatalogFormatter.EntryRow row = selectedApplicationRow();
+    private void toggleSelectedNetworkGate(NetworkContextId context) {
+        ApplicationCatalogEntry row = selectedApplicationRow();
         ApplicationSubjectId subjectId = row == null ? selectedApplicationSubjectId : row.subjectId;
         if (subjectId == null || row == null || completeRuleProjection == null) {
             action("Query online rules before changing network access.");
@@ -1804,20 +1678,15 @@ public class DebugControlActivity extends Activity {
         action("Network Gate " + (blocked ? "block" : "open")
                 + " requested for " + context.wireName
                 + " subject " + subjectId.encode() + ".");
-        refreshProductCatalog();
-    }
-
-    private void requestDebugProductBinding(String encodedSubject, boolean bind) {
-        action("Legacy debug application binding request retired. Use VPP rule configuration.");
     }
 
     private void requestDebugNetworkGate(String encodedSubject, String contextName,
                                          boolean blocked) {
         final ApplicationSubjectId subjectId;
-        final AuthoringPolicyBundle.NetworkContextId context;
+        final NetworkContextId context;
         try {
             subjectId = ApplicationSubjectId.parse(encodedSubject);
-            context = AuthoringPolicyBundle.NetworkContextId.parse(contextName);
+            context = NetworkContextId.parse(contextName);
         } catch (IllegalArgumentException error) {
             action("Invalid debug Network Gate request: " + boundedError(error));
             return;
@@ -1827,11 +1696,6 @@ public class DebugControlActivity extends Activity {
                 + " requested for " + context.wireName
                 + " subject " + subjectId.encode() + ".");
         selectedApplicationSubjectId = subjectId;
-        refreshProductCatalog();
-    }
-
-    private void rejectDebugL4Rule() {
-        action("Legacy debug L4 rule request retired. Use Complete direct rules.");
     }
 
     private void runDebugTrafficProbe() {
@@ -1927,82 +1791,6 @@ public class DebugControlActivity extends Activity {
             main.post(() -> action(display));
         }, "sakamoto-debug-udp-listener");
         listener.start();
-    }
-
-    private void runDebugApplyGateAndProbe() {
-        action("Debug policy gate/probe requested.");
-        Thread probe = new Thread(() -> {
-            String result;
-            try (ControlVNextDebugClient client = new ControlVNextDebugClient()) {
-                int uid = android.os.Process.myUid();
-                RuntimeSnapshot current = backend.query(this);
-                RuntimeProfile profile = current.isActive()
-                        ? current.profile : profileFromSpinner();
-                String statusCommand = debugPacketStatusCommand(profile);
-                client.call(1, "POLICY.APPLY", debugPolicyApplyArgs(uid));
-                JSONObject decision = client.call(2, "POLICY.EVALUATE",
-                        debugPolicyEvaluateArgs(uid));
-                JSONObject countersBefore = client.call(3, statusCommand, new JSONObject());
-                String probeResult = runDebugTrafficProbeBlocking(
-                        DEBUG_TRAFFIC_HOST, DEBUG_TRAFFIC_PORT,
-                        0, DEBUG_TRAFFIC_TIMEOUT_MILLIS, false);
-                writeDebugTrafficProbeResult(DEBUG_TRAFFIC_HOST, DEBUG_TRAFFIC_PORT,
-                        0, DEBUG_TRAFFIC_TIMEOUT_MILLIS, probeResult);
-                JSONObject countersAfter = client.call(4, statusCommand, new JSONObject());
-                result = formatDebugPolicyProbeResult(
-                        uid, profile, DEBUG_TRAFFIC_HOST, DEBUG_TRAFFIC_PORT, decision,
-                        countersBefore, countersAfter, probeResult);
-            } catch (IOException | JSONException | RuntimeException error) {
-                result = "Debug policy gate/probe failed: " + boundedError(error);
-            }
-            final String display = result;
-            main.post(() -> action(display));
-        }, "sakamoto-debug-policy-probe");
-        probe.start();
-    }
-
-    private JSONObject debugPolicyApplyArgs(int uid) throws JSONException {
-        JSONObject gate = new JSONObject()
-                .put("blockedNetworkContexts", new JSONArray().put(DEBUG_POLICY_NETWORK_CONTEXT))
-                .put("reasonId", DEBUG_POLICY_REASON_ID)
-                .put("ruleId", DEBUG_POLICY_RULE_ID);
-        JSONObject subject = new JSONObject()
-                .put("linuxUid", uid)
-                .put("networkGate", gate)
-                .put("l4Rules", new JSONArray());
-        return new JSONObject()
-                .put("revision", DEBUG_POLICY_REVISION)
-                .put("subjects", new JSONArray().put(subject));
-    }
-
-    private JSONObject debugPolicyEvaluateArgs(int uid) throws JSONException {
-        return new JSONObject()
-                .put("linuxUid", uid)
-                .put("networkContext", DEBUG_POLICY_NETWORK_CONTEXT)
-                .put("family", "ipv4")
-                .put("direction", "output")
-                .put("ipProtocol", 6)
-                .put("sourcePort", 40000)
-                .put("destinationPort", DEBUG_TRAFFIC_PORT)
-                .put("portsAvailable", true);
-    }
-
-    private String debugPacketStatusCommand(RuntimeProfile profile) {
-        return profile == RuntimeProfile.VPN ? "VPN_TUN.STATUS" : "NFQUEUE.STATUS";
-    }
-
-    private String debugPacketAdapterLabel(RuntimeProfile profile) {
-        return profile == RuntimeProfile.VPN ? "VPN_TUN" : "NFQUEUE";
-    }
-
-    private String debugForwardedCounterName(RuntimeProfile profile) {
-        return profile == RuntimeProfile.VPN ? "forwardedPackets" : "acceptedPackets";
-    }
-
-    private String runDebugTrafficProbeBlocking(
-            String host, int port, int sourcePort, int timeoutMillis, boolean includeEndpoint) {
-        return runDebugTrafficProbeBlockingWithOptions(
-                host, port, sourcePort, timeoutMillis, includeEndpoint, false, "").message;
     }
 
     private DebugUdpTrafficProbeResult runDebugUdpTrafficProbeBlocking(
@@ -2453,10 +2241,8 @@ public class DebugControlActivity extends Activity {
 
     private void exportReleaseDiagnostics() {
         RuntimeSnapshot runtime = backend.query(this);
-        ProductCatalogFormatter.Projection projection = ProductCatalogProjectionStore.read(
-                getFilesDir());
-        ProductCatalogFormatter.EntryRow row = selectedApplicationRow();
-        String text = ReleaseDiagnosticsExport.format(runtime, projection, row,
+        ApplicationCatalogEntry row = selectedApplicationRow();
+        String text = ReleaseDiagnosticsExport.format(runtime, row,
                 System.currentTimeMillis());
         File file = new File(getFilesDir(), DEBUG_RELEASE_DIAGNOSTICS_RESULT_PATH);
         File parent = file.getParentFile();
@@ -2633,33 +2419,6 @@ public class DebugControlActivity extends Activity {
         return value;
     }
 
-    private String formatDebugPolicyProbeResult(
-            int uid, RuntimeProfile profile, String host, int port, JSONObject decision,
-            JSONObject countersBefore, JSONObject countersAfter, String probeResult) {
-        String adapterLabel = debugPacketAdapterLabel(profile);
-        String forwardedCounter = debugForwardedCounterName(profile);
-        long packetDelta = countersAfter.optLong("packetsSeen", 0L)
-                - countersBefore.optLong("packetsSeen", 0L);
-        long forwardDelta = countersAfter.optLong(forwardedCounter, 0L)
-                - countersBefore.optLong(forwardedCounter, 0L);
-        long dropDelta = countersAfter.optLong("droppedPackets", 0L)
-                - countersBefore.optLong("droppedPackets", 0L);
-        return "Policy: verdict=" + decision.optString("verdict", "unknown")
-                + " stage=" + decision.optString("stage", "unknown")
-                + " revision=" + decision.optLong("revision", -1L)
-                + " reason=" + decision.optLong("reasonId", -1L)
-                + " rule=" + decision.optLong("ruleId", -1L)
-                + "\n" + adapterLabel + ": targetUid=" + uid
-                + " packetDelta=" + packetDelta
-                + " forwardDelta=" + forwardDelta
-                + " dropDelta=" + dropDelta
-                + " lastObservedLinuxUid="
-                + countersAfter.optLong("lastObservedLinuxUid", -1L)
-                + " lastObservedResult="
-                + countersAfter.optString("lastObservedResult", "unknown")
-                + "\nProbe: " + probeResult;
-    }
-
     private String boundedError(Throwable error) {
         String message = error.getMessage();
         if (message == null || message.isEmpty()) {
@@ -2668,102 +2427,6 @@ public class DebugControlActivity extends Activity {
         return BoundedText.value(message, 160);
     }
 
-    private static final class ControlVNextDebugClient implements AutoCloseable {
-        private final LocalSocket socket;
-        private final InputStream input;
-        private final OutputStream output;
-
-        ControlVNextDebugClient() throws IOException {
-            socket = new LocalSocket();
-            socket.connect(new LocalSocketAddress(
-                    CONTROL_SOCKET_NAME, LocalSocketAddress.Namespace.ABSTRACT));
-            socket.setSoTimeout(CONTROL_SOCKET_TIMEOUT_MILLIS);
-            input = socket.getInputStream();
-            output = socket.getOutputStream();
-        }
-
-        JSONObject call(int id, String cmd, JSONObject args) throws IOException, JSONException {
-            JSONObject request = new JSONObject()
-                    .put("id", id)
-                    .put("cmd", cmd)
-                    .put("args", args);
-            writeNetstring(request.toString().getBytes(StandardCharsets.UTF_8));
-            JSONObject response = new JSONObject(
-                    new String(readNetstring(), StandardCharsets.UTF_8));
-            if (!response.optBoolean("ok", false)) {
-                JSONObject error = response.optJSONObject("error");
-                String code = error == null ? "RPC_FAILED" : error.optString("code", "RPC_FAILED");
-                String message = error == null ? "" : error.optString("message", "");
-                throw new IOException(cmd + " failed: " + code
-                        + (message.isEmpty() ? "" : ": " + message));
-            }
-            JSONObject result = response.optJSONObject("result");
-            return result == null ? new JSONObject() : result;
-        }
-
-        private void writeNetstring(byte[] payload) throws IOException {
-            output.write(Integer.toString(payload.length).getBytes(StandardCharsets.US_ASCII));
-            output.write(':');
-            output.write(payload);
-            output.write(',');
-            output.flush();
-        }
-
-        private byte[] readNetstring() throws IOException {
-            int length = readLength();
-            byte[] payload = new byte[length];
-            int offset = 0;
-            while (offset < length) {
-                int n = input.read(payload, offset, length - offset);
-                if (n < 0) {
-                    throw new IOException("control socket closed while reading payload");
-                }
-                offset += n;
-            }
-            int comma = input.read();
-            if (comma != ',') {
-                throw new IOException("invalid netstring terminator");
-            }
-            return payload;
-        }
-
-        private int readLength() throws IOException {
-            int value = 0;
-            int digits = 0;
-            while (true) {
-                int ch = input.read();
-                if (ch < 0) {
-                    throw new IOException("control socket closed while reading length");
-                }
-                if (ch == ':') {
-                    if (digits == 0) {
-                        throw new IOException("empty netstring length");
-                    }
-                    return value;
-                }
-                if (ch < '0' || ch > '9') {
-                    throw new IOException("invalid netstring length");
-                }
-                if (digits == 0 && ch == '0') {
-                    int next = input.read();
-                    if (next != ':') {
-                        throw new IOException("invalid leading zero netstring length");
-                    }
-                    return 0;
-                }
-                value = value * 10 + (ch - '0');
-                digits++;
-                if (value > CONTROL_MAX_PAYLOAD_BYTES || digits > 8) {
-                    throw new IOException("netstring payload too large");
-                }
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            socket.close();
-        }
-    }
 
     private void action(String text) {
         if (actionView != null) {

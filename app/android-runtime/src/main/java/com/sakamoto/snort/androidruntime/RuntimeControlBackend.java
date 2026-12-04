@@ -3,6 +3,7 @@ package com.sakamoto.snort.androidruntime;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 
 /** Activity-side request adapter; RuntimeService remains the lifecycle owner. */
@@ -189,82 +190,21 @@ public final class RuntimeControlBackend {
         }
     }
 
-    public void selectProductProfile(Context context, RuntimeProfile profile) {
-        context.startService(requestIntent(context,
-                RuntimeControlRequest.selectProductProfile(profile)));
+    public void queryProductProfile(Context context, ResultReceiver reply) {
+        context.startService(requestIntent(context, RuntimeControlRequest.queryProductProfile())
+                .putExtra(RuntimeControlProtocol.EXTRA_PROFILE_REPLY, reply));
     }
 
-    public void bindProductApplication(Context context, ApplicationSubjectId subjectId) {
-        context.startService(requestIntent(context,
-                RuntimeControlRequest.bindProductApplication(subjectId)));
-    }
-
-    public void unbindProductApplication(Context context, ApplicationSubjectId subjectId) {
-        context.startService(requestIntent(context,
-                RuntimeControlRequest.unbindProductApplication(subjectId)));
+    public void selectProductProfile(Context context, RuntimeProfile profile, ResultReceiver reply) {
+        context.startService(requestIntent(context, RuntimeControlRequest.selectProductProfile(profile))
+                .putExtra(RuntimeControlProtocol.EXTRA_PROFILE_REPLY, reply));
     }
 
     public void setNetworkGate(Context context, ApplicationSubjectId subjectId,
-                               AuthoringPolicyBundle.NetworkContextId networkContext,
+                               NetworkContextId networkContext,
                                boolean blocked) {
         context.startService(requestIntent(context,
                 RuntimeControlRequest.setNetworkGate(subjectId, networkContext, blocked)));
-    }
-
-    public void setL4Rule(Context context, AuthoringPolicyBundle.L4Rule rule) {
-        Intent intent = new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_PRODUCT_SET_L4_RULE)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION,
-                        RuntimeControlProtocol.VERSION)
-                .putExtra(RuntimeControlProtocol.EXTRA_ACTION,
-                        RuntimeControlProtocol.ACTION_PRODUCT_SET_L4_RULE)
-                .putExtra(RuntimeControlProtocol.EXTRA_REQUEST_ID,
-                        java.util.UUID.randomUUID().toString())
-                .putExtra(RuntimeControlProtocol.EXTRA_REQUEST_TIME_MILLIS,
-                        SystemClock.elapsedRealtime())
-                .putExtra(RuntimeControlProtocol.EXTRA_APPLICATION_SUBJECT,
-                        rule.subjectId.encode())
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_FAMILY, rule.family.wireName)
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_SOURCE_CIDR, rule.sourceCidr)
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_DESTINATION_CIDR,
-                        rule.destinationCidr)
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_IP_PROTOCOL, rule.ipProtocol)
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_PACKET_DIRECTION,
-                        rule.direction.wireName)
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_ACTION, rule.action.wireName)
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_PRIORITY, rule.priority)
-                .putExtra(RuntimeControlProtocol.EXTRA_L4_ORDER, rule.order);
-        if (rule.networkContext != null) {
-            intent.putExtra(RuntimeControlProtocol.EXTRA_NETWORK_CONTEXT,
-                    rule.networkContext.wireName);
-        }
-        if (rule.sourcePorts != null) {
-            intent.putExtra(RuntimeControlProtocol.EXTRA_L4_SOURCE_PORT_FIRST,
-                    rule.sourcePorts.first);
-            intent.putExtra(RuntimeControlProtocol.EXTRA_L4_SOURCE_PORT_LAST,
-                    rule.sourcePorts.last);
-        }
-        if (rule.destinationPorts != null) {
-            intent.putExtra(RuntimeControlProtocol.EXTRA_L4_DESTINATION_PORT_FIRST,
-                    rule.destinationPorts.first);
-            intent.putExtra(RuntimeControlProtocol.EXTRA_L4_DESTINATION_PORT_LAST,
-                    rule.destinationPorts.last);
-        }
-        context.startService(intent);
-    }
-
-    public void applyEmptyPolicy(Context context) {
-        Intent intent = new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_PRODUCT_APPLY_EMPTY_POLICY)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION,
-                        RuntimeControlProtocol.VERSION)
-                .putExtra(RuntimeControlProtocol.EXTRA_ACTION,
-                        RuntimeControlProtocol.ACTION_PRODUCT_APPLY_EMPTY_POLICY)
-                .putExtra(RuntimeControlProtocol.EXTRA_REQUEST_ID,
-                        java.util.UUID.randomUUID().toString())
-                .putExtra(RuntimeControlProtocol.EXTRA_REQUEST_TIME_MILLIS,
-                        SystemClock.elapsedRealtime());
-        context.startService(intent);
     }
 
     public void querySni(Context context, String nonce, int worker, int slot, long incarnation) {
@@ -351,14 +291,6 @@ public final class RuntimeControlBackend {
         Intent intent = requestIntent(context, RuntimeControlRequest.query());
         intent.putExtra(RuntimeControlProtocol.EXTRA_VPN_FAULT_EVENT,
                 event == null ? "" : event);
-        context.startService(intent);
-    }
-
-    /** Debug-only one-shot fault for the typed Product policy mutation reply. */
-    public void setPolicyMutationFaultMode(Context context, String mode) {
-        Intent intent = requestIntent(context, RuntimeControlRequest.query());
-        intent.putExtra(RuntimeControlProtocol.EXTRA_POLICY_MUTATION_FAULT_MODE,
-                mode == null ? "" : mode);
         context.startService(intent);
     }
 

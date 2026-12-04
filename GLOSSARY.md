@@ -78,13 +78,13 @@ _Avoid_: DomainPolicy, treating every list as a blocklist
 The `enforce` or `observe` mode on a binding controlling whether a match enforces its action or only records attribution.
 _Avoid_: Rule execution mode, wouldDrop/wouldRuleId
 
-**Authoring Policy Bundle**:
-The persistent editable configuration of rules, groups, domain lists, and bindings owned by the packet runtime.
-_Avoid_: Runtime Snapshot, Checkpoint, frontend database
+**RuleConfiguration**:
+The VPP-owned source of truth for saved rules, groups, domain lists, and bindings, managed through the unified control interface in [ADR-0003](docs/adr/0003-control-unified-rule-priority-and-ownership.md).
+_Avoid_: Runtime Snapshot, frontend database
 
 **Runtime Snapshot**:
-An immutable compiled policy image atomically published in the packet runtime from an Authoring Policy Bundle.
-_Avoid_: Authoring Policy Bundle, Network Context snapshot, Checkpoint
+An immutable compiled policy image atomically published by VPP from RuleConfiguration.
+_Avoid_: RuleConfiguration, Network Context snapshot, Checkpoint
 
 **Policy Verdict**:
 The `ALLOW` or `DROP` decision from the active Runtime Snapshot, distinct from capacity bypasses or transport failures.

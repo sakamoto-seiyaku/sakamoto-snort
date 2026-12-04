@@ -74,7 +74,7 @@ Android idle-profile remote-path latency remains outside functional acceptance.
 
 - Linux source/build/control witness: `build-output/s230-linux/linux-build/build.json`.
 - Linux artifact: `build-output/product-vpp-host-s230-evidence`.
-- Linux verifier: `tests/device/verify-s230-linux-nfqueue.py`;
+- Archived [Linux verifier](../../tests/archive/device-legacy-202612/verify-s230-linux-nfqueue.py);
   `build-output/s230-linux/linux-verification-f.json`: PASS.
 - Pixel build: `build-output/s230-linux/pixel-build/build.json`;
   request/run: `pixel-request-b.json`, `pixel-b` under the same evidence root;
@@ -104,7 +104,16 @@ None of these collector corrections changed the Product policy schema or widened
 its generation contract. This task does not qualify pressure, fragmentation,
 ICMP ownership, latency, power or online worker placement.
 
-## Reproduction
+## Historical reproduction
+
+These commands record the accepted historical revision
+`9c67175713baceb46cef015f3464893fa3d69950` plus the dirty source saved in the
+original build witness. Run them from that checkout, not the current tree. The
+[builder](../../tests/archive/device-legacy-202612/build/build_s230_linux.py),
+[collector](../../tests/archive/device-legacy-202612/s230-linux-nfqueue.py),
+[verifier](../../tests/archive/device-legacy-202612/verify-s230-linux-nfqueue.py)
+and [policy helper](../../tests/archive/device-legacy-202612/helpers/s230-policy.c)
+are archived for reference.
 
 ```sh
 python tests/evidence/build_s230_linux.py \

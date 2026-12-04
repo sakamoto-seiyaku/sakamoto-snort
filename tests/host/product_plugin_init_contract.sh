@@ -178,10 +178,6 @@ cat >"$work_dir/product_core.api_enum.h" <<'EOF'
 #define VL_API_PRODUCT_CORE_RULE_CONFIG 20
 #define VL_API_PRODUCT_CORE_RULE_CONFIG_REPLY 21
 #define VL_API_PRODUCT_CORE_STATUS_REPLY 1
-#define VL_API_PRODUCT_CORE_POLICY_APPLY_REPLY 2
-#define VL_API_PRODUCT_CORE_POLICY_BUNDLE_APPLY_REPLY 3
-#define VL_API_PRODUCT_CORE_POLICY_APPLY 4
-#define VL_API_PRODUCT_CORE_POLICY_BUNDLE_APPLY 5
 #define VL_API_PRODUCT_CORE_NETWORK_PUBLISH_REPLY 6
 #define VL_API_PRODUCT_CORE_ROOT_STOP_REPLY 7
 #define VL_API_PRODUCT_CORE_ROOT_STOP 8
@@ -352,84 +348,6 @@ typedef struct {
 } vl_api_product_core_status_reply_t;
 typedef struct { int unused; } vl_api_product_core_status_t;
 typedef struct {
-  uint64_t generation;
-  uint64_t requested_revision;
-  uint64_t snapshot_hash;
-  u8 snapshot_empty;
-  u8 default_pass;
-  uint32_t gate_claim_count;
-  uint32_t l4_rule_count;
-  uint32_t gate_subject_uid;
-  uint32_t gate_network_context;
-  u8 gate_blocked;
-  uint32_t gate_reason_id;
-  uint64_t gate_rule_id;
-  uint32_t l4_subject_uid;
-  uint32_t l4_network_context;
-  uint32_t l4_ip_family;
-  uint32_t l4_ip_protocol;
-  uint32_t l4_direction;
-  uint32_t l4_action;
-  uint32_t l4_source_prefix_len;
-  uint32_t l4_destination_prefix_len;
-  uint32_t l4_source_port_first;
-  uint32_t l4_source_port_last;
-  uint32_t l4_destination_port_first;
-  uint32_t l4_destination_port_last;
-  uint32_t l4_priority;
-  uint32_t l4_order;
-  uint32_t l4_reason_id;
-  uint32_t l4_reserved;
-  uint64_t l4_rule_id;
-  u8 l4_source_address[16];
-  u8 l4_destination_address[16];
-  u8 snapshot_identity[96];
-} vl_api_product_core_policy_apply_t;
-typedef struct {
-  int32_t retval;
-} vl_api_product_core_policy_apply_reply_t;
-typedef struct __attribute__ ((packed)) {
-  u32 subject_uid;
-  u32 network_context;
-  u32 ifindex;
-  u32 rule_kind;
-  u32 ip_family;
-  u32 ip_protocol;
-  u32 direction;
-  u32 action;
-  u32 enabled;
-  u32 source_prefix_len;
-  u32 destination_prefix_len;
-  u32 source_port_first;
-  u32 source_port_last;
-  u32 destination_port_first;
-  u32 destination_port_last;
-  u32 priority;
-  u32 order;
-  u32 reason_id;
-  u32 reserved;
-  u64 rule_id;
-  u8 source_address[16];
-  u8 destination_address[16];
-} vl_api_product_policy_rule_entry_t;
-typedef struct {
-  u64 generation;
-  u32 abi_version;
-  u32 struct_size;
-  u64 requested_revision;
-  u64 snapshot_hash;
-  u32 gate_entry_count;
-  u32 l4_rule_count;
-  u32 default_pass;
-  u32 reserved;
-  u8 snapshot_identity[96];
-  vl_api_product_policy_rule_entry_t gate_entries[64];
-  vl_api_product_policy_rule_entry_t l4_entries[64];
-} vl_api_product_core_policy_bundle_apply_t;
-typedef struct {
-  int32_t retval;
-} vl_api_product_core_policy_bundle_apply_reply_t;
-typedef struct {
   u64 generation, revision, event_elapsed_ns;
   u32 count, reserved;
   struct { u32 linux_ifindex, network_context; } entries[32];
@@ -464,9 +382,7 @@ setup_message_id_table (void)
   (void) vl_api_product_core_observation_query_t_handler;
   (void) vl_api_product_core_flow_query_t_handler;
   (void) vl_api_product_core_status_t_handler;
-  (void) vl_api_product_core_policy_apply_t_handler;
   (void) vl_api_product_core_rule_config_t_handler;
-  (void) vl_api_product_core_policy_bundle_apply_t_handler;
   (void) vl_api_product_core_network_publish_t_handler;
   (void) vl_api_product_core_root_stop_t_handler;
   return sakamoto_test_message_id_base;
@@ -653,42 +569,20 @@ uint32_t product_packet_graph_accepting (void) { return 1U; }
 uint64_t product_packet_graph_obligation_debt (void) { return 0U; }
 uint64_t product_packet_graph_buffer_debt (void) { return 0U; }
 uint64_t product_packet_graph_handoff_debt (void) { return 0U; }
-void product_packet_graph_publish_gate_policy (
-  const product_packet_graph_gate_policy_t *policy)
-{
-  (void) policy;
-}
-void product_packet_graph_clear_gate_policy (uint64_t revision,
-                                             uint64_t snapshot_hash)
-{
-  (void) revision;
-  (void) snapshot_hash;
-}
 void product_packet_graph_gate_status (product_packet_graph_gate_status_t *status)
 {
   if (status != NULL)
     memset (status, 0, sizeof (*status));
-}
-void product_packet_graph_publish_l4_policy (
-  const product_packet_graph_l4_policy_t *policy)
-{
-  (void) policy;
-}
-void product_packet_graph_clear_l4_policy (uint64_t revision,
-                                           uint64_t snapshot_hash)
-{
-  (void) revision;
-  (void) snapshot_hash;
 }
 void product_packet_graph_l4_status (product_packet_graph_l4_status_t *status)
 {
   if (status != NULL)
     memset (status, 0, sizeof (*status));
 }
-product_packet_result_t product_packet_graph_apply_policy_bundle (
-  const product_packet_graph_policy_bundle_t *bundle)
+product_packet_result_t product_packet_graph_publish_rule_snapshot (
+  const product_packet_graph_rule_snapshot_t *snapshot)
 {
-  (void) bundle;
+  (void) snapshot;
   return PRODUCT_PACKET_OK;
 }
 

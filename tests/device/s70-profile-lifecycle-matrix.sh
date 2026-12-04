@@ -43,11 +43,13 @@ S70_INSTALL_APK="${S70_INSTALL_APK:-1}"
 S70_CLEANUP_ON_EXIT="${S70_CLEANUP_ON_EXIT:-1}"
 S70_DOZE_FORCE_IDLE="${S70_DOZE_FORCE_IDLE:-1}"
 S70_RUN_REBOOT="${S70_RUN_REBOOT:-0}"
-S70_EXERCISE_BINDING="${S70_EXERCISE_BINDING:-1}"
 STATE_PATH="files/runtime-state/snapshot.properties"
-PRODUCT_STATE_PATH="files/product-state/product.properties"
-PROJECTION_PATH="files/product-catalog-projection/projection.properties"
-S70_BOUND_SUBJECT=""
+RULE_CONFIGURATION_PATH="files/rule-configuration/rules.conf"
+RULE_STATUS_PATH="files/product-state/rule-config.properties"
+PROFILE_PREFERENCE_PATH="files/selected-runtime-profile"
+UI_DUMP="/data/local/tmp/s70-ui-$$.xml"
+rule_backup=""
+profile_backup=""
 
 mkdir -p "$RESULT_DIR"
 if [[ "${S70_MATRIX_LOGGING:-0}" != "1" ]]; then
@@ -111,12 +113,24 @@ wait_for_snapshot() {
 pid_alive() {
   local pid="$1"
   [[ "$pid" =~ ^[0-9]+$ && "$pid" != 0 ]] || return 1
-  adb_cmd shell su 0 sh -c "kill -0 $pid" >/dev/null 2>&1
+  adb_su "kill -0 $pid" >/dev/null 2>&1
 }
 
 process_pid() {
   local process_name="$1"
   adb_cmd shell pidof "$process_name" 2>/dev/null | tr -d '\r' | awk '{ print $1 }'
+}
+
+vpp_pid() {
+  # The Product lifecycle projection deliberately does not expose a live PID.
+  # Read the kernel process table and require exactly one package-owned VPP.
+  adb_su 'ps -A -o PID,ARGS' | tr -d '\r' |
+    awk -v profiles="$(app_file_path files/profiles)" '
+      $1 ~ /^[1-9][0-9]*$/ && $2 ~ /(^|\/)libvpp_runtime[.]so$/ && $3 == "-c" &&
+        ($4 == profiles "/root/vpp/startup.conf" || $4 == profiles "/vpn/vpp/startup.conf") {
+          pid=$1; ++owners
+        }
+    END { if (owners != 1) exit 1; print pid }'
 }
 
 assert_pid_gone() {
@@ -164,129 +178,149 @@ assert_no_native_residue() {
   [[ -z "$native" ]]
 }
 
-projection_properties() {
-  app_file_cat "$PROJECTION_PATH" | tr -d '\r' || true
+record_rule_configuration() {
+  local output="$1"
+  app_file_cat "$RULE_CONFIGURATION_PATH" >"$output"
+  [[ -s "$output" ]]
 }
 
-product_state_properties() {
-  app_file_cat "$PRODUCT_STATE_PATH" | tr -d '\r' || true
+assert_rule_configuration_preserved() {
+  local output="$1"
+  record_rule_configuration "$output"
+  cmp "${RESULT_DIR}/root-start/rules.conf" "$output"
 }
 
-assert_product_state_bound_subject() {
-  local subject_id="$1"
-  local state_file="$2"
-  local escaped_subject="${subject_id//:/\\:}"
-  grep -F 'boundApplications=' "$state_file" | grep -Fq "$escaped_subject"
+read_ui() {
+  adb_cmd shell uiautomator dump "$UI_DUMP" >/dev/null
+  adb_cmd exec-out cat "$UI_DUMP" >"$1"
 }
 
-assert_minimal_policy_bundle_persisted() {
-  local state_file="$1"
-  grep -Fxq "bundle.revision=0" "$state_file"
-  grep -Fxq "bundle.source=" "$state_file"
-  grep -Fxq "bundle.gateEntryCount=0" "$state_file"
-  grep -Fxq "bundle.l4RuleCount=0" "$state_file"
-  grep -Fxq "bundle.protocolRuleCount=0" "$state_file"
+ui_point() {
+  python3 - "$@" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+path, label, scope = sys.argv[1:]
+tree = ET.parse(path)
+roots = (tree.findall(".//*[@class='android.widget.Spinner']")
+         if scope == "spinner" else [tree.getroot()])
+for root in roots:
+    for node in root.iter("node"):
+        if node.get("enabled") == "true" and node.get("text") == label:
+            x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+            if x2 > x1 and y2 - y1 >= 40:
+                print((x1 + x2) // 2, (y1 + y2) // 2)
+                sys.exit(0)
+sys.exit(1)
+PY
 }
 
-assert_policy_bundle_preserved() {
-  local before_file="$1"
-  local after_file="$2"
-  grep '^bundle\.' "$before_file" | sort >"${before_file}.bundle"
-  grep '^bundle\.' "$after_file" | sort >"${after_file}.bundle"
-  diff -u "${before_file}.bundle" "${after_file}.bundle"
-}
-
-first_bindable_subject() {
-  projection_properties \
-    | awk -F= '
-      {
-        if (match($1, /^selectableRows\.([0-9]+)\./)) {
-          idx = substr($1, RSTART + 15, RLENGTH - 16)
-          field = substr($1, RSTART + RLENGTH)
-          seen[idx] = 1
-          if (field == "subjectId") {
-            value = $2
-            gsub(/\\:/, ":", value)
-            subject[idx] = value
-          } else if (field == "availability") {
-            availability[idx] = $2
-          } else if (field == "bound") {
-            bound[idx] = $2
-          } else if (field == "productStateValid") {
-            valid[idx] = $2
-          }
-        }
-      }
-      END {
-        for (i = 0; i < 1024; i++) {
-          uid_value = subject[i]
-          if (uid_value !~ /^android[.]uid:[0-9]+$/) {
-            continue
-          }
-          sub(/^android[.]uid:/, "", uid_value)
-          app_id = uid_value % 100000
-          if (app_id >= 10000 && availability[i] == "available" && bound[i] == "false" && valid[i] == "true") {
-            print subject[i]
-            exit
-          }
-        }
-      }'
-}
-
-subject_bound_state() {
-  local subject_id="$1"
-  projection_properties \
-    | awk -F= -v subject_id="$subject_id" '
-      {
-        if (match($1, /^selectableRows\.([0-9]+)\./)) {
-          idx = substr($1, RSTART + 15, RLENGTH - 16)
-          field = substr($1, RSTART + RLENGTH)
-          seen[idx] = 1
-          if (field == "subjectId") {
-            value = $2
-            gsub(/\\:/, ":", value)
-            subject[idx] = value
-          } else if (field == "bound") {
-            bound[idx] = $2
-          }
-        }
-      }
-      END {
-        matched = 0
-        for (i = 0; i < 1024; i++) {
-          if (seen[i] && subject[i] == subject_id) {
-            matched = 1
-            if (bound[i] == "true") {
-              print "true"
-              exit
-            }
-          }
-        }
-        print matched ? "false" : "UNKNOWN"
-      }'
-}
-
-wait_subject_bound_state() {
-  local subject_id="$1"
-  local expected="$2"
-  for _ in $(seq 1 45); do
-    adb_cmd shell am start -n "$ACTIVITY" >/dev/null 2>&1 || true
-    if [[ "$(subject_bound_state "$subject_id")" == "$expected" ]]; then
-      return 0
+tap_ui_text() {
+  local label="$1" evidence="$2" point x y
+  for _ in {1..5}; do
+    read_ui "$evidence"
+    if point="$(ui_point "$evidence" "$label" any)"; then
+      read -r x y <<<"$point"
+      adb_cmd shell input tap "$x" "$y" >/dev/null
+      return
     fi
+  done
+  echo "Missing visible control: $label ($evidence)" >&2
+  return 1
+}
+
+open_controls() {
+  # NEW_TASK | CLEAR_TASK: recreate the Activity without stopping :runtime.
+  adb_cmd shell am start -f 0x10008000 -n "$ACTIVITY"
+}
+
+rule_request() {
+  local label="$1" generation="$2" output="$3"
+  local old observed state key
+  old="$(app_file_cat "$RULE_STATUS_PATH" | tr -d '\r' | snapshot_value_from queryElapsedMillis || true)"
+  open_controls >"$output.intent.log"
+  tap_ui_text "$label" "$output.ui.xml"
+  for _ in {1..20}; do
+    state="$(app_file_cat "$RULE_STATUS_PATH" | tr -d '\r')"
+    printf '%s\n' "$state" >"$output"
+    observed="$(snapshot_value_from queryElapsedMillis <<<"$state" || true)"
+    if [[ -n "$observed" && "$observed" != "$old" ]] \
+        && grep -Fxq "generation=$generation" <<<"$state"; then
+      for key in transportCode result saveError compileError; do
+        grep -Fxq "$key=0" <<<"$state" || { cat "$output" >&2; return 1; }
+      done
+      return
+    fi
+    sleep 1
+  done
+  cat "$output" >&2
+  return 1
+}
+
+rule_identity() {
+  grep -E '^(savedRevision|activeRevision|savedRuleVersion|activeRuleVersion|present|uid|action)=' "$1"
+}
+
+assert_live_rule_preserved() {
+  local generation="$1" output="$2"
+  rule_request "Query" "$generation" "$output"
+  rule_identity "$output" >"$output.identity"
+  cmp "$RESULT_DIR/root-start/rule.identity" "$output.identity"
+}
+
+wait_profile_preference() {
+  local wanted="$1" output="$2" saved
+  for _ in {1..10}; do
+    saved="$(app_file_cat "$PROFILE_PREFERENCE_PATH" | tr -d '\r')"
+    printf '%s\n' "$saved" >"$output"
+    [[ "$saved" != "$wanted" ]] || return 0
     sleep 1
   done
   return 1
 }
 
-unbind_bound_subject() {
-  if [[ -z "$S70_BOUND_SUBJECT" ]]; then
-    return
+isolate_rule_configuration() {
+  local directory pending backup
+  directory="$(shell_single_quote "$(app_file_path files/rule-configuration)")"
+  pending="$(adb_su "mktemp -d $(shell_single_quote "$(app_file_path files)")/.s70-rules.XXXXXXXX" | tr -d '\r')"
+  backup="$(shell_single_quote "$pending")"
+  adb_su "if [ -e $directory ]; then mv -- $directory $backup/; fi"
+  rule_backup="$pending"
+  kv "rules.recoveryDirectory" "$rule_backup"
+}
+
+restore_rule_configuration() {
+  local directory backup
+  directory="$(shell_single_quote "$(app_file_path files/rule-configuration)")"
+  backup="$(shell_single_quote "$rule_backup")"
+  adb_su "rm -rf -- $directory && if [ -e $backup/rule-configuration ]; then mv -- $backup/rule-configuration $directory; fi" || return 1
+  rule_backup=""
+  adb_su "rmdir -- $backup"
+}
+
+backup_profile_preference() {
+  local target saved
+  target="$(shell_single_quote "$(app_file_path "$PROFILE_PREFERENCE_PATH")")"
+  saved="$(shell_single_quote "$rule_backup/selected-runtime-profile")"
+  profile_backup="$(adb_su "if [ -e $target ]; then cp -p -- $target $saved && echo present; else echo absent; fi" | tr -d '\r')"
+  [[ "$profile_backup" == "present" || "$profile_backup" == "absent" ]]
+  kv "profile.preferenceOriginal" "$profile_backup"
+}
+
+restore_profile_preference() {
+  local target saved pending
+  target="$(shell_single_quote "$(app_file_path "$PROFILE_PREFERENCE_PATH")")"
+  saved="$(shell_single_quote "$rule_backup/selected-runtime-profile")"
+  pending="$(shell_single_quote "$rule_backup/selected-runtime-profile.restore")"
+  if [[ "$profile_backup" == "present" ]]; then
+    adb_su "cp -p -- $saved $pending && mv -fT -- $pending $target &&
+            cmp -s -- $saved $target && rm -- $saved" || return 1
+  else
+    adb_su "rm -f -- $target && [ ! -e $target ]" || return 1
   fi
-  adb_cmd shell am start -n "$ACTIVITY" \
-    --es debugUnbindApplicationSubject "$S70_BOUND_SUBJECT" >/dev/null 2>&1 || true
-  wait_subject_bound_state "$S70_BOUND_SUBJECT" "false" >/dev/null 2>&1 || true
-  S70_BOUND_SUBJECT=""
+  kv "profile.preferenceRestore" "PASS ($profile_backup)"
+  profile_backup=""
 }
 
 disable_cleanup_fault() {
@@ -294,12 +328,30 @@ disable_cleanup_fault() {
 }
 
 cleanup() {
-  if [[ "$S70_CLEANUP_ON_EXIT" != "1" ]]; then
-    return
+  local result=$? safe_to_restore_rules=0
+  adb_cmd shell rm -f "$UI_DUMP" >/dev/null 2>&1 || true
+  if [[ -n "$rule_backup" ]]; then
+    if [[ "$S70_CLEANUP_ON_EXIT" == "1" ]]; then
+      disable_cleanup_fault
+      if stop_runtime "$RESULT_DIR/exit-stop" >/dev/null &&
+          assert_no_native_residue "$RESULT_DIR/exit-stop/native-residue" &&
+          adb_cmd shell am force-stop "$PACKAGE" >/dev/null; then
+        safe_to_restore_rules=1
+      fi
+    fi
+    if [[ -n "$profile_backup" ]] && ! restore_profile_preference; then
+      echo "Profile preference restoration failed ($profile_backup); recovery directory: $rule_backup" >&2
+      result=1
+    fi
+    if [[ "$safe_to_restore_rules" == "1" && -z "$profile_backup" ]]; then
+      restore_rule_configuration || result=1
+    fi
+    if [[ -n "$rule_backup" ]]; then
+      echo "Saved RuleConfiguration recovery directory: $rule_backup" >&2
+      result=1
+    fi
   fi
-  disable_cleanup_fault
-  unbind_bound_subject
-  adb_cmd shell am start -n "$ACTIVITY" --ez runtimeStop true >/dev/null 2>&1 || true
+  exit "$result"
 }
 trap cleanup EXIT
 
@@ -373,65 +425,51 @@ if [[ "$S70_INSTALL_APK" == "1" ]]; then
   kv "install.result" "PASS"
 fi
 disable_cleanup_fault
+stop_runtime "$RESULT_DIR/initial-stop" >/dev/null
+assert_no_native_residue "$RESULT_DIR/initial-stop/native-residue"
 adb_cmd shell am force-stop "$PACKAGE" >/dev/null
-
-section "product_state_seed"
-if [[ "$S70_EXERCISE_BINDING" == "1" ]]; then
-  adb_cmd shell am start -n "$ACTIVITY" >"${RESULT_DIR}/product-state.seed-query.intent.log" 2>&1
-  bind_subject=""
-  for _ in $(seq 1 30); do
-    projection_properties >"${RESULT_DIR}/product-state.projection.before-bind"
-    bind_subject="$(first_bindable_subject || true)"
-    if [[ -n "$bind_subject" ]]; then
-      break
-    fi
-    sleep 1
-  done
-  if [[ -z "$bind_subject" ]]; then
-    kv "productState.binding" "UNAVAILABLE"
-    kv "productState.reason" "no_bindable_projected_application_subject"
-  else
-    kv "productState.bindingSubject" "$bind_subject"
-    adb_cmd shell am start -n "$ACTIVITY" \
-      --es debugBindApplicationSubject "$bind_subject" \
-      >"${RESULT_DIR}/product-state.bind.intent.log" 2>&1
-    if wait_subject_bound_state "$bind_subject" "true"; then
-      S70_BOUND_SUBJECT="$bind_subject"
-      product_state_properties >"${RESULT_DIR}/product-state.after-bind"
-      assert_product_state_bound_subject "$bind_subject" \
-        "${RESULT_DIR}/product-state.after-bind"
-      kv "productState.binding" "PASS"
-      kv "productState.policyBundleBaseline" "RECORDED"
-    else
-      kv "productState.binding" "FAIL"
-      exit 1
-    fi
-  fi
-else
-  kv "productState.binding" "SKIPPED"
-fi
-# The product-state seed opens DebugControlActivity but does not start a runtime.
-# Close that UI process before lifecycle control so the first runtimeStart is a
-# fresh Activity launch with no top-instance delivery ambiguity.
-adb_cmd shell am force-stop "$PACKAGE" >/dev/null
+isolate_rule_configuration
+backup_profile_preference
 
 section "root_start"
 root_state="$(start_profile root "${RESULT_DIR}/root-start")"
-printf '%s\n' "$root_state" | grep -Fxq "adapterReadiness=root-nfqueue"
-root_pid="$(printf '%s\n' "$root_state" | snapshot_value_from pid)"
+printf '%s\n' "$root_state" | grep -Fxq "adapterReadiness=root-nfqueue-tcp-udp-echo-dualstack-q2w2"
+root_pid="$(vpp_pid)"
 root_generation="$(printf '%s\n' "$root_state" | snapshot_value_from generation)"
 pid_alive "$root_pid"
 kv "root.start" "PASS"
 kv "root.pid" "$root_pid"
 kv "root.generation" "$root_generation"
+section "online_rule_baseline"
+rule_request "Query" "$root_generation" "$RESULT_DIR/root-start/rule.before"
+grep -Fxq "present=0" "$RESULT_DIR/root-start/rule.before"
+rule_request "Allow UDP" "$root_generation" "$RESULT_DIR/root-start/rule.submitted"
+rule_request "Query" "$root_generation" "$RESULT_DIR/root-start/rule.online"
+rule_applied="$RESULT_DIR/root-start/rule.online"
+grep -Fxq "present=1" "$rule_applied"
+grep -Fxq "action=1" "$rule_applied"
+rule_revision="$(snapshot_value_from activeRevision <"$rule_applied")"
+rule_version="$(snapshot_value_from activeRuleVersion <"$rule_applied")"
+[[ "$rule_revision" =~ ^[1-9][0-9]*$ && "$rule_version" =~ ^[1-9][0-9]*$ ]]
+[[ "$rule_revision" != "$(snapshot_value_from activeRevision <"$RESULT_DIR/root-start/rule.before")" ]]
+grep -Fxq "savedRevision=$rule_revision" "$rule_applied"
+grep -Fxq "savedRuleVersion=$rule_version" "$rule_applied"
+rule_identity "$RESULT_DIR/root-start/rule.submitted" >"$RESULT_DIR/root-start/rule.submitted.identity"
+rule_identity "$rule_applied" >"$RESULT_DIR/root-start/rule.identity"
+cmp "$RESULT_DIR/root-start/rule.submitted.identity" "$RESULT_DIR/root-start/rule.identity"
+record_rule_configuration "${RESULT_DIR}/root-start/rules.conf"
+kv "rules.activeRevision" "$rule_revision"
+kv "rules.activeRuleVersion" "$rule_version"
 
 section "switch_root_to_vpn"
 vpn_state="$(start_profile vpn "${RESULT_DIR}/switch-root-to-vpn")"
-vpn_pid="$(printf '%s\n' "$vpn_state" | snapshot_value_from pid)"
+vpn_pid="$(vpp_pid)"
 vpn_generation="$(printf '%s\n' "$vpn_state" | snapshot_value_from generation)"
 [[ "$vpn_pid" != "$root_pid" ]]
 assert_pid_gone "$root_pid" "${RESULT_DIR}/switch-root-to-vpn/root-pid.after-switch"
 assert_tun0_present "${RESULT_DIR}/switch-root-to-vpn/tun0.running"
+assert_rule_configuration_preserved "${RESULT_DIR}/switch-root-to-vpn/rules.conf"
+assert_live_rule_preserved "$vpn_generation" "$RESULT_DIR/switch-root-to-vpn/rule.online"
 kv "switch.rootToVpn" "PASS"
 kv "vpn.pid" "$vpn_pid"
 kv "vpn.generation" "$vpn_generation"
@@ -445,7 +483,7 @@ recreated_state="$(read_snapshot)"
 printf '%s\n' "$recreated_state" >"${RESULT_DIR}/activity-recreate.snapshot"
 grep -Fxq "state=running" <<<"$recreated_state"
 grep -Fxq "profile=vpn" <<<"$recreated_state"
-recreated_pid="$(printf '%s\n' "$recreated_state" | snapshot_value_from pid)"
+recreated_pid="$(vpp_pid)"
 recreated_generation="$(printf '%s\n' "$recreated_state" | snapshot_value_from generation)"
 [[ "$recreated_pid" == "$vpn_pid" && "$recreated_generation" == "$vpn_generation" ]]
 pid_alive "$vpn_pid"
@@ -462,7 +500,7 @@ app_pid="$(process_pid "$PACKAGE" || true)"
 service_pid_before="$(process_pid "${PACKAGE}:runtime" || true)"
 kv "appProcessDeath.appPid" "$app_pid"
 kv "appProcessDeath.runtimeServicePidBefore" "${service_pid_before:-UNKNOWN}"
-adb_cmd shell su 0 sh -c "kill -KILL $app_pid" \
+adb_su "kill -KILL $app_pid" \
   >"${RESULT_DIR}/app-process-death.kill.log" 2>&1
 assert_pid_gone "$app_pid" "${RESULT_DIR}/app-process-death/app-pid.after-kill"
 pid_alive "$vpn_pid"
@@ -478,21 +516,45 @@ app_death_state="$(read_snapshot)"
 printf '%s\n' "$app_death_state" >"${RESULT_DIR}/app-process-death/snapshot.after-query"
 grep -Fxq "state=running" <<<"$app_death_state"
 grep -Fxq "profile=vpn" <<<"$app_death_state"
-[[ "$(printf '%s\n' "$app_death_state" | snapshot_value_from pid)" == "$vpn_pid" ]]
+[[ "$(vpp_pid)" == "$vpn_pid" ]]
 [[ "$(printf '%s\n' "$app_death_state" | snapshot_value_from generation)" == "$vpn_generation" ]]
 kv "appProcessDeath.result" "PASS"
 
 section "switch_vpn_to_root"
 root2_state="$(start_profile root "${RESULT_DIR}/switch-vpn-to-root")"
-root2_pid="$(printf '%s\n' "$root2_state" | snapshot_value_from pid)"
+root2_pid="$(vpp_pid)"
 root2_generation="$(printf '%s\n' "$root2_state" | snapshot_value_from generation)"
 [[ "$root2_pid" != "$vpn_pid" ]]
 assert_pid_gone "$vpn_pid" "${RESULT_DIR}/switch-vpn-to-root/vpn-pid.after-switch"
 assert_no_tun0_residue "${RESULT_DIR}/switch-vpn-to-root/tun0.after-switch"
 assert_no_connectivity_residue "${RESULT_DIR}/switch-vpn-to-root/connectivity.after-switch"
+assert_rule_configuration_preserved "${RESULT_DIR}/switch-vpn-to-root/rules.conf"
+assert_live_rule_preserved "$root2_generation" "$RESULT_DIR/switch-vpn-to-root/rule.online"
 kv "switch.vpnToRoot" "PASS"
 kv "root2.pid" "$root2_pid"
 kv "root2.generation" "$root2_generation"
+
+section "select_profile_without_switching"
+mkdir -p "$RESULT_DIR/pause"
+# Select VPN while Root runs, so neither the running profile nor its fallback
+# can satisfy the persisted selection readback after reopening.
+open_controls >"$RESULT_DIR/pause/profile-select.intent.log"
+for _ in {1..10}; do
+  read_ui "$RESULT_DIR/pause/profile-before.ui.xml"
+  if ui_point "$RESULT_DIR/pause/profile-before.ui.xml" "VPN" spinner >/dev/null ||
+      ui_point "$RESULT_DIR/pause/profile-before.ui.xml" "Root" spinner >/dev/null; then
+    break
+  fi
+done
+if ui_point "$RESULT_DIR/pause/profile-before.ui.xml" "VPN" spinner >/dev/null; then
+  tap_ui_text "VPN" "$RESULT_DIR/pause/profile-menu.ui.xml"
+  tap_ui_text "Root" "$RESULT_DIR/pause/profile-root.ui.xml"
+  wait_profile_preference root "$RESULT_DIR/pause/profile-root.saved"
+fi
+tap_ui_text "Root" "$RESULT_DIR/pause/profile-menu.ui.xml"
+tap_ui_text "VPN" "$RESULT_DIR/pause/profile-vpn.ui.xml"
+wait_profile_preference vpn "$RESULT_DIR/pause/profile-before.saved"
+grep -Fxq "profile=root" <<<"$(read_snapshot)"
 
 section "pause_cleanup"
 paused_state="$(pause_runtime "${RESULT_DIR}/pause")"
@@ -506,29 +568,35 @@ assert_no_native_residue "${RESULT_DIR}/pause/native-residue.after-stop"
 kv "pause.result" "PASS"
 kv "pause.profilePreserved" "root"
 kv "reason.userPause" "user_pause"
-if [[ -n "$S70_BOUND_SUBJECT" ]]; then
-  product_state_properties >"${RESULT_DIR}/pause/product-state.after-stop"
-  grep -Fxq "selectedProfile=root" "${RESULT_DIR}/pause/product-state.after-stop"
-  assert_product_state_bound_subject "$S70_BOUND_SUBJECT" \
-    "${RESULT_DIR}/pause/product-state.after-stop"
-  assert_policy_bundle_preserved "${RESULT_DIR}/product-state.after-bind" \
-    "${RESULT_DIR}/pause/product-state.after-stop"
-  kv "pause.bindingPreserved" "PASS"
-  kv "pause.policyPreserved" "PASS"
-  kv "pause.lastSuccessfulPolicyPreserved" "PASS"
-else
-  kv "pause.bindingPreserved" "UNAVAILABLE"
-  kv "pause.policyPreserved" "UNAVAILABLE"
-  kv "pause.lastSuccessfulPolicyPreserved" "UNAVAILABLE"
+assert_rule_configuration_preserved "${RESULT_DIR}/pause/rules.conf"
+wait_profile_preference vpn "$RESULT_DIR/pause/profile-after.saved"
+previous_service_pid="$(process_pid "${PACKAGE}:runtime" || true)"
+adb_cmd shell am force-stop "$PACKAGE" >/dev/null
+if [[ -n "$previous_service_pid" ]]; then
+  assert_pid_gone "$previous_service_pid" "$RESULT_DIR/pause/runtime-service.after-stop"
 fi
+adb_cmd shell am start -n "$ACTIVITY" >"$RESULT_DIR/pause/reopen.intent.log"
+for _ in {1..10}; do
+  read_ui "$RESULT_DIR/pause/reopened.ui.xml"
+  if ui_point "$RESULT_DIR/pause/reopened.ui.xml" "VPN" spinner >/dev/null; then
+    break
+  fi
+done
+ui_point "$RESULT_DIR/pause/reopened.ui.xml" "VPN" spinner >/dev/null
+wait_profile_preference vpn "$RESULT_DIR/pause/profile-reopened.saved"
+grep -Fxq "state=stopped" <<<"$(read_snapshot)"
+kv "pause.preferenceReopened" "vpn"
 
 section "cleanup_fault_reason"
+fault_state="$(start_profile root "${RESULT_DIR}/fault-start")"
+fault_pid="$(vpp_pid)"
+fault_generation="$(printf '%s\n' "$fault_state" | snapshot_value_from generation)"
+assert_live_rule_preserved "$fault_generation" "$RESULT_DIR/fault-start/rule.after-pause"
+kv "pause.lastSuccessfulPolicyPreserved" "PASS"
 if [[ "$S70_APK_VARIANT" != "debug" ]]; then
   # runtimeCleanupFault is a debug fault-injection seam. Non-debug APKs
   # still prove the user-facing lifecycle path here, but must not depend on
   # debug-only injected cleanup failures.
-  fault_state="$(start_profile root "${RESULT_DIR}/fault-start")"
-  fault_pid="$(printf '%s\n' "$fault_state" | snapshot_value_from pid)"
   stop_runtime "${RESULT_DIR}/cleanup-fault/non-debug-stop" >/dev/null
   mkdir -p "${RESULT_DIR}/cleanup-fault"
   assert_pid_gone "$fault_pid" "${RESULT_DIR}/cleanup-fault/root-pid.after-non-debug-stop"
@@ -544,8 +612,6 @@ if [[ "$S70_APK_VARIANT" != "debug" ]]; then
     kv "cleanupFault.result" "SKIPPED_RELEASE_CANDIDATE"
   fi
 else
-  fault_state="$(start_profile root "${RESULT_DIR}/fault-start")"
-  fault_pid="$(printf '%s\n' "$fault_state" | snapshot_value_from pid)"
   adb_cmd shell am start -n "$ACTIVITY" --ez runtimeCleanupFault true \
     >"${RESULT_DIR}/cleanup-fault.enable.intent.log" 2>&1
   adb_cmd shell am start -n "$ACTIVITY" --ez runtimeStop true \
@@ -571,8 +637,8 @@ adb_cmd shell am force-stop "$PACKAGE" >/dev/null
 
 section "runtime_crash_restart"
 crash_state="$(start_profile root "${RESULT_DIR}/crash-start")"
-crash_pid="$(printf '%s\n' "$crash_state" | snapshot_value_from pid)"
-adb_cmd shell su 0 sh -c "kill -KILL $crash_pid" \
+crash_pid="$(vpp_pid)"
+adb_su "kill -KILL $crash_pid" \
   >"${RESULT_DIR}/runtime-crash.kill.log" 2>&1
 crash_recovered=0
 crash_mode=""
@@ -594,7 +660,7 @@ for _ in $(seq 1 30); do
         && grep -Fxq "profile=root" <<<"$state" \
         && grep -Fxq "health=ok" <<<"$state" \
         && grep -Fxq "coreHealth=ok" <<<"$state"; then
-      candidate_pid="$(printf '%s\n' "$state" | snapshot_value_from pid)"
+      candidate_pid="$(vpp_pid || true)"
       if [[ "$candidate_pid" =~ ^[0-9]+$ && "$candidate_pid" != "$crash_pid" ]]; then
         crash_recovered=1
         crash_mode="automatic-new-owner"
@@ -615,7 +681,7 @@ printf 'crashRecoveryMode=%s\ncrashRecoveredPid=%s\n' \
 stop_runtime "${RESULT_DIR}/runtime-crash/auto-owner-stop" >/dev/null
 assert_no_native_residue "${RESULT_DIR}/runtime-crash/native-residue.after-recovery"
 restart_state="$(start_profile root "${RESULT_DIR}/restart-after-crash")"
-restart_pid="$(printf '%s\n' "$restart_state" | snapshot_value_from pid)"
+restart_pid="$(vpp_pid)"
 pid_alive "$restart_pid"
 stop_runtime "${RESULT_DIR}/restart-after-crash-stop" >/dev/null
 assert_pid_gone "$restart_pid" "${RESULT_DIR}/restart-after-crash/root-pid.after-stop"
@@ -627,7 +693,7 @@ kv "restartAfterCrash.result" "PASS"
 section "doze_baseline"
 mkdir -p "${RESULT_DIR}/doze"
 doze_state="$(start_profile root "${RESULT_DIR}/doze-start")"
-doze_pid="$(printf '%s\n' "$doze_state" | snapshot_value_from pid)"
+doze_pid="$(vpp_pid)"
 adb_cmd shell dumpsys deviceidle >"${RESULT_DIR}/doze.before" 2>&1 || true
 kv "doze.forceIdleRequested" "$S70_DOZE_FORCE_IDLE"
 if [[ "$S70_DOZE_FORCE_IDLE" == "1" ]]; then
@@ -645,7 +711,7 @@ if [[ "$S70_DOZE_FORCE_IDLE" == "1" ]]; then
     printf '%s\n' "$after_doze_state" >"${RESULT_DIR}/doze.snapshot.after"
     grep -Fxq "state=running" <<<"$after_doze_state"
     grep -Fxq "profile=root" <<<"$after_doze_state"
-    [[ "$(printf '%s\n' "$after_doze_state" | snapshot_value_from pid)" == "$doze_pid" ]]
+    [[ "$(vpp_pid)" == "$doze_pid" ]]
     pid_alive "$doze_pid"
     kv "doze.result" "PASS"
   else
@@ -665,7 +731,7 @@ kv "reboot.defaultForced" "$S70_RUN_REBOOT"
 if [[ "$S70_RUN_REBOOT" == "1" ]]; then
   mkdir -p "${RESULT_DIR}/reboot"
   reboot_state="$(start_profile root "${RESULT_DIR}/reboot-start")"
-  reboot_pid="$(printf '%s\n' "$reboot_state" | snapshot_value_from pid)"
+  reboot_pid="$(vpp_pid)"
   kv "reboot.prePid" "$reboot_pid"
   adb_cmd reboot >"${RESULT_DIR}/reboot.command.log" 2>&1 || true
   sleep 5
@@ -704,7 +770,7 @@ if [[ "$S70_RUN_REBOOT" == "1" ]]; then
     exit 1
   }
   reboot_restart_state="$(start_profile root "${RESULT_DIR}/reboot-manual-restart")"
-  reboot_restart_pid="$(printf '%s\n' "$reboot_restart_state" | snapshot_value_from pid)"
+  reboot_restart_pid="$(vpp_pid)"
   pid_alive "$reboot_restart_pid"
   stop_runtime "${RESULT_DIR}/reboot-manual-restart-stop" >/dev/null
   assert_pid_gone "$reboot_restart_pid" "${RESULT_DIR}/reboot/root-pid.after-manual-stop"
@@ -723,6 +789,9 @@ grep -Fxq "state=stopped" <<<"$final_state"
 assert_no_tun0_residue "${RESULT_DIR}/final-cleanup/tun0.after-stop"
 assert_no_connectivity_residue "${RESULT_DIR}/final-cleanup/connectivity.after-stop"
 assert_no_native_residue "${RESULT_DIR}/final-cleanup/native-residue.after-stop"
+adb_cmd shell am force-stop "$PACKAGE" >/dev/null
+restore_profile_preference
+restore_rule_configuration
 kv "finalCleanup.result" "PASS"
 
 section "matrix_result"

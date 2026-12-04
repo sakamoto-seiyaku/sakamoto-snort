@@ -35,7 +35,7 @@ def main():
     run = args.run.resolve()
     result = json.loads((run / 'result.json').read_text())
     assert result['status'] == 'RAW_COMPLETE' and result['fragment_only']
-    assert result['runner_sha256'] == digest(ROOT / 'tests/device/s231-pixel-fragments.py')
+    assert result['runner_sha256'] == digest(ROOT / 'tests/archive/device-legacy-202612/s231-pixel-fragments.py')
     assert result['oracle_sha256'] == digest(ROOT / 'tests/device/s231-fragment-verify.py')
     assert result['cli_helper_sha256'] == digest(ROOT / 'tests/device/s233-fail-open.py')
     owner_cpus = list(map(int, result['worker_cpus'].split(',')))

@@ -1,9 +1,9 @@
 # Android Runtime incubator
 
 Current capabilities and qualification are mapped in [the current mainline](../../docs/current/README.md).
-The stage/build instructions below remain the Android entrypoint. The old
-Activity/AppDetail ingestion has no current Product producer; see the
-[channel audit](../../docs/reviews/2026-11-01_ACTIVITY_CHANNEL_GAP.md) before reusing its UI tests.
+The stage/build instructions below remain the Android entrypoint. For current
+observation verification, use the [core regression runner](../../tests/README.md)
+and the shared Rust query API.
 
 > **Current state:** Legacy ADR-0008 (now [ADR-0001](../../docs/adr/0001-arch-vpp-c-datapath-no-cpp.md)) removed the C++ daemon and its APK artifact.
 > S171-S196 now provide the VPP-native Product Core runtime and lifecycle
@@ -15,9 +15,9 @@ Activity/AppDetail ingestion has no current Product producer; see the
 It is separate from `experiments/vpp-nfq-poc/android/vpn-lite/`, which remains
 migration evidence and a disposable harness.
 
-`RuntimeService` is the sole lifecycle authority. `DebugControlActivity` only
-sends the versioned `android-runtime-control/v1` start/query/stop request and
-renders the durable bounded snapshot. Root and VPN select one profile-owned VPP
+`RuntimeService` is the sole lifecycle authority. `DebugControlActivity` sends
+versioned lifecycle and online rule requests and reads the runtime and observation
+projections. Root and VPN select one profile-owned VPP
 core directory and one artifact identity contract; only one profile can be
 active at a time. S171-S196 evidence covers the current Root/VPN Product Core
 adapter and lifecycle contracts; release/OEM/long-soak claims remain separate.
@@ -50,9 +50,7 @@ cache. Packaging, version-code allocation and signing run for each APK.
 
 Host contract coverage is in `tests/android/android-runtime-contract-test.sh`.
 
-SAKAMOTO-50 begins the Local Product Backend boundary in this active app:
-`RuntimeService` owns the backend-side Product Store writer, selected
-Runtime Profile persistence, complete-Linux-UID `ApplicationSubjectId`, and
-the PackageManager-backed Application Catalog provider seam. `ProductStateStore`
-persists policy/config state under `product-state/`; bounded Activity uses a
-separate lossy repository seam and must not become policy/config authority.
+Root and VPN share one [VPP-owned rule configuration](../../docs/interfaces/T01_RULE_CONFIGURATION.md).
+The Activity uses PackageManager and LauncherApps to display applications by full Linux UID;
+network access controls read and change the online RuleConfiguration. The service stores the
+selected runtime profile separately from rules and from the running profile snapshot.

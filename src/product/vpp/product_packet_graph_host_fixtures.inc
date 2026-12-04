@@ -164,19 +164,7 @@ product_packet_graph_policy_fixture_cli (vlib_main_t *vm,
     .source_address = { 0x0a, 0, 0, 1 },
     .destination_address = { 0x0a, 0, 0, 2 },
   };
-  product_packet_graph_gate_entry_t gate_entry = {
-    .rule_id = UINT64_C (192001),
-    .uid = PRODUCT_GRAPH_POLICY_FIXTURE_UID,
-    .network_context_id = PRODUCT_GRAPH_POLICY_FIXTURE_CONTEXT,
-    .ifindex = PRODUCT_L4_POLICY_IFINDEX_ANY,
-    .source_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY,
-    .source_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY,
-    .destination_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY,
-    .destination_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY,
-    .action = PRODUCT_L4_POLICY_ACTION_DROP,
-    .reason_id = UINT32_C (19201),
-  };
-  product_packet_graph_policy_bundle_t bundle = { 0 };
+  product_packet_graph_rule_snapshot_t snapshot = { 0 };
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   (void) command;
 
@@ -250,15 +238,8 @@ product_packet_graph_policy_fixture_cli (vlib_main_t *vm,
       return clib_error_return (0, "policy fixture setup rejected");
     }
 
-  bundle.generation = graph->generation;
-  if (strcmp ((char *) fixture, "gate-drop") == 0)
-    {
-      bundle.revision = UINT64_C (19201);
-      bundle.snapshot_hash = UINT64_C (0x19201);
-      bundle.gate_entries = &gate_entry;
-      bundle.gate_entry_count = 1;
-    }
-  else if (strcmp ((char *) fixture, "l4-drop") == 0
+  snapshot.generation = graph->generation;
+  if (strcmp ((char *) fixture, "l4-drop") == 0
            || strcmp ((char *) fixture, "l4-allow") == 0
            || strcmp ((char *) fixture, "l4-no-match") == 0)
     {
@@ -266,43 +247,43 @@ product_packet_graph_policy_fixture_cli (vlib_main_t *vm,
         l4_rule.action = PRODUCT_L4_POLICY_ACTION_ALLOW;
       if (strcmp ((char *) fixture, "l4-no-match") == 0)
         l4_rule.source_address[3] = 0x99;
-      bundle.revision = UINT64_C (19202);
-      bundle.snapshot_hash = UINT64_C (0x19202);
-      bundle.l4_rules = &l4_rule;
-      bundle.l4_rule_count = 1;
+      snapshot.revision = UINT64_C (19202);
+      snapshot.snapshot_hash = UINT64_C (0x19202);
+      snapshot.l4_rules = &l4_rule;
+      snapshot.l4_rule_count = 1;
     }
   else if (strcmp ((char *) fixture, "empty") == 0)
     {
       /* A valid empty typed view is default-pass, not an invalid envelope. */
-      bundle.revision = UINT64_C (19204);
-      bundle.snapshot_hash = UINT64_C (0x19204);
+      snapshot.revision = UINT64_C (19204);
+      snapshot.snapshot_hash = UINT64_C (0x19204);
     }
   else if (strcmp ((char *) fixture, "l4-matrix") == 0)
     {
-      bundle.revision = UINT64_C (19205);
-      bundle.snapshot_hash = UINT64_C (0x19205);
-      bundle.l4_rules = matrix_rules;
-      bundle.l4_rule_count = 5;
+      snapshot.revision = UINT64_C (19205);
+      snapshot.snapshot_hash = UINT64_C (0x19205);
+      snapshot.l4_rules = matrix_rules;
+      snapshot.l4_rule_count = 5;
     }
   else if (strcmp ((char *) fixture, "clear") == 0)
     {
-      product_packet_graph_clear_gate_policy (UINT64_C (19203),
-                                              UINT64_C (0x19203));
-      bundle.revision = 0;
+      product_policy_snapshot_t active;
+      product_policy_snapshot_acquire (graph, &active);
+      snapshot.revision = active.identity.revision + 1;
+      product_policy_snapshot_release (graph, &active);
+      snapshot.snapshot_hash = UINT64_C (0x19206);
     }
   else
     {
       vec_free (fixture);
       return clib_error_return (
-        0, "expected gate-drop, l4-drop, l4-allow, l4-no-match, empty, "
+        0, "expected l4-drop, l4-allow, l4-no-match, empty, "
            "l4-matrix, or clear");
     }
-  if (bundle.revision != 0
-      && product_packet_graph_publish_policy_bundle (&bundle)
-           != PRODUCT_PACKET_OK)
+  if (product_packet_graph_publish_rule_snapshot (&snapshot) != PRODUCT_PACKET_OK)
     {
       vec_free (fixture);
-      return clib_error_return (0, "typed policy bundle publication rejected");
+      return clib_error_return (0, "rule snapshot publication rejected");
     }
   vlib_cli_output (vm, "policy.fixture=%s", fixture);
   vec_free (fixture);
@@ -312,7 +293,7 @@ product_packet_graph_policy_fixture_cli (vlib_main_t *vm,
 VLIB_CLI_COMMAND (product_packet_graph_policy_fixture_command, static) = {
   .path = PRODUCT_GRAPH_RUN_POLICY_FIXTURE_COMMAND,
   .short_help = PRODUCT_GRAPH_RUN_POLICY_FIXTURE_COMMAND " "
-                "gate-drop|l4-drop|l4-allow|l4-no-match|empty|l4-matrix|clear",
+                "l4-drop|l4-allow|l4-no-match|empty|l4-matrix|clear",
   .function = product_packet_graph_policy_fixture_cli,
   .is_mp_safe = 1,
 };
@@ -386,13 +367,6 @@ product_packet_graph_enable_cli (vlib_main_t *vm, unformat_input_t *input,
   clib_atomic_store_rel_n (&graph->policy_last_revision, 0);
   clib_atomic_store_rel_n (&graph->policy_last_rule_id, 0);
   clib_atomic_store_rel_n (&graph->policy_last_reason_id, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_revision, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_snapshot_hash, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_rule_id, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_subject_uid, UINT32_MAX);
-  clib_atomic_store_rel_n (&graph->gate_policy_network_context_id, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_blocked, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_reason_id, 0);
   clib_atomic_store_rel_n (&graph->gate_table_last_match_revision, 0);
   clib_atomic_store_rel_n (&graph->gate_table_last_match_rule_id, 0);
   clib_atomic_store_rel_n (&graph->gate_table_last_winner_rank, 0);
@@ -1567,392 +1541,6 @@ VLIB_CLI_COMMAND (product_packet_graph_policy_association_fixture_command,
   .path = PRODUCT_GRAPH_RUN_POLICY_ASSOCIATION_FIXTURE_COMMAND,
   .short_help = PRODUCT_GRAPH_RUN_POLICY_ASSOCIATION_FIXTURE_COMMAND,
   .function = product_packet_graph_policy_association_fixture_cli,
-  .is_mp_safe = 1,
-};
-
-static int
-product_packet_graph_gate_table_fixture_vector (
-  const u8 *packet, u32 packet_length, const product_platform_packet_facts_t *platform,
-  u64 origin_obligation_id,
-  product_packet_graph_policy_evaluation_t *evaluation)
-{
-  product_packet_lease_t lease;
-  product_packet_result_t result;
-
-  result = product_packet_graph_association_prepare_lease (
-    packet, packet_length, platform, origin_obligation_id, &lease);
-  if (result != PRODUCT_PACKET_OK)
-    return 0;
-  result = product_packet_graph_policy_stage (&lease, evaluation);
-  if (result != PRODUCT_PACKET_OK)
-    return 0;
-  if (lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE)
-    {
-      result = product_packet_set_terminal (
-        &lease, PRODUCT_PACKET_INTENT_PASS_ADAPTER);
-      if (result != PRODUCT_PACKET_OK)
-        return 0;
-    }
-  return product_packet_settle (&lease) == PRODUCT_PACKET_OK;
-}
-
-static clib_error_t *
-product_packet_graph_gate_table_fixture_cli (
-  vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *command)
-{
-  static const u8 ip6_a[16] = {
-    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
-  };
-  static const u8 ip6_b[16] = {
-    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
-  };
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_packet_graph_gate_entry_t gate_rules[6];
-  product_packet_graph_policy_bundle_t bundle;
-  product_packet_graph_gate_status_t drop_status;
-  product_packet_graph_gate_status_t range_status;
-  product_packet_graph_gate_status_t ipv6_status;
-  product_packet_graph_gate_status_t address_status;
-  product_packet_graph_gate_status_t ifindex_status;
-  product_packet_graph_gate_status_t unavailable_status;
-  product_packet_graph_gate_status_t unknown_uid_status;
-  product_packet_graph_gate_status_t unknown_context_status;
-  product_packet_graph_gate_status_t wildcard_status;
-  product_packet_graph_flow_status_t flow_status;
-  product_packet_graph_policy_evaluation_t evaluation;
-  product_platform_packet_facts_t platform = {
-    .uid = PRODUCT_GRAPH_POLICY_FIXTURE_UID,
-    .availability = PRODUCT_PLATFORM_UID_KNOWN | PRODUCT_PLATFORM_IFINDEX_KNOWN | PRODUCT_PLATFORM_CONTEXT_KNOWN,
-    .linux_ifindex = 77,
-    .network_context_id = PRODUCT_GRAPH_POLICY_FIXTURE_CONTEXT,
-    .direction = PRODUCT_PACKET_GRAPH_L4_DIRECTION_OUTPUT,
-  };
-  u8 packet[80];
-  u32 packet_length;
-  int scalar_identity_empty;
-  int drop_ok;
-  int range_ok;
-  int ipv6_ok;
-  int address_ok;
-  int ifindex_ok;
-  int unavailable_ok;
-  int unknown_uid_ok;
-  int unknown_context_ok;
-  int wildcard_ok;
-  int lazy_revision_ok;
-  (void) command;
-
-  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT
-      || !clib_atomic_load_acq_n (&graph->enabled))
-    return clib_error_return (0, "GateTable fixture requires an enabled graph");
-
-  clib_memset (gate_rules, 0, sizeof (gate_rules));
-  gate_rules[0] = (product_packet_graph_gate_entry_t) {
-    .rule_id = UINT64_C (192301),
-    .uid = PRODUCT_GRAPH_POLICY_FIXTURE_UID,
-    .network_context_id = PRODUCT_GRAPH_POLICY_FIXTURE_CONTEXT,
-    .ifindex = 77,
-    .priority = 10,
-    .order = 0,
-    .reason_id = UINT32_C (19301),
-    .source_port_first = 12345,
-    .source_port_last = 12345,
-    .destination_port_first = 443,
-    .destination_port_last = 443,
-    .family = PRODUCT_L4_POLICY_FAMILY_IPV4,
-    .protocol = PRODUCT_L4_POLICY_PROTOCOL_TCP,
-    .direction = PRODUCT_L4_POLICY_DIRECTION_OUTPUT,
-    .source_prefix_length = 32,
-    .destination_prefix_length = 32,
-    .action = PRODUCT_L4_POLICY_ACTION_DROP,
-  };
-  gate_rules[0].source_address[0] = 0x0a;
-  gate_rules[0].source_address[3] = 1;
-  gate_rules[0].destination_address[0] = 0x0a;
-  gate_rules[0].destination_address[3] = 2;
-  gate_rules[1] = gate_rules[0];
-  gate_rules[1].rule_id = UINT64_C (192302);
-  gate_rules[1].order = 1;
-  gate_rules[1].reason_id = UINT32_C (19302);
-  gate_rules[1].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-  gate_rules[2] = gate_rules[0];
-  gate_rules[2].rule_id = UINT64_C (192303);
-  gate_rules[2].priority = 20;
-  gate_rules[2].order = 0;
-  gate_rules[2].reason_id = UINT32_C (19303);
-  gate_rules[2].family = PRODUCT_L4_POLICY_FAMILY_IPV6;
-  gate_rules[2].protocol = PRODUCT_L4_POLICY_PROTOCOL_UDP;
-  gate_rules[2].source_port_first = 60000;
-  gate_rules[2].source_port_last = 60000;
-  gate_rules[2].destination_port_first = 443;
-  gate_rules[2].destination_port_last = 443;
-  gate_rules[2].source_prefix_length = 128;
-  gate_rules[2].destination_prefix_length = 128;
-  clib_memcpy_fast (gate_rules[2].source_address, ip6_a, sizeof (ip6_a));
-  clib_memcpy_fast (gate_rules[2].destination_address, ip6_b,
-                    sizeof (ip6_b));
-  gate_rules[2].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-  gate_rules[3] = gate_rules[0];
-  gate_rules[3].rule_id = UINT64_C (192304);
-  gate_rules[3].priority = 30;
-  gate_rules[3].reason_id = UINT32_C (19304);
-  gate_rules[3].protocol = PRODUCT_L4_POLICY_PROTOCOL_UDP;
-  gate_rules[3].source_prefix_length = 24;
-  gate_rules[3].destination_prefix_length = 24;
-  gate_rules[3].source_port_first = 1000;
-  gate_rules[3].source_port_last = 2000;
-  gate_rules[3].destination_port_first = 400;
-  gate_rules[3].destination_port_last = 500;
-  gate_rules[3].source_address[3] = 0;
-  gate_rules[3].destination_address[3] = 0;
-  gate_rules[4] = gate_rules[0];
-  gate_rules[4].rule_id = UINT64_C (192305);
-  gate_rules[4].priority = 40;
-  gate_rules[4].reason_id = UINT32_C (19305);
-  gate_rules[4].source_port_first = 10000;
-  gate_rules[4].source_port_last = 20000;
-  gate_rules[4].destination_port_first = 400;
-  gate_rules[4].destination_port_last = 500;
-  gate_rules[4].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-  gate_rules[5] = gate_rules[0];
-  gate_rules[5].rule_id = UINT64_C (192306);
-  gate_rules[5].uid = UINT32_C (10002);
-  gate_rules[5].priority = 50;
-  gate_rules[5].order = 0;
-  gate_rules[5].reason_id = UINT32_C (19306);
-  gate_rules[5].ifindex = PRODUCT_L4_POLICY_IFINDEX_ANY;
-  gate_rules[5].family = 0;
-  gate_rules[5].protocol = 0;
-  gate_rules[5].direction = PRODUCT_L4_POLICY_DIRECTION_ANY;
-  gate_rules[5].source_address[0] = 0;
-  gate_rules[5].source_address[3] = 0;
-  gate_rules[5].destination_address[0] = 0;
-  gate_rules[5].destination_address[3] = 0;
-  gate_rules[5].source_prefix_length = 0;
-  gate_rules[5].destination_prefix_length = 0;
-  gate_rules[5].source_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY;
-  gate_rules[5].source_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY;
-  gate_rules[5].destination_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY;
-  gate_rules[5].destination_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY;
-  gate_rules[5].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-
-  bundle = (product_packet_graph_policy_bundle_t) {
-    .generation = graph->generation,
-    .revision = UINT64_C (19206),
-    .snapshot_hash = UINT64_C (0x19206),
-    .gate_entries = gate_rules,
-    .gate_entry_count = 6,
-    .l4_rules = 0,
-    .l4_rule_count = 0,
-  };
-  if (product_packet_graph_publish_policy_bundle (&bundle)
-      != PRODUCT_PACKET_OK)
-    return clib_error_return (0, "GateTable fixture publication rejected");
-
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 12345, 0x0a000002, 443);
-  drop_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192701), &evaluation)
-             && evaluation.stage == PRODUCT_PACKET_GRAPH_POLICY_STAGE_GATE
-             && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP
-             && evaluation.rule_id == UINT64_C (192301);
-  product_packet_graph_gate_status (&drop_status);
-
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 15000, 0x0a000002, 444);
-  range_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192702), &evaluation)
-              && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-              && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&range_status);
-
-  packet_length = product_ipv6_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_UDP,
-                                        ip6_a, 60000, ip6_b, 443);
-  ipv6_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192703), &evaluation)
-             && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-             && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&ipv6_status);
-
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 12345, 0x0a000099, 444);
-  address_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192704), &evaluation)
-               && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-               && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&address_status);
-
-  platform.linux_ifindex = 78;
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 12345, 0x0a000002, 443);
-  ifindex_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192705), &evaluation)
-               && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-               && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&ifindex_status);
-
-  platform.linux_ifindex = 77;
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 12345, 0x0a000002, 443);
-  packet[2] = 0;
-  packet[3] = 20;
-  unavailable_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, 20, &platform, UINT64_C (192706), &evaluation)
-                  && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-                  && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&unavailable_status);
-
-  platform.availability &= ~PRODUCT_PLATFORM_UID_KNOWN;
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 12345, 0x0a000002, 443);
-  unknown_uid_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192707), &evaluation)
-                   && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-                   && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&unknown_uid_status);
-
-  platform.availability |= PRODUCT_PLATFORM_UID_KNOWN;
-  platform.uid = UINT32_C (10002);
-  platform.availability |= PRODUCT_PLATFORM_CONTEXT_KNOWN;
-  platform.network_context_id = PRODUCT_GRAPH_POLICY_FIXTURE_CONTEXT;
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 12345, 0x0a000002, 443);
-  wildcard_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192709), &evaluation)
-                && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-                && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&wildcard_status);
-
-  platform.uid = PRODUCT_GRAPH_POLICY_FIXTURE_UID;
-  platform.availability &= ~PRODUCT_PLATFORM_CONTEXT_KNOWN;
-  unknown_context_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192708), &evaluation)
-                       && evaluation.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-                       && evaluation.rule_id == 0;
-  product_packet_graph_gate_status (&unknown_context_status);
-
-  /* Publish a successor view without flushing the worker pools.  Replaying
-   * an existing PASS_NEXT tuple proves that revision invalidation remains
-   * lazy and that the bounded entry is reused rather than reallocated. */
-  bundle.revision = UINT64_C (19207);
-  bundle.snapshot_hash = UINT64_C (0x19207);
-  if (product_packet_graph_publish_policy_bundle (&bundle)
-      != PRODUCT_PACKET_OK)
-    return clib_error_return (0, "GateTable successor publication rejected");
-  platform.uid = PRODUCT_GRAPH_POLICY_FIXTURE_UID;
-  platform.availability |= PRODUCT_PLATFORM_CONTEXT_KNOWN;
-  platform.network_context_id = PRODUCT_GRAPH_POLICY_FIXTURE_CONTEXT;
-  platform.linux_ifindex = 77;
-  packet_length = product_ipv4_fixture (packet, PRODUCT_L4_POLICY_PROTOCOL_TCP,
-                                        0x0a000001, 15000, 0x0a000002, 444);
-  lazy_revision_ok = product_packet_graph_gate_table_fixture_vector (
-    packet, packet_length, &platform, UINT64_C (192710), &evaluation)
-                     && evaluation.verdict
-                          == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-                     && evaluation.rule_id == 0;
-  product_packet_graph_flow_status (&flow_status);
-
-  scalar_identity_empty = drop_status.active_entry_count == 6
-                          && drop_status.max_probes == 6
-                          && drop_status.rule_id == 0
-                          && drop_status.active_revision == UINT64_C (19206)
-                          && drop_status.snapshot_hash == UINT64_C (0x19206);
-  if (!drop_ok || !range_ok || !ipv6_ok || !address_ok || !ifindex_ok
-      || !unavailable_ok || !unknown_uid_ok || !wildcard_ok
-      || !unknown_context_ok
-      || !scalar_identity_empty
-      || drop_status.last_match_rule_id != UINT64_C (192301)
-      || drop_status.last_match_winner_rank != 1
-      || drop_status.last_match_candidate_count != 3
-      || drop_status.last_match_probes != 6
-      || range_status.last_match_rule_id != UINT64_C (192305)
-      || range_status.last_match_winner_rank != 5
-      || range_status.last_match_candidate_count != 1
-      || ipv6_status.last_match_rule_id != UINT64_C (192303)
-      || ipv6_status.last_match_winner_rank != 3
-      || address_status.last_match_rule_id != 0
-      || address_status.last_no_match_reason
-           != PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_ADDRESS
-      || ifindex_status.last_match_rule_id != 0
-      || ifindex_status.last_no_match_reason
-           != PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_NO_RULE
-      || unavailable_status.last_match_rule_id != 0
-      || unavailable_status.last_no_match_reason
-           != PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_PORTS_UNAVAILABLE
-      || unknown_uid_status.last_match_rule_id != 0
-      || unknown_uid_status.last_no_match_reason
-           != PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_UNKNOWN_UID
-      || wildcard_status.last_match_rule_id != UINT64_C (192306)
-      || wildcard_status.last_match_winner_rank != 6
-      || wildcard_status.last_match_action != PRODUCT_L4_POLICY_ACTION_ALLOW
-      || unknown_context_status.last_match_rule_id != 0
-      || unknown_context_status.last_no_match_reason
-           != PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_UNKNOWN_CONTEXT
-      || !lazy_revision_ok
-      || flow_status.active_revision != UINT64_C (19207)
-      || flow_status.active_snapshot_hash != UINT64_C (0x19207)
-      || flow_status.active_entries != 4
-      || flow_status.allocation_count != 4
-      || flow_status.reuse_count != 4
-      || flow_status.early_drop_count != 1
-      || flow_status.revision_invalidation_count != 1)
-    return clib_error_return (0, "GateTable fixture vector failed");
-
-  vlib_cli_output (vm, "gate-table.fixture=s192-gate-table-v1");
-  vlib_cli_output (vm, "gate-table.active_entry_count=%u",
-                   drop_status.active_entry_count);
-  vlib_cli_output (vm, "gate-table.max_probes=%u", drop_status.max_probes);
-  vlib_cli_output (vm, "gate-table.scalar_rule_id=%llu",
-                   (unsigned long long) drop_status.rule_id);
-  vlib_cli_output (vm, "gate-table.drop_rule_id=%llu",
-                   (unsigned long long) drop_status.last_match_rule_id);
-  vlib_cli_output (vm, "gate-table.drop_winner_rank=%u",
-                   drop_status.last_match_winner_rank);
-  vlib_cli_output (vm, "gate-table.drop_candidate_count=%u",
-                   drop_status.last_match_candidate_count);
-  vlib_cli_output (vm, "gate-table.range_rule_id=%llu",
-                   (unsigned long long) range_status.last_match_rule_id);
-  vlib_cli_output (vm, "gate-table.ipv6_rule_id=%llu",
-                   (unsigned long long) ipv6_status.last_match_rule_id);
-  vlib_cli_output (vm, "gate-table.address_no_match_reason=%u",
-                   address_status.last_no_match_reason);
-  vlib_cli_output (vm, "gate-table.ifindex_no_match_reason=%u",
-                   ifindex_status.last_no_match_reason);
-  vlib_cli_output (vm, "gate-table.unavailable_no_match_reason=%u",
-                   unavailable_status.last_no_match_reason);
-  vlib_cli_output (vm, "gate-table.unknown_uid_no_match_reason=%u",
-                   unknown_uid_status.last_no_match_reason);
-  vlib_cli_output (vm, "gate-table.wildcard_rule_id=%llu",
-                   (unsigned long long) wildcard_status.last_match_rule_id);
-  vlib_cli_output (vm, "gate-table.wildcard_winner_rank=%u",
-                   wildcard_status.last_match_winner_rank);
-  vlib_cli_output (vm, "gate-table.unknown_context_no_match_reason=%u",
-                   unknown_context_status.last_no_match_reason);
-  vlib_cli_output (vm, "gate-table.drop_terminal=%u", drop_ok);
-  vlib_cli_output (vm, "gate-table.open_pass_next=%u",
-                   range_ok && ipv6_ok);
-  vlib_cli_output (vm, "gate-table.scalar_identity_empty=%u",
-                   scalar_identity_empty);
-  vlib_cli_output (vm, "gate-table.lazy_revision=%llu",
-                   (unsigned long long) flow_status.active_revision);
-  vlib_cli_output (vm, "gate-table.lazy_revision_ok=%u", lazy_revision_ok);
-  vlib_cli_output (vm, "gate-table.flow_active_entries=%u",
-                   flow_status.active_entries);
-  vlib_cli_output (vm, "gate-table.flow_allocation_count=%llu",
-                   (unsigned long long) flow_status.allocation_count);
-  vlib_cli_output (vm, "gate-table.flow_reuse_count=%llu",
-                   (unsigned long long) flow_status.reuse_count);
-  vlib_cli_output (vm, "gate-table.flow_early_drop_count=%llu",
-                   (unsigned long long) flow_status.early_drop_count);
-  vlib_cli_output (vm, "gate-table.flow_revision_invalidation_count=%llu",
-                   (unsigned long long) flow_status.revision_invalidation_count);
-  return 0;
-}
-
-VLIB_CLI_COMMAND (product_packet_graph_gate_table_fixture_command, static) = {
-  .path = PRODUCT_GRAPH_RUN_GATE_TABLE_FIXTURE_COMMAND,
-  .short_help = PRODUCT_GRAPH_RUN_GATE_TABLE_FIXTURE_COMMAND,
-  .function = product_packet_graph_gate_table_fixture_cli,
   .is_mp_safe = 1,
 };
 

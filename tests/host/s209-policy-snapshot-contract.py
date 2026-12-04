@@ -25,7 +25,7 @@ for forbidden in ['pthread','mutex','spinlock','__atomic','clib_atomic','publish
  assert forbidden not in entry and forbidden not in header,forbidden
 for field in ['policy_generation == policy->generation','policy_revision == policy->revision','policy_snapshot_hash == policy->snapshot_hash']:
  assert field in entry,field
-publish=body('product_packet_graph_publish_policy_bundle')
+publish=body('product_packet_graph_publish_rule_snapshot')
 assert 'flow_pools[' not in publish and 'flow_pools_flush' not in publish and 'product_flow_entry_' not in publish
 assert publish.index('l4_policy_bank_readers[inactive_bank]')<publish.index('product_domains_destroy (bank->domains)')<publish.index('bank->view = *compiled_view')<publish.index('sequence + 1U')<publish.index('l4_policy_active_bank, inactive_bank')
 assert '__ATOMIC_SEQ_CST' in publish
@@ -44,6 +44,6 @@ stage=body('product_packet_graph_policy_stage_snapshot')
 assert 'product_packet_graph_policy_gate_drop' not in graph
 assert 'product_policy_snapshot_acquire' not in stage and 'policy_publish_sequence' not in stage
 assert 'gate_table;' not in graph
-assert re.search(r'VL_API_PRODUCT_CORE_POLICY_BUNDLE_APPLY, 1',plugin)
+assert re.search(r'VL_API_PRODUCT_CORE_RULE_CONFIG, 1',plugin)
 assert 'policy_packet_lock_acquisitions' in body('product_packet_graph_policy_writer_lock')
 print('S209 current-worker counters, no Flow locks, immutable reader lifetime and writer-only publication audit: PASS')

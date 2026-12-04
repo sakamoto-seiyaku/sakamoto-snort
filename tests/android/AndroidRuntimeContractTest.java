@@ -12,28 +12,14 @@ import com.sakamoto.snort.androidruntime.VppHealthHandshake;
 import com.sakamoto.snort.androidruntime.ApplicationSubjectId;
 import com.sakamoto.snort.androidruntime.ApplicationProtocolCatalog;
 import com.sakamoto.snort.androidruntime.ApplicationCatalogEntry;
-import com.sakamoto.snort.androidruntime.ApplicationCatalogProvider;
-import com.sakamoto.snort.androidruntime.AuthoringPolicyBundle;
-import com.sakamoto.snort.androidruntime.AuthoringPolicyCompiler;
-import com.sakamoto.snort.androidruntime.ProductStateSnapshot;
-import com.sakamoto.snort.androidruntime.ProductStateStore;
-import com.sakamoto.snort.androidruntime.ProductStore;
+import com.sakamoto.snort.androidruntime.NetworkContextId;
 import com.sakamoto.snort.androidruntime.ProductPacketAdapterContract;
 import com.sakamoto.snort.androidruntime.ProductCoreLifecycle;
 import com.sakamoto.snort.androidruntime.ProductCoreOwner;
-import com.sakamoto.snort.androidruntime.LocalProductBackend;
-import com.sakamoto.snort.androidruntime.ProductCatalogFormatter;
-import com.sakamoto.snort.androidruntime.ProductCatalogProjectionStore;
-import com.sakamoto.snort.androidruntime.ProductPolicyTransactions;
-import com.sakamoto.snort.androidruntime.ProductPolicyTransactionStore;
 import com.sakamoto.snort.androidruntime.CapabilitySet;
 import com.sakamoto.snort.androidruntime.HealthIssue;
 import com.sakamoto.snort.androidruntime.RuntimeSummary;
-import com.sakamoto.snort.androidruntime.AppSummary;
-import com.sakamoto.snort.androidruntime.AppDetail;
 import com.sakamoto.snort.androidruntime.ReleaseDiagnosticsExport;
-import com.sakamoto.snort.androidruntime.RuleDraft;
-import com.sakamoto.snort.androidruntime.RuleView;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -58,6 +44,8 @@ public final class AndroidRuntimeContractTest {
                 "normal RuntimeService manifest gate accepts the shipped Product ABI");
         requestRoundTripIsVersionedAndProfileAware();
         productMutationRequestsAreVersionedServiceRequests();
+        profilePreferenceControlsWaitForReadback(java.nio.file.Paths.get(args[1]));
+        queuedProfilePreferenceRequestsReceiveFailureOnDestroy(java.nio.file.Paths.get(args[1]));
         lifecycleRequestOrderingRejectsDelayedStarts();
         runtimeProfileInitializationPlanIsExplicitAndRecoverable();
         profileDoesNotExposeAdapterArtifacts();
@@ -95,34 +83,75 @@ public final class AndroidRuntimeContractTest {
         productCoreOwnerDecisionIsFailClosed();
         applicationSubjectIdentityIsCompleteUidOnly();
         applicationProtocolCatalogOwnsStablePolicyIdentity();
-        productStorePersistsProfileBindingsAndEmptyBundle();
-        productStorePersistsNetworkGateMatrixAsTypedRuleFamily();
-        productStorePersistsL4RuleListAsTypedRuleFamily();
-        gateMatrixCompilesToPacketPolicyApplyPayload();
-        l4RuleListCompilesToPacketPolicyApplyPayload();
-        localProductBackendAppliesGatePolicyBeforePersistingBundle();
-        localProductBackendAppliesL4PolicyBeforePersistingBundle();
-        localProductBackendPersistsPolicyTransactionsAroundProductState();
-        localProductBackendExposesPolicyImportExportAndRestore();
-        productCatalogFormatterKeepsUidIdentitySeparateFromMetadata();
-        selectableCatalogRowsKeepBindingIdentityOutOfMetadata();
-        localProductBackendProjectsCatalogWithoutOwningMetadataIdentity();
-        localProductBackendAppliesGateMatrixBeforePersistingProductState();
-        productCatalogProjectionStoreRoundTripsSamePackageTwoProfileRows();
-        localProductBackendPublishesDurableProductCatalogProjection();
-        backendProjectionInvalidProductStateDisablesBind();
-        backendProjectionCatalogErrorRendersActionableStatus();
-        corruptProductStateReadResultProjectsVisibleActionableError();
-        invalidProductStateProjectionDisablesBindCandidate();
-        productStateReloadPreservesLastValidSnapshotUntilValidRead();
-        missingProductStateProjectionRemainsNormalEmpty();
-        productPolicyTransactionsSeparateDraftCommitApplyAndCheckpoint();
-        productPolicyTransactionRestoreAndImportExportAreAtomic();
-        productPolicyTransactionStorePersistsDraftCommitRuntimeAndCheckpoints();
-        productPolicyCommitValidationRejectsConflictsAndStaleBindings();
         releaseDiagnosticsExportIsDesensitizedAndFeedbackReady();
-        appFirstProductUiModelsExposeStableUserFacingSeams();
+        runtimeHealthAndCatalogExposeStableUserFacingSeams();
         System.out.println("android runtime contract: PASS");
+    }
+
+    private static void profilePreferenceControlsWaitForReadback(Path sources) throws IOException {
+        String activity = new String(Files.readAllBytes(sources.resolve("DebugControlActivity.java")),
+                StandardCharsets.UTF_8);
+        String ui = sourceSection(activity, "private View buildUi()", "LinearLayout ruleButtons");
+        check(ui.contains("updateProfileControls();") && !ui.contains("backend.query(this).profile")
+                        && ui.contains("if (profileControlsReady() && selected != displayedSelection)"),
+                "new UI gates the spinner and Start without using the runtime snapshot");
+        String controls = sourceSection(activity, "private boolean profileControlsReady()",
+                "private boolean ensureVpnPreparedForStart()");
+        check(controls.contains("return profilePreferenceReady && !profileSavePending;")
+                        && controls.contains("profileSpinner.setEnabled(enabled);")
+                        && controls.contains("startButton.setEnabled(enabled);")
+                        && controls.contains("profilePreferenceReady = false;")
+                        && controls.contains("Tap Refresh to retry."),
+                "a failed initial read keeps both controls gated and exposes retry");
+        check(activity.contains("if (profileControlsReady()) startProfile(displayedSelection,"),
+                "Start uses the verified profile even when invoked outside the button");
+
+        String resume = sourceSection(activity, "protected void onResume()", "protected void onPause()");
+        String request = sourceSection(activity, "private void requestProductProfile(",
+                "private boolean profileControlsReady()");
+        int saveGuard = request.indexOf("if (profileSavePending) return;");
+        check(resume.contains("requestProductProfile(null)") && saveGuard >= 0
+                        && saveGuard < request.indexOf("++profileRequestSequence")
+                        && request.contains("profileSavePending = true;")
+                        && request.contains("sequence != profileRequestSequence")
+                        && request.contains("profileSavePending = false;")
+                        && request.contains("setProfileSpinnerSelection(selected);")
+                        && request.contains("profilePreferenceReady = true;")
+                        && request.contains("values.getString(RuntimeControlProtocol.EXTRA_PROFILE_ERROR)"),
+                "resume cannot invalidate a save receipt, and readback and errors reach the UI");
+    }
+
+    private static void queuedProfilePreferenceRequestsReceiveFailureOnDestroy(Path sources)
+            throws IOException {
+        String service = new String(Files.readAllBytes(sources.resolve("RuntimeService.java")),
+                StandardCharsets.UTF_8);
+        String dispatch = sourceSection(service, "final boolean selectingProfile",
+                "if (ACTION_PRODUCT_SET_NETWORK_GATE");
+        check(dispatch.contains("ACTION_PRODUCT_PROFILE_QUERY.equals(action)")
+                        && dispatch.contains("new ProductProfileRequest(profile, reply, startId)")
+                        && dispatch.contains("enqueueLifecycle(request)"),
+                "preference reads and writes enqueue cancellable work with their result receiver");
+        String destroy = sourceSection(service, "public void onDestroy()",
+                "private boolean isCurrentServiceInstance()");
+        check(destroy.contains("getQueue().drainTo(discarded)")
+                        && destroy.contains("((ProductProfileRequest) task).cancel();")
+                        && !destroy.contains("getQueue().clear()"),
+                "destruction drains the queue and completes discarded preference work");
+        String request = sourceSection(service, "private final class ProductProfileRequest",
+                "private void handleProductProfile(");
+        check(request.contains("replyProductProfile(reply, null, productProfileFailureCode(profile))")
+                        && request.contains("if (destroying)")
+                        && request.contains("\"product_profile_read_failed\"")
+                        && request.contains("\"product_state_persistence_failed\"")
+                        && service.contains("Activity.RESULT_OK : Activity.RESULT_CANCELED"),
+                "queued operations report read or persistence failure without running after destruction");
+    }
+
+    private static String sourceSection(String source, String from, String to) {
+        int begin = source.indexOf(from);
+        int end = source.indexOf(to, begin + 1);
+        check(begin >= 0 && end > begin, "missing source section: " + from);
+        return source.substring(begin, end);
     }
 
     private static void requestRoundTripIsVersionedAndProfileAware() {
@@ -157,6 +186,11 @@ public final class AndroidRuntimeContractTest {
     }
 
     private static void productMutationRequestsAreVersionedServiceRequests() {
+        RuntimeControlRequest profileQuery = RuntimeControlRequest.queryProductProfile();
+        check(profileQuery.action == RuntimeControlRequest.Action.PRODUCT_PROFILE_QUERY
+                        && profileQuery.profile == null
+                        && profileQuery.equals(RuntimeControlRequest.decode(profileQuery.encode())),
+                "selected profile readback is a distinct, versioned service request");
         RuntimeControlRequest profile = RuntimeControlRequest.decode(
                 RuntimeControlRequest.selectProductProfile(RuntimeProfile.VPN,
                         "product-profile-request").encode());
@@ -170,57 +204,26 @@ public final class AndroidRuntimeContractTest {
                 "product profile mutation does not carry an app binding subject");
 
         ApplicationSubjectId subject = ApplicationSubjectId.fromUid(1010001);
-        RuntimeControlRequest bind = RuntimeControlRequest.decode(
-                RuntimeControlRequest.bindProductApplication(subject, "bind-request").encode());
-        check(bind.action == RuntimeControlRequest.Action.PRODUCT_BIND_APP,
-                "product app bind is a first-class service request");
-        check(subject.equals(bind.applicationSubjectId),
-                "product app bind preserves the complete UID subject");
-        check(bind.profile == null, "product app bind does not carry a runtime profile");
-
-        RuntimeControlRequest unbind = RuntimeControlRequest.decode(
-                RuntimeControlRequest.unbindProductApplication(subject,
-                        "unbind-request").encode());
-        check(unbind.action == RuntimeControlRequest.Action.PRODUCT_UNBIND_APP,
-                "product app unbind is a first-class service request");
-        check(subject.equals(unbind.applicationSubjectId),
-                "product app unbind preserves the complete UID subject");
         RuntimeControlRequest gate = RuntimeControlRequest.decode(
                 RuntimeControlRequest.setNetworkGate(subject,
-                        AuthoringPolicyBundle.NetworkContextId.MOBILE,
+                        NetworkContextId.MOBILE,
                         true, "gate-request").encode());
         check(gate.action == RuntimeControlRequest.Action.PRODUCT_SET_NETWORK_GATE,
                 "product Network Gate mutation is a first-class service request");
         check(subject.equals(gate.applicationSubjectId),
                 "product Network Gate mutation preserves the complete UID subject");
-        check(gate.networkContext == AuthoringPolicyBundle.NetworkContextId.MOBILE,
+        check(NetworkContextId.WIFI.wireId == 1 && NetworkContextId.MOBILE.wireId == 2
+                        && NetworkContextId.VPN.wireId == 3,
+                "network scope IDs match the VPP rule configuration");
+        check(gate.networkContext == NetworkContextId.MOBILE,
                 "product Network Gate mutation preserves typed NetworkContextId");
         check(gate.networkGateBlocked,
                 "product Network Gate mutation preserves blocked/open action");
         check(gate.profile == null,
                 "product Network Gate mutation does not carry a runtime profile");
-        check(RuntimeControlProtocol.ACTION_PRODUCT_BIND_APP.equals(
-                        RuntimeControlRequest.PRODUCT_BIND_APP),
-                "product bind action has a stable protocol name");
         check(RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE.equals(
                         RuntimeControlRequest.PRODUCT_SET_NETWORK_GATE),
                 "product Network Gate action has a stable protocol name");
-        check("product_set_l4_rule".equals(RuntimeControlProtocol.ACTION_PRODUCT_SET_L4_RULE),
-                "product L4 rule action has a stable protocol name");
-        check("l4DestinationCidr".equals(RuntimeControlProtocol.EXTRA_L4_DESTINATION_CIDR),
-                "product L4 rule destination CIDR extra has a stable protocol name");
-        expectIllegalArgument("bind without subject is rejected",
-                () -> RuntimeControlRequest.decode(map("protocolVersion",
-                        Integer.toString(RuntimeControlProtocol.VERSION),
-                        "requestId", "bad-bind",
-                        "action", RuntimeControlProtocol.ACTION_PRODUCT_BIND_APP)));
-        expectIllegalArgument("bind cannot smuggle a runtime profile",
-                () -> RuntimeControlRequest.decode(map("protocolVersion",
-                        Integer.toString(RuntimeControlProtocol.VERSION),
-                        "requestId", "bad-bind-profile",
-                        "action", RuntimeControlProtocol.ACTION_PRODUCT_BIND_APP,
-                        "profile", RuntimeProfile.ROOT.wireName,
-                        "applicationSubjectId", subject.encode())));
         expectIllegalArgument("product profile select requires profile",
                 () -> RuntimeControlRequest.decode(map("protocolVersion",
                         Integer.toString(RuntimeControlProtocol.VERSION),
@@ -272,7 +275,7 @@ public final class AndroidRuntimeContractTest {
         check(!first.shouldAutoAuthorize && !first.shouldAutoStart
                         && !first.shouldAutoSwitchProfile,
                 "initialization plan never grants permissions, starts, or switches runtime");
-        check(first.impact.contains("Authoring Policy Bundle"),
+        check(first.impact.contains("same saved rule configuration"),
                 "profile confirmation explains policy preservation");
 
         RuntimeProfileInitializationPlan notification =
@@ -2153,1345 +2156,7 @@ public final class AndroidRuntimeContractTest {
                 "category is not a protocol result or hierarchy");
     }
 
-    private static void productStorePersistsProfileBindingsAndEmptyBundle() throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-product-store");
-        ProductStore store = new ProductStore(files.toFile());
-        check(store.snapshot().selectedProfile == RuntimeProfile.ROOT,
-                "missing product state defaults to root profile");
-        check(store.snapshot().authoringPolicyBundle.isEmpty(),
-                "missing product state exposes an empty authoring bundle");
-
-        ApplicationSubjectId primary = ApplicationSubjectId.fromUid(10001);
-        ApplicationSubjectId work = ApplicationSubjectId.fromUid(1010001);
-        check(store.selectRuntimeProfile(RuntimeProfile.VPN).persisted,
-                "selected runtime profile is persisted by backend writer");
-        check(store.bindApplication(work).persisted,
-                "work-profile application binding is persisted");
-        check(store.bindApplication(primary).persisted,
-                "primary-user application binding is persisted");
-
-        ProductStateSnapshot restored = ProductStateStore.read(files.toFile());
-        check(restored.selectedProfile == RuntimeProfile.VPN,
-                "selected profile restores after process recreation");
-        check(restored.boundApplications.contains(primary)
-                        && restored.boundApplications.contains(work),
-                "application bindings restore with complete UIDs");
-        check(restored.boundApplications.size() == 2,
-                "same appId across users remains two bindings");
-        check(restored.authoringPolicyBundle.schemaVersion
-                        == AuthoringPolicyBundle.SCHEMA_VERSION,
-                "authoring bundle schema is persisted");
-        check(restored.authoringPolicyBundle.revision == 0L
-                        && "".equals(restored.authoringPolicyBundle.source),
-                "S50 persists an empty authoring policy revision and source");
-        check(restored.authoringPolicyBundle.isEmpty(),
-                "S50 persists an empty authoring policy bundle shell");
-
-        Files.write(files.resolve("product-state/product.properties"),
-                "schemaVersion=not-a-number\nselectedProfile=vpn\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-        ProductStateStore.ReadResult corrupt = ProductStateStore.readResult(files.toFile());
-        check(corrupt.present && !corrupt.valid,
-                "corrupt product state is reported explicitly");
-        check("product_state_corrupt".equals(corrupt.errorCode),
-                "corrupt product state returns an actionable product error code");
-
-        Files.write(files.resolve("product-state/product.properties"),
-                "schemaVersion=999\nselectedProfile=vpn\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-        ProductStateStore.ReadResult unsupported =
-                ProductStateStore.readResult(files.toFile());
-        check(unsupported.present && !unsupported.valid,
-                "unsupported product state schema is reported explicitly");
-        check("product_state_unsupported_schema".equals(unsupported.errorCode),
-                "unsupported product state schema has a distinct actionable error");
-        ProductStore blockedStore = new ProductStore(files.toFile());
-        check(!blockedStore.readResult().valid,
-                "ProductStore exposes unsupported initial read instead of hiding it");
-        check(!blockedStore.selectRuntimeProfile(RuntimeProfile.ROOT).persisted,
-                "ProductStore does not overwrite unsupported state as if it were empty");
-    }
-
-    private static void productStorePersistsNetworkGateMatrixAsTypedRuleFamily()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-51-gate-matrix");
-        ProductStore store = new ProductStore(files.toFile());
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-
-        ProductStore.MutationResult blocked = store.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.WIFI, true);
-        check(blocked.persisted, "Network Gate mutation persists through ProductStore");
-        check(blocked.snapshot.authoringPolicyBundle.revision == 1L,
-                "Network Gate mutation publishes a new authoring bundle revision");
-        check(blocked.snapshot.authoringPolicyBundle.gateEntryCount == 1,
-                "GateMatrix is an independent typed rule family entry count");
-        check(blocked.snapshot.authoringPolicyBundle.l4RuleCount == 0
-                        && blocked.snapshot.authoringPolicyBundle.protocolRuleCount == 0,
-                "GateMatrix mutation does not smuggle L4 or Protocol rules");
-
-        ProductStateSnapshot restored = ProductStateStore.read(files.toFile());
-        check(restored.authoringPolicyBundle.gateMatrix.size() == 1,
-                "GateMatrix entries restore after process recreation");
-        AuthoringPolicyBundle.NetworkGateRule rule =
-                restored.authoringPolicyBundle.gateMatrix.get(0);
-        check(rule.subjectId.equals(app), "GateMatrix stores complete UID subject identity");
-        check(rule.networkContext == AuthoringPolicyBundle.NetworkContextId.WIFI,
-                "GateMatrix stores typed Wi-Fi network context");
-        check(rule.blocked, "GateMatrix stores blocked gate action");
-        long stableRuleId = rule.ruleId;
-        int stableReasonId = rule.reasonId;
-
-        ProductStore reloaded = new ProductStore(files.toFile());
-        ProductStore.MutationResult opened = reloaded.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.WIFI, false);
-        check(opened.persisted, "Network Gate open mutation persists");
-        check(opened.snapshot.authoringPolicyBundle.revision == 2L,
-                "Network Gate open publishes the next revision");
-        check(opened.snapshot.authoringPolicyBundle.gateMatrix.size() == 1,
-                "same subject/context updates the stable GateMatrix rule instead of duplicating");
-        AuthoringPolicyBundle.NetworkGateRule openedRule =
-                opened.snapshot.authoringPolicyBundle.gateMatrix.get(0);
-        check(!openedRule.blocked, "Network Gate open state restores access intent");
-        check(openedRule.ruleId == stableRuleId && openedRule.reasonId == stableReasonId,
-                "GateMatrix ruleId and reasonId stay stable across block/open edits");
-
-        ProductStore.MutationResult mobile = reloaded.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.MOBILE, true);
-        ProductStore.MutationResult vpn = reloaded.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.VPN, true);
-        check(mobile.persisted && vpn.persisted,
-                "GateMatrix persists Mobile and VPN network contexts");
-        ProductStateSnapshot allContexts = ProductStateStore.read(files.toFile());
-        check(allContexts.authoringPolicyBundle.gateMatrix.size() == 3,
-                "GateMatrix keeps Wi-Fi, Mobile, and VPN as separate typed contexts");
-        check(allContexts.authoringPolicyBundle.gateMatrix.get(0).networkContext
-                        == AuthoringPolicyBundle.NetworkContextId.WIFI,
-                "GateMatrix stores Wi-Fi context in stable order");
-        check(allContexts.authoringPolicyBundle.gateMatrix.get(1).networkContext
-                        == AuthoringPolicyBundle.NetworkContextId.MOBILE,
-                "GateMatrix stores Mobile context in stable order");
-        check(allContexts.authoringPolicyBundle.gateMatrix.get(2).networkContext
-                        == AuthoringPolicyBundle.NetworkContextId.VPN,
-                "GateMatrix stores VPN context in stable order");
-
-        Files.write(files.resolve("product-state/product.properties"),
-                ("schemaVersion=1\nselectedProfile=root\nboundApplications=\n"
-                        + "bundle.schemaVersion=1\nbundle.revision=99\n"
-                        + "bundle.source=local-product-backend\nbundle.gateEntryCount=2\n"
-                        + "bundle.l4RuleCount=0\nbundle.protocolRuleCount=0\n"
-                        + "bundle.gateMatrix=1010001:wifi:blocked:1:1;"
-                        + "1010001:wifi:open:2:2\n")
-                        .getBytes(StandardCharsets.US_ASCII));
-        ProductStateStore.ReadResult duplicate = reloaded.reload();
-        check(!duplicate.valid,
-                "duplicate subject/context GateMatrix entries fail closed on reload");
-        check(reloaded.snapshot().authoringPolicyBundle.revision
-                        == allContexts.authoringPolicyBundle.revision,
-                "invalid GateMatrix reload preserves the last valid ProductStore snapshot");
-    }
-
-    private static void gateMatrixCompilesToPacketPolicyApplyPayload() {
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        AuthoringPolicyBundle blocked = AuthoringPolicyBundle.empty()
-                .withNetworkGate(app, AuthoringPolicyBundle.NetworkContextId.WIFI, false)
-                .withNetworkGate(app, AuthoringPolicyBundle.NetworkContextId.MOBILE, true)
-                .withNetworkGate(app, AuthoringPolicyBundle.NetworkContextId.VPN, true);
-        AuthoringPolicyCompiler.CompileResult result =
-                AuthoringPolicyCompiler.compilePacketPolicyApply(blocked);
-        check(result.ok, "GateMatrix compiles to a packet policy apply payload");
-        check(result.revision == blocked.revision, "compiled payload carries bundle revision");
-        check(result.applyPayload.contains("\"revision\":3"),
-                "compiled payload encodes revision");
-        check(result.applyPayload.contains("\"linuxUid\":1010001"),
-                "compiled payload encodes complete Linux UID");
-        check(result.applyPayload.contains("\"uidKnown\":true"),
-                "compiled payload encodes explicit known UID");
-        check(result.applyPayload.contains("\"networkGate\":{\"rules\":["),
-                "compiled payload uses per-context GateTable rules");
-        check(result.applyPayload.contains("\"networkContext\":1")
-                        && result.applyPayload.contains("\"blocked\":false"),
-                "open Wi-Fi Gate compiles as a revisioned open rule");
-        check(result.applyPayload.contains("\"networkContext\":2")
-                        && result.applyPayload.contains("\"networkContext\":3"),
-                "compiled payload maps Mobile and VPN NetworkContextId values");
-        check(!result.applyPayload.contains("blockedNetworkContexts"),
-                "compiled payload does not collapse GateMatrix into lossy legacy context list");
-        check(result.applyPayload.contains("\"reasonId\":"),
-                "compiled payload carries stable reason attribution");
-        check(result.applyPayload.contains("\"ruleId\":"),
-                "compiled payload carries stable rule attribution");
-
-        AuthoringPolicyBundle opened = blocked.withNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.MOBILE, false)
-                .withNetworkGate(app, AuthoringPolicyBundle.NetworkContextId.VPN, false);
-        AuthoringPolicyCompiler.CompileResult openResult =
-                AuthoringPolicyCompiler.compilePacketPolicyApply(opened);
-        check(openResult.ok, "open GateMatrix compiles");
-        check(openResult.applyPayload.contains("\"revision\":5"),
-                "open GateMatrix compiles as a new revision");
-        check(openResult.applyPayload.contains("\"rules\"")
-                        && openResult.applyPayload.contains("\"blocked\":false")
-                        && !openResult.applyPayload.contains("\"blocked\":true"),
-                "open Gate compiles a successor open snapshot without a blocking claim");
-
-        AuthoringPolicyBundle unsupported = AuthoringPolicyBundle.restore(9L, "test",
-                blocked.gateMatrix, blocked.l4Rules, 1);
-        AuthoringPolicyCompiler.CompileResult failure =
-                AuthoringPolicyCompiler.compilePacketPolicyApply(unsupported);
-        check(!failure.ok, "unsupported rule families fail compile before runtime apply");
-        check("authoring_policy_bundle_unsupported".equals(failure.errorCode),
-                "compile failure reports actionable unsupported bundle code");
-    }
-
-    private static void productStorePersistsL4RuleListAsTypedRuleFamily() throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-52-l4-store");
-        ProductStore product = new ProductStore(files.toFile());
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        AuthoringPolicyBundle.L4Rule dropHttps = AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV4, "10.0.0.0/8", "192.0.2.0/24",
-                null, AuthoringPolicyBundle.PortRange.exact(443), 6,
-                AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                AuthoringPolicyBundle.NetworkContextId.WIFI,
-                AuthoringPolicyBundle.L4Action.DROP, 10, 2);
-        AuthoringPolicyBundle.L4Rule allowDns = AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV6, "2001:db8::/32", "2001:4860::/32",
-                AuthoringPolicyBundle.PortRange.inclusive(49152, 65535),
-                AuthoringPolicyBundle.PortRange.exact(53), 17,
-                AuthoringPolicyBundle.PacketDirection.INPUT, null,
-                AuthoringPolicyBundle.L4Action.ALLOW, 20, 1);
-        ProductStore.MutationResult published = product.replaceAuthoringPolicyBundle(
-                AuthoringPolicyBundle.empty().withL4Rule(dropHttps).withL4Rule(allowDns));
-        check(published.persisted, "ProductStore persists typed L4RuleList");
-
-        ProductStateSnapshot restored = ProductStateStore.read(files.toFile());
-        check(restored.authoringPolicyBundle.l4RuleCount == 2,
-                "ProductStateStore restores L4RuleList count");
-        check(restored.authoringPolicyBundle.l4Rules.get(0).subjectId.equals(app),
-                "L4RuleList preserves complete ApplicationSubjectId");
-        check("10.0.0.0/8".equals(restored.authoringPolicyBundle.l4Rules.get(0).sourceCidr)
-                        && "192.0.2.0/24".equals(
-                        restored.authoringPolicyBundle.l4Rules.get(0).destinationCidr),
-                "L4RuleList preserves source/destination CIDR");
-        check(restored.authoringPolicyBundle.l4Rules.get(0).destinationPorts.first == 443
-                        && restored.authoringPolicyBundle.l4Rules.get(0).destinationPorts.last == 443,
-                "L4RuleList preserves destination port range");
-        check(restored.authoringPolicyBundle.l4Rules.get(0).networkContext
-                        == AuthoringPolicyBundle.NetworkContextId.WIFI,
-                "L4RuleList preserves optional interface context");
-        check(restored.authoringPolicyBundle.l4Rules.get(1).family
-                        == AuthoringPolicyBundle.IpFamily.IPV6,
-                "L4RuleList preserves explicit IPv6 family");
-        AuthoringPolicyBundle.L4Rule samePriorityDifferentOrder =
-                AuthoringPolicyBundle.L4Rule.create(app,
-                        AuthoringPolicyBundle.IpFamily.IPV4, "10.0.0.0/8",
-                        "198.51.100.0/24", null,
-                        AuthoringPolicyBundle.PortRange.exact(443), 6,
-                        AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                        AuthoringPolicyBundle.NetworkContextId.WIFI,
-                        AuthoringPolicyBundle.L4Action.DROP, 10, 3);
-        check(dropHttps.ruleId != samePriorityDifferentOrder.ruleId,
-                "L4 stable rule IDs distinguish explicit order values");
-        AuthoringPolicyBundle.L4Rule allowHttps = AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV4, "10.0.0.0/8", "192.0.2.0/24",
-                null, AuthoringPolicyBundle.PortRange.exact(443), 6,
-                AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                AuthoringPolicyBundle.NetworkContextId.WIFI,
-                AuthoringPolicyBundle.L4Action.ALLOW, 10, 2);
-        AuthoringPolicyBundle toggled = AuthoringPolicyBundle.empty()
-                .withL4Rule(dropHttps)
-                .withL4Rule(allowHttps);
-        check(dropHttps.ruleId == allowHttps.ruleId
-                        && toggled.l4RuleCount == 1
-                        && toggled.l4Rules.get(0).action
-                        == AuthoringPolicyBundle.L4Action.ALLOW,
-                "L4 successor action replaces the same tuple instead of adding a second rule");
-    }
-
-    private static void l4RuleListCompilesToPacketPolicyApplyPayload() {
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        AuthoringPolicyBundle.L4Rule lateAllow = AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV4, "10.0.0.0/8", "192.0.2.0/24",
-                null, AuthoringPolicyBundle.PortRange.exact(443), 6,
-                AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                AuthoringPolicyBundle.NetworkContextId.WIFI,
-                AuthoringPolicyBundle.L4Action.ALLOW, 20, 0);
-        AuthoringPolicyBundle.L4Rule earlyDrop = AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV4, "10.0.0.0/8", "192.0.2.0/24",
-                null, AuthoringPolicyBundle.PortRange.exact(443), 6,
-                AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                AuthoringPolicyBundle.NetworkContextId.WIFI,
-                AuthoringPolicyBundle.L4Action.DROP, 10, 0);
-        AuthoringPolicyBundle bundle = AuthoringPolicyBundle.empty()
-                .withL4Rule(lateAllow)
-                .withL4Rule(earlyDrop);
-
-        AuthoringPolicyCompiler.CompileResult result =
-                AuthoringPolicyCompiler.compilePacketPolicyApply(bundle);
-        check(result.ok, "L4RuleList compiles to packet policy apply payload");
-        check(result.applyPayload.contains("\"l4Rules\":["),
-                "compiled payload emits L4RuleList");
-        check(result.applyPayload.contains("\"family\":\"ipv4\"")
-                        && result.applyPayload.contains("\"sourceCidr\":\"10.0.0.0/8\"")
-                        && result.applyPayload.contains("\"destinationCidr\":\"192.0.2.0/24\""),
-                "compiled L4 payload carries explicit family and CIDR predicates");
-        check(result.applyPayload.contains("\"direction\":\"output\"")
-                        && result.applyPayload.contains("\"ipProtocol\":6")
-                        && result.applyPayload.contains("\"destinationPorts\":{\"first\":443,\"last\":443}"),
-                "compiled L4 payload carries direction/protocol/port predicates");
-        check(result.applyPayload.contains("\"networkContexts\":[1]"),
-                "compiled L4 payload carries optional NetworkContextId");
-        int dropIndex = result.applyPayload.indexOf("\"action\":\"drop\"");
-        int allowIndex = result.applyPayload.indexOf("\"action\":\"allow\"");
-        check(dropIndex >= 0 && allowIndex > dropIndex,
-                "compiled L4 payload is ordered by priority before later allow");
-    }
-
-    private static void localProductBackendAppliesGatePolicyBeforePersistingBundle()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-51-backend-apply");
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        final String[] appliedPayload = {""};
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app, "com.example.mail",
-                        "Mail", "icon:mail/u10", 10, "Work", true)),
-                payload -> {
-                    appliedPayload[0] = payload;
-                    return LocalProductBackend.PolicyApplyResult.ok();
-                });
-
-        ProductStore.MutationResult blocked = backend.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.WIFI, true);
-        check(blocked.persisted, "backend persists GateMatrix after runtime apply success");
-        check(appliedPayload[0].contains("\"cmd\"") == false,
-                "backend transport receives POLICY.APPLY args, not a wrapped RPC frame");
-        check(appliedPayload[0].contains("\"revision\":1"),
-                "backend applies the same revision it persists");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.revision == 1L,
-                "successful backend apply publishes durable authoring revision");
-
-        LocalProductBackend failingBackend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app, "com.example.mail",
-                        "Mail", "icon:mail/u10", 10, "Work", true)),
-                payload -> LocalProductBackend.PolicyApplyResult.error(
-                        "injected_runtime_apply_failure", "runtime rejected policy"));
-        ProductStore.MutationResult failed = failingBackend.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.WIFI, false);
-        check(!failed.persisted, "backend rejects GateMatrix mutation on runtime apply failure");
-        check("injected_runtime_apply_failure".equals(failed.errorCode),
-                "backend returns the runtime apply failure code");
-        ProductStateSnapshot restored = ProductStateStore.read(files.toFile());
-        check(restored.authoringPolicyBundle.revision == 1L,
-                "failed runtime apply does not publish a new durable revision");
-        check(restored.authoringPolicyBundle.gateMatrix.get(0).blocked,
-                "failed runtime apply keeps old GateMatrix action");
-    }
-
-    private static void localProductBackendAppliesL4PolicyBeforePersistingBundle()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-52-backend-apply");
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        final String[] appliedPayload = {""};
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app, "com.example.mail",
-                        "Mail", "icon:mail/u10", 10, "Work", true)),
-                payload -> {
-                    appliedPayload[0] = payload;
-                    return LocalProductBackend.PolicyApplyResult.ok();
-                });
-        AuthoringPolicyBundle.L4Rule rule = AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV4, "10.0.0.0/8", "192.0.2.0/24",
-                null, AuthoringPolicyBundle.PortRange.exact(443), 6,
-                AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                AuthoringPolicyBundle.NetworkContextId.WIFI,
-                AuthoringPolicyBundle.L4Action.DROP, 10, 0);
-
-        ProductStore.MutationResult persisted = backend.setL4Rule(rule);
-        check(persisted.persisted, "backend persists L4RuleList after runtime apply success");
-        check(appliedPayload[0].contains("\"l4Rules\":["),
-                "backend applies L4RuleList through POLICY.APPLY args");
-        check(appliedPayload[0].contains("\"sourceCidr\":\"10.0.0.0/8\"")
-                        && appliedPayload[0].contains("\"destinationCidr\":\"192.0.2.0/24\""),
-                "backend runtime apply payload carries L4 CIDR predicates");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.l4RuleCount == 1,
-                "successful backend L4 apply publishes durable authoring revision");
-
-        LocalProductBackend failingBackend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app, "com.example.mail",
-                        "Mail", "icon:mail/u10", 10, "Work", true)),
-                payload -> LocalProductBackend.PolicyApplyResult.error(
-                        "injected_l4_apply_failure", "runtime rejected L4 policy"));
-        AuthoringPolicyBundle.L4Rule allow = AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV4, "10.0.0.0/8", "192.0.2.0/24",
-                null, AuthoringPolicyBundle.PortRange.exact(443), 6,
-                AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                AuthoringPolicyBundle.NetworkContextId.WIFI,
-                AuthoringPolicyBundle.L4Action.ALLOW, 5, 0);
-        ProductStore.MutationResult failed = failingBackend.setL4Rule(allow);
-        check(!failed.persisted, "backend rejects L4 mutation on runtime apply failure");
-        check("injected_l4_apply_failure".equals(failed.errorCode),
-                "backend returns the L4 runtime apply failure code");
-        ProductStateSnapshot restored = ProductStateStore.read(files.toFile());
-        check(restored.authoringPolicyBundle.l4RuleCount == 1
-                        && restored.authoringPolicyBundle.l4Rules.get(0).action
-                        == AuthoringPolicyBundle.L4Action.DROP,
-                "failed runtime L4 apply keeps old durable L4 rule");
-    }
-
-    private static void localProductBackendPersistsPolicyTransactionsAroundProductState()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-53-backend-transactions");
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        final StringBuilder appliedPayloads = new StringBuilder();
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app,
-                        "com.example.mail", "Mail", "icon:mail/u10",
-                        app.userId, "Work", true)),
-                payload -> {
-                    appliedPayloads.append(payload).append('\n');
-                    return LocalProductBackend.PolicyApplyResult.ok();
-                });
-        AuthoringPolicyBundle.L4Rule drop = l4Rule(app, "1.1.1.1/32", 6, 10, 0,
-                AuthoringPolicyBundle.L4Action.DROP);
-
-        ProductStore.MutationResult persisted = backend.setL4Rule(drop);
-        check(persisted.persisted, "backend L4 mutation persists through transaction path");
-        ProductPolicyTransactionStore.ReadResult transactionRead =
-                ProductPolicyTransactionStore.readResult(files.toFile());
-        check(transactionRead.present && transactionRead.valid,
-                "backend publishes durable policy transaction state");
-        check(transactionRead.transactions.status().committedRevision == 1L
-                        && transactionRead.transactions.status().runtimeRevision == 1L
-                        && transactionRead.transactions.status().checkpointCount == 1
-                        && "applied".equals(
-                        transactionRead.transactions.status().runtimeSnapshotState),
-                "backend transaction state records committed runtime snapshot and checkpoint");
-        ProductStateSnapshot productState = ProductStateStore.read(files.toFile());
-        check(productState.boundApplications.contains(app)
-                        && productState.authoringPolicyBundle.l4RuleCount == 1,
-                "backend binds the policy subject and publishes ProductState after transaction");
-        check(appliedPayloads.toString().contains("\"revision\":1"),
-                "backend transaction applies the same revision it checkpoints");
-
-        LocalProductBackend failingBackend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app,
-                        "com.example.mail", "Mail", "icon:mail/u10",
-                        app.userId, "Work", true)),
-                payload -> LocalProductBackend.PolicyApplyResult.error(
-                        "injected_transaction_apply_failure", "runtime rejected transaction"));
-        ProductStore.MutationResult failed = failingBackend.setL4Rule(
-                l4Rule(app, "8.8.8.8/32", 6, 20, 1,
-                        AuthoringPolicyBundle.L4Action.ALLOW));
-        check(!failed.persisted
-                        && "injected_transaction_apply_failure".equals(failed.errorCode),
-                "backend transaction surfaces runtime apply failure");
-        ProductPolicyTransactionStore.ReadResult afterFailure =
-                ProductPolicyTransactionStore.readResult(files.toFile());
-        check(afterFailure.transactions.status().committedRevision == 1L
-                        && afterFailure.transactions.status().runtimeRevision == 1L
-                        && afterFailure.transactions.status().checkpointCount == 1,
-                "failed backend transaction leaves durable transaction head unchanged");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.l4RuleCount == 1,
-                "failed backend transaction leaves durable ProductState unchanged");
-
-        Path writerFailureFiles = Files.createTempDirectory(
-                "sakamoto-53-backend-transaction-writer-fail");
-        final StringBuilder writerFailurePayloads = new StringBuilder();
-        LocalProductBackend writerFailingBackend = new LocalProductBackend(
-                writerFailureFiles.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app,
-                        "com.example.mail", "Mail", "icon:mail/u10",
-                        app.userId, "Work", true)),
-                payload -> {
-                    writerFailurePayloads.append(payload).append('\n');
-                    return LocalProductBackend.PolicyApplyResult.ok();
-                },
-                (dir, transactions) -> {
-                    throw new IOException("injected transaction persistence failure");
-                });
-        ProductStore.MutationResult writerFailed =
-                writerFailingBackend.setNetworkGate(app,
-                        AuthoringPolicyBundle.NetworkContextId.WIFI, true);
-        check(!writerFailed.persisted
-                        && "policy_transactions_persistence_failed".equals(
-                        writerFailed.errorCode),
-                "backend does not publish ProductState when transaction persistence fails");
-        check(!ProductStateStore.readResult(writerFailureFiles.toFile()).present,
-                "transaction persistence failure leaves ProductState unpublished");
-        check(!ProductPolicyTransactionStore.readResult(writerFailureFiles.toFile()).present,
-                "transaction persistence failure leaves no durable checkpoint");
-        String rollbackPayloads = writerFailurePayloads.toString();
-        int firstTypedApply = rollbackPayloads.indexOf("\"bundlePayload\":\"");
-        int rollbackTypedApply = firstTypedApply < 0 ? -1
-                : rollbackPayloads.indexOf("\"bundlePayload\":\"", firstTypedApply + 1);
-        check(rollbackPayloads.contains("\"revision\":1")
-                        && firstTypedApply >= 0 && rollbackTypedApply > firstTypedApply
-                        && !rollbackPayloads.contains("\"nativeApply\":\"s191-scalar\""),
-                "transaction persistence failure rolls runtime back through the typed snapshot path");
-    }
-
-    private static void localProductBackendExposesPolicyImportExportAndRestore()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-53-backend-import-restore");
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        final StringBuilder appliedPayloads = new StringBuilder();
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app,
-                        "com.example.mail", "Mail", "icon:mail/u10",
-                        app.userId, "Work", true)),
-                payload -> {
-                    appliedPayloads.append(payload).append('\n');
-                    return LocalProductBackend.PolicyApplyResult.ok();
-                });
-        check(backend.bindApplication(app).persisted,
-                "backend policy commit validation can use explicit Product binding");
-
-        AuthoringPolicyBundle first = AuthoringPolicyBundle.empty()
-                .withL4Rule(l4Rule(app, "1.1.1.1/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        ProductStore.MutationResult imported =
-                backend.importPolicyDraft(ProductPolicyTransactions.exportBundle(first));
-        check(imported.persisted && backend.policyTransactionStatus().draftDirty,
-                "backend import stores a dirty Draft without applying runtime");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.isEmpty(),
-                "backend import Draft does not publish ProductState before commit");
-        ProductStore.MutationResult badImport = backend.importPolicyDraft("bad");
-        check(!badImport.persisted
-                        && "policy_import_unsupported_format".equals(badImport.errorCode),
-                "backend bad import returns actionable failure");
-        check(backend.policyTransactionStatus().draftRevision == first.revision,
-                "backend bad import leaves previous Draft intact");
-
-        ProductStore.MutationResult committed = backend.commitPolicyDraft();
-        check(committed.persisted
-                        && backend.policyTransactionStatus().committedRevision == first.revision
-                        && backend.policyTransactionStatus().runtimeRevision == 0L,
-                "backend commit advances committed head without applying runtime");
-        LocalProductBackend.PolicyTextResult exported = backend.exportCommittedPolicy();
-        check(exported.ok && exported.payload.startsWith(
-                        ProductPolicyTransactions.EXPORT_HEADER)
-                        && exported.payload.contains("l4=android.uid:1010001|"),
-                "backend export exposes committed policy with tagged subjects");
-        ProductStore.MutationResult applied = backend.applyCommittedPolicy();
-        check(applied.persisted
-                        && backend.policyTransactionStatus().runtimeRevision == first.revision
-                        && backend.policyTransactionStatus().checkpointCount == 1,
-                "backend apply creates runtime snapshot and checkpoint");
-        check(appliedPayloads.toString().contains("\"revision\":1"),
-                "backend explicit apply sends the committed revision to runtime");
-
-        AuthoringPolicyBundle second = first.withL4Rule(
-                l4Rule(app, "8.8.8.8/32", 6, 20, 1,
-                        AuthoringPolicyBundle.L4Action.ALLOW));
-        check(backend.importPolicyDraft(ProductPolicyTransactions.exportBundle(second))
-                        .persisted,
-                "backend can import a second Draft");
-        check(backend.commitPolicyDraft().persisted
-                        && backend.applyCommittedPolicy().persisted,
-                "backend can commit and apply second imported policy");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.l4RuleCount == 2
-                        && backend.policyTransactionStatus().checkpointCount == 2,
-                "backend second apply publishes ProductState and retains checkpoints");
-
-        AuthoringPolicyBundle dirty = second.withL4Rule(
-                l4Rule(app, "203.0.113.8/32", 17, 30, 2,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        check(backend.importPolicyDraft(ProductPolicyTransactions.exportBundle(dirty))
-                        .persisted,
-                "backend can stage dirty Draft before restore");
-        ProductStore.MutationResult dirtyRestore =
-                backend.restorePolicyCheckpoint(first.revision);
-        check(!dirtyRestore.persisted
-                        && "restore_requires_clean_draft".equals(dirtyRestore.errorCode),
-                "backend restore requires clean Draft");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.l4RuleCount == 2
-                        && backend.policyTransactionStatus().runtimeRevision == second.revision,
-                "failed dirty backend restore leaves ProductState and runtime head unchanged");
-
-        check(backend.importPolicyDraft(backend.exportCommittedPolicy().payload).persisted,
-                "backend can clean Draft by importing current committed export");
-        ProductStore.MutationResult restored =
-                backend.restorePolicyCheckpoint(first.revision);
-        check(restored.persisted
-                        && backend.policyTransactionStatus().committedRevision == first.revision
-                        && backend.policyTransactionStatus().runtimeRevision == first.revision
-                        && backend.policyTransactionStatus().selectedCheckpointRevision
-                        == first.revision,
-                "backend restore atomically restores committed head and runtime status");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.l4RuleCount == 1,
-                "backend restore publishes restored bundle to ProductState");
-
-        LocalProductBackend failingRestoreBackend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app,
-                        "com.example.mail", "Mail", "icon:mail/u10",
-                        app.userId, "Work", true)),
-                payload -> LocalProductBackend.PolicyApplyResult.error(
-                        "injected_checkpoint_restore_failure",
-                        "runtime rejected checkpoint restore"));
-        ProductStore.MutationResult failedRestore =
-                failingRestoreBackend.restorePolicyCheckpoint(second.revision);
-        check(!failedRestore.persisted
-                        && "injected_checkpoint_restore_failure".equals(
-                        failedRestore.errorCode),
-                "backend restore surfaces runtime restore failure");
-        ProductPolicyTransactions.Status failedRestoreStatus =
-                ProductPolicyTransactionStore.readResult(files.toFile())
-                        .transactions.status();
-        check(failedRestoreStatus.committedRevision == first.revision
-                        && failedRestoreStatus.runtimeRevision == first.revision
-                        && failedRestoreStatus.selectedCheckpointRevision == first.revision,
-                "failed backend restore leaves durable transaction head unchanged");
-        check(ProductStateStore.read(files.toFile()).authoringPolicyBundle.l4RuleCount == 1,
-                "failed backend restore leaves durable ProductState unchanged");
-    }
-
-    private static void productCatalogFormatterKeepsUidIdentitySeparateFromMetadata() {
-        ApplicationSubjectId primary = ApplicationSubjectId.fromUid(10001);
-        ApplicationSubjectId work = ApplicationSubjectId.fromUid(1010001);
-        java.util.TreeSet<ApplicationSubjectId> bound = new java.util.TreeSet<>();
-        bound.add(work);
-        AuthoringPolicyBundle gates = AuthoringPolicyBundle.empty()
-                .withNetworkGate(primary, AuthoringPolicyBundle.NetworkContextId.WIFI, true)
-                .withNetworkGate(primary, AuthoringPolicyBundle.NetworkContextId.MOBILE, false)
-                .withNetworkGate(work, AuthoringPolicyBundle.NetworkContextId.VPN, true)
-                .withL4Rule(AuthoringPolicyBundle.L4Rule.create(work,
-                        AuthoringPolicyBundle.IpFamily.IPV4, "", "1.1.1.1/32",
-                        null, AuthoringPolicyBundle.PortRange.exact(443), 6,
-                        AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                        AuthoringPolicyBundle.NetworkContextId.WIFI,
-                        AuthoringPolicyBundle.L4Action.DROP, 10, 0));
-        ProductStateSnapshot state = new ProductStateSnapshot(RuntimeProfile.VPN, bound,
-                gates);
-        List<ApplicationCatalogEntry> catalog = Arrays.asList(
-                new ApplicationCatalogEntry(primary, "com.example.mail", "Mail",
-                        "icon:mail/u0", 0, "Owner", true),
-                new ApplicationCatalogEntry(work, "com.example.mail", "Mail",
-                        "icon:mail/u10", 10, "Work", false));
-
-        ProductCatalogFormatter.Projection loading = ProductCatalogFormatter.loading(state);
-        check(loading.displayText.contains("Catalog: loading"),
-                "Product UI projection has an explicit catalog loading state");
-
-        ProductCatalogFormatter.Projection projection =
-                ProductCatalogFormatter.result(state, catalog);
-        check(projection.rows.size() == 2,
-                "same package in two Android profiles renders as two product catalog rows");
-        check(projection.rows.get(0).packageName.equals(projection.rows.get(1).packageName),
-                "catalog rows may share package metadata");
-        check(!projection.rows.get(0).subjectId.equals(projection.rows.get(1).subjectId),
-                "catalog rows keep distinct ApplicationSubjectId identities");
-        check("icon:mail/u0".equals(projection.rows.get(0).iconToken)
-                        && "icon:mail/u10".equals(projection.rows.get(1).iconToken),
-                "catalog rows preserve distinct provider icon tokens per profile instance");
-        check(!projection.rows.get(0).iconToken.equals(projection.rows.get(1).iconToken),
-                "same-package profile rows may carry distinct icon metadata");
-        check(projection.rows.get(1).fullUid == 1010001,
-                "catalog row renders full Linux UID identity");
-        check(projection.rows.get(0).l4RuleCount == 0
-                        && projection.rows.get(1).l4RuleCount == 1,
-                "Product UI projection renders per-row L4 rule count");
-        check(projection.boundApplicationCount == 1,
-                "Product UI projection renders bound application count");
-        check(projection.rows.get(0).wifiGateBlocked
-                        && !projection.rows.get(0).mobileGateBlocked
-                        && !projection.rows.get(0).vpnGateBlocked,
-                "Product UI projection renders per-row Wi-Fi/Mobile/VPN Gate state");
-        check("Open wifi".equals(projection.rows.get(0).networkGateButtonLabel(
-                        AuthoringPolicyBundle.NetworkContextId.WIFI))
-                        && "Block mobile".equals(projection.rows.get(0).networkGateButtonLabel(
-                        AuthoringPolicyBundle.NetworkContextId.MOBILE)),
-                "Product UI projection exposes app-row Gate toggle labels");
-        check(!projection.rows.get(0).canToggleGate(),
-                "Product UI disables Gate toggle for available but unbound application rows");
-        check(projection.displayText.contains("network rules: online source")
-                        && !projection.displayText.contains("gate wifi="),
-                "catalog does not present retired Gate state as online rule truth");
-        check(projection.displayText.contains("l4Rules=1"),
-                "Product UI projection display text includes app-row L4 rule state");
-        check(projection.firstBoundSubjectId.equals(work),
-                "unbind candidate is the bound ApplicationSubjectId");
-        check(projection.firstAvailableSubjectId.equals(primary),
-                "bind candidate is the first available ApplicationSubjectId, not packageName");
-        ProductCatalogFormatter.Projection nextCandidate =
-                ProductCatalogFormatter.result(new ProductStateSnapshot(RuntimeProfile.VPN,
-                        new java.util.TreeSet<>(Arrays.asList(primary)),
-                        gates), catalog);
-        check(nextCandidate.firstAvailableSubjectId == null,
-                "bind candidate skips already-bound available ApplicationSubjectId");
-        check(nextCandidate.rows.get(0).canToggleGate(),
-                "Product UI enables Gate toggle for bound available application rows");
-        check(projection.displayText.contains("Product Store selected profile: VPN (vpn)"),
-                "Product UI projection renders selected profile from ProductStore state");
-        check(projection.displayText.contains("Catalog: result: 2 application instances"),
-                "Product UI projection has an explicit catalog result state");
-        check(projection.displayText.contains("full uid 1010001"),
-                "Product UI projection displays full UID for profile-specific app rows");
-        check(projection.displayText.contains("icon icon:mail/u0")
-                        && projection.displayText.contains("icon icon:mail/u10"),
-                "Product UI projection displays provider icon identity per catalog row");
-        check(!projection.rows.get(0).subjectId.encode().contains("icon:")
-                        && !projection.rows.get(1).subjectId.encode().contains("icon:"),
-                "ApplicationSubjectId encoding excludes icon metadata");
-
-        ProductCatalogFormatter.Projection error =
-                ProductCatalogFormatter.error(state, "catalog_load_failed",
-                        "PackageManager unavailable");
-        check(error.displayText.contains("Catalog: error catalog_load_failed"),
-                "Product UI projection has an explicit catalog error state");
-    }
-
-    private static void localProductBackendProjectsCatalogWithoutOwningMetadataIdentity()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-local-backend");
-        ApplicationSubjectId primary = ApplicationSubjectId.fromUid(10001);
-        ApplicationSubjectId work = ApplicationSubjectId.fromUid(1010001);
-        ApplicationCatalogProvider provider = () -> Arrays.asList(
-                new ApplicationCatalogEntry(primary, "com.example.mail", "Mail",
-                        "icon:mail/u0", 0, "Owner", true),
-                new ApplicationCatalogEntry(work, "com.example.mail", "Mail",
-                        "icon:mail/u10", 10, "Work", true));
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(), provider);
-        List<ApplicationCatalogEntry> apps = backend.applicationCatalog();
-        check(apps.size() == 2, "catalog projects same package in two profiles");
-        check(apps.get(0).subjectId.uid != apps.get(1).subjectId.uid,
-                "catalog entries carry distinct complete Linux UIDs");
-        check(apps.get(0).packageName.equals(apps.get(1).packageName),
-                "catalog metadata may share package name");
-        check(!apps.get(0).iconToken.equals(apps.get(1).iconToken),
-                "catalog metadata may carry distinct icon tokens for each profile instance");
-        check(!apps.get(1).subjectId.encode().contains(apps.get(1).iconToken),
-                "catalog icon token is not part of binding identity");
-        check(backend.bindApplication(apps.get(1).subjectId).persisted,
-                "Local Product Backend writes selected app binding");
-        check(backend.productState().boundApplications.contains(work),
-                "backend product state uses ApplicationSubjectId, not package metadata");
-    }
-
-    private static void localProductBackendAppliesGateMatrixBeforePersistingProductState()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-51-backend-apply");
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(10001);
-        final StringBuilder appliedPayload = new StringBuilder();
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app,
-                        "com.example.mail", "Mail", "icon:mail/u0",
-                        0, "Owner", true)),
-                payload -> {
-                    appliedPayload.append(payload);
-                    return LocalProductBackend.PolicyApplyResult.ok();
-                });
-
-        ProductStore.MutationResult blocked = backend.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.MOBILE, true);
-        check(blocked.persisted,
-                "Local Product Backend persists Network Gate only after runtime apply succeeds");
-        check(appliedPayload.toString().contains("\"cmd\"") == false,
-                "policy transport receives POLICY.APPLY args, not a framed request");
-        check(appliedPayload.toString().contains("\"networkContext\":2"),
-                "runtime apply payload carries the blocked Mobile NetworkContextId");
-        ProductStateSnapshot persisted = ProductStateStore.read(files.toFile());
-        check(persisted.authoringPolicyBundle.gateEntryCount == 1,
-                "successful runtime apply publishes Product GateMatrix state");
-
-        Path failedFiles = Files.createTempDirectory("sakamoto-51-backend-apply-fail");
-        final StringBuilder failedPayload = new StringBuilder();
-        LocalProductBackend failingBackend = new LocalProductBackend(failedFiles.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app,
-                        "com.example.mail", "Mail", "icon:mail/u0",
-                        0, "Owner", true)),
-                payload -> {
-                    failedPayload.append(payload);
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "POLICY_APPLY_REJECTED", "synthetic apply failure");
-                });
-        ProductStore.MutationResult rejected = failingBackend.setNetworkGate(app,
-                AuthoringPolicyBundle.NetworkContextId.VPN, true);
-        check(!rejected.persisted,
-                "Local Product Backend does not persist Network Gate after runtime apply failure");
-        check("POLICY_APPLY_REJECTED".equals(rejected.errorCode),
-                "runtime apply failure is surfaced as the product mutation error");
-        ProductStateStore.ReadResult absent =
-                ProductStateStore.readResult(failedFiles.toFile());
-        check(!absent.present && absent.snapshot.authoringPolicyBundle.isEmpty(),
-                "failed runtime apply leaves durable product state unchanged");
-        check(failedPayload.toString().contains("\"networkContext\":3"),
-                "failed runtime apply still used the candidate VPN GateMatrix payload");
-    }
-
-    private static void productCatalogProjectionStoreRoundTripsSamePackageTwoProfileRows()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-product-projection");
-        ApplicationSubjectId primary = ApplicationSubjectId.fromUid(10001);
-        ApplicationSubjectId work = ApplicationSubjectId.fromUid(1010001);
-        AuthoringPolicyBundle gates = AuthoringPolicyBundle.empty()
-                .withNetworkGate(primary, AuthoringPolicyBundle.NetworkContextId.WIFI, true)
-                .withNetworkGate(work, AuthoringPolicyBundle.NetworkContextId.VPN, true);
-        ProductCatalogFormatter.Projection projection = ProductCatalogFormatter.result(
-                new ProductStateSnapshot(RuntimeProfile.VPN,
-                        new java.util.TreeSet<>(Arrays.asList(work)),
-                        gates),
-                Arrays.asList(
-                        new ApplicationCatalogEntry(primary, "com.example.mail", "Mail",
-                                "icon:mail/u0", 0, "Owner", true),
-                        new ApplicationCatalogEntry(work, "com.example.mail", "Mail",
-                                "icon:mail/u10", 10, "Work", true)));
-
-        ProductCatalogProjectionStore.write(files.toFile(), projection);
-        ProductCatalogProjectionStore.ReadResult restored =
-                ProductCatalogProjectionStore.readResult(files.toFile());
-
-        check(restored.present && restored.valid,
-                "product catalog projection store exposes a valid durable read result");
-        check(restored.projection.selectedProfile == RuntimeProfile.VPN,
-                "projection store round-trips the selected profile display state");
-        check(restored.projection.selectableRows.size() == 2,
-                "projection store round-trips same-package two-profile selector rows");
-        check(restored.projection.selectableRows.get(0).packageName
-                        .equals(restored.projection.selectableRows.get(1).packageName),
-                "projection rows may share package metadata after durable handoff");
-        check(!restored.projection.selectableRows.get(0).subjectId.equals(
-                        restored.projection.selectableRows.get(1).subjectId),
-                "projection handoff preserves distinct complete-UID identities");
-        check("icon:mail/u0".equals(restored.projection.selectableRows.get(0).iconToken)
-                        && "icon:mail/u10".equals(
-                                restored.projection.selectableRows.get(1).iconToken),
-                "projection handoff preserves per-profile icon tokens");
-        check(restored.projection.selectableRows.get(0).canBind(),
-                "projection handoff preserves bind-enabled selected row");
-        check(restored.projection.selectableRows.get(1).canUnbind(),
-                "projection handoff preserves unbind-enabled selected row");
-        check(restored.projection.selectableRows.get(0).wifiGateBlocked
-                        && restored.projection.selectableRows.get(1).vpnGateBlocked,
-                "projection store round-trips per-row Network Gate state");
-        check(ProductCatalogProjectionStore.projectionFile(files.toFile()).getPath()
-                        .contains("product-catalog-projection"),
-                "product catalog projection uses its own UI/evidence repository path");
-        check(!ProductCatalogProjectionStore.projectionFile(files.toFile()).getPath()
-                        .contains("product-state"),
-                "product catalog projection store is separate from policy/config state");
-    }
-
-    private static void localProductBackendPublishesDurableProductCatalogProjection()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-backend-projection");
-        ApplicationSubjectId primary = ApplicationSubjectId.fromUid(10001);
-        ApplicationSubjectId work = ApplicationSubjectId.fromUid(1010001);
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(
-                        new ApplicationCatalogEntry(primary, "com.example.mail", "Mail",
-                                "icon:mail/u0", 0, "Owner", true),
-                        new ApplicationCatalogEntry(work, "com.example.mail", "Mail",
-                                "icon:mail/u10", 10, "Work", true)));
-
-        check(backend.selectRuntimeProfile(RuntimeProfile.VPN).persisted,
-                "backend writes selected profile before publishing projection");
-        check(backend.bindApplication(work).persisted,
-                "backend writes selected binding before publishing projection");
-        ProductCatalogFormatter.Projection projection =
-                ProductCatalogProjectionStore.read(files.toFile());
-
-        check(projection.selectedProfile == RuntimeProfile.VPN,
-                "backend-published projection reflects ProductStore selected profile");
-        check(projection.boundApplicationCount == 1,
-                "backend-published projection reflects ProductStore bound count");
-        check(projection.firstAvailableSubjectId.equals(primary),
-                "backend-published projection computes bind candidate");
-        check(projection.firstBoundSubjectId.equals(work),
-                "backend-published projection computes unbind candidate");
-        check(projection.displayText.contains("Catalog: result: 2 application instances"),
-                "backend-published projection renders catalog result text");
-    }
-
-    private static void backendProjectionInvalidProductStateDisablesBind()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-invalid-backend-projection");
-        Files.createDirectories(files.resolve("product-state"));
-        Files.write(files.resolve("product-state/product.properties"),
-                "schemaVersion=not-a-number\nselectedProfile=vpn\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-        ApplicationSubjectId available = ApplicationSubjectId.fromUid(10001);
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(available,
-                        "com.example.mail", "Mail", "icon:mail/u0",
-                        0, "Owner", true)));
-
-        ProductCatalogFormatter.Projection projection =
-                backend.refreshProductCatalogProjection();
-        ProductCatalogFormatter.Projection restored =
-                ProductCatalogProjectionStore.read(files.toFile());
-
-        check("invalid".equals(projection.productStateStatus),
-                "backend projection reports invalid ProductStore state");
-        check("product_state_corrupt".equals(restored.productStateErrorCode),
-                "durable backend projection preserves actionable product-state error");
-        check(restored.selectableRows.size() == 1,
-                "invalid product-state projection still shows catalog evidence rows");
-        check(!restored.selectableRows.get(0).canBind(),
-                "invalid product-state disables bind in the durable projection");
-        check(restored.firstAvailableSubjectId == null,
-                "invalid product-state removes the durable bind candidate");
-        check(restored.displayText.contains("Product Store state: invalid product_state_corrupt"),
-                "durable projection renders invalid product-state status");
-    }
-
-    private static void backendProjectionCatalogErrorRendersActionableStatus()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-catalog-error-projection");
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(), () -> {
-            throw new RuntimeException("PackageManager unavailable");
-        });
-
-        ProductCatalogFormatter.Projection projection =
-                backend.refreshProductCatalogProjection();
-        ProductCatalogFormatter.Projection restored =
-                ProductCatalogProjectionStore.read(files.toFile());
-
-        check("error".equals(projection.catalogStatus),
-                "backend projection reports catalog provider errors");
-        check("catalog_load_failed".equals(restored.errorCode),
-                "durable projection preserves actionable catalog error code");
-        check(restored.selectableRows.isEmpty(),
-                "catalog error projection has no bindable selector rows");
-        check(restored.firstAvailableSubjectId == null,
-                "catalog error projection disables bind candidate");
-        check(restored.displayText.contains("Catalog: error catalog_load_failed"),
-                "durable projection renders actionable catalog error status");
-    }
-
-    private static void selectableCatalogRowsKeepBindingIdentityOutOfMetadata() {
-        ApplicationSubjectId primary = ApplicationSubjectId.fromUid(10001);
-        ApplicationSubjectId work = ApplicationSubjectId.fromUid(1010001);
-        List<ApplicationCatalogEntry> catalog = Arrays.asList(
-                new ApplicationCatalogEntry(primary, "com.example.mail", "Mail",
-                        "icon:shared-mail", 0, "Owner", true),
-                new ApplicationCatalogEntry(work, "com.example.mail", "Mail",
-                        "icon:shared-mail", 10, "Work", true));
-        ProductCatalogFormatter.Projection projection = ProductCatalogFormatter.project(
-                new ProductStateSnapshot(RuntimeProfile.ROOT,
-                        new java.util.TreeSet<>(Arrays.asList(work)),
-                        AuthoringPolicyBundle.empty()),
-                catalog, "result", "", "", 1);
-
-        check(projection.rows.size() == 1,
-                "text preview may stay capped for debug readability");
-        check(projection.selectableRows.size() == 2,
-                "selector exposes every projected catalog app instance");
-        check(projection.selectableRows.get(0).subjectId.equals(primary)
-                        && projection.selectableRows.get(1).subjectId.equals(work),
-                "selector preserves distinct complete-Linux-UID subjects");
-        check(projection.selectableRows.get(0).packageName
-                        .equals(projection.selectableRows.get(1).packageName),
-                "selector rows can share package metadata without merging identity");
-        check(projection.selectableRows.get(0).iconToken
-                        .equals(projection.selectableRows.get(1).iconToken),
-                "selector rows can share icon metadata without merging identity");
-        check(projection.selectableRows.get(0).canBind(),
-                "unbound selected available row is bindable");
-        check(projection.selectableRows.get(1).canUnbind(),
-                "bound selected row is unbindable");
-        check(RuntimeControlRequest.bindProductApplication(
-                        projection.selectableRows.get(0).subjectId)
-                        .applicationSubjectId.equals(primary),
-                "bind request carries the selected row ApplicationSubjectId");
-        check(RuntimeControlRequest.unbindProductApplication(
-                        projection.selectableRows.get(1).subjectId)
-                        .applicationSubjectId.equals(work),
-                "unbind request carries the selected row ApplicationSubjectId");
-        check(!RuntimeControlRequest.bindProductApplication(
-                        projection.selectableRows.get(0).subjectId)
-                        .applicationSubjectId.encode().contains("icon:"),
-                "selected bind identity excludes icon metadata");
-    }
-
-    private static void corruptProductStateReadResultProjectsVisibleActionableError()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-corrupt-projection");
-        Files.createDirectories(files.resolve("product-state"));
-        Files.write(files.resolve("product-state/product.properties"),
-                "schemaVersion=not-a-number\nselectedProfile=vpn\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-
-        ProductStateStore.ReadResult corrupt = ProductStateStore.readResult(files.toFile());
-        ProductCatalogFormatter.Projection projection =
-                ProductCatalogFormatter.result(corrupt, Arrays.asList(
-                        new ApplicationCatalogEntry(ApplicationSubjectId.fromUid(10001),
-                                "com.example.mail", "Mail", "icon:mail/u0",
-                                0, "Owner", true)));
-
-        check("invalid".equals(projection.productStateStatus),
-                "corrupt product-state projects as invalid instead of empty valid state");
-        check("product_state_corrupt".equals(projection.productStateErrorCode),
-                "corrupt product-state projection exposes an actionable error code");
-        check(projection.displayText.contains("Product Store state: invalid product_state_corrupt"),
-                "corrupt product-state projection renders a visible invalid status");
-        check(projection.displayText.contains("product state could not be read"),
-                "corrupt product-state projection renders an actionable error message");
-    }
-
-    private static void invalidProductStateProjectionDisablesBindCandidate()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-invalid-candidate");
-        Files.createDirectories(files.resolve("product-state"));
-        Files.write(files.resolve("product-state/product.properties"),
-                "schemaVersion=999\nselectedProfile=vpn\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-        ApplicationSubjectId available = ApplicationSubjectId.fromUid(10001);
-        ProductCatalogFormatter.Projection projection =
-                ProductCatalogFormatter.result(ProductStateStore.readResult(files.toFile()),
-                        Arrays.asList(new ApplicationCatalogEntry(available,
-                                "com.example.mail", "Mail", "icon:mail/u0",
-                                0, "Owner", true)));
-
-        check("invalid".equals(projection.productStateStatus),
-                "unsupported product-state projects as invalid");
-        check(projection.firstAvailableSubjectId == null,
-                "invalid product-state disables the bind candidate");
-        check(projection.firstBoundSubjectId == null,
-                "invalid product-state disables the unbind candidate");
-        check(!projection.selectableRows.get(0).canBind(),
-                "invalid product-state disables selected-row bind action");
-        check(!projection.selectableRows.get(0).canUnbind(),
-                "invalid product-state disables selected-row unbind action");
-        check(projection.displayText.contains("product_state_unsupported_schema"),
-                "invalid product-state keeps the actionable schema error visible");
-    }
-
-    private static void productStateReloadPreservesLastValidSnapshotUntilValidRead()
-            throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-reload");
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        LocalProductBackend backend = new LocalProductBackend(files.toFile(),
-                () -> Arrays.asList(new ApplicationCatalogEntry(app, "com.example.mail",
-                        "Mail", "icon:mail/u10", 10, "Work", true)));
-        check(backend.selectRuntimeProfile(RuntimeProfile.VPN).persisted,
-                "backend persists an initial valid profile");
-        check(backend.bindApplication(app).persisted,
-                "backend persists an initial valid binding");
-
-        Files.write(files.resolve("product-state/product.properties"),
-                "schemaVersion=not-a-number\nselectedProfile=root\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-        ProductStateStore.ReadResult corrupt = backend.reloadProductState();
-        check(!corrupt.valid, "reload reports an invalid product-state read");
-        check(corrupt.snapshot.selectedProfile == RuntimeProfile.VPN,
-                "invalid reload read result carries the last valid profile snapshot");
-        check(corrupt.snapshot.boundApplications.contains(app),
-                "invalid reload read result carries the last valid binding snapshot");
-        check(backend.productState().selectedProfile == RuntimeProfile.VPN,
-                "reload preserves the last valid profile snapshot after an invalid read");
-        check(backend.productState().boundApplications.contains(app),
-                "reload preserves the last valid binding snapshot after an invalid read");
-        check(!backend.selectRuntimeProfile(RuntimeProfile.ROOT).persisted,
-                "invalid reload gates mutations until a valid read recovers");
-
-        ProductStateStore.write(files.toFile(), ProductStateSnapshot.empty());
-        ProductStateStore.ReadResult recovered = backend.reloadProductState();
-        check(recovered.valid && recovered.present,
-                "reload accepts a later valid product-state read");
-        check(backend.productState().selectedProfile == RuntimeProfile.ROOT
-                        && backend.productState().boundApplications.isEmpty(),
-                "valid reload replaces the preserved snapshot");
-    }
-
-    private static void missingProductStateProjectionRemainsNormalEmpty() throws Exception {
-        Path files = Files.createTempDirectory("sakamoto-50-missing-projection");
-        ApplicationSubjectId available = ApplicationSubjectId.fromUid(10001);
-        ProductStateStore.ReadResult missing = ProductStateStore.readResult(files.toFile());
-        ProductCatalogFormatter.Projection projection =
-                ProductCatalogFormatter.result(missing, Arrays.asList(
-                        new ApplicationCatalogEntry(available, "com.example.mail",
-                                "Mail", "icon:mail/u0", 0, "Owner", true)));
-
-        check(!missing.present && missing.valid,
-                "missing product-state is a valid empty read result");
-        check("missing".equals(projection.productStateStatus),
-                "missing product-state projects a distinct missing status");
-        check(projection.productStateErrorCode.isEmpty()
-                        && projection.productStateErrorMessage.isEmpty(),
-                "missing product-state does not project an error");
-        check(projection.boundApplicationCount == 0,
-                "missing product-state remains a normal empty Product Store state");
-        check(projection.firstAvailableSubjectId.equals(available),
-                "missing product-state still allows binding an available app");
-        check(projection.selectableRows.get(0).canBind(),
-                "missing product-state still allows selected-row bind action");
-        check(projection.displayText.contains("Catalog: result: 1 application instance"),
-                "missing product-state still renders the catalog result normally");
-    }
-
-    private static void productPolicyTransactionsSeparateDraftCommitApplyAndCheckpoint() {
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        ProductPolicyTransactions tx = new ProductPolicyTransactions(AuthoringPolicyBundle.empty());
-        check(!tx.status().draftDirty && tx.status().runtimeRevision == 0L
-                        && "empty".equals(tx.status().runtimeSnapshotState),
-                "S53 transaction status exposes clean Draft, committed head and empty runtime");
-
-        AuthoringPolicyBundle first = AuthoringPolicyBundle.empty()
-                .withL4Rule(l4Rule(app, "1.1.1.1/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        check(tx.replaceDraft(first).ok, "S53 can edit Draft without applying runtime");
-        check(tx.status().draftDirty && tx.status().draftRevision == 1L
-                        && tx.status().committedRevision == 0L,
-                "Draft edit does not move committed policy revision");
-        check(!tx.applyCommitted(payload -> LocalProductBackend.PolicyApplyResult.ok()).ok,
-                "Apply refuses uncommitted Draft changes");
-
-        ProductPolicyTransactions.Result committed = tx.commitDraft();
-        check(committed.ok && !tx.status().draftDirty
-                        && tx.status().committedRevision == 1L,
-                "Commit publishes committed revision and makes Draft clean");
-        final String[] appliedPayload = {""};
-        check(tx.applyCommitted(payload -> {
-            appliedPayload[0] = payload;
-            return LocalProductBackend.PolicyApplyResult.ok();
-        }).ok, "Apply compiles committed bundle before publishing runtime");
-        check(appliedPayload[0].contains("\"revision\":1")
-                        && tx.status().runtimeRevision == 1L
-                        && tx.status().checkpointCount == 1,
-                "successful Apply publishes runtime revision and creates one checkpoint");
-
-        AuthoringPolicyBundle second = first.withL4Rule(l4Rule(app, "8.8.8.8/32", 6, 20, 1,
-                AuthoringPolicyBundle.L4Action.DROP));
-        tx.replaceDraft(second);
-        tx.commitDraft();
-        ProductPolicyTransactions.Result failedApply = tx.applyCommitted(
-                payload -> LocalProductBackend.PolicyApplyResult.error(
-                        "injected_apply_failure", "runtime rejected policy"));
-        check(!failedApply.ok && "injected_apply_failure".equals(failedApply.errorCode),
-                "failed Apply returns actionable runtime failure");
-        check(tx.status().committedRevision == 2L
-                        && tx.status().runtimeRevision == 1L
-                        && tx.status().checkpointCount == 1,
-                "failed Apply does not create checkpoint or replace old runtime snapshot");
-
-        for (int order = 2; order < 8; order++) {
-            AuthoringPolicyBundle next = tx.committed().withL4Rule(
-                    l4Rule(app, "198.51.100." + order + "/32", 6, 30 + order, order,
-                            AuthoringPolicyBundle.L4Action.DROP));
-            tx.replaceDraft(next);
-            tx.commitDraft();
-            check(tx.applyCommitted(payload -> LocalProductBackend.PolicyApplyResult.ok()).ok,
-                    "successful Apply keeps advancing checkpoint ring");
-        }
-        check(tx.status().checkpointCount == ProductPolicyTransactions.MAX_CHECKPOINTS,
-                "S53 retains only the latest five full checkpoints");
-        check(tx.checkpoints().get(0).revision == 4L,
-                "checkpoint retention evicts the oldest full snapshot after capacity");
-    }
-
-    private static void productPolicyTransactionRestoreAndImportExportAreAtomic() {
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        ProductPolicyTransactions tx = new ProductPolicyTransactions(AuthoringPolicyBundle.empty());
-        AuthoringPolicyBundle first = AuthoringPolicyBundle.empty()
-                .withL4Rule(l4Rule(app, "1.1.1.1/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        tx.replaceDraft(first);
-        tx.commitDraft();
-        check(tx.applyCommitted(payload -> LocalProductBackend.PolicyApplyResult.ok()).ok,
-                "first committed bundle can be applied");
-        long firstRuntime = tx.status().runtimeRevision;
-
-        AuthoringPolicyBundle dirty = tx.committed().withL4Rule(
-                l4Rule(app, "8.8.8.8/32", 6, 20, 1,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        tx.replaceDraft(dirty);
-        check(!tx.restoreCheckpoint(firstRuntime,
-                        payload -> LocalProductBackend.PolicyApplyResult.ok()).ok,
-                "Checkpoint Restore requires a clean Draft");
-        check(tx.status().draftDirty && tx.status().runtimeRevision == firstRuntime,
-                "failed dirty restore preserves Draft and runtime state");
-        tx.commitDraft();
-        ProductPolicyTransactions.Result failedRestore = tx.restoreCheckpoint(firstRuntime,
-                payload -> LocalProductBackend.PolicyApplyResult.error(
-                        "restore_runtime_failed", "runtime rejected checkpoint"));
-        check(!failedRestore.ok && tx.status().committedRevision == dirty.revision
-                        && tx.status().runtimeRevision == firstRuntime,
-                "failed Checkpoint Restore keeps committed head and runtime unchanged");
-        check(tx.restoreCheckpoint(firstRuntime,
-                        payload -> LocalProductBackend.PolicyApplyResult.ok()).ok,
-                "clean Checkpoint Restore can atomically restore bundle and runtime");
-        check(tx.status().committedRevision == firstRuntime
-                        && tx.status().runtimeRevision == firstRuntime
-                        && tx.status().selectedCheckpointRevision == firstRuntime
-                        && !tx.status().draftDirty,
-                "successful Checkpoint Restore restores clean Draft, committed head and runtime");
-
-        String exported = tx.exportCommitted();
-        check(exported.startsWith(ProductPolicyTransactions.EXPORT_HEADER)
-                        && exported.contains("l4=android.uid:1010001|"),
-                "policy export preserves tagged ApplicationSubjectId and typed L4 family");
-        ProductPolicyTransactions.ImportResult imported =
-                ProductPolicyTransactions.importBundle(exported);
-        check(imported.ok && imported.bundle.l4RuleCount == 1
-                        && imported.bundle.l4Rules.get(0).ruleId
-                        == tx.committed().l4Rules.get(0).ruleId
-                        && "1.1.1.1/32".equals(imported.bundle.l4Rules.get(0).destinationCidr),
-                "policy import preserves stable IDs and user-authored CIDR intent");
-        check(!ProductPolicyTransactions.importBundle("bad").ok,
-                "illegal policy import returns actionable failure instead of partial state");
-        ProductPolicyTransactions.Result importedDraft = tx.importDraft(exported);
-        check(importedDraft.ok && !tx.status().draftDirty,
-                "importing current committed export keeps Draft clean");
-        ProductPolicyTransactions.Result badImport = tx.importDraft("bad");
-        check(!badImport.ok && !tx.status().draftDirty
-                        && tx.status().committedRevision == firstRuntime,
-                "failed import keeps Draft and committed head unchanged");
-
-        AuthoringPolicyBundle duplicate = AuthoringPolicyBundle.empty()
-                .withL4Rule(l4Rule(app, "203.0.113.7/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP))
-                .withL4Rule(l4Rule(app, "203.0.113.7/32", 6, 10, 1,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        tx.replaceDraft(duplicate);
-        ProductPolicyTransactions.Result duplicateCommit = tx.commitDraft();
-        check(duplicateCommit.ok && !duplicateCommit.issues.isEmpty()
-                        && "duplicate_match_warning".equals(
-                        duplicateCommit.issues.get(0).code),
-                "duplicate match validation is a non-blocking warning with source attribution");
-    }
-
-    private static void productPolicyTransactionStorePersistsDraftCommitRuntimeAndCheckpoints()
-            throws IOException {
-        Path files = Files.createTempDirectory("sakamoto-53-policy-transactions");
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        ProductPolicyTransactionStore.ReadResult absent =
-                ProductPolicyTransactionStore.readResult(files.toFile());
-        check(!absent.present && absent.valid
-                        && absent.transactions.status().runtimeRevision == 0L,
-                "missing policy transaction store is a valid empty transaction state");
-
-        ProductPolicyTransactions tx =
-                new ProductPolicyTransactions(AuthoringPolicyBundle.empty());
-        AuthoringPolicyBundle first = AuthoringPolicyBundle.empty()
-                .withL4Rule(l4Rule(app, "1.1.1.1/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        tx.replaceDraft(first);
-        tx.commitDraft();
-        check(tx.applyCommitted(payload -> LocalProductBackend.PolicyApplyResult.ok()).ok,
-                "first persisted transaction checkpoint can apply");
-        AuthoringPolicyBundle second = tx.committed().withL4Rule(
-                l4Rule(app, "8.8.8.8/32", 6, 20, 1,
-                        AuthoringPolicyBundle.L4Action.ALLOW));
-        tx.replaceDraft(second);
-        tx.commitDraft();
-        check(tx.applyCommitted(payload -> LocalProductBackend.PolicyApplyResult.ok()).ok,
-                "second persisted transaction checkpoint can apply");
-        AuthoringPolicyBundle dirtyDraft = tx.committed().withL4Rule(
-                l4Rule(app, "203.0.113.8/32", 17, 30, 2,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        tx.replaceDraft(dirtyDraft);
-
-        ProductPolicyTransactionStore.write(files.toFile(), tx);
-        ProductPolicyTransactionStore.ReadResult read =
-                ProductPolicyTransactionStore.readResult(files.toFile());
-        check(read.present && read.valid, "policy transaction store reads persisted state");
-        ProductPolicyTransactions restored = read.transactions;
-        check(restored.status().draftDirty
-                        && restored.status().draftRevision == dirtyDraft.revision
-                        && restored.status().committedRevision == second.revision
-                        && restored.status().runtimeRevision == second.revision
-                        && restored.status().selectedCheckpointRevision == second.revision
-                        && "applied".equals(restored.status().runtimeSnapshotState),
-                "policy transaction store preserves Draft, committed, runtime and snapshot status");
-        check(restored.checkpoints().size() == 2
-                        && restored.checkpoints().get(1).revision == second.revision
-                        && restored.checkpoints().get(1).applyPayload.contains("\"revision\":2"),
-                "policy transaction store preserves full checkpoint bundles and apply payloads");
-        check(restored.committed().l4RuleCount == 2
-                        && restored.committed().l4Rules.get(0).ruleId
-                        == second.l4Rules.get(0).ruleId
-                        && restored.draft().l4RuleCount == 3,
-                "policy transaction store preserves stable L4 rule IDs and dirty Draft intent");
-
-        Files.write(ProductPolicyTransactionStore.stateFile(files.toFile()).toPath(),
-                "schemaVersion=99\n".getBytes(StandardCharsets.US_ASCII));
-        ProductPolicyTransactionStore.ReadResult unsupported =
-                ProductPolicyTransactionStore.readResult(files.toFile());
-        check(!unsupported.valid && unsupported.present
-                        && "policy_transactions_unsupported_schema".equals(
-                        unsupported.errorCode),
-                "unsupported policy transaction schema returns actionable failure");
-
-        Files.write(ProductPolicyTransactionStore.stateFile(files.toFile()).toPath(),
-                "schemaVersion=1\ncheckpointCount=9\n".getBytes(StandardCharsets.US_ASCII));
-        ProductPolicyTransactionStore.ReadResult corrupt =
-                ProductPolicyTransactionStore.readResult(files.toFile());
-        check(!corrupt.valid && "policy_transactions_corrupt".equals(corrupt.errorCode),
-                "corrupt policy transaction store returns actionable failure");
-    }
-
-    private static void productPolicyCommitValidationRejectsConflictsAndStaleBindings() {
-        ApplicationSubjectId app = ApplicationSubjectId.fromUid(1010001);
-        ApplicationSubjectId stale = ApplicationSubjectId.fromUid(1010002);
-        AuthoringPolicyBundle localCommitted = AuthoringPolicyBundle.empty()
-                .withL4Rule(l4Rule(app, "1.1.1.1/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        ProductPolicyTransactions tx = new ProductPolicyTransactions(localCommitted);
-        tx.replaceDraft(AuthoringPolicyBundle.restore(localCommitted.revision,
-                "imported-policy-file", localCommitted.gateMatrix, localCommitted.l4Rules, 0));
-        ProductPolicyTransactions.Result sourceConflict = tx.commitDraft(
-                ProductPolicyTransactions.CommitValidationContext.of(
-                        new ProductStateSnapshot(RuntimeProfile.ROOT,
-                                new java.util.TreeSet<>(Arrays.asList(app)),
-                                localCommitted),
-                        Arrays.asList(new ApplicationCatalogEntry(app,
-                                "com.example.mail", "Mail", "icon:mail/u10",
-                                app.userId, "Work", true))));
-        check(!sourceConflict.ok
-                        && "source_conflict".equals(sourceConflict.errorCode)
-                        && sourceConflict.errorMessage.contains("source=imported-policy-file"),
-                "commit validation rejects source conflicts with stable attribution");
-
-        ProductPolicyTransactions unboundTx =
-                new ProductPolicyTransactions(AuthoringPolicyBundle.empty());
-        unboundTx.replaceDraft(localCommitted);
-        ProductPolicyTransactions.Result bindingConflict = unboundTx.commitDraft(
-                ProductPolicyTransactions.CommitValidationContext.of(
-                        ProductStateSnapshot.empty(),
-                        Arrays.asList(new ApplicationCatalogEntry(app,
-                                "com.example.mail", "Mail", "icon:mail/u10",
-                                app.userId, "Work", true))));
-        check(!bindingConflict.ok
-                        && "binding_mode_conflict".equals(bindingConflict.errorCode)
-                        && bindingConflict.errorMessage.contains("android.uid:1010001"),
-                "commit validation rejects policy subjects that are not explicitly bound");
-
-        ProductPolicyTransactions staleTx =
-                new ProductPolicyTransactions(AuthoringPolicyBundle.empty());
-        staleTx.replaceDraft(localCommitted);
-        java.util.TreeSet<ApplicationSubjectId> bound = new java.util.TreeSet<>();
-        bound.add(app);
-        bound.add(stale);
-        ProductPolicyTransactions.Result staleBinding = staleTx.commitDraft(
-                ProductPolicyTransactions.CommitValidationContext.of(
-                        new ProductStateSnapshot(RuntimeProfile.ROOT, bound, localCommitted),
-                        Arrays.asList(
-                                new ApplicationCatalogEntry(app,
-                                        "com.example.mail", "Mail", "icon:mail/u10",
-                                        app.userId, "Work", true),
-                                new ApplicationCatalogEntry(stale,
-                                        "com.example.old", "Old", "icon:old/u10",
-                                        stale.userId, "Work", false))));
-        check(!staleBinding.ok
-                        && "stale_binding".equals(staleBinding.errorCode)
-                        && staleBinding.errorMessage.contains("android.uid:1010002"),
-                "commit validation rejects stale bound applications before publishing");
-
-        ProductPolicyTransactions validTx =
-                new ProductPolicyTransactions(AuthoringPolicyBundle.empty());
-        validTx.replaceDraft(localCommitted);
-        ProductPolicyTransactions.Result valid = validTx.commitDraft(
-                ProductPolicyTransactions.CommitValidationContext.of(
-                        new ProductStateSnapshot(RuntimeProfile.ROOT,
-                                new java.util.TreeSet<>(Arrays.asList(app)),
-                                localCommitted),
-                        Arrays.asList(new ApplicationCatalogEntry(app,
-                                "com.example.mail", "Mail", "icon:mail/u10",
-                                app.userId, "Work", true))));
-        check(valid.ok && validTx.status().committedRevision == localCommitted.revision,
-                "commit validation accepts bound current catalog subjects");
-    }
-
-    private static void appFirstProductUiModelsExposeStableUserFacingSeams() {
+    private static void runtimeHealthAndCatalogExposeStableUserFacingSeams() {
         CapabilitySet capabilities = CapabilitySet.androidL4(true, true);
         check(capabilities.rootProfile && capabilities.vpnProfile
                         && capabilities.profileSwitching && capabilities.networkGate
@@ -3559,88 +2224,29 @@ public final class AndroidRuntimeContractTest {
                         && applyFailure.action.contains("previous snapshot"),
                 "apply failure keeps the previous snapshot visible");
 
-        ApplicationSubjectId subject = ApplicationSubjectId.fromUid(1010001);
-        AuthoringPolicyBundle bundle = AuthoringPolicyBundle.empty()
-                .withNetworkGate(subject, AuthoringPolicyBundle.NetworkContextId.WIFI, true)
-                .withL4Rule(l4Rule(subject, "1.1.1.1/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        ProductCatalogFormatter.EntryRow row = ProductCatalogFormatter.project(
-                new ProductStateSnapshot(RuntimeProfile.ROOT,
-                        new java.util.TreeSet<>(Arrays.asList(subject)), bundle),
-                Arrays.asList(new ApplicationCatalogEntry(subject,
-                        "com.example.mail", "Mail", "icon:mail/u10",
-                        subject.userId, "Work", true)),
-                "result", "", "", 5).selectableRows.get(0);
-        AppSummary app = AppSummary.fromCatalogRow(row);
-        check(app.subjectId.equals(subject) && app.bound && app.wifiGateBlocked
-                        && app.l4RuleCount == 1,
-                "AppSummary preserves complete UID identity and product controls");
-
-        AuthoringPolicyBundle.NetworkGateRule gateRule = bundle.gateMatrix.get(0);
-        RuleView gate = RuleView.networkGate(gateRule, bundle.revision);
-        RuleView l4 = RuleView.l4(bundle.l4Rules.get(0), bundle.revision);
-        check("network_gate".equals(gate.family) && "drop".equals(gate.action)
-                        && gate.policyRevision == bundle.revision
-                        && "l4".equals(l4.family),
-                "RuleView exposes stable family/action/revision instead of compiler details");
-
-        AppDetail detail = AppDetail.normal(app, summary,
-                Arrays.asList(gate, l4));
-        check(AppDetail.STATE_NORMAL.equals(detail.state)
-                        && detail.rules.size() == 2
-,
-                "AppDetail combines app, rules and health");
-        check(AppDetail.loading(summary).rules.isEmpty()
-                        && AppDetail.error(summary, applyFailure).healthIssue.blocking,
-                "AppDetail covers loading and actionable error states");
-        RuntimeSummary loadingSummary = new RuntimeSummary(RuntimeProfile.ROOT,
-                RuntimeSnapshot.STATE_STARTING, "starting", "unavailable",
-                false, true, false, false, capabilities, HealthIssue.none());
-        check(AppDetail.STATE_EMPTY.equals(AppDetail.normal(null, summary,
-                        Collections.emptyList()).state)
-                        && AppDetail.STATE_LOADING.equals(AppDetail.normal(app,
-                        loadingSummary, Collections.emptyList()).state),
-                "AppDetail distinguishes empty and loading product states");
-        for (RuntimeSummary issueSummary : Arrays.asList(permission, transport,
-                runtimeFault, recovery, paused)) {
-            AppDetail issueDetail = AppDetail.normal(app, issueSummary,
-                    Collections.emptyList());
-            check(AppDetail.STATE_ERROR.equals(issueDetail.state)
-                            && issueDetail.healthIssue.present()
-                            && issueDetail.displayText.contains(
-                            issueDetail.healthIssue.category),
-                    "AppDetail renders permission/fault/transport/pause/recovery states");
-        }
-        AppDetail applyFailureDetail = AppDetail.error(summary, applyFailure);
-        check(AppDetail.STATE_ERROR.equals(applyFailureDetail.state)
-                        && applyFailureDetail.displayText.contains(
-                        HealthIssue.CATEGORY_APPLY_FAILURE),
-                "AppDetail renders apply failure with old snapshot guidance");
+        ApplicationSubjectId primary = ApplicationSubjectId.fromUid(10001);
+        ApplicationSubjectId work = ApplicationSubjectId.fromUid(1010001);
+        ApplicationCatalogEntry ownerEntry = new ApplicationCatalogEntry(primary,
+                "com.example.mail", "Mail", "icon:mail/u0", 0, "Owner", true);
+        ApplicationCatalogEntry workEntry = new ApplicationCatalogEntry(work,
+                "com.example.mail", "Mail", "icon:mail/u10", 10, "Work", true);
+        check(ownerEntry.packageName.equals(workEntry.packageName)
+                        && !ownerEntry.subjectId.equals(workEntry.subjectId)
+                        && !ownerEntry.iconToken.equals(workEntry.iconToken)
+                        && workEntry.toString().contains("1010001")
+                        && !workEntry.subjectId.encode().contains("icon:"),
+                "catalog selector keeps full profile UIDs separate from package and icon metadata");
     }
 
     private static void releaseDiagnosticsExportIsDesensitizedAndFeedbackReady() {
         ApplicationSubjectId subject = ApplicationSubjectId.fromUid(1010001);
-        AuthoringPolicyBundle bundle = AuthoringPolicyBundle.empty()
-                .withNetworkGate(subject, AuthoringPolicyBundle.NetworkContextId.WIFI, true)
-                .withL4Rule(l4Rule(subject, "1.1.1.1/32", 6, 10, 0,
-                        AuthoringPolicyBundle.L4Action.DROP));
-        ProductCatalogFormatter.Projection projection = ProductCatalogFormatter.project(
-                new ProductStateSnapshot(RuntimeProfile.VPN,
-                        new java.util.TreeSet<>(Arrays.asList(subject)), bundle),
-                Arrays.asList(new ApplicationCatalogEntry(subject,
-                        "com.example.mail", "Mail", "icon:mail/u10",
-                        subject.userId, "Work", true)),
-                "result", "", "", 5);
-        ProductCatalogFormatter.EntryRow row = projection.selectableRows.get(0);
         RuntimeSnapshot runtime = RuntimeSnapshot.running(RuntimeProfile.VPN,
                 "control-vnext", "1", "runtime-arm64", "arm64", "ok", 4242L, 9L);
-        RuntimeSummary summary = RuntimeSummary.fromSnapshot(runtime,
-                CapabilitySet.androidL4(true, true));
-
-
-        String export = ReleaseDiagnosticsExport.format(runtime, projection, row,
+        ApplicationCatalogEntry row = new ApplicationCatalogEntry(subject, "com.example.mail",
+                "Mail", "icon:mail/u10", subject.userId, "Work", true);
+        String export = ReleaseDiagnosticsExport.format(runtime, row,
                 123456789L);
-        check(export.contains("schema=sakamoto.android_l4.release_diagnostics.v1"),
+        check(export.contains("schema=sakamoto.android_l4.release_diagnostics.v2"),
                 "release diagnostics schema is stable");
         check(export.contains("privacy=desensitized_no_payload_no_keys")
                         && export.contains("payload=not_exported")
@@ -3664,17 +2270,6 @@ public final class AndroidRuntimeContractTest {
                         && ReleaseDiagnosticsExport.feedbackSummary().contains(
                         "Compatibility report"),
                 "feedback summary is user-findable from the UI action");
-    }
-
-    private static AuthoringPolicyBundle.L4Rule l4Rule(
-            ApplicationSubjectId app, String destinationCidr, int ipProtocol,
-            int priority, int order, AuthoringPolicyBundle.L4Action action) {
-        return AuthoringPolicyBundle.L4Rule.create(app,
-                AuthoringPolicyBundle.IpFamily.IPV4, "", destinationCidr,
-                null, AuthoringPolicyBundle.PortRange.exact(443),
-                ipProtocol, AuthoringPolicyBundle.PacketDirection.OUTPUT,
-                AuthoringPolicyBundle.NetworkContextId.WIFI,
-                action, priority, order);
     }
 
     private static void check(boolean condition, String message) {

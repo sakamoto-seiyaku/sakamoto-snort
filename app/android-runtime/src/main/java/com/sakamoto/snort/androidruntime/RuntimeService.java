@@ -1,6 +1,7 @@
 package com.sakamoto.snort.androidruntime;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -14,12 +15,13 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.util.Log;
 
-import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -35,8 +37,6 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
@@ -70,16 +70,8 @@ public final class RuntimeService extends VpnService {
             RuntimeControlProtocol.ACTION_PROTECTION_RESUME;
     public static final String ACTION_PRODUCT_PROFILE_SELECT =
             RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_SELECT;
-    public static final String ACTION_PRODUCT_BIND_APP =
-            RuntimeControlProtocol.ACTION_PRODUCT_BIND_APP;
-    public static final String ACTION_PRODUCT_UNBIND_APP =
-            RuntimeControlProtocol.ACTION_PRODUCT_UNBIND_APP;
     public static final String ACTION_PRODUCT_SET_NETWORK_GATE =
             RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE;
-    public static final String ACTION_PRODUCT_SET_L4_RULE =
-            RuntimeControlProtocol.ACTION_PRODUCT_SET_L4_RULE;
-    public static final String ACTION_PRODUCT_APPLY_EMPTY_POLICY =
-            RuntimeControlProtocol.ACTION_PRODUCT_APPLY_EMPTY_POLICY;
 
     private static final String TAG = "SakamotoRuntimeService";
     private static final String SU_PATH = "/system/bin/su";
@@ -125,20 +117,6 @@ public final class RuntimeService extends VpnService {
             "product-state/s186-profile-switch-barrier.properties";
     private static final String S187_WORKER_CORE_GUARDRAILS_STATUS =
             "product-state/s187-worker-core-guardrails.properties";
-    private static final String S188_EMPTY_POLICY_SNAPSHOT_STATUS =
-            "product-state/s188-empty-policy-snapshot.properties";
-    private static final String S189_ROOT_NETWORK_GATE_STATUS =
-            "product-state/s189-root-network-gate.properties";
-    private static final String S190_VPN_NETWORK_GATE_STATUS =
-            "product-state/s190-vpn-network-gate.properties";
-    private static final String S191_ROOT_L4_STATUS =
-            "product-state/s191-root-tcp4-l4.properties";
-    private static final String S192_ROOT_VPN_L4_MATRIX_STATUS =
-            "product-state/s192-root-vpn-l4-matrix.properties";
-    private static final String S194_PRODUCT_MUTATION_STATUS =
-            "product-state/s194-product-mutation.properties";
-    private static final String S194_POLICY_MUTATION_FAULT_STATUS =
-            "debug/policy-mutation-fault.properties";
     private static final String PRODUCT_CORE_MAIN_CORE = "0";
     private WorkerCpuPlacement requestedWorkerPlacement = WorkerCpuPlacement.DEFAULT;
     private WorkerCpuPlacement activeWorkerPlacement = WorkerCpuPlacement.DEFAULT;
@@ -150,29 +128,12 @@ public final class RuntimeService extends VpnService {
             "generation";
     private static final String DEBUG_TRAFFIC_PROBE_RESULT =
             "debug/traffic-probe.properties";
-    private static final String DEBUG_UDP_TRAFFIC_PROBE_RESULT =
-            "debug/udp-traffic-probe.properties";
     private static final String CHANNEL_ID = "sakamoto-runtime";
     private static final int NOTIFICATION_ID = 6701;
     private static final int HEALTH_ATTEMPTS = 80;
     private static final long HEALTH_RETRY_MILLIS = 250L;
     private static final long STOP_TERM_MILLIS = 1500L;
     private static final long STOP_KILL_MILLIS = 1500L;
-    private static final int PRODUCT_NETWORK_GATE_WINNER_NETWORK_GATE = 1;
-    private static final int PRODUCT_POLICY_WINNER_L4 = 2;
-    private static final int PRODUCT_POLICY_VERDICT_PASS_NEXT = 1;
-    private static final int PRODUCT_POLICY_VERDICT_DROP = 2;
-    private static final int PRODUCT_L4_DIRECTION_INPUT = 1;
-    private static final int PRODUCT_L4_DIRECTION_OUTPUT = 3;
-    private static final int PRODUCT_DEVICE_DIRECTION_INPUT = 1;
-    private static final int PRODUCT_DEVICE_DIRECTION_OUTPUT = 3;
-    private static final int PRODUCT_L4_IP_FAMILY_IPV4 = 4;
-    private static final int PRODUCT_L4_IP_FAMILY_IPV6 = 6;
-    private static final int PRODUCT_L4_IP_PROTOCOL_TCP = 6;
-    private static final int PRODUCT_L4_IP_PROTOCOL_UDP = 17;
-    private static final int PRODUCT_L4_EVALUATION_MATCH = 1;
-    private static final int PRODUCT_L4_EVALUATION_NO_MATCH = 2;
-    private static final long PRODUCT_UINT32_MAX = 0xffffffffL;
     private static final long OWNERSHIP_RETRY_MILLIS = 50L;
     private static final int OWNERSHIP_RETRY_ATTEMPTS = 2;
     private static final int ROOT_COMMAND_UNAVAILABLE = -125;
@@ -286,7 +247,6 @@ public final class RuntimeService extends VpnService {
     private volatile String vpnFaultMode = "";
     private volatile int latestStartId;
     private RuntimeSnapshot snapshot;
-    private LocalProductBackend productBackend;
     private Process vppProcess;
     private RootFaultChannel rootFaultChannel;
     private RuntimeControlNative.Session productCoreSession;
@@ -321,41 +281,6 @@ public final class RuntimeService extends VpnService {
     private File pidFile;
     private File runtimeLog;
     private long generation;
-    /**
-     * Latest successful Network Gate apply stage used by generic status refreshes.
-     * The binding is lifecycle-owned and never crosses a profile, generation, or
-     * policy revision boundary.
-     */
-    private String lastNetworkGateEvidenceStage = "";
-    private RuntimeProfile lastNetworkGateEvidenceProfile;
-    private long lastNetworkGateEvidenceGeneration = -1L;
-    private long lastNetworkGateEvidenceRevision = -1L;
-    /**
-     * S192 probe evidence is deliberately in-memory and bounded.  A probe
-     * result is useful only when the next native status observes a counter
-     * transition in the same Product Core generation/revision/snapshot.
-     */
-    private final Object s192EvidenceLock = new Object();
-    private boolean s192ObservedStatus;
-    private long s192ObservedGeneration;
-    private long s192ObservedPolicyGeneration;
-    private long s192ObservedPolicyRevision;
-    private long s192ObservedSnapshotHash;
-    private String s192ObservedSnapshotIdentity = "";
-    private String s192ObservedProbeIdentity = "";
-    private long s192ObservedMatchRecords;
-    private long s192ObservedNoMatchRecords;
-    private long s192ObservedDropRecords;
-    private boolean s192ProbeEpochFallbackCandidate;
-    private boolean s192PolicyBaselineKnown;
-    private long s192PolicyBaselineMatchRecords;
-    private long s192PolicyBaselineNoMatchRecords;
-    private long s192PolicyBaselineDropRecords;
-    private boolean s192ProbeBaselineKnown;
-    private long s192ProbeBaselineMatchRecords;
-    private long s192ProbeBaselineNoMatchRecords;
-    private long s192ProbeBaselineDropRecords;
-
     @Override
     public void onCreate() {
         super.onCreate();
@@ -382,15 +307,11 @@ public final class RuntimeService extends VpnService {
         }
         createNotificationChannel();
         RuntimeStateStore.ReadResult durable = RuntimeStateStore.readResult(getFilesDir());
-        productBackend = new LocalProductBackend(getFilesDir(),
-                new PackageManagerApplicationCatalogProvider(this),
-                this::applyCommittedProductPolicy);
         snapshot = durable.snapshot;
         persistenceGate.setSnapshot(snapshot);
         generation = snapshot.generation;
         activeProfile = snapshot.profile;
         initializeProfilePaths(activeProfile);
-        enqueueLifecycle(() -> refreshProductCatalogProjection("service_create"));
     }
 
     private File observationStorePath() {
@@ -518,12 +439,6 @@ public final class RuntimeService extends VpnService {
             });
             return START_STICKY;
         }
-        if (ACTION_PRODUCT_BIND_APP.equals(action) || ACTION_PRODUCT_UNBIND_APP.equals(action)
-                || ACTION_PRODUCT_SET_L4_RULE.equals(action)) {
-            enqueueLifecycle(() -> writeBestEffortEvidenceFile("product-state/rule-config.properties",
-                    "error=legacy_authoring_retired\n"));
-            return START_NOT_STICKY;
-        }
         if (destroying
                 && (ACTION_START.equals(action) || ACTION_PROTECTION_RESUME.equals(action))) {
             repostStartAfterDestroy(intent, action);
@@ -567,10 +482,10 @@ public final class RuntimeService extends VpnService {
                 return START_NOT_STICKY;
             }
         }
-        AuthoringPolicyBundle.NetworkContextId requestedNetworkContext = null;
+        NetworkContextId requestedNetworkContext = null;
         if (intent != null && intent.hasExtra(RuntimeControlProtocol.EXTRA_NETWORK_CONTEXT)) {
             try {
-                requestedNetworkContext = AuthoringPolicyBundle.NetworkContextId.parse(
+                requestedNetworkContext = NetworkContextId.parse(
                         intent.getStringExtra(RuntimeControlProtocol.EXTRA_NETWORK_CONTEXT));
             } catch (IllegalArgumentException error) {
                 enqueueLifecycle(() -> publishError("invalid_network_context",
@@ -626,13 +541,6 @@ public final class RuntimeService extends VpnService {
                     RuntimeControlProtocol.EXTRA_VPN_FAULT_EVENT);
             enqueueLifecycle(() -> handleVpnFaultEvent(event));
         }
-        if (intent != null
-                && intent.hasExtra(RuntimeControlProtocol.EXTRA_POLICY_MUTATION_FAULT_MODE)) {
-            final String mode = intent.getStringExtra(
-                    RuntimeControlProtocol.EXTRA_POLICY_MUTATION_FAULT_MODE);
-            enqueueLifecycle(() -> setPolicyMutationFaultMode(mode));
-        }
-
         if (ACTION_STOP.equals(action)) {
             stopRequested = true;
             enqueueExplicitLifecycle(this::stopRuntime, requestEpoch);
@@ -643,15 +551,22 @@ public final class RuntimeService extends VpnService {
             enqueueExplicitLifecycle(this::pauseProtection, requestEpoch);
             return START_NOT_STICKY;
         }
-        if (ACTION_PRODUCT_PROFILE_SELECT.equals(action)) {
-            if (requested == null) {
-                enqueueLifecycle(() -> publishError("invalid_product_profile_request",
-                        "product profile selection requires a runtime profile",
-                        currentMayBeActive(), currentPid()));
+        final boolean selectingProfile = ACTION_PRODUCT_PROFILE_SELECT.equals(action);
+        if (selectingProfile
+                || RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_QUERY.equals(action)) {
+            final ResultReceiver reply = intent.getParcelableExtra(
+                    RuntimeControlProtocol.EXTRA_PROFILE_REPLY);
+            final RuntimeProfile profile = selectingProfile ? requested : null;
+            if (selectingProfile && profile == null) {
+                replyProductProfile(reply, null, "invalid_product_profile_request");
                 return START_NOT_STICKY;
             }
-            final RuntimeProfile profile = requested;
-            enqueueLifecycle(() -> selectProductProfile(profile));
+            ProductProfileRequest request = new ProductProfileRequest(profile, reply, startId);
+            if (destroying) {
+                request.cancel();
+            } else if (!enqueueLifecycle(request)) {
+                replyProductProfile(reply, null, "runtime_control_busy");
+            }
             return START_STICKY;
         }
         if (ACTION_PRODUCT_SET_NETWORK_GATE.equals(action)) {
@@ -662,13 +577,9 @@ public final class RuntimeService extends VpnService {
                 return START_NOT_STICKY;
             }
             final ApplicationSubjectId subject = requestedSubject;
-            final AuthoringPolicyBundle.NetworkContextId context = requestedNetworkContext;
+            final NetworkContextId context = requestedNetworkContext;
             enqueueLifecycle(() -> setProductNetworkGate(
                     subject, context, requestedNetworkGateBlocked));
-            return START_STICKY;
-        }
-        if (ACTION_PRODUCT_APPLY_EMPTY_POLICY.equals(action)) {
-            enqueueLifecycle(this::applyProductEmptyPolicy);
             return START_STICKY;
         }
         if (ACTION_START.equals(action)) {
@@ -771,12 +682,9 @@ public final class RuntimeService extends VpnService {
                 || ACTION_STOP.equals(action)
                 || ACTION_PROTECTION_PAUSE.equals(action)
                 || ACTION_PROTECTION_RESUME.equals(action)
+                || RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_QUERY.equals(action)
                 || ACTION_PRODUCT_PROFILE_SELECT.equals(action)
-                || ACTION_PRODUCT_BIND_APP.equals(action)
-                || ACTION_PRODUCT_UNBIND_APP.equals(action)
                 || ACTION_PRODUCT_SET_NETWORK_GATE.equals(action)
-                || ACTION_PRODUCT_SET_L4_RULE.equals(action)
-                || ACTION_PRODUCT_APPLY_EMPTY_POLICY.equals(action)
                 || RuntimeControlProtocol.ACTION_SNI_QUERY.equals(action)
                 || RuntimeControlProtocol.ACTION_RULE_CONFIG.equals(action)
                 || RuntimeControlProtocol.ACTION_RULE_IMPORT.equals(action)
@@ -808,7 +716,6 @@ public final class RuntimeService extends VpnService {
         if (!enqueueLifecycle(() -> {
             try {
                 reconcileDurableRuntime(true, revision);
-                refreshProductCatalogProjection("query");
                 appendLog("health_query=result revision=" + revision);
                 stopIfInactive(requestStartId);
             } finally {
@@ -955,9 +862,12 @@ public final class RuntimeService extends VpnService {
                 ioCpu = selection.parseTunIoCpuId(
                         explicitTunIoCpuId == null ? saved : explicitTunIoCpuId);
             }
+            // The profile-switch barrier stops the old owner before launching
+            // the target profile. Root has no VPN TUN I/O placement to retain.
             if ((processAlive(vppProcess) || productCoreSession != null)
                     && (!selection.equals(activeWorkerPlacement)
-                        || !java.util.Objects.equals(ioCpu, activeTunIoCpuId))) {
+                        || (profile == activeProfile
+                            && !java.util.Objects.equals(ioCpu, activeTunIoCpuId)))) {
                 publishError("worker_placement_requires_restart",
                         "Stop the current runtime before changing workerCpuIds",
                         currentMayBeActive(), currentPid());
@@ -1316,18 +1226,13 @@ public final class RuntimeService extends VpnService {
                         "Product Core VAPI adapter readiness does not match the selected profile");
                 return;
             }
-            RuntimeControlNative.Status reconciled =
-                    reconcileProductEmptyPolicy(session, "startup_reconcile");
-            if (reconciled == null) {
-                failProductCoreGeneration(productCoreConnectFailureCode.isEmpty()
-                                ? "product_policy_reconcile_failed"
-                                : productCoreConnectFailureCode,
-                        productCoreConnectFailureMessage.isEmpty()
-                                ? "Product policy reconcile failed"
-                                : productCoreConnectFailureMessage);
+            String validation = validateRuntimePolicySnapshot(status);
+            if (!validation.isEmpty()) {
+                appendProductCoreValidationFailureLog(validation, status);
+                failProductCoreGeneration(validation, "VPP published an invalid rule snapshot");
                 return;
             }
-            status = reconciled;
+            manageRuleConfiguration(0, 0L, RuleConfiguration.Rule.empty());
             File observationStore = observationStorePath();
             int observationBootCount = -1;
             try {
@@ -1815,502 +1720,6 @@ public final class RuntimeService extends VpnService {
         appendLog("product_core=query generation=" + generation + " api=" + status.apiIdentity);
     }
 
-    private RuntimeControlNative.Status reconcileProductEmptyPolicy(
-            RuntimeControlNative.Session session, String stage) {
-        if (session == null || !session.isConnected()) {
-            productCoreConnectFailureCode = "product_core_session_missing";
-            productCoreConnectFailureMessage =
-                    "Product Core session is not live for policy reconcile";
-            writeS188EmptyPolicySnapshotStatus(null, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            writeS194ProductMutationStatus(null, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            return null;
-        }
-        RuntimeControlNative.Status status = session.reconcilePolicy(
-                getFilesDir().getAbsolutePath());
-        if (status == null || status.code != 0) {
-            productCoreConnectFailureCode = status == null
-                    ? "product_policy_reconcile_failed"
-                    : ProductCoreLifecycle.failureCode(status);
-            productCoreConnectFailureMessage = status == null || status.errorDetail.isEmpty()
-                    ? "Product policy reconcile failed"
-                    : status.errorDetail;
-            writeS188EmptyPolicySnapshotStatus(status, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            writeS194ProductMutationStatus(status, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            return null;
-        }
-        String reconciliationDetail = status.errorDetail == null ? "" : status.errorDetail;
-        boolean reconciliationReadbackOnly =
-                RuntimeEvidenceFormatter.isUnknownPolicyMutationReadbackDetail(reconciliationDetail);
-        if (status.policyActiveRevision == 0L) {
-            // A malformed saved file must remain repairable, never replaced
-            // with an empty Rust/Java policy to manufacture readiness.
-            productCoreConnectFailureCode = "rule_configuration_not_active";
-            productCoreConnectFailureMessage = "VPP source configuration requires correction";
-            return null;
-        }
-        manageRuleConfiguration(0, 0L, RuleConfiguration.Rule.empty());
-
-        String validation = validateRuntimePolicySnapshot(status);
-        if (!validation.isEmpty()) {
-            productCoreConnectFailureCode = validation;
-            productCoreConnectFailureMessage =
-                    emptyPolicySnapshotFailureDetail(status,
-                            "policy reconcile result is invalid");
-            writeS188EmptyPolicySnapshotStatus(status, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            writeS189RootNetworkGateStatus(status, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            writeS190VpnNetworkGateStatus(status, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            writeS191RootL4Status(status, currentRootL4PolicyFacts(),
-                    stage + "_failed", productCoreConnectFailureCode,
-                    productCoreConnectFailureMessage);
-            writeS192L4MatrixStatus(status, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            writeS194ProductMutationStatus(status, stage + "_failed",
-                    productCoreConnectFailureCode, productCoreConnectFailureMessage);
-            return null;
-        }
-        if (reconciliationReadbackOnly) {
-            appendLog(reconciliationDetail);
-        }
-        writeS188EmptyPolicySnapshotStatus(status, stage, "", "");
-        writeS189RootNetworkGateStatus(status, stage, "", "");
-        writeS190VpnNetworkGateStatus(status, stage, "", "");
-        writeS191RootL4Status(status, currentRootL4PolicyFacts(), stage, "", "");
-        writeS192L4MatrixStatus(status, stage, "", "");
-        writeS194ProductMutationStatus(status, stage, "",
-                reconciliationReadbackOnly ? reconciliationDetail : "");
-        return status;
-    }
-
-    private void applyProductEmptyPolicy() {
-        RuntimeControlNative.Session session = productCoreSession;
-        Process process = vppProcess;
-        if (process == null || !process.isAlive()
-                || session == null || session.generation() != generation
-                || !session.isConnected()) {
-            String detail = "Product Core must be running before empty policy apply";
-            writeS188EmptyPolicySnapshotStatus(null, "apply_failed",
-                    "product_core_session_missing", detail);
-            publishError("product_core_session_missing", detail, currentMayBeActive(),
-                    currentPid());
-            stopIfInactive();
-            return;
-        }
-        RuntimeControlNative.Status status =
-                session.applyEmptyPolicy(getFilesDir().getAbsolutePath());
-        if (status == null || status.code != 0) {
-            String code = status == null ? "product_policy_apply_failed"
-                    : ProductCoreLifecycle.failureCode(status);
-            String detail = emptyPolicySnapshotFailureDetail(status,
-                    "empty policy apply failed");
-            writeS188EmptyPolicySnapshotStatus(status, "apply_failed", code, detail);
-            publishError(code, detail, currentMayBeActive(), currentPid());
-            return;
-        }
-        String validation = validateEmptyPolicySnapshot(status);
-        if (!validation.isEmpty()) {
-            String detail = emptyPolicySnapshotFailureDetail(status,
-                    "empty policy apply result is invalid");
-            writeS188EmptyPolicySnapshotStatus(status, "apply_failed", validation, detail);
-            publishError(validation, detail, currentMayBeActive(), currentPid());
-            return;
-        }
-        publishProductCoreRunning(status, ProductCoreLifecycle.UNKNOWN_PID);
-        writeS188EmptyPolicySnapshotStatus(status, "applied", "", "");
-        appendLog("product_policy=applied revision=" + status.policyRequestedRevision
-                + " active=" + status.policyActiveRevision
-                + " profile=" + (activeProfile == null ? "" : activeProfile.wireName));
-    }
-
-    private LocalProductBackend.PolicyApplyResult applyCommittedProductPolicy(
-            String applyArgsJson) {
-        try {
-            JSONObject payload = new JSONObject(
-                    applyArgsJson == null || applyArgsJson.trim().isEmpty()
-                            ? "{}" : applyArgsJson);
-            JSONArray subjects = payload.optJSONArray("subjects");
-            long compiledRevision = payload.optLong("revision", -1L);
-            if (subjects == null || compiledRevision < 0L) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_snapshot_unsupported",
-                        "policy payload is missing a revisioned subject list");
-            }
-            RuntimeControlNative.Session session = productCoreSession;
-            Process process = vppProcess;
-            if (process == null || !process.isAlive()
-                    || session == null || session.generation() != generation
-                    || !session.isConnected()) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_runtime_unavailable",
-                        "Product Core is not running for the active generation");
-            }
-            RuntimeControlNative.Status status;
-            String validation;
-            if (payload.has("bundleAbiVersion") || payload.has("bundlePayload")) {
-                // A complete S192 bundle is profile-neutral.  Keep this branch
-                // ahead of the Root-only S191 scalar compatibility path.
-                if (payload.optInt("bundleAbiVersion", -1)
-                        != AuthoringPolicyBundle.BUNDLE_ABI_VERSION
-                        || compiledRevision <= 0L) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "complete Product policy bundle identity is invalid");
-                }
-                String encodedBundle = payload.optString("bundlePayload", "");
-                final byte[] bundleWire;
-                try {
-                    bundleWire = Base64.getDecoder().decode(encodedBundle);
-                } catch (IllegalArgumentException error) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "complete Product policy bundle payload is not valid Base64");
-                }
-                if (bundleWire.length != AuthoringPolicyBundle.BUNDLE_BYTES) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "complete Product policy bundle payload has an invalid fixed size");
-                }
-                String canonicalHashText = payload.optString("bundleSnapshotHash", "");
-                final long canonicalBundleHash;
-                try {
-                    canonicalBundleHash = Long.parseUnsignedLong(canonicalHashText);
-                } catch (NumberFormatException error) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_bundle_hash_mismatch",
-                            "complete Product policy bundle canonical hash is invalid");
-                }
-                long payloadBundleHash = nativeBundleSnapshotHash(bundleWire);
-                if (canonicalBundleHash == 0L
-                        || payloadBundleHash == 0L
-                        || payloadBundleHash != canonicalBundleHash
-                        || !nativeBundleHeaderMatches(bundleWire, compiledRevision)) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_bundle_hash_mismatch",
-                            "complete Product policy bundle payload hash does not match its canonical identity");
-                }
-                status = session.applyPolicyBundle(getFilesDir().getAbsolutePath(), bundleWire);
-                if (status == null || status.code != 0) {
-                    String code = status == null ? "product_policy_apply_failed"
-                            : ProductCoreLifecycle.failureCode(status);
-                    String detail = emptyPolicySnapshotFailureDetail(status,
-                            "complete Product policy bundle apply failed");
-                    writeS194ProductMutationStatus(status, "apply_failed", code, detail);
-                    return LocalProductBackend.PolicyApplyResult.error(code, detail);
-                }
-                if (status.policySnapshotHash != canonicalBundleHash) {
-                    String detail = emptyPolicySnapshotFailureDetail(status,
-                            "complete Product policy bundle hash readback failed");
-                    writeS194ProductMutationStatus(status, "apply_failed",
-                            "product_policy_bundle_hash_mismatch", detail);
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_bundle_hash_mismatch", detail);
-                }
-                if (status.policyRequestedRevision != compiledRevision
-                        || status.policyActiveRevision != compiledRevision) {
-                    String detail = emptyPolicySnapshotFailureDetail(status,
-                            "complete Product policy bundle revision readback failed");
-                    writeS194ProductMutationStatus(status, "apply_failed",
-                            "product_policy_revision_mismatch", detail);
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_revision_mismatch", detail);
-                }
-                validation = validatePolicyBundleSnapshot(status, compiledRevision);
-                if (!validation.isEmpty()) {
-                    String detail = emptyPolicySnapshotFailureDetail(status,
-                            "complete Product policy bundle readback failed");
-                    writeS194ProductMutationStatus(status, "apply_failed", validation, detail);
-                    return LocalProductBackend.PolicyApplyResult.error(validation, detail);
-                }
-                String gateStage = networkGateEvidenceStage(status);
-                if (!"running".equals(gateStage)) {
-                    rememberNetworkGateEvidenceStage(status, gateStage);
-                    if (activeProfile == RuntimeProfile.ROOT) {
-                        writeS189RootNetworkGateStatus(status, gateStage, "", "");
-                    } else if (activeProfile == RuntimeProfile.VPN) {
-                        writeS190VpnNetworkGateStatus(status, gateStage, "", "");
-                    }
-                }
-                if (activeProfile == RuntimeProfile.ROOT
-                        && status.policyGateClaimCount == 0
-                        && status.policyL4RuleCount == 1) {
-                    RootL4PolicyFacts facts = rootL4FactsFromPolicyPayload(subjects);
-                    if (facts != null) {
-                        writeS191RootL4Status(status, facts, "l4_apply", "", "");
-                    }
-                }
-                writeS192L4MatrixStatus(status, "apply", "", "");
-                writeS194ProductMutationStatus(status, "apply", "", "");
-                appendLog("product_policy=bundle revision=" + compiledRevision
-                        + " active=" + status.policyActiveRevision + " profile="
-                        + (activeProfile == null ? "" : activeProfile.wireName));
-                return LocalProductBackend.PolicyApplyResult.ok();
-            }
-            if (!"s191-scalar".equals(payload.optString("nativeApply", ""))) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_snapshot_unsupported",
-                        "scalar Product policy apply requires explicit S191 compatibility");
-            }
-            if (subjects.length() == 0) {
-                status = compiledRevision > 0L
-                        ? session.applyEmptyPolicyRevision(
-                        getFilesDir().getAbsolutePath(), compiledRevision)
-                        : session.applyEmptyPolicy(getFilesDir().getAbsolutePath());
-                if (status == null || status.code != 0) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            status == null ? "product_policy_apply_failed"
-                                    : ProductCoreLifecycle.failureCode(status),
-                            emptyPolicySnapshotFailureDetail(status,
-                                    "empty Product policy apply failed"));
-                }
-                validation = validateEmptyPolicySnapshot(status);
-                if (validation.isEmpty() && compiledRevision > 0L
-                        && status.policyActiveRevision != compiledRevision) {
-                    validation = "product_empty_policy_revision_mismatch";
-                }
-                if (!validation.isEmpty()) {
-                    return LocalProductBackend.PolicyApplyResult.error(validation,
-                            emptyPolicySnapshotFailureDetail(status,
-                                    "empty Product policy readback failed"));
-                }
-                clearNetworkGateEvidenceStage();
-                writeS188EmptyPolicySnapshotStatus(status, "backend_apply", "", "");
-                writeS189RootNetworkGateStatus(status, "gate_open", "", "");
-                writeS190VpnNetworkGateStatus(status, "gate_open", "", "");
-                appendLog("product_policy=backend_apply revision="
-                        + status.policyRequestedRevision + " active="
-                        + status.policyActiveRevision + " profile="
-                        + (activeProfile == null ? "" : activeProfile.wireName));
-                return LocalProductBackend.PolicyApplyResult.ok();
-            }
-            if (subjects.length() != 1) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_snapshot_unsupported",
-                        "this slice accepts one Network Gate subject at a time");
-            }
-            JSONObject subject = subjects.getJSONObject(0);
-            if (!subject.optBoolean("uidKnown", false)) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_snapshot_unsupported",
-                        "Product policy requires a complete Android UID");
-            }
-            int subjectUid = subject.optInt("linuxUid", -1);
-            JSONObject networkGate = subject.optJSONObject("networkGate");
-            JSONArray rules = networkGate == null ? null : networkGate.optJSONArray("rules");
-            if (subjectUid < 0) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_snapshot_unsupported",
-                        "Product policy requires a valid Android UID");
-            }
-            JSONArray l4Rules = subject.optJSONArray("l4Rules");
-            // S191 compatibility remains deliberately Root-only and single-rule.
-            if (l4Rules != null && l4Rules.length() != 0) {
-                if (activeProfile != RuntimeProfile.ROOT) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "S191 L4 policy is Root-profile only");
-                }
-                if (rules != null && rules.length() != 0) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "S191 accepts L4 without a concurrent Network Gate rule");
-                }
-                if (l4Rules.length() != 1) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "S191 accepts exactly one L4 rule");
-                }
-                if (compiledRevision <= 0L) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "L4 rule requires a positive authoring revision");
-                }
-                RootL4PolicyFacts l4 = parseRootL4PolicyFacts(
-                        subjectUid, l4Rules.getJSONObject(0));
-                status = session.applyL4PolicyRevision(
-                        getFilesDir().getAbsolutePath(), compiledRevision,
-                        l4.subjectUid, l4.networkContext, l4.ipFamily,
-                        l4.ipProtocol, l4.direction, l4.action, l4.sourceCidr,
-                        l4.destinationCidr, l4.sourcePortFirst, l4.sourcePortLast,
-                        l4.destinationPortFirst, l4.destinationPortLast,
-                        l4.priority, l4.order, l4.ruleId, l4.reasonId);
-                if (status == null || status.code != 0) {
-                    String code = status == null ? "product_policy_apply_failed"
-                            : ProductCoreLifecycle.failureCode(status);
-                    String detail = emptyPolicySnapshotFailureDetail(status,
-                            "S191 L4 Product policy apply failed");
-                    writeS191RootL4Status(status, l4,
-                            "l4_apply_failed", code, detail);
-                    return LocalProductBackend.PolicyApplyResult.error(code, detail);
-                }
-                validation = validateRootL4PolicySnapshot(status, compiledRevision);
-                if (!validation.isEmpty()) {
-                    String detail = emptyPolicySnapshotFailureDetail(status,
-                            "S191 L4 Product policy readback failed");
-                    writeS191RootL4Status(status, l4,
-                            "l4_apply_failed", validation, detail);
-                    return LocalProductBackend.PolicyApplyResult.error(validation, detail);
-                }
-                writeS191RootL4Status(status, l4,
-                        "l4_apply",
-                        "", "");
-                appendLog("product_policy=l4 revision="
-                        + status.policyRequestedRevision + " active="
-                        + status.policyActiveRevision + " profile="
-                        + (activeProfile == null ? "" : activeProfile.wireName)
-                        + " subjectUid=" + subjectUid + " context="
-                        + l4.networkContext + " action="
-                        + (l4.action == PRODUCT_POLICY_VERDICT_DROP ? "drop" : "allow")
-                        + " ruleId=" + Long.toUnsignedString(l4.ruleId));
-                return LocalProductBackend.PolicyApplyResult.ok();
-            }
-            if (rules == null || rules.length() == 0) {
-                if (compiledRevision <= 0L) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            "product_policy_snapshot_unsupported",
-                            "Network Gate clear requires a positive authoring revision");
-                }
-                status = session.applyEmptyPolicyRevision(
-                        getFilesDir().getAbsolutePath(), compiledRevision);
-                if (status == null || status.code != 0) {
-                    return LocalProductBackend.PolicyApplyResult.error(
-                            status == null ? "product_policy_apply_failed"
-                                    : ProductCoreLifecycle.failureCode(status),
-                            emptyPolicySnapshotFailureDetail(status,
-                                    "Network Gate clear apply failed"));
-                }
-                validation = validateEmptyPolicySnapshot(status);
-                if (validation.isEmpty() && status.policyActiveRevision != compiledRevision) {
-                    validation = "product_empty_policy_revision_mismatch";
-                }
-                if (!validation.isEmpty()) {
-                    return LocalProductBackend.PolicyApplyResult.error(validation,
-                            emptyPolicySnapshotFailureDetail(status,
-                                    "Network Gate clear readback failed"));
-                }
-                clearNetworkGateEvidenceStage();
-                writeS188EmptyPolicySnapshotStatus(status, "backend_apply", "", "");
-                writeS189RootNetworkGateStatus(status, "gate_open", "", "");
-                writeS190VpnNetworkGateStatus(status, "gate_open", "", "");
-                appendLog("product_policy=network_gate_clear revision="
-                        + status.policyRequestedRevision + " active="
-                        + status.policyActiveRevision + " profile="
-                        + (activeProfile == null ? "" : activeProfile.wireName)
-                        + " subjectUid=" + subjectUid);
-                return LocalProductBackend.PolicyApplyResult.ok();
-            }
-            if (rules.length() != 1) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_snapshot_unsupported",
-                        "this slice accepts exactly one Network Gate rule");
-            }
-            JSONObject rule = rules.getJSONObject(0);
-            int networkContext = rule.optInt("networkContext", -1);
-            boolean blocked = rule.optBoolean("blocked", true);
-            long ruleId = rule.optLong("ruleId", -1L);
-            int reasonId = rule.optInt("reasonId", -1);
-            if (compiledRevision <= 0L || networkContext <= 0 || ruleId <= 0L
-                    || reasonId <= 0) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        "product_policy_snapshot_unsupported",
-                        "Network Gate rule identity is incomplete");
-            }
-            status = session.applyNetworkGatePolicyRevision(getFilesDir().getAbsolutePath(),
-                    compiledRevision, subjectUid, networkContext, blocked, ruleId, reasonId);
-            if (status == null || status.code != 0) {
-                return LocalProductBackend.PolicyApplyResult.error(
-                        status == null ? "product_policy_apply_failed"
-                                : ProductCoreLifecycle.failureCode(status),
-                        emptyPolicySnapshotFailureDetail(status,
-                                "Network Gate Product policy apply failed"));
-            }
-            validation = validateNetworkGatePolicySnapshot(status, compiledRevision, subjectUid,
-                    networkContext, blocked, ruleId, reasonId);
-            if (!validation.isEmpty()) {
-                return LocalProductBackend.PolicyApplyResult.error(validation,
-                        emptyPolicySnapshotFailureDetail(status,
-                                "Network Gate Product policy readback failed"));
-            }
-            String gateStage = blocked ? "gate_blocked" : "gate_open";
-            rememberNetworkGateEvidenceStage(status, gateStage);
-            writeS189RootNetworkGateStatus(status, gateStage, "", "");
-            writeS190VpnNetworkGateStatus(status, gateStage, "", "");
-            appendLog("product_policy=network_gate revision="
-                    + status.policyRequestedRevision + " active="
-                    + status.policyActiveRevision + " profile="
-                    + (activeProfile == null ? "" : activeProfile.wireName)
-                    + " subjectUid=" + subjectUid + " context=" + networkContext
-                    + " blocked=" + blocked);
-            return LocalProductBackend.PolicyApplyResult.ok();
-        } catch (Exception error) {
-            return LocalProductBackend.PolicyApplyResult.error(
-                    "product_policy_apply_failed",
-                    error.getMessage() == null ? "Product policy apply failed"
-                            : error.getMessage());
-        }
-    }
-
-    private static long nativeBundleSnapshotHash(byte[] bundleWire) {
-        if (bundleWire == null || bundleWire.length < AuthoringPolicyBundle.BUNDLE_HEADER_BYTES) {
-            return 0L;
-        }
-        return ByteBuffer.wrap(bundleWire).order(ByteOrder.LITTLE_ENDIAN).getLong(16);
-    }
-
-    private static boolean nativeBundleHeaderMatches(byte[] bundleWire, long compiledRevision) {
-        if (bundleWire == null || bundleWire.length != AuthoringPolicyBundle.BUNDLE_BYTES) {
-            return false;
-        }
-        ByteBuffer header = ByteBuffer.wrap(bundleWire).order(ByteOrder.LITTLE_ENDIAN);
-        return header.getInt(0) == AuthoringPolicyBundle.BUNDLE_ABI_VERSION
-                && header.getInt(4) == AuthoringPolicyBundle.BUNDLE_BYTES
-                && header.getLong(8) == compiledRevision;
-    }
-
-    private String validateEmptyPolicySnapshot(RuntimeControlNative.Status status) {
-        if (status == null) {
-            return "product_empty_policy_status_missing";
-        }
-        if (status.code != 0) {
-            return "product_empty_policy_apply_failed";
-        }
-        if (status.policyLastApplyStatusCode != 0) {
-            return "product_empty_policy_last_apply_failed";
-        }
-        if (status.policyGeneration != generation || !status.policyGenerationMatch) {
-            return "product_empty_policy_generation_mismatch";
-        }
-        if (status.policyRequestedRevision <= 0L
-                || status.policyActiveRevision <= 0L
-                || status.policyRequestedRevision != status.policyActiveRevision) {
-            return "product_empty_policy_revision_mismatch";
-        }
-        if (status.policySnapshotHash == 0L
-                || status.policySnapshotIdentity == null
-                || status.policySnapshotIdentity.isEmpty()) {
-            return "product_empty_policy_snapshot_identity_missing";
-        }
-        if (!status.policySnapshotEmpty || !status.policyDefaultPass
-                || status.policyGateClaimCount != 0
-                || status.policyL4RuleCount != 0) {
-            return "product_empty_policy_default_pass_mismatch";
-        }
-        if (status.policyWorker0Revision != status.policyActiveRevision
-                || status.policyWorker1Revision != status.policyActiveRevision
-                || status.policyMixedRevision) {
-            return "product_empty_policy_worker_revision_mismatch";
-        }
-        if (!status.policyArtifactMatch) {
-            return "product_empty_policy_artifact_mismatch";
-        }
-        return "";
-    }
-
     private String validateRuntimePolicySnapshot(RuntimeControlNative.Status status) {
         // Validate the VPP publication identity, not a retired Java compiler's
         // TCP-only source shape. Rule conditions are VPP-owned and validated there.
@@ -2333,480 +1742,6 @@ public final class RuntimeService extends VpnService {
                 || status.policySnapshotEmpty != (status.policyL4RuleCount == 0))
             return "product_policy_snapshot_unsupported";
         return "";
-    }
-
-    private String validatePolicyBundleSnapshot(RuntimeControlNative.Status status,
-                                                long expectedRevision) {
-        if (status == null) {
-            return "product_policy_bundle_status_missing";
-        }
-        if (status.code != 0) {
-            return "product_policy_bundle_apply_failed";
-        }
-        if (status.policyLastApplyStatusCode != 0) {
-            return "product_policy_bundle_last_apply_failed";
-        }
-        if (status.policyGeneration != generation || !status.policyGenerationMatch) {
-            return "product_policy_bundle_generation_mismatch";
-        }
-        if (status.policyRequestedRevision <= 0L
-                || status.policyActiveRevision <= 0L
-                || status.policyRequestedRevision != status.policyActiveRevision
-                || (expectedRevision > 0L
-                && status.policyActiveRevision != expectedRevision)) {
-            return "product_policy_bundle_revision_mismatch";
-        }
-        if (status.policySnapshotHash == 0L
-                || !AuthoringPolicyBundle.BUNDLE_FORMAT.equals(status.policySnapshotIdentity)) {
-            return "product_policy_bundle_identity_mismatch";
-        }
-
-        // The native bundle parser enforces each entry's typed fields.  The
-        // status readback still must prove bounded counts and a coherent view.
-        int gateClaims = status.policyGateClaimCount;
-        int l4Rules = status.policyL4RuleCount;
-        if (gateClaims < 0 || gateClaims > AuthoringPolicyBundle.MAX_GATE_ENTRIES
-                || l4Rules < 0 || l4Rules > AuthoringPolicyBundle.MAX_L4_RULES
-                || gateClaims + l4Rules > AuthoringPolicyBundle.MAX_RULE_ENTRIES) {
-            return "product_policy_bundle_count_mismatch";
-        }
-        if (!status.policyDefaultPass
-                || (status.policySnapshotEmpty && (gateClaims != 0 || l4Rules != 0))) {
-            return "product_policy_bundle_default_pass_mismatch";
-        }
-        if (status.policyL4ViewActive != 1
-                || status.policyL4ViewRuleCount < 0
-                || status.policyL4ViewRuleCount > l4Rules
-                || status.policyL4ViewMaxProbes < 0
-                || status.policyL4ViewMaxProbes > AuthoringPolicyBundle.MAX_RULE_ENTRIES
-                || status.policyL4ViewLastMatchWinnerRank < 0
-                || status.policyL4ViewLastMatchWinnerRank > l4Rules
-                || status.policyL4ViewLastMatchProbes < 0
-                || status.policyL4ViewLastMatchProbes > status.policyL4ViewMaxProbes
-                || status.policyL4ViewLastMatchCandidateCount < 0
-                || status.policyL4ViewLastMatchCandidateCount > l4Rules
-                || status.policyL4ViewLastNoMatchReason < 0) {
-            return "product_policy_bundle_view_mismatch";
-        }
-        if (status.policyWorker0Revision != status.policyActiveRevision
-                || status.policyWorker1Revision != status.policyActiveRevision
-                || status.policyMixedRevision) {
-            return "product_policy_bundle_worker_revision_mismatch";
-        }
-        if (!status.policyArtifactMatch) {
-            return "product_policy_bundle_artifact_mismatch";
-        }
-        return "";
-    }
-
-    private String validateNetworkGatePolicySnapshot(RuntimeControlNative.Status status,
-                                                     long expectedRevision,
-                                                     int expectedSubjectUid,
-                                                     int expectedNetworkContext,
-                                                     Boolean expectedBlocked,
-                                                     long expectedRuleId,
-                                                     int expectedReasonId) {
-        if (status == null) {
-            return "product_network_gate_status_missing";
-        }
-        if (status.code != 0) {
-            return "product_network_gate_apply_failed";
-        }
-        if (status.policyLastApplyStatusCode != 0) {
-            return "product_network_gate_last_apply_failed";
-        }
-        if (status.policyGeneration != generation || !status.policyGenerationMatch) {
-            return "product_network_gate_generation_mismatch";
-        }
-        if (status.policyRequestedRevision <= 0L
-                || status.policyActiveRevision <= 0L
-                || status.policyRequestedRevision != status.policyActiveRevision) {
-            return "product_network_gate_revision_mismatch";
-        }
-        if (expectedRevision > 0L && status.policyActiveRevision != expectedRevision) {
-            return "product_network_gate_revision_mismatch";
-        }
-        if (status.policySnapshotHash == 0L
-                || status.policySnapshotIdentity == null
-                || status.policySnapshotIdentity.isEmpty()) {
-            return "product_network_gate_snapshot_identity_missing";
-        }
-        if (status.policySnapshotEmpty || !status.policyDefaultPass
-                || status.policyL4RuleCount != 0) {
-            return "product_network_gate_default_pass_mismatch";
-        }
-        if (status.policyGateClaimCount != (status.policyGateBlocked ? 1 : 0)) {
-            return "product_network_gate_claim_count_mismatch";
-        }
-        if (status.policyGateSubjectUid < 0
-                || status.policyGateNetworkContext <= 0
-                || status.policyGateReasonId <= 0
-                || status.policyGateRuleId <= 0L) {
-            return "product_network_gate_fields_missing";
-        }
-        if (expectedSubjectUid >= 0 && status.policyGateSubjectUid != expectedSubjectUid) {
-            return "product_network_gate_subject_mismatch";
-        }
-        if (expectedNetworkContext > 0
-                && status.policyGateNetworkContext != expectedNetworkContext) {
-            return "product_network_gate_context_mismatch";
-        }
-        if (expectedBlocked != null && status.policyGateBlocked != expectedBlocked) {
-            return "product_network_gate_blocked_mismatch";
-        }
-        if (expectedRuleId > 0L && status.policyGateRuleId != expectedRuleId) {
-            return "product_network_gate_rule_mismatch";
-        }
-        if (expectedReasonId > 0 && status.policyGateReasonId != expectedReasonId) {
-            return "product_network_gate_reason_mismatch";
-        }
-        if (status.policyWorker0Revision != status.policyActiveRevision
-                || status.policyWorker1Revision != status.policyActiveRevision
-                || status.policyMixedRevision) {
-            return "product_network_gate_worker_revision_mismatch";
-        }
-        if (!status.policyArtifactMatch) {
-            return "product_network_gate_artifact_mismatch";
-        }
-        return "";
-    }
-
-    private String validateRootL4PolicySnapshot(RuntimeControlNative.Status status,
-                                                long expectedRevision) {
-        if (status == null) {
-            return "product_l4_status_missing";
-        }
-        if (status.code != 0) {
-            return "product_l4_apply_failed";
-        }
-        if (status.policyLastApplyStatusCode != 0) {
-            return "product_l4_last_apply_failed";
-        }
-        if (status.policyGeneration != generation || !status.policyGenerationMatch) {
-            return "product_l4_generation_mismatch";
-        }
-        if (status.policyRequestedRevision <= 0L
-                || status.policyActiveRevision <= 0L
-                || status.policyRequestedRevision != status.policyActiveRevision) {
-            return "product_l4_revision_mismatch";
-        }
-        if (expectedRevision > 0L && status.policyActiveRevision != expectedRevision) {
-            return "product_l4_revision_mismatch";
-        }
-        if (status.policySnapshotHash == 0L
-                || status.policySnapshotIdentity == null
-                || status.policySnapshotIdentity.isEmpty()) {
-            return "product_l4_snapshot_identity_missing";
-        }
-        if (status.policySnapshotEmpty || !status.policyDefaultPass
-                || status.policyGateClaimCount != 0
-                || status.policyL4RuleCount != 1) {
-            return "product_l4_default_pass_mismatch";
-        }
-        if (status.policyL4ActiveRevision != status.policyActiveRevision
-                || status.policyL4RuleId <= 0L
-                || status.policyL4IpFamily != PRODUCT_L4_IP_FAMILY_IPV4
-                || status.policyL4IpProtocol != PRODUCT_L4_IP_PROTOCOL_TCP
-                || (status.policyL4Direction != PRODUCT_L4_DIRECTION_INPUT
-                && status.policyL4Direction != PRODUCT_L4_DIRECTION_OUTPUT)
-                || (status.policyL4Action != PRODUCT_POLICY_VERDICT_PASS_NEXT
-                && status.policyL4Action != PRODUCT_POLICY_VERDICT_DROP)) {
-            return "product_l4_fields_missing";
-        }
-        if (status.policyWorker0Revision != status.policyActiveRevision
-                || status.policyWorker1Revision != status.policyActiveRevision
-                || status.policyMixedRevision) {
-            return "product_l4_worker_revision_mismatch";
-        }
-        if (!status.policyArtifactMatch) {
-            return "product_l4_artifact_mismatch";
-        }
-        return "";
-    }
-
-    private static RootL4PolicyFacts parseRootL4PolicyFacts(int subjectUid,
-                                                            JSONObject rule) {
-        JSONObject match = rule.optJSONObject("match");
-        if (match == null) {
-            throw new IllegalArgumentException("L4 rule match is missing");
-        }
-        String family = match.optString("family", "");
-        if (!AuthoringPolicyBundle.IpFamily.IPV4.wireName.equals(family)) {
-            throw new IllegalArgumentException("S191 accepts IPv4 L4 rules only");
-        }
-        int ipProtocol = match.optInt("ipProtocol", -1);
-        if (ipProtocol != PRODUCT_L4_IP_PROTOCOL_TCP) {
-            throw new IllegalArgumentException("S191 accepts TCP L4 rules only");
-        }
-        String directionName = match.optString("direction", "");
-        int direction;
-        if (AuthoringPolicyBundle.PacketDirection.INPUT.wireName.equals(directionName)) {
-            direction = PRODUCT_L4_DIRECTION_INPUT;
-        } else if (AuthoringPolicyBundle.PacketDirection.OUTPUT.wireName.equals(directionName)) {
-            direction = PRODUCT_L4_DIRECTION_OUTPUT;
-        } else {
-            throw new IllegalArgumentException("S191 L4 direction is unsupported");
-        }
-        JSONArray contexts = match.optJSONArray("networkContexts");
-        if (contexts == null || contexts.length() != 1) {
-            throw new IllegalArgumentException("S191 L4 rule requires one network context");
-        }
-        int networkContext = contexts.optInt(0, -1);
-        if (networkContext <= 0) {
-            throw new IllegalArgumentException("S191 L4 network context is invalid");
-        }
-        String actionName = rule.optString("action", "");
-        int action;
-        if (AuthoringPolicyBundle.L4Action.DROP.wireName.equals(actionName)) {
-            action = PRODUCT_POLICY_VERDICT_DROP;
-        } else if (AuthoringPolicyBundle.L4Action.ALLOW.wireName.equals(actionName)) {
-            action = PRODUCT_POLICY_VERDICT_PASS_NEXT;
-        } else {
-            throw new IllegalArgumentException("S191 L4 action is unsupported");
-        }
-        int[] sourcePorts = parseL4PortRange(match.optJSONObject("sourcePorts"));
-        int[] destinationPorts = parseL4PortRange(match.optJSONObject("destinationPorts"));
-        long ruleId = rule.optLong("ruleId", -1L);
-        int reasonId = rule.optInt("reasonId", -1);
-        int priority = rule.optInt("priority", -1);
-        int order = rule.optInt("order", -1);
-        if (ruleId <= 0L || reasonId <= 0) {
-            throw new IllegalArgumentException("S191 L4 rule identity is incomplete");
-        }
-        if (priority < 0 || order < 0) {
-            throw new IllegalArgumentException("S191 L4 priority/order must be non-negative");
-        }
-        return new RootL4PolicyFacts(subjectUid, networkContext,
-                PRODUCT_L4_IP_FAMILY_IPV4, ipProtocol, direction, action,
-                normalizedL4Cidr(match.optString("sourceCidr", "")),
-                normalizedL4Cidr(match.optString("destinationCidr", "")),
-                sourcePorts[0], sourcePorts[1], destinationPorts[0],
-                destinationPorts[1], priority, order, ruleId, reasonId);
-    }
-
-    private RootL4PolicyFacts currentRootL4PolicyFacts() {
-        if (productBackend == null) {
-            return null;
-        }
-        ProductStateSnapshot state = productBackend.productState();
-        if (state == null || state.authoringPolicyBundle == null
-                || state.authoringPolicyBundle.l4Rules.size() != 1
-                || state.authoringPolicyBundle.gateEntryCount != 0) {
-            return null;
-        }
-        AuthoringPolicyBundle.L4Rule rule = state.authoringPolicyBundle.l4Rules.get(0);
-        if (rule.family != AuthoringPolicyBundle.IpFamily.IPV4
-                || rule.ipProtocol != PRODUCT_L4_IP_PROTOCOL_TCP
-                || rule.networkContext == null) {
-            return null;
-        }
-        int direction = rule.direction == AuthoringPolicyBundle.PacketDirection.INPUT
-                ? PRODUCT_L4_DIRECTION_INPUT : PRODUCT_L4_DIRECTION_OUTPUT;
-        int action = rule.action == AuthoringPolicyBundle.L4Action.DROP
-                ? PRODUCT_POLICY_VERDICT_DROP : PRODUCT_POLICY_VERDICT_PASS_NEXT;
-        int sourceFirst = rule.sourcePorts == null ? 0 : rule.sourcePorts.first;
-        int sourceLast = rule.sourcePorts == null ? 65535 : rule.sourcePorts.last;
-        int destinationFirst = rule.destinationPorts == null
-                ? 0 : rule.destinationPorts.first;
-        int destinationLast = rule.destinationPorts == null
-                ? 65535 : rule.destinationPorts.last;
-        return new RootL4PolicyFacts(rule.subjectId.uid, rule.networkContext.wireId,
-                PRODUCT_L4_IP_FAMILY_IPV4, PRODUCT_L4_IP_PROTOCOL_TCP,
-                direction, action, normalizedL4Cidr(rule.sourceCidr),
-                normalizedL4Cidr(rule.destinationCidr), sourceFirst, sourceLast,
-                destinationFirst, destinationLast, rule.priority, rule.order,
-                rule.ruleId, rule.reasonId);
-    }
-
-    private static RootL4PolicyFacts rootL4FactsFromPolicyPayload(JSONArray subjects) {
-        if (subjects == null || subjects.length() != 1) {
-            return null;
-        }
-        JSONObject subject = subjects.optJSONObject(0);
-        if (subject == null || !subject.optBoolean("uidKnown", false)) {
-            return null;
-        }
-        JSONArray rules = subject.optJSONArray("l4Rules");
-        if (rules == null || rules.length() != 1) {
-            return null;
-        }
-        int subjectUid = subject.optInt("linuxUid", -1);
-        if (subjectUid < 0) {
-            return null;
-        }
-        try {
-            return parseRootL4PolicyFacts(subjectUid, rules.getJSONObject(0));
-        } catch (JSONException | IllegalArgumentException error) {
-            return null;
-        }
-    }
-
-    private static String networkGateEvidenceStage(RuntimeControlNative.Status status) {
-        if (status == null || status.policySnapshotEmpty || status.policyL4RuleCount != 0
-                || status.policyGateNetworkContext <= 0
-                || status.policyGateReasonId <= 0 || status.policyGateRuleId <= 0L) {
-            return "running";
-        }
-        return status.policyGateBlocked ? "gate_blocked" : "gate_open";
-    }
-
-    private void clearNetworkGateEvidenceStage() {
-        lastNetworkGateEvidenceStage = "";
-        lastNetworkGateEvidenceProfile = null;
-        lastNetworkGateEvidenceGeneration = -1L;
-        lastNetworkGateEvidenceRevision = -1L;
-    }
-
-    private void rememberNetworkGateEvidenceStage(RuntimeControlNative.Status status,
-                                                   String stage) {
-        if (status == null
-                || activeProfile == null
-                || (!"gate_blocked".equals(stage) && !"gate_open".equals(stage))
-                || status.policyGeneration != generation
-                || !status.policyGenerationMatch
-                || status.policyRequestedRevision <= 0L
-                || status.policyRequestedRevision != status.policyActiveRevision
-                || !stage.equals(networkGateEvidenceStage(status))) {
-            clearNetworkGateEvidenceStage();
-            return;
-        }
-        lastNetworkGateEvidenceStage = stage;
-        lastNetworkGateEvidenceProfile = activeProfile;
-        lastNetworkGateEvidenceGeneration = status.policyGeneration;
-        lastNetworkGateEvidenceRevision = status.policyActiveRevision;
-    }
-
-    private String preservedNetworkGateEvidenceStage(RuntimeControlNative.Status status) {
-        if (status == null
-                || activeProfile == null
-                || lastNetworkGateEvidenceStage.isEmpty()
-                || lastNetworkGateEvidenceProfile != activeProfile
-                || lastNetworkGateEvidenceGeneration != generation
-                || status.policyGeneration != lastNetworkGateEvidenceGeneration
-                || !status.policyGenerationMatch
-                || status.policyRequestedRevision != lastNetworkGateEvidenceRevision
-                || status.policyActiveRevision != lastNetworkGateEvidenceRevision
-                || !lastNetworkGateEvidenceStage.equals(networkGateEvidenceStage(status))) {
-            clearNetworkGateEvidenceStage();
-            return "running";
-        }
-        return lastNetworkGateEvidenceStage;
-    }
-
-    private static String rootL4EvidenceStage(RuntimeControlNative.Status status) {
-        if (status != null && !status.policySnapshotEmpty
-                && status.policyGateClaimCount == 0
-                && status.policyL4RuleCount == 1
-                && status.policyL4RuleId > 0L) {
-            return "l4_apply";
-        }
-        return "running";
-    }
-
-    /** Report the durable Rust store that actually owns the current snapshot. */
-    private static String policyStoreEvidencePath(RuntimeControlNative.Status status,
-                                                   String scalarStore) {
-        if (status != null
-                && AuthoringPolicyBundle.BUNDLE_FORMAT.equals(status.policySnapshotIdentity)) {
-            return "product-policy/policy-bundle.properties";
-        }
-        if (status == null || status.policySnapshotEmpty) {
-            return "product-policy/empty-intent.properties";
-        }
-        return scalarStore;
-    }
-
-    private static int[] parseL4PortRange(JSONObject value) {
-        if (value == null) {
-            return new int[] {0, 65535};
-        }
-        int first = value.optInt("first", -1);
-        int last = value.optInt("last", -1);
-        if (first < 0 || last < first || last > 65535) {
-            throw new IllegalArgumentException("S191 L4 port range is invalid");
-        }
-        return new int[] {first, last};
-    }
-
-    private static String normalizedL4Cidr(String value) {
-        String trimmed = value == null ? "" : value.trim();
-        return trimmed.isEmpty() ? "0.0.0.0/0" : trimmed;
-    }
-
-    private static final class RootL4PolicyFacts {
-        final int subjectUid;
-        final int networkContext;
-        final int ipFamily;
-        final int ipProtocol;
-        final int direction;
-        final int action;
-        final String sourceCidr;
-        final String destinationCidr;
-        final int sourcePortFirst;
-        final int sourcePortLast;
-        final int destinationPortFirst;
-        final int destinationPortLast;
-        final int priority;
-        final int order;
-        final long ruleId;
-        final int reasonId;
-
-        RootL4PolicyFacts(int subjectUid, int networkContext, int ipFamily,
-                          int ipProtocol, int direction, int action,
-                          String sourceCidr, String destinationCidr,
-                          int sourcePortFirst, int sourcePortLast,
-                          int destinationPortFirst, int destinationPortLast,
-                          int priority, int order, long ruleId, int reasonId) {
-            this.subjectUid = subjectUid;
-            this.networkContext = networkContext;
-            this.ipFamily = ipFamily;
-            this.ipProtocol = ipProtocol;
-            this.direction = direction;
-            this.action = action;
-            this.sourceCidr = sourceCidr;
-            this.destinationCidr = destinationCidr;
-            this.sourcePortFirst = sourcePortFirst;
-            this.sourcePortLast = sourcePortLast;
-            this.destinationPortFirst = destinationPortFirst;
-            this.destinationPortLast = destinationPortLast;
-            this.priority = priority;
-            this.order = order;
-            this.ruleId = ruleId;
-            this.reasonId = reasonId;
-        }
-    }
-
-    private String emptyPolicySnapshotFailureDetail(RuntimeControlNative.Status status,
-                                                    String prefix) {
-        if (status == null) {
-            return prefix + ": status=null";
-        }
-        String nativeDetail = status.errorDetail == null || status.errorDetail.isEmpty()
-                ? "" : " detail=" + status.errorDetail;
-        return prefix
-                + " code=" + status.code
-                + " generation=" + status.generation
-                + " policyGeneration=" + status.policyGeneration
-                + " requestedRevision=" + status.policyRequestedRevision
-                + " activeRevision=" + status.policyActiveRevision
-                + " worker0Revision=" + status.policyWorker0Revision
-                + " worker1Revision=" + status.policyWorker1Revision
-                + " snapshotHash=" + Long.toUnsignedString(status.policySnapshotHash)
-                + " snapshotIdentity=" + status.policySnapshotIdentity
-                + " snapshotEmpty=" + status.policySnapshotEmpty
-                + " defaultPass=" + status.policyDefaultPass
-                + " gateClaimCount=" + status.policyGateClaimCount
-                + " l4RuleCount=" + status.policyL4RuleCount
-                + " gateSubjectUid=" + status.policyGateSubjectUid
-                + " gateNetworkContext=" + status.policyGateNetworkContext
-                + " gateBlocked=" + status.policyGateBlocked
-                + " gateRuleId=" + status.policyGateRuleId
-                + " gateReasonId=" + status.policyGateReasonId
-                + " lastApplyStatusCode=" + status.policyLastApplyStatusCode
-                + " mixedRevision=" + status.policyMixedRevision
-                + " artifactMatch=" + status.policyArtifactMatch
-                + " generationMatch=" + status.policyGenerationMatch
-                + nativeDetail;
     }
 
     private void appendProductCoreValidationFailureLog(String validation,
@@ -2878,13 +1813,6 @@ public final class RuntimeService extends VpnService {
             writeS183VpnTcp6DirectEgressStatus(status);
             writeS184VpnNetworkEpochStatus(status);
             writeS185VpnFaultRecoveryStatus(status);
-            writeS188EmptyPolicySnapshotStatus(status, "running", "", "");
-            String gateStage = preservedNetworkGateEvidenceStage(status);
-            writeS189RootNetworkGateStatus(status, gateStage, "", "");
-            writeS190VpnNetworkGateStatus(status, gateStage, "", "");
-            writeS191RootL4Status(status, currentRootL4PolicyFacts(),
-                    rootL4EvidenceStage(status), "", "");
-            writeS192L4MatrixStatus(status, "running", "", "");
         }
         return published;
     }
@@ -3002,50 +1930,6 @@ public final class RuntimeService extends VpnService {
             return "OUTPUT";
         }
         return Integer.toString(hook);
-    }
-
-    private static int l4DirectionToDeviceDirection(int direction) {
-        if (direction == PRODUCT_L4_DIRECTION_INPUT) {
-            return PRODUCT_DEVICE_DIRECTION_INPUT;
-        }
-        if (direction == PRODUCT_L4_DIRECTION_OUTPUT) {
-            return PRODUCT_DEVICE_DIRECTION_OUTPUT;
-        }
-        return 0;
-    }
-
-    private static String l4DirectionName(int direction) {
-        if (direction == PRODUCT_L4_DIRECTION_INPUT) {
-            return "INPUT";
-        }
-        if (direction == PRODUCT_L4_DIRECTION_OUTPUT) {
-            return "OUTPUT";
-        }
-        return Integer.toString(direction);
-    }
-
-    private static String vpnPacketOriginName(int origin) {
-        if (origin == 1) {
-            return "TUN";
-        }
-        if (origin == 2) {
-            return "FLOW_STACK";
-        }
-        return Integer.toString(origin);
-    }
-
-    /* Device direction and adapter provenance are separate facts.  The graph
-     * status exposes the former; S190 gets the latter from the VPN adapter's
-     * TUN-origin counter rather than reinterpreting the direction value. */
-    private static int vpnPolicyDropPacketOriginCode(RuntimeControlNative.Status status,
-                                                     JSONObject vpnStatus) {
-        if (status == null
-                || status.policyLastDropDeviceDirection != PRODUCT_DEVICE_DIRECTION_OUTPUT
-                || vpnStatus == null
-                || vpnStatus.optLong("vpnTunTcp4TunOriginPackets", 0L) <= 0L) {
-            return 0;
-        }
-        return 1;
     }
 
     private void writeS176RootNfqueueCleanupStatus(boolean clean) {
@@ -3568,1587 +2452,6 @@ public final class RuntimeService extends VpnService {
         return text.toString();
     }
 
-    private void writeS188EmptyPolicySnapshotStatus(RuntimeControlNative.Status status,
-                                                    String stage,
-                                                    String errorCode,
-                                                    String errorMessage) {
-        RuntimeProfile profile = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        long statusGeneration = status == null ? generation : status.generation;
-        long requestedRevision = status == null ? 0L : status.policyRequestedRevision;
-        long activeRevision = status == null ? 0L : status.policyActiveRevision;
-        long policyGeneration = status == null ? 0L : status.policyGeneration;
-        long worker0Revision = status == null ? 0L : status.policyWorker0Revision;
-        long worker1Revision = status == null ? 0L : status.policyWorker1Revision;
-        boolean revisionMatch = requestedRevision > 0L && requestedRevision == activeRevision;
-        boolean generationMatch = status != null && status.policyGenerationMatch
-                && policyGeneration == statusGeneration && statusGeneration > 0L;
-        boolean workerRevisionMatch = activeRevision > 0L
-                && worker0Revision == activeRevision
-                && worker1Revision == activeRevision
-                && status != null && !status.policyMixedRevision;
-        boolean defaultPass = status != null && status.policySnapshotEmpty
-                && status.policyDefaultPass;
-        boolean noGateL4Claim = status == null
-                || (status.policyGateClaimCount == 0 && status.policyL4RuleCount == 0);
-        String code = errorCode == null ? "" : errorCode;
-        String detail = errorMessage == null ? "" : errorMessage;
-        String text = "schema=s188-empty-policy-snapshot/v1"
-                + "\nstage=" + BoundedText.value(stage, RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\nprofile=" + profile.wireName
-                + "\nstate=" + (code.isEmpty() ? "running" : "error")
-                + "\nerrorCode=" + code
-                + "\nerrorMessage=" + BoundedText.value(detail,
-                RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\ngeneration=" + statusGeneration
-                + "\nrequested_revision=" + requestedRevision
-                + "\nactive_revision=" + activeRevision
-                + "\nrevision_match=" + revisionMatch
-                + "\npolicy_generation=" + policyGeneration
-                + "\ngeneration_match=" + generationMatch
-                + "\npolicy_snapshot_hash=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policySnapshotHash))
-                + "\npolicy_snapshot_identity=" + (status == null ? ""
-                : status.policySnapshotIdentity)
-                + "\npolicy_snapshot_empty=" + (status != null
-                && status.policySnapshotEmpty)
-                + "\npolicy_default_pass=" + (status != null
-                && status.policyDefaultPass)
-                + "\nempty_default_pass=" + defaultPass
-                + "\ngate_claim_count=" + (status == null ? 0
-                : status.policyGateClaimCount)
-                + "\nl4_rule_count=" + (status == null ? 0 : status.policyL4RuleCount)
-                + "\nno_gate_l4_claim=" + noGateL4Claim
-                + "\nworker0_revision=" + worker0Revision
-                + "\nworker1_revision=" + worker1Revision
-                + "\nworker_revision_match=" + workerRevisionMatch
-                + "\npolicy_mixed_revision=" + (status != null
-                && status.policyMixedRevision)
-                + "\nsubmission_status_code=" + (status == null ? -1
-                : status.policyLastApplyStatusCode)
-                + "\noperation_status_code=" + (status == null ? -1 : status.code)
-                + "\nartifact_match=" + (status != null && status.policyArtifactMatch)
-                + "\nartifact_id=" + (status == null ? "" : status.artifactId)
-                + "\napi_identity=" + (status == null ? "" : status.apiIdentity)
-                + "\nvpp_revision=" + (status == null ? "" : status.vppRevision)
-                + "\nrust_product_store=product-policy/empty-intent.properties"
-                + "\nrust_product_store_single_writer=true"
-                + "\nui_policy_authority=false"
-                + "\nvpp_policy_authority=false"
-                + "\ntraffic_behavior_changed=false"
-                + "\n";
-        writeBestEffortEvidenceFile(S188_EMPTY_POLICY_SNAPSHOT_STATUS, text);
-    }
-
-    private void writeS189RootNetworkGateStatus(RuntimeControlNative.Status status,
-                                                String stage,
-                                                String errorCode,
-                                                String errorMessage) {
-        RuntimeProfile profile = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        if (profile != RuntimeProfile.ROOT) {
-            return;
-        }
-        long statusGeneration = status == null ? generation : status.generation;
-        long requestedRevision = status == null ? 0L : status.policyRequestedRevision;
-        long activeRevision = status == null ? 0L : status.policyActiveRevision;
-        long policyGeneration = status == null ? 0L : status.policyGeneration;
-        long worker0Revision = status == null ? 0L : status.policyWorker0Revision;
-        long worker1Revision = status == null ? 0L : status.policyWorker1Revision;
-        boolean revisionMatch = requestedRevision > 0L && requestedRevision == activeRevision;
-        boolean generationMatch = status != null && status.policyGenerationMatch
-                && policyGeneration == statusGeneration && statusGeneration > 0L;
-        boolean workerRevisionMatch = activeRevision > 0L
-                && worker0Revision == activeRevision
-                && worker1Revision == activeRevision
-                && status != null && !status.policyMixedRevision;
-        boolean gateSnapshot = status != null
-                && !status.policySnapshotEmpty
-                && status.policyDefaultPass
-                && status.policyL4RuleCount == 0
-                && status.policyGateSubjectUid >= 0
-                && status.policyGateNetworkContext > 0
-                && status.policyGateReasonId > 0
-                && status.policyGateRuleId > 0L
-                && status.policyGateClaimCount == (status.policyGateBlocked ? 1 : 0);
-        boolean dropRecorded = status != null
-                && status.policyDropRecords > 0L
-                && status.policyLastDropRevision > 0L
-                && status.policyLastDropRuleId > 0L
-                && status.policyLastDropCompletionAttempts == 1L
-                && status.policyLastDropUidKnown
-                && status.policyLastDropVerdict == PRODUCT_POLICY_VERDICT_DROP
-                && status.policyLastDropWinner == PRODUCT_NETWORK_GATE_WINNER_NETWORK_GATE;
-        boolean physicalNfqueueCompletion = dropRecorded
-                && status.policyLastDropDeviceDirection == PRODUCT_DEVICE_DIRECTION_OUTPUT
-                && status.rootNfqueueVerdictAttempts > 0L
-                && status.rootNfqueueVerdictSucceeded > 0L;
-        String rustProductStore = policyStoreEvidencePath(status,
-                "product-policy/network-gate-intent.properties");
-        String code = errorCode == null ? "" : errorCode;
-        String detail = errorMessage == null ? "" : errorMessage;
-        String text = "schema=s189-root-network-gate/v1"
-                + "\nstage=" + BoundedText.value(stage, RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\nprofile=" + profile.wireName
-                + "\nstate=" + (code.isEmpty() ? "running" : "error")
-                + "\nerrorCode=" + code
-                + "\nerrorMessage=" + BoundedText.value(detail,
-                RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\ngeneration=" + statusGeneration
-                + "\nrequested_revision=" + requestedRevision
-                + "\nactive_revision=" + activeRevision
-                + "\nrevision_match=" + revisionMatch
-                + "\npolicy_generation=" + policyGeneration
-                + "\ngeneration_match=" + generationMatch
-                + "\npolicy_snapshot_hash=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policySnapshotHash))
-                + "\npolicy_snapshot_identity=" + (status == null ? ""
-                : status.policySnapshotIdentity)
-                + "\npolicy_snapshot_empty=" + (status != null
-                && status.policySnapshotEmpty)
-                + "\npolicy_default_pass=" + (status != null
-                && status.policyDefaultPass)
-                + "\ngate_snapshot=" + gateSnapshot
-                + "\ngate_claim_count=" + (status == null ? 0
-                : status.policyGateClaimCount)
-                + "\nl4_rule_count=" + (status == null ? 0 : status.policyL4RuleCount)
-                + "\ngate_subject_uid=" + (status == null ? 0
-                : status.policyGateSubjectUid)
-                + "\ngate_network_context=" + (status == null ? 0
-                : status.policyGateNetworkContext)
-                + "\ngate_blocked=" + (status != null && status.policyGateBlocked)
-                + "\ngate_rule_id=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policyGateRuleId))
-                + "\ngate_reason_id=" + (status == null ? 0
-                : status.policyGateReasonId)
-                + "\nworker0_revision=" + worker0Revision
-                + "\nworker1_revision=" + worker1Revision
-                + "\nworker_revision_match=" + workerRevisionMatch
-                + "\npolicy_mixed_revision=" + (status != null
-                && status.policyMixedRevision)
-                + "\nsubmission_status_code=" + (status == null ? -1
-                : status.policyLastApplyStatusCode)
-                + "\noperation_status_code=" + (status == null ? -1 : status.code)
-                + "\nartifact_match=" + (status != null && status.policyArtifactMatch)
-                + "\npolicy_drop_records=" + (status == null ? 0L
-                : status.policyDropRecords)
-                + "\npolicy_last_drop_revision=" + (status == null ? 0L
-                : status.policyLastDropRevision)
-                + "\npolicy_last_drop_rule_id=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policyLastDropRuleId))
-                + "\npolicy_last_drop_completion_attempts=" + (status == null ? 0L
-                : status.policyLastDropCompletionAttempts)
-                + "\npolicy_last_drop_uid=" + (status == null ? 0
-                : status.policyLastDropUid)
-                + "\npolicy_last_drop_network_context=" + (status == null ? 0
-                : status.policyLastDropNetworkContext)
-                + "\npolicy_last_drop_reason_id=" + (status == null ? 0
-                : status.policyLastDropReasonId)
-                + "\npolicy_last_drop_verdict=" + (status == null ? 0
-                : status.policyLastDropVerdict)
-                + "\npolicy_last_drop_winner=" + (status == null ? 0
-                : status.policyLastDropWinner)
-                + "\npolicy_last_drop_uid_known=" + (status != null
-                && status.policyLastDropUidKnown)
-                + "\npolicy_last_drop_device_direction=" + (status == null ? ""
-                : rootNfqueueHookName(status.policyLastDropDeviceDirection))
-                + "\npolicy_last_drop_device_direction_code=" + (status == null ? 0
-                : status.policyLastDropDeviceDirection)
-                + "\npolicy_drop_recorded=" + dropRecorded
-                + "\nexpected_policy_last_drop_verdict=" + PRODUCT_POLICY_VERDICT_DROP
-                + "\nexpected_policy_last_drop_winner="
-                + PRODUCT_NETWORK_GATE_WINNER_NETWORK_GATE
-                + "\nexpected_policy_last_drop_device_direction="
-                + PRODUCT_DEVICE_DIRECTION_OUTPUT
-                + "\npolicy_stage=network_gate"
-                + "\npolicy_winner=network_gate"
-                + "\npolicy_verdict=drop"
-                + "\npolicy_drop_reason=policy_gate"
-                + "\nroot_nfqueue_verdict_attempts=" + (status == null ? 0L
-                : status.rootNfqueueVerdictAttempts)
-                + "\nroot_nfqueue_verdict_succeeded=" + (status == null ? 0L
-                : status.rootNfqueueVerdictSucceeded)
-                + "\nroot_nfqueue_internal_settlements=" + (status == null ? 0L
-                : status.rootNfqueueInternalSettlements)
-                + "\nroot_nfqueue_buffer_returns=" + (status == null ? 0L
-                : status.rootNfqueueBufferReturns)
-                + "\nroot_nfqueue_origin_local_completions=" + (status == null ? 0L
-                : status.rootNfqueueOriginLocalCompletions)
-                + "\nroot_nfqueue_origin_remote_completions=" + (status == null ? 0L
-                : status.rootNfqueueOriginRemoteCompletions)
-                + "\nroot_nfqueue_non_owner_bypasses=" + (status == null ? 0L
-                : status.rootNfqueueNonOwnerBypasses)
-                + "\nroot_nfqueue_duplicate_completion_drops=" + (status == null ? 0L
-                : status.rootNfqueueDuplicateCompletionDrops)
-                + "\nroot_nfqueue_stale_completion_drops=" + (status == null ? 0L
-                : status.rootNfqueueStaleCompletionDrops)
-                + "\nproduct_graph_obligation_debt=" + (status == null ? 0L
-                : status.productGraphObligationDebt)
-                + "\nproduct_graph_buffer_debt=" + (status == null ? 0L
-                : status.productGraphBufferDebt)
-                + "\nproduct_graph_handoff_debt=" + (status == null ? 0L
-                : status.productGraphHandoffDebt)
-                + "\nrust_product_store=" + rustProductStore
-                + "\nrust_product_store_single_writer=true"
-                + "\nui_policy_authority=false"
-                + "\nvpp_policy_authority=false"
-                + "\nphysical_nfqueue_completion=" + physicalNfqueueCompletion
-                + "\nartifact_id=" + (status == null ? "" : status.artifactId)
-                + "\napi_identity=" + (status == null ? "" : status.apiIdentity)
-                + "\nvpp_revision=" + (status == null ? "" : status.vppRevision)
-                + "\n";
-        writeBestEffortEvidenceFile(S189_ROOT_NETWORK_GATE_STATUS, text);
-    }
-
-    private void writeS191RootL4Status(RuntimeControlNative.Status status,
-                                       RootL4PolicyFacts facts,
-                                       String stage,
-                                       String errorCode,
-                                       String errorMessage) {
-        RuntimeProfile profile = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        if (profile != RuntimeProfile.ROOT) {
-            return;
-        }
-        if (facts == null && status != null && status.policyL4RuleCount == 0) {
-            return;
-        }
-        long statusGeneration = status == null ? generation : status.generation;
-        long requestedRevision = status == null ? 0L : status.policyRequestedRevision;
-        long activeRevision = status == null ? 0L : status.policyActiveRevision;
-        long policyGeneration = status == null ? 0L : status.policyGeneration;
-        long worker0Revision = status == null ? 0L : status.policyWorker0Revision;
-        long worker1Revision = status == null ? 0L : status.policyWorker1Revision;
-        boolean revisionMatch = requestedRevision > 0L && requestedRevision == activeRevision;
-        boolean generationMatch = status != null && status.policyGenerationMatch
-                && policyGeneration == statusGeneration && statusGeneration > 0L;
-        boolean workerRevisionMatch = activeRevision > 0L
-                && worker0Revision == activeRevision
-                && worker1Revision == activeRevision
-                && status != null && !status.policyMixedRevision;
-        boolean l4Snapshot = status != null
-                && !status.policySnapshotEmpty
-                && status.policyDefaultPass
-                && status.policyGateClaimCount == 0
-                && status.policyL4RuleCount == 1
-                && status.policyL4ActiveRevision == status.policyActiveRevision
-                && status.policyL4RuleId > 0L
-                && status.policyL4IpFamily == PRODUCT_L4_IP_FAMILY_IPV4
-                && status.policyL4IpProtocol == PRODUCT_L4_IP_PROTOCOL_TCP;
-        boolean dropAction = facts != null && facts.action == PRODUCT_POLICY_VERDICT_DROP;
-        boolean l4FactsReadback = status != null && facts != null
-                && status.policyL4RuleId == facts.ruleId
-                && status.policyL4SubjectUid == facts.subjectUid
-                && status.policyL4NetworkContext == facts.networkContext
-                && status.policyL4Direction == facts.direction
-                && status.policyL4Action == facts.action
-                && status.policyL4Priority == facts.priority
-                && status.policyL4Order == facts.order
-                && status.policyL4ReasonId == facts.reasonId;
-        boolean l4MatchRecorded = status != null && facts != null
-                && status.policyL4MatchRecords > 0L
-                && status.policyL4LastMatchRevision == status.policyActiveRevision
-                && status.policyL4LastMatchRuleId == facts.ruleId
-                && status.policyL4LastMatchUid == facts.subjectUid
-                && status.policyL4LastMatchNetworkContext == facts.networkContext
-                && status.policyL4LastMatchReasonId == facts.reasonId
-                && status.policyL4LastMatchWinner == PRODUCT_POLICY_WINNER_L4
-                && status.policyL4LastMatchAction == facts.action
-                && status.policyL4LastMatchDeviceDirection
-                == l4DirectionToDeviceDirection(facts.direction);
-        boolean dropRecorded = l4MatchRecorded && status != null && facts != null && dropAction
-                && status.policyL4LastMatchVerdict == PRODUCT_POLICY_VERDICT_DROP
-                && status.policyL4LastMatchUidKnown != 0
-                && status.policyDropRecords > 0L
-                && status.policyLastDropRevision == status.policyActiveRevision
-                && status.policyLastDropRuleId == facts.ruleId
-                && status.policyLastDropCompletionAttempts == 1L
-                && status.policyLastDropUid == facts.subjectUid
-                && status.policyLastDropNetworkContext == facts.networkContext
-                && status.policyLastDropReasonId == facts.reasonId
-                && status.policyLastDropUidKnown
-                && status.policyLastDropVerdict == PRODUCT_POLICY_VERDICT_DROP
-                && status.policyLastDropWinner == PRODUCT_POLICY_WINNER_L4
-                && status.policyLastDropDeviceDirection
-                == l4DirectionToDeviceDirection(facts.direction);
-        boolean physicalNfqueueCompletion = dropRecorded
-                && status.rootNfqueueVerdictAttempts > 0L
-                && status.rootNfqueueVerdictSucceeded > 0L;
-        String code = errorCode == null ? "" : errorCode;
-        String detail = errorMessage == null ? "" : errorMessage;
-        String actionName = facts == null ? ""
-                : (dropAction ? "drop" : "allow");
-        String text = "schema=s191-root-tcp4-l4/v1"
-                + "\nstage=" + BoundedText.value(stage, RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\nprofile=" + profile.wireName
-                + "\nstate=" + (code.isEmpty() ? "running" : "error")
-                + "\nerrorCode=" + code
-                + "\nerrorMessage=" + BoundedText.value(detail,
-                RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\ngeneration=" + statusGeneration
-                + "\nrequested_revision=" + requestedRevision
-                + "\nactive_revision=" + activeRevision
-                + "\nrevision_match=" + revisionMatch
-                + "\npolicy_generation=" + policyGeneration
-                + "\ngeneration_match=" + generationMatch
-                + "\npolicy_snapshot_hash=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policySnapshotHash))
-                + "\npolicy_snapshot_identity=" + (status == null ? ""
-                : status.policySnapshotIdentity)
-                + "\npolicy_snapshot_empty=" + (status != null
-                && status.policySnapshotEmpty)
-                + "\npolicy_default_pass=" + (status != null
-                && status.policyDefaultPass)
-                + "\nl4_snapshot=" + l4Snapshot
-                + "\ngate_claim_count=" + (status == null ? 0
-                : status.policyGateClaimCount)
-                + "\nl4_rule_count=" + (status == null ? 0
-                : status.policyL4RuleCount)
-                + "\nuid_complete=" + (facts != null && facts.subjectUid >= 0)
-                + "\nl4_subject_uid=" + (facts == null ? 0 : facts.subjectUid)
-                + "\nl4_network_context=" + (facts == null ? 0
-                : facts.networkContext)
-                + "\nl4_family=" + (facts == null ? 0 : facts.ipFamily)
-                + "\nl4_protocol=" + (facts == null ? 0 : facts.ipProtocol)
-                + "\nl4_ip_family=" + (facts == null ? 0 : facts.ipFamily)
-                + "\nl4_ip_protocol=" + (facts == null ? 0 : facts.ipProtocol)
-                + "\nl4_direction=" + (facts == null ? "" : l4DirectionName(facts.direction))
-                + "\nl4_direction_code=" + (facts == null ? 0 : facts.direction)
-                + "\nl4_action=" + actionName
-                + "\nl4_action_code=" + (facts == null ? 0 : facts.action)
-                + "\nl4_source_cidr=" + (facts == null ? "" : facts.sourceCidr)
-                + "\nl4_destination_cidr=" + (facts == null ? "" : facts.destinationCidr)
-                + "\nl4_source_port_first=" + (facts == null ? 0
-                : facts.sourcePortFirst)
-                + "\nl4_source_port_last=" + (facts == null ? 0
-                : facts.sourcePortLast)
-                + "\nl4_destination_port_first=" + (facts == null ? 0
-                : facts.destinationPortFirst)
-                + "\nl4_destination_port_last=" + (facts == null ? 0
-                : facts.destinationPortLast)
-                + "\nl4_priority=" + (facts == null ? 0 : facts.priority)
-                + "\nl4_order=" + (facts == null ? 0 : facts.order)
-                + "\nl4_rule_id=" + (facts == null ? "0"
-                : Long.toUnsignedString(facts.ruleId))
-                + "\nl4_reason_id=" + (facts == null ? 0 : facts.reasonId)
-                + "\npolicy_l4_active_revision=" + (status == null ? 0L
-                : status.policyL4ActiveRevision)
-                + "\npolicy_l4_rule_id=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policyL4RuleId))
-                + "\npolicy_l4_match_records=" + (status == null ? 0L
-                : status.policyL4MatchRecords)
-                + "\npolicy_l4_no_match_records=" + (status == null ? 0L
-                : status.policyL4NoMatchRecords)
-                + "\npolicy_l4_last_match_revision=" + (status == null ? 0L
-                : status.policyL4LastMatchRevision)
-                + "\npolicy_l4_last_match_rule_id=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policyL4LastMatchRuleId))
-                + "\npolicy_l4_subject_uid=" + (status == null ? 0
-                : status.policyL4SubjectUid)
-                + "\npolicy_l4_network_context=" + (status == null ? 0
-                : status.policyL4NetworkContext)
-                + "\npolicy_l4_ip_family=" + (status == null ? 0
-                : status.policyL4IpFamily)
-                + "\npolicy_l4_ip_protocol=" + (status == null ? 0
-                : status.policyL4IpProtocol)
-                + "\npolicy_l4_direction_code=" + (status == null ? 0
-                : status.policyL4Direction)
-                + "\npolicy_l4_action_code=" + (status == null ? 0
-                : status.policyL4Action)
-                + "\npolicy_l4_priority=" + (status == null ? 0
-                : status.policyL4Priority)
-                + "\npolicy_l4_order=" + (status == null ? 0
-                : status.policyL4Order)
-                + "\npolicy_l4_reason_id=" + (status == null ? 0
-                : status.policyL4ReasonId)
-                + "\npolicy_l4_last_match_uid=" + (status == null ? 0
-                : status.policyL4LastMatchUid)
-                + "\npolicy_l4_last_match_network_context=" + (status == null ? 0
-                : status.policyL4LastMatchNetworkContext)
-                + "\npolicy_l4_last_match_reason_id=" + (status == null ? 0
-                : status.policyL4LastMatchReasonId)
-                + "\npolicy_l4_last_match_verdict=" + (status == null ? 0
-                : status.policyL4LastMatchVerdict)
-                + "\npolicy_l4_last_match_winner=" + (status == null ? 0
-                : status.policyL4LastMatchWinner)
-                + "\npolicy_l4_last_match_uid_known=" + (status == null ? 0
-                : status.policyL4LastMatchUidKnown)
-                + "\npolicy_l4_last_match_device_direction_code=" + (status == null ? 0
-                : status.policyL4LastMatchDeviceDirection)
-                + "\npolicy_l4_last_match_action=" + (status == null ? 0
-                : status.policyL4LastMatchAction)
-                + "\npolicy_l4_last_evaluation_result=" + (status == null ? 0
-                : status.policyL4LastEvaluationResult)
-                + "\npolicy_l4_last_evaluation_verdict=" + (status == null ? 0
-                : status.policyL4LastEvaluationVerdict)
-                + "\npolicy_l4_last_evaluation_device_direction_code="
-                + (status == null ? 0
-                : status.policyL4LastEvaluationDeviceDirection)
-                + "\nl4_facts_readback=" + l4FactsReadback
-                + "\nl4_match_recorded=" + l4MatchRecorded
-                + "\nworker0_revision=" + worker0Revision
-                + "\nworker1_revision=" + worker1Revision
-                + "\nworker_revision_match=" + workerRevisionMatch
-                + "\npolicy_mixed_revision=" + (status != null
-                && status.policyMixedRevision)
-                + "\nsubmission_status_code=" + (status == null ? -1
-                : status.policyLastApplyStatusCode)
-                + "\noperation_status_code=" + (status == null ? -1 : status.code)
-                + "\nartifact_match=" + (status != null && status.policyArtifactMatch)
-                + "\npolicy_drop_records=" + (status == null ? 0L
-                : status.policyDropRecords)
-                + "\npolicy_last_drop_revision=" + (status == null ? 0L
-                : status.policyLastDropRevision)
-                + "\npolicy_last_drop_rule_id=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policyLastDropRuleId))
-                + "\npolicy_last_drop_completion_attempts=" + (status == null ? 0L
-                : status.policyLastDropCompletionAttempts)
-                + "\npolicy_last_drop_uid=" + (status == null ? 0
-                : status.policyLastDropUid)
-                + "\npolicy_last_drop_network_context=" + (status == null ? 0
-                : status.policyLastDropNetworkContext)
-                + "\npolicy_last_drop_reason_id=" + (status == null ? 0
-                : status.policyLastDropReasonId)
-                + "\npolicy_last_drop_verdict=" + (status == null ? 0
-                : status.policyLastDropVerdict)
-                + "\npolicy_last_drop_winner=" + (status == null ? 0
-                : status.policyLastDropWinner)
-                + "\npolicy_last_drop_uid_known=" + (status != null
-                && status.policyLastDropUidKnown)
-                + "\npolicy_last_drop_device_direction=" + (status == null ? ""
-                : rootNfqueueHookName(status.policyLastDropDeviceDirection))
-                + "\npolicy_last_drop_device_direction_code=" + (status == null ? 0
-                : status.policyLastDropDeviceDirection)
-                + "\npolicy_drop_recorded=" + dropRecorded
-                + "\nexpected_policy_last_drop_verdict=" + PRODUCT_POLICY_VERDICT_DROP
-                + "\nexpected_policy_last_drop_winner=" + PRODUCT_POLICY_WINNER_L4
-                + "\nexpected_policy_last_drop_device_direction=" + (facts == null ? 0
-                : l4DirectionToDeviceDirection(facts.direction))
-                + "\npolicy_stage=l4"
-                + "\npolicy_winner=" + (facts == null ? 0
-                : PRODUCT_POLICY_WINNER_L4)
-                + "\npolicy_winner_name=l4"
-                + "\npolicy_verdict=" + (facts == null ? 0 : facts.action)
-                + "\npolicy_verdict_name=" + actionName
-                + "\npolicy_reason_id=" + (facts == null ? 0 : facts.reasonId)
-                + "\npolicy_revision=" + activeRevision
-                + "\npolicy_drop_reason=policy_l4"
-                + "\nroot_nfqueue_verdict_attempts=" + (status == null ? 0L
-                : status.rootNfqueueVerdictAttempts)
-                + "\nroot_nfqueue_verdict_succeeded=" + (status == null ? 0L
-                : status.rootNfqueueVerdictSucceeded)
-                + "\nroot_nfqueue_internal_settlements=" + (status == null ? 0L
-                : status.rootNfqueueInternalSettlements)
-                + "\nroot_nfqueue_buffer_returns=" + (status == null ? 0L
-                : status.rootNfqueueBufferReturns)
-                + "\nroot_nfqueue_origin_local_completions=" + (status == null ? 0L
-                : status.rootNfqueueOriginLocalCompletions)
-                + "\nroot_nfqueue_origin_remote_completions=" + (status == null ? 0L
-                : status.rootNfqueueOriginRemoteCompletions)
-                + "\nroot_nfqueue_non_owner_bypasses=" + (status == null ? 0L
-                : status.rootNfqueueNonOwnerBypasses)
-                + "\nroot_nfqueue_duplicate_completion_drops=" + (status == null ? 0L
-                : status.rootNfqueueDuplicateCompletionDrops)
-                + "\nroot_nfqueue_stale_completion_drops=" + (status == null ? 0L
-                : status.rootNfqueueStaleCompletionDrops)
-                + "\nproduct_graph_obligation_debt=" + (status == null ? 0L
-                : status.productGraphObligationDebt)
-                + "\nproduct_graph_buffer_debt=" + (status == null ? 0L
-                : status.productGraphBufferDebt)
-                + "\nproduct_graph_handoff_debt=" + (status == null ? 0L
-                : status.productGraphHandoffDebt)
-                + "\nrust_product_store=" + policyStoreEvidencePath(status,
-                "product-policy/l4-intent.properties")
-                + "\nrust_product_store_single_writer=true"
-                + "\nui_policy_authority=false"
-                + "\nvpp_policy_authority=false"
-                + "\ngate_before_l4=true"
-                + "\nstateless_l4_matcher=true"
-                + "\ndeterministic_precedence=priority_order_rule_id"
-                + "\nroot_adapter_completion_separate=true"
-                + "\nadapter_completion_separate=true"
-                + "\nphysical_nfqueue_completion=" + physicalNfqueueCompletion
-                + "\nartifact_id=" + (status == null ? "" : status.artifactId)
-                + "\napi_identity=" + (status == null ? "" : status.apiIdentity)
-                + "\nvpp_revision=" + (status == null ? "" : status.vppRevision)
-                + "\n";
-        writeBestEffortEvidenceFile(S191_ROOT_L4_STATUS, text);
-    }
-
-    /** Publish bounded S194 mutation outcome and readback evidence. */
-    private void writeS194ProductMutationStatus(RuntimeControlNative.Status status,
-                                                 String stage, String errorCode,
-                                                 String errorMessage) {
-        String text = RuntimeEvidenceFormatter.productMutation(
-                status, generation, stage, errorCode, errorMessage);
-        writeBestEffortEvidenceFile(S194_PRODUCT_MUTATION_STATUS, text);
-    }
-
-    /**
-     * Publish one bounded S192 projection of the native L4 view.  Policy
-     * identity and matcher counters come from Product Core status; the
-     * selected case and packet identity come from the most recent completed
-     * debug probe and the durable bundle only supplies its declared rule
-     * dimensions.
-     */
-    private void writeS192L4MatrixStatus(RuntimeControlNative.Status status,
-                                         String stage,
-                                         String errorCode,
-                                         String errorMessage) {
-        RuntimeProfile profile = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        ProductStateSnapshot state = productBackend == null ? null : productBackend.productState();
-        AuthoringPolicyBundle bundle = state == null ? null : state.authoringPolicyBundle;
-        S192ProbeFacts probe = readLatestS192Probe();
-        S192CounterEvidence counters = observeS192Counters(status, probe);
-        AuthoringPolicyBundle.L4Rule lastMatchRule = status == null ? null
-                : findS192Rule(bundle, status.policyL4LastMatchRuleId);
-        AuthoringPolicyBundle.L4Rule probeRule = findS192RuleForProbe(bundle, probe);
-        boolean bundleStatusMatches = s192BundleStatusMatches(status, bundle);
-        boolean probeMatchesLastRule = bundleStatusMatches
-                && s192ProbeMatchesRule(profile, status, lastMatchRule, probe);
-        boolean strongExactProbeIdentity = probeMatchesLastRule;
-        boolean perProbeMatchEvidence = counters.matchRecordsAdvanced
-                || (counters.dropRecordsAdvanced
-                && s192LastDropMatchesRule(status, lastMatchRule));
-        // The per-probe boundary can be observed after native has already
-        // counted the packet (for example, the first poll after a fast
-        // connect failure).  The policy-epoch delta is a bounded fallback,
-        // but only the complete native probe identity may consume it.
-        boolean policyEpochMatchEvidence = counters.policyMatchRecordsAdvanced
-                || (counters.policyDropRecordsAdvanced
-                && s192LastDropMatchesRule(status, lastMatchRule));
-        // A policy-epoch delta is only a substitute for a per-probe delta on
-        // the first/new probe boundary.  Once a probe baseline is known, an
-        // older match in the same epoch must not authorize a later no-match.
-        boolean epochMatchFallback = policyEpochMatchEvidence
-                && counters.probeEpochFallbackCandidate
-                && !perProbeMatchEvidence;
-        boolean nativeMatchEvidence = perProbeMatchEvidence || epochMatchFallback;
-        boolean matched = nativeMatchEvidence && strongExactProbeIdentity;
-        // A no-match counter transition is authoritative for a different
-        // probe even when native keeps the previous successful match sticky.
-        // Only a per-probe match (or the fenced first-probe epoch fallback)
-        // may retain the target result.  Never infer a match from
-        // policy_l4_last_evaluation_result alone.
-        boolean noMatchEpochFallback = counters.policyNoMatchRecordsAdvanced
-                && counters.probeEpochFallbackCandidate;
-        boolean noMatch = (counters.noMatchRecordsAdvanced || noMatchEpochFallback)
-                && !matched;
-        AuthoringPolicyBundle.L4Rule rule = matched ? lastMatchRule : probeRule;
-
-        int family = probe.ipFamily;
-        int protocol = probe.ipProtocol;
-        if (rule != null && matched) {
-            family = rule.family == AuthoringPolicyBundle.IpFamily.IPV4
-                    ? PRODUCT_L4_IP_FAMILY_IPV4 : PRODUCT_L4_IP_FAMILY_IPV6;
-            protocol = rule.ipProtocol;
-        }
-        if (family == 0 && rule != null) {
-            family = rule.family == AuthoringPolicyBundle.IpFamily.IPV4
-                    ? PRODUCT_L4_IP_FAMILY_IPV4 : PRODUCT_L4_IP_FAMILY_IPV6;
-        }
-        if (protocol == 0 && rule != null) {
-            protocol = rule.ipProtocol;
-        }
-
-        int uid = matched && status != null ? status.policyL4LastMatchUid : probe.uid;
-        if (uid < 0 && rule != null) {
-            uid = rule.subjectId.uid;
-        }
-        int networkContext = matched && status != null
-                ? status.policyL4LastMatchNetworkContext : 0;
-        if (networkContext <= 0 && rule != null && rule.networkContext != null) {
-            networkContext = rule.networkContext.wireId;
-        }
-        int direction = status != null && (matched || noMatch)
-                ? status.policyL4LastEvaluationDeviceDirection : 0;
-        if (direction == 0 && rule != null) {
-            direction = rule.direction == AuthoringPolicyBundle.PacketDirection.INPUT
-                    ? PRODUCT_L4_DIRECTION_INPUT : PRODUCT_L4_DIRECTION_OUTPUT;
-        }
-
-        int nativeAction = matched && status != null ? status.policyL4LastMatchAction : 0;
-        String action = s192ActionName(nativeAction);
-        if (matched && "none".equals(action) && rule != null) {
-            action = rule.action.wireName;
-        }
-        if (!matched) {
-            action = "none";
-        }
-        int verdict = matched && status != null ? status.policyL4LastEvaluationVerdict
-                : noMatch ? PRODUCT_POLICY_VERDICT_PASS_NEXT : 0;
-        if (matched && verdict == 0) {
-            verdict = PRODUCT_POLICY_VERDICT_DROP == nativeAction
-                    ? PRODUCT_POLICY_VERDICT_DROP : PRODUCT_POLICY_VERDICT_PASS_NEXT;
-        }
-        String verdictName = verdict == PRODUCT_POLICY_VERDICT_DROP ? "drop"
-                : verdict == PRODUCT_POLICY_VERDICT_PASS_NEXT ? "pass_next" : "none";
-
-        int noMatchReason = noMatch && status != null
-                ? status.policyL4ViewLastNoMatchReason : 0;
-        if (noMatch && noMatchReason == 0) {
-            // A native NO_MATCH without a reason is the bounded no-rule case.
-            noMatchReason = 7;
-        }
-        String noMatchReasonName = noMatch ? s192NoMatchReasonName(noMatchReason) : "none";
-        int viewActive = status == null ? 0 : status.policyL4ViewActive;
-        int viewRuleCount = status == null ? 0 : status.policyL4ViewRuleCount;
-        int viewMaxProbes = status == null ? 0 : status.policyL4ViewMaxProbes;
-        int viewWinnerRank = matched && status != null
-                ? status.policyL4ViewLastMatchWinnerRank : 0;
-        int viewProbes = status == null ? 0 : status.policyL4ViewLastMatchProbes;
-        int viewCandidates = status == null
-                ? 0 : status.policyL4ViewLastMatchCandidateCount;
-        long activeRevision = status == null
-                ? bundle == null ? 0L : bundle.revision : status.policyActiveRevision;
-        long ruleId = matched && status != null ? status.policyL4LastMatchRuleId : 0L;
-        int reasonId = matched && status != null ? status.policyL4LastMatchReasonId : 0;
-        long ifIndex = rule == null ? PRODUCT_UINT32_MAX : wireS192IfIndex(rule.ifIndex);
-        boolean portsAvailable = probe.present && probe.destinationPort >= 0;
-        if (!probe.present && rule != null) {
-            portsAvailable = rule.destinationPorts != null;
-        }
-        boolean uidComplete = uid >= 0
-                && Integer.toUnsignedLong(uid) != PRODUCT_UINT32_MAX;
-        String requestedStage = s192PropertyToken(stage);
-        boolean failed = errorCode != null && !errorCode.trim().isEmpty();
-        String effectiveStage = "stopped".equals(requestedStage)
-                ? "stopped" : (!failed && probe.present ? "probe" : requestedStage);
-        String policyCase = s192PolicyCase(family, protocol);
-        String code = s192PropertyToken(errorCode);
-        String detail = s192PropertyToken(errorMessage);
-        String identity = status == null ? "" : s192PropertyToken(status.policySnapshotIdentity);
-        String text = "schema=s192-root-vpn-l4-matrix/v1"
-                + "\nprofile=" + profile.wireName
-                + "\nstage=" + effectiveStage
-                + "\nstate=" + ("stopped".equals(effectiveStage)
-                ? "stopped" : failed ? "error" : "running")
-                + "\nerrorCode=" + code
-                + "\nerrorMessage=" + detail
-                + "\ngeneration=" + (status == null ? generation : status.generation)
-                + "\npolicy_generation=" + (status == null ? 0L : status.policyGeneration)
-                + "\npolicy_revision=" + Long.toUnsignedString(activeRevision)
-                + "\npolicy_requested_revision=" + (status == null ? 0L
-                : Long.toUnsignedString(status.policyRequestedRevision))
-                + "\npolicy_snapshot_hash=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policySnapshotHash))
-                + "\npolicy_snapshot_identity=" + identity
-                + "\npolicy_case=" + policyCase
-                + "\npolicy_uid=" + Integer.toUnsignedString(uid)
-                + "\npolicy_uid_complete=" + uidComplete
-                + "\npolicy_network_context=" + networkContext
-                + "\npolicy_ifindex=" + Long.toUnsignedString(ifIndex)
-                + "\npolicy_family=" + family
-                + "\npolicy_protocol=" + protocol
-                + "\npolicy_direction=" + direction
-                + "\npolicy_ports_available=" + portsAvailable
-                + "\npolicy_evaluation=" + (matched ? "match"
-                : noMatch ? "no_match" : "none")
-                + "\npolicy_action=" + action
-                + "\npolicy_rule_id=" + Long.toUnsignedString(ruleId)
-                + "\npolicy_reason_id=" + reasonId
-                + "\npolicy_winner_rank=" + viewWinnerRank
-                + "\npolicy_candidate_count=" + viewCandidates
-                + "\npolicy_probe_count=" + viewProbes
-                + "\npolicy_probe_limit=" + viewMaxProbes
-                + "\npolicy_subject_probe_count=0"
-                + "\npolicy_no_match_reason=" + noMatchReasonName
-                + "\npolicy_verdict=" + verdictName
-                + "\npolicy_verdict_code=" + verdict
-                + "\npolicy_view_active=" + viewActive
-                + "\npolicy_view_rule_count=" + viewRuleCount
-                + "\npolicy_view_max_probes=" + viewMaxProbes
-                + "\npolicy_view_last_match_winner_rank=" + (status == null ? 0
-                : status.policyL4ViewLastMatchWinnerRank)
-                + "\npolicy_view_last_match_probes=" + (status == null ? 0
-                : status.policyL4ViewLastMatchProbes)
-                + "\npolicy_view_last_match_candidate_count=" + (status == null ? 0
-                : status.policyL4ViewLastMatchCandidateCount)
-                + "\npolicy_view_last_no_match_reason=" + (status == null ? 0
-                : status.policyL4ViewLastNoMatchReason)
-                + "\npolicy_l4_rule_count=" + (bundle == null ? 0 : bundle.l4RuleCount)
-                + "\npolicy_gate_entry_count=" + (bundle == null ? 0 : bundle.gateEntryCount)
-                + "\npolicy_protocol_rule_count=" + (bundle == null ? 0
-                : bundle.protocolRuleCount)
-                + "\npacket_host=" + s192PropertyToken(probe.host)
-                + "\npacket_source_port=" + probe.sourcePort
-                + "\npacket_destination_port=" + probe.destinationPort
-                + "\npacket_uid=" + Integer.toUnsignedString(probe.uid)
-                + "\npacket_bind_to_vpn=" + probe.bindToVpn
-                + "\nprobe_result=" + s192PropertyToken(probe.result)
-                + "\npolicy_l4_match_records="
-                + Long.toUnsignedString(counters.matchRecords)
-                + "\npolicy_l4_no_match_records="
-                + Long.toUnsignedString(counters.noMatchRecords)
-                + "\npolicy_drop_records=" + Long.toUnsignedString(counters.dropRecords)
-                + "\npolicy_probe_identity=" + s192PropertyToken(counters.probeIdentity)
-                + "\npolicy_probe_baseline_known=" + counters.baselineKnown
-                + "\npolicy_probe_baseline_match_records="
-                + Long.toUnsignedString(counters.baselineMatchRecords)
-                + "\npolicy_probe_baseline_no_match_records="
-                + Long.toUnsignedString(counters.baselineNoMatchRecords)
-                + "\npolicy_probe_baseline_drop_records="
-                + Long.toUnsignedString(counters.baselineDropRecords)
-                + "\npolicy_probe_match_delta="
-                + Long.toUnsignedString(counters.matchDelta)
-                + "\npolicy_probe_no_match_delta="
-                + Long.toUnsignedString(counters.noMatchDelta)
-                + "\npolicy_probe_drop_delta=" + Long.toUnsignedString(counters.dropDelta)
-                + "\npolicy_match_epoch_delta="
-                + Long.toUnsignedString(counters.policyMatchDelta)
-                + "\npolicy_no_match_epoch_delta="
-                + Long.toUnsignedString(counters.policyNoMatchDelta)
-                + "\npolicy_drop_epoch_delta="
-                + Long.toUnsignedString(counters.policyDropDelta)
-                + "\npolicy_probe_match_counter_advanced=" + counters.matchRecordsAdvanced
-                + "\npolicy_probe_no_match_counter_advanced=" + counters.noMatchRecordsAdvanced
-                + "\npolicy_probe_drop_counter_advanced=" + counters.dropRecordsAdvanced
-                + "\npolicy_probe_epoch_fallback_candidate="
-                + counters.probeEpochFallbackCandidate
-                + "\npolicy_bundle_status_matches=" + bundleStatusMatches
-                + "\npolicy_probe_rule_match=" + probeMatchesLastRule
-                + "\npolicy_strong_exact_probe_identity=" + strongExactProbeIdentity
-                + "\npolicy_probe_match_evidence=" + perProbeMatchEvidence
-                + "\npolicy_epoch_match_evidence=" + policyEpochMatchEvidence
-                + "\npolicy_epoch_match_fallback=" + epochMatchFallback
-                + "\npolicy_epoch_no_match_fallback=" + noMatchEpochFallback
-                + "\npolicy_native_match_evidence=" + nativeMatchEvidence
-                + "\npolicy_typed_match_policy_key="
-                + (status == null ? "0"
-                : Long.toUnsignedString(status.policyL4TypedMatchPolicyKey))
-                + "\npolicy_typed_match_probe_key="
-                + (status == null ? "0"
-                : Long.toUnsignedString(status.policyL4TypedMatchProbeKey))
-                + "\npolicy_last_evaluation_probe_key="
-                + (status == null ? "0"
-                : Long.toUnsignedString(status.policyL4LastEvaluationProbeKey))
-                + "\npolicy_same_probe=" + (status != null
-                && status.policyL4TypedMatchProbeKey != 0L
-                && status.policyL4TypedMatchProbeKey
-                == status.policyL4LastEvaluationProbeKey)
-                + "\nresidue_clean=" + "stopped".equals(effectiveStage)
-                + "\nnative_policy_l4_view_active=" + viewActive
-                + "\nnative_policy_l4_view_rule_count=" + viewRuleCount
-                + "\nnative_policy_l4_view_max_probes=" + viewMaxProbes
-                + "\nnative_policy_l4_view_last_match_winner_rank="
-                + (status == null ? 0 : status.policyL4ViewLastMatchWinnerRank)
-                + "\nnative_policy_l4_view_last_match_probes="
-                + (status == null ? 0 : status.policyL4ViewLastMatchProbes)
-                + "\nnative_policy_l4_view_last_match_candidate_count="
-                + (status == null ? 0 : status.policyL4ViewLastMatchCandidateCount)
-                + "\nnative_policy_l4_view_last_no_match_reason="
-                + (status == null ? 0 : status.policyL4ViewLastNoMatchReason)
-                + "\npolicy_mixed_revision=" + (status != null && status.policyMixedRevision)
-                + "\noperation_status_code=" + (status == null ? -1 : status.code)
-                + "\nartifact_id=" + (status == null ? "" : s192PropertyToken(status.artifactId))
-                + "\napi_identity=" + (status == null ? "" : s192PropertyToken(status.apiIdentity))
-                + "\nvpp_revision=" + (status == null ? "" : s192PropertyToken(status.vppRevision))
-                + "\n";
-        writeBestEffortEvidenceFile(S192_ROOT_VPN_L4_MATRIX_STATUS, text);
-    }
-
-    /**
-     * Establish a before/after boundary for the latest probe.  Native status
-     * is polled more than once after a probe is written, so the baseline is
-     * advanced only when the bounded probe identity changes.  A generation,
-     * revision, or snapshot transition invalidates the baseline entirely.
-     */
-    private S192CounterEvidence observeS192Counters(
-            RuntimeControlNative.Status status, S192ProbeFacts probe) {
-        long currentGeneration = status == null ? 0L : status.generation;
-        long currentPolicyGeneration = status == null ? 0L : status.policyGeneration;
-        long currentRevision = status == null ? 0L : status.policyActiveRevision;
-        long currentSnapshotHash = status == null ? 0L : status.policySnapshotHash;
-        String currentIdentity = status == null || status.policySnapshotIdentity == null
-                ? "" : status.policySnapshotIdentity;
-        long currentMatchRecords = status == null ? 0L : status.policyL4MatchRecords;
-        long currentNoMatchRecords = status == null ? 0L : status.policyL4NoMatchRecords;
-        long currentDropRecords = status == null ? 0L : status.policyDropRecords;
-        boolean statusUsable = status != null && status.code == 0
-                && status.policyLastApplyStatusCode == 0
-                && status.policyGenerationMatch
-                && status.policyRequestedRevision == status.policyActiveRevision
-                && status.policyActiveRevision > 0L
-                && status.policySnapshotHash != 0L
-                && currentIdentity != null && !currentIdentity.isEmpty();
-        String probeIdentity = probe == null ? "" : probe.identity;
-
-        synchronized (s192EvidenceLock) {
-            boolean runtimeSame = s192ObservedStatus && statusUsable
-                    && s192ObservedGeneration == currentGeneration
-                    && s192ObservedPolicyGeneration == currentPolicyGeneration
-                    && s192ObservedPolicyRevision == currentRevision
-                    && s192ObservedSnapshotHash == currentSnapshotHash
-                    && s192ObservedSnapshotIdentity.equals(currentIdentity);
-            if (!runtimeSame) {
-                // This anchor covers the entire native policy epoch.  It is
-                // intentionally separate from the per-probe no-match
-                // baseline so an exact SAME_PROBE retransmit can retain an
-                // already observed match.
-                s192ProbeEpochFallbackCandidate = false;
-                s192PolicyBaselineKnown = false;
-                s192PolicyBaselineMatchRecords = 0L;
-                s192PolicyBaselineNoMatchRecords = 0L;
-                s192PolicyBaselineDropRecords = 0L;
-                s192ProbeBaselineKnown = false;
-                s192ProbeBaselineMatchRecords = 0L;
-                s192ProbeBaselineNoMatchRecords = 0L;
-                s192ProbeBaselineDropRecords = 0L;
-            }
-            if (statusUsable && !s192PolicyBaselineKnown) {
-                s192PolicyBaselineKnown = true;
-                s192PolicyBaselineMatchRecords = currentMatchRecords;
-                s192PolicyBaselineNoMatchRecords = currentNoMatchRecords;
-                s192PolicyBaselineDropRecords = currentDropRecords;
-            }
-            boolean probeIdentityChanged = runtimeSame
-                    && !probeIdentity.equals(s192ObservedProbeIdentity);
-            boolean observedCountersAlreadyAdvanced = runtimeSame
-                    && !counterAdvanced(currentMatchRecords, s192ObservedMatchRecords)
-                    && !counterAdvanced(currentNoMatchRecords, s192ObservedNoMatchRecords)
-                    && !counterAdvanced(currentDropRecords, s192ObservedDropRecords);
-            boolean policyCountersAdvanced = s192PolicyBaselineKnown
-                    && (counterAdvanced(currentMatchRecords, s192PolicyBaselineMatchRecords)
-                    || counterAdvanced(currentNoMatchRecords,
-                    s192PolicyBaselineNoMatchRecords)
-                    || counterAdvanced(currentDropRecords, s192PolicyBaselineDropRecords));
-            if (probeIdentityChanged) {
-                // The previous status is the "before" side of this probe.
-                s192ProbeBaselineKnown = true;
-                s192ProbeBaselineMatchRecords = s192ObservedMatchRecords;
-                s192ProbeBaselineNoMatchRecords = s192ObservedNoMatchRecords;
-                s192ProbeBaselineDropRecords = s192ObservedDropRecords;
-                // If the probe file was already present when the first
-                // status poll saw it, the native event may predate the Java
-                // boundary.  Permit only this bounded first/new-probe case
-                // to use the policy epoch no-match delta.
-                s192ProbeEpochFallbackCandidate = observedCountersAlreadyAdvanced
-                        && policyCountersAdvanced;
-            }
-
-            boolean baselineKnown = s192ProbeBaselineKnown && runtimeSame;
-            boolean matchAdvanced = baselineKnown
-                    && counterAdvanced(currentMatchRecords, s192ProbeBaselineMatchRecords);
-            boolean noMatchAdvanced = baselineKnown
-                    && counterAdvanced(currentNoMatchRecords, s192ProbeBaselineNoMatchRecords);
-            boolean dropAdvanced = baselineKnown
-                    && counterAdvanced(currentDropRecords, s192ProbeBaselineDropRecords);
-            long matchDelta = matchAdvanced
-                    ? currentMatchRecords - s192ProbeBaselineMatchRecords : 0L;
-            long noMatchDelta = noMatchAdvanced
-                    ? currentNoMatchRecords - s192ProbeBaselineNoMatchRecords : 0L;
-            long dropDelta = dropAdvanced
-                    ? currentDropRecords - s192ProbeBaselineDropRecords : 0L;
-            boolean policyMatchRecordsAdvanced = s192PolicyBaselineKnown
-                    && counterAdvanced(currentMatchRecords, s192PolicyBaselineMatchRecords);
-            boolean policyNoMatchRecordsAdvanced = s192PolicyBaselineKnown
-                    && counterAdvanced(currentNoMatchRecords, s192PolicyBaselineNoMatchRecords);
-            boolean policyDropRecordsAdvanced = s192PolicyBaselineKnown
-                    && counterAdvanced(currentDropRecords, s192PolicyBaselineDropRecords);
-            long policyMatchDelta = s192PolicyBaselineKnown
-                    && policyMatchRecordsAdvanced
-                    ? currentMatchRecords - s192PolicyBaselineMatchRecords : 0L;
-            long policyNoMatchDelta = policyNoMatchRecordsAdvanced
-                    ? currentNoMatchRecords - s192PolicyBaselineNoMatchRecords : 0L;
-            long policyDropDelta = policyDropRecordsAdvanced
-                    ? currentDropRecords - s192PolicyBaselineDropRecords : 0L;
-
-            s192ObservedStatus = statusUsable;
-            s192ObservedGeneration = currentGeneration;
-            s192ObservedPolicyGeneration = currentPolicyGeneration;
-            s192ObservedPolicyRevision = currentRevision;
-            s192ObservedSnapshotHash = currentSnapshotHash;
-            s192ObservedSnapshotIdentity = currentIdentity;
-            s192ObservedProbeIdentity = probeIdentity;
-            s192ObservedMatchRecords = currentMatchRecords;
-            s192ObservedNoMatchRecords = currentNoMatchRecords;
-            s192ObservedDropRecords = currentDropRecords;
-            return new S192CounterEvidence(baselineKnown,
-                    s192ProbeBaselineMatchRecords, s192ProbeBaselineNoMatchRecords,
-                    s192ProbeBaselineDropRecords, currentMatchRecords,
-                    currentNoMatchRecords, currentDropRecords, matchAdvanced,
-                    noMatchAdvanced, dropAdvanced, matchDelta, noMatchDelta, dropDelta,
-                    policyMatchRecordsAdvanced, policyDropRecordsAdvanced, policyMatchDelta,
-                    policyNoMatchRecordsAdvanced, policyNoMatchDelta, policyDropDelta,
-                    s192ProbeEpochFallbackCandidate, probeIdentity);
-        }
-    }
-
-    private static boolean counterAdvanced(long current, long baseline) {
-        return Long.compareUnsigned(current, baseline) > 0;
-    }
-
-    private static boolean s192BundleStatusMatches(
-            RuntimeControlNative.Status status, AuthoringPolicyBundle bundle) {
-        if (status == null || bundle == null || status.code != 0
-                || status.policyLastApplyStatusCode != 0
-                || !status.policyGenerationMatch
-                || status.policyGeneration != status.generation
-                || status.policyRequestedRevision <= 0L
-                || status.policyRequestedRevision != status.policyActiveRevision
-                || status.policyActiveRevision != bundle.revision
-                || status.policySnapshotHash == 0L
-                || !AuthoringPolicyBundle.BUNDLE_FORMAT.equals(status.policySnapshotIdentity)
-                || status.policyGateClaimCount != s192BlockedGateClaimCount(bundle)
-                || status.policyL4RuleCount != bundle.l4RuleCount
-                || status.policyL4ViewActive != 1
-                || status.policyL4ViewRuleCount != bundle.l4RuleCount
-                || status.policyMixedRevision
-                || !status.policyArtifactMatch
-                || !status.policyDefaultPass
-                || status.policySnapshotEmpty != bundle.isEmpty()
-                || status.policyWorker0Revision != status.policyActiveRevision
-                || status.policyWorker1Revision != status.policyActiveRevision) {
-            return false;
-        }
-        long bundleHash = s192BundleHash(bundle);
-        return bundleHash != 0L && bundleHash == status.policySnapshotHash;
-    }
-
-    private static int s192BlockedGateClaimCount(AuthoringPolicyBundle bundle) {
-        int claims = 0;
-        for (AuthoringPolicyBundle.NetworkGateRule rule : bundle.gateMatrix) {
-            if (rule.enabled && rule.blocked) {
-                claims++;
-            }
-        }
-        return claims;
-    }
-
-    private static long s192BundleHash(AuthoringPolicyBundle bundle) {
-        if (bundle == null) {
-            return 0L;
-        }
-        try {
-            byte[] payload = bundle.toNativeBundlePayload();
-            if (payload.length < 24) {
-                return 0L;
-            }
-            long hash = 0L;
-            for (int index = 0; index < 8; ++index) {
-                hash |= (payload[16 + index] & 0xffL) << (index * 8);
-            }
-            return hash;
-        } catch (RuntimeException error) {
-            return 0L;
-        }
-    }
-
-    private static boolean s192PolicyKeyMatches(RuntimeControlNative.Status status) {
-        if (status == null || status.policyL4TypedMatchPolicyKey == 0L) {
-            return false;
-        }
-        long hash = 0xcbf29ce484222325L;
-        hash = s192EvidenceHashLong(hash, status.policyGeneration);
-        hash = s192EvidenceHashLong(hash, status.policyActiveRevision);
-        hash = s192EvidenceHashLong(hash, status.policySnapshotHash);
-        return status.policyL4TypedMatchPolicyKey == (hash == 0L ? 1L : hash);
-    }
-
-    private static long s192EvidenceHashLong(long hash, long value) {
-        for (int shift = 56; shift >= 0; shift -= 8) {
-            hash = (hash ^ ((value >>> shift) & 0xffL)) * 1099511628211L;
-        }
-        return hash;
-    }
-
-    /**
-     * The typed view exposes the rule rank separately; the shared
-     * last_match_winner field remains the canonical L4 stage winner.  Keep
-     * those domains separate when consuming S192 status.
-     */
-    private static boolean s192TypedWinnerMatches(RuntimeControlNative.Status status) {
-        return status != null
-                && status.policyL4LastMatchWinner > 0
-                && status.policyL4ViewLastMatchWinnerRank > 0
-                && status.policyL4ViewLastMatchWinnerRank <= status.policyL4ViewRuleCount
-                && status.policyL4LastMatchWinner == PRODUCT_POLICY_WINNER_L4;
-    }
-
-    private static boolean s192ProbeMatchesRule(
-            RuntimeProfile profile, RuntimeControlNative.Status status,
-            AuthoringPolicyBundle.L4Rule rule, S192ProbeFacts probe) {
-        if (profile == null || status == null || rule == null || probe == null
-                || !probe.present || !rule.enabled || probe.uid < 0
-                || probe.destinationPort <= 0
-                || rule.networkContext == null
-                || (profile == RuntimeProfile.VPN) != probe.bindToVpn) {
-            return false;
-        }
-        int family = rule.family == AuthoringPolicyBundle.IpFamily.IPV4
-                ? PRODUCT_L4_IP_FAMILY_IPV4 : PRODUCT_L4_IP_FAMILY_IPV6;
-        int expectedDirection = rule.direction == AuthoringPolicyBundle.PacketDirection.INPUT
-                ? PRODUCT_DEVICE_DIRECTION_INPUT : PRODUCT_DEVICE_DIRECTION_OUTPUT;
-        int expectedAction = rule.action == AuthoringPolicyBundle.L4Action.DROP
-                ? PRODUCT_POLICY_VERDICT_DROP : PRODUCT_POLICY_VERDICT_PASS_NEXT;
-        if (probe.ipFamily != family || probe.ipProtocol != rule.ipProtocol
-                || probe.uid != rule.subjectId.uid
-                || status.policyL4LastMatchUidKnown != 1
-                || status.policyL4LastMatchUid != probe.uid
-                || status.policyL4LastMatchNetworkContext != rule.networkContext.wireId
-                || status.policyL4LastMatchDeviceDirection != expectedDirection
-                || status.policyL4LastMatchAction != expectedAction
-                || !s192TypedWinnerMatches(status)
-                || status.policyL4LastMatchRuleId != rule.ruleId
-                || status.policyL4LastMatchReasonId != rule.reasonId
-                || status.policyL4LastMatchRevision != status.policyActiveRevision
-                || status.policyL4ActiveRevision != status.policyActiveRevision
-                || !s192PolicyKeyMatches(status)
-                || status.policyL4TypedMatchProbeKey == 0L
-                || status.policyL4LastEvaluationProbeKey == 0L) {
-            return false;
-        }
-        // Bundle publication clears the scalar policy dimensions.  When a
-        // future native status exposes them, this conditional also rejects a
-        // family/protocol disagreement without breaking the current ABI.
-        if ((status.policyL4IpFamily != 0 && status.policyL4IpFamily != family)
-                || (status.policyL4IpProtocol != 0
-                && status.policyL4IpProtocol != rule.ipProtocol)) {
-            return false;
-        }
-        if (rule.direction != AuthoringPolicyBundle.PacketDirection.OUTPUT
-                || !s192ProbePortsMatch(rule, probe)
-                || !s192HostMatchesCidr(probe.host, rule.destinationCidr, family)
-                || !s192WildcardCidr(rule.sourceCidr, family)) {
-            return false;
-        }
-        return true;
-    }
-
-    private static boolean s192LastDropMatchesRule(
-            RuntimeControlNative.Status status, AuthoringPolicyBundle.L4Rule rule) {
-        if (status == null || rule == null
-                || rule.networkContext == null
-                || rule.action != AuthoringPolicyBundle.L4Action.DROP) {
-            return false;
-        }
-        int direction = rule.direction == AuthoringPolicyBundle.PacketDirection.INPUT
-                ? PRODUCT_DEVICE_DIRECTION_INPUT : PRODUCT_DEVICE_DIRECTION_OUTPUT;
-        return status.policyLastDropRevision == status.policyActiveRevision
-                && status.policyLastDropRuleId == rule.ruleId
-                && status.policyLastDropUid == rule.subjectId.uid
-                && status.policyLastDropNetworkContext == rule.networkContext.wireId
-                && status.policyLastDropReasonId == rule.reasonId
-                && status.policyLastDropVerdict == PRODUCT_POLICY_VERDICT_DROP
-                && s192TypedWinnerMatches(status)
-                && status.policyLastDropWinner == PRODUCT_POLICY_WINNER_L4
-                && status.policyLastDropUidKnown
-                && status.policyLastDropDeviceDirection == direction;
-    }
-
-    private static boolean s192ProbePortsMatch(
-            AuthoringPolicyBundle.L4Rule rule, S192ProbeFacts probe) {
-        if (!s192PortContains(rule.destinationPorts, probe.destinationPort)) {
-            return false;
-        }
-        if (probe.sourcePort > 0) {
-            return s192PortContains(rule.sourcePorts, probe.sourcePort);
-        }
-        // Debug probes record 0 when the kernel selected an ephemeral source
-        // port.  That is evidence only for an unconstrained source range.
-        return s192WildcardPortRange(rule.sourcePorts);
-    }
-
-    private static boolean s192PortContains(
-            AuthoringPolicyBundle.PortRange range, int port) {
-        return port > 0 && (range == null || (port >= range.first && port <= range.last));
-    }
-
-    private static boolean s192WildcardPortRange(AuthoringPolicyBundle.PortRange range) {
-        return range == null || (range.first == 0 && range.last == 65535);
-    }
-
-    private static boolean s192WildcardCidr(String cidr, int family) {
-        String value = cidr == null ? "" : cidr.trim();
-        return value.isEmpty()
-                || (family == PRODUCT_L4_IP_FAMILY_IPV4 && "0.0.0.0/0".equals(value))
-                || (family == PRODUCT_L4_IP_FAMILY_IPV6 && "::/0".equals(value));
-    }
-
-    private static boolean s192HostMatchesCidr(String host, String cidr, int family) {
-        String value = cidr == null ? "" : cidr.trim();
-        if (value.isEmpty()) {
-            return host != null && !host.trim().isEmpty();
-        }
-        if (host == null || host.trim().isEmpty()) {
-            return false;
-        }
-        String[] parts = value.split("/", -1);
-        int maxBits = family == PRODUCT_L4_IP_FAMILY_IPV4 ? 32 : 128;
-        if (parts.length > 2 || parts[0].isEmpty()) {
-            return false;
-        }
-        int prefix = maxBits;
-        if (parts.length == 2) {
-            prefix = parseFixedInt(parts[1], -1);
-        }
-        if (prefix < 0 || prefix > maxBits) {
-            return false;
-        }
-        byte[] network = s192LiteralAddress(parts[0], family);
-        byte[] address = s192LiteralAddress(host.trim(), family);
-        if (network == null || address == null) {
-            return false;
-        }
-        int fullBytes = prefix / 8;
-        int remainingBits = prefix % 8;
-        for (int index = 0; index < fullBytes; ++index) {
-            if (network[index] != address[index]) {
-                return false;
-            }
-        }
-        if (remainingBits != 0) {
-            int mask = 0xff << (8 - remainingBits);
-            if ((network[fullBytes] & mask) != (address[fullBytes] & mask)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static byte[] s192LiteralAddress(String value, int family) {
-        if (value == null || value.isEmpty()) {
-            return null;
-        }
-        for (int index = 0; index < value.length(); ++index) {
-            char ch = value.charAt(index);
-            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
-                    || (ch >= 'A' && ch <= 'F') || ch == '.' || ch == ':')) {
-                return null;
-            }
-        }
-        if (family == PRODUCT_L4_IP_FAMILY_IPV4) {
-            String[] octets = value.split("\\.", -1);
-            if (octets.length != 4) {
-                return null;
-            }
-            byte[] address = new byte[4];
-            for (int index = 0; index < octets.length; ++index) {
-                int octet = parseFixedInt(octets[index], -1);
-                if (octet < 0 || octet > 255) {
-                    return null;
-                }
-                address[index] = (byte) octet;
-            }
-            return address;
-        }
-        if (family != PRODUCT_L4_IP_FAMILY_IPV6 || value.indexOf(':') < 0) {
-            return null;
-        }
-        try {
-            byte[] address = InetAddress.getByName(value).getAddress();
-            return address.length == 16 ? address : null;
-        } catch (Exception error) {
-            return null;
-        }
-    }
-
-    private static final class S192CounterEvidence {
-        final boolean baselineKnown;
-        final long baselineMatchRecords;
-        final long baselineNoMatchRecords;
-        final long baselineDropRecords;
-        final long matchRecords;
-        final long noMatchRecords;
-        final long dropRecords;
-        final boolean matchRecordsAdvanced;
-        final boolean noMatchRecordsAdvanced;
-        final boolean dropRecordsAdvanced;
-        final long matchDelta;
-        final long noMatchDelta;
-        final long dropDelta;
-        final boolean policyMatchRecordsAdvanced;
-        final boolean policyNoMatchRecordsAdvanced;
-        final boolean policyDropRecordsAdvanced;
-        final long policyMatchDelta;
-        final long policyNoMatchDelta;
-        final long policyDropDelta;
-        final boolean probeEpochFallbackCandidate;
-        final String probeIdentity;
-
-        S192CounterEvidence(boolean baselineKnown, long baselineMatchRecords,
-                            long baselineNoMatchRecords, long baselineDropRecords,
-                            long matchRecords, long noMatchRecords, long dropRecords,
-                            boolean matchRecordsAdvanced, boolean noMatchRecordsAdvanced,
-                            boolean dropRecordsAdvanced, long matchDelta, long noMatchDelta,
-                            long dropDelta, boolean policyMatchRecordsAdvanced,
-                            boolean policyDropRecordsAdvanced, long policyMatchDelta,
-                            boolean policyNoMatchRecordsAdvanced, long policyNoMatchDelta,
-                            long policyDropDelta, boolean probeEpochFallbackCandidate,
-                            String probeIdentity) {
-            this.baselineKnown = baselineKnown;
-            this.baselineMatchRecords = baselineMatchRecords;
-            this.baselineNoMatchRecords = baselineNoMatchRecords;
-            this.baselineDropRecords = baselineDropRecords;
-            this.matchRecords = matchRecords;
-            this.noMatchRecords = noMatchRecords;
-            this.dropRecords = dropRecords;
-            this.matchRecordsAdvanced = matchRecordsAdvanced;
-            this.noMatchRecordsAdvanced = noMatchRecordsAdvanced;
-            this.dropRecordsAdvanced = dropRecordsAdvanced;
-            this.matchDelta = matchDelta;
-            this.noMatchDelta = noMatchDelta;
-            this.dropDelta = dropDelta;
-            this.policyMatchRecordsAdvanced = policyMatchRecordsAdvanced;
-            this.policyNoMatchRecordsAdvanced = policyNoMatchRecordsAdvanced;
-            this.policyDropRecordsAdvanced = policyDropRecordsAdvanced;
-            this.policyMatchDelta = policyMatchDelta;
-            this.policyNoMatchDelta = policyNoMatchDelta;
-            this.policyDropDelta = policyDropDelta;
-            this.probeEpochFallbackCandidate = probeEpochFallbackCandidate;
-            this.probeIdentity = probeIdentity == null ? "" : probeIdentity;
-        }
-    }
-
-    private static AuthoringPolicyBundle.L4Rule findS192Rule(
-            AuthoringPolicyBundle bundle, long ruleId) {
-        if (bundle == null || ruleId <= 0L) {
-            return null;
-        }
-        for (AuthoringPolicyBundle.L4Rule candidate : bundle.l4Rules) {
-            if (candidate.ruleId == ruleId) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    private static AuthoringPolicyBundle.L4Rule findS192RuleForProbe(
-            AuthoringPolicyBundle bundle, S192ProbeFacts probe) {
-        if (bundle == null || bundle.l4Rules.isEmpty()) {
-            return null;
-        }
-        if (probe != null && probe.present) {
-            for (AuthoringPolicyBundle.L4Rule candidate : bundle.l4Rules) {
-                int family = candidate.family == AuthoringPolicyBundle.IpFamily.IPV4
-                        ? PRODUCT_L4_IP_FAMILY_IPV4 : PRODUCT_L4_IP_FAMILY_IPV6;
-                if (family == probe.ipFamily && candidate.ipProtocol == probe.ipProtocol) {
-                    return candidate;
-                }
-            }
-        }
-        return bundle.l4Rules.get(0);
-    }
-
-    private static long wireS192IfIndex(int ifIndex) {
-        return ifIndex == 0 ? PRODUCT_UINT32_MAX : Integer.toUnsignedLong(ifIndex);
-    }
-
-    private static String s192PolicyCase(int family, int protocol) {
-        if (family == PRODUCT_L4_IP_FAMILY_IPV4 && protocol == PRODUCT_L4_IP_PROTOCOL_TCP) {
-            return "ipv4-tcp";
-        }
-        if (family == PRODUCT_L4_IP_FAMILY_IPV4 && protocol == PRODUCT_L4_IP_PROTOCOL_UDP) {
-            return "ipv4-udp";
-        }
-        if (family == PRODUCT_L4_IP_FAMILY_IPV6 && protocol == PRODUCT_L4_IP_PROTOCOL_TCP) {
-            return "ipv6-tcp";
-        }
-        if (family == PRODUCT_L4_IP_FAMILY_IPV6 && protocol == PRODUCT_L4_IP_PROTOCOL_UDP) {
-            return "ipv6-udp";
-        }
-        return "unknown";
-    }
-
-    private static String s192ActionName(int action) {
-        if (action == PRODUCT_POLICY_VERDICT_DROP) {
-            return "drop";
-        }
-        if (action == PRODUCT_POLICY_VERDICT_PASS_NEXT) {
-            return "allow";
-        }
-        return "none";
-    }
-
-    private static String s192NoMatchReasonName(int reason) {
-        switch (reason) {
-            case 0:
-                return "none";
-            case 1:
-                return "unknown_uid";
-            case 2:
-                return "unsupported_family";
-            case 3:
-                return "unsupported_protocol";
-            case 4:
-                return "l4_unavailable";
-            case 5:
-                return "unsupported_direction";
-            case 6:
-                return "no_subject";
-            case 7:
-                return "no_rule";
-            default:
-                return "unknown";
-        }
-    }
-
-    private static String s192PropertyToken(String value) {
-        return RuntimeEvidenceFormatter.propertyToken(value);
-    }
-
-    private S192ProbeFacts readLatestS192Probe() {
-        File tcp = new File(getFilesDir(), DEBUG_TRAFFIC_PROBE_RESULT);
-        File udp = new File(getFilesDir(), DEBUG_UDP_TRAFFIC_PROBE_RESULT);
-        File selected = null;
-        if (tcp.isFile()) {
-            selected = tcp;
-        }
-        if (udp.isFile() && (selected == null
-                || udp.lastModified() >= selected.lastModified())) {
-            selected = udp;
-        }
-        if (selected == null) {
-            return S192ProbeFacts.absent();
-        }
-        Properties values = new Properties();
-        try (FileInputStream input = new FileInputStream(selected)) {
-            values.load(input);
-        } catch (IOException | IllegalArgumentException error) {
-            return S192ProbeFacts.absent();
-        }
-        String host = values.getProperty("host", "");
-        int family = host.indexOf(':') >= 0 ? PRODUCT_L4_IP_FAMILY_IPV6
-                : host.isEmpty() ? 0 : PRODUCT_L4_IP_FAMILY_IPV4;
-        int protocol = selected == udp ? PRODUCT_L4_IP_PROTOCOL_UDP
-                : PRODUCT_L4_IP_PROTOCOL_TCP;
-        int sourcePort = parseS192Port(values.getProperty("sourcePort"));
-        int destinationPort = parseS192Port(values.getProperty("port"));
-        int uid = parseFixedInt(values.getProperty("uid"), -1);
-        boolean bindToVpn = "true".equalsIgnoreCase(
-                values.getProperty("bindToVpn", "false"));
-        String result = values.getProperty("result", "");
-        String identity = selected.getName() + "|" + selected.lastModified() + "|"
-                + selected.length() + "|" + values.getProperty("nonce", "") + "|"
-                + host + "|" + sourcePort + "|" + destinationPort + "|" + uid + "|"
-                + bindToVpn + "|" + result;
-        return new S192ProbeFacts(true, family, protocol, sourcePort, destinationPort,
-                uid, host, result, bindToVpn, s192PropertyToken(identity));
-    }
-
-    private static int parseS192Port(String value) {
-        int port = parseFixedInt(value, -1);
-        return port >= 0 && port <= 65535 ? port : -1;
-    }
-
-    private static final class S192ProbeFacts {
-        final boolean present;
-        final int ipFamily;
-        final int ipProtocol;
-        final int sourcePort;
-        final int destinationPort;
-        final int uid;
-        final String host;
-        final String result;
-        final boolean bindToVpn;
-        final String identity;
-
-        S192ProbeFacts(boolean present, int ipFamily, int ipProtocol,
-                       int sourcePort, int destinationPort, int uid,
-                       String host, String result, boolean bindToVpn, String identity) {
-            this.present = present;
-            this.ipFamily = ipFamily;
-            this.ipProtocol = ipProtocol;
-            this.sourcePort = sourcePort;
-            this.destinationPort = destinationPort;
-            this.uid = uid;
-            this.host = host;
-            this.result = result;
-            this.bindToVpn = bindToVpn;
-            this.identity = identity == null ? "" : identity;
-        }
-
-        static S192ProbeFacts absent() {
-            return new S192ProbeFacts(false, 0, 0, -1, -1, -1,
-                    "", "", false, "");
-        }
-    }
-
-    private void writeS190VpnNetworkGateStatus(RuntimeControlNative.Status status,
-                                               String stage,
-                                               String errorCode,
-                                               String errorMessage) {
-        RuntimeProfile profile = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        if (profile != RuntimeProfile.VPN) {
-            return;
-        }
-        RuntimeControlFdClient.AttachResult nativeStatus = RuntimeControlFdClient.callJson(
-                190, "VPN_TUN.STATUS", new JSONObject());
-        JSONObject result = nativeStatus.ok ? nativeStatus.result : new JSONObject();
-        long statusGeneration = status == null ? generation : status.generation;
-        long requestedRevision = status == null ? 0L : status.policyRequestedRevision;
-        long activeRevision = status == null ? 0L : status.policyActiveRevision;
-        long policyGeneration = status == null ? 0L : status.policyGeneration;
-        long worker0Revision = status == null ? 0L : status.policyWorker0Revision;
-        long worker1Revision = status == null ? 0L : status.policyWorker1Revision;
-        boolean revisionMatch = requestedRevision > 0L && requestedRevision == activeRevision;
-        boolean generationMatch = status != null && status.policyGenerationMatch
-                && policyGeneration == statusGeneration && statusGeneration > 0L;
-        boolean workerRevisionMatch = activeRevision > 0L
-                && worker0Revision == activeRevision
-                && worker1Revision == activeRevision
-                && status != null && !status.policyMixedRevision;
-        boolean gateSnapshot = status != null
-                && !status.policySnapshotEmpty
-                && status.policyDefaultPass
-                && status.policyL4RuleCount == 0
-                && status.policyGateSubjectUid >= 0
-                && status.policyGateNetworkContext
-                == AuthoringPolicyBundle.NetworkContextId.VPN.wireId
-                && status.policyGateReasonId > 0
-                && status.policyGateRuleId > 0L
-                && status.policyGateClaimCount == (status.policyGateBlocked ? 1 : 0);
-        boolean dropRecorded = status != null
-                && status.policyDropRecords > 0L
-                && status.policyLastDropRevision == status.policyActiveRevision
-                && status.policyLastDropRuleId == status.policyGateRuleId
-                && status.policyLastDropCompletionAttempts == 1L
-                && status.policyLastDropUid == status.policyGateSubjectUid
-                && status.policyLastDropNetworkContext == status.policyGateNetworkContext
-                && status.policyLastDropReasonId == status.policyGateReasonId
-                && status.policyLastDropUidKnown
-                && status.policyLastDropVerdict == PRODUCT_POLICY_VERDICT_DROP
-                && status.policyLastDropWinner == PRODUCT_NETWORK_GATE_WINNER_NETWORK_GATE;
-        int packetOriginCode = vpnPolicyDropPacketOriginCode(status, result);
-        boolean vpnAdapterPolicyDropCompletion = dropRecorded
-                && packetOriginCode == 1
-                && status.vpnTunIngressPackets > 0L;
-        String rustProductStore = policyStoreEvidencePath(status,
-                "product-policy/network-gate-intent.properties");
-        String code = errorCode == null ? "" : errorCode;
-        String detail = errorMessage == null ? "" : errorMessage;
-        String text = "schema=s190-vpn-network-gate/v1"
-                + "\nstage=" + BoundedText.value(stage, RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\nprofile=vpn"
-                + "\nstate=" + (code.isEmpty() ? "running" : "error")
-                + "\nerrorCode=" + code
-                + "\nerrorMessage=" + BoundedText.value(detail,
-                RuntimeSnapshot.MAX_TEXT_LENGTH)
-                + "\ngeneration=" + statusGeneration
-                + "\nrequested_revision=" + requestedRevision
-                + "\nactive_revision=" + activeRevision
-                + "\nrevision_match=" + revisionMatch
-                + "\npolicy_generation=" + policyGeneration
-                + "\ngeneration_match=" + generationMatch
-                + "\npolicy_snapshot_hash=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policySnapshotHash))
-                + "\npolicy_snapshot_identity=" + (status == null ? ""
-                : status.policySnapshotIdentity)
-                + "\npolicy_snapshot_empty=" + (status != null
-                && status.policySnapshotEmpty)
-                + "\npolicy_default_pass=" + (status != null
-                && status.policyDefaultPass)
-                + "\ngate_snapshot=" + gateSnapshot
-                + "\ngate_claim_count=" + (status == null ? 0
-                : status.policyGateClaimCount)
-                + "\nl4_rule_count=" + (status == null ? 0 : status.policyL4RuleCount)
-                + "\ngate_subject_uid=" + (status == null ? 0
-                : status.policyGateSubjectUid)
-                + "\ngate_network_context=" + (status == null ? 0
-                : status.policyGateNetworkContext)
-                + "\ngate_blocked=" + (status != null && status.policyGateBlocked)
-                + "\ngate_rule_id=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policyGateRuleId))
-                + "\ngate_reason_id=" + (status == null ? 0
-                : status.policyGateReasonId)
-                + "\nworker0_revision=" + worker0Revision
-                + "\nworker1_revision=" + worker1Revision
-                + "\nworker_revision_match=" + workerRevisionMatch
-                + "\npolicy_mixed_revision=" + (status != null
-                && status.policyMixedRevision)
-                + "\nsubmission_status_code=" + (status == null ? -1
-                : status.policyLastApplyStatusCode)
-                + "\noperation_status_code=" + (status == null ? -1 : status.code)
-                + "\nartifact_match=" + (status != null && status.policyArtifactMatch)
-                + "\npolicy_drop_records=" + (status == null ? 0L
-                : status.policyDropRecords)
-                + "\npolicy_last_drop_revision=" + (status == null ? 0L
-                : status.policyLastDropRevision)
-                + "\npolicy_last_drop_rule_id=" + (status == null ? "0"
-                : Long.toUnsignedString(status.policyLastDropRuleId))
-                + "\npolicy_last_drop_completion_attempts=" + (status == null ? 0L
-                : status.policyLastDropCompletionAttempts)
-                + "\npolicy_last_drop_uid=" + (status == null ? 0
-                : status.policyLastDropUid)
-                + "\npolicy_last_drop_network_context=" + (status == null ? 0
-                : status.policyLastDropNetworkContext)
-                + "\npolicy_last_drop_reason_id=" + (status == null ? 0
-                : status.policyLastDropReasonId)
-                + "\npolicy_last_drop_verdict=" + (status == null ? 0
-                : status.policyLastDropVerdict)
-                + "\npolicy_last_drop_winner=" + (status == null ? 0
-                : status.policyLastDropWinner)
-                + "\npolicy_last_drop_uid_known=" + (status != null
-                && status.policyLastDropUidKnown)
-                + "\npolicy_last_drop_packet_origin=" + (status == null ? ""
-                : vpnPacketOriginName(packetOriginCode))
-                + "\npolicy_last_drop_packet_origin_code=" + (status == null ? 0
-                : packetOriginCode)
-                + "\npolicy_drop_recorded=" + dropRecorded
-                + "\nexpected_policy_last_drop_verdict=" + PRODUCT_POLICY_VERDICT_DROP
-                + "\nexpected_policy_last_drop_winner="
-                + PRODUCT_NETWORK_GATE_WINNER_NETWORK_GATE
-                + "\nexpected_policy_last_drop_packet_origin=1"
-                + "\npolicy_stage=network_gate"
-                + "\npolicy_winner=network_gate"
-                + "\npolicy_verdict=drop"
-                + "\npolicy_drop_reason=policy_gate"
-                + "\nvpn_policy_hint_subject_uid="
-                + result.optLong("policySubjectUid", -1L)
-                + "\nvpn_policy_hint_network_context="
-                + result.optLong("policyNetworkContext", 0L)
-                + "\nvpn_tun_status_available=" + (nativeStatus.ok ? "1" : "0")
-                + "\nvpn_tun_fd_attached=" + result.optLong("vpnTunFdAttached", 0L)
-                + "\nvpn_direct_tcp4_socket_attached="
-                + result.optLong("vpnDirectTcp4SocketAttached", 0L)
-                + "\nvpn_direct_tcp4_protect_succeeded="
-                + result.optLong("vpnDirectTcp4ProtectSucceeded", 0L)
-                + "\nvpn_direct_tcp4_bind_succeeded="
-                + result.optLong("vpnDirectTcp4BindSucceeded", 0L)
-                + "\nvpn_tun_ingress_packets=" + (status == null ? 0L
-                : status.vpnTunIngressPackets)
-                + "\nvpn_tun_tcp4_tun_origin_packets="
-                + result.optLong("vpnTunTcp4TunOriginPackets", 0L)
-                + "\nvpn_flow_stack_admissions=" + (status == null ? 0L
-                : status.vpnFlowStackAdmissions)
-                + "\nvpn_direct_tcp4_connect_attempts="
-                + result.optLong("vpnDirectTcp4ConnectAttempts", 0L)
-                + "\nvpn_direct_tcp4_connect_succeeded="
-                + result.optLong("vpnDirectTcp4ConnectSucceeded", 0L)
-                + "\nvpn_direct_tcp4_payload_bytes_from_tun="
-                + result.optLong("vpnDirectTcp4PayloadBytesFromTun", 0L)
-                + "\nvpn_direct_tcp4_socket_write_completions="
-                + result.optLong("vpnDirectTcp4SocketWriteCompletions", 0L)
-                + "\nvpn_direct_tcp4_socket_read_packets="
-                + result.optLong("vpnDirectTcp4SocketReadPackets", 0L)
-                + "\nvpn_direct_tcp4_return_packets="
-                + result.optLong("vpnDirectTcp4ReturnPackets", 0L)
-                + "\nvpn_direct_tcp4_tun_write_completions="
-                + result.optLong("vpnDirectTcp4TunWriteCompletions", 0L)
-                + "\nvpn_direct_tcp4_transport_failed="
-                + result.optLong("vpnDirectTcp4TransportFailed", 0L)
-                + "\nvpn_flow_stack_return_provenance_packets="
-                + (status == null ? 0L : status.vpnFlowStackReturnProvenancePackets)
-                + "\nvpn_tun_write_completions=" + (status == null ? 0L
-                : status.vpnTunWriteCompletions)
-                + "\nvpn_infrastructure_faults=" + (status == null ? 0L
-                : status.vpnInfrastructureFaults)
-                + "\nvpn_duplicate_or_stale_drops=" + (status == null ? 0L
-                : status.vpnDuplicateOrStaleDrops)
-                + "\nvpn_adapter_policy_drop_completion="
-                + vpnAdapterPolicyDropCompletion
-                + "\nadapter_completion_separate=vpn_tun_and_flow_stack_counters"
-                + "\ntransport_outcome_separate=direct_socket_counters"
-                + "\nphysical_nfqueue_completion=false"
-                + "\nroot_vpn_shared_product_store=true"
-                + "\nrust_product_store=" + rustProductStore
-                + "\nrust_product_store_single_writer=true"
-                + "\nui_policy_authority=false"
-                + "\nvpp_policy_authority=false"
-                + "\nartifact_id=" + (status == null ? "" : status.artifactId)
-                + "\napi_identity=" + (status == null ? "" : status.apiIdentity)
-                + "\nvpp_revision=" + (status == null ? "" : status.vppRevision)
-                + "\n";
-        writeBestEffortEvidenceFile(S190_VPN_NETWORK_GATE_STATUS, text);
-    }
-
     private boolean s187WorkerCoreConfigMatches(RuntimeControlNative.Status status) {
         if (status == null || activeWorkerPlacement == null) {
             return false;
@@ -5180,14 +2483,6 @@ public final class RuntimeService extends VpnService {
         } catch (NumberFormatException ignored) {
             return fallback;
         }
-    }
-
-    private void writeS194PolicyMutationFaultStatus(String mode, boolean armed,
-                                                     RuntimeControlNative.Status status,
-                                                     String error) {
-        String text = RuntimeEvidenceFormatter.policyMutationFault(
-                mode, armed, status, generation, error);
-        writeBestEffortEvidenceFile(S194_POLICY_MUTATION_FAULT_STATUS, text);
     }
 
     private void manageRuleImport(String nonce, int operation, long expectedSaved) {
@@ -6662,7 +3957,6 @@ public final class RuntimeService extends VpnService {
             clearProfileHandles();
             boolean published = publish(RuntimeSnapshot.stopped(
                     current.profile, current.generation));
-            writeS192L4MatrixStatus(null, "stopped", "", "");
             stopRequested = false;
             if (stopService && foregroundStarted) {
                 stopForeground(true);
@@ -6737,7 +4031,6 @@ public final class RuntimeService extends VpnService {
         boolean published = publish(destroying
                 ? RuntimeSnapshot.stoppedAfter(snapshot)
                 : RuntimeSnapshot.stopped(selected, generation));
-        writeS192L4MatrixStatus(null, "stopped", "", "");
         stopRequested = false;
         if (stopService && foregroundStarted && !persistenceGate.isPersistenceUnavailable()) {
             stopForeground(true);
@@ -6950,10 +4243,8 @@ public final class RuntimeService extends VpnService {
         }
         appendLog("vpn_tun_control_ready=ok");
         int rawFd = session.releaseFd();
-        VpnPolicyHints policyHints = currentVpnPolicyHints();
         RuntimeControlFdClient.AttachResult result =
-                RuntimeControlFdClient.attachVpnTun(rawFd, session.ipv6Enabled,
-                        policyHints.subjectUid, policyHints.networkContext);
+                RuntimeControlFdClient.attachVpnTun(rawFd, session.ipv6Enabled);
         if (!result.ok) {
             appendLog("vpn_tun_control_attach=failed code=" + result.errorCode
                     + " message=" + result.errorMessage);
@@ -6967,59 +4258,8 @@ public final class RuntimeService extends VpnService {
             return false;
         }
         appendLog("vpn_tun_control_attach=ok adapter=" + result.adapter
-                + " ipv6Enabled=" + result.ipv6Enabled
-                + " policySubjectUid=" + policyHints.subjectUid
-                + " networkContext=" + policyHints.networkContext);
+                + " ipv6Enabled=" + result.ipv6Enabled);
         return true;
-    }
-
-    private VpnPolicyHints currentVpnPolicyHints() {
-        if (productBackend == null) {
-            return VpnPolicyHints.none();
-        }
-        ProductStateSnapshot state = productBackend.productState();
-        if (state == null || state.authoringPolicyBundle == null) {
-            return VpnPolicyHints.none();
-        }
-        for (AuthoringPolicyBundle.NetworkGateRule rule
-                : state.authoringPolicyBundle.gateMatrix) {
-            if (rule.networkContext == AuthoringPolicyBundle.NetworkContextId.VPN) {
-                return new VpnPolicyHints(rule.subjectId.uid,
-                        rule.networkContext.wireId);
-            }
-        }
-        // A complete L4 bundle is also authoritative for the TUN handoff
-        // when no VPN Gate exists. Prefer an explicitly VPN-scoped rule, then
-        // retain the bundle's first deterministic UID/context for policies
-        // intentionally evaluated in wifi or mobile context on VPN traffic.
-        for (AuthoringPolicyBundle.L4Rule rule : state.authoringPolicyBundle.l4Rules) {
-            if (rule.networkContext == AuthoringPolicyBundle.NetworkContextId.VPN) {
-                return new VpnPolicyHints(rule.subjectId.uid,
-                        rule.networkContext.wireId);
-            }
-        }
-        if (!state.authoringPolicyBundle.l4Rules.isEmpty()) {
-            AuthoringPolicyBundle.L4Rule rule = state.authoringPolicyBundle.l4Rules.get(0);
-            if (rule.networkContext != null) {
-                return new VpnPolicyHints(rule.subjectId.uid,
-                        rule.networkContext.wireId);
-            }
-        }
-        return VpnPolicyHints.none();
-    }
-
-    private static final class VpnPolicyHints {
-        final int subjectUid;
-        final int networkContext;
-
-        private VpnPolicyHints(int subjectUid, int networkContext) {
-            this.subjectUid = subjectUid;
-            this.networkContext = networkContext;
-        }
-
-        static VpnPolicyHints none() {
-            return new VpnPolicyHints(-1, 0);
-        }
     }
 
     private boolean attachVpnTunSessionForProductCore(VpnTunPlatformSession session) {
@@ -7236,34 +4476,69 @@ public final class RuntimeService extends VpnService {
         return true;
     }
 
-    private boolean persistSelectedProductProfile(RuntimeProfile profile) {
-        if (productBackend == null) {
-            return true;
+    private final class ProductProfileRequest implements Runnable {
+        private final RuntimeProfile profile;
+        private final ResultReceiver reply;
+        private final int startId;
+
+        ProductProfileRequest(RuntimeProfile profile, ResultReceiver reply, int startId) {
+            this.profile = profile;
+            this.reply = reply;
+            this.startId = startId;
         }
-        ProductStore.MutationResult result = productBackend.selectRuntimeProfile(profile);
-        if (result.persisted) {
-            appendLog("product_state=profile_selected profile=" + profile.wireName);
-            return true;
+
+        @Override
+        public void run() {
+            if (destroying) {
+                cancel();
+            } else {
+                handleProductProfile(profile, reply, startId);
+            }
         }
-        publishError(result.errorCode.isEmpty() ? "product_state_persistence_failed"
-                        : result.errorCode,
-                result.errorMessage.isEmpty()
-                        ? "selected runtime profile could not be persisted"
-                        : result.errorMessage,
-                currentMayBeActive(), currentPid());
-        return false;
+
+        void cancel() {
+            replyProductProfile(reply, null, productProfileFailureCode(profile));
+        }
     }
 
-    private void selectProductProfile(RuntimeProfile profile) {
-        if (persistSelectedProductProfile(profile)) {
-            appendLog("product_control=profile_select profile=" + profile.wireName);
+    private static String productProfileFailureCode(RuntimeProfile profile) {
+        return profile == null ? "product_profile_read_failed" : "product_state_persistence_failed";
+    }
+
+    private void handleProductProfile(RuntimeProfile profile, ResultReceiver reply, int startId) {
+        try {
+            RuntimeProfile selected;
+            if (profile == null) {
+                selected = RuntimeProfilePreference.read(getFilesDir(), snapshot.profile);
+            } else {
+                RuntimeProfilePreference.write(getFilesDir(), profile);
+                selected = profile;
+                appendLog("product_control=profile_select profile=" + profile.wireName);
+            }
+            replyProductProfile(reply, selected, null);
+        } catch (IOException error) {
+            String code = productProfileFailureCode(profile);
+            appendLog("product_control=" + code + " detail=" + error.getMessage());
+            replyProductProfile(reply, null, code);
+        } finally {
+            if (startId == latestStartId) stopIfInactive(startId);
         }
-        refreshProductCatalogProjection("profile_select");
-        stopIfInactive();
+    }
+
+    private static void replyProductProfile(ResultReceiver reply, RuntimeProfile profile,
+                                            String error) {
+        if (reply == null) return;
+        Bundle values = new Bundle();
+        if (error == null) {
+            values.putString(RuntimeControlProtocol.EXTRA_PROFILE, profile.wireName);
+        } else {
+            values.putString(RuntimeControlProtocol.EXTRA_PROFILE_ERROR, error);
+        }
+        reply.send(error == null ? Activity.RESULT_OK : Activity.RESULT_CANCELED, values);
     }
 
     private void setProductNetworkGate(ApplicationSubjectId subjectId,
-                                       AuthoringPolicyBundle.NetworkContextId context,
+                                       NetworkContextId context,
                                        boolean blocked) {
         final String path = "product-state/complete-rule-config.properties";
         RuntimeControlNative.Session session = productCoreSession;
@@ -7282,32 +4557,6 @@ public final class RuntimeService extends VpnService {
         } catch (RuntimeException error) {
             writeBestEffortEvidenceFile(path, "error=network_disable_request_failed\n");
         }
-    }
-
-    private void refreshProductCatalogProjection(String reason) {
-        if (productBackend == null) {
-            return;
-        }
-        ProductCatalogFormatter.Projection projection =
-                productBackend.refreshProductCatalogProjection();
-        appendLog("product_catalog_projection=" + projection.catalogStatus
-                + " reason=" + reason
-                + " entries=" + projection.catalogEntryCount
-                + (projection.errorCode.isEmpty() ? "" : " error=" + projection.errorCode)
-                + ("valid".equals(projection.productStateStatus)
-                        || "missing".equals(projection.productStateStatus) ? ""
-                        : " product_state=" + projection.productStateStatus
-                                + " product_error=" + projection.productStateErrorCode));
-    }
-
-    private void publishProductMutationFailure(String fallbackCode,
-                                               ProductStore.MutationResult result,
-                                               String fallbackMessage) {
-        publishError(result == null || result.errorCode.isEmpty()
-                        ? fallbackCode : result.errorCode,
-                result == null || result.errorMessage.isEmpty()
-                        ? fallbackMessage : result.errorMessage,
-                currentMayBeActive(), currentPid());
     }
 
     /**
@@ -7409,36 +4658,6 @@ public final class RuntimeService extends VpnService {
         String normalized = normalizeVpnFaultMode(mode);
         vpnFaultMode = normalized;
         appendLog("debug vpn fault mode=" + normalized);
-    }
-
-    private void setPolicyMutationFaultMode(String mode) {
-        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
-            appendLog("ignored Product policy mutation fault seam in non-debug build");
-            return;
-        }
-        String requested = mode == null ? "" : mode.trim();
-        String normalized = normalizePolicyMutationFaultMode(requested);
-        if (!requested.isEmpty() && !"none".equals(requested) && normalized.isEmpty()) {
-            appendLog("ignored Product policy mutation fault mode=" + requested);
-            writeS194PolicyMutationFaultStatus(requested, false, null,
-                    "unsupported debug policy mutation fault mode");
-            return;
-        }
-        RuntimeControlNative.Session session = productCoreSession;
-        if (session == null || session.generation() != generation || !session.isConnected()) {
-            appendLog("Product policy mutation fault has no active session mode=" + normalized);
-            writeS194PolicyMutationFaultStatus(normalized, false, null,
-                    "Product Core session is unavailable for fault arming");
-            return;
-        }
-        RuntimeControlNative.Status status = session.setPolicyMutationFaultMode(normalized);
-        boolean armed = !normalized.isEmpty() && status != null && status.code == 0;
-        String error = status == null || status.code == 0 ? ""
-                : ProductCoreLifecycle.failureCode(status);
-        writeS194PolicyMutationFaultStatus(normalized, armed, status, error);
-        appendLog("debug Product policy mutation fault mode=" + normalized
-                + " armed=" + armed + " code=" + (status == null ? -1 : status.code)
-                + " generation=" + generation);
     }
 
     private boolean vpnFaultModeIs(String mode) {
@@ -7553,18 +4772,6 @@ public final class RuntimeService extends VpnService {
             default:
                 return "";
         }
-    }
-
-    private static String normalizePolicyMutationFaultMode(String mode) {
-        String value = mode == null ? "" : mode.trim();
-        if (value.isEmpty() || "none".equals(value)) {
-            return "";
-        }
-        if ("bundle_callback_omission".equals(value)
-                || "bundle_pre_submit_not_sent".equals(value)) {
-            return value;
-        }
-        return "";
     }
 
     private static String normalizeVpnFaultEvent(String event) {
@@ -8627,11 +5834,16 @@ public final class RuntimeService extends VpnService {
                 lifecycle.shutdown();
             }
         };
-        // Destruction supersedes queued queries/starts. Drop those stale
-        // requests so a bounded lifecycle queue always retains room for the
-        // teardown barrier; an in-flight task remains serialized ahead of it.
+        // Make room for the teardown barrier without losing preference receipts.
+        // A task already taken by the worker remains serialized ahead of teardown.
         if (lifecycle instanceof ThreadPoolExecutor) {
-            ((ThreadPoolExecutor) lifecycle).getQueue().clear();
+            ArrayList<Runnable> discarded = new ArrayList<>();
+            ((ThreadPoolExecutor) lifecycle).getQueue().drainTo(discarded);
+            for (Runnable task : discarded) {
+                if (task instanceof ProductProfileRequest) {
+                    ((ProductProfileRequest) task).cancel();
+                }
+            }
         }
         if (!enqueueLifecycle(teardown)) {
             appendLog("lifecycle_teardown_rejected");

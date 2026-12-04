@@ -25,32 +25,6 @@ extern "C" {
 #define SAKAMOTO_PRODUCT_ERROR_DETAIL_MAX UINT32_C(128)
 #define SAKAMOTO_PRODUCT_POLICY_IDENTITY_MAX UINT32_C(96)
 
-/*
- * SAKAMOTO-192 policy-bundle ABI.  The legacy ProductPolicySnapshot below is
- * intentionally unchanged for S188-S191 callers.  New callers use one
- * versioned, fixed-capacity successor snapshot instead of applying rules one
- * at a time.
- */
-#define SAKAMOTO_PRODUCT_POLICY_BUNDLE_ABI_VERSION UINT32_C(1)
-#define SAKAMOTO_PRODUCT_POLICY_BUNDLE_MAX_GATE_ENTRIES UINT32_C(64)
-#define SAKAMOTO_PRODUCT_POLICY_BUNDLE_MAX_L4_ENTRIES UINT32_C(64)
-#define SAKAMOTO_PRODUCT_POLICY_BUNDLE_MAX_L4_RULES \
-  SAKAMOTO_PRODUCT_POLICY_BUNDLE_MAX_L4_ENTRIES
-#define SAKAMOTO_PRODUCT_POLICY_BUNDLE_MAX_RULE_ENTRIES UINT32_C(128)
-#define SAKAMOTO_PRODUCT_POLICY_BUNDLE_FORMAT "sakamoto-policy-bundle/v1"
-
-#define SAKAMOTO_PRODUCT_POLICY_RULE_KIND_GATE UINT32_C(1)
-#define SAKAMOTO_PRODUCT_POLICY_RULE_KIND_L4 UINT32_C(2)
-#define SAKAMOTO_PRODUCT_POLICY_IP_FAMILY_IPV4 UINT32_C(4)
-#define SAKAMOTO_PRODUCT_POLICY_IP_FAMILY_IPV6 UINT32_C(6)
-#define SAKAMOTO_PRODUCT_POLICY_IP_PROTOCOL_TCP UINT32_C(6)
-#define SAKAMOTO_PRODUCT_POLICY_IP_PROTOCOL_UDP UINT32_C(17)
-#define SAKAMOTO_PRODUCT_POLICY_DIRECTION_INPUT UINT32_C(1)
-#define SAKAMOTO_PRODUCT_POLICY_DIRECTION_OUTPUT UINT32_C(3)
-#define SAKAMOTO_PRODUCT_POLICY_ACTION_PASS_NEXT UINT32_C(1)
-#define SAKAMOTO_PRODUCT_POLICY_ACTION_DROP UINT32_C(2)
-#define SAKAMOTO_PRODUCT_POLICY_IFINDEX_ANY UINT32_MAX
-
 typedef struct {
   const uint8_t *data;
   uint32_t length;
@@ -70,108 +44,13 @@ typedef struct {
 #define SAKAMOTO_PRODUCT_UNKNOWN_TAG UINT32_C(10)
 /* Appended after the original tag set to preserve existing numeric values. */
 #define SAKAMOTO_PRODUCT_DISCONNECT_FAILED UINT32_C(11)
+/* Reserved legacy status tags retain their wire values. */
 #define SAKAMOTO_PRODUCT_POLICY_STORE_FAILED UINT32_C(12)
 #define SAKAMOTO_PRODUCT_POLICY_APPLY_FAILED UINT32_C(13)
-/* A policy request crossed the VAPI submission boundary without a
- * trustworthy terminal reply.  Reconcile this through the durable mutation
- * fence before issuing another policy mutation. */
+/* A submitted rule mutation has no trustworthy reply. Query a new session. */
 #define SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN UINT32_C(14)
-/* A durable unknown mutation fence blocks dependent mutations on this
- * generation until a fresh-generation status readback reconciles it. */
+/* Reserved legacy status tag. */
 #define SAKAMOTO_PRODUCT_POLICY_MUTATION_FENCED UINT32_C(15)
-
-/* Debug-only, one-shot typed mutation fault controls.  These values are
- * control-plane test inputs, not policy outcome tags. */
-#define SAKAMOTO_PRODUCT_POLICY_MUTATION_FAULT_NONE UINT32_C(0)
-#define SAKAMOTO_PRODUCT_POLICY_MUTATION_FAULT_OMIT_CALLBACK UINT32_C(1)
-#define SAKAMOTO_PRODUCT_POLICY_MUTATION_FAULT_PRE_SUBMIT_NOT_SENT UINT32_C(2)
-
-typedef struct {
-  uint32_t schema_version;
-  uint32_t reserved;
-  uint64_t requested_revision;
-  uint64_t snapshot_hash;
-  uint32_t snapshot_empty;
-  uint32_t default_pass;
-  uint32_t gate_claim_count;
-  uint32_t l4_rule_count;
-  uint32_t gate_subject_uid;
-  uint32_t gate_network_context;
-  uint32_t gate_blocked;
-  uint32_t gate_reason_id;
-  uint64_t gate_rule_id;
-  uint32_t l4_subject_uid;
-  uint32_t l4_network_context;
-  uint32_t l4_ip_family;
-  uint32_t l4_ip_protocol;
-  uint32_t l4_direction;
-  uint32_t l4_action;
-  uint32_t l4_source_prefix_len;
-  uint32_t l4_destination_prefix_len;
-  uint32_t l4_source_port_first;
-  uint32_t l4_source_port_last;
-  uint32_t l4_destination_port_first;
-  uint32_t l4_destination_port_last;
-  uint32_t l4_priority;
-  uint32_t l4_order;
-  uint32_t l4_reason_id;
-  uint32_t l4_reserved;
-  uint64_t l4_rule_id;
-  uint8_t l4_source_address[16];
-  uint8_t l4_destination_address[16];
-  char snapshot_identity[SAKAMOTO_PRODUCT_POLICY_IDENTITY_MAX];
-} sakamoto_product_policy_snapshot_t;
-
-/* One typed rule entry in a complete policy successor.  Gate entries use
- * rule_kind=GATE and leave L4-only fields at zero; L4 entries use
- * rule_kind=L4 and populate the full match tuple.  L4 IPv4 addresses follow
- * the PacketFacts canonical shape (network-order bytes 0..3, bytes 4..15
- * zero); the legacy scalar snapshot above retains its S191 tail placement.
- * ifindex=SAKAMOTO_PRODUCT_POLICY_IFINDEX_ANY is the interface wildcard.
- * The fixed arrays in the bundle make the upper bound part of the ABI rather
- * than an allocation convention. */
-typedef struct {
-  uint32_t subject_uid;
-  uint32_t network_context;
-  uint32_t ifindex;
-  uint32_t rule_kind;
-  uint32_t ip_family;
-  uint32_t ip_protocol;
-  uint32_t direction;
-  uint32_t action;
-  uint32_t enabled;
-  uint32_t source_prefix_len;
-  uint32_t destination_prefix_len;
-  uint32_t source_port_first;
-  uint32_t source_port_last;
-  uint32_t destination_port_first;
-  uint32_t destination_port_last;
-  uint32_t priority;
-  uint32_t order;
-  uint32_t reason_id;
-  uint32_t reserved;
-  uint64_t rule_id;
-  uint8_t source_address[16];
-  uint8_t destination_address[16];
-} sakamoto_product_policy_rule_entry_t;
-
-/* Complete immutable Gate + L4 runtime snapshot.  struct_size is checked at
- * the typed boundary so an append-only future ABI cannot be misread as v1. */
-typedef struct {
-  uint32_t abi_version;
-  uint32_t struct_size;
-  uint64_t requested_revision;
-  uint64_t snapshot_hash;
-  uint32_t gate_entry_count;
-  uint32_t l4_rule_count;
-  uint32_t default_pass;
-  uint32_t reserved;
-  char snapshot_identity[SAKAMOTO_PRODUCT_POLICY_IDENTITY_MAX];
-  sakamoto_product_policy_rule_entry_t gate_entries[
-    SAKAMOTO_PRODUCT_POLICY_BUNDLE_MAX_GATE_ENTRIES];
-  sakamoto_product_policy_rule_entry_t l4_entries[
-    SAKAMOTO_PRODUCT_POLICY_BUNDLE_MAX_L4_ENTRIES];
-} sakamoto_product_policy_bundle_t;
 
 typedef struct {
   uint32_t abi_version;
@@ -336,24 +215,6 @@ typedef struct {
 #if defined(__cplusplus)
 static_assert(sizeof(sakamoto_product_bytes_t) == 16U,
               "product bytes ABI changed");
-static_assert(sizeof(sakamoto_product_policy_snapshot_t) == 264U,
-              "product policy snapshot ABI changed");
-static_assert(sizeof(sakamoto_product_policy_rule_entry_t) == 120U,
-              "product policy rule entry ABI changed");
-static_assert(offsetof(sakamoto_product_policy_rule_entry_t, rule_id) == 80U,
-              "product policy rule entry identity offset changed");
-static_assert(offsetof(sakamoto_product_policy_rule_entry_t, source_address) == 88U,
-              "product policy source address offset changed");
-static_assert(offsetof(sakamoto_product_policy_rule_entry_t, destination_address) == 104U,
-              "product policy destination address offset changed");
-static_assert(sizeof(sakamoto_product_policy_bundle_t) == 15496U,
-              "product policy bundle ABI changed");
-static_assert(offsetof(sakamoto_product_policy_bundle_t, snapshot_identity) == 40U,
-              "product policy bundle identity offset changed");
-static_assert(offsetof(sakamoto_product_policy_bundle_t, gate_entries) == 136U,
-              "product policy bundle Gate offset changed");
-static_assert(offsetof(sakamoto_product_policy_bundle_t, l4_entries) == 7816U,
-              "product policy bundle L4 offset changed");
 static_assert(offsetof(sakamoto_product_status_t, generation) == 16U,
               "product status generation ABI changed");
 static_assert(offsetof(sakamoto_product_status_t, artifact_id) == 52U,
@@ -363,24 +224,6 @@ static_assert(sizeof(sakamoto_product_status_t) == 1808U,
 #else
 _Static_assert(sizeof(sakamoto_product_bytes_t) == 16U,
                "product bytes ABI changed");
-_Static_assert(sizeof(sakamoto_product_policy_snapshot_t) == 264U,
-               "product policy snapshot ABI changed");
-_Static_assert(sizeof(sakamoto_product_policy_rule_entry_t) == 120U,
-               "product policy rule entry ABI changed");
-_Static_assert(offsetof(sakamoto_product_policy_rule_entry_t, rule_id) == 80U,
-               "product policy rule entry identity offset changed");
-_Static_assert(offsetof(sakamoto_product_policy_rule_entry_t, source_address) == 88U,
-               "product policy source address offset changed");
-_Static_assert(offsetof(sakamoto_product_policy_rule_entry_t, destination_address) == 104U,
-               "product policy destination address offset changed");
-_Static_assert(sizeof(sakamoto_product_policy_bundle_t) == 15496U,
-               "product policy bundle ABI changed");
-_Static_assert(offsetof(sakamoto_product_policy_bundle_t, snapshot_identity) == 40U,
-               "product policy bundle identity offset changed");
-_Static_assert(offsetof(sakamoto_product_policy_bundle_t, gate_entries) == 136U,
-               "product policy bundle Gate offset changed");
-_Static_assert(offsetof(sakamoto_product_policy_bundle_t, l4_entries) == 7816U,
-               "product policy bundle L4 offset changed");
 _Static_assert(offsetof(sakamoto_product_status_t, generation) == 16U,
                "product status generation ABI changed");
 _Static_assert(offsetof(sakamoto_product_status_t, artifact_id) == 52U,
@@ -417,12 +260,6 @@ uint32_t sakamoto_product_session_query(
     sakamoto_product_session_t *session, uint64_t expected_generation,
     sakamoto_product_status_t *out_status);
 
-uint32_t sakamoto_product_session_apply_policy(
-    sakamoto_product_session_t *session, uint64_t expected_generation,
-    const sakamoto_product_policy_snapshot_t *snapshot,
-    sakamoto_product_status_t *out_status);
-
-/* One transaction for a complete successor Gate + L4 snapshot. */
 uint32_t sakamoto_product_session_publish_network(
     sakamoto_product_session_t *session, uint64_t expected_generation,
     const sakamoto_product_network_snapshot_t *snapshot);
@@ -433,16 +270,6 @@ uint32_t sakamoto_product_session_publish_network(
 uint32_t sakamoto_product_session_stop_root(
     sakamoto_product_session_t *session, uint64_t expected_generation,
     uint32_t *out_stopped);
-
-uint32_t sakamoto_product_session_apply_policy_bundle(
-    sakamoto_product_session_t *session, uint64_t expected_generation,
-    const sakamoto_product_policy_bundle_t *bundle,
-    sakamoto_product_status_t *out_status);
-
-/* Arm one debug-only, one-shot typed mutation fault on this generation. */
-uint32_t sakamoto_product_session_set_policy_mutation_fault(
-    sakamoto_product_session_t *session, uint64_t expected_generation,
-    uint32_t fault_mode);
 
 /* Retires transport state but keeps a tombstone so stale use is explicit. */
 uint32_t sakamoto_product_session_disconnect(

@@ -105,7 +105,7 @@ public final class RuntimeProfileInitializationPlan {
             return new RuntimeProfileInitializationPlan(recommended, selected,
                     Step.PROFILE_CONFIRMATION,
                     "Confirm the " + recommended.displayName + " runtime profile",
-                    "Only one VPP runtime can be active; switching never copies, migrates, or deletes the Authoring Policy Bundle.",
+                    "Only one VPP runtime can be active; both profiles use the same saved rule configuration.",
                     "Choose Root or VPN explicitly before any permission request or runtime start.",
                     true);
         }

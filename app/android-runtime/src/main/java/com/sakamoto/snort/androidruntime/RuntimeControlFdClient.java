@@ -20,7 +20,6 @@ import java.nio.charset.StandardCharsets;
 public final class RuntimeControlFdClient {
     public static final String CONTROL_SOCKET_NAME = "sucre-snort-control-vnext";
     public static final String HELLO = "HELLO";
-    public static final String POLICY_APPLY = "POLICY.APPLY";
     public static final String VPN_TUN_ATTACH = "VPN_TUN.ATTACH";
     public static final String VPN_TRANSPORT_ATTACH = "VPN_TRANSPORT.ATTACH";
     public static final String VPN_UDP6_TRANSPORT_ATTACH = "VPN_UDP6_TRANSPORT.ATTACH";
@@ -69,10 +68,6 @@ public final class RuntimeControlFdClient {
                 return AttachResult.error("VPN_TCP6_TRANSPORT_HANDOFF_UNAVAILABLE",
                         "native runtime did not advertise VPN TCP6 protected socket handoff");
             }
-            if (!hasCapability(capabilities, "vpn-policy-hints-v1")) {
-                return AttachResult.error("VPN_POLICY_HINTS_UNAVAILABLE",
-                        "native runtime did not advertise VPN Product policy hints");
-            }
             return AttachResult.accepted(new JSONObject()
                     .put("adapter", ProductPacketAdapterContract.VPN_ADAPTER)
                     .put("fdAttached", false)
@@ -96,21 +91,9 @@ public final class RuntimeControlFdClient {
      * written, while the native runtime receives an SCM_RIGHTS duplicate.
      */
     public static AttachResult attachVpnTun(int rawFd, boolean enableIpv6) {
-        return attachVpnTun(rawFd, enableIpv6, -1, 0);
-    }
-
-    /**
-     * Consumes {@code rawFd} and attaches Product policy facts for TUN-origin packet matching.
-     */
-    public static AttachResult attachVpnTun(
-            int rawFd, boolean enableIpv6, int policySubjectUid, int networkContext) {
         JSONObject args = new JSONObject();
         try {
             args.put("enableIpv6", enableIpv6);
-            if (policySubjectUid >= 0 && networkContext > 0) {
-                args.put("policySubjectUid", policySubjectUid);
-                args.put("networkContext", networkContext);
-            }
         } catch (JSONException error) {
             return AttachResult.error("VPN_TUN_ATTACH_INVALID_ARGUMENT", messageOf(error));
         }
@@ -147,10 +130,6 @@ public final class RuntimeControlFdClient {
      */
     public static AttachResult attachVpnTcp6Transport(int rawFd) {
         return callWithFd(183, VPN_TCP6_TRANSPORT_ATTACH, new JSONObject(), rawFd);
-    }
-
-    public static AttachResult applyPacketPolicy(JSONObject args) {
-        return callJson(3, POLICY_APPLY, args == null ? new JSONObject() : args);
     }
 
     public static AttachResult callJson(int id, String command, JSONObject args) {

@@ -21,7 +21,7 @@ No single report qualifies every later Product revision or release requirement.
 | --- | --- |
 | DNS completion | [S328](2026-11-01_S328_DNS_COMBINED.md): user-accepted combined Root/VPN N1/N3 runs on one artifact across two generations, plus scoped capability runs. Observation backpressure, handover, N>1 view/semantics/capacity and association enforcement remain uncovered. S310–S327 below retain their own artifact scopes. |
 | Subsequent VPN UID refactor | [S290](2026-11-01_S290_VPN_UID_RESOLVER.md): real Pixel VPN N1 run before review fixes; later fixes compiled and covered by Host checks. Corrected Host result is 132/132 excluding the external-artifact-dependent contract, not a fresh device or N3 qualification. |
-| Product Activity display | [Channel audit](../reviews/2026-11-01_ACTIVITY_CHANNEL_GAP.md): Rust observation queries have current data, while old AppDetail ingestion has no Product producer. Backend evidence does not qualify that UI path. |
+| Debug observation display | [S332](2026-11-02_S332_DEBUG_QUERY.md) exercises the shared Rust queries from the Android UI. The older [channel audit](../reviews/2026-11-01_ACTIVITY_CHANNEL_GAP.md) describes the now-retired AppDetail path. |
 
 ## Foundation evidence
 

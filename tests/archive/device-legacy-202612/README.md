@@ -14,3 +14,10 @@ Use the [core regression runner](../../README.md) for current testing. Device
 modules still imported by active tests and independent evidence verifiers remain
 under `tests/device/`. The S221 and S223 verifiers read the archived collectors
 to check source hashes; they do not execute them.
+
+SAKAMOTO-343 Phase 1a also archived the retired policy writers under
+[`helpers/`](helpers/), their [build recipes](build/), and the [Host policy
+contracts](host/), plus the S203 and S231 collectors that require the retired
+control API. Use the source revision recorded with that evidence to reproduce
+those runs. Retained raw-evidence verifiers still check the original artifacts
+and assertions.

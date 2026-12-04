@@ -22,13 +22,8 @@ public final class RuntimeControlRequest {
             RuntimeControlProtocol.ACTION_PROTECTION_RESUME;
     public static final String PRODUCT_PROFILE_SELECT =
             RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_SELECT;
-    public static final String PRODUCT_BIND_APP = RuntimeControlProtocol.ACTION_PRODUCT_BIND_APP;
-    public static final String PRODUCT_UNBIND_APP =
-            RuntimeControlProtocol.ACTION_PRODUCT_UNBIND_APP;
     public static final String PRODUCT_SET_NETWORK_GATE =
             RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE;
-    public static final String PRODUCT_APPLY_EMPTY_POLICY =
-            RuntimeControlProtocol.ACTION_PRODUCT_APPLY_EMPTY_POLICY;
 
     public enum Action {
         START(RuntimeControlProtocol.ACTION_START),
@@ -36,11 +31,9 @@ public final class RuntimeControlRequest {
         STOP(RuntimeControlProtocol.ACTION_STOP),
         PROTECTION_PAUSE(RuntimeControlProtocol.ACTION_PROTECTION_PAUSE),
         PROTECTION_RESUME(RuntimeControlProtocol.ACTION_PROTECTION_RESUME),
+        PRODUCT_PROFILE_QUERY(RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_QUERY),
         PRODUCT_PROFILE_SELECT(RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_SELECT),
-        PRODUCT_BIND_APP(RuntimeControlProtocol.ACTION_PRODUCT_BIND_APP),
-        PRODUCT_UNBIND_APP(RuntimeControlProtocol.ACTION_PRODUCT_UNBIND_APP),
-        PRODUCT_SET_NETWORK_GATE(RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE),
-        PRODUCT_APPLY_EMPTY_POLICY(RuntimeControlProtocol.ACTION_PRODUCT_APPLY_EMPTY_POLICY);
+        PRODUCT_SET_NETWORK_GATE(RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE);
 
         final String wireName;
 
@@ -63,13 +56,13 @@ public final class RuntimeControlRequest {
     public final Action action;
     public final RuntimeProfile profile;
     public final ApplicationSubjectId applicationSubjectId;
-    public final AuthoringPolicyBundle.NetworkContextId networkContext;
+    public final NetworkContextId networkContext;
     public final boolean networkGateBlocked;
 
     private RuntimeControlRequest(int protocolVersion, String requestId, Action action,
                                   RuntimeProfile profile,
                                   ApplicationSubjectId applicationSubjectId,
-                                  AuthoringPolicyBundle.NetworkContextId networkContext,
+                                  NetworkContextId networkContext,
                                   boolean networkGateBlocked) {
         if (protocolVersion != RuntimeControlProtocol.VERSION) {
             throw new IllegalArgumentException("unsupported runtime control version: "
@@ -90,17 +83,15 @@ public final class RuntimeControlRequest {
             throw new IllegalArgumentException(
                     "only start and product profile select may carry a runtime profile");
         }
-        if ((action == Action.PRODUCT_BIND_APP || action == Action.PRODUCT_UNBIND_APP
-                || action == Action.PRODUCT_SET_NETWORK_GATE)
+        if (action == Action.PRODUCT_SET_NETWORK_GATE
                 && applicationSubjectId == null) {
             throw new IllegalArgumentException(action.wireName
                     + " requires an application subject");
         }
-        if (action != Action.PRODUCT_BIND_APP && action != Action.PRODUCT_UNBIND_APP
-                && action != Action.PRODUCT_SET_NETWORK_GATE
+        if (action != Action.PRODUCT_SET_NETWORK_GATE
                 && applicationSubjectId != null) {
             throw new IllegalArgumentException(
-                    "only product app bind/unbind or Network Gate may carry an application subject");
+                    "only Network Gate may carry an application subject");
         }
         if (action == Action.PRODUCT_SET_NETWORK_GATE && networkContext == null) {
             throw new IllegalArgumentException(action.wireName
@@ -164,6 +155,11 @@ public final class RuntimeControlRequest {
                 Action.PROTECTION_RESUME, null, null, null, false);
     }
 
+    public static RuntimeControlRequest queryProductProfile() {
+        return new RuntimeControlRequest(RuntimeControlProtocol.VERSION, UUID.randomUUID().toString(),
+                Action.PRODUCT_PROFILE_QUERY, null, null, null, false);
+    }
+
     public static RuntimeControlRequest selectProductProfile(RuntimeProfile profile) {
         return selectProductProfile(profile, UUID.randomUUID().toString());
     }
@@ -174,44 +170,15 @@ public final class RuntimeControlRequest {
                 Action.PRODUCT_PROFILE_SELECT, profile, null, null, false);
     }
 
-    public static RuntimeControlRequest bindProductApplication(ApplicationSubjectId subjectId) {
-        return bindProductApplication(subjectId, UUID.randomUUID().toString());
-    }
-
-    public static RuntimeControlRequest bindProductApplication(ApplicationSubjectId subjectId,
-                                                              String requestId) {
-        return new RuntimeControlRequest(RuntimeControlProtocol.VERSION, requestId,
-                Action.PRODUCT_BIND_APP, null, subjectId, null, false);
-    }
-
-    public static RuntimeControlRequest unbindProductApplication(ApplicationSubjectId subjectId) {
-        return unbindProductApplication(subjectId, UUID.randomUUID().toString());
-    }
-
-    public static RuntimeControlRequest unbindProductApplication(ApplicationSubjectId subjectId,
-                                                                String requestId) {
-        return new RuntimeControlRequest(RuntimeControlProtocol.VERSION, requestId,
-                Action.PRODUCT_UNBIND_APP, null, subjectId, null, false);
-    }
-
     public static RuntimeControlRequest setNetworkGate(ApplicationSubjectId subjectId,
-            AuthoringPolicyBundle.NetworkContextId context, boolean blocked) {
+            NetworkContextId context, boolean blocked) {
         return setNetworkGate(subjectId, context, blocked, UUID.randomUUID().toString());
     }
 
     public static RuntimeControlRequest setNetworkGate(ApplicationSubjectId subjectId,
-            AuthoringPolicyBundle.NetworkContextId context, boolean blocked, String requestId) {
+            NetworkContextId context, boolean blocked, String requestId) {
         return new RuntimeControlRequest(RuntimeControlProtocol.VERSION, requestId,
                 Action.PRODUCT_SET_NETWORK_GATE, null, subjectId, context, blocked);
-    }
-
-    public static RuntimeControlRequest applyEmptyPolicy() {
-        return applyEmptyPolicy(UUID.randomUUID().toString());
-    }
-
-    public static RuntimeControlRequest applyEmptyPolicy(String requestId) {
-        return new RuntimeControlRequest(RuntimeControlProtocol.VERSION, requestId,
-                Action.PRODUCT_APPLY_EMPTY_POLICY, null, null, null, false);
     }
 
     public Map<String, String> encode() {
@@ -250,9 +217,9 @@ public final class RuntimeControlRequest {
         ApplicationSubjectId subjectId = subjectValue == null || subjectValue.trim().isEmpty()
                 ? null : ApplicationSubjectId.parse(subjectValue);
         String contextValue = values.get("networkContext");
-        AuthoringPolicyBundle.NetworkContextId context =
+        NetworkContextId context =
                 contextValue == null || contextValue.trim().isEmpty()
-                        ? null : AuthoringPolicyBundle.NetworkContextId.parse(contextValue);
+                        ? null : NetworkContextId.parse(contextValue);
         boolean blocked = Boolean.parseBoolean(values.get("networkGateBlocked"));
         return new RuntimeControlRequest(version, required(values, "requestId"), action, profile,
                 subjectId, context, blocked);

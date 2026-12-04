@@ -19,17 +19,9 @@ pub mod observation_store;
 mod session;
 
 pub use ffi::{
-    abi_version, api_version, sakamoto_product_core_apply_empty_policy,
-    sakamoto_product_core_apply_empty_policy_revision, sakamoto_product_core_apply_l4_policy,
-    sakamoto_product_core_apply_l4_policy_revision,
-    sakamoto_product_core_apply_network_gate_policy,
-    sakamoto_product_core_apply_network_gate_policy_revision,
-    sakamoto_product_core_apply_policy_bundle, sakamoto_product_core_connect,
-    sakamoto_product_core_destroy, sakamoto_product_core_disconnect,
-    sakamoto_product_core_publish_network, sakamoto_product_core_query,
-    sakamoto_product_core_reconcile_empty_policy, sakamoto_product_core_reconcile_policy,
-    sakamoto_product_core_set_policy_mutation_fault, sakamoto_product_core_stop_root,
-    ProductCoreHandle,
+    abi_version, api_version, sakamoto_product_core_connect, sakamoto_product_core_destroy,
+    sakamoto_product_core_disconnect, sakamoto_product_core_publish_network,
+    sakamoto_product_core_query, sakamoto_product_core_stop_root, ProductCoreHandle,
 };
 pub use session::ProductCore;
 
@@ -38,101 +30,6 @@ pub use session::ProductCore;
 pub struct ProductBytes {
     pub data: *const u8,
     pub length: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProductPolicySnapshot {
-    pub schema_version: u32,
-    pub reserved: u32,
-    pub requested_revision: u64,
-    pub snapshot_hash: u64,
-    pub snapshot_empty: u32,
-    pub default_pass: u32,
-    pub gate_claim_count: u32,
-    pub l4_rule_count: u32,
-    pub gate_subject_uid: u32,
-    pub gate_network_context: u32,
-    pub gate_blocked: u32,
-    pub gate_reason_id: u32,
-    pub gate_rule_id: u64,
-    pub l4_subject_uid: u32,
-    pub l4_network_context: u32,
-    pub l4_ip_family: u32,
-    pub l4_ip_protocol: u32,
-    pub l4_direction: u32,
-    pub l4_action: u32,
-    pub l4_source_prefix_len: u32,
-    pub l4_destination_prefix_len: u32,
-    pub l4_source_port_first: u32,
-    pub l4_source_port_last: u32,
-    pub l4_destination_port_first: u32,
-    pub l4_destination_port_last: u32,
-    pub l4_priority: u32,
-    pub l4_order: u32,
-    pub l4_reason_id: u32,
-    pub l4_reserved: u32,
-    pub l4_rule_id: u64,
-    pub l4_source_address: [u8; 16],
-    pub l4_destination_address: [u8; 16],
-    pub snapshot_identity: [u8; 96],
-}
-
-/* SAKAMOTO-192 keeps the S188-S191 single-slot ABI above intact and adds a
- * fixed-capacity successor snapshot.  These Rust layouts intentionally mirror
- * sakamoto_product_abi.h field-for-field. */
-pub const POLICY_BUNDLE_ABI_VERSION: u32 = 1;
-pub const POLICY_BUNDLE_MAX_GATE_ENTRIES: usize = 64;
-pub const POLICY_BUNDLE_MAX_L4_ENTRIES: usize = 64;
-pub const POLICY_BUNDLE_MAX_L4_RULES: usize = POLICY_BUNDLE_MAX_L4_ENTRIES;
-pub const POLICY_BUNDLE_MAX_RULE_ENTRIES: usize =
-    POLICY_BUNDLE_MAX_GATE_ENTRIES + POLICY_BUNDLE_MAX_L4_ENTRIES;
-pub const PRODUCT_POLICY_IFINDEX_ANY: u32 = u32::MAX;
-pub const POLICY_MUTATION_FAULT_NONE: u32 = 0;
-pub const POLICY_MUTATION_FAULT_OMIT_CALLBACK: u32 = 1;
-pub const POLICY_MUTATION_FAULT_PRE_SUBMIT_NOT_SENT: u32 = 2;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProductPolicyRuleEntry {
-    pub subject_uid: u32,
-    pub network_context: u32,
-    pub ifindex: u32,
-    pub rule_kind: u32,
-    pub ip_family: u32,
-    pub ip_protocol: u32,
-    pub direction: u32,
-    pub action: u32,
-    pub enabled: u32,
-    pub source_prefix_len: u32,
-    pub destination_prefix_len: u32,
-    pub source_port_first: u32,
-    pub source_port_last: u32,
-    pub destination_port_first: u32,
-    pub destination_port_last: u32,
-    pub priority: u32,
-    pub order: u32,
-    pub reason_id: u32,
-    pub reserved: u32,
-    pub rule_id: u64,
-    pub source_address: [u8; 16],
-    pub destination_address: [u8; 16],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProductPolicyBundle {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub requested_revision: u64,
-    pub snapshot_hash: u64,
-    pub gate_entry_count: u32,
-    pub l4_rule_count: u32,
-    pub default_pass: u32,
-    pub reserved: u32,
-    pub snapshot_identity: [u8; 96],
-    pub gate_entries: [ProductPolicyRuleEntry; POLICY_BUNDLE_MAX_GATE_ENTRIES],
-    pub l4_entries: [ProductPolicyRuleEntry; POLICY_BUNDLE_MAX_L4_ENTRIES],
 }
 
 #[repr(C)]
@@ -728,15 +625,6 @@ pub enum ProductError {
         status: Status,
     },
     PathContainsNul,
-    PolicyStore {
-        detail: String,
-    },
-    /// A prior mutation has no trustworthy terminal reply.  Only a fresh
-    /// Product Core generation may clear this durable fence by readback.
-    MutationFenceActive {
-        generation: u64,
-        requested_revision: u64,
-    },
     GenerationActive {
         generation: u64,
     },
@@ -751,8 +639,6 @@ impl ProductError {
             Self::AbiVersion { .. } | Self::ApiVersion { .. } => ErrorCode::ProtocolMismatch,
             Self::Native { code, .. } => *code,
             Self::PathContainsNul => ErrorCode::InvalidArgument,
-            Self::PolicyStore { .. } => ErrorCode::PolicyStoreFailed,
-            Self::MutationFenceActive { .. } => ErrorCode::PolicyMutationFenced,
             Self::GenerationActive { .. } | Self::GenerationRetired { .. } => {
                 ErrorCode::StaleHandle
             }
@@ -930,12 +816,6 @@ mod tests {
     fn abi_layout_is_explicit_and_stable() {
         assert_eq!(size_of::<ProductBytes>(), 16);
         assert_eq!(align_of::<ProductBytes>(), 8);
-        assert_eq!(size_of::<ProductPolicySnapshot>(), 264);
-        assert_eq!(align_of::<ProductPolicySnapshot>(), 8);
-        assert_eq!(size_of::<ProductPolicyRuleEntry>(), 120);
-        assert_eq!(align_of::<ProductPolicyRuleEntry>(), 8);
-        assert_eq!(size_of::<ProductPolicyBundle>(), 15_496);
-        assert_eq!(align_of::<ProductPolicyBundle>(), 8);
         assert_eq!(size_of::<ProductStatus>(), 1808);
         assert_eq!(align_of::<ProductStatus>(), 8);
     }

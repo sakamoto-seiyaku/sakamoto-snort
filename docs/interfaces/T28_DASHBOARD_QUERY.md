@@ -183,7 +183,7 @@ Stops retain the existing meanings: 0 running, 1 packet budget, 2 byte budget,
 their existing no-retry behavior. No Recognition Hold, Packet Decision Cutoff,
 policy-mask semantics and the identification engine are unchanged.
 
-The current SDK is ABI7, API CRC `58b40081`. Current-flow VAPI appends the
+The current SDK is ABI7, API CRC `2aca3025`. Current-flow VAPI appends the
 176-byte local little-endian recognition block. Normal Flow observation and
 transport negotiation are v13, with a maximum record of 1688 bytes; v12 names
 and older Flow/Blocked/DNS records remain decodable. Fixed ring slot counts,

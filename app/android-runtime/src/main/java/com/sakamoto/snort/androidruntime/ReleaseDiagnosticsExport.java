@@ -2,7 +2,7 @@ package com.sakamoto.snort.androidruntime;
 
 /** Desensitized Android L4 release diagnostic export formatter. */
 public final class ReleaseDiagnosticsExport {
-    public static final String SCHEMA = "sakamoto.android_l4.release_diagnostics.v1";
+    public static final String SCHEMA = "sakamoto.android_l4.release_diagnostics.v2";
     public static final String PRIVACY = "desensitized_no_payload_no_keys";
     public static final String PAYLOAD_NOT_EXPORTED = "payload=not_exported";
     public static final String KEYS_NOT_EXPORTED = "keys=not_exported";
@@ -14,12 +14,9 @@ public final class ReleaseDiagnosticsExport {
     private ReleaseDiagnosticsExport() {}
 
     public static String format(RuntimeSnapshot runtime,
-                                ProductCatalogFormatter.Projection catalog,
-                                ProductCatalogFormatter.EntryRow selectedRow,
+                                ApplicationCatalogEntry selectedRow,
                                 long exportedAtMillis) {
         RuntimeSnapshot runtimeValue = runtime == null ? RuntimeSnapshot.stopped() : runtime;
-        ProductCatalogFormatter.Projection catalogValue = catalog == null
-                ? ProductCatalogFormatter.loading(ProductStateSnapshot.empty()) : catalog;
         HealthIssue health = RuntimeSummary.fromSnapshot(runtimeValue,
                 CapabilitySet.androidL4(true, true)).healthIssue;
 
@@ -42,33 +39,14 @@ public final class ReleaseDiagnosticsExport {
         line(out, "runtime.artifact", runtimeValue.artifact);
         line(out, "runtime.abi", runtimeValue.abi);
 
-        line(out, "catalog.selectedProfile", catalogValue.selectedProfile.wireName);
-        line(out, "catalog.status", catalogValue.catalogStatus);
-        line(out, "catalog.errorCode", catalogValue.errorCode);
-        line(out, "catalog.entries", Integer.toString(catalogValue.catalogEntryCount));
-        line(out, "catalog.selectableEntries",
-                Integer.toString(catalogValue.selectableRows.size()));
-        line(out, "catalog.boundApplications",
-                Integer.toString(catalogValue.boundApplicationCount));
-        line(out, "productState.status", catalogValue.productStateStatus);
-        line(out, "productState.errorCode", catalogValue.productStateErrorCode);
-
         if (selectedRow == null) {
             line(out, "selected.present", "false");
         } else {
             line(out, "selected.present", "true");
             line(out, "selected.subject", selectedRow.subjectId.encode());
-            line(out, "selected.uid", Integer.toString(selectedRow.fullUid));
+            line(out, "selected.uid", Integer.toString(selectedRow.subjectId.uid));
             line(out, "selected.package", selectedRow.packageName);
             line(out, "selected.label", selectedRow.label);
-            line(out, "selected.bound", Boolean.toString(selectedRow.bound));
-            line(out, "selected.l4Rules", Integer.toString(selectedRow.l4RuleCount));
-            line(out, "selected.gate.wifi",
-                    selectedRow.wifiGateBlocked ? "blocked" : "open");
-            line(out, "selected.gate.mobile",
-                    selectedRow.mobileGateBlocked ? "blocked" : "open");
-            line(out, "selected.gate.vpn",
-                    selectedRow.vpnGateBlocked ? "blocked" : "open");
         }
 
         line(out, "health.category", health.category);
@@ -89,7 +67,7 @@ public final class ReleaseDiagnosticsExport {
                 + " Root availability, VPN authorization, IPv4/IPv6 availability, and failing"
                 + " matrix step.\n"
                 + FEEDBACK_FEATURE + ": describe the user task, profile, app, rule type, and"
-                + " why existing Gate/L4 controls are insufficient.\n"
+                + " what the current rule configuration cannot express.\n"
                 + FEEDBACK_HELP + ": include the current onboarding/recovery step and visible"
                 + " health action.";
     }

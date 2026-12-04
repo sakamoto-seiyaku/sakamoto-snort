@@ -92,11 +92,11 @@ product_core_publish_source (void *opaque, uint64_t revision, uint64_t hash,
                              const sakamoto_product_dns_config_t *dns)
 {
   product_core_main_t *pcm = opaque;
-  product_packet_graph_policy_bundle_t bundle = {
+  product_packet_graph_rule_snapshot_t snapshot = {
     .generation = pcm->generation, .revision = revision, .snapshot_hash = hash,
     .l4_rules = rule, .l4_rule_count = count, .domains = domains, .dns = *dns
   };
-  if (product_packet_graph_apply_policy_bundle (&bundle) != PRODUCT_PACKET_OK)
+  if (product_packet_graph_publish_rule_snapshot (&snapshot) != PRODUCT_PACKET_OK)
     return SAKAMOTO_RULE_CONFIG_PUBLISH;
   pcm->policy_requested_revision = pcm->policy_active_revision = revision;
   pcm->policy_generation = pcm->generation;
@@ -616,27 +616,6 @@ vl_api_product_core_status_t_handler (vl_api_product_core_status_t *mp)
                 }));
 }
 
-/* Superseded snapshot writers cannot bypass the VPP-owned source. */
-static void
-vl_api_product_core_policy_apply_t_handler (vl_api_product_core_policy_apply_t *mp)
-{
-  (void) mp;
-  vl_api_product_core_policy_apply_reply_t *rmp;
-  int rv = -95;
-  REPLY_MACRO2 (VL_API_PRODUCT_CORE_POLICY_APPLY_REPLY,
-                ({ rmp->retval = htonl (rv); }));
-}
-
-static void
-vl_api_product_core_policy_bundle_apply_t_handler (vl_api_product_core_policy_bundle_apply_t *mp)
-{
-  (void) mp;
-  vl_api_product_core_policy_bundle_apply_reply_t *rmp;
-  int rv = -95;
-  REPLY_MACRO2 (VL_API_PRODUCT_CORE_POLICY_BUNDLE_APPLY_REPLY,
-                ({ rmp->retval = htonl (rv); }));
-}
-
 static void
 vl_api_product_core_observation_query_t_handler (vl_api_product_core_observation_query_t *mp)
 {
@@ -1039,12 +1018,8 @@ product_core_init (vlib_main_t *vm)
       return clib_error_return (0,
                                 "product core API message ID table unavailable");
     }
-  /* These main-thread handlers publish immutable banks and never access a
-   * worker's FlowEntry pool. Queries and lifecycle retain their barriers. */
-  vl_api_set_msg_thread_safe (vlibapi_get_main (),
-    pcm->msg_id_base + VL_API_PRODUCT_CORE_POLICY_BUNDLE_APPLY, 1);
-  vl_api_set_msg_thread_safe (vlibapi_get_main (),
-    pcm->msg_id_base + VL_API_PRODUCT_CORE_POLICY_APPLY, 1);
+  /* RuleConfiguration publishes immutable banks without accessing worker
+   * FlowEntry pools. Other handlers retain their existing barriers. */
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
     pcm->msg_id_base + VL_API_PRODUCT_CORE_RULE_CONFIG, 1);
   pcm->core_ready = 1;

@@ -26,7 +26,6 @@
 #define PRODUCT_PACKET_GRAPH_L4_EVALUATION_NONE UINT32_C (0)
 #define PRODUCT_PACKET_GRAPH_L4_EVALUATION_MATCH UINT32_C (1)
 #define PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH UINT32_C (2)
-#define PRODUCT_PACKET_GRAPH_GATE_TABLE_MAX_ENTRIES UINT32_C (64)
 #define PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_NONE UINT32_C (0)
 #define PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_NO_RULE UINT32_C (1)
 #define PRODUCT_PACKET_GRAPH_GATE_NO_MATCH_UNKNOWN_UID UINT32_C (2)
@@ -52,56 +51,6 @@ void product_packet_graph_quiesce (vlib_main_t *vm);
 void product_packet_graph_dns_flow_end (vlib_main_t *, uint64_t generation, uint64_t incarnation);
 uint64_t product_packet_graph_dns_deadline (unsigned owner);
 void product_packet_graph_dns_expire (vlib_main_t *, uint64_t now_us);
-
-typedef struct
-{
-  uint64_t revision;
-  uint64_t snapshot_hash;
-  uint64_t rule_id;
-  uint32_t subject_uid;
-  uint32_t network_context_id;
-  uint32_t blocked;
-  uint32_t reason_id;
-} product_packet_graph_gate_policy_t;
-
-/* S191 compatibility input.  Typed S192 bundles use the GateTable below. */
-typedef struct
-{
-  uint64_t revision;
-  uint64_t snapshot_hash;
-  uint64_t rule_id;
-  uint32_t subject_uid;
-  uint32_t network_context_id;
-  uint32_t reason_id;
-  uint32_t priority;
-  uint32_t order;
-  uint32_t source_address;
-  uint32_t destination_address;
-  uint16_t source_port_first;
-  uint16_t source_port_last;
-  uint16_t destination_port_first;
-  uint16_t destination_port_last;
-  uint8_t source_prefix_length;
-  uint8_t destination_prefix_length;
-  uint8_t direction;
-  uint8_t protocol;
-  uint8_t action;
-} product_packet_graph_l4_policy_t;
-
-/*
- * Gate entries use the same normalized predicate shape as the L4 matcher, but
- * allow family/protocol/direction wildcards.  The graph owns a fixed table of
- * these entries; disabled bundle entries are removed before publication.
- */
-typedef product_l4_policy_rule_t product_packet_graph_gate_entry_t;
-
-typedef struct
-{
-  uint32_t entry_count;
-  uint32_t max_probes;
-  product_packet_graph_gate_entry_t
-    entries[PRODUCT_PACKET_GRAPH_GATE_TABLE_MAX_ENTRIES];
-} product_packet_graph_gate_table_t;
 
 typedef struct
 {
@@ -199,11 +148,7 @@ typedef enum
   PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP = 2,
 } product_packet_graph_policy_verdict_t;
 
-/*
- * The stage result is graph-local evidence.  S192 bundle publications use the
- * immutable product_l4_policy_view matcher; the legacy scalar lookup remains
- * behind this interface only for S191 compatibility.
- */
+/* Graph-local evidence from the immutable runtime rule snapshot. */
 typedef struct
 {
   uint8_t stage;
@@ -246,26 +191,19 @@ typedef struct
   uint64_t flush_count;
 } product_packet_graph_flow_status_t;
 
-/*
- * One complete graph policy publication.  The caller owns both rule arrays for
- * the duration of the call; the graph copies the GateTable and compiles the L4
- * view into its inactive immutable bank before publishing it.  Rules must
- * already be projected to product_l4_policy_rule_t (IPv4 bytes [0..3], tail
- * zero) and must exclude disabled bundle entries.
- */
+/* The graph compiles the projected rules into its inactive immutable bank.
+ * The caller owns the rule array for the duration of publication. */
 typedef struct
 {
   uint64_t generation;
   uint64_t revision;
   uint64_t snapshot_hash;
-  const product_packet_graph_gate_entry_t *gate_entries;
-  uint32_t gate_entry_count;
   const product_l4_policy_rule_t *l4_rules;
   /* Ownership transfers only on successful complete publication. */
   product_domains_t *domains;
   uint32_t l4_rule_count;
   sakamoto_product_dns_config_t dns;
-} product_packet_graph_policy_bundle_t;
+} product_packet_graph_rule_snapshot_t;
 
 /* Adapter kind selects startup resource defaults, never packet/flow ownership. */
 int product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
@@ -282,28 +220,15 @@ uint64_t product_packet_graph_obligation_debt (void);
 uint64_t product_packet_graph_buffer_debt (void);
 uint64_t product_packet_graph_handoff_debt (void);
 
-void product_packet_graph_publish_gate_policy (
-  const product_packet_graph_gate_policy_t *policy);
-void product_packet_graph_clear_gate_policy (uint64_t revision,
-                                             uint64_t snapshot_hash);
 void product_packet_graph_gate_status (
   product_packet_graph_gate_status_t *status);
 
-void product_packet_graph_publish_l4_policy (
-  const product_packet_graph_l4_policy_t *policy);
-void product_packet_graph_clear_l4_policy (uint64_t revision,
-                                            uint64_t snapshot_hash);
 void product_packet_graph_l4_status (product_packet_graph_l4_status_t *status);
 void product_packet_graph_flow_status (
   product_packet_graph_flow_status_t *status);
 
-/* Typed S192 bundle seam.  Invalid input is rejected before publication. */
-product_packet_result_t product_packet_graph_publish_policy_bundle (
-  const product_packet_graph_policy_bundle_t *bundle);
-
-/* Descriptive alias for control-plane callers that use apply terminology. */
-product_packet_result_t product_packet_graph_apply_policy_bundle (
-  const product_packet_graph_policy_bundle_t *bundle);
+product_packet_result_t product_packet_graph_publish_rule_snapshot (
+  const product_packet_graph_rule_snapshot_t *snapshot);
 
 product_packet_result_t product_packet_graph_policy_stage (
   product_packet_lease_t *lease,

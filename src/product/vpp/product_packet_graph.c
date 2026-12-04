@@ -339,13 +339,6 @@ typedef struct
   u32 flow_capacity;
   u64 flow_unavailable[PRODUCT_GRAPH_WORKERS];
   u64 flow_mutation_errors[PRODUCT_GRAPH_WORKERS];
-  u64 gate_policy_revision;
-  u64 gate_policy_snapshot_hash;
-  u64 gate_policy_rule_id;
-  u32 gate_policy_subject_uid;
-  u32 gate_policy_network_context_id;
-  u32 gate_policy_blocked;
-  u32 gate_policy_reason_id;
   u64 gate_table_last_match_revision;
   u64 gate_table_last_match_rule_id;
   u32 gate_table_last_winner_rank;
@@ -586,8 +579,6 @@ static product_packet_result_t product_packet_graph_policy_on_owner (
   );
 
 
-static void product_packet_graph_deactivate_policy_view (
-  product_packet_graph_main_t *graph);
 static void product_packet_graph_policy_writer_lock (
   product_packet_graph_main_t *graph);
 static void product_packet_graph_policy_writer_unlock (
@@ -3757,7 +3748,7 @@ product_packet_graph_record_l4_view_no_match (
     {
       /* Background traffic may carry a known UID, but it is not evidence for
        * the latest typed probe.  Keep aggregate no-match counters while the
-       * sticky match remains the effective S192 result. */
+       * sticky match remains the effective result. */
       return;
     }
 
@@ -3778,61 +3769,6 @@ product_packet_graph_record_l4_view_no_match (
                            PRODUCT_POLICY_VERDICT_PASS_NEXT);
   clib_atomic_store_rel_n (&graph->l4_last_evaluation_device_direction,
                            lease->platform.direction);
-}
-
-void
-product_packet_graph_publish_gate_policy (
-  const product_packet_graph_gate_policy_t *policy)
-{
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_packet_graph_gate_entry_t entry;
-  product_packet_graph_policy_bundle_t bundle;
-
-  if (policy == 0 || policy->revision == 0 || policy->snapshot_hash == 0
-      || policy->subject_uid == UINT32_MAX || policy->network_context_id == 0
-      || !policy->blocked || policy->rule_id == 0 || policy->reason_id == 0)
-    return;
-
-  clib_memset (&entry, 0, sizeof (entry));
-  entry.rule_id = policy->rule_id;
-  entry.uid = policy->subject_uid;
-  entry.network_context_id = policy->network_context_id;
-  entry.ifindex = PRODUCT_L4_POLICY_IFINDEX_ANY;
-  entry.source_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY;
-  entry.source_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY;
-  entry.destination_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY;
-  entry.destination_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY;
-  entry.direction = PRODUCT_L4_POLICY_DIRECTION_ANY;
-  entry.action = PRODUCT_L4_POLICY_ACTION_DROP;
-  entry.reason_id = policy->reason_id;
-  bundle.generation = graph->generation;
-  bundle.revision = policy->revision;
-  bundle.snapshot_hash = policy->snapshot_hash;
-  bundle.gate_entries = &entry;
-  bundle.gate_entry_count = 1;
-  bundle.l4_rules = 0;
-  bundle.l4_rule_count = 0;
-  (void) product_packet_graph_publish_policy_bundle (&bundle);
-  product_packet_graph_deactivate_policy_view (graph);
-}
-
-void
-product_packet_graph_clear_gate_policy (uint64_t revision,
-                                        uint64_t snapshot_hash)
-{
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_packet_graph_policy_bundle_t bundle = {
-    .generation = graph->generation,
-    .revision = revision,
-    .snapshot_hash = snapshot_hash,
-    .gate_entries = 0,
-    .gate_entry_count = 0,
-    .l4_rules = 0,
-    .l4_rule_count = 0,
-  };
-
-  (void) product_packet_graph_publish_policy_bundle (&bundle);
-  product_packet_graph_deactivate_policy_view (graph);
 }
 
 void
@@ -3912,89 +3848,9 @@ product_packet_graph_gate_status (product_packet_graph_gate_status_t *status)
     clib_atomic_load_acq_n (&graph->policy_last_drop_device_direction);
 }
 
-void
-product_packet_graph_publish_l4_policy (
-  const product_packet_graph_l4_policy_t *policy)
-{
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_l4_policy_rule_t rule;
-  product_packet_graph_policy_bundle_t bundle;
-
-  if (policy == 0 || policy->revision == 0 || policy->snapshot_hash == 0
-      || policy->rule_id == 0 || policy->subject_uid == UINT32_MAX
-      || policy->network_context_id == 0 || policy->reason_id == 0
-      || policy->source_prefix_length > 32
-      || policy->destination_prefix_length > 32
-      || policy->source_port_first > policy->source_port_last
-      || policy->destination_port_first > policy->destination_port_last
-      || (policy->direction != PRODUCT_PACKET_GRAPH_L4_DIRECTION_INPUT
-          && policy->direction != PRODUCT_PACKET_GRAPH_L4_DIRECTION_OUTPUT)
-      || policy->protocol != PRODUCT_PACKET_GRAPH_L4_PROTOCOL_TCP
-      || (policy->action != PRODUCT_PACKET_GRAPH_L4_ACTION_ALLOW
-          && policy->action != PRODUCT_PACKET_GRAPH_L4_ACTION_DROP))
-    return;
-
-  clib_memset (&rule, 0, sizeof (rule));
-  rule.rule_id = policy->rule_id;
-  rule.uid = policy->subject_uid;
-  rule.network_context_id = policy->network_context_id;
-  rule.ifindex = PRODUCT_L4_POLICY_IFINDEX_ANY;
-  rule.priority = policy->priority;
-  rule.order = policy->order;
-  rule.reason_id = policy->reason_id;
-  rule.source_port_first = policy->source_port_first;
-  rule.source_port_last = policy->source_port_last;
-  rule.destination_port_first = policy->destination_port_first;
-  rule.destination_port_last = policy->destination_port_last;
-  rule.family = PRODUCT_L4_POLICY_FAMILY_IPV4;
-  rule.protocol = policy->protocol;
-  rule.direction = policy->direction;
-  rule.source_prefix_length = policy->source_prefix_length;
-  rule.destination_prefix_length = policy->destination_prefix_length;
-  rule.action = policy->action == PRODUCT_PACKET_GRAPH_L4_ACTION_DROP
-                  ? PRODUCT_L4_POLICY_ACTION_DROP
-                  : PRODUCT_L4_POLICY_ACTION_ALLOW;
-  rule.source_address[0] = policy->source_address >> 24;
-  rule.source_address[1] = policy->source_address >> 16;
-  rule.source_address[2] = policy->source_address >> 8;
-  rule.source_address[3] = policy->source_address;
-  rule.destination_address[0] = policy->destination_address >> 24;
-  rule.destination_address[1] = policy->destination_address >> 16;
-  rule.destination_address[2] = policy->destination_address >> 8;
-  rule.destination_address[3] = policy->destination_address;
-  bundle.generation = graph->generation;
-  bundle.revision = policy->revision;
-  bundle.snapshot_hash = policy->snapshot_hash;
-  bundle.gate_entries = 0;
-  bundle.gate_entry_count = 0;
-  bundle.l4_rules = &rule;
-  bundle.l4_rule_count = 1;
-  (void) product_packet_graph_publish_policy_bundle (&bundle);
-  product_packet_graph_deactivate_policy_view (graph);
-}
-
-void
-product_packet_graph_clear_l4_policy (uint64_t revision,
-                                      uint64_t snapshot_hash)
-{
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_packet_graph_policy_bundle_t bundle = {
-    .generation = graph->generation,
-    .revision = revision,
-    .snapshot_hash = snapshot_hash,
-    .gate_entries = 0,
-    .gate_entry_count = 0,
-    .l4_rules = 0,
-    .l4_rule_count = 0,
-  };
-
-  (void) product_packet_graph_publish_policy_bundle (&bundle);
-  product_packet_graph_deactivate_policy_view (graph);
-}
-
 product_packet_result_t
-product_packet_graph_publish_policy_bundle (
-  const product_packet_graph_policy_bundle_t *bundle)
+product_packet_graph_publish_rule_snapshot (
+  const product_packet_graph_rule_snapshot_t *snapshot)
 {
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   product_packet_graph_l4_policy_bank_t *bank;
@@ -4007,30 +3863,25 @@ product_packet_graph_publish_policy_bundle (
   u64 reuse_begin_ns, publish_begin_ns;
 #endif
 
-  if (bundle == 0 || bundle->generation == 0
-      || bundle->generation > UINT16_MAX || bundle->revision == 0
-      || bundle->snapshot_hash == 0
-      || (bundle->gate_entry_count != 0 && bundle->gate_entries == 0)
-      || bundle->gate_entry_count > PRODUCT_PACKET_GRAPH_GATE_TABLE_MAX_ENTRIES
-      || (bundle->l4_rule_count != 0 && bundle->l4_rules == 0)
-      || bundle->l4_rule_count > PRODUCT_L4_POLICY_MAX_RULES || !product_dns_route_valid (&bundle->dns))
+  if (snapshot == 0 || snapshot->generation == 0
+      || snapshot->generation > UINT16_MAX || snapshot->revision == 0
+      || snapshot->snapshot_hash == 0
+      || (snapshot->l4_rule_count != 0 && snapshot->l4_rules == 0)
+      || snapshot->l4_rule_count > PRODUCT_L4_POLICY_MAX_RULES || !product_dns_route_valid (&snapshot->dns))
     return PRODUCT_PACKET_INVALID_ARGUMENT;
-  if (bundle->generation != graph->generation)
+  if (snapshot->generation != graph->generation)
     return PRODUCT_PACKET_INVALID_ARGUMENT;
   if (clib_atomic_load_acq_n (&graph->flow_pools_initialized) == 0)
     return PRODUCT_PACKET_INVALID_ARGUMENT;
-  /* Retired Gate input cannot create a second runtime policy family. */
-  if (bundle->gate_entry_count != 0)
-    return PRODUCT_PACKET_INVALID_ARGUMENT;
-  for (u32 index = 0; index < bundle->l4_rule_count; ++index)
-    if (bundle->l4_rules[index].network_context_id == 0)
+  for (u32 index = 0; index < snapshot->l4_rule_count; ++index)
+    if (snapshot->l4_rules[index].network_context_id == 0)
       return PRODUCT_PACKET_INVALID_ARGUMENT;
   compiled_view = malloc (sizeof (*compiled_view));
   if (compiled_view == 0)
     return PRODUCT_PACKET_INVALID_ARGUMENT;
   product_l4_policy_init (compiled_view);
   compile_status = product_l4_policy_compile (
-    compiled_view, bundle->l4_rules, bundle->l4_rule_count);
+    compiled_view, snapshot->l4_rules, snapshot->l4_rule_count);
   if (compile_status != PRODUCT_L4_POLICY_STATUS_OK)
     {
       free (compiled_view);
@@ -4042,7 +3893,7 @@ product_packet_graph_publish_policy_bundle (
   if ((sequence & 1U) != 0)
     sequence++;
   active_bank = __atomic_load_n (&graph->l4_policy_active_bank, __ATOMIC_SEQ_CST);
-  if (bundle->revision < graph->l4_policy_banks[active_bank].revision)
+  if (snapshot->revision < graph->l4_policy_banks[active_bank].revision)
     {
       product_packet_graph_policy_writer_unlock (graph);
       free (compiled_view);
@@ -4059,15 +3910,15 @@ product_packet_graph_publish_policy_bundle (
 #endif
   bank = &graph->l4_policy_banks[inactive_bank];
   product_domains_destroy (bank->domains);
-  bank->domains = bundle->domains;
-  bank->dns = bundle->dns;
+  bank->domains = snapshot->domains;
+  bank->dns = snapshot->dns;
   bank->dns_revision = !graph->l4_policy_banks[active_bank].dns_revision ||
-      memcmp (&bundle->dns, &graph->l4_policy_banks[active_bank].dns, sizeof (bundle->dns))
-    ? bundle->revision : graph->l4_policy_banks[active_bank].dns_revision;
+      memcmp (&snapshot->dns, &graph->l4_policy_banks[active_bank].dns, sizeof (snapshot->dns))
+    ? snapshot->revision : graph->l4_policy_banks[active_bank].dns_revision;
   bank->view = *compiled_view;
-  bank->generation = bundle->generation;
-  bank->revision = bundle->revision;
-  bank->snapshot_hash = bundle->snapshot_hash;
+  bank->generation = snapshot->generation;
+  bank->revision = snapshot->revision;
+  bank->snapshot_hash = snapshot->snapshot_hash;
   free (compiled_view);
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
@@ -4076,18 +3927,9 @@ product_packet_graph_publish_policy_bundle (
   __atomic_store_n (&graph->policy_publish_sequence, sequence + 1U,
                      __ATOMIC_SEQ_CST);
   /* Publish the one ordinary rule view under the protected bank sequence. */
-  clib_atomic_store_rel_n (&graph->gate_policy_revision, bundle->revision);
-  clib_atomic_store_rel_n (&graph->gate_policy_snapshot_hash,
-                           bundle->snapshot_hash);
-  clib_atomic_store_rel_n (&graph->gate_policy_rule_id, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_subject_uid, UINT32_MAX);
-  clib_atomic_store_rel_n (&graph->gate_policy_network_context_id, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_blocked, 0);
-  clib_atomic_store_rel_n (&graph->gate_policy_reason_id, 0);
-
-  clib_atomic_store_rel_n (&graph->l4_policy_revision, bundle->revision);
+  clib_atomic_store_rel_n (&graph->l4_policy_revision, snapshot->revision);
   clib_atomic_store_rel_n (&graph->l4_policy_snapshot_hash,
-                           bundle->snapshot_hash);
+                           snapshot->snapshot_hash);
   clib_atomic_store_rel_n (&graph->l4_policy_rule_id, 0);
   clib_atomic_store_rel_n (&graph->l4_policy_subject_uid, UINT32_MAX);
   clib_atomic_store_rel_n (&graph->l4_policy_network_context_id, 0);
@@ -4105,11 +3947,11 @@ product_packet_graph_publish_policy_bundle (
   clib_atomic_store_rel_n (&graph->l4_policy_direction, 0);
   clib_atomic_store_rel_n (&graph->l4_policy_protocol, 0);
   clib_atomic_store_rel_n (&graph->l4_policy_action, 0);
-  if (bundle->l4_rule_count == 1)
+  if (snapshot->l4_rule_count == 1)
     {
-      /* A one-rule typed bundle has a stable scalar identity for the S191
-       * evidence view; multi-rule bundles deliberately remain identity-free. */
-      const product_l4_policy_rule_t *rule = &bundle->l4_rules[0];
+      /* A one-rule snapshot has a stable scalar identity for diagnostic
+       * status; multi-rule snapshots deliberately remain identity-free. */
+      const product_l4_policy_rule_t *rule = &snapshot->l4_rules[0];
       clib_atomic_store_rel_n (&graph->l4_policy_rule_id, rule->rule_id);
       clib_atomic_store_rel_n (&graph->l4_policy_subject_uid, rule->uid);
       clib_atomic_store_rel_n (&graph->l4_policy_network_context_id,
@@ -4147,47 +3989,21 @@ product_packet_graph_publish_policy_bundle (
   clib_atomic_store_rel_n (&graph->gate_table_last_match_reason_id, 0);
   __atomic_store_n (&graph->l4_policy_active_bank, inactive_bank, __ATOMIC_SEQ_CST);
   clib_atomic_store_rel_n (&graph->l4_policy_view_active, 1);
-  clib_atomic_store_rel_n (&graph->flow_active_policy_revision, bundle->revision);
-  clib_atomic_store_rel_n (&graph->flow_active_snapshot_hash, bundle->snapshot_hash);
+  clib_atomic_store_rel_n (&graph->flow_active_policy_revision, snapshot->revision);
+  clib_atomic_store_rel_n (&graph->flow_active_snapshot_hash, snapshot->snapshot_hash);
   __atomic_store_n (&graph->policy_publish_sequence, sequence + 2U, __ATOMIC_SEQ_CST);
   graph->policy_publications++;
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   if (graph->policy_publications <= 256)
     fprintf (stderr, "s209 event=publish thread=%u generation=%llu revision=%llu snapshot_hash=%llu bank=%u sequence=%u reuse_begin_ns=%llu publish_begin_ns=%llu mono_ns=%llu\n",
-      vlib_get_thread_index (), (unsigned long long) bundle->generation,
-      (unsigned long long) bundle->revision, (unsigned long long) bundle->snapshot_hash,
+      vlib_get_thread_index (), (unsigned long long) snapshot->generation,
+      (unsigned long long) snapshot->revision, (unsigned long long) snapshot->snapshot_hash,
       inactive_bank, sequence + 2U, (unsigned long long) reuse_begin_ns,
       (unsigned long long) publish_begin_ns, (unsigned long long) product_packet_event_clock_ns ());
 #endif
   product_packet_graph_policy_writer_unlock (graph);
   product_root_dns_adapter_changed ();
   return PRODUCT_PACKET_OK;
-}
-
-product_packet_result_t
-product_packet_graph_apply_policy_bundle (
-  const product_packet_graph_policy_bundle_t *bundle)
-{
-  return product_packet_graph_publish_policy_bundle (bundle);
-}
-
-static void
-product_packet_graph_deactivate_policy_view (product_packet_graph_main_t *graph)
-{
-  u32 sequence;
-
-  if (graph == 0)
-    return;
-  product_packet_graph_policy_writer_lock (graph);
-  sequence = clib_atomic_load_acq_n (&graph->policy_publish_sequence);
-  if ((sequence & 1U) != 0)
-    sequence++;
-  __atomic_store_n (&graph->policy_publish_sequence, sequence + 1U, __ATOMIC_SEQ_CST);
-  clib_atomic_store_rel_n (&graph->l4_policy_view_active, 0);
-  /* Clearing/switching a policy view preserves flow identity and counters.
-   * The published epoch invalidates only each entry's next-packet cache. */
-  __atomic_store_n (&graph->policy_publish_sequence, sequence + 2U, __ATOMIC_SEQ_CST);
-  product_packet_graph_policy_writer_unlock (graph);
 }
 
 void
