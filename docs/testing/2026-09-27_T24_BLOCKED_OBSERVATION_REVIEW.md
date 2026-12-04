@@ -6,7 +6,7 @@ untracked additions. The 34 entering unrelated dirty paths were excluded.
 The [T24 ticket](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/74a66a66-7be5-425f-8761-5ab18928d4ae),
 [accepted Plane parent specification](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/28bb5f21-f21c-4018-a3c6-60a5dbfdb82e),
 accepted ADR-0009 in the entering working tree,
-[ADR-0010](../adr/0010-sqlite-observation-storage.md), and
+[ADR-0010](../archived/adr-legacy/adr-v1/0010-sqlite-observation-storage.md), and
 [T24 Interface](../interfaces/T24_BLOCKED_OBSERVATION.md) were the Spec sources.
 The repository's AGENTS/domain routing and the code-review smell baseline were
 the Standards sources. Final Product source SHA-256:

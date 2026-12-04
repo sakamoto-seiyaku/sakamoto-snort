@@ -7,8 +7,8 @@ returns REFUSED without closing unrelated messages on the same connection.
 The original SYN caller, original destination, Flow incarnation, generation and
 per-message token remain distinct from later capture facts and socket returns.
 
-Authority: [application DNS specification](../product/APPLICATION_DNS_SPEC.md),
-[ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md) and
+Authority: [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md),
+[ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md) and
 [SAKAMOTO-317](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/6d16bf8e-56bd-4493-9ad2-57f4334d7a94).
 This record qualifies **70 composed groups on one R3 APK**, across 16 actual
 cohorts. It is not one all-green invocation. The original APK and all **4,861**

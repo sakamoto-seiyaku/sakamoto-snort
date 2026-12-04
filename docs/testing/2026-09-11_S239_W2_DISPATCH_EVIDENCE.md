@@ -97,8 +97,8 @@ for a third packet copy. A wake mechanism change has not yet been A/B verified.
 
 ## Decision boundary and non-claims
 
-[ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md) and
-[per-worker ownership](../decisions/PER_WORKER_FLOW_OWNERSHIP.md) explicitly keep
+[ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md) and
+[per-worker ownership](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md) explicitly keep
 the prior conditional packet-wake proposal on HOLD and require reviewed fresh
 evidence before adoption. Implementation paused at that boundary; the new
 ownership/copy baseline in ADR-0007 is not reopened by this finding.

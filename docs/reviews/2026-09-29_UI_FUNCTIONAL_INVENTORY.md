@@ -42,7 +42,7 @@
 
 ### 1.2 跨平台适用范围
 
-[ADR-0002](../adr/0002-tauri-android-runtime-service-boundary.md) 已选择 Android/Linux 共享 Tauri UI、共享 Rust 产品能力与平台生命周期适配。当前仓库已有 Rust `product-core`、Linux Host API/CLI 和 Android runtime 接入；本次检查未发现正式 Tauri 前端工程入口。产品方向与当前落地程度分别记录，不因界面尚未接通而降低 Linux 的设计地位。
+[ADR-0002](../archived/adr-legacy/adr-v1/0002-tauri-android-runtime-service-boundary.md) 已选择 Android/Linux 共享 Tauri UI、共享 Rust 产品能力与平台生命周期适配。当前仓库已有 Rust `product-core`、Linux Host API/CLI 和 Android runtime 接入；本次检查未发现正式 Tauri 前端工程入口。产品方向与当前落地程度分别记录，不因界面尚未接通而降低 Linux 的设计地位。
 
 | 层面 | 可以共享的内容 | Android 需要处理的差异 | Linux 需要处理的差异 |
 | --- | --- | --- | --- |
@@ -76,7 +76,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 
 本节 A01–A06 的已接通入口主要指 Android；Linux 的对应运行承载与权限流程按第 1.2 节单独核对。
 
-主要依据：[RuntimeService](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java)、[初始化步骤模型](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeProfileInitializationPlan.java)、[S289 普通 VPN 验收](../testing/2026-09-28_S289_VPN_NORMAL_START.md)、[VPN 身份与回包决策](../decisions/VPN_ASYNC_UID_AND_RETURN_LINEAGE.md)。
+主要依据：[RuntimeService](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java)、[初始化步骤模型](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeProfileInitializationPlan.java)、[S289 普通 VPN 验收](../testing/2026-09-28_S289_VPN_NORMAL_START.md)、[VPN 身份与回包决策](../archived/adr-legacy/decisions/VPN_ASYNC_UID_AND_RETURN_LINEAGE.md)。
 
 | 编号 | 用户功能 | 当前能力与界面接入 | 旧原型对应 | 设计所需处理 |
 | --- | --- | --- | --- | --- |
@@ -105,7 +105,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 
 ### C. 规则与复用
 
-主要依据：[当前配置 ABI](../../src/product/include/sakamoto_product_rule_config.h)、[T02](../interfaces/T02_RULE_CONFIGURATION.md)、[T04](../interfaces/T04_RULE_GROUPS.md)、[T06](../interfaces/T06_STATIC_EXPRESSIONS.md)、[T07](../interfaces/T07_CT_EXPRESSIONS.md)、[统一规则规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)。
+主要依据：[当前配置 ABI](../../src/product/include/sakamoto_product_rule_config.h)、[T02](../interfaces/T02_RULE_CONFIGURATION.md)、[T04](../interfaces/T04_RULE_GROUPS.md)、[T06](../interfaces/T06_STATIC_EXPRESSIONS.md)、[T07](../interfaces/T07_CT_EXPRESSIONS.md)、[统一规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)。
 
 | 编号 | 用户功能 | 当前能力与界面接入 | 旧原型对应 | 设计所需处理 |
 | --- | --- | --- | --- | --- |
@@ -132,7 +132,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 | D03 | 查看活跃连接的 SNI | **已有独立查询**：有身份校验的 TLS/QUIC SNI 查询；普通 Flow 页提供身份和结果状态，名字需相关查询 | 访问详情、域名目标设想 | 需要详情层数据接入；与完整历史域名记录区别开 |
 | D04 | 按域名或域名列表控制 | **已有**：精确名称、名称及其所有下级域名、列表成员条件；整条规则要求已发布 TLS/QUIC 事实 | exact IP、域名扩展设想 | 名称语义要准确；不暗示通配符、正则或所有网络协议都适用 |
 | D05 | 区分未识别、识别不可用与确认无 SNI | **已有**：协议与 SNI 均有可用性/结果状态 | Unknown traffic | 不等待信息补齐后重判已经完成的包；数据不足不应显示成安全或明确不匹配结论 |
-| D06 | 理解 Root/VPN 的协议支持范围 | **已有明确边界**：普通 VPN Direct Egress 的产品基础是 IPv4/IPv6 TCP/UDP；其他协议的规则判断和实际转发能力须区分 | Root-only 旧说明 | 规则 ALLOW 不保证该模式具有对应转发能力；见 [ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md) |
+| D06 | 理解 Root/VPN 的协议支持范围 | **已有明确边界**：普通 VPN Direct Egress 的产品基础是 IPv4/IPv6 TCP/UDP；其他协议的规则判断和实际转发能力须区分 | Root-only 旧说明 | 规则 ALLOW 不保证该模式具有对应转发能力；见 [ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md) |
 
 当前目录的 20 个标签：DNS、HTTP、TLS、QUIC、SSH、mDNS、SMTP、FTP control、FTP data、FTPS、OpenVPN、WireGuard、SOCKS4、SOCKS5、RDP、STUN、RTP、RTCP、SIP、DTLS。识别覆盖是各 R1–R4 合同限定的报文形式与启发式范围；QUIC 标签不自动等于 HTTP/3，DTLS 标签不提供 TLS SNI。
 
@@ -157,7 +157,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 
 ### F. 配置保存与导入导出
 
-主要依据：[T02](../interfaces/T02_RULE_CONFIGURATION.md)、[T03](../interfaces/T03_STARTUP_REPAIR.md)、[T19](../interfaces/T19_CONFIGURATION_IMPORT.md)、[配置导入源码](../../crates/product-core/src/rule_import.rs)、[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)。
+主要依据：[T02](../interfaces/T02_RULE_CONFIGURATION.md)、[T03](../interfaces/T03_STARTUP_REPAIR.md)、[T19](../interfaces/T19_CONFIGURATION_IMPORT.md)、[配置导入源码](../../crates/product-core/src/rule_import.rs)、[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)。
 
 | 编号 | 用户功能 | 当前能力与界面接入 | 旧原型对应 | 设计所需处理 |
 | --- | --- | --- | --- | --- |
@@ -182,7 +182,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 
 ### H. 产品设置与扩展设计
 
-判断范围为当前 `app/android-runtime`、Rust 产品控制面和 C/VPP 主线；不是对相邻旧 App 全部功能的判断。依据：[Android manifest](../../app/android-runtime/src/main/AndroidManifest.xml)、[DebugControlActivity](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/DebugControlActivity.java)、[当前存储](../../crates/product-core/src/observation_store.rs)、[统一规格范围](../product/UNIFIED_RULE_ENGINE_SPEC.md)。
+判断范围为当前 `app/android-runtime`、Rust 产品控制面和 C/VPP 主线；不是对相邻旧 App 全部功能的判断。依据：[Android manifest](../../app/android-runtime/src/main/AndroidManifest.xml)、[DebugControlActivity](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/DebugControlActivity.java)、[当前存储](../../crates/product-core/src/observation_store.rs)、[统一规格范围](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)。
 
 | 编号 | 功能或设想 | 当前判断 | 旧原型对应 / 后续设计含义 |
 | --- | --- | --- | --- |

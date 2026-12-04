@@ -13,7 +13,7 @@ or a release gate. Open work belongs to Plane.
 - The old interface table and three unambiguously superseded decision records
   are [archived intact](../archived/pre-vpp/README.md), with current navigation or
   redirects at their stable paths. Mixed principle/history documents remain
-  in place and are classified in the [decision map](../decisions/README.md).
+  in place and are classified in the [decision map](../archived/adr-legacy/README.md).
 - [Test navigation](../../tests/README.md) and [tooling](../tooling/README.md)
   separate executable current checks, scoped collectors, evidence and history.
 

@@ -2,8 +2,8 @@
 
 Date: 2026-09-25. Scope: [SAKAMOTO-254](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/d7c2eaa5-324a-4c45-8e8b-2315c1eae77c).
 Result: **PASS for T03 representative acceptance**. This implements the startup
-repair slice of [ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)
-and the [unified rule specification](../product/UNIFIED_RULE_ENGINE_SPEC.md).
+repair slice of [ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)
+and the [unified rule specification](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md).
 The [interface contract](../interfaces/T03_STARTUP_REPAIR.md) records ownership,
 readiness, continuation, failure and stop semantics. It does not lift the
 ordinary-user VPN launch gate.

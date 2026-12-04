@@ -2,7 +2,7 @@
 
 2026-10-02。用户授权用两个案例继续推演，指定子代理 gpt-6-astra／low／priority（fast），以乔布斯式品味为最高指导；若无法定夺，再启第三席作 Jobs 哲学思考。
 本轮两个全新代理先各自独立写稿，主代理实际读完两份后，双方各提出并回答两问。四项质询真实完成，记录见[A 席](2026-10-02_RULE_CREATION_ASTRA_A.md)、[B 席](2026-10-02_RULE_CREATION_ASTRA_B.md)。
-下文保留本轮推演及取舍过程。用户随后接受主代理总结的新建主流程，并要求形成[交互文字稿](../product/RULE_CREATION_INTERACTION_DRAFT.md)；确认范围见[产品基线](../product/NETWORK_CONTROL_PRODUCT_VISION.md#2026-10-02-接受新建规则主流程)，其余具体案例与呈现细节仍为讨论材料。
+下文保留本轮推演及取舍过程。用户随后接受主代理总结的新建主流程，并要求形成[交互文字稿](../archived/product/RULE_CREATION_INTERACTION_DRAFT.md)；确认范围见[产品基线](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md#2026-10-02-接受新建规则主流程)，其余具体案例与呈现细节仍为讨论材料。
 
 ## 我的品味选择
 

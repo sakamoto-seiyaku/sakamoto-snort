@@ -1,6 +1,6 @@
 # S324 — domain-IP association facts and independent lifetime
 
-Task authority is SAKAMOTO-324 under the [application DNS specification](../product/APPLICATION_DNS_SPEC.md)
+Task authority is SAKAMOTO-324 under the [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md)
 section 10. This record states what was actually qualified. **No Pixel 6a run has been made for this
 slice**: everything below is Host evidence.
 
@@ -89,7 +89,7 @@ Product hook or owned route left.
 
 ## Follow-up: every allowed answer (2026-10-31)
 
-User decision recorded in the [specification](../product/APPLICATION_DNS_SPEC.md) section 10: allowed answers
+User decision recorded in the [specification](../archived/specs/APPLICATION_DNS_SPEC.md) section 10: allowed answers
 create association facts whether or not DNS replacement is enabled; whether they take part in decisions is the
 user's policy.
 

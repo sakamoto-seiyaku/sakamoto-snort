@@ -55,7 +55,7 @@ Root 保留原应用的内核 TCP 连接，Product 在包的 NFQUEUE 路径中�
 
 两张**进程级**火焰图的百分比还会受工作记在哪个 task 上影响。应用线程、softirq/ksoftirqd 等进程外成本未被这里完整涵盖，不能把 Root 图中较小的插件宽度直接换算成整机效率倍数。本轮未做同条件 Root/VPN 配对，因此只确认结构差别，不给一个新的模式间倍率。
 
-这是当前 [ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)明确承认的 packet-to-flow 重建成本。删掉整套本地 transport reconstruction 通常需要 Root 或远端 L3 网关等拓扑变化；它们改变本轮普通、本地 Direct VPN 的前提。将 HEV 换成另一个用户态 TCP 栈，本身也没有消除这条桥接路径。
+这是当前 [ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)明确承认的 packet-to-flow 重建成本。删掉整套本地 transport reconstruction 通常需要 Root 或远端 L3 网关等拓扑变化；它们改变本轮普通、本地 Direct VPN 的前提。将 HEV 换成另一个用户态 TCP 栈，本身也没有消除这条桥接路径。
 
 ## 最有潜力的大方向：增大本地内层 TCP 分段
 

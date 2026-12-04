@@ -16,7 +16,7 @@
 | 通用双向 TCP 重组 | 序列区间、缺口、去重及内存／工作／时间预算 | nDPI 不可直接当作这一层的替代品 |
 | 扣住原包等待判定 | VPP buffer 所有权及待决 verdict | 正式规格不允许为 SNI 等待，也没有自动前 N 包放行 |
 
-现有 56 字节是 **LPI 状态实测值**，不能套到 nDPI。额度耗尽保留已发布事实、停止生产者并记录原因，不能生成最终 Unknown 或无 SNI；识别与 SNI 的停止独立。本包截止前同步发布可影响本包，迟到结果只影响后续包。[T12](../interfaces/T12_PUBLISHED_PROTOCOL_FACTS.md)、[正式规格 §6](../product/UNIFIED_RULE_ENGINE_SPEC.md#6-lpi-sni-and-domain-matching)
+现有 56 字节是 **LPI 状态实测值**，不能套到 nDPI。额度耗尽保留已发布事实、停止生产者并记录原因，不能生成最终 Unknown 或无 SNI；识别与 SNI 的停止独立。本包截止前同步发布可影响本包，迟到结果只影响后续包。[T12](../interfaces/T12_PUBLISHED_PROTOCOL_FACTS.md)、[正式规格 §6](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md#6-lpi-sni-and-domain-matching)
 
 三个源码例子说明实际差异：
 
@@ -44,7 +44,7 @@ module 内写当前 `packet`、时间和调度状态，不能让多个 worker �
 
 Flow 状态由调用者分配并清零，示例使用 `ndpi_flow_malloc`；产品可研究嵌入／预分配、不能照搬示例的第二张流表。结束时先释放动态成员；`ndpi_free_flow_data` 与同时释放外壳的 `ndpi_free_flow` 不可混用。当前包指针是同步读取的借用，module 的临时 packet 字段可残留指针值，不能跨调用使用；需要跨包的字节由 detector 复制到自有空间。适配器不得延长 VPP buffer 生命周期，并须逐一审计启用 detector 的分配与释放。[示例](https://github.com/ntop/nDPI/blob/4aaa11c1c4bba0eff9fe7282cf6b2f3ea558ad2b/example/reader_util.c#L937-L943)、[释放接口](https://github.com/ntop/nDPI/blob/4aaa11c1c4bba0eff9fe7282cf6b2f3ea558ad2b/src/include/ndpi_api.h#L307-L338)、[TLS 复制](https://github.com/ntop/nDPI/blob/4aaa11c1c4bba0eff9fe7282cf6b2f3ea558ad2b/src/lib/protocols/tls.c#L508-L529)
 
-直接启用原生 TLS buffer，再加产品 TCP 缓存，会重复持有同一握手字节，与“一份 TCP 字节缓存、解析器只留状态和小结果”冲突。可研究禁用重叠解析、共享缓存适配，或让某个实现成为唯一缓存所有者；每条路线都要证明序列／预算合同。没有证据表明换个配置就能零修改复用现有缓存。当前 T12 的“无逐包分配”也不能沿用为完整 nDPI 的既成性质。[正式规格 §6](../product/UNIFIED_RULE_ENGINE_SPEC.md#6-lpi-sni-and-domain-matching)
+直接启用原生 TLS buffer，再加产品 TCP 缓存，会重复持有同一握手字节，与“一份 TCP 字节缓存、解析器只留状态和小结果”冲突。可研究禁用重叠解析、共享缓存适配，或让某个实现成为唯一缓存所有者；每条路线都要证明序列／预算合同。没有证据表明换个配置就能零修改复用现有缓存。当前 T12 的“无逐包分配”也不能沿用为完整 nDPI 的既成性质。[正式规格 §6](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md#6-lpi-sni-and-domain-matching)
 
 ## 调度与发布语义，比多几条签名更值得参考
 

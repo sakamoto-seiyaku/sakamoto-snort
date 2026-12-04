@@ -60,7 +60,7 @@ Root/TUN 的读取预算分别见 [Root adapter](../../src/product/vpp/product_r
 
 当前 [driver input](../../src/product/vpp/product_vpn_flow_stack.c#L296) 逐包 copy 后 schedule；[owner input node](../../src/product/vpp/product_vpn_flow_stack.c#L320) 后续接收 broker 消息并执行 8 quanta/200 μs 的 bounded step。这里的 quanta 是协程调度单位，不等于八个 packet。owner-local、fd/timer notification 和 bounded execution 都已实现；欠缺的是 frame 输入与这些服务预算的协作，以及摊薄每包独立进入/退出 HEV/lwIP context 的接口。
 
-已有失败 batch 记录中的 `PACKET_CREDIT` 拒绝只能说明要核对 admission/drain/capacity，不能证明修改预算就会加速。HEV 的 packet credit 与 VPP primary handoff credit 也是两种不同账本。尤其不能在 full-copy 之前草率丢包：input 路径还可能有 incarnation/UID 不匹配时关闭旧 session 的副作用。候选接口应保持这些副作用和拒绝结果，保留两次所有权边界复制、owner 内执行和 graph 非递归返回。[I/O 与 Flow Stack 专项](vpp-practices-20261011/io-flow-stack.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md#2026-09-05-kiss-copy-and-ownership-contract)。
+已有失败 batch 记录中的 `PACKET_CREDIT` 拒绝只能说明要核对 admission/drain/capacity，不能证明修改预算就会加速。HEV 的 packet credit 与 VPP primary handoff credit 也是两种不同账本。尤其不能在 full-copy 之前草率丢包：input 路径还可能有 incarnation/UID 不匹配时关闭旧 session 的副作用。候选接口应保持这些副作用和拒绝结果，保留两次所有权边界复制、owner 内执行和 graph 非递归返回。[I/O 与 Flow Stack 专项](vpp-practices-20261011/io-flow-stack.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md#2026-09-05-kiss-copy-and-ownership-contract)。
 
 ## 已利用、受约束和次级机会
 
@@ -74,7 +74,7 @@ Root/TUN 的读取预算分别见 [Root adapter](../../src/product/vpp/product_r
 
 前三行的依据分别见各专项、[metadata 恢复](../../src/product/vpp/product_packet_graph.c#L782)、[Android notification patch](../../src/product/vpp/android/patches/0019-vpp-worker-notification-latch.patch)、[snapshot claim/release](../../src/product/vpp/product_packet_graph.c#L435)。规则单 key 已有[编译器 NEON 证据](../testing/2026-10-11_PIXEL6A_INCREMENTAL_BATCH.md#L296)；没有显式 intrinsics 不等于二进制没有 SIMD。本审查的重点是跨独立包的工作组织。
 
-上述建议限定于 [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md) 的 VPP-native C 主线。上游 C 代码是机制证据，POC 和已删除 C++ 不作为实现模板。
+上述建议限定于 [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md) 的 VPP-native C 主线。上游 C 代码是机制证据，POC 和已删除 C++ 不作为实现模板。
 
 ## 怎样判断后续实现真的使用了这些机制
 

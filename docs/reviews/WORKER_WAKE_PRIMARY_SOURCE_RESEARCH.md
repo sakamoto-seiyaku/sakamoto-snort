@@ -21,8 +21,8 @@ from the source handoff queue: removing work from a queue does not execute it.
 The companion investigation records the corresponding local/upstream details.
 
 The prior conditional packet-wake proposal remains on HOLD under
-[ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md) and
-[per-worker ownership](../decisions/PER_WORKER_FLOW_OWNERSHIP.md).
+[ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md) and
+[per-worker ownership](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md).
 Research does not restore that patch or reopen the accepted ownership/copy
 boundaries. Foreign frameworks below provide protocols to examine, not source
 to transplant into the VPP-native C product.

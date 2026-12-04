@@ -65,7 +65,7 @@ with `vpn_flow_stack_not_ready`, `adapter=unavailable` and
 management_unavailable`; the same typed response retained the RuntimeService
 error code and stopped state, rather than presenting an empty successful Flow
 page. This is the [current product readiness boundary](../current/README.md)
-and [VPN release gate](../product/ANDROID_L4_RELEASE_GATE.md), not evidence of
+and [VPN release gate](../archived/product/ANDROID_L4_RELEASE_GATE.md), not evidence of
 ordinary-user VPN protection. The controlled HEV run above supplies the
 separate available VPN packet-path/query evidence. The normal UI attempt and
 its raw response are retained in `pixel-vpn-ui-final4c/`; its

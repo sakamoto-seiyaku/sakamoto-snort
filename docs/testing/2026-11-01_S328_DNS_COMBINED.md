@@ -1,6 +1,6 @@
 # S328 — DNS combination and normal-use acceptance
 
-Task authority is SAKAMOTO-328 under the [application DNS specification](../product/APPLICATION_DNS_SPEC.md).
+Task authority is SAKAMOTO-328 under the [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md).
 Each delivered ticket keeps its own record (S310–S327); this record adds the combined matrix on one artifact. It
 does not close or change the parent SAKAMOTO-309, and does not claim association enforcement, which remains
 deferred.

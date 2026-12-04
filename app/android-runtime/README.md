@@ -5,7 +5,7 @@ The stage/build instructions below remain the Android entrypoint. The old
 Activity/AppDetail ingestion has no current Product producer; see the
 [channel audit](../../docs/reviews/2026-11-01_ACTIVITY_CHANNEL_GAP.md) before reusing its UI tests.
 
-> **Current state:** ADR-0008 removed the C++ daemon and its APK artifact.
+> **Current state:** Legacy ADR-0008 (now [ADR-0001](../../docs/adr/0001-arch-vpp-c-datapath-no-cpp.md)) removed the C++ daemon and its APK artifact.
 > S171-S196 now provide the VPP-native Product Core runtime and lifecycle
 > contract. `build-debug-apk.sh` stages `libvpp_runtime.so` with
 > `libproduct_core_plugin.so`; current acceptance boundaries are recorded in

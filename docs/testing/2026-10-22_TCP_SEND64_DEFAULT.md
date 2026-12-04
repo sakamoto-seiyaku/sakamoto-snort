@@ -7,7 +7,7 @@ and the Android Product builder. Explicit
 The existing option name is retained for compatibility.
 
 This implements the user's capacity selection after the
-[ADR-0007 design update](../adr/0007-owner-local-lwip-direct-egress.md#2026-10-22-user-selected-tcp-send-buffer-capacity).
+[ADR-0007 design update](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md#2026-10-22-user-selected-tcp-send-buffer-capacity).
 It establishes local transport/build correctness; it establishes no device or
 throughput improvement. No installation, ADB, device execution, Wi-Fi change,
 frequency change, CPU placement or new performance campaign occurred.

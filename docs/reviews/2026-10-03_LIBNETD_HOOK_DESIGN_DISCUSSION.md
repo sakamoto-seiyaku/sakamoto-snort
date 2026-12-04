@@ -58,7 +58,7 @@ flowchart LR
 
 ## 政策与观察保持小且独立
 
-[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)仍由VPP管理、保存和编译有效配置。hook读取其只读DNS阶段投影，不由App复制另一份可编辑规则，不增加另一套优先顺序。
+[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)仍由VPP管理、保存和编译有效配置。hook读取其只读DNS阶段投影，不由App复制另一份可编辑规则，不增加另一套优先顺序。
 
 投影必须保持完整规则与例外意义；不能从包含连接条件的规则中摘出域名，变成更宽的独立拦截。尚未知的事实保持未知；导出格式与跨进程发布属于后续正式接口设计，本轮不冻结。
 

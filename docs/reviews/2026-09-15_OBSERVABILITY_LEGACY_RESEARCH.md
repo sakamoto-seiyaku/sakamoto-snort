@@ -25,12 +25,12 @@ H3–H5 的 OpenSpec 材料仅用于追溯当时的需求、实施声明与验�
 
 | 标记 | 证据与用途 |
 | --- | --- |
-| D1 | [Flow Telemetry 工作决策](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)，4 月起源与 6 月覆盖说明；需求、边界、后续 raw facts 变更 |
+| D1 | [Flow Telemetry 工作决策](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)，4 月起源与 6 月覆盖说明；需求、边界、后续 raw facts 变更 |
 | D2 | [SNORT-10 讨论记录](SNORT_10_DISCUSSION_NOTES.md)，§1 Observability、§2 Traffic Windows、§9 PerfMetrics、§10 Authoring Layer；设计收口证据 |
 | D3 | [旧版接口规范存档](../archived/pre-vpp/INTERFACE_SPECIFICATION.md)，§2.8；描述 SNORT-10 目标接口，不单独证明 producer 实现 |
 | D4 | [2026-06-16 NFQUEUE 性能与架构审计](NFQUEUE_PERFORMANCE_ARCHITECTURE_REVIEW.md)，静态审计与问题背景；该文明确未执行真机 benchmark |
 | D5 | [历史性能测试记录](../testing/PERFORMANCE_TEST_RECORD.md)，3 月 16 日与 4 月 24 日的执行记录及限制 |
-| D6 | [当前接口导航](../INTERFACE_SPECIFICATION.md)，明确旧 v3.10 daemon 接口整体归档；[Android 产品计划](../product/ANDROID_L4_PRODUCT_PLAN.md) §3 的 consumer/store owner 仅作后来产品边界说明 |
+| D6 | [当前接口导航](../INTERFACE_SPECIFICATION.md)，明确旧 v3.10 daemon 接口整体归档；[Android 产品计划](../archived/product/ANDROID_L4_PRODUCT_PLAN.md) §3 的 consumer/store owner 仅作后来产品边界说明 |
 | H1 | Git 提交演进：`6642b78`、`5c5b7b5`、`e321544`、`a399c64`、`57bb862`、`df9d239`、`0122570`、`85ace47`、`6239ccb`、`7c44e34`、`52dc093`；提交日期/变更内容证据 |
 | H2 | 删除前历史对象 `969b19be3f37b6febcf2eb2f56fcd8ba79b14ae2:archive/current-head/src/`；归档的旧 daemon 实现，重点文件见下表 |
 | H3 | `df9d2392feebdfcc194aacc3167f147aef134045:openspec/changes/archive/2026-04-30-add-flow-telemetry-plane/tasks.md`；历史完成记录，含具体 device/ASAN/UBSAN/perf 结果 |
@@ -215,12 +215,12 @@ consumer 持久化、查询、GEO/ASN、派生排行从 Flow Telemetry MVP 起�
 | 观察面 | 可供当前讨论参考的职责 / 原则 | 证据及限制 |
 | --- | --- | --- |
 | 当前 status 与 metrics | status 说明当前配置、生效版本和能力状态；metrics 说明一定范围内的累计量或健康信号。规则已保存、已应用、被评估、成为 winner、实际阻止必须分别解释；零命中不能代替状态查询。 | [SNORT-10 §1、§10](SNORT_10_DISCUSSION_NOTES.md)；[旧接口 §2.8](../archived/pre-vpp/INTERFACE_SPECIFICATION.md)。 |
-| live flow 表 | “现在还存在什么 flow”是运行态读取问题，需与历史 records 的消费结果分清；不能因消费端保有记录就宣称它仍是 live flow。 | 旧接口明确列出 CT 汇总 metrics 与 telemetry records，本次复核**未找到完整独立 live-flow 列表/查询契约**；不把它写成旧版已有能力。[旧接口 §2.8](../archived/pre-vpp/INTERFACE_SPECIFICATION.md)；[Flow Telemetry §2、A](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。 |
+| live flow 表 | “现在还存在什么 flow”是运行态读取问题，需与历史 records 的消费结果分清；不能因消费端保有记录就宣称它仍是 live flow。 | 旧接口明确列出 CT 汇总 metrics 与 telemetry records，本次复核**未找到完整独立 live-flow 列表/查询契约**；不把它写成旧版已有能力。[旧接口 §2.8](../archived/pre-vpp/INTERFACE_SPECIFICATION.md)；[Flow Telemetry §2、A](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。 |
 | Traffic Windows | 普通用户需要低成本、可持续使用的流量概况；这不应要求启动详细追踪或完整 Flow Telemetry。窗口覆盖、统计单位、实际 verdict 与 reset 边界应清楚。 | [SNORT-10 §2](SNORT_10_DISCUSSION_NOTES.md)。这是后期收口设计；第 6 节已说明其未在旧归档 producer 中整套实现。 |
-| Flow Telemetry / 历史记录 | 有界导出业务事实供历史、时间线及后续查询；原始事实应足以解释方向、身份是否已知、执行结果与结束原因，不能让 UI 猜测。记录导出、读取、落盘和保留是不同成功边界。 | [Flow Telemetry §0–3、A–E](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。真实早期 producer 有证据，完整产品历史库不在其 MVP 验收范围。 |
+| Flow Telemetry / 历史记录 | 有界导出业务事实供历史、时间线及后续查询；原始事实应足以解释方向、身份是否已知、执行结果与结束原因，不能让 UI 猜测。记录导出、读取、落盘和保留是不同成功边界。 | [Flow Telemetry §0–3、A–E](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。真实早期 producer 有证据，完整产品历史库不在其 MVP 验收范围。 |
 | 按需 Packet Diagnostics | 常态界面先给概况；用户主动排障时再针对对象查看详细 inputs、stages、winner 与 skipped reason。诊断观察真实执行，不改变判决；停止诊断后应释放重观察状态。 | [SNORT-10 §1](SNORT_10_DISCUSSION_NOTES.md)。保留需求与生命周期原则，不自动继承旧 channel、selector 或命令限制。 |
 | PerfMetrics | 常态应能发现明显退化；详细性能分析按需启用，并说明测量起止、采样覆盖和观察自身的成本。性能慢、策略阻止、观测记录丢失是不同问题。 | [SNORT-10 §9](SNORT_10_DISCUSSION_NOTES.md)；[旧接口 §2.8](../archived/pre-vpp/INTERFACE_SPECIFICATION.md)。NFQUEUE 的计时边界不能直接等同 VPP 执行成本。 |
-| 本机 consumer / store | packet runtime 产生事实；本机产品服务负责消费、查询、聚合和有界保留。UI 关闭不应被理解成用户主动停止历史消费；UI 查询产品数据，不拥有第二份权威规则或历史数据库。 | 旧职责来源是 [Flow Telemetry §3.2、§3.5、E](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)；当前 owner 意图见 [产品计划 §3](../product/ANDROID_L4_PRODUCT_PLAN.md)。**consumer 契约不等于数据库已完成。** |
+| 本机 consumer / store | packet runtime 产生事实；本机产品服务负责消费、查询、聚合和有界保留。UI 关闭不应被理解成用户主动停止历史消费；UI 查询产品数据，不拥有第二份权威规则或历史数据库。 | 旧职责来源是 [Flow Telemetry §3.2、§3.5、E](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)；当前 owner 意图见 [产品计划 §3](../archived/product/ANDROID_L4_PRODUCT_PLAN.md)。**consumer 契约不等于数据库已完成。** |
 
 规则归因尤其值得延续：**后端拥有完整规则、规则组、绑定关系以及集合编译和执行链；前端编辑与展示这些对象。** 执行证据保留可回溯来源，后端据此解释规则本体和生效路径，不要求 UI 自建第二个规则引擎，也不把编译后的内部片段误当用户独立规则。[SNORT-10 §10](SNORT_10_DISCUSSION_NOTES.md) 已明确 source graph、runtime ref 与后端重建完整 source chain 的分工；当前自动编排意图见 [规则引擎讨论记录](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)。具体规则顺序、编译阶段与归因字段仍以当前讨论为准。
 
@@ -228,15 +228,15 @@ consumer 持久化、查询、GEO/ASN、派生排行从 Flow Telemetry MVP 起�
 
 ### 8.2 需要按 VPP 与个人设备重新分工的旧边界
 
-- **daemon 不等于整个后端。** 旧文“consumer / 前端承担历史”应拆解为 UI 和本机产品服务；“Control Plane 不做历史库”也不能被读成当前 Local Product Backend 不负责存储。VPP、控制与产品服务之间如何承载上述职责，需要结合当前边界讨论。[Flow Telemetry §1、§3.5](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)；[当前产品计划 §3](../product/ANDROID_L4_PRODUCT_PLAN.md)。
-- **概况、live flow 和历史分别有覆盖面。** 当前 FlowEntry 在前置策略通过后才创建，pre-DROP 不在 flow 表中；既不能只靠 live flow 表，也不能只靠 Flow lifecycle records 声称覆盖全部阻止尝试。普通概况要回答到哪里、主动诊断再追到哪里，须按用户任务确定。[Flow Telemetry 的 SNORT-10 覆盖说明及 A/B](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)；[当前 FlowEntry 定义](../../CONTEXT.md)。
+- **daemon 不等于整个后端。** 旧文“consumer / 前端承担历史”应拆解为 UI 和本机产品服务；“Control Plane 不做历史库”也不能被读成当前 Local Product Backend 不负责存储。VPP、控制与产品服务之间如何承载上述职责，需要结合当前边界讨论。[Flow Telemetry §1、§3.5](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)；[当前产品计划 §3](../archived/product/ANDROID_L4_PRODUCT_PLAN.md)。
+- **概况、live flow 和历史分别有覆盖面。** 当前 FlowEntry 在前置策略通过后才创建，pre-DROP 不在 flow 表中；既不能只靠 live flow 表，也不能只靠 Flow lifecycle records 声称覆盖全部阻止尝试。普通概况要回答到哪里、主动诊断再追到哪里，须按用户任务确定。[Flow Telemetry 的 SNORT-10 覆盖说明及 A/B](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)；[当前 FlowEntry 定义](../archived/handoffs/CONTEXT_v1_legacy.md)。
 - **统计观察点和性能边界须重定。** 接口、网络类型、设备方向、Flow 方向、策略结果及传输结果不能因都叫“流量”就合并；VPP counters、产品窗口与记录如何分工，应由要回答的问题决定，不机械复制旧 NFQUEUE metrics 分类。[旧接口 §2.8](../archived/pre-vpp/INTERFACE_SPECIFICATION.md)；本报告 §4.1、§4.5。
-- **按个人终端组织成本与体验。** 常态概况和主动排障的详细追踪是有用的旧分层；不据此引入网关式持续逐包采集、外部分析平台或无界历史。观察须照顾手机资源和用户联网，同时不把实现配额变成普通用户先要理解的配置。[SNORT-10 §1、§9](SNORT_10_DISCUSSION_NOTES.md)；[个人终端部署范围](../../CONTEXT.md)；[产品计划](../product/ANDROID_L4_PRODUCT_PLAN.md)。
+- **按个人终端组织成本与体验。** 常态概况和主动排障的详细追踪是有用的旧分层；不据此引入网关式持续逐包采集、外部分析平台或无界历史。观察须照顾手机资源和用户联网，同时不把实现配额变成普通用户先要理解的配置。[SNORT-10 §1、§9](SNORT_10_DISCUSSION_NOTES.md)；[个人终端部署范围](../archived/handoffs/CONTEXT_v1_legacy.md)；[产品计划](../archived/product/ANDROID_L4_PRODUCT_PLAN.md)。
 
 ### 8.3 不作为当前参考的具体实现与过时语义
 
 - 不恢复旧 C++ daemon、CT/telemetry 数据结构、shared-memory ABI、vNext 命令面、旧采样/聚合算法或容量常量。前述职责参考不是源码移植授权；当前产品接口导航已明确旧 surface 归档。[当前接口导航](../INTERFACE_SPECIFICATION.md)。
-- 不沿用持久 `tracked`、无 consumer 仍构造重解释、would-match 平行引擎、让前置 DROP 为了观测进入 CT，或把固定旧 stages / 排序语义当作当前编译器契约。[SNORT-10 §1、§10](SNORT_10_DISCUSSION_NOTES.md)；[Flow Telemetry 覆盖说明](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。
+- 不沿用持久 `tracked`、无 consumer 仍构造重解释、would-match 平行引擎、让前置 DROP 为了观测进入 CT，或把固定旧 stages / 排序语义当作当前编译器契约。[SNORT-10 §1、§10](SNORT_10_DISCUSSION_NOTES.md)；[Flow Telemetry 覆盖说明](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。
 - 不把旧“consumer 可计算”当作完整数据库已验收，不把 Traffic Windows 等后期设计标成现成产品，也不把旧 Flow 导出覆盖或测试结果扩展成当前 VPP 完成证明。本报告保留的是已记录需求与经验，当前实现状态另由 [综合调查](2026-09-15_OBSERVABILITY_REQUIREMENTS_REVIEW.md) 核对。
 
 ## 9. 旧常态快照、阈值输出与 debug 通道的定向核对（2026-09-18）
@@ -245,7 +245,7 @@ consumer 持久化、查询、GEO/ASN、派生排行从 Flow Telemetry MVP 起�
 
 ### 9.1 输出累计值；阈值判断使用相对上次成功导出的增量
 
-`Conntrack::observeFlowTelemetry` 先增加 flow 的 `totalPackets/totalBytes` 与 in/out 累计量，再决定是否输出；`FlowV1Fields` 与 `encodeFlowV1` 写入的仍是累计值，**不是 delta，也不在导出后清零**。consumer 按相同 `flowInstanceId` 的前后快照求差。`recordSeq`、last-export counters/time 只在成功写入 ring 后推进；失败不消耗待导出的累计差值。[H2 `Conntrack.cpp:3182–3195,3346–3370`；`FlowTelemetryRecords.hpp::FlowV1Fields`；`FlowTelemetryRecords.cpp::encodeFlowV1`；[决议 §6、B、D](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
+`Conntrack::observeFlowTelemetry` 先增加 flow 的 `totalPackets/totalBytes` 与 in/out 累计量，再决定是否输出；`FlowV1Fields` 与 `encodeFlowV1` 写入的仍是累计值，**不是 delta，也不在导出后清零**。consumer 按相同 `flowInstanceId` 的前后快照求差。`recordSeq`、last-export counters/time 只在成功写入 ring 后推进；失败不消耗待导出的累计差值。[H2 `Conntrack.cpp:3182–3195,3346–3370`；`FlowTelemetryRecords.hpp::FlowV1Fields`；`FlowTelemetryRecords.cpp::encodeFlowV1`；[决议 §6、B、D](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
 
 | 记录 | 实际触发条件 | 需要限定的含义 |
 | --- | --- | --- |
@@ -255,13 +255,13 @@ consumer 持久化、查询、GEO/ASN、派生排行从 Flow Telemetry MVP 起�
 | UPDATE：执行状态 | 对照上次成功导出，decision key 或 ruleId / known 状态变化 | 旧 key 包含 CT state/direction、verdict、reason、ifaceKind、ruleId；没有后来契约中的 ruleMode。 |
 | END | 过期 sweep 退役、资源驱逐、关闭/禁用 telemetry 的有界 cleanup | 仅 best-effort；TCP 进入 closing 后的过期退役可标 TCP_END_DETECTED，不应写成“每个 FIN/RST 当场保证发送 END”。 |
 
-触发源码：[H2 `Conntrack.cpp:61–74,626–642,642–740,785,803–829,919–1060,3238–3310`；IPv6 的 `observeFlowTelemetry` 对称路径]。旧 `FlowTelemetry.hpp::Config` 的默认阈值是 128 包、128 KiB、5 秒；consumer polling 默认 1 秒，**polling 读取节奏与 producer 导出节奏不是一回事**。这些仅是历史参数，不是本轮建议值。决议也明确“不另设为了定期上报还活着的扫描线程”。[H2 `FlowTelemetry.hpp:27–42`；[决议 A、D](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
+触发源码：[H2 `Conntrack.cpp:61–74,626–642,642–740,785,803–829,919–1060,3238–3310`；IPv6 的 `observeFlowTelemetry` 对称路径]。旧 `FlowTelemetry.hpp::Config` 的默认阈值是 128 包、128 KiB、5 秒；consumer polling 默认 1 秒，**polling 读取节奏与 producer 导出节奏不是一回事**。这些仅是历史参数，不是本轮建议值。决议也明确“不另设为了定期上报还活着的扫描线程”。[H2 `FlowTelemetry.hpp:27–42`；[决议 A、D](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
 
 ### 9.2 没有独立的“规则命中达到次数后批量导出”记录
 
 核对的 shared-memory 顶层类型只有 `FLOW`、`DNS_DECISION`；没有 `RULE_HIT_BATCH` 一类规则批量记录。规则命中有自己的低成本 `hitPackets/hitBytes/lastHitTsNs`（及旧 would 计数），但 `observeEnforceHit` 只更新这些 counters，不触发 telemetry 导出。常态 Flow 中的 ruleId 是执行结果归因；其变化或 Flow 计数/时间条件促使 UPDATE。[H2 `FlowTelemetryAbi.hpp::RecordType`；`IpRulesEngine.cpp:2824–2845`；`Conntrack.cpp:3225–3264`]
 
-所以“多次包处理后才输出一条快照”有源码证据；“按规则收集 N 次 hit 后输出独立批量记录”在本次核对范围内没有证据。DNS_DECISION 也保持独立的 blocked DNS decision 事实，不是规则 hit 批量格式。[H2 `FlowTelemetryRecords.hpp` 的 DNS_DECISION 定义；[决议 §6、E](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
+所以“多次包处理后才输出一条快照”有源码证据；“按规则收集 N 次 hit 后输出独立批量记录”在本次核对范围内没有证据。DNS_DECISION 也保持独立的 blocked DNS decision 事实，不是规则 hit 批量格式。[H2 `FlowTelemetryRecords.hpp` 的 DNS_DECISION 定义；[决议 §6、E](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
 
 ### 9.3 普通与 debug 不共用 payload 通道；不能据此断言必须两个 socket 或已共用数据库
 
@@ -272,15 +272,15 @@ consumer 持久化、查询、GEO/ASN、派生排行从 Flow Telemetry MVP 起�
 
 二者共用 vNext 控制基础设施，不等于共用普通 records 的物理数据通道。静态 dispatch 中，`TELEMETRY.OPEN` 不把连接切为 stream mode，随后 `STREAM.START` 没有检查 telemetry owner 冲突；因此也不能武断说旧代码必需两个独立 socket。进入 stream mode 后，同连接普通 control commands 会被拒绝。这里仅核对代码分支，**没有执行同连接联用验证，也没有证明 UI 实际这样连接**。[H2 `ControlVNextSession.cpp:326–365,398–402,470–479`]
 
-“最后是不是进入同一数据库”没有由上述 daemon 通道决定。本次核对的 native consumer 是读取、解码、输出与 gap 检查工具，不能证明 Android 已把两类数据入同一库；Flow Telemetry MVP 明确不含前端持久化/查询库。因此“同库”只能作为未验证的消费端记忆，不能记录成已实现事实。[H6 `tests/device/telemetry/native/telemetry_consumer.cpp::emitFlow/emitDns`；[决议 E 的 MVP 范围](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
+“最后是不是进入同一数据库”没有由上述 daemon 通道决定。本次核对的 native consumer 是读取、解码、输出与 gap 检查工具，不能证明 Android 已把两类数据入同一库；Flow Telemetry MVP 明确不含前端持久化/查询库。因此“同库”只能作为未验证的消费端记忆，不能记录成已实现事实。[H6 `tests/device/telemetry/native/telemetry_consumer.cpp::emitFlow/emitDns`；[决议 E 的 MVP 范围](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
 
 ### 9.4 业务历史聚合归 consumer；后期 Traffic Windows 是另一轮选择
 
-4 月 Flow Telemetry 的动机就是让 consumer 对原始记录落盘、查询、求窗口差值以及计算 Top destinations / ports / timeline；daemon 仍保有必要 flow 累计量、规则 counters 和健康 metrics，但不因此拥有这些高基数历史聚合。[决议 §0–3、E](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。6 月 Traffic Windows 才另外提出从 PacketFacts + 最终 verdict 直接维护普通窗口、摆脱 Flow consumer 依赖；**不能用这个后期设计覆盖用户记忆中的早期 consumer 聚合方案，更不能视作本轮已接受 VPP 内建多维聚合。**[SNORT-10 §2](SNORT_10_DISCUSSION_NOTES.md)；本报告 §3、§6。
+4 月 Flow Telemetry 的动机就是让 consumer 对原始记录落盘、查询、求窗口差值以及计算 Top destinations / ports / timeline；daemon 仍保有必要 flow 累计量、规则 counters 和健康 metrics，但不因此拥有这些高基数历史聚合。[决议 §0–3、E](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。6 月 Traffic Windows 才另外提出从 PacketFacts + 最终 verdict 直接维护普通窗口、摆脱 Flow consumer 依赖；**不能用这个后期设计覆盖用户记忆中的早期 consumer 聚合方案，更不能视作本轮已接受 VPP 内建多维聚合。**[SNORT-10 §2](SNORT_10_DISCUSSION_NOTES.md)；本报告 §3、§6。
 
 ### 9.5 状态变化输出新快照，不等于已拥有精确的按规则分段账本
 
-旧 producer 的顺序是：先累加本包，更新当前 decision/rule，再检测变化，最后输出“flow 累计 counters + 当前归因”。该分支没有先用旧 rule 输出一条截至切换前的快照，也没有额外 segment counters 或每条规则的 delta。文档所说 decisionKey 变化“切段”，不能扩大理解为源码已经提供完整的按规则字节分账。[H2 `Conntrack.cpp:3182–3244,3273–3352`；`FlowTelemetryRecords.hpp::FlowV1Fields`；[决议 B](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
+旧 producer 的顺序是：先累加本包，更新当前 decision/rule，再检测变化，最后输出“flow 累计 counters + 当前归因”。该分支没有先用旧 rule 输出一条截至切换前的快照，也没有额外 segment counters 或每条规则的 delta。文档所说 decisionKey 变化“切段”，不能扩大理解为源码已经提供完整的按规则字节分账。[H2 `Conntrack.cpp:3182–3244,3273–3352`；`FlowTelemetryRecords.hpp::FlowV1Fields`；[决议 B](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)]
 
 例如，在稳定条件下上次导出为 `rule=A,totalPackets=10`，之后 5 包仍命中 A 且未达导出条件，再有 1 包变为 B，则可输出 `rule=B,totalPackets=16`。**16 是 flow 总量，不是 B 的命中数；差值 6 也不能全部归 B。** 这是源码顺序说明的简化例子，不是本轮运行的复现。写失败、记录缺口和并发更不能自动补齐准确归因。旧记录确实能携带当前状态、累计量和变化证据，但不能据此保证 consumer 已可精确重建所有 rule/state 段的 packets/bytes；独立 rule counters 的存在也不等于它们已通过此记录流导出。
 

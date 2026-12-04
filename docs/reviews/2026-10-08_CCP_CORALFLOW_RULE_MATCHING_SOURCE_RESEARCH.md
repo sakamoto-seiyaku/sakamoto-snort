@@ -35,7 +35,7 @@ ccp 有一份诊断文档的未提交修改，coralflow 有 RPM spec 修改；�
 
 ## 3. 我们需要的规则引擎
 
-约束来自 [ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)、[统一规则规范](../product/UNIFIED_RULE_ENGINE_SPEC.md) §2–5、§13 和 [ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md)。产品 packet domain 仍是 ADR-0006/0007/0008 规定的 VPP-native C。
+约束来自 [ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)、[统一规则规范](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md) §2–5、§13 和 [ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md)。产品 packet domain 仍是 ADR-0006/0007/0008 规定的 VPP-native C。
 
 | 需要 | 调查判定标准 |
 | --- | --- |

@@ -1,7 +1,7 @@
 # VPN dedicated I/O worker — pinned-VPP throwaway prototype
 
 2026-10-21. This is a bounded feasibility result for
-[ADR-0012](../adr/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md),
+[ADR-0012](../archived/adr-legacy/adr-v1/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md),
 not a Product implementation or a VPN performance result. The question was
 whether pinned VPP can run `N` owner workers plus an I/O-only worker, read
 directly into a VPP buffer on that I/O worker, transfer only its index to one

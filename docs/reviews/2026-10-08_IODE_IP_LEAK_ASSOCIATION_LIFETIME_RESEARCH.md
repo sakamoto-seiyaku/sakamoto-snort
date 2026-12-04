@@ -49,11 +49,11 @@ DNS `getips` 分支会先移除该域名原有地址集合及反向索引，再�
 
 - DNS 答案缓存用于回答查询，其 TTL 与连接用的 Domain-IP Association 保留窗口可以分开。上游采用独立年龄窗口，说明后者不必直接跟随短 RR TTL。
 - 上游反向 IP 索引是单值 `try_emplace`；已有 Host 又缓存 Domain 指针。这不等于保留全部候选或证实唯一域名，地址更新也不能直接解释成所有已存在 Host 的绑定已同步更新。[反向索引][reverse-index]、[Host 创建／复用][host-manager]
-- 本产品仍保留已经选择的唯一有效候选才回退、多个候选只观察、直接协议名字优先等约束。调查阶段没有改变这些规则或决定照搬上游的 4 小时，用户随后确认的独立临时窗口见下文。[当前决策](../adr/0011-application-dns-filtering-root-and-vpn.md#association-ambiguity-choice-2026-10-08)
+- 本产品仍保留已经选择的唯一有效候选才回退、多个候选只观察、直接协议名字优先等约束。调查阶段没有改变这些规则或决定照搬上游的 4 小时，用户随后确认的独立临时窗口见下文。[当前决策](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md#association-ambiguity-choice-2026-10-08)
 
 ## 用户随后确认：独立临时窗口为 2 小时
 
-用户接受将 DNS 答案缓存 TTL 与 IP—域名关联有效期分开，暂用 **2 小时（7200 秒）**作为关联过期窗口，后续可优化或重新设计。过期关联退出后续域名回退查找，没有其他有效候选时域名保持不可用，其他规则照常执行；历史记录可保留。答案缓存继续遵循 TTL，详细刷新与已有 Flow 事实存续仍待定义。[正式记录](../adr/0011-application-dns-filtering-root-and-vpn.md#provisional-association-age-choice-2026-10-08)
+用户接受将 DNS 答案缓存 TTL 与 IP—域名关联有效期分开，暂用 **2 小时（7200 秒）**作为关联过期窗口，后续可优化或重新设计。过期关联退出后续域名回退查找，没有其他有效候选时域名保持不可用，其他规则照常执行；历史记录可保留。答案缓存继续遵循 TTL，详细刷新与已有 Flow 事实存续仍待定义。[正式记录](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md#provisional-association-age-choice-2026-10-08)
 
 [settings]: https://gitlab.iode.tech/os/public/blocker/iode-snort/-/blob/ed728a4918511afe844dd391b130e587f0cc9459/src/Settings.hpp#L95
 [validity]: https://gitlab.iode.tech/os/public/blocker/iode-snort/-/blob/ed728a4918511afe844dd391b130e587f0cc9459/src/Domain.cpp#L18

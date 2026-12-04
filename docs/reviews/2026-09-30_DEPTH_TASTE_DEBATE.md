@@ -1,7 +1,7 @@
 # 深度不是另一类用户：完整工作与主动 Debug 答辩
 
 2026-09-30；品味研究反方，gpt-6.1-sol / high。只新增本稿；原控制稿、参考板与产品未改。最终整套裁决由设计席负责，本席按理由保留或修改意见。
-本轮以[既有整线答辩](2026-09-30_CONTROL_TASTE_DEBATE.md)、[当前 TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规则规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)与[T04](../interfaces/T04_RULE_GROUPS.md)为同一本底，重新比较导航。以下是设计推演与真实 agent 交流，不是后端运行实测。
+本轮以[既有整线答辩](2026-09-30_CONTROL_TASTE_DEBATE.md)、[当前 TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)与[T04](../interfaces/T04_RULE_GROUPS.md)为同一本底，重新比较导航。以下是设计推演与真实 agent 交流，不是后端运行实测。
 
 ## 一手材料与本轮纠正
 

@@ -12,7 +12,7 @@
 | Aeron C SPSC ring 子集 | 复用外部 C 变长记录队列 | 小型源码子集构建、Android 共享区 / 通知接入及 ARM64 发布顺序 |
 | 手动实现共享内存 ring + eventfd | 前两项不合适时的最后方案 | 在当前 VPP C / Rust 边界实现最小通道，自行验证并发、通知、生命周期及维护成本 |
 
-第三项承接用户指出的旧非 VPP 版本“手写 ring + eventfd”方案类别。后续面向当前 VPP-native C 主线实现，遵守 ADR-0008：不恢复、移植或参照已移除的非 VPP C++ 源码，不建立 C++ 兼容路径。[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)
+第三项承接用户指出的旧非 VPP 版本“手写 ring + eventfd”方案类别。后续面向当前 VPP-native C 主线实现，遵守 ADR-0008：不恢复、移植或参照已移除的非 VPP C++ 源码，不建立 C++ 兼容路径。[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)
 
 三项使用相同的普通 / debug 独立有界通道要求、记录工作量与容量预算比较。实验需覆盖 Android 实际运行下的正确性、满队列 / 消费暂停 / 重启行为，以及 worker 发送成本、内存利用、空闲唤醒和能耗；不能仅按桌面吞吐或静态代码形状裁决。本轮确认候选与实验裁决原则，不开始实现或运行实验，不冻结具体 ring 布局、容量或通知节奏。
 

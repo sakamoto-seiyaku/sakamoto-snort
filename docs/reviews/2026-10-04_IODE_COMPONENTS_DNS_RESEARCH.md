@@ -102,7 +102,7 @@ App `pubspec.lock`固定iodé自有`iode_utils`与`flutter_background_service` G
 可借鉴的是**原系统解析前作本地UID／域名政策决定，并把政策、实际解析与观察分开**；不是获得现成轻量加密DNS客户端或wire TTL cache。
 系统组件替换仍要独立解决安装、版本身份和生命周期；上游整合到ROM不证明KSU挂库的通用安全性，详见系统报告。
 已确认的VPN方向仍是[HEV原owner与c-ares窄改](2026-10-03_HEV_DNS_REUSE_AND_CARES_FORK_RESEARCH.md)、同Mbed TLS完整能力和小型DNS模块；本轮不重排客户端、不加入Rust运行时／DoQ或新性能方案。
-产品实现仍遵守[ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)：不移植iodé C++ daemon，不让packet worker同步等待App／系统RPC。
+产品实现仍遵守[ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)：不移植iodé C++ daemon，不让packet worker同步等待App／系统RPC。
 本轮在`/tmp/iode_components_dns_research`读取固定ref：daemon全部70个blob及App lib／指定metadata，再以Git blob SHA核对取得内容；只读取证，无构建、资源测量或设备覆盖证明。
 
 [manifest]: https://gitlab.iode.tech/api/v4/projects/206/repository/files/default.xml/raw?ref=48e5b5689047e9077523f98b23efa5d838a13d2a

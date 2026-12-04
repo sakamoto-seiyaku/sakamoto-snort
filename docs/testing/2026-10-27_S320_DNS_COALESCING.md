@@ -6,8 +6,8 @@ own caller evidence, request ID, Question, channel/session, token and deadline,
 and independently executes query policy before joining and current response
 policy before delivery. Shared data never becomes shared permission.
 
-Authority: [application DNS specification](../product/APPLICATION_DNS_SPEC.md),
-[ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md) and
+Authority: [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md),
+[ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md) and
 [SAKAMOTO-320](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/e82bc4ed-d207-4086-b7d9-bb4a73f23081).
 ADRs 0006/0007/0008 retain the VPP-native C and existing FlowOwner boundaries.
 This is offline qualification of the user privacy application, not a release or

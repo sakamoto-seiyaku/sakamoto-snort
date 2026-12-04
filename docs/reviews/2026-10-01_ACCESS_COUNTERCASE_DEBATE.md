@@ -6,7 +6,7 @@
 
 ## 依据与判断方法
 
-已读[方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)、[语义核对](2026-10-01_EXPERIENCE_SEMANTICS_CHECK.md)、[TMP顶部](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规格第3/4节及Out of Scope](../product/UNIFIED_RULE_ENGINE_SPEC.md)。保存源和当前使用不一致的精度条件继续成立。
+已读[方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)、[语义核对](2026-10-01_EXPERIENCE_SEMANTICS_CHECK.md)、[TMP顶部](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规格第3/4节及Out of Scope](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)。保存源和当前使用不一致的精度条件继续成立。
 
 实际在线读取Jobs Archive书中Macworld 2007和iPad 2010相关段及编辑声明：Macworld从各应用动作不同解释可变控件；iPad借家庭电影多层说明产品不先按人口标签分割。该书明确经过编辑、节选，章节导言是编者声音；这里没有观看完整视频，也不把Ive导言当Jobs发言。[Macworld节选](https://book.stevejobsarchive.com/#speech-macworld-2007)、[iPad节选](https://book.stevejobsarchive.com/#on-the-ipad)
 

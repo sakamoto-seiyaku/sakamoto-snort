@@ -6,7 +6,7 @@
 
 ## 输入与实际证据
 
-- 已读 [TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)、当前 app-first README 及规则／组／绑定源码；沿用[一手研究](2026-09-30_JOBS_WHOLE_PRIMARY_RESEARCH.md)的用途、可发现能力与整体责任依据，不以史料代裁屏数。
+- 已读 [TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)、当前 app-first README 及规则／组／绑定源码；沿用[一手研究](2026-09-30_JOBS_WHOLE_PRIMARY_RESEARCH.md)的用途、可发现能力与整体责任依据，不以史料代裁屏数。
 - 本轮 Playwright 实看 393 Android 的 Firefox 控制、组、组详情、分配、完整编辑、名单、导入与预演，目视组／绑定图；1440 Linux 目视组的成员／使用关系并排。独立 `scope=controlcoverage61-*`，未把样例当后端证据。
 - C 观察员真实导航核验发现：批量页主要由总览进入，多网络一次保存被即时快控路径旁路；协议搜索／建规则在关于；当前统计路由不使用旧协议／规则效果函数。这些能力不能因旧文件存在就称可达。
 - DNS 按用户确认的目标设计；不称已经接入。地图事实不能变成国家安全评级或未定义国家规则。首版不做 checkpoint。

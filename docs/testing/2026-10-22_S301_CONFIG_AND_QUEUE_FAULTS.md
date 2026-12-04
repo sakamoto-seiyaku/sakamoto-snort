@@ -1,6 +1,6 @@
 # SAKAMOTO-301: bounded startup and TUN queue faults
 
-2026-10-22. This record covers [SAKAMOTO-301](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/83dd995e-06f2-41a2-8f6e-7b8266f28168) under [ADR-0012](../adr/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It is Product functional and fault evidence, not a release or performance adoption result.
+2026-10-22. This record covers [SAKAMOTO-301](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/83dd995e-06f2-41a2-8f6e-7b8266f28168) under [ADR-0012](../archived/adr-legacy/adr-v1/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It is Product functional and fault evidence, not a release or performance adoption result.
 
 ## Artifacts and test scope
 

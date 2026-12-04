@@ -10,7 +10,7 @@
 
 [已完成的批处理实验](../testing/2026-10-21_VPN_FIXED_TCP_BATCH.md)证明 readv/GiB 降 62.0%、TCP receive 轮次/GiB 降 53.0%、VPP CPU 秒/GiB 降 6.17%，但吞吐没有提升。TUN write/GiB 基本不变。batch 的 TUN completion 为 49.4% inclusive、HEV TCP receive/splice 为 11.7%、HEV 调度为 3.6%；这些路径会重叠，不能相加。内核占 69.3%，也不能把整个内核分支当作一次 syscall 入口成本。两 worker 平均未满，off-CPU、短时队列和推进延迟仍未解释。
 
-产品保持 [ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md) 的 canonical FlowOwner、owner-inline 非阻塞推进、独立 copy-based VPP/lwIP 边界、正常共享图、单 TUN lane 和每 worker 隔离返回 allowance。以下机制须在这些约束下实现；不从外部项目或 POC 导入代码，不恢复 [ADR-0008](../adr/0008-remove-snort-cpp-mainline.md) 删除的 C++ 路径。
+产品保持 [ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md) 的 canonical FlowOwner、owner-inline 非阻塞推进、独立 copy-based VPP/lwIP 边界、正常共享图、单 TUN lane 和每 worker 隔离返回 allowance。以下机制须在这些约束下实现；不从外部项目或 POC 导入代码，不恢复 [ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md) 删除的 C++ 路径。
 
 ## 实际参考了什么
 

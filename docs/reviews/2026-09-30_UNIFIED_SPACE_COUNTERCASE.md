@@ -6,7 +6,7 @@
 
 ## 依据与公平比较
 
-沿用[一手研究](2026-09-30_JOBS_WHOLE_PRIMARY_RESEARCH.md)、[全线覆盖](2026-09-30_CONTROL_COVERAGE_DEBATE.md)及[统一规则规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)，已读[控制裁决](2026-09-30_CONTROL_DESIGN_VERDICT.md)、[大量编写](2026-09-30_BULK_AUTHORING_DEBATE.md)、[深度品味](2026-09-30_DEPTH_TASTE_DEBATE.md)。本轮不重跑旧问题或竞品研究。
+沿用[一手研究](2026-09-30_JOBS_WHOLE_PRIMARY_RESEARCH.md)、[全线覆盖](2026-09-30_CONTROL_COVERAGE_DEBATE.md)及[统一规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)，已读[控制裁决](2026-09-30_CONTROL_DESIGN_VERDICT.md)、[大量编写](2026-09-30_BULK_AUTHORING_DEBATE.md)、[深度品味](2026-09-30_DEPTH_TASTE_DEBATE.md)。本轮不重跑旧问题或竞品研究。
 
 一手材料中的聚焦、用途与可发现能力要求整体兑现；它们不规定入口数，也不把深度当另一等级用户。用户提到 Debug／批量不是要求三导航；设计席身份也不构成获胜理由。
 

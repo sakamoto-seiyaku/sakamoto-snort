@@ -1,7 +1,7 @@
 # Testing and evidence
 
 The current product is VPP-native C with Rust control and Java supervision.
-The former C++ daemon/model suite was removed by ADR-0008.
+The former C++ daemon/model suite was removed by [ADR-0001](../adr/0001-arch-vpp-c-datapath-no-cpp.md).
 
 ## Current acceptance entry
 
@@ -117,7 +117,7 @@ for obsolete contract replacement and its separate regression result.
 [Product Spine acceptance](SAKAMOTO_171_172_DEVICE_ACCEPTANCE.md), installed through
 the debug APK, established the first combined S171/S172 seam.
 [Host-only supporting evidence](SAKAMOTO_171_HOST_EVIDENCE.md) is not equivalent
-to that Product Spine acceptance or the ADR-0007 Flow Stack.
+to that Product Spine acceptance or the legacy ADR-0007 Flow Stack (current [ADR-0006](../adr/0006-datapath-vpn-lwip-direct-egress.md)).
 The [S195 recovery dossier](SAKAMOTO_195_RECOVERY_ACCEPTANCE_DOSSIER.md) retains the
 S176–S196 baseline and its limits.
 

@@ -44,16 +44,16 @@
 
 | 候选能力 | 证据层级 | 可承诺的后果 | 需要新增/明确的 contract |
 | --- | --- | --- | --- |
-| PRE/POST 自动规划 | [ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md) 与 [统一规范](../product/UNIFIED_RULE_ENGINE_SPEC.md) 已 accepted；不是本报告的实施验收 | 相同输入下保留完整规则赢家 | 现有 placement 合同；未来 semantic planner 不能仅凭 placement 宣称完整域名控制 |
+| PRE/POST 自动规划 | [ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md) 与 [统一规范](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md) 已 accepted；不是本报告的实施验收 | 相同输入下保留完整规则赢家 | 现有 placement 合同；未来 semantic planner 不能仅凭 placement 宣称完整域名控制 |
 | Android Root/VPN app+IP、TLS/QUIC 名称 | 平台 API/source 支持；产品需绑定具体 artifact/profile 证据 | 对实际捕获、可归属、可用名称证据执行规则 | 身份 unknown/shared/profile；名称来源；缺失/加密/预算/复用；执行结果 |
 | 系统 resolver / 具名 KSU adapter | resolver 有 caller UID 事实；module 尚未识别或验证 | 对覆盖的解析请求实施策略 | 查询语义、原调用身份、缓存、版本、故障、可恢复接管；不得新增独立权威规则库 |
 | DNS 查询过滤、DNS→IP 关联 | 当前统一规范明确本版 Out of Scope；本轮用户要求研究 future first版 | 未来可观察解析与关联，并执行有明确范围的策略 | 关联 provenance/TTL/network/UID；冲突、过期、shared-IP 影响与动作；默认选择待设计 |
 | Linux resolver/capture adapter | 官方入口差异已证；该产品语义接入未在本报告验收 | 对已识别、已验证入口兑现限定后果 | resolver/NSS/namespace、UID→应用、loopback/LAN、split DNS 与恢复 |
 | “更省电/更快/更强”方式 | 无本轮等语义对照测量 | 可提供待测候选与明确 coverage 差异 | 同设备/网络/负载/覆盖比较，统计唤醒、copies、CPU、重试、radio、吞吐/延迟/功耗；不能按 Root/module 排序 |
 
-现版的 future association `default-off` 是**现 accepted baseline**，不是否决用户本轮新 target 的理由。未来默认可重审；自动组合必须先声明影响范围，并证明执行不悄悄变成整个 resolver、共享 IP 或共享 UID 的扩大限制。[当前 scope](../product/UNIFIED_RULE_ENGINE_SPEC.md#out-of-scope)
+现版的 future association `default-off` 是**现 accepted baseline**，不是否决用户本轮新 target 的理由。未来默认可重审；自动组合必须先声明影响范围，并证明执行不悄悄变成整个 resolver、共享 IP 或共享 UID 的扩大限制。[当前 scope](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md#out-of-scope)
 
-实施边界保持 [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)/[0007](../adr/0007-owner-local-lwip-direct-egress.md)/[0008](../adr/0008-remove-snort-cpp-mainline.md)/[0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)：VPP-native C packet domain、单一权威 source/configuration；前端提交意图与查看计划，不维护 DNS/SNI/IP 多份权威规则。本文未审计最新全产品实现，不将 accepted spec 或平台能力当成已交付验收。
+实施边界保持 [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)/[0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)/[0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)/[0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)：VPP-native C packet domain、单一权威 source/configuration；前端提交意图与查看计划，不维护 DNS/SNI/IP 多份权威规则。本文未审计最新全产品实现，不将 accepted spec 或平台能力当成已交付验收。
 
 ## 给设计讨论的可行推论与未证事项
 

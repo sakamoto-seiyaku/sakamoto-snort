@@ -91,4 +91,4 @@ Portmaster 的两级范围是可讨论的参考，Android 身份映射与 Sakamo
 [S6]: https://github.com/safing/portmaster/blob/13a86a43cc6cee592395fcddc8387178f290f144/service/firewall/interception/dnsmonitor/module.go#L64-L79
 [S7]: https://github.com/safing/portmaster/tree/882d900dadb6df91150cf87f0a12706d29172586/service
 [L1]: ../adr/0011-application-dns-filtering-root-and-vpn.md
-[L2]: ../../CONTEXT.md#domain-policy
+[L2]: ../archived/handoffs/CONTEXT_v1_legacy.md#domain-policy

@@ -2,7 +2,7 @@
 
 审查日期：2026-10-11。产品基准 `54f2566f26cbbd2ae2cdfd3a1796e4e0f19041e6`；官方 VPP 基准 `9258530f3804a152578ce11cc7c8a1e9eab88ed0`，从 `build-output/pinned-vpp-clean` 的 `git show HEAD:path` 核对；参考 fork 为 `/home/js/backup/backup/Git/vpp`，HEAD `837432be3b6cf496755cfa27b7cca439734eb726`。本文涉及的产品、fork 源文件及 CMake 文件相对各自 HEAD 无差异。本轮只核对源码和既有决策，没有修改产品、构建、运行或取得新的性能证据。
 
-这段路径已使用 native vector node、owner-local continuation、FQ receiver merge 和 Android 通知合并。具体缺口是**每个 remote buffer 各调用一次 retained publication，随后在逐包 retry、completion 投影和回收中重复固定工作**。可围绕已有 retained wrapper 加有界窗口，保留平台逐 identity 一次操作；无需另抄 fork 队列、增加 payload queue、扩大资源或恢复 C++。约束来自 [ADR-0006](../../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../../adr/0008-remove-snort-cpp-mainline.md)、[worker ownership](../../decisions/PER_WORKER_FLOW_OWNERSHIP.md) 和 [metadata ownership](../../decisions/VPP_PACKET_METADATA_OWNERSHIP.md)。
+这段路径已使用 native vector node、owner-local continuation、FQ receiver merge 和 Android 通知合并。具体缺口是**每个 remote buffer 各调用一次 retained publication，随后在逐包 retry、completion 投影和回收中重复固定工作**。可围绕已有 retained wrapper 加有界窗口，保留平台逐 identity 一次操作；无需另抄 fork 队列、增加 payload queue、扩大资源或恢复 C++。约束来自 [ADR-0006](../../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)、[worker ownership](../../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md) 和 [metadata ownership](../../archived/adr-legacy/decisions/VPP_PACKET_METADATA_OWNERSHIP.md)。
 
 ## 1. 当前实际调用链与已用机制
 

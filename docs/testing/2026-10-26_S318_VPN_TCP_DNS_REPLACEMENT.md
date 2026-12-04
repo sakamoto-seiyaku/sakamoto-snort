@@ -6,12 +6,12 @@ the shared DNS proxy and current QName/CNAME policy, with independent request
 identity, legal local TCP replies and normal SQLite observations. Root/VPN,
 IPv4/IPv6 and ordinary UDP/TCP replacement entrances have composed acceptance.
 
-Authority: [application DNS specification](../product/APPLICATION_DNS_SPEC.md),
-[ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md) and
+Authority: [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md),
+[ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md) and
 [SAKAMOTO-318](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/2b15f3ae-6823-4e27-a219-68dcc1cec180).
-The VPP-native C boundary in ADRs [0006](../adr/0006-vpp-native-packet-io-adapters.md),
-[0007](../adr/0007-owner-local-lwip-direct-egress.md) and
-[0008](../adr/0008-remove-snort-cpp-mainline.md) remains unchanged.
+The VPP-native C boundary in ADRs [0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md),
+[0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md) and
+[0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md) remains unchanged.
 
 The independent [final union](../../build-output/s314-vpn-tcp-20261023/coordination/root-s318-r5d-78groups583whole-final1656-union-audit.json)
 qualifies **78 composed groups and 583 unique required whole records** in one

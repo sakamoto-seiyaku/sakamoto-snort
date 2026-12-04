@@ -68,7 +68,7 @@ TLS1.3目录10份PCAP都能看到ClientHello/SNI以及supported_versions；抽�
 
 ## 5. TRex如何接入Pixel才保持产品路径
 
-Android的`VpnService`通过本地TUNfd读取被路由的outgoingIPpacket、写入返回packet；被测App的socket、VPN路由与protected underlay不是NIC旁路的一回事。[Android VPN官方说明](https://developer.android.com/develop/connectivity/vpn)。Sakamoto对应当前Root捕获与VPN owner-local两腿合同见[ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)。
+Android的`VpnService`通过本地TUNfd读取被路由的outgoingIPpacket、写入返回packet；被测App的socket、VPN路由与protected underlay不是NIC旁路的一回事。[Android VPN官方说明](https://developer.android.com/develop/connectivity/vpn)。Sakamoto对应当前Root捕获与VPN owner-local两腿合同见[ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)。
 
 | 集成方式 | 可支持的测量 | 需要的路径证明 |
 | --- | --- | --- |

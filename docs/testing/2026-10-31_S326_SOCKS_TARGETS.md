@@ -1,6 +1,6 @@
 # S326 — SOCKS request-target filtering
 
-Task authority is SAKAMOTO-326 under the [application DNS specification](../product/APPLICATION_DNS_SPEC.md)
+Task authority is SAKAMOTO-326 under the [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md)
 section 11. Builds on [S325](2026-10-31_S325_HTTP_TARGETS.md): the same Flow direct-target storage,
 per-request evaluation and sticky connection-level DROP. Host and Pixel 6a Root/VPN N1 evidence are kept apart.
 

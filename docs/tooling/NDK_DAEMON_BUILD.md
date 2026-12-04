@@ -1,6 +1,6 @@
 # Retired NDK daemon build
 
-ADR-0008 removed `sucre-snort-ndk`, `libsucre_snortd.so` and the former
+Legacy ADR-0008 (now [ADR-0001](../adr/0001-arch-vpp-c-datapath-no-cpp.md)) removed `sucre-snort-ndk`, `libsucre_snortd.so` and the former
 `snort-build-ndk` target. Do not restore that C++ build or deployment workflow.
 
 The VPP-native C Product runtime now exists. Use the [current tooling guide](README.md)

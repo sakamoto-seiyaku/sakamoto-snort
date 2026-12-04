@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
+# Scope: static + `--preflight` contract for s59-final-release-evidence-suite.sh only.
+# The full device/host S71 chain invoked by that runner still references retired C++
+# targets (snort-host-tests / snort-build-ndk / dev/dev-deploy.sh) and is NOT an active
+# VPP-native final release gate until rebuilt under current Plane tracking.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 suite="$repo_root/tests/device/s59-final-release-evidence-suite.sh"
-release_gate="$repo_root/docs/product/ANDROID_L4_RELEASE_GATE.md"
+release_gate="$repo_root/docs/archived/product/ANDROID_L4_RELEASE_GATE.md"
 
 [[ -f "$suite" ]]
 [[ -x "$suite" ]]

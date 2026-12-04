@@ -8,7 +8,7 @@
 
 - 当前工作区核对基线为 `e9356b1111c80ade013dc66052ba4cb28da91860`，VPP pin 为 `9258530f3804a152578ce11cc7c8a1e9eab88ed0`。[VPP pin](../../src/product/vpp/pinned-vpp-revision.txt)
 - Android Manifest 的 `minSdkVersion=31`、`targetSdkVersion=36`；构建脚本默认 native API 31。当前研究以 ARM64 手机及 Linux 为目标，不把桌面 Linux 兼容性自动当作 Android 兼容性。[Manifest](../../app/android-runtime/src/main/AndroidManifest.xml)、[构建脚本](../../app/android-runtime/scripts/build-debug-apk.sh)
-- 包域仍为 owner-local VPP C。普通与 debug 为两个独立有界数据通道，VPP 不等待消费确认，满时允许丢失并计数；Rust 保持简单消费。共享的是记录副本，不能跨进程直接借用 FlowEntry 或 live packet buffer。[主讨论](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)、[ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)
+- 包域仍为 owner-local VPP C。普通与 debug 为两个独立有界数据通道，VPP 不等待消费确认，满时允许丢失并计数；Rust 保持简单消费。共享的是记录副本，不能跨进程直接借用 FlowEntry 或 live packet buffer。[主讨论](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)、[ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)
 - 当前 C bridge 经 `vapi_connect_ex(..., VAPI_MODE_BLOCKING, true, true)` 建立控制会话；typed API 尚不能被当成已有的非阻塞 worker records 通道。该控制面行为也不是要求把控制模式改为非阻塞的理由。[当前 VAPI bridge](../../src/product/native/sakamoto_product_vapi.c:903)、[接口地图](../INTERFACE_SPECIFICATION.md)
 
 ## 2. Android 与普通 Linux 的关键差别

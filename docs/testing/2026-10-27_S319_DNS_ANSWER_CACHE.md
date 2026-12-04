@@ -5,8 +5,8 @@ owner and resolution view. Every request still executes the current query and
 response policy with its actual caller facts. Cached data carries no permission,
 caller, rule winner or transport obligation from the original request.
 
-Authority: [application DNS specification](../product/APPLICATION_DNS_SPEC.md),
-[ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md) and
+Authority: [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md),
+[ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md) and
 [SAKAMOTO-319](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/e7346057-33a3-4445-b1d3-3ee5628d1b44).
 ADRs 0006/0007/0008 retain the existing VPP-native C product boundary.
 

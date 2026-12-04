@@ -1,6 +1,6 @@
 # 共享内容与真实使用：控制整线的有界辩论
 
-2026-09-30，A品味观察席。读[临时决策](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规则规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[名单V2](2026-09-30_JOBS_SUBSCRIPTION_SECOND_DEBATE.md)后，与C研究席、设计席各交换两项强问及真实回答；仅新建本文，没有修改产品、旧报告或参考板。
+2026-09-30，A品味观察席。读[临时决策](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[名单V2](2026-09-30_JOBS_SUBSCRIPTION_SECOND_DEBATE.md)后，与C研究席、设计席各交换两项强问及真实回答；仅新建本文，没有修改产品、旧报告或参考板。
 
 ## 最终选择：没有独立第三控制入口，仍有完整的决定任务
 

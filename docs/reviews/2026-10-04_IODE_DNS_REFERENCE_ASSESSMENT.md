@@ -19,7 +19,7 @@
 - [系统DNS集成研究](2026-10-04_IODE_DNS_SYSTEM_INTEGRATION_RESEARCH.md)。
 - [相关组件与DNS职责研究](2026-10-04_IODE_COMPONENTS_DNS_RESEARCH.md)。
 
-研究只读取官方上游源码与文档，不安装模块、编译系统或操作设备。外部组件机制用于调查；产品包域仍遵守[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)，不恢复被删除的Snort C++主线或直接导入上游实现。
+研究只读取官方上游源码与文档，不安装模块、编译系统或操作设备。外部组件机制用于调查；产品包域仍遵守[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)，不恢复被删除的Snort C++主线或直接导入上游实现。
 
 ## 已核实的核心组件
 

@@ -92,7 +92,7 @@ Portmaster 自身流量在主决策有特准，地址答案过滤也跳过 own P
 仍由现有统一整条规则与Rank决定允许／拒绝；不照搬Portmaster的代码、设置默认值或endpoint／名单分层。
 产品代理先准备别名事实再判断完整答复交付，缓存命中同样执行当前政策；拒绝沿已有DROP。
 原转发路径保留No Recognition Hold与实际事实可得性的限制，系统代查原App不明的处理不变。
-此确认不改写上文的源码缺口，也不声明功能已实现或验收。[正式功能记录](../adr/0011-application-dns-filtering-root-and-vpn.md#cname-response-domain-filtering-choice-2026-10-08)
+此确认不改写上文的源码缺口，也不声明功能已实现或验收。[正式功能记录](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md#cname-response-domain-filtering-choice-2026-10-08)
 
 ## 2026-10-22：整条规则的逐名匹配补充核对
 
@@ -149,7 +149,7 @@ Portmaster 的 endpoint 还会检查其声明的协议与端口；源码没有�
 第 4 项也避开上文固定源码的两处静态缺口：别名在检查后才赋值，以及名单清空后
 没有在该分支重新加载。[nameserver 顺序][S3]、[解析后分支][S2]、[名单事实][S4]
 本次没有运行 Portmaster、导入源码、创建实施任务或修改产品代码；正式行为以
-[ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md#same-name-whole-rule-evaluation-choice-2026-10-22)
+[ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md#same-name-whole-rule-evaluation-choice-2026-10-22)
 和统一规则规格为准。
 
 ## 2026-10-22：用户后续选择 PM 优先
@@ -176,7 +176,7 @@ Portmaster 的 endpoint 还会检查其声明的协议与端口；源码没有�
 该指示使 PM 成为可比 DNS 细节的默认设计依据；保留 Root/VPN、UDP/TCP、
 原解析器保留、统一规则等产品目标，继续尊重关联跨应用范围的明确暂缓。对于真正冲突，先给出
 源码证据和适配方案；可沿现有架构处理的内部细节由设计者收敛，不继续逐项询问用户。
-正式选择已同步到 [ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md#portmaster-first-dns-detail-policy-2026-10-22)。
+正式选择已同步到 [ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md#portmaster-first-dns-detail-policy-2026-10-22)。
 
 [S1]: https://github.com/safing/portmaster/blob/13a86a43cc6cee592395fcddc8387178f290f144/service/profile/config.go#L446-L466
 [S2]: https://github.com/safing/portmaster/blob/13a86a43cc6cee592395fcddc8387178f290f144/service/firewall/dns.go#L105-L229

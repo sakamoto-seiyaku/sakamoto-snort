@@ -83,7 +83,7 @@ The following is a logical copy-boundary inventory for ordinary UDP, not a
 hardware memory-transaction count, TCP claim, or measured throughput result.
 The existing "two copies" decision names the two VPP/lwIP ownership boundaries
 across the two directions; it does not count all kernel I/O copies.
-[Accepted copy contract](../adr/0007-owner-local-lwip-direct-egress.md#buffer-ownership-and-copying).
+[Accepted copy contract](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md#buffer-ownership-and-copying).
 
 | Direction | Operation | Packet/payload copy |
 | --- | --- | --- |

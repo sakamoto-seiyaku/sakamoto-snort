@@ -59,7 +59,7 @@ network handle与netId不是同一个数字；process DNS/network binding会影�
 ## 本题建议的窄路线
 
 1. 先选择已证支持的框架组合和App scope，研究Java公共解析入口；安装hook后默认不启用产品判断，待后台防护Runtime generation ready才使用本地政策。
-2. 政策来自[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)下VPP已编译active配置的只读DNS阶段投影；每个进程不维护第二份editable规则或priority engine。
+2. 政策来自[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)下VPP已编译active配置的只读DNS阶段投影；每个进程不维护第二份editable规则或priority engine。
 3. 放行继续原resolver/cache/PrivateDNS/原上游；本路线不在每个被hook App里建HEV、c-ares请求channel、新DNSclient或TLS连接。
 4. 只对已验证的native调用补公共libc/NDK符号hook，严格按进程ABI、框架native API及实际调用链适配；不追求改一个函数便覆盖所有native clients。
 5. 配置/生命期异步传递，本地查询判断有界；关闭UI不等于后台Runtime停止，Runtime失联/政策未就绪时建议原系统行为，不能回退绕开原网络权限限制。

@@ -44,7 +44,7 @@ lwIP证据：[DNS开关](../../third_party/hev/product/lwipopts.h#L37)、[实际
 - [lwIP UDP/TCP session及输出](../../third_party/hev/product/hev-owner.c#L188)→[Product output](../../src/product/vpp/product_vpn_flow_stack_hev.c#L38)→[return graph](../../src/product/vpp/product_vpn_tun_adapter.c#L101)：保留原应用会话的封包/序号/事实/owner，不另写一套内侧TCP。
 
 缺少的是DNS payload/session模式：在UDP `create_session`或TCP `tcp_session_task`建立原目的Direct socket**之前**选择本地DNS会话，再接完整UDP datagram/TCP 2-byte message；不能先连原目的53再接管，也不能每个TCP packet都当一个query。[现状](../../third_party/hev/product/hev-owner.c#L406)
-graph packet DROP仍结清原包；query取得后DNS拒绝应答由本地会话生成，两者不能混为一次DROP。过滤调用同一VPP规则实现，cache只保存上游结果；活跃buffer/PCB/pbuf不跨语言异步借用，遵守 [ADR-0006/0007/0008](../decisions/README.md#L8)。
+graph packet DROP仍结清原包；query取得后DNS拒绝应答由本地会话生成，两者不能混为一次DROP。过滤调用同一VPP规则实现，cache只保存上游结果；活跃buffer/PCB/pbuf不跨语言异步借用，遵守 [ADR-0006/0007/0008](../archived/adr-legacy/README.md#L8)。
 
 ## c-ares 1.34.8 socket hooks能复用什么
 

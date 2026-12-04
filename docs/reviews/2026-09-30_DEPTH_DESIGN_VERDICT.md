@@ -1,7 +1,7 @@
 # 深度裁决：同一个人，可以直接改变，也可以完整构建
 
 2026-09-30。这是对[CONTROL整线裁决](2026-09-30_CONTROL_DESIGN_VERDICT.md)的整体修订；旧稿保留历史，其永久无第三入口结论由本文替代。不是另拼一条专业线/Debug线，不替 Jobs 本人表态，不以席位或用户疑问直接裁胜负。
-基准仍是[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)与[统一规则语义](../product/UNIFIED_RULE_ENGINE_SPEC.md)；全部既有能力及授权目标共用下述对象、输入、版本和证据语法。HTML由root维护，本席不另建实现。
+基准仍是[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)与[统一规则语义](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)；全部既有能力及授权目标共用下述对象、输入、版本和证据语法。HTML由root维护，本席不另建实现。
 
 ## 明确改判与哲学理由
 

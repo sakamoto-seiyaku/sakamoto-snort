@@ -4,7 +4,7 @@ S312 adds owner-local UDP request/reply correlation and connected CNAME answer
 policy to the existing Root/NFQUEUE and VPN TUN/HEV paths. Allowed answers retain
 the original UDP payload and resolver; rejection drops the original answer.
 This implements the UDP response slice of the
-[application DNS specification](../product/APPLICATION_DNS_SPEC.md).
+[application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md).
 TCP DNS, proxy/replacement, cache, IP association consumption and the deferred
 cross-App/profile association decision are outside this slice.
 

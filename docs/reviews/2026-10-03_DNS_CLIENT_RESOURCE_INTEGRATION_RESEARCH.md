@@ -29,8 +29,8 @@ DNS模块放在 **VPP-native C 的原 FlowOwner 内**，由现有 fd／timer 驱
 | DNS wire／缓存 | [当前 DNS/mDNS recognition](../../src/product/vpp/product_flow_lpi.c#L47)和[协议目录](../../src/product/vpp/product_protocol_catalog.h#L36)不是 relay/cache | 尚无完整普通 DNS 转发、HTTP Age、正负响应缓存或同问题合并；FlowEntry policy cache 不能代替答案缓存 |
 | typed control | [接口路由](../INTERFACE_SPECIFICATION.md#L15)、[Java协议](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlProtocol.java#L3)、[Rust session](../../crates/product-core/src/session.rs#L90)、[VPP API](../../src/product/vpp/product_core.api#L1) | 可继续承担启停、配置、状态；当前没有 DNS 数据面请求协议，不应把逐查询转发塞进控制 session |
 
-约束仍是 [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)：VPP worker不等 socket／protect／解析；传输回调在原 owner；活跃 `vlib_buffer_t`、FlowEntry、PCB/pbuf 不跨语言或异步借用。
-现有 [Flow Stack界面](../../src/product/vpp/product_vpn_flow_stack.h#L9)和[metadata约束](../decisions/VPP_PACKET_METADATA_OWNERSHIP.md)提供独立存储与少量按值事实；本建议沿用它们，不建立第二策略引擎或全局 transport authority。
+约束仍是 [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)：VPP worker不等 socket／protect／解析；传输回调在原 owner；活跃 `vlib_buffer_t`、FlowEntry、PCB/pbuf 不跨语言或异步借用。
+现有 [Flow Stack界面](../../src/product/vpp/product_vpn_flow_stack.h#L9)和[metadata约束](../archived/adr-legacy/decisions/VPP_PACKET_METADATA_OWNERSHIP.md)提供独立存储与少量按值事实；本建议沿用它们，不建立第二策略引擎或全局 transport authority。
 
 ## c-ares：合适的 wire 层，缓存与传输不能冒领
 
@@ -133,7 +133,7 @@ TUN → shared graph / original FlowOwner / 当前政策 → product_vpn_egress_
 因此**尚缺解码后的DNS payload hook和响应注入hook**：需在现有owner-local Flow Stack内部接UDP datagram和TCP的2-byte message framing/分段/多message；不能把每个TCP packet当一条DNS请求，也不能只做UDP53就称闭环。
 DNS会话必须在 `create_session/tcp_session_task`建立原始Direct socket之前选入本地DNS会话模式；尤其不能先连接原目的端口53，再接管已解码查询。TCP仍由原owner的lwIP维护内侧握手/分段，这个本地会话模式是新增hook的一部分。[当前Direct socket创建](../../third_party/hev/product/hev-owner.c#L283)、[当前TCP创建/连接](../../third_party/hev/product/hev-owner.c#L491)
 graph对原始packet的DROP按既有completion结清；它不会自动变成DNS拒绝应答。完整query取得后，DNS query-level拒绝才可由本地会话生成明确答案，两者的政策衔接与拒绝返回合同仍待单独定义。
-hook只按值交可靠UID/unknown、网络epoch及有限return token；策略仍由当前VPP配置/共同规则实现决定，DNS库不存另一份allow名单。[当前配置所有权](../adr/0009-unified-rules-and-vpp-owned-configuration.md)、[包/会话事实](../../src/product/vpp/product_vpn_flow_stack.h#L87)
+hook只按值交可靠UID/unknown、网络epoch及有限return token；策略仍由当前VPP配置/共同规则实现决定，DNS库不存另一份allow名单。[当前配置所有权](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)、[包/会话事实](../../src/product/vpp/product_vpn_flow_stack.h#L87)
 响应先回原lwIP会话，使TCP序号/重传和UDP封装继续由现有栈负责；其 [output_packet](../../third_party/hev/product/hev-owner.c#L188)→[Product output](../../src/product/vpp/product_vpn_flow_stack_hev.c#L38)→[submit_return](../../src/product/vpp/product_vpn_tun_adapter.c#L100)已有复制、provenance、incarnation与正常graph scheduling，不从库直接写TUN。
 原始VPP buffer照现有completion结清，不持有至DNS上游响应；异步pending持有独立wire和token。旧session/epoch/generation返回拒绝，stop先取消/排空DNS债务再让既有stopped闭包成立。
 Java仍只供underlay/protect/bind与监督；Rust仍只承载粗粒度typed配置/状态。新增DNS配置/状态字段需后续单独设计，本轮不冻结API或普通DNS Direct边界。

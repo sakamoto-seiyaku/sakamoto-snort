@@ -21,8 +21,8 @@
 状态：临时讨论快照；不是 ADR、最终接口规格、实现授权或验收报告。
 
 2026-09-24 规格整理：用户随后显式调用 to-spec。最终共识已整理为
-[统一规则后端与常态观测规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)，并同步
-[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)与根术语文档。
+[统一规则后端与常态观测规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)，并同步
+[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)与根术语文档。
 本记录继续保留讨论历史；正式规格只吸收最终确认，不把中途撤回提案作为要求。
 规格已发布为 [SAKAMOTO-251](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/28bb5f21-f21c-4018-a3c6-60a5dbfdb82e)，
 回读核验全文一致、状态 Backlog、标签 ready-for-agent；发布规格不表示实现或验收完成。
@@ -697,14 +697,14 @@ OVS 提供了依据当前规则重新验证缓存的参考，但不能把它概�
 ### 14.1 当前仓库
 
 - [当前主线与证据边界](../current/README.md)。
-- [ADR-0001：现行分阶段策略约定](../adr/0001-policy-bundle-staged-enforcement.md)。
-- [L4 / Conntrack 工作决议](../decisions/L4_CONNTRACK_WORKING_DECISIONS.md)。
-- [Per-worker Flow 所有权](../decisions/PER_WORKER_FLOW_OWNERSHIP.md)。
+- [ADR-0001：现行分阶段策略约定](../archived/adr-legacy/adr-v1/0001-policy-bundle-staged-enforcement.md)。
+- [L4 / Conntrack 工作决议](../archived/adr-legacy/decisions/L4_CONNTRACK_WORKING_DECISIONS.md)。
+- [Per-worker Flow 所有权](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md)。
 - [S209：受保护快照与 owner-private FlowEntry](../testing/SAKAMOTO_209_POLICY_SNAPSHOT.md)：已有发布边界，不是新通用引擎的验收结果。
-- [Android L4 产品计划及 UI 基线](../product/ANDROID_L4_PRODUCT_PLAN.md)。
-- [领域术语与累积背景](../../CONTEXT.md)。
+- [Android L4 产品计划及 UI 基线](../archived/product/ANDROID_L4_PRODUCT_PLAN.md)。
+- [领域术语与累积背景](../archived/handoffs/CONTEXT_v1_legacy.md)。
 - [现有 AuthoringPolicyCompiler](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/AuthoringPolicyCompiler.java)。
-- [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)：产品实现边界，不因本轮讨论改变。
+- [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)：产品实现边界，不因本轮讨论改变。
 - [保留的旧规则引擎讨论](SNORT_10_DISCUSSION_NOTES.md)：仅作次要经验对照，不复用旧 C++ 源码、线程 / QSBR 方案或旧运行时布局。
 
 讨论对象澄清：用户在本轮提到的“Snort”是本项目迁移 VPP 前自行实现的 NFQUEUE C++ 版本，不是开源 Snort IDS。曾按用户指定核对最终历史版本的排序口径，用于澄清几代设计的差异；不能把早期精度评分建议当作最终已实现排序，更不能把这次历史事实核对扩展为恢复或移植许可。当前产品排序事实可由 [C 主线 L4 matcher](../../src/product/vpp/product_l4_policy.c) 与现行 ADR 核对。
@@ -957,7 +957,7 @@ BIND QP 的原生祖先能力有参考价值，但配套运行时较重；libart
 | PerfMetrics 与通道健康 | 区分系统自身成本、业务效果及观测通道丢失；观测开销本身需要管理 | 从旧 NFQUEUE callback 边界重新映射到当前 VPP / Adapter；旧采样层级及数值不直接继承 |
 | Authoring 与来源回溯 | 后端保存规则、组及绑定；运行时给出稳定归因引用，后端据源配置还原来源关系 | 旧检查点数量、保存流程、阶段和排序表述不自动成为当前方案；历史版本保留范围待讨论 |
 
-主要原始设计依据：[SNORT-10 §1、§2、§9、§10](SNORT_10_DISCUSSION_NOTES.md)、[Flow Telemetry §1—3](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。需结合调查报告区分早期真实 producer 与后期设计约定。
+主要原始设计依据：[SNORT-10 §1、§2、§9、§10](SNORT_10_DISCUSSION_NOTES.md)、[Flow Telemetry §1—3](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。需结合调查报告区分早期真实 producer 与后期设计约定。
 
 ### 21.3 不宜直接继承的旧选择
 
@@ -1019,7 +1019,7 @@ VPP 的运行状态、计数和当前流表仍属于内存状态及实时读取�
 - 后期 SNORT-10 的 Traffic Windows 是另一次设计调整，不能与早期实际 Flow producer 拼成一个从未存在过的完整实现。旧 producer 及导出渠道也不因此成为当前产品实现模板。
 - 旧快照输出 Flow 累计量及当前 rule / decision；源码在变化前没有先导出旧规则段的边界量，不能把相邻快照差值直接全部归给新规则。旧 `proto` 也是 IP protocol，载荷没有本轮的 L7 / SNI 事实。这些限制不否定应用侧聚合方向，但说明旧字段不能直接保证当前全部统计需求。
 
-详细源码核对见[旧版调查第 9 节](2026-09-15_OBSERVABILITY_LEGACY_RESEARCH.md)，原始原则见 [Flow Telemetry §0—3、§6—7](../decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。当前继续以事实导出与应用侧聚合的旧方案为讨论输入；新传输是否统一、哪些统计必须在数据面维护、记录格式及归因完整性仍待后续讨论。
+详细源码核对见[旧版调查第 9 节](2026-09-15_OBSERVABILITY_LEGACY_RESEARCH.md)，原始原则见 [Flow Telemetry §0—3、§6—7](../archived/adr-legacy/decisions/FLOW_TELEMETRY_WORKING_DECISIONS.md)。当前继续以事实导出与应用侧聚合的旧方案为讨论输入；新传输是否统一、哪些统计必须在数据面维护、记录格式及归因完整性仍待后续讨论。
 
 ### 21.7 固定窗口由 VPP 常态维护（后续确认）
 
@@ -1191,7 +1191,7 @@ Rust 侧可以通过统一的观测存储逻辑消费两类记录，同时保留
 本次只读核对当前 C 主线，确认已有接入基础：
 
 - [Expiry driver](../../src/product/vpp/product_flow_expiry.c) 使用每 owner 的 one-shot timerfd，经既有 worker file polling 唤醒内部节点，再在 owner 上有界处理到期工作；到期清理不依赖下一包。
-- [FlowEnd 契约](../decisions/VPP_PACKET_METADATA_OWNERSHIP.md#flowend-overlay--2026-09-12)及 [flow consumer](../../src/product/vpp/product_packet_graph.c) 使用零 payload 内部 END buffer 进入共享 consumer，跳过真实包的 parser、policy 和网络发送；END 还承担 entry 结束与最终回收职责。
+- [FlowEnd 契约](../archived/adr-legacy/decisions/VPP_PACKET_METADATA_OWNERSHIP.md#flowend-overlay--2026-09-12)及 [flow consumer](../../src/product/vpp/product_packet_graph.c) 使用零 payload 内部 END buffer 进入共享 consumer，跳过真实包的 parser、policy 和网络发送；END 还承担 entry 结束与最终回收职责。
 
 助手据此建议沿用 owner 调度方式：由当前 owner 批量处理到期的待上报观测，优先复用现有唤醒 / 图调度基础；不因此为每个观测增加线程或系统 timer。是否需要独立内部更新信号、如何组合不同 deadline，留在具体设计中。
 
@@ -1522,7 +1522,7 @@ LPI / SNI 流程确认后，用户接受以下域名输入与匹配方案作为�
 
 解析预算停止不是“证明没有 SNI”或识别器给出的有效最终 Unknown；不能借此使否定条件误命中。已有明确结果继续有效，不把局部解析停止变成关闭全部 Flow 状态维护，也不通过立即重置预算、从头循环尝试绕过限制。这里不新增整流自动 ALLOW / DROP、前 N 包放行或等待更多数据扣原包的例外。
 
-Flow 池是基础运行资源，不属于可随意替换的匹配结果缓存。当前主线已经规定：不淘汰活跃 entry，已有 flow 继续更新；普通新流容量不足保留已有策略结果，并走明确的 processing bypass / Adapter 合同，不伪造 Flow 或 CtFacts，已有 DROP 不能被资源旁路改写。Root 的 NF_ACCEPT 旁路也不是 Policy ALLOW。该现行边界见 [FlowRuntime 容量决策](../decisions/L4_CONNTRACK_WORKING_DECISIONS.md#5-容量与资源不足)，本轮不重新选一套基础包资源故障策略。
+Flow 池是基础运行资源，不属于可随意替换的匹配结果缓存。当前主线已经规定：不淘汰活跃 entry，已有 flow 继续更新；普通新流容量不足保留已有策略结果，并走明确的 processing bypass / Adapter 合同，不伪造 Flow 或 CtFacts，已有 DROP 不能被资源旁路改写。Root 的 NF_ACCEPT 旁路也不是 Policy ALLOW。该现行边界见 [FlowRuntime 容量决策](../archived/adr-legacy/decisions/L4_CONNTRACK_WORKING_DECISIONS.md#5-容量与资源不足)，本轮不重新选一套基础包资源故障策略。
 
 配置侧的表达式大小、总编译内存和单次查询临时空间应在发布前校验，运行时不能只检查部分规则就把当前最好结果当最终赢家。容量实验同时核算索引、metadata、owner 私有状态和更新时旧 / 新产物并存峰值；不只计算有效载荷或单个对象大小。
 
@@ -1813,7 +1813,7 @@ VPP 未运行时，规则管理请求应如实返回运行时不可用，不伪�
 
 核对第 12 节后，剩余大部分是已定范围下的接口、布局、容量与实验事项，不逐项请求用户选择。与新职责直接相关、仍影响行为的一项是：是否保留“保存配置但暂不应用”的独立后端状态。
 
-现有 [CONTEXT 的 Draft / Commit / Apply 术语](../../CONTEXT.md:934) 将可编辑草稿、已保存配置与生效快照分开，Commit 本身不改变数据路径。这是现有文档中的设计，不等于当前代码已完整实现三层管理；当前 [Rust apply_policy_bundle](../../crates/product-core/src/session.rs:551) 实际执行 staged 文件 → native Apply → 成功后提交文件，并处理结果不明等情况。两者不能混称为本轮已确认的接口。
+现有 [CONTEXT 的 Draft / Commit / Apply 术语](../archived/handoffs/CONTEXT_v1_legacy.md:934) 将可编辑草稿、已保存配置与生效快照分开，Commit 本身不改变数据路径。这是现有文档中的设计，不等于当前代码已完整实现三层管理；当前 [Rust apply_policy_bundle](../../crates/product-core/src/session.rs:551) 实际执行 staged 文件 → native Apply → 成功后提交文件，并处理结果不明等情况。两者不能混称为本轮已确认的接口。
 
 助手建议首版对外收敛为一个提交入口：一次请求可以包含一条或一批关联修改，按修改后的完整配置校验、编译并整体发布；只有该配置已经保存且已生效，才返回成功。例如创建规则并将其加入组可放在同一次请求，不要求把中间配置分别发布。首版暂不增加可长期保留的“只保存、稍后应用”后端配置状态；这不决定 UI 编辑、草稿或按钮如何设计，也不要求每次输入操作都调用提交。
 

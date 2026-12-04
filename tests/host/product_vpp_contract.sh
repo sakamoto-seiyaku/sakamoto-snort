@@ -177,7 +177,7 @@ test -f "$identity_template"
 # the combined installed-product acceptance path. The detailed evidence file
 # below remains the stable assertion for the pre-adapter/Flow Stack boundary.
 grep -Eq 'Host-only pre-adapter|Product Spine acceptance' "$testing_docs"
-grep -Eq 'ADR-0007 Flow Stack|installed through' "$testing_docs"
+grep -Eq 'legacy ADR-0007 Flow Stack|ADR-0006|installed through' "$testing_docs"
 grep -q 'pre-adapter' "$evidence"
 grep -q 'does not prove.*Flow Stack' "$evidence"
 grep -q 'path-helpers.sh' "$launcher"

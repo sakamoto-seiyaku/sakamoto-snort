@@ -1,7 +1,7 @@
 # 控制交互裁决：围绕对象改变，围绕事实核对
 
 2026-09-30。借鉴 Jobs 哲学与品味的设计推演席；不替本人表态，不以席位授权压过反证。用户明确允许重审控制线、入口及规则页是否应存在，既有API类别不决定UI类别。
-依据：[愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则语义](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[当前临时取舍](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、第一版 app-first 的实际页面与本轮六席互辩。原型与旧板不改。
+依据：[愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则语义](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[当前临时取舍](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、第一版 app-first 的实际页面与本轮六席互辩。原型与旧板不改。
 配套：[控制参考板](assets/2026-09-30-control-debate/control-reference.html)。它演示关键路径与状态，不冒充全部CRUD、真实流量或生产接口。
 
 ## 最终形态与理由

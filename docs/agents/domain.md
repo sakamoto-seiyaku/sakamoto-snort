@@ -1,27 +1,42 @@
-# Domain docs
+# Domain Docs
 
-This is a single-context repo. Start with the root [README](../../README.md) and
-[current mainline](../current/README.md), then route by task:
+How the engineering skills should consume this repo's domain documentation when exploring the codebase.
 
-- Architecture: read the [decision map](../decisions/README.md), relevant decision
-  records and [accepted ADRs](../adr/) before changing boundaries. ADR-0006/0007/0008
-  define the VPP-native C mainline and the removed-C++ boundary.
-- Control plane / API / RuntimeService: use the [interface map](../INTERFACE_SPECIFICATION.md)
-  and the actual typed contracts it links.
-- Product scope / UI / content / release: read [product docs](../product/README.md)
-  and their routed plan. Goals are not implementation evidence.
-- Tests / builds: use [testing](../testing/README.md) or [tooling](../tooling/README.md).
-- Documentation organization: read [maintenance rules](doc-maintenance.md).
+## Before exploring, read these
 
-[CONTEXT](../../CONTEXT.md), the [roadmap](../IMPLEMENTATION_ROADMAP.md) and the
-[long Android/VPP handoff](../ANDROID_VPP_CURRENT_STATE_HANDOFF.md) are accumulated
-context. Read relevant sections for vocabulary and lineage, not all of them by
-default. Resolve phase conflicts against accepted current decisions, actual source
-and dated evidence; surface genuine decision conflicts instead of silently overriding them.
+- **[`GLOSSARY.md`](../../GLOSSARY.md)** at the repo root: canonical domain terms and avoided synonyms.
+- **[`docs/adr/`](../adr/)**: accepted architecture decisions organized by module prefix (`arch-*`, `control-*`, `datapath-*`, `dns-*`, `platform-*`). Read the ADRs that touch the area you are about to work in.
 
-`docs/reviews/`, `docs/reference/`, `docs/archived/` and `experiments/` are supporting
-or historical material. POC source is not an implementation template. OpenSpec in
-`archive/openspec/` is history only; inspect it only when explicitly requested.
+If a concept or decision isn't covered yet, proceed without inventing competing doc directories; `/domain-modeling` (via `/grill-with-docs` or `/improve-codebase-architecture`) updates `GLOSSARY.md` and `docs/adr/` when terms or hard-to-reverse decisions are settled.
 
-Use existing domain terms. Do not infer a product promise from an internal
-capability, POC or archived backend feature. Work state belongs to Plane.
+## File structure
+
+Single-context repo:
+
+```text
+/
+├── GLOSSARY.md
+└── docs/
+    └── adr/
+        ├── 0001-arch-vpp-c-datapath-no-cpp.md
+        ├── 0002-arch-nsh-ui-and-service-boundary.md
+        ├── 0003-control-...
+        ├── ...
+        └── 0008-platform-...
+```
+
+## Archive boundary
+
+[`docs/archived/`](../archived/) and root `archive/` hold historical records, retired specifications, and legacy artifacts. **Exclude them from default reading**; inspect them only when the user explicitly requests historical provenance.
+
+## Use the glossary's vocabulary
+
+When your output names a domain concept (in an issue title, spec, refactor proposal, hypothesis, or test name), use the term as defined in [`GLOSSARY.md`](../../GLOSSARY.md). Don't drift to synonyms the glossary explicitly avoids.
+
+If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
+
+## Flag ADR conflicts
+
+If your output contradicts an existing ADR in [`docs/adr/`](../adr/), surface it explicitly rather than silently overriding:
+
+> _Contradicts ADR-0001 (VPP-native C datapath mainline), but worth reopening because…_

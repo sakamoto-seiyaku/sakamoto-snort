@@ -2,7 +2,7 @@
 
 This record separates each artifact's actual qualification. Task authority is
 [SAKAMOTO-322](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/50c8d194-55b4-422c-a20f-de275e001970),
-under the [application DNS specification](../product/APPLICATION_DNS_SPEC.md).
+under the [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md).
 The evidence root is [the S322 coordination directory](../../build-output/s322-dot-bootstrap-20261029/coordination/).
 
 ## Implemented contract

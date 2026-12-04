@@ -1,6 +1,6 @@
 # Rules A/B 重开：B 独立判断与真实互问
 
-2026-10-02；本轮 B 席，gpt-6.1-sol / high / priority（fast）。阶段一独立判断时未读对手新稿；阶段二已实际互问，以下均为建议。正式边界依据[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)：规则主线、共同内容到 Rules 修改、显示真实作用对象；不重开应用局部语义或后台问题。
+2026-10-02；本轮 B 席，gpt-6.1-sol / high / priority（fast）。阶段一独立判断时未读对手新稿；阶段二已实际互问，以下均为建议。正式边界依据[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)：规则主线、共同内容到 Rules 修改、显示真实作用对象；不重开应用局部语义或后台问题。
 
 ## 真实首选及其限度
 

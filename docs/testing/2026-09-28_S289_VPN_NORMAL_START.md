@@ -5,7 +5,7 @@ The ordinary UI VPN profile previously stopped with
 owner-local HEV Flow Stack, reports readiness only after native handoff,
 and applies the same current VPP rules and observation query as Root. The
 Android UID broker is asynchronous; its accepted live-UDP reuse limit is
-recorded in the [decision](../decisions/VPN_ASYNC_UID_AND_RETURN_LINEAGE.md).
+recorded in the [decision](../archived/adr-legacy/decisions/VPN_ASYNC_UID_AND_RETURN_LINEAGE.md).
 
 Final source-bound Android build:
 

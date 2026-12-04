@@ -6,8 +6,8 @@ Scope: a VPP-native C producer and Rust consumer on Android ARM64 phones
 (`minSdk 31`) and Linux. Normal and debug exports have separate bounded capacity;
 VPP must not wait for Rust consumption or an application ACK. Loss is permitted.
 Shared memory is one candidate, not an already accepted requirement. The packet
-domain remains C under [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)
-and [ADR-0008](../adr/0008-remove-snort-cpp-mainline.md).
+domain remains C under [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)
+and [ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md).
 
 ## Conclusion
 

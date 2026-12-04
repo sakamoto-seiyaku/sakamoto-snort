@@ -2,7 +2,7 @@
 
 2026-10-02。第一阶段独立稿；全部新增语义是建议，非用户确认、正式规格或整体定稿。
 只讨论对象、动作、影响、完成与返回；假定后端提供等价功能。既有文件与其他工作不作修改。
-依据：[用户基线](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[体验方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)。
+依据：[用户基线](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[体验方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)。
 下文采用复查中的“意图→对象→动作→深入→完成与返回”研究者推导，不冒称 Jobs 的具体处方。
 
 ## 一、有限建议：共享内容与使用关系分别改变

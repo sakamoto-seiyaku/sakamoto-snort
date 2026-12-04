@@ -1,6 +1,6 @@
 # 网络透视：认知与使用心理证据
 
-日期：2026-09-29。本文为[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)及[应用优先阶段一原型](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/README.md)提供设计证据，不评价现有代码是否已实现目标能力。研究对象是 Android 手机／平板和 Linux PC 上的**设备网络行为透视**：用户尚不知道是哪一个应用引起变化时，也应能从整体观察走到对象、时间、去向、处理结果及可采取的决定。假设应用身份、DNS 与 IP／连接事实可用；流量理解和控制同等重要。乔布斯式的熟悉、直觉、聚焦、精确、克制、连贯是本产品的设计约束，不作为实证来源。
+日期：2026-09-29。本文为[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)及[应用优先阶段一原型](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/README.md)提供设计证据，不评价现有代码是否已实现目标能力。研究对象是 Android 手机／平板和 Linux PC 上的**设备网络行为透视**：用户尚不知道是哪一个应用引起变化时，也应能从整体观察走到对象、时间、去向、处理结果及可采取的决定。假设应用身份、DNS 与 IP／连接事实可用；流量理解和控制同等重要。乔布斯式的熟悉、直觉、聚焦、精确、克制、连贯是本产品的设计约束，不作为实证来源。
 
 ## 证据如何使用
 

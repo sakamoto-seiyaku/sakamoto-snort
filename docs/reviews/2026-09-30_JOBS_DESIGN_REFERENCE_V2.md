@@ -1,7 +1,7 @@
 # Sakamoto 功能组织与首屏设计参考 V2
 
 2026-09-30。用户把首页最终取舍交给本设计席；以下是研究者负责的优先设计，不是 Jobs 本人裁定，也不是产品实现或验收。旧[122行参考](2026-09-30_JOBS_INDEPENDENT_DESIGN_REFERENCE.md)保留历史。
-依据仍是[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则语义](../product/UNIFIED_RULE_ENGINE_SPEC.md)与本轮一手研究；DNS/IP 按目标能力正常设计，不受当前缺实现限制。
+依据仍是[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则语义](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)与本轮一手研究；DNS/IP 按目标能力正常设计，不受当前缺实现限制。
 [手机参考画板](assets/2026-09-30-jobs-second-debate/design-reference-v2.html)：四幅393×852画布组成设备、应用、名单三组，含设备四种状态及应用三种来意切换。[平板与 Linux 参考画板](assets/2026-09-30-jobs-second-debate/design-reference-v2-large.html)补充 Android 竖/横平板、Linux 桌面、触控竖屏与小窗口的四种视图。均表达构图、语言和有限内存交互，示意数据不证明现实效果。
 
 ## 我选的产品形态

@@ -12,7 +12,7 @@
 
 ## 依据与实际参考
 
-已读 [TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则语义](../product/UNIFIED_RULE_ENGINE_SPEC.md)及 ADR-0009；地图价值已在[功能盘点 H04](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)确认。UI 不按后台模块定页，所有既有规则能力保留；API 精确语义仍约束承诺。
+已读 [TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则语义](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)及 ADR-0009；地图价值已在[功能盘点 H04](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)确认。UI 不按后台模块定页，所有既有规则能力保留；API 精确语义仍约束承诺。
 本轮实看 app-first 的 map/stats/location：393×852、Linux1440×900、640×760；另实走 map→地区→事实→地址协议→调整。独立 `scope=logic-research61-map*`，证据 `/tmp/jobs-logic-stageb/map-*`；未保存规则。
 音乐 09:21–09:26 的 2 条连接与 0 B 在地图/地区保留，来源链可返回。地图明确使用示例 Tokyo 标注；文档地址的演示位置不是真实地理证据。当前能到名称决定，未走通精确 IP/配对批量到完整编辑的目标体验。
 真实反证：`map.html?app=s4&type=dns&result=blocked&search=metrics.example.net&window=all` 保留 URL，却显示天气 2 条连接/1.3 MB 的日本分布，未说明 DNS 筛选及未入图事实。C 独立实屏与源码检查也发现地图不消费 type/result/search；不能把保留参数当保留问题。

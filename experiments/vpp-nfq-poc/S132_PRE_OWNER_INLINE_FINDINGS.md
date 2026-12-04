@@ -16,7 +16,7 @@ does not mean that production code already contains that correction.
   [POC_STATUS.md](POC_STATUS.md), including SAKAMOTO-2--7 and SAKAMOTO-10.
 - Direct Egress topology lineage: the historical S83--S102 series and the
   recovery/decision material summarized in
-  [ANDROID_VPP_CURRENT_STATE_HANDOFF.md](../../docs/ANDROID_VPP_CURRENT_STATE_HANDOFF.md).
+  [ANDROID_VPP_CURRENT_STATE_HANDOFF.md](../../docs/archived/handoffs/ANDROID_VPP_CURRENT_STATE_HANDOFF.md).
   The S98--S102 completion chain is historical `OVERALL_PARTIAL`; it is not the
   current route and is not resumed by this inventory.
 - Pinned HEV/lwIP isolation and execution-topology frontier: SAKAMOTO-114--118,

@@ -1,7 +1,7 @@
 # S290 — the VPN UID resolver owns identity and incarnation decisions
 
 Task authority is SAKAMOTO-290. This is a refactor with no intended change in behaviour; the accepted
-asynchronous identity contract is in [VPN_ASYNC_UID_AND_RETURN_LINEAGE](../decisions/VPN_ASYNC_UID_AND_RETURN_LINEAGE.md)
+asynchronous identity contract is in [VPN_ASYNC_UID_AND_RETURN_LINEAGE](../archived/adr-legacy/decisions/VPN_ASYNC_UID_AND_RETURN_LINEAGE.md)
 and the [S289 record](2026-09-28_S289_VPN_NORMAL_START.md).
 
 ## Change

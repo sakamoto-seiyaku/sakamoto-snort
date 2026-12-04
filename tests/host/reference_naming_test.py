@@ -11,8 +11,21 @@ REFERENCE = ROOT / "docs/reference"
 
 class ReferenceNamingTest(unittest.TestCase):
     def test_mainline_does_not_define_terms_through_fork_names(self):
-        for name in ("CONTEXT.md", "docs/adr/0003-vpp-owned-packet-parsing.md",
-                     "docs/product/ANDROID_L4_PRODUCT_PLAN.md"):
+        mainline_docs = (
+            "GLOSSARY.md",
+            "AGENTS.md",
+            "docs/product/README.md",
+            "docs/current/README.md",
+            "docs/adr/0001-arch-vpp-c-datapath-no-cpp.md",
+            "docs/adr/0002-arch-nsh-ui-and-service-boundary.md",
+            "docs/adr/0003-control-unified-rule-priority-and-ownership.md",
+            "docs/adr/0004-control-sqlite-bounded-observation.md",
+            "docs/adr/0005-datapath-per-worker-flow-and-conntrack.md",
+            "docs/adr/0006-datapath-vpn-lwip-direct-egress.md",
+            "docs/adr/0007-dns-application-filtering-and-proxy.md",
+            "docs/adr/0008-platform-android-vpn-async-uid.md",
+        )
+        for name in mainline_docs:
             text = (ROOT / name).read_text()
             self.assertNotRegex(text, r"(?i)\bstellar[-_]")
             self.assertNotIn("The protocol-identification baseline reads", text)

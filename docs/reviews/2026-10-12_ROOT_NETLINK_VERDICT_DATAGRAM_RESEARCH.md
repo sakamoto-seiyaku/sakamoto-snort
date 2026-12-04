@@ -4,7 +4,7 @@ Date: 2026-10-12. Primary-source research with narrow isolated host probes. This
 beyond the existing sendmmsg experiment; it does not implement, benchmark, adopt
 or enable that candidate. Accepted origin ownership and completion outcomes
 remain unchanged. Durable conclusions are summarized in the
-[Root verdict memo](../memos/ROOT_NFQUEUE_VERDICT_OPTIMIZATION_MEMO.md).
+[Root verdict memo](../testing/2026-10-21_ROOT_NFQUEUE_VERDICT_OPTIMIZATION_MEMO.md).
 
 Subsequent authorized implementation and comparison are recorded in the
 [three-sender experiment](../testing/2026-10-11_ROOT_WHOLE_PATH_BATCH_EXPERIMENT.md#三种同窗口-verdict-发送器的对照--2026-10-12).
@@ -226,7 +226,7 @@ the existing conservative `OUTCOME_UNKNOWN` distinction. Lack of success ACKs
 alone is not a reason to mark every normal send unknown or introduce a new
 waiting queue. Never retry a packed datagram after dispatch uncertainty: it may
 reissue verdicts for already consumed IDs.
-[Accepted completion contract](../decisions/PER_WORKER_FLOW_OWNERSHIP.md:113),
+[Accepted completion contract](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md:113),
 [Current product settlement](../../src/product/vpp/product_root_nfqueue_adapter.c:1050),
 [Current no-physical-retry sendmmsg boundary](../../src/product/vpp/product_root_nfqueue_adapter.c:1120).
 
@@ -290,7 +290,7 @@ native operation produces the trusted result, then apply the existing per-item
 outcome and pool-return lifecycle. Single-item windows remain valid; grouping
 does not require a full 16-message window or change the origin's exclusive FD
 authority.
-[Origin completion contract](../product/VPP_ROOT_BATCH_EXECUTION_SPEC.md:84),
+[Origin completion contract](../archived/specs/VPP_ROOT_BATCH_EXECUTION_SPEC.md:84),
 [Product finish/return lifecycle](../../src/product/vpp/product_root_nfqueue_adapter.c:1050).
 
 ## Narrow host protocol and layout probes

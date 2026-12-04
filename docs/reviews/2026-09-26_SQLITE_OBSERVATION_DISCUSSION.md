@@ -8,7 +8,7 @@ already accepted rules merely because the storage engine changes.
 ## Accepted direction and existing constraints
 
 - Embedded SQLite in the Rust observation backend; recorded in
-  [ADR-0010](../adr/0010-sqlite-observation-storage.md).
+  [ADR-0010](../archived/adr-legacy/adr-v1/0010-sqlite-observation-storage.md).
 - VPP configuration ownership and the selected `svm_msg_q` transport stay as
   established by ADR-0009 and the user's T20 selection.
 - Incremental maintained views, cumulative deduplication, END tail handling,

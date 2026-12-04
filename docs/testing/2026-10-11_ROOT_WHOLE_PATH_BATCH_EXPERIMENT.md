@@ -351,7 +351,7 @@ Netlink 消息检查、NFNL parsing、NFQ 查找/摘链与 reinjection；因此�
 返回值合同；普通 verdict 不请求/等待逐条成功 ACK。完整发送字节数不是每条 callback
 成功的独立证明；callback 错误可另发 `NLMSG_ERROR`。此限制同时适用于原 scalar、
 sendmmsg 和候选 packed 路径，不改写原数据或通过修改分母使旧护栏转为通过。实际
-ALLOW/DROP、唯一递交与 teardown 证据保持各自范围；见 [ownership 范围澄清](../decisions/PER_WORKER_FLOW_OWNERSHIP.md)。
+ALLOW/DROP、唯一递交与 teardown 证据保持各自范围；见 [ownership 范围澄清](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md)。
 
 ## 三种同窗口 verdict 发送器的对照 — 2026-10-12
 

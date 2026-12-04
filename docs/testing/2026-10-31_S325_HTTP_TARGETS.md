@@ -1,6 +1,6 @@
 # S325 — cleartext HTTP request-target filtering
 
-Task authority is SAKAMOTO-325 under the [application DNS specification](../product/APPLICATION_DNS_SPEC.md)
+Task authority is SAKAMOTO-325 under the [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md)
 section 11. Host evidence and Pixel 6a Root/VPN N1 evidence are kept apart.
 
 ## Implemented contract

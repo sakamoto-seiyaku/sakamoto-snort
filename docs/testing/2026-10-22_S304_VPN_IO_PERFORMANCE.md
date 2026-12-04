@@ -1,6 +1,6 @@
 # SAKAMOTO-304: Product VPN local-owner and dedicated-I/O performance
 
-2026-10-22. This is the performance evidence for [SAKAMOTO-304](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/1d7503ef-dbd3-4805-818f-874d5d13424b) under [ADR-0012](../adr/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It reports observations for a specific Pixel 6a and workload. It sets no adoption or rollback threshold; that decision belongs to the user.
+2026-10-22. This is the performance evidence for [SAKAMOTO-304](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/1d7503ef-dbd3-4805-818f-874d5d13424b) under [ADR-0012](../archived/adr-legacy/adr-v1/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It reports observations for a specific Pixel 6a and workload. It sets no adoption or rollback threshold; that decision belongs to the user.
 
 ## Artifacts and scope
 

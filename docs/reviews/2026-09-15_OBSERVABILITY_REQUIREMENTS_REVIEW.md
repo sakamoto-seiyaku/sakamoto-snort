@@ -17,7 +17,7 @@
 
 当前仓库源码检查固定于 `e9356b1111c80ade013dc66052ba4cb28da91860`；产品 VPP 固定版本文件为 `9258530f3804a152578ce11cc7c8a1e9eab88ed0`。本轮只读源码与已有证据，没有构建、运行设备或新测量。fork 有自己的版本，不能混同。[当前主线](../current/README.md)、[VPP pin](../../src/product/vpp/pinned-vpp-revision.txt)
 
-用户本轮明确授权调查历史设计及必要的旧实现事实；不恢复、移植或将旧 C++ 当作当前产品实现模板。正式产品仍受 ADR-0006/0007/0008 约束。[决策地图](../decisions/README.md)
+用户本轮明确授权调查历史设计及必要的旧实现事实；不恢复、移植或将旧 C++ 当作当前产品实现模板。正式产品仍受 ADR-0006/0007/0008 约束。[决策地图](../archived/adr-legacy/README.md)
 
 ## 2. 当前主线具备哪些基础
 
@@ -49,7 +49,7 @@ graph 的最近匹配字段还包含为 S192 验证保留相关 probe 结果的�
 
 Root 从 NFQUEUE 的 INDEV / OUTDEV 及 hook 取得当前包的 Linux ifindex、方向，再映射网络上下文。当前 VPN packet 的 Linux ifindex 则明确不可用，TUN attachment 的网络分类是独立上下文，不能假装它就是包的真实物理出口。[Root adapter](../../src/product/vpp/product_root_nfqueue_adapter.c)、[TUN adapter](../../src/product/vpp/product_vpn_tun_adapter.c)
 
-Policy Verdict、Runtime Disposition、Adapter Completion 和 VPN transport outcome 已有区分。现有联合验证报告将 processing bypass、policy DROP、transport admission rejection 和 transport failure 分开计数；这些不能统一改名为“规则阻止”。`ALLOW` 和 Adapter 操作成功也不证明远端实际收到或应用请求成功。[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[联合验证的容量与结果边界](../testing/2026-09-13_FOUNDATION_JOINT_ACCEPTANCE.md)、[Packet 状态](../../src/product/vpp/product_packet.h)
+Policy Verdict、Runtime Disposition、Adapter Completion 和 VPN transport outcome 已有区分。现有联合验证报告将 processing bypass、policy DROP、transport admission rejection 和 transport failure 分开计数；这些不能统一改名为“规则阻止”。`ALLOW` 和 Adapter 操作成功也不证明远端实际收到或应用请求成功。[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[联合验证的容量与结果边界](../testing/2026-09-13_FOUNDATION_JOINT_ACCEPTANCE.md)、[Packet 状态](../../src/product/vpp/product_packet.h)
 
 ## 3. 比较时应保留的主要结论
 
@@ -84,7 +84,7 @@ Policy Verdict、Runtime Disposition、Adapter Completion 和 VPN transport outc
 | 性能与资源诊断 | 观测和策略分别消耗多少 CPU / 内存 / 队列 / 延迟；是否影响个人设备正常使用 | 现有 PerfMetrics 意图；常驻程度、诊断范围和预算需实证确定 |
 | 本地保留与查询 | UI 关闭后仍能看到什么；何时清理；能按哪些条件查历史或导出诊断 | 现有 Product Store / Activity 意图；保留时长、容量和查询承诺未定 |
 
-产品依据：[Android 产品计划的产品结果、后端归属及活动范围](../product/ANDROID_L4_PRODUCT_PLAN.md)、[领域可观测性术语](../../CONTEXT.md)、[本轮规则记录的可观测性要求](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)。旧文档的 Traffic Windows、Packet Diagnostics、Telemetry Plane 等名称在这里帮助追溯需求，不作为必须复建的物理组件。
+产品依据：[Android 产品计划的产品结果、后端归属及活动范围](../archived/product/ANDROID_L4_PRODUCT_PLAN.md)、[领域可观测性术语](../archived/handoffs/CONTEXT_v1_legacy.md)、[本轮规则记录的可观测性要求](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)。旧文档的 Traffic Windows、Packet Diagnostics、Telemetry Plane 等名称在这里帮助追溯需求，不作为必须复建的物理组件。
 
 ## 5. “规则执行状态”需要进一步拆清
 
@@ -97,7 +97,7 @@ Policy Verdict、Runtime Disposition、Adapter Completion 和 VPN transport outc
 | 决定产生了什么效果 | declared action、effective enforce / observe、actual verdict，以及后续独立完成结果 | observe 的声明 DROP 不是实际 DROP；策略 ALLOW 不是端到端成功 |
 | 为什么会这样 | 当时输入、可用性、优先级 / 竞争关系、实际处理位置，以及可用的解释证据 | 未执行的规则不能假装已求值为 false；没有历史证据不能伪造完整回放 |
 
-这是需求语义分解，不是增加一套规则运行状态机。已确认的统一 Rank、前后置和 effective mode 约束见[规则讨论](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)；历史 Fact Records / Explain Evidence / Shadow Evaluation 的区分见[CONTEXT](../../CONTEXT.md)。
+这是需求语义分解，不是增加一套规则运行状态机。已确认的统一 Rank、前后置和 effective mode 约束见[规则讨论](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)；历史 Fact Records / Explain Evidence / Shadow Evaluation 的区分见[CONTEXT](../archived/handoffs/CONTEXT_v1_legacy.md)。
 
 ### 5.2 计数需要表达确定的单位
 
@@ -162,6 +162,6 @@ in / out 相对设备，ORIG / REPLY 相对首次创建 Flow 的方向，两者�
 
 随后才讨论常驻 / 按需边界、记录形式、聚合、导出、存储及性能方案。是否使用 VPP stat segment、ring、特定哈希 / sketch、数据库、轮询频率和容量常量，本轮均未选择；fork 中的 Kafka / PCAPNG 和旧版 shared-memory ABI 也不自动成为产品依赖。
 
-已有产品意图要求普通 Activity 不保存包 payload、观测资源有界、UI 关闭不丢失后台能力，且 VPP 不成为产品数据库 writer。具体实现仍需适配当前 C / Rust / RuntimeService 边界，不能靠恢复旧代码解决。[产品后端与存储意图](../product/ANDROID_L4_PRODUCT_PLAN.md)
+已有产品意图要求普通 Activity 不保存包 payload、观测资源有界、UI 关闭不丢失后台能力，且 VPP 不成为产品数据库 writer。具体实现仍需适配当前 C / Rust / RuntimeService 边界，不能靠恢复旧代码解决。[产品后端与存储意图](../archived/product/ANDROID_L4_PRODUCT_PLAN.md)
 
 本轮没有修改正式领域 / ADR / 产品规格，没有建立第二份任务 backlog，也没有以研究报告宣称可观测性已实现。以上需求拆分供下一轮逐项确认。

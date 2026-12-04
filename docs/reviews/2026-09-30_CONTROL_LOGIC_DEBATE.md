@@ -8,14 +8,14 @@
 ## 一手哲学与模型权威的边界
 
 [1984 Macintosh 访谈](https://book.stevejobsarchive.com/#on-the-macintosh) 用熟悉操作释放表达，[2001商店导览](https://book.stevejobsarchive.com/#speech-apple-store-2001) 把试用、求助、专业用途分别组织。本席据此优先熟悉对象、直接操作和情境控制；这些材料不决定页数，也不能让漂亮短语覆盖实际动作。
-已读当前[TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[ADR0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)、T04/T06/T07/T08/T18/T19，以及当前 interface map、VPP API、rule-config/SNI typed headers。未使用被移除 C++。
+已读当前[TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[统一规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[ADR0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)、T04/T06/T07/T08/T18/T19，以及当前 interface map、VPP API、rule-config/SNI typed headers。未使用被移除 C++。
 模型约束是 API 含义，不是页面目录。前轮导航和独立完整规则页也可重审；设计席可最终取舍形态，不能用其身份覆盖下列硬事实。旧 HTML 能点、mock 能算或历史 PASS 均不证明目标契约完整。
 
 ## 已确认的语义，与尚需契约的目标
 
 | 已确认模型 / 当前契约 | 不能用构图偷换的含义 |
 | --- | --- |
-| [规格§2](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[T04](../interfaces/T04_RULE_GROUPS.md)：priority→explicit order→stable identity | 组遍历、组“使用次序”、更具体地址/名称、内部阶段均不增加优先。共享规则排序是共享字段；不能在天气列表假造局部排序。 |
+| [规格§2](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[T04](../interfaces/T04_RULE_GROUPS.md)：priority→explicit order→stable identity | 组遍历、组“使用次序”、更具体地址/名称、内部阶段均不增加优先。共享规则排序是共享字段；不能在天气列表假造局部排序。 |
 | 同规则/同对象/同方式去重；不同身份即使同条件仍是不同规则 | 一行实际规则可有多条来源。解除一个来源后别的来源仍用，不能把去重行“关闭”当解除全部。组没有自己的winner或默认动作。 |
 | mode 属于显式 binding，嵌套继承；非 UINT32_MAX 的规则 UID 保留隐式 enforce 使用 | 组使用改 observe 会改变组内其他规则；隐式来源没有 mode toggle。转换需明确可复用规则＋绑定及所有引用影响，不能伪造按规则统一模式字段。 |
 | observe 保留winner/声明动作/归因，实际 policy action=ALLOW | 观察不是保留原阻止的影子采集。复制新identity避冲突，不代表排更早仍阻止或排更晚能成为winner。仅记录logical winner一次。 |

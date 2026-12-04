@@ -6,7 +6,7 @@
 
 **2026-10-07首版范围更新：** 用户将KSU/libnetd明确留作未来扩展，首版只实现Root/NFQ与VPN的共用DNS核心。本稿保留未来系统入口的职责设计；当前不实施hook、安装适配或政策投影通路，也不将53／5353放行套用到首版普通Root DNS入口。本轮先收敛模块方案，未开始代码实施。
 
-**2026-10-07正式设计更新：** [ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md)对齐Root/NFQ与VPN的按应用DNS过滤政策及查询／连接两种控制阶段。本文已确认的KSU职责与该路线53／5353放行范围保持，不据此扩大为所有Root入口免DNS处理。
+**2026-10-07正式设计更新：** [ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md)对齐Root/NFQ与VPN的按应用DNS过滤政策及查询／连接两种控制阶段。本文已确认的KSU职责与该路线53／5353放行范围保持，不据此扩大为所有Root入口免DNS处理。
 
 ## 2026-10-06已确认设计
 

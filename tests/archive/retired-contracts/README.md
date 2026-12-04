@@ -11,6 +11,7 @@ The short-name S191 alias is retained here too; it only delegated to the retired
 | S189 Root network gate | Hard-coded Wi-Fi hints, fixed old ABI counts and scalar gate-only path | Current platform snapshot boundary; policy bundle Android contract; Linux network C test; source-bound S232/S235 evidence |
 | S190 VPN network gate | Removed `product_vpn_udp4_adapter.c`, policy-derived TUN identity | Executed adapter readiness contract; controlled VPN TUN handoff boundary; source-bound TUN/HEV joint evidence |
 | S191 Root TCP4 L4 | Removed scalar matcher/no-match function and IPv4/TCP-only shape | Real shared L4 C semantic test; current S192 policy bundle/graph and S209 snapshot contracts |
+| S59 Android L4 release gate (2026-08) | Checked archived `ANDROID_L4_RELEASE_GATE.md` / `ANDROID_L4_RELEASE_NOTES_DRAFT.md`, retired C++ target `snort-host-tests`, and obsolete `Android only` product-scope text | Preflight-only contract remains in `tests/android/s59-final-release-evidence-suite-contract-test.sh`; the full S59→S71 runner still references retired C++ targets and is retired for release sign-off until rebuilt in Plane (`SAKAMOTO`) |
 
 The VPP artifact contract remains active and now accepts the existing configurable
 Host-evidence build option. This is a replacement test set, not “the same four

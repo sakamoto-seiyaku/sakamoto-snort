@@ -838,8 +838,8 @@ This contract does not claim:
 
 ## References
 
-- [Project glossary](../../CONTEXT.md)
-- [ADR-0007: Owner-local lwIP direct egress](../../docs/adr/0007-owner-local-lwip-direct-egress.md)
+- [Project glossary](../../docs/archived/handoffs/CONTEXT_v1_legacy.md)
+- [ADR-0007: Owner-local lwIP direct egress](../../docs/archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)
 - [OI requirement audit](./OI_REQUIREMENT_AUDIT.md)
 - [S126 OI1 journal](./S126_OI1_EXECUTION_JOURNAL.md)
 - [S127 OI2 journal](./S127_OI2_EXECUTION_JOURNAL.md)

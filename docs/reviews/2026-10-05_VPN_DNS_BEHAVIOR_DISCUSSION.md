@@ -43,7 +43,7 @@ flowchart LR
 
 报文解析与在途状态仍要有界。这些是已有转发上接过滤的正确性责任，不要求增加上游递归解析、响应cache、HTTP/TLS客户端或完整mDNS服务。
 
-当前[正式规则规格](../product/UNIFIED_RULE_ENGINE_SPEC.md#3-conditions-and-availability)的Domain字段仍是SNI，且[独立DNS过滤此前不在该版本范围](../product/UNIFIED_RULE_ENGINE_SPEC.md#out-of-scope)。用户新方向进入后续扩展，具体DNS事实／动作与统一规则接入在讨论明确后更新正式合同，不新增第二份可编辑的规则引擎。
+当前[正式规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md#3-conditions-and-availability)的Domain字段仍是SNI，且[独立DNS过滤此前不在该版本范围](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md#out-of-scope)。用户新方向进入后续扩展，具体DNS事实／动作与统一规则接入在讨论明确后更新正式合同，不新增第二份可编辑的规则引擎。
 
 ## DNS地址是入口配置，不是新的解析系统
 

@@ -24,12 +24,12 @@ VPN/TUN Adapter ─────┘     parse -> canonical owner -> Gate -> state
 权威顺序采用仓库 active decisions，再用官方 VPP 文档/源码验证实现形状，最后用 POC
 限定已证明范围：
 
-- [ADR-0001](../adr/0001-policy-bundle-staged-enforcement.md)、
-  [ADR-0003](../adr/0003-vpp-owned-packet-parsing.md)、
-  [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、
-  [ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、
-  [ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)；
-- [Per-worker Flow Ownership](../decisions/PER_WORKER_FLOW_OWNERSHIP.md)；
+- [ADR-0001](../archived/adr-legacy/adr-v1/0001-policy-bundle-staged-enforcement.md)、
+  [ADR-0003](../archived/adr-legacy/adr-v1/0003-vpp-owned-packet-parsing.md)、
+  [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、
+  [ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、
+  [ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)；
+- [Per-worker Flow Ownership](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md)；
 - [S72--S81 ownership closure audit](../../experiments/vpp-nfq-poc/SAKAMOTO-81_HANDOFF.md)；
 - FD.io/VPP 官方文档与 `FDio/vpp` 上游源码。
 

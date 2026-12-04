@@ -1,28 +1,31 @@
 # Current interface map
 
-The accepted [unified rule specification](product/UNIFIED_RULE_ENGINE_SPEC.md)
-and [ADR-0009](adr/0009-unified-rules-and-vpp-owned-configuration.md) define
-rule-management, compilation and observation semantics. The
-[DNS specification](product/APPLICATION_DNS_SPEC.md) adds query/proxy/domain contracts.
+Accepted [ADR-0003](adr/0003-control-unified-rule-priority-and-ownership.md)
+and [ADR-0004](adr/0004-control-sqlite-bounded-observation.md) define
+rule-management, compilation and observation boundaries, while
+[ADR-0007](adr/0007-dns-application-filtering-and-proxy.md) defines application DNS
+filtering and proxy semantics.
 Implementation and qualification are mapped by the [current mainline](current/README.md);
-the typed sources below own the actual fields and versions.
+the typed sources and active runtime contracts below own the actual fields, invariants and versions.
 
 The former v3.10 vNext/netstring daemon interface is
 [archived intact](archived/pre-vpp/INTERFACE_SPECIFICATION.md). It is not the
 current Product API and must not be restored as a C++ compatibility surface.
 
-Current contracts are typed at their owning boundary:
+Current contracts are owned at their respective boundaries:
 
 | Boundary | Authoritative source |
 | --- | --- |
 | VPP generated API | [`product_core.api`](../src/product/vpp/product_core.api) |
 | Native Product ABI and status | [`sakamoto_product_abi.h`](../src/product/include/sakamoto_product_abi.h) |
 | Rust/native control calls | [`sakamoto_product_core_ffi.h`](../src/product/include/sakamoto_product_core_ffi.h), [Rust Product Core](../crates/product-core/src/lib.rs) |
-| Online rules and DNS configuration | [`sakamoto_product_rule_config.h`](../src/product/include/sakamoto_product_rule_config.h), [`product_dns_proxy.h`](../src/product/vpp/product_dns_proxy.h) |
+| Online rules and DNS configuration | [`sakamoto_product_rule_config.h`](../src/product/include/sakamoto_product_rule_config.h), [`product_dns_proxy.h`](../src/product/vpp/product_dns_proxy.h), [T01 rule config contract](interfaces/T01_RULE_CONFIGURATION.md) |
 | DNS messages, upstreams and association qualification | [`product_dns.h`](../src/product/vpp/product_dns.h), [`product_dns_proxy.h`](../src/product/vpp/product_dns_proxy.h), [`product_dns_assoc.h`](../src/product/vpp/product_dns_assoc.h); association enforcement remains disabled |
-| Flow/DNS observation records and versions | [`sakamoto_product_observation.h`](../src/product/include/sakamoto_product_observation.h), [Rust decoding](../crates/product-core/src/dns_observation.rs) |
+| Flow/DNS observation records and storage | [`sakamoto_product_observation.h`](../src/product/include/sakamoto_product_observation.h), [Rust decoding](../crates/product-core/src/dns_observation.rs), [E02 SQLite contract](interfaces/E02_SQLITE_OBSERVATION.md) |
 | Current-flow and observation queries | [`sakamoto_product_flow_query.h`](../src/product/include/sakamoto_product_flow_query.h), [`sakamoto_product_core_ffi.h`](../src/product/include/sakamoto_product_core_ffi.h) |
+| Packet ownership, completion, and quiesce invariants | [Runtime packet ownership contract](interfaces/RUNTIME_PACKET_OWNERSHIP_CONTRACT.md) |
 | Platform network facts | [`sakamoto_product_network.h`](../src/product/include/sakamoto_product_network.h) |
+| Android lifecycle, initialization, and permission boundary | [Android runtime lifecycle contract](interfaces/ANDROID_RUNTIME_LIFECYCLE_CONTRACT.md) |
 | Android request protocol | [`RuntimeControlProtocol.java`](../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlProtocol.java) |
 | Android adapter readiness | [`ProductPacketAdapterContract.java`](../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductPacketAdapterContract.java) |
 

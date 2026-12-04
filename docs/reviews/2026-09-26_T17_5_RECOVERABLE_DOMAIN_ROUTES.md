@@ -3,7 +3,7 @@
 Date: 2026-09-26. Research only; no Product implementation or backend selection.
 The [T17 report](../testing/2026-09-26_T17_DOMAIN_MATCHER.md) measures standalone
 rax, libdatrie and VPP hash. It does not certify an allocator binding inside VPP.
-[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md) requires
+[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md) requires
 compilation failure to retain the active snapshot and management availability.
 Ordinary allocation failure must therefore return to the compiler. A reserve,
 larger heap, pool or budget is not that failure contract.

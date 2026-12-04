@@ -1,6 +1,6 @@
 # VPP 批量闭环设计访谈
 
-日期：2026-10-11。依据：[当前 C 主线的 VPP 实践审查](2026-10-11_VPP_BEST_PRACTICES_AUDIT.md)。本文记录 `grill-with-docs` 访谈中逐项明确的目标和取舍。用户曾要求进入规格阶段，随后明确指出具体改造仍未形成可理解的方案；因此目标/验收共识继续有效，Interface/布局方案须先完成[设计走读](2026-10-11_VPP_ROOT_BATCH_DESIGN_MAP.md)，再评审拆票。[已发布规格](../product/VPP_ROOT_BATCH_EXECUTION_SPEC.md)与 [SAKAMOTO-291](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/e03a4efc-32c0-4b7a-b529-12e06ee730bc) 保留发布事实与工作状态。本文是访谈证据，不是独立工作清单。
+日期：2026-10-11。依据：[当前 C 主线的 VPP 实践审查](2026-10-11_VPP_BEST_PRACTICES_AUDIT.md)。本文记录 `grill-with-docs` 访谈中逐项明确的目标和取舍。用户曾要求进入规格阶段，随后明确指出具体改造仍未形成可理解的方案；因此目标/验收共识继续有效，Interface/布局方案须先完成[设计走读](2026-10-11_VPP_ROOT_BATCH_DESIGN_MAP.md)，再评审拆票。[已发布规格](../archived/specs/VPP_ROOT_BATCH_EXECUTION_SPEC.md)与 [SAKAMOTO-291](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/e03a4efc-32c0-4b7a-b529-12e06ee730bc) 保留发布事实与工作状态。本文是访谈证据，不是独立工作清单。
 
 ## 已明确的本轮范围
 
@@ -87,6 +87,6 @@ Origin 段当前每包构造并发送 NFQUEUE verdict，见 [complete_from_graph
 
 ## 术语与约束依据
 
-沿用 [CONTEXT.md](../../CONTEXT.md) 的 Runtime Profile、FlowOwner、Platform I/O Lane、Adapter Completion 和 VPN Userspace Flow Stack。`frame`、`batch`、`prefetch` 是通用实现术语，不作为新的领域概念写入词汇表。
+沿用 [CONTEXT.md](../archived/handoffs/CONTEXT_v1_legacy.md) 的 Runtime Profile、FlowOwner、Platform I/O Lane、Adapter Completion 和 VPN Userspace Flow Stack。`frame`、`batch`、`prefetch` 是通用实现术语，不作为新的领域概念写入词汇表。
 
-架构约束保持 [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)、[per-worker ownership](../decisions/PER_WORKER_FLOW_OWNERSHIP.md) 和 [packet metadata ownership](../decisions/VPP_PACKET_METADATA_OWNERSHIP.md)。
+架构约束保持 [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)、[per-worker ownership](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md) 和 [packet metadata ownership](../archived/adr-legacy/decisions/VPP_PACKET_METADATA_OWNERSHIP.md)。

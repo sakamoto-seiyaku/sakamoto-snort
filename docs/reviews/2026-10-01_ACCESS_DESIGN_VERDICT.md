@@ -1,7 +1,7 @@
 # 从访问目标出发：初始化、日常、预设与完整规则的暂时裁决
 
 2026-10-01；独立设计席。只新增本文，不改旧裁决、原型、正式规格、后台、tracker或设备。
-依据：[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则第3/4节与范围边界](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[体验裁决](2026-10-01_EXPERIENCE_DESIGN_VERDICT.md)、[V3整体评审](2026-10-01_V3_WHOLE_REVIEW.md)、[Jobs一手方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)。方法帮助质疑，不替Jobs发言，也不凭设计席身份获胜。
+依据：[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规则第3/4节与范围边界](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[体验裁决](2026-10-01_EXPERIENCE_DESIGN_VERDICT.md)、[V3整体评审](2026-10-01_V3_WHOLE_REVIEW.md)、[Jobs一手方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)。方法帮助质疑，不替Jobs发言，也不凭设计席身份获胜。
 
 **暂时首选：普通人表达应用、目标和限制；产品承担执行选择，日常读实际结果。** 默认不先选DNS/连接阶段，不把每次使用变成平台教程。首次说明当前能力与范围，提供可工作的推荐；之后只有会影响这个人的安排时才出现范围变化。首页继续时间图→同段应用贡献，理解流量与控制同等重要。
 **修改用户思路的一处：初始化不能永久替日常承担覆盖说明。** 撤授权、切方式、条件变复杂、共享资料更新都会改变后续判断；影响发生时必须贴着受影响安排说明。技术选择可以隐藏，实质改变不能隐藏。

@@ -2,7 +2,7 @@
 
 调查日期：2026-10-07。范围仅 Root/NFQ 与 VPN；KSU 留待未来扩展。
 本文是候选比较，不接受新架构、不修改源码、不执行网络规则、构建或设备试验。
-约束来自 [ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md)。
+约束来自 [ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md)。
 
 ## 结论
 
@@ -107,7 +107,7 @@ TLS 的 WANT_READ/WANT_WRITE、DNS 事务 deadline 和 HTTP 进度仍必须有�
 ## 仍会影响选型的未验证假设
 
 1. Root 重定向 hook 与 NFQUEUE 的顺序、双栈 conntrack 回复、原 socket/UID 证据需要验证。当前 [Android hook](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java)只装 mangle NFQUEUE，还限制 debug APK UID；没有 DNS NAT。
-2. Linux 已记录的 [loopback bypass scope](../../CONTEXT.md)不能被新 DNS listener 悄悄改写；需明确新 hook 与 loopback 排除的位置。此调查未找到产品 Linux hook 实现，不把规划当运行证据。
+2. Linux 已记录的 [loopback bypass scope](../archived/handoffs/CONTEXT_v1_legacy.md)不能被新 DNS listener 悄悄改写；需明确新 hook 与 loopback 排除的位置。此调查未找到产品 Linux hook 实现，不把规划当运行证据。
 3. VPN local TCP Adapter 是否能合理复用现有 pbuf/ring、窗口与 FIN/错误处理，需要实现前的定点 seam 检查；[固定 lwIP TCP 源](https://raw.githubusercontent.com/heiher/lwip/8c69dfbe537835d5f2a5fd8c08c859f667b108ea/src/core/tcp.c)提供 raw callbacks，但当前 HEV Direct 接口围绕 kernel fd。
 4. B 中桥接 socket 的 local 目的地、protect/bind 与元数据映射方式尚未设计；现有 broker 的 underlay 绑定不能被原样认定适合 loopback。
 5. DNS 上游应由产品自动准备保护与选网；[Android protect](https://developer.android.com/reference/android/net/VpnService#protect(int))提供避免 socket 进入 VPN 的操作。应用侧虚拟 DNS 地址与真实上游 socket 是两个不同路径。

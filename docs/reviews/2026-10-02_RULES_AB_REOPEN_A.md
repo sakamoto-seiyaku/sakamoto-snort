@@ -1,7 +1,7 @@
 # Rules A/B 重开：A 席独立判断与实际互问
 
 2026-10-02；本席 gpt-6.1-sol / high / priority（fast）；阶段一独立、阶段二实际互问已完成。本文全部是待审建议。
-已独立读[正式愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[Jobs 方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)及[旧总结](2026-10-02_RULES_MAIN_REDEBATE.md)。
+已独立读[正式愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[Jobs 方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)及[旧总结](2026-10-02_RULES_MAIN_REDEBATE.md)。
 正式边界：规则为当前主视角；规则组是内容集合，应用组是作用对象；共同修改到 Rules 并显示真实作用对象。
 App 内修改先限当前 App；单规则双向关联、专属与共用均保留；不重开复制、继承、后台或第二应用浏览视角。
 

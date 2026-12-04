@@ -1,6 +1,6 @@
 # SAKAMOTO-300: VPN arbitrary owners and shared owner CPU
 
-2026-10-22. This is functional Product evidence for [SAKAMOTO-300](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/f6b4ddc0-adff-4da6-a0a8-7ba0e374c6c5) under [ADR-0012](../adr/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It does not establish a VPN performance adoption decision or general release readiness.
+2026-10-22. This is functional Product evidence for [SAKAMOTO-300](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/f6b4ddc0-adff-4da6-a0a8-7ba0e374c6c5) under [ADR-0012](../archived/adr-legacy/adr-v1/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It does not establish a VPN performance adoption decision or general release readiness.
 
 ## Artifact and source identity
 

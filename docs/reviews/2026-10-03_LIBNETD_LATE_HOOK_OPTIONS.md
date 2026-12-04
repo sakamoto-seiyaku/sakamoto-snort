@@ -51,7 +51,7 @@ AArch64 linker按实际GNU property决定应用 `PROT_BTI`；间接目标/跳板
 
 原callback返回false立即保持false；原callback允许后才做产品DNS阶段判断。必须保留 `isUidAllowed` 和设备已有OEM行为，Runtime失联回退不能解除系统原deny。[原检查][R6]
 callback合同要求并发安全且禁止sleep/RPC；查询中只做有界本地判断，配置、通知、记录消费在外部异步完成。[合同][R16]
-候选输入是当前VPP已编译有效政策的只读DNS阶段投影；[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)仍由VPP管理/编译active配置，App不复制另一份editable规则或第二priority engine。
+候选输入是当前VPP已编译有效政策的只读DNS阶段投影；[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)仍由VPP管理/编译active配置，App不复制另一份editable规则或第二priority engine。
 含尚未知连接条件的规则不在此处猜测成立；未就绪、投影损坏/过期、Runtime停止/失联时，建议只退出产品判断、沿用原callback结果。此默认尚未冻结。
 开启依据是后台防护generation ready；关闭UI不等于停止Runtime。状态/租期检测在本地完成，不每次DNS询问App；字段ABI、代际协议、时限数值本轮不设计或冻结。
 停止可先把已驻留shim变成直通；安全卸载仍需处理执行中调用和跳板，不能直接卸库使现有指针悬空。

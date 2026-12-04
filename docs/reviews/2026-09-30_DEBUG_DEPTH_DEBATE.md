@@ -7,7 +7,7 @@
 ## 哲学推论和实际合同分别约束什么
 
 沿用已读的[Macintosh访谈](https://book.stevejobsarchive.com/#on-the-macintosh)与[商店导览](https://book.stevejobsarchive.com/#speech-apple-store-2001)：熟悉对象释放表达、不同用途有可发现的位置。本席据此主张明确任务、情境控制、连续输入与事实；没有由 Jobs 本人规定三入口，也没有用名称简短代替完整能力。
-已核读[统一规格§10/§12及debug边界](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[T28](../interfaces/T28_DASHBOARD_QUERY.md)、[功能盘点G/H11](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)、当前VPP API、observation/ABI headers、RuntimeProfile/RuntimeControlProtocol、ReleaseDiagnosticsExport。
+已核读[统一规格§10/§12及debug边界](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[T28](../interfaces/T28_DASHBOARD_QUERY.md)、[功能盘点G/H11](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)、当前VPP API、observation/ABI headers、RuntimeProfile/RuntimeControlProtocol、ReleaseDiagnosticsExport。
 
 | 实际语义 / 现有接口 | 目标 Debug 不能偷换的含义 |
 | --- | --- |

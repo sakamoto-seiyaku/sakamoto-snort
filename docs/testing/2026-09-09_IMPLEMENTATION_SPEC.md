@@ -38,8 +38,8 @@
   既定唯一设计。owner-local、容量有界、deadline 语义及实验验证要求继续有效。
 
 设计文档与代码描述产品自身的职责和行为，不保留参考项目名称或本机参考源码路径。
-完整共识见 [owner/lifecycle 决策](../decisions/PER_WORKER_FLOW_OWNERSHIP.md#2026-09-11-flowruntime-参考范围)
-及 [重组 metadata 决策](../decisions/VPP_PACKET_METADATA_OWNERSHIP.md#reassembled-platform-facts--2026-09-05-kiss-rule)。
+完整共识见 [owner/lifecycle 决策](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md#2026-09-11-flowruntime-参考范围)
+及 [重组 metadata 决策](../archived/adr-legacy/decisions/VPP_PACKET_METADATA_OWNERSHIP.md#reassembled-platform-facts--2026-09-05-kiss-rule)。
 本补充优先于下文对 FlowRuntime/expiry 具体物理布局的绝对化描述；其余契约保持有效。
 
 使用三类标记：

@@ -3,7 +3,7 @@
 日期：2026-09-30。设计研究席；不是 Jobs 本人的意见，也不是已确认规格。
 方法：先读产品任务与一手材料、向主评审发独立骨架，再打开当前原型比较；未用旧评审结论。
 标记：**证据**＝文档/实屏可核对；**推演**＝本席设计选择；**未知**＝须用用户任务检验。
-输入：[愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[规则语义](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)、[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)。DNS/IP 按目标能力设计；盘点的实现缺失不限制此方案。
+输入：[愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[规则语义](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)、[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)。DNS/IP 按目标能力设计；盘点的实现缺失不限制此方案。
 
 ## 一手依据与边界
 

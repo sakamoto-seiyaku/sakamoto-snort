@@ -1,6 +1,6 @@
 # 范围表达与判断路线：两种核心交互候选
 
-**2026-10-03后续状态：两个方案均被用户否定。** 用户认为它们仍然是功能拼凑，没有体现所要求的乔布斯式品味。下文保留当时的探索与取舍，不再作为当前推荐双案或实施依据。见[用户反馈记录](../product/NETWORK_CONTROL_PRODUCT_VISION.md#2026-10-03-用户否定两个核心交互候选)。用户层核心尚未找到，条件与优先级等能力需求仍然保留。
+**2026-10-03后续状态：两个方案均被用户否定。** 用户认为它们仍然是功能拼凑，没有体现所要求的乔布斯式品味。下文保留当时的探索与取舍，不再作为当前推荐双案或实施依据。见[用户反馈记录](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md#2026-10-03-用户否定两个核心交互候选)。用户层核心尚未找到，条件与优先级等能力需求仍然保留。
 
 2026-10-02。四个全新独立设计席完成提案及真实互问后，主代理的综合判断。状态：供比较的设计候选，未确认新产品模型，也未实施用户测试。
 本轮题目是用户眼前的概念与操作语言。后端最终使用条件、动作和优先级，并不要求用户先认识规则、组、绑定及编译形式。
@@ -168,4 +168,4 @@ P允许在Q禁止之前：先判断P，符合便允许，否则继续Q；将Q“
 
 主代理本轮实际读了Apple的[2002 iPhoto发布稿](https://www.apple.com/newsroom/2002/01/07Apple-Introduces-iPhoto/)与[2007 iLife发布稿](https://www.apple.com/newsroom/2007/08/07Apple-Introduces-iLife-08/)全文。后者描述以选择文字般的动作选择视频并放入作品；这里借鉴可操作材料及连续工作，也明确未来访问与现存媒体不同。
 各席另实际读Jobs档案节选，范围与具体推论见[A：熟悉经验](2026-10-02_INTERACTION_CORE_FAMILIAR.md)、[B：空间与判断路线](2026-10-02_INTERACTION_CORE_SPATIAL.md)、[C：表达与回读](2026-10-02_INTERACTION_CORE_EXPRESSION.md)、[D：完整产品](2026-10-02_INTERACTION_CORE_WHOLE.md)。史料支持审题，不替本产品作裁决。
-优先关系对照[统一规则规格第2节](../product/UNIFIED_RULE_ENGINE_SPEC.md#2-logical-rules-applicability-and-precedence)；用户层可变，胜出含义不能被视觉形式偷偷改掉。具体新语义另行确认。
+优先关系对照[统一规则规格第2节](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md#2-logical-rules-applicability-and-precedence)；用户层可变，胜出含义不能被视觉形式偷偷改掉。具体新语义另行确认。

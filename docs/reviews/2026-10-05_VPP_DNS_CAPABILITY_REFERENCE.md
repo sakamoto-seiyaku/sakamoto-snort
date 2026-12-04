@@ -4,7 +4,7 @@
 用户目标是各平台 DNS 过滤开箱即用，不要求用户手动修改 DNS／浏览器／其他设备网络配置；过滤须在实际业务 IP 连接前产生实质效果。本轮继续 Linux 讨论。
 源码核对部分是外部参考证据，不是产品已经具备该功能的声明；末尾另记录DNS处理位置的架构讨论，用户认可范围按章节标明，不将参考实现直接变成产品代码或验收事实。
 
-**2026-10-07正式设计更新：** [ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md)已确认Root/NFQ与VPN采用统一按应用DNS过滤，结合可归属查询的前置判断与后续业务连接判断。本稿10-05对“规格仍排除独立DNS过滤／关联”的描述保留为当时状态，当前设计范围以该ADR为准；源码集成与验收状态未因此改变。
+**2026-10-07正式设计更新：** [ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md)已确认Root/NFQ与VPN采用统一按应用DNS过滤，结合可归属查询的前置判断与后续业务连接判断。本稿10-05对“规格仍排除独立DNS过滤／关联”的描述保留为当时状态，当前设计范围以该ADR为准；源码集成与验收状态未因此改变。
 
 **同日首版范围更新：** Root/NFQ与VPN共用DNS核心是首版实现范围；KSU/libnetd作为未来扩展，当前不实现。下文三入口复用描述保留为长期职责设计，具体首版模块方案见[首版范围与模块草图](#2026-10-07首版范围与模块草图)。
 
@@ -107,7 +107,7 @@ fork的规则示例含source IP、协议和QNAME；执行器的 `APP_ID` 来自�
 
 ## 2026-10-07首版范围与模块草图
 
-**2026-10-11普通DNS记录类型与事实提取确认：** 用户接受首版普通DNS不只处理A／AAAA；TXT、MX、SRV、HTTPS等查询也按适用域名政策及选定解析路径处理，保留查询／答复的内容与语义。尚无专用提取器的记录保留其数据转发，代理缓存继续遵循TTL及解析视图合同，不将答复简化为地址列表。IP—域名关联只从实际、可靠提取的地址记录更新；CNAME仍按已确认范围及统一Rank过滤，不把其他记录中的名字／文本自动当作地址、SNI或新的域名政策事实。原App可靠性要求、系统代查放行及暂缓的关联应用范围保留。两入口共用此设计，具体解析／运输仍需实现验证。[正式范围](../adr/0011-application-dns-filtering-root-and-vpn.md#ordinary-dns-query-type-compatibility-choice-2026-10-11)、[未知记录透明处理](https://www.rfc-editor.org/rfc/rfc3597.html#section-3)
+**2026-10-11普通DNS记录类型与事实提取确认：** 用户接受首版普通DNS不只处理A／AAAA；TXT、MX、SRV、HTTPS等查询也按适用域名政策及选定解析路径处理，保留查询／答复的内容与语义。尚无专用提取器的记录保留其数据转发，代理缓存继续遵循TTL及解析视图合同，不将答复简化为地址列表。IP—域名关联只从实际、可靠提取的地址记录更新；CNAME仍按已确认范围及统一Rank过滤，不把其他记录中的名字／文本自动当作地址、SNI或新的域名政策事实。原App可靠性要求、系统代查放行及暂缓的关联应用范围保留。两入口共用此设计，具体解析／运输仍需实现验证。[正式范围](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md#ordinary-dns-query-type-compatibility-choice-2026-10-11)、[未知记录透明处理](https://www.rfc-editor.org/rfc/rfc3597.html#section-3)
 
 用户明确首版只推进Root/NFQ和VPN，要求尽量复用相同代码；KSU作为未来扩展，不进入本轮实现。用户随后澄清当前先收敛方案。本节是对照现有源码的模块草图，首版范围已确认，具体Interface、状态布局和文件拆分仍待后续设计，未修改产品代码。
 
@@ -231,11 +231,11 @@ KSU未来可复用判断代码和结果语义，但首版不开发系统hook、�
 | 加密上游 | DoH／DoT共用DNS报文实现、答案缓存、请求生命周期管理与同一Mbed TLS基础；沿此前HEV原owner和c-ares有限复用方向 | DoH的HTTP交换与DoT的TLS内DNS帧由各自运输Adapter处理；平台socket授权／protect／选网按既有通路适配 |
 | IP—域名关系 | 各入口产生的解析事实进入统一关系记录／消费Interface，复用已有观察与关联通路 | KSU转换系统结果，Linux／VPN转换DNS答案；只保留实际可取得的上下文与证据，不要求来源提供相同完整度 |
 
-共用域名匹配代码不建立第二份规则管理或优先顺序，也不把DNS查询名、系统hostname和SNI当成同一来源事实。KSU只编译／链接其需要的本地判断实现，不为复用而逐查询RPC到VPP，更不加载完整TLS／答案缓存后端。[KSU已确认职责](2026-10-05_KSU_LIBNETD_AND_SHARED_DNS_DISCUSSION.md#2026-10-06已确认设计)、[唯一配置权威](../adr/0009-unified-rules-and-vpp-owned-configuration.md)
+共用域名匹配代码不建立第二份规则管理或优先顺序，也不把DNS查询名、系统hostname和SNI当成同一来源事实。KSU只编译／链接其需要的本地判断实现，不为复用而逐查询RPC到VPP，更不加载完整TLS／答案缓存后端。[KSU已确认职责](2026-10-05_KSU_LIBNETD_AND_SHARED_DNS_DISCUSSION.md#2026-10-06已确认设计)、[唯一配置权威](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)
 
 代码复用与可变状态共享分别处理：DNS事务、缓存和上游连接沿既有owner／事件驱动生命周期管理，不强制全局缓存或跨worker锁。网络与上游解析范围、运行代际不同，状态须保持隔离／失效语义；精确布局与key后续定义。每次查询先按当前政策判断，再读取答案缓存；缓存命中不能复用过去的allow决定。[既有owner与缓存方向](2026-10-03_HEV_DNS_REUSE_AND_CARES_FORK_RESEARCH.md#最小数据方向与缓存预算)
 
-关系存储与DNS答案缓存职责不同：关系补充观察／连接信息，答案缓存用于解析回复。复用信息模型不要求KSU新增答案缓存，也不把弱关联自动提升为阻断事实。沿既有VPP事实处理与正常观察通路接入，不新增独立DNS守护进程、第二套Runtime或可编辑配置。[既有观察权威](../adr/0009-unified-rules-and-vpp-owned-configuration.md)
+关系存储与DNS答案缓存职责不同：关系补充观察／连接信息，答案缓存用于解析回复。复用信息模型不要求KSU新增答案缓存，也不把弱关联自动提升为阻断事实。沿既有VPP事实处理与正常观察通路接入，不新增独立DNS守护进程、第二套Runtime或可编辑配置。[既有观察权威](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)
 
 **架构评估：** 在当前已确认目标范围内，入口、处理职责、配置权威和复用范围已足以收敛，没有新增必须先选方案的架构分叉。具体Interface字段、线程／worker布置、缓存算法和容量、HTTP兼容、期限／取消／错误、内网与mDNS行为及安装适配留到后续实现与行为设计；这些尚未完成的细节不记作已经实施，也不提前增设另一条默认路径。
 
@@ -257,7 +257,7 @@ KSU未来可复用判断代码和结果语义，但首版不开发系统hook、�
 
 这里的DNS Interface接受完整查询与可信的调用者上下文，异步产生应答结果；查询事务的Implementation封装报文、缓存、上游与取消处理。Linux Adapter负责入口socket／重定向与回复通路，VPP仍拥有政策与配置。这是模块职责建议，尚未冻结具体Interface、线程布局、地址或容量。
 
-选择理由：现有[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)将有效配置与规则编译权威放在VPP；同runtime的DNS Module可消费这一权威，避免新增一套独立可编辑政策。内核socket处理Linux侧UDP／TCP收发，比把fork的原始TCP报文生成／注入当完整本机DNS终端更少新增传输责任。现有[fd／timer事件驱动](../../src/product/vpp/product_vpn_flow_stack.c:54)提供runtime内异步I/O的事实，不证明DNS Module已经实现，也不决定其owner布局。
+选择理由：现有[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)将有效配置与规则编译权威放在VPP；同runtime的DNS Module可消费这一权威，避免新增一套独立可编辑政策。内核socket处理Linux侧UDP／TCP收发，比把fork的原始TCP报文生成／注入当完整本机DNS终端更少新增传输责任。现有[fd／timer事件驱动](../../src/product/vpp/product_vpn_flow_stack.c:54)提供runtime内异步I/O的事实，不证明DNS Module已经实现，也不决定其owner布局。
 
 NFQUEUE原包及时完成接管verdict，DNS事务另按事件推进，不持有原queue entry等待上游或TLS握手。每次查询先判断政策，再查响应cache；缓存上游数据，不缓存政策允许结果。不能把改写一个VPP buffer自动等同内核原包已修改。[当前注入边界](2026-10-05_NFQUEUE_TUN_PACKET_INJECTION_BOUNDARY.md)
 

@@ -1,6 +1,6 @@
 # 网络透视与直觉设计：收敛指导
 
-日期：2026-09-29。性质：根据[网络透视研究综合](2026-09-29_NETWORK_VISIBILITY_RESEARCH_SYNTHESIS.md)、[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[手机首屏](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/screenshots/phone-home.png)、[桌面首屏](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/screenshots/desktop-home.png)，以及设计质询与用户证据质询两位代理已完成的三问对三问记录所作的**设计裁决**。这是下一轮原型指导，尚非用户测试结果或已确认页面规格。
+日期：2026-09-29。性质：根据[网络透视研究综合](2026-09-29_NETWORK_VISIBILITY_RESEARCH_SYNTHESIS.md)、[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[手机首屏](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/screenshots/phone-home.png)、[桌面首屏](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/screenshots/desktop-home.png)，以及设计质询与用户证据质询两位代理已完成的三问对三问记录所作的**设计裁决**。这是下一轮原型指导，尚非用户测试结果或已确认页面规格。
 
 **核心指导：首屏让整台设备的活动随时间可直接感知，并立刻连到熟悉的应用；选中一段或一个应用后，在同一可见范围里逐步看清事实、作决定、核对结果。**
 
@@ -38,7 +38,7 @@
 
 ## Android 平板与 Linux
 
-Android 平板用宽度容纳**同一范围的并排关系**：整机时间带与贡献应用在左，所选应用／记录在右；时间和应用范围显示在共同的上方，右侧变化不冲掉左侧选区。Linux 宽窗也并排，但保留 Linux 的导航、键鼠焦点和本机语义；可通过键盘选时间段、切贡献应用、进入详情和返回。Linux 窄窗按手机的逐层阅读顺序折叠，仍用 Linux 的身份和控件语义。三者都不能依赖悬停才能解释阻止或未知，也不能让地图一打开就抹去当前应用；地图有有据的位置时呈现连接尝试或实际连接的**真实结果**，没有地理证据时明确不画位置。平台不改变 DNS 查询、连接、传输量的单位和事实口径。[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)。
+Android 平板用宽度容纳**同一范围的并排关系**：整机时间带与贡献应用在左，所选应用／记录在右；时间和应用范围显示在共同的上方，右侧变化不冲掉左侧选区。Linux 宽窗也并排，但保留 Linux 的导航、键鼠焦点和本机语义；可通过键盘选时间段、切贡献应用、进入详情和返回。Linux 窄窗按手机的逐层阅读顺序折叠，仍用 Linux 的身份和控件语义。三者都不能依赖悬停才能解释阻止或未知，也不能让地图一打开就抹去当前应用；地图有有据的位置时呈现连接尝试或实际连接的**真实结果**，没有地理证据时明确不画位置。平台不改变 DNS 查询、连接、传输量的单位和事实口径。[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)。
 
 ## 本轮取舍
 

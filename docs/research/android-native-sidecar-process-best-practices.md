@@ -280,7 +280,7 @@ Android 生命周期文档说明，系统可以在内存紧张时杀掉 app proc
 - 历史 legacy/root `launchVpp` 曾使用 `/system/bin/sh -c`、`echo $$`、`exec` 和 `su 0 sh -c`。该分支已从当前 `RuntimeService` 移除；这些做法只能作为 Root profile 的历史 adapter/权限边界记录，不能作为普通 app-UID Product Core 的最佳实践证据。
 - 当前 manifest [`AndroidManifest.xml`](../../app/android-runtime/src/main/AndroidManifest.xml:5) 明确 `android:extractNativeLibs="true"`、`:runtime`、`specialUse` 和 `BIND_VPN_SERVICE`；这些满足 FGS/component/VPN 方向，但不替代真实 ELF launch 与 device proof。
 - 当前自定义构建脚本 [`build-debug-apk.sh`](../../app/android-runtime/scripts/build-debug-apk.sh:918) 把 VPP artifact 以 `libvpp_runtime.so` 放入 ABI native payload。由于 NDK 官方默认以 shared library 为主，必须在验收中确认这个文件实际上是可由 `execve` 启动的 ELF executable，而不是仅可 `dlopen` 的 library。
-- 当前产品域文档已规定一个由 `RuntimeService` 监督的 VPP runtime、Root/VPN profile 互斥；本报告沿用该边界，不引用已删除 C++/POC 作为实现来源。[功能闭合契约](../../docs/decisions/ANDROID_FUNCTIONAL_CLOSURE_CONTRACT.md:23)，[Android runtime README](../../app/android-runtime/README.md:13)。
+- 当前产品域文档已规定一个由 `RuntimeService` 监督的 VPP runtime、Root/VPN profile 互斥；本报告沿用该边界，不引用已删除 C++/POC 作为实现来源。[功能闭合契约](../archived/adr-legacy/decisions/ANDROID_FUNCTIONAL_CLOSURE_CONTRACT.md:23)，[Android runtime README](../../app/android-runtime/README.md:13)。
 
 ## 10. 验收与仍需验证项
 

@@ -61,7 +61,7 @@ deny 在原 Message 上设置 QR、RCODE=NOERROR，附 authority SOA，TTL/minim
 ## 对 Sakamoto 一期的含义
 
 保留现有 VPP-native C packet domain 与 owner-local HEV/lwIP；可借鉴“读取可见 QNAME→现有规则判定→allow 交现有转发/deny 本地回应”的顺序。
-这只是过滤位置参考，不移植两个项目的 Java/C 源码，也不恢复或借用 ADR-0008 删除的 Snort C++、archives 或 POC 实现。[当前主线](../current/README.md)、[ADR-0007](../adr/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../adr/0008-remove-snort-cpp-mainline.md)
+这只是过滤位置参考，不移植两个项目的 Java/C 源码，也不恢复或借用 ADR-0008 删除的 Snort C++、archives 或 POC 实现。[当前主线](../current/README.md)、[ADR-0007](../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)
 用户已确认未知 origApp 的 DNS 先 allow，不等待 UID；参考项目的全局 hosts、DNS-only App bypass 或 UID 特例不能覆盖这一决定。
 固定 DNS 入口曾获认可，可保留为入口候选；它是否用于 alias/上游选择需说明具体用途，不能被自动取消，也不意味着必须做完整 resolver。
 自建 cache、DoT/DoH client 延期，不影响既有 QUIC Initial/SNI 加密原语；系统/应用已启用的 Private DNS 可以保留，只需明确其加密 QNAME 在本过滤路径不可见。

@@ -197,8 +197,8 @@ alone does not prove unchanged tracker/reassembly ordering or tail latency.
 The accepted baseline explicitly uses connection-stable queue balance, so fanout
 remains a separate diagnostic/adoption question, not an automatic change allowed
 by this audit.
-[ADR-0006](../adr/0006-vpp-native-packet-io-adapters.md),
-[Per-worker ownership and origin completion contract](../decisions/PER_WORKER_FLOW_OWNERSHIP.md).
+[ADR-0006](../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md),
+[Per-worker ownership and origin completion contract](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md).
 
 ## Smallest discriminating experiment
 

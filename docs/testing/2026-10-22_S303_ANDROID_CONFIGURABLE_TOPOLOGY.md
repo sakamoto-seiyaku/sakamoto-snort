@@ -1,6 +1,6 @@
 # SAKAMOTO-303: Android Root/VPN configurable-topology qualification
 
-2026-10-22. This record covers [SAKAMOTO-303](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/462d1b5a-a69f-4ed1-bce1-e0b69d7d56d8) under [ADR-0012](../adr/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It is controlled Pixel 6a Product functional evidence, not a release or performance result.
+2026-10-22. This record covers [SAKAMOTO-303](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/462d1b5a-a69f-4ed1-bce1-e0b69d7d56d8) under [ADR-0012](../archived/adr-legacy/adr-v1/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md). It is controlled Pixel 6a Product functional evidence, not a release or performance result.
 
 ## Artifact and environment
 

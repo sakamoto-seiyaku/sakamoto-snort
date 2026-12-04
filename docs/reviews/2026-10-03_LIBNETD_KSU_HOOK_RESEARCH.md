@@ -2,7 +2,7 @@
 
 2026-10-03。只读研究，承接[系统 DNS 讨论](2026-10-03_ANDROID_STANDARD_DNS_DISCUSSION.md)、[平台研究](2026-10-03_ANDROID_DNS_PLATFORM_RESEARCH.md)与[VPN DNS 讨论](2026-10-03_VPN_DNS_RELAY_DISCUSSION.md)。
 本轮未操作设备、运行安装/部署/开机脚本、改模块或产品、更新 tracker、提交 commit；未读取、执行或参考旧 Snort daemon 源码。
-读取范围仅为独立 Android 模块材料、resolver ELF 元数据和官方源码；产品包域仍受 [ADR-0008](../adr/0008-remove-snort-cpp-mainline.md) 的 VPP-native C 边界约束。
+读取范围仅为独立 Android 模块材料、resolver ELF 元数据和官方源码；产品包域仍受 [ADR-0008](../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md) 的 VPP-native C 边界约束。
 AOSP 固定 `android-16.0.0_r1`；KernelSU 源码固定 `v3.3.0`，另核对 `v3.0.0` 变更。设备实际 Android/APEX/KSU 版本与厂商补丁**未测**。
 
 **研究后用户收窄要求：** 不追求从系统启动开始拦截所有请求，App正常启动并就绪后能拦截即可。此前启动／加载风险核查仍有效，但产品不要求早期DNS等待App。可将启用判断放在App就绪后；是否可连hook安装／加载也延后仍需单独确认，晚启用不能消除早期替换库本身的加载风险。停止／失联后的原系统行为回退是后续建议，未定义具体实现。

@@ -1,7 +1,7 @@
 # `dev/` helpers
 
 The legacy Snort C++ daemon build, deploy, and native-debug helpers were
-removed by ADR-0008 together with their source and NDK artifact. Do not restore
+removed by [ADR-0001](../docs/adr/0001-arch-vpp-c-datapath-no-cpp.md) together with their source and NDK artifact. Do not restore
 or invoke those workflows.
 
 The only active Android device entry is [`./dev/adb`](./adb). It is required

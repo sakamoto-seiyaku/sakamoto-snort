@@ -128,7 +128,7 @@ NOT: T = Fchild        F = Tchild
 U = active & ~(T | F)
 ```
 
-这样NOT不会把unknown变true，true OR unknown仍true。整条SNI/domain适用性需要另外按既有规则施加；来源、confirmed absence、producer error也不能挤成同一个false bit。这是可用于有界表达式执行器的数学表示，不代表已经选定vector AST实现。lane准备、不同规则表达式、临时mask数量、事实获取时间可能比Boolean指令本身更贵。[当前表达式求值](../../src/product/vpp/product_l4_policy.c)，731–814；[统一规范](../product/UNIFIED_RULE_ENGINE_SPEC.md)，§3–5。
+这样NOT不会把unknown变true，true OR unknown仍true。整条SNI/domain适用性需要另外按既有规则施加；来源、confirmed absence、producer error也不能挤成同一个false bit。这是可用于有界表达式执行器的数学表示，不代表已经选定vector AST实现。lane准备、不同规则表达式、临时mask数量、事实获取时间可能比Boolean指令本身更贵。[当前表达式求值](../../src/product/vpp/product_l4_policy.c)，731–814；[统一规范](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)，§3–5。
 
 ### 5.4 第一项batch改进可保留原顺序提交
 

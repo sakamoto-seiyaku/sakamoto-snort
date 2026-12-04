@@ -178,7 +178,7 @@ summed across threads. This is a user-selected capacity change; the earlier
 fixed-download evidence records increased return-credit rejection and establishes
 no performance gain for the new default. Historical artifacts retain their
 original flags and identities. See the
-[capacity decision](../../docs/adr/0007-owner-local-lwip-direct-egress.md#2026-10-22-user-selected-tcp-send-buffer-capacity).
+[capacity decision](../../docs/archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md#2026-10-22-user-selected-tcp-send-buffer-capacity).
 
 It runs Root, then ordinary VPN. Each mode uses this fixed order:
 

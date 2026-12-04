@@ -6,8 +6,8 @@ same owner-local DNS Core, current policy and existing transport/return paths.
 This is qualification of the privacy application's selected DNS slice; encrypted
 upstreams, resolver IPC hooks and association enforcement remain separate work.
 
-Authority: [application DNS specification](../product/APPLICATION_DNS_SPEC.md),
-[ADR-0011](../adr/0011-application-dns-filtering-root-and-vpn.md) and
+Authority: [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md),
+[ADR-0011](../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md) and
 [SAKAMOTO-321](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/0c15078c-6f40-4e48-8794-e0f2d2b49a42).
 ADRs 0006/0007/0008 retain the VPP-native C boundary. No DNS daemon, background
 probe runtime or removed C++ implementation is introduced.

@@ -1,7 +1,7 @@
 # T01 online rule configuration
 
-SAKAMOTO-252 implements the first slice of [ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md).
-The source contract is [SAKAMOTO-251](../product/UNIFIED_RULE_ENGINE_SPEC.md).
+SAKAMOTO-252 implements the first slice of [ADR-0003](../adr/0003-control-unified-rule-priority-and-ownership.md) (legacy [ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)).
+The archived source specification is [SAKAMOTO-251](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md).
 
 The existing serialized Product Core session carries `rule_config` requests to
 the VPP main thread. Java and Rust adapt values; neither saves source rules.

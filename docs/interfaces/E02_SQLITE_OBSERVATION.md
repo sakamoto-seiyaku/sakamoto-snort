@@ -1,6 +1,6 @@
 # E02 SQLite observation boundary
 
-SAKAMOTO-288 implements the storage direction in ADR-0010. The public test seams
+SAKAMOTO-288 implements the storage direction in [ADR-0004](../adr/0004-control-sqlite-bounded-observation.md) (legacy [ADR-0010](../archived/adr-legacy/adr-v1/0010-sqlite-observation-storage.md)). The public test seams
 remain T22's Rust store ingestion/query, actual C transport → Rust consumer/API,
 and filesystem/database interruption. No packet wire or configuration ownership
 changes. The caller still supplies the legacy `overall.json` location; Rust owns

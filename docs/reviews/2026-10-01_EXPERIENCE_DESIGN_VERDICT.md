@@ -1,7 +1,7 @@
 # 从一次联网问题，走到自己长期维护的联网规则
 
 2026-10-01。重新审视[整线裁决](2026-09-30_CONTROL_DESIGN_VERDICT.md)与[深度裁决](2026-09-30_DEPTH_DESIGN_VERDICT.md)。旧文件保留历史；本文替代其以三个目的类别生成整体入口的结论，不全盘推翻已经成立的内部体验。
-依据为[产品愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[规则语义](../product/UNIFIED_RULE_ENGINE_SPEC.md)及新[一手方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)。这是设计推演，不代称 Jobs 原话，不改原型或后台。
+依据为[产品愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[规则语义](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)及新[一手方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)。这是设计推演，不代称 Jobs 原话，不改原型或后台。
 
 ## 旧方法为什么不够
 

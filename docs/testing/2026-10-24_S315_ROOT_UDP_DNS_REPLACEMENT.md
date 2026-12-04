@@ -7,7 +7,7 @@ shared DNS core applies current query and response policy, and the Root Adapter
 preserves original App/resolver facts and provides bounded asynchronous sockets
 and legal generated returns. There is no additional runtime or DNS thread.
 
-The authority is the [approved DNS specification](../product/APPLICATION_DNS_SPEC.md)
+The authority is the [approved DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md)
 and [SAKAMOTO-315](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/8fb5dc78-af44-4630-9e55-f1103c19ed41).
 This record qualifies **35 composed groups**, rather than one successful full
 invocation. Original failed attempts remain failed. The original APK and all

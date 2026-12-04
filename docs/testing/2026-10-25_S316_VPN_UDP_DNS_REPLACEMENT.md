@@ -8,7 +8,7 @@ bounded I/O and the existing TUN return/completion path. Native buffer release
 precedes the original owner's observation export. No additional runtime,
 packet thread, C++ fallback or UID-resolver redesign is introduced.
 
-Authority: [application DNS specification](../product/APPLICATION_DNS_SPEC.md)
+Authority: [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md)
 and [SAKAMOTO-316](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/a9689ce5-35c7-4b61-9431-8b78516e545b).
 This record qualifies **52 composed VPN groups**, plus a current Root idle
 health check. It is not one successful full invocation. Original failed runs

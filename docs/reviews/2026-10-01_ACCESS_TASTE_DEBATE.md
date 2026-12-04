@@ -68,7 +68,7 @@ metrics.example.net        查询已拦3次 · 连接结果未取得
 
 ## 来源与事实边界
 
-[愿景](../product/NETWORK_CONTROL_PRODUCT_VISION.md)、[方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)、[体验裁决](2026-10-01_EXPERIENCE_DESIGN_VERDICT.md)、[临时稿顶部新方向](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)为已读本地材料；统一语义与保存/使用边界不因UI推演改写。
+[愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)、[体验裁决](2026-10-01_EXPERIENCE_DESIGN_VERDICT.md)、[临时稿顶部新方向](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)为已读本地材料；统一语义与保存/使用边界不因UI推演改写。
 platform研究席提供一手事实校准：VPN的TCP/UDP UID查询有适用条件且可能未知；IP不证明唯一域名。[Android API](https://developer.android.com/reference/android/net/ConnectivityManager#getConnectionOwnerUid(int,%20java.net.InetSocketAddress,%20java.net.InetSocketAddress))
 Private DNS与ECH是不同事实；ECH外层名称不能冒充真实内层目标，HTTP/2连接可能复用于其他authority。[RFC9849 §6.1](https://www.rfc-editor.org/rfc/rfc9849#section-6.1)、[RFC9113 §9.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-9.1.1)
 KernelSU模块文档定义基座/模块机制，不能证明未指定模块提供名称能力、UID归属或能耗改善。[KernelSU模块指南](https://kernelsu.org/guide/module.html)

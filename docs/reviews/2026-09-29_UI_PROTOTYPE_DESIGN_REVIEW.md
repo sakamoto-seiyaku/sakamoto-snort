@@ -32,7 +32,7 @@
 
 本次以 430 × 1000 浏览器视口重新渲染了总览、Control、Activity 和 Sentence Builder，并查看结果。截图反映该原型在此视口下的表现；这不是完整的响应式、字体缩放、无障碍或可用性测试。原型未被修改。
 
-上述跨仓库链接依赖本地相邻 checkout。原型和旧讨论不能覆盖本仓库的 [当前产品定义](../product/README.md)、[ADR-0009](../adr/0009-unified-rules-and-vpp-owned-configuration.md)及当前接口与验收证据。
+上述跨仓库链接依赖本地相邻 checkout。原型和旧讨论不能覆盖本仓库的 [当前产品定义](../product/README.md)、[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)及当前接口与验收证据。
 
 ## 3. 按优先级排列的问题
 
@@ -66,7 +66,7 @@
 | 应用快捷联网控制 | Wi-Fi / Mobile / VPN 三列 Allow 按钮及 Quick policies | [T05](../interfaces/T05_NETWORK_DISABLE.md) 使用普通 DROP 表达禁用；解除禁用移除对应项，其他规则继续适用 | 快捷配置状态与实际访问结果分别表达；不能由解除禁用推出保证放行 |
 | 规则条件 | 以 specific block 为主，CIDR 等在探索稿中标为 later | 当前已有静态组合、CT、协议事实和域名列表等条件，见 [T06](../interfaces/T06_STATIC_EXPRESSIONS.md)、[T07](../interfaces/T07_CT_EXPRESSIONS.md)、[T12](../interfaces/T12_PUBLISHED_PROTOCOL_FACTS.md)、[T18](../interfaces/T18_DOMAIN_LISTS.md) | 编辑器必须容纳当前表达能力；逐步展开复杂条件，保持组合与优先级含义 |
 | 规则复用与作用范围 | 应用自有控制、未来控制资产与规则库探索 | [T04](../interfaces/T04_RULE_GROUPS.md) 已有规则组、应用绑定及 enforce/observe 模式 | 应用详情与共享规则维护应能相互定位；observe 命中不能显示为实际阻止 |
-| 保存、生效与启动修复 | Direct apply、Review、checkpoint 等多种交互概念 | [当前规则规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)和 [T03](../interfaces/T03_STARTUP_REPAIR.md) 区分保存失败、保存但未生效、旧快照继续运行及启动时无可用快照 | 页面必须清楚反馈实际结果；修正规则与重新启动各自的动作需要明确 |
+| 保存、生效与启动修复 | Direct apply、Review、checkpoint 等多种交互概念 | [当前规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)和 [T03](../interfaces/T03_STARTUP_REPAIR.md) 区分保存失败、保存但未生效、旧快照继续运行及启动时无可用快照 | 页面必须清楚反馈实际结果；修正规则与重新启动各自的动作需要明确 |
 | 规则列表与命中结果 | Rules 页以 Default access、命中数等只读结果为主 | 当前保存配置与 [T26 历史归属](../interfaces/T26_RECENT_RULE_HISTORY.md) 是不同信息；未命中时的默认结果不等于一条用户创建的规则 | 配置列表展示可维护资产；命中历史附着在相关详情；不伪造默认规则对象 |
 | 活动与历史 | Live、Traffic、Execution 多入口及旧时间范围控件 | [T28](../interfaces/T28_DASHBOARD_QUERY.md) 提供当前 Flow 查询；[T26](../interfaces/T26_RECENT_RULE_HISTORY.md)、[T27](../interfaces/T27_OBSERVATION_RETENTION.md) 定义近期归属、分层历史与覆盖边界 | 区分当前连接和历史统计；不承诺逐包完整时间线，不用当前规则内容冒充旧条件 |
 | 协议、域名与未知信息 | 端口提示、Unknown traffic、目的地址标签 | 已有协议与 SNI 事实；[T13](../interfaces/T13_TLS_SNI_FACTS.md) 提供独立的有身份校验的 SNI 查询 | 已识别、未知、不可用应准确呈现；域名显示需对应实际数据路径，不能从域名匹配能力推导完整历史域名记录 |

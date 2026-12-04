@@ -6,7 +6,7 @@
 
 ## 阅读、盘点与效力
 
-先核对 [app-first README](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/README.md)、`pages.json`、`js/pages.js` 的实际分派及 `experience/apps/rules/domains/manage/explore/activity/model` 源码，再读 [TMP](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)、[统一规格](../product/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)。只取当前有效产品语义，不恢复退休 C++ 或 checkpoint。
+先核对 [app-first README](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/README.md)、`pages.json`、`js/pages.js` 的实际分派及 `experience/apps/rules/domains/manage/explore/activity/model` 源码，再读 [TMP](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)、[统一规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)。只取当前有效产品语义，不恢复退休 C++ 或 checkpoint。
 按用户前提，设计不因接口未接而删能力。下面 C＝现行合同可以表示的语义，P＝当前前端样例路径，T＝已授权目标但当前合同资料不能证明已承接；三者都不等于真实实现验收。特别是 T18/T19 正向名单与 V2 本地排除、订阅维护不是同一份已完成契约；DNS 目标照常设计，不用历史范围否定后续授权。
 “认识／改变／核对／维护”也是用途检验，不是四个后台模块或四个必建页面。[Jobs 1997](https://book.stevejobsarchive.com/#speech-apple-1997)启发组合可解释性，[2007](https://book.stevejobsarchive.com/#speech-apple-2007)启发复杂能力须可发现；页数、能力数量与席位头衔不替产品取舍。
 

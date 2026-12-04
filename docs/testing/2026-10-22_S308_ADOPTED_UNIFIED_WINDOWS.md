@@ -1,7 +1,7 @@
 # S308 adopted packet path and unified windows
 
 2026-10-22. Implementation of the user's accepted
-[ADR-0012 packet-path and window decisions](../adr/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md).
+[ADR-0012 packet-path and window decisions](../archived/adr-legacy/adr-v1/0012-configurable-flow-owners-and-dedicated-vpn-tun-io.md).
 This qualification is separate from the earlier
 [S308 CPU attribution](2026-10-22_S308_VPN_IO_CPU_ATTRIBUTION.md).
 Those historical controls, measurements and artifact identities retain their

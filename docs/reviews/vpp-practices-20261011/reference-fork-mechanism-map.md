@@ -4,7 +4,7 @@
 
 本轮重新读实际源码，不以旧调查代替核对。fork `/home/js/backup/backup/Git/vpp` 的 HEAD 仍为 `837432be3b6cf496755cfa27b7cca439734eb726`，提交时间 `2026-04-07T15:49:22+08:00`；`git diff --name-only -- src` 为空，下面审查的 37 个源码、构建和配置文件逐字节等于该 HEAD 的 Git blob。另有 `build/external` 删除、`test` 修改及未跟踪内容，不参与结论。产品 HEAD 为 `54f2566f26cbbd2ae2cdfd3a1796e4e0f19041e6`，本轮引用的 9 个产品 C/patch 文件也逐字节等于 HEAD。官方对照来自 `build-output/pinned-vpp-clean` 的 `9258530f3804a152578ce11cc7c8a1e9eab88ed0`；其 `buffer_funcs.c` 已逐字节核对，blob 为 `ce09a51c600b30e3251bb2c657d67f636a21d58c`。
 
-这里的“实际 caller”指已注册 node 中存在直接调用，并继续核对 feature 启用路径及 CMake 声明；它不能证明某部署 artifact 已编入、加载或启用。未运行 fork、未检查其部署 ELF/ISA、未测吞吐。产品边界仍是 [ADR-0006](../../adr/0006-vpp-native-packet-io-adapters.md)、[0007](../../adr/0007-owner-local-lwip-direct-egress.md)、[0008](../../adr/0008-remove-snort-cpp-mainline.md)：只讨论 C/VPP 执行组织，不导入 fork 实现或已删除 C++/POC 源码。
+这里的“实际 caller”指已注册 node 中存在直接调用，并继续核对 feature 启用路径及 CMake 声明；它不能证明某部署 artifact 已编入、加载或启用。未运行 fork、未检查其部署 ELF/ISA、未测吞吐。产品边界仍是 [ADR-0006](../../archived/adr-legacy/adr-v1/0006-vpp-native-packet-io-adapters.md)、[0007](../../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md)、[0008](../../archived/adr-legacy/adr-v1/0008-remove-snort-cpp-mainline.md)：只讨论 C/VPP 执行组织，不导入 fork 实现或已删除 C++/POC 源码。
 
 ## 机制、调用和产品对照
 
