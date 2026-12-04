@@ -71,7 +71,7 @@ TUN包改写后再投递kernel listener是另一个候选，涉及来源准入�
 Root已有NFQUEUE捕获和verdict；DNS mark／重定向、上下文关联及kernel listener仍待增加。
 VPN已有HEV/lwIP TCP/UDP、原应用事实、owner、停止及正常VPP返回图；现有任务连接原目的地，没有现成local DNS会话。
 根代理核对[UDP Direct实现](../../third_party/hev/patches/0004-direct-udp-session.patch)：fd的sendmsg／recvmsg不携带sockaddr；A2可作为私有运输候选，但owner的连接、授权与两端关闭分支仍需扩展。
-当前[VPP文件接口](../../build-output/pinned-vpp-clean/src/vppinfra/file.h)具有worker定位及读／写／错误回调，[既有驱动](../../src/product/vpp/product_vpn_flow_stack.c)具有timerfd和有界推进；普通DNS上游可以沿用此模式。
+当前VPP文件接口 (`build-output/pinned-vpp-clean/src/vppinfra/file.h`)具有worker定位及读／写／错误回调，[既有驱动](../../src/product/vpp/product_vpn_flow_stack.c)具有timerfd和有界推进；普通DNS上游可以沿用此模式。
 这不要求Root初始化／驱动整个HEV owner或lwIP；HEV scheduler是否带来净简化应由具体库接入证明，不能为复用比例先引入。
 
 域名匹配、VPP配置编译、Flow判断和Rust／SQLite观察基础可以复用；DNS阶段事实、关联消费及查询记录仍需新增。

@@ -45,7 +45,7 @@ and core patch closure `ebeb71ace719113198d100ae262ac87a8c8380b2d22a043e2a00bc1c
 The [raw verifier](../../tests/benchmark/s307_summary.py) recomputes delivery,
 loss, per-thread CPU, RSS, counter deltas, installed APK/native identities,
 affinity, generation, stop debt and UDP probe denominators. Its machine output
-is [summary.json](../../build-output/s307-summary-20261022/summary.json).
+is `build-output/s307-summary-20261022/summary.json`.
 The [campaign runner](../../tests/benchmark/s307_vpn_tuning.py) explicitly sets
 each credit/capture arm, retains failed attempts, stops the runtime before
 restoring the original APK and records each manifest/tool identity.
@@ -83,11 +83,11 @@ Uninstrumented, same original control APK, order32/48/48/32:
 |48 second|6|146.13|65.4|829;1|
 |32 last|44|147.88|68.0|899;0|
 
-Raw: [first credit ABBA](../../build-output/s307-credit-abba-20261022/campaign.json).
+Raw: first credit ABBA (`build-output/s307-credit-abba-20261022/campaign.json`).
 The variation within32 is material. These rows suggest headroom and do not
 establish a stable CPU/latency improvement.
 
-A separate [timing ABBA](../../build-output/s307-timing-abba-20261022/campaign.json)
+A separate timing ABBA (`build-output/s307-timing-abba-20261022/campaign.json`)
 reused the exact frozen S306 probe-v2 artifact and source patch. Instrumented
 CPU is excluded from cost comparisons. Payload loss was113/0/0/136;
 all publication/dequeue stamps matched. Heavy-owner lifetime peak credits
@@ -120,9 +120,9 @@ were fixed.
 | Normal completion publication16→32 |155/308|254/128|144.42/139.27|138.40/146.65|
 | Primary publication16→32 |121/66|61/114|149.13/150.11|149.91/151.11|
 
-Raw campaigns: [capture32](../../build-output/s307-capture32-abba-20261022/campaign.json),
-[completion32](../../build-output/s307-completion32-abba-20261022/campaign.json),
-[primary32](../../build-output/s307-primary32-abba-20261022/campaign.json).
+Raw campaigns: capture32 (`build-output/s307-capture32-abba-20261022/campaign.json`),
+completion32 (`build-output/s307-completion32-abba-20261022/campaign.json`),
+primary32 (`build-output/s307-primary32-abba-20261022/campaign.json`).
 Primary32 enlarged both metadata and failure arrays to32 while preserving the
 64-index/target bounds; policy16, preparation4, completion16 and origin16 were
 unchanged. Its actual helper seam passed retained rejection/credit/settlement
@@ -153,8 +153,8 @@ retains its prior64 default. No TCP or return-output experiment was enabled here
 |TCP CPU s/GiB|32.73/33.41|34.68/33.93|
 |TCP successful probes; timeouts|907;0 /1031;0|1032;0 /856;2|
 
-Raw [capture UDP](../../build-output/s307-capture-batch-abba-20261022/campaign.json)
-and [capture TCP](../../build-output/s307-capture-batch-tcp-abba-20261022/campaign.json).
+Raw capture UDP (`build-output/s307-capture-batch-abba-20261022/campaign.json`)
+and capture TCP (`build-output/s307-capture-batch-tcp-abba-20261022/campaign.json`).
 At8kpps, mean ready batch was only about1.08: I/O publications fell roughly7%
 without a CPU/GiB improvement. TCP mean ready batch was about5, cutting I/O
 admit frames from182–184k to33–35k. I/O sampled CPU fell from10.95/10.67s to
@@ -174,13 +174,13 @@ capacities stayed fixed.
 |12|456/150|130/62|113.36/113.98|113.57/113.42|
 |16|611/1109|616/444|91.10/89.14|90.14/88.96|
 
-[Raw ladder](../../build-output/s307-credit-ladder-20261022/campaign.json)
+Raw ladder (`build-output/s307-credit-ladder-20261022/campaign.json`)
 contains offered/sent/received, pacing misses, throughput, probe counts/timeouts,
 per-thread CPU and RSS for all16 windows. Enqueue failures remained zero. Credits48
 mitigated loss in these8/12kpps pairs and did not remove loss at16kpps. CPU/GiB
 ranges overlap; this is headroom evidence, not CPU-cost closure.
 
-Final [TCP and N1/N3 regressions](../../build-output/s307-credit-qualification-20261022/campaign.json)
+Final TCP and N1/N3 regressions (`build-output/s307-credit-qualification-20261022/campaign.json`)
 retain N2 TCP32/48/48/32 plus N1/N3 UDP/TCP at48 credits, capture1. N1 uses
 owner CPU1; N3 uses1/2/1; both keep I/O CPU3 and client CPU4.
 
@@ -197,21 +197,21 @@ timeouts; its p99 is not latency evidence. All rows remain in the raw report.
 These topology regressions demonstrate scoped delivery and settled stops, not
 loss-free or latency-qualified operation for every topology.
 
-The [counterbalanced TCP48/32/32/48](../../build-output/s307-tcp-counterbalance-restored-rules-20261022/campaign.json)
+The counterbalanced TCP48/32/32/48 (`build-output/s307-tcp-counterbalance-restored-rules-20261022/campaign.json`)
 delivered449.43/448.97/432.20/446.82Mbps, with CPU/GiB33.09/32.62/34.22/33.66.
 Successful latency samples were293/289/1011/1024 with aggregate client
 timeouts3/4/0/0. Credit rejects were4/168/102/0 and enqueue failures zero.
 Its overlapping cost ranges do not establish a CPU win. Together with the
 earlier ABBA, this retains both orders and their conditional latency limits.
 
-The [first counterbalance attempt](../../build-output/s307-tcp-counterbalance-20261022/campaign.json)
+The first counterbalance attempt (`build-output/s307-tcp-counterbalance-20261022/campaign.json`)
 was rejected before load: Root functional UI operations had changed the saved
 rule source to`7523de7fabf9cc9e4a824e886d7283af173434b5184e05ac555a549d8fd57914`.
 No measurement row is accepted from it. The recorded pre-Root revision1132 and
 rule version allowed exact reconstruction of the prior source, removing the two
 new test identity entries; its full SHA-256 matched original
 `2b24ea2630d231e9f52f014aa8a64ae1ba593d1f1371389f05c92b97517a450f`.
-The [retained before/after bytes and reconstruction](../../build-output/s307-summary-20261022/rule-restoration/reconstruction.json)
+The retained before/after bytes and reconstruction (`build-output/s307-summary-20261022/rule-restoration/reconstruction.json`)
 bind this restoration. The successful retry therefore uses the exact original
 policy source, not a newly declared equivalent policy.
 
@@ -234,7 +234,7 @@ parameter search or a proof that handoff CPU cost is unavoidable.
 | Native pool |2048 buffers,10240 data bytes, unchanged. No buffer allocation failure in performance windows; increasing it would not directly resolve primary credit rejection. |
 
 Android type sizes were read from matching unstripped candidate symbols;
-[type-sizes.json](../../build-output/s307-summary-20261022/type-sizes.json)
+`build-output/s307-summary-20261022/type-sizes.json`
 binds the input. Queue elements are2176 bytes, queue headers384, VPP buffer
 headers256, capture obligations16 and external submission items48. For N2:
 
@@ -258,12 +258,12 @@ Memory limits are reported separately from credit-held allowance and delivery.
 
 ## Functional faults, verification and retained limits
 
-The [first functional campaign](../../build-output/s307-functional-20261022/campaign.json)
+The first functional campaign (`build-output/s307-functional-20261022/campaign.json`)
 passed independent N1/N3 real UDP return/stress checks with capture64, including
 short-write/EAGAIN result injection, FlowEnd close/expiry, original buffer/index,
 one completion/write/free and clean stop. Its following N1 physical completion
 pressure attempt did **not** trigger deferral after six64-packet bursts and isHOLD.
-The [48-credit discriminator](../../build-output/s307-functional-credit48-20261022/campaign.json)
+The 48-credit discriminator (`build-output/s307-functional-credit48-20261022/campaign.json`)
 likewise did not trigger deferral. In the first failure, all392 captures completed
 with zero debt; native completion slots2 were active and primary rejects were101.
 These are retained unexercised fault attempts, not Product settlement failures
@@ -277,7 +277,7 @@ the native ring physically filled. The Host actual production completion seam
 independently forces native enqueue failure masks, retry wrap and exactly-once
 release. No physical pressure gate was weakened into a pass.
 
-The [split qualification](../../build-output/s307-functional-split-20261022/campaign.json)
+The split qualification (`build-output/s307-functional-split-20261022/campaign.json`)
 passed all seven rows: trace-enabled N1/N3 capture64 held-completion faults,
 ordinary Product N1/N3 scalar capture1 physical ring pressure, capture64 stop
 with retained originals and pre-staged draining, and Root N1/N3 real NFQUEUE
@@ -306,7 +306,7 @@ Host artifact and targeted-gate results are recorded separately from that full
 suite count.
 
 The current Host artifact warm proof is
-[s307-host-cache-fixed](../../build-output/s307-host-cache-fixed-20261022/result.json):
+s307-host-cache-fixed (`build-output/s307-host-cache-fixed-20261022/result.json`):
 first0 Rust/6 Ninja actions, unchanged repeat0/0 with identical payloads and
 compiled timestamps. The targeted unified-rule runtime test then passed1/1 with
 that exact artifact and local socket access; its transcript is
@@ -326,7 +326,7 @@ The same explicit GPT-6.1 Spec reviewer subsequently independently checked the
 four counterbalanced rows, hold table, Host gate, matching symbols and final
 restoration, with no findings. The final summary contains56 verified windows.
 
-The final [Pixel restoration audit](../../build-output/s307-device-restoration-20261022/result.json)
+The final Pixel restoration audit (`build-output/s307-device-restoration-20261022/result.json`)
 verifies original APK`cc329acc…9a1110`, exact original rule source`2b24ea…a450f`,
 saved Wi-Fi`CU_7WFb_5G` at192.168.1.104, stopped runtime and no VPP PID,
 NFQUEUE queue or hook. Each campaign restored the original APK; the final Wi-Fi

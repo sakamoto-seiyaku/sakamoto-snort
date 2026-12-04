@@ -45,7 +45,7 @@ Query button displayed those old names and unavailable condition state in
 UIAutomator XML and a screenshot; the UI-owned temporary response file was
 removed after reading. A separate raw Query readback corroborated the UI text.
 
-The stopped-device [readback](../../build-output/t26-20260927/device-final-b/summary.json)
+The stopped-device readback (`build-output/t26-20260927/device-final-b/summary.json`)
 is PASS at generation 1665. It found SQLite integrity `ok`, all 1,422 T25
 nonmetadata rows byte-for-byte intact and 1,575 current nonmetadata rows.
 The original JSON SHA-256 remained unchanged. The installed APK hash and

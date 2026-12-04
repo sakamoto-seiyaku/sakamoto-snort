@@ -10,26 +10,26 @@ The Android debug APK SHA-256 is
 `0089c577210de403bd5f8dc7dfcb99622c2ec06101a7e354145783a2485a3646`.
 Linux and Android use generated API identity
 `product_core.api/1.0.0@22e2ac3d`. The final Linux build witness is
-[`build-output/t18-sol-fresh/linux-build-final/build.json`](../../build-output/t18-sol-fresh/linux-build-final/build.json);
+`build-output/t18-sol-fresh/linux-build-final/build.json`;
 the Pixel build witness is
-[`build-output/t18-sol-fresh/pixel-build/build.json`](../../build-output/t18-sol-fresh/pixel-build/build.json).
+`build-output/t18-sol-fresh/pixel-build/build.json`.
 Both witnesses retain source snapshots and installed artifact hashes.
 
 | Boundary | Independent result | Representative checks |
 | --- | --- | --- |
 | Host CTest | 50/50 PASS | Domain normalization/membership, expression and complete-winner/cache comparisons, saved/active failure handling, Rust/Java/C API contracts. A later targeted Host regression confirms FTPS, STUN and DTLS labels alone cannot satisfy the whole-rule TLS/QUIC prerequisite. |
-| Linux Root TLS | [PASS](../../build-output/t18-sol-fresh/linux-tls-verification-final.json), 67 packets, 8 drops | Real ClientHello, no-SNI/error availability, list-only winner change, API/source/endpoint joins. |
-| Linux Root reordered TCP | [PASS](../../build-output/t18-sol-fresh/linux-tcp-verification-final.json), 137 packets | Gaps and duplicates through bounded TCP reconstruction and domain-policy compilation. |
-| Linux Root QUIC | [PASS](../../build-output/t18-sol-fresh/linux-quic-runner-regression-verification.json), 781 packets, 7 drops | v1 multi-Initial assembly, exact/descendant/label-boundary names, overlapping lists, STUN coexistence, 16 publications and two list-only winner changes. |
-| Linux protected snapshot | [PASS](../../build-output/t18-sol-fresh/linux-overlap-verification-final-verified.json), 500 ms held reader | A preconnected Product VAPI client published the changed list while a named QUIC packet read the old bank; the packet kept its old winner and a second publication waited until release before reusing that bank. |
-| Pixel TLS Root / controlled VPN | [PASS](../../build-output/t18-sol-fresh/pixel-tls-verification-a.json), 168 / 173 packets, 14 / 12 drops | Real app TLS, names/absence, malformed/truncated unavailability, cache/query/endpoint joins and list-only winner change in each profile. |
-| Pixel QUIC Root / controlled VPN | [PASS](../../build-output/t18-sol-fresh/pixel-quic-verification-a.json), 492 / 493 packets, 7 drops each | Real app QUIC v1 multi-Initial, exact/child/lookalike/A-label names, 16 publications and two list-only winner changes in each profile. |
+| Linux Root TLS | PASS (`build-output/t18-sol-fresh/linux-tls-verification-final.json`), 67 packets, 8 drops | Real ClientHello, no-SNI/error availability, list-only winner change, API/source/endpoint joins. |
+| Linux Root reordered TCP | PASS (`build-output/t18-sol-fresh/linux-tcp-verification-final.json`), 137 packets | Gaps and duplicates through bounded TCP reconstruction and domain-policy compilation. |
+| Linux Root QUIC | PASS (`build-output/t18-sol-fresh/linux-quic-runner-regression-verification.json`), 781 packets, 7 drops | v1 multi-Initial assembly, exact/descendant/label-boundary names, overlapping lists, STUN coexistence, 16 publications and two list-only winner changes. |
+| Linux protected snapshot | PASS (`build-output/t18-sol-fresh/linux-overlap-verification-final-verified.json`), 500 ms held reader | A preconnected Product VAPI client published the changed list while a named QUIC packet read the old bank; the packet kept its old winner and a second publication waited until release before reusing that bank. |
+| Pixel TLS Root / controlled VPN | PASS (`build-output/t18-sol-fresh/pixel-tls-verification-a.json`), 168 / 173 packets, 14 / 12 drops | Real app TLS, names/absence, malformed/truncated unavailability, cache/query/endpoint joins and list-only winner change in each profile. |
+| Pixel QUIC Root / controlled VPN | PASS (`build-output/t18-sol-fresh/pixel-quic-verification-a.json`), 492 / 493 packets, 7 drops each | Real app QUIC v1 multi-Initial, exact/child/lookalike/A-label names, 16 publications and two list-only winner changes in each profile. |
 | VPP heap Host / Pixel ARM64 | PASS | Full 256-entry domain binding, 100 build/destroy rounds, 200,000 queries, allocation failure/retry, old result and cross-heap free. Pixel test binary and library SHA-256 matched the build witness. |
 
 The ARM64 component run is preserved in
-[`run.txt`](../../build-output/t18-sol-fresh/domains-vpp-android-b/run.txt), with
-[`device-hashes.txt`](../../build-output/t18-sol-fresh/domains-vpp-android-b/device-hashes.txt)
-and its [build witness](../../build-output/t18-sol-fresh/domains-vpp-android-b/build.json).
+`build-output/t18-sol-fresh/domains-vpp-android-b/run.txt`, with
+`build-output/t18-sol-fresh/domains-vpp-android-b/device-hashes.txt`
+and its build witness (`build-output/t18-sol-fresh/domains-vpp-android-b/build.json`).
 It reported a 39,088-byte allocator peak for the exercised 256-entry build;
 this is a component peak, not the complete VPP process peak. The Host binding
 run reported the same peak. Temporary ARM64 test files were removed from the
@@ -60,5 +60,5 @@ connection for the changed-list request and the publication arrived after the
 500 ms hold. That timing did not test concurrent publication and does not imply
 a worker barrier on the rule-config handler, which is marked safe without one.
 The final test preconnected the same Product transport before arming the hold;
-its helper [build witness](../../build-output/t18-sol-fresh/persistent-control-build-b/build.json)
+its helper build witness (`build-output/t18-sol-fresh/persistent-control-build-b/build.json`)
 retains the helper source, native VAPI archive and exact executable hashes.

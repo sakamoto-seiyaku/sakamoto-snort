@@ -6,6 +6,8 @@ The production store/rules are restored byte for byte. Host packet capture is
 not claimed: the supplied Host artifact only reopens the same committed store.
 """
 import argparse
+from contextlib import contextmanager
+import fcntl
 import importlib.util
 import json
 import os
@@ -22,6 +24,27 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = "com.sakamoto.snort.androidruntime"
+
+
+@contextmanager
+def device_lock(serial):
+    if not serial or "/" in serial:
+        raise SystemExit(f"S332: invalid device serial: {serial}")
+    path = ROOT / "build-output" / f".core-regression-device-{serial}.lock"
+    inherited_fd = os.environ.get("SAKAMOTO_CORE_DEVICE_LOCK_FD")
+    if inherited_fd is None:
+        path.parent.mkdir(exist_ok=True)
+        lock = path.open("a")
+    else:
+        lock = os.fdopen(int(inherited_fd), "a")
+    with lock:
+        if not os.path.samestat(os.fstat(lock.fileno()), path.stat()):
+            raise SystemExit(f"S332: incorrect lock descriptor for device {serial}")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"S332: device {serial} is locked by another regression") from None
+        yield
 
 
 def load(name, relative):
@@ -309,7 +332,8 @@ class Acceptance:
             self.original = {path: self.app(path, binary=True) for path in
                              ["files/observation/overall.json", "files/observation/overall.sqlite3",
                               "files/rule-configuration/rules.conf"]}
-            self.save("install.txt", self.adb("install", "-r", self.args.apk))
+            if self.args.apk:
+                self.save("install.txt", self.adb("install", "-r", self.args.apk))
             self.adb("shell", "input", "keyevent", "224")
             self.adb("shell", "wm", "dismiss-keyguard")
             assert "uid=0" in self.shell("su", "-c", "id"), "KernelSU grant required"
@@ -486,21 +510,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--apk", type=Path)
+    parser.add_argument("--apk", type=Path, help="update an installed test app; default: reuse it")
     parser.add_argument("--host-artifact", type=Path)
     parser.add_argument("--endpoint")
     parser.add_argument("--ui-only", action="store_true", help="read stopped validation UI without modifying configuration")
     args = parser.parse_args()
-    test = Acceptance(args)
-    if args.ui_only:
-        assert test.state("stopped")["mayBeActive"] == "false"
-        test.ui_history("stopped")
-        print("Stopped shared-query validation UI: PASS")
-        return
-    if not args.apk or not args.host_artifact or not args.endpoint:
-        parser.error("full acceptance requires --apk, --host-artifact and --endpoint")
-    test.run()
+    if not args.ui_only and (not args.host_artifact or not args.endpoint):
+        parser.error("full acceptance requires --host-artifact and --endpoint")
+    with device_lock(args.serial):
+        test = Acceptance(args)
+        if args.ui_only:
+            assert test.state("stopped")["mayBeActive"] == "false"
+            test.ui_history("stopped")
+            print("Stopped shared-query validation UI: PASS")
+            return
+        test.run()
     print(json.dumps(test.result))
+    if test.result["status"] != "PASS":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

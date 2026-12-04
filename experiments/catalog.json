@@ -216,7 +216,7 @@
       "target_blob": "86218f58c053dc95446581c841b4bd69cc4e9bbb"
     },
     {
-      "consumer": "tests/device/s55-product-vpn-transport-matrix.sh",
+      "consumer": "tests/archive/activity-channel-20261102/device/s55-product-vpn-transport-matrix.sh",
       "target": "experiments/vpp-nfq-poc/scripts/android-build-socks5-smoke-server.sh",
       "kind": "historical_device_consumer",
       "reason": "Old S55 recipe names this helper; not a current Product acceptance collector.",
@@ -233,8 +233,7 @@
   "retired_entrypoints": [
     "tools/protocol_identification/stellar_lpi_wrapper_host_payload_probe.sh",
     "tools/protocol_identification/stellar_lpi_wrapper_host_pcap_probe.sh",
-    "tools/protocol_identification/run_s61_reference_probes.sh",
-    "tests/android/s61-vpp-reference-inventory-contract-test.sh"
+    "tools/protocol_identification/run_s61_reference_probes.sh"
   ],
   "local_ignored_material": {
     "action": "retain in place; no cache purge",

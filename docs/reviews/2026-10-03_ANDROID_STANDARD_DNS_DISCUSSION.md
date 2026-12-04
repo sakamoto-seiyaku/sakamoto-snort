@@ -22,9 +22,9 @@ KernelSU、Magisk等提供Root与模块装载条件；真正决定方案的是ho
 
 ## 早期Android模块实际找到了什么
 
-本机早期Sucré Android16工具链中，`framework.jar`和`services.jar`补丁将前台应用UID经Binder及LocalSocket发送为`TOPACTIVITY`。这份smali不能单独作为DNS请求hook的证明。[工具链架构](</home/js/Git/sucre/sucre-android16-toolkit/README.md:43>)、[对应smali](</home/js/Git/sucre/sucre-android16-toolkit/patches/ams_methods.smali:95>)
+本机早期Sucré Android16工具链中，`framework.jar`和`services.jar`补丁将前台应用UID经Binder及LocalSocket发送为`TOPACTIVITY`。这份smali不能单独作为DNS请求hook的证明。工具链架构 (`/home/js/Git/sucre/sucre-android16-toolkit/README.md:43`)、对应smali (`/home/js/Git/sucre/sucre-android16-toolkit/patches/ams_methods.smali:95`)
 
-DNS另有`overlay.d/sbin/libnetd_resolv.so`：部署脚本生成开机脚本，将改造库绑定到`/apex/com.android.resolv*/lib64/libnetd_resolv.so`。这证明早期模块包含resolver库覆盖路径，不证明当前设备已加载、完整协议覆盖或资源排名。[部署脚本](</home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:239>)、[模块材料记录](</home/js/Git/sucre/KSU/sucre-module/SUPPLEMENTAL_CHANGES.md:12>)
+DNS另有`overlay.d/sbin/libnetd_resolv.so`：部署脚本生成开机脚本，将改造库绑定到`/apex/com.android.resolv*/lib64/libnetd_resolv.so`。这证明早期模块包含resolver库覆盖路径，不证明当前设备已加载、完整协议覆盖或资源排名。部署脚本 (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:239`)、模块材料记录 (`/home/js/Git/sucre/KSU/sucre-module/SUPPLEMENTAL_CHANGES.md:12`)
 
 Android官方说明DNS Resolver作为`com.android.resolv` APEX提供，承担系统解析与缓存；其版本和厂商改动不能只按framework版本猜测。因而系统hook路线应以实际解析模块和功能探测为边界。早期工具链的设备／版本说明仅是历史材料，本轮没有运行其部署、反编译或测试脚本，也没有读取或使用旧Snort C++ daemon作为实现参考。[AOSP DNS Resolver](https://source.android.com/docs/core/ota/modular-system/dns-resolver)
 

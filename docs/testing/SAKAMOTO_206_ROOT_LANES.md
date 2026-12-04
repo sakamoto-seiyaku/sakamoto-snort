@@ -1,5 +1,7 @@
 # SAKAMOTO-206 — dual-stack Root Q2/W2
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **functional PASS**, 2026-09-08, Pixel 6a `28201JEGR0XPAJ`,
 generations **661–664**. Scope is ordinary IPv4/IPv6 UDP: app-UID OUTPUT and
 UDP INPUT share each family's queue range. TCP, VPN, pressure, latency and power

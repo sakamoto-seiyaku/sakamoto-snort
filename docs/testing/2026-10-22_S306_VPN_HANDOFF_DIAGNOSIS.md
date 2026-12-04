@@ -22,7 +22,7 @@ The original base25000 tuple workload is retained unchanged.
 | new B2 | 39954 | 39763 | 192 | 0 |
 | old A2 | 40000 | 40000 | 0 | 0 |
 
-[Raw reproduction](../../build-output/s306-repro-paced-20261022/campaign.json)
+Raw reproduction (`build-output/s306-repro-paced-20261022/campaign.json`)
 retains manifests, installed/native hashes, actual affinity, before/after CLI,
 client and peer results, CPU samples and native stop logs. Old/new APKs are
 `b92e51202821d64e2a5571dea02998fcee19eaceaa1370e9348e407964a94a78` and
@@ -33,12 +33,12 @@ its layout validation differs from frozen S304. The helper bytes are unchanged.
 Reject counters include ordinary background/probe packets; payload loss need
 not equal the aggregate reject counter.
 
-An [independent raw-counter audit](../../build-output/s306-model61-evidence-audit-20261022.json)
+An independent raw-counter audit (`build-output/s306-model61-evidence-audit-20261022.json`)
 recomputed the reported rows. Reapplying probe-v2’s retained `source.patch`
 reconstructed all three recorded Product source hashes exactly. The restored
 plugin hash is `a6634cd5c18a6278026604aa40cf81fecfb409cb4f19c49f56435ba47d6b7635`,
-matching S304’s new installed payload. [Initial restored cache proof](../../build-output/s306-model61-restored-cache-20261022/result.json)
-and [final restored cache proof](../../build-output/s306-model61-final-restored-cache-20261022/result.json)
+matching S304’s new installed payload. Initial restored cache proof (`build-output/s306-model61-restored-cache-20261022/result.json`)
+and final restored cache proof (`build-output/s306-model61-final-restored-cache-20261022/result.json`)
 show unchanged repeat builds with zero Rust compilations, zero Ninja actions,
 unchanged compiled timestamps and identical native payloads. Persistent Product
 cache `728fd88e…cb53b6` was reused throughout.
@@ -51,16 +51,16 @@ reduce rejection; (2) owner work delays service, so publication size alone will
 not remove gaps; (3) wake latency, so rejection should concentrate while the
 owner sleeps; (4) producer bursts, so rejection can occur shortly after a release.
 
-The original uninstrumented [32/48/48/32 credit perturbation](../../build-output/s306-credit-probe-20261022/campaign.json)
+The original uninstrumented 32/48/48/32 credit perturbation (`build-output/s306-credit-probe-20261022/campaign.json`)
 had payload losses159/52/31/233 and credit rejects160/52/31/236; enqueue rejects
 were zero. More credit mitigated loss without establishing a fix.
 
 Probe-v1 incorrectly stamped the scalar path while the workload used primary
 batch admission. Its hold timing is invalid and retained as a failed instrument
 attempt in `s306-probe-20261022` / `s306-timing-20261022`.
-The [corrected v2 source](../../build-output/s306-probe-v2-20261022/source.patch)
+The corrected v2 source (`build-output/s306-probe-v2-20261022/source.patch`)
 stamps immediately before publication and at owner policy receipt, using bounded
-arrays and zero per-packet log output. [All four v2 windows](../../build-output/s306-timing-v2-20261022/campaign.json)
+arrays and zero per-packet log output. All four v2 windows (`build-output/s306-timing-v2-20261022/campaign.json`)
 had zero stamp misses and enqueue rejects. The 32-credit losses were86/250;
 48-credit losses0/35. Owner0 publication-to-receipt mean was108–127µs, maximum
 4.68–15.13ms. This includes queue/wake/service delay, not just policy execution.
@@ -69,7 +69,7 @@ callback with at least8 captures within1ms. Some clusters followed6–14ms witho
 release; another 48-credit cluster rejected within0.19ms of a release. Bursts and
 active owner service can therefore coexist with capacity exhaustion.
 
-The separate [off-CPU overlap](../../build-output/s306-offcpu-20261022/reject-overlap.json)
+The separate off-CPU overlap (`build-output/s306-offcpu-20261022/reject-overlap.json`)
 contains59218 records with no reported kernel/userspace loss. Of73 owner0 rejects
 inside the exact load interval,13 overlap epoll sleep,3 preempted work,57 are
 on-CPU or unrecorded. Owner0 slept in epoll for~0.862s and had~0.090s preempted
@@ -81,22 +81,22 @@ A TUN callback budget64→16 candidate failed: losses70/319, rejects75/319,
 enqueue0; owner0 hold mean147–152µs, max20.1ms. It removed callbacks of32+
 captures but not the failure. The source was restored.
 
-The additional [primary publication threshold8 experiment](../../build-output/s306-publish8-paced-model61-20261022/campaign.json)
+The additional primary publication threshold8 experiment (`build-output/s306-publish8-paced-model61-20261022/campaign.json`)
 changes only the batch flush threshold from `min(16, credits)` to `min(8, credits)`
 on the exact v2 probe, retaining32 credits and TUN budget64. Losses191/132,
 credit rejects191/143, enqueue0, stamp misses0; owner0 hold means134/122µs,
 maxima6.61/11.19ms. This negative candidate does not establish a useful
-publication-only fix. Its [patch, source hashes and APK](../../build-output/s306-publish8-model61-20261022/)
-remain frozen; [warm cache proof](../../build-output/s306-publish8-model61-20261022/cache-proof/result.json)
+publication-only fix. Its patch, source hashes and APK (`build-output/s306-publish8-model61-20261022`)
+remain frozen; warm cache proof (`build-output/s306-publish8-model61-20261022/cache-proof/result.json`)
 passed. No probe or candidate remains in Product source.
 
 ## Canonical owner pressure discriminator
 
 The original64 payload tuples do not evenly use the two owners: **59/5 flows**.
 The actual Product `product_owner_assign` was compiled directly with a small
-retained [C harness](../../build-output/s306-owner-reconstruction-model61-20261022/owner_assignment.c),
+retained C harness (`build-output/s306-owner-reconstruction-model61-20261022/owner_assignment.c`),
 using the graph seed `0x6f776e65722d3137`, packet endpoints10.111.0.2 and
-192.168.4.5, source25000+i and destination41723+i. Its [source-bound result](../../build-output/s306-owner-reconstruction-model61-20261022/result.json)
+192.168.4.5, source25000+i and destination41723+i. Its source-bound result (`build-output/s306-owner-reconstruction-model61-20261022/result.json`)
 checks all64 complete canonical hashes and owners against raw `flow.entry`
 rows in both windows of each cohort. Every hash and owner matched.
 
@@ -108,7 +108,7 @@ reference workload.
 
 A new workload changes **only source-port base25000→25056**, on the exact
 unmodified v2 probe APK and32 credits. This changes the expected split to27/37.
-[Raw alternate campaign](../../build-output/s306-port25056-paced-model61-20261022/campaign.json):
+Raw alternate campaign (`build-output/s306-port25056-paced-model61-20261022/campaign.json`):
 
 | Cohort/window | Flow split owner0/1 | Actual original payload packets owner0/1 | Payload loss | Credit rejects |
 | --- | --- | --- | ---: | ---: |
@@ -179,7 +179,7 @@ actual worker count before extending supported configuration.
 ## Cleanup and verification
 
 Final Product source equals HEAD `e83b56b4b34c8d6af3f1a5ec69839f3fd4cc0bec`.
-The [restoration evidence](../../build-output/s306-device-restoration-model61-20261022/)
+The restoration evidence (`build-output/s306-device-restoration-model61-20261022`)
 verifies original APK `cc329acc…9a1110`, original saved Wi-Fi `CU_7WFb_5G`
 (address192.168.1.104), stopped runtime and no VPP PID. Earlier campaigns restored
 S300-A (`4db6…bc72`); the final restore explicitly corrected this to the original
@@ -191,13 +191,13 @@ investigation leaves Product unchanged and makes no new functional claim.
 Independent GPT-6.1 Standards/Spec review corrected the old measured APK identity,
 made every runner credit arm explicit despite inherited prepared settings, and
 added stopped-state recovery before restoration after collector failure. Historical
-runner bytes are retained in [source snapshots](../../build-output/s306-source-snapshots/);
+runner bytes are retained in source snapshots (`build-output/s306-source-snapshots`);
 measurement manifests retain their original hashes.
 
 Publication8 matching unstripped symbols were reconstructed from its frozen
 patch and verified against byte-identical staged plugin payload; see
-[symbol reconstruction](../../build-output/s306-publish8-model61-20261022/symbol-reconstruction.json).
-The [last restored cache proof](../../build-output/s306-model61-symbols-final-restored-cache-20261022/result.json)
+symbol reconstruction (`build-output/s306-publish8-model61-20261022/symbol-reconstruction.json`).
+The last restored cache proof (`build-output/s306-model61-symbols-final-restored-cache-20261022/result.json`)
 again verifies the baseline plugin and zero-build unchanged repeat. Python
 compilation, staged whitespace checks, and mocked full-runner tests for inherited
 credits and failed-collector restoration passed. Both review axes confirmed

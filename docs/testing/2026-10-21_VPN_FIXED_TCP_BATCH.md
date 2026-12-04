@@ -31,17 +31,17 @@ Android／Host builders均校验、传递并记录开关；APK assembly检查sta
 
 一个Host IPv4 owner传完同样73,728字节：scalar154个receive轮次／154次readv，其中135次暂不可读；batch48轮／48次readv，其中29次暂不可读，最大每轮8次提交。两个版本都逐字节验证全部数据并结清原生资源。机制计数没有代替真实流数据检查。
 
-[成对构建身份](../../build-output/vpn-tcp-batch-20261021/paired-build-identity.json) · [原始构建记录](../../build-output/vpn-tcp-batch-20261021/build.log) · [warm reuse](../../build-output/vpn-tcp-batch-20261021/scalar-warm.json) · [机制红灯](../../build-output/vpn-tcp-batch-20261021/host-red-network.log) · [batch12项](../../build-output/vpn-tcp-batch-20261021/host-batch-tests.log) · [scalar12项](../../build-output/vpn-tcp-batch-20261021/host-scalar-tests.log) · [native-stage contract](../../build-output/vpn-tcp-batch-20261021/native-stage-contract.log) · [负面stage检查](../../build-output/vpn-tcp-batch-20261021/negative-stage/result.json)
+成对构建身份 (`build-output/vpn-tcp-batch-20261021/paired-build-identity.json`) · 原始构建记录 (`build-output/vpn-tcp-batch-20261021/build.log`) · warm reuse (`build-output/vpn-tcp-batch-20261021/scalar-warm.json`) · 机制红灯 (`build-output/vpn-tcp-batch-20261021/host-red-network.log`) · batch12项 (`build-output/vpn-tcp-batch-20261021/host-batch-tests.log`) · scalar12项 (`build-output/vpn-tcp-batch-20261021/host-scalar-tests.log`) · native-stage contract (`build-output/vpn-tcp-batch-20261021/native-stage-contract.log`) · 负面stage检查 (`build-output/vpn-tcp-batch-20261021/negative-stage/result.json`)
 
 ## 两次测量前中止与传输修正
 
-第一次四窗计划在A1的Activity启动及后续state读取时ADB超时，未进入下载或profiling，generation没有推进；计划中止，原APK恢复。[第一次完整失败](../../build-output/vpn-tcp-batch-20261021/campaign-result.json)。
+第一次四窗计划在A1的Activity启动及后续state读取时ADB超时，未进入下载或profiling，generation没有推进；计划中止，原APK恢复。第一次完整失败 (`build-output/vpn-tcp-batch-20261021/campaign-result.json`)。
 
-第二次单独冻结15秒控制调用timeout，仍在A1进入测量之前遇到 `WSL UtilAcceptVsock: accept4 failed 110`；generation2083正常停止的可见状态已确认，但没有完整测量窗或本代native-zero资格，不能借用后续日志补齐。[第二次完整失败](../../build-output/vpn-tcp-batch-fixed-20261021/campaign-result.json)。两次都不混入后面的吞吐／CPU统计。
+第二次单独冻结15秒控制调用timeout，仍在A1进入测量之前遇到 `WSL UtilAcceptVsock: accept4 failed 110`；generation2083正常停止的可见状态已确认，但没有完整测量窗或本代native-zero资格，不能借用后续日志补齐。第二次完整失败 (`build-output/vpn-tcp-batch-fixed-20261021/campaign-result.json`)。两次都不混入后面的吞吐／CPU统计。
 
 只读检查确认现有本机ADB服务可通过TCP访问。后续仍全部经过仓库 `./dev/adb`，通过其既有 `SAKAMOTO_ADB`入口选择已有Linux客户端，连接原有本机ADB服务，避开Windows executable的WSL桥接。没有切Wi-Fi、修改ADB wrapper、重启手机或调整数据面。第三次独立冻结记录该传输、client hash和原失败链接；四个负载窗口无重试。不能将其表述为最初两次计划成功。
 
-[ADB服务检查](../../build-output/vpn-tcp-batch-20261021/start-diagnosis/adb-server.json) · [成功计划协议](../../build-output/vpn-tcp-batch-native-adb-20261021/protocol.json)
+ADB服务检查 (`build-output/vpn-tcp-batch-20261021/start-diagnosis/adb-server.json`) · 成功计划协议 (`build-output/vpn-tcp-batch-native-adb-20261021/protocol.json`)
 
 ## 固定下载 ABBA
 
@@ -72,7 +72,7 @@ OUTPUT_CAPACITY总数7,789→177，按端点GiB归一化下降97.58%；仍未区
 
 上述计数取自测量前后CLI快照，区间包含采样器启动及少量自然背景；TCP计数属于该generation的全部owner TCP工作，不是只按发生器tuple过滤。VPP CPU由实际监控覆盖外推到负载窗后除以端点GiB，既不是整机CPU，也不是电能。p99仅45／68／44／33个成功样本，对应3／1／3／4次timeout，不能据此建立匹配负载的延迟资格。两窗／版本的结果仅为描述性观察。
 
-[四窗原始结果](../../build-output/vpn-tcp-batch-native-adb-20261021/campaign-result.json) · [全部计数与重算脚本](../../build-output/vpn-tcp-batch-native-adb-20261021/summary.json) · [四窗与火焰图导航](../../build-output/vpn-tcp-batch-native-adb-20261021/index.html) · [采集器对照](../../build-output/vpn-tcp-batch-native-adb-20261021/comparison/index.html)
+四窗原始结果 (`build-output/vpn-tcp-batch-native-adb-20261021/campaign-result.json`) · 全部计数与重算脚本 (`build-output/vpn-tcp-batch-native-adb-20261021/summary.json`) · 四窗与火焰图导航 (`build-output/vpn-tcp-batch-native-adb-20261021/index.html`) · 采集器对照 (`build-output/vpn-tcp-batch-native-adb-20261021/comparison/index.html`)
 
 ## 为什么还没有增吞
 
@@ -95,4 +95,4 @@ batch两个worker平均约54%和31%单核，仍有明显未执行时间；这里
 
 候选默认OFF，未采用、未保留实验APK，未执行commit或push。此前UDP候选和全部原始证据保留，没有运行额外UDP／新建／Root性能验证。
 
-[最终只读审计](../../build-output/vpn-tcp-batch-native-adb-20261021/final-readonly/result.json) · [原APK恢复](../../build-output/vpn-tcp-batch-native-adb-20261021/install-restore-original/result.json) · [peer结清](../../build-output/vpn-tcp-batch-native-adb-20261021/peer-cleanup.json)
+最终只读审计 (`build-output/vpn-tcp-batch-native-adb-20261021/final-readonly/result.json`) · 原APK恢复 (`build-output/vpn-tcp-batch-native-adb-20261021/install-restore-original/result.json`) · peer结清 (`build-output/vpn-tcp-batch-native-adb-20261021/peer-cleanup.json`)

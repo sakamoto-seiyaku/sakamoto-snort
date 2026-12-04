@@ -24,13 +24,13 @@ Product源码闭包 `d223ea615269219020ac076cf96838403a5048e9dd983b76fda204f443a
 
 [`product_root_defaults_test.py`](../../tests/host/product_root_defaults_test.py)编译实际adapter及共享graph启动方法，覆盖默认启动、16-read callback、池守恒、重启清除诊断值、Root48／VPN32、socket限额返回和listener注册前失败。13项相关Host检查首轮11项通过，pending/capacity两项遇到ASan启动异常。独立空程序16次中PIE崩溃5次，no-PIE全部通过；这两项fixture改用no-PIE，保留ASan/UBSan，四项相关检查随后全部通过。首轮失败与空程序结果保留，不计为产品正确性通过。
 
-[构建与全部源码hash](../../build-output/root-composite-defaults-20261013/android-current/build.json) · [APK](../../build-output/root-composite-defaults-20261013/android-current/apk/sakamoto-runtime-debug.apk) · [默认启动Host检查](../../build-output/root-composite-defaults-20261013/defaults-test-final.log) · [初次Host结果](../../build-output/root-composite-defaults-20261013/host-tests.log) · [ASan运行器检查](../../build-output/root-composite-defaults-20261013/asan-empty-runtime-probe.json) · [修正后的四项检查](../../build-output/root-composite-defaults-20261013/host-tests-asan-corrected.log)
+构建与全部源码hash (`build-output/root-composite-defaults-20261013/android-current/build.json`) · APK (`build-output/root-composite-defaults-20261013/android-current/apk/sakamoto-runtime-debug.apk`) · 默认启动Host检查 (`build-output/root-composite-defaults-20261013/defaults-test-final.log`) · 初次Host结果 (`build-output/root-composite-defaults-20261013/host-tests.log`) · ASan运行器检查 (`build-output/root-composite-defaults-20261013/asan-empty-runtime-probe.json`) · 修正后的四项检查 (`build-output/root-composite-defaults-20261013/host-tests-asan-corrected.log`)
 
 ## Pixel 实际回归
 
 generation2059直接启动取得五项默认值，没有数值调参命令。wire-only固定双lane夹具发送512包，256 ALLOW全部到达，256 DROP均未到达，Q=512；两条lane分别捕获并结算256包，内核ID缺口0。一次判决故障仍只尝试一次并进入失败结算，正常停止的原生债务、hook和队列检查通过。先前generation2057在实际发包前因旧peer PID准备失败，原结果保留；更新夹具身份后的2059是单独记录。
 
-[完整ALLOW/DROP与故障检查](../../build-output/root-composite-defaults-20261013/semantic-android-current-fresh-peer/result.json) · [保留的准备失败](../../build-output/root-composite-defaults-20261013/semantic-android-current/result.json)
+完整ALLOW/DROP与故障检查 (`build-output/root-composite-defaults-20261013/semantic-android-current-fresh-peer/result.json`) · 保留的准备失败 (`build-output/root-composite-defaults-20261013/semantic-android-current/result.json`)
 
 原产品hook下预注册两个6秒窗口，预热1秒、固定排空1秒、4线程×16连接、1200B payload、burst16；无重试，启动前先证明原生退出再force-stop测试app。默认值在两次独立启动中均生效。
 
@@ -41,14 +41,14 @@ generation2059直接启动取得五项默认值，没有数值调参命令。wir
 
 Q包含延迟探针，不等于payload数量。两个采集结果均为COMPLETE、原生停止清理均通过；16k的4次primary拒绝仍是未完整判定的包，Q/native为99.995918%，不能将无丢包解释为完整策略吞吐。两个短启动检查没有建立稳定16k容量或整链CPU收益，也不是原双lane Z的重复对照。
 
-[冻结协议](../../build-output/root-composite-defaults-20261013/smoke-protocol.json) · [两个窗口汇总](../../build-output/root-composite-defaults-20261013/smoke-summary.json) · [8k原始结果](../../build-output/root-composite-defaults-20261013/smoke/udp8000/result.json) · [16k原始结果](../../build-output/root-composite-defaults-20261013/smoke/udp16000/result.json)
+冻结协议 (`build-output/root-composite-defaults-20261013/smoke-protocol.json`) · 两个窗口汇总 (`build-output/root-composite-defaults-20261013/smoke-summary.json`) · 8k原始结果 (`build-output/root-composite-defaults-20261013/smoke/udp8000/result.json`) · 16k原始结果 (`build-output/root-composite-defaults-20261013/smoke/udp16000/result.json`)
 
 普通VPN generation2062实际仍采用32 credits，6000包全部收发，停止后原生进程消失。原collector因停止日志审计失败保留INCOMPLETE；VPN专用日志在停止后不可用，Root的s242归档属于generation2061，不能代替VPN的native-zero证据。补充审计仅确认收发、Stopped和进程消失，不声称VPN原生债务日志已核实。
 
-[VPN原始结果与错误](../../build-output/root-composite-defaults-20261013/vpn-regression/result.json) · [VPN证据范围](../../build-output/root-composite-defaults-20261013/vpn-regression-audit/result.json)
+VPN原始结果与错误 (`build-output/root-composite-defaults-20261013/vpn-regression/result.json`) · VPN证据范围 (`build-output/root-composite-defaults-20261013/vpn-regression-audit/result.json`)
 
 ## 安装后状态
 
 保留用户选择的新APK，通过正常配置API恢复测试前完整空配置，original revision970推进到saved/active976，retained history1907；未回写旧二进制配置。generation2063为Stopped，Root原生债务0、产品hook／queue不存在，UID与Root grant保持。核对独占peer的exe／argv／hash后退出，peer PID及本次VPP／generator／monitor／simpleperf均不存在，Openwrt_5G及192.168.4.151保持。
 
-[原规则恢复](../../build-output/root-composite-defaults-20261013/final-restoration/result.json) · [最终只读设备检查](../../build-output/root-composite-defaults-20261013/final-device-readonly/result.json) · [peer退出](../../build-output/root-composite-defaults-20261013/peer-cleanup.json) · [实现与证据闭包核对](../../build-output/root-composite-defaults-20261013/final-proof.json)
+原规则恢复 (`build-output/root-composite-defaults-20261013/final-restoration/result.json`) · 最终只读设备检查 (`build-output/root-composite-defaults-20261013/final-device-readonly/result.json`) · peer退出 (`build-output/root-composite-defaults-20261013/peer-cleanup.json`) · 实现与证据闭包核对 (`build-output/root-composite-defaults-20261013/final-proof.json`)

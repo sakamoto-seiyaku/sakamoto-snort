@@ -1,5 +1,7 @@
 # S320: simultaneous DNS data sharing and independent delivery
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 The existing VPP-native DNS Core can share one pending upstream exchange between
 safely equivalent, concurrently outstanding questions. Each waiter retains its
 own caller evidence, request ID, Question, channel/session, token and deadline,
@@ -76,9 +78,9 @@ R4 retains the existing Root packed verdict and VPN MTU10000/sndbuf65528
 profiles and enables policy qualification counters; it makes no performance claim.
 
 The evidence root is
-[`build-output/s320-dns-coalescing-20261027`](../../build-output/s320-dns-coalescing-20261027/).
+`build-output/s320-dns-coalescing-20261027`.
 Its final source/artifact/evidence map is in the
-[final source seal](../../build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/implement-owner-r1/final-source-seal-v3/manifest.json).
+final source seal (`build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/implement-owner-r1/final-source-seal-v3/manifest.json`).
 The reviewed safety-v2 package remains immutable. Earlier
 R1/R2a/R3 results keep their original artifacts and source ZIPs; they are not
 relabeled as executions of R4.
@@ -176,7 +178,7 @@ and a fresh records/evidence output. The ignored Rust methods in
 those actual binary records and the verified current Product VAPI environment;
 ordinary unqualified Cargo execution does not run these integrations.
 
-[`s320-dns-coalescing.py`](../../tests/device/s320-dns-coalescing.py) uses the normal
+[`s320-dns-coalescing.py`](../../tests/archive/device-legacy-202612/s320-dns-coalescing.py) uses the normal
 configuration/start/stop/App probe paths, repo `./dev/adb`, an explicit complete
 stopped-device backup and task-owned collectors. It must not overwrite a device
 without a fresh complete baseline. Closed MAIN validation matches reply IDs
@@ -209,18 +211,18 @@ have zero remaining sockets, threads and errors.
 Only the exact completed-producer remote test TAR and its metadata were retired
 after confirming the complete local copy and rechecking both hashes in the
 delete command. Local evidence is retained. The recovery result is
-[`independent-final-safety-audit.json`](../../build-output/s320-dns-coalescing-20261027/coordination/device-restoration/sol-continuation-r1/independent-final-safety-audit.json).
+`build-output/s320-dns-coalescing-20261027/coordination/device-restoration/sol-continuation-r1/independent-final-safety-audit.json`.
 No Product Stop, historical generation, unowned process signal or global network
 reset was replayed. The interrupted checkpoint remains preserved.
 
 ## Independent review and delivery record, 2026-10-29
 
-The actual parallel [Standards review](../../build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/standards/standards-review.md)
-and [Spec review](../../build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/spec/report.md)
+The actual parallel Standards review (`build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/standards/standards-review.md`)
+and Spec review (`build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/spec/report.md`)
 found no changes required. A separate acceptance agent independently checked
 actual wire/App/UI inputs, every normal Store row, the complete restoration TARs
 and the R3/R4 composition described in its
-[behavior and recovery report](../../build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/acceptance/behavior-and-recovery.md).
+behavior and recovery report (`build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/acceptance/behavior-and-recovery.md`).
 Its delivery gate binds the reviewed source freeze and both real review reports.
 The continuation reused matching Host/build/device evidence. After review, only
 these dated documentation facts and one trailing blank line in a Host test
@@ -229,6 +231,6 @@ exact whitespace delta to the tested source.
 
 The exact scoped commit, S320-only tracker write and protected readback, and
 actual OS-temp handoff with its identical durable copy are recorded in the
-[delivery receipt](../../build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/implement-owner-r1/delivery-final-receipt.json).
+delivery receipt (`build-output/s320-dns-coalescing-20261027/coordination/s320-max-fast-20261029/implement-owner-r1/delivery-final-receipt.json`).
 This record qualifies S320's stated scope; it does not complete the remaining DNS
 tickets or broaden the limits above.

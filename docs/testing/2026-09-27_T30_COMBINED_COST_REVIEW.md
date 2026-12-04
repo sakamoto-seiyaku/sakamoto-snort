@@ -29,13 +29,13 @@ The first pass found two partial requirements: extra rules/names originally
 increased scale but did not keep R2/R3 detector work active with R4/QUIC, and
 the original evidence timed full apply without isolating native configuration
 activation and query work. The source-bound
-[Host](../../build-output/t30-20260927/compile-host-run-d/result.json) and
-[physical ARM64](../../build-output/t30-20260927/compile-arm-run-d/result.json)
+Host (`build-output/t30-20260927/compile-host-run-d/result.json`) and
+physical ARM64 (`build-output/t30-20260927/compile-arm-run-d/result.json`)
 helpers now time the same Product C saved-source activation, including a test
 publish callback, and exact-domain/RTP matcher loops on all three current
 source shapes. Their report states the excluded save/IPC/VPP-barrier work.
 
-The [four-flow Linux Product run](../../build-output/t30-20260927/linux-supplement-f-verification.json)
+The four-flow Linux Product run (`build-output/t30-20260927/linux-supplement-f-verification.json`)
 adds simultaneous R2 SMTP, R3 OpenVPN, R4 RTP/STUN and QUIC/SNI/domain across
 three publications. It joins endpoint bytes, native admissions, winners,
 observation windows, LPI/SNI work, caches, owner allocation and normal stop;

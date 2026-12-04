@@ -17,7 +17,7 @@
 | linker | 1.49% |
 | 其它 | 0.56% |
 
-[可重算脚本](../../build-output/vpn-fixed-flow-drilldown-20261021/exclusive_dso.py)读取原逐窗剖析，逐窗断言分类周期总和等于原周期总和；[结果](../../build-output/vpn-fixed-flow-drilldown-20261021/tcp-exclusive-dso.json)包含每窗 perf SHA256。四窗插件自身分别23.31%、22.28%、21.82%、21.14%。
+可重算脚本 (`build-output/vpn-fixed-flow-drilldown-20261021/exclusive_dso.py`)读取原逐窗剖析，逐窗断言分类周期总和等于原周期总和；结果 (`build-output/vpn-fixed-flow-drilldown-20261021/tcp-exclusive-dso.json`)包含每窗 perf SHA256。四窗插件自身分别23.31%、22.28%、21.82%、21.14%。
 
 以下则是**inclusive 调用链，会重叠，不能相加**；同样汇总四个固定 TCP 窗口：
 
@@ -30,7 +30,7 @@
 | HEV task scheduling | 5.30% | 不等于所有内核调度成本 |
 | HEV input copy / lwIP dispatch | 5.90% | 包括 ACK 等输入协议处理，不是纯 memcpy |
 
-来源：[固定流原始调用链与分组脚本](../../build-output/vpn-fixed-flow-drilldown-20261021/analysis.json)、[代表性 TCP 火焰图](../../build-output/vpn-udp-send-batch-fresh-20261021/graphs2-B1/vpn-tcp-fixed-flamegraph.html)。
+来源：固定流原始调用链与分组脚本 (`build-output/vpn-fixed-flow-drilldown-20261021/analysis.json`)、代表性 TCP 火焰图 (`build-output/vpn-udp-send-batch-fresh-20261021/graphs2-B1/vpn-tcp-fixed-flamegraph.html`)。
 
 最大分支具体是 `product_vpn_tun_complete_from_graph → write → tun_get_user → tun_rx_batched → netif_receive_skb → IP/Netfilter/TCP → socket readable wakeup`。代表窗 B1 的 `_raw_spin_unlock_irqrestore` self约9.98%，其主要 caller 包括 `__wake_up_sync_key → sock_def_readable → tcp_data_ready → tcp_data_queue`。不能据函数名字断言为我们的共享锁争用。`ipt_do_table` self约4.99%属于内核 Netfilter，也不能算成 Product matcher。
 
@@ -86,7 +86,7 @@ Android 提供公开的 [`VpnService.Builder.setMtu`](https://developer.android.
 - `TUNSETVNETHDRSZ`只设置 header size；`TUNSETOFFLOAD`只设置相关 features，二者本身都不启用 `IFF_VNET_HDR`。
 - 另开 fd重新 attach还涉及现有单队列、TUN security与Android权限边界，不能当作普通 Builder 已承诺的功能。
 
-来源：[Android common 6.1 tun.c](https://android.googlesource.com/kernel/common/+/refs/heads/android14-6.1/drivers/net/tun.c)，相关本地行1769、3110、3244、3294；[下载源码及SHA256清单](../../build-output/vpn-fixed-flow-drilldown-20261021/references/manifest.json)。这些源码是平台机制参考，**不是本次 Pixel vendor kernel 的逐字节构建来源证明**。因此 GSO保留为平台可行性调查，不能承诺“加一个 ioctl 就行”。
+来源：[Android common 6.1 tun.c](https://android.googlesource.com/kernel/common/+/refs/heads/android14-6.1/drivers/net/tun.c)，相关本地行1769、3110、3244、3294；下载源码及SHA256清单 (`build-output/vpn-fixed-flow-drilldown-20261021/references/manifest.json`)。这些源码是平台机制参考，**不是本次 Pixel vendor kernel 的逐字节构建来源证明**。因此 GSO保留为平台可行性调查，不能承诺“加一个 ioctl 就行”。
 
 ## 另一项值得验证的结构问题：每轮推进量与返回背压
 

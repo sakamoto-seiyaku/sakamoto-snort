@@ -1,12 +1,12 @@
 # 普通 VPN / Root NFQUEUE 匹配符號 CPU 採樣
 
-**有可讀熱路徑，沒有單一產品函數的明確 self CPU 尖峰。** 這次為 final-q 相同產品源碼另建 profiling APK，保留 Release 優化並加入調試符號，對普通 UI VPN 和 Root NFQUEUE 各跑一次相同負載。四張可展開的[真實 simpleperf 火焰圖](../../build-output/vpn-symbol-profile-20260928/index.html)及原始 `perf.data` 已保存；沒有修改產品行為、規則或代碼，也未做優化。
+**有可讀熱路徑，沒有單一產品函數的明確 self CPU 尖峰。** 這次為 final-q 相同產品源碼另建 profiling APK，保留 Release 優化並加入調試符號，對普通 UI VPN 和 Root NFQUEUE 各跑一次相同負載。四張可展開的真實 simpleperf 火焰圖 (`build-output/vpn-symbol-profile-20260928/index.html`)及原始 `perf.data` 已保存；沒有修改產品行為、規則或代碼，也未做優化。
 
 ## 構建與符號身份
 
-舊 final-q 雖稱 debug APK，native 插件實際用 CMake `Release`、Rust `cargo --release`，發布前再 `llvm-strip --strip-unneeded`；所以舊採樣的產品插件與 Rust 葉節點有大量未知函數。一次性 profiling 構建仍用相同 pinned VPP stage 與 **逐文件完全相同的 1,331 個 Product source SHA**（源集合 SHA-256 `6b0302a255ace9c8a264aba5f9f2d60a49606de604ef133980821138ddc10fb9`），九個 VPP 基礎 ELF 與 final-q 位元組相同。僅在編譯期給 C 加 `-g`、Cargo release 加 `debug=2`，並在 strip 前留存 ELF；實際 27 個產品 C 編譯命令均含 **`-g -O3 -DNDEBUG`**，沒有 `-O0`，Cargo 記錄為 `release [optimized + debuginfo]`，debug assertions／overflow 設置未變。一次性腳本已刪，差異留在 [構建腳本證據](../../build-output/vpn-symbol-profile-20260928/profile-build-script.diff)。
+舊 final-q 雖稱 debug APK，native 插件實際用 CMake `Release`、Rust `cargo --release`，發布前再 `llvm-strip --strip-unneeded`；所以舊採樣的產品插件與 Rust 葉節點有大量未知函數。一次性 profiling 構建仍用相同 pinned VPP stage 與 **逐文件完全相同的 1,331 個 Product source SHA**（源集合 SHA-256 `6b0302a255ace9c8a264aba5f9f2d60a49606de604ef133980821138ddc10fb9`），九個 VPP 基礎 ELF 與 final-q 位元組相同。僅在編譯期給 C 加 `-g`、Cargo release 加 `debug=2`，並在 strip 前留存 ELF；實際 27 個產品 C 編譯命令均含 **`-g -O3 -DNDEBUG`**，沒有 `-O0`，Cargo 記錄為 `release [optimized + debuginfo]`，debug assertions／overflow 設置未變。一次性腳本已刪，差異留在 構建腳本證據 (`build-output/vpn-symbol-profile-20260928/profile-build-script.diff`)。
 
-新 APK 6,174,853 B，SHA-256 `45912610714e32221fa3c924d0b81968f66028ef4820ab6e3ca9a2f194c2afd1`，以與 final-q 相同 versionCode 更新安裝，設備 `base.apk` hash 已核對。產品插件的 pre-strip／APK ELF GNU build-id 均為 `2097cd49b90b5cd163c2920e0f203f5b87e05bdd`。現有 Rust/JNI 鏈接器未寫 GNU build-id；因此逐一核對 pre-strip 與 stage 的**所有可加載節名稱、虛擬地址、大小及內容 SHA-256**（插件 27、Rust 24、JNI 19 節，全部相等），再核對 APK 內三庫與 stage 完整文件 SHA 相等，見 [ELF 身份證據](../../build-output/vpn-symbol-profile-20260928/elf-identity.json)。新符號只解讀**新 APK 的新 `perf.data`**，未套用到舊 final-q 樣本。
+新 APK 6,174,853 B，SHA-256 `45912610714e32221fa3c924d0b81968f66028ef4820ab6e3ca9a2f194c2afd1`，以與 final-q 相同 versionCode 更新安裝，設備 `base.apk` hash 已核對。產品插件的 pre-strip／APK ELF GNU build-id 均為 `2097cd49b90b5cd163c2920e0f203f5b87e05bdd`。現有 Rust/JNI 鏈接器未寫 GNU build-id；因此逐一核對 pre-strip 與 stage 的**所有可加載節名稱、虛擬地址、大小及內容 SHA-256**（插件 27、Rust 24、JNI 19 節，全部相等），再核對 APK 內三庫與 stage 完整文件 SHA 相等，見 ELF 身份證據 (`build-output/vpn-symbol-profile-20260928/elf-identity.json`)。新符號只解讀**新 APK 的新 `perf.data`**，未套用到舊 final-q 樣本。
 
 ## 同條件負載與採樣
 
@@ -38,4 +38,4 @@ VPN VPP 線程 `vpp_wk_1`/`vpp_wk_0` 分別約 1.518/1.126 s；Root 的 `vpp_wk_
 
 本次新構建的 VPP PSS 前後 VPN 120,888→120,894 KiB、Root 120,689→120,692 KiB，`:runtime` VPN 29,853→30,753 KiB、Root 29,376→30,089 KiB；短窗口不能判斷長期泄漏。APK 大小、RSS/PSS/虛擬映射與冷啟動瞬態的完整解釋仍見[原 final-q 基線報告](2026-09-28_VPN_ROOT_PROFILE_BASELINE.md)，不能把此 APK 的文件大小或 Java 進程 RSS 當成 Rust 堆。
 
-原始採樣、前後 meminfo/smaps、實際 HTTP 交付日誌、[symbol cache 身份](../../build-output/vpn-symbol-profile-20260928/symbol-cache-manifest.json)和 [build identity](../../build-output/vpn-symbol-profile-20260928/build-identity.json) 均在新證據目錄，舊 final-q 證據未覆寫。收尾後已停止 Root、force-stop 應用、刪除設備臨時 perf，並用 `install -r` **恢復原 final-q APK**（設備 SHA-256 再次為 `2370f4d8f71ec367b5ebb9d5a3e94c0647ff1c0e0ded7b700466e954c516fdee`）。[收尾讀回](../../build-output/vpn-symbol-profile-20260928/closure.json)顯示停止、無 VPP/`:runtime` 進程、無 NFQUEUE/產品 hooks，規則 hash 保持，停機後 SQLite hash 於重新安裝前後一致。自動亮度模式與 USB 保持喚醒設置已恢復；自動亮度即時值由 44 自行調至 43。
+原始採樣、前後 meminfo/smaps、實際 HTTP 交付日誌、symbol cache 身份 (`build-output/vpn-symbol-profile-20260928/symbol-cache-manifest.json`)和 build identity (`build-output/vpn-symbol-profile-20260928/build-identity.json`) 均在新證據目錄，舊 final-q 證據未覆寫。收尾後已停止 Root、force-stop 應用、刪除設備臨時 perf，並用 `install -r` **恢復原 final-q APK**（設備 SHA-256 再次為 `2370f4d8f71ec367b5ebb9d5a3e94c0647ff1c0e0ded7b700466e954c516fdee`）。收尾讀回 (`build-output/vpn-symbol-profile-20260928/closure.json`)顯示停止、無 VPP/`:runtime` 進程、無 NFQUEUE/產品 hooks，規則 hash 保持，停機後 SQLite hash 於重新安裝前後一致。自動亮度模式與 USB 保持喚醒設置已恢復；自動亮度即時值由 44 自行調至 43。

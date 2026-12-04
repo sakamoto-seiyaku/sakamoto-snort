@@ -1,12 +1,14 @@
 # 第一版完整控制产品线：能力归宿与真实互辩
 
+> 历史设计记录。文中的 HTML 原型已移除，评审结论和当时的验证范围仍保留。
+
 2026-09-30，C 完整链路观察席，gpt-6.1-sol / high。范围是第一版控制/规则交互相关的全部已有能力及已授权目标，下面的例子不是封闭清单。只写本稿；未修原型、改后端/愿景、操作设备或 tracker。
 
 **首选：让人从认识对象、表达改变、核对结果出发，不设必经的独立控制世界或永久第三主入口。** 同时，主动安排不必依赖已发生流量；固定“＋创建改变／全部控制对象／管理共同内容”必须能打开和持续完成未来工作。完整表达、共享维护、发布修复有明确任务边界，实体存在不推出实体主页必须存在。
 
 ## 阅读、盘点与效力
 
-先核对 [app-first README](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/README.md)、`pages.json`、`js/pages.js` 的实际分派及 `experience/apps/rules/domains/manage/explore/activity/model` 源码，再读 [TMP](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)、[统一规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)。只取当前有效产品语义，不恢复退休 C++ 或 checkpoint。
+先核对当时的 app-first 原型说明、`pages.json`、`js/pages.js` 的实际分派及 `experience/apps/rules/domains/manage/explore/activity/model` 源码，再读 [TMP](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md)、[统一规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[功能盘点](2026-09-29_UI_FUNCTIONAL_INVENTORY.md)。只取当前有效产品语义，不恢复退休 C++ 或 checkpoint。
 按用户前提，设计不因接口未接而删能力。下面 C＝现行合同可以表示的语义，P＝当前前端样例路径，T＝已授权目标但当前合同资料不能证明已承接；三者都不等于真实实现验收。特别是 T18/T19 正向名单与 V2 本地排除、订阅维护不是同一份已完成契约；DNS 目标照常设计，不用历史范围否定后续授权。
 “认识／改变／核对／维护”也是用途检验，不是四个后台模块或四个必建页面。[Jobs 1997](https://book.stevejobsarchive.com/#speech-apple-1997)启发组合可解释性，[2007](https://book.stevejobsarchive.com/#speech-apple-2007)启发复杂能力须可发现；页数、能力数量与席位头衔不替产品取舍。
 

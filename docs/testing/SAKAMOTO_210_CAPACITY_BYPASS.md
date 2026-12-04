@@ -1,5 +1,7 @@
 # SAKAMOTO-210 — Root Primary Handoff capacity bypass
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 PASS, 2026-09-08. The same product source passes real Linux NFQUEUE and Pixel
 Root tests: **932 packets**, including **444 pre-policy capacity bypasses** and
 **256 Policy DROP packets**. Every carrier retains its original buffer,

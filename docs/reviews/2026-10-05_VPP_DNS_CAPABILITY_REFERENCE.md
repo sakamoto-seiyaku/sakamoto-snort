@@ -194,7 +194,7 @@ flowchart TD
 
 **重要的复用接点：** 共用判断／报文／关联与可选代理不能只是现有VPN Flow Stack中的私有功能，否则Root仍需重写后端。既有owner／fd／timer推进基础可为代理DNS任务提供接入；HEV／lwIP内侧TCP／UDP会话承担VPN转发或本地代理入口与答复。Root不必经过VPN内侧会话；透明路径不新增主动DNS解析任务，代理路径VPN上游socket继续使用既有授权／protect／选网通路。具体调度和owner布局后续定义。
 
-当前[NFQ裁决发送](../../src/product/vpp/product_root_nfqueue_adapter.c:632)只有裁决头，选定的DROP方式可复用既有丢包完成通路；[现有连接域名匹配](../../src/product/vpp/product_packet_graph.c:3952)仍只消费SNI。新DNS政策／报文关联和代理未接入，不把此两路径方案当作已有能力。DNS协议提供政策拒绝的[REFUSED响应码](https://www.rfc-editor.org/rfc/rfc1035.html#section-4.1.1)，本轮首版选择静默DROP，未选择主动生成该答复。
+当前[NFQ裁决发送](../../src/product/vpp/product_root_nfqueue_adapter.c#L632)只有裁决头，选定的DROP方式可复用既有丢包完成通路；[现有连接域名匹配](../../src/product/vpp/product_packet_graph.c#L3952)仍只消费SNI。新DNS政策／报文关联和代理未接入，不把此两路径方案当作已有能力。DNS协议提供政策拒绝的[REFUSED响应码](https://www.rfc-editor.org/rfc/rfc1035.html#section-4.1.1)，本轮首版选择静默DROP，未选择主动生成该答复。
 
 ### 2026-10-07当前已发布协议中的域名来源核查
 
@@ -257,7 +257,7 @@ KSU未来可复用判断代码和结果语义，但首版不开发系统hook、�
 
 这里的DNS Interface接受完整查询与可信的调用者上下文，异步产生应答结果；查询事务的Implementation封装报文、缓存、上游与取消处理。Linux Adapter负责入口socket／重定向与回复通路，VPP仍拥有政策与配置。这是模块职责建议，尚未冻结具体Interface、线程布局、地址或容量。
 
-选择理由：现有[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)将有效配置与规则编译权威放在VPP；同runtime的DNS Module可消费这一权威，避免新增一套独立可编辑政策。内核socket处理Linux侧UDP／TCP收发，比把fork的原始TCP报文生成／注入当完整本机DNS终端更少新增传输责任。现有[fd／timer事件驱动](../../src/product/vpp/product_vpn_flow_stack.c:54)提供runtime内异步I/O的事实，不证明DNS Module已经实现，也不决定其owner布局。
+选择理由：现有[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)将有效配置与规则编译权威放在VPP；同runtime的DNS Module可消费这一权威，避免新增一套独立可编辑政策。内核socket处理Linux侧UDP／TCP收发，比把fork的原始TCP报文生成／注入当完整本机DNS终端更少新增传输责任。现有[fd／timer事件驱动](../../src/product/vpp/product_vpn_flow_stack.c#L54)提供runtime内异步I/O的事实，不证明DNS Module已经实现，也不决定其owner布局。
 
 NFQUEUE原包及时完成接管verdict，DNS事务另按事件推进，不持有原queue entry等待上游或TLS握手。每次查询先判断政策，再查响应cache；缓存上游数据，不缓存政策允许结果。不能把改写一个VPP buffer自动等同内核原包已修改。[当前注入边界](2026-10-05_NFQUEUE_TUN_PACKET_INJECTION_BOUNDARY.md)
 
@@ -271,7 +271,7 @@ NFQUEUE原包及时完成接管verdict，DNS事务另按事件推进，不持有
 
 用户接着询问VPN是否也采用同样架构，随后认可作为推进方向：**共用本地DNS Module的查询解析、过滤、响应缓存与加密上游处理代码，分别提供Linux与VPN接入／答复Adapter。** Linux的loopback监听socket与DNAT规则不直接搬到VPN。
 
-VPN中由产品自动设置之前已认可的固定DNS服务地址，普通查询经TUN进入原owner的HEV／lwIP会话，再交给本地DNS Module。阻止时本地答复；允许时使用缓存或通过受保护的上游socket解析。答案由原会话封装，沿现有返回graph和TUN送回应用。[既有HEV接点研究](2026-10-03_HEV_DNS_REUSE_AND_CARES_FORK_RESEARCH.md)、[返回准入](../../src/product/vpp/product_vpn_tun_adapter.c:101)
+VPN中由产品自动设置之前已认可的固定DNS服务地址，普通查询经TUN进入原owner的HEV／lwIP会话，再交给本地DNS Module。阻止时本地答复；允许时使用缓存或通过受保护的上游socket解析。答案由原会话封装，沿现有返回graph和TUN送回应用。[既有HEV接点研究](2026-10-03_HEV_DNS_REUSE_AND_CARES_FORK_RESEARCH.md)、[返回准入](../../src/product/vpp/product_vpn_tun_adapter.c#L101)
 
 Linux侧由内核socket提供UDP／TCP收发；VPN侧由现有HEV／lwIP提供内侧UDP／TCP会话。DNS Interface交接完整DNS消息与可信上下文，平台包头、TCP分段／序号及具体回复入口由各Adapter处理；不另写第二套VPN TCP状态机，也不先建立原目的53的Direct socket再接管DNS。
 
@@ -292,42 +292,80 @@ Linux侧由内核socket提供UDP／TCP收发；VPN侧由现有HEV／lwIP提供�
 
 复用目标是**一份DNS Module实现、两个很薄的收发Adapter**，而非两套DNS解析／过滤／缓存／TLS逻辑。用户认可这一推进方向；具体Interface与资源布置仍待定义，本次没有新增运行时、生产代码或设备操作。
 
-[F1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_session_manager/session_manager_feature_order.c:5
-[F2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:652
-[F3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1379
-[F4]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:2166
-[F5]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_dns_decoder/stellar_dns_decoder_node.c:532
-[F6]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_dns_decoder/stellar_dns_decoder_node.c:385
-[F7]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_dns_decoder/stellar_dns_decoder.c:952
-[F8]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:822
-[F9]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_maat.c:1086
-[F10]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1953
-[F11]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/etc/diagnose_rule.json:438
-[F12]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/etc/diagnose_rule.json:585
-[F13]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1828
-[F14]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1777
-[F15]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer_node.c:269
-[F16]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer_policy.c:332
-[F17]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/etc/diagnose_rule.json:682
-[F18]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:614
-[F19]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:888
-[U1]: /home/js/Git/sakamoto/sakamoto-snort/build-output/pinned-vpp-clean/src/plugins/dns/FEATURE.yaml:1
-[U2]: /home/js/Git/sakamoto/sakamoto-snort/build-output/pinned-vpp-clean/src/plugins/dns/dns.api:18
-[U3]: /home/js/Git/sakamoto/sakamoto-snort/build-output/pinned-vpp-clean/src/plugins/dns/dns.c:69
-[U4]: /home/js/Git/sakamoto/sakamoto-snort/build-output/pinned-vpp-clean/src/plugins/dns/request_node.c:164
-[P1]: /home/js/Git/sakamoto/sakamoto-snort/src/product/vpp/product-vpp-artifact.properties:13
-[P2]: /home/js/Git/sakamoto/sakamoto-snort/src/product/vpp/pinned-vpp-revision.txt:1
-[P3]: /home/js/Git/sakamoto/sakamoto-snort/tools/product/run-host-vpp.sh:188
-[P4]: /home/js/Git/sakamoto/sakamoto-snort/docs/product/UNIFIED_RULE_ENGINE_SPEC.md:643
-[E1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:1016
-[E2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2370
-[E3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/tls/tls_key_keeper.c:907
-[E4]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/tls/tls_utils.c:936
-[E5]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2326
-[E6]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/http/http_proxy_decoder.c:170
-[E7]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:1449
-[E8]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2469
-[E9]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/stellar_proxy_plugin.c:580
-[E10]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/stellar_proxy.c:978
-[E11]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/test/stellar_proxy_test_main.c:1103
-[E12]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2787
+[F1]: #source-f1
+[F2]: #source-f2
+[F3]: #source-f3
+[F4]: #source-f4
+[F5]: #source-f5
+[F6]: #source-f6
+[F7]: #source-f7
+[F8]: #source-f8
+[F9]: #source-f9
+[F10]: #source-f10
+[F11]: #source-f11
+[F12]: #source-f12
+[F13]: #source-f13
+[F14]: #source-f14
+[F15]: #source-f15
+[F16]: #source-f16
+[F17]: #source-f17
+[F18]: #source-f18
+[F19]: #source-f19
+[U1]: #source-u1
+[U2]: #source-u2
+[U3]: #source-u3
+[U4]: #source-u4
+[P1]: ../../src/product/vpp/product-vpp-artifact.properties#L13
+[P2]: ../../src/product/vpp/pinned-vpp-revision.txt#L1
+[P3]: ../../tools/product/run-host-vpp.sh#L188
+[P4]: ../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md#L643
+[E1]: #source-e1
+[E2]: #source-e2
+[E3]: #source-e3
+[E4]: #source-e4
+[E5]: #source-e5
+[E6]: #source-e6
+[E7]: #source-e7
+[E8]: #source-e8
+[E9]: #source-e9
+[E10]: #source-e10
+[E11]: #source-e11
+[E12]: #source-e12
+
+### 本地源码位置（原评审记录）
+
+- <a id="source-f1"></a>`F1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_session_manager/session_manager_feature_order.c:5`
+- <a id="source-f2"></a>`F2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:652`
+- <a id="source-f3"></a>`F3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1379`
+- <a id="source-f4"></a>`F4` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:2166`
+- <a id="source-f5"></a>`F5` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_dns_decoder/stellar_dns_decoder_node.c:532`
+- <a id="source-f6"></a>`F6` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_dns_decoder/stellar_dns_decoder_node.c:385`
+- <a id="source-f7"></a>`F7` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_dns_decoder/stellar_dns_decoder.c:952`
+- <a id="source-f8"></a>`F8` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:822`
+- <a id="source-f9"></a>`F9` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_maat.c:1086`
+- <a id="source-f10"></a>`F10` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1953`
+- <a id="source-f11"></a>`F11` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/etc/diagnose_rule.json:438`
+- <a id="source-f12"></a>`F12` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/etc/diagnose_rule.json:585`
+- <a id="source-f13"></a>`F13` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1828`
+- <a id="source-f14"></a>`F14` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1777`
+- <a id="source-f15"></a>`F15` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer_node.c:269`
+- <a id="source-f16"></a>`F16` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer_policy.c:332`
+- <a id="source-f17"></a>`F17` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/etc/diagnose_rule.json:682`
+- <a id="source-f18"></a>`F18` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:614`
+- <a id="source-f19"></a>`F19` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:888`
+- <a id="source-u1"></a>`U1` — `build-output/pinned-vpp-clean/src/plugins/dns/FEATURE.yaml:1`
+- <a id="source-u2"></a>`U2` — `build-output/pinned-vpp-clean/src/plugins/dns/dns.api:18`
+- <a id="source-u3"></a>`U3` — `build-output/pinned-vpp-clean/src/plugins/dns/dns.c:69`
+- <a id="source-u4"></a>`U4` — `build-output/pinned-vpp-clean/src/plugins/dns/request_node.c:164`
+- <a id="source-e1"></a>`E1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:1016`
+- <a id="source-e2"></a>`E2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2370`
+- <a id="source-e3"></a>`E3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/tls/tls_key_keeper.c:907`
+- <a id="source-e4"></a>`E4` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/tls/tls_utils.c:936`
+- <a id="source-e5"></a>`E5` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2326`
+- <a id="source-e6"></a>`E6` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/http/http_proxy_decoder.c:170`
+- <a id="source-e7"></a>`E7` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:1449`
+- <a id="source-e8"></a>`E8` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2469`
+- <a id="source-e9"></a>`E9` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/stellar_proxy_plugin.c:580`
+- <a id="source-e10"></a>`E10` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/stellar_proxy.c:978`
+- <a id="source-e11"></a>`E11` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/test/stellar_proxy_test_main.c:1103`
+- <a id="source-e12"></a>`E12` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2787`

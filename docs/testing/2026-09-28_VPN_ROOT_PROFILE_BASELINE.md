@@ -15,7 +15,7 @@
 
 ## 真實 CPU 採樣與熱點
 
-設備 `/system/bin/simpleperf record -g` 按 VPP、`:runtime`、UI PID 取 50 s 調用棧，NDK 29 的 `report_html.py` 生成可展開的[火焰圖索引](../../build-output/vpn-profile-20260928/index.html)。5 Hz 用 `cpu-clock:u`/99 Hz；20 Hz 用 `cpu-clock`/99 Hz 包括內核。每輪 **0 樣本丟失**。後一檔是更清晰的有界觀察，不是極限壓測；兩事件類型不同，不跨檔直接比較樣本數。
+設備 `/system/bin/simpleperf record -g` 按 VPP、`:runtime`、UI PID 取 50 s 調用棧，NDK 29 的 `report_html.py` 生成可展開的火焰圖索引 (`build-output/vpn-profile-20260928/index.html`)。5 Hz 用 `cpu-clock:u`/99 Hz；20 Hz 用 `cpu-clock`/99 Hz 包括內核。每輪 **0 樣本丟失**。後一檔是更清晰的有界觀察，不是極限壓測；兩事件類型不同，不跨檔直接比較樣本數。
 
 | 50 s 採樣窗口 | VPN VPP | Root VPP | VPN `:runtime` | Root `:runtime` | UI |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -24,13 +24,13 @@
 
 20 Hz 的 50 s 窗口中，VPN VPP 樣本分布於 `vpp_wk_1` 138、`vpp_wk_0` 103；Root 為 `vpp_wk_0` 86、另一 worker 1。VPN `:runtime` 55 樣本分在 `sakamoto-vpn-ui` 30、`flow-observatio` 25；Root 19 個全在觀察線程。這與 VPN UID broker 和雙向用戶空間轉發的額外工作一致，但單個目的端與單輪結果不足以給出普遍倍率或根因。VPP 內核葉節點常見調度／鎖、`epoll_wait`、iptables/BPF 路徑；Root 有 netlink/iptables 路徑。前台 Debug Control 的 15 s 空閒用戶態樣本 VPN 156、Root 160，幾乎全在 UI；VPP 分別只有 1、0，`:runtime` 0、1。20 Hz Chrome 前台時 UI 樣本為 0，故不把診斷 Activity 的前台輪詢算作服務熱點。
 
-本 APK 所帶產品 ELF 已剝離本地函數符號。已用**同一最終構建** stage 的 build-id／native SHA-256 建立 [符號對照](../../build-output/vpn-profile-20260928/symbol-cache-manifest.json)；沒有用重建 ELF 冒充樣本構建。20 Hz 的 VPP 調用棧均非空，但葉節點仍有 VPN **61/242**、Root **25/88** 個 `unknown`：VPN 其中 45 個在 `libproduct_core_plugin.so`、15 個在 `libvlib.so`；Root 22 個在插件、3 個在 `libvlib.so`。Rust native 庫也有 VPN **8/55**、Root **5/19** 個未知葉。內核大多可顯示函數名，但上述未解產品幀使逐函數排名不可信；火焰圖保留原始未知幀，沒有把計數替代為調用棧。最可讀的排名只能到線程、DSO 和已知系統函數層。`perf.data`、逐進程樣本統計、全部 HTML 圖見索引。
+本 APK 所帶產品 ELF 已剝離本地函數符號。已用**同一最終構建** stage 的 build-id／native SHA-256 建立 符號對照 (`build-output/vpn-profile-20260928/symbol-cache-manifest.json`)；沒有用重建 ELF 冒充樣本構建。20 Hz 的 VPP 調用棧均非空，但葉節點仍有 VPN **61/242**、Root **25/88** 個 `unknown`：VPN 其中 45 個在 `libproduct_core_plugin.so`、15 個在 `libvlib.so`；Root 22 個在插件、3 個在 `libvlib.so`。Rust native 庫也有 VPN **8/55**、Root **5/19** 個未知葉。內核大多可顯示函數名，但上述未解產品幀使逐函數排名不可信；火焰圖保留原始未知幀，沒有把計數替代為調用棧。最可讀的排名只能到線程、DSO 和已知系統函數層。`perf.data`、逐進程樣本統計、全部 HTML 圖見索引。
 
-`/proc` 前後 CPU tick 另存 [5 Hz](../../build-output/vpn-profile-20260928/vpn/5hz-cpu.json)與[20 Hz](../../build-output/vpn-profile-20260928/vpn/20hz-cpu.json)原始摘要（Root 對應同名目錄）。快照有多個 `dumpsys meminfo`/`smaps` 讀取，且 20 Hz 前後快照間隔 VPN 127.8 s、Root 79.6 s，**不能**將這些 tick 差直接除以 40 s 或拿兩模式高檔 tick 做嚴格比較；上表採用同長 50 s 的 simpleperf 權重。這也不是每包延遲測試，不能由樣本推導 HTTP 或 packet tail latency。
+`/proc` 前後 CPU tick 另存 5 Hz (`build-output/vpn-profile-20260928/vpn/5hz-cpu.json`)與20 Hz (`build-output/vpn-profile-20260928/vpn/20hz-cpu.json`)原始摘要（Root 對應同名目錄）。快照有多個 `dumpsys meminfo`/`smaps` 讀取，且 20 Hz 前後快照間隔 VPN 127.8 s、Root 79.6 s，**不能**將這些 tick 差直接除以 40 s 或拿兩模式高檔 tick 做嚴格比較；上表採用同長 50 s 的 simpleperf 權重。這也不是每包延遲測試，不能由樣本推導 HTTP 或 packet tail latency。
 
 ## 內存：進程與映射歸因
 
-下表是 `smaps_rollup` 實際駐留 PSS/RSS，單位 KiB；20 Hz 前後各在流量窗口外採樣。Android `dumpsys meminfo` 的 **TOTAL PSS 包含 SwapPss**，不可直接與只看駐留的 `smaps_rollup Pss` 混比；完整輸出與逐映射[匯總 JSON](../../build-output/vpn-profile-20260928/memory-summary.json)保留。
+下表是 `smaps_rollup` 實際駐留 PSS/RSS，單位 KiB；20 Hz 前後各在流量窗口外採樣。Android `dumpsys meminfo` 的 **TOTAL PSS 包含 SwapPss**，不可直接與只看駐留的 `smaps_rollup Pss` 混比；完整輸出與逐映射匯總 JSON (`build-output/vpn-profile-20260928/memory-summary.json`)保留。
 
 | 模式、進程 | 冷啟動空閒 PSS/RSS | 20 Hz 前 PSS/RSS | 20 Hz 後 PSS/RSS |
 | --- | ---: | ---: | ---: |
@@ -54,4 +54,4 @@ VPP PSS 約 121,000 KiB（**118 MiB**）在兩模式及兩次流量前後都穩�
 
 本次短時採樣未發現足以確認的異常或泄漏；不構成長期無泄漏證明。建議下次做逐函數性能定位時保留**與出貨 APK build-id 完全匹配**的 unstripped ELF，並在固定溫度、重複輪次下採樣；這是證據質量建議，不是本輪改動。
 
-原始證據集中在 [`build-output/vpn-profile-20260928/`](../../build-output/vpn-profile-20260928/index.html)：每輪 `http-load*.jsonl`、`*.perf.data`、`*.perf.summary.json`、前後 `status/stat/threads/smaps/smaps_rollup/maps/meminfo`、電池與規則雜湊。最後 UI Stop Root generation 1784 並 force-stop 應用；[收尾證據](../../build-output/vpn-profile-20260928/closure/)顯示 `state=stopped`、無 VPP/`:runtime` 進程、無 NFQUEUE、無 Sakamoto mangle 規則，原規則 SHA 不變。主機 HTTP peer 已停止，設備臨時 perf 文件已移除；原自動亮度模式恢復，系統因自動亮度把保存值 44 自行調整為 40。歷史原資料保留，只記錄其正常累積雜湊變化。入口 34 個原有脏文件的逐文件雜湊保存在 `/tmp/sakamoto-vpn-profile-entry-dirty.json`；本任務未修改產品代碼或這些文件。
+原始證據集中在 `build-output/vpn-profile-20260928/` (`build-output/vpn-profile-20260928/index.html`)：每輪 `http-load*.jsonl`、`*.perf.data`、`*.perf.summary.json`、前後 `status/stat/threads/smaps/smaps_rollup/maps/meminfo`、電池與規則雜湊。最後 UI Stop Root generation 1784 並 force-stop 應用；收尾證據 (`build-output/vpn-profile-20260928/closure`)顯示 `state=stopped`、無 VPP/`:runtime` 進程、無 NFQUEUE、無 Sakamoto mangle 規則，原規則 SHA 不變。主機 HTTP peer 已停止，設備臨時 perf 文件已移除；原自動亮度模式恢復，系統因自動亮度把保存值 44 自行調整為 40。歷史原資料保留，只記錄其正常累積雜湊變化。入口 34 個原有脏文件的逐文件雜湊保存在 `/tmp/sakamoto-vpn-profile-entry-dirty.json`；本任務未修改產品代碼或這些文件。

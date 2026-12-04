@@ -31,7 +31,7 @@ capture/shared windows64 and native return frames256 are unchanged.
 ## Verification
 
 Raw evidence and executable verification scripts are in
-[`build-output/tcp-send64-default-20261022/`](../../build-output/tcp-send64-default-20261022/).
+`build-output/tcp-send64-default-20261022/` (`build-output/tcp-send64-default-20261022`).
 All builds reuse the established standalone HEV tree or Product persistent
 compilation caches. Published artifacts use separate output directories.
 
@@ -57,12 +57,12 @@ Existing assertions check exact committed bytes, expected buffer capacity,
 allocation/socket/session settlement on stop. Both profiles run with TCP batch
 and progress gating OFF; the final HEV cache is restored to the new default.
 
-Proofs: [default HEV](../../build-output/tcp-send64-default-20261022/hev-default-tests.log),
-[OFF HEV](../../build-output/tcp-send64-default-20261022/hev-off-tests.log),
-[Host repeat](../../build-output/tcp-send64-default-20261022/host-repeat-identity.json),
-[Android native repeat](../../build-output/tcp-send64-default-20261022/android-cache/result.json),
-[APK repeat](../../build-output/tcp-send64-default-20261022/apk-cache/result.json),
-and [packaging/legacy gates](../../build-output/tcp-send64-default-20261022/packaging-result.json).
+Proofs: default HEV (`build-output/tcp-send64-default-20261022/hev-default-tests.log`),
+OFF HEV (`build-output/tcp-send64-default-20261022/hev-off-tests.log`),
+Host repeat (`build-output/tcp-send64-default-20261022/host-repeat-identity.json`),
+Android native repeat (`build-output/tcp-send64-default-20261022/android-cache/result.json`),
+APK repeat (`build-output/tcp-send64-default-20261022/apk-cache/result.json`),
+and packaging/legacy gates (`build-output/tcp-send64-default-20261022/packaging-result.json`).
 
 The initial sandboxed HEV invocation could not open sockets/netlink; its raw
 failures are retained separately. The same fixtures passed after automatic
@@ -76,7 +76,7 @@ claims. No fresh VPP dependency stage was built.
 ## Frozen identities
 
 The Product source snapshot and per-file closure are in
-[Android build.json](../../build-output/tcp-send64-default-20261022/android/build.json),
+Android build.json (`build-output/tcp-send64-default-20261022/android/build.json`),
 with copied source and the pre-commit dirty diff alongside it. Documentation
 changes are not part of the Product source hash. The build started from
 `dbb472d4`; commit identity and Product source closure serve different purposes.
@@ -89,15 +89,15 @@ changes are not part of the Product source hash. The build started from
 | Exact Android plugin symbols | `4034a674467f2eee8111fab00477a60f33f2073f1249502b287436ea52302e17` |
 | Host plugin, unstripped publication | `c3aa95b06e4c855b7c3d986bb2b73aa3c8dede077f27ae6cd9c4fa5394a54dbe` |
 
-APK: [`android/apk/sakamoto-runtime-debug.apk`](../../build-output/tcp-send64-default-20261022/android/apk/sakamoto-runtime-debug.apk).
-Exact symbols: [`android/symbols/libproduct_core_plugin.so`](../../build-output/tcp-send64-default-20261022/android/symbols/libproduct_core_plugin.so).
+APK: `android/apk/sakamoto-runtime-debug.apk` (`build-output/tcp-send64-default-20261022/android/apk/sakamoto-runtime-debug.apk`).
+Exact symbols: `android/symbols/libproduct_core_plugin.so` (`build-output/tcp-send64-default-20261022/android/symbols/libproduct_core_plugin.so`).
 Stripping a temporary copy reproduces the APK plugin bytes exactly; the
-[symbol witness](../../build-output/tcp-send64-default-20261022/symbols.json)
+symbol witness (`build-output/tcp-send64-default-20261022/symbols.json`)
 records that comparison. Full native hashes are in `android/build.json` and
 Host publication hashes in `host-first-identity.json`.
 
 The old 32 KiB fbb5 artifact remains unchanged at
-[`s308-final-unified64-20261022/apk-cache-proof/first/sakamoto-runtime-debug.apk`](../../build-output/s308-final-unified64-20261022/apk-cache-proof/first/sakamoto-runtime-debug.apk),
+`s308-final-unified64-20261022/apk-cache-proof/first/sakamoto-runtime-debug.apk` (`build-output/s308-final-unified64-20261022/apk-cache-proof/first/sakamoto-runtime-debug.apk`),
 SHA-256 `fbb5cd3bf98ad2df0304572bbdcf564b485336f3f4e8cfb6b8f76a348169c1a2`.
 All 15 files in its original native stage were hashed before/after packaging
 checks and remained identical. Original APKs, matching symbols, raw device
@@ -110,5 +110,5 @@ Separate Spec and Standards reviews completed with zero remaining findings.
 The Spec review independently verified all 1,446 frozen-file hashes. Root
 independently confirmed the new APK identity and compared it with fbb5: only
 the Product plugin changed; the other 11 native libraries and DEX are
-byte-identical. [Review metadata](../../build-output/tcp-send64-default-20261022/reviews.json)
+byte-identical. Review metadata (`build-output/tcp-send64-default-20261022/reviews.json`)
 records the scoped clearance. No additional device or performance claim follows.

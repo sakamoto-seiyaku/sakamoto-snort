@@ -1,5 +1,7 @@
 # SAKAMOTO-204 — owner-local Completion Frame
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **PASS**, 2026-09-08, final generations 650/651. This task proves a single
 Root NFQUEUE lane and owner-local real IPv4 UDP completion. Cross-worker
 completion remains S205 work. No VPN readiness is added.

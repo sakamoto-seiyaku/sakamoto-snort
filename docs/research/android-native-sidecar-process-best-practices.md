@@ -111,7 +111,7 @@ NDK `Android.mk` 同时定义 `BUILD_EXECUTABLE` 和 `BUILD_SHARED_LIBRARY`，�
 
 `specialUse` 可覆盖没有现成类型但仍是有效用户可感知工作的场景，需要 `FOREGROUND_SERVICE_SPECIAL_USE` 和 service-level `<property>` 说明；它不是“允许任意后台 daemon”或“保证 child 存活”的权限。[FGS types: `specialUse`](https://developer.android.com/develop/background-work/services/fgs/service-types#special_use)。
 
-当前仓库 manifest 的 `minSdkVersion=31`、`targetSdkVersion=36`、`RuntimeService` 私有 `:runtime` 进程、`specialUse`、`FOREGROUND_SERVICE_SPECIAL_USE` 和 subtype property，与这条 FGS API 边界一致（见 [`app/android-runtime/src/main/AndroidManifest.xml`](../../app/android-runtime/src/main/AndroidManifest.xml:5)）。这只证明 manifest 方向合理；通知、启动时机、实际 `startForeground`、设备策略仍应在设备验收中验证。
+当前仓库 manifest 的 `minSdkVersion=31`、`targetSdkVersion=36`、`RuntimeService` 私有 `:runtime` 进程、`specialUse`、`FOREGROUND_SERVICE_SPECIAL_USE` 和 subtype property，与这条 FGS API 边界一致（见 [`app/android-runtime/src/main/AndroidManifest.xml`](../../app/android-runtime/src/main/AndroidManifest.xml#L5)）。这只证明 manifest 方向合理；通知、启动时机、实际 `startForeground`、设备策略仍应在设备验收中验证。
 
 ### 3.2 `android:process=":runtime"` 是控制面进程边界
 
@@ -275,12 +275,12 @@ Android 生命周期文档说明，系统可以在内存紧张时杀掉 app proc
 
 本次只调查，不改代码；以下是对当前实现的定位：
 
-- 当前 Product Core 启动路径 [`RuntimeService.java`](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java:817) 已经采用 A 的主要形状：从 `nativeLibraryDir` 取 VPP path，构造 argv/env，`ProcessBuilder.start()`，保留 `Process`，redirect stdout，并以 socket/VAPI readiness 连接。该路径不应重新引入 `process.pid()`。
-- 当前 [`ProductCoreLifecycle.java`](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductCoreLifecycle.java:1) 的 `UNKNOWN_PID` 与 PID-free Product Core 状态模型一致；若上层旧 schema 仍有数字字段，应明确其为“未提供/诊断兼容字段”，不读取伪 PID。
+- 当前 Product Core 启动路径 [`RuntimeService.java`](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java#L817) 已经采用 A 的主要形状：从 `nativeLibraryDir` 取 VPP path，构造 argv/env，`ProcessBuilder.start()`，保留 `Process`，redirect stdout，并以 socket/VAPI readiness 连接。该路径不应重新引入 `process.pid()`。
+- 当前 [`ProductCoreLifecycle.java`](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductCoreLifecycle.java#L1) 的 `UNKNOWN_PID` 与 PID-free Product Core 状态模型一致；若上层旧 schema 仍有数字字段，应明确其为“未提供/诊断兼容字段”，不读取伪 PID。
 - 历史 legacy/root `launchVpp` 曾使用 `/system/bin/sh -c`、`echo $$`、`exec` 和 `su 0 sh -c`。该分支已从当前 `RuntimeService` 移除；这些做法只能作为 Root profile 的历史 adapter/权限边界记录，不能作为普通 app-UID Product Core 的最佳实践证据。
-- 当前 manifest [`AndroidManifest.xml`](../../app/android-runtime/src/main/AndroidManifest.xml:5) 明确 `android:extractNativeLibs="true"`、`:runtime`、`specialUse` 和 `BIND_VPN_SERVICE`；这些满足 FGS/component/VPN 方向，但不替代真实 ELF launch 与 device proof。
-- 当前自定义构建脚本 [`build-debug-apk.sh`](../../app/android-runtime/scripts/build-debug-apk.sh:918) 把 VPP artifact 以 `libvpp_runtime.so` 放入 ABI native payload。由于 NDK 官方默认以 shared library 为主，必须在验收中确认这个文件实际上是可由 `execve` 启动的 ELF executable，而不是仅可 `dlopen` 的 library。
-- 当前产品域文档已规定一个由 `RuntimeService` 监督的 VPP runtime、Root/VPN profile 互斥；本报告沿用该边界，不引用已删除 C++/POC 作为实现来源。[功能闭合契约](../archived/adr-legacy/decisions/ANDROID_FUNCTIONAL_CLOSURE_CONTRACT.md:23)，[Android runtime README](../../app/android-runtime/README.md:13)。
+- 当前 manifest [`AndroidManifest.xml`](../../app/android-runtime/src/main/AndroidManifest.xml#L5) 明确 `android:extractNativeLibs="true"`、`:runtime`、`specialUse` 和 `BIND_VPN_SERVICE`；这些满足 FGS/component/VPN 方向，但不替代真实 ELF launch 与 device proof。
+- 当前自定义构建脚本 [`build-debug-apk.sh`](../../app/android-runtime/scripts/build-debug-apk.sh#L918) 把 VPP artifact 以 `libvpp_runtime.so` 放入 ABI native payload。由于 NDK 官方默认以 shared library 为主，必须在验收中确认这个文件实际上是可由 `execve` 启动的 ELF executable，而不是仅可 `dlopen` 的 library。
+- 当前产品域文档已规定一个由 `RuntimeService` 监督的 VPP runtime、Root/VPN profile 互斥；本报告沿用该边界，不引用已删除 C++/POC 作为实现来源。[功能闭合契约](../archived/adr-legacy/decisions/ANDROID_FUNCTIONAL_CLOSURE_CONTRACT.md#L23)，[Android runtime README](../../app/android-runtime/README.md#L13)。
 
 ## 10. 验收与仍需验证项
 

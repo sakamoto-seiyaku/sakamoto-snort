@@ -17,10 +17,10 @@ Product source SHA-256 is
 identical in the Host `build-output/t27-20260927/linux-build-final/build.json`
 and Android `pixel-build-final/build.json` witnesses. The installed APK is
 SHA-256 `c2154826e94dfbf3af919d0b0551a52163a6daf1ae130e26d4c6854dfb52f7a6`.
-The [independent final verifier](../../build-output/t27-20260927/verification-verified.json)
+The independent final verifier (`build-output/t27-20260927/verification-verified.json`)
 is `VALID`. Raw runs, copied controlled-test code, build inputs and earlier
 failed attempts remain under `build-output/t27-20260927/`.
-The [evidence index](../../build-output/t27-20260927/evidence-index.json)
+The evidence index (`build-output/t27-20260927/evidence-index.json`)
 rehashes 9,763 retained files with zero mismatches; its SHA-256 is
 `2512de0adee199df924121ba563a841db3b145dd353c9ddb2f2d0868be7a75ed`.
 All 34 unrelated dirty paths present at entry still match
@@ -71,7 +71,7 @@ The Linux source store similarly reports two gaps across its two process
 lifetimes. Expiration also removes the retained bucket range; no missing
 period between sparse buckets is claimed to be observed traffic loss.
 
-The [stopped-device readback](../../build-output/t27-20260927/device-readback-verified/summary.json)
+The stopped-device readback (`build-output/t27-20260927/device-readback-verified/summary.json`)
 is `PASS` at generation 1689: no runtime/VPP process or owned NFQUEUE hook,
 KernelSU grant intact, debug selector removed, installed APK attested, and
 ordinary SQLite integrity `ok`. The ordinary SQLite and predecessor JSON

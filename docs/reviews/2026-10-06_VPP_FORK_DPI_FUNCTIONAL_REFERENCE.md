@@ -32,29 +32,58 @@ SNI 之外有三类明确扩展空间：**更细的匹配对象**（协议、URL
 
 已有专项材料：[LPI／SNI 处理参考](2026-09-23_LPI_SNI_FORK_PROCESS_REVIEW.md)、[观测与导出边界](2026-09-15_OBSERVABILITY_VPP_FORK_RESEARCH.md)、[DNS 功能参考](2026-10-05_VPP_DNS_CAPABILITY_REFERENCE.md)。
 
-[A1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:574
-[A2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_qdpi_detector/stellar_qdpi_detector_node.c:111
-[A3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_appsketch/stellar_appsketch_node.c:326
-[H1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:422
-[H2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:480
-[H3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:1342
-[C1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:503
-[C2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:742
-[C3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_manipulation.c:2348
-[C4]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1121
-[C5]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1809
-[T1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:964
-[T2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:1005
-[T3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1187
-[O1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1202
-[O2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:637
-[O3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1260
-[O4]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1390
-[D1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1408
-[D2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:614
-[I1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:308
-[I2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:600
-[I3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:954
-[V1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2370
-[V2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/tls/tls_key_keeper.c:907
-[V3]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2469
+[A1]: #source-a1
+[A2]: #source-a2
+[A3]: #source-a3
+[H1]: #source-h1
+[H2]: #source-h2
+[H3]: #source-h3
+[C1]: #source-c1
+[C2]: #source-c2
+[C3]: #source-c3
+[C4]: #source-c4
+[C5]: #source-c5
+[T1]: #source-t1
+[T2]: #source-t2
+[T3]: #source-t3
+[O1]: #source-o1
+[O2]: #source-o2
+[O3]: #source-o3
+[O4]: #source-o4
+[D1]: #source-d1
+[D2]: #source-d2
+[I1]: #source-i1
+[I2]: #source-i2
+[I3]: #source-i3
+[V1]: #source-v1
+[V2]: #source-v2
+[V3]: #source-v3
+
+### 本地源码位置（原评审记录）
+
+- <a id="source-a1"></a>`A1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:574`
+- <a id="source-a2"></a>`A2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_qdpi_detector/stellar_qdpi_detector_node.c:111`
+- <a id="source-a3"></a>`A3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_appsketch/stellar_appsketch_node.c:326`
+- <a id="source-h1"></a>`H1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:422`
+- <a id="source-h2"></a>`H2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:480`
+- <a id="source-h3"></a>`H3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:1342`
+- <a id="source-c1"></a>`C1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:503`
+- <a id="source-c2"></a>`C2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:742`
+- <a id="source-c3"></a>`C3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_manipulation.c:2348`
+- <a id="source-c4"></a>`C4` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1121`
+- <a id="source-c5"></a>`C5` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1809`
+- <a id="source-t1"></a>`T1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:964`
+- <a id="source-t2"></a>`T2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:1005`
+- <a id="source-t3"></a>`T3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1187`
+- <a id="source-o1"></a>`O1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1202`
+- <a id="source-o2"></a>`O2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:637`
+- <a id="source-o3"></a>`O3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1260`
+- <a id="source-o4"></a>`O4` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:1390`
+- <a id="source-d1"></a>`D1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:1408`
+- <a id="source-d2"></a>`D2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/manipulation/http_proxy_doh.c:614`
+- <a id="source-i1"></a>`I1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:308`
+- <a id="source-i2"></a>`I2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:600`
+- <a id="source-i3"></a>`I3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_field_schema.c:954`
+- <a id="source-v1"></a>`V1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2370`
+- <a id="source-v2"></a>`V2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/tls/tls_key_keeper.c:907`
+- <a id="source-v3"></a>`V3` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_proxy/proxied_conn/proxied_conn.c:2469`

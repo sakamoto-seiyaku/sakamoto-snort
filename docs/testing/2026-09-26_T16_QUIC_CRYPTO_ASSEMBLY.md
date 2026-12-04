@@ -4,7 +4,7 @@
 extends the shared QUIC v1 client Initial SNI producer. The
 [contract](../interfaces/T16_QUIC_CRYPTO_ASSEMBLY.md) defines ownership,
 identity, bounds and downstream responsibility. The local
-[acceptance index](../../build-output/t16-20260926/acceptance-index.json)
+acceptance index (`build-output/t16-20260926/acceptance-index.json`)
 binds exact builds, source snapshots, traffic, readers and review evidence.
 
 ## Behavior and limits

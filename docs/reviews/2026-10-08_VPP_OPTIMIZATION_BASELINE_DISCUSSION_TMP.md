@@ -66,4 +66,4 @@ VPN ：4 × 5秒 = 20秒
 
 Root历史557／333Mbps队列失效，恢复后的176.43Mbps仍混有未入图accept，不能作为新B0。[Root恢复与边界](../testing/2026-09-28_ROOT_NFQUEUE_RECOVERY.md) 新基准压力达到旁路／容量／listener拐点时显示该事实，不将它包装成策略处理提升。
 
-已取得 [八组B0](../../build-output/pixel-quick-baseline-20261008-final/result.json) 与 [同窗火焰图](../../build-output/pixel-quick-baseline-20261008-graphs/index.html)，105.886秒通过，收尾stopped／VPP不存在／规则源不变。VPN固定UDP两worker约96%；Root单IPv4对端输入集中lane0，记录了实际不均衡而未宣称全worker饱和。Root未入图accept和新建组的容量miss仍是当前行为，成绩不包装成完整策略路径上限。没有实现产品优化，也不恢复TLS/SNI/QUIC、多档或三重复范围。
+已取得 八组B0 (`build-output/pixel-quick-baseline-20261008-final/result.json`) 与 同窗火焰图 (`build-output/pixel-quick-baseline-20261008-graphs/index.html`)，105.886秒通过，收尾stopped／VPP不存在／规则源不变。VPN固定UDP两worker约96%；Root单IPv4对端输入集中lane0，记录了实际不均衡而未宣称全worker饱和。Root未入图accept和新建组的容量miss仍是当前行为，成绩不包装成完整策略路径上限。没有实现产品优化，也不恢复TLS/SNI/QUIC、多档或三重复范围。

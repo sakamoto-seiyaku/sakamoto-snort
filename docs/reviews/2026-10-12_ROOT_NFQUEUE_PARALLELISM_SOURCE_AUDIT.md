@@ -27,7 +27,7 @@ limit. It is not proof of an already saturated CPU or measured lock contention.
 
 The retained dense B profile identifies kernel
 `6.1.134-android14-11-g66e758f7d0c0-ab13748739` in
-[its metadata](../../build-output/root-sendmmsg-20261012/runs/dense0-B/graphs/root-udp-fixed-hotspots.json).
+its metadata (`build-output/root-sendmmsg-20261012/runs/dense0-B/graphs/root-udp-fixed-hotspots.json`).
 The official Android Common commit corresponding to that suffix is
 `66e758f7d0c01a696c3a9db8929417e7403a1571`, tree
 `3af870e65f83f28194791550ffe26f13f58eb1c7`; its Makefile specifies 6.1.134.
@@ -53,10 +53,10 @@ on VPP thread 1, worker 0, CPU 1. Thread 2, worker 1, CPU 2 performs its selecte
 policy work and publishes completion back to the origin. All four lanes are
 configured and ready; only IPv4 lane 0 has captured packets in these windows.
 The before/after deltas are preserved in
-[thread-and-callchain.json](../../build-output/root-sendmmsg-20261012/parallelism-analysis/thread-and-callchain.json),
-with original [dense0-B CLI](../../build-output/root-sendmmsg-20261012/runs/dense0-B/after-cli.txt),
-[dense1-B CLI](../../build-output/root-sendmmsg-20261012/runs/dense1-B/after-cli.txt) and
-[dense2-B CLI](../../build-output/root-sendmmsg-20261012/runs/dense2-B/after-cli.txt).
+`build-output/root-sendmmsg-20261012/parallelism-analysis/thread-and-callchain.json`,
+with original dense0-B CLI (`build-output/root-sendmmsg-20261012/runs/dense0-B/after-cli.txt`),
+dense1-B CLI (`build-output/root-sendmmsg-20261012/runs/dense1-B/after-cli.txt`) and
+dense2-B CLI (`build-output/root-sendmmsg-20261012/runs/dense2-B/after-cli.txt`).
 
 | Lane | Family | Kernel queue | VPP worker/thread | Measured capture/verdict placement |
 | --- | --- | --- | --- | --- |
@@ -75,7 +75,7 @@ uses about 8.4%. The separate period-weighted cpu-clock profile gives worker 0
 about 88.1% of sampled process CPU. These are different estimators/windows and
 must not be combined or described as a CPU operating at 83.5% or 88.1% capacity.
 The derivation and window coverage are in the same
-[analysis artifact](../../build-output/root-sendmmsg-20261012/parallelism-analysis/thread-and-callchain.json).
+analysis artifact (`build-output/root-sendmmsg-20261012/parallelism-analysis/thread-and-callchain.json`).
 
 ## Kernel queue balance and CPU fanout
 
@@ -165,8 +165,8 @@ named sendmmsg does not emit an `NFNL_MSG_BATCH_BEGIN` transaction, and it does
 not become the same-verdict range operation `NFQNL_MSG_VERDICT_BATCH`. The
 NFNETLINK transaction-batch mutex path cannot be inferred from the syscall's
 batching name.
-[Product verdict construction](../../src/product/vpp/product_root_nfqueue_adapter.c:645),
-[Product sendmmsg window](../../src/product/vpp/product_root_nfqueue_adapter.c:1120),
+[Product verdict construction](../../src/product/vpp/product_root_nfqueue_adapter.c#L645),
+[Product sendmmsg window](../../src/product/vpp/product_root_nfqueue_adapter.c#L1120),
 [Android nfnetlink_rcv, lines 642–660](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/net/netfilter/nfnetlink.c#642).
 
 ## Product hook and ownership inspection
@@ -176,18 +176,18 @@ FD per lane, configures that queue, and assigns its file listener to that lane's
 worker. Lane mapping is `family_lane = lane_index % 2`, with worker equal to
 family_lane. Completion validates immutable origin lane, worker, generation and
 packet identity, and sends through that original lane FD.
-[Lane reset/open](../../src/product/vpp/product_root_nfqueue_adapter.c:1643),
-[Completion validation](../../src/product/vpp/product_root_nfqueue_adapter.c:943),
-[Supervisor ownership comment](../../src/product/vpp/product_root_nfqueue_adapter.c:1908).
+[Lane reset/open](../../src/product/vpp/product_root_nfqueue_adapter.c#L1643),
+[Completion validation](../../src/product/vpp/product_root_nfqueue_adapter.c#L943),
+[Supervisor ownership comment](../../src/product/vpp/product_root_nfqueue_adapter.c#L1908).
 
 RuntimeService constructs INPUT/OUTPUT TCP/UDP/Echo hooks with
 `--queue-balance 176:177` for IPv4 and `178:179` for IPv6, plus `--queue-bypass`.
 OUTPUT additionally selects the application UID. It does not add
 `--queue-cpu-fanout`. Native `NFQA_CFG_F_FAIL_OPEN` configuration is separate
 from the no-listener bypass rule flag.
-[Hook ranges](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java:5900),
-[productRootFamilyHooks](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java:5921),
-[Native queue flags](../../src/product/vpp/product_root_nfqueue_adapter.c:45).
+[Hook ranges](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java#L5900),
+[productRootFamilyHooks](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java#L5921),
+[Native queue flags](../../src/product/vpp/product_root_nfqueue_adapter.c#L45).
 
 CPU fanout does not itself violate per-packet origin-exclusive FD ownership:
 each packet can retain whichever origin lane actually received it. It does

@@ -1,5 +1,7 @@
 # SAKAMOTO-208 — owner-local FlowEntry and first-packet direction
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **PASS — 2026-09-08** for the S208 bounded owner-local FlowEntry
 increment. Final same-source artifacts pass **1,873 actual NFQUEUE packets**:
 Linux 936 packets / 56 processes and Pixel 937 packets / 55 traffic generations.

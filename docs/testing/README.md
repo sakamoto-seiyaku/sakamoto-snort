@@ -5,7 +5,16 @@ The former C++ daemon/model suite was removed by [ADR-0001](../adr/0001-arch-vpp
 
 ## Current acceptance entry
 
-Use the [current capability map](../current/README.md) to choose a dated report.
+For routine regression, run `tests/run-core-regression.sh --host` and
+`tests/run-core-regression.sh --pixel6a` from the repository root. See the
+[test guide](../../tests/README.md) for the exact coverage, device prerequisites
+and artifact overrides. Host contract results and Pixel smoke results are
+separate; neither is a release gate.
+
+Use the [current capability map](../current/README.md) to choose a dated report
+for broader qualification. Paths into `build-output/` in dated reports are
+local evidence identifiers, not files distributed with the repository. Older
+one-off device recipes are [archived](../../tests/archive/device-legacy-202612/README.md).
 No single report qualifies every later Product revision or release requirement.
 
 | Current topic | Qualification and limits |

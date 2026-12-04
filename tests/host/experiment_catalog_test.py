@@ -97,6 +97,7 @@ class ExperimentCatalogTest(unittest.TestCase):
         cmake = (ROOT / "CMakeLists.txt").read_text()
         self.assertNotIn('add_subdirectory(experiments', cmake)
         self.assertNotIn("s61-vpp-reference-inventory-contract-test.sh", cmake)
+        self.assertFalse((ROOT / "tests/android/s61-vpp-reference-inventory-contract-test.sh").exists())
 
 
 if __name__ == "__main__":

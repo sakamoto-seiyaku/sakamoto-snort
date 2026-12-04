@@ -46,6 +46,6 @@ process stop and distinguishes scaled Pixel ages from default 180-day Host
 clock-boundary verification.
 
 The final verifier is
-[`verification-verified.json`](../../build-output/t27-20260927/verification-verified.json)
+`build-output/t27-20260927/verification-verified.json`
 (`VALID`). The corresponding raw runs, failed attempts, controlled reproducer
 and source-bound build witnesses remain under `build-output/t27-20260927/`.

@@ -32,7 +32,7 @@ latency, invocation counts, lock waits or attainable savings. The B and scalar S
 the larger B percentage does not establish increased driver work. One B collector
 boundary remains incomplete, so this is diagnostic evidence, not a new qualified
 performance comparison.
-[Profile drilldown](../../build-output/root-packed-flame-followup-20261013/drilldown.json),
+Profile drilldown (`build-output/root-packed-flame-followup-20261013/drilldown.json`),
 [campaign limits](../testing/2026-10-11_ROOT_WHOLE_PATH_BATCH_EXPERIMENT.md#64-slot-completion-碰撞修复与延迟分段--2026-10-13).
 
 All nine fixed-address UDP windows captured and settled verdicts on lane 0,
@@ -40,13 +40,13 @@ although canonical policy owners split across two workers. Current configuration
 is four lanes, two per family; COPY_PACKET, requested range 65535 and kernel
 maximum 65531; flags UID_GID | FAIL_OPEN = 9; maxlen 1024. Hooks use queue balance
 176:177 / 178:179 plus bypass, without CPU fanout.
-[Adapter configuration](../../src/product/vpp/product_root_nfqueue_adapter.c:677),
-[hooks](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java:5921),
+[Adapter configuration](../../src/product/vpp/product_root_nfqueue_adapter.c#L677),
+[hooks](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java#L5921),
 [lane/hash audit](2026-10-12_ROOT_NFQUEUE_PARALLELISM_SOURCE_AUDIT.md).
 
 Primary common-kernel source is pinned to Android Common
 `66e758f7d0c01a696c3a9db8929417e7403a1571`; eleven decoded official files and hashes
-are retained in [the manifest](../../build-output/root-packed-flame-followup-20261013/primary-source/android-common-manifest.json).
+are retained in the manifest (`build-output/root-packed-flame-followup-20261013/primary-source/android-common-manifest.json`).
 Common APIs are portable candidates, but their availability and effective values
 still need capability checks on each supported device.
 
@@ -77,10 +77,10 @@ still need capability checks on each supported device.
    actual scheduler/epoll behavior. Longer batching may add delay; continuous
    busy polling can increase power. Compare dense, light and idle behavior.
    **Priority: first common experiment.**
-   [Receive budget](../../src/product/vpp/product_root_nfqueue_adapter.c:1482),
-   [ingress flush](../../src/product/vpp/product_root_nfqueue_adapter.c:1392),
+   [Receive budget](../../src/product/vpp/product_root_nfqueue_adapter.c#L1482),
+   [ingress flush](../../src/product/vpp/product_root_nfqueue_adapter.c#L1392),
    [worker notification latch](../../src/product/vpp/android/patches/0019-vpp-worker-notification-latch.patch),
-   [scheduler witnesses](../../build-output/root-verdict-slot-fix-20261012/diagnostic-groups.json).
+   scheduler witnesses (`build-output/root-verdict-slot-fix-20261012/diagnostic-groups.json`).
 
 2. **Exercise both existing NFQ queues with connection-stable placement.**
    IPv4 queue balance hashes sorted addresses and protocol, omitting ports.
@@ -126,7 +126,7 @@ still need capability checks on each supported device.
    exact evidence identity and Android firewall semantics; a sampled function's
    entire share is not an achievable-gain estimate. **Priority: pursue alongside
    the larger common-path experiments.**
-   [Matching disassembly](../../build-output/root-packed-flame-followup-20261013/record-match-disassembly.txt),
+   Matching disassembly (`build-output/root-packed-flame-followup-20261013/record-match-disassembly.txt`),
    [match construction](../../src/product/vpp/product_packet_graph.c),
    [accept traversal](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/net/netfilter/nf_queue.c#325).
 
@@ -150,8 +150,8 @@ still need capability checks on each supported device.
    **Priority: portable realistic-TCP prototype, after current UDP targets.**
    [Prequeue segmentation](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/net/netfilter/nfnetlink_queue.c#844),
    [checksum helper](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/net/netfilter/nfnetlink_queue.c#432),
-   [receive/truncation](../../src/product/vpp/product_root_nfqueue_adapter.c:1568),
-   [full IP parser](../../src/product/vpp/product_packet.c:254),
+   [receive/truncation](../../src/product/vpp/product_root_nfqueue_adapter.c#L1568),
+   [full IP parser](../../src/product/vpp/product_packet.c#L254),
    [later TX segmentation](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/net/core/dev.c#3740).
 
 5. **Maxlen and SO_RCVBUF are portable pressure controls, not driver-work
@@ -224,7 +224,7 @@ historical cumulative qdisc drops. Public BCM4389 source was retained at
 `de86f6ec77fd3ea86aba02b8c045a4f9fac69732`, whose .16 banner differs from this
 module's .21; it was mechanism research, not exact binary proof. Following the
 user's explicit direction, no driver tuning comparison is proposed.
-[Inventory](../../build-output/root-packed-flame-followup-20261013/device-config/result.json),
-[parameter values](../../build-output/root-packed-flame-followup-20261013/device-config/parameter-values.json),
-[LB readings](../../build-output/root-packed-flame-followup-20261013/device-config/wifi-lb-readings.json),
-[vendor-source manifest](../../build-output/root-packed-flame-followup-20261013/primary-source/bcm4389/source-manifest.json).
+Inventory (`build-output/root-packed-flame-followup-20261013/device-config/result.json`),
+parameter values (`build-output/root-packed-flame-followup-20261013/device-config/parameter-values.json`),
+LB readings (`build-output/root-packed-flame-followup-20261013/device-config/wifi-lb-readings.json`),
+vendor-source manifest (`build-output/root-packed-flame-followup-20261013/primary-source/bcm4389/source-manifest.json`).

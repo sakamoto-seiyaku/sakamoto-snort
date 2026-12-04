@@ -1,5 +1,7 @@
 # S239 W2 native UDP ownership and credit evidence
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 This record closes SAKAMOTO-239's W2 ownership/credit/lifecycle and notification
 correctness scope. On 2026-09-12 the user explicitly moved formal CPU/p99
 comparison into SAKAMOTO-248. This is not TCP, wake-performance, energy or

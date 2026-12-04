@@ -45,7 +45,7 @@ RTP/STUN and QUIC/SNI/domain. Two of its 60 additional rules are whole LPI
 predicates for SMTP and OpenVPN. They win in observe mode with declared DROP,
 actual ALLOW and correct historical explanation through revisions 2→4; the
 remaining 58 are nonmatching port rules. Its independent
-[supplemental oracle](../../build-output/t30-20260927/linux-supplement-f-verification.json)
+supplemental oracle (`build-output/t30-20260927/linux-supplement-f-verification.json`)
 joins socket peer commands/replies to native packet admissions, all four stable
 Flow identities, protocol facts, five maintained L7 labels, resource counters,
 rule windows and clean stop. The original T29 Linux packet oracle also passes
@@ -53,15 +53,15 @@ for its concurrent RTP/QUIC portion. The first supplemental attempt `e` retained
 an OpenVPN rule that lost to a higher-ranked negated RTP rule; the test workload
 priority was corrected for `f` without changing Product rule semantics.
 
-The [cost oracle](../../build-output/t30-20260927/cost-verification-final-c.json)
+The cost oracle (`build-output/t30-20260927/cost-verification-final-c.json`)
 checks the actual configuration counts, source and sampler hashes, artifact-bound
 packet verdicts, policy/Flow resources, parser and cache state, process samples,
-and settled stores. The [packet timing oracle](../../build-output/t30-20260927/packet-timing-final-b.json)
+and settled stores. The packet timing oracle (`build-output/t30-20260927/packet-timing-final-b.json`)
 pairs each selected native `s216` admit/terminal token and classifies its POST
 cache result: 219 paired RTP/QUIC packets in each matched Linux run, 119 in
 each Pixel profile and 245 across the four protocols in the supplemental run.
 Neither uses Product detection to generate the expected winner.
-The [evidence index](../../build-output/t30-20260927/evidence-index.json)
+The evidence index (`build-output/t30-20260927/evidence-index.json`)
 contains the raw campaigns, first attempts, logs and final stopped-device proof:
 2,010 files / 100,739,639 bytes, index SHA-256
 `c4db46054e0418fd6256f45c8ea0f0b70dbea8fd56929245583741d12be6224c`.
@@ -145,14 +145,14 @@ median full process/IPC times 29.776→29.695 ms; the four-flow run was
 28.494 ms. Those wall times include process startup and do not isolate matching.
 In the four-flow Linux run, SMTP (9 cold / 11 hot POST packets) had
 155.3/134.0 µs cold/hot admit→terminal medians, and OpenVPN's six cold POST
-packets had 143.6 µs median. The [supplemental oracle](../../build-output/t30-20260927/linux-supplement-f-verification.json)
+packets had 143.6 µs median. The supplemental oracle (`build-output/t30-20260927/linux-supplement-f-verification.json`)
 records SMTP LPI seven calls / 253 admitted bytes and SNI 76 work units,
 OpenVPN LPI six calls / 120 bytes and SNI 40 work units; both coexist with
 QUIC's 5,909 SNI work units, RTP's 1,336, two owner caches and the same
 published snapshots. These are current Product counters, while R2/R3/R4's
 separate ARM64 call-time samples remain their local detector-cost baselines.
 
-The [source-bound C cost helper](../../build-output/t30-20260927/compile-arm-run-d/result.json)
+The source-bound C cost helper (`build-output/t30-20260927/compile-arm-run-d/result.json`)
 uses the current `product_rule_config_activate` implementation on the exact
 saved 4/1, 64/65 port-scale and 64/65 four-protocol rule sources. It times
 native validation, effective expansion, policy compile, domain build, hash and
@@ -174,7 +174,7 @@ Host was 35.1/37.4/40.5 ns. These nonmonotonic short-run results reflect
 clock/cache/order noise and query shape. The helper is compiler-core and
 matcher evidence on the actual phone CPU, not a VPP packet-path or end-to-end
 application latency claim. The per-query figures include assertions and
-signature accumulation inside the same loop. Its [Host companion](../../build-output/t30-20260927/compile-host-run-d/result.json)
+signature accumulation inside the same loop. Its Host companion (`build-output/t30-20260927/compile-host-run-d/result.json`)
 preserves the same source/case hashes; T10's wider plan-shape regressions remain
 the relevant independent counterexamples.
 
@@ -245,11 +245,11 @@ Rust policy file; the current `android-runtime-contract-test.sh` passes. The
 first final stopped-device readback found a cached `:runtime` process after the
 service had stopped; `dumpsys activity services` showed no active service.
 After package force-stop, the strict readback
-[`PASS`](../../build-output/t30-20260927/device-readback-after-force-stop/summary.json)
+`PASS` (`build-output/t30-20260927/device-readback-after-force-stop/summary.json`)
 at generation 1763 found no VPP/service/hooks/selector, exact installed
 APK/native, intact KernelSU grant, SQLite integrity `ok`, and all 1,575
 pre-existing nonmetadata rows plus ordinary DB/JSON hashes unchanged. The
-[last readback](../../build-output/t30-20260927/device-readback-after-cost/summary.json)
+last readback (`build-output/t30-20260927/device-readback-after-cost/summary.json`)
 reconfirmed that state after the temporary ARM64 compiler helper was removed.
 
 Full current gates: CTest 51/51, Rust 73 passed / three ignored, and Android

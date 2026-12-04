@@ -1,8 +1,8 @@
 # Historical test/tool records
 
-The [pre-VPP bundle](pre-vpp/README.md) and [retired contracts](retired-contracts/README.md)
-are history only. Neither is registered in
-root CMake and must not be used for present Product acceptance.
+The [pre-VPP bundle](pre-vpp/README.md), [retired contracts](retired-contracts/README.md)
+and [legacy device scripts](device-legacy-202612/README.md) are history only.
+They are not registered in root CMake or used for current Product acceptance.
 
 Current test navigation: [test source map](../README.md) and
 [testing evidence](../../docs/testing/README.md). The removed C++ product/model

@@ -1,5 +1,7 @@
 # S241: VPN policy bypass and transport failure boundaries
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Executed on 2026-09-12 for SAKAMOTO-241, using the current VPP-native C
 Product and real owner-local HEV/lwIP TCP/UDP. This is fault/recovery evidence,
 not release readiness, underlay migration, or a throughput/p99 qualification.

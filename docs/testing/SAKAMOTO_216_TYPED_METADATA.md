@@ -1,5 +1,7 @@
 # SAKAMOTO-216 — typed ordinary-graph metadata
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **PASS**, 2026-09-08, final artifact run generation 645. Scope: Android Pixel Root,
 IPv4 UDP, one NFQUEUE lane, ExecutionOwner equal to arrival worker. TCP/ICMP,
 IPv6 and unavailable-L4 coverage below uses explicitly labeled `GRAPH_INJECTED`

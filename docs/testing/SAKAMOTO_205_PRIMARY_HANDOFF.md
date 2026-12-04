@@ -1,5 +1,7 @@
 # SAKAMOTO-205 — single-lane remote Primary Handoff
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **functional PASS**, 2026-09-08, generations 657/658. Scope is real
 Pixel Root NFQUEUE, one app-UID IPv4 UDP OUTPUT lane on logical worker 0.
 Owner-local and one-hop remote-owner completion are proven. This is not a

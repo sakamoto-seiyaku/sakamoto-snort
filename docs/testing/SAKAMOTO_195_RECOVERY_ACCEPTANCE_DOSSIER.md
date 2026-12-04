@@ -1,5 +1,7 @@
 # SAKAMOTO-195 Recovery Acceptance Dossier
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 > **S200 correction, 2026-09-07:** This is a historical dossier, not current product closure. S180–S185 and the VPN portions of S192/S196 ran a handcrafted packet-to-socket bridge with no HEV/lwIP. Their recorded PASS values prove only those narrow POC cases; the `vpn-tun-hev-lwip` identity was incorrect. VPN Foundation and the seven-card/product-release closure are **NOT PROVEN** by these results. Root/shared-policy evidence keeps its documented scope. The implementation and historical test recipes are isolated under `experiments/handcrafted-direct-bridge/`; ordinary product VPN is unavailable until the actual ADR-0007 Flow Stack is implemented and accepted. Raw logs and their hashes remain unchanged. All “current-head” and “Done” statements below describe their original date and are superseded by this correction for product claims.
 
 Date: 2026-09-01

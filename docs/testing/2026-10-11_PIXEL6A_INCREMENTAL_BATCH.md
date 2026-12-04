@@ -18,9 +18,9 @@ B3：再增加 Root／TUN 本回调入口 frame 聚合。每轮是累积版本�
 Root 固定 TCP 波动范围 149–466 Mbps，最终 311 Mbps 与 B0 接近，不能将对前一轮的
 大幅回升归因于入口聚合。实验曾将 frame/helper 调用组织改为批量，端点收益尚未证实，因此该改动不保留在当前实现。
 
-[完整比较表及 JSON](../../build-output/pixel-batch-incremental-20261011/comparison/index.html)、
-[构建及运行资格清单](../../build-output/pixel-batch-incremental-20261011/qualification.json)、
-[包含端点、归因、容量、CPU 与延迟的资格样本](../../build-output/pixel-batch-incremental-20261011/qualified-scores.json)。
+完整比较表及 JSON (`build-output/pixel-batch-incremental-20261011/comparison/index.html`)、
+构建及运行资格清单 (`build-output/pixel-batch-incremental-20261011/qualification.json`)、
+包含端点、归因、容量、CPU 与延迟的资格样本 (`build-output/pixel-batch-incremental-20261011/qualified-scores.json`)。
 
 下表为端点交付 Mbps；只有 TCP-new 行使用成功完成 CPS。UDP-new 的交付来自许多
 新 tuple 的尝试，不能当作全部已建立／被策略处理的会话吞吐。
@@ -86,7 +86,7 @@ timeout、错误与窗口结束取消仍在 client JSON 单独记账。表中 p9
 八组各 5 秒、199 Hz 同窗 profiling 和完整入口 120 秒 deadline。
 各次正常清理，失败记录独立保留；不将未完成运行并入性能比较。
 
-产物根目录：[逐项构建及验证记录](../../build-output/pixel-batch-incremental-20261011/)。
+产物根目录：逐项构建及验证记录 (`build-output/pixel-batch-incremental-20261011`)。
 进入本轮前的源码、既有 dirty diff 和 SHA 已保存于 `before/`、
 `before-worktree.diff`、`before-source-sha256.json`，后续只记录本轮新增改动。
 
@@ -101,9 +101,9 @@ payload 保留 B0 的逐字节内容，APK assembler 使用既有 `--apk-only` �
   所有原包到唯一 terminal next。Flow Stack return callback 仍使用原即时 native
   scheduling；原包不在循环中释放。生产 native 构建、APK payload 比对和既有
   `product_vpp_contract.sh` 通过。真机八组完成，耗时 **105.775 秒**，errors 空；
-  [原始结果](../../build-output/pixel-batch-incremental-20261011/B1/run/result.json)、
-  [与 B0 比较](../../build-output/pixel-batch-incremental-20261011/B1/comparison/index.html)、
-  [逐组火焰图索引](../../build-output/pixel-batch-incremental-20261011/B1/graphs/index.json)。
+  原始结果 (`build-output/pixel-batch-incremental-20261011/B1/run/result.json`)、
+  与 B0 比较 (`build-output/pixel-batch-incremental-20261011/B1/comparison/index.html`)、
+  逐组火焰图索引 (`build-output/pixel-batch-incremental-20261011/B1/graphs/index.json`)。
   VPN 固定 TCP／UDP 交付相对 B0 为 −1.67%／−1.30%，新 TCP 完成率 +2.74%；
   新 TCP VPP CPU 同时从 4.93 s 增到 6.39 s，不能报告为明确效率提升。
   Root TCP 固定交付 +17.89%，但该路径不执行本次改动，作为跨日快速测量的波动提示。
@@ -119,8 +119,8 @@ payload 保留 B0 的逐字节内容，APK assembler 使用既有 `--apk-only` �
 - B2 第一轮：入口完成八组，原工具输出 `COMPLETE`／105.372 s，但 Root 新 TCP
   有 11,848 次端点完成，VPP Flow creates、CPU 与捕获计数增量均为零；固定 UDP
   的 CPU 也在窗口后段停止。此轮标为 **INVALID_CAPTURE**，保留于
-  [原始异常记录](../../build-output/pixel-batch-incremental-20261011/B2/run-invalid-capture/result.json)，
-  [有效性判断](../../build-output/pixel-batch-incremental-20261011/B2/run-validity.json)。
+  原始异常记录 (`build-output/pixel-batch-incremental-20261011/B2/run-invalid-capture/result.json`)，
+  有效性判断 (`build-output/pixel-batch-incremental-20261011/B2/run-validity.json`)。
   native 仍显示 lane ready、债务为零，这些状态不能替代实际捕获进展。此轮成绩
   不用于判断批处理收益；当时证据没有确定故障根因，后续取证与修正见下文。
 - 测量工具修正：使用原有 before/after CLI 检查 Root generation 与 datagrams
@@ -131,7 +131,7 @@ payload 保留 B0 的逐字节内容，APK assembler 使用既有 `--apk-only` �
 - 短复现：同一 B2 新开正常 Root 生命周期，250 ms TCP 暖机 → 5 s UDP 固定
   → 1 s TCP 新建均有捕获进展；新 TCP 完成 1,735 次。内核队列／hook 读回与
   图内债务已保留于
-  [诊断记录](../../build-output/pixel-batch-incremental-20261011/capture-repro-B2-1791702628601322208/result.json)。
+  诊断记录 (`build-output/pixel-batch-incremental-20261011/capture-repro-B2-1791702628601322208/result.json`)。
   原异常未在此短循环复现，不能据此给根因定性。随后对同一 APK、同一固定配置
   重跑 B2 完整基准；第 3 项此时仍未修改。
 - B2 重跑准备：一次因旧手机目录已存在而在测量前停止（1.240 s，0 组），一次
@@ -140,8 +140,8 @@ payload 保留 B0 的逐字节内容，APK assembler 使用既有 `--apk-only` �
   捕获计数、清理债务；新 TCP 完成 294／1,548 次。它们属于诊断，窗口不同，
   不加入性能表；内核队列与 hook 均有原始读回，当时未确定异常根因。
 - B2 有效重跑：同一 APK、原固定参数八组完成，**105.375 s**，errors 空，
-  [原始结果](../../build-output/pixel-batch-incremental-20261011/B2/run/result.json)、
-  [B0／B1／B2 比较](../../build-output/pixel-batch-incremental-20261011/B2/comparison/index.html)。
+  原始结果 (`build-output/pixel-batch-incremental-20261011/B2/run/result.json`)、
+  B0／B1／B2 比较 (`build-output/pixel-batch-incremental-20261011/B2/comparison/index.html`)。
   VPN 固定 TCP 102.90 Mbps、固定 UDP 240.02 Mbps、TCP-new 953.04 CPS，
   相对 B1 约 −0.24%、−0.48%、−4.65%。Root 固定 TCP 465.88 Mbps、固定 UDP
   356.51 Mbps，方向相反，当前单次快测没有一致收益证据。
@@ -155,7 +155,7 @@ payload 保留 B0 的逐字节内容，APK assembler 使用既有 `--apk-only` �
   一次性 listener fault。回调返回前 flush 的 frame 仍完成该 packet 的 verdict
   syscall（result=32／errno=0），本代 ready mask、buffer、obligation、handoff、
   completion frames 全部归零，residue clean，规则 SHA 不变。
-  [证据](../../build-output/pixel-batch-incremental-20261011/B3/ingress-fault/result.json)
+  证据 (`build-output/pixel-batch-incremental-20261011/B3/ingress-fault/result.json`)
   记录 generation 1839；故障原因显示 lane errno 9 属预期注入，随后正常停机。
   完整 B3 基准此后单独运行。
 - B3 初版基准：Root 固定 TCP 418.82 Mbps 后，固定 UDP 全窗口无接收计数进展，
@@ -196,33 +196,33 @@ payload 保留 B0 的逐字节内容，APK assembler 使用既有 `--apk-only` �
   C/H 输入及其依赖明确重编，payload 校验仅 Product 插件变化。第一次正确构建
   的测量在暖机停止（0 组），随后同一 APK 重跑八组完成 **105.034 s**，errors 空，
   Root 捕获守卫、两个正常 Root 生命周期零债务与最终规则身份检查全部通过。
-  [原始结果](../../build-output/pixel-batch-incremental-20261011/B2r-final/run/result.json)、
-  [隔离比较](../../build-output/pixel-batch-incremental-20261011/B2r-final/comparison/index.html)。
+  原始结果 (`build-output/pixel-batch-incremental-20261011/B2r-final/run/result.json`)、
+  隔离比较 (`build-output/pixel-batch-incremental-20261011/B2r-final/comparison/index.html`)。
   这支持恢复后的实际捕获仍可推进；一次完整通过不构成长期可靠性证明，也不能
   将此前每次异常均归为同一原因。
 - 最终入口版本 `B3-final2/`：在上述有效测量完成后重新加入 B3 的同一 entry
   实现，并保留完全相同的 Root 恢复修正。源码与 binary 均含 batch API，native
   编译日志确认 graph、Root、TUN 重新编译；classes.dex 与其余 11 个 native
   payload 仍与 B0 相同。真机八组完成 **105.444 s**，errors 空，Root 捕获与最终清理／规则守卫通过。
-  [最终原始结果](../../build-output/pixel-batch-incremental-20261011/B3-final2/run/result.json)。
+  最终原始结果 (`build-output/pixel-batch-incremental-20261011/B3-final2/run/result.json`)。
 
 ## 最终同窗火焰图
 
 最终各组保留实际窗口内 perf 数据、匹配的 unstripped Product ELF 与交互火焰图。
-[按采样 period 加权的原始分析](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/period-analysis.json)
-由 [离线脚本](../../build-output/pixel-batch-incremental-20261011/analyze-final-perf.py) 产生，
+按采样 period 加权的原始分析 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/period-analysis.json`)
+由 离线脚本 (`build-output/pixel-batch-incremental-20261011/analyze-final-perf.py`) 产生，
 没有追加设备负载或改动发生器。以下 inclusive 份额包含嵌套调用，**不能相加**。
 
 | 最终窗口 | kernel period 份额 | 主要调用链证据 | 火焰图 |
 | --- | ---: | --- | --- |
-| Root TCP fixed | 83.71% | sendto 67.56% → netlink_sendmsg → NFQUEUE verdict/reinject | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-tcp-fixed-flamegraph.html) |
-| Root UDP fixed | 74.95% | sendto 62.34%，nf_reinject 44.01% 为同链重叠 | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-udp-fixed-flamegraph.html) |
-| Root TCP new | 84.43% | sendto 77.68%，netlink_sendmsg 72.54% 为同链重叠 | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-tcp-new-flamegraph.html) |
-| Root UDP new | 83.94% | sendto 70.63%，nf_reinject 53.33% 为同链重叠 | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-udp-new-flamegraph.html) |
-| VPN TCP fixed | 65.01% | write 46.94% → tun_chr_write_iter 42.26% | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-tcp-fixed-flamegraph.html) |
-| VPN UDP fixed | 55.41% | __sendmsg 38.29%，仍有 HEV／socket 发送链 | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-udp-fixed-flamegraph.html) |
-| VPN TCP new | 70.90% | write 21.46% → tun_chr_write_iter 18.66% | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-tcp-new-flamegraph.html) |
-| VPN UDP new | 39.83% | vlib_file_poll 28.78%，udp_input 16.62% | [打开](../../build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-udp-new-flamegraph.html) |
+| Root TCP fixed | 83.71% | sendto 67.56% → netlink_sendmsg → NFQUEUE verdict/reinject | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-tcp-fixed-flamegraph.html`) |
+| Root UDP fixed | 74.95% | sendto 62.34%，nf_reinject 44.01% 为同链重叠 | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-udp-fixed-flamegraph.html`) |
+| Root TCP new | 84.43% | sendto 77.68%，netlink_sendmsg 72.54% 为同链重叠 | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-tcp-new-flamegraph.html`) |
+| Root UDP new | 83.94% | sendto 70.63%，nf_reinject 53.33% 为同链重叠 | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/root-udp-new-flamegraph.html`) |
+| VPN TCP fixed | 65.01% | write 46.94% → tun_chr_write_iter 42.26% | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-tcp-fixed-flamegraph.html`) |
+| VPN UDP fixed | 55.41% | __sendmsg 38.29%，仍有 HEV／socket 发送链 | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-udp-fixed-flamegraph.html`) |
+| VPN TCP new | 70.90% | write 21.46% → tun_chr_write_iter 18.66% | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-tcp-new-flamegraph.html`) |
+| VPN UDP new | 39.83% | vlib_file_poll 28.78%，udp_input 16.62% | 打开 (`build-output/pixel-batch-incremental-20261011/B3-final2/graphs/vpn-udp-new-flamegraph.html`) |
 
 入口／节点 frame 聚合没有改变 NFQUEUE verdict syscall、TUN write 或 HEV socket
 发送合同。这些路径仍占较大份额，与本轮缺少明确端点提升相符，但采样份额本身
@@ -239,13 +239,13 @@ B0 的插件是 stripped，不能将旧 unknown 样本强行归入该函数做�
   相同的入口 wrapper，仅另加已隔离的 ENOBUFS 修正，没有重复整套故障活动。
 - 最终八组均通过捕获检查；两个正常 Root 生命周期分别验证 native 零债务及
   residue clean，最后独立读回确认 stopped、mayBeActive=false、无 VPP 进程。
-  [最终身份审计](../../build-output/pixel-batch-incremental-20261011/final-device-audit/result.json)
+  最终身份审计 (`build-output/pixel-batch-incremental-20261011/final-device-audit/result.json`)
   检查 app UID、规则、发生器和安装 APK，源码与最终构建快照一致。
 - 最终 APK 为
-  [B3-final2](../../build-output/pixel-batch-incremental-20261011/B3-final2/apk/sakamoto-runtime-debug.apk)，
+  B3-final2 (`build-output/pixel-batch-incremental-20261011/B3-final2/apk/sakamoto-runtime-debug.apk`)，
   SHA256 `3debabe2a1a552aa15262084be807bbb2bf9055af9870b47f832c60ad9a9cbea`，
   在实验结束时曾安装到 Pixel，现已被下文的 R0-recovery 撤回版本替换。仅停止本轮拥有的 LAN peer；手机规则未修改。
-- [累计补丁](../../build-output/pixel-batch-incremental-20261011/final-increment.patch)
+- 累计补丁 (`build-output/pixel-batch-incremental-20261011/final-increment.patch`)
   对照进入本轮时的工作树，不把先前 Android Root fault／runtime 等修改归入本轮。
   保留全部失败与失效产物，没有创建 Plane 任务或提交 git commit。
 
@@ -263,16 +263,16 @@ rate sweep、热稳态活动或整机能耗验收；每个合格版本只取一�
   逐字节恢复为本轮入口快照，撤回 egress、policy 及 callback-local frame 改动。
 - Root adapter 同样恢复入口快照，再保留独立的 ENOBUFS 恢复修正。相对于本轮
   入口快照，仅留下这一个恢复分支；原有 Root fault/runtime 改动仍保留。
-  [源码撤回证明](../../build-output/pixel-batch-incremental-20261011/rollback/source-proof.json)、
-  [仅保留的产品补丁](../../build-output/pixel-batch-incremental-20261011/rollback/retained-product-change.patch)。
+  源码撤回证明 (`build-output/pixel-batch-incremental-20261011/rollback/source-proof.json`)、
+  仅保留的产品补丁 (`build-output/pixel-batch-incremental-20261011/rollback/retained-product-change.patch`)。
 - 重建并安装
-  [R0-recovery APK](../../build-output/pixel-batch-incremental-20261011/R0-recovery/apk/sakamoto-runtime-debug.apk)，
+  R0-recovery APK (`build-output/pixel-batch-incremental-20261011/R0-recovery/apk/sakamoto-runtime-debug.apk`)，
   SHA256 `d4aab5dbeecab3cfabc204de29212da45f78be65227abfea4201df6b88228974`。
   源码／binary 均无新增 batch API，classes.dex 与另 11 个 native payload 仍与 B0
   相同。安装保留 app UID、规则与已上传 helper。
 - Root 与普通 VPN 正常启动／停止各一次通过；Root native 债务全零、residue clean；
   最后 stopped、无 VPP，安装 APK／源码／UID／规则／helper 身份通过。
-  [撤回烟测](../../build-output/pixel-batch-incremental-20261011/rollback/runtime-valid/result.json)。
+  撤回烟测 (`build-output/pixel-batch-incremental-20261011/rollback/runtime-valid/result.json`)。
   初次烟测脚本读取了不存在的日志路径，正常停止后保留失败记录；修正为现有
   `s242-last-stop.log` 后完成两模式验证。这是检查脚本修正，没有追加性能样本。
 - 原始测量、火焰图、构建失败、无捕获和错配对象证据继续留存；捕获资格守卫与
@@ -283,7 +283,7 @@ rate sweep、热稳态活动或整机能耗验收；每个合格版本只取一�
 这里区分框架已经做的工作与产品 node 调用方式，避免再次把减少 helper 调用
 写成完整机制优化。实际核对使用本产品固定 VPP pin
 `9258530f3804a152578ce11cc7c8a1e9eab88ed0`，并逐字节对照其 Git HEAD；
-[一手源码身份](../../build-output/pixel-batch-incremental-20261011/rollback/vpp-mechanism-sources.json)。
+一手源码身份 (`build-output/pixel-batch-incremental-20261011/rollback/vpp-mechanism-sources.json`)。
 
 | 层次 | 当前事实 | 没有充分使用的机制 |
 | --- | --- | --- |

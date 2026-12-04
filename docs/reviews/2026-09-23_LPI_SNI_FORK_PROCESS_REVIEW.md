@@ -8,7 +8,7 @@
 
 ## 1. 正常路径已有明确实现
 
-Session Manager 先建立 / 更新 session、方向及 TCP 状态，并将可取得的连续 TCP segments 挂到包上；进入 session feature arc 后，LPI 位于各 decoder 前面，scanner / appsketch 等结果处理位于 security enforcer 前面。[session 与 segment](</home/js/backup/backup/Git/vpp/src/plugins/stellar_session_manager/session_manager_node.c:435>)、[feature 顺序](</home/js/backup/backup/Git/vpp/src/plugins/stellar_session_manager/session_manager_feature_order.c:5>)
+Session Manager 先建立 / 更新 session、方向及 TCP 状态，并将可取得的连续 TCP segments 挂到包上；进入 session feature arc 后，LPI 位于各 decoder 前面，scanner / appsketch 等结果处理位于 security enforcer 前面。session 与 segment (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_session_manager/session_manager_node.c:435`)、feature 顺序 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_session_manager/session_manager_feature_order.c:5`)
 
 简化流程如下。它只展示职责顺序，不是当前产品必须复建的固定节点表：
 
@@ -25,7 +25,7 @@ flowchart TD
     G --> H
 ```
 
-图中两类 decoder 按实际协议标签进入。**LPI 与 TLS 的输入不同**：LPI 直接读取当前包的 L4 payload 特征，并不先把整条 TCP 字节流交给 LPI；TLS 才消费 Session Manager 给出的连续 segments。[LPI 输入](</home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:574>)、[TLS 输入](</home/js/backup/backup/Git/vpp/src/plugins/stellar_tls_decoder/stellar_tls_decoder.c:771>)
+图中两类 decoder 按实际协议标签进入。**LPI 与 TLS 的输入不同**：LPI 直接读取当前包的 L4 payload 特征，并不先把整条 TCP 字节流交给 LPI；TLS 才消费 Session Manager 给出的连续 segments。LPI 输入 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:574`)、TLS 输入 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_tls_decoder/stellar_tls_decoder.c:771`)
 
 ## 2. LPI 的逐包过程、结果与停止条件
 
@@ -35,17 +35,17 @@ flowchart TD
 4. 一般有效协议结果使 `stop_detect=1`；隧道 / NAT、RDP / RTP / RTCP、SMTP / IMAP / POP3 / FTP / XMPP 等明确例外允许继续猜测。
 5. 没有有效映射结果时，可在后续有 payload 的包上继续尝试；检测次数达到配置上限后不再调用 detector。fork 默认上限 20 个检测包，结果数组最多 8 项；数组满只拒绝追加，不能与 `stop_detect` 混为同一个条件。
 
-依据：[特征更新与猜测 / 停止条件](</home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_core.c:268>)、[20 / 8 常量](</home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:144>)、[去重追加与逐包处理](</home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:550>)、[AppID → 标签](</home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:81>)。
+依据：特征更新与猜测 / 停止条件 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_core.c:268`)、20 / 8 常量 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:144`)、去重追加与逐包处理 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:550`)、AppID → 标签 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:81`)。
 
 这些常量只说明 fork 已有有界尝试方法，不成为手机产品默认。例外继续识别也不等于能解封装任意隧道；本产品首版隧道内解析范围不变。
 
-**停止检测与状态释放分开。** 所检查包装层在 stop / 检测预算耗尽后保留上下文和已发布结果，session exdata 清理时才释放 detector context；没有看到在检测预算耗尽处发布一个结构化的“最终 Unknown”结果。无 AppID 时出现的 `UNKNOWN` 是结束时 debug JSON 的显示值，不能当作已发布给规则的可比较终态。[清理与 JSON](</home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:365>)
+**停止检测与状态释放分开。** 所检查包装层在 stop / 检测预算耗尽后保留上下文和已发布结果，session exdata 清理时才释放 detector context；没有看到在检测预算耗尽处发布一个结构化的“最终 Unknown”结果。无 AppID 时出现的 `UNKNOWN` 是结束时 debug JSON 的显示值，不能当作已发布给规则的可比较终态。清理与 JSON (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_plugin.c:365`)
 
-fork 的协议结果还经 appsketch 消费：新 AppID 的 tag 触发读取累计数组。不能笼统称作所有 LPI 结果均由 SNI scanner 发布。[appsketch 接入](</home/js/backup/backup/Git/vpp/src/plugins/stellar_appsketch/stellar_appsketch_node.c:178>)
+fork 的协议结果还经 appsketch 消费：新 AppID 的 tag 触发读取累计数组。不能笼统称作所有 LPI 结果均由 SNI scanner 发布。appsketch 接入 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_appsketch/stellar_appsketch_node.c:178`)
 
 ## 3. TLS SNI 的具体过程
 
-TLS node 需要 `TCP_SEGMENT` 与 `L7PROTO_TLS` 标签。TLS decoder 在 session 上保存解析状态，读取 segments，组装 TLS record 和 handshake；完整 ClientHello 才交给公共解析器。成功产生 ClientHello 消息，失败产生 malformed ClientHello 消息。scanner 对合法 ClientHello 发布 SNI，并能区分“此完整 hello 没有 SNI”与 malformed；数据尚未收齐时没有完整 ClientHello 消息，不能提前判断无 SNI。[TLS node](</home/js/backup/backup/Git/vpp/src/plugins/stellar_tls_decoder/stellar_tls_decoder_node.c:558>)、[ClientHello 完成](</home/js/backup/backup/Git/vpp/src/plugins/stellar_tls_decoder/stellar_tls_decoder.c:460>)、[scanner](</home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:1005>)
+TLS node 需要 `TCP_SEGMENT` 与 `L7PROTO_TLS` 标签。TLS decoder 在 session 上保存解析状态，读取 segments，组装 TLS record 和 handshake；完整 ClientHello 才交给公共解析器。成功产生 ClientHello 消息，失败产生 malformed ClientHello 消息。scanner 对合法 ClientHello 发布 SNI，并能区分“此完整 hello 没有 SNI”与 malformed；数据尚未收齐时没有完整 ClientHello 消息，不能提前判断无 SNI。TLS node (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_tls_decoder/stellar_tls_decoder_node.c:558`)、ClientHello 完成 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_tls_decoder/stellar_tls_decoder.c:460`)、scanner (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:1005`)
 
 **LPI 已经识别出 TLS 并停止猜协议，不会因此停止 TLS/SNI 解析。** session 上的累计协议标签仍可在后续有 payload 的包上提供给 decoder。另一方面，fork 的 TLS decoder 还解析 ServerHello、证书等内容，取得 SNI 不代表整个 TLS decoder 立即退出；本产品只做已定消费者所需的解析，不能直接继承其完整工作范围。
 
@@ -53,7 +53,7 @@ TLS node 需要 `TCP_SEGMENT` 与 `L7PROTO_TLS` 标签。TLS decoder 在 session
 
 QUIC 标签触发 UDP decoder；探测支持的版本后，受保护 Initial 路径执行头部保护移除 / 解密，并收集 CRYPTO 数据，再使用公共 TLS ClientHello 解析器。数据不完整时可返回 `CHLO_NOT_COMPLETED`；取得 SNI 后把 session-owned 的 QUIC 信息挂到当前包，scanner 发布 `QUIC_SNI`。一旦信息已发布或 session 被标为忽略，后续路径跳过重复解析；packet / payload 预算超限会设置忽略状态。
 
-依据：[QUIC node 入口](</home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder_node.c:209>)、[Initial 处理](</home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder.c:911>)、[ClientHello 解析](</home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder.c:377>)、[预算及发布](</home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder.c:1049>)、[scanner](</home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:3338>)。
+依据：QUIC node 入口 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder_node.c:209`)、Initial 处理 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder.c:911`)、ClientHello 解析 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder.c:377`)、预算及发布 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_quic_decoder/stellar_quic_decoder.c:1049`)、scanner (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_scanner/stellar_scanner_plugin.c:3338`)。
 
 QUIC 的正常路径清楚，但异常结果合同不如 TLS 的 valid-no-SNI / malformed 区分完整。例如此版本错误停止判断将 `PARSE_RESULT_ERROR` 与 `version` 而非 `ret` 比较，不能据此承诺每个解析错误立即形成终态；预算耗尽和 session 清理也不是合法 hello 无 SNI 的证据。CRYPTO 拼接代码本身不构成完整的缺口 / 重叠处理正确性证明。详细源码限定见 [TLS / QUIC 专项核对](2026-09-23_FORK_TLS_QUIC_PROCESS.md)。这些是静态观察，未复现故障。
 

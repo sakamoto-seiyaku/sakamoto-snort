@@ -86,7 +86,7 @@ fork 补充链的输出绝大部分已有 nDPI 对应检测器。明确差异包
   可作为补充样例，但尚无同流量证据证明准确率收益。其首字节 `{` 的 Stratum
   猜测尤其不能因标签更细就称为更可靠识别。
 
-[fork GB/T32960](</home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_extend.c:714>)、
+fork GB/T32960 (`/home/js/backup/backup/Git/vpp/src/plugins/stellar_lpi/stellar_lpi_extend.c:714`)、
 [nDPI FTPS](https://github.com/ntop/nDPI/blob/4aaa11c1c4bba0eff9fe7282cf6b2f3ea558ad2b/src/lib/protocols/ftp_control.c#L209-L236)、
 [Stratum](https://github.com/ntop/nDPI/blob/4aaa11c1c4bba0eff9fe7282cf6b2f3ea558ad2b/src/lib/protocols/mining.c#L61-L76)、
 [SOCKS](https://github.com/ntop/nDPI/blob/4aaa11c1c4bba0eff9fe7282cf6b2f3ea558ad2b/src/lib/protocols/socks45.c)、

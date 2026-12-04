@@ -25,14 +25,14 @@ The first review found that the original Pixel QUIC probe finished before RTP
 rule publications and that the combined verifiers checked winner/action but
 not the full explanation. The bounded diagnostic driver now permits two
 concurrent probes and reports a nonce-scoped capacity error for a third.
-The final [Pixel combined verifier](../../build-output/t29-20260927/pixel-combined-k-verification.json)
+The final Pixel combined verifier (`build-output/t29-20260927/pixel-combined-k-verification.json`)
 checks the same QUIC Flow across a later revision while RTP remains active in
 both Root and controlled VPN, and compares five rule explanations per profile:
 winner, revision, effective mode, declared and actual action, source
-availability and stable logical identity. The [Linux combined recheck](../../build-output/t29-20260927/linux-combined-b-recheck.json)
+availability and stable logical identity. The Linux combined recheck (`build-output/t29-20260927/linux-combined-b-recheck.json`)
 compares six analogous explanations. Both are `VALID`. The independent Spec
 recheck found both findings closed, with no remaining finding in those areas.
 
 The [results report](2026-09-27_T29_COMBINED_RESULTS.md) records final source,
-device, stress, failure and cleanup limits. The [final negative suite](../../build-output/t29-20260927/negative-verification-final-e.json)
+device, stress, failure and cleanup limits. The final negative suite (`build-output/t29-20260927/negative-verification-final-e.json`)
 rejects ten mutations against clean baseline copies.

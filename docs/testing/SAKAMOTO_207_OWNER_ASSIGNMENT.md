@@ -1,5 +1,7 @@
 # SAKAMOTO-207 — one typed Canonical OwnerAssignment
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **functional PASS**, 2026-09-08. Linux and Pixel execute the same
 source through the real default Product graph. The unique assignment is
 constructed from shared PacketFacts and remains unchanged through policy and

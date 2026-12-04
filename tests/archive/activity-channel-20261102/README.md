@@ -3,8 +3,8 @@
 S332 preserved these scripts byte for byte when retiring their current entrypoints.
 They depend on missing native Activity fields, retired stage-owned policy commands,
 or static Java models. They are historical, non-runnable material; relative paths
-retain their original meaning. Their former entrypoints now return77 (retired),
-never PASS. Historical evidence, failures and frozen artifacts were not rewritten.
+retain their original meaning. The former entrypoints returned 77 at S332;
+SAKAMOTO-342 removed those stubs. The archived scripts are unchanged.
 
 Valid lifecycle, rules and diagnostics checks remain in
 `tests/android/android-runtime-contract-test.sh`. Current query data and normal

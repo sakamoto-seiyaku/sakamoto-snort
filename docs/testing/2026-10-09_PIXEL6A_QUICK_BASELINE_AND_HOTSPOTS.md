@@ -34,13 +34,13 @@ rtk proxy python3 tests/benchmark/pixel_quick.py run \
 
 ## 证据与固定条件
 
-- [原始结果与操作时间](../../build-output/pixel-quick-baseline-20261008-final/result.json)、[八张交互火焰图与 CPU 总览](../../build-output/pixel-quick-baseline-20261008-graphs/index.html)、[热点分解](../../build-output/pixel-quick-baseline-20261008-graphs/detailed-hotspots.json)。
+- 原始结果与操作时间 (`build-output/pixel-quick-baseline-20261008-final/result.json`)、八张交互火焰图与 CPU 总览 (`build-output/pixel-quick-baseline-20261008-graphs/index.html`)、热点分解 (`build-output/pixel-quick-baseline-20261008-graphs/detailed-hotspots.json`)。
 - 设备是 Pixel 6a，serial `28201JEGR0XPAJ`，Android 16／bluejay；发生器、Root NFQUEUE、普通 Product VPN、VPP CPU／RSS 和所有 perf 都来自手机。`192.168.4.5` 是 LAN 收发对端。八份 perf 的 metadata 均核对 Pixel 6a。
 - 安装 APK SHA-256 为 `653b7ea3ec1b53f0aa5b2a7206bebda99740ecbec478382220fecda0d89447ca`，沿用 Root recovery 安装包，没有安装新产品、修改 worker 数或扩大容量。实际 workers 在 lcore 1／2，main 在 0。
-- [规则源头部读回](../../build-output/pixel-quick-baseline-20261008-final/rule-source-header.json)确认 revision 907、direct rules／groups／bindings 均为 **0**；规则 SHA 在整轮前后不变。UI 的旧规则投影不能代替这个源文件事实。
+- 规则源头部读回 (`build-output/pixel-quick-baseline-20261008-final/rule-source-header.json`)确认 revision 907、direct rules／groups／bindings 均为 **0**；规则 SHA 在整轮前后不变。UI 的旧规则投影不能代替这个源文件事实。
 - 4 个发生器 I/O 线程；固定组为 64 条数据连接／五元组，TCP-new 为 64 个并发窗口槽，UDP-new 每个新 tuple 发四个 1200 B 包。四个独立延迟探针另计。固定 TCP 是手机接收持续下载，UDP 是手机向 LAN 发送。
 - `simpleperf cpu-clock -f 199 -g --clockid monotonic` 同窗采样；八份记录均 `Samples lost: 0`。火焰图按 helper 的实际 monotonic 起止裁剪；离线拉取与渲染另耗约 2.46 秒，不计作 105.886 秒日常入口的一部分。
-- [工具说明](../../tests/benchmark/README.md)、[已准备的可重跑 manifest](../../build-output/pixel-quick-prepared-20261008/manifest.json)。所有 Android 操作使用 `./dev/adb`。每模式按固定 TCP → 固定 UDP → 新 TCP → 正常重启 → 新 UDP；新建两组不共享满表。每组记录实际起止 Flow 占用。
+- [工具说明](../../tests/benchmark/README.md)、已准备的可重跑 manifest (`build-output/pixel-quick-prepared-20261008/manifest.json`)。所有 Android 操作使用 `./dev/adb`。每模式按固定 TCP → 固定 UDP → 新 TCP → 正常重启 → 新 UDP；新建两组不共享满表。每组记录实际起止 Flow 占用。
 
 ## 四类基础成绩
 
@@ -82,11 +82,11 @@ Root 四组 VPP on-CPU 的内核时间占比约 **83.65%、74.39%、84.16%、82.
 
 **新 UDP 五元组**：手机输入 31,999 个不同 tuple，只有 **505** 个 underlay tuple 抵达对端；实际收到 2,003 包、约 3.85 Mbps。VPP Flow 创建 2,024 个、capacity misses 117,856；Flow Stack 另有 **123,829** 次 rejected originals。内核 on-CPU 降到 38.18%，产品插件未知叶增加到约 41%，说明当前窗口与固定 UDP 的实际执行路径不同，不能称为单纯发送吞吐测量。
 
-源码 [Flow Stack 默认限制](../../src/product/vpp/product_vpn_flow_stack.c:35)为每 owner 256 sessions，合计约 512；[UDP session admission](../../third_party/hev/product/hev-owner.c:402)在该容量满时拒绝。对端 505 tuples 与该上限高度吻合，**这是有源码支持的容量瓶颈推断**。本轮没有 `show product flow-stack` 的逐原因 faults 快照，不能把全部拒收都认定为 `SESSION_CAPACITY`；packet credit、socket/PCB 和其它失败需要细分确认。
+源码 [Flow Stack 默认限制](../../src/product/vpp/product_vpn_flow_stack.c#L35)为每 owner 256 sessions，合计约 512；[UDP session admission](../../third_party/hev/product/hev-owner.c#L402)在该容量满时拒绝。对端 505 tuples 与该上限高度吻合，**这是有源码支持的容量瓶颈推断**。本轮没有 `show product flow-stack` 的逐原因 faults 快照，不能把全部拒收都认定为 `SESSION_CAPACITY`；packet credit、socket/PCB 和其它失败需要细分确认。
 
 ## 新建成绩已混入容量饱和路径
 
-两个 owner 的 VPP Flow 容量均为 1,024；[无空闲 slot 时的处理](../../src/product/vpp/product_flow_entry.c:589)记录 capacity miss。四个新建窗口的 misses 为：Root TCP 32,196、Root UDP 91,979、VPN TCP 18,004、VPN UDP 117,856。
+两个 owner 的 VPP Flow 容量均为 1,024；[无空闲 slot 时的处理](../../src/product/vpp/product_flow_entry.c#L589)记录 capacity miss。四个新建窗口的 misses 为：Root TCP 32,196、Root UDP 91,979、VPN TCP 18,004、VPN UDP 117,856。
 
 Root TCP 的 7,414 个成功请求只有 1,896 次 VPP Flow 创建；VPN 为 4,871／1,930。这些数明确证明 completed CPS 不能当作完整新 Flow tracking 的处理速率。UDP tuple/s 同样不能当作已创建并成功转发 session/s。本轮保留它们作为当前容量下的实际压力行为，没有用扩容、强制 flow reset 或另一套 flow authority 隐藏上限。
 

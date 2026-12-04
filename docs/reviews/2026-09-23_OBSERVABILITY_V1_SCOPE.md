@@ -12,12 +12,12 @@
 
 | 范围 | 首版回答什么 | 当前基础与待补项 |
 | --- | --- | --- |
-| 运行与策略状态 | 当前 Root / VPN 模式、运行代际、VPP / Adapter 是否就绪；实际策略版本、规则规模及最近发布结果 | typed status 已有核心就绪、generation、artifact、Adapter、worker 与策略 revision / hash / apply 结果；平台生命周期仍由 RuntimeService 提供。[状态 ABI](../../src/product/include/sakamoto_product_abi.h:170) |
-| 基础收发统计 | 对本产品处理范围内的收 / 发或设备入 / 出流量，查包数、字节数；需要时由相同口径累计差值求速率 | Root / TUN / Flow Stack 已有多个处理边界的包数计数；Flow 有字节计数。统一的全局 / 接口字节与速率查询仍需补齐，不能把现有任一 `input/output` 字段直接当成同一口径 RX/TX。[Root 状态](../../src/product/vpp/product_root_nfqueue_adapter.c:1847)、[TUN 状态](../../src/product/vpp/product_vpn_tun_adapter.c:509)、[Flow Stack 状态](../../src/product/vpp/product_vpn_flow_stack.c:367) |
-| 当前流表 | 活跃数量、协议状态、端点 / 端口、应用 / UID、网络上下文、首次 / 最近活动、分方向包数 / 字节、当前规则归因 | `show product flows` 已逐条输出上述多数信息，并输出容量、高水位、创建 / 复用及协议汇总；现有 typed API 没有对应的条目 dump。需补面向产品的有界查询，不能把“有 CLI”写成“Android API 已有”。[Flow 查询](../../src/product/vpp/product_packet_graph.c:4282) |
-| 策略执行计数 | 允许 / 阻止量、逻辑规则获胜次数及对应包 / 字节，沿用已确认计量口径 | 现有 Gate / L4 累计 match / no-match / drop 与最近归因是基础；完整 per-rule / per-app 台账及新通用规则路径仍需接入。最近赢家不能代替全量规则统计。[状态 ABI](../../src/product/include/sakamoto_product_abi.h:254)、[已有计量共识](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md#2125-统一计量口径用户确认) |
+| 运行与策略状态 | 当前 Root / VPN 模式、运行代际、VPP / Adapter 是否就绪；实际策略版本、规则规模及最近发布结果 | typed status 已有核心就绪、generation、artifact、Adapter、worker 与策略 revision / hash / apply 结果；平台生命周期仍由 RuntimeService 提供。[状态 ABI](../../src/product/include/sakamoto_product_abi.h#L170) |
+| 基础收发统计 | 对本产品处理范围内的收 / 发或设备入 / 出流量，查包数、字节数；需要时由相同口径累计差值求速率 | Root / TUN / Flow Stack 已有多个处理边界的包数计数；Flow 有字节计数。统一的全局 / 接口字节与速率查询仍需补齐，不能把现有任一 `input/output` 字段直接当成同一口径 RX/TX。[Root 状态](../../src/product/vpp/product_root_nfqueue_adapter.c#L1847)、[TUN 状态](../../src/product/vpp/product_vpn_tun_adapter.c#L509)、[Flow Stack 状态](../../src/product/vpp/product_vpn_flow_stack.c#L367) |
+| 当前流表 | 活跃数量、协议状态、端点 / 端口、应用 / UID、网络上下文、首次 / 最近活动、分方向包数 / 字节、当前规则归因 | `show product flows` 已逐条输出上述多数信息，并输出容量、高水位、创建 / 复用及协议汇总；现有 typed API 没有对应的条目 dump。需补面向产品的有界查询，不能把“有 CLI”写成“Android API 已有”。[Flow 查询](../../src/product/vpp/product_packet_graph.c#L4282) |
+| 策略执行计数 | 允许 / 阻止量、逻辑规则获胜次数及对应包 / 字节，沿用已确认计量口径 | 现有 Gate / L4 累计 match / no-match / drop 与最近归因是基础；完整 per-rule / per-app 台账及新通用规则路径仍需接入。最近赢家不能代替全量规则统计。[状态 ABI](../../src/product/include/sakamoto_product_abi.h#L254)、[已有计量共识](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md#2125-统一计量口径用户确认) |
 | 丢包与处理异常 | 按发生模块和原因查看策略阻止、处理 / 资源异常、提交 / 转发失败及结果未知的次数和已有错误概况 | Root verdict、TUN、Flow Stack、reassembly 已有分类计数，部分进入 status，其余在 CLI。沿用各自结果含义，不把所有计数合成无口径的“总丢包”。[Root / TUN / 资源查询见下表](#2-已存在的只读查询入口) |
-| 资源与容量 | Flow 池、接收缓冲、handoff / completion 队列、重组和 VPN Flow Stack 的当前占用、容量、高水位及容量不足计数 | 已有多处 CLI 和内存 snapshot；首版选可解释的用量与失败计数接入 API，保留底层技术细节供 CLI 查询。[Flow 池](../../src/product/vpp/product_packet_graph.c:4282)、[重组](../../src/product/vpp/product_packet_reassembly_graph.inc:551)、[Flow Stack](../../src/product/vpp/product_vpn_flow_stack.c:367) |
+| 资源与容量 | Flow 池、接收缓冲、handoff / completion 队列、重组和 VPN Flow Stack 的当前占用、容量、高水位及容量不足计数 | 已有多处 CLI 和内存 snapshot；首版选可解释的用量与失败计数接入 API，保留底层技术细节供 CLI 查询。[Flow 池](../../src/product/vpp/product_packet_graph.c#L4282)、[重组](../../src/product/vpp/product_packet_reassembly_graph.inc#L551)、[Flow Stack](../../src/product/vpp/product_vpn_flow_stack.c#L367) |
 | 观测通道状态 | 常态记录是否在导出 / 消费，丢失多少，最近消费进度及保存是否失败 | 属于待实现的观测链配套状态；producer 与 Rust 各维护本侧事实，VPP 导出失败计数可经控制查询读取。不能从既有 `policy_drop_records` 等工程字段推定新的 record ring 已接通。[当前讨论](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md#2129-记录通道收敛为三项候选最终由实验选择用户确认) |
 
 之前确认的四类历史窗口继续保留：总体流量、应用流量、应用 L4 / L7 协议分布、规则效果。这些由 Rust 根据常态记录增量维护，查询观测库；上表的当前运行状态 / Flow 表则查询运行时。两者职责不合并，也不依赖 debug 开启。[窗口归属](2026-09-14_RULE_ENGINE_DISCUSSION_TMP.md#2116-常态窗口由-rust-后台增量维护后续确认)
@@ -28,19 +28,19 @@
 
 | 入口 | 源码直接提供的内容 |
 | --- | --- |
-| `product_core_status` / `sakamoto_product_core_query` | 核心及 Adapter 就绪、运行身份、部分 Root / VPN 计数、graph 状态、策略发布身份与 Gate / L4 证据。[VPP API](../../src/product/vpp/product_core.api:29)、[Rust/C 查询](../../src/product/include/sakamoto_product_core_ffi.h:19) |
-| `show product flows` | 各 owner 的 Flow 池统计、容量 / 高水位、当前条目、分方向计量、TCP / UDP / ICMP 状态与 timeout 信息。[实现](../../src/product/vpp/product_packet_graph.c:4282) |
-| `show product root lanes` | 各 Root lane 的 ready / draining、captured / submitted、verdict 成功 / 失败、pending 和 buffer return。[实现](../../src/product/vpp/product_root_nfqueue_adapter.c:1847) |
-| `show product root receive` | NFQUEUE 接收池容量、free / loans、datagrams、reserve / identity losses。[实现](../../src/product/vpp/product_root_nfqueue_adapter.c:1735) |
-| `show product tun` | TUN attach、captured / submitted / completed、policy / runtime drops、写入成功 / 失败、待处理和资源占用。[实现](../../src/product/vpp/product_vpn_tun_adapter.c:509) |
-| `show product flow-stack` | VPN transport 的就绪、session / PCB / socket / pbuf 资源，按原因分类的失败与首次 / 最近错误信息。[实现](../../src/product/vpp/product_vpn_flow_stack.c:367) |
-| `show product primary` / `show product completion` | owner handoff 与 origin completion 的有界队列、pending 和相关计数。[分流](../../src/product/vpp/product_packet_graph.c:4252)、[完成](../../src/product/vpp/product_root_nfqueue_adapter.c:1947) |
-| `show product reassembly` | 重组输入 / 成功 / 异常、资源旁路、待处理上下文和 handoff 队列状态。[实现](../../src/product/vpp/product_packet_reassembly_graph.inc:551) |
-| `show product expiry` / `show product flow-end` | 到期处理、timer / backlog / 回收及 END 生命周期计数。[expiry](../../src/product/vpp/product_flow_expiry.c:382)、[FlowEnd](../../src/product/vpp/product_flow_end.c:461) |
+| `product_core_status` / `sakamoto_product_core_query` | 核心及 Adapter 就绪、运行身份、部分 Root / VPN 计数、graph 状态、策略发布身份与 Gate / L4 证据。[VPP API](../../src/product/vpp/product_core.api#L29)、[Rust/C 查询](../../src/product/include/sakamoto_product_core_ffi.h#L19) |
+| `show product flows` | 各 owner 的 Flow 池统计、容量 / 高水位、当前条目、分方向计量、TCP / UDP / ICMP 状态与 timeout 信息。[实现](../../src/product/vpp/product_packet_graph.c#L4282) |
+| `show product root lanes` | 各 Root lane 的 ready / draining、captured / submitted、verdict 成功 / 失败、pending 和 buffer return。[实现](../../src/product/vpp/product_root_nfqueue_adapter.c#L1847) |
+| `show product root receive` | NFQUEUE 接收池容量、free / loans、datagrams、reserve / identity losses。[实现](../../src/product/vpp/product_root_nfqueue_adapter.c#L1735) |
+| `show product tun` | TUN attach、captured / submitted / completed、policy / runtime drops、写入成功 / 失败、待处理和资源占用。[实现](../../src/product/vpp/product_vpn_tun_adapter.c#L509) |
+| `show product flow-stack` | VPN transport 的就绪、session / PCB / socket / pbuf 资源，按原因分类的失败与首次 / 最近错误信息。[实现](../../src/product/vpp/product_vpn_flow_stack.c#L367) |
+| `show product primary` / `show product completion` | owner handoff 与 origin completion 的有界队列、pending 和相关计数。[分流](../../src/product/vpp/product_packet_graph.c#L4252)、[完成](../../src/product/vpp/product_root_nfqueue_adapter.c#L1947) |
+| `show product reassembly` | 重组输入 / 成功 / 异常、资源旁路、待处理上下文和 handoff 队列状态。[实现](../../src/product/vpp/product_packet_reassembly_graph.inc#L551) |
+| `show product expiry` / `show product flow-end` | 到期处理、timer / backlog / 回收及 END 生命周期计数。[expiry](../../src/product/vpp/product_flow_expiry.c#L382)、[FlowEnd](../../src/product/vpp/product_flow_end.c#L461) |
 
 `show product flows` 目前在 CLI worker barrier 下遍历池；这证明有当前表读取基础，不等于已经具备适合 Android 自动刷新的分页 API。后续产品查询应有界，避免把全量技术 dump 当作高频统计刷新。
 
-源码中还有故障注入、fixture、容量重配置等命令，它们不属于本清单的只读查询。例如 `show product packet-graph` 位于 host-evidence 条件编译分支，本轮没有将它列为 Android 产品入口。[条件编译入口](../../src/product/vpp/product_packet_graph.c:4197)
+源码中还有故障注入、fixture、容量重配置等命令，它们不属于本清单的只读查询。例如 `show product packet-graph` 位于 host-evidence 条件编译分支，本轮没有将它列为 Android 产品入口。[条件编译入口](../../src/product/vpp/product_packet_graph.c#L4197)
 
 ## 3. 读取与统计的简单边界
 

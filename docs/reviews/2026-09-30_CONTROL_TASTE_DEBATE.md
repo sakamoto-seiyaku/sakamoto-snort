@@ -1,7 +1,9 @@
 # 日常决定与完整编写：控制品味答辩
 
+> 历史设计记录。文中的 HTML 原型已移除，评审结论和当时的验证范围仍保留。
+
 2026-09-30；品味研究反方，gpt-6.1-sol / high。仅报告与证据；没有修改原型、愿景、后端或前轮报告。
-已读[当前 TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)、[T04](../interfaces/T04_RULE_GROUPS.md)、[app-first README](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/README.md)。
+已读[当前 TMP](2026-09-30_UI_INTERACTION_DECISIONS_TMP.md)、[愿景](../archived/product/NETWORK_CONTROL_PRODUCT_VISION.md)、[统一规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)、[ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md)、[T04](../interfaces/T04_RULE_GROUPS.md)和当时的 app-first 原型说明。
 实际读取规则、详情、编辑、组、分配、应用设置的页面与导航；目视 393×852 和 1440×900 编辑/详情/组编辑。没有声称走完所有控制状态。整线功能归宿另请整体观察席反证。
 
 ## 一手支持与推论边界

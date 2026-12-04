@@ -83,16 +83,21 @@ ADR-0007限制的是把原TUN包直接送入普通外网TCP／UDP egress／NAT�
 [K6]: https://github.com/torvalds/linux/blob/v6.12/drivers/net/tun.c#L1830
 [K7]: https://github.com/torvalds/linux/blob/v6.12/drivers/net/tun.c#L1985
 [K8]: https://github.com/torvalds/linux/blob/v6.12/drivers/net/tun.c#L1748
-[P1]: /home/js/Git/sakamoto/sakamoto-snort/src/product/vpp/product_root_nfqueue_adapter.c:629
-[P2]: /home/js/Git/sakamoto/sakamoto-snort/src/product/vpp/product_root_nfqueue_adapter.c:914
-[P3]: /home/js/Git/sakamoto/sakamoto-snort/src/product/vpp/product_vpn_tun_adapter.c:101
-[P4]: /home/js/Git/sakamoto/sakamoto-snort/src/product/vpp/product_vpn_tun_adapter.c:220
-[P5]: /home/js/Git/sakamoto/sakamoto-snort/src/product/vpp/product_vpn_flow_stack.c:95
-[F1]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:2205
-[F2]: /home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:309
+[P1]: ../../src/product/vpp/product_root_nfqueue_adapter.c#L629
+[P2]: ../../src/product/vpp/product_root_nfqueue_adapter.c#L914
+[P3]: ../../src/product/vpp/product_vpn_tun_adapter.c#L101
+[P4]: ../../src/product/vpp/product_vpn_tun_adapter.c#L220
+[P5]: ../../src/product/vpp/product_vpn_flow_stack.c#L95
+[F1]: #source-f1
+[F2]: #source-f2
 [V1]: https://developer.android.com/reference/android/net/VpnService
 [V2]: https://source.android.com/docs/security/app-sandbox
 [V3]: https://man7.org/linux/man-pages/man7/capabilities.7.html
-[V4]: /home/js/Git/sakamoto/sakamoto-snort/third_party/hev/product/hev-owner.c:259
+[V4]: ../../third_party/hev/product/hev-owner.c#L259
 [V5]: https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html
-[V6]: /home/js/Git/sakamoto/sakamoto-snort/docs/adr/0007-owner-local-lwip-direct-egress.md:8
+[V6]: ../archived/adr-legacy/adr-v1/0007-owner-local-lwip-direct-egress.md#L8
+
+### 本地源码位置（原评审记录）
+
+- <a id="source-f1"></a>`F1` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:2205`
+- <a id="source-f2"></a>`F2` — `/home/js/backup/backup/Git/vpp/src/plugins/stellar_security_enforcer/stellar_security_enforcer.c:309`

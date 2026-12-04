@@ -18,19 +18,19 @@ at **2778**. Failed runs remain raw HOLD.
 ## Artifacts and build reuse
 
 Fixed review base: `912e835c00dec28c504927de6eeb56f62b8d7fd0`.
-The [R3 prebuild source](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/prebuild-source-r3.json)
+The R3 prebuild source (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/prebuild-source-r3.json`)
 pins 304 inputs. Subsequent Host/Device fixture changes do not change the
 237 Product C/Rust/JNI/Java runtime inputs used by the accepted Android artifact.
 The final source identity and review receipts are retained in coordination.
 
 | Selected artifact | SHA256 |
 | --- | --- |
-| [R3 repeat APK](../../build-output/s317-root-tcp-dns-20261025/android-apk-high-default-r3/repeat/sakamoto-runtime-debug.apk) | `dc96d935672571790a69b02fe1b7e97dc1b7eba9d53606869373d4f7b04b9270` |
+| R3 repeat APK (`build-output/s317-root-tcp-dns-20261025/android-apk-high-default-r3/repeat/sakamoto-runtime-debug.apk`) | `dc96d935672571790a69b02fe1b7e97dc1b7eba9d53606869373d4f7b04b9270` |
 | `libproduct_core_plugin.so` payload | `2efd1e4995b7943c7417e45f96b0c463d506043607fae797fa8f56cbdfd65b69` |
 | APK `classes.dex` | `639c6381b51e432b7a308c86be21a3ed4d626297ecb2656505e9d106766a8bfc` |
 | Final accepted SQLite MAIN | `13cf1e054b5e7e5d178bebe35b541030d007b4c89a752d3aa0e7c2e878609db0` |
 
-The [native pair](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/native-current-r3-result.json)
+The native pair (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/native-current-r3-result.json`)
 used the persistent Product cache: first 0 Rust compilations/4 Ninja actions,
 repeat 0/0, all 777 compiled-file metadata entries exact and all 12 payloads
 identical. Three raw compiler outputs were copied to independent files before
@@ -42,9 +42,9 @@ The APK first build compiled Java/DEX once; its repeat compiled neither. All
 The final current-source Linux Host pair uses its existing separate persistent
 cache and verified S296 stage: first Rust1/Ninja26, repeat0/0, all **3346**
 compiled-file metadata entries exact and all 36 listed payload paths identical.
-[Host build receipt](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/host-final-artifact-and-rule-r2-result.json)
+Host build receipt (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/host-final-artifact-and-rule-r2-result.json`)
 retains a sandbox RuleRuntime HOLD after the successful pair; the unchanged
-[exact-artifact RuleRuntime](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/host-unified-rule-runtime-final-r3-result.json)
+exact-artifact RuleRuntime (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/host-unified-rule-runtime-final-r3-result.json`)
 subsequently passed outside the socket-restricted sandbox, with both normal
 Stop/residue-clean witnesses. The original sandbox owner exited; its three
 stale marker/config files were copied and removed by exact identity, without
@@ -83,7 +83,7 @@ not observations of every Android verdict mode.
 
 ## Composed App, wire and normal SQLite acceptance
 
-The [independent final union](../../build-output/s314-vpn-tcp-20261023/coordination/root-s317-r3-70canonical-662whole-final-device-union-audit.json)
+The independent final union (`build-output/s314-vpn-tcp-20261023/coordination/root-s317-r3-70canonical-662whole-final-device-union-audit.json`)
 checks **654 distinct required complete public records**, plus **8** independently
 derived replacement-OFF original-path records, in one final **1,593-row MAIN**.
 Every selected earlier MAIN payload and received clock remains exact; all 591
@@ -91,22 +91,22 @@ underlying audit pins were rechecked. Recent API page limits were not changed.
 
 | Actual cohort | Generation / configured owners | Groups | Required whole records |
 | --- | --- | ---: | ---: |
-| [device-n1-smoke-r3-observer-r2](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-smoke-r3-observer-r2/result.json) | 2758 / N1 | 2 | 6 |
-| [device-n1-pipeline-r3-observer-r2](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-pipeline-r3-observer-r2/result.json) | 2760 / N1 | 10 | 60 |
-| [device-n3-core-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-core-r3/result.json) | 2761 / N3 | 12 | 66 |
-| [device-n1-lifecycle-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-lifecycle-r3/result.json) | 2762 / N1 | 8 | 22 |
-| [device-n3-lifecycle-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-lifecycle-r3/result.json) | 2763 / N3 | 8 | 22 |
-| [device-n1-capacity-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-capacity-r3/result.json) | 2764 / N1 | 2 | 198 |
-| [device-n3-capacity-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-capacity-r3/result.json) | 2765 / N3 | 2 | 198 |
-| [device-n1-toggle-r3-reconciled-r2](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-toggle-r3-reconciled-r2/result.json) | 2767 / N1 | 4 | 12 |
-| [device-n3-toggle-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-toggle-r3/result.json) | 2768 / N3 | 4 | 12 |
-| [device-n1-stop-late-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-stop-late-r3/result.json) | 2769, 2770 / N1 | 2 | 5 |
-| [device-n3-stop-late-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-stop-late-r3/result.json) | 2771, 2772 / N3 | 2 | 5 |
-| [device-n1-udp-regression-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-udp-regression-r3/result.json) | 2773 / N1 | 2 | 6 |
-| [device-n3-udp-regression-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-udp-regression-r3/result.json) | 2774 / N3 | 2 | 6 |
-| [device-shared-vpn-minimal-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-shared-vpn-minimal-r3/result.json) | 2775, 2776 / N1/N3 | 2 | 12 |
-| [device-n1-client-retry-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-client-retry-r3/result.json) | 2777 / N1 | 4 | 12 |
-| [device-n3-client-retry-r3](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-client-retry-r3/result.json) | 2778 / N3 | 4 | 12 |
+| device-n1-smoke-r3-observer-r2 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-smoke-r3-observer-r2/result.json`) | 2758 / N1 | 2 | 6 |
+| device-n1-pipeline-r3-observer-r2 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-pipeline-r3-observer-r2/result.json`) | 2760 / N1 | 10 | 60 |
+| device-n3-core-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-core-r3/result.json`) | 2761 / N3 | 12 | 66 |
+| device-n1-lifecycle-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-lifecycle-r3/result.json`) | 2762 / N1 | 8 | 22 |
+| device-n3-lifecycle-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-lifecycle-r3/result.json`) | 2763 / N3 | 8 | 22 |
+| device-n1-capacity-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-capacity-r3/result.json`) | 2764 / N1 | 2 | 198 |
+| device-n3-capacity-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-capacity-r3/result.json`) | 2765 / N3 | 2 | 198 |
+| device-n1-toggle-r3-reconciled-r2 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-toggle-r3-reconciled-r2/result.json`) | 2767 / N1 | 4 | 12 |
+| device-n3-toggle-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-toggle-r3/result.json`) | 2768 / N3 | 4 | 12 |
+| device-n1-stop-late-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-stop-late-r3/result.json`) | 2769, 2770 / N1 | 2 | 5 |
+| device-n3-stop-late-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-stop-late-r3/result.json`) | 2771, 2772 / N3 | 2 | 5 |
+| device-n1-udp-regression-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-udp-regression-r3/result.json`) | 2773 / N1 | 2 | 6 |
+| device-n3-udp-regression-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-udp-regression-r3/result.json`) | 2774 / N3 | 2 | 6 |
+| device-shared-vpn-minimal-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-shared-vpn-minimal-r3/result.json`) | 2775, 2776 / N1/N3 | 2 | 12 |
+| device-n1-client-retry-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n1-client-retry-r3/result.json`) | 2777 / N1 | 4 | 12 |
+| device-n3-client-retry-r3 (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-n3-client-retry-r3/result.json`) | 2778 / N3 | 4 | 12 |
 | Total | 16 cohorts / 19 generations | **70** | **654** |
 
 Dual-stack Root core groups check split/coalesced framing, full answers,
@@ -183,11 +183,11 @@ statistics-only bit. The 15th failure is the pre-existing README
 content differs from the base while retaining101 lines. One post-docs run
 passes all three link/registration/archive checks and fails only that same
 line-count assertion; the earlier byte-identity comparison applies before
-the navigation update. [Final navigation qualification](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/final-docs-navigation-qualification.json) retains both stages.
+the navigation update. Final navigation qualification (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/final-docs-navigation-qualification.json`) retains both stages.
 This is a **102-case qualified Host union**, not a single103 all-green result.
 
-[Host failure inventory](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/host-final-failure-inventory.json),
-[baseline qualification](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/baseline-navigation-101-lines-qualification.json)
+Host failure inventory (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/host-final-failure-inventory.json`),
+baseline qualification (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/baseline-navigation-101-lines-qualification.json`)
 and original logs retain those distinctions. Rust native-VAPI workspace checks
 pass **92 ordinary tests / 15 explicitly ignored**. A separately selected
 ignored integration passes one real source-linked 24-record C producer through
@@ -197,14 +197,14 @@ POSIX TCP-I/O modes**; Android/VPP is not claimed sanitizer-instrumented.
 
 ## Executed preservation and restoration
 
-The [complete final test archive](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-restoration/final-test2778-before-original-r3-receipt.json)
+The complete final test archive (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-restoration/final-test2778-before-original-r3-receipt.json`)
 retains **5,164 measured nodes / 209,831,424 bytes**, SHA256
 `e1fa349ffabcdfda6bef3259a24c2b706d85ffb88c63cd88db889b2241d387b4`,
 with exact before/after graphs, tar fields/content, producer0 and complete EOF.
 The sandbox relay EPERM and an earlier mistyped APK filename are retained setup
 HOLDs; no Product operation was retried to weaken a business assertion.
 
-[Executed original restoration](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-restoration/original-restoration-receipt.json)
+Executed original restoration (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-restoration/original-restoration-receipt.json`)
 restores original APK
 `cc329acc906ba6ce8dd6e626c2849de1e9f335a96e2548a7ea3ab2becf9a1110`
 and every original member. Only the two generation values change from2755 to
@@ -212,10 +212,10 @@ the fresh maximum2778, read before and after installation. Final state is
 STOPPED/native0; KernelSU grant, Android permissions, SELinux, CPU frequency,
 Wi-Fi and stay-on settings match the original baseline. All exact owned remote
 restore inputs and test archives were removed after local verification; the
-[final archive cleanup](../../build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-restoration/earlier-preservation-cleanup-receipt.json)
+final archive cleanup (`build-output/s317-root-tcp-dns-20261025/coordination-sol-high-default-r1/device-restoration/earlier-preservation-cleanup-receipt.json`)
 again proves the original4861 nodes and fresh state unchanged. Independent
-[full preservation](../../build-output/s314-vpn-tcp-20261023/coordination/root-s317-final2778-complete-preservation-audit.json) and
-[executed restoration](../../build-output/s314-vpn-tcp-20261023/coordination/root-s317-executed-original-restoration2778-audit.json)
+full preservation (`build-output/s314-vpn-tcp-20261023/coordination/root-s317-final2778-complete-preservation-audit.json`) and
+executed restoration (`build-output/s314-vpn-tcp-20261023/coordination/root-s317-executed-original-restoration2778-audit.json`)
 audits recheck all raw archive/member identities and the two intentional fields.
 
 This controlled Pixel qualification does not establish VPN client-TCP replacement

@@ -1,5 +1,7 @@
 # E01 actual observation pipeline results — 2026-09-26
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 At experiment delivery, SAKAMOTO-274 remained **In Progress / USER_REVIEW_REQUIRED**. These are evidence-validity results and recommendations, not a performance PASS or approval to start T23. The selected VPP transport remains the T20 decision. No Product source or storage implementation is changed by this experiment.
 
 ## Decision supported by the evidence

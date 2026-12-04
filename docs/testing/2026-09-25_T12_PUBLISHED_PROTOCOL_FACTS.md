@@ -1,5 +1,7 @@
 # T12 published protocol facts — representative acceptance
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Date: 2026-09-25. [SAKAMOTO-263 / T12](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/50824432-ad45-47ec-8624-c9811048a7ee).
 Result: **PASS within the original representative T12 scope**, with the platform
 and protocol limits below. This is not SNI, broad protocol accuracy, performance

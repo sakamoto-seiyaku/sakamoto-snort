@@ -56,7 +56,7 @@
 
 最低验证与预测：先在原固定下载增加每 owner 的 ready→node 延迟、node 执行间隔、连续 runnable 时间、空推进、timer rearm、eventfd/epoll/readv 调用、ring pending/sndbuf 阻塞与返回拒绝原因。按同一下载 tuple 比较 owner 流数、交付字节及 per-flow rate，并记录每线程 off-CPU/调度等待，避免平均CPU掩盖瞬时停顿。
 
-现有留存快照已有值得追查的不均衡：[新增测试 tuple 的 owner 分布](../../build-output/vpn-tcp-reference-research-20261021/retained-owner-distribution.json)中，A1 两 owner 各34 flows，`reply_bytes`约7.59/60.36MB；A2为39/29 flows，但约8.33/67.54MB。owner0还承担唯一TUN I/O lane。这里68条包含4条probe，字节是共享图的前后快照差分，不是端点交付计量，也未排除CPU调度、频率或应用竞争。因此它支持逐flow推进调查，不能证明单TUNlane、owner0或某次唤醒就是根因。
+现有留存快照已有值得追查的不均衡：新增测试 tuple 的 owner 分布 (`build-output/vpn-tcp-reference-research-20261021/retained-owner-distribution.json`)中，A1 两 owner 各34 flows，`reply_bytes`约7.59/60.36MB；A2为39/29 flows，但约8.33/67.54MB。owner0还承担唯一TUN I/O lane。这里68条包含4条probe，字节是共享图的前后快照差分，不是端点交付计量，也未排除CPU调度、频率或应用竞争。因此它支持逐flow推进调查，不能证明单TUNlane、owner0或某次唤醒就是根因。
 
 若重复事件维护是主要问题，门控后无效调用/GiB、空推进与重复唤醒应下降；若公平推进是主要问题，原 owner 的 ready 等待长尾与低速流占比应改善。TUN write/GiB 在 MSS 不变时应基本不变。若这些计数原本已低、两个 owner 工作延迟相当，或新门控只降 syscall 而不改变等待/交付，增吞假设被削弱，应停止加复杂调度器。
 
@@ -86,7 +86,7 @@ HEV 上游 SND_BUF65528 和本产品32768确有差异；sing-tun 的 [gVisor buf
 
 先补齐每 owner 推进/阻塞的限定观测，同时准备内层大段的容量审计；最先有望显著降低TUN成本的是大段候选。调度候选先定位事件延迟和空转，再做一个窄变更。32→64KiB缓冲只在被实测限制时独立做。保持唯一固定TCP下载套件、原Wi-Fi和相同并发；不混入UDP/CPS/Root负载，不以另一个项目的速度宣传代替AB证据。
 
-本次已确认外部机制和限制，没有证明任何外部项目在当前设备/同策略上的吞吐，也没有证明替换HEV会更快。源码版本是调查时冻结的样本，不是建议常规升级vendor。可复查材料在 [research evidence](../../build-output/vpn-tcp-reference-research-20261021/)：各repo的commit/tree元数据、选取源码、实际submodule源码和AOSP文本；没有创建依赖构建目录或运行编译。
+本次已确认外部机制和限制，没有证明任何外部项目在当前设备/同策略上的吞吐，也没有证明替换HEV会更快。源码版本是调查时冻结的样本，不是建议常规升级vendor。可复查材料在 research evidence (`build-output/vpn-tcp-reference-research-20261021`)：各repo的commit/tree元数据、选取源码、实际submodule源码和AOSP文本；没有创建依赖构建目录或运行编译。
 
 ## 2026-10-21 补查：竞品使用哪些库，是否优于 HEV
 

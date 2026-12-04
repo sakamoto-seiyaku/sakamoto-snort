@@ -7,7 +7,7 @@ supported version, shared Hello semantics, limits and failure reasons.
 
 Final Product source closure:
 `94c6af4e95458c6a7da9b0a4c8df435953de8f4f947bee59155a8241ba60df33`.
-The local [acceptance index](../../build-output/t15-20260926/acceptance-index.json)
+The local acceptance index (`build-output/t15-20260926/acceptance-index.json`)
 binds source snapshots, builds, raw runs, independent readers, negative witnesses,
 reviews and the final commit. Only `linux-build-c` / `linux-sni-c` and
 `pixel-build-c` / `pixel-sni-c` are accepted final platform artifacts.

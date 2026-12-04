@@ -45,7 +45,8 @@ def verify(directory,build_override=None):
         require(digest(build_path)==result['build_sha256'],'wrong build witness')
         require(result['source_sha256']==build['source_sha256'],'source identity')
         require(build['completed_ns']<result['started_ns']<result['completed_ns'],'build/run order')
-        require(digest(ROOT/f'tests/device/s221-{platform}-flow.py')==result['runner_sha256'],'collector source changed')
+        collector=ROOT/f'tests/archive/device-legacy-202612/s221-{platform}-flow.py'
+        require(digest(collector)==result['runner_sha256'],'collector source changed')
         files=build['files'];encoded=json.dumps(files,sort_keys=True,separators=(',',':')).encode()
         require(hashlib.sha256(encoded).hexdigest()==build['source_sha256'],'source closure')
         require(digest(build_path.parent/'dirty.diff')==build['dirty_diff_sha256'],'source diff changed')

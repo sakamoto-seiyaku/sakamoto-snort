@@ -27,8 +27,9 @@ remain in [reference documents](../../docs/reference/README.md) with their origi
 `stellar_lpi_wrapper_host_pcap_probe.sh` compiled the removed C++ recognition model.
 The old `run_s61_reference_probes.sh` aggregate and
 `tests/android/s61-vpp-reference-inventory-contract-test.sh` depended on that same
-removed seam. All four names now fail immediately with `RETIRED` and exit code 2,
-before builds, writes, external source reads or device operations.
+removed seam. The Android contract stub has been deleted. The three tool
+entrypoints fail immediately with `RETIRED` and exit code 2, before builds,
+writes, external source reads or device operations.
 
 The generated C++ test bodies are removed, not copied into another source archive.
 Their preceding Git revision and dated probe records retain historical provenance;

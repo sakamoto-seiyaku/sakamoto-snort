@@ -37,7 +37,7 @@ The retained profiles identify device kernel
 `6.1.134-android14-11-g66e758f7d0c0-ab13748739`. The matching official Android
 Common commit is `66e758f7d0c01a696c3a9db8929417e7403a1571`, tree
 `3af870e65f83f28194791550ffe26f13f58eb1c7`; its Makefile specifies 6.1.134.
-[Retained device metadata](../../build-output/root-sendmmsg-20261012/runs/dense0-B/graphs/root-udp-fixed-hotspots.json),
+Retained device metadata (`build-output/root-sendmmsg-20261012/runs/dense0-B/graphs/root-udp-fixed-hotspots.json`),
 [Official commit metadata](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571?format=JSON),
 [Official Makefile](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/Makefile#2).
 
@@ -213,9 +213,9 @@ is not admitted as `NFQNL_MSG_PACKET`, and a control-only envelope currently
 falls through the unadmitted-envelope identity-loss diagnostic. Enabling success
 ACKs would therefore be a separate receive/control and correlation change, with
 additional cost; it is not required by this batching mechanism.
-[Product verdict flags](../../src/product/vpp/product_root_nfqueue_adapter.c:645),
-[Product receive envelope validation](../../src/product/vpp/product_root_nfqueue_adapter.c:1384),
-[Unadmitted-envelope accounting](../../src/product/vpp/product_root_nfqueue_adapter.c:836).
+[Product verdict flags](../../src/product/vpp/product_root_nfqueue_adapter.c#L645),
+[Product receive envelope validation](../../src/product/vpp/product_root_nfqueue_adapter.c#L1384),
+[Unadmitted-envelope accounting](../../src/product/vpp/product_root_nfqueue_adapter.c#L836).
 
 Preserve the accepted contract: a trusted full native send result can settle
 each included logical verdict as `SUCCEEDED`; that means the native terminal
@@ -226,9 +226,9 @@ the existing conservative `OUTCOME_UNKNOWN` distinction. Lack of success ACKs
 alone is not a reason to mark every normal send unknown or introduce a new
 waiting queue. Never retry a packed datagram after dispatch uncertainty: it may
 reissue verdicts for already consumed IDs.
-[Accepted completion contract](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md:113),
-[Current product settlement](../../src/product/vpp/product_root_nfqueue_adapter.c:1050),
-[Current no-physical-retry sendmmsg boundary](../../src/product/vpp/product_root_nfqueue_adapter.c:1120).
+[Accepted completion contract](../archived/adr-legacy/decisions/PER_WORKER_FLOW_OWNERSHIP.md#L113),
+[Current product settlement](../../src/product/vpp/product_root_nfqueue_adapter.c#L1050),
+[Current no-physical-retry sendmmsg boundary](../../src/product/vpp/product_root_nfqueue_adapter.c#L1120).
 
 | Packed send observation | Current-contract settlement of the included identities |
 | --- | --- |
@@ -252,8 +252,8 @@ The current builder creates a minimal 32-byte verdict: 16-byte `nlmsghdr`,
 two 32-bit fields. The origin window is at most 16 messages, so the present
 shape fits in a fixed 512-byte packed buffer. This is a current-shape derivation,
 not a size promise for future payload or optional-attribute messages.
-[Product fixed request and builder](../../src/product/vpp/product_root_nfqueue_adapter.c:637),
-[Product window bound](../../src/product/vpp/product_packet_batch.h:7),
+[Product fixed request and builder](../../src/product/vpp/product_root_nfqueue_adapter.c#L637),
+[Product window bound](../../src/product/vpp/product_packet_batch.h#L7),
 [nfgenmsg UAPI](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/include/uapi/linux/netfilter/nfnetlink.h#34),
 [verdict header UAPI](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/include/uapi/linux/netfilter/nfnetlink_queue.h#70).
 
@@ -280,8 +280,8 @@ minimal verdict. Pack each verdict independently, preserve current order, flush
 when lane or flags change, and do not wait for future packets or introduce a
 retained verdict queue. A fault flag such as MSG_OOB must not spread from its
 one intended item to neighboring normal verdicts.
-[Product prepare identity checks](../../src/product/vpp/product_root_nfqueue_adapter.c:943),
-[Current lane/flags window grouping](../../src/product/vpp/product_root_nfqueue_adapter.c:1181),
+[Product prepare identity checks](../../src/product/vpp/product_root_nfqueue_adapter.c#L943),
+[Current lane/flags window grouping](../../src/product/vpp/product_root_nfqueue_adapter.c#L1181),
 [Kernel peer validation, lines 1077–1090](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/net/netfilter/nfnetlink_queue.c#1077).
 
 One syscall/datagram counter must remain separate from N logical verdict-attempt
@@ -290,28 +290,28 @@ native operation produces the trusted result, then apply the existing per-item
 outcome and pool-return lifecycle. Single-item windows remain valid; grouping
 does not require a full 16-message window or change the origin's exclusive FD
 authority.
-[Origin completion contract](../archived/specs/VPP_ROOT_BATCH_EXECUTION_SPEC.md:84),
-[Product finish/return lifecycle](../../src/product/vpp/product_root_nfqueue_adapter.c:1050).
+[Origin completion contract](../archived/specs/VPP_ROOT_BATCH_EXECUTION_SPEC.md#L84),
+[Product finish/return lifecycle](../../src/product/vpp/product_root_nfqueue_adapter.c#L1050).
 
 ## Narrow host protocol and layout probes
 
 Three read-only `NETLINK_ROUTE` GETLINK requests were sent in one 96-byte
 datagram. Independent results were success, ENODEV, success, demonstrating the
 ordinary walker continues after a middle callback error on that host.
-[Probe result](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-netlink-probe.json),
-[Probe source](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-netlink-probe.py).
+Probe result (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-netlink-probe.json`),
+Probe source (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-netlink-probe.py`).
 Separately, uid 1000 with zero effective capabilities sent three ordinary NFQ
 verdict messages without requested ACKs: sendto returned all 96 bytes, but only
 the first message received EPERM from the global capability check. No queue was
 configured and no verdict callback ran.
-[Denial result](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-nfnetlink-denial-probe.json),
-[Denial probe source](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-nfnetlink-denial-probe.py).
+Denial result (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-nfnetlink-denial-probe.json`),
+Denial probe source (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-nfnetlink-denial-probe.py`).
 The actual request-union layout was also compiled with warnings as errors:
 32-byte size/stride, alignment 4, and 512 bytes for 16 requests passed. The
 existing contiguous `requests[]` can therefore be the candidate sendto buffer,
 without a second userspace packing copy for this fixed shape.
-[Layout source](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-verdict-layout.c),
-[Layout result](../../build-output/root-verdict-datagram-research-20261012/probes/layout-result.json).
+Layout source (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-verdict-layout.c`),
+Layout result (`build-output/root-verdict-datagram-research-20261012/probes/layout-result.json`).
 These host probes do not prove live NFQ mixed-verdict execution on Android or
 performance gains; they supplement the pinned-source feasibility result.
 
@@ -323,8 +323,8 @@ reinjection accounts for 42.31% of sampled VPP process CPU, NFQ callback work
 without visible reinjection 1.39%, Netlink without a visible NFQ callback 10.72%,
 and syscall frames without visible Netlink 3.28%. The Wi-Fi path's inclusive
 18.60% and queue_work_on leaf's 13.66% overlap the reinjection category.
-[Reproducible stack attribution](../../build-output/root-verdict-datagram-research-20261012/stack-attribution.json),
-[Analysis script](../../build-output/root-verdict-datagram-research-20261012/analyze-attribution.py).
+Reproducible stack attribution (`build-output/root-verdict-datagram-research-20261012/stack-attribution.json`),
+Analysis script (`build-output/root-verdict-datagram-research-20261012/analyze-attribution.py`).
 
 These are visible-stack partitions, not intrinsic function time or an achievable
 speedup budget. They cover the sampled VPP process, excluding the capture app
@@ -351,4 +351,4 @@ discriminators, not executed tests or a new tracker backlog.
 
 The research wrote this report and temporary source caches. No product/test
 source, defaults, device state, new benchmark capture, Plane records or commits
-were changed; the [source closure proof](../../build-output/root-verdict-datagram-research-20261012/source-and-layout-proof.json) retains the unchanged Product identity.
+were changed; the source closure proof (`build-output/root-verdict-datagram-research-20261012/source-and-layout-proof.json`) retains the unchanged Product identity.

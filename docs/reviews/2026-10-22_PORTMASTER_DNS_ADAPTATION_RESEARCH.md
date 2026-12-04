@@ -173,8 +173,8 @@ PM自身的两个准备缺口必须避开：别名和名单都要在本次判断
 [K9]: ../../src/product/vpp/product_packet_graph.c#L4432
 [K10]: ../../src/product/vpp/product_vpn_tun_adapter.c#L204
 [K11]: ../../src/product/vpp/product_observation.h
-[D1]: ../adr/0011-application-dns-filtering-root-and-vpn.md
-[D2]: ../product/UNIFIED_RULE_ENGINE_SPEC.md
+[D1]: ../archived/adr-legacy/adr-v1/0011-application-dns-filtering-root-and-vpn.md
+[D2]: ../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md
 [B1]: 2026-10-03_HEV_DNS_REUSE_AND_CARES_FORK_RESEARCH.md
 [B2]: 2026-10-08_PORTMASTER_CNAME_FILTERING_REFERENCE.md
 [B3]: 2026-10-05_LINUX_PORTMASTER_DNS_REFERENCE_RESEARCH.md

@@ -26,11 +26,11 @@ AOSP 已有较小的 `evaluate_domain_name` 前置判断 seam：同步、进程�
 
 | 材料/只读结果 | 可以确认的事实 | 不能推导的结论 |
 | --- | --- | --- |
-| [toolkit README](/home/js/Git/sucre/sucre-android16-toolkit/README.md:9) | 自述 Android16、Pixel6a、历史单机验证 | 所有 Android16、最新 Mainline APEX 与 KSU 兼容 |
-| [04-deploy.sh](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:244) | 生成 `post-fs-data.sh`，把模板 resolver 绑定到 `/apex/com.android.resolv*/lib64/` | 当前设备已安装该生成物、netd 已加载该库 |
-| [现存 KSU 补充记录](/home/js/Git/sucre/KSU/sucre-module/SUPPLEMENTAL_CHANGES.md:12) | 包含 `overlay.d/sbin/libnetd_resolv.so` 和 Magisk init 材料 | KernelSU 自动处理 `overlay.d` |
+| toolkit README (`/home/js/Git/sucre/sucre-android16-toolkit/README.md:9`) | 自述 Android16、Pixel6a、历史单机验证 | 所有 Android16、最新 Mainline APEX 与 KSU 兼容 |
+| 04-deploy.sh (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:244`) | 生成 `post-fs-data.sh`，把模板 resolver 绑定到 `/apex/com.android.resolv*/lib64/` | 当前设备已安装该生成物、netd 已加载该库 |
+| 现存 KSU 补充记录 (`/home/js/Git/sucre/KSU/sucre-module/SUPPLEMENTAL_CHANGES.md:12`) | 包含 `overlay.d/sbin/libnetd_resolv.so` 和 Magisk init 材料 | KernelSU 自动处理 `overlay.d` |
 | 现存 `/home/js/Git/sucre/KSU/sucre-module/` | 本轮枚举未见 `post-fs-data.sh` 或 `system/etc/init/` 文件 | 与生成器输出相同，或 resolver 覆盖必然启用 |
-| [现存 overlay init](/home/js/Git/sucre/KSU/sucre-module/overlay.d/init.sucre.rc:8) | 使用 `u:r:magisk:s0`、`${MAGISKTMP}`，硬编码 APEX `@350090000` | 这套命名空间/属性/版本路径能原样用于 KSU |
+| 现存 overlay init (`/home/js/Git/sucre/KSU/sucre-module/overlay.d/init.sucre.rc:8`) | 使用 `u:r:magisk:s0`、`${MAGISKTMP}`，硬编码 APEX `@350090000` | 这套命名空间/属性/版本路径能原样用于 KSU |
 
 对现存 KSU 库执行 `readelf -h -d -n -l -V`：ELF64/AArch64，SONAME `libnetd_resolv.so`，Build ID `a19eaf8ec174eb41445dc005711e2355`。
 Android ident note 为十六进制 `0x22`（34）；这不是 resolver 源码版本、设备 Android16 匹配或实际 hook 行为的证明。
@@ -39,8 +39,8 @@ ELF 元数据只识别样本，不能从中证明内部 IPC、超时、锁和拒
 
 两份库的 SHA-256 **不同**，不可混作同一已验证构建：
 
-- [现存 KSU 库](/home/js/Git/sucre/KSU/sucre-module/overlay.d/sbin/libnetd_resolv.so)：`983afc70603ab5b993ff9203859ea40eddb02ae1bae631e1875554517b05d493`。
-- [toolkit 模板库](/home/js/Git/sucre/sucre-android16-toolkit/module-template/sucre-blocker-magisk/overlay.d/sbin/libnetd_resolv.so)：`457ae58fa9182822d23a7308fca65b69249a8929ee898942a45a7dadd61fef0b`。
+- 现存 KSU 库 (`/home/js/Git/sucre/KSU/sucre-module/overlay.d/sbin/libnetd_resolv.so`)：`983afc70603ab5b993ff9203859ea40eddb02ae1bae631e1875554517b05d493`。
+- toolkit 模板库 (`/home/js/Git/sucre/sucre-android16-toolkit/module-template/sucre-blocker-magisk/overlay.d/sbin/libnetd_resolv.so`)：`457ae58fa9182822d23a7308fca65b69249a8929ee898942a45a7dadd61fef0b`。
 
 ## 从启动、APEX 到实际加载
 
@@ -77,7 +77,7 @@ Android15 起 VNDK 已弃用，旧 vendor image 可保留较早 VNDK；不能拿
 
 Binder AIDL 有冻结版本，但版本化不消除实际 permission、SELinux 和服务生命周期约束。[AIDL 构建][A18]
 netd SELinux 限定 DNS 服务发现和对 App 的 Binder 调用；Root UID不等于任意 domain 可以双向调用。[netd policy][A19]
-bind 不会自动赋予 payload 原 APEX 文件的正确 SELinux 标签；旧 `post-mount.sh` 的 chcon 修的是另一个可执行文件，不能证明 resolver 可被 netd 映射。[旧 chcon](/home/js/Git/sucre/KSU/sucre-module/post-mount.sh:9)
+bind 不会自动赋予 payload 原 APEX 文件的正确 SELinux 标签；旧 `post-mount.sh` 的 chcon 修的是另一个可执行文件，不能证明 resolver 可被 netd 映射。旧 chcon (`/home/js/Git/sucre/KSU/sucre-module/post-mount.sh:9`)
 
 ## 旧生成脚本逐步审计
 
@@ -85,14 +85,14 @@ bind 不会自动赋予 payload 原 APEX 文件的正确 SELinux 标签；旧 `p
 
 | 步骤/源码 | 问题与可能结果 |
 | --- | --- |
-| [复制模板](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:51) | 复制预制 `.so`，没有在这里对设备 resolver 重建或核对符号。未知模板/厂商/APEX → loader/init 失败风险。 |
-| [同包 JAR](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:80) | 同时覆盖 framework/services；DEX、framework/Binder 补丁不兼容也能影响 zygote/system_server，必须独立归因。 |
-| [customize 配置](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:121) | MINAPI/MAXAPI 是注释；没有模块 hash/netd 架构/APEX 版本准入。MMT 接受安装不等于 resolver 兼容。 |
-| [post-fs-data bind](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:254) | 只检查 lib64 目录，glob 多个版本；APEX尚未就绪/namespace不对可无效果，成功加载错误库可击穿 netd。 |
-| [结果记录](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:257) | `mount ... \| tee` 后无论 mount 状态都写 Mounted；生成脚本内无可靠失败传播。日志不能当成功证据。 |
-| [晚启动 helper](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:203) | 等 boot_completed 才启动；若早期 hook 同步等它，则依赖成环。库是否实际如此等待未测。 |
-| [生成 init RC](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:279) | 放 `/system/etc/init/` 不证明被 init 导入；AOSP通常早已解析此目录。若确实加载，还要核对 service/domain/重复启动。 |
-| [校验清单](/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:436) | 检查文件存在/文本规则，没有真实 ELF加载、APEX身份、netd存活或DNS验证；也未列生成 post-fs-data 的关键闭包检查。 |
+| 复制模板 (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:51`) | 复制预制 `.so`，没有在这里对设备 resolver 重建或核对符号。未知模板/厂商/APEX → loader/init 失败风险。 |
+| 同包 JAR (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:80`) | 同时覆盖 framework/services；DEX、framework/Binder 补丁不兼容也能影响 zygote/system_server，必须独立归因。 |
+| customize 配置 (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:121`) | MINAPI/MAXAPI 是注释；没有模块 hash/netd 架构/APEX 版本准入。MMT 接受安装不等于 resolver 兼容。 |
+| post-fs-data bind (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:254`) | 只检查 lib64 目录，glob 多个版本；APEX尚未就绪/namespace不对可无效果，成功加载错误库可击穿 netd。 |
+| 结果记录 (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:257`) | `mount ... \| tee` 后无论 mount 状态都写 Mounted；生成脚本内无可靠失败传播。日志不能当成功证据。 |
+| 晚启动 helper (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:203`) | 等 boot_completed 才启动；若早期 hook 同步等它，则依赖成环。库是否实际如此等待未测。 |
+| 生成 init RC (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:279`) | 放 `/system/etc/init/` 不证明被 init 导入；AOSP通常早已解析此目录。若确实加载，还要核对 service/domain/重复启动。 |
+| 校验清单 (`/home/js/Git/sucre/sucre-android16-toolkit/scripts/modules/04-deploy.sh:436`) | 检查文件存在/文本规则，没有真实 ELF加载、APEX身份、netd存活或DNS验证；也未列生成 post-fs-data 的关键闭包检查。 |
 
 AOSP `LoadBootScripts` 早期解析 `/system/etc/init`，不能把后来的 systemless overlay 当自动重新导入。[init 解析][A20]
 旧 post-fs-data 段本身没有 `setprop` 或等待 boot_completed；不能把“这些写法会死锁”指认为该段已存在的错误。

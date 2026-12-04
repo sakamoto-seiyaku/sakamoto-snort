@@ -1,5 +1,7 @@
 # SAKAMOTO-230 — real Linux NFQUEUE acceptance entry
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **functional PASS**, 2026-09-08. The actual default Product graph runs
 on Linux and passes the same-source Pixel Root baseline. No Host evidence graph,
 POC datapath, platform UI, daemon or numeric namespace discriminator was added.

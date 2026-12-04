@@ -19,11 +19,11 @@ The installed APK SHA-256 is
 `d41275b8c7e5b84ad8316ddb6d13fba64acd77d82f1afdf2efabc345d0093f32`.
 Raw runs, screenshots, UIAutomator XML, typed replies, build inputs and
 retained failed attempts are under `build-output/t28-20260927/`.
-The [combined final verifier](../../build-output/t28-20260927/final-verification.json)
+The combined final verifier (`build-output/t28-20260927/final-verification.json`)
 is `VALID`: it rehashes both frozen Product source copies and the Host/APK
 artifacts, joins all seven acceptance verifiers, checks the stopped-device
 readback, and confirms all 34 unrelated dirty files against the captured
-entry baseline. The [evidence index](../../build-output/t28-20260927/evidence-index.json)
+entry baseline. The evidence index (`build-output/t28-20260927/evidence-index.json`)
 rehashes 22,312 retained files with zero mismatches; its SHA-256 is
 `ca8f90a4f2d4cc1069a5921d61e5d22922b2d0e54b118c084d2d8714697c2064`.
 
@@ -41,12 +41,12 @@ rehashes 22,312 retained files with zero mismatches; its SHA-256 is
 
 The Linux run uses real NFQUEUE packet capture and a saved Rust SQLite store.
 The independent baseline verifier is
-[`linux-dashboard-final4b-verification.json`](../../build-output/t28-20260927/linux-dashboard-final4b-verification.json)
+`build-output/t28-20260927/linux-dashboard-final4b-verification.json`
 (`VALID`); the R1–R4 final4 verification files in the same evidence directory
 are also `VALID`. Each R-tier verifier checks the real packet oracle,
 generation, labels, availability, resources, pagination limits and a specific
 stopped Flow. The Pixel
-[`pixel-dashboard-final4-verification.json`](../../build-output/t28-20260927/pixel-dashboard-final4-verification.json)
+`build-output/t28-20260927/pixel-dashboard-final4-verification.json`
 is `VALID` for both profiles, independently checking wire capture, endpoint
 echoes, dropped payload exclusion, selected rule counts, raw typed replies,
 screen XML and 64-bit winner text. Both profiles used an isolated scaled
@@ -69,12 +69,12 @@ and [VPN release gate](../archived/product/ANDROID_L4_RELEASE_GATE.md), not evid
 ordinary-user VPN protection. The controlled HEV run above supplies the
 separate available VPN packet-path/query evidence. The normal UI attempt and
 its raw response are retained in `pixel-vpn-ui-final4c/`; its
-[independent verifier](../../build-output/t28-20260927/pixel-vpn-ui-final4c-verification.json)
+independent verifier (`build-output/t28-20260927/pixel-vpn-ui-final4c-verification.json`)
 reports `VALID_EXPECTED_UNAVAILABLE`. The separate Spec reviewer confirmed
 that these two branches satisfy T28's diagnostic acceptance without changing
 the VPN launch boundary.
 
-The [final stopped-device readback](../../build-output/t28-20260927/device-final4c-readback/summary.json)
+The final stopped-device readback (`build-output/t28-20260927/device-final4c-readback/summary.json`)
 is `PASS` and checks no VPP or owned NFQUEUE hook, KernelSU
 grant, removed debug selector, installed APK identity, SQLite integrity and
 the ordinary observation history. Both ordinary file hashes match their T27

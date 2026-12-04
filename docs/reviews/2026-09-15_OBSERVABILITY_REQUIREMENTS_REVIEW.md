@@ -38,10 +38,10 @@ graph 的最近匹配字段还包含为 S192 验证保留相关 probe 结果的�
 
 ### 2.2 Android 留存的数据结构不等于当前 native 链路已经打通
 
-- `BoundedActivityStore` 当前是容量有界的内存 `ArrayList`，默认 256 条；容量淘汰记录 `evictedRecords`。这不是已实现的按时间及磁盘容量保留的全历史数据库。[源码](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/BoundedActivityStore.java)
-- `ProductActivityProjectionStore` 将一个选中应用的 `AppDetail` 投影保存为 properties 文件；其持久化不能证明全部应用的后台 Activity 已持续入库。[源码](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductActivityProjectionStore.java)
+- `BoundedActivityStore` 当前是容量有界的内存 `ArrayList`，默认 256 条；容量淘汰记录 `evictedRecords`。这不是已实现的按时间及磁盘容量保留的全历史数据库。（历史源码 `BoundedActivityStore.java`，已移除）
+- `ProductActivityProjectionStore` 将一个选中应用的 `AppDetail` 投影保存为 properties 文件；其持久化不能证明全部应用的后台 Activity 已持续入库。（历史源码 `ProductActivityProjectionStore.java`，已移除）
 - `RuntimeService.ingestLatestNativeActivity` 仍向旧 vNext socket 请求 `NFQUEUE.STATUS / VPN_TUN.STATUS`，读取 `policyDropActivity / allowedFlowActivity` 的 `totalRecords + last...`，再调用 Java ingestor。本次搜索当前 `src/product/`、`crates/product-core/` 与 native bridge，没有找到对应旧 JSON producer；当前接口地图也明确旧 netstring 接口属于历史。[RuntimeService](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java)、[旧调用客户端](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlFdClient.java)、[现行接口地图](../INTERFACE_SPECIFICATION.md)
-- 即使孤立看该 ingestor，它按总数推进摄取最近一条，而不是完整拉取中间全部记录；timestamp 由 Java 摄取时传入，DROP 行填写 1 包、0 字节和 `detailLossy=true`。这些不能充当完整的事件时间及字节统计。[ingestor](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductNativeActivityIngestor.java)
+- 当时的 `ProductNativeActivityIngestor.java`（现已移除）按总数推进摄取最近一条，而不是完整拉取中间全部记录；timestamp 由 Java 摄取时传入，DROP 行填写 1 包、0 字节和 `detailLossy=true`。这些不能充当完整的事件时间及字节统计。
 
 因此，本轮结论是“现有 Java 类型与投影不能证明当前 C 产品的完整活动采集闭环”，不是一次设备运行失败诊断。本轮没有启动运行时核验这些路径，也不在研究中修改它们。
 

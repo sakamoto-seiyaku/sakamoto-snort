@@ -3,7 +3,7 @@
 This record separates each artifact's actual qualification. Task authority is
 [SAKAMOTO-322](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/50c8d194-55b4-422c-a20f-de275e001970),
 under the [application DNS specification](../archived/specs/APPLICATION_DNS_SPEC.md).
-The evidence root is [the S322 coordination directory](../../build-output/s322-dot-bootstrap-20261029/coordination/).
+The evidence root is the S322 coordination directory (`build-output/s322-dot-bootstrap-20261029/coordination`).
 
 ## Implemented contract
 
@@ -58,8 +58,8 @@ resolved fixed `localhost`, an independent finite Android TLS peer authenticated
 that identity, and an ordinary App received the exact original-resolver reply.
 Physical/loopback/TUN captures, normal SQLite close/reopen and independent whole
 history reads, native-zero Stop and all owned peer/collector cleanup are retained
-in [Root bootstrap R3](../../build-output/s322-dot-bootstrap-20261029/coordination/device-root-n1-bootstrap-r3/result.json)
-and [VPN bootstrap R1](../../build-output/s322-dot-bootstrap-20261029/coordination/device-vpn-n1-bootstrap-r1/result.json).
+in Root bootstrap R3 (`build-output/s322-dot-bootstrap-20261029/coordination/device-root-n1-bootstrap-r3/result.json`)
+and VPN bootstrap R1 (`build-output/s322-dot-bootstrap-20261029/coordination/device-vpn-n1-bootstrap-r1/result.json`).
 These records qualify their exact earlier artifacts, not later source changes.
 
 Original RED/HOLD results are retained in the coordination directory. They include

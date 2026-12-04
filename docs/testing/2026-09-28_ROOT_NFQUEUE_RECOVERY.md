@@ -14,17 +14,17 @@ Android receiver 使用本代 `Process`、channel、generation 和当前显式�
 
 主机端 `android-runtime-contract-test.sh`（包括严格事件解析、旧 generation 拒绝、满队列关键事件/Stop 保序与并发生产者）、`product_platform_boundary_test.py`、`product_plugin_init_contract.sh`、Android VPP stage 和 APK 构建均通过。历史 `s172-product-lifecycle-contract-test.sh` 的硬编码 `/tmp/sakamoto-172-vpp-official...` 源码目录不存在，脚本在首个文件检查即退出；本轮没有把它当作修复回归结果。
 
-最终已安装 APK：[产物](../../build-output/root-recovery-20260928/apk/sakamoto-runtime-debug.apk)，SHA-256 `653b7ea3ec1b53f0aa5b2a7206bebda99740ecbec478382220fecda0d89447ca`；[安装后读回](../../build-output/root-recovery-20260928/final-device.json)与本地文件一致。设备是原有 Pixel 6a，产品 App UID 12632 的 KernelSU grant 在每次安装后核对。以下故障均用真实 Root VPP 运行和诊断 CLI 注入，UI 返回 HOME 后仍由 RuntimeService 自主处理：
+最终已安装 APK：产物 (`build-output/root-recovery-20260928/apk/sakamoto-runtime-debug.apk`)，SHA-256 `653b7ea3ec1b53f0aa5b2a7206bebda99740ecbec478382220fecda0d89447ca`；安装后读回 (`build-output/root-recovery-20260928/final-device.json`)与本地文件一致。设备是原有 Pixel 6a，产品 App UID 12632 的 KernelSU grant 在每次安装后核对。以下故障均用真实 Root VPP 运行和诊断 CLI 注入，UI 返回 HOME 后仍由 RuntimeService 自主处理：
 
 | 验证 | 结果 |
 | --- | --- |
 | 暂时错误 | `listener-fault 0 105`（`ENOBUFS`）返回 `fatal=0, ready_mask=15`；同代仍运行，四队列仍在。此项在早期同 C 分类实现的 APK 上完成。 |
 | 永久错误与三次预算 | lane 0 `EBADF` 故障后旧代 `native_root_drain=true`、residue clean，下一代恢复。上一 APK（SHA `af210784c88176118b9083b3b628f7e3f6f1422ddc9fc68eab5183002b1d4bce`，同 Java 恢复逻辑、同生产 C listener 路径，缺最终一次性诊断开关）连续故障分别记录 `attempt=1 delay_ms=1000`、`attempt=2 delay_ms=5000`、`attempt=3 delay_ms=15000`；第四次后状态 `runtime_recovery_intervention_required`、`protectionRunning=false`、`mayBeActive=false`，错误文本保留 lane 0 / epoll / errno 9。 |
 | 60 秒重置 | 上述 APK 的恢复代 1799 运行后 60.036 秒记录 `root_recovery=healthy_reset`；随后的故障重新从 `attempt=1` 开始。 |
-| 旧包排空 | [一次性在途故障日志](../../build-output/root-recovery-20260928/final-inflight-root-last-failure.log)记录真实 TCP packet 1 `submit_external` 后 `pending=1` 才触发 listener fault；同 packet 1 随后完成 `NF_ACCEPT` syscall（`result=32 errno=0`），退役时 verdict/return 各 1，最终 pending、buffer、obligation、handoff、completion frame 均为 0。新代恢复后门闸放行的 3 秒 TCP 发送与接收同为 97,730,560 B。 |
+| 旧包排空 | 一次性在途故障日志 (`build-output/root-recovery-20260928/final-inflight-root-last-failure.log`)记录真实 TCP packet 1 `submit_external` 后 `pending=1` 才触发 listener fault；同 packet 1 随后完成 `NF_ACCEPT` syscall（`result=32 errno=0`），退役时 verdict/return 各 1，最终 pending、buffer、obligation、handoff、completion frame 均为 0。新代恢复后门闸放行的 3 秒 TCP 发送与接收同为 97,730,560 B。 |
 | Stop 取消 | 最终包在代 1808 的第二次故障明确发布 `attempt=2`、5 秒待重启时收到 Stop；代 1808 变为 stopped，超过原 timer 截止时间仍无代 1809。 |
 
-最终包之前、同一生产 C listener 逻辑的 [8 秒 Root TCP 诊断](../../build-output/root-recovery-20260928/tcp8-after-cli.txt)中，UID 12632 两端均交付 177,143,808 B，四个 listener/FD 始终 ready，原图和完成债务归零。但同 tuple VPP Flow `orig_bytes=118,503,156`，Adapter 记录 34,114 次未入图包的 NF_ACCEPT（其中 6,751 次 reserve 路径）；因此 176.43 Mbps 只描述端点交付，**不是完整策略路径吞吐成绩**。既有 envelope、NFQUEUE 拥塞和内核 bypass 需要分开核账，本次没有扩展 GSO/链式 buffer 或变更规则。
+最终包之前、同一生产 C listener 逻辑的 8 秒 Root TCP 诊断 (`build-output/root-recovery-20260928/tcp8-after-cli.txt`)中，UID 12632 两端均交付 177,143,808 B，四个 listener/FD 始终 ready，原图和完成债务归零。但同 tuple VPP Flow `orig_bytes=118,503,156`，Adapter 记录 34,114 次未入图包的 NF_ACCEPT（其中 6,751 次 reserve 路径）；因此 176.43 Mbps 只描述端点交付，**不是完整策略路径吞吐成绩**。既有 envelope、NFQUEUE 拥塞和内核 bypass 需要分开核账，本次没有扩展 GSO/链式 buffer 或变更规则。
 
 尝试从 `run-as` 诊断 helper 向当前私有 socket 发送旧 generation datagram 时，SELinux 返回 `Permission denied`；未改变产品权限或增加调试接口。主机事件解析测试验证旧 generation 不匹配会被拒绝，服务 handler 还检查绑定的 `Process` 和当前 epoch。此项没有独立真机注入成功证据。
 

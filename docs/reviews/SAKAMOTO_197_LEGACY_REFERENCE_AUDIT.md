@@ -84,9 +84,10 @@ release-era assumptions and are intentionally not counted as current evidence:
 - `tests/device/s71-dual-profile-closure-gate.sh`;
 - related S54/S55/S59/S70/S71 contract wrappers.
 
-These are archive/retarget follow-up material, not a reason to reintroduce C++
-or to run an obsolete gate. The current acceptance source is the latest
-S195/S196 dossier and its current-head contracts.
+This list records the paths at the time of the audit. SAKAMOTO-342 removed the
+S71 gate and archived the [S69 matrix](../../tests/archive/device-legacy-202612/s69-product-vpn-runtime-matrix.sh)
+and [S59 final evidence suite](../../tests/archive/retired-contracts/README.md).
+Use the [regression guide](../../tests/README.md) for current acceptance entrypoints.
 
 ## Verification
 

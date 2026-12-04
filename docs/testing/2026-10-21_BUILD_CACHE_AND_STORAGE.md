@@ -9,7 +9,7 @@ This verifies the local build workflow; no APK was installed and no new Root/VPN
 traffic or performance acceptance was performed.
 
 The implementation follows commit `4d27ebb4`; exact changed-file identities are
-retained in the local [source receipt](../../build-output/build-cache-20261021/source-receipt.json).
+retained in the local source receipt (`build-output/build-cache-20261021/source-receipt.json`).
 The [standing build/retention constraints](../agents/build-cache.md) apply to
 subsequent experiments.
 
@@ -64,13 +64,13 @@ experiment. APK hashes differ because version codes advance.
 
 Retained local records:
 
-- [Android final two-build result](../../build-output/build-cache-20261021/android-final/result.json),
-  [Host final result](../../build-output/build-cache-20261021/host-final/result.json),
-  [APK final result](../../build-output/build-cache-20261021/apk-final/result.json).
-  A [post-format Android repeat](../../build-output/build-cache-20261021/android-post-format/result.json)
+- Android final two-build result (`build-output/build-cache-20261021/android-final/result.json`),
+  Host final result (`build-output/build-cache-20261021/host-final/result.json`),
+  APK final result (`build-output/build-cache-20261021/apk-final/result.json`).
+  A post-format Android repeat (`build-output/build-cache-20261021/android-post-format/result.json`)
   rebuilt only the affected Rust crate/JNI link, then returned to 0.85 s with
   zero compilation and the same payload hashes.
-- [Deliberate input invalidation](../../build-output/build-cache-20261021/invalidation/result.json):
+- Deliberate input invalidation (`build-output/build-cache-20261021/invalidation/result.json`):
   scalar/packed mode changes rebuild the plugin without recompiling Rust
   dependencies; modifying a generated VAPI header rebuilds the Rust C bridge and
   JNI link. Header contents and packed mode were restored; the final repeat has
@@ -108,7 +108,7 @@ destinations; retain the build log and compare compiler outputs, not only time.
 
 ## Storage result and retention
 
-The [initial inventory](../../build-output/storage-audit-20261021/findings.json)
+The initial inventory (`build-output/storage-audit-20261021/findings.json`)
 found 37.8 GiB under this repo's `build-output`, 12.3 GiB of historical POC work,
 and 157.4 GiB under `/tmp`. Full-file hash comparisons found about 16.9 GiB of
 redundant large-file allocations in the checked scope, excluding existing hard
@@ -129,19 +129,19 @@ atomic replacement with a hard link. Shared aliases were made read-only.
 | Allocated blocks released | 12.363 GiB | 1.066 GiB | 14,419,210,240 bytes / 13.429 GiB |
 | Measured filesystem available increase | 12.361 GiB | 1.066 GiB | 14,417,756,160 bytes / 13.428 GiB |
 
-The [cleanup result](../../build-output/build-cache-20261021/cleanup-result.json)
-and [journal](../../build-output/build-cache-20261021/dedup-journal.jsonl) retain
+The cleanup result (`build-output/build-cache-20261021/cleanup-result.json`)
+and journal (`build-output/build-cache-20261021/dedup-journal.jsonl`) retain
 original metadata, paths, hashes and each replacement. A separate
-[postcheck](../../build-output/build-cache-20261021/cleanup-postcheck.json)
+postcheck (`build-output/build-cache-20261021/cleanup-postcheck.json`)
 rehashed all canonical artifacts and verified every alias still names its
 expected read-only inode. Frozen shared aliases must be replaced by a new file
 and atomic rename if future work needs different contents.
 
 Once all builds finished, their redundant published distributions were frozen
 and deduplicated separately with the same guards. The
-[verification cleanup](../../build-output/build-cache-20261021/verification-cleanup-result.json),
-[separate journal](../../build-output/build-cache-20261021/verification-dedup-journal.jsonl)
-and [combined result](../../build-output/build-cache-20261021/final-storage-result.json)
+verification cleanup (`build-output/build-cache-20261021/verification-cleanup-result.json`),
+separate journal (`build-output/build-cache-20261021/verification-dedup-journal.jsonl`)
+and combined result (`build-output/build-cache-20261021/final-storage-result.json`)
 retain this second phase. It does not link any distribution to a mutable compiler
 output. The final local compilation caches occupy about 516 MiB.
 
@@ -157,8 +157,8 @@ A subsequent recheck covered the remaining audited duplicate groups and all
 deduplication released another **3.741 GiB** from finalized historical POC
 libraries/APKs, immutable evidence snapshots and two frozen WASM output copies.
 It replaced 192 allocations in 90 groups, retaining paths and full-file hashes.
-The [supplemental result](../../build-output/build-cache-20261021/supplemental-cleanup-result.json)
-and [journal](../../build-output/build-cache-20261021/supplemental-dedup-journal.jsonl)
+The supplemental result (`build-output/build-cache-20261021/supplemental-cleanup-result.json`)
+and journal (`build-output/build-cache-20261021/supplemental-dedup-journal.jsonl`)
 record the operation. Existing writable hard links with potentially mutable
 aliases, sources, Git stores and validated build inputs were excluded.
 
@@ -170,10 +170,10 @@ Source paths, inode metadata and full hashes were journaled before unlinking;
 open/mapped files were excluded. Linked executables/libraries, matching symbols,
 logs, coverage observations, third-party objects and current C/VPP compilation
 caches were retained. See the separate
-[daemon-object result](../../build-output/build-cache-20261021/retired-cxx-object-cleanup-result.json)
-and [test-object result](../../build-output/build-cache-20261021/retired-cxx-test-object-result.json).
+daemon-object result (`build-output/build-cache-20261021/retired-cxx-object-cleanup-result.json`)
+and test-object result (`build-output/build-cache-20261021/retired-cxx-test-object-result.json`).
 
-The [expanded final result](../../build-output/build-cache-20261021/expanded-final-storage-result.json)
+The expanded final result (`build-output/build-cache-20261021/expanded-final-storage-result.json`)
 attributes **20,198,588,416 bytes / 18.811 GiB** of released allocations to this
 work. All **969 unique retained artifact/evidence paths** were checked against
 their expected full-file hashes and remain read-only. System-wide free-space
@@ -190,6 +190,6 @@ The original repo audit still reports about **0.628 GiB** of same-content
 allocations across 26 groups involving source/Git stores, mutable compilation
 trees, validated build inputs, writable hard-link aliases or unclassified legacy
 paths. They are listed in the
-[residual inventory](../../build-output/build-cache-20261021/final-residual-duplicates.json).
+residual inventory (`build-output/build-cache-20261021/final-residual-duplicates.json`).
 They were retained explicitly; this record does not claim that every duplicate
 or unique historical file on the machine has been removed.

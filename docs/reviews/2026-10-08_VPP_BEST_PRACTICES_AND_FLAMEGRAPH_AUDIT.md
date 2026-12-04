@@ -31,13 +31,13 @@
 
 ### 3.1 主窗口用已经修复 getenv 的 TCP 原始图
 
-主证据为 [mode-fix TCP火焰图](../../build-output/vpn-mode-fix-20260928/vpn/vpp-tcp25-first20-flamegraph.html) 和同目录 `tcp25.perf.data`，正式负载前20秒。sender monotonic start为 `1448741721188548`，结束裁剪到 `1448761721188548`；VPP PID29120，3,954样本，period合计19,869,344,250ns，其中2,299个样本在kernel，3,953个属于`vpp_wk_0`。
+主证据为 mode-fix TCP火焰图 (`build-output/vpn-mode-fix-20260928/vpn/vpp-tcp25-first20-flamegraph.html`) 和同目录 `tcp25.perf.data`，正式负载前20秒。sender monotonic start为 `1448741721188548`，结束裁剪到 `1448761721188548`；VPP PID29120，3,954样本，period合计19,869,344,250ns，其中2,299个样本在kernel，3,953个属于`vpp_wk_0`。
 
-匹配插件pre-strip GNU build-id为 `ff7e9df8628e8423936c58644e9247f9d59e68ce`，symbol ELF SHA-256为`dbdd15e289e9c919e0ddb6e89a6be344a98133763b529504f44b762821e3d615`；[ELF identity](../../build-output/vpn-mode-fix-20260928/elf-identity.json)记录27个可加载节与APK/stage相同。未使用当前重建ELF冒充旧样本。
+匹配插件pre-strip GNU build-id为 `ff7e9df8628e8423936c58644e9247f9d59e68ce`，symbol ELF SHA-256为`dbdd15e289e9c919e0ddb6e89a6be344a98133763b529504f44b762821e3d615`；ELF identity (`build-output/vpn-mode-fix-20260928/elf-identity.json`)记录27个可加载节与APK/stage相同。未使用当前重建ELF冒充旧样本。
 
 ### 3.2 UDP交叉窗口有独立分母
 
-有效VPN UDP前22秒为1,994 VPP样本，Root UDP前22秒为2,096；取[原matched22摘要](../../build-output/vpn-throughput-profile-20260928/vpn/udp25-matched22.hotspots.json)及[Root对应摘要](../../build-output/vpn-throughput-profile-20260928/root/udp25-matched22.hotspots.json)。它们来自之前的带符号APK，不能与mode-fix混合计数或认作同一性能比较。
+有效VPN UDP前22秒为1,994 VPP样本，Root UDP前22秒为2,096；取原matched22摘要 (`build-output/vpn-throughput-profile-20260928/vpn/udp25-matched22.hotspots.json`)及Root对应摘要 (`build-output/vpn-throughput-profile-20260928/root/udp25-matched22.hotspots.json`)。它们来自之前的带符号APK，不能与mode-fix混合计数或认作同一性能比较。
 
 以下不作为当前优化收益：
 
@@ -69,7 +69,7 @@
 
 ## 5. 最明确项：零规则还付cache散列
 
-[修复后TCP暖机typed读回](../../build-output/vpn-mode-fix-20260928/flows/vpn-tcp25-warmup/attempt0-page0.json)为 `policy_source.active_rule_count=0`、`vpp.policy_rule_count=0`，revision907、snapshot hash13236810628840110106。旧有效TCP、VPN UDP、Root UDP前后读回也为零规则；采样没有证据支持“大规则匹配导致这一热点”。
+修复后TCP暖机typed读回 (`build-output/vpn-mode-fix-20260928/flows/vpn-tcp25-warmup/attempt0-page0.json`)为 `policy_source.active_rule_count=0`、`vpp.policy_rule_count=0`，revision907、snapshot hash13236810628840110106。旧有效TCP、VPN UDP、Root UDP前后读回也为零规则；采样没有证据支持“大规则匹配导致这一热点”。
 
 `product_l4_policy_match_cached` self156/3954=3.95%。其中128个样本在下列**匹配ELF**循环，占VPP3.24%、该函数self82.05%：
 

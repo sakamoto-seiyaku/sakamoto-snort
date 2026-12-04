@@ -15,11 +15,11 @@
 ## 已核对的一手来源
 
 - [Codex Hooks 官方文档](https://learn.chatgpt.com/docs/hooks)：生命周期事件、Hook 并发、配置合并、子代理使用父 session_id、PreToolUse 输入、信任审核与 code mode 嵌套工具覆盖。
-- [本机 STS skill](/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/skills/stop-that-shit/SKILL.md)：初始观察模式、显式契约、Guard 与工程判断的边界。
-- [契约解析](/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/contracts.cjs:9)：默认 unconfirmed/watch；只解析正式 STS 指令与有限自然语言纠正，不识别 Matt workflow。
-- [Codex 适配器](/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/adapters/codex-hooks.cjs:27)：当前以 session_id 传给核心，未转换 agent_id 为独立角色契约；仅识别指定的 UUID spawn/wait 完成形状。
-- [工具分类](/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/adapters/codex-tool-classifier.cjs:66)、[决策](/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/decision.cjs:95)：只读模式拒绝未知操作、文件边界要求可见写入目标、有限预算要求生命周期证据。
-- [ask-matt](/home/js/.agents/skills/ask-matt/SKILL.md)、[implement](/home/js/.agents/skills/implement/SKILL.md)、[code-review](/home/js/.agents/skills/code-review/SKILL.md)、[handoff](/home/js/.agents/skills/handoff/SKILL.md)、[to-spec](/home/js/.agents/skills/to-spec/SKILL.md)、[to-tickets](/home/js/.agents/skills/to-tickets/SKILL.md)、[grill-with-docs](/home/js/.agents/skills/grill-with-docs/SKILL.md)。ask-matt 提到的 implement-spec 在当前全局技能目录没有实际文件，不能当成已安装入口。
+- 本机 STS skill (`/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/skills/stop-that-shit/SKILL.md`)：初始观察模式、显式契约、Guard 与工程判断的边界。
+- 契约解析 (`/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/contracts.cjs:9`)：默认 unconfirmed/watch；只解析正式 STS 指令与有限自然语言纠正，不识别 Matt workflow。
+- Codex 适配器 (`/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/adapters/codex-hooks.cjs:27`)：当前以 session_id 传给核心，未转换 agent_id 为独立角色契约；仅识别指定的 UUID spawn/wait 完成形状。
+- 工具分类 (`/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/adapters/codex-tool-classifier.cjs:66`)、决策 (`/home/js/.codex/plugins/cache/stop-that-shit/stop-that-shit/0.2.5/src/decision.cjs:95`)：只读模式拒绝未知操作、文件边界要求可见写入目标、有限预算要求生命周期证据。
+- ask-matt (`/home/js/.agents/skills/ask-matt/SKILL.md`)、implement (`/home/js/.agents/skills/implement/SKILL.md`)、code-review (`/home/js/.agents/skills/code-review/SKILL.md`)、handoff (`/home/js/.agents/skills/handoff/SKILL.md`)、to-spec (`/home/js/.agents/skills/to-spec/SKILL.md`)、to-tickets (`/home/js/.agents/skills/to-tickets/SKILL.md`)、grill-with-docs (`/home/js/.agents/skills/grill-with-docs/SKILL.md`)。ask-matt 提到的 implement-spec 在当前全局技能目录没有实际文件，不能当成已安装入口。
 - [仓库 AGENTS.md](../../AGENTS.md)：默认主线程；启用实施子代理需要用户明确授权；同任务唯一实施者；已授权实施中的双轴只读审查、固定基线和临时目录 handoff。
 
 判断以本机安装版本为准，不将上游 main 的新功能当成 0.2.5 已具备的能力。
@@ -28,7 +28,7 @@
 
 复现：`rtk proxy node /tmp/matt-sts-research-uJwTNL/probe.cjs`。
 
-[实验脚本](/tmp/matt-sts-research-uJwTNL/probe.cjs) 与 [原始结果](/tmp/matt-sts-research-uJwTNL/results.json)。脚本直接调用本机插件真实适配器，使用独立 dataDir 和虚构 session/tool id；所有待检查的读写、派工和 Plane 命令均仅作为数据传入，没有执行。运行 exit 0，协议断言全部通过。
+实验脚本 (`/tmp/matt-sts-research-uJwTNL/probe.cjs`) 与 原始结果 (`/tmp/matt-sts-research-uJwTNL/results.json`)。脚本直接调用本机插件真实适配器，使用独立 dataDir 和虚构 session/tool id；所有待检查的读写、派工和 Plane 命令均仅作为数据传入，没有执行。运行 exit 0，协议断言全部通过。
 
 | 输入场景 | 观察到的结果 | 对接入方案的意义 |
 | --- | --- | --- |
@@ -132,7 +132,7 @@ Codex 多来源 Hook 会合并，且同事件 Hook 并发执行。另加一个�
 
 ### 本轮候选配置模拟
 
-[脚本](/tmp/matt-sts-research-uJwTNL/scenarios.cjs)、[结果](/tmp/matt-sts-research-uJwTNL/scenarios-results.json)。使用本机 STS `decide` 核心直接求值，10 项断言通过；候选契约由测试数据提供，线程身份与阶段未由宿主实际捕获。没有执行受检动作、创建真实子代理或修改当前运行状态。
+脚本 (`/tmp/matt-sts-research-uJwTNL/scenarios.cjs`)、结果 (`/tmp/matt-sts-research-uJwTNL/scenarios-results.json`)。使用本机 STS `decide` 核心直接求值，10 项断言通过；候选契约由测试数据提供，线程身份与阶段未由宿主实际捕获。没有执行受检动作、创建真实子代理或修改当前运行状态。
 
 | 候选配置 | 受检行为 | 核心结果 |
 | --- | --- | --- |

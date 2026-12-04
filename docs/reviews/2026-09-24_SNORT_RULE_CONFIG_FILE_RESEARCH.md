@@ -38,13 +38,13 @@
 
 ## 3. 我们旧版保留文档中的文件与控制职责
 
-旧接口存档列出 `/data/snort/settings`、`/data/snort/save/rules`、`blocking_lists`、`domains_lists/` 与策略检查点文件，同时明确 Unix socket 控制协议以及 `IPRULES.PRINT/APPLY`、域名规则命令等。[历史接口：控制协议](../archived/pre-vpp/INTERFACE_SPECIFICATION.md:9)、[规则命令](../archived/pre-vpp/INTERFACE_SPECIFICATION.md:93)、[保存路径](../archived/pre-vpp/INTERFACE_SPECIFICATION.md:375)
+旧接口存档列出 `/data/snort/settings`、`/data/snort/save/rules`、`blocking_lists`、`domains_lists/` 与策略检查点文件，同时明确 Unix socket 控制协议以及 `IPRULES.PRINT/APPLY`、域名规则命令等。[历史接口：控制协议](../archived/pre-vpp/INTERFACE_SPECIFICATION.md#L9)、[规则命令](../archived/pre-vpp/INTERFACE_SPECIFICATION.md#L93)、[保存路径](../archived/pre-vpp/INTERFACE_SPECIFICATION.md#L375)
 
-2026-04-26 的 RESETALL 并发记录描述 daemon 的 `snortSave()`、内存 Manager、save tree 以及周期保存之间的协调，支持“旧 daemon 自己保存 / 恢复运行配置”的历史职责判断。它不是今天产品的锁或线程模板。[历史记录](../archived/pre-vpp/RESETALL_RUNTIME_CONCURRENCY.md:7)
+2026-04-26 的 RESETALL 并发记录描述 daemon 的 `snortSave()`、内存 Manager、save tree 以及周期保存之间的协调，支持“旧 daemon 自己保存 / 恢复运行配置”的历史职责判断。它不是今天产品的锁或线程模板。[历史记录](../archived/pre-vpp/RESETALL_RUNTIME_CONCURRENCY.md#L7)
 
-2026-03-24 的 IPRULES 设计要求保存规则定义和 `nextRuleId` 高水位，路径举例为 `/data/snort/save/iprules`；该文把具体路径留给实施，不能单凭它将这个示例升级为本轮已核实的实际文件名。2026-04-30 的 checkpoint 设计则明确 slot bundle 是 daemon 私有格式，非对外导入 / 导出协议。[IPRULES 保存设计](../../archive/openspec/changes/archive/2026-03-24-add-app-ip-l3l4-rules-engine/design.md:259)、[checkpoint 设计](../../archive/openspec/changes/archive/2026-04-30-add-policy-bundle-checkpoints/design.md:18)
+2026-03-24 的 IPRULES 设计要求保存规则定义和 `nextRuleId` 高水位，路径举例为 `/data/snort/save/iprules`；该文把具体路径留给实施，不能单凭它将这个示例升级为本轮已核实的实际文件名。2026-04-30 的 checkpoint 设计则明确 slot bundle 是 daemon 私有格式，非对外导入 / 导出协议。[IPRULES 保存设计](../../archive/openspec/changes/archive/2026-03-24-add-app-ip-l3l4-rules-engine/design.md#L259)、[checkpoint 设计](../../archive/openspec/changes/archive/2026-04-30-add-policy-bundle-checkpoints/design.md#L18)
 
-之后的 SNORT-10 Authoring 讨论明确由 daemon control-plane / persisted store 保存源配置，前端通过命令操作而不拥有独立规则数据库；packet path 只读编译后的 Runtime Snapshot。这是后期设计收口，不能与更早实现或当时重建主线的交付状态混同。[SNORT-10 §10](SNORT_10_DISCUSSION_NOTES.md:435)
+之后的 SNORT-10 Authoring 讨论明确由 daemon control-plane / persisted store 保存源配置，前端通过命令操作而不拥有独立规则数据库；packet path 只读编译后的 Runtime Snapshot。这是后期设计收口，不能与更早实现或当时重建主线的交付状态混同。[SNORT-10 §10](SNORT_10_DISCUSSION_NOTES.md#L435)
 
 因此，保留证据支持的是“有约定路径和保存格式，daemon 维护实体并提供控制命令”。它没有证明我们旧版已经采用“两端直接共同编辑同一配置文件”的架构。本轮只读这些历史文档，未读取已删除的产品 C++ 源码。
 

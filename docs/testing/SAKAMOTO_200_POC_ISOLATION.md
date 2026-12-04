@@ -1,5 +1,7 @@
 # S200 Product / POC identity isolation
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 2026-09-08, Pixel 6a `28201JEGR0XPAJ`, Android 16 / kernel 6.1.134: **PASS for S200 isolation and Root start/stop**. This is not VPN transport or Root packet-graph acceptance.
 
 The handcrafted bridge source/header is preserved under `experiments/handcrafted-direct-bridge/source`, with original hashes and explicit `poc-handcrafted-direct-bridge` identity. It is absent from product CMake and Product Core startup/status calls. The retained ABI counters are zero; no facade, HEV child or fd fallback was introduced. Historical S180–S185 test entry points reject product execution and retain their original recipes in the isolated POC directory. The S195 dossier/release gate and related Plane cards now declare the narrow historical scope, including S192 VPN cells.

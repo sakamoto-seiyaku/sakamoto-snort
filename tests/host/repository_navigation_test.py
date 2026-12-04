@@ -54,6 +54,7 @@ ENTRIES = (
     "tests/host/README.md",
     "tests/integration/README.md",
     "tests/archive/README.md",
+    "tests/archive/device-legacy-202612/README.md",
     "tests/archive/pre-vpp/README.md",
     "tests/archive/retired-contracts/README.md",
     "docs/maintenance/2026-09-13_REPOSITORY_ORGANIZATION.md",
@@ -101,7 +102,15 @@ class RepositoryNavigationTest(unittest.TestCase):
     def test_retired_scripts_are_not_active_or_executable(self):
         for name in RETIRED_CONTRACTS:
             self.assertFalse((ROOT / f"tests/android/{name}-contract-test.sh").exists())
-        for directory in ("tests/archive/pre-vpp", "tests/archive/retired-contracts"):
+        for root, name in (
+            ("device", "s71-dual-profile-closure-gate.sh"),
+            ("android", "s71-dual-profile-closure-gate-contract-test.sh"),
+            ("device", "s59-final-release-evidence-suite.sh"),
+            ("android", "s59-final-release-evidence-suite-contract-test.sh"),
+        ):
+            self.assertFalse((ROOT / "tests" / root / name).exists())
+        for directory in ("tests/archive/pre-vpp", "tests/archive/retired-contracts",
+                          "tests/archive/device-legacy-202612"):
             for path in (ROOT / directory).rglob("*"):
                 if path.is_file() and path.suffix in (".sh", ".py"):
                     with self.subTest(path=str(path.relative_to(ROOT))):

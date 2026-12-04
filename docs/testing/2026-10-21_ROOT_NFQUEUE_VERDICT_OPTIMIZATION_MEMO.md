@@ -30,7 +30,7 @@ The later installed-default smoke has no new flamegraph: its 8kpps check passed,
 whereas 16kpps delivered all payload but retained four primary rejections.
 The existing kernel majority supports the user's choice to move optimization
 attention to VPN; it does not establish that all remaining Root cost is unavoidable.
-[Raw weighted profiles](../../build-output/root-capacity-tuning-20261013/profile-weighted.json),
+Raw weighted profiles (`build-output/root-capacity-tuning-20261013/profile-weighted.json`),
 [campaign qualifications](../testing/2026-10-13_ROOT_NFQUEUE_CAPACITY_TUNING.md).
 
 The existing ordinary-VPN B0 provides starting clues, not a current-version
@@ -158,7 +158,7 @@ those against the large hotspots; the narrow evidence-key reuse is now implement
 with the bounded validation linked above. The recorded p99 remains part of that judgment: B24.5/18.9/25.2 ms,
 S19.6/16.6/15.7 ms; mean RTT differs by about0.17–0.23 ms. The successful recorded
 probe maxima are B88.172 ms and S27.442 ms, with no≥100 ms sample in either arm.
-[Drilldown and raw caller stacks](../../build-output/root-packed-flame-followup-20261013/index.html),
+Drilldown and raw caller stacks (`build-output/root-packed-flame-followup-20261013/index.html`),
 [full follow-up record](../testing/2026-10-11_ROOT_WHOLE_PATH_BATCH_EXPERIMENT.md#packed-火焰图继续分析与-nfqueue-配置方向--2026-10-13).
 [Portable configuration options and limits](../reviews/2026-10-13_ROOT_NFQUEUE_CONFIGURATION_HOTSPOT_OPTIONS.md).
 
@@ -215,8 +215,8 @@ unqualified; its final30687/30687 boundary was clean. This does not prove a lost
 packet. All windows delivered24000/24000 payloads, retained their timing rows and
 stopped cleanly. The CPU signal supports retaining packed as a candidate, while
 the measured+2.59% vs classic packed records a correctness-fix tradeoff.
-[All nine checks and paired ratios](../../build-output/root-verdict-slot-fix-20261012/summary.json),
-[CPU-only flamegraph browser](../../build-output/root-verdict-slot-fix-20261012/comparison.html).
+All nine checks and paired ratios (`build-output/root-verdict-slot-fix-20261012/summary.json`),
+CPU-only flamegraph browser (`build-output/root-verdict-slot-fix-20261012/comparison.html`).
 
 Explicit on-cpu profiles show kernel shares74.31% /74.13% /78.68% for A/B/S.
 Visible Netlink work excluding NFQ is3.54% /3.46% /8.05%, and verdict syscall
@@ -229,7 +229,7 @@ the residual duration; across those same probes it is94.89%, phone RX-to-read
 4.96%, peer RX-to-send-call0.16%. Residual includes the outgoing product/kernel
 path and network, so it is not a pure Wi-Fi measurement. Component marginal
 p99s are not added; the recorded same-probe duration sums are conserved.
-[Per-probe timing and clipped off-CPU evidence](../../build-output/root-verdict-slot-fix-20261012/diagnostic-summary.json).
+Per-probe timing and clipped off-CPU evidence (`build-output/root-verdict-slot-fix-20261012/diagnostic-summary.json`).
 
 Fixed packed has3688 verdict-send-visible off-CPU intervals, maximum5.545 ms;
 3687 have raw sched-switch state256 (preempted runnable),1 has state0. The exact
@@ -240,14 +240,14 @@ its count or interval duration is not generator CPU time. This evidence does
 not support describing the observed send waits as sleeping in an NFQ lock,
 and does not prove the cause of a particular probe's tens-of-ms RTT. Packet-ID
 ownership correlation and application/network/driver scheduling remain outside
-this capture. [Raw scheduler witnesses and exact-source hashes](../../build-output/root-verdict-slot-fix-20261012/diagnostic-groups.json).
+this capture. Raw scheduler witnesses and exact-source hashes (`build-output/root-verdict-slot-fix-20261012/diagnostic-groups.json`).
 
 Original empty configuration semantics were restored through the ordinary API
 at saved=active950, and the original baseline-v4 OFF APK, UID12632 and Root grant
 were retained. Generation1969 stopped with native debt, hooks, queues and VPP
 process absent. The owned peer PID2523238 was identity-checked, stopped and
-verified absent. [Restoration](../../build-output/root-verdict-slot-fix-20261012/final-restoration/result.json),
-[final evidence closure](../../build-output/root-verdict-slot-fix-20261012/final-proof.json).
+verified absent. Restoration (`build-output/root-verdict-slot-fix-20261012/final-restoration/result.json`),
+final evidence closure (`build-output/root-verdict-slot-fix-20261012/final-proof.json`).
 
 The next discriminator would be bounded packet-ID timing through the outgoing
 path and independent client scheduling, if that diagnosis becomes useful.
@@ -281,7 +281,7 @@ is promising within this short campaign, but packed/scalar p99 ratios were
 had direct ingress bypass. No contrast passed all three rounds. The single
 light sendmmsg window lacked a stable initial kernel/native snapshot and stays
 unqualified; it was not replaced. Both experimental switches remain default OFF.
-[All window checks, ratios and raw evidence](../../build-output/root-verdict-datagram-20261012/summary.json).
+All window checks, ratios and raw evidence (`build-output/root-verdict-datagram-20261012/summary.json`).
 
 All twelve exact-APK flamegraphs are retained. Dense period-weighted kernel
 shares were 76.41% / 75.48% / 73.52% for scalar/sendmmsg/packed. Visible Netlink
@@ -289,8 +289,8 @@ work excluding NFQ callback was 9.77% / 8.36% / 4.59%, and verdict syscall work
 excluding visible Netlink was 3.80% / 2.82% / 0.78%. Reinjection and subsequent
 network-stack work remained 46.15% / 45.67% / 44.96%. These stack partitions
 are not intrinsic cost measurements or achievable speedup estimates; CPU-clock
-does not explain p99 or off-CPU waits. [Comparison and flamegraph browser](../../build-output/root-verdict-datagram-20261012/comparison.html),
-[reproducible visible-stack attribution](../../build-output/root-verdict-datagram-20261012/stack-attribution.json).
+does not explain p99 or off-CPU waits. Comparison and flamegraph browser (`build-output/root-verdict-datagram-20261012/comparison.html`),
+reproducible visible-stack attribution (`build-output/root-verdict-datagram-20261012/stack-attribution.json`).
 
 Preflight failures, invalid trace setup, delayed peer reception and a split-owner
 wire fixture remain archived. The final diagnostic CLI permits zero under the
@@ -304,8 +304,8 @@ The device was restored to the previous baseline-v4 OFF APK, UID 12632 and
 retained Root grant. Original empty configuration semantics were restored through
 the normal API at saved=active=940, and generation 1949 stopped with no native
 debt, hooks, queues or VPP process. The owned benchmark peer was stopped and
-verified absent. [Restoration](../../build-output/root-verdict-datagram-20261012/final-restoration/result.json),
-[final evidence proof](../../build-output/root-verdict-datagram-20261012/final-proof.json).
+verified absent. Restoration (`build-output/root-verdict-datagram-20261012/final-restoration/result.json`),
+final evidence proof (`build-output/root-verdict-datagram-20261012/final-proof.json`).
 
 The next useful investigation is direct ingress bypass and p99/off-CPU timing;
 default adoption still requires a fresh frozen comparison passing the complete
@@ -325,7 +325,7 @@ with only ID 1 still active and 63 slots free, while ID 66 could reserve normall
 This proves the ID-modulo collision mechanism for a valid out-of-order completion
 pattern, but not the cause of all seventeen Pixel events. The actual probe-wait
 helper woke promptly for a readable descriptor, ruling out an unconditional
-pacing-deadline wait in that helper. [Retained host probe and limits](../../build-output/root-verdict-followup-20261012/result.json).
+pacing-deadline wait in that helper. Retained host probe and limits (`build-output/root-verdict-followup-20261012/result.json`).
 
 The candidate combination is whole-path VPP batch plus the packed sender.
 Sendmmsg and packed are alternative senders at the same boundary. One already
@@ -355,7 +355,7 @@ subchain, including IP output and Wi-Fi transmission. The Wi-Fi driver chain
 is 18.60%; `queue_work_on` self time is 13.66%. These overlap and must not be
 summed. A visible NFQ callback without visible reinjection accounts for 1.39%,
 while Netlink without the visible NFQ callback accounts for 10.72%.
-[Reproducible six-window attribution](../../build-output/root-verdict-datagram-research-20261012/stack-attribution.json).
+Reproducible six-window attribution (`build-output/root-verdict-datagram-research-20261012/stack-attribution.json`).
 
 The records sample only VPP process CPU. They exclude application-side enqueue
 and later driver workers, do not measure off-CPU waits, and do not establish
@@ -379,7 +379,7 @@ record stride and `NLMSG_ALIGN(nlmsg_len)` rather than relying on today's layout
 Do not pass the first child to the existing one-message send helper, which uses
 only its individual length. A 16-iovec `sendmsg` is unnecessary here and can
 add kernel iovec-import allocation above the eight-entry inline threshold. The
-[extracted Product-layout compile probe](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-verdict-layout.c)
+extracted Product-layout compile probe (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-verdict-layout.c`)
 confirmed 32-byte stride and 512-byte aggregate on the host; this is not Android
 artifact identity or NFQUEUE wire evidence.
 
@@ -418,13 +418,13 @@ and debts remain per original obligation regardless of submission outcome.
 ## Qualification boundary
 
 Two isolated host-kernel probes passed without configuring queues or hooks:
-[NETLINK_ROUTE](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-netlink-probe.json)
+NETLINK_ROUTE (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-netlink-probe.json`)
 returned independent success/error/success results for three requests in one
-96-byte datagram; [NETLINK_NETFILTER with no CAP_NET_ADMIN](../../build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-nfnetlink-denial-probe.json)
+96-byte datagram; NETLINK_NETFILTER with no CAP_NET_ADMIN (`build-output/root-verdict-datagram-research-20261012/probes/sakamoto-packed-nfnetlink-denial-probe.json`)
 returned all 96 bytes while emitting one first-message `EPERM` reply and executing
 no verdict callback. The latter demonstrates the submission/processing distinction,
 not normal authorized Product verdict behavior. Probe sources and primary-source
-snapshots are [retained with SHA-256](../../build-output/root-verdict-datagram-research-20261012/retained-inputs.json).
+snapshots are retained with SHA-256 (`build-output/root-verdict-datagram-research-20261012/retained-inputs.json`).
 
 The research-phase source inspection and unprivileged Netlink probes established
 interface feasibility. The later Product wire gates and twelve-window campaign

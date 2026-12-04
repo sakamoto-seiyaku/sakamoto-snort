@@ -32,13 +32,16 @@ App 有两套 Activity 通道。旧通道（`ProductNativeActivityIngestor` → 
   `ProtocolRecognitionProjection.java`、`ProtocolRecognitionSequence.java`。
 - `DebugControlActivity.java`：`formatPolicyDropActivity`、`formatAllowedFlowActivity` 及 AppDetail 显示。
 
-仍以这两个字段为证据的测试（字段不存在时，设备脚本会失败或读到默认值；contract 脚本只做 `grep`，会继续误报通过）：
+当时仍以这两个字段为证据的测试（字段不存在时，设备脚本会失败或读到默认值；只做 `grep` 的检查仍可能误报通过）：
 
 - 设备：`tests/device/root-nfqueue-device-matrix.sh`、`s51-root-network-gate-product-matrix.sh`、
   `s52-root-l4-product-matrix.sh`、`s55-product-vpn-transport-matrix.sh`、`s58-vpn-l4-product-workflow-matrix.sh`、
   `s59-release-budget-probe.sh`。
 - contract：`tests/android/s51-…`、`s52-…`、`s55-…`、`s58-app-first-activity-ui-…`、`s58-vpn-l4-…`、
   `s59-release-budget-probe-contract-test.sh`，`AndroidRuntimeContractTest.java`、`android-runtime-contract-test.sh`。
+
+S332 将依赖旧 Activity 通道的原脚本[归档](../../tests/archive/activity-channel-20261102/README.md)；
+SAKAMOTO-342 删除了原路径的退役占位脚本。当前入口见[回归测试指南](../../tests/README.md)。
 
 以旧字段作为验收证据的文档：`docs/product/ANDROID_L4_RELEASE_GATE.md`（例如 192 行的
 `policyDropActivity.uid=12546`）、`docs/reference/PROTOCOL_IDENTIFICATION_VPP_REFERENCE_INVENTORY.md`、

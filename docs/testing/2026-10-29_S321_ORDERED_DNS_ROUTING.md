@@ -1,5 +1,7 @@
 # S321: ordered resolvers, resolution views and local exceptions
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 The VPP-owned DNS configuration supports ordered ordinary UDP/TCP endpoints,
 resolution routes and explicit internal-name exceptions. Root and VPN use the
 same owner-local DNS Core, current policy and existing transport/return paths.
@@ -95,7 +97,7 @@ Current plugin SHA-256:
 `9726d0768d27639d10a10a01cb24896946ec7501e86cb8ecd67031e1da2bca9d`.
 Generated API CRC is `6957b396`; every generated/VAPI/JNI consumer uses that API.
 
-The [evidence root](../../build-output/s321-ordered-resolvers-20261029/) retains
+The evidence root (`build-output/s321-ordered-resolvers-20261029`) retains
 the matching native/raw symbol outputs, APK, Host artifact, source ZIPs, launch
 commands and original failures. Native, APK and actual Host Product builds reuse
 their persistent Product caches. Unchanged second builds compile zero Rust,
@@ -194,7 +196,7 @@ Use the Product persistent builders and current libraries, then the existing
 Host CTest and real HEV CTest directories. Device drivers are
 [`s321-dns-routing.py`](../../tests/device/s321-dns-routing.py),
 [`s321-dns-routing-semantics.py`](../../tests/device/s321-dns-routing-semantics.py)
-and [`s321-dns-mdns-network.py`](../../tests/device/s321-dns-mdns-network.py).
+and [`s321-dns-mdns-network.py`](../../tests/archive/device-legacy-202612/s321-dns-mdns-network.py).
 They require a complete fresh stopped-device backup and task-owned bounded
 collectors; all Android operations use repo `./dev/adb`.
 
@@ -215,15 +217,15 @@ queues or owned routes. Five exact task-owned remote TAR/metadata pairs totaling
 copies, hashes and terminal producers. Local raw evidence and APKs remain.
 There is no Product Stop replay, unowned signal or global network reset.
 
-The [post-restore receipt](../../build-output/s321-ordered-resolvers-20261029/coordination/device-restoration/post-restore-readonly-and-clean-r5-receipt.json)
+The post-restore receipt (`build-output/s321-ordered-resolvers-20261029/coordination/device-restoration/post-restore-readonly-and-clean-r5-receipt.json`)
 records that actual recovery. The separate
-[review-ready source/evidence map](../../build-output/s321-ordered-resolvers-20261029/coordination/implement-owner-r1/review-ready-r5/manifest.json)
+review-ready source/evidence map (`build-output/s321-ordered-resolvers-20261029/coordination/implement-owner-r1/review-ready-r5/manifest.json`)
 pins the implementation and self-tests. The actual
-[Standards](../../build-output/s321-ordered-resolvers-20261029/coordination/review-standards-r5/report.md)
-and [Spec](../../build-output/s321-ordered-resolvers-20261029/coordination/review-spec-r5/report-r1b.md)
+Standards (`build-output/s321-ordered-resolvers-20261029/coordination/review-standards-r5/report.md`)
+and Spec (`build-output/s321-ordered-resolvers-20261029/coordination/review-spec-r5/report-r1b.md`)
 reports retain their independent findings and scope. The
-[final corrected source seal](../../build-output/s321-ordered-resolvers-20261029/coordination/implement-owner-r1/final-source-seal-r5/manifest.json)
+final corrected source seal (`build-output/s321-ordered-resolvers-20261029/coordination/implement-owner-r1/final-source-seal-r5/manifest.json`)
 records the documentation correction against that reviewed source. Final delivery
 acceptance is recorded separately in the
-[final delivery receipt](../../build-output/s321-ordered-resolvers-20261029/coordination/implement-owner-r1/delivery-final-receipt.json);
+final delivery receipt (`build-output/s321-ordered-resolvers-20261029/coordination/implement-owner-r1/delivery-final-receipt.json`);
 self-test success alone does not imply that later gate has completed.

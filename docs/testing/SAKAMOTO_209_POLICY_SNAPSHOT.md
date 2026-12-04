@@ -1,5 +1,7 @@
 # SAKAMOTO-209 — one acquired policy snapshot and owner-private FlowEntry state
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Acceptance: **PASS — 2026-09-08** for S209. Final same-source artifacts pass
 **3,579 actual NFQUEUE packets**, 49 flow identities and 221 native publications:
 Linux 1,861 packets / four processes and Pixel 1,718 packets / four generations.

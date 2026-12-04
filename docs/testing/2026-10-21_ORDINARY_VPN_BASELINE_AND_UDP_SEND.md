@@ -25,7 +25,7 @@
 
 基线 `COMPLETE`，50.905秒，generation2064/2065。两个生命周期都保留该 generation 的两条 `owner_stopped` 和一条 TUN `stop`，核实 sessions/input/pbuf/socket及native buffer/obligation/frame结算。采集器在**测量之后、停止之前**打开原生日志 inode，正常退出后再读取，因此不依赖停止时被删除的普通 VPN profile 或历史 Root/validation 归档。
 
-[只读身份检查](../../build-output/vpn-baseline-preflight-20261021/result.json) · [原始基线](../../build-output/vpn-baseline-20261021-attempt1/result.json) · [基线热点与逐owner计数](../../build-output/vpn-baseline-analysis-20261021/analysis.json) · [基线HTML／火焰图导航](../../build-output/vpn-baseline-analysis-20261021/index.html)
+只读身份检查 (`build-output/vpn-baseline-preflight-20261021/result.json`) · 原始基线 (`build-output/vpn-baseline-20261021-attempt1/result.json`) · 基线热点与逐owner计数 (`build-output/vpn-baseline-analysis-20261021/analysis.json`) · 基线HTML／火焰图导航 (`build-output/vpn-baseline-analysis-20261021/index.html`)
 
 ## 候选、实现边界与正确性
 
@@ -46,7 +46,7 @@ Android／Host builders均校验、传递并记录开关；APK assembly拒绝与
 
 构建复用持久 Product cache；原生unchanged第二次构建0.704秒、零编译、12个payload逐字节一致。Host HEV fixture使用独立持久 `build-output/host-hev-tests`，重复构建也为 no work；没有在每个窗口下重建依赖。Android native-stage contract、错误开关和stage不匹配检查通过。
 
-[红灯记录](../../build-output/vpn-udp-send-batch-20261021/host-red.log) · [batch36项](../../build-output/vpn-udp-send-batch-20261021/host-batch-tests.log) · [scalar36项](../../build-output/vpn-udp-send-batch-20261021/host-scalar-tests.log) · [额外边界检查](../../build-output/vpn-udp-send-batch-20261021/host-final-target-tests.log) · [成对构建身份](../../build-output/vpn-udp-send-batch-20261021/paired-build-identity.json) · [warm reuse](../../build-output/vpn-udp-send-batch-20261021/scalar-warm.json)
+红灯记录 (`build-output/vpn-udp-send-batch-20261021/host-red.log`) · batch36项 (`build-output/vpn-udp-send-batch-20261021/host-batch-tests.log`) · scalar36项 (`build-output/vpn-udp-send-batch-20261021/host-scalar-tests.log`) · 额外边界检查 (`build-output/vpn-udp-send-batch-20261021/host-final-target-tests.log`) · 成对构建身份 (`build-output/vpn-udp-send-batch-20261021/paired-build-identity.json`) · warm reuse (`build-output/vpn-udp-send-batch-20261021/scalar-warm.json`)
 
 ## 失败的两生命周期对照
 
@@ -54,7 +54,7 @@ Android／Host builders均校验、传递并记录开关；APK assembly拒绝与
 
 计数显示测试固定流之外也有TLS/DNS/QUIC等自然背景Flow；不能将229项全归为发生器。后续选择每组新建生命周期，是隔离前序组保留状态与背景积累的配置改变，没有放宽占用护栏、重置live Flow或扩大容量。
 
-[冻结协议](../../build-output/vpn-udp-send-batch-20261021/protocol.json) · [中止结果](../../build-output/vpn-udp-send-batch-20261021/campaign-result.json) · [原始A1及错误](../../build-output/vpn-udp-send-batch-20261021/run-A1/result.json)
+冻结协议 (`build-output/vpn-udp-send-batch-20261021/protocol.json`) · 中止结果 (`build-output/vpn-udp-send-batch-20261021/campaign-result.json`) · 原始A1及错误 (`build-output/vpn-udp-send-batch-20261021/run-A1/result.json`)
 
 ## 独立四生命周期 ABBA
 
@@ -86,7 +86,7 @@ Android／Host builders均校验、传递并记录开关；APK assembly拒绝与
 
 TCP-new完成率的B均值较A低约9.75%，B2有45次timeout；本轮不能确认因果，也不能宣称TCP没有回归。TCP-new仍有Flow容量旁路，新UDP仍触及既有PCB容量，两者不是固定UDP吞吐测量。候选保留实验状态，尚未建立匹配offered rate的CPU／延迟资格或一般双向UDP负载资格，不据此修改默认值。
 
-[新冻结协议](../../build-output/vpn-udp-send-batch-fresh-20261021/protocol.json) · [四轮结果](../../build-output/vpn-udp-send-batch-fresh-20261021/campaign-result.json) · [全部计数与描述性汇总](../../build-output/vpn-udp-send-batch-fresh-20261021/summary.json) · [16窗口HTML对照](../../build-output/vpn-udp-send-batch-fresh-20261021/comparison/index.html) · [A1加权剖析](../../build-output/vpn-udp-send-batch-fresh-20261021/analysis-A1/analysis.json) · [B1](../../build-output/vpn-udp-send-batch-fresh-20261021/analysis-B1/analysis.json) · [B2](../../build-output/vpn-udp-send-batch-fresh-20261021/analysis-B2/analysis.json) · [A2](../../build-output/vpn-udp-send-batch-fresh-20261021/analysis-A2/analysis.json)
+新冻结协议 (`build-output/vpn-udp-send-batch-fresh-20261021/protocol.json`) · 四轮结果 (`build-output/vpn-udp-send-batch-fresh-20261021/campaign-result.json`) · 全部计数与描述性汇总 (`build-output/vpn-udp-send-batch-fresh-20261021/summary.json`) · 16窗口HTML对照 (`build-output/vpn-udp-send-batch-fresh-20261021/comparison/index.html`) · A1加权剖析 (`build-output/vpn-udp-send-batch-fresh-20261021/analysis-A1/analysis.json`) · B1 (`build-output/vpn-udp-send-batch-fresh-20261021/analysis-B1/analysis.json`) · B2 (`build-output/vpn-udp-send-batch-fresh-20261021/analysis-B2/analysis.json`) · A2 (`build-output/vpn-udp-send-batch-fresh-20261021/analysis-A2/analysis.json`)
 
 离线首次拉取遇到WSL interop `UtilAcceptVsock`失败，原错误和空输出目录保留。后续只重新拉取原perf文件、离线解析，没有重跑测量窗或切换Wi-Fi。
 
@@ -94,7 +94,7 @@ TCP-new完成率的B均值较A低约9.75%，B2有45次timeout；本轮不能确�
 
 恢复October13原APK，核对全部12个native载荷、UID12632和Root grant；规则字节hash不变。generation2082为Stopped，VPP／本轮generator／monitor／simpleperf均无残留，独占LAN peer核对exe／argv／hash后退出。用户随后明确“adb wifi 别切换了”，因此覆盖原先恢复Wi-Fi的计划，**保持Openwrt_5G**，没有执行网络切换回CU_7WFb_5G。
 
-[最终只读检查](../../build-output/vpn-udp-send-batch-fresh-20261021/final-device/final-readonly.json) · [原APK恢复安装](../../build-output/vpn-udp-send-batch-fresh-20261021/install-restore-original/result.json) · [peer退出](../../build-output/vpn-udp-send-batch-fresh-20261021/peer-cleanup.json)
+最终只读检查 (`build-output/vpn-udp-send-batch-fresh-20261021/final-device/final-readonly.json`) · 原APK恢复安装 (`build-output/vpn-udp-send-batch-fresh-20261021/install-restore-original/result.json`) · peer退出 (`build-output/vpn-udp-send-batch-fresh-20261021/peer-cleanup.json`)
 
 ## 固定流火焰图继续分析
 
@@ -119,6 +119,6 @@ batch UDP的`queue_work_on` self约11.55%，已沿caller解析到`dhd_lb_tx_disp
 
 源码另显示当前TCP splice每次`tcp_write`按一个协商MSS提交，然后回到任务调度。这是已有的事务／资源边界；后续可验证“已有ring数据是否在每次yield时被留待下一轮、是否限制推进”，再评估有界多次小提交，而不是直接改成大块事务。对TCP，下一轮诊断优先区分返回credit／buffer失败、ring／sndbuf等待、native待办与任务推进；对UDP，保留ready-send主线，继续区分有效包与PACKET_CREDIT拒绝路径在输入／policy中的成本。session／新建压力保留为伴随观察。
 
-[归一化CPU与原始caller链](../../build-output/vpn-fixed-flow-drilldown-20261021/analysis.json) · [代表性固定TCP火焰图](../../build-output/vpn-udp-send-batch-fresh-20261021/graphs2-B1/vpn-tcp-fixed-flamegraph.html) · [代表性固定UDP火焰图](../../build-output/vpn-udp-send-batch-fresh-20261021/graphs2-B1/vpn-udp-fixed-flamegraph.html)
+归一化CPU与原始caller链 (`build-output/vpn-fixed-flow-drilldown-20261021/analysis.json`) · 代表性固定TCP火焰图 (`build-output/vpn-udp-send-batch-fresh-20261021/graphs2-B1/vpn-tcp-fixed-flamegraph.html`) · 代表性固定UDP火焰图 (`build-output/vpn-udp-send-batch-fresh-20261021/graphs2-B1/vpn-udp-fixed-flamegraph.html`)
 
 随后按用户要求只继续固定TCP，完成[互斥CPU成本、Root结构差异与内层大分段候选研究](../reviews/2026-10-21_VPN_FIXED_TCP_PATH_COST_AND_LARGE_SEGMENTS.md)。四个TCP窗口加权插件自身22.14%、内核66.12%；TUN completion46.27%是包含内核子调用的inclusive路径。研究将内层MTU/MSS增大列为减少整条每包开销的待验证方向，并核对普通Android TUN的GSO接口限制，没有新增设备样本或改变产品配置。

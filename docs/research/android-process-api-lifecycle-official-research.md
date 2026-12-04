@@ -52,10 +52,10 @@ java/lang/Process.pid:()J
 仓库历史可以复现引入点：
 
 * commit `772e33f` 的 Product Core 启动路径在 `Process process = builder.start()` 后调用 `process.pid()`，并用该值写 PID 文件、发布 running 状态。
-* commit `e631eea` 删除两个 `process.pid()` 调用和 `writePid()`，改用 `ProductCoreLifecycle.UNKNOWN_PID`；当前 [RuntimeService.java](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java:839) 仍保留 `ProcessBuilder.start()`，但不再取 `pid()`。
-* 当前契约测试 [s172-android-process-api-contract-test.sh](../../tests/android/s172-android-process-api-contract-test.sh:14) 以 Android `javac` bootclasspath 作为 API 边界，明确拒绝 `process.pid()`、`toHandle()` 和 `ProcessHandle`；Product Core 只保留 `Process` handle。
+* commit `e631eea` 删除两个 `process.pid()` 调用和 `writePid()`，改用 `ProductCoreLifecycle.UNKNOWN_PID`；当前 [RuntimeService.java](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java#L839) 仍保留 `ProcessBuilder.start()`，但不再取 `pid()`。
+* 当前契约测试 [s172-android-process-api-contract-test.sh](../../tests/android/s172-android-process-api-contract-test.sh#L14) 以 Android `javac` bootclasspath 作为 API 边界，明确拒绝 `process.pid()`、`toHandle()` 和 `ProcessHandle`；Product Core 只保留 `Process` handle。
 
-当前 APK 脚本 [build-debug-apk.sh](../../app/android-runtime/scripts/build-debug-apk.sh:880) 使用：
+当前 APK 脚本 [build-debug-apk.sh](../../app/android-runtime/scripts/build-debug-apk.sh#L880) 使用：
 
 ```text
 javac -source 8 -target 8 -bootclasspath "$android_jar" \
@@ -194,7 +194,7 @@ javac -source 8 -target 8 -classpath android.jar ...
 
 官方 [Java 8+ language/API support](https://developer.android.com/studio/write/java8-support) 特别说明：普通 Java 8 language-feature desugaring **不会**让旧 Android 版本获得额外 classes/APIs；API desugaring 只支持列出的有限集合，并通过额外 desugared library DEX 提供实现。官方 [Java 8 API desugaring table](https://developer.android.com/studio/write/java8-support-table?hl=en) 和 [Java 11 API desugaring table](https://developer.android.com/studio/write/java11-default-support-table) 列出的是 streams、部分 `java.time`、`java.util.function`、部分 collections/concurrency、部分 `java.nio` 等，没有 `java.lang.Process.pid()` 或 `java.lang.ProcessHandle`。因此不能期待开启普通 desugar 后自动补上 `Process.pid`。
 
-本仓库脚本把 API 31 传给官方 D8（[build-debug-apk.sh](../../app/android-runtime/scripts/build-debug-apk.sh:894)），并在 javac 阶段把 Android `android.jar` 放到 bootclasspath；D8 的 `--lib`/`--min-api` 不能替代这条 source/API compile boundary，也不能把一个已经由错误 host `javac` 编出的、目标设备没有的 `java/lang/Process.pid:()J` 调用变成安全调用。这里“旧 host javac 解析导致错误字节码”的具体因果是结合本地 verbose 证据、脚本和 Android 文档做出的推断。若需要追查异常，可选用 `javap` 或 DEX 反汇编作诊断；它们不是最终的 machine gate，最终运行判断仍是目标设备上的 Start/Query/Stop。
+本仓库脚本把 API 31 传给官方 D8（[build-debug-apk.sh](../../app/android-runtime/scripts/build-debug-apk.sh#L894)），并在 javac 阶段把 Android `android.jar` 放到 bootclasspath；D8 的 `--lib`/`--min-api` 不能替代这条 source/API compile boundary，也不能把一个已经由错误 host `javac` 编出的、目标设备没有的 `java/lang/Process.pid:()J` 调用变成安全调用。这里“旧 host javac 解析导致错误字节码”的具体因果是结合本地 verbose 证据、脚本和 Android 文档做出的推断。若需要追查异常，可选用 `javap` 或 DEX 反汇编作诊断；它们不是最终的 machine gate，最终运行判断仍是目标设备上的 Start/Query/Stop。
 
 ## 6. 对验收标准的建议（研究结论，不是本次代码修改）
 

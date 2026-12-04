@@ -1,5 +1,7 @@
 # T02: complete direct configuration, versions and failure behavior
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Date: 2026-09-25. Scope: [SAKAMOTO-253](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/ecec1e20-41de-478a-a12d-69fcbdc18c9b).
 Result: **PASS for T02's representative acceptance**. This is the bounded direct
 L4 source slice of [ADR-0009](../archived/adr-legacy/adr-v1/0009-unified-rules-and-vpp-owned-configuration.md),

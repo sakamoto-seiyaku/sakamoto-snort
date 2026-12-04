@@ -18,23 +18,23 @@ restored, with both fresh generation fields at **2755**.
 ## Artifacts and unchanged-build evidence
 
 Review base: `94b67ed34f98e148d6e19680e42eca7e703c8afb`.
-The [actual 294-file R4 prebuild identity](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/current-prebuild-source-identity-r4-startup.json)
-pins compiled inputs. Later [296-file fixture qualification](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/current-postbuild-source-identity-r4-observer-bounded.json)
+The actual 294-file R4 prebuild identity (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/current-prebuild-source-identity-r4-startup.json`)
+pins compiled inputs. Later 296-file fixture qualification (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/current-postbuild-source-identity-r4-observer-bounded.json`)
 records exactly seven Host/device fixture changes; every Product runtime input
 remains equal to R4. Those test changes do not require a new native build.
 
 | Current artifact | SHA256 |
 | --- | --- |
-| [R4 repeat APK](../../build-output/s316-vpn-dns-20261025/android-apk-high-default-r4/repeat/sakamoto-runtime-debug.apk) | `458624c2bb5715b84c6cc298234d0f2734e2035782ce75fc2de2ddb7da6b199f` |
+| R4 repeat APK (`build-output/s316-vpn-dns-20261025/android-apk-high-default-r4/repeat/sakamoto-runtime-debug.apk`) | `458624c2bb5715b84c6cc298234d0f2734e2035782ce75fc2de2ddb7da6b199f` |
 | `libproduct_core_plugin.so` payload | `7e05cfc9e9175d787c4d03ad4647a516dc85d0b86527b4f75fd9b42f3075d1b8` |
 | `libsakamoto_product_core.so` payload | `433894d6d9f5423a09e4592f0ddbc39890e8c508c6c1216e6558d6eefa5500bb` |
 | `libsakamoto_runtime_control.so` payload | `f45d18a57dca4731040fd4fe071eadaf1b4c6deb8afbd45b5713774e5d8c7de1` |
 
-The [native pair](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/native-current-r4-result.json) reused the persistent
+The native pair (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/native-current-r4-result.json`) reused the persistent
 Product cache: first build 0 Rust compilations/2 Ninja actions; unchanged repeat
 0/0, all 776 compiled-file hashes and timestamps unchanged, and all 12 native
 payloads identical. Both APK publications reused Java/DEX outputs. The
-[identity join](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/current-r4-native-apk-symbol-identity.json) checks all 24
+identity join (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/current-r4-native-apk-symbol-identity.json`) checks all 24
 native/APK pairs and three exact frozen raw compiler outputs; no GNU build-ID
 qualification is claimed. Each real cohort independently checks its installed
 APK and payload identities.
@@ -57,25 +57,25 @@ the App client UID was 12632. These are not 65-Known-caller claims.
 
 ## Composed real App, wire and SQLite coverage
 
-The [coverage receipt](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/coverage-final-r4.json) independently opens committed
+The coverage receipt (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/coverage-final-r4.json`) independently opens committed
 SQLite files read-only and matches **685 distinct complete public records in
 one final MAIN**. All seven prior cohort DNS payloads and receipt clocks remain
 exact in its 1,346 retained DNS rows. Public recent-page limits are unchanged.
 
 | Actual cohort | Artifact | Generation / owners | Groups | Whole public records |
 | --- | --- | --- | ---: | ---: |
-| [device-core-current-r1](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-core-current-r1/result.json) | R1 | 2738 / N1 | 26 | 145 |
-| [device-n3-core-r2](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n3-core-r2/result.json) | R2 | 2739 / N3 | 14 | 80 |
-| [device-n1-lifecycle-r4](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n1-lifecycle-r4/result.json) | R4 qualified prefix; raw HOLD retained | 2746 / N1 | 3 | 29 |
-| [device-n1-lifecycle-remaining-observer-r4](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n1-lifecycle-remaining-observer-r4/result.json) | R4 | 2750, 2751 / N1 | 2 | 6 |
-| [device-n1-capacity-r4](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n1-capacity-r4/result.json) | R4 | 2752 / N1 | 1 | 195 |
-| [device-n3-lifecycle-r4](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n3-lifecycle-r4/result.json) | R4 | 2753, 2754 / N3 | 5 | 35 |
-| [device-n3-capacity-r4](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n3-capacity-r4/result.json) | R4 | 2755 / N3 | 1 | 195 |
+| device-core-current-r1 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-core-current-r1/result.json`) | R1 | 2738 / N1 | 26 | 145 |
+| device-n3-core-r2 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n3-core-r2/result.json`) | R2 | 2739 / N3 | 14 | 80 |
+| device-n1-lifecycle-r4 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n1-lifecycle-r4/result.json`) | R4 qualified prefix; raw HOLD retained | 2746 / N1 | 3 | 29 |
+| device-n1-lifecycle-remaining-observer-r4 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n1-lifecycle-remaining-observer-r4/result.json`) | R4 | 2750, 2751 / N1 | 2 | 6 |
+| device-n1-capacity-r4 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n1-capacity-r4/result.json`) | R4 | 2752 / N1 | 1 | 195 |
+| device-n3-lifecycle-r4 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n3-lifecycle-r4/result.json`) | R4 | 2753, 2754 / N3 | 5 | 35 |
+| device-n3-capacity-r4 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-n3-capacity-r4/result.json`) | R4 | 2755 / N3 | 1 | 195 |
 | Total | Qualified composition | 32 N1 + 20 N3 | **52** | **685** |
 
 Core groups cover client/upstream IPv4/IPv6 combinations, disabled Direct,
 reply/error classes, policy and transport/size boundaries. The first 40 groups
-remain actual R1/R2 executions, with [source qualification](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/source-qualified-core-reuse-r4.json).
+remain actual R1/R2 executions, with source qualification (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/source-qualified-core-reuse-r4.json`).
 N1 lifecycle is explicitly three passing groups from a retained HOLD plus two
 current successful cases. Each lifecycle tests both same-socket toggle
 families, hot current-policy REFUSED, actual pending cancellation, an old answer
@@ -105,13 +105,13 @@ and each CLI row share exact current generation/route/network qualification.
 Android's initial current network revision 0 is legal before platform capture;
 a stale revision is rejected after publication.
 
-[Current Root2745](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-root-idle-r4/result.json) observed 30 real samples
+Current Root2745 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-root-idle-r4/result.json`) observed 30 real samples
 and **66.50249 seconds after actual idle**, with Runtime health/protection and
 independent public Native availability/protection healthy. Its first own App
 request reopened on the same route/network, passed peer/WLAN/loopback and three
 whole SQL records, and stopped cleanly. Root caller UID12632 and actual raw
 return UID0/provenance5 remain distinct. Earlier
-[VPN2742](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-idle-diagnosis-r2/result.json) separately proved real idle
+VPN2742 (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-idle-diagnosis-r2/result.json`) separately proved real idle
 and first-input recovery on its earlier artifact; it is not relabeled R4.
 
 The original2737 missing24 whole records were causally tied to false multi-day
@@ -164,22 +164,22 @@ Rust unions compose retained passing evidence with scoped corrections; they
 are not single all-green invocations. Rust and native inputs unchanged since
 their accepted checks were reused. Baseline/current voluntary formatting has
 the same pre-existing failures; no mass formatting was performed. Paired
-source reviews and raw evidence remain under [coordination reviews](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/reviews/).
+source reviews and raw evidence remain under coordination reviews (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/reviews`).
 
 ## Executed restoration
 
-Before overwrite, [the complete final test-state archive](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-restoration/final-posttest-preservation-r4-receipt.json)
+Before overwrite, the complete final test-state archive (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-restoration/final-posttest-preservation-r4-receipt.json`)
 retained all **5,121 measured nodes**, **238,776,832 bytes**, SHA256
 `638918b8648cba07b161bb42503a656590b2f9e00ca3a726ca630c356f379e58`, with exact
 before/after graphs, every tar field/content, producer0 and complete EOF.
-[Executed restoration](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-restoration/original-restoration-receipt.json)
+Executed restoration (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-restoration/original-restoration-receipt.json`)
 restored original APK `cc329acc906ba6ce8dd6e626c2849de1e9f335a96e2548a7ea3ab2becf9a1110`
 and every original private-data member. Only the two generation fields are
 intentionally derived at fresh maximum2755. Final state is STOPPED/native0;
 KSU grant, permissions, SELinux, CPU frequency and Wi-Fi/stay-on preferences
 match the baseline. No Product Stop was replayed. Exact owned remote archives
 and metadata were removed after local hash verification; restored data was
-[rechecked unchanged](../../build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-restoration/final-owned-archive-cleanup-receipt.json).
+rechecked unchanged (`build-output/s316-vpn-dns-20261025/coordination-sol-high-default-r1/device-restoration/final-owned-archive-cleanup-receipt.json`).
 
 Client-TCP replacement, encrypted upstreams, cache, association consumption,
 UID-resolver extension, real cellular handover, broader device support and

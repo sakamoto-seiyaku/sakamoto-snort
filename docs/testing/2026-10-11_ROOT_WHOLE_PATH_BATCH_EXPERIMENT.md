@@ -90,13 +90,13 @@ flowchart LR
 | 2026-10-12 启动与停止修正 | 两种比较模式共同修正 | 实际 failed-start rollback 的控制栈需要超过 282 KiB，统一使用 512 KiB；adapter 启动前退出时不访问不存在的 worker graph | Host v3 部分启动实际回滚；Host v4 过长 socket 路径触发启动前退出，正常返回且无 SIGSEGV；实际 callback 的 RED/GREEN 回归 | 控制栈不属于 packet 容量；基线/候选都采用同修正，保留早期失败 |
 | 2026-10-12 PRE ALLOW 与计量修正 | 两种模式同源码 `c222ac36…` | PRE 完整 ALLOW 观察 Flow 后漏写 winner，改为所有成功观察后统一提交；新增 immutable completion 的 matched ALLOW/DROP 成功分项 | OFF/ON RED/GREEN；Pixel generation 1872 的 72 个真实 PRE ALLOW 关联到同 obligation 的成功 NF_ACCEPT；106 个反向 NoMatch 证明最后 Flow.rule 不能作为持久 winner | 主分母定义不变；冻结 ALLOW 负载还要求 matched-allow delta 等于 Q，matched-drop delta 为零，且 UID/端点/协议有进展 |
 | 2026-10-12 网络恢复与最终构建 | Android v4 ON / baseline-v4 OFF，qualification 均 ON | Pixel 从 `192.168.1.104` 切回 `192.168.4.151`；两 APK 同产品 source closure、同 dex，只有 product plugin 不同 | 候选 generation 1874 的普通 VPN TCP/UDP 回归与正常 stop 通过；generation 1875 的 8kpps Root 预检通过，Q=25,189=matched ALLOW，failed/duplicate/Flow capacity miss 均零 | 预检只检查资格，不作为正式收益样本；正式执行次数和顺序在采集前冻结 |
-| 2026-10-12 冻结协议修订 | 正式样本仍为零 | v1 的 TCP 400 CPS/10 s 会超过原 Flow 容量，且不足以观察真实 END；开测前改为 50 CPS/40 s，形成 v2 | [冻结协议 v2](../../build-output/root-whole-path-20261011/frozen-protocol-v2.json)保存 predecessor、18 窗口顺序和禁止重试条件 | 不修改容量；修订未解决后续实际 END/容量问题，失败样本仍完整保留 |
-| 2026-10-12 首轮整体对照 | 同源码 `c222ac36…` 的 A=batch OFF、B=batch ON | 每组 3 对，顺序 AB/BA/AB；UDP 稳态 8kpps/64 tuples、TCP 新建 50 CPS、UDP 轻载 100pps/1 tuple；合计 360 s client 窗口 | [全部原始结果](../../build-output/root-whole-path-20261011/formal-v2/result.json)、[逐项护栏和配对统计](../../build-output/root-whole-path-20261011/analysis-v2/summary.json)；18 次 stop 均无残留 | 稳态无可复现 CPU/Q 收益；TCP 六窗资格失败；轻载首对 p99 失败。没有补跑或筛选有利结果，默认 OFF |
-| 2026-10-12 恢复设备 | 安装 baseline-v4 OFF，UID 12632 保留 | 用原 import API 恢复实验前空规则配置，再正常 stop | [恢复结果](../../build-output/root-whole-path-20261011/final-restoration/result.json)；saved=active=909、rules=0、batch=0；native debt、hooks、queues 均清；[本轮 peer 清理](../../build-output/root-whole-path-20261011/peer-cleanup.json) | 候选源码、两套 artifact 和所有失败记录保留；恢复的是规则语义，版本按正常提交前进 |
-| 2026-10-12 纠正测试前提并补火焰图 | Product source 和两套 APK 均不变 | 不限速 UDP 的 B/A 各 6 s，只检查密度与 CPU 热点；保留原容量 | [诊断协议](../../build-output/root-whole-path-20261011/density-protocol.json)、[候选图](../../build-output/root-whole-path-20261011/density-profile/B/graphs/root-udp-fixed-flamegraph.html) | 候选实际入口 24.5、primary 8.3、policy 11.8、completion 10.5、origin 21.7；Q/succeeded=72.64%、大量未接纳放行/underlay loss，只作饱和机制诊断 |
-| 2026-10-12 增加受控短包串 | 只改测试发生器和采集器，Product 不改 | 同一平均速率改为全局 32 包短串；独立接收端 RED/GREEN 证明时序、尾段和 identity，旧模式全部回归通过 | [接收端测试](../../tests/benchmark/check_udp_burst.py)、[旧模式回归](../../build-output/root-whole-path-20261011/socket-burst-regression.log)、[8kpps 预检](../../build-output/root-whole-path-20261011/burst-profile/B/result.json) | 8kpps/32 包每 4 ms：各段已成批、payload 全送达，但图前放行 110；严格零旁路预检失败，未执行该负载的 A 臂 |
-| 2026-10-12 降低平均负载，保持短串密度 | 只改速率 8k→4k，其余 source/规则/资源/32 包串固定 | B/A 各 6 s、每 8 ms 一串 32 包；不加入原 18 窗口或收益统计 | [预检协议](../../build-output/root-whole-path-20261011/burst2-protocol.json)、[综合诊断](../../build-output/root-whole-path-20261011/dense-diagnosis-summary.json) | B 全链平均批量 ≥4、Q=100%、图前放行 0、24,000/24,000 payload；A 图前放行 9、Q=99.966%；仅一对，且 p99 相差明显，不给整体收益结论 |
-| 2026-10-12 诊断后恢复 | baseline-v4 OFF 仍为当前设备 artifact | 原空配置经 API 恢复，保留所有成功/失败预检和当前图 | [最后恢复](../../build-output/root-whole-path-20261011/burst-final-restoration/result.json)：generation 1904、saved=active=913、rules=0、债务/hooks/queues 清；两个诊断 peer 均已停止 | 下次从 Root 平台逐 ID 成本和时延等待继续；不因稀疏结果撤回整组候选 |
+| 2026-10-12 冻结协议修订 | 正式样本仍为零 | v1 的 TCP 400 CPS/10 s 会超过原 Flow 容量，且不足以观察真实 END；开测前改为 50 CPS/40 s，形成 v2 | 冻结协议 v2 (`build-output/root-whole-path-20261011/frozen-protocol-v2.json`)保存 predecessor、18 窗口顺序和禁止重试条件 | 不修改容量；修订未解决后续实际 END/容量问题，失败样本仍完整保留 |
+| 2026-10-12 首轮整体对照 | 同源码 `c222ac36…` 的 A=batch OFF、B=batch ON | 每组 3 对，顺序 AB/BA/AB；UDP 稳态 8kpps/64 tuples、TCP 新建 50 CPS、UDP 轻载 100pps/1 tuple；合计 360 s client 窗口 | 全部原始结果 (`build-output/root-whole-path-20261011/formal-v2/result.json`)、逐项护栏和配对统计 (`build-output/root-whole-path-20261011/analysis-v2/summary.json`)；18 次 stop 均无残留 | 稳态无可复现 CPU/Q 收益；TCP 六窗资格失败；轻载首对 p99 失败。没有补跑或筛选有利结果，默认 OFF |
+| 2026-10-12 恢复设备 | 安装 baseline-v4 OFF，UID 12632 保留 | 用原 import API 恢复实验前空规则配置，再正常 stop | 恢复结果 (`build-output/root-whole-path-20261011/final-restoration/result.json`)；saved=active=909、rules=0、batch=0；native debt、hooks、queues 均清；本轮 peer 清理 (`build-output/root-whole-path-20261011/peer-cleanup.json`) | 候选源码、两套 artifact 和所有失败记录保留；恢复的是规则语义，版本按正常提交前进 |
+| 2026-10-12 纠正测试前提并补火焰图 | Product source 和两套 APK 均不变 | 不限速 UDP 的 B/A 各 6 s，只检查密度与 CPU 热点；保留原容量 | 诊断协议 (`build-output/root-whole-path-20261011/density-protocol.json`)、候选图 (`build-output/root-whole-path-20261011/density-profile/B/graphs/root-udp-fixed-flamegraph.html`) | 候选实际入口 24.5、primary 8.3、policy 11.8、completion 10.5、origin 21.7；Q/succeeded=72.64%、大量未接纳放行/underlay loss，只作饱和机制诊断 |
+| 2026-10-12 增加受控短包串 | 只改测试发生器和采集器，Product 不改 | 同一平均速率改为全局 32 包短串；独立接收端 RED/GREEN 证明时序、尾段和 identity，旧模式全部回归通过 | [接收端测试](../../tests/benchmark/check_udp_burst.py)、旧模式回归 (`build-output/root-whole-path-20261011/socket-burst-regression.log`)、8kpps 预检 (`build-output/root-whole-path-20261011/burst-profile/B/result.json`) | 8kpps/32 包每 4 ms：各段已成批、payload 全送达，但图前放行 110；严格零旁路预检失败，未执行该负载的 A 臂 |
+| 2026-10-12 降低平均负载，保持短串密度 | 只改速率 8k→4k，其余 source/规则/资源/32 包串固定 | B/A 各 6 s、每 8 ms 一串 32 包；不加入原 18 窗口或收益统计 | 预检协议 (`build-output/root-whole-path-20261011/burst2-protocol.json`)、综合诊断 (`build-output/root-whole-path-20261011/dense-diagnosis-summary.json`) | B 全链平均批量 ≥4、Q=100%、图前放行 0、24,000/24,000 payload；A 图前放行 9、Q=99.966%；仅一对，且 p99 相差明显，不给整体收益结论 |
+| 2026-10-12 诊断后恢复 | baseline-v4 OFF 仍为当前设备 artifact | 原空配置经 API 恢复，保留所有成功/失败预检和当前图 | 最后恢复 (`build-output/root-whole-path-20261011/burst-final-restoration/result.json`)：generation 1904、saved=active=913、rules=0、债务/hooks/queues 清；两个诊断 peer 均已停止 | 下次从 Root 平台逐 ID 成本和时延等待继续；不因稀疏结果撤回整组候选 |
 
 失败尝试保留具体触发条件、原始结果和修正。正确性或资源错误先修复再累积；单点暂无速度收益不自动停止整组实验。若某一机制必须调整，也记录它与其他段的依赖，避免只回退局部却使后续机制失去输入。
 
@@ -112,7 +112,7 @@ flowchart LR
 
 2026-10-12 用户纠正测试前提：批处理/预取需要密集输入，并且批量应贯穿各段。此前把“18 窗口执行完且稀疏负载无显著收益”概括为“整链无收益”不准确。以下数值保留为稀疏输入观察，不作为密集批处理候选的有效收益判定。原协议未设置实际 batch density 的前置检查，且 `profiling=false`；该缺口不能由旧版本火焰图补足。
 
-最终产品 source closure 为 `c222ac36d57081eb62bf4221302d0003a5757714f8964e22104fe0b877e1f117`。A 为 `android-baseline-v4`，APK SHA `c76f5c25…ab289`；B 为 `android-v4`，APK SHA `d5cc7ad2…6b1f8`。[配对 artifact 核验](../../build-output/root-whole-path-20261011/paired-artifacts-v4.json)证明同 source closure、同 dex、其余 native payload 相同，仅 product plugin 随 batch 开关变化。共同的启动/停止与 PRE ALLOW 修正均在两种模式中。
+最终产品 source closure 为 `c222ac36d57081eb62bf4221302d0003a5757714f8964e22104fe0b877e1f117`。A 为 `android-baseline-v4`，APK SHA `c76f5c25…ab289`；B 为 `android-v4`，APK SHA `d5cc7ad2…6b1f8`。配对 artifact 核验 (`build-output/root-whole-path-20261011/paired-artifacts-v4.json`)证明同 source closure、同 dex、其余 native payload 相同，仅 product plugin 随 batch 开关变化。共同的启动/停止与 PRE ALLOW 修正均在两种模式中。
 
 协议 SHA 为 `c0b41c29fae3cae9a445f6650f2df957556942483e14a62f11a85227fa041a98`，先冻结后采样。W2 固定在 cores 1/2，Flow 1024/owner、credits 32、primary slots 64、completion slots 128、Root receive 72/lane 保持相同。两条完整适用规则为 UID 12632 的 TCP/UDP ALLOW，revision 908。helper、规则、placement 和资源身份贯穿全部窗口，采集器本身不改规则或安装 APK。
 
@@ -147,7 +147,7 @@ TCP 每窗都完成约 2000 个 endpoint 连接，但实际 capacity misses 为 
 
 Flow 原 entry 保持 9024 B，实测总 allocator footprint 从 A `18,522,768 B` 到 B `18,637,472 B`，增加 `114,704 B`，恰为两个 owner 的 compact index 开销。packet 资源容量不变。
 
-原始结果和机器可读分析保存在 [formal-v2](../../build-output/root-whole-path-20261011/formal-v2/result.json)、[summary.json](../../build-output/root-whole-path-20261011/analysis-v2/summary.json)；[离线分析脚本](../../build-output/root-whole-path-20261011/analyze-formal.py)重新读取每窗 CLI、client、peer、身份、stop 和冻结协议，保留采集失败与护栏失败的区别。另有独立只读复核，数值和口径一致。
+原始结果和机器可读分析保存在 formal-v2 (`build-output/root-whole-path-20261011/formal-v2/result.json`)、`build-output/root-whole-path-20261011/analysis-v2/summary.json`；离线分析脚本 (`build-output/root-whole-path-20261011/analyze-formal.py`)重新读取每窗 CLI、client、peer、身份、stop 和冻结协议，保留采集失败与护栏失败的区别。另有独立只读复核，数值和口径一致。
 
 ## 密集输入与全链连续性诊断
 
@@ -166,9 +166,9 @@ Flow 原 entry 保持 9024 B，实测总 allocator footprint 从 A `18,522,768 B
 
 ### 当前 APK 的火焰图定位
 
-此前 Android stage 构建会删除未 strip 的临时产物。最初利用旧编译缓存重建的符号不匹配，全部拒绝。最终在原构建路径重新编译真实源码，strip 后分别与 A/B APK plugin **逐字节 SHA 相同**，再检查 recording 与 cache 中每个 ELF build ID。正确符号：[A 身份](../../build-output/root-whole-path-20261011/density-symbols/A-fresh-original-path/identity.json)、[B 身份](../../build-output/root-whole-path-20261011/density-symbols/B-fresh-original-path/identity.json)；失败重建目录保留，但没有用于解释图。
+此前 Android stage 构建会删除未 strip 的临时产物。最初利用旧编译缓存重建的符号不匹配，全部拒绝。最终在原构建路径重新编译真实源码，strip 后分别与 A/B APK plugin **逐字节 SHA 相同**，再检查 recording 与 cache 中每个 ELF build ID。正确符号：A 身份 (`build-output/root-whole-path-20261011/density-symbols/A-fresh-original-path/identity.json`)、B 身份 (`build-output/root-whole-path-20261011/density-symbols/B-fresh-original-path/identity.json`)；失败重建目录保留，但没有用于解释图。
 
-4kpps 受控候选的 [交互火焰图](../../build-output/root-whole-path-20261011/burst2-profile/B/graphs/root-udp-fixed-flamegraph.html)含 605 个实际 client 窗口内样本，unknown leaf 按 period 为 2.31%。[基线图](../../build-output/root-whole-path-20261011/burst2-profile/A/graphs/root-udp-fixed-flamegraph.html)含 635 个样本，unknown 为 1.73%。以下按 `cpu-clock` sample period 加权，不按样本数或 wall time估算；inclusive 调用链占比有重叠，不能相加。
+4kpps 受控候选的 交互火焰图 (`build-output/root-whole-path-20261011/burst2-profile/B/graphs/root-udp-fixed-flamegraph.html`)含 605 个实际 client 窗口内样本，unknown leaf 按 period 为 2.31%。基线图 (`build-output/root-whole-path-20261011/burst2-profile/A/graphs/root-udp-fixed-flamegraph.html`)含 635 个样本，unknown 为 1.73%。以下按 `cpu-clock` sample period 加权，不按样本数或 wall time估算；inclusive 调用链占比有重叠，不能相加。
 
 | 受控候选的 CPU 成本 | period 占比 |
 | --- | ---: |
@@ -203,7 +203,7 @@ Flow compact index 固定增加 `56 × capacity + 8` B/owner，1024 槽为 57,35
 
 原 18 窗口协议已结束，不往该协议追加或重选样本。用户指出的密集输入和全链批量前提已经补短诊断；4kpps 候选满足各段实际批量 ≥4、零旁路和完整 Q，但 Root 平台 verdict 仍是逐 ID 的主要成本，尾延迟也待逐段定位。下一次从这两个证据点接续，不再用均匀 singleton 负载判断 batch/prefetch 收益。新的完整性能比较仍需开测前冻结 workload、各段密度检查、匹配 profiler/符号、Q 覆盖和时延护栏。TCP 先证明真实 owner occupancy、CT timeout 与 END 的可达性，再选择不触发容量旁路的负载。不得因局部暂无收益拆掉整链前置机制，也不修改历史护栏来补齐采用结论。
 
-Host 全套首轮 53/54 通过；唯一失败因沙箱拒绝 Unix socket 绑定，必要权限下重跑该检查通过。最新四项 batch/early-stop 检查 4/4 通过，[最终测试日志](../../build-output/root-whole-path-20261011/final-batch-ctest.log)中的 policy 检查执行 OFF/ON 的真实源码。Linux 早期实际 packet/END/pressure 验证绑定 `681f7d5a…`，S242 故障、重启、异常终止与恢复绑定 `4cb1c639…`；不能借这些旧 source 结果声称最终 `c222ac36…` 重跑了所有矩阵。后续部分启动回滚通过、最终 source 的启动前退出无 SIGSEGV；最终 Android v4 完成普通 VPN TCP/UDP 回归及本轮实际 Root 采样。由于没有采用收益结论，未宣称全面 release qualification。
+Host 全套首轮 53/54 通过；唯一失败因沙箱拒绝 Unix socket 绑定，必要权限下重跑该检查通过。最新四项 batch/early-stop 检查 4/4 通过，最终测试日志 (`build-output/root-whole-path-20261011/final-batch-ctest.log`)中的 policy 检查执行 OFF/ON 的真实源码。Linux 早期实际 packet/END/pressure 验证绑定 `681f7d5a…`，S242 故障、重启、异常终止与恢复绑定 `4cb1c639…`；不能借这些旧 source 结果声称最终 `c222ac36…` 重跑了所有矩阵。后续部分启动回滚通过、最终 source 的启动前退出无 SIGSEGV；最终 Android v4 完成普通 VPN TCP/UDP 回归及本轮实际 Root 采样。由于没有采用收益结论，未宣称全面 release qualification。
 
 当前对照基线是相同 source closure 的 batch OFF + qualification ON，包含共同的启动/停止和 PRE ALLOW 修正；不是未经修改的 `54f2566f` 或旧 B0。新测试发生器支持固定 UDP packets/s 和 TCP attempts/s，worker 初始化后统一开始窗口，并审计 scheduled/offered/missed。其默认旧模式保留，固定负载主结果不能混入旧不限速窗口。
 
@@ -238,7 +238,7 @@ Netlink datagram 是原子消息；本实现不作为 stream socket 的通用 pa
 依赖 fixture 验证，不能写成真机故障覆盖。
 
 两套新 APK 共用 source closure `cff2dc6a…ae4a71`、同 dex 和其它 native payload；
-[配对证明](../../build-output/root-sendmmsg-20261012/paired-artifacts.json)确认只有 product
+配对证明 (`build-output/root-sendmmsg-20261012/paired-artifacts.json`)确认只有 product
 plugin 不同。构建在删除临时目录前保存精确 unstripped companion，重新 strip 后逐字节
 匹配 APK plugin，后续火焰图不再使用旧符号缓存。
 
@@ -250,7 +250,7 @@ Pixel generation 1907 的真实混合策略验证：512 个 payload 中 256 个�
 payload 按包在两个 socket 间均分；发生器实际按 16 包一组切换，208/192 与判决计数一致。
 该失败断言和原始日志保留，修正为可整除的 512 包后通过，未修改产品代码。
 
-[冻结协议](../../build-output/root-sendmmsg-20261012/protocol.json)已在首个比较窗口前绑定
+冻结协议 (`build-output/root-sendmmsg-20261012/protocol.json`)已在首个比较窗口前绑定
 源码、APK、helper、规则 revision 917 与同一资源身份。密集负载为 4kpps、32 包/8ms，
 三对顺序 AB/BA/AB；另有一对 100pps 轻载。每窗 6 s，加 1 s 同负载 warmup，所有窗口
 均采匹配 APK 的火焰图。CPU/Q、实际发送批量、payload delivery、p99、旁路、失败及
@@ -277,7 +277,7 @@ B 为 `99.912%/100%/99.954%`。但 A 三窗及 B 两窗存在上述少量图前�
 `0.244541/0.323333`，波动方向不一致；不能删掉第 0 对，也不能仅凭 CPU-clock 图断言
 延迟变化来自批量发送。CPU/Q、递交量与 p99 使用各自原定窗口，probe 也进入 Q。
 
-[发送机制汇总](../../build-output/root-sendmmsg-20261012/mechanism-summary.json)：A 的
+发送机制汇总 (`build-output/root-sendmmsg-20261012/mechanism-summary.json`)：A 的
 78,379 个 graph verdict 使用 78,379 次 sendto；B 的 78,862 个 graph verdict 使用
 11,085 次 sendmmsg，平均 `7.114` 个/call。按每 10,000 个 graph verdict 归一化，调用次数
 `10,000 → 1,405.62`，减少 **85.94%**。图前旁路仍沿用原即时 sendto，明确排除在这些
@@ -290,9 +290,9 @@ plugin 和全部可取得的 DSO build ID。离线 renderer 重用已验证 SHA 
 复用 collect 时重复 pull 被 WSL sandbox 拦住，失败输出保留，改为纯离线读取后全部渲染
 通过，没有重新采样或改变 profiler 数据。
 
-[候选第 0 窗火焰图](../../build-output/root-sendmmsg-20261012/runs/dense0-B/graphs/root-udp-fixed-flamegraph.html)、
-[同对 A 图](../../build-output/root-sendmmsg-20261012/runs/dense0-A/graphs/root-udp-fixed-flamegraph.html)及
-[六窗加权 CPU 热点](../../build-output/root-sendmmsg-20261012/profile-weighted.json)显示：按实际
+候选第 0 窗火焰图 (`build-output/root-sendmmsg-20261012/runs/dense0-B/graphs/root-udp-fixed-flamegraph.html`)、
+同对 A 图 (`build-output/root-sendmmsg-20261012/runs/dense0-A/graphs/root-udp-fixed-flamegraph.html`)及
+六窗加权 CPU 热点 (`build-output/root-sendmmsg-20261012/profile-weighted.json`)显示：按实际
 client 窗口内 sample.period 加权，A/B 内核占比为 `75.51% / 75.12%`；A sendto 调用链约
 `58.95%`，B sendmmsg 调用链约 `57.69%`。两臂的 Netlink sendmsg 调用链仍占约一半 CPU，
 NFQUEUE verdict 处理约 `46.17% / 43.70%`。这些 inclusive 数值互相包含，不可相加。
@@ -300,31 +300,31 @@ sendmmsg 减少了用户/内核往返和部分重复检查，但内核仍逐消�
 当前热点并未按 syscall 次数下降的比例消失。火焰图是 CPU 成本证据，未采 off-CPU wait，
 尚不能解释本次 p99 波动。
 
-[全部窗口与护栏统计](../../build-output/root-sendmmsg-20261012/summary.json)、
-[CPU profile 明细](../../build-output/root-sendmmsg-20261012/profile-summary.json)和原始失败记录
+全部窗口与护栏统计 (`build-output/root-sendmmsg-20261012/summary.json`)、
+CPU profile 明细 (`build-output/root-sendmmsg-20261012/profile-summary.json`)和原始失败记录
 均保留。下一步若继续，需要在相同逐 ID 语义下区分每条 Netlink 消息的内核成本与发送
 边界的重复成本，并单独定位图前放行及等待来源；本次没有引入范围判决、资源扩容或
 额外实验循环。
 
-[最终恢复](../../build-output/root-sendmmsg-20261012/final-restoration/result.json)：已安装实验前
+最终恢复 (`build-output/root-sendmmsg-20261012/final-restoration/result.json`)：已安装实验前
 baseline-v4 OFF（APK `c76f5c25…ab289`），UID 12632 和 Root grant 保留；原空配置经普通
 import API 恢复为 saved=active=918、rules=0，历史版本 1869 按正常接口保留。generation
 1918 正常停止，native debts、hooks、queues 与 VPP process 均清；恢复规则语义，版本
 没有倒退到 913。当前 rules SHA 为 `6590a58a…1f29748`。本次自建 LAN peer PID 2340283 的
-exe/argv 经核对后停止，[peer 清理](../../build-output/root-sendmmsg-20261012/peer-cleanup.json)
+exe/argv 经核对后停止，peer 清理 (`build-output/root-sendmmsg-20261012/peer-cleanup.json`)
 通过。源码、两个对照 artifact 和 sendmmsg 候选保留，新开关默认 OFF。
 
 本次最终补充校验：Host generated-VAPI build contract 通过；独立逻辑参考分别在 baseline
 与 root-batch prepared 模式完成 55,470 次完整 winner 比较，均通过。实际 verdict 函数测试、
 origin OFF/ON 保护页测试、VPP contract、两套 Android 构建、配对 payload 与 exact-symbol
-证明通过；[最终核验](../../build-output/root-sendmmsg-20261012/final-proof.json)确认源码未在
+证明通过；最终核验 (`build-output/root-sendmmsg-20261012/final-proof.json`)确认源码未在
 构建后改变、81 个本地文档链接有效及八个固定窗口、清理证据齐备。
 
 ### 2026-10-12 后续归因与数据报研究
 
 “verdict 调用链宽”不能直接写成“NFQUEUE 自身管理开销大”。内核同步执行放行后的
 网络协议栈，IP 输出与 Wi-Fi driver 因而记在发送 verdict 的 VPP worker 上。
-[原六个密集记录的离线互斥分层](../../build-output/root-verdict-datagram-research-20261012/stack-attribution.json)
+原六个密集记录的离线互斥分层 (`build-output/root-verdict-datagram-research-20261012/stack-attribution.json`)
 保留原 client 窗口、sample period 和 exact-APK 符号，没有重采样或增加 benchmark：
 
 | 可见调用栈分层，占所采 VPP 进程 CPU | A sendto | B sendmmsg |
@@ -358,7 +358,7 @@ ALLOW/DROP、唯一递交与 teardown 证据保持各自范围；见 [ownership 
 状态：实装、Host 与 Android wire gates、全部 12 个固定对照、离线归因及最终恢复完成。
 packed 显示 CPU/Q 下降，但完整性能护栏失败，开关仍默认 OFF。用户授权“都上”并
 要求记录和对比。本轮不向已结束的 scalar/sendmmsg 八窗追加数据；新增
-[独立证据目录](../../build-output/root-verdict-datagram-20261012/)。
+独立证据目录 (`build-output/root-verdict-datagram-20261012`)。
 
 最终产品 source closure 为 `7464d472bc44905e8e2a5a93ecf059d57d359916a9bb5ff87ee3f852053dc135`。
 `SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT` 仍默认 OFF；启用后，以
@@ -383,12 +383,12 @@ loss 即永久失效并解除 armed，后续低 ID 或 wrap 不会使旧 generat
 [实际 verdict/control 函数检查](../../tests/host/product_nfqueue_verdict_batch_test.py)覆盖
 三个 mode 及默认 mode、0/1/2/7/15/16 windows、混合/乱序 ID、lane/flags、stale/replay/
 duplicate、draining、负/短返回、逐 loan 归还、control 先验证后计数和诊断 sticky expiry；
-[日志](../../build-output/root-verdict-datagram-20261012/host-verdict.log)通过。
+日志 (`build-output/root-verdict-datagram-20261012/host-verdict.log`)通过。
 [实际 origin 保护页检查](../../tests/host/product_packet_batch_test.py)在 OFF 与三个 mode
 通过，覆盖归还后不得访问及精确债务结算。增量源码审查发现的诊断延期跨 wrap 风险已
 修复后复核；普通 packet identity 和 pool/credit 容量未改。
 
-[协议草案](../../build-output/root-verdict-datagram-20261012/protocol-draft.json)计划三个密集
+协议草案 (`build-output/root-verdict-datagram-20261012/protocol-draft.json`)计划三个密集
 round，顺序 ABC/BCA/CAB，再一组轻载 ABC；A scalar、B sendmmsg、C packed，均 graph
 batch ON、同窗口、相同规则与容量。密集为 4kpps、32 包/8 ms、4 threads/64 flows/1200 B，
 每窗 6 s 加 1 s warmup；全部匹配符号采 `cpu-clock` 199 Hz 火焰图。最终 artifacts、规则
@@ -407,11 +407,11 @@ generation 1923 的生成器实际发送 496 包、missed 16 个 pacing ticket�
 检查原始 CLI 和 VPP stdout 后发现：harness 使用了不存在的 `product packet trace` 命令，
 实际 CLI 路径是 `product packet-trace limit`，且旧 CLI 只接受 256..4096。因此两次都仍
 使用 Root 默认 256 包 trace；此前“trace=64/0”的参数只表达请求，不能表达生效状态。
-保留[第二次失败的真实 CLI](../../build-output/root-verdict-datagram-20261012/semantic-failed2-trace-command-scalar/trace.txt)
-和[生成器结果](../../build-output/root-verdict-datagram-20261012/semantic-failed2-trace-command-scalar/mixed-client.json)。
+保留第二次失败的真实 CLI (`build-output/root-verdict-datagram-20261012/semantic-failed2-trace-command-scalar/trace.txt`)
+和生成器结果 (`build-output/root-verdict-datagram-20261012/semantic-failed2-trace-command-scalar/mixed-client.json`)。
 本轮修正 harness，并要求唯一、完整的 `packet.trace_limit=0` 成功响应；产品诊断 CLI
 新增允许 0，正数 cap 首包后仍只允许增大，默认值保持 256。三种 APK 均按修正后的同一
-source closure 重建；[旧三个 artifact](../../build-output/root-verdict-datagram-20261012/before-trace-control/archive-paths.json)
+source closure 重建；旧三个 artifact (`build-output/root-verdict-datagram-20261012/before-trace-control/archive-paths.json`)
 与原 manifest、配对证明保留，不混入新比较。
 
 内核源码还表明，capture socket 的 unicast 失败若走 FAIL_OPEN，不增加常规
@@ -421,12 +421,12 @@ lane counters，只有计数稳定、pending/queue 为零且无 failed/control e
 `id_sequence == verdict_attempts + queue_total`；竞态或不完整证据记为未资格，不猜零。
 这个检查不覆盖 ID 分配之前的 queue-full FAIL_OPEN，不能宣称发现所有 kernel bypass。
 
-重建后的[三 APK 配对](../../build-output/root-verdict-datagram-20261012/paired-artifacts.json)
+重建后的三 APK 配对 (`build-output/root-verdict-datagram-20261012/paired-artifacts.json`)
 通过：同 source closure、DEX 和另外 11 个 native payload；每个 unstripped companion
 再次 strip 后都精确匹配本臂 APK plugin。首个真正 trace=0 的 generation 1925 发出
 512 payload，native capture/attempt/SUCCEEDED 为 513（含一个 probe），matched DROP
 恰好 256，matched ALLOW 257，四 lane kernel/native ID invariant 全部为零缺口。
-[原始观察](../../build-output/root-verdict-datagram-20261012/semantic-failed3-true-trace0-scalar/mixed-observation.json)
+原始观察 (`build-output/root-verdict-datagram-20261012/semantic-failed3-true-trace0-scalar/mixed-observation.json`)
 闭合了 native 捕获和策略分项，但 peer 即时 165 包、停止后稍晚 229 包，仍未满足严格
 wire 资格，因此本次失败保留，不记为通过。
 
@@ -440,32 +440,32 @@ wire 资格，因此本次失败保留，不记为通过。
 定量探针在初次修正 source `3ddff5ba…b1465f0` 上的 scalar 检查通过：generation 1927
 恰好 capture/attempt 512、ALLOW/DROP 各 256、peer 256，host socket drop 增量为零；
 MSG_OOB 负例恰好一次 native failed 和 peer 511，正常 stop 全清。
-[该前驱通过记录](../../build-output/root-verdict-datagram-20261012/semantic-predecessor-scalar-pass/result.json)
+该前驱通过记录 (`build-output/root-verdict-datagram-20261012/semantic-predecessor-scalar-pass/result.json`)
 保留为 wire 证据，不代替最终同源三 APK 的资格。
 
 后续 sendmmsg generation 1928 在测试流量发出前遇到一个 LAN SSDP 广播包，首包前
 才能关闭 trace 的 guard 因此拒绝 0。
-[启动失败记录](../../build-output/root-verdict-datagram-20261012/semantic-failed4-ambient-trace-sendmmsg/result.json)
-和[原始 CLI](../../build-output/root-verdict-datagram-20261012/semantic-failed4-ambient-trace-sendmmsg/trace.txt)
+启动失败记录 (`build-output/root-verdict-datagram-20261012/semantic-failed4-ambient-trace-sendmmsg/result.json`)
+和原始 CLI (`build-output/root-verdict-datagram-20261012/semantic-failed4-ambient-trace-sendmmsg/trace.txt`)
 完整保留，stop 全清，未修改临时规则。最终诊断 CLI 允许在原 CLI barrier 下随时以 0
 关闭未来 capture trace，保留 monotonic packet ordinal 和每个既有包的 trace flag；已
 在途的 trace 包仍按原路径记录和结算，正数 cap 的校验仍按当前 active cap。只读复核
 确认 identity、outcome、pool 与 debt 路径未变。三种 APK 再次同源重建；
-[前驱三个 APK 与配对证明](../../build-output/root-verdict-datagram-20261012/before-runtime-trace-disable/archive-paths.json)
+前驱三个 APK 与配对证明 (`build-output/root-verdict-datagram-20261012/before-runtime-trace-disable/archive-paths.json`)
 保留。正式窗口仍在 trace 0 成功、warmup 和稳定 kernel/native 边界之后开始。
 
 最终 source `7464d472…53dc135` 的首个 packed wire 检查（generation 1931）已有完整
 512 capture/attempt、256 ALLOW / 256 DROP / peer 256，以及稳定零 kernel gap；但
 70 个 datagram 的 `packed_mixed_calls=0`，最大 8 条，故实际混合资格失败并保留
-[原始计数](../../build-output/root-verdict-datagram-20261012/semantic-failed5-split-owner-packed/result.json)。
+原始计数 (`build-output/root-verdict-datagram-20261012/semantic-failed5-split-owner-packed/result.json`)。
 native 记录为 local/remote 各 256，两个相邻目的端口分别落在两个 FlowOwner。
 当前 canonical FNV owner 的低位在相邻端口间翻转；wire-only 目的端口间隔改为 2，使
 两类包进入同一 owner。探针仍为精确 512×64 B、512pps、16-message burst、同一 socket，
-固定 drain 和零 host drop 资格保持；[前驱 wire 工具与 A/B 通过](../../build-output/root-verdict-datagram-20261012/before-wire-owner-stride/archive-paths.json)
+固定 drain 和零 host drop 资格保持；前驱 wire 工具与 A/B 通过 (`build-output/root-verdict-datagram-20261012/before-wire-owner-stride/archive-paths.json`)
 保留。产品、三个最终 APK 和原 12 窗性能负载均未改。
 
 修正探针后的 packed generation 1933
-[wire 检查](../../build-output/root-verdict-datagram-20261012/semantic-android-packed/result.json)通过：
+wire 检查 (`build-output/root-verdict-datagram-20261012/semantic-android-packed/result.json`)通过：
 512 capture/attempt、ALLOW/DROP 各 256、peer 256，57 个 datagram 全为真实混合判决，
 平均 8.982 条/datagram、最大 16 条；512 requests 的字节数恰为 16384。
 MSG_OOB 恰好一次 native failed / peer 511。bad-middle-ID 在 16 条窗口的 position 8
@@ -477,7 +477,7 @@ MSG_OOB 恰好一次 native failed / peer 511。bad-middle-ID 在 16 条窗口�
 ### 最终语义资格、冻结与 artifacts
 
 最终三个 APK 均来自 source `7464d472…53dc135`，DEX 和另外 11 个 native payload
-相同；[配对与 exact-symbol 证明](../../build-output/root-verdict-datagram-20261012/paired-artifacts.json)
+相同；配对与 exact-symbol 证明 (`build-output/root-verdict-datagram-20261012/paired-artifacts.json`)
 保留完整 SHA。A scalar APK `faba38c4…338a642`、B sendmmsg `e731a4c2…3226c3d`、
 C packed `afdad014…beb773`。三臂实际 healthy wire 均 capture/attempt 512、独立 ALLOW
 256 / DROP 256、peer 256，host 接收 socket drop 增量为零，四 lane 的稳定 kernel/native
@@ -485,9 +485,9 @@ C packed `afdad014…beb773`。三臂实际 healthy wire 均 capture/attempt 512
 
 | 发送器 / healthy generation | 独立消息 | syscall | Netlink datagram | 消息/call | MSG_OOB 负例 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| [A scalar / 1934](../../build-output/root-verdict-datagram-20261012/semantic-android-scalar/result.json) | 512 | 512 | 512 | 1.000 | 一次明确失败，peer 511，stop 全清 |
-| [B sendmmsg / 1935](../../build-output/root-verdict-datagram-20261012/semantic-android-sendmmsg/result.json) | 512 | 53 | 512 | 9.660 | 一次明确失败，peer 511，stop 全清 |
-| [C packed / 1933](../../build-output/root-verdict-datagram-20261012/semantic-android-packed/result.json) | 512 | 57 | 57 | 8.982 | 一次明确失败，peer 511，stop 全清 |
+| A scalar / 1934 (`build-output/root-verdict-datagram-20261012/semantic-android-scalar/result.json`) | 512 | 512 | 512 | 1.000 | 一次明确失败，peer 511，stop 全清 |
+| B sendmmsg / 1935 (`build-output/root-verdict-datagram-20261012/semantic-android-sendmmsg/result.json`) | 512 | 53 | 512 | 9.660 | 一次明确失败，peer 511，stop 全清 |
+| C packed / 1933 (`build-output/root-verdict-datagram-20261012/semantic-android-packed/result.json`) | 512 | 57 | 57 | 8.982 | 一次明确失败，peer 511，stop 全清 |
 
 C 另完成 rejected-middle-ID：完整 native return 对应 512 个 submission success，
 中间一条 ENOENT、peer 511，后续消息仍执行。这个真实负例证明 native SUCCEEDED
@@ -496,12 +496,12 @@ C 另完成 rejected-middle-ID：完整 native return 对应 512 个 submission 
 这些 Host seam 测试没有替代真实 kernel 的部分返回证明；异常短返回与 sendmmsg
 部分返回由实际函数的 stub 注入验证，本机 wire 负例为 MSG_OOB 和 rejected ID。
 
-[VPN 代表性 smoke](../../build-output/root-verdict-datagram-20261012/vpn-representative-android-packed/result.json)
+VPN 代表性 smoke (`build-output/root-verdict-datagram-20261012/vpn-representative-android-packed/result.json`)
 在 C generation 1936 完成 UID 2000 的 TCP/UDP、peer 有实际流量、正常停止。
 满速 smoke 同时记录 `runtimeDrops=17866`、`rejected=33681`，只证明启动、流量路径及
 清理，没有取得 VPN 投递率或性能资格，也不加入 Root CPU 比较。
 
-[正式协议](../../build-output/root-verdict-datagram-20261012/protocol.json)在任何性能窗口之前
+正式协议 (`build-output/root-verdict-datagram-20261012/protocol.json`)在任何性能窗口之前
 冻结，SHA `673291e214873b61c3f814f6ee24ecd66997ea0d8daea628730e95b6185f53ee`。
 顺序为 dense0 ABC、dense1 BCA、dense2 CAB、light0 ABC，共 12 窗，不补跑或筛窗。
 原 1200 B benchmark helper 未改；密集 4kpps、32 包/8 ms、4 threads/64 flows，轻载
@@ -517,8 +517,8 @@ CPU 增量，包括线程调度与该进程执行的 kernel work。Q 包含实�
 
 ### 全部固定窗口与护栏
 
-[对照浏览页及十二张火焰图](../../build-output/root-verdict-datagram-20261012/comparison.html)、
-[原始结果和全部检查](../../build-output/root-verdict-datagram-20261012/summary.json)保留执行顺序。
+对照浏览页及十二张火焰图 (`build-output/root-verdict-datagram-20261012/comparison.html`)、
+原始结果和全部检查 (`build-output/root-verdict-datagram-20261012/summary.json`)保留执行顺序。
 以下“窗口检查”尚不包含 candidate/control 的 p99 比值护栏。
 
 | 窗口 / 臂 | Q | VPP CPU µs/Q | p99 ms | graph 消息/call | 消息/datagram | 图前放行 | 窗口检查 |
@@ -563,7 +563,7 @@ B/A 区间跨 1，仅第 1 轮完整通过。没有任何 contrast 通过全部�
 
 ### syscall 与 datagram 的不同收益
 
-[机制汇总](../../build-output/root-verdict-datagram-20261012/mechanism-summary.json)按 graph
+机制汇总 (`build-output/root-verdict-datagram-20261012/mechanism-summary.json`)按 graph
 消息归一化，排除直达 ingress bypass；不将所有 lane attempts 误算成 graph syscall。
 
 | 三密集窗累计 | 独立 graph 消息 | syscall | datagram | 消息/call | 消息/datagram | 每万消息 syscall | 每万消息 datagram |
@@ -581,9 +581,9 @@ B syscall 密度比 A 少 86.41%，仍是一条独立消息一个 datagram；C s
 
 12 个 profiler record 都已在 stop 前拉回；逐个核对本臂 unstripped companion、APK
 payload、可取得 DSO build ID 和 record SHA 后纯离线渲染，没有重采。以下按实际
-client interval 中 `sample.period` 加权；[全部 profile](../../build-output/root-verdict-datagram-20261012/profile-summary.json)、
-[密集加权](../../build-output/root-verdict-datagram-20261012/profile-weighted.json)与
-[离线重现脚本](../../build-output/root-verdict-datagram-20261012/analyze-final-evidence.py)保留。
+client interval 中 `sample.period` 加权；全部 profile (`build-output/root-verdict-datagram-20261012/profile-summary.json`)、
+密集加权 (`build-output/root-verdict-datagram-20261012/profile-weighted.json`)与
+离线重现脚本 (`build-output/root-verdict-datagram-20261012/analyze-final-evidence.py`)保留。
 火焰图 inclusive 数值互相包含，不能相加。
 
 | 密集加权 CPU | A scalar | B sendmmsg | C packed |
@@ -595,7 +595,7 @@ client interval 中 `sample.period` 加权；[全部 profile](../../build-output
 | Netlink sendmsg inclusive | 57.50% | 55.44% | 50.56% |
 | NFQ verdict inclusive | 47.73% | 46.98% | 45.91% |
 
-[互斥可见栈分层](../../build-output/root-verdict-datagram-20261012/stack-attribution.json)沿用
+互斥可见栈分层 (`build-output/root-verdict-datagram-20261012/stack-attribution.json`)沿用
 前次源码归因的分类顺序，先划出 verdict 下的 `nf_reinject`，再划 NFQ、Netlink 和 syscall
 外层；每臂合计 100%。这更准确地显示被 packing 减少的发送外层，与必须逐包执行的
 放行后网络栈之间的区别。
@@ -642,8 +642,8 @@ CPU-clock 没有记录 off-CPU 及逐包释放时序，因此目前只能确认 
 护栏失败，尚不能确定后者来自发送批次的执行节奏、线程调度或网络等待。当前窗口
 不等待未来包来凑批，不能直接用“等凑批增加延迟”解释现象。
 
-后续最小 Host 诊断运行了[从当前源码抽取的实际函数](../../build-output/root-verdict-followup-20261012/probe.py)，
-[结果](../../build-output/root-verdict-followup-20261012/result.json)复现：保留 ID 1 的原 loan，
+后续最小 Host 诊断运行了从当前源码抽取的实际函数 (`build-output/root-verdict-followup-20261012/probe.py`)，
+结果 (`build-output/root-verdict-followup-20261012/result.json`)复现：保留 ID 1 的原 loan，
 让 ID 2..64 正常占位并逐个退休；ID 65 被 reserve 拒绝，当时只有一个 active、63 个空槽，
 ID 66 却可正常申请。这证明按 ID 取模会在允许的乱序结算形状下产生提前接纳失败；
 它仍不代替原 Pixel 17 次逐包 reason 的证据。实际 `udp_wait` 另用可读 pipe 验证其
@@ -666,22 +666,22 @@ ID 66 却可正常申请。这证明按 ID 取模会在允许的乱序结算形�
 应分别定位图前放行和 p99/off-CPU 来源，再重新预注册同窗口比较；本轮不改变门槛、
 容量、判决语义或增加数据。此前八窗与研究报告保留各自日期和来源，不拿旧窗替换本轮。
 
-[最终设备恢复](../../build-output/root-verdict-datagram-20261012/final-restoration/result.json)：
+最终设备恢复 (`build-output/root-verdict-datagram-20261012/final-restoration/result.json`)：
 重新安装实验前 baseline-v4 OFF（APK `c76f5c25…ab289`、source `c222ac36…77e1f117`），
 UID 12632 和 Root grant 保留；原空配置通过普通 import API 恢复为 saved=active=
 940、rules=0、历史版本 1883，没有把版本二进制倒退到
 918。当前 rules SHA 为 `181b1993c47b79c0cb3a676ce2f98095803433a029b295f02d625515c8e2364a`。
 generation 1949 正常停止，native debt、hooks、queues 与 VPP process 全清。
 本次自建 peer PID 2429525 在全部测量和恢复完成后通过原 PTY SIGINT 停止，
-[进程身份清理](../../build-output/root-verdict-datagram-20261012/peer-cleanup.json)通过。
-[最终证据核验](../../build-output/root-verdict-datagram-20261012/final-proof.json)核对 frozen
+进程身份清理 (`build-output/root-verdict-datagram-20261012/peer-cleanup.json`)通过。
+最终证据核验 (`build-output/root-verdict-datagram-20261012/final-proof.json`)核对 frozen
 协议与 harness、三个源/构建/符号闭合、12 个原始窗及火焰图、语义和恢复材料。
 
 ## 64-slot completion 碰撞修复与延迟分段 — 2026-10-13
 
 状态：实际函数 RED/GREEN、三组新构建、wire、可控真机复现、固定九窗、离线归因和
 设备恢复完成。用户授权继续推进 VPP 整链 batch + packed；本节使用
-[独立证据目录](../../build-output/root-verdict-slot-fix-20261012/)，不追加或改写前十二窗。
+独立证据目录 (`build-output/root-verdict-slot-fix-20261012`)，不追加或改写前十二窗。
 
 修复保留 packet ID、token、generation 与 64 个 40 B completion record。原 ID 取模
 home 仍是常规命中路径，home 被另一未结算 ID 占用时选择现成空槽，completion 按完整
@@ -696,7 +696,7 @@ carrier/token/generation 均通过 ASan/UBSan 检查。实际四 sender/default 
 与 VPP contract 通过。保持旧 token 数值格式与 record 大小，CLI replay 查 retained
 identity 的行为也随新索引接通。
 
-[新 classic/fixed packed 配对](../../build-output/root-verdict-slot-fix-20261012/paired-artifacts.json)
+新 classic/fixed packed 配对 (`build-output/root-verdict-slot-fix-20261012/paired-artifacts.json`)
 来自分别冻结的1338文件 source snapshot；仅 Root allocator 分支不同，DEX 与另外11个
 native payload 相同，均有 exact unstripped companion。classic source `7612457e…d65d394`、
 fixed source `c9d4552d…83cb5ae`。另有同 fixed source 的 scalar control，用于独立判断
@@ -716,7 +716,7 @@ timestamp/overflow且逐 probe 总和守恒。Pixel 在停止 runtime 的 app UI
 同 helper shell UID 正常；正常 Root 启动上下文下 app UID12632 的100个 payload 与
 49个有效分段通过，不能把前一个不同运行上下文当作零保护对照。原失败保留。随后
 record 的 Windows-ADB pull 因本地目标文件未预创建失败，已 touch 后拉回原 record 并
-核对 remote/local SHA，未重采；[恢复身份与能力证明](../../build-output/root-verdict-slot-fix-20261012/preflight-timing-running-app/recovered-identity.json)。
+核对 remote/local SHA，未重采；恢复身份与能力证明 (`build-output/root-verdict-slot-fix-20261012/preflight-timing-running-app/recovered-identity.json`)。
 
 本轮 profiler 同时请求 cpu-clock199Hz 和 sched-switch off-CPU；Pixel 与 ReportLib
 已验证支持。CPU 报告明确选择 on-cpu mode，等待报告独立选择 off-cpu mode，避免默认
@@ -737,8 +737,8 @@ flow 继续推进。这两个窗口仅用于诊断，不进入 CPU、p99 或零�
 | ingress normal 资源不足 | 0 | 1 |
 | reserve accept / loss | 0 / 0 | 1 / 0 |
 
-[A 原始诊断](../../build-output/root-verdict-slot-fix-20261012/held-probe-A/result.json)与
-[B 原始诊断](../../build-output/root-verdict-slot-fix-20261012/held-probe-B/result.json)均
+A 原始诊断 (`build-output/root-verdict-slot-fix-20261012/held-probe-A/result.json`)与
+B 原始诊断 (`build-output/root-verdict-slot-fix-20261012/held-probe-B/result.json`)均
 记录原生结算和 OS hooks/queues 清零。旧版的拒绝伴随 collision 而非真正满池；修复版
 能接纳 displaced ID。B 的一个 normal-resource bypass 明确保留，修复没有消除真实
 资源压力。这证明受控 trigger 的原因与修复，不能补造原十二窗17次事件的逐包历史。
@@ -747,25 +747,25 @@ classic packed、fixed packed、fixed scalar 的独立512×64 B wire 夹具均�
 capture/attempt512、ALLOW256/DROP256、peer256，无正常控制错误、重复或边界隐藏
 gap；MSG_OOB 真实负返回各1次、peer511，正常 stop 清理残留。fixed packed 另通过
 错误 middle-ID：一个 ENOENT、该包未交付、后续请求仍执行，而 full native send 仍成功。
-[A wire](../../build-output/root-verdict-slot-fix-20261012/semantic-android-classic/result.json)、
-[B wire](../../build-output/root-verdict-slot-fix-20261012/semantic-android-fixed-peer-fixed/result.json)、
-[S wire](../../build-output/root-verdict-slot-fix-20261012/semantic-android-fixed-scalar/result.json)。
-S 的[构建配对](../../build-output/root-verdict-slot-fix-20261012/fixed-sender-artifacts.json)
+A wire (`build-output/root-verdict-slot-fix-20261012/semantic-android-classic/result.json`)、
+B wire (`build-output/root-verdict-slot-fix-20261012/semantic-android-fixed-peer-fixed/result.json`)、
+S wire (`build-output/root-verdict-slot-fix-20261012/semantic-android-fixed-scalar/result.json`)。
+S 的构建配对 (`build-output/root-verdict-slot-fix-20261012/fixed-sender-artifacts.json`)
 确认与 B source、DEX、其他11个 native payload 相同。
-[fixed VPN 代表性检查](../../build-output/root-verdict-slot-fix-20261012/vpn-representative-android-fixed/result.json)
+fixed VPN 代表性检查 (`build-output/root-verdict-slot-fix-20261012/vpn-representative-android-fixed/result.json`)
 仅确认 TCP/UDP 正常启动、发送及停止，不作为交付率或吞吐采用证据。
 
 准备失败也保留：第一次 wire 操作拿到旧 peer PID，流量前失败并通过普通 API 撤去临时
 DROP；更正 peer identity 后运行独立 gate。第一次九窗协议的首窗则在 runtimeStart、
 流量和 profiler 之前被 unchanged collector 的 helper-source 校验拦截，耗时0.434 s、
 measurement/client/perf 均不存在。wrapper 遗漏选择新计时 helper 的源码。
-[原协议、原失败窗与路径映射](../../build-output/root-verdict-slot-fix-20261012/before-helper-source-selection/path-map.json)
+原协议、原失败窗与路径映射 (`build-output/root-verdict-slot-fix-20261012/before-helper-source-selection/path-map.json`)
 保留；修正源文件选择与精确 SHA 校验后，重新冻结以下协议。没有丢弃或替换已采样
 性能窗。原停止上下文发包失败、pull 准备失败也仍保留。
 
 ### 固定九窗与对照结果
 
-[新协议](../../build-output/root-verdict-slot-fix-20261012/protocol.json) SHA
+新协议 (`build-output/root-verdict-slot-fix-20261012/protocol.json`) SHA
 `7a1ef3d86500d581fe4e8d7bea086dfb3508afa460a3140dcf0c9615806f6048`，
 在任何成功性能采样之前冻结。三轮 ABS / BSA / SAB；每窗6 s、warmup1 s，4kpps、
 32包/8 ms、4线程×16flow、1200 B。相同W2/core1,2、32 credits、64 primary slots、
@@ -775,8 +775,8 @@ allocator+packed；B 是 fixed allocator+packed；S 是同 fixed source+scalar�
 只比较本轮新 helper 与相同 `--trace-offcpu` 的记录，不直接与旧 CPU 值配对。
 
 全部九窗只执行一次，无采样重试、删窗、扩容或放宽护栏。
-[完整 raw checks 与 contrast](../../build-output/root-verdict-slot-fix-20261012/summary.json)；
-[九张火焰图比较入口](../../build-output/root-verdict-slot-fix-20261012/comparison.html)。
+完整 raw checks 与 contrast (`build-output/root-verdict-slot-fix-20261012/summary.json`)；
+九张火焰图比较入口 (`build-output/root-verdict-slot-fix-20261012/comparison.html`)。
 
 | 轮次/arm | CPU µs/Q | p99 ms | Q | ingress bypass | collision / full | 窗口检查 |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
@@ -831,19 +831,19 @@ B/A 的+2.59%是此短对照中的开销信号，不是每次 slot 查找的 int
 
 ### syscall、CPU 和延迟诊断
 
-[三轮计数聚合](../../build-output/root-verdict-slot-fix-20261012/mechanism-summary.json)：
+三轮计数聚合 (`build-output/root-verdict-slot-fix-20261012/mechanism-summary.json`)：
 A78945条/11310calls与datagrams，B78892条/11116calls与datagrams，S79067条/79067。
 B 平均7.097条/call/datagram，按每10000条 verdict 的发送次数为1409.015，较 S
 减少85.91%。不同采样包数已归一化；direct ingress bypass 不进入 graph sender 计数。
 
-[CPU-only profiles](../../build-output/root-verdict-slot-fix-20261012/profile-weighted.json)
+CPU-only profiles (`build-output/root-verdict-slot-fix-20261012/profile-weighted.json`)
 在明确 on-cpu mode 下聚合 A/B/S1837/1906/2111 samples，kernel74.31/74.13/78.68%。
 互斥可见栈中，Netlink 排除 NFQ 为3.54/3.46/8.05%，verdict syscall 排除 Netlink 为
 0.98/0.73/3.46%，reinjection 与后续栈仍为43.66/45.75/43.87%。
-[互斥归因](../../build-output/root-verdict-slot-fix-20261012/stack-attribution.json)每臂合计100%；
+互斥归因 (`build-output/root-verdict-slot-fix-20261012/stack-attribution.json`)每臂合计100%；
 inclusive 边界重叠，百分比仍仅属于 VPP 进程，不代表整机、函数 intrinsic cost 或收益上限。
 
-[逐 probe 与独立 off-CPU 诊断](../../build-output/root-verdict-slot-fix-20261012/diagnostic-summary.json)
+逐 probe 与独立 off-CPU 诊断 (`build-output/root-verdict-slot-fix-20261012/diagnostic-summary.json`)
 保留各窗所有有效 rows。下表使用**每窗最慢1%的同一批 probe 的均值**，每列各取12个，
 phone+peer+residual 等于 RTT；不是把独立分量的 p99 相加。
 
@@ -872,10 +872,10 @@ verdict-send 可见链的 A/B/S 总 off-CPU interval3745/3688/3922，单段最�
 preemption 状态。93.28%的 B interval 在切出时的 immediate successor 为测试
 `socket-load`。这证明测量环境存在测试生成器与 VPP 的调度竞争，不支持把这些可见
 sendto off-CPU 栈直接称为阻塞在 NFQ 锁或睡眠 I/O。
-[原始状态与聚合](../../build-output/root-verdict-slot-fix-20261012/diagnostic-groups.json)，
+原始状态与聚合 (`build-output/root-verdict-slot-fix-20261012/diagnostic-groups.json`)，
 [精确 Android kernel trace 定义](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/include/trace/events/sched.h#190)，
 [该 commit 的 task-state 定义](https://android.googlesource.com/kernel/common/+/66e758f7d0c01a696c3a9db8929417e7403a1571/include/linux/sched.h#1683)
-与 SHA 保留在[原始来源清单](../../build-output/root-verdict-slot-fix-20261012/primary-source/sched-source.json)。
+与 SHA 保留在原始来源清单 (`build-output/root-verdict-slot-fix-20261012/primary-source/sched-source.json`)。
 
 immediate successor 不代表整段等待只有该 task 运行，次数或该 interval 的时长不是
 generator CPU 时间。若 switch-on record 丢失，SDK 以随后 sample/record 估计 period；
@@ -886,15 +886,15 @@ packet 排队也不受单段最大值约束。没有新增平台等待、未来�
 
 ### 本轮最终恢复与证据
 
-[恢复记录](../../build-output/root-verdict-slot-fix-20261012/final-restoration/result.json)确认
+恢复记录 (`build-output/root-verdict-slot-fix-20261012/final-restoration/result.json`)确认
 实验前 baseline-v4 OFF APK `c76f5c25…ab289`、source `c222ac36…77e1f117`，UID12632
 和 Root grant 保留。原空配置经普通 API 恢复为 saved=active950、rules0、retained1889，
 未二进制回退原940；rules SHA
 `6ea96048d984be959297204d711370f56444290def00a66f0ac5a4296048d98c`。
 generation1969 Stopped/mayBeActive=false，native debt、hooks、queues 与 VPP process
 全清。自建 peer PID2523238 经 executable/argv/hash 身份核查后通过原 PTY SIGINT
-停止；[独立清理证明](../../build-output/root-verdict-slot-fix-20261012/peer-cleanup.json)通过。
-[最终闭合核验](../../build-output/root-verdict-slot-fix-20261012/final-proof.json)核对 source、
+停止；独立清理证明 (`build-output/root-verdict-slot-fix-20261012/peer-cleanup.json`)通过。
+最终闭合核验 (`build-output/root-verdict-slot-fix-20261012/final-proof.json`)核对 source、
 三份构建/symbol、冻结协议、九个 raw/CPU-only flamegraphs/分段/off-CPU、恢复与文档。
 证据闭合与当时预注册护栏结果分别保留，用户确认后的产品判断见上节。后续若需要
 区分出站产品延迟与网络，可设计带 packet-ID 关联的有界测量及客户端调度隔离；这一
@@ -904,8 +904,8 @@ generation1969 Stopped/mayBeActive=false，native debt、hooks、queues 与 VPP 
 
 用户要求先看大头，也把稳定占用 CPU 的单函数列为候选。本次仅对已有九份 record
 继续下钻，使用明确 on-cpu mode 和实际 client 区间；没有修改 Product、重新采样或
-调整设备配置。[可复现脚本及 caller 数据](../../build-output/root-packed-flame-followup-20261013/drilldown.json)，
-[热点及原火焰图入口](../../build-output/root-packed-flame-followup-20261013/index.html)。
+调整设备配置。可复现脚本及 caller 数据 (`build-output/root-packed-flame-followup-20261013/drilldown.json`)，
+热点及原火焰图入口 (`build-output/root-packed-flame-followup-20261013/index.html`)。
 
 ### 大头的真实位置
 
@@ -955,7 +955,7 @@ guard、证据关联或CLI语义。现有association fixture覆盖同probe、同
 unrelated NoMatch等行为，可作为后续回归入口。共享atomic写的cache-line争用目前
 只是源码风险，火焰图没有给出硬件事件证据；40个leaf样本也不足以承诺具体收益。
 匹配APK payload的unstripped ELF也已下钻：
-[实际生成指令](../../build-output/root-packed-flame-followup-20261013/record-match-disassembly.txt)
+实际生成指令 (`build-output/root-packed-flame-followup-20261013/record-match-disassembly.txt`)
 在record函数内保留三次evidence-key调用，include-port参数依次1/1/0，同一probe key的
 重复计算没有被编译器消去。这将候选从源代码形状落实到了当前实际二进制。
 
@@ -1005,8 +1005,8 @@ fault、transient errno和loan守恒。socket seam验证capping、非法输入�
 保留压缩日志，只终止核对exe的自有fixture；关闭递归SIGSEGV处理并加15 s界限后
 同一实际函数检查通过。此运行器问题不是Product故障证据。
 [Host检查](../../tests/host/product_root_io_test.py)，
-[通过记录](../../build-output/root-portable-io-20261013/io-test.log)，
-[保留的运行器失败](../../build-output/root-portable-io-20261013/io-test-runner-failed.log.gz)。
+通过记录 (`build-output/root-portable-io-20261013/io-test.log`)，
+保留的运行器失败 (`build-output/root-portable-io-20261013/io-test-runner-failed.log.gz`)。
 
 多队列使用仅覆盖测试连接、INPUT/OUTPUT对称的固定端口分类，插入本代Product
 自有chain，不触及其他chain、skb mark或CPU fanout。它是Initial Execution
@@ -1021,12 +1021,12 @@ Pixel当前allowed0..7、worker1/2，实验将比较原mask与0/3（mask9）；�
 context字段的存在性未被helper证明，原始全零值不作为零切换证据。Host
 loopback验证精确512包/4 tuple、6000密集payload、时间分解守恒，并用倒序
 包确认乱序检测会失败。
-[Helper证明](../../build-output/root-portable-io-20261013/helper-loopback/result.json)。
+Helper证明 (`build-output/root-portable-io-20261013/helper-loopback/result.json`)。
 
 新artifact source闭合`45d791d699c11333b32088ee99429185b9062112298abeb8fc16899f9e1b9ae6`，
 APK`e7dff33385540b70d711ac0a270872f17b7d6c092cfef69a48558a5c83dd9efb`；
 保存exact unstripped companion，并重新strip比对APK内payload。
-[构建身份](../../build-output/root-portable-io-20261013/android-portable/build.json)。
+构建身份 (`build-output/root-portable-io-20261013/android-portable/build.json`)。
 
 准备后执行了预注册真机对照，以下保留全部结果与中止限制。>=100/200 ms只是
 成功记录的观察计数，不是SLA或新的相对比例否决。
@@ -1034,7 +1034,7 @@ APK`e7dff33385540b70d711ac0a270872f17b7d6c092cfef69a48558a5c83dd9efb`；
 
 ### 固定协议、真机语义与中止
 
-[协议](../../build-output/root-portable-io-20261013/protocol.json) SHA
+协议 (`build-output/root-portable-io-20261013/protocol.json`) SHA
 `6342292fc42cdb4b5160b3fb339b8ae7fce9c780fe49fd9e0fa04dec2fe872a2`
 在任何正式数据前冻结：15个密集窗（3轮各A/P/M/R/K，顺序APMRK、KRMPA、MAKPR）、
 2个轻载窗、2个20 s idle窗和2个有界暂停消费压力探针，max_retries=0。
@@ -1053,23 +1053,23 @@ FF为本设备allowed0..7，9为CPU0/3，仅绑生成器，VPP workers仍CPU1/2�
 不是其他设备的推荐。SO_RCVBUF增加的是允许的socket记账容量，不意味着预先分配
 同等RSS。没有写系统rmem、driver、GSO、skb mark或扩大maxlen。
 
-[交错四tuple语义](../../build-output/root-portable-io-20261013/semantic-android-portable-interleaved/result.json)
+交错四tuple语义 (`build-output/root-portable-io-20261013/semantic-android-portable-interleaved/result.json`)
 在budget32/effective655360的双lane上通过：512 payload、ALLOW256/DROP256、peer256、
 两lane各256，实际64个mixed packed calls；真实MSG_OOB发送失败1次，错误中间ID
 实际少1次kernel callback，护栏检测到缺口，正常停止清理通过。先前手机处于另一
 LAN及同质socket组无法产生mixed-call的失败fixture保留，没有加入性能样本。
-[准备K窗口](../../build-output/root-portable-io-20261013/preflight-running/result.json)确认实际
+准备K窗口 (`build-output/root-portable-io-20261013/preflight-running/result.json`)确认实际
 绑核、两个活动lane、预算32、真实socket容量和计时记录。结构增量经实际声明编译
-核实为每lane88 B、四lane352 B；[布局证明](../../build-output/root-portable-io-20261013/memory-delta.json)，
+核实为每lane88 B、四lane352 B；布局证明 (`build-output/root-portable-io-20261013/memory-delta.json`)，
 包池/credits不增。Host callback、completion pending和verdict检查均通过。
 
-[执行结果](../../build-output/root-portable-io-20261013/campaign-result.json)保留7个实测窗口，
+执行结果 (`build-output/root-portable-io-20261013/campaign-result.json`)保留7个实测窗口，
 在第二轮M启动generation1984时报告`product_core_owner_live`。这个错误来自
 [全局 owner guard](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductCoreOwner.java#L471)，
 表示至少一个handle/global process/profile事实判为live；现有证据不能指出是哪一个，
 也不能认定新的I/O参数造成它。失败cell未开始流量且无native CLI/owned perf record，
 因此缺少脚本所要求的完整stop audit；协议立即中止，没有重启补样、跳过或改采后续窗。
-随后的[独立核查](../../build-output/root-portable-io-20261013/abort-cleanup/result.json)
+随后的独立核查 (`build-output/root-portable-io-20261013/abort-cleanup/result.json`)
 确认Stopped、无VPP process、无Product hooks/queues，不回填为该失败cell的原native证明。
 余下9个流量窗、2个idle和2个pressure均未执行。
 
@@ -1098,7 +1098,7 @@ UDP tuple乱序或计时错误。M/R/K实际lane0/1 capture各50%；origin-lane-
 不能把其raw queue/user-drop0改述为已经通过零缺口证明；A0/P0/M0/R1最终绝对代
 核算已评估且无缺口，仍因交付失败不合格。单次before快照竞态保留作诊断。
 
-[全部17个预定位置的离线结果](../../build-output/root-portable-io-20261013/summary.json)
+全部17个预定位置的离线结果 (`build-output/root-portable-io-20261013/summary.json`)
 保留失败启动和未执行项。首轮描述性CPU比P/A1.035、M/P1.242、R/M1.188、K/R1.109、
 K/A1.695；第二轮K/R1.035。缺少完整3轮，GM/95% CI留空，不用单窗或仅可用子集
 补出“三轮收益”。时间趋势、背景活动和交付异常未被隔离，不能把这些CPU增加
@@ -1112,7 +1112,7 @@ K/A1.695；第二轮K/R1.035。缺少完整3轮，GM/95% CI留空，不用单窗
 recv_eagain=callbacks-budget_exits，EINTR/ENOBUFS为0。此次记录没有证明接收socket
 压力；暂停消费pressure未执行，增大SO_RCVBUF/maxlen的效果仍未验证。
 
-[系统观测](../../build-output/root-portable-io-20261013/summary.json)在client内侧monitor样本
+系统观测 (`build-output/root-portable-io-20261013/summary.json`)在client内侧monitor样本
 覆盖约97%的时间，整个设备active CPU约1.74–2.24个核、系统context switches约
 10.5k–11.5k/s，含其他应用、生成器、VPP、monitor和profiler，排除idle+iowait。
 生成器CPU首轮A/P/M/R/K0.693/1.048/1.266/1.480/1.580 s；切换约3210–3274次。
@@ -1120,37 +1120,37 @@ VPP线程context字段全部为0但没有field-presence证明，标为未评估�
 未执行idle对照，无法声称降低空闲CPU或功耗。
 
 七份record的exact payload symbol/Build ID、明确on-cpu mode、实际client窗口全部
-核查；[窗口权重与Q归一化](../../build-output/root-portable-io-20261013/profile-weighted.json)
+核查；窗口权重与Q归一化 (`build-output/root-portable-io-20261013/profile-weighted.json`)
 给出kernel67.92%–73.61%，receive callback10.82%–14.65%，origin inclusive45.15%–55.77%。
 inclusive父子重叠，不能相加。`queue_work_on`与`finish_task_switch`仍是稳定leaf，
 首轮A/P/M/R/K的前者归因代理10.42/13.36/16.07/19.82/20.88 µs/Q，后者
 7.08/10.44/13.15/14.19/16.08 µs/Q；这是采样period/Q，不是函数计时或配置因果。
-[交互窗口入口与全部火焰图](../../build-output/root-portable-io-20261013/index.html)，
-[A火焰图](../../build-output/root-portable-io-20261013/runs/dense0-A/graphs/root-udp-fixed-flamegraph.html)，
-[M火焰图](../../build-output/root-portable-io-20261013/runs/dense0-M/graphs/root-udp-fixed-flamegraph.html)，
-[K火焰图](../../build-output/root-portable-io-20261013/runs/dense0-K/graphs/root-udp-fixed-flamegraph.html)。
+交互窗口入口与全部火焰图 (`build-output/root-portable-io-20261013/index.html`)，
+A火焰图 (`build-output/root-portable-io-20261013/runs/dense0-A/graphs/root-udp-fixed-flamegraph.html`)，
+M火焰图 (`build-output/root-portable-io-20261013/runs/dense0-M/graphs/root-udp-fixed-flamegraph.html`)，
+K火焰图 (`build-output/root-portable-io-20261013/runs/dense0-K/graphs/root-udp-fixed-flamegraph.html`)。
 首次手动A渲染成功；批量renderer再次指向同目录被exist_ok=False拒绝，原成功图及身份
 仍保留，该离线重复渲染错误不改动任何采样数据。
 
-[逐probe分段和独立off-CPU](../../build-output/root-portable-io-20261013/diagnostic-summary.json)
+逐probe分段和独立off-CPU (`build-output/root-portable-io-20261013/diagnostic-summary.json`)
 保留七窗；各arm最慢1% probe中residual占99.67%–99.80%，含出站产品/kernel/TX/网络，
 不等同Wi-Fi。verdict可见off-CPU interval的单段最大3.40–8.13 ms，状态均为runnable
 0或preemption256；绑核后immediate successor为生成器的比例从A25.19%降到P0、
 M0.98%、R/K0，但这不是整段schedule、锁等待证据或长尾因果。应用背景和其他调度
 仍在；不把1000 ms RTT归因于某个单独wait，也不据此做driver专用优化。
-[状态来源与逐arm分组](../../build-output/root-portable-io-20261013/diagnostic-groups.json)。
+状态来源与逐arm分组 (`build-output/root-portable-io-20261013/diagnostic-groups.json`)。
 
 ### 本轮恢复与判断
 
-[普通API恢复](../../build-output/root-portable-io-20261013/final-restoration/result.json)确认原
+普通API恢复 (`build-output/root-portable-io-20261013/final-restoration/result.json`)确认原
 baseline-v4 APK `c76f5c25…ab289`、source `c222ac36…77e1f117`、UID12632和Root grant，
 完整原空配置saved=active958、rules0、retained1894；原备份revision950仍保留，未
 二进制回退版本。generation1985 Stopped/mayBeActive=false、native债务0、VPP process/
 Product hooks/queues全清。自建peer2646758核对exe/argv/SHA后经原PTY SIGINT退出，
-[清理证明](../../build-output/root-portable-io-20261013/peer-cleanup.json)。按用户最新选择保留
-Openwrt_5G/192.168.4.151；[最终只读核验](../../build-output/root-portable-io-20261013/final-device-readonly/result.json)
+清理证明 (`build-output/root-portable-io-20261013/peer-cleanup.json`)。按用户最新选择保留
+Openwrt_5G/192.168.4.151；最终只读核验 (`build-output/root-portable-io-20261013/final-device-readonly/result.json`)
 确认无生成器/monitor/owned profiler残留。
-[闭合核验](../../build-output/root-portable-io-20261013/final-proof.json)分别记录证据完整性和
+闭合核验 (`build-output/root-portable-io-20261013/final-proof.json`)分别记录证据完整性和
 失败资格，不把中止的协议标成完整执行。
 
 本轮落实了实际双lane、可控接收预算、普通socket容量及诊断计数，语义/资源Host与
@@ -1179,7 +1179,7 @@ hash前缀一次，然后分别处理带destination port的probe和不带port的
 最终key继续把0映射到1。没有跨packet缓存或新共享可变状态。
 
 所有记录字段、计数与release发布顺序相同，typed probe/subject先写、policy key
-最后发布；[顺序核查](../../build-output/root-match-evidence-20261013/publication-sequence.json)。
+最后发布；顺序核查 (`build-output/root-match-evidence-20261013/publication-sequence.json`)。
 NoMatch仍按现有single-key helper计算，同probe保持旧匹配、同subject改port公开
 NoMatch、unrelated/unknown subject保留旧证据。共享C/VPP路径同时覆盖Root/VPN；
 没有新ABI、packet metadata字段、Flow/queue/credits调整或后台等待。
@@ -1187,7 +1187,7 @@ NoMatch、unrelated/unknown subject保留旧证据。共享C/VPP路径同时覆�
 Product closure `358c1d477673b54baf732b7385546524fc2429662afdb3293cdf9cc5e425ed1e`，
 graph SHA `38100a05b869ab09422d3f65c03c3240e9e8959ac0c67cc88347a221048ffc66`。
 相对上一轮closure45d791…只改变`src/product/vpp/product_packet_graph.c`；完整旧
-snapshot加[单文件overlay](../../build-output/root-match-evidence-20261013/source-overlay/src/product/vpp/product_packet_graph.c)
+snapshot加单文件overlay (`build-output/root-match-evidence-20261013/source-overlay/src/product/vpp/product_packet_graph.c`)
 可复原该closure。新增Host fixture及旧policy-batch extractor依赖修复另行记录。
 
 ### 原始失败、等价验证和实际编译
@@ -1201,10 +1201,10 @@ policy epoch变化、NoMatch粘性、null no-op和最后三次typed publication�
 额外验证全零suffix产生0时的1 commit-marker。
 
 优化前所有semantic检查通过，但实际call-site工作量为projection3、policy4、
-hash_bytes277，违反复用要求而失败；[RED日志](../../build-output/root-match-evidence-20261013/red.log)。
+hash_bytes277，违反复用要求而失败；RED日志 (`build-output/root-match-evidence-20261013/red.log`)。
 优化后projection1、policy1、hash_bytes102，hash字节量减少63.18%；
-[最终ASan/UBSan通过](../../build-output/root-match-evidence-20261013/green-inline-all.log)，
-[CTest注册通过](../../build-output/root-match-evidence-20261013/ctest-current.log)。该路径只使用
+最终ASan/UBSan通过 (`build-output/root-match-evidence-20261013/green-inline-all.log`)，
+CTest注册通过 (`build-output/root-match-evidence-20261013/ctest-current.log`)。该路径只使用
 调用者标量/栈存储，默认fixture禁用LSan进程追踪以适配sandbox；额外在普通进程
 环境的ASan/UBSan/LSan也通过。保留第一次未定义NoMatch常量的harness编译失败、
 sandbox LSan/ptrace退出失败，二者均未被当成Product故障或优化前RED。
@@ -1212,21 +1212,21 @@ sandbox LSan/ptrace退出失败，二者均未被当成Product故障或优化前
 执行较广的policy-batch检查时，发现旧extractor尚未随先前NFQ prepare/finish拆分
 更新，缺失`product_root_verdict_work_t`、verdict outcome和四个真实依赖函数。
 本次补齐实际Product声明/函数提取，不提供模拟旧实现；
-[当前baseline与batch ON策略/ALLOW/DROP/replay/failed-send回归通过](../../build-output/root-match-evidence-20261013/policy-batch-final.log)。
-[Primary/completion/origin与scalar/sendmmsg/packed模式回归通过](../../build-output/root-match-evidence-20261013/packet-batch.log)。
+当前baseline与batch ON策略/ALLOW/DROP/replay/failed-send回归通过 (`build-output/root-match-evidence-20261013/policy-batch-final.log`)。
+Primary/completion/origin与scalar/sendmmsg/packed模式回归通过 (`build-output/root-match-evidence-20261013/packet-batch.log`)。
 
 两份新Android arm64 API31 Release目标使用正式VPP generators和当前pin：
 默认OFF及whole-path+packed ON均通过，
-[构建身份](../../build-output/root-match-evidence-20261013/android-native-builds.json)。
+构建身份 (`build-output/root-match-evidence-20261013/android-native-builds.json`)。
 直接对比旧exact-APK ELF与新Android目标的record函数：旧代码调用evidence-key3次；
 新OFF/ON均不再调用single-key函数，policy-key只调用1次；projection、共同prefix及
 probe/subject suffix直接展开在record内，只计算各自所需内容。这证明复用没有被编译器还原成三次旧计算。
-[ARM64指令证明](../../build-output/root-match-evidence-20261013/assembly-proof.json)，
-[新ON记录函数](../../build-output/root-match-evidence-20261013/on-record-arm64.txt)。
+ARM64指令证明 (`build-output/root-match-evidence-20261013/assembly-proof.json`)，
+新ON记录函数 (`build-output/root-match-evidence-20261013/on-record-arm64.txt`)。
 
 ### 有界Host计时与限制
 
-[计时协议](../../build-output/root-match-evidence-20261013/inline-all-timing-protocol.json)在数据前
+计时协议 (`build-output/root-match-evidence-20261013/inline-all-timing-protocol.json`)在数据前
 冻结AB/BA/AB三对，固定一颗allowed Host CPU，每次10万warmup+200万record调用，
 同256组packet/identity，O3、真实release原语，移除测试计数/写入追踪。
 没有试验后重采；最初将test main重命名后缺少return的harness编译失败发生在协议
@@ -1238,15 +1238,15 @@ probe/subject suffix直接展开在record内，只计算各自所需内容。这
 | 1 BA | 217.921 | 82.216 | 0.37727 |
 | 2 AB | 216.327 | 79.343 | 0.36677 |
 
-[全部原始数据](../../build-output/root-match-evidence-20261013/inline-all-timing-summary.json)的描述性
+全部原始数据 (`build-output/root-match-evidence-20261013/inline-all-timing-summary.json`)的描述性
 几何平均比为0.37010，记录逻辑的隔离Host process CPU耗时约减少62.99%。这个比例
 排除实际规则查询、packet I/O、多个worker写同一graph字段的争用、设备调度与网络，
 不是整机CPU减少63%，也不能直接乘旧2.10%推出精确设备收益；未建立新的设备CI。
 后续验证发现初版分离辅助函数使empty-view NoMatch的Host计时增加9.37%；
-[初版数据](../../build-output/root-match-evidence-20261013/no-match-timing-summary.json)及
-[初版源码/目标](../../build-output/root-match-evidence-20261013/intermediate/product_packet_graph.c)
+初版数据 (`build-output/root-match-evidence-20261013/no-match-timing-summary.json`)及
+初版源码/目标 (`build-output/root-match-evidence-20261013/intermediate/product_packet_graph.c`)
 保留。逐项内联prefix、suffix和projection消掉额外函数调用及临时对象的冗余初始化，
-[最终NoMatch三对](../../build-output/root-match-evidence-20261013/no-match-inline-all-timing-summary.json)
+最终NoMatch三对 (`build-output/root-match-evidence-20261013/no-match-inline-all-timing-summary.json`)
 为修改前84.661/86.556/85.529 ns、修改后86.429/86.614/86.888 ns。最终描述性比
 1.01244（+1.24%，约0.06–1.77 ns），t(2)区间[0.98658,1.03898]跨1；不宣称严格
 无回归。prefix-only、prefix+suffix的中间计时也保留，没有筛掉原来变慢的数据。
@@ -1259,7 +1259,7 @@ probe/subject suffix直接展开在record内，只计算各自所需内容。这
 本轮只构建Android native目标，没有安装APK或操作设备，原先恢复的设备没有因
 此项验证而重新启动。共享atomic记录争用仍没有单独测量，本次不改变其语义。
 
-[闭合核验](../../build-output/root-match-evidence-20261013/final-proof.json)记录单文件Product
+闭合核验 (`build-output/root-match-evidence-20261013/final-proof.json`)记录单文件Product
 差异、Host测试、两native目标、真实ARM64指令、全部有界计时和文档；旧九窗及
 中止I/O对照继续保留各自source身份与失败资格，不对旧freeze verifier回填新源码。
 
@@ -1282,11 +1282,11 @@ B由当前1338项Product源码闭包完整构建，闭包SHA为
 每次安装都核对APK、全部原生库、UID12632、KernelSU root授权和规则文件；保持同一UID，不卸载应用。
 逐窗profile使用与安装载荷精确对应的unstripped插件，并核对record Build ID及perf原始文件SHA。
 
-[源码与APK比较](../../build-output/root-match-device-20261013/binary-comparison.json) · [新版完整构建](../../build-output/root-match-device-20261013/android-after/build.json) · [A真机ALLOW/DROP](../../build-output/root-match-device-20261013/semantic-android-before/result.json) · [B真机ALLOW/DROP](../../build-output/root-match-device-20261013/semantic-android-after/result.json)
+源码与APK比较 (`build-output/root-match-device-20261013/binary-comparison.json`) · 新版完整构建 (`build-output/root-match-device-20261013/android-after/build.json`) · A真机ALLOW/DROP (`build-output/root-match-device-20261013/semantic-android-before/result.json`) · B真机ALLOW/DROP (`build-output/root-match-device-20261013/semantic-android-after/result.json`)
 
 ### 有限对照及实际结果
 
-采用[采样前冻结协议](../../build-output/root-match-device-20261013/protocol.json)：AB/BA/AB三组、六个10秒窗口，预热1秒；
+采用采样前冻结协议 (`build-output/root-match-device-20261013/protocol.json`)：AB/BA/AB三组、六个10秒窗口，预热1秒；
 1000 payload pps、每burst16包、1200B、四个generator线程及64个连接，generator CPU mask9。
 两版均为batch+packed ON、W2、原队列布局、read budget64及默认effective socket327680B，packet trace为0。
 这次没有比较多队列、socket扩容、读取预算或GSO。两条有效ALLOW规则、版本963及实际规则ID在六窗中完全相同。
@@ -1322,7 +1322,7 @@ B由当前1338项Product源码闭包完整构建，闭包SHA为
 正式六窗有3/1/2/0/0/0条可选无效分段行；没有补造这些行或从RTT直方图中删除相应样本。
 本次没有据缺失分段做内核/对端残差的采用结论。
 
-[全部窗口与资格/CPU统计](../../build-output/root-match-device-20261013/summary.json) · [最后一窗快照竞态](../../build-output/root-match-device-20261013/runs/pair2-B/after-kernel-identity.json) · [保留的准备检查失败](../../build-output/root-match-device-20261013/setup-runs/setup-A/result.json) · [正式采样前的延迟范围声明](../../build-output/root-match-device-20261013/timing-diagnostic-decision.json)
+全部窗口与资格/CPU统计 (`build-output/root-match-device-20261013/summary.json`) · 最后一窗快照竞态 (`build-output/root-match-device-20261013/runs/pair2-B/after-kernel-identity.json`) · 保留的准备检查失败 (`build-output/root-match-device-20261013/setup-runs/setup-A/result.json`) · 正式采样前的延迟范围声明 (`build-output/root-match-device-20261013/timing-diagnostic-decision.json`)
 
 ### CPU采样所支持的局部变化
 
@@ -1338,7 +1338,7 @@ A合计2237个样本，B合计2373个样本；按sample period加权，匹配记
 同窗全系统busy为约1.17–1.44个核，包含其他进程与采样开销；battery温度32.3–32.7°C。
 未建立热稳态、功耗或跨设备结论，也没有把全系统背景成本归到某一个Product包。
 
-[全部六窗加权profile](../../build-output/root-match-device-20261013/profile-weighted.json) · [逐窗profile](../../build-output/root-match-device-20261013/profile-summary.json) · [交互表格及六张CPU-only火焰图](../../build-output/root-match-device-20261013/index.html)
+全部六窗加权profile (`build-output/root-match-device-20261013/profile-weighted.json`) · 逐窗profile (`build-output/root-match-device-20261013/profile-summary.json`) · 交互表格及六张CPU-only火焰图 (`build-output/root-match-device-20261013/index.html`)
 
 ### 恢复与结论
 
@@ -1353,7 +1353,7 @@ Openwrt_5G及192.168.4.151保持原样。
 但没有证明整链CPU下降；整组性能采用资格未通过。** 保留实现与所有原始观测，未按结果重试或调整门槛。
 未新增NoMatch真机性能对照；它仍只有前节Host等价与小幅耗时差异证据。
 
-[原APK与配置恢复](../../build-output/root-match-device-20261013/final-restoration/result.json) · [最终设备只读检查](../../build-output/root-match-device-20261013/final-device-readonly/result.json) · [独占peer退出](../../build-output/root-match-device-20261013/peer-cleanup.json) · [证据闭包检查（不是性能PASS）](../../build-output/root-match-device-20261013/final-proof.json)
+原APK与配置恢复 (`build-output/root-match-device-20261013/final-restoration/result.json`) · 最终设备只读检查 (`build-output/root-match-device-20261013/final-device-readonly/result.json`) · 独占peer退出 (`build-output/root-match-device-20261013/peer-cleanup.json`) · 证据闭包检查（不是性能PASS） (`build-output/root-match-device-20261013/final-proof.json`)
 
 
 ## 当前TCP与UDP吞吐基线 — 2026-10-13
@@ -1375,16 +1375,16 @@ TCP使用四线程、每线程16个固定长连接从peer下载；UDP使用64个
 TCP1/TCP4连接点是补充并发诊断。每窗10秒，预热1秒后固定等待1秒排空；UDP限速点burst16。
 协议方向不同，不能据这些数值直接排名TCP与UDP处理效率。
 
-[原始冻结12位置协议](../../build-output/root-throughput-baseline-20261013/protocol.json)在采样前声明TCP/UDP无节流重复点和1/2/4/8kpps点。
+原始冻结12位置协议 (`build-output/root-throughput-baseline-20261013/protocol.json`)在采样前声明TCP/UDP无节流重复点和1/2/4/8kpps点。
 前8个流量窗口完成后，`udp1`的generation2008启动失败，错误为`product_core_owner_live`；没有该位置的实际流量或perf。
 当时正常stop后还缺少仓库benchmark文档要求的应用force-stop生命周期隔离步骤。
 失败后的独立只读检查证明Stopped/mayBeActive=false、无VPP（含ps检查）、无产品钩子/队列，
 该证据没有被伪装成未启动generation的native-zero审计。
-之后[采样前冻结的剩余3位置协议](../../build-output/root-throughput-baseline-20261013/resumed-protocol.json)加入“证明原生退出后force-stop测试应用”，
+之后采样前冻结的剩余3位置协议 (`build-output/root-throughput-baseline-20261013/resumed-protocol.json`)加入“证明原生退出后force-stop测试应用”，
 仅完成此前未执行的tcp1/tcp2/udp2，未重跑或替换udp1。隔离后这3个启动均成功；这是支持该测试生命周期操作的证据，
 没有修复Product代码，也没有把误报guard的内部根因写成已证明。
 
-由于8kpps全部通过，随后[另行冻结16/32/64kpps三个容量点](../../build-output/root-throughput-baseline-20261013/capacity-protocol.json)，
+由于8kpps全部通过，随后另行冻结16/32/64kpps三个容量点 (`build-output/root-throughput-baseline-20261013/capacity-protocol.json`)，
 所有速率在新阶段首次采样前固定，之前过载、失败和低速数据全部保留。最终15个位置中有14个实际流量窗口和1个启动失败。
 未对原位置补跑、筛选或更新原始协议。源码、APK、规则、helper和CPU采样参数保持一致；生命周期隔离阶段明确单列。
 
@@ -1428,7 +1428,7 @@ Q约8309/s（含探针），没有Flow容量miss。16kpps虽端点仍接近153Mb
 即使kernel queue/user-drop字段读数为0，也不把ID缺口写成0。
 本轮没有更改socket容量、read budget、queue maxlen、buffer/credit容量或GSO。
 
-[全部原始计数及严格覆盖检查](../../build-output/root-throughput-baseline-20261013/summary.json) · [交互数据、单函数表与14张火焰图](../../build-output/root-throughput-baseline-20261013/index.html)
+全部原始计数及严格覆盖检查 (`build-output/root-throughput-baseline-20261013/summary.json`) · 交互数据、单函数表与14张火焰图 (`build-output/root-throughput-baseline-20261013/index.html`)
 
 ### 单函数与内核CPU
 
@@ -1465,7 +1465,7 @@ Root receive callback34.01%/36.09%，共享policy node8.15%/9.72%。
 内核tick占72.21%。该点`queue_work_on` self13.13%、`ipt_do_table`4.99%、`finish_task_switch`3.09%，
 cached matcher1.01%、匹配记录1.07%。高压无节流的CPU分布与这个已通过点分开保存。
 
-[协议与容量分组的函数self/inclusive/采样CPU时间](../../build-output/root-throughput-baseline-20261013/profile-weighted.json) · [逐窗CPU分布与源码符号](../../build-output/root-throughput-baseline-20261013/profile-summary.json)
+协议与容量分组的函数self/inclusive/采样CPU时间 (`build-output/root-throughput-baseline-20261013/profile-weighted.json`) · 逐窗CPU分布与源码符号 (`build-output/root-throughput-baseline-20261013/profile-summary.json`)
 
 ### 恢复与可用结论
 
@@ -1479,7 +1479,7 @@ retained历史1900未直接回滚旧文件；generation2015正常Stopped、nativ
 启动失败与单连接采集器失败均保留，单连接的原始CPU/端点数仅为诊断恢复数据。
 本轮不构成新版比旧版更快的对照结论；前节+4.82%的描述性观测与失败资格保持原样。
 
-[原APK/配置恢复](../../build-output/root-throughput-baseline-20261013/final-restoration/result.json) · [最终设备检查](../../build-output/root-throughput-baseline-20261013/final-device-readonly/result.json) · [证据闭包检查（非过载性能PASS）](../../build-output/root-throughput-baseline-20261013/final-proof.json)
+原APK/配置恢复 (`build-output/root-throughput-baseline-20261013/final-restoration/result.json`) · 最终设备检查 (`build-output/root-throughput-baseline-20261013/final-device-readonly/result.json`) · 证据闭包检查（非过载性能PASS） (`build-output/root-throughput-baseline-20261013/final-proof.json`)
 
 ## 通用 NFQUEUE 容量与分流诊断 — 2026-10-13
 
@@ -1493,4 +1493,4 @@ socket effective320KiB/640KiB/2MiB、maxlen1024→4096以及固定UDP tuple的�
 TCP名义双lane窗实际仅一条lane进展，明确保留为未执行双lane的限制。
 该诊断扩大资源，不改变前述固定预算batch实验的原资格或产品默认配置。
 原APK、完整配置及Stopped已恢复；全部37张CPU-only火焰图与精确符号核验见
-[交互证据页](../../build-output/root-capacity-tuning-20261013/index.html)。
+交互证据页 (`build-output/root-capacity-tuning-20261013/index.html`)。

@@ -28,10 +28,10 @@ IRQ/softirq CPU 时间。因此不能说“整部手机全靠四个小核做完�
 
 ## 1. 最接近用户所问的普通单流约 500：b92e 默认构建
 
-[冻结协议](../../build-output/vpn-client-placement-default-20261021/protocol.json)
-· [四窗 campaign](../../build-output/vpn-client-placement-default-20261021/campaign-result.json)
-· [B1 原始结果](../../build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/result.json)
-· [B2 原始结果](../../build-output/vpn-client-placement-default-20261021/run-B2-client-cpu3/result.json)。
+冻结协议 (`build-output/vpn-client-placement-default-20261021/protocol.json`)
+· 四窗 campaign (`build-output/vpn-client-placement-default-20261021/campaign-result.json`)
+· B1 原始结果 (`build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/result.json`)
+· B2 原始结果 (`build-output/vpn-client-placement-default-20261021/run-B2-client-cpu3/result.json`)。
 
 | 窗口 / generation | helper 允许 CPU | bulk 源端口 / probe 源端口 | bulk 实际 owner | 20 秒下载 Mbit/s | 小核簇驻留均频 GHz |
 | --- | --- | --- | --- | ---: | ---: |
@@ -77,9 +77,9 @@ ZIP 成员与冻结 build.json 的12个 SHA 全部对上。实际源文件从该
 参考被移除的 C++ 或 POC。特别避免把 `PRODUCT_COMPLETION_BATCH_SIZE=64` 误当
 旧版正常 flush64：旧 append 的阈值仍为 `PRODUCT_PACKET_BATCH_SIZE=16`。
 
-[构建身份](../../build-output/vpn-client-placement-default-20261021/default/build.json)
-· [B1 启动配置](../../build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/startup.conf)
-· [B1 实际 CLI](../../build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/after-cli.txt)
+构建身份 (`build-output/vpn-client-placement-default-20261021/default/build.json`)
+· B1 启动配置 (`build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/startup.conf`)
+· B1 实际 CLI (`build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/after-cli.txt`)
 · 新 `selected-conditions.json` 的 `artifacts` / `sourceproof` 保留完整 native、符号、
 源 SHA 与历史源快照。
 
@@ -107,10 +107,10 @@ ZIP 成员与冻结 build.json 的12个 SHA 全部对上。实际源文件从该
 - VPP worker 的实际 lcore 和 `worker-0/1-affinity.txt` 对上 CPU1/2；main-core0 也在
   startup/show-threads 与系统快照中。未证明其他 App/control/observer 用户线程全小核。
 
-[冻结 collector](../../build-output/vpn-client-placement-default-20261021/collector.py)
-· [helper 构建与源码 SHA](../../build-output/vpn-path-scheduler-20261021/helper-build.json)
-· [B1 warmup](../../build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/warm.json)
-· [B1 client-affinity](../../build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/client-affinity.txt)。
+冻结 collector (`build-output/vpn-client-placement-default-20261021/collector.py`)
+· helper 构建与源码 SHA (`build-output/vpn-path-scheduler-20261021/helper-build.json`)
+· B1 warmup (`build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/warm.json`)
+· B1 client-affinity (`build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/client-affinity.txt`)。
 新目录中的 `socket_load-99bd217bef61.c` 按上述 SHA 从历史 Git blob 恢复，只读分析。
 
 ### CPU、拒绝和结束状态
@@ -130,14 +130,14 @@ TUN errors/rejections/write failures 均0，native stop 的 pending/buffers/fram
 obligations 全0；client errors/timeouts 均0。**不等于 TCP 重传或物理网络丢包0**：
 helper 未采 TCP_INFO/重传。lifetime health 中仍有 warm/background CONNECT_REFUSED，
 不能把整个 generation 所有健康事件一概称为无错；上述目标流正常且相关 timed-bracket
-Product drop/reject 为0。[B1 stop](../../build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/native-stop.txt)
-· [B2 stop](../../build-output/vpn-client-placement-default-20261021/run-B2-client-cpu3/vpn-tcp-fixed/native-stop.txt)。
+Product drop/reject 为0。B1 stop (`build-output/vpn-client-placement-default-20261021/run-B1-client-cpu3/vpn-tcp-fixed/native-stop.txt`)
+· B2 stop (`build-output/vpn-client-placement-default-20261021/run-B2-client-cpu3/vpn-tcp-fixed/native-stop.txt`)。
 
 ## 2. 503.10 /504.62：诊断探针构建，不能与普通默认混为同一 APK
 
-[协议](../../build-output/vpn-path-client-placement-20261021/protocol.json)
-· [campaign](../../build-output/vpn-path-client-placement-20261021/campaign-result.json)
-· [逐包汇总](../../build-output/vpn-path-client-placement-20261021/path-summary.json)。
+协议 (`build-output/vpn-path-client-placement-20261021/protocol.json`)
+· campaign (`build-output/vpn-path-client-placement-20261021/campaign-result.json`)
+· 逐包汇总 (`build-output/vpn-path-client-placement-20261021/path-summary.json`)。
 
 | 窗口 /generation | helper | 20s Mbit/s | 独立1s trace Mbit/s | TUN write wall /非线程时间 µs | 回程至 ACK 完成 µs |
 | --- | --- | ---: | ---: | --- | ---: |
@@ -167,13 +167,13 @@ plugin SHA `f97db6eb56c821b4e3d636b6dd02054a1713ff92ccaaf1c68df4fc7bf9d1e61e`；
 下一线程为 receiver 的0次。两个 profile lost0、匹配 ELF；它们证明旧慢场景中的
 调度耦合，而不能把138/388代入无 profiling 的154/503/505。
 
-[实际 TID/切换原始分析](../../build-output/vpn-path-scheduler-20261021/scheduler.json)
-· [机制协议](../../build-output/vpn-path-scheduler-20261021/protocol.json)。off-CPU区间还可能
+实际 TID/切换原始分析 (`build-output/vpn-path-scheduler-20261021/scheduler.json`)
+· 机制协议 (`build-output/vpn-path-scheduler-20261021/protocol.json`)。off-CPU区间还可能
 含其他任务，不把整段时间都记给 receiver，也不照搬该因果到今日新拓扑。
 
 ## 3. 定频到底在哪些窗口使用过
 
-新 [frequency 重算](../../build-output/previous-500mbps-conditions-20261022/frequency-conditions.json)
+新 frequency 重算 (`build-output/previous-500mbps-conditions-20261022/frequency-conditions.json`)
 直接从14窗 before/after residency 与 guard receipts 计算，未借用后续默认值。
 
 ### 普通/诊断小核约 500 窗口：没有强制定频
@@ -190,8 +190,8 @@ cohort 的已保存快照/receipts中**缺失**，无法声称 thermal-equivalen
 
 ### 中核定频接近链路控制：470.91 /480.68
 
-[独立协议](../../build-output/vpn-diagnosis-default-frequency-20261021/protocol.json)
-· [summary及直连 bracket](../../build-output/vpn-diagnosis-default-frequency-20261021/summary.json)。
+独立协议 (`build-output/vpn-diagnosis-default-frequency-20261021/protocol.json`)
+· summary及直连 bracket (`build-output/vpn-diagnosis-default-frequency-20261021/summary.json`)。
 
 - 同普通 b92e APK、32KiB、1D+1E、20s、无 profile，但 **workers 在 CPU4/5 中核**；
   bulk owner1/CPU5，TUN owner0/CPU4，main0；helper自由继承，未限定 CPU3。
@@ -206,8 +206,8 @@ cohort 的已保存快照/receipts中**缺失**，无法声称 thermal-equivalen
 
 ### 小核/中核最低频率干预：不是“定到最高就必达500”
 
-[frequency-v2协议](../../build-output/vpn-diagnosis-frequency-v2-20261021/protocol.json)
-· [combined协议](../../build-output/vpn-diagnosis-frequency-combined-20261021/protocol.json)。
+frequency-v2协议 (`build-output/vpn-diagnosis-frequency-v2-20261021/protocol.json`)
+· combined协议 (`build-output/vpn-diagnosis-frequency-combined-20261021/protocol.json`)。
 
 在另一诊断 APK、workers固定1/2、bulk owner1、helper自由继承的条件下：
 
@@ -239,13 +239,13 @@ A/B。它们证明频率会参与影响，不证明全部差距由主频决定�
 | ACK通知过滤 J/K/K/J | 516.37 /507.90 /501.90 /520.22 | 独立候选，未有整体收益而撤回 |
 | 直连/VPN/直连重启控制 | 545.77 /526.48 /524.08 | 同网络/helper；中间VPN无profile，原生两侧停止VPN；说明约500也会出现在非VPN链路控制 |
 
-[MTU阶段原始campaign](../../build-output/vpn-mtu10000-20261021/campaign-result.json)
-· [capture组](../../build-output/vpn-progress-20261021/campaign-result.json)
-· [affinity组](../../build-output/vpn-progress-20261021/affinity-campaign-result.json)
-· [credit组](../../build-output/vpn-progress-20261021/credit-campaign-result.json)
-· [single-poll组](../../build-output/vpn-wait-cause-20261021/campaign-result.json)
-· [ACK组](../../build-output/vpn-ack-wake-20261021/campaign-result.json)
-· [直连bracket协议](../../build-output/vpn-diagnosis-reset-20261021/protocol.json)。
+MTU阶段原始campaign (`build-output/vpn-mtu10000-20261021/campaign-result.json`)
+· capture组 (`build-output/vpn-progress-20261021/campaign-result.json`)
+· affinity组 (`build-output/vpn-progress-20261021/affinity-campaign-result.json`)
+· credit组 (`build-output/vpn-progress-20261021/credit-campaign-result.json`)
+· single-poll组 (`build-output/vpn-wait-cause-20261021/campaign-result.json`)
+· ACK组 (`build-output/vpn-ack-wake-20261021/campaign-result.json`)
+· 直连bracket协议 (`build-output/vpn-diagnosis-reset-20261021/protocol.json`)。
 
 64流的约500不能解释当时单bulk仅137.40（同日单bulk直连537.86）的差距。大MTU
 早期窗亦有 primary credit拒绝及个别OUTPUT_CAPACITY，吞吐不等于完整策略Q或无丢包
@@ -270,9 +270,9 @@ A/B。它们证明频率会参与影响，不证明全部差距由主频决定�
 - 64流早期没有现今同等级的逐窗频率、温度、实际receiver TID/affinity证据；不倒填。
   用户若要求下一轮固定频率，这应新冻结，不是“照昨天500的已固定频率值”。
 
-[原生507.15原始结果](../../build-output/vpn-path-final-20261021/direct-cpu3/result.json)
-· [preflight无线快照](../../build-output/vpn-diagnosis-reset-20261021/preflight/result.json)
-· [实际server身份](../../build-output/vpn-client-placement-default-20261021/peer-identity.json)。
+原生507.15原始结果 (`build-output/vpn-path-final-20261021/direct-cpu3/result.json`)
+· preflight无线快照 (`build-output/vpn-diagnosis-reset-20261021/preflight/result.json`)
+· 实际server身份 (`build-output/vpn-client-placement-default-20261021/peer-identity.json`)。
 
 ### 中大核实际参与：已有反证，不能说整机全小核
 
@@ -298,7 +298,7 @@ CPU6+7合计约2.73/2.93s。诊断B1/B2相应约11.98/11.87s和2.65/2.74s。
 | 65528第二次 | 136.01 | 142.85 | 2728 |
 | 32768回切 | 149.91 | 135.20 | 1590 |
 
-[逐包原始汇总](../../build-output/vpn-path-buffer-v2-20261021/path-summary.json)。这不否定
+逐包原始汇总 (`build-output/vpn-path-buffer-v2-20261021/path-summary.json`)。这不否定
 用户本轮选择65,528B；它只说明**历史500的必要条件不是扩容**，而“满ring”本身也不能
 证明扩容会提速。实验中扩大flight/排队未改善那个旧慢场景；自动频率仍变化，不能
 推广为所有环境容量都无关。

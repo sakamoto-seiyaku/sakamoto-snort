@@ -1,5 +1,7 @@
 # T01: one online L4 rule to real packets
 
+> Historical run: commands for [archived collectors](../../tests/archive/device-legacy-202612/README.md) refer to the original checkout, not the current regression suite.
+
 Date: 2026-09-25. Scope: [SAKAMOTO-252](http://192.168.4.22:2080/work/projects/f55a54bf-1693-42a3-9e38-50128f4b3a7e/issues/9d312f86-c52d-4278-ae7d-3c116506d001).
 Result: **PASS for T01's bounded slice**, not the complete unified engine or a
 public VPN release. The [minimal contract](../interfaces/T01_RULE_CONFIGURATION.md)

@@ -1600,7 +1600,7 @@ Rust `uuid` 库已有 `Uuid::now_v7()`，可在控制侧复用；持久化时保
 
 源码核对：VPP `bihash_16_8` 的键为两个 `u64`，提供 16 字节哈希与完整键比较；`bihash_24_8` 的键为三个 `u64`，提供对应的 24 字节操作。控制侧生成 UUID 后，VPP 可将其作为固定长二进制数据处理，不要求逐包生成 UUID 或转换文本。此处说明基础数据结构可承载，不代表本产品已接入 UUID 或测得性能无影响。[VPP 16 字节键](https://raw.githubusercontent.com/FDio/vpp/master/src/vppinfra/bihash_16_8.h)、[24 字节键](https://raw.githubusercontent.com/FDio/vpp/master/src/vppinfra/bihash_24_8.h)
 
-本项目当前 [L4 规则源结构](../../src/product/vpp/product_l4_policy.h:80)、[typed API](../../src/product/vpp/product_core.api:260) 及 C / Rust ABI 的规则引用仍为 `u64`。采用更宽身份需要一致更新接口或设计明确的运行时映射，不能直接把 UUID 截断塞入现有字段；本轮不选映射布局、不修改接口或运行实验。
+本项目当前 [L4 规则源结构](../../src/product/vpp/product_l4_policy.h#L80)、[typed API](../../src/product/vpp/product_core.api#L260) 及 C / Rust ABI 的规则引用仍为 `u64`。采用更宽身份需要一致更新接口或设计明确的运行时映射，不能直接把 UUID 截断塞入现有字段；本轮不选映射布局、不修改接口或运行实验。
 
 当前候选是一个完整的 `RuleIdentity`，内部由 **固定 UUIDv7 前缀（16 字节）+ 无符号修订号（8 字节）** 组成，总长 24 字节。规则创建时生成前缀；同一规则形成新内容版本时使用未用过的修订号。整体比较标识具体版本，固定前缀关联同一逻辑规则；这是一个结构化标识，不需要第二个独立生成的 UUID。若采用，修订号分配须持久化且不复用，不以截断、回绕或恢复旧内容为理由让相同完整标识对应不同内容。
 
@@ -1657,7 +1657,7 @@ VPP 也提供 `bihash_8_8`，键和值各为一个 `u64`，可复用已有的 8 
 
 这一建议尚未确认。短引用可以按实际容量采用紧凑整数，具体位宽不在此冻结；其总成本仍须包含必要的快照上下文与映射，不能把“索引可为 4 字节”说成整条消息只需 4 字节，也不能假定尚未设计的新观测消息已经拥有可直接复用的全部字段。
 
-当前源码具有编译后规则数组、32 位 `winner_rank` 和独立 64 位 `rule_id`，并已有策略快照身份，但这些不等同于已实现上述观测短引用。`winner_rank` 不能未经视图范围 / 唯一性证明直接充当全局规则身份。本轮只核对设计接入基础，未新增索引表或修改产品代码。[当前 L4 查询结果](../../src/product/vpp/product_l4_policy.h:151)、[匹配返回](../../src/product/vpp/product_l4_policy.c:333)
+当前源码具有编译后规则数组、32 位 `winner_rank` 和独立 64 位 `rule_id`，并已有策略快照身份，但这些不等同于已实现上述观测短引用。`winner_rank` 不能未经视图范围 / 唯一性证明直接充当全局规则身份。本轮只核对设计接入基础，未新增索引表或修改产品代码。[当前 L4 查询结果](../../src/product/vpp/product_l4_policy.h#L151)、[匹配返回](../../src/product/vpp/product_l4_policy.c#L333)
 
 ### 27.6 回到简单标识：单一 64 位值（用户接受的初版工程起点）
 
@@ -1707,9 +1707,9 @@ VPP 也提供 `bihash_8_8`，键和值各为一个 `u64`，可复用已有的 8 
 
 当前主线的相关过程为：
 
-- Java `AuthoringPolicyCompiler` 将当前支持的 Gate / L4 authoring 配置按 subject 组织，形成 Apply payload 与完整 native bundle；遇到协议规则仍明确拒绝。这是现有转换职责，不是本轮通用表达式、组引用拍平和自动编排已经实现。[编译入口](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/AuthoringPolicyCompiler.java:16)、[Apply 调用](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductPolicyTransactions.java:212)
-- Rust Product Core 校验 typed bundle，维护保存与 native Apply 的处理流程；底层通过 native/VAPI 提交给 VPP。[Rust Apply](../../crates/product-core/src/session.rs:551)、[保存处理](../../crates/product-core/src/policy.rs:1240)
-- VPP C 将配置转换为本地规则表示，调用 `product_l4_policy_compile` 构建查询视图，并经现有快照发布过程使 worker 使用新配置。[VPP Apply](../../src/product/vpp/product_core_plugin.c:724)、[查询视图与发布](../../src/product/vpp/product_packet_graph.c:3474)
+- Java `AuthoringPolicyCompiler` 将当前支持的 Gate / L4 authoring 配置按 subject 组织，形成 Apply payload 与完整 native bundle；遇到协议规则仍明确拒绝。这是现有转换职责，不是本轮通用表达式、组引用拍平和自动编排已经实现。[编译入口](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/AuthoringPolicyCompiler.java#L16)、[Apply 调用](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductPolicyTransactions.java#L212)
+- Rust Product Core 校验 typed bundle，维护保存与 native Apply 的处理流程；底层通过 native/VAPI 提交给 VPP。Rust Apply (`../../crates/product-core/src/session.rs:551`)、保存处理 (`../../crates/product-core/src/policy.rs:1240`)
+- VPP C 将配置转换为本地规则表示，调用 `product_l4_policy_compile` 构建查询视图，并经现有快照发布过程使 worker 使用新配置。[VPP Apply](../../src/product/vpp/product_core_plugin.c#L724)、[查询视图与发布](../../src/product/vpp/product_packet_graph.c#L3474)
 
 助手最初建议将有效规则拍平、Rank 和自动前后置规划集中到 Rust。用户随后指出：Rust 的规划应限定为输入格式、内容等校验，而自动分配前后置应在 VPP 内，属于编译的一环，并要求说明考虑。助手核对依赖后赞同该划分，撤回将自动编排放在 Rust 的建议。
 
@@ -1725,7 +1725,7 @@ VPP 也提供 `bihash_8_8`，键和值各为一个 `u64`，可复用已有的 8 
 
 因此建议用“配置校验与准备”描述 Rust 的职责，用“执行规划与编译”描述 VPP 的职责，避免“公共规划”同时指配置处理和执行优化。第 4.1 节公共规划与专用编译器的逻辑分工仍可在 VPP 编译路径内部保留，不需要额外进程或服务。
 
-VPP 编译发生在配置提交 / 发布前的路径，不进入逐包 worker 热路径。Rust 预校验通过不等于编译一定成功：VPP 仍验证必要入参、支持能力和实际产物预算，失败按已有合同报告并保留旧快照。已有 L4 编译也在 C 侧完成校验、排序与 Rank 生成，可作为职责事实的核对依据，不表示新通用编译器已经实现。[当前 C 编译](../../src/product/vpp/product_l4_policy.c:116)
+VPP 编译发生在配置提交 / 发布前的路径，不进入逐包 worker 热路径。Rust 预校验通过不等于编译一定成功：VPP 仍验证必要入参、支持能力和实际产物预算，失败按已有合同报告并保留旧快照。已有 L4 编译也在 C 侧完成校验、排序与 Rank 生成，可作为职责事实的核对依据，不表示新通用编译器已经实现。[当前 C 编译](../../src/product/vpp/product_l4_policy.c#L116)
 
 现有 Java authoring 转换与 Rust 配置准备的接入、源规则到有效视图的具体输入形态、AST / typed 传输、错误字段和迁移顺序留后续落实；这里不据此新增通用 IR 框架、预览引擎或冻结全部 ABI。
 
@@ -1741,7 +1741,7 @@ VPP 编译发生在配置提交 / 发布前的路径，不进入逐包 worker �
 
 **代价与批评：** VPP 的输入面会从直接适用规则扩大到规则、组和应用绑定等逻辑关系；C 编译器需要处理缺失引用、循环 / 深度限制、同源模式冲突、展开预算和可回溯的错误。Rust 的配置库、导入格式解析及基本校验仍存在，移动展开过程主要减轻职责，并不自动降低同一设备的总 CPU 或内存；配置侧检查不能代替 VPP 对输入与资源的必要验证。
 
-**执行路径事实：** 当前 `product_core_policy_bundle_apply` 是主线程 API handler，在初始化时被 `vl_api_set_msg_thread_safe(..., 1)` 标记，因此不因普通 API 分发机制自动取得全 worker barrier；它构建查询视图并沿既有受保护快照发布。不能据此声称编译零影响：更大的展开仍会占用主线程时间及临时内存，可能延迟该线程其他工作，需要在实际规模下验证；本轮不预先增加专用编译线程或新调度系统。[handler](../../src/product/vpp/product_core_plugin.c:724)、[thread-safe 注册](../../src/product/vpp/product_core_plugin.c:1104)、[视图构建与发布](../../src/product/vpp/product_packet_graph.c:3474)
+**执行路径事实：** 当前 `product_core_policy_bundle_apply` 是主线程 API handler，在初始化时被 `vl_api_set_msg_thread_safe(..., 1)` 标记，因此不因普通 API 分发机制自动取得全 worker barrier；它构建查询视图并沿既有受保护快照发布。不能据此声称编译零影响：更大的展开仍会占用主线程时间及临时内存，可能延迟该线程其他工作，需要在实际规模下验证；本轮不预先增加专用编译线程或新调度系统。[handler](../../src/product/vpp/product_core_plugin.c#L724)、[thread-safe 注册](../../src/product/vpp/product_core_plugin.c#L1104)、[视图构建与发布](../../src/product/vpp/product_packet_graph.c#L3474)
 
 综合当前用户目标，助手更倾向将规则组引用展开、同源去重及其后的执行编译放在 VPP 内，作为一次编译调用的内部过程。此前偏向 Rust 的理由是让 VPP 收到更简单的输入；在本轮原本就需要扩展通用规则编译输入的前提下，集中规则执行语义、减轻 Rust 职责的收益更符合当前目标。该判断不表示 C 比 Rust 更快，也不把已有 VPP 支持当作新编译器的验收证据。
 
@@ -1773,7 +1773,7 @@ VPP 编译发生在配置提交 / 发布前的路径，不进入逐包 worker �
 
 提交与生效状态仍须保持既有区别：已提交源配置不等于 worker 已采用的新版本；候选编译失败保留旧运行快照，控制结果如实报告失败和生效身份。该后端事实不冻结 UI 文案或展示。Rust 持久化和 VPP 发布沿现有控制处理继续接入，不新增两侧各自改写规则的后台同步协议，也不在本节选择每字段 CRUD 或新的事务框架。
 
-源码核对支持当前发布机制与恢复职责：现有 VPP 已在发布函数中编译后写入受保护 bank，再切换可见版本；Rust 的 `apply_policy_bundle` 负责 staged 保存与 native Apply，`reconcile_policy` 从持久配置恢复 / 核对运行状态。当前还没有用户所述的完整规则组常驻模型，不能将职责提案描述为已经交付。[当前发布](../../src/product/vpp/product_packet_graph.c:3474)、[Rust 提交与恢复](../../crates/product-core/src/session.rs:551)
+源码核对支持当前发布机制与恢复职责：现有 VPP 已在发布函数中编译后写入受保护 bank，再切换可见版本；Rust 的 `apply_policy_bundle` 负责 staged 保存与 native Apply，`reconcile_policy` 从持久配置恢复 / 核对运行状态。当前还没有用户所述的完整规则组常驻模型，不能将职责提案描述为已经交付。[当前发布](../../src/product/vpp/product_packet_graph.c#L3474)、Rust 提交与恢复 (`../../crates/product-core/src/session.rs:551`)
 
 本节记录用户方向及助手建议；配置持久化是否继续按该分工、运行模型管理与查询接口仍待进一步确认，UI 相关决定明确后置。未修改正式 ADR / CONTEXT、产品代码或运行实验。
 
@@ -1813,7 +1813,7 @@ VPP 未运行时，规则管理请求应如实返回运行时不可用，不伪�
 
 核对第 12 节后，剩余大部分是已定范围下的接口、布局、容量与实验事项，不逐项请求用户选择。与新职责直接相关、仍影响行为的一项是：是否保留“保存配置但暂不应用”的独立后端状态。
 
-现有 [CONTEXT 的 Draft / Commit / Apply 术语](../archived/handoffs/CONTEXT_v1_legacy.md:934) 将可编辑草稿、已保存配置与生效快照分开，Commit 本身不改变数据路径。这是现有文档中的设计，不等于当前代码已完整实现三层管理；当前 [Rust apply_policy_bundle](../../crates/product-core/src/session.rs:551) 实际执行 staged 文件 → native Apply → 成功后提交文件，并处理结果不明等情况。两者不能混称为本轮已确认的接口。
+现有 [CONTEXT 的 Draft / Commit / Apply 术语](../archived/handoffs/CONTEXT_v1_legacy.md#L934) 将可编辑草稿、已保存配置与生效快照分开，Commit 本身不改变数据路径。这是现有文档中的设计，不等于当前代码已完整实现三层管理；当前 Rust apply_policy_bundle (`../../crates/product-core/src/session.rs:551`) 实际执行 staged 文件 → native Apply → 成功后提交文件，并处理结果不明等情况。两者不能混称为本轮已确认的接口。
 
 助手建议首版对外收敛为一个提交入口：一次请求可以包含一条或一批关联修改，按修改后的完整配置校验、编译并整体发布；只有该配置已经保存且已生效，才返回成功。例如创建规则并将其加入组可放在同一次请求，不要求把中间配置分别发布。首版暂不增加可长期保留的“只保存、稍后应用”后端配置状态；这不决定 UI 编辑、草稿或按钮如何设计，也不要求每次输入操作都调用提交。
 
@@ -1876,7 +1876,7 @@ VPP 未运行时，规则管理请求应如实返回运行时不可用，不伪�
 2. VPP 重启，V1 内存快照消失；加载 V2 后编译仍失败，按第 29.3 节报告恢复失败。
 3. 规则只能通过在线 VPP 管理 API 修改。若恢复失败同时停止 VPP，用户便无法经正常 API 修复 V2；再次启动还会遇到同一问题。
 
-这不是文件编码或参数问题，而是已选保存语义、在线管理与启动生命周期之间缺少修复路径。当前 [RuntimeService 启动恢复](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java:1235)在策略恢复失败时调用 [failProductCoreGeneration](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java:4834)，该函数关闭控制会话并终止 VPP 进程 / owner；因此不能把当前路径当作新方案已经具备修复能力的证明。本轮是静态核对，没有运行失败实验。
+这不是文件编码或参数问题，而是已选保存语义、在线管理与启动生命周期之间缺少修复路径。当前 [RuntimeService 启动恢复](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java#L1235)在策略恢复失败时调用 [failProductCoreGeneration](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java#L4834)，该函数关闭控制会话并终止 VPP 进程 / owner；因此不能把当前路径当作新方案已经具备修复能力的证明。本轮是静态核对，没有运行失败实验。
 
 助手推荐：可归因于规则配置的启动加载 / 编译失败，不直接结束整个 VPP 规则管理入口；在进程与控制基础正常的前提下，保持管理 API 可用，报告策略恢复失败，允许查询错误、修正 / 替换配置并重试保存与应用。没有成功策略时不启用产品流量接管，也不报告保护正在运行；修复并成功编译发布后，才按正常运行生命周期启动保护。具体 Root / VPN 资源的延后建立或清理接线留实现，并不声称当前代码已支持。
 

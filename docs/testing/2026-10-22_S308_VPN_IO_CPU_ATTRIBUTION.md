@@ -229,7 +229,7 @@ builder reproduced control plugin`99858b…a877d`; its unchanged second build ag
 had zero Rust/Ninja actions. See `s308-restored-cache-20261022/result.json`.
 The explicitly named negative-candidate distribution remains frozen separately.
 
-The [device restoration audit](../../build-output/s308-device-restoration-20261022/result.json)
+The device restoration audit (`build-output/s308-device-restoration-20261022/result.json`)
 verifies original APK`cc329acc…9a1110`, exact rules`2b24ea…a450f`, saved Wi-Fi
 `CU_7WFb_5G`, stopped runtime, no VPP/NFQUEUE hooks/queues, and no simpleperf or
 load helper. Campaign-owned Host peer4165074 is gone after verified SIGTERM.

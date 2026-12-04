@@ -1,5 +1,7 @@
 # V3：从可辨认对象到完成与返回
 
+> 历史设计记录。文中的 HTML 原型已移除，评审结论和当时的验证范围仍保留。
+
 2026-10-01，交互席，gpt-6.1-sol / high，全新评审。接受这三段原型工作在修正后的连续行动；不以入口数量裁胜，也不把可达证明成自然。
 方法依据为[Jobs 方法复查](2026-10-01_JOBS_EXPERIENCE_METHOD_RETHINK.md)、[体验裁决](2026-10-01_EXPERIENCE_DESIGN_VERDICT.md)、[语义核对](2026-10-01_EXPERIENCE_SEMANTICS_CHECK.md)。对象→预期动作→可读结果→失败修正→复验与返回是研究者推导，不冒称 Jobs 原话。
 
@@ -41,8 +43,8 @@ Linux列表连续两次ArrowDown从SSH到new-1、new-2；焦点均落新选中�
 
 ## 证据与边界
 
-- [天气完成后返回原应用](../../app/design/prototypes/2026-09-29-interaction-directions/v3/screenshots/interaction/final-phone-weather-return.png)、[手机集合完成后同项同位置](../../app/design/prototypes/2026-09-29-interaction-directions/v3/screenshots/interaction/final-phone-collection-complete.png)、[Music连接的记录范围](../../app/design/prototypes/2026-09-29-interaction-directions/v3/screenshots/interaction/final-phone-music-scope.png)。
-- [Linux晚到42证据](../../app/design/prototypes/2026-09-29-interaction-directions/v3/screenshots/interaction/final-linux-debug-late42.png)、[发布后回同已保存项](../../app/design/prototypes/2026-09-29-interaction-directions/v3/screenshots/interaction/final-linux-return-saved.png)。同目录旧截图保留首轮问题，不代表最终状态。
+- 天气完成后返回原应用、手机集合完成后同项同位置、Music连接的记录范围。
+- Linux晚到42证据、发布后回同已保存项。评审区分了首轮问题和最终状态。
 - 外层save-error/unapplied/success与播放按钮是明确mock；本席证明了响应、输入、版本和回路的呈现，没有证明真实编译错误定位、通用表达式解释器、任意事实匹配或真实Debug采集。
 - 没有真实设备、网络、后端调用或普通用户可用性研究；未穷举全部规则字段与六个窗口。健康深度和长期完整编写仍保留，但整套能力验收由整体席及后续产品验证承接。
 - 在这三段工作中，人可以先认对象、预测动作、认出改变及缺证，再带原问题返回；这是有限实际走查支持的体验判断，不是因为只剩两个入口。

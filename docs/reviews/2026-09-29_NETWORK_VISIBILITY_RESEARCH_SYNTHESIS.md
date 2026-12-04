@@ -1,5 +1,7 @@
 # 网络透视研究综合：应用、整体状态与用户判断
 
+> 历史设计记录。文中的 HTML 原型已移除，评审结论和当时的验证范围仍保留。
+
 日期：2026-09-29。性质：用户请求的竞品、用户问题和使用心理调查，以及据此形成的设计假设。不是已确认的导航方案、产品规格、实施任务或真实后端验收。
 
 用户反馈：应用中心符合直觉，但当前原型仍不方便透视网络状态。依用户要求，三位 `gpt-6-sol / xhigh` 子代理分别调查竞品交互、公开用户问题、认知研究；主代理复查当前原型、核对关键原始来源并综合。本轮没有修改原型或产品实现。
@@ -66,7 +68,7 @@
 
 ## 6. 当前原型的具体缺口
 
-主代理检查了 [手机首页截图](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/screenshots/phone-home.png)、[桌面首页截图](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/screenshots/desktop-home.png)、[首页结构](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/home.html)及 [图表交互](../../app/design/prototypes/2026-09-29-interaction-directions/app-first/js/experience-ui.js)。以下是原型观察和设计批评，不是用户测试结果。
+主代理检查了手机和桌面首页截图、首页结构及图表交互。以下是原型观察和设计批评，不是用户测试结果。
 
 | 当前呈现 | 对「整体网络怎样了」的限制 | 保留并调整的方向 |
 | --- | --- | --- |

@@ -17,7 +17,7 @@
 
 协议 SHA `21f4ae263041036d7f7b3c0509f009b91c559d179ae02d861694604fad9316d3`。身份、原始失败及清理检查与性能资格分开；23 窗因 peer per-tuple 乱序被采集器记为 INCOMPLETE，也全部保留 CPU、Q、原始流量与 profile。采集器 COMPLETE 不等于完整性能资格。
 
-[冻结协议](../../build-output/root-capacity-tuning-20261013/protocol.json) · [全部窗口](../../build-output/root-capacity-tuning-20261013/summary.json) · [实际顺序与失败](../../build-output/root-capacity-tuning-20261013/campaign-result.json) · [真机配置/ALLOW/DROP/故障语义](../../build-output/root-capacity-tuning-20261013/semantic-android-current/result.json)
+冻结协议 (`build-output/root-capacity-tuning-20261013/protocol.json`) · 全部窗口 (`build-output/root-capacity-tuning-20261013/summary.json`) · 实际顺序与失败 (`build-output/root-capacity-tuning-20261013/campaign-result.json`) · 真机配置/ALLOW/DROP/故障语义 (`build-output/root-capacity-tuning-20261013/semantic-android-current/result.json`)
 
 ## 16kpps 所有正反窗口
 
@@ -89,7 +89,7 @@ B/Q/H 的 socket/内核队列扩张未产生完整通过窗口。16k各窗实际
 
 RTT主值使用完整phone monotonic histogram，p99为100µs粒度的上界；p50/p95只在UDP逐样本分段包含全部成功RTT时计算，不完整时保留null，TCP helper没有导出该逐样本分段。无效行没有从RTT histogram删掉，超时与overflow另列。各窗battery预热前读数31.7–33.6°C，未建立热稳态、功耗、长时、跨设备或IPv6 wire结论。新增pressure helper改变了采集条件，这轮CPU不与旧helper的历史点作直接前后收益比较。
 
-[交互表格与全部37张火焰图](../../build-output/root-capacity-tuning-20261013/index.html) · [逐窗CPU](../../build-output/root-capacity-tuning-20261013/profile-summary.json) · [分组CPU](../../build-output/root-capacity-tuning-20261013/profile-weighted.json) · [原始完整资格检查](../../build-output/root-capacity-tuning-20261013/summary.json)
+交互表格与全部37张火焰图 (`build-output/root-capacity-tuning-20261013/index.html`) · 逐窗CPU (`build-output/root-capacity-tuning-20261013/profile-summary.json`) · 分组CPU (`build-output/root-capacity-tuning-20261013/profile-weighted.json`) · 原始完整资格检查 (`build-output/root-capacity-tuning-20261013/summary.json`)
 
 ## 恢复与结论
 
@@ -97,4 +97,4 @@ RTT主值使用完整phone monotonic histogram，p99为100µs粒度的上界；p
 
 结论范围是：**容量/节奏/实际分流有改善策略覆盖的空间，组合Z的一个16k档通过完整检查；单项设置没有完整通过，组合没有证明整体CPU效率收益，32k/64k和TCP也没有完整吞吐通过。** 固定37窗原始资格不改，TCP分流未执行保留为明确限制；所有扩大资源的档仅为诊断，没有修改默认配置或宣布默认优化采用。
 
-[原配置恢复](../../build-output/root-capacity-tuning-20261013/final-restoration/result.json) · [最终只读设备核对](../../build-output/root-capacity-tuning-20261013/final-device-readonly/result.json) · [独占peer退出](../../build-output/root-capacity-tuning-20261013/peer-cleanup.json) · [证据闭包检查（非性能PASS）](../../build-output/root-capacity-tuning-20261013/final-proof.json)
+原配置恢复 (`build-output/root-capacity-tuning-20261013/final-restoration/result.json`) · 最终只读设备核对 (`build-output/root-capacity-tuning-20261013/final-device-readonly/result.json`) · 独占peer退出 (`build-output/root-capacity-tuning-20261013/peer-cleanup.json`) · 证据闭包检查（非性能PASS） (`build-output/root-capacity-tuning-20261013/final-proof.json`)
