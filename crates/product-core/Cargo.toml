@@ -6,6 +6,9 @@ license.workspace = true
 publish = false
 build = "build.rs"
 
+[features]
+test-fault-hooks = []
+
 [dependencies]
 idna = "=1.0.3"
 rusqlite = { version = "=0.38.0", features = ["bundled"] }

@@ -41,7 +41,8 @@ and Adapter completion; VPN ALLOW uses the owner-local transport stack and the s
 | VPN capture, forwarding and App identity | `product_vpn_tun_adapter.*`, `product_vpn_flow_stack*`, `product_vpn_socket_broker.*`, `product_vpn_uid_resolver.*`; [`third_party/hev/`](../../third_party/hev/) |
 | Typed ABI and native control/observation transport | [`src/product/include/`](../../src/product/include/), [`src/product/native/`](../../src/product/native/), [interface map](../INTERFACE_SPECIFICATION.md) |
 | Rust control, queries and observation storage | [`crates/product-core/src/`](../../crates/product-core/src/): `session.rs`, `rule_config.rs`, `rule_import.rs`, `observation_service.rs`, `observation_store.rs`, `dns_observation.rs`, `ffi.rs` |
-| Android supervision and validation UI | [`app/android-runtime/`](../../app/android-runtime/): `RuntimeService`, control/broker classes and JNI; `DebugControlActivity` is the validation UI |
+| Android supervision and validation UI | [`app/android-runtime/`](../../app/android-runtime/): production supervision, control/broker classes and JNI in `src/main`; the Activity and probes in [`src/debug`](../../app/android-runtime/src/debug/) ship only in Debug APKs |
+| Host fixtures | [`tests/host/fixtures/`](../../tests/host/fixtures/): packet-free ABI fixture and retained historical packet-graph evidence sources |
 | Builds and verification | [`tools/product/`](../../tools/product/), [APK builder](../../app/android-runtime/scripts/build-debug-apk.sh), [test layout](../../tests/README.md), [tooling](../tooling/README.md) |
 
 The observation path is VPP producer → native transport → Rust observation service/SQLite → shared query API (exposed in `DebugControlActivity` per [S332](../testing/2026-11-02_S332_DEBUG_QUERY.md); the historical channel-gap note is in [reviews](../reviews/2026-11-01_ACTIVITY_CHANNEL_GAP.md)).

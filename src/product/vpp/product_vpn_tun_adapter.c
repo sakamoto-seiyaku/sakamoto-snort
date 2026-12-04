@@ -46,7 +46,9 @@ static u64 trace_monotonic_ns(void)
 }
 #define TUN_CONTROL_SLOTS 4
 #define TUN_CONTROL_MAGIC 0x53323133U
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 #define TUN_CONTROL_ATTACH 1U
+#endif
 #define TUN_CONTROL_STOP 2U
 #define TUN_CONTROL_BROKER 3U
 #define TUN_CONTROL_ATTACH_UNKNOWN 4U
@@ -102,11 +104,15 @@ static struct {
   u64 fault_write_at, fault_write_short_at, fault_write_eagain_at;
   u64 fault_capture_alloc_at;
   u64 pregraph_returns, local, remote;
-  u32 pending, test_uid, tun_file, listener_file, snapshot_interface;
+  u32 pending, tun_file, listener_file, snapshot_interface;
   u32 capture_batch_limit;
   int tun_fd, listener_fd;
   u8 enabled, draining, stop_started, graph_quiesced;
-  u8 test_uid_known, origin_worker, read_paused;
+  u8 origin_worker, read_paused;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  u32 test_uid;
+  u8 test_uid_known;
+#endif
   char path[sizeof (((struct sockaddr_un *)0)->sun_path)];
   tun_pending_t obligations[TUN_PENDING];
   tun_control_t controls[TUN_CONTROL_SLOTS];
@@ -188,6 +194,7 @@ int product_vpn_tun_product_ready (void) {
     product_packet_graph_accepting ();
 }
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 int product_vpn_tun_return_held(vlib_main_t *vm,
   const product_packet_completion_frame_t *completion)
 {
@@ -201,6 +208,7 @@ int product_vpn_tun_return_held(vlib_main_t *vm,
     (completion->flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
     return_hold_until[o->packet_id - 1] > vlib_time_now(vm);
 }
+#endif
 
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   vlib_main_t *vm, vlib_node_runtime_t *source_node, u32 source_next,
@@ -214,12 +222,14 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
     return PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED;
   u32 owner_index = vlib_get_worker_index(vm->thread_index);
   tun_return_owner_t *owner = &returns[owner_index];
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (++owner->output_calls == owner->fault_stale_at) {
     owner->fault_stale_at = 0;
     fprintf(stderr, "s237 event=fault_stale_output current_generation=%llu supplied_generation=%llu serial=%llu\n",
       (unsigned long long)generation, (unsigned long long)(generation - 1), (unsigned long long)serial);
     --generation;
   }
+#endif
   /* Quiesce withdraws new TUN reads first. Already accepted originals may
    * still reach their owner and generate returns until the graph is drained. */
   if (tun.graph_quiesced || tun.tun_fd < 0 || generation != tun.generation || !platform ||
@@ -235,12 +245,14 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   }
   if (length != total) return PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED;
   ++owner->packets;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (owner->packets == owner->fault_allocate_at) {
     owner->fault_allocate_at = 0;
     fprintf(stderr, "s237 event=fault_output_allocation generation=%llu serial=%llu\n",
       (unsigned long long)generation, (unsigned long long)serial);
     return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
   }
+#endif
   /* Disjoint token ranges make traces unambiguous without a global allocator.
    * packet_id is VPN-private credit-owner identity, not an NFQUEUE packet ID.
    * Origin placement remains the sole TUN lane, never the generating owner. */
@@ -288,6 +300,7 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
       vm->thread_index, vlib_get_thread_index(), (unsigned long long)generation,
       (unsigned long long)serial, bi, (unsigned long long)token, count, total,
       platform->uid, platform->availability, platform->network_context_id, (unsigned long long)epoch);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     /* Bounded validation witness, before native graph ownership transfers.
      * This reads the already-copied buffer; it adds no payload storage. */
     flockfile(stderr);
@@ -297,13 +310,18 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
       (unsigned long long)trace_monotonic_ns());
     for (size_t i = 0; i < total; ++i) fprintf(stderr, "%02x", bytes[i]);
     fprintf(stderr, "\n"); funlockfile(stderr);
+#endif
   }
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   int rejected = owner->packets == owner->fault_reject_at;
   if (rejected) {
     owner->fault_reject_at = 0;
     fprintf(stderr, "s237 event=fault_pre_accept generation=%llu serial=%llu buffer=%u token=%llu\n",
       (unsigned long long)generation, (unsigned long long)serial, bi, (unsigned long long)token);
   }
+#else
+  const int rejected = 0;
+#endif
   int accepted = 0;
   if (!rejected) {
     if (source_node)
@@ -396,6 +414,7 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
     ++tun.tun_write_attempts;
     vlib_buffer_t *buffer = vlib_get_buffer(vm, bi);
     size_t write_length = buffer->current_length;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     if (tun.tun_write_attempts == tun.fault_write_at) {
       tun.fault_write_at = 0;
       write_length = 0; /* Real TUN syscall with deliberately invalid packet length. */
@@ -413,7 +432,9 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
         fprintf(stderr, "%02x", bytes[i]);
       fprintf(stderr, "\n"); funlockfile(stderr);
     }
+#endif
     product_vpn_tun_write_result_t result;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     if (tun.tun_write_attempts == tun.fault_write_short_at) {
       /* Validation-only result at the syscall seam. The host helper also
        * exercises a real short nonblocking write. */
@@ -430,7 +451,9 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
         .kind = PRODUCT_VPN_TUN_WRITE_EAGAIN, .written = -1, .error = EAGAIN};
       fprintf(stderr, "s302 event=fault_write_eagain generation=%llu token=%llu\n",
         (unsigned long long)tun.generation, (unsigned long long)o->token);
-    } else {
+    } else
+#endif
+{
       result = product_vpn_tun_write_once(
         tun.tun_fd, vlib_buffer_get_current(buffer), write_length);
     }
@@ -536,8 +559,12 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
     if (pending->active) { tun_pause_reads(vm, 0); break; }
     u32 bi;
     ++tun.capture_alloc_attempts;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     int injected = tun.capture_alloc_attempts == tun.fault_capture_alloc_at;
     if (injected) tun.fault_capture_alloc_at = 0;
+#else
+    const int injected = 0;
+#endif
     if (injected || vlib_buffer_alloc (vm, &bi, 1) != 1) {
       ++tun.capture_alloc_failures;
       if (tun.capture_alloc_failures <= 4 || !(tun.capture_alloc_failures & 63))
@@ -573,8 +600,10 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
     *pending = (tun_pending_t){ .token = token, .buffer = bi, .active = 1 };
     tun.pending++;
     product_platform_packet_facts_t platform = {
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       .uid = tun.test_uid,
       .availability = tun.test_uid_known ? PRODUCT_PLATFORM_UID_KNOWN : 0,
+#endif
       .direction = PRODUCT_PACKET_DIRECTION_OUTPUT,
       .provenance = PRODUCT_PACKET_PROVENANCE_VPN_TUN,
     };
@@ -594,6 +623,7 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
         (unsigned long long) tun.generation, (unsigned long long) token,
         (unsigned long long) snapshot->revision, (unsigned long long) snapshot->event_elapsed_ns,
         tun.snapshot_interface, platform.network_context_id, platform.availability);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       flockfile (stderr);
       fprintf (stderr, "s213 event=capture source=TUN_CAPTURED generation=%llu token=%llu buffer=%u thread=%u tls=%u lane=0 bytes=%zd uid_source=CONTROLLED_TEST_PROVIDER uid=%u mono_ns=%llu raw=",
         (unsigned long long) tun.generation, (unsigned long long) token, bi,
@@ -601,6 +631,7 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
         (unsigned long long)trace_monotonic_ns());
       for (ssize_t i = 0; i < length; ++i) fprintf (stderr, "%02x", data[i]);
       fprintf (stderr, "\n"); funlockfile (stderr);
+#endif
     }
     if (tun.capture_batch_limit > 1) {
       batch[count++] = (product_packet_graph_external_item_t){
@@ -629,10 +660,14 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
   return 0;
 }
 
-static int tun_attach (int fd, u32 uid, int uid_known) {
+static int tun_attach (int fd
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+                       , u32 uid, int uid_known
+#endif
+                       ) {
   struct ifreq interface;
   clib_memset (&interface, 0, sizeof (interface));
-  if (tun.tun_fd >= 0 || __atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE) || uid == UINT32_MAX
+  if (tun.tun_fd >= 0 || __atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE)
       || (product_vpn_flow_stack_driver_enabled() && !product_vpn_flow_stack_driver_ready())
       || ioctl (fd, TUNGETIFF, &interface) < 0
       || !(interface.ifr_flags & IFF_TUN) || !(interface.ifr_flags & IFF_NO_PI)) return 0;
@@ -640,8 +675,10 @@ static int tun_attach (int fd, u32 uid, int uid_known) {
   if (flags < 0 || fcntl (fd, F_SETFL, flags | O_NONBLOCK) < 0
       || fcntl (fd, F_SETFD, FD_CLOEXEC) < 0) return 0;
   tun.snapshot_interface = if_nametoindex (interface.ifr_name);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   tun.test_uid = uid_known ? uid : 0;
   tun.test_uid_known = uid_known;
+#endif
   tun.tun_fd = fd;
   clib_file_t file = {0};
   file.read_function = tun_read_ready;
@@ -650,9 +687,15 @@ static int tun_attach (int fd, u32 uid, int uid_known) {
   file.description = format (0, "sakamoto-product-tun%c", 0);
   tun.tun_file = clib_file_add (&file_main, &file);
   tun.read_paused = 0;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   fprintf (stderr, "s213 event=attach generation=%llu fd=%d interface=%s origin_thread=%u uid_source=CONTROLLED_TEST_PROVIDER uid=%u direct_egress_ready=0\n",
     (unsigned long long) tun.generation, fd, interface.ifr_name,
     vlib_get_worker_thread_index (tun.origin_worker), uid);
+#else
+  fprintf (stderr, "s213 event=attach generation=%llu fd=%d interface=%s origin_thread=%u uid_source=UNAVAILABLE direct_egress_ready=0\n",
+    (unsigned long long) tun.generation, fd, interface.ifr_name,
+    vlib_get_worker_thread_index (tun.origin_worker));
+#endif
   return 1;
 }
 
@@ -734,8 +777,15 @@ static clib_error_t *tun_control_read (clib_file_t *file) {
   if (length == sizeof (payload) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
       && magic == TUN_CONTROL_MAGIC && generation == tun.generation) {
     vlib_worker_thread_barrier_sync (tun.vm);
-    if ((command == TUN_CONTROL_ATTACH || command == TUN_CONTROL_ATTACH_UNKNOWN)
-        && n_fds == 1 && tun_attach (fds[0], uid, command == TUN_CONTROL_ATTACH)) {
+    if ((command == TUN_CONTROL_ATTACH_UNKNOWN
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+         || command == TUN_CONTROL_ATTACH
+#endif
+         ) && n_fds == 1 && uid != UINT32_MAX && tun_attach (fds[0]
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+           , uid, command == TUN_CONTROL_ATTACH
+#endif
+           )) {
       fds[0] = -1; result = 0;
     } else if (command == TUN_CONTROL_STOP && n_fds == 0) result = tun_stop ();
     else if (command == TUN_CONTROL_BROKER && n_fds == 0) {
@@ -926,6 +976,7 @@ VLIB_CLI_COMMAND (product_tun_status_command, static) = {
   .path = "show product tun", .function = tun_status,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static clib_error_t *tun_fault(vlib_main_t *vm, unformat_input_t *input,
                                vlib_cli_command_t *command)
 {
@@ -1047,6 +1098,7 @@ VLIB_CLI_COMMAND (product_tun_stop_command, static) = {
   .path = "product tun stop", .function = tun_stop_cli,
 };
 
+#endif
 static clib_error_t *tun_exit (vlib_main_t *vm) {
   (void) vm;
   if (!tun.enabled) return 0;

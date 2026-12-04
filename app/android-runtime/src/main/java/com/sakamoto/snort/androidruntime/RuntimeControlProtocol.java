@@ -36,16 +36,5 @@ public final class RuntimeControlProtocol {
     public static final String EXTRA_REQUEST_ID = "runtimeRequestId";
     /** Monotonic elapsed ordering lets the service discard delayed stale stop intents. */
     public static final String EXTRA_REQUEST_TIME_MILLIS = "runtimeRequestTimeMillis";
-    /** Debug-only fault seam; ignored unless the app is debuggable. */
-    public static final String EXTRA_CLEANUP_FAULT = "runtimeCleanupFault";
-    /** Debug-only Root NFQUEUE fault mode; ignored unless the app is debuggable. */
-    public static final String EXTRA_ROOT_NFQUEUE_FAULT_MODE =
-            "runtimeRootNfqueueFaultMode";
-    /** Debug-only VPN fault mode; ignored unless the app is debuggable. */
-    public static final String EXTRA_VPN_FAULT_MODE =
-            "runtimeVpnFaultMode";
-    /** Debug-only VPN lifecycle/fd event; ignored unless the app is debuggable. */
-    public static final String EXTRA_VPN_FAULT_EVENT =
-            "runtimeVpnFaultEvent";
     private RuntimeControlProtocol() {}
 }

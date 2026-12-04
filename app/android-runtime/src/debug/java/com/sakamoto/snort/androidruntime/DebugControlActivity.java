@@ -137,7 +137,7 @@ public class DebugControlActivity extends Activity {
     private static final int DEBUG_LISTEN_PORT = 18080;
     private static final int DEBUG_LISTEN_TIMEOUT_MILLIS = 5000;
 
-    private final RuntimeControlBackend backend = new RuntimeControlBackend();
+    private final DebugRuntimeControlBackend backend = new DebugRuntimeControlBackend();
     private final Handler main = new Handler(Looper.getMainLooper());
     private Spinner profileSpinner;
     private Button startButton;

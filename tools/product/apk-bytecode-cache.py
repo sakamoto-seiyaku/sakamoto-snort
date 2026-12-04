@@ -12,8 +12,9 @@ def digest(path):
 
 
 def snapshot(cache, sources, pipeline):
-    inputs = {str(path.relative_to(sources)): digest(path)
-              for path in sorted(sources.rglob('*.java')) if path.is_file()}
+    inputs = {str(path.relative_to(directory.parent.parent)): digest(path)
+              for directory in sources for path in sorted(directory.rglob('*.java'))
+              if path.is_file()}
     classes = [path for path in sorted((cache / 'classes').rglob('*')) if path.is_file()]
     dex = sorted((cache / 'dex').glob('*'))
     if not inputs or not classes or dex != [cache / 'dex/classes.dex'] or not dex[0].is_file():
@@ -27,7 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('check', 'record'))
     parser.add_argument('--cache', type=Path, required=True)
-    parser.add_argument('--sources', type=Path, required=True)
+    parser.add_argument('--sources', type=Path, action='append', required=True)
     parser.add_argument('--pipeline', type=Path, required=True)
     args = parser.parse_args()
     state_file = args.cache / 'bytecode-state.json'

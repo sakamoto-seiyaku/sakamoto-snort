@@ -17,7 +17,7 @@ javac -source 8 -target 8 -d "$out_dir" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeProfile.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeProfileInitializationPlan.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/BoundedText.java" \
-  "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeEvidenceFormatter.java" \
+  "$repo_root/app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime/RuntimeEvidenceFormatter.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductPacketAdapterContract.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/NetworkContextId.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ApplicationSubjectId.java" \
@@ -27,7 +27,7 @@ javac -source 8 -target 8 -d "$out_dir" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/CapabilitySet.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/HealthIssue.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeSummary.java" \
-  "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ReleaseDiagnosticsExport.java" \
+  "$repo_root/app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime/ReleaseDiagnosticsExport.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeSnapshot.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeOwnershipReconciliation.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeStateStore.java" \
@@ -44,7 +44,8 @@ javac -source 8 -target 8 -d "$out_dir" \
   "$repo_root/tests/android/RootFaultDeliveryContractTest.java"
 java -cp "$out_dir" AndroidRuntimeContractTest \
   "$repo_root/src/product/vpp/product-vpp-artifact.properties" \
-  "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime"
+  "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime" \
+  "$repo_root/app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime"
 java -cp "$out_dir" WorkerCpuPlacementTest
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.RuntimeEvidenceFormatterTest
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.RootFaultEventContractTest

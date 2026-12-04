@@ -120,7 +120,7 @@ def verify(directory,overrides=None,pcaps=None):
             if wanted:assert digest(bp.parent/'source'/name)==wanted,'retained source '+name
         assert digest(bp.parent/'dirty.diff')==b['dirty_diff_sha256']
         spec=importlib.util.spec_from_file_location('overlay',ROOT/'tests/evidence/e01_overlay.py');overlay=importlib.util.module_from_spec(spec);spec.loader.exec_module(overlay)
-        java_path='app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProtocolFactsProbe.java'
+        java_path='app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime/ProtocolFactsProbe.java'
         java=(bp.parent/'source'/java_path).read_text()
         probe_start=java.index('    // E01 experimental workload overlay only; not a Product capability.')
         probe_end=java.index('\n    private static void observation(Context app',probe_start)

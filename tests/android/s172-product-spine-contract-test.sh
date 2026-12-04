@@ -27,7 +27,8 @@ test -f "$debug_cert"
 test -x "$llvm_readelf"
 grep -Fq -- '--apk-only' "$build_script"
 grep -Fq 'SAKAMOTO_ANDROID_APK_OUTPUT_DIR' "$build_script"
-grep -Fq 'sakamoto-runtime-debug.apk' "$build_script"
+grep -Fq 'debug) apk_variant=debug; test_fault_hooks=ON ;;' "$build_script"
+grep -Fq 'apk_output_path="$apk_output_dir/sakamoto-runtime-$apk_variant.apk"' "$build_script"
 grep -Fq 'mv -fT -- "$signed_apk" "$apk_output_path"' "$build_script"
 if grep -Fq 'mv -f -- "$signed_apk" "$apk_output_path"' "$build_script"; then
   echo "APK publication permits target-directory nesting" >&2
@@ -56,6 +57,7 @@ test -f "$product_manifest"
 grep -Fxq 'schema=sakamoto-android-product-stage/v1' "$product_manifest"
 grep -Fxq 'abi=arm64-v8a' "$product_manifest"
 grep -Fxq 'androidApi=31' "$product_manifest"
+grep -Fxq 'testFaultHooks=ON' "$product_manifest"
 pinned_revision="$(tr -d '[:space:]' < "$repo_root/src/product/vpp/pinned-vpp-revision.txt")"
 grep -Fxq "vppRevision=$pinned_revision" "$product_manifest"
 grep -Fxq 'vppBinary=lib/arm64-v8a/libvpp_runtime.so' "$product_manifest"
@@ -164,6 +166,7 @@ test "$native_entry_count" -eq 12
 
 tampered_stage="$work_dir/tampered-product-stage"
 cp -a -- "$product_stage" "$tampered_stage"
+chmod u+w -- "$tampered_stage/lib/arm64-v8a/libvnet.so"
 printf 'tampered\n' >>"$tampered_stage/lib/arm64-v8a/libvnet.so"
 if run_apk "$tampered_stage" "$work_dir/tampered-output" \
     "$work_dir/tampered-version-code" "$work_dir/tampered.log"; then
@@ -227,6 +230,7 @@ fi
 
 invalid_stage="$work_dir/invalid-stage"
 cp -a "$product_stage" "$invalid_stage"
+chmod u+w -- "$invalid_stage/.sakamoto-android-product-stage"
 printf '%s\n' wrong-stage >"$invalid_stage/.sakamoto-android-product-stage"
 invalid_output="$work_dir/invalid-output"
 if run_apk "$invalid_stage" "$invalid_output" "$work_dir/invalid-version-code" \

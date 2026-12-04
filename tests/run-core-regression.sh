@@ -69,7 +69,7 @@ run_host() {
     )
     local test_pattern
     test_pattern="$(IFS='|'; printf '%s' "${native_tests[*]}|${contracts[*]}")"
-    CARGO_TARGET_DIR="$PWD/$host_build/cargo-target" cargo test --locked -p sakamoto-product-core
+    CARGO_TARGET_DIR="$PWD/$host_build/cargo-target" cargo test --locked -p sakamoto-product-core --features test-fault-hooks
     cmake --build "$host_build" --parallel --target "${native_tests[@]}"
     ctest --test-dir "$host_build" --output-on-failure --no-tests=error -R "^($test_pattern)$"
     bash tests/android/s54-root-permission-boundary-contract-test.sh

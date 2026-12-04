@@ -762,6 +762,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-verdict-batch-") as folder:
                         "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
                         "-fno-sanitize-recover=all",
                         "-DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT=1",
+                        "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1",
                         *mode_flags,
                         "-I", str(PRODUCT), "-I", str(ROOT / "src/product/include"),
                         str(fixture), "-o", str(path / "fixture")], check=True, timeout=30)

@@ -25,7 +25,6 @@ public final class RuntimeControlFdClient {
     public static final String VPN_UDP6_TRANSPORT_ATTACH = "VPN_UDP6_TRANSPORT.ATTACH";
     public static final String VPN_TCP_TRANSPORT_ATTACH = "VPN_TCP_TRANSPORT.ATTACH";
     public static final String VPN_TCP6_TRANSPORT_ATTACH = "VPN_TCP6_TRANSPORT.ATTACH";
-    public static final String VPN_FAULT_CLOSE_TUN = "VPN_FAULT.CLOSE_TUN";
     private static final int CONTROL_SOCKET_TIMEOUT_MILLIS = 2500;
     private static final int CONTROL_MAX_PAYLOAD_BYTES = 1024 * 1024;
 

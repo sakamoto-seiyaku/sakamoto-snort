@@ -70,7 +70,7 @@ frozen evidence for its own source closure.
 ## Limits and retained failed attempts
 
 - **Host-evidence ON remains unbuildable on the current pin.** Its existing
-  `product_packet_fragment_graph.inc` requires removed
+  [fragment fixture](../../tests/host/fixtures/product_packet_fragment_graph.inc) requires removed
   `ip4_full_reass_custom_*` / `ip6_full_reass_custom_*` interfaces. Compiling the
   original and reorganized translation units produces the same 12 errors,
   retained in `host-evidence-before-compile.log` and

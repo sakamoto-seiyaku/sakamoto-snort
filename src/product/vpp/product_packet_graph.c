@@ -295,7 +295,9 @@ typedef struct
 #else
   u32 primary_frame_queue;
   u32 completion_return_frame_queue;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   u32 misroute_next;
+#endif
   u32 primary_credit_limit, primary_ring_slots, completion_ring_slots;
   u32 completion_pending_returns;
   u64 primary_published, primary_received, primary_rejected;
@@ -1195,8 +1197,6 @@ product_mark_handoff_rejected (product_packet_graph_main_t *graph,
 
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 extern vlib_node_registration_t product_packet_test_ingress_node;
-#endif
-#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 #include "product_packet_fragment_graph.inc"
 #endif
 
@@ -1311,12 +1311,14 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
       clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
       return 0;
     }
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (graph->misroute_next)
     {
       graph->misroute_next = 0;
       target = vm->thread_index; /* Explicit fault: do not rewrite owner. */
       metadata->state_bits |= PRODUCT_META_TRACE;
     }
+#endif
   metadata->state_bits |= PRODUCT_META_HANDOFF_CREDIT;
   product_metadata_store (vlib_get_buffer (vm, bi), metadata);
   if (metadata->state_bits & PRODUCT_META_TRACE)
@@ -2181,7 +2183,9 @@ VLIB_REGISTER_NODE (product_packet_completion_retry_node) = {
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 extern vlib_node_registration_t product_packet_origin_completion_node;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static u32 product_completion_probe_frame_queue;
+#endif
 #include "product_packet_reassembly_graph.inc"
 #endif
 
@@ -2659,7 +2663,7 @@ int
 product_packet_graph_replay_completion (vlib_main_t *vm,
                                         const product_packet_completion_frame_t *completion)
 {
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   u32 bi, failed;
   u16 thread;
@@ -2741,7 +2745,9 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   clib_memset (graph->policy_hold_next_us, 0, sizeof (graph->policy_hold_next_us));
   graph->lifecycle_completion_frames = 0;
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   graph->misroute_next = 0;
+#endif
   product_capacity_configure_empty (graph,
     product_packet_graph_default_handoff_credits (adapter_kind), 64, 128);
   graph->primary_published = graph->primary_received = graph->primary_rejected = 0;
@@ -2939,6 +2945,7 @@ product_packet_graph_flow_pools_reset (product_packet_graph_main_t *graph)
             &graph->flow_pools[worker], (u16) worker, product_packet_graph_worker_count (),
             graph->generation, graph->flow_capacity) != PRODUCT_FLOW_ENTRY_STATUS_OK)
         goto failed;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       /* Host Product startup probe: force failure only after real per-owner
        * storage has been obtained, so rollback is exercised before capture. */
       const char *enabled = getenv ("SAKAMOTO_PRODUCT_HOST_STARTUP_FAULTS");
@@ -2950,6 +2957,7 @@ product_packet_graph_flow_pools_reset (product_packet_graph_main_t *graph)
           clib_warning ("Product injected per-owner startup failure after owner=%u", worker);
           goto failed;
         }
+#endif
     }
   if (!product_flow_end_start (graph->generation, graph->flow_pools,
                                product_packet_graph_worker_count ()))
@@ -3183,8 +3191,10 @@ product_packet_graph_flow_observe (
   product_flow_entry_observation_t observation = { 0 };
   u8 stage_verdict = evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP
     ? PRODUCT_FLOW_ENTRY_VERDICT_DROP : PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (stage_verdict == PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT)
     product_flow_end_before_observe (vm);
+#endif
   /* A HEV return can arrive after its old app's FlowEntry was retired.
    * It can still reach TUN, but it cannot create a new app flow; only a
    * device-origin packet may establish the replacement incarnation. */
@@ -4173,7 +4183,7 @@ product_packet_graph_policy_stage_snapshot (
   if (!lease->policy_owner_ready)
     return PRODUCT_PACKET_ORDER_VIOLATION;
 
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
   if (snapshot->hold_us)
     {
       u64 begin = product_packet_event_clock_ns ();
@@ -4880,9 +4890,11 @@ product_packet_graph_policy_on_owner (
     &snapshot, &dns_response, &dns_response_observed);
   if (worker)
     {
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       snapshot.hold_us = __atomic_exchange_n (
         &graph->policy_hold_next_us[vlib_get_worker_index (vm->thread_index)], 0,
         __ATOMIC_SEQ_CST);
+#endif
       worker->acquired++;
       worker->generation = snapshot.identity.generation;
       worker->revision = snapshot.identity.revision;
@@ -5268,6 +5280,7 @@ product_packet_graph_submit_external (vlib_main_t *vm, u32 buffer_index,
 #endif
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static clib_error_t *
 product_capacity_cli (vlib_main_t *vm, unformat_input_t *input,
                        vlib_cli_command_t *command)
@@ -5321,6 +5334,7 @@ VLIB_CLI_COMMAND (product_primary_misroute_command, static) = {
   .path = "product primary misroute-next", .function = product_primary_misroute_cli,
 };
 
+#endif
 static clib_error_t *
 product_primary_status_cli (vlib_main_t *vm, unformat_input_t *input,
                             vlib_cli_command_t *command)
@@ -5704,6 +5718,7 @@ VLIB_CLI_COMMAND (product_policy_publish_command, static) = {
   .function = product_policy_publish_cli, .is_mp_safe = 1,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static clib_error_t *
 product_policy_hold_cli (vlib_main_t *vm, unformat_input_t *input,
                          vlib_cli_command_t *command)
@@ -5723,6 +5738,7 @@ VLIB_CLI_COMMAND (product_policy_hold_command, static) = {
   .path = "product policy hold-next", .function = product_policy_hold_cli, .is_mp_safe = 1,
 };
 
+#endif
 static clib_error_t *
 product_packet_trace_limit_cli (vlib_main_t *vm, unformat_input_t *input,
                                vlib_cli_command_t *command)
@@ -5749,6 +5765,7 @@ VLIB_CLI_COMMAND (product_packet_trace_limit_command, static) = {
   .path = "product packet-trace limit", .function = product_packet_trace_limit_cli,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 /* Test-only ingress accepts bounded caller-supplied bytes. It never makes an
  * NFQUEUE obligation or publishes transport readiness. */
 static u32 product_metadata_injection_frame_queue;
@@ -5995,8 +6012,9 @@ VLIB_CLI_COMMAND (product_metadata_check_command, static) = {
   .path = "product metadata check", .function = product_metadata_check_cli,
 };
 #endif
+#endif
 
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
 #include "product_flow_collision_check.inc"
 #endif
 
@@ -6033,7 +6051,7 @@ product_packet_graph_init (vlib_main_t *vm)
   graph->ingress_frame_queue =
     vlib_frame_queue_main_init (product_packet_test_ingress_node.index, 0);
 #endif
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
   product_metadata_injection_frame_queue =
     vlib_frame_queue_main_init (product_packet_admit_node.index, 64);
   product_completion_probe_frame_queue =

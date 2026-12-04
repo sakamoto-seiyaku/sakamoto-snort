@@ -13,6 +13,11 @@ source_manifest="$repo_root/src/product/vpp/product-vpp-artifact.properties"
 expected_revision="$(tr -d '[:space:]' < "$pin_file")"
 stage_raw="${VPP_HOST_STAGE_DIR:-}"
 host_evidence="${SAKAMOTO_PRODUCT_HOST_EVIDENCE:-OFF}"
+test_fault_hooks="${SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS:-OFF}"
+if [[ "$test_fault_hooks" != ON && "$test_fault_hooks" != OFF ]]; then
+  echo "SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS must be ON or OFF" >&2
+  exit 2
+fi
 root_batch_experiment="${SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT:-ON}"
 root_verdict_batch_experiment="${SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT:-$root_batch_experiment}"
 root_verdict_sender_default=sendmmsg
@@ -281,6 +286,7 @@ product_configure_cached "$plugin_build" \
   -DVPP_VAPI_CPP_GEN="$vpp_vapi_cpp_gen" \
   -DSAKAMOTO_PRODUCT_VPP_SOURCE_TREE_SHA256="$source_tree_sha256" \
   -DSAKAMOTO_PRODUCT_HOST_EVIDENCE="$host_evidence" \
+  -DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS="$test_fault_hooks" \
   -DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT="$root_batch_experiment" \
   -DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT="$vpn_udp_batch_experiment" \
   -DSAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT="$vpn_tcp_batch_experiment" \

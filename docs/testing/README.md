@@ -11,6 +11,16 @@ For routine regression, run `tests/run-core-regression.sh --host` and
 and artifact overrides. Host contract results and Pixel smoke results are
 separate; neither is a release gate.
 
+Use a [Debug APK](../../app/android-runtime/README.md) for device suites that
+drive `DebugControlActivity` or its probes. Host Rust integration tests that
+scale retention limits use `cargo test -p sakamoto-product-core --features
+test-fault-hooks` (included in `--host`). Host VPP qualification tools that
+exercise fault injection must explicitly set
+`SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=ON` when running the
+[Host artifact builder](../../tools/product/build-host-artifact.sh).
+The Host ABI fixture and historical graph sources live in
+[`tests/host/fixtures/`](../../tests/host/fixtures/).
+
 Use the [current capability map](../current/README.md) to choose a dated report
 for broader qualification. Paths into `build-output/` in dated reports are
 local evidence identifiers, not files distributed with the repository. Older

@@ -11,33 +11,19 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/../.." && pwd)"
 
-export ADB="${repo_root}/dev/adb"
-source "${repo_root}/dev/dev-android-device-lib.sh"
-
 PACKAGE="${PACKAGE:-com.sakamoto.snort.androidruntime}"
 ACTIVITY="${ACTIVITY:-${PACKAGE}/.DebugControlActivity}"
 RESULTS_ROOT="${RESULTS_ROOT:-${repo_root}/build-output/s70-profile-lifecycle-matrix}"
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
 RESULT_DIR="${RESULT_DIR:-${RESULTS_ROOT}/${RUN_ID}}"
 S70_APK_VARIANT="${S70_APK_VARIANT:-${ANDROID_RUNTIME_APK_VARIANT:-debug}}"
-case "$S70_APK_VARIANT" in
-  debug)
-    APK="${APK:-${repo_root}/app/android-runtime/build/outputs/sakamoto-runtime-debug.apk}"
-    S70_BUILD_SCRIPT="${S70_BUILD_SCRIPT:-app/android-runtime/scripts/build-debug-apk.sh}"
-    ;;
-  release-candidate)
-    APK="${APK:-${repo_root}/app/android-runtime/build/outputs/sakamoto-runtime-release-candidate.apk}"
-    S70_BUILD_SCRIPT="${S70_BUILD_SCRIPT:-app/android-runtime/scripts/build-release-candidate-apk.sh}"
-    ;;
-  final-release)
-    APK="${APK:-${repo_root}/app/android-runtime/build/outputs/sakamoto-runtime-release.apk}"
-    S70_BUILD_SCRIPT="${S70_BUILD_SCRIPT:-app/android-runtime/scripts/build-final-release-apk.sh}"
-    ;;
-  *)
-    echo "unsupported S70_APK_VARIANT: $S70_APK_VARIANT" >&2
-    exit 1
-    ;;
-esac
+if [[ "$S70_APK_VARIANT" != debug ]]; then
+  echo "S70 requires the Debug APK (DebugControlActivity); got variant: $S70_APK_VARIANT" >&2
+  exit 1
+fi
+explicit_apk="${APK:-}"
+APK="${explicit_apk:-${repo_root}/app/android-runtime/build/outputs/sakamoto-runtime-debug.apk}"
+S70_BUILD_SCRIPT="${S70_BUILD_SCRIPT:-app/android-runtime/scripts/build-debug-apk.sh}"
 S70_BUILD_APK="${S70_BUILD_APK:-1}"
 S70_INSTALL_APK="${S70_INSTALL_APK:-1}"
 S70_CLEANUP_ON_EXIT="${S70_CLEANUP_ON_EXIT:-1}"
@@ -50,6 +36,28 @@ PROFILE_PREFERENCE_PATH="files/selected-runtime-profile"
 UI_DUMP="/data/local/tmp/s70-ui-$$.xml"
 rule_backup=""
 profile_backup=""
+
+require_debug_apk() {
+  local aapt2="${SAKAMOTO_ANDROID_AAPT2:-/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/aapt2}"
+  local badging
+  [[ -f "$APK" ]] || {
+    echo "missing APK: $APK" >&2
+    return 1
+  }
+  if ! badging="$("$aapt2" dump badging "$APK")"; then
+    echo "S70 cannot inspect APK manifest: $APK" >&2
+    return 1
+  fi
+  if ! grep -Fq "launchable-activity: name='${PACKAGE}.DebugControlActivity'" <<<"$badging"; then
+    echo "S70 requires the Debug APK: DebugControlActivity is absent from the APK launcher manifest: $APK" >&2
+    return 1
+  fi
+}
+
+# Check a supplied artifact before building, logging, or initializing adb.
+if [[ -n "$explicit_apk" ]]; then
+  require_debug_apk
+fi
 
 mkdir -p "$RESULT_DIR"
 if [[ "${S70_MATRIX_LOGGING:-0}" != "1" ]]; then
@@ -353,8 +361,6 @@ cleanup() {
   fi
   exit "$result"
 }
-trap cleanup EXIT
-
 start_profile() {
   local profile="$1"
   local out_dir="$2"
@@ -397,11 +403,9 @@ pause_runtime() {
 }
 
 section "matrix_contract"
-require_adb_device
 kv "matrix" "SAKAMOTO-70-profile-lifecycle"
 kv "resultDir" "${RESULT_DIR#${repo_root}/}"
 kv "adbWrapper" "./dev/adb"
-kv "device" "$(adb_target_desc)"
 kv "package" "$PACKAGE"
 kv "activity" "$ACTIVITY"
 kv "apkVariant" "$S70_APK_VARIANT"
@@ -414,10 +418,14 @@ if [[ "$S70_BUILD_APK" == "1" ]]; then
     >"${RESULT_DIR}/build-apk.log" 2>&1
   kv "build.result" "PASS"
 fi
-[[ -f "$APK" ]] || {
-  echo "missing APK: $APK" >&2
-  exit 1
-}
+if [[ -z "$explicit_apk" || "$S70_BUILD_APK" == "1" ]]; then
+  require_debug_apk
+fi
+export ADB="${repo_root}/dev/adb"
+source "${repo_root}/dev/dev-android-device-lib.sh"
+require_adb_device
+kv "device" "$(adb_target_desc)"
+trap cleanup EXIT
 kv "apk" "${APK#${repo_root}/}"
 kv "apk.sha256" "$(sha256sum "$APK" | awk '{print $1}')"
 if [[ "$S70_INSTALL_APK" == "1" ]]; then
@@ -593,43 +601,23 @@ fault_pid="$(vpp_pid)"
 fault_generation="$(printf '%s\n' "$fault_state" | snapshot_value_from generation)"
 assert_live_rule_preserved "$fault_generation" "$RESULT_DIR/fault-start/rule.after-pause"
 kv "pause.lastSuccessfulPolicyPreserved" "PASS"
-if [[ "$S70_APK_VARIANT" != "debug" ]]; then
-  # runtimeCleanupFault is a debug fault-injection seam. Non-debug APKs
-  # still prove the user-facing lifecycle path here, but must not depend on
-  # debug-only injected cleanup failures.
-  stop_runtime "${RESULT_DIR}/cleanup-fault/non-debug-stop" >/dev/null
-  mkdir -p "${RESULT_DIR}/cleanup-fault"
-  assert_pid_gone "$fault_pid" "${RESULT_DIR}/cleanup-fault/root-pid.after-non-debug-stop"
-  assert_no_tun0_residue "${RESULT_DIR}/cleanup-fault/tun0.after-non-debug-stop"
-  assert_no_native_residue "${RESULT_DIR}/cleanup-fault/native-residue.after-non-debug-stop"
-  if [[ "$S70_APK_VARIANT" == "final-release" ]]; then
-    kv "reason.cleanupFault" "debug_fault_injection_skipped_final_release"
-    kv "cleanupFault.finalReleaseNormalStop" "PASS"
-    kv "cleanupFault.result" "SKIPPED_FINAL_RELEASE"
-  else
-    kv "reason.cleanupFault" "debug_fault_injection_skipped_release_candidate"
-    kv "cleanupFault.releaseCandidateNormalStop" "PASS"
-    kv "cleanupFault.result" "SKIPPED_RELEASE_CANDIDATE"
-  fi
-else
-  adb_cmd shell am start -n "$ACTIVITY" --ez runtimeCleanupFault true \
-    >"${RESULT_DIR}/cleanup-fault.enable.intent.log" 2>&1
-  adb_cmd shell am start -n "$ACTIVITY" --ez runtimeStop true \
-    >"${RESULT_DIR}/cleanup-fault.stop.intent.log" 2>&1
-  wait_for_snapshot "${RESULT_DIR}/cleanup-fault.snapshot.error" 20 \
-    "state=error" "errorCode=cleanup_failed" "mayBeActive=true" \
-    || {
-      cat "${RESULT_DIR}/cleanup-fault.snapshot.error" >&2
-      exit 1
-    }
-  disable_cleanup_fault
-  adb_cmd shell am start -n "$ACTIVITY" --ez runtimeStop true \
-    >"${RESULT_DIR}/cleanup-fault.recover-stop.intent.log" 2>&1 || true
-  mkdir -p "${RESULT_DIR}/cleanup-fault"
-  assert_pid_gone "$fault_pid" "${RESULT_DIR}/cleanup-fault/root-pid.after-recover-stop"
-  kv "reason.cleanupFault" "cleanup_failed"
-  kv "cleanupFault.result" "PASS"
-fi
+adb_cmd shell am start -n "$ACTIVITY" --ez runtimeCleanupFault true \
+  >"${RESULT_DIR}/cleanup-fault.enable.intent.log" 2>&1
+adb_cmd shell am start -n "$ACTIVITY" --ez runtimeStop true \
+  >"${RESULT_DIR}/cleanup-fault.stop.intent.log" 2>&1
+wait_for_snapshot "${RESULT_DIR}/cleanup-fault.snapshot.error" 20 \
+  "state=error" "errorCode=cleanup_failed" "mayBeActive=true" \
+  || {
+    cat "${RESULT_DIR}/cleanup-fault.snapshot.error" >&2
+    exit 1
+  }
+disable_cleanup_fault
+adb_cmd shell am start -n "$ACTIVITY" --ez runtimeStop true \
+  >"${RESULT_DIR}/cleanup-fault.recover-stop.intent.log" 2>&1 || true
+mkdir -p "${RESULT_DIR}/cleanup-fault"
+assert_pid_gone "$fault_pid" "${RESULT_DIR}/cleanup-fault/root-pid.after-recover-stop"
+kv "reason.cleanupFault" "cleanup_failed"
+kv "cleanupFault.result" "PASS"
 # The cleanup-fault section intentionally exercises an erroring stop through
 # the visible Activity. Start the crash/restart section from a fresh Activity
 # launch so a delivered top-instance intent cannot hide the lifecycle request.

@@ -213,7 +213,7 @@ final class VpnSocketBroker implements AutoCloseable {
 
     void expectStop() { stopping = true; }
 
-    private void closeChannel() {
+    void closeChannel() {
         // LocalSocket.close() alone does not cancel a concurrent blocking
         // recvmsg: that syscall retains the socket's file reference. Shutdown
         // wakes both read/write first, including the broker-failure path.
@@ -221,10 +221,6 @@ final class VpnSocketBroker implements AutoCloseable {
         try { channel.shutdownOutput(); } catch (IOException ignored) { }
         try { channel.close(); } catch (IOException ignored) { }
     }
-
-    // Called only by the debuggable generation-owned lifecycle fault seam.
-    // Do not set stopping: both peers must observe a genuine channel failure.
-    void failChannelForTest() { closeChannel(); }
 
     static boolean awaitExit(Thread worker, long timeoutMillis) {
         if (Thread.currentThread() == worker || timeoutMillis <= 0) return false;

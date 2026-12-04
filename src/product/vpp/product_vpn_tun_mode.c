@@ -22,10 +22,12 @@ void product_vpn_tun_mode_init(void) {
     const char *product = getenv("SAKAMOTO_PRODUCT_VPN_PRODUCT");
     if (product && strcmp(product, "1") == 0) {
       selected = MODE_PRODUCT_VPN;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     } else {
       const char *validation = getenv("SAKAMOTO_PRODUCT_VPN_GRAPH_VALIDATION");
       if (validation && strcmp(validation, "1") == 0)
         selected = MODE_GRAPH_VALIDATION;
+#endif
     }
   }
   mode = selected;

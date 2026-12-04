@@ -15,6 +15,13 @@ bridge_source="$repo_root/src/product/native/sakamoto_product_vapi.c"
 jni_source="$repo_root/app/android-runtime/src/main/native/sakamoto_product_core_jni.c"
 plugin_build_name="product_core_plugin.so"
 plugin_name="libproduct_core_plugin.so"
+build_variant="${ANDROID_RUNTIME_BUILD_VARIANT:-debug}"
+case "$build_variant" in
+  debug) apk_variant=debug; test_fault_hooks=ON ;;
+  release-candidate) apk_variant=release-candidate; test_fault_hooks=OFF ;;
+  final-release) apk_variant=release; test_fault_hooks=OFF ;;
+  *) echo "Unsupported Android runtime build variant: $build_variant" >&2; exit 2 ;;
+esac
 root_batch_experiment="${SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT:-ON}"
 root_verdict_batch_experiment="${SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT:-$root_batch_experiment}"
 root_verdict_sender_default=sendmmsg
@@ -340,6 +347,7 @@ build_native_stage() {
   local rust_dynamic
   local jni_dynamic
   local -a cmake_args
+  local -a cargo_features=()
 
   [[ -f "$product_source_manifest" ]] || \
     die "product artifact source manifest is missing"
@@ -608,6 +616,7 @@ build_native_stage() {
     -B "$plugin_build"
     -G Ninja
     -DCMAKE_BUILD_TYPE=Release
+    "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=$test_fault_hooks"
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain_file"
     "-DANDROID_STL=c++_static"
     -DANDROID_ABI=arm64-v8a
@@ -671,7 +680,10 @@ build_native_stage() {
   export SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$stage_dir/lib"
   export SAKAMOTO_PRODUCT_VAPI_REQUIRED=1
   export CARGO_TARGET_DIR="$build_root/cargo-target"
-  cargo build --release -p sakamoto-product-core --lib --target "$android_target"
+  if [[ "$test_fault_hooks" == ON ]]; then
+    cargo_features=(--features test-fault-hooks)
+  fi
+  cargo build --release -p sakamoto-product-core --lib --target "$android_target" "${cargo_features[@]}"
   cargo_target_dir="$build_root/cargo-target"
   rust_library="$cargo_target_dir/$android_target/release/libsakamoto_product_core.so"
   [[ -f "$rust_library" ]] || die "Android Product Core artifact was not produced"
@@ -838,6 +850,7 @@ productPlugin=lib/arm64-v8a/$plugin_name
 quicCrypto=mbedtls-3.6.7-aes-gcm-sha256-static-c
 domainMatcher=valkey-rax-05a9c29c62538519d870d6512978f80ac58a758f-vpp-fallible
 quicVersion=1
+testFaultHooks=$test_fault_hooks
 rootBatchExperiment=$root_batch_experiment
 vpnUdpBatchExperiment=$vpn_udp_batch_experiment
 vpnTcpBatchExperiment=$vpn_tcp_batch_experiment
@@ -952,6 +965,8 @@ PY
 build_apk_only() {
   local product_stage_input="$stage_only_product_stage_input"
   local product_stage
+  local product_stage_lock
+  local product_stage_lock_fd
   local product_marker
   local product_manifest
   local vpp_patch_series_count
@@ -987,7 +1002,11 @@ build_apk_only() {
   local apk_output_dir
   local apk_output_path
   local apk_build_dir
-  local java_source_dir="$repo_root/app/android-runtime/src/main/java"
+  local source_sets="$repo_root/app/android-runtime/src"
+  local manifest_input="$source_sets/main/AndroidManifest.xml"
+  local -a java_source_dirs=("$source_sets/main/java")
+  local -a apk_cache_variant=()
+  local -a signing_args
   local classes_dir
   local dex_dir
   local payload_root
@@ -1026,8 +1045,12 @@ build_apk_only() {
 
   [[ -n "$product_stage_input" ]] || \
     die "apk-only requires an explicit product stage"
-  product_stage="$(realpath -e -- "$product_stage_input" 2>/dev/null)" || \
-    die "product stage directory cannot be canonicalized: $product_stage_input"
+  # Use the publisher's sibling lock, which survives atomic stage replacement.
+  product_stage="$product_stage_input"
+  product_stage_lock="$(dirname -- "$product_stage")/.$(basename -- "$product_stage").lock"
+  [[ ! -L "$product_stage_lock" ]] || die "product stage lock path is a symlink"
+  exec {product_stage_lock_fd}>>"$product_stage_lock" || die "cannot open product stage lock"
+  flock -s "$product_stage_lock_fd" || die "cannot acquire shared product stage lock"
   [[ -d "$product_stage" && ! -L "$product_stage" ]] || \
     die "product stage directory is not a real directory: $product_stage"
   case "${product_stage,,}" in
@@ -1054,6 +1077,7 @@ build_apk_only() {
   require_product_manifest_line "abi=arm64-v8a"
   require_product_manifest_line "androidApi=$android_api"
   require_product_manifest_line "vppRevision=$expected_revision"
+  require_product_manifest_line "testFaultHooks=$test_fault_hooks"
   # Older qualified stages predate these optional experiment fields and are OFF.
   local staged_batch staged_verdict_batch staged_verdict_mode staged_qualification staged_vpn_udp_batch staged_vpn_tcp_batch staged_vpn_large_segment
   staged_vpn_udp_batch="$(sed -n 's/^vpnUdpBatchExperiment=//p' "$product_manifest")"
@@ -1234,8 +1258,21 @@ build_apk_only() {
   [[ -x "$d8" ]] || die "Android d8 is missing: $d8"
   [[ -x "$zipalign" ]] || die "Android zipalign is missing: $zipalign"
   [[ -f "$apksigner_jar" ]] || die "Android apksigner is missing: $apksigner_jar"
-  [[ -f "$debug_key" && -f "$debug_cert" ]] || \
-    die "Android debug signing key or certificate is missing"
+  if [[ "$build_variant" == final-release ]]; then
+    : "${ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE:?missing final release signing keystore}"
+    : "${ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS:?missing final release signing alias}"
+    : "${ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE:?missing final release store password file}"
+    signing_args=(--ks "$ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE"
+      --ks-key-alias "$ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS"
+      --ks-pass "file:$ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE")
+    if [[ -n "${ANDROID_RUNTIME_RELEASE_KEY_PASS_FILE:-}" ]]; then
+      signing_args+=(--key-pass "file:$ANDROID_RUNTIME_RELEASE_KEY_PASS_FILE")
+    fi
+  else
+    [[ -f "$debug_key" && -f "$debug_cert" ]] || \
+      die "Android debug signing key or certificate is missing"
+    signing_args=(--key "$debug_key" --cert "$debug_cert")
+  fi
   [[ -x "$llvm_readelf" ]] || die "Android LLVM readelf is missing: $llvm_readelf"
   # Resolve every JDK tool from the java.home reported by one selected Java.
   # Mixing PATH entries can silently pair different JDK releases and make the
@@ -1280,8 +1317,8 @@ build_apk_only() {
   mkdir -p -- "$apk_output_dir"
   apk_output_dir="$(realpath -e -- "$apk_output_dir" 2>/dev/null)" || \
     die "APK output directory cannot be resolved: $apk_output_input"
-  apk_output_path="$apk_output_dir/sakamoto-runtime-debug.apk"
-  apk_build_dir="$(mktemp -d "$apk_output_dir/.sakamoto-runtime-debug.build.XXXXXX")"
+  apk_output_path="$apk_output_dir/sakamoto-runtime-$apk_variant.apk"
+  apk_build_dir="$(mktemp -d "$apk_output_dir/.sakamoto-runtime-$apk_variant.build.XXXXXX")"
   apk_cleanup_dir="$apk_build_dir"
   cleanup_apk_build() {
     if [[ -n "$apk_cleanup_dir" && -e "$apk_cleanup_dir" ]]; then
@@ -1307,7 +1344,16 @@ build_apk_only() {
   cat "$repo_root/third_party/cares/README.md" \
       "$repo_root/third_party/cares/upstream/LICENSE.md" > "$payload_assets/product-dns-notices.txt"
 
-  mapfile -t java_sources < <(find "$java_source_dir" -type f -name '*.java' -print | sort)
+  if [[ "$build_variant" == debug ]]; then
+    java_source_dirs+=("$source_sets/debug/java")
+    python3 "$repo_root/app/android-runtime/scripts/merge-debug-manifest.py" \
+      "$manifest_input" "$source_sets/debug/AndroidManifest.xml" "$apk_build_dir/AndroidManifest.xml"
+    manifest_input="$apk_build_dir/AndroidManifest.xml"
+  else
+    java_source_dirs+=("$source_sets/release/java")
+    apk_cache_variant=(--input sourceSet=release)
+  fi
+  mapfile -t java_sources < <(find "${java_source_dirs[@]}" -type f -name '*.java' -print | sort)
   ((${#java_sources[@]} > 0)) || die "Android Java source tree is empty"
   [[ -f "$java_home/lib/modules" ]] || \
     die "JDK module image is missing from java.home: $java_home/lib/modules"
@@ -1321,13 +1367,17 @@ build_apk_only() {
   source "$repo_root/tools/product/build-cache.sh"
   product_open_build_cache apk "$apk_output_dir" \
     --input "androidApi=$android_api" --input "javaCompatibility=8" \
+    "${apk_cache_variant[@]}" \
     --file "androidJar=$android_jar" --file "jdkModules=$java_home/lib/modules" \
     --file "java=$java_bin" --file "javac=$javac_bin" --file "d8=$d8_identity"
   bytecode_cache="$product_build_cache_dir/bytecode"
   classes_dir="$bytecode_cache/classes"
   dex_dir="$bytecode_cache/dex"
   bytecode_state_command=(python3 "$repo_root/tools/product/apk-bytecode-cache.py"
-    --cache "$bytecode_cache" --sources "$java_source_dir" --pipeline "${BASH_SOURCE[0]}")
+    --cache "$bytecode_cache" --pipeline "${BASH_SOURCE[0]}")
+  for java_source_dir in "${java_source_dirs[@]}"; do
+    bytecode_state_command+=(--sources "$java_source_dir")
+  done
   if "${bytecode_state_command[@]}" check; then
     echo "bytecodeCompile=reuse"
   else
@@ -1381,12 +1431,12 @@ build_apk_only() {
   fi
 
   "$aapt2" link -o "$apk_build_dir/unsigned.apk" \
-    --manifest "$repo_root/app/android-runtime/src/main/AndroidManifest.xml" \
+    --manifest "$manifest_input" \
     -I "$android_jar" \
     --min-sdk-version "$android_api" \
     --target-sdk-version "$target_api" \
     --version-code "$version_code" \
-    --version-name debug \
+    --version-name "$apk_variant" \
     -A "$payload_assets"
   unsigned_apk="$apk_build_dir/unsigned-with-libs.apk"
   cp -a -- "$apk_build_dir/unsigned.apk" "$unsigned_apk"
@@ -1415,6 +1465,7 @@ build_apk_only() {
     [[ "$elf_header" == *AArch64* ]] || \
       die "product stage native library is not AArch64: $native_library"
   done
+  exec {product_stage_lock_fd}>&-
   (
     cd "$payload_root"
     "$zip_bin" -q -r "$unsigned_apk" lib
@@ -1424,7 +1475,7 @@ build_apk_only() {
   "$zipalign" -f -p 4 "$unsigned_apk" "$aligned_apk"
   signed_apk="$apk_build_dir/signed.apk"
   "$java_bin" -jar "$apksigner_jar" sign \
-    --key "$debug_key" --cert "$debug_cert" --out "$signed_apk" "$aligned_apk"
+    "${signing_args[@]}" --out "$signed_apk" "$aligned_apk"
   "$java_bin" -jar "$apksigner_jar" verify --verbose --print-certs "$signed_apk" \
     >/dev/null
   mv -fT -- "$signed_apk" "$apk_output_path"

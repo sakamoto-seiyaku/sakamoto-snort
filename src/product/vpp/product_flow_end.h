@@ -57,6 +57,8 @@ int product_flow_end_consume (vlib_main_t *vm, vlib_node_runtime_t *node,
                               u32 buffer_index);
 void product_flow_end_terminal (vlib_main_t *vm, vlib_node_runtime_t *node,
                                 u32 buffer_index);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 void product_flow_end_before_observe (vlib_main_t *vm);
+#endif
 
 #endif

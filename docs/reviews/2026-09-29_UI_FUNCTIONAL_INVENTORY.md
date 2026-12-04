@@ -171,7 +171,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 
 ### G. 健康、恢复与诊断
 
-主要依据：[T28](../interfaces/T28_DASHBOARD_QUERY.md)、[Root 恢复](../testing/2026-09-28_ROOT_NFQUEUE_RECOVERY.md)、[S289](../testing/2026-09-28_S289_VPN_NORMAL_START.md)、[RuntimeService](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java)、[诊断导出](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ReleaseDiagnosticsExport.java)。
+主要依据：[T28](../interfaces/T28_DASHBOARD_QUERY.md)、[Root 恢复](../testing/2026-09-28_ROOT_NFQUEUE_RECOVERY.md)、[S289](../testing/2026-09-28_S289_VPN_NORMAL_START.md)、[RuntimeService](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java)、[诊断导出](../../app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime/ReleaseDiagnosticsExport.java)。
 
 | 编号 | 用户功能 | 当前能力与界面接入 | 旧原型对应 | 设计所需处理 |
 | --- | --- | --- | --- | --- |
@@ -184,7 +184,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 
 ### H. 产品设置与扩展设计
 
-判断范围为当前 `app/android-runtime`、Rust 产品控制面和 C/VPP 主线；不是对相邻旧 App 全部功能的判断。依据：[Android manifest](../../app/android-runtime/src/main/AndroidManifest.xml)、[DebugControlActivity](../../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/DebugControlActivity.java)、[当前存储](../../crates/product-core/src/observation_store.rs)、[统一规格范围](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)。
+判断范围为当前 `app/android-runtime`、Rust 产品控制面和 C/VPP 主线；不是对相邻旧 App 全部功能的判断。依据：[Android manifest](../../app/android-runtime/src/main/AndroidManifest.xml)、[Debug overlay](../../app/android-runtime/src/debug/AndroidManifest.xml)、[DebugControlActivity](../../app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime/DebugControlActivity.java)、[当前存储](../../crates/product-core/src/observation_store.rs)、[统一规格范围](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)。
 
 | 编号 | 功能或设想 | 当前判断 | 旧原型对应 / 后续设计含义 |
 | --- | --- | --- | --- |

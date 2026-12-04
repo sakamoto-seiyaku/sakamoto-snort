@@ -19,7 +19,8 @@ a = p.parse_args(); out = a.output.resolve(); out.mkdir(parents=True, exist_ok=F
 old = json.loads(a.native_build.read_text())
 current = chain.source_files()
 changed = [name for name in current.keys() | old["files"].keys() if current.get(name) != old["files"].get(name)]
-assert changed and all(name.startswith("app/android-runtime/src/main/java/") and name.endswith(".java") for name in changed), changed
+java_sources = ("app/android-runtime/src/main/java/", "app/android-runtime/src/debug/java/", "app/android-runtime/src/release/java/")
+assert changed and all(name.startswith(java_sources) and name.endswith(".java") for name in changed), changed
 stage = a.native_build.resolve().parent/"stage"
 assert chain.digest(stage/"product-stage.properties") == old["product_stage_sha256"]
 for name, expected in old["native_sha256"].items(): assert chain.digest(stage/"lib/arm64-v8a"/name) == expected, name

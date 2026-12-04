@@ -218,6 +218,7 @@ with tempfile.TemporaryDirectory(prefix='product-root-io-') as temp:
     path = Path(temp)
     (path / 'test.c').write_text(prefix + types + deps + helpers + graph + production + suffix)
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-g',
+                    '-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1',
                     '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
                     '-I', str(PRODUCT), '-I', str(ROOT / 'src/product/include'), str(path / 'test.c'), '-o', str(path / 'test')], check=True)

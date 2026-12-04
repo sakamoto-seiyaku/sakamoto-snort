@@ -24,8 +24,8 @@ def source(path):
 def body(text, name):
     """Extract a definition, excluding prototypes and braces inside literals."""
     definition = re.search(
-        r"^[ \t]*(?:[A-Za-z_]\w*[ \t*]+)*" + re.escape(name)
-        + r"\s*\([^;{}]*\)\s*\{", text, re.M,
+        r"^[ \t]*(?:[A-Za-z_][\w.]*[ \t*]+)*" + re.escape(name)
+        + r"\s*\([^;{}]*\)\s*(?:throws\s+[\w., \t]+\s*)?\{", text, re.M,
     )
     if definition is None:
         raise AssertionError(f"missing definition: {name}")
@@ -59,8 +59,14 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
         self.assertNotIn("installProductRootNfqueueHook()", start)
         capture = body(service, "continueProductCoreStartup")
         self.ordered(capture, "awaitInitialPolicy(session, process)",
-                     "reconcileProductEmptyPolicy(session", "installProductRootNfqueueHook()",
+                     "validateRuntimePolicySnapshot(status)",
+                     "manageRuleConfiguration(0, 0L, RuleConfiguration.Rule.empty())",
+                     "installProductRootNfqueueHook()",
                      "productCaptureStarted = true", "publishProductCoreRunning(")
+        self.ordered(body(service, "awaitInitialPolicy"),
+                     "session.completeRuleConfig(0, 0L, new long[0])",
+                     "config.activeRevision != 0 && status.policyActiveRevision == config.activeRevision",
+                     "status.productGraphEnabled != 0) return status")
         install = body(service, "installProductRootNfqueueHook")
         self.require(
             install,
@@ -134,15 +140,18 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
     def test_vpn_product_readiness_requires_native_handoff(self):
         service = source(JAVA + "RuntimeService.java")
         start = body(service, "startProductCoreRuntime")
-        self.ordered(start, "!adapter.productLaunchAllowed && !vpnGraphValidation",
+        self.ordered(start, "!adapter.productLaunchAllowed && (!ENABLE_TEST_FAULTS || !vpnGraphValidation)",
                      "builder.start()")
         self.require(start, 'builder.environment().put("SAKAMOTO_PRODUCT_VPN_PRODUCT", "1")',
                      'builder.environment().put("SAKAMOTO_PRODUCT_VPN_HEV", "1")')
         self.assertNotIn("establishPacketAdapterSession(adapter, vpnDnsServers)", start)
         capture = body(service, "continueProductCoreStartup")
         self.ordered(capture, "awaitInitialPolicy(session, process)",
-                     "reconcileProductEmptyPolicy(session",
-                     "establishPacketAdapterSession(adapter, vpnDnsServers)", "NativeTunFdClient.attach(")
+                     "validateRuntimePolicySnapshot(status)",
+                     "manageRuleConfiguration(0, 0L, RuleConfiguration.Rule.empty())",
+                     "establishPacketAdapterSession(adapter, vpnDnsServers)",
+                     "if (ENABLE_TEST_FAULTS && !hevUnknownIdentity && !vpnProductFlowStack)",
+                     "RuntimeDebugFaultHooks.attach(", "NativeTunFdClient.attachUnknownIdentity(")
         self.require(capture, "properties.getDnsServers()", '"vpn_dns_unavailable"',
                      "vpnDnsServers = servers.toArray(new InetAddress[0])")
         self.require(capture, "vpnTunSession.releaseFd(), getApplicationInfo().uid",
@@ -162,7 +171,7 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
                      "product_vpn_flow_stack_driver_ready ()",
                      "product_packet_graph_accepting ()")
         platform = source(JAVA + "VpnTunPlatformSession.java")
-        self.assertRegex(platform, r"if \(graphValidation\)\s*\{\s*builder\.addAllowedApplication\(service\.getPackageName\(\)\);")
+        self.assertRegex(platform, r"if \(RuntimeDebugFaultHooks\.ENABLE_TEST_FAULTS && graphValidation\)\s*\{\s*builder\.addAllowedApplication\(service\.getPackageName\(\)\);")
         self.assertIn("builder.addDnsServer(server)", platform)
         tun = body(source(VPP + "product_vpn_tun_adapter.c"), "tun_read_ready")
         self.require(tun, ".availability = tun.test_uid_known ? PRODUCT_PLATFORM_UID_KNOWN : 0",
@@ -195,7 +204,7 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
             ("test_network_publication_is_generation_bound_and_whole",
              "snapshot->revision <= product_network_snapshot.revision", "0"),
             ("test_vpn_product_readiness_requires_native_handoff",
-             "!adapter.productLaunchAllowed && !vpnGraphValidation", "false"),
+             "!adapter.productLaunchAllowed && (!ENABLE_TEST_FAULTS || !vpnGraphValidation)", "false"),
         )
         original_source = source
         for method, old, new in cases:

@@ -66,8 +66,10 @@ int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
   unsigned char data[PRODUCT_VPN_BROKER_REQUEST_BYTES] = {0};
   put32(data, PRODUCT_VPN_BROKER_MAGIC); put32(data + 4, PRODUCT_VPN_BROKER_REQUEST);
   put64(data + 8, generation); put64(data + 16, session); put32(data + 24, broker->owner);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   int inject = broker->fault_request_at == broker->requests + 1;
   if (inject) put32(data + 28, broker->fault_operation);
+#endif
   union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
   struct iovec span = {.iov_base = data, .iov_len = sizeof(data)};
   struct msghdr message = {.msg_iov = &span, .msg_iovlen = 1,
@@ -81,7 +83,9 @@ int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
     return -1;
   }
   ++broker->requests;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (inject) { broker->fault_request_at = 0; broker->fault_operation = 0; }
+#endif
   return 0;
 }
 

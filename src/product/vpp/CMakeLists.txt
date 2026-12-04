@@ -6,6 +6,8 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/rax/LICENSE" DES
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/cares/upstream/LICENSE.md"
   DESTINATION share/licenses/sakamoto RENAME c-ares-LICENSE)
 project(sakamoto_product_core_plugin LANGUAGES C CXX)
+option(SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  "Compile synthetic fault and validation hooks into the Product plugin" OFF)
 option(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   "Build the Root whole-path batch implementation" ON)
 option(SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT
@@ -246,8 +248,10 @@ if(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
   message(FATAL_ERROR
     "Legacy Host-only evidence is unavailable on the current VPP pin (removed reassembly interfaces). "
     "Use SAKAMOTO_PRODUCT_HOST_EVIDENCE=OFF for the Product mainline.")
+  set(host_fixtures_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/host/fixtures")
+  include_directories("${CMAKE_CURRENT_SOURCE_DIR}" "${host_fixtures_dir}")
   set(SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE
-    product_packet_graph_host_evidence.c)
+    "${host_fixtures_dir}/product_packet_graph_host_evidence.c")
 else()
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/product_packet_graph.c"
     SAKAMOTO_PRODUCT_PACKET_GRAPH_TEXT)
@@ -321,6 +325,17 @@ add_vpp_plugin(product_core
   COMPONENT
     vpp-plugin-core
 )
+set_property(SOURCE
+  "${SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE}"
+  product_flow_end.c
+  product_flow_expiry.c
+  product_root_nfqueue_adapter.c
+  product_vpn_tun_mode.c
+  product_vpn_tun_adapter.c
+  product_vpn_flow_stack.c
+  product_vpn_socket_broker.c
+  APPEND PROPERTY COMPILE_DEFINITIONS
+    SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=$<BOOL:${SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS}>)
 target_include_directories(product_core_plugin PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/../include")

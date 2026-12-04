@@ -491,6 +491,24 @@ fn first_end_expiry_compacts_baseline_without_recounting_late_duplicate() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+#[cfg(not(feature = "test-fault-hooks"))]
+#[test]
+fn default_store_ignores_retention_test_sidecar() {
+    let path = test_path("retention-sidecar-disabled");
+    let sidecar = path.with_extension("retention-test.json");
+    std::fs::write(&sidecar, b"not valid JSON").unwrap();
+
+    let store = ObservationStore::open(&path).unwrap();
+    let query = store.query();
+    assert_eq!(query["limits"]["scaled_test"], false);
+    assert_eq!(query["limits"]["budget_bytes"], 256 * 1024 * 1024);
+    assert!(!query["storage_space"]["files"].as_object().unwrap()
+        .contains_key(sidecar.file_name().unwrap().to_str().unwrap()));
+    drop(store);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[cfg(feature = "test-fault-hooks")]
 #[test]
 fn scaled_disk_pressure_reclaims_ended_detail_and_preserves_exact_totals() {
     let path = test_path("pressure");
@@ -519,6 +537,7 @@ fn scaled_disk_pressure_reclaims_ended_detail_and_preserves_exact_totals() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+#[cfg(feature = "test-fault-hooks")]
 #[test]
 fn quota_rechecks_freed_pages_before_promoting_or_evicting_history() {
     let path = test_path("minimal-pressure");
@@ -548,6 +567,7 @@ fn quota_rechecks_freed_pages_before_promoting_or_evicting_history() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+#[cfg(feature = "test-fault-hooks")]
 #[test]
 fn scaled_quota_promotes_old_minutes_before_shortening_aggregate_coverage() {
     let path = test_path("promote");
@@ -740,6 +760,7 @@ fn generation_retirement_commits_in_bounded_pages() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+#[cfg(feature = "test-fault-hooks")]
 #[test]
 #[ignore = "run explicitly against an isolated copy of real Linux Product observations"]
 fn real_linux_records_controlled_time_and_capacity() {

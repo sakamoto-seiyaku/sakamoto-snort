@@ -11,10 +11,43 @@ grep -q 'S70_MATRIX_LOGGING' "$matrix"
 grep -q 'matrix.log' "$matrix"
 grep -q 'S70_APK_VARIANT' "$matrix"
 grep -q 'ANDROID_RUNTIME_APK_VARIANT' "$matrix"
-grep -q 'build-release-candidate-apk.sh' "$matrix"
-grep -q 'build-final-release-apk.sh' "$matrix"
-grep -q 'sakamoto-runtime-release-candidate.apk' "$matrix"
-grep -q 'sakamoto-runtime-release.apk' "$matrix"
+grep -q 'build-debug-apk.sh' "$matrix"
+grep -q 'sakamoto-runtime-debug.apk' "$matrix"
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+for variant in release-candidate final-release; do
+  for selector in S70_APK_VARIANT ANDROID_RUNTIME_APK_VARIANT; do
+    status=0
+    message="$(env -u S70_APK_VARIANT -u ANDROID_RUNTIME_APK_VARIANT \
+      "$selector=$variant" RESULT_DIR="$scratch/not-created" bash "$matrix" 2>&1)" || status=$?
+    [[ "$status" == 1 && ! -e "$scratch/not-created" ]]
+    grep -Fxq "S70 requires the Debug APK (DebugControlActivity); got variant: $variant" <<<"$message"
+  done
+done
+aapt2="${SAKAMOTO_ANDROID_AAPT2:-/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/aapt2}"
+release_apk="${S70_CONTRACT_RELEASE_APK:-$scratch/release-candidate.apk}"
+if [[ -z "${S70_CONTRACT_RELEASE_APK:-}" ]]; then
+  android_jar="${SAKAMOTO_ANDROID_ANDROID_JAR:-/home/js/android/lineage/prebuilts/sdk/36/public/android.jar}"
+  "$aapt2" link -I "$android_jar" -o "$release_apk" \
+    --manifest "$repo_root/app/android-runtime/src/main/AndroidManifest.xml"
+fi
+cat >"$scratch/adb" <<'EOF'
+#!/usr/bin/env bash
+touch "$S70_UNEXPECTED_ADB"
+if [[ "$*" == "devices" ]]; then
+  # Let the device library select this sentinel instead of probing a real adb.
+  printf 'List of devices attached\n\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$scratch/adb"
+status=0
+message="$(S70_APK_VARIANT=debug APK="$release_apk" RESULT_DIR="$scratch/not-created" \
+  SAKAMOTO_ADB="$scratch/adb" S70_UNEXPECTED_ADB="$scratch/adb-called" \
+  bash "$matrix" 2>&1)" || status=$?
+[[ "$status" == 1 && ! -e "$scratch/not-created" && ! -e "$scratch/adb-called" ]]
+grep -Fxq "S70 requires the Debug APK: DebugControlActivity is absent from the APK launcher manifest: $release_apk" <<<"$message"
 grep -q 'app_file_cat' "$matrix"
 grep -q 'adb_su' "$matrix"
 grep -q 'runtimeStart true --es runtimeProfile "$profile"' "$matrix"
@@ -50,10 +83,7 @@ grep -Fq 'ui_point "$RESULT_DIR/pause/reopened.ui.xml" "VPN" spinner' "$matrix"
 grep -q 'pause.lastSuccessfulPolicyPreserved' "$matrix"
 grep -q 'runtimeCleanupFault true' "$matrix"
 grep -q 'errorCode=cleanup_failed' "$matrix"
-grep -q 'SKIPPED_RELEASE_CANDIDATE' "$matrix"
-grep -q 'SKIPPED_FINAL_RELEASE' "$matrix"
-grep -q 'cleanupFault.releaseCandidateNormalStop' "$matrix"
-grep -q 'cleanupFault.finalReleaseNormalStop' "$matrix"
+grep -Fq 'kv "cleanupFault.result" "PASS"' "$matrix"
 grep -q 'reason.userPause' "$matrix"
 grep -q 'user_pause' "$matrix"
 grep -q 'runtime_crash_restart' "$matrix"

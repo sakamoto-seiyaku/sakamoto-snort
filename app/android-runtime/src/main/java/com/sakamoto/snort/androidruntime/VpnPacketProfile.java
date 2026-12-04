@@ -51,10 +51,11 @@ final class VpnPacketProfile {
     }
 
     String bufferConfig(int validationBuffers) throws IOException {
-        if (validationBuffers != 0 && (validationBuffers < 512 || validationBuffers > 4096
+        if (RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS && validationBuffers != 0 && (validationBuffers < 512 || validationBuffers > 4096
                 || validationBuffers % 32 != 0))
             throw new IOException("invalid native buffer validation capacity");
-        int count = validationBuffers != 0 ? validationBuffers
+        int count = RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS && validationBuffers != 0
+                ? validationBuffers
                 : virtualOnly ? VIRTUAL_BUFFER_COUNT : 0;
         if (count == 0 && bufferBytes == 2048) return "";
         return "buffers { " + (virtualOnly ? "virtual-only " : "")

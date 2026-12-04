@@ -31,9 +31,9 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
     private long revision;
     private long nextUnderlayEpoch;
     private UnderlayListener underlayListener;
-    private boolean active;
+    boolean active;
     private boolean registered;
-    private boolean debugMissing;
+    boolean debugMissing;
 
     private static final class Facts {
         int context;
@@ -190,7 +190,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
         return Integer.bitCount(context) == 1 ? context : 0;
     }
 
-    private void publish(String event) {
+    void publish(String event) {
         TreeMap<Integer, Integer> interfaces = new TreeMap<>();
         for (Facts facts : networks.values()) {
             if (facts.interfaceName == null || facts.context == 0) continue;
@@ -206,7 +206,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
             }
         }
         interfaces.values().removeIf(context -> context == 0);
-        if (debugMissing) interfaces.clear();
+        if (RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS && debugMissing) interfaces.clear();
         if (interfaces.size() > MAX_INTERFACES) interfaces.clear();
         int[] pairs = new int[interfaces.size() * 2];
         int i = 0;
@@ -218,7 +218,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
         ByteArrayOutputStream dns = new ByteArrayOutputStream(4 * 17);
         Underlay selected = currentUnderlay();
         Facts original = selected == null ? null : networks.get(selected.network);
-        if (!debugMissing && original != null && original.interfaceName != null) {
+        if ((!RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS || !debugMissing) && original != null && original.interfaceName != null) {
             try {
                 NetworkInterface iface = NetworkInterface.getByName(original.interfaceName);
                 if (iface != null && interfaces.containsKey(iface.getIndex())) {
@@ -245,12 +245,6 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
                 + " event_elapsed_ns=" + timestamp + " interfaces=" + interfaces
                 + " original_dns_count=" + dns.size() / 17 + " original_dns_ifindex=" + dnsIfindex + " code=" + code);
         if (code != 0 && active) publicationFailure.accept(code);
-    }
-
-    synchronized void setDebugMissing(boolean missing) {
-        if (!active) return;
-        debugMissing = missing;
-        publish(missing ? "controlled_missing" : "controlled_restore");
     }
 
     boolean closeAndWait() {

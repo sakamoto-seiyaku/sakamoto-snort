@@ -32,7 +32,10 @@ typedef struct {
   uint8_t *local_message;
   size_t local_capacity, local_length;
   uint64_t local_session;
-  unsigned enabled, stop_requested, stopped, ready, trace;
+  unsigned enabled, stop_requested, stopped, ready;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  unsigned trace;
+#endif
   int timer_fd;
   u32 reactor_file, timer_file, broker_file;
   /* Valid only during this owner's synchronous native node invocation. */
@@ -155,11 +158,13 @@ static int reply(void *opaque, uint64_t generation, uint64_t session, unsigned e
       generation, session, error, epoch, context, known);
   if (!result && !error)
     product_packet_graph_dns_transport_bound(vlib_get_main(), generation, session, epoch, context, known);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (owner->trace)
     fprintf(stderr, "s237 event=broker_reply thread=%u tls=%u generation=%llu session=%llu success=%d epoch=%llu context=%u known=%d result=%d error=%u\n",
       vlib_get_main()->thread_index, vlib_get_thread_index(),
       (unsigned long long)generation, (unsigned long long)session, error == 0,
       (unsigned long long)epoch, context, known, result, error);
+#endif
   return result;
 }
 
@@ -207,7 +212,11 @@ static void trace(void *opaque, const char *event, uint64_t serial,
                   int result, unsigned kind)
 {
   product_vpn_stack_owner_t *owner = opaque;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (!owner->trace && strcmp(event, "uid_conflict")) return;
+#else
+  if (strcmp(event, "uid_conflict")) return;
+#endif
   fprintf(stderr, "s237 event=%s thread=%u tls=%u owner=%u generation=%llu serial=%llu session=%llu object=%llx bytes=%zu result=%d kind=%u\n",
     event, vlib_get_main()->thread_index, vlib_get_thread_index(),
     owner->index,
@@ -234,8 +243,10 @@ static int start_owner(uint64_t generation, u32 index)
   owner->broker.fd = -1;
   owner->timer_fd = -1;
   owner->reactor_file = owner->timer_file = owner->broker_file = ~0U;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   const char *tracing = getenv("SAKAMOTO_PRODUCT_VPN_HEV_TRACE");
   owner->trace = tracing && !strcmp(tracing, "1");
+#endif
   config.generation = generation;
   config.owner_index = index;
   config.output = output; config.broker = request; config.trace = trace; config.opaque = owner;
@@ -271,6 +282,7 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   if (vlib_buffer_get_default_data_size(vm) <= limits.max_packet_bytes) return 0;
   for (u32 i = 0; i < active_owner_count(); ++i)
     if (owners[i].enabled) return 0;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Validation may reduce real startup limits, never resize live storage or
    * enlarge the development baseline. Owners retain independent quotas. */
   const char *configured = getenv("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS");
@@ -292,6 +304,7 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
     limits.max_sockets = values[2]; limits.max_input_packets = values[3];
     limits.max_pbufs = values[4];
   }
+#endif
   for (u32 i = 0; i < active_owner_count(); ++i) {
     if (start_owner(generation, i)) continue;
     /* No worker has adopted a shard yet: roll back the whole startup under
@@ -359,11 +372,16 @@ int product_vpn_flow_stack_driver_ready(void)
 
 int product_vpn_flow_stack_driver_reject_after(uint32_t index, uint32_t packets)
 {
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (index >= active_owner_count() || !owners[index].enabled ||
       !packets || packets > 64 || owners[index].reject_input_at)
     return -1;
   owners[index].reject_input_at = owners[index].input_calls + packets;
   return 0;
+#else
+  (void)index; (void)packets;
+  return -1;
+#endif
 }
 
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
@@ -378,12 +396,14 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
   if (!owner->stack || !__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE))
     return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (++owner->input_calls == owner->reject_input_at) {
     owner->reject_input_at = 0;
     fprintf(stderr, "s237 event=fault_input_capacity thread=%u generation=%llu call=%llu\n",
       vm->thread_index, (unsigned long long)generation, (unsigned long long)owner->input_calls);
     return PRODUCT_VPN_FLOW_STACK_NO_CAPACITY;
   }
+#endif
   owner->output_node = node;
   owner->output_next = 1; /* product-vpn-egress -> product-packet-admit */
   product_vpn_flow_stack_transport_t transport = {0};
@@ -496,6 +516,7 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     if (delay > 1000000) ++owner->ready_delay_over_1ms;
   }
   owner->snapshot = product_vpn_flow_stack_snapshot(owner->stack);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (owner->hold_until_ms && !__atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) {
     u64 now = clock_ms();
     if (now < owner->hold_until_ms) {
@@ -504,6 +525,7 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     }
     owner->hold_until_ms = 0;
   }
+#endif
   unsigned received = product_vpn_socket_broker_receive(&owner->broker, 8, reply, invalidate, owner);
   if (owner->broker.disconnected) {
     __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
@@ -655,6 +677,7 @@ VLIB_CLI_COMMAND(product_vpn_flow_stack_status_command, static) = {
   .path = "show product flow-stack", .function = status,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static clib_error_t *hold(vlib_main_t *vm, unformat_input_t *input,
                           vlib_cli_command_t *command)
 {
@@ -705,3 +728,4 @@ static clib_error_t *broker_fault(vlib_main_t *vm, unformat_input_t *input,
 VLIB_CLI_COMMAND(product_vpn_flow_stack_broker_fault_command, static) = {
   .path = "product flow-stack broker-fault", .function = broker_fault,
 };
+#endif

@@ -67,7 +67,8 @@ is the final runtime decision.
 ## Build boundary
 
 The Android build links only the production generated-VAPI bridge. The
-`sakamoto_product_host_fixture_abi.c` fixture remains Host-test-only. Missing
+[`sakamoto_product_host_fixture_abi.c`](../../tests/host/fixtures/sakamoto_product_host_fixture_abi.c)
+fixture remains Host-test-only. Missing
 generated VAPI inputs fail the Android build; there is no fixture fallback.
 
 The fresh installed `versionCode` and successful runtime identity query are

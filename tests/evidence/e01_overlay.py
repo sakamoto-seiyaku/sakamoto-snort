@@ -161,7 +161,7 @@ int product_observation_bind (uint64_t generation, product_flow_runtime_t **runt
                                         records.iter().map(|r| now.saturating_sub(r.activity_utc_us)).max().unwrap_or(0)));
                                 }''')
     files[path] = s.encode()
-    path = 'app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProtocolFactsProbe.java'
+    path = 'app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime/ProtocolFactsProbe.java'
     s = (ROOT/path).read_text()
     s = once(s, '    private static void observation(Context app',
              (probe_source if probe_source is not None else (ROOT/'tests/device/helpers/e01_probe.java').read_text())+'\n    private static void observation(Context app')

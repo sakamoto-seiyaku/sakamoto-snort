@@ -58,6 +58,7 @@
 #error "Root verdict sender must be scalar(1), sendmmsg(2) or packed(3)"
 #endif
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 typedef enum
 {
   PRODUCT_ROOT_NFQUEUE_FAULT_NONE,
@@ -69,6 +70,7 @@ typedef enum
   PRODUCT_ROOT_NFQUEUE_FAULT_STALE_COMPLETION,
 } product_root_nfqueue_fault_mode_t;
 
+#endif
 typedef struct
 {
   u32 packet_id;
@@ -219,7 +221,9 @@ typedef struct
   u64 duplicate_completion_drops;
   u64 stale_completion_drops;
   u32 ready_lane_mask;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   product_root_nfqueue_fault_mode_t fault_mode;
+#endif
   u32 facts_fault; /* Explicit CLI-only attribute fault; reset per generation. */
   u8 hook_ready;
   u8 available;
@@ -430,6 +434,7 @@ product_root_nfqueue_uid_from_env (u32 *uid_owner)
   return 1;
 }
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static product_root_nfqueue_fault_mode_t
 product_root_nfqueue_fault_mode_from_env (void)
 {
@@ -452,6 +457,7 @@ product_root_nfqueue_fault_mode_from_env (void)
   return PRODUCT_ROOT_NFQUEUE_FAULT_NONE;
 }
 
+#endif
 static product_root_nfqueue_pending_t *
 product_root_nfqueue_pending_find (product_root_nfqueue_lane_t *lane,
   u32 packet_id, u64 token, u64 generation)
@@ -835,7 +841,7 @@ product_root_nfqueue_record_verdict_attempt (
   clib_atomic_fetch_add_relax (&nm->verdict_attempts, 1);
   lane->last_verdict_packet_id = packet_id;
   lane->verdict_packet_id_known = 1;
-#ifdef SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && defined(SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT)
   /* This diagnostic is confined to the initial low-ID portion of a fresh
    * generation. Once it expires, ID wrap cannot make it available again. */
   if (packet_id >= 4096 || lane->verdict_attempts >= 4096 ||
@@ -1403,6 +1409,7 @@ product_root_nfqueue_prepare_completion (
       (unsigned long long) obligation->queue_generation, packet_id, lane_index,
       completion->terminal_intent, completion->runtime_drop_reason,
       completion->processing_bypass_reason, verdict);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Linux rejects MSG_OOB on this same live netlink fd. This is a real
    * negative syscall result, not a fabricated attempt or a second socket.
    * Even failure consumes the original identity and never physically retries. */
@@ -1410,6 +1417,9 @@ product_root_nfqueue_prepare_completion (
     || nm->fault_mode == PRODUCT_ROOT_NFQUEUE_FAULT_VERDICT_FAILED_DEFINITE
       ? MSG_OOB : 0;
   lane->verdict_fault_next = 0;
+#else
+  int send_flags = 0;
+#endif
   if (lane->internal_settlements <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
     fprintf (stderr, "s203 event=verdict source=NFQ_CAPTURED thread=%u lane=%u queue=%u packet=%u obligation=%llu generation=%llu verdict=%u owner=%u\n",
       vm->thread_index, lane_index, lane->queue_id, packet_id,
@@ -1576,6 +1586,7 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
       messages[i].msg_hdr.msg_iovlen = 1;
 #endif
     }
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (lane->verdict_id_fault_next && !lane->verdict_id_probe_expired &&
       !lane->identity_losses && !lane->reserve_losses && !lane->receive_overruns && count >= 3)
     {
@@ -1591,6 +1602,7 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
         (unsigned long long) lane->generation, lane->lane_index, original_id,
         UINT32_MAX, at, count);
     }
+#endif
 #if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 1
   /* Same prepared window and flush time as the other senders. */
   for (u32 i = 0; i < count; ++i)
@@ -1829,7 +1841,9 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       const sakamoto_product_network_snapshot_t *network = product_network_snapshot_current ();
       product_root_nfqueue_pending_t *pending;
       u64 obligation_id;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS || !defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
       int submitted;
+#endif
 
       receive_slot = product_root_receive_pool_take (
         &lane->receive_pool, lane->generation, 0);
@@ -1917,6 +1931,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           product_root_nfqueue_return_receive (lane, receive_slot, buffer_index);
           continue;
         }
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       if (lane->identity_fault
           || nm->fault_mode == PRODUCT_ROOT_NFQUEUE_FAULT_MISSING_IDENTITY)
         {
@@ -1929,6 +1944,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           product_root_nfqueue_return_receive (lane, receive_slot, buffer_index);
           continue;
         }
+#endif
       struct nlmsghdr *nlh = (struct nlmsghdr *) base;
       int single_packet = visible >= NLMSG_LENGTH (sizeof (struct nfgenmsg))
         && nlh->nlmsg_len <= visible && NLMSG_ALIGN (nlh->nlmsg_len) == NLMSG_ALIGN (visible)
@@ -1958,6 +1974,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       lane->packets_seen++;
       clib_atomic_fetch_add_relax (&nm->packets_seen, 1);
       product_root_nfqueue_packet_t observed = packet;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       /* Capture scope belongs to the supervisor's kernel rules. A configured
        * subject is not a packet identity, including across user namespaces.
        * Faults alter only parsed attribute evidence after real ingress.
@@ -1978,6 +1995,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         case 6: packet.hook = UINT8_MAX; break;
         default: break;
         }
+#endif
       if (packet.hook == NF_INET_LOCAL_IN)
         clib_atomic_fetch_add_relax (&nm->input_packets, 1);
       else if (packet.hook == NF_INET_LOCAL_OUT)
@@ -2053,6 +2071,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
               break;
             }
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       if (nm->fault_mode == PRODUCT_ROOT_NFQUEUE_FAULT_GRAPH_SUBMIT_FAIL_OPEN)
         {
           product_root_nfqueue_accept_unadmitted (
@@ -2060,6 +2079,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           product_root_nfqueue_return_receive (lane, receive_slot, buffer_index);
           continue;
         }
+#endif
       pending = product_root_nfqueue_reserve (
         nm, lane, packet.packet_id, buffer_index, receive_slot);
       if (!pending)
@@ -2116,6 +2136,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       };
       batch.visible[position] = visible;
       batch.envelope_offset[position] = (i16) (base - buffer->data);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       /* The listener fixture admits exactly one packet before the fault. */
       submitted = 0;
       if (batch.count == PRODUCT_ROOT_INPUT_BATCH_SIZE || lane->listener_fault_after_submit)
@@ -2129,6 +2150,10 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           product_root_nfqueue_mark_lane_fault (nm, lane, "epoll", EBADF);
           return clib_error_return (0, "Root listener fault fixture after submit");
         }
+#else
+      if (batch.count == PRODUCT_ROOT_INPUT_BATCH_SIZE)
+        product_root_input_batch_flush (vm, nm, lane, &batch);
+#endif
 #else
       submitted = product_packet_graph_submit_external (
         vm, buffer_index, &platform,
@@ -2149,6 +2174,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
             vm->thread_index, lane->lane_index, lane->queue_id, packet.packet_id,
             buffer_index, (unsigned long long)obligation_id,
             (unsigned long long)nm->generation);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
           if (lane->listener_fault_after_submit)
             {
               lane->listener_fault_after_submit = 0;
@@ -2158,6 +2184,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
               product_root_nfqueue_mark_lane_fault (nm, lane, "epoll", EBADF);
               return clib_error_return (0, "Root listener fault fixture after submit");
             }
+#endif
         }
 #endif
     }
@@ -2505,6 +2532,7 @@ product_root_nfqueue_adapter_start (vlib_main_t *vm, u64 generation)
   nm->last_lane = 0;
   nm->facts_fault = 0;
   nm->pending_count = 0;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   nm->replay_count = 0;
   nm->fault_mode = product_root_nfqueue_fault_mode_from_env ();
   if (nm->fault_mode == PRODUCT_ROOT_NFQUEUE_FAULT_DUPLICATE_COMPLETION
@@ -2518,6 +2546,7 @@ product_root_nfqueue_adapter_start (vlib_main_t *vm, u64 generation)
       product_network_snapshot_stop ();
       return 0;
     }
+#endif
   nm->packets_seen = 0;
   nm->packets_submitted = 0;
   nm->verdict_attempts = 0;
@@ -2999,6 +3028,7 @@ product_root_nfqueue_adapter_last_packet_id (void)
 }
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 /* Resource faults withhold real native slots from this lane's existing fixed
  * partition; clearing the fault returns the exact slots. No synthetic packet
  * or counterfeit completion enters the graph. A paused listener remains
@@ -3092,6 +3122,7 @@ VLIB_CLI_COMMAND (product_root_listener_fault_after_submit_command, static) = {
   .short_help = "product root listener-fault-after-submit <lane>; one real admitted packet",
 };
 
+#endif
 static clib_error_t *
 product_root_io_tuning_cli (vlib_main_t *vm, unformat_input_t *input,
                             vlib_cli_command_t *command)
@@ -3214,6 +3245,7 @@ VLIB_CLI_COMMAND (product_root_receive_status_command, static) = {
   .path = "show product root receive", .function = product_root_receive_status_cli,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static clib_error_t *
 product_root_facts_fault_cli (vlib_main_t *vm, unformat_input_t *input,
                              vlib_cli_command_t *command)
@@ -3277,6 +3309,7 @@ VLIB_CLI_COMMAND (product_root_lane_close_command, static) = {
   .short_help = "product root lane close <global lane index>; retry if draining",
 };
 
+#endif
 /* A nonblocking stop under the normal CLI worker barrier. Quiesce first;
  * retained obligations keep their origin descriptors until a later retry. */
 static clib_error_t *
@@ -3358,6 +3391,7 @@ VLIB_CLI_COMMAND (product_root_lanes_command, static) = {
   .path = "show product root lanes", .function = product_root_lanes_cli,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 #ifdef SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT
 static clib_error_t *
 product_root_verdict_id_fault_cli (vlib_main_t *vm, unformat_input_t *input,
@@ -3457,6 +3491,7 @@ VLIB_CLI_COMMAND (product_completion_replay_command, static) = {
   .function = product_completion_replay_cli,
 };
 
+#endif
 static clib_error_t *
 product_completion_status_cli (vlib_main_t *vm, unformat_input_t *input,
                                vlib_cli_command_t *command)

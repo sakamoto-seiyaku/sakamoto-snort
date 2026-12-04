@@ -11,7 +11,9 @@
 #include <unistd.h>
 
 #define PRODUCT_FLOW_END_WORKERS PRODUCT_VPP_MAX_FLOW_OWNERS
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 enum { END_CONTROL_NONE, END_CONTROL_NOW, END_CONTROL_NEXT_PACKET };
+#endif
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
@@ -20,6 +22,7 @@ typedef struct
   u64 allocated, consumers, terminals, early_frees, released;
   u64 alloc_callbacks, ordinary_frees;
   u32 trace_count;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   u32 early_next;
   struct
   {
@@ -28,6 +31,7 @@ typedef struct
     u16 udp_port;
     u8 kind, reason, early;
   } control;
+#endif
 } product_flow_end_owner_t;
 
 static struct
@@ -38,7 +42,9 @@ static struct
   u32 initialized;
 } product_flow_end_main;
 extern vlib_node_registration_t product_flow_consumer_node;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 extern vlib_node_registration_t product_flow_end_control_node;
+#endif
 
 /* Slow control/fatal evidence only. This does not run on ordinary packets. */
 static void
@@ -233,10 +239,14 @@ deliver_end (void *context, const product_flow_entry_t *entry, u32 slot,
     .generation = owner->generation, .incarnation = entry->incarnation,
     .flow_index = slot, .owner = vlib_get_worker_index (vm->thread_index),
     .end_reason = reason, .trace = owner->trace_count++ < 256,
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     .early_free = owner->early_next,
+#endif
     .is_flow_end = PRODUCT_FLOW_END_DISCRIMINANT,
   };
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   owner->early_next = 0;
+#endif
   clib_memcpy_fast (b->opaque2, &metadata, sizeof (metadata));
   owner->allocated++;
   clib_atomic_fetch_add_relax (&product_flow_end_main.buffers, 1);
@@ -331,6 +341,7 @@ product_flow_end_terminal (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi)
   vlib_buffer_free (vm, &bi, 1);
 }
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static void
 run_control (vlib_main_t *vm)
 {
@@ -396,15 +407,17 @@ VLIB_REGISTER_NODE (product_flow_end_control_node) = {
   .name = "product-flow-end-control", .type = VLIB_NODE_TYPE_INPUT,
   .state = VLIB_NODE_STATE_DISABLED,
 };
+#endif
 
 void
 product_flow_end_quiesce (vlib_main_t *vm)
 {
   product_flow_expiry_quiesce ();
+  (void) vm;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Caller holds the same lifecycle worker barrier used to quiesce ingress.
    * Cancel only commands which have not closed an entry. Live ENDs drain in
    * their existing graph before administrative FlowRuntime cleanup. */
-  (void) vm;
   for (u32 i = 0; i < product_flow_end_main.owner_count; i++)
     {
       product_flow_end_main.owners[i].control.kind = END_CONTROL_NONE;
@@ -412,8 +425,10 @@ product_flow_end_quiesce (vlib_main_t *vm)
       vlib_node_set_state (worker_vm, product_flow_end_control_node.index,
                            VLIB_NODE_STATE_DISABLED);
     }
+#endif
 }
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static clib_error_t *
 close_cli (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *command)
 {
@@ -464,6 +479,7 @@ close_cli (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *command
 VLIB_CLI_COMMAND (product_flow_end_close_command, static) = {
   .path = "product flow-end close", .function = close_cli,
 };
+#endif
 
 static clib_error_t *
 status_cli (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *command)
@@ -474,13 +490,18 @@ status_cli (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *comman
     {
       const product_flow_end_owner_t *o = &product_flow_end_main.owners[i];
       product_flow_runtime_snapshot_t s = product_flow_runtime_snapshot (o->runtime);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+      u32 control = o->control.kind;
+#else
+      const u32 control = 0;
+#endif
       vlib_cli_output (vm, "flow-end.owner=%u generation=%llu allocated=%llu consumers=%llu terminals=%llu early_frees=%llu released=%llu active_entries=%u linked=%u ending=%u pool_releases=%llu administrative_releases=%llu control=%u alloc_callbacks=%llu ordinary_frees=%llu",
         i, (unsigned long long) o->generation,
         (unsigned long long) o->allocated, (unsigned long long) o->consumers,
         (unsigned long long) o->terminals, (unsigned long long) o->early_frees,
         (unsigned long long) o->released, s.active_entries, s.linked_entries,
         s.ending_entries, (unsigned long long) s.release_count,
-        (unsigned long long) s.administrative_release_count, o->control.kind,
+        (unsigned long long) s.administrative_release_count, control,
         (unsigned long long) o->alloc_callbacks, (unsigned long long) o->ordinary_frees);
     }
   return 0;

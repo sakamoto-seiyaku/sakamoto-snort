@@ -22,8 +22,12 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation);
 u64 product_vpn_tun_attached (void);
 u64 product_vpn_tun_captured (void);
 /* Validation-only bounded delay; ownership stays in native completion storage. */
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 int product_vpn_tun_return_held(vlib_main_t *vm,
   const product_packet_completion_frame_t *completion);
+#else
+#define product_vpn_tun_return_held(vm, completion) 0
+#endif
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   vlib_main_t *vm, vlib_node_runtime_t *source_node, u32 source_next,
   const product_vpn_flow_stack_span_t *spans, unsigned count,

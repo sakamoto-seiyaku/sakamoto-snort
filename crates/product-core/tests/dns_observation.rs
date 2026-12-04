@@ -672,6 +672,7 @@ fn dns_details_are_bounded_and_old_generations_cannot_rewrite_them() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "test-fault-hooks")]
 #[test]
 fn dns_rows_obey_existing_database_byte_pressure() {
     let root = test_root("pressure");

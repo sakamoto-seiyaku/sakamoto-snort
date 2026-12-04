@@ -617,6 +617,7 @@ VLIB_CLI_COMMAND (product_fragment_status_command, static) = {
   .path = "show product reassembly", .function = product_fragment_status_cli,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 /* Diagnostic timeout/capacity setup remains available only on an empty graph.
  * Production capacity is supplied by the startup stanza above. */
 static clib_error_t *
@@ -690,3 +691,4 @@ product_fragment_handoff_capacity_cli (vlib_main_t *vm, unformat_input_t *input,
 VLIB_CLI_COMMAND (product_fragment_handoff_capacity_command, static) = {
   .path = "product reassembly handoff-capacity", .function = product_fragment_handoff_capacity_cli,
 };
+#endif

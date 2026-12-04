@@ -337,6 +337,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-vpn-capture-") as temporary:
                         + function("tun_capture_batch_cli") + function("product_vpn_tun_start") + suffix)
     for mode in (0, 1):
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                        "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1",
                         f"-DTEST_TCP_BATCH={mode}", "-I", str(PRODUCT), str(c_source),
                         str(PRODUCT / "product_runtime_topology.c"), "-o", str(executable)], check=True, timeout=30)
         subprocess.run([str(executable)], check=True, timeout=5)

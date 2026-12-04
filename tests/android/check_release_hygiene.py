@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Verify test-hook separation on the actual Release and Debug APK payloads."""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+
+DEBUG_CLASSES = re.compile(
+    r"Class descriptor\s+: 'L[^']*/(?:DebugControlActivity|DebugRuntimeControlBackend|"
+    r"[^/$';]*Probe|ReleaseDiagnosticsExport|RuntimeEvidenceFormatter)(?:\$[^';]*)?;'"
+)
+JAVA_MARKERS = (
+    "debugNativeBuffers", "debugDnsTestTrust", "protect_false", "bind_failed",
+    "debugVpnGraphValidation", "debugVpnHevValidation", "debugVpnHevLimits",
+    "debugNetworkSnapshotMissing", "controlled_missing",
+    "runtimeCleanupFault", "runtimeRootNfqueueFaultMode",
+    "runtimeVpnFaultMode", "runtimeVpnFaultEvent", "handleVpnFaultEvent",
+    "crashProductCoreOwnerProcess", "VPN_FAULT.CLOSE_TUN", "establish_null",
+    "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", "SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY",
+    "observation/t27-test.enabled", "observation/t27-test/overall.json",
+    "observationOperation", "debug/traffic-probe.properties",
+)
+PLUGIN_MARKERS = (
+    "uid_source=CONTROLLED_TEST_PROVIDER", "product flow-end close", "product-flow-end-control",
+    "product reassembly configure", "product reassembly handoff-capacity",
+    "SAKAMOTO_PRODUCT_VPN_HEV_LIMITS", "product primary misroute-next", "primary.misroute_next",
+    "product policy hold-next", "product capacity", "capacity.configured",
+    "product flow-stack broker-fault", "product flow-stack hold",
+    "product root facts-fault", "product root listener-fault",
+    "product root listener-fault-after-submit", "product root receive-fault",
+    "product root verdict-fault", "product root verdict-id-fault",
+    "product tun fault", "product tun original-hold", "product tun return-hold",
+    "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", "SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY",
+    "s237 event=fault_input_capacity", "s237 event=fault_output_allocation",
+    "SAKAMOTO_PRODUCT_VPN_HEV_TRACE", "s237 event=broker_reply",
+    "s240 event=return_wire", "s298 event=write_wire",
+)
+PLUGIN_SYMBOLS = (
+    "product_vpn_tun_return_held", "product_flow_end_before_observe",
+    "product_flow_end_control_node", "product_flow_end_close_command",
+    "product_fragment_config_cli", "product_fragment_config_command",
+    "product_fragment_handoff_capacity_cli", "product_fragment_handoff_capacity_command",
+    "product_primary_misroute_cli", "product_packet_fragment_graph_init",
+)
+REAL_ROOT_MARKER = b"s296 event=root_fault_transport_failed"
+# Rust stores the extension without the dot; Path::with_extension adds it.
+RUST_MARKER = b"retention-test.json"
+LIBS = "lib/arm64-v8a/"
+PLUGIN = "libproduct_core_plugin.so"
+
+
+def command(*args):
+    # dexdump can emit DEX's modified UTF-8 rather than ordinary UTF-8.
+    return subprocess.check_output(args, encoding="utf-8", errors="backslashreplace")
+
+
+def check_markers(payload, markers, *, present, label):
+    observed = [marker for marker in markers if marker.encode() in payload]
+    invalid = [marker for marker in markers if (marker in observed) != present]
+    assert not invalid, f"{label}: {'missing' if present else 'unexpected'} {invalid}"
+    print(f"{label}: {len(observed)}/{len(markers)} markers")
+
+
+def check_apk(apk, scratch, dexdump, *, debug):
+    variant = "Debug" if debug else "Release"
+    with ZipFile(apk) as archive:
+        dex_files = sorted(name for name in archive.namelist()
+                           if re.fullmatch(r"classes\d*\.dex", name))
+        assert dex_files, f"{variant}: missing DEX"
+        dex_bytes = []
+        dumps = []
+        for name in dex_files:
+            data = archive.read(name)
+            path = scratch / name
+            path.write_bytes(data)
+            dex_bytes.append(data)
+            dumps.append(command(dexdump, "-d", path))
+        plugin = archive.read(LIBS + PLUGIN)
+        rust = archive.read(LIBS + "libsakamoto_product_core.so")
+
+    check_markers(b"\n".join(dex_bytes), JAVA_MARKERS, present=debug, label=f"{variant} DEX")
+    dex = "\n".join(dumps)
+    classes = DEBUG_CLASSES.findall(dex)
+    if debug:
+        for top in ("DebugControlActivity", "DebugRuntimeControlBackend", "ProtocolFactsProbe",
+                    "FlowStackTcpProbe", "FlowStackConcurrentProbe", "ReleaseDiagnosticsExport",
+                    "RuntimeEvidenceFormatter"):
+            assert any(row.endswith(f"/{top};'") for row in classes), f"Debug class missing: {top}"
+    else:
+        assert not classes, f"Release debug classes: {classes}"
+    print(f"{variant} DEX debug class definitions (including nested): {len(classes)}")
+
+    calls = re.findall(r"^.*\binvoke-.*RuntimeDebugFaultHooks;.*$", dex, flags=re.MULTILINE)
+    assert bool(calls) == debug, f"{variant}: RuntimeDebugFaultHooks calls = {len(calls)}"
+    start = re.search(
+        r"^.*\] [\w.]+\.RuntimeService\.onStartCommand:\(Landroid/content/Intent;II\)I\n"
+        r"((?:[a-f0-9]+:.*\n)+)", dex, flags=re.MULTILINE
+    )
+    assert start and re.search(
+        r"\binvoke-.* L[^;]+/RuntimeService;\.queueHealthQuery:\(I\)V", start[1]
+    ), f"{variant}: onStartCommand lost the normal health query"
+    print(f"{variant} DEX hook invokes: {len(calls)}; normal health query present")
+
+    check_markers(plugin, PLUGIN_MARKERS, present=debug, label=f"{variant} packaged VPP")
+    assert REAL_ROOT_MARKER in plugin, f"{variant}: real Root fault reporting missing"
+    assert (RUST_MARKER in rust) == debug, f"{variant}: unexpected Rust retention-sidecar state"
+    print(f"{variant} Rust retention sidecar markers: {rust.count(RUST_MARKER)}")
+    return plugin
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("release_apk", type=Path)
+    parser.add_argument("debug_apk", type=Path)
+    parser.add_argument("release_symbols", type=Path, help="exact unstripped Release plugin")
+    parser.add_argument("--dexdump", type=Path, default=Path(
+        "/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/dexdump"))
+    parser.add_argument("--llvm-bin", type=Path, default=Path.home() /
+                        ".local/share/android-sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin")
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix="sakamoto-release-hygiene-") as directory:
+        scratch = Path(directory)
+        packaged = check_apk(args.release_apk, scratch, args.dexdump, debug=False)
+        check_apk(args.debug_apk, scratch, args.dexdump, debug=True)
+        stripped = scratch / PLUGIN
+        subprocess.run(
+            [args.llvm_bin / "llvm-strip", "--strip-unneeded", "-o", stripped, args.release_symbols],
+            check=True,
+        )
+        assert stripped.read_bytes() == packaged, "Release symbols do not match the APK plugin"
+        symbols = command(args.llvm_bin / "llvm-nm", args.release_symbols)
+        bad = [name for name in PLUGIN_SYMBOLS if name in symbols]
+        assert not bad, f"Release native symbols: {bad}"
+        disassembly = command(args.llvm_bin / "llvm-objdump", "-d", args.release_symbols)
+        assert "product_vpn_tun_return_held" not in disassembly, "Release return-hold instruction"
+        print("Release VPP: exact APK match after strip; test symbols=0; return-hold calls=0")
+
+
+if __name__ == "__main__":
+    main()

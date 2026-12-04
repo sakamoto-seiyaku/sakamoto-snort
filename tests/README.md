@@ -10,7 +10,7 @@ tests/run-core-regression.sh --pixel6a
 `--host` reuses `build-output/host-tests` and its Cargo target cache under an
 exclusive lock. Configure the tree with assertions enabled (use `Debug` and
 leave `-DNDEBUG` out of the C flags). The runner covers
-the default `sakamoto-product-core` Cargo tests, six native tests (Host ABI,
+the `sakamoto-product-core` Cargo tests with `test-fault-hooks` enabled, six native tests (Host ABI,
 rule configuration, L4 policy, Flow entry, DNS query and DNS response), five
 CTest contracts (repository navigation, reference naming, VPP build, Android
 runtime and teardown), and the S54 Root permission, S54 upgrade/rollback and

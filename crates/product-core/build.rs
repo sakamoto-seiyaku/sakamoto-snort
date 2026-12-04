@@ -15,15 +15,10 @@ fn main() {
     let fixture_source = manifest_dir
         .join("..")
         .join("..")
-        .join("src")
-        .join("product")
-        .join("native")
+        .join("tests")
+        .join("host")
+        .join("fixtures")
         .join("sakamoto_product_host_fixture_abi.c");
-    println!("cargo:rerun-if-changed={}", fixture_source.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        fixture_source.parent().unwrap().display()
-    );
 
     let vapi_include = env::var_os("SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR");
     let generated_include = env::var_os("SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR").map(PathBuf::from);
@@ -129,7 +124,16 @@ fn main() {
             compiler.arg("-D_DEFAULT_SOURCE=1");
         }
     } else {
-        compiler.arg("-DSAKAMOTO_PRODUCT_HOST_FIXTURE=1");
+        let native_dir = include_dir.with_file_name("native");
+        println!(
+            "cargo:rerun-if-changed={}",
+            native_dir.join("sakamoto_product_status.h").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            source.with_file_name("product_wire.h").display()
+        );
+        compiler.arg("-I").arg(native_dir).arg("-DSAKAMOTO_PRODUCT_HOST_FIXTURE=1");
     }
     let status = compiler
         .arg("-c")

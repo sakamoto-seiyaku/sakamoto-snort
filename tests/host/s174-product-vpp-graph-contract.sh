@@ -18,7 +18,7 @@ fixture_id=s174-valid-dual-stack-v1
 generation=174
 vpp_pid=
 graph_source="$repo_root/src/product/vpp/product_packet_graph.c"
-host_graph_source="$repo_root/src/product/vpp/product_packet_graph_host_evidence.c"
+host_graph_source="$repo_root/tests/host/fixtures/product_packet_graph_host_evidence.c"
 
 mkdir -p -- "$evidence_dir"
 

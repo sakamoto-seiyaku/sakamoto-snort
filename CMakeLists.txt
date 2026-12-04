@@ -14,10 +14,11 @@ add_subdirectory(third_party/cares)
 # and the packet-free Host ABI; the real VPP plugin is built by
 # tools/product/build-host-artifact.sh against a pinned external VPP checkout.
 add_library(sakamoto_product_host_fixture_abi STATIC
-  src/product/native/sakamoto_product_host_fixture_abi.c
+  tests/host/fixtures/sakamoto_product_host_fixture_abi.c
 )
 target_include_directories(sakamoto_product_host_fixture_abi PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/product/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/product/native"
 )
 target_compile_features(sakamoto_product_host_fixture_abi PRIVATE c_std_11)
 target_compile_options(sakamoto_product_host_fixture_abi PRIVATE -Wall -Wextra -Werror)

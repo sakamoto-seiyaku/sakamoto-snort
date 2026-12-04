@@ -247,6 +247,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-vpn-return-") as temporary:
                         + deps + production + suffix)
     for mode in (0, 1):
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                        "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1",
                         f"-DTEST_TCP_BATCH={mode}", "-I", str(PRODUCT),
                         "-I", str(ROOT / "src/product/include"), str(c_source),
                         "-o", str(executable)], check=True, timeout=30)

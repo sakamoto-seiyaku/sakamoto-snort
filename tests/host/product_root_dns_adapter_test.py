@@ -57,7 +57,8 @@ with tempfile.TemporaryDirectory(prefix='sakamoto-root-dns-adapter-') as tmp:
     binary = directory / 'test'
     real_io = args.case == 'tls-view'
     extra_sources = [str(ROOT/'src/product/vpp/product_root_dns_io.c')] if real_io else []
-    extra_options = ['-DPRODUCT_ROOT_DNS_REAL_IO=1', '-Wl,--wrap=setsockopt'] if real_io else []
+    extra_options = ['-DPRODUCT_ROOT_DNS_REAL_IO=1', '-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1',
+                     '-Wl,--wrap=setsockopt'] if real_io else []
     extra_libraries = [str(cache.parent/'third_party/mbedtls/libsakamoto_quic_crypto.a')] if real_io else []
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
         '-Wno-unused-function', '-Wno-unused-variable', *defines, *extra_options,

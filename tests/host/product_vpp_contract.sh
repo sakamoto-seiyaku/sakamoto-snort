@@ -8,8 +8,9 @@ plugin_source="$repo_root/src/product/vpp/product_core_plugin.c"
 packet_source="$repo_root/src/product/vpp/product_packet.c"
 packet_header="$repo_root/src/product/vpp/product_packet.h"
 graph_source="$repo_root/src/product/vpp/product_packet_graph.c"
-host_graph_source="$repo_root/src/product/vpp/product_packet_graph_host_evidence.c"
-host_fixtures="$repo_root/src/product/vpp/product_packet_graph_host_fixtures.inc"
+host_graph_source="$repo_root/tests/host/fixtures/product_packet_graph_host_evidence.c"
+host_fixtures="$repo_root/tests/host/fixtures/product_packet_graph_host_fixtures.inc"
+host_fragment="$repo_root/tests/host/fixtures/product_packet_fragment_graph.inc"
 manifest="$repo_root/src/product/vpp/product-vpp-artifact.properties"
 launcher="$repo_root/tools/product/run-host-vpp.sh"
 builder="$repo_root/tools/product/build-host-artifact.sh"
@@ -101,19 +102,28 @@ test -f "$packet_header"
 test -f "$graph_source"
 test -f "$host_graph_source"
 test -f "$host_fixtures"
+test -f "$host_fragment"
+test ! -e "$(dirname -- "$graph_source")/product_packet_fragment_graph.inc"
 # Fixtures retain the original conditional and translation-unit visibility.
 # They must not become an unconditional include or a separate compiled source.
-python3 - "$graph_source" "$host_graph_source" "$host_fixtures" "$plugin_cmake" <<'PY'
+python3 - "$graph_source" "$host_graph_source" "$host_fixtures" "$host_fragment" "$plugin_cmake" <<'PY'
 from pathlib import Path
 import sys
 
-graph, wrapper, fixtures, cmake = (Path(p).read_text() for p in sys.argv[1:])
+graph, wrapper, fixtures, fragment, cmake = (Path(p).read_text() for p in sys.argv[1:])
 include = '#include "product_packet_graph_host_fixtures.inc"'
 assert graph.count(include) == 1, 'Host fixture include must occur exactly once'
 assert '#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n' + include + '\n#endif' in graph
 assert '#define SAKAMOTO_PRODUCT_HOST_EVIDENCE 1' in wrapper
 assert '#include "product_packet_graph.c"' in wrapper
 assert 'product_packet_graph_host_fixtures.inc' not in cmake
+fragment_include = '#include "product_packet_fragment_graph.inc"'
+assert graph.count(fragment_include) == 1
+assert ('#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n'
+        'extern vlib_node_registration_t product_packet_test_ingress_node;\n'
+        + fragment_include + '\n#endif') in graph
+assert 'VLIB_INIT_FUNCTION (product_packet_fragment_graph_init)' in fragment
+assert 'product_packet_fragment_graph.inc' not in cmake
 for definition in ('product_ipv4_fixture (', 'product_packet_graph_policy_fixture_cli (',
                    'product_packet_graph_disable_cli ('):
     assert '\n' + definition in fixtures, 'missing Host definition: ' + definition
@@ -133,7 +143,7 @@ grep -q 'sakamoto-product-host-fixture-abi-test' "$repo_root/CMakeLists.txt"
 grep -q 'sakamoto-s174-product-packet-kernel-contract' \
   "$repo_root/CMakeLists.txt"
 grep -q 'sakamoto_product_host_fixture_abi' "$repo_root/crates/product-core/build.rs"
-grep -q 'sakamoto_product_status.h' "$repo_root/src/product/native/sakamoto_product_host_fixture_abi.c"
+grep -q 'sakamoto_product_status.h' "$repo_root/tests/host/fixtures/sakamoto_product_host_fixture_abi.c"
 grep -q 'sakamoto_product_status.h' "$repo_root/src/product/native/sakamoto_product_vapi.c"
 grep -q 'SAKAMOTO_PRODUCT_VPP_REVISION' "$plugin_cmake"
 grep -q 'SAKAMOTO_PRODUCT_VPP_REVISION' "$plugin_source"

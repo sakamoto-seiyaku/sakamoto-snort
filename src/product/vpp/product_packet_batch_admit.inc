@@ -197,8 +197,10 @@ product_primary_batch_append (vlib_main_t *vm, vlib_node_runtime_t *node,
       return 0;
     }
   u16 target = vlib_get_worker_thread_index (owner);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (graph->misroute_next)
     { graph->misroute_next = 0; target = vm->thread_index; metadata->state_bits |= PRODUCT_META_TRACE; }
+#endif
   metadata->state_bits |= PRODUCT_META_HANDOFF_CREDIT;
   product_metadata_store (vlib_get_buffer (vm, bi), metadata);
   u32 i = batch->count++;

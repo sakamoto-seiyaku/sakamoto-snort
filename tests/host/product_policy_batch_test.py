@@ -15,8 +15,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 GRAPH = (ROOT / "src/product/vpp/product_packet_graph.c").read_text()
-FIXTURES = (ROOT / "src/product/vpp/product_packet_graph_host_fixtures.inc").read_text()
-EVIDENCE = (ROOT / "src/product/vpp/product_packet_graph_host_evidence.c").read_text()
+FIXTURES = (ROOT / "tests/host/fixtures/product_packet_graph_host_fixtures.inc").read_text()
+EVIDENCE = (ROOT / "tests/host/fixtures/product_packet_graph_host_evidence.c").read_text()
 ADAPTER = (ROOT / "src/product/vpp/product_root_nfqueue_adapter.c").read_text()
 
 

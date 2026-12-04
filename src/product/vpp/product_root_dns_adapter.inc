@@ -777,7 +777,9 @@ static void root_dns_sync (root_dns_owner_t *owner, u64 now)
   const product_root_dns_io_callbacks_t io_callbacks = {
     .watch = root_dns_watch, .answer = root_dns_io_answer, .failed = root_dns_io_failed,
     .authorize = owner->profile == 2 ? root_dns_authorize : NULL,
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     .trust_directory = getenv("SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY"),
+#endif
     .bootstrap_network = root_dns_bootstrap_network, .progress = root_dns_io_progress,
   };
   if (owner->profile == 2 || (root_dns_raw (owner, 4) && root_dns_raw (owner, 6)))

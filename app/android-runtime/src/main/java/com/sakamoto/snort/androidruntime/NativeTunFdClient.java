@@ -16,13 +16,6 @@ final class NativeTunFdClient {
 
     static String lastStopDetail() { return lastStopDetail; }
 
-    static void attach(String runtimePath, long generation, int rawFd, int controlledUid)
-            throws IOException {
-        if (call(runtimePath, generation, 1, rawFd, controlledUid) != 0) {
-            throw new IOException("native TUN handoff rejected");
-        }
-    }
-
     static boolean stop(String runtimePath, long generation) {
         lastStopDetail = "not_attempted";
         long deadline = SystemClock.elapsedRealtime() + 8000;
@@ -51,7 +44,7 @@ final class NativeTunFdClient {
             throw new IOException("native TUN unknown-identity handoff rejected");
     }
 
-    private static int call(String runtimePath, long generation, int command,
+    static int call(String runtimePath, long generation, int command,
                             int rawFd, int uid) throws IOException {
         ParcelFileDescriptor descriptor = rawFd >= 0 ? ParcelFileDescriptor.adoptFd(rawFd) : null;
         try (LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_SEQPACKET)) {

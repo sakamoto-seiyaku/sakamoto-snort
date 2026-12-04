@@ -50,7 +50,7 @@ Root/TUN 的读取预算分别见 [Root adapter](../../src/product/vpp/product_r
 
 ### 4. Producer 批量发布与 receiver 合并是两件事
 
-[Primary](../../src/product/vpp/product_packet_graph.c#L1213)、[completion](../../src/product/vpp/product_packet_graph.c#L1865)、[fragment](../../src/product/vpp/product_packet_fragment_graph.inc#L275) 的实际 retained publication 都是一包调用。固定 pin 的 [enqueue](https://github.com/FDio/vpp/blob/9258530f3804a152578ce11cc7c8a1e9eab88ed0/src/vlib/buffer_funcs.c#L303) 每次调用按 target 取得并发布一个 element；现有 [retained core patch](../../src/product/vpp/patches/core/0001-vlib-nonblocking-retained-enqueue.patch) 已接受 arrays 和 failed-index 集合，缺少的是产品完整调用路径。
+[Primary](../../src/product/vpp/product_packet_graph.c#L1213)、[completion](../../src/product/vpp/product_packet_graph.c#L1865)、[fragment](../../tests/host/fixtures/product_packet_fragment_graph.inc#L275) 的实际 retained publication 都是一包调用。固定 pin 的 [enqueue](https://github.com/FDio/vpp/blob/9258530f3804a152578ce11cc7c8a1e9eab88ed0/src/vlib/buffer_funcs.c#L303) 每次调用按 target 取得并发布一个 element；现有 [retained core patch](../../src/product/vpp/patches/core/0001-vlib-nonblocking-retained-enqueue.patch) 已接受 arrays 和 failed-index 集合，缺少的是产品完整调用路径。
 
 另一方面，[receiver](https://github.com/FDio/vpp/blob/9258530f3804a152578ce11cc7c8a1e9eab88ed0/src/vlib/buffer_funcs.c#L471) 已把多个 element 合成 graph frame；普通 [`single_next`](https://github.com/FDio/vpp/blob/9258530f3804a152578ce11cc7c8a1e9eab88ed0/src/vlib/buffer_funcs.c#L195) 也向已有 next frame 追加。因此 `count=1` 不能统一解释成“每包跑整张图”。这里可减少的是 producer 操作，不是重建 receiver。
 

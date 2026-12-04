@@ -13,7 +13,7 @@ evidence_dir="${SAKAMOTO_S175_LIFECYCLE_EVIDENCE_DIR:-/tmp/sakamoto-s175-product
 launcher="$repo_root/tools/product/run-host-vpp.sh"
 stopper="$repo_root/tools/product/stop-host-vpp.sh"
 residue="$repo_root/tools/product/host-residue-check.sh"
-host_graph_source="$repo_root/src/product/vpp/product_packet_graph_host_evidence.c"
+host_graph_source="$repo_root/tests/host/fixtures/product_packet_graph_host_evidence.c"
 fixture_id=s175-bounded-drain-generation-v1
 vpp_pid=
 

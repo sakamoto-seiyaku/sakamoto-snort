@@ -46,8 +46,9 @@ const STORAGE_BUDGET: u64 = 256 * 1024 * 1024;
 // Includes a further 4 MiB for bounded DNS details, keys and pending writes.
 const WORKING_RESERVE: u64 = 52 * 1024 * 1024;
 const CLOCK_RECONCILE: Duration = Duration::from_secs(60);
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy)]
+#[cfg_attr(any(test, feature = "test-fault-hooks"), derive(Deserialize))]
+#[cfg_attr(any(test, feature = "test-fault-hooks"), serde(deny_unknown_fields))]
 struct RetentionLimits {
     minute_age_us: u64,
     hour_age_us: u64,
@@ -55,7 +56,7 @@ struct RetentionLimits {
     end_age_us: u64,
     budget_bytes: u64,
     working_reserve_bytes: u64,
-    #[serde(default)]
+    #[cfg_attr(any(test, feature = "test-fault-hooks"), serde(default))]
     clock_offset_us: u64,
 }
 impl Default for RetentionLimits {
@@ -71,8 +72,14 @@ impl RetentionLimits {
         DATABASE_LIMIT.min((self.budget_bytes - self.working_reserve_bytes) / 3)
             / 4096 * 4096
     }
+    #[cfg(any(test, feature = "test-fault-hooks"))]
+    fn test_config_path(path: &Path) -> PathBuf {
+        path.with_extension("retention-test.json")
+    }
+
+    #[cfg(any(test, feature = "test-fault-hooks"))]
     fn load(path: &Path) -> Result<(Self, bool), String> {
-        let config_path = path.with_extension("retention-test.json");
+        let config_path = Self::test_config_path(path);
         let bytes = match std::fs::read(config_path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Self::default(), false)),
@@ -1367,7 +1374,8 @@ impl ObservationStore {
             .to_string_lossy().into_owned();
         let lock = self.path.with_extension("lock").file_name().unwrap()
             .to_string_lossy().into_owned();
-        let test_config = self.path.with_extension("retention-test.json").file_name().unwrap()
+        #[cfg(any(test, feature = "test-fault-hooks"))]
+        let test_config = RetentionLimits::test_config_path(&self.path).file_name().unwrap()
             .to_string_lossy().into_owned();
         let mut files = BTreeMap::<String, u64>::new();
         let mut total = 0u64;
@@ -1375,7 +1383,11 @@ impl ObservationStore {
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name != predecessor && name != lock && name != test_config
+            #[cfg(any(test, feature = "test-fault-hooks"))]
+            let is_test_config = name == test_config;
+            #[cfg(not(any(test, feature = "test-fault-hooks")))]
+            let is_test_config = false;
+            if name != predecessor && name != lock && !is_test_config
                 && !name.starts_with(&stem) { continue; }
             let metadata = entry.metadata().map_err(|e| e.to_string())?;
             if metadata.is_file() {
@@ -1587,7 +1599,10 @@ impl ObservationStore {
     }
 
     fn open_mode(path: &Path, boot_count: Option<u32>, saved: bool) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-fault-hooks"))]
         let (limits, scaled_test) = RetentionLimits::load(path)?;
+        #[cfg(not(any(test, feature = "test-fault-hooks")))]
+        let (limits, scaled_test) = (RetentionLimits::default(), false);
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

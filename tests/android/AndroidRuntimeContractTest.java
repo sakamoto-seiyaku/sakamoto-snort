@@ -44,7 +44,7 @@ public final class AndroidRuntimeContractTest {
                 "normal RuntimeService manifest gate accepts the shipped Product ABI");
         requestRoundTripIsVersionedAndProfileAware();
         productMutationRequestsAreVersionedServiceRequests();
-        profilePreferenceControlsWaitForReadback(java.nio.file.Paths.get(args[1]));
+        profilePreferenceControlsWaitForReadback(java.nio.file.Paths.get(args[2]));
         queuedProfilePreferenceRequestsReceiveFailureOnDestroy(java.nio.file.Paths.get(args[1]));
         lifecycleRequestOrderingRejectsDelayedStarts();
         runtimeProfileInitializationPlanIsExplicitAndRecoverable();

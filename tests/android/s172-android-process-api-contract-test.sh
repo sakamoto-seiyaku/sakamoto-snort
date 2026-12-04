@@ -87,6 +87,7 @@ compile_android_java() {
 # verbose output as evidence that Process was loaded from android.jar; this is
 # a test observation, not a product-build gate on javac's unstable log text.
 mapfile -t sources < <(find "$repo_root/app/android-runtime/src/main/java" \
+  "$repo_root/app/android-runtime/src/release/java" \
   -type f -name '*.java' -print | sort)
 ((${#sources[@]} > 0))
 compile_android_java -verbose -d "$classes_dir" "${sources[@]}" \

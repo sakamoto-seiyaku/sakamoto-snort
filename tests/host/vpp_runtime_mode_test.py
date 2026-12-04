@@ -61,6 +61,7 @@ class VppRuntimeModeTest(unittest.TestCase):
             binary = Path(directory) / "runtime_mode_test"
             harness.write_text(HARNESS)
             subprocess.run(["cc", "-std=c11", "-D_POSIX_C_SOURCE=200809L",
+                            "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1",
                             "-Wall", "-Wextra", "-Werror", "-O2",
                             str(harness), str(MODE_SOURCE),
                             "-Wl,--wrap=getenv", "-o", str(binary)],

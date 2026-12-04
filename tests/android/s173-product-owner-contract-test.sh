@@ -47,7 +47,7 @@ grep -Fq 'ProductCoreOwner.GlobalDecision postKill' "$service"
 grep -Fq 'cleanup_failed' "$service"
 grep -Fq 'productCoreSession = null;' "$service"
 grep -Fq 'vppProcess = null;' "$service"
-grep -Fq 'if (cleanupFaultInjected)' "$service"
+grep -Fq 'if (ENABLE_TEST_FAULTS && cleanupFaultInjected)' "$service"
 grep -Fq 'File.createTempFile' "$owner"
 grep -Fq 'candidate.renameTo(target)' "$owner"
 grep -Fq 'output.getFD().sync()' "$owner"
@@ -83,7 +83,7 @@ def method_body(signature):
 
 start = method_body("private void startProductCoreRuntime(")
 prepare = method_body("private void prepareProductCoreProfile(")
-fail = method_body("private void failProductCoreGeneration(")
+fail = method_body("void failProductCoreGeneration(")
 stop = method_body("private boolean stopRuntime(boolean stopService)")
 residue = method_body("private boolean stopProductCoreResidue(boolean stopService)")
 
@@ -91,7 +91,7 @@ if "return stopProductCoreResidue(stopService)" not in stop:
     raise AssertionError("Product Core STOP can fall through to the legacy cleanup path")
 if start.index("auditProductCoreOwners") > start.index("cleanProductCoreResidue(ownerDecision)"):
     raise AssertionError("Product Core START deletes residue before owner audit")
-if start.index("if (cleanupFaultInjected)") > start.index("cleanProductCoreResidue(ownerDecision)"):
+if start.index("if (ENABLE_TEST_FAULTS && cleanupFaultInjected)") > start.index("cleanProductCoreResidue(ownerDecision)"):
     raise AssertionError("Product Core START cleanup fault can be bypassed")
 if prepare.index("owner.write") > prepare.index("ProductCoreOwner.writeAtomic"):
     raise AssertionError("Product Core START publishes startup before durable owner record")
@@ -110,7 +110,7 @@ if "return false;" not in stop[stop.index("if (!clean)"):stop.index("productCore
     raise AssertionError("Product Core STOP does not retain durable owner authority on cleanup failure")
 if "auditProductCoreOwnerForStop" not in residue or "cleanProductCoreResidue(ownerDecision)" not in residue:
     raise AssertionError("Product Core STOP residue path lacks its own owner audit/cleanup")
-if residue.index("if (cleanupFaultInjected)") > residue.index("cleanProductCoreResidue(ownerDecision)"):
+if residue.index("if (ENABLE_TEST_FAULTS && cleanupFaultInjected)") > residue.index("cleanProductCoreResidue(ownerDecision)"):
     raise AssertionError("Product Core STOP residue deletes before cleanup fault barrier")
 audit = method_body("private ProductCoreOwner.GlobalDecision auditProductCoreOwners(")
 if audit.index("auditGlobalProductCoreProcess") > audit.index("auditProductCoreProfile"):

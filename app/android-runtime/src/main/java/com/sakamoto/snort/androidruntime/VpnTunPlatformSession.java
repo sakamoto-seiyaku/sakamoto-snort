@@ -56,7 +56,7 @@ public final class VpnTunPlatformSession implements AutoCloseable {
                     .setMtu(mtu)
                     .addAddress(IPV4_ADDRESS, 32)
                     .addRoute("0.0.0.0", 0);
-            if (graphValidation) {
+            if (RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS && graphValidation) {
                 builder.addAllowedApplication(service.getPackageName());
             }
             if (enableIpv6) {

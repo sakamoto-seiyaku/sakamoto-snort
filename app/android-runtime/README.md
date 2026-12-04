@@ -15,7 +15,8 @@ and the shared Rust query API.
 It is separate from `experiments/vpp-nfq-poc/android/vpn-lite/`, which remains
 migration evidence and a disposable harness.
 
-`RuntimeService` is the sole lifecycle authority. `DebugControlActivity` sends
+`RuntimeService` is the sole lifecycle authority. The [Debug source set](src/debug/)
+contains `DebugControlActivity` and its probes. The Activity sends
 versioned lifecycle and online rule requests and reads the runtime and observation
 projections. Root and VPN select one profile-owned VPP
 core directory and one artifact identity contract; only one profile can be
@@ -34,11 +35,25 @@ generated-VAPI build inputs. The experiment tree remains migration evidence;
 its packet Adapter artifacts are not packaged or promoted by this app. An
 explicit stage path is checked but never supplemented implicitly.
 
-Build with the default stage when it is available:
+Build a Debug APK from a pinned, clean VPP stage:
 
 ```sh
-app/android-runtime/scripts/build-debug-apk.sh
+export SAKAMOTO_VPP_SOURCE_DIR=/path/to/pinned/vpp
+export SAKAMOTO_VPP_STAGE_DIR=/path/to/clean/android-vpp-stage
+export SAKAMOTO_ANDROID_PRODUCT_STAGE_DIR="$PWD/build-output/android-product-debug"
+app/android-runtime/scripts/build-debug-apk.sh --stage-only
+app/android-runtime/scripts/build-debug-apk.sh --apk-only
 ```
+
+For a Release build with local test signing, set
+`SAKAMOTO_ANDROID_PRODUCT_STAGE_DIR` to a separate output directory and run both
+commands with [`build-release-candidate-apk.sh`](scripts/build-release-candidate-apk.sh).
+Use [`build-final-release-apk.sh`](scripts/build-final-release-apk.sh) with the
+release signing inputs for final signing. Both release variants omit the Debug
+Activity, launcher entry and probes. The Release Java source set makes the
+fault-hook calls compile out; the native stage disables the C and Rust hooks.
+APK assembly holds a shared stage lock from validation through native copy and
+requires matching fault settings. Rebuild older stages before packaging them.
 
 Native CMake/Ninja, Rust and JNI intermediates persist below
 `build-output/product-build-cache/android/`; the owned Product distribution is
@@ -49,6 +64,11 @@ APK-only builds also retain validated Java/DEX outputs in the separate `apk/`
 cache. Packaging, version-code allocation and signing run for each APK.
 
 Host contract coverage is in `tests/android/android-runtime-contract-test.sh`.
+Use [the APK hygiene check](../../tests/android/check_release_hygiene.py) to
+compare a Release Candidate and a Debug APK. Pass the exact unstripped Release
+plugin emitted by `--stage-only` when `SAKAMOTO_ANDROID_PRODUCT_SYMBOLS_DIR`
+is set; the check matches it to the packaged plugin before checking its symbols
+and disassembly.
 
 Root and VPN share one [VPP-owned rule configuration](../../docs/interfaces/T01_RULE_CONFIGURATION.md).
 The Activity uses PackageManager and LauncherApps to display applications by full Linux UID;

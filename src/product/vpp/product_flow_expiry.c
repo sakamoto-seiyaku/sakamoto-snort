@@ -416,6 +416,7 @@ VLIB_CLI_COMMAND (product_flow_expiry_show_cli, static) = {
   .path = "show product expiry", .short_help = "show product expiry", .function = show_cli,
 };
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static clib_error_t *
 stale_cli (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *command)
 {
@@ -450,3 +451,4 @@ expiry_config (vlib_main_t *vm, unformat_input_t *input)
   return NULL;
 }
 VLIB_CONFIG_FUNCTION (expiry_config, "product-flow-expiry");
+#endif
