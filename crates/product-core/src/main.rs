@@ -1,3 +1,5 @@
+mod linux_control;
+
 use sakamoto_product_core::{
     ConfigRule, ErrorCode, ProductCore, ProductError, RuleConfigRequest, Status,
 };
@@ -69,12 +71,20 @@ fn print_status(label: &str, status: &Status) {
 
 fn usage() -> ! {
     eprintln!("usage: sakamoto-product-core-host <query|dashboard-query|rule-query|rule-clear|rule-export> <api-socket> <generation> [cursor]\n       sakamoto-product-core-host saved-history <observation-store-path>\n       sakamoto-product-core-host rule-import <api-socket> <generation> <expected-saved> <json-file>\n       sakamoto-product-core-host rule-replace <api-socket> <generation> <expected-saved> <uid> <src-ipv4> <dst-ipv4> <src-port> <dst-port> <allow|drop>");
+    eprintln!("       sakamoto-product-core-host {}", linux_control::USAGE);
+    eprintln!("       sakamoto-product-core-host {}", sakamoto_control_ipc::cli::USAGE);
     std::process::exit(2);
 }
 
 fn main() {
     let mut arguments = env::args().skip(1);
     let command = arguments.next().unwrap_or_else(|| usage());
+    match command.as_str() {
+        "serve-control" => std::process::exit(linux_control::run(arguments)),
+        "control" => std::process::exit(sakamoto_control_ipc::cli::run(arguments)),
+        _ => {}
+    }
+
     let Some(socket) = arguments.next() else {
         usage()
     };

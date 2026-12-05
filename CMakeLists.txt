@@ -536,6 +536,21 @@ add_test(NAME sakamoto-product-path-contract
   COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_path_contract.sh")
 add_test(NAME sakamoto-product-core-profile-contract
   COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_core_profile_contract.sh")
+add_test(NAME sakamoto-control-ipc-protocol
+  COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/cargo-target"
+    cargo test --locked --offline --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+    -p sakamoto-control-ipc --test protocol)
+add_test(NAME sakamoto-product-control-socket
+  COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/cargo-target"
+    cargo test --locked --offline --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+    -p sakamoto-product-core --features test-fault-hooks --test control_socket)
+add_test(NAME sakamoto-product-control-live
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1 PYTHONOPTIMIZE=0
+    python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/control_ipc_live_test.py" --ctest)
+set_tests_properties(sakamoto-product-control-live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+set_tests_properties(sakamoto-control-ipc-protocol sakamoto-product-control-socket
+  PROPERTIES TIMEOUT 120)
+
 
 
 

@@ -54,7 +54,7 @@ try:
         ROOT/"tests/host/t23_query_delay.c", "-ldl", "-o", out/"query-delay.so"])
     live = dict(env,LD_PRELOAD=str(out/"query-delay.so"),
                 SAKAMOTO_QUERY_DELAY_ARM=str(out/"query-delay.arm"),SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR=str(include),
-                SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR=str(artifact/"lib"),
+                SAKAMOTO_PRODUCT_VAPI_SOURCE=str(artifact/"include/vapi-client-source.c"),SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR=str(artifact/"lib"),
                 SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR=str(artifact/"include/vapi"),
                 SAKAMOTO_OBSERVATION_PRODUCER=str(out/"producer"))
     run("rust-native",["cargo","test","-p","sakamoto-product-core","--lib","native_",

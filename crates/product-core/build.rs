@@ -179,6 +179,44 @@ fn main() {
             "observation C transport compilation failed"
         );
     }
+    let vapi_object = out_dir.join("product_vapi_client.o");
+    println!("cargo:rerun-if-env-changed=SAKAMOTO_PRODUCT_VAPI_SOURCE");
+    if use_vapi {
+        let input = PathBuf::from(env::var_os("SAKAMOTO_PRODUCT_VAPI_SOURCE")
+            .expect("generated VAPI requires the pinned vapi.c (SAKAMOTO_PRODUCT_VAPI_SOURCE)"));
+        let patch = include_dir.with_file_name("vpp").join("product-vapi-uds.patch");
+        let patched = out_dir.join("vapi.c");
+        println!("cargo:rerun-if-changed={}", input.display());
+        println!("cargo:rerun-if-changed={}", patch.display());
+        if patched.exists() {
+            std::fs::remove_file(&patched).expect("replace previous Product VAPI source");
+        }
+        let status = Command::new("patch")
+            .args(["--batch", "--forward", "--fuzz=0", "-o"])
+            .arg(&patched)
+            .arg(&input)
+            .arg(&patch)
+            .status()
+            .expect("apply checked-in Product VAPI socket patch");
+        assert!(status.success(), "VAPI socket patch does not match pinned source");
+
+        let generated = generated_include.as_ref().unwrap();
+        let generated_root = if generated.ends_with("vapi") {
+            generated.parent().unwrap()
+        } else {
+            generated
+        };
+        let mut command = Command::new(target_tool("CC", &target, "cc"));
+        command.args(["-std=gnu11", "-O2", "-fPIC", "-fvisibility=hidden"])
+            .arg("-I").arg(vapi_include.as_ref().unwrap())
+            .arg("-I").arg(generated_root);
+        if target.ends_with("-android") {
+            command.args(["-include", "sys/endian.h"]);
+        }
+        let status = command.arg("-c").arg(&patched).arg("-o").arg(&vapi_object)
+            .status().expect("compile private Product VAPI client");
+        assert!(status.success(), "private Product VAPI compilation failed");
+    }
     let archiver_name = target_tool("AR", &target, "ar");
     let status = Command::new(archiver_name)
         .args(["crus"])
@@ -192,6 +230,7 @@ fn main() {
             .args(["rus"])
             .arg(&library)
             .arg(&observation_object)
+            .arg(&vapi_object)
             .status()
             .expect("observation archive")
             .success());
@@ -206,7 +245,8 @@ fn main() {
                 PathBuf::from(vapi_library).display()
             );
         }
-        println!("cargo:rustc-link-lib=dylib=vapiclient");
+        println!("cargo:rustc-link-lib=dylib=vlibmemoryclient");
+        println!("cargo:rustc-link-lib=dylib=vlibapi");
         println!("cargo:rustc-link-lib=dylib=svm");
         println!("cargo:rustc-link-lib=dylib=vppinfra");
         if target.ends_with("-android") {
@@ -216,12 +256,6 @@ fn main() {
             println!("cargo:rustc-link-lib=dl");
             println!("cargo:rustc-link-lib=m");
         } else {
-            // Host linkers do not recursively search a shared library's
-            // NEEDED closure. Keep the official vapiclient dependencies
-            // explicit so a relocated verified VPP stage links reliably.
-            for library in ["vlibmemoryclient", "vlibapi", "svm", "vppinfra"] {
-                println!("cargo:rustc-link-lib=dylib={library}");
-            }
             println!("cargo:rustc-link-lib=pthread");
             println!("cargo:rustc-link-lib=dl");
             println!("cargo:rustc-link-lib=rt");

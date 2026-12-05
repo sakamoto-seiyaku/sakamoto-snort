@@ -11,6 +11,7 @@ expected_patch_series_sha256=884aa3aac9457d8b34482f0d0c0faeb933831653f37e0f856fd
 # The test accepts only caller-supplied clean product inputs. The VPP stage is
 # the sole source for generated headers, host tools, and runtime libraries; no
 # independent include tree or source-tree generator is a product input.
+# The private socket transport compiles the pinned upstream vapi.c.
 source_input="${SAKAMOTO_S172_VPP_SOURCE_DIR:-}"
 input_stage="${SAKAMOTO_S172_VPP_STAGE_DIR:-}"
 ndk_root="${SAKAMOTO_S172_ANDROID_NDK_ROOT:-/home/js/.local/share/android-sdk/ndk/29.0.14206865}"
@@ -31,10 +32,11 @@ grep -Fq 'RENAME_NOREPLACE = 1' "$build_script"
 grep -Fq 'RENAME_EXCHANGE = 2' "$build_script"
 grep -Fq 'publish_product_stage_atomic fresh' "$build_script"
 if grep -Fq 'vpp_source_dir/src/tools/vppapigen' "$build_script" || \
-    grep -Fq 'vpp_source_dir/src/vpp-api/vapi' "$build_script"; then
+    grep -Eq 'vpp_source_dir/src/vpp-api/vapi/[^"]*\.py' "$build_script"; then
   echo "stage-only still depends on source-tree VPP generators" >&2
   exit 1
 fi
+grep -Fq 'SAKAMOTO_PRODUCT_VAPI_SOURCE="$vpp_source_dir/src/vpp-api/vapi/vapi.c"' "$build_script"
 if grep -Fq 'rm -rf -- "$product_stage"' "$build_script"; then
   echo "stage-only removes the public product stage before publishing" >&2
   exit 1
@@ -421,8 +423,12 @@ while IFS= read -r -d '' link; do
   esac
 done < <(find "$product_stage" -type l -print0)
 
-readelf -d "$rust_library" | grep -F 'libvapiclient.so' >/dev/null
-readelf -Ws "$rust_library" | grep -F 'vapi_ctx_alloc' >/dev/null
+readelf -d "$rust_library" | grep -F 'libvlibmemoryclient.so' >/dev/null
+if readelf -d "$rust_library" | grep -F 'libvapiclient.so' >/dev/null ||
+   readelf --dyn-syms -W "$rust_library" | grep -F 'vapi_ctx_alloc' >/dev/null; then
+  echo "Product Core must not resolve or publish its private VAPI transport dynamically" >&2
+  exit 1
+fi
 readelf -d "$jni_library" | grep -F 'libsakamoto_product_core.so' >/dev/null
 
 plugin_dynamic="$work_dir/product-plugin.dynamic"

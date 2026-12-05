@@ -99,13 +99,14 @@ def method_body(signature, source=source):
 start = method_body("private void startProductCoreRuntime(")
 launch = method_body("private Process launch(ProcessBuilder", supervisor)
 prepare = method_body("static void prepareProductCoreProfile(", supervisor)
-stop = method_body("private boolean stopRuntime(boolean stopService)")
+stop = method_body("private boolean stopRuntime()")
+explicit_stop = method_body("private boolean stopExplicitRuntime(")
 terminate = method_body("boolean terminateProductCoreProcess(", supervisor)
 product_builder = method_body("static ProcessBuilder buildProductCoreProcessBuilder(", supervisor)
 monitor_product_exit = start[start.index("this.vpp.monitorProductCoreExit"):start.index("continueProductCoreStartup();", start.index("this.vpp.monitorProductCoreExit"))]
 payload = method_body("static Payload fromStage(", supervisor)
 launch_config = method_body("Process launch(Payload", supervisor)
-query_product = method_body("private void queryProductCoreRuntime(")
+query_product = method_body("private RuntimeControlNative.Status queryProductCoreRuntime(")
 for forbidden in (
         "/system/bin/sh", "SU_PATH", "new ProcessBuilder(\"/system/bin/su\"",
         "echo $$", "vpp.pid",
@@ -199,9 +200,13 @@ product_process_clear_index = stop.index("vpp.clearExitedProcess();", product_su
 product_stopped_publish_index = stop.index("RuntimeSnapshot.stopped(", product_process_clear_index)
 if "process = null;" not in method_body("void clearExitedProcess(", supervisor):
     raise AssertionError("VPP handle must be cleared on completed shutdown")
-product_stop_clear_index = stop.index("stopRequested = false;", product_stopped_publish_index)
-if not product_process_clear_index < product_stopped_publish_index < product_stop_clear_index:
-    raise AssertionError("Product Core STOP must clear the process and publish stopped before clearing stopRequested")
+if not product_process_clear_index < product_stopped_publish_index:
+    raise AssertionError("Product Core STOP must clear the process before publishing stopped")
+explicit_stop_call_index = explicit_stop.index("stopRuntime()")
+explicit_epoch_guard_index = explicit_stop.index("explicitLifecycle.runIfCurrent(epoch", explicit_stop_call_index)
+explicit_stop_flag_index = explicit_stop.index("stopRequested = pause && stopped;", explicit_epoch_guard_index)
+if not explicit_stop_call_index < explicit_epoch_guard_index < explicit_stop_flag_index:
+    raise AssertionError("Product Core explicit STOP must finish stopRuntime before updating stopRequested under epoch guard")
 if "RuntimeSnapshot.STATE_STOPPING.equals(snapshot.state)" not in monitor_product_exit:
     raise AssertionError("Product Core exit monitor must ignore the expected STOPPING exit")
 dead_process_start = query_product.index("if (process == null || !process.isAlive())")

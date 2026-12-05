@@ -1,0 +1,31 @@
+[Unit]
+Description=Sakamoto local control service
+
+[Service]
+Type=exec
+# This unit serves saved history without VPP. Sites with a separately
+# supervised VPP can configure its API socket and generation in a drop-in.
+DynamicUser=yes
+User=sakamoto-control
+ExecStart=/usr/bin/sakamoto-product-core-host serve-control --socket /run/sakamoto/control.sock --observation-store /var/lib/sakamoto/observation/overall.json
+RuntimeDirectory=sakamoto
+RuntimeDirectoryMode=0750
+StateDirectory=sakamoto
+StateDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

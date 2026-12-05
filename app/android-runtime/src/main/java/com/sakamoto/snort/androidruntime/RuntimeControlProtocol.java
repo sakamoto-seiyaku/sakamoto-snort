@@ -7,6 +7,7 @@ public final class RuntimeControlProtocol {
     public static final String NAME = "android-runtime-control/v1";
 
     public static final String ACTION_START = "start";
+    public static final String ACTION_CONTROL_LISTEN = "control_listen";
     public static final String ACTION_QUERY = "query";
     public static final String ACTION_COMPLETE_RULE_CONFIG = "complete_rule_config";
     public static final String ACTION_RULE_IMPORT = "rule_import";

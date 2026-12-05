@@ -1305,3 +1305,134 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeSniQuery(
     (int)s.name_length,s.name);
   return (*env)->NewStringUTF(env,text);
 }
+
+typedef struct {
+    JavaVM *vm;
+    jobject service;
+    jmethodID dispatch;
+    sakamoto_product_control_server_t *server;
+} product_control_owner_t;
+
+static JNIEnv *product_control_env(JavaVM *vm, int *attached) {
+    JNIEnv *env = NULL;
+    *attached = 0;
+    jint result = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (result == JNI_EDETACHED) {
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
+        *attached = 1;
+    } else if (result != JNI_OK) {
+        return NULL;
+    }
+    return env;
+}
+
+static void product_control_release(JNIEnv *env, product_control_owner_t *owner) {
+    (*env)->DeleteGlobalRef(env, owner->service);
+    free(owner);
+}
+
+static jbyteArray product_control_array(JNIEnv *env, sakamoto_product_bytes_t bytes) {
+    jbyteArray array = (*env)->NewByteArray(env, (jsize)bytes.length);
+    if (array && bytes.length)
+        (*env)->SetByteArrayRegion(env, array, 0, (jsize)bytes.length, (const jbyte *)bytes.data);
+    return array;
+}
+
+static void product_control_call(void *context, uint32_t action, uint32_t profile,
+    sakamoto_product_bytes_t request, sakamoto_control_reply_fn reply, void *sink) {
+    product_control_owner_t *owner = context;
+    int attached;
+    JNIEnv *env = product_control_env(owner->vm, &attached);
+    if (!env) return;
+    if ((*env)->PushLocalFrame(env, 4) == JNI_OK) {
+        jbyteArray input = product_control_array(env, request);
+        jbyteArray output = NULL;
+        if (input && !(*env)->ExceptionCheck(env))
+            output = (*env)->CallObjectMethod(env, owner->service, owner->dispatch,
+                    (jint)action, (jint)profile, input);
+        if (output && !(*env)->ExceptionCheck(env)) {
+            jsize length = (*env)->GetArrayLength(env, output);
+            if (length > 0 && (uint32_t)length <= SAKAMOTO_CONTROL_MAX_BYTES) {
+                jbyte *data = (*env)->GetByteArrayElements(env, output, NULL);
+                if (data) {
+                    reply(sink, (sakamoto_product_bytes_t){(const uint8_t *)data, (uint32_t)length});
+                    (*env)->ReleaseByteArrayElements(env, output, data, JNI_ABORT);
+                }
+            }
+        }
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (attached) (*owner->vm)->DetachCurrentThread(owner->vm);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlStart(
+    JNIEnv *env, jclass type, jstring path, jobject service) {
+    (void)type;
+    jclass service_type = (*env)->GetObjectClass(env, service);
+    if (!service_type) return 0;
+    jmethodID dispatch = (*env)->GetMethodID(env, service_type, "dispatchControl", "(II[B)[B");
+    (*env)->DeleteLocalRef(env, service_type);
+    if (!dispatch) return 0;
+    product_control_owner_t *owner = calloc(1, sizeof(*owner));
+    if (!owner) return 0;
+    owner->dispatch = dispatch;
+    if ((*env)->GetJavaVM(env, &owner->vm) != JNI_OK) { free(owner); return 0; }
+    owner->service = (*env)->NewGlobalRef(env, service);
+    if (!owner->service) { free(owner); return 0; }
+    const char *path_chars = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!path_chars) { product_control_release(env, owner); return 0; }
+    owner->server = sakamoto_product_control_start(
+        (sakamoto_product_bytes_t){(const uint8_t *)path_chars, (uint32_t)strlen(path_chars)},
+        owner, product_control_call);
+    (*env)->ReleaseStringUTFChars(env, path, path_chars);
+    if (!owner->server) { product_control_release(env, owner); return 0; }
+    return (jlong)(uintptr_t)owner;
+}
+
+JNIEXPORT void JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlShutdown(
+    JNIEnv *env, jclass type, jlong server) {
+    (void)type;
+    product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
+    if (!owner) return;
+    // Shutdown joins the callback workers, including on accept-thread unwind.
+    sakamoto_product_control_shutdown(owner->server);
+    product_control_release(env, owner);
+}
+
+typedef struct {
+    JNIEnv *env;
+    jbyteArray output;
+} product_control_java_reply_t;
+
+static void product_control_java_reply(void *context, sakamoto_product_bytes_t response) {
+    product_control_java_reply_t *sink = context;
+    sink->output = product_control_array(sink->env, response);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDispatch(
+    JNIEnv *env, jclass type, jlong handle, jlong generation, jstring store,
+    jbyteArray input, jboolean status) {
+    (void)type;
+    jsize length = (*env)->GetArrayLength(env, input);
+    if (length <= 0 || (uint32_t)length > SAKAMOTO_CONTROL_MAX_BYTES) return NULL;
+    const char *path = (*env)->GetStringUTFChars(env, store, NULL);
+    if (!path) return NULL;
+    jbyte *data = (*env)->GetByteArrayElements(env, input, NULL);
+    product_control_java_reply_t reply = {.env = env, .output = NULL};
+    if (data) {
+        sakamoto_product_bytes_t bytes = {(const uint8_t *)data, (uint32_t)length};
+        sakamoto_product_bytes_t empty = {NULL, 0};
+        sakamoto_product_control_dispatch(
+            (sakamoto_product_core_handle_t *)(uintptr_t)handle, (uint64_t)generation,
+            (sakamoto_product_bytes_t){(const uint8_t *)path, (uint32_t)strlen(path)},
+            status ? bytes : empty, status ? empty : bytes,
+            product_control_java_reply, &reply);
+        (*env)->ReleaseByteArrayElements(env, input, data, JNI_ABORT);
+    }
+    (*env)->ReleaseStringUTFChars(env, store, path);
+    return reply.output;
+}

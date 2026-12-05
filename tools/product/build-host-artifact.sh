@@ -239,7 +239,9 @@ product_open_build_cache host "$artifact_root" \
   --input "target=$(rustc -vV)" --input "cargo=$(cargo --version)" \
   --input "cmake=$(cmake --version)" --input "compiler=$(cc --version)" \
   --input "vpp_stage=$stage_dir" --input "vpp_source=$vpp_source" \
-  --input build_type=default --file "vpp_identity=$stage_manifest"
+  --input build_type=default --file "vpp_identity=$stage_manifest" \
+  --file "vapi_patch=$repo_root/src/product/vpp/product-vapi-uds.patch" \
+  --file "vapi_bridge=$repo_root/src/product/native/sakamoto_product_vapi.c"
 
 if [[ -e "$artifact_root" ]]; then
   if [[ ! -d "$artifact_root" || ! -f "$artifact_marker" ||
@@ -341,6 +343,7 @@ if [[ ! -d "$generated_vapi_dir" ]]; then
   exit 1
 fi
 
+export SAKAMOTO_PRODUCT_VAPI_SOURCE="$vpp_source/src/vpp-api/vapi/vapi.c"
 export SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR="$vpp_include"
 export SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$vpp_lib"
 export SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$generated_vapi_dir"
@@ -350,6 +353,7 @@ cargo build --release -p sakamoto-product-core
 install -m 0755 "$CARGO_TARGET_DIR/release/sakamoto-product-core-host" \
   "$artifact_root/bin/sakamoto-product-core-host"
 
+install -Dm0644 "$SAKAMOTO_PRODUCT_VAPI_SOURCE" "$artifact_root/include/vapi-client-source.c"
 cp "$repo_root/src/product/vpp/product-vpp-artifact.properties" \
   "$artifact_root/product-vpp-artifact.properties"
 {

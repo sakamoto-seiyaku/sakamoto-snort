@@ -89,6 +89,7 @@ def main():
             '-o', out / 'producer'], environment)
         environment.update(CARGO_TARGET_DIR=str(target),
             SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR=str(include),
+            SAKAMOTO_PRODUCT_VAPI_SOURCE=str(artifact / 'include/vapi-client-source.c'),
             SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR=str(artifact / 'lib'),
             SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR=str(artifact / 'include/vapi'),
             SAKAMOTO_PRODUCT_VAPI_REQUIRED='1',

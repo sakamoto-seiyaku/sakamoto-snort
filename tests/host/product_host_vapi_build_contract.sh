@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
-fixture_root="$(mktemp -d /tmp/sakamoto-product-host-vapi-build.XXXXXX)"
+fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/sakamoto-product-host-vapi-build.XXXXXX")"
 cleanup() {
   rm -rf -- "$fixture_root"
 }
@@ -15,7 +15,19 @@ product_open_build_cache host "$fixture_root" \
   --input purpose=vapi-build-contract --input "rustc=$(rustc -vV)" \
   --input "cargo=$(cargo --version)" --input "compiler=$(cc --version)"
 
-mkdir -p "$fixture_root/include" "$fixture_root/generated/vapi"
+mkdir -p "$fixture_root/include" "$fixture_root/generated/vapi" "$fixture_root/bin"
+touch "$fixture_root/vapi-source.c"
+# This contract inspects the build invocation; the real patch application is
+# covered by the built Host and Android artifacts.
+cat >"$fixture_root/bin/patch" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$#" == 7 && "$1" == --batch && "$2" == --forward && "$3" == --fuzz=0 &&
+   "$4" == -o && "$6" == "$SAKAMOTO_PRODUCT_VAPI_SOURCE" &&
+   "$7" == */src/product/vpp/product-vapi-uds.patch && -s "$7" ]]
+cp "$6" "$5"
+EOF
+chmod +x "$fixture_root/bin/patch"
 
 # Exercise the Cargo build-script seam without needing an external VPP tree.
 # The compiler wrapper requires Host endian compatibility but rejects warning
@@ -27,14 +39,18 @@ set -euo pipefail
 args=" $* "
 # Dependencies such as bundled SQLite have their own compiler contract. Keep
 # this fixture's fake-header checks scoped to the Product-owned C boundary.
-if [[ "$args" != *"/src/product/native/"* ]]; then
+if [[ "$args" == *"/vapi.c "* ]]; then
+  # The private upstream object must not export dynamic VAPI entry points.
+  required_flags=(-fvisibility=hidden)
+elif [[ "$args" != *"/src/product/native/"* ]]; then
   exec "$SAKAMOTO_TEST_REAL_CC" "$@"
-fi
-required_flags=(-Werror)
-# The observation transport deliberately uses GNU C11; generated VAPI is
-# strict C11 and needs the explicit glibc endian feature switch.
-if [[ "$args" != *"product_observation_transport.c "* ]]; then
-  required_flags+=(-D_DEFAULT_SOURCE=1)
+else
+  required_flags=(-Werror)
+  # The observation transport deliberately uses GNU C11; generated VAPI is
+  # strict C11 and needs the explicit glibc endian feature switch.
+  if [[ "$args" != *"product_observation_transport.c "* ]]; then
+    required_flags+=(-D_DEFAULT_SOURCE=1)
+  fi
 fi
 for required in "${required_flags[@]}"; do
   if [[ "$args" != *" $required "* ]]; then
@@ -74,6 +90,7 @@ EOF
 chmod +x "$ar_wrapper"
 
 CARGO_TARGET_DIR="$product_build_cache_dir/cargo-target" \
+PATH="$fixture_root/bin:$PATH" \
 SAKAMOTO_TEST_REAL_CC="$(command -v cc)" \
 SAKAMOTO_TEST_REAL_AR="$(command -v ar)" \
 CC="$cc_wrapper" \
@@ -81,6 +98,7 @@ AR="$ar_wrapper" \
 SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR="$fixture_root/include" \
 SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$fixture_root/generated/vapi" \
 SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$fixture_root/lib" \
+SAKAMOTO_PRODUCT_VAPI_SOURCE="$fixture_root/vapi-source.c" \
 SAKAMOTO_PRODUCT_VAPI_REQUIRED=1 \
   cargo check --quiet --manifest-path "$repo_root/Cargo.toml" \
     -p sakamoto-product-core --lib

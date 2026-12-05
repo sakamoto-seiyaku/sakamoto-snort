@@ -10,6 +10,25 @@ final class RootFaultDelivery {
     private RootFaultDelivery() { }
 
     static boolean enqueue(ThreadPoolExecutor executor, Runnable task,
+                           ExplicitLifecycleQueue requests, long epoch, BooleanSupplier current) {
+        try {
+            return requests.awaitEnqueue(epoch,
+                    () -> !executor.isShutdown() && current.getAsBoolean(),
+                    () -> {
+                        try {
+                            executor.execute(task);
+                            return true;
+                        } catch (RejectedExecutionException full) {
+                            return false;
+                        }
+                    });
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    static boolean enqueue(ThreadPoolExecutor executor, Runnable task,
                            BooleanSupplier current) {
         if (!current.getAsBoolean() || executor.isShutdown()) return false;
         try {

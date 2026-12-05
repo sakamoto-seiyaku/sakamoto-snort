@@ -66,6 +66,8 @@ run_host() {
         sakamoto-product-vpp-contract
         sakamoto-android-runtime-contract
         sakamoto-android-runtime-teardown-contract
+        sakamoto-control-ipc-protocol
+        sakamoto-product-control-socket
     )
     local test_pattern
     test_pattern="$(IFS='|'; printf '%s' "${native_tests[*]}|${contracts[*]}")"

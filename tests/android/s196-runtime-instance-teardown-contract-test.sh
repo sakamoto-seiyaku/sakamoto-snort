@@ -38,8 +38,8 @@ def body(signature, source=source):
 
 create = body("public void onCreate()")
 claim = body("private void claimServiceInstance()")
-stop = body("private boolean stopRuntime(boolean stopService)")
-residue = body("private boolean stopProductCoreResidue(boolean stopService)")
+stop = body("private boolean stopRuntime()")
+residue = body("private boolean stopProductCoreResidue()")
 ownership = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 global_stop = body("StopFailure stopResidue(", ownership)
 destroy = body("public void onDestroy()")
@@ -102,6 +102,9 @@ out_dir="$(mktemp -d)"
 trap 'rm -rf -- "$out_dir"' EXIT
 javac --release 8 -d "$out_dir" \
   "${service%/*}/RuntimeLifecycleExecutor.java" \
+  "${service%/*}/ExplicitLifecycleQueue.java" \
+  "${service%/*}/RootFaultDelivery.java" \
+  "${service%/*}/ControlStartPermission.java" \
   "${service%/*}/RuntimeRecoveryPolicy.java" \
   "${service%/*}/BoundedText.java" \
   "$repo_root/tests/android/RuntimeTeardownContractTest.java"

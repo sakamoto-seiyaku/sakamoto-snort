@@ -78,6 +78,25 @@ uint32_t sakamoto_product_core_disconnect(
 uint32_t sakamoto_product_core_destroy(
     sakamoto_product_core_handle_t *handle);
 
+
+/* The caller owns context through shutdown, which joins all workers.
+ * Callbacks may run concurrently. Byte spans and
+ * the reply sink are valid only for the synchronous call. Action: 0 management,
+ * 1 status, 2 start, 3 stop, 4 pause, 5 resume. Profile: 0 default, 1 Root, 2 VPN. */
+#define SAKAMOTO_CONTROL_MAX_BYTES (2U * 1024U * 1024U)
+typedef struct sakamoto_product_control_server sakamoto_product_control_server_t;
+typedef void (*sakamoto_control_reply_fn)(void *, sakamoto_product_bytes_t);
+typedef void (*sakamoto_control_call_fn)(void *, uint32_t, uint32_t,
+    sakamoto_product_bytes_t, sakamoto_control_reply_fn, void *);
+sakamoto_product_control_server_t *sakamoto_product_control_start(sakamoto_product_bytes_t,
+    void *, sakamoto_control_call_fn);
+void sakamoto_product_control_shutdown(sakamoto_product_control_server_t *);
+/* Dispatch on the host's session owner, under the same exclusion as destroy.
+ * A nonempty status selects status projection; otherwise dispatch management. */
+void sakamoto_product_control_dispatch(sakamoto_product_core_handle_t *, uint64_t,
+    sakamoto_product_bytes_t store, sakamoto_product_bytes_t status,
+    sakamoto_product_bytes_t request, sakamoto_control_reply_fn, void *);
+
 #ifdef __cplusplus
 }
 #endif

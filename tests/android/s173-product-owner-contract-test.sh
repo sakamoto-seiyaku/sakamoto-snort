@@ -89,11 +89,11 @@ def method_body(signature, source=source):
 start = method_body("private void startProductCoreRuntime(")
 prepare = method_body("static void prepareProductCoreProfile(", supervisor)
 fail = method_body("void failProductCoreGeneration(")
-stop = method_body("private boolean stopRuntime(boolean stopService)")
+stop = method_body("private boolean stopRuntime()")
 residue = method_body("StopFailure stopResidue(", ownership)
-residue_dispatch = method_body("private boolean stopProductCoreResidue(boolean stopService)")
+residue_dispatch = method_body("private boolean stopProductCoreResidue()")
 
-if "return stopProductCoreResidue(stopService)" not in stop:
+if "return stopProductCoreResidue()" not in stop:
     raise AssertionError("Product Core STOP can fall through to the legacy cleanup path")
 if start.index("auditProductCoreOwners") > start.index("cleanProductCoreResidue(ownerDecision)"):
     raise AssertionError("Product Core START deletes residue before owner audit")

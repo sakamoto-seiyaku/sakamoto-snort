@@ -241,6 +241,39 @@ vapi_msg_product_core_rule_config *vapi_alloc_product_core_rule_config(vapi_ctx_
 vapi_error_e vapi_product_core_rule_config(vapi_ctx_t, vapi_msg_product_core_rule_config *,
   vapi_product_core_rule_config_callback_t, void *);
 
+typedef struct __attribute__((__packed__)) {
+  uint16_t _vl_msg_id;
+  uint32_t context;
+} vapi_type_msg_header1_t;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_status_reply payload;
+} vapi_msg_product_core_status_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_observation_query_reply payload;
+} vapi_msg_product_core_observation_query_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_flow_query_reply payload;
+} vapi_msg_product_core_flow_query_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_sni_query_reply payload;
+} vapi_msg_product_core_sni_query_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_rule_config_reply payload;
+} vapi_msg_product_core_rule_config_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_network_publish_reply payload;
+} vapi_msg_product_core_network_publish_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_root_stop_reply payload;
+} vapi_msg_product_core_root_stop_reply;
+
 #define VAPI_OK 0
 #define VAPI_EINVAL 22
 #define VAPI_MODE_BLOCKING 1

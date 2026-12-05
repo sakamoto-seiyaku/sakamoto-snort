@@ -10,6 +10,8 @@ build = "build.rs"
 test-fault-hooks = []
 
 [dependencies]
+sakamoto-control-ipc = { path = "../control-ipc" }
+libc = "=0.2.186"
 idna = "=1.0.3"
 rusqlite = { version = "=0.38.0", features = ["bundled"] }
 serde = { version = "=1.0.219", features = ["derive"] }

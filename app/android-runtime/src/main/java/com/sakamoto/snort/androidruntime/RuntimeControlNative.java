@@ -1,5 +1,7 @@
 package com.sakamoto.snort.androidruntime;
 
+import java.nio.charset.StandardCharsets;
+
 /** JNI facade for the Rust-owned Product Core control session. */
 public final class RuntimeControlNative {
     public static final int CONTROL_ABI_VERSION = 1;
@@ -267,6 +269,24 @@ public final class RuntimeControlNative {
                 ? parseLong(values[index], fallback) : fallback;
     }
 
+    static byte[] encodeControlStatus(String statusJson, Status nativeStatus) {
+        // JNI sends unsigned decimal; Java int/long store the same bits.
+        // Emit JSON numbers directly so the Rust bridge gets exact u32/u64 values.
+        if (statusJson == null || !statusJson.endsWith("}")) {
+            throw new IllegalArgumentException("control status JSON must end with }");
+        }
+        return (statusJson.substring(0, statusJson.length() - 1)
+                + ",\"policy_active_revision\":" + (nativeStatus == null ? "null"
+                        : Long.toUnsignedString(nativeStatus.policyActiveRevision))
+                + ",\"policy_effective_rules\":" + (nativeStatus == null ? "null"
+                        : Integer.toUnsignedString(nativeStatus.policyL4RuleCount))
+                + ",\"logical_hits\":" + (nativeStatus == null ? "null"
+                        : Long.toUnsignedString(nativeStatus.policyL4MatchRecords))
+                + ",\"actual_drops\":" + (nativeStatus == null ? "null"
+                        : Long.toUnsignedString(nativeStatus.policyDropRecords))
+                + "}").getBytes(StandardCharsets.UTF_8);
+    }
+
     private static long parseLong(String value, long fallback) {
         try {
             return Long.parseLong(value);
@@ -317,7 +337,37 @@ public final class RuntimeControlNative {
             long revision, long eventElapsedNs, int[] interfaceContextPairs,
             int dnsIfindex, byte[] originalDns);
 
+    interface ControlDispatcher {
+        byte[] dispatchControl(int action, int profile, byte[] request);
+    }
+
+    static long startControl(String path, ControlDispatcher dispatcher) {
+        return LOADED ? nativeControlStart(path, dispatcher) : 0L;
+    }
+
+    static void stopControl(long server) {
+        if (server != 0L) nativeControlShutdown(server);
+    }
+
+    static byte[] dispatchOfflineControl(String store, byte[] input, boolean status) {
+        return nativeControlDispatch(0L, 0L, store, input, status);
+    }
+
+    private static native long nativeControlStart(String path, ControlDispatcher dispatcher);
+    private static native void nativeControlShutdown(long server);
+    private static native byte[] nativeControlDispatch(long handle, long generation, String store,
+            byte[] input, boolean status);
+
     public static final class Session implements AutoCloseable {
+        // The socket never owns or caches nativeHandle. This monitor also
+        // covers every existing JNI caller and closeAndGetStatus().
+        synchronized byte[] dispatchControl(long snapshotGeneration, String store,
+                byte[] input, boolean status) {
+            if (nativeHandle == 0L || generation != snapshotGeneration)
+                return dispatchOfflineControl(store, input, status);
+            return nativeControlDispatch(nativeHandle, generation, store, input, status);
+        }
+
         /** Supervisor only: 0 draining, 1 native lanes closed, negative error.
          * Ordinary query client close must never stop the runtime. */
         public synchronized int stopRootStep() {

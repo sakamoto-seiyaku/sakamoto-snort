@@ -271,7 +271,7 @@ impl LiveFlowEntry {
 }
 
 impl LiveFlowPage {
-    fn json(&self) -> serde_json::Value {
+    pub(crate) fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "source":"vpp","generation":self.generation,
             "owner_count":self.owner_count,

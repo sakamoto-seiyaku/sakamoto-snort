@@ -26,6 +26,7 @@ Current contracts are owned at their respective boundaries:
 | Packet ownership, completion, and quiesce invariants | [Runtime packet ownership contract](interfaces/RUNTIME_PACKET_OWNERSHIP_CONTRACT.md) |
 | Platform network facts | [`sakamoto_product_network.h`](../src/product/include/sakamoto_product_network.h) |
 | Android lifecycle, initialization, and permission boundary | [Android runtime lifecycle contract](interfaces/ANDROID_RUNTIME_LIFECYCLE_CONTRACT.md) |
+| Local Unix control protocol and Rust client | [Local control IPC v1](interfaces/CONTROL_IPC_CONTRACT.md) |
 | Android request protocol | [`RuntimeControlProtocol.java`](../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlProtocol.java) |
 | Android adapter readiness | [`ProductPacketAdapterContract.java`](../app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductPacketAdapterContract.java) |
 

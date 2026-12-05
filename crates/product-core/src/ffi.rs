@@ -814,3 +814,166 @@ pub unsafe extern "C" fn sakamoto_product_core_sni_query(
         Err(_) => ErrorCode::InternalError.raw(),
     }
 }
+
+// Control IPC keeps only this callback owner. An Android ProductCoreHandle
+// crosses JNI only for a synchronous dispatch on its owning lifecycle worker.
+type ControlReplySink = unsafe extern "C" fn(*mut std::ffi::c_void, ProductBytes);
+type ControlCall = unsafe extern "C" fn(
+    *mut std::ffi::c_void, u32, u32, ProductBytes, ControlReplySink, *mut std::ffi::c_void,
+);
+
+struct ForeignControl {
+    owner: *mut std::ffi::c_void,
+    call: ControlCall,
+}
+
+// The host guarantees concurrent callback safety. The host owns the context
+// until shutdown has joined all socket workers.
+unsafe impl Send for ForeignControl {}
+unsafe impl Sync for ForeignControl {}
+
+unsafe fn control_bytes<'a>(bytes: ProductBytes) -> Option<&'a [u8]> {
+    if bytes.length == 0 {
+        return Some(&[]);
+    }
+    if bytes.data.is_null() || bytes.length as usize > sakamoto_control_ipc::MAX_FRAME_BYTES {
+        return None;
+    }
+    // Callers of the C ABI retain the buffers through the synchronous call.
+    Some(unsafe { std::slice::from_raw_parts(bytes.data, bytes.length as usize) })
+}
+
+fn control_argument(message: impl Into<String>) -> sakamoto_control_ipc::ControlError {
+    sakamoto_control_ipc::ControlError::new("invalid_argument", message)
+}
+
+impl ForeignControl {
+    fn dispatch(&self, request: sakamoto_control_ipc::ControlRequest) -> crate::control_server::ControlResult {
+        use sakamoto_control_ipc::{ControlError, ControlRequest, ControlResponse, RuntimeProfile};
+        let action = match &request {
+            ControlRequest::Status => 1,
+            ControlRequest::Start(_) => 2,
+            ControlRequest::Stop => 3,
+            ControlRequest::Pause => 4,
+            ControlRequest::Resume => 5,
+            _ => 0,
+        };
+        let profile = match &request {
+            ControlRequest::Start(params) => match params.profile {
+                None => 0,
+                Some(RuntimeProfile::Root) => 1,
+                Some(RuntimeProfile::Vpn) => 2,
+                Some(RuntimeProfile::LinuxHost) => return Err(ControlError::new("unsupported", "Android supports only root and vpn")),
+            },
+            _ => 0,
+        };
+        let request = if action == 0 {
+            serde_json::to_vec(&request).map_err(|error| control_argument(error.to_string()))?
+        } else {
+            Vec::new()
+        };
+
+        unsafe extern "C" fn receive(out: *mut std::ffi::c_void, bytes: ProductBytes) {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let out = unsafe { &mut *out.cast::<Option<ControlResponse>>() };
+                *out = unsafe { control_bytes(bytes) }.and_then(|bytes| serde_json::from_slice(bytes).ok());
+            }));
+        }
+        let mut reply: Option<ControlResponse> = None;
+        unsafe {
+            (self.call)(
+                self.owner, action, profile,
+                ProductBytes { data: request.as_ptr(), length: request.len() as u32 },
+                receive, (&mut reply as *mut Option<ControlResponse>).cast(),
+            );
+        }
+        match reply {
+            Some(ControlResponse::Ok { result }) => Ok(result),
+            Some(ControlResponse::Error { error }) => Err(error),
+            None => Err(ControlError::new("android_dispatch_failed", "RuntimeService returned no valid control result")),
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_control_start(
+    path: ProductBytes,
+    owner: *mut std::ffi::c_void,
+    call: ControlCall,
+) -> *mut crate::control_server::ControlServer {
+    let foreign = ForeignControl { owner, call };
+    match catch_unwind(AssertUnwindSafe(move || {
+        let path = socket_path(path).ok()?;
+        match crate::control_server::ControlServer::bind(Path::new(&path), "android", &[],
+            move |request| foreign.dispatch(request))
+        {
+            Ok(server) => Some(Box::into_raw(Box::new(server))),
+            Err(error) => {
+                eprintln!("control IPC: cannot listen at {path}: {error}");
+                None
+            }
+        }
+    })) {
+        Ok(Some(server)) => server,
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_control_shutdown(server: *mut crate::control_server::ControlServer) {
+    if server.is_null() { return; }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut server = unsafe { Box::from_raw(server) };
+        if !server.shutdown() {
+            eprintln!("control IPC: listener panicked; all callback workers joined");
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_control_dispatch(
+    handle: *mut ProductCoreHandle,
+    generation: u64,
+    store: ProductBytes,
+    status: ProductBytes,
+    request: ProductBytes,
+    sink: ControlReplySink,
+    sink_context: *mut std::ffi::c_void,
+) {
+    use crate::control_server::{dispatch_management, status_value};
+    use sakamoto_control_ipc::{ControlError, ControlResponse, MAX_FRAME_BYTES};
+    // Dev/test unwind builds contain dispatch and encoding panics at the
+    // ABI boundary. Workspace release builds use panic = "abort".
+    let encoded = catch_unwind(AssertUnwindSafe(|| {
+        let dispatch = || {
+        let core = if handle.is_null() {
+            None
+        } else {
+            // The caller holds its Session monitor, and its owning lifecycle
+            // queue cannot run disconnect/destroy until this dispatch returns.
+            let core = unsafe { &mut (*handle).core };
+            if core.generation() != generation {
+                return Err(ControlError::new("stale_session", "Product Core generation changed"));
+            }
+            Some(core)
+        };
+        if status.length != 0 {
+            let bytes = unsafe { control_bytes(status) }.ok_or_else(|| control_argument("invalid status bytes"))?;
+            let status = serde_json::from_slice(bytes).map_err(|error| control_argument(error.to_string()))?;
+            status_value(status)
+        } else {
+            let store = socket_path(store).map_err(|_| control_argument("invalid observation path"))?;
+            let input = unsafe { control_bytes(request) }.ok_or_else(|| control_argument("invalid request bytes"))?;
+            let request = serde_json::from_slice(input).map_err(|error| control_argument(error.to_string()))?;
+            dispatch_management(request, core, Path::new(&store))
+        }
+        };
+        serde_json::to_vec(&ControlResponse::from(dispatch()))
+    }));
+    let reply: &[u8] = match &encoded {
+        Ok(Ok(reply)) if reply.len() <= MAX_FRAME_BYTES => reply,
+        Ok(Ok(_)) => br#"{"outcome":"error","error":{"code":"frame_too_large","message":"control reply exceeds the frame limit"}}"#,
+        _ => br#"{"outcome":"error","error":{"code":"internal_error","message":"Product Core dispatch failed"}}"#,
+    };
+    unsafe { sink(sink_context, ProductBytes { data: reply.as_ptr(), length: reply.len() as u32 }) };
+}

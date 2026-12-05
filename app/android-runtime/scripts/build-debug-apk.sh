@@ -594,7 +594,9 @@ build_native_stage() {
     --input "cmake=$(cmake --version)" --input "vpp_source=$vpp_source_dir" \
     --input "vpp_stage=$stage_dir" --input build_type=Release \
     --file "ndk_identity=$ndk_root/source.properties" \
-    --file "toolchain=$toolchain_file" --file "vpp_identity=$stage_manifest"
+    --file "toolchain=$toolchain_file" --file "vpp_identity=$stage_manifest" \
+    --file "vapi_patch=$repo_root/src/product/vpp/product-vapi-uds.patch" \
+    --file "vapi_bridge=$bridge_source"
   product_stage_candidate="$(mktemp -d "$product_stage_parent/.${product_stage_name}.build.XXXXXX")"
   product_stage_cleanup_dir="$product_stage_candidate"
   cleanup_product_stage() {
@@ -675,6 +677,7 @@ build_native_stage() {
   export CC_aarch64_linux_android="$android_clang"
   export AR_aarch64_linux_android="$llvm_ar"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$android_clang"
+  export SAKAMOTO_PRODUCT_VAPI_SOURCE="$vpp_source_dir/src/vpp-api/vapi/vapi.c"
   export SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR="$stage_include_dir"
   export SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$plugin_build/CMakeFiles/vpp-api"
   export SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$stage_dir/lib"
@@ -787,8 +790,8 @@ build_native_stage() {
   done
   rust_dynamic="$($llvm_readelf -d "$rust_library" 2>/dev/null)" || \
     die "cannot inspect Product Core dynamic dependencies"
-  [[ "$rust_dynamic" == *'libvapiclient.so'* ]] || \
-    die "Product Core does not link the staged libvapiclient.so"
+  [[ "$rust_dynamic" != *'libvapiclient.so'* && "$rust_dynamic" == *'libvlibmemoryclient.so'* ]] || \
+    die "Product Core does not use the private patched VAPI client"
   jni_dynamic="$($llvm_readelf -d "$jni_library" 2>/dev/null)" || \
     die "cannot inspect Product Core JNI dynamic dependencies"
   [[ "$jni_dynamic" == *'libsakamoto_product_core.so'* ]] || \

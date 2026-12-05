@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/product-core"]
+members = ["crates/control-ipc", "crates/product-core"]
 resolver = "2"
 
 [workspace.package]

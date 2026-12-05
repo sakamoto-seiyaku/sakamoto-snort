@@ -4,6 +4,7 @@
 mod sni;
 pub use sni::SniStatus;
 mod ffi;
+pub mod control_server;
 mod rule_config;
 mod rule_import;
 mod history;
@@ -634,7 +635,7 @@ pub enum ProductError {
 }
 
 impl ProductError {
-    fn code(&self) -> ErrorCode {
+    pub fn code(&self) -> ErrorCode {
         match self {
             Self::AbiVersion { .. } | Self::ApiVersion { .. } => ErrorCode::ProtocolMismatch,
             Self::Native { code, .. } => *code,
