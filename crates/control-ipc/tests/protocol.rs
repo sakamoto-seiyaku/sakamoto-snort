@@ -197,3 +197,31 @@ fn observations_cursor_defaults_to_zero() {
         ));
     }
 }
+
+#[test]
+fn activity_page_request_decodes_defaults_and_filters() {
+    use sakamoto_control_ipc::{
+        decode_request, ActivityKind, ControlRequest, DEFAULT_ACTIVITY_PAGE_LIMIT,
+    };
+    for frame in [
+        br#"{"protocol_version":1,"method":"observations.activity_page"}"#.as_slice(),
+        br#"{"protocol_version":1,"method":"observations.activity_page","params":{}}"#,
+    ] {
+        assert!(matches!(
+            decode_request(frame),
+            Ok(ControlRequest::ActivityPage(params))
+                if params.kind == ActivityKind::Connections
+                    && params.keyword.is_none()
+                    && params.offset == 0
+                    && params.limit == DEFAULT_ACTIVITY_PAGE_LIMIT
+        ));
+    }
+    let dns_frame = br#"{"protocol_version":1,"method":"observations.activity_page","params":{"kind":"dns","keyword":"example.com","offset":20,"limit":50}}"#;
+    let Ok(ControlRequest::ActivityPage(params)) = decode_request(dns_frame) else {
+        panic!("expected ActivityPage request");
+    };
+    assert_eq!(params.kind, ActivityKind::Dns);
+    assert_eq!(params.keyword.as_deref(), Some("example.com"));
+    assert_eq!(params.offset, 20);
+    assert_eq!(params.limit, 50);
+}

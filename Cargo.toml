@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/control-ipc", "crates/product-core"]
+members = ["crates/control-ipc", "crates/product-core", "crates/sakamoto-ui"]
+exclude = ["crates/sakamoto-ui-linux", "crates/sakamoto-ui-android"]
 resolver = "2"
 
 [workspace.package]

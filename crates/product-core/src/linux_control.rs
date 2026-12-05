@@ -329,6 +329,9 @@ impl ControlBackend for LinuxBackend {
     }
 
     fn management(&mut self, request: ControlRequest) -> ControlResult {
+        if matches!(request, ControlRequest::ActivityPage(_)) {
+            return dispatch_management(request, self.core.as_mut(), &self.store);
+        }
         let observation = matches!(request, ControlRequest::Observations(_));
         let result = dispatch_management(request, self.core.as_mut(), &self.store);
         let probe = match &result {

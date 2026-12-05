@@ -1,0 +1,18 @@
+[package]
+name = "sakamoto-ui-android"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "nsh"
+crate-type = ["cdylib"]
+
+[dependencies]
+sakamoto-ui = { path = "../sakamoto-ui" }
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-platform-android = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+
+[profile.release]
+panic = "abort"

@@ -118,6 +118,34 @@ pub fn query_saved_observations(store: &Path) -> ControlResult {
         .map_err(|error| ControlError::new("internal_error", error.to_string()))
 }
 
+pub fn query_saved_activity_page(
+    store: &Path,
+    params: &sakamoto_control_ipc::ActivityPageParams,
+) -> ControlResult {
+    match crate::observation_store::ObservationStore::query_saved_activity_page(store, params) {
+        Ok(page) => serde_json::to_value(page)
+            .map_err(|error| ControlError::new("internal_error", error.to_string())),
+        Err(error) if error == "observation_history_unavailable" => serde_json::to_value(
+            sakamoto_control_ipc::ActivityPageResponse {
+                schema: 1,
+                source: "unavailable".into(),
+                kind: params.kind,
+                keyword: params.keyword.as_deref().unwrap_or("").trim().to_owned(),
+                offset: params.offset,
+                limit: params
+                    .limit
+                    .clamp(1, sakamoto_control_ipc::MAX_ACTIVITY_PAGE_LIMIT),
+                total: 0,
+                has_more: false,
+                items: Vec::new(),
+                error: None,
+            },
+        )
+        .map_err(|err| ControlError::new("internal_error", err.to_string())),
+        Err(error) => Err(ControlError::new("observation_query_failed", error)),
+    }
+}
+
 pub fn dispatch_management(
     request: ControlRequest,
     core: Option<&mut ProductCore>,
@@ -139,6 +167,15 @@ pub fn dispatch_management(
             None => query_saved_observations(store),
         };
     }
+    if let ActivityPage(params) = request {
+        if let Some(core) = core {
+            if let Some(Ok(page)) = core.activity_page(params.clone()) {
+                return serde_json::to_value(page)
+                    .map_err(|error| ControlError::new("internal_error", error.to_string()));
+            }
+        }
+        return query_saved_activity_page(store, &params);
+    }
     let core = core.ok_or_else(|| {
         ControlError::new(
             "management_unavailable",
@@ -159,7 +196,7 @@ pub fn dispatch_management(
         RulesClear {
             expected_saved_revision,
         } => {
-            config.operation = 1;
+            config.operation = 2;
             config.expected_saved_revision = expected_saved_revision;
         }
         RulesSetDns {

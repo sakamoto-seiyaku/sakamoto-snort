@@ -687,9 +687,14 @@ build_native_stage() {
     cargo_features=(--features test-fault-hooks)
   fi
   cargo build --release -p sakamoto-product-core --lib --target "$android_target" "${cargo_features[@]}"
+  cargo build --locked --offline --release \
+    --manifest-path "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
+    --target "$android_target"
   cargo_target_dir="$build_root/cargo-target"
   rust_library="$cargo_target_dir/$android_target/release/libsakamoto_product_core.so"
+  nsh_ui_library="$cargo_target_dir/$android_target/release/libnsh.so"
   [[ -f "$rust_library" ]] || die "Android Product Core artifact was not produced"
+  [[ -f "$nsh_ui_library" ]] || die "Android NSH UI artifact (libnsh.so) was not produced"
 
   native_dir="$product_stage_candidate/lib/arm64-v8a"
   generated_dir="$product_stage_candidate/generated-vapi/vapi"
@@ -725,6 +730,7 @@ build_native_stage() {
       die "product stage omitted VPP runtime library: $runtime_library"
   done
   install -m 0755 "$rust_library" "$native_dir/libsakamoto_product_core.so"
+  install -m 0755 "$nsh_ui_library" "$native_dir/libnsh.so"
   jni_library="$native_dir/libsakamoto_runtime_control.so"
   product_configure_cached "$build_root/jni-build" \
     -S "$repo_root/app/android-runtime/src/main/native" \
@@ -750,6 +756,7 @@ build_native_stage() {
 
   for artifact in \
     "$native_dir/libsakamoto_product_core.so" \
+    "$native_dir/libnsh.so" \
     "$native_dir/libsakamoto_runtime_control.so" \
     "$native_dir/$plugin_name"; do
     "$llvm_strip" --strip-unneeded "$artifact" || \
@@ -776,6 +783,7 @@ build_native_stage() {
   for artifact in \
     "$native_dir/libvpp_runtime.so" \
     "$native_dir/libsakamoto_product_core.so" \
+    "$native_dir/libnsh.so" \
     "$native_dir/$plugin_name"; do
     artifact_description="$(file -Lb "$artifact")"
     [[ "$artifact_description" == *'ARM aarch64'* ]] || \
@@ -1205,6 +1213,7 @@ build_apk_only() {
   for native_library in \
     libvpp_runtime.so \
     libsakamoto_product_core.so \
+    libnsh.so \
     libsakamoto_runtime_control.so \
     libsvm.so \
     libvapiclient.so \
@@ -1347,6 +1356,14 @@ build_apk_only() {
   cat "$repo_root/third_party/cares/README.md" \
       "$repo_root/third_party/cares/upstream/LICENSE.md" > "$payload_assets/product-dns-notices.txt"
 
+  local nsh_java_stage="$apk_build_dir/nsh-java"
+  local -a nsh_java_sources
+  python3 "$repo_root/app/android-runtime/scripts/stage-nsh-java.py" \
+    --manifest "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
+    --output "$nsh_java_stage"
+  mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
+  ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
+
   if [[ "$build_variant" == debug ]]; then
     java_source_dirs+=("$source_sets/debug/java")
     python3 "$repo_root/app/android-runtime/scripts/merge-debug-manifest.py" \
@@ -1369,15 +1386,17 @@ build_apk_only() {
   fi
   source "$repo_root/tools/product/build-cache.sh"
   product_open_build_cache apk "$apk_output_dir" \
-    --input "androidApi=$android_api" --input "javaCompatibility=8" \
+    --input "androidApi=$android_api" --input "javaCompatibility=8+nsh17" \
     "${apk_cache_variant[@]}" \
     --file "androidJar=$android_jar" --file "jdkModules=$java_home/lib/modules" \
-    --file "java=$java_bin" --file "javac=$javac_bin" --file "d8=$d8_identity"
+    --file "java=$java_bin" --file "javac=$javac_bin" --file "d8=$d8_identity" \
+    --file "nshJavaStager=$repo_root/app/android-runtime/scripts/stage-nsh-java.py"
   bytecode_cache="$product_build_cache_dir/bytecode"
   classes_dir="$bytecode_cache/classes"
   dex_dir="$bytecode_cache/dex"
   bytecode_state_command=(python3 "$repo_root/tools/product/apk-bytecode-cache.py"
     --cache "$bytecode_cache" --pipeline "${BASH_SOURCE[0]}")
+  bytecode_state_command+=(--sources "$nsh_java_stage")
   for java_source_dir in "${java_source_dirs[@]}"; do
     bytecode_state_command+=(--sources "$java_source_dir")
   done
@@ -1405,7 +1424,15 @@ build_apk_only() {
     "$jar_bin" cf "$javac_support_jar" -C "$javac_support_dir/java.base" \
       java/lang/invoke/LambdaMetafactory.class || \
       die "cannot package the javac LambdaMetafactory support class"
-    javac_classpath="$android_jar:$javac_support_jar"
+    nsh_javac_log="$bytecode_cache/nsh-javac.verbose.log"
+    if ! "$javac_bin" -encoding UTF-8 -Xlint:-options --release 17 \
+        -classpath "$android_jar" \
+        -d "$classes_dir" "${nsh_java_sources[@]}" >"$nsh_javac_log" 2>&1; then
+      sed -n '1,160p' "$nsh_javac_log" >&2
+      tail -160 "$nsh_javac_log" >&2
+      die "NSH Android Java compilation failed; see $nsh_javac_log"
+    fi
+    javac_classpath="$android_jar:$javac_support_jar:$classes_dir"
     javac_log="$bytecode_cache/javac.verbose.log"
     # -source/-target select Java language/class-file compatibility only.  The
     # boot class path must explicitly point at Android's platform stub or JDK17
@@ -1451,6 +1478,7 @@ build_apk_only() {
   for native_library in \
     libvpp_runtime.so \
     libsakamoto_product_core.so \
+    libnsh.so \
     libsakamoto_runtime_control.so \
     libsvm.so \
     libvapiclient.so \

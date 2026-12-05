@@ -80,6 +80,8 @@ def check_apk(apk, scratch, dexdump, *, debug):
             dumps.append(command(dexdump, "-d", path))
         plugin = archive.read(LIBS + PLUGIN)
         rust = archive.read(LIBS + "libsakamoto_product_core.so")
+        nsh_so = archive.read(LIBS + "libnsh.so")
+    assert b"com/longbridge/nsh/TestAgent" not in nsh_so, f"{variant} libnsh.so embeds NSH TestAgent"
 
     dex_payload = b"\n".join(dex_bytes)
     check_markers(dex_payload, JAVA_MARKERS, present=debug, label=f"{variant} DEX")
@@ -87,6 +89,9 @@ def check_apk(apk, scratch, dexdump, *, debug):
         f"{variant}: retired ticket evidence paths"
     )
     dex = "\n".join(dumps)
+    if not debug:
+        assert "Lcom/longbridge/nsh/DevActivity;" not in dex, "Release DEX embeds NSH DevActivity"
+        assert "Lcom/longbridge/nsh/TestAgent;" not in dex, "Release DEX embeds NSH TestAgent"
     classes = DEBUG_CLASSES.findall(dex)
     if debug:
         for top in ("DebugControlActivity", "DebugRuntimeControlBackend", "ProtocolFactsProbe",

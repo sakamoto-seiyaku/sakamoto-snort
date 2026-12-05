@@ -20,10 +20,11 @@ Send one UTF-8 JSON object followed by LF. The limit is 2 MiB before LF, in eith
 | `runtime.stop`, `runtime.pause`, `runtime.resume` | — | Latest runtime status; pause is stopped with health `paused` |
 | `rules.export` | — | VPP rule-source receipt, including `saved_revision` and the reusable `configuration` document |
 | `rules.import` | `expected_saved_revision` (u64), `document` (JSON object) | Unmodified import receipt with preparation or VPP save, compile and publish outcome |
-| `rules.clear` | `expected_saved_revision` | VPP operation 1 receipt; this operation retains the legacy one-rule scope |
+| `rules.clear` | `expected_saved_revision` | VPP operation 2 (`REPLACE_ALL`) receipt; clears rules, graph and domain lists while preserving saved DNS configuration |
 | `rules.set_dns` | `expected_saved_revision`, `enabled`, IP `address` and optional `port` (default 53) when enabled | VPP operation 4 receipt, including saved and active DNS endpoints |
 | `rules.set_network_gate` | `expected_saved_revision`, `uid`, `network_context` (`wifi`, `mobile`, `vpn`), `blocked` | VPP operation 3 receipt |
 | `observations.query` | Optional `cursor` (u32, defaults to 0; `params` may be omitted) | [Live flow page or saved history](#live-flows-and-saved-history) |
+| `observations.activity_page` | Optional `kind` (`connections` or `dns`, default `connections`), `keyword`, `offset` (default 0), `limit` (default 25, clamped `1..=100`) | Bounded paginated SQLite activity page (`source`, `kind`, `total`, `offset`, `limit`, `has_more`, `items`) well within the 2 MiB frame limit |
 
 Send parameters inside `params`. Rule operations require a live session. Inspect the VPP receipt even on a delivered RPC: for example, `result: 2` means a configuration conflict, and a compile failure can leave saved and active revisions different. The CLI exits nonzero for both RPC errors and rejected rule receipts. Wire integers retain full `u64` precision in Rust; the existing rule document format preserves its established version representation.
 

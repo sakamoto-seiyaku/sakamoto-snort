@@ -888,6 +888,13 @@ impl ProductCore {
             .pause(pause);
         Ok(())
     }
+
+    pub fn activity_page(
+        &mut self,
+        params: sakamoto_control_ipc::ActivityPageParams,
+    ) -> Option<Result<sakamoto_control_ipc::ActivityPageResponse, String>> {
+        self.observation.as_ref().map(|s| s.activity_page(params))
+    }
 }
 
 #[cfg(test)]

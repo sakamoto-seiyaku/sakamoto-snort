@@ -334,11 +334,28 @@ impl ProductCore {
             Ok(configuration) => (configuration, None),
             Err(error) => (serde_json::Value::Null, Some(error)),
         };
+        let dns_json = |config: crate::DnsConfig| {
+            let address = match config.family {
+                4 => Some(
+                    std::net::Ipv4Addr::new(
+                        config.address[0],
+                        config.address[1],
+                        config.address[2],
+                        config.address[3],
+                    )
+                    .to_string(),
+                ),
+                6 => Some(std::net::Ipv6Addr::from(config.address).to_string()),
+                _ => None,
+            };
+            serde_json::json!({"enabled":config.enabled != 0, "address":address, "port":config.port})
+        };
         serde_json::json!({"stage":"vpp", "generation":status.generation,
             "saved_revision":status.saved_revision,"active_revision":status.active_revision,
             "result":status.result,"save_error":status.save_error,"compile_error":status.compile_error,
             "error_index":status.error_index,"compiler_status":status.compiler_status,
             "active_versions":status.active_versions.iter().take(status.active_count as usize).map(u64::to_string).collect::<Vec<_>>(),
+            "dns":dns_json(status.dns),"active_dns":dns_json(status.active_dns),
             "configuration":configuration,"export_error":export_error}).to_string()
     }
 }

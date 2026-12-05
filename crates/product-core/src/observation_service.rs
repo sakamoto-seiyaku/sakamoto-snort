@@ -46,6 +46,10 @@ mod live {
         query_requested: u64,
         query_completed: u64,
         reply: Arc<serde_json::Value>,
+        activity_requested: u64,
+        activity_completed: u64,
+        activity_params: Option<sakamoto_control_ipc::ActivityPageParams>,
+        activity_reply: Option<sakamoto_control_ipc::ActivityPageResponse>,
         #[cfg(test)]
         shutdown_capture_hook: Option<Box<dyn FnOnce() + Send>>,
     }
@@ -60,19 +64,48 @@ mod live {
     }
     fn answer_query(state: &State, store: Option<&ObservationStore>, control: &Control) {
         let (mutex, cv) = &**control;
-        let request = {
-            let command = mutex.lock().unwrap();
-            if command.query_requested == command.query_completed {
+        let (request, activity_req) = {
+            let mut command = mutex.lock().unwrap();
+            let req = (command.query_requested != command.query_completed)
+                .then_some(command.query_requested);
+            let act = (command.activity_requested != command.activity_completed)
+                .then(|| (command.activity_requested, command.activity_params.take()));
+            if req.is_none() && act.is_none() {
                 return;
             }
-            command.query_requested
+            (req, act)
         };
         // The consumer owns both sources. Render without the shared control
         // lock so requesters can time out even during a slow projection.
-        let reply = Arc::new(capture_query(state, store));
+        let reply = request.map(|r| (r, Arc::new(capture_query(state, store))));
+        let activity_reply = activity_req.map(|(r, params)| {
+            let params = params.unwrap_or_default();
+            let page = store.map_or_else(
+                || sakamoto_control_ipc::ActivityPageResponse {
+                    schema: 1,
+                    source: "unavailable".into(),
+                    kind: params.kind,
+                    keyword: params.keyword.as_deref().unwrap_or("").trim().to_owned(),
+                    offset: params.offset,
+                    limit: params.limit.clamp(1, sakamoto_control_ipc::MAX_ACTIVITY_PAGE_LIMIT),
+                    total: 0,
+                    has_more: false,
+                    items: Vec::new(),
+                    error: state.store_error.clone(),
+                },
+                |store| store.query_activity_page(&params, "live_store"),
+            );
+            (r, page)
+        });
         let mut command = mutex.lock().unwrap();
-        command.reply = reply;
-        command.query_completed = request;
+        if let Some((r, reply)) = reply {
+            command.reply = reply;
+            command.query_completed = r;
+        }
+        if let Some((r, page)) = activity_reply {
+            command.activity_reply = Some(page);
+            command.activity_completed = r;
+        }
         cv.notify_all();
     }
     fn unavailable_query(previous: &serde_json::Value, error: &str) -> serde_json::Value {
@@ -211,7 +244,9 @@ mod live {
                             tick_store(&mut worker_state, &mut store);
                             answer_query(&worker_state, store.as_ref(), &worker_control);
                             command = mutex.lock().unwrap();
-                            if command.query_requested != command.query_completed {
+                            if command.query_requested != command.query_completed
+                                || command.activity_requested != command.activity_completed
+                            {
                                 continue;
                             }
                             if command.paused && !command.stop {
@@ -380,6 +415,8 @@ mod live {
                     let mut command = mutex.lock().unwrap();
                     command.reply = reply;
                     command.query_completed = command.query_requested;
+                    command.activity_reply = None;
+                    command.activity_completed = command.activity_requested;
                     command.finished = true;
                     cv.notify_all();
                 })
@@ -426,6 +463,39 @@ mod live {
             let reply = command.reply.clone();
             drop(command);
             (*reply).clone()
+        }
+        pub(crate) fn activity_page(
+            &self,
+            params: sakamoto_control_ipc::ActivityPageParams,
+        ) -> Result<sakamoto_control_ipc::ActivityPageResponse, String> {
+            let (mutex, cv) = &*self.control;
+            let mut command = mutex.lock().unwrap();
+            if command.finished {
+                return Err("observation_consumer_finished".into());
+            }
+            let request = command
+                .activity_requested
+                .checked_add(1)
+                .ok_or_else(|| "observation_query_sequence_exhausted".to_owned())?;
+            command.activity_params = Some(params);
+            command.activity_requested = request;
+            cv.notify_all();
+            unsafe { product_observation_interrupt(self.interrupt) };
+            command = cv
+                .wait_timeout_while(command, std::time::Duration::from_secs(2), |c| {
+                    c.activity_completed < request && !c.finished
+                })
+                .unwrap()
+                .0;
+            let finished = command.finished;
+            let completed = command.activity_completed;
+            let reply = if finished {
+                command.activity_reply = None;
+                None
+            } else {
+                command.activity_reply.take()
+            };
+            super::resolve_activity_wait_result(finished, completed, request, reply)
         }
         pub(crate) fn pause(&self, paused: bool) {
             let (mutex, cv) = &*self.control;
@@ -1489,5 +1559,69 @@ impl ObservationService {
     pub(crate) fn snapshot(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    pub(crate) fn activity_page(
+        &self,
+        _params: sakamoto_control_ipc::ActivityPageParams,
+    ) -> Result<sakamoto_control_ipc::ActivityPageResponse, String> {
+        Err("observation_requires_product_vpp".into())
+    }
     pub(crate) fn pause(&self, _: bool) {}
+}
+
+#[allow(dead_code)]
+fn resolve_activity_wait_result(
+    finished: bool,
+    completed: u64,
+    request: u64,
+    reply: Option<sakamoto_control_ipc::ActivityPageResponse>,
+) -> Result<sakamoto_control_ipc::ActivityPageResponse, String> {
+    if finished {
+        return Err("observation_consumer_finished".into());
+    }
+    if completed < request {
+        return Err("observation_query_timeout".into());
+    }
+    reply.ok_or_else(|| "observation_query_unavailable".into())
+}
+
+#[cfg(test)]
+mod activity_wait_tests {
+    use super::resolve_activity_wait_result;
+    use sakamoto_control_ipc::{ActivityKind, ActivityPageResponse};
+
+    fn sample_page() -> ActivityPageResponse {
+        ActivityPageResponse {
+            schema: 1,
+            source: "live_store".into(),
+            kind: ActivityKind::Connections,
+            keyword: String::new(),
+            total: 1,
+            offset: 0,
+            limit: 25,
+            has_more: false,
+            items: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn finished_consumer_rejects_even_if_stale_reply_was_present() {
+        let err = resolve_activity_wait_result(true, 2, 2, Some(sample_page()))
+            .expect_err("finished consumer must never return a stale reply");
+        assert_eq!(err, "observation_consumer_finished");
+    }
+
+    #[test]
+    fn incomplete_request_reports_timeout() {
+        let err = resolve_activity_wait_result(false, 1, 2, Some(sample_page()))
+            .expect_err("incomplete wait must report timeout");
+        assert_eq!(err, "observation_query_timeout");
+    }
+
+    #[test]
+    fn completed_live_request_returns_reply() {
+        let page = resolve_activity_wait_result(false, 2, 2, Some(sample_page()))
+            .expect("live completed request should return page");
+        assert_eq!(page.total, 1);
+    }
 }

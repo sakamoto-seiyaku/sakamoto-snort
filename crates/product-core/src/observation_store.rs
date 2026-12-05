@@ -1598,6 +1598,14 @@ impl ObservationStore {
         Ok(reply)
     }
 
+    pub fn query_saved_activity_page(
+        path: &Path,
+        params: &sakamoto_control_ipc::ActivityPageParams,
+    ) -> Result<sakamoto_control_ipc::ActivityPageResponse, String> {
+        let store = Self::open_mode(path, None, true)?;
+        Ok(store.query_activity_page(params, "saved_store"))
+    }
+
     fn open_mode(path: &Path, boot_count: Option<u32>, saved: bool) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-fault-hooks"))]
         let (limits, scaled_test) = RetentionLimits::load(path)?;
@@ -3179,6 +3187,229 @@ impl ObservationStore {
         });
         response
     }
+
+    pub fn query_activity_page(
+        &self,
+        params: &sakamoto_control_ipc::ActivityPageParams,
+        source: &str,
+    ) -> sakamoto_control_ipc::ActivityPageResponse {
+        use sakamoto_control_ipc::{
+            ActivityItem, ActivityKind, ActivityPageResponse, MAX_ACTIVITY_PAGE_LIMIT,
+        };
+        let limit = params.limit.clamp(1, MAX_ACTIVITY_PAGE_LIMIT);
+        let keyword_raw = params.keyword.as_deref().unwrap_or("").trim();
+        let keyword = keyword_raw.to_ascii_lowercase();
+        let now = self.state.meta.retention_watermark_us;
+
+        let mut matched = Vec::new();
+        match params.kind {
+            ActivityKind::Connections => {
+                let mut rows: Vec<_> = self.state.recent.iter().collect();
+                rows.sort_unstable_by_key(|(key, row)| (
+                    self.detail_age(
+                        row.first_end_us.unwrap_or(now),
+                        row.first_end_clock.as_ref(),
+                        now,
+                    ),
+                    std::cmp::Reverse(*key),
+                ));
+                for (key, baseline) in rows {
+                    let item = self.flow_activity_item(key, baseline);
+                    if activity_matches(&item, &keyword) {
+                        matched.push(item);
+                    }
+                }
+            }
+            ActivityKind::Dns => {
+                let mut rows: Vec<_> = self.state.dns.iter().collect();
+                rows.sort_unstable_by_key(|(key, row)| (
+                    self.detail_age(row.received_us, row.received_clock.as_ref(), now),
+                    std::cmp::Reverse(*key),
+                ));
+                for (key, stored) in rows {
+                    let item = dns_activity_item(key, stored);
+                    if activity_matches(&item, &keyword) {
+                        matched.push(item);
+                    }
+                }
+            }
+        }
+        let total = matched.len();
+        let start = params.offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let items: Vec<ActivityItem> = matched.into_iter().skip(start).take(end - start).collect();
+        ActivityPageResponse {
+            schema: 1,
+            source: source.to_owned(),
+            kind: params.kind,
+            keyword: keyword_raw.to_owned(),
+            offset: params.offset,
+            limit,
+            total,
+            has_more: end < total,
+            items,
+            error: None,
+        }
+    }
+
+    fn flow_activity_item(
+        &self,
+        key: &str,
+        baseline: &Baseline,
+    ) -> sakamoto_control_ipc::ActivityItem {
+        let rec = &baseline.record;
+        let (src_ip, dst_ip) = format_flow_endpoints(rec.family, &rec.addresses);
+        let domain = rec.target_names.as_ref().and_then(|tn| {
+            tn.denied.name.as_deref()
+                .or(tn.sni.name.as_deref())
+                .or(tn.request.name.as_deref())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        });
+        let primary_attr = if rec.attribution[0].valid {
+            Some(&rec.attribution[0])
+        } else if rec.attribution[1].valid {
+            Some(&rec.attribution[1])
+        } else {
+            None
+        };
+        let action_code = if rec.blocked {
+            2
+        } else {
+            primary_attr.map_or(0, |a| a.actual_action)
+        };
+        let rule_name = primary_attr
+            .and_then(|a| {
+                if !a.name.is_empty() {
+                    Some(a.name.clone())
+                } else if a.winner != 0 {
+                    self.state.rule_names.get(&a.winner).and_then(Clone::clone)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                rec.target_names
+                    .as_ref()
+                    .filter(|tn| tn.denied_rule.valid && !tn.denied_rule.name.is_empty())
+                    .map(|tn| tn.denied_rule.name.clone())
+            });
+        sakamoto_control_ipc::ActivityItem {
+            id: key.to_owned(),
+            kind: sakamoto_control_ipc::ActivityKind::Connections,
+            timestamp_us: baseline.first_end_us.unwrap_or(rec.activity_utc_us),
+            uid: rec.uid,
+            network: rec.network,
+            family: rec.family,
+            protocol: rec.protocol,
+            direction: rec.origin_device_direction,
+            src_ip,
+            src_port: rec.ports[0],
+            dst_ip,
+            dst_port: rec.ports[1],
+            domain,
+            qtype: None,
+            rcode: None,
+            action: action_label(action_code).to_owned(),
+            rule_name,
+            packets: rec.packets,
+            bytes: rec.bytes,
+        }
+    }
+}
+
+fn format_flow_endpoints(family: u8, addresses: &[u8]) -> (String, String) {
+    match family {
+        4 if addresses.len() >= 8 => (
+            std::net::Ipv4Addr::new(addresses[0], addresses[1], addresses[2], addresses[3]).to_string(),
+            std::net::Ipv4Addr::new(addresses[4], addresses[5], addresses[6], addresses[7]).to_string(),
+        ),
+        6 if addresses.len() >= 32 => {
+            let src: [u8; 16] = addresses[0..16].try_into().unwrap();
+            let dst: [u8; 16] = addresses[16..32].try_into().unwrap();
+            (
+                std::net::Ipv6Addr::from(src).to_string(),
+                std::net::Ipv6Addr::from(dst).to_string(),
+            )
+        }
+        _ => (String::new(), String::new()),
+    }
+}
+
+fn format_dns_ip(family: u8, addr: &[u8; 16]) -> String {
+    match family {
+        4 => std::net::Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]).to_string(),
+        6 => std::net::Ipv6Addr::from(*addr).to_string(),
+        _ => String::new(),
+    }
+}
+
+fn action_label(action: u8) -> &'static str {
+    match action {
+        1 => "ALLOW",
+        2 => "DROP",
+        _ => "OBSERVE",
+    }
+}
+
+fn dns_activity_item(key: &str, stored: &DnsStored) -> sakamoto_control_ipc::ActivityItem {
+    let rec = &stored.record;
+    let rcode = if rec.reply_rcode != 0 {
+        Some(rec.reply_rcode)
+    } else if rec.stage >= 2 || rec.rcode != 0 {
+        Some(rec.rcode)
+    } else {
+        None
+    };
+    sakamoto_control_ipc::ActivityItem {
+        id: key.to_owned(),
+        kind: sakamoto_control_ipc::ActivityKind::Dns,
+        timestamp_us: rec.activity_utc_us.max(stored.received_us),
+        uid: rec.uid,
+        network: rec.network,
+        family: rec.family,
+        protocol: rec.protocol,
+        direction: rec.direction,
+        src_ip: format_dns_ip(rec.family, &rec.source_address),
+        src_port: rec.source_port,
+        dst_ip: format_dns_ip(rec.family, &rec.resolver_address),
+        dst_port: rec.resolver_port,
+        domain: (!rec.name.is_empty()).then(|| rec.name.clone()),
+        qtype: (rec.qtype != 0).then_some(rec.qtype),
+        rcode,
+        action: action_label(rec.actual_action).to_owned(),
+        rule_name: (!rec.rule_name.is_empty()).then(|| rec.rule_name.clone()),
+        packets: [0, 0],
+        bytes: [0, 0],
+    }
+}
+
+fn activity_matches(item: &sakamoto_control_ipc::ActivityItem, keyword: &str) -> bool {
+    if keyword.is_empty() {
+        return true;
+    }
+    let proto = match item.protocol {
+        6 => "tcp",
+        17 => "udp",
+        1 => "icmp",
+        58 => "icmpv6",
+        _ => "",
+    };
+    item.src_ip.to_ascii_lowercase().contains(keyword)
+        || item.dst_ip.to_ascii_lowercase().contains(keyword)
+        || item.src_port.to_string().contains(keyword)
+        || item.dst_port.to_string().contains(keyword)
+        || item.uid.to_string().contains(keyword)
+        || item.action.to_ascii_lowercase().contains(keyword)
+        || (!proto.is_empty() && proto.contains(keyword))
+        || item
+            .domain
+            .as_deref()
+            .is_some_and(|d| d.to_ascii_lowercase().contains(keyword))
+        || item
+            .rule_name
+            .as_deref()
+            .is_some_and(|r| r.to_ascii_lowercase().contains(keyword))
 }
 
 #[cfg(test)]
@@ -3507,6 +3738,201 @@ mod tests {
         assert_eq!(store.query()["packets"], serde_json::json!([64, 64]));
         assert_eq!(store.query()["coverage"]["incomplete"], true);
         drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn activity_page_paginates_filters_and_bounds_frame_size() {
+        use sakamoto_control_ipc::{ActivityKind, ActivityPageParams, MAX_FRAME_BYTES};
+        let root = std::env::temp_dir().join(format!("s346-activity-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("observation.json");
+        let base_us = 200 * DAY_US + MINUTE_US;
+        let mut store = ObservationStore::open(&path).unwrap();
+        store.begin_generation(7).unwrap();
+
+        let flows: Vec<FlowRecord> = (0..180u32)
+            .map(|i| {
+                let mut tn = crate::observation::TargetNames::default();
+                tn.available = true;
+                tn.sni.name = Some(if i % 3 == 0 {
+                    format!("ads-{i}.tracker.example")
+                } else {
+                    format!("api-{i}.service.example")
+                });
+                FlowRecord {
+                    generation: 7,
+                    slot: i,
+                    incarnation: 1,
+                    sequence: 1,
+                    activity_utc_us: base_us + u64::from(i) * 1000,
+                    first_seen: 1,
+                    last_seen: 2,
+                    packets: [4, 2],
+                    bytes: [400, 200],
+                    ended: true,
+                    blocked: i % 5 == 0,
+                    end_reason: if i % 5 == 0 { 2 } else { 1 },
+                    uid: 10000 + (i % 4),
+                    network: 1,
+                    family: 4,
+                    protocol: 6,
+                    origin_device_direction: 3,
+                    ports: [40000 + (i as u16), 443],
+                    addresses: vec![10, 0, 0, 2, 93, 184, 216, (i % 200) as u8],
+                    attribution: [
+                        Attribution {
+                            valid: true,
+                            segment: 1,
+                            activity_utc_us: base_us + u64::from(i) * 1000,
+                            policy_generation: 7,
+                            policy_revision: 3,
+                            policy_hash: 11,
+                            uid: 10000 + (i % 4),
+                            winner: 65537 + u64::from(i % 2),
+                            name: if i % 5 == 0 {
+                                "drop_tracker".into()
+                            } else {
+                                "allow_https".into()
+                            },
+                            declared_action: if i % 5 == 0 { 2 } else { 1 },
+                            actual_action: if i % 5 == 0 { 2 } else { 1 },
+                            ..Default::default()
+                        },
+                        Attribution::default(),
+                    ],
+                    target_names: Some(tn),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        store.consume(&flows, base_us + 200_000).unwrap();
+
+        let dns_rows: Vec<DnsRecord> = (0..60u32)
+            .map(|i| DnsRecord {
+                generation: 7,
+                owner: 0,
+                token: u64::from(i) + 1,
+                incarnation: 0,
+                activity_utc_us: base_us + u64::from(i) * 1000,
+                uid: 10001,
+                network: 1,
+                slot: u32::MAX,
+                id: 100 + i as u16,
+                query_flags: 0x0100,
+                qtype: 1,
+                qclass: 1,
+                source_port: 50000 + i as u16,
+                resolver_port: 53,
+                family: 4,
+                protocol: 17,
+                direction: 3,
+                availability: 9,
+                caller: 1,
+                coverage: 1,
+                declared_action: if i % 4 == 0 { 2 } else { 1 },
+                actual_action: if i % 4 == 0 { 2 } else { 1 },
+                domain_available: true,
+                stage: 1,
+                source_address: [10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                resolver_address: [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                rule_name: if i % 4 == 0 { "dns_drop".into() } else { "dns_allow".into() },
+                name: if i % 2 == 0 {
+                    format!("telemetry-{i}.ads.example")
+                } else {
+                    format!("cdn-{i}.safe.example")
+                },
+                ..Default::default()
+            })
+            .collect();
+        store.consume_dns(&dns_rows, base_us + 250_000).unwrap();
+        store.flush().unwrap();
+        store.close().unwrap();
+        drop(store);
+
+        // Page 1 of connections (clamped limit)
+        let page1 = ObservationStore::query_saved_activity_page(
+            &path,
+            &ActivityPageParams {
+                kind: ActivityKind::Connections,
+                keyword: None,
+                offset: 0,
+                limit: 500,
+            },
+        )
+        .unwrap();
+        assert_eq!(page1.total, 180);
+        assert_eq!(page1.limit, 100);
+        assert_eq!(page1.items.len(), 100);
+        assert!(page1.has_more);
+        let serialized = serde_json::to_vec(&page1).unwrap();
+        assert!(serialized.len() < MAX_FRAME_BYTES / 16);
+
+        // Page 2 of connections
+        let page2 = ObservationStore::query_saved_activity_page(
+            &path,
+            &ActivityPageParams {
+                kind: ActivityKind::Connections,
+                keyword: None,
+                offset: 100,
+                limit: 100,
+            },
+        )
+        .unwrap();
+        assert_eq!(page2.total, 180);
+        assert_eq!(page2.items.len(), 80);
+        assert!(!page2.has_more);
+
+        // Keyword filter on connections
+        let filtered = ObservationStore::query_saved_activity_page(
+            &path,
+            &ActivityPageParams {
+                kind: ActivityKind::Connections,
+                keyword: Some("tracker.example".into()),
+                offset: 0,
+                limit: 25,
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.total, 60);
+        assert_eq!(filtered.items.len(), 25);
+        assert!(filtered.has_more);
+        assert!(filtered
+            .items
+            .iter()
+            .all(|item| item.domain.as_deref().unwrap_or("").contains("tracker.example")));
+
+        // DNS pagination + keyword
+        let dns_page = ObservationStore::query_saved_activity_page(
+            &path,
+            &ActivityPageParams {
+                kind: ActivityKind::Dns,
+                keyword: Some("ads.example".into()),
+                offset: 10,
+                limit: 15,
+            },
+        )
+        .unwrap();
+        assert_eq!(dns_page.total, 30);
+        assert_eq!(dns_page.items.len(), 15);
+        assert!(dns_page.has_more);
+        assert!(dns_page
+            .items
+            .iter()
+            .all(|item| item.kind == ActivityKind::Dns && item.dst_ip == "1.1.1.1"));
+
+        // Missing store returns clean empty response via dispatch_management
+        let missing = root.join("does-not-exist.json");
+        let empty = crate::control_server::query_saved_activity_page(
+            &missing,
+            &ActivityPageParams::default(),
+        )
+        .unwrap();
+        assert_eq!(empty["source"], "unavailable");
+        assert_eq!(empty["total"], 0);
+        assert_eq!(empty["items"].as_array().unwrap().len(), 0);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

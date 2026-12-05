@@ -450,7 +450,8 @@ if ! assert_no_df_1_global "$plugin_dynamic"; then
   exit 1
 fi
 
-test "$(find "$native_dir" -maxdepth 1 -type f -name '*.so' | wc -l)" -eq 12
+test -f "$native_dir/libnsh.so"
+test "$(find "$native_dir" -maxdepth 1 -type f -name '*.so' | wc -l)" -eq 13
 poc_paths="$(cd "$product_stage" && find . -mindepth 1 -print)"
 forbidden_path=""
 while IFS= read -r path; do
