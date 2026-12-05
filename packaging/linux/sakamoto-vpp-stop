@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotent teardown for Sakamoto Firewall VPP runtime and NFQUEUE hooks.
+# Called by serve-control (--stop-command), sakamoto-vpp-start rollback, and
+# systemd ExecStopPost (--cleanup-only). Removes firewall rules first so zero
+# NFQUEUE chains ever remain after normal stop or abnormal exit.
+
+CLEANUP_ONLY=0
+if [[ "${1:-}" == "--cleanup-only" ]]; then
+  CLEANUP_ONLY=1
+fi
+
+HELPER_DIR="${SAKAMOTO_HELPER_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+ARTIFACT_DIR="${SAKAMOTO_VPP_ARTIFACT_DIR:-/usr/lib/sakamoto/vpp}"
+RUNTIME_DIR="${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}"
+API_SOCKET="${SAKAMOTO_VPP_SOCKET:-${RUNTIME_DIR}/api.sock}"
+NFQUEUE_ENABLED="${SAKAMOTO_NFQUEUE_ENABLED:-1}"
+HOOKS_HELPER="${SAKAMOTO_NFQUEUE_HOOKS_HELPER:-${HELPER_DIR}/sakamoto-nfqueue-hooks}"
+
+# Step 1: Always remove NFQUEUE hooks first (idempotent across nft & iptables).
+if [[ -x "$HOOKS_HELPER" ]]; then
+  "$HOOKS_HELPER" remove || {
+    if [[ "$CLEANUP_ONLY" != "1" && "$NFQUEUE_ENABLED" == "1" ]]; then
+      echo "sakamoto-vpp-stop: failed to remove NFQUEUE hooks" >&2
+      exit 1
+    fi
+  }
+fi
+
+# Step 2: Stop the recorded VPP process after verifying its executable path.
+PID_FILE="${RUNTIME_DIR}/owner.pid"
+VPP_BIN="${ARTIFACT_DIR}/bin/vpp"
+
+pid_is_alive() {
+  local pid="$1"
+  kill -0 "$pid" 2>/dev/null || return 1
+  local state
+  state="$(awk '/^State:/ {print $2; exit}' "/proc/${pid}/status" 2>/dev/null || true)"
+  [[ "$state" != "Z" && "$state" != "X" ]]
+}
+
+stop_verified_vpp() {
+  [[ -f "$PID_FILE" ]] || return 0
+  local pid
+  pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+
+  if ! pid_is_alive "$pid"; then
+    return 0
+  fi
+
+  local expected_exe actual_exe
+  expected_exe="$(readlink -f "$VPP_BIN" 2>/dev/null || printf '%s' "$VPP_BIN")"
+  actual_exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  actual_exe="${actual_exe% (deleted)}"
+
+  if [[ -n "$actual_exe" && "$actual_exe" != "$expected_exe" ]]; then
+    echo "sakamoto-vpp-stop: refusing to kill pid $pid (exe=$actual_exe != $expected_exe)" >&2
+    return 0
+  fi
+
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    if ! pid_is_alive "$pid"; then
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  kill -KILL "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! pid_is_alive "$pid"; then
+      return 0
+    fi
+    sleep 0.1
+  done
+}
+
+stop_verified_vpp
+
+# Step 3: Remove runtime sockets and ephemeral state files.
+rm -f \
+  "$API_SOCKET" \
+  "${API_SOCKET}.obs" \
+  "${RUNTIME_DIR}/cli.sock" \
+  "${RUNTIME_DIR}/stats.sock" \
+  "${RUNTIME_DIR}/tun-control.sock" \
+  "${RUNTIME_DIR}/owner.pid" \
+  "${RUNTIME_DIR}/generation" \
+  "${RUNTIME_DIR}/startup.conf"
+
+# Step 4: Verify zero NFQUEUE residue when netfilter is accessible.
+if [[ -x "$HOOKS_HELPER" && "$NFQUEUE_ENABLED" == "1" ]]; then
+  "$HOOKS_HELPER" verify-clean || {
+    if [[ "$CLEANUP_ONLY" != "1" ]]; then
+      echo "sakamoto-vpp-stop: NFQUEUE residue check failed" >&2
+      exit 1
+    fi
+  }
+fi
+
+exit 0

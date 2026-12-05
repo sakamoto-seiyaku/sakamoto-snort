@@ -1,22 +1,25 @@
 [Unit]
-Description=Sakamoto local control service
+Description=Sakamoto Firewall Control Plane and Data Plane Service
+Documentation=file:///usr/share/doc/sakamoto-firewall/CONTROL_IPC_CONTRACT.md
+After=network-pre.target local-fs.target
+Wants=network-pre.target
 
 [Service]
-Type=exec
-# This unit serves saved history without VPP. Sites with a separately
-# supervised VPP can configure its API socket and generation in a drop-in.
-DynamicUser=yes
-User=sakamoto-control
-ExecStart=/usr/bin/sakamoto-product-core-host serve-control --socket /run/sakamoto/control.sock --observation-store /var/lib/sakamoto/observation/overall.json
+Type=simple
+EnvironmentFile=-/etc/default/sakamoto
+ExecStart=/usr/libexec/sakamoto/sakamoto-control-launch
+ExecStopPost=-/usr/libexec/sakamoto/sakamoto-vpp-stop --cleanup-only
 RuntimeDirectory=sakamoto
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0711
 StateDirectory=sakamoto
 StateDirectoryMode=0750
-UMask=0077
-Restart=on-failure
+UMask=0027
 KillMode=mixed
 TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
 NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_SYS_NICE CAP_IPC_LOCK CAP_KILL
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -24,8 +27,10 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
 RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target

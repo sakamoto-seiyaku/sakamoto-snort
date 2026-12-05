@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verified VPP + product_core_plugin.so + NFQUEUE launcher invoked by
+# sakamoto-product-core-host serve-control (--start-command).
+# Launches VPP detached and returns before serve-control's 8s start deadline;
+# on any error, atomically tears down VPP and NFQUEUE hooks with zero residue.
+
+HELPER_DIR="${SAKAMOTO_HELPER_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+ARTIFACT_DIR="${SAKAMOTO_VPP_ARTIFACT_DIR:-/usr/lib/sakamoto/vpp}"
+RUNTIME_DIR="${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}"
+API_SOCKET="${SAKAMOTO_VPP_SOCKET:-${RUNTIME_DIR}/api.sock}"
+GENERATION="${SAKAMOTO_GENERATION:-${SAKAMOTO_PRODUCT_GENERATION:-1}}"
+RULE_CONFIG_PATH="${SAKAMOTO_RULE_CONFIG_PATH:-/var/lib/sakamoto/rules.conf}"
+NFQUEUE_ENABLED="${SAKAMOTO_NFQUEUE_ENABLED:-1}"
+NFQUEUE_BASE="${SAKAMOTO_NFQUEUE_BASE:-176}"
+NFQUEUE_LANES="${SAKAMOTO_NFQUEUE_LANES:-4}"
+NFQUEUE_MAXLEN="${SAKAMOTO_NFQUEUE_MAXLEN:-1024}"
+NFQUEUE_UID="${SAKAMOTO_NFQUEUE_UID:-0}"
+VPP_WORKERS_SPEC="${SAKAMOTO_VPP_WORKERS:-auto}"
+STOP_HELPER="${SAKAMOTO_VPP_STOP_HELPER:-${HELPER_DIR}/sakamoto-vpp-stop}"
+HOOKS_HELPER="${SAKAMOTO_NFQUEUE_HOOKS_HELPER:-${HELPER_DIR}/sakamoto-nfqueue-hooks}"
+
+fail() {
+  echo "sakamoto-vpp-start: $*" >&2
+  exit 1
+}
+
+rollback() {
+  if [[ -x "$STOP_HELPER" ]]; then
+    "$STOP_HELPER" --cleanup-only >/dev/null 2>&1 || true
+  fi
+}
+
+sha256_file() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+manifest_get() {
+  local key="$1"
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; found=1; exit } END { if (!found) exit 1 }' "$MANIFEST"
+}
+
+verify_artifact() {
+  [[ -d "$ARTIFACT_DIR" ]] || fail "missing VPP artifact dir: $ARTIFACT_DIR"
+  [[ -f "${ARTIFACT_DIR}/.sakamoto-product-artifact" ]] || fail "missing .sakamoto-product-artifact marker in $ARTIFACT_DIR"
+  MANIFEST="${ARTIFACT_DIR}/product-vpp-artifact.properties"
+  [[ -f "$MANIFEST" ]] || fail "missing artifact manifest: $MANIFEST"
+
+  local vpp_bin="${ARTIFACT_DIR}/bin/vpp"
+  local plugin_dir="${ARTIFACT_DIR}/lib/vpp_plugins"
+  local plugin_so="${plugin_dir}/product_core_plugin.so"
+  local lib_manifest="${ARTIFACT_DIR}/vpp-libraries.sha256"
+
+  [[ -x "$vpp_bin" ]] || fail "missing VPP executable: $vpp_bin"
+  [[ -f "$plugin_so" ]] || fail "missing product_core_plugin.so: $plugin_so"
+  [[ -f "$lib_manifest" ]] || fail "missing library hash manifest: $lib_manifest"
+
+  local actual_plugins
+  actual_plugins="$(find "$plugin_dir" -maxdepth 1 -mindepth 1 -printf '%f\n' | sort)"
+  if [[ "$actual_plugins" != "product_core_plugin.so" ]]; then
+    fail "unexpected plugin directory contents in $plugin_dir: ${actual_plugins:-<empty>}"
+  fi
+
+  local expected_vpp_sha expected_plugin_sha expected_api_sha api_json
+  expected_vpp_sha="$(manifest_get vpp.binary.sha256)" || fail "manifest missing vpp.binary.sha256"
+  expected_plugin_sha="$(manifest_get product.plugin.sha256)" || fail "manifest missing product.plugin.sha256"
+
+  [[ "$(sha256_file "$vpp_bin")" == "$expected_vpp_sha" ]] || fail "vpp binary SHA-256 mismatch"
+  [[ "$(sha256_file "$plugin_so")" == "$expected_plugin_sha" ]] || fail "product_core_plugin.so SHA-256 mismatch"
+
+  if expected_api_sha="$(manifest_get generated.api.sha256 2>/dev/null)"; then
+    api_json="${ARTIFACT_DIR}/$(manifest_get generated.api.path 2>/dev/null || echo share/vpp/api/plugins/product_core.api.json)"
+    [[ -f "$api_json" ]] || fail "missing generated API JSON: $api_json"
+    [[ "$(sha256_file "$api_json")" == "$expected_api_sha" ]] || fail "generated API JSON SHA-256 mismatch"
+  fi
+
+  if [[ "${SAKAMOTO_SKIP_LIB_SHA256:-0}" != "1" ]]; then
+    (cd "${ARTIFACT_DIR}/lib" && sha256sum -c --quiet "$lib_manifest") \
+      || fail "VPP shared library SHA-256 verification failed"
+  fi
+}
+
+resolve_workers() {
+  if [[ "$VPP_WORKERS_SPEC" == "auto" ]]; then
+    local cpus
+    cpus="$(nproc 2>/dev/null || echo 1)"
+    if (( cpus >= 2 )); then
+      echo 2
+    else
+      echo 1
+    fi
+  else
+    [[ "$VPP_WORKERS_SPEC" =~ ^[1-9][0-9]*$ ]] || fail "invalid SAKAMOTO_VPP_WORKERS=$VPP_WORKERS_SPEC"
+    echo "$VPP_WORKERS_SPEC"
+  fi
+}
+
+[[ "$GENERATION" =~ ^[1-9][0-9]*$ ]] || fail "invalid SAKAMOTO_GENERATION=$GENERATION"
+verify_artifact
+
+# Ensure a clean slate before spawning the new generation.
+rollback
+
+WORKERS="$(resolve_workers)"
+mkdir -p "$RUNTIME_DIR" "$(dirname "$API_SOCKET")" "$(dirname "$RULE_CONFIG_PATH")"
+chmod 0750 "$RUNTIME_DIR"
+
+VPP_BIN="${ARTIFACT_DIR}/bin/vpp"
+VPP_LIB="${ARTIFACT_DIR}/lib"
+PLUGIN_DIR="${ARTIFACT_DIR}/lib/vpp_plugins"
+CONF_FILE="${RUNTIME_DIR}/startup.conf"
+CLI_SOCKET="${RUNTIME_DIR}/cli.sock"
+STATS_SOCKET="${RUNTIME_DIR}/stats.sock"
+VPP_LOG="${RUNTIME_DIR}/vpp.log"
+VPP_STDOUT_LOG="${RUNTIME_DIR}/vpp.stdout.log"
+
+rm -f "$API_SOCKET" "${API_SOCKET}.obs" "$CLI_SOCKET" "$STATS_SOCKET" \
+  "${RUNTIME_DIR}/tun-control.sock" "${RUNTIME_DIR}/owner.pid" "${RUNTIME_DIR}/generation"
+
+umask 0077
+cat > "$CONF_FILE" <<EOF
+cpu {
+  workers ${WORKERS}
+}
+
+unix {
+  nodaemon
+  cli-no-pager
+  log ${VPP_LOG}
+  runtime-dir ${RUNTIME_DIR}
+  cli-listen ${CLI_SOCKET}
+}
+
+socksvr {
+  socket-name ${API_SOCKET}
+}
+
+statseg {
+  socket-name ${STATS_SOCKET}
+}
+
+plugins {
+  path ${PLUGIN_DIR}
+  plugin default { disable }
+  plugin product_core_plugin.so { enable }
+}
+EOF
+
+declare -a VPP_ENV=(
+  "LD_LIBRARY_PATH=${VPP_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  "SAKAMOTO_PRODUCT_GENERATION=${GENERATION}"
+  "SAKAMOTO_VPP_RUNTIME_DIR=${RUNTIME_DIR}"
+  "SAKAMOTO_RULE_CONFIG_PATH=${RULE_CONFIG_PATH}"
+)
+
+if [[ "$NFQUEUE_ENABLED" == "1" ]]; then
+  VPP_ENV+=(
+    "SAKAMOTO_RUNTIME_PROFILE=root"
+    "SAKAMOTO_PRODUCT_OWNER_COUNT=${WORKERS}"
+    "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID=${NFQUEUE_UID}"
+    "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE=${NFQUEUE_BASE}"
+    "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES=${NFQUEUE_LANES}"
+    "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_MAXLEN=${NFQUEUE_MAXLEN}"
+  )
+fi
+
+trap rollback ERR
+
+setsid env "${VPP_ENV[@]}" "$VPP_BIN" -c "$CONF_FILE" </dev/null >>"$VPP_STDOUT_LOG" 2>&1 &
+VPP_PID=$!
+printf '%s\n' "$VPP_PID" > "${RUNTIME_DIR}/owner.pid"
+printf '%s\n' "$GENERATION" > "${RUNTIME_DIR}/generation"
+
+# Wait up to 5 seconds for VPP to bind its control API socket while staying alive.
+ready=0
+for _ in $(seq 1 50); do
+  if ! kill -0 "$VPP_PID" 2>/dev/null; then
+    echo "sakamoto-vpp-start: VPP process $VPP_PID exited before binding $API_SOCKET" >&2
+    tail -n 30 "$VPP_STDOUT_LOG" "$VPP_LOG" 2>/dev/null >&2 || true
+    rollback
+    exit 1
+  fi
+  if [[ -S "$API_SOCKET" ]]; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+
+if [[ "$ready" != "1" ]]; then
+  echo "sakamoto-vpp-start: timed out waiting for VPP socket $API_SOCKET" >&2
+  rollback
+  exit 1
+fi
+
+if [[ "$NFQUEUE_ENABLED" == "1" ]]; then
+  [[ -x "$HOOKS_HELPER" ]] || { rollback; fail "missing NFQUEUE hooks helper: $HOOKS_HELPER"; }
+  "$HOOKS_HELPER" install
+fi
+
+trap - ERR
+exit 0

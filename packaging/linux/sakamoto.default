@@ -1,0 +1,42 @@
+# Sakamoto Firewall Linux service configuration (/etc/default/sakamoto)
+#
+# Changes take effect after: systemctl restart sakamoto-control.service
+
+# Runtime mode:
+#   auto     - use managed VPP+NFQUEUE when the verified VPP artifact is
+#              installed, otherwise serve offline saved observation history.
+#   managed  - supervise verified VPP + product_core_plugin.so + NFQUEUE.
+#   offline  - serve saved observation history without starting VPP or NFQUEUE.
+#   external - attach to an externally supervised VPP control socket.
+SAKAMOTO_VPP_MODE=auto
+
+# Control IPC socket and persistent state paths.
+SAKAMOTO_CONTROL_SOCKET=/run/sakamoto/control.sock
+SAKAMOTO_OBSERVATION_STORE=/var/lib/sakamoto/observation/overall.json
+SAKAMOTO_RULE_CONFIG_PATH=/var/lib/sakamoto/rules.conf
+
+# Non-root desktop UID allowlist for per-UID sockets (<socket>.uid-<UID>):
+#   auto        - root (0) plus local human login accounts (UID 1000..59999).
+#   "1000 1001" - explicit space- or comma-separated UID list (root included).
+#   ""          - owner UID only (root-only access).
+SAKAMOTO_ALLOWED_UIDS=auto
+
+# Verified VPP runtime artifact and runtime state (used in managed mode).
+SAKAMOTO_VPP_ARTIFACT_DIR=/usr/lib/sakamoto/vpp
+SAKAMOTO_VPP_RUNTIME_DIR=/run/sakamoto/vpp
+SAKAMOTO_VPP_SOCKET=/run/sakamoto/vpp/api.sock
+SAKAMOTO_VPP_WORKERS=auto
+
+# Host NFQUEUE packet interception settings (used in managed mode).
+# Set SAKAMOTO_NFQUEUE_ENABLED=0 to run managed VPP without installing host
+# nftables/iptables rules (for example in unprivileged or diagnostic setups).
+SAKAMOTO_NFQUEUE_ENABLED=1
+SAKAMOTO_FIREWALL_BACKEND=auto
+SAKAMOTO_NFQUEUE_BASE=176
+SAKAMOTO_NFQUEUE_LANES=4
+SAKAMOTO_NFQUEUE_MAXLEN=1024
+SAKAMOTO_NFQUEUE_UID=0
+SAKAMOTO_DNS_BYPASS_MARK=0x40000000
+
+# External VPP mode settings (used only when SAKAMOTO_VPP_MODE=external).
+# SAKAMOTO_VPP_GENERATION=1

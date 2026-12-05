@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: sakamoto-firewall
+Source: https://github.com/sakamoto-project/sakamoto
+
+Files: *
+Copyright: 2026 Sakamoto Project Contributors
+License: Apache-2.0
+ On Debian and Ubuntu systems, the complete text of the Apache License,
+ Version 2.0 can be found in `/usr/share/common-licenses/Apache-2.0'.

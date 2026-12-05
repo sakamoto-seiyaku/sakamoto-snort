@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotent NFQUEUE firewall hook manager for Sakamoto Firewall on Linux.
+# Prefers native nftables (isolated table `inet sakamoto_fw`) and falls back to
+# iptables/ip6tables (`mangle` table chains `SAKAMOTO_INPUT` / `SAKAMOTO_OUTPUT`).
+# Teardown always cleans both backends so zero residue chains ever remain.
+
+ACTION="${1:-}"
+NFT_TABLE="sakamoto_fw"
+IPT_IN_CHAIN="SAKAMOTO_INPUT"
+IPT_OUT_CHAIN="SAKAMOTO_OUTPUT"
+
+BACKEND="${SAKAMOTO_FIREWALL_BACKEND:-auto}"
+QUEUE_BASE="${SAKAMOTO_NFQUEUE_BASE:-176}"
+QUEUE_LANES="${SAKAMOTO_NFQUEUE_LANES:-4}"
+DNS_BYPASS_MARK="${SAKAMOTO_DNS_BYPASS_MARK:-0x40000000}"
+
+fail() {
+  echo "sakamoto-nfqueue-hooks: $*" >&2
+  exit 1
+}
+
+validate_params() {
+  [[ "$QUEUE_BASE" =~ ^[0-9]+$ ]] || fail "invalid SAKAMOTO_NFQUEUE_BASE=$QUEUE_BASE"
+  [[ "$QUEUE_LANES" =~ ^[0-9]+$ ]] || fail "invalid SAKAMOTO_NFQUEUE_LANES=$QUEUE_LANES"
+  if (( QUEUE_LANES < 2 || QUEUE_LANES % 2 != 0 )); then
+    fail "SAKAMOTO_NFQUEUE_LANES must be an even integer >= 2 (got $QUEUE_LANES)"
+  fi
+  if (( QUEUE_BASE + QUEUE_LANES - 1 > 65535 )); then
+    fail "NFQUEUE range exceeds 65535 (base=$QUEUE_BASE lanes=$QUEUE_LANES)"
+  fi
+  [[ "$DNS_BYPASS_MARK" =~ ^0x[0-9a-fA-F]+$ ]] || fail "invalid SAKAMOTO_DNS_BYPASS_MARK=$DNS_BYPASS_MARK"
+}
+
+nft_usable() {
+  command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1
+}
+
+iptables_usable() {
+  command -v iptables >/dev/null 2>&1 && iptables -w 5 -t mangle -L INPUT >/dev/null 2>&1
+}
+
+ip6tables_usable() {
+  command -v ip6tables >/dev/null 2>&1 && ip6tables -w 5 -t mangle -L INPUT >/dev/null 2>&1
+}
+
+select_backend() {
+  case "$BACKEND" in
+    auto)
+      if nft_usable; then
+        echo "nft"
+      elif iptables_usable; then
+        echo "iptables"
+      else
+        fail "neither nftables nor iptables mangle table is available (need CAP_NET_ADMIN)"
+      fi
+      ;;
+    nft)
+      nft_usable || fail "requested nft backend is not usable"
+      echo "nft"
+      ;;
+    iptables)
+      iptables_usable || fail "requested iptables backend is not usable"
+      echo "iptables"
+      ;;
+    *)
+      fail "unsupported SAKAMOTO_FIREWALL_BACKEND=$BACKEND (expected auto|nft|iptables)"
+      ;;
+  esac
+}
+
+nft_queue_expr() {
+  local first="$1"
+  local last="$2"
+  if (( first == last )); then
+    printf 'queue num %d bypass' "$first"
+  else
+    printf 'queue num %d-%d bypass' "$first" "$last"
+  fi
+}
+
+nft_install() {
+  local half=$(( QUEUE_LANES / 2 ))
+  local v4_first=$QUEUE_BASE
+  local v4_last=$(( QUEUE_BASE + half - 1 ))
+  local v6_first=$(( QUEUE_BASE + half ))
+  local v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
+  local v4_expr v6_expr
+  v4_expr="$(nft_queue_expr "$v4_first" "$v4_last")"
+  v6_expr="$(nft_queue_expr "$v6_first" "$v6_last")"
+
+  nft_remove
+  nft -f - <<EOF
+table inet ${NFT_TABLE} {
+  chain input {
+    type filter hook input priority mangle; policy accept;
+    iifname "lo" return
+    meta nfproto ipv4 ${v4_expr}
+    meta nfproto ipv6 ${v6_expr}
+  }
+  chain output {
+    type filter hook output priority mangle; policy accept;
+    oifname "lo" return
+    meta mark & ${DNS_BYPASS_MARK} != 0 return
+    meta nfproto ipv4 ${v4_expr}
+    meta nfproto ipv6 ${v6_expr}
+  }
+}
+EOF
+}
+
+nft_remove() {
+  if command -v nft >/dev/null 2>&1; then
+    if nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
+      nft delete table inet "${NFT_TABLE}"
+    fi
+  fi
+}
+
+ipt_remove_family() {
+  local tool="$1"
+  command -v "$tool" >/dev/null 2>&1 || return 0
+  "$tool" -w 5 -t mangle -L INPUT >/dev/null 2>&1 || return 0
+
+  while "$tool" -w 5 -t mangle -C INPUT -j "${IPT_IN_CHAIN}" >/dev/null 2>&1; do
+    "$tool" -w 5 -t mangle -D INPUT -j "${IPT_IN_CHAIN}"
+  done
+  while "$tool" -w 5 -t mangle -C OUTPUT -j "${IPT_OUT_CHAIN}" >/dev/null 2>&1; do
+    "$tool" -w 5 -t mangle -D OUTPUT -j "${IPT_OUT_CHAIN}"
+  done
+
+  if "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1; then
+    "$tool" -w 5 -t mangle -F "${IPT_IN_CHAIN}"
+    "$tool" -w 5 -t mangle -X "${IPT_IN_CHAIN}"
+  fi
+  if "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1; then
+    "$tool" -w 5 -t mangle -F "${IPT_OUT_CHAIN}"
+    "$tool" -w 5 -t mangle -X "${IPT_OUT_CHAIN}"
+  fi
+}
+
+ipt_install_family() {
+  local tool="$1"
+  local first="$2"
+  local last="$3"
+  local queue_args=()
+  if (( first == last )); then
+    queue_args=(--queue-num "$first" --queue-bypass)
+  else
+    queue_args=(--queue-balance "${first}:${last}" --queue-bypass)
+  fi
+
+  ipt_remove_family "$tool"
+  "$tool" -w 5 -t mangle -N "${IPT_IN_CHAIN}"
+  "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -i lo -j RETURN
+  "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -j NFQUEUE "${queue_args[@]}"
+
+  "$tool" -w 5 -t mangle -N "${IPT_OUT_CHAIN}"
+  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -o lo -j RETURN
+  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${DNS_BYPASS_MARK}/${DNS_BYPASS_MARK}" -j RETURN
+  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -j NFQUEUE "${queue_args[@]}"
+
+  "$tool" -w 5 -t mangle -I INPUT 1 -j "${IPT_IN_CHAIN}"
+  "$tool" -w 5 -t mangle -I OUTPUT 1 -j "${IPT_OUT_CHAIN}"
+}
+
+iptables_install() {
+  local half=$(( QUEUE_LANES / 2 ))
+  local v4_first=$QUEUE_BASE
+  local v4_last=$(( QUEUE_BASE + half - 1 ))
+  local v6_first=$(( QUEUE_BASE + half ))
+  local v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
+
+  ipt_install_family iptables "$v4_first" "$v4_last"
+  if ip6tables_usable; then
+    ipt_install_family ip6tables "$v6_first" "$v6_last"
+  fi
+}
+
+remove_all() {
+  nft_remove
+  ipt_remove_family iptables
+  ipt_remove_family ip6tables
+}
+
+verify_clean() {
+  local dirty=0
+  if command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1; then
+    if nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
+      echo "residue: nft table inet ${NFT_TABLE} still present" >&2
+      dirty=1
+    fi
+  fi
+  for tool in iptables ip6tables; do
+    if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t mangle -L INPUT >/dev/null 2>&1; then
+      if "$tool" -w 5 -t mangle -C INPUT -j "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t mangle -C OUTPUT -j "${IPT_OUT_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1; then
+        echo "residue: ${tool} mangle ${IPT_IN_CHAIN}/${IPT_OUT_CHAIN} still present" >&2
+        dirty=1
+      fi
+    fi
+  done
+  return "$dirty"
+}
+
+show_status() {
+  local active=0
+  if command -v nft >/dev/null 2>&1 && nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
+    echo "backend=nft active=1"
+    nft list table inet "${NFT_TABLE}"
+    active=1
+  fi
+  for tool in iptables ip6tables; do
+    if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1; then
+      echo "backend=${tool} active=1"
+      "$tool" -w 5 -t mangle -S "${IPT_IN_CHAIN}"
+      "$tool" -w 5 -t mangle -S "${IPT_OUT_CHAIN}"
+      active=1
+    fi
+  done
+  if [[ "$active" == "0" ]]; then
+    echo "active=0"
+  fi
+}
+
+case "$ACTION" in
+  install)
+    validate_params
+    selected="$(select_backend)"
+    remove_all
+    if [[ "$selected" == "nft" ]]; then
+      nft_install
+    else
+      iptables_install
+    fi
+    ;;
+  remove)
+    remove_all
+    ;;
+  verify-clean)
+    verify_clean
+    ;;
+  status)
+    show_status
+    ;;
+  *)
+    fail "usage: $0 {install|remove|verify-clean|status}"
+    ;;
+esac

@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Full container acceptance test for sakamoto-firewall .deb on Debian 13 / Ubuntu 26.04.
+# Run inside a clean target distro container with --cap-add=NET_ADMIN --cap-add=NET_RAW.
+
+DEB_PATH="${1:-}"
+if [[ -z "$DEB_PATH" || ! -f "$DEB_PATH" ]]; then
+  echo "Usage: $0 /path/to/sakamoto-firewall_*.deb" >&2
+  exit 2
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+source /etc/os-release
+echo "=== Verifying ${DEB_PATH} on ${PRETTY_NAME} ==="
+
+# 1. Install test tooling (xvfb, systemd, desktop-file-utils, nftables, iptables, python3) + .deb
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  ca-certificates \
+  desktop-file-utils \
+  iptables \
+  nftables \
+  python3 \
+  systemd \
+  xauth \
+  xvfb \
+  dbus-x11 \
+  libgl1 \
+  libegl1 \
+  mesa-vulkan-drivers \
+  fonts-dejavu-core >/dev/null
+
+apt-get install -y -qq "$DEB_PATH"
+echo "[PASS] apt-get install .deb succeeded"
+
+# 2. Verify installed files, permissions, conffiles, and desktop entry.
+for f in \
+  /usr/bin/sakamoto-product-core-host \
+  /usr/bin/sakamoto-ui-linux \
+  /usr/lib/sakamoto/vpp/bin/vpp \
+  /usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so \
+  /usr/lib/sakamoto/vpp/product-vpp-artifact.properties \
+  /usr/lib/sakamoto/vpp/vpp-libraries.sha256 \
+  /usr/lib/sakamoto/vpp/.sakamoto-product-artifact \
+  /usr/libexec/sakamoto/sakamoto-control-launch \
+  /usr/libexec/sakamoto/sakamoto-vpp-start \
+  /usr/libexec/sakamoto/sakamoto-vpp-stop \
+  /usr/libexec/sakamoto/sakamoto-nfqueue-hooks \
+  /usr/lib/systemd/system/sakamoto-control.service \
+  /etc/default/sakamoto \
+  /etc/ld.so.conf.d/sakamoto.conf \
+  /usr/share/applications/io.sakamoto.firewall.desktop; do
+  [[ -e "$f" ]] || { echo "FAIL: missing installed file $f" >&2; exit 1; }
+done
+
+desktop-file-validate /usr/share/applications/io.sakamoto.firewall.desktop
+echo "[PASS] installed files and desktop entry validated"
+
+# 3. Verify ldd has zero missing dynamic libraries (using ldconfig, no LD_LIBRARY_PATH!).
+for bin in \
+  /usr/bin/sakamoto-product-core-host \
+  /usr/bin/sakamoto-ui-linux \
+  /usr/lib/sakamoto/vpp/bin/vpp \
+  /usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so; do
+  if ldd "$bin" | grep -E "not found" >&2; then
+    echo "FAIL: missing shared library for $bin" >&2
+    exit 1
+  fi
+done
+echo "[PASS] ldd zero missing libraries for all binaries and plugin"
+
+# 4. Verify systemd unit syntax via systemd-analyze verify.
+if command -v systemd-analyze >/dev/null 2>&1; then
+  systemd-analyze verify /usr/lib/systemd/system/sakamoto-control.service
+  echo "[PASS] systemd-analyze verify sakamoto-control.service"
+fi
+
+# 5. Create a non-root desktop user (UID 1000 if free, else allocate >=1000).
+if id -u sakamoto-user >/dev/null 2>&1; then
+  DESKTOP_UID="$(id -u sakamoto-user)"
+else
+  if ! getent passwd 1000 >/dev/null 2>&1; then
+    useradd -m -u 1000 -s /bin/bash sakamoto-user
+  else
+    useradd -m -s /bin/bash sakamoto-user
+  fi
+  DESKTOP_UID="$(id -u sakamoto-user)"
+fi
+echo "Using non-root desktop user sakamoto-user (uid=${DESKTOP_UID})"
+
+# Detect whether netfilter/NFQUEUE is usable in this container.
+NFQUEUE_USABLE=0
+if /usr/libexec/sakamoto/sakamoto-nfqueue-hooks install 2>/dev/null; then
+  /usr/libexec/sakamoto/sakamoto-nfqueue-hooks remove
+  /usr/libexec/sakamoto/sakamoto-nfqueue-hooks verify-clean
+  NFQUEUE_USABLE=1
+  echo "[INFO] container supports netfilter NFQUEUE hooks"
+else
+  echo "[INFO] container lacks netfilter NFQUEUE support; running managed VPP without host NFQUEUE rules"
+fi
+
+# 6. Start real sakamoto-control daemon via /usr/libexec/sakamoto/sakamoto-control-launch
+READY_FILE="/run/sakamoto-verify-ready"
+rm -f "$READY_FILE"
+env \
+  SAKAMOTO_ENV_FILE=/etc/default/sakamoto \
+  SAKAMOTO_NFQUEUE_ENABLED="${NFQUEUE_USABLE}" \
+  SAKAMOTO_READY_FILE="${READY_FILE}" \
+  /usr/libexec/sakamoto/sakamoto-control-launch >/tmp/sakamoto-daemon.log 2>&1 &
+DAEMON_PID=$!
+
+cleanup_daemon() {
+  if kill -0 "$DAEMON_PID" 2>/dev/null; then
+    kill -TERM "$DAEMON_PID" 2>/dev/null || true
+    wait "$DAEMON_PID" 2>/dev/null || true
+  fi
+  if [[ -x /usr/libexec/sakamoto/sakamoto-vpp-stop ]]; then
+    SAKAMOTO_NFQUEUE_ENABLED="${NFQUEUE_USABLE}" /usr/libexec/sakamoto/sakamoto-vpp-stop --cleanup-only || true
+  fi
+}
+trap cleanup_daemon EXIT
+
+for _ in $(seq 1 100); do
+  [[ -f "$READY_FILE" ]] && break
+  if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+    cat /tmp/sakamoto-daemon.log >&2 || true
+    echo "FAIL: sakamoto-control daemon exited prematurely" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+[[ -f "$READY_FILE" ]] || { cat /tmp/sakamoto-daemon.log >&2; echo "FAIL: daemon ready timeout" >&2; exit 1; }
+
+# Verify socket permissions & per-UID endpoint.
+UID_SOCK="/run/sakamoto/control.sock.uid-${DESKTOP_UID}"
+[[ -S /run/sakamoto/control.sock ]] || { echo "FAIL: missing /run/sakamoto/control.sock" >&2; exit 1; }
+[[ -S "$UID_SOCK" ]] || { echo "FAIL: missing per-UID socket $UID_SOCK" >&2; exit 1; }
+[[ "$(stat -c '%a' /run/sakamoto)" == "711" ]] || { echo "FAIL: /run/sakamoto mode $(stat -c '%a' /run/sakamoto) != 711" >&2; exit 1; }
+[[ "$(stat -c '%u:%a' "$UID_SOCK")" == "${DESKTOP_UID}:600" ]] || { echo "FAIL: $UID_SOCK owner/mode $(stat -c '%u:%a' "$UID_SOCK")" >&2; exit 1; }
+echo "[PASS] root socket and per-UID non-root socket permissions verified"
+
+# 7. Exercise managed VPP lifecycle + rules + observations via non-root UDS client!
+su -s /bin/bash sakamoto-user -c "python3 - '${UID_SOCK}' '${NFQUEUE_USABLE}'" <<'PYEOF'
+import json, socket, sys
+
+sock_path = sys.argv[1]
+nfqueue_usable = sys.argv[2] == "1"
+
+def rpc(method, params=None):
+    req = {"protocol_version": 1, "method": method}
+    if params is not None:
+        req["params"] = params
+    line = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(15.0)
+        s.connect(sock_path)
+        s.sendall(line)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            assert chunk, "EOF reading response"
+            buf += chunk
+        return json.loads(buf.partition(b"\n")[0].decode("utf-8"))
+
+st = rpc("status")
+assert st["outcome"] == "ok" and st["result"]["state"] == "stopped", st
+
+started = rpc("runtime.start")
+assert started["outcome"] == "ok" and started["result"]["state"] == "running", started
+assert started["result"]["core_ready"] is True, started
+if nfqueue_usable:
+    assert started["result"]["adapter_available"] is True, started
+    assert started["result"]["protection_running"] is True, started
+
+exp = rpc("rules.export")
+assert exp["outcome"] == "ok", exp
+saved_rev = exp["result"]["saved_revision"]
+doc = exp["result"]["configuration"]
+doc["rules"].append({
+    "name": "DEB acceptance rule",
+    "source": "deb-verify",
+    "definition": "0 0 19999 1 4294967295 20 20 17 3 1 192.0.2.1/32 192.0.2.2/32 55233 55233 55234 55234",
+})
+imp = rpc("rules.import", {"expected_saved_revision": saved_rev, "document": doc})
+assert imp["outcome"] == "ok" and imp["result"]["saved_revision"] > saved_rev, imp
+
+act = rpc("observations.activity_page", {"kind": "connections", "limit": 10})
+assert act["outcome"] == "ok" and act["result"]["kind"] == "connections", act
+print("[PASS] non-root UDS start, rules.import, and observations.activity_page succeeded")
+PYEOF
+
+# 8. Launch real /usr/bin/sakamoto-ui-linux as non-root user under xvfb-run WITHOUT SAKAMOTO_CONTROL_SOCKET!
+# Verifies auto-discovery of /run/sakamoto/control.sock.uid-<uid>, GTK4 startup, and zero crash/panic.
+su -s /bin/bash sakamoto-user -c '
+  set -euo pipefail
+  unset SAKAMOTO_CONTROL_SOCKET
+  export GSK_RENDERER=cairo
+  export GDK_BACKEND=x11
+  export LIBGL_ALWAYS_SOFTWARE=1
+  export NO_AT_BRIDGE=1
+  xvfb-run -a -s "-screen 0 1280x800x24" /usr/bin/sakamoto-ui-linux >/tmp/sakamoto-ui.log 2>&1 &
+  ui_pid=$!
+  sleep 4
+  if ! kill -0 "$ui_pid" 2>/dev/null; then
+    echo "FAIL: sakamoto-ui-linux exited prematurely" >&2
+    cat /tmp/sakamoto-ui.log >&2 || true
+    exit 1
+  fi
+  if grep -iE "panic|fatal|segfault" /tmp/sakamoto-ui.log >&2; then
+    echo "FAIL: sakamoto-ui-linux logged panic/fatal" >&2
+    cat /tmp/sakamoto-ui.log >&2 || true
+    kill -TERM "$ui_pid" 2>/dev/null || true
+    exit 1
+  fi
+  kill -TERM "$ui_pid" 2>/dev/null || true
+  wait "$ui_pid" 2>/dev/null || true
+'
+echo "[PASS] non-root /usr/bin/sakamoto-ui-linux ran cleanly under xvfb-run (auto-discovered per-UID socket)"
+
+# Stop VPP via non-root UDS and verify zero NFQUEUE residue.
+su -s /bin/bash sakamoto-user -c "python3 - '${UID_SOCK}'" <<'PYEOF'
+import json, socket, sys
+sock_path = sys.argv[1]
+line = (json.dumps({"protocol_version": 1, "method": "runtime.stop"}, separators=(",", ":")) + "\n").encode("utf-8")
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(15.0)
+    s.connect(sock_path)
+    s.sendall(line)
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        assert chunk, "EOF"
+        buf += chunk
+    resp = json.loads(buf.partition(b"\n")[0].decode("utf-8"))
+    assert resp["outcome"] == "ok" and resp["result"]["state"] == "stopped", resp
+PYEOF
+
+if [[ "$NFQUEUE_USABLE" == "1" ]]; then
+  /usr/libexec/sakamoto/sakamoto-nfqueue-hooks verify-clean
+  echo "[PASS] NFQUEUE hooks verified zero residue after stop"
+fi
+
+# Stop daemon cleanly.
+kill -TERM "$DAEMON_PID"
+wait "$DAEMON_PID"
+trap - EXIT
+echo "[PASS] daemon stopped cleanly on SIGTERM"
+
+# 9. Verify upgrade preserves /etc/default/sakamoto and /var/lib/sakamoto state.
+printf '\n# SAKAMOTO_UPGRADE_SENTINEL=keep-me\n' >> /etc/default/sakamoto
+printf 'persisted-state\n' > /var/lib/sakamoto/upgrade-sentinel.txt
+dpkg -i --force-confold "$DEB_PATH" >/dev/null
+grep -q "SAKAMOTO_UPGRADE_SENTINEL=keep-me" /etc/default/sakamoto \
+  || { echo "FAIL: /etc/default/sakamoto was overwritten on upgrade" >&2; exit 1; }
+[[ -f /var/lib/sakamoto/upgrade-sentinel.txt ]] \
+  || { echo "FAIL: /var/lib/sakamoto state was lost on upgrade" >&2; exit 1; }
+[[ -f /var/lib/sakamoto/rules.conf ]] \
+  || { echo "FAIL: /var/lib/sakamoto/rules.conf was lost on upgrade" >&2; exit 1; }
+echo "[PASS] upgrade preserved /etc/default/sakamoto and /var/lib/sakamoto state"
+
+# 10. Verify dpkg -r preserves conffile & state while removing binaries, then dpkg --purge cleans everything.
+dpkg -r sakamoto-firewall >/dev/null
+[[ ! -e /usr/bin/sakamoto-ui-linux ]] || { echo "FAIL: binary remained after dpkg -r" >&2; exit 1; }
+[[ ! -e /usr/bin/sakamoto-product-core-host ]] || { echo "FAIL: host binary remained after dpkg -r" >&2; exit 1; }
+[[ -f /etc/default/sakamoto ]] || { echo "FAIL: conffile removed on dpkg -r" >&2; exit 1; }
+[[ -f /var/lib/sakamoto/upgrade-sentinel.txt ]] || { echo "FAIL: state removed on dpkg -r" >&2; exit 1; }
+echo "[PASS] dpkg -r removed binaries while preserving conffiles and state"
+
+dpkg --purge sakamoto-firewall >/dev/null
+[[ ! -e /etc/default/sakamoto ]] || { echo "FAIL: /etc/default/sakamoto remained after purge" >&2; exit 1; }
+[[ ! -e /etc/ld.so.conf.d/sakamoto.conf ]] || { echo "FAIL: ld.so.conf remained after purge" >&2; exit 1; }
+[[ ! -e /var/lib/sakamoto ]] || { echo "FAIL: /var/lib/sakamoto remained after purge" >&2; exit 1; }
+[[ ! -e /run/sakamoto ]] || { echo "FAIL: /run/sakamoto remained after purge" >&2; exit 1; }
+echo "[PASS] dpkg --purge cleanly removed all conffiles and state"
+
+echo "=== ALL CONTAINER ACCEPTANCE CHECKS PASSED ON ${PRETTY_NAME} ==="

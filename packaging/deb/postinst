@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  configure)
+    if command -v ldconfig >/dev/null 2>&1; then
+      ldconfig
+    fi
+    install -d -m 0750 -o root -g root /var/lib/sakamoto /var/lib/sakamoto/observation
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database -q /usr/share/applications || true
+    fi
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload || true
+      if [ -z "$2" ]; then
+        systemctl enable sakamoto-control.service || true
+      fi
+      systemctl try-restart sakamoto-control.service || true
+    fi
+    ;;
+esac
+
+exit 0

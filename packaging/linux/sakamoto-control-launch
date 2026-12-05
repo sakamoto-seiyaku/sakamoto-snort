@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sakamoto Firewall control daemon launcher.
+# Reads environment variables (typically injected via systemd EnvironmentFile=-/etc/default/sakamoto)
+# and execs sakamoto-product-core-host serve-control in managed, offline, or external mode.
+
+if [[ -n "${SAKAMOTO_ENV_FILE:-}" && -f "${SAKAMOTO_ENV_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${SAKAMOTO_ENV_FILE}"
+fi
+
+HOST_BIN="${SAKAMOTO_HOST_BIN:-/usr/bin/sakamoto-product-core-host}"
+HELPER_DIR="${SAKAMOTO_HELPER_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+CONTROL_SOCKET="${SAKAMOTO_CONTROL_SOCKET:-/run/sakamoto/control.sock}"
+OBSERVATION_STORE="${SAKAMOTO_OBSERVATION_STORE:-/var/lib/sakamoto/observation/overall.json}"
+RULE_CONFIG_PATH="${SAKAMOTO_RULE_CONFIG_PATH:-/var/lib/sakamoto/rules.conf}"
+VPP_MODE="${SAKAMOTO_VPP_MODE:-auto}"
+VPP_ARTIFACT_DIR="${SAKAMOTO_VPP_ARTIFACT_DIR:-/usr/lib/sakamoto/vpp}"
+VPP_RUNTIME_DIR="${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}"
+VPP_SOCKET="${SAKAMOTO_VPP_SOCKET:-${VPP_RUNTIME_DIR}/api.sock}"
+ALLOWED_UIDS_SPEC="${SAKAMOTO_ALLOWED_UIDS-auto}"
+INCLUDE_OWNER_UID="${SAKAMOTO_INCLUDE_OWNER_UID:-1}"
+
+fail() {
+  echo "sakamoto-control-launch: $*" >&2
+  exit 1
+}
+
+[[ -x "$HOST_BIN" ]] || fail "missing executable host binary: $HOST_BIN"
+
+export SAKAMOTO_VPP_ARTIFACT_DIR="$VPP_ARTIFACT_DIR"
+export SAKAMOTO_VPP_RUNTIME_DIR="$VPP_RUNTIME_DIR"
+export SAKAMOTO_VPP_SOCKET="$VPP_SOCKET"
+export SAKAMOTO_RULE_CONFIG_PATH="$RULE_CONFIG_PATH"
+export SAKAMOTO_HELPER_DIR="$HELPER_DIR"
+export SAKAMOTO_NFQUEUE_ENABLED="${SAKAMOTO_NFQUEUE_ENABLED:-1}"
+export SAKAMOTO_FIREWALL_BACKEND="${SAKAMOTO_FIREWALL_BACKEND:-auto}"
+export SAKAMOTO_NFQUEUE_BASE="${SAKAMOTO_NFQUEUE_BASE:-176}"
+export SAKAMOTO_NFQUEUE_LANES="${SAKAMOTO_NFQUEUE_LANES:-4}"
+export SAKAMOTO_NFQUEUE_MAXLEN="${SAKAMOTO_NFQUEUE_MAXLEN:-1024}"
+export SAKAMOTO_NFQUEUE_UID="${SAKAMOTO_NFQUEUE_UID:-0}"
+export SAKAMOTO_DNS_BYPASS_MARK="${SAKAMOTO_DNS_BYPASS_MARK:-0x40000000}"
+export SAKAMOTO_VPP_WORKERS="${SAKAMOTO_VPP_WORKERS:-auto}"
+
+if [[ -d "${VPP_ARTIFACT_DIR}/lib" ]]; then
+  if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+    export LD_LIBRARY_PATH="${VPP_ARTIFACT_DIR}/lib:${LD_LIBRARY_PATH}"
+  else
+    export LD_LIBRARY_PATH="${VPP_ARTIFACT_DIR}/lib"
+  fi
+fi
+
+OWNER_UID="$(id -u)"
+declare -A SEEN_UIDS=()
+declare -a ALLOWED_UID_LIST=()
+
+add_uid() {
+  local uid="$1"
+  [[ "$uid" =~ ^[0-9]+$ ]] || fail "invalid UID in SAKAMOTO_ALLOWED_UIDS: $uid"
+  if [[ -z "${SEEN_UIDS[$uid]+x}" ]]; then
+    SEEN_UIDS[$uid]=1
+    ALLOWED_UID_LIST+=("$uid")
+  fi
+}
+
+trimmed_spec="$(printf '%s' "$ALLOWED_UIDS_SPEC" | tr ',' ' ' | xargs || true)"
+if [[ "$trimmed_spec" == "auto" ]]; then
+  if [[ "$INCLUDE_OWNER_UID" != "0" ]]; then
+    add_uid "$OWNER_UID"
+  fi
+  if [[ "$OWNER_UID" == "0" && -r /etc/passwd ]]; then
+    while IFS=: read -r _name _pw uid _gid _gecos _home shell; do
+      [[ "$uid" =~ ^[0-9]+$ ]] || continue
+      if (( uid >= 1000 && uid < 60000 )); then
+        case "$shell" in
+          ""|*/nologin|*/false) continue ;;
+          *) add_uid "$uid" ;;
+        esac
+      fi
+    done < /etc/passwd
+  fi
+elif [[ -n "$trimmed_spec" ]]; then
+  if [[ "$INCLUDE_OWNER_UID" != "0" ]]; then
+    add_uid "$OWNER_UID"
+  fi
+  for token in $trimmed_spec; do
+    add_uid "$token"
+  done
+fi
+
+has_extra_uid=0
+for uid in "${ALLOWED_UID_LIST[@]}"; do
+  if [[ "$uid" != "$OWNER_UID" ]]; then
+    has_extra_uid=1
+    break
+  fi
+done
+
+if [[ "$has_extra_uid" == "1" && "$OWNER_UID" != "0" ]]; then
+  fail "extra SAKAMOTO_ALLOWED_UIDS requires running as root (current uid=$OWNER_UID)"
+fi
+
+SOCKET_DIR="$(dirname "$CONTROL_SOCKET")"
+OBS_DIR="$(dirname "$OBSERVATION_STORE")"
+RULE_DIR="$(dirname "$RULE_CONFIG_PATH")"
+
+mkdir -p "$SOCKET_DIR" "$OBS_DIR" "$RULE_DIR"
+if [[ "$has_extra_uid" == "1" ]]; then
+  chmod 0711 "$SOCKET_DIR"
+else
+  chmod 0750 "$SOCKET_DIR"
+fi
+chmod 0750 "$OBS_DIR" "$RULE_DIR"
+
+resolved_mode="$VPP_MODE"
+if [[ "$resolved_mode" == "auto" ]]; then
+  if [[ -f "${VPP_ARTIFACT_DIR}/.sakamoto-product-artifact" && -x "${VPP_ARTIFACT_DIR}/bin/vpp" ]]; then
+    resolved_mode="managed"
+  else
+    resolved_mode="offline"
+  fi
+fi
+
+declare -a CMD=(
+  "$HOST_BIN"
+  serve-control
+  --socket "$CONTROL_SOCKET"
+  --observation-store "$OBSERVATION_STORE"
+)
+
+for uid in "${ALLOWED_UID_LIST[@]}"; do
+  CMD+=(--allowed-uid "$uid")
+done
+
+if [[ -n "${SAKAMOTO_READY_FILE:-}" ]]; then
+  CMD+=(--ready-file "$SAKAMOTO_READY_FILE")
+fi
+
+case "$resolved_mode" in
+  offline)
+    ;;
+  managed)
+    START_HELPER="${SAKAMOTO_VPP_START_HELPER:-${HELPER_DIR}/sakamoto-vpp-start}"
+    STOP_HELPER="${SAKAMOTO_VPP_STOP_HELPER:-${HELPER_DIR}/sakamoto-vpp-stop}"
+    [[ -x "$START_HELPER" ]] || fail "missing executable start helper: $START_HELPER"
+    [[ -x "$STOP_HELPER" ]] || fail "missing executable stop helper: $STOP_HELPER"
+    CMD+=(
+      --vpp-socket "$VPP_SOCKET"
+      --start-command "$START_HELPER"
+      --stop-command "$STOP_HELPER"
+    )
+    ;;
+  external)
+    [[ -n "$VPP_SOCKET" ]] || fail "SAKAMOTO_VPP_SOCKET is required in external mode"
+    CMD+=(
+      --vpp-socket "$VPP_SOCKET"
+      --generation "${SAKAMOTO_VPP_GENERATION:-1}"
+    )
+    if [[ -n "${SAKAMOTO_VPP_STOP_HELPER:-}" ]]; then
+      CMD+=(--stop-command "$SAKAMOTO_VPP_STOP_HELPER")
+    fi
+    ;;
+  *)
+    fail "unsupported SAKAMOTO_VPP_MODE=$VPP_MODE (expected auto|managed|offline|external)"
+    ;;
+esac
+
+exec "${CMD[@]}"

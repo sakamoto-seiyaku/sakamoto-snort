@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  remove|deconfigure)
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl stop sakamoto-control.service || true
+      systemctl disable sakamoto-control.service || true
+    fi
+    if [ -x /usr/libexec/sakamoto/sakamoto-vpp-stop ]; then
+      /usr/libexec/sakamoto/sakamoto-vpp-stop --cleanup-only || true
+    fi
+    ;;
+esac
+
+exit 0

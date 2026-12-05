@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Sakamoto Firewall
+Name[zh_CN]=Sakamoto 防火墙
+GenericName=Personal Firewall
+GenericName[zh_CN]=个人防火墙
+Comment=VPP-native personal firewall and traffic monitor
+Comment[zh_CN]=基于 VPP 数据面的个人防火墙与流量监控
+Exec=/usr/bin/sakamoto-ui-linux
+Icon=security-high
+Terminal=false
+Categories=System;Network;Security;GTK;
+Keywords=firewall;network;security;vpp;dns;
+StartupNotify=true
+StartupWMClass=io.sakamoto.firewall

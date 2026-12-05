@@ -1,0 +1,13 @@
+Package: sakamoto-firewall
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: Sakamoto Project <maintainers@sakamoto.invalid>
+Depends: @DEPENDS@
+Recommends: systemd, desktop-file-utils
+Installed-Size: @INSTALLED_SIZE@
+Description: Sakamoto VPP-native personal firewall for Linux
+ Sakamoto Firewall provides a VPP-native C packet data plane with NFQUEUE
+ traffic interception, a Rust control daemon exposed over per-UID Unix domain
+ sockets, and a native GTK4 desktop interface built with NSH.
