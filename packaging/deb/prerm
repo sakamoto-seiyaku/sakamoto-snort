@@ -1,15 +1,33 @@
 #!/bin/sh
 set -e
 
+run_cleanup() {
+  if [ -x /usr/libexec/sakamoto/sakamoto-vpp-stop ]; then
+    (
+      if [ -r /etc/default/sakamoto ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . /etc/default/sakamoto
+        set +a
+      fi
+      /usr/libexec/sakamoto/sakamoto-vpp-stop --cleanup-only
+    ) || true
+  fi
+}
+
 case "$1" in
-  remove|deconfigure)
+  remove)
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
       systemctl stop sakamoto-control.service || true
       systemctl disable sakamoto-control.service || true
     fi
-    if [ -x /usr/libexec/sakamoto/sakamoto-vpp-stop ]; then
-      /usr/libexec/sakamoto/sakamoto-vpp-stop --cleanup-only || true
+    run_cleanup
+    ;;
+  deconfigure)
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl stop sakamoto-control.service || true
     fi
+    run_cleanup
     ;;
 esac
 

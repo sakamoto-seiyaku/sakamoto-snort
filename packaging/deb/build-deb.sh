@@ -35,14 +35,16 @@ done
 
 [[ -n "$DISTRO" && -n "$HOST_ARTIFACT" && -n "$UI_BINARY" && -n "$OUTPUT_DIR" ]] || usage
 
+COMMON_DEPENDS="libstdc++6, libgcc-s1, libunwind8, liblzma5, libgtk-4-1 (>= 4.14), libglib2.0-0t64 | libglib2.0-0, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, nftables | iptables, bash, coreutils"
+
 case "$DISTRO" in
   debian13)
     PKG_VERSION="${BASE_VERSION}+debian13"
-    DEPENDS="libc6 (>= 2.36), libstdc++6, libgcc-s1, libunwind8, liblzma5, libgtk-4-1 (>= 4.14), libglib2.0-0t64 | libglib2.0-0, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, nftables | iptables, bash, coreutils"
+    LIBC_MIN_FLOOR="2.39"
     ;;
   ubuntu2604)
     PKG_VERSION="${BASE_VERSION}+ubuntu2604"
-    DEPENDS="libc6 (>= 2.36), libstdc++6, libgcc-s1, libunwind8, liblzma5, libgtk-4-1 (>= 4.14), libglib2.0-0t64 | libglib2.0-0, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, nftables | iptables, bash, coreutils"
+    LIBC_MIN_FLOOR="2.43"
     ;;
   *)
     echo "build-deb.sh: unsupported --distro=$DISTRO (expected debian13|ubuntu2604)" >&2
@@ -97,10 +99,12 @@ install -m 0755 "${UI_BINARY}" \
 install -m 0755 "${HOST_ARTIFACT}/bin/vpp" \
   "${PKG_ROOT}/usr/lib/sakamoto/vpp/bin/vpp"
 
-# Copy VPP shared libraries preserving soname symlinks (skip subdirectories).
+# Copy VPP shared libraries preserving soname symlinks (skip subdirectories),
+# and normalize regular shared library files to 0644 (Debian Policy §10.9).
 find "${HOST_ARTIFACT}/lib" -maxdepth 1 -mindepth 1 \( -type f -o -type l \) -exec cp -a {} "${PKG_ROOT}/usr/lib/sakamoto/vpp/lib/" \;
+find "${PKG_ROOT}/usr/lib/sakamoto/vpp/lib" -maxdepth 1 -type f -exec chmod 0644 {} +
 
-install -m 0755 "${HOST_ARTIFACT}/lib/vpp_plugins/product_core_plugin.so" \
+install -m 0644 "${HOST_ARTIFACT}/lib/vpp_plugins/product_core_plugin.so" \
   "${PKG_ROOT}/usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so"
 install -m 0644 "${HOST_ARTIFACT}/share/vpp/api/plugins/product_core.api.json" \
   "${PKG_ROOT}/usr/lib/sakamoto/vpp/share/vpp/api/plugins/product_core.api.json"
@@ -134,8 +138,37 @@ install -m 0644 "${DEB_SRC_DIR}/io.sakamoto.firewall.desktop" \
   "${PKG_ROOT}/usr/share/applications/io.sakamoto.firewall.desktop"
 install -m 0644 "${REPO_ROOT}/docs/interfaces/CONTROL_IPC_CONTRACT.md" \
   "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/CONTROL_IPC_CONTRACT.md"
+install -m 0644 "${REPO_ROOT}/LICENSE" \
+  "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/LICENSE"
 install -m 0644 "${DEB_SRC_DIR}/copyright" \
   "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/copyright"
+
+# Compute exact minimum libc6 version from all packaged ELFs (never below LIBC_MIN_FLOOR).
+LIBC_MIN="$(python3 - "${LIBC_MIN_FLOOR}" \
+  "${PKG_ROOT}/usr/bin/sakamoto-product-core-host" \
+  "${PKG_ROOT}/usr/bin/sakamoto-ui-linux" \
+  "${PKG_ROOT}/usr/lib/sakamoto/vpp/bin/vpp" \
+  "${PKG_ROOT}/usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so" <<'PY'
+import re, subprocess, sys
+
+def parse_ver(v: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in v.split("."))
+
+best = parse_ver(sys.argv[1])
+best_str = sys.argv[1]
+pat = re.compile(r"GLIBC_(\d+(?:\.\d+)+)")
+for elf in sys.argv[2:]:
+    out = subprocess.check_output(["readelf", "--version-info", elf], text=True, stderr=subprocess.DEVNULL)
+    for m in pat.finditer(out):
+        ver_str = m.group(1)
+        ver = parse_ver(ver_str)
+        if ver > best:
+            best = ver
+            best_str = ver_str
+print(best_str)
+PY
+)"
+DEPENDS="libc6 (>= ${LIBC_MIN}), ${COMMON_DEPENDS}"
 
 # 4. DEBIAN control metadata & maintainer scripts.
 INSTALLED_SIZE="$(du -sk "${PKG_ROOT}" | awk '{print $1}')"

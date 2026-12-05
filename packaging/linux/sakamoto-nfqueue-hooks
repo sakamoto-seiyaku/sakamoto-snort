@@ -22,12 +22,10 @@ fail() {
 }
 
 validate_params() {
-  [[ "$QUEUE_BASE" =~ ^[0-9]+$ ]] || fail "invalid SAKAMOTO_NFQUEUE_BASE=$QUEUE_BASE"
-  [[ "$QUEUE_LANES" =~ ^[0-9]+$ ]] || fail "invalid SAKAMOTO_NFQUEUE_LANES=$QUEUE_LANES"
-  if (( QUEUE_LANES < 2 || QUEUE_LANES % 2 != 0 )); then
-    fail "SAKAMOTO_NFQUEUE_LANES must be an even integer >= 2 (got $QUEUE_LANES)"
-  fi
-  if (( QUEUE_BASE + QUEUE_LANES - 1 > 65535 )); then
+  # Reject zero or leading-zero values (avoids bash octal parsing and matches VPP strtoul(..., 10)).
+  [[ "$QUEUE_BASE" =~ ^[1-9][0-9]*$ ]] || fail "invalid SAKAMOTO_NFQUEUE_BASE=$QUEUE_BASE (expected decimal integer >= 1)"
+  [[ "$QUEUE_LANES" == "4" ]] || fail "SAKAMOTO_NFQUEUE_LANES must be 4 (matching VPP root NFQUEUE adapter, got $QUEUE_LANES)"
+  if (( 10#$QUEUE_BASE + 10#$QUEUE_LANES - 1 > 65535 )); then
     fail "NFQUEUE range exceeds 65535 (base=$QUEUE_BASE lanes=$QUEUE_LANES)"
   fi
   [[ "$DNS_BYPASS_MARK" =~ ^0x[0-9a-fA-F]+$ ]] || fail "invalid SAKAMOTO_DNS_BYPASS_MARK=$DNS_BYPASS_MARK"
@@ -179,9 +177,11 @@ iptables_install() {
 }
 
 remove_all() {
-  nft_remove
-  ipt_remove_family iptables
-  ipt_remove_family ip6tables
+  local rc=0
+  nft_remove || rc=1
+  ipt_remove_family iptables || rc=1
+  ipt_remove_family ip6tables || rc=1
+  return "$rc"
 }
 
 verify_clean() {
@@ -214,10 +214,12 @@ show_status() {
     active=1
   fi
   for tool in iptables ip6tables; do
-    if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1; then
+    if command -v "$tool" >/dev/null 2>&1 \
+      && { "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1; }; then
       echo "backend=${tool} active=1"
-      "$tool" -w 5 -t mangle -S "${IPT_IN_CHAIN}"
-      "$tool" -w 5 -t mangle -S "${IPT_OUT_CHAIN}"
+      "$tool" -w 5 -t mangle -S "${IPT_IN_CHAIN}" 2>/dev/null || true
+      "$tool" -w 5 -t mangle -S "${IPT_OUT_CHAIN}" 2>/dev/null || true
       active=1
     fi
   done

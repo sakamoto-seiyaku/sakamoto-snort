@@ -17,6 +17,34 @@ RUNTIME_DIR="${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}"
 API_SOCKET="${SAKAMOTO_VPP_SOCKET:-${RUNTIME_DIR}/api.sock}"
 NFQUEUE_ENABLED="${SAKAMOTO_NFQUEUE_ENABLED:-1}"
 HOOKS_HELPER="${SAKAMOTO_NFQUEUE_HOOKS_HELPER:-${HELPER_DIR}/sakamoto-nfqueue-hooks}"
+PID_FILE="${RUNTIME_DIR}/owner.pid"
+GEN_FILE="${RUNTIME_DIR}/generation"
+VPP_BIN="${ARTIFACT_DIR}/bin/vpp"
+
+pid_is_alive() {
+  local pid="$1"
+  kill -0 "$pid" 2>/dev/null || return 1
+  local state
+  state="$(awk '/^State:/ {print $2; exit}' "/proc/${pid}/status" 2>/dev/null || true)"
+  [[ "$state" != "Z" && "$state" != "X" ]]
+}
+
+# Step 0: Verify SAKAMOTO_GENERATION before tearing down a live generation.
+if [[ "$CLEANUP_ONLY" != "1" && -n "${SAKAMOTO_GENERATION:-}" ]]; then
+  if [[ -f "$GEN_FILE" ]]; then
+    recorded_gen="$(tr -d '[:space:]' < "$GEN_FILE" 2>/dev/null || true)"
+    if [[ "$recorded_gen" != "$SAKAMOTO_GENERATION" ]]; then
+      echo "sakamoto-vpp-stop: generation mismatch (requested=${SAKAMOTO_GENERATION}, recorded=${recorded_gen:-<empty>})" >&2
+      exit 1
+    fi
+  elif [[ -f "$PID_FILE" ]]; then
+    recorded_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+    if [[ "$recorded_pid" =~ ^[1-9][0-9]*$ ]] && pid_is_alive "$recorded_pid"; then
+      echo "sakamoto-vpp-stop: refusing to stop pid ${recorded_pid} without generation receipt ${GEN_FILE}" >&2
+      exit 1
+    fi
+  fi
+fi
 
 # Step 1: Always remove NFQUEUE hooks first (idempotent across nft & iptables).
 if [[ -x "$HOOKS_HELPER" ]]; then
@@ -28,18 +56,7 @@ if [[ -x "$HOOKS_HELPER" ]]; then
   }
 fi
 
-# Step 2: Stop the recorded VPP process after verifying its executable path.
-PID_FILE="${RUNTIME_DIR}/owner.pid"
-VPP_BIN="${ARTIFACT_DIR}/bin/vpp"
-
-pid_is_alive() {
-  local pid="$1"
-  kill -0 "$pid" 2>/dev/null || return 1
-  local state
-  state="$(awk '/^State:/ {print $2; exit}' "/proc/${pid}/status" 2>/dev/null || true)"
-  [[ "$state" != "Z" && "$state" != "X" ]]
-}
-
+# Step 2: Stop the recorded VPP process after fail-closed executable verification.
 stop_verified_vpp() {
   [[ -f "$PID_FILE" ]] || return 0
   local pid
@@ -55,13 +72,17 @@ stop_verified_vpp() {
   actual_exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
   actual_exe="${actual_exe% (deleted)}"
 
-  if [[ -n "$actual_exe" && "$actual_exe" != "$expected_exe" ]]; then
-    echo "sakamoto-vpp-stop: refusing to kill pid $pid (exe=$actual_exe != $expected_exe)" >&2
-    return 0
+  # Fail closed: if /proc/<pid>/exe cannot be read or does not match VPP, never signal.
+  if [[ -z "$actual_exe" || "$actual_exe" != "$expected_exe" ]]; then
+    echo "sakamoto-vpp-stop: refusing to kill pid $pid (exe=${actual_exe:-<unreadable>} != $expected_exe)" >&2
+    if [[ "$CLEANUP_ONLY" == "1" ]]; then
+      return 0
+    fi
+    return 1
   fi
 
   kill -TERM "$pid" 2>/dev/null || true
-  for _ in $(seq 1 50); do
+  for _ in $(seq 1 40); do
     if ! pid_is_alive "$pid"; then
       return 0
     fi
@@ -75,6 +96,12 @@ stop_verified_vpp() {
     fi
     sleep 0.1
   done
+
+  if pid_is_alive "$pid"; then
+    echo "sakamoto-vpp-stop: pid $pid remained alive after SIGKILL" >&2
+    [[ "$CLEANUP_ONLY" == "1" ]] && return 0
+    return 1
+  fi
 }
 
 stop_verified_vpp

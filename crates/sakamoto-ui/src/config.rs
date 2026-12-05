@@ -112,8 +112,13 @@ fn resolve_linux_socket_path_with(
     }
     if euid != 0 {
         let per_uid = linux_uid_socket_path(default_path, euid);
-        if std::fs::symlink_metadata(&per_uid).is_ok() {
-            return per_uid;
+        // Never follow a planted symlink at the per-UID socket path.
+        // If the endpoint does not exist yet (UI started before the systemd
+        // daemon), still target the per-UID endpoint so subsequent reconnect
+        // attempts succeed automatically once the root daemon publishes it.
+        match std::fs::symlink_metadata(&per_uid) {
+            Ok(meta) if meta.file_type().is_symlink() => return default_path.to_path_buf(),
+            Ok(_) | Err(_) => return per_uid,
         }
     }
     default_path.to_path_buf()
@@ -124,7 +129,9 @@ fn resolve_linux_socket_path_with(
 ///
 /// When running as a non-root Linux desktop user (`geteuid() != 0`) without a
 /// custom `SAKAMOTO_CONTROL_SOCKET` override (or when pointing at the default
-/// `/run/sakamoto/control.sock`), prefer `<default>.uid-<euid>` if it exists.
+/// `/run/sakamoto/control.sock`), target `<default>.uid-<euid>` (rejecting any
+/// symlink at that path) so the UI connects seamlessly whether started before
+/// or after the root `sakamoto-control` daemon.
 pub fn resolve_linux_socket_path() -> PathBuf {
     let env_val = std::env::var(CONTROL_SOCKET_ENV).ok();
     resolve_linux_socket_path_with(
@@ -212,16 +219,35 @@ mod tests {
     }
 
     #[test]
-    fn non_root_falls_back_to_default_when_per_uid_missing() {
+    fn non_root_targets_per_uid_socket_even_before_daemon_starts() {
         let dir = unique_temp_dir("missing-uid");
         let base = dir.join("control.sock");
+        let expected = linux_uid_socket_path(&base, 1000);
 
         let resolved = resolve_linux_socket_path_with(None, &base, 1000);
-        assert_eq!(resolved, base);
+        assert_eq!(resolved, expected);
 
         // Empty / whitespace env override behaves like unset.
         let resolved_blank = resolve_linux_socket_path_with(Some("   "), &base, 1000);
-        assert_eq!(resolved_blank, base);
+        assert_eq!(resolved_blank, expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_root_rejects_symlink_at_per_uid_socket_path() {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_temp_dir("symlink-uid");
+        let base = dir.join("control.sock");
+        let target = dir.join("other.sock");
+        fs::write(&target, b"").expect("create symlink target");
+        let per_uid = linux_uid_socket_path(&base, 1000);
+        symlink(&target, &per_uid).expect("create symlink at per-uid path");
+
+        let resolved = resolve_linux_socket_path_with(None, &base, 1000);
+        assert_eq!(resolved, base);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -9,6 +9,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DISTRO_TARGET="all"
 HOST_ARTIFACT=""
 OUTPUT_DIR=""
+CARGO_CACHE_ROOT="${SAKAMOTO_DEB_CARGO_CACHE_DIR:-${REPO_ROOT}/build-output/product-build-cache/deb-cargo-target}"
 VERSION="0.1.0"
 CARGO_HOME_SRC="${CARGO_HOME:-$HOME/.cargo}"
 RUST_TOOLCHAIN_DIR="${SAKAMOTO_RUST_TOOLCHAIN_DIR:-}"
@@ -83,7 +84,7 @@ build_and_verify_one() {
   local base_image
   base_image="$(base_image_for "$distro")"
   local builder_tag="sakamoto-s334-builder:${distro}"
-  local target_cache="${OUTPUT_DIR}/cargo-target-${distro}"
+  local target_cache="${CARGO_CACHE_ROOT}/${distro}"
   local log_dir="${OUTPUT_DIR}/logs"
   mkdir -p "$target_cache" "$log_dir"
 

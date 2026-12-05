@@ -27,6 +27,11 @@ fail() {
   exit 1
 }
 
+shell_quote() {
+  local value="$1"
+  printf "'%s'" "${value//\'/\'\\\'\'}"
+}
+
 [[ -x "$HOST_BIN" ]] || fail "missing executable host binary: $HOST_BIN"
 
 export SAKAMOTO_VPP_ARTIFACT_DIR="$VPP_ARTIFACT_DIR"
@@ -64,8 +69,15 @@ add_uid() {
   fi
 }
 
-trimmed_spec="$(printf '%s' "$ALLOWED_UIDS_SPEC" | tr ',' ' ' | xargs || true)"
-if [[ "$trimmed_spec" == "auto" ]]; then
+# Parse SAKAMOTO_ALLOWED_UIDS safely without xargs or pathname expansion.
+normalized_spec="${ALLOWED_UIDS_SPEC//,/ }"
+normalized_spec="${normalized_spec//$'\t'/ }"
+normalized_spec="${normalized_spec//$'\r'/ }"
+normalized_spec="${normalized_spec//$'\n'/ }"
+declare -a uid_tokens=()
+read -r -a uid_tokens <<< "$normalized_spec"
+
+if (( ${#uid_tokens[@]} == 1 )) && [[ "${uid_tokens[0]}" == "auto" ]]; then
   if [[ "$INCLUDE_OWNER_UID" != "0" ]]; then
     add_uid "$OWNER_UID"
   fi
@@ -80,11 +92,11 @@ if [[ "$trimmed_spec" == "auto" ]]; then
       fi
     done < /etc/passwd
   fi
-elif [[ -n "$trimmed_spec" ]]; then
+elif (( ${#uid_tokens[@]} > 0 )); then
   if [[ "$INCLUDE_OWNER_UID" != "0" ]]; then
     add_uid "$OWNER_UID"
   fi
-  for token in $trimmed_spec; do
+  for token in "${uid_tokens[@]}"; do
     add_uid "$token"
   done
 fi
@@ -147,8 +159,8 @@ case "$resolved_mode" in
     [[ -x "$STOP_HELPER" ]] || fail "missing executable stop helper: $STOP_HELPER"
     CMD+=(
       --vpp-socket "$VPP_SOCKET"
-      --start-command "$START_HELPER"
-      --stop-command "$STOP_HELPER"
+      --start-command "$(shell_quote "$START_HELPER")"
+      --stop-command "$(shell_quote "$STOP_HELPER")"
     )
     ;;
   external)
@@ -158,7 +170,8 @@ case "$resolved_mode" in
       --generation "${SAKAMOTO_VPP_GENERATION:-1}"
     )
     if [[ -n "${SAKAMOTO_VPP_STOP_HELPER:-}" ]]; then
-      CMD+=(--stop-command "$SAKAMOTO_VPP_STOP_HELPER")
+      [[ -x "$SAKAMOTO_VPP_STOP_HELPER" ]] || fail "missing executable stop helper: $SAKAMOTO_VPP_STOP_HELPER"
+      CMD+=(--stop-command "$(shell_quote "$SAKAMOTO_VPP_STOP_HELPER")")
     fi
     ;;
   *)

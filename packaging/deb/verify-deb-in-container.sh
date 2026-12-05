@@ -50,8 +50,25 @@ for f in \
   /usr/lib/systemd/system/sakamoto-control.service \
   /etc/default/sakamoto \
   /etc/ld.so.conf.d/sakamoto.conf \
-  /usr/share/applications/io.sakamoto.firewall.desktop; do
+  /usr/share/applications/io.sakamoto.firewall.desktop \
+  /usr/share/doc/sakamoto-firewall/copyright; do
   [[ -e "$f" ]] || { echo "FAIL: missing installed file $f" >&2; exit 1; }
+done
+
+# Always verify LICENSE & CONTROL_IPC_CONTRACT.md are shipped in the .deb archive;
+# Ubuntu official minimal container images configure /etc/dpkg/dpkg.cfg.d/excludes
+# to strip /usr/share/doc/* except copyright on unpack.
+deb_listing="$(dpkg-deb -c "$DEB_PATH")"
+for doc_rel in \
+  "./usr/share/doc/sakamoto-firewall/CONTROL_IPC_CONTRACT.md" \
+  "./usr/share/doc/sakamoto-firewall/LICENSE"; do
+  if ! grep -Fq " ${doc_rel}" <<<"$deb_listing"; then
+    echo "FAIL: ${doc_rel} missing from .deb archive" >&2
+    exit 1
+  fi
+  if ! grep -qs 'path-exclude=/usr/share/doc/\*' /etc/dpkg/dpkg.cfg.d/* 2>/dev/null; then
+    [[ -e "${doc_rel#.}" ]] || { echo "FAIL: missing installed file ${doc_rel#.}" >&2; exit 1; }
+  fi
 done
 
 desktop-file-validate /usr/share/applications/io.sakamoto.firewall.desktop
@@ -218,22 +235,39 @@ su -s /bin/bash sakamoto-user -c '
 '
 echo "[PASS] non-root /usr/bin/sakamoto-ui-linux ran cleanly under xvfb-run (auto-discovered per-UID socket)"
 
-# Stop VPP via non-root UDS and verify zero NFQUEUE residue.
-su -s /bin/bash sakamoto-user -c "python3 - '${UID_SOCK}'" <<'PYEOF'
+# Verify closing UI did NOT stop or disrupt background firewall protection (ADR-0002),
+# then stop VPP via non-root UDS and verify zero NFQUEUE residue.
+su -s /bin/bash sakamoto-user -c "python3 - '${UID_SOCK}' '${NFQUEUE_USABLE}'" <<'PYEOF'
 import json, socket, sys
 sock_path = sys.argv[1]
-line = (json.dumps({"protocol_version": 1, "method": "runtime.stop"}, separators=(",", ":")) + "\n").encode("utf-8")
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-    s.settimeout(15.0)
-    s.connect(sock_path)
-    s.sendall(line)
-    buf = b""
-    while b"\n" not in buf:
-        chunk = s.recv(65536)
-        assert chunk, "EOF"
-        buf += chunk
-    resp = json.loads(buf.partition(b"\n")[0].decode("utf-8"))
-    assert resp["outcome"] == "ok" and resp["result"]["state"] == "stopped", resp
+nfqueue_usable = sys.argv[2] == "1"
+
+def rpc(method, params=None):
+    req = {"protocol_version": 1, "method": method}
+    if params is not None:
+        req["params"] = params
+    line = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(15.0)
+        s.connect(sock_path)
+        s.sendall(line)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            assert chunk, "EOF"
+            buf += chunk
+        return json.loads(buf.partition(b"\n")[0].decode("utf-8"))
+
+st = rpc("status")
+assert st["outcome"] == "ok", st
+assert st["result"]["state"] == "running", f"expected daemon still running after UI exit: {st}"
+assert st["result"]["core_ready"] is True, st
+if nfqueue_usable:
+    assert st["result"]["protection_running"] is True, f"expected protection_running after UI exit: {st}"
+print("[PASS] background firewall remained running after UI exit (ADR-0002)")
+
+resp = rpc("runtime.stop")
+assert resp["outcome"] == "ok" and resp["result"]["state"] == "stopped", resp
 PYEOF
 
 if [[ "$NFQUEUE_USABLE" == "1" ]]; then
