@@ -28,10 +28,15 @@ This guide applies to `v0.1.0-preview` usage and small-group trials (`SAKAMOTO-3
 - 设备型号、Android 系统版本（如 `Pixel 6a / Android 16`）、APK 文件名与版本号。
 - 当前使用的 `Runtime Profile`：`root`（NFQUEUE + KernelSU）或 `vpn`（免 Root `VpnService`）。
 - 权限状态：通知权限是否已授予；`vpn` 模式下系统 VPN 图标是否正常显示；`root` 模式下 KernelSU 超级用户开关是否保持开启。
-- 如问题无法复现且维护者明确请求日志，可在电脑端提取最近片段（分享前务必脱敏）：
+- 如问题无法复现且维护者明确请求服务状态或日志，可在电脑端提取服务快照与最近日志片段（分享前务必按第 2 节脱敏）：
   ```bash
+  # 前台服务状态快照 / Foreground service snapshot
+  adb shell dumpsys activity services com.sakamoto.snort.androidruntime
+
+  # 最近日志片段 / Recent logcat excerpt
   adb logcat -d -t 200 | grep -iE 'sakamoto|RuntimeService|VpnService'
   ```
+- 如遇到原生崩溃，请附带 APK 版本、设备 ABI 与脱敏崩溃堆栈；维护者将对照离线留存的未剥离原生符号（`release-symbols/libproduct_core_plugin.so`）进行符号化定位。
 
 ### 1.3 Linux 端补充信息
 

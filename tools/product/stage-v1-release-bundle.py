@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -29,6 +30,8 @@ REQUIRED_INSTALLER_IDS = frozenset(
     }
 )
 ALLOWED_INSTALLER_IDS = REQUIRED_INSTALLER_IDS | frozenset({"android_final_apk"})
+CONTROL_METADATA_FILES = frozenset({"SHA256SUMS", "release-manifest.json"})
+ALLOWED_SUBDIRS = frozenset({"docs"})
 
 
 class BundleError(RuntimeError):
@@ -72,8 +75,12 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def validate_nonempty_regular_file(path: Path, label: str) -> int:
-    if not path.exists():
+def validate_nonempty_regular_file(
+    path: Path, label: str, *, reject_symlink: bool = False
+) -> int:
+    if reject_symlink and path.is_symlink():
+        raise BundleError(f"symlink not allowed for {label}: {path}")
+    if not os.path.lexists(path):
         raise BundleError(f"missing {label}: {path}")
     if not path.is_file():
         raise BundleError(f"{label} is not a regular file: {path}")
@@ -89,14 +96,97 @@ def ensure_safe_relative_posix(rel: str, root: Path, label: str) -> Path:
     pure = PurePosixPath(rel)
     if any(part in ("", ".", "..") for part in pure.parts):
         raise BundleError(f"path traversal detected for {label}: {rel!r}")
-    candidate = root.joinpath(*pure.parts)
-    if candidate.is_symlink():
-        raise BundleError(f"symlink not allowed for {label}: {candidate}")
-    resolved = candidate.resolve()
+
     root_resolved = root.resolve()
+    cursor = root_resolved
+    for part in pure.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise BundleError(f"symlink not allowed for {label}: {cursor}")
+
+    resolved = cursor.resolve()
     if not resolved.is_relative_to(root_resolved):
         raise BundleError(f"path escapes bundle root for {label}: {rel!r}")
-    return candidate
+    return cursor
+
+
+def _verify_manifest_file_entry(
+    entry: object,
+    root: Path,
+    *,
+    label: str,
+    expected_rel_prefix: str,
+    manifest_files: dict[str, tuple[int, str]],
+) -> tuple[str, str]:
+    if not isinstance(entry, dict):
+        raise BundleError(f"{label} entry must be a JSON object")
+
+    filename = entry.get("filename")
+    rel = entry.get("path")
+    expected_size = entry.get("size_bytes")
+    expected_sha = entry.get("sha256")
+    if (
+        not isinstance(filename, str)
+        or not isinstance(rel, str)
+        or not isinstance(expected_size, int)
+        or isinstance(expected_size, bool)
+        or not isinstance(expected_sha, str)
+    ):
+        raise BundleError(f"malformed {label} entry in manifest")
+
+    expected_rel = f"{expected_rel_prefix}{filename}"
+    if rel != expected_rel:
+        raise BundleError(
+            f"{label} path mismatch: filename={filename!r}, path={rel!r}, expected={expected_rel!r}"
+        )
+    if rel in manifest_files:
+        raise BundleError(f"duplicate manifest path: {rel}")
+
+    target = ensure_safe_relative_posix(rel, root, f"{label} {filename}")
+    actual_size = validate_nonempty_regular_file(
+        target, f"staged {label} {rel}", reject_symlink=True
+    )
+    if actual_size != expected_size:
+        raise BundleError(
+            f"size mismatch for {rel}: manifest={expected_size}, actual={actual_size}"
+        )
+    actual_sha = sha256_file(target)
+    if actual_sha != expected_sha:
+        raise BundleError(
+            f"SHA-256 mismatch for {rel}: manifest={expected_sha}, actual={actual_sha}"
+        )
+    manifest_files[rel] = (actual_size, actual_sha)
+    return filename, rel
+
+
+def _verify_bundle_tree_exact(root: Path, expected_rel_paths: set[str]) -> None:
+    root_resolved = root.resolve()
+    actual_files: set[str] = set()
+
+    def walk_dir(current: Path, rel_prefix: str) -> None:
+        with os.scandir(current) as it:
+            for entry in it:
+                rel = f"{rel_prefix}{entry.name}"
+                if entry.is_symlink():
+                    raise BundleError(f"symlink not allowed in bundle: {rel}")
+                if entry.is_dir(follow_symlinks=False):
+                    if rel not in ALLOWED_SUBDIRS:
+                        raise BundleError(f"unexpected subdirectory in bundle: {rel}")
+                    walk_dir(Path(entry.path), f"{rel}/")
+                elif entry.is_file(follow_symlinks=False):
+                    actual_files.add(rel)
+                else:
+                    raise BundleError(f"unsupported non-regular entry in bundle: {rel}")
+
+    walk_dir(root_resolved, "")
+
+    allowed_files = expected_rel_paths | set(CONTROL_METADATA_FILES)
+    extra = sorted(actual_files - allowed_files)
+    missing = sorted(allowed_files - actual_files)
+    if extra:
+        raise BundleError(f"untracked files in bundle: {extra}")
+    if missing:
+        raise BundleError(f"missing expected files in bundle: {missing}")
 
 
 def atomic_copy_file(src: Path, dst: Path) -> tuple[int, str]:
@@ -214,14 +304,28 @@ def stage_bundle(args: argparse.Namespace) -> dict:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     staged_docs_dir = output_dir / "docs"
+    if staged_docs_dir.is_symlink():
+        raise BundleError(f"symlink not allowed for docs directory: {staged_docs_dir}")
     staged_docs_dir.mkdir(parents=True, exist_ok=True)
 
-    # Remove stale optional final APK or mismatched installers from prior staging runs.
-    expected_root_installers = {spec.target_filename for spec in installer_specs}
+    # Remove stale files/symlinks from prior staging runs in output_dir and docs/.
+    expected_root_names = (
+        {spec.target_filename for spec in installer_specs}
+        | set(CONTROL_METADATA_FILES)
+        | set(ALLOWED_SUBDIRS)
+    )
     for existing in output_dir.iterdir():
-        if existing.is_file() and existing.suffix in (".apk", ".deb"):
-            if existing.name not in expected_root_installers:
-                existing.unlink()
+        if existing.name in expected_root_names:
+            continue
+        if existing.is_symlink() or existing.is_file():
+            existing.unlink()
+
+    expected_doc_names = set(doc_names)
+    for existing_doc in staged_docs_dir.iterdir():
+        if existing_doc.name in expected_doc_names:
+            continue
+        if existing_doc.is_symlink() or existing_doc.is_file():
+            existing_doc.unlink()
 
     manifest_installers: list[dict] = []
     checksum_entries: dict[str, str] = {}
@@ -284,14 +388,18 @@ def stage_bundle(args: argparse.Namespace) -> dict:
 
 
 def verify_bundle(output_dir: Path) -> dict:
+    if not output_dir.exists() or not output_dir.is_dir():
+        raise BundleError(f"bundle output directory does not exist: {output_dir}")
     root = output_dir.resolve()
-    if not root.is_dir():
-        raise BundleError(f"bundle output directory does not exist: {root}")
 
-    manifest_path = root / "release-manifest.json"
-    checksums_path = root / "SHA256SUMS"
-    validate_nonempty_regular_file(manifest_path, "release-manifest.json")
-    validate_nonempty_regular_file(checksums_path, "SHA256SUMS")
+    manifest_path = ensure_safe_relative_posix(
+        "release-manifest.json", root, "release-manifest.json"
+    )
+    checksums_path = ensure_safe_relative_posix("SHA256SUMS", root, "SHA256SUMS")
+    validate_nonempty_regular_file(
+        manifest_path, "release-manifest.json", reject_symlink=True
+    )
+    validate_nonempty_regular_file(checksums_path, "SHA256SUMS", reject_symlink=True)
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -337,26 +445,13 @@ def verify_bundle(output_dir: Path) -> dict:
             raise BundleError(f"duplicate installer id: {installer_id!r}")
         seen_installer_ids.add(installer_id)
 
-        rel = entry.get("path")
-        expected_size = entry.get("size_bytes")
-        expected_sha = entry.get("sha256")
-        if not isinstance(rel, str) or not isinstance(expected_size, int) or not isinstance(expected_sha, str):
-            raise BundleError(f"malformed installer entry for {installer_id}")
-        if rel in manifest_files:
-            raise BundleError(f"duplicate manifest path: {rel}")
-
-        target = ensure_safe_relative_posix(rel, root, f"installer {installer_id}")
-        actual_size = validate_nonempty_regular_file(target, f"staged installer {rel}")
-        if actual_size != expected_size:
-            raise BundleError(
-                f"size mismatch for {rel}: manifest={expected_size}, actual={actual_size}"
-            )
-        actual_sha = sha256_file(target)
-        if actual_sha != expected_sha:
-            raise BundleError(
-                f"SHA-256 mismatch for {rel}: manifest={expected_sha}, actual={actual_sha}"
-            )
-        manifest_files[rel] = (actual_size, actual_sha)
+        _verify_manifest_file_entry(
+            entry,
+            root,
+            label="installer",
+            expected_rel_prefix="",
+            manifest_files=manifest_files,
+        )
 
     missing_ids = REQUIRED_INSTALLER_IDS - seen_installer_ids
     if missing_ids:
@@ -364,37 +459,14 @@ def verify_bundle(output_dir: Path) -> dict:
 
     seen_docs: set[str] = set()
     for entry in docs:
-        if not isinstance(entry, dict):
-            raise BundleError("doc entry must be a JSON object")
-        filename = entry.get("filename")
-        rel = entry.get("path")
-        expected_size = entry.get("size_bytes")
-        expected_sha = entry.get("sha256")
-        if (
-            not isinstance(filename, str)
-            or not isinstance(rel, str)
-            or not isinstance(expected_size, int)
-            or not isinstance(expected_sha, str)
-        ):
-            raise BundleError("malformed doc entry in manifest")
-        if rel != f"docs/{filename}":
-            raise BundleError(f"doc path mismatch: filename={filename!r}, path={rel!r}")
-        if rel in manifest_files:
-            raise BundleError(f"duplicate manifest path: {rel}")
+        filename, _ = _verify_manifest_file_entry(
+            entry,
+            root,
+            label="doc",
+            expected_rel_prefix="docs/",
+            manifest_files=manifest_files,
+        )
         seen_docs.add(filename)
-
-        target = ensure_safe_relative_posix(rel, root, f"doc {filename}")
-        actual_size = validate_nonempty_regular_file(target, f"staged doc {rel}")
-        if actual_size != expected_size:
-            raise BundleError(
-                f"size mismatch for {rel}: manifest={expected_size}, actual={actual_size}"
-            )
-        actual_sha = sha256_file(target)
-        if actual_sha != expected_sha:
-            raise BundleError(
-                f"SHA-256 mismatch for {rel}: manifest={expected_sha}, actual={actual_sha}"
-            )
-        manifest_files[rel] = (actual_size, actual_sha)
 
     required_docs = set(required_doc_filenames(version))
     missing_docs = required_docs - seen_docs
@@ -432,11 +504,8 @@ def verify_bundle(output_dir: Path) -> dict:
                 f"SHA256SUMS mismatch for {rel}: checksums={expected_sha}, actual={actual_sha}"
             )
 
-    # Reject untracked installer artifacts in output_dir root.
-    for item in root.iterdir():
-        if item.is_file() and item.suffix in (".apk", ".deb"):
-            if item.name not in manifest_paths:
-                raise BundleError(f"untracked installer in bundle root: {item.name}")
+    # Walk the entire bundle tree recursively: reject symlinks, extra subdirs, or untracked files.
+    _verify_bundle_tree_exact(root, manifest_paths)
 
     return manifest
 

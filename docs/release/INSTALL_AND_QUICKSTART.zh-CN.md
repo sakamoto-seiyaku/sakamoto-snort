@@ -62,11 +62,12 @@ sha256sum -c SHA256SUMS
      SAKAMOTO_ALLOWED_UIDS="1000"
      ```
    - 控制面会为每个授权 UID 在 `/run/sakamoto/` 下发布独立 `0600` 权限的 Unix 域套接字（并通过内核 `SO_PEERCRED` 校验对端 UID）。
-3. **显式启用并启动后台服务**：
-   - 出于主机安全策略，DEB 安装后默认处于未启动/离线状态，**不会**在安装瞬间接管主机网络流量。确认配置后执行：
+3. **显式启动后台服务**：
+   - 首次安装时，DEB `postinst` 会执行 `systemctl enable sakamoto-control.service`（设为开机自启）与 `systemctl try-restart`，因此**不会在首次安装时立即启动服务**；即便控制服务已启动，VPP/NFQUEUE 流量拦截也保持未激活状态，直到用户在 UI 中显式点击 **`启动防护`**。核对 `/etc/default/sakamoto` 后，立即启动服务：
      ```bash
-     sudo systemctl enable --now sakamoto-control.service
+     sudo systemctl start sakamoto-control.service
      ```
+     （如需同时确保开机自启并立即拉起，可执行 `sudo systemctl enable --now sakamoto-control.service`。）
    - 如修改了 `/etc/default/sakamoto`，执行 `sudo systemctl restart sakamoto-control.service` 使配置生效。
 4. **启动原生桌面 `Product UI`**：
    - 在系统应用菜单中打开 **Sakamoto 防火墙**（英文菜单名 **Sakamoto Firewall**），或在终端运行：
@@ -97,7 +98,7 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
 1. **一键启用标准规则包**：
    - 点击 **`应用标准规则包`**，以安全合入方式加载内置 `sakamoto-standard-v1` 标准规则包（不会覆盖已有自定义规则；VPP 权威 `RuleConfiguration` 总容量上限为 `<= 256` 条 `Policy Rule` 与 `256` 条域名条目）。
 2. **自定义规则与 `Network Gate`**：
-   - 点击 **`新增规则`** 创建按应用 UID、方向、协议、端口或域名匹配的 `ALLOW` / `DROP` 规则，并可随时在列表中启用/停用或删除。
+   - 点击 **`新增规则`** 创建按应用 UID、方向、协议、网络上下文、CIDR、端口与优先级匹配的自定义 `ALLOW` / `DROP` 规则；规则列表提供 **`编辑 #N`** 与 **`删除 #N`** 操作（列表不提供单条开关切换）。基于域名的规则可通过 **`应用标准规则包`**（`sakamoto-standard-v1`）、**Tab 3（活动记录）** DNS 条目一键快捷规则，或 **Tab 4（设置）** `sakamoto-config-v1` JSON 导入管理。
    - 在 **`Network Gate`** 卡片中，可按网络上下文（`Wi-Fi`、`Mobile`、`VPN`）一键开关单个应用的最高优先级阻断规则。
    - 需要重置时可点击 **`清空全部规则`**（需二次弹窗确认，仅清空规则与域名列表，保留 DNS 配置）。
 
@@ -129,7 +130,7 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
 - **精确放行单个目标**：
   1. 进入 **Tab 3（活动记录）**，搜索被拦截的域名、IP 或应用 UID；
   2. 对误拦截条目点击 **`快捷允许 (ALLOW)`**；
-  3. 或在 **Tab 2（规则管理）** 中关闭/删除对应自定义规则或 `Network Gate` 开关。
+  3. 或在 **Tab 2（规则管理）** 中编辑/删除对应自定义规则，或关闭对应的 `Network Gate` 开关。
 
 ### 4.2 紧急停机与零残留清理
 
@@ -137,13 +138,13 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
 
 #### Android
 
-1. **通知栏或 UI 停止**：下拉系统通知栏点击停止动作，或在 UI Tab 1 点击 **`停止防护`**。
+1. **UI 停止或系统强行停止**：优先在 UI Tab 1 点击 **`停止防护`**（注：`:runtime` 前台常驻通知仅用于展示运行状态，不提供通知栏内联停止按钮）；若界面无响应，可在系统 **应用信息 → 强行停止** 中停止应用。
 2. **系统 VPN 强制断开（`vpn` 模式）**：前往系统 **设置 → 网络和互联网 → VPN**，断开 Sakamoto VPN 连接。
 3. **ADB 命令行强制停机**：
    ```bash
    adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService
    ```
-   （仓库开发机使用 `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`。）停机后 `root` 模式会清除 `sakamoto_product` `iptables` 链，`vpn` 模式会释放本地 `tun` 接口。
+   （仓库开发机使用 `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`。）停机后 `root` 模式会清除 `SAKAMOTO_PRODUCT_OUTPUT` / `SAKAMOTO_PRODUCT_INPUT` `iptables` 链，`vpn` 模式会释放本地 `tun` 接口。
 
 #### Linux
 
@@ -183,5 +184,5 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
 1. **Tab 4 暂未暴露高级 DNS 编排界面**：Tab 4 当前仅提供“系统默认解析器”与“可选自定义上游 IPv4/IPv6 解析器（IP:端口）”配置；DoT / DoH 与多上游主备有序路由的高级 UI 编辑尚未在 Tab 4 开放（仅支持 HTTP/2 或 HTTP/3 的 DoH 端点亦不在 v1 支持范围内）。
 2. **`Domain-IP Association` 尚未启用自动执法**：`SAKAMOTO-333` 对应的域名-IP 关联数据在 v1 中仅作为有界观测事实采集，不会触发自动阻断执法。
 3. **Android 预览签名密钥**：`sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk` 使用预览/RC 签名密钥签发，待正式对外发布时切换为离线生产 keystore（见 [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)）。
-4. **Linux DEB 默认不自动启动防护**：为确保主机网络变更可控，DEB 安装后需核对 `/etc/default/sakamoto` 并显式启用/启动 `sakamoto-control.service`，再由用户在 UI 中开启防护。
+4. **Linux DEB 首次安装不会立即启动服务与拦截**：DEB `postinst` 仅执行 `systemctl enable` 与 `try-restart`（设为下次开机自启，但不立即启动服务），且 VPP/NFQUEUE 拦截需核对 `/etc/default/sakamoto`、执行 `sudo systemctl start sakamoto-control.service` 后再由用户在 UI 中点击 `启动防护` 才会激活。
 5. **Android `vpn` 模式异步归因窗口**：遵循 [`ADR-0008`](../adr/0008-platform-android-vpn-async-uid.md)，`vpn` 模式下系统服务异步解析连接 UID 存在极短首包窗口。

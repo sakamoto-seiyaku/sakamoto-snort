@@ -62,11 +62,12 @@ sha256sum -c SHA256SUMS
      SAKAMOTO_ALLOWED_UIDS="1000"
      ```
    - The control service publishes a dedicated mode-`0600` Unix domain socket under `/run/sakamoto/` for each authorized UID and verifies peer identity with `SO_PEERCRED`.
-3. **Explicitly Enable & Start the Background Service**:
-   - By safety policy, installing the DEB ships the service stopped/offline and **does not** automatically intercept host traffic. Once `/etc/default/sakamoto` is reviewed, run:
+3. **Start the Background Service Explicitly**:
+   - On a fresh install, DEB `postinst` runs `systemctl enable sakamoto-control.service` (enabling it for future boots) and `systemctl try-restart`, so the service is **not started immediately** during installation; even after the service starts, VPP/NFQUEUE packet interception remains inactive until you click **Start** (`启动防护`) in the UI. Once `/etc/default/sakamoto` is reviewed, start the service immediately with:
      ```bash
-     sudo systemctl enable --now sakamoto-control.service
+     sudo systemctl start sakamoto-control.service
      ```
+     (Or run `sudo systemctl enable --now sakamoto-control.service` to ensure both boot enablement and immediate start.)
    - After editing `/etc/default/sakamoto`, apply changes with `sudo systemctl restart sakamoto-control.service`.
 4. **Launch the Native Desktop `Product UI`**:
    - Open **Sakamoto Firewall** from your desktop application launcher, or run:
@@ -97,7 +98,7 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
 1. **One-Tap Standard Preset Pack**:
    - Click **Apply Standard Rule Pack** (`应用标准规则包`) to safely merge the built-in `sakamoto-standard-v1` preset without overwriting existing custom rules (VPP authoritative `RuleConfiguration` enforces a cap of `<= 256` `Policy Rule` entries and `256` domain entries).
 2. **Custom Rules & `Network Gate`**:
-   - Add, toggle, edit, or delete custom `ALLOW` / `DROP` rules matched by application UID, direction, protocol, port, or domain.
+   - Click **Add Rule** (`新增规则`) to create custom `ALLOW` / `DROP` rules matched by application UID, direction, protocol, network context, CIDR, port, and priority; the rule list provides **Edit `#N`** (`编辑 #N`) and **Delete `#N`** (`删除 #N`) actions (there is no per-rule toggle switch in the list). Domain-based rules are managed via **Apply Standard Rule Pack** (`sakamoto-standard-v1`), **Tab 3 (Activity)** Quick Allow/Block actions on DNS items, or **Tab 4 (Settings)** `sakamoto-config-v1` JSON import.
    - Use the **`Network Gate`** card to block an application per `Network Context` (`Wi-Fi`, `Mobile`, `VPN`) via highest-priority DROP rules.
    - Use **Clear All Rules** (`清空全部规则`, protected by a confirmation dialog) to wipe rules and domain lists while keeping DNS settings intact.
 
@@ -129,7 +130,7 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
 - **Targeted Unblock**:
   1. Open **Tab 3 (Activity)** and filter for the blocked domain, IP, or application UID;
   2. Click **Quick Allow** (`快捷允许 (ALLOW)`) on the blocked entry; or
-  3. Open **Tab 2 (Rules)** and toggle off or delete the offending custom rule or `Network Gate` switch.
+  3. Open **Tab 2 (Rules)** to edit or delete the offending custom rule, or turn off the matching `Network Gate` switch.
 
 ### 4.2 Emergency Teardown & Clean Removal
 
@@ -137,13 +138,13 @@ If the UI is unresponsive or you need guaranteed zero-residue cleanup:
 
 #### Android
 
-1. **Notification / UI Stop**: Tap the stop action in the persistent foreground notification, or tap **Stop** in Tab 1.
+1. **UI Stop or System Force Stop**: Prefer tapping **Stop** (`停止防护`) in Tab 1 (note: the `:runtime` persistent foreground notification displays status only and has no inline stop button). If the UI is unresponsive, open Android **App info → Force stop**.
 2. **System VPN Disconnect (`vpn` profile)**: Open Android **Settings → Network & internet → VPN** and disconnect Sakamoto VPN.
 3. **ADB Emergency Service Stop**:
    ```bash
    adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService
    ```
-   (Inside the repository workspace, use `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`.) Stopping removes `sakamoto_product` `iptables` chains in `root` profile and tears down the local `tun` interface in `vpn` profile.
+   (Inside the repository workspace, use `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`.) Stopping removes `SAKAMOTO_PRODUCT_OUTPUT` / `SAKAMOTO_PRODUCT_INPUT` `iptables` chains in `root` profile and tears down the local `tun` interface in `vpn` profile.
 
 #### Linux
 
@@ -183,5 +184,5 @@ If the UI is unresponsive or you need guaranteed zero-residue cleanup:
 1. **Advanced DNS UI Not Yet Exposed in Tab 4**: Tab 4 currently exposes switching between the system default resolver and an optional custom IPv4/IPv6 upstream resolver (`IP:port`). Advanced DoT, DoH, and multi-upstream ordered-routing UI editing are not yet exposed in Tab 4, and HTTP/2- or HTTP/3-only DoH endpoints are out of scope for v1.
 2. **`Domain-IP Association` Enforcement Deferred**: `Domain-IP Association` (`SAKAMOTO-333`) records are collected as bounded observation facts only and are not yet enforced for automatic blocking.
 3. **Android Preview/RC Signing Key**: `sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk` is signed with the preview/RC key until offline production keystore cutover (see [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)).
-4. **Linux Service Ships Offline by Default**: Installing the `.deb` does not automatically start packet interception; review `/etc/default/sakamoto` (`SAKAMOTO_ALLOWED_UIDS`) and explicitly run `sudo systemctl enable --now sakamoto-control.service` before starting protection in the UI.
+4. **Linux Service Is Not Started Immediately on Fresh Install**: DEB `postinst` runs `systemctl enable` and `try-restart` (enabled for next boot, but not started immediately during installation), and VPP/NFQUEUE capture stays inactive until you review `/etc/default/sakamoto` (`SAKAMOTO_ALLOWED_UIDS`), start `sakamoto-control.service` (`sudo systemctl start sakamoto-control.service`), and trigger protection in the UI.
 5. **Android `vpn` Async UID Attribution Window**: Per [`ADR-0008`](../adr/0008-platform-android-vpn-async-uid.md), asynchronous system UID resolution in `vpn` profile has a brief initial-packet window.

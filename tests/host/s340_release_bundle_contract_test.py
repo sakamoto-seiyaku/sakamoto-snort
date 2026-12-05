@@ -116,6 +116,8 @@ class ReleaseDocsContractTest(unittest.TestCase):
             "sakamoto-config-v1",
             "health.ping",
             "am stopservice com.sakamoto.snort.androidruntime/.RuntimeService",
+            "SAKAMOTO_PRODUCT_OUTPUT",
+            "SAKAMOTO_PRODUCT_INPUT",
             "/usr/libexec/sakamoto/sakamoto-vpp-stop --cleanup-only",
             "apt remove",
             "apt purge",
@@ -162,6 +164,8 @@ class ReleaseDocsContractTest(unittest.TestCase):
         for marker in (
             "health.ping",
             "sakamoto-config-v1",
+            "dumpsys activity services com.sakamoto.snort.androidruntime",
+            "release-symbols/libproduct_core_plugin.so",
             "systemctl status sakamoto-control.service",
             "journalctl -u sakamoto-control.service -n 200 --no-pager",
             "[UX / Understanding]",
@@ -314,6 +318,148 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
         v3 = run_stager(["--output-dir", str(missing_doc_dir), "--verify-only"])
         self.assertNotEqual(v3.returncode, 0, "missing staged doc must fail closed")
         self.assertIn("missing staged doc", v3.stderr)
+
+    def test_verify_only_fails_closed_on_extra_files_symlinks_mismatch_and_traversal(self) -> None:
+        base_out = self.tmp / "bundle-strict-base"
+        res = run_stager(
+            [
+                "--android-rc-apk",
+                str(self.rc_apk),
+                "--debian13-deb",
+                str(self.deb13),
+                "--ubuntu2604-deb",
+                str(self.deb2604),
+                "--docs-dir",
+                str(DOCS_RELEASE_DIR),
+                "--output-dir",
+                str(base_out),
+            ]
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Case 1: extra untracked non-installer file in bundle root
+        extra_root = self.tmp / "extra-root-file"
+        shutil.copytree(base_out, extra_root)
+        (extra_root / "extra-untracked.txt").write_text("rogue\n", encoding="utf-8")
+        v1 = run_stager(["--output-dir", str(extra_root), "--verify-only"])
+        self.assertNotEqual(v1.returncode, 0, "extra root file must fail closed")
+        self.assertIn("untracked files", v1.stderr)
+
+        # Case 2: extra untracked file in docs/
+        extra_doc = self.tmp / "extra-docs-file"
+        shutil.copytree(base_out, extra_doc)
+        (extra_doc / "docs" / "EXTRA.md").write_text("# rogue\n", encoding="utf-8")
+        v2 = run_stager(["--output-dir", str(extra_doc), "--verify-only"])
+        self.assertNotEqual(v2.returncode, 0, "extra docs file must fail closed")
+        self.assertIn("untracked files", v2.stderr)
+
+        # Case 3: unexpected subdirectory inside bundle
+        extra_subdir = self.tmp / "extra-subdir"
+        shutil.copytree(base_out, extra_subdir)
+        (extra_subdir / "rogue-dir").mkdir()
+        v3 = run_stager(["--output-dir", str(extra_subdir), "--verify-only"])
+        self.assertNotEqual(v3.returncode, 0, "unexpected subdir must fail closed")
+        self.assertIn("unexpected subdirectory", v3.stderr)
+
+        # Case 4: dangling symlink in bundle root
+        dangling_link = self.tmp / "dangling-symlink"
+        shutil.copytree(base_out, dangling_link)
+        (dangling_link / "rogue.apk").symlink_to("/nonexistent/evil.apk")
+        v4 = run_stager(["--output-dir", str(dangling_link), "--verify-only"])
+        self.assertNotEqual(v4.returncode, 0, "dangling symlink must fail closed")
+        self.assertIn("symlink not allowed", v4.stderr)
+
+        # Case 5: release-manifest.json and SHA256SUMS replaced by external symlinks
+        outside_dir = self.tmp / "outside-meta"
+        outside_dir.mkdir()
+        ext_manifest = outside_dir / "release-manifest.json"
+        ext_sums = outside_dir / "SHA256SUMS"
+        shutil.copy2(base_out / "release-manifest.json", ext_manifest)
+        shutil.copy2(base_out / "SHA256SUMS", ext_sums)
+        sym_meta = self.tmp / "symlink-meta"
+        shutil.copytree(base_out, sym_meta)
+        (sym_meta / "release-manifest.json").unlink()
+        (sym_meta / "release-manifest.json").symlink_to(ext_manifest)
+        v5 = run_stager(["--output-dir", str(sym_meta), "--verify-only"])
+        self.assertNotEqual(v5.returncode, 0, "symlinked manifest must fail closed")
+        self.assertIn("symlink not allowed", v5.stderr)
+
+        sym_sums = self.tmp / "symlink-sums"
+        shutil.copytree(base_out, sym_sums)
+        (sym_sums / "SHA256SUMS").unlink()
+        (sym_sums / "SHA256SUMS").symlink_to(ext_sums)
+        v5b = run_stager(["--output-dir", str(sym_sums), "--verify-only"])
+        self.assertNotEqual(v5b.returncode, 0, "symlinked SHA256SUMS must fail closed")
+        self.assertIn("symlink not allowed", v5b.stderr)
+
+        # Case 6: symlinked docs/ parent directory
+        ext_docs = self.tmp / "outside-docs"
+        shutil.copytree(base_out / "docs", ext_docs)
+        sym_docs = self.tmp / "symlink-docs"
+        shutil.copytree(base_out, sym_docs)
+        shutil.rmtree(sym_docs / "docs")
+        (sym_docs / "docs").symlink_to(ext_docs)
+        v6 = run_stager(["--output-dir", str(sym_docs), "--verify-only"])
+        self.assertNotEqual(v6.returncode, 0, "symlinked docs/ dir must fail closed")
+        self.assertIn("symlink not allowed", v6.stderr)
+
+        # Case 7: SHA256SUMS vs release-manifest.json digest mismatch
+        mismatch_dir = self.tmp / "sums-mismatch"
+        shutil.copytree(base_out, mismatch_dir)
+        sums_path = mismatch_dir / "SHA256SUMS"
+        sums_lines = sums_path.read_text(encoding="utf-8").splitlines()
+        bad_digest = "0" * 64
+        sums_lines[0] = f"{bad_digest}  {sums_lines[0].split('  ', 1)[1]}"
+        sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+        v7 = run_stager(["--output-dir", str(mismatch_dir), "--verify-only"])
+        self.assertNotEqual(v7.returncode, 0, "SHA256SUMS mismatch must fail closed")
+        self.assertIn("SHA256SUMS", v7.stderr)
+
+        # Case 8: ../ path traversal in manifest
+        traversal_dir = self.tmp / "traversal-manifest"
+        shutil.copytree(base_out, traversal_dir)
+        manifest_path = traversal_dir / "release-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["installers"][0]["filename"] = "../escape.apk"
+        manifest["installers"][0]["path"] = "../escape.apk"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        v8 = run_stager(["--output-dir", str(traversal_dir), "--verify-only"])
+        self.assertNotEqual(v8.returncode, 0, "path traversal must fail closed")
+        self.assertIn("path traversal", v8.stderr)
+
+        # Case 9: bool size_bytes rejected & installer filename/path mismatch rejected
+        bool_size_dir = self.tmp / "bool-size"
+        shutil.copytree(base_out, bool_size_dir)
+        m_path = bool_size_dir / "release-manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["installers"][0]["size_bytes"] = True
+        m_path.write_text(json.dumps(m), encoding="utf-8")
+        v9 = run_stager(["--output-dir", str(bool_size_dir), "--verify-only"])
+        self.assertNotEqual(v9.returncode, 0, "bool size_bytes must fail closed")
+        self.assertIn("malformed installer entry", v9.stderr)
+
+        # Case 10: re-staging cleans stale docs/ files and stale root files
+        stale_dir = self.tmp / "stale-restage"
+        shutil.copytree(base_out, stale_dir)
+        (stale_dir / "docs" / "STALE_OLD_RELEASE.md").write_text("old\n", encoding="utf-8")
+        (stale_dir / "stale-note.txt").write_text("old\n", encoding="utf-8")
+        restage = run_stager(
+            [
+                "--android-rc-apk",
+                str(self.rc_apk),
+                "--debian13-deb",
+                str(self.deb13),
+                "--ubuntu2604-deb",
+                str(self.deb2604),
+                "--docs-dir",
+                str(DOCS_RELEASE_DIR),
+                "--output-dir",
+                str(stale_dir),
+            ]
+        )
+        self.assertEqual(restage.returncode, 0, f"re-stage cleanup failed: {restage.stderr}")
+        self.assertFalse((stale_dir / "docs" / "STALE_OLD_RELEASE.md").exists())
+        self.assertFalse((stale_dir / "stale-note.txt").exists())
 
     def test_stage_fails_closed_on_missing_or_empty_inputs(self) -> None:
         # Missing installer file
