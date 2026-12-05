@@ -597,6 +597,21 @@ public final class ProductCoreOwner {
      */
     public static String buildProcessAuditCommand(OwnerRecord record, String executablePath,
                                                    String expectedUid) {
+        return buildProcessAuditCommand(record, executablePath, expectedUid, "exit 0");
+    }
+
+    static String buildSignalCommand(OwnerRecord record, String executablePath,
+                                     String expectedUid, long pid, String signal) {
+        if (pid <= 0L || !("TERM".equals(signal) || "KILL".equals(signal))) {
+            throw new IllegalArgumentException("Product Core signal target is invalid");
+        }
+        return buildProcessAuditCommand(record, executablePath, expectedUid,
+                "if [ \"$count\" -eq 0 ]; then exit 0; fi; "
+                + "[ \"$count\" -eq 1 ] && [ \"$owner_pid\" = " + pid + " ] && kill -" + signal + " " + pid);
+    }
+
+    private static String buildProcessAuditCommand(OwnerRecord record, String executablePath,
+                                                   String expectedUid, String afterAudit) {
         if (record == null) {
             throw new IllegalArgumentException("owner record is missing");
         }
@@ -614,6 +629,7 @@ public final class ProductCoreOwner {
         String profileEnv = "SAKAMOTO_RUNTIME_PROFILE=" + record.profile.wireName;
         String socket = shellQuote(record.apiSocket);
         return "set +e; "
+                + ("*".equals(uid) ? "" : "[ \"$(id -u)\" = " + shellQuote(uid) + " ] || exit 125; ")
                 + "ps_output=$(ps -A -o PID,UID,args 2>/dev/null); ps_status=$?; "
                 + "if [ \"$ps_status\" -ne 0 ]; then "
                 + "echo PRODUCT_OWNER_AUDIT_ERROR=ps; exit 125; fi; "
@@ -661,7 +677,7 @@ public final class ProductCoreOwner {
                 + "else echo PRODUCT_OWNER_SOCKET=absent; fi; "
                 + "echo PRODUCT_OWNER_COUNT=$count; "
                 + "if [ \"$count\" -eq 1 ]; then echo PRODUCT_OWNER_PID=$owner_pid; fi; "
-                + "exit 0";
+                + afterAudit;
     }
 
     private static String absolutePath(String value, String label) {

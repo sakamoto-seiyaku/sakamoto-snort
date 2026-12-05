@@ -23,7 +23,7 @@ def main():
     result = json.loads((run / 'result.json').read_text())
     assert result['status'] == 'RAW_COMPLETE'
     assert result['runner_sha256'] == hashlib.sha256(
-        (ROOT / 'tests/device/s303-pixel-invalid-config.py').read_bytes()).hexdigest()
+        (ROOT / 'tests/archive/device-legacy-202612/s303-pixel-invalid-config.py').read_bytes()).hexdigest()
     assert result['apk_sha256'] == hashlib.sha256(args.apk.read_bytes()).hexdigest()
     assert (run / 'installed-apk.txt').read_text().split()[0] == result['apk_sha256']
     with zipfile.ZipFile(args.apk) as archive:

@@ -11,6 +11,8 @@ import android.os.SystemClock;
 import android.util.Log;
 import java.net.NetworkInterface;
 import java.net.InetAddress;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,7 +22,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /** Generation-owned platform events; no packet-path platform queries. */
-final class PlatformNetworkSnapshots implements AutoCloseable {
+final class UnderlayNetworkTracker implements AutoCloseable {
     private static final String TAG = "SakamotoNetwork";
     private static final int MAX_INTERFACES = 32;
     private final ConnectivityManager manager;
@@ -31,6 +33,9 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
     private long revision;
     private long nextUnderlayEpoch;
     private UnderlayListener underlayListener;
+    private Network vpnDnsEstablishedUnderlay;
+    private InetAddress[] vpnDnsEstablishedServers = new InetAddress[0];
+    private boolean vpnDnsIpv6Enabled;
     boolean active;
     private boolean registered;
     boolean debugMissing;
@@ -60,7 +65,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
     private final ConnectivityManager.NetworkCallback callback =
             new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) {
-            synchronized (PlatformNetworkSnapshots.this) {
+            synchronized (UnderlayNetworkTracker.this) {
                 if (!active) return;
                 networks.computeIfAbsent(network, ignored -> new Facts());
                 notifyUnderlay(0);
@@ -69,7 +74,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
         }
         @Override public void onCapabilitiesChanged(Network network,
                                                      NetworkCapabilities capabilities) {
-            synchronized (PlatformNetworkSnapshots.this) {
+            synchronized (UnderlayNetworkTracker.this) {
                 if (!active) return;
                 Facts facts = networks.computeIfAbsent(network, ignored -> new Facts());
                 long invalidated = updateCapabilities(facts, capabilities);
@@ -79,7 +84,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
         }
         @Override public void onLinkPropertiesChanged(Network network,
                                                        LinkProperties properties) {
-            synchronized (PlatformNetworkSnapshots.this) {
+            synchronized (UnderlayNetworkTracker.this) {
                 if (!active) return;
                 Facts facts = networks.computeIfAbsent(network, ignored -> new Facts());
                 updateLink(facts, properties);
@@ -87,7 +92,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
             }
         }
         @Override public void onLost(Network network) {
-            synchronized (PlatformNetworkSnapshots.this) {
+            synchronized (UnderlayNetworkTracker.this) {
                 if (!active) return;
                 Facts lost = networks.remove(network);
                 notifyUnderlay(lost == null ? 0 : lost.epoch);
@@ -96,7 +101,7 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
         }
     };
 
-    PlatformNetworkSnapshots(ConnectivityManager manager, RuntimeControlNative.Session session,
+    UnderlayNetworkTracker(ConnectivityManager manager, RuntimeControlNative.Session session,
                              java.util.function.IntConsumer publicationFailure) {
         this.manager = manager;
         this.session = session;
@@ -167,6 +172,35 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
             }
         }
         return selected;
+    }
+
+    InetAddress[] dnsServers(Underlay underlay, boolean ipv6) {
+        LinkProperties properties = manager == null ? null : manager.getLinkProperties(underlay.network);
+        List<InetAddress> servers = new ArrayList<>();
+        if (properties != null) for (InetAddress server : properties.getDnsServers()) {
+            if (server instanceof Inet4Address || ipv6 && server instanceof Inet6Address)
+                servers.add(server);
+        }
+        return servers.toArray(new InetAddress[0]);
+    }
+
+    /** Android fixes Builder DNS for this TUN; an underlay/DNS change requires restart. */
+    synchronized void pinVpnDns(Underlay underlay, boolean ipv6, InetAddress[] dnsServers) {
+        vpnDnsEstablishedUnderlay = underlay.network;
+        vpnDnsEstablishedServers = dnsServers.clone();
+        vpnDnsIpv6Enabled = ipv6;
+    }
+
+    synchronized boolean vpnDnsRestartRequired() {
+        if (vpnDnsEstablishedUnderlay == null) return false;
+        Underlay current = currentUnderlay();
+        if (current == null) return false; // The separate underlay status reports offline.
+        if (!vpnDnsEstablishedUnderlay.equals(current.network)) return true;
+        List<InetAddress> currentServers = java.util.Arrays.asList(dnsServers(current, vpnDnsIpv6Enabled));
+        if (currentServers.size() != vpnDnsEstablishedServers.length) return true;
+        for (InetAddress server : vpnDnsEstablishedServers)
+            if (!currentServers.contains(server)) return true;
+        return false;
     }
 
     synchronized void setUnderlayListener(UnderlayListener listener) {
@@ -252,6 +286,8 @@ final class PlatformNetworkSnapshots implements AutoCloseable {
             boolean wasActive = active;
             active = false;
             underlayListener = null;
+            vpnDnsEstablishedUnderlay = null;
+            vpnDnsEstablishedServers = new InetAddress[0];
             if (registered) {
                 try {
                     manager.unregisterNetworkCallback(callback);

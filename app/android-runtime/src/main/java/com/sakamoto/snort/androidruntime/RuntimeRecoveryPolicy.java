@@ -75,6 +75,10 @@ public final class RuntimeRecoveryPolicy {
                 || "platform_network_publish_failed".equals(code);
     }
 
+    static String afterCleanup(String code, boolean clean) {
+        return clean || "root_authorization_required".equals(code) ? code : "cleanup_failed";
+    }
+
     public boolean recoverable(String code) {
         if (code == null || code.trim().isEmpty()) {
             return true;

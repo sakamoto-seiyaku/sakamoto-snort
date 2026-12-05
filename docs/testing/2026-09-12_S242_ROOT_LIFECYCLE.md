@@ -82,7 +82,7 @@ buffer/flow/frame/obligation debt 为零，handoff credits 全部归还；旧 so
 
 ## Android supervisor 单独核验
 
-`s242-pixel-supervisor.py` 使用实际生产 Root hooks，执行正常 stop、重新启动后
+[s242-pixel-supervisor.py](../../tests/archive/device-legacy-202612/s242-pixel-supervisor.py) 使用实际生产 Root hooks，执行正常 stop、重新启动后
 stop、外部 native crash、恢复后 stop。PID 从实际 executable 和 durable
 generation/token/runtime/profile 验证；UI 的 `pid=-1` 不用来定位 native。
 策略 revision 从当前 snapshot 前进，Root helper 的临时文件不写入 app profile。

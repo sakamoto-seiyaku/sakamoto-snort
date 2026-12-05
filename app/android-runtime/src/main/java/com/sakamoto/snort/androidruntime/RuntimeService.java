@@ -1,6 +1,9 @@
 package com.sakamoto.snort.androidruntime;
 
 import static com.sakamoto.snort.androidruntime.RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS;
+import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.rootCommandAvailable;
+import static com.sakamoto.snort.androidruntime.VppProcessSupervisor.VPP_BINARY;
+import static com.sakamoto.snort.androidruntime.VppProcessSupervisor.processAlive;
 
 import android.Manifest;
 import android.app.Activity;
@@ -12,47 +15,26 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ApplicationInfo;
 import android.net.ConnectivityManager;
-import android.net.LinkProperties;
 import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
-import android.os.ParcelFileDescriptor;
 import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.util.Log;
 
-import org.json.JSONException;
-import org.json.JSONObject;
-
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.net.DatagramSocket;
-import java.net.Inet4Address;
-import java.net.Inet6Address;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.Socket;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.util.Base64;
 import java.util.ArrayList;
-import java.util.Locale;
 import java.util.Properties;
 import java.util.UUID;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Sole Android lifecycle authority for one profile-owned VPP runtime.
@@ -75,75 +57,24 @@ public final class RuntimeService extends VpnService {
     public static final String ACTION_PRODUCT_SET_NETWORK_GATE =
             RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE;
 
-    private static final String TAG = "SakamotoRuntimeService";
-    private static final String SU_PATH = "/system/bin/su";
-    static final String VPP_BINARY = "libvpp_runtime.so";
-    private static final String PRODUCT_MANIFEST_ASSET = "product-stage.properties";
-    private static final String PRODUCT_PLUGIN_BINARY = "libproduct_core_plugin.so";
-    private static final String PRODUCT_ROOT_NFQUEUE_QUEUE = "176";
-    private static final String PRODUCT_ROOT_NFQUEUE_QUEUE_LAST = "179";
-    private static final String PRODUCT_ROOT_NFQUEUE_LANES = "4";
-    private static final String PRODUCT_ROOT_NFQUEUE_CHAIN = "SAKAMOTO_PRODUCT_S176_OUTPUT";
-    private static final String PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN = "SAKAMOTO_PRODUCT_S178_INPUT";
-    private static final String PRODUCT_ROOT_DNS_TCP_CHAIN = "SAKAMOTO_PRODUCT_S317_TCP";
-    private static final String PRODUCT_ROOT_DNS_TCP_CT_CHAIN = "SAKAMOTO_PRODUCT_S317_CT";
-    private static final String PRODUCT_ROOT_DNS_TCP_TABLE = "1396985427";
-    private static final String PRODUCT_ROOT_DNS_TCP_MASK = "0x7e00000";
-    private static final int PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS = 3;
-    private static final long PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS = 250L;
-    private static final String PRODUCT_CORE_GENERATION_STATE =
-            "product-state/product-core-generation.properties";
-    private static final String S176_ROOT_NFQUEUE_OUTPUT_STATUS =
-            "product-state/s176-root-nfqueue-output.properties";
-    private static final String S176_ROOT_NFQUEUE_CLEANUP_STATUS =
-            "product-state/s176-root-nfqueue-cleanup.properties";
-    private static final String S177_ROOT_NFQUEUE_MULTILANE_STATUS =
-            "product-state/s177-root-nfqueue-multilane.properties";
-    private static final String S178_ROOT_NFQUEUE_MATRIX_STATUS =
-            "product-state/s178-root-nfqueue-matrix.properties";
-    private static final String S179_ROOT_FAULT_RECOVERY_STATUS =
-            "product-state/s179-root-fault-recovery.properties";
-    private static final String S180_VPN_UDP4_DIRECT_EGRESS_STATUS =
-            "product-state/s180-vpn-udp4-direct-egress.properties";
-    private static final String S181_VPN_TCP4_DIRECT_EGRESS_STATUS =
-            "product-state/s181-vpn-tcp4-direct-egress.properties";
-    private static final String S182_VPN_UDP6_DIRECT_EGRESS_STATUS =
-            "product-state/s182-vpn-udp6-direct-egress.properties";
-    private static final String S183_VPN_TCP6_DIRECT_EGRESS_STATUS =
-            "product-state/s183-vpn-tcp6-direct-egress.properties";
-    private static final String S184_VPN_NETWORK_EPOCH_STATUS =
-            "product-state/s184-vpn-network-epoch.properties";
-    static final String S185_VPN_FAULT_RECOVERY_STATUS =
-            "product-state/s185-vpn-fault-recovery.properties";
-    private static final String S186_PROFILE_SWITCH_BARRIER_STATUS =
-            "product-state/s186-profile-switch-barrier.properties";
-    private static final String S187_WORKER_CORE_GUARDRAILS_STATUS =
-            "product-state/s187-worker-core-guardrails.properties";
-    private static final String PRODUCT_CORE_MAIN_CORE = "0";
+    private WorkerPlacementPreferences placementPreferences;
     private WorkerCpuPlacement requestedWorkerPlacement = WorkerCpuPlacement.DEFAULT;
     private WorkerCpuPlacement activeWorkerPlacement = WorkerCpuPlacement.DEFAULT;
     private Integer requestedTunIoCpuId;
     private Integer activeTunIoCpuId;
-    private static final String PRODUCT_CORE_OWNER_MAPPING =
-            "single-runtime-owner";
-    private static final String PRODUCT_CORE_OWNER_MAPPING_SEED =
-            "generation";
+    private static final String TAG = "SakamotoRuntimeService";
     private static final String CHANNEL_ID = "sakamoto-runtime";
     private static final int NOTIFICATION_ID = 6701;
-    private static final int HEALTH_ATTEMPTS = 80;
-    private static final long HEALTH_RETRY_MILLIS = 250L;
-    private static final long STOP_TERM_MILLIS = 1500L;
-    static final long STOP_KILL_MILLIS = 1500L;
     private static final long OWNERSHIP_RETRY_MILLIS = 50L;
     private static final int OWNERSHIP_RETRY_ATTEMPTS = 2;
-    private static final int ROOT_COMMAND_UNAVAILABLE = -125;
     /**
      * Android can create the replacement service before the old instance's
      * asynchronous onDestroy callback runs.  Only the latest instance may
      * perform cross-profile residue cleanup.
      */
     private static volatile RuntimeService activeServiceInstance;
-    private static final Object SERVICE_INSTANCE_LOCK = new Object();
+    private static final ReentrantLock SERVICE_INSTANCE_LOCK = new ReentrantLock();
+    private static volatile RuntimeService latestServiceInstance;
 
     /** Android instantiates the production service through the no-arg path. */
     public RuntimeService() {
@@ -160,17 +91,16 @@ public final class RuntimeService extends VpnService {
                 RuntimeSnapshot.stopped());
     }
 
+    VpnCaptureSession vpnCapture;
+    private AndroidManagementCommands management;
+    private final ProductCoreReadiness readiness = new ProductCoreReadiness(this::appendLog);
     private final Object stateLock = new Object();
-    PlatformNetworkSnapshots platformNetworkSnapshots;
+    UnderlayNetworkTracker underlayNetworkTracker;
     private boolean requestedVpnGraphValidation;
     private boolean vpnGraphValidation;
     private boolean requestedVpnHevValidation;
     boolean vpnHevValidation;
     private boolean vpnProductFlowStack;
-    /* Builder DNS is fixed when Android establishes this VPN generation. */
-    private Network vpnDnsEstablishedUnderlay;
-    private InetAddress[] vpnDnsEstablishedServers = new InetAddress[0];
-    private boolean vpnDnsIpv6Enabled;
     private boolean requestedHevUnknownIdentity, requestedHevUnknownContext;
     private boolean hevUnknownIdentity, hevUnknownContext;
     private String requestedHevLimits, hevLimits;
@@ -178,47 +108,8 @@ public final class RuntimeService extends VpnService {
     private int requestedHevFlowEntries, hevFlowEntries;
     private int requestedNativeBuffers, nativeBuffers;
     private VpnPacketProfile vpnPacketProfile = VpnPacketProfile.standard();
-    // Matches the frozen native W2 layout; registration must succeed for both
-    // independent channels before the TUN can be attached.
-    final VpnSocketBroker[] vpnSocketBrokers =
-            new VpnSocketBroker[WorkerCpuPlacement.VPN_MAX_OWNER_COUNT];
-    private final VpnUidBroker[] vpnUidBrokers =
-            new VpnUidBroker[WorkerCpuPlacement.VPN_MAX_OWNER_COUNT];
-
-    private boolean hasVpnSocketBrokers() {
-        for (VpnSocketBroker broker : vpnSocketBrokers) if (broker != null) return true;
-        return false;
-    }
-
-    private boolean hasVpnUidBrokers() {
-        for (VpnUidBroker broker : vpnUidBrokers) if (broker != null) return true;
-        return false;
-    }
-
-    private boolean vpnDnsRestartRequired() {
-        if (vpnDnsEstablishedUnderlay == null || platformNetworkSnapshots == null) return false;
-        PlatformNetworkSnapshots.Underlay current = platformNetworkSnapshots.currentUnderlay();
-        if (current == null) return false; // The separate underlay status reports offline.
-        if (!vpnDnsEstablishedUnderlay.equals(current.network)) return true;
-        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
-        LinkProperties properties = connectivity == null ? null
-                : connectivity.getLinkProperties(current.network);
-        if (properties == null) return true;
-        ArrayList<InetAddress> currentServers = new ArrayList<>();
-        for (InetAddress server : properties.getDnsServers())
-            if (server instanceof Inet4Address || vpnDnsIpv6Enabled
-                    && server instanceof Inet6Address) currentServers.add(server);
-        if (currentServers.size() != vpnDnsEstablishedServers.length) return true;
-        for (InetAddress server : vpnDnsEstablishedServers)
-            if (!currentServers.contains(server)) return true;
-        return false;
-    }
-    private final ExecutorService lifecycle = new ThreadPoolExecutor(
-            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8, true), runnable -> {
-                Thread thread = new Thread(runnable, "sakamoto-runtime-lifecycle");
-                thread.setDaemon(false);
-                return thread;
-            }, new ThreadPoolExecutor.AbortPolicy());
+    private final RuntimeLifecycleExecutor lifecycle =
+            new RuntimeLifecycleExecutor(SERVICE_INSTANCE_LOCK);
     /** Coalesce Activity polling while one bounded generated-VAPI query runs. */
     private final AtomicBoolean healthQueryScheduled = new AtomicBoolean();
     /** Monotonic bounded evidence revision for explicit QUERY requests. */
@@ -247,43 +138,26 @@ public final class RuntimeService extends VpnService {
     volatile String vpnFaultMode = "";
     private volatile int latestStartId;
     RuntimeSnapshot snapshot;
-    Process vppProcess;
+    final VppProcessSupervisor vpp = new VppProcessSupervisor(this::appendLog);
+    private RootNfqueueFirewallController firewall;
+    ProductRuntimeOwnership ownership;
     private RootFaultChannel rootFaultChannel;
     private RuntimeControlNative.Session productCoreSession;
-    private String productVppRevision = "";
-    private String productArtifactId = "";
-    private String productApiIdentity = "";
-    private int productAbiVersion = -1;
-    private int productApiVersion = -1;
-    private String productVppBinarySha256 = "";
-    private String productCoreConnectFailureCode = "";
-    private String productCoreConnectFailureMessage = "";
-    private VpnTunPlatformSession vpnTunSession;
-    private VpnHevTransportSession vpnHevSession;
-    private VpnDirectUdp4TransportSession vpnDirectUdp4Session;
-    private VpnDirectUdp6TransportSession vpnDirectUdp6Session;
-    private VpnDirectTcp4TransportSession vpnDirectTcp4Session;
-    private VpnDirectTcp6TransportSession vpnDirectTcp6Session;
-    private volatile long vpnDirectUnderlayEpoch = -1L;
-    private volatile String vpnDirectUnderlayTransport = "";
-    private volatile long vpnDirectUnderlayNetworkHandle = -1L;
-    private volatile long vpnDirectUdp4NetworkHandle = -1L;
-    private volatile long vpnDirectUdp6NetworkHandle = -1L;
-    private volatile long vpnDirectTcp4NetworkHandle = -1L;
-    private volatile long vpnDirectTcp6NetworkHandle = -1L;
-    volatile String lastVpnFaultEvent = "";
-    volatile long lastVpnFaultInfrastructureFaults = -1L;
-    volatile long lastVpnFaultDuplicateOrStaleDrops = -1L;
-    volatile boolean lastVpnFaultTunReady;
-    volatile boolean lastVpnFaultTransportFdAttached;
     RuntimeProfile activeProfile;
     private File profileRoot;
     private File pidFile;
-    private File runtimeLog;
+    private AndroidRuntimeLog diagnostics;
     long generation;
     @Override
     public void onCreate() {
         super.onCreate();
+        diagnostics = new AndroidRuntimeLog(getFilesDir());
+        firewall = new RootNfqueueFirewallController(getApplicationInfo().uid, this::appendLog);
+        ownership = new ProductRuntimeOwnership(this, firewall, this::appendLog);
+        vpnCapture = new VpnCaptureSession(this, this::appendLog);
+        placementPreferences = new WorkerPlacementPreferences(
+                getSharedPreferences("worker-placement", MODE_PRIVATE));
+        management = new AndroidManagementCommands(getFilesDir(), this::appendLog);
         try {
             requestedWorkerPlacement = WorkerCpuPlacement.parse(getSharedPreferences(
                     "worker-placement", MODE_PRIVATE).getString("workerCpuIds", "1,2"));
@@ -293,19 +167,39 @@ public final class RuntimeService extends VpnService {
             // An explicit START with a valid replacement can repair it.
             activeWorkerPlacement = null;
         }
-        RuntimeService previousInstance;
-        synchronized (SERVICE_INSTANCE_LOCK) {
-            previousInstance = activeServiceInstance;
-            activeServiceInstance = this;
-            if (previousInstance != null && previousInstance != this) {
-                previousInstance.serviceInstanceSuperseded = true;
-                previousInstance.stopRequested = true;
+        createNotificationChannel();
+        latestServiceInstance = this;
+        if (SERVICE_INSTANCE_LOCK.tryLock()) {
+            try {
+                claimServiceInstance();
+            } finally {
+                SERVICE_INSTANCE_LOCK.unlock();
             }
+        } else {
+            // Foreground service creation must not wait for a bounded native
+            // operation on the previous worker. Read for main-thread intents,
+            // then reload at handoff, before any task on this worker can run.
+            initializeDurableState();
+            enqueueLifecycle(this::claimServiceInstance);
         }
+    }
+
+    private void claimServiceInstance() {
+        if (destroying || latestServiceInstance != this) {
+            serviceInstanceSuperseded = true;
+            return;
+        }
+        RuntimeService previousInstance = activeServiceInstance;
+        activeServiceInstance = this;
         if (previousInstance != null && previousInstance != this) {
+            previousInstance.serviceInstanceSuperseded = true;
+            previousInstance.stopRequested = true;
             previousInstance.appendLog("runtime_service_instance=superseded");
         }
-        createNotificationChannel();
+        initializeDurableState();
+    }
+
+    private void initializeDurableState() {
         RuntimeStateStore.ReadResult durable = RuntimeStateStore.readResult(getFilesDir());
         snapshot = durable.snapshot;
         persistenceGate.setSnapshot(snapshot);
@@ -349,32 +243,23 @@ public final class RuntimeService extends VpnService {
                     "expected " + RuntimeControlProtocol.NAME, currentMayBeActive(), currentPid()));
             return START_STICKY;
         }
-        if (RuntimeControlProtocol.ACTION_SNI_QUERY.equals(action)) {
-            final String nonce = intent.getStringExtra("sniNonce");
-            final int worker = intent.getIntExtra("sniWorker", -1), slot = intent.getIntExtra("sniSlot", -1);
-            final long incarnation = intent.getLongExtra("sniIncarnation", 0L);
-            enqueueLifecycle(() -> {
-                if (nonce == null || !nonce.matches("[a-zA-Z0-9_-]{1,100}")) return;
-                String text = "error=management_unavailable\n";
-                try {
-                    if (productCoreSession != null) text = productCoreSession.querySni(worker, slot, incarnation);
-                } catch (RuntimeException error) { text = "error=sni_query_failed\n"; }
-                writeBestEffortEvidenceFile("product-state/t13-sni-" + nonce + ".properties", text);
-            });
+        if (ENABLE_TEST_FAULTS && RuntimeControlProtocol.ACTION_SNI_QUERY.equals(action)) {
+            RuntimeDebugFaultHooks.querySni(this, intent, () -> productCoreSession, management);
             return START_STICKY;
         }
         if (RuntimeControlProtocol.ACTION_COMPLETE_RULE_CONFIG.equals(action)) {
             final int operation = intent.getIntExtra("ruleOperation", 0);
             final long expectedSaved = intent.getLongExtra("expectedSavedRevision", 0L);
             final long[] rules = intent.getLongArrayExtra("completeRules");
-            enqueueLifecycle(() -> manageCompleteRuleConfiguration(operation, expectedSaved, rules));
+            enqueueLifecycle(() -> management.manageCompleteRuleConfiguration(productCoreSession, operation, expectedSaved, rules));
             return START_STICKY;
         }
         if (RuntimeControlProtocol.ACTION_RULE_IMPORT.equals(action)) {
             final String nonce = intent.getStringExtra("ruleImportNonce");
             final int operation = intent.getIntExtra("ruleOperation", 0);
             final long expectedSaved = intent.getLongExtra("expectedSavedRevision", 0L);
-            enqueueLifecycle(() -> manageRuleImport(nonce, operation, expectedSaved));
+            enqueueLifecycle(() -> management.manageRuleImport(productCoreSession,
+                        (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0, nonce, operation, expectedSaved));
             return START_STICKY;
         }
         if (RuntimeControlProtocol.ACTION_OBSERVATION_QUERY.equals(action)) {
@@ -388,46 +273,8 @@ public final class RuntimeService extends VpnService {
                     operation = RuntimeDebugFaultHooks.readObservationOperation(this, intent);
                     if (operation < 0) return;
                 }
-                String response = "{\"error\":\"management_unavailable\"}";
-                try {
-                    if (productCoreSession != null) response = productCoreSession.observationPageQuery(
-                            ENABLE_TEST_FAULTS ? operation : 0, cursor);
-                    else if (!ENABLE_TEST_FAULTS || operation == 0) response = RuntimeControlNative.savedObservationPageQuery(
-                            observationStorePath().getAbsolutePath());
-                } catch (RuntimeException error) { response = "{\"error\":\"query_failed\"}"; }
-                try {
-                    // Validate the native document, then append our own section
-                    // without parsing and reserializing its 64-bit identities.
-                    // org.json may round unsigned rule versions above Long.MAX_VALUE.
-                    new JSONObject(response);
-                    String nativeReply = response.trim();
-                    if (!nativeReply.startsWith("{") || !nativeReply.endsWith("}"))
-                        throw new JSONException("dashboard is not an object");
-                    RuntimeSnapshot current = snapshot;
-                    JSONObject platform;
-                    if (current != null) {
-                        platform = new JSONObject(current.encode());
-                        platform.put("source", "runtime_service");
-                        if (vpnProductFlowStack && current.profile == RuntimeProfile.VPN
-                                && RuntimeSnapshot.STATE_RUNNING.equals(current.state)) {
-                            boolean underlayAvailable = platformNetworkSnapshots != null
-                                    && platformNetworkSnapshots.currentUnderlay() != null;
-                            platform.put("underlayAvailable", underlayAvailable);
-                            platform.put("egressState", underlayAvailable
-                                    ? "underlay_selected" : "no_underlay");
-                            platform.put("dnsRestartRequired", vpnDnsRestartRequired());
-                        }
-                    } else {
-                        platform = new JSONObject().put("source", "runtime_service")
-                                .put("error", "runtime_snapshot_unavailable");
-                    }
-                    response = nativeReply.substring(0, nativeReply.length() - 1)
-                            + (nativeReply.substring(1, nativeReply.length() - 1).trim().isEmpty() ? "" : ",")
-                            + "\"runtime\":" + platform + "}";
-                } catch (JSONException error) {
-                    response = "{\"error\":\"dashboard_encoding_failed\"}";
-                }
-                writeBestEffortEvidenceFile("product-state/observation-" + nonce + ".json", response);
+                management.queryObservation(nonce, cursor, operation, productCoreSession,
+                        observationStorePath(), snapshot, vpnProductFlowStack, underlayNetworkTracker);
             });
             return START_STICKY;
         }
@@ -436,9 +283,9 @@ public final class RuntimeService extends VpnService {
             final long expectedSaved = intent.getLongExtra("expectedSavedRevision", 0L);
             final int[] fields = intent.getIntArrayExtra("ruleFields");
             enqueueLifecycle(() -> {
-                try { manageRuleConfiguration(operation, expectedSaved, RuleConfiguration.Rule.fromWire(fields)); }
+                try { management.manageRuleConfiguration(productCoreSession, operation, expectedSaved, RuleConfiguration.Rule.fromWire(fields)); }
                 catch (IllegalArgumentException error) {
-                    writeBestEffortEvidenceFile("product-state/rule-config.properties", "error=invalid_rule_request\n");
+                    management.writeControlResult("product-state/rule-config.properties", "error=invalid_rule_request\n");
                 }
             });
             return START_STICKY;
@@ -561,19 +408,22 @@ public final class RuntimeService extends VpnService {
             }
             final ApplicationSubjectId subject = requestedSubject;
             final NetworkContextId context = requestedNetworkContext;
-            enqueueLifecycle(() -> setProductNetworkGate(
+            enqueueLifecycle(() -> management.setProductNetworkGate(productCoreSession,
                     subject, context, requestedNetworkGateBlocked));
             return START_STICKY;
         }
-        if (ACTION_START.equals(action)) {
-            final RuntimeProfile profile = requested == null ? activeProfile : requested;
+        final boolean resuming = ACTION_PROTECTION_RESUME.equals(action);
+        if (ACTION_START.equals(action) || resuming) {
+            final RuntimeProfile profile = resuming
+                    ? (activeProfile == null ? RuntimeProfile.ROOT : activeProfile)
+                    : (requested == null ? activeProfile : requested);
             if (!ensureForeground(profile)) {
                 stopSelf(startId);
                 return START_NOT_STICKY;
             }
             enqueueExplicitLifecycle(() -> {
                 if (requestEpoch != explicitRequestEpoch.get()) return;
-                if (!selectWorkerPlacement(profile, intent != null
+                if (!resuming && !selectWorkerPlacement(profile, intent != null
                         && intent.hasExtra(RuntimeControlProtocol.EXTRA_WORKER_CPU_IDS)
                         ? intent.getStringExtra(RuntimeControlProtocol.EXTRA_WORKER_CPU_IDS)
                         : null, intent != null
@@ -583,12 +433,12 @@ public final class RuntimeService extends VpnService {
                 generationRequestEpoch = requestEpoch;
                 vpnRecoveryFailureCount = 0;
                 if (!(profile == RuntimeProfile.ROOT && activeProfile == RuntimeProfile.ROOT
-                        && processAlive(vppProcess) && productCoreSession != null
+                        && processAlive(this.vpp.process()) && productCoreSession != null
                         && productCoreSession.isConnected())) {
                     rootRecoveryFailureCount = 0;
                     rootRecoveryActive = false;
                 }
-                if (ENABLE_TEST_FAULTS) {
+                if (ENABLE_TEST_FAULTS && !resuming) {
                     boolean debuggable = intent != null
                             && (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
                     boolean hevValidation = debuggable
@@ -606,33 +456,12 @@ public final class RuntimeService extends VpnService {
                     dnsTestTrust = debuggable && intent.getBooleanExtra("debugDnsTestTrust", false);
                     requestedNativeBuffers = debuggable ? intent.getIntExtra("debugNativeBuffers", 0) : 0;
                 }
-                startRuntime(profile);
-            }, requestEpoch);
-            return START_STICKY;
-        }
-        if (ACTION_PROTECTION_RESUME.equals(action)) {
-            final RuntimeProfile profile = activeProfile == null ? RuntimeProfile.ROOT
-                    : activeProfile;
-            if (!ensureForeground(profile)) {
-                stopSelf(startId);
-                return START_NOT_STICKY;
-            }
-            enqueueExplicitLifecycle(() -> {
-                if (requestEpoch != explicitRequestEpoch.get()) return;
-                generationRequestEpoch = requestEpoch;
-                vpnRecoveryFailureCount = 0;
-                if (!(profile == RuntimeProfile.ROOT && activeProfile == RuntimeProfile.ROOT
-                        && processAlive(vppProcess) && productCoreSession != null
-                        && productCoreSession.isConnected())) {
-                    rootRecoveryFailureCount = 0;
-                    rootRecoveryActive = false;
-                }
-                if (ENABLE_TEST_FAULTS) {
+                if (ENABLE_TEST_FAULTS && resuming) {
                     requestedVpnGraphValidation = false;
                     requestedVpnHevValidation = false;
                     requestedNativeBuffers = 0;
                 }
-                if (!selectWorkerPlacement(profile, null, null)) return;
+                if (resuming && !selectWorkerPlacement(profile, null, null)) return;
                 startRuntime(profile);
             }, requestEpoch);
             return START_STICKY;
@@ -660,7 +489,7 @@ public final class RuntimeService extends VpnService {
                 || RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_QUERY.equals(action)
                 || ACTION_PRODUCT_PROFILE_SELECT.equals(action)
                 || ACTION_PRODUCT_SET_NETWORK_GATE.equals(action)
-                || RuntimeControlProtocol.ACTION_SNI_QUERY.equals(action)
+                || (ENABLE_TEST_FAULTS && RuntimeControlProtocol.ACTION_SNI_QUERY.equals(action))
                 || RuntimeControlProtocol.ACTION_RULE_CONFIG.equals(action)
                 || RuntimeControlProtocol.ACTION_RULE_IMPORT.equals(action)
                 || RuntimeControlProtocol.ACTION_OBSERVATION_QUERY.equals(action)
@@ -675,7 +504,7 @@ public final class RuntimeService extends VpnService {
             return;
         }
         if ((productCoreSession != null && productCoreSession.isConnected())
-                || processAlive(vppProcess)) {
+                || processAlive(this.vpp.process())) {
             if (!enqueueLifecycle(() -> {
                 try {
                     queryProductCoreRuntime();
@@ -820,58 +649,17 @@ public final class RuntimeService extends VpnService {
     private boolean selectWorkerPlacement(RuntimeProfile profile, String explicitIds,
                                           String explicitTunIoCpuId) {
         try {
-            String ids = explicitIds == null ? getSharedPreferences("worker-placement",
-                    MODE_PRIVATE).getString("workerCpuIds", "1,2") : explicitIds;
-            WorkerCpuPlacement selection = WorkerCpuPlacement.parse(ids);
-            if (profile == RuntimeProfile.VPN
-                    && selection.ownerCount > WorkerCpuPlacement.VPN_MAX_OWNER_COUNT) {
-                publishError("invalid_worker_cpu_ids",
-                        "VPN requires a pinned VPP worker slot for TUN I/O",
-                        currentMayBeActive(), currentPid());
-                return false;
-            }
-            Integer ioCpu = null;
-            if (profile == RuntimeProfile.VPN) {
-                String saved = getSharedPreferences("worker-placement", MODE_PRIVATE)
-                        .getString("tunIoCpuId", null);
-                ioCpu = selection.parseTunIoCpuId(
-                        explicitTunIoCpuId == null ? saved : explicitTunIoCpuId);
-            }
-            // The profile-switch barrier stops the old owner before launching
-            // the target profile. Root has no VPN TUN I/O placement to retain.
-            if ((processAlive(vppProcess) || productCoreSession != null)
-                    && (!selection.equals(activeWorkerPlacement)
-                        || (profile == activeProfile
-                            && !java.util.Objects.equals(ioCpu, activeTunIoCpuId)))) {
-                publishError("worker_placement_requires_restart",
-                        "Stop the current runtime before changing workerCpuIds",
-                        currentMayBeActive(), currentPid());
-                return false;
-            }
-            requestedWorkerPlacement = selection;
-            requestedTunIoCpuId = ioCpu;
+            WorkerPlacementPreferences.Selection selection = placementPreferences.select(
+                    profile, explicitIds, explicitTunIoCpuId,
+                    processAlive(vpp.process()) || productCoreSession != null,
+                    activeProfile, activeWorkerPlacement, activeTunIoCpuId);
+            requestedWorkerPlacement = selection.workers;
+            requestedTunIoCpuId = selection.tunIoCpuId;
             return true;
-        } catch (IllegalArgumentException error) {
-            publishError(profile == RuntimeProfile.VPN && error.getMessage().startsWith("tunIoCpuId")
-                    ? "invalid_tun_io_cpu_id" : "invalid_worker_cpu_ids", error.getMessage(),
-                    currentMayBeActive(), currentPid());
+        } catch (WorkerPlacementPreferences.InvalidPlacement error) {
+            publishError(error.code, error.getMessage(), currentMayBeActive(), currentPid());
             return false;
         }
-    }
-
-    private WorkerCpuPlacement.NativeStartupFailure nativePlacementStartupFailure(File profileRoot) {
-        File stdout = new File(new File(profileRoot, "logs"), "vpp-stdout.log");
-        byte[] prefix = new byte[8192];
-        try (InputStream input = new FileInputStream(stdout)) {
-            int length = input.read(prefix);
-            if (length > 0)
-                return WorkerCpuPlacement.nativeStartupFailure(
-                        new String(prefix, 0, length, StandardCharsets.UTF_8),
-                        activeProfile == RuntimeProfile.VPN ? activeTunIoCpuId : null);
-        } catch (IOException ignored) {
-            // An absent log retains the Product Core connection failure.
-        }
-        return null;
     }
 
     private void startRuntime(RuntimeProfile requestedProfile) {
@@ -886,7 +674,7 @@ public final class RuntimeService extends VpnService {
         RuntimeProfile selected = requestedProfile == null
                 ? (activeProfile == null ? RuntimeProfile.ROOT : activeProfile)
                 : requestedProfile;
-        boolean productProcessAlive = processAlive(vppProcess);
+        boolean productProcessAlive = processAlive(this.vpp.process());
         boolean productSessionLive = productCoreSession != null
                 && productCoreSession.isConnected();
         if (productProcessAlive && productSessionLive) {
@@ -913,7 +701,7 @@ public final class RuntimeService extends VpnService {
                 return;
             }
             stopRequested = false;
-            if (!cleanProductCoreProfileResidue(runningProfile)) {
+            if (ownership.profileDirectory(runningProfile).exists()) {
                 appendLog("product_profile_switch_barrier=cleanup_failed from="
                         + runningProfile.wireName + " to=" + selected.wireName
                         + " generation=" + generation);
@@ -976,70 +764,43 @@ public final class RuntimeService extends VpnService {
 
         boolean productCoreOwnerWritten = false;
         boolean productCorePreflightClean = false;
-        Properties productManifest;
         try {
-            productManifest = readProductManifest();
-            vpnPacketProfile = VpnPacketProfile.fromManifest(productManifest);
-            productVppRevision = requiredProductProperty(productManifest, "vppRevision");
-            productArtifactId = requiredProductProperty(productManifest, "artifactId");
-            productApiIdentity = requiredProductProperty(productManifest, "apiIdentity");
-            productAbiVersion = requiredProductIntProperty(productManifest, "abiVersion");
-            productApiVersion = requiredProductIntProperty(productManifest, "apiVersion");
-            productVppBinarySha256 = requiredProductProperty(productManifest, "vppBinarySha256");
-            if (!productVppBinarySha256.matches("[0-9a-fA-F]{64}")) {
-                failWithoutRuntime("product_artifact_hash_mismatch",
-                        "product VPP executable hash has an invalid format");
+            VppProcessSupervisor.Payload payload;
+            try {
+                payload = VppProcessSupervisor.Payload.fromStage(
+                        ownership.readProductManifest(), getApplicationInfo().nativeLibraryDir, deviceAbi());
+            } catch (VppProcessSupervisor.PayloadMismatch error) {
+                failWithoutRuntime(error.code, error.getMessage());
                 return;
             }
-            if (!"sakamoto-android-product-stage/v1".equals(
-                    requiredProductProperty(productManifest, "schema"))) {
-                throw new IOException("unsupported product stage schema");
-            }
-            String packagedAbi = requiredProductProperty(productManifest, "abi");
-            if (!packagedAbi.equals(deviceAbi())) {
-                failWithoutRuntime("product_abi_mismatch",
-                        "product ABI does not match device ABI");
-                return;
-            }
-            if (productAbiVersion != RuntimeControlNative.PRODUCT_ABI_VERSION || productApiVersion != 1) {
-                failWithoutRuntime("product_protocol_mismatch",
-                        "product manifest ABI/API versions are unsupported");
-                return;
-            }
-
-            File nativeDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
-            File vpp = new File(nativeDir, VPP_BINARY).getCanonicalFile();
-            File plugin = new File(nativeDir, PRODUCT_PLUGIN_BINARY).getCanonicalFile();
-            if (!nativeDir.isDirectory()
-                    || !vpp.isFile() || !vpp.canRead()
-                    || !plugin.isFile() || !plugin.canRead()
-                    || !nativeDir.equals(vpp.getParentFile())
-                    || !nativeDir.equals(plugin.getParentFile())) {
-                throw new IOException("Product Core native payload is missing or outside nativeLibraryDir");
-            }
-            if (!productVppBinarySha256.equalsIgnoreCase(sha256(vpp))) {
-                failWithoutRuntime("product_artifact_hash_mismatch",
-                        "installed Product Core VPP executable does not match the stage");
-                return;
-            }
-            ProductCoreOwner.GlobalDecision ownerDecision = auditProductCoreOwners(
-                    selected, productArtifactId, productVppRevision, vpp, false);
+            readiness.setPayload(payload);
+            vpnPacketProfile = payload.packetProfile;
+            ProductCoreOwner.GlobalDecision ownerDecision = ownership.auditProductCoreOwners(
+                    selected, payload.artifactId, payload.vppRevision, payload.executable, false);
             if (ownerDecision.action == ProductCoreOwner.Action.BLOCK_LIVE
                     || ownerDecision.action == ProductCoreOwner.Action.BLOCK_UNKNOWN) {
-                publishError(ownerDecision.errorCode, ownerDecision.detail, true,
+                publishError(startErrorCode(ownerDecision.errorCode), ownerDecision.detail, true,
+                        ProductCoreLifecycle.UNKNOWN_PID);
+                return;
+            }
+            if (ownerDecision.action == ProductCoreOwner.Action.CLEAN_THEN_START
+                    && ENABLE_TEST_FAULTS && cleanupFaultInjected) {
+                publishError("cleanup_failed",
+                        "generation-owned Product Core cleanup failed", true,
+                        ProductCoreLifecycle.UNKNOWN_PID);
+                return;
+            }
+            if ((selected == RuntimeProfile.ROOT || ownerDecision.shouldClean(RuntimeProfile.ROOT))
+                    && !firewall.productRootNfqueueResidueClean()) {
+                publishError(startErrorCode("cleanup_failed"),
+                        "Root NFQUEUE residue could not be verified clean before launch", true,
                         ProductCoreLifecycle.UNKNOWN_PID);
                 return;
             }
             if (ownerDecision.action == ProductCoreOwner.Action.CLEAN_THEN_START) {
-                if (ENABLE_TEST_FAULTS && cleanupFaultInjected) {
-                    publishError("cleanup_failed",
-                            "generation-owned Product Core cleanup failed", true,
-                            ProductCoreLifecycle.UNKNOWN_PID);
-                    return;
-                }
                 // Every profile selected here was audited exact and gone.
                 // Never remove a profile that the global audit did not prove.
-                if (!cleanProductCoreResidue(ownerDecision)) {
+                if (!ownership.cleanProductCoreResidue(ownerDecision)) {
                     publishError("cleanup_failed",
                             "exact Product Core owner profile cleanup failed", true,
                             ProductCoreLifecycle.UNKNOWN_PID);
@@ -1047,72 +808,36 @@ public final class RuntimeService extends VpnService {
                 }
             }
             productCorePreflightClean = true;
-            generation = nextProductCoreGeneration(ownerDecision);
+            generation = ownership.nextProductCoreGeneration(ownerDecision, generation);
             ProductCoreOwner.OwnerRecord owner = ProductCoreOwner.OwnerRecord.create(
                     generation, UUID.randomUUID().toString(), selected,
                     new File(profileRoot, "runtime").getCanonicalPath(),
                     new File(profileRoot, "runtime/api.sock").getCanonicalPath(),
-                    productArtifactId, productVppRevision);
+                    payload.artifactId, payload.vppRevision);
             if (!publish(RuntimeSnapshot.starting(selected, VppHealthHandshake.PROTOCOL,
-                    productVppRevision, "", generation))) {
+                    payload.vppRevision, "", generation))) {
                 return;
             }
-            prepareProductCoreProfile(profileRoot, nativeDir, owner);
+            VppProcessSupervisor.prepareProductCoreProfile(profileRoot, payload.nativeDir, owner,
+                    activeWorkerPlacement, activeTunIoCpuId, vpnPacketProfile,
+                    nativeBuffers, vpnHevValidation, hevLimits, hevFlowEntries);
             productCoreOwnerWritten = true;
             File ruleDirectory = new File(getFilesDir(), "rule-configuration");
             if (!ruleDirectory.isDirectory() && !ruleDirectory.mkdirs())
                 throw new IOException("cannot create VPP rule configuration directory");
 
-            ProcessBuilder builder = buildProductCoreProcessBuilder(
-                    vpp, nativeDir, profileRoot, selected, owner);
             File runtime = new File(profileRoot, "runtime");
-            File svm = new File(profileRoot, "shm");
-            builder.environment().put("LD_LIBRARY_PATH", nativeDir.getPath());
-            builder.environment().put("SAKAMOTO_PRODUCT_GENERATION",
-                    Long.toString(generation));
-            builder.environment().put("SAKAMOTO_VPP_OWNER_TOKEN", owner.token);
-            builder.environment().put("SAKAMOTO_VPP_SVM_DIR", svm.getPath());
-            builder.environment().put("SAKAMOTO_VPP_RUNTIME_DIR", runtime.getPath());
-            builder.environment().put("SAKAMOTO_RULE_CONFIG_PATH",
-                    new File(ruleDirectory, "rules.conf").getAbsolutePath());
-            builder.environment().put("SAKAMOTO_RUNTIME_PROFILE", selected.wireName);
-            builder.environment().put("SAKAMOTO_PRODUCT_OWNER_COUNT",
-                    Integer.toString(activeWorkerPlacement.ownerCount));
-            if (ENABLE_TEST_FAULTS) RuntimeDebugFaultHooks.applyEnvironment(this, builder);
-            if (selected == RuntimeProfile.VPN)
-                builder.environment().put("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID",
-                        Integer.toString(activeTunIoCpuId));
-            if (ENABLE_TEST_FAULTS && vpnGraphValidation) {
-                builder.environment().put("SAKAMOTO_PRODUCT_VPN_GRAPH_VALIDATION", "1");
-            }
-            if (vpnProductFlowStack) {
-                builder.environment().put("SAKAMOTO_PRODUCT_VPN_PRODUCT", "1");
-            }
-            if ((ENABLE_TEST_FAULTS && vpnHevValidation) || vpnProductFlowStack) {
-                builder.environment().put("SAKAMOTO_PRODUCT_VPN_HEV", "1");
-                if (ENABLE_TEST_FAULTS && vpnHevValidation)
-                    builder.environment().put("SAKAMOTO_PRODUCT_VPN_HEV_TRACE", "1");
-                if (ENABLE_TEST_FAULTS && hevLimits != null && !hevLimits.isEmpty())
-                    builder.environment().put("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS", hevLimits);
-            }
             if (selected == RuntimeProfile.ROOT) {
                 rootFaultChannel = RootFaultChannel.bind(runtime);
-                builder.environment().put("SAKAMOTO_PRODUCT_ROOT_FAULT_SOCKET",
-                        rootFaultChannel.path());
-                builder.environment().put("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE", "176");
-                builder.environment().put("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES",
-                        PRODUCT_ROOT_NFQUEUE_LANES);
-                builder.environment().put("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID",
-                        Integer.toString(getApplicationInfo().uid));
-                if (ENABLE_TEST_FAULTS && !rootNfqueueFaultMode.isEmpty()) {
-                    builder.environment().put("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE",
-                            rootNfqueueFaultMode);
-                }
+                appendLog("product_root_prelaunch_cleanup=clean generation=" + generation);
             }
-            builder.redirectErrorStream(true);
-            builder.redirectOutput(new File(new File(profileRoot, "logs"), "vpp-stdout.log"));
-            Process process = builder.start();
-            vppProcess = process;
+            Process process = vpp.launch(payload, profileRoot, owner, new File(ruleDirectory, "rules.conf"),
+                    getApplicationInfo().uid, activeWorkerPlacement.ownerCount, activeTunIoCpuId,
+                    vpnProductFlowStack, vpnGraphValidation, vpnHevValidation, hevLimits,
+                    rootFaultChannel == null ? null : rootFaultChannel.path(), rootNfqueueFaultMode,
+                    ENABLE_TEST_FAULTS ? RuntimeDebugFaultHooks.rootExports(this) : "",
+                    ENABLE_TEST_FAULTS ? RuntimeDebugFaultHooks.launchEnvironment(this) : null);
+            appendLog("product_core_launch=started generation=" + generation);
             if (selected == RuntimeProfile.ROOT) {
                 final RootFaultChannel channel = rootFaultChannel;
                 final long launchedGeneration = generation;
@@ -1127,59 +852,59 @@ public final class RuntimeService extends VpnService {
                     }
                 });
             }
-            // Product Core never consumes stdin.  Close the inherited pipe
-            // immediately so the child cannot wait on input that no
-            // lifecycle thread drains.  This uses the API-1 Process handle,
-            // not an Android-hidden Redirect/PID API.
-            process.getOutputStream().close();
+            VppProcessSupervisor.closeStdin(process);
 
-            productCoreConnectFailureCode = "";
-            productCoreConnectFailureMessage = "";
-            RuntimeControlNative.Session session = connectProductCoreSession(
-                    new File(runtime, "api.sock"), process, adapter);
+            RuntimeControlNative.Session session = readiness.connect(
+                    new File(runtime, "api.sock"), process, adapter, generation, () -> stopRequested);
             if (session == null) {
                 WorkerCpuPlacement.NativeStartupFailure placementFailure =
-                        nativePlacementStartupFailure(profileRoot);
-                failProductCoreGeneration(placementFailure != null ? placementFailure.code
-                        : productCoreConnectFailureCode.isEmpty()
-                                ? "product_core_not_ready" : productCoreConnectFailureCode,
+                        VppProcessSupervisor.nativePlacementStartupFailure(
+                                profileRoot, activeProfile, activeTunIoCpuId);
+                failProductCoreGeneration(startErrorCode(placementFailure != null ? placementFailure.code
+                        : readiness.connectFailureCode().isEmpty()
+                                ? "product_core_not_ready" : readiness.connectFailureCode()),
                         placementFailure != null ? placementFailure.message
-                        : productCoreConnectFailureMessage.isEmpty()
+                        : readiness.connectFailureMessage().isEmpty()
                                 ? "Product Core did not become ready on its generation"
-                                : productCoreConnectFailureMessage);
+                                : readiness.connectFailureMessage());
                 return;
             }
             productCoreSession = session;
-            monitorProductCoreExit(process);
+            this.vpp.monitorProductCoreExit(process, exitCode -> enqueueLifecycle(() -> {
+                if (process != this.vpp.process() || stopRequested || rootAuthorizationErrorLatched()
+                        || (snapshot != null && RuntimeSnapshot.STATE_STOPPING.equals(snapshot.state))) {
+                    return;
+                }
+                failProductCoreGeneration("unexpected_exit", "VPP sidecar exited with status " + exitCode);
+            }));
             continueProductCoreStartup();
         } catch (Exception error) {
             Log.e(TAG, "Product Core startup failed", error);
-            if (rootFaultChannel != null && vppProcess == null) {
+            if (rootFaultChannel != null && this.vpp.process() == null) {
                 rootFaultChannel.close();
                 rootFaultChannel = null;
             }
             if (!productCoreOwnerWritten && productCorePreflightClean
-                    && !processAlive(vppProcess)
+                    && !processAlive(this.vpp.process())
                     && !(productCoreSession != null && productCoreSession.isConnected())) {
                 // Preflight proved every existing owner gone. A preparation
                 // interruption therefore owns only this new profile and can
                 // repair it before the next explicit fresh START.
                 boolean repaired = profileRoot == null || !profileRoot.exists()
-                        || cleanProductCoreProfile(profileRoot);
-                publishError(repaired ? "runtime_start_failed" : "cleanup_failed",
+                        || ownership.cleanProductCoreProfile(profileRoot);
+                String code = startErrorCode("runtime_start_failed");
+                publishError(RuntimeRecoveryPolicy.afterCleanup(code, repaired),
                         repaired ? messageOf(error)
                                 : messageOf(error) + "; interrupted profile repair failed",
                         !repaired, ProductCoreLifecycle.UNKNOWN_PID);
-                if (recoverVpnFlowStackAfterFailure(repaired,
-                        "runtime_start_failed", messageOf(error))) return;
-                if (recoverRootRuntimeAfterFailure(repaired,
-                        "runtime_start_failed", messageOf(error))) return;
+                if (recoverVpnFlowStackAfterFailure(repaired, code, messageOf(error))) return;
+                if (recoverRootRuntimeAfterFailure(repaired, code, messageOf(error))) return;
                 if (selected == RuntimeProfile.ROOT && rootRecoveryActive && !stopRequested)
                     return;
                 stopIfInactive();
                 return;
             }
-            failProductCoreGeneration("runtime_start_failed", messageOf(error));
+            failProductCoreGeneration(startErrorCode("runtime_start_failed"), messageOf(error));
         }
     }
 
@@ -1190,11 +915,11 @@ public final class RuntimeService extends VpnService {
         RuntimeProfile selected = activeProfile;
         ProductPacketAdapterContract adapter = ProductPacketAdapterContract.forProfile(selected);
         RuntimeControlNative.Session session = productCoreSession;
-        Process process = vppProcess;
-        VpnTunPlatformSession pendingVpnTunSession = null;
+        Process process = this.vpp.process();
         try {
             File runtime = new File(profileRoot, "runtime");
-            RuntimeControlNative.Status status = awaitInitialPolicy(session, process);
+            RuntimeControlNative.Status status = readiness.awaitInitialPolicy(session, process, activeProfile,
+                    generation, this::failProductCoreGeneration, this::publishProductManagement);
             if (status == null) return;
             boolean adapterReadinessExact = status != null
                     && status.adapterAvailable == adapter.adapterReadyOnStart;
@@ -1203,23 +928,14 @@ public final class RuntimeService extends VpnService {
                         "Product Core VAPI adapter readiness does not match the selected profile");
                 return;
             }
-            String validation = validateRuntimePolicySnapshot(status);
+            String validation = readiness.validateRuntimePolicySnapshot(generation, status);
             if (!validation.isEmpty()) {
-                appendProductCoreValidationFailureLog(validation, status);
+                readiness.logValidationFailure(validation, status);
                 failProductCoreGeneration(validation, "VPP published an invalid rule snapshot");
                 return;
             }
-            manageRuleConfiguration(0, 0L, RuleConfiguration.Rule.empty());
-            File observationStore = observationStorePath();
-            int observationBootCount = -1;
-            try {
-                observationBootCount = Math.max(-1, android.provider.Settings.Global.getInt(
-                        getContentResolver(), android.provider.Settings.Global.BOOT_COUNT, -1));
-            } catch (RuntimeException unavailable) {
-                // The store reports its guarded clock fallback if the platform
-                // cannot provide the ordinary read-only boot epoch.
-            }
-            if (session.startObservation(observationStore.getAbsolutePath(), observationBootCount) != 0) {
+            management.manageRuleConfiguration(productCoreSession, 0, 0L, RuleConfiguration.Rule.empty());
+            if (!management.startObservation(this, session, observationStorePath())) {
                 failProductCoreGeneration("product_observation_start_failed",
                         "Flow observation ingestion could not start");
                 return;
@@ -1227,7 +943,7 @@ public final class RuntimeService extends VpnService {
             if (selected == RuntimeProfile.ROOT
                     || (ENABLE_TEST_FAULTS && vpnGraphValidation) || vpnProductFlowStack) {
                 final long networkGeneration = generation;
-                platformNetworkSnapshots = new PlatformNetworkSnapshots(
+                underlayNetworkTracker = new UnderlayNetworkTracker(
                         getSystemService(ConnectivityManager.class), session,
                         code -> enqueueLifecycle(() -> {
                             if (!stopRequested && generation == networkGeneration && productCoreSession == session
@@ -1236,192 +952,41 @@ public final class RuntimeService extends VpnService {
                                         "Network snapshot publication failed: " + code);
                             }
                         }));
-                platformNetworkSnapshots.start();
+                underlayNetworkTracker.start();
             }
-            InetAddress[] vpnDnsServers = new InetAddress[0];
-            Network vpnDnsUnderlay = null;
-            if (vpnProductFlowStack) {
-                PlatformNetworkSnapshots.Underlay underlay = platformNetworkSnapshots == null
-                        ? null : platformNetworkSnapshots.currentUnderlay();
-                if (underlay == null) {
-                    failProductCoreGeneration("vpn_underlay_unavailable",
-                            "No subscribed underlay is available for VPN DNS and socket handoff");
+            if (selected == RuntimeProfile.ROOT) {
+                RootNfqueueFirewallController.InstallResult hooks =
+                        firewall.installProductRootNfqueueHook(activeWorkerPlacement.ownerCount, generation);
+                if (hooks != RootNfqueueFirewallController.InstallResult.INSTALLED) {
+                    failProductCoreGeneration(
+                            hooks == RootNfqueueFirewallController.InstallResult.AUTHORIZATION_REQUIRED
+                                    ? "root_authorization_required" : startErrorCode("root_nfqueue_hook_install_failed"),
+                            "Root NFQUEUE INPUT/OUTPUT hooks could not be installed");
                     return;
                 }
-                ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
-                LinkProperties properties = connectivity == null ? null
-                        : connectivity.getLinkProperties(underlay.network);
-                ArrayList<InetAddress> servers = new ArrayList<>();
-                if (properties != null) for (InetAddress server : properties.getDnsServers()) {
-                    if (server instanceof Inet4Address || adapter.enableIpv6
-                            && server instanceof Inet6Address) servers.add(server);
-                }
-                if (servers.isEmpty()) {
-                    failProductCoreGeneration("vpn_dns_unavailable",
-                            "The selected underlay has no DNS server for protected VPN resolution");
-                    return;
-                }
-                vpnDnsServers = servers.toArray(new InetAddress[0]);
-                vpnDnsUnderlay = underlay.network;
-            }
-            pendingVpnTunSession = establishPacketAdapterSession(adapter, vpnDnsServers);
-            if (adapter.requiresVpnPlatformSession && pendingVpnTunSession == null) {
-                failProductCoreGeneration("vpn_tun_establish_failed", "VPN platform session is unavailable");
-                return;
-            }
-            if (vpnProductFlowStack) {
-                vpnDnsEstablishedUnderlay = vpnDnsUnderlay;
-                vpnDnsEstablishedServers = vpnDnsServers;
-                vpnDnsIpv6Enabled = adapter.enableIpv6;
-            }
-            if (selected == RuntimeProfile.ROOT && !installProductRootNfqueueHook()) {
-                failProductCoreGeneration("root_nfqueue_hook_install_failed",
-                        "Root NFQUEUE INPUT/OUTPUT hooks could not be installed");
-                return;
-            }
-            if (selected == RuntimeProfile.VPN && ((ENABLE_TEST_FAULTS && vpnGraphValidation) || vpnProductFlowStack)) {
-                if ((ENABLE_TEST_FAULTS && vpnHevValidation) || vpnProductFlowStack) {
-                    if (platformNetworkSnapshots == null || platformNetworkSnapshots.currentUnderlay() == null)
-                        throw new IOException("No subscribed underlay is available for Direct VPN handoff");
-                    final long brokerGeneration = generation;
-                    for (int shard = 0; shard < activeWorkerPlacement.ownerCount; ++shard) {
-                        vpnSocketBrokers[shard] = VpnSocketBroker.start(this, runtime.getPath(), generation, shard,
-                                ENABLE_TEST_FAULTS && hevUnknownContext,
-                                () -> enqueueLifecycle(() -> {
-                                    if (generation == brokerGeneration
-                                            && ((ENABLE_TEST_FAULTS && vpnHevValidation) || vpnProductFlowStack)
-                                            && currentMayBeActive()) {
-                                        failProductCoreGeneration("vpn_socket_broker_failed",
-                                                "Native socket authorization channel failed");
-                                    }
-                                }));
+            } else {
+                VpnCaptureSession.StartResult capture = vpnCapture.start(
+                        underlayNetworkTracker, runtime, session, generation,
+                        activeWorkerPlacement.ownerCount, adapter.enableIpv6, vpnPacketProfile.mtu,
+                        vpnProductFlowStack, vpnGraphValidation, vpnHevValidation,
+                        hevUnknownContext, hevUnknownIdentity, vpnFaultMode, this::enqueueVpnBrokerFailure);
+                if (capture.status == null) {
+                    if (capture.establishFailed) {
+                        failSelectedProfileWithoutRuntime(capture.code, capture.message);
+                        failProductCoreGeneration("vpn_tun_establish_failed", "VPN platform session is unavailable");
+                    } else {
+                        failProductCoreGeneration(capture.code, capture.message);
                     }
-                    final VpnSocketBroker[] generationBrokers = vpnSocketBrokers.clone();
-                    platformNetworkSnapshots.setUnderlayListener((selectedUnderlay, invalidatedEpoch) -> {
-                        for (VpnSocketBroker broker : generationBrokers)
-                            if (broker != null) broker.updateUnderlay(selectedUnderlay, invalidatedEpoch);
-                    });
-                    if (vpnProductFlowStack) {
-                        for (int owner = 0; owner < activeWorkerPlacement.ownerCount; ++owner) {
-                            vpnUidBrokers[owner] = VpnUidBroker.start(this, runtime.getPath(),
-                                    generation, owner,
-                                    () -> enqueueLifecycle(() -> {
-                                        if (generation == brokerGeneration && vpnProductFlowStack
-                                                && currentMayBeActive()) {
-                                            failProductCoreGeneration("vpn_uid_broker_failed",
-                                                    "Android application identity channel failed");
-                                        }
-                                    }));
-                        }
-                    }
-                }
-                vpnTunSession = pendingVpnTunSession;
-                pendingVpnTunSession = null;
-                if (vpnTunSession == null) throw new IOException("TUN validation session missing");
-                if (ENABLE_TEST_FAULTS && !hevUnknownIdentity && !vpnProductFlowStack) {
-                    RuntimeDebugFaultHooks.attach(runtime.getPath(), generation,
-                            vpnTunSession.releaseFd(), getApplicationInfo().uid);
-                } else {
-                    NativeTunFdClient.attachUnknownIdentity(runtime.getPath(), generation, vpnTunSession.releaseFd());
-                }
-                closeVpnTunSessionAfterNativeHandoff();
-                status = session.query();
-                if (status.vpnTunFdAttached != 1
-                        || status.adapterAvailable != vpnProductFlowStack
-                        || status.protectionRunning != vpnProductFlowStack) {
-                    throw new IOException("TUN graph handoff/readiness mismatch");
-                }
-            } else if (selected == RuntimeProfile.VPN) {
-                resetVpnDirectUnderlaySnapshot();
-                vpnTunSession = pendingVpnTunSession;
-                pendingVpnTunSession = null;
-                if (!attachVpnTunSessionForProductCore(vpnTunSession)) {
-                    failProductCoreGeneration("vpn_tun_control_attach_failed",
-                            "VPN ProductCore TUN fd handoff failed");
                     return;
                 }
-                UnderlayNetwork directUnderlay = UnderlayNetwork.select(this);
-                if (!directUnderlay.available) {
-                    failProductCoreGeneration(directUnderlay.errorCode,
-                            directUnderlay.errorMessage);
-                    return;
-                }
-                vpnDirectUnderlayEpoch = directUnderlay.networkHandle;
-                vpnDirectUnderlayTransport = directUnderlay.transport;
-                vpnDirectUnderlayNetworkHandle = directUnderlay.networkHandle;
-                appendLog("vpn_direct_underlay_snapshot=ok epoch="
-                        + vpnDirectUnderlayEpoch + " transport="
-                        + vpnDirectUnderlayTransport + " networkHandle="
-                        + vpnDirectUnderlayNetworkHandle);
-                VpnDirectUdp4TransportSession.StartResult direct =
-                        VpnDirectUdp4TransportSession.start(this, directUnderlay);
-                if (!direct.ok) {
-                    failProductCoreGeneration(direct.errorCode,
-                            direct.errorMessage);
-                    return;
-                }
-                vpnDirectUdp4Session = direct.session;
-                vpnDirectUdp4NetworkHandle = direct.networkHandle;
-                appendLog("vpn_direct_udp4_transport=ok networkHandle="
-                        + direct.networkHandle);
-                VpnDirectUdp6TransportSession.StartResult udp6Direct =
-                        VpnDirectUdp6TransportSession.start(this, directUnderlay);
-                if (!udp6Direct.ok) {
-                    failProductCoreGeneration(udp6Direct.errorCode,
-                            udp6Direct.errorMessage);
-                    return;
-                }
-                vpnDirectUdp6Session = udp6Direct.session;
-                vpnDirectUdp6NetworkHandle = udp6Direct.networkHandle;
-                appendLog("vpn_direct_udp6_transport=ok networkHandle="
-                        + udp6Direct.networkHandle);
-                VpnDirectTcp4TransportSession.StartResult tcp4Direct =
-                        VpnDirectTcp4TransportSession.start(this, directUnderlay);
-                if (!tcp4Direct.ok) {
-                    failProductCoreGeneration(tcp4Direct.errorCode,
-                            tcp4Direct.errorMessage);
-                    return;
-                }
-                vpnDirectTcp4Session = tcp4Direct.session;
-                vpnDirectTcp4NetworkHandle = tcp4Direct.networkHandle;
-                appendLog("vpn_direct_tcp4_transport=ok sockets="
-                        + tcp4Direct.socketCount + " networkHandle="
-                        + tcp4Direct.networkHandle);
-                VpnDirectTcp6TransportSession.StartResult tcp6Direct =
-                        VpnDirectTcp6TransportSession.start(this, directUnderlay);
-                if (!tcp6Direct.ok) {
-                    failProductCoreGeneration(tcp6Direct.errorCode,
-                            tcp6Direct.errorMessage);
-                    return;
-                }
-                vpnDirectTcp6Session = tcp6Direct.session;
-                vpnDirectTcp6NetworkHandle = tcp6Direct.networkHandle;
-                appendLog("vpn_direct_tcp6_transport=ok sockets="
-                        + tcp6Direct.socketCount + " networkHandle="
-                        + tcp6Direct.networkHandle);
-                closeVpnTunSessionAfterNativeHandoff();
-                status = waitForVpnAdapterReadyAfterHandoff(session, adapter);
-                if (status == null) {
-                    failProductCoreGeneration(productCoreConnectFailureCode.isEmpty()
-                                    ? "product_adapter_readiness_mismatch"
-                                    : productCoreConnectFailureCode,
-                            productCoreConnectFailureMessage.isEmpty()
-                                    ? "VPN ProductCore adapter did not become ready after fd handoff"
-                                    : productCoreConnectFailureMessage);
-                    return;
-                }
+                status = capture.status;
             }
-            if (!s187WorkerCoreConfigMatches(status)) {
+            if (!VppProcessSupervisor.workerCoreConfigMatches(status, activeWorkerPlacement, activeProfile)) {
                 failProductCoreGeneration("worker_placement_mismatch",
                         "VPP worker placement differs from the requested CPU order");
                 return;
             }
-            android.content.SharedPreferences.Editor placementEdit =
-                    getSharedPreferences("worker-placement", MODE_PRIVATE).edit()
-                    .putString("workerCpuIds", activeWorkerPlacement.encode());
-            if (activeProfile == RuntimeProfile.VPN)
-                placementEdit.putString("tunIoCpuId", Integer.toString(activeTunIoCpuId));
-            if (!placementEdit.commit()) {
+            if (!placementPreferences.persist(activeProfile, activeWorkerPlacement, activeTunIoCpuId)) {
                 failProductCoreGeneration("worker_placement_persistence_failed",
                         "Validated worker placement could not be persisted");
                 return;
@@ -1436,48 +1001,20 @@ public final class RuntimeService extends VpnService {
                     + " api=" + status.apiIdentity + " adapter=" + adapter.adapterName
                     + " protection=" + status.protectionRunning);
         } catch (Exception error) {
-            closeVpnTunSessionQuietly(pendingVpnTunSession);
-            failProductCoreGeneration("runtime_start_failed", messageOf(error));
+            failProductCoreGeneration(startErrorCode("runtime_start_failed"), messageOf(error));
         }
     }
 
-    /** A policy error is repairable; timeout/control/Adapter faults are not policy errors. */
-    private RuntimeControlNative.Status awaitInitialPolicy(RuntimeControlNative.Session session,
-                                                           Process process) throws InterruptedException {
-        for (int attempt = 0; attempt < HEALTH_ATTEMPTS; ++attempt) {
-            if (process == null || !process.isAlive() || session == null || !session.isConnected()) {
-                failProductCoreGeneration("product_core_session_missing", "Management runtime is unavailable");
-                return null;
+    private void enqueueVpnBrokerFailure(long brokerGeneration, boolean identity) {
+        enqueueLifecycle(() -> {
+            boolean expected = identity ? vpnProductFlowStack
+                    : (ENABLE_TEST_FAULTS && vpnHevValidation) || vpnProductFlowStack;
+            if (generation == brokerGeneration && expected && currentMayBeActive()) {
+                failProductCoreGeneration(identity ? "vpn_uid_broker_failed" : "vpn_socket_broker_failed",
+                        identity ? "Android application identity channel failed"
+                                 : "Native socket authorization channel failed");
             }
-            RuntimeControlNative.Status status = session.query();
-            String validation = validateProductManagement(status);
-            if (!validation.isEmpty()) {
-                failProductCoreGeneration(validation, "Management status validation failed");
-                return null;
-            }
-            RuleConfiguration.CompleteStatus config = session.completeRuleConfig(0, 0L, new long[0]);
-            if (config.transportCode != 0 || config.generation != generation) {
-                failProductCoreGeneration("product_core_query_failed", "Rule configuration query failed");
-                return null;
-            }
-            if (config.activeRevision == 0 && (config.compileError != 0 || config.saveError != 0)) {
-                publishProductManagement(status, config);
-                return null;
-            }
-            ProductPacketAdapterContract adapter = ProductPacketAdapterContract.forProfile(activeProfile);
-            if (config.activeRevision != 0 && status.policyActiveRevision == config.activeRevision
-                    && status.adapterAvailable == adapter.adapterReadyOnStart
-                    && status.productGraphEnabled != 0) return status;
-            Thread.sleep(HEALTH_RETRY_MILLIS);
-        }
-        failProductCoreGeneration("product_adapter_readiness_mismatch",
-                "Policy or Adapter startup did not become ready");
-        return null;
-    }
-
-    private String validateProductManagement(RuntimeControlNative.Status status) {
-        return ProductCoreLifecycle.validateManagement(generation, productArtifactId,
-                productApiIdentity, productVppRevision, productAbiVersion, productApiVersion, status);
+        });
     }
 
     private void publishProductManagement(RuntimeControlNative.Status status,
@@ -1491,153 +1028,13 @@ public final class RuntimeService extends VpnService {
                 code, config.activeRevision == 0 ? "VPP source configuration requires correction"
                         : "Policy ready; start to enable platform capture", true,
                 ProductCoreLifecycle.UNKNOWN_PID, generation, System.currentTimeMillis(), false));
-        writeStartupReadiness(status, config);
-    }
-
-    private void writeStartupReadiness(RuntimeControlNative.Status status,
-                                       RuleConfiguration.CompleteStatus config) {
-        writeBestEffortEvidenceFile("product-state/startup-readiness.properties",
-                "generation=" + generation + "\nmanagementReady=" + validateProductManagement(status).isEmpty()
-                + "\npolicyReady=" + (config.activeRevision != 0)
-                + "\nadapterReady=" + status.adapterAvailable
-                + "\ncaptureStarted=" + productCaptureStarted
-                + "\nprotectionRunning=" + (productCaptureStarted && status.protectionRunning)
-                + "\nsavedRevision=" + Long.toUnsignedString(config.savedRevision)
-                + "\nactiveRevision=" + Long.toUnsignedString(config.activeRevision)
-                + "\nsaveError=" + config.saveError + "\ncompileError=" + config.compileError + "\n");
-    }
-
-    /**
-     * Keep the executable and startup config identical across profiles. Only
-     * Root crosses the privilege boundary; VPN/core-only remains a direct
-     * app-UID VPP child with no Root NFQUEUE capability.
-    */
-    private ProcessBuilder buildProductCoreProcessBuilder(
-            File vpp, File nativeDir, File currentProfile, RuntimeProfile profile,
-            ProductCoreOwner.OwnerRecord owner) {
-        File startup = new File(currentProfile, "startup.conf");
-        if (profile == RuntimeProfile.ROOT) {
-            File runtime = new File(currentProfile, "runtime");
-            File svm = new File(currentProfile, "shm");
-            String command = "export LD_LIBRARY_PATH=" + shellQuote(nativeDir.getPath())
-                    + "; export SAKAMOTO_PRODUCT_GENERATION="
-                    + shellQuote(Long.toString(owner.generation))
-                    + "; export SAKAMOTO_VPP_OWNER_TOKEN=" + shellQuote(owner.token)
-                    + "; export SAKAMOTO_VPP_SVM_DIR=" + shellQuote(svm.getPath())
-                    + "; export SAKAMOTO_VPP_RUNTIME_DIR=" + shellQuote(runtime.getPath())
-                    + "; export SAKAMOTO_RULE_CONFIG_PATH="
-                    + shellQuote(new File(getFilesDir(), "rule-configuration/rules.conf").getAbsolutePath())
-                    + "; export SAKAMOTO_RUNTIME_PROFILE=" + shellQuote(profile.wireName)
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE=\"176\""
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES="
-                    + shellQuote(PRODUCT_ROOT_NFQUEUE_LANES)
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID="
-                    + shellQuote(Integer.toString(getApplicationInfo().uid))
-                    + (ENABLE_TEST_FAULTS ? RuntimeDebugFaultHooks.rootExports(this) : "")
-                    + "; exec " + shellQuote(vpp.getPath()) + " -c "
-                    + shellQuote(startup.getPath());
-            return new ProcessBuilder(SU_PATH, "0", "sh", "-c", command);
-        }
-        return new ProcessBuilder(vpp.getPath(), "-c", startup.getPath());
-    }
-
-    private RuntimeControlNative.Session connectProductCoreSession(
-            File socket, Process process, ProductPacketAdapterContract adapter)
-            throws InterruptedException {
-        RuntimeControlNative.Session session = null;
-        for (int attempt = 0; attempt < HEALTH_ATTEMPTS; attempt++) {
-            if (!ProductCoreLifecycle.canRetryConnection(
-                    stopRequested, process.isAlive(), attempt, HEALTH_ATTEMPTS)) {
-                if (session != null) {
-                    session.close();
-                }
-                return null;
-            }
-            if (session != null && session.isConnected()) {
-                RuntimeControlNative.Status status = session.query();
-                String validation;
-                if (status != null && status.code != 0) {
-                    validation = ProductCoreLifecycle.failureCode(status);
-                } else {
-                    validation = ProductCoreLifecycle.validateManagement(generation, productArtifactId,
-                            productApiIdentity, productVppRevision, productAbiVersion,
-                            productApiVersion, status);
-                }
-                if (validation.isEmpty()) {
-                    return session;
-                }
-                if (!validation.isEmpty()
-                        && !"product_core_not_ready".equals(validation)) {
-                    appendProductCoreValidationFailureLog(validation, status);
-                    productCoreConnectFailureCode = validation;
-                    productCoreConnectFailureMessage = status == null
-                            ? validation : status.errorDetail;
-                }
-                if (!ProductCoreLifecycle.isRetryableStartupReadinessFailure(validation)
-                        || !ProductCoreLifecycle.shouldKeepSessionForReadinessRetry(
-                                validation, session.isConnected())) {
-                    session.close();
-                    session = null;
-                    if (!ProductCoreLifecycle.isRetryableStartupReadinessFailure(validation)) {
-                        return null;
-                    }
-                }
-            } else if (socket.exists()) {
-                if (adapter.requiresRootAuthorization) {
-                    // The Root Product VPP owns socksvr creation. This is a
-                    // bounded control-plane permission handoff only; packet
-                    // ownership remains in the VPP-native Adapter.
-                    runRootCommand("chmod 0666 " + shellQuote(socket.getPath()), 2L);
-                }
-                session = RuntimeControlNative.connect(socket.getPath(), generation);
-                RuntimeControlNative.Status status = session.lastStatus();
-                String validation;
-                if (!session.isConnected() || (status != null && status.code != 0)) {
-                    validation = ProductCoreLifecycle.failureCode(status);
-                } else {
-                    validation = ProductCoreLifecycle.validateManagement(generation, productArtifactId,
-                            productApiIdentity, productVppRevision, productAbiVersion,
-                            productApiVersion, status);
-                }
-                if (session.isConnected() && validation.isEmpty()) {
-                    return session;
-                }
-                boolean startupTransportRace = !session.isConnected()
-                        && process.isAlive()
-                        && ProductCoreLifecycle.isRetryableStartupTransportFailure(validation);
-                if (!validation.isEmpty()
-                        && !"product_core_not_ready".equals(validation)
-                        && !startupTransportRace) {
-                    appendProductCoreValidationFailureLog(validation, status);
-                    productCoreConnectFailureCode = validation;
-                    productCoreConnectFailureMessage = status == null
-                            ? validation : status.errorDetail;
-                }
-                if (!ProductCoreLifecycle.isRetryableStartupReadinessFailure(validation)
-                        && !startupTransportRace) {
-                    session.close();
-                    session = null;
-                    return null;
-                }
-                if (!ProductCoreLifecycle.shouldKeepSessionForReadinessRetry(
-                        validation, session.isConnected())) {
-                    session.close();
-                    session = null;
-                }
-            }
-            Thread.sleep(HEALTH_RETRY_MILLIS);
-        }
-        if (session != null) {
-            session.close();
-        }
-        return null;
     }
 
     private void queryProductCoreRuntime() {
         if (productCoreQueryBlockedByErrorLatch()) {
             return;
         }
-        Process process = vppProcess;
+        Process process = this.vpp.process();
         RuntimeControlNative.Session session = productCoreSession;
         if (process == null || !process.isAlive()) {
             if (stopRequested || (snapshot != null
@@ -1654,7 +1051,7 @@ public final class RuntimeService extends VpnService {
             return;
         }
         RuntimeControlNative.Status status = session.query();
-        String managementValidation = validateProductManagement(status);
+        String managementValidation = readiness.validateManagement(generation, status);
         if (!managementValidation.isEmpty()) {
             failProductCoreGeneration(managementValidation, "Management query failed");
             return;
@@ -1671,68 +1068,21 @@ public final class RuntimeService extends VpnService {
         ProductPacketAdapterContract adapter =
                 ProductPacketAdapterContract.forProfile(activeProfile);
         String validation;
-            if (status != null && status.code != 0) {
-                validation = ProductCoreLifecycle.failureCode(status);
-            } else {
-                validation = ProductCoreLifecycle.validate(generation, productArtifactId,
-                        productApiIdentity, productVppRevision, productAbiVersion,
-                        productApiVersion, status, adapter.adapterReadyAfterHandoff
-                                && (!ENABLE_TEST_FAULTS || !vpnGraphValidation));
-            }
-            if (!validation.isEmpty()) {
-                appendProductCoreValidationFailureLog(validation, status);
-                String detail = status == null || status.errorDetail.isEmpty()
-                        ? validation : status.errorDetail;
-                failProductCoreGeneration(validation, detail);
-                return;
-            }
-        publishProductCoreRunning(status, ProductCoreLifecycle.UNKNOWN_PID);
-        appendLog("product_core=query generation=" + generation + " api=" + status.apiIdentity);
-    }
-
-    private String validateRuntimePolicySnapshot(RuntimeControlNative.Status status) {
-        // Validate the VPP publication identity, not a retired Java compiler's
-        // TCP-only source shape. Rule conditions are VPP-owned and validated there.
-        if (status == null || status.code != 0 || status.policyLastApplyStatusCode != 0)
-            return "product_policy_apply_failed";
-        if (status.policyGeneration != generation || !status.policyGenerationMatch)
-            return "product_policy_generation_mismatch";
-        if (status.policyActiveRevision == 0L
-                || status.policyRequestedRevision != status.policyActiveRevision
-                || status.policyWorker0Revision != status.policyActiveRevision
-                || status.policyWorker1Revision != status.policyActiveRevision
-                || status.policyMixedRevision)
-            return "product_policy_revision_mismatch";
-        if (!status.policyArtifactMatch || status.policySnapshotHash == 0L
-                || status.policySnapshotIdentity == null
-                || !status.policySnapshotIdentity.startsWith("rule-config/1/"))
-            return "product_policy_snapshot_identity_mismatch";
-        if (!status.policyDefaultPass || status.policyGateClaimCount != 0
-                || status.policyL4RuleCount < 0 || status.policyL4RuleCount > RuleConfiguration.MAX_ACTIVE_RULES
-                || status.policySnapshotEmpty != (status.policyL4RuleCount == 0))
-            return "product_policy_snapshot_unsupported";
-        return "";
-    }
-
-    private void appendProductCoreValidationFailureLog(String validation,
-                                                       RuntimeControlNative.Status status) {
-        if (status == null) {
-            appendLog("product_core_validation_failed code=" + validation
-                    + " status=null");
+        if (status != null && status.code != 0) {
+            validation = ProductCoreLifecycle.failureCode(status);
+        } else {
+            validation = readiness.validateRunning(generation, status, adapter.adapterReadyAfterHandoff
+                            && (!ENABLE_TEST_FAULTS || !vpnGraphValidation));
+        }
+        if (!validation.isEmpty()) {
+            readiness.logValidationFailure(validation, status);
+            String detail = status == null || status.errorDetail.isEmpty()
+                    ? validation : status.errorDetail;
+            failProductCoreGeneration(validation, detail);
             return;
         }
-        appendLog("product_core_validation_failed code=" + validation
-                + " generation=" + status.generation
-                + " adapterAvailable=" + status.adapterAvailable
-                + " protectionRunning=" + status.protectionRunning
-                + " graphWorkerCount=" + status.productGraphWorkerCount
-                + " vppWorkerCount=" + status.productGraphVppWorkerCount
-                + " workerLayoutReady=" + status.productGraphWorkerLayoutReady
-                + " mainCore=" + status.productGraphVppMainCore
-                + " worker0Core=" + status.productGraphVppWorker0Core
-                + " worker1Core=" + status.productGraphVppWorker1Core
-                + " graphEnabled=" + status.productGraphEnabled
-                + " graphAccepting=" + status.productGraphAccepting);
+        publishProductCoreRunning(status, ProductCoreLifecycle.UNKNOWN_PID);
+        appendLog("product_core=query generation=" + generation + " api=" + status.apiIdentity);
     }
 
     private boolean publishProductCoreRunning(RuntimeControlNative.Status status, long pid) {
@@ -1742,7 +1092,6 @@ public final class RuntimeService extends VpnService {
             return true;
         }
         if (!productCaptureStarted || status.policyActiveRevision == 0L) return false;
-        writeStartupReadiness(status, productCoreSession.completeRuleConfig(0, 0L, new long[0]));
         ProductPacketAdapterContract adapter =
                 ProductPacketAdapterContract.forProfile(activeProfile);
         String adapterReadiness = status.adapterAvailable ? adapter.adapterName : RuntimeSnapshot.ADAPTER_UNAVAILABLE;
@@ -1757,34 +1106,19 @@ public final class RuntimeService extends VpnService {
                 new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                         () -> enqueueHealthyRootReset(healthyGeneration), 60000L);
             }
-            writeRootNfqueueStatus(status);
-            writeS187WorkerCoreGuardrailsStatus(status);
-            if (activeProfile == RuntimeProfile.VPN && ENABLE_TEST_FAULTS && vpnGraphValidation) {
-                writeBestEffortEvidenceFile("product-state/s213-tun-graph.properties",
-                        "generation=" + generation + "\nvalidation=true\n"
-                        + "tunAttached=" + status.vpnTunFdAttached + "\n"
-                        + "captured=" + status.vpnTunIngressPackets + "\n"
-                        + "adapterAvailable=" + status.adapterAvailable + "\n"
-                        + "protectionRunning=" + status.protectionRunning + "\n"
-                        + "uidSource=CONTROLLED_TEST_PROVIDER\n");
-                return true;
-            }
-            if (activeProfile == RuntimeProfile.VPN && vpnProductFlowStack) {
-                writeBestEffortEvidenceFile("product-state/vpn-product-ready.properties",
-                        "generation=" + generation + "\n"
-                        + "tunAttached=" + status.vpnTunFdAttached + "\n"
-                        + "adapterAvailable=" + status.adapterAvailable + "\n"
-                        + "protectionRunning=" + status.protectionRunning + "\n");
-                return true;
-            }
-            writeS180VpnUdp4DirectEgressStatus(status);
-            writeS181VpnTcp4DirectEgressStatus(status);
-            writeS182VpnUdp6DirectEgressStatus(status);
-            writeS183VpnTcp6DirectEgressStatus(status);
-            writeS184VpnNetworkEpochStatus(status);
-            writeS185VpnFaultRecoveryStatus(status);
         }
         return published;
+    }
+
+    private String startErrorCode(String code) {
+        return activeProfile == RuntimeProfile.ROOT && !rootCommandAvailable()
+                ? "root_authorization_required" : code;
+    }
+
+    private boolean rootAuthorizationErrorLatched() {
+        RuntimeSnapshot current = snapshot;
+        return current != null && RuntimeSnapshot.STATE_ERROR.equals(current.state)
+                && "root_authorization_required".equals(current.errorCode);
     }
 
     private boolean productCoreQueryBlockedByErrorLatch() {
@@ -1792,764 +1126,29 @@ public final class RuntimeService extends VpnService {
         return current != null
                 && RuntimeSnapshot.STATE_ERROR.equals(current.state)
                 && (!current.mayBeActive
-                || "cleanup_failed".equals(current.errorCode));
-    }
-
-    private void writeRootNfqueueStatus(RuntimeControlNative.Status status) {
-        if (activeProfile != RuntimeProfile.ROOT || status == null) {
-            return;
-        }
-        String text = "product.adapter_available=" + (status.adapterAvailable ? "1" : "0")
-                + "\nqueue_id=" + status.rootNfqueueQueueId
-                + "\nqueue_last=" + status.rootNfqueueQueueLast
-                + "\nqueue_range=" + status.rootNfqueueQueueId + "-"
-                + status.rootNfqueueQueueLast
-                + "\nlane_count=" + status.rootNfqueueLaneCount
-                + "\nready_lane_mask=" + status.rootNfqueueReadyLaneMask
-                + "\nhook=OUTPUT"
-                + "\nhooks=OUTPUT"
-                + "\nfamilies=IPv4"
-                + "\nprotocols=UDP"
-                + "\ngraph_scope=single-lane-primary-handoff"
-                + "\nroot_nfqueue_generation=" + status.rootNfqueueGeneration
-                + "\norigin_verdict_attempts=" + status.rootNfqueueVerdictAttempts
-                + "\ninternal_settlements=" + status.rootNfqueueInternalSettlements
-                + "\nbuffer_returns=" + status.rootNfqueueBufferReturns
-                + "\norigin_local_completions=" + status.rootNfqueueOriginLocalCompletions
-                + "\norigin_remote_completions=" + status.rootNfqueueOriginRemoteCompletions
-                + "\nlane0_verdict_attempts=" + status.rootNfqueueLane0VerdictAttempts
-                + "\nlane1_verdict_attempts=" + status.rootNfqueueLane1VerdictAttempts
-                + "\ninput_packets=" + status.rootNfqueueInputPackets
-                + "\noutput_packets=" + status.rootNfqueueOutputPackets
-                + "\nipv4_packets=" + status.rootNfqueueIpv4Packets
-                + "\nipv6_packets=" + status.rootNfqueueIpv6Packets
-                + "\ntcp_packets=" + status.rootNfqueueTcpPackets
-                + "\nudp_packets=" + status.rootNfqueueUdpPackets
-                + "\nuid_known_packets=" + status.rootNfqueueUidKnownPackets
-                + "\nuid_unknown_packets=" + status.rootNfqueueUidUnknownPackets
-                + "\nlast_ip_family=" + status.rootNfqueueLastIpFamily
-                + "\nlast_protocol=" + status.rootNfqueueLastProtocol
-                + "\nlast_hook=" + rootNfqueueHookName(status.rootNfqueueLastHook)
-                + "\nlast_hook_code=" + status.rootNfqueueLastHook
-                + "\nlast_uid_known=" + (status.rootNfqueueLastUidKnown != 0 ? "true" : "false")
-                + "\nlast_uid=" + status.rootNfqueueLastUid
-                + "\nlast_queue_id=" + status.rootNfqueueLastQueueId
-                + "\nlast_packet_id=" + status.rootNfqueueLastPacketId
-                + "\nfault_mode=" + (ENABLE_TEST_FAULTS ? rootNfqueueFaultMode : "")
-                + "\nverdict_succeeded=" + status.rootNfqueueVerdictSucceeded
-                + "\nverdict_failed_definite=" + status.rootNfqueueVerdictFailedDefinite
-                + "\nverdict_outcome_unknown=" + status.rootNfqueueVerdictOutcomeUnknown
-                + "\ningress_identity_missing=" + status.rootNfqueueIngressIdentityMissing
-                + "\ngraph_submit_fail_opens=" + status.rootNfqueueGraphSubmitFailOpens
-                + "\nnon_owner_bypasses=" + status.rootNfqueueNonOwnerBypasses
-                + "\nduplicate_completion_drops=" + status.rootNfqueueDuplicateCompletionDrops
-                + "\nstale_completion_drops=" + status.rootNfqueueStaleCompletionDrops
-                + "\ncontrolled_lan_response="
-                + (ENABLE_TEST_FAULTS ? RuntimeDebugFaultHooks.s176ControlledLanResponse(this) : "not_matched")
-                + "\n";
-        writeBestEffortEvidenceFile(S176_ROOT_NFQUEUE_OUTPUT_STATUS, text);
-        writeBestEffortEvidenceFile(S177_ROOT_NFQUEUE_MULTILANE_STATUS, text);
-        writeBestEffortEvidenceFile(S178_ROOT_NFQUEUE_MATRIX_STATUS, text);
-        writeBestEffortEvidenceFile(S179_ROOT_FAULT_RECOVERY_STATUS, text);
-    }
-
-    private void writeS180VpnUdp4DirectEgressStatus(RuntimeControlNative.Status status) {
-        if (activeProfile != RuntimeProfile.VPN || status == null) {
-            return;
-        }
-        String text = "product.adapter_available=" + (status.adapterAvailable ? "1" : "0")
-                + "\nadapter=" + ProductPacketAdapterContract.VPN_ADAPTER
-                + "\nadapterReadiness=" + RuntimeSnapshot.ADAPTER_UNAVAILABLE
-                + "\nprofile=vpn"
-                + "\ngeneration=" + status.generation
-                + "\npolicy_default_pass=1"
-                + "\nvpn_tun_fd_attached=" + status.vpnTunFdAttached
-                + "\nvpn_direct_udp4_socket_attached=" + status.vpnDirectUdp4SocketAttached
-                + "\nvpn_direct_udp4_protect_succeeded="
-                + status.vpnDirectUdp4ProtectSucceeded
-                + "\nvpn_direct_udp4_bind_succeeded="
-                + status.vpnDirectUdp4BindSucceeded
-                + "\nvpn_tun_ingress_packets=" + (status == null ? 0L
-                : status.vpnTunIngressPackets)
-                + "\nvpn_tun_udp4_tun_origin_packets="
-                + status.vpnTunUdp4TunOriginPackets
-                + "\nvpn_flow_stack_admissions=" + (status == null ? 0L
-                : status.vpnFlowStackAdmissions)
-                + "\nvpn_direct_udp4_send_succeeded="
-                + status.vpnDirectUdp4SendSucceeded
-                + "\nvpn_direct_udp4_transport_failed="
-                + status.vpnDirectUdp4TransportFailed
-                + "\nvpn_flow_stack_return_packets=" + status.vpnFlowStackReturnPackets
-                + "\nvpn_flow_stack_return_provenance_packets="
-                + (status == null ? 0L : status.vpnFlowStackReturnProvenancePackets)
-                + "\nvpn_tun_write_completions=" + (status == null ? 0L
-                : status.vpnTunWriteCompletions)
-                + "\nvpn_infrastructure_faults=" + (status == null ? 0L
-                : status.vpnInfrastructureFaults)
-                + "\nvpn_duplicate_or_stale_drops=" + (status == null ? 0L
-                : status.vpnDuplicateOrStaleDrops)
-                + "\ncontrolled_lan_response=" + s180ControlledLanResponse(status)
-                + "\n";
-        writeBestEffortEvidenceFile(S180_VPN_UDP4_DIRECT_EGRESS_STATUS, text);
-    }
-
-    private static String rootNfqueueHookName(int hook) {
-        if (hook == 1) {
-            return "INPUT";
-        }
-        if (hook == 3) {
-            return "OUTPUT";
-        }
-        return Integer.toString(hook);
-    }
-
-    private void writeS176RootNfqueueCleanupStatus(boolean clean) {
-        RuntimeProfile selected = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        if (selected != RuntimeProfile.ROOT) {
-            return;
-        }
-        writeBestEffortEvidenceFile(S176_ROOT_NFQUEUE_CLEANUP_STATUS,
-                "productRootNfqueueResidueClean=" + clean + "\n");
-    }
-
-    private String s180ControlledLanResponse(RuntimeControlNative.Status status) {
-        return status.vpnFlowStackReturnProvenancePackets > 0
-                && status.vpnTunWriteCompletions > 0
-                && status.vpnDirectUdp4TransportFailed == 0
-                ? "matched" : "not_matched";
-    }
-
-    private void writeS181VpnTcp4DirectEgressStatus(RuntimeControlNative.Status status) {
-        if (activeProfile != RuntimeProfile.VPN || status == null) {
-            return;
-        }
-        RuntimeControlFdClient.AttachResult nativeStatus = RuntimeControlFdClient.callJson(
-                181, "VPN_TUN.STATUS", new JSONObject());
-        JSONObject result = nativeStatus.ok ? nativeStatus.result : new JSONObject();
-        long returnPackets = result.optLong("vpnDirectTcp4ReturnPackets", 0L);
-        long tunWrites = result.optLong("vpnDirectTcp4TunWriteCompletions", 0L);
-        String text = "product.adapter_available=" + (status.adapterAvailable ? "1" : "0")
-                + "\nadapter=" + ProductPacketAdapterContract.VPN_ADAPTER
-                + "\nadapterReadiness=" + RuntimeSnapshot.ADAPTER_UNAVAILABLE
-                + "\nprofile=vpn"
-                + "\ngeneration=" + status.generation
-                + "\npolicy_default_pass=1"
-                + "\nvpn_tun_fd_attached=" + status.vpnTunFdAttached
-                + "\nvpn_direct_tcp4_status_available=" + (nativeStatus.ok ? "1" : "0")
-                + "\nvpn_direct_tcp4_socket_attached="
-                + result.optLong("vpnDirectTcp4SocketAttached", 0L)
-                + "\nvpn_direct_tcp4_protect_succeeded="
-                + result.optLong("vpnDirectTcp4ProtectSucceeded", 0L)
-                + "\nvpn_direct_tcp4_bind_succeeded="
-                + result.optLong("vpnDirectTcp4BindSucceeded", 0L)
-                + "\nvpn_tun_ingress_packets=" + (status == null ? 0L
-                : status.vpnTunIngressPackets)
-                + "\nvpn_tun_tcp4_tun_origin_packets="
-                + result.optLong("vpnTunTcp4TunOriginPackets", 0L)
-                + "\nvpn_flow_stack_admissions=" + (status == null ? 0L
-                : status.vpnFlowStackAdmissions)
-                + "\nvpn_direct_tcp4_connect_attempts="
-                + result.optLong("vpnDirectTcp4ConnectAttempts", 0L)
-                + "\nvpn_direct_tcp4_connect_succeeded="
-                + result.optLong("vpnDirectTcp4ConnectSucceeded", 0L)
-                + "\nvpn_direct_tcp4_payload_bytes_from_tun="
-                + result.optLong("vpnDirectTcp4PayloadBytesFromTun", 0L)
-                + "\nvpn_direct_tcp4_socket_write_completions="
-                + result.optLong("vpnDirectTcp4SocketWriteCompletions", 0L)
-                + "\nvpn_direct_tcp4_socket_read_packets="
-                + result.optLong("vpnDirectTcp4SocketReadPackets", 0L)
-                + "\nvpn_direct_tcp4_return_packets=" + returnPackets
-                + "\nvpn_direct_tcp4_tun_write_completions=" + tunWrites
-                + "\nvpn_direct_tcp4_transport_failed="
-                + result.optLong("vpnDirectTcp4TransportFailed", 0L)
-                + "\nvpn_direct_tcp4_close_completions="
-                + result.optLong("vpnDirectTcp4CloseCompletions", 0L)
-                + "\nvpn_direct_tcp4_last_errno="
-                + result.optLong("vpnDirectTcp4LastErrno", 0L)
-                + "\nvpn_flow_stack_return_provenance_packets="
-                + (status == null ? 0L : status.vpnFlowStackReturnProvenancePackets)
-                + "\nvpn_tun_write_completions=" + (status == null ? 0L
-                : status.vpnTunWriteCompletions)
-                + "\nvpn_infrastructure_faults=" + (status == null ? 0L
-                : status.vpnInfrastructureFaults)
-                + "\nvpn_duplicate_or_stale_drops=" + (status == null ? 0L
-                : status.vpnDuplicateOrStaleDrops)
-                + "\ncontrolled_lan_response="
-                + (returnPackets > 0 && tunWrites > 0 ? "matched" : "not_matched")
-                + "\n";
-        writeBestEffortEvidenceFile(S181_VPN_TCP4_DIRECT_EGRESS_STATUS, text);
-    }
-
-    private void writeS182VpnUdp6DirectEgressStatus(RuntimeControlNative.Status status) {
-        if (activeProfile != RuntimeProfile.VPN || status == null) {
-            return;
-        }
-        RuntimeControlFdClient.AttachResult nativeStatus = RuntimeControlFdClient.callJson(
-                182, "VPN_TUN.STATUS", new JSONObject());
-        JSONObject result = nativeStatus.ok ? nativeStatus.result : new JSONObject();
-        long returnPackets = result.optLong("vpnDirectUdp6ReturnPackets", 0L);
-        long tunWrites = result.optLong("vpnDirectUdp6TunWriteCompletions", 0L);
-        long transportFailed = result.optLong("vpnDirectUdp6TransportFailed", 0L);
-        String text = "product.adapter_available=" + (status.adapterAvailable ? "1" : "0")
-                + "\nadapter=" + ProductPacketAdapterContract.VPN_ADAPTER
-                + "\nadapterReadiness=" + RuntimeSnapshot.ADAPTER_UNAVAILABLE
-                + "\nprofile=vpn"
-                + "\ngeneration=" + status.generation
-                + "\npolicy_default_pass=1"
-                + "\nvpn_tun_fd_attached=" + status.vpnTunFdAttached
-                + "\nvpn_direct_udp6_status_available=" + (nativeStatus.ok ? "1" : "0")
-                + "\nvpn_direct_udp6_socket_attached="
-                + result.optLong("vpnDirectUdp6SocketAttached", 0L)
-                + "\nvpn_direct_udp6_protect_succeeded="
-                + result.optLong("vpnDirectUdp6ProtectSucceeded", 0L)
-                + "\nvpn_direct_udp6_bind_succeeded="
-                + result.optLong("vpnDirectUdp6BindSucceeded", 0L)
-                + "\nvpn_tun_ingress_packets=" + (status == null ? 0L
-                : status.vpnTunIngressPackets)
-                + "\nvpn_tun_udp6_tun_origin_packets="
-                + result.optLong("vpnTunUdp6TunOriginPackets", 0L)
-                + "\nvpn_flow_stack_admissions=" + (status == null ? 0L
-                : status.vpnFlowStackAdmissions)
-                + "\nvpn_direct_udp6_send_succeeded="
-                + result.optLong("vpnDirectUdp6SendSucceeded", 0L)
-                + "\nvpn_direct_udp6_return_packets=" + returnPackets
-                + "\nvpn_direct_udp6_tun_write_completions=" + tunWrites
-                + "\nvpn_direct_udp6_transport_failed=" + transportFailed
-                + "\nvpn_flow_stack_return_provenance_packets="
-                + (status == null ? 0L : status.vpnFlowStackReturnProvenancePackets)
-                + "\nvpn_tun_write_completions=" + (status == null ? 0L
-                : status.vpnTunWriteCompletions)
-                + "\nvpn_infrastructure_faults=" + (status == null ? 0L
-                : status.vpnInfrastructureFaults)
-                + "\nvpn_duplicate_or_stale_drops=" + (status == null ? 0L
-                : status.vpnDuplicateOrStaleDrops)
-                + "\ncontrolled_lan_response="
-                + (returnPackets > 0 && tunWrites > 0 && transportFailed == 0
-                ? "matched" : "not_matched")
-                + "\n";
-        writeBestEffortEvidenceFile(S182_VPN_UDP6_DIRECT_EGRESS_STATUS, text);
-    }
-
-    private void writeS183VpnTcp6DirectEgressStatus(RuntimeControlNative.Status status) {
-        if (activeProfile != RuntimeProfile.VPN || status == null) {
-            return;
-        }
-        RuntimeControlFdClient.AttachResult nativeStatus = RuntimeControlFdClient.callJson(
-                183, "VPN_TUN.STATUS", new JSONObject());
-        JSONObject result = nativeStatus.ok ? nativeStatus.result : new JSONObject();
-        long returnPackets = result.optLong("vpnDirectTcp6ReturnPackets", 0L);
-        long tunWrites = result.optLong("vpnDirectTcp6TunWriteCompletions", 0L);
-        long transportFailed = result.optLong("vpnDirectTcp6TransportFailed", 0L);
-        String text = "product.adapter_available=" + (status.adapterAvailable ? "1" : "0")
-                + "\nadapter=" + ProductPacketAdapterContract.VPN_ADAPTER
-                + "\nadapterReadiness=" + RuntimeSnapshot.ADAPTER_UNAVAILABLE
-                + "\nprofile=vpn"
-                + "\ngeneration=" + status.generation
-                + "\npolicy_default_pass=1"
-                + "\nvpn_tun_fd_attached=" + status.vpnTunFdAttached
-                + "\nvpn_direct_tcp6_status_available=" + (nativeStatus.ok ? "1" : "0")
-                + "\nvpn_direct_tcp6_socket_attached="
-                + result.optLong("vpnDirectTcp6SocketAttached", 0L)
-                + "\nvpn_direct_tcp6_protect_succeeded="
-                + result.optLong("vpnDirectTcp6ProtectSucceeded", 0L)
-                + "\nvpn_direct_tcp6_bind_succeeded="
-                + result.optLong("vpnDirectTcp6BindSucceeded", 0L)
-                + "\nvpn_tun_ingress_packets=" + (status == null ? 0L
-                : status.vpnTunIngressPackets)
-                + "\nvpn_tun_tcp6_tun_origin_packets="
-                + result.optLong("vpnTunTcp6TunOriginPackets", 0L)
-                + "\nvpn_flow_stack_admissions=" + (status == null ? 0L
-                : status.vpnFlowStackAdmissions)
-                + "\nvpn_direct_tcp6_connect_attempts="
-                + result.optLong("vpnDirectTcp6ConnectAttempts", 0L)
-                + "\nvpn_direct_tcp6_connect_succeeded="
-                + result.optLong("vpnDirectTcp6ConnectSucceeded", 0L)
-                + "\nvpn_direct_tcp6_payload_bytes_from_tun="
-                + result.optLong("vpnDirectTcp6PayloadBytesFromTun", 0L)
-                + "\nvpn_direct_tcp6_socket_write_completions="
-                + result.optLong("vpnDirectTcp6SocketWriteCompletions", 0L)
-                + "\nvpn_direct_tcp6_socket_read_packets="
-                + result.optLong("vpnDirectTcp6SocketReadPackets", 0L)
-                + "\nvpn_direct_tcp6_return_packets=" + returnPackets
-                + "\nvpn_direct_tcp6_tun_write_completions=" + tunWrites
-                + "\nvpn_direct_tcp6_transport_failed=" + transportFailed
-                + "\nvpn_direct_tcp6_close_completions="
-                + result.optLong("vpnDirectTcp6CloseCompletions", 0L)
-                + "\nvpn_direct_tcp6_last_errno="
-                + result.optLong("vpnDirectTcp6LastErrno", 0L)
-                + "\nvpn_flow_stack_return_provenance_packets="
-                + (status == null ? 0L : status.vpnFlowStackReturnProvenancePackets)
-                + "\nvpn_tun_write_completions=" + (status == null ? 0L
-                : status.vpnTunWriteCompletions)
-                + "\nvpn_infrastructure_faults=" + (status == null ? 0L
-                : status.vpnInfrastructureFaults)
-                + "\nvpn_duplicate_or_stale_drops=" + (status == null ? 0L
-                : status.vpnDuplicateOrStaleDrops)
-                + "\ncontrolled_lan_response="
-                + (returnPackets > 0 && tunWrites > 0 && transportFailed == 0
-                ? "matched" : "not_matched")
-                + "\n";
-        writeBestEffortEvidenceFile(S183_VPN_TCP6_DIRECT_EGRESS_STATUS, text);
-    }
-
-    private void writeS184VpnNetworkEpochStatus(RuntimeControlNative.Status status) {
-        if (activeProfile != RuntimeProfile.VPN || status == null) {
-            return;
-        }
-        RuntimeControlFdClient.AttachResult nativeStatus = RuntimeControlFdClient.callJson(
-                184, "VPN_TUN.STATUS", new JSONObject());
-        JSONObject result = nativeStatus.ok ? nativeStatus.result : new JSONObject();
-        boolean handlesConsistent = vpnDirectUdp4NetworkHandle >= 0
-                && vpnDirectUdp4NetworkHandle == vpnDirectUdp6NetworkHandle
-                && vpnDirectUdp4NetworkHandle == vpnDirectTcp4NetworkHandle
-                && vpnDirectUdp4NetworkHandle == vpnDirectTcp6NetworkHandle;
-        String text = "product.adapter_available=" + (status.adapterAvailable ? "1" : "0")
-                + "\nadapter=" + ProductPacketAdapterContract.VPN_ADAPTER
-                + "\nadapterReadiness=" + RuntimeSnapshot.ADAPTER_UNAVAILABLE
-                + "\nprofile=vpn"
-                + "\ngeneration=" + status.generation
-                + "\nnetwork_context_snapshot=explicit_underlay_at_socket_creation"
-                + "\nset_underlying_networks=explicit_bound_underlay"
-                + "\nvpn_direct_underlay_epoch=" + vpnDirectUnderlayEpoch
-                + "\nvpn_direct_underlay_transport=" + vpnDirectUnderlayTransport
-                + "\nvpn_direct_underlay_network_handle=" + vpnDirectUnderlayNetworkHandle
-                + "\nvpn_direct_udp4_network_handle=" + vpnDirectUdp4NetworkHandle
-                + "\nvpn_direct_udp6_network_handle=" + vpnDirectUdp6NetworkHandle
-                + "\nvpn_direct_tcp4_network_handle=" + vpnDirectTcp4NetworkHandle
-                + "\nvpn_direct_tcp6_network_handle=" + vpnDirectTcp6NetworkHandle
-                + "\nvpn_direct_underlay_handles_consistent=" + handlesConsistent
-                + "\nvpn_tun_fd_attached=" + status.vpnTunFdAttached
-                + "\nvpn_direct_udp4_socket_attached="
-                + result.optLong("vpnDirectUdp4SocketAttached", 0L)
-                + "\nvpn_direct_udp4_protect_succeeded="
-                + result.optLong("vpnDirectUdp4ProtectSucceeded", 0L)
-                + "\nvpn_direct_udp4_bind_succeeded="
-                + result.optLong("vpnDirectUdp4BindSucceeded", 0L)
-                + "\nvpn_direct_udp6_socket_attached="
-                + result.optLong("vpnDirectUdp6SocketAttached", 0L)
-                + "\nvpn_direct_udp6_protect_succeeded="
-                + result.optLong("vpnDirectUdp6ProtectSucceeded", 0L)
-                + "\nvpn_direct_udp6_bind_succeeded="
-                + result.optLong("vpnDirectUdp6BindSucceeded", 0L)
-                + "\nvpn_direct_tcp4_socket_attached="
-                + result.optLong("vpnDirectTcp4SocketAttached", 0L)
-                + "\nvpn_direct_tcp4_protect_succeeded="
-                + result.optLong("vpnDirectTcp4ProtectSucceeded", 0L)
-                + "\nvpn_direct_tcp4_bind_succeeded="
-                + result.optLong("vpnDirectTcp4BindSucceeded", 0L)
-                + "\nvpn_direct_tcp6_socket_attached="
-                + result.optLong("vpnDirectTcp6SocketAttached", 0L)
-                + "\nvpn_direct_tcp6_protect_succeeded="
-                + result.optLong("vpnDirectTcp6ProtectSucceeded", 0L)
-                + "\nvpn_direct_tcp6_bind_succeeded="
-                + result.optLong("vpnDirectTcp6BindSucceeded", 0L)
-                + "\nvpn_tun_udp4_tun_origin_packets="
-                + result.optLong("vpnTunUdp4TunOriginPackets", 0L)
-                + "\nvpn_tun_udp6_tun_origin_packets="
-                + result.optLong("vpnTunUdp6TunOriginPackets", 0L)
-                + "\nvpn_tun_tcp4_tun_origin_packets="
-                + result.optLong("vpnTunTcp4TunOriginPackets", 0L)
-                + "\nvpn_tun_tcp6_tun_origin_packets="
-                + result.optLong("vpnTunTcp6TunOriginPackets", 0L)
-                + "\nvpn_direct_udp4_send_succeeded="
-                + result.optLong("vpnDirectUdp4SendSucceeded", 0L)
-                + "\nvpn_direct_udp4_transport_failed="
-                + status.vpnDirectUdp4TransportFailed
-                + "\nvpn_direct_udp6_send_succeeded="
-                + result.optLong("vpnDirectUdp6SendSucceeded", 0L)
-                + "\nvpn_direct_udp6_transport_failed="
-                + result.optLong("vpnDirectUdp6TransportFailed", 0L)
-                + "\nvpn_direct_tcp4_connect_succeeded="
-                + result.optLong("vpnDirectTcp4ConnectSucceeded", 0L)
-                + "\nvpn_direct_tcp4_transport_failed="
-                + result.optLong("vpnDirectTcp4TransportFailed", 0L)
-                + "\nvpn_direct_tcp6_connect_succeeded="
-                + result.optLong("vpnDirectTcp6ConnectSucceeded", 0L)
-                + "\nvpn_direct_tcp6_transport_failed="
-                + result.optLong("vpnDirectTcp6TransportFailed", 0L)
-                + "\nvpn_flow_stack_return_provenance_packets="
-                + (status == null ? 0L : status.vpnFlowStackReturnProvenancePackets)
-                + "\nvpn_tun_write_completions=" + (status == null ? 0L
-                : status.vpnTunWriteCompletions)
-                + "\nvpn_infrastructure_faults=" + (status == null ? 0L
-                : status.vpnInfrastructureFaults)
-                + "\nvpn_duplicate_or_stale_drops=" + (status == null ? 0L
-                : status.vpnDuplicateOrStaleDrops)
-                + "\n";
-        writeBestEffortEvidenceFile(S184_VPN_NETWORK_EPOCH_STATUS, text);
-    }
-
-    private void writeS185VpnFaultRecoveryStatus(RuntimeControlNative.Status status) {
-        if (activeProfile != RuntimeProfile.VPN || status == null) {
-            return;
-        }
-        RuntimeControlFdClient.AttachResult nativeStatus = RuntimeControlFdClient.callJson(
-                185, "VPN_TUN.STATUS", new JSONObject());
-        JSONObject result = nativeStatus.ok ? nativeStatus.result : new JSONObject();
-        String text = "schema=s185-vpn-fault-recovery/v1"
-                + "\nstage=running"
-                + "\nprofile=vpn"
-                + "\nstate=running"
-                + "\nerrorCode="
-                + "\nmayBeActive=true"
-                + "\nvpn_fault_mode=" + (ENABLE_TEST_FAULTS ? vpnFaultMode : "")
-                + "\nproduct.adapter_available=" + (status.adapterAvailable ? "1" : "0")
-                + "\nadapterReadiness="
-                + (status.adapterAvailable ? ProductPacketAdapterContract.VPN_ADAPTER
-                : RuntimeSnapshot.ADAPTER_UNAVAILABLE)
-                + "\nprotectionRunning=" + status.protectionRunning
-                + "\ngeneration=" + status.generation
-                + "\nvpn_status_available=" + (nativeStatus.ok ? "1" : "0")
-                + "\nvpn_tun_fd_attached=" + status.vpnTunFdAttached
-                + "\nvpn_direct_udp4_socket_attached="
-                + result.optLong("vpnDirectUdp4SocketAttached", 0L)
-                + "\nvpn_direct_udp6_socket_attached="
-                + result.optLong("vpnDirectUdp6SocketAttached", 0L)
-                + "\nvpn_direct_tcp4_socket_attached="
-                + result.optLong("vpnDirectTcp4SocketAttached", 0L)
-                + "\nvpn_direct_tcp6_socket_attached="
-                + result.optLong("vpnDirectTcp6SocketAttached", 0L)
-                + "\nvpn_tun_udp4_tun_origin_packets="
-                + result.optLong("vpnTunUdp4TunOriginPackets", 0L)
-                + "\nvpn_tun_udp6_tun_origin_packets="
-                + result.optLong("vpnTunUdp6TunOriginPackets", 0L)
-                + "\nvpn_tun_tcp4_tun_origin_packets="
-                + result.optLong("vpnTunTcp4TunOriginPackets", 0L)
-                + "\nvpn_tun_tcp6_tun_origin_packets="
-                + result.optLong("vpnTunTcp6TunOriginPackets", 0L)
-                + "\nvpn_flow_stack_admissions=" + (status == null ? 0L
-                : status.vpnFlowStackAdmissions)
-                + "\nvpn_direct_udp4_send_succeeded="
-                + result.optLong("vpnDirectUdp4SendSucceeded", 0L)
-                + "\nvpn_direct_udp4_transport_failed="
-                + result.optLong("vpnDirectUdp4TransportFailed", 0L)
-                + "\nvpn_direct_udp6_send_succeeded="
-                + result.optLong("vpnDirectUdp6SendSucceeded", 0L)
-                + "\nvpn_direct_udp6_transport_failed="
-                + result.optLong("vpnDirectUdp6TransportFailed", 0L)
-                + "\nvpn_direct_tcp4_connect_succeeded="
-                + result.optLong("vpnDirectTcp4ConnectSucceeded", 0L)
-                + "\nvpn_direct_tcp4_transport_failed="
-                + result.optLong("vpnDirectTcp4TransportFailed", 0L)
-                + "\nvpn_direct_tcp6_connect_succeeded="
-                + result.optLong("vpnDirectTcp6ConnectSucceeded", 0L)
-                + "\nvpn_direct_tcp6_transport_failed="
-                + result.optLong("vpnDirectTcp6TransportFailed", 0L)
-                + "\nvpn_flow_stack_return_provenance_packets="
-                + (status == null ? 0L : status.vpnFlowStackReturnProvenancePackets)
-                + "\nvpn_tun_write_completions=" + (status == null ? 0L
-                : status.vpnTunWriteCompletions)
-                + "\nvpn_infrastructure_faults=" + (status == null ? 0L
-                : status.vpnInfrastructureFaults)
-                + "\nvpn_duplicate_or_stale_drops=" + (status == null ? 0L
-                : status.vpnDuplicateOrStaleDrops)
-                + "\npolicy_verdict_separate=policy_default_pass"
-                + "\nadapter_completion_separate=vpn_tun_and_flow_stack_counters"
-                + "\ntransport_outcome_separate=direct_socket_counters"
-                + "\ninfrastructure_fault_separate=vpn_infrastructure_faults"
-                + "\n";
-        writeBestEffortEvidenceFile(S185_VPN_FAULT_RECOVERY_STATUS, text);
-    }
-
-    private void writeS185VpnFaultRecoveryErrorStatus(RuntimeSnapshot value) {
-        if (value == null || value.profile != RuntimeProfile.VPN) {
-            return;
-        }
-        String text = "schema=s185-vpn-fault-recovery/v1"
-                + "\nstage=error"
-                + "\nprofile=vpn"
-                + "\nstate=" + value.state
-                + "\nerrorCode=" + value.errorCode
-                + "\nerrorMessage=" + value.errorMessage
-                + "\nmayBeActive=" + value.mayBeActive
-                + "\nvpn_fault_mode=" + (ENABLE_TEST_FAULTS ? vpnFaultMode : "")
-                + "\nproduct.adapter_available=0"
-                + "\nadapterReadiness=" + value.adapterReadiness
-                + "\nprotectionRunning=" + value.protectionRunning
-                + "\ngeneration=" + value.generation
-                + "\nlast_vpn_fault_event=" + (ENABLE_TEST_FAULTS ? lastVpnFaultEvent : "")
-                + "\nlast_vpn_fault_tun_ready=" + (ENABLE_TEST_FAULTS ? lastVpnFaultTunReady : false)
-                + "\nlast_vpn_fault_transport_fd_attached="
-                + (ENABLE_TEST_FAULTS ? lastVpnFaultTransportFdAttached : false)
-                + "\nlast_vpn_fault_infrastructure_faults="
-                + (ENABLE_TEST_FAULTS ? lastVpnFaultInfrastructureFaults : -1L)
-                + "\nlast_vpn_fault_duplicate_or_stale_drops="
-                + (ENABLE_TEST_FAULTS ? lastVpnFaultDuplicateOrStaleDrops : -1L)
-                + "\npolicy_verdict_separate=not_rewritten_by_runtime_fault"
-                + "\nadapter_completion_separate=not_rewritten_by_runtime_fault"
-                + "\ntransport_outcome_separate=not_rewritten_by_runtime_fault"
-                + "\ninfrastructure_fault_separate=runtime_error_projection"
-                + "\n";
-        writeBestEffortEvidenceFile(S185_VPN_FAULT_RECOVERY_STATUS, text);
-    }
-
-    private void writeS186ProfileSwitchBarrierStatus(RuntimeSnapshot value) {
-        if (value == null) {
-            return;
-        }
-        String text = "schema=s186-profile-switch-barrier/v1"
-                + "\nstage=" + value.state
-                + "\nprofile=" + value.profile.wireName
-                + "\nstate=" + value.state
-                + "\nerrorCode=" + value.errorCode
-                + "\nmayBeActive=" + value.mayBeActive
-                + "\nprotectionRunning=" + value.protectionRunning
-                + "\nadapterReadiness=" + value.adapterReadiness
-                + "\ngeneration=" + value.generation
-                + "\njava_supervisor_single_switch_authority=true"
-                + "\nroot_vpn_mutual_exclusion=one_profile_per_generation"
-                + "\nreplacement_blocked_on_cleanup_failure=true"
-                + "\nold_generation_callbacks_guarded=process_handle_and_vapi_generation"
-                + "\n";
-        writeBestEffortEvidenceFile(S186_PROFILE_SWITCH_BARRIER_STATUS, text);
-    }
-
-    private void writeS187WorkerCoreGuardrailsStatus(RuntimeControlNative.Status status) {
-        if (status == null || activeProfile == null) {
-            return;
-        }
-        String text = "schema=s187-worker-core-guardrails/v1"
-                + "\nstage=running"
-                + "\nprofile=" + activeProfile.wireName
-                + "\nstate=running"
-                + "\nerrorCode="
-                + "\nmayBeActive=true"
-                + "\ngeneration=" + status.generation
-                + "\nplacement_fixed_before_start=true"
-                + "\nmain_core=" + PRODUCT_CORE_MAIN_CORE
-                + "\nworker_count=" + activeWorkerPlacement.ownerCount
-                + "\nworker_cores=" + (activeWorkerPlacement == null ? "unknown" : activeWorkerPlacement.encode())
-                + "\nworker_cpu_ids=" + (activeWorkerPlacement == null ? "unknown" : activeWorkerPlacement.encode())
-                + "\nvpp_main_core=" + status.productGraphVppMainCore
-                + "\nvpp_worker_count=" + status.productGraphVppWorkerCount
-                + "\ntun_io_worker_index=" + status.productGraphTunIoWorkerIndex
-                + "\nvpp_worker0_thread_index=" + status.productGraphVppWorker0ThreadIndex
-                + "\nvpp_worker0_core=" + status.productGraphVppWorker0Core
-                + "\nvpp_worker1_thread_index=" + status.productGraphVppWorker1ThreadIndex
-                + "\nvpp_worker1_core=" + status.productGraphVppWorker1Core
-                + "\nvpp_owner_thread_indices=" + csvOwnerIds(status.productGraphVppOwnerThreadIndexes)
-                + "\nvpp_owner_cores=" + csvOwnerIds(status.productGraphVppOwnerCores)
-                + "\nworker_core_config_match=" + s187WorkerCoreConfigMatches(status)
-                + "\nowner_mapping=" + PRODUCT_CORE_OWNER_MAPPING
-                + "\nowner_mapping_seed=" + PRODUCT_CORE_OWNER_MAPPING_SEED
-                + "\ndynamic_worker_change=false"
-                + "\nruntime_resize=false"
-                + "\nruntime_reshard=false"
-                + "\nproduct_graph_worker_count=" + status.productGraphWorkerCount
-                + "\nproduct_graph_hash_seed=" + status.productGraphHashSeed
-                + "\nproduct_graph_handoff_credits=" + status.productGraphHandoffCredits
-                + "\nproduct_graph_enabled=" + status.productGraphEnabled
-                + "\nproduct_graph_accepting=" + status.productGraphAccepting
-                + "\nproduct_graph_worker_layout_ready="
-                + (status.productGraphWorkerLayoutReady != 0)
-                + "\nproduct_graph_obligation_debt=" + status.productGraphObligationDebt
-                + "\nproduct_graph_buffer_debt=" + status.productGraphBufferDebt
-                + "\nproduct_graph_handoff_debt=" + status.productGraphHandoffDebt
-                + "\nflow_pool_capacity=0"
-                + "\nworker_cache_capacity=0"
-                + "\ntelemetry=low_cardinality_status_and_runner_samples"
-                + "\nthreshold_scope=engineering_guardrail_not_release_slo"
-                + "\nartifact_id=" + status.artifactId
-                + "\napi_identity=" + status.apiIdentity
-                + "\nvpp_revision=" + status.vppRevision
-                + "\nroot_queue_range=" + PRODUCT_ROOT_NFQUEUE_QUEUE + "-"
-                + PRODUCT_ROOT_NFQUEUE_QUEUE_LAST
-                + "\nroot_nfqueue_lane_count=" + status.rootNfqueueLaneCount
-                + "\nvpn_tun_fd_attached=" + status.vpnTunFdAttached
-                + "\n";
-        writeBestEffortEvidenceFile(S187_WORKER_CORE_GUARDRAILS_STATUS, text);
-    }
-
-    private static String csvOwnerIds(int[] ids) {
-        if (ids == null || ids.length == 0) return "unknown";
-        StringBuilder text = new StringBuilder();
-        for (int id : ids) {
-            if (text.length() != 0) text.append(',');
-            text.append(id);
-        }
-        return text.toString();
-    }
-
-    private boolean s187WorkerCoreConfigMatches(RuntimeControlNative.Status status) {
-        if (status == null || activeWorkerPlacement == null) {
-            return false;
-        }
-        if (status.productGraphVppOwnerCores == null
-                || status.productGraphVppOwnerCores.length != activeWorkerPlacement.ownerCount
-                || status.productGraphVppOwnerThreadIndexes == null
-                || status.productGraphVppOwnerThreadIndexes.length != activeWorkerPlacement.ownerCount)
-            return false;
-        for (int owner = 0; owner < activeWorkerPlacement.ownerCount; owner++)
-            if (status.productGraphVppOwnerCores[owner] != activeWorkerPlacement.cpuId(owner)
-                    || status.productGraphVppOwnerThreadIndexes[owner] != owner + 1)
-                return false;
-        return status.productGraphWorkerCount == activeWorkerPlacement.ownerCount
-                && status.productGraphVppWorkerCount == activeWorkerPlacement.ownerCount
-                    + (activeProfile == RuntimeProfile.VPN ? 1 : 0)
-                && status.productGraphTunIoWorkerIndex ==
-                        (activeProfile == RuntimeProfile.VPN ? activeWorkerPlacement.ownerCount : -1)
-                && status.productGraphVppMainCore == parseFixedInt(PRODUCT_CORE_MAIN_CORE, -1)
-                && (activeWorkerPlacement.ownerCount != 1 || activeProfile == RuntimeProfile.VPN
-                    || status.productGraphVppWorker1ThreadIndex == -1
-                        && status.productGraphVppWorker1Core == -1)
-                && status.productGraphWorkerLayoutReady != 0;
-    }
-
-    private static int parseFixedInt(String value, int fallback) {
-        try {
-            return Integer.parseInt(value);
-        } catch (NumberFormatException ignored) {
-            return fallback;
-        }
-    }
-
-    private void manageRuleImport(String nonce, int operation, long expectedSaved) {
-        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0
-                || nonce == null || !nonce.matches("[a-zA-Z0-9_-]{1,100}")) return;
-        final String path = "product-state/rule-import-" + nonce + ".json";
-        RuntimeControlNative.Session session = productCoreSession;
-        if (session == null || !session.isConnected()) {
-            writeBestEffortEvidenceFile(path, "{\"stage\":\"transport\",\"error\":\"management_unavailable\"}");
-            return;
-        }
-        try {
-            if (operation != 0 && operation != 1) throw new IllegalArgumentException("invalid operation");
-            byte[] document = null;
-            if (operation == 1) {
-                File input = new File(getFilesDir(), "product-import/" + nonce + ".json");
-                try (FileInputStream stream = new FileInputStream(input)) {
-                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                    byte[] buffer = new byte[8192];
-                    int count;
-                    while ((count = stream.read(buffer)) >= 0) {
-                        if (bytes.size() + count > 1024 * 1024) {
-                            writeBestEffortEvidenceFile(path, "{\"stage\":\"prepare\",\"error\":\"input exceeds 1 MiB\"}");
-                            return;
-                        }
-                        bytes.write(buffer, 0, count);
-                    }
-                    document = bytes.toByteArray();
-                }
-            }
-            writeBestEffortEvidenceFile(path, session.ruleImport(operation, expectedSaved, document));
-        } catch (IOException | IllegalArgumentException error) {
-            writeBestEffortEvidenceFile(path, "{\"stage\":\"prepare\",\"error\":\"invalid or unreadable import input\"}");
-        } catch (RuntimeException error) {
-            writeBestEffortEvidenceFile(path, "{\"stage\":\"transport\",\"error\":\"query saved state before retrying\"}");
-        }
-    }
-
-    private void manageCompleteRuleConfiguration(int operation, long expectedSaved, long[] rules) {
-        final String path = "product-state/complete-rule-config.properties";
-        RuntimeControlNative.Session session = productCoreSession;
-        if (session == null || !session.isConnected()) {
-            writeBestEffortEvidenceFile(path, "error=management_unavailable\n"); return;
-        }
-        try {
-            if (rules == null || (operation != 0 && operation != 2 && operation != 3 && operation != 4))
-                throw new IllegalArgumentException("invalid complete request");
-            RuleConfiguration.CompleteStatus config = session.completeRuleConfig(operation, expectedSaved, rules);
-            RuntimeControlNative.Status packet = session.query();
-            writeBestEffortEvidenceFile(path, config.properties()
-                    + "logicalHits=" + packet.policyL4MatchRecords + "\n"
-                    + "actualDrops=" + packet.policyDropRecords + "\n"
-                    + "effectiveRules=" + packet.policyL4RuleCount + "\n"
-                    + "queryElapsedMillis=" + android.os.SystemClock.elapsedRealtime() + "\n"
-                    + "winnerVersion=" + Long.toUnsignedString(packet.policyL4LastMatchRuleId) + "\n"
-                    + "winnerRevision=" + Long.toUnsignedString(packet.policyL4LastMatchRevision) + "\n"
-                    + "winnerAction=" + packet.policyL4LastMatchAction + "\n"
-                    + "evaluation=" + packet.policyL4LastEvaluationResult + "\n"
-                    + "verdict=" + packet.policyL4LastEvaluationVerdict + "\n");
-        } catch (RuntimeException error) {
-            writeBestEffortEvidenceFile(path, "error=complete_rule_configuration_request_failed\n");
-        }
-    }
-
-    private void manageRuleConfiguration(int operation, long expectedSaved, RuleConfiguration.Rule fields) {
-        final String path = "product-state/rule-config.properties";
-        RuntimeControlNative.Session session = productCoreSession;
-        if (session == null || !session.isConnected()) {
-            writeBestEffortEvidenceFile(path, "error=management_unavailable\n");
-            return;
-        }
-        try {
-            if (fields == null || (operation != 0 && operation != 1))
-                throw new IllegalArgumentException("invalid rule configuration request");
-            RuleConfiguration.Status config = session.ruleConfig(operation, expectedSaved, fields);
-            RuntimeControlNative.Status packet = session.query();
-            writeBestEffortEvidenceFile(path, config.properties()
-                    + "queryElapsedMillis=" + android.os.SystemClock.elapsedRealtime() + "\n"
-                    + "winnerVersion=" + Long.toUnsignedString(packet.policyL4LastMatchRuleId) + "\n"
-                    + "winnerRevision=" + Long.toUnsignedString(packet.policyL4LastMatchRevision) + "\n"
-                    + "winnerAction=" + packet.policyL4LastMatchAction + "\n"
-                    + "evaluation=" + packet.policyL4LastEvaluationResult + "\n"
-                    + "verdict=" + packet.policyL4LastEvaluationVerdict + "\n");
-        } catch (RuntimeException error) {
-            writeBestEffortEvidenceFile(path, "error=rule_configuration_request_failed\n");
-        }
-    }
-
-    void writeBestEffortEvidenceFile(String relativePath, String text) {
-        File file = new File(getFilesDir(), relativePath);
-        File parent = file.getParentFile();
-        if (parent == null || (!parent.isDirectory() && !parent.mkdirs()
-                && !parent.isDirectory())) {
-            appendLog("s176_evidence=unavailable path=" + relativePath);
-            return;
-        }
-        try (FileOutputStream output = new FileOutputStream(file, false)) {
-            output.write(text.getBytes(StandardCharsets.UTF_8));
-            output.getFD().sync();
-        } catch (IOException error) {
-            appendLog("s176_evidence=write_failed path=" + relativePath
-                    + " error=" + messageOf(error));
-        }
-    }
-
-    private void monitorProductCoreExit(Process process) {
-        Thread monitor = new Thread(() -> {
-            int exitCode;
-            try {
-                exitCode = process.waitFor();
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            enqueueLifecycle(() -> {
-                if (process != vppProcess || stopRequested
-                        || (snapshot != null
-                        && RuntimeSnapshot.STATE_STOPPING.equals(snapshot.state))) {
-                    return;
-                }
-                failProductCoreGeneration("unexpected_exit",
-                        "VPP sidecar exited with status " + exitCode);
-            });
-        }, "sakamoto-product-core-exit-monitor");
-        monitor.start();
+                || "cleanup_failed".equals(current.errorCode)
+                || "root_authorization_required".equals(current.errorCode));
     }
 
     void failProductCoreGeneration(String code, String message) {
+        if (isSupersededServiceInstance() || rootAuthorizationErrorLatched()) return;
         if (activeProfile == RuntimeProfile.ROOT) rootHealthyGeneration = 0;
         if (activeProfile == RuntimeProfile.ROOT
                 && ("unexpected_exit".equals(code)
                 || "product_adapter_readiness_mismatch".equals(code)))
             rootRecoveryActive = true;
-        if (ENABLE_TEST_FAULTS && cleanupFaultInjected && (processAlive(vppProcess)
+        if (ENABLE_TEST_FAULTS && cleanupFaultInjected && (processAlive(this.vpp.process())
                 || (productCoreSession != null && productCoreSession.isConnected()))) {
-            publishError("cleanup_failed", code + ": " + message
-                    + "; generation cleanup fault injected", true,
+            publishError(RuntimeRecoveryPolicy.afterCleanup(code, false),
+                    code + ": " + message + "; generation cleanup fault injected", true,
                     ProductCoreLifecycle.UNKNOWN_PID);
             return;
         }
-        closeVpnDirectTcp4SessionQuietly();
-        closeVpnDirectTcp6SessionQuietly();
-        closeVpnDirectUdp6SessionQuietly();
-        closeVpnDirectUdp4SessionQuietly();
         RuntimeControlNative.Status closeStatus = closeProductCoreSession();
         // An external crash may become observable while the bounded close
         // runs. Distinguish it from a process we subsequently terminate due
         // to a failed orderly drain; only the former is OS-reclaim evidence.
-        final boolean nativeExitedBeforeTermination = vppProcess != null && !vppProcess.isAlive();
+        final boolean nativeExitedBeforeTermination = this.vpp.process() != null && !this.vpp.process().isAlive();
         boolean closeFailed = closeStatus != null && closeStatus.code != 0;
         String closeCode = "";
         String closeDetail = "";
@@ -2558,14 +1157,20 @@ public final class RuntimeService extends VpnService {
             closeDetail = closeStatus.errorDetail.isEmpty()
                     ? closeCode : closeStatus.errorDetail;
         }
-        boolean processStopped = terminateProductCoreProcess();
-        boolean ownerStopped = terminateProductCoreOwnerProcess();
-        if (ENABLE_TEST_FAULTS && vpnHevValidation) archiveHevNativeLog("s237-last-failure.log");
+        ProductCoreOwner.GlobalDecision rollback = ownership.auditProductCoreOwnerForStop(activeProfile);
+        if ("root_authorization_required".equals(rollback.errorCode)) {
+            code = "root_authorization_required";
+        }
+        boolean ownerStopped = (!ENABLE_TEST_FAULTS || !cleanupFaultInjected)
+                && ownership.verifiedGenerationForStop(rollback, activeProfile, generation)
+                && ownership.terminateProductCoreOwnerProcess(rollback, activeProfile);
+        boolean processStopped = ownerStopped && vpp.terminateProductCoreProcess();
+        if (ENABLE_TEST_FAULTS && vpnHevValidation) vpp.archiveNativeLog(getFilesDir(), profileRoot, "s237-last-failure.log");
         if (activeProfile == RuntimeProfile.ROOT)
-            archiveHevNativeLog("root-last-failure.log");
+            vpp.archiveNativeLog(getFilesDir(), profileRoot, "root-last-failure.log");
         if (closeFailed && nativeExitedBeforeTermination
-                && processStopped && ownerStopped && !hasVpnSocketBrokers()
-                && platformNetworkSnapshots == null) {
+                && processStopped && ownerStopped && !vpnCapture.hasSocketBrokers()
+                && underlayNetworkTracker == null) {
             appendLog("product_core_close=os_reclaim_after_exit code=" + closeCode
                     + " generation=" + generation + " native_drain_claimed=0");
             closeFailed = false;
@@ -2575,19 +1180,25 @@ public final class RuntimeService extends VpnService {
         }
         boolean clean = (activeProfile == RuntimeProfile.ROOT
                 ? ownerStopped : processStopped && ownerStopped) && !closeFailed;
-        if (clean && activeProfile == RuntimeProfile.ROOT) {
-            clean = productRootNfqueueResidueClean();
+        if (clean) {
+            ProductCoreOwner.GlobalDecision postKill = ownership.auditProductCoreOwnerForStop(activeProfile);
+            if ("root_authorization_required".equals(postKill.errorCode)) {
+                code = "root_authorization_required";
+            }
+            clean = postKill.action != ProductCoreOwner.Action.BLOCK_UNKNOWN
+                    && postKill.action != ProductCoreOwner.Action.BLOCK_LIVE
+                    && (activeProfile != RuntimeProfile.ROOT || firewall.productRootNfqueueResidueClean());
         }
         if (clean && profileRoot != null && profileRoot.exists()) {
-            clean = cleanProductCoreProfile(profileRoot);
+            clean = ownership.cleanProductCoreProfile(profileRoot);
         }
         if (clean) {
             productCoreSession = null;
-            vppProcess = null;
+            vpp.clearExitedProcess();
             productCaptureStarted = false;
             clearProfileHandles();
         }
-        publishError(clean ? code : "cleanup_failed",
+        publishError(RuntimeRecoveryPolicy.afterCleanup(code, clean),
                 clean ? message : code + ": " + message + "; generation cleanup failed",
                 !clean, ProductCoreLifecycle.UNKNOWN_PID);
         if (recoverVpnFlowStackAfterFailure(clean, code, message)) return;
@@ -2668,7 +1279,7 @@ public final class RuntimeService extends VpnService {
     private boolean currentRootFault(RootFaultChannel channel, Process process,
                                      long launchedGeneration) {
         return activeProfile == RuntimeProfile.ROOT && channel == rootFaultChannel
-                && process == vppProcess && generation == launchedGeneration
+                && process == this.vpp.process() && generation == launchedGeneration
                 && generationRequestEpoch == explicitRequestEpoch.get()
                 && !stopRequested && !destroying && isCurrentServiceInstance();
     }
@@ -2769,7 +1380,7 @@ public final class RuntimeService extends VpnService {
         if (rootRecoveryPendingEpoch != 0 || rootFaultHandledGeneration == healthyGeneration
                 || snapshot == null || !RuntimeSnapshot.STATE_RUNNING.equals(snapshot.state)
                 || snapshot.generation != healthyGeneration) return;
-        if (!processAlive(vppProcess)) {
+        if (!processAlive(this.vpp.process())) {
             failProductCoreGeneration("unexpected_exit",
                     "Root process exited before recovery health confirmation");
             return;
@@ -2796,881 +1407,56 @@ public final class RuntimeService extends VpnService {
         appendLog("root_recovery=healthy_reset generation=" + healthyGeneration);
     }
 
-    private boolean drainProductRoot() {
-        long started = SystemClock.elapsedRealtime();
-        int result = -5;
-        RuntimeControlNative.Session session = productCoreSession;
-        if (session != null && session.isConnected()) {
-            // One VAPI step is nonblocking in VPP; its pinned UDS dispatch
-            // timeout is one second. Never wait while holding VPP's barrier.
-            do {
-                result = session.stopRootStep();
-                if (result != 0) break;
-                if (SystemClock.elapsedRealtime() - started >= 2000L) break;
-                try {
-                    Thread.sleep(10L);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            } while (processAlive(vppProcess));
-        }
-        appendLog("s242 native_root_drain=" + (result == 1)
-                + " generation=" + generation + " result=" + result
-                + " elapsed_ms=" + (SystemClock.elapsedRealtime() - started));
-        return result == 1;
-    }
-
     private RuntimeControlNative.Status closeProductCoreSession() {
         boolean tunClosed = true;
         boolean rootClosed = true;
-        if (activeProfile == RuntimeProfile.ROOT && processAlive(vppProcess)) {
-            rootClosed = drainProductRoot();
-            archiveHevNativeLog("s242-last-stop.log");
+        if (activeProfile == RuntimeProfile.ROOT && processAlive(this.vpp.process())) {
+            rootClosed = firewall.drainProductRoot(productCoreSession, vpp.process(), generation);
+            vpp.archiveNativeLog(getFilesDir(), profileRoot, "s242-last-stop.log");
         }
-        for (VpnSocketBroker broker : vpnSocketBrokers) if (broker != null) broker.expectStop();
-        for (VpnUidBroker broker : vpnUidBrokers) if (broker != null) broker.expectStop();
-        if (activeProfile == RuntimeProfile.VPN && ((ENABLE_TEST_FAULTS && vpnGraphValidation) || vpnProductFlowStack)
-                && processAlive(vppProcess) && productCoreSession != null
-                && productCoreSession.isConnected()) {
-            RuntimeControlNative.Status status = productCoreSession.query();
-            if (!validateProductManagement(status).isEmpty()
-                    || ProductCoreLifecycle.requiresVpnDrain(productCaptureStarted, status)) {
-                tunClosed = NativeTunFdClient.stop(new File(profileRoot, "runtime").getPath(), generation);
-            }
-            appendLog("s213 native_tun_drain=" + tunClosed
-                    + " detail=" + NativeTunFdClient.lastStopDetail());
-            if (!tunClosed) archiveHevNativeLog("s297-last-stop-failure.log");
-            if (ENABLE_TEST_FAULTS && vpnHevValidation) archiveHevNativeLog("s237-last-stop.log");
+        vpnCapture.expectStop();
+        if (activeProfile == RuntimeProfile.VPN
+                && ((ENABLE_TEST_FAULTS && vpnGraphValidation) || vpnProductFlowStack)) {
+            tunClosed = vpnCapture.drain(productCoreSession, vpp.process(), profileRoot, generation,
+                    productCaptureStarted, status -> readiness.validateManagement(generation, status));
+            if (!tunClosed) vpp.archiveNativeLog(getFilesDir(), profileRoot, "s297-last-stop-failure.log");
+            if (ENABLE_TEST_FAULTS && vpnHevValidation)
+                vpp.archiveNativeLog(getFilesDir(), profileRoot, "s237-last-stop.log");
         }
         // Keep platform facts available until native ingress is quiesced and
         // accepted return/completion work has drained. Publishing Unknown
         // before that barrier must not change facts for still-admitted work.
-        if (platformNetworkSnapshots != null) {
-            if (platformNetworkSnapshots.closeAndWait()) {
-                platformNetworkSnapshots = null;
+        if (underlayNetworkTracker != null) {
+            if (underlayNetworkTracker.closeAndWait()) {
+                underlayNetworkTracker = null;
                 appendLog("s243 network_subscription_closed generation=" + generation
                         + " native_tun_drain=" + tunClosed);
             } else appendLog("s243 network_subscription_close_deadline_exceeded=1");
         }
-        vpnDnsEstablishedUnderlay = null;
-        vpnDnsEstablishedServers = new InetAddress[0];
-        for (int owner = 0; owner < vpnSocketBrokers.length; ++owner) {
-            VpnSocketBroker broker = vpnSocketBrokers[owner];
-            if (broker == null) continue;
-            if (broker.closeAndWait()) vpnSocketBrokers[owner] = null;
-            else appendLog("s237 broker_close_deadline_exceeded=1 owner=" + owner);
-        }
-        for (int owner = 0; owner < vpnUidBrokers.length; ++owner) {
-            VpnUidBroker broker = vpnUidBrokers[owner];
-            if (broker == null) continue;
-            if (broker.closeAndWait()) vpnUidBrokers[owner] = null;
-            else appendLog("s289 uid_broker_close_deadline_exceeded=1 owner=" + owner);
-        }
+        vpnCapture.closeBrokers();
         RuntimeControlNative.Session session = productCoreSession;
         if (session != null) {
             RuntimeControlNative.Status closed = session.closeAndGetStatus();
-            if (platformNetworkSnapshots != null) return RuntimeControlNative.Status.adapterCloseFailure(
+            if (underlayNetworkTracker != null) return RuntimeControlNative.Status.adapterCloseFailure(
                     closed, "Android network subscription remains live");
-            if (hasVpnSocketBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
+            if (vpnCapture.hasSocketBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
                     closed, "Android socket broker thread remains live");
-            if (hasVpnUidBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
+            if (vpnCapture.hasUidBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
                     closed, "Android UID broker thread remains live");
             if (!rootClosed) return RuntimeControlNative.Status.adapterCloseFailure(
                     closed, "native Root bounded drain failed");
             return tunClosed ? closed : RuntimeControlNative.Status.adapterCloseFailure(
                     closed, "native TUN bounded drain failed");
         }
-        if (platformNetworkSnapshots != null) return RuntimeControlNative.Status.adapterCloseFailure(
+        if (underlayNetworkTracker != null) return RuntimeControlNative.Status.adapterCloseFailure(
                 null, "Android network subscription remains live");
-        if (hasVpnSocketBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
+        if (vpnCapture.hasSocketBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
                 null, "Android socket broker thread remains live");
-        if (hasVpnUidBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
+        if (vpnCapture.hasUidBrokers()) return RuntimeControlNative.Status.adapterCloseFailure(
                 null, "Android UID broker thread remains live");
         if (!rootClosed) return RuntimeControlNative.Status.adapterCloseFailure(
                 null, "native Root bounded drain failed");
         return null;
-    }
-
-    private void archiveHevNativeLog(String name) {
-        // Diagnostic evidence only; preserve before deleting the profile.
-        if (profileRoot == null) return;
-        try {
-            File source = new File(profileRoot, "logs/vpp-stdout.log");
-            File destination = new File(getFilesDir(), "product-state/" + name);
-            destination.getParentFile().mkdirs();
-            java.nio.file.Files.copy(source.toPath(), destination.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException error) {
-            appendLog("s237 native_evidence_archive_failed=" + name + ":" + messageOf(error));
-        }
-    }
-
-    private boolean terminateProductCoreProcess() {
-        if (ENABLE_TEST_FAULTS && cleanupFaultInjected) {
-            return false;
-        }
-        Process process = vppProcess;
-        if (process == null) {
-            return true;
-        }
-        if (!process.isAlive()) {
-            return true;
-        }
-        process.destroy();
-        try {
-            if (process.waitFor(STOP_TERM_MILLIS, TimeUnit.MILLISECONDS)
-                    && !process.isAlive()) {
-                return true;
-            }
-            // A graceful destroy is bounded.  Escalate only while the same
-            // Process handle still reports a live child, then wait again
-            // before any generation-owned profile is removed.
-            if (process.isAlive()) {
-                process.destroyForcibly();
-            }
-            return process.waitFor(STOP_KILL_MILLIS, TimeUnit.MILLISECONDS)
-                    && !process.isAlive();
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-    }
-
-    private boolean terminateProductCoreOwnerProcess() {
-        if (ENABLE_TEST_FAULTS && cleanupFaultInjected) {
-            return false;
-        }
-        RuntimeProfile selected = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        try {
-            File profile = profileDirectory(selected);
-            ProductCoreOwner.OwnerRecord owner = readProductCoreOwner(profile);
-            if (owner == null) {
-                return true;
-            }
-            File nativeDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
-            File vpp = new File(nativeDir, VPP_BINARY).getCanonicalFile();
-            long pid = auditProductCoreProcessPid(owner, vpp);
-            if (pid <= 0L) {
-                return true;
-            }
-            appendLog("product_core_owner_terminate=TERM pid=" + pid);
-            runPlatformCommandStatus(owner.profile, "kill -TERM " + pid, 2L);
-            if (waitProductCoreOwnerGone(owner, vpp, STOP_TERM_MILLIS)) {
-                return true;
-            }
-            long currentPid = auditProductCoreProcessPid(owner, vpp);
-            if (currentPid <= 0L) {
-                return true;
-            }
-            if (currentPid != pid) {
-                appendLog("product_core_owner_terminate=pid_changed original="
-                        + pid + " current=" + currentPid);
-                return false;
-            }
-            appendLog("product_core_owner_terminate=KILL pid=" + pid);
-            runPlatformCommandStatus(owner.profile, "kill -KILL " + pid, 2L);
-            return waitProductCoreOwnerGone(owner, vpp, STOP_KILL_MILLIS);
-        } catch (Exception error) {
-            appendLog("product_core_owner_terminate=failed " + messageOf(error));
-            return false;
-        }
-    }
-
-    boolean waitProductCoreOwnerGone(ProductCoreOwner.OwnerRecord owner, File vpp,
-                                             long timeoutMillis) {
-        long deadline = System.currentTimeMillis() + timeoutMillis;
-        while (true) {
-            ProductCoreOwner.ProcessState state = auditProductCoreProcess(owner, vpp);
-            if (state == ProductCoreOwner.ProcessState.GONE) {
-                return true;
-            }
-            if (System.currentTimeMillis() >= deadline) {
-                return false;
-            }
-            try {
-                Thread.sleep(100L);
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-        }
-    }
-
-    private Properties readProductManifest() throws IOException {
-        Properties properties = new Properties();
-        try (InputStream input = getAssets().open(PRODUCT_MANIFEST_ASSET)) {
-            properties.load(input);
-        }
-        return properties;
-    }
-
-    /**
-     * Audit the two fixed app-owned Product Core profiles before START/STOP
-     * can replace or remove residue. A missing record or unreadable process
-     * scan is unknown; only exact records plus zero-owner scans are cleanable.
-     */
-    private ProductCoreOwner.GlobalDecision auditProductCoreOwners(
-            RuntimeProfile selected, String artifactId, String revision, File vpp,
-            boolean processHandleLive) throws IOException {
-        ProductCoreOwner.ProcessState globalProcessState = auditGlobalProductCoreProcess(vpp);
-        ProductCoreOwner.ProfileFact root = auditProductCoreProfile(
-                RuntimeProfile.ROOT, artifactId, revision, vpp);
-        ProductCoreOwner.ProfileFact vpn = auditProductCoreProfile(
-                RuntimeProfile.VPN, artifactId, revision, vpp);
-        return ProductCoreOwner.decideGlobalForStart(
-                selected, root, vpn, processHandleLive, globalProcessState);
-    }
-
-    private ProductCoreOwner.ProfileFact auditProductCoreProfile(
-            RuntimeProfile profile, String artifactId, String revision, File vpp)
-            throws IOException {
-        File profileDirectory = profileDirectory(profile);
-        if (!profileDirectory.exists()) {
-            return ProductCoreOwner.ProfileFact.absent(profile);
-        }
-        // A candidate-only publication has no launchable startup/runtime
-        // tree. Repair this interrupted fact before comparing artifact or
-        // revision, so an upgrade cannot strand it as a permanent mismatch.
-        if (ProductCoreOwner.isInterruptedPublicationOnly(profileDirectory)) {
-            return ProductCoreOwner.ProfileFact.repairable(profile,
-                    "interrupted Product Core publication has no launchable runtime");
-        }
-        ProductCoreOwner.OwnerRecord owner = readProductCoreOwner(profileDirectory);
-        if (owner == null) {
-            return ProductCoreOwner.ProfileFact.unknown(profile,
-                    "Product Core owner record is missing or malformed");
-        }
-        ProductCoreOwner.OwnerRecord expected;
-        try {
-            File runtime = new File(profileDirectory, "runtime").getCanonicalFile();
-            File socket = new File(runtime, "api.sock").getCanonicalFile();
-            expected = ProductCoreOwner.OwnerRecord.create(owner.generation, owner.token,
-                    profile, runtime.getPath(), socket.getPath(), artifactId, revision);
-        } catch (RuntimeException error) {
-            return ProductCoreOwner.ProfileFact.unknown(profile, owner,
-                    "Product Core owner identity is malformed");
-        }
-        if (!owner.sameInstallation(expected)) {
-            return ProductCoreOwner.ProfileFact.unknown(profile, owner,
-                    "Product Core owner identity does not match this installation");
-        }
-        ProductCoreOwner.ProcessState processState = auditProductCoreProcess(owner, vpp);
-        if (processState == ProductCoreOwner.ProcessState.LIVE) {
-            return ProductCoreOwner.ProfileFact.live(profile, owner);
-        }
-        if (processState == ProductCoreOwner.ProcessState.GONE) {
-            return ProductCoreOwner.ProfileFact.exactGone(profile, owner);
-        }
-        return ProductCoreOwner.ProfileFact.unknown(profile, owner,
-                "Product Core owner process state could not be verified");
-    }
-
-    private boolean cleanProductCoreResidue(ProductCoreOwner.GlobalDecision ownerDecision) {
-        if (ownerDecision.shouldClean(RuntimeProfile.ROOT)) {
-            File root = profileDirectory(RuntimeProfile.ROOT);
-            if (!productRootNfqueueResidueClean(RuntimeProfile.ROOT)
-                    || !cleanProductCoreProfile(root)) {
-                return false;
-            }
-        }
-        if (ownerDecision.shouldClean(RuntimeProfile.VPN)) {
-            File vpn = profileDirectory(RuntimeProfile.VPN);
-            if (!cleanProductCoreProfile(vpn)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean cleanProductCoreProfileResidue(RuntimeProfile profile) {
-        RuntimeProfile selected = profile == null ? RuntimeProfile.ROOT : profile;
-        if (selected == RuntimeProfile.ROOT
-                && !productRootNfqueueResidueClean(RuntimeProfile.ROOT)) {
-            return false;
-        }
-        return cleanProductCoreProfile(profileDirectory(selected));
-    }
-
-    /**
-     * The Root adapter owns only this generation's fixed dual-stack
-     * INPUT/OUTPUT chains. Remove them before deleting the durable profile,
-     * then prove neither the jumps nor the chains remain. A missing
-     * privileged runner is a cleanup failure, never permission to report a
-     * stopped Root adapter.
-     */
-    private boolean productRootNfqueueResidueClean() {
-        return productRootNfqueueResidueClean(activeProfile);
-    }
-
-    private boolean productRootNfqueueResidueClean(RuntimeProfile profile) {
-        RuntimeProfile selected = profile == null ? RuntimeProfile.ROOT : profile;
-        if (selected != RuntimeProfile.ROOT) {
-            return true;
-        }
-        if (!rootCommandAvailable()) {
-            appendLog("product_root_nfqueue_cleanup=root_authorization_required");
-            writeS176RootNfqueueCleanupStatus(false);
-            return false;
-        }
-        String outputChain = PRODUCT_ROOT_NFQUEUE_CHAIN;
-        String inputChain = PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN;
-        String command = "set +e; "
-                + productRootDnsTcpCleanup("iptables") + productRootDnsTcpCleanup("ip6tables")
-                + "while iptables -w -t mangle -D OUTPUT -j " + outputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "while iptables -w -t mangle -D INPUT -j " + inputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "iptables -w -t mangle -F " + outputChain + " >/dev/null 2>&1; "
-                + "iptables -w -t mangle -X " + outputChain + " >/dev/null 2>&1; "
-                + "iptables -w -t mangle -F " + inputChain + " >/dev/null 2>&1; "
-                + "iptables -w -t mangle -X " + inputChain + " >/dev/null 2>&1; "
-                + "while ip6tables -w -t mangle -D OUTPUT -j " + outputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "while ip6tables -w -t mangle -D INPUT -j " + inputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "ip6tables -w -t mangle -F " + outputChain + " >/dev/null 2>&1; "
-                + "ip6tables -w -t mangle -X " + outputChain + " >/dev/null 2>&1; "
-                + "ip6tables -w -t mangle -F " + inputChain + " >/dev/null 2>&1; "
-                + "ip6tables -w -t mangle -X " + inputChain + " >/dev/null 2>&1; "
-                + "if iptables -w -t mangle -S OUTPUT 2>/dev/null | grep -F -- '-j "
-                + outputChain + "' >/dev/null; then exit 1; fi; "
-                + "if iptables -w -t mangle -S INPUT 2>/dev/null | grep -F -- '-j "
-                + inputChain + "' >/dev/null; then exit 1; fi; "
-                + "if iptables -w -t mangle -S " + outputChain
-                + " >/dev/null 2>&1; then exit 1; fi; "
-                + "if iptables -w -t mangle -S " + inputChain
-                + " >/dev/null 2>&1; then exit 1; fi; "
-                + "if ip6tables -w -t mangle -S OUTPUT 2>/dev/null | grep -F -- '-j "
-                + outputChain + "' >/dev/null; then exit 1; fi; "
-                + "if ip6tables -w -t mangle -S INPUT 2>/dev/null | grep -F -- '-j "
-                + inputChain + "' >/dev/null; then exit 1; fi; "
-                + "if ip6tables -w -t mangle -S " + outputChain
-                + " >/dev/null 2>&1; then exit 1; fi; "
-                + "if ip6tables -w -t mangle -S " + inputChain
-                + " >/dev/null 2>&1; then exit 1; fi; "
-                + productRootDnsTcpAbsent("iptables") + productRootDnsTcpAbsent("ip6tables")
-                + "exit 0";
-        boolean clean = runRootCommand(command, 5L);
-        appendLog("product_root_nfqueue_cleanup=" + (clean ? "clean" : "failed"));
-        writeS176RootNfqueueCleanupStatus(clean);
-        return clean;
-    }
-
-    /**
-     * Android owns the platform hook because it also owns root authorization
-     * and APK UID identity. Product VPP owns only the NFQUEUE socket/listener
-     * and packet graph completion path.
-     */
-    private boolean installProductRootNfqueueHook() {
-        RuntimeProfile selected = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        if (selected != RuntimeProfile.ROOT) {
-            return true;
-        }
-        // Android owns the platform hook because it owns root authorization
-        // and this debug APK's UID. Product VPP owns the NFQUEUE listener.
-        if (!rootCommandAvailable()) {
-            appendLog("product_root_nfqueue_hook_install=root_authorization_required");
-            return false;
-        }
-        String outputChain = PRODUCT_ROOT_NFQUEUE_CHAIN;
-        String inputChain = PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN;
-        String uid = Integer.toString(getApplicationInfo().uid);
-        String command = "set +e; "
-                + productRootDnsTcpCleanup("iptables") + productRootDnsTcpCleanup("ip6tables")
-                + "while iptables -w -t mangle -D OUTPUT -j " + outputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "while iptables -w -t mangle -D INPUT -j " + inputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "iptables -w -t mangle -F " + outputChain + " >/dev/null 2>&1; "
-                + "iptables -w -t mangle -X " + outputChain + " >/dev/null 2>&1; "
-                + "iptables -w -t mangle -F " + inputChain + " >/dev/null 2>&1; "
-                + "iptables -w -t mangle -X " + inputChain + " >/dev/null 2>&1; "
-                + "while ip6tables -w -t mangle -D OUTPUT -j " + outputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "while ip6tables -w -t mangle -D INPUT -j " + inputChain
-                + " >/dev/null 2>&1; do :; done; "
-                + "ip6tables -w -t mangle -F " + outputChain + " >/dev/null 2>&1; "
-                + "ip6tables -w -t mangle -X " + outputChain + " >/dev/null 2>&1; "
-                + "ip6tables -w -t mangle -F " + inputChain + " >/dev/null 2>&1; "
-                + "ip6tables -w -t mangle -X " + inputChain + " >/dev/null 2>&1; "
-                + "set -e; "
-                + productRootFamilyHooks("iptables", outputChain, inputChain, uid, "176:177", activeWorkerPlacement.ownerCount)
-                + productRootFamilyHooks("ip6tables", outputChain, inputChain, uid, "178:179", activeWorkerPlacement.ownerCount);
-        for (int attempt = 1; attempt <= PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS;
-                attempt++) {
-            long began = SystemClock.elapsedRealtime();
-            int hookResult = runRootCommandStatus(command, 5L);
-            appendLog("product_root_nfqueue_hook_result attempt=" + attempt + " code=" + hookResult
-                    + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
-            if (hookResult == 0) {
-                appendLog("product_root_nfqueue_hook_install=installed attempt=" + attempt);
-                return true;
-            }
-            appendLog("product_root_nfqueue_hook_install=failed attempt=" + attempt);
-            if (attempt < PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS) {
-                productRootNfqueueResidueClean(RuntimeProfile.ROOT);
-                try {
-                    Thread.sleep(PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS * attempt);
-                } catch (InterruptedException error) {
-                    Thread.currentThread().interrupt();
-                    return false;
-                }
-            }
-        }
-        appendLog("product_root_nfqueue_hook_install=failed");
-        return false;
-    }
-
-    private static String productRootDnsTcpCleanup(String tool) {
-        String chain = PRODUCT_ROOT_DNS_TCP_CHAIN, ct = PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
-        String table = "ip6tables".equals(tool) ? "mangle" : "nat";
-        String hook = "ip6tables".equals(tool) ? "PREROUTING" : "OUTPUT";
-        StringBuilder command = new StringBuilder("while " + tool + " -w -t " + table
-                + " -D " + hook + " -j " + chain + " >/dev/null 2>&1; do :; done; "
-                + tool + " -w -t " + table + " -F " + chain + " >/dev/null 2>&1; "
-                + tool + " -w -t " + table + " -X " + chain + " >/dev/null 2>&1; "
-                + "while " + tool + " -w -t mangle -D POSTROUTING -j " + ct
-                + " >/dev/null 2>&1; do :; done; "
-                + tool + " -w -t mangle -F " + ct + " >/dev/null 2>&1; "
-                + tool + " -w -t mangle -X " + ct + " >/dev/null 2>&1; ");
-        if ("ip6tables".equals(tool)) {
-            for (int owner = 0; owner < 62; ++owner) {
-                command.append("while ip -6 rule del pref ").append(9001 + owner)
-                        .append(" fwmark 0x").append(Integer.toHexString((owner + 1) << 21))
-                        .append("/").append(PRODUCT_ROOT_DNS_TCP_MASK).append(" lookup ")
-                        .append(PRODUCT_ROOT_DNS_TCP_TABLE).append(" >/dev/null 2>&1; do :; done; ");
-            }
-            command.append("ip -6 route del table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
-                    .append(" local ::/0 dev lo metric 15353 >/dev/null 2>&1; ");
-        }
-        return command.toString();
-    }
-
-    private static String productRootDnsTcpAbsent(String tool) {
-        String table = "ip6tables".equals(tool) ? "mangle" : "nat";
-        String hook = "ip6tables".equals(tool) ? "PREROUTING" : "OUTPUT";
-        String command = "if " + tool + " -w -t " + table + " -S " + PRODUCT_ROOT_DNS_TCP_CHAIN
-                + " >/dev/null 2>&1; then exit 1; fi; "
-                + "if " + tool + " -w -t " + table + " -S " + hook + " 2>/dev/null | grep -F -- '-j "
-                + PRODUCT_ROOT_DNS_TCP_CHAIN + "' >/dev/null; then exit 1; fi; "
-                + "if " + tool + " -w -t mangle -S " + PRODUCT_ROOT_DNS_TCP_CT_CHAIN
-                + " >/dev/null 2>&1; then exit 1; fi; "
-                + "if " + tool + " -w -t mangle -S POSTROUTING 2>/dev/null | grep -F -- '-j "
-                + PRODUCT_ROOT_DNS_TCP_CT_CHAIN + "' >/dev/null; then exit 1; fi; ";
-        if ("ip6tables".equals(tool)) {
-            command += "if ip -6 rule show | grep -E '^90(0[1-9]|[1-5][0-9]|6[0-2]):.*lookup "
-                    + PRODUCT_ROOT_DNS_TCP_TABLE + "( |$)' >/dev/null; then exit 1; fi; "
-                    + "if [ -n \"$(ip -6 route show table " + PRODUCT_ROOT_DNS_TCP_TABLE
-                    + ")\" ]; then exit 1; fi; ";
-        }
-        return command;
-    }
-
-    private static String productRootDnsTcpHooks(String tool, int owners) {
-        if (owners < 1 || owners > 62) throw new IllegalArgumentException("Root DNS owner layout");
-        boolean ipv6 = "ip6tables".equals(tool);
-        String chain = PRODUCT_ROOT_DNS_TCP_CHAIN, ct = PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
-        String table = ipv6 ? "mangle" : "nat", hook = ipv6 ? "PREROUTING" : "OUTPUT";
-        StringBuilder commands = new StringBuilder();
-        if (ipv6) {
-            commands.append("if [ -n \"$(ip -6 route show table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
-                    .append(")\" ]; then exit 1; fi; ");
-            commands.append("if ip -6 rule show | grep -E '^90(0[1-9]|[1-5][0-9]|6[0-2]):' >/dev/null; then exit 1; fi; ");
-            commands.append("ip -6 route add table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
-                    .append(" local ::/0 dev lo metric 15353; ");
-            commands.append("ip -6 route show table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
-                    .append(" | grep -E '^local (default|::/0) dev lo .*metric 15353' >/dev/null; ");
-        }
-        commands.append(tool).append(" -w -t ").append(table).append(" -N ").append(chain).append("; ");
-        String bypass = " -m mark --mark 0x40000000/0x40000000 -j RETURN";
-        commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(chain).append(bypass).append("; ");
-        commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(chain).append(bypass).append("; ");
-        for (int owner = 0; owner < owners; ++owner) {
-            String mark = "0x" + Integer.toHexString((owner + 1) << 21) + "/" + PRODUCT_ROOT_DNS_TCP_MASK;
-            String match = (ipv6 ? " -i lo" : "") + " -p tcp --dport 53 -m mark --mark " + mark
-                    + (ipv6 ? " -j TPROXY --on-port " : " -j REDIRECT --to-ports ") + (15353 + owner);
-            commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(chain).append(match).append("; ");
-            commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(chain).append(match).append("; ");
-            if (ipv6) {
-                commands.append("ip -6 rule add pref ").append(9001 + owner).append(" fwmark ").append(mark)
-                        .append(" lookup ").append(PRODUCT_ROOT_DNS_TCP_TABLE).append("; ");
-                commands.append("ip -6 rule show pref ").append(9001 + owner).append(" | grep -F -- 'fwmark ")
-                        .append(mark).append(" lookup ").append(PRODUCT_ROOT_DNS_TCP_TABLE).append("' >/dev/null; ");
-            }
-        }
-        commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(hook).append(" -j ").append(chain).append("; ");
-        commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(hook).append(" -j ").append(chain).append("; ");
-        // This is a routing latch for the already selected TCP connection.
-        // The mask is disjoint from netd's lower mark fields. It supplies no
-        // caller or policy authority, and zero CT marks never erase a first
-        // SYN's original reserved bits before native collision validation.
-        commands.append(tool).append(" -w -t mangle -N ").append(ct).append("; ");
-        String save = " -p tcp -m conntrack --ctdir ORIGINAL --ctorigdstport 53"
-                + " -m mark ! --mark 0/" + PRODUCT_ROOT_DNS_TCP_MASK
-                + " -m mark ! --mark 0x40000000/0x40000000 -j CONNMARK --save-mark --nfmask "
-                + PRODUCT_ROOT_DNS_TCP_MASK + " --ctmask " + PRODUCT_ROOT_DNS_TCP_MASK;
-        commands.append(tool).append(" -w -t mangle -A ").append(ct).append(save).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(ct).append(save).append("; ");
-        commands.append(tool).append(" -w -t mangle -A POSTROUTING -j ").append(ct).append("; ");
-        commands.append(tool).append(" -w -t mangle -C POSTROUTING -j ").append(ct).append("; ");
-        return commands.toString();
-    }
-
-    /** Each family's TCP/UDP/Echo INPUT and OUTPUT share Q2. Kernel queue
-     * placement is independent of the one canonical owner assignment. */
-    private static String productRootFamilyHooks(String tool, String outputChain,
-            String inputChain, String uid, String range, int ownerCount) {
-        StringBuilder commands = new StringBuilder(tool + " -w -t mangle -N "
-                + outputChain + "; " + tool + " -w -t mangle -N " + inputChain + "; ");
-        // These inert owner maps are installed and ACKed with the existing
-        // generation-scoped NFQ hook. Only VPP's effective DNS configuration
-        // and a prepared owner listener may issue a SYN redirect operation.
-        // Disabling DNS therefore restores the kernel path without Java
-        // becoming a second DNS configuration authority.
-        commands.append(productRootDnsTcpHooks(tool, ownerCount));
-        String restore = " -p tcp --dport 53 -m connmark ! --mark 0/" + PRODUCT_ROOT_DNS_TCP_MASK
-                + " -j CONNMARK --restore-mark --nfmask " + PRODUCT_ROOT_DNS_TCP_MASK
-                + " --ctmask " + PRODUCT_ROOT_DNS_TCP_MASK;
-        commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(restore).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(restore).append("; ");
-        for (String protocol : new String[] {"udp", "tcp"}) {
-            String dnsMatch = " -p " + protocol
-                    + " --dport 53 -m mark ! --mark 0x40000000/0x40000000";
-            commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(dnsMatch)
-                    .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-            commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
-                    .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
-            commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(dnsMatch)
-                    .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-            commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
-                    .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
-        }
-        String icmp = "ip6tables".equals(tool) ? "ipv6-icmp" : "icmp";
-        String typeOption = "ip6tables".equals(tool) ? " --icmpv6-type " : " --icmp-type ";
-        for (String protocol : new String[] {"udp", "tcp", icmp}) {
-            String[] types = protocol.equals(icmp)
-                    ? new String[] {"echo-request", "echo-reply"} : new String[] {""};
-            for (String type : types) {
-                String match = " -p " + protocol + (type.isEmpty() ? "" : typeOption + type);
-                commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
-                        .append(match).append(" -m owner --uid-owner ").append(uid)
-                        .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-                commands.append(tool).append(" -w -t mangle -A ").append(inputChain)
-                        .append(match).append(" -j NFQUEUE --queue-balance ").append(range)
-                        .append(" --queue-bypass; ");
-                // Check every installed rule, including its no-listener flag.
-                // Queue-full fail-open is independently ACKed on each native
-                // queue socket; --queue-bypass does not configure that case.
-                commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
-                        .append(match).append(" -m owner --uid-owner ").append(uid)
-                        .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-                commands.append(tool).append(" -w -t mangle -C ").append(inputChain)
-                        .append(match).append(" -j NFQUEUE --queue-balance ").append(range)
-                        .append(" --queue-bypass; ");
-            }
-        }
-        return commands.append(tool).append(" -w -t mangle -I OUTPUT -j ").append(outputChain)
-                .append("; ").append(tool).append(" -w -t mangle -I INPUT -j ").append(inputChain)
-                .append("; ").append(tool).append(" -w -t mangle -S ").append(outputChain)
-                .append(" | grep -F -- '--queue-balance ").append(range).append("' >/dev/null; ")
-                .append(tool).append(" -w -t mangle -S ").append(inputChain)
-                .append(" | grep -F -- '--queue-balance ").append(range).append("' >/dev/null; ").toString();
-    }
-
-    /** Delete generation contents first; owner.properties is the final authority removed. */
-    private boolean cleanProductCoreProfile(File profile) {
-        if (profile == null || !profile.exists()) {
-            return true;
-        }
-        File owner = new File(profile, ProductCoreOwner.RECORD_FILE);
-        File[] children = profile.listFiles();
-        if (children == null) {
-            return false;
-        }
-        for (File child : children) {
-            if (!child.equals(owner) && !deleteTree(child)) {
-                return false;
-            }
-        }
-        byte[] ownerAuthority = null;
-        if (owner.isFile()) {
-            try {
-                ownerAuthority = ProductCoreOwner.OwnerRecord.read(owner).encode()
-                        .getBytes(StandardCharsets.US_ASCII);
-            } catch (IOException error) {
-                return false;
-            }
-        }
-        if (owner.exists() && !owner.delete()) {
-            return false;
-        }
-        if (!profile.exists() || profile.delete()) {
-            return true;
-        }
-        // Directory removal can still fail after owner deletion. Restore the
-        // complete authority before reporting cleanup failure so a later
-        // explicit audit can retry without adopting a new owner.
-        if (ownerAuthority != null) {
-            try {
-                ProductCoreOwner.writeAtomic(owner, ownerAuthority);
-            } catch (IOException ignored) {
-                // The failed cleanup remains visible; no replacement follows.
-            }
-        }
-        return false;
-    }
-
-    ProductCoreOwner.OwnerRecord readProductCoreOwner(File profile) {
-        if (profile == null) {
-            return null;
-        }
-        try {
-            return ProductCoreOwner.OwnerRecord.readPending(
-                    new File(profile, ProductCoreOwner.RECORD_FILE));
-        } catch (IOException error) {
-            return null;
-        }
-    }
-
-    private long nextProductCoreGeneration(ProductCoreOwner.GlobalDecision ownerDecision)
-            throws IOException {
-        long highest = Math.max(generation,
-                ownerDecision == null ? 0L : ownerDecision.highestGeneration());
-        File state = new File(getFilesDir(), PRODUCT_CORE_GENERATION_STATE);
-        if (state.isFile()) {
-            Properties values = new Properties();
-            try (InputStream input = new FileInputStream(state)) {
-                values.load(input);
-            }
-            String persisted = values.getProperty("generation", "").trim();
-            if (!persisted.isEmpty()) {
-                try {
-                    highest = Math.max(highest, Long.parseLong(persisted));
-                } catch (NumberFormatException error) {
-                    throw new IOException("Product Core generation state is invalid", error);
-                }
-            }
-        }
-        long next = highest + 1L;
-        if (next <= 0L) {
-            throw new IOException("Product Core generation overflow");
-        }
-        File parent = state.getParentFile();
-        if (parent == null || (!parent.isDirectory() && !parent.mkdirs()
-                && !parent.isDirectory())) {
-            throw new IOException("Product Core generation state directory is unavailable");
-        }
-        ProductCoreOwner.writeAtomic(state, ("generation=" + next + "\n")
-                .getBytes(StandardCharsets.US_ASCII));
-        return next;
-    }
-
-    private ProductCoreOwner.ProcessState auditProductCoreProcess(
-            ProductCoreOwner.OwnerRecord owner, File vpp) {
-        try {
-            RuntimeOwnershipReconciliation.CommandResult result = runProductCoreCommandResult(
-                    ProductCoreOwner.buildProcessAuditCommand(owner, vpp.getPath(),
-                            owner.profile == RuntimeProfile.ROOT ? "0"
-                                    : Integer.toString(android.os.Process.myUid())),
-                    owner.profile);
-            return ProductCoreOwner.processState(result.status, result.output);
-        } catch (RuntimeException error) {
-            appendLog("product_core_owner_audit=unknown " + messageOf(error));
-            return ProductCoreOwner.ProcessState.UNKNOWN;
-        }
-    }
-
-    long auditProductCoreProcessPid(ProductCoreOwner.OwnerRecord owner, File vpp) {
-        try {
-            RuntimeOwnershipReconciliation.CommandResult result = runProductCoreCommandResult(
-                    ProductCoreOwner.buildProcessAuditCommand(owner, vpp.getPath(),
-                            owner.profile == RuntimeProfile.ROOT ? "0"
-                                    : Integer.toString(android.os.Process.myUid())),
-                    owner.profile);
-            return ProductCoreOwner.processPid(result.status, result.output);
-        } catch (RuntimeException error) {
-            appendLog("product_core_owner_pid_audit=unknown " + messageOf(error));
-            return ProductCoreOwner.UNKNOWN_PID;
-        }
-    }
-
-    /** Catch an unregistered VPP in either mutually-exclusive runtime identity. */
-    private ProductCoreOwner.ProcessState auditGlobalProductCoreProcess(File vpp) {
-        try {
-            RuntimeOwnershipReconciliation.CommandResult rootResult = runProductCoreCommandResult(
-                    ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(),
-                            "0"), RuntimeProfile.ROOT);
-            ProductCoreOwner.ProcessState root = ProductCoreOwner.processState(
-                    rootResult.status, rootResult.output);
-            if (root != ProductCoreOwner.ProcessState.GONE) {
-                return root;
-            }
-            RuntimeOwnershipReconciliation.CommandResult vpnResult = runProductCoreCommandResult(
-                    ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(),
-                            Integer.toString(android.os.Process.myUid())), RuntimeProfile.VPN);
-            return ProductCoreOwner.processState(vpnResult.status, vpnResult.output);
-        } catch (RuntimeException error) {
-            appendLog("product_core_global_owner_audit=unknown " + messageOf(error));
-            return ProductCoreOwner.ProcessState.UNKNOWN;
-        }
-    }
-
-    /** Root owner inspection uses the same bounded privileged runner as launch/cleanup. */
-    private RuntimeOwnershipReconciliation.CommandResult runProductCoreCommandResult(
-            String command, RuntimeProfile profile) {
-        Process process = null;
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        try {
-            if (profile == RuntimeProfile.ROOT) {
-                if (!rootCommandAvailable()) {
-                    return new RuntimeOwnershipReconciliation.CommandResult(
-                            ROOT_COMMAND_UNAVAILABLE, "PRODUCT_OWNER_AUDIT_ERROR=root");
-                }
-                process = new ProcessBuilder(SU_PATH, "0", "sh", "-c", command)
-                        .redirectErrorStream(true).start();
-            } else {
-                process = new ProcessBuilder("/system/bin/sh", "-c", command)
-                        .redirectErrorStream(true).start();
-            }
-            if (!process.waitFor(3L, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
-                return new RuntimeOwnershipReconciliation.CommandResult(124,
-                        "PRODUCT_OWNER_AUDIT_ERROR=timeout");
-            }
-            try (InputStream input = process.getInputStream()) {
-                byte[] buffer = new byte[256];
-                int count;
-                while ((count = input.read(buffer)) >= 0) {
-                    if (count > 0 && output.size() < 4096) {
-                        output.write(buffer, 0, Math.min(count, 4096 - output.size()));
-                    }
-                }
-            }
-            return new RuntimeOwnershipReconciliation.CommandResult(process.exitValue(),
-                    output.toString(StandardCharsets.UTF_8.name()));
-        } catch (Exception error) {
-            if (process != null) {
-                process.destroyForcibly();
-            }
-            return new RuntimeOwnershipReconciliation.CommandResult(125,
-                    "PRODUCT_OWNER_AUDIT_ERROR=runner");
-        }
-    }
-
-    private static String requiredProductProperty(Properties properties, String name)
-            throws IOException {
-        String value = properties.getProperty(name, "").trim();
-        if (value.isEmpty()) {
-            throw new IOException("product stage property is missing: " + name);
-        }
-        return value;
-    }
-
-    private static int requiredProductIntProperty(Properties properties, String name)
-            throws IOException {
-        String value = requiredProductProperty(properties, name);
-        try {
-            return Integer.parseInt(value);
-        } catch (NumberFormatException error) {
-            throw new IOException("product manifest property is not an integer: " + name,
-                    error);
-        }
-    }
-
-    private void prepareProductCoreProfile(File profile, File nativeDir,
-                                           ProductCoreOwner.OwnerRecord owner)
-            throws IOException {
-        File runtime = new File(profile, "runtime");
-        File logs = new File(profile, "logs");
-        File svm = new File(profile, "shm");
-        String nativeLibraryPath = safeVppConfigPath(nativeDir);
-        if (!profile.isDirectory() && !profile.mkdirs()) {
-            throw new IOException("unable to create generation-owned Product Core profile");
-        }
-        // Publish owner.properties first. If startup publication is
-        // interrupted, the complete owner fact remains auditable and the
-        // next explicit START can prove it gone, remove this exact profile,
-        // and perform a fresh restart. VPP is launched only after both files.
-        owner.write(new File(profile, ProductCoreOwner.RECORD_FILE));
-        if ((!runtime.isDirectory() && !runtime.mkdirs())
-                || (!logs.isDirectory() && !logs.mkdirs())
-                || (!svm.isDirectory() && !svm.mkdirs())) {
-            throw new IOException("unable to create generation-owned profile directories");
-        }
-        String config = "plugin_path " + nativeLibraryPath + "\n\n"
-                + (owner.profile == RuntimeProfile.VPN
-                    ? activeWorkerPlacement.vpnStartupConfig(activeTunIoCpuId)
-                    : activeWorkerPlacement.startupConfig())
-                + "unix {\n  nodaemon\n  nobanner\n  runtime-dir "
-                + runtime.getPath() + "\n  log " + new File(logs, "vpp.log").getPath()
-                + "\n  cli-listen " + new File(runtime, "cli.sock").getPath()
-                + "\n  cli-no-pager\n}\n\n"
-                + "socksvr {\n  socket-name " + new File(runtime, "api.sock").getPath()
-                + "\n}\n\napi-segment {\n  prefix sakamoto-product-" + generation
-                + "\n}\n\nstatseg {\n  socket-name "
-                + new File(runtime, "statseg.sock").getPath() + "\n}\n\n"
-                + "plugins {\n  path " + nativeLibraryPath
-                + "\n  plugin default { disable }\n  plugin "
-                + PRODUCT_PLUGIN_BINARY + " { enable }\n}\n";
-        // Real startup pool reduction for allocator-pressure validation.
-        // It is neither a runtime fault result override nor a release default.
-        config += (owner.profile == RuntimeProfile.VPN ? vpnPacketProfile
-                : VpnPacketProfile.standard()).bufferConfig(ENABLE_TEST_FAULTS ? nativeBuffers : 0);
-        if (ENABLE_TEST_FAULTS && vpnHevValidation) {
-            // Test-only reductions of actual startup capacity, not runtime
-            // resizing, production defaults, or manufactured fault counters.
-            if (hevLimits != null && !hevLimits.isEmpty()) {
-                if (!hevLimits.matches("[0-9]{1,5}(,[0-9]{1,5}){4}"))
-                    throw new IOException("invalid HEV validation limits");
-                String[] values = hevLimits.split(",");
-                int[] maximum = {256, 258, 256, 1024, 8192};
-                for (int i = 0; i < values.length; ++i) {
-                    int value = Integer.parseInt(values[i]);
-                    if (value < (i == 1 ? 3 : 1) || value > maximum[i])
-                        throw new IOException("HEV validation limit outside reduction range");
-                }
-            }
-            if (hevFlowEntries < 0 || hevFlowEntries > 1024)
-                throw new IOException("invalid FlowRuntime validation capacity");
-            if (hevFlowEntries != 0)
-                config += "product-flow-runtime { entries " + hevFlowEntries + " }\n";
-        }
-        ProductCoreOwner.writeAtomic(new File(profile, "startup.conf"),
-                config.getBytes(StandardCharsets.UTF_8));
-    }
-
-    /**
-     * Render one trusted native-library directory as a VPP config token.
-     * VPP's {@code %s} parser accepts a brace-delimited token and removes
-     * backslash escapes, so paths remain a single value even if a platform
-     * ever supplies whitespace or a config delimiter. Control characters
-     * and colons are rejected because they cannot safely occur in a
-     * line-oriented startup configuration or VPP's colon-separated plugin
-     * path list.
-     */
-    private static String safeVppConfigPath(File path) throws IOException {
-        if (path == null) {
-            throw new IOException("nativeLibraryDir is absent");
-        }
-        String value = path.getPath();
-        if (value.isEmpty() || value.charAt(0) != '/') {
-            throw new IOException("nativeLibraryDir is not absolute");
-        }
-        StringBuilder escaped = new StringBuilder(value.length() + 2);
-        escaped.append('{');
-        for (int index = 0; index < value.length(); index++) {
-            char character = value.charAt(index);
-            if (Character.isISOControl(character) || character == '#' || character == ':') {
-                throw new IOException(
-                        "nativeLibraryDir contains an unsafe startup-config character");
-            }
-            if (character == '\\' || character == '{' || character == '}') {
-                escaped.append('\\');
-            }
-            escaped.append(character);
-        }
-        return escaped.append('}').toString();
     }
 
     private void reconcileDurableRuntime() {
@@ -3692,11 +1478,12 @@ public final class RuntimeService extends VpnService {
      * live/unknown ownership remains an explicit blocking error.
      */
     private void reconcileProductCoreRuntime(boolean forceHealthQuery, long queryRevision) {
+        if (isSupersededServiceInstance() || rootAuthorizationErrorLatched()) return;
         if ((vpnRecoveryPendingEpoch != 0
                 && vpnRecoveryPendingEpoch == explicitRequestEpoch.get())
                 || (rootRecoveryPendingEpoch != 0
                 && rootRecoveryPendingEpoch == explicitRequestEpoch.get())) return;
-        Process process = vppProcess;
+        Process process = this.vpp.process();
         if (processAlive(process) && productCoreSession != null
                 && productCoreSession.isConnected()) {
             if (forceHealthQuery) {
@@ -3718,12 +1505,12 @@ public final class RuntimeService extends VpnService {
         initializeProfilePaths(selected);
         ProductCoreOwner.GlobalDecision ownerDecision;
         try {
-            Properties manifest = readProductManifest();
-            String artifactId = requiredProductProperty(manifest, "artifactId");
-            String revision = requiredProductProperty(manifest, "vppRevision");
+            Properties manifest = ownership.readProductManifest();
+            String artifactId = ProductRuntimeOwnership.requiredProductProperty(manifest, "artifactId");
+            String revision = ProductRuntimeOwnership.requiredProductProperty(manifest, "vppRevision");
             File nativeDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
             File vpp = new File(nativeDir, VPP_BINARY).getCanonicalFile();
-            ownerDecision = auditProductCoreOwners(selected, artifactId, revision, vpp, false);
+            ownerDecision = ownership.auditProductCoreOwners(selected, artifactId, revision, vpp, false);
         } catch (Exception error) {
             ProductCoreOwner.ProfileFact root = ProductCoreOwner.ProfileFact.unknown(
                     RuntimeProfile.ROOT,
@@ -3747,11 +1534,6 @@ public final class RuntimeService extends VpnService {
         }
     }
 
-    File profileDirectory(RuntimeProfile profile) {
-        RuntimeProfile selected = profile == null ? RuntimeProfile.ROOT : profile;
-        return new File(getFilesDir(), "profiles/" + selected.wireName + "/vpp");
-    }
-
     private boolean stopRuntime() {
         return stopRuntime(true);
     }
@@ -3763,16 +1545,16 @@ public final class RuntimeService extends VpnService {
             return false;
         }
         if (!(productCoreSession != null && productCoreSession.isConnected())
-                && !processAlive(vppProcess) && !hasVpnSocketBrokers()
-                && platformNetworkSnapshots == null) {
+                && !processAlive(this.vpp.process()) && !vpnCapture.hasSocketBrokers()
+                && underlayNetworkTracker == null) {
             RuntimeProfile selected = snapshot == null || snapshot.profile == null
                     ? (activeProfile == null ? RuntimeProfile.ROOT : activeProfile)
                     : snapshot.profile;
             activeProfile = selected;
             initializeProfilePaths(selected);
             if (snapshot == null || !snapshot.isActive()) {
-                boolean productProfileResidue = profileDirectory(RuntimeProfile.ROOT).exists()
-                        || profileDirectory(RuntimeProfile.VPN).exists();
+                boolean productProfileResidue = ownership.profileDirectory(RuntimeProfile.ROOT).exists()
+                        || ownership.profileDirectory(RuntimeProfile.VPN).exists();
                 if (productProfileResidue
                         || (selected == RuntimeProfile.ROOT && rootCommandAvailable())) {
                     return stopProductCoreResidue(stopService);
@@ -3795,8 +1577,8 @@ public final class RuntimeService extends VpnService {
             return stopProductCoreResidue(stopService);
         }
         if ((productCoreSession != null && productCoreSession.isConnected())
-                || processAlive(vppProcess) || hasVpnSocketBrokers()
-                || platformNetworkSnapshots != null) {
+                || processAlive(this.vpp.process()) || vpnCapture.hasSocketBrokers()
+                || underlayNetworkTracker != null) {
             RuntimeSnapshot current = snapshot == null
                     ? RuntimeSnapshot.stopped(activeProfile, generation) : snapshot;
             publish(RuntimeSnapshot.stopping(current));
@@ -3806,14 +1588,22 @@ public final class RuntimeService extends VpnService {
                         true, ProductCoreLifecycle.UNKNOWN_PID);
                 return false;
             }
+            ProductCoreOwner.GlobalDecision preKill = ownership.auditProductCoreOwnerForStop(activeProfile);
+            if (!ownership.verifiedGenerationForStop(preKill, activeProfile, generation)) {
+                stopRequested = false;
+                publishError("product_core_owner_unverified",
+                        "STOP could not verify the active Product Core generation", true,
+                        ProductCoreLifecycle.UNKNOWN_PID);
+                return false;
+            }
             RuntimeControlNative.Status closeStatus = closeProductCoreSession();
             boolean closeFailed = closeStatus != null && closeStatus.code != 0;
-            boolean clean = terminateProductCoreProcess();
-            boolean ownerStopped = terminateProductCoreOwnerProcess();
+            boolean ownerStopped = ownership.terminateProductCoreOwnerProcess(preKill, activeProfile);
+            boolean clean = ownerStopped && vpp.terminateProductCoreProcess();
             clean = (activeProfile == RuntimeProfile.ROOT
                     ? ownerStopped : clean && ownerStopped) && !closeFailed;
             if (clean) {
-                ProductCoreOwner.GlobalDecision postKill = auditProductCoreOwnerForStop();
+                ProductCoreOwner.GlobalDecision postKill = ownership.auditProductCoreOwnerForStop(activeProfile);
                 if (postKill.action == ProductCoreOwner.Action.BLOCK_LIVE
                         || postKill.action == ProductCoreOwner.Action.BLOCK_UNKNOWN) {
                     stopRequested = false;
@@ -3821,12 +1611,15 @@ public final class RuntimeService extends VpnService {
                             ProductCoreLifecycle.UNKNOWN_PID);
                     return false;
                 }
-                clean = (!ENABLE_TEST_FAULTS || !cleanupFaultInjected) && cleanProductCoreResidue(postKill);
+                clean = ((activeProfile != null && activeProfile != RuntimeProfile.ROOT
+                        && !postKill.shouldClean(RuntimeProfile.ROOT))
+                        || firewall.productRootNfqueueResidueClean())
+                        && ownership.cleanProductCoreResidue(postKill);
                 if (clean) {
                     // A final global executable/profile audit is the barrier
                     // immediately before publishing STOPPED; it catches an
                     // opposite-profile owner without killing it again.
-                    ProductCoreOwner.GlobalDecision finalAudit = auditProductCoreOwnerForStop();
+                    ProductCoreOwner.GlobalDecision finalAudit = ownership.auditProductCoreOwnerForStop(activeProfile);
                     if (finalAudit.action == ProductCoreOwner.Action.BLOCK_LIVE
                             || finalAudit.action == ProductCoreOwner.Action.BLOCK_UNKNOWN) {
                         stopRequested = false;
@@ -3834,7 +1627,7 @@ public final class RuntimeService extends VpnService {
                                 ProductCoreLifecycle.UNKNOWN_PID);
                         return false;
                     }
-                    clean = (!ENABLE_TEST_FAULTS || !cleanupFaultInjected) && cleanProductCoreResidue(finalAudit);
+                    clean = (!ENABLE_TEST_FAULTS || !cleanupFaultInjected) && ownership.cleanProductCoreResidue(finalAudit);
                 }
             }
             if (!clean) {
@@ -3847,7 +1640,7 @@ public final class RuntimeService extends VpnService {
                 return false;
             }
             productCoreSession = null;
-            vppProcess = null;
+            vpp.clearExitedProcess();
             productCaptureStarted = false;
             clearProfileHandles();
             boolean published = publish(RuntimeSnapshot.stopped(
@@ -3873,53 +1666,16 @@ public final class RuntimeService extends VpnService {
             return false;
         }
         initializeProfilePaths(activeProfile);
-        if (!productRootNfqueueResidueClean()) {
-            publishError("cleanup_failed",
-                    "Root NFQUEUE hook/queue residue could not be removed", true,
-                    ProductCoreLifecycle.UNKNOWN_PID);
+        ProductRuntimeOwnership.StopFailure failure = ownership.stopResidue(
+                activeProfile, this::isSupersededServiceInstance, ENABLE_TEST_FAULTS && cleanupFaultInjected);
+        if (failure != null) {
             stopRequested = false;
+            if (failure.code != null)
+                publishError(failure.code, failure.detail, true, ProductCoreLifecycle.UNKNOWN_PID);
             return false;
-        }
-        ProductCoreOwner.GlobalDecision ownerDecision = auditProductCoreOwnerForStop();
-        if (ownerDecision.action == ProductCoreOwner.Action.BLOCK_LIVE) {
-            if (isSupersededServiceInstance()) {
-                appendLog("product_core_global_cleanup=skipped_superseded_service");
-                stopRequested = false;
-                return false;
-            }
-            if ((ENABLE_TEST_FAULTS && cleanupFaultInjected) || !terminateGlobalProductCoreProcessesForStop()) {
-                publishError(ownerDecision.errorCode, ownerDecision.detail, true,
-                        ProductCoreLifecycle.UNKNOWN_PID);
-                stopRequested = false;
-                return false;
-            }
-            ownerDecision = auditProductCoreOwnerForStop();
-        }
-        if (ownerDecision.action == ProductCoreOwner.Action.BLOCK_LIVE
-                || ownerDecision.action == ProductCoreOwner.Action.BLOCK_UNKNOWN) {
-            publishError(ownerDecision.errorCode, ownerDecision.detail, true,
-                    ProductCoreLifecycle.UNKNOWN_PID);
-            stopRequested = false;
-            return false;
-        }
-        if (ownerDecision.action == ProductCoreOwner.Action.CLEAN_THEN_START) {
-            if (ENABLE_TEST_FAULTS && cleanupFaultInjected) {
-                publishError("cleanup_failed",
-                        "generation-owned Product Core cleanup failed", true,
-                        ProductCoreLifecycle.UNKNOWN_PID);
-                stopRequested = false;
-                return false;
-            }
-            if (!cleanProductCoreResidue(ownerDecision)) {
-                publishError("cleanup_failed",
-                        "exact Product Core owner profile cleanup failed", true,
-                        ProductCoreLifecycle.UNKNOWN_PID);
-                stopRequested = false;
-                return false;
-            }
         }
         productCoreSession = null;
-        vppProcess = null;
+        vpp.clearExitedProcess();
         productCaptureStarted = false;
         clearProfileHandles();
         RuntimeProfile selected = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
@@ -3935,127 +1691,6 @@ public final class RuntimeService extends VpnService {
             stopSelf();
         }
         return published && !persistenceGate.isPersistenceUnavailable();
-    }
-
-    private ProductCoreOwner.GlobalDecision auditProductCoreOwnerForStop() {
-        try {
-            Properties manifest = readProductManifest();
-            String artifactId = requiredProductProperty(manifest, "artifactId");
-            String revision = requiredProductProperty(manifest, "vppRevision");
-            File nativeDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
-            File vpp = new File(nativeDir, VPP_BINARY).getCanonicalFile();
-            return auditProductCoreOwners(activeProfile, artifactId, revision, vpp, false);
-        } catch (Exception error) {
-            String detail = "Product Core owner identity could not be audited: "
-                    + messageOf(error);
-            return ProductCoreOwner.decideGlobalForStart(activeProfile,
-                    ProductCoreOwner.ProfileFact.unknown(RuntimeProfile.ROOT, detail),
-                    ProductCoreOwner.ProfileFact.unknown(RuntimeProfile.VPN, detail), false,
-                    ProductCoreOwner.ProcessState.UNKNOWN);
-        }
-    }
-
-    private boolean terminateGlobalProductCoreProcessesForStop() {
-        if (isSupersededServiceInstance()) {
-            appendLog("product_core_global_cleanup=skipped_superseded_service");
-            return false;
-        }
-        if (ENABLE_TEST_FAULTS && cleanupFaultInjected) {
-            return false;
-        }
-        try {
-            File nativeDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
-            File vpp = new File(nativeDir, VPP_BINARY).getCanonicalFile();
-            return terminateGlobalProductCoreProcess(vpp, RuntimeProfile.ROOT)
-                    && terminateGlobalProductCoreProcess(vpp, RuntimeProfile.VPN);
-        } catch (Exception error) {
-            appendLog("product_core_global_terminate=failed " + messageOf(error));
-            return false;
-        }
-    }
-
-    private boolean terminateGlobalProductCoreProcess(File vpp, RuntimeProfile profile) {
-        long pid = auditGlobalProductCoreProcessPid(vpp, profile);
-        if (pid == ProductCoreOwner.UNKNOWN_PID) {
-            ProductCoreOwner.ProcessState state = auditGlobalProductCoreProcess(vpp, profile);
-            if (state == ProductCoreOwner.ProcessState.GONE) {
-                return true;
-            }
-            appendLog("product_core_global_terminate=unknown profile=" + profile.wireName);
-            return false;
-        }
-        appendLog("product_core_global_terminate=TERM profile=" + profile.wireName
-                + " pid=" + pid);
-        runPlatformCommandStatus(profile, "kill -TERM " + pid, 2L);
-        if (waitGlobalProductCoreProcessGone(vpp, profile, STOP_TERM_MILLIS)) {
-            return true;
-        }
-        long currentPid = auditGlobalProductCoreProcessPid(vpp, profile);
-        if (currentPid == ProductCoreOwner.UNKNOWN_PID) {
-            return waitGlobalProductCoreProcessGone(vpp, profile, STOP_KILL_MILLIS);
-        }
-        if (currentPid != pid) {
-            appendLog("product_core_global_terminate=pid_changed profile="
-                    + profile.wireName + " original=" + pid + " current=" + currentPid);
-            return false;
-        }
-        appendLog("product_core_global_terminate=KILL profile=" + profile.wireName
-                + " pid=" + currentPid);
-        runPlatformCommandStatus(profile, "kill -KILL " + currentPid, 2L);
-        return waitGlobalProductCoreProcessGone(vpp, profile, STOP_KILL_MILLIS);
-    }
-
-    private boolean waitGlobalProductCoreProcessGone(File vpp, RuntimeProfile profile,
-                                                     long timeoutMillis) {
-        long deadline = System.currentTimeMillis() + timeoutMillis;
-        while (true) {
-            ProductCoreOwner.ProcessState state = auditGlobalProductCoreProcess(vpp, profile);
-            if (state == ProductCoreOwner.ProcessState.GONE) {
-                return true;
-            }
-            if (System.currentTimeMillis() >= deadline) {
-                return false;
-            }
-            try {
-                Thread.sleep(100L);
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-        }
-    }
-
-    private ProductCoreOwner.ProcessState auditGlobalProductCoreProcess(
-            File vpp, RuntimeProfile profile) {
-        try {
-            RuntimeProfile selected = profile == null ? RuntimeProfile.ROOT : profile;
-            String expectedUid = selected == RuntimeProfile.ROOT ? "0"
-                    : Integer.toString(android.os.Process.myUid());
-            RuntimeOwnershipReconciliation.CommandResult result = runProductCoreCommandResult(
-                    ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(), expectedUid),
-                    selected);
-            return ProductCoreOwner.processState(result.status, result.output);
-        } catch (RuntimeException error) {
-            appendLog("product_core_global_owner_audit=unknown profile="
-                    + (profile == null ? "root" : profile.wireName) + " " + messageOf(error));
-            return ProductCoreOwner.ProcessState.UNKNOWN;
-        }
-    }
-
-    private long auditGlobalProductCoreProcessPid(File vpp, RuntimeProfile profile) {
-        try {
-            RuntimeProfile selected = profile == null ? RuntimeProfile.ROOT : profile;
-            String expectedUid = selected == RuntimeProfile.ROOT ? "0"
-                    : Integer.toString(android.os.Process.myUid());
-            RuntimeOwnershipReconciliation.CommandResult result = runProductCoreCommandResult(
-                    ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(), expectedUid),
-                    selected);
-            return ProductCoreOwner.processPid(result.status, result.output);
-        } catch (RuntimeException error) {
-            appendLog("product_core_global_owner_pid_audit=unknown profile="
-                    + (profile == null ? "root" : profile.wireName) + " " + messageOf(error));
-            return ProductCoreOwner.UNKNOWN_PID;
-        }
     }
 
     private void pauseProtection() {
@@ -4075,14 +1710,6 @@ public final class RuntimeService extends VpnService {
         }
     }
 
-    int runPlatformCommandStatus(RuntimeProfile selected, String command,
-                                         long timeoutSeconds) {
-        RuntimeProfile profileType = selected == null ? RuntimeProfile.ROOT : selected;
-        return profileType == RuntimeProfile.ROOT
-                ? runRootCommandStatus(command, timeoutSeconds)
-                : runAppCommandStatus(command, timeoutSeconds);
-    }
-
     private void failWithoutRuntime(String code, String message) {
         publishError(code, message, false, -1L);
         stopIfInactive();
@@ -4095,231 +1722,6 @@ public final class RuntimeService extends VpnService {
         stopIfInactive();
     }
 
-    private VpnTunPlatformSession establishPacketAdapterSession(
-            ProductPacketAdapterContract adapter, InetAddress[] dnsServers) {
-        if (adapter == null || !adapter.requiresVpnPlatformSession) {
-            return null;
-        }
-        if (VpnService.prepare(this) != null) {
-            failSelectedProfileWithoutRuntime("vpn_authorization_required",
-                    "VpnService authorization is required before establishing the TUN");
-            return null;
-        }
-        if (ENABLE_TEST_FAULTS && "establish_null".equals(vpnFaultMode)) {
-            failSelectedProfileWithoutRuntime("vpn_establish_returned_null",
-                    "S185 fault mode simulated VpnService.Builder.establish returning null");
-            return null;
-        }
-        VpnTunPlatformSession.EstablishResult result =
-                VpnTunPlatformSession.establish(this, adapter.enableIpv6,
-                        ENABLE_TEST_FAULTS && vpnGraphValidation, dnsServers, vpnPacketProfile.mtu);
-        if (!result.ok) {
-            failSelectedProfileWithoutRuntime(result.errorCode, result.errorMessage);
-            return null;
-        }
-        return result.session;
-    }
-
-    private boolean attachVpnTunSessionAfterHealth(RuntimeProfile profile,
-                                                   VpnTunPlatformSession session) {
-        if (profile != RuntimeProfile.VPN) {
-            return true;
-        }
-        if (session == null || !session.isOpen()) {
-            appendLog("vpn_tun_control_attach=missing_session");
-            return false;
-        }
-        RuntimeControlFdClient.AttachResult readiness =
-                RuntimeControlFdClient.waitForVpnTunHandoffReady();
-        if (!readiness.ok) {
-            appendLog("vpn_tun_control_ready=failed code=" + readiness.errorCode
-                    + " message=" + readiness.errorMessage);
-            return false;
-        }
-        appendLog("vpn_tun_control_ready=ok");
-        int rawFd = session.releaseFd();
-        RuntimeControlFdClient.AttachResult result =
-                RuntimeControlFdClient.attachVpnTun(rawFd, session.ipv6Enabled);
-        if (!result.ok) {
-            appendLog("vpn_tun_control_attach=failed code=" + result.errorCode
-                    + " message=" + result.errorMessage);
-            return false;
-        }
-        if (!ProductPacketAdapterContract.VPN_ADAPTER.equals(result.adapter)
-                || !result.fdAttached || result.ipv6Enabled != session.ipv6Enabled) {
-            appendLog("vpn_tun_control_attach=invalid_result adapter=" + result.adapter
-                    + " fdAttached=" + result.fdAttached
-                    + " ipv6Enabled=" + result.ipv6Enabled);
-            return false;
-        }
-        appendLog("vpn_tun_control_attach=ok adapter=" + result.adapter
-                + " ipv6Enabled=" + result.ipv6Enabled);
-        return true;
-    }
-
-    private boolean attachVpnTunSessionForProductCore(VpnTunPlatformSession session) {
-        if (activeProfile != RuntimeProfile.VPN) {
-            return true;
-        }
-        return attachVpnTunSessionAfterHealth(RuntimeProfile.VPN, session);
-    }
-
-    private RuntimeControlNative.Status waitForVpnAdapterReadyAfterHandoff(
-            RuntimeControlNative.Session session, ProductPacketAdapterContract adapter)
-            throws InterruptedException {
-        productCoreConnectFailureCode = "";
-        productCoreConnectFailureMessage = "";
-        if (session == null || !session.isConnected()) {
-            productCoreConnectFailureCode = "product_core_session_missing";
-            productCoreConnectFailureMessage =
-                    "Product Core session is unavailable after VPN fd handoff";
-            return null;
-        }
-        for (int attempt = 0; attempt < HEALTH_ATTEMPTS; ++attempt) {
-            if (stopRequested || !processAlive(vppProcess)) {
-                productCoreConnectFailureCode = "product_core_not_ready";
-                productCoreConnectFailureMessage =
-                        "Product Core stopped while waiting for VPN adapter readiness";
-                return null;
-            }
-            RuntimeControlNative.Status status = session.query();
-            String validation;
-            if (status != null && status.code != 0) {
-                validation = ProductCoreLifecycle.failureCode(status);
-            } else {
-                validation = ProductCoreLifecycle.validate(generation, productArtifactId,
-                        productApiIdentity, productVppRevision, productAbiVersion,
-                        productApiVersion, status, adapter.adapterReadyAfterHandoff
-                                && (!ENABLE_TEST_FAULTS || !vpnGraphValidation));
-            }
-            if (validation.isEmpty()) {
-                return status;
-            }
-            if (!ProductCoreLifecycle.isRetryableConnectionFailure(validation)) {
-                productCoreConnectFailureCode = validation;
-                productCoreConnectFailureMessage = status == null
-                        ? validation : status.errorDetail;
-                return null;
-            }
-            Thread.sleep(HEALTH_RETRY_MILLIS);
-        }
-        productCoreConnectFailureCode = "product_core_not_ready";
-        productCoreConnectFailureMessage =
-                "VPN ProductCore adapter readiness did not converge after fd handoff";
-        return null;
-    }
-
-    private boolean startVpnHevTransportAfterTun(RuntimeProfile profile, File nativeDir,
-                                                 File currentProfile) {
-        if (profile != RuntimeProfile.VPN) {
-            return true;
-        }
-        VpnHevTransportSession.StartResult result =
-                VpnHevTransportSession.start(this, nativeDir.getPath(),
-                        new File(currentProfile, "logs"));
-        if (!result.ok) {
-            appendLog("vpn_hev_transport=failed code=" + result.errorCode
-                    + " message=" + result.errorMessage);
-            return false;
-        }
-        vpnHevSession = result.session;
-        appendLog("vpn_hev_transport=ok name=" + VpnHevTransportSession.TRANSPORT_NAME
-                + " socksPort=" + VpnHevTransportSession.DEFAULT_SOCKS_PORT);
-        return true;
-    }
-
-    private void closeVpnTunSessionAfterNativeHandoff() {
-        VpnTunPlatformSession session = vpnTunSession;
-        vpnTunSession = null;
-        closeVpnTunSessionQuietly(session);
-    }
-
-    private void closeVpnTunSessionQuietly(VpnTunPlatformSession session) {
-        if (session == null) {
-            return;
-        }
-        try {
-            session.close();
-        } catch (IOException error) {
-            appendLog("vpn_tun_cleanup_failed=" + messageOf(error));
-        }
-    }
-
-    private void closeVpnHevSessionQuietly() {
-        VpnHevTransportSession session = vpnHevSession;
-        vpnHevSession = null;
-        if (session == null) {
-            return;
-        }
-        try {
-            session.close();
-        } catch (RuntimeException error) {
-            appendLog("vpn_hev_cleanup_failed=" + messageOf(error));
-        }
-    }
-
-    private void closeVpnDirectUdp4SessionQuietly() {
-        VpnDirectUdp4TransportSession session = vpnDirectUdp4Session;
-        vpnDirectUdp4Session = null;
-        if (session == null) {
-            return;
-        }
-        try {
-            session.close();
-        } catch (RuntimeException error) {
-            appendLog("vpn_direct_udp4_cleanup_failed=" + messageOf(error));
-        }
-    }
-
-    private void closeVpnDirectUdp6SessionQuietly() {
-        VpnDirectUdp6TransportSession session = vpnDirectUdp6Session;
-        vpnDirectUdp6Session = null;
-        if (session == null) {
-            return;
-        }
-        try {
-            session.close();
-        } catch (RuntimeException error) {
-            appendLog("vpn_direct_udp6_cleanup_failed=" + messageOf(error));
-        }
-    }
-
-    private void closeVpnDirectTcp4SessionQuietly() {
-        VpnDirectTcp4TransportSession session = vpnDirectTcp4Session;
-        vpnDirectTcp4Session = null;
-        if (session == null) {
-            return;
-        }
-        try {
-            session.close();
-        } catch (RuntimeException error) {
-            appendLog("vpn_direct_tcp4_cleanup_failed=" + messageOf(error));
-        }
-    }
-
-    private void closeVpnDirectTcp6SessionQuietly() {
-        VpnDirectTcp6TransportSession session = vpnDirectTcp6Session;
-        vpnDirectTcp6Session = null;
-        if (session == null) {
-            return;
-        }
-        try {
-            session.close();
-        } catch (RuntimeException error) {
-            appendLog("vpn_direct_tcp6_cleanup_failed=" + messageOf(error));
-        }
-    }
-
-    private void resetVpnDirectUnderlaySnapshot() {
-        vpnDirectUnderlayEpoch = -1L;
-        vpnDirectUnderlayTransport = "";
-        vpnDirectUnderlayNetworkHandle = -1L;
-        vpnDirectUdp4NetworkHandle = -1L;
-        vpnDirectUdp6NetworkHandle = -1L;
-        vpnDirectTcp4NetworkHandle = -1L;
-        vpnDirectTcp6NetworkHandle = -1L;
-    }
-
     void publishError(String code, String message, boolean mayBeActive, long pid) {
         RuntimeSnapshot current = snapshot == null
                 ? RuntimeSnapshot.stopped(activeProfile, generation) : snapshot;
@@ -4328,22 +1730,11 @@ public final class RuntimeService extends VpnService {
                 current.generation));
     }
 
-    private void publishHealthError(VppHealthHandshake.Result health, String message,
-                                    boolean mayBeActive, long pid) {
-        RuntimeSnapshot current = snapshot == null
-                ? RuntimeSnapshot.stopped(activeProfile, generation) : snapshot;
-        String version = health == null || health.version.isEmpty()
-                ? current.version : health.version;
-        String code = health == null || health.errorCode.isEmpty()
-                ? "health_handshake_failed" : health.errorCode;
-        publish(RuntimeSnapshot.error(current.profile, current.protocol, version, current.artifact,
-                current.abi, code, message, mayBeActive, pid, current.generation));
-    }
-
     private boolean publish(RuntimeSnapshot next) {
+        if (!isCurrentServiceInstance()) return false;
         synchronized (stateLock) {
             RuntimeStateStore.PersistenceGate.Result result = persistenceGate.publish(
-                    getFilesDir(), next, processAlive(vppProcess));
+                    getFilesDir(), next, processAlive(this.vpp.process()));
             snapshot = result.snapshot;
             if (!result.persisted) {
                 exposePersistenceFailure(result, "publish");
@@ -4359,11 +1750,6 @@ public final class RuntimeService extends VpnService {
                     manager.notify(NOTIFICATION_ID, buildNotification(next));
                 }
             }
-            if (next.profile == RuntimeProfile.VPN
-                    && RuntimeSnapshot.STATE_ERROR.equals(next.state)) {
-                writeS185VpnFaultRecoveryErrorStatus(next);
-            }
-            writeS186ProfileSwitchBarrierStatus(next);
         }
         appendLog("runtime_state=" + next.state + " profile=" + next.profile.wireName
                 + " health=" + next.health + (next.errorCode.isEmpty() ? ""
@@ -4430,28 +1816,6 @@ public final class RuntimeService extends VpnService {
             values.putString(RuntimeControlProtocol.EXTRA_PROFILE_ERROR, error);
         }
         reply.send(error == null ? Activity.RESULT_OK : Activity.RESULT_CANCELED, values);
-    }
-
-    private void setProductNetworkGate(ApplicationSubjectId subjectId,
-                                       NetworkContextId context,
-                                       boolean blocked) {
-        final String path = "product-state/complete-rule-config.properties";
-        RuntimeControlNative.Session session = productCoreSession;
-        if (session == null || !session.isConnected()) {
-            writeBestEffortEvidenceFile(path, "error=management_unavailable\n");
-            return;
-        }
-        try {
-            RuleConfiguration.CompleteStatus current = session.completeRuleConfig(0, 0L, new long[0]);
-            if (current.transportCode != 0) {
-                writeBestEffortEvidenceFile(path, "error=network_disable_query_failed\n");
-                return;
-            }
-            long[] scope = RuleConfiguration.networkDisable(subjectId.uid, context.wireId, blocked);
-            manageCompleteRuleConfiguration(3, current.savedRevision, scope);
-        } catch (RuntimeException error) {
-            writeBestEffortEvidenceFile(path, "error=network_disable_request_failed\n");
-        }
     }
 
     /**
@@ -4539,810 +1903,13 @@ public final class RuntimeService extends VpnService {
         }
     }
 
-    private void ensureOwnerToken(File runtime) throws IOException {
-        File token = new File(runtime, "owner.token");
-        if (token.isFile() && !readOwnerToken().isEmpty()) {
-            return;
-        }
-        String value = UUID.randomUUID().toString();
-        try (FileOutputStream output = new FileOutputStream(token)) {
-            output.write((value + "\n").getBytes(StandardCharsets.US_ASCII));
-            output.getFD().sync();
-        }
-    }
-
-    private String readOwnerToken() {
-        initializeProfilePaths(activeProfile);
-        return readOwnerToken(profileRoot);
-    }
-
-    private String readOwnerToken(File profile) {
-        File token = new File(new File(profile, "runtime"), "owner.token");
-        try (FileInputStream input = new FileInputStream(token)) {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            byte[] buffer = new byte[64];
-            int count;
-            while ((count = input.read(buffer)) >= 0) {
-                if (count > 0) {
-                    bytes.write(buffer, 0, count);
-                }
-            }
-            String value = bytes.toString(StandardCharsets.US_ASCII.name()).trim();
-            return value.matches("[0-9a-fA-F-]{36}") ? value : "";
-        } catch (Exception ignored) {
-            return "";
-        }
-    }
-
     private void clearProfileHandles() {
         if (rootFaultChannel != null) {
             rootFaultChannel.close();
             rootFaultChannel = null;
         }
-        closeVpnDirectTcp4SessionQuietly();
-        closeVpnDirectTcp6SessionQuietly();
-        closeVpnDirectUdp6SessionQuietly();
-        closeVpnDirectUdp4SessionQuietly();
-        closeVpnHevSessionQuietly();
-        closeVpnTunSessionAfterNativeHandoff();
-        resetVpnDirectUnderlaySnapshot();
         profileRoot = null;
         pidFile = null;
-    }
-
-    private static final class VpnDirectUdp4TransportSession implements AutoCloseable {
-        static final String TRANSPORT_NAME = "direct-udp4-protected-socket";
-
-        private final RuntimeService service;
-        private final long networkHandle;
-        private boolean closed;
-
-        private VpnDirectUdp4TransportSession(RuntimeService service, long networkHandle) {
-            this.service = service;
-            this.networkHandle = networkHandle;
-        }
-
-        static StartResult start(RuntimeService service) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct UDP4 protect");
-            }
-            UnderlayNetwork underlay = UnderlayNetwork.select(service);
-            return start(service, underlay);
-        }
-
-        static StartResult start(RuntimeService service, UnderlayNetwork underlay) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct UDP4 protect");
-            }
-            if (underlay == null) {
-                return StartResult.error("vpn_underlay_unavailable",
-                        "No underlay Network snapshot is available for Direct UDP4");
-            }
-            if (!underlay.available) {
-                return StartResult.error(underlay.errorCode, underlay.errorMessage);
-            }
-
-            DatagramSocket socket = null;
-            ParcelFileDescriptor descriptor = null;
-            int rawFd = -1;
-            try {
-                socket = new DatagramSocket(null);
-                socket.setReuseAddress(true);
-                if (ENABLE_TEST_FAULTS && "protect_false".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_udp4_protect_failed",
-                            "S185 fault mode simulated VpnService.protect false for Direct UDP4");
-                }
-                if (!service.protect(socket)) {
-                    return StartResult.error("vpn_direct_udp4_protect_failed",
-                            "VpnService.protect returned false for Direct UDP4 socket");
-                }
-                if (ENABLE_TEST_FAULTS && "bind_failed".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_udp4_bind_failed",
-                            "S185 fault mode simulated Network.bindSocket failure for Direct UDP4");
-                }
-                underlay.network.bindSocket(socket);
-                socket.bind(new InetSocketAddress(0));
-                service.setUnderlyingNetworks(new Network[]{underlay.network});
-
-                // Keep the documented ParcelFileDescriptor.fromDatagramSocket(socket).dup()
-                // pattern explicit: Android returns a dup on modern devices, and the dup
-                // is the descriptor transferred to the ProductCore VPP process.
-                ParcelFileDescriptor sourceDescriptor =
-                        ParcelFileDescriptor.fromDatagramSocket(socket);
-                try {
-                    descriptor = sourceDescriptor.dup();
-                } finally {
-                    sourceDescriptor.close();
-                }
-                rawFd = descriptor.detachFd();
-                RuntimeControlFdClient.AttachResult attach =
-                        RuntimeControlFdClient.attachVpnTransport(rawFd);
-                rawFd = -1;
-                if (!attach.ok) {
-                    return StartResult.error(attach.errorCode.isEmpty()
-                                    ? "vpn_direct_udp4_attach_failed" : attach.errorCode,
-                            attach.errorMessage.isEmpty()
-                                    ? "Direct UDP4 fd attach failed" : attach.errorMessage);
-                }
-                if (!ProductPacketAdapterContract.VPN_ADAPTER.equals(attach.adapter)
-                        || !attach.transportFdAttached) {
-                    return StartResult.error("vpn_direct_udp4_attach_invalid_result",
-                            "Direct UDP4 attach did not prove the ProductCore handoff");
-                }
-                socket.close();
-                socket = null;
-                return StartResult.ready(new VpnDirectUdp4TransportSession(
-                        service, underlay.networkHandle));
-            } catch (Exception error) {
-                return StartResult.error("vpn_direct_udp4_start_failed", messageOf(error));
-            } finally {
-                if (rawFd >= 0) {
-                    closeRawFdQuietly(rawFd);
-                }
-                if (descriptor != null) {
-                    try {
-                        descriptor.close();
-                    } catch (IOException ignored) {
-                        // The attach result already records the actionable failure.
-                    }
-                }
-                if (socket != null) {
-                    socket.close();
-                }
-            }
-        }
-
-        @Override
-        public synchronized void close() {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            service.setUnderlyingNetworks(null);
-        }
-
-        private static void closeRawFdQuietly(int rawFd) {
-            try {
-                ParcelFileDescriptor.adoptFd(rawFd).close();
-            } catch (IOException ignored) {
-                // Best-effort cleanup of a not-yet-transferred descriptor.
-            }
-        }
-
-        static final class StartResult {
-            final boolean ok;
-            final VpnDirectUdp4TransportSession session;
-            final String errorCode;
-            final String errorMessage;
-            final long networkHandle;
-
-            private StartResult(boolean ok, VpnDirectUdp4TransportSession session,
-                                String errorCode, String errorMessage, long networkHandle) {
-                this.ok = ok;
-                this.session = session;
-                this.errorCode = BoundedText.value(errorCode, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.errorMessage =
-                        BoundedText.value(errorMessage, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.networkHandle = networkHandle;
-            }
-
-            static StartResult ready(VpnDirectUdp4TransportSession session) {
-                return new StartResult(true, session, "", "", session.networkHandle);
-            }
-
-            static StartResult error(String code, String message) {
-                return new StartResult(false, null, code, message, -1L);
-            }
-        }
-    }
-
-    private static final class VpnDirectUdp6TransportSession implements AutoCloseable {
-        static final String TRANSPORT_NAME = "direct-udp6-protected-socket";
-
-        private final RuntimeService service;
-        private final long networkHandle;
-        private boolean closed;
-
-        private VpnDirectUdp6TransportSession(RuntimeService service, long networkHandle) {
-            this.service = service;
-            this.networkHandle = networkHandle;
-        }
-
-        static StartResult start(RuntimeService service) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct UDP6 protect");
-            }
-            UnderlayNetwork underlay = UnderlayNetwork.select(service);
-            return start(service, underlay);
-        }
-
-        static StartResult start(RuntimeService service, UnderlayNetwork underlay) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct UDP6 protect");
-            }
-            if (underlay == null) {
-                return StartResult.error("vpn_underlay_unavailable",
-                        "No underlay Network snapshot is available for Direct UDP6");
-            }
-            if (!underlay.available) {
-                return StartResult.error(underlay.errorCode, underlay.errorMessage);
-            }
-
-            DatagramSocket socket = null;
-            ParcelFileDescriptor descriptor = null;
-            int rawFd = -1;
-            try {
-                socket = new DatagramSocket(null);
-                socket.setReuseAddress(true);
-                if (ENABLE_TEST_FAULTS && "protect_false".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_udp6_protect_failed",
-                            "S185 fault mode simulated VpnService.protect false for Direct UDP6");
-                }
-                if (!service.protect(socket)) {
-                    return StartResult.error("vpn_direct_udp6_protect_failed",
-                            "VpnService.protect returned false for Direct UDP6 socket");
-                }
-                if (ENABLE_TEST_FAULTS && "bind_failed".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_udp6_bind_failed",
-                            "S185 fault mode simulated Network.bindSocket failure for Direct UDP6");
-                }
-                underlay.network.bindSocket(socket);
-                socket.bind(new InetSocketAddress(InetAddress.getByName("::"), 0));
-                service.setUnderlyingNetworks(new Network[]{underlay.network});
-
-                // Keep the documented ParcelFileDescriptor.fromDatagramSocket(socket).dup()
-                // pattern explicit: the dup is consumed by ProductCore.
-                ParcelFileDescriptor sourceDescriptor =
-                        ParcelFileDescriptor.fromDatagramSocket(socket);
-                try {
-                    descriptor = sourceDescriptor.dup();
-                } finally {
-                    sourceDescriptor.close();
-                }
-                rawFd = descriptor.detachFd();
-                RuntimeControlFdClient.AttachResult attach =
-                        RuntimeControlFdClient.attachVpnUdp6Transport(rawFd);
-                rawFd = -1;
-                if (!attach.ok) {
-                    return StartResult.error(attach.errorCode.isEmpty()
-                                    ? "vpn_direct_udp6_attach_failed" : attach.errorCode,
-                            attach.errorMessage.isEmpty()
-                                    ? "Direct UDP6 fd attach failed" : attach.errorMessage);
-                }
-                if (!ProductPacketAdapterContract.VPN_ADAPTER.equals(attach.adapter)
-                        || !attach.transportFdAttached) {
-                    return StartResult.error("vpn_direct_udp6_attach_invalid_result",
-                            "Direct UDP6 attach did not prove the ProductCore handoff");
-                }
-                socket.close();
-                socket = null;
-                return StartResult.ready(new VpnDirectUdp6TransportSession(
-                        service, underlay.networkHandle));
-            } catch (Exception error) {
-                return StartResult.error("vpn_direct_udp6_start_failed", messageOf(error));
-            } finally {
-                if (rawFd >= 0) {
-                    closeRawFdQuietly(rawFd);
-                }
-                if (descriptor != null) {
-                    try {
-                        descriptor.close();
-                    } catch (IOException ignored) {
-                        // The attach result already records the actionable failure.
-                    }
-                }
-                if (socket != null) {
-                    socket.close();
-                }
-            }
-        }
-
-        @Override
-        public synchronized void close() {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            service.setUnderlyingNetworks(null);
-        }
-
-        private static void closeRawFdQuietly(int rawFd) {
-            try {
-                ParcelFileDescriptor.adoptFd(rawFd).close();
-            } catch (IOException ignored) {
-                // Best-effort cleanup of a not-yet-transferred descriptor.
-            }
-        }
-
-        static final class StartResult {
-            final boolean ok;
-            final VpnDirectUdp6TransportSession session;
-            final String errorCode;
-            final String errorMessage;
-            final long networkHandle;
-
-            private StartResult(boolean ok, VpnDirectUdp6TransportSession session,
-                                String errorCode, String errorMessage, long networkHandle) {
-                this.ok = ok;
-                this.session = session;
-                this.errorCode = BoundedText.value(errorCode, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.errorMessage =
-                        BoundedText.value(errorMessage, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.networkHandle = networkHandle;
-            }
-
-            static StartResult ready(VpnDirectUdp6TransportSession session) {
-                return new StartResult(true, session, "", "", session.networkHandle);
-            }
-
-            static StartResult error(String code, String message) {
-                return new StartResult(false, null, code, message, -1L);
-            }
-        }
-    }
-
-    private static final class VpnDirectTcp4TransportSession implements AutoCloseable {
-        static final String TRANSPORT_NAME = "direct-tcp4-protected-socket-pool";
-        private static final int SOCKET_POOL_SIZE = 16;
-
-        private final RuntimeService service;
-        private final long networkHandle;
-        private final int socketCount;
-        private boolean closed;
-
-        private VpnDirectTcp4TransportSession(RuntimeService service, long networkHandle,
-                                              int socketCount) {
-            this.service = service;
-            this.networkHandle = networkHandle;
-            this.socketCount = socketCount;
-        }
-
-        static StartResult start(RuntimeService service) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct TCP4 protect");
-            }
-            UnderlayNetwork underlay = UnderlayNetwork.select(service);
-            return start(service, underlay);
-        }
-
-        static StartResult start(RuntimeService service, UnderlayNetwork underlay) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct TCP4 protect");
-            }
-            if (underlay == null) {
-                return StartResult.error("vpn_underlay_unavailable",
-                        "No underlay Network snapshot is available for Direct TCP4");
-            }
-            if (!underlay.available) {
-                return StartResult.error(underlay.errorCode, underlay.errorMessage);
-            }
-            int attached = 0;
-            for (int index = 0; index < SOCKET_POOL_SIZE; ++index) {
-                StartResult single = attachOne(service, underlay);
-                if (!single.ok) {
-                    return single;
-                }
-                attached++;
-            }
-            service.setUnderlyingNetworks(new Network[]{underlay.network});
-            return StartResult.ready(new VpnDirectTcp4TransportSession(
-                    service, underlay.networkHandle, attached));
-        }
-
-        private static StartResult attachOne(RuntimeService service, UnderlayNetwork underlay) {
-            Socket socket = null;
-            ParcelFileDescriptor descriptor = null;
-            int rawFd = -1;
-            try {
-                socket = new Socket();
-                socket.setReuseAddress(true);
-                socket.setTcpNoDelay(true);
-                if (ENABLE_TEST_FAULTS && "protect_false".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_tcp4_protect_failed",
-                            "S185 fault mode simulated VpnService.protect false for Direct TCP4");
-                }
-                if (!service.protect(socket)) {
-                    return StartResult.error("vpn_direct_tcp4_protect_failed",
-                            "VpnService.protect returned false for Direct TCP4 socket");
-                }
-                if (ENABLE_TEST_FAULTS && "bind_failed".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_tcp4_bind_failed",
-                            "S185 fault mode simulated Network.bindSocket failure for Direct TCP4");
-                }
-                underlay.network.bindSocket(socket);
-                socket.bind(new InetSocketAddress(
-                        InetAddress.getByName("0.0.0.0"), 0));
-
-                // Keep the TCP counterpart of the documented UDP
-                // ParcelFileDescriptor.fromSocket(socket).dup() handoff
-                // pattern explicit: the dup is consumed by ProductCore.
-                ParcelFileDescriptor sourceDescriptor =
-                        ParcelFileDescriptor.fromSocket(socket);
-                try {
-                    descriptor = sourceDescriptor.dup();
-                } finally {
-                    sourceDescriptor.close();
-                }
-                rawFd = descriptor.detachFd();
-                RuntimeControlFdClient.AttachResult attach =
-                        RuntimeControlFdClient.attachVpnTcpTransport(rawFd);
-                rawFd = -1;
-                if (!attach.ok) {
-                    return StartResult.error(attach.errorCode.isEmpty()
-                                    ? "vpn_direct_tcp4_attach_failed" : attach.errorCode,
-                            attach.errorMessage.isEmpty()
-                                    ? "Direct TCP4 fd attach failed" : attach.errorMessage);
-                }
-                if (!ProductPacketAdapterContract.VPN_ADAPTER.equals(attach.adapter)
-                        || !attach.transportFdAttached) {
-                    return StartResult.error("vpn_direct_tcp4_attach_invalid_result",
-                            "Direct TCP4 attach did not prove the ProductCore handoff");
-                }
-                socket.close();
-                socket = null;
-                return StartResult.ready(new VpnDirectTcp4TransportSession(
-                        service, underlay.networkHandle, 1));
-            } catch (Exception error) {
-                return StartResult.error("vpn_direct_tcp4_start_failed", messageOf(error));
-            } finally {
-                if (rawFd >= 0) {
-                    closeRawFdQuietly(rawFd);
-                }
-                if (descriptor != null) {
-                    try {
-                        descriptor.close();
-                    } catch (IOException ignored) {
-                        // The attach result already records the actionable failure.
-                    }
-                }
-                if (socket != null) {
-                    try {
-                        socket.close();
-                    } catch (IOException ignored) {
-                        // The attach result already records the actionable failure.
-                    }
-                }
-            }
-        }
-
-        @Override
-        public synchronized void close() {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            service.setUnderlyingNetworks(null);
-        }
-
-        private static void closeRawFdQuietly(int rawFd) {
-            try {
-                ParcelFileDescriptor.adoptFd(rawFd).close();
-            } catch (IOException ignored) {
-                // Best-effort cleanup of a not-yet-transferred descriptor.
-            }
-        }
-
-        static final class StartResult {
-            final boolean ok;
-            final VpnDirectTcp4TransportSession session;
-            final String errorCode;
-            final String errorMessage;
-            final long networkHandle;
-            final int socketCount;
-
-            private StartResult(boolean ok, VpnDirectTcp4TransportSession session,
-                                String errorCode, String errorMessage, long networkHandle,
-                                int socketCount) {
-                this.ok = ok;
-                this.session = session;
-                this.errorCode = BoundedText.value(errorCode, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.errorMessage =
-                        BoundedText.value(errorMessage, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.networkHandle = networkHandle;
-                this.socketCount = socketCount;
-            }
-
-            static StartResult ready(VpnDirectTcp4TransportSession session) {
-                return new StartResult(true, session, "", "", session.networkHandle,
-                        session.socketCount);
-            }
-
-            static StartResult error(String code, String message) {
-                return new StartResult(false, null, code, message, -1L, 0);
-            }
-        }
-    }
-
-    private static final class VpnDirectTcp6TransportSession implements AutoCloseable {
-        static final String TRANSPORT_NAME = "direct-tcp6-protected-socket-pool";
-        private static final int SOCKET_POOL_SIZE = 16;
-
-        private final RuntimeService service;
-        private final long networkHandle;
-        private final int socketCount;
-        private boolean closed;
-
-        private VpnDirectTcp6TransportSession(RuntimeService service, long networkHandle,
-                                              int socketCount) {
-            this.service = service;
-            this.networkHandle = networkHandle;
-            this.socketCount = socketCount;
-        }
-
-        static StartResult start(RuntimeService service) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct TCP6 protect");
-            }
-            UnderlayNetwork underlay = UnderlayNetwork.select(service);
-            return start(service, underlay);
-        }
-
-        static StartResult start(RuntimeService service, UnderlayNetwork underlay) {
-            if (service == null) {
-                return StartResult.error("vpn_service_missing",
-                        "VpnService instance is unavailable for Direct TCP6 protect");
-            }
-            if (underlay == null) {
-                return StartResult.error("vpn_underlay_unavailable",
-                        "No underlay Network snapshot is available for Direct TCP6");
-            }
-            if (!underlay.available) {
-                return StartResult.error(underlay.errorCode, underlay.errorMessage);
-            }
-            int attached = 0;
-            for (int index = 0; index < SOCKET_POOL_SIZE; ++index) {
-                StartResult single = attachOne(service, underlay);
-                if (!single.ok) {
-                    return single;
-                }
-                attached++;
-            }
-            service.setUnderlyingNetworks(new Network[]{underlay.network});
-            return StartResult.ready(new VpnDirectTcp6TransportSession(
-                    service, underlay.networkHandle, attached));
-        }
-
-        private static StartResult attachOne(RuntimeService service, UnderlayNetwork underlay) {
-            Socket socket = null;
-            ParcelFileDescriptor descriptor = null;
-            int rawFd = -1;
-            try {
-                socket = new Socket();
-                socket.setReuseAddress(true);
-                socket.setTcpNoDelay(true);
-                if (ENABLE_TEST_FAULTS && "protect_false".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_tcp6_protect_failed",
-                            "S185 fault mode simulated VpnService.protect false for Direct TCP6");
-                }
-                if (!service.protect(socket)) {
-                    return StartResult.error("vpn_direct_tcp6_protect_failed",
-                            "VpnService.protect returned false for Direct TCP6 socket");
-                }
-                if (ENABLE_TEST_FAULTS && "bind_failed".equals(service.vpnFaultMode)) {
-                    return StartResult.error("vpn_direct_tcp6_bind_failed",
-                            "S185 fault mode simulated Network.bindSocket failure for Direct TCP6");
-                }
-                underlay.network.bindSocket(socket);
-                socket.bind(new InetSocketAddress(
-                        InetAddress.getByName("::"), 0));
-
-                // Keep the TCP6 counterpart of the documented UDP/TCP4
-                // ParcelFileDescriptor.fromSocket(socket).dup() handoff
-                // pattern explicit: the dup is consumed by ProductCore.
-                ParcelFileDescriptor sourceDescriptor =
-                        ParcelFileDescriptor.fromSocket(socket);
-                try {
-                    descriptor = sourceDescriptor.dup();
-                } finally {
-                    sourceDescriptor.close();
-                }
-                rawFd = descriptor.detachFd();
-                RuntimeControlFdClient.AttachResult attach =
-                        RuntimeControlFdClient.attachVpnTcp6Transport(rawFd);
-                rawFd = -1;
-                if (!attach.ok) {
-                    return StartResult.error(attach.errorCode.isEmpty()
-                                    ? "vpn_direct_tcp6_attach_failed" : attach.errorCode,
-                            attach.errorMessage.isEmpty()
-                                    ? "Direct TCP6 fd attach failed" : attach.errorMessage);
-                }
-                if (!ProductPacketAdapterContract.VPN_ADAPTER.equals(attach.adapter)
-                        || !attach.transportFdAttached) {
-                    return StartResult.error("vpn_direct_tcp6_attach_invalid_result",
-                            "Direct TCP6 attach did not prove the ProductCore handoff");
-                }
-                socket.close();
-                socket = null;
-                return StartResult.ready(new VpnDirectTcp6TransportSession(
-                        service, underlay.networkHandle, 1));
-            } catch (Exception error) {
-                return StartResult.error("vpn_direct_tcp6_start_failed", messageOf(error));
-            } finally {
-                if (rawFd >= 0) {
-                    closeRawFdQuietly(rawFd);
-                }
-                if (descriptor != null) {
-                    try {
-                        descriptor.close();
-                    } catch (IOException ignored) {
-                        // The attach result already records the actionable failure.
-                    }
-                }
-                if (socket != null) {
-                    try {
-                        socket.close();
-                    } catch (IOException ignored) {
-                        // The attach result already records the actionable failure.
-                    }
-                }
-            }
-        }
-
-        @Override
-        public synchronized void close() {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            service.setUnderlyingNetworks(null);
-        }
-
-        private static void closeRawFdQuietly(int rawFd) {
-            try {
-                ParcelFileDescriptor.adoptFd(rawFd).close();
-            } catch (IOException ignored) {
-                // Best-effort cleanup of a not-yet-transferred descriptor.
-            }
-        }
-
-        static final class StartResult {
-            final boolean ok;
-            final VpnDirectTcp6TransportSession session;
-            final String errorCode;
-            final String errorMessage;
-            final long networkHandle;
-            final int socketCount;
-
-            private StartResult(boolean ok, VpnDirectTcp6TransportSession session,
-                                String errorCode, String errorMessage, long networkHandle,
-                                int socketCount) {
-                this.ok = ok;
-                this.session = session;
-                this.errorCode = BoundedText.value(errorCode, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.errorMessage =
-                        BoundedText.value(errorMessage, RuntimeSnapshot.MAX_TEXT_LENGTH);
-                this.networkHandle = networkHandle;
-                this.socketCount = socketCount;
-            }
-
-            static StartResult ready(VpnDirectTcp6TransportSession session) {
-                return new StartResult(true, session, "", "", session.networkHandle,
-                        session.socketCount);
-            }
-
-            static StartResult error(String code, String message) {
-                return new StartResult(false, null, code, message, -1L, 0);
-            }
-        }
-    }
-
-    private static final class UnderlayNetwork {
-        final boolean available;
-        final Network network;
-        final long networkHandle;
-        final String transport;
-        final String errorCode;
-        final String errorMessage;
-
-        private UnderlayNetwork(boolean available, Network network, long networkHandle,
-                                String transport, String errorCode, String errorMessage) {
-            this.available = available;
-            this.network = network;
-            this.networkHandle = networkHandle;
-            this.transport = BoundedText.value(transport, RuntimeSnapshot.MAX_TEXT_LENGTH);
-            this.errorCode = BoundedText.value(errorCode, RuntimeSnapshot.MAX_TEXT_LENGTH);
-            this.errorMessage = BoundedText.value(errorMessage, RuntimeSnapshot.MAX_TEXT_LENGTH);
-        }
-
-        static UnderlayNetwork select(RuntimeService service) {
-            ConnectivityManager connectivity =
-                    service.getSystemService(ConnectivityManager.class);
-            if (connectivity == null) {
-                return unavailable("vpn_underlay_unavailable",
-                        "ConnectivityManager is unavailable");
-            }
-            Network[] networks;
-            try {
-                networks = connectivity.getAllNetworks();
-            } catch (RuntimeException error) {
-                return unavailable("vpn_underlay_lookup_failed", messageOf(error));
-            }
-            if (networks == null) {
-                return unavailable("vpn_underlay_unavailable",
-                        "ConnectivityManager returned no networks");
-            }
-            UnderlayNetwork fallback = null;
-            int fallbackRank = Integer.MAX_VALUE;
-            for (Network network : networks) {
-                if (network == null) {
-                    continue;
-                }
-                NetworkCapabilities capabilities;
-                try {
-                    capabilities = connectivity.getNetworkCapabilities(network);
-                } catch (RuntimeException ignored) {
-                    continue;
-                }
-                if (capabilities == null
-                        || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    continue;
-                }
-                int rank = transportRank(capabilities);
-                if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                        && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                        && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                        && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                    continue;
-                }
-                long handle;
-                try {
-                    handle = network.getNetworkHandle();
-                } catch (RuntimeException error) {
-                    return unavailable("vpn_underlay_handle_failed", messageOf(error));
-                }
-                UnderlayNetwork candidate = new UnderlayNetwork(true, network, handle,
-                        transportName(capabilities), "", "");
-                if (rank == 0) {
-                    return candidate;
-                }
-                if (rank < fallbackRank) {
-                    fallback = candidate;
-                    fallbackRank = rank;
-                }
-            }
-            if (fallback != null) {
-                return fallback;
-            }
-            return unavailable("vpn_underlay_unavailable",
-                    "No non-VPN underlay Network is available for Direct VPN handoff");
-        }
-
-        private static int transportRank(NetworkCapabilities capabilities) {
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                return 0;
-            }
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                return 1;
-            }
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                return 2;
-            }
-            return 3;
-        }
-
-        private static String transportName(NetworkCapabilities capabilities) {
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                return "wifi";
-            }
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                return "ethernet";
-            }
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                return "cellular";
-            }
-            return "unknown";
-        }
-
-        private static UnderlayNetwork unavailable(String code, String message) {
-            return new UnderlayNetwork(false, null, -1L, "", code, message);
-        }
     }
 
     private long currentPid() {
@@ -5350,134 +1917,11 @@ public final class RuntimeService extends VpnService {
             return snapshot.pid;
         }
         initializeProfilePaths(activeProfile);
-        return readPid(pidFile);
+        return VppProcessSupervisor.readPid(pidFile);
     }
 
     boolean currentMayBeActive() {
         return snapshot != null && snapshot.mayBeActive;
-    }
-
-    private static boolean processAlive(Process process) {
-        return process != null && process.isAlive();
-    }
-
-    private static long readPid(File file) {
-        try (FileInputStream input = new FileInputStream(file)) {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            byte[] buffer = new byte[32];
-            int count;
-            while ((count = input.read(buffer)) >= 0) {
-                if (count > 0) {
-                    bytes.write(buffer, 0, count);
-                }
-            }
-            return Long.parseLong(bytes.toString(StandardCharsets.US_ASCII.name()).trim());
-        } catch (Exception ignored) {
-            return -1L;
-        }
-    }
-
-    private static String sha256(File file) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] buffer = new byte[32 * 1024];
-        try (InputStream input = new FileInputStream(file)) {
-            int count;
-            while ((count = input.read(buffer)) >= 0) {
-                if (count > 0) {
-                    digest.update(buffer, 0, count);
-                }
-            }
-        }
-        StringBuilder value = new StringBuilder(64);
-        for (byte item : digest.digest()) {
-            value.append(String.format(Locale.US, "%02x", item & 0xff));
-        }
-        return value.toString();
-    }
-
-    private boolean rootCommandAvailable() {
-        File su = new File(SU_PATH);
-        if (!su.isFile() || !su.canExecute()) {
-            return false;
-        }
-        Process process = null;
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        try {
-            process = new ProcessBuilder(SU_PATH, "0", "sh", "-c", "id -u")
-                    .redirectErrorStream(true).start();
-            if (!process.waitFor(5L, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
-                return false;
-            }
-            try (InputStream input = process.getInputStream()) {
-                byte[] buffer = new byte[32];
-                int count;
-                while ((count = input.read(buffer)) >= 0) {
-                    if (count > 0 && output.size() < 64) {
-                        output.write(buffer, 0, Math.min(count, 64 - output.size()));
-                    }
-                }
-            }
-            return process.exitValue() == 0
-                    && "0".equals(output.toString(StandardCharsets.UTF_8.name()).trim());
-        } catch (Exception error) {
-            if (process != null) {
-                process.destroyForcibly();
-            }
-            Log.w(TAG, "root authorization probe failed", error);
-            return false;
-        }
-    }
-
-    private boolean runRootCommand(String command, long timeoutSeconds) {
-        return runRootCommandStatus(command, timeoutSeconds) == 0;
-    }
-
-    private int runRootCommandStatus(String command, long timeoutSeconds) {
-        try {
-            Process process = new ProcessBuilder(SU_PATH, "0", "sh", "-c", command).start();
-            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
-                return 124;
-            }
-            return process.exitValue();
-        } catch (Exception error) {
-            Log.w(TAG, "root command failed", error);
-            return ROOT_COMMAND_UNAVAILABLE;
-        }
-    }
-
-    private boolean runAppCommand(String command, long timeoutSeconds) {
-        return runAppCommandStatus(command, timeoutSeconds) == 0;
-    }
-
-    private int runAppCommandStatus(String command, long timeoutSeconds) {
-        try {
-            Process process = new ProcessBuilder("/system/bin/sh", "-c", command).start();
-            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
-                return 124;
-            }
-            return process.exitValue();
-        } catch (Exception error) {
-            Log.w(TAG, "app command failed", error);
-            return 125;
-        }
-    }
-
-    private static boolean deleteTree(File file) {
-        if (!file.exists()) {
-            return true;
-        }
-        File[] children = file.listFiles();
-        if (children != null) {
-            for (File child : children) {
-                if (!deleteTree(child)) {
-                    return false;
-                }
-            }
-        }
-        return file.delete();
     }
 
     private static String deviceAbi() {
@@ -5520,7 +1964,7 @@ public final class RuntimeService extends VpnService {
             return;
         }
         if (activeProfile == RuntimeProfile.VPN
-                && (processAlive(vppProcess)
+                && (processAlive(this.vpp.process())
                 || (productCoreSession != null && productCoreSession.isConnected()))) {
             failProductCoreGeneration("vpn_authorization_revoked",
                     "Android revoked VpnService authorization");
@@ -5540,10 +1984,16 @@ public final class RuntimeService extends VpnService {
         explicitRequestEpoch.incrementAndGet();
         vpnRecoveryPendingEpoch = 0;
         rootRecoveryPendingEpoch = 0;
-        if (ownsServiceInstance && isCurrentServiceInstance()
-                && snapshot != null && snapshot.isActive()
-                && !RuntimeSnapshot.STATE_STOPPING.equals(snapshot.state)) {
-            publish(RuntimeSnapshot.stopping(snapshot));
+        if (SERVICE_INSTANCE_LOCK.tryLock()) {
+            try {
+                if (ownsServiceInstance && isCurrentServiceInstance()
+                        && snapshot != null && snapshot.isActive()
+                        && !RuntimeSnapshot.STATE_STOPPING.equals(snapshot.state)) {
+                    publish(RuntimeSnapshot.stopping(snapshot));
+                }
+            } finally {
+                SERVICE_INSTANCE_LOCK.unlock();
+            }
         }
         // Main-thread destruction never waits. The serial worker drains an
         // in-flight start and performs bounded stop/cleanup before shutdown.
@@ -5555,10 +2005,9 @@ public final class RuntimeService extends VpnService {
                     appendLog("lifecycle_teardown=skipped_superseded_service");
                 }
             } finally {
-                synchronized (SERVICE_INSTANCE_LOCK) {
-                    if (activeServiceInstance == this) {
-                        activeServiceInstance = null;
-                    }
+                // The worker still holds the handoff lock here.
+                if (activeServiceInstance == this) {
+                    activeServiceInstance = null;
                 }
                 lifecycle.shutdown();
             }
@@ -5586,7 +2035,7 @@ public final class RuntimeService extends VpnService {
 
     private boolean isSupersededServiceInstance() {
         RuntimeService current = activeServiceInstance;
-        return serviceInstanceSuperseded || (current != null && current != this);
+        return serviceInstanceSuperseded || (current != this && latestServiceInstance != this);
     }
 
     @Override
@@ -5595,26 +2044,6 @@ public final class RuntimeService extends VpnService {
     }
 
     void appendLog(String line) {
-        File log = runtimeLog;
-        if (log == null) {
-            File logs = new File(getFilesDir(), "logs");
-            if (!logs.isDirectory()) {
-                logs.mkdirs();
-            }
-            log = new File(logs, "runtime-service.log");
-            runtimeLog = log;
-        }
-        try (FileOutputStream output = new FileOutputStream(log, true)) {
-            output.write((System.currentTimeMillis() + " " + line + "\n")
-                    .getBytes(StandardCharsets.UTF_8));
-            if (log.length() > 256L * 1024L) {
-                // Keep diagnostics bounded; the durable snapshot remains the
-                // source of truth for current state and error identity.
-                log.delete();
-            }
-        } catch (IOException error) {
-            Log.e(TAG, "runtime log write failed", error);
-        }
+        diagnostics.append(line);
     }
-
 }

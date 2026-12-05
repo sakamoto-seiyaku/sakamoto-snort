@@ -34,8 +34,8 @@ def verify(run):
         need(not Path(name).is_absolute() and '..' not in Path(name).parts, 'raw path escapes scope')
     build = native.authority(run, result)
     need(result['s220_supervisor_sha256'] == digest(run/'s220-supervisor.py') ==
-         digest(ROOT/'tests/device/s220-pixel-supervisor.py') and
-         result['supervisor_runner_sha256'] == digest(ROOT/'tests/device/s242-pixel-supervisor.py') and
+         digest(ROOT/'tests/archive/device-legacy-202612/s220-pixel-supervisor.py') and
+         result['supervisor_runner_sha256'] == digest(ROOT/'tests/archive/device-legacy-202612/s242-pixel-supervisor.py') and
          result['placement_runner_sha256'] == digest(ROOT/'tests/device/s220-worker-placement.py'), 'supervisor source identity')
     before = (run/'preferences-before.xml').read_text()
     if before.lstrip().startswith('<?xml'):

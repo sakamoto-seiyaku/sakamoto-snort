@@ -146,7 +146,7 @@ rtk proxy ctest --test-dir build-output/s236-20260913/host-tests -R linux-networ
 
 Build entry points are `build_s230_linux.py`, `product_chain.py build`,
 `build_s242_helpers.py` and `build_s235_helpers.py` under `tests/evidence/`.
-Collectors `s235-linux-network.py` and `s235-pixel-smoke.py` accept the source-bound
+Collectors `s235-linux-network.py` and [s235-pixel-smoke.py](../../tests/archive/device-legacy-202612/s235-pixel-smoke.py) accept the source-bound
 build/helper manifests. Linux requires `unshare --user --map-root-user --net`;
 the peer setup additionally needs the installed Python cryptography X25519 API.
 WireGuard configuration uses the Linux generic-netlink UAPI, without installing

@@ -121,8 +121,14 @@ def verify(directory,request):
     require(d['pending']==d['failed']==d['duplicate']=='0','lane zero debts '+label)
     require(d['ready']==str(int(lane!=index)) and (d['fd']=='-1')==(lane==index),'isolated closed fd '+label)
    hooks=(out/(label+'-hooks.txt')).read_text()
-   for tool,family,queue_range in [('iptables',4,'176:177'),('ip6tables',6,'178:179')]:
-    for chain_name in ('SAKAMOTO_PRODUCT_S176_OUTPUT','SAKAMOTO_PRODUCT_S178_INPUT'):
+   # The archived readbacks keep the original pair; current ones must
+   # contain only the clean pair. Do not mix generations of hook names.
+   product_chains=('SAKAMOTO_PRODUCT_OUTPUT','SAKAMOTO_PRODUCT_INPUT')
+   archived_chains=('SAKAMOTO_PRODUCT_S176_OUTPUT','SAKAMOTO_PRODUCT_S178_INPUT')
+   current=any(re.search(r'\b'+name+r'\b',hooks) for name in product_chains)
+   if current:require(not any(name in hooks for name in archived_chains),'legacy hooks remain '+label)
+   for queue_range in ('176:177','178:179'):
+    for chain_name in product_chains if current else archived_chains:
      require(any(l.startswith('-A '+chain_name+' ') and '--queue-balance '+queue_range in l for l in hooks.splitlines()),'shared family INPUT/OUTPUT range '+label+' '+queue_range+' '+chain_name)
    survivor={(c['lane'],c['owner']) for c in r['cases'] if c['generation']==generation and '-survivor' in c['label']}
    require(survivor=={(lane,owner) for lane in range(4) if lane!=index for owner in (0,1)},'all survivor local/remote traffic '+label)

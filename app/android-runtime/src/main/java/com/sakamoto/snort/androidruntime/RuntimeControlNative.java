@@ -4,7 +4,7 @@ package com.sakamoto.snort.androidruntime;
 public final class RuntimeControlNative {
     public static final int CONTROL_ABI_VERSION = 1;
     public static final int PRODUCT_ABI_VERSION = 7;
-    // Preserve the S191 prefix name while making the S192 tail explicit.
+    // Preserve the stable prefix count while making the extended tail explicit.
     private static final int STATUS_VALUE_COUNT = 135;
     private static final int STATUS_VIEW_VALUE_COUNT = 7;
     private static final int STATUS_ASSOCIATION_VALUE_COUNT = 3;
@@ -58,7 +58,7 @@ public final class RuntimeControlNative {
     }
 
     private static Status parseStatus(String[] values, int offset) {
-        // S191 callers may still hand this parser the stable prefix while a
+        // Prefix-only callers may still hand this parser the stable prefix while a
         // new native session always enforces STATUS_WIRE_VALUE_COUNT above.
         if (values == null || values.length < offset + STATUS_VALUE_COUNT) {
             return Status.unavailable();

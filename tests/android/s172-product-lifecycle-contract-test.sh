@@ -3,6 +3,9 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+supervisor="${service%/*}/VppProcessSupervisor.java"
+readiness="${service%/*}/ProductCoreReadiness.java"
+ownership="${service%/*}/ProductRuntimeOwnership.java"
 snapshot="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeSnapshot.java"
 pinned_vpp_source="${SAKAMOTO_S172_VPP_SOURCE_DIR:-/tmp/sakamoto-172-vpp-official.6CoCcd/source-git}"
 pinned_revision="$(tr -d '[:space:]' < "$repo_root/src/product/vpp/pinned-vpp-revision.txt")"
@@ -14,42 +17,42 @@ test -f "$pinned_main"
 test -f "$pinned_plugin"
 test "$(git -C "$pinned_vpp_source" rev-parse HEAD)" = "$pinned_revision"
 test -z "$(git -C "$pinned_vpp_source" status --porcelain)"
-grep -Fq 'product-stage.properties' "$service"
-grep -Fq 'libproduct_core_plugin.so' "$service"
+grep -Fq 'product-stage.properties' "$ownership"
+grep -Fq 'libproduct_core_plugin.so' "$supervisor"
 grep -Fq 'nativeLibraryDir' "$service"
-grep -Fq 'SAKAMOTO_PRODUCT_GENERATION' "$service"
-grep -Fq 'SAKAMOTO_VPP_SVM_DIR' "$service"
+grep -Fq 'SAKAMOTO_PRODUCT_GENERATION' "$supervisor"
+grep -Fq 'SAKAMOTO_VPP_SVM_DIR' "$supervisor"
 grep -Fq 'RuntimeControlNative.Session' "$service"
-grep -Fq 'ProductCoreLifecycle.validate' "$service"
+grep -Fq 'ProductCoreLifecycle.validate' "$readiness"
 grep -Fq 'RuntimeControlNative.Status status = session.query()' "$service"
 grep -Fq 'closeProductCoreSession();' "$service"
-grep -Fq 'socket.exists()' "$service"
-grep -Fq 'ProductCoreLifecycle.canRetryConnection' "$service"
+grep -Fq 'socket.exists()' "$readiness"
+grep -Fq 'ProductCoreLifecycle.canRetryConnection' "$readiness"
 grep -Fq 'ProductCoreLifecycle.UNKNOWN_PID' "$service"
 grep -Fq 'ProductCoreLifecycle.shouldClearStaleProfile' "$service"
-grep -Fq 'builder.redirectErrorStream(true)' "$service"
-grep -Fq 'builder.redirectOutput(' "$service"
-grep -Fq 'process.getOutputStream().close();' "$service"
-grep -Fq 'process.destroy();' "$service"
-grep -Fq 'process.waitFor(STOP_TERM_MILLIS, TimeUnit.MILLISECONDS)' "$service"
-grep -Fq 'process.destroyForcibly();' "$service"
-grep -Fq 'process.waitFor(STOP_KILL_MILLIS, TimeUnit.MILLISECONDS)' "$service"
+grep -Fq 'builder.redirectErrorStream(true)' "$supervisor"
+grep -Fq 'builder.redirectOutput(' "$supervisor"
+grep -Fq 'process.getOutputStream().close();' "$supervisor"
+grep -Fq 'process.destroy();' "$supervisor"
+grep -Fq 'process.waitFor(STOP_TERM_MILLIS, TimeUnit.MILLISECONDS)' "$supervisor"
+grep -Fq 'process.destroyForcibly();' "$supervisor"
+grep -Fq 'process.waitFor(STOP_KILL_MILLIS, TimeUnit.MILLISECONDS)' "$supervisor"
 grep -Fq 'ADAPTER_UNAVAILABLE' "$snapshot"
 grep -Fq 'Protection: not running' "$snapshot"
 
 # Android's java.lang.Process has no pid() API on the supported device. The
 # Product Core path keeps the Process handle for isAlive()/waitFor(), while
 # its durable projection intentionally carries an unknown PID.
-if grep -Fq 'process.pid()' "$service"; then
+if grep -Fq 'process.pid()' "$service" "$supervisor" "$ownership"; then
   echo "RuntimeService still calls the unavailable Android Process.pid API" >&2
   exit 1
 fi
-if grep -Fq 'writePid(pidFile' "$service"; then
+if grep -Fq 'writePid(pidFile' "$service" "$supervisor" "$ownership"; then
   echo "Product Core lifecycle writes a vpp.pid without a supported PID" >&2
   exit 1
 fi
-if grep -Fq 'PRODUCT_PLUGIN_ASSET' "$service" || \
-    grep -Fq 'copyAsset(' "$service"; then
+if grep -Fq 'PRODUCT_PLUGIN_ASSET' "$service" "$supervisor" || \
+    grep -Fq 'copyAsset(' "$service" "$supervisor"; then
   echo "Product Core lifecycle still copies the plugin from APK assets" >&2
   exit 1
 fi
@@ -63,20 +66,23 @@ grep -Fq 'owner audit below' "$service"
 
 # The Product Core path is app-UID and executable/session owned. It must not
 # enter the retired packet adapters or legacy daemon.
-grep -Fq 'new ProcessBuilder(vpp.getPath()' "$service"
+grep -Fq 'new ProcessBuilder(vpp.getPath()' "$supervisor"
 if grep -n 'startProductCoreRuntime' "$service" | grep -Fq 'libsucre_snortd.so'; then
   echo "Product Core lifecycle references the retired daemon" >&2
   exit 1
 fi
 
-python3 - "$service" <<'PY'
+python3 - "$service" "$supervisor" "$readiness" "$ownership" <<'PY'
 import pathlib
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 
+supervisor, readiness, ownership = (pathlib.Path(path).read_text(encoding="utf-8")
+                                    for path in sys.argv[2:])
 
-def method_body(signature):
+
+def method_body(signature, source=source):
     start = source.index(signature)
     brace = source.index("{", start)
     depth = 0
@@ -91,31 +97,33 @@ def method_body(signature):
 
 
 start = method_body("private void startProductCoreRuntime(")
-launch = method_body("private ProcessBuilder buildProductCoreProcessBuilder(")
-prepare = method_body("private void prepareProductCoreProfile(")
+launch = method_body("private Process launch(ProcessBuilder", supervisor)
+prepare = method_body("static void prepareProductCoreProfile(", supervisor)
 stop = method_body("private boolean stopRuntime(boolean stopService)")
-terminate = method_body("private boolean terminateProductCoreProcess(")
-product_builder = method_body("private ProcessBuilder buildProductCoreProcessBuilder(")
-monitor_product_exit = method_body("private void monitorProductCoreExit(")
+terminate = method_body("boolean terminateProductCoreProcess(", supervisor)
+product_builder = method_body("static ProcessBuilder buildProductCoreProcessBuilder(", supervisor)
+monitor_product_exit = start[start.index("this.vpp.monitorProductCoreExit"):start.index("continueProductCoreStartup();", start.index("this.vpp.monitorProductCoreExit"))]
+payload = method_body("static Payload fromStage(", supervisor)
+launch_config = method_body("Process launch(Payload", supervisor)
 query_product = method_body("private void queryProductCoreRuntime(")
 for forbidden in (
         "/system/bin/sh", "SU_PATH", "new ProcessBuilder(\"/system/bin/su\"",
         "echo $$", "vpp.pid",
         "process.pid()", "ProcessHandle", "toHandle()"):
-    if forbidden in start:
+    if any(forbidden in part for part in (start, launch, launch_config, product_builder)):
         raise AssertionError("Product Core start uses forbidden process API: " + forbidden)
 
-if "SAKAMOTO_VPP_SVM_DIR" not in start:
+if "SAKAMOTO_VPP_SVM_DIR" not in launch_config:
     raise AssertionError("Product Core start does not pass the VPP Android SVM directory")
-if "SAKAMOTO_ANDROID_SHM_DIR=" in start:
+if "SAKAMOTO_ANDROID_SHM_DIR=" in launch_config + product_builder:
     raise AssertionError("Product Core start still uses the retired Android SHM environment name")
 
-if "nativeLibraryDir" not in start or "PRODUCT_PLUGIN_BINARY" not in start \
-        or "libproduct_core_plugin.so" not in source:
+if "nativeLibraryDir" not in start or "PRODUCT_PLUGIN_BINARY" not in payload \
+        or "libproduct_core_plugin.so" not in supervisor:
     raise AssertionError("Product Core must resolve the plugin from nativeLibraryDir")
 for required in (
         "plugin.isFile()", "plugin.canRead()", "nativeDir.equals(plugin.getParentFile())"):
-    if required not in start:
+    if required not in payload:
         raise AssertionError("Product Core must validate the native plugin boundary: " + required)
 start_index = product_builder.index("new ProcessBuilder(vpp.getPath()")
 builder_end = product_builder.index(");", start_index) + 2
@@ -140,7 +148,7 @@ if not path_index < default_index < enable_index:
     raise AssertionError("Product Core plugins config order is not path/default/exact enable")
 if "safeVppConfigPath(nativeDir)" not in prepare:
     raise AssertionError("Product Core plugins path bypasses the native-library path guard")
-safe_path = method_body("private static String safeVppConfigPath(File path)")
+safe_path = method_body("private static String safeVppConfigPath(File path)", supervisor)
 if "Character.isISOControl(character)" not in safe_path:
     raise AssertionError("nativeLibraryDir config path must reject control characters")
 if "nativeLibraryDir is not absolute" not in safe_path:
@@ -162,14 +170,20 @@ if 'plugins {\\n  path " + nativeLibraryPath' not in prepare:
     raise AssertionError("VPP config must use the guarded native-library path value")
 if 'escaped.append(character);' not in safe_path:
     raise AssertionError("normal Android nativeLibraryDir must remain unchanged in the token")
-if "setExecutable" in start or "filesDir" in start:
+if any(token in part for token in ("setExecutable", "filesDir")
+       for part in (start, launch, launch_config, product_builder, prepare, payload)):
     raise AssertionError("Product Core must not chmod/copy plugin into a writable profile")
-stdin_index = start.index("process.getOutputStream().close()")
-stdout_index = start.index("builder.redirectOutput(")
-launch_index = start.index("Process process = builder.start()")
+stdin_index = start.index("VppProcessSupervisor.closeStdin(process)")
+close_stdin = method_body("static void closeStdin(", supervisor)
+if "process.getOutputStream().close();" not in close_stdin:
+    raise AssertionError("VPP stdin closure must close the actual process pipe")
+stdout_index = launch.index("builder.redirectOutput(")
+launch_index = start.index("Process process = vpp.launch(")
+if "return launch(builder, profileRoot);" not in launch_config:
+    raise AssertionError("Product Core launch must use the redirected builder")
 if not launch_index < stdin_index:
     raise AssertionError("Product Core must close stdin immediately after direct launch")
-if not stdout_index < launch_index:
+if not stdout_index < launch.index("process = builder.start()"):
     raise AssertionError("Product Core must configure output redirection before launch")
 
 close_index = stop.index("closeProductCoreSession()")
@@ -181,8 +195,10 @@ post_kill_index = stop.index("ProductCoreOwner.GlobalDecision postKill")
 if not terminate_index < post_kill_index < cleanup_index:
     raise AssertionError("STOP must globally audit after killing the in-memory owner")
 product_success_index = stop.index("productCoreSession = null;")
-product_process_clear_index = stop.index("vppProcess = null;", product_success_index)
+product_process_clear_index = stop.index("vpp.clearExitedProcess();", product_success_index)
 product_stopped_publish_index = stop.index("RuntimeSnapshot.stopped(", product_process_clear_index)
+if "process = null;" not in method_body("void clearExitedProcess(", supervisor):
+    raise AssertionError("VPP handle must be cleared on completed shutdown")
 product_stop_clear_index = stop.index("stopRequested = false;", product_stopped_publish_index)
 if not product_process_clear_index < product_stopped_publish_index < product_stop_clear_index:
     raise AssertionError("Product Core STOP must clear the process and publish stopped before clearing stopRequested")

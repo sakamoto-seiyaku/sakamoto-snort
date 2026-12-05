@@ -24,7 +24,7 @@ def source(path):
 def body(text, name):
     """Extract a definition, excluding prototypes and braces inside literals."""
     definition = re.search(
-        r"^[ \t]*(?:[A-Za-z_][\w.]*[ \t*]+)*" + re.escape(name)
+        r"^[ \t]*(?:[A-Za-z_][\w.]*(?:\[\])*[ \t*]+)*" + re.escape(name)
         + r"\s*\([^;{}]*\)\s*(?:throws\s+[\w., \t]+\s*)?\{", text, re.M,
     )
     if definition is None:
@@ -55,27 +55,41 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
     def test_root_authorization_and_dual_stack_lanes(self):
         service = source(JAVA + "RuntimeService.java")
         start = body(service, "startProductCoreRuntime")
-        self.ordered(start, "!rootCommandAvailable()", "builder.start()")
-        self.assertNotIn("installProductRootNfqueueHook()", start)
+        supervisor = source(JAVA + "VppProcessSupervisor.java")
+        firewall = source(JAVA + "RootNfqueueFirewallController.java")
+        readiness = source(JAVA + "ProductCoreReadiness.java")
+        self.ordered(start, "!rootCommandAvailable()", "auditProductCoreOwners(",
+                     "firewall.productRootNfqueueResidueClean()", "vpp.launch(")
+        self.assertNotIn("installProductRootNfqueueHook(", start)
+        self.require(supervisor, "process = builder.start()")
         capture = body(service, "continueProductCoreStartup")
-        self.ordered(capture, "awaitInitialPolicy(session, process)",
-                     "validateRuntimePolicySnapshot(status)",
-                     "manageRuleConfiguration(0, 0L, RuleConfiguration.Rule.empty())",
-                     "installProductRootNfqueueHook()",
+        self.ordered(capture, "readiness.awaitInitialPolicy(session, process",
+                     "validateRuntimePolicySnapshot(generation, status)",
+                     "manageRuleConfiguration(productCoreSession, 0, 0L, RuleConfiguration.Rule.empty())",
+                     "if (selected == RuntimeProfile.ROOT)",
+                     "installProductRootNfqueueHook(activeWorkerPlacement.ownerCount, generation)",
                      "productCaptureStarted = true", "publishProductCoreRunning(")
-        self.ordered(body(service, "awaitInitialPolicy"),
+        self.ordered(body(readiness, "awaitInitialPolicy"),
                      "session.completeRuleConfig(0, 0L, new long[0])",
                      "config.activeRevision != 0 && status.policyActiveRevision == config.activeRevision",
                      "status.productGraphEnabled != 0) return status")
-        install = body(service, "installProductRootNfqueueHook")
-        self.require(
-            install,
-            "selected != RuntimeProfile.ROOT",
-            "Integer.toString(getApplicationInfo().uid)",
-            'productRootFamilyHooks("iptables", outputChain, inputChain, uid, "176:177", activeWorkerPlacement.ownerCount)',
-            'productRootFamilyHooks("ip6tables", outputChain, inputChain, uid, "178:179", activeWorkerPlacement.ownerCount)',
-        )
-        hooks = body(service, "productRootFamilyHooks")
+        install = body(firewall, "installProductRootNfqueueHook")
+        self.ordered(install, "!rootCommandAvailable()", "productRootFamilyHooks(",
+                     "runRootCommandStatus(command,", "productRootNfqueueResidueClean()")
+        self.ordered(body(firewall, "productRootNfqueueResidueClean"),
+                     "!rootCommandAvailable()", "cleanupRules()")
+        self.require(body(firewall, "cleanupRules"),
+                     '"iptables -w -t mangle -S"', '"ip6tables -w -t mangle -S"',
+                     "LEGACY_OUTPUT_CHAIN", "LEGACY_INPUT_CHAIN")
+        self.require(body(firewall, "verifyAbsent"), "else failed=1; fi")
+        self.require(install, "Integer.toString(uid)",
+                     'productRootFamilyHooks("iptables", PRODUCT_ROOT_NFQUEUE_CHAIN,',
+                     'PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "176:177", ownerCount)',
+                     'productRootFamilyHooks("ip6tables", PRODUCT_ROOT_NFQUEUE_CHAIN,',
+                     'PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "178:179", ownerCount)')
+        self.require(firewall, 'PRODUCT_ROOT_NFQUEUE_CHAIN = "SAKAMOTO_PRODUCT_OUTPUT"',
+                     'PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN = "SAKAMOTO_PRODUCT_INPUT"')
+        hooks = body(firewall, "productRootFamilyHooks")
         self.require(hooks, '"udp", "tcp", icmp', '"echo-request", "echo-reply"',
                      "--uid-owner", "--queue-balance", "--queue-bypass",
                      " -w -t mangle -I OUTPUT -j ", " -w -t mangle -I INPUT -j ")
@@ -141,23 +155,27 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
         service = source(JAVA + "RuntimeService.java")
         start = body(service, "startProductCoreRuntime")
         self.ordered(start, "!adapter.productLaunchAllowed && (!ENABLE_TEST_FAULTS || !vpnGraphValidation)",
-                     "builder.start()")
-        self.require(start, 'builder.environment().put("SAKAMOTO_PRODUCT_VPN_PRODUCT", "1")',
-                     'builder.environment().put("SAKAMOTO_PRODUCT_VPN_HEV", "1")')
-        self.assertNotIn("establishPacketAdapterSession(adapter, vpnDnsServers)", start)
+                     "vpp.launch(")
+        supervisor = source(JAVA + "VppProcessSupervisor.java")
+        self.require(body(supervisor, "launch"),
+                     'environment.put("SAKAMOTO_PRODUCT_VPN_PRODUCT", "1")',
+                     'environment.put("SAKAMOTO_PRODUCT_VPN_HEV", "1")')
+        self.assertNotIn("vpnCapture.start(", start)
         capture = body(service, "continueProductCoreStartup")
-        self.ordered(capture, "awaitInitialPolicy(session, process)",
-                     "validateRuntimePolicySnapshot(status)",
-                     "manageRuleConfiguration(0, 0L, RuleConfiguration.Rule.empty())",
-                     "establishPacketAdapterSession(adapter, vpnDnsServers)",
-                     "if (ENABLE_TEST_FAULTS && !hevUnknownIdentity && !vpnProductFlowStack)",
+        self.ordered(capture, "readiness.awaitInitialPolicy(session, process",
+                     "validateRuntimePolicySnapshot(generation, status)",
+                     "manageRuleConfiguration(productCoreSession, 0, 0L, RuleConfiguration.Rule.empty())",
+                     "vpnCapture.start(")
+        vpn = body(source(JAVA + "VpnCaptureSession.java"), "start")
+        self.ordered(vpn, "tracker.dnsServers(underlay, ipv6)", '"vpn_dns_unavailable"',
+                     "VpnTunPlatformSession.establish(", "if (ENABLE_TEST_FAULTS && !unknownIdentity && !productFlowStack)",
                      "RuntimeDebugFaultHooks.attach(", "NativeTunFdClient.attachUnknownIdentity(")
-        self.require(capture, "properties.getDnsServers()", '"vpn_dns_unavailable"',
-                     "vpnDnsServers = servers.toArray(new InetAddress[0])")
-        self.require(capture, "vpnTunSession.releaseFd(), getApplicationInfo().uid",
+        self.require(body(source(JAVA + "UnderlayNetworkTracker.java"), "dnsServers"),
+                     "properties.getDnsServers()", "servers.toArray(new InetAddress[0])")
+        self.require(vpn, "result.session.releaseFd(), service.getApplicationInfo().uid",
                      "NativeTunFdClient.attachUnknownIdentity",
-                     "status.adapterAvailable != vpnProductFlowStack",
-                     "status.protectionRunning != vpnProductFlowStack",
+                     "status.adapterAvailable != productFlowStack",
+                     "status.protectionRunning != productFlowStack",
                      'throw new IOException("TUN graph handoff/readiness mismatch")')
         plugin = source(VPP + "product_core_plugin.c")
         self.require(body(plugin, "product_core_adapter_available"),

@@ -86,7 +86,7 @@ run_device() {
     local device_state android_route device_ip host_route output_root output lock_fd
     local -a adb=(./dev/adb -s "$serial")
     [[ -n "$serial" && "$serial" != */* ]] || fail "invalid device serial: $serial"
-    output_root="$PWD/build-output/core-regression"
+    output_root="${SAKAMOTO_CORE_DEVICE_OUTPUT_ROOT:-$PWD/build-output/core-regression}"
     mkdir -p "$output_root"
     exec {lock_fd}>>"$PWD/build-output/.core-regression-device-$serial.lock"
     flock -xn "$lock_fd" || fail "cannot lock device $serial (another regression may be running)"

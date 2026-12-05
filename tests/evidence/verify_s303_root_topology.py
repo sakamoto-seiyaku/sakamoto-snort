@@ -39,7 +39,7 @@ def main():
     run = args.run.resolve()
     result = json.loads((run / 'result.json').read_text())
     assert result['status'] == 'RAW_COMPLETE' and result['task'] == 'SAKAMOTO-303'
-    assert result['runner_sha256'] == digest(ROOT / 'tests/device/s303-pixel-root-topology.py')
+    assert result['runner_sha256'] == digest(ROOT / 'tests/archive/device-legacy-202612/s303-pixel-root-topology.py')
     assert result['apk_sha256'] == digest(args.apk)
     assert result['apk_sha256'] == (run / 'installed-apk.txt').read_text().split()[0]
     with zipfile.ZipFile(args.apk) as archive:

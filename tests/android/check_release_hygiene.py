@@ -21,7 +21,7 @@ JAVA_MARKERS = (
     "crashProductCoreOwnerProcess", "VPN_FAULT.CLOSE_TUN", "establish_null",
     "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", "SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY",
     "observation/t27-test.enabled", "observation/t27-test/overall.json",
-    "observationOperation", "debug/traffic-probe.properties",
+    "observationOperation", "debug/traffic-probe.properties", "product-state/t13-sni-",
 )
 PLUGIN_MARKERS = (
     "uid_source=CONTROLLED_TEST_PROVIDER", "product flow-end close", "product-flow-end-control",
@@ -81,7 +81,11 @@ def check_apk(apk, scratch, dexdump, *, debug):
         plugin = archive.read(LIBS + PLUGIN)
         rust = archive.read(LIBS + "libsakamoto_product_core.so")
 
-    check_markers(b"\n".join(dex_bytes), JAVA_MARKERS, present=debug, label=f"{variant} DEX")
+    dex_payload = b"\n".join(dex_bytes)
+    check_markers(dex_payload, JAVA_MARKERS, present=debug, label=f"{variant} DEX")
+    assert not re.search(rb"product-state/s(?:17[6-9]|18[0-7])-", dex_payload), (
+        f"{variant}: retired ticket evidence paths"
+    )
     dex = "\n".join(dumps)
     classes = DEBUG_CLASSES.findall(dex)
     if debug:

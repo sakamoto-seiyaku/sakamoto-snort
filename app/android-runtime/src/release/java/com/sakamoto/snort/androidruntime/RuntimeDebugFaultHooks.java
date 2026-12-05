@@ -3,12 +3,18 @@ package com.sakamoto.snort.androidruntime;
 import android.content.Intent;
 
 import java.io.File;
+import java.util.function.Consumer;
 
 /** Compile-time no-op. No RuntimeService call site survives javac in Release. */
 final class RuntimeDebugFaultHooks {
     static final boolean ENABLE_TEST_FAULTS = false;
 
     private RuntimeDebugFaultHooks() {}
+
+
+    static void querySni(RuntimeService service, Intent intent,
+                         java.util.function.Supplier<RuntimeControlNative.Session> session,
+                         AndroidManagementCommands responses) {}
 
     static boolean accept(RuntimeService service, Intent intent) { return false; }
 
@@ -20,11 +26,10 @@ final class RuntimeDebugFaultHooks {
 
     static void writeObservationOperation(Intent intent, int operation) {}
 
-    static String s176ControlledLanResponse(RuntimeService service) { return "not_matched"; }
 
     static void attach(String runtimePath, long generation, int rawFd, int controlledUid) {}
 
-    static void applyEnvironment(RuntimeService service, ProcessBuilder builder) {}
+    static Consumer<ProcessBuilder> launchEnvironment(RuntimeService service) { return null; }
 
     static String rootExports(RuntimeService service) { return ""; }
 }

@@ -152,7 +152,7 @@ rtk proxy python tests/device/verify-s220-supervisor.py build-output/s220-202609
 ```
 
 The corresponding collectors are `s220-worker-placement.py` (Linux/Pixel native)
-and `s220-pixel-supervisor.py`; both require source-bound build/helper manifests.
+and [s220-pixel-supervisor.py](../../tests/archive/device-legacy-202612/s220-pixel-supervisor.py); both require source-bound build/helper manifests.
 `test_s220_placement_negatives.py` checks each native run, or the service run with
 `--supervisor`. No Root-to-VPN readiness expansion, live migration or performance
 qualification follows from these checks. Completion status remains in Plane.

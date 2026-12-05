@@ -23,7 +23,7 @@ final class VpnSocketBroker implements AutoCloseable {
     private final LocalSocket channel;
     private final VpnService service;
     private final Object authorizationLock = new Object();
-    private PlatformNetworkSnapshots.Underlay underlay;
+    private UnderlayNetworkTracker.Underlay underlay;
     private final long generation;
     private final int ownerIndex;
     private final Runnable failure;
@@ -101,7 +101,7 @@ final class VpnSocketBroker implements AutoCloseable {
                                 & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0))
                         throw new IOException("invalid socket broker identity");
                     synchronized (authorizationLock) {
-                        PlatformNetworkSnapshots.Underlay binding = underlay;
+                        UnderlayNetworkTracker.Underlay binding = underlay;
                         long epoch = binding == null ? 0 : binding.epoch;
                         int flags = 0, error = binding == null ? 5 : 4, context = 0;
                         if (!stopping && binding != null) {
@@ -162,7 +162,7 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
-    void updateUnderlay(PlatformNetworkSnapshots.Underlay selected, long invalidatedEpoch) {
+    void updateUnderlay(UnderlayNetworkTracker.Underlay selected, long invalidatedEpoch) {
         try {
             synchronized (authorizationLock) {
                 if (stopping) return;

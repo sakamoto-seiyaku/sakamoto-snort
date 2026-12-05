@@ -6,9 +6,8 @@ import android.content.pm.ApplicationInfo;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileInputStream;
+import java.util.function.Consumer;
 import java.io.IOException;
-import java.util.Properties;
 
 /** Debug-only inputs to the serialized RuntimeService lifecycle. */
 final class RuntimeDebugFaultHooks {
@@ -48,20 +47,22 @@ final class RuntimeDebugFaultHooks {
         intent.putExtra(EXTRA_OBSERVATION_OPERATION, operation);
     }
 
-    static String s176ControlledLanResponse(RuntimeService service) {
-        File file = new File(service.getFilesDir(), "debug/traffic-probe.properties");
-        if (!file.isFile()) {
-            return "not_matched";
-        }
-        Properties values = new Properties();
-        try (FileInputStream input = new FileInputStream(file)) {
-            values.load(input);
-        } catch (IOException error) {
-            return "not_matched";
-        }
-        String result = values.getProperty("result", "");
-        return ("tcp_connect_succeeded".equals(result) || "tcp_echo_matched".equals(result))
-                ? "matched" : "not_matched";
+
+    static void querySni(RuntimeService service, Intent intent,
+                         java.util.function.Supplier<RuntimeControlNative.Session> session,
+                         AndroidManagementCommands responses) {
+        final String nonce = intent.getStringExtra("sniNonce");
+        final int worker = intent.getIntExtra("sniWorker", -1), slot = intent.getIntExtra("sniSlot", -1);
+        final long incarnation = intent.getLongExtra("sniIncarnation", 0L);
+        service.enqueueLifecycle(() -> {
+            if (nonce == null || !nonce.matches("[a-zA-Z0-9_-]{1,100}")) return;
+            String text = "error=management_unavailable\n";
+            try {
+                RuntimeControlNative.Session current = session.get();
+                if (current != null) text = current.querySni(worker, slot, incarnation);
+            } catch (RuntimeException error) { text = "error=sni_query_failed\n"; }
+            responses.writeControlResult("product-state/t13-sni-" + nonce + ".properties", text);
+        });
     }
 
     static boolean accept(RuntimeService service, Intent intent) {
@@ -96,8 +97,8 @@ final class RuntimeDebugFaultHooks {
                 && debuggable(service)) {
             final boolean missing = intent.getBooleanExtra("debugNetworkSnapshotMissing", false);
             service.enqueueLifecycle(() -> {
-                if (service.platformNetworkSnapshots != null) {
-                    setSnapshotMissing(service.platformNetworkSnapshots, missing);
+                if (service.underlayNetworkTracker != null) {
+                    setSnapshotMissing(service.underlayNetworkTracker, missing);
                 }
             });
             return true;
@@ -105,7 +106,7 @@ final class RuntimeDebugFaultHooks {
         return false;
     }
 
-    private static void setSnapshotMissing(PlatformNetworkSnapshots snapshots, boolean missing) {
+    private static void setSnapshotMissing(UnderlayNetworkTracker snapshots, boolean missing) {
         synchronized (snapshots) {
             if (!snapshots.active) return;
             snapshots.debugMissing = missing;
@@ -120,7 +121,11 @@ final class RuntimeDebugFaultHooks {
         }
     }
 
-    static void applyEnvironment(RuntimeService service, ProcessBuilder builder) {
+    static Consumer<ProcessBuilder> launchEnvironment(RuntimeService service) {
+        return builder -> applyEnvironment(service, builder);
+    }
+
+    private static void applyEnvironment(RuntimeService service, ProcessBuilder builder) {
         String directory = trustDirectory(service);
         if (directory != null) {
             builder.environment().put("SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY", directory);
@@ -188,7 +193,7 @@ final class RuntimeDebugFaultHooks {
         }
         if ("broker_close0".equals(normalized) || "broker_close1".equals(normalized)) {
             int owner = "broker_close0".equals(normalized) ? 0 : 1;
-            VpnSocketBroker broker = service.vpnSocketBrokers[owner];
+            VpnSocketBroker broker = service.vpnCapture.socketBroker(owner);
             if (!service.vpnHevValidation || broker == null) {
                 service.appendLog("s243 broker_fault=ignored owner=" + owner + " generation=" + service.generation);
                 return;
@@ -201,7 +206,6 @@ final class RuntimeDebugFaultHooks {
         if ("close_tun".equals(normalized)) {
             RuntimeControlFdClient.AttachResult result = RuntimeControlFdClient.callJson(
                     185, "VPN_FAULT.CLOSE_TUN", new JSONObject());
-            writeS185VpnFaultEventStatus(service, "tun_abnormal_close", result);
             if (!result.ok) {
                 service.publishError(result.errorCode.isEmpty()
                                 ? "vpn_tun_abnormal_close_failed" : result.errorCode,
@@ -212,11 +216,11 @@ final class RuntimeDebugFaultHooks {
                 return;
             }
             service.failProductCoreGeneration("vpn_tun_abnormal_close",
-                    "VPN TUN fd was closed by the S185 fault event");
+                    "VPN TUN fd was closed by the Debug fault event");
             return;
         }
         if ("native_crash".equals(normalized)) {
-            Process process = service.vppProcess;
+            Process process = service.vpp.process();
             boolean crashIssued = false;
             if (process != null && process.isAlive()) {
                 service.appendLog("debug vpn native crash fault=process_destroy_forcibly");
@@ -227,7 +231,7 @@ final class RuntimeDebugFaultHooks {
             }
             if (crashIssued || (service.snapshot != null && service.snapshot.isActive())) {
                 service.failProductCoreGeneration("unexpected_exit",
-                        "VPN Product Core process was destroyed by the S185 native crash fault");
+                        "VPN Product Core process was destroyed by the Debug native crash fault");
             } else {
                 service.publishError("vpn_native_process_not_running",
                         "VPN Product Core process is unavailable for native crash fault",
@@ -287,60 +291,23 @@ final class RuntimeDebugFaultHooks {
     private static boolean crashProductCoreOwnerProcess(RuntimeService service) {
         RuntimeProfile selected = service.activeProfile == null ? RuntimeProfile.ROOT : service.activeProfile;
         try {
-            File profile = service.profileDirectory(selected);
-            ProductCoreOwner.OwnerRecord owner = service.readProductCoreOwner(profile);
+            File profile = service.ownership.profileDirectory(selected);
+            ProductCoreOwner.OwnerRecord owner = service.ownership.readProductCoreOwner(profile);
             if (owner == null) {
                 return false;
             }
             File nativeDir = new File(service.getApplicationInfo().nativeLibraryDir).getCanonicalFile();
-            File vpp = new File(nativeDir, RuntimeService.VPP_BINARY).getCanonicalFile();
-            long pid = service.auditProductCoreProcessPid(owner, vpp);
+            File vpp = new File(nativeDir, VppProcessSupervisor.VPP_BINARY).getCanonicalFile();
+            long pid = service.ownership.auditProductCoreProcessPid(owner, vpp);
             if (pid <= 0L) {
                 return false;
             }
             service.appendLog("debug vpn native crash fault=owner_kill pid=" + pid);
-            service.runPlatformCommandStatus(owner.profile, "kill -KILL " + pid, 2L);
-            return service.waitProductCoreOwnerGone(owner, vpp, RuntimeService.STOP_KILL_MILLIS);
+            service.ownership.runPlatformCommandStatus(owner.profile, "kill -KILL " + pid, 2L);
+            return service.ownership.waitProductCoreOwnerGone(owner, vpp, VppProcessSupervisor.STOP_KILL_MILLIS);
         } catch (Exception error) {
             service.appendLog("debug vpn native crash owner_kill_failed=" + RuntimeService.messageOf(error));
             return false;
         }
-    }
-
-    private static void writeS185VpnFaultEventStatus(RuntimeService service, String event,
-                                                      RuntimeControlFdClient.AttachResult nativeStatus) {
-        JSONObject result = nativeStatus != null && nativeStatus.ok
-                ? nativeStatus.result : new JSONObject();
-        service.lastVpnFaultEvent = BoundedText.value(event, RuntimeSnapshot.MAX_TEXT_LENGTH);
-        service.lastVpnFaultTunReady = result.optBoolean("tunReady", false);
-        service.lastVpnFaultTransportFdAttached =
-                result.optBoolean("transportFdAttached", false);
-        service.lastVpnFaultInfrastructureFaults =
-                result.optLong("vpnInfrastructureFaults", -1L);
-        service.lastVpnFaultDuplicateOrStaleDrops =
-                result.optLong("vpnDuplicateOrStaleDrops", -1L);
-        String text = "schema=s185-vpn-fault-recovery/v1"
-                + "\nstage=fault_event"
-                + "\nprofile=vpn"
-                + "\nfault_event=" + event
-                + "\nvpn_fault_mode=" + service.vpnFaultMode
-                + "\nvpn_status_available="
-                + (nativeStatus != null && nativeStatus.ok ? "1" : "0")
-                + "\nerrorCode="
-                + (nativeStatus == null || nativeStatus.ok ? "" : nativeStatus.errorCode)
-                + "\nerrorMessage="
-                + (nativeStatus == null || nativeStatus.ok ? "" : nativeStatus.errorMessage)
-                + "\nproduct.adapter_available="
-                + (result.optBoolean("fdAttached", false)
-                && result.optBoolean("transportFdAttached", false) ? "1" : "0")
-                + "\ntunReady=" + result.optBoolean("tunReady", false)
-                + "\ntransportFdAttached=" + result.optBoolean("transportFdAttached", false)
-                + "\nvpn_tun_fd_attached=" + result.optLong("vpnTunFdAttached", 0L)
-                + "\nvpn_infrastructure_faults="
-                + result.optLong("vpnInfrastructureFaults", 0L)
-                + "\nvpn_duplicate_or_stale_drops="
-                + result.optLong("vpnDuplicateOrStaleDrops", 0L)
-                + "\n";
-        service.writeBestEffortEvidenceFile(RuntimeService.S185_VPN_FAULT_RECOVERY_STATUS, text);
     }
 }

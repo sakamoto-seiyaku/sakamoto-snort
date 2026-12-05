@@ -1,0 +1,349 @@
+package com.sakamoto.snort.androidruntime;
+
+import android.os.SystemClock;
+import android.util.Log;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+/** Owns the privileged Android shell and the fixed dual-stack Root NFQUEUE hooks. */
+final class RootNfqueueFirewallController {
+    static final String PRODUCT_ROOT_NFQUEUE_LANES = "4";
+    private static final String PRODUCT_ROOT_NFQUEUE_CHAIN = "SAKAMOTO_PRODUCT_OUTPUT";
+    private static final String PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN = "SAKAMOTO_PRODUCT_INPUT";
+    private static final String PRODUCT_ROOT_DNS_TCP_CHAIN = "SAKAMOTO_PRODUCT_S317_TCP";
+    private static final String PRODUCT_ROOT_DNS_TCP_CT_CHAIN = "SAKAMOTO_PRODUCT_S317_CT";
+    private static final String PRODUCT_ROOT_DNS_TCP_TABLE = "1396985427";
+    private static final String PRODUCT_ROOT_DNS_TCP_MASK = "0x7e00000";
+    private static final int PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS = 3;
+    private static final long PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS = 250L;
+    // Remove fixed names owned by older APKs without using them for new rules.
+    private static final String LEGACY_CHAIN_PREFIX = "SAKAMOTO_PRODUCT_S";
+    private static final String LEGACY_OUTPUT_CHAIN = LEGACY_CHAIN_PREFIX + 176 + "_OUTPUT";
+    private static final String LEGACY_INPUT_CHAIN = LEGACY_CHAIN_PREFIX + 178 + "_INPUT";
+    private static final String REQUIRE_ROOT = "[ \"$(id -u)\" = 0 ] || exit 125; ";
+    private static final String TAG = "SakamotoRootFirewall";
+    static final int ROOT_COMMAND_UNAVAILABLE = -125;
+
+    private final int uid;
+    private final Consumer<String> log;
+
+    RootNfqueueFirewallController(int uid, Consumer<String> log) {
+        this.uid = uid;
+        this.log = log;
+    }
+
+    /** The caller must establish that cross-generation cleanup is authorized. */
+    boolean productRootNfqueueResidueClean() {
+        if (!rootCommandAvailable()) {
+            log.accept("product_root_nfqueue_cleanup=root_authorization_required");
+            return false;
+        }
+        boolean clean = runRootCommandStatus(cleanupRules(), 5L) == 0;
+        log.accept("product_root_nfqueue_cleanup=" + (clean ? "clean" : "failed"));
+        return clean;
+    }
+
+    private static String cleanupRules() {
+        StringBuilder command = new StringBuilder("set +e; " + REQUIRE_ROOT);
+        for (String tool : new String[] {"iptables", "ip6tables"}) {
+            command.append(productRootDnsTcpCleanup(tool))
+                    .append(removeChain(tool, "mangle", "OUTPUT", PRODUCT_ROOT_NFQUEUE_CHAIN))
+                    .append(removeChain(tool, "mangle", "INPUT", PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN))
+                    .append(removeChain(tool, "mangle", "OUTPUT", LEGACY_OUTPUT_CHAIN))
+                    .append(removeChain(tool, "mangle", "INPUT", LEGACY_INPUT_CHAIN));
+        }
+        // Deleting an already absent rule can fail. The final table reads,
+        // not individual delete exit codes, prove both families are clean.
+        String mangleChains = PRODUCT_ROOT_NFQUEUE_CHAIN + "|" + PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN
+                + "|" + LEGACY_OUTPUT_CHAIN + "|" + LEGACY_INPUT_CHAIN
+                + "|" + PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
+        return command.append("failed=0; ")
+                .append(verifyAbsent("iptables -w -t mangle -S", chainPattern(mangleChains)))
+                .append(verifyAbsent("iptables -w -t nat -S", chainPattern(PRODUCT_ROOT_DNS_TCP_CHAIN)))
+                .append(verifyAbsent("ip6tables -w -t mangle -S",
+                        chainPattern(mangleChains + "|" + PRODUCT_ROOT_DNS_TCP_CHAIN)))
+                .append(verifyAbsent("ip -6 rule show",
+                        "^90(0[1-9]|[1-5][0-9]|6[0-2]):.*lookup " + PRODUCT_ROOT_DNS_TCP_TABLE + "( |$)"))
+                .append(verifyAbsent("ip -6 route show table " + PRODUCT_ROOT_DNS_TCP_TABLE, "."))
+                .append("exit \"$failed\"").toString();
+    }
+
+    private static String chainPattern(String chains) {
+        return "(^|[[:space:]])(" + chains + ")([[:space:]]|$)";
+    }
+
+    private static String verifyAbsent(String readback, String pattern) {
+        return "if rules=$(" + readback + "); then "
+                + "printf '%s\\n' \"$rules\" | grep -E -- '" + pattern + "' >/dev/null; "
+                + "case $? in 1) ;; *) failed=1;; esac; else failed=1; fi; ";
+    }
+
+    private static String removeChain(String tool, String table, String hook, String chain) {
+        String tableCommand = tool + " -w -t " + table + " ";
+        return "while " + tableCommand + "-D " + hook + " -j " + chain
+                + " >/dev/null 2>&1; do :; done; "
+                + tableCommand + "-F " + chain + " >/dev/null 2>&1; "
+                + tableCommand + "-X " + chain + " >/dev/null 2>&1; ";
+    }
+
+    enum InstallResult {
+        INSTALLED, AUTHORIZATION_REQUIRED, FAILED
+    }
+
+    InstallResult installProductRootNfqueueHook(int ownerCount, long generation) {
+        if (!rootCommandAvailable()) {
+            return InstallResult.AUTHORIZATION_REQUIRED;
+        }
+        String ownerUid = Integer.toString(uid);
+        String command = "set -e; " + REQUIRE_ROOT
+                + productRootFamilyHooks("iptables", PRODUCT_ROOT_NFQUEUE_CHAIN,
+                        PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "176:177", ownerCount)
+                + productRootFamilyHooks("ip6tables", PRODUCT_ROOT_NFQUEUE_CHAIN,
+                        PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "178:179", ownerCount);
+        for (int attempt = 1; attempt <= PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS;
+                attempt++) {
+            long began = SystemClock.elapsedRealtime();
+            int hookResult = runRootCommandStatus(command, 5L);
+            log.accept("product_root_nfqueue_hook_result attempt=" + attempt + " code=" + hookResult
+                    + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
+            if (hookResult == 0) {
+                log.accept("product_root_nfqueue_hook_install=installed generation=" + generation
+                        + " attempt=" + attempt);
+                return InstallResult.INSTALLED;
+            }
+            log.accept("product_root_nfqueue_hook_install=failed attempt=" + attempt);
+            if (!rootCommandAvailable()) return InstallResult.AUTHORIZATION_REQUIRED;
+            if (attempt < PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS) {
+                if (!productRootNfqueueResidueClean()) {
+                    return rootCommandAvailable() ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
+                }
+                try {
+                    Thread.sleep(PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS * attempt);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    return InstallResult.FAILED;
+                }
+            }
+        }
+        log.accept("product_root_nfqueue_hook_install=failed");
+        return InstallResult.FAILED;
+    }
+
+    private static String productRootDnsTcpCleanup(String tool) {
+        String chain = PRODUCT_ROOT_DNS_TCP_CHAIN, ct = PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
+        String table = "ip6tables".equals(tool) ? "mangle" : "nat";
+        String hook = "ip6tables".equals(tool) ? "PREROUTING" : "OUTPUT";
+        StringBuilder command = new StringBuilder(removeChain(tool, table, hook, chain))
+                .append(removeChain(tool, "mangle", "POSTROUTING", ct));
+        if ("ip6tables".equals(tool)) {
+            for (int owner = 0; owner < 62; ++owner) {
+                command.append("while ip -6 rule del pref ").append(9001 + owner)
+                        .append(" fwmark 0x").append(Integer.toHexString((owner + 1) << 21))
+                        .append("/").append(PRODUCT_ROOT_DNS_TCP_MASK).append(" lookup ")
+                        .append(PRODUCT_ROOT_DNS_TCP_TABLE).append(" >/dev/null 2>&1; do :; done; ");
+            }
+            command.append("ip -6 route del table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
+                    .append(" local ::/0 dev lo metric 15353 >/dev/null 2>&1; ");
+        }
+        return command.toString();
+    }
+
+    private static String productRootDnsTcpHooks(String tool, int owners) {
+        if (owners < 1 || owners > 62) throw new IllegalArgumentException("Root DNS owner layout");
+        boolean ipv6 = "ip6tables".equals(tool);
+        String chain = PRODUCT_ROOT_DNS_TCP_CHAIN, ct = PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
+        String table = ipv6 ? "mangle" : "nat", hook = ipv6 ? "PREROUTING" : "OUTPUT";
+        StringBuilder commands = new StringBuilder();
+        if (ipv6) {
+            commands.append("routes=$(ip -6 route show table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
+                    .append("); [ -z \"$routes\" ]; ");
+            commands.append("rules=$(ip -6 rule show); if printf '%s\\n' \"$rules\" "
+                    + "| grep -E '^90(0[1-9]|[1-5][0-9]|6[0-2]):' >/dev/null; then exit 1; else [ \"$?\" -eq 1 ]; fi; ");
+            commands.append("ip -6 route add table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
+                    .append(" local ::/0 dev lo metric 15353; ");
+            commands.append("routes=$(ip -6 route show table ").append(PRODUCT_ROOT_DNS_TCP_TABLE)
+                    .append("); printf '%s\\n' \"$routes\" | grep -E ")
+                    .append("'^local (default|::/0) dev lo .*metric 15353' >/dev/null; ");
+        }
+        commands.append(tool).append(" -w -t ").append(table).append(" -N ").append(chain).append("; ");
+        String bypass = " -m mark --mark 0x40000000/0x40000000 -j RETURN";
+        commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(chain).append(bypass).append("; ");
+        commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(chain).append(bypass).append("; ");
+        for (int owner = 0; owner < owners; ++owner) {
+            String mark = "0x" + Integer.toHexString((owner + 1) << 21) + "/" + PRODUCT_ROOT_DNS_TCP_MASK;
+            String match = (ipv6 ? " -i lo" : "") + " -p tcp --dport 53 -m mark --mark " + mark
+                    + (ipv6 ? " -j TPROXY --on-port " : " -j REDIRECT --to-ports ") + (15353 + owner);
+            commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(chain).append(match).append("; ");
+            commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(chain).append(match).append("; ");
+            if (ipv6) {
+                commands.append("ip -6 rule add pref ").append(9001 + owner).append(" fwmark ").append(mark)
+                        .append(" lookup ").append(PRODUCT_ROOT_DNS_TCP_TABLE).append("; ");
+                commands.append("rules=$(ip -6 rule show pref ").append(9001 + owner)
+                        .append("); printf '%s\\n' \"$rules\" | grep -F -- 'fwmark ")
+                        .append(mark).append(" lookup ").append(PRODUCT_ROOT_DNS_TCP_TABLE).append("' >/dev/null; ");
+            }
+        }
+        commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(hook).append(" -j ").append(chain).append("; ");
+        commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(hook).append(" -j ").append(chain).append("; ");
+        // This is a routing latch for the already selected TCP connection.
+        // The mask is disjoint from netd's lower mark fields. It supplies no
+        // caller or policy authority, and zero CT marks never erase a first
+        // SYN's original reserved bits before native collision validation.
+        commands.append(tool).append(" -w -t mangle -N ").append(ct).append("; ");
+        String save = " -p tcp -m conntrack --ctdir ORIGINAL --ctorigdstport 53"
+                + " -m mark ! --mark 0/" + PRODUCT_ROOT_DNS_TCP_MASK
+                + " -m mark ! --mark 0x40000000/0x40000000 -j CONNMARK --save-mark --nfmask "
+                + PRODUCT_ROOT_DNS_TCP_MASK + " --ctmask " + PRODUCT_ROOT_DNS_TCP_MASK;
+        commands.append(tool).append(" -w -t mangle -A ").append(ct).append(save).append("; ");
+        commands.append(tool).append(" -w -t mangle -C ").append(ct).append(save).append("; ");
+        commands.append(tool).append(" -w -t mangle -A POSTROUTING -j ").append(ct).append("; ");
+        commands.append(tool).append(" -w -t mangle -C POSTROUTING -j ").append(ct).append("; ");
+        return commands.toString();
+    }
+
+    /** Each family's TCP/UDP/Echo INPUT and OUTPUT share Q2. Kernel queue
+     * placement is independent of the one canonical owner assignment. */
+    private static String productRootFamilyHooks(String tool, String outputChain,
+            String inputChain, String uid, String range, int ownerCount) {
+        StringBuilder commands = new StringBuilder(tool + " -w -t mangle -N "
+                + outputChain + "; " + tool + " -w -t mangle -N " + inputChain + "; ");
+        // These inert owner maps are installed and ACKed with the existing
+        // generation-scoped NFQ hook. Only VPP's effective DNS configuration
+        // and a prepared owner listener may issue a SYN redirect operation.
+        // Disabling DNS therefore restores the kernel path without Java
+        // becoming a second DNS configuration authority.
+        commands.append(productRootDnsTcpHooks(tool, ownerCount));
+        String restore = " -p tcp --dport 53 -m connmark ! --mark 0/" + PRODUCT_ROOT_DNS_TCP_MASK
+                + " -j CONNMARK --restore-mark --nfmask " + PRODUCT_ROOT_DNS_TCP_MASK
+                + " --ctmask " + PRODUCT_ROOT_DNS_TCP_MASK;
+        commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(restore).append("; ");
+        commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(restore).append("; ");
+        for (String protocol : new String[] {"udp", "tcp"}) {
+            String dnsMatch = " -p " + protocol
+                    + " --dport 53 -m mark ! --mark 0x40000000/0x40000000";
+            commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(dnsMatch)
+                    .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
+            commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
+                    .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
+            commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(dnsMatch)
+                    .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
+            commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
+                    .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
+        }
+        String icmp = "ip6tables".equals(tool) ? "ipv6-icmp" : "icmp";
+        String typeOption = "ip6tables".equals(tool) ? " --icmpv6-type " : " --icmp-type ";
+        for (String protocol : new String[] {"udp", "tcp", icmp}) {
+            String[] types = protocol.equals(icmp)
+                    ? new String[] {"echo-request", "echo-reply"} : new String[] {""};
+            for (String type : types) {
+                String match = " -p " + protocol + (type.isEmpty() ? "" : typeOption + type);
+                commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
+                        .append(match).append(" -m owner --uid-owner ").append(uid)
+                        .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
+                commands.append(tool).append(" -w -t mangle -A ").append(inputChain)
+                        .append(match).append(" -j NFQUEUE --queue-balance ").append(range)
+                        .append(" --queue-bypass; ");
+                // Check every installed rule, including its no-listener flag.
+                // Queue-full fail-open is independently ACKed on each native
+                // queue socket; --queue-bypass does not configure that case.
+                commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
+                        .append(match).append(" -m owner --uid-owner ").append(uid)
+                        .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
+                commands.append(tool).append(" -w -t mangle -C ").append(inputChain)
+                        .append(match).append(" -j NFQUEUE --queue-balance ").append(range)
+                        .append(" --queue-bypass; ");
+            }
+        }
+        return commands.append(tool).append(" -w -t mangle -I OUTPUT -j ").append(outputChain)
+                .append("; ").append(tool).append(" -w -t mangle -I INPUT -j ").append(inputChain)
+                .append("; ").append(tool).append(" -w -t mangle -S ").append(outputChain)
+                .append(" | grep -F -- '--queue-balance ").append(range).append("' >/dev/null; ")
+                .append(tool).append(" -w -t mangle -S ").append(inputChain)
+                .append(" | grep -F -- '--queue-balance ").append(range).append("' >/dev/null; ").toString();
+    }
+
+
+    boolean drainProductRoot(RuntimeControlNative.Session session, Process process, long generation) {
+        long started = SystemClock.elapsedRealtime();
+        int result = -5;
+        if (session != null && session.isConnected()) {
+            // One VAPI step is nonblocking in VPP; its pinned UDS dispatch
+            // timeout is one second. Never wait while holding VPP's barrier.
+            do {
+                result = session.stopRootStep();
+                if (result != 0) break;
+                if (SystemClock.elapsedRealtime() - started >= 2000L) break;
+                try {
+                    Thread.sleep(10L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            } while (process.isAlive());
+        }
+        log.accept("s242 native_root_drain=" + (result == 1)
+                + " generation=" + generation + " result=" + result
+                + " elapsed_ms=" + (SystemClock.elapsedRealtime() - started));
+        return result == 1;
+    }
+
+    static boolean rootCommandAvailable() {
+        File su = new File("/system/bin/su");
+        if (!su.isFile() || !su.canExecute()) {
+            return false;
+        }
+        Process process = null;
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try {
+            process = rootShell("id -u")
+                    .redirectErrorStream(true).start();
+            if (!process.waitFor(5L, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                return false;
+            }
+            try (InputStream input = process.getInputStream()) {
+                byte[] buffer = new byte[32];
+                int count;
+                while ((count = input.read(buffer)) >= 0) {
+                    if (count > 0 && output.size() < 64) {
+                        output.write(buffer, 0, Math.min(count, 64 - output.size()));
+                    }
+                }
+            }
+            return process.exitValue() == 0
+                    && "0".equals(output.toString(StandardCharsets.UTF_8.name()).trim());
+        } catch (Exception error) {
+            if (process != null) {
+                process.destroyForcibly();
+            }
+            Log.w(TAG, "root authorization probe failed", error);
+            return false;
+        }
+    }
+
+    static boolean runRootCommand(String command, long timeoutSeconds) {
+        return runRootCommandStatus(command, timeoutSeconds) == 0;
+    }
+
+    static int runRootCommandStatus(String command, long timeoutSeconds) {
+        try {
+            Process process = rootShell(command).start();
+            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                return 124;
+            }
+            return process.exitValue();
+        } catch (Exception error) {
+            Log.w(TAG, "root command failed", error);
+            return ROOT_COMMAND_UNAVAILABLE;
+        }
+    }
+
+    static ProcessBuilder rootShell(String command) {
+        return new ProcessBuilder("/system/bin/su", "0", "sh", "-c", command);
+    }
+}

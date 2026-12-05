@@ -7,6 +7,8 @@ source_manifest="$repo_root/src/product/vpp/product-vpp-artifact.properties"
 product_manifest="$stage/product-stage.properties"
 vpp="$stage/lib/arm64-v8a/libvpp_runtime.so"
 service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+readiness="${service%/*}/ProductCoreReadiness.java"
+supervisor="${service%/*}/VppProcessSupervisor.java"
 lifecycle="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductCoreLifecycle.java"
 
 # Build-tree VAPI output is not a device acceptance result; identity is
@@ -15,10 +17,10 @@ grep -Fq 'public static String validate(' "$lifecycle"
 grep -Fq 'product_core.api.json' "$repo_root/app/android-runtime/scripts/build-debug-apk.sh"
 grep -Fq 'generated API CRC does not match product identity' \
   "$repo_root/app/android-runtime/scripts/build-debug-apk.sh"
-grep -Fq 'ProductCoreLifecycle.validate(generation, productArtifactId' "$service"
-grep -Fq 'product_artifact_hash_mismatch' "$service"
-grep -Fq 'product_abi_mismatch' "$service"
-grep -Fq 'productCoreConnectFailureCode' "$service"
+grep -Fq 'ProductCoreLifecycle.validate(generation, payload.artifactId' "$readiness"
+grep -Fq 'product_artifact_hash_mismatch' "$supervisor"
+grep -Fq 'product_abi_mismatch' "$supervisor"
+grep -Fq 'connectFailureCode()' "$service"
 
 # Duplicate source keys must be rejected by the same build helper used by
 # stage-only/APK-only; a first-match reader would allow false identity.

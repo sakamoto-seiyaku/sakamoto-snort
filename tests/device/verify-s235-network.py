@@ -290,8 +290,8 @@ def linux(run, result):
 
 
 def pixel(run, result):
-    need(result['scope'] == 'Pixel-Root-same-source-smoke' and result['smoke_runner_sha256'] == digest(ROOT/'tests/device/s235-pixel-smoke.py') and
-         result['supervisor_runner_sha256'] == digest(ROOT/'tests/device/s242-pixel-supervisor.py'), 'Pixel smoke scope/source')
+    need(result['scope'] == 'Pixel-Root-same-source-smoke' and result['smoke_runner_sha256'] == digest(ROOT/'tests/archive/device-legacy-202612/s235-pixel-smoke.py') and
+         result['supervisor_runner_sha256'] == digest(ROOT/'tests/archive/device-legacy-202612/s242-pixel-supervisor.py'), 'Pixel smoke scope/source')
     need(len(result['generations']) == 1 and result['generations'][0]['label'] == 'smoke', 'smoke generation census')
     record = result['generations'][0]; folder = run/'smoke'
     text, cap, sends, decoded = completion_census(folder, record, 'pixel')

@@ -90,15 +90,6 @@ public class RuntimeControlBackend {
                 RuntimeControlRequest.setNetworkGate(subjectId, networkContext, blocked)));
     }
 
-    public void querySni(Context context, String nonce, int worker, int slot, long incarnation) {
-        Intent intent = new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_SNI_QUERY)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, RuntimeControlProtocol.VERSION)
-                .putExtra("sniNonce", nonce).putExtra("sniWorker", worker)
-                .putExtra("sniSlot", slot).putExtra("sniIncarnation", incarnation);
-        context.startService(intent);
-    }
-
     public void completeRuleConfig(Context context, int operation, long expectedSaved, String text) {
         long[] rules = operation == 4 ? RuleConfiguration.dnsWire(text) : RuleConfiguration.completeWire(text);
         context.startService(new Intent(context, RuntimeService.class)

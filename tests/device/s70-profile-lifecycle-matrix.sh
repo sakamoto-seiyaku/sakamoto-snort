@@ -361,6 +361,52 @@ cleanup() {
   fi
   exit "$result"
 }
+root_firewall() {
+  adb_cmd shell "su -c '$1'" | tr -d '\r'
+}
+
+read_root_mangle() {
+  root_firewall 'set -e; echo "# ipv4"; iptables -w -t mangle -S; echo "# ipv6"; ip6tables -w -t mangle -S'
+}
+
+seed_legacy_root_hooks() {
+  # RETURN-only chains are inert. Duplicate jumps exercise complete removal
+  # without putting active traffic into an obsolete queue.
+  root_firewall 'set -e; for tool in iptables ip6tables; do
+    for hook in OUTPUT INPUT; do
+      if [ "$hook" = OUTPUT ]; then chain=SAKAMOTO_PRODUCT_S176_OUTPUT;
+      else chain=SAKAMOTO_PRODUCT_S178_INPUT; fi;
+      "$tool" -w -t mangle -N "$chain";
+      "$tool" -w -t mangle -A "$chain" -j RETURN;
+      "$tool" -w -t mangle -A "$hook" -j "$chain";
+      "$tool" -w -t mangle -A "$hook" -j "$chain";
+    done;
+  done'
+  read_root_mangle >"$1"
+  [[ "$(grep -cE '^-A (INPUT|OUTPUT) -j SAKAMOTO_PRODUCT_S17(6|8)_' "$1")" == 8 ]]
+}
+
+assert_root_hooks_running() {
+  local output="$1" hook
+  read_root_mangle >"$output" || return 1
+  if grep -Eq 'SAKAMOTO_PRODUCT_S17(6|8)_' "$output"; then
+    echo "Legacy Root hooks survived startup" >&2
+    return 1
+  fi
+  for hook in OUTPUT INPUT; do
+    [[ "$(grep -Fxc -- "-N SAKAMOTO_PRODUCT_$hook" "$output")" == 2 ]] || return 1
+    [[ "$(grep -Fxc -- "-A $hook -j SAKAMOTO_PRODUCT_$hook" "$output")" == 2 ]] || return 1
+  done
+}
+
+assert_root_hooks_gone() {
+  read_root_mangle >"$1" || return 1
+  if grep -F 'SAKAMOTO_PRODUCT' "$1"; then
+    echo "Product Root chains survived stop" >&2
+    return 1
+  fi
+}
+
 start_profile() {
   local profile="$1"
   local out_dir="$2"
@@ -373,6 +419,9 @@ start_profile() {
       cat "${out_dir}/snapshot.running" >&2
       return 1
     }
+  if [[ "$profile" == root ]]; then
+    assert_root_hooks_running "$out_dir/production-hooks.txt"
+  fi
 }
 
 stop_runtime() {
@@ -427,11 +476,17 @@ require_adb_device
 kv "device" "$(adb_target_desc)"
 trap cleanup EXIT
 kv "apk" "${APK#${repo_root}/}"
-kv "apk.sha256" "$(sha256sum "$APK" | awk '{print $1}')"
+local_apk_hash="$(sha256sum "$APK" | awk '{print $1}')"
+kv "apk.local.sha256" "$local_apk_hash"
 if [[ "$S70_INSTALL_APK" == "1" ]]; then
   adb_cmd install -r "$APK" >"${RESULT_DIR}/install.log" 2>&1
   kv "install.result" "PASS"
 fi
+installed_apk="$(adb_cmd shell pm path "$PACKAGE" | tr -d '\r')"
+[[ "$installed_apk" == package:*/base.apk && "$installed_apk" != *$'\n'* ]]
+installed_hash="$(adb_cmd shell sha256sum "$(shell_single_quote "${installed_apk#package:}")" | awk '{print $1}')"
+kv "apk.device.sha256" "$installed_hash"
+[[ "$installed_hash" == "$local_apk_hash" ]]
 disable_cleanup_fault
 stop_runtime "$RESULT_DIR/initial-stop" >/dev/null
 assert_no_native_residue "$RESULT_DIR/initial-stop/native-residue"
@@ -440,12 +495,24 @@ isolate_rule_configuration
 backup_profile_preference
 
 section "root_start"
+seed_legacy_root_hooks "$RESULT_DIR/legacy.before-start"
 root_state="$(start_profile root "${RESULT_DIR}/root-start")"
 printf '%s\n' "$root_state" | grep -Fxq "adapterReadiness=root-nfqueue-tcp-udp-echo-dualstack-q2w2"
 root_pid="$(vpp_pid)"
 root_generation="$(printf '%s\n' "$root_state" | snapshot_value_from generation)"
 pid_alive "$root_pid"
+adb_cmd shell run-as "$PACKAGE" cat files/logs/runtime-service.log | tr -d '\r' |
+  awk -v generation="$root_generation" '
+    $3 == "generation=" generation {
+      if ($2 == "product_root_prelaunch_cleanup=clean") { print; clean = NR }
+      if ($2 == "product_core_launch=started") { print; launch = NR }
+      if ($2 == "product_root_nfqueue_hook_install=installed") { print; hooks = NR }
+    }
+    END { exit !(clean && clean < launch && launch < hooks) }
+  ' | tee "$RESULT_DIR/root-start/legacy-cleanup-order.log"
+kv "root.legacyCleanupBeforeVpp" "PASS"
 kv "root.start" "PASS"
+kv "root.legacyCleanupOnStart" "PASS"
 kv "root.pid" "$root_pid"
 kv "root.generation" "$root_generation"
 section "online_rule_baseline"
@@ -470,15 +537,18 @@ kv "rules.activeRevision" "$rule_revision"
 kv "rules.activeRuleVersion" "$rule_version"
 
 section "switch_root_to_vpn"
+seed_legacy_root_hooks "$RESULT_DIR/legacy.before-switch"
 vpn_state="$(start_profile vpn "${RESULT_DIR}/switch-root-to-vpn")"
 vpn_pid="$(vpp_pid)"
 vpn_generation="$(printf '%s\n' "$vpn_state" | snapshot_value_from generation)"
 [[ "$vpn_pid" != "$root_pid" ]]
 assert_pid_gone "$root_pid" "${RESULT_DIR}/switch-root-to-vpn/root-pid.after-switch"
+assert_root_hooks_gone "$RESULT_DIR/switch-root-to-vpn/mangle.after-root-stop"
 assert_tun0_present "${RESULT_DIR}/switch-root-to-vpn/tun0.running"
 assert_rule_configuration_preserved "${RESULT_DIR}/switch-root-to-vpn/rules.conf"
 assert_live_rule_preserved "$vpn_generation" "$RESULT_DIR/switch-root-to-vpn/rule.online"
 kv "switch.rootToVpn" "PASS"
+kv "root.legacyCleanupOnStop" "PASS"
 kv "vpn.pid" "$vpn_pid"
 kv "vpn.generation" "$vpn_generation"
 
@@ -777,6 +847,7 @@ grep -Fxq "state=stopped" <<<"$final_state"
 assert_no_tun0_residue "${RESULT_DIR}/final-cleanup/tun0.after-stop"
 assert_no_connectivity_residue "${RESULT_DIR}/final-cleanup/connectivity.after-stop"
 assert_no_native_residue "${RESULT_DIR}/final-cleanup/native-residue.after-stop"
+assert_root_hooks_gone "$RESULT_DIR/final-cleanup/mangle.after-stop"
 adb_cmd shell am force-stop "$PACKAGE" >/dev/null
 restore_profile_preference
 restore_rule_configuration

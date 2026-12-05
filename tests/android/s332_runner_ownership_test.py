@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the device runner's resource contract without an Android device."""
 import argparse
+import hashlib
 import importlib.util
 from pathlib import Path
 import shlex
@@ -18,6 +19,7 @@ spec.loader.exec_module(runner)
 SELECTOR = "files/observation/t27-test.enabled"
 RULES = "files/rule-configuration"
 TEST_STORE = "files/observation/t27-test"
+INSTALLED_APK = "/data/app/fixture/base.apk"
 
 
 class DeviceBoundary(runner.Acceptance):
@@ -27,6 +29,8 @@ class DeviceBoundary(runner.Acceptance):
                          apk=directory / "fixture.apk", endpoint="192.0.2.1"))
         self.device, self.fail_at, self.actions = directory / "device", fail_at, []
         self.state_reads = 0
+        self.args.apk.write_bytes(b"fixture APK")
+        self.installed_apk = None
         for name, data in {RULES + "/rules.conf": b"original rules",
                            TEST_STORE + "/previous.sqlite3": b"previous selected data",
                            "files/observation/overall.json": b"original JSON",
@@ -53,8 +57,16 @@ class DeviceBoundary(runner.Acceptance):
             return "stopped"
         if args[:2] == ("shell", "rm"):
             return ""
-        if args[0] == "install" and self.fail_at == "install":
-            raise RuntimeError("install unavailable")
+        if args[0] == "install":
+            if self.fail_at == "install":
+                raise RuntimeError("install unavailable")
+            self.installed_apk = args[2].read_bytes()
+        if args == ("shell", "pm", "path", runner.PKG):
+            assert self.installed_apk is not None
+            return "package:" + INSTALLED_APK
+        if args == ("shell", "sha256sum", INSTALLED_APK):
+            assert self.installed_apk is not None
+            return hashlib.sha256(self.installed_apk).hexdigest() + "  " + INSTALLED_APK
         return "ok"
 
     def shell(self, *args, check=True):
@@ -110,9 +122,16 @@ class OwnershipTests(unittest.TestCase):
                       for path in test.device.rglob("*") if path.is_file()}
             if fail_at == "peer directory":
                 (test.out / "peer-http").mkdir()
+            error, message = {
+                "install": (RuntimeError, "existing resource: " + SELECTOR if foreign_selector else "install unavailable"),
+                "snapshot": (RuntimeError, "snapshot unavailable"),
+                "second move": (RuntimeError, "second rename unavailable"),
+                "peer directory": (FileExistsError, "peer-http"),
+                "start": (RuntimeError, "start response unavailable"),
+            }[fail_at]
             with mock.patch.object(runner, "load", return_value=types.SimpleNamespace(HttpPeer=PeerFixture)), \
                     mock.patch.object(runner.socket, "socket", return_value=PeerFixture()):
-                with self.assertRaises((RuntimeError, FileExistsError)):
+                with self.assertRaisesRegex(error, message):
                     test.run()
             after = {str(path.relative_to(test.device)): path.read_bytes()
                      for path in test.device.rglob("*") if path.is_file()}

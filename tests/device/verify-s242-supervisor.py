@@ -25,7 +25,7 @@ def verify(directory):
         result = json.loads((run/'result.json').read_text())
         build = native.authority(run, result)
         need(result['platform'] == 'pixel' and result['scope'] == 'Pixel-Root-RuntimeService-JNI-active-stop-and-native-death', 'wrong supervisor scope')
-        need(result['supervisor_runner_sha256'] == digest(ROOT/'tests/device/s242-pixel-supervisor.py'), 'supervisor runner changed')
+        need(result['supervisor_runner_sha256'] == digest(ROOT/'tests/archive/device-legacy-202612/s242-pixel-supervisor.py'), 'supervisor runner changed')
         records = result['generations']
         need([r['label'] for r in records] == ['stop', 'restart-stop', 'crash', 'recovery-stop'], 'incomplete supervisor matrix')
         need(len({r['generation'] for r in records}) == 4 and all(r['generation'] > 0 for r in records), 'supervisor generation reused')

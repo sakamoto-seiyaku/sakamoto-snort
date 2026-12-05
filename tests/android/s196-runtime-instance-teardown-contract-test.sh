@@ -3,24 +3,26 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+ownership="${service%/*}/ProductRuntimeOwnership.java"
 
 test -f "$service"
 grep -Fq 'private static volatile RuntimeService activeServiceInstance' "$service"
-grep -Fq 'private static final Object SERVICE_INSTANCE_LOCK' "$service"
+grep -Fq 'private static final ReentrantLock SERVICE_INSTANCE_LOCK' "$service"
+grep -Fq 'new RuntimeLifecycleExecutor(SERVICE_INSTANCE_LOCK)' "$service"
 grep -Fq 'private volatile boolean serviceInstanceSuperseded' "$service"
 grep -Fq 'runtime_service_instance=superseded' "$service"
 grep -Fq 'lifecycle_teardown=skipped_superseded_service' "$service"
 grep -Fq 'product_core_cleanup=skipped_superseded_service' "$service"
-grep -Fq 'product_core_global_cleanup=skipped_superseded_service' "$service"
+grep -Fq 'product_core_global_cleanup=skipped_superseded_service' "$ownership"
 
-python3 - "$service" <<'PY'
+python3 - "$service" "$ownership" <<'PY'
 import pathlib
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 
 
-def body(signature):
+def body(signature, source=source):
     start = source.index(signature)
     brace = source.index("{", start)
     depth = 0
@@ -35,17 +37,23 @@ def body(signature):
 
 
 create = body("public void onCreate()")
+claim = body("private void claimServiceInstance()")
 stop = body("private boolean stopRuntime(boolean stopService)")
 residue = body("private boolean stopProductCoreResidue(boolean stopService)")
-global_stop = body("private boolean terminateGlobalProductCoreProcessesForStop()")
+ownership = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+global_stop = body("StopFailure stopResidue(", ownership)
 destroy = body("public void onDestroy()")
+fail = body("void failProductCoreGeneration(")
+startup = body("private void continueProductCoreStartup()")
+recovery = body("private boolean recoverRootRuntimeAfterFailure(")
+signal = body("private boolean signalExactOwner(", ownership)
 
 for token in (
         "previousInstance = activeServiceInstance",
         "activeServiceInstance = this",
         "previousInstance.serviceInstanceSuperseded = true",
         "previousInstance.stopRequested = true"):
-    if token not in create:
+    if token not in claim:
         raise AssertionError("service replacement does not fence the old instance: " + token)
 
 if stop.index("isSupersededServiceInstance()") > stop.index("stopProductCoreResidue("):
@@ -53,10 +61,27 @@ if stop.index("isSupersededServiceInstance()") > stop.index("stopProductCoreResi
 if residue.index("isSupersededServiceInstance()") > residue.index("initializeProfilePaths"):
     raise AssertionError("superseded residue cleanup guard must precede profile access")
 if residue.index("isSupersededServiceInstance()") > residue.index(
-        "terminateGlobalProductCoreProcessesForStop"):
+        "ownership.stopResidue("):
     raise AssertionError("superseded residue cleanup guard must precede global termination")
-if global_stop.index("isSupersededServiceInstance()") > global_stop.index("cleanupFaultInjected"):
-    raise AssertionError("global termination must recheck the current service instance")
+if "this::isSupersededServiceInstance" not in residue:
+    raise AssertionError("residue cleanup must pass a live instance check to the owner")
+def ordered(method, *tokens):
+    positions = [method.index(token) for token in tokens]
+    assert positions == sorted(positions), tokens
+
+
+ordered(create, "SERVICE_INSTANCE_LOCK.tryLock()", "claimServiceInstance()",
+        "SERVICE_INSTANCE_LOCK.unlock()", "enqueueLifecycle(this::claimServiceInstance)")
+ordered(global_stop, "auditProductCoreOwnerForStop", "Action.BLOCK_UNKNOWN",
+        "superseded.getAsBoolean()", "terminateGlobalProductCoreProcessesForStop(", "if (cleanupFault)",
+        "firewall.productRootNfqueueResidueClean()")
+ordered(signal, "readProductCoreOwner(", "owner.generation != current.generation",
+        "!owner.token.equals(current.token)", "ProductCoreOwner.buildSignalCommand(")
+ordered(startup, "InstallResult.AUTHORIZATION_REQUIRED",
+        '"root_authorization_required"', '"Root NFQUEUE INPUT/OUTPUT hooks could not be installed"')
+ordered(fail, "publishError(RuntimeRecoveryPolicy.afterCleanup(code, clean)",
+        "!clean, ProductCoreLifecycle.UNKNOWN_PID", "recoverRootRuntimeAfterFailure(clean, code, message)")
+ordered(recovery, '"root_authorization_required".equals(code)', "recoveryPolicy.afterFailure(")
 
 if "final boolean ownsServiceInstance = isCurrentServiceInstance()" not in destroy:
     raise AssertionError("onDestroy must capture instance ownership before queuing teardown")
@@ -72,3 +97,12 @@ if destroy.index("lifecycle.shutdown()") < destroy.index("activeServiceInstance 
 
 print("sakamoto-196 runtime-instance teardown contract: PASS")
 PY
+
+out_dir="$(mktemp -d)"
+trap 'rm -rf -- "$out_dir"' EXIT
+javac --release 8 -d "$out_dir" \
+  "${service%/*}/RuntimeLifecycleExecutor.java" \
+  "${service%/*}/RuntimeRecoveryPolicy.java" \
+  "${service%/*}/BoundedText.java" \
+  "$repo_root/tests/android/RuntimeTeardownContractTest.java"
+java -cp "$out_dir" com.sakamoto.snort.androidruntime.RuntimeTeardownContractTest

@@ -223,7 +223,7 @@
       "target_blob": "54291c0b480051b33f6119b848e3aeadda9f674e"
     },
     {
-      "consumer": "tests/android/s180-vpn-udp4-direct-egress-contract-test.sh",
+      "consumer": "tests/archive/device-legacy-202612/android/s180-vpn-udp4-direct-egress-contract-test.sh",
       "target": "experiments/handcrafted-direct-bridge/README.md",
       "kind": "retirement_redirect",
       "reason": "S200 fail-closed entry points readers to the isolated historical bridge.",

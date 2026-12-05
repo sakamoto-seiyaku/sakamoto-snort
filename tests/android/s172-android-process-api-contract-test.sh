@@ -5,7 +5,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 build_script="$repo_root/app/android-runtime/scripts/build-debug-apk.sh"
 android_jar="${SAKAMOTO_S172_ANDROID_JAR:-/home/js/android/lineage/prebuilts/sdk/36/public/android.jar}"
 d8_jar="${SAKAMOTO_S172_D8_JAR:-/home/js/android/lineage/prebuilts/sdk/tools/linux/lib/d8.jar}"
-runtime_service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+supervisor="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/VppProcessSupervisor.java"
 
 test -f "$build_script"
 test -f "$android_jar"
@@ -39,8 +39,8 @@ grep -Fq 'javac.verbose.log' "$build_script"
 grep -Fq 'if ((${#d8_outputs[@]} != 1))' "$build_script"
 grep -Fq 'D8 produced unexpected classes*.dex output' "$build_script"
 
-grep -Fq 'new ProcessBuilder(vpp.getPath()' "$runtime_service"
-grep -Fq 'process.getOutputStream().close();' "$runtime_service"
+grep -Fq 'new ProcessBuilder(vpp.getPath()' "$supervisor"
+grep -Fq 'process.getOutputStream().close();' "$supervisor"
 
 base_dir="$(mktemp -d "${TMPDIR:-/tmp}/sakamoto-172-process-api.XXXXXX")"
 trap 'rm -rf -- "$base_dir"' EXIT

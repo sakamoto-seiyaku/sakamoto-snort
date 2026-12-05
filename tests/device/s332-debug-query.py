@@ -8,6 +8,7 @@ not claimed: the supplied Host artifact only reopens the same committed store.
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -333,7 +334,16 @@ class Acceptance:
                              ["files/observation/overall.json", "files/observation/overall.sqlite3",
                               "files/rule-configuration/rules.conf"]}
             if self.args.apk:
+                local_hash = hashlib.sha256(self.args.apk.read_bytes()).hexdigest()
+                print(f"apk.local.sha256={local_hash}", flush=True)
                 self.save("install.txt", self.adb("install", "-r", self.args.apk))
+                paths = self.adb("shell", "pm", "path", PKG).splitlines()
+                assert len(paths) == 1 and paths[0].startswith("package:"), paths
+                installed_path = paths[0].removeprefix("package:")
+                installed_hash = self.adb("shell", "sha256sum", shlex.quote(installed_path)).split()[0]
+                print(f"apk.device.sha256={installed_hash}", flush=True)
+                self.result["apk"] = dict(local_sha256=local_hash, device_sha256=installed_hash)
+                assert installed_hash == local_hash, f"installed APK differs: {installed_path}"
             self.adb("shell", "input", "keyevent", "224")
             self.adb("shell", "wm", "dismiss-keyguard")
             assert "uid=0" in self.shell("su", "-c", "id"), "KernelSU grant required"

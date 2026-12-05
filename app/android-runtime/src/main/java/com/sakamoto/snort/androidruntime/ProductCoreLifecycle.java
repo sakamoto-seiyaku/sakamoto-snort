@@ -86,7 +86,7 @@ public final class ProductCoreLifecycle {
         return "";
     }
 
-    /** S172 core-only callers remain exact about adapter unavailability. */
+    /** Core-only callers remain exact about adapter unavailability. */
     public static String validate(long generation, String expectedArtifactId,
                                   String expectedApiIdentity, String expectedVppRevision,
                                   int expectedAbiVersion, int expectedApiVersion,

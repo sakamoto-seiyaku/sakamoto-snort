@@ -21,3 +21,9 @@ contracts](host/), plus the S203 and S231 collectors that require the retired
 control API. Use the source revision recorded with that evidence to reproduce
 those runs. Retained raw-evidence verifiers still check the original artifacts
 and assertions.
+
+SAKAMOTO-343 Phase 1b-2 archived the S187 worker-placement collector and
+the S220, S235, S242, and S303 Android collectors that depend on retired
+on-device evidence files. For the current Android lifecycle, use the
+[profile lifecycle matrix](../../device/s70-profile-lifecycle-matrix.sh).
+The historical source-hash verifiers still read the original collectors here.

@@ -4,6 +4,8 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+supervisor="${service%/*}/VppProcessSupervisor.java"
+placement="${service%/*}/WorkerCpuPlacement.java"
 native_status="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlNative.java"
 abi_header="$repo_root/src/product/include/sakamoto_product_abi.h"
 rust_core="$repo_root/crates/product-core/src/lib.rs"
@@ -11,35 +13,24 @@ rust_sources=(
   "$repo_root/crates/product-core/src/lib.rs"
   "$repo_root/crates/product-core/src/ffi.rs"
 )
-device_runner="$repo_root/tests/device/s187-worker-core-guardrails-product.sh"
+device_runner="$repo_root/tests/archive/device-legacy-202612/s187-worker-core-guardrails-product.sh"
 
-for file in "$service" "$native_status" "$abi_header" "$rust_core" "$device_runner"; do
+for file in "$service" "$supervisor" "$placement" "$native_status" "$abi_header" "$rust_core" "$device_runner"; do
   test -f "$file"
 done
-test -x "$device_runner"
+test ! -x "$device_runner"
 
-grep -Fq 'S187_WORKER_CORE_GUARDRAILS_STATUS' "$service"
-grep -Fq 'product-state/s187-worker-core-guardrails.properties' "$service"
-grep -Fq 'schema=s187-worker-core-guardrails/v1' "$service"
-grep -Fq 'PRODUCT_CORE_MAIN_CORE = "0"' "$service"
-grep -Fq 'activeWorkerPlacement.ownerCount' "$service"
 grep -Fq 'WorkerCpuPlacement.DEFAULT' "$service"
-grep -Fq 'activeWorkerPlacement.cpuId(owner)' "$service"
-grep -Fq 'status.productGraphVppOwnerCores[owner]' "$service"
-grep -Fq 'writeS187WorkerCoreGuardrailsStatus(status)' "$service"
-grep -Fq 'threshold_scope=engineering_guardrail_not_release_slo' "$service"
-grep -Fq 'placement_fixed_before_start=true' "$service"
-grep -Fq 'dynamic_worker_change=false' "$service"
-grep -Fq 'runtime_resize=false' "$service"
-grep -Fq 'runtime_reshard=false' "$service"
+grep -Fq 'main-core 0' "$placement"
 
-python3 - "$service" "$native_status" "$abi_header" <<'PY'
+python3 - "$service" "$supervisor" "$native_status" "$abi_header" <<'PYCODE'
 import pathlib
 import sys
 
 service = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-native_status = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
-abi_header = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+supervisor = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+native_status = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+abi_header = pathlib.Path(sys.argv[4]).read_text(encoding="utf-8")
 
 
 def body(source, signature):
@@ -56,7 +47,7 @@ def body(source, signature):
     raise AssertionError("unclosed body for " + signature)
 
 
-prepare = body(service, "private void prepareProductCoreProfile(")
+prepare = body(supervisor, "static void prepareProductCoreProfile(")
 for token in (
         'activeWorkerPlacement.startupConfig()',
         '"plugin_path " + nativeLibraryPath',
@@ -69,60 +60,43 @@ if prepare.index('"plugin_path " + nativeLibraryPath') > prepare.index('"plugins
 if prepare.index('activeWorkerPlacement.startupConfig()') > prepare.index('"unix {'):
     raise AssertionError("S187 CPU placement must be in startup.conf before unix runtime launch config")
 
-running_publish = body(service, "private boolean publishProductCoreRunning(")
-if "writeS187WorkerCoreGuardrailsStatus(status)" not in running_publish:
-    raise AssertionError("S187 running evidence must be written from product running publication")
+start = body(service, "private void startProductCoreRuntime(")
+if not (start.index("activeWorkerPlacement = requestedWorkerPlacement") <
+        start.index("VppProcessSupervisor.prepareProductCoreProfile(") <
+        start.index("vpp.launch(")):
+    raise AssertionError("worker placement must be fixed in startup.conf before launch")
+capture = body(service, "private void continueProductCoreStartup(")
+if not (capture.index("workerCoreConfigMatches(status, activeWorkerPlacement, activeProfile)") <
+        capture.index("productCaptureStarted = true") < capture.index("publishProductCoreRunning(")):
+    raise AssertionError("published readiness must require the actual configured worker layout")
 
-writer = body(service, "private void writeS187WorkerCoreGuardrailsStatus(")
+matches = body(supervisor, "static boolean workerCoreConfigMatches(")
 for token in (
-        "schema=s187-worker-core-guardrails/v1",
-        "profile=",
-        "generation=",
-        "placement_fixed_before_start=true",
-        "main_core=",
-        "worker_count=",
-        "worker_cores=",
-        "vpp_main_core=",
-        "vpp_worker_count=",
-        "vpp_worker0_thread_index=",
-        "vpp_worker0_core=",
-        "vpp_worker1_thread_index=",
-        "vpp_worker1_core=",
-        "worker_core_config_match=",
-        "owner_mapping=",
-        "owner_mapping_seed=",
-        "dynamic_worker_change=false",
-        "runtime_resize=false",
-        "runtime_reshard=false",
-        "product_graph_worker_count=",
-        "product_graph_hash_seed=",
-        "product_graph_handoff_credits=",
-        "product_graph_enabled=",
-        "product_graph_accepting=",
-        "product_graph_worker_layout_ready=",
-        "product_graph_obligation_debt=",
-        "product_graph_buffer_debt=",
-        "product_graph_handoff_debt=",
-        "flow_pool_capacity=0",
-        "worker_cache_capacity=0",
-        "telemetry=low_cardinality_status_and_runner_samples",
-        "threshold_scope=engineering_guardrail_not_release_slo",
-        "artifact_id=",
-        "api_identity=",
-        "vpp_revision="):
-    if token not in writer:
-        raise AssertionError("S187 evidence writer missing " + token)
-
+        "status.productGraphVppOwnerCores[owner] != activeWorkerPlacement.cpuId(owner)",
+        "status.productGraphVppOwnerThreadIndexes[owner] != owner + 1",
+        "status.productGraphWorkerCount == activeWorkerPlacement.ownerCount",
+        "status.productGraphVppWorkerCount == activeWorkerPlacement.ownerCount",
+        "status.productGraphVppMainCore == 0",
+        "status.productGraphWorkerLayoutReady != 0"):
+    if token not in matches:
+        raise AssertionError("live topology validation missing " + token)
 publish = body(service, "private boolean publish(")
-if "writeS186ProfileSwitchBarrierStatus(next)" not in publish:
-    raise AssertionError("S187 must not replace the durable S186 runtime-state projection")
-if "writeS187WorkerCoreGuardrailsStatus" in publish:
-    raise AssertionError("S187 status must be running-product evidence, not generic snapshot evidence")
+if "persistenceGate.publish(" not in publish:
+    raise AssertionError("the durable runtime-state projection must survive worker validation")
+for command in ("resize", "reshard", "setWorker", "setPlacement"):
+    if f"native {command}(" in native_status or f"session.{command}(" in service:
+        raise AssertionError("worker placement must not mutate on a live session: " + command)
+if "workerCoreConfigMatches" in publish:
+    raise AssertionError("worker readiness checks belong to live Product Core status")
 
 if "private static final int STATUS_VALUE_COUNT = 135" not in native_status:
     raise AssertionError("S187 Product Core JNI status vector must include graph guardrail fields")
 for token in (
         "public final int productGraphWorkerCount",
+        "public final long productGraphHashSeed",
+        "public final int productGraphHandoffCredits",
+        "public final int productGraphEnabled",
+        "public final int productGraphAccepting",
         "public final int productGraphVppWorkerCount",
         "public final int productGraphVppMainCore",
         "public final int productGraphVppWorker0Core",
@@ -135,7 +109,7 @@ for token in (
         raise AssertionError("S187 native status missing " + token)
 if "_Static_assert(sizeof(sakamoto_product_status_t) == 1808U" not in abi_header:
     raise AssertionError("S187 Product Core ABI must include graph guardrail fields")
-PY
+PYCODE
 
 for token in \
   'pub product_graph_worker_count: u32' \
@@ -160,6 +134,8 @@ for token in \
   'device_run_lock_acquired true' \
   'threshold_scope=engineering_guardrail_not_release_slo' \
   'pre_registered_thresholds=true' \
+  'placement_fixed_before_start' \
+  'dynamic_worker_change' \
   'am force-stop "$PACKAGE"' \
   'preflight_force_stop_after_install true' \
   'SAKAMOTO_VPP_OWNER_TOKEN' \

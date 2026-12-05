@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+readiness="${service%/*}/ProductCoreReadiness.java"
 lifecycle="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductCoreLifecycle.java"
 jni="$repo_root/app/android-runtime/src/main/native/sakamoto_product_core_jni.c"
 java_native="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlNative.java"
@@ -19,8 +20,9 @@ test -f "$rust"
 # A non-zero native status is already a typed result. The supervisor must
 # expose that result at the visible Product Core failure seam instead of
 # replacing it with a generic readiness timeout.
-grep -Fq 'ProductCoreLifecycle.failureCode(status)' "$service"
-grep -Fq 'ProductCoreLifecycle.isRetryableConnectionFailure(validation)' "$service"
+grep -Fq 'ProductCoreLifecycle.failureCode(status)' "$readiness"
+grep -Fq 'ProductCoreLifecycle.isRetryableStartupReadinessFailure(validation)' "$readiness"
+grep -Fq 'return isRetryableConnectionFailure(code)' "$lifecycle"
 grep -Fq 'session.closeAndGetStatus()' "$service"
 grep -Fq 'public static String failureCode(' "$lifecycle"
 grep -Fq 'product_core_allocation_failed' "$lifecycle"

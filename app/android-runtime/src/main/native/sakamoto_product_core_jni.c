@@ -432,8 +432,8 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeCompleteRuleCo
 
 enum
 {
-  /* Keep the S191 prefix count named for source-compatible contracts; the
-   * appended S192 view values are part of the wire count below. */
+  /* Keep the versioned prefix count named for source-compatible contracts; the
+   * appended view values are part of the wire count below. */
   STATUS_VALUE_COUNT = 135,
   STATUS_VIEW_VALUE_COUNT = 7,
   STATUS_ASSOCIATION_VALUE_COUNT = 3,

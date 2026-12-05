@@ -8,6 +8,7 @@ runtime_contract="$repo_root/tests/android/AndroidRuntimeContractTest.java"
 debug_activity="$repo_root/app/android-runtime/src/debug/java/com/sakamoto/snort/androidruntime/DebugControlActivity.java"
 backend="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlBackend.java"
 service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+capture="${service%/*}/VpnCaptureSession.java"
 device_matrix="$repo_root/tests/device/s70-profile-lifecycle-matrix.sh"
 
 grep -q 'Runtime Profile Initialization' "$lifecycle_contract"
@@ -51,8 +52,13 @@ grep -q 'stopForeground(true)' "$service"
 grep -q 'root_authorization_required' "$service"
 grep -q 'failWithoutRuntime' "$service"
 grep -q 'failProductCoreGeneration' "$service"
-grep -q 'vpn_tun_control_attach_failed' "$service"
-grep -q 'vpn_hev_transport=failed' "$service"
+# The former direct Java transport was unreachable. Check both live TUN
+# handoff paths and preserve the hard failure if native readiness disagrees.
+grep -q 'RuntimeDebugFaultHooks.attach(' "$capture"
+grep -q 'NativeTunFdClient.attachUnknownIdentity(' "$capture"
+grep -q 'TUN graph handoff/readiness mismatch' "$capture"
+grep -q 'vpn_socket_broker_failed' "$service"
+grep -q 'vpn_uid_broker_failed' "$service"
 grep -q 'stopRuntime(false)' "$service"
 grep -q 'start ignored: exactly one runtime is already active' "$service"
 
