@@ -9,6 +9,7 @@ from pathlib import Path
 OUTPUT = "SAKAMOTO_PRODUCT_OUTPUT"
 INPUT = "SAKAMOTO_PRODUCT_INPUT"
 MASK = "0x7e00000"
+ORPHAN_TCP_MARK = "0x8000000/0x8000000"
 BYPASS = "0x40000000/0x40000000"
 
 
@@ -24,7 +25,15 @@ def expected_rules(family, uid):
             if family == "ipv4" else
             ("-p ipv6-icmp -m icmp6 --icmpv6-type 128", "-p ipv6-icmp -m icmp6 --icmpv6-type 129"))
     matches = ("-p udp", "-p tcp", *echo)
-    output.extend(f"{match} -m owner --uid-owner {uid} {nfqueue}" for match in matches)
+    for match in matches:
+        if match == "-p tcp":
+            output.append(f"{match} -m owner --uid-owner {uid} -j CONNMARK --set-xmark {ORPHAN_TCP_MARK}")
+        output.append(f"{match} -m owner --uid-owner {uid} {nfqueue}")
+        if match == "-p tcp":
+            output.append(f"{match} -m connmark --mark {ORPHAN_TCP_MARK} {nfqueue}")
+            output.append(
+                f"{match} -m tcp ! --tcp-flags FIN,SYN,RST,ACK SYN -m conntrack --ctstate INVALID,NEW {nfqueue}"
+            )
     return {OUTPUT: output, INPUT: [f"{match} {nfqueue}" for match in matches]}
 
 

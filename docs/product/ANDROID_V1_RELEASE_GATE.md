@@ -41,20 +41,21 @@
 > [!NOTE]
 > 以下为本次发布流水线验证（含临时本地验证 keystore 的 `final-release` 流水线演练与同源 `release-candidate` Pixel 6a 真机双模式验收）的实测摘要。**临时验证 keystore 仅用于验证签名流水线并已在验收后彻底清除，不构成对外正式分发签名。**
 
-- **基线提交**：`c3f0e955b22dca90a8b5c4cb116f7f7293c6e5a7`（VPP 固定源码基线 `9258530f3804a152578ce11cc7c8a1e9eab88ed0`）
+- **基线提交**：`0f0e89fb07921caaf5fb707a150bf78738c726ea`（已合入 SAKAMOTO-334；包含本分支 Root 孤儿 TCP 重传双层零泄漏修复 `RootNfqueueFirewallController.java` + `product_packet_graph.c`；VPP 固定源码基线 `9258530f3804a152578ce11cc7c8a1e9eab88ed0`）
 - **APK 产物与 SHA-256**（输出目录 `/home/js/Git/sakamoto/sakamoto-snort/build-output/s59-android-release/`）：
-  - `rc/sakamoto-runtime-release-candidate.apk` (`versionCode=1796468966`)：`611fb7cd2caafd696ee18cf1c07532e1495229819e3f8b34b0acc4636902cec8`
-  - `final-release/sakamoto-runtime-release.apk` (`versionCode=1796468982`，临时本地验证 keystore 签发并已清除私钥)：`ae8638a7b47379423845afb132dfc5a4dafe2cfa754061933b68795f88028eb2`
-  - `release-symbols/libproduct_core_plugin.so`：`d6e788466479555580a3ac3a7eac946467d13cb38f4f72acb7ba8294aafbc419`
+  - `rc/sakamoto-runtime-release-candidate.apk` (`versionCode=1796481790`)：`1043fc7c68a8f29e7d7a6989b415ea9fefae7e4c48c7d8bb483750a15aa51c2b`
+  - `final-release/sakamoto-runtime-release.apk` (`versionCode=1796481802`，临时本地验证 keystore 签发并已清除私钥)：`cd50579b2251059afab677fdec3db34f7884c4383fd8fe529393fb8fb42c6778`
+  - `release-symbols/libproduct_core_plugin.so`：`80482325178345a460fb1ed1dcb483e0a5932268a8789828234768bd148a8f02`
 - **Fail-closed 与静态卫生门禁**：
-  - `build-final-release-apk.sh` 缺失环境变量退出码：`1`（输出 `missing final release signing input: ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE`，不创建任何伪密钥或输出产物）
+  - `build-final-release-apk.sh` 缺失/非法签名输入校验（`KEYSTORE`、`ALIAS`、`STORE_PASS_FILE`、`KEY_PASS_FILE`）：全部非零退出且不创建任何伪密钥或输出产物（由 `tests/android/s59-v1-release-gate-contract-test.sh` 自动回归验证）
   - `apksigner verify --verbose --print-certs`：**PASS**（`sakamoto-runtime-release-candidate.apk` 与 `sakamoto-runtime-release.apk` 均通过 APK Signature Scheme v3 校验，RSA-2048，1 个签名者；证据见 `rc/apksigner-verify.txt`、`final-release/apksigner-verify.txt`）
-  - `tests/android/check_release_hygiene.py`：**PASS**（对照同源 `sakamoto-runtime-debug.apk` 双向校验：两份零后门包均为 `Release DEX: 0/24 markers`、`debug classes: 0`、`hook invokes: 0`、`packaged VPP: 0/30 markers`、`Rust retention sidecar markers: 0`、`exact APK match after strip; test symbols=0; return-hold calls=0`；对照 Debug 包检出 `24/24 DEX markers`、`71 debug classes`、`33 hook invokes`、`30/30 VPP markers`、`1 Rust marker`；证据见 `hygiene/final-release-hygiene.txt`、`hygiene/rc-hygiene.txt`）
+  - `tests/android/check_release_hygiene.py`：**PASS**（对照同源 `sakamoto-runtime-debug.apk` `versionCode=1796481777` 双向校验：两份零后门包均为 `Release DEX: 0/24 markers`、`debug classes: 0`、`hook invokes: 0`、`packaged VPP: 0/30 markers`、`Rust retention sidecar markers: 0`、`exact APK match after strip; test symbols=0; return-hold calls=0`；对照 Debug 包检出 `24/24 DEX markers`、`71 debug classes`、`33 hook invokes`、`30/30 VPP markers`、`1 Rust marker`；证据见 `hygiene/final-release-hygiene.txt`、`hygiene/rc-hygiene.txt`）
+  - 宿主机与核心回归门禁：**PASS**（`tests/run-core-regression.sh --host`、`sakamoto-product-http-policy-integration-test` 含 `root_orphan_retransmit` 回归、`sakamoto-product-policy-batch-test`、`product_platform_boundary_test.py`、`s233_production_rules_test.py`、`android-runtime-contract-test.sh`、`s172-product-lifecycle-contract-test.sh`、`s196-android-vpp-release-profile-contract-test.sh` 及 `tests/run-core-regression.sh --pixel6a` `gen=3232/3233` 全部通过）
 - **Pixel 6a (`28201JEGR0XPAJ`) 真机双模式验收**：
   - 验收脚本：`tests/device/s59-v1-release-acceptance.py --phase all`
   - 证据目录：`/home/js/Git/sakamoto/sakamoto-snort/build-output/s59-android-release/pixel6a-acceptance/`（汇总 `acceptance-result.json`）
-  - 验收结论：**PASS**（原地 `adb install -r` 安装 `sakamoto-runtime-release-candidate.apk`，设备安装 SHA-256 与本地逐字节一致，既有 `overall.sqlite3` / `overall.json` / `rules.conf` 与 KernelSU `u:r:ksu:s0` 授权完整保留；负向安全校验确认 `DebugControlActivity` 不存在且 `run-as` 因非 debuggable 被拒绝；Root 模式 `gen=3216` 与 VPN 模式 `gen=3217` 均通过纯 NSH 4-Tab UI 完成允许 HTTP / 广告域名 `ads.doubleclick.net` 阻断 / TCP 端口 `18082` 阻断 / 自定义 DNS 代理放行与 `REFUSED (rcode=5)` 阻断、Tab 3 连接与 DNS 记录及 SQLite 落库、Tab 4 `sakamoto-config-v1` 导出与 `health.ping`、ADR-0002 强杀 UI 进程（`27480 -> 29607`）期间 `:runtime (27514)` 与 `libvpp_runtime.so (27955)` 持续存活并维持阻断且自动重连、Root 切 VPN 规则完整保留，以及停机零残留 `residual_iptables_chains=0` / `residual_tun_interfaces=[]` 与设备历史文件逐字节还原）
-  - 验收后设备状态：已保留安装 `sakamoto-runtime-release-candidate.apk`（SHA-256 `611fb7cd2caafd696ee18cf1c07532e1495229819e3f8b34b0acc4636902cec8`），处于干净 `state=stopped, mayBeActive=false, residual_iptables_chains=0, residual_tun_interfaces=[]`，验收前备份文件已逐字节恢复。
+  - 验收结论：**PASS**（原地 `adb install -r` 安装 `sakamoto-runtime-release-candidate.apk`，设备安装 SHA-256 与本地逐字节一致，既有 `overall.sqlite3` / `overall.json` / `rules.conf` 与 KernelSU `u:r:ksu:s0` 授权完整保留；负向安全校验确认 `DebugControlActivity` 不存在且 `run-as` 非零退出返回 `package not debuggable`；Root 模式 `gen=3234` 与 VPN 模式 `gen=3235` 均通过纯 NSH 4-Tab UI 完成允许 HTTP / 广告域名 `ads.doubleclick.net` 阻断 / TCP 端口 `18082` 阻断 / 自定义 DNS 代理放行与严格 `REFUSED (rcode=5)` 阻断、Tab 3 连接与 DNS 记录及 SQLite 落库、Tab 4 `sakamoto-config-v1` 导出与 `health.ping`、ADR-0002 强杀 UI 进程（`16484 -> 18595`）期间 `:runtime (16510)` 与 `libvpp_runtime.so (16890)` 持续存活并维持阻断且自动重连、Root 切 VPN 规则完整保留；全链路停机前与停机后双窗口累计零泄漏审计 `http_allow_unexpected=0`、`http_block_total=0`、`dns_blocked_leaks=0`、`denied_domain_conns_flipped=0`（Root 模式 `ads.doubleclick.net` 孤儿重传 13 包全程保持 `uid=12632, actual_action=2 DROP` 且零包穿透对端），停机零残留 `residual_iptables_chains=0` / `residual_tun_interfaces=[]`，设备历史文件已原子校验并逐字节还原）
+  - 验收后设备状态：已保留安装 `sakamoto-runtime-release-candidate.apk`（SHA-256 `1043fc7c68a8f29e7d7a6989b415ea9fefae7e4c48c7d8bb483750a15aa51c2b`），处于干净 `state=stopped, mayBeActive=false, residual_iptables_chains=0, residual_tun_interfaces=[]`，验收前备份文件已逐字节恢复。
 
 ## 4. 正式对外发布注入生产 Keystore 的精确步骤
 

@@ -18,6 +18,10 @@ final class RootNfqueueFirewallController {
     private static final String PRODUCT_ROOT_DNS_TCP_CT_CHAIN = "SAKAMOTO_PRODUCT_S317_CT";
     private static final String PRODUCT_ROOT_DNS_TCP_TABLE = "1396985427";
     private static final String PRODUCT_ROOT_DNS_TCP_MASK = "0x7e00000";
+    // Bit 27 latches owner-matched TCP flows in conntrack so orphaned kernel TCP
+    // retransmissions after process exit/SIGKILL still enter NFQUEUE (disjoint from
+    // netd lower 21 bits, PRODUCT_ROOT_DNS_TCP_MASK 0x7e00000, and bypass 0x40000000).
+    private static final String PRODUCT_ROOT_ORPHAN_TCP_MARK = "0x8000000/0x8000000";
     private static final int PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS = 3;
     private static final long PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS = 250L;
     // Remove fixed names owned by older APKs without using them for new rules.
@@ -241,9 +245,33 @@ final class RootNfqueueFirewallController {
                     ? new String[] {"echo-request", "echo-reply"} : new String[] {""};
             for (String type : types) {
                 String match = " -p " + protocol + (type.isEmpty() ? "" : typeOption + type);
+                if ("tcp".equals(protocol)) {
+                    String latch = match + " -m owner --uid-owner " + uid
+                            + " -j CONNMARK --set-xmark " + PRODUCT_ROOT_ORPHAN_TCP_MARK;
+                    commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
+                            .append(latch).append("; ");
+                    commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
+                            .append(latch).append("; ");
+                }
                 commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
                         .append(match).append(" -m owner --uid-owner ").append(uid)
                         .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
+                if ("tcp".equals(protocol)) {
+                    String orphan = match + " -m connmark --mark " + PRODUCT_ROOT_ORPHAN_TCP_MARK
+                            + " -j NFQUEUE --queue-balance " + range + " --queue-bypass";
+                    commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
+                            .append(orphan).append("; ");
+                    commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
+                            .append(orphan).append("; ");
+                    String orphanExpiredCt = match
+                            + " -m tcp ! --tcp-flags FIN,SYN,RST,ACK SYN"
+                            + " -m conntrack --ctstate INVALID,NEW"
+                            + " -j NFQUEUE --queue-balance " + range + " --queue-bypass";
+                    commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
+                            .append(orphanExpiredCt).append("; ");
+                    commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
+                            .append(orphanExpiredCt).append("; ");
+                }
                 commands.append(tool).append(" -w -t mangle -A ").append(inputChain)
                         .append(match).append(" -j NFQUEUE --queue-balance ").append(range)
                         .append(" --queue-bypass; ");

@@ -72,7 +72,8 @@ projection = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_l4_view_evaluate", "static product_l4_policy_status_t")))
 stage = function(GRAPH, "product_packet_graph_policy_stage_snapshot", "static product_packet_result_t")
 http_targets = function(GRAPH, "product_packet_graph_http_batch", "static int") + function(GRAPH, "product_packet_graph_http_targets", "static int")
-owner = function(GRAPH, "product_packet_graph_policy_on_owner", "static product_packet_result_t")
+hydrate_root_orphan_uid = function(GRAPH, "product_packet_graph_hydrate_root_orphan_tcp_uid", "static int")
+owner = hydrate_root_orphan_uid + function(GRAPH, "product_packet_graph_policy_on_owner", "static product_packet_result_t")
 flow_commit = function(GRAPH, "product_packet_graph_flow_record_decision", "static product_flow_entry_status_t")
 node_start = GRAPH.index("VLIB_NODE_FN (product_packet_policy_node)")
 node = GRAPH[node_start:closing_brace(GRAPH, GRAPH.index("{", node_start))] + "\n"
@@ -374,6 +375,13 @@ static void product_packet_graph_dns_tcp_prepare(vlib_main_t *vm,u32 index,produ
 void product_dns_tcp_bind(product_dns_tcp_owner_t *owner,product_dns_owner_t *requests,
   const product_dns_context_t *context,const product_dns_identity_t *identity) {
   (void)owner;(void)requests;(void)context;assert(tcp_fixture_mode && identity->generation==7 && identity->incarnation==77);
+}
+static double vlib_time_now(vlib_main_t *vm) { (void)vm; return 0.0; }
+const product_flow_entry_t *product_flow_entry_current(product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment,uint64_t generation,uint64_t timestamp_us,uint32_t *slot) {
+  (void)pool;(void)assignment;(void)generation;(void)timestamp_us;
+  if(slot) *slot=UINT32_MAX;
+  return NULL;
 }
 void product_flow_expiry_changed(vlib_main_t *vm) {(void)vm;}
 product_flow_entry_status_t product_flow_http_resume(product_flow_runtime_t *pool,uint32_t slot,uint64_t generation,

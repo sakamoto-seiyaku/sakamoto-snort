@@ -8,7 +8,6 @@ static product_flow_runtime_t *pool;
 static product_packet_lease_t lease;
 static product_flow_entry_observation_t observation;
 static uint32_t sequences[2];
-static uint64_t clock_us;
 
 static void rules(unsigned action, int allowlist)
 {
@@ -43,7 +42,8 @@ static void open_flow(unsigned port, int allowlist)
   product_packet_graph_main.flow_pools[0] = pool;
   lease = (product_packet_lease_t){.policy_owner_ready = 1,
     .platform = {.uid = 17, .availability = PRODUCT_PLATFORM_UID_KNOWN,
-      .direction = PRODUCT_PACKET_DIRECTION_OUTPUT},
+      .direction = PRODUCT_PACKET_DIRECTION_OUTPUT,
+      .provenance = PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE},
     .facts = {.ip_family = 4, .protocol = 6, .l3_status = 1, .l4_status = 1,
       .source_port = 42000, .destination_port = port, .l4_header_length = 20,
       .tcp_flags = 2, .tcp_window = 65535, .tcp_sequence = 999,
@@ -203,6 +203,98 @@ static void socks(unsigned version)
   close_flow();
 }
 
+static void root_orphan_retransmit(void)
+{
+  open_flow(8080, 0);
+  const char head[] = "GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n";
+  product_l4_policy_match_result_t r = send_text(head);
+  assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP && r.rule_id == 71);
+  assert(observation.entry->uid == 17 && observation.entry->http.has_denied);
+
+  /* Orphan TCP retransmission after process exit/kill: Root NFQUEUE OUTPUT,
+   * non-SYN, no NFQA_UID (uid_known == 0). Must hydrate owner UID=17 from the
+   * live ORIG FlowEntry and stay DROP rather than falling back to UNKNOWN_UID
+   * default ALLOW or overwriting flow attribution. */
+  product_packet_lease_t orphan = lease;
+  orphan.platform.uid = 0;
+  orphan.platform.availability = 0;
+  orphan.facts.tcp_flags = 16; /* ACK, non-SYN */
+  orphan.facts.tcp_sequence = 1000;
+  orphan.facts.transport_length = 20 + strlen(head);
+  orphan.facts.packet_length = 40 + strlen(head);
+  product_worker_layout_t layout = {1, 1};
+  assert(!product_owner_assign(&layout, &orphan.facts, &orphan.assignment));
+
+  /* Negative guards before hydrating the real orphan packet: */
+  /* 1. Fresh TCP SYN on same 4-tuple must NOT inherit old UID. */
+  product_packet_lease_t syn_probe = orphan;
+  syn_probe.facts.tcp_flags = 2;
+  assert(!product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &syn_probe, 7));
+  assert(!(syn_probe.platform.availability & PRODUCT_PLATFORM_UID_KNOWN));
+  /* 2. VPN provenance must NOT use Root orphan hydration. */
+  product_packet_lease_t vpn_probe = orphan;
+  vpn_probe.platform.provenance = PRODUCT_PACKET_PROVENANCE_VPN_TUN;
+  assert(!product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &vpn_probe, 7));
+  assert(!(vpn_probe.platform.availability & PRODUCT_PLATFORM_UID_KNOWN));
+  /* 3. UDP packet must NOT use TCP orphan hydration. */
+  product_packet_lease_t udp_probe = orphan;
+  udp_probe.facts.protocol = 17;
+  assert(!product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &udp_probe, 7));
+  /* 4. INPUT / REPLY direction must NOT hydrate owner UID. */
+  product_packet_lease_t reply_probe = orphan;
+  reply_probe.platform.direction = PRODUCT_PACKET_DIRECTION_INPUT;
+  assert(!product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &reply_probe, 7));
+  /* 5. Wrong generation must NOT hydrate. */
+  product_packet_lease_t gen_probe = orphan;
+  assert(!product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &gen_probe, 8));
+
+  /* Now hydrate the genuine Root orphan TCP retransmission and evaluate. */
+  (void) product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &orphan, 7);
+  product_flow_entry_packet_t input = {
+    .facts = &orphan.facts,
+    .policy = {7, bank.revision, bank.snapshot_hash},
+    .uid = (orphan.platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
+      ? orphan.platform.uid : PRODUCT_FLOW_ENTRY_UID_UNKNOWN,
+    .timestamp = clock_us++,
+  };
+  assert(!product_flow_entry_observe(pool, &orphan.assignment, &input, 0, &observation));
+  assert(observation.entry);
+  assert(!product_flow_entry_identify(pool, observation.slot, 7, observation.entry->incarnation,
+    &orphan.facts, (const uint8_t *)head, strlen(head)));
+  memset(&packet_buffer, 0, sizeof(packet_buffer));
+  memcpy(packet_buffer.data + 20, head, strlen(head));
+  packet_buffer.current_length = 20 + strlen(head);
+  snapshot = (product_policy_snapshot_t){.bank = &bank,
+    .identity = {7, bank.revision, bank.snapshot_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
+    .cache = &cache, .flow_incarnation = observation.entry->incarnation,
+    .ct = observation.tracker.facts, .protocols = observation.entry->lpi.protocols,
+    .protocols_available = observation.entry->lpi.available, .sni_result = observation.entry->sni.result};
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  product_l4_policy_prepared_query_t prepared = {0};
+  snapshot.prepared_query = &prepared;
+#endif
+  memset(&r, 0, sizeof(r));
+  if (!product_packet_graph_http_targets(&vm, 0, &orphan, &snapshot, &observation, &r))
+    assert(!product_packet_graph_l4_view_evaluate(&product_packet_graph_main, &orphan, &snapshot, &r));
+  assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP && r.rule_id == 71);
+  assert((orphan.platform.availability & PRODUCT_PLATFORM_UID_KNOWN) && orphan.platform.uid == 17);
+  assert(observation.entry->uid == 17);
+
+  /* 6. Expired flow must NOT hydrate UID. */
+  uint64_t saved_clock = clock_us;
+  assert(!product_flow_runtime_set_deadline(pool, observation.slot, 7, observation.entry->incarnation,
+    1000000, PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED));
+  clock_us = 1000001;
+  product_packet_lease_t expired_probe = lease;
+  expired_probe.platform.uid = 0;
+  expired_probe.platform.availability = 0;
+  expired_probe.facts.tcp_flags = 16;
+  assert(!product_owner_assign(&layout, &expired_probe.facts, &expired_probe.assignment));
+  assert(!product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &expired_probe, 7));
+  clock_us = saved_clock;
+  close_flow();
+}
+
 int main(int argc, char **argv)
 {
   assert(argc == 2);
@@ -210,6 +302,7 @@ int main(int argc, char **argv)
   if (!strcmp(argv[1], "pipeline") || !strcmp(argv[1], "all")) pipeline();
   if (!strcmp(argv[1], "stopped") || !strcmp(argv[1], "all")) stopped();
   if (!strcmp(argv[1], "denial") || !strcmp(argv[1], "all")) denial();
+  if (!strcmp(argv[1], "root_orphan") || !strcmp(argv[1], "all")) root_orphan_retransmit();
   if (!strcmp(argv[1], "all")) { fragmented_request(); socks(4); socks(5); }
   puts("HTTP/SOCKS real Flow + target policy integration PASS");
   return 0;

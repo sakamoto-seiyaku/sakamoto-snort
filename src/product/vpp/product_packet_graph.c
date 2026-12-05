@@ -4856,6 +4856,43 @@ product_packet_graph_http_targets (
     }
 }
 
+/* When a process exits or is killed while a Root NFQUEUE TCP socket still has
+ * unacknowledged payload in FIN_WAIT_1, Linux retransmits from an orphaned
+ * socket (sk_socket == NULL) without NFQA_UID. Hydrate the owner UID from the
+ * live ORIG-side TCP FlowEntry for non-SYN packets so PRE/POST policy and
+ * observation keep attributing the established flow instead of falling back to
+ * UNKNOWN_UID default ALLOW. */
+static int
+product_packet_graph_hydrate_root_orphan_tcp_uid (
+  vlib_main_t *vm, product_packet_lease_t *lease, u64 generation)
+{
+  if (lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+      || lease->platform.direction != PRODUCT_PACKET_DIRECTION_OUTPUT
+      || lease->facts.protocol != PRODUCT_L4_POLICY_PROTOCOL_TCP
+      || (lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
+      || (lease->facts.tcp_flags & 2)
+      || !lease->policy_owner_ready
+      || lease->terminal_intent != PRODUCT_PACKET_INTENT_NONE
+      || vm->thread_index == 0
+      || vm->thread_index > product_packet_graph_worker_count ())
+    return 0;
+  u16 owner = (u16) vlib_get_worker_index (vm->thread_index);
+  product_flow_runtime_t *pool = product_packet_graph_main.flow_pools[owner];
+  if (!pool)
+    return 0;
+  u64 now_us = (u64) (vlib_time_now (vm) * 1000000.0);
+  const product_flow_entry_t *entry = product_flow_entry_current (
+    pool, &lease->assignment, generation, now_us, NULL);
+  if (!entry || !entry->in_use || !entry->linked
+      || entry->uid == PRODUCT_FLOW_ENTRY_UID_UNKNOWN
+      || entry->policy_generation != generation
+      || lease->assignment.source_is_a != entry->origin_is_endpoint_a)
+    return 0;
+  lease->platform.uid = entry->uid;
+  lease->platform.availability |= PRODUCT_PLATFORM_UID_KNOWN;
+  return 1;
+}
+
 static product_packet_result_t
 product_packet_graph_policy_on_owner (
   vlib_main_t *vm, u32 buffer_index, product_packet_lease_t *lease,
@@ -4875,6 +4912,14 @@ product_packet_graph_policy_on_owner (
 #else
   product_policy_snapshot_acquire (graph, &snapshot);
 #endif
+  if (product_packet_graph_hydrate_root_orphan_tcp_uid (
+        vm, lease, snapshot.identity.generation))
+    {
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+      product_packet_graph_set_platform_facts (vlib_get_buffer (vm, buffer_index),
+        &lease->platform, snapshot.identity.generation);
+#endif
+    }
   product_policy_worker_t *worker = vm->thread_index > 0 && vm->thread_index <= product_packet_graph_worker_count ()
     ? &graph->policy_workers[vlib_get_worker_index (vm->thread_index)] : 0;
   snapshot.trace = trace;

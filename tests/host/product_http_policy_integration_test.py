@@ -35,6 +35,10 @@ static vlib_buffer_t packet_buffer;
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm, u32 index) {
   assert(vm->thread_index == 1 && index == 0); return &packet_buffer;
 }
+static uint64_t clock_us;
+static double vlib_time_now(vlib_main_t *vm) {
+  assert(vm->thread_index == 1); return (double)clock_us / 1000000.0;
+}
 #define vlib_buffer_get_current(b) ((b)->data)
 """
     fixture = (ROOT / "tests/host/product_http_policy_integration_test.c").read_text()
@@ -43,6 +47,9 @@ static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm, u32 index) {
         ("availability", "stopped", "if (http->unavailable) targets[count++] = &unknown;",
          "if (0) targets[count++] = &unknown;"),
         ("denial", "denial", "if (refused_target) {", "if (0) {"),
+        ("root_orphan_retransmit", "root_orphan",
+         "lease->platform.availability |= PRODUCT_PLATFORM_UID_KNOWN;",
+         "/* hydration disabled */"),
     )
     with tempfile.TemporaryDirectory(prefix="sakamoto-http-policy-") as temporary:
         directory = Path(temporary)
@@ -51,7 +58,7 @@ static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm, u32 index) {
         experiment = bool(args.batch)
         defines = ["-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1"] if experiment else []
         for fault, case, old, new in (*mutations, ("current", "all", "", "")):
-            targets = graph.http_targets
+            targets = graph.http_targets + graph.hydrate_root_orphan_uid
             if old:
                 assert targets.count(old) == 1, (fault, old)
                 targets = targets.replace(old, new)

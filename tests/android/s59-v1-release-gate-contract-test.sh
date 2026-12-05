@@ -23,11 +23,11 @@ for path in "$final_script" "$rc_script" "$hygiene_script" "$acceptance_script" 
   [[ -f "$path" ]] || fail "missing required release gate artifact: $path"
 done
 
-# 1. Syntax checks on scripts
+# 1. Syntax checks on scripts (without leaving __pycache__ bytecode in checkout)
 bash -n "$final_script" || fail "syntax error in $final_script"
 bash -n "$rc_script" || fail "syntax error in $rc_script"
-python3 -m py_compile "$hygiene_script" || fail "syntax error in $hygiene_script"
-python3 -m py_compile "$acceptance_script" || fail "syntax error in $acceptance_script"
+PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$hygiene_script" || fail "syntax error in $hygiene_script"
+PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$acceptance_script" || fail "syntax error in $acceptance_script"
 
 # 2. Fail-closed verification: build-final-release-apk.sh must reject missing env vars
 # and must never create a keystore or fallback signing artifact.
@@ -46,7 +46,7 @@ grep -q "missing final release signing input: ANDROID_RUNTIME_RELEASE_SIGNING_KE
   fail "unexpected fail-closed message when keystore env var is unset: $(cat "$tmp_dir/fail1.log")"
 [[ ! -e "$tmp_dir/out" ]] || fail "fail-closed signing check unexpectedly created output directory"
 
-# Also reject non-existent keystore / password file paths
+# Also reject non-existent keystore, unset alias, missing/nonexistent store pass, and nonexistent key pass
 if env ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE="$tmp_dir/nonexistent.jks" \
        ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS="prod" \
        ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE="$tmp_dir/nonexistent.pass" \
@@ -57,6 +57,54 @@ fi
 grep -q "missing final release signing keystore" "$tmp_dir/fail2.log" || \
   fail "unexpected error for missing keystore file: $(cat "$tmp_dir/fail2.log")"
 [[ ! -e "$tmp_dir/nonexistent.jks" ]] || fail "build-final-release-apk.sh fabricated a keystore file"
+
+dummy_ks="$tmp_dir/dummy.jks"
+dummy_pass="$tmp_dir/dummy.pass"
+: > "$dummy_ks"
+: > "$dummy_pass"
+
+if env -u ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS \
+       -u ANDROID_RUNTIME_RELEASE_KEY_PASS_FILE \
+       ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE="$dummy_ks" \
+       ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE="$dummy_pass" \
+       SAKAMOTO_ANDROID_APK_OUTPUT_DIR="$tmp_dir/out3" \
+       bash "$final_script" --apk-only >"$tmp_dir/fail3.log" 2>&1; then
+  fail "build-final-release-apk.sh unexpectedly succeeded without signing alias"
+fi
+grep -q "missing final release signing input: ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS" "$tmp_dir/fail3.log" || \
+  fail "unexpected error for missing alias: $(cat "$tmp_dir/fail3.log")"
+
+if env -u ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE \
+       -u ANDROID_RUNTIME_RELEASE_KEY_PASS_FILE \
+       ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE="$dummy_ks" \
+       ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS="prod" \
+       SAKAMOTO_ANDROID_APK_OUTPUT_DIR="$tmp_dir/out4" \
+       bash "$final_script" --apk-only >"$tmp_dir/fail4.log" 2>&1; then
+  fail "build-final-release-apk.sh unexpectedly succeeded without store pass file env"
+fi
+grep -q "missing final release signing input: ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE" "$tmp_dir/fail4.log" || \
+  fail "unexpected error for missing store pass env: $(cat "$tmp_dir/fail4.log")"
+
+if env ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE="$dummy_ks" \
+       ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS="prod" \
+       ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE="$tmp_dir/no-store.pass" \
+       SAKAMOTO_ANDROID_APK_OUTPUT_DIR="$tmp_dir/out5" \
+       bash "$final_script" --apk-only >"$tmp_dir/fail5.log" 2>&1; then
+  fail "build-final-release-apk.sh unexpectedly succeeded with nonexistent store pass file"
+fi
+grep -q "missing final release signing store password file" "$tmp_dir/fail5.log" || \
+  fail "unexpected error for nonexistent store pass file: $(cat "$tmp_dir/fail5.log")"
+
+if env ANDROID_RUNTIME_RELEASE_SIGNING_KEYSTORE="$dummy_ks" \
+       ANDROID_RUNTIME_RELEASE_SIGNING_ALIAS="prod" \
+       ANDROID_RUNTIME_RELEASE_STORE_PASS_FILE="$dummy_pass" \
+       ANDROID_RUNTIME_RELEASE_KEY_PASS_FILE="$tmp_dir/no-key.pass" \
+       SAKAMOTO_ANDROID_APK_OUTPUT_DIR="$tmp_dir/out6" \
+       bash "$final_script" --apk-only >"$tmp_dir/fail6.log" 2>&1; then
+  fail "build-final-release-apk.sh unexpectedly succeeded with nonexistent key pass file"
+fi
+grep -q "missing final release signing key password file" "$tmp_dir/fail6.log" || \
+  fail "unexpected error for nonexistent key pass file: $(cat "$tmp_dir/fail6.log")"
 
 # 3. Release manifest must stay zero-backdoor (no DebugControlActivity, no debuggable=true)
 main_manifest="$repo_root/app/android-runtime/src/main/AndroidManifest.xml"

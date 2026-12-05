@@ -225,7 +225,16 @@ class Acceptance:
     def save_bytes(self, name: str, data: bytes):
         (self.out / name).write_bytes(data)
 
-    def adb(self, *args, binary: bool = False, check: bool = True, input_bytes: bytes | None = None, timeout: int = 45):
+    def adb(
+        self,
+        *args,
+        binary: bool = False,
+        check: bool = True,
+        input_bytes: bytes | None = None,
+        timeout: int = 45,
+        stdout_only: bool = False,
+        return_code: bool = False,
+    ):
         cmd = [str(ROOT / "dev/adb"), "-s", self.args.serial, *map(str, args)]
         proc = None
         for attempt in range(4):
@@ -246,15 +255,38 @@ class Acceptance:
                 + (proc.stdout + proc.stderr).decode(errors="replace")
             )
         if binary:
-            return proc.stdout
-        return (proc.stdout + proc.stderr).decode(errors="replace").replace("\r", "")
+            out = proc.stdout
+        elif stdout_only:
+            out = proc.stdout.decode(errors="replace").replace("\r", "")
+        else:
+            out = (proc.stdout + proc.stderr).decode(errors="replace").replace("\r", "")
+        if return_code:
+            return proc.returncode, out
+        return out
 
-    def su(self, script: str, *, check: bool = True, binary: bool = False, timeout: int = 45):
-        return self.adb("shell", "su", "-c", shlex.quote(script), check=check, binary=binary, timeout=timeout)
+    def su(
+        self,
+        script: str,
+        *,
+        check: bool = True,
+        binary: bool = False,
+        timeout: int = 45,
+        stdout_only: bool = False,
+    ):
+        return self.adb(
+            "shell",
+            "su",
+            "-c",
+            shlex.quote(script),
+            check=check,
+            binary=binary,
+            timeout=timeout,
+            stdout_only=stdout_only,
+        )
 
     def su_read_bytes(self, remote_path: str, *, timeout: int = 45) -> bytes:
-        raw = self.su(f"base64 {shlex.quote(remote_path)}", timeout=timeout)
-        return base64.b64decode("".join(raw.split()))
+        raw = self.su(f"base64 {shlex.quote(remote_path)}", timeout=timeout, stdout_only=True)
+        return base64.b64decode("".join(raw.split()), validate=True)
 
     @staticmethod
     def parse_properties(raw: str) -> dict[str, str]:
@@ -474,7 +506,11 @@ class Acceptance:
                     verify_hit = self.find_clickable_center(
                         verify_root, hint_contains=hint_substr, min_y=335, max_y=2165
                     )
-                    if verify_hit is None or verify_hit[2].get("text", "") == value:
+                    if verify_hit is None:
+                        raise RuntimeError(
+                            f"input field {hint_substr!r} disappeared after typing {value!r}; cannot verify value"
+                        )
+                    if verify_hit[2].get("text", "") == value:
                         return
                     cx, cy, node = verify_hit
                 raise RuntimeError(
@@ -590,21 +626,22 @@ class Acceptance:
             kill_sec = 6
         inner = (
             f"/system/bin/timeout -s KILL {kill_sec} sh -c "
-            f"\"{producer} | /system/bin/nc -4 -n -u -w 3 -W 3 {shlex.quote(target_ip)} 53\" | base64"
+            f"\"{producer} | /system/bin/nc -4 -n -u -w 3 -W 3 {shlex.quote(target_ip)} 53 2>/dev/null\" | base64"
         )
         timed_out = False
         try:
-            raw_out = self.adb("shell", f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}", check=False, timeout=kill_sec + 10)
+            raw_out = self.adb(
+                "shell",
+                f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}",
+                check=False,
+                timeout=kill_sec + 10,
+                stdout_only=True,
+            )
         except subprocess.TimeoutExpired:
             raw_out = ""
             timed_out = True
         raw_b64 = "".join(raw_out.split())
-        full_reply = b""
-        if raw_b64:
-            try:
-                full_reply = base64.b64decode(raw_b64)
-            except Exception:
-                full_reply = b""
+        full_reply = base64.b64decode(raw_b64, validate=True) if raw_b64 else b""
         reply = full_reply
         warm_reply_len = 0
         if warm_up and full_reply:
@@ -701,7 +738,7 @@ class Acceptance:
             dns_records.append(rec)
         recent_in_gen = [rec for g, rec in recent_records if g == generation]
         dns_in_gen = [rec for rec in dns_records if rec.get("generation") == generation]
-        dns_names_in_gen = [str(rec.get("name", "")) for rec in dns_in_gen]
+        app_uid_int = int(self.app_uid)
         assert len(recent_in_gen) >= 1, (
             f"overall.sqlite3 has 0 recent connection records (kind=2) in generation={generation} "
             f"(total={len(recent_records)})"
@@ -709,11 +746,59 @@ class Acceptance:
         assert len(dns_in_gen) >= 1, (
             f"overall.sqlite3 has 0 DNS records (kind=20) in generation={generation} (total={len(dns_records)})"
         )
-        assert any("allowed.s59.test" in n for n in dns_names_in_gen), (
-            f"overall.sqlite3 DNS records in gen={generation} missing allowed.s59.test: {dns_names_in_gen[:20]}"
+        app_dns_allow = [
+            rec for rec in dns_in_gen
+            if rec.get("uid") == app_uid_int
+            and rec.get("name") == "allowed.s59.test"
+            and rec.get("actual_action") == 1
+            and rec.get("reply_rcode") == 0
+            and rec.get("upstream_port") == self.args.dns_port
+        ]
+        app_dns_block = [
+            rec for rec in dns_in_gen
+            if rec.get("uid") == app_uid_int
+            and rec.get("name") == "ads.doubleclick.net"
+            and rec.get("actual_action") == 2
+            and rec.get("reply_rcode") == 5
+            and rec.get("rule_name") == "标准拦截：常见广告域名"
+        ]
+        assert app_dns_allow, (
+            f"overall.sqlite3 DNS records in gen={generation} missing allowed.s59.test "
+            f"(uid={app_uid_int}, action=1, rcode=0, upstream={self.args.dns_port}): {dns_in_gen[:20]}"
         )
-        assert any("ads.doubleclick.net" in n for n in dns_names_in_gen), (
-            f"overall.sqlite3 DNS records in gen={generation} missing ads.doubleclick.net: {dns_names_in_gen[:20]}"
+        assert app_dns_block, (
+            f"overall.sqlite3 DNS records in gen={generation} missing ads.doubleclick.net "
+            f"(uid={app_uid_int}, action=2, rcode=5): {dns_in_gen[:20]}"
+        )
+        app_port_blocked_conns = [
+            rec for rec in recent_in_gen
+            if rec.get("uid") == app_uid_int
+            and self.args.block_port in (rec.get("ports") or [])
+            and any(
+                a.get("actual_action") == 2 and a.get("name") == "S59Block18082"
+                for a in (rec.get("attribution") or [])
+                if isinstance(a, dict)
+            )
+        ]
+        assert app_port_blocked_conns, (
+            f"overall.sqlite3 recent connections in gen={generation} missing blocked TCP port "
+            f"{self.args.block_port} for uid={app_uid_int} (S59Block18082)"
+        )
+        denied_domain_conns = [
+            rec for rec in recent_in_gen
+            if isinstance(rec.get("target_names"), dict)
+            and isinstance(rec["target_names"].get("denied"), dict)
+            and rec["target_names"]["denied"].get("name") == "ads.doubleclick.net"
+        ]
+        flipped_denied_conns = []
+        for rec in denied_domain_conns:
+            attrs = [a for a in (rec.get("attribution") or []) if isinstance(a, dict) and a.get("valid")]
+            latest_attr = attrs[0] if attrs else {}
+            if latest_attr.get("uid") != app_uid_int or latest_attr.get("actual_action") != 2:
+                flipped_denied_conns.append({"ports": rec.get("ports"), "uid": rec.get("uid"), "latest_attr": latest_attr})
+        assert not flipped_denied_conns, (
+            f"overall.sqlite3 in gen={generation} shows denied ads.doubleclick.net flow flipped away from "
+            f"(uid={app_uid_int}, actual_action=2): {flipped_denied_conns}"
         )
         samples = []
         for rec in dns_in_gen:
@@ -732,6 +817,9 @@ class Acceptance:
             "generation": generation,
             "recent_total": len(recent_records),
             "recent_in_generation": len(recent_in_gen),
+            "app_port_blocked_conns": len(app_port_blocked_conns),
+            "denied_domain_conns_checked": len(denied_domain_conns),
+            "denied_domain_conns_flipped": 0,
             "dns_total": len(dns_records),
             "dns_in_generation": len(dns_in_gen),
             "dns_matching_samples": samples[:12],
@@ -861,6 +949,42 @@ class Acceptance:
                 save_as=save_as,
             )
 
+    def audit_cumulative_leaks(self, http_allow, http_block, dns_peer, label: str) -> dict:
+        allowed_paths = {
+            "/s59-root-allow",
+            "/s59-vpn-allow",
+            "/s59-ui-dead-allow",
+        }
+        all_allow_reqs = http_allow.requests(after=0)
+        unexpected_allow_reqs = [
+            r for r in all_allow_reqs
+            if r.get("host") != "allowed.s59.test"
+            or not any(p in str(r.get("request_line", "")) for p in allowed_paths)
+        ]
+        all_block_reqs = http_block.requests(after=0)
+        all_dns_reqs = dns_peer.received(after=0)
+        blocked_dns_leaks = [
+            q for q in all_dns_reqs
+            if "doubleclick.net" in str(q.get("qname", "")).lower()
+        ]
+        assert not unexpected_allow_reqs, (
+            f"{label}: cumulative leak/unexpected request on http_allow peer: {unexpected_allow_reqs}"
+        )
+        assert not all_block_reqs, (
+            f"{label}: cumulative leak on http_block peer: {all_block_reqs}"
+        )
+        assert not blocked_dns_leaks, (
+            f"{label}: cumulative blocked DNS leak on host DNS peer: {blocked_dns_leaks}"
+        )
+        return {
+            "label": label,
+            "http_allow_total": len(all_allow_reqs),
+            "http_allow_unexpected": 0,
+            "http_block_total": 0,
+            "dns_peer_total": len(all_dns_reqs),
+            "dns_blocked_leaks": 0,
+        }
+
     def run_traffic_and_activity_checks(self, mode: str, http_allow, http_block, dns_peer, generation: int) -> dict:
         allow_cursor = http_allow.cursor()
         block_cursor = http_block.cursor()
@@ -914,20 +1038,18 @@ class Acceptance:
             )
         assert dns_seen_allow, f"{mode}: host DNS peer did not receive allowed.s59.test: {dns_peer.received(after=dns_cursor)}"
 
-        # 5. Blocked DNS query (ads.doubleclick.net -> REFUSED (rcode=5) or dropped, never leaked to upstream peer)
+        # 5. Blocked DNS query (ads.doubleclick.net -> strictly REFUSED (rcode=5) under Tab 4 built-in DNS proxy, never leaked)
         dns_cursor_2 = dns_peer.cursor()
         dns_block = self.send_dns_from_device("ads.doubleclick.net", base_txid + 2, "1.1.1.1", warm_up=(mode == "vpn"))
         time.sleep(0.4)
         dns_leaks = [q for q in dns_peer.received(after=dns_cursor_2) if q.get("qname") == "ads.doubleclick.net"]
         assert not dns_leaks, f"{mode}: blocked DNS query leaked to host upstream peer: {dns_leaks}"
-        dns_block_enforced = (
-            (dns_block["header"].get("valid") and dns_block["header"].get("rcode") == 5)
-            or dns_block["reply_len"] == 0
+        assert dns_block["header"].get("valid") and dns_block["header"].get("rcode") == 5, (
+            f"{mode}: blocked DNS under built-in proxy did not return REFUSED (rcode=5): {dns_block}"
         )
-        assert dns_block_enforced, f"{mode}: blocked DNS neither REFUSED nor dropped: {dns_block}"
 
-        # Allow observation persistence flush before checking Tab 3 & SQLite
-        time.sleep(2.5)
+        # Wait >= 5s post-probe so any orphaned kernel TCP retransmit window and SQLite observation flush settle
+        time.sleep(5.5)
 
         # 6. Tab 3: Connections & DNS UI visibility
         self.tap_tab("活动记录")
@@ -942,14 +1064,34 @@ class Acceptance:
         self.screenshot(f"{mode}-tab3-connections")
 
         self.tap_text("DNS 查询 (DNS)")
+        time.sleep(0.8)
         self.tap_text("刷新活动")
-        _, _, dns_texts = self.wait_ui(
-            lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
-            and any(("doubleclick.net" in t or "allowed.s59.test" in t) for t in ts),
-            timeout=20,
-            save_as=f"{mode}-tab3-dns",
-        )
+        # Filter by pure-digit app UID so Gboard IME never converts characters and background UID 0/* DNS noise is excluded
+        self.fill_input_by_hint("按域名 / IP / 端口 / UID / 规则过滤", self.app_uid)
+        self.tap_text("筛选")
+        try:
+            _, _, dns_texts = self.wait_ui(
+                lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
+                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
+                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
+                timeout=12,
+                save_as=f"{mode}-tab3-dns",
+            )
+        except RuntimeError:
+            # Retry sub-tab tap once in case a background poll relayout swallowed the first tap
+            self.tap_text("DNS 查询 (DNS)")
+            time.sleep(0.8)
+            self.tap_text("筛选")
+            _, _, dns_texts = self.wait_ui(
+                lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
+                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
+                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
+                timeout=15,
+                save_as=f"{mode}-tab3-dns",
+            )
         self.screenshot(f"{mode}-tab3-dns")
+        self.tap_text("重置")
+        time.sleep(0.5)
 
         sqlite_summary = self.inspect_sqlite_observation(generation, f"{mode}-sqlite")
 
@@ -1036,15 +1178,18 @@ class Acceptance:
                 or "unable to resolve" in debug_act.lower()
             ), f"DebugControlActivity unexpectedly resolved: {debug_act}"
 
-            run_as_out = self.adb("shell", "run-as", PKG, "id", check=False)
+            run_as_rc, run_as_out = self.adb("shell", "run-as", PKG, "id", check=False, return_code=True)
             (self.out / "neg-run-as.txt").write_text(run_as_out)
-            assert "not debuggable" in run_as_out.lower() or "uid=0" not in run_as_out, (
-                f"Release APK unexpectedly allowed run-as: {run_as_out}"
-            )
+            assert (
+                run_as_rc != 0
+                and "not debuggable" in run_as_out.lower()
+                and "uid=" not in run_as_out.lower()
+            ), f"Release APK unexpectedly allowed run-as (rc={run_as_rc}): {run_as_out}"
             self.result["checks"]["negative_security"] = {
                 "debug_activity_rejected": True,
                 "debug_activity_output": debug_act.strip(),
                 "run_as_rejected": True,
+                "run_as_rc": run_as_rc,
                 "run_as_output": run_as_out.strip(),
             }
 
@@ -1153,6 +1298,9 @@ class Acceptance:
                 )
                 assert pids_reconnected["runtime"] == [runtime_pid_before] and pids_reconnected["vpp"] == [vpp_pid_before]
 
+                # Audit cumulative leaks BEFORE stopping Root (while protection is still active across 70s+ orphan window)
+                root_cum_audit = self.audit_cumulative_leaks(http_allow, http_block, dns_peer, "root-before-stop")
+
                 # Stop Root protection via Tab 1 and verify zero residual iptables chains
                 self.stop_protection_via_ui("root-stopped")
                 root_stopped_snap = self.wait_snapshot(
@@ -1162,6 +1310,17 @@ class Acceptance:
                 root_chains_after_stop = self.residual_iptables_chains()
                 assert root_chains_after_stop == 0, f"residual sakamoto_product chains after Root stop: {root_chains_after_stop}"
 
+                # Destroy any lingering FIN_WAIT_1 test-probe socket to our host peer after Root stop so unguarded
+                # kernel retransmits during the stopped window cannot cross-contaminate the subsequent VPN phase
+                self.su(
+                    f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.allow_port} >/dev/null 2>&1 || true; "
+                    f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.block_port} >/dev/null 2>&1 || true",
+                    check=False,
+                )
+
+                # Post-stop SQLite attribution audit for Root mode (after flow-end flush)
+                root_post_stop_sqlite = self.inspect_sqlite_observation(root_gen, "root-post-stop-sqlite")
+
                 self.result["checks"]["root_mode"] = {
                     "generation": root_gen,
                     "active_iptables_chains": root_chains_active,
@@ -1169,6 +1328,8 @@ class Acceptance:
                     "exported_rules_count": len(exported_doc.get("rules", [])),
                     "health_ping": ping_line,
                     "traffic_and_activity": root_traffic,
+                    "post_stop_sqlite_audit": root_post_stop_sqlite,
+                    "cumulative_leak_audit": root_cum_audit,
                     "adr0002_ui_kill": {
                         "ui_pid_before": ui_pid_before,
                         "ui_pid_after": pids_reconnected["ui"][0],
@@ -1244,6 +1405,9 @@ class Acceptance:
             # Real traffic + Tab 3 Connections/DNS + SQLite checks in VPN mode
             vpn_traffic = self.run_traffic_and_activity_checks("vpn", http_allow, http_block, dns_peer, vpn_gen)
 
+            # Audit cumulative leaks BEFORE stopping VPN (while VPN protection is still active)
+            vpn_before_stop_audit = self.audit_cumulative_leaks(http_allow, http_block, dns_peer, "vpn-before-stop")
+
             # Stop VPN protection via Tab 1 and verify clean teardown
             self.stop_protection_via_ui("vpn-stopped")
             vpn_stopped_snap = self.wait_snapshot(
@@ -1255,16 +1419,29 @@ class Acceptance:
             vpn_chains_after = self.residual_iptables_chains()
             assert not vpn_tuns_after, f"residual tun interfaces after VPN stop: {vpn_tuns_after}"
             assert vpn_chains_after == 0, f"residual sakamoto_product chains after VPN stop: {vpn_chains_after}"
+            self.su(
+                f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.allow_port} >/dev/null 2>&1 || true; "
+                f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.block_port} >/dev/null 2>&1 || true",
+                check=False,
+            )
+
+            # Cumulative end-of-run zero-leak audit across ALL host peers + post-stop SQLite check
+            time.sleep(1.5)
+            final_cum_audit = self.audit_cumulative_leaks(http_allow, http_block, dns_peer, "final-end")
+            vpn_post_stop_sqlite = self.inspect_sqlite_observation(vpn_gen, "vpn-post-stop-sqlite")
 
             self.result["checks"]["vpn_mode"] = {
                 "generation": vpn_gen,
                 "active_tun_interfaces": vpn_tuns,
                 "rules_preserved_on_switch": True,
                 "traffic_and_activity": vpn_traffic,
+                "pre_stop_leak_audit": vpn_before_stop_audit,
+                "post_stop_sqlite_audit": vpn_post_stop_sqlite,
                 "stopped_snapshot": vpn_stopped_snap,
                 "residual_tun_interfaces_after_stop": vpn_tuns_after,
                 "residual_iptables_chains_after_stop": vpn_chains_after,
             }
+            self.result["checks"]["cumulative_leak_audit"] = final_cum_audit
 
             self.result["status"] = "PASS"
         except BaseException as exc:
@@ -1286,20 +1463,35 @@ class Acceptance:
 
             if self.backup_created:
                 try:
-                    # Force-stop app briefly so SQLite handles close cleanly before restoring files
+                    # Force-stop app briefly so SQLite handles close cleanly before restoring files.
+                    # Atomic fail-safe restore: stage under set -e without deleting BACKUP_DIR;
+                    # only delete BACKUP_DIR in a separate command AFTER SHA-256 verification succeeds.
                     self.adb("shell", "am", "force-stop", PKG)
                     time.sleep(0.5)
                     self.su(
+                        f"set -e; "
                         f"for d in observation rule-configuration; do "
-                        f"  rm -rf {shlex.quote(FILES_ROOT)}/$d; "
-                        f"  if [ -e {shlex.quote(BACKUP_DIR)}/$d ]; then cp -a {shlex.quote(BACKUP_DIR)}/$d {shlex.quote(FILES_ROOT)}/; fi; "
-                        f"done; "
-                        f"rm -rf {shlex.quote(BACKUP_DIR)}"
+                        f"  dst={shlex.quote(FILES_ROOT)}/$d; "
+                        f"  bak={shlex.quote(BACKUP_DIR)}/$d; "
+                        f"  tmp={shlex.quote(FILES_ROOT)}/.$d.s59restore; "
+                        f"  old={shlex.quote(FILES_ROOT)}/.$d.s59old; "
+                        f"  rm -rf \"$tmp\" \"$old\"; "
+                        f"  if [ -e \"$bak\" ]; then "
+                        f"    cp -a \"$bak\" \"$tmp\" && "
+                        f"    ( [ ! -e \"$dst\" ] || mv \"$dst\" \"$old\" ) && "
+                        f"    mv \"$tmp\" \"$dst\" && "
+                        f"    rm -rf \"$old\"; "
+                        f"  else "
+                        f"    rm -rf \"$dst\"; "
+                        f"  fi; "
+                        f"done"
                     )
                     restored_hashes = {p: self.file_sha256_on_device(p) for p in tracked_files}
                     assert restored_hashes == self.pre_test_hashes, (
-                        f"restored hashes mismatch: {restored_hashes} != {self.pre_test_hashes}"
+                        f"restored hashes mismatch (backup preserved at {BACKUP_DIR}): "
+                        f"{restored_hashes} != {self.pre_test_hashes}"
                     )
+                    self.su(f"rm -rf {shlex.quote(BACKUP_DIR)}")
                     final_snap = self.read_snapshot()
                     final_chains = self.residual_iptables_chains()
                     final_tuns = self.active_tun_interfaces()
