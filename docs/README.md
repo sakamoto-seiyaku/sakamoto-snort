@@ -7,6 +7,7 @@ Implementation facts, accepted architecture decisions, durable product boundarie
 | Domain vocabulary | [`GLOSSARY.md`](../GLOSSARY.md) | Canonical domain terms and terms to avoid using for each concept |
 | Architecture decisions | [`docs/adr/`](adr/) | Accepted module-scoped ADRs (`arch-*`, `control-*`, `datapath-*`, `dns-*`, `platform-*`) |
 | Product boundaries | [`docs/product/`](product/README.md), [`PRODUCT_CONSTRAINTS.md`](product/PRODUCT_CONSTRAINTS.md) | Durable Linux & Android product principles (not stage build specs) |
+| Release & user docs | [`docs/release/`](release/README.md) | `v0.1.0-preview` bilingual quickstart, direct-download verification, release notes, and diagnostics/feedback entry |
 | Current implementation | [`docs/current/README.md`](current/README.md) | Short baseline, source map, and explicit acceptance limits |
 | Control, source & runtime contracts | [`INTERFACE_SPECIFICATION.md`](INTERFACE_SPECIFICATION.md) | Routes to typed source contracts and active runtime invariants |
 | Agent configuration | [`docs/agents/`](agents/domain.md) | Domain routing, [Plane tracker rules](agents/issue-tracker.md), [triage labels](agents/triage-labels.md), and [build cache rules](agents/build-cache.md) |
