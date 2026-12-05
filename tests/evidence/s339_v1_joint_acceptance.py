@@ -46,9 +46,15 @@ def require_int(value: Any, name: str) -> int:
     return value
 
 
+def read_text_file(path: Path, *, errors: str = "strict") -> str:
+    require(not path.is_symlink(), f"refusing symlink as evidence file: {path}")
+    require(path.exists() and path.is_file(), f"missing required evidence file: {path}")
+    return path.read_text(encoding="utf-8", errors=errors)
+
+
 def sha256_file(path: Path) -> str:
     require(not path.is_symlink(), f"refusing symlink as evidence file: {path}")
-    require(path.is_file(), f"missing required file: {path}")
+    require(path.exists() and path.is_file(), f"missing required file: {path}")
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -57,10 +63,9 @@ def sha256_file(path: Path) -> str:
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    require(not path.is_symlink(), f"refusing symlink as JSON file: {path}")
-    require(path.is_file(), f"missing required JSON file: {path}")
+    raw = read_text_file(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise VerificationError(f"invalid JSON in {path}: {exc}") from exc
     require(isinstance(data, dict), f"expected JSON object in {path}")
@@ -68,10 +73,8 @@ def load_json(path: Path) -> dict[str, Any]:
 
 
 def read_properties(path: Path) -> dict[str, str]:
-    require(not path.is_symlink(), f"refusing symlink as properties file: {path}")
-    require(path.is_file(), f"missing required properties file: {path}")
     out: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_text_file(path).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -81,12 +84,18 @@ def read_properties(path: Path) -> dict[str, str]:
 
 
 def extract_android_config_from_xml(xml_path: Path) -> dict[str, Any]:
-    require(xml_path.is_file(), f"missing Android Tab 4 export XML: {xml_path}")
-    root = ET.parse(xml_path).getroot()
+    xml_text = read_text_file(xml_path)
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise VerificationError(f"invalid XML in {xml_path}: {exc}") from exc
     for node in root.iter("node"):
         text = node.attrib.get("text", "")
         if '"sakamoto-config-v1"' in text:
-            doc = json.loads(text)
+            try:
+                doc = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise VerificationError(f"invalid sakamoto-config-v1 JSON in {xml_path}: {exc}") from exc
             require(isinstance(doc, dict), "Android XML export did not contain a JSON object")
             return doc
     raise VerificationError(f"sakamoto-config-v1 JSON payload not found in {xml_path}")
@@ -102,6 +111,13 @@ def verify_host_artifact(s339_dir: Path) -> dict[str, Any]:
         bool(recorded_plugin_sha) and actual_plugin_sha == recorded_plugin_sha,
         f"host plugin sha256 mismatch: actual={actual_plugin_sha} recorded={recorded_plugin_sha}",
     )
+    host_core_path = host_dir / "bin" / "sakamoto-product-core-host"
+    actual_host_core_sha = sha256_file(host_core_path)
+    recorded_host_core_sha = props.get("rust.core.sha256", "")
+    require(
+        bool(recorded_host_core_sha) and actual_host_core_sha == recorded_host_core_sha,
+        f"host core sha256 mismatch: actual={actual_host_core_sha} recorded={recorded_host_core_sha}",
+    )
     require(
         props.get("product.host.evidence", "").upper() == "OFF",
         f"host release artifact must have product.host.evidence=OFF, got {props.get('product.host.evidence')!r}",
@@ -114,12 +130,11 @@ def verify_host_artifact(s339_dir: Path) -> dict[str, Any]:
         props.get("product.abi.version", "") == "7",
         f"host release artifact must have product.abi.version=7, got {props.get('product.abi.version')!r}",
     )
-    host_core_sha = props.get("rust.core.sha256", "")
-    require(bool(host_core_sha), "host artifact properties missing rust.core.sha256")
     return {
         "plugin_path": str(plugin_path),
         "plugin_sha256": actual_plugin_sha,
-        "rust_core_sha256": host_core_sha,
+        "rust_core_path": str(host_core_path),
+        "rust_core_sha256": actual_host_core_sha,
         "vpp_revision": props.get("vpp.revision", ""),
         "product_api_identity": props.get("product.api.identity", ""),
         "vpp_source_tree_sha256": props.get("vpp.source.tree.sha256", ""),
@@ -161,8 +176,7 @@ def verify_linux_debs_and_logs(
         require(new_deb_sha != old_deb_sha, f"{distro}: refreshed DEB hash identical to old baseline DEB")
 
         acc_log = logs_dir / f"verify-{distro}.log"
-        require(acc_log.is_file(), f"missing container acceptance log: {acc_log}")
-        acc_text = acc_log.read_text(encoding="utf-8", errors="replace")
+        acc_text = read_text_file(acc_log, errors="replace")
         for required_marker in (
             "[PASS] apt-get install .deb succeeded",
             "[PASS] ldd zero missing libraries for all binaries and plugin",
@@ -194,6 +208,10 @@ def verify_linux_debs_and_logs(
         require(
             ca.get("new_plugin_sha256") == host_plugin_sha,
             f"{distro}: upgraded plugin sha256 does not match rebuilt host artifact",
+        )
+        require(
+            bool(ca.get("old_host_sha256")) and ca.get("old_host_sha256") != ca.get("new_host_sha256"),
+            f"{distro}: old and new host core sha256 must differ",
         )
         require(
             ca.get("new_host_sha256") == host_core_sha,
@@ -237,8 +255,20 @@ def verify_linux_debs_and_logs(
         cb = d.get("joint_check_b_portability")
         require(isinstance(cb, dict) and cb.get("status") == "PASS", f"{distro}: Joint Check B not PASS")
         require(cb.get("android_source_format") == "sakamoto-config-v1", f"{distro}: wrong portability format")
-        require(int(cb.get("android_rules_count", 0)) == len(android_doc["rules"]), f"{distro}: rule count mismatch")
-        require(int(cb.get("android_lists_count", 0)) == len(android_doc["lists"]), f"{distro}: list count mismatch")
+        expected_list_entries = sum(len(lst.get("entries", [])) for lst in android_doc["lists"])
+        require(
+            require_int(cb.get("android_rules_count"), f"{distro}.android_rules_count") == len(android_doc["rules"]),
+            f"{distro}: rule count mismatch",
+        )
+        require(
+            require_int(cb.get("android_lists_count"), f"{distro}.android_lists_count") == len(android_doc["lists"]),
+            f"{distro}: list count mismatch",
+        )
+        list_entries_total = require_int(cb.get("android_list_entries_total"), f"{distro}.android_list_entries_total")
+        require(
+            list_entries_total == expected_list_entries,
+            f"{distro}: list entry count mismatch {list_entries_total} != {expected_list_entries}",
+        )
         require(require_int(cb.get("linux_active_revision"), f"{distro}.linux_active_revision") > 0, f"{distro}: linux active_revision <= 0")
         require(require_int(cb.get("linux_policy_effective_rules"), f"{distro}.linux_policy_effective_rules") >= 1, f"{distro}: no effective rules compiled")
         require(require_int(cb.get("roundtrip_rules_count"), f"{distro}.roundtrip_rules_count") == 4, f"{distro}: roundtrip rules count != 4")
@@ -285,9 +315,7 @@ def verify_android_s59_and_attestation(
 
     # Signature, release symbol hygiene, and negative security evidence.
     for sig_rel in ("rc/apksigner-verify.txt", "final-release/apksigner-verify.txt"):
-        sig_path = s59_dir / sig_rel
-        require(sig_path.is_file() and not sig_path.is_symlink(), f"missing or symlinked {sig_rel}")
-        sig_text = sig_path.read_text(encoding="utf-8", errors="replace")
+        sig_text = read_text_file(s59_dir / sig_rel, errors="replace")
         require(
             "Verifies" in sig_text and "Verified using v3 scheme (APK Signature Scheme v3): true" in sig_text,
             f"{sig_rel} verification failed",
@@ -297,10 +325,10 @@ def verify_android_s59_and_attestation(
     rel_sym_bytes = rel_sym_plugin.read_bytes()
     for forbidden in (b"SAKAMOTO_TEST_FAULT", b"DebugControlActivity"):
         require(forbidden not in rel_sym_bytes, f"forbidden test marker {forbidden!r} found in {rel_sym_plugin}")
-    neg_dbg_path = s59_dir / "pixel6a-acceptance" / "neg-debug-activity.txt"
-    neg_runas_path = s59_dir / "pixel6a-acceptance" / "neg-run-as.txt"
-    require(neg_dbg_path.is_file() and "does not exist" in neg_dbg_path.read_text(encoding="utf-8", errors="replace"), "neg-debug-activity.txt missing rejection proof")
-    require(neg_runas_path.is_file() and "package not debuggable" in neg_runas_path.read_text(encoding="utf-8", errors="replace"), "neg-run-as.txt missing rejection proof")
+    neg_dbg_text = read_text_file(s59_dir / "pixel6a-acceptance" / "neg-debug-activity.txt", errors="replace")
+    neg_runas_text = read_text_file(s59_dir / "pixel6a-acceptance" / "neg-run-as.txt", errors="replace")
+    require("does not exist" in neg_dbg_text, "neg-debug-activity.txt missing rejection proof")
+    require("package not debuggable" in neg_runas_text, "neg-run-as.txt missing rejection proof")
 
     # S59 Pixel 6a acceptance JSON.
     acc = load_json(s59_dir / "pixel6a-acceptance" / "acceptance-result.json")
@@ -358,9 +386,10 @@ def verify_android_s59_and_attestation(
     )
     rest = checks.get("restoration", {})
     require(rest.get("files_restored_byte_for_byte") is True, "S59 restoration failed")
+    final_may_be_active = rest.get("final_may_be_active")
     require(
         rest.get("final_state") == "stopped"
-        and rest.get("final_may_be_active") in (False, "false")
+        and (final_may_be_active is False or final_may_be_active == "false")
         and require_int(rest.get("residual_iptables_chains"), "s59.final_residual_iptables") == 0
         and rest.get("residual_tun_interfaces") == [],
         "S59 final device state not clean stopped",
@@ -402,11 +431,14 @@ def verify_android_s59_and_attestation(
     require(require_int(att.get("residual_iptables_chains"), "pixel.residual_iptables") == 0, "Pixel 6a residual iptables != 0")
     require(att.get("residual_tun_interfaces") == [], "Pixel 6a residual tun interfaces non-empty")
     require("u:r:ksu:s0" in str(att.get("kernelsu_id", "")), "Pixel 6a KernelSU id missing u:r:ksu:s0")
-    expected_restored = rest.get("restored_hashes") or upg.get("hashes") or {}
+    restored_hashes = rest.get("restored_hashes")
+    upg_hashes = upg.get("hashes")
+    require(isinstance(restored_hashes, dict) and bool(restored_hashes), "S59 restoration.restored_hashes missing or empty")
+    require(isinstance(upg_hashes, dict) and restored_hashes == upg_hashes, "S59 restored_hashes != upgrade_preservation.hashes")
     att_hashes = att.get("restored_data_hashes", {})
     require(
-        bool(expected_restored) and att_hashes == expected_restored,
-        f"Pixel 6a restored data hashes mismatch: {att_hashes} != {expected_restored}",
+        att_hashes == restored_hashes,
+        f"Pixel 6a restored data hashes mismatch: {att_hashes} != {restored_hashes}",
     )
 
     return {
@@ -446,6 +478,7 @@ def _build_synthetic_fixture(base: Path) -> tuple[Path, Path, Path]:
     s59 = base / "s59"
     s334 = base / "s334"
     for p in (
+        s339 / "product-vpp-host" / "bin",
         s339 / "product-vpp-host" / "lib" / "vpp_plugins",
         s339 / "deb" / "logs",
         s334,
@@ -460,12 +493,15 @@ def _build_synthetic_fixture(base: Path) -> tuple[Path, Path, Path]:
     plugin_file = s339 / "product-vpp-host" / "lib" / "vpp_plugins" / "product_core_plugin.so"
     plugin_file.write_bytes(b"synthetic-new-plugin-6a901f72")
     plugin_sha = sha256_file(plugin_file)
+    host_bin = s339 / "product-vpp-host" / "bin" / "sakamoto-product-core-host"
+    host_bin.write_bytes(b"synthetic-new-host-core-6a901f72")
+    host_core_sha = sha256_file(host_bin)
     (s339 / "product-vpp-host" / "product-vpp-artifact.properties").write_text(
         f"product.plugin.sha256={plugin_sha}\n"
         f"product.host.evidence=OFF\n"
         f"rust.core.profile=release\n"
         f"product.abi.version=7\n"
-        f"rust.core.sha256={'a' * 64}\n"
+        f"rust.core.sha256={host_core_sha}\n"
         f"vpp.revision=9258530f\n",
         encoding="utf-8",
     )
@@ -620,7 +656,7 @@ def _build_synthetic_fixture(base: Path) -> tuple[Path, Path, Path]:
                 "old_plugin_sha256": "0" * 64,
                 "new_plugin_sha256": plugin_sha,
                 "old_host_sha256": "1" * 64,
-                "new_host_sha256": "a" * 64,
+                "new_host_sha256": host_core_sha,
                 "plugin_upgraded": True,
                 "conffile_sentinel_preserved": True,
                 "sqlite_bytes": 4096,
@@ -682,6 +718,14 @@ def _build_synthetic_fixture(base: Path) -> tuple[Path, Path, Path]:
     return s339, s59, s334
 
 
+def _expect_fail(label: str, s339: Path, s59: Path, s334: Path) -> None:
+    try:
+        verify_all(s339, s59, s334)
+    except VerificationError:
+        return
+    raise AssertionError(f"self-test mutation {label} unexpectedly passed!")
+
+
 def run_self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="s339-verifier-selftest-") as td:
         base = Path(td)
@@ -704,64 +748,62 @@ def run_self_test() -> None:
             mutated = copy.deepcopy(orig_jc)
             mutate(mutated)
             jc_path.write_text(json.dumps(mutated), encoding="utf-8")
-            try:
-                verify_all(s339, s59, s334)
-            except VerificationError:
-                pass
-            else:
-                raise AssertionError(f"self-test mutation {label} unexpectedly passed!")
+            _expect_fail(label, s339, s59, s334)
         jc_path.write_text(json.dumps(orig_jc), encoding="utf-8")
 
-        # Also verify fail-closed on S59 Android leak mutation.
+        # Fail-closed on S59 Android leak mutation and integer-0 final_may_be_active coercion.
         acc_path = s59 / "pixel6a-acceptance" / "acceptance-result.json"
         orig_acc = load_json(acc_path)
         bad_acc = copy.deepcopy(orig_acc)
         bad_acc["checks"]["cumulative_leak_audit"]["http_block_total"] = 1
         acc_path.write_text(json.dumps(bad_acc), encoding="utf-8")
-        try:
-            verify_all(s339, s59, s334)
-        except VerificationError:
-            pass
-        else:
-            raise AssertionError("self-test S59 leak mutation unexpectedly passed!")
+        _expect_fail("s59_leak_mutation", s339, s59, s334)
+
+        bad_acc2 = copy.deepcopy(orig_acc)
+        bad_acc2["checks"]["restoration"]["final_may_be_active"] = 0
+        acc_path.write_text(json.dumps(bad_acc2), encoding="utf-8")
+        _expect_fail("s59_final_may_be_active_int_zero", s339, s59, s334)
         acc_path.write_text(json.dumps(orig_acc), encoding="utf-8")
 
-        # Also verify fail-closed on missing DEB and symlinked DEB.
+        # Fail-closed on missing DEB and symlinked DEB.
         deb_file = s339 / "deb" / "sakamoto-firewall_0.1.0+debian13_amd64.deb"
         saved_bytes = deb_file.read_bytes()
         deb_file.unlink()
-        try:
-            verify_all(s339, s59, s334)
-        except VerificationError:
-            pass
-        else:
-            raise AssertionError("self-test missing DEB unexpectedly passed!")
+        _expect_fail("missing_deb", s339, s59, s334)
 
         outside = base / "outside-deb"
         outside.write_bytes(saved_bytes)
         deb_file.symlink_to(outside)
-        try:
-            verify_all(s339, s59, s334)
-        except VerificationError:
-            pass
-        else:
-            raise AssertionError("self-test symlinked DEB unexpectedly passed!")
+        _expect_fail("symlinked_deb", s339, s59, s334)
         deb_file.unlink()
         deb_file.write_bytes(saved_bytes)
 
-        # Also verify fail-closed when host artifact enables product.host.evidence=ON.
+        # Fail-closed on symlinked text witness (verify-debian13.log).
+        log_file = s339 / "deb" / "logs" / "verify-debian13.log"
+        saved_log = log_file.read_text(encoding="utf-8")
+        outside_log = base / "outside-verify.log"
+        outside_log.write_text(saved_log, encoding="utf-8")
+        log_file.unlink()
+        log_file.symlink_to(outside_log)
+        _expect_fail("symlinked_text_witness", s339, s59, s334)
+        log_file.unlink()
+        log_file.write_text(saved_log, encoding="utf-8")
+
+        # Fail-closed on tampered host binary (sakamoto-product-core-host).
+        host_bin = s339 / "product-vpp-host" / "bin" / "sakamoto-product-core-host"
+        saved_host_bin = host_bin.read_bytes()
+        host_bin.write_bytes(b"tampered-host-core")
+        _expect_fail("tampered_host_core_binary", s339, s59, s334)
+        host_bin.write_bytes(saved_host_bin)
+
+        # Fail-closed when host artifact enables product.host.evidence=ON.
         props_file = s339 / "product-vpp-host" / "product-vpp-artifact.properties"
         orig_props = props_file.read_text(encoding="utf-8")
         props_file.write_text(orig_props.replace("product.host.evidence=OFF", "product.host.evidence=ON"), encoding="utf-8")
-        try:
-            verify_all(s339, s59, s334)
-        except VerificationError:
-            pass
-        else:
-            raise AssertionError("self-test product.host.evidence=ON unexpectedly passed!")
+        _expect_fail("host_evidence_on", s339, s59, s334)
         props_file.write_text(orig_props, encoding="utf-8")
 
-    print("[PASS] s339_v1_joint_acceptance self-test passed (1 positive + 10 fail-closed negative cases)")
+    print("[PASS] s339_v1_joint_acceptance self-test passed (1 positive + 13 fail-closed negative cases)")
 
 
 def main() -> int:

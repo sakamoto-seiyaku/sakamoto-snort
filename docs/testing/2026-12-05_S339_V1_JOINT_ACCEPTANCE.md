@@ -95,14 +95,24 @@ Android v1 qualification reuses the retained S59 Pixel 6a (`28201JEGR0XPAJ`, And
 - **S339 Live Read-Only Pixel 6a ADB Attestation (`joint-checks.json`)**:
   - `./dev/adb -s 28201JEGR0XPAJ` verified `adb_state=device`, installed APK SHA-256 `1043fc7c...` matching retained RC APK, `runtime-state/snapshot.properties` (`state=stopped`, `mayBeActive=false`, `generation=3235`, `pid=-1`), `0` residual `sakamoto_product` iptables chains, `[]` residual `tun` interfaces, KernelSU `u:r:ksu:s0`, and exact SHA-256 match on all three restored data files (`overall.sqlite3` `563858ea...`, `overall.json` `75a715a4...`, `rules.conf` `06cb7eb1...`).
 
+### S59 Full-Release Contract → V1 Preview Gate Correspondence
+
+| S59 Contract Gate ([`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md) §2) | V1 Preview Qualification Evidence & Status | Remaining Release Boundary |
+| --- | --- | --- |
+| **Gate #1 — Fail-closed external signing entry** (`build-final-release-apk.sh`) | **PASS (pipeline verified)**: missing/invalid keystore/alias/pass inputs exit non-zero (`tests/android/s59-v1-release-gate-contract-test.sh`); ephemeral-key `final-release` APK (`cd50579b...`) produced and ephemeral key destroyed. | Preview APK (`1043fc7c...`) uses RC key until offline production keystore cutover. |
+| **Gate #2 — Zero-backdoor static release hygiene** (`check_release_hygiene.py`) | **PASS**: `0/24` Release DEX markers, `0/30` VPP markers, `0` Rust test markers vs Debug baseline; unstripped `libproduct_core_plugin.so` (`80482325...`) scanned clean in S339 verifier; Host release artifact verified `product.host.evidence=OFF`, `rust.core.profile=release`. | None for v1 preview. |
+| **Gate #3 — VPP release profile contract** (`s196-android-vpp-release-profile-contract-test.sh`) | **PASS**: `android-api31-arm64` release profile disables server multiarch & IPsec and enables Android idle profile; Host VPP plugin (`520258cd...`) verified `product.abi.version=7`, `product_core.api/1.0.0@2aca3025`. | Formal throughput/CPU/power release gates remain separate. |
+| **Gate #4 — APK signature integrity** (`apksigner verify`) | **PASS**: both `rc` (`1043fc7c...`) and `final-release` (`cd50579b...`) report `Verifies` under APK Signature Scheme v3 (`apksigner-verify.txt`), re-checked by S339 verifier. | Production keystore signature verified at offline cutover. |
+| **Gate #5 — Dual `Runtime Profile` Pixel 6a acceptance & zero-residue restoration** (`s59-v1-release-acceptance.py`) | **PASS**: in-place `install -r` preserved SQLite/rules/KernelSU; `DebugControlActivity` & `run-as` rejected; `root` (`gen=3234`) & `vpn` (`gen=3235`) passed HTTP/DNS allow/block with `0` leaks, ADR-0002 UI kill survival, `0` residual chains/TUN, byte-for-byte restoration + S339 live read-only ADB attestation & cross-platform Linux DEB Joint Checks A/B. | Single physical device (Pixel 6a Android 16); broader OEM matrix & cellular handover separate. |
+
 ---
 
 ## 5. Independent Re-Verification
 
-Re-run the fail-closed verifier (1 positive + 10 negative mutation self-tests, plus full verification of retained artifacts) without touching the device:
+Re-run the fail-closed verifier (1 positive + 13 negative mutation self-tests, plus full verification of retained artifacts) without touching the device:
 
 ```sh
-python3 tests/evidence/s339_v1_joint_acceptance.py \
+PYTHONDONTWRITEBYTECODE=1 python3 -B tests/evidence/s339_v1_joint_acceptance.py \
   --self-test \
   --s339-dir build-output/s339-joint-acceptance \
   --s59-dir build-output/s59-android-release \
@@ -110,7 +120,7 @@ python3 tests/evidence/s339_v1_joint_acceptance.py \
   --output build-output/s339-joint-acceptance/verification-result.json
 ```
 
-Verified output (`2026-12-05T16:16:34Z`): `status=PASS`, `1 positive + 10 fail-closed negative cases` passed, zero missing or symlinked witnesses.
+Verified output: `status=PASS`, `1 positive + 13 fail-closed negative cases` passed (including symlinked text witness, tampered host binary, and integer-`0` boolean coercion checks), zero missing or symlinked witnesses.
 
 ---
 
