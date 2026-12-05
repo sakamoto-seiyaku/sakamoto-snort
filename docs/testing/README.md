@@ -29,9 +29,26 @@ No single report qualifies every later Product revision or release requirement.
 
 | Current topic | Qualification and limits |
 | --- | --- |
+| V1 cross-platform joint acceptance | [S339](2026-12-05_S339_V1_JOINT_ACCEPTANCE.md): `PASS_WITH_EXPLICIT_LIMITS` for `v0.1.0-preview` across Debian 13 & Ubuntu 26.04 `.deb` (clean-container install, populated SQLite/rules `0f0e89fb → 6a901f72` in-place upgrade, real Android→Linux `sakamoto-config-v1` portability) and Pixel 6a Android 16 dual-profile (`root`/`vpn`) S59 release gate + live read-only ADB attestation. Independently re-verifiable via `tests/evidence/s339_v1_joint_acceptance.py`. Offline production keystore cutover, bare-metal Linux PID 1 / physical NICs, broader Android OEM matrix, cellular handover, and formal throughput/power gates remain explicitly outside scope. |
 | DNS completion | [S328](2026-11-01_S328_DNS_COMBINED.md): user-accepted combined Root/VPN N1/N3 runs on one artifact across two generations, plus scoped capability runs. Observation backpressure, handover, N>1 view/semantics/capacity and association enforcement remain uncovered. S310–S327 below retain their own artifact scopes. |
 | Subsequent VPN UID refactor | [S290](2026-11-01_S290_VPN_UID_RESOLVER.md): real Pixel VPN N1 run before review fixes; later fixes compiled and covered by Host checks. Corrected Host result is 132/132 excluding the external-artifact-dependent contract, not a fresh device or N3 qualification. |
 | Debug observation display | [S332](2026-11-02_S332_DEBUG_QUERY.md) exercises the shared Rust queries from the Android UI. The older [channel audit](../reviews/2026-11-01_ACTIVITY_CHANNEL_GAP.md) describes the now-retired AppDetail path. |
+
+## V1 joint evidence re-verification
+
+The [2026-12-05 S339 v1 joint acceptance report](2026-12-05_S339_V1_JOINT_ACCEPTANCE.md) records
+`PASS_WITH_EXPLICIT_LIMITS` across Linux Debian 13 / Ubuntu 26.04 `.deb` packages and the
+Pixel 6a Android 16 dual-profile release candidate. Its fail-closed verifier can re-evaluate
+retained artifacts without operating a device:
+
+```sh
+python3 tests/evidence/s339_v1_joint_acceptance.py \
+  --self-test \
+  --s339-dir build-output/s339-joint-acceptance \
+  --s59-dir build-output/s59-android-release \
+  --s334-dir build-output/s334-linux-deb \
+  --output build-output/s339-joint-acceptance/verification-result.json
+```
 
 ## Foundation evidence
 
