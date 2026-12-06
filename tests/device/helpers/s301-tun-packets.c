@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Inject bounded real IPv4 packets through the running Android VPN TUN route. */
 #include <arpa/inet.h>
 #include <errno.h>

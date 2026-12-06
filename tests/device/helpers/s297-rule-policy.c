@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Product rule-source control for the dedicated VPN TUN I/O packet test. */
 #include "sakamoto_product_core_ffi.h"
 #include <stdint.h>

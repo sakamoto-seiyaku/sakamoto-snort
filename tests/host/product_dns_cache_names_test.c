@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Public complete-message qualification vectors. No private cache interface. */
 #define main dns_cache_behavior_suite
 #include "product_dns_cache_test.c"

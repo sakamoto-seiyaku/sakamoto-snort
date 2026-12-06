@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #define _GNU_SOURCE
 #include "product_observation.h"
 #include "product_blocked_observation.h"

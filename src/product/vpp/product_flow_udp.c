@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* UDP semantics: OVS v3.1.0, commit 3c2bea086ef8912d57331173af266f21d36740a0,
  * lib/conntrack-other.c. See docs/reference/OVS_CONNTRACK_BASELINE.md.
  * This module does not import OVS connection storage or expiration machinery. */

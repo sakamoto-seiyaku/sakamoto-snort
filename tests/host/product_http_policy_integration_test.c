@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Included after the source-linked production owner target policy functions. */
 static product_packet_graph_l4_policy_bank_t bank;
 static product_policy_cache_t cache;

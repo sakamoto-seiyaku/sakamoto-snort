@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Independent bounded-concurrency UDP traffic generator. No Product library,
  * parser, flow table, hash function, timer driver, or synthetic packet input. */
 #define _GNU_SOURCE

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif

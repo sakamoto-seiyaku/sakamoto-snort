@@ -61,7 +61,8 @@ done
 deb_listing="$(dpkg-deb -c "$DEB_PATH")"
 for doc_rel in \
   "./usr/share/doc/sakamoto-firewall/CONTROL_IPC_CONTRACT.md" \
-  "./usr/share/doc/sakamoto-firewall/LICENSE"; do
+  "./usr/share/doc/sakamoto-firewall/LICENSE" \
+  "./usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES"; do
   if ! grep -Fq " ${doc_rel}" <<<"$deb_listing"; then
     echo "FAIL: ${doc_rel} missing from .deb archive" >&2
     exit 1

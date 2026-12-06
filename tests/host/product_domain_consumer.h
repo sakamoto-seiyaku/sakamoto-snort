@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef PRODUCT_DOMAIN_CONSUMER_TEST_H
 #define PRODUCT_DOMAIN_CONSUMER_TEST_H
 #include "product_domains.h"

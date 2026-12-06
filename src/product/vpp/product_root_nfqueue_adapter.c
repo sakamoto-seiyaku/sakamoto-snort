@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 
 /*
  * VPP-native Root packet I/O. Dual-stack Q2 per family maps each family

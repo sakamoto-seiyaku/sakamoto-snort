@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Real allocator observation around the existing public message seam. The
  * candidate size comes from the supplied complete query + answer wire, never
  * an internal cache type, field or container layout. Codec/output scratch has

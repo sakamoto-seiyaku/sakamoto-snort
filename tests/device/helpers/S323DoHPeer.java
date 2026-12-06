@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #define _GNU_SOURCE
 #include "hev-lwip-context.h"
 #include "hev-socks5-session-udp.h"

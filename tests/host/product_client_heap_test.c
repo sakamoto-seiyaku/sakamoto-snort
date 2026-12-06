@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Same-process public VAPI/observation lifecycle; no mocked allocator. */
 #include "sakamoto_product_observation.h"
 #include "sakamoto_product_abi.h"

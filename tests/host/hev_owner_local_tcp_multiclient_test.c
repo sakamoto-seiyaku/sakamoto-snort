@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Actual lwIP local TCP clients compete for one owner-local pending slot. */
 #define main local_tcp_base_main
 #include "hev_owner_local_tcp_test.c"

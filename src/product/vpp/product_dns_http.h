@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef PRODUCT_DNS_HTTP_H
 #define PRODUCT_DNS_HTTP_H
 #include <stddef.h>

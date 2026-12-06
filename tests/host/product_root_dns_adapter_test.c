@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Source-linked Host Adapter fixture. Socket readiness/native graph calls are
  * controlled dependencies; this does not claim Android or raw-socket delivery. */
 #define _GNU_SOURCE

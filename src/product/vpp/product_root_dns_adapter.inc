@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Root's private complete-message/return Adapter. Included beside the shared
  * graph's protected snapshot and FlowOwner helpers; no second policy runtime.
  * VPN reuses its owner transaction, policy, socket and observation machinery;

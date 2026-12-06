@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * Independent kernel endpoint and Ethernet capture, never a VPP injector. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

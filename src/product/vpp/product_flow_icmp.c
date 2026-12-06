@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* ICMP phase/timeout semantics: OVS v3.1.0,
  * 3c2bea086ef8912d57331173af266f21d36740a0, lib/conntrack-icmp.c.
  * Product deliberately limits queries to Echo and permits reply-first pickup.

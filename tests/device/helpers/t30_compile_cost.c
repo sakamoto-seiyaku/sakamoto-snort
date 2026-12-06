@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Test-only timing of the current Product C saved-source activation path. */
 #define _POSIX_C_SOURCE 200809L
 #include "product_rule_config.h"

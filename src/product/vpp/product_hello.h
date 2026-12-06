@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef SAKAMOTO_PRODUCT_HELLO_H
 #define SAKAMOTO_PRODUCT_HELLO_H
 #include "product_flow_entry.h"

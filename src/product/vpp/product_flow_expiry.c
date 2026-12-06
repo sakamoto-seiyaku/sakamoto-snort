@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_flow_expiry.h"
 #include "product_observation.h"
 #include "product_flow_timeout.h"

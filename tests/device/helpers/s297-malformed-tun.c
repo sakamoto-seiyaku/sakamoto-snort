@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Emit a controlled malformed IPv4 datagram onto a VPN TUN route. */
 #include <arpa/inet.h>
 #include <errno.h>

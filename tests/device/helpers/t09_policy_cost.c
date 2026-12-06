@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Test-only cost driver of the actual compiler/matcher integration seam. */
 #define _POSIX_C_SOURCE 200809L
 #include "product_l4_policy.h"

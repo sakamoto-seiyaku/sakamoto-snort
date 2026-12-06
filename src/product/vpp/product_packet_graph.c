@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 
 /*
  * Product VPP packet graph. Ordinary packet bytes stay in one native buffer

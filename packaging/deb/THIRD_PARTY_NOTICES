@@ -1,0 +1,293 @@
+===============================================================================
+Sakamoto Firewall — Third-Party Software Notices and Licenses
+===============================================================================
+
+Sakamoto Firewall's own-authored source code is licensed under the GNU Affero
+General Public License, Version 3 only (SPDX: AGPL-3.0-only). The full text of
+AGPL-3.0 is installed at:
+
+  /usr/share/doc/sakamoto-firewall/LICENSE
+
+The Debian machine-readable copyright summary is installed at:
+
+  /usr/share/doc/sakamoto-firewall/copyright
+
+The binary Debian package (`sakamoto-firewall`) bundles, adapts, or statically
+links the third-party open-source components listed below. Each component's
+pinned revision, upstream provenance, copyright notices, and applicable license
+terms are preserved in this document.
+
+-------------------------------------------------------------------------------
+1. Open vSwitch (TCP Connection Tracker Core Adaptation)
+-------------------------------------------------------------------------------
+Component : Open vSwitch v3.1.0 (`lib/conntrack-tcp.c`)
+Revision  : commit 3c2bea086ef8912d57331173af266f21d36740a0
+Repo File : src/product/vpp/product_flow_tcp.c (and src/product/NOTICE.tcp)
+License   : BSD-2-Clause
+
+Sakamoto's TCP tracker adapts the sequence-check protocol core from Open vSwitch
+v3.1.0, commit 3c2bea086ef8912d57331173af266f21d36740a0, `lib/conntrack-tcp.c`.
+Original notice:
+
+  /* SPDX-License-Identifier: BSD-2-Clause */
+  Copyright (c) 2001 Daniel Hartmeier
+  Copyright (c) 2002 - 2008 Henning Brauer
+  Copyright (c) 2012 Gleb Smirnoff <glebius@FreeBSD.org>
+  Copyright (c) 2015, 2016 Nicira, Inc.
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+
+     - Redistributions of source code must retain the above copyright
+       notice, this list of conditions and the following disclaimer.
+     - Redistributions in binary form must reproduce the above
+       copyright notice, this list of conditions and the following
+       disclaimer in the documentation and/or other materials provided
+       with the distribution.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+  FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+  COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+  INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+  BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+  LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+  CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
+  Effort sponsored in part by the Defense Advanced Research Projects
+  Agency (DARPA) and Air Force Research Laboratory, Air Force
+  Materiel Command, USAF, under agreement number F30602-01-2-0537.
+       $OpenBSD: pf.c,v 1.634 2009/02/27 12:37:45 henning Exp $
+
+-------------------------------------------------------------------------------
+2. FD.io VPP (Vector Packet Processing Runtime)
+-------------------------------------------------------------------------------
+Component : FD.io VPP
+Source    : https://github.com/FDio/vpp.git
+Revision  : commit 9258530f3804a152578ce11cc7c8a1e9eab88ed0
+Installed : /usr/lib/sakamoto/vpp/bin/vpp, /usr/lib/sakamoto/vpp/lib/*.so*
+License   : Apache-2.0
+
+The packaged VPP runtime and shared libraries are built from the pinned official
+FD.io VPP revision above with 7 audited Sakamoto core patches recorded under
+`src/product/vpp/patches/core/` (series hash recorded in
+`/usr/lib/sakamoto/vpp/product-vpp-artifact.properties`).
+
+Licensed under the Apache License, Version 2.0. On Debian/Ubuntu systems, the
+complete text of Apache-2.0 is located at `/usr/share/common-licenses/Apache-2.0`.
+
+-------------------------------------------------------------------------------
+3. HEV / lwIP (Pinned VPN Flow Stack Subtree)
+-------------------------------------------------------------------------------
+Component : hev-socks5-tunnel & pinned submodules (modified offline export)
+Inventory : third_party/hev/upstream-manifest.json
+Revisions :
+  - heiher/hev-socks5-tunnel : 3911f79434d9a27c3ae4e6e07df5cefe2c3d5c70 (MIT)
+  - heiher/hev-socks5-core   : ee0f24505d344f14b14624fa2249e6ccfaed138b (MIT)
+  - heiher/hev-task-system   : b1afa0e21fb4ed5a69560e78e54baf0efdebe171 (MIT)
+  - heiher/yaml              : efa36117a8646d26d12b58e05bac472d7854a70d (MIT)
+  - heiher/lwip              : 8c69dfbe537835d5f2a5fd8c08c859f667b108ea (BSD-3-Clause)
+License   : MIT (HEV / yaml) and BSD-3-Clause (lwIP)
+
+HEV / yaml MIT Notice:
+
+  Copyright (c) 2022 hev
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+lwIP BSD-3-Clause Notice:
+
+  Copyright (c) 2001, 2002 Swedish Institute of Computer Science.
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without modification,
+  are permitted provided that the following conditions are met:
+
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. The name of the author may not be used to endorse or promote products
+     derived from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED
+  WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
+  SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
+  OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
+  IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+  OF SUCH DAMAGE.
+
+(Per-file lwIP/HEV copyright notices can also be regenerated deterministically
+from the source repository via `tools/product/hev-notices.py`.)
+
+-------------------------------------------------------------------------------
+4. Mbed TLS (QUIC Initial Crypto & TLS 1.2 DoT/DoH Client Profile)
+-------------------------------------------------------------------------------
+Component : Mbed TLS (`mbedtls-3.6.7`)
+Source    : https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2
+Repo Dir  : third_party/mbedtls/
+License   : Apache-2.0 OR GPL-2.0-or-later (used by Sakamoto under Apache-2.0)
+
+Upstream Mbed TLS files are retained unmodified and statically compiled into
+`product_core_plugin.so` with private symbol visibility. On Debian/Ubuntu
+systems, the complete Apache-2.0 license text is available at
+`/usr/share/common-licenses/Apache-2.0`.
+
+-------------------------------------------------------------------------------
+5. c-ares (Wire-Only DNS Record Parser/Encoder)
+-------------------------------------------------------------------------------
+Component : c-ares `v1.34.8`
+Source    : https://github.com/c-ares/c-ares
+Revision  : commit c7a3138dcfe3bb0eaaf10c0c24c36dc66dc790ab
+Repo Dir  : third_party/cares/
+License   : MIT
+
+Original notice (`third_party/cares/upstream/LICENSE.md`):
+
+  MIT License
+
+  Copyright (c) 1998 Massachusetts Institute of Technology
+  Copyright (c) 2007 - 2023 Daniel Stenberg with many contributors, see AUTHORS
+  file.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice (including the next
+  paragraph) shall be included in all copies or substantial portions of the
+  Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+-------------------------------------------------------------------------------
+6. Valkey / Redis Rax (Domain Matcher Radix Tree)
+-------------------------------------------------------------------------------
+Component : Rax (`src/rax.c`, `rax.h`, `rax_malloc.h`, `serverassert.h`)
+Source    : Valkey commit 05a9c29c62538519d870d6512978f80ac58a758f
+Repo Dir  : third_party/rax/
+License   : BSD-3-Clause
+
+Original notice (`third_party/rax/LICENSE`):
+
+  Rax -- A radix tree implementation.
+  Version 1.2 -- 7 February 2019
+
+  Copyright (c) 2017-2019, Redis Ltd.
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of Redis nor the names of its contributors may be used
+      to endorse or promote products derived from this software without
+      specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+7. libprotoident (Application Protocol Identification)
+-------------------------------------------------------------------------------
+Component : libprotoident
+Source    : https://github.com/LibtraceTeam/libprotoident
+Revision  : commit 97a8efecd257ec09f652374399f27b3a65db7d0a
+Repo Dir  : third_party/libprotoident/
+Copyright : University of Waikato WAND Group and contributors
+License   : LGPL-3.0-or-later
+
+`libprotoident` is statically linked into `product_core_plugin.so` with only
+the minimal `SAKAMOTO_LPI_FEATURES_ONLY` adaptation (omitting the libtrace
+packet adapter while keeping upstream protocol detectors intact). Because
+Sakamoto Firewall is distributed as complete AGPL-3.0-only source code along
+with the pinned `third_party/libprotoident/` tree and CMake build scripts,
+recipients may modify and rebuild/relink `libprotoident` in full compliance
+with LGPL-3.0-or-later. On Debian/Ubuntu systems, the complete LGPL-3.0 text is
+located at `/usr/share/common-licenses/LGPL-3`.
+
+-------------------------------------------------------------------------------
+8. Longbridge NSH (Native Shell UI Framework)
+-------------------------------------------------------------------------------
+Component : Longbridge NSH (`nsh-base`, `nsh-core`, `nsh-engine`, `nsh-macros`,
+            `nsh-platform-linux`, `nsh-updater`)
+Source    : https://github.com/longbridge/nsh
+Version   : v0.6.1 (commit 2f51d8611677c8a6bbad937b39756e8d0cc45350)
+Binary    : /usr/bin/sakamoto-ui-linux
+License   : Apache-2.0
+
+Licensed under the Apache License, Version 2.0. On Debian/Ubuntu systems, the
+complete Apache-2.0 text is located at `/usr/share/common-licenses/Apache-2.0`.
+
+-------------------------------------------------------------------------------
+9. Bundled Rust Crates and SQLite Notice Policy
+-------------------------------------------------------------------------------
+Binaries  : /usr/bin/sakamoto-product-core-host, /usr/bin/sakamoto-ui-linux
+Lockfiles : Cargo.lock, crates/sakamoto-ui-linux/Cargo.lock
+
+All direct and transitive Rust crate dependencies are version- and checksum-
+pinned in `Cargo.lock` and `crates/sakamoto-ui-linux/Cargo.lock` and built
+offline with `--locked`:
+
+  - `rusqlite` 0.38.0 / `libsqlite3-sys` 0.36.0 (MIT) bundling SQLite
+    (Public Domain / SQLite Blessing) for local rule & observation persistence.
+  - `serde` / `serde_json` / `idna` / `libc` (MIT OR Apache-2.0) and ICU4X
+    tables (`Unicode-3.0`); complete verbatim notices for the configuration-
+    import crate closure are archived in `third_party/rust-import/NOTICE.txt`.
+  - `gtk4` / `gtk4-sys` / `glib` / `gio` / `pango` / `cairo-rs` (`gtk-rs`, MIT)
+    linking dynamically to system GTK4/GLib/Pango/Cairo libraries on Debian 13
+    and Ubuntu 26.04 LTS.
+  - Transitive Rust crates in the locked dependency graph are under permissive
+    licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`,
+    `Unicode-3.0`, `Zlib`, `CC0-1.0`, `CDLA-Permissive-2.0`, `Unlicense`)
+    compatible with `AGPL-3.0-only`. Full crate-level metadata is auditable
+    offline from the source repository via `cargo metadata --offline --locked`.

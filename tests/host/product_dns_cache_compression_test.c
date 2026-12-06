@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Full messages enter the public proxy; unsafe wire is delivered exactly and
  * must take the real upstream path again. Legal nested compression still hits. */
 #define main dns_cache_behavior_suite

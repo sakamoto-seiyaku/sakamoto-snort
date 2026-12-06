@@ -174,6 +174,8 @@ install -m 0644 "${REPO_ROOT}/LICENSE" \
   "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/LICENSE"
 install -m 0644 "${DEB_SRC_DIR}/copyright" \
   "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/copyright"
+install -m 0644 "${DEB_SRC_DIR}/THIRD_PARTY_NOTICES" \
+  "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES"
 
 # Compute exact minimum libc6 version from all packaged ELFs (never below LIBC_MIN_FLOOR).
 LIBC_MIN="$(python3 - "${LIBC_MIN_FLOOR}" \
