@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Persistent real Product API session: avoids VAPI client registration while
  * a packet reader is deliberately held. Never writes the source file itself. */
 #include "sakamoto_product_core_ffi.h"

@@ -10,17 +10,6 @@ Comment:
 Files: *
 Copyright: 2026 Sakamoto Project Contributors
 License: AGPL-3.0-only
- This program is free software: you can redistribute it and/or modify
- it under the terms of the GNU Affero General Public License, version 3
- only, as published by the Free Software Foundation.
- .
- This program is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- GNU Affero General Public License for more details.
- .
- The complete text of the GNU Affero General Public License, Version 3,
- is installed at `/usr/share/doc/sakamoto-firewall/LICENSE'.
 
 Files: src/product/vpp/product_flow_tcp.c src/product/NOTICE.tcp
 Copyright:
@@ -34,7 +23,7 @@ Comment:
  lib/conntrack-tcp.c). Original BSD-2-Clause notice is preserved verbatim in
  `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES'.
 
-Files: usr/lib/sakamoto/vpp/*
+Files: usr/lib/sakamoto/vpp/bin/vpp usr/lib/sakamoto/vpp/lib/lib*.so*
 Copyright: FD.io VPP Contributors
 License: Apache-2.0
 Comment:
@@ -43,6 +32,17 @@ Comment:
  core patches (`src/product/vpp/patches/core/`). Full Apache-2.0 license text
  on Debian systems is available at `/usr/share/common-licenses/Apache-2.0' and
  summarized in `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES'.
+
+Files:
+ usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so
+ usr/lib/sakamoto/vpp/share/vpp/api/plugins/product_core.api.json
+Copyright: 2026 Sakamoto Project Contributors
+License: AGPL-3.0-only
+Comment:
+ Sakamoto-authored VPP plugin and API schema compiled under AGPL-3.0-only,
+ incorporating `product_flow_tcp.c` (BSD-2-Clause) and statically linking
+ pinned third-party dependencies (`third_party/hev`, `third_party/mbedtls`,
+ `third_party/cares`, `third_party/rax`, and `third_party/libprotoident`).
 
 Files: third_party/hev/*
 Copyright:
@@ -93,7 +93,7 @@ Copyright:
  2026 Sakamoto Project Contributors
  Longbridge NSH Contributors
  Rust Crate Dependency Contributors
-License: AGPL-3.0-only and Apache-2.0 and MIT and Unicode-3.0 and BSL-1.0
+License: AGPL-3.0-only and Apache-2.0 and MIT and BSD-3-Clause and Unicode-3.0 and Zlib
 Comment:
  Sakamoto Rust crates are licensed under AGPL-3.0-only. Compiled binaries
  statically link Longbridge NSH (`v0.6.1`, `Apache-2.0`), `rusqlite` /
@@ -101,6 +101,14 @@ Comment:
  recorded in `Cargo.lock` and `crates/sakamoto-ui-linux/Cargo.lock`. See
  `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES' for the complete notice
  policy.
+
+License: AGPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it under
+ the terms of the GNU Affero General Public License, version 3 only, as
+ published by the Free Software Foundation.
+ .
+ The complete text of the GNU Affero General Public License, Version 3, is
+ installed at `/usr/share/doc/sakamoto-firewall/LICENSE'.
 
 License: BSD-2-Clause
  Redistribution and use in source and binary forms, with or without
@@ -184,3 +192,16 @@ License: LGPL-3.0-or-later
  .
  On Debian and Ubuntu systems, the complete text of the GNU Lesser General
  Public License, Version 3, can be found in `/usr/share/common-licenses/LGPL-3'.
+
+License: Unicode-3.0
+ Applies to ICU4X and Unicode data crates (Copyright Unicode, Inc.) used in
+ locked Rust builds; grants permission to copy, modify, and distribute under
+ the Unicode License v3. The verbatim Unicode License v3 notice is preserved
+ in `third_party/rust-import/NOTICE.txt` and referenced from
+ `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES'.
+
+License: Zlib
+ Applies to locked Rust crates licensed under the zlib License (such as
+ `foldhash`, `slotmap`, and `zlib-rs`), permitting use, modification, and
+ redistribution provided origin is not misrepresented and altered source
+ versions are plainly marked.

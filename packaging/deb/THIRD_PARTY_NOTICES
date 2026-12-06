@@ -288,6 +288,6 @@ offline with `--locked`:
     and Ubuntu 26.04 LTS.
   - Transitive Rust crates in the locked dependency graph are under permissive
     licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`,
-    `Unicode-3.0`, `BSL-1.0`, `Zlib`, `Unlicense`) compatible with
-    `AGPL-3.0-only`. Full crate-level metadata is auditable offline from the
-    source repository via `cargo metadata --offline --locked`.
+    `Unicode-3.0`, `Zlib`, `CC0-1.0`, `CDLA-Permissive-2.0`, `Unlicense`)
+    compatible with `AGPL-3.0-only`. Full crate-level metadata is auditable
+    offline from the source repository via `cargo metadata --offline --locked`.

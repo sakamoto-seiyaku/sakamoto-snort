@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * Diagnostic endpoint: real UDP datagrams, one send per nonce, no graph API. */
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>

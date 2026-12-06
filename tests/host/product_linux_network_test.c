@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Controlled syscall/parser tests, NOT real platform-category evidence. */
 #include <assert.h>
 #include <stdarg.h>

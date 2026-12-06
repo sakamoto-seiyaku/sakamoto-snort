@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Fault retained bytes after a valid public insertion. No production mutation
  * API is added. Both eligibility and mature-codec failures must use upstream. */
 #include "../../src/product/vpp/product_dns_proxy.c"

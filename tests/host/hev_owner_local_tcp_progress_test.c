@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Public owner-step progress contract, reusing only the independent raw client. */
 #define main existing_local_tcp_cases
 #include "hev_owner_local_tcp_test.c"

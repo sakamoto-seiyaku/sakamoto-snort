@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #include "hev-owner.h"
 #include "lwip/inet_chksum.h"
 #include <arpa/inet.h>

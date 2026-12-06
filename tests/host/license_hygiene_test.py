@@ -2,14 +2,16 @@
 """Deterministic host license hygiene guard for Sakamoto (SAKAMOTO-361).
 
 Enforces:
-1. Own-authored tracked files under src/, crates/, app/, packaging/, tools/
-   (outside explicit third-party allowlist) carry no Apache-2.0 SPDX/license
-   header and use AGPL-3.0-only whenever an SPDX identifier is present.
+1. Own-authored tracked files under src/, crates/, app/, packaging/, tools/,
+   tests/ (outside explicit third-party allowlist) carry no Apache-2.0
+   SPDX/license header and use AGPL-3.0-only (no compound expressions) whenever
+   an SPDX identifier is present.
 2. Explicit third-party allowlist files exist and preserve upstream licenses.
 3. Root LICENSE is GNU AGPL v3, root Cargo.toml and every crate Cargo.toml
    under crates/ resolve to AGPL-3.0-only.
-4. DEB packaging copyright, THIRD_PARTY_NOTICES, build-deb.sh installation,
-   and container verification remain complete and aligned.
+4. DEB packaging copyright (DEP-5 completeness & stanza accuracy),
+   THIRD_PARTY_NOTICES, build-deb.sh installation, and container verification
+   remain complete and aligned.
 """
 
 from __future__ import annotations
@@ -23,14 +25,16 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-OWN_CODE_ROOTS = ("src/", "crates/", "app/", "packaging/", "tools/")
+OWN_CODE_ROOTS = ("src/", "crates/", "app/", "packaging/", "tools/", "tests/")
 EXCLUDED_PATH_SEGMENTS = frozenset({"archive", "experiments", "third_party", "vendor"})
 EXPECTED_LICENSE = "AGPL-3.0-only"
 
-SPDX_LINE_RE = re.compile(r"SPDX-License-Identifier:\s*([^\s*]+)")
+# Assemble tag dynamically so this guard file can scan itself under tests/
+# without self-exemption or matching its own test-fixture string literals.
+SPDX_TAG = "SPDX-License-" + "Identifier"
+SPDX_LINE_RE = re.compile(rf"{SPDX_TAG}:\s*(.+?)(?:\s*(?:\*/|-->)\s*)?$")
 APACHE_HEADER_RE = re.compile(
-    r"(?:Licensed under the Apache License,\s*Version\s*2\.0|"
-    r"SPDX-License-Identifier:\s*Apache-2\.0)",
+    r"Licensed under the Apache License,\s*Version\s*2\.0",
     re.IGNORECASE,
 )
 
@@ -39,48 +43,48 @@ APACHE_HEADER_RE = re.compile(
 THIRD_PARTY_ALLOWLIST: dict[str, dict[str, tuple[str, ...]]] = {
     "src/product/vpp/product_flow_tcp.c": {
         "required": (
-            "/* SPDX-License-Identifier: BSD-2-Clause */",
+            f"/* {SPDX_TAG}: BSD-2-Clause */",
             "Copyright (c) 2015, 2016 Nicira, Inc.",
             "lib/conntrack-tcp.c (v3.1.0)",
         ),
         "forbidden": (
-            "SPDX-License-Identifier: AGPL-3.0",
-            "SPDX-License-Identifier: Apache-2.0",
+            f"{SPDX_TAG}: AGPL-3.0",
+            f"{SPDX_TAG}: Apache-2.0",
         ),
     },
     "src/product/NOTICE.tcp": {
         "required": (
-            "/* SPDX-License-Identifier: BSD-2-Clause */",
+            f"/* {SPDX_TAG}: BSD-2-Clause */",
             "Open vSwitch v3.1.0",
             "Copyright (c) 2015, 2016 Nicira, Inc.",
         ),
         "forbidden": (
-            "SPDX-License-Identifier: AGPL-3.0",
-            "SPDX-License-Identifier: Apache-2.0",
+            f"{SPDX_TAG}: AGPL-3.0",
+            f"{SPDX_TAG}: Apache-2.0",
         ),
     },
     "packaging/deb/THIRD_PARTY_NOTICES": {
         # Quotes verbatim upstream OVS BSD-2-Clause notice alongside third-party
         # dependency notices installed into /usr/share/doc/sakamoto-firewall/.
         "required": (
-            "/* SPDX-License-Identifier: BSD-2-Clause */",
+            f"/* {SPDX_TAG}: BSD-2-Clause */",
             "Open vSwitch v3.1.0",
             "Copyright (c) 2015, 2016 Nicira, Inc.",
         ),
         "forbidden": (
-            "SPDX-License-Identifier: Apache-2.0",
+            f"{SPDX_TAG}: Apache-2.0",
         ),
     },
     "src/product/vpp/android/patches/0007-svm-android-file-backend.patch": {
         # Unified diff patching upstream FD.io VPP (Apache-2.0) src/svm/;
         # hashed by src/product/vpp/android/apply-profile.sh (patchSeriesSha256).
         "required": (
-            "+/* SPDX-License-Identifier: Apache-2.0 */",
+            f"+/* {SPDX_TAG}: Apache-2.0 */",
             "+++ b/src/svm/svm_android_file.c",
             "+++ b/src/svm/svm_android_file.h",
         ),
         "forbidden": (
-            "SPDX-License-Identifier: AGPL-3.0",
+            f"{SPDX_TAG}: AGPL-3.0",
         ),
     },
 }
@@ -123,13 +127,11 @@ def check_source_spdx_headers(repo_root: Path, tracked_files: list[str]) -> list
                 ident = match.group(1).strip()
                 if ident != EXPECTED_LICENSE:
                     errors.append(
-                        f"{rel_path}:{lineno}: unexpected SPDX-License-Identifier "
+                        f"{rel_path}:{lineno}: unexpected {SPDX_TAG} "
                         f"{ident!r} (expected {EXPECTED_LICENSE!r})"
                     )
 
         for lineno, line in enumerate(lines[:30], 1):
-            if "SPDX-License-Identifier:" in line:
-                continue
             if APACHE_HEADER_RE.search(line):
                 errors.append(
                     f"{rel_path}:{lineno}: Apache-2.0 license header found in own-authored file"
@@ -215,6 +217,31 @@ def check_root_license_and_cargo_manifests(repo_root: Path) -> list[str]:
     return errors
 
 
+def _parse_dep5_stanzas(copyright_text: str) -> list[dict[str, str]]:
+    stanzas: list[dict[str, str]] = []
+    for raw_block in re.split(r"\n\s*\n", copyright_text.strip()):
+        if not raw_block.strip():
+            continue
+        fields: dict[str, str] = {}
+        current_key: str | None = None
+        for line in raw_block.splitlines():
+            if line.startswith((" ", "\t")):
+                if current_key is not None:
+                    fields[current_key] = fields[current_key] + "\n" + line
+            elif ":" in line:
+                key, value = line.split(":", 1)
+                current_key = key.strip()
+                fields[current_key] = value.strip()
+        if fields:
+            stanzas.append(fields)
+    return stanzas
+
+
+def _split_dep5_license_tokens(license_first_line: str) -> list[str]:
+    tokens = re.split(r"\s+(?:and|or)\s+", license_first_line.strip(), flags=re.IGNORECASE)
+    return [tok.strip() for tok in tokens if tok.strip()]
+
+
 def check_deb_third_party_notices(repo_root: Path) -> list[str]:
     errors: list[str] = []
 
@@ -231,12 +258,55 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
             errors.append("packaging/deb/copyright: missing DEP-5 Format header")
         if "License: AGPL-3.0-only" not in copyright_text:
             errors.append("packaging/deb/copyright: missing License: AGPL-3.0-only")
-        if "any later version" in copyright_text.lower():
+        if "Files: usr/lib/sakamoto/vpp/*" in copyright_text:
             errors.append(
-                "packaging/deb/copyright: contains 'any later version' inconsistent with AGPL-3.0-only"
+                "packaging/deb/copyright: overbroad 'Files: usr/lib/sakamoto/vpp/*' "
+                "misattributes Sakamoto's product_core_plugin.so to FD.io VPP"
             )
+
+        stanzas = _parse_dep5_stanzas(copyright_text)
+        standalone_licenses: set[str] = set()
+        referenced_without_body: set[str] = set()
+
+        for stanza in stanzas:
+            lic_field = stanza.get("License")
+            if not lic_field:
+                continue
+            lic_lines = lic_field.splitlines()
+            short_expr = lic_lines[0].strip()
+            has_body = len(lic_lines) > 1
+            if "Files" not in stanza:
+                if has_body:
+                    standalone_licenses.add(short_expr)
+                else:
+                    errors.append(
+                        f"packaging/deb/copyright: standalone License stanza {short_expr!r} has no body"
+                    )
+            else:
+                if not has_body:
+                    for tok in _split_dep5_license_tokens(short_expr):
+                        referenced_without_body.add(tok)
+
+            # Scope "any later version" prohibition strictly to AGPL-3.0 stanzas
+            # (never flagging LGPL-3.0-or-later, while catching wrapped newlines).
+            is_agpl_stanza = (
+                stanza.get("Files") == "*"
+                or short_expr.startswith("AGPL-3.0")
+            )
+            if is_agpl_stanza and re.search(r"any\s+later\s+version", lic_field, re.IGNORECASE):
+                errors.append(
+                    f"packaging/deb/copyright: AGPL stanza ({short_expr!r}) contains "
+                    "'any later version' inconsistent with AGPL-3.0-only"
+                )
+
+        for tok in sorted(referenced_without_body - standalone_licenses):
+            errors.append(
+                f"packaging/deb/copyright: missing standalone 'License: {tok}' paragraph"
+            )
+
         for marker in (
             "product_flow_tcp.c",
+            "product_core_plugin.so",
             "BSD-2-Clause",
             "FD.io VPP",
             "Apache-2.0",
@@ -304,7 +374,9 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
                     f"packaging/deb/build-deb.sh: missing install target {required_snippet!r}"
                 )
 
-    if verify_deb_path.is_file():
+    if not verify_deb_path.is_file():
+        errors.append("packaging/deb/verify-deb-in-container.sh: missing file")
+    else:
         verify_deb_text = verify_deb_path.read_text(encoding="utf-8")
         if "./usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES" not in verify_deb_text:
             errors.append(
@@ -349,11 +421,22 @@ class LicenseGuardNegativeTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
 
-    def test_rejects_synthetic_apache2_spdx_and_boilerplate_header(self) -> None:
+    def test_rejects_synthetic_apache2_compound_spdx_and_boilerplate_header(self) -> None:
         bad_spdx = self.tmp / "src" / "product" / "vpp" / "synthetic_bad.c"
         bad_spdx.parent.mkdir(parents=True)
         bad_spdx.write_text(
-            "/* SPDX-License-Identifier: Apache-2.0 */\nint x(void) { return 0; }\n",
+            f"/* {SPDX_TAG}: Apache-2.0 */\nint x(void) {{ return 0; }}\n",
+            encoding="utf-8",
+        )
+        bad_compound_or = self.tmp / "src" / "product" / "vpp" / "synthetic_or.c"
+        bad_compound_or.write_text(
+            f"/* {SPDX_TAG}: AGPL-3.0-only OR Apache-2.0 */\nint o(void) {{ return 0; }}\n",
+            encoding="utf-8",
+        )
+        bad_compound_and = self.tmp / "tests" / "host" / "synthetic_and.c"
+        bad_compound_and.parent.mkdir(parents=True)
+        bad_compound_and.write_text(
+            f"/* {SPDX_TAG}: AGPL-3.0-only AND MIT */\nint a(void) {{ return 0; }}\n",
             encoding="utf-8",
         )
         bad_boilerplate = self.tmp / "tools" / "synthetic_boilerplate.py"
@@ -364,14 +447,14 @@ class LicenseGuardNegativeTest(unittest.TestCase):
         )
         good_file = self.tmp / "src" / "product" / "vpp" / "synthetic_good.c"
         good_file.write_text(
-            "/* SPDX-License-Identifier: AGPL-3.0-only */\nint y(void) { return 1; }\n",
+            f"/* {SPDX_TAG}: AGPL-3.0-only */\nint y(void) {{ return 1; }}\n",
             encoding="utf-8",
         )
         # Archive/experiments paths are excluded from the own-code guard.
         archived_file = self.tmp / "tools" / "archive" / "old.c"
         archived_file.parent.mkdir(parents=True)
         archived_file.write_text(
-            "/* SPDX-License-Identifier: Apache-2.0 */\n",
+            f"/* {SPDX_TAG}: Apache-2.0 */\n",
             encoding="utf-8",
         )
 
@@ -379,20 +462,24 @@ class LicenseGuardNegativeTest(unittest.TestCase):
             self.tmp,
             [
                 "src/product/vpp/synthetic_bad.c",
+                "src/product/vpp/synthetic_or.c",
+                "tests/host/synthetic_and.c",
                 "tools/synthetic_boilerplate.py",
                 "src/product/vpp/synthetic_good.c",
                 "tools/archive/old.c",
             ],
         )
-        self.assertEqual(len(errors), 2, f"expected exactly 2 errors, got: {errors}")
+        self.assertEqual(len(errors), 4, f"expected exactly 4 errors, got: {errors}")
         self.assertTrue(any("synthetic_bad.c" in e for e in errors), errors)
+        self.assertTrue(any("synthetic_or.c" in e for e in errors), errors)
+        self.assertTrue(any("synthetic_and.c" in e for e in errors), errors)
         self.assertTrue(any("synthetic_boilerplate.py" in e for e in errors), errors)
 
     def test_rejects_overwritten_third_party_allowlist_file(self) -> None:
         tcp_file = self.tmp / "src" / "product" / "vpp" / "product_flow_tcp.c"
         tcp_file.parent.mkdir(parents=True)
         tcp_file.write_text(
-            "/* SPDX-License-Identifier: AGPL-3.0-only */\n",
+            f"/* {SPDX_TAG}: AGPL-3.0-only */\n",
             encoding="utf-8",
         )
         errors = check_third_party_allowlist(self.tmp)
@@ -432,12 +519,21 @@ class LicenseGuardNegativeTest(unittest.TestCase):
         self.assertTrue(any("crates/a/Cargo.toml" in e for e in errors), errors)
         self.assertTrue(any("crates/b/Cargo.toml: missing [package].license" in e for e in errors), errors)
 
-    def test_rejects_missing_deb_notices_and_installer_wiring(self) -> None:
+    def test_rejects_missing_deb_notices_wrapped_agpl_later_and_missing_verify_script(self) -> None:
         deb_dir = self.tmp / "packaging" / "deb"
         deb_dir.mkdir(parents=True)
         (deb_dir / "copyright").write_text(
-            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
-            "Files: *\nLicense: AGPL-3.0\n or (at your option) any later version.\n",
+            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\n"
+            "Files: *\n"
+            "Copyright: 2026 Sakamoto\n"
+            "License: AGPL-3.0-only\n"
+            " or (at your option) any\n"
+            " later version.\n\n"
+            "Files: crates/a/*\n"
+            "Copyright: Example\n"
+            "License: AGPL-3.0-only and Unicode-3.0\n\n"
+            "License: LGPL-3.0-or-later\n"
+            " Version 3 or any later version.\n",
             encoding="utf-8",
         )
         (deb_dir / "build-deb.sh").write_text(
@@ -447,9 +543,24 @@ class LicenseGuardNegativeTest(unittest.TestCase):
 
         errors = check_deb_third_party_notices(self.tmp)
         self.assertTrue(any("THIRD_PARTY_NOTICES: missing file" in e for e in errors), errors)
-        self.assertTrue(any("any later version" in e for e in errors), errors)
+        self.assertTrue(
+            any("AGPL stanza" in e and "any later version" in e for e in errors),
+            errors,
+        )
+        self.assertFalse(
+            any("LGPL-3.0-or-later" in e and "any later version" in e for e in errors),
+            f"LGPL-3.0-or-later should not be flagged for 'any later version': {errors}",
+        )
+        self.assertTrue(
+            any("missing standalone 'License: Unicode-3.0' paragraph" in e for e in errors),
+            errors,
+        )
         self.assertTrue(
             any("build-deb.sh: missing install target '/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES'" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("verify-deb-in-container.sh: missing file" in e for e in errors),
             errors,
         )
 

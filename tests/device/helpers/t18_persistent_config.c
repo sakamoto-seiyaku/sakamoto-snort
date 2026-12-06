@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Test-only persistent Product VAPI client. The first connect happens before
  * the reader hold; subsequent complete list replacements use that session. */
 #include "sakamoto_product_abi.h"

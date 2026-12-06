@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Real TLS/socket IO below the existing source-linked Adapter fixture. The
  * host's SO_MARK and raw return are controlled platform dependencies. */
 #include <poll.h>

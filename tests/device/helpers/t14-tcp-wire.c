@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: AGPL-3.0-only
  * Independent test TCP sender. Real kernel endpoint receives every accepted
  * stream. Deliberate segment ordering/duplication is external to Product. */
 #define _GNU_SOURCE

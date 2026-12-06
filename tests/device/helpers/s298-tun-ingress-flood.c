@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Keep a real TUN read lane ready while Product UDP returns complete. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

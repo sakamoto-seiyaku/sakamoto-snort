@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Host acceptance only: stop a real Rust consumer after a partial snapshot
  * write. This interposes libc, not Product logic, and never runs on VPP. */
 #define _GNU_SOURCE

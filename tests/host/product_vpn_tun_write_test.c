@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Exercise the one-attempt VPN write seam against real nonblocking fds. */
 #define _GNU_SOURCE
 #include "product_vpn_tun_write.h"

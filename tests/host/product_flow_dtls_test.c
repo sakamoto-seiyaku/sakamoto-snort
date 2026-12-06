@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_flow_entry.h"
 #include "product_l4_policy.h"
 #include "product_protocol_catalog.h"

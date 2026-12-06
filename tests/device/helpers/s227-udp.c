@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Independent retained UDP sockets with real, monotonic scheduled sends.
  * No Product library, owner hash, flow handle, synthetic clock or packet API. */
 #define _GNU_SOURCE
