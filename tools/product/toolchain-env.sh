@@ -3,10 +3,6 @@
 # Can be sourced by shell entrypoints or invoked directly with --print-* flags
 # by Python helpers so all entrypoints share one resolver.
 
-_sakamoto_legacy_android_sdk="/home/js/.local/share/android-sdk"
-_sakamoto_legacy_android_ndk="/home/js/.local/share/android-sdk/ndk/29.0.14206865"
-_sakamoto_legacy_build_tools="/home/js/.local/share/android-sdk/build-tools/36.0.0"
-
 _sakamoto_pick_highest_dir() {
   local parent="$1"
   local required_rel="${2:-}"
@@ -53,7 +49,6 @@ sakamoto_resolve_android_sdk_root() {
     "${HOME:-}/Android/Sdk"
     "/opt/android-sdk"
     "/usr/lib/android-sdk"
-    "$_sakamoto_legacy_android_sdk"
   )
   for candidate in "${candidates[@]}"; do
     [[ -n "$candidate" && -d "$candidate" ]] || continue
@@ -93,11 +88,8 @@ sakamoto_resolve_android_ndk_root() {
     return 1
   fi
 
-  local sdk_root=""
-  if sdk_root="$(sakamoto_resolve_android_sdk_root 2>/dev/null)"; then
-    :
-  fi
-  sdk_root="${ANDROID_SDK_ROOT:-}"
+  sakamoto_resolve_android_sdk_root 2>/dev/null || true
+  local sdk_root="${ANDROID_SDK_ROOT:-}"
 
   local found=""
   if [[ -n "$sdk_root" ]]; then
@@ -115,12 +107,6 @@ sakamoto_resolve_android_ndk_root() {
 
   if found="$(_sakamoto_pick_highest_dir "/opt" "build/cmake/android.toolchain.cmake")"; then
     ANDROID_NDK_ROOT="$found"
-    export ANDROID_NDK_ROOT
-    return 0
-  fi
-
-  if [[ -f "$_sakamoto_legacy_android_ndk/build/cmake/android.toolchain.cmake" ]]; then
-    ANDROID_NDK_ROOT="$_sakamoto_legacy_android_ndk"
     export ANDROID_NDK_ROOT
     return 0
   fi
@@ -155,12 +141,6 @@ sakamoto_resolve_android_build_tools() {
       export SAKAMOTO_ANDROID_BUILD_TOOLS
       return 0
     fi
-  fi
-
-  if [[ -d "$_sakamoto_legacy_build_tools" ]]; then
-    SAKAMOTO_ANDROID_BUILD_TOOLS="$_sakamoto_legacy_build_tools"
-    export SAKAMOTO_ANDROID_BUILD_TOOLS
-    return 0
   fi
 
   echo "Android build-tools not found: set SAKAMOTO_ANDROID_BUILD_TOOLS or ANDROID_SDK_ROOT." >&2
@@ -217,10 +197,15 @@ sakamoto_resolve_android_jar() {
     printf '%s\n' "$found/android.jar"
     return 0
   fi
-  if [[ -f "/home/js/android/lineage/prebuilts/sdk/36/public/android.jar" ]]; then
-    printf '%s\n' "/home/js/android/lineage/prebuilts/sdk/36/public/android.jar"
-    return 0
-  fi
+  local jar_cand
+  for jar_cand in \
+    "${ANDROID_BUILD_TOP:-}/prebuilts/sdk/36/public/android.jar" \
+    "${HOME:-}/android/lineage/prebuilts/sdk/36/public/android.jar"; do
+    if [[ -n "$jar_cand" && -f "$jar_cand" ]]; then
+      printf '%s\n' "$jar_cand"
+      return 0
+    fi
+  done
   echo "android.jar not found under ${ANDROID_SDK_ROOT:-unset}/platforms; set SAKAMOTO_ANDROID_JAR or ANDROID_SDK_ROOT." >&2
   return 1
 }
@@ -236,8 +221,7 @@ sakamoto_resolve_android_debug_signing_file() {
   local candidate
   for candidate in \
     "${ANDROID_BUILD_TOP:-}/build/make/target/product/security/$filename" \
-    "${HOME:-}/android/lineage/build/make/target/product/security/$filename" \
-    "/home/js/android/lineage/build/make/target/product/security/$filename"; do
+    "${HOME:-}/android/lineage/build/make/target/product/security/$filename"; do
     if [[ -n "$candidate" && -f "$candidate" ]]; then
       printf '%s\n' "$candidate"
       return 0
@@ -263,15 +247,32 @@ sakamoto_resolve_ndk_llvm_bin() {
   return 1
 }
 
-_sakamoto_python_has_ply() {
+_sakamoto_resolve_python_executable() {
   local py="$1"
-  [[ -n "$py" && -x "$py" ]] || return 1
+  [[ -n "$py" ]] || return 1
+  if [[ "$py" == */* ]]; then
+    [[ -x "$py" && ! -d "$py" ]] || return 1
+    printf '%s\n' "$py"
+    return 0
+  fi
+  local resolved=""
+  resolved="$(command -v -- "$py" 2>/dev/null)" || return 1
+  [[ -x "$resolved" && ! -d "$resolved" ]] || return 1
+  printf '%s\n' "$resolved"
+}
+
+_sakamoto_python_has_ply() {
+  local py=""
+  py="$(_sakamoto_resolve_python_executable "$1")" || return 1
   PYTHONDONTWRITEBYTECODE=1 "$py" -B -c "import ply" >/dev/null 2>&1
 }
 
 sakamoto_resolve_python_with_ply() {
   if [[ -n "${SAKAMOTO_PYTHON:-}" ]]; then
-    if _sakamoto_python_has_ply "$SAKAMOTO_PYTHON"; then
+    local resolved_py=""
+    if resolved_py="$(_sakamoto_resolve_python_executable "$SAKAMOTO_PYTHON")" && \
+        _sakamoto_python_has_ply "$resolved_py"; then
+      SAKAMOTO_PYTHON="$resolved_py"
       export SAKAMOTO_PYTHON
       return 0
     fi

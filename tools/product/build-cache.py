@@ -7,15 +7,19 @@ Manages bounded named per-checkout build slots under
 instead of spawning unbounded hash-keyed build trees.
 """
 import argparse
+from contextlib import contextmanager
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 
 CACHE_SCHEMA = "sakamoto-product-build-cache/v2"
 CACHE_MARKER_NAME = ".sakamoto-product-build-cache"
+INIT_LOCK_NAME = ".cache-v2-init.lock"
 MANIFEST_NAME = "flavor-manifest.json"
 LEGACY_CACHE_DIR_NAME = "product-build-cache"
 
@@ -49,17 +53,83 @@ def reject_symlinks_under(base: Path, target: Path) -> None:
             fail(f"refusing symlink in build cache path: {cur}")
 
 
-def resolve_non_symlink_path(raw: str, label: str) -> Path:
+def resolve_repo_root(raw: str) -> Path:
     path = Path(raw)
+    if ".." in path.parts:
+        fail(f"refusing '..' component in repo_root: {raw}")
     if not path.is_absolute():
-        path = (Path.cwd() / path)
-    # Check existing prefix components for symlinks on the target leaf/parents under its root.
+        path = Path.cwd() / path
+    if path.is_symlink():
+        fail(f"refusing symlink in repo_root: {path}")
+    return path.resolve()
+
+
+def resolve_non_symlink_path(raw: str, label: str, repo_root: Path | None = None) -> Path:
+    path = Path(raw)
+    if ".." in path.parts:
+        fail(f"refusing '..' component in {label}: {raw}")
+    if not path.is_absolute():
+        path = (repo_root if repo_root is not None else Path.cwd()) / path
+    if path.is_symlink():
+        fail(f"refusing symlink in {label}: {path}")
+    if repo_root is not None:
+        try:
+            rel = path.relative_to(repo_root)
+        except ValueError:
+            # Outside repo_root; check leaf and immediate parents without failing on mount symlinks above repo_root.
+            probe = Path(path.anchor)
+            for part in path.parts[1:]:
+                probe = probe / part
+                if probe.is_symlink():
+                    fail(f"refusing symlink in {label}: {probe}")
+            return path
+        cur = repo_root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                fail(f"refusing symlink in {label}: {cur}")
+        return path
     probe = Path(path.anchor)
     for part in path.parts[1:]:
         probe = probe / part
         if probe.is_symlink():
             fail(f"refusing symlink in {label}: {probe}")
-    return Path(os.path.normpath(str(path)))
+    return path
+
+
+def open_secure_lock_fd(lock_path: Path, label: str) -> int:
+    if lock_path.is_symlink():
+        fail(f"refusing symlink {label}: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            fail(f"refusing symlink {label}: {lock_path}")
+        fail(f"cannot open {label} {lock_path}: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"refusing non-regular {label}: {lock_path}")
+        if st.st_uid != os.getuid():
+            fail(f"refusing {label} owned by uid {st.st_uid} (expected {os.getuid()}): {lock_path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextmanager
+def hold_secure_flock(lock_path: Path, label: str):
+    fd = open_secure_lock_fd(lock_path, label)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def paths_overlap(a: Path, b: Path) -> bool:
@@ -109,33 +179,38 @@ def ensure_cache_root(repo_root: Path, cache_root: Path, dest: Path | None) -> N
     if cache_root == repo_root:
         fail(f"build cache root must not be repository root: {cache_root}")
 
-    if cache_root.exists():
-        if cache_root.is_symlink() or not cache_root.is_dir():
-            fail(f"build cache root is not a real directory: {cache_root}")
+    build_output.mkdir(parents=True, exist_ok=True)
+    reject_symlinks_under(repo_root, build_output)
+    init_lock_path = build_output / INIT_LOCK_NAME
+    with hold_secure_flock(init_lock_path, "build cache init lock"):
+        reject_symlinks_under(build_output, cache_root)
+        if cache_root.exists():
+            if cache_root.is_symlink() or not cache_root.is_dir():
+                fail(f"build cache root is not a real directory: {cache_root}")
+            marker = cache_root / CACHE_MARKER_NAME
+            if not marker.exists():
+                if any(cache_root.iterdir()):
+                    fail(
+                        f"refusing unowned non-empty build cache directory (missing {CACHE_MARKER_NAME}): "
+                        f"{cache_root}"
+                    )
+            else:
+                if marker.is_symlink() or not marker.is_file():
+                    fail(f"invalid build cache marker: {marker}")
+                content = marker.read_text(encoding="utf-8").strip()
+                if content != CACHE_SCHEMA:
+                    fail(
+                        f"unsupported build cache schema in {marker}: "
+                        f"found '{content}', expected '{CACHE_SCHEMA}'"
+                    )
+        else:
+            cache_root.mkdir(parents=True, exist_ok=True)
+
         marker = cache_root / CACHE_MARKER_NAME
         if not marker.exists():
-            if any(cache_root.iterdir()):
-                fail(
-                    f"refusing unowned non-empty build cache directory (missing {CACHE_MARKER_NAME}): "
-                    f"{cache_root}"
-                )
-        else:
-            if marker.is_symlink() or not marker.is_file():
-                fail(f"invalid build cache marker: {marker}")
-            content = marker.read_text(encoding="utf-8").strip()
-            if content != CACHE_SCHEMA:
-                fail(
-                    f"unsupported build cache schema in {marker}: "
-                    f"found '{content}', expected '{CACHE_SCHEMA}'"
-                )
-    else:
-        cache_root.mkdir(parents=True, exist_ok=True)
-
-    marker = cache_root / CACHE_MARKER_NAME
-    if not marker.exists():
-        tmp = cache_root / f"{CACHE_MARKER_NAME}.tmp.{os.getpid()}"
-        tmp.write_text(f"{CACHE_SCHEMA}\n", encoding="utf-8")
-        os.replace(tmp, marker)
+            tmp = cache_root / f"{CACHE_MARKER_NAME}.tmp.{os.getpid()}"
+            tmp.write_text(f"{CACHE_SCHEMA}\n", encoding="utf-8")
+            os.replace(tmp, marker)
 
 
 def lock_file_for_slot(cache_root: Path, slot: str) -> Path:
@@ -143,7 +218,10 @@ def lock_file_for_slot(cache_root: Path, slot: str) -> Path:
     parent_dir = cache_root / parent_rel
     parent_dir.mkdir(parents=True, exist_ok=True)
     reject_symlinks_under(cache_root, parent_dir)
-    return parent_dir / f".{leaf}.lock"
+    lock_path = parent_dir / f".{leaf}.lock"
+    fd = open_secure_lock_fd(lock_path, "build cache slot lock")
+    os.close(fd)
+    return lock_path
 
 
 def prepare_slot(
@@ -238,12 +316,8 @@ def prepare_slot(
     if lock_held:
         return _do_prepare()
 
-    with lock_path.open("a+", encoding="utf-8") as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        try:
-            return _do_prepare()
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    with hold_secure_flock(lock_path, "build cache slot lock"):
+        return _do_prepare()
 
 
 def main() -> int:
@@ -257,16 +331,16 @@ def main() -> int:
     parser.add_argument("--init-lock-only", action="store_true")
     args = parser.parse_args()
 
-    repo_root = resolve_non_symlink_path(args.repo_root, "repo-root")
+    repo_root = resolve_repo_root(args.repo_root)
     if not repo_root.is_dir():
         fail(f"repo-root does not exist: {repo_root}")
 
     if args.cache_root:
-        cache_root = resolve_non_symlink_path(args.cache_root, "cache-root")
+        cache_root = resolve_non_symlink_path(args.cache_root, "cache-root", repo_root)
     else:
         cache_root = repo_root / "build-output" / ".cache-v2"
 
-    dest = resolve_non_symlink_path(args.dest, "dest") if args.dest else None
+    dest = resolve_non_symlink_path(args.dest, "dest", repo_root) if args.dest else None
     inputs = parse_inputs(args.input)
     result = prepare_slot(
         repo_root,

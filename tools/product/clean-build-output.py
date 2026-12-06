@@ -71,7 +71,8 @@ def protected_path(path, keep):
 
 def cache_inputs(build_output):
     """Keep cache dependencies at their existing absolute paths."""
-    keep = {build_output / '.cache-v2', build_output / 'product-build-cache',
+    keep = {build_output / '.cache-v2', build_output / '.cache-v2-init.lock',
+            build_output / 'product-build-cache',
             build_output / 'product-published',
             build_output / 'storage-retained', build_output / '.product-build-cache-init.lock',
             build_output / '.product-published.lock'}

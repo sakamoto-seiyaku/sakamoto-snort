@@ -280,6 +280,7 @@ assert_owned_artifact_root() {
 
 artifact_parent="$(dirname -- "$artifact_root")"
 artifact_name="$(basename -- "$artifact_root")"
+mkdir -p -- "$artifact_parent"
 artifact_lock="$artifact_parent/.${artifact_name}.lock"
 if [[ -L "$artifact_lock" ]]; then
   echo "refusing symlink artifact lock: $artifact_lock" >&2
@@ -450,6 +451,7 @@ publish_host_artifact_atomic() {
   local candidate="$3"
   PYTHONDONTWRITEBYTECODE=1 "$SAKAMOTO_PYTHON" -B - "$operation" "$target" "$candidate" <<'PY'
 import ctypes
+import errno
 import os
 import sys
 
@@ -459,12 +461,25 @@ RENAME_EXCHANGE = 2
 op = sys.argv[1]
 target_path = os.fsencode(sys.argv[2])
 candidate_path = os.fsencode(sys.argv[3])
-flags = RENAME_EXCHANGE if op == "exchange" else RENAME_NOREPLACE
-renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+flags_by_op = {
+    "fresh": RENAME_NOREPLACE,
+    "exchange": RENAME_EXCHANGE,
+}
+if op not in flags_by_op:
+    print(f"unknown host artifact publish operation: {op}", file=sys.stderr)
+    raise SystemExit(2)
+try:
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+except AttributeError:
+    print("host libc does not provide renameat2 for atomic artifact publication", file=sys.stderr)
+    raise SystemExit(1)
 renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 renameat2.restype = ctypes.c_int
-if renameat2(AT_FDCWD, candidate_path, AT_FDCWD, target_path, flags) != 0:
+if renameat2(AT_FDCWD, candidate_path, AT_FDCWD, target_path, flags_by_op[op]) != 0:
     err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL):
+        print(f"atomic renameat2 ({op}) unsupported on filesystem: {os.strerror(err)}", file=sys.stderr)
+        raise SystemExit(1)
     raise OSError(err, os.strerror(err))
 PY
 }

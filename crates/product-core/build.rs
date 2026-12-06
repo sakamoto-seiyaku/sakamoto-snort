@@ -89,19 +89,23 @@ fn main() {
     // change on in-place edits to existing headers).
     emit_rerun_headers_in_dir(&include_dir);
     emit_rerun_headers_in_dir(&native_dir);
-    for native_c in [
-        native_dir.join("sakamoto_product_vapi.c"),
-        native_dir.join("product_observation_transport.c"),
-    ] {
-        if native_c.exists() {
-            println!("cargo:rerun-if-changed={}", native_c.display());
+    if !use_vapi {
+        let vapi_c = native_dir.join("sakamoto_product_vapi.c");
+        if vapi_c.exists() {
+            println!("cargo:rerun-if-changed={}", vapi_c.display());
         }
     }
+    let obs_transport_c = native_dir.join("product_observation_transport.c");
+    if obs_transport_c.exists() {
+        println!("cargo:rerun-if-changed={}", obs_transport_c.display());
+    }
     if let Some(directory) = &vapi_include {
-        println!(
-            "cargo:rerun-if-changed={}",
-            PathBuf::from(directory).display()
-        );
+        let vapi_inc_path = PathBuf::from(directory);
+        println!("cargo:rerun-if-changed={}", vapi_inc_path.display());
+        let vapi_sub = vapi_inc_path.join("vapi");
+        if vapi_sub.is_dir() {
+            emit_rerun_headers_in_dir(&vapi_sub);
+        }
     }
     if let Some(directory) = &generated_include {
         emit_rerun_headers_in_dir(directory);

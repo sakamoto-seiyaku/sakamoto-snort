@@ -1472,6 +1472,15 @@ build_apk_only() {
   mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
   ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
 
+  local javac_version=""
+  javac_version="$("$javac_bin" -version 2>&1 | head -n 1 || true)"
+  local d8_version=""
+  d8_version="$("${d8_command[@]}" --version 2>&1 | head -n 1 || true)"
+  local jdk_modules_id=""
+  if [[ -f "$java_home/lib/modules" ]]; then
+    jdk_modules_id="$(stat -c '%s:%Y' "$java_home/lib/modules" 2>/dev/null || echo "$java_home/lib/modules")"
+  fi
+
   bytecode_cache="$PRODUCT_BUILD_CACHE_DIR/bytecode/$variant_source_set"
   classes_dir="$bytecode_cache/classes"
   dex_dir="$bytecode_cache/dex"
@@ -1483,11 +1492,18 @@ build_apk_only() {
     --flavor "variant=$variant_source_set"
     --flavor "androidApi=$android_api"
     --flavor "javaCompatibility=8+nsh17"
+    --flavor "java=$java_bin"
+    --flavor "javac=$javac_bin"
+    --flavor "javacVersion=$javac_version"
+    --flavor "d8=$d8_identity"
+    --flavor "d8Version=$d8_version"
+    --flavor "jdkModules=$jdk_modules_id"
+    --file-hash "androidJar=$android_jar"
     --sources "nsh-java=$nsh_java_stage"
     --sources "main-java=$source_sets/main/java"
     --sources "variant-java=$source_sets/$variant_source_set/java"
   )
-  if "${bytecode_state_command[@]}" check; then
+  if [[ "$PRODUCT_BUILD_CACHE_STATE" == "hot" ]] && "${bytecode_state_command[@]}" check; then
     echo "bytecodeCompile=reuse"
   else
     echo "bytecodeCompile=javac+d8"

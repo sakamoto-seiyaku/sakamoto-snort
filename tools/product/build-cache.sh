@@ -13,7 +13,12 @@ fi
 
 product_configure_ccache() {
   SAKAMOTO_CCACHE_LAUNCHER=""
-  SAKAMOTO_CMAKE_CCACHE_ARGS=()
+  # Explicitly clear CMake compiler launchers when ccache is disabled or unavailable
+  # so toggling SAKAMOTO_DISABLE_CCACHE=1 on an existing slot clears CMakeCache.txt.
+  SAKAMOTO_CMAKE_CCACHE_ARGS=(
+    "-DCMAKE_C_COMPILER_LAUNCHER="
+    "-DCMAKE_CXX_COMPILER_LAUNCHER="
+  )
   if [[ "${SAKAMOTO_DISABLE_CCACHE:-0}" == "1" ]]; then
     return 0
   fi
@@ -82,6 +87,10 @@ product_open_build_cache() {
   lock_file="$(PYTHONDONTWRITEBYTECODE=1 "$py" -B -c 'import json,sys; print(json.loads(sys.argv[1])["lock_file"])' "$init_json")"
 
   # Step 2: acquire exclusive flock on slot lock file (held until product_close_build_cache or shell exit).
+  if [[ -L "$lock_file" ]]; then
+    echo "refusing symlink build cache slot lock: $lock_file" >&2
+    return 2
+  fi
   local lock_fd=""
   exec {lock_fd}>"$lock_file"
   flock -x "$lock_fd"

@@ -2,6 +2,7 @@
 """SAKAMOTO-359 contract tests: portable toolchain, two-tier cache v2,
 incremental build.rs, deterministic APK bytecode cache, and atomic publish.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -135,6 +136,17 @@ class ToolchainResolverTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), str(good_py))
 
+        # Bare command name in PATH (e.g., SAKAMOTO_PYTHON=python3.11) must resolve via PATH.
+        env_bare = dict(env)
+        env_bare["PATH"] = f"{fake_bin}:{env['PATH']}"
+        env_bare["SAKAMOTO_PYTHON"] = "custom-py"
+        res_bare = run_bash(
+            f'source "{TOOLCHAIN_SH}" && sakamoto_resolve_python_with_ply && printf "%s" "$SAKAMOTO_PYTHON"',
+            env=env_bare,
+        )
+        self.assertEqual(res_bare.returncode, 0, res_bare.stderr)
+        self.assertEqual(res_bare.stdout.strip(), str(good_py))
+
         bad_py = make_executable(
             fake_bin / "bad-py",
             "#!/bin/sh\nexit 1\n",
@@ -188,6 +200,24 @@ printf 'SDK=%s\nNDK=%s\nBT=%s\nAAPT2=%s\nJAR=%s\nAPKSIGNER=%s\nDEXDUMP=%s\nLLVM=
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("ANDROID_NDK_ROOT", res.stderr)
+
+    def test_android_ndk_direct_call_with_only_android_home(self):
+        sdk = self.root / "direct-ndk-sdk"
+        ndk = sdk / "ndk/27.2.12479018"
+        (ndk / "build/cmake").mkdir(parents=True)
+        (ndk / "build/cmake/android.toolchain.cmake").write_text("# toolchain\n")
+        env = self._clean_env()
+        env["ANDROID_HOME"] = str(sdk)
+        # Call sakamoto_resolve_android_ndk_root directly WITHOUT calling sdk_root first.
+        res = run_bash(
+            f'source "{TOOLCHAIN_SH}" && sakamoto_resolve_android_ndk_root && '
+            'printf "NDK=%s\\nSDK=%s\\n" "$ANDROID_NDK_ROOT" "${ANDROID_SDK_ROOT:-}"',
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        kv = dict(line.split("=", 1) for line in res.stdout.strip().splitlines())
+        self.assertEqual(kv["NDK"], str(ndk))
+        self.assertEqual(kv["SDK"], str(sdk))
 
     def test_check_release_hygiene_resolves_tools_from_portable_env(self):
         sdk = self._create_fake_sdk(self.root / "sdk")
@@ -317,6 +347,66 @@ class TwoTierBuildCacheV2Test(unittest.TestCase):
         )
         self.assertNotEqual(dest_overlap.returncode, 0)
 
+        # Path traversal (`..`) in cache-root or dest must be rejected.
+        dotdot_cache = self._prepare(
+            "host/vpp-native",
+            {"mode": "test"},
+            cache_root=Path(f"{self.repo}/build-output/../build-output/.cache-v2"),
+        )
+        self.assertNotEqual(dotdot_cache.returncode, 0)
+
+        # Symlinked slot lock file must be rejected cleanly (O_NOFOLLOW).
+        slot_lock = cache_root / "host" / ".vpp-native.lock"
+        if slot_lock.exists():
+            slot_lock.unlink()
+        decoy = self.repo / "build-output/decoy-lock-target"
+        decoy.write_text("decoy\n")
+        slot_lock.symlink_to(decoy)
+        bad_lock = self._prepare("host/vpp-native", {"mode": "test"})
+        self.assertNotEqual(bad_lock.returncode, 0)
+        slot_lock.unlink()
+
+        # Symlinked init lock must also be rejected cleanly.
+        init_lock = self.repo / "build-output/.cache-v2-init.lock"
+        if init_lock.exists():
+            init_lock.unlink()
+        init_lock.symlink_to(decoy)
+        bad_init_lock = self._prepare("host/vpp-native", {"mode": "test"})
+        self.assertNotEqual(bad_init_lock.returncode, 0)
+        init_lock.unlink()
+
+    def test_v2_cache_concurrent_cold_init_serializes_cleanly(self):
+        cache_root = self.repo / "build-output/.cache-v2-concurrent"
+        procs = []
+        for idx in range(5):
+            env = dict(os.environ)
+            env["SAKAMOTO_PRODUCT_BUILD_CACHE_DIR"] = str(cache_root)
+            procs.append(
+                subprocess.Popen(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        f'source "{BUILD_CACHE_SH}" && '
+                        f'product_open_build_cache "{self.repo}" "host/vpp-native" "" "worker={idx}" && '
+                        'printf "STATE=%s DIR=%s\\n" "$PRODUCT_BUILD_CACHE_STATE" "$PRODUCT_BUILD_CACHE_DIR"',
+                    ],
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            )
+        results = [(p.communicate(), p.returncode) for p in procs]
+        for (stdout, stderr), rc in results:
+            self.assertEqual(rc, 0, f"concurrent cold init failed: {stderr}")
+            self.assertIn("DIR=", stdout)
+        self.assertEqual(
+            (cache_root / ".sakamoto-product-build-cache").read_text().strip(),
+            "sakamoto-product-build-cache/v2",
+        )
+
     def test_v2_cache_inplace_reconfigure_no_extra_dirs_and_two_android_slots(self):
         cache_root = self.repo / "build-output/.cache-v2"
         first = json.loads(
@@ -436,33 +526,48 @@ touch "{acquired}"
         env_no_cc["PATH"] = str(empty_bin)
         res_no = run_bash(
             f'source "{BUILD_CACHE_SH}" && product_configure_ccache && '
-            'printf "LAUNCHER=%s\n" "${SAKAMOTO_CCACHE_LAUNCHER:-}"',
+            'printf "LAUNCHER=%s\\n" "${SAKAMOTO_CCACHE_LAUNCHER:-}" && '
+            'printf "FLAGS=%s\\n" "${SAKAMOTO_CMAKE_CCACHE_ARGS[*]}"',
             env=env_no_cc,
         )
         self.assertEqual(res_no.returncode, 0, res_no.stderr)
-        self.assertEqual(res_no.stdout.strip(), "LAUNCHER=")
+        kv_no = dict(line.split("=", 1) for line in res_no.stdout.strip().splitlines())
+        self.assertEqual(kv_no["LAUNCHER"], "")
+        self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=", kv_no["FLAGS"])
+        self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=", kv_no["FLAGS"])
+
+        # Explicit SAKAMOTO_DISABLE_CCACHE=1 must emit empty launcher flags to clear CMakeCache.txt.
+        env_dis = dict(env)
+        env_dis["SAKAMOTO_DISABLE_CCACHE"] = "1"
+        res_dis = run_bash(
+            f'source "{BUILD_CACHE_SH}" && product_configure_ccache && '
+            'printf "LAUNCHER=%s\\n" "${SAKAMOTO_CCACHE_LAUNCHER:-}" && '
+            'printf "FLAGS=%s\\n" "${SAKAMOTO_CMAKE_CCACHE_ARGS[*]}"',
+            env=env_dis,
+        )
+        self.assertEqual(res_dis.returncode, 0, res_dis.stderr)
+        kv_dis = dict(line.split("=", 1) for line in res_dis.stdout.strip().splitlines())
+        self.assertEqual(kv_dis["LAUNCHER"], "")
+        self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=", kv_dis["FLAGS"])
+        self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=", kv_dis["FLAGS"])
 
     def test_apk_bytecode_cache_deterministic_key_across_temp_dirs(self):
-        fake_bin = self.repo.parent / "fake-apk-bin"
-        javac_log = self.repo.parent / "javac.log"
-        make_executable(
-            fake_bin / "javac",
-            f'#!/bin/sh\nif [ "$1" = "-version" ]; then echo "javac 17.0.0"; exit 0; fi\n'
-            f'echo javac >> "{javac_log}"\n'
-            'while [ $# -gt 0 ]; do if [ "$1" = "-d" ]; then shift; out="$1"; fi; shift; done\n'
-            'mkdir -p "$out/pkg" && printf "CLASS" > "$out/pkg/A.class"\n',
-        )
-        make_executable(
-            fake_bin / "d8",
-            '#!/bin/sh\n'
-            'while [ $# -gt 0 ]; do if [ "$1" = "--output" ]; then shift; out="$1"; fi; shift; done\n'
-            'mkdir -p "$out" && printf "DEX" > "$out/classes.dex"\n',
-        )
+        pipeline_script = self.repo.parent / "fake-build-debug-apk.sh"
+        pipeline_script.write_text("#!/bin/sh\n# pipeline v1\n")
         android_jar = self.repo.parent / "android.jar"
-        android_jar.write_bytes(b"PK-android")
-        cache_dir = self.repo / "build-output/.cache-v2/apk/bytecode"
+        android_jar.write_bytes(b"PK-android-v1")
+        cache_dir = self.repo / "build-output/.cache-v2/android/apk-debug/bytecode/debug"
+        compile_count = 0
 
-        def run_with_temp(tag, nsh_text="class Nsh {}", variant="debug"):
+        def run_wired_check_record(
+            tag,
+            *,
+            nsh_text="class Nsh {}",
+            variant="debug",
+            javac_ver="javac 17.0.0",
+            d8_ver="D8 8.0.0",
+        ):
+            nonlocal compile_count
             tmp_build = self.repo.parent / f".sakamoto-runtime-{variant}.build.{tag}"
             app_src = tmp_build / "java-src/com/example"
             nsh_src = tmp_build / "nsh-java/org/nsh"
@@ -470,65 +575,78 @@ touch "{acquired}"
             nsh_src.mkdir(parents=True)
             (app_src / "App.java").write_text("class App {}\n")
             (nsh_src / "Nsh.java").write_text(nsh_text + "\n")
-            out_dex = tmp_build / "dex"
-            out_dex.mkdir(parents=True)
-            res = subprocess.run(
-                [
-                    "python3",
-                    "-B",
-                    str(APK_BYTECODE_CACHE_PY),
-                    "--cache-dir",
-                    str(cache_dir),
-                    "--output-dex-dir",
-                    str(out_dex),
-                    "--javac",
-                    str(fake_bin / "javac"),
-                    "--d8",
-                    str(fake_bin / "d8"),
-                    "--android-jar",
-                    str(android_jar),
-                    "--min-api",
-                    "31",
-                    "--source-root",
-                    f"app-java={tmp_build / 'java-src'}",
-                    "--source-root",
-                    f"nsh-java={tmp_build / 'nsh-java'}",
-                    "--flavor",
-                    f"variant={variant}",
-                ],
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            return res.stdout.strip(), out_dex / "classes.dex"
+            cmd_base = [
+                "python3",
+                "-B",
+                str(APK_BYTECODE_CACHE_PY),
+                "--cache",
+                str(cache_dir),
+                "--pipeline",
+                str(pipeline_script),
+                "--flavor",
+                f"variant={variant}",
+                "--flavor",
+                f"javacVersion={javac_ver}",
+                "--flavor",
+                f"d8Version={d8_ver}",
+                "--file-hash",
+                f"androidJar={android_jar}",
+                "--sources",
+                f"nsh-java={tmp_build / 'nsh-java'}",
+                "--sources",
+                f"main-java={tmp_build / 'java-src'}",
+            ]
+            chk = subprocess.run(cmd_base + ["check"], text=True, capture_output=True)
+            if chk.returncode == 0:
+                return "reuse", cache_dir / "dex/classes.dex"
+            compile_count += 1
+            (cache_dir / "classes/pkg").mkdir(parents=True, exist_ok=True)
+            (cache_dir / "dex").mkdir(parents=True, exist_ok=True)
+            (cache_dir / "classes/pkg/A.class").write_bytes(b"CLASS")
+            (cache_dir / "dex/classes.dex").write_bytes(f"DEX-{compile_count}".encode())
+            rec = subprocess.run(cmd_base + ["record"], text=True, capture_output=True)
+            self.assertEqual(rec.returncode, 0, rec.stderr)
+            return "rebuild", cache_dir / "dex/classes.dex"
 
-        out1, dex1 = run_with_temp("AAAAAA")
-        self.assertIn("bytecodeCompile=cold", out1)
-        self.assertEqual(dex1.read_bytes(), b"DEX")
+        state1, dex1 = run_wired_check_record("AAAAAA")
+        self.assertEqual(state1, "rebuild")
+        self.assertEqual(dex1.read_bytes(), b"DEX-1")
         state = json.loads((cache_dir / "bytecode-state.json").read_text())
         for key in state["inputs"].keys():
             self.assertNotIn(".build.AAAAAA", key)
+        self.assertIn("file:androidJar", state["inputs"])
 
         # Second run in a completely different random temp dir MUST be a hot reuse!
-        out2, dex2 = run_with_temp("BBBBBB")
-        self.assertIn("bytecodeCompile=reuse", out2)
-        self.assertEqual(dex2.read_bytes(), b"DEX")
-        self.assertEqual(len(javac_log.read_text().splitlines()), 1)
+        state2, dex2 = run_wired_check_record("BBBBBB")
+        self.assertEqual(state2, "reuse")
+        self.assertEqual(dex2.read_bytes(), b"DEX-1")
+        self.assertEqual(compile_count, 1)
 
         # Changing NSH source invalidates cleanly.
-        out3, _ = run_with_temp("CCCCCC", nsh_text="class Nsh { int x; }")
-        self.assertIn("bytecodeCompile=changed", out3)
-        self.assertEqual(len(javac_log.read_text().splitlines()), 2)
+        state3, _ = run_wired_check_record("CCCCCC", nsh_text="class Nsh { int x; }")
+        self.assertEqual(state3, "rebuild")
+        self.assertEqual(compile_count, 2)
 
-        # Changing flavor invalidates cleanly.
-        out4, _ = run_with_temp("DDDDDD", nsh_text="class Nsh { int x; }", variant="release")
-        self.assertIn("bytecodeCompile=changed", out4)
-        self.assertEqual(len(javac_log.read_text().splitlines()), 3)
+        # Changing android.jar content invalidates cleanly via --file-hash.
+        android_jar.write_bytes(b"PK-android-v2")
+        state4, _ = run_wired_check_record("DDDDDD", nsh_text="class Nsh { int x; }")
+        self.assertEqual(state4, "rebuild")
+        self.assertEqual(compile_count, 3)
+
+        # Changing javac or d8 version flavor invalidates cleanly.
+        state5, _ = run_wired_check_record(
+            "EEEEEE",
+            nsh_text="class Nsh { int x; }",
+            javac_ver="javac 21.0.1",
+        )
+        self.assertEqual(state5, "rebuild")
+        self.assertEqual(compile_count, 4)
 
     def test_docker_build_script_uses_v2_cargo_slots(self):
         script = (ROOT / "packaging/deb/docker-build-and-verify.sh").read_text()
         self.assertIn(".cache-v2/cargo/deb-", script)
         self.assertNotIn("product-build-cache/deb-cargo", script)
+        self.assertIn('VERSION="0.1.0~preview"', script)
 
 
 class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
@@ -789,6 +907,96 @@ done < <(find . -type f -o -type l | LC_ALL=C sort) | sha256sum | awk '{{print $
             lock = build_output / f".{artifact_name}.lock"
             if lock.exists():
                 lock.unlink()
+
+    def test_host_artifact_nested_nonexistent_parent_creates_lock_parent(self):
+        build_output = ROOT / "build-output"
+        build_output.mkdir(parents=True, exist_ok=True)
+        nested_root = build_output / f".s359-nested-parent-{os.getpid()}"
+        artifact_dir = nested_root / "sub/product-vpp-host"
+        isolated_cache = build_output / f".s359-nested-cache-{os.getpid()}"
+        expected_rev = (ROOT / "src/product/vpp/pinned-vpp-revision.txt").read_text().strip()
+        props = dict(
+            line.split("=", 1)
+            for line in (ROOT / "src/product/vpp/product-vpp-artifact.properties").read_text().splitlines()
+            if "=" in line and not line.startswith("#")
+        )
+        stage_dir = self.tmp_path / "nested-stage"
+        vpp_src = stage_dir / "source"
+        vpp_prefix = vpp_src / "build-root/install-vpp-native/vpp"
+        (vpp_src / ".git").mkdir(parents=True)
+        (vpp_src / "src/tools/vppapigen").mkdir(parents=True)
+        make_executable(vpp_src / "src/tools/vppapigen/vppapigen", "#!/bin/sh\nexit 0\n")
+        (vpp_src / "src/vpp-api/vapi").mkdir(parents=True)
+        (vpp_src / "src/vpp-api/vapi/vapi.c").write_text("/* fake */\n")
+        (vpp_src / "src/vpp-api/vapi/vapi_c_gen.py").write_text("#!/usr/bin/env python3\n")
+        (vpp_src / "src/vpp-api/vapi/vapi_cpp_gen.py").write_text("#!/usr/bin/env python3\n")
+        (vpp_prefix / "bin").mkdir(parents=True)
+        (vpp_prefix / "lib").mkdir(parents=True)
+        (vpp_prefix / "include").mkdir(parents=True)
+        make_executable(vpp_prefix / "bin/vpp", "#!/bin/sh\nexit 0\n")
+        for lib in ("libvlib.so", "libvppinfra.so", "libvlibmemoryclient.so", "libsvm.so", "libvapiclient.so"):
+            (vpp_prefix / "lib" / lib).write_bytes(b"ELF")
+        rc_proc = run_bash(
+            f'''cd "{vpp_prefix}"
+while IFS= read -r path; do
+  if [[ -L "$path" ]]; then
+    printf 'link %s %s\n' "$path" "$(readlink -- "$path")"
+  else
+    printf 'file %s %s\n' "$path" "$(sha256sum -- "$path" | awk '{{print $1}}')"
+  fi
+done < <(find . -type f -o -type l | LC_ALL=C sort) | sha256sum | awk '{{print $1}}' ''',
+            check=True,
+        )
+        runtime_closure = rc_proc.stdout.strip()
+        empty_diff_sha = hashlib.sha256(b"").hexdigest()
+        (stage_dir / ".sakamoto-product-vpp-stage").write_text("sakamoto-product-vpp-stage-v1\n")
+        (stage_dir / "host-vpp-stage.properties").write_text(
+            "\n".join(
+                [
+                    f"vpp.base.revision={expected_rev}",
+                    "vpp.stage.profile=host",
+                    f"vpp.core.patch.count={props['vpp.core.patch.count']}",
+                    f"vpp.core.patch.sha256={props['vpp.core.patch.sha256']}",
+                    f"vpp.runtime.closure.sha256={runtime_closure}",
+                    f"vpp.source.closure.sha256={empty_diff_sha}",
+                    f"vpp.source.tree.sha256={empty_diff_sha}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        stub_bin = self.tmp_path / "nested-stub-bin"
+        make_executable(
+            stub_bin / "cmake",
+            '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "cmake version 3.28.0"; exit 0; fi\n'
+            'echo "reached cmake after lock parent mkdir" >&2\nexit 43\n',
+        )
+        make_executable(
+            stub_bin / "git",
+            f'#!/bin/sh\nfor arg in "$@"; do\n'
+            f'  if [ "$arg" = "HEAD" ]; then\n'
+            f'    case "$*" in *rev-parse*) echo "{expected_rev}"; exit 0;; *diff*) exit 0;; esac\n'
+            f'  fi\ndone\nexec /usr/bin/git "$@"\n',
+        )
+        env = dict(os.environ)
+        env["PATH"] = f"{stub_bin}:{env['PATH']}"
+        env["VPP_HOST_STAGE_DIR"] = str(stage_dir)
+        env["PRODUCT_ARTIFACT_DIR"] = str(artifact_dir)
+        env["SAKAMOTO_PRODUCT_BUILD_CACHE_DIR"] = str(isolated_cache)
+        try:
+            res = subprocess.run(
+                ["bash", str(ROOT / "tools/product/build-host-artifact.sh")],
+                cwd=str(ROOT),
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("reached cmake after lock parent mkdir", res.stderr)
+            self.assertTrue((nested_root / "sub").is_dir())
+        finally:
+            shutil.rmtree(nested_root, ignore_errors=True)
+            shutil.rmtree(isolated_cache, ignore_errors=True)
 
     def test_offline_cargo_locked_and_v2_cache_wiring_in_entrypoints(self):
         build_host = (ROOT / "tools/product/build-host-artifact.sh").read_text()

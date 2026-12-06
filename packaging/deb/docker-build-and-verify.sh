@@ -12,7 +12,7 @@ OUTPUT_DIR=""
 CARGO_CACHE_ROOT="${SAKAMOTO_DEB_CARGO_CACHE_DIR:-}"
 # shellcheck source=../../tools/product/build-cache.sh
 source "${REPO_ROOT}/tools/product/build-cache.sh"
-VERSION="0.1.0"
+VERSION="0.1.0~preview"
 CARGO_HOME_SRC="${CARGO_HOME:-$HOME/.cargo}"
 RUST_TOOLCHAIN_DIR="${SAKAMOTO_RUST_TOOLCHAIN_DIR:-}"
 SKIP_VERIFY=0
@@ -141,7 +141,11 @@ build_and_verify_one() {
         --output-dir /out
     ' 2>&1 | tee "${log_dir}/build-${distro}.log"
 
-  local deb_file="${OUTPUT_DIR}/sakamoto-firewall_${VERSION}+${distro}_amd64.deb"
+  local deb_version="${VERSION#v}"
+  if [[ "$deb_version" == *-* ]]; then
+    deb_version="${deb_version/-/\~}"
+  fi
+  local deb_file="${OUTPUT_DIR}/sakamoto-firewall_${deb_version}+${distro}_amd64.deb"
   [[ -f "$deb_file" ]] || { echo "FAIL: expected DEB not found: $deb_file" >&2; exit 1; }
 
   if [[ "$SKIP_VERIFY" == "0" ]]; then

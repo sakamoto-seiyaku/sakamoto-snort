@@ -8,14 +8,15 @@ import sys
 def _generator_command(generator: str, args: list[str]) -> list[str]:
     gen_path = Path(generator)
     if gen_path.suffix == ".py":
-        return [sys.executable, generator, *args]
+        return [sys.executable, "-B", generator, *args]
     if gen_path.is_file():
         try:
-            first_line = gen_path.open("rb").readline(256)
+            with gen_path.open("rb") as handle:
+                first_line = handle.readline(256)
         except OSError:
             first_line = b""
         if first_line.startswith(b"#!") and b"python" in first_line:
-            return [sys.executable, generator, *args]
+            return [sys.executable, "-B", generator, *args]
     return [generator, *args]
 
 
