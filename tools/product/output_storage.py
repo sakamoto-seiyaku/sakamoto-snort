@@ -59,7 +59,7 @@ def publication_store(build_output):
 def publish_tree(directory, build_output):
     directory, build_output = Path(directory).absolute(), Path(build_output).resolve(strict=True)
     relative = directory.relative_to(build_output)
-    if not relative.parts or relative.parts[0] in ('product-build-cache', 'product-published'):
+    if not relative.parts or relative.parts[0] in ('.cache-v2', 'product-build-cache', 'product-published'):
         raise ValueError('publish a distribution, not the compilation cache or store')
     current = build_output
     for part in relative.parts:

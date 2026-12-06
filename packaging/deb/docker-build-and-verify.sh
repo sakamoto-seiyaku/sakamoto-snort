@@ -9,8 +9,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DISTRO_TARGET="all"
 HOST_ARTIFACT=""
 OUTPUT_DIR=""
-CARGO_CACHE_ROOT="${SAKAMOTO_DEB_CARGO_CACHE_DIR:-${REPO_ROOT}/build-output/product-build-cache/deb-cargo-target}"
-VERSION="0.1.0"
+CARGO_CACHE_ROOT="${SAKAMOTO_DEB_CARGO_CACHE_DIR:-}"
+# shellcheck source=../../tools/product/build-cache.sh
+source "${REPO_ROOT}/tools/product/build-cache.sh"
+VERSION="0.1.0~preview"
 CARGO_HOME_SRC="${CARGO_HOME:-$HOME/.cargo}"
 RUST_TOOLCHAIN_DIR="${SAKAMOTO_RUST_TOOLCHAIN_DIR:-}"
 SKIP_VERIFY=0
@@ -84,7 +86,17 @@ build_and_verify_one() {
   local base_image
   base_image="$(base_image_for "$distro")"
   local builder_tag="sakamoto-s334-builder:${distro}"
-  local target_cache="${CARGO_CACHE_ROOT}/${distro}"
+  local target_cache=""
+  if [[ -n "$CARGO_CACHE_ROOT" ]]; then
+    target_cache="${CARGO_CACHE_ROOT}/${distro}"
+  else
+    # Build Cache v2 named Cargo slots: .cache-v2/cargo/deb-debian13 / .cache-v2/cargo/deb-ubuntu2604
+    product_open_build_cache "$REPO_ROOT" "cargo/deb-${distro}" "$OUTPUT_DIR" \
+      "distro=${distro}" \
+      "base_image=${base_image}"
+    target_cache="$PRODUCT_BUILD_CACHE_DIR"
+    trap 'product_close_build_cache' RETURN
+  fi
   local log_dir="${OUTPUT_DIR}/logs"
   mkdir -p "$target_cache" "$log_dir"
 
@@ -129,7 +141,11 @@ build_and_verify_one() {
         --output-dir /out
     ' 2>&1 | tee "${log_dir}/build-${distro}.log"
 
-  local deb_file="${OUTPUT_DIR}/sakamoto-firewall_${VERSION}+${distro}_amd64.deb"
+  local deb_version="${VERSION#v}"
+  if [[ "$deb_version" == *-* ]]; then
+    deb_version="${deb_version/-/\~}"
+  fi
+  local deb_file="${OUTPUT_DIR}/sakamoto-firewall_${deb_version}+${distro}_amd64.deb"
   [[ -f "$deb_file" ]] || { echo "FAIL: expected DEB not found: $deb_file" >&2; exit 1; }
 
   if [[ "$SKIP_VERIFY" == "0" ]]; then

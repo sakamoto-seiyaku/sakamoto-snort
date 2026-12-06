@@ -2,6 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+source "$repo_root/tools/product/toolchain-env.sh"
 pin_file="$repo_root/src/product/vpp/pinned-vpp-revision.txt"
 profile_module="$repo_root/src/product/vpp/android/apply-profile.sh"
 identity_file="$repo_root/src/product/vpp/product-vpp-artifact.properties"
@@ -10,8 +11,11 @@ stage_dir=""
 android_api="${SAKAMOTO_S172_ANDROID_API:-31}"
 android_abi="${SAKAMOTO_S172_ANDROID_ABI:-arm64-v8a}"
 profile_name=android-api31-arm64
-ndk_root="${SAKAMOTO_S172_ANDROID_NDK_ROOT:-/home/js/.local/share/android-sdk/ndk/29.0.14206865}"
-python_path="${SAKAMOTO_S172_VPP_PYTHONPATH:-/home/js/android/lineage/external/ply/ply}"
+if [[ -n "${SAKAMOTO_S172_ANDROID_NDK_ROOT:-}" ]]; then
+  ANDROID_NDK_ROOT="$SAKAMOTO_S172_ANDROID_NDK_ROOT"
+fi
+ndk_root=""
+python_path="${SAKAMOTO_S172_VPP_PYTHONPATH:-}"
 cmake_bin="${SAKAMOTO_S172_CMAKE:-cmake}"
 build_jobs="${SAKAMOTO_S172_BUILD_JOBS:-2}"
 stage_marker_value="sakamoto-android-vpp-stage/v1"
@@ -23,7 +27,7 @@ expected_core_patch_series_count="$(
 expected_core_patch_series_sha256="$(
   sed -n 's/^vpp.core.patch.sha256=//p' "$identity_file"
 )"
-python_bin="$(command -v python3 2>/dev/null || true)"
+python_bin=""
 flock_bin="$(command -v flock 2>/dev/null || true)"
 
 usage() {
@@ -83,15 +87,21 @@ done
 [[ -f "$pin_file" ]] || die "pinned VPP revision file is missing"
 [[ -x "$profile_module" ]] || die "Android VPP profile module is missing"
 [[ -x "$(command -v "$cmake_bin")" ]] || die "CMake is missing"
-[[ -n "$python_bin" && -x "$python_bin" ]] || die "host Python3 is missing"
+sakamoto_resolve_python_with_ply || die "host Python3 with 'ply' module is missing"
+python_bin="$SAKAMOTO_PYTHON"
 [[ -n "$flock_bin" && -x "$flock_bin" ]] || die "host flock is missing"
+sakamoto_resolve_android_ndk_root || die "Android NDK is missing"
+ndk_root="$ANDROID_NDK_ROOT"
+ndk_llvm_bin="$(sakamoto_resolve_ndk_llvm_bin)" || die "NDK LLVM prebuilt bin is missing"
 toolchain_file="$ndk_root/build/cmake/android.toolchain.cmake"
-llvm_readelf="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-llvm_strip="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+llvm_readelf="$ndk_llvm_bin/llvm-readelf"
+llvm_strip="$ndk_llvm_bin/llvm-strip"
 [[ -f "$toolchain_file" ]] || die "NDK Android CMake toolchain is missing"
 [[ -x "$llvm_readelf" ]] || die "NDK llvm-readelf is missing"
 [[ -x "$llvm_strip" ]] || die "NDK llvm-strip is missing"
-[[ -d "$python_path" ]] || die "official VPP host-tool Python dependencies are missing"
+if [[ -n "$python_path" && ! -d "$python_path" ]]; then
+  die "SAKAMOTO_S172_VPP_PYTHONPATH directory does not exist: $python_path"
+fi
 
 pinned_revision="$(tr -d '[:space:]' < "$pin_file")"
 [[ "$pinned_revision" =~ ^[[:xdigit:]]{40}$ ]] || \
@@ -146,6 +156,9 @@ cleanup() {
   if [[ -n "$candidate_dir" && -e "$candidate_dir" ]]; then
     rm -rf -- "$candidate_dir"
   fi
+  if declare -F product_close_build_cache >/dev/null 2>&1; then
+    product_close_build_cache
+  fi
   # Only the source preparation is transient. Dependency compilations and
   # their exact source identity stay in the owned Product cache after failure.
   rm -rf -- "$profile_dir"
@@ -181,13 +194,23 @@ core_patch_series_sha256="$(
   die "profile patch series hash does not match the product allowlist"
 
 source "$repo_root/tools/product/build-cache.sh"
-product_open_build_cache android-vpp "$stage_dir" \
-  --input "revision=$source_head" --input "api=$android_api" --input "abi=$android_abi" \
-  --input "profile=$profile_name" --input "core_patch=$core_patch_series_sha256" \
-  --input "android_patch=$patch_series_sha256" --input build_type=Release \
-  --input "compiler_version=$($ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/clang --version)" \
-  --input "cmake=$($cmake_bin --version)" \
-  --file "ndk_identity=$ndk_root/source.properties" --file "toolchain=$toolchain_file"
+if [[ -n "${SAKAMOTO_S172_CCACHE_DIR:-}" ]]; then
+  SAKAMOTO_CCACHE_DIR="$SAKAMOTO_S172_CCACHE_DIR"
+fi
+product_configure_ccache
+product_open_build_cache "$repo_root" android/vpp-stage "$stage_dir" \
+  "revision=$source_head" \
+  "api=$android_api" \
+  "abi=$android_abi" \
+  "profile=$profile_name" \
+  "core_patch=$core_patch_series_sha256" \
+  "android_patch=$patch_series_sha256" \
+  "build_type=Release" \
+  "compiler_version=$($ndk_llvm_bin/clang --version | head -n 1)" \
+  "cmake=$($cmake_bin --version | head -n 1)" \
+  "ndk=$ndk_root" \
+  "python=$python_bin"
+echo "buildCache=$PRODUCT_BUILD_CACHE_DIR"
 
 source_content_sha256() {
   (
@@ -200,29 +223,32 @@ source_content_sha256() {
   ) | sha256sum | awk '{print $1}'
 }
 candidate_source="$patched_source"
-work_dir="$product_build_cache_dir"
+work_dir="$PRODUCT_BUILD_CACHE_DIR"
 patched_source="$work_dir/patched-source"
 if [[ -e "$patched_source" ]]; then
-  [[ -d "$patched_source" && ! -L "$patched_source" &&
-     "$(git -C "$patched_source" rev-parse HEAD)" == "$source_head" &&
-     "$(source_content_sha256 "$patched_source")" == \
-       "$(source_content_sha256 "$candidate_source")" ]] || \
-    die "cached VPP source differs from the verified patch closure"
+  if [[ ! -d "$patched_source" || -L "$patched_source" ||
+     "$(git -C "$patched_source" rev-parse HEAD)" != "$source_head" ||
+     "$(source_content_sha256 "$patched_source")" != \
+       "$(source_content_sha256 "$candidate_source")" ]]; then
+    # In-place slot update when VPP revision or patch series changes.
+    rm -rf -- "$patched_source"
+    mv -- "$candidate_source" "$patched_source"
+  fi
 else
   mv -- "$candidate_source" "$patched_source"
 fi
 cp -- "$profile_dir/profile.log" "$work_dir/profile.log"
-ccache_dir="${SAKAMOTO_S172_CCACHE_DIR:-$work_dir/ccache}"
-mkdir -p -- "$ccache_dir"
-export CCACHE_DIR="$ccache_dir"
 
-export PYTHONPATH="$python_path${PYTHONPATH:+:$PYTHONPATH}"
+if [[ -n "$python_path" ]]; then
+  export PYTHONPATH="$python_path${PYTHONPATH:+:$PYTHONPATH}"
+fi
 build_dir="$work_dir/build"
 install_dir="$work_dir/install"
 configure_args=(
   -S "$patched_source/src"
   -B "$build_dir"
   -G Ninja
+  "-DPython3_EXECUTABLE=$python_bin"
   "-DCMAKE_TOOLCHAIN_FILE=$toolchain_file"
   "-DANDROID_ABI=$android_abi"
   "-DANDROID_PLATFORM=android-$android_api"

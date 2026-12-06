@@ -28,6 +28,7 @@ def locate_nsh_java_dir(manifest_path: Path) -> Path:
         str(manifest_path),
         "--format-version",
         "1",
+        "--locked",
         "--offline",
         "--filter-platform",
         "aarch64-linux-android",

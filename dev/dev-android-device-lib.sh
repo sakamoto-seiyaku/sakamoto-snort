@@ -1,6 +1,17 @@
 #!/bin/bash
 
-SNORT_DEFAULT_ANDROID_SDK_ROOT="${SNORT_DEFAULT_ANDROID_SDK_ROOT:-/home/js/.local/share/android-sdk}"
+_DEV_ANDROID_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_DEV_ANDROID_REPO_ROOT="$(cd "$_DEV_ANDROID_LIB_DIR/.." && pwd)"
+# shellcheck source=../tools/product/toolchain-env.sh
+source "$_DEV_ANDROID_REPO_ROOT/tools/product/toolchain-env.sh"
+
+if [[ -z "${SNORT_DEFAULT_ANDROID_SDK_ROOT:-}" ]]; then
+  if sakamoto_resolve_android_sdk_root 2>/dev/null; then
+    SNORT_DEFAULT_ANDROID_SDK_ROOT="$ANDROID_SDK_ROOT"
+  else
+    SNORT_DEFAULT_ANDROID_SDK_ROOT="${HOME:-}/Android/Sdk"
+  fi
+fi
 SNORT_DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 pick_adb_bin() {

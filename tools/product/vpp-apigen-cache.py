@@ -5,9 +5,24 @@ import subprocess
 import sys
 
 
+def _generator_command(generator: str, args: list[str]) -> list[str]:
+    gen_path = Path(generator)
+    if gen_path.suffix == ".py":
+        return [sys.executable, "-B", generator, *args]
+    if gen_path.is_file():
+        try:
+            with gen_path.open("rb") as handle:
+                first_line = handle.readline(256)
+        except OSError:
+            first_line = b""
+        if first_line.startswith(b"#!") and b"python" in first_line:
+            return [sys.executable, "-B", generator, *args]
+    return [generator, *args]
+
+
 def main():
     generator, *args = sys.argv[1:]
-    result = subprocess.run([generator, *args])
+    result = subprocess.run(_generator_command(generator, args))
     if result.returncode or '-MF' not in args:
         return result.returncode
     # The pinned generator omits the main input from its depfile. With no

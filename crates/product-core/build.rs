@@ -1,6 +1,30 @@
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn emit_rerun_headers_in_dir(dir: &Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            emit_rerun_headers_in_dir(&path);
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| matches!(ext, "h" | "hh" | "hpp" | "inc"))
+            .unwrap_or(false)
+        {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
 
 fn target_tool(prefix: &str, target: &str, fallback: &str) -> String {
     let variable = format!("{}_{}", prefix, target.replace('-', "_"));
@@ -59,17 +83,32 @@ fn main() {
         .join("src")
         .join("product")
         .join("include");
-    // A persistent target directory must observe header contents, not merely
-    // whether the generated include directory's environment variable changed.
-    println!("cargo:rerun-if-changed={}", include_dir.display());
+    let native_dir = include_dir.with_file_name("native");
+    // A persistent target directory must observe every individual C source and
+    // header file, not merely the parent directory's mtime (which does not
+    // change on in-place edits to existing headers).
+    emit_rerun_headers_in_dir(&include_dir);
+    emit_rerun_headers_in_dir(&native_dir);
+    if !use_vapi {
+        let vapi_c = native_dir.join("sakamoto_product_vapi.c");
+        if vapi_c.exists() {
+            println!("cargo:rerun-if-changed={}", vapi_c.display());
+        }
+    }
+    let obs_transport_c = native_dir.join("product_observation_transport.c");
+    if obs_transport_c.exists() {
+        println!("cargo:rerun-if-changed={}", obs_transport_c.display());
+    }
     if let Some(directory) = &vapi_include {
-        println!(
-            "cargo:rerun-if-changed={}",
-            PathBuf::from(directory).display()
-        );
+        let vapi_inc_path = PathBuf::from(directory);
+        println!("cargo:rerun-if-changed={}", vapi_inc_path.display());
+        let vapi_sub = vapi_inc_path.join("vapi");
+        if vapi_sub.is_dir() {
+            emit_rerun_headers_in_dir(&vapi_sub);
+        }
     }
     if let Some(directory) = &generated_include {
-        println!("cargo:rerun-if-changed={}", directory.display());
+        emit_rerun_headers_in_dir(directory);
     }
     let library_name = if use_vapi {
         "sakamoto_product_vapi_abi"
@@ -124,16 +163,11 @@ fn main() {
             compiler.arg("-D_DEFAULT_SOURCE=1");
         }
     } else {
-        let native_dir = include_dir.with_file_name("native");
-        println!(
-            "cargo:rerun-if-changed={}",
-            native_dir.join("sakamoto_product_status.h").display()
-        );
         println!(
             "cargo:rerun-if-changed={}",
             source.with_file_name("product_wire.h").display()
         );
-        compiler.arg("-I").arg(native_dir).arg("-DSAKAMOTO_PRODUCT_HOST_FIXTURE=1");
+        compiler.arg("-I").arg(&native_dir).arg("-DSAKAMOTO_PRODUCT_HOST_FIXTURE=1");
     }
     let status = compiler
         .arg("-c")

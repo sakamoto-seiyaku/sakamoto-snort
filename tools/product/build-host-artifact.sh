@@ -8,6 +8,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/tools/product/path-helpers.sh"
+source "$repo_root/tools/product/toolchain-env.sh"
 pin_file="$repo_root/src/product/vpp/pinned-vpp-revision.txt"
 source_manifest="$repo_root/src/product/vpp/product-vpp-artifact.properties"
 expected_revision="$(tr -d '[:space:]' < "$pin_file")"
@@ -234,29 +235,79 @@ if [[ ! -f "$vpp_lib/libvapiclient.so" && ! -f "$vpp_lib/libvapiclient.so.0" ]];
   exit 2
 fi
 
-source "$repo_root/tools/product/build-cache.sh"
-product_open_build_cache host "$artifact_root" \
-  --input "target=$(rustc -vV)" --input "cargo=$(cargo --version)" \
-  --input "cmake=$(cmake --version)" --input "compiler=$(cc --version)" \
-  --input "vpp_stage=$stage_dir" --input "vpp_source=$vpp_source" \
-  --input build_type=default --file "vpp_identity=$stage_manifest" \
-  --file "vapi_patch=$repo_root/src/product/vpp/product-vapi-uds.patch" \
-  --file "vapi_bridge=$repo_root/src/product/native/sakamoto_product_vapi.c"
+sakamoto_resolve_python_with_ply || exit 2
 
-if [[ -e "$artifact_root" ]]; then
-  if [[ ! -d "$artifact_root" || ! -f "$artifact_marker" ||
+source "$repo_root/tools/product/build-cache.sh"
+product_configure_ccache
+product_open_build_cache "$repo_root" host/vpp-native "$artifact_root" \
+  "target=$(rustc -vV | head -n 1)" \
+  "cargo=$(cargo --version)" \
+  "cmake=$(cmake --version | head -n 1)" \
+  "compiler=$(cc --version | head -n 1)" \
+  "python=$SAKAMOTO_PYTHON" \
+  "vpp_stage=$stage_dir" \
+  "vpp_source=$vpp_source" \
+  "host_evidence=$host_evidence" \
+  "test_fault_hooks=$test_fault_hooks" \
+  "root_batch=$root_batch_experiment" \
+  "vpn_udp_batch=$vpn_udp_batch_experiment" \
+  "vpn_tcp_batch=$vpn_tcp_batch_experiment" \
+  "vpn_tcp_progress=$vpn_tcp_progress_experiment" \
+  "vpn_tcp_buffer=$vpn_tcp_buffer_experiment" \
+  "vpn_large_segment=$vpn_large_segment_experiment" \
+  "vpn_tun_mtu=$vpn_tun_mtu" \
+  "vpn_buffer_data_bytes=$vpn_buffer_data_bytes" \
+  "root_verdict_batch=$root_verdict_batch_experiment" \
+  "root_verdict_mode=$root_verdict_batch_mode" \
+  "policy_qualification=$policy_qualification_counters"
+native_cache_dir="$PRODUCT_BUILD_CACHE_DIR"
+echo "buildCache=$native_cache_dir"
+
+product_open_build_cache "$repo_root" cargo/host "$artifact_root" \
+  "rustc=$(rustc -vV | head -n 1)" \
+  "cargo=$(cargo --version)"
+host_cargo_target_dir="$PRODUCT_BUILD_CACHE_DIR"
+
+assert_owned_artifact_root() {
+  if [[ ! -d "$artifact_root" || -L "$artifact_root" || ! -f "$artifact_marker" ||
         -L "$artifact_marker" ||
         "$(tr -d '\r\n' < "$artifact_marker")" != \
           "sakamoto-product-artifact-root-v1" ]]; then
     echo "refusing to clean an unvalidated product artifact root: $artifact_root" >&2
     exit 2
   fi
-  rm -rf -- "$artifact_root"
+}
+
+artifact_parent="$(dirname -- "$artifact_root")"
+artifact_name="$(basename -- "$artifact_root")"
+mkdir -p -- "$artifact_parent"
+artifact_lock="$artifact_parent/.${artifact_name}.lock"
+if [[ -L "$artifact_lock" ]]; then
+  echo "refusing symlink artifact lock: $artifact_lock" >&2
+  exit 2
 fi
-mkdir -p "$artifact_root"
-printf '%s\n' 'sakamoto-product-artifact-root-v1' > "$artifact_marker"
-mkdir -p "$artifact_root/bin" "$artifact_root/lib"
-install -m 0755 "$vpp_bin" "$artifact_root/bin/vpp"
+exec {artifact_lock_fd}>"$artifact_lock"
+flock -x "$artifact_lock_fd"
+
+if [[ -e "$artifact_root" || -L "$artifact_root" ]]; then
+  assert_owned_artifact_root
+fi
+
+# Atomic publish: stage everything in a sibling directory and swap into
+# $artifact_root only after the entire build and verification succeeds.
+staging_root="$(mktemp -d "$artifact_parent/.${artifact_name}.staging.$$.XXXXXX")"
+staging_cleanup_dir="$staging_root"
+cleanup_host_artifact() {
+  if [[ -n "${staging_cleanup_dir:-}" && -e "$staging_cleanup_dir" ]]; then
+    rm -rf -- "$staging_cleanup_dir"
+  fi
+  product_close_build_cache
+}
+trap cleanup_host_artifact EXIT
+
+printf '%s\n' 'sakamoto-product-artifact-root-v1' > "$staging_root/.sakamoto-product-artifact"
+mkdir -p "$staging_root/bin" "$staging_root/lib"
+install -m 0755 "$vpp_bin" "$staging_root/bin/vpp"
 mapfile -t vpp_library_names < <(
   find "$vpp_lib" -mindepth 1 -maxdepth 1 \
     \( -type f -o -type l \) -name 'lib*.so*' -printf '%f\n' | sort)
@@ -264,7 +315,7 @@ if [[ "${#vpp_library_names[@]}" -eq 0 ]]; then
   echo "the pinned VPP install contains no shared runtime libraries" >&2
   exit 2
 fi
-libraries_manifest="$artifact_root/vpp-libraries.sha256"
+libraries_manifest="$staging_root/vpp-libraries.sha256"
 : > "$libraries_manifest"
 for library_name in "${vpp_library_names[@]}"; do
   if [[ ! "$library_name" =~ ^lib[A-Za-z0-9._+-]+$ ]]; then
@@ -274,13 +325,14 @@ for library_name in "${vpp_library_names[@]}"; do
   core_library="$vpp_lib/$library_name"
   resolved_library="$(realpath -e -- "$core_library")" || exit 2
   product_require_within "$vpp_prefix" "$resolved_library" || exit 2
-  cp -a -- "$core_library" "$artifact_root/lib/$library_name"
+  cp -a -- "$core_library" "$staging_root/lib/$library_name"
   printf '%s  %s\n' "$(sha256sum -- "$core_library" | awk '{print $1}')" \
     "$library_name" >> "$libraries_manifest"
 done
-plugin_build="$product_build_cache_dir/product-plugin-build"
+plugin_build="$native_cache_dir/product-plugin-build"
 product_configure_cached "$plugin_build" \
   -S "$repo_root/src/product/vpp" -B "$plugin_build" -G Ninja \
+  -DPython3_EXECUTABLE="$SAKAMOTO_PYTHON" \
   -DVPP_SOURCE_DIR="$vpp_source" \
   -DVPP_INCLUDE_DIR="$vpp_include" \
   -DVPP_APIGEN="$vpp_apigen" \
@@ -299,12 +351,12 @@ product_configure_cached "$plugin_build" \
   -DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT="$root_verdict_batch_experiment" \
   -DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE="$root_verdict_batch_mode" \
   -DSAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS="$policy_qualification_counters" \
-  -DCMAKE_INSTALL_PREFIX="$product_build_cache_dir/plugin-install" \
+  -DCMAKE_INSTALL_PREFIX="$native_cache_dir/plugin-install" \
   -DCMAKE_INSTALL_LIBDIR=lib
 cmake --build "$plugin_build" --target product_core_plugin
-cmake --install "$plugin_build" --prefix "$artifact_root"
+cmake --install "$plugin_build" --prefix "$staging_root"
 
-plugin_dir="$artifact_root/lib/vpp_plugins"
+plugin_dir="$staging_root/lib/vpp_plugins"
 plugin="$plugin_dir/product_core_plugin.so"
 if [[ -L "$plugin_dir" || -L "$plugin" || ! -f "$plugin" ]]; then
   echo "product VPP plugin was not produced at $plugin" >&2
@@ -334,7 +386,7 @@ if ! grep -Eiq '"vl_api_version"[[:space:]]*:[[:space:]]*"0x?'"$manifest_api_crc
   echo "generated product API CRC does not match product-vpp-artifact.properties" >&2
   exit 1
 fi
-generated_api_install="$artifact_root/share/vpp/api/plugins/product_core.api.json"
+generated_api_install="$staging_root/share/vpp/api/plugins/product_core.api.json"
 mkdir -p "$(dirname "$generated_api_install")"
 install -m 0644 "$generated_api" "$generated_api_install"
 generated_vapi_dir="$plugin_build/CMakeFiles/vpp-api/vapi"
@@ -348,14 +400,14 @@ export SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR="$vpp_include"
 export SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$vpp_lib"
 export SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$generated_vapi_dir"
 export SAKAMOTO_PRODUCT_VAPI_REQUIRED=1
-export CARGO_TARGET_DIR="$product_build_cache_dir/cargo-target"
-cargo build --release -p sakamoto-product-core
+export CARGO_TARGET_DIR="$host_cargo_target_dir"
+cargo build --locked --offline --release -p sakamoto-product-core
 install -m 0755 "$CARGO_TARGET_DIR/release/sakamoto-product-core-host" \
-  "$artifact_root/bin/sakamoto-product-core-host"
+  "$staging_root/bin/sakamoto-product-core-host"
 
-install -Dm0644 "$SAKAMOTO_PRODUCT_VAPI_SOURCE" "$artifact_root/include/vapi-client-source.c"
+install -Dm0644 "$SAKAMOTO_PRODUCT_VAPI_SOURCE" "$staging_root/include/vapi-client-source.c"
 cp "$repo_root/src/product/vpp/product-vpp-artifact.properties" \
-  "$artifact_root/product-vpp-artifact.properties"
+  "$staging_root/product-vpp-artifact.properties"
 {
   echo "source.revision=$actual_revision"
   echo "vpp.stage.profile=host"
@@ -385,13 +437,65 @@ cp "$repo_root/src/product/vpp/product-vpp-artifact.properties" \
   echo "generated.api.path=share/vpp/api/plugins/product_core.api.json"
   echo "generated.api.sha256=$(sha256sum "$generated_api_install" | awk '{print $1}')"
   echo "vpp.libraries.sha256=vpp-libraries.sha256"
-  echo "rust.core.sha256=$(sha256sum "$artifact_root/bin/sakamoto-product-core-host" | awk '{print $1}')"
+  echo "rust.core.sha256=$(sha256sum "$staging_root/bin/sakamoto-product-core-host" | awk '{print $1}')"
   echo "rust.core.profile=release"
   echo "rust.core.artifact=target/release/sakamoto-product-core-host"
-} >> "$artifact_root/product-vpp-artifact.properties"
+} >> "$staging_root/product-vpp-artifact.properties"
 
-python3 "$repo_root/tools/product/output_storage.py" "$artifact_root"
+PYTHONDONTWRITEBYTECODE=1 "$SAKAMOTO_PYTHON" -B \
+  "$repo_root/tools/product/output_storage.py" "$staging_root"
 
+publish_host_artifact_atomic() {
+  local operation="$1"
+  local target="$2"
+  local candidate="$3"
+  PYTHONDONTWRITEBYTECODE=1 "$SAKAMOTO_PYTHON" -B - "$operation" "$target" "$candidate" <<'PY'
+import ctypes
+import errno
+import os
+import sys
+
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
+op = sys.argv[1]
+target_path = os.fsencode(sys.argv[2])
+candidate_path = os.fsencode(sys.argv[3])
+flags_by_op = {
+    "fresh": RENAME_NOREPLACE,
+    "exchange": RENAME_EXCHANGE,
+}
+if op not in flags_by_op:
+    print(f"unknown host artifact publish operation: {op}", file=sys.stderr)
+    raise SystemExit(2)
+try:
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+except AttributeError:
+    print("host libc does not provide renameat2 for atomic artifact publication", file=sys.stderr)
+    raise SystemExit(1)
+renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+renameat2.restype = ctypes.c_int
+if renameat2(AT_FDCWD, candidate_path, AT_FDCWD, target_path, flags_by_op[op]) != 0:
+    err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL):
+        print(f"atomic renameat2 ({op}) unsupported on filesystem: {os.strerror(err)}", file=sys.stderr)
+        raise SystemExit(1)
+    raise OSError(err, os.strerror(err))
+PY
+}
+
+if [[ -e "$artifact_root" || -L "$artifact_root" ]]; then
+  assert_owned_artifact_root
+  publish_host_artifact_atomic exchange "$artifact_root" "$staging_root"
+  old_artifact_root="$staging_root"
+  staging_cleanup_dir=""
+  rm -rf -- "$old_artifact_root"
+else
+  publish_host_artifact_atomic fresh "$artifact_root" "$staging_root"
+  staging_cleanup_dir=""
+fi
+
+plugin="$artifact_root/lib/vpp_plugins/product_core_plugin.so"
 echo "artifact=$artifact_root"
 echo "vpp=$vpp_bin"
 echo "plugin=$plugin"
