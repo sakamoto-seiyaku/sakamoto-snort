@@ -1,37 +1,40 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Pixel 6a zero-backdoor Release APK dual-mode (Root + VPN) NSH UI acceptance.
 
 Exercises the real user-facing NSH 4-Tab UI on a zero-backdoor release-candidate
 APK installed via in-place `adb install -r` (never `adb uninstall`):
-1. Negative security checks: `DebugControlActivity` absent/rejected and `run-as`
-   rejected because `android:debuggable` is false.
-2. Upgrade preservation: pre-install SHA-256 of `files/observation/` and
+1. Upgrade preservation: pre-install SHA-256 of `files/observation/` and
    `files/rule-configuration/` matches post-install, and KernelSU grant survives.
-3. Root mode end-to-end via pure NSH 4-Tab UI + host HTTP/DNS peers:
+2. Negative security checks: `DebugControlActivity` absent/rejected, `run-as`
+   rejected because `android:debuggable` is false, and no debuggable package flags.
+3. Root mode end-to-end via pure NSH 4-Tab UI + host HTTP/DNS peers + native
+   arm64 device probe under real app UID (+ inet gid 3003):
    - Tab 1: select Root mode and start protection -> `running · ok`.
-   - Tab 2: apply standard preset (`sakamoto-standard-v1`) and add custom TCP
-     DROP rule for host port 18082.
+   - Tab 2: apply standard preset (`sakamoto-standard-v1`), bind ad rule to app UID,
+     and add custom TCP DROP rule for host port 18082.
    - Tab 4: configure optional DNS proxy to host UDP DNS peer (`<endpoint>:15353`),
      export JSON (`sakamoto-config-v1`), and run `health.ping`.
-   - Real traffic from installed package UID (+ inet gid 3003): allowed HTTP succeeds, blocked
-     domain (`ads.doubleclick.net`) HTTP fails, blocked port (18082) TCP fails,
+   - Real traffic from installed package UID (+ inet gid 3003): allowed HTTP succeeds,
+     blocked domain (`ads.doubleclick.net`) HTTP fails, blocked port (18082) TCP fails,
      allowed DNS (`allowed.s59.test`) answers NOERROR via host peer, blocked DNS
-     (`ads.doubleclick.net`) is refused and never leaks to host peer.
-   - Tab 3: verify live Connections and DNS records visible in UI and persisted
-     in SQLite (`overall.sqlite3`).
-   - ADR-0002 process decoupling: `kill -9 <ui_pid>` keeps `:runtime` and
-     `libvpp_runtime.so` alive with identical PIDs and active enforcement;
-     restarting `MainActivity` reconnects automatically to `running · ok`.
-   - Tab 1: stop protection -> verify `iptables-save | grep -ci sakamoto_product == 0`.
+     (`ads.doubleclick.net`) is refused (rcode=5) and never leaks to host peer.
+   - Pipeline overlap: runs Tab 4 Export JSON + `health.ping`, negative security,
+     Tab 3 Connections & DNS UI, and ADR-0002 (`kill -9` UI + background enforcement +
+     reconnect) while VPP's 30s SYN-drop expiry and the >=5.5s settle window elapse,
+     then verifies `late_arrivals == 0` and SQLite (`overall.sqlite3`) attribution.
+   - Tab 1: stop protection -> verify `iptables-save | grep -ci sakamoto_product == 0`
+     and post-stop SQLite attribution.
 4. VPN mode end-to-end via pure NSH 4-Tab UI + host HTTP/DNS peers:
    - Tab 1: switch to VPN mode, verify Tab 2 retains rules, start protection
      (handling system VPN consent dialog if shown) -> `running · ok` + `tun` up.
-   - Repeat real allow/block HTTP + port + DNS allow/block checks and Tab 3
-     activity refresh.
+   - Repeat real allow/block HTTP + port + DNS allow/block checks, overlapped with
+     Tab 3 activity refresh + SQLite audit + >=5.5s settle and zero late arrivals.
    - Tab 1: stop protection -> verify `state=stopped`, `mayBeActive=false`, no
      residual `tun` interface or `sakamoto_product` iptables chains.
 5. Device restoration: restore pre-acceptance `files/rule-configuration` and
-   `files/observation` byte-for-byte and confirm clean stopped state.
+   `files/observation` byte-for-byte (hash-gated backup cleanup), remove temporary
+   probe binary, and confirm clean stopped state.
 """
 import argparse
 import base64
@@ -72,6 +75,11 @@ TRACKED_FILES = (
 )
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 REMOTE_UI_XML = "/sdcard/s59-ui.xml"
+REMOTE_PROBE = "/data/local/tmp/sakamoto_s59_probe"
+POST_PROBE_SETTLE_S = 5.5
+BLOCKED_TCP_TIMEOUT_MS = 900
+ALLOWED_HTTP_TIMEOUT_MS = 4000
+DNS_PROBE_TIMEOUT_MS = 1500
 
 
 @contextmanager
@@ -175,6 +183,7 @@ def _run_subprocess_in_group(
 def load_module(name: str, relative: str):
     spec = importlib.util.spec_from_file_location(name, ROOT / relative)
     module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
     spec.loader.exec_module(module)
     return module
 
@@ -301,10 +310,26 @@ class Acceptance:
         self._signal_guard = signal_guard
         self.out = args.output.resolve()
         self.out.mkdir(parents=True, exist_ok=True)
+        self._fast_mod = load_module("s59_fast_transport", "tests/device/helpers/fast_transport.py")
+        self.transport = self._fast_mod.FastDeviceTransport(
+            args.serial,
+            adb_fn=self.adb,
+            su_fn=self.su,
+            remote_ui_xml=REMOTE_UI_XML,
+        )
         self.peers = []
         self.preflight_passed = False
         self.backup_created = False
         self.ui_dump_owned = False
+        self.probe_pushed = False
+        self._probe_build_thread: threading.Thread | None = None
+        self._probe_binary_path: Path | None = None
+        self._probe_build_error: BaseException | None = None
+        self._tab_coords: dict[str, tuple[int, int]] = {}
+        self._ime_possibly_open = False
+        self._t_start = time.monotonic()
+        self._last_mark = self._t_start
+        self._timings: list[dict[str, object]] = []
         self.pre_install_hashes: dict[str, str | None] = {}
         self.pre_test_hashes: dict[str, str | None] = {}
         self.app_uid: str = ""
@@ -314,6 +339,13 @@ class Acceptance:
             "endpoint": args.endpoint,
             "checks": {},
         }
+
+    def _mark(self, stage: str) -> None:
+        now = time.monotonic()
+        dt = now - self._last_mark
+        total = now - self._t_start
+        self._last_mark = now
+        self._timings.append({"stage": stage, "delta_s": round(dt, 3), "total_s": round(total, 3)})
 
     def save_json(self, name: str, data):
         (self.out / name).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
@@ -409,6 +441,9 @@ class Acceptance:
         if not SHA256_HEX_RE.fullmatch(digest):
             raise RuntimeError(f"invalid sha256sum output for {remote_path}: {out!r}")
         return digest.lower()
+
+    def files_sha256_batch(self, paths: list[str]) -> dict[str, str | None]:
+        return self.transport.files_sha256_batch(paths)
 
     def backup_exists_on_device(self) -> bool:
         out = self.su(
@@ -521,7 +556,7 @@ class Acceptance:
         # Atomic fail-safe restore: stage under set -eu without deleting BACKUP_DIR;
         # only delete BACKUP_DIR in a separate command AFTER SHA-256 verification succeeds.
         self.adb("shell", "am", "force-stop", PKG)
-        time.sleep(0.5)
+        time.sleep(0.35)
         subdirs = " ".join(shlex.quote(d) for d in directories)
         self.su(
             f"set -eu; "
@@ -542,7 +577,7 @@ class Acceptance:
             f"  fi; "
             f"done"
         )
-        restored_hashes = {p: self.file_sha256_on_device(p) for p in expected}
+        restored_hashes = self.files_sha256_batch(list(expected.keys()))
         if not expected or restored_hashes != expected:
             raise RuntimeError(
                 f"restored hashes mismatch (backup preserved at {BACKUP_DIR}): "
@@ -630,20 +665,42 @@ class Acceptance:
                 vpp_pids.append(pid)
         return {"ui": ui_pids, "runtime": runtime_pids, "vpp": vpp_pids}
 
+    def _start_probe_build_async(self) -> None:
+        if os.environ.get("SAKAMOTO_ADB"):
+            return
+
+        def _worker():
+            try:
+                self._probe_binary_path = self._fast_mod.ensure_device_probe_binary(ROOT)
+            except BaseException as exc:
+                self._probe_build_error = exc
+
+        self._probe_build_thread = threading.Thread(target=_worker, daemon=True)
+        self._probe_build_thread.start()
+
+    def _push_probe_once(self) -> None:
+        if self.probe_pushed:
+            return
+        if self._probe_build_thread is not None:
+            self._probe_build_thread.join(timeout=60)
+            self._probe_build_thread = None
+        if self._probe_build_error is not None:
+            err = self._probe_build_error
+            self._probe_build_error = None
+            raise err
+        local = self._probe_binary_path or self._fast_mod.ensure_device_probe_binary(ROOT)
+        self.probe_pushed = True
+        self.adb("push", str(local), REMOTE_PROBE)
+        self.adb("shell", "chmod", "0755", REMOTE_PROBE)
+
     def dump_ui(self, save_as: str | None = None) -> tuple[str, ET.Element]:
-        self.ui_dump_owned = True
-        raw = self.adb("shell", f"uiautomator dump {REMOTE_UI_XML} >/dev/null 2>&1 && cat {REMOTE_UI_XML}")
-        xml_start = raw.find("<?xml")
-        if xml_start < 0:
-            raise RuntimeError(f"uiautomator dump produced no XML: {raw[:200]!r}")
-        xml_text = raw[xml_start:]
-        if save_as:
-            (self.out / f"{save_as}.xml").write_text(xml_text)
-        return xml_text, ET.fromstring(xml_text)
+        save_path = (self.out / f"{save_as}.xml") if save_as else None
+        xml_text, root = self.transport.dump_ui(save_path=save_path)
+        self.ui_dump_owned = self.ui_dump_owned or self.transport.ui_dump_owned
+        return xml_text, root
 
     def screenshot(self, name: str):
-        png = self.adb("exec-out", "screencap", "-p", binary=True)
-        self.save_bytes(f"{name}.png", png)
+        self.transport.screenshot(self.out / f"{name}.png")
 
     @staticmethod
     def parse_bounds(bounds_str: str) -> tuple[int, int, int, int]:
@@ -691,7 +748,6 @@ class Acceptance:
             cx = (x1 + x2) // 2
             if not (min_y <= cy <= max_y):
                 continue
-            # Check enabled on node or immediate clickable ancestor
             cur = node
             enabled = cur.get("enabled", "true") == "true"
             for _ in range(3):
@@ -717,12 +773,16 @@ class Acceptance:
         out = self.adb("shell", "dumpsys", "input_method", check=False)
         return "mInputShown=true" in out
 
-    def dismiss_ime(self):
+    def dismiss_ime(self, *, force: bool = False):
+        if self.transport.using_u2 and not self._ime_possibly_open and not force:
+            return
         for _ in range(3):
             if not self.is_ime_shown():
+                self._ime_possibly_open = False
                 return
-            self.adb("shell", "input", "keyevent", "KEYCODE_BACK")
-            time.sleep(0.45)
+            self.transport.press_back()
+            time.sleep(0.12 if self.transport.using_u2 else 0.45)
+        self._ime_possibly_open = False
 
     def tap_text(
         self,
@@ -734,87 +794,117 @@ class Acceptance:
         max_swipes: int = 10,
     ):
         for attempt in range(max_swipes + 1):
+            if self.transport.click_text_on_device(label, min_y=min_y, max_y=max_y):
+                return
             _, root = self.dump_ui()
             hit = self.find_clickable_center(root, text=label, min_y=min_y, max_y=max_y)
             if hit:
-                cx, cy, _ = hit
-                self.adb("shell", "input", "tap", cx, cy)
+                self.transport.click(hit[0], hit[1])
                 return
             if attempt == 0:
                 self.dismiss_ime()
             if not scroll_content or attempt == max_swipes:
                 break
             if attempt < max_swipes // 2:
-                self.adb("shell", "input", "swipe", 540, 1750, 540, 950, 260)
+                self.transport.swipe(540, 1850, 540, 650, duration_s=0.22)
             else:
-                self.adb("shell", "input", "swipe", 540, 950, 540, 1750, 260)
-            time.sleep(0.35)
+                self.transport.swipe(540, 650, 540, 1850, duration_s=0.22)
+            time.sleep(0.10 if self.transport.using_u2 else 0.35)
         raise RuntimeError(f"unable to locate enabled button/text: {label!r}")
 
     def tap_tab(self, tab_name: str):
+        if tab_name in self._tab_coords:
+            cx, cy = self._tab_coords[tab_name]
+            self.transport.click(cx, cy)
+            time.sleep(0.12 if self.transport.using_u2 else 0.45)
+            return
         _, root = self.dump_ui()
-        hit = self.find_clickable_center(root, text=tab_name, min_y=2170, max_y=2350)
-        if not hit:
+        for tname in ("状态开关", "规则管理", "活动记录", "设置"):
+            hit = self.find_clickable_center(root, text=tname, min_y=2170, max_y=2350)
+            if hit:
+                self._tab_coords[tname] = (hit[0], hit[1])
+        if tab_name not in self._tab_coords:
             self.dismiss_ime()
             _, root = self.dump_ui()
             hit = self.find_clickable_center(root, text=tab_name, min_y=2170, max_y=2350)
-        if not hit:
-            raise RuntimeError(f"bottom tab not found: {tab_name!r}")
-        cx, cy, _ = hit
-        self.adb("shell", "input", "tap", cx, cy)
-        time.sleep(0.6)
+            if not hit:
+                raise RuntimeError(f"bottom tab not found: {tab_name!r}")
+            self._tab_coords[tab_name] = (hit[0], hit[1])
+        cx, cy = self._tab_coords[tab_name]
+        self.transport.click(cx, cy)
+        time.sleep(0.12 if self.transport.using_u2 else 0.45)
 
     def scroll_top(self):
+        if self.transport.using_u2:
+            self.transport.swipe(540, 900, 540, 1950, duration_s=0.22)
+            time.sleep(0.10)
+            return
         for _ in range(3):
-            self.adb("shell", "input", "swipe", 540, 800, 540, 1950, 220)
+            self.transport.swipe(540, 800, 540, 1950, duration_s=0.22)
             time.sleep(0.2)
 
+    def _fill_input_via_adb_fallback(
+        self, hint_substr: str, value: str, cx: int, cy: int, node: ET.Element, *, clear_existing: bool = True
+    ) -> None:
+        self._ime_possibly_open = True
+        self.dismiss_ime(force=True)
+        for type_try in range(2):
+            self.adb("shell", "input", "tap", cx, cy)
+            self._ime_possibly_open = True
+            time.sleep(0.35)
+            existing = node.get("text", "")
+            if clear_existing and (type_try > 0 or (existing and existing != node.get("hint", ""))):
+                del_count = min(max(len(existing), len(value)) + 8, 48)
+                self.adb(
+                    "shell",
+                    f"input keyevent KEYCODE_MOVE_END && input keyevent {' '.join(['KEYCODE_DEL'] * del_count)}",
+                )
+                time.sleep(0.2)
+            if type_try > 0:
+                self.adb("shell", "input", "keyevent", "KEYCODE_LANGUAGE_SWITCH")
+                time.sleep(0.35)
+            if value:
+                self.adb("shell", "input", "text", value)
+            time.sleep(0.3)
+            self.dismiss_ime()
+            time.sleep(0.25)
+            _, verify_root = self.dump_ui()
+            verify_hit = self.find_clickable_center(
+                verify_root, hint_contains=hint_substr, min_y=335, max_y=2165
+            )
+            if verify_hit is None:
+                raise RuntimeError(
+                    f"input field {hint_substr!r} disappeared after typing {value!r}; cannot verify value"
+                )
+            if verify_hit[2].get("text", "") == value:
+                return
+            cx, cy, node = verify_hit
+        raise RuntimeError(
+            f"input field {hint_substr!r} value mismatch after typing: got {node.get('text', '')!r}, expected {value!r}"
+        )
+
     def fill_input_by_hint(self, hint_substr: str, value: str, *, clear_existing: bool = True):
-        self.dismiss_ime()
-        for attempt in range(8):
+        for _ in range(8):
+            if self.transport.set_text_by_hint(hint_substr, value, min_y=335, max_y=2165):
+                return
             _, root = self.dump_ui()
             hit = self.find_clickable_center(root, hint_contains=hint_substr, min_y=335, max_y=2165)
             if hit:
-                cx, cy, node = hit
-                for type_try in range(2):
-                    self.adb("shell", "input", "tap", cx, cy)
-                    time.sleep(0.35)
-                    existing = node.get("text", "")
-                    if clear_existing and (type_try > 0 or (existing and existing != node.get("hint", ""))):
-                        del_count = min(max(len(existing), len(value)) + 8, 48)
-                        self.adb(
-                            "shell",
-                            f"input keyevent KEYCODE_MOVE_END && input keyevent {' '.join(['KEYCODE_DEL'] * del_count)}",
-                        )
-                        time.sleep(0.2)
-                    if type_try > 0:
-                        # Toggle Gboard out of Chinese mode so ASCII '.' is not mapped to full-width '。'
-                        self.adb("shell", "input", "keyevent", "KEYCODE_LANGUAGE_SWITCH")
-                        time.sleep(0.35)
-                    if value:
-                        self.adb("shell", "input", "text", value)
-                    time.sleep(0.3)
-                    self.dismiss_ime()
-                    time.sleep(0.25)
-                    _, verify_root = self.dump_ui()
-                    verify_hit = self.find_clickable_center(
-                        verify_root, hint_contains=hint_substr, min_y=335, max_y=2165
-                    )
-                    if verify_hit is None:
-                        raise RuntimeError(
-                            f"input field {hint_substr!r} disappeared after typing {value!r}; cannot verify value"
-                        )
-                    if verify_hit[2].get("text", "") == value:
-                        return
-                    cx, cy, node = verify_hit
-                raise RuntimeError(
-                    f"input field {hint_substr!r} value mismatch after typing: got {node.get('text', '')!r}, expected {value!r}"
+                if hit[2].get("text", "") == value:
+                    return
+                bounds = self.parse_bounds(hit[2].get("bounds", ""))
+                if self.transport.set_text_by_bounds(bounds, value):
+                    return
+                self._fill_input_via_adb_fallback(
+                    hint_substr, value, hit[0], hit[1], hit[2], clear_existing=clear_existing
                 )
-            self.adb("shell", "input", "swipe", 540, 1650, 540, 950, 250)
-            time.sleep(0.3)
+                return
+            self.transport.swipe(540, 1800, 540, 700, duration_s=0.22)
+            time.sleep(0.10 if self.transport.using_u2 else 0.30)
         raise RuntimeError(f"input field with hint containing {hint_substr!r} not found")
 
-    def wait_ui(self, predicate, *, timeout: float = 30.0, save_as: str | None = None, interval: float = 0.6):
+    def wait_ui(self, predicate, *, timeout: float = 30.0, save_as: str | None = None, interval: float = 0.12):
+        poll_interval = min(interval, 0.12) if self.transport.using_u2 else max(interval, 0.35)
         deadline = time.monotonic() + timeout
         last_texts: list[str] = []
         while time.monotonic() < deadline:
@@ -824,20 +914,24 @@ class Acceptance:
                 if save_as:
                     (self.out / f"{save_as}.xml").write_text(raw)
                 return raw, root, last_texts
-            time.sleep(interval)
+            time.sleep(poll_interval)
         raise RuntimeError(f"UI wait timed out ({save_as or 'unnamed'}); last_texts={last_texts[:30]}")
 
-    def wait_snapshot(self, predicate, *, timeout: float = 35.0):
+    def wait_snapshot(self, predicate, *, timeout: float = 35.0, interval: float = 0.12):
         deadline = time.monotonic() + timeout
         last = {}
         while time.monotonic() < deadline:
             last = self.read_snapshot()
             if predicate(last):
                 return last
-            time.sleep(0.3)
+            time.sleep(interval)
         raise RuntimeError(f"snapshot wait timed out; last={last}")
 
     def confirm_vpn_dialog_if_present(self) -> bool:
+        if self.transport.confirm_system_dialog_button1(PKG):
+            return True
+        if self.transport.using_u2:
+            return False
         _, root = self.dump_ui()
         for node in root.iter("node"):
             pkg = node.get("package", "")
@@ -848,8 +942,8 @@ class Acceptance:
             if rid == "android:id/button1" or ntext in ("确定", "允许", "OK", "Allow"):
                 x1, y1, x2, y2 = self.parse_bounds(node.get("bounds", ""))
                 if x2 > x1 and y2 > y1:
-                    self.adb("shell", "input", "tap", (x1 + x2) // 2, (y1 + y2) // 2)
-                    time.sleep(1.0)
+                    self.transport.click((x1 + x2) // 2, (y1 + y2) // 2)
+                    time.sleep(0.5)
                     return True
         return False
 
@@ -858,37 +952,37 @@ class Acceptance:
         if fresh:
             flags += ["-S"]
         self.adb("shell", "am", "start", *flags, "-n", f"{PKG}/.MainActivity")
-        time.sleep(1.2)
+        time.sleep(0.20 if self.transport.using_u2 else 0.80)
 
     def send_http_from_device(
-        self, host_header: str, port: int, path: str = "/s59", *, connect_delay_s: float = 0.0
+        self,
+        host_header: str,
+        port: int,
+        path: str = "/s59",
+        *,
+        connect_delay_s: float = 0.0,
+        timeout_ms: int = BLOCKED_TCP_TIMEOUT_MS,
+        abort_on_timeout: bool = False,
     ) -> dict:
-        req = f"GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
-        req_b64 = base64.b64encode(req.encode("ascii")).decode("ascii")
-        # Run as the installed package's real Android UID (+ inet gid 3003) so outbound traffic
-        # traverses Root NFQUEUE (-m owner --uid-owner <app_uid>) and VpnService TUN.
-        # In VPN mode, ADR-0008 async UID resolution settles after TCP connect before payload send
-        # (matching tests/device/s325-http.py's 1500ms connect_delay_ms).
-        if connect_delay_s > 0:
-            producer = f"(sleep {connect_delay_s:.2f}; printf %s {shlex.quote(req_b64)} | base64 -d)"
-            nc_timeout = int(connect_delay_s) + 6
-        else:
-            producer = f"printf %s {shlex.quote(req_b64)} | base64 -d"
-            nc_timeout = 5
+        self._push_probe_once()
+        delay_ms = int(round(connect_delay_s * 1000))
+        abort_flag = 1 if abort_on_timeout else 0
         inner = (
-            f"{producer} | /system/bin/timeout {nc_timeout} "
-            f"/system/bin/nc -4 -n -w 4 -W 4 {shlex.quote(self.args.endpoint)} {int(port)}"
+            f"{REMOTE_PROBE} http {shlex.quote(self.args.endpoint)} {int(port)} "
+            f"{shlex.quote(host_header)} {shlex.quote(path)} {delay_ms} {int(timeout_ms)} {abort_flag}"
         )
-        timed_out = False
-        try:
-            out = self.adb("shell", f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}", check=False, timeout=nc_timeout + 12)
-        except subprocess.TimeoutExpired:
-            out = ""
-            timed_out = True
+        rc, out = self.adb(
+            "shell",
+            f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}",
+            check=False,
+            timeout=int(connect_delay_s) + max(8, int(timeout_ms // 1000) + 6),
+            return_code=True,
+        )
         return {
             "app_uid": self.app_uid,
             "connect_delay_s": connect_delay_s,
-            "timed_out": timed_out,
+            "timeout_ms": int(timeout_ms),
+            "timed_out": rc == 124,
             "has_200_ok": "200 OK" in out,
             "output_preview": out[:400],
         }
@@ -901,62 +995,34 @@ class Acceptance:
         *,
         warm_up: bool = False,
     ) -> dict:
-        query_bytes = build_dns_query(txid, qname)
-        q_b64 = base64.b64encode(query_bytes).decode("ascii")
-        warm_txid = (txid ^ 0x0F00) & 0xFFFF
-        warm_bytes = build_dns_query(warm_txid, "warm.s59.test") if warm_up else b""
+        self._push_probe_once()
+        query_hex = build_dns_query(txid, qname).hex()
         if warm_up:
-            # Per ADR-0008 & tests/device/s316-vpn-dns-proxy.py, VPN mode resolves UDP socket UID
-            # asynchronously after the first datagram; sending a warm-up query then the target query
-            # on the same live UDP socket exercises reliable UID attribution for UID-scoped rules.
-            w_b64 = base64.b64encode(warm_bytes).decode("ascii")
-            producer = (
-                f"(printf %s {shlex.quote(w_b64)} | base64 -d; sleep 0.6; "
-                f"printf %s {shlex.quote(q_b64)} | base64 -d; sleep 1.5)"
-            )
-            kill_sec = 7
+            warm_txid = (txid ^ 0x0F00) & 0xFFFF
+            warm_hex = build_dns_query(warm_txid, "warm.s59.test").hex()
+            warm_delay_ms = 600
         else:
-            producer = f"(printf %s {shlex.quote(q_b64)} | base64 -d; sleep 1.5)"
-            kill_sec = 6
+            warm_hex = "-"
+            warm_delay_ms = 0
         inner = (
-            f"/system/bin/timeout -s KILL {kill_sec} sh -c "
-            f"\"{producer} | /system/bin/nc -4 -n -u -w 3 -W 3 {shlex.quote(target_ip)} 53 2>/dev/null\" | base64"
+            f"{REMOTE_PROBE} dns {shlex.quote(target_ip)} 53 "
+            f"{query_hex} {warm_hex} {warm_delay_ms} {DNS_PROBE_TIMEOUT_MS}"
         )
-        timed_out = False
-        try:
-            raw_out = self.adb(
-                "shell",
-                f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}",
-                check=False,
-                timeout=kill_sec + 10,
-                stdout_only=True,
-            )
-        except subprocess.TimeoutExpired:
-            raw_out = ""
-            timed_out = True
-        raw_b64 = "".join(raw_out.split())
-        full_reply = base64.b64decode(raw_b64, validate=True) if raw_b64 else b""
-        reply = full_reply
-        warm_reply_len = 0
-        if warm_up and full_reply:
-            # Our host DNS peer responds to warm.s59.test with a fixed 16-byte A RR answer.
-            expected_warm_len = len(warm_bytes) + 16
-            if len(full_reply) >= expected_warm_len and full_reply[:2] == struct.pack("!H", warm_txid):
-                warm_reply_len = expected_warm_len
-                reply = full_reply[expected_warm_len:]
-            else:
-                target_prefix = struct.pack("!H", txid)
-                idx = full_reply.find(target_prefix, 2)
-                if idx >= 0:
-                    warm_reply_len = idx
-                    reply = full_reply[idx:]
+        rc, raw_out = self.adb(
+            "shell",
+            f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}",
+            check=False,
+            timeout=10,
+            stdout_only=True,
+            return_code=True,
+        )
+        hex_str = "".join(raw_out.split())
+        reply = bytes.fromhex(hex_str) if hex_str and len(hex_str) % 2 == 0 else b""
         header = parse_dns_header(reply)
         return {
             "app_uid": self.app_uid,
             "warm_up": warm_up,
-            "warm_reply_len": warm_reply_len,
-            "full_reply_len": len(full_reply),
-            "timed_out": timed_out,
+            "timed_out": rc == 124,
             "qname": qname,
             "txid": txid,
             "target_ip": target_ip,
@@ -965,36 +1031,35 @@ class Acceptance:
             "header": header,
         }
 
-    def inspect_sqlite_observation(self, generation: int, label: str) -> dict:
+    def _read_consistent_sqlite_snapshot(self, label: str) -> tuple[list[str], list[tuple[int | None, dict]], list[dict]]:
         local_db = self.out / f"{label}-overall.sqlite3"
         stage_dir = self.out / f".{label}-sqlite-stage"
         last_err: Exception | None = None
-        tables: list[str] = []
-        recent_rows: list[tuple] = []
-        dns_rows: list[tuple] = []
-        for attempt in range(5):
+        for attempt in range(6):
             # Snapshot overall.sqlite3 together with any active -wal/-shm sidecars in one call
             # so concurrent commits by :runtime never produce a torn SQLite image.
-            tar_b64 = self.su(
-                f"cd {FILES_ROOT}/observation && "
-                "files='overall.sqlite3'; "
-                "[ -f overall.sqlite3-wal ] && files=\"$files overall.sqlite3-wal\"; "
-                "[ -f overall.sqlite3-shm ] && files=\"$files overall.sqlite3-shm\"; "
-                "tar -cf - $files | base64",
-                check=True,
-                timeout=30,
-            )
-            tar_bytes = base64.b64decode("".join(tar_b64.split()))
+            # Decode JSON rows INSIDE this retry loop so WAL torn-frame JSON truncation retries cleanly.
             shutil.rmtree(stage_dir, ignore_errors=True)
             stage_dir.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-                for member in tf.getmembers():
-                    if member.name in ("overall.sqlite3", "overall.sqlite3-wal", "overall.sqlite3-shm"):
-                        extracted = tf.extractfile(member)
-                        if extracted is not None:
-                            (stage_dir / member.name).write_bytes(extracted.read())
-            staged_db = stage_dir / "overall.sqlite3"
             try:
+                tar_b64 = self.su(
+                    f"cd {FILES_ROOT}/observation && "
+                    "files='overall.sqlite3'; "
+                    "[ -f overall.sqlite3-wal ] && files=\"$files overall.sqlite3-wal\"; "
+                    "[ -f overall.sqlite3-shm ] && files=\"$files overall.sqlite3-shm\"; "
+                    "tar -cf - $files | base64",
+                    check=True,
+                    timeout=30,
+                    stdout_only=True,
+                )
+                tar_bytes = base64.b64decode("".join(tar_b64.split()))
+                with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+                    for member in tf.getmembers():
+                        if member.name in ("overall.sqlite3", "overall.sqlite3-wal", "overall.sqlite3-shm"):
+                            extracted = tf.extractfile(member)
+                            if extracted is not None:
+                                (stage_dir / member.name).write_bytes(extracted.read())
+                staged_db = stage_dir / "overall.sqlite3"
                 conn = sqlite3.connect(str(staged_db))
                 try:
                     cur = conn.cursor()
@@ -1005,34 +1070,63 @@ class Acceptance:
                     dns_rows = cur.execute("SELECT key, value FROM observation WHERE kind = 20").fetchall()
                 finally:
                     conn.close()
+
+                recent_records: list[tuple[int | None, dict]] = []
+                for key, val in recent_rows:
+                    obj = json.loads(bytes(val).decode("utf-8"))
+                    rec = obj.get("record", obj) if isinstance(obj, dict) else {}
+                    rec_gen = rec.get("generation")
+                    if rec_gen is None and ":" in key:
+                        parts = key.split(":")
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            rec_gen = int(parts[1])
+                    recent_records.append((rec_gen, rec))
+                dns_records: list[dict] = []
+                for _key, val in dns_rows:
+                    obj = json.loads(bytes(val).decode("utf-8"))
+                    rec = obj.get("record", obj) if isinstance(obj, dict) else {}
+                    dns_records.append(rec)
+
                 shutil.copy2(staged_db, local_db)
                 shutil.rmtree(stage_dir, ignore_errors=True)
-                break
-            except sqlite3.DatabaseError as exc:
+                return tables, recent_records, dns_records
+            except (sqlite3.DatabaseError, json.JSONDecodeError, UnicodeDecodeError, tarfile.TarError, ValueError) as exc:
                 last_err = exc
                 shutil.rmtree(stage_dir, ignore_errors=True)
-                time.sleep(0.6 * (attempt + 1))
-        else:
-            raise AssertionError(f"failed to read consistent SQLite observation snapshot after retries: {last_err}")
+                time.sleep(0.35 * (attempt + 1))
+        raise AssertionError(f"failed to read consistent SQLite observation snapshot after retries: {last_err}")
 
-        recent_records = []
-        for key, val in recent_rows:
-            obj = json.loads(bytes(val).decode("utf-8"))
-            rec = obj.get("record", obj) if isinstance(obj, dict) else {}
-            rec_gen = rec.get("generation")
-            if rec_gen is None and ":" in key:
-                parts = key.split(":")
-                if len(parts) >= 2 and parts[1].isdigit():
-                    rec_gen = int(parts[1])
-            recent_records.append((rec_gen, rec))
-        dns_records = []
-        for _key, val in dns_rows:
-            obj = json.loads(bytes(val).decode("utf-8"))
-            rec = obj.get("record", obj) if isinstance(obj, dict) else {}
-            dns_records.append(rec)
-        recent_in_gen = [rec for g, rec in recent_records if g == generation]
-        dns_in_gen = [rec for rec in dns_records if rec.get("generation") == generation]
+    def inspect_sqlite_observation(
+        self,
+        generation: int,
+        label: str,
+        *,
+        wait_for_port_block_deadline: float | None = None,
+    ) -> dict:
         app_uid_int = int(self.app_uid)
+        while True:
+            tables, recent_records, dns_records = self._read_consistent_sqlite_snapshot(label)
+            recent_in_gen = [rec for g, rec in recent_records if g == generation]
+            dns_in_gen = [rec for rec in dns_records if rec.get("generation") == generation]
+            app_port_blocked_conns = [
+                rec for rec in recent_in_gen
+                if rec.get("uid") == app_uid_int
+                and self.args.block_port in (rec.get("ports") or [])
+                and any(
+                    a.get("actual_action") == 2 and a.get("name") == "S59Block18082"
+                    for a in (rec.get("attribution") or [])
+                    if isinstance(a, dict)
+                )
+            ]
+            if (
+                not app_port_blocked_conns
+                and wait_for_port_block_deadline is not None
+                and time.monotonic() < wait_for_port_block_deadline
+            ):
+                time.sleep(1.0)
+                continue
+            break
+
         assert len(recent_in_gen) >= 1, (
             f"overall.sqlite3 has 0 recent connection records (kind=2) in generation={generation} "
             f"(total={len(recent_records)})"
@@ -1064,16 +1158,6 @@ class Acceptance:
             f"overall.sqlite3 DNS records in gen={generation} missing ads.doubleclick.net "
             f"(uid={app_uid_int}, action=2, rcode=5): {dns_in_gen[:20]}"
         )
-        app_port_blocked_conns = [
-            rec for rec in recent_in_gen
-            if rec.get("uid") == app_uid_int
-            and self.args.block_port in (rec.get("ports") or [])
-            and any(
-                a.get("actual_action") == 2 and a.get("name") == "S59Block18082"
-                for a in (rec.get("attribution") or [])
-                if isinstance(a, dict)
-            )
-        ]
         assert app_port_blocked_conns, (
             f"overall.sqlite3 recent connections in gen={generation} missing blocked TCP port "
             f"{self.args.block_port} for uid={app_uid_int} (S59Block18082)"
@@ -1126,23 +1210,157 @@ class Acceptance:
         self.dismiss_ime()
         self.launch_main_activity()
         self.tap_tab("状态开关")
-        self.scroll_top()
+        if not self.transport.text_exists_on_device(text="停止防护"):
+            self.scroll_top()
         self.tap_text("停止防护")
         return self.wait_snapshot(lambda s: s.get("state") == "stopped" and s.get("mayBeActive") == "false", timeout=30)
 
-    def configure_rules_and_dns_via_ui(self, label: str) -> tuple[dict, str]:
-        # Tab 2: Apply standard preset, bind ad-domain rule to real app UID, and add custom TCP port 18082 DROP rule
+    def start_protection_via_ui(self, mode: str, label: str) -> tuple[dict, int]:
+        self.tap_tab("状态开关")
+        target_label = "Root 模式 (NFQUEUE)" if mode == "root" else "VPN 模式 (免 Root)"
+        if not self.transport.text_exists_on_device(text=target_label):
+            self.scroll_top()
+        self.tap_text(target_label)
+        time.sleep(0.25 if self.transport.using_u2 else 0.5)
+        self.tap_text("启动防护")
+
+        deadline = time.monotonic() + 45.0
+        vpn_fault_checked = False
+        start_retried = False
+        tap_ts = time.monotonic()
+        snap: dict[str, str] = {}
+        while time.monotonic() < deadline:
+            if mode == "vpn":
+                self.confirm_vpn_dialog_if_present()
+            snap = self.read_snapshot()
+            if (
+                snap.get("state") == "running"
+                and snap.get("protectionRunning") == "true"
+                and snap.get("profile") == mode
+            ):
+                break
+            if (
+                not start_retried
+                and snap.get("state") == "stopped"
+                and (time.monotonic() - tap_ts) >= 3.5
+                and not self.transport.text_exists_on_device(text_contains="正在启动")
+            ):
+                start_retried = True
+                self.tap_text(target_label)
+                time.sleep(0.25 if self.transport.using_u2 else 0.5)
+                self.tap_text("启动防护")
+            if mode == "vpn" and not vpn_fault_checked and (time.monotonic() - tap_ts) >= 1.5:
+                vpn_fault_checked = True
+                if self.transport.click_text_on_device("申请 VPN 授权", min_y=260, max_y=2165):
+                    time.sleep(0.8)
+                    self.confirm_vpn_dialog_if_present()
+                    time.sleep(0.4)
+                    self.tap_text("启动防护")
+                elif not self.transport.using_u2:
+                    _, root_after_tap = self.dump_ui()
+                    if self.find_clickable_center(root_after_tap, text="申请 VPN 授权", min_y=260, max_y=2165):
+                        self.tap_text("申请 VPN 授权")
+                        time.sleep(1.0)
+                        self.confirm_vpn_dialog_if_present()
+                        time.sleep(0.6)
+                        self.tap_text("启动防护")
+            time.sleep(0.12)
+        else:
+            raise AssertionError(f"{mode}: runtime never reached running state; last={snap}")
+
+        # Avoid waiting for the 4s UI poll tick once :runtime has reached running state.
+        if not self.transport.text_exists_on_device(text_contains="running · ok"):
+            self.transport.click_text_on_device("立即刷新", min_y=335, max_y=2165)
+        self.transport.wait_text_on_device(text_contains="running · ok", timeout=10.0)
+        self.wait_ui(
+            lambda _r, ts: any("running · ok" in t for t in ts)
+            and any("protecting=true" in t and "adapter=true" in t for t in ts),
+            timeout=15,
+            save_as=f"{label}-running",
+        )
+        self.screenshot(f"{label}-running")
+        generation = int(snap["generation"])
+        assert generation > 0, snap
+        self._mark(f"{label}:started-gen{generation}")
+        return snap, generation
+
+    def stop_protection_via_ui(self, save_as: str) -> dict:
+        self.tap_tab("状态开关")
+        if not self.transport.text_exists_on_device(text="停止防护"):
+            self.scroll_top()
+        self.tap_text("停止防护")
+        deadline = time.monotonic() + 30.0
+        retried_tap = False
+        tap_ts = time.monotonic()
+        snap: dict[str, str] = {}
+        while time.monotonic() < deadline:
+            snap = self.read_snapshot()
+            if (
+                snap.get("state") == "stopped"
+                and snap.get("mayBeActive") == "false"
+                and snap.get("protectionRunning", "false") == "false"
+            ):
+                break
+            if not retried_tap and (time.monotonic() - tap_ts) >= 4.0:
+                retried_tap = True
+                self.scroll_top()
+                if not self.transport.click_text_on_device("停止防护", min_y=260, max_y=2165):
+                    _, root = self.dump_ui()
+                    if self.find_clickable_center(root, text="停止防护", min_y=260, max_y=2165):
+                        self.tap_text("停止防护")
+            time.sleep(0.12)
+        else:
+            raise RuntimeError(f"snapshot wait for stopped timed out; last={snap}")
+
+        # Avoid waiting for the 4s UI poll tick once :runtime has reached stopped state.
+        if not self.transport.text_exists_on_device(text_contains="stopped ·"):
+            self.transport.click_text_on_device("立即刷新", min_y=335, max_y=2165)
+        self.transport.wait_text_on_device(text_contains="stopped ·", timeout=10.0)
+        self.wait_ui(
+            lambda _r, ts: any(t.startswith("stopped ·") for t in ts),
+            timeout=15,
+            save_as=save_as,
+        )
+        self.screenshot(save_as)
+        self._mark(f"{save_as}:stopped")
+        return snap
+
+    def configure_rules_via_ui(self, label: str, *, on_port_rule_ready=None) -> None:
+        """Configure Tab 2 custom DROP rule (S59Block18082) + standard rule pack.
+
+        Adding S59Block18082 first (standard preset merges without overwriting custom rules)
+        allows Root mode to fire its blocked-port TCP probe ~6s earlier so VPP's 30s
+        SYN-drop idle timer overlaps preset binding, DNS save, remaining probes, and UI checks.
+        """
         self.tap_tab("规则管理")
-        self.scroll_top()
+
+        for _ in range(2):
+            self.tap_text("新增规则")
+            if self.transport.wait_text_on_device(text="保存规则", timeout=3.0):
+                break
+            self.scroll_top()
+        self.fill_input_by_hint("规则名称", "S59Block18082")
+        for chip in ("拦截 (DROP)", "TCP", "出站", "全部网络"):
+            self.tap_text(chip)
+        self.fill_input_by_hint("应用 UID", self.app_uid)
+        self.fill_input_by_hint("目标端口", str(self.args.block_port))
+        self.tap_text("保存规则")
+        _, _, after_save_texts = self.wait_ui(
+            lambda _r, ts: any("S59Block18082" in t for t in ts)
+            or any("规则已保存并编译" in t for t in ts),
+            timeout=20,
+            save_as=f"{label}-tab2-custom-rule",
+        )
+        if on_port_rule_ready is not None:
+            on_port_rule_ready()
+
         self.tap_text("应用标准规则包")
+        self.transport.wait_text_on_device(text_contains="标准拦截：常见广告域名", timeout=15.0)
         _, _, preset_texts = self.wait_ui(
             lambda _r, ts: any("标准拦截：常见广告域名" in t for t in ts),
             timeout=20,
             save_as=f"{label}-tab2-preset",
         )
-        # VPP product_rule_config_activate compiles rules with concrete UIDs (or explicit bindings);
-        # edit the merged preset ad-domain rule via Tab 2 UI to bind it directly to this app's UID
-        # while keeping its native-v1 domain list expression (1100 -> sakamoto-ads-v1) intact.
         ad_idx = None
         for t in preset_texts:
             m = re.match(r"^#(\d+)\s+标准拦截：常见广告域名$", t.strip())
@@ -1151,7 +1369,7 @@ class Acceptance:
                 break
         assert ad_idx is not None, f"could not locate preset ad rule index in Tab 2: {preset_texts[:40]}"
         self.tap_text(f"编辑 #{ad_idx}")
-        time.sleep(0.5)
+        self.transport.wait_text_on_device(text="保存规则", timeout=5.0)
         self.fill_input_by_hint("应用 UID", self.app_uid)
         self.tap_text("保存规则")
         self.wait_ui(
@@ -1160,44 +1378,53 @@ class Acceptance:
             timeout=20,
             save_as=f"{label}-tab2-preset-bound",
         )
-
-        self.scroll_top()
-        self.tap_text("新增规则")
-        time.sleep(0.5)
-        self.fill_input_by_hint("规则名称", "S59Block18082")
-        self.tap_text("拦截 (DROP)")
-        self.tap_text("TCP")
-        self.tap_text("出站")
-        self.tap_text("全部网络")
-        self.fill_input_by_hint("应用 UID", self.app_uid)
-        self.fill_input_by_hint("目标端口", str(self.args.block_port))
-        self.tap_text("保存规则")
-        self.wait_ui(
-            lambda _r, ts: any("S59Block18082" in t for t in ts),
-            timeout=20,
-            save_as=f"{label}-tab2-custom-rule",
-        )
+        if not any("S59Block18082" in t for t in after_save_texts):
+            self.transport.swipe(540, 1750, 540, 900, duration_s=0.22)
+            time.sleep(0.12 if self.transport.using_u2 else 0.4)
+            self.wait_ui(
+                lambda _r, ts: any("S59Block18082" in t for t in ts),
+                timeout=15,
+                save_as=f"{label}-tab2-custom-rule-visible",
+            )
         self.screenshot(f"{label}-tab2-rules")
+        self._mark(f"{label}:tab2-rules-done")
 
-        # Tab 4: Enable custom DNS proxy to host peer, export JSON, run health.ping
+    def configure_dns_save_via_ui(self, label: str) -> None:
+        """Tab 4: Enable custom DNS proxy to host peer and save ONLY."""
         self.tap_tab("设置")
-        self.scroll_top()
-        _, settings_el = self.dump_ui()
-        sw_hit = self.find_clickable_center(settings_el, content_desc="启用自定义 DNS 代理", min_y=330, max_y=2165)
-        assert sw_hit is not None, "DNS proxy switch not found in Tab 4"
-        if sw_hit[2].get("checked") != "true":
-            self.adb("shell", "input", "tap", sw_hit[0], sw_hit[1])
-            time.sleep(0.5)
+        if not self.transport.ensure_switch_by_desc("启用自定义 DNS 代理", checked=True):
+            self.scroll_top()
+            if not self.transport.ensure_switch_by_desc("启用自定义 DNS 代理", checked=True):
+                _, settings_el = self.dump_ui()
+                sw_hit = self.find_clickable_center(
+                    settings_el, content_desc="启用自定义 DNS 代理", min_y=330, max_y=2165
+                )
+                assert sw_hit is not None, "DNS proxy switch not found in Tab 4"
+                if sw_hit[2].get("checked") != "true":
+                    self.transport.click(sw_hit[0], sw_hit[1])
+                    time.sleep(0.35)
         self.fill_input_by_hint("上游 DNS IP", self.args.endpoint)
         self.fill_input_by_hint("上游 DNS 端口", str(self.args.dns_port))
         self.tap_text("保存 DNS 配置")
+        self.transport.wait_text_on_device(
+            text_contains=f"代理 {self.args.endpoint}:{self.args.dns_port}", timeout=15.0
+        )
         self.wait_ui(
             lambda _r, ts: any(f"代理 {self.args.endpoint}:{self.args.dns_port}" in t for t in ts),
-            timeout=20,
+            timeout=15,
             save_as=f"{label}-tab4-dns",
         )
+        self._mark(f"{label}:tab4-dns-saved")
 
+    def configure_rules_and_dns_save_via_ui(self, label: str) -> None:
+        self.configure_rules_via_ui(label)
+        self.configure_dns_save_via_ui(label)
+
+    def verify_tab4_export_and_health_ping(self, label: str) -> tuple[dict, str]:
+        if not self.transport.text_exists_on_device(text="导出 JSON"):
+            self.tap_tab("设置")
         self.tap_text("导出 JSON")
+        self.transport.wait_text_on_device(text_contains="sakamoto-config-v1", timeout=15.0)
         _, _, export_texts = self.wait_ui(
             lambda _r, ts: any("sakamoto-config-v1" in t and "S59Block18082" in t for t in ts),
             timeout=15,
@@ -1209,6 +1436,9 @@ class Acceptance:
         assert any(r.get("name") == "S59Block18082" for r in exported_doc.get("rules", [])), exported_doc
 
         self.tap_text("运行健康检查 (health.ping)")
+        self.transport.wait_text_on_device(
+            text_contains="正常 (backend=android, protocol=v1", timeout=15.0
+        )
         _, _, ping_texts = self.wait_ui(
             lambda _r, ts: any("正常 (backend=android, protocol=v1" in t for t in ts),
             timeout=15,
@@ -1216,32 +1446,355 @@ class Acceptance:
         )
         self.screenshot(f"{label}-tab4-settings")
         ping_line = next(t for t in ping_texts if "正常 (backend=android, protocol=v1" in t)
+        self._mark(f"{label}:tab4-export-ping-done")
         return exported_doc, ping_line
 
-    def stop_protection_via_ui(self, save_as: str):
-        self.tap_tab("状态开关")
-        self.scroll_top()
-        time.sleep(0.5)
-        self.tap_text("停止防护")
+    def run_negative_security_checks(self) -> dict:
+        """Verify DebugControlActivity absent/rejected, run-as rejected, and non-debuggable flags."""
+        batch_script = (
+            f"echo __DBG_START__; "
+            f"am start -n {shlex.quote(PKG + '/.DebugControlActivity')} 2>&1 || true; "
+            f"echo __DBG_END__; "
+            f"echo __RUNAS_START__; "
+            f"run-as {shlex.quote(PKG)} id 2>&1; "
+            f"echo __RUNAS_RC__:$?; "
+            f"echo __RUNAS_END__; "
+            f"echo __PKG_START__; "
+            f"dumpsys package {shlex.quote(PKG)} | grep -E 'pkgFlags=|DebugControlActivity' || true; "
+            f"echo __PKG_END__"
+        )
+        raw = self.adb("shell", batch_script, check=False)
+
+        def _extract(start_tok: str, end_tok: str) -> str:
+            s = raw.find(start_tok)
+            e = raw.find(end_tok)
+            if s < 0 or e < 0 or e < s:
+                return ""
+            return raw[s + len(start_tok) : e].strip()
+
+        debug_act = _extract("__DBG_START__", "__DBG_END__")
+        run_as_block = _extract("__RUNAS_START__", "__RUNAS_END__")
+        pkg_flags_out = _extract("__PKG_START__", "__PKG_END__")
+
+        run_as_rc = 0
+        run_as_lines = []
+        for line in run_as_block.splitlines():
+            if line.startswith("__RUNAS_RC__:"):
+                try:
+                    run_as_rc = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    run_as_rc = 1
+            else:
+                run_as_lines.append(line)
+        run_as_out = "\n".join(run_as_lines).strip()
+
+        (self.out / "neg-debug-activity.txt").write_text(debug_act + "\n")
+        (self.out / "neg-run-as.txt").write_text(run_as_out + "\n")
+
+        assert (
+            "does not exist" in debug_act
+            or "Error" in debug_act
+            or "SecurityException" in debug_act
+            or "unable to resolve" in debug_act.lower()
+        ), f"DebugControlActivity unexpectedly resolved: {debug_act}"
+        assert (
+            run_as_rc != 0
+            and "not debuggable" in run_as_out.lower()
+            and "uid=" not in run_as_out.lower()
+        ), f"Release APK unexpectedly allowed run-as (rc={run_as_rc}): {run_as_out}"
+        assert "DEBUGGABLE" not in pkg_flags_out, f"Release APK unexpectedly has DEBUGGABLE flag: {pkg_flags_out}"
+        assert "DebugControlActivity" not in pkg_flags_out, (
+            f"Release APK manifest unexpectedly contains DebugControlActivity: {pkg_flags_out}"
+        )
+
+        self._mark("negative-security-done")
+        return {
+            "debug_activity_rejected": True,
+            "debug_activity_output": debug_act,
+            "run_as_rejected": True,
+            "run_as_rc": run_as_rc,
+            "run_as_output": run_as_out,
+            "debuggable_flag_absent": True,
+        }
+
+    def verify_tab3_activity_ui(self, mode: str) -> tuple[str, str]:
+        self.tap_tab("活动记录")
+        self.tap_text("连接记录 (Connections)")
+        self.tap_text("刷新活动")
+        _, _, conn_texts = self.wait_ui(
+            lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts),
+            timeout=20,
+            save_as=f"{mode}-tab3-connections",
+        )
+        self.screenshot(f"{mode}-tab3-connections")
+
+        self.tap_text("DNS 查询 (DNS)")
+        time.sleep(0.15 if self.transport.using_u2 else 0.7)
+        self.tap_text("刷新活动")
+        self.fill_input_by_hint("按域名 / IP / 端口 / UID / 规则过滤", self.app_uid)
+        self.tap_text("筛选")
         try:
-            self.wait_ui(
-                lambda _r, ts: any(t.startswith("stopped ·") for t in ts),
+            _, _, dns_texts = self.wait_ui(
+                lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
+                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
+                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
                 timeout=12,
-                save_as=save_as,
+                save_as=f"{mode}-tab3-dns",
             )
-            return
         except RuntimeError:
-            # Retry once if the first tap landed during Tab 1 fling deceleration or 4s poll relayout.
-            self.scroll_top()
-            time.sleep(0.5)
-            _, root = self.dump_ui()
-            if self.find_clickable_center(root, text="停止防护", min_y=260, max_y=2165):
-                self.tap_text("停止防护")
-            self.wait_ui(
-                lambda _r, ts: any(t.startswith("stopped ·") for t in ts),
-                timeout=25,
-                save_as=save_as,
+            self.tap_text("DNS 查询 (DNS)")
+            time.sleep(0.35)
+            self.tap_text("筛选")
+            _, _, dns_texts = self.wait_ui(
+                lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
+                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
+                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
+                timeout=15,
+                save_as=f"{mode}-tab3-dns",
             )
+        self.screenshot(f"{mode}-tab3-dns")
+        self.tap_text("重置")
+        self._mark(f"{mode}:tab3-ui-done")
+        return (
+            next((t for t in conn_texts if "共 " in t), ""),
+            next((t for t in dns_texts if "共 " in t), ""),
+        )
+
+    def run_traffic_probes(
+        self,
+        mode: str,
+        http_allow,
+        http_block,
+        dns_peer,
+        generation: int,
+        *,
+        pre_port_blocked: tuple[dict, int] | None = None,
+    ) -> tuple[dict, float, dict[str, int]]:
+        """Execute all 5 allow/block HTTP + TCP port + DNS probes and return (summary, probe_done_ts, cursors)."""
+        allow_cursor = http_allow.cursor()
+        block_cursor = pre_port_blocked[1] if pre_port_blocked is not None else http_block.cursor()
+        dns_cursor = dns_peer.cursor()
+        connect_delay_s = 1.5 if mode == "vpn" else 0.0
+        base_txid = 0x5900 if mode == "root" else 0x5910
+
+        # Run blocked TCP port probe FIRST (or reuse the one fired immediately after Tab 2 rules)
+        # so VPP's 30s SYN-drop idle timer starts earliest.
+        abort_root = mode == "root"
+        if pre_port_blocked is not None:
+            http_port_blocked = pre_port_blocked[0]
+        else:
+            http_port_blocked = self.send_http_from_device(
+                "portblocked.s59.test",
+                self.args.block_port,
+                f"/s59-{mode}-blocked-port",
+                connect_delay_s=connect_delay_s,
+                timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+                abort_on_timeout=abort_root,
+            )
+        http_ok = self.send_http_from_device(
+            "allowed.s59.test",
+            self.args.allow_port,
+            f"/s59-{mode}-allow",
+            connect_delay_s=connect_delay_s,
+            timeout_ms=ALLOWED_HTTP_TIMEOUT_MS,
+            abort_on_timeout=abort_root,
+        )
+        http_domain_blocked = self.send_http_from_device(
+            "ads.doubleclick.net",
+            self.args.allow_port,
+            f"/s59-{mode}-blocked-domain",
+            connect_delay_s=connect_delay_s,
+            timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+            abort_on_timeout=abort_root,
+        )
+        dns_allow = self.send_dns_from_device(
+            "allowed.s59.test",
+            base_txid + 1,
+            "1.1.1.1",
+            warm_up=(mode == "vpn"),
+        )
+        dns_block = self.send_dns_from_device(
+            "ads.doubleclick.net",
+            base_txid + 2,
+            "1.1.1.1",
+            warm_up=(mode == "vpn"),
+        )
+        probe_done_ts = time.monotonic()
+        post_cursors = {
+            "http_allow": http_allow.cursor(),
+            "http_block": http_block.cursor(),
+            "dns_peer": dns_peer.cursor(),
+        }
+        self._mark(f"{mode}:5-probes-done")
+
+        all_allow = http_allow.requests(after=allow_cursor)
+        allow_reqs = [r for r in all_allow if r.get("host") == "allowed.s59.test"]
+        domain_leaks = [r for r in all_allow if r.get("host") == "ads.doubleclick.net"]
+        port_leaks = http_block.requests(after=block_cursor)
+        all_dns = dns_peer.received(after=dns_cursor)
+        dns_seen_allow = [q for q in all_dns if q.get("qname") == "allowed.s59.test"]
+        dns_leaks = [q for q in all_dns if q.get("qname") == "ads.doubleclick.net"]
+
+        assert http_ok["has_200_ok"], f"{mode}: allowed HTTP failed: {http_ok}"
+        assert allow_reqs, f"{mode}: host peer missed allowed HTTP: {all_allow}"
+        assert not http_domain_blocked["has_200_ok"], (
+            f"{mode}: blocked domain HTTP unexpectedly succeeded: {http_domain_blocked}"
+        )
+        assert not domain_leaks, f"{mode}: blocked domain HTTP leaked to host peer: {domain_leaks}"
+        assert not http_port_blocked["has_200_ok"], (
+            f"{mode}: blocked port HTTP unexpectedly succeeded: {http_port_blocked}"
+        )
+        assert not port_leaks, f"{mode}: blocked port HTTP leaked to host peer: {port_leaks}"
+        if not (
+            dns_allow["header"].get("valid")
+            and dns_allow["header"].get("rcode") == 0
+            and dns_allow["header"].get("ancount", 0) >= 1
+        ):
+            diag_sql = {}
+            try:
+                diag_sql = self.inspect_sqlite_observation(generation, f"{mode}-dns-diag")
+            except Exception as exc:
+                diag_sql = {"error": str(exc)}
+            raise AssertionError(
+                f"{mode}: allowed DNS did not return NOERROR answer: {dns_allow}; "
+                f"peer_received={all_dns}; sqlite_diag={diag_sql}"
+            )
+        assert dns_seen_allow, f"{mode}: host DNS peer did not receive allowed.s59.test: {all_dns}"
+        assert not dns_leaks, f"{mode}: blocked DNS query leaked to host upstream peer: {dns_leaks}"
+        assert dns_block["header"].get("valid") and dns_block["header"].get("rcode") == 5, (
+            f"{mode}: blocked DNS under built-in proxy did not return REFUSED (rcode=5): {dns_block}"
+        )
+
+        summary = {
+            "http_allow": http_ok,
+            "http_allow_peer_count": len(allow_reqs),
+            "http_domain_blocked": http_domain_blocked,
+            "http_domain_leaks": len(domain_leaks),
+            "http_port_blocked": http_port_blocked,
+            "http_port_leaks": len(port_leaks),
+            "dns_allow": dns_allow,
+            "dns_allow_peer_count": len(dns_seen_allow),
+            "dns_block": dns_block,
+            "dns_block_leaks": len(dns_leaks),
+        }
+        return summary, probe_done_ts, post_cursors
+
+    def verify_post_probe_settle_and_late_arrivals(
+        self,
+        mode: str,
+        probe_done_ts: float,
+        post_cursors: dict[str, int],
+        http_allow,
+        http_block,
+        dns_peer,
+    ) -> dict:
+        """Ensure >=5.5s elapsed since probe_done_ts (sleeping only the remaining delta) and check late_arrivals == 0."""
+        elapsed = time.monotonic() - probe_done_ts
+        remaining = POST_PROBE_SETTLE_S - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
+        settled_elapsed = time.monotonic() - probe_done_ts
+
+        late_allow = [
+            r for r in http_allow.requests(after=post_cursors["http_allow"])
+            if r.get("host") == "ads.doubleclick.net"
+            or (
+                r.get("host") == "allowed.s59.test"
+                and "/s59-ui-dead-allow" not in str(r.get("request_line", ""))
+            )
+        ]
+        late_block = http_block.requests(after=post_cursors["http_block"])
+        late_dns = [
+            q for q in dns_peer.received(after=post_cursors["dns_peer"])
+            if "doubleclick.net" in str(q.get("qname", "")).lower()
+        ]
+        late_total = len(late_allow) + len(late_block) + len(late_dns)
+        assert late_total == 0, (
+            f"{mode}: late/orphan arrivals detected after {settled_elapsed:.2f}s settle: "
+            f"allow={late_allow} block={late_block} dns={late_dns}"
+        )
+        return {
+            "settle_elapsed_s": round(settled_elapsed, 3),
+            "sleep_delta_s": round(max(0.0, remaining), 3),
+            "late_arrivals": 0,
+        }
+
+    def run_adr0002_ui_kill_reconnect(self, http_allow, http_block) -> dict:
+        pids_before = self.find_pids()
+        assert len(pids_before["ui"]) >= 1, f"UI process missing: {pids_before}"
+        assert len(pids_before["runtime"]) == 1, f":runtime process missing: {pids_before}"
+        assert len(pids_before["vpp"]) == 1, f"libvpp_runtime.so process missing: {pids_before}"
+        ui_pid_before = pids_before["ui"][0]
+        runtime_pid_before = pids_before["runtime"][0]
+        vpp_pid_before = pids_before["vpp"][0]
+
+        self.su(f"kill -9 {ui_pid_before}")
+        kill_deadline = time.monotonic() + 3.0
+        pids_after_kill = pids_before
+        while time.monotonic() < kill_deadline:
+            pids_after_kill = self.find_pids()
+            if ui_pid_before not in pids_after_kill["ui"]:
+                break
+            time.sleep(0.15)
+        time.sleep(0.25)
+        pids_after_kill = self.find_pids()
+        assert ui_pid_before not in pids_after_kill["ui"], (
+            f"UI pid {ui_pid_before} survived kill -9: {pids_after_kill}"
+        )
+        assert pids_after_kill["runtime"] == [runtime_pid_before], (
+            f":runtime died/restarted on UI kill: before={pids_before} after={pids_after_kill}"
+        )
+        assert pids_after_kill["vpp"] == [vpp_pid_before], (
+            f"libvpp_runtime.so died/restarted on UI kill: before={pids_before} after={pids_after_kill}"
+        )
+
+        # Enforcement still active while UI is dead
+        allow_cursor = http_allow.cursor()
+        block_cursor = http_block.cursor()
+        while_ui_dead_allow = self.send_http_from_device(
+            "allowed.s59.test",
+            self.args.allow_port,
+            "/s59-ui-dead-allow",
+            timeout_ms=ALLOWED_HTTP_TIMEOUT_MS,
+            abort_on_timeout=True,
+        )
+        while_ui_dead_block = self.send_http_from_device(
+            "portblocked.s59.test",
+            self.args.block_port,
+            "/s59-ui-dead-block",
+            timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+            abort_on_timeout=True,
+        )
+        dead_allow_reqs = [r for r in http_allow.requests(after=allow_cursor) if r.get("host") == "allowed.s59.test"]
+        dead_block_leaks = http_block.requests(after=block_cursor)
+        assert while_ui_dead_allow["has_200_ok"] and dead_allow_reqs and not while_ui_dead_block["has_200_ok"] and not dead_block_leaks, (
+            f"enforcement failed while UI killed: allow={while_ui_dead_allow} block={while_ui_dead_block} "
+            f"dead_allow_reqs={dead_allow_reqs} dead_block_leaks={dead_block_leaks}"
+        )
+
+        # Re-launch UI and verify automatic reconnect to running :runtime
+        self.launch_main_activity(fresh=False)
+        self.transport.wait_text_on_device(text_contains="running · ok", timeout=15.0)
+        self.wait_ui(
+            lambda _r, ts: any("running · ok" in t for t in ts)
+            and any("Unix Socket 已连接" in t for t in ts),
+            timeout=25,
+            save_as="root-adr0002-reconnected",
+        )
+        self.screenshot("root-adr0002-reconnected")
+        pids_reconnected = self.find_pids()
+        assert pids_reconnected["ui"] and ui_pid_before not in pids_reconnected["ui"], (
+            f"UI did not spawn a fresh process: before={ui_pid_before} after={pids_reconnected}"
+        )
+        assert pids_reconnected["runtime"] == [runtime_pid_before] and pids_reconnected["vpp"] == [vpp_pid_before]
+        self._mark("root:adr0002-done")
+        return {
+            "ui_pid_before": ui_pid_before,
+            "ui_pid_after": pids_reconnected["ui"][0],
+            "runtime_pid_unchanged": runtime_pid_before,
+            "vpp_pid_unchanged": vpp_pid_before,
+            "enforced_while_ui_dead": True,
+        }
 
     def audit_cumulative_leaks(self, http_allow, http_block, dns_peer, label: str) -> dict:
         allowed_paths = {
@@ -1279,131 +1832,12 @@ class Acceptance:
             "dns_blocked_leaks": 0,
         }
 
-    def run_traffic_and_activity_checks(self, mode: str, http_allow, http_block, dns_peer, generation: int) -> dict:
-        allow_cursor = http_allow.cursor()
-        block_cursor = http_block.cursor()
-        dns_cursor = dns_peer.cursor()
-
-        connect_delay_s = 1.5 if mode == "vpn" else 0.0
-
-        # 1. Allowed HTTP traffic to host peer:18081
-        http_ok = self.send_http_from_device(
-            "allowed.s59.test", self.args.allow_port, f"/s59-{mode}-allow", connect_delay_s=connect_delay_s
+    def _cleanup_test_sockets(self) -> None:
+        self.su(
+            f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.allow_port} >/dev/null 2>&1 || true; "
+            f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.block_port} >/dev/null 2>&1 || true",
+            check=False,
         )
-        time.sleep(0.4)
-        allow_reqs = http_allow.requests(after=allow_cursor)
-        assert http_ok["has_200_ok"], f"{mode}: allowed HTTP failed: {http_ok}"
-        assert any(r.get("host") == "allowed.s59.test" for r in allow_reqs), f"{mode}: host peer missed allowed HTTP: {allow_reqs}"
-
-        # 2. Domain-blocked HTTP traffic (sakamoto-standard-v1 blocks doubleclick.net)
-        allow_cursor_2 = http_allow.cursor()
-        http_domain_blocked = self.send_http_from_device(
-            "ads.doubleclick.net", self.args.allow_port, f"/s59-{mode}-blocked-domain", connect_delay_s=connect_delay_s
-        )
-        time.sleep(0.4)
-        domain_leaks = [r for r in http_allow.requests(after=allow_cursor_2) if r.get("host") == "ads.doubleclick.net"]
-        assert not http_domain_blocked["has_200_ok"], f"{mode}: blocked domain HTTP unexpectedly succeeded: {http_domain_blocked}"
-        assert not domain_leaks, f"{mode}: blocked domain HTTP leaked to host peer: {domain_leaks}"
-
-        # 3. Port-blocked TCP traffic (Tab 2 custom rule blocks TCP dst port 18082)
-        http_port_blocked = self.send_http_from_device(
-            "portblocked.s59.test", self.args.block_port, f"/s59-{mode}-blocked-port", connect_delay_s=connect_delay_s
-        )
-        time.sleep(0.4)
-        port_leaks = http_block.requests(after=block_cursor)
-        assert not http_port_blocked["has_200_ok"], f"{mode}: blocked port HTTP unexpectedly succeeded: {http_port_blocked}"
-        assert not port_leaks, f"{mode}: blocked port HTTP leaked to host peer: {port_leaks}"
-
-        # 4. Allowed DNS query (via configured Tab 4 DNS proxy -> host UDP 15353)
-        base_txid = 0x5900 if mode == "root" else 0x5910
-        dns_allow = self.send_dns_from_device("allowed.s59.test", base_txid + 1, "1.1.1.1", warm_up=(mode == "vpn"))
-        time.sleep(0.4)
-        dns_seen_allow = [q for q in dns_peer.received(after=dns_cursor) if q.get("qname") == "allowed.s59.test"]
-        if not (dns_allow["header"].get("valid") and dns_allow["header"].get("rcode") == 0 and dns_allow["header"].get("ancount", 0) >= 1):
-            time.sleep(1.5)
-            diag_sql = {}
-            try:
-                diag_sql = self.inspect_sqlite_observation(generation, f"{mode}-dns-diag")
-            except Exception as exc:
-                diag_sql = {"error": str(exc)}
-            raise AssertionError(
-                f"{mode}: allowed DNS did not return NOERROR answer: {dns_allow}; "
-                f"peer_received={dns_peer.received(after=dns_cursor)}; sqlite_diag={diag_sql}"
-            )
-        assert dns_seen_allow, f"{mode}: host DNS peer did not receive allowed.s59.test: {dns_peer.received(after=dns_cursor)}"
-
-        # 5. Blocked DNS query (ads.doubleclick.net -> strictly REFUSED (rcode=5) under Tab 4 built-in DNS proxy, never leaked)
-        dns_cursor_2 = dns_peer.cursor()
-        dns_block = self.send_dns_from_device("ads.doubleclick.net", base_txid + 2, "1.1.1.1", warm_up=(mode == "vpn"))
-        time.sleep(0.4)
-        dns_leaks = [q for q in dns_peer.received(after=dns_cursor_2) if q.get("qname") == "ads.doubleclick.net"]
-        assert not dns_leaks, f"{mode}: blocked DNS query leaked to host upstream peer: {dns_leaks}"
-        assert dns_block["header"].get("valid") and dns_block["header"].get("rcode") == 5, (
-            f"{mode}: blocked DNS under built-in proxy did not return REFUSED (rcode=5): {dns_block}"
-        )
-
-        # Wait >= 5s post-probe so any orphaned kernel TCP retransmit window and SQLite observation flush settle
-        time.sleep(5.5)
-
-        # 6. Tab 3: Connections & DNS UI visibility
-        self.tap_tab("活动记录")
-        self.scroll_top()
-        self.tap_text("连接记录 (Connections)")
-        self.tap_text("刷新活动")
-        _, _, conn_texts = self.wait_ui(
-            lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts),
-            timeout=20,
-            save_as=f"{mode}-tab3-connections",
-        )
-        self.screenshot(f"{mode}-tab3-connections")
-
-        self.tap_text("DNS 查询 (DNS)")
-        time.sleep(0.8)
-        self.tap_text("刷新活动")
-        # Filter by pure-digit app UID so Gboard IME never converts characters and background UID 0/* DNS noise is excluded
-        self.fill_input_by_hint("按域名 / IP / 端口 / UID / 规则过滤", self.app_uid)
-        self.tap_text("筛选")
-        try:
-            _, _, dns_texts = self.wait_ui(
-                lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
-                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
-                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
-                timeout=12,
-                save_as=f"{mode}-tab3-dns",
-            )
-        except RuntimeError:
-            # Retry sub-tab tap once in case a background poll relayout swallowed the first tap
-            self.tap_text("DNS 查询 (DNS)")
-            time.sleep(0.8)
-            self.tap_text("筛选")
-            _, _, dns_texts = self.wait_ui(
-                lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
-                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
-                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
-                timeout=15,
-                save_as=f"{mode}-tab3-dns",
-            )
-        self.screenshot(f"{mode}-tab3-dns")
-        self.tap_text("重置")
-        time.sleep(0.5)
-
-        sqlite_summary = self.inspect_sqlite_observation(generation, f"{mode}-sqlite")
-
-        return {
-            "http_allow": http_ok,
-            "http_allow_peer_count": len(allow_reqs),
-            "http_domain_blocked": http_domain_blocked,
-            "http_domain_leaks": len(domain_leaks),
-            "http_port_blocked": http_port_blocked,
-            "http_port_leaks": len(port_leaks),
-            "dns_allow": dns_allow,
-            "dns_allow_peer_count": len(dns_seen_allow),
-            "dns_block": dns_block,
-            "dns_block_leaks": len(dns_leaks),
-            "tab3_connections_badge": next((t for t in conn_texts if "共 " in t), ""),
-            "tab3_dns_badge": next((t for t in dns_texts if "共 " in t), ""),
-            "sqlite": sqlite_summary,
-        }
 
     def run(self):
         http_mod = load_module("s59_http_peer", "tests/device/helpers/s325_http_peer.py")
@@ -1421,8 +1855,12 @@ class Acceptance:
                 raise RuntimeError(f"device must start in stopped state: {snap_before}")
             self.preflight_passed = True
 
-            self.pre_install_hashes = {p: self.file_sha256_on_device(p) for p in tracked_files}
+            self.pre_install_hashes = self.files_sha256_batch(tracked_files)
             self.result["checks"]["pre_install_hashes"] = self.pre_install_hashes
+            self._mark("preflight")
+
+            # Overlap cached arm64 probe check/build with `adb install -r`
+            self._start_probe_build_async()
 
             # Step 1: In-place upgrade install of zero-backdoor RC APK (NEVER uninstall!)
             local_apk_sha = hashlib.sha256(self.args.apk.read_bytes()).hexdigest()
@@ -1442,9 +1880,10 @@ class Acceptance:
                 "device_sha256": device_apk_sha,
                 "installed_path": pkg_paths[0],
             }
+            self._mark("install-apk")
 
             # Step 2: Upgrade preservation check (SQLite, config, KernelSU grant)
-            post_install_hashes = {p: self.file_sha256_on_device(p) for p in tracked_files}
+            post_install_hashes = self.files_sha256_batch(tracked_files)
             assert post_install_hashes == self.pre_install_hashes, (
                 f"in-place upgrade modified user files: before={self.pre_install_hashes} after={post_install_hashes}"
             )
@@ -1459,35 +1898,9 @@ class Acceptance:
                 "app_uid": self.app_uid,
             }
 
-            # Step 3: Negative security checks (no DebugControlActivity, not debuggable)
-            debug_act = self.adb(
-                "shell", "am", "start", "-n", f"{PKG}/.DebugControlActivity", check=False
-            )
-            (self.out / "neg-debug-activity.txt").write_text(debug_act)
-            assert (
-                "does not exist" in debug_act
-                or "Error" in debug_act
-                or "SecurityException" in debug_act
-                or "unable to resolve" in debug_act.lower()
-            ), f"DebugControlActivity unexpectedly resolved: {debug_act}"
-
-            run_as_rc, run_as_out = self.adb("shell", "run-as", PKG, "id", check=False, return_code=True)
-            (self.out / "neg-run-as.txt").write_text(run_as_out)
-            assert (
-                run_as_rc != 0
-                and "not debuggable" in run_as_out.lower()
-                and "uid=" not in run_as_out.lower()
-            ), f"Release APK unexpectedly allowed run-as (rc={run_as_rc}): {run_as_out}"
-            self.result["checks"]["negative_security"] = {
-                "debug_activity_rejected": True,
-                "debug_activity_output": debug_act.strip(),
-                "run_as_rejected": True,
-                "run_as_rc": run_as_rc,
-                "run_as_output": run_as_out.strip(),
-            }
-
-            # Step 4: Backup existing user observation & rules before modifying rules/traffic
+            # Step 3: Backup existing user observation & rules before modifying rules/traffic
             self.create_backup(post_install_hashes)
+            self._mark("upgrade-and-backup")
 
             # Start host independent HTTP (allow + blocked port) and DNS peers
             http_allow_dir = self.out / "peer-http-allow"
@@ -1507,105 +1920,87 @@ class Acceptance:
             self.adb("shell", "wm", "dismiss-keyguard")
             self.launch_main_activity(fresh=True)
 
+            self.transport.wait_text_on_device(text_contains="Unix Socket 已连接", timeout=20.0)
             self.wait_ui(
                 lambda _r, ts: any("Unix Socket 已连接" in t for t in ts),
                 timeout=25,
                 save_as="initial-connected",
             )
             self.screenshot("initial-connected")
+            self._mark("ui-launched")
 
             # ==================== ROOT MODE E2E ====================
             root_gen = int(snap_before.get("generation", "0") or "0")
             if self.args.phase == "all":
-                self.tap_tab("状态开关")
-                self.scroll_top()
-                self.tap_text("Root 模式 (NFQUEUE)")
-                time.sleep(1.0)
-                self.scroll_top()
-                self.tap_text("启动防护")
-                self.wait_ui(
-                    lambda _r, ts: any("running · ok" in t for t in ts)
-                    and any("protecting=true" in t and "adapter=true" in t for t in ts),
-                    timeout=45,
-                    save_as="root-running",
-                )
-                self.screenshot("root-running")
-
-                root_snap = self.wait_snapshot(
-                    lambda s: s.get("state") == "running" and s.get("profile") == "root" and s.get("protectionRunning") == "true",
-                    timeout=20,
-                )
-                root_gen = int(root_snap["generation"])
+                _root_snap, root_gen = self.start_protection_via_ui("root", "root")
                 root_chains_active = self.residual_iptables_chains()
                 assert root_chains_active > 0, "Root mode has 0 sakamoto_product iptables chains"
 
-                exported_doc, ping_line = self.configure_rules_and_dns_via_ui("root")
+                # Configure Tab 2 rules: add S59Block18082 first and fire blocked TCP port probe
+                # immediately so VPP's 30s SYN-drop idle timer overlaps preset binding + Tab 4 DNS
+                # save + remaining probes + Tab 4 export/ping + Tab 3 + ADR-0002.
+                root_port_state: dict[str, object] = {}
 
-                # Real traffic + Tab 3 Connections/DNS + SQLite checks in Root mode
-                root_traffic = self.run_traffic_and_activity_checks("root", http_allow, http_block, dns_peer, root_gen)
+                def _fire_root_port_blocked() -> None:
+                    root_port_state["cursor"] = http_block.cursor()
+                    root_port_state["res"] = self.send_http_from_device(
+                        "portblocked.s59.test",
+                        self.args.block_port,
+                        "/s59-root-blocked-port",
+                        connect_delay_s=0.0,
+                        timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+                        abort_on_timeout=True,
+                    )
+                    root_port_state["ts"] = time.monotonic()
 
-                # ADR-0002: kill -9 UI process, confirm :runtime and libvpp_runtime.so survive & enforce, UI reconnects
-                pids_before = self.find_pids()
-                assert len(pids_before["ui"]) >= 1, f"UI process missing: {pids_before}"
-                assert len(pids_before["runtime"]) == 1, f":runtime process missing: {pids_before}"
-                assert len(pids_before["vpp"]) == 1, f"libvpp_runtime.so process missing: {pids_before}"
-                ui_pid_before = pids_before["ui"][0]
-                runtime_pid_before = pids_before["runtime"][0]
-                vpp_pid_before = pids_before["vpp"][0]
+                self.configure_rules_via_ui("root", on_port_rule_ready=_fire_root_port_blocked)
+                root_port_blocked = root_port_state["res"]
+                root_block_cursor = root_port_state["cursor"]
+                root_port_block_ts = float(root_port_state["ts"])
+                self.configure_dns_save_via_ui("root")
 
-                self.su(f"kill -9 {ui_pid_before}")
-                time.sleep(2.0)
-                pids_after_kill = self.find_pids()
-                assert pids_after_kill["runtime"] == [runtime_pid_before], (
-                    f":runtime died/restarted on UI kill: before={pids_before} after={pids_after_kill}"
-                )
-                assert pids_after_kill["vpp"] == [vpp_pid_before], (
-                    f"libvpp_runtime.so died/restarted on UI kill: before={pids_before} after={pids_after_kill}"
-                )
-                # Enforcement still active while UI is dead
-                while_ui_dead_allow = self.send_http_from_device("allowed.s59.test", self.args.allow_port, "/s59-ui-dead-allow")
-                while_ui_dead_block = self.send_http_from_device("portblocked.s59.test", self.args.block_port, "/s59-ui-dead-block")
-                assert while_ui_dead_allow["has_200_ok"] and not while_ui_dead_block["has_200_ok"], (
-                    f"enforcement failed while UI killed: allow={while_ui_dead_allow} block={while_ui_dead_block}"
+                # Execute the remaining 4 Root traffic probes, then overlap useful verification work
+                # with VPP's 30s SYN-drop expiry AND the >=5.5s post-probe settle window.
+                root_traffic, root_probe_done_ts, root_post_cursors = self.run_traffic_probes(
+                    "root",
+                    http_allow,
+                    http_block,
+                    dns_peer,
+                    root_gen,
+                    pre_port_blocked=(root_port_blocked, root_block_cursor),
                 )
 
-                # Re-launch UI and verify automatic reconnect to running :runtime
-                self.launch_main_activity(fresh=False)
-                self.wait_ui(
-                    lambda _r, ts: any("running · ok" in t for t in ts)
-                    and any("Unix Socket 已连接" in t for t in ts),
-                    timeout=25,
-                    save_as="root-adr0002-reconnected",
-                )
-                self.screenshot("root-adr0002-reconnected")
-                pids_reconnected = self.find_pids()
-                assert pids_reconnected["ui"] and ui_pid_before not in pids_reconnected["ui"], (
-                    f"UI did not spawn a fresh process: before={ui_pid_before} after={pids_reconnected}"
-                )
-                assert pids_reconnected["runtime"] == [runtime_pid_before] and pids_reconnected["vpp"] == [vpp_pid_before]
+                exported_doc, ping_line = self.verify_tab4_export_and_health_ping("root")
+                self.result["checks"]["negative_security"] = self.run_negative_security_checks()
+                conn_badge, dns_badge = self.verify_tab3_activity_ui("root")
+                root_traffic["tab3_connections_badge"] = conn_badge
+                root_traffic["tab3_dns_badge"] = dns_badge
 
-                # Audit cumulative leaks BEFORE stopping Root (while protection is still active across 70s+ orphan window)
+                adr0002_res = self.run_adr0002_ui_kill_reconnect(http_allow, http_block)
+
+                # Verify >=5.5s elapsed since root_probe_done_ts (0s sleep in practice) and late_arrivals == 0
+                root_traffic["post_probe_settle"] = self.verify_post_probe_settle_and_late_arrivals(
+                    "root", root_probe_done_ts, root_post_cursors, http_allow, http_block, dns_peer
+                )
                 root_cum_audit = self.audit_cumulative_leaks(http_allow, http_block, dns_peer, "root-before-stop")
 
-                # Stop Root protection via Tab 1 and verify zero residual iptables chains
-                self.stop_protection_via_ui("root-stopped")
-                root_stopped_snap = self.wait_snapshot(
-                    lambda s: s.get("state") == "stopped" and s.get("mayBeActive") == "false",
-                    timeout=20,
+                # By now >20-26s have elapsed since root_port_block_ts -> minimal wait for SYN-drop flush.
+                root_traffic["sqlite"] = self.inspect_sqlite_observation(
+                    root_gen,
+                    "root-sqlite",
+                    wait_for_port_block_deadline=root_port_block_ts + 42.0,
                 )
+                self._mark("root:sqlite-audit-done")
+
+                # Stop Root protection via Tab 1 and verify zero residual iptables chains
+                root_stopped_snap = self.stop_protection_via_ui("root-stopped")
                 root_chains_after_stop = self.residual_iptables_chains()
                 assert root_chains_after_stop == 0, f"residual sakamoto_product chains after Root stop: {root_chains_after_stop}"
-
-                # Destroy any lingering FIN_WAIT_1 test-probe socket to our host peer after Root stop so unguarded
-                # kernel retransmits during the stopped window cannot cross-contaminate the subsequent VPN phase
-                self.su(
-                    f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.allow_port} >/dev/null 2>&1 || true; "
-                    f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.block_port} >/dev/null 2>&1 || true",
-                    check=False,
-                )
+                self._cleanup_test_sockets()
 
                 # Post-stop SQLite attribution audit for Root mode (after flow-end flush)
                 root_post_stop_sqlite = self.inspect_sqlite_observation(root_gen, "root-post-stop-sqlite")
+                self._mark("root:post-stop-done")
 
                 self.result["checks"]["root_mode"] = {
                     "generation": root_gen,
@@ -1616,51 +2011,12 @@ class Acceptance:
                     "traffic_and_activity": root_traffic,
                     "post_stop_sqlite_audit": root_post_stop_sqlite,
                     "cumulative_leak_audit": root_cum_audit,
-                    "adr0002_ui_kill": {
-                        "ui_pid_before": ui_pid_before,
-                        "ui_pid_after": pids_reconnected["ui"][0],
-                        "runtime_pid_unchanged": runtime_pid_before,
-                        "vpp_pid_unchanged": vpp_pid_before,
-                        "enforced_while_ui_dead": True,
-                    },
+                    "adr0002_ui_kill": adr0002_res,
                     "stopped_snapshot": root_stopped_snap,
                 }
 
             # ==================== VPN MODE E2E ====================
-            self.tap_tab("状态开关")
-            self.scroll_top()
-            self.tap_text("VPN 模式 (免 Root)")
-            time.sleep(0.5)
-
-            # Start VPN protection via Tab 1 (handling OS VPN consent dialog or fault action if presented)
-            self.tap_text("启动防护")
-            time.sleep(1.5)
-            if self.confirm_vpn_dialog_if_present():
-                time.sleep(0.8)
-            _, root_after_vpn_tap = self.dump_ui()
-            if self.find_clickable_center(root_after_vpn_tap, text="申请 VPN 授权", min_y=260, max_y=2165):
-                self.tap_text("申请 VPN 授权")
-                time.sleep(1.2)
-                self.confirm_vpn_dialog_if_present()
-                time.sleep(0.8)
-                self.tap_text("启动防护")
-            elif not any("running · ok" in t for t in self.all_texts(root_after_vpn_tap)):
-                if any("stopped ·" in t for t in self.all_texts(root_after_vpn_tap)):
-                    self.tap_text("启动防护")
-
-            self.wait_ui(
-                lambda _r, ts: any("running · ok" in t for t in ts)
-                and any("protecting=true" in t and "adapter=true" in t for t in ts),
-                timeout=35,
-                save_as="vpn-running",
-            )
-            self.screenshot("vpn-running")
-
-            vpn_snap = self.wait_snapshot(
-                lambda s: s.get("state") == "running" and s.get("profile") == "vpn" and s.get("protectionRunning") == "true",
-                timeout=20,
-            )
-            vpn_gen = int(vpn_snap["generation"])
+            _vpn_snap, vpn_gen = self.start_protection_via_ui("vpn", "vpn")
             assert vpn_gen > root_gen, f"VPN generation did not advance: {vpn_gen} <= {root_gen}"
             vpn_tuns = self.active_tun_interfaces()
             assert vpn_tuns, "VPN mode active but no tun interface found"
@@ -1670,51 +2026,78 @@ class Acceptance:
             if self.args.phase == "all":
                 # Verify Root-configured rules persisted across profile switch once VPN VPP session is active
                 self.tap_tab("规则管理")
-                self.scroll_top()
-                self.tap_text("刷新规则")
-                self.wait_ui(
+                if not self.transport.click_text_on_device("刷新规则", min_y=335, max_y=2165):
+                    self.scroll_top()
+                    self.tap_text("刷新规则")
+                self.transport.wait_text_on_device(text_contains="标准拦截：常见广告域名", timeout=15.0)
+                _, _, top_rules_texts = self.wait_ui(
                     lambda _r, ts: any("标准拦截：常见广告域名" in t for t in ts),
                     timeout=15,
                     save_as="vpn-rules-preserved-top",
                 )
-                # Rule #3 (S59Block18082) sits below the fold after #0/#1/#2; scroll down to verify it is rendered.
-                self.adb("shell", "input", "swipe", 540, 1750, 540, 900, 250)
-                time.sleep(0.5)
-                self.wait_ui(
-                    lambda _r, ts: any("S59Block18082" in t for t in ts),
-                    timeout=15,
-                    save_as="vpn-rules-preserved",
-                )
+                if not any("S59Block18082" in t for t in top_rules_texts):
+                    self.transport.swipe(540, 1750, 540, 900, duration_s=0.22)
+                    time.sleep(0.12 if self.transport.using_u2 else 0.4)
+                    self.transport.wait_text_on_device(text_contains="S59Block18082", timeout=10.0)
+                    self.wait_ui(
+                        lambda _r, ts: any("S59Block18082" in t for t in ts),
+                        timeout=15,
+                        save_as="vpn-rules-preserved",
+                    )
+                else:
+                    self.dump_ui(save_as="vpn-rules-preserved")
+                self._mark("vpn:rules-preserved-done")
             else:
-                self.configure_rules_and_dns_via_ui("vpn")
+                self.configure_rules_and_dns_save_via_ui("vpn")
 
-            # Real traffic + Tab 3 Connections/DNS + SQLite checks in VPN mode
-            vpn_traffic = self.run_traffic_and_activity_checks("vpn", http_allow, http_block, dns_peer, vpn_gen)
+            # Execute all 5 VPN traffic probes, then immediately overlap Tab 3 UI + vpn-sqlite
+            # (+ Tab 4 export/ping & negative security in vpn-only mode) with the >=5.5s settle window.
+            vpn_traffic, vpn_probe_done_ts, vpn_post_cursors = self.run_traffic_probes(
+                "vpn", http_allow, http_block, dns_peer, vpn_gen
+            )
 
-            # Audit cumulative leaks BEFORE stopping VPN (while VPN protection is still active)
+            if self.args.phase != "all":
+                vpn_exported_doc, vpn_ping_line = self.verify_tab4_export_and_health_ping("vpn")
+                self.result["checks"]["negative_security"] = self.run_negative_security_checks()
+                vpn_traffic["exported_rules_count"] = len(vpn_exported_doc.get("rules", []))
+                vpn_traffic["health_ping"] = vpn_ping_line
+
+            vpn_conn_badge, vpn_dns_badge = self.verify_tab3_activity_ui("vpn")
+            vpn_traffic["tab3_connections_badge"] = vpn_conn_badge
+            vpn_traffic["tab3_dns_badge"] = vpn_dns_badge
+            vpn_traffic["sqlite"] = self.inspect_sqlite_observation(
+                vpn_gen,
+                "vpn-sqlite",
+                wait_for_port_block_deadline=vpn_probe_done_ts + 25.0,
+            )
+            self._mark("vpn:sqlite-audit-done")
+
+            # Ensure >=5.5s elapsed since vpn_probe_done_ts (tiny remaining delta ~0.8s) and check late_arrivals == 0
+            vpn_traffic["post_probe_settle"] = self.verify_post_probe_settle_and_late_arrivals(
+                "vpn", vpn_probe_done_ts, vpn_post_cursors, http_allow, http_block, dns_peer
+            )
             vpn_before_stop_audit = self.audit_cumulative_leaks(http_allow, http_block, dns_peer, "vpn-before-stop")
 
             # Stop VPN protection via Tab 1 and verify clean teardown
-            self.stop_protection_via_ui("vpn-stopped")
-            vpn_stopped_snap = self.wait_snapshot(
-                lambda s: s.get("state") == "stopped" and s.get("mayBeActive") == "false" and s.get("protectionRunning") == "false",
-                timeout=20,
-            )
-            time.sleep(1.0)
+            vpn_stopped_snap = self.stop_protection_via_ui("vpn-stopped")
+            vpn_stop_ts = time.monotonic()
+            tun_deadline = vpn_stop_ts + 3.0
             vpn_tuns_after = self.active_tun_interfaces()
+            while vpn_tuns_after and time.monotonic() < tun_deadline:
+                time.sleep(0.15)
+                vpn_tuns_after = self.active_tun_interfaces()
             vpn_chains_after = self.residual_iptables_chains()
             assert not vpn_tuns_after, f"residual tun interfaces after VPN stop: {vpn_tuns_after}"
             assert vpn_chains_after == 0, f"residual sakamoto_product chains after VPN stop: {vpn_chains_after}"
-            self.su(
-                f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.allow_port} >/dev/null 2>&1 || true; "
-                f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.block_port} >/dev/null 2>&1 || true",
-                check=False,
-            )
+            self._cleanup_test_sockets()
 
-            # Cumulative end-of-run zero-leak audit across ALL host peers + post-stop SQLite check
-            time.sleep(1.5)
-            final_cum_audit = self.audit_cumulative_leaks(http_allow, http_block, dns_peer, "final-end")
+            # Post-stop SQLite check + cumulative end-of-run zero-leak audit across ALL host peers
             vpn_post_stop_sqlite = self.inspect_sqlite_observation(vpn_gen, "vpn-post-stop-sqlite")
+            stop_settle_rem = 1.5 - (time.monotonic() - vpn_stop_ts)
+            if stop_settle_rem > 0:
+                time.sleep(stop_settle_rem)
+            final_cum_audit = self.audit_cumulative_leaks(http_allow, http_block, dns_peer, "final-end")
+            self._mark("vpn:post-stop-done")
 
             self.result["checks"]["vpn_mode"] = {
                 "generation": vpn_gen,
@@ -1761,11 +2144,22 @@ class Acceptance:
                 except BaseException as exc:
                     cleanup_errors.append(f"restore: {exc!r}")
 
+            if self.probe_pushed:
+                try:
+                    self.adb("shell", "rm", "-f", REMOTE_PROBE, check=False)
+                except BaseException as exc:
+                    cleanup_errors.append(f"rm_probe: {exc!r}")
+
             if self.ui_dump_owned:
                 try:
                     self.adb("shell", "rm", "-f", REMOTE_UI_XML, check=False)
                 except BaseException as exc:
                     cleanup_errors.append(f"rm_ui_xml: {exc!r}")
+
+            self._mark("teardown-complete")
+            self.result["timings"] = self._timings
+            self.result["total_wall_s"] = round(time.monotonic() - self._t_start, 3)
+            self.result["transport_stats"] = self.transport.stats()
 
             if cleanup_errors:
                 self.result["status"] = "HOLD"
