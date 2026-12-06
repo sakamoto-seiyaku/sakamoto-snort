@@ -31,6 +31,12 @@ CONTROL_SOCKET = "files/product-control/control.sock"
 DEFAULT_CONTROL_TIMEOUT_MS = 35000
 FAST_IDLE_SELECTOR = "files/observation/debug-fast-idle-ms.enabled"
 DEFAULT_FAST_IDLE_MS = 2500
+VALID_MODES = ("all", "root-only", "vpn-only")
+MODE_PROFILES = {
+    "all": (("root", 0), ("vpn", 1)),
+    "root-only": (("root", 0),),
+    "vpn-only": (("vpn", 1),),
+}
 
 
 class SignalCleanupGuard:
@@ -116,7 +122,15 @@ class Acceptance:
         self.control_started_listener = False
         self.control_listener_identity = None
         self.control_listener_pid = None
-        self.result = {"status": "HOLD", "runs": [], "source": "normal Root/VPN Product queries"}
+        self.mode = getattr(args, "mode", "all")
+        if self.mode not in VALID_MODES:
+            raise ValueError(f"--mode must be one of {VALID_MODES}, got {self.mode!r}")
+        self.result = {
+            "status": "HOLD",
+            "mode": self.mode,
+            "runs": [],
+            "source": "normal Root/VPN Product queries",
+        }
 
     @property
     def transport(self):
@@ -786,7 +800,7 @@ class Acceptance:
             self.setup_control_client()
             previous = None
             previous_generation = None
-            for index, profile in enumerate(["root", "vpn"]):
+            for profile, index in MODE_PROFILES[self.mode]:
                 self.active = True
                 self.action("--ez", "runtimeStart", "true", "--es", "runtimeProfile", profile, fresh=True)
                 state = self.state("running")
@@ -957,6 +971,7 @@ class Acceptance:
             if errors:
                 self.result.update(status="HOLD", cleanup_errors=errors)
             self.save("device-result.json", self.result)
+            self.save("summary.json", self.result)
 
     def run_ui_only(self):
         primary_error = None
@@ -996,6 +1011,8 @@ def main():
                         help="reinstall --apk even when installed base.apk SHA-256 already matches")
     parser.add_argument("--fast-idle-ms", type=int, default=DEFAULT_FAST_IDLE_MS,
                         help="debug-only VPP fast idle aging override in ms (0 disables; default: 2500)")
+    parser.add_argument("--mode", choices=VALID_MODES, default="all",
+                        help="select which runtime profile(s) to verify (default: all)")
     parser.add_argument("--host-artifact", type=Path)
     parser.add_argument("--endpoint")
     parser.add_argument("--ui-only", action="store_true", help="read stopped validation UI without modifying configuration")

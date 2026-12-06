@@ -110,10 +110,11 @@ default_stage_dir="$repo_root/build-output/android-vpp-runtime/stage"
 default_version_state="$repo_root/build-output/android-vpp-runtime/version-code"
 product_stage_cleanup_dir=""
 apk_cleanup_dir=""
+check_java_cleanup_dir=""
 
 usage() {
   cat >&2 <<'EOF'
-usage: build-debug-apk.sh [--dry-run|--stage-only|--apk-only]
+usage: build-debug-apk.sh [--dry-run|--stage-only|--apk-only|--check-java]
 
 Required production VAPI inputs:
   SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR
@@ -137,6 +138,11 @@ libraries; the default experiment stage is never selected by that mode.
 --apk-only requires an explicit, previously built product stage in
 SAKAMOTO_ANDROID_PRODUCT_STAGE_DIR. It consumes that stage without rebuilding
 VPP, Product Core, or the product plugin.
+
+--check-java compiles the NSH Android Java sources and app/android-runtime
+Java sources for ANDROID_RUNTIME_BUILD_VARIANT (debug or release-candidate)
+into an ephemeral temporary directory with zero native stage, NDK/Rust/VPP,
+d8, signing, version-counter, or build-output mutation.
 EOF
 }
 
@@ -169,6 +175,10 @@ case "${1:-}" in
     mode=apk-only
     shift
     ;;
+  --check-java)
+    mode=check-java
+    shift
+    ;;
   --help|-h)
     usage
     exit 0
@@ -194,7 +204,7 @@ expected_revision="$(tr -d '[:space:]' < "$pin_file")"
 # API and validates them after the plugin build instead.
 vapi_include_dir="${SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR:-}"
 vapi_generated_dir="${SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR:-}"
-if [[ "$mode" != stage-only && "$mode" != apk-only ]]; then
+if [[ "$mode" != stage-only && "$mode" != apk-only && "$mode" != check-java ]]; then
   if [[ -z "$vapi_include_dir" || -z "$vapi_generated_dir" ]]; then
     die "generated VAPI inputs are required: set SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR and SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR"
   fi
@@ -227,7 +237,7 @@ stage_dir="${SAKAMOTO_VPP_STAGE_DIR:-$default_stage_dir}"
 if [[ "$mode" == stage-only && -z "${SAKAMOTO_VPP_STAGE_DIR:-}" ]]; then
   die "stage-only requires an explicit clean arm64 VPP stage in SAKAMOTO_VPP_STAGE_DIR"
 fi
-if [[ "$mode" != apk-only ]]; then
+if [[ "$mode" != apk-only && "$mode" != check-java ]]; then
   [[ -d "$stage_dir" ]] || die "VPP stage directory is missing: $stage_dir"
   vpp_binary="$stage_dir/bin/vpp"
   [[ -f "$vpp_binary" && -x "$vpp_binary" ]] || \
@@ -255,26 +265,29 @@ fi
 
 version_state_file="${SAKAMOTO_ANDROID_VERSION_STATE_FILE:-$default_version_state}"
 version_state_dir="$(dirname -- "$version_state_file")"
+version_code=""
 
-if [[ -n "${SAKAMOTO_ANDROID_VERSION_CODE:-}" ]]; then
-  version_code="$SAKAMOTO_ANDROID_VERSION_CODE"
-  [[ "$version_code" =~ ^[1-9][0-9]*$ ]] || \
-    die "SAKAMOTO_ANDROID_VERSION_CODE must be a positive integer"
-else
-  previous_version=0
-  if [[ -f "$version_state_file" ]]; then
-    previous_version="$(tr -d '[:space:]' < "$version_state_file")"
-    [[ "$previous_version" =~ ^[0-9]+$ ]] || \
-      die "version state file is invalid: $version_state_file"
+if [[ "$mode" != check-java ]]; then
+  if [[ -n "${SAKAMOTO_ANDROID_VERSION_CODE:-}" ]]; then
+    version_code="$SAKAMOTO_ANDROID_VERSION_CODE"
+    [[ "$version_code" =~ ^[1-9][0-9]*$ ]] || \
+      die "SAKAMOTO_ANDROID_VERSION_CODE must be a positive integer"
+  else
+    previous_version=0
+    if [[ -f "$version_state_file" ]]; then
+      previous_version="$(tr -d '[:space:]' < "$version_state_file")"
+      [[ "$previous_version" =~ ^[0-9]+$ ]] || \
+        die "version state file is invalid: $version_state_file"
+    fi
+    # Seconds since epoch gives a new debug version even when a prior build was
+    # produced on the same day; the state file handles same-second rebuilds.
+    epoch_version="$(date +%s)"
+    version_code=$((epoch_version > previous_version ? epoch_version : previous_version + 1))
   fi
-  # Seconds since epoch gives a new debug version even when a prior build was
-  # produced on the same day; the state file handles same-second rebuilds.
-  epoch_version="$(date +%s)"
-  version_code=$((epoch_version > previous_version ? epoch_version : previous_version + 1))
-fi
-if [[ "$mode" != dry-run ]]; then
-  mkdir -p -- "$version_state_dir"
-  printf '%s\n' "$version_code" > "$version_state_file"
+  if [[ "$mode" != dry-run ]]; then
+    mkdir -p -- "$version_state_dir"
+    printf '%s\n' "$version_code" > "$version_state_file"
+  fi
 fi
 
 export SAKAMOTO_PRODUCT_VAPI_REQUIRED=1
@@ -324,7 +337,6 @@ build_native_stage() {
   local cargo_target_dir
   local rust_library
   local jni_library
-  local android_sysroot
   local native_dir
   local generated_dir
   local marker
@@ -595,6 +607,7 @@ build_native_stage() {
   # (android/arm64-production vs android/arm64-debug-fault-hooks) so fault-hook
   # tests never thrash or contaminate production builds.
   source "$repo_root/tools/product/build-cache.sh"
+  # shellcheck disable=SC2119
   product_configure_ccache
   local android_cache_slot="android/arm64-production"
   if [[ "$test_fault_hooks" == ON ]]; then
@@ -636,6 +649,7 @@ build_native_stage() {
 
   product_stage_candidate="$(mktemp -d "$product_stage_parent/.${product_stage_name}.build.XXXXXX")"
   product_stage_cleanup_dir="$product_stage_candidate"
+  # shellcheck disable=SC2317
   cleanup_product_stage() {
     if [[ -n "$product_stage_cleanup_dir" &&
           -e "$product_stage_cleanup_dir" ]]; then
@@ -1086,7 +1100,6 @@ build_apk_only() {
   local source_sets="$repo_root/app/android-runtime/src"
   local manifest_input="$source_sets/main/AndroidManifest.xml"
   local -a java_source_dirs=("$source_sets/main/java")
-  local -a apk_cache_variant=()
   local -a signing_args
   local classes_dir
   local dex_dir
@@ -1402,6 +1415,7 @@ build_apk_only() {
   apk_output_path="$apk_output_dir/sakamoto-runtime-$apk_variant.apk"
   apk_build_dir="$(mktemp -d "$apk_output_dir/.sakamoto-runtime-$apk_variant.build.XXXXXX")"
   apk_cleanup_dir="$apk_build_dir"
+  # shellcheck disable=SC2317
   cleanup_apk_build() {
     if [[ -n "$apk_cleanup_dir" && -e "$apk_cleanup_dir" ]]; then
       rm -rf -- "$apk_cleanup_dir"
@@ -1622,6 +1636,120 @@ build_apk_only() {
   echo "versionCode=$version_code"
   echo "productStage=$product_stage"
 }
+
+check_java_only() {
+  local android_jar="${SAKAMOTO_ANDROID_JAR:-}"
+  if [[ -z "$android_jar" ]]; then
+    android_jar="$(sakamoto_resolve_android_jar)" || \
+      die "android.jar is missing (set ANDROID_SDK_ROOT or SAKAMOTO_ANDROID_JAR)"
+  fi
+  [[ -f "$android_jar" ]] || die "Android SDK android.jar is missing: $android_jar"
+
+  local java_launcher java_home java_bin javac_bin jimage_bin jar_bin tool_path
+  java_launcher="$(command -v java 2>/dev/null || true)"
+  [[ -n "$java_launcher" && -x "$java_launcher" ]] || die "Java runtime is missing from PATH"
+  java_launcher="$(realpath -e -- "$java_launcher" 2>/dev/null)" || \
+    die "Java runtime path cannot be resolved: $java_launcher"
+  java_home="$($java_launcher -XshowSettings:properties -version 2>&1 \
+    | sed -n 's/^[[:space:]]*java.home = //p' | head -n 1)"
+  [[ -n "$java_home" ]] || die "selected Java did not report java.home"
+  java_home="$(realpath -e -- "$java_home" 2>/dev/null)" || \
+    die "reported java.home cannot be resolved: $java_home"
+  java_bin="$java_home/bin/java"
+  javac_bin="$java_home/bin/javac"
+  jimage_bin="$java_home/bin/jimage"
+  jar_bin="$java_home/bin/jar"
+  [[ "$(realpath -e -- "$java_bin" 2>/dev/null)" == "$java_launcher" ]] || \
+    die "selected Java is not from reported java.home: $java_home"
+  for tool_path in "$java_bin" "$javac_bin" "$jimage_bin" "$jar_bin"; do
+    [[ -x "$tool_path" ]] || \
+      die "JDK tool is missing from java.home (PATH lookup disabled): $tool_path"
+  done
+  [[ -f "$java_home/lib/modules" ]] || \
+    die "JDK module image is missing from java.home: $java_home/lib/modules"
+
+  local source_sets="$repo_root/app/android-runtime/src"
+  local -a java_source_dirs=("$source_sets/main/java")
+  local variant_source_set="release"
+  if [[ "$build_variant" == debug ]]; then
+    variant_source_set="debug"
+    java_source_dirs+=("$source_sets/debug/java")
+  else
+    java_source_dirs+=("$source_sets/release/java")
+  fi
+  local -a java_sources=()
+  mapfile -t java_sources < <(find "${java_source_dirs[@]}" -type f -name '*.java' -print | sort)
+  ((${#java_sources[@]} > 0)) || die "Android Java source tree is empty"
+
+  local check_dir
+  check_dir="$(mktemp -d "${TMPDIR:-/tmp}/sakamoto-check-java.XXXXXX")"
+  check_java_cleanup_dir="$check_dir"
+  # shellcheck disable=SC2317
+  cleanup_check_java() {
+    if [[ -n "${check_java_cleanup_dir:-}" && -e "$check_java_cleanup_dir" ]]; then
+      rm -rf -- "$check_java_cleanup_dir"
+    fi
+  }
+  trap cleanup_check_java EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  local nsh_java_stage="$check_dir/nsh-java"
+  local classes_dir="$check_dir/classes"
+  local javac_support_dir="$check_dir/javac-support"
+  local javac_support_jar="$check_dir/javac-support.jar"
+  local nsh_javac_log="$check_dir/nsh-javac.log"
+  local javac_log="$check_dir/javac.log"
+  mkdir -p -- "$classes_dir" "$javac_support_dir"
+
+  local -a nsh_java_sources=()
+  PYTHONDONTWRITEBYTECODE=1 python3 -B "$repo_root/app/android-runtime/scripts/stage-nsh-java.py" \
+    --manifest "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
+    --output "$nsh_java_stage"
+  mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
+  ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
+
+  "$jimage_bin" extract --dir="$javac_support_dir" \
+    --include "glob:**/java/lang/invoke/LambdaMetafactory.class" \
+    "$java_home/lib/modules" >/dev/null || \
+    die "cannot extract the javac LambdaMetafactory support class"
+  [[ -f "$javac_support_dir/java.base/java/lang/invoke/LambdaMetafactory.class" ]] || \
+    die "javac LambdaMetafactory support class was not extracted"
+  "$jar_bin" cf "$javac_support_jar" -C "$javac_support_dir/java.base" \
+    java/lang/invoke/LambdaMetafactory.class || \
+    die "cannot package the javac LambdaMetafactory support class"
+
+  if ! "$javac_bin" -encoding UTF-8 -Xlint:-options --release 17 \
+      -classpath "$android_jar" \
+      -d "$classes_dir" "${nsh_java_sources[@]}" >"$nsh_javac_log" 2>&1; then
+    cat "$nsh_javac_log" >&2
+    die "NSH Android Java compilation failed"
+  fi
+
+  local javac_classpath="$android_jar:$javac_support_jar:$classes_dir"
+  if ! "$javac_bin" -encoding UTF-8 -Xlint:-options -source 8 -target 8 \
+      -bootclasspath "$android_jar" -classpath "$javac_classpath" \
+      -d "$classes_dir" "${java_sources[@]}" >"$javac_log" 2>&1; then
+    cat "$javac_log" >&2
+    die "Android Java compilation failed"
+  fi
+
+  local -a class_files=()
+  mapfile -t class_files < <(find "$classes_dir" -type f -name '*.class' -print | sort)
+  ((${#class_files[@]} > 0)) || die "Android Java compilation produced no classes"
+
+  echo "mode=check-java"
+  echo "variant=$build_variant"
+  echo "sourceSet=$variant_source_set"
+  echo "nshJavaSources=${#nsh_java_sources[@]}"
+  echo "androidJavaSources=${#java_sources[@]}"
+  echo "compiledClasses=${#class_files[@]}"
+}
+
+if [[ "$mode" == check-java ]]; then
+  check_java_only
+  exit 0
+fi
 
 if [[ "$mode" == stage-only ]]; then
   build_native_stage

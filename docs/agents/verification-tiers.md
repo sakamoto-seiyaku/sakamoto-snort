@@ -24,13 +24,35 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests/host/<suite>.py
 bash tests/android/<contract>.sh
 ```
 
+### Android / 真机 L1 快验决策树（Android / Device L1 Fast-Check Decision Tree）
+
+按改动层先跑秒级 L1 快验，全部全绿后再升级到完整 APK 打包或真机回归：
+
+- **仅 Java / Manifest 改动**（零 native stage、零 NDK/Rust/VPP 构建、零 `d8`/签名与版本号改动）：
+  ```sh
+  # Debug 与 Release-Candidate 双变体 javac 快验（约 3–5s，拦截语法错误与 Debug-only 类泄漏）
+  bash app/android-runtime/scripts/build-debug-apk.sh --check-java
+  ANDROID_RUNTIME_BUILD_VARIANT=release-candidate bash app/android-runtime/scripts/build-debug-apk.sh --check-java
+  # 准备打包时再复用已有 product stage 打包，避免重编 native
+  SAKAMOTO_ANDROID_PRODUCT_STAGE_DIR=<stage> bash app/android-runtime/scripts/build-debug-apk.sh --apk-only
+  ```
+- **仅 Python 真机脚本改动**（1 秒静检 + 复用已安装 APK 定向单模式联调）：
+  ```sh
+  # 1. 宿主机 1 秒静态跨层契约检查（NSH UI / DebugControlActivity / UDS CLI / --help）
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests/host/device_script_surface_contract_test.py
+  # 2. 真机联调省略 --apk 复用已安装 APK，仅跑目标单模式（保留设备锁、备份还原与全量断言）
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tests/device/s332-debug-query.py --serial <serial> --mode root-only|vpn-only --output <dir> --host-artifact <host_dir> --endpoint <peer_ipv4>
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tests/device/s59-v1-release-acceptance.py --serial <serial> --phase root-only|vpn-only --output <dir>
+  ```
+- **Native C / Rust / JNI 改动**：先跑对应 Rust/C L1 快验，再执行完整构建（`--stage-only` + `--apk-only`）+ L2 宿主机门禁（`bash tests/run-core-regression.sh --host`）+ L3 全量真机门禁（`bash tests/run-core-regression.sh --pixel6a` / `tests/device/s59-v1-release-acceptance.py --phase all`）。
+
 ## L2 — 宿主机默认回归门禁（提交与交付前必跑）
 
 ```sh
 bash tests/run-core-regression.sh --host
 ```
 
-- 覆盖全部离线 Rust workspace 测试、`sakamoto-product-core` 全部非忽略 `test-fault-hooks` 集成测试（含 200ms 真实时钟快速对账测试）、6 个原生 C 测试、8 个 CTest 契约、4 个 Android 静态 shell 契约与 9 个宿主机 Python 契约套件。
+- 覆盖全部离线 Rust workspace 测试、`sakamoto-product-core` 全部非忽略 `test-fault-hooks` 集成测试（含 200ms 真实时钟快速对账测试）、9 个原生 C 测试、8 个 CTest 契约、4 个 Android 静态 shell 契约与 12 个宿主机 Python 契约套件。
 - 60 秒真实墙钟对账长跑保留为显式 `--ignored` 浸泡测试，不阻塞日常 `--host` 门禁，发版或修改时钟对账逻辑时可单独复验：
 
 ```sh

@@ -596,6 +596,34 @@ class OwnershipTests(unittest.TestCase):
                     test.run_ui_only()
             self.assertFalse((test.device / CONTROL_SOCKET).exists())
 
+    def test_mode_selection_records_mode_in_summary_and_starts_only_selected_profile(self):
+        for mode, expected_profile in (("all", "root"), ("root-only", "root"), ("vpn-only", "vpn")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                test = DeviceBoundary(Path(temporary), "start")
+                test.args.mode = mode
+                test.mode = mode
+                test.result["mode"] = mode
+                with mock.patch.object(runner, "load", return_value=types.SimpleNamespace(HttpPeer=PeerFixture)), \
+                        mock.patch.object(runner.socket, "socket", return_value=PeerFixture()):
+                    with self.assertRaisesRegex(RuntimeError, "start response unavailable"):
+                        test.run()
+                starts = [action for action in test.actions if "runtimeStart" in action]
+                self.assertEqual(len(starts), 1, starts)
+                self.assertIn(expected_profile, starts[0])
+                summary = json.loads((test.out / "summary.json").read_text(encoding="utf-8"))
+                device_result = json.loads((test.out / "device-result.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["mode"], mode)
+                self.assertEqual(device_result["mode"], mode)
+                self.assertFalse(test.result.get("cleanup_errors"), test.result)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(ValueError):
+                runner.Acceptance(argparse.Namespace(
+                    output=Path(temporary) / "out",
+                    serial="fixture",
+                    mode="invalid-mode",
+                ))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -553,6 +553,7 @@ run_host() {
         tests/host/product_output_cleanup_test.py
         tests/host/product_output_storage_test.py
         tests/host/s371_capacity_parity_test.py
+        tests/host/device_script_surface_contract_test.py
     )
     # Repo/cache-sensitive Python suites run in parallel after [host 1/4..3/4]
     # close cargo/host (e.g. s359 mutates a private header mtime temporarily).
