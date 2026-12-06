@@ -3,6 +3,9 @@
 
 pub mod cli;
 mod connect;
+pub mod rule_model;
+
+pub use rule_model::*;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -603,6 +606,9 @@ impl ControlClient {
     pub fn rules_export(&self) -> Result<Value, ClientError> {
         self.call(ControlRequest::RulesExport)
     }
+    pub fn rules_export_reply(&self) -> Result<RulesExportReply, ClientError> {
+        self.call(ControlRequest::RulesExport)
+    }
     pub fn rules_import(
         &self,
         expected_saved_revision: u64,
@@ -613,7 +619,34 @@ impl ControlClient {
             document,
         })
     }
+    pub fn rules_import_reply(
+        &self,
+        expected_saved_revision: u64,
+        document: &RuleDocument,
+    ) -> Result<RulesImportReply, ClientError> {
+        let value = serde_json::to_value(document)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        self.rules_import_value_reply(expected_saved_revision, value)
+    }
+    pub fn rules_import_value_reply(
+        &self,
+        expected_saved_revision: u64,
+        document: Value,
+    ) -> Result<RulesImportReply, ClientError> {
+        self.call(ControlRequest::RulesImport {
+            expected_saved_revision,
+            document,
+        })
+    }
     pub fn rules_clear(&self, expected_saved_revision: u64) -> Result<Value, ClientError> {
+        self.call(ControlRequest::RulesClear {
+            expected_saved_revision,
+        })
+    }
+    pub fn rules_clear_reply(
+        &self,
+        expected_saved_revision: u64,
+    ) -> Result<RulesClearReply, ClientError> {
         self.call(ControlRequest::RulesClear {
             expected_saved_revision,
         })
@@ -632,6 +665,20 @@ impl ControlClient {
             port,
         })
     }
+    pub fn rules_set_dns_reply(
+        &self,
+        expected_saved_revision: u64,
+        enabled: bool,
+        address: Option<String>,
+        port: Option<u32>,
+    ) -> Result<RulesSetDnsReply, ClientError> {
+        self.call(ControlRequest::RulesSetDns {
+            expected_saved_revision,
+            enabled,
+            address,
+            port,
+        })
+    }
     pub fn rules_set_network_gate(
         &self,
         expected_saved_revision: u64,
@@ -639,6 +686,20 @@ impl ControlClient {
         network_context: NetworkContext,
         blocked: bool,
     ) -> Result<Value, ClientError> {
+        self.call(ControlRequest::RulesSetNetworkGate {
+            expected_saved_revision,
+            uid,
+            network_context,
+            blocked,
+        })
+    }
+    pub fn rules_set_network_gate_reply(
+        &self,
+        expected_saved_revision: u64,
+        uid: u32,
+        network_context: NetworkContext,
+        blocked: bool,
+    ) -> Result<RulesSetNetworkGateReply, ClientError> {
         self.call(ControlRequest::RulesSetNetworkGate {
             expected_saved_revision,
             uid,

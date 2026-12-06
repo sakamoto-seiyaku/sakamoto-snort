@@ -11,13 +11,8 @@ pub const USAGE: &str = "control --socket PATH [--timeout-ms N] METHOD [ARGUMENT
 
 pub fn run(args: impl IntoIterator<Item = String>) -> i32 {
     match run_command(args.into_iter().collect()) {
-        Ok(value) => {
+        Ok((value, rejected)) => {
             println!("{value}");
-            let rejected = matches!(value["stage"].as_str(), Some("prepare" | "transport"))
-                || value["result"].as_u64().is_some_and(|result| result != 0)
-                || value
-                    .get("export_error")
-                    .is_some_and(|value| !value.is_null());
             i32::from(rejected)
         }
         Err(CliError::Client(error)) => {
@@ -56,11 +51,19 @@ fn number<T: std::str::FromStr>(input: &str) -> Result<T, CliError> {
     input.parse().map_err(|_| CliError::Arguments)
 }
 
-fn value(result: impl Serialize) -> Result<Value, CliError> {
-    serde_json::to_value(result).map_err(|error| ClientError::Protocol(error.to_string()).into())
+fn value(result: impl Serialize) -> Result<(Value, bool), CliError> {
+    let json = serde_json::to_value(result)
+        .map_err(|error| ClientError::Protocol(error.to_string()))?;
+    Ok((json, false))
 }
 
-fn run_command(args: Vec<String>) -> Result<Value, CliError> {
+fn reply_value(result: impl Serialize, rejected: bool) -> Result<(Value, bool), CliError> {
+    let json = serde_json::to_value(result)
+        .map_err(|error| ClientError::Protocol(error.to_string()))?;
+    Ok((json, rejected))
+}
+
+fn run_command(args: Vec<String>) -> Result<(Value, bool), CliError> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let ["--socket", path, args @ ..] = args.as_slice() else {
         return Err(CliError::Arguments);
@@ -100,7 +103,11 @@ fn run_command(args: Vec<String>) -> Result<Value, CliError> {
         ["stop"] => value(client.stop()?),
         ["pause"] => value(client.pause()?),
         ["resume"] => value(client.resume()?),
-        ["rules-export"] => Ok(client.rules_export()?),
+        ["rules-export"] => {
+            let reply = client.rules_export_reply()?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
+        }
         ["rules-import", revision, path] => {
             let mut input = Vec::new();
             let load = |error: io::Error| ClientError::Transport(error);
@@ -114,18 +121,30 @@ fn run_command(args: Vec<String>) -> Result<Value, CliError> {
             }
             let document = serde_json::from_slice(&input)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            Ok(client.rules_import(number(revision)?, document)?)
+            let reply = client.rules_import_value_reply(number(revision)?, document)?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
         }
-        ["rules-clear", revision] => Ok(client.rules_clear(number(revision)?)?),
+        ["rules-clear", revision] => {
+            let reply = client.rules_clear_reply(number(revision)?)?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
+        }
         ["rules-set-dns", revision, "off"] => {
-            Ok(client.rules_set_dns(number(revision)?, false, None, None)?)
+            let reply = client.rules_set_dns_reply(number(revision)?, false, None, None)?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
         }
-        ["rules-set-dns", revision, ip, port @ ..] if port.len() <= 1 => Ok(client.rules_set_dns(
-            number(revision)?,
-            true,
-            Some((*ip).into()),
-            port.first().map(|n| number(n)).transpose()?,
-        )?),
+        ["rules-set-dns", revision, ip, port @ ..] if port.len() <= 1 => {
+            let reply = client.rules_set_dns_reply(
+                number(revision)?,
+                true,
+                Some((*ip).into()),
+                port.first().map(|n| number(n)).transpose()?,
+            )?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
+        }
         ["rules-set-network-gate", revision, uid, context, action] => {
             let context = match *context {
                 "wifi" => NetworkContext::Wifi,
@@ -138,10 +157,17 @@ fn run_command(args: Vec<String>) -> Result<Value, CliError> {
                 "allow" => false,
                 _ => return Err(CliError::Arguments),
             };
-            Ok(client.rules_set_network_gate(number(revision)?, number(uid)?, context, blocked)?)
+            let reply = client.rules_set_network_gate_reply(
+                number(revision)?,
+                number(uid)?,
+                context,
+                blocked,
+            )?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
         }
-        ["observations"] => Ok(client.observations(0)?),
-        ["observations", cursor] => Ok(client.observations(number(cursor)?)?),
+        ["observations"] => Ok((client.observations(0)?, false)),
+        ["observations", cursor] => Ok((client.observations(number(cursor)?)?, false)),
         _ => Err(CliError::Arguments),
     }
 }

@@ -1,5 +1,12 @@
 //! Online source configuration is owned by VPP. These are packet-free adapters.
 use crate::{ffi, ErrorCode, ProductCore, ProductError, Status};
+use sakamoto_control_ipc::{
+    DirectRuleBinary, DirectRuleFields, DomainMatchMode, DNS_MAX_ENDPOINTS, DNS_MAX_EXCEPTIONS,
+    DNS_MAX_ROUTES, DOMAIN_MAX_ENTRIES, DOMAIN_MAX_LISTS, DOMAIN_NAME_BYTES,
+    RULE_CONFIG_MAX_BINDINGS, RULE_CONFIG_MAX_EDGES, RULE_CONFIG_MAX_GROUPS,
+    RULE_CONFIG_MAX_RULES, RULE_CONFIG_SCHEMA, RULE_EXPRESSION_MAX_BYTES,
+    RULE_METADATA_NAME_BYTES, RULE_METADATA_SOURCE_BYTES,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,7 +23,7 @@ pub struct ConfigRule {
     pub destination_address: [u8; 4],
 }
 
-pub const MAX_CONFIG_RULES: usize = 256;
+pub const MAX_CONFIG_RULES: usize = RULE_CONFIG_MAX_RULES;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectRule {
@@ -41,7 +48,7 @@ pub struct DirectRule {
     pub source_address: [u8; 16],
     pub destination_address: [u8; 16],
     pub expression_length: u32,
-    pub expression: [u8; 64],
+    pub expression: [u8; RULE_EXPRESSION_MAX_BYTES],
 }
 impl Default for DirectRule {
     fn default() -> Self {
@@ -72,9 +79,9 @@ pub struct RuleGraph {
     pub group_count: u32,
     pub edge_count: u32,
     pub binding_count: u32,
-    pub groups: [u32; 64],
-    pub edges: [GroupEdge; 512],
-    pub bindings: [RuleBinding; 128],
+    pub groups: [u32; RULE_CONFIG_MAX_GROUPS],
+    pub edges: [GroupEdge; RULE_CONFIG_MAX_EDGES],
+    pub bindings: [RuleBinding; RULE_CONFIG_MAX_BINDINGS],
 }
 impl Default for RuleGraph {
     fn default() -> Self {
@@ -82,9 +89,9 @@ impl Default for RuleGraph {
             group_count: 0,
             edge_count: 0,
             binding_count: 0,
-            groups: [0; 64],
-            edges: [GroupEdge::default(); 512],
-            bindings: [RuleBinding::default(); 128],
+            groups: [0; RULE_CONFIG_MAX_GROUPS],
+            edges: [GroupEdge::default(); RULE_CONFIG_MAX_EDGES],
+            bindings: [RuleBinding::default(); RULE_CONFIG_MAX_BINDINGS],
         }
     }
 }
@@ -95,7 +102,7 @@ pub struct DomainEntry {
     pub list: u32,
     pub mode: u32,
     pub length: u32,
-    pub name: [u8; 256],
+    pub name: [u8; DOMAIN_NAME_BYTES],
 }
 impl Default for DomainEntry {
     fn default() -> Self {
@@ -103,7 +110,7 @@ impl Default for DomainEntry {
             list: 0,
             mode: 0,
             length: 0,
-            name: [0; 256],
+            name: [0; DOMAIN_NAME_BYTES],
         }
     }
 }
@@ -112,14 +119,14 @@ impl Default for DomainEntry {
 pub struct Domains {
     pub list_count: u32,
     pub entry_count: u32,
-    pub entries: [DomainEntry; 256],
+    pub entries: [DomainEntry; DOMAIN_MAX_ENTRIES],
 }
 impl Default for Domains {
     fn default() -> Self {
         Self {
             list_count: 0,
             entry_count: 0,
-            entries: [DomainEntry::default(); 256],
+            entries: [DomainEntry::default(); DOMAIN_MAX_ENTRIES],
         }
     }
 }
@@ -127,28 +134,28 @@ impl Default for Domains {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceMetadata {
-    pub name: [u8; 64],
-    pub source: [u8; 128],
+    pub name: [u8; RULE_METADATA_NAME_BYTES],
+    pub source: [u8; RULE_METADATA_SOURCE_BYTES],
 }
 impl Default for SourceMetadata {
     fn default() -> Self {
         Self {
-            name: [0; 64],
-            source: [0; 128],
+            name: [0; RULE_METADATA_NAME_BYTES],
+            source: [0; RULE_METADATA_SOURCE_BYTES],
         }
     }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigMetadata {
-    pub rules: [SourceMetadata; 256],
-    pub lists: [SourceMetadata; 64],
+    pub rules: [SourceMetadata; RULE_CONFIG_MAX_RULES],
+    pub lists: [SourceMetadata; DOMAIN_MAX_LISTS],
 }
 impl Default for ConfigMetadata {
     fn default() -> Self {
         Self {
-            rules: [SourceMetadata::default(); 256],
-            lists: [SourceMetadata::default(); 64],
+            rules: [SourceMetadata::default(); RULE_CONFIG_MAX_RULES],
+            lists: [SourceMetadata::default(); DOMAIN_MAX_LISTS],
         }
     }
 }
@@ -156,24 +163,51 @@ impl Default for ConfigMetadata {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DnsEndpoint {
-    pub transport: u32, pub family: u32, pub port: u32, pub reserved: u32,
-    pub address: [u8; 16], pub identity: [u8; 256],
+    pub transport: u32,
+    pub family: u32,
+    pub port: u32,
+    pub reserved: u32,
+    pub address: [u8; 16],
+    pub identity: [u8; DOMAIN_NAME_BYTES],
 }
 impl Default for DnsEndpoint {
-    fn default() -> Self { Self {transport:0,family:0,port:0,reserved:0,address:[0;16],identity:[0;256]} }
+    fn default() -> Self {
+        Self {
+            transport: 0,
+            family: 0,
+            port: 0,
+            reserved: 0,
+            address: [0; 16],
+            identity: [0; DOMAIN_NAME_BYTES],
+        }
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DnsRoute {
-    pub count: u32, pub reserved: u32, pub candidates: [u32; 8],
+    pub count: u32,
+    pub reserved: u32,
+    pub candidates: [u32; DNS_MAX_ENDPOINTS],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DnsException {
-    pub match_kind: u32, pub target: u32, pub route: u32, pub length: u32, pub name: [u8; 256],
+    pub match_kind: u32,
+    pub target: u32,
+    pub route: u32,
+    pub length: u32,
+    pub name: [u8; DOMAIN_NAME_BYTES],
 }
 impl Default for DnsException {
-    fn default() -> Self { Self {match_kind:0,target:0,route:0,length:0,name:[0;256]} }
+    fn default() -> Self {
+        Self {
+            match_kind: 0,
+            target: 0,
+            route: 0,
+            length: 0,
+            name: [0; DOMAIN_NAME_BYTES],
+        }
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,8 +217,13 @@ pub struct DnsConfig {
     pub port: u32,
     pub reserved: u32,
     pub address: [u8; 16],
-    pub endpoint_count: u32, pub route_count: u32, pub exception_count: u32, pub reserved2: u32,
-    pub endpoints: [DnsEndpoint; 8], pub routes: [DnsRoute; 8], pub exceptions: [DnsException; 32],
+    pub endpoint_count: u32,
+    pub route_count: u32,
+    pub exception_count: u32,
+    pub reserved2: u32,
+    pub endpoints: [DnsEndpoint; DNS_MAX_ENDPOINTS],
+    pub routes: [DnsRoute; DNS_MAX_ROUTES],
+    pub exceptions: [DnsException; DNS_MAX_EXCEPTIONS],
 }
 
 #[repr(C)]
@@ -230,81 +269,39 @@ pub struct RuleConfigStatus {
 }
 
 impl DirectRule {
+    /// Convert a validated/parsed binary rule from `sakamoto-control-ipc` into the C FFI struct.
+    pub fn from_binary(binary: DirectRuleBinary) -> Self {
+        Self {
+            version: binary.version,
+            base_version: binary.base_version,
+            uid: binary.uid,
+            network_context: binary.network_context,
+            ifindex: binary.ifindex,
+            priority: binary.priority,
+            order: binary.order,
+            family: binary.family.raw(),
+            protocol: binary.protocol,
+            direction: binary.direction,
+            action: binary.action,
+            source_prefix: binary.src.prefix,
+            destination_prefix: binary.dst.prefix,
+            source_port_first: binary.sport_first,
+            source_port_last: binary.sport_last,
+            destination_port_first: binary.dport_first,
+            destination_port_last: binary.dport_last,
+            reserved: 0,
+            source_address: binary.src.address,
+            destination_address: binary.dst.address,
+            expression_length: binary.expression_length,
+            expression: binary.expression,
+        }
+    }
+
     /// A transient request text, not a Rust-owned saved configuration.
     pub fn parse(line: &str) -> Result<Self, &'static str> {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 16 && fields.len() != 17 {
-            return Err("expected 16 fields and optional expression hex");
-        }
-        let n = |i: usize| {
-            fields[i]
-                .parse::<u32>()
-                .map_err(|_| "invalid unsigned field")
-        };
-        let cidr = |text: &str| -> Result<(u32, u32, [u8; 16]), &'static str> {
-            if text == "*" {
-                return Ok((0, 0, [0; 16]));
-            }
-            let (ip, prefix) = text.split_once('/').ok_or("CIDR required")?;
-            let ip = ip
-                .parse::<std::net::IpAddr>()
-                .map_err(|_| "invalid numeric address")?;
-            let prefix = prefix.parse::<u32>().map_err(|_| "invalid prefix")?;
-            let mut bytes = [0; 16];
-            let family = match ip {
-                std::net::IpAddr::V4(a) => {
-                    bytes[..4].copy_from_slice(&a.octets());
-                    4
-                }
-                std::net::IpAddr::V6(a) => {
-                    bytes = a.octets();
-                    6
-                }
-            };
-            Ok((family, prefix, bytes))
-        };
-        let (family, source_prefix, source_address) = cidr(fields[10])?;
-        let (destination_family, destination_prefix, destination_address) = cidr(fields[11])?;
-        if family != destination_family {
-            return Err("CIDR families differ");
-        }
-        let mut expression = [0; 64];
-        let mut expression_length = 0;
-        if fields.len() == 17 {
-            let hex = fields[16];
-            if hex.is_empty() || hex.len() > 128 || hex.len() % 2 != 0 || !hex.is_ascii() {
-                return Err("expression must be 1..64 hex bytes");
-            }
-            for (i, byte) in expression.iter_mut().take(hex.len() / 2).enumerate() {
-                *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-                    .map_err(|_| "invalid expression hex")?;
-            }
-            expression_length = (hex.len() / 2) as u32;
-        }
-        Ok(Self {
-            expression,
-            expression_length,
-            version: fields[0].parse().map_err(|_| "invalid version")?,
-            base_version: fields[1].parse().map_err(|_| "invalid base version")?,
-            uid: n(2)?,
-            network_context: n(3)?,
-            ifindex: n(4)?,
-            priority: n(5)?,
-            order: n(6)?,
-            protocol: n(7)?,
-            direction: n(8)?,
-            action: n(9)?,
-            family,
-            source_prefix,
-            destination_prefix,
-            source_address,
-            destination_address,
-            source_port_first: n(12)?,
-            source_port_last: n(13)?,
-            destination_port_first: n(14)?,
-            destination_port_last: n(15)?,
-            reserved: 0,
-        })
+        let fields = DirectRuleFields::parse_raw(line)?;
+        let binary = fields.to_binary()?;
+        Ok(Self::from_binary(binary))
     }
 }
 
@@ -318,7 +315,7 @@ impl RuleConfigRequest {
             storage.as_mut_ptr().write_bytes(0, 1);
             storage.assume_init()
         };
-        request.schema = 1;
+        request.schema = RULE_CONFIG_SCHEMA;
         request
     }
     /// Append one transient diagnostic input line; VPP validates graph semantics.
@@ -337,25 +334,23 @@ impl RuleConfigRequest {
                     return Err("invalid list declaration");
                 }
                 let count = n(1)?;
-                if count > 64 {
+                if count as usize > DOMAIN_MAX_LISTS {
                     return Err("too many domain lists");
                 }
                 self.domains.list_count = count;
             }
             "domain" => {
-                if f.len() != 4 || self.domains.entry_count >= 256 {
+                if f.len() != 4 || self.domains.entry_count as usize >= DOMAIN_MAX_ENTRIES {
                     return Err("invalid domain fields/count");
                 }
                 let list = n(1)?;
-                let mode = match f[2] {
-                    "exact" => 0,
-                    "descendants" => 1,
-                    _ => return Err("invalid domain mode"),
-                };
+                let mode = DomainMatchMode::parse_keyword(f[2])
+                    .ok_or("invalid domain mode")?
+                    .raw();
                 let name = f[3].as_bytes();
                 if list >= self.domains.list_count
                     || name.is_empty()
-                    || name.len() > 254
+                    || name.len() > DOMAIN_NAME_BYTES - 2
                     || !name.is_ascii()
                 {
                     return Err("invalid domain list/name; use ASCII A-labels");
@@ -371,14 +366,14 @@ impl RuleConfigRequest {
                 self.domains.entry_count += 1;
             }
             "group" => {
-                if f.len() != 2 || self.graph.group_count == 64 {
+                if f.len() != 2 || self.graph.group_count as usize == RULE_CONFIG_MAX_GROUPS {
                     return Err("invalid group count/fields");
                 }
                 self.graph.groups[self.graph.group_count as usize] = n(1)?;
                 self.graph.group_count += 1;
             }
             "edge" => {
-                if f.len() != 4 || self.graph.edge_count == 512 {
+                if f.len() != 4 || self.graph.edge_count as usize == RULE_CONFIG_MAX_EDGES {
                     return Err("invalid edge count/fields");
                 }
                 self.graph.edges[self.graph.edge_count as usize] = GroupEdge {
@@ -389,7 +384,7 @@ impl RuleConfigRequest {
                 self.graph.edge_count += 1;
             }
             "bind" => {
-                if f.len() != 6 || self.graph.binding_count == 128 {
+                if f.len() != 6 || self.graph.binding_count as usize == RULE_CONFIG_MAX_BINDINGS {
                     return Err("invalid binding count/fields");
                 }
                 self.graph.bindings[self.graph.binding_count as usize] = RuleBinding {
@@ -429,7 +424,7 @@ impl RuleConfigStatus {
 impl Default for RuleConfigRequest {
     fn default() -> Self {
         Self {
-            schema: 1,
+            schema: RULE_CONFIG_SCHEMA,
             operation: 0,
             expected_saved_revision: 0,
             rule: ConfigRule::default(),
@@ -512,7 +507,7 @@ impl ProductCore {
 
     pub fn query_rule_config(&mut self) -> Result<RuleConfigStatus, ProductError> {
         self.rule_config(&RuleConfigRequest {
-            schema: 1,
+            schema: RULE_CONFIG_SCHEMA,
             ..Default::default()
         })
     }

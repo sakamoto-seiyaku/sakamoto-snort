@@ -4,15 +4,17 @@
 //! ensuring the UI thread never blocks on network/IPC latency or timeouts.
 
 use crate::config::{current_config, PlatformMode};
-use crate::rules::{describe_vpp_result, RuleDocument};
+use crate::rules::RuleDocument;
 use nsh_core::prelude::blocking;
 use sakamoto_control_ipc::{
     ActivityPageParams, ActivityPageResponse, ClientError, ControlClient, ControlRuntimeStatus,
-    Health, NetworkContext, RuntimeProfile, RuntimeState, Timeouts,
+    Health, NetworkContext, RuleOperationError, RuleOperationErrorKind, RulesDocumentReply,
+    RulesMutationReply, RuntimeProfile, RuntimeState, Timeouts,
 };
-use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
+
+pub use sakamoto_control_ipc::DnsEndpointState as DnsUpstreamState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IpcErrorKind {
@@ -320,13 +322,6 @@ fn detect_fault(status: &ControlRuntimeStatus, platform: PlatformMode) -> Option
     None
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct DnsUpstreamState {
-    pub enabled: bool,
-    pub address: Option<String>,
-    pub port: u16,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RulesSnapshot {
     pub generation: u64,
@@ -422,11 +417,11 @@ pub async fn stop_runtime() -> Result<ControlRuntimeStatus, IpcError> {
 
 pub async fn export_rules() -> Result<RulesSnapshot, IpcError> {
     let (client, _, _) = client_from_config();
-    let value = blocking(move || client.rules_export())
+    let reply = blocking(move || client.rules_export_reply())
         .await
         .map_err(join_err)?
         .map_err(IpcError::from)?;
-    parse_rules_reply(&value)
+    snapshot_from_document_reply(reply)
 }
 
 pub async fn import_rules(
@@ -434,26 +429,20 @@ pub async fn import_rules(
     document: RuleDocument,
 ) -> Result<RulesSnapshot, IpcError> {
     let (client, _, _) = client_from_config();
-    let doc_value = serde_json::to_value(&document).map_err(|e| IpcError {
-        kind: IpcErrorKind::InvalidInput,
-        code: "serialize_failed".to_string(),
-        message: format!("序列化配置失败: {e}"),
-        error_index: None,
-    })?;
-    let value = blocking(move || client.rules_import(expected_saved_revision, doc_value))
+    let reply = blocking(move || client.rules_import_reply(expected_saved_revision, &document))
         .await
         .map_err(join_err)?
         .map_err(IpcError::from)?;
-    parse_rules_reply(&value)
+    snapshot_from_document_reply(reply)
 }
 
 pub async fn clear_rules(expected_saved_revision: u64) -> Result<RuleMutationOutcome, IpcError> {
     let (client, _, _) = client_from_config();
-    let value = blocking(move || client.rules_clear(expected_saved_revision))
+    let reply = blocking(move || client.rules_clear_reply(expected_saved_revision))
         .await
         .map_err(join_err)?
         .map_err(IpcError::from)?;
-    parse_mutation_reply(&value)
+    outcome_from_mutation_reply(reply)
 }
 
 pub async fn set_network_gate(
@@ -463,13 +452,13 @@ pub async fn set_network_gate(
     blocked: bool,
 ) -> Result<RuleMutationOutcome, IpcError> {
     let (client, _, _) = client_from_config();
-    let value = blocking(move || {
-        client.rules_set_network_gate(expected_saved_revision, uid, network_context, blocked)
+    let reply = blocking(move || {
+        client.rules_set_network_gate_reply(expected_saved_revision, uid, network_context, blocked)
     })
     .await
     .map_err(join_err)?
     .map_err(IpcError::from)?;
-    parse_mutation_reply(&value)
+    outcome_from_mutation_reply(reply)
 }
 
 pub async fn set_dns_config(
@@ -479,13 +468,13 @@ pub async fn set_dns_config(
     port: Option<u16>,
 ) -> Result<RuleMutationOutcome, IpcError> {
     let (client, _, _) = client_from_config();
-    let value = blocking(move || {
-        client.rules_set_dns(expected_saved_revision, enabled, address, port.map(u32::from))
+    let reply = blocking(move || {
+        client.rules_set_dns_reply(expected_saved_revision, enabled, address, port.map(u32::from))
     })
     .await
     .map_err(join_err)?
     .map_err(IpcError::from)?;
-    parse_mutation_reply(&value)
+    outcome_from_mutation_reply(reply)
 }
 
 pub async fn fetch_activity_page(
@@ -523,136 +512,61 @@ pub async fn run_diagnostics() -> DiagnosticsSnapshot {
     }
 }
 
-fn check_vpp_reply_status(value: &Value) -> Result<(), IpcError> {
-    let stage = value.get("stage").and_then(Value::as_str).unwrap_or("vpp");
-    if stage == "prepare" {
-        return Err(IpcError {
-            kind: IpcErrorKind::InvalidInput,
-            code: "prepare_failed".to_string(),
-            message: value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("规则预处理失败")
-                .to_string(),
-            error_index: None,
-        });
-    }
-    if stage == "transport" {
-        return Err(IpcError {
-            kind: IpcErrorKind::Transport,
-            code: format!(
-                "vpp_transport_{}",
-                value.get("code").and_then(Value::as_i64).unwrap_or(-1)
+impl From<RuleOperationError> for IpcError {
+    fn from(err: RuleOperationError) -> Self {
+        let (kind, code) = match err.kind {
+            RuleOperationErrorKind::Prepare => (IpcErrorKind::InvalidInput, "prepare_failed".into()),
+            RuleOperationErrorKind::Transport => (
+                IpcErrorKind::Transport,
+                format!("vpp_transport_{}", err.transport_code.unwrap_or(-1)),
             ),
-            message: value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("VPP 配置传输失败")
-                .to_string(),
-            error_index: None,
-        });
+            RuleOperationErrorKind::RevisionConflict => (
+                IpcErrorKind::RevisionConflict,
+                "revision_conflict".into(),
+            ),
+            RuleOperationErrorKind::SaveFailed
+            | RuleOperationErrorKind::CompileFailed
+            | RuleOperationErrorKind::Rejected
+            | RuleOperationErrorKind::ExportFailed => (
+                IpcErrorKind::VppRejected,
+                format!("vpp_rule_error_{}", err.result.raw()),
+            ),
+        };
+        Self {
+            kind,
+            code,
+            message: err.message,
+            error_index: (err.error_index != u32::MAX).then_some(err.error_index),
+        }
     }
-    let result = value.get("result").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let save_error = value.get("save_error").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let compile_error = value
-        .get("compile_error")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let error_index = value
-        .get("error_index")
-        .and_then(Value::as_u64)
-        .unwrap_or(u64::from(u32::MAX)) as u32;
-    if result != 0 || save_error != 0 || compile_error != 0 {
-        return Err(IpcError {
-            kind: if result == 2 {
-                IpcErrorKind::RevisionConflict
-            } else {
-                IpcErrorKind::VppRejected
-            },
-            code: if result == 2 {
-                "revision_conflict".to_string()
-            } else {
-                format!("vpp_rule_error_{result}")
-            },
-            message: describe_vpp_result(result, save_error, compile_error, error_index),
-            error_index: (error_index != u32::MAX).then_some(error_index),
-        });
-    }
-    Ok(())
 }
 
-fn parse_dns_state(value: &Value, key: &str) -> Option<DnsUpstreamState> {
-    let d = value.get(key)?;
-    if d.is_null() {
-        return None;
-    }
-    Some(DnsUpstreamState {
-        enabled: d.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-        address: d.get("address").and_then(Value::as_str).map(String::from),
-        port: d.get("port").and_then(Value::as_u64).unwrap_or(53) as u16,
-    })
-}
-
-fn parse_rules_reply(value: &Value) -> Result<RulesSnapshot, IpcError> {
-    check_vpp_reply_status(value)?;
-
-    let generation = value.get("generation").and_then(Value::as_u64).unwrap_or(0);
-    let saved_revision = value
-        .get("saved_revision")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let active_revision = value
-        .get("active_revision")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let export_error = value
-        .get("export_error")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let configuration = value.get("configuration").cloned().unwrap_or(Value::Null);
-    let document = if configuration.is_null() {
-        RuleDocument::empty()
-    } else {
-        serde_json::from_value::<RuleDocument>(configuration.clone()).map_err(|e| IpcError {
-            kind: IpcErrorKind::Transport,
-            code: "invalid_export_document".to_string(),
-            message: format!("无法解析 VPP 导出的规则文档: {e}"),
-            error_index: None,
-        })?
-    };
+fn snapshot_from_document_reply(reply: RulesDocumentReply) -> Result<RulesSnapshot, IpcError> {
+    let vpp = reply.check_ok().map_err(IpcError::from)?;
+    let document = vpp
+        .configuration
+        .clone()
+        .unwrap_or_else(RuleDocument::empty);
     let raw_json = serde_json::to_string_pretty(&document).unwrap_or_default();
-    let dns = parse_dns_state(value, "dns");
-    let active_dns = parse_dns_state(value, "active_dns");
     Ok(RulesSnapshot {
-        generation,
-        saved_revision,
-        active_revision,
+        generation: vpp.generation,
+        saved_revision: vpp.saved_revision,
+        active_revision: vpp.active_revision,
         document,
         raw_json,
-        export_error,
-        dns,
-        active_dns,
+        export_error: vpp.export_error.clone(),
+        dns: vpp.dns.clone(),
+        active_dns: vpp.active_dns.clone(),
     })
 }
 
-fn parse_mutation_reply(value: &Value) -> Result<RuleMutationOutcome, IpcError> {
-    check_vpp_reply_status(value)?;
-    let saved_revision = value
-        .get("saved_revision")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let active_revision = value
-        .get("active_revision")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let dns = parse_dns_state(value, "dns");
-    let active_dns = parse_dns_state(value, "active_dns");
+fn outcome_from_mutation_reply(reply: RulesMutationReply) -> Result<RuleMutationOutcome, IpcError> {
+    reply.check_ok().map_err(IpcError::from)?;
     Ok(RuleMutationOutcome {
-        saved_revision,
-        active_revision,
-        dns,
-        active_dns,
+        saved_revision: reply.saved_revision,
+        active_revision: reply.active_revision,
+        dns: reply.dns,
+        active_dns: reply.active_dns,
     })
 }
 
@@ -672,20 +586,24 @@ mod tests {
 
     #[test]
     fn parse_mutation_reply_rejects_transport_and_prepare_stages() {
-        let transport_err = parse_mutation_reply(&json!({
+        let transport_reply: RulesMutationReply = serde_json::from_value(json!({
             "stage": "transport",
             "code": -1,
             "error": "vapi disconnected"
         }))
-        .expect_err("transport stage error must not be treated as ok");
+        .expect("deserialize transport reply");
+        let transport_err = outcome_from_mutation_reply(transport_reply)
+            .expect_err("transport stage error must not be treated as ok");
         assert_eq!(transport_err.kind, IpcErrorKind::Transport);
         assert_eq!(transport_err.code, "vpp_transport_-1");
 
-        let prepare_err = parse_mutation_reply(&json!({
+        let prepare_reply: RulesMutationReply = serde_json::from_value(json!({
             "stage": "prepare",
             "error": "invalid rule"
         }))
-        .expect_err("prepare stage error must be rejected");
+        .expect("deserialize prepare reply");
+        let prepare_err = outcome_from_mutation_reply(prepare_reply)
+            .expect_err("prepare stage error must be rejected");
         assert_eq!(prepare_err.kind, IpcErrorKind::InvalidInput);
     }
 
@@ -753,7 +671,7 @@ mod tests {
 
     #[test]
     fn parse_rules_reply_extracts_both_saved_and_active_dns() {
-        let snap = parse_rules_reply(&json!({
+        let reply: RulesDocumentReply = serde_json::from_value(json!({
             "result": 0,
             "generation": 1,
             "saved_revision": 4,
@@ -762,7 +680,8 @@ mod tests {
             "dns": { "enabled": true, "address": "1.1.1.1", "port": 5353 },
             "active_dns": { "enabled": false, "address": null, "port": 53 }
         }))
-        .expect("rules reply should parse");
+        .expect("deserialize rules document reply");
+        let snap = snapshot_from_document_reply(reply).expect("rules reply should parse");
         assert_eq!(
             snap.dns,
             Some(DnsUpstreamState {

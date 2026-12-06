@@ -196,7 +196,7 @@ pub fn dispatch_management(
         RulesClear {
             expected_saved_revision,
         } => {
-            config.operation = 2;
+            config.operation = sakamoto_control_ipc::RULE_CONFIG_OP_REPLACE_ALL;
             config.expected_saved_revision = expected_saved_revision;
         }
         RulesSetDns {
@@ -205,42 +205,33 @@ pub fn dispatch_management(
             address,
             port,
         } => {
-            config.operation = 4;
+            config.operation = sakamoto_control_ipc::RULE_CONFIG_OP_DNS_UPSTREAM;
             config.expected_saved_revision = expected_saved_revision;
-            if enabled {
-                let ip: IpAddr = address
-                    .as_deref()
-                    .and_then(|input| input.parse().ok())
-                    .ok_or_else(|| {
-                        ControlError::new(
-                            "invalid_argument",
-                            "enabled DNS requires an IPv4 or IPv6 address",
-                        )
-                    })?;
-                let port = port.unwrap_or(53);
-                if !(1..=65535).contains(&port) {
-                    return Err(ControlError::new(
+            let validated = sakamoto_control_ipc::validate_dns_upstream_params(
+                enabled,
+                address.as_deref(),
+                port,
+            )
+            .map_err(|msg| ControlError::new("invalid_argument", msg))?;
+            if let Some(ip_str) = validated.address.as_deref().filter(|_| validated.enabled) {
+                let ip: IpAddr = ip_str.parse().map_err(|_| {
+                    ControlError::new(
                         "invalid_argument",
-                        "DNS port must be between 1 and 65535",
-                    ));
-                }
+                        "enabled DNS requires an IPv4 or IPv6 address",
+                    )
+                })?;
                 config.dns.enabled = 1;
-                config.dns.port = port;
+                config.dns.port = u32::from(validated.port);
                 match ip {
-                    IpAddr::V4(ip) => {
-                        config.dns.family = 4;
-                        config.dns.address[..4].copy_from_slice(&ip.octets());
+                    IpAddr::V4(v4) => {
+                        config.dns.family = sakamoto_control_ipc::IpFamily::V4.raw();
+                        config.dns.address[..4].copy_from_slice(&v4.octets());
                     }
-                    IpAddr::V6(ip) => {
-                        config.dns.family = 6;
-                        config.dns.address = ip.octets();
+                    IpAddr::V6(v6) => {
+                        config.dns.family = sakamoto_control_ipc::IpFamily::V6.raw();
+                        config.dns.address = v6.octets();
                     }
                 }
-            } else if address.is_some() || port.is_some() {
-                return Err(ControlError::new(
-                    "invalid_argument",
-                    "disabled DNS takes no address or port",
-                ));
             }
         }
         RulesSetNetworkGate {
@@ -249,24 +240,19 @@ pub fn dispatch_management(
             network_context,
             blocked,
         } => {
-            if uid == u32::MAX {
-                return Err(ControlError::new(
-                    "invalid_argument",
-                    "network gate requires an application UID",
-                ));
-            }
-            config.operation = 3;
+            let gate = sakamoto_control_ipc::DirectRuleFields::network_gate(
+                uid,
+                network_context,
+                blocked,
+            )
+            .map_err(|msg| ControlError::new("invalid_argument", msg))?;
+            let binary = gate
+                .to_binary()
+                .map_err(|msg| ControlError::new("invalid_argument", msg))?;
+            config.operation = sakamoto_control_ipc::RULE_CONFIG_OP_NETWORK_DISABLE;
             config.expected_saved_revision = expected_saved_revision;
             config.count = 1;
-            config.rules[0] = DirectRule {
-                uid,
-                network_context: network_context.platform_id(),
-                ifindex: u32::MAX,
-                action: if blocked { 2 } else { 1 },
-                source_port_last: 65535,
-                destination_port_last: 65535,
-                ..Default::default()
-            };
+            config.rules[0] = DirectRule::from_binary(binary);
         }
         _ => {
             return Err(ControlError::new(
@@ -284,30 +270,35 @@ pub fn dispatch_management(
             ),
         )
     })?;
-    let dns = |config: crate::DnsConfig| {
-        let address = match config.family {
-            4 => Some(
-                std::net::Ipv4Addr::new(
-                    config.address[0],
-                    config.address[1],
-                    config.address[2],
-                    config.address[3],
-                )
-                .to_string(),
-            ),
-            6 => Some(std::net::Ipv6Addr::from(config.address).to_string()),
-            _ => None,
-        };
-        json!({"enabled":config.enabled != 0, "address":address, "port":config.port})
+    let reply = sakamoto_control_ipc::RulesMutationReply {
+        stage: None,
+        code: None,
+        error: None,
+        generation: status.generation,
+        saved_revision: status.saved_revision,
+        active_revision: status.active_revision,
+        result: status.result,
+        save_error: status.save_error,
+        compile_error: status.compile_error,
+        error_index: status.error_index,
+        compiler_status: status.compiler_status,
+        saved_rule_count: status.count,
+        active_rule_count: status.active_count,
+        dns: Some(sakamoto_control_ipc::DnsEndpointState::from_vpp_raw(
+            status.dns.enabled,
+            status.dns.family,
+            status.dns.address,
+            status.dns.port,
+        )),
+        active_dns: Some(sakamoto_control_ipc::DnsEndpointState::from_vpp_raw(
+            status.active_dns.enabled,
+            status.active_dns.family,
+            status.active_dns.address,
+            status.active_dns.port,
+        )),
     };
-    Ok(json!({
-        "generation":status.generation, "saved_revision":status.saved_revision,
-        "active_revision":status.active_revision, "result":status.result,
-        "save_error":status.save_error, "compile_error":status.compile_error,
-        "error_index":status.error_index, "compiler_status":status.compiler_status,
-        "saved_rule_count":status.count, "active_rule_count":status.active_count,
-        "dns":dns(status.dns), "active_dns":dns(status.active_dns),
-    }))
+    serde_json::to_value(reply)
+        .map_err(|error| ControlError::new("internal_error", error.to_string()))
 }
 
 const MAX_CLIENTS: usize = 16;

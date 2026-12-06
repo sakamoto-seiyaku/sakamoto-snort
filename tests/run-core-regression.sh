@@ -559,6 +559,7 @@ run_host() {
         tests/host/s359_build_cache_v2_test.py
         tests/host/repository_navigation_test.py
         tests/host/s363_host_gate_and_hygiene_test.py
+        tests/host/s371_capacity_parity_test.py
     )
     # Keep in sync with every non-ignored #[cfg(feature = "test-fault-hooks")]
     # integration test under crates/product-core/tests/ (checked by s363 test).

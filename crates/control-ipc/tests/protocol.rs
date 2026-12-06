@@ -225,3 +225,226 @@ fn activity_page_request_decodes_defaults_and_filters() {
     assert_eq!(params.offset, 20);
     assert_eq!(params.limit, 50);
 }
+
+#[test]
+fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
+    use sakamoto_control_ipc::{
+        ControlResponse, DnsEndpointState, NetworkContext, RuleConfigResultCode, RuleDocument,
+        RuleOperationErrorKind, RulesDocumentReply, RulesMutationReply, RulesVppDocumentReply,
+        PROTOCOL_VERSION, RULE_CONFIG_COMPILE, RULE_CONFIG_CONFLICT, RULE_CONFIG_OK,
+    };
+    let ok_frame = |value: serde_json::Value| ResponseFrame {
+        protocol_version: PROTOCOL_VERSION,
+        response: ControlResponse::Ok { result: value },
+    };
+
+    let path = SocketPath::new("typed-rules");
+    let listener = UnixListener::bind(&path.0).unwrap();
+    let high_rev = 18_446_744_073_709_551_610u64;
+    let worker = std::thread::spawn(move || {
+        // 1. rules.export -> Vpp reply with full u64 revision and saved/active DNS
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_frame(&mut BufReader::new(&stream)).unwrap().unwrap();
+            assert!(matches!(
+                decode_request(&req).unwrap(),
+                ControlRequest::RulesExport
+            ));
+            let reply = RulesDocumentReply::Vpp(RulesVppDocumentReply {
+                generation: 9,
+                saved_revision: high_rev,
+                active_revision: high_rev,
+                result: RULE_CONFIG_OK,
+                save_error: RULE_CONFIG_OK,
+                compile_error: RULE_CONFIG_OK,
+                error_index: u32::MAX,
+                compiler_status: 0,
+                active_versions: vec!["18364758544493051906".into()],
+                dns: Some(DnsEndpointState {
+                    enabled: true,
+                    address: Some("1.1.1.1".into()),
+                    port: 53,
+                }),
+                active_dns: Some(DnsEndpointState {
+                    enabled: false,
+                    address: None,
+                    port: 0,
+                }),
+                configuration: Some(RuleDocument::empty()),
+                export_error: None,
+            });
+            write_frame(
+                &mut stream,
+                &ok_frame(serde_json::to_value(reply).unwrap()),
+            )
+            .unwrap();
+        }
+        // 2. rules.import -> RevisionConflict receipt
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_frame(&mut BufReader::new(&stream)).unwrap().unwrap();
+            assert!(matches!(
+                decode_request(&req).unwrap(),
+                ControlRequest::RulesImport { expected_saved_revision, .. }
+                    if expected_saved_revision == high_rev
+            ));
+            let reply = RulesDocumentReply::Vpp(RulesVppDocumentReply {
+                generation: 9,
+                saved_revision: high_rev + 1,
+                active_revision: high_rev + 1,
+                result: RULE_CONFIG_CONFLICT,
+                save_error: RULE_CONFIG_CONFLICT,
+                compile_error: RULE_CONFIG_OK,
+                error_index: u32::MAX,
+                compiler_status: 0,
+                active_versions: vec![],
+                dns: None,
+                active_dns: None,
+                configuration: Some(RuleDocument::empty()),
+                export_error: None,
+            });
+            write_frame(
+                &mut stream,
+                &ok_frame(serde_json::to_value(reply).unwrap()),
+            )
+            .unwrap();
+        }
+        // 3. rules.clear -> compile error receipt
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_frame(&mut BufReader::new(&stream)).unwrap().unwrap();
+            assert!(matches!(
+                decode_request(&req).unwrap(),
+                ControlRequest::RulesClear { expected_saved_revision }
+                    if expected_saved_revision == high_rev + 1
+            ));
+            let reply = RulesMutationReply {
+                generation: 9,
+                saved_revision: high_rev + 2,
+                active_revision: high_rev + 1,
+                result: RULE_CONFIG_COMPILE,
+                save_error: RULE_CONFIG_OK,
+                compile_error: RULE_CONFIG_COMPILE,
+                error_index: 3,
+                compiler_status: 11,
+                saved_rule_count: 0,
+                active_rule_count: 1,
+                dns: None,
+                active_dns: None,
+                ..RulesMutationReply::default()
+            };
+            write_frame(
+                &mut stream,
+                &ok_frame(serde_json::to_value(reply).unwrap()),
+            )
+            .unwrap();
+        }
+        // 4. rules.set_dns -> ok
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_frame(&mut BufReader::new(&stream)).unwrap().unwrap();
+            assert!(matches!(
+                decode_request(&req).unwrap(),
+                ControlRequest::RulesSetDns { enabled: true, port: Some(5353), .. }
+            ));
+            let reply = RulesMutationReply {
+                generation: 9,
+                saved_revision: high_rev + 3,
+                active_revision: high_rev + 3,
+                result: RULE_CONFIG_OK,
+                save_error: RULE_CONFIG_OK,
+                compile_error: RULE_CONFIG_OK,
+                error_index: u32::MAX,
+                compiler_status: 0,
+                saved_rule_count: 0,
+                active_rule_count: 0,
+                dns: Some(DnsEndpointState {
+                    enabled: true,
+                    address: Some("9.9.9.9".into()),
+                    port: 5353,
+                }),
+                active_dns: Some(DnsEndpointState {
+                    enabled: true,
+                    address: Some("9.9.9.9".into()),
+                    port: 5353,
+                }),
+                ..RulesMutationReply::default()
+            };
+            write_frame(
+                &mut stream,
+                &ok_frame(serde_json::to_value(reply).unwrap()),
+            )
+            .unwrap();
+        }
+        // 5. rules.set_network_gate -> ok
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_frame(&mut BufReader::new(&stream)).unwrap().unwrap();
+            assert!(matches!(
+                decode_request(&req).unwrap(),
+                ControlRequest::RulesSetNetworkGate {
+                    uid: 10042,
+                    network_context: NetworkContext::Wifi,
+                    blocked: true,
+                    ..
+                }
+            ));
+            let reply = RulesMutationReply {
+                generation: 9,
+                saved_revision: high_rev + 4,
+                active_revision: high_rev + 4,
+                result: RULE_CONFIG_OK,
+                save_error: RULE_CONFIG_OK,
+                compile_error: RULE_CONFIG_OK,
+                error_index: u32::MAX,
+                compiler_status: 0,
+                saved_rule_count: 1,
+                active_rule_count: 1,
+                dns: None,
+                active_dns: None,
+                ..RulesMutationReply::default()
+            };
+            write_frame(
+                &mut stream,
+                &ok_frame(serde_json::to_value(reply).unwrap()),
+            )
+            .unwrap();
+        }
+    });
+
+    let client = ControlClient::new(&path.0);
+    let export = client.rules_export_reply().unwrap();
+    let vpp = export.check_ok().unwrap();
+    assert_eq!(vpp.saved_revision, high_rev);
+    assert_eq!(vpp.dns.as_ref().unwrap().address.as_deref(), Some("1.1.1.1"));
+    assert!(!vpp.active_dns.as_ref().unwrap().enabled);
+
+    let import = client
+        .rules_import_reply(high_rev, &RuleDocument::empty())
+        .unwrap();
+    let conflict = import.check_ok().unwrap_err();
+    assert_eq!(conflict.kind, RuleOperationErrorKind::RevisionConflict);
+    assert_eq!(conflict.result, RuleConfigResultCode::Conflict);
+
+    let cleared = client.rules_clear_reply(high_rev + 1).unwrap();
+    assert!(!cleared.is_applied());
+    let compile_err = cleared.check_ok().unwrap_err();
+    assert_eq!(compile_err.kind, RuleOperationErrorKind::CompileFailed);
+    assert_eq!(compile_err.error_index, 3);
+    assert_eq!(compile_err.compiler_status, 11);
+
+    let dns_set = client
+        .rules_set_dns_reply(high_rev + 2, true, Some("9.9.9.9".into()), Some(5353))
+        .unwrap();
+    assert!(dns_set.check_ok().is_ok());
+    assert!(dns_set.is_applied());
+    assert_eq!(dns_set.active_dns.as_ref().unwrap().port, 5353);
+
+    let gate = client
+        .rules_set_network_gate_reply(high_rev + 3, 10042, NetworkContext::Wifi, true)
+        .unwrap();
+    assert!(gate.check_ok().is_ok());
+    assert_eq!(gate.saved_rule_count, 1);
+
+    worker.join().unwrap();
+}
