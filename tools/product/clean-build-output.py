@@ -71,7 +71,8 @@ def protected_path(path, keep):
 
 def cache_inputs(build_output):
     """Keep cache dependencies at their existing absolute paths."""
-    keep = {build_output / 'product-build-cache', build_output / 'product-published',
+    keep = {build_output / '.cache-v2', build_output / 'product-build-cache',
+            build_output / 'product-published',
             build_output / 'storage-retained', build_output / '.product-build-cache-init.lock',
             build_output / '.product-published.lock'}
     for name in ('host-tests', 'host-tests-asan', 'host-hev-tests',
@@ -99,7 +100,7 @@ def cache_inputs(build_output):
         for base, dirs, files in os.walk(cache):
             for name in files:
                 path = Path(base) / name
-                if name == 'build-inputs.json':
+                if name in ('flavor-manifest.json', 'build-inputs.json'):
                     retain(json.loads(path.read_text()).get('inputs', {}))
                 elif name == 'CMakeCache.txt':
                     for line in path.read_text(errors='replace').splitlines():

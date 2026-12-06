@@ -7,6 +7,34 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLCHAIN_ENV_SH = REPO_ROOT / "tools/product/toolchain-env.sh"
+
+
+def resolve_default_tools() -> tuple[Path, Path]:
+    proc = subprocess.run(
+        ["bash", str(TOOLCHAIN_ENV_SH), "--print-android-tools"],
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "failed to resolve Android release hygiene tools via "
+            f"{TOOLCHAIN_ENV_SH}: {proc.stderr.strip()}"
+        )
+    resolved: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            resolved[key.strip()] = value.strip()
+    dexdump = resolved.get("DEXDUMP", "")
+    llvm_bin = resolved.get("LLVM_BIN", "")
+    if not dexdump or not llvm_bin:
+        raise RuntimeError(
+            f"incomplete tool resolution from {TOOLCHAIN_ENV_SH}: {resolved}"
+        )
+    return Path(dexdump), Path(llvm_bin)
+
 
 DEBUG_CLASSES = re.compile(
     r"Class descriptor\s+: 'L[^']*/(?:DebugControlActivity|DebugRuntimeControlBackend|"
@@ -125,11 +153,15 @@ def main():
     parser.add_argument("release_apk", type=Path)
     parser.add_argument("debug_apk", type=Path)
     parser.add_argument("release_symbols", type=Path, help="exact unstripped Release plugin")
-    parser.add_argument("--dexdump", type=Path, default=Path(
-        "/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/dexdump"))
-    parser.add_argument("--llvm-bin", type=Path, default=Path.home() /
-                        ".local/share/android-sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin")
+    parser.add_argument("--dexdump", type=Path, default=None)
+    parser.add_argument("--llvm-bin", type=Path, default=None)
     args = parser.parse_args()
+    if args.dexdump is None or args.llvm_bin is None:
+        default_dexdump, default_llvm_bin = resolve_default_tools()
+        if args.dexdump is None:
+            args.dexdump = default_dexdump
+        if args.llvm_bin is None:
+            args.llvm_bin = default_llvm_bin
     with TemporaryDirectory(prefix="sakamoto-release-hygiene-") as directory:
         scratch = Path(directory)
         packaged = check_apk(args.release_apk, scratch, args.dexdump, debug=False)

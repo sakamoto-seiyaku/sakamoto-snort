@@ -9,6 +9,7 @@ set -euo pipefail
 # emits only the arm64-v8a inputs consumed by the APK assembler.
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+source "$repo_root/tools/product/toolchain-env.sh"
 pin_file="$repo_root/src/product/vpp/pinned-vpp-revision.txt"
 product_source_manifest="$repo_root/src/product/vpp/product-vpp-artifact.properties"
 bridge_source="$repo_root/src/product/native/sakamoto_product_vapi.c"
@@ -254,7 +255,6 @@ fi
 
 version_state_file="${SAKAMOTO_ANDROID_VERSION_STATE_FILE:-$default_version_state}"
 version_state_dir="$(dirname -- "$version_state_file")"
-mkdir -p -- "$version_state_dir"
 
 if [[ -n "${SAKAMOTO_ANDROID_VERSION_CODE:-}" ]]; then
   version_code="$SAKAMOTO_ANDROID_VERSION_CODE"
@@ -272,20 +272,27 @@ else
   epoch_version="$(date +%s)"
   version_code=$((epoch_version > previous_version ? epoch_version : previous_version + 1))
 fi
-printf '%s\n' "$version_code" > "$version_state_file"
+if [[ "$mode" != dry-run ]]; then
+  mkdir -p -- "$version_state_dir"
+  printf '%s\n' "$version_code" > "$version_state_file"
+fi
 
 export SAKAMOTO_PRODUCT_VAPI_REQUIRED=1
 
 build_native_stage() {
   local vpp_source_dir="${SAKAMOTO_VPP_SOURCE_DIR:-}"
-  local ndk_root="${SAKAMOTO_ANDROID_NDK_ROOT:-/home/js/.local/share/android-sdk/ndk/29.0.14206865}"
+  if [[ -n "${SAKAMOTO_ANDROID_NDK_ROOT:-}" ]]; then
+    ANDROID_NDK_ROOT="$SAKAMOTO_ANDROID_NDK_ROOT"
+  fi
+  sakamoto_resolve_android_ndk_root || die "Android NDK is missing"
+  local ndk_root="$ANDROID_NDK_ROOT"
   local android_api="${SAKAMOTO_ANDROID_API:-31}"
   local python_path="${SAKAMOTO_VPP_PYTHONPATH:-}"
   local product_stage_input="$stage_only_product_stage_input"
   local product_stage
   local android_target="aarch64-linux-android"
-  local ndk_host="linux-x86_64"
-  local ndk_bin="$ndk_root/toolchains/llvm/prebuilt/$ndk_host/bin"
+  local ndk_bin
+  ndk_bin="$(sakamoto_resolve_ndk_llvm_bin)" || die "Android NDK LLVM bin directory is missing"
   local android_clang="$ndk_bin/${android_target}${android_api}-clang"
   local llvm_ar="$ndk_bin/llvm-ar"
   local llvm_readelf="$ndk_bin/llvm-readelf"
@@ -559,7 +566,9 @@ build_native_stage() {
   product_stage_lock="$product_stage_parent/.${product_stage_name}.lock"
   [[ ! -L "$product_stage_lock" ]] || \
     die "product stage lock path is a symlink"
-  python_bin="$(command -v python3 2>/dev/null || true)"
+  sakamoto_resolve_python_with_ply || \
+    die "host Python3 with 'ply' module is required for Android native build"
+  python_bin="$SAKAMOTO_PYTHON"
   flock_bin="$(command -v flock 2>/dev/null || true)"
   [[ -n "$python_bin" && -x "$python_bin" ]] || \
     die "host Python3 is required for atomic product stage publication"
@@ -582,21 +591,49 @@ build_native_stage() {
   if [[ -e "$product_stage" || -L "$product_stage" ]]; then
     assert_owned_product_stage
   fi
-  # Compilation survives independent distribution directories and atomic stage
-  # exchange. Product edits are tracked by Ninja/Cargo; do not key by source hash
-  # or by the caller's unique evidence/output directory.
+  # Two-tier Build Cache v2: strictly 2 bounded Android slots
+  # (android/arm64-production vs android/arm64-debug-fault-hooks) so fault-hook
+  # tests never thrash or contaminate production builds.
   source "$repo_root/tools/product/build-cache.sh"
-  product_open_build_cache android "$product_stage" \
-    --input "target=$android_target" --input "api=$android_api" \
-    --input "ndk=$ndk_root" --input "compiler=$android_clang" \
-    --input "compiler_version=$($android_clang --version)" \
-    --input "rustc=$(rustc -vV)" --input "cargo=$(cargo --version)" \
-    --input "cmake=$(cmake --version)" --input "vpp_source=$vpp_source_dir" \
-    --input "vpp_stage=$stage_dir" --input build_type=Release \
-    --file "ndk_identity=$ndk_root/source.properties" \
-    --file "toolchain=$toolchain_file" --file "vpp_identity=$stage_manifest" \
-    --file "vapi_patch=$repo_root/src/product/vpp/product-vapi-uds.patch" \
-    --file "vapi_bridge=$bridge_source"
+  product_configure_ccache
+  local android_cache_slot="android/arm64-production"
+  if [[ "$test_fault_hooks" == ON ]]; then
+    android_cache_slot="android/arm64-debug-fault-hooks"
+  fi
+  product_open_build_cache "$repo_root" "$android_cache_slot" "$product_stage" \
+    "target=$android_target" \
+    "api=$android_api" \
+    "ndk=$ndk_root" \
+    "compiler=$android_clang" \
+    "compiler_version=$($android_clang --version | head -n 1)" \
+    "cmake=$(cmake --version | head -n 1)" \
+    "python=$python_bin" \
+    "vpp_source=$vpp_source_dir" \
+    "vpp_stage=$stage_dir" \
+    "build_type=Release" \
+    "test_fault_hooks=$test_fault_hooks" \
+    "root_batch=$root_batch_experiment" \
+    "vpn_udp_batch=$vpn_udp_batch_experiment" \
+    "vpn_tcp_batch=$vpn_tcp_batch_experiment" \
+    "vpn_tcp_progress=$vpn_tcp_progress_experiment" \
+    "vpn_tcp_buffer=$vpn_tcp_buffer_experiment" \
+    "vpn_large_segment=$vpn_large_segment_experiment" \
+    "vpn_tun_mtu=$vpn_tun_mtu" \
+    "vpn_buffer_data_bytes=$vpn_buffer_data_bytes" \
+    "root_verdict_batch=$root_verdict_batch_experiment" \
+    "root_verdict_mode=$root_verdict_batch_mode" \
+    "policy_qualification=$policy_qualification_counters"
+  build_root="$PRODUCT_BUILD_CACHE_DIR"
+  echo "buildCache=$build_root"
+
+  product_open_build_cache "$repo_root" cargo/android-arm64 "$product_stage" \
+    "target=$android_target" \
+    "api=$android_api" \
+    "ndk=$ndk_root" \
+    "rustc=$(rustc -vV | head -n 1)" \
+    "cargo=$(cargo --version)"
+  cargo_target_dir="$PRODUCT_BUILD_CACHE_DIR"
+
   product_stage_candidate="$(mktemp -d "$product_stage_parent/.${product_stage_name}.build.XXXXXX")"
   product_stage_cleanup_dir="$product_stage_candidate"
   cleanup_product_stage() {
@@ -604,9 +641,9 @@ build_native_stage() {
           -e "$product_stage_cleanup_dir" ]]; then
       rm -rf -- "$product_stage_cleanup_dir"
     fi
+    product_close_build_cache
   }
   trap cleanup_product_stage EXIT
-  build_root="$product_build_cache_dir"
   plugin_build="$build_root/product-plugin-build"
   plugin_install="$build_root/product-plugin-install"
 
@@ -617,6 +654,7 @@ build_native_stage() {
     -S "$repo_root/src/product/vpp"
     -B "$plugin_build"
     -G Ninja
+    "-DPython3_EXECUTABLE=$python_bin"
     -DCMAKE_BUILD_TYPE=Release
     "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=$test_fault_hooks"
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain_file"
@@ -682,15 +720,14 @@ build_native_stage() {
   export SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$plugin_build/CMakeFiles/vpp-api"
   export SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$stage_dir/lib"
   export SAKAMOTO_PRODUCT_VAPI_REQUIRED=1
-  export CARGO_TARGET_DIR="$build_root/cargo-target"
+  export CARGO_TARGET_DIR="$cargo_target_dir"
   if [[ "$test_fault_hooks" == ON ]]; then
     cargo_features=(--features test-fault-hooks)
   fi
-  cargo build --release -p sakamoto-product-core --lib --target "$android_target" "${cargo_features[@]}"
+  cargo build --locked --offline --release -p sakamoto-product-core --lib --target "$android_target" "${cargo_features[@]}"
   cargo build --locked --offline --release \
     --manifest-path "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
     --target "$android_target"
-  cargo_target_dir="$build_root/cargo-target"
   rust_library="$cargo_target_dir/$android_target/release/libsakamoto_product_core.so"
   nsh_ui_library="$cargo_target_dir/$android_target/release/libnsh.so"
   [[ -f "$rust_library" ]] || die "Android Product Core artifact was not produced"
@@ -835,6 +872,15 @@ build_native_stage() {
         ;;
     esac
   done < <(cd "$product_stage_candidate" && find . -mindepth 1 -print0)
+  local nsh_git_rev=""
+  nsh_git_rev="$(PYTHONDONTWRITEBYTECODE=1 "$python_bin" -B - "$repo_root/crates/sakamoto-ui-android/Cargo.lock" <<'PY'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r'name\s*=\s*"nsh-platform-android".*?source\s*=\s*"git\+[^#]+#([0-9a-f]{40})"', text, re.S)
+print(m.group(1) if m else "unknown")
+PY
+)"
   marker="$product_stage_candidate/.sakamoto-android-product-stage"
   printf '%s\n' 'sakamoto-android-product-stage/v1' >"$marker"
   cat >"$product_stage_candidate/product-stage.properties" <<EOF
@@ -842,6 +888,7 @@ schema=sakamoto-android-product-stage/v1
 abi=arm64-v8a
 androidApi=$android_api
 vppRevision=$expected_revision
+nshGitRev=$nsh_git_rev
 artifactId=$product_artifact_id
 apiIdentity=$product_api_identity
 abiVersion=$product_abi_version
@@ -931,7 +978,7 @@ if renameat2(
 PY
   }
 
-  python3 "$repo_root/tools/product/output_storage.py" "$product_stage_candidate"
+  PYTHONDONTWRITEBYTECODE=1 "$python_bin" -B "$repo_root/tools/product/output_storage.py" "$product_stage_candidate"
 
   # Revalidate the exact ownership marker while holding the publisher lock,
   # then publish without removing an existing public stage first.
@@ -990,16 +1037,39 @@ build_apk_only() {
   local forbidden_path
   local android_api=31
   local target_api=36
-  local android_jar="${SAKAMOTO_ANDROID_ANDROID_JAR:-/home/js/android/lineage/prebuilts/sdk/36/public/android.jar}"
-  local aapt2="${SAKAMOTO_ANDROID_AAPT2:-/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/aapt2}"
-  local d8="${SAKAMOTO_ANDROID_D8:-/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/d8}"
-  local zipalign="${SAKAMOTO_ANDROID_ZIPALIGN:-/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/zipalign}"
-  local apksigner_jar="${SAKAMOTO_ANDROID_APKSIGNER_JAR:-/home/js/android/lineage/prebuilts/sdk/tools/linux/lib/apksigner.jar}"
+  if [[ -n "${SAKAMOTO_ANDROID_NDK_ROOT:-}" ]]; then
+    ANDROID_NDK_ROOT="$SAKAMOTO_ANDROID_NDK_ROOT"
+  fi
+  sakamoto_resolve_android_ndk_root || die "Android NDK is missing"
+  local ndk_root="$ANDROID_NDK_ROOT"
+  local ndk_llvm_bin
+  ndk_llvm_bin="$(sakamoto_resolve_ndk_llvm_bin)" || die "Android NDK LLVM bin is missing"
+  local android_jar="${SAKAMOTO_ANDROID_ANDROID_JAR:-}"
+  if [[ -z "$android_jar" ]]; then
+    android_jar="$(sakamoto_resolve_android_jar)" || die "android.jar is missing (set ANDROID_SDK_ROOT or SAKAMOTO_ANDROID_ANDROID_JAR)"
+  fi
+  local aapt2="${SAKAMOTO_ANDROID_AAPT2:-}"
+  if [[ -z "$aapt2" ]]; then
+    aapt2="$(sakamoto_resolve_android_build_tool aapt2)" || die "aapt2 is missing (set SAKAMOTO_ANDROID_BUILD_TOOLS or SAKAMOTO_ANDROID_AAPT2)"
+  fi
+  local d8="${SAKAMOTO_ANDROID_D8:-}"
+  if [[ -z "$d8" ]]; then
+    d8="$(sakamoto_resolve_android_build_tool d8)" || die "d8 is missing (set SAKAMOTO_ANDROID_BUILD_TOOLS or SAKAMOTO_ANDROID_D8)"
+  fi
+  local zipalign="${SAKAMOTO_ANDROID_ZIPALIGN:-}"
+  if [[ -z "$zipalign" ]]; then
+    zipalign="$(sakamoto_resolve_android_build_tool zipalign)" || die "zipalign is missing (set SAKAMOTO_ANDROID_BUILD_TOOLS or SAKAMOTO_ANDROID_ZIPALIGN)"
+  fi
+  local apksigner_jar="${SAKAMOTO_ANDROID_APKSIGNER_JAR:-}"
+  if [[ -z "$apksigner_jar" ]]; then
+    apksigner_jar="$(sakamoto_resolve_apksigner_jar)" || die "apksigner.jar is missing (set SAKAMOTO_ANDROID_BUILD_TOOLS or SAKAMOTO_ANDROID_APKSIGNER_JAR)"
+  fi
   local d8_jar="${SAKAMOTO_ANDROID_D8_JAR:-}"
-  local debug_key="${SAKAMOTO_ANDROID_DEBUG_KEY:-/home/js/android/lineage/build/make/target/product/security/testkey.pk8}"
-  local debug_cert="${SAKAMOTO_ANDROID_DEBUG_CERT:-/home/js/android/lineage/build/make/target/product/security/testkey.x509.pem}"
-  local ndk_root="${SAKAMOTO_ANDROID_NDK_ROOT:-/home/js/.local/share/android-sdk/ndk/29.0.14206865}"
-  local llvm_readelf="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+  local debug_key
+  debug_key="$(sakamoto_resolve_android_debug_signing_file testkey.pk8 SAKAMOTO_ANDROID_DEBUG_KEY)"
+  local debug_cert
+  debug_cert="$(sakamoto_resolve_android_debug_signing_file testkey.x509.pem SAKAMOTO_ANDROID_DEBUG_CERT)"
+  local llvm_readelf="$ndk_llvm_bin/llvm-readelf"
   local strings_bin
   local java_bin
   local java_launcher
@@ -1336,6 +1406,9 @@ build_apk_only() {
     if [[ -n "$apk_cleanup_dir" && -e "$apk_cleanup_dir" ]]; then
       rm -rf -- "$apk_cleanup_dir"
     fi
+    if declare -F product_close_build_cache >/dev/null 2>&1; then
+      product_close_build_cache
+    fi
   }
   trap cleanup_apk_build EXIT
 
@@ -1344,7 +1417,7 @@ build_apk_only() {
   payload_lib="$payload_root/lib/arm64-v8a"
   mkdir -p -- "$payload_assets" "$payload_lib"
   install -m 0644 "$product_manifest" "$payload_assets/product-stage.properties"
-  python3 "$repo_root/tools/product/hev-notices.py" --output "$payload_assets/hev-notices.txt"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B "$repo_root/tools/product/hev-notices.py" --output "$payload_assets/hev-notices.txt"
   install -m 0644 "$repo_root/src/product/NOTICE.tcp" "$payload_assets/product-tcp-notices.txt"
   cat "$repo_root/third_party/rax/README.md" "$repo_root/third_party/rax/LICENSE" > "$payload_assets/product-domain-notices.txt"
   install -m 0644 "$repo_root/third_party/rust-import/NOTICE.txt" "$payload_assets/product-import-notices.txt"
@@ -1356,22 +1429,15 @@ build_apk_only() {
   cat "$repo_root/third_party/cares/README.md" \
       "$repo_root/third_party/cares/upstream/LICENSE.md" > "$payload_assets/product-dns-notices.txt"
 
-  local nsh_java_stage="$apk_build_dir/nsh-java"
-  local -a nsh_java_sources
-  python3 "$repo_root/app/android-runtime/scripts/stage-nsh-java.py" \
-    --manifest "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
-    --output "$nsh_java_stage"
-  mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
-  ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
-
+  local variant_source_set="release"
   if [[ "$build_variant" == debug ]]; then
+    variant_source_set="debug"
     java_source_dirs+=("$source_sets/debug/java")
-    python3 "$repo_root/app/android-runtime/scripts/merge-debug-manifest.py" \
+    PYTHONDONTWRITEBYTECODE=1 python3 -B "$repo_root/app/android-runtime/scripts/merge-debug-manifest.py" \
       "$manifest_input" "$source_sets/debug/AndroidManifest.xml" "$apk_build_dir/AndroidManifest.xml"
     manifest_input="$apk_build_dir/AndroidManifest.xml"
   else
     java_source_dirs+=("$source_sets/release/java")
-    apk_cache_variant=(--input sourceSet=release)
   fi
   mapfile -t java_sources < <(find "${java_source_dirs[@]}" -type f -name '*.java' -print | sort)
   ((${#java_sources[@]} > 0)) || die "Android Java source tree is empty"
@@ -1384,22 +1450,43 @@ build_apk_only() {
     d8_command=("$d8")
     d8_identity="$d8"
   fi
+
   source "$repo_root/tools/product/build-cache.sh"
-  product_open_build_cache apk "$apk_output_dir" \
-    --input "androidApi=$android_api" --input "javaCompatibility=8+nsh17" \
-    "${apk_cache_variant[@]}" \
-    --file "androidJar=$android_jar" --file "jdkModules=$java_home/lib/modules" \
-    --file "java=$java_bin" --file "javac=$javac_bin" --file "d8=$d8_identity" \
-    --file "nshJavaStager=$repo_root/app/android-runtime/scripts/stage-nsh-java.py"
-  bytecode_cache="$product_build_cache_dir/bytecode"
+  product_open_build_cache "$repo_root" apk/bytecode "$apk_output_dir" \
+    "androidApi=$android_api" \
+    "javaCompatibility=8+nsh17" \
+    "sourceSet=$variant_source_set" \
+    "androidJar=$android_jar" \
+    "java=$java_bin" \
+    "javac=$javac_bin" \
+    "d8=$d8_identity"
+  echo "buildCache=$PRODUCT_BUILD_CACHE_DIR"
+
+  # Stage NSH Java sources into a deterministic cache directory (never under
+  # random mktemp apk_build_dir) so unchanged sources hit the bytecode cache.
+  local nsh_java_stage="$PRODUCT_BUILD_CACHE_DIR/nsh-java"
+  local -a nsh_java_sources
+  PYTHONDONTWRITEBYTECODE=1 python3 -B "$repo_root/app/android-runtime/scripts/stage-nsh-java.py" \
+    --manifest "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
+    --output "$nsh_java_stage"
+  mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
+  ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
+
+  bytecode_cache="$PRODUCT_BUILD_CACHE_DIR/bytecode/$variant_source_set"
   classes_dir="$bytecode_cache/classes"
   dex_dir="$bytecode_cache/dex"
-  bytecode_state_command=(python3 "$repo_root/tools/product/apk-bytecode-cache.py"
-    --cache "$bytecode_cache" --pipeline "${BASH_SOURCE[0]}")
-  bytecode_state_command+=(--sources "$nsh_java_stage")
-  for java_source_dir in "${java_source_dirs[@]}"; do
-    bytecode_state_command+=(--sources "$java_source_dir")
-  done
+  bytecode_state_command=(
+    env PYTHONDONTWRITEBYTECODE=1 python3 -B
+    "$repo_root/tools/product/apk-bytecode-cache.py"
+    --cache "$bytecode_cache"
+    --pipeline "${BASH_SOURCE[0]}"
+    --flavor "variant=$variant_source_set"
+    --flavor "androidApi=$android_api"
+    --flavor "javaCompatibility=8+nsh17"
+    --sources "nsh-java=$nsh_java_stage"
+    --sources "main-java=$source_sets/main/java"
+    --sources "variant-java=$source_sets/$variant_source_set/java"
+  )
   if "${bytecode_state_command[@]}" check; then
     echo "bytecodeCompile=reuse"
   else

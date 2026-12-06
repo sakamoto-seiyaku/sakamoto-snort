@@ -1,128 +1,285 @@
 #!/usr/bin/env python3
-"""Prepare an owned compilation cache, independent of distribution paths."""
+"""Two-tier Build Cache v2 manager (sakamoto-product-build-cache/v2).
+
+Manages bounded named per-checkout build slots under
+`<repo_root>/build-output/.cache-v2/` with exclusive locking and a single
+`flavor-manifest.json` per named slot. Flag changes reconfigure in place
+instead of spawning unbounded hash-keyed build trees.
+"""
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
-import stat
 import sys
+import tempfile
 
-SCHEMA = 'sakamoto-product-build-cache/v1'
-FLAGS = ('CC', 'CXX', 'AR', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'RUSTC', 'RUSTC_WRAPPER',
-         'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')
+CACHE_SCHEMA = "sakamoto-product-build-cache/v2"
+CACHE_MARKER_NAME = ".sakamoto-product-build-cache"
+MANIFEST_NAME = "flavor-manifest.json"
+LEGACY_CACHE_DIR_NAME = "product-build-cache"
+
+ALLOWED_SLOTS = frozenset({
+    "host/vpp-native",
+    "android/arm64-production",
+    "android/arm64-debug-fault-hooks",
+    "android/vpp-stage",
+    "apk/bytecode",
+    "cargo/host",
+    "cargo/android-arm64",
+    "cargo/deb-debian13",
+    "cargo/deb-ubuntu2604",
+})
 
 
-def real_directory(path):
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
-        raise ValueError('cache path must be a real directory: ' + str(path))
-    path.mkdir(exist_ok=True)
-    if path.stat().st_uid != os.getuid():
-        raise ValueError('cache directory is owned by another user: ' + str(path))
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(2)
 
 
-def owned_file(path, content):
+def reject_symlinks_under(base: Path, target: Path) -> None:
+    cur = base
     try:
-        with path.open('xb') as stream:
-            stream.write(content)
-    except FileExistsError:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise ValueError('cache metadata is not an owned regular file: ' + str(path))
-        if path.read_bytes() != content:
-            raise ValueError('cache metadata mismatch: ' + str(path))
-
-
-def prepare(repo_root, namespace, destination, fields, files):
-    repo_root = repo_root.resolve(strict=True)
-    build_output = repo_root / 'build-output'
-    real_directory(build_output)
-    raw = Path(os.environ.get('SAKAMOTO_PRODUCT_BUILD_CACHE_DIR', str(build_output / 'product-build-cache')))
-    if not raw.is_absolute() or '..' in raw.parts:
-        raise ValueError('build cache must be an absolute path below this checkout build-output')
-    try:
-        relative = raw.relative_to(build_output)
+        rel = target.relative_to(base)
     except ValueError:
-        raise ValueError('build cache must stay below ' + str(build_output)) from None
-    if not relative.parts:
-        raise ValueError('build-output itself cannot be the compilation cache')
-    # Check the lexical path before resolve: a symlink must never be hidden by
-    # canonicalization, including a link in an intermediate directory.
-    current = build_output
-    for part in relative.parts:
-        current /= part
-        if current.is_symlink():
-            raise ValueError('build cache path contains a symlink: ' + str(current))
-    destination = destination.resolve()
-    if raw == destination or raw in destination.parents or destination in raw.parents:
-        raise ValueError('compilation cache and distribution must not overlap')
-    inputs = {}
-    for field in fields:
-        key, separator, value = field.partition('=')
-        if not separator or not key or key in inputs:
-            raise ValueError('cache inputs need unique name=value fields')
-        inputs[key] = value
-    for field in files:
-        key, separator, name = field.partition('=')
-        if not separator or not key or key in inputs:
-            raise ValueError('cache file inputs need unique name=path fields')
-        path = Path(name).resolve(strict=True)
-        inputs[key] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
-    identity = {'schema': SCHEMA, 'checkout': str(repo_root), 'namespace': namespace,
-                'inputs': inputs, 'compiler_environment': {key: os.environ.get(key, '') for key in FLAGS}}
-    encoded = (json.dumps(identity, sort_keys=True, separators=(',', ':')) + '\n').encode()
-    key = hashlib.sha256(encoded).hexdigest()
-    # Serialize initial ownership/metadata publication as well as the later
-    # shell compilation lock, including two simultaneous first builds.
-    fd = os.open(build_output / '.product-build-cache-init.lock',
-                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'r+') as initialization_lock:
-        info = os.fstat(initialization_lock.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise ValueError('cache initialization lock is not owned')
-        fcntl.flock(initialization_lock, fcntl.LOCK_EX)
-        return initialize(raw, relative, build_output, namespace, key, encoded)
+        return
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            fail(f"refusing symlink in build cache path: {cur}")
 
 
-def initialize(raw, relative, build_output, namespace, key, encoded):
-    for index, _ in enumerate(relative.parts):
-        parent = build_output.joinpath(*relative.parts[:index + 1])
-        # Parents may already contain other owned caches; only the chosen leaf
-        # needs the cache marker and may not adopt unrelated existing contents.
-        if parent == raw and parent.exists() and not (parent / '.sakamoto-product-build-cache').exists():
-            if any(parent.iterdir()):
-                raise ValueError('refusing to adopt an unowned build cache: ' + str(parent))
-        real_directory(parent)
-    owned_file(raw / '.sakamoto-product-build-cache', (SCHEMA + '\n').encode())
-    profile = raw / namespace
-    real_directory(profile)
-    cache = profile / key
-    real_directory(cache)
-    owned_file(cache / 'build-inputs.json', encoded)
-    lock = cache / '.build.lock'
-    if lock.exists() or lock.is_symlink():
-        info = lock.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise ValueError('cache lock is not an owned regular file')
-    return cache
+def resolve_non_symlink_path(raw: str, label: str) -> Path:
+    path = Path(raw)
+    if not path.is_absolute():
+        path = (Path.cwd() / path)
+    # Check existing prefix components for symlinks on the target leaf/parents under its root.
+    probe = Path(path.anchor)
+    for part in path.parts[1:]:
+        probe = probe / part
+        if probe.is_symlink():
+            fail(f"refusing symlink in {label}: {probe}")
+    return Path(os.path.normpath(str(path)))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--repo-root', type=Path, required=True)
-    parser.add_argument('--namespace', choices=('android', 'host', 'apk', 'android-vpp'), required=True)
-    parser.add_argument('--destination', type=Path, required=True)
-    parser.add_argument('--input', action='append', default=[])
-    parser.add_argument('--file', action='append', default=[])
-    args = parser.parse_args()
+def paths_overlap(a: Path, b: Path) -> bool:
     try:
-        print(prepare(args.repo_root, args.namespace, args.destination, args.input, args.file))
-    except (ValueError, OSError) as error:
-        print('Product build cache: ' + str(error), file=sys.stderr)
-        return 2
+        a.relative_to(b)
+        return True
+    except ValueError:
+        pass
+    try:
+        b.relative_to(a)
+        return True
+    except ValueError:
+        return False
+
+
+def parse_inputs(pairs: list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in pairs:
+        if "=" not in item:
+            fail(f"invalid --input (expected KEY=VALUE): {item}")
+        key, value = item.split("=", 1)
+        if not key:
+            fail(f"empty --input key: {item}")
+        parsed[key] = value
+    return dict(sorted(parsed.items()))
+
+
+def ensure_cache_root(repo_root: Path, cache_root: Path, dest: Path | None) -> None:
+    build_output = repo_root / "build-output"
+    try:
+        rel_to_bo = cache_root.relative_to(build_output)
+    except ValueError:
+        fail(
+            f"build cache v2 root must stay inside {build_output}: {cache_root}"
+        )
+    if not rel_to_bo.parts:
+        fail(f"build cache v2 root must be a subdirectory of {build_output}: {cache_root}")
+
+    legacy_root = build_output / LEGACY_CACHE_DIR_NAME
+    if paths_overlap(cache_root, legacy_root):
+        fail(
+            f"build cache v2 root must not overlap legacy v1 cache directory: "
+            f"{cache_root} vs {legacy_root}"
+        )
+    if dest is not None and paths_overlap(cache_root, dest):
+        fail(f"build cache root overlaps destination: {cache_root} vs {dest}")
+    if cache_root == repo_root:
+        fail(f"build cache root must not be repository root: {cache_root}")
+
+    if cache_root.exists():
+        if cache_root.is_symlink() or not cache_root.is_dir():
+            fail(f"build cache root is not a real directory: {cache_root}")
+        marker = cache_root / CACHE_MARKER_NAME
+        if not marker.exists():
+            if any(cache_root.iterdir()):
+                fail(
+                    f"refusing unowned non-empty build cache directory (missing {CACHE_MARKER_NAME}): "
+                    f"{cache_root}"
+                )
+        else:
+            if marker.is_symlink() or not marker.is_file():
+                fail(f"invalid build cache marker: {marker}")
+            content = marker.read_text(encoding="utf-8").strip()
+            if content != CACHE_SCHEMA:
+                fail(
+                    f"unsupported build cache schema in {marker}: "
+                    f"found '{content}', expected '{CACHE_SCHEMA}'"
+                )
+    else:
+        cache_root.mkdir(parents=True, exist_ok=True)
+
+    marker = cache_root / CACHE_MARKER_NAME
+    if not marker.exists():
+        tmp = cache_root / f"{CACHE_MARKER_NAME}.tmp.{os.getpid()}"
+        tmp.write_text(f"{CACHE_SCHEMA}\n", encoding="utf-8")
+        os.replace(tmp, marker)
+
+
+def lock_file_for_slot(cache_root: Path, slot: str) -> Path:
+    parent_rel, leaf = slot.split("/", 1)
+    parent_dir = cache_root / parent_rel
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    reject_symlinks_under(cache_root, parent_dir)
+    return parent_dir / f".{leaf}.lock"
+
+
+def prepare_slot(
+    repo_root: Path,
+    cache_root: Path,
+    slot: str,
+    dest: Path | None,
+    inputs: dict[str, str],
+    *,
+    lock_held: bool,
+    init_lock_only: bool,
+) -> dict[str, object]:
+    if slot not in ALLOWED_SLOTS:
+        fail(
+            f"unknown build cache v2 slot '{slot}'; allowed slots: "
+            + ", ".join(sorted(ALLOWED_SLOTS))
+        )
+
+    ensure_cache_root(repo_root, cache_root, dest)
+    lock_path = lock_file_for_slot(cache_root, slot)
+    slot_dir = cache_root / slot
+    if dest is not None and paths_overlap(slot_dir, dest):
+        fail(f"build cache slot overlaps destination: {slot_dir} vs {dest}")
+
+    if init_lock_only:
+        return {
+            "schema": CACHE_SCHEMA,
+            "cache_root": str(cache_root),
+            "slot": slot,
+            "build_dir": str(slot_dir),
+            "lock_file": str(lock_path),
+        }
+
+    def _do_prepare() -> dict[str, object]:
+        if slot_dir.is_symlink():
+            fail(f"refusing symlink build cache slot: {slot_dir}")
+        slot_dir.mkdir(parents=True, exist_ok=True)
+        reject_symlinks_under(cache_root, slot_dir)
+
+        manifest_path = slot_dir / MANIFEST_NAME
+        if manifest_path.is_symlink():
+            fail(f"refusing symlink manifest: {manifest_path}")
+
+        state = "cold"
+        if manifest_path.is_file():
+            try:
+                existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                existing = None
+            if (
+                isinstance(existing, dict)
+                and existing.get("schema") == CACHE_SCHEMA
+                and existing.get("slot") == slot
+                and existing.get("inputs") == inputs
+            ):
+                state = "hot"
+            else:
+                state = "reconfigure"
+
+        if state != "hot":
+            payload = {
+                "schema": CACHE_SCHEMA,
+                "slot": slot,
+                "inputs": inputs,
+            }
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{MANIFEST_NAME}.tmp.",
+                dir=str(slot_dir),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, indent=2, sort_keys=True)
+                    handle.write("\n")
+                os.replace(tmp_name, manifest_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+        return {
+            "schema": CACHE_SCHEMA,
+            "cache_root": str(cache_root),
+            "slot": slot,
+            "build_dir": str(slot_dir),
+            "lock_file": str(lock_path),
+            "manifest": str(manifest_path),
+            "state": state,
+        }
+
+    if lock_held:
+        return _do_prepare()
+
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            return _do_prepare()
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", required=True)
+    parser.add_argument("--slot", required=True)
+    parser.add_argument("--cache-root", default=None)
+    parser.add_argument("--dest", default=None)
+    parser.add_argument("--input", action="append", default=[])
+    parser.add_argument("--lock-held", action="store_true")
+    parser.add_argument("--init-lock-only", action="store_true")
+    args = parser.parse_args()
+
+    repo_root = resolve_non_symlink_path(args.repo_root, "repo-root")
+    if not repo_root.is_dir():
+        fail(f"repo-root does not exist: {repo_root}")
+
+    if args.cache_root:
+        cache_root = resolve_non_symlink_path(args.cache_root, "cache-root")
+    else:
+        cache_root = repo_root / "build-output" / ".cache-v2"
+
+    dest = resolve_non_symlink_path(args.dest, "dest") if args.dest else None
+    inputs = parse_inputs(args.input)
+    result = prepare_slot(
+        repo_root,
+        cache_root,
+        args.slot,
+        dest,
+        inputs,
+        lock_held=args.lock_held,
+        init_lock_only=args.init_lock_only,
+    )
+    print(json.dumps(result, sort_keys=True))
     return 0
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     raise SystemExit(main())

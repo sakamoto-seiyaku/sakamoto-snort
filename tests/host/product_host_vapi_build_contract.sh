@@ -4,6 +4,9 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/sakamoto-product-host-vapi-build.XXXXXX")"
 cleanup() {
+  if declare -F product_close_build_cache >/dev/null 2>&1; then
+    product_close_build_cache
+  fi
   rm -rf -- "$fixture_root"
 }
 trap cleanup EXIT
@@ -11,9 +14,11 @@ trap cleanup EXIT
 # Fixture headers/wrappers remain isolated, but immutable Rust dependencies
 # must not be rebuilt into a fresh /tmp target directory for every check.
 source "$repo_root/tools/product/build-cache.sh"
-product_open_build_cache host "$fixture_root" \
-  --input purpose=vapi-build-contract --input "rustc=$(rustc -vV)" \
-  --input "cargo=$(cargo --version)" --input "compiler=$(cc --version)"
+product_open_build_cache "$repo_root" cargo/host "$fixture_root" \
+  "purpose=vapi-build-contract" \
+  "rustc=$(rustc -vV | head -n 1)" \
+  "cargo=$(cargo --version)" \
+  "compiler=$(cc --version | head -n 1)"
 
 mkdir -p "$fixture_root/include" "$fixture_root/generated/vapi" "$fixture_root/bin"
 touch "$fixture_root/vapi-source.c"
@@ -89,7 +94,7 @@ fi
 EOF
 chmod +x "$ar_wrapper"
 
-CARGO_TARGET_DIR="$product_build_cache_dir/cargo-target" \
+CARGO_TARGET_DIR="$PRODUCT_BUILD_CACHE_DIR" \
 PATH="$fixture_root/bin:$PATH" \
 SAKAMOTO_TEST_REAL_CC="$(command -v cc)" \
 SAKAMOTO_TEST_REAL_AR="$(command -v ar)" \
@@ -100,7 +105,7 @@ SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$fixture_root/generated/vapi" \
 SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$fixture_root/lib" \
 SAKAMOTO_PRODUCT_VAPI_SOURCE="$fixture_root/vapi-source.c" \
 SAKAMOTO_PRODUCT_VAPI_REQUIRED=1 \
-  cargo check --quiet --manifest-path "$repo_root/Cargo.toml" \
+  cargo check --locked --offline --quiet --manifest-path "$repo_root/Cargo.toml" \
     -p sakamoto-product-core --lib
 
 # Project-owned C must retain -Werror for the same two warning classes emitted
