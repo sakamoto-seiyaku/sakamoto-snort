@@ -113,7 +113,7 @@ options (`$script`, `$third-party`) and extra comma-separated conditions/policy
 columns are unsupported. They reject the complete submission. Wildcards have no
 cross-source default interpretation and are never changed into subtree matches.
 
-The pinned `idna` 1.0.3 strict, nontransitional UTS #46 profile checks STD3 ASCII,
+The pinned `idna` 1.1.0 strict, nontransitional UTS #46 profile checks STD3 ASCII,
 hyphens and DNS lengths. It rejects non-IDNA DNS forms such as reserved third/
 fourth-position hyphens outside valid A-labels. Configuration removes at most one
 literal ASCII trailing dot before conversion; whitespace and a second trailing

@@ -1,19 +1,23 @@
 # 编译缓存与空间
 
-## 编译
+## 编译（Build Cache v2）
 
-- 使用 Android／Host Product builders；共享缓存为 `build-output/product-build-cache/`，Host 测试复用 `build-output/host-tests`。不逐任务／轮次新建 `CARGO_TARGET_DIR`、CMake `-B` 或 SDK/NDK 副本。
-- 缓存按 checkout、平台／ABI／API、工具链、VPP 身份及编译环境隔离；不以完整业务源码身份或发布路径分键。源文件、生成头和选项变化交由 Ninja／Cargo 跟踪，缓存命中不跳过现有输入与产物校验。
+- 使用 Android／Host Product builders 与两级共享编译缓存（Build Cache v2，`tools/product/build-cache.sh` / `tools/product/build-cache.py`）：
+  - **Tier 1（跨 worktree 共享对象缓存）**：有界 4 GiB 宿主机 `ccache`（`${XDG_CACHE_HOME:-$HOME/.cache}/sakamoto-snort/ccache`，可通过 `SAKAMOTO_CCACHE_DIR` 覆盖或 `SAKAMOTO_DISABLE_CCACHE=1` 禁用），跨 worktree 复用 C/C++ 编译单元。
+  - **Tier 2（按 checkout 隔离的命名槽位）**：位于 `<repo_root>/build-output/.cache-v2/`，按固定命名槽位管理并持有排他 `flock` 与单份 `flavor-manifest.json`（如 `cargo/host`、`host/vpp-native`、`android/arm64-production`、`android/arm64-debug-fault-hooks`、`apk/bytecode`、`android/vpp-stage`），不随发布目录变更而重建，避免多 worktree 共享同一 `CARGO_TARGET_DIR` 或 CMake 目录产生指纹乒乓。
+  - **工具链发现**：通过 `tools/product/toolchain-env.sh` 便携解析 Android SDK/NDK/build-tools、`android.jar` 与带 `ply` 的 Python 解释器；不硬编码机器路径，也不逐任务复制 SDK/NDK。
+  - **Host 回归树**：复用 `build-output/host-tests` 与 `cargo/host` 缓存槽，通过单一入口 `tests/run-core-regression.sh --host` 运行离线 Rust workspace、原生 C/CTest 及宿主机 Python 契约套件。
+- 缓存按 checkout、槽位、平台／ABI／API、工具链与 VPP 身份隔离；不以完整业务源码身份或发布路径分键。源文件、生成头和选项变化交由 Ninja／Cargo 跟踪，缓存命中不跳过现有输入与产物校验。
 - 只构建受影响目标；不例行 `cargo clean`、`--clean-first` 或删除缓存。冷构建仅用于明确的失效诊断／隔离测试，限定目录并说明原因。
-- 保持 HEV 编译输入、生成 VAPI 路径及未变文件时间戳稳定；复用现有 APK 字节码、VPP 生成与配置缓存。
-- 同缓存写入串行；Android stage 原子发布，strip 仅作用于发布副本。相同发布文件由 `output_storage.py` 共享只读副本，更新用新文件原子替换，不链接可变编译输出。
+- 保持 HEV 编译输入、生成 VAPI 路径及未变文件时间戳稳定；复用现有 APK 字节码（`apk/bytecode`）、VPP 生成与配置缓存。
+- 同槽位写入通过排他 `flock` 串行；Android stage 经临时目录原子发布（atomic staging publish），strip 仅作用于发布副本。相同发布文件由 `output_storage.py` 共享只读副本，更新用新文件原子替换，不链接可变编译输出。
 - 自定义缓存仅可位于本 checkout 的 `build-output` 下，遵守 `build-cache.py` 的归属与路径校验。
 
 ## 复验
 
 仅构建／缓存机制、缓存身份变化或复用异常时，验证受影响平台：相同输入、不同发布目录，第二次零 Rust 编译、零 Ninja 构建动作，编译文件时间戳及原生产物内容不变。同一机制与身份的有效证明直接复用，不逐票／逐轮重做。
 
-复用检查入口：`tests/host/product_build_cache_test.py`、`tests/android/check_build_cache.py`、`tests/android/check_apk_build_cache.py`；所需 VPP/NDK 输入按当前 builder 提供，只运行受影响项。
+复用检查入口：`tests/run-core-regression.sh --host`、`tests/host/s359_build_cache_v2_test.py`、`tests/host/product_build_cache_test.py`、`tests/android/check_build_cache.py`、`tests/android/check_apk_build_cache.py`；所需 VPP/NDK 输入按当前 builder 提供，只运行受影响项。
 
 ## 保留与清理
 

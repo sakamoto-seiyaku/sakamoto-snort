@@ -26,8 +26,12 @@ done
 # 1. Syntax checks on scripts (without leaving __pycache__ bytecode in checkout)
 bash -n "$final_script" || fail "syntax error in $final_script"
 bash -n "$rc_script" || fail "syntax error in $rc_script"
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$hygiene_script" || fail "syntax error in $hygiene_script"
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile "$acceptance_script" || fail "syntax error in $acceptance_script"
+PYTHONDONTWRITEBYTECODE=1 python3 -B -c \
+  "import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_text('utf-8'), sys.argv[1], 'exec')" \
+  "$hygiene_script" || fail "syntax error in $hygiene_script"
+PYTHONDONTWRITEBYTECODE=1 python3 -B -c \
+  "import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_text('utf-8'), sys.argv[1], 'exec')" \
+  "$acceptance_script" || fail "syntax error in $acceptance_script"
 
 # 2. Fail-closed verification: build-final-release-apk.sh must reject missing env vars
 # and must never create a keystore or fallback signing artifact.

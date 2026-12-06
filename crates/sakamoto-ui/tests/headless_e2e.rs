@@ -58,15 +58,9 @@ impl Drop for SocketHarness {
 fn make_trusted_test_dir() -> PathBuf {
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("build-output");
-    let phase = base.join("s338-phase3");
-    let ts = phase.join("ts");
-    let root = ts.join(format!("t-{pid}-{seq}"));
+    let root = std::env::temp_dir().join(format!("s338-ui-{pid}-{seq}"));
+    let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("create test socket dir");
-    fs::set_permissions(&phase, fs::Permissions::from_mode(0o755)).ok();
-    fs::set_permissions(&ts, fs::Permissions::from_mode(0o755)).ok();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).ok();
     fs::canonicalize(&root).expect("canonicalize test socket dir")
 }

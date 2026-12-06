@@ -3,10 +3,9 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/tools/product/path-helpers.sh"
-product_prepare_build_output || exit 2
-artifact_root="$(product_validate_artifact_root \
+artifact_root="$(product_validate_artifact_root_readonly \
   "${PRODUCT_ARTIFACT_DIR:-$repo_root/build-output/product-vpp-host}")" || exit 2
-runtime_dir="$(product_validate_runtime_root \
+runtime_dir="$(product_validate_runtime_root_readonly \
   "${PRODUCT_RUNTIME_DIR:-$repo_root/build-output/product-vpp-runtime}")" || exit 2
 core_bin="$artifact_root/bin/sakamoto-product-core-host"
 if [[ -n "${PRODUCT_CORE_BIN:-}" &&

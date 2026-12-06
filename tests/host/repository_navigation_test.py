@@ -90,12 +90,19 @@ class RepositoryNavigationTest(unittest.TestCase):
 
     def test_registered_current_paths_exist_and_exclude_archive(self):
         cmake = (ROOT / "CMakeLists.txt").read_text()
+        optional_paths = set(
+            re.findall(
+                r'if\(\s*EXISTS\s+"\$\{CMAKE_CURRENT_SOURCE_DIR\}/([^"]+)"\s*\)',
+                cmake,
+            )
+        )
         paths = re.findall(r'\$\{CMAKE_CURRENT_SOURCE_DIR\}/([^"]+)', cmake)
         self.assertGreater(len(paths), 20)
         for path in paths:
             with self.subTest(path=path):
-                self.assertTrue((ROOT / path).exists())
                 self.assertNotIn("/archive/", path)
+                if path not in optional_paths:
+                    self.assertTrue((ROOT / path).exists())
         for name in RETIRED_CONTRACTS:
             self.assertNotIn(name + "-contract-test.sh", cmake)
 

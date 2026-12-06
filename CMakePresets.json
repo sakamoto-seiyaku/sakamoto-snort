@@ -10,6 +10,9 @@
       "name": "dev-debug",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-output/cmake/dev-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      },
       "description": "Repository workspace; the former Snort C++ build is retired."
     }
   ],
@@ -18,6 +21,16 @@
       "name": "dev-debug",
       "configurePreset": "dev-debug",
       "description": "Build repository workspace targets."
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev-debug",
+      "configurePreset": "dev-debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "description": "Run CTest suites for the dev-debug workspace preset."
     }
   ]
 }

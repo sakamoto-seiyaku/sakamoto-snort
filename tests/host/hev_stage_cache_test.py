@@ -45,14 +45,14 @@ with tempfile.TemporaryDirectory(prefix='hev-stage-cache-', dir=ROOT/'build-outp
     (compiler/'glue.c').write_text('unowned change\n')
     try:
         stage.compile_source(third, destination)
-    except AssertionError as error:
+    except RuntimeError as error:
         assert 'changed outside staging' in str(error)
     else:
         raise AssertionError('modified compiler inputs were silently trusted')
     unsafe = root/'unowned'; unsafe.mkdir(); (unsafe/'keep').write_text('preserve\n')
     try:
         stage.compile_source(third, unsafe)
-    except AssertionError as error:
+    except RuntimeError as error:
         assert 'unowned' in str(error)
     else:
         raise AssertionError('unowned nonempty directory was overwritten')
@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix='hev-stage-cache-', dir=ROOT/'build-outp
     linked = root/'linked'; linked.symlink_to(unsafe, target_is_directory=True)
     try:
         stage.compile_source(third, linked)
-    except AssertionError as error:
+    except RuntimeError as error:
         assert 'symlink' in str(error)
     else:
         raise AssertionError('symlink compiler root was accepted')

@@ -1,0 +1,7 @@
+# Historical, archived, experimental, and generated build directories excluded
+# from default ripgrep searches. Pass `rg --no-ignore` when historical lookup is
+# explicitly needed.
+/docs/reviews/
+/docs/archived/
+/experiments/
+/build-output/

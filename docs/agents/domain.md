@@ -35,6 +35,14 @@ When your output names a domain concept (in an issue title, spec, refactor propo
 
 If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
 
+## Module-scoped ADR revision rule
+
+ADRs in [`docs/adr/`](../adr/) are scoped by architectural module (`arch-*`, `control-*`, `datapath-*`, `dns-*`, `platform-*`).
+
+- **Amend in place within a module's scope**: when refining, tightening, or recording landed follow-up design details that belong to an existing module ADR's boundary (for example, extending the [`Local Control Endpoint`](../../GLOSSARY.md) or UI/service boundary in [ADR-0002](../adr/0002-arch-nsh-ui-and-service-boundary.md)), update that existing ADR in place with a dated revision note instead of minting redundant sequential ADRs.
+- **Mint a new ADR only for a new boundary**: create a new numbered ADR only when introducing a new module or a distinct cross-cutting architectural boundary not owned by any existing ADR.
+- **Keep vocabulary aligned**: update [`GLOSSARY.md`](../../GLOSSARY.md) whenever a revision introduces or refines a canonical domain term (such as `Local Control Endpoint`).
+
 ## Flag ADR conflicts
 
 If your output contradicts an existing ADR in [`docs/adr/`](../adr/), surface it explicitly rather than silently overriding:

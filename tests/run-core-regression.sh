@@ -42,16 +42,139 @@ for entry in ("CMAKE_C_FLAGS", f"CMAKE_C_FLAGS_{build_type}"):
 PY
 }
 
+resolve_trusted_tmpdir() {
+    python3 -B - "$PWD/$host_build" <<'PY'
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+euid = os.geteuid()
+max_base_len = 52  # Keeps <base>/s344-<pid>-<label>/control.sock below SUN_LEN (108).
+
+def ancestors_trusted(path: Path) -> bool:
+    cur = path
+    while True:
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        mode = stat.S_IMODE(st.st_mode)
+        sticky_tmp = str(cur) == "/tmp" and st.st_uid == 0 and (mode & stat.S_ISVTX) != 0
+        trusted = sticky_tmp or (st.st_uid in (0, euid) and (mode & 0o022) == 0)
+        if not trusted:
+            return False
+        if cur.parent == cur:
+            return True
+        cur = cur.parent
+
+def writable(path: Path) -> bool:
+    try:
+        probe = tempfile.mkdtemp(prefix="sk-probe-", dir=str(path))
+        os.rmdir(probe)
+        return True
+    except OSError:
+        return False
+
+current = Path(os.environ.get("TMPDIR") or "/tmp")
+try:
+    resolved_current = current.resolve(strict=True)
+except OSError:
+    resolved_current = None
+
+if (
+    resolved_current is not None
+    and len(str(resolved_current)) <= max_base_len
+    and ancestors_trusted(resolved_current)
+    and writable(resolved_current)
+):
+    print(f"REUSE\t{resolved_current}")
+    raise SystemExit(0)
+
+candidates = []
+for env_key in ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME"):
+    val = os.environ.get(env_key, "").strip()
+    if val:
+        candidates.append(Path(val))
+home = os.environ.get("HOME", "").strip()
+if home:
+    candidates.append(Path(home) / ".cache")
+if len(sys.argv) > 1 and sys.argv[1]:
+    candidates.append(Path(sys.argv[1]))
+
+for cand in candidates:
+    try:
+        resolved = cand.resolve(strict=True)
+    except OSError:
+        continue
+    if len(str(resolved)) > max_base_len:
+        continue
+    if not ancestors_trusted(resolved) or not writable(resolved):
+        continue
+    ephemeral = Path(tempfile.mkdtemp(prefix="sk-", dir=str(resolved)))
+    os.chmod(ephemeral, 0o700)
+    print(f"EPHEMERAL\t{ephemeral}")
+    raise SystemExit(0)
+
+raise SystemExit(
+    "Core regression: cannot locate a short trusted writable TMPDIR for UDS tests"
+)
+PY
+}
+
 run_host() {
+    local repo_root="$PWD"
     local lock_fd
-    [[ -d "$host_build" ]] ||
-        fail "configure the shared Host tree first: cmake -S . -B $host_build -DCMAKE_BUILD_TYPE=Debug"
+    local tmp_mode="" tmp_dir="" ephemeral_tmpdir=""
+    local cargo_target_dir=""
+    local -a cmake_gen_args=()
+
+    mkdir -p "$host_build"
     exec {lock_fd}>>"$host_build/.core-regression.lock"
     flock -x "$lock_fd" || fail "cannot lock the shared Host tree: $host_build"
-    [[ -f "$host_build/CMakeCache.txt" ]] ||
-        fail "configure the shared Host tree first: cmake -S . -B $host_build -DCMAKE_BUILD_TYPE=Debug"
+
+    # shellcheck source=tools/product/build-cache.sh
+    source "$repo_root/tools/product/build-cache.sh"
+
+    cleanup_host_run() {
+        product_close_build_cache || true
+        if [[ -n "${ephemeral_tmpdir:-}" && -d "$ephemeral_tmpdir" ]]; then
+            rm -rf -- "$ephemeral_tmpdir" || true
+        fi
+    }
+    trap cleanup_host_run RETURN
+
+    product_configure_ccache
+    if [[ ! -f "$host_build/CMakeCache.txt" ]]; then
+        echo "[host 0/4] Configuring shared Debug Host tree: $host_build"
+        if command -v ninja >/dev/null 2>&1; then
+            cmake_gen_args=(-G Ninja)
+        fi
+        cmake -S . -B "$host_build" "${cmake_gen_args[@]}" \
+            -DCMAKE_BUILD_TYPE=Debug "${SAKAMOTO_CMAKE_CCACHE_ARGS[@]}"
+    fi
     require_host_assertions
 
+    IFS=$'\t' read -r tmp_mode tmp_dir < <(resolve_trusted_tmpdir)
+    if [[ "$tmp_mode" == "EPHEMERAL" ]]; then
+        ephemeral_tmpdir="$tmp_dir"
+    fi
+    export TMPDIR="$tmp_dir"
+
+    echo "[host 1/4] Rust workspace & fault-hook tests (offline, v2 cargo/host cache, TMPDIR=$TMPDIR)"
+    product_open_build_cache "$repo_root" cargo/host "" \
+        "profile=host-regression" \
+        "cargo=$(cargo --version)" \
+        "rustc=$(rustc --version)"
+    cargo_target_dir="$PRODUCT_BUILD_CACHE_DIR"
+    CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked --workspace
+    CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked -p sakamoto-product-core --features test-fault-hooks
+    product_close_build_cache
+
+    echo "[host 2/4] Native C tests & CTest contracts ($host_build)"
     local -a native_tests=(
         sakamoto-product-host-fixture-abi-test
         sakamoto-product-rule-config-test
@@ -68,15 +191,32 @@ run_host() {
         sakamoto-android-runtime-teardown-contract
         sakamoto-control-ipc-protocol
         sakamoto-product-control-socket
+        sakamoto-hev-stage-cache-test
     )
     local test_pattern
     test_pattern="$(IFS='|'; printf '%s' "${native_tests[*]}|${contracts[*]}")"
-    CARGO_TARGET_DIR="$PWD/$host_build/cargo-target" cargo test --locked -p sakamoto-product-core --features test-fault-hooks
     cmake --build "$host_build" --parallel --target "${native_tests[@]}"
     ctest --test-dir "$host_build" --output-on-failure --no-tests=error -R "^($test_pattern)$"
+
+    echo "[host 3/4] Android static shell contracts"
     bash tests/android/s54-root-permission-boundary-contract-test.sh
     bash tests/android/s54-upgrade-rollback-matrix-contract-test.sh
     bash tests/android/s57-runtime-profile-initialization-contract-test.sh
+    bash tests/android/s59-v1-release-gate-contract-test.sh
+
+    echo "[host 4/4] Host Python contract suites (zero bytecode)"
+    PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest \
+        tests/host/repository_navigation_test.py \
+        tests/host/license_hygiene_test.py \
+        tests/host/s340_release_bundle_contract_test.py \
+        tests/host/s359_build_cache_v2_test.py \
+        tests/host/s360_device_lock_and_backup_test.py \
+        tests/host/product_build_cache_test.py \
+        tests/host/product_output_cleanup_test.py \
+        tests/host/product_output_storage_test.py \
+        tests/host/s363_host_gate_and_hygiene_test.py
+
+    echo "Core regression (--host): PASS"
 }
 
 route_source() {

@@ -202,6 +202,57 @@ product_validate_runtime_root() {
   product_validate_product_root "$1" runtime
 }
 
+product_validate_product_root_readonly() {
+  local raw="$1"
+  local kind="$2"
+  local build_output canonical base resolved_build_output name
+  if [[ -L "$repo_root/build-output" ||
+        ( -e "$repo_root/build-output" && ! -d "$repo_root/build-output" ) ]]; then
+    product_path_error "product build-output directory is unsafe"
+    return 2
+  fi
+  if ! base="$(realpath -e -- "$repo_root")"; then
+    product_path_error "repository root cannot be canonicalized"
+    return 2
+  fi
+  build_output="$base/build-output"
+  if [[ -d "$repo_root/build-output" ]]; then
+    if ! resolved_build_output="$(realpath -e -- "$repo_root/build-output")" ||
+       [[ "$resolved_build_output" != "$build_output" ]]; then
+      product_path_error "product build-output resolves outside this checkout"
+      return 2
+    fi
+  fi
+  canonical="$(product_canonical_for_write "$raw")" || return
+  if [[ "$canonical" == "$build_output" || "$canonical" != "$build_output/"* ]]; then
+    product_path_error "product $kind must stay below $build_output: $raw"
+    return 2
+  fi
+  if [[ -L "$raw" ]]; then
+    product_path_error "product $kind path must not be a symlink: $raw"
+    return 2
+  fi
+  name="$(basename -- "$canonical")"
+  case "$kind:$name" in
+    artifact:product-vpp-host|artifact:product-vpp-host-*) ;;
+    runtime:product-vpp-runtime|runtime:product-vpp-runtime-*) ;;
+    *)
+      product_path_error "unexpected product $kind directory name: $raw"
+      return 2
+      ;;
+  esac
+  product_require_config_safe_path "$canonical" || return
+  printf '%s\n' "$canonical"
+}
+
+product_validate_artifact_root_readonly() {
+  product_validate_product_root_readonly "$1" artifact
+}
+
+product_validate_runtime_root_readonly() {
+  product_validate_product_root_readonly "$1" runtime
+}
+
 product_validate_owned_child() {
   local root="$1"
   local name="$2"

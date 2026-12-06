@@ -1,8 +1,10 @@
 # T23 directional attribution and maintained effects
 
 SAKAMOTO-275 extends the existing owner export, real C transport → Rust
-consumer/query, and SQLite recovery seams. It retains ADR-0009/0010 ownership,
-T21's single generation claim and E02's single live aggregate. Full retention
+consumer/query, and SQLite recovery seams. It retains
+[ADR-0003](../adr/0003-control-unified-rule-priority-and-ownership.md) and
+[ADR-0004](../adr/0004-control-sqlite-bounded-observation.md) ownership,
+T21's single generation claim and [E02](E02_SQLITE_OBSERVATION.md)'s single live aggregate. Full retention
 and rollups remain T27; the recent-history interpretation API remains T26.
 
 Each ORIG/REPLY direction retains its own segment identifier, segment-start

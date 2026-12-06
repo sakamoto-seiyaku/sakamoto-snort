@@ -46,5 +46,10 @@ UI's typed response. Actual device ingress is the denominator for packet-path
 claims. A timeout alone does not locate a missing reply. Host-only replies,
 device-underlay replies and TUN/Root replies are reported separately. A full
 record channel must not block packet completion; evidence loss is explicit.
-Controlled VPN HEV traffic retains `protectionRunning=false`; ordinary VPN
-Start still returns `vpn_flow_stack_not_ready`.
+Ordinary VPN Start now activates `protectionRunning=true` over the VPP-owned
+TUN + HEV/lwIP direct-egress dataplane (see
+[ADR-0006](../adr/0006-datapath-vpn-lwip-direct-egress.md) and
+[S289 VPN Normal Start](../testing/2026-09-28_S289_VPN_NORMAL_START.md)); the
+pre-S289 `vpn_flow_stack_not_ready` gate is retired, while debug-only
+`t12ProbePlan` traffic remains bounded to debuggable builds and nonce-scoped
+ownership.
