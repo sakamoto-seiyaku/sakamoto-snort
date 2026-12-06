@@ -438,34 +438,154 @@ class ActiveDocsAlignmentTest(unittest.TestCase):
         tiers_doc = (ROOT / "docs/agents/verification-tiers.md").read_text(encoding="utf-8")
         self.assertIn("docs/agents/verification-tiers.md", agents)
         self.assertLessEqual(len(agents.splitlines()), 40)
-        for token in ("L1", "L2", "L3", "shellcheck", "git diff --check", "__pycache__"):
+        for token in ("L1", "L2", "L3", "shellcheck -x", "git diff --check", "__pycache__"):
             self.assertIn(token, tiers_doc)
 
     def test_host_regression_covers_all_non_ignored_fault_hook_tests(self):
         runner = (ROOT / "tests/run-core-regression.sh").read_text(encoding="utf-8")
         tests_dir = ROOT / "crates/product-core/tests"
-        expected: list[str] = []
+        expected: list[tuple[str, str]] = []
         for path in sorted(tests_dir.glob("*.rs")):
             lines = path.read_text(encoding="utf-8").splitlines()
             for idx, line in enumerate(lines):
                 if line.strip() != '#[cfg(feature = "test-fault-hooks")]':
                     continue
-                window = lines[idx + 1 : idx + 6]
-                if any(w.strip().startswith("#[ignore") for w in window):
-                    continue
-                for w in window:
-                    match = re.match(r"\s*fn\s+([A-Za-z0-9_]+)\s*\(", w)
+                attrs: list[str] = []
+                fn_name: str | None = None
+                for lookahead in lines[idx + 1 :]:
+                    stripped = lookahead.strip()
+                    if not stripped or stripped.startswith("//"):
+                        continue
+                    if stripped.startswith("#["):
+                        attrs.append(stripped)
+                        continue
+                    match = re.match(r"(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(", stripped)
                     if match:
-                        expected.append(match.group(1))
-                        break
+                        fn_name = match.group(1)
+                    break
+                if not fn_name:
+                    continue
+                if not any(a == "#[test]" for a in attrs):
+                    continue
+                if any(a.startswith("#[ignore") for a in attrs):
+                    continue
+                expected.append((path.stem, fn_name))
+
         self.assertGreaterEqual(len(expected), 5, f"unexpected fault-hook test scan: {expected}")
-        for name in expected:
-            with self.subTest(fault_hook_test=name):
+
+        array_match = re.search(r"local -a fault_hook_tests=\(([^)]*)\)", runner, re.S)
+        self.assertIsNotNone(array_match, "fault_hook_tests array not found in run-core-regression.sh")
+        listed_tests = set(array_match.group(1).split())
+
+        cmd_match = re.search(
+            r"cargo test(?:[^\n]*\\\n)*[^\n]*--features test-fault-hooks(?:[^\n]*\\\n)*[^\n]*",
+            runner,
+        )
+        self.assertIsNotNone(cmd_match, "test-fault-hooks cargo test command not found")
+        fault_cmd = cmd_match.group(0)
+        listed_targets = set(re.findall(r"--test\s+([A-Za-z0-9_-]+)", fault_cmd))
+
+        for stem, name in expected:
+            with self.subTest(target=stem, fault_hook_test=name):
+                self.assertIn(
+                    stem,
+                    listed_targets,
+                    f"missing --test {stem} in run-core-regression.sh test-fault-hooks command",
+                )
                 self.assertIn(
                     name,
-                    runner,
-                    f"non-ignored test-fault-hooks test missing from run-core-regression.sh: {name}",
+                    listed_tests,
+                    f"non-ignored test-fault-hooks test missing from fault_hook_tests: {name}",
                 )
+
+    def test_host_regression_cleanup_reaps_bg_process_groups_and_releases_lock(self):
+        import fcntl
+        import time
+
+        def pid_running(pid: int) -> bool:
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            except OSError:
+                return False
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                return False
+            return stat_text[rparen + 2 : rparen + 3] not in ("Z", "X")
+
+        runner_text = (ROOT / "tests/run-core-regression.sh").read_text(encoding="utf-8")
+        # Extract helper functions before run_host() so we test the real cleanup & runner code.
+        prefix = runner_text.split("\nrun_host()", 1)[0]
+        self.assertIn("exec {lock_fd}>&-", runner_text)
+        self.assertIn("exec setsid", runner_text)
+        self.assertIn('kill -TERM -- -"$pid"', runner_text)
+        self.assertIn('kill -KILL -- -"$pid"', runner_text)
+        self.assertIn("start_new_session=True", runner_text)
+        self.assertIn("os.killpg(", runner_text)
+
+        with tempfile.TemporaryDirectory(prefix="s367-cleanup-") as tmp:
+            tmp_path = Path(tmp)
+            lock_file = tmp_path / ".core-regression.lock"
+            bg_pid_file = tmp_path / "bg.pid"
+            grandchild_pid_file = tmp_path / "grandchild.pid"
+            fake_suite = tmp_path / "hang_suite_test.py"
+            fake_suite.write_text(
+                "import os, subprocess, unittest\n"
+                "from pathlib import Path\n"
+                "class HangTest(unittest.TestCase):\n"
+                "    def test_hang(self):\n"
+                "        p = subprocess.Popen(['sleep', '30'])\n"
+                f"        Path({str(grandchild_pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+                "        p.wait()\n",
+                encoding="utf-8",
+            )
+            harness = tmp_path / "harness.sh"
+            harness.write_text(
+                prefix
+                + "\n"
+                + f'exec {{lock_fd}}>>"{lock_file}"\n'
+                + 'flock -x "$lock_fd"\n'
+                + 'trap cleanup_host_run EXIT\n'
+                + "trap 'exit 130' INT\n"
+                + "trap 'exit 143' TERM\n"
+                + 'host_stage_logdir="$(mktemp -d)"\n'
+                + '(\n'
+                + '    exec {lock_fd}>&-\n'
+                + f'    run_python_suites_parallel setsid-exec 2 "{fake_suite}"\n'
+                + ') >"$host_stage_logdir/bg.log" 2>&1 &\n'
+                + 'bg_pid=$!\n'
+                + f'printf "%s" "$bg_pid" >"{bg_pid_file}"\n'
+                + 'host_bg_pids+=("$bg_pid")\n'
+                + f'for _ in $(seq 1 100); do [[ -s "{grandchild_pid_file}" ]] && break; sleep 0.02; done\n'
+                + 'exit 1\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["bash", str(harness)],
+                cwd=str(ROOT),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertTrue(bg_pid_file.is_file(), "bg runner did not start before exit")
+            self.assertTrue(grandchild_pid_file.is_file(), "grandchild did not start before exit")
+            bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+            grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+
+            # Both the background python runner and its grandchild sleep must be terminated.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (pid_running(bg_pid) or pid_running(grandchild_pid)):
+                time.sleep(0.02)
+            self.assertFalse(pid_running(bg_pid), f"orphan bg runner pid {bg_pid} survived cleanup")
+            self.assertFalse(
+                pid_running(grandchild_pid),
+                f"orphan grandchild sleep pid {grandchild_pid} survived cleanup",
+            )
+
+            # Verify lock_file is immediately acquirable without blocking.
+            with open(lock_file, "a+", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 if __name__ == "__main__":

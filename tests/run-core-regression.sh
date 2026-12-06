@@ -129,14 +129,49 @@ host_ephemeral_tmpdir=""
 host_stage_logdir=""
 host_bg_pids=()
 
-cleanup_host_run() {
+remove_bg_pid() {
+    local target="$1"
+    local -a remaining=()
     local pid
     for pid in "${host_bg_pids[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
+        if [[ "$pid" != "$target" ]]; then
+            remaining+=("$pid")
         fi
     done
+    host_bg_pids=("${remaining[@]}")
+}
+
+cleanup_host_run() {
+    local pid
+    local -a to_kill=()
+    for pid in "${host_bg_pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null || kill -0 -- -"$pid" 2>/dev/null; then
+            kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            to_kill+=("$pid")
+        fi
+    done
+    if [[ "${#to_kill[@]}" -gt 0 ]]; then
+        local attempt alive
+        for (( attempt = 0; attempt < 40; attempt++ )); do
+            alive=0
+            for pid in "${to_kill[@]}"; do
+                if kill -0 "$pid" 2>/dev/null || kill -0 -- -"$pid" 2>/dev/null; then
+                    alive=1
+                    break
+                fi
+            done
+            [[ "$alive" -eq 0 ]] && break
+            sleep 0.05
+        done
+        for pid in "${to_kill[@]}"; do
+            if kill -0 "$pid" 2>/dev/null || kill -0 -- -"$pid" 2>/dev/null; then
+                kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+            fi
+        done
+        for pid in "${to_kill[@]}"; do
+            wait "$pid" 2>/dev/null || true
+        done
+    fi
     host_bg_pids=()
     if declare -F product_close_build_cache >/dev/null 2>&1; then
         product_close_build_cache || true
@@ -152,9 +187,11 @@ cleanup_host_run() {
 }
 
 run_python_suites_parallel() {
-    local max_workers="$1"
-    shift
-    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$max_workers" "$@" <<'PY'
+    local exec_mode="$1"
+    local max_workers="$2"
+    shift 2
+    local py_runner
+    IFS= read -r -d '' py_runner <<'PY' || true
 from concurrent.futures import ThreadPoolExecutor
 import os
 import signal
@@ -170,12 +207,48 @@ active_procs: set[subprocess.Popen[str]] = set()
 interrupted = threading.Event()
 
 
+def _kill_proc_group(proc: subprocess.Popen[str], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if proc.poll() is None:
+            try:
+                proc.kill() if sig == signal.SIGKILL else proc.terminate()
+            except OSError:
+                pass
+
+
+def _reap_proc_group(proc: subprocess.Popen[str]) -> None:
+    _kill_proc_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        _kill_proc_group(proc, signal.SIGKILL)
+        proc.wait()
+
+
 def _terminate_active(signum: int, _frame) -> None:
     interrupted.set()
     with active_lock:
-        for proc in list(active_procs):
-            if proc.poll() is None:
-                proc.terminate()
+        procs = list(active_procs)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_proc_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc in procs):
+            break
+        time.sleep(0.02)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_proc_group(proc, signal.SIGKILL)
+    for proc in procs:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
     raise SystemExit(128 + signum)
 
 
@@ -185,6 +258,8 @@ signal.signal(signal.SIGTERM, _terminate_active)
 
 def run_suite(suite: str) -> tuple[str, int, float, str, str]:
     started = time.monotonic()
+    if interrupted.is_set():
+        return suite, 130, 0.0, "", ""
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONOPTIMIZE"] = "0"
@@ -194,8 +269,12 @@ def run_suite(suite: str) -> tuple[str, int, float, str, str]:
         stderr=subprocess.PIPE,
         text=True,
         env=env,
+        start_new_session=True,
     )
     with active_lock:
+        if interrupted.is_set():
+            _reap_proc_group(proc)
+            return suite, 130, time.monotonic() - started, "", ""
         active_procs.add(proc)
     try:
         stdout, stderr = proc.communicate()
@@ -223,6 +302,13 @@ with ThreadPoolExecutor(max_workers=workers) as pool:
 if failed or interrupted.is_set():
     raise SystemExit(1)
 PY
+    if [[ "$exec_mode" == "setsid-exec" ]]; then
+        exec setsid env PYTHONDONTWRITEBYTECODE=1 PYTHONOPTIMIZE=0 \
+            python3 -B -c "$py_runner" "$max_workers" "$@"
+    else
+        PYTHONDONTWRITEBYTECODE=1 PYTHONOPTIMIZE=0 \
+            python3 -B -c "$py_runner" "$max_workers" "$@"
+    fi
 }
 
 run_workspace_rust_tests_parallel() {
@@ -246,12 +332,48 @@ active_procs: set[subprocess.Popen[str]] = set()
 interrupted = threading.Event()
 
 
+def _kill_proc_group(proc: subprocess.Popen[str], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if proc.poll() is None:
+            try:
+                proc.kill() if sig == signal.SIGKILL else proc.terminate()
+            except OSError:
+                pass
+
+
+def _reap_proc_group(proc: subprocess.Popen[str]) -> None:
+    _kill_proc_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        _kill_proc_group(proc, signal.SIGKILL)
+        proc.wait()
+
+
 def _terminate_active(signum: int, _frame) -> None:
     interrupted.set()
     with active_lock:
-        for proc in list(active_procs):
-            if proc.poll() is None:
-                proc.terminate()
+        procs = list(active_procs)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_proc_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc in procs):
+            break
+        time.sleep(0.02)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_proc_group(proc, signal.SIGKILL)
+    for proc in procs:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
     raise SystemExit(128 + signum)
 
 
@@ -302,6 +424,8 @@ if not targets:
 def run_bin(entry: tuple[str, str, str]) -> tuple[str, int, float, str, str]:
     label, executable, manifest_dir = entry
     started = time.monotonic()
+    if interrupted.is_set():
+        return label, 130, 0.0, "", ""
     env = dict(os.environ)
     env["CARGO_MANIFEST_DIR"] = manifest_dir
     proc = subprocess.Popen(
@@ -311,8 +435,12 @@ def run_bin(entry: tuple[str, str, str]) -> tuple[str, int, float, str, str]:
         stderr=subprocess.PIPE,
         text=True,
         env=env,
+        start_new_session=True,
     )
     with active_lock:
+        if interrupted.is_set():
+            _reap_proc_group(proc)
+            return label, 130, time.monotonic() - started, "", ""
         active_procs.add(proc)
     try:
         stdout, stderr = proc.communicate()
@@ -439,12 +567,14 @@ run_host() {
     )
 
     # Start independent native C build, read-only Android shell contracts, and
-    # isolated Python suites before acquiring cargo/host so they never inherit
-    # its cache slot lock.
+    # isolated Python suites in their own sessions with lock_fd closed, before
+    # acquiring cargo/host so they never inherit either lock.
     local cmake_log="$host_stage_logdir/cmake-build.log"
     local cmake_pid=""
-    cmake --build "$host_build" --parallel "$jobs" --target "${native_tests[@]}" \
-        >"$cmake_log" 2>&1 &
+    (
+        exec {lock_fd}>&-
+        exec setsid cmake --build "$host_build" --parallel "$jobs" --target "${native_tests[@]}"
+    ) >"$cmake_log" 2>&1 &
     cmake_pid=$!
     host_bg_pids+=("$cmake_pid")
 
@@ -454,7 +584,10 @@ run_host() {
     local script="" log_file=""
     for script in "${android_contracts[@]}"; do
         log_file="$host_stage_logdir/android-${idx}.log"
-        bash "$script" >"$log_file" 2>&1 &
+        (
+            exec {lock_fd}>&-
+            exec setsid bash "$script"
+        ) >"$log_file" 2>&1 &
         android_pids+=("$!")
         android_logs+=("$log_file")
         host_bg_pids+=("$!")
@@ -463,8 +596,10 @@ run_host() {
 
     local python_bg_log="$host_stage_logdir/python-isolated.log"
     local python_bg_pid=""
-    run_python_suites_parallel "$jobs" "${isolated_python_suites[@]}" \
-        >"$python_bg_log" 2>&1 &
+    (
+        exec {lock_fd}>&-
+        run_python_suites_parallel setsid-exec "$jobs" "${isolated_python_suites[@]}"
+    ) >"$python_bg_log" 2>&1 &
     python_bg_pid=$!
     host_bg_pids+=("$python_bg_pid")
 
@@ -484,6 +619,7 @@ run_host() {
     echo "[host 2/4] Native C tests & CTest contracts ($host_build, parallel=$jobs)"
     local cmake_status=0
     wait "$cmake_pid" || cmake_status=$?
+    remove_bg_pid "$cmake_pid"
     if [[ -s "$cmake_log" ]]; then
         cat "$cmake_log"
     fi
@@ -502,6 +638,7 @@ run_host() {
     for idx in "${!android_contracts[@]}"; do
         step_status=0
         wait "${android_pids[$idx]}" || step_status=$?
+        remove_bg_pid "${android_pids[$idx]}"
         if [[ -s "${android_logs[$idx]}" ]]; then
             cat "${android_logs[$idx]}"
         fi
@@ -517,10 +654,10 @@ run_host() {
 
     echo "[host 4/4] Host Python contract suites (parallel=$(( ${#isolated_python_suites[@]} + ${#post_build_python_suites[@]} )), zero bytecode)"
     local python_post_status=0
-    run_python_suites_parallel "$jobs" "${post_build_python_suites[@]}" || python_post_status=$?
+    run_python_suites_parallel direct "$jobs" "${post_build_python_suites[@]}" || python_post_status=$?
     local python_bg_status=0
     wait "$python_bg_pid" || python_bg_status=$?
-    host_bg_pids=()
+    remove_bg_pid "$python_bg_pid"
     if [[ -s "$python_bg_log" ]]; then
         cat "$python_bg_log"
     fi

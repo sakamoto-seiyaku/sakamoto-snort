@@ -55,7 +55,7 @@ bash tests/run-core-regression.sh --device <serial>
 
 在提交候选代码进入独立双轴审查（Standards / Spec）前，实施者须完成：
 
-1. **Shell 静态检查**：对所有改动的 `.sh` 脚本运行 `shellcheck <script>`（0 告警）。
+1. **Shell 静态检查**：对所有改动的 `.sh` 脚本运行 `shellcheck -x <script>`（0 告警）。
 2. **补丁与空白卫生**：运行 `git diff --check`，确保无尾随空白、冲突标记或多余未跟踪文件。
 3. **边界、错误与信号路径**：核查失败退出码、锁释放、`EXIT`/`INT`/`TERM` trap 清理、权限/符号链接失败关闭，以及默认构建下 `cargo check --offline --locked -p sakamoto-product-core`（无 `test-fault-hooks`）无告警且零测试后门泄漏。
 4. **零字节码卫生**：所有 Python 入口使用 `PYTHONDONTWRITEBYTECODE=1 python3 -B`，确认工作树内无残留 `__pycache__` 或 `*.pyc`。
