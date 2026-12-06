@@ -1,7 +1,7 @@
 mod linux_control;
 
 use sakamoto_product_core::{
-    ConfigRule, ErrorCode, ProductCore, ProductError, RuleConfigRequest, Status,
+    ConfigRule, Diagnostics, ErrorCode, ProductCore, ProductError, RuleConfigRequest, Status,
 };
 use std::env;
 use std::path::Path;
@@ -47,30 +47,41 @@ fn print_status(label: &str, status: &Status) {
     println!("{label}.logical_hits={}", status.policy_l4_match_records);
     println!("{label}.actual_drops={}", status.policy_drop_records);
     println!("{label}.effective_rules={}", status.policy_l4_rule_count);
-    println!(
-        "{label}.winner_version={}",
-        status.policy_l4_last_match_rule_id
-    );
-    println!(
-        "{label}.winner_revision={}",
-        status.policy_l4_last_match_revision
-    );
-    println!(
-        "{label}.winner_action={}",
-        status.policy_l4_last_match_action
-    );
-    println!(
-        "{label}.evaluation={}",
-        status.policy_l4_last_evaluation_result
-    );
-    println!(
-        "{label}.verdict={}",
-        status.policy_l4_last_evaluation_verdict
-    );
+}
+
+fn print_diagnostics(label: &str, diag: &Diagnostics) {
+    println!("{label}.code={:?}", diag.code);
+    println!("{label}.code_value={}", diag.code.raw());
+    println!("{label}.abi_version={}", diag.abi_version);
+    println!("{label}.api_version={}", diag.api_version);
+    println!("{label}.generation={}", diag.generation);
+    println!("{label}.error_detail={}", diag.error_detail);
+    println!("{label}.root_nfqueue_queue_id={}", diag.root_nfqueue_queue_id);
+    println!("{label}.root_nfqueue_lane_count={}", diag.root_nfqueue_lane_count);
+    println!("{label}.root_nfqueue_input_packets={}", diag.root_nfqueue_input_packets);
+    println!("{label}.root_nfqueue_output_packets={}", diag.root_nfqueue_output_packets);
+    println!("{label}.root_nfqueue_verdict_attempts={}", diag.root_nfqueue_verdict_attempts);
+    println!("{label}.root_nfqueue_verdict_succeeded={}", diag.root_nfqueue_verdict_succeeded);
+    println!("{label}.vpn_tun_ingress_packets={}", diag.vpn_tun_ingress_packets);
+    println!("{label}.vpn_tun_write_completions={}", diag.vpn_tun_write_completions);
+    println!("{label}.vpn_infrastructure_faults={}", diag.vpn_infrastructure_faults);
+    println!("{label}.product_graph_hash_seed={}", diag.product_graph_hash_seed);
+    println!("{label}.product_graph_handoff_credits={}", diag.product_graph_handoff_credits);
+    println!("{label}.product_graph_obligation_debt={}", diag.product_graph_obligation_debt);
+    println!("{label}.product_graph_buffer_debt={}", diag.product_graph_buffer_debt);
+    println!("{label}.product_graph_handoff_debt={}", diag.product_graph_handoff_debt);
+    println!("{label}.policy_l4_no_match_records={}", diag.policy_l4_no_match_records);
+    println!("{label}.winner_version={}", diag.policy_l4_last_match_rule_id);
+    println!("{label}.winner_revision={}", diag.policy_l4_last_match_revision);
+    println!("{label}.winner_action={}", diag.policy_l4_last_match_action);
+    println!("{label}.evaluation={}", diag.policy_l4_last_evaluation_result);
+    println!("{label}.verdict={}", diag.policy_l4_last_evaluation_verdict);
+    println!("{label}.view_active={}", diag.policy_l4_view_active);
+    println!("{label}.view_rule_count={}", diag.policy_l4_view_rule_count);
 }
 
 fn usage() -> ! {
-    eprintln!("usage: sakamoto-product-core-host <query|dashboard-query|rule-query|rule-clear|rule-export> <api-socket> <generation> [cursor]\n       sakamoto-product-core-host saved-history <observation-store-path>\n       sakamoto-product-core-host rule-import <api-socket> <generation> <expected-saved> <json-file>\n       sakamoto-product-core-host rule-replace <api-socket> <generation> <expected-saved> <uid> <src-ipv4> <dst-ipv4> <src-port> <dst-port> <allow|drop>");
+    eprintln!("usage: sakamoto-product-core-host <query|diagnostics|dashboard-query|rule-query|rule-clear|rule-export> <api-socket> <generation> [cursor]\n       sakamoto-product-core-host saved-history <observation-store-path>\n       sakamoto-product-core-host rule-import <api-socket> <generation> <expected-saved> <json-file>\n       sakamoto-product-core-host rule-replace <api-socket> <generation> <expected-saved> <uid> <src-ipv4> <dst-ipv4> <src-port> <dst-port> <allow|drop>");
     eprintln!("       sakamoto-product-core-host {}", linux_control::USAGE);
     eprintln!("       sakamoto-product-core-host {}", sakamoto_control_ipc::cli::USAGE);
     std::process::exit(2);
@@ -107,6 +118,21 @@ fn main() {
         }
     };
     print_status("connect", &connected);
+    if command == "diagnostics" {
+        if !remaining.is_empty() {
+            usage();
+        }
+        match core.query_diagnostics() {
+            Ok(diag) => {
+                print_diagnostics("diagnostics", &diag);
+                return;
+            }
+            Err(error) => {
+                print_error(error);
+                std::process::exit(1);
+            }
+        }
+    }
     if command == "observation-query" {
         println!("observation.response={}", core.observation_json());
         return;

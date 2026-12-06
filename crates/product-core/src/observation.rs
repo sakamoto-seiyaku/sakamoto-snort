@@ -760,38 +760,46 @@ impl ProductCore {
             Err(error) => serde_json::json!({"source":"vpp","error":format!("{error:?}")}),
         };
         let runtime = self.query();
+        let diagnostics = if runtime.is_ok() {
+            self.query_diagnostics().ok()
+        } else {
+            None
+        };
         reply["capture_state"] = match &runtime {
             Ok(status) if status.protection_running => "running",
             Ok(_) => "not_running",
             Err(_) => "unavailable",
         }.into();
         reply["vpp"] = match runtime {
-            Ok(status) => serde_json::json!({
-                "source":"vpp","generation":status.generation,
-                "core_ready":status.core_ready,
-                "adapter_available":status.adapter_available,
-                "protection_running":status.protection_running,
-                "graph_enabled":status.product_graph_enabled,
-                "graph_accepting":status.product_graph_accepting,
-                "policy_requested_revision":status.policy_requested_revision.to_string(),
-                "policy_active_revision":status.policy_active_revision.to_string(),
-                "policy_generation":status.policy_generation.to_string(),
-                "policy_snapshot_hash":status.policy_snapshot_hash.to_string(),
-                "policy_last_apply_status_code":status.policy_last_apply_status_code,
-                "policy_rule_count":status.policy_l4_rule_count,
-                "logical_hits":status.policy_l4_match_records,
-                "policy_drops":status.policy_drop_records,
-                "root_input_packets":status.root_nfqueue_input_packets,
-                "root_output_packets":status.root_nfqueue_output_packets,
-                "root_verdict_attempts":status.root_nfqueue_verdict_attempts,
-                "root_verdict_failed_definite":status.root_nfqueue_verdict_failed_definite,
-                "root_verdict_outcome_unknown":status.root_nfqueue_verdict_outcome_unknown,
-                "root_graph_submit_fail_opens":status.root_nfqueue_graph_submit_fail_opens,
-                "vpn_tun_ingress_packets":status.vpn_tun_ingress_packets,
-                "vpn_tun_write_completions":status.vpn_tun_write_completions,
-                "vpn_infrastructure_faults":status.vpn_infrastructure_faults,
-                "error_detail":status.error_detail,
-            }),
+            Ok(status) => {
+                let d = diagnostics.as_ref();
+                serde_json::json!({
+                    "source":"vpp","generation":status.generation,
+                    "core_ready":status.core_ready,
+                    "adapter_available":status.adapter_available,
+                    "protection_running":status.protection_running,
+                    "graph_enabled":status.product_graph_enabled,
+                    "graph_accepting":status.product_graph_accepting,
+                    "policy_requested_revision":status.policy_requested_revision.to_string(),
+                    "policy_active_revision":status.policy_active_revision.to_string(),
+                    "policy_generation":status.policy_generation.to_string(),
+                    "policy_snapshot_hash":status.policy_snapshot_hash.to_string(),
+                    "policy_last_apply_status_code":status.policy_last_apply_status_code,
+                    "policy_rule_count":status.policy_l4_rule_count,
+                    "logical_hits":status.policy_l4_match_records,
+                    "policy_drops":status.policy_drop_records,
+                    "root_input_packets":d.map_or(0, |x| x.root_nfqueue_input_packets),
+                    "root_output_packets":d.map_or(0, |x| x.root_nfqueue_output_packets),
+                    "root_verdict_attempts":d.map_or(0, |x| x.root_nfqueue_verdict_attempts),
+                    "root_verdict_failed_definite":d.map_or(0, |x| x.root_nfqueue_verdict_failed_definite),
+                    "root_verdict_outcome_unknown":d.map_or(0, |x| x.root_nfqueue_verdict_outcome_unknown),
+                    "root_graph_submit_fail_opens":d.map_or(0, |x| x.root_nfqueue_graph_submit_fail_opens),
+                    "vpn_tun_ingress_packets":d.map_or(0, |x| x.vpn_tun_ingress_packets),
+                    "vpn_tun_write_completions":d.map_or(0, |x| x.vpn_tun_write_completions),
+                    "vpn_infrastructure_faults":d.map_or(0, |x| x.vpn_infrastructure_faults),
+                    "error_detail":status.error_detail,
+                })
+            }
             Err(error) => serde_json::json!({"source":"vpp","error":format!("{error:?}")}),
         };
         let source = crate::RuleConfigRequest { schema: 1, ..Default::default() };

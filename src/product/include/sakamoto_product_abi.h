@@ -14,10 +14,12 @@ extern "C" {
 #endif
 
 /* This is a deliberately small, fixed-width, non-unwinding seam. */
-/* ABI 3 appends ordered actual owner affinity to status. JNI, Rust and VAPI are always
- * published together in one content-verified Product artifact/APK; callers
- * must never mix native libraries from different artifact generations. */
-#define SAKAMOTO_PRODUCT_ABI_VERSION UINT32_C(7)
+/* ABI 8 splits monolithic 148-field status into compact Runtime Health
+ * (sakamoto_product_status_t) and on-demand Packet Diagnostics
+ * (sakamoto_product_diagnostics_t). JNI, Rust and VAPI are always published
+ * together in one content-verified Product artifact/APK; callers must never
+ * mix native libraries from different artifact generations. */
+#define SAKAMOTO_PRODUCT_ABI_VERSION UINT32_C(8)
 #define SAKAMOTO_PRODUCT_API_VERSION UINT32_C(1)
 #define SAKAMOTO_PRODUCT_ARTIFACT_ID_MAX UINT32_C(96)
 #define SAKAMOTO_PRODUCT_API_IDENTITY_MAX UINT32_C(96)
@@ -69,10 +71,47 @@ typedef struct {
   char api_identity[SAKAMOTO_PRODUCT_API_IDENTITY_MAX];
   char vpp_revision[SAKAMOTO_PRODUCT_VPP_REVISION_MAX];
   char error_detail[SAKAMOTO_PRODUCT_ERROR_DETAIL_MAX];
-  uint32_t root_nfqueue_queue_id;
-  uint32_t root_nfqueue_queue_last;
-  uint32_t root_nfqueue_lane_count;
-  uint32_t root_nfqueue_ready_lane_mask;
+  char policy_snapshot_identity[SAKAMOTO_PRODUCT_POLICY_IDENTITY_MAX];
+  uint32_t product_graph_enabled;
+  uint64_t vpn_tun_fd_attached;
+  uint32_t product_graph_accepting;
+  uint32_t product_graph_worker_count;
+  uint32_t product_graph_vpp_worker_count;
+  uint32_t product_graph_vpp_main_core;
+  uint32_t product_graph_vpp_worker0_core;
+  uint32_t product_graph_vpp_worker1_thread_index;
+  uint32_t product_graph_vpp_worker1_core;
+  uint32_t product_graph_tun_io_worker_index;
+  uint32_t product_graph_worker_layout_ready;
+  uint32_t policy_mixed_revision;
+  uint64_t policy_requested_revision;
+  uint64_t policy_active_revision;
+  uint64_t policy_generation;
+  uint64_t policy_snapshot_hash;
+  uint64_t policy_worker0_revision;
+  uint64_t policy_worker1_revision;
+  uint64_t policy_drop_records;
+  uint64_t policy_l4_match_records;
+  uint32_t policy_snapshot_empty;
+  uint32_t policy_default_pass;
+  uint32_t policy_gate_claim_count;
+  uint32_t policy_l4_rule_count;
+  uint32_t policy_last_apply_status_code;
+  uint32_t policy_artifact_match;
+  uint32_t policy_generation_match;
+  uint32_t reserved_tail;
+  uint32_t product_graph_vpp_owner_thread_index[SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS];
+  uint32_t product_graph_vpp_owner_core[SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS];
+} sakamoto_product_status_t;
+
+/* On-demand Packet Diagnostics (excluded from Android JNI hot path & 4-Tab UI). */
+typedef struct {
+  uint32_t abi_version;
+  uint32_t api_version;
+  uint32_t status_code;
+  uint32_t reserved;
+  uint64_t generation;
+  char error_detail[SAKAMOTO_PRODUCT_ERROR_DETAIL_MAX];
   uint64_t root_nfqueue_generation;
   uint64_t root_nfqueue_verdict_attempts;
   uint64_t root_nfqueue_internal_settlements;
@@ -89,13 +128,6 @@ typedef struct {
   uint64_t root_nfqueue_udp_packets;
   uint64_t root_nfqueue_uid_known_packets;
   uint64_t root_nfqueue_uid_unknown_packets;
-  uint32_t root_nfqueue_last_ip_family;
-  uint32_t root_nfqueue_last_protocol;
-  uint32_t root_nfqueue_last_hook;
-  uint32_t root_nfqueue_last_uid_known;
-  uint32_t root_nfqueue_last_uid;
-  uint32_t root_nfqueue_last_queue_id;
-  uint32_t root_nfqueue_last_packet_id;
   uint64_t root_nfqueue_verdict_succeeded;
   uint64_t root_nfqueue_verdict_failed_definite;
   uint64_t root_nfqueue_verdict_outcome_unknown;
@@ -104,7 +136,6 @@ typedef struct {
   uint64_t root_nfqueue_non_owner_bypasses;
   uint64_t root_nfqueue_duplicate_completion_drops;
   uint64_t root_nfqueue_stale_completion_drops;
-  uint64_t vpn_tun_fd_attached;
   uint64_t vpn_direct_udp4_socket_attached;
   uint64_t vpn_direct_udp4_protect_succeeded;
   uint64_t vpn_direct_udp4_bind_succeeded;
@@ -118,47 +149,39 @@ typedef struct {
   uint64_t vpn_tun_write_completions;
   uint64_t vpn_infrastructure_faults;
   uint64_t vpn_duplicate_or_stale_drops;
-  uint32_t product_graph_worker_count;
   uint64_t product_graph_hash_seed;
-  uint32_t product_graph_handoff_credits;
-  uint32_t product_graph_vpp_worker_count;
-  uint32_t product_graph_vpp_main_core;
-  uint32_t product_graph_vpp_worker0_thread_index;
-  uint32_t product_graph_vpp_worker0_core;
-  uint32_t product_graph_vpp_worker1_thread_index;
-  uint32_t product_graph_vpp_worker1_core;
-  uint32_t product_graph_vpp_owner_thread_index[SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS];
-  uint32_t product_graph_vpp_owner_core[SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS];
-  uint32_t product_graph_enabled;
-  uint32_t product_graph_accepting;
-  uint32_t product_graph_worker_layout_ready;
   uint64_t product_graph_obligation_debt;
   uint64_t product_graph_buffer_debt;
   uint64_t product_graph_handoff_debt;
-  uint64_t policy_requested_revision;
-  uint64_t policy_active_revision;
-  uint64_t policy_generation;
-  uint64_t policy_snapshot_hash;
-  uint64_t policy_worker0_revision;
-  uint64_t policy_worker1_revision;
-  uint32_t policy_snapshot_empty;
-  uint32_t policy_default_pass;
-  uint32_t policy_gate_claim_count;
-  uint32_t policy_l4_rule_count;
-  uint32_t policy_last_apply_status_code;
-  uint32_t policy_mixed_revision;
-  uint32_t policy_artifact_match;
-  uint32_t policy_generation_match;
-  char policy_snapshot_identity[SAKAMOTO_PRODUCT_POLICY_IDENTITY_MAX];
+  uint64_t policy_gate_rule_id;
+  uint64_t policy_last_drop_revision;
+  uint64_t policy_last_drop_rule_id;
+  uint64_t policy_last_drop_completion_attempts;
+  uint64_t policy_l4_active_revision;
+  uint64_t policy_l4_rule_id;
+  uint64_t policy_l4_no_match_records;
+  uint64_t policy_l4_last_match_revision;
+  uint64_t policy_l4_last_match_rule_id;
+  uint64_t policy_l4_typed_match_policy_key;
+  uint64_t policy_l4_typed_match_probe_key;
+  uint64_t policy_l4_last_evaluation_probe_key;
+  uint32_t root_nfqueue_queue_id;
+  uint32_t root_nfqueue_queue_last;
+  uint32_t root_nfqueue_lane_count;
+  uint32_t root_nfqueue_ready_lane_mask;
+  uint32_t root_nfqueue_last_ip_family;
+  uint32_t root_nfqueue_last_protocol;
+  uint32_t root_nfqueue_last_hook;
+  uint32_t root_nfqueue_last_uid_known;
+  uint32_t root_nfqueue_last_uid;
+  uint32_t root_nfqueue_last_queue_id;
+  uint32_t root_nfqueue_last_packet_id;
+  uint32_t product_graph_handoff_credits;
+  uint32_t product_graph_vpp_worker0_thread_index;
   uint32_t policy_gate_subject_uid;
   uint32_t policy_gate_network_context;
   uint32_t policy_gate_blocked;
   uint32_t policy_gate_reason_id;
-  uint64_t policy_gate_rule_id;
-  uint64_t policy_drop_records;
-  uint64_t policy_last_drop_revision;
-  uint64_t policy_last_drop_rule_id;
-  uint64_t policy_last_drop_completion_attempts;
   uint32_t policy_last_drop_uid;
   uint32_t policy_last_drop_network_context;
   uint32_t policy_last_drop_reason_id;
@@ -166,15 +189,6 @@ typedef struct {
   uint32_t policy_last_drop_winner;
   uint32_t policy_last_drop_uid_known;
   uint32_t policy_last_drop_device_direction;
-  /* S191 L4 evidence extension.  These fields are distinct from Gate/drop
-   * attribution so an allow or no-match cannot be mistaken for a default
-   * adapter pass. */
-  uint64_t policy_l4_active_revision;
-  uint64_t policy_l4_rule_id;
-  uint64_t policy_l4_match_records;
-  uint64_t policy_l4_no_match_records;
-  uint64_t policy_l4_last_match_revision;
-  uint64_t policy_l4_last_match_rule_id;
   uint32_t policy_l4_subject_uid;
   uint32_t policy_l4_network_context;
   uint32_t policy_l4_ip_family;
@@ -195,8 +209,6 @@ typedef struct {
   uint32_t policy_l4_last_evaluation_result;
   uint32_t policy_l4_last_evaluation_verdict;
   uint32_t policy_l4_last_evaluation_device_direction;
-  /* S192 bounded matcher-view evidence extension.  These fields are appended
-   * so S191 consumers retain their existing prefix layout. */
   uint32_t policy_l4_view_active;
   uint32_t policy_l4_view_rule_count;
   uint32_t policy_l4_view_max_probes;
@@ -204,12 +216,8 @@ typedef struct {
   uint32_t policy_l4_view_last_match_probes;
   uint32_t policy_l4_view_last_match_candidate_count;
   uint32_t policy_l4_view_last_no_match_reason;
-  /* S192 typed-match/evaluation correlation keys. */
-  uint64_t policy_l4_typed_match_policy_key;
-  uint64_t policy_l4_typed_match_probe_key;
-  uint64_t policy_l4_last_evaluation_probe_key;
-  uint32_t product_graph_tun_io_worker_index;
-} sakamoto_product_status_t;
+  uint32_t reserved_tail;
+} sakamoto_product_diagnostics_t;
 
 /* Compile every consumer against the same layout, not just the bridge. */
 #if defined(__cplusplus)
@@ -219,8 +227,12 @@ static_assert(offsetof(sakamoto_product_status_t, generation) == 16U,
               "product status generation ABI changed");
 static_assert(offsetof(sakamoto_product_status_t, artifact_id) == 52U,
               "product status identity ABI changed");
-static_assert(sizeof(sakamoto_product_status_t) == 1808U,
+static_assert(sizeof(sakamoto_product_status_t) == 1160U,
               "product status ABI changed");
+static_assert(offsetof(sakamoto_product_diagnostics_t, generation) == 16U,
+              "product diagnostics generation ABI changed");
+static_assert(sizeof(sakamoto_product_diagnostics_t) == 784U,
+              "product diagnostics ABI changed");
 #else
 _Static_assert(sizeof(sakamoto_product_bytes_t) == 16U,
                "product bytes ABI changed");
@@ -228,8 +240,12 @@ _Static_assert(offsetof(sakamoto_product_status_t, generation) == 16U,
                "product status generation ABI changed");
 _Static_assert(offsetof(sakamoto_product_status_t, artifact_id) == 52U,
                "product status identity ABI changed");
-_Static_assert(sizeof(sakamoto_product_status_t) == 1808U,
+_Static_assert(sizeof(sakamoto_product_status_t) == 1160U,
                "product status ABI changed");
+_Static_assert(offsetof(sakamoto_product_diagnostics_t, generation) == 16U,
+               "product diagnostics generation ABI changed");
+_Static_assert(sizeof(sakamoto_product_diagnostics_t) == 784U,
+               "product diagnostics ABI changed");
 #endif
 
 /* Opaque to Rust and to all callers except the bridge implementation. */
@@ -259,6 +275,10 @@ uint32_t sakamoto_product_session_connect(
 uint32_t sakamoto_product_session_query(
     sakamoto_product_session_t *session, uint64_t expected_generation,
     sakamoto_product_status_t *out_status);
+
+uint32_t sakamoto_product_session_query_diagnostics(
+    sakamoto_product_session_t *session, uint64_t expected_generation,
+    sakamoto_product_diagnostics_t *out_diagnostics);
 
 uint32_t sakamoto_product_session_publish_network(
     sakamoto_product_session_t *session, uint64_t expected_generation,

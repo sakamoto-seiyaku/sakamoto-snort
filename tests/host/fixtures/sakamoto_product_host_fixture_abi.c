@@ -72,6 +72,12 @@ _Static_assert (offsetof (sakamoto_product_status_t, generation) == 16U,
                 "product status generation offset is part of the ABI");
 _Static_assert (offsetof (sakamoto_product_status_t, artifact_id) == 52U,
                 "product status identity offset is part of the ABI");
+_Static_assert (sizeof (sakamoto_product_status_t) == 1160U,
+                "product status size is part of the ABI");
+_Static_assert (offsetof (sakamoto_product_diagnostics_t, generation) == 16U,
+                "product diagnostics generation offset is part of the ABI");
+_Static_assert (sizeof (sakamoto_product_diagnostics_t) == 784U,
+                "product diagnostics size is part of the ABI");
 static int
 wait_fd (int fd, short events)
 {
@@ -338,6 +344,48 @@ sakamoto_product_session_query (sakamoto_product_session_t *session,
   else
     {
       code = exchange (session, SAKAMOTO_PRODUCT_WIRE_OP_QUERY, out_status);
+    }
+  (void) pthread_mutex_unlock (&session->mutex);
+  return code;
+}
+
+uint32_t
+sakamoto_product_session_query_diagnostics (
+  sakamoto_product_session_t *session, uint64_t expected_generation,
+  sakamoto_product_diagnostics_t *out_diagnostics)
+{
+  if (out_diagnostics == NULL)
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  sakamoto_product_diagnostics_reset (out_diagnostics, expected_generation);
+  if (session == NULL || expected_generation == 0U)
+    {
+      sakamoto_product_diagnostics_error (
+        out_diagnostics, SAKAMOTO_PRODUCT_INVALID_ARGUMENT,
+        "session and non-zero generation are required");
+      return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+    }
+  if (pthread_mutex_lock (&session->mutex) != 0)
+    {
+      sakamoto_product_diagnostics_error (out_diagnostics,
+                                          SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+                                          "cannot lock VAPI session");
+      return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+    }
+  uint32_t code;
+  if (!session->connected || expected_generation != session->generation)
+    {
+      sakamoto_product_diagnostics_reset (out_diagnostics, session->generation);
+      sakamoto_product_diagnostics_error (
+        out_diagnostics, SAKAMOTO_PRODUCT_STALE_HANDLE,
+        "session is retired or belongs to another generation");
+      code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+    }
+  else
+    {
+      sakamoto_product_diagnostics_error (
+        out_diagnostics, SAKAMOTO_PRODUCT_API_UNAVAILABLE,
+        "Packet Diagnostics are available only on a real VPP session");
+      code = SAKAMOTO_PRODUCT_API_UNAVAILABLE;
     }
   (void) pthread_mutex_unlock (&session->mutex);
   return code;

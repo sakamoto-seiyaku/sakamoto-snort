@@ -35,6 +35,56 @@ typedef struct {
   uint8_t core_ready;
   uint8_t adapter_available;
   uint8_t protection_running;
+  uint64_t vpn_tun_fd_attached;
+  uint32_t product_graph_worker_count;
+  uint32_t product_graph_vpp_worker_count;
+  uint32_t product_graph_tun_io_worker_index;
+  uint32_t product_graph_vpp_main_core;
+  uint32_t product_graph_vpp_worker0_thread_index;
+  uint32_t product_graph_vpp_worker0_core;
+  uint32_t product_graph_vpp_worker1_thread_index;
+  uint32_t product_graph_vpp_worker1_core;
+  uint32_t product_graph_vpp_owner_thread_index[62];
+  uint32_t product_graph_vpp_owner_core[62];
+  uint32_t product_graph_enabled;
+  uint32_t product_graph_accepting;
+  uint32_t product_graph_worker_layout_ready;
+  uint64_t policy_requested_revision;
+  uint64_t policy_active_revision;
+  uint64_t policy_generation;
+  uint64_t policy_snapshot_hash;
+  uint64_t policy_worker0_revision;
+  uint64_t policy_worker1_revision;
+  uint32_t policy_snapshot_empty;
+  uint32_t policy_default_pass;
+  uint32_t policy_gate_claim_count;
+  uint32_t policy_l4_rule_count;
+  uint32_t policy_last_apply_status_code;
+  uint32_t policy_mixed_revision;
+  uint32_t policy_artifact_match;
+  uint32_t policy_generation_match;
+  uint64_t policy_drop_records;
+  uint64_t policy_l4_match_records;
+  uint8_t artifact_id[96];
+  uint8_t api_identity[96];
+  uint8_t vpp_revision[48];
+  uint8_t policy_snapshot_identity[96];
+} vapi_payload_product_core_status_reply;
+typedef struct {
+  struct {
+    uint32_t client_index;
+    uint32_t context;
+    uint16_t _vl_msg_id;
+  } header;
+} vapi_msg_product_core_status;
+typedef vapi_error_e (*vapi_product_core_status_callback_t)(
+  vapi_ctx_t, void *, vapi_error_e, bool,
+  vapi_payload_product_core_status_reply *);
+typedef struct {
+  uint32_t retval;
+  uint32_t abi_version;
+  uint32_t api_version;
+  uint64_t generation;
   uint32_t root_nfqueue_queue_id;
   uint32_t root_nfqueue_queue_last;
   uint32_t root_nfqueue_lane_count;
@@ -70,7 +120,6 @@ typedef struct {
   uint64_t root_nfqueue_non_owner_bypasses;
   uint64_t root_nfqueue_duplicate_completion_drops;
   uint64_t root_nfqueue_stale_completion_drops;
-  uint64_t vpn_tun_fd_attached;
   uint64_t vpn_direct_udp4_socket_attached;
   uint64_t vpn_direct_udp4_protect_succeeded;
   uint64_t vpn_direct_udp4_bind_succeeded;
@@ -84,44 +133,17 @@ typedef struct {
   uint64_t vpn_tun_write_completions;
   uint64_t vpn_infrastructure_faults;
   uint64_t vpn_duplicate_or_stale_drops;
-  uint32_t product_graph_worker_count;
   uint64_t product_graph_hash_seed;
   uint32_t product_graph_handoff_credits;
-  uint32_t product_graph_vpp_worker_count;
-  uint32_t product_graph_tun_io_worker_index;
-  uint32_t product_graph_vpp_main_core;
   uint32_t product_graph_vpp_worker0_thread_index;
-  uint32_t product_graph_vpp_worker0_core;
-  uint32_t product_graph_vpp_worker1_thread_index;
-  uint32_t product_graph_vpp_worker1_core;
-  uint32_t product_graph_vpp_owner_thread_index[62];
-  uint32_t product_graph_vpp_owner_core[62];
-  uint32_t product_graph_enabled;
-  uint32_t product_graph_accepting;
-  uint32_t product_graph_worker_layout_ready;
   uint64_t product_graph_obligation_debt;
   uint64_t product_graph_buffer_debt;
   uint64_t product_graph_handoff_debt;
-  uint64_t policy_requested_revision;
-  uint64_t policy_active_revision;
-  uint64_t policy_generation;
-  uint64_t policy_snapshot_hash;
-  uint64_t policy_worker0_revision;
-  uint64_t policy_worker1_revision;
-  uint32_t policy_snapshot_empty;
-  uint32_t policy_default_pass;
-  uint32_t policy_gate_claim_count;
-  uint32_t policy_l4_rule_count;
-  uint32_t policy_last_apply_status_code;
-  uint32_t policy_mixed_revision;
-  uint32_t policy_artifact_match;
-  uint32_t policy_generation_match;
   uint32_t policy_gate_subject_uid;
   uint32_t policy_gate_network_context;
   uint8_t policy_gate_blocked;
   uint32_t policy_gate_reason_id;
   uint64_t policy_gate_rule_id;
-  uint64_t policy_drop_records;
   uint64_t policy_last_drop_revision;
   uint64_t policy_last_drop_rule_id;
   uint64_t policy_last_drop_completion_attempts;
@@ -134,7 +156,6 @@ typedef struct {
   uint32_t policy_last_drop_device_direction;
   uint64_t policy_l4_active_revision;
   uint64_t policy_l4_rule_id;
-  uint64_t policy_l4_match_records;
   uint64_t policy_l4_no_match_records;
   uint64_t policy_l4_last_match_revision;
   uint64_t policy_l4_last_match_rule_id;
@@ -168,21 +189,17 @@ typedef struct {
   uint64_t policy_l4_typed_match_policy_key;
   uint64_t policy_l4_typed_match_probe_key;
   uint64_t policy_l4_last_evaluation_probe_key;
-  uint8_t artifact_id[96];
-  uint8_t api_identity[96];
-  uint8_t vpp_revision[48];
-  uint8_t policy_snapshot_identity[96];
-} vapi_payload_product_core_status_reply;
+} vapi_payload_product_core_diagnostics_reply;
 typedef struct {
   struct {
     uint32_t client_index;
     uint32_t context;
     uint16_t _vl_msg_id;
   } header;
-} vapi_msg_product_core_status;
-typedef vapi_error_e (*vapi_product_core_status_callback_t)(
+} vapi_msg_product_core_diagnostics;
+typedef vapi_error_e (*vapi_product_core_diagnostics_callback_t)(
   vapi_ctx_t, void *, vapi_error_e, bool,
-  vapi_payload_product_core_status_reply *);
+  vapi_payload_product_core_diagnostics_reply *);
 typedef struct { int32_t retval; } vapi_payload_product_core_network_publish_reply;
 typedef struct {
   struct {
@@ -251,6 +268,10 @@ typedef struct __attribute__((__packed__)) {
 } vapi_msg_product_core_status_reply;
 typedef struct __attribute__((__packed__)) {
   vapi_type_msg_header1_t header;
+  vapi_payload_product_core_diagnostics_reply payload;
+} vapi_msg_product_core_diagnostics_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
   vapi_payload_product_core_observation_query_reply payload;
 } vapi_msg_product_core_observation_query_reply;
 typedef struct __attribute__((__packed__)) {
@@ -292,6 +313,8 @@ typedef struct __attribute__((__packed__)) {
   vapi_msg_id_t vapi_msg_id_product_core_rule_config_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_status; \
   vapi_msg_id_t vapi_msg_id_product_core_status_reply; \
+  vapi_msg_id_t vapi_msg_id_product_core_diagnostics; \
+  vapi_msg_id_t vapi_msg_id_product_core_diagnostics_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_network_publish; \
   vapi_msg_id_t vapi_msg_id_product_core_network_publish_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_root_stop; \
@@ -299,6 +322,8 @@ typedef struct __attribute__((__packed__)) {
 
 extern vapi_msg_id_t vapi_msg_id_product_core_status;
 extern vapi_msg_id_t vapi_msg_id_product_core_status_reply;
+extern vapi_msg_id_t vapi_msg_id_product_core_diagnostics;
+extern vapi_msg_id_t vapi_msg_id_product_core_diagnostics_reply;
 extern vapi_msg_id_t vapi_msg_id_product_core_network_publish;
 extern vapi_msg_id_t vapi_msg_id_product_core_network_publish_reply;
 extern vapi_msg_id_t vapi_msg_id_product_core_root_stop;
@@ -319,6 +344,10 @@ vapi_msg_product_core_status *vapi_alloc_product_core_status(vapi_ctx_t);
 vapi_error_e vapi_product_core_status(
   vapi_ctx_t, vapi_msg_product_core_status *,
   vapi_product_core_status_callback_t, void *);
+vapi_msg_product_core_diagnostics *vapi_alloc_product_core_diagnostics(vapi_ctx_t);
+vapi_error_e vapi_product_core_diagnostics(
+  vapi_ctx_t, vapi_msg_product_core_diagnostics *,
+  vapi_product_core_diagnostics_callback_t, void *);
 vapi_msg_product_core_network_publish *vapi_alloc_product_core_network_publish(vapi_ctx_t);
 vapi_error_e vapi_product_core_network_publish(vapi_ctx_t,
   vapi_msg_product_core_network_publish *, vapi_product_core_network_publish_callback_t, void *);
@@ -336,6 +365,8 @@ extern int sakamoto_test_callback_error;
 extern int sakamoto_test_null_reply;
 extern int sakamoto_test_reply_retval;
 extern int sakamoto_test_disconnect_error;
+extern int sakamoto_test_diagnostics_mode;
+extern int sakamoto_test_diagnostics_calls;
 
 #endif
 EOF
@@ -376,6 +407,8 @@ int sakamoto_test_rule_config_mode;
 int sakamoto_test_rule_config_calls;
 int sakamoto_test_root_stop_mode;
 int sakamoto_test_root_stop_calls;
+int sakamoto_test_diagnostics_mode;
+int sakamoto_test_diagnostics_calls;
 
 static void *test_message_alloc(size_t size)
 {
@@ -407,6 +440,8 @@ vapi_ctx_alloc (vapi_ctx_t *context)
   pending_requests = 0;
   vapi_msg_id_product_core_status = 100U;
   vapi_msg_id_product_core_status_reply = 101U;
+  vapi_msg_id_product_core_diagnostics = 102U;
+  vapi_msg_id_product_core_diagnostics_reply = 103U;
   vapi_msg_id_product_core_network_publish = 106U;
   vapi_msg_id_product_core_network_publish_reply = 107U;
   vapi_msg_id_product_core_root_stop = 108U;
@@ -441,6 +476,9 @@ vapi_is_msg_available (vapi_ctx_t context, vapi_msg_id_t type)
     return sakamoto_test_request_available != 0;
   if (type == vapi_msg_id_product_core_status_reply)
     return sakamoto_test_reply_available != 0;
+  if (type == vapi_msg_id_product_core_diagnostics
+      || type == vapi_msg_id_product_core_diagnostics_reply)
+    return sakamoto_test_diagnostics_mode != 1;
   if (type == vapi_msg_id_product_core_network_publish
       || type == vapi_msg_id_product_core_network_publish_reply)
     return true;
@@ -624,6 +662,52 @@ vapi_product_core_status (vapi_ctx_t context,
   return VAPI_OK;
 }
 
+vapi_msg_product_core_diagnostics *
+vapi_alloc_product_core_diagnostics (vapi_ctx_t context)
+{
+  (void) context;
+  if (sakamoto_test_diagnostics_mode == 2)
+    return NULL;
+  vapi_msg_product_core_diagnostics *message =
+    test_message_alloc (sizeof (vapi_msg_product_core_diagnostics));
+  if (message != NULL)
+    message->header._vl_msg_id = 8U;
+  return message;
+}
+
+vapi_error_e
+vapi_product_core_diagnostics (vapi_ctx_t context,
+                               vapi_msg_product_core_diagnostics *message,
+                               vapi_product_core_diagnostics_callback_t callback,
+                               void *callback_context)
+{
+  ++sakamoto_test_diagnostics_calls;
+  int mode = sakamoto_test_diagnostics_mode;
+  if (mode == 3)
+    return VAPI_EINVAL;
+  vapi_msg_free (context, message);
+  pending_requests = (mode == 4);
+  if (mode == 4)
+    return VAPI_OK;
+  if (mode == 5)
+    {
+      callback (context, callback_context, VAPI_OK, true, NULL);
+      return VAPI_OK;
+    }
+  vapi_payload_product_core_diagnostics_reply reply = {0};
+  reply.abi_version = 8U;
+  reply.api_version = 1U;
+  reply.generation = 77U;
+  reply.root_nfqueue_verdict_attempts = 42U;
+  reply.vpn_tun_ingress_packets = 19U;
+  reply.policy_l4_last_match_rule_id = 7001U;
+  reply.policy_l4_view_active = 1U;
+  reply.retval = (mode == 7) ? 23U : 0U;
+  callback (context, callback_context,
+            (mode == 6) ? VAPI_EINVAL : VAPI_OK, true, &reply);
+  return VAPI_OK;
+}
+
 vapi_msg_product_core_observation_query *vapi_alloc_product_core_observation_query(vapi_ctx_t context)
 { (void)context;return test_message_alloc(sizeof(vapi_msg_product_core_observation_query)); }
 vapi_error_e vapi_product_core_observation_query(vapi_ctx_t context,vapi_msg_product_core_observation_query *message,
@@ -686,6 +770,8 @@ extern int sakamoto_test_callback_error;
 extern int sakamoto_test_null_reply;
 extern int sakamoto_test_reply_retval;
 extern int sakamoto_test_disconnect_error;
+extern int sakamoto_test_diagnostics_mode;
+extern int sakamoto_test_diagnostics_calls;
 extern int sakamoto_test_network_send_calls;
 extern int sakamoto_test_network_omit_callback;
 extern int sakamoto_test_network_send_error;
@@ -695,6 +781,8 @@ extern int sakamoto_test_rule_config_mode;
 extern int sakamoto_test_rule_config_calls;
 extern int sakamoto_test_root_stop_mode;
 extern int sakamoto_test_root_stop_calls;
+extern int sakamoto_test_diagnostics_mode;
+extern int sakamoto_test_diagnostics_calls;
 static sakamoto_product_session_t **current_session;
 static int expect_retired(sakamoto_product_session_t *session);
 
@@ -714,6 +802,7 @@ reset_faults (void)
   sakamoto_test_network_send_error = 0;
   sakamoto_test_root_stop_mode = 0;
   sakamoto_test_rule_config_mode = 0;
+  sakamoto_test_diagnostics_mode = 0;
   // Transport dispatch failures now retire the session. Each independent
   // fault case starts with a new handle instead of reusing retired callbacks.
   if (current_session && *current_session) {
@@ -794,19 +883,23 @@ static int expect_retired(sakamoto_product_session_t *session)
   uint32_t stopped = 99;
   sakamoto_product_network_snapshot_t network = {.revision = 2};
   sakamoto_product_status_t status;
+  sakamoto_product_diagnostics_t diagnostics;
   sakamoto_product_rule_config_request_t request = {.schema = 1, .operation = 1};
   sakamoto_product_rule_config_status_t config;
   int sends = sakamoto_test_network_send_calls + sakamoto_test_send_calls
     + sakamoto_test_rule_config_calls
-    + sakamoto_test_root_stop_calls;
+    + sakamoto_test_root_stop_calls
+    + sakamoto_test_diagnostics_calls;
   if (sakamoto_product_session_publish_network(session, 77, &network) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || sakamoto_product_session_query(session, 77, &status) != SAKAMOTO_PRODUCT_STALE_HANDLE
+      || sakamoto_product_session_query_diagnostics(session, 77, &diagnostics) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || sakamoto_product_session_rule_config(session, 77, &request, &config) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || sakamoto_product_session_stop_root(session, 77, &stopped) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || stopped != 0
       || sends != sakamoto_test_network_send_calls + sakamoto_test_send_calls
         + sakamoto_test_rule_config_calls
-        + sakamoto_test_root_stop_calls) {
+        + sakamoto_test_root_stop_calls
+        + sakamoto_test_diagnostics_calls) {
     fprintf(stderr, "retired VAPI context admitted a subsequent generated request\n");
     return 1;
   }
@@ -1046,6 +1139,59 @@ main (void)
                                 "VPP status request returned retval=17",
                                 "VAPI query VPP retval") != 0)
     return 1;
+  reset_faults ();
+  const uint32_t diag_codes[] = {
+    SAKAMOTO_PRODUCT_OK,
+    SAKAMOTO_PRODUCT_API_UNAVAILABLE,
+    SAKAMOTO_PRODUCT_ALLOCATION_FAILED,
+    SAKAMOTO_PRODUCT_QUERY_FAILED,
+    SAKAMOTO_PRODUCT_QUERY_FAILED,
+    SAKAMOTO_PRODUCT_QUERY_FAILED,
+    SAKAMOTO_PRODUCT_QUERY_FAILED,
+    SAKAMOTO_PRODUCT_QUERY_FAILED,
+  };
+  sakamoto_product_diagnostics_t diagnostics;
+  if (sakamoto_product_session_query_diagnostics (NULL, 77U, &diagnostics)
+        != SAKAMOTO_PRODUCT_INVALID_ARGUMENT
+      || sakamoto_product_session_query_diagnostics (session, 0U, &diagnostics)
+        != SAKAMOTO_PRODUCT_INVALID_ARGUMENT
+      || sakamoto_product_session_query_diagnostics (session, 77U, NULL)
+        != SAKAMOTO_PRODUCT_INVALID_ARGUMENT
+      || sakamoto_product_session_query_diagnostics (session, 76U, &diagnostics)
+        != SAKAMOTO_PRODUCT_STALE_HANDLE)
+    {
+      fprintf (stderr, "diagnostics invalid-arg or generation check failed\n");
+      return 1;
+    }
+  for (unsigned mode = 0; mode < sizeof (diag_codes) / sizeof (diag_codes[0]); ++mode)
+    {
+      reset_faults ();
+      sakamoto_test_diagnostics_mode = (int) mode;
+      int before = sakamoto_test_diagnostics_calls;
+      code = sakamoto_product_session_query_diagnostics (session, 77U, &diagnostics);
+      if (code != diag_codes[mode]
+          || diagnostics.status_code != diag_codes[mode]
+          || sakamoto_test_diagnostics_calls - before != (mode != 1 && mode != 2))
+        {
+          fprintf (stderr, "diagnostics mode=%u code=%u status=%u calls=%d\n",
+                   mode, code, diagnostics.status_code,
+                   sakamoto_test_diagnostics_calls - before);
+          return 1;
+        }
+      if (mode == 0
+          && (diagnostics.abi_version != 8U || diagnostics.api_version != 1U
+              || diagnostics.generation != 77U
+              || diagnostics.root_nfqueue_verdict_attempts != 42U
+              || diagnostics.vpn_tun_ingress_packets != 19U
+              || diagnostics.policy_l4_last_match_rule_id != 7001U
+              || diagnostics.policy_l4_view_active != 1U))
+        {
+          fprintf (stderr, "diagnostics success fields mismatched\n");
+          return 1;
+        }
+      if ((mode == 3 || mode == 4) && expect_retired (session))
+        return 1;
+    }
   reset_faults ();
 
   sakamoto_test_disconnect_error = 99;

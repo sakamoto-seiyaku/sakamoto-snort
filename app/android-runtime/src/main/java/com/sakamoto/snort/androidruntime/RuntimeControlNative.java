@@ -1,19 +1,9 @@
 package com.sakamoto.snort.androidruntime;
 
-import java.nio.charset.StandardCharsets;
-
 /** JNI facade for the Rust-owned Product Core control session. */
 public final class RuntimeControlNative {
     public static final int CONTROL_ABI_VERSION = 1;
-    public static final int PRODUCT_ABI_VERSION = 7;
-    // Preserve the stable prefix count while making the extended tail explicit.
-    private static final int STATUS_VALUE_COUNT = 135;
-    private static final int STATUS_VIEW_VALUE_COUNT = 7;
-    private static final int STATUS_ASSOCIATION_VALUE_COUNT = 3;
-    private static final int STATUS_WIRE_VALUE_COUNT =
-            STATUS_VALUE_COUNT + STATUS_VIEW_VALUE_COUNT
-                    + STATUS_ASSOCIATION_VALUE_COUNT + 3;
-    private static final int CONNECT_VALUE_COUNT = STATUS_WIRE_VALUE_COUNT + 1;
+    public static final int PRODUCT_ABI_VERSION = 8;
     private static final boolean LOADED;
 
     static {
@@ -38,12 +28,12 @@ public final class RuntimeControlNative {
             return Session.unavailable(generation);
         }
         try {
-            String[] values = nativeConnect(apiSocket, generation);
-            if (values == null || values.length < CONNECT_VALUE_COUNT) {
+            long[] handleOut = new long[1];
+            Status status = nativeConnect(apiSocket, generation, handleOut);
+            if (status == null) {
                 return Session.unavailable(generation);
             }
-            long handle = parseLong(values[0], 0L);
-            return new Session(handle, generation, parseStatus(values, 1));
+            return new Session(handleOut[0], generation, status);
         } catch (RuntimeException error) {
             return Session.unavailable(generation);
         }
@@ -51,259 +41,86 @@ public final class RuntimeControlNative {
 
     /**
      * Compatibility entry point for old supervisor call sites. It never
-     * invokes native code without an explicit generation; the next lifecycle
-     * slice migrates those call sites to connect(apiSocket, generation).
+     * invokes native code without an explicit generation; callers must use
+     * {@link #connect(String, long)}.
      */
     @Deprecated
     public static Status query(String apiSocket) {
         return Status.unavailable();
     }
 
-    private static Status parseStatus(String[] values, int offset) {
-        // Prefix-only callers may still hand this parser the stable prefix while a
-        // new native session always enforces STATUS_WIRE_VALUE_COUNT above.
-        if (values == null || values.length < offset + STATUS_VALUE_COUNT) {
-            return Status.unavailable();
+    /** Typed JNI factory for compact Runtime Health (ABI 8). */
+    public static Status fromNative(
+            int abiVersion, int apiVersion, int code, long generation,
+            boolean coreReady, boolean adapterAvailable, boolean protectionRunning,
+            boolean pluginLoaded, boolean vapiHandleLive, boolean generationLive,
+            String artifactId, String apiIdentity, String vppRevision, String errorDetail,
+            long vpnTunFdAttached,
+            int productGraphWorkerCount, int productGraphVppWorkerCount,
+            int productGraphTunIoWorkerIndex, int productGraphVppMainCore,
+            int productGraphVppWorker0Core,
+            int productGraphVppWorker1ThreadIndex, int productGraphVppWorker1Core,
+            int[] productGraphVppOwnerCores, int[] productGraphVppOwnerThreadIndexes,
+            int productGraphEnabled, int productGraphAccepting,
+            int productGraphWorkerLayoutReady,
+            long policyRequestedRevision, long policyActiveRevision,
+            long policyGeneration, long policySnapshotHash,
+            long policyWorker0Revision, long policyWorker1Revision,
+            boolean policySnapshotEmpty, boolean policyDefaultPass,
+            int policyGateClaimCount, int policyL4RuleCount,
+            int policyLastApplyStatusCode,
+            boolean policyMixedRevision, boolean policyArtifactMatch,
+            boolean policyGenerationMatch,
+            String policySnapshotIdentity,
+            long policyDropRecords, long policyL4MatchRecords) {
+        if (!validOwnerIds(productGraphVppOwnerCores, productGraphWorkerCount, code == 0)
+                || !validOwnerIds(productGraphVppOwnerThreadIndexes, productGraphWorkerCount, code == 0)) {
+            return Status.unavailable(generation);
         }
-        try {
-            Status status = new Status(
-                    parseInt(values[offset + 12], -1),
-                    parseInt(values[offset + 13], -1),
-                    parseInt(values[offset + 0], -1),
-                    parseInt(values[offset + 0], -1),
-                    parseLong(values[offset + 1], -1L),
-                    parseBoolean(values[offset + 2]),
-                    parseBoolean(values[offset + 3]),
-                    parseBoolean(values[offset + 4]),
-                    parseBoolean(values[offset + 5]),
-                    parseBoolean(values[offset + 6]),
-                    parseBoolean(values[offset + 7]),
-                    values[offset + 8],
-                    values[offset + 9],
-                    values[offset + 10],
-                    values[offset + 11],
-                    "", "",
-                    parseLongAt(values, offset + 142, 0L),
-                    parseLongAt(values, offset + 143, 0L),
-                    parseLongAt(values, offset + 144, 0L),
-                    parseIntAt(values, offset + 145, -1),
-                    parseInt(values[offset + 14], 0),
-                    parseInt(values[offset + 15], 0),
-                    parseInt(values[offset + 16], 0),
-                    parseInt(values[offset + 17], 0),
-                    parseLong(values[offset + 18], 0L),
-                    parseLong(values[offset + 19], 0L),
-                    parseLong(values[offset + 20], 0L),
-                    parseLong(values[offset + 21], 0L),
-                    parseLong(values[offset + 22], 0L),
-                    parseLong(values[offset + 23], 0L),
-                    parseLong(values[offset + 24], 0L),
-                    parseLong(values[offset + 25], 0L),
-                    parseLong(values[offset + 26], 0L),
-                    parseLong(values[offset + 27], 0L),
-                    parseLong(values[offset + 28], 0L),
-                    parseLong(values[offset + 29], 0L),
-                    parseLong(values[offset + 30], 0L),
-                    parseLong(values[offset + 31], 0L),
-                    parseLong(values[offset + 32], 0L),
-                    parseLong(values[offset + 33], 0L),
-                    parseInt(values[offset + 34], 0),
-                    parseInt(values[offset + 35], 0),
-                    parseInt(values[offset + 36], 0),
-                    parseInt(values[offset + 37], 0),
-                    parseInt(values[offset + 38], 0),
-                    parseInt(values[offset + 39], 0),
-                    parseInt(values[offset + 40], 0),
-                    parseLong(values[offset + 41], 0L),
-                    parseLong(values[offset + 42], 0L),
-                    parseLong(values[offset + 43], 0L),
-                    parseLong(values[offset + 44], 0L),
-                    parseLong(values[offset + 45], 0L),
-                    parseLong(values[offset + 46], 0L),
-                    parseLong(values[offset + 47], 0L),
-                    parseLong(values[offset + 48], 0L),
-                    parseLong(values[offset + 49], 0L),
-                    parseLong(values[offset + 50], 0L),
-                    parseLong(values[offset + 51], 0L),
-                    parseLong(values[offset + 52], 0L),
-                    parseLong(values[offset + 53], 0L),
-                    parseLong(values[offset + 54], 0L),
-                    parseLong(values[offset + 55], 0L),
-                    parseLong(values[offset + 56], 0L),
-                    parseLong(values[offset + 57], 0L),
-                    parseLong(values[offset + 58], 0L),
-                    parseLong(values[offset + 59], 0L),
-                    parseLong(values[offset + 60], 0L),
-                    parseLong(values[offset + 61], 0L),
-                    parseLong(values[offset + 62], 0L),
-                    parseInt(values[offset + 63], 0),
-                    parseLong(values[offset + 64], 0L),
-                    parseInt(values[offset + 65], 0),
-                    parseInt(values[offset + 66], 0),
-                    parseInt(values[offset + 67], -1),
-                    parseInt(values[offset + 68], -1),
-                    parseInt(values[offset + 69], -1),
-                    parseInt(values[offset + 70], -1),
-                    parseInt(values[offset + 71], -1),
-                    parseInt(values[offset + 72], 0),
-                    parseInt(values[offset + 73], 0),
-                    parseInt(values[offset + 74], 0),
-                    parseLong(values[offset + 75], 0L),
-                    parseLong(values[offset + 76], 0L),
-                    parseLong(values[offset + 77], 0L),
-                    parseLong(values[offset + 78], 0L),
-                    parseLong(values[offset + 79], 0L),
-                    parseLong(values[offset + 80], 0L),
-                    parseLong(values[offset + 81], 0L),
-                    parseLong(values[offset + 82], 0L),
-                    parseLong(values[offset + 83], 0L),
-                    parseBoolean(values[offset + 84]),
-                    parseBoolean(values[offset + 85]),
-                    parseInt(values[offset + 86], 0),
-                    parseInt(values[offset + 87], 0),
-                    parseInt(values[offset + 88], 0),
-                    parseBoolean(values[offset + 89]),
-                    parseBoolean(values[offset + 90]),
-                    parseBoolean(values[offset + 91]),
-                    values[offset + 92],
-                    parseInt(values[offset + 93], 0),
-                    parseInt(values[offset + 94], 0),
-                    parseBoolean(values[offset + 95]),
-                    parseInt(values[offset + 96], 0),
-                    parseLong(values[offset + 97], 0L),
-                    parseLong(values[offset + 98], 0L),
-                    parseLong(values[offset + 99], 0L),
-                    parseLong(values[offset + 100], 0L),
-                    parseLong(values[offset + 101], 0L),
-                    parseInt(values[offset + 102], 0),
-                    parseInt(values[offset + 103], 0),
-                    parseInt(values[offset + 104], 0),
-                    parseInt(values[offset + 105], 0),
-                    parseInt(values[offset + 106], 0),
-                    parseBoolean(values[offset + 107]),
-                    parseInt(values[offset + 108], 0),
-                    parseLong(values[offset + 109], 0L),
-                    parseLong(values[offset + 110], 0L),
-                    parseLong(values[offset + 111], 0L),
-                    parseLong(values[offset + 112], 0L),
-                    parseLong(values[offset + 113], 0L),
-                    parseLong(values[offset + 114], 0L),
-                    parseInt(values[offset + 115], 0),
-                    parseInt(values[offset + 116], 0),
-                    parseInt(values[offset + 117], 0),
-                    parseInt(values[offset + 118], 0),
-                    parseInt(values[offset + 119], 0),
-                    parseInt(values[offset + 120], 0),
-                    parseInt(values[offset + 121], 0),
-                    parseInt(values[offset + 122], 0),
-                    parseInt(values[offset + 123], 0),
-                    parseInt(values[offset + 124], 0),
-                    parseInt(values[offset + 125], 0),
-                    parseInt(values[offset + 126], 0),
-                    parseInt(values[offset + 127], 0),
-                    parseInt(values[offset + 128], 0),
-                    parseInt(values[offset + 129], 0),
-                    parseInt(values[offset + 130], 0),
-                    parseInt(values[offset + 131], 0),
-                    parseInt(values[offset + 132], 0),
-                    parseInt(values[offset + 133], 0),
-                    parseInt(values[offset + 134], 0),
-                    parseIntAt(values, offset + 135, 0),
-                    parseIntAt(values, offset + 136, 0),
-                    parseIntAt(values, offset + 137, 0),
-                    parseIntAt(values, offset + 138, 0),
-                    parseIntAt(values, offset + 139, 0),
-                    parseIntAt(values, offset + 140, 0),
-                    parseIntAt(values, offset + 141, 0));
-            if (values.length > offset + 146) {
-                status.productGraphVppOwnerCores = parseOwnerIds(
-                        values[offset + 146], status.productGraphWorkerCount);
-                if (status.productGraphVppOwnerCores == null) return Status.unavailable();
-            }
-            if (values.length > offset + 147) {
-                status.productGraphVppOwnerThreadIndexes = parseOwnerIds(
-                        values[offset + 147], status.productGraphWorkerCount);
-                if (status.productGraphVppOwnerThreadIndexes == null)
-                    return Status.unavailable();
-            }
-            return status;
-        } catch (RuntimeException error) {
-            return Status.unavailable();
+        int productGraphVppWorker0ThreadIndex = productGraphVppOwnerThreadIndexes.length > 0
+                ? productGraphVppOwnerThreadIndexes[0] : -1;
+        return new Status(
+                abiVersion, apiVersion, code, code, generation,
+                coreReady, adapterAvailable, protectionRunning,
+                pluginLoaded, vapiHandleLive, generationLive,
+                artifactId, apiIdentity, vppRevision, errorDetail, "", "",
+                vpnTunFdAttached,
+                productGraphWorkerCount, productGraphVppWorkerCount,
+                productGraphTunIoWorkerIndex, productGraphVppMainCore,
+                productGraphVppWorker0ThreadIndex, productGraphVppWorker0Core,
+                productGraphVppWorker1ThreadIndex, productGraphVppWorker1Core,
+                productGraphVppOwnerCores, productGraphVppOwnerThreadIndexes,
+                productGraphEnabled, productGraphAccepting,
+                productGraphWorkerLayoutReady,
+                policyRequestedRevision, policyActiveRevision,
+                policyGeneration, policySnapshotHash,
+                policyWorker0Revision, policyWorker1Revision,
+                policySnapshotEmpty, policyDefaultPass,
+                policyGateClaimCount, policyL4RuleCount,
+                policyLastApplyStatusCode,
+                policyMixedRevision, policyArtifactMatch,
+                policyGenerationMatch,
+                policySnapshotIdentity,
+                policyDropRecords, policyL4MatchRecords);
+    }
+
+    private static boolean validOwnerIds(int[] values, int owners, boolean requireNonNegative) {
+        if (values == null || owners < 0
+                || owners > WorkerCpuPlacement.PINNED_VPP_MAX_WORKERS
+                || values.length != owners) {
+            return false;
         }
-    }
-
-    private static int[] parseOwnerIds(String encoded, int owners) {
-        if (encoded == null || owners < 0
-                || owners > WorkerCpuPlacement.PINNED_VPP_MAX_WORKERS) return null;
-        if (owners == 0) return encoded.isEmpty() ? new int[0] : null;
-        if (encoded.isEmpty()) return null;
-        String[] parts = encoded.split(",", -1);
-        if (parts.length != owners) return null;
-        int[] actual = new int[parts.length];
-        for (int i = 0; i < parts.length; i++) {
-            actual[i] = parseInt(parts[i], -1);
-            if (actual[i] < 0) return null;
-        }
-        return actual;
-    }
-
-    private static int parseInt(String value, int fallback) {
-        try {
-            long parsed = Long.parseLong(value);
-            if (parsed < Integer.MIN_VALUE || parsed > 0xffffffffL) {
-                return fallback;
-            }
-            return (int) parsed;
-        } catch (Exception ignored) {
-            return fallback;
-        }
-    }
-
-    private static int parseIntAt(String[] values, int index, int fallback) {
-        return values != null && index >= 0 && index < values.length
-                ? parseInt(values[index], fallback) : fallback;
-    }
-
-    private static long parseLongAt(String[] values, int index, long fallback) {
-        return values != null && index >= 0 && index < values.length
-                ? parseLong(values[index], fallback) : fallback;
-    }
-
-    static byte[] encodeControlStatus(String statusJson, Status nativeStatus) {
-        // JNI sends unsigned decimal; Java int/long store the same bits.
-        // Emit JSON numbers directly so the Rust bridge gets exact u32/u64 values.
-        if (statusJson == null || !statusJson.endsWith("}")) {
-            throw new IllegalArgumentException("control status JSON must end with }");
-        }
-        return (statusJson.substring(0, statusJson.length() - 1)
-                + ",\"policy_active_revision\":" + (nativeStatus == null ? "null"
-                        : Long.toUnsignedString(nativeStatus.policyActiveRevision))
-                + ",\"policy_effective_rules\":" + (nativeStatus == null ? "null"
-                        : Integer.toUnsignedString(nativeStatus.policyL4RuleCount))
-                + ",\"logical_hits\":" + (nativeStatus == null ? "null"
-                        : Long.toUnsignedString(nativeStatus.policyL4MatchRecords))
-                + ",\"actual_drops\":" + (nativeStatus == null ? "null"
-                        : Long.toUnsignedString(nativeStatus.policyDropRecords))
-                + "}").getBytes(StandardCharsets.UTF_8);
-    }
-
-    private static long parseLong(String value, long fallback) {
-        try {
-            return Long.parseLong(value);
-        } catch (Exception ignored) {
-            try {
-                return Long.parseUnsignedLong(value);
-            } catch (Exception ignoredAgain) {
-                return fallback;
+        if (requireNonNegative) {
+            for (int value : values) {
+                if (value < 0) {
+                    return false;
+                }
             }
         }
+        return true;
     }
 
-    private static boolean parseBoolean(String value) {
-        return "1".equals(value) || "true".equalsIgnoreCase(value);
-    }
-
-    private static native String[] nativeConnect(String apiSocket, long generation);
+    private static native Status nativeConnect(String apiSocket, long generation, long[] handleOut);
     private static native byte[] nativeObservationQuery(long handle, long generation, int operation);
     private static native byte[] nativeObservationPageQuery(long handle, long generation, int operation, int cursor);
     private static native byte[] nativeObservationSavedQuery(String storePath);
@@ -315,7 +132,7 @@ public final class RuntimeControlNative {
                 : new String(reply, java.nio.charset.StandardCharsets.UTF_8);
     }
 
-    private static native String[] nativeQuery(long handle, long generation);
+    private static native Status nativeQuery(long handle, long generation);
     private static native int nativeObservationStart(long handle, long generation, String storePath,
             long bootCount);
 
@@ -349,23 +166,44 @@ public final class RuntimeControlNative {
         if (server != 0L) nativeControlShutdown(server);
     }
 
-    static byte[] dispatchOfflineControl(String store, byte[] input, boolean status) {
-        return nativeControlDispatch(0L, 0L, store, input, status);
+    static byte[] dispatchOfflineControl(String store, byte[] input) {
+        return LOADED ? nativeControlDispatch(0L, 0L, store, input) : null;
+    }
+
+    static byte[] offlineControlStatus(String profile, String state, long statusGeneration,
+            String health, boolean protectionRunning, String errorCode, String errorMessage) {
+        return LOADED ? nativeControlStatus(0L, 0L, profile, state, statusGeneration,
+                health, protectionRunning, errorCode, errorMessage) : null;
     }
 
     private static native long nativeControlStart(String path, ControlDispatcher dispatcher);
     private static native void nativeControlShutdown(long server);
     private static native byte[] nativeControlDispatch(long handle, long generation, String store,
-            byte[] input, boolean status);
+            byte[] input);
+    private static native byte[] nativeControlStatus(long handle, long generation,
+            String profile, String state, long statusGeneration,
+            String health, boolean protectionRunning,
+            String errorCode, String errorMessage);
 
     public static final class Session implements AutoCloseable {
         // The socket never owns or caches nativeHandle. This monitor also
         // covers every existing JNI caller and closeAndGetStatus().
-        synchronized byte[] dispatchControl(long snapshotGeneration, String store,
-                byte[] input, boolean status) {
-            if (nativeHandle == 0L || generation != snapshotGeneration)
-                return dispatchOfflineControl(store, input, status);
-            return nativeControlDispatch(nativeHandle, generation, store, input, status);
+        synchronized byte[] dispatchControl(long snapshotGeneration, String store, byte[] input) {
+            if (!LOADED || nativeHandle == 0L || generation != snapshotGeneration)
+                return dispatchOfflineControl(store, input);
+            return nativeControlDispatch(nativeHandle, generation, store, input);
+        }
+
+        synchronized byte[] controlStatus(long snapshotGeneration,
+                String profile, String state, long statusGeneration,
+                String health, boolean protectionRunning,
+                String errorCode, String errorMessage) {
+            if (!LOADED || nativeHandle == 0L || generation != snapshotGeneration) {
+                return offlineControlStatus(profile, state, statusGeneration,
+                        health, protectionRunning, errorCode, errorMessage);
+            }
+            return nativeControlStatus(nativeHandle, generation, profile, state, statusGeneration,
+                    health, protectionRunning, errorCode, errorMessage);
         }
 
         /** Supervisor only: 0 draining, 1 native lanes closed, negative error.
@@ -467,9 +305,9 @@ public final class RuntimeControlNative {
                 return lastStatus;
             }
             try {
-                Status status = parseStatus(nativeQuery(nativeHandle, generation), 0);
-                lastStatus = status;
-                return status;
+                Status status = nativeQuery(nativeHandle, generation);
+                lastStatus = status == null ? Status.unavailable(generation) : status;
+                return lastStatus;
             } catch (RuntimeException error) {
                 lastStatus = Status.unavailable(generation);
                 return lastStatus;
@@ -510,6 +348,7 @@ public final class RuntimeControlNative {
         }
     }
 
+    /** Compact Runtime Health payload projected from VPP ABI 8. */
     public static final class Status {
         public final int abiVersion;
         public final int apiVersion;
@@ -525,58 +364,8 @@ public final class RuntimeControlNative {
         public final String apiIdentity;
         public final String vppRevision;
         public final String errorDetail;
-        public final int rootNfqueueQueueId;
-        public final int rootNfqueueQueueLast;
-        public final int rootNfqueueLaneCount;
-        public final int rootNfqueueReadyLaneMask;
-        public final long rootNfqueueGeneration;
-        public final long rootNfqueueVerdictAttempts;
-        public final long rootNfqueueInternalSettlements;
-        public final long rootNfqueueBufferReturns;
-        public final long rootNfqueueOriginLocalCompletions;
-        public final long rootNfqueueOriginRemoteCompletions;
-        public final long rootNfqueueLane0VerdictAttempts;
-        public final long rootNfqueueLane1VerdictAttempts;
-        public final long rootNfqueueInputPackets;
-        public final long rootNfqueueOutputPackets;
-        public final long rootNfqueueIpv4Packets;
-        public final long rootNfqueueIpv6Packets;
-        public final long rootNfqueueTcpPackets;
-        public final long rootNfqueueUdpPackets;
-        public final long rootNfqueueUidKnownPackets;
-        public final long rootNfqueueUidUnknownPackets;
-        public final int rootNfqueueLastIpFamily;
-        public final int rootNfqueueLastProtocol;
-        public final int rootNfqueueLastHook;
-        public final int rootNfqueueLastUidKnown;
-        public final int rootNfqueueLastUid;
-        public final int rootNfqueueLastQueueId;
-        public final int rootNfqueueLastPacketId;
-        public final long rootNfqueueVerdictSucceeded;
-        public final long rootNfqueueVerdictFailedDefinite;
-        public final long rootNfqueueVerdictOutcomeUnknown;
-        public final long rootNfqueueIngressIdentityMissing;
-        public final long rootNfqueueGraphSubmitFailOpens;
-        public final long rootNfqueueNonOwnerBypasses;
-        public final long rootNfqueueDuplicateCompletionDrops;
-        public final long rootNfqueueStaleCompletionDrops;
         public final long vpnTunFdAttached;
-        public final long vpnDirectUdp4SocketAttached;
-        public final long vpnDirectUdp4ProtectSucceeded;
-        public final long vpnDirectUdp4BindSucceeded;
-        public final long vpnTunIngressPackets;
-        public final long vpnTunUdp4TunOriginPackets;
-        public final long vpnFlowStackAdmissions;
-        public final long vpnDirectUdp4SendSucceeded;
-        public final long vpnDirectUdp4TransportFailed;
-        public final long vpnFlowStackReturnPackets;
-        public final long vpnFlowStackReturnProvenancePackets;
-        public final long vpnTunWriteCompletions;
-        public final long vpnInfrastructureFaults;
-        public final long vpnDuplicateOrStaleDrops;
         public final int productGraphWorkerCount;
-        public final long productGraphHashSeed;
-        public final int productGraphHandoffCredits;
         public final int productGraphVppWorkerCount;
         /** Logical VPP worker position, or -1 when this runtime has no TUN lane. */
         public final int productGraphTunIoWorkerIndex;
@@ -590,9 +379,6 @@ public final class RuntimeControlNative {
         public final int productGraphEnabled;
         public final int productGraphAccepting;
         public final int productGraphWorkerLayoutReady;
-        public final long productGraphObligationDebt;
-        public final long productGraphBufferDebt;
-        public final long productGraphHandoffDebt;
         public final long policyRequestedRevision;
         public final long policyActiveRevision;
         public final long policyGeneration;
@@ -608,63 +394,23 @@ public final class RuntimeControlNative {
         public final boolean policyArtifactMatch;
         public final boolean policyGenerationMatch;
         public final String policySnapshotIdentity;
-        public final int policyGateSubjectUid;
-        public final int policyGateNetworkContext;
-        public final boolean policyGateBlocked;
-        public final int policyGateReasonId;
-        public final long policyGateRuleId;
         public final long policyDropRecords;
-        public final long policyLastDropRevision;
-        public final long policyLastDropRuleId;
-        public final long policyLastDropCompletionAttempts;
-        public final int policyLastDropUid;
-        public final int policyLastDropNetworkContext;
-        public final int policyLastDropReasonId;
-        public final int policyLastDropVerdict;
-        public final int policyLastDropWinner;
-        public final boolean policyLastDropUidKnown;
-        public final int policyLastDropDeviceDirection;
-        public final long policyL4ActiveRevision;
-        public final long policyL4RuleId;
         public final long policyL4MatchRecords;
-        public final long policyL4NoMatchRecords;
-        public final long policyL4LastMatchRevision;
-        public final long policyL4LastMatchRuleId;
-        public final int policyL4SubjectUid;
-        public final int policyL4NetworkContext;
-        public final int policyL4IpFamily;
-        public final int policyL4IpProtocol;
-        public final int policyL4Direction;
-        public final int policyL4Action;
-        public final int policyL4Priority;
-        public final int policyL4Order;
-        public final int policyL4ReasonId;
-        public final int policyL4LastMatchUid;
-        public final int policyL4LastMatchNetworkContext;
-        public final int policyL4LastMatchReasonId;
-        public final int policyL4LastMatchVerdict;
-        public final int policyL4LastMatchWinner;
-        public final int policyL4LastMatchUidKnown;
-        public final int policyL4LastMatchDeviceDirection;
-        public final int policyL4LastMatchAction;
-        public final int policyL4LastEvaluationResult;
-        public final int policyL4LastEvaluationVerdict;
-        public final int policyL4LastEvaluationDeviceDirection;
-        public final int policyL4ViewActive;
-        public final int policyL4ViewRuleCount;
-        public final int policyL4ViewMaxProbes;
-        public final int policyL4ViewLastMatchWinnerRank;
-        public final int policyL4ViewLastMatchProbes;
-        public final int policyL4ViewLastMatchCandidateCount;
-        public final int policyL4ViewLastNoMatchReason;
-        public final long policyL4TypedMatchPolicyKey;
-        public final long policyL4TypedMatchProbeKey;
-        public final long policyL4LastEvaluationProbeKey;
 
         /*
-         * These aliases keep the old health evaluator source-compatible until
-         * the lifecycle tracer adopts the Product Core fields above. They are
-         * never populated by the retired version-query native path.
+         * Zero-default legacy compatibility fields kept only so untouched
+         * AndroidManagementCommands (retired in SAKAMOTO-374) compiles without
+         * carrying packet diagnostics over VPP ABI 8 or JNI.
+         */
+        public final long policyL4LastMatchRevision = 0L;
+        public final long policyL4LastMatchRuleId = 0L;
+        public final int policyL4LastMatchAction = 0;
+        public final int policyL4LastEvaluationResult = 0;
+        public final int policyL4LastEvaluationVerdict = 0;
+
+        /*
+         * Legacy health evaluator aliases kept source-compatible with
+         * VppHealthHandshake.
          */
         public final int controlAbiVersion;
         public final int transportCode;
@@ -675,162 +421,46 @@ public final class RuntimeControlNative {
         public final String buildDirectory;
 
         public Status(int abiVersion, int apiVersion, int code, int legacyVppRetval,
-                       long generation, boolean coreReady, boolean adapterAvailable,
-                       boolean protectionRunning, boolean pluginLoaded,
-                       boolean vapiHandleLive, boolean generationLive,
-                       String artifactId, String apiIdentity, String vppRevision,
-                       String errorDetail, String program, String version) {
+                      long generation, boolean coreReady, boolean adapterAvailable,
+                      boolean protectionRunning, boolean pluginLoaded,
+                      boolean vapiHandleLive, boolean generationLive,
+                      String artifactId, String apiIdentity, String vppRevision,
+                      String errorDetail, String program, String version) {
             this(abiVersion, apiVersion, code, legacyVppRetval, generation,
                     coreReady, adapterAvailable, protectionRunning, pluginLoaded,
                     vapiHandleLive, generationLive, artifactId, apiIdentity,
-                    vppRevision, errorDetail, program, version, 0L, 0L, 0L, -1,
-                    0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                    0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                    0, 0, 0, 0, 0, 0, 0,
-                    0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                    0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                    0L, 0L, 0L, 0L, 0L, 0L,
-                    0, 0L, 0, 0, -1, -1, -1, -1, -1,
-                    0, 0, 0, 0L, 0L, 0L,
+                    vppRevision, errorDetail, program, version,
+                    0L, 0, 0, -1, -1, -1, -1, -1, -1,
+                    null, null, 0, 0, 0,
                     0L, 0L, 0L, 0L, 0L, 0L,
                     false, false, 0, 0, 0, false, false, false, "",
-                    0, 0, false, 0, 0L, 0L, 0L, 0L, 0L,
-                    0, 0, 0, 0, 0, false, 0,
-                    0L, 0L, 0L, 0L, 0L, 0L,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                    0L, 0L);
         }
 
         public Status(int abiVersion, int apiVersion, int code, int legacyVppRetval,
-                       long generation, boolean coreReady, boolean adapterAvailable,
-                       boolean protectionRunning, boolean pluginLoaded,
-                       boolean vapiHandleLive, boolean generationLive,
-                       String artifactId, String apiIdentity, String vppRevision,
-                       String errorDetail, String program, String version,
-                       long policyL4TypedMatchPolicyKey,
-                       long policyL4TypedMatchProbeKey,
-                       long policyL4LastEvaluationProbeKey,
-                       int productGraphTunIoWorkerIndex,
-                       int rootNfqueueQueueId, int rootNfqueueQueueLast,
-                       int rootNfqueueLaneCount, int rootNfqueueReadyLaneMask,
-                       long rootNfqueueGeneration,
-                       long rootNfqueueVerdictAttempts,
-                       long rootNfqueueInternalSettlements,
-                       long rootNfqueueBufferReturns,
-                       long rootNfqueueOriginLocalCompletions,
-                       long rootNfqueueOriginRemoteCompletions,
-                       long rootNfqueueLane0VerdictAttempts,
-                       long rootNfqueueLane1VerdictAttempts,
-                       long rootNfqueueInputPackets,
-                       long rootNfqueueOutputPackets,
-                       long rootNfqueueIpv4Packets,
-                       long rootNfqueueIpv6Packets,
-                       long rootNfqueueTcpPackets,
-                       long rootNfqueueUdpPackets,
-                       long rootNfqueueUidKnownPackets,
-                       long rootNfqueueUidUnknownPackets,
-                       int rootNfqueueLastIpFamily,
-                       int rootNfqueueLastProtocol,
-                       int rootNfqueueLastHook,
-                       int rootNfqueueLastUidKnown,
-                       int rootNfqueueLastUid,
-                       int rootNfqueueLastQueueId,
-                       int rootNfqueueLastPacketId,
-                       long rootNfqueueVerdictSucceeded,
-                       long rootNfqueueVerdictFailedDefinite,
-                       long rootNfqueueVerdictOutcomeUnknown,
-                       long rootNfqueueIngressIdentityMissing,
-                       long rootNfqueueGraphSubmitFailOpens,
-                       long rootNfqueueNonOwnerBypasses,
-                       long rootNfqueueDuplicateCompletionDrops,
-                       long rootNfqueueStaleCompletionDrops,
-                       long vpnTunFdAttached,
-                       long vpnDirectUdp4SocketAttached,
-                       long vpnDirectUdp4ProtectSucceeded,
-                       long vpnDirectUdp4BindSucceeded,
-                       long vpnTunIngressPackets,
-                       long vpnTunUdp4TunOriginPackets,
-                       long vpnFlowStackAdmissions,
-                       long vpnDirectUdp4SendSucceeded,
-                       long vpnDirectUdp4TransportFailed,
-                       long vpnFlowStackReturnPackets,
-                       long vpnFlowStackReturnProvenancePackets,
-                       long vpnTunWriteCompletions,
-                       long vpnInfrastructureFaults,
-                       long vpnDuplicateOrStaleDrops,
-                       int productGraphWorkerCount,
-                       long productGraphHashSeed,
-                       int productGraphHandoffCredits,
-                       int productGraphVppWorkerCount,
-                       int productGraphVppMainCore,
-                       int productGraphVppWorker0ThreadIndex,
-                       int productGraphVppWorker0Core,
-                       int productGraphVppWorker1ThreadIndex,
-                       int productGraphVppWorker1Core,
-                       int productGraphEnabled,
-                       int productGraphAccepting,
-                       int productGraphWorkerLayoutReady,
-                       long productGraphObligationDebt,
-                       long productGraphBufferDebt,
-                       long productGraphHandoffDebt,
-                       long policyRequestedRevision,
-                       long policyActiveRevision,
-                       long policyGeneration,
-                       long policySnapshotHash,
-                       long policyWorker0Revision,
-                       long policyWorker1Revision,
-                       boolean policySnapshotEmpty,
-                       boolean policyDefaultPass,
-                       int policyGateClaimCount,
-                       int policyL4RuleCount,
-                       int policyLastApplyStatusCode,
-                       boolean policyMixedRevision,
-                       boolean policyArtifactMatch,
-                       boolean policyGenerationMatch,
-                       String policySnapshotIdentity,
-                       int policyGateSubjectUid,
-                       int policyGateNetworkContext,
-                       boolean policyGateBlocked,
-                       int policyGateReasonId,
-                       long policyGateRuleId,
-                       long policyDropRecords,
-                       long policyLastDropRevision,
-                       long policyLastDropRuleId,
-                       long policyLastDropCompletionAttempts,
-                       int policyLastDropUid,
-                       int policyLastDropNetworkContext,
-                       int policyLastDropReasonId,
-                       int policyLastDropVerdict,
-                       int policyLastDropWinner,
-                       boolean policyLastDropUidKnown,
-                       int policyLastDropDeviceDirection,
-                       long policyL4ActiveRevision,
-                       long policyL4RuleId,
-                       long policyL4MatchRecords,
-                       long policyL4NoMatchRecords,
-                       long policyL4LastMatchRevision,
-                       long policyL4LastMatchRuleId,
-                       int policyL4SubjectUid,
-                       int policyL4NetworkContext,
-                       int policyL4IpFamily,
-                       int policyL4IpProtocol,
-                       int policyL4Direction,
-                       int policyL4Action,
-                       int policyL4Priority,
-                       int policyL4Order,
-                       int policyL4ReasonId,
-                       int policyL4LastMatchUid,
-                       int policyL4LastMatchNetworkContext,
-                       int policyL4LastMatchReasonId,
-                       int policyL4LastMatchVerdict,
-                       int policyL4LastMatchWinner,
-                       int policyL4LastMatchUidKnown,
-                       int policyL4LastMatchDeviceDirection,
-                       int policyL4LastMatchAction,
-                       int policyL4LastEvaluationResult,
-                       int policyL4LastEvaluationVerdict,
-                       int policyL4LastEvaluationDeviceDirection,
-                       int... policyL4View) {
+                      long generation, boolean coreReady, boolean adapterAvailable,
+                      boolean protectionRunning, boolean pluginLoaded,
+                      boolean vapiHandleLive, boolean generationLive,
+                      String artifactId, String apiIdentity, String vppRevision,
+                      String errorDetail, String program, String version,
+                      long vpnTunFdAttached,
+                      int productGraphWorkerCount, int productGraphVppWorkerCount,
+                      int productGraphTunIoWorkerIndex, int productGraphVppMainCore,
+                      int productGraphVppWorker0ThreadIndex, int productGraphVppWorker0Core,
+                      int productGraphVppWorker1ThreadIndex, int productGraphVppWorker1Core,
+                      int[] productGraphVppOwnerCores, int[] productGraphVppOwnerThreadIndexes,
+                      int productGraphEnabled, int productGraphAccepting,
+                      int productGraphWorkerLayoutReady,
+                      long policyRequestedRevision, long policyActiveRevision,
+                      long policyGeneration, long policySnapshotHash,
+                      long policyWorker0Revision, long policyWorker1Revision,
+                      boolean policySnapshotEmpty, boolean policyDefaultPass,
+                      int policyGateClaimCount, int policyL4RuleCount,
+                      int policyLastApplyStatusCode,
+                      boolean policyMixedRevision, boolean policyArtifactMatch,
+                      boolean policyGenerationMatch,
+                      String policySnapshotIdentity,
+                      long policyDropRecords, long policyL4MatchRecords) {
             this.abiVersion = abiVersion;
             this.apiVersion = apiVersion;
             this.code = code;
@@ -845,59 +475,8 @@ public final class RuntimeControlNative {
             this.apiIdentity = bounded(apiIdentity);
             this.vppRevision = bounded(vppRevision);
             this.errorDetail = bounded(errorDetail);
-            this.rootNfqueueQueueId = rootNfqueueQueueId;
-            this.rootNfqueueQueueLast = rootNfqueueQueueLast;
-            this.rootNfqueueLaneCount = rootNfqueueLaneCount;
-            this.rootNfqueueReadyLaneMask = rootNfqueueReadyLaneMask;
-            this.rootNfqueueGeneration = rootNfqueueGeneration;
-            this.rootNfqueueVerdictAttempts = rootNfqueueVerdictAttempts;
-            this.rootNfqueueInternalSettlements = rootNfqueueInternalSettlements;
-            this.rootNfqueueBufferReturns = rootNfqueueBufferReturns;
-            this.rootNfqueueOriginLocalCompletions = rootNfqueueOriginLocalCompletions;
-            this.rootNfqueueOriginRemoteCompletions = rootNfqueueOriginRemoteCompletions;
-            this.rootNfqueueLane0VerdictAttempts = rootNfqueueLane0VerdictAttempts;
-            this.rootNfqueueLane1VerdictAttempts = rootNfqueueLane1VerdictAttempts;
-            this.rootNfqueueInputPackets = rootNfqueueInputPackets;
-            this.rootNfqueueOutputPackets = rootNfqueueOutputPackets;
-            this.rootNfqueueIpv4Packets = rootNfqueueIpv4Packets;
-            this.rootNfqueueIpv6Packets = rootNfqueueIpv6Packets;
-            this.rootNfqueueTcpPackets = rootNfqueueTcpPackets;
-            this.rootNfqueueUdpPackets = rootNfqueueUdpPackets;
-            this.rootNfqueueUidKnownPackets = rootNfqueueUidKnownPackets;
-            this.rootNfqueueUidUnknownPackets = rootNfqueueUidUnknownPackets;
-            this.rootNfqueueLastIpFamily = rootNfqueueLastIpFamily;
-            this.rootNfqueueLastProtocol = rootNfqueueLastProtocol;
-            this.rootNfqueueLastHook = rootNfqueueLastHook;
-            this.rootNfqueueLastUidKnown = rootNfqueueLastUidKnown;
-            this.rootNfqueueLastUid = rootNfqueueLastUid;
-            this.rootNfqueueLastQueueId = rootNfqueueLastQueueId;
-            this.rootNfqueueLastPacketId = rootNfqueueLastPacketId;
-            this.rootNfqueueVerdictSucceeded = rootNfqueueVerdictSucceeded;
-            this.rootNfqueueVerdictFailedDefinite = rootNfqueueVerdictFailedDefinite;
-            this.rootNfqueueVerdictOutcomeUnknown = rootNfqueueVerdictOutcomeUnknown;
-            this.rootNfqueueIngressIdentityMissing = rootNfqueueIngressIdentityMissing;
-            this.rootNfqueueGraphSubmitFailOpens = rootNfqueueGraphSubmitFailOpens;
-            this.rootNfqueueNonOwnerBypasses = rootNfqueueNonOwnerBypasses;
-            this.rootNfqueueDuplicateCompletionDrops = rootNfqueueDuplicateCompletionDrops;
-            this.rootNfqueueStaleCompletionDrops = rootNfqueueStaleCompletionDrops;
             this.vpnTunFdAttached = vpnTunFdAttached;
-            this.vpnDirectUdp4SocketAttached = vpnDirectUdp4SocketAttached;
-            this.vpnDirectUdp4ProtectSucceeded = vpnDirectUdp4ProtectSucceeded;
-            this.vpnDirectUdp4BindSucceeded = vpnDirectUdp4BindSucceeded;
-            this.vpnTunIngressPackets = vpnTunIngressPackets;
-            this.vpnTunUdp4TunOriginPackets = vpnTunUdp4TunOriginPackets;
-            this.vpnFlowStackAdmissions = vpnFlowStackAdmissions;
-            this.vpnDirectUdp4SendSucceeded = vpnDirectUdp4SendSucceeded;
-            this.vpnDirectUdp4TransportFailed = vpnDirectUdp4TransportFailed;
-            this.vpnFlowStackReturnPackets = vpnFlowStackReturnPackets;
-            this.vpnFlowStackReturnProvenancePackets =
-                    vpnFlowStackReturnProvenancePackets;
-            this.vpnTunWriteCompletions = vpnTunWriteCompletions;
-            this.vpnInfrastructureFaults = vpnInfrastructureFaults;
-            this.vpnDuplicateOrStaleDrops = vpnDuplicateOrStaleDrops;
             this.productGraphWorkerCount = productGraphWorkerCount;
-            this.productGraphHashSeed = productGraphHashSeed;
-            this.productGraphHandoffCredits = productGraphHandoffCredits;
             this.productGraphVppWorkerCount = productGraphVppWorkerCount;
             this.productGraphTunIoWorkerIndex = productGraphTunIoWorkerIndex;
             this.productGraphVppMainCore = productGraphVppMainCore;
@@ -905,23 +484,17 @@ public final class RuntimeControlNative {
             this.productGraphVppWorker0Core = productGraphVppWorker0Core;
             this.productGraphVppWorker1ThreadIndex = productGraphVppWorker1ThreadIndex;
             this.productGraphVppWorker1Core = productGraphVppWorker1Core;
-            this.productGraphVppOwnerCores = productGraphWorkerCount == 1
-                    ? new int[] {productGraphVppWorker0Core}
-                    : productGraphWorkerCount == 2
-                    ? new int[] {productGraphVppWorker0Core, productGraphVppWorker1Core}
-                    : new int[0];
-            this.productGraphVppOwnerThreadIndexes = productGraphWorkerCount == 1
-                    ? new int[] {productGraphVppWorker0ThreadIndex}
-                    : productGraphWorkerCount == 2
-                    ? new int[] {productGraphVppWorker0ThreadIndex,
-                                 productGraphVppWorker1ThreadIndex}
-                    : new int[0];
+            this.productGraphVppOwnerCores = productGraphVppOwnerCores != null
+                    ? productGraphVppOwnerCores.clone()
+                    : defaultOwnerArray(productGraphWorkerCount,
+                            productGraphVppWorker0Core, productGraphVppWorker1Core);
+            this.productGraphVppOwnerThreadIndexes = productGraphVppOwnerThreadIndexes != null
+                    ? productGraphVppOwnerThreadIndexes.clone()
+                    : defaultOwnerArray(productGraphWorkerCount,
+                            productGraphVppWorker0ThreadIndex, productGraphVppWorker1ThreadIndex);
             this.productGraphEnabled = productGraphEnabled;
             this.productGraphAccepting = productGraphAccepting;
             this.productGraphWorkerLayoutReady = productGraphWorkerLayoutReady;
-            this.productGraphObligationDebt = productGraphObligationDebt;
-            this.productGraphBufferDebt = productGraphBufferDebt;
-            this.productGraphHandoffDebt = productGraphHandoffDebt;
             this.policyRequestedRevision = policyRequestedRevision;
             this.policyActiveRevision = policyActiveRevision;
             this.policyGeneration = policyGeneration;
@@ -937,58 +510,8 @@ public final class RuntimeControlNative {
             this.policyArtifactMatch = policyArtifactMatch;
             this.policyGenerationMatch = policyGenerationMatch;
             this.policySnapshotIdentity = bounded(policySnapshotIdentity);
-            this.policyGateSubjectUid = policyGateSubjectUid;
-            this.policyGateNetworkContext = policyGateNetworkContext;
-            this.policyGateBlocked = policyGateBlocked;
-            this.policyGateReasonId = policyGateReasonId;
-            this.policyGateRuleId = policyGateRuleId;
             this.policyDropRecords = policyDropRecords;
-            this.policyLastDropRevision = policyLastDropRevision;
-            this.policyLastDropRuleId = policyLastDropRuleId;
-            this.policyLastDropCompletionAttempts = policyLastDropCompletionAttempts;
-            this.policyLastDropUid = policyLastDropUid;
-            this.policyLastDropNetworkContext = policyLastDropNetworkContext;
-            this.policyLastDropReasonId = policyLastDropReasonId;
-            this.policyLastDropVerdict = policyLastDropVerdict;
-            this.policyLastDropWinner = policyLastDropWinner;
-            this.policyLastDropUidKnown = policyLastDropUidKnown;
-            this.policyLastDropDeviceDirection = policyLastDropDeviceDirection;
-            this.policyL4ActiveRevision = policyL4ActiveRevision;
-            this.policyL4RuleId = policyL4RuleId;
             this.policyL4MatchRecords = policyL4MatchRecords;
-            this.policyL4NoMatchRecords = policyL4NoMatchRecords;
-            this.policyL4LastMatchRevision = policyL4LastMatchRevision;
-            this.policyL4LastMatchRuleId = policyL4LastMatchRuleId;
-            this.policyL4SubjectUid = policyL4SubjectUid;
-            this.policyL4NetworkContext = policyL4NetworkContext;
-            this.policyL4IpFamily = policyL4IpFamily;
-            this.policyL4IpProtocol = policyL4IpProtocol;
-            this.policyL4Direction = policyL4Direction;
-            this.policyL4Action = policyL4Action;
-            this.policyL4Priority = policyL4Priority;
-            this.policyL4Order = policyL4Order;
-            this.policyL4ReasonId = policyL4ReasonId;
-            this.policyL4LastMatchUid = policyL4LastMatchUid;
-            this.policyL4LastMatchNetworkContext = policyL4LastMatchNetworkContext;
-            this.policyL4LastMatchReasonId = policyL4LastMatchReasonId;
-            this.policyL4LastMatchVerdict = policyL4LastMatchVerdict;
-            this.policyL4LastMatchWinner = policyL4LastMatchWinner;
-            this.policyL4LastMatchUidKnown = policyL4LastMatchUidKnown;
-            this.policyL4LastMatchDeviceDirection = policyL4LastMatchDeviceDirection;
-            this.policyL4LastMatchAction = policyL4LastMatchAction;
-            this.policyL4LastEvaluationResult = policyL4LastEvaluationResult;
-            this.policyL4LastEvaluationVerdict = policyL4LastEvaluationVerdict;
-            this.policyL4LastEvaluationDeviceDirection = policyL4LastEvaluationDeviceDirection;
-            this.policyL4TypedMatchPolicyKey = policyL4TypedMatchPolicyKey;
-            this.policyL4TypedMatchProbeKey = policyL4TypedMatchProbeKey;
-            this.policyL4LastEvaluationProbeKey = policyL4LastEvaluationProbeKey;
-            this.policyL4ViewActive = viewValue(policyL4View, 0);
-            this.policyL4ViewRuleCount = viewValue(policyL4View, 1);
-            this.policyL4ViewMaxProbes = viewValue(policyL4View, 2);
-            this.policyL4ViewLastMatchWinnerRank = viewValue(policyL4View, 3);
-            this.policyL4ViewLastMatchProbes = viewValue(policyL4View, 4);
-            this.policyL4ViewLastMatchCandidateCount = viewValue(policyL4View, 5);
-            this.policyL4ViewLastNoMatchReason = viewValue(policyL4View, 6);
             this.controlAbiVersion = abiVersion;
             this.transportCode = code;
             this.vppRetval = legacyVppRetval;
@@ -1025,149 +548,36 @@ public final class RuntimeControlNative {
 
         private static Status nativeFailure(Status previous, int code, String detail) {
             Status base = previous == null ? unavailable() : previous;
-            Status failed = new Status(base.abiVersion, base.apiVersion, code, code, base.generation,
+            return new Status(
+                    base.abiVersion, base.apiVersion, code, code, base.generation,
                     base.coreReady, base.adapterAvailable, base.protectionRunning,
                     base.pluginLoaded, base.vapiHandleLive, base.generationLive,
                     base.artifactId, base.apiIdentity, base.vppRevision, detail,
                     base.program, base.version,
-                    base.policyL4TypedMatchPolicyKey,
-                    base.policyL4TypedMatchProbeKey,
-                    base.policyL4LastEvaluationProbeKey,
-                    base.productGraphTunIoWorkerIndex,
-                    base.rootNfqueueQueueId,
-                    base.rootNfqueueQueueLast, base.rootNfqueueLaneCount,
-                    base.rootNfqueueReadyLaneMask, base.rootNfqueueGeneration,
-                    base.rootNfqueueVerdictAttempts,
-                    base.rootNfqueueInternalSettlements,
-                    base.rootNfqueueBufferReturns,
-                    base.rootNfqueueOriginLocalCompletions,
-                    base.rootNfqueueOriginRemoteCompletions,
-                    base.rootNfqueueLane0VerdictAttempts,
-                    base.rootNfqueueLane1VerdictAttempts,
-                    base.rootNfqueueInputPackets,
-                    base.rootNfqueueOutputPackets,
-                    base.rootNfqueueIpv4Packets,
-                    base.rootNfqueueIpv6Packets,
-                    base.rootNfqueueTcpPackets,
-                    base.rootNfqueueUdpPackets,
-                    base.rootNfqueueUidKnownPackets,
-                    base.rootNfqueueUidUnknownPackets,
-                    base.rootNfqueueLastIpFamily,
-                    base.rootNfqueueLastProtocol,
-                    base.rootNfqueueLastHook,
-                    base.rootNfqueueLastUidKnown,
-                    base.rootNfqueueLastUid,
-                    base.rootNfqueueLastQueueId,
-                    base.rootNfqueueLastPacketId,
-                    base.rootNfqueueVerdictSucceeded,
-                    base.rootNfqueueVerdictFailedDefinite,
-                    base.rootNfqueueVerdictOutcomeUnknown,
-                    base.rootNfqueueIngressIdentityMissing,
-                    base.rootNfqueueGraphSubmitFailOpens,
-                    base.rootNfqueueNonOwnerBypasses,
-                    base.rootNfqueueDuplicateCompletionDrops,
-                    base.rootNfqueueStaleCompletionDrops,
                     base.vpnTunFdAttached,
-                    base.vpnDirectUdp4SocketAttached,
-                    base.vpnDirectUdp4ProtectSucceeded,
-                    base.vpnDirectUdp4BindSucceeded,
-                    base.vpnTunIngressPackets,
-                    base.vpnTunUdp4TunOriginPackets,
-                    base.vpnFlowStackAdmissions,
-                    base.vpnDirectUdp4SendSucceeded,
-                    base.vpnDirectUdp4TransportFailed,
-                    base.vpnFlowStackReturnPackets,
-                    base.vpnFlowStackReturnProvenancePackets,
-                    base.vpnTunWriteCompletions,
-                    base.vpnInfrastructureFaults,
-                    base.vpnDuplicateOrStaleDrops,
-                    base.productGraphWorkerCount,
-                    base.productGraphHashSeed,
-                    base.productGraphHandoffCredits,
-                    base.productGraphVppWorkerCount,
-                    base.productGraphVppMainCore,
-                    base.productGraphVppWorker0ThreadIndex,
-                    base.productGraphVppWorker0Core,
-                    base.productGraphVppWorker1ThreadIndex,
-                    base.productGraphVppWorker1Core,
-                    base.productGraphEnabled,
-                    base.productGraphAccepting,
+                    base.productGraphWorkerCount, base.productGraphVppWorkerCount,
+                    base.productGraphTunIoWorkerIndex, base.productGraphVppMainCore,
+                    base.productGraphVppWorker0ThreadIndex, base.productGraphVppWorker0Core,
+                    base.productGraphVppWorker1ThreadIndex, base.productGraphVppWorker1Core,
+                    base.productGraphVppOwnerCores, base.productGraphVppOwnerThreadIndexes,
+                    base.productGraphEnabled, base.productGraphAccepting,
                     base.productGraphWorkerLayoutReady,
-                    base.productGraphObligationDebt,
-                    base.productGraphBufferDebt,
-                    base.productGraphHandoffDebt,
-                    base.policyRequestedRevision,
-                    base.policyActiveRevision,
-                    base.policyGeneration,
-                    base.policySnapshotHash,
-                    base.policyWorker0Revision,
-                    base.policyWorker1Revision,
-                    base.policySnapshotEmpty,
-                    base.policyDefaultPass,
-                    base.policyGateClaimCount,
-                    base.policyL4RuleCount,
+                    base.policyRequestedRevision, base.policyActiveRevision,
+                    base.policyGeneration, base.policySnapshotHash,
+                    base.policyWorker0Revision, base.policyWorker1Revision,
+                    base.policySnapshotEmpty, base.policyDefaultPass,
+                    base.policyGateClaimCount, base.policyL4RuleCount,
                     base.policyLastApplyStatusCode,
-                    base.policyMixedRevision,
-                    base.policyArtifactMatch,
+                    base.policyMixedRevision, base.policyArtifactMatch,
                     base.policyGenerationMatch,
                     base.policySnapshotIdentity,
-                    base.policyGateSubjectUid,
-                    base.policyGateNetworkContext,
-                    base.policyGateBlocked,
-                    base.policyGateReasonId,
-                    base.policyGateRuleId,
-                    base.policyDropRecords,
-                    base.policyLastDropRevision,
-                    base.policyLastDropRuleId,
-                    base.policyLastDropCompletionAttempts,
-                    base.policyLastDropUid,
-                    base.policyLastDropNetworkContext,
-                    base.policyLastDropReasonId,
-                    base.policyLastDropVerdict,
-                    base.policyLastDropWinner,
-                    base.policyLastDropUidKnown,
-                    base.policyLastDropDeviceDirection,
-                    base.policyL4ActiveRevision,
-                    base.policyL4RuleId,
-                    base.policyL4MatchRecords,
-                    base.policyL4NoMatchRecords,
-                    base.policyL4LastMatchRevision,
-                    base.policyL4LastMatchRuleId,
-                    base.policyL4SubjectUid,
-                    base.policyL4NetworkContext,
-                    base.policyL4IpFamily,
-                    base.policyL4IpProtocol,
-                    base.policyL4Direction,
-                    base.policyL4Action,
-                    base.policyL4Priority,
-                    base.policyL4Order,
-                    base.policyL4ReasonId,
-                    base.policyL4LastMatchUid,
-                    base.policyL4LastMatchNetworkContext,
-                    base.policyL4LastMatchReasonId,
-                    base.policyL4LastMatchVerdict,
-                    base.policyL4LastMatchWinner,
-                    base.policyL4LastMatchUidKnown,
-                    base.policyL4LastMatchDeviceDirection,
-                    base.policyL4LastMatchAction,
-                    base.policyL4LastEvaluationResult,
-                    base.policyL4LastEvaluationVerdict,
-                    base.policyL4LastEvaluationDeviceDirection,
-                    base.policyL4ViewActive,
-                    base.policyL4ViewRuleCount,
-                    base.policyL4ViewMaxProbes,
-                    base.policyL4ViewLastMatchWinnerRank,
-                    base.policyL4ViewLastMatchProbes,
-                    base.policyL4ViewLastMatchCandidateCount,
-                    base.policyL4ViewLastNoMatchReason);
-            failed.productGraphVppOwnerCores = base.productGraphVppOwnerCores.clone();
-            failed.productGraphVppOwnerThreadIndexes =
-                    base.productGraphVppOwnerThreadIndexes.clone();
-            return failed;
+                    base.policyDropRecords, base.policyL4MatchRecords);
         }
 
-        private static int viewValue(int[] values, int index) {
-            return values != null && values.length > index ? values[index] : 0;
+        private static int[] defaultOwnerArray(int owners, int first, int second) {
+            if (owners == 1) return new int[] {first};
+            if (owners == 2) return new int[] {first, second};
+            return new int[0];
         }
 
         private static String bounded(String value) {

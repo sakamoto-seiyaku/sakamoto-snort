@@ -3,11 +3,12 @@
 use crate::ffi::{
     sakamoto_product_session_connect, sakamoto_product_session_destroy,
     sakamoto_product_session_disconnect, sakamoto_product_session_query,
-    ProductSession,
+    sakamoto_product_session_query_diagnostics, ProductSession,
 };
 use crate::{
-    abi_version, api_version, validate_status_identity, ErrorCode, ProductBytes, ProductError,
-    ProductStatus, Status, ABI_VERSION, API_VERSION,
+    abi_version, api_version, validate_diagnostics_identity, validate_status_identity, Diagnostics,
+    ErrorCode, ProductBytes, ProductDiagnostics, ProductError, ProductStatus, Status, ABI_VERSION,
+    API_VERSION,
 };
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -198,6 +199,38 @@ impl ProductCore {
         }
         validate_status_identity(&status)?;
         Ok(status)
+    }
+
+    pub fn query_diagnostics(&mut self) -> Result<Diagnostics, ProductError> {
+        let session = self.session.ok_or(ProductError::Native {
+            code: ErrorCode::Disconnected,
+            status: Status::empty(self.generation),
+        })?;
+        let mut raw = ProductDiagnostics::zeroed();
+        let code = unsafe {
+            sakamoto_product_session_query_diagnostics(
+                session.as_ptr(),
+                self.generation,
+                &mut raw,
+            )
+        };
+        let diagnostics = Diagnostics::from_ffi(raw);
+        if code != 0 {
+            if matches!(ErrorCode::from_raw(code), ErrorCode::StaleHandle) {
+                self.retire_generation();
+            }
+            let mut status = Status::empty(diagnostics.generation);
+            status.abi_version = diagnostics.abi_version;
+            status.api_version = diagnostics.api_version;
+            status.code = ErrorCode::from_raw(code);
+            status.error_detail = diagnostics.error_detail;
+            return Err(ProductError::Native {
+                code: ErrorCode::from_raw(code),
+                status,
+            });
+        }
+        validate_diagnostics_identity(&diagnostics)?;
+        Ok(diagnostics)
     }
 
     pub fn disconnect(&mut self) -> Result<(), ProductError> {

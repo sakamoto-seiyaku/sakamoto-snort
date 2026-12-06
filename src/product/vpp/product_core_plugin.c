@@ -325,12 +325,26 @@ product_core_set_policy_status_fields (vl_api_product_core_status_reply_t *rmp)
                sizeof (rmp->policy_snapshot_identity));
   clib_memcpy (rmp->policy_snapshot_identity, pcm->policy_snapshot_identity,
                sizeof (pcm->policy_snapshot_identity));
+  rmp->policy_drop_records = clib_host_to_net_u64 (gate_status.drop_records);
+  rmp->policy_l4_match_records =
+    clib_host_to_net_u64 (l4_status.match_records);
+}
+
+static void
+product_core_set_policy_diagnostics_fields (
+  vl_api_product_core_diagnostics_reply_t *rmp)
+{
+  product_core_main_t *pcm = &product_core_main;
+  product_packet_graph_gate_status_t gate_status;
+  product_packet_graph_l4_status_t l4_status;
+  product_packet_graph_gate_status (&gate_status);
+  product_packet_graph_l4_status (&l4_status);
+
   rmp->policy_gate_subject_uid = htonl (pcm->policy_gate_subject_uid);
   rmp->policy_gate_network_context = htonl (pcm->policy_gate_network_context);
   rmp->policy_gate_blocked = pcm->policy_gate_blocked != 0;
   rmp->policy_gate_reason_id = htonl (pcm->policy_gate_reason_id);
   rmp->policy_gate_rule_id = clib_host_to_net_u64 (pcm->policy_gate_rule_id);
-  rmp->policy_drop_records = clib_host_to_net_u64 (gate_status.drop_records);
   rmp->policy_last_drop_revision =
     clib_host_to_net_u64 (gate_status.last_drop_revision);
   rmp->policy_last_drop_rule_id =
@@ -350,8 +364,6 @@ product_core_set_policy_status_fields (vl_api_product_core_status_reply_t *rmp)
   rmp->policy_l4_active_revision =
     clib_host_to_net_u64 (l4_status.active_revision);
   rmp->policy_l4_rule_id = clib_host_to_net_u64 (l4_status.rule_id);
-  rmp->policy_l4_match_records =
-    clib_host_to_net_u64 (l4_status.match_records);
   rmp->policy_l4_no_match_records =
     clib_host_to_net_u64 (l4_status.no_match_records);
   rmp->policy_l4_last_match_revision =
@@ -424,6 +436,68 @@ vl_api_product_core_status_t_handler (vl_api_product_core_status_t *mp)
                     product_core_adapter_available () ? 1 : 0;
                   rmp->protection_running =
                     product_core_protection_running () ? 1 : 0;
+                  rmp->vpn_tun_fd_attached =
+                    clib_host_to_net_u64 (product_vpn_tun_attached ());
+                  u32 owner_count = product_packet_graph_worker_count ();
+                  if (owner_count > PRODUCT_VPP_MAX_FLOW_OWNERS)
+                    owner_count = PRODUCT_VPP_MAX_FLOW_OWNERS;
+                  rmp->product_graph_worker_count = htonl (owner_count);
+                  rmp->product_graph_vpp_worker_count =
+                    htonl (vlib_num_workers ());
+                  rmp->product_graph_tun_io_worker_index =
+                    htonl (product_core_topology ().tun_io_worker);
+                  rmp->product_graph_vpp_main_core =
+                    htonl (product_core_vpp_main_core ());
+                  rmp->product_graph_vpp_worker0_core =
+                    htonl (product_core_vpp_worker_core (0));
+                  rmp->product_graph_vpp_worker1_thread_index =
+                    htonl (product_core_vpp_worker_thread_index (1));
+                  rmp->product_graph_vpp_worker1_core =
+                    htonl (product_core_vpp_worker_core (1));
+                  for (u32 owner = 0; owner < owner_count; owner++)
+                    {
+                      rmp->product_graph_vpp_owner_thread_index[owner] =
+                        htonl (product_core_vpp_worker_thread_index (owner));
+                      rmp->product_graph_vpp_owner_core[owner] =
+                        htonl (product_core_vpp_worker_core (owner));
+                    }
+                  rmp->product_graph_enabled =
+                    htonl (product_packet_graph_enabled ());
+                  rmp->product_graph_accepting =
+                    htonl (product_packet_graph_accepting ());
+                  rmp->product_graph_worker_layout_ready =
+                    htonl (product_core_graph_worker_layout_ready ());
+                  product_core_set_policy_status_fields (rmp);
+                  clib_memset (rmp->artifact_id, 0, sizeof (rmp->artifact_id));
+                  clib_memset (rmp->api_identity, 0, sizeof (rmp->api_identity));
+                  clib_memset (rmp->vpp_revision, 0, sizeof (rmp->vpp_revision));
+                  clib_memcpy (rmp->artifact_id,
+                               SAKAMOTO_PRODUCT_ARTIFACT_ID,
+                               sizeof (SAKAMOTO_PRODUCT_ARTIFACT_ID));
+                  clib_memcpy (rmp->api_identity,
+                               SAKAMOTO_PRODUCT_API_IDENTITY,
+                               sizeof (SAKAMOTO_PRODUCT_API_IDENTITY));
+                  clib_memcpy (rmp->vpp_revision,
+                               SAKAMOTO_PRODUCT_MANIFEST_VPP_REVISION,
+                               sizeof (SAKAMOTO_PRODUCT_MANIFEST_VPP_REVISION));
+                }));
+}
+
+static void
+vl_api_product_core_diagnostics_t_handler (
+  vl_api_product_core_diagnostics_t *mp)
+{
+  product_core_main_t *pcm = &product_core_main;
+  vl_api_product_core_diagnostics_reply_t *rmp;
+  int rv = 0;
+  (void) mp;
+
+  REPLY_MACRO2 (VL_API_PRODUCT_CORE_DIAGNOSTICS_REPLY,
+                ({
+                  rmp->retval = htonl (rv);
+                  rmp->abi_version = htonl (SAKAMOTO_PRODUCT_ABI_VERSION);
+                  rmp->api_version = htonl (SAKAMOTO_PRODUCT_API_VERSION);
+                  rmp->generation = clib_host_to_net_u64 (pcm->generation);
                   rmp->root_nfqueue_queue_id =
                     htonl (product_root_nfqueue_adapter_queue_id ());
                   rmp->root_nfqueue_queue_last =
@@ -518,81 +592,38 @@ vl_api_product_core_status_t_handler (vl_api_product_core_status_t *mp)
                   rmp->root_nfqueue_stale_completion_drops =
                     clib_host_to_net_u64 (
                       product_root_nfqueue_adapter_stale_completion_drops ());
-                  rmp->vpn_tun_fd_attached =
-                    clib_host_to_net_u64 (
-                      product_vpn_tun_attached ());
                   rmp->vpn_direct_udp4_socket_attached =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_direct_udp4_protect_succeeded =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_direct_udp4_bind_succeeded =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_tun_ingress_packets =
-                    clib_host_to_net_u64 (
-                      product_vpn_tun_captured ());
+                    clib_host_to_net_u64 (product_vpn_tun_captured ());
                   rmp->vpn_tun_udp4_tun_origin_packets =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_flow_stack_admissions =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_direct_udp4_send_succeeded =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_direct_udp4_transport_failed =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_flow_stack_return_packets =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_flow_stack_return_provenance_packets =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_tun_write_completions =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_infrastructure_faults =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
+                    clib_host_to_net_u64 (0);
                   rmp->vpn_duplicate_or_stale_drops =
-                    clib_host_to_net_u64 (
-                      0 /* VPN Flow Stack not implemented; reserved ABI counter. */);
-                  rmp->product_graph_worker_count =
-                    htonl (product_packet_graph_worker_count ());
+                    clib_host_to_net_u64 (0);
                   rmp->product_graph_hash_seed =
                     clib_host_to_net_u64 (product_packet_graph_hash_seed ());
                   rmp->product_graph_handoff_credits =
                     htonl (product_packet_graph_handoff_credits ());
-                  rmp->product_graph_vpp_worker_count =
-                    htonl (vlib_num_workers ());
-                  rmp->product_graph_tun_io_worker_index =
-                    htonl (product_core_topology ().tun_io_worker);
-                  rmp->product_graph_vpp_main_core =
-                    htonl (product_core_vpp_main_core ());
                   rmp->product_graph_vpp_worker0_thread_index =
                     htonl (product_core_vpp_worker_thread_index (0));
-                  rmp->product_graph_vpp_worker0_core =
-                    htonl (product_core_vpp_worker_core (0));
-                  rmp->product_graph_vpp_worker1_thread_index =
-                    htonl (product_core_vpp_worker_thread_index (1));
-                  rmp->product_graph_vpp_worker1_core =
-                    htonl (product_core_vpp_worker_core (1));
-                  for (u32 owner = 0; owner < product_packet_graph_worker_count (); owner++)
-                    {
-                      rmp->product_graph_vpp_owner_thread_index[owner] =
-                        htonl (product_core_vpp_worker_thread_index (owner));
-                      rmp->product_graph_vpp_owner_core[owner] =
-                        htonl (product_core_vpp_worker_core (owner));
-                    }
-                  rmp->product_graph_enabled =
-                    htonl (product_packet_graph_enabled ());
-                  rmp->product_graph_accepting =
-                    htonl (product_packet_graph_accepting ());
-                  rmp->product_graph_worker_layout_ready =
-                    htonl (product_core_graph_worker_layout_ready ());
                   rmp->product_graph_obligation_debt =
                     clib_host_to_net_u64 (
                       product_packet_graph_obligation_debt ());
@@ -600,19 +631,7 @@ vl_api_product_core_status_t_handler (vl_api_product_core_status_t *mp)
                     clib_host_to_net_u64 (product_packet_graph_buffer_debt ());
                   rmp->product_graph_handoff_debt =
                     clib_host_to_net_u64 (product_packet_graph_handoff_debt ());
-                  product_core_set_policy_status_fields (rmp);
-                  clib_memset (rmp->artifact_id, 0, sizeof (rmp->artifact_id));
-                  clib_memset (rmp->api_identity, 0, sizeof (rmp->api_identity));
-                  clib_memset (rmp->vpp_revision, 0, sizeof (rmp->vpp_revision));
-                  clib_memcpy (rmp->artifact_id,
-                               SAKAMOTO_PRODUCT_ARTIFACT_ID,
-                               sizeof (SAKAMOTO_PRODUCT_ARTIFACT_ID));
-                  clib_memcpy (rmp->api_identity,
-                               SAKAMOTO_PRODUCT_API_IDENTITY,
-                               sizeof (SAKAMOTO_PRODUCT_API_IDENTITY));
-                  clib_memcpy (rmp->vpp_revision,
-                               SAKAMOTO_PRODUCT_MANIFEST_VPP_REVISION,
-                               sizeof (SAKAMOTO_PRODUCT_MANIFEST_VPP_REVISION));
+                  product_core_set_policy_diagnostics_fields (rmp);
                 }));
 }
 

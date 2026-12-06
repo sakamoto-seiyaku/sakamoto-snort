@@ -1,8 +1,8 @@
 //! Non-unwinding C facade and native session bindings.
 
 use crate::{
-    ErrorCode, ProductBytes, ProductCore, ProductError, ProductNetworkSnapshot,
-    ProductStatus, Status,
+    Diagnostics, ErrorCode, ProductBytes, ProductCore, ProductDiagnostics, ProductError,
+    ProductNetworkSnapshot, ProductStatus, Status,
 };
 use std::os::raw::c_uint;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -61,6 +61,11 @@ unsafe extern "C" {
         session: *mut ProductSession,
         expected_generation: u64,
         out_status: *mut ProductStatus,
+    ) -> c_uint;
+    pub(super) fn sakamoto_product_session_query_diagnostics(
+        session: *mut ProductSession,
+        expected_generation: u64,
+        out_diagnostics: *mut ProductDiagnostics,
     ) -> c_uint;
     pub(super) fn sakamoto_product_session_disconnect(session: *mut ProductSession) -> c_uint;
     pub(super) fn sakamoto_product_session_destroy(session: *mut ProductSession) -> c_uint;
@@ -436,63 +441,11 @@ fn status_to_ffi(status: &Status) -> ProductStatus {
     copy_status_text(&mut value.api_identity, &status.api_identity);
     copy_status_text(&mut value.vpp_revision, &status.vpp_revision);
     copy_status_text(&mut value.error_detail, &status.error_detail);
-    value.root_nfqueue_queue_id = status.root_nfqueue_queue_id;
-    value.root_nfqueue_queue_last = status.root_nfqueue_queue_last;
-    value.root_nfqueue_lane_count = status.root_nfqueue_lane_count;
-    value.root_nfqueue_ready_lane_mask = status.root_nfqueue_ready_lane_mask;
-    value.root_nfqueue_generation = status.root_nfqueue_generation;
-    value.root_nfqueue_verdict_attempts = status.root_nfqueue_verdict_attempts;
-    value.root_nfqueue_internal_settlements = status.root_nfqueue_internal_settlements;
-    value.root_nfqueue_buffer_returns = status.root_nfqueue_buffer_returns;
-    value.root_nfqueue_origin_local_completions = status.root_nfqueue_origin_local_completions;
-    value.root_nfqueue_origin_remote_completions = status.root_nfqueue_origin_remote_completions;
-    value.root_nfqueue_lane0_verdict_attempts = status.root_nfqueue_lane0_verdict_attempts;
-    value.root_nfqueue_lane1_verdict_attempts = status.root_nfqueue_lane1_verdict_attempts;
-    value.root_nfqueue_input_packets = status.root_nfqueue_input_packets;
-    value.root_nfqueue_output_packets = status.root_nfqueue_output_packets;
-    value.root_nfqueue_ipv4_packets = status.root_nfqueue_ipv4_packets;
-    value.root_nfqueue_ipv6_packets = status.root_nfqueue_ipv6_packets;
-    value.root_nfqueue_tcp_packets = status.root_nfqueue_tcp_packets;
-    value.root_nfqueue_udp_packets = status.root_nfqueue_udp_packets;
-    value.root_nfqueue_uid_known_packets = status.root_nfqueue_uid_known_packets;
-    value.root_nfqueue_uid_unknown_packets = status.root_nfqueue_uid_unknown_packets;
-    value.root_nfqueue_last_ip_family = status.root_nfqueue_last_ip_family;
-    value.root_nfqueue_last_protocol = status.root_nfqueue_last_protocol;
-    value.root_nfqueue_last_hook = status.root_nfqueue_last_hook;
-    value.root_nfqueue_last_uid_known = status.root_nfqueue_last_uid_known;
-    value.root_nfqueue_last_uid = status.root_nfqueue_last_uid;
-    value.root_nfqueue_last_queue_id = status.root_nfqueue_last_queue_id;
-    value.root_nfqueue_last_packet_id = status.root_nfqueue_last_packet_id;
-    value.root_nfqueue_verdict_succeeded = status.root_nfqueue_verdict_succeeded;
-    value.root_nfqueue_verdict_failed_definite = status.root_nfqueue_verdict_failed_definite;
-    value.root_nfqueue_verdict_outcome_unknown = status.root_nfqueue_verdict_outcome_unknown;
-    value.root_nfqueue_ingress_identity_missing = status.root_nfqueue_ingress_identity_missing;
-    value.root_nfqueue_graph_submit_fail_opens = status.root_nfqueue_graph_submit_fail_opens;
-    value.root_nfqueue_non_owner_bypasses = status.root_nfqueue_non_owner_bypasses;
-    value.root_nfqueue_duplicate_completion_drops = status.root_nfqueue_duplicate_completion_drops;
-    value.root_nfqueue_stale_completion_drops = status.root_nfqueue_stale_completion_drops;
     value.vpn_tun_fd_attached = status.vpn_tun_fd_attached;
-    value.vpn_direct_udp4_socket_attached = status.vpn_direct_udp4_socket_attached;
-    value.vpn_direct_udp4_protect_succeeded = status.vpn_direct_udp4_protect_succeeded;
-    value.vpn_direct_udp4_bind_succeeded = status.vpn_direct_udp4_bind_succeeded;
-    value.vpn_tun_ingress_packets = status.vpn_tun_ingress_packets;
-    value.vpn_tun_udp4_tun_origin_packets = status.vpn_tun_udp4_tun_origin_packets;
-    value.vpn_flow_stack_admissions = status.vpn_flow_stack_admissions;
-    value.vpn_direct_udp4_send_succeeded = status.vpn_direct_udp4_send_succeeded;
-    value.vpn_direct_udp4_transport_failed = status.vpn_direct_udp4_transport_failed;
-    value.vpn_flow_stack_return_packets = status.vpn_flow_stack_return_packets;
-    value.vpn_flow_stack_return_provenance_packets =
-        status.vpn_flow_stack_return_provenance_packets;
-    value.vpn_tun_write_completions = status.vpn_tun_write_completions;
-    value.vpn_infrastructure_faults = status.vpn_infrastructure_faults;
-    value.vpn_duplicate_or_stale_drops = status.vpn_duplicate_or_stale_drops;
     value.product_graph_worker_count = status.product_graph_worker_count;
-    value.product_graph_hash_seed = status.product_graph_hash_seed;
-    value.product_graph_handoff_credits = status.product_graph_handoff_credits;
     value.product_graph_vpp_worker_count = status.product_graph_vpp_worker_count;
     value.product_graph_tun_io_worker_index = status.product_graph_tun_io_worker_index;
     value.product_graph_vpp_main_core = status.product_graph_vpp_main_core;
-    value.product_graph_vpp_worker0_thread_index = status.product_graph_vpp_worker0_thread_index;
     value.product_graph_vpp_worker0_core = status.product_graph_vpp_worker0_core;
     value.product_graph_vpp_worker1_thread_index = status.product_graph_vpp_worker1_thread_index;
     value.product_graph_vpp_worker1_core = status.product_graph_vpp_worker1_core;
@@ -501,9 +454,6 @@ fn status_to_ffi(status: &Status) -> ProductStatus {
     value.product_graph_enabled = status.product_graph_enabled;
     value.product_graph_accepting = status.product_graph_accepting;
     value.product_graph_worker_layout_ready = status.product_graph_worker_layout_ready;
-    value.product_graph_obligation_debt = status.product_graph_obligation_debt;
-    value.product_graph_buffer_debt = status.product_graph_buffer_debt;
-    value.product_graph_handoff_debt = status.product_graph_handoff_debt;
     value.policy_requested_revision = status.policy_requested_revision;
     value.policy_active_revision = status.policy_active_revision;
     value.policy_generation = status.policy_generation;
@@ -522,61 +472,153 @@ fn status_to_ffi(status: &Status) -> ProductStatus {
         &mut value.policy_snapshot_identity,
         &status.policy_snapshot_identity,
     );
-    value.policy_gate_subject_uid = status.policy_gate_subject_uid;
-    value.policy_gate_network_context = status.policy_gate_network_context;
-    value.policy_gate_blocked = u32::from(status.policy_gate_blocked);
-    value.policy_gate_reason_id = status.policy_gate_reason_id;
-    value.policy_gate_rule_id = status.policy_gate_rule_id;
     value.policy_drop_records = status.policy_drop_records;
-    value.policy_last_drop_revision = status.policy_last_drop_revision;
-    value.policy_last_drop_rule_id = status.policy_last_drop_rule_id;
-    value.policy_last_drop_completion_attempts = status.policy_last_drop_completion_attempts;
-    value.policy_last_drop_uid = status.policy_last_drop_uid;
-    value.policy_last_drop_network_context = status.policy_last_drop_network_context;
-    value.policy_last_drop_reason_id = status.policy_last_drop_reason_id;
-    value.policy_last_drop_verdict = status.policy_last_drop_verdict;
-    value.policy_last_drop_winner = status.policy_last_drop_winner;
-    value.policy_last_drop_uid_known = u32::from(status.policy_last_drop_uid_known);
-    value.policy_last_drop_device_direction = status.policy_last_drop_device_direction;
-    value.policy_l4_active_revision = status.policy_l4_active_revision;
-    value.policy_l4_rule_id = status.policy_l4_rule_id;
     value.policy_l4_match_records = status.policy_l4_match_records;
-    value.policy_l4_no_match_records = status.policy_l4_no_match_records;
-    value.policy_l4_last_match_revision = status.policy_l4_last_match_revision;
-    value.policy_l4_last_match_rule_id = status.policy_l4_last_match_rule_id;
-    value.policy_l4_subject_uid = status.policy_l4_subject_uid;
-    value.policy_l4_network_context = status.policy_l4_network_context;
-    value.policy_l4_ip_family = status.policy_l4_ip_family;
-    value.policy_l4_ip_protocol = status.policy_l4_ip_protocol;
-    value.policy_l4_direction = status.policy_l4_direction;
-    value.policy_l4_action = status.policy_l4_action;
-    value.policy_l4_priority = status.policy_l4_priority;
-    value.policy_l4_order = status.policy_l4_order;
-    value.policy_l4_reason_id = status.policy_l4_reason_id;
-    value.policy_l4_last_match_uid = status.policy_l4_last_match_uid;
-    value.policy_l4_last_match_network_context = status.policy_l4_last_match_network_context;
-    value.policy_l4_last_match_reason_id = status.policy_l4_last_match_reason_id;
-    value.policy_l4_last_match_verdict = status.policy_l4_last_match_verdict;
-    value.policy_l4_last_match_winner = status.policy_l4_last_match_winner;
-    value.policy_l4_last_match_uid_known = status.policy_l4_last_match_uid_known;
-    value.policy_l4_last_match_device_direction = status.policy_l4_last_match_device_direction;
-    value.policy_l4_last_match_action = status.policy_l4_last_match_action;
-    value.policy_l4_last_evaluation_result = status.policy_l4_last_evaluation_result;
-    value.policy_l4_last_evaluation_verdict = status.policy_l4_last_evaluation_verdict;
-    value.policy_l4_last_evaluation_device_direction =
-        status.policy_l4_last_evaluation_device_direction;
-    value.policy_l4_view_active = status.policy_l4_view_active;
-    value.policy_l4_view_rule_count = status.policy_l4_view_rule_count;
-    value.policy_l4_view_max_probes = status.policy_l4_view_max_probes;
-    value.policy_l4_view_last_match_winner_rank = status.policy_l4_view_last_match_winner_rank;
-    value.policy_l4_view_last_match_probes = status.policy_l4_view_last_match_probes;
-    value.policy_l4_view_last_match_candidate_count =
-        status.policy_l4_view_last_match_candidate_count;
-    value.policy_l4_view_last_no_match_reason = status.policy_l4_view_last_no_match_reason;
-    value.policy_l4_typed_match_policy_key = status.policy_l4_typed_match_policy_key;
-    value.policy_l4_typed_match_probe_key = status.policy_l4_typed_match_probe_key;
-    value.policy_l4_last_evaluation_probe_key = status.policy_l4_last_evaluation_probe_key;
     value
+}
+
+fn diagnostics_to_ffi(diagnostics: &Diagnostics) -> ProductDiagnostics {
+    let mut value = ProductDiagnostics::zeroed();
+    value.abi_version = diagnostics.abi_version;
+    value.api_version = diagnostics.api_version;
+    value.status_code = diagnostics.code.raw();
+    value.generation = diagnostics.generation;
+    copy_status_text(&mut value.error_detail, &diagnostics.error_detail);
+    value.root_nfqueue_queue_id = diagnostics.root_nfqueue_queue_id;
+    value.root_nfqueue_queue_last = diagnostics.root_nfqueue_queue_last;
+    value.root_nfqueue_lane_count = diagnostics.root_nfqueue_lane_count;
+    value.root_nfqueue_ready_lane_mask = diagnostics.root_nfqueue_ready_lane_mask;
+    value.root_nfqueue_generation = diagnostics.root_nfqueue_generation;
+    value.root_nfqueue_verdict_attempts = diagnostics.root_nfqueue_verdict_attempts;
+    value.root_nfqueue_internal_settlements = diagnostics.root_nfqueue_internal_settlements;
+    value.root_nfqueue_buffer_returns = diagnostics.root_nfqueue_buffer_returns;
+    value.root_nfqueue_origin_local_completions = diagnostics.root_nfqueue_origin_local_completions;
+    value.root_nfqueue_origin_remote_completions =
+        diagnostics.root_nfqueue_origin_remote_completions;
+    value.root_nfqueue_lane0_verdict_attempts = diagnostics.root_nfqueue_lane0_verdict_attempts;
+    value.root_nfqueue_lane1_verdict_attempts = diagnostics.root_nfqueue_lane1_verdict_attempts;
+    value.root_nfqueue_input_packets = diagnostics.root_nfqueue_input_packets;
+    value.root_nfqueue_output_packets = diagnostics.root_nfqueue_output_packets;
+    value.root_nfqueue_ipv4_packets = diagnostics.root_nfqueue_ipv4_packets;
+    value.root_nfqueue_ipv6_packets = diagnostics.root_nfqueue_ipv6_packets;
+    value.root_nfqueue_tcp_packets = diagnostics.root_nfqueue_tcp_packets;
+    value.root_nfqueue_udp_packets = diagnostics.root_nfqueue_udp_packets;
+    value.root_nfqueue_uid_known_packets = diagnostics.root_nfqueue_uid_known_packets;
+    value.root_nfqueue_uid_unknown_packets = diagnostics.root_nfqueue_uid_unknown_packets;
+    value.root_nfqueue_last_ip_family = diagnostics.root_nfqueue_last_ip_family;
+    value.root_nfqueue_last_protocol = diagnostics.root_nfqueue_last_protocol;
+    value.root_nfqueue_last_hook = diagnostics.root_nfqueue_last_hook;
+    value.root_nfqueue_last_uid_known = diagnostics.root_nfqueue_last_uid_known;
+    value.root_nfqueue_last_uid = diagnostics.root_nfqueue_last_uid;
+    value.root_nfqueue_last_queue_id = diagnostics.root_nfqueue_last_queue_id;
+    value.root_nfqueue_last_packet_id = diagnostics.root_nfqueue_last_packet_id;
+    value.root_nfqueue_verdict_succeeded = diagnostics.root_nfqueue_verdict_succeeded;
+    value.root_nfqueue_verdict_failed_definite = diagnostics.root_nfqueue_verdict_failed_definite;
+    value.root_nfqueue_verdict_outcome_unknown = diagnostics.root_nfqueue_verdict_outcome_unknown;
+    value.root_nfqueue_ingress_identity_missing = diagnostics.root_nfqueue_ingress_identity_missing;
+    value.root_nfqueue_graph_submit_fail_opens = diagnostics.root_nfqueue_graph_submit_fail_opens;
+    value.root_nfqueue_non_owner_bypasses = diagnostics.root_nfqueue_non_owner_bypasses;
+    value.root_nfqueue_duplicate_completion_drops =
+        diagnostics.root_nfqueue_duplicate_completion_drops;
+    value.root_nfqueue_stale_completion_drops = diagnostics.root_nfqueue_stale_completion_drops;
+    value.vpn_direct_udp4_socket_attached = diagnostics.vpn_direct_udp4_socket_attached;
+    value.vpn_direct_udp4_protect_succeeded = diagnostics.vpn_direct_udp4_protect_succeeded;
+    value.vpn_direct_udp4_bind_succeeded = diagnostics.vpn_direct_udp4_bind_succeeded;
+    value.vpn_tun_ingress_packets = diagnostics.vpn_tun_ingress_packets;
+    value.vpn_tun_udp4_tun_origin_packets = diagnostics.vpn_tun_udp4_tun_origin_packets;
+    value.vpn_flow_stack_admissions = diagnostics.vpn_flow_stack_admissions;
+    value.vpn_direct_udp4_send_succeeded = diagnostics.vpn_direct_udp4_send_succeeded;
+    value.vpn_direct_udp4_transport_failed = diagnostics.vpn_direct_udp4_transport_failed;
+    value.vpn_flow_stack_return_packets = diagnostics.vpn_flow_stack_return_packets;
+    value.vpn_flow_stack_return_provenance_packets =
+        diagnostics.vpn_flow_stack_return_provenance_packets;
+    value.vpn_tun_write_completions = diagnostics.vpn_tun_write_completions;
+    value.vpn_infrastructure_faults = diagnostics.vpn_infrastructure_faults;
+    value.vpn_duplicate_or_stale_drops = diagnostics.vpn_duplicate_or_stale_drops;
+    value.product_graph_hash_seed = diagnostics.product_graph_hash_seed;
+    value.product_graph_handoff_credits = diagnostics.product_graph_handoff_credits;
+    value.product_graph_vpp_worker0_thread_index =
+        diagnostics.product_graph_vpp_worker0_thread_index;
+    value.product_graph_obligation_debt = diagnostics.product_graph_obligation_debt;
+    value.product_graph_buffer_debt = diagnostics.product_graph_buffer_debt;
+    value.product_graph_handoff_debt = diagnostics.product_graph_handoff_debt;
+    value.policy_gate_subject_uid = diagnostics.policy_gate_subject_uid;
+    value.policy_gate_network_context = diagnostics.policy_gate_network_context;
+    value.policy_gate_blocked = u32::from(diagnostics.policy_gate_blocked);
+    value.policy_gate_reason_id = diagnostics.policy_gate_reason_id;
+    value.policy_gate_rule_id = diagnostics.policy_gate_rule_id;
+    value.policy_last_drop_revision = diagnostics.policy_last_drop_revision;
+    value.policy_last_drop_rule_id = diagnostics.policy_last_drop_rule_id;
+    value.policy_last_drop_completion_attempts = diagnostics.policy_last_drop_completion_attempts;
+    value.policy_last_drop_uid = diagnostics.policy_last_drop_uid;
+    value.policy_last_drop_network_context = diagnostics.policy_last_drop_network_context;
+    value.policy_last_drop_reason_id = diagnostics.policy_last_drop_reason_id;
+    value.policy_last_drop_verdict = diagnostics.policy_last_drop_verdict;
+    value.policy_last_drop_winner = diagnostics.policy_last_drop_winner;
+    value.policy_last_drop_uid_known = u32::from(diagnostics.policy_last_drop_uid_known);
+    value.policy_last_drop_device_direction = diagnostics.policy_last_drop_device_direction;
+    value.policy_l4_active_revision = diagnostics.policy_l4_active_revision;
+    value.policy_l4_rule_id = diagnostics.policy_l4_rule_id;
+    value.policy_l4_no_match_records = diagnostics.policy_l4_no_match_records;
+    value.policy_l4_last_match_revision = diagnostics.policy_l4_last_match_revision;
+    value.policy_l4_last_match_rule_id = diagnostics.policy_l4_last_match_rule_id;
+    value.policy_l4_subject_uid = diagnostics.policy_l4_subject_uid;
+    value.policy_l4_network_context = diagnostics.policy_l4_network_context;
+    value.policy_l4_ip_family = diagnostics.policy_l4_ip_family;
+    value.policy_l4_ip_protocol = diagnostics.policy_l4_ip_protocol;
+    value.policy_l4_direction = diagnostics.policy_l4_direction;
+    value.policy_l4_action = diagnostics.policy_l4_action;
+    value.policy_l4_priority = diagnostics.policy_l4_priority;
+    value.policy_l4_order = diagnostics.policy_l4_order;
+    value.policy_l4_reason_id = diagnostics.policy_l4_reason_id;
+    value.policy_l4_last_match_uid = diagnostics.policy_l4_last_match_uid;
+    value.policy_l4_last_match_network_context = diagnostics.policy_l4_last_match_network_context;
+    value.policy_l4_last_match_reason_id = diagnostics.policy_l4_last_match_reason_id;
+    value.policy_l4_last_match_verdict = diagnostics.policy_l4_last_match_verdict;
+    value.policy_l4_last_match_winner = diagnostics.policy_l4_last_match_winner;
+    value.policy_l4_last_match_uid_known = diagnostics.policy_l4_last_match_uid_known;
+    value.policy_l4_last_match_device_direction = diagnostics.policy_l4_last_match_device_direction;
+    value.policy_l4_last_match_action = diagnostics.policy_l4_last_match_action;
+    value.policy_l4_last_evaluation_result = diagnostics.policy_l4_last_evaluation_result;
+    value.policy_l4_last_evaluation_verdict = diagnostics.policy_l4_last_evaluation_verdict;
+    value.policy_l4_last_evaluation_device_direction =
+        diagnostics.policy_l4_last_evaluation_device_direction;
+    value.policy_l4_view_active = diagnostics.policy_l4_view_active;
+    value.policy_l4_view_rule_count = diagnostics.policy_l4_view_rule_count;
+    value.policy_l4_view_max_probes = diagnostics.policy_l4_view_max_probes;
+    value.policy_l4_view_last_match_winner_rank = diagnostics.policy_l4_view_last_match_winner_rank;
+    value.policy_l4_view_last_match_probes = diagnostics.policy_l4_view_last_match_probes;
+    value.policy_l4_view_last_match_candidate_count =
+        diagnostics.policy_l4_view_last_match_candidate_count;
+    value.policy_l4_view_last_no_match_reason = diagnostics.policy_l4_view_last_no_match_reason;
+    value.policy_l4_typed_match_policy_key = diagnostics.policy_l4_typed_match_policy_key;
+    value.policy_l4_typed_match_probe_key = diagnostics.policy_l4_typed_match_probe_key;
+    value.policy_l4_last_evaluation_probe_key = diagnostics.policy_l4_last_evaluation_probe_key;
+    value
+}
+
+fn error_diagnostics(error: &ProductError, generation: u64) -> ProductDiagnostics {
+    let status = error_status(error, generation);
+    let mut diag = Diagnostics::empty(status.generation);
+    diag.abi_version = status.abi_version;
+    diag.api_version = status.api_version;
+    diag.code = ErrorCode::from_raw(status.status_code);
+    diag.error_detail = crate::bounded_string(&status.error_detail);
+    diagnostics_to_ffi(&diag)
+}
+
+fn invalid_diagnostics(generation: u64, detail: &str) -> ProductDiagnostics {
+    let mut diag = Diagnostics::empty(generation);
+    diag.code = ErrorCode::InvalidArgument;
+    diag.error_detail = detail.to_owned();
+    diagnostics_to_ffi(&diag)
+}
+
+fn panic_diagnostics(generation: u64) -> ProductDiagnostics {
+    let mut diag = Diagnostics::empty(generation);
+    diag.code = ErrorCode::InternalError;
+    diag.error_detail = "Product Core facade panicked".to_owned();
+    diagnostics_to_ffi(&diag)
 }
 
 fn error_status(error: &ProductError, generation: u64) -> ProductStatus {
@@ -738,6 +780,53 @@ pub unsafe extern "C" fn sakamoto_product_core_query(
         Ok(Err(code)) => code.raw(),
         Err(_) => {
             unsafe { *out_status = panic_status(generation) };
+            ErrorCode::InternalError.raw()
+        }
+    }
+}
+
+/// Query on-demand Packet Diagnostics for a generation (excluded from Android hot path).
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_core_query_diagnostics(
+    handle: *mut ProductCoreHandle,
+    generation: u64,
+    out_diagnostics: *mut ProductDiagnostics,
+) -> c_uint {
+    if out_diagnostics.is_null() {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    unsafe {
+        *out_diagnostics =
+            invalid_diagnostics(generation, "invalid Product Core diagnostics arguments");
+    }
+    if handle.is_null() {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &mut *handle };
+        if handle.core.generation() != generation {
+            let mut diag = Diagnostics::empty(generation);
+            diag.code = ErrorCode::StaleHandle;
+            diag.error_detail = "Product Core generation does not match the handle".to_owned();
+            unsafe { *out_diagnostics = diagnostics_to_ffi(&diag) };
+            return Err(ErrorCode::StaleHandle);
+        }
+        match handle.core.query_diagnostics() {
+            Ok(diagnostics) => {
+                unsafe { *out_diagnostics = diagnostics_to_ffi(&diagnostics) };
+                Ok(())
+            }
+            Err(error) => {
+                unsafe { *out_diagnostics = error_diagnostics(&error, generation) };
+                Err(error.code())
+            }
+        }
+    }));
+    match result {
+        Ok(Ok(())) => ErrorCode::Ok.raw(),
+        Ok(Err(code)) => code.raw(),
+        Err(_) => {
+            unsafe { *out_diagnostics = panic_diagnostics(generation) };
             ErrorCode::InternalError.raw()
         }
     }
@@ -930,50 +1019,292 @@ pub unsafe extern "C" fn sakamoto_product_control_shutdown(server: *mut crate::c
     }));
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sakamoto_product_control_dispatch(
-    handle: *mut ProductCoreHandle,
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProductControlStatusMeta {
+    pub profile: ProductBytes,
+    pub state: ProductBytes,
+    pub generation: u64,
+    pub health: ProductBytes,
+    pub protection_running: u8,
+    pub reserved: [u8; 7],
+    pub error_code: ProductBytes,
+    pub error_message: ProductBytes,
+}
+
+fn parse_control_utf8(bytes: ProductBytes, field: &str) -> Result<String, sakamoto_control_ipc::ControlError> {
+    let slice = unsafe { control_bytes(bytes) }
+        .ok_or_else(|| control_argument(format!("invalid {field} bytes")))?;
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|_| control_argument(format!("{field} is not UTF-8")))
+}
+
+fn parse_control_optional_utf8(
+    bytes: ProductBytes,
+    field: &str,
+) -> Result<Option<String>, sakamoto_control_ipc::ControlError> {
+    let text = parse_control_utf8(bytes, field)?;
+    Ok((!text.is_empty()).then_some(text))
+}
+
+fn project_android_status(
+    profile: &str,
+    state: &str,
     generation: u64,
-    store: ProductBytes,
-    status: ProductBytes,
-    request: ProductBytes,
+    health: String,
+    protection_running: bool,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    core_status: Option<&Status>,
+) -> Result<sakamoto_control_ipc::ControlRuntimeStatus, sakamoto_control_ipc::ControlError> {
+    use sakamoto_control_ipc::{ControlRuntimeStatus, Platform, RuntimeProfile, RuntimeState};
+    let profile = match profile {
+        "root" => RuntimeProfile::Root,
+        "vpn" => RuntimeProfile::Vpn,
+        "linux_host" => RuntimeProfile::LinuxHost,
+        other => return Err(control_argument(format!("unknown profile: {other}"))),
+    };
+    let state = match state {
+        "stopped" => RuntimeState::Stopped,
+        "starting" => RuntimeState::Starting,
+        "running" => RuntimeState::Running,
+        "stopping" => RuntimeState::Stopping,
+        "error" => RuntimeState::Error,
+        other => return Err(control_argument(format!("unknown state: {other}"))),
+    };
+    let mut target = ControlRuntimeStatus {
+        platform: Platform::Android,
+        state,
+        profile,
+        generation,
+        protection_running,
+        core_ready: false,
+        adapter_available: false,
+        health,
+        error_code,
+        error_message,
+        policy_active_revision: None,
+        policy_effective_rules: None,
+        logical_hits: None,
+        actual_drops: None,
+    };
+    if let Some(live) = core_status {
+        crate::control_server::update_core_status(&mut target, live);
+    }
+    Ok(target)
+}
+
+fn emit_control_reply(
+    encoded: std::thread::Result<Result<Vec<u8>, serde_json::Error>>,
     sink: ControlReplySink,
     sink_context: *mut std::ffi::c_void,
 ) {
-    use crate::control_server::{dispatch_management, status_value};
-    use sakamoto_control_ipc::{ControlError, ControlResponse, MAX_FRAME_BYTES};
-    // Dev/test unwind builds contain dispatch and encoding panics at the
-    // ABI boundary. Workspace release builds use panic = "abort".
-    let encoded = catch_unwind(AssertUnwindSafe(|| {
-        let dispatch = || {
-        let core = if handle.is_null() {
-            None
-        } else {
-            // The caller holds its Session monitor, and its owning lifecycle
-            // queue cannot run disconnect/destroy until this dispatch returns.
-            let core = unsafe { &mut (*handle).core };
-            if core.generation() != generation {
-                return Err(ControlError::new("stale_session", "Product Core generation changed"));
-            }
-            Some(core)
-        };
-        if status.length != 0 {
-            let bytes = unsafe { control_bytes(status) }.ok_or_else(|| control_argument("invalid status bytes"))?;
-            let status = serde_json::from_slice(bytes).map_err(|error| control_argument(error.to_string()))?;
-            status_value(status)
-        } else {
-            let store = socket_path(store).map_err(|_| control_argument("invalid observation path"))?;
-            let input = unsafe { control_bytes(request) }.ok_or_else(|| control_argument("invalid request bytes"))?;
-            let request = serde_json::from_slice(input).map_err(|error| control_argument(error.to_string()))?;
-            dispatch_management(request, core, Path::new(&store))
-        }
-        };
-        serde_json::to_vec(&ControlResponse::from(dispatch()))
-    }));
+    use sakamoto_control_ipc::MAX_FRAME_BYTES;
     let reply: &[u8] = match &encoded {
         Ok(Ok(reply)) if reply.len() <= MAX_FRAME_BYTES => reply,
         Ok(Ok(_)) => br#"{"outcome":"error","error":{"code":"frame_too_large","message":"control reply exceeds the frame limit"}}"#,
         _ => br#"{"outcome":"error","error":{"code":"internal_error","message":"Product Core dispatch failed"}}"#,
     };
     unsafe { sink(sink_context, ProductBytes { data: reply.as_ptr(), length: reply.len() as u32 }) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_control_status(
+    handle: *mut ProductCoreHandle,
+    generation: u64,
+    meta: *const ProductControlStatusMeta,
+    sink: ControlReplySink,
+    sink_context: *mut std::ffi::c_void,
+) {
+    use crate::control_server::status_value;
+    use sakamoto_control_ipc::{ControlError, ControlResponse};
+    let encoded = catch_unwind(AssertUnwindSafe(|| {
+        let project = || {
+            if meta.is_null() {
+                return Err(control_argument("missing status metadata"));
+            }
+            let meta = unsafe { &*meta };
+            let profile = parse_control_utf8(meta.profile, "profile")?;
+            let state = parse_control_utf8(meta.state, "state")?;
+            let health = parse_control_utf8(meta.health, "health")?;
+            let error_code = parse_control_optional_utf8(meta.error_code, "error_code")?;
+            let error_message = parse_control_optional_utf8(meta.error_message, "error_message")?;
+            let core_status = if handle.is_null() {
+                None
+            } else {
+                let core = unsafe { &mut (*handle).core };
+                if core.generation() != generation {
+                    return Err(ControlError::new(
+                        "stale_session",
+                        "Product Core generation changed",
+                    ));
+                }
+                core.query().ok()
+            };
+            let status = project_android_status(
+                &profile,
+                &state,
+                meta.generation,
+                health,
+                meta.protection_running != 0,
+                error_code,
+                error_message,
+                core_status.as_ref(),
+            )?;
+            status_value(status)
+        };
+        serde_json::to_vec(&ControlResponse::from(project()))
+    }));
+    emit_control_reply(encoded, sink, sink_context);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_control_dispatch(
+    handle: *mut ProductCoreHandle,
+    generation: u64,
+    store: ProductBytes,
+    request: ProductBytes,
+    sink: ControlReplySink,
+    sink_context: *mut std::ffi::c_void,
+) {
+    use crate::control_server::dispatch_management;
+    use sakamoto_control_ipc::{ControlError, ControlResponse};
+    // Dev/test unwind builds contain dispatch and encoding panics at the
+    // ABI boundary. Workspace release builds use panic = "abort".
+    let encoded = catch_unwind(AssertUnwindSafe(|| {
+        let dispatch = || {
+            let core = if handle.is_null() {
+                None
+            } else {
+                // The caller holds its Session monitor, and its owning lifecycle
+                // queue cannot run disconnect/destroy until this dispatch returns.
+                let core = unsafe { &mut (*handle).core };
+                if core.generation() != generation {
+                    return Err(ControlError::new("stale_session", "Product Core generation changed"));
+                }
+                Some(core)
+            };
+            let store = socket_path(store).map_err(|_| control_argument("invalid observation path"))?;
+            let input = unsafe { control_bytes(request) }.ok_or_else(|| control_argument("invalid request bytes"))?;
+            let request = serde_json::from_slice(input).map_err(|error| control_argument(error.to_string()))?;
+            dispatch_management(request, core, Path::new(&store))
+        };
+        serde_json::to_vec(&ControlResponse::from(dispatch()))
+    }));
+    emit_control_reply(encoded, sink, sink_context);
+}
+
+#[cfg(test)]
+mod control_status_tests {
+    use super::*;
+    use sakamoto_control_ipc::{ControlResponse, ControlRuntimeStatus, Platform, RuntimeProfile, RuntimeState};
+
+    #[test]
+    fn android_status_projection_uses_shared_update_core_status() {
+        let mut live = Status::empty(42);
+        live.code = ErrorCode::Ok;
+        live.core_ready = true;
+        live.adapter_available = true;
+        live.protection_running = true;
+        live.policy_active_revision = 9;
+        live.policy_l4_rule_count = 12;
+        live.policy_l4_match_records = 345;
+        live.policy_drop_records = 67;
+
+        let projected = project_android_status(
+            "root",
+            "running",
+            42,
+            "running".into(),
+            false,
+            None,
+            None,
+            Some(&live),
+        )
+        .expect("live android status");
+        assert_eq!(projected.platform, Platform::Android);
+        assert_eq!(projected.profile, RuntimeProfile::Root);
+        assert_eq!(projected.state, RuntimeState::Running);
+        assert_eq!(projected.generation, 42);
+        assert!(projected.core_ready);
+        assert!(projected.adapter_available);
+        assert!(projected.protection_running);
+        assert_eq!(projected.policy_active_revision, Some(9));
+        assert_eq!(projected.policy_effective_rules, Some(12));
+        assert_eq!(projected.logical_hits, Some(345));
+        assert_eq!(projected.actual_drops, Some(67));
+
+        let offline = project_android_status(
+            "vpn",
+            "stopped",
+            42,
+            "paused".into(),
+            false,
+            Some("runtime_paused".into()),
+            Some("paused by user".into()),
+            None,
+        )
+        .expect("offline android status");
+        assert_eq!(offline.platform, Platform::Android);
+        assert_eq!(offline.profile, RuntimeProfile::Vpn);
+        assert_eq!(offline.state, RuntimeState::Stopped);
+        assert_eq!(offline.health, "paused");
+        assert!(!offline.core_ready);
+        assert!(!offline.adapter_available);
+        assert!(!offline.protection_running);
+        assert_eq!(offline.error_code.as_deref(), Some("runtime_paused"));
+        assert_eq!(offline.error_message.as_deref(), Some("paused by user"));
+        assert_eq!(offline.policy_active_revision, None);
+        assert_eq!(offline.policy_effective_rules, None);
+        assert_eq!(offline.logical_hits, None);
+        assert_eq!(offline.actual_drops, None);
+    }
+
+    #[test]
+    fn control_status_ffi_emits_v1_wire_response_for_offline_metadata() {
+        unsafe extern "C" fn capture(out: *mut std::ffi::c_void, bytes: ProductBytes) {
+            let slot = unsafe { &mut *out.cast::<Vec<u8>>() };
+            let slice = unsafe { std::slice::from_raw_parts(bytes.data, bytes.length as usize) };
+            slot.extend_from_slice(slice);
+        }
+        let pb = |s: &str| ProductBytes {
+            data: s.as_ptr(),
+            length: s.len() as u32,
+        };
+        let meta = ProductControlStatusMeta {
+            profile: pb("vpn"),
+            state: pb("stopped"),
+            generation: 7,
+            health: pb("unknown"),
+            protection_running: 0,
+            reserved: [0; 7],
+            error_code: pb(""),
+            error_message: pb(""),
+        };
+        let mut raw = Vec::new();
+        unsafe {
+            sakamoto_product_control_status(
+                std::ptr::null_mut(),
+                0,
+                &meta,
+                capture,
+                (&mut raw as *mut Vec<u8>).cast(),
+            );
+        }
+        let response: ControlResponse =
+            serde_json::from_slice(&raw).expect("valid v1 ControlResponse JSON");
+        let ControlResponse::Ok { result } = response else {
+            panic!("expected ok response, got {response:?}");
+        };
+        let decoded: ControlRuntimeStatus =
+            serde_json::from_value(result).expect("v1 ControlRuntimeStatus wire shape");
+        assert_eq!(decoded.platform, Platform::Android);
+        assert_eq!(decoded.profile, RuntimeProfile::Vpn);
+        assert_eq!(decoded.state, RuntimeState::Stopped);
+        assert_eq!(decoded.generation, 7);
+        assert_eq!(decoded.error_code, None);
+        assert_eq!(decoded.error_message, None);
+        assert_eq!(decoded.policy_active_revision, None);
+    }
 }
