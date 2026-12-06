@@ -38,7 +38,8 @@ def resolve_default_tools() -> tuple[Path, Path]:
 
 DEBUG_CLASSES = re.compile(
     r"Class descriptor\s+: 'L[^']*/(?:DebugControlActivity|DebugRuntimeControlBackend|"
-    r"[^/$';]*Probe|ReleaseDiagnosticsExport|RuntimeEvidenceFormatter)(?:\$[^';]*)?;'"
+    r"RuntimeControlBackend|[^/$';]*Probe|ReleaseDiagnosticsExport|RuntimeEvidenceFormatter)"
+    r"(?:\$[^';]*)?;'"
 )
 JAVA_MARKERS = (
     "debugNativeBuffers", "debugDnsTestTrust", "protect_false", "bind_failed",
@@ -129,9 +130,9 @@ def check_apk(apk, scratch, dexdump, llvm_bin, *, debug):
         assert "Lcom/longbridge/nsh/TestAgent;" not in dex, "Release DEX embeds NSH TestAgent"
     classes = DEBUG_CLASSES.findall(dex)
     if debug:
-        for top in ("DebugControlActivity", "DebugRuntimeControlBackend", "ProtocolFactsProbe",
-                    "FlowStackTcpProbe", "FlowStackConcurrentProbe", "ReleaseDiagnosticsExport",
-                    "RuntimeEvidenceFormatter"):
+        for top in ("DebugControlActivity", "DebugRuntimeControlBackend", "RuntimeControlBackend",
+                    "ProtocolFactsProbe", "FlowStackTcpProbe", "FlowStackConcurrentProbe",
+                    "ReleaseDiagnosticsExport", "RuntimeEvidenceFormatter"):
             assert any(row.endswith(f"/{top};'") for row in classes), f"Debug class missing: {top}"
     else:
         assert not classes, f"Release debug classes: {classes}"
