@@ -85,13 +85,22 @@ route_source() {
 
 run_device() {
     local serial="$1" endpoint="${SAKAMOTO_CORE_PEER_IPV4:-}" host_artifact apk
-    local device_state android_route device_ip host_route output_root output lock_fd
+    local device_state android_route device_ip host_route output_root output lock_fd lock_path lock_owner
     local -a adb=(./dev/adb -s "$serial")
     [[ -n "$serial" && "$serial" != */* ]] || fail "invalid device serial: $serial"
     output_root="${SAKAMOTO_CORE_DEVICE_OUTPUT_ROOT:-$PWD/build-output/core-regression}"
     mkdir -p "$output_root"
-    exec {lock_fd}>>"$PWD/build-output/.core-regression-device-$serial.lock"
-    flock -xn "$lock_fd" || fail "cannot lock device $serial (another regression may be running)"
+    lock_path="$(python3 -B tests/device/helpers/device_lock.py resolve --serial "$serial")" ||
+        fail "cannot resolve device lock path for $serial"
+    [[ ! -L "$lock_path" ]] || fail "refusing symlinked device lock file: $lock_path"
+    exec {lock_fd}<>"$lock_path"
+    if ! flock -xn "$lock_fd"; then
+        lock_owner="$(cat "$lock_path" 2>/dev/null || true)"
+        fail "cannot lock device $serial ($lock_path)${lock_owner:+; held by $lock_owner}"
+    fi
+    python3 -B tests/device/helpers/device_lock.py write-metadata \
+        --fd "$lock_fd" --serial "$serial" --owner "run-core-regression.sh" --checkout "$PWD" --pid "$$" ||
+        fail "cannot record device lock metadata for $serial"
 
     device_state="$("${adb[@]}" get-state)" || fail "cannot reach device $serial"
     [[ "${device_state%$'\r'}" == device ]] ||
@@ -123,7 +132,7 @@ run_device() {
     printf 'Device %s | traffic peer %s | evidence %s\n' "$serial" "$endpoint" "$output"
     # Keep the same open-file description across preflight and Python cleanup.
     SAKAMOTO_CORE_DEVICE_LOCK_FD="$lock_fd" \
-        python3 tests/device/s332-debug-query.py --serial "$serial" --output "$output" \
+        python3 -B tests/device/s332-debug-query.py --serial "$serial" --output "$output" \
         --host-artifact "$host_artifact" --endpoint "$endpoint" "${install[@]}"
 }
 

@@ -35,8 +35,8 @@ APK installed via in-place `adb install -r` (never `adb uninstall`):
 """
 import argparse
 import base64
-from contextlib import contextmanager
-import fcntl
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import io
@@ -46,11 +46,13 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import struct
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
@@ -61,21 +63,113 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = "com.sakamoto.snort.androidruntime"
 FILES_ROOT = f"/data/data/{PKG}/files"
 BACKUP_DIR = f"{FILES_ROOT}/.s59-backup"
+BACKUP_MANIFEST = f"{BACKUP_DIR}/manifest.json"
+BACKUP_SUBDIRS = ("observation", "rule-configuration")
+TRACKED_FILES = (
+    f"{FILES_ROOT}/observation/overall.sqlite3",
+    f"{FILES_ROOT}/observation/overall.json",
+    f"{FILES_ROOT}/rule-configuration/rules.conf",
+)
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 REMOTE_UI_XML = "/sdcard/s59-ui.xml"
 
 
 @contextmanager
 def device_lock(serial: str):
-    if not serial or "/" in serial:
-        raise SystemExit(f"S59: invalid device serial: {serial}")
-    path = ROOT / "build-output" / f".core-regression-device-{serial}.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
+    lock_mod = load_module("s59_device_lock", "tests/device/helpers/device_lock.py")
+    try:
+        with lock_mod.device_lock(serial, owner="s59-v1-release-acceptance", checkout=ROOT) as lease:
+            yield lease
+    except lock_mod.DeviceLockError as exc:
+        raise SystemExit(f"S59: {exc}") from None
+
+
+class TerminationSignal(BaseException):
+    def __init__(self, signum: int):
+        self.signum = int(signum)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit(f"S59: device {serial} is locked by another run") from None
-        yield
+            self.signal_name = signal.Signals(signum).name
+        except ValueError:
+            self.signal_name = str(signum)
+        super().__init__(f"terminated by signal {self.signal_name} ({self.signum})")
+
+
+class _SignalGuard:
+    """Convert SIGTERM/SIGINT into TerminationSignal so finally teardown runs cleanly."""
+
+    def __init__(self):
+        self.received_signum: int | None = None
+        self.in_teardown: bool = False
+        self._prev_handlers: dict[int, object] = {}
+
+    def _handler(self, signum: int, _frame) -> None:
+        if self.received_signum is not None or self.in_teardown:
+            if self.received_signum is None:
+                self.received_signum = int(signum)
+            return
+        self.received_signum = int(signum)
+        raise TerminationSignal(signum)
+
+    def __enter__(self) -> "_SignalGuard":
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self._prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._handler)
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        for sig, prev in self._prev_handlers.items():
+            signal.signal(sig, prev)
+
+
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    pid = proc.pid
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        time.sleep(0.02)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_subprocess_in_group(
+    cmd: list[str],
+    *,
+    input_bytes: bytes | None = None,
+    timeout: int = 45,
+) -> subprocess.CompletedProcess:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if input_bytes is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        try:
+            proc.communicate(timeout=2)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+        raise
+    except BaseException:
+        _terminate_process_group(proc)
+        try:
+            proc.wait(timeout=2)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def load_module(name: str, relative: str):
@@ -202,11 +296,13 @@ class SimpleDnsPeer:
 
 
 class Acceptance:
-    def __init__(self, args):
+    def __init__(self, args, *, signal_guard: _SignalGuard | None = None):
         self.args = args
+        self._signal_guard = signal_guard
         self.out = args.output.resolve()
         self.out.mkdir(parents=True, exist_ok=True)
         self.peers = []
+        self.preflight_passed = False
         self.backup_created = False
         self.ui_dump_owned = False
         self.pre_install_hashes: dict[str, str | None] = {}
@@ -238,7 +334,7 @@ class Acceptance:
         cmd = [str(ROOT / "dev/adb"), "-s", self.args.serial, *map(str, args)]
         proc = None
         for attempt in range(4):
-            proc = subprocess.run(cmd, input=input_bytes, capture_output=True, timeout=timeout)
+            proc = _run_subprocess_in_group(cmd, input_bytes=input_bytes, timeout=timeout)
             with (self.out / "device-operations.jsonl").open("a") as log:
                 log.write(json.dumps({"at": time.time(), "args": list(map(str, args)), "code": proc.returncode}) + "\n")
             if proc.returncode == 0:
@@ -302,11 +398,209 @@ class Acceptance:
         return self.parse_properties(raw)
 
     def file_sha256_on_device(self, remote_path: str) -> str | None:
-        out = self.su(f"if [ -f {shlex.quote(remote_path)} ]; then sha256sum {shlex.quote(remote_path)}; else echo MISSING; fi")
-        line = out.strip().splitlines()[-1] if out.strip() else "MISSING"
+        out = self.su(
+            f"set -eu; if [ -f {shlex.quote(remote_path)} ]; then sha256sum {shlex.quote(remote_path)}; else echo MISSING; fi",
+            stdout_only=True,
+        )
+        line = out.strip().splitlines()[-1] if out.strip() else ""
         if line == "MISSING":
             return None
-        return line.split()[0]
+        digest = line.split()[0] if line.split() else ""
+        if not SHA256_HEX_RE.fullmatch(digest):
+            raise RuntimeError(f"invalid sha256sum output for {remote_path}: {out!r}")
+        return digest.lower()
+
+    def backup_exists_on_device(self) -> bool:
+        out = self.su(
+            f"set -eu; if [ -e {shlex.quote(BACKUP_DIR)} ] || [ -L {shlex.quote(BACKUP_DIR)} ]; "
+            f"then echo EXISTS; else echo ABSENT; fi",
+            stdout_only=True,
+        )
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if not lines or lines[-1] not in ("EXISTS", "ABSENT"):
+            raise RuntimeError(f"unexpected backup existence check output: {out!r}")
+        return lines[-1] == "EXISTS"
+
+    def refuse_if_backup_exists(self) -> None:
+        if self.backup_exists_on_device():
+            raise RuntimeError(
+                f"unrecovered backup already exists at {BACKUP_DIR}; refusing to overwrite. "
+                f"Run with --restore-only --serial {self.args.serial} to recover and verify hashes first."
+            )
+
+    @staticmethod
+    def _validate_hashes_map(hashes: object, *, source: str) -> dict[str, str | None]:
+        if not isinstance(hashes, dict) or not hashes:
+            raise RuntimeError(f"{source}: tracked file hashes must be a non-empty mapping")
+        validated: dict[str, str | None] = {}
+        for path, digest in hashes.items():
+            if (
+                not isinstance(path, str)
+                or "\x00" in path
+                or not path.startswith(f"{FILES_ROOT}/")
+                or ".." in Path(path).parts
+            ):
+                raise RuntimeError(f"{source}: invalid tracked file path: {path!r}")
+            if digest is None:
+                validated[path] = None
+            elif isinstance(digest, str) and SHA256_HEX_RE.fullmatch(digest):
+                validated[path] = digest.lower()
+            else:
+                raise RuntimeError(f"{source}: invalid sha256 digest for {path}: {digest!r}")
+        return validated
+
+    def create_backup(self, pre_test_hashes: dict[str, str | None]) -> dict:
+        validated = self._validate_hashes_map(pre_test_hashes, source="pre_test_hashes")
+        manifest = {
+            "version": 1,
+            "package": PKG,
+            "files_root": FILES_ROOT,
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "directories": list(BACKUP_SUBDIRS),
+            "tracked_files": validated,
+        }
+        manifest_b64 = base64.b64encode(
+            (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        ).decode("ascii")
+        manifest_tmp = f"{BACKUP_MANIFEST}.tmp"
+        subdirs = " ".join(shlex.quote(d) for d in BACKUP_SUBDIRS)
+        self.su(
+            f"set -eu; "
+            f"if [ -e {shlex.quote(BACKUP_DIR)} ] || [ -L {shlex.quote(BACKUP_DIR)} ]; then "
+            f"  echo 'BACKUP_ALREADY_EXISTS' >&2; exit 2; "
+            f"fi; "
+            f"mkdir -p {shlex.quote(FILES_ROOT)}; "
+            f"mkdir {shlex.quote(BACKUP_DIR)}; "
+            f"for d in {subdirs}; do "
+            f"  if [ -e {shlex.quote(FILES_ROOT)}/$d ]; then "
+            f"    cp -a {shlex.quote(FILES_ROOT)}/$d {shlex.quote(BACKUP_DIR)}/; "
+            f"  fi; "
+            f"done; "
+            f"printf %s {shlex.quote(manifest_b64)} | base64 -d > {shlex.quote(manifest_tmp)}; "
+            f"mv {shlex.quote(manifest_tmp)} {shlex.quote(BACKUP_MANIFEST)}; "
+            f"test -s {shlex.quote(BACKUP_MANIFEST)}"
+        )
+        self.pre_test_hashes = validated
+        self.backup_created = True
+        return manifest
+
+    def read_backup_manifest(self) -> dict:
+        self.su(
+            f"set -eu; test -d {shlex.quote(BACKUP_DIR)} && test ! -L {shlex.quote(BACKUP_DIR)} "
+            f"&& test -f {shlex.quote(BACKUP_MANIFEST)} && test ! -L {shlex.quote(BACKUP_MANIFEST)}"
+        )
+        raw = self.su_read_bytes(BACKUP_MANIFEST)
+        try:
+            manifest = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"invalid backup manifest JSON at {BACKUP_MANIFEST}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise RuntimeError(f"backup manifest at {BACKUP_MANIFEST} must be a JSON object")
+        dirs = manifest.get("directories", list(BACKUP_SUBDIRS))
+        if not isinstance(dirs, list) or not dirs or any(d not in BACKUP_SUBDIRS for d in dirs):
+            raise RuntimeError(f"backup manifest at {BACKUP_MANIFEST} has invalid directories: {dirs!r}")
+        validated_hashes = self._validate_hashes_map(manifest.get("tracked_files"), source=BACKUP_MANIFEST)
+        return {
+            "version": manifest.get("version"),
+            "directories": dirs,
+            "tracked_files": validated_hashes,
+        }
+
+    def restore_backup(self, expected_hashes: dict[str, str | None] | None = None) -> dict:
+        if not self.backup_exists_on_device():
+            raise RuntimeError(f"backup directory missing at {BACKUP_DIR}; cannot restore")
+        directories = list(BACKUP_SUBDIRS)
+        if expected_hashes is None:
+            manifest = self.read_backup_manifest()
+            expected = manifest["tracked_files"]
+            directories = manifest["directories"]
+        else:
+            expected = self._validate_hashes_map(expected_hashes, source="pre_test_hashes")
+
+        # Force-stop app briefly so SQLite handles close cleanly before restoring files.
+        # Atomic fail-safe restore: stage under set -eu without deleting BACKUP_DIR;
+        # only delete BACKUP_DIR in a separate command AFTER SHA-256 verification succeeds.
+        self.adb("shell", "am", "force-stop", PKG)
+        time.sleep(0.5)
+        subdirs = " ".join(shlex.quote(d) for d in directories)
+        self.su(
+            f"set -eu; "
+            f"test -d {shlex.quote(BACKUP_DIR)} && test ! -L {shlex.quote(BACKUP_DIR)}; "
+            f"for d in {subdirs}; do "
+            f"  dst={shlex.quote(FILES_ROOT)}/$d; "
+            f"  bak={shlex.quote(BACKUP_DIR)}/$d; "
+            f"  tmp={shlex.quote(FILES_ROOT)}/.$d.s59restore; "
+            f"  old={shlex.quote(FILES_ROOT)}/.$d.s59old; "
+            f"  rm -rf \"$tmp\" \"$old\"; "
+            f"  if [ -e \"$bak\" ]; then "
+            f"    cp -a \"$bak\" \"$tmp\"; "
+            f"    if [ -e \"$dst\" ]; then mv \"$dst\" \"$old\"; fi; "
+            f"    mv \"$tmp\" \"$dst\"; "
+            f"    rm -rf \"$old\"; "
+            f"  else "
+            f"    rm -rf \"$dst\"; "
+            f"  fi; "
+            f"done"
+        )
+        restored_hashes = {p: self.file_sha256_on_device(p) for p in expected}
+        if not expected or restored_hashes != expected:
+            raise RuntimeError(
+                f"restored hashes mismatch (backup preserved at {BACKUP_DIR}): "
+                f"restored={restored_hashes} != expected={expected}"
+            )
+        self.su(f"set -eu; rm -rf {shlex.quote(BACKUP_DIR)}")
+        final_snap = self.read_snapshot()
+        final_chains = self.residual_iptables_chains()
+        final_tuns = self.active_tun_interfaces()
+        return {
+            "backup_present": True,
+            "files_restored_byte_for_byte": True,
+            "restored_hashes": restored_hashes,
+            "final_state": final_snap.get("state"),
+            "final_may_be_active": final_snap.get("mayBeActive"),
+            "residual_iptables_chains": final_chains,
+            "residual_tun_interfaces": final_tuns,
+        }
+
+    def restore_only(self) -> dict:
+        try:
+            ksu_id = self.su("id").strip()
+            assert "uid=0" in ksu_id, f"KernelSU root grant required: {ksu_id}"
+            self.result["checks"]["kernelsu_before"] = ksu_id
+            if not self.backup_exists_on_device():
+                self.result["checks"]["restoration"] = {
+                    "backup_present": False,
+                    "files_restored_byte_for_byte": False,
+                }
+                self.result["status"] = "PASS"
+                return self.result
+
+            snap = self.read_snapshot()
+            if snap and (snap.get("state") != "stopped" or snap.get("mayBeActive") != "false"):
+                try:
+                    self.ensure_stopped_via_ui_or_state()
+                except Exception as exc:
+                    self.result.setdefault("warnings", []).append(f"ensure_stopped: {exc!r}")
+
+            if self._signal_guard is not None:
+                self._signal_guard.in_teardown = True
+            self.result["checks"]["restoration"] = self.restore_backup(expected_hashes=None)
+            if self._signal_guard is not None and self._signal_guard.received_signum is not None:
+                raise TerminationSignal(self._signal_guard.received_signum)
+            self.result["status"] = "PASS"
+            return self.result
+        except TerminationSignal as exc:
+            self.result["status"] = "HOLD"
+            self.result["terminated_by_signal"] = exc.signal_name
+            self.result["error"] = repr(exc)
+            raise
+        except BaseException as exc:
+            self.result["status"] = "HOLD"
+            self.result["error"] = repr(exc)
+            self.result["traceback"] = traceback.format_exc()
+            raise
+        finally:
+            self.save_json("acceptance-result.json", self.result)
 
     def residual_iptables_chains(self) -> int:
         out = self.su("iptables-save | grep -ci sakamoto_product || true")
@@ -1113,20 +1407,19 @@ class Acceptance:
 
     def run(self):
         http_mod = load_module("s59_http_peer", "tests/device/helpers/s325_http_peer.py")
-        tracked_files = [
-            f"{FILES_ROOT}/observation/overall.sqlite3",
-            f"{FILES_ROOT}/observation/overall.json",
-            f"{FILES_ROOT}/rule-configuration/rules.conf",
-        ]
+        tracked_files = list(TRACKED_FILES)
         try:
-            # Step 0: verify KernelSU grant and quiescent starting state
+            # Step 0: verify KernelSU grant, absence of unrecovered backup, and quiescent starting state
             ksu_id = self.su("id").strip()
             assert "uid=0" in ksu_id, f"KernelSU root grant required: {ksu_id}"
             self.result["checks"]["kernelsu_before"] = ksu_id
 
+            self.refuse_if_backup_exists()
+
             snap_before = self.read_snapshot()
             if snap_before and snap_before.get("state") != "stopped":
                 raise RuntimeError(f"device must start in stopped state: {snap_before}")
+            self.preflight_passed = True
 
             self.pre_install_hashes = {p: self.file_sha256_on_device(p) for p in tracked_files}
             self.result["checks"]["pre_install_hashes"] = self.pre_install_hashes
@@ -1194,14 +1487,7 @@ class Acceptance:
             }
 
             # Step 4: Backup existing user observation & rules before modifying rules/traffic
-            self.pre_test_hashes = dict(post_install_hashes)
-            self.su(
-                f"rm -rf {shlex.quote(BACKUP_DIR)} && mkdir -p {shlex.quote(BACKUP_DIR)} && "
-                f"for d in observation rule-configuration; do "
-                f"  if [ -e {shlex.quote(FILES_ROOT)}/$d ]; then cp -a {shlex.quote(FILES_ROOT)}/$d {shlex.quote(BACKUP_DIR)}/; fi; "
-                f"done"
-            )
-            self.backup_created = True
+            self.create_backup(post_install_hashes)
 
             # Start host independent HTTP (allow + blocked port) and DNS peers
             http_allow_dir = self.out / "peer-http-allow"
@@ -1444,11 +1730,18 @@ class Acceptance:
             self.result["checks"]["cumulative_leak_audit"] = final_cum_audit
 
             self.result["status"] = "PASS"
+        except TerminationSignal as exc:
+            self.result["status"] = "HOLD"
+            self.result["terminated_by_signal"] = exc.signal_name
+            self.result["error"] = repr(exc)
+            raise
         except BaseException as exc:
             self.result["error"] = repr(exc)
             self.result["traceback"] = traceback.format_exc()
             raise
         finally:
+            if self._signal_guard is not None:
+                self._signal_guard.in_teardown = True
             cleanup_errors: list[str] = []
             for peer in self.peers:
                 try:
@@ -1456,53 +1749,15 @@ class Acceptance:
                 except BaseException as exc:
                     cleanup_errors.append(f"peer_close: {exc!r}")
 
-            try:
-                self.ensure_stopped_via_ui_or_state()
-            except BaseException as exc:
-                cleanup_errors.append(f"ensure_stopped: {exc!r}")
+            if self.preflight_passed:
+                try:
+                    self.ensure_stopped_via_ui_or_state()
+                except BaseException as exc:
+                    cleanup_errors.append(f"ensure_stopped: {exc!r}")
 
             if self.backup_created:
                 try:
-                    # Force-stop app briefly so SQLite handles close cleanly before restoring files.
-                    # Atomic fail-safe restore: stage under set -e without deleting BACKUP_DIR;
-                    # only delete BACKUP_DIR in a separate command AFTER SHA-256 verification succeeds.
-                    self.adb("shell", "am", "force-stop", PKG)
-                    time.sleep(0.5)
-                    self.su(
-                        f"set -e; "
-                        f"for d in observation rule-configuration; do "
-                        f"  dst={shlex.quote(FILES_ROOT)}/$d; "
-                        f"  bak={shlex.quote(BACKUP_DIR)}/$d; "
-                        f"  tmp={shlex.quote(FILES_ROOT)}/.$d.s59restore; "
-                        f"  old={shlex.quote(FILES_ROOT)}/.$d.s59old; "
-                        f"  rm -rf \"$tmp\" \"$old\"; "
-                        f"  if [ -e \"$bak\" ]; then "
-                        f"    cp -a \"$bak\" \"$tmp\" && "
-                        f"    ( [ ! -e \"$dst\" ] || mv \"$dst\" \"$old\" ) && "
-                        f"    mv \"$tmp\" \"$dst\" && "
-                        f"    rm -rf \"$old\"; "
-                        f"  else "
-                        f"    rm -rf \"$dst\"; "
-                        f"  fi; "
-                        f"done"
-                    )
-                    restored_hashes = {p: self.file_sha256_on_device(p) for p in tracked_files}
-                    assert restored_hashes == self.pre_test_hashes, (
-                        f"restored hashes mismatch (backup preserved at {BACKUP_DIR}): "
-                        f"{restored_hashes} != {self.pre_test_hashes}"
-                    )
-                    self.su(f"rm -rf {shlex.quote(BACKUP_DIR)}")
-                    final_snap = self.read_snapshot()
-                    final_chains = self.residual_iptables_chains()
-                    final_tuns = self.active_tun_interfaces()
-                    self.result["checks"]["restoration"] = {
-                        "files_restored_byte_for_byte": True,
-                        "restored_hashes": restored_hashes,
-                        "final_state": final_snap.get("state"),
-                        "final_may_be_active": final_snap.get("mayBeActive"),
-                        "residual_iptables_chains": final_chains,
-                        "residual_tun_interfaces": final_tuns,
-                    }
+                    self.result["checks"]["restoration"] = self.restore_backup(self.pre_test_hashes)
                 except BaseException as exc:
                     cleanup_errors.append(f"restore: {exc!r}")
 
@@ -1521,9 +1776,9 @@ class Acceptance:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="ADB device serial (e.g. 28201JEGR0XPAJ)")
-    parser.add_argument("--apk", type=Path, required=True, help="Path to sakamoto-runtime-release-candidate.apk")
-    parser.add_argument("--endpoint", required=True, help="Host LAN IPv4 reachable from device (e.g. 192.168.4.5)")
-    parser.add_argument("--output", type=Path, required=True, help="Evidence output directory")
+    parser.add_argument("--apk", type=Path, help="Path to sakamoto-runtime-release-candidate.apk")
+    parser.add_argument("--endpoint", help="Host LAN IPv4 reachable from device (e.g. 192.168.4.5)")
+    parser.add_argument("--output", type=Path, help="Evidence output directory")
     parser.add_argument("--allow-port", type=int, default=18081, help="Host HTTP peer port for allowed traffic")
     parser.add_argument("--block-port", type=int, default=18082, help="Host HTTP peer port blocked by custom Tab 2 rule")
     parser.add_argument("--dns-port", type=int, default=15353, help="Host UDP DNS peer port for Tab 4 custom DNS proxy")
@@ -1533,13 +1788,43 @@ def main():
         default="all",
         help="Execution scope ('all' runs full install+Root+ADR-0002+VPN acceptance; 'vpn-only' smokes VPN tail fast)",
     )
+    parser.add_argument(
+        "--restore-only",
+        action="store_true",
+        help="Acquire device lock, restore BACKUP_DIR if present, verify hashes against manifest, clean BACKUP_DIR only after match, and exit 0 without running tests",
+    )
     args = parser.parse_args()
-    if not args.apk.is_file():
-        raise SystemExit(f"APK not found: {args.apk}")
-    with device_lock(args.serial):
-        runner = Acceptance(args)
-        runner.run()
-    print(json.dumps({"status": runner.result["status"], "output": str(args.output)}, ensure_ascii=False))
+    runner: Acceptance | None = None
+    out_val: str | None = str(args.output) if args.output is not None else None
+    try:
+        with _SignalGuard() as sig_guard:
+            if args.restore_only:
+                with ExitStack() as stack:
+                    stack.enter_context(device_lock(args.serial))
+                    if args.output is None:
+                        tmp_out = stack.enter_context(tempfile.TemporaryDirectory(prefix="s59-restore-only-"))
+                        args.output = Path(tmp_out)
+                    runner = Acceptance(args, signal_guard=sig_guard)
+                    runner.restore_only()
+            else:
+                if not args.apk or not args.endpoint or not args.output:
+                    parser.error("full acceptance requires --apk, --endpoint, and --output (or pass --restore-only)")
+                if not args.apk.is_file():
+                    raise SystemExit(f"APK not found: {args.apk}")
+                with device_lock(args.serial):
+                    runner = Acceptance(args, signal_guard=sig_guard)
+                    runner.run()
+    except TerminationSignal as sig:
+        payload = {
+            "status": runner.result["status"] if runner is not None else "HOLD",
+            "terminated_by_signal": sig.signal_name,
+            "output": out_val,
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        raise SystemExit(128 + sig.signum)
+
+    assert runner is not None
+    print(json.dumps({"status": runner.result["status"], "output": out_val}, ensure_ascii=False))
     if runner.result["status"] != "PASS":
         raise SystemExit(1)
 
