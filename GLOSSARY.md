@@ -34,6 +34,10 @@ _Avoid_: second dataplane, direct tunnel writer, built-in SOCKS5 proxy
 The local control and observation-query layer mediating between the Product UI and the persistent privileged runtime service.
 _Avoid_: editable rule database, per-packet bridge, UI-owned lifecycle
 
+**Local Control Endpoint**:
+A per-UID authenticated local IPC socket granting an authorized local user access to the shared single-host firewall control plane and Activity Store, not a per-user isolated tenant.
+_Avoid_: per-user tenant isolation, multi-user control plane
+
 **Product UI**:
 The user-facing native interface for Linux and Android, strictly decoupled from background protection service lifecycle.
 _Avoid_: WebView shell, Product Activity, Android Runtime Supervisor
