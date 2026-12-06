@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import tempfile
 import types
 import unittest
@@ -29,6 +30,7 @@ class DeviceBoundary(runner.Acceptance):
         super().__init__(argparse.Namespace(output=directory / "output", serial="fixture",
                          apk=directory / "fixture.apk", endpoint="192.0.2.1"))
         self.device, self.fail_at, self.actions = directory / "device", fail_at, []
+        self.written_fast_idle = None
         self.state_reads = 0
         self.args.apk.write_bytes(b"fixture APK")
         self.installed_apk = None
@@ -78,9 +80,18 @@ class DeviceBoundary(runner.Acceptance):
             command = shlex.split(args[2])
             if len(command) == 1:
                 command = shlex.split(command[0])
-            assert command[:3] == ["test", "!", "-e"], command
-            if (self.device / command[3]).exists():
-                raise RuntimeError("existing resource: " + command[3])
+            if command[:3] == ["test", "!", "-e"]:
+                if (self.device / command[3]).exists():
+                    raise RuntimeError("existing resource: " + command[3])
+            elif command[:2] == ["printf", "%d\\n"] and len(command) == 5 and command[3] == ">":
+                payload = (command[2] + "\n").encode()
+                target = self.device / command[4]
+                target.write_bytes(payload)
+                self.written_fast_idle = payload
+                if self.fail_at == "fast idle write":
+                    raise RuntimeError("fast idle write interrupted")
+            else:
+                raise AssertionError(command)
         elif args[:3] == ("su", "-c", "id"):
             return "uid=0"
         elif args == ("id", "-u"):
@@ -193,6 +204,36 @@ class OwnershipTests(unittest.TestCase):
             info_forced = test.ensure_apk_installed(test.args.apk, force=True)
             self.assertFalse(info_forced["reused"])
             self.assertTrue(any(action[0] == "install" for action in test.actions))
+
+    def test_fast_idle_explicit_value_written_and_cleaned_even_if_write_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            test = DeviceBoundary(Path(temporary), "fast idle write")
+            before = {str(path.relative_to(test.device)): path.read_bytes()
+                      for path in test.device.rglob("*") if path.is_file()}
+            with self.assertRaisesRegex(RuntimeError, "fast idle write interrupted"):
+                test.run()
+            self.assertEqual(test.written_fast_idle, f"{runner.DEFAULT_FAST_IDLE_MS}\n".encode())
+            self.assertFalse((test.device / FAST_IDLE_SELECTOR).exists())
+            after = {str(path.relative_to(test.device)): path.read_bytes()
+                     for path in test.device.rglob("*") if path.is_file()}
+            self.assertEqual(before, after)
+            self.assertFalse(test.result.get("cleanup_errors"), test.result)
+
+    def test_signal_cleanup_guard_swallows_duplicate_and_teardown_signals(self):
+        with runner.signal_cleanup_guard() as guard:
+            with self.assertRaises(KeyboardInterrupt):
+                guard._handle(signal.SIGTERM, None)
+            self.assertEqual(guard.received_signum, int(signal.SIGTERM))
+            # Duplicate signal after first interruption must not interrupt cleanup.
+            guard._handle(signal.SIGTERM, None)
+            guard._handle(signal.SIGINT, None)
+
+        with runner.signal_cleanup_guard() as guard:
+            guard.enter_teardown()
+            # Signals arriving during finally teardown must be absorbed.
+            guard._handle(signal.SIGTERM, None)
+            guard._handle(signal.SIGINT, None)
+            self.assertEqual(guard.received_signum, int(signal.SIGTERM))
 
 
 if __name__ == "__main__":

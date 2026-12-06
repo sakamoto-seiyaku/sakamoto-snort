@@ -25,8 +25,8 @@ RULE = {"name": RULE_NAME, "source": "s344",
 
 
 class ControlAcceptance(core.Acceptance):
-    def __init__(self, args):
-        super().__init__(args)
+    def __init__(self, args, signal_guard=None):
+        super().__init__(args, signal_guard=signal_guard)
         tag = f"s344-{time.monotonic_ns()}"
         self.client_upload = f"/data/local/tmp/{tag}"
         self.client = f"./files/{tag}"
@@ -220,10 +220,15 @@ class ControlAcceptance(core.Acceptance):
             assert not self.chains("chains-after-stop.json")
             self.result["checks"]["stop"] = {"state": "stopped", "residual_product_chains": 0}
             self.result["status"] = "PASS"
+        except BaseException:
+            self.result["status"] = "HOLD"
+            raise
         finally:
+            if self.signal_guard is not None:
+                self.signal_guard.enter_teardown()
             try:
                 self.restore()
-            except Exception:
+            except BaseException:
                 self.result["status"] = "HOLD"
                 raise
             finally:
@@ -324,8 +329,8 @@ def main():
     parser.add_argument("--force-install", action="store_true",
                         help="reinstall --apk even when installed base.apk SHA-256 already matches")
     args = parser.parse_args()
-    with core.signal_cleanup_guard(), core.device_lock(args.serial, owner="s344-control-ipc"):
-        acceptance = ControlAcceptance(args)
+    with core.signal_cleanup_guard() as guard, core.device_lock(args.serial, owner="s344-control-ipc"):
+        acceptance = ControlAcceptance(args, signal_guard=guard)
         acceptance.run()
         print(json.dumps(acceptance.result, ensure_ascii=False))
 

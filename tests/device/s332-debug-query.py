@@ -29,28 +29,44 @@ FAST_IDLE_SELECTOR = "files/observation/debug-fast-idle-ms.enabled"
 DEFAULT_FAST_IDLE_MS = 2500
 
 
-@contextmanager
-def signal_cleanup_guard():
-    """Convert SIGTERM into KeyboardInterrupt so finally blocks restore device state."""
-    previous = {}
+class SignalCleanupGuard:
+    """Convert first SIGTERM/SIGINT into KeyboardInterrupt and shield teardown from repeat signals."""
 
-    def _handle(signum, _frame):
+    def __init__(self):
+        self.received_signum = None
+        self.in_teardown = False
+        self._previous = {}
+
+    def enter_teardown(self):
+        self.in_teardown = True
+
+    def _handle(self, signum, _frame):
+        if self.received_signum is not None or self.in_teardown:
+            if self.received_signum is None:
+                self.received_signum = int(signum)
+            return
+        self.received_signum = int(signum)
         raise KeyboardInterrupt(f"interrupted by signal {signum}")
 
-    for sig in (signal.SIGTERM,):
-        try:
-            previous[sig] = signal.getsignal(sig)
-            signal.signal(sig, _handle)
-        except (ValueError, OSError):
-            pass
-    try:
-        yield
-    finally:
-        for sig, prev in previous.items():
+    def __enter__(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                self._previous[sig] = signal.getsignal(sig)
+                signal.signal(sig, self._handle)
+            except (ValueError, OSError):
+                pass
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        for sig, prev in self._previous.items():
             try:
                 signal.signal(sig, prev)
             except (ValueError, OSError):
                 pass
+
+
+def signal_cleanup_guard():
+    return SignalCleanupGuard()
 
 
 @contextmanager
@@ -76,8 +92,9 @@ def load(name, relative):
 
 
 class Acceptance:
-    def __init__(self, args):
+    def __init__(self, args, signal_guard=None):
         self.args, self.out = args, args.output.resolve()
+        self.signal_guard = signal_guard
         self.out.mkdir(parents=True, exist_ok=True)
         self.owned, self.moved, self.original, self.peers = [], [], {}, []
         self.active = False
@@ -451,15 +468,11 @@ class Acceptance:
                 self.shell("mv", path, backup)
                 self.moved.append((path, backup))
             self.shell("mkdir", "-p", "files/rule-configuration", "files/observation/t27-test")
-            self.shell("touch", "files/observation/t27-test.enabled")
             self.selector_owned = True
+            self.shell("touch", "files/observation/t27-test.enabled")
             if fast_idle_ms:
-                if fast_idle_ms == DEFAULT_FAST_IDLE_MS:
-                    self.shell("touch", FAST_IDLE_SELECTOR)
-                else:
-                    self.adb("shell", "run-as", PKG, "sh", "-c",
-                             shlex.quote(f"printf '%d\\n' {int(fast_idle_ms)} > {FAST_IDLE_SELECTOR}"))
                 self.fast_idle_owned = True
+                self.shell("sh", "-c", shlex.quote(f"printf '%d\\n' {int(fast_idle_ms)} > {FAST_IDLE_SELECTOR}"))
                 self.result["fast_idle_ms"] = fast_idle_ms
             directory = self.out / "peer-http"
             directory.mkdir()
@@ -593,6 +606,8 @@ class Acceptance:
             self.result.update(error=repr(error), traceback=traceback.format_exc())
             raise
         finally:
+            if self.signal_guard is not None:
+                self.signal_guard.enter_teardown()
             errors = []
             if self.active:
                 try:
@@ -646,8 +661,8 @@ def main():
     args = parser.parse_args()
     if not args.ui_only and (not args.host_artifact or not args.endpoint):
         parser.error("full acceptance requires --host-artifact and --endpoint")
-    with signal_cleanup_guard(), device_lock(args.serial):
-        test = Acceptance(args)
+    with signal_cleanup_guard() as guard, device_lock(args.serial):
+        test = Acceptance(args, signal_guard=guard)
         if args.ui_only:
             assert test.state("stopped")["mayBeActive"] == "false"
             test.ui_history("stopped")

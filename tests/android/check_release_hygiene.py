@@ -156,6 +156,11 @@ def check_apk(apk, scratch, dexdump, llvm_bin, *, debug):
         leaked_dynsyms = [sym for sym in PLUGIN_SYMBOLS if sym in dynsyms]
         assert not leaked_dynsyms, f"{variant} packaged VPP dynamic symbols: leaked {leaked_dynsyms}"
         print(f"{variant} packaged VPP dynamic fault symbols: 0/{len(PLUGIN_SYMBOLS)}")
+    else:
+        assert b"SAKAMOTO_PRODUCT_DEBUG_FAST_IDLE_MS" in plugin, (
+            f"{variant} packaged VPP missing fast-aging marker"
+        )
+        print(f"{variant} packaged VPP fast-aging marker: present")
     assert REAL_ROOT_MARKER in plugin, f"{variant}: real Root fault reporting missing"
     assert (RUST_MARKER in rust) == debug, f"{variant}: unexpected Rust retention-sidecar state"
     print(f"{variant} Rust retention sidecar markers: {rust.count(RUST_MARKER)}")

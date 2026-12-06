@@ -679,8 +679,8 @@ route_source() {
 resolve_android_control_client() {
     local candidate="" common_git="" main_root=""
     if [[ -n "${SAKAMOTO_CORE_CONTROL_CLIENT:-}" ]]; then
-        [[ -x "$SAKAMOTO_CORE_CONTROL_CLIENT" ]] ||
-            fail "SAKAMOTO_CORE_CONTROL_CLIENT is not executable: $SAKAMOTO_CORE_CONTROL_CLIENT"
+        [[ -f "$SAKAMOTO_CORE_CONTROL_CLIENT" && -x "$SAKAMOTO_CORE_CONTROL_CLIENT" ]] ||
+            fail "SAKAMOTO_CORE_CONTROL_CLIENT is not an executable file: $SAKAMOTO_CORE_CONTROL_CLIENT"
         realpath -e -- "$SAKAMOTO_CORE_CONTROL_CLIENT"
         return 0
     fi
@@ -701,7 +701,7 @@ resolve_android_control_client() {
         )
     fi
     for candidate in "${candidates[@]}"; do
-        if [[ -x "$candidate" ]]; then
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
             realpath -e -- "$candidate"
             return 0
         fi
@@ -754,7 +754,16 @@ run_device() {
         --fd "$lock_fd" --serial "$serial" --owner "run-core-regression.sh" --checkout "$PWD" --pid "$$" ||
         fail "cannot record device lock metadata for $serial"
 
-    device_state="$("${adb[@]}" get-state)" || fail "cannot reach device $serial"
+    run_adb() {
+        (
+            if [[ -n "${lock_fd:-}" ]]; then
+                exec {lock_fd}>&-
+            fi
+            exec "${adb[@]}" "$@"
+        )
+    }
+
+    device_state="$(run_adb get-state)" || fail "cannot reach device $serial"
     [[ "${device_state%$'\r'}" == device ]] ||
         fail "device $serial is not ready; check ./dev/adb devices -l"
 
@@ -774,7 +783,7 @@ run_device() {
     fi
 
     if [[ -z "$endpoint" ]]; then
-        android_route="$("${adb[@]}" shell ip -4 route get 1.1.1.1)" ||
+        android_route="$(run_adb shell ip -4 route get 1.1.1.1)" ||
             fail "device $serial has no IPv4 route; connect it to the test network"
         device_ip="$(route_source <<< "$android_route")"
         [[ -n "$device_ip" ]] || fail "no IPv4 source in the Android route: $android_route"
@@ -797,12 +806,12 @@ run_device() {
     # s332 stops VPP capture via runtimeStop, which can leave an idle RuntimeService
     # listening on control.sock. Stop the idle service cleanly so s344 starts from
     # exact quiescence (matching standalone s344 preconditions).
-    "${adb[@]}" shell su -c \
+    run_adb shell su -c \
         'am stopservice --user 0 -n com.sakamoto.snort.androidruntime/.RuntimeService' \
         >/dev/null 2>&1 || true
     local q_try=0
     while (( q_try < 25 )); do
-        if "${adb[@]}" shell run-as com.sakamoto.snort.androidruntime \
+        if run_adb shell run-as com.sakamoto.snort.androidruntime \
             sh -c 'test ! -e files/product-control/control.sock && test ! -L files/product-control/control.sock' \
             >/dev/null 2>&1; then
             break
