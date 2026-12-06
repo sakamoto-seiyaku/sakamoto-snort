@@ -140,9 +140,9 @@ SAKAMOTO_ANDROID_PRODUCT_STAGE_DIR. It consumes that stage without rebuilding
 VPP, Product Core, or the product plugin.
 
 --check-java compiles the NSH Android Java sources and app/android-runtime
-Java sources for ANDROID_RUNTIME_BUILD_VARIANT (debug or release-candidate)
-into an ephemeral temporary directory with zero native stage, NDK/Rust/VPP,
-d8, signing, version-counter, or build-output mutation.
+Java sources for ANDROID_RUNTIME_BUILD_VARIANT (debug, release-candidate, or
+final-release) into an ephemeral temporary directory with zero native stage,
+NDK/Rust/VPP, d8, signing, version-counter, or build-output mutation.
 EOF
 }
 
@@ -1058,10 +1058,8 @@ build_apk_only() {
   local ndk_root="$ANDROID_NDK_ROOT"
   local ndk_llvm_bin
   ndk_llvm_bin="$(sakamoto_resolve_ndk_llvm_bin)" || die "Android NDK LLVM bin is missing"
-  local android_jar="${SAKAMOTO_ANDROID_ANDROID_JAR:-}"
-  if [[ -z "$android_jar" ]]; then
-    android_jar="$(sakamoto_resolve_android_jar)" || die "android.jar is missing (set ANDROID_SDK_ROOT or SAKAMOTO_ANDROID_ANDROID_JAR)"
-  fi
+  local android_jar
+  android_jar="$(resolve_android_jar_path)"
   local aapt2="${SAKAMOTO_ANDROID_AAPT2:-}"
   if [[ -z "$aapt2" ]]; then
     aapt2="$(sakamoto_resolve_android_build_tool aapt2)" || die "aapt2 is missing (set SAKAMOTO_ANDROID_BUILD_TOOLS or SAKAMOTO_ANDROID_AAPT2)"
@@ -1086,12 +1084,8 @@ build_apk_only() {
   local llvm_readelf="$ndk_llvm_bin/llvm-readelf"
   local strings_bin
   local java_bin
-  local java_launcher
   local javac_bin
   local java_home
-  local jimage_bin
-  local jar_bin
-  local tool_path
   local zip_bin
   local apk_output_input="${SAKAMOTO_ANDROID_APK_OUTPUT_DIR:-$repo_root/app/android-runtime/build/outputs}"
   local apk_output_dir
@@ -1116,7 +1110,6 @@ build_apk_only() {
   local javac_log
   local javac_support_dir
   local javac_support_jar
-  local javac_classpath
   local -a java_sources
   local -a class_files
   local -a d8_outputs
@@ -1369,29 +1362,11 @@ build_apk_only() {
     signing_args=(--key "$debug_key" --cert "$debug_cert")
   fi
   [[ -x "$llvm_readelf" ]] || die "Android LLVM readelf is missing: $llvm_readelf"
-  # Resolve every JDK tool from the java.home reported by one selected Java.
-  # Mixing PATH entries can silently pair different JDK releases and make the
-  # compiler/API-surface check non-reproducible.
-  java_launcher="$(command -v java 2>/dev/null || true)"
+  resolve_jdk_toolchain
+  java_home="$JDK_JAVA_HOME"
+  java_bin="$JDK_JAVA_BIN"
+  javac_bin="$JDK_JAVAC_BIN"
   zip_bin="$(command -v zip 2>/dev/null || true)"
-  [[ -n "$java_launcher" && -x "$java_launcher" ]] || die "Java runtime is missing from PATH"
-  java_launcher="$(realpath -e -- "$java_launcher" 2>/dev/null)" || \
-    die "Java runtime path cannot be resolved: $java_launcher"
-  java_home="$($java_launcher -XshowSettings:properties -version 2>&1 \
-    | sed -n 's/^[[:space:]]*java.home = //p' | head -n 1)"
-  [[ -n "$java_home" ]] || die "selected Java did not report java.home"
-  java_home="$(realpath -e -- "$java_home" 2>/dev/null)" || \
-    die "reported java.home cannot be resolved: $java_home"
-  java_bin="$java_home/bin/java"
-  javac_bin="$java_home/bin/javac"
-  jimage_bin="$java_home/bin/jimage"
-  jar_bin="$java_home/bin/jar"
-  [[ "$(realpath -e -- "$java_bin" 2>/dev/null)" == "$java_launcher" ]] || \
-    die "selected Java is not from reported java.home: $java_home"
-  for tool_path in "$java_bin" "$javac_bin" "$jimage_bin" "$jar_bin"; do
-    [[ -x "$tool_path" ]] || \
-      die "JDK tool is missing from java.home (PATH lookup disabled): $tool_path"
-  done
   [[ -n "$zip_bin" && -x "$zip_bin" ]] || die "zip is required to package native libraries"
   if [[ -z "$d8_jar" ]]; then
     d8_jar="${d8%/bin/d8}/lib/d8.jar"
@@ -1479,12 +1454,7 @@ build_apk_only() {
   # Stage NSH Java sources into a deterministic cache directory (never under
   # random mktemp apk_build_dir) so unchanged sources hit the bytecode cache.
   local nsh_java_stage="$PRODUCT_BUILD_CACHE_DIR/nsh-java"
-  local -a nsh_java_sources
-  PYTHONDONTWRITEBYTECODE=1 python3 -B "$repo_root/app/android-runtime/scripts/stage-nsh-java.py" \
-    --manifest "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
-    --output "$nsh_java_stage"
-  mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
-  ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
+  stage_nsh_java_sources "$nsh_java_stage"
 
   local javac_version=""
   javac_version="$("$javac_bin" -version 2>&1 | head -n 1 || true)"
@@ -1526,42 +1496,12 @@ build_apk_only() {
     mkdir -p -- "$classes_dir" "$dex_dir"
     javac_support_dir="$bytecode_cache/javac-support"
     javac_support_jar="$bytecode_cache/javac-support.jar"
-    mkdir -p "$javac_support_dir"
-    # Android's platform stub omits LambdaMetafactory.metafactory, which javac
-    # needs solely to lower Java-8 lambdas.  Add that compiler-only signature
-    # from this JDK's module image on the ordinary compiler class path while
-    # keeping every Android API class, including java.lang.Process, on the sole
-    # Android boot class path. The support class is never packaged.
-    "$jimage_bin" extract --dir="$javac_support_dir" \
-      --include "glob:**/java/lang/invoke/LambdaMetafactory.class" \
-      "$java_home/lib/modules" >/dev/null || \
-      die "cannot extract the javac LambdaMetafactory support class"
-    [[ -f "$javac_support_dir/java.base/java/lang/invoke/LambdaMetafactory.class" ]] || \
-      die "javac LambdaMetafactory support class was not extracted"
-    "$jar_bin" cf "$javac_support_jar" -C "$javac_support_dir/java.base" \
-      java/lang/invoke/LambdaMetafactory.class || \
-      die "cannot package the javac LambdaMetafactory support class"
     nsh_javac_log="$bytecode_cache/nsh-javac.verbose.log"
-    if ! "$javac_bin" -encoding UTF-8 -Xlint:-options --release 17 \
-        -classpath "$android_jar" \
-        -d "$classes_dir" "${nsh_java_sources[@]}" >"$nsh_javac_log" 2>&1; then
-      sed -n '1,160p' "$nsh_javac_log" >&2
-      tail -160 "$nsh_javac_log" >&2
-      die "NSH Android Java compilation failed; see $nsh_javac_log"
-    fi
-    javac_classpath="$android_jar:$javac_support_jar:$classes_dir"
     javac_log="$bytecode_cache/javac.verbose.log"
-    # -source/-target select Java language/class-file compatibility only.  The
-    # boot class path must explicitly point at Android's platform stub or JDK17
-    # java.base can leak host-only methods into the generated class files. The
-    # verbose log is diagnostic evidence only; its format is not a build gate.
-    if ! "$javac_bin" -encoding UTF-8 -Xlint:-options -source 8 -target 8 \
-        -bootclasspath "$android_jar" -classpath "$javac_classpath" \
-        -verbose -d "$classes_dir" "${java_sources[@]}" >"$javac_log" 2>&1; then
-      sed -n '1,160p' "$javac_log" >&2
-      tail -160 "$javac_log" >&2
-      die "Android Java compilation failed; see $javac_log"
-    fi
+    compile_android_java_sources \
+      "$android_jar" "$classes_dir" "$javac_support_dir" "$javac_support_jar" \
+      "$nsh_java_stage" "$source_sets" "$variant_source_set" \
+      "$nsh_javac_log" "$javac_log" 1
     mapfile -t class_files < <(find "$classes_dir" -type f -name '*.class' -print | sort)
     ((${#class_files[@]} > 0)) || die "Android Java compilation produced no classes"
 
@@ -1637,15 +1577,21 @@ build_apk_only() {
   echo "productStage=$product_stage"
 }
 
-check_java_only() {
-  local android_jar="${SAKAMOTO_ANDROID_JAR:-}"
+resolve_android_jar_path() {
+  local android_jar="${SAKAMOTO_ANDROID_ANDROID_JAR:-${SAKAMOTO_ANDROID_JAR:-}}"
   if [[ -z "$android_jar" ]]; then
     android_jar="$(sakamoto_resolve_android_jar)" || \
-      die "android.jar is missing (set ANDROID_SDK_ROOT or SAKAMOTO_ANDROID_JAR)"
+      die "android.jar is missing (set ANDROID_SDK_ROOT, SAKAMOTO_ANDROID_ANDROID_JAR, or SAKAMOTO_ANDROID_JAR)"
   fi
   [[ -f "$android_jar" ]] || die "Android SDK android.jar is missing: $android_jar"
+  printf '%s\n' "$android_jar"
+}
 
-  local java_launcher java_home java_bin javac_bin jimage_bin jar_bin tool_path
+resolve_jdk_toolchain() {
+  # Resolve every JDK tool from the java.home reported by one selected Java.
+  # Mixing PATH entries can silently pair different JDK releases and make the
+  # compiler/API-surface check non-reproducible.
+  local java_launcher java_home tool_path
   java_launcher="$(command -v java 2>/dev/null || true)"
   [[ -n "$java_launcher" && -x "$java_launcher" ]] || die "Java runtime is missing from PATH"
   java_launcher="$(realpath -e -- "$java_launcher" 2>/dev/null)" || \
@@ -1655,31 +1601,115 @@ check_java_only() {
   [[ -n "$java_home" ]] || die "selected Java did not report java.home"
   java_home="$(realpath -e -- "$java_home" 2>/dev/null)" || \
     die "reported java.home cannot be resolved: $java_home"
-  java_bin="$java_home/bin/java"
-  javac_bin="$java_home/bin/javac"
-  jimage_bin="$java_home/bin/jimage"
-  jar_bin="$java_home/bin/jar"
-  [[ "$(realpath -e -- "$java_bin" 2>/dev/null)" == "$java_launcher" ]] || \
+  JDK_JAVA_HOME="$java_home"
+  JDK_JAVA_BIN="$java_home/bin/java"
+  JDK_JAVAC_BIN="$java_home/bin/javac"
+  JDK_JIMAGE_BIN="$java_home/bin/jimage"
+  JDK_JAR_BIN="$java_home/bin/jar"
+  [[ "$(realpath -e -- "$JDK_JAVA_BIN" 2>/dev/null)" == "$java_launcher" ]] || \
     die "selected Java is not from reported java.home: $java_home"
-  for tool_path in "$java_bin" "$javac_bin" "$jimage_bin" "$jar_bin"; do
+  for tool_path in "$JDK_JAVA_BIN" "$JDK_JAVAC_BIN" "$JDK_JIMAGE_BIN" "$JDK_JAR_BIN"; do
     [[ -x "$tool_path" ]] || \
       die "JDK tool is missing from java.home (PATH lookup disabled): $tool_path"
   done
-  [[ -f "$java_home/lib/modules" ]] || \
-    die "JDK module image is missing from java.home: $java_home/lib/modules"
+  [[ -f "$JDK_JAVA_HOME/lib/modules" ]] || \
+    die "JDK module image is missing from java.home: $JDK_JAVA_HOME/lib/modules"
+}
+
+stage_nsh_java_sources() {
+  local output_dir="$1"
+  local -a staged=()
+  PYTHONDONTWRITEBYTECODE=1 python3 -B "$repo_root/app/android-runtime/scripts/stage-nsh-java.py" \
+    --manifest "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
+    --output "$output_dir"
+  mapfile -t staged < <(find "$output_dir" -type f -name '*.java' -print | sort)
+  ((${#staged[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
+}
+
+compile_android_java_sources() {
+  local android_jar="$1"
+  local classes_dir="$2"
+  local javac_support_dir="$3"
+  local javac_support_jar="$4"
+  local nsh_java_stage="$5"
+  local source_sets="$6"
+  local variant_source_set="$7"
+  local nsh_javac_log="$8"
+  local javac_log="$9"
+  local verbose_mode="${10:-0}"
+
+  local -a nsh_java_sources=()
+  local -a android_java_sources=()
+  mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
+  ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
+  mapfile -t android_java_sources < <(
+    find "$source_sets/main/java" "$source_sets/$variant_source_set/java" -type f -name '*.java' -print | sort
+  )
+  ((${#android_java_sources[@]} > 0)) || die "Android Java source tree is empty"
+
+  mkdir -p -- "$classes_dir" "$javac_support_dir"
+  # Android's platform stub omits LambdaMetafactory.metafactory, which javac
+  # needs solely to lower Java-8 lambdas.  Add that compiler-only signature
+  # from this JDK's module image on the ordinary compiler class path while
+  # keeping every Android API class, including java.lang.Process, on the sole
+  # Android boot class path. The support class is never packaged.
+  "$JDK_JIMAGE_BIN" extract --dir="$javac_support_dir" \
+    --include "glob:**/java/lang/invoke/LambdaMetafactory.class" \
+    "$JDK_JAVA_HOME/lib/modules" >/dev/null || \
+    die "cannot extract the javac LambdaMetafactory support class"
+  [[ -f "$javac_support_dir/java.base/java/lang/invoke/LambdaMetafactory.class" ]] || \
+    die "javac LambdaMetafactory support class was not extracted"
+  "$JDK_JAR_BIN" cf "$javac_support_jar" -C "$javac_support_dir/java.base" \
+    java/lang/invoke/LambdaMetafactory.class || \
+    die "cannot package the javac LambdaMetafactory support class"
+
+  if ! "$JDK_JAVAC_BIN" -encoding UTF-8 -Xlint:-options --release 17 \
+      -classpath "$android_jar" \
+      -d "$classes_dir" "${nsh_java_sources[@]}" >"$nsh_javac_log" 2>&1; then
+    if [[ "$verbose_mode" == 1 ]]; then
+      sed -n '1,160p' "$nsh_javac_log" >&2
+      tail -160 "$nsh_javac_log" >&2
+      die "NSH Android Java compilation failed; see $nsh_javac_log"
+    fi
+    cat "$nsh_javac_log" >&2
+    die "NSH Android Java compilation failed"
+  fi
+
+  local javac_classpath="$android_jar:$javac_support_jar:$classes_dir"
+  local -a extra_flags=()
+  if [[ "$verbose_mode" == 1 ]]; then
+    extra_flags=(-verbose)
+  fi
+  # -source/-target select Java language/class-file compatibility only.  The
+  # boot class path must explicitly point at Android's platform stub or JDK17
+  # java.base can leak host-only methods into the generated class files. The
+  # verbose log is diagnostic evidence only; its format is not a build gate.
+  if ! "$JDK_JAVAC_BIN" -encoding UTF-8 -Xlint:-options -source 8 -target 8 \
+      -bootclasspath "$android_jar" -classpath "$javac_classpath" \
+      "${extra_flags[@]}" -d "$classes_dir" "${android_java_sources[@]}" >"$javac_log" 2>&1; then
+    if [[ "$verbose_mode" == 1 ]]; then
+      sed -n '1,160p' "$javac_log" >&2
+      tail -160 "$javac_log" >&2
+      die "Android Java compilation failed; see $javac_log"
+    fi
+    cat "$javac_log" >&2
+    die "Android Java compilation failed"
+  fi
+
+  COMPILED_NSH_JAVA_COUNT="${#nsh_java_sources[@]}"
+  COMPILED_ANDROID_JAVA_COUNT="${#android_java_sources[@]}"
+}
+
+check_java_only() {
+  local android_jar
+  android_jar="$(resolve_android_jar_path)"
+  resolve_jdk_toolchain
 
   local source_sets="$repo_root/app/android-runtime/src"
-  local -a java_source_dirs=("$source_sets/main/java")
   local variant_source_set="release"
   if [[ "$build_variant" == debug ]]; then
     variant_source_set="debug"
-    java_source_dirs+=("$source_sets/debug/java")
-  else
-    java_source_dirs+=("$source_sets/release/java")
   fi
-  local -a java_sources=()
-  mapfile -t java_sources < <(find "${java_source_dirs[@]}" -type f -name '*.java' -print | sort)
-  ((${#java_sources[@]} > 0)) || die "Android Java source tree is empty"
 
   local check_dir
   check_dir="$(mktemp -d "${TMPDIR:-/tmp}/sakamoto-check-java.XXXXXX")"
@@ -1700,39 +1730,12 @@ check_java_only() {
   local javac_support_jar="$check_dir/javac-support.jar"
   local nsh_javac_log="$check_dir/nsh-javac.log"
   local javac_log="$check_dir/javac.log"
-  mkdir -p -- "$classes_dir" "$javac_support_dir"
 
-  local -a nsh_java_sources=()
-  PYTHONDONTWRITEBYTECODE=1 python3 -B "$repo_root/app/android-runtime/scripts/stage-nsh-java.py" \
-    --manifest "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
-    --output "$nsh_java_stage"
-  mapfile -t nsh_java_sources < <(find "$nsh_java_stage" -type f -name '*.java' -print | sort)
-  ((${#nsh_java_sources[@]} > 0)) || die "NSH Android Java runtime source tree is empty"
-
-  "$jimage_bin" extract --dir="$javac_support_dir" \
-    --include "glob:**/java/lang/invoke/LambdaMetafactory.class" \
-    "$java_home/lib/modules" >/dev/null || \
-    die "cannot extract the javac LambdaMetafactory support class"
-  [[ -f "$javac_support_dir/java.base/java/lang/invoke/LambdaMetafactory.class" ]] || \
-    die "javac LambdaMetafactory support class was not extracted"
-  "$jar_bin" cf "$javac_support_jar" -C "$javac_support_dir/java.base" \
-    java/lang/invoke/LambdaMetafactory.class || \
-    die "cannot package the javac LambdaMetafactory support class"
-
-  if ! "$javac_bin" -encoding UTF-8 -Xlint:-options --release 17 \
-      -classpath "$android_jar" \
-      -d "$classes_dir" "${nsh_java_sources[@]}" >"$nsh_javac_log" 2>&1; then
-    cat "$nsh_javac_log" >&2
-    die "NSH Android Java compilation failed"
-  fi
-
-  local javac_classpath="$android_jar:$javac_support_jar:$classes_dir"
-  if ! "$javac_bin" -encoding UTF-8 -Xlint:-options -source 8 -target 8 \
-      -bootclasspath "$android_jar" -classpath "$javac_classpath" \
-      -d "$classes_dir" "${java_sources[@]}" >"$javac_log" 2>&1; then
-    cat "$javac_log" >&2
-    die "Android Java compilation failed"
-  fi
+  stage_nsh_java_sources "$nsh_java_stage"
+  compile_android_java_sources \
+    "$android_jar" "$classes_dir" "$javac_support_dir" "$javac_support_jar" \
+    "$nsh_java_stage" "$source_sets" "$variant_source_set" \
+    "$nsh_javac_log" "$javac_log" 0
 
   local -a class_files=()
   mapfile -t class_files < <(find "$classes_dir" -type f -name '*.class' -print | sort)
@@ -1741,8 +1744,8 @@ check_java_only() {
   echo "mode=check-java"
   echo "variant=$build_variant"
   echo "sourceSet=$variant_source_set"
-  echo "nshJavaSources=${#nsh_java_sources[@]}"
-  echo "androidJavaSources=${#java_sources[@]}"
+  echo "nshJavaSources=$COMPILED_NSH_JAVA_COUNT"
+  echo "androidJavaSources=$COMPILED_ANDROID_JAVA_COUNT"
   echo "compiledClasses=${#class_files[@]}"
 }
 

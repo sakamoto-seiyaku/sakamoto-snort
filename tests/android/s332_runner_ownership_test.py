@@ -30,12 +30,13 @@ INSTALLED_APK = "/data/app/fixture/base.apk"
 
 class DeviceBoundary(runner.Acceptance):
     """A local app filesystem and bounded Android command responses."""
-    def __init__(self, directory, fail_at):
+    def __init__(self, directory, fail_at, *, mode="all"):
         client_bin = directory / "sakamoto-control-arm64"
         client_bin.write_bytes(b"#!/bin/sh\necho ok\n")
         client_bin.chmod(0o755)
         super().__init__(argparse.Namespace(output=directory / "output", serial="fixture",
-                         apk=directory / "fixture.apk", client=client_bin, endpoint="192.0.2.1"))
+                         apk=directory / "fixture.apk", client=client_bin, endpoint="192.0.2.1",
+                         mode=mode))
         self.device, self.fail_at, self.actions = directory / "device", fail_at, []
         self.uploads = directory / "uploads"
         self.uploads.mkdir(parents=True, exist_ok=True)
@@ -596,25 +597,68 @@ class OwnershipTests(unittest.TestCase):
                     test.run_ui_only()
             self.assertFalse((test.device / CONTROL_SOCKET).exists())
 
-    def test_mode_selection_records_mode_in_summary_and_starts_only_selected_profile(self):
-        for mode, expected_profile in (("all", "root"), ("root-only", "root"), ("vpn-only", "vpn")):
+    def test_mode_selection_dispatches_expected_profiles_and_marks_partial_scope(self):
+        cases = (
+            ("all", ["root", "vpn"], [], False, "normal Root/VPN Product queries"),
+            ("root-only", ["root"], ["vpn"], True, "partial root-only Product query"),
+            ("vpn-only", ["vpn"], ["root"], True, "partial vpn-only Product query"),
+        )
+        for mode, expected_profiles, expected_skipped, expected_partial, expected_source in cases:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
-                test = DeviceBoundary(Path(temporary), "start")
-                test.args.mode = mode
-                test.mode = mode
-                test.result["mode"] = mode
+                test = DeviceBoundary(Path(temporary), "none", mode=mode)
+                dispatched = []
+
+                def fake_run_profile(profile, index, uid, endpoint, peer, previous, previous_generation):
+                    dispatched.append((profile, index, previous_generation))
+                    generation = 10 + index
+                    test.result["runs"].append({"profile": profile, "generation": generation})
+                    test.active = False
+                    return ({"profile": profile}, generation)
+
                 with mock.patch.object(runner, "load", return_value=types.SimpleNamespace(HttpPeer=PeerFixture)), \
-                        mock.patch.object(runner.socket, "socket", return_value=PeerFixture()):
-                    with self.assertRaisesRegex(RuntimeError, "start response unavailable"):
-                        test.run()
-                starts = [action for action in test.actions if "runtimeStart" in action]
-                self.assertEqual(len(starts), 1, starts)
-                self.assertIn(expected_profile, starts[0])
+                        mock.patch.object(runner.socket, "socket", return_value=PeerFixture()), \
+                        mock.patch.object(test, "_run_profile", side_effect=fake_run_profile):
+                    test.run()
+
+                self.assertEqual([p for p, _, _ in dispatched], expected_profiles)
+                if mode == "all":
+                    self.assertEqual(dispatched, [("root", 0, None), ("vpn", 1, 10)])
+                elif mode == "root-only":
+                    self.assertEqual(dispatched, [("root", 0, None)])
+                else:
+                    self.assertEqual(dispatched, [("vpn", 1, None)])
+
                 summary = json.loads((test.out / "summary.json").read_text(encoding="utf-8"))
                 device_result = json.loads((test.out / "device-result.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary, device_result)
+                self.assertEqual(summary["status"], "PASS")
                 self.assertEqual(summary["mode"], mode)
-                self.assertEqual(device_result["mode"], mode)
+                self.assertEqual(summary["partial"], expected_partial)
+                self.assertEqual(summary["requested_profiles"], expected_profiles)
+                self.assertEqual(summary["skipped_profiles"], expected_skipped)
+                self.assertEqual(summary["source"], expected_source)
+                self.assertEqual([r["profile"] for r in summary["runs"]], expected_profiles)
+                self.assertTrue(summary["restoration"]["original_bytes_unchanged"])
+                self.assertTrue(summary["restoration"]["directories_restored"])
                 self.assertFalse(test.result.get("cleanup_errors"), test.result)
+
+        # Missing profile run must fail closed instead of writing status=PASS.
+        with tempfile.TemporaryDirectory() as temporary:
+            test = DeviceBoundary(Path(temporary), "none", mode="all")
+
+            def drop_vpn(profile, index, uid, endpoint, peer, previous, previous_generation):
+                if profile == "root":
+                    test.result["runs"].append({"profile": profile, "generation": 10})
+                test.active = False
+                return ({"profile": profile}, 10 + index)
+
+            with mock.patch.object(runner, "load", return_value=types.SimpleNamespace(HttpPeer=PeerFixture)), \
+                    mock.patch.object(runner.socket, "socket", return_value=PeerFixture()), \
+                    mock.patch.object(test, "_run_profile", side_effect=drop_vpn):
+                with self.assertRaises(AssertionError):
+                    test.run()
+            summary = json.loads((test.out / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "HOLD")
 
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaises(ValueError):

@@ -125,11 +125,24 @@ class Acceptance:
         self.mode = getattr(args, "mode", "all")
         if self.mode not in VALID_MODES:
             raise ValueError(f"--mode must be one of {VALID_MODES}, got {self.mode!r}")
+        requested_profiles = [profile for profile, _ in MODE_PROFILES[self.mode]]
+        skipped_profiles = [
+            profile for profile, _ in MODE_PROFILES["all"] if profile not in requested_profiles
+        ]
+        partial = self.mode != "all"
+        source = (
+            "normal Root/VPN Product queries"
+            if not partial
+            else f"partial {requested_profiles[0]}-only Product query"
+        )
         self.result = {
             "status": "HOLD",
             "mode": self.mode,
+            "partial": partial,
+            "requested_profiles": requested_profiles,
+            "skipped_profiles": skipped_profiles,
             "runs": [],
-            "source": "normal Root/VPN Product queries",
+            "source": source,
         }
 
     @property
@@ -801,132 +814,12 @@ class Acceptance:
             previous = None
             previous_generation = None
             for profile, index in MODE_PROFILES[self.mode]:
-                self.active = True
-                self.action("--ez", "runtimeStart", "true", "--es", "runtimeProfile", profile, fresh=True)
-                state = self.state("running")
-                generation = int(state["generation"])
-                assert state["profile"] == profile and state["protectionRunning"] == "true", state
-                if previous:
-                    assert generation > previous_generation
-                    baseline = self.query(profile + "-restart")
-                    old = previous["consumer"]["persistent"]
-                    new = baseline["consumer"]["persistent"]
-                    assert all(key in new["recent"] for key in old["recent"])
-                    assert all(key in new["dns"]["recent"] for key in old["dns"]["recent"])
-                rule = self.rules(profile, uid)
-                source = 57200 + index * 10
-                request = (f"GET /s332-{profile} HTTP/1.1\r\nHost: allowed.http.test\r\n\r\n").encode()
-                client_path = self.probe(profile + "-http", dict(endpoint=endpoint, source=source, port=18080,
-                    httpRequests=[request.hex()] * 8, httpSplit=[1] * 8, httpDelayMs=500,
-                    httpTimeoutMs=600, httpConnectDelayMs=500 if profile == "vpn" else 0))
-                def named_flow():
-                    query, row = self.selected_flow(profile + "-live", source)
-                    names = row.get("target_names")
-                    return (query, row) if names and names["request"]["name"] == "allowed.http.test" else None
-                live, flow = self.wait(named_flow, lambda value: value is not None, 12)
-                assert flow["recognition"]["state"] == "identified", flow
-                assert flow["recognition"]["sequence"] and sum(flow["recognition"]["payload_packets"]) > 0, flow
-                dashboard = self.ui_query(profile + "-dashboard", False)
-                assert "Target names:" in dashboard and "allowed.http.test" in dashboard and "Recognition:" in dashboard, dashboard
-                assert "Rust consumer:" in dashboard and "Current flows:" in dashboard, dashboard
-                peer.reset(source)
-                http_client = self.probe_result(client_path)
-                assert http_client["httpResponses"][0]["status"] == "answered", http_client
-                self.save(profile + "-http-result.json", http_client)
-                # Real denied target and separate latest target in one supplied
-                # request buffer, as qualified by S331. Keep this representative.
-                denied = ("GET /s332-denied HTTP/1.1\r\nHost: blocked.http.test\r\n\r\n"
-                          "GET http://later.http.test/s332-later HTTP/1.1\r\n\r\n").encode()
-                denied_path = self.probe(profile + "-denied", dict(endpoint=endpoint, source=source + 1, port=18080,
-                    httpRequests=[denied.hex()], httpTimeoutMs=800, httpHoldMs=300, httpGate=True,
-                    httpAfterMs=1000, httpConnectDelayMs=500 if profile == "vpn" else 0))
-                denied_client = self.probe_result(denied_path, "http_done")
-                assert denied_client["httpResponses"][0]["status"] == "timeout", denied_client
-                denied_live, denied_flow = self.selected_flow(profile + "-denied-live", source + 1)
-                names = denied_flow["target_names"]
-                assert names["request"]["name"] == "later.http.test" and names["denied"]["name"] == "blocked.http.test", names
-                assert names["denied_rule"]["winner"] == rule["active_versions"][1], (names, rule)
-                peer.reset(source + 1)
-                self.action()
-                self.probe_result(denied_path)
-                # App UDP refusal can be a pre-Flow Blocked record, or a Flow
-                # after asynchronous VPN attribution. Preserve their true kind.
-                # pauseMs runs BEFORE each send: send step 0 immediately so the
-                # socket is live, pause 1500ms for async VPN UID attribution,
-                # then send step 1 while the flow is still active (< 2500ms).
-                blocked_path = self.probe(profile + "-blocked", dict(endpoint=endpoint, source=source + 2, port=44445,
-                    udpSteps=[{"send": "73333332", "pauseMs": 0}, {"send": "73333332", "pauseMs": 1500}], udpTimeoutMs=250))
-                blocked_client = self.probe_result(blocked_path)
-                assert all(row["status"] == "timeout" for row in blocked_client["udpReplies"]), blocked_client
-                self.save(profile + "-blocked-result.json", blocked_client)
-                wire = f"{0x3320 + index:04x}" + "01000001000000000000076578616d706c6503636f6d0000010001"
-                dns_path = self.probe(profile + "-dns", dict(endpoint="1.1.1.1", source=source + 3, port=53,
-                    dnsQueries=[wire], dnsTimeoutMs=3000, dnsInitialDelayMs=500))
-                self.adb("shell", "input", "keyevent", "HOME")
-                self.state("running")
-                dns_client = self.probe_result(dns_path)
-                assert dns_client["dnsExchanges"][0].get("replyHex"), dns_client
-                self.save(profile + "-dns-result.json", dns_client)
-                # The DNS worker finished while the page was in the background;
-                # reopen it and read facts from the service-owned observer.
-                self.action(fresh=True)
-                self.state("running")
-                def ended():
-                    query = self.query(profile + "-ended")
-                    if query["consumer"]["overview"].get("blocked_active", 0) != 0:
-                        return None
-                    rows = query["consumer"]["persistent"]["recent"]
-                    return query if all(any(source_port in row["record"]["ports"]
-                           and row["record"]["generation"] == generation
-                           for row in rows.values()) for source_port in [source, source + 1, source + 2]) else None
-                ended_query = self.wait(ended, lambda value: value is not None, 50)
-                persistent = ended_query["consumer"]["persistent"]
-                rows = [value["record"] for value in persistent["recent"].values() if value["record"]["generation"] == generation]
-                blocked_rows = [row for row in rows if source + 2 in row["ports"]]
-                assert blocked_rows, rows
-                if profile == "root":
-                    assert any(row["blocked"] for row in blocked_rows), blocked_rows
-                else:
-                    assert any(row["blocked"] or any(fact["valid"] and fact["actual_action"] == 2
-                               for fact in row["attribution"]) for row in blocked_rows), blocked_rows
-                for source_port in [source, source + 1]:
-                    row = next(row for row in rows if source_port in row["ports"])
-                    assert not row["blocked"] and row["recognition"]["sequence"], row
-                    assert row["target_names"] is not None, row
-                dns_rows = [row["record"] for row in persistent["dns"]["recent"].values()
-                            if row["record"]["generation"] == generation and row["record"]["source_port"] == source + 3]
-                assert {row["stage"] for row in dns_rows} >= {1, 2}, dns_rows
-                assert persistent["visibility"] == "live_including_pending"
-                assert all(persistent[key] for key in ["minutes", "application_windows", "rule_windows", "protocol_windows"])
-                self.ui_history(profile + "-history-live")
-                self.action("--ez", "debugExportReleaseDiagnostics", "true", fresh=True)
-                diagnostics = self.wait(lambda: self.app("files/debug/release-diagnostics.properties", check=False),
-                                        lambda value: "privacy=desensitized_no_payload_no_keys" in value)
-                assert "health.category=" in diagnostics and "appDetail.activity" not in diagnostics, diagnostics
-                (self.out / (profile + "-diagnostics.txt")).write_text(diagnostics)
-                self.action("--ez", "runtimeStop", "true", fresh=True)
-                self.state("stopped")
-                # ACTION_STOP invokes RuntimeService.stopSelf(), which closes
-                # control.sock; wait for that teardown and bring up a fresh
-                # listener so the stopped-state UDS observation query succeeds.
-                self.wait_control_socket_absent(timeout=8)
-                self.start_control_listener(open_ui=True)
-                saved, data = self.stopped(profile + "-stopped")
-                self.active = False
-                assert all(key in saved["consumer"]["persistent"]["recent"] for key in persistent["recent"])
-                self.ui_history(profile + "-history-stopped")
-                stopped_dashboard = self.ui_query(profile + "-dashboard-stopped", False)
-                assert "Current flows: stopped" in stopped_dashboard, stopped_dashboard
-                self.host_saved(profile + "-saved", data, saved)
-                self.result["runs"].append(dict(profile=profile, generation=generation,
-                    ui_current_names_recognition=True, normal_recent_flow_blocked_dns=True,
-                    ui_live_and_saved_history=True, page_close_runtime_continues=True,
-                    stopped_sqlite_unchanged=True, host_saved_equivalent=True,
-                    recent=saved["consumer"]["persistent"]["recent_count"],
-                    dns=saved["consumer"]["persistent"]["dns"]["retained_count"]))
-                previous = saved
-                previous_generation = int(self.state("stopped")["generation"])
-                assert previous_generation == generation, (previous_generation, generation)
+                previous, previous_generation = self._run_profile(
+                    profile, index, uid, endpoint, peer, previous, previous_generation
+                )
+            completed_profiles = [run["profile"] for run in self.result["runs"]]
+            expected_profiles = [profile for profile, _ in MODE_PROFILES[self.mode]]
+            assert completed_profiles == expected_profiles, (completed_profiles, expected_profiles)
             self.result["status"] = "PASS"
         except BaseException as error:
             self.result.update(error=repr(error), traceback=traceback.format_exc())
@@ -972,6 +865,134 @@ class Acceptance:
                 self.result.update(status="HOLD", cleanup_errors=errors)
             self.save("device-result.json", self.result)
             self.save("summary.json", self.result)
+
+    def _run_profile(self, profile, index, uid, endpoint, peer, previous, previous_generation):
+        self.active = True
+        self.action("--ez", "runtimeStart", "true", "--es", "runtimeProfile", profile, fresh=True)
+        state = self.state("running")
+        generation = int(state["generation"])
+        assert state["profile"] == profile and state["protectionRunning"] == "true", state
+        if previous:
+            assert generation > previous_generation
+            baseline = self.query(profile + "-restart")
+            old = previous["consumer"]["persistent"]
+            new = baseline["consumer"]["persistent"]
+            assert all(key in new["recent"] for key in old["recent"])
+            assert all(key in new["dns"]["recent"] for key in old["dns"]["recent"])
+        rule = self.rules(profile, uid)
+        source = 57200 + index * 10
+        request = (f"GET /s332-{profile} HTTP/1.1\r\nHost: allowed.http.test\r\n\r\n").encode()
+        client_path = self.probe(profile + "-http", dict(endpoint=endpoint, source=source, port=18080,
+            httpRequests=[request.hex()] * 8, httpSplit=[1] * 8, httpDelayMs=500,
+            httpTimeoutMs=600, httpConnectDelayMs=500 if profile == "vpn" else 0))
+        def named_flow():
+            query, row = self.selected_flow(profile + "-live", source)
+            names = row.get("target_names")
+            return (query, row) if names and names["request"]["name"] == "allowed.http.test" else None
+        live, flow = self.wait(named_flow, lambda value: value is not None, 12)
+        assert flow["recognition"]["state"] == "identified", flow
+        assert flow["recognition"]["sequence"] and sum(flow["recognition"]["payload_packets"]) > 0, flow
+        dashboard = self.ui_query(profile + "-dashboard", False)
+        assert "Target names:" in dashboard and "allowed.http.test" in dashboard and "Recognition:" in dashboard, dashboard
+        assert "Rust consumer:" in dashboard and "Current flows:" in dashboard, dashboard
+        peer.reset(source)
+        http_client = self.probe_result(client_path)
+        assert http_client["httpResponses"][0]["status"] == "answered", http_client
+        self.save(profile + "-http-result.json", http_client)
+        # Real denied target and separate latest target in one supplied
+        # request buffer, as qualified by S331. Keep this representative.
+        denied = ("GET /s332-denied HTTP/1.1\r\nHost: blocked.http.test\r\n\r\n"
+                  "GET http://later.http.test/s332-later HTTP/1.1\r\n\r\n").encode()
+        denied_path = self.probe(profile + "-denied", dict(endpoint=endpoint, source=source + 1, port=18080,
+            httpRequests=[denied.hex()], httpTimeoutMs=800, httpHoldMs=300, httpGate=True,
+            httpAfterMs=1000, httpConnectDelayMs=500 if profile == "vpn" else 0))
+        denied_client = self.probe_result(denied_path, "http_done")
+        assert denied_client["httpResponses"][0]["status"] == "timeout", denied_client
+        denied_live, denied_flow = self.selected_flow(profile + "-denied-live", source + 1)
+        names = denied_flow["target_names"]
+        assert names["request"]["name"] == "later.http.test" and names["denied"]["name"] == "blocked.http.test", names
+        assert names["denied_rule"]["winner"] == rule["active_versions"][1], (names, rule)
+        peer.reset(source + 1)
+        self.action()
+        self.probe_result(denied_path)
+        # App UDP refusal can be a pre-Flow Blocked record, or a Flow
+        # after asynchronous VPN attribution. Preserve their true kind.
+        # pauseMs runs BEFORE each send: send step 0 immediately so the
+        # socket is live, pause 1500ms for async VPN UID attribution,
+        # then send step 1 while the flow is still active (< 2500ms).
+        blocked_path = self.probe(profile + "-blocked", dict(endpoint=endpoint, source=source + 2, port=44445,
+            udpSteps=[{"send": "73333332", "pauseMs": 0}, {"send": "73333332", "pauseMs": 1500}], udpTimeoutMs=250))
+        blocked_client = self.probe_result(blocked_path)
+        assert all(row["status"] == "timeout" for row in blocked_client["udpReplies"]), blocked_client
+        self.save(profile + "-blocked-result.json", blocked_client)
+        wire = f"{0x3320 + index:04x}" + "01000001000000000000076578616d706c6503636f6d0000010001"
+        dns_path = self.probe(profile + "-dns", dict(endpoint="1.1.1.1", source=source + 3, port=53,
+            dnsQueries=[wire], dnsTimeoutMs=3000, dnsInitialDelayMs=500))
+        self.adb("shell", "input", "keyevent", "HOME")
+        self.state("running")
+        dns_client = self.probe_result(dns_path)
+        assert dns_client["dnsExchanges"][0].get("replyHex"), dns_client
+        self.save(profile + "-dns-result.json", dns_client)
+        # The DNS worker finished while the page was in the background;
+        # reopen it and read facts from the service-owned observer.
+        self.action(fresh=True)
+        self.state("running")
+        def ended():
+            query = self.query(profile + "-ended")
+            if query["consumer"]["overview"].get("blocked_active", 0) != 0:
+                return None
+            rows = query["consumer"]["persistent"]["recent"]
+            return query if all(any(source_port in row["record"]["ports"]
+                   and row["record"]["generation"] == generation
+                   for row in rows.values()) for source_port in [source, source + 1, source + 2]) else None
+        ended_query = self.wait(ended, lambda value: value is not None, 50)
+        persistent = ended_query["consumer"]["persistent"]
+        rows = [value["record"] for value in persistent["recent"].values() if value["record"]["generation"] == generation]
+        blocked_rows = [row for row in rows if source + 2 in row["ports"]]
+        assert blocked_rows, rows
+        if profile == "root":
+            assert any(row["blocked"] for row in blocked_rows), blocked_rows
+        else:
+            assert any(row["blocked"] or any(fact["valid"] and fact["actual_action"] == 2
+                       for fact in row["attribution"]) for row in blocked_rows), blocked_rows
+        for source_port in [source, source + 1]:
+            row = next(row for row in rows if source_port in row["ports"])
+            assert not row["blocked"] and row["recognition"]["sequence"], row
+            assert row["target_names"] is not None, row
+        dns_rows = [row["record"] for row in persistent["dns"]["recent"].values()
+                    if row["record"]["generation"] == generation and row["record"]["source_port"] == source + 3]
+        assert {row["stage"] for row in dns_rows} >= {1, 2}, dns_rows
+        assert persistent["visibility"] == "live_including_pending"
+        assert all(persistent[key] for key in ["minutes", "application_windows", "rule_windows", "protocol_windows"])
+        self.ui_history(profile + "-history-live")
+        self.action("--ez", "debugExportReleaseDiagnostics", "true", fresh=True)
+        diagnostics = self.wait(lambda: self.app("files/debug/release-diagnostics.properties", check=False),
+                                lambda value: "privacy=desensitized_no_payload_no_keys" in value)
+        assert "health.category=" in diagnostics and "appDetail.activity" not in diagnostics, diagnostics
+        (self.out / (profile + "-diagnostics.txt")).write_text(diagnostics)
+        self.action("--ez", "runtimeStop", "true", fresh=True)
+        self.state("stopped")
+        # ACTION_STOP invokes RuntimeService.stopSelf(), which closes
+        # control.sock; wait for that teardown and bring up a fresh
+        # listener so the stopped-state UDS observation query succeeds.
+        self.wait_control_socket_absent(timeout=8)
+        self.start_control_listener(open_ui=True)
+        saved, data = self.stopped(profile + "-stopped")
+        self.active = False
+        assert all(key in saved["consumer"]["persistent"]["recent"] for key in persistent["recent"])
+        self.ui_history(profile + "-history-stopped")
+        stopped_dashboard = self.ui_query(profile + "-dashboard-stopped", False)
+        assert "Current flows: stopped" in stopped_dashboard, stopped_dashboard
+        self.host_saved(profile + "-saved", data, saved)
+        self.result["runs"].append(dict(profile=profile, generation=generation,
+            ui_current_names_recognition=True, normal_recent_flow_blocked_dns=True,
+            ui_live_and_saved_history=True, page_close_runtime_continues=True,
+            stopped_sqlite_unchanged=True, host_saved_equivalent=True,
+            recent=saved["consumer"]["persistent"]["recent_count"],
+            dns=saved["consumer"]["persistent"]["dns"]["retained_count"]))
+        previous_generation = int(self.state("stopped")["generation"])
+        assert previous_generation == generation, (previous_generation, generation)
+        return saved, previous_generation
 
     def run_ui_only(self):
         primary_error = None

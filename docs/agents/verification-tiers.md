@@ -28,7 +28,7 @@ bash tests/android/<contract>.sh
 
 按改动层先跑秒级 L1 快验，全部全绿后再升级到完整 APK 打包或真机回归：
 
-- **仅 Java / Manifest 改动**（零 native stage、零 NDK/Rust/VPP 构建、零 `d8`/签名与版本号改动）：
+- **仅 Java 改动**（`--check-java` 仅验证 Java 编译，零 native stage、零 NDK/Rust/VPP 构建、零 `d8`/签名与版本号改动；若涉及 `AndroidManifest.xml` 或资源改动，需在 `--check-java` 通过后再执行 `--apk-only` 验证 `merge-debug-manifest.py` + `aapt2`）：
   ```sh
   # Debug 与 Release-Candidate 双变体 javac 快验（约 3–5s，拦截语法错误与 Debug-only 类泄漏）
   bash app/android-runtime/scripts/build-debug-apk.sh --check-java
@@ -40,9 +40,10 @@ bash tests/android/<contract>.sh
   ```sh
   # 1. 宿主机 1 秒静态跨层契约检查（NSH UI / DebugControlActivity / UDS CLI / --help）
   PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests/host/device_script_surface_contract_test.py
-  # 2. 真机联调省略 --apk 复用已安装 APK，仅跑目标单模式（保留设备锁、备份还原与全量断言）
+  # 2. 真机联调：s332 可省略 --apk 复用已安装 Debug APK 并按 --mode 定向单模式（保留设备锁、备份还原与全量断言）
   PYTHONDONTWRITEBYTECODE=1 python3 -B tests/device/s332-debug-query.py --serial <serial> --mode root-only|vpn-only --output <dir> --host-artifact <host_dir> --endpoint <peer_ipv4>
-  PYTHONDONTWRITEBYTECODE=1 python3 -B tests/device/s59-v1-release-acceptance.py --serial <serial> --phase root-only|vpn-only --output <dir>
+  #    s59 仅支持 --phase all|vpn-only，且必须显式传入 --apk <rc_apk> 与 --endpoint <peer_ipv4>
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tests/device/s59-v1-release-acceptance.py --serial <serial> --apk <rc_apk> --endpoint <peer_ipv4> --phase vpn-only --output <dir>
   ```
 - **Native C / Rust / JNI 改动**：先跑对应 Rust/C L1 快验，再执行完整构建（`--stage-only` + `--apk-only`）+ L2 宿主机门禁（`bash tests/run-core-regression.sh --host`）+ L3 全量真机门禁（`bash tests/run-core-regression.sh --pixel6a` / `tests/device/s59-v1-release-acceptance.py --phase all`）。
 

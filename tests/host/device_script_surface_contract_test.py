@@ -68,42 +68,75 @@ def _const_str(node: ast.AST) -> str | None:
     return None
 
 
+def _const_strings_from_expr(node: ast.AST, local_values: dict[str, set[str]]) -> set[str]:
+    """Resolve direct string literals, ternary branches, tuples/lists, f-string prefixes, and simple locals."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value} if node.value else set()
+    if isinstance(node, ast.IfExp):
+        return _const_strings_from_expr(node.body, local_values) | _const_strings_from_expr(
+            node.orelse, local_values
+        )
+    if isinstance(node, (ast.Tuple, ast.List)):
+        found: set[str] = set()
+        for elt in node.elts:
+            found |= _const_strings_from_expr(elt, local_values)
+        return found
+    if isinstance(node, ast.JoinedStr):
+        # Capture non-empty constant prefix of f-strings like f"编辑 #{ad_idx}".
+        if node.values and isinstance(node.values[0], ast.Constant) and isinstance(node.values[0].value, str):
+            prefix = node.values[0].value
+            return {prefix} if prefix.strip() else set()
+        return set()
+    if isinstance(node, ast.Name):
+        return set(local_values.get(node.id, ()))
+    return set()
+
+
 def _extract_s59_ui_surfaces(script_path: Path) -> tuple[set[str], set[str]]:
-    """Extract literal UI labels tapped/filled/awaited in s59 via AST."""
+    """Extract literal, ternary, loop-variable, and f-string-prefix UI labels tapped/filled/awaited in s59 via AST."""
     tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
     exact_labels: set[str] = set()
     awaited_strings: set[str] = set()
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        name = _call_name(node)
-        if name in {"tap_tab", "tap_text", "click_text_on_device"}:
-            if node.args:
-                val = _const_str(node.args[0])
-                if val:
-                    exact_labels.add(val)
-        elif name == "fill_input_by_hint":
-            if node.args:
-                val = _const_str(node.args[0])
-                if val:
-                    exact_labels.add(val)
-        elif name in {"find_clickable_center", "text_exists_on_device", "wait_text_on_device"}:
-            for kw in node.keywords:
-                if kw.arg in {"text", "content_desc", "text_contains"}:
-                    val = _const_str(kw.value)
-                    if val:
+        local_values: dict[str, set[str]] = {}
+        for sub in ast.walk(func):
+            if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                vals = _const_strings_from_expr(sub.value, local_values)
+                if vals:
+                    local_values.setdefault(sub.targets[0].id, set()).update(vals)
+            elif isinstance(sub, ast.For) and isinstance(sub.target, ast.Name):
+                vals = _const_strings_from_expr(sub.iter, local_values)
+                if vals:
+                    local_values.setdefault(sub.target.id, set()).update(vals)
+
+        for node in ast.walk(func):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _call_name(node)
+            if name in {"tap_tab", "tap_text", "click_text_on_device"}:
+                if node.args:
+                    exact_labels |= _const_strings_from_expr(node.args[0], local_values)
+            elif name == "fill_input_by_hint":
+                if node.args:
+                    exact_labels |= _const_strings_from_expr(node.args[0], local_values)
+            elif name in {"find_clickable_center", "text_exists_on_device", "wait_text_on_device"}:
+                for kw in node.keywords:
+                    if kw.arg in {"text", "content_desc", "text_contains"}:
+                        vals = _const_strings_from_expr(kw.value, local_values)
                         if kw.arg == "text_contains":
-                            awaited_strings.add(val)
+                            awaited_strings |= vals
                         else:
-                            exact_labels.add(val)
+                            exact_labels |= vals
 
     return exact_labels, awaited_strings
 
 
 def _extract_cli_commands_and_profiles(cli_src: str) -> tuple[set[str], set[str]]:
     """Extract supported subcommands and start profile names from crates/control-ipc/src/cli.rs."""
-    commands = set(re.findall(r'\[\s*"([a-z0-9-]+)"(?:\s*,|\s*\])', cli_src))
+    commands = set(re.findall(r'\[\s*"([a-z][a-z0-9-]*)"(?:\s*,|\s*\])', cli_src))
     profiles = set(re.findall(r'"(root|vpn|linux_host)"\s*=>\s*RuntimeProfile::', cli_src))
     return commands, profiles
 
@@ -179,8 +212,15 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
         ui_src = _read_tree(UI_SRC_DIR, "*.rs")
         exact_labels, awaited_strings = _extract_s59_ui_surfaces(S59_SCRIPT)
 
-        # Sanity floors ensure AST extraction cannot silently go empty.
-        self.assertGreaterEqual(len(exact_labels), 20, f"too few s59 UI labels extracted: {sorted(exact_labels)}")
+        # Sanity floors ensure AST extraction cannot silently go empty, including
+        # ternary/loop/f-string labels (mode toggles, rule chips, "编辑 #").
+        self.assertGreaterEqual(len(exact_labels), 30, f"too few s59 UI labels extracted: {sorted(exact_labels)}")
+        self.assertTrue(
+            {"Root 模式 (NFQUEUE)", "VPN 模式 (免 Root)", "拦截 (DROP)", "TCP", "出站", "全部网络", "编辑 #"}.issubset(
+                exact_labels
+            ),
+            f"expected dynamic s59 UI labels missing from extraction: {sorted(exact_labels)}",
+        )
         self.assertGreaterEqual(len(awaited_strings), 5, f"too few s59 awaited strings extracted: {sorted(awaited_strings)}")
 
         for label in sorted(exact_labels):
@@ -228,7 +268,9 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
             with self.subTest(debug_activity_label=label):
                 self.assertIn(label, debug_activity_src)
 
-        # Verify section headings asserted by s332 ui_history() / dashboard checks.
+        # Verify section headings asserted by s332 ui_history() / dashboard checks
+        # exist in BOTH s332-debug-query.py and DebugControlActivity.java.
+        s332_src = S332_SCRIPT.read_text(encoding="utf-8")
         for heading in (
             "Recent Flow / independent Blocked",
             "Target names / Recognition",
@@ -243,10 +285,17 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
             "Rust consumer:",
             "Current flows:",
             "Current flows: stopped",
-            " statistics: bucket width ",
         ):
             with self.subTest(debug_activity_heading=heading):
+                self.assertIn(heading, s332_src)
                 self.assertIn(heading, debug_activity_src)
+        # s332 checks "hour statistics" / "day statistics" against DebugControlActivity's
+        # formatted grain + " statistics: bucket width ".
+        for grain in ("hour", "day"):
+            with self.subTest(debug_activity_grain=grain):
+                self.assertIn(f'"{grain} statistics"', s332_src)
+                self.assertIn(f'"{grain}"', debug_activity_src)
+        self.assertIn('" statistics: bucket width "', debug_activity_src)
 
         self.assertGreaterEqual(len(s332_extras), 5, f"unexpected s332 extras: {sorted(s332_extras)}")
         for extra in sorted(s332_extras):
@@ -283,6 +332,11 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
                 self.assertIn(profile, supported_profiles)
 
     def test_fast_dev_cli_help_flags_and_zero_bytecode(self):
+        tests_dir = ROOT / "tests"
+        before_pyc = {
+            p for p in tests_dir.rglob("*")
+            if p.name == "__pycache__" or p.suffix == ".pyc"
+        }
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         for script in (BUILD_DEBUG_APK, BUILD_RC_APK):
             with self.subTest(script=script.name):
@@ -298,7 +352,7 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
                 combined = proc.stdout + proc.stderr
                 self.assertIn("--check-java", combined)
 
-        proc = subprocess.run(
+        proc_s332 = subprocess.run(
             [sys.executable, "-B", str(S332_SCRIPT), "--help"],
             cwd=str(ROOT),
             env=env,
@@ -306,9 +360,31 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
             capture_output=True,
             timeout=10,
         )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("--mode", proc.stdout)
-        self.assertIn("{all,root-only,vpn-only}", proc.stdout)
+        self.assertEqual(proc_s332.returncode, 0, proc_s332.stdout + proc_s332.stderr)
+        self.assertIn("--mode", proc_s332.stdout)
+        self.assertIn("{all,root-only,vpn-only}", proc_s332.stdout)
+
+        proc_s59 = subprocess.run(
+            [sys.executable, "-B", str(S59_SCRIPT), "--help"],
+            cwd=str(ROOT),
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(proc_s59.returncode, 0, proc_s59.stdout + proc_s59.stderr)
+        self.assertIn("--phase", proc_s59.stdout)
+        self.assertIn("{all,vpn-only}", proc_s59.stdout)
+
+        after_pyc = {
+            p for p in tests_dir.rglob("*")
+            if p.name == "__pycache__" or p.suffix == ".pyc"
+        }
+        self.assertEqual(
+            after_pyc - before_pyc,
+            set(),
+            f"CLI --help checks created bytecode artifacts: {sorted(after_pyc - before_pyc)}",
+        )
 
 
 if __name__ == "__main__":
