@@ -87,27 +87,34 @@ def resolve_lock_dir(env: Mapping[str, str] | None = None) -> Path:
 
 
 def _validate_existing_dir(lock_dir: Path) -> None:
+    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.lstat(lock_dir)
+        dir_fd = os.open(lock_dir, open_flags)
     except OSError as exc:
-        raise DeviceLockError(f"cannot stat device lock directory {lock_dir}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise DeviceLockError(f"refusing symlinked device lock directory: {lock_dir}")
-    if not stat.S_ISDIR(st.st_mode):
-        raise DeviceLockError(f"device lock path is not a directory: {lock_dir}")
-    euid = os.geteuid()
-    if st.st_uid != euid:
-        raise DeviceLockError(
-            f"device lock directory {lock_dir} is owned by uid {st.st_uid}, expected {euid}"
-        )
-    if stat.S_IMODE(st.st_mode) != 0o700:
-        try:
-            os.chmod(lock_dir, 0o700)
-        except OSError as exc:
-            raise DeviceLockError(f"cannot enforce 0700 mode on {lock_dir}: {exc}") from exc
-        st = os.lstat(lock_dir)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700:
-            raise DeviceLockError(f"failed to verify 0700 mode on {lock_dir}")
+        if exc.errno == errno.ELOOP:
+            raise DeviceLockError(f"refusing symlinked device lock directory: {lock_dir}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise DeviceLockError(f"device lock path is not a directory: {lock_dir}") from exc
+        raise DeviceLockError(f"cannot open device lock directory {lock_dir}: {exc}") from exc
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise DeviceLockError(f"device lock path is not a directory: {lock_dir}")
+        euid = os.geteuid()
+        if st.st_uid != euid:
+            raise DeviceLockError(
+                f"device lock directory {lock_dir} is owned by uid {st.st_uid}, expected {euid}"
+            )
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            try:
+                os.fchmod(dir_fd, 0o700)
+            except OSError as exc:
+                raise DeviceLockError(f"cannot enforce 0700 mode on {lock_dir}: {exc}") from exc
+            st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700:
+                raise DeviceLockError(f"failed to verify 0700 mode on {lock_dir}")
+    finally:
+        os.close(dir_fd)
 
 
 def ensure_lock_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -180,21 +187,29 @@ def _write_metadata_fd(fd: int, metadata: dict[str, object]) -> None:
         pass
 
 
+def _validate_lock_fd(fd: int, lock_path: Path, *, mismatch_msg: str) -> None:
+    try:
+        fst = os.fstat(fd)
+        lst = os.lstat(lock_path)
+    except OSError as exc:
+        raise DeviceLockError(f"cannot stat lock descriptor {fd} for {lock_path}: {exc}") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(fst.st_mode) or not os.path.samestat(fst, lst):
+        raise DeviceLockError(mismatch_msg)
+    if fst.st_uid != os.geteuid():
+        raise DeviceLockError(
+            f"device lock file {lock_path} is owned by uid {fst.st_uid}, expected {os.geteuid()}"
+        )
+    if stat.S_IMODE(fst.st_mode) & 0o077:
+        os.fchmod(fd, 0o600)
+
+
 def _open_lock_fd(lock_path: Path, inherited_fd: int | None) -> tuple[int, bool]:
     if inherited_fd is not None:
-        try:
-            fst = os.fstat(inherited_fd)
-            lst = os.lstat(lock_path)
-        except OSError as exc:
-            raise DeviceLockError(f"invalid inherited lock descriptor {inherited_fd} for {lock_path}: {exc}") from exc
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(fst.st_mode) or not os.path.samestat(fst, lst):
-            raise DeviceLockError(f"incorrect lock descriptor for {lock_path}")
-        if fst.st_uid != os.geteuid():
-            raise DeviceLockError(
-                f"device lock file {lock_path} is owned by uid {fst.st_uid}, expected {os.geteuid()}"
-            )
-        if stat.S_IMODE(fst.st_mode) & 0o077:
-            os.fchmod(inherited_fd, 0o600)
+        _validate_lock_fd(
+            inherited_fd,
+            lock_path,
+            mismatch_msg=f"incorrect lock descriptor for {lock_path}",
+        )
         return inherited_fd, False
 
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
@@ -206,16 +221,11 @@ def _open_lock_fd(lock_path: Path, inherited_fd: int | None) -> tuple[int, bool]
         raise DeviceLockError(f"cannot open device lock file {lock_path}: {exc}") from exc
 
     try:
-        fst = os.fstat(fd)
-        lst = os.lstat(lock_path)
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(fst.st_mode) or not os.path.samestat(fst, lst):
-            raise DeviceLockError(f"unsafe device lock file: {lock_path}")
-        if fst.st_uid != os.geteuid():
-            raise DeviceLockError(
-                f"device lock file {lock_path} is owned by uid {fst.st_uid}, expected {os.geteuid()}"
-            )
-        if stat.S_IMODE(fst.st_mode) & 0o077:
-            os.fchmod(fd, 0o600)
+        _validate_lock_fd(
+            fd,
+            lock_path,
+            mismatch_msg=f"unsafe device lock file: {lock_path}",
+        )
     except BaseException:
         os.close(fd)
         raise
@@ -293,6 +303,14 @@ def _cli() -> int:
         if args.cmd == "write-metadata":
             _, lock_path = resolve_lock_path(args.serial)
             fd, _ = _open_lock_fd(lock_path, args.fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                holder_raw = _read_owner_metadata(fd)
+                detail = f"; held by {holder_raw}" if holder_raw else ""
+                raise DeviceLockError(
+                    f"refusing to write metadata without holding lock on {lock_path}{detail}"
+                ) from None
             metadata = _format_metadata(
                 serial=args.serial,
                 owner=args.owner,

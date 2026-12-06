@@ -7,7 +7,6 @@ not claimed: the supplied Host artifact only reopens the same committed store.
 """
 import argparse
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import importlib.util
 import json

@@ -35,7 +35,7 @@ APK installed via in-place `adb install -r` (never `adb uninstall`):
 """
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -103,10 +103,11 @@ class _SignalGuard:
         self._prev_handlers: dict[int, object] = {}
 
     def _handler(self, signum: int, _frame) -> None:
-        if self.received_signum is None:
-            self.received_signum = int(signum)
-        if self.in_teardown:
+        if self.received_signum is not None or self.in_teardown:
+            if self.received_signum is None:
+                self.received_signum = int(signum)
             return
+        self.received_signum = int(signum)
         raise TerminationSignal(signum)
 
     def __enter__(self) -> "_SignalGuard":
@@ -120,23 +121,20 @@ class _SignalGuard:
             signal.signal(sig, prev)
 
 
-def _terminate_process_group(pid: int) -> None:
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    pid = proc.pid
     try:
         os.killpg(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except PermissionError:
+    except (ProcessLookupError, PermissionError):
         pass
     deadline = time.monotonic() + 0.3
     while time.monotonic() < deadline:
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
-            return
+        if proc.poll() is not None:
+            break
         time.sleep(0.02)
     try:
         os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -156,7 +154,7 @@ def _run_subprocess_in_group(
     try:
         stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
     except subprocess.TimeoutExpired:
-        _terminate_process_group(proc.pid)
+        _terminate_process_group(proc)
         try:
             proc.communicate(timeout=2)
         except BaseException:
@@ -164,7 +162,7 @@ def _run_subprocess_in_group(
             proc.wait()
         raise
     except BaseException:
-        _terminate_process_group(proc.pid)
+        _terminate_process_group(proc)
         try:
             proc.wait(timeout=2)
         except BaseException:
@@ -304,6 +302,7 @@ class Acceptance:
         self.out = args.output.resolve()
         self.out.mkdir(parents=True, exist_ok=True)
         self.peers = []
+        self.preflight_passed = False
         self.backup_created = False
         self.ui_dump_owned = False
         self.pre_install_hashes: dict[str, str | None] = {}
@@ -580,10 +579,14 @@ class Acceptance:
             if snap and (snap.get("state") != "stopped" or snap.get("mayBeActive") != "false"):
                 try:
                     self.ensure_stopped_via_ui_or_state()
-                except BaseException as exc:
+                except Exception as exc:
                     self.result.setdefault("warnings", []).append(f"ensure_stopped: {exc!r}")
 
+            if self._signal_guard is not None:
+                self._signal_guard.in_teardown = True
             self.result["checks"]["restoration"] = self.restore_backup(expected_hashes=None)
+            if self._signal_guard is not None and self._signal_guard.received_signum is not None:
+                raise TerminationSignal(self._signal_guard.received_signum)
             self.result["status"] = "PASS"
             return self.result
         except TerminationSignal as exc:
@@ -1416,6 +1419,7 @@ class Acceptance:
             snap_before = self.read_snapshot()
             if snap_before and snap_before.get("state") != "stopped":
                 raise RuntimeError(f"device must start in stopped state: {snap_before}")
+            self.preflight_passed = True
 
             self.pre_install_hashes = {p: self.file_sha256_on_device(p) for p in tracked_files}
             self.result["checks"]["pre_install_hashes"] = self.pre_install_hashes
@@ -1745,10 +1749,11 @@ class Acceptance:
                 except BaseException as exc:
                     cleanup_errors.append(f"peer_close: {exc!r}")
 
-            try:
-                self.ensure_stopped_via_ui_or_state()
-            except BaseException as exc:
-                cleanup_errors.append(f"ensure_stopped: {exc!r}")
+            if self.preflight_passed:
+                try:
+                    self.ensure_stopped_via_ui_or_state()
+                except BaseException as exc:
+                    cleanup_errors.append(f"ensure_stopped: {exc!r}")
 
             if self.backup_created:
                 try:
@@ -1790,21 +1795,17 @@ def main():
     )
     args = parser.parse_args()
     runner: Acceptance | None = None
-    out_str = str(args.output) if args.output is not None else ""
+    out_val: str | None = str(args.output) if args.output is not None else None
     try:
         with _SignalGuard() as sig_guard:
             if args.restore_only:
-                with device_lock(args.serial):
-                    if args.output is not None:
-                        runner = Acceptance(args, signal_guard=sig_guard)
-                        runner.restore_only()
-                        out_str = str(args.output)
-                    else:
-                        with tempfile.TemporaryDirectory(prefix="s59-restore-only-") as tmp_out:
-                            args.output = Path(tmp_out)
-                            runner = Acceptance(args, signal_guard=sig_guard)
-                            runner.restore_only()
-                            out_str = tmp_out
+                with ExitStack() as stack:
+                    stack.enter_context(device_lock(args.serial))
+                    if args.output is None:
+                        tmp_out = stack.enter_context(tempfile.TemporaryDirectory(prefix="s59-restore-only-"))
+                        args.output = Path(tmp_out)
+                    runner = Acceptance(args, signal_guard=sig_guard)
+                    runner.restore_only()
             else:
                 if not args.apk or not args.endpoint or not args.output:
                     parser.error("full acceptance requires --apk, --endpoint, and --output (or pass --restore-only)")
@@ -1817,13 +1818,13 @@ def main():
         payload = {
             "status": runner.result["status"] if runner is not None else "HOLD",
             "terminated_by_signal": sig.signal_name,
-            "output": out_str,
+            "output": out_val,
         }
         print(json.dumps(payload, ensure_ascii=False))
         raise SystemExit(128 + sig.signum)
 
     assert runner is not None
-    print(json.dumps({"status": runner.result["status"], "output": out_str}, ensure_ascii=False))
+    print(json.dumps({"status": runner.result["status"], "output": out_val}, ensure_ascii=False))
     if runner.result["status"] != "PASS":
         raise SystemExit(1)
 

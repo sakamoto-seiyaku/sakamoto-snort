@@ -549,7 +549,7 @@ class S59BackupSafetyTests(unittest.TestCase):
     def test_s59_refuses_preexisting_residual_backup_and_preserves_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            files_root, _state_dir, _lock_dir, out_dir, apk_path, env, originals = self._create_fake_device(tmp_path)
+            files_root, state_dir, _lock_dir, out_dir, apk_path, env, originals = self._create_fake_device(tmp_path)
 
             backup_dir = files_root / ".s59-backup"
             (backup_dir / "rule-configuration").mkdir(parents=True)
@@ -592,6 +592,10 @@ class S59BackupSafetyTests(unittest.TestCase):
             )
             for rel, expected in originals.items():
                 self.assertEqual((files_root / rel).read_bytes(), expected, f"live file mutated: {rel}")
+            self.assertFalse(
+                (state_dir / "force-stops.log").exists(),
+                "Step 0 residual backup refusal should not touch device state or call force-stop",
+            )
 
     def test_s59_hash_mismatch_preserves_backup_dir_and_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -773,6 +777,27 @@ class S59BackupSafetyTests(unittest.TestCase):
             self.assertEqual(noop_result["status"], "PASS")
             self.assertFalse(noop_result["checks"]["restoration"]["backup_present"])
 
+            # 4b. --restore-only WITHOUT --output (exact operator command printed on Step 0 refusal) succeeds cleanly.
+            noop_no_out = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(S59_SCRIPT),
+                    "--restore-only",
+                    "--serial",
+                    serial,
+                ],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(noop_no_out.returncode, 0, noop_no_out.stdout + noop_no_out.stderr)
+            summary_no_out = json.loads(noop_no_out.stdout.strip().splitlines()[-1])
+            self.assertEqual(summary_no_out["status"], "PASS")
+            self.assertIsNone(summary_no_out["output"])
+
             # 5. --restore-only refuses to delete a BACKUP_DIR that lacks manifest.json.
             (backup_dir / "rule-configuration").mkdir(parents=True)
             (backup_dir / "rule-configuration" / "rules.conf").write_bytes(b"ORPHAN-BACKUP-WITHOUT-MANIFEST\n")
@@ -796,7 +821,7 @@ class S59BackupSafetyTests(unittest.TestCase):
             self.assertNotEqual(missing_manifest.returncode, 0)
             self.assertTrue(backup_dir.is_dir(), "BACKUP_DIR deleted despite missing manifest")
 
-    def _assert_signal_triggers_orderly_teardown(self, sig: signal.Signals):
+    def _assert_signal_triggers_orderly_teardown(self, sig: signal.Signals, *, send_twice: bool = False):
         mod = load_lock_helper()
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -855,6 +880,10 @@ class S59BackupSafetyTests(unittest.TestCase):
                         pass
 
                 proc.send_signal(sig)
+                if send_twice:
+                    time.sleep(0.05)
+                    if proc.poll() is None:
+                        proc.send_signal(sig)
                 stdout, stderr = proc.communicate(timeout=15)
 
                 self.assertEqual(
@@ -918,8 +947,48 @@ class S59BackupSafetyTests(unittest.TestCase):
     def test_s59_sigterm_triggers_orderly_teardown_and_leaves_no_orphans(self):
         self._assert_signal_triggers_orderly_teardown(signal.SIGTERM)
 
+    def test_s59_double_sigterm_completes_teardown_without_orphans(self):
+        self._assert_signal_triggers_orderly_teardown(signal.SIGTERM, send_twice=True)
+
     def test_s59_sigint_triggers_orderly_teardown_and_leaves_no_orphans(self):
         self._assert_signal_triggers_orderly_teardown(signal.SIGINT)
+
+    def test_write_metadata_rejects_unheld_contended_lock(self):
+        mod = load_lock_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["SAKAMOTO_DEVICE_LOCK_DIR"] = str(Path(tmp) / "locks")
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            serial = "PIX6A-META-GUARD"
+            with mod.device_lock(serial, owner="real-holder", env=env) as lease:
+                original_bytes = lease.path.read_bytes()
+                contender_fd = os.open(lease.path, os.O_RDWR)
+                try:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(LOCK_HELPER_PATH),
+                            "write-metadata",
+                            "--fd",
+                            str(contender_fd),
+                            "--serial",
+                            serial,
+                            "--owner",
+                            "rogue-writer",
+                        ],
+                        cwd=str(ROOT),
+                        env=env,
+                        pass_fds=(contender_fd,),
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                finally:
+                    os.close(contender_fd)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("real-holder", proc.stderr)
+                self.assertEqual(lease.path.read_bytes(), original_bytes)
 
 
 if __name__ == "__main__":
