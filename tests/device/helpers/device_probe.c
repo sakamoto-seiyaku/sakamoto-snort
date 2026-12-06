@@ -101,21 +101,6 @@ static int poll_with_deadline(int fd, short events, int64_t deadline_ms) {
     }
 }
 
-static void close_socket(int fd, int abort_linger) {
-    if (abort_linger) {
-        /* Force immediate TCP RST/TCB teardown on timeout or error in Root mode
-         * so Android's kernel does not retain an orphaned FIN_WAIT_1 socket that
-         * retransmits blocked payloads after the firewall stops. In VPN mode,
-         * keep normal FIN close so lwIP/hev-socks5-tunnel propagates an immediate
-         * session-close event (end_reason=3) to VPP instead of waiting 30s idle. */
-        struct linger lg;
-        lg.l_onoff = 1;
-        lg.l_linger = 0;
-        (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, (socklen_t)sizeof(lg));
-    }
-    close(fd);
-}
-
 static int run_http(int argc, char **argv) {
     if (argc < 8) {
         return 2;
@@ -126,13 +111,9 @@ static int run_http(int argc, char **argv) {
     int port = 0;
     int connect_delay_ms = 0;
     int timeout_ms = 0;
-    int abort_linger = 0;
     if (parse_int_range(argv[3], 1, 65535, &port) != 0 ||
         parse_int_range(argv[6], 0, 60000, &connect_delay_ms) != 0 ||
         parse_int_range(argv[7], 1, 120000, &timeout_ms) != 0) {
-        return 2;
-    }
-    if (argc >= 9 && parse_int_range(argv[8], 0, 1, &abort_linger) != 0) {
         return 2;
     }
 
@@ -142,7 +123,7 @@ static int run_http(int argc, char **argv) {
     }
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        close_socket(fd, abort_linger);
+        close(fd);
         return 3;
     }
 
@@ -151,30 +132,30 @@ static int run_http(int argc, char **argv) {
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) {
-        close_socket(fd, abort_linger);
+        close(fd);
         return 4;
     }
 
     int64_t connect_deadline = monotonic_ms() + timeout_ms;
     int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
     if (rc < 0 && errno != EINPROGRESS) {
-        close_socket(fd, abort_linger);
+        close(fd);
         return 5;
     }
     if (rc < 0) {
         int pr = poll_with_deadline(fd, POLLOUT, connect_deadline);
         if (pr == 0) {
-            close_socket(fd, abort_linger);
+            close(fd);
             return 124;
         }
         if (pr < 0) {
-            close_socket(fd, abort_linger);
+            close(fd);
             return 5;
         }
         int err = 0;
         socklen_t len = sizeof(err);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) {
-            close_socket(fd, abort_linger);
+            close(fd);
             return 6;
         }
     }
@@ -187,7 +168,7 @@ static int run_http(int argc, char **argv) {
         "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
         path, host);
     if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
-        close_socket(fd, abort_linger);
+        close(fd);
         return 2;
     }
 
@@ -196,11 +177,11 @@ static int run_http(int argc, char **argv) {
     while (sent < req_len) {
         int pr = poll_with_deadline(fd, POLLOUT, io_deadline);
         if (pr == 0) {
-            close_socket(fd, abort_linger);
+            close(fd);
             return 124;
         }
         if (pr < 0) {
-            close_socket(fd, abort_linger);
+            close(fd);
             return 7;
         }
         ssize_t w = send(fd, req + sent, (size_t)(req_len - sent), MSG_NOSIGNAL);
@@ -208,11 +189,11 @@ static int run_http(int argc, char **argv) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
-            close_socket(fd, abort_linger);
+            close(fd);
             return 7;
         }
         if (w == 0) {
-            close_socket(fd, abort_linger);
+            close(fd);
             return 7;
         }
         sent += (int)w;
@@ -229,12 +210,18 @@ static int run_http(int argc, char **argv) {
                 close(fd);
                 return 0;
             }
-            close_socket(fd, abort_linger);
+            close(fd);
             return 124;
         }
         if (pr < 0) {
-            close_socket(fd, abort_linger);
-            return total > 0 ? 0 : 8;
+            if (total > 0) {
+                (void)fwrite(buf, 1, (size_t)total, stdout);
+                (void)fflush(stdout);
+                close(fd);
+                return 0;
+            }
+            close(fd);
+            return 8;
         }
         ssize_t r = recv(fd, buf + total, sizeof(buf) - 1 - (size_t)total, 0);
         if (r < 0) {
@@ -247,7 +234,7 @@ static int run_http(int argc, char **argv) {
                 close(fd);
                 return 0;
             }
-            close_socket(fd, abort_linger);
+            close(fd);
             return 8;
         }
         if (r == 0) {
@@ -348,7 +335,7 @@ static int run_dns(int argc, char **argv) {
             close(fd);
             return 8;
         }
-        ssize_t r = recv(fd, rbuf, sizeof(rbuf), 0);
+        ssize_t r = recv(fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
         if (r < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;

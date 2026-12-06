@@ -238,6 +238,78 @@ def _select_arm64_clang_in_dir(llvm_bin: Path) -> Path:
     raise RuntimeError(f"no aarch64-linux-android*-clang found under {llvm_bin}")
 
 
+def _reject_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"refusing symlink for {label}: {path}")
+
+
+def _ensure_safe_cache_dir(repo_root: Path, out_dir: Path) -> None:
+    rel = out_dir.relative_to(repo_root)
+    cur = repo_root
+    for part in rel.parts:
+        cur = cur / part
+        _reject_symlink(cur, f"probe cache directory {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise RuntimeError(f"probe cache path is not a directory: {cur}")
+        cur.mkdir(exist_ok=True)
+    _reject_symlink(out_dir, "probe cache directory")
+
+
+def _read_regular_bytes_nofollow(path: Path, label: str) -> bytes | None:
+    _reject_symlink(path, label)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"refusing unsafe {label}: {path} ({exc})") from exc
+    try:
+        st = os.fstat(fd)
+        if (st.st_mode & 0o170000) != 0o100000:
+            raise RuntimeError(f"refusing non-regular file for {label}: {path}")
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            return fp.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _cached_probe_matches(
+    out_path: Path,
+    meta_path: Path,
+    src_sha: str,
+    expected_compiler: str | None,
+) -> bool:
+    _reject_symlink(out_path, "cached probe binary")
+    _reject_symlink(meta_path, "cached probe metadata")
+    if not (out_path.is_file() and os.access(out_path, os.X_OK) and meta_path.is_file()):
+        return False
+    raw_meta = _read_regular_bytes_nofollow(meta_path, "cached probe metadata")
+    if raw_meta is None:
+        return False
+    try:
+        meta = json.loads(raw_meta.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    compiler_val = meta.get("compiler")
+    if not isinstance(compiler_val, str) or not compiler_val.strip():
+        return False
+    if expected_compiler is not None and compiler_val != expected_compiler:
+        return False
+    if meta.get("source_sha256") != src_sha:
+        return False
+    expected_bin_sha = meta.get("binary_sha256")
+    if not isinstance(expected_bin_sha, str) or len(expected_bin_sha) != 64:
+        return False
+    raw_bin = _read_regular_bytes_nofollow(out_path, "cached probe binary")
+    if raw_bin is None:
+        return False
+    return hashlib.sha256(raw_bin).hexdigest() == expected_bin_sha
+
+
 def ensure_device_probe_binary(repo_root: Path, *, cc: str | None = None) -> Path:
     """Compile device_probe.c into build-output/.cache-v2/device-tools/ if stale or missing."""
     src = repo_root / PROBE_SOURCE_REL
@@ -246,39 +318,33 @@ def ensure_device_probe_binary(repo_root: Path, *, cc: str | None = None) -> Pat
     out_path = repo_root / PROBE_CACHE_REL
     meta_path = out_path.with_suffix(".meta.json")
     out_dir = out_path.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_cache_dir(repo_root, out_dir)
 
     src_sha = hashlib.sha256(src.read_bytes()).hexdigest()
     lock_path = out_dir / ".sakamoto-device-probe.lock"
-    with lock_path.open("a+") as lock_fp:
+    _reject_symlink(lock_path, "probe build lock")
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "a+") as lock_fp:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
         try:
-            if out_path.is_file() and os.access(out_path, os.X_OK) and meta_path.is_file():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    meta = {}
-                if meta.get("source_sha256") == src_sha and (
-                    cc is None or meta.get("compiler") == str(Path(cc))
-                ):
-                    return out_path
+            env_cc = os.environ.get("SAKAMOTO_DEVICE_PROBE_CC", "").strip()
+            effective_cc = str(Path(cc)) if cc else (str(Path(env_cc)) if env_cc else None)
+            if _cached_probe_matches(out_path, meta_path, src_sha, effective_cc):
+                return out_path
 
             clang = resolve_ndk_arm64_clang(repo_root, cc=cc)
-            if out_path.is_file() and os.access(out_path, os.X_OK) and meta_path.is_file():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    meta = {}
-                if meta.get("source_sha256") == src_sha and meta.get("compiler") == str(clang):
-                    return out_path
+            if _cached_probe_matches(out_path, meta_path, src_sha, str(clang)):
+                return out_path
 
             fd, tmp_name = tempfile.mkstemp(prefix=".sakamoto-device-probe-", dir=str(out_dir))
             os.close(fd)
             tmp_path = Path(tmp_name)
             try:
+                _reject_symlink(tmp_path, "probe build staging binary")
                 subprocess.run(
                     [
                         str(clang),
+                        "-std=c11",
                         "-O2",
                         "-Wall",
                         "-Wextra",
@@ -289,21 +355,39 @@ def ensure_device_probe_binary(repo_root: Path, *, cc: str | None = None) -> Pat
                     ],
                     check=True,
                 )
+                tmp_bytes = _read_regular_bytes_nofollow(tmp_path, "probe build staging binary")
+                if tmp_bytes is None:
+                    raise RuntimeError(f"compiled probe binary vanished: {tmp_path}")
+                bin_sha = hashlib.sha256(tmp_bytes).hexdigest()
                 tmp_path.chmod(0o755)
+                _reject_symlink(out_path, "cached probe binary")
                 os.replace(tmp_path, out_path)
             except BaseException:
                 tmp_path.unlink(missing_ok=True)
                 raise
 
-            meta_tmp = out_dir / f".{meta_path.name}.{os.getpid()}.tmp"
-            meta_payload = {
-                "source": str(PROBE_SOURCE_REL),
-                "source_sha256": src_sha,
-                "compiler": str(clang),
-                "built_at": int(time.time()),
-            }
-            meta_tmp.write_text(json.dumps(meta_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(meta_tmp, meta_path)
+            meta_fd, meta_tmp_name = tempfile.mkstemp(
+                prefix=f".{meta_path.name}.", suffix=".tmp", dir=str(out_dir)
+            )
+            meta_tmp = Path(meta_tmp_name)
+            try:
+                meta_payload = {
+                    "source": str(PROBE_SOURCE_REL),
+                    "source_sha256": src_sha,
+                    "binary_sha256": bin_sha,
+                    "compiler": str(clang),
+                    "built_at": int(time.time()),
+                }
+                with os.fdopen(meta_fd, "w", encoding="utf-8") as meta_fp:
+                    meta_fd = -1
+                    meta_fp.write(json.dumps(meta_payload, indent=2, sort_keys=True) + "\n")
+                _reject_symlink(meta_path, "cached probe metadata")
+                os.replace(meta_tmp, meta_path)
+            except BaseException:
+                if meta_fd >= 0:
+                    os.close(meta_fd)
+                meta_tmp.unlink(missing_ok=True)
+                raise
             return out_path
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)

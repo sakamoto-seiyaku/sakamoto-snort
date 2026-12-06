@@ -962,14 +962,12 @@ class Acceptance:
         *,
         connect_delay_s: float = 0.0,
         timeout_ms: int = BLOCKED_TCP_TIMEOUT_MS,
-        abort_on_timeout: bool = False,
     ) -> dict:
         self._push_probe_once()
         delay_ms = int(round(connect_delay_s * 1000))
-        abort_flag = 1 if abort_on_timeout else 0
         inner = (
             f"{REMOTE_PROBE} http {shlex.quote(self.args.endpoint)} {int(port)} "
-            f"{shlex.quote(host_header)} {shlex.quote(path)} {delay_ms} {int(timeout_ms)} {abort_flag}"
+            f"{shlex.quote(host_header)} {shlex.quote(path)} {delay_ms} {int(timeout_ms)}"
         )
         rc, out = self.adb(
             "shell",
@@ -1372,13 +1370,13 @@ class Acceptance:
         self.transport.wait_text_on_device(text="保存规则", timeout=5.0)
         self.fill_input_by_hint("应用 UID", self.app_uid)
         self.tap_text("保存规则")
-        self.wait_ui(
+        _, _, bound_texts = self.wait_ui(
             lambda _r, ts: any(f"UID {self.app_uid}" in t and "域名表" in t for t in ts)
             or any("已保存" in t or "已更新" in t for t in ts),
             timeout=20,
             save_as=f"{label}-tab2-preset-bound",
         )
-        if not any("S59Block18082" in t for t in after_save_texts):
+        if not any("S59Block18082" in t for t in bound_texts):
             self.transport.swipe(540, 1750, 540, 900, duration_s=0.22)
             time.sleep(0.12 if self.transport.using_u2 else 0.4)
             self.wait_ui(
@@ -1483,7 +1481,7 @@ class Acceptance:
                 try:
                     run_as_rc = int(line.split(":", 1)[1].strip())
                 except ValueError:
-                    run_as_rc = 1
+                    run_as_rc = 0
             else:
                 run_as_lines.append(line)
         run_as_out = "\n".join(run_as_lines).strip()
@@ -1502,6 +1500,7 @@ class Acceptance:
             and "not debuggable" in run_as_out.lower()
             and "uid=" not in run_as_out.lower()
         ), f"Release APK unexpectedly allowed run-as (rc={run_as_rc}): {run_as_out}"
+        assert "pkgFlags=" in pkg_flags_out, f"dumpsys package missing pkgFlags line: {pkg_flags_out}"
         assert "DEBUGGABLE" not in pkg_flags_out, f"Release APK unexpectedly has DEBUGGABLE flag: {pkg_flags_out}"
         assert "DebugControlActivity" not in pkg_flags_out, (
             f"Release APK manifest unexpectedly contains DebugControlActivity: {pkg_flags_out}"
@@ -1579,7 +1578,6 @@ class Acceptance:
 
         # Run blocked TCP port probe FIRST (or reuse the one fired immediately after Tab 2 rules)
         # so VPP's 30s SYN-drop idle timer starts earliest.
-        abort_root = mode == "root"
         if pre_port_blocked is not None:
             http_port_blocked = pre_port_blocked[0]
         else:
@@ -1589,7 +1587,6 @@ class Acceptance:
                 f"/s59-{mode}-blocked-port",
                 connect_delay_s=connect_delay_s,
                 timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
-                abort_on_timeout=abort_root,
             )
         http_ok = self.send_http_from_device(
             "allowed.s59.test",
@@ -1597,7 +1594,6 @@ class Acceptance:
             f"/s59-{mode}-allow",
             connect_delay_s=connect_delay_s,
             timeout_ms=ALLOWED_HTTP_TIMEOUT_MS,
-            abort_on_timeout=abort_root,
         )
         http_domain_blocked = self.send_http_from_device(
             "ads.doubleclick.net",
@@ -1605,7 +1601,6 @@ class Acceptance:
             f"/s59-{mode}-blocked-domain",
             connect_delay_s=connect_delay_s,
             timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
-            abort_on_timeout=abort_root,
         )
         dns_allow = self.send_dns_from_device(
             "allowed.s59.test",
@@ -1697,10 +1692,9 @@ class Acceptance:
 
         late_allow = [
             r for r in http_allow.requests(after=post_cursors["http_allow"])
-            if r.get("host") == "ads.doubleclick.net"
-            or (
+            if not (
                 r.get("host") == "allowed.s59.test"
-                and "/s59-ui-dead-allow" not in str(r.get("request_line", ""))
+                and "/s59-ui-dead-allow" in str(r.get("request_line", ""))
             )
         ]
         late_block = http_block.requests(after=post_cursors["http_block"])
@@ -1756,14 +1750,12 @@ class Acceptance:
             self.args.allow_port,
             "/s59-ui-dead-allow",
             timeout_ms=ALLOWED_HTTP_TIMEOUT_MS,
-            abort_on_timeout=True,
         )
         while_ui_dead_block = self.send_http_from_device(
             "portblocked.s59.test",
             self.args.block_port,
             "/s59-ui-dead-block",
             timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
-            abort_on_timeout=True,
         )
         dead_allow_reqs = [r for r in http_allow.requests(after=allow_cursor) if r.get("host") == "allowed.s59.test"]
         dead_block_leaks = http_block.requests(after=block_cursor)
@@ -1833,9 +1825,11 @@ class Acceptance:
         }
 
     def _cleanup_test_sockets(self) -> None:
+        # Use `-t -a` so Android's iproute2 ss only scans TCP sockets (including FIN-WAIT-1/SYN-SENT)
+        # instead of crashing with SIGSEGV when iterating Unix sockets before reaching TCP.
         self.su(
-            f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.allow_port} >/dev/null 2>&1 || true; "
-            f"ss -K dst {shlex.quote(self.args.endpoint)} dport = :{self.args.block_port} >/dev/null 2>&1 || true",
+            f"ss -K -t -a dst {shlex.quote(self.args.endpoint)} dport = :{self.args.allow_port} >/dev/null 2>&1 || true; "
+            f"ss -K -t -a dst {shlex.quote(self.args.endpoint)} dport = :{self.args.block_port} >/dev/null 2>&1 || true",
             check=False,
         )
 
@@ -1949,7 +1943,6 @@ class Acceptance:
                         "/s59-root-blocked-port",
                         connect_delay_s=0.0,
                         timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
-                        abort_on_timeout=True,
                     )
                     root_port_state["ts"] = time.monotonic()
 
@@ -1991,6 +1984,12 @@ class Acceptance:
                     wait_for_port_block_deadline=root_port_block_ts + 42.0,
                 )
                 self._mark("root:sqlite-audit-done")
+
+                # Now that >=5.5s settle, root-before-stop, and active-Root SQLite attribution
+                # checks have ALL passed against live kernel orphan FIN_WAIT_1 sockets, destroy
+                # test peer sockets BEFORE stop_protection_via_ui flushes iptables so an already-
+                # verified orphan socket cannot retransmit during teardown into the VPN window.
+                self._cleanup_test_sockets()
 
                 # Stop Root protection via Tab 1 and verify zero residual iptables chains
                 root_stopped_snap = self.stop_protection_via_ui("root-stopped")

@@ -151,6 +151,10 @@ adb_socket_responds() {
             local rest="${spec#tcp:}"
             local port="${rest##*:}"
             local host="${rest%:*}"
+            if [[ "$host" == \[?*\] ]]; then
+                host="${host#\[}"
+                host="${host%\]}"
+            fi
             [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 1
             if [[ "$host" == "127.0.0.1" || "$host" == "localhost" || "$host" == "::1" ]]; then
                 (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null
