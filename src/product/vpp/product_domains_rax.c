@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* The upstream sources stay byte-identical. Its supported allocator include
  * and assertion integration are the only compile-time bindings. */
 #include <stdio.h>

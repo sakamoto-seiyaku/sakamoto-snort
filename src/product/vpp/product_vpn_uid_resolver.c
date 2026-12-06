@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_vpn_uid_resolver.h"
 #include "product_vpn_tun_adapter.h"
 #include "product_packet_graph.h"

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #define _POSIX_C_SOURCE 200809L
 #include "product_rule_config.h"
 #include "product_dns_route.h"

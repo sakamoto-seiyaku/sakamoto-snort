@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 
 #define PRODUCT_FLOW_CHECK_WORKERS 2
 /* Explicit diagnostic vectors, never NFQ_CAPTURED or application FlowEntries.

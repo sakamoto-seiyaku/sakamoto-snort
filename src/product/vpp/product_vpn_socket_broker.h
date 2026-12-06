@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef SAKAMOTO_PRODUCT_VPN_SOCKET_BROKER_H
 #define SAKAMOTO_PRODUCT_VPN_SOCKET_BROKER_H
 #include <stdint.h>

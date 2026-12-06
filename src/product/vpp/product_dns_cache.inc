@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Private owned-wire data cache. Its caller has already validated the complete
  * correlated message with the bounded codec. No policy or caller is retained. */
 #define DNS_CACHE_ENTRIES 512U

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* Local-endpoint reassembly with a temporary per-worker table,
  * first-fragment identity and detached completion stages.
  * This implementation stores only bounded native-buffer descriptors. */

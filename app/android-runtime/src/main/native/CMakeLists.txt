@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 cmake_minimum_required(VERSION 3.18)
 project(sakamoto_runtime_control LANGUAGES C)
 

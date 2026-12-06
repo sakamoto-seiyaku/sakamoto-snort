@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef PRODUCT_LINUX_NETWORK_H
 #define PRODUCT_LINUX_NETWORK_H
 #include "sakamoto_product_network.h"

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 /* RuntimeService selects the profile before spawning VPP. A profile switch
  * starts another process, so the packet graph reads one process-lifetime mode. */
 #include <stdlib.h>

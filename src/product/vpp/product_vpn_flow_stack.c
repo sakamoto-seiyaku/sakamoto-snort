@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_vpn_flow_stack_driver.h"
 #include "product_flow_timeout.h"
 #include "product_vpn_flow_stack_private.h"

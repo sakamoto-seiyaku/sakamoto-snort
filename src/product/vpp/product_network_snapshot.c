@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_network_snapshot.h"
 #include "product_root_dns_adapter.h"
 #include <limits.h>
