@@ -751,15 +751,18 @@ public final class RuntimeService extends VpnService {
     }
 
     private byte[] runControl(int action, RuntimeProfile selected, byte[] request,
-                              long requestEpoch) throws JSONException {
+                              long requestEpoch) {
         if (destroying || !isCurrentServiceInstance()) {
             return controlError("server_stopping", "RuntimeService is stopping");
         }
         if (requestEpoch < 0 || (requestEpoch != 0 && requestEpoch != explicitLifecycle.current())) {
             return controlError("request_superseded", "A newer lifecycle request was accepted");
         }
-        if (action == IPC_MANAGEMENT) return controlReply(request, false);
-        if (action == IPC_STATUS) return controlStatus(refreshRuntimeHealth());
+        if (action == IPC_MANAGEMENT) return controlReply(request);
+        if (action == IPC_STATUS) {
+            refreshRuntimeHealth();
+            return controlStatus();
+        }
 
         if (action == IPC_START || action == IPC_RESUME) {
             markExplicitStartPending();
@@ -785,7 +788,8 @@ public final class RuntimeService extends VpnService {
         } else {
             return controlError("unsupported", "Unknown lifecycle operation");
         }
-        return controlStatus(refreshRuntimeHealth());
+        refreshRuntimeHealth();
+        return controlStatus();
     }
 
     private void clearControlForeground() {
@@ -803,28 +807,29 @@ public final class RuntimeService extends VpnService {
                 ? "Runtime did not reach the requested state" : current.errorMessage);
     }
 
-    private byte[] controlStatus(RuntimeControlNative.Status health) throws JSONException {
+    private byte[] controlStatus() {
         RuntimeSnapshot current = snapshot;
-        JSONObject status = new JSONObject()
-                .put("platform", "android").put("profile", current.profile.wireName)
-                .put("state", current.state).put("generation", current.generation)
-                .put("health", current.coreHealth)
-                .put("protection_running", current.protectionRunning)
-                .put("core_ready", health != null && health.coreReady)
-                .put("adapter_available", health != null && health.adapterAvailable)
-                .put("error_code", current.errorCode.isEmpty() ? JSONObject.NULL : current.errorCode)
-                .put("error_message", current.errorMessage.isEmpty() ? JSONObject.NULL : current.errorMessage);
-        return controlReply(RuntimeControlNative.encodeControlStatus(status.toString(), health), true);
+        RuntimeControlNative.Session session = productCoreSession;
+        String errorCode = current.errorCode.isEmpty() ? null : current.errorCode;
+        String errorMessage = current.errorMessage.isEmpty() ? null : current.errorMessage;
+        if (session != null && RuntimeSnapshot.STATE_RUNNING.equals(current.state)) {
+            return session.controlStatus(current.generation, current.profile.wireName,
+                    current.state, current.generation, current.coreHealth,
+                    current.protectionRunning, errorCode, errorMessage);
+        }
+        return RuntimeControlNative.offlineControlStatus(current.profile.wireName,
+                current.state, current.generation, current.coreHealth,
+                current.protectionRunning, errorCode, errorMessage);
     }
 
-    private byte[] controlReply(byte[] input, boolean status) {
+    private byte[] controlReply(byte[] input) {
         RuntimeSnapshot current = snapshot;
         RuntimeControlNative.Session session = productCoreSession;
         String store = observationStorePath().getAbsolutePath();
         if (session != null && RuntimeSnapshot.STATE_RUNNING.equals(current.state)) {
-            return session.dispatchControl(current.generation, store, input, status);
+            return session.dispatchControl(current.generation, store, input);
         }
-        return RuntimeControlNative.dispatchOfflineControl(store, input, status);
+        return RuntimeControlNative.dispatchOfflineControl(store, input);
     }
 
     private static byte[] controlError(String code, String message) {

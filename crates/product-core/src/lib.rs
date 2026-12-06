@@ -20,9 +20,12 @@ pub mod observation_store;
 mod session;
 
 pub use ffi::{
-    abi_version, api_version, sakamoto_product_core_connect, sakamoto_product_core_destroy,
-    sakamoto_product_core_disconnect, sakamoto_product_core_publish_network,
-    sakamoto_product_core_query, sakamoto_product_core_stop_root, ProductCoreHandle,
+    abi_version, api_version, sakamoto_product_control_dispatch, sakamoto_product_control_shutdown,
+    sakamoto_product_control_start, sakamoto_product_control_status, sakamoto_product_core_connect,
+    sakamoto_product_core_destroy, sakamoto_product_core_disconnect,
+    sakamoto_product_core_publish_network, sakamoto_product_core_query,
+    sakamoto_product_core_query_diagnostics, sakamoto_product_core_stop_root,
+    ProductControlStatusMeta, ProductCoreHandle,
 };
 pub use session::ProductCore;
 
@@ -52,10 +55,48 @@ pub struct ProductStatus {
     pub api_identity: [u8; 96],
     pub vpp_revision: [u8; 48],
     pub error_detail: [u8; 128],
-    pub root_nfqueue_queue_id: u32,
-    pub root_nfqueue_queue_last: u32,
-    pub root_nfqueue_lane_count: u32,
-    pub root_nfqueue_ready_lane_mask: u32,
+    pub policy_snapshot_identity: [u8; 96],
+    pub product_graph_enabled: u32,
+    pub vpn_tun_fd_attached: u64,
+    pub product_graph_accepting: u32,
+    pub product_graph_worker_count: u32,
+    pub product_graph_vpp_worker_count: u32,
+    pub product_graph_vpp_main_core: u32,
+    pub product_graph_vpp_worker0_core: u32,
+    pub product_graph_vpp_worker1_thread_index: u32,
+    pub product_graph_vpp_worker1_core: u32,
+    pub product_graph_tun_io_worker_index: u32,
+    pub product_graph_worker_layout_ready: u32,
+    pub policy_mixed_revision: u32,
+    pub policy_requested_revision: u64,
+    pub policy_active_revision: u64,
+    pub policy_generation: u64,
+    pub policy_snapshot_hash: u64,
+    pub policy_worker0_revision: u64,
+    pub policy_worker1_revision: u64,
+    pub policy_drop_records: u64,
+    pub policy_l4_match_records: u64,
+    pub policy_snapshot_empty: u32,
+    pub policy_default_pass: u32,
+    pub policy_gate_claim_count: u32,
+    pub policy_l4_rule_count: u32,
+    pub policy_last_apply_status_code: u32,
+    pub policy_artifact_match: u32,
+    pub policy_generation_match: u32,
+    pub reserved_tail: u32,
+    pub product_graph_vpp_owner_thread_index: [u32; 62],
+    pub product_graph_vpp_owner_core: [u32; 62],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProductDiagnostics {
+    pub abi_version: u32,
+    pub api_version: u32,
+    pub status_code: u32,
+    pub reserved: u32,
+    pub generation: u64,
+    pub error_detail: [u8; 128],
     pub root_nfqueue_generation: u64,
     pub root_nfqueue_verdict_attempts: u64,
     pub root_nfqueue_internal_settlements: u64,
@@ -72,13 +113,6 @@ pub struct ProductStatus {
     pub root_nfqueue_udp_packets: u64,
     pub root_nfqueue_uid_known_packets: u64,
     pub root_nfqueue_uid_unknown_packets: u64,
-    pub root_nfqueue_last_ip_family: u32,
-    pub root_nfqueue_last_protocol: u32,
-    pub root_nfqueue_last_hook: u32,
-    pub root_nfqueue_last_uid_known: u32,
-    pub root_nfqueue_last_uid: u32,
-    pub root_nfqueue_last_queue_id: u32,
-    pub root_nfqueue_last_packet_id: u32,
     pub root_nfqueue_verdict_succeeded: u64,
     pub root_nfqueue_verdict_failed_definite: u64,
     pub root_nfqueue_verdict_outcome_unknown: u64,
@@ -87,7 +121,6 @@ pub struct ProductStatus {
     pub root_nfqueue_non_owner_bypasses: u64,
     pub root_nfqueue_duplicate_completion_drops: u64,
     pub root_nfqueue_stale_completion_drops: u64,
-    pub vpn_tun_fd_attached: u64,
     pub vpn_direct_udp4_socket_attached: u64,
     pub vpn_direct_udp4_protect_succeeded: u64,
     pub vpn_direct_udp4_bind_succeeded: u64,
@@ -101,47 +134,39 @@ pub struct ProductStatus {
     pub vpn_tun_write_completions: u64,
     pub vpn_infrastructure_faults: u64,
     pub vpn_duplicate_or_stale_drops: u64,
-    pub product_graph_worker_count: u32,
     pub product_graph_hash_seed: u64,
-    pub product_graph_handoff_credits: u32,
-    pub product_graph_vpp_worker_count: u32,
-    pub product_graph_vpp_main_core: u32,
-    pub product_graph_vpp_worker0_thread_index: u32,
-    pub product_graph_vpp_worker0_core: u32,
-    pub product_graph_vpp_worker1_thread_index: u32,
-    pub product_graph_vpp_worker1_core: u32,
-    pub product_graph_vpp_owner_thread_index: [u32; 62],
-    pub product_graph_vpp_owner_core: [u32; 62],
-    pub product_graph_enabled: u32,
-    pub product_graph_accepting: u32,
-    pub product_graph_worker_layout_ready: u32,
     pub product_graph_obligation_debt: u64,
     pub product_graph_buffer_debt: u64,
     pub product_graph_handoff_debt: u64,
-    pub policy_requested_revision: u64,
-    pub policy_active_revision: u64,
-    pub policy_generation: u64,
-    pub policy_snapshot_hash: u64,
-    pub policy_worker0_revision: u64,
-    pub policy_worker1_revision: u64,
-    pub policy_snapshot_empty: u32,
-    pub policy_default_pass: u32,
-    pub policy_gate_claim_count: u32,
-    pub policy_l4_rule_count: u32,
-    pub policy_last_apply_status_code: u32,
-    pub policy_mixed_revision: u32,
-    pub policy_artifact_match: u32,
-    pub policy_generation_match: u32,
-    pub policy_snapshot_identity: [u8; 96],
+    pub policy_gate_rule_id: u64,
+    pub policy_last_drop_revision: u64,
+    pub policy_last_drop_rule_id: u64,
+    pub policy_last_drop_completion_attempts: u64,
+    pub policy_l4_active_revision: u64,
+    pub policy_l4_rule_id: u64,
+    pub policy_l4_no_match_records: u64,
+    pub policy_l4_last_match_revision: u64,
+    pub policy_l4_last_match_rule_id: u64,
+    pub policy_l4_typed_match_policy_key: u64,
+    pub policy_l4_typed_match_probe_key: u64,
+    pub policy_l4_last_evaluation_probe_key: u64,
+    pub root_nfqueue_queue_id: u32,
+    pub root_nfqueue_queue_last: u32,
+    pub root_nfqueue_lane_count: u32,
+    pub root_nfqueue_ready_lane_mask: u32,
+    pub root_nfqueue_last_ip_family: u32,
+    pub root_nfqueue_last_protocol: u32,
+    pub root_nfqueue_last_hook: u32,
+    pub root_nfqueue_last_uid_known: u32,
+    pub root_nfqueue_last_uid: u32,
+    pub root_nfqueue_last_queue_id: u32,
+    pub root_nfqueue_last_packet_id: u32,
+    pub product_graph_handoff_credits: u32,
+    pub product_graph_vpp_worker0_thread_index: u32,
     pub policy_gate_subject_uid: u32,
     pub policy_gate_network_context: u32,
     pub policy_gate_blocked: u32,
     pub policy_gate_reason_id: u32,
-    pub policy_gate_rule_id: u64,
-    pub policy_drop_records: u64,
-    pub policy_last_drop_revision: u64,
-    pub policy_last_drop_rule_id: u64,
-    pub policy_last_drop_completion_attempts: u64,
     pub policy_last_drop_uid: u32,
     pub policy_last_drop_network_context: u32,
     pub policy_last_drop_reason_id: u32,
@@ -149,12 +174,6 @@ pub struct ProductStatus {
     pub policy_last_drop_winner: u32,
     pub policy_last_drop_uid_known: u32,
     pub policy_last_drop_device_direction: u32,
-    pub policy_l4_active_revision: u64,
-    pub policy_l4_rule_id: u64,
-    pub policy_l4_match_records: u64,
-    pub policy_l4_no_match_records: u64,
-    pub policy_l4_last_match_revision: u64,
-    pub policy_l4_last_match_rule_id: u64,
     pub policy_l4_subject_uid: u32,
     pub policy_l4_network_context: u32,
     pub policy_l4_ip_family: u32,
@@ -182,13 +201,10 @@ pub struct ProductStatus {
     pub policy_l4_view_last_match_probes: u32,
     pub policy_l4_view_last_match_candidate_count: u32,
     pub policy_l4_view_last_no_match_reason: u32,
-    pub policy_l4_typed_match_policy_key: u64,
-    pub policy_l4_typed_match_probe_key: u64,
-    pub policy_l4_last_evaluation_probe_key: u64,
-    pub product_graph_tun_io_worker_index: u32,
+    pub reserved_tail: u32,
 }
 
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
 #[repr(C)]
 pub struct ProductNetworkDns {
@@ -293,6 +309,45 @@ pub struct Status {
     pub api_identity: String,
     pub vpp_revision: String,
     pub error_detail: String,
+    pub vpn_tun_fd_attached: u64,
+    pub product_graph_worker_count: u32,
+    pub product_graph_vpp_worker_count: u32,
+    pub product_graph_vpp_main_core: u32,
+    pub product_graph_vpp_worker0_core: u32,
+    pub product_graph_vpp_worker1_thread_index: u32,
+    pub product_graph_vpp_worker1_core: u32,
+    pub product_graph_vpp_owner_thread_index: [u32; 62],
+    pub product_graph_vpp_owner_core: [u32; 62],
+    pub product_graph_enabled: u32,
+    pub product_graph_accepting: u32,
+    pub product_graph_worker_layout_ready: u32,
+    pub product_graph_tun_io_worker_index: u32,
+    pub policy_requested_revision: u64,
+    pub policy_active_revision: u64,
+    pub policy_generation: u64,
+    pub policy_snapshot_hash: u64,
+    pub policy_worker0_revision: u64,
+    pub policy_worker1_revision: u64,
+    pub policy_snapshot_empty: bool,
+    pub policy_default_pass: bool,
+    pub policy_gate_claim_count: u32,
+    pub policy_l4_rule_count: u32,
+    pub policy_last_apply_status_code: u32,
+    pub policy_mixed_revision: bool,
+    pub policy_artifact_match: bool,
+    pub policy_generation_match: bool,
+    pub policy_snapshot_identity: String,
+    pub policy_drop_records: u64,
+    pub policy_l4_match_records: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Diagnostics {
+    pub abi_version: u32,
+    pub api_version: u32,
+    pub code: ErrorCode,
+    pub generation: u64,
+    pub error_detail: String,
     pub root_nfqueue_queue_id: u32,
     pub root_nfqueue_queue_last: u32,
     pub root_nfqueue_lane_count: u32,
@@ -328,7 +383,6 @@ pub struct Status {
     pub root_nfqueue_non_owner_bypasses: u64,
     pub root_nfqueue_duplicate_completion_drops: u64,
     pub root_nfqueue_stale_completion_drops: u64,
-    pub vpn_tun_fd_attached: u64,
     pub vpn_direct_udp4_socket_attached: u64,
     pub vpn_direct_udp4_protect_succeeded: u64,
     pub vpn_direct_udp4_bind_succeeded: u64,
@@ -342,44 +396,17 @@ pub struct Status {
     pub vpn_tun_write_completions: u64,
     pub vpn_infrastructure_faults: u64,
     pub vpn_duplicate_or_stale_drops: u64,
-    pub product_graph_worker_count: u32,
     pub product_graph_hash_seed: u64,
     pub product_graph_handoff_credits: u32,
-    pub product_graph_vpp_worker_count: u32,
-    pub product_graph_vpp_main_core: u32,
     pub product_graph_vpp_worker0_thread_index: u32,
-    pub product_graph_vpp_worker0_core: u32,
-    pub product_graph_vpp_worker1_thread_index: u32,
-    pub product_graph_vpp_worker1_core: u32,
-    pub product_graph_vpp_owner_thread_index: [u32; 62],
-    pub product_graph_vpp_owner_core: [u32; 62],
-    pub product_graph_enabled: u32,
-    pub product_graph_accepting: u32,
-    pub product_graph_worker_layout_ready: u32,
     pub product_graph_obligation_debt: u64,
     pub product_graph_buffer_debt: u64,
     pub product_graph_handoff_debt: u64,
-    pub policy_requested_revision: u64,
-    pub policy_active_revision: u64,
-    pub policy_generation: u64,
-    pub policy_snapshot_hash: u64,
-    pub policy_worker0_revision: u64,
-    pub policy_worker1_revision: u64,
-    pub policy_snapshot_empty: bool,
-    pub policy_default_pass: bool,
-    pub policy_gate_claim_count: u32,
-    pub policy_l4_rule_count: u32,
-    pub policy_last_apply_status_code: u32,
-    pub policy_mixed_revision: bool,
-    pub policy_artifact_match: bool,
-    pub policy_generation_match: bool,
-    pub policy_snapshot_identity: String,
     pub policy_gate_subject_uid: u32,
     pub policy_gate_network_context: u32,
     pub policy_gate_blocked: bool,
     pub policy_gate_reason_id: u32,
     pub policy_gate_rule_id: u64,
-    pub policy_drop_records: u64,
     pub policy_last_drop_revision: u64,
     pub policy_last_drop_rule_id: u64,
     pub policy_last_drop_completion_attempts: u64,
@@ -392,7 +419,6 @@ pub struct Status {
     pub policy_last_drop_device_direction: u32,
     pub policy_l4_active_revision: u64,
     pub policy_l4_rule_id: u64,
-    pub policy_l4_match_records: u64,
     pub policy_l4_no_match_records: u64,
     pub policy_l4_last_match_revision: u64,
     pub policy_l4_last_match_rule_id: u64,
@@ -426,7 +452,6 @@ pub struct Status {
     pub policy_l4_typed_match_policy_key: u64,
     pub policy_l4_typed_match_probe_key: u64,
     pub policy_l4_last_evaluation_probe_key: u64,
-    pub product_graph_tun_io_worker_index: u32,
 }
 
 impl Status {
@@ -445,6 +470,48 @@ impl Status {
             artifact_id: bounded_string(&value.artifact_id),
             api_identity: bounded_string(&value.api_identity),
             vpp_revision: bounded_string(&value.vpp_revision),
+            error_detail: bounded_string(&value.error_detail),
+            vpn_tun_fd_attached: value.vpn_tun_fd_attached,
+            product_graph_worker_count: value.product_graph_worker_count,
+            product_graph_vpp_worker_count: value.product_graph_vpp_worker_count,
+            product_graph_tun_io_worker_index: value.product_graph_tun_io_worker_index,
+            product_graph_vpp_main_core: value.product_graph_vpp_main_core,
+            product_graph_vpp_worker0_core: value.product_graph_vpp_worker0_core,
+            product_graph_vpp_worker1_thread_index: value.product_graph_vpp_worker1_thread_index,
+            product_graph_vpp_worker1_core: value.product_graph_vpp_worker1_core,
+            product_graph_vpp_owner_thread_index: value.product_graph_vpp_owner_thread_index,
+            product_graph_vpp_owner_core: value.product_graph_vpp_owner_core,
+            product_graph_enabled: value.product_graph_enabled,
+            product_graph_accepting: value.product_graph_accepting,
+            product_graph_worker_layout_ready: value.product_graph_worker_layout_ready,
+            policy_requested_revision: value.policy_requested_revision,
+            policy_active_revision: value.policy_active_revision,
+            policy_generation: value.policy_generation,
+            policy_snapshot_hash: value.policy_snapshot_hash,
+            policy_worker0_revision: value.policy_worker0_revision,
+            policy_worker1_revision: value.policy_worker1_revision,
+            policy_snapshot_empty: value.policy_snapshot_empty != 0,
+            policy_default_pass: value.policy_default_pass != 0,
+            policy_gate_claim_count: value.policy_gate_claim_count,
+            policy_l4_rule_count: value.policy_l4_rule_count,
+            policy_last_apply_status_code: value.policy_last_apply_status_code,
+            policy_mixed_revision: value.policy_mixed_revision != 0,
+            policy_artifact_match: value.policy_artifact_match != 0,
+            policy_generation_match: value.policy_generation_match != 0,
+            policy_snapshot_identity: bounded_string(&value.policy_snapshot_identity),
+            policy_drop_records: value.policy_drop_records,
+            policy_l4_match_records: value.policy_l4_match_records,
+        }
+    }
+}
+
+impl Diagnostics {
+    fn from_ffi(value: ProductDiagnostics) -> Self {
+        Self {
+            abi_version: value.abi_version,
+            api_version: value.api_version,
+            code: ErrorCode::from_raw(value.status_code),
+            generation: value.generation,
             error_detail: bounded_string(&value.error_detail),
             root_nfqueue_queue_id: value.root_nfqueue_queue_id,
             root_nfqueue_queue_last: value.root_nfqueue_queue_last,
@@ -481,7 +548,6 @@ impl Status {
             root_nfqueue_non_owner_bypasses: value.root_nfqueue_non_owner_bypasses,
             root_nfqueue_duplicate_completion_drops: value.root_nfqueue_duplicate_completion_drops,
             root_nfqueue_stale_completion_drops: value.root_nfqueue_stale_completion_drops,
-            vpn_tun_fd_attached: value.vpn_tun_fd_attached,
             vpn_direct_udp4_socket_attached: value.vpn_direct_udp4_socket_attached,
             vpn_direct_udp4_protect_succeeded: value.vpn_direct_udp4_protect_succeeded,
             vpn_direct_udp4_bind_succeeded: value.vpn_direct_udp4_bind_succeeded,
@@ -496,45 +562,17 @@ impl Status {
             vpn_tun_write_completions: value.vpn_tun_write_completions,
             vpn_infrastructure_faults: value.vpn_infrastructure_faults,
             vpn_duplicate_or_stale_drops: value.vpn_duplicate_or_stale_drops,
-            product_graph_worker_count: value.product_graph_worker_count,
             product_graph_hash_seed: value.product_graph_hash_seed,
             product_graph_handoff_credits: value.product_graph_handoff_credits,
-            product_graph_vpp_worker_count: value.product_graph_vpp_worker_count,
-            product_graph_tun_io_worker_index: value.product_graph_tun_io_worker_index,
-            product_graph_vpp_main_core: value.product_graph_vpp_main_core,
             product_graph_vpp_worker0_thread_index: value.product_graph_vpp_worker0_thread_index,
-            product_graph_vpp_worker0_core: value.product_graph_vpp_worker0_core,
-            product_graph_vpp_worker1_thread_index: value.product_graph_vpp_worker1_thread_index,
-            product_graph_vpp_worker1_core: value.product_graph_vpp_worker1_core,
-            product_graph_vpp_owner_thread_index: value.product_graph_vpp_owner_thread_index,
-            product_graph_vpp_owner_core: value.product_graph_vpp_owner_core,
-            product_graph_enabled: value.product_graph_enabled,
-            product_graph_accepting: value.product_graph_accepting,
-            product_graph_worker_layout_ready: value.product_graph_worker_layout_ready,
             product_graph_obligation_debt: value.product_graph_obligation_debt,
             product_graph_buffer_debt: value.product_graph_buffer_debt,
             product_graph_handoff_debt: value.product_graph_handoff_debt,
-            policy_requested_revision: value.policy_requested_revision,
-            policy_active_revision: value.policy_active_revision,
-            policy_generation: value.policy_generation,
-            policy_snapshot_hash: value.policy_snapshot_hash,
-            policy_worker0_revision: value.policy_worker0_revision,
-            policy_worker1_revision: value.policy_worker1_revision,
-            policy_snapshot_empty: value.policy_snapshot_empty != 0,
-            policy_default_pass: value.policy_default_pass != 0,
-            policy_gate_claim_count: value.policy_gate_claim_count,
-            policy_l4_rule_count: value.policy_l4_rule_count,
-            policy_last_apply_status_code: value.policy_last_apply_status_code,
-            policy_mixed_revision: value.policy_mixed_revision != 0,
-            policy_artifact_match: value.policy_artifact_match != 0,
-            policy_generation_match: value.policy_generation_match != 0,
-            policy_snapshot_identity: bounded_string(&value.policy_snapshot_identity),
             policy_gate_subject_uid: value.policy_gate_subject_uid,
             policy_gate_network_context: value.policy_gate_network_context,
             policy_gate_blocked: value.policy_gate_blocked != 0,
             policy_gate_reason_id: value.policy_gate_reason_id,
             policy_gate_rule_id: value.policy_gate_rule_id,
-            policy_drop_records: value.policy_drop_records,
             policy_last_drop_revision: value.policy_last_drop_revision,
             policy_last_drop_rule_id: value.policy_last_drop_rule_id,
             policy_last_drop_completion_attempts: value.policy_last_drop_completion_attempts,
@@ -547,7 +585,6 @@ impl Status {
             policy_last_drop_device_direction: value.policy_last_drop_device_direction,
             policy_l4_active_revision: value.policy_l4_active_revision,
             policy_l4_rule_id: value.policy_l4_rule_id,
-            policy_l4_match_records: value.policy_l4_match_records,
             policy_l4_no_match_records: value.policy_l4_no_match_records,
             policy_l4_last_match_revision: value.policy_l4_last_match_revision,
             policy_l4_last_match_rule_id: value.policy_l4_last_match_rule_id,
@@ -585,6 +622,22 @@ impl Status {
             policy_l4_last_evaluation_probe_key: value.policy_l4_last_evaluation_probe_key,
         }
     }
+}
+
+fn validate_diagnostics_identity(diagnostics: &Diagnostics) -> Result<(), ProductError> {
+    if diagnostics.abi_version != ABI_VERSION {
+        return Err(ProductError::AbiVersion {
+            expected: ABI_VERSION,
+            actual: diagnostics.abi_version,
+        });
+    }
+    if diagnostics.api_version != API_VERSION {
+        return Err(ProductError::ApiVersion {
+            expected: API_VERSION,
+            actual: diagnostics.api_version,
+        });
+    }
+    Ok(())
 }
 
 fn validate_status_identity(status: &Status) -> Result<(), ProductError> {
@@ -653,6 +706,12 @@ impl ProductStatus {
     }
 }
 
+impl ProductDiagnostics {
+    fn zeroed() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 impl Status {
     fn empty(generation: u64) -> Self {
         Self {
@@ -669,6 +728,48 @@ impl Status {
             artifact_id: String::new(),
             api_identity: String::new(),
             vpp_revision: String::new(),
+            error_detail: String::new(),
+            vpn_tun_fd_attached: 0,
+            product_graph_worker_count: 0,
+            product_graph_vpp_worker_count: 0,
+            product_graph_tun_io_worker_index: u32::MAX,
+            product_graph_vpp_main_core: 0,
+            product_graph_vpp_worker0_core: 0,
+            product_graph_vpp_worker1_thread_index: 0,
+            product_graph_vpp_worker1_core: 0,
+            product_graph_vpp_owner_thread_index: [0; 62],
+            product_graph_vpp_owner_core: [0; 62],
+            product_graph_enabled: 0,
+            product_graph_accepting: 0,
+            product_graph_worker_layout_ready: 0,
+            policy_requested_revision: 0,
+            policy_active_revision: 0,
+            policy_generation: 0,
+            policy_snapshot_hash: 0,
+            policy_worker0_revision: 0,
+            policy_worker1_revision: 0,
+            policy_snapshot_empty: false,
+            policy_default_pass: false,
+            policy_gate_claim_count: 0,
+            policy_l4_rule_count: 0,
+            policy_last_apply_status_code: 0,
+            policy_mixed_revision: false,
+            policy_artifact_match: false,
+            policy_generation_match: false,
+            policy_snapshot_identity: String::new(),
+            policy_drop_records: 0,
+            policy_l4_match_records: 0,
+        }
+    }
+}
+
+impl Diagnostics {
+    fn empty(generation: u64) -> Self {
+        Self {
+            abi_version: ABI_VERSION,
+            api_version: API_VERSION,
+            code: ErrorCode::Disconnected,
+            generation,
             error_detail: String::new(),
             root_nfqueue_queue_id: 0,
             root_nfqueue_queue_last: 0,
@@ -705,7 +806,6 @@ impl Status {
             root_nfqueue_non_owner_bypasses: 0,
             root_nfqueue_duplicate_completion_drops: 0,
             root_nfqueue_stale_completion_drops: 0,
-            vpn_tun_fd_attached: 0,
             vpn_direct_udp4_socket_attached: 0,
             vpn_direct_udp4_protect_succeeded: 0,
             vpn_direct_udp4_bind_succeeded: 0,
@@ -719,45 +819,17 @@ impl Status {
             vpn_tun_write_completions: 0,
             vpn_infrastructure_faults: 0,
             vpn_duplicate_or_stale_drops: 0,
-            product_graph_worker_count: 0,
             product_graph_hash_seed: 0,
             product_graph_handoff_credits: 0,
-            product_graph_vpp_worker_count: 0,
-            product_graph_tun_io_worker_index: u32::MAX,
-            product_graph_vpp_main_core: 0,
             product_graph_vpp_worker0_thread_index: 0,
-            product_graph_vpp_worker0_core: 0,
-            product_graph_vpp_worker1_thread_index: 0,
-            product_graph_vpp_worker1_core: 0,
-            product_graph_vpp_owner_thread_index: [0; 62],
-            product_graph_vpp_owner_core: [0; 62],
-            product_graph_enabled: 0,
-            product_graph_accepting: 0,
-            product_graph_worker_layout_ready: 0,
             product_graph_obligation_debt: 0,
             product_graph_buffer_debt: 0,
             product_graph_handoff_debt: 0,
-            policy_requested_revision: 0,
-            policy_active_revision: 0,
-            policy_generation: 0,
-            policy_snapshot_hash: 0,
-            policy_worker0_revision: 0,
-            policy_worker1_revision: 0,
-            policy_snapshot_empty: false,
-            policy_default_pass: false,
-            policy_gate_claim_count: 0,
-            policy_l4_rule_count: 0,
-            policy_last_apply_status_code: 0,
-            policy_mixed_revision: false,
-            policy_artifact_match: false,
-            policy_generation_match: false,
-            policy_snapshot_identity: String::new(),
             policy_gate_subject_uid: 0,
             policy_gate_network_context: 0,
             policy_gate_blocked: false,
             policy_gate_reason_id: 0,
             policy_gate_rule_id: 0,
-            policy_drop_records: 0,
             policy_last_drop_revision: 0,
             policy_last_drop_rule_id: 0,
             policy_last_drop_completion_attempts: 0,
@@ -770,7 +842,6 @@ impl Status {
             policy_last_drop_device_direction: 0,
             policy_l4_active_revision: 0,
             policy_l4_rule_id: 0,
-            policy_l4_match_records: 0,
             policy_l4_no_match_records: 0,
             policy_l4_last_match_revision: 0,
             policy_l4_last_match_rule_id: 0,
@@ -817,8 +888,10 @@ mod tests {
     fn abi_layout_is_explicit_and_stable() {
         assert_eq!(size_of::<ProductBytes>(), 16);
         assert_eq!(align_of::<ProductBytes>(), 8);
-        assert_eq!(size_of::<ProductStatus>(), 1808);
+        assert_eq!(size_of::<ProductStatus>(), 1160);
         assert_eq!(align_of::<ProductStatus>(), 8);
+        assert_eq!(size_of::<ProductDiagnostics>(), 784);
+        assert_eq!(align_of::<ProductDiagnostics>(), 8);
     }
 
     #[test]
@@ -851,6 +924,25 @@ mod tests {
         status.api_version = API_VERSION + 1;
         assert!(matches!(
             validate_status_identity(&status),
+            Err(ProductError::ApiVersion {
+                expected: API_VERSION,
+                actual: 2
+            })
+        ));
+
+        let mut diag = Diagnostics::empty(9);
+        diag.abi_version = ABI_VERSION + 1;
+        assert!(matches!(
+            validate_diagnostics_identity(&diag),
+            Err(ProductError::AbiVersion {
+                expected: ABI_VERSION,
+                actual
+            }) if actual == ABI_VERSION + 1
+        ));
+        diag.abi_version = ABI_VERSION;
+        diag.api_version = API_VERSION + 1;
+        assert!(matches!(
+            validate_diagnostics_identity(&diag),
             Err(ProductError::ApiVersion {
                 expected: API_VERSION,
                 actual: 2

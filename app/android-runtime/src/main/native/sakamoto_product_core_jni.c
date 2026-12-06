@@ -430,23 +430,15 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeCompleteRuleCo
     return result;
 }
 
-enum
-{
-  /* Keep the versioned prefix count named for source-compatible contracts; the
-   * appended view values are part of the wire count below. */
-  STATUS_VALUE_COUNT = 135,
-  STATUS_VIEW_VALUE_COUNT = 7,
-  STATUS_ASSOCIATION_VALUE_COUNT = 3,
-  STATUS_WIRE_VALUE_COUNT = STATUS_VALUE_COUNT + STATUS_VIEW_VALUE_COUNT
-                            + STATUS_ASSOCIATION_VALUE_COUNT + 3,
-  CONNECT_VALUE_COUNT = STATUS_WIRE_VALUE_COUNT + 1,
-};
-
 static void
 status_reset (sakamoto_product_status_t *status, uint64_t generation)
 {
   memset (status, 0, sizeof (*status));
   status->product_graph_tun_io_worker_index = UINT32_MAX;
+  status->product_graph_vpp_main_core = UINT32_MAX;
+  status->product_graph_vpp_worker0_core = UINT32_MAX;
+  status->product_graph_vpp_worker1_thread_index = UINT32_MAX;
+  status->product_graph_vpp_worker1_core = UINT32_MAX;
   status->abi_version = SAKAMOTO_PRODUCT_ABI_VERSION;
   status->api_version = SAKAMOTO_PRODUCT_API_VERSION;
   status->generation = generation;
@@ -455,706 +447,194 @@ status_reset (sakamoto_product_status_t *status, uint64_t generation)
            sizeof (status->error_detail) - 1U);
 }
 
-static jobjectArray
-status_values (JNIEnv *env, const sakamoto_product_status_t *status,
-               jlong handle, int include_handle)
+static jstring
+bounded_jni_string (JNIEnv *env, const char *raw, size_t capacity)
 {
-  jclass string_class = (*env)->FindClass (env, "java/lang/String");
-  if (string_class == NULL)
+  char copy[256];
+  size_t limit = capacity < sizeof (copy) - 1U ? capacity : sizeof (copy) - 1U;
+  size_t len = 0;
+  if (raw != NULL)
+    {
+      while (len < limit && raw[len] != '\0')
+        ++len;
+      memcpy (copy, raw, len);
+    }
+  copy[len] = '\0';
+  jstring out = (*env)->NewStringUTF (env, copy);
+  if ((*env)->ExceptionCheck (env))
     return NULL;
-  const jsize length = include_handle ? CONNECT_VALUE_COUNT : STATUS_WIRE_VALUE_COUNT;
-  jobjectArray values = (*env)->NewObjectArray (env, length, string_class, NULL);
-  (*env)->DeleteLocalRef (env, string_class);
-  if (values == NULL)
-    return NULL;
-
-  char numeric[32];
-  const char *fields[CONNECT_VALUE_COUNT];
-  int index = 0;
-  if (include_handle)
-    {
-      snprintf (numeric, sizeof (numeric), "%" PRId64, (int64_t) handle);
-      fields[index++] = numeric;
-    }
-
-  char code[32];
-  char generation[32];
-  char core_ready[2];
-  char adapter_available[2];
-  char protection_running[2];
-  char plugin_loaded[2];
-  char vapi_handle_live[2];
-  char generation_live[2];
-  char abi_version[32];
-  char api_version[32];
-  char root_nfqueue_queue_id[32];
-  char root_nfqueue_queue_last[32];
-  char root_nfqueue_lane_count[32];
-  char root_nfqueue_ready_lane_mask[32];
-  char root_nfqueue_generation[32];
-  char root_nfqueue_verdict_attempts[32];
-  char root_nfqueue_internal_settlements[32];
-  char root_nfqueue_buffer_returns[32];
-  char root_nfqueue_origin_local_completions[32];
-  char root_nfqueue_origin_remote_completions[32];
-  char root_nfqueue_lane0_verdict_attempts[32];
-  char root_nfqueue_lane1_verdict_attempts[32];
-  char root_nfqueue_input_packets[32];
-  char root_nfqueue_output_packets[32];
-  char root_nfqueue_ipv4_packets[32];
-  char root_nfqueue_ipv6_packets[32];
-  char root_nfqueue_tcp_packets[32];
-  char root_nfqueue_udp_packets[32];
-  char root_nfqueue_uid_known_packets[32];
-  char root_nfqueue_uid_unknown_packets[32];
-  char root_nfqueue_last_ip_family[32];
-  char root_nfqueue_last_protocol[32];
-  char root_nfqueue_last_hook[32];
-  char root_nfqueue_last_uid_known[32];
-  char root_nfqueue_last_uid[32];
-  char root_nfqueue_last_queue_id[32];
-  char root_nfqueue_last_packet_id[32];
-  char root_nfqueue_verdict_succeeded[32];
-  char root_nfqueue_verdict_failed_definite[32];
-  char root_nfqueue_verdict_outcome_unknown[32];
-  char root_nfqueue_ingress_identity_missing[32];
-  char root_nfqueue_graph_submit_fail_opens[32];
-  char root_nfqueue_non_owner_bypasses[32];
-  char root_nfqueue_duplicate_completion_drops[32];
-  char root_nfqueue_stale_completion_drops[32];
-  char vpn_tun_fd_attached[32];
-  char vpn_direct_udp4_socket_attached[32];
-  char vpn_direct_udp4_protect_succeeded[32];
-  char vpn_direct_udp4_bind_succeeded[32];
-  char vpn_tun_ingress_packets[32];
-  char vpn_tun_udp4_tun_origin_packets[32];
-  char vpn_flow_stack_admissions[32];
-  char vpn_direct_udp4_send_succeeded[32];
-  char vpn_direct_udp4_transport_failed[32];
-  char vpn_flow_stack_return_packets[32];
-  char vpn_flow_stack_return_provenance_packets[32];
-  char vpn_tun_write_completions[32];
-  char vpn_infrastructure_faults[32];
-  char vpn_duplicate_or_stale_drops[32];
-  char product_graph_worker_count[32];
-  char product_graph_hash_seed[32];
-  char product_graph_handoff_credits[32];
-  char product_graph_vpp_worker_count[32];
-  char product_graph_tun_io_worker_index[32];
-  char product_graph_vpp_main_core[32];
-  char product_graph_vpp_worker0_thread_index[32];
-  char product_graph_vpp_worker0_core[32];
-  char product_graph_vpp_worker1_thread_index[32];
-  char product_graph_vpp_worker1_core[32];
-  char product_graph_vpp_owner_cores[SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS * 12];
-  char product_graph_vpp_owner_thread_indices[SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS * 12];
-  char product_graph_enabled[32];
-  char product_graph_accepting[32];
-  char product_graph_worker_layout_ready[32];
-  char product_graph_obligation_debt[32];
-  char product_graph_buffer_debt[32];
-  char product_graph_handoff_debt[32];
-  char policy_requested_revision[32];
-  char policy_active_revision[32];
-  char policy_generation[32];
-  char policy_snapshot_hash[32];
-  char policy_worker0_revision[32];
-  char policy_worker1_revision[32];
-  char policy_snapshot_empty[32];
-  char policy_default_pass[32];
-  char policy_gate_claim_count[32];
-  char policy_l4_rule_count[32];
-  char policy_last_apply_status_code[32];
-  char policy_mixed_revision[32];
-  char policy_artifact_match[32];
-  char policy_generation_match[32];
-  char policy_gate_subject_uid[32];
-  char policy_gate_network_context[32];
-  char policy_gate_blocked[32];
-  char policy_gate_reason_id[32];
-  char policy_gate_rule_id[32];
-  char policy_drop_records[32];
-  char policy_last_drop_revision[32];
-  char policy_last_drop_rule_id[32];
-  char policy_last_drop_completion_attempts[32];
-  char policy_last_drop_uid[32];
-  char policy_last_drop_network_context[32];
-  char policy_last_drop_reason_id[32];
-  char policy_last_drop_verdict[32];
-  char policy_last_drop_winner[32];
-  char policy_last_drop_uid_known[32];
-  char policy_last_drop_device_direction[32];
-  char policy_l4_active_revision[32];
-  char policy_l4_rule_id[32];
-  char policy_l4_match_records[32];
-  char policy_l4_no_match_records[32];
-  char policy_l4_last_match_revision[32];
-  char policy_l4_last_match_rule_id[32];
-  char policy_l4_subject_uid[32];
-  char policy_l4_network_context[32];
-  char policy_l4_ip_family[32];
-  char policy_l4_ip_protocol[32];
-  char policy_l4_direction[32];
-  char policy_l4_action[32];
-  char policy_l4_priority[32];
-  char policy_l4_order[32];
-  char policy_l4_reason_id[32];
-  char policy_l4_last_match_uid[32];
-  char policy_l4_last_match_network_context[32];
-  char policy_l4_last_match_reason_id[32];
-  char policy_l4_last_match_verdict[32];
-  char policy_l4_last_match_winner[32];
-  char policy_l4_last_match_uid_known[32];
-  char policy_l4_last_match_device_direction[32];
-  char policy_l4_last_match_action[32];
-  char policy_l4_last_evaluation_result[32];
-  char policy_l4_last_evaluation_verdict[32];
-  char policy_l4_last_evaluation_device_direction[32];
-  char policy_l4_view_active[32];
-  char policy_l4_view_rule_count[32];
-  char policy_l4_view_max_probes[32];
-  char policy_l4_view_last_match_winner_rank[32];
-  char policy_l4_view_last_match_probes[32];
-  char policy_l4_view_last_match_candidate_count[32];
-  char policy_l4_view_last_no_match_reason[32];
-  char policy_l4_typed_match_policy_key[32];
-  char policy_l4_typed_match_probe_key[32];
-  char policy_l4_last_evaluation_probe_key[32];
-  snprintf (code, sizeof (code), "%" PRIu32, status->status_code);
-  snprintf (generation, sizeof (generation), "%" PRIu64, status->generation);
-  snprintf (abi_version, sizeof (abi_version), "%" PRIu32, status->abi_version);
-  snprintf (api_version, sizeof (api_version), "%" PRIu32, status->api_version);
-  snprintf (root_nfqueue_queue_id, sizeof (root_nfqueue_queue_id), "%" PRIu32,
-            status->root_nfqueue_queue_id);
-  snprintf (root_nfqueue_queue_last, sizeof (root_nfqueue_queue_last),
-            "%" PRIu32, status->root_nfqueue_queue_last);
-  snprintf (root_nfqueue_lane_count, sizeof (root_nfqueue_lane_count),
-            "%" PRIu32, status->root_nfqueue_lane_count);
-  snprintf (root_nfqueue_ready_lane_mask,
-            sizeof (root_nfqueue_ready_lane_mask), "%" PRIu32,
-            status->root_nfqueue_ready_lane_mask);
-  snprintf (root_nfqueue_generation, sizeof (root_nfqueue_generation),
-            "%" PRIu64, status->root_nfqueue_generation);
-  snprintf (root_nfqueue_verdict_attempts,
-            sizeof (root_nfqueue_verdict_attempts), "%" PRIu64,
-            status->root_nfqueue_verdict_attempts);
-  snprintf (root_nfqueue_internal_settlements,
-            sizeof (root_nfqueue_internal_settlements), "%" PRIu64,
-            status->root_nfqueue_internal_settlements);
-  snprintf (root_nfqueue_buffer_returns,
-            sizeof (root_nfqueue_buffer_returns), "%" PRIu64,
-            status->root_nfqueue_buffer_returns);
-  snprintf (root_nfqueue_origin_local_completions,
-            sizeof (root_nfqueue_origin_local_completions), "%" PRIu64,
-            status->root_nfqueue_origin_local_completions);
-  snprintf (root_nfqueue_origin_remote_completions,
-            sizeof (root_nfqueue_origin_remote_completions), "%" PRIu64,
-            status->root_nfqueue_origin_remote_completions);
-  snprintf (root_nfqueue_lane0_verdict_attempts,
-            sizeof (root_nfqueue_lane0_verdict_attempts), "%" PRIu64,
-            status->root_nfqueue_lane0_verdict_attempts);
-  snprintf (root_nfqueue_lane1_verdict_attempts,
-            sizeof (root_nfqueue_lane1_verdict_attempts), "%" PRIu64,
-            status->root_nfqueue_lane1_verdict_attempts);
-  snprintf (root_nfqueue_input_packets, sizeof (root_nfqueue_input_packets),
-            "%" PRIu64, status->root_nfqueue_input_packets);
-  snprintf (root_nfqueue_output_packets, sizeof (root_nfqueue_output_packets),
-            "%" PRIu64, status->root_nfqueue_output_packets);
-  snprintf (root_nfqueue_ipv4_packets, sizeof (root_nfqueue_ipv4_packets),
-            "%" PRIu64, status->root_nfqueue_ipv4_packets);
-  snprintf (root_nfqueue_ipv6_packets, sizeof (root_nfqueue_ipv6_packets),
-            "%" PRIu64, status->root_nfqueue_ipv6_packets);
-  snprintf (root_nfqueue_tcp_packets, sizeof (root_nfqueue_tcp_packets),
-            "%" PRIu64, status->root_nfqueue_tcp_packets);
-  snprintf (root_nfqueue_udp_packets, sizeof (root_nfqueue_udp_packets),
-            "%" PRIu64, status->root_nfqueue_udp_packets);
-  snprintf (root_nfqueue_uid_known_packets,
-            sizeof (root_nfqueue_uid_known_packets), "%" PRIu64,
-            status->root_nfqueue_uid_known_packets);
-  snprintf (root_nfqueue_uid_unknown_packets,
-            sizeof (root_nfqueue_uid_unknown_packets), "%" PRIu64,
-            status->root_nfqueue_uid_unknown_packets);
-  snprintf (root_nfqueue_last_ip_family,
-            sizeof (root_nfqueue_last_ip_family), "%" PRIu32,
-            status->root_nfqueue_last_ip_family);
-  snprintf (root_nfqueue_last_protocol, sizeof (root_nfqueue_last_protocol),
-            "%" PRIu32, status->root_nfqueue_last_protocol);
-  snprintf (root_nfqueue_last_hook, sizeof (root_nfqueue_last_hook),
-            "%" PRIu32, status->root_nfqueue_last_hook);
-  snprintf (root_nfqueue_last_uid_known,
-            sizeof (root_nfqueue_last_uid_known), "%" PRIu32,
-            status->root_nfqueue_last_uid_known);
-  snprintf (root_nfqueue_last_uid, sizeof (root_nfqueue_last_uid),
-            "%" PRIu32, status->root_nfqueue_last_uid);
-  snprintf (root_nfqueue_last_queue_id, sizeof (root_nfqueue_last_queue_id),
-            "%" PRIu32, status->root_nfqueue_last_queue_id);
-  snprintf (root_nfqueue_last_packet_id,
-            sizeof (root_nfqueue_last_packet_id), "%" PRIu32,
-            status->root_nfqueue_last_packet_id);
-  snprintf (root_nfqueue_verdict_succeeded,
-            sizeof (root_nfqueue_verdict_succeeded), "%" PRIu64,
-            status->root_nfqueue_verdict_succeeded);
-  snprintf (root_nfqueue_verdict_failed_definite,
-            sizeof (root_nfqueue_verdict_failed_definite), "%" PRIu64,
-            status->root_nfqueue_verdict_failed_definite);
-  snprintf (root_nfqueue_verdict_outcome_unknown,
-            sizeof (root_nfqueue_verdict_outcome_unknown), "%" PRIu64,
-            status->root_nfqueue_verdict_outcome_unknown);
-  snprintf (root_nfqueue_ingress_identity_missing,
-            sizeof (root_nfqueue_ingress_identity_missing), "%" PRIu64,
-            status->root_nfqueue_ingress_identity_missing);
-  snprintf (root_nfqueue_graph_submit_fail_opens,
-            sizeof (root_nfqueue_graph_submit_fail_opens), "%" PRIu64,
-            status->root_nfqueue_graph_submit_fail_opens);
-  snprintf (root_nfqueue_non_owner_bypasses,
-            sizeof (root_nfqueue_non_owner_bypasses), "%" PRIu64,
-            status->root_nfqueue_non_owner_bypasses);
-  snprintf (root_nfqueue_duplicate_completion_drops,
-            sizeof (root_nfqueue_duplicate_completion_drops), "%" PRIu64,
-            status->root_nfqueue_duplicate_completion_drops);
-  snprintf (root_nfqueue_stale_completion_drops,
-            sizeof (root_nfqueue_stale_completion_drops), "%" PRIu64,
-            status->root_nfqueue_stale_completion_drops);
-  snprintf (vpn_tun_fd_attached, sizeof (vpn_tun_fd_attached), "%" PRIu64,
-            status->vpn_tun_fd_attached);
-  snprintf (vpn_direct_udp4_socket_attached,
-            sizeof (vpn_direct_udp4_socket_attached), "%" PRIu64,
-            status->vpn_direct_udp4_socket_attached);
-  snprintf (vpn_direct_udp4_protect_succeeded,
-            sizeof (vpn_direct_udp4_protect_succeeded), "%" PRIu64,
-            status->vpn_direct_udp4_protect_succeeded);
-  snprintf (vpn_direct_udp4_bind_succeeded,
-            sizeof (vpn_direct_udp4_bind_succeeded), "%" PRIu64,
-            status->vpn_direct_udp4_bind_succeeded);
-  snprintf (vpn_tun_ingress_packets, sizeof (vpn_tun_ingress_packets),
-            "%" PRIu64, status->vpn_tun_ingress_packets);
-  snprintf (vpn_tun_udp4_tun_origin_packets,
-            sizeof (vpn_tun_udp4_tun_origin_packets), "%" PRIu64,
-            status->vpn_tun_udp4_tun_origin_packets);
-  snprintf (vpn_flow_stack_admissions, sizeof (vpn_flow_stack_admissions),
-            "%" PRIu64, status->vpn_flow_stack_admissions);
-  snprintf (vpn_direct_udp4_send_succeeded,
-            sizeof (vpn_direct_udp4_send_succeeded), "%" PRIu64,
-            status->vpn_direct_udp4_send_succeeded);
-  snprintf (vpn_direct_udp4_transport_failed,
-            sizeof (vpn_direct_udp4_transport_failed), "%" PRIu64,
-            status->vpn_direct_udp4_transport_failed);
-  snprintf (vpn_flow_stack_return_packets,
-            sizeof (vpn_flow_stack_return_packets), "%" PRIu64,
-            status->vpn_flow_stack_return_packets);
-  snprintf (vpn_flow_stack_return_provenance_packets,
-            sizeof (vpn_flow_stack_return_provenance_packets), "%" PRIu64,
-            status->vpn_flow_stack_return_provenance_packets);
-  snprintf (vpn_tun_write_completions, sizeof (vpn_tun_write_completions),
-            "%" PRIu64, status->vpn_tun_write_completions);
-  snprintf (vpn_infrastructure_faults, sizeof (vpn_infrastructure_faults),
-            "%" PRIu64, status->vpn_infrastructure_faults);
-  snprintf (vpn_duplicate_or_stale_drops,
-            sizeof (vpn_duplicate_or_stale_drops), "%" PRIu64,
-            status->vpn_duplicate_or_stale_drops);
-  snprintf (product_graph_worker_count, sizeof (product_graph_worker_count),
-            "%" PRIu32, status->product_graph_worker_count);
-  snprintf (product_graph_hash_seed, sizeof (product_graph_hash_seed),
-            "%" PRIu64, status->product_graph_hash_seed);
-  snprintf (product_graph_handoff_credits,
-            sizeof (product_graph_handoff_credits), "%" PRIu32,
-            status->product_graph_handoff_credits);
-  snprintf (product_graph_vpp_worker_count,
-            sizeof (product_graph_vpp_worker_count), "%" PRIu32,
-            status->product_graph_vpp_worker_count);
-  snprintf (product_graph_tun_io_worker_index,
-            sizeof (product_graph_tun_io_worker_index), "%" PRIu32,
-            status->product_graph_tun_io_worker_index);
-  snprintf (product_graph_vpp_main_core,
-            sizeof (product_graph_vpp_main_core), "%" PRIu32,
-            status->product_graph_vpp_main_core);
-  snprintf (product_graph_vpp_worker0_thread_index,
-            sizeof (product_graph_vpp_worker0_thread_index), "%" PRIu32,
-            status->product_graph_vpp_worker0_thread_index);
-  snprintf (product_graph_vpp_worker0_core,
-            sizeof (product_graph_vpp_worker0_core), "%" PRIu32,
-            status->product_graph_vpp_worker0_core);
-  snprintf (product_graph_vpp_worker1_thread_index,
-            sizeof (product_graph_vpp_worker1_thread_index), "%" PRIu32,
-            status->product_graph_vpp_worker1_thread_index);
-  snprintf (product_graph_vpp_worker1_core,
-            sizeof (product_graph_vpp_worker1_core), "%" PRIu32,
-            status->product_graph_vpp_worker1_core);
-  product_graph_vpp_owner_cores[0] = 0;
-  product_graph_vpp_owner_thread_indices[0] = 0;
-  size_t owner_cores_used = 0, owner_threads_used = 0;
-  for (uint32_t owner = 0;
-       owner < status->product_graph_worker_count
-       && owner < SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS; owner++)
-    {
-      int written = snprintf (product_graph_vpp_owner_cores + owner_cores_used,
-        sizeof (product_graph_vpp_owner_cores) - owner_cores_used,
-        "%s%" PRIu32, owner ? "," : "",
-        status->product_graph_vpp_owner_core[owner]);
-      if (written < 0 || (size_t) written >=
-          sizeof (product_graph_vpp_owner_cores) - owner_cores_used) break;
-      owner_cores_used += (size_t) written;
-      written = snprintf (product_graph_vpp_owner_thread_indices + owner_threads_used,
-        sizeof (product_graph_vpp_owner_thread_indices) - owner_threads_used,
-        "%s%" PRIu32, owner ? "," : "",
-        status->product_graph_vpp_owner_thread_index[owner]);
-      if (written < 0 || (size_t) written >=
-          sizeof (product_graph_vpp_owner_thread_indices) - owner_threads_used) break;
-      owner_threads_used += (size_t) written;
-    }
-  snprintf (product_graph_enabled, sizeof (product_graph_enabled), "%" PRIu32,
-            status->product_graph_enabled);
-  snprintf (product_graph_accepting, sizeof (product_graph_accepting),
-            "%" PRIu32, status->product_graph_accepting);
-  snprintf (product_graph_worker_layout_ready,
-            sizeof (product_graph_worker_layout_ready), "%" PRIu32,
-            status->product_graph_worker_layout_ready);
-  snprintf (product_graph_obligation_debt,
-            sizeof (product_graph_obligation_debt), "%" PRIu64,
-            status->product_graph_obligation_debt);
-  snprintf (product_graph_buffer_debt, sizeof (product_graph_buffer_debt),
-            "%" PRIu64, status->product_graph_buffer_debt);
-  snprintf (product_graph_handoff_debt, sizeof (product_graph_handoff_debt),
-            "%" PRIu64, status->product_graph_handoff_debt);
-  snprintf (policy_requested_revision, sizeof (policy_requested_revision),
-            "%" PRIu64, status->policy_requested_revision);
-  snprintf (policy_active_revision, sizeof (policy_active_revision),
-            "%" PRIu64, status->policy_active_revision);
-  snprintf (policy_generation, sizeof (policy_generation),
-            "%" PRIu64, status->policy_generation);
-  snprintf (policy_snapshot_hash, sizeof (policy_snapshot_hash),
-            "%" PRIu64, status->policy_snapshot_hash);
-  snprintf (policy_worker0_revision, sizeof (policy_worker0_revision),
-            "%" PRIu64, status->policy_worker0_revision);
-  snprintf (policy_worker1_revision, sizeof (policy_worker1_revision),
-            "%" PRIu64, status->policy_worker1_revision);
-  snprintf (policy_snapshot_empty, sizeof (policy_snapshot_empty),
-            "%" PRIu32, status->policy_snapshot_empty);
-  snprintf (policy_default_pass, sizeof (policy_default_pass),
-            "%" PRIu32, status->policy_default_pass);
-  snprintf (policy_gate_claim_count, sizeof (policy_gate_claim_count),
-            "%" PRIu32, status->policy_gate_claim_count);
-  snprintf (policy_l4_rule_count, sizeof (policy_l4_rule_count),
-            "%" PRIu32, status->policy_l4_rule_count);
-  snprintf (policy_last_apply_status_code,
-            sizeof (policy_last_apply_status_code), "%" PRIu32,
-            status->policy_last_apply_status_code);
-  snprintf (policy_mixed_revision, sizeof (policy_mixed_revision),
-            "%" PRIu32, status->policy_mixed_revision);
-  snprintf (policy_artifact_match, sizeof (policy_artifact_match),
-            "%" PRIu32, status->policy_artifact_match);
-  snprintf (policy_generation_match, sizeof (policy_generation_match),
-            "%" PRIu32, status->policy_generation_match);
-  snprintf (policy_gate_subject_uid, sizeof (policy_gate_subject_uid),
-            "%" PRIu32, status->policy_gate_subject_uid);
-  snprintf (policy_gate_network_context,
-            sizeof (policy_gate_network_context), "%" PRIu32,
-            status->policy_gate_network_context);
-  snprintf (policy_gate_blocked, sizeof (policy_gate_blocked), "%" PRIu32,
-            status->policy_gate_blocked);
-  snprintf (policy_gate_reason_id, sizeof (policy_gate_reason_id),
-            "%" PRIu32, status->policy_gate_reason_id);
-  snprintf (policy_gate_rule_id, sizeof (policy_gate_rule_id), "%" PRIu64,
-            status->policy_gate_rule_id);
-  snprintf (policy_drop_records, sizeof (policy_drop_records), "%" PRIu64,
-            status->policy_drop_records);
-  snprintf (policy_last_drop_revision, sizeof (policy_last_drop_revision),
-            "%" PRIu64, status->policy_last_drop_revision);
-  snprintf (policy_last_drop_rule_id, sizeof (policy_last_drop_rule_id),
-            "%" PRIu64, status->policy_last_drop_rule_id);
-  snprintf (policy_last_drop_completion_attempts,
-            sizeof (policy_last_drop_completion_attempts), "%" PRIu64,
-            status->policy_last_drop_completion_attempts);
-  snprintf (policy_last_drop_uid, sizeof (policy_last_drop_uid), "%" PRIu32,
-            status->policy_last_drop_uid);
-  snprintf (policy_last_drop_network_context,
-            sizeof (policy_last_drop_network_context), "%" PRIu32,
-            status->policy_last_drop_network_context);
-  snprintf (policy_last_drop_reason_id, sizeof (policy_last_drop_reason_id),
-            "%" PRIu32, status->policy_last_drop_reason_id);
-  snprintf (policy_last_drop_verdict, sizeof (policy_last_drop_verdict),
-            "%" PRIu32, status->policy_last_drop_verdict);
-  snprintf (policy_last_drop_winner, sizeof (policy_last_drop_winner),
-            "%" PRIu32, status->policy_last_drop_winner);
-  snprintf (policy_last_drop_uid_known,
-            sizeof (policy_last_drop_uid_known), "%" PRIu32,
-            status->policy_last_drop_uid_known);
-  snprintf (policy_last_drop_device_direction,
-            sizeof (policy_last_drop_device_direction), "%" PRIu32,
-            status->policy_last_drop_device_direction);
-  snprintf (policy_l4_active_revision, sizeof (policy_l4_active_revision),
-            "%" PRIu64, status->policy_l4_active_revision);
-  snprintf (policy_l4_rule_id, sizeof (policy_l4_rule_id), "%" PRIu64,
-            status->policy_l4_rule_id);
-  snprintf (policy_l4_match_records, sizeof (policy_l4_match_records),
-            "%" PRIu64, status->policy_l4_match_records);
-  snprintf (policy_l4_no_match_records, sizeof (policy_l4_no_match_records),
-            "%" PRIu64, status->policy_l4_no_match_records);
-  snprintf (policy_l4_last_match_revision,
-            sizeof (policy_l4_last_match_revision), "%" PRIu64,
-            status->policy_l4_last_match_revision);
-  snprintf (policy_l4_last_match_rule_id,
-            sizeof (policy_l4_last_match_rule_id), "%" PRIu64,
-            status->policy_l4_last_match_rule_id);
-  snprintf (policy_l4_subject_uid, sizeof (policy_l4_subject_uid), "%" PRIu32,
-            status->policy_l4_subject_uid);
-  snprintf (policy_l4_network_context, sizeof (policy_l4_network_context),
-            "%" PRIu32, status->policy_l4_network_context);
-  snprintf (policy_l4_ip_family, sizeof (policy_l4_ip_family), "%" PRIu32,
-            status->policy_l4_ip_family);
-  snprintf (policy_l4_ip_protocol, sizeof (policy_l4_ip_protocol), "%" PRIu32,
-            status->policy_l4_ip_protocol);
-  snprintf (policy_l4_direction, sizeof (policy_l4_direction), "%" PRIu32,
-            status->policy_l4_direction);
-  snprintf (policy_l4_action, sizeof (policy_l4_action), "%" PRIu32,
-            status->policy_l4_action);
-  snprintf (policy_l4_priority, sizeof (policy_l4_priority), "%" PRIu32,
-            status->policy_l4_priority);
-  snprintf (policy_l4_order, sizeof (policy_l4_order), "%" PRIu32,
-            status->policy_l4_order);
-  snprintf (policy_l4_reason_id, sizeof (policy_l4_reason_id), "%" PRIu32,
-            status->policy_l4_reason_id);
-  snprintf (policy_l4_last_match_uid, sizeof (policy_l4_last_match_uid),
-            "%" PRIu32, status->policy_l4_last_match_uid);
-  snprintf (policy_l4_last_match_network_context,
-            sizeof (policy_l4_last_match_network_context), "%" PRIu32,
-            status->policy_l4_last_match_network_context);
-  snprintf (policy_l4_last_match_reason_id,
-            sizeof (policy_l4_last_match_reason_id), "%" PRIu32,
-            status->policy_l4_last_match_reason_id);
-  snprintf (policy_l4_last_match_verdict,
-            sizeof (policy_l4_last_match_verdict), "%" PRIu32,
-            status->policy_l4_last_match_verdict);
-  snprintf (policy_l4_last_match_winner,
-            sizeof (policy_l4_last_match_winner), "%" PRIu32,
-            status->policy_l4_last_match_winner);
-  snprintf (policy_l4_last_match_uid_known,
-            sizeof (policy_l4_last_match_uid_known), "%" PRIu32,
-            status->policy_l4_last_match_uid_known);
-  snprintf (policy_l4_last_match_device_direction,
-            sizeof (policy_l4_last_match_device_direction), "%" PRIu32,
-            status->policy_l4_last_match_device_direction);
-  snprintf (policy_l4_last_match_action, sizeof (policy_l4_last_match_action),
-            "%" PRIu32, status->policy_l4_last_match_action);
-  snprintf (policy_l4_last_evaluation_result,
-            sizeof (policy_l4_last_evaluation_result), "%" PRIu32,
-            status->policy_l4_last_evaluation_result);
-  snprintf (policy_l4_last_evaluation_verdict,
-            sizeof (policy_l4_last_evaluation_verdict), "%" PRIu32,
-            status->policy_l4_last_evaluation_verdict);
-  snprintf (policy_l4_last_evaluation_device_direction,
-            sizeof (policy_l4_last_evaluation_device_direction), "%" PRIu32,
-            status->policy_l4_last_evaluation_device_direction);
-  snprintf (policy_l4_view_active, sizeof (policy_l4_view_active), "%" PRIu32,
-            status->policy_l4_view_active);
-  snprintf (policy_l4_view_rule_count, sizeof (policy_l4_view_rule_count),
-            "%" PRIu32, status->policy_l4_view_rule_count);
-  snprintf (policy_l4_view_max_probes, sizeof (policy_l4_view_max_probes),
-            "%" PRIu32, status->policy_l4_view_max_probes);
-  snprintf (policy_l4_view_last_match_winner_rank,
-            sizeof (policy_l4_view_last_match_winner_rank), "%" PRIu32,
-            status->policy_l4_view_last_match_winner_rank);
-  snprintf (policy_l4_view_last_match_probes,
-            sizeof (policy_l4_view_last_match_probes), "%" PRIu32,
-            status->policy_l4_view_last_match_probes);
-  snprintf (policy_l4_view_last_match_candidate_count,
-            sizeof (policy_l4_view_last_match_candidate_count), "%" PRIu32,
-            status->policy_l4_view_last_match_candidate_count);
-  snprintf (policy_l4_view_last_no_match_reason,
-            sizeof (policy_l4_view_last_no_match_reason), "%" PRIu32,
-            status->policy_l4_view_last_no_match_reason);
-  snprintf (policy_l4_typed_match_policy_key,
-            sizeof (policy_l4_typed_match_policy_key), "%" PRIu64,
-            status->policy_l4_typed_match_policy_key);
-  snprintf (policy_l4_typed_match_probe_key,
-            sizeof (policy_l4_typed_match_probe_key), "%" PRIu64,
-            status->policy_l4_typed_match_probe_key);
-  snprintf (policy_l4_last_evaluation_probe_key,
-            sizeof (policy_l4_last_evaluation_probe_key), "%" PRIu64,
-            status->policy_l4_last_evaluation_probe_key);
-  core_ready[0] = status->core_ready ? '1' : '0';
-  core_ready[1] = '\0';
-  adapter_available[0] = status->adapter_available ? '1' : '0';
-  adapter_available[1] = '\0';
-  protection_running[0] = status->protection_running ? '1' : '0';
-  protection_running[1] = '\0';
-  plugin_loaded[0] = status->plugin_loaded ? '1' : '0';
-  plugin_loaded[1] = '\0';
-  vapi_handle_live[0] = status->vapi_handle_live ? '1' : '0';
-  vapi_handle_live[1] = '\0';
-  generation_live[0] = status->generation_live ? '1' : '0';
-  generation_live[1] = '\0';
-
-  fields[index++] = code;
-  fields[index++] = generation;
-  fields[index++] = core_ready;
-  fields[index++] = adapter_available;
-  fields[index++] = protection_running;
-  fields[index++] = plugin_loaded;
-  fields[index++] = vapi_handle_live;
-  fields[index++] = generation_live;
-  fields[index++] = status->artifact_id;
-  fields[index++] = status->api_identity;
-  fields[index++] = status->vpp_revision;
-  fields[index++] = status->error_detail;
-  fields[index++] = abi_version;
-  fields[index++] = api_version;
-  fields[index++] = root_nfqueue_queue_id;
-  fields[index++] = root_nfqueue_queue_last;
-  fields[index++] = root_nfqueue_lane_count;
-  fields[index++] = root_nfqueue_ready_lane_mask;
-  fields[index++] = root_nfqueue_generation;
-  fields[index++] = root_nfqueue_verdict_attempts;
-  fields[index++] = root_nfqueue_internal_settlements;
-  fields[index++] = root_nfqueue_buffer_returns;
-  fields[index++] = root_nfqueue_origin_local_completions;
-  fields[index++] = root_nfqueue_origin_remote_completions;
-  fields[index++] = root_nfqueue_lane0_verdict_attempts;
-  fields[index++] = root_nfqueue_lane1_verdict_attempts;
-  fields[index++] = root_nfqueue_input_packets;
-  fields[index++] = root_nfqueue_output_packets;
-  fields[index++] = root_nfqueue_ipv4_packets;
-  fields[index++] = root_nfqueue_ipv6_packets;
-  fields[index++] = root_nfqueue_tcp_packets;
-  fields[index++] = root_nfqueue_udp_packets;
-  fields[index++] = root_nfqueue_uid_known_packets;
-  fields[index++] = root_nfqueue_uid_unknown_packets;
-  fields[index++] = root_nfqueue_last_ip_family;
-  fields[index++] = root_nfqueue_last_protocol;
-  fields[index++] = root_nfqueue_last_hook;
-  fields[index++] = root_nfqueue_last_uid_known;
-  fields[index++] = root_nfqueue_last_uid;
-  fields[index++] = root_nfqueue_last_queue_id;
-  fields[index++] = root_nfqueue_last_packet_id;
-  fields[index++] = root_nfqueue_verdict_succeeded;
-  fields[index++] = root_nfqueue_verdict_failed_definite;
-  fields[index++] = root_nfqueue_verdict_outcome_unknown;
-  fields[index++] = root_nfqueue_ingress_identity_missing;
-  fields[index++] = root_nfqueue_graph_submit_fail_opens;
-  fields[index++] = root_nfqueue_non_owner_bypasses;
-  fields[index++] = root_nfqueue_duplicate_completion_drops;
-  fields[index++] = root_nfqueue_stale_completion_drops;
-  fields[index++] = vpn_tun_fd_attached;
-  fields[index++] = vpn_direct_udp4_socket_attached;
-  fields[index++] = vpn_direct_udp4_protect_succeeded;
-  fields[index++] = vpn_direct_udp4_bind_succeeded;
-  fields[index++] = vpn_tun_ingress_packets;
-  fields[index++] = vpn_tun_udp4_tun_origin_packets;
-  fields[index++] = vpn_flow_stack_admissions;
-  fields[index++] = vpn_direct_udp4_send_succeeded;
-  fields[index++] = vpn_direct_udp4_transport_failed;
-  fields[index++] = vpn_flow_stack_return_packets;
-  fields[index++] = vpn_flow_stack_return_provenance_packets;
-  fields[index++] = vpn_tun_write_completions;
-  fields[index++] = vpn_infrastructure_faults;
-  fields[index++] = vpn_duplicate_or_stale_drops;
-  fields[index++] = product_graph_worker_count;
-  fields[index++] = product_graph_hash_seed;
-  fields[index++] = product_graph_handoff_credits;
-  fields[index++] = product_graph_vpp_worker_count;
-  fields[index++] = product_graph_vpp_main_core;
-  fields[index++] = product_graph_vpp_worker0_thread_index;
-  fields[index++] = product_graph_vpp_worker0_core;
-  fields[index++] = product_graph_vpp_worker1_thread_index;
-  fields[index++] = product_graph_vpp_worker1_core;
-  fields[index++] = product_graph_enabled;
-  fields[index++] = product_graph_accepting;
-  fields[index++] = product_graph_worker_layout_ready;
-  fields[index++] = product_graph_obligation_debt;
-  fields[index++] = product_graph_buffer_debt;
-  fields[index++] = product_graph_handoff_debt;
-  fields[index++] = policy_requested_revision;
-  fields[index++] = policy_active_revision;
-  fields[index++] = policy_generation;
-  fields[index++] = policy_snapshot_hash;
-  fields[index++] = policy_worker0_revision;
-  fields[index++] = policy_worker1_revision;
-  fields[index++] = policy_snapshot_empty;
-  fields[index++] = policy_default_pass;
-  fields[index++] = policy_gate_claim_count;
-  fields[index++] = policy_l4_rule_count;
-  fields[index++] = policy_last_apply_status_code;
-  fields[index++] = policy_mixed_revision;
-  fields[index++] = policy_artifact_match;
-  fields[index++] = policy_generation_match;
-  fields[index++] = status->policy_snapshot_identity;
-  fields[index++] = policy_gate_subject_uid;
-  fields[index++] = policy_gate_network_context;
-  fields[index++] = policy_gate_blocked;
-  fields[index++] = policy_gate_reason_id;
-  fields[index++] = policy_gate_rule_id;
-  fields[index++] = policy_drop_records;
-  fields[index++] = policy_last_drop_revision;
-  fields[index++] = policy_last_drop_rule_id;
-  fields[index++] = policy_last_drop_completion_attempts;
-  fields[index++] = policy_last_drop_uid;
-  fields[index++] = policy_last_drop_network_context;
-  fields[index++] = policy_last_drop_reason_id;
-  fields[index++] = policy_last_drop_verdict;
-  fields[index++] = policy_last_drop_winner;
-  fields[index++] = policy_last_drop_uid_known;
-  fields[index++] = policy_last_drop_device_direction;
-  fields[index++] = policy_l4_active_revision;
-  fields[index++] = policy_l4_rule_id;
-  fields[index++] = policy_l4_match_records;
-  fields[index++] = policy_l4_no_match_records;
-  fields[index++] = policy_l4_last_match_revision;
-  fields[index++] = policy_l4_last_match_rule_id;
-  fields[index++] = policy_l4_subject_uid;
-  fields[index++] = policy_l4_network_context;
-  fields[index++] = policy_l4_ip_family;
-  fields[index++] = policy_l4_ip_protocol;
-  fields[index++] = policy_l4_direction;
-  fields[index++] = policy_l4_action;
-  fields[index++] = policy_l4_priority;
-  fields[index++] = policy_l4_order;
-  fields[index++] = policy_l4_reason_id;
-  fields[index++] = policy_l4_last_match_uid;
-  fields[index++] = policy_l4_last_match_network_context;
-  fields[index++] = policy_l4_last_match_reason_id;
-  fields[index++] = policy_l4_last_match_verdict;
-  fields[index++] = policy_l4_last_match_winner;
-  fields[index++] = policy_l4_last_match_uid_known;
-  fields[index++] = policy_l4_last_match_device_direction;
-  fields[index++] = policy_l4_last_match_action;
-  fields[index++] = policy_l4_last_evaluation_result;
-  fields[index++] = policy_l4_last_evaluation_verdict;
-  fields[index++] = policy_l4_last_evaluation_device_direction;
-  fields[index++] = policy_l4_view_active;
-  fields[index++] = policy_l4_view_rule_count;
-  fields[index++] = policy_l4_view_max_probes;
-  fields[index++] = policy_l4_view_last_match_winner_rank;
-  fields[index++] = policy_l4_view_last_match_probes;
-  fields[index++] = policy_l4_view_last_match_candidate_count;
-  fields[index++] = policy_l4_view_last_no_match_reason;
-  fields[index++] = policy_l4_typed_match_policy_key;
-  fields[index++] = policy_l4_typed_match_probe_key;
-  fields[index++] = policy_l4_last_evaluation_probe_key;
-  fields[index++] = product_graph_tun_io_worker_index;
-  fields[index++] = product_graph_vpp_owner_cores;
-  fields[index++] = product_graph_vpp_owner_thread_indices;
-
-  for (int value_index = 0; value_index < index; ++value_index)
-    {
-      jstring value = (*env)->NewStringUTF (env, fields[value_index]);
-      if (value == NULL)
-        return NULL;
-      (*env)->SetObjectArrayElement (env, values, value_index, value);
-      (*env)->DeleteLocalRef (env, value);
-    }
-  return values;
+  return out;
 }
 
-JNIEXPORT jobjectArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeConnect (
-    JNIEnv *env, jclass clazz, jstring api_socket, jlong generation)
+static jintArray
+owner_id_array (JNIEnv *env, const uint32_t *values, uint32_t count)
 {
-  (void) clazz;
+  if (count > SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS)
+    return NULL;
+  jintArray out = (*env)->NewIntArray (env, (jsize) count);
+  if (out == NULL || (*env)->ExceptionCheck (env))
+    return NULL;
+  if (count > 0)
+    {
+      jint items[SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS];
+      for (uint32_t i = 0; i < count; ++i)
+        items[i] = (jint) values[i];
+      (*env)->SetIntArrayRegion (env, out, 0, (jsize) count, items);
+      if ((*env)->ExceptionCheck (env))
+        {
+          (*env)->DeleteLocalRef (env, out);
+          return NULL;
+        }
+    }
+  return out;
+}
+
+static const char STATUS_FACTORY_SIG[] =
+    "(IIIJZZZZZZ"
+    "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+    "JIIIIIII[I[IIII"
+    "JJJJJJZZIIIZZZ"
+    "Ljava/lang/String;JJ)"
+    "Lcom/sakamoto/snort/androidruntime/RuntimeControlNative$Status;";
+
+static jobject
+status_object (JNIEnv *env, jclass native_class,
+               const sakamoto_product_status_t *status)
+{
+  if (native_class == NULL || status == NULL)
+    return NULL;
+  if (status->product_graph_worker_count > SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS)
+    return NULL;
+
+  jmethodID factory = (*env)->GetStaticMethodID (
+      env, native_class, "fromNative", STATUS_FACTORY_SIG);
+  if (factory == NULL || (*env)->ExceptionCheck (env))
+    return NULL;
+
+  jobject result = NULL;
+  jstring artifact_id = NULL;
+  jstring api_identity = NULL;
+  jstring vpp_revision = NULL;
+  jstring error_detail = NULL;
+  jstring policy_snapshot_identity = NULL;
+  jintArray owner_cores = NULL;
+  jintArray owner_threads = NULL;
+
+  artifact_id = bounded_jni_string (env, status->artifact_id,
+                                    sizeof (status->artifact_id));
+  if (artifact_id == NULL)
+    goto cleanup;
+  api_identity = bounded_jni_string (env, status->api_identity,
+                                     sizeof (status->api_identity));
+  if (api_identity == NULL)
+    goto cleanup;
+  vpp_revision = bounded_jni_string (env, status->vpp_revision,
+                                     sizeof (status->vpp_revision));
+  if (vpp_revision == NULL)
+    goto cleanup;
+  error_detail = bounded_jni_string (env, status->error_detail,
+                                     sizeof (status->error_detail));
+  if (error_detail == NULL)
+    goto cleanup;
+  policy_snapshot_identity = bounded_jni_string (
+      env, status->policy_snapshot_identity,
+      sizeof (status->policy_snapshot_identity));
+  if (policy_snapshot_identity == NULL)
+    goto cleanup;
+
+  owner_cores = owner_id_array (env, status->product_graph_vpp_owner_core,
+                                status->product_graph_worker_count);
+  if (owner_cores == NULL)
+    goto cleanup;
+  owner_threads = owner_id_array (
+      env, status->product_graph_vpp_owner_thread_index,
+      status->product_graph_worker_count);
+  if (owner_threads == NULL)
+    goto cleanup;
+
+  result = (*env)->CallStaticObjectMethod (
+      env, native_class, factory,
+      (jint) status->abi_version,
+      (jint) status->api_version,
+      (jint) status->status_code,
+      (jlong) status->generation,
+      status->core_ready ? JNI_TRUE : JNI_FALSE,
+      status->adapter_available ? JNI_TRUE : JNI_FALSE,
+      status->protection_running ? JNI_TRUE : JNI_FALSE,
+      status->plugin_loaded ? JNI_TRUE : JNI_FALSE,
+      status->vapi_handle_live ? JNI_TRUE : JNI_FALSE,
+      status->generation_live ? JNI_TRUE : JNI_FALSE,
+      artifact_id,
+      api_identity,
+      vpp_revision,
+      error_detail,
+      (jlong) status->vpn_tun_fd_attached,
+      (jint) status->product_graph_worker_count,
+      (jint) status->product_graph_vpp_worker_count,
+      (jint) status->product_graph_tun_io_worker_index,
+      (jint) status->product_graph_vpp_main_core,
+      (jint) status->product_graph_vpp_worker0_core,
+      (jint) status->product_graph_vpp_worker1_thread_index,
+      (jint) status->product_graph_vpp_worker1_core,
+      owner_cores,
+      owner_threads,
+      (jint) status->product_graph_enabled,
+      (jint) status->product_graph_accepting,
+      (jint) status->product_graph_worker_layout_ready,
+      (jlong) status->policy_requested_revision,
+      (jlong) status->policy_active_revision,
+      (jlong) status->policy_generation,
+      (jlong) status->policy_snapshot_hash,
+      (jlong) status->policy_worker0_revision,
+      (jlong) status->policy_worker1_revision,
+      status->policy_snapshot_empty ? JNI_TRUE : JNI_FALSE,
+      status->policy_default_pass ? JNI_TRUE : JNI_FALSE,
+      (jint) status->policy_gate_claim_count,
+      (jint) status->policy_l4_rule_count,
+      (jint) status->policy_last_apply_status_code,
+      status->policy_mixed_revision ? JNI_TRUE : JNI_FALSE,
+      status->policy_artifact_match ? JNI_TRUE : JNI_FALSE,
+      status->policy_generation_match ? JNI_TRUE : JNI_FALSE,
+      policy_snapshot_identity,
+      (jlong) status->policy_drop_records,
+      (jlong) status->policy_l4_match_records);
+  if ((*env)->ExceptionCheck (env))
+    {
+      if (result != NULL)
+        (*env)->DeleteLocalRef (env, result);
+      result = NULL;
+    }
+
+cleanup:
+  if (owner_threads != NULL)
+    (*env)->DeleteLocalRef (env, owner_threads);
+  if (owner_cores != NULL)
+    (*env)->DeleteLocalRef (env, owner_cores);
+  if (policy_snapshot_identity != NULL)
+    (*env)->DeleteLocalRef (env, policy_snapshot_identity);
+  if (error_detail != NULL)
+    (*env)->DeleteLocalRef (env, error_detail);
+  if (vpp_revision != NULL)
+    (*env)->DeleteLocalRef (env, vpp_revision);
+  if (api_identity != NULL)
+    (*env)->DeleteLocalRef (env, api_identity);
+  if (artifact_id != NULL)
+    (*env)->DeleteLocalRef (env, artifact_id);
+  return result;
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeConnect (
+    JNIEnv *env, jclass clazz, jstring api_socket, jlong generation,
+    jlongArray handle_out)
+{
   sakamoto_product_status_t status;
   status_reset (&status, generation > 0 ? (uint64_t) generation : 0U);
   sakamoto_product_core_handle_t *handle = NULL;
   const char *socket = NULL;
   uint32_t code = SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (handle_out == NULL || (*env)->GetArrayLength (env, handle_out) < 1)
+    return NULL;
   if (api_socket != NULL && generation > 0)
     {
       socket = (*env)->GetStringUTFChars (env, api_socket, NULL);
@@ -1172,11 +652,23 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeConnect (
   /* Keep the function return and status tag consistent at the JNI seam. */
   if (status.status_code != code)
     status.status_code = code;
-  jobjectArray values = status_values (
-      env, &status, (jlong) (intptr_t) handle, 1);
-  if (values == NULL && handle != NULL)
-    (void) sakamoto_product_core_destroy (handle);
-  return values;
+  jobject result = status_object (env, clazz, &status);
+  if (result == NULL)
+    {
+      if (handle != NULL)
+        (void) sakamoto_product_core_destroy (handle);
+      return NULL;
+    }
+  jlong raw_handle = (jlong) (intptr_t) handle;
+  (*env)->SetLongArrayRegion (env, handle_out, 0, 1, &raw_handle);
+  if ((*env)->ExceptionCheck (env))
+    {
+      if (handle != NULL)
+        (void) sakamoto_product_core_destroy (handle);
+      (*env)->DeleteLocalRef (env, result);
+      return NULL;
+    }
+  return result;
 }
 
 JNIEXPORT jint JNICALL
@@ -1196,11 +688,10 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeObservationSta
   return result;
 }
 
-JNIEXPORT jobjectArray JNICALL
+JNIEXPORT jobject JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeQuery (
     JNIEnv *env, jclass clazz, jlong handle, jlong generation)
 {
-  (void) clazz;
   sakamoto_product_status_t status;
   status_reset (&status, generation > 0 ? (uint64_t) generation : 0U);
   sakamoto_product_core_handle_t *native_handle =
@@ -1209,7 +700,7 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeQuery (
       native_handle, generation > 0 ? (uint64_t) generation : 0U, &status);
   if (status.status_code != code)
     status.status_code = code;
-  return status_values (env, &status, 0, 0);
+  return status_object (env, clazz, &status);
 }
 
 JNIEXPORT jint JNICALL
@@ -1415,8 +906,9 @@ static void product_control_java_reply(void *context, sakamoto_product_bytes_t r
 JNIEXPORT jbyteArray JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDispatch(
     JNIEnv *env, jclass type, jlong handle, jlong generation, jstring store,
-    jbyteArray input, jboolean status) {
+    jbyteArray input) {
     (void)type;
+    if (!store || !input) return NULL;
     jsize length = (*env)->GetArrayLength(env, input);
     if (length <= 0 || (uint32_t)length > SAKAMOTO_CONTROL_MAX_BYTES) return NULL;
     const char *path = (*env)->GetStringUTFChars(env, store, NULL);
@@ -1425,14 +917,95 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDispatc
     product_control_java_reply_t reply = {.env = env, .output = NULL};
     if (data) {
         sakamoto_product_bytes_t bytes = {(const uint8_t *)data, (uint32_t)length};
-        sakamoto_product_bytes_t empty = {NULL, 0};
         sakamoto_product_control_dispatch(
-            (sakamoto_product_core_handle_t *)(uintptr_t)handle, (uint64_t)generation,
+            (sakamoto_product_core_handle_t *)(uintptr_t)handle,
+            generation > 0 ? (uint64_t)generation : 0U,
             (sakamoto_product_bytes_t){(const uint8_t *)path, (uint32_t)strlen(path)},
-            status ? bytes : empty, status ? empty : bytes,
-            product_control_java_reply, &reply);
+            bytes, product_control_java_reply, &reply);
         (*env)->ReleaseByteArrayElements(env, input, data, JNI_ABORT);
     }
     (*env)->ReleaseStringUTFChars(env, store, path);
+    if ((*env)->ExceptionCheck(env)) {
+        if (reply.output) (*env)->DeleteLocalRef(env, reply.output);
+        return NULL;
+    }
+    return reply.output;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlStatus(
+    JNIEnv *env, jclass type, jlong handle, jlong generation,
+    jstring profile, jstring state, jlong status_generation,
+    jstring health, jboolean protection_running,
+    jstring error_code, jstring error_message) {
+    (void)type;
+    if (!profile || !state || !health) return NULL;
+
+    const char *profile_chars = NULL;
+    const char *state_chars = NULL;
+    const char *health_chars = NULL;
+    const char *error_code_chars = NULL;
+    const char *error_message_chars = NULL;
+    product_control_java_reply_t reply = {.env = env, .output = NULL};
+
+    profile_chars = (*env)->GetStringUTFChars(env, profile, NULL);
+    if (!profile_chars) goto cleanup;
+    state_chars = (*env)->GetStringUTFChars(env, state, NULL);
+    if (!state_chars) goto cleanup;
+    health_chars = (*env)->GetStringUTFChars(env, health, NULL);
+    if (!health_chars) goto cleanup;
+    if (error_code) {
+        error_code_chars = (*env)->GetStringUTFChars(env, error_code, NULL);
+        if (!error_code_chars) goto cleanup;
+    }
+    if (error_message) {
+        error_message_chars = (*env)->GetStringUTFChars(env, error_message, NULL);
+        if (!error_message_chars) goto cleanup;
+    }
+
+    sakamoto_product_control_status_meta_t meta = {
+        .profile = {
+            (const uint8_t *)profile_chars,
+            (uint32_t)(*env)->GetStringUTFLength(env, profile),
+        },
+        .state = {
+            (const uint8_t *)state_chars,
+            (uint32_t)(*env)->GetStringUTFLength(env, state),
+        },
+        .generation = status_generation > 0 ? (uint64_t)status_generation : 0U,
+        .health = {
+            (const uint8_t *)health_chars,
+            (uint32_t)(*env)->GetStringUTFLength(env, health),
+        },
+        .protection_running = protection_running ? 1U : 0U,
+        .error_code = error_code_chars
+            ? (sakamoto_product_bytes_t){
+                (const uint8_t *)error_code_chars,
+                (uint32_t)(*env)->GetStringUTFLength(env, error_code),
+            }
+            : (sakamoto_product_bytes_t){NULL, 0U},
+        .error_message = error_message_chars
+            ? (sakamoto_product_bytes_t){
+                (const uint8_t *)error_message_chars,
+                (uint32_t)(*env)->GetStringUTFLength(env, error_message),
+            }
+            : (sakamoto_product_bytes_t){NULL, 0U},
+    };
+
+    sakamoto_product_control_status(
+        (sakamoto_product_core_handle_t *)(uintptr_t)handle,
+        generation > 0 ? (uint64_t)generation : 0U,
+        &meta, product_control_java_reply, &reply);
+
+cleanup:
+    if (error_message_chars) (*env)->ReleaseStringUTFChars(env, error_message, error_message_chars);
+    if (error_code_chars) (*env)->ReleaseStringUTFChars(env, error_code, error_code_chars);
+    if (health_chars) (*env)->ReleaseStringUTFChars(env, health, health_chars);
+    if (state_chars) (*env)->ReleaseStringUTFChars(env, state, state_chars);
+    if (profile_chars) (*env)->ReleaseStringUTFChars(env, profile, profile_chars);
+    if ((*env)->ExceptionCheck(env)) {
+        if (reply.output) (*env)->DeleteLocalRef(env, reply.output);
+        return NULL;
+    }
     return reply.output;
 }

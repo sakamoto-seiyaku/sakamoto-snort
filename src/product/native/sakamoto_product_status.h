@@ -40,6 +40,32 @@ sakamoto_product_status_error (sakamoto_product_status_t *status,
 }
 
 static inline void
+sakamoto_product_diagnostics_reset (sakamoto_product_diagnostics_t *diagnostics,
+                                    uint64_t generation)
+{
+  if (diagnostics == NULL)
+    return;
+  memset (diagnostics, 0, sizeof (*diagnostics));
+  diagnostics->abi_version = SAKAMOTO_PRODUCT_ABI_VERSION;
+  diagnostics->api_version = SAKAMOTO_PRODUCT_API_VERSION;
+  diagnostics->generation = generation;
+}
+
+static inline void
+sakamoto_product_diagnostics_error (sakamoto_product_diagnostics_t *diagnostics,
+                                    uint32_t code, const char *detail)
+{
+  if (diagnostics == NULL)
+    return;
+  diagnostics->status_code = code;
+  if (detail == NULL)
+    return;
+  strncpy (diagnostics->error_detail, detail,
+           sizeof (diagnostics->error_detail) - 1U);
+  diagnostics->error_detail[sizeof (diagnostics->error_detail) - 1U] = '\0';
+}
+
+static inline void
 sakamoto_product_status_copy_text (char *destination, size_t destination_size,
                                    const void *source, size_t source_size)
 {

@@ -2,12 +2,14 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+abi_header="$repo_root/src/product/include/sakamoto_product_abi.h"
 rust_source="$repo_root/crates/product-core/src/ffi.rs"
 ffi_header="$repo_root/src/product/include/sakamoto_product_core_ffi.h"
 jni_source="$repo_root/app/android-runtime/src/main/native/sakamoto_product_core_jni.c"
 java_source="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlNative.java"
 build_script="$repo_root/app/android-runtime/scripts/build-debug-apk.sh"
 
+test -f "$abi_header"
 test -f "$rust_source"
 test -f "$ffi_header"
 test -f "$jni_source"
@@ -19,8 +21,10 @@ test -x "$build_script"
 for symbol in \
   sakamoto_product_core_connect \
   sakamoto_product_core_query \
+  sakamoto_product_core_query_diagnostics \
   sakamoto_product_core_disconnect \
-  sakamoto_product_core_destroy; do
+  sakamoto_product_core_destroy \
+  sakamoto_product_control_status; do
   grep -Fq "$symbol" "$ffi_header"
   grep -Fq "$symbol" "$rust_source"
 done
@@ -33,13 +37,14 @@ if grep -Fq 'sakamoto_product_session_' "$jni_source"; then
 fi
 
 # JNI keeps one Rust-owned session across queries and carries the generation
-# on every operation.  The fixed status fields are returned as a single Java
-# value rather than the retired show_version tuple.
+# on every operation.  Compact Runtime Health is returned as a typed Java value
+# while Packet Diagnostics live on the separate on-demand diagnostics ABI.
 for symbol in \
   nativeConnect \
   nativeQuery \
   nativeDisconnect \
-  nativeDestroy; do
+  nativeDestroy \
+  nativeControlStatus; do
   grep -Fq "$symbol" "$jni_source"
   grep -Fq "$symbol" "$java_source"
 done
@@ -59,42 +64,28 @@ for field in \
   'apiIdentity' \
   'vppRevision' \
   'errorDetail' \
-  'rootNfqueueQueueId' \
-  'rootNfqueueQueueLast' \
-  'rootNfqueueLaneCount' \
-  'rootNfqueueReadyLaneMask' \
-  'rootNfqueueGeneration' \
-  'rootNfqueueVerdictAttempts' \
-  'rootNfqueueInternalSettlements' \
-  'rootNfqueueBufferReturns' \
-  'rootNfqueueOriginLocalCompletions' \
-  'rootNfqueueOriginRemoteCompletions' \
-  'rootNfqueueLane0VerdictAttempts' \
-  'rootNfqueueLane1VerdictAttempts' \
-  'rootNfqueueInputPackets' \
-  'rootNfqueueOutputPackets' \
-  'rootNfqueueIpv4Packets' \
-  'rootNfqueueIpv6Packets' \
-  'rootNfqueueTcpPackets' \
-  'rootNfqueueUdpPackets' \
-  'rootNfqueueUidKnownPackets' \
-  'rootNfqueueUidUnknownPackets' \
-  'rootNfqueueLastIpFamily' \
-  'rootNfqueueLastProtocol' \
-  'rootNfqueueLastHook' \
-  'rootNfqueueLastUidKnown' \
-  'rootNfqueueLastUid' \
-  'rootNfqueueLastQueueId' \
-  'rootNfqueueLastPacketId' \
-  'rootNfqueueVerdictSucceeded' \
-  'rootNfqueueVerdictFailedDefinite' \
-  'rootNfqueueVerdictOutcomeUnknown' \
-  'rootNfqueueIngressIdentityMissing' \
-  'rootNfqueueGraphSubmitFailOpens' \
-  'rootNfqueueNonOwnerBypasses' \
-  'rootNfqueueDuplicateCompletionDrops' \
-  'rootNfqueueStaleCompletionDrops'; do
+  'vpnTunFdAttached' \
+  'productGraphWorkerCount' \
+  'productGraphVppWorkerCount' \
+  'productGraphTunIoWorkerIndex' \
+  'productGraphWorkerLayoutReady' \
+  'policyActiveRevision' \
+  'policyL4RuleCount' \
+  'policyL4MatchRecords' \
+  'policyDropRecords'; do
   grep -Fq "$field" "$java_source"
+done
+if grep -Fq 'rootNfqueueQueueId' "$java_source" || grep -Fq 'STATUS_WIRE_VALUE_COUNT' "$java_source"; then
+  echo "retired 148-field packet-diagnostics wire status remains in Android JNI bridge" >&2
+  exit 1
+fi
+for field in \
+  'root_nfqueue_queue_id' \
+  'root_nfqueue_lane_count' \
+  'root_nfqueue_verdict_attempts' \
+  'root_nfqueue_input_packets' \
+  'root_nfqueue_stale_completion_drops'; do
+  grep -Fq "$field" "$abi_header"
 done
 if grep -Fq 'show_version' "$jni_source" || grep -Fq 'show_version' "$java_source"; then
   echo "retired show_version control path remains in the product bridge" >&2

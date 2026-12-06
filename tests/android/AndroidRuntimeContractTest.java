@@ -1317,53 +1317,49 @@ public final class AndroidRuntimeContractTest {
     }
 
     private static void productCoreNativeStatusFieldOrderIsStable() throws Exception {
-        String[] nativeValues = {
-                "7", "41", "1", "0", "1", "1", "1", "0",
+        RuntimeControlNative.Status status = RuntimeControlNative.fromNative(
+                2, 3, 7, 41L,
+                true, false, false, true, true, false,
                 "artifact-41", "product_core.api/1.0.0@abcd1234", "v26.02-release",
-                "query failed", "2", "3", "176", "177", "2", "3", "44",
-                "5", "5", "5", "2", "3", "2", "3", "4", "5", "6", "7",
-                "8", "9", "10", "11", "6", "17", "1", "0",
-                "4294967295", "177", "99", "12", "13", "14", "15", "16",
-                "17", "18", "19", "20", "21", "22", "23", "24", "25",
-                "26", "27", "28", "29", "30", "31", "32", "33",
-                "2", "8032009842424885559", "32", "2", "0", "1", "1",
-                "2", "2", "1", "1", "1", "34", "35", "36"
-                , "88", "88", "41", "18446744073709551600", "88", "88",
-                "0", "1", "1", "0", "0", "0", "1", "1",
+                "query failed", 20L,
+                2, 2, -1, 0,
+                1, 2, 2,
+                new int[] {1, 2}, new int[] {1, 2},
+                1, 1, 1,
+                88L, 88L, 41L, Long.parseUnsignedLong("18446744073709551600"),
+                88L, 88L,
+                false, true, 1, 4, 0,
+                false, true, true,
                 "network-gate/v1/revision-88/uid-1010001/context-1/blocked",
-                "1010001", "1", "1", "136000017", "5836665117071779841",
-                "3", "88", "5836665117071779841", "1", "1010001", "1",
-                "136000017", "2", "1", "1", "3",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0"
-        };
-        Method parser = RuntimeControlNative.class.getDeclaredMethod(
-                "parseStatus", String[].class, int.class);
-        parser.setAccessible(true);
-        RuntimeControlNative.Status status = (RuntimeControlNative.Status) parser.invoke(
-                null, (Object) nativeValues, 0);
-        String[] vpnTopologyValues = Arrays.copyOf(nativeValues, 146);
-        vpnTopologyValues[145] = "0";
-        RuntimeControlNative.Status vpnTopology =
-                (RuntimeControlNative.Status) parser.invoke(
-                        null, (Object) vpnTopologyValues, 0);
+                3L, 9L);
+        RuntimeControlNative.Status vpnTopology = RuntimeControlNative.fromNative(
+                8, 1, 0, 41L,
+                true, true, true, true, true, true,
+                "artifact-41", "product_core.api/1.0.0@abcd1234", "v26.02-release",
+                "", 1L,
+                2, 3, 0, 0,
+                1, 2, 2,
+                new int[] {1, 2}, new int[] {1, 2},
+                1, 1, 1,
+                88L, 88L, 41L, 0L, 88L, 88L,
+                false, true, 1, 4, 0,
+                false, true, true, "", 3L, 9L);
         check(vpnTopology.productGraphTunIoWorkerIndex == 0,
                 "VPN status identifies the current TUN origin worker");
-        vpnTopologyValues[145] = "4294967295";
-        RuntimeControlNative.Status rootTopology =
-                (RuntimeControlNative.Status) parser.invoke(
-                        null, (Object) vpnTopologyValues, 0);
-        check(rootTopology.productGraphTunIoWorkerIndex == -1,
+        check(status.productGraphTunIoWorkerIndex == -1,
                 "Root status has no VPN TUN lane");
-        String[] threeOwnerValues = Arrays.copyOf(vpnTopologyValues, 148);
-        threeOwnerValues[63] = "3";
-        threeOwnerValues[66] = "3";
-        threeOwnerValues[146] = "1,2,1";
-        threeOwnerValues[147] = "1,2,3";
-        RuntimeControlNative.Status threeOwners =
-                (RuntimeControlNative.Status) parser.invoke(
-                        null, (Object) threeOwnerValues, 0);
+        RuntimeControlNative.Status threeOwners = RuntimeControlNative.fromNative(
+                8, 1, 0, 41L,
+                true, true, true, true, true, true,
+                "artifact-41", "product_core.api/1.0.0@abcd1234", "v26.02-release",
+                "", 0L,
+                3, 3, -1, 0,
+                1, 2, 2,
+                new int[] {1, 2, 1}, new int[] {1, 2, 3},
+                1, 1, 1,
+                88L, 88L, 41L, 0L, 88L, 88L,
+                false, true, 1, 4, 0,
+                false, true, true, "", 3L, 9L);
         check(threeOwners.productGraphVppOwnerCores.length == 3
                         && threeOwners.productGraphVppOwnerCores[0] == 1
                         && threeOwners.productGraphVppOwnerCores[1] == 2
@@ -1372,14 +1368,31 @@ public final class AndroidRuntimeContractTest {
         check(Arrays.equals(threeOwners.productGraphVppOwnerThreadIndexes,
                         new int[] {1, 2, 3}),
                 "status retains each actual owner thread index");
-        String[] uninitializedValues = Arrays.copyOf(threeOwnerValues, 148);
-        uninitializedValues[63] = "0";
-        uninitializedValues[66] = "0";
-        uninitializedValues[146] = "";
-        uninitializedValues[147] = "";
-        RuntimeControlNative.Status uninitialized =
-                (RuntimeControlNative.Status) parser.invoke(
-                        null, (Object) uninitializedValues, 0);
+        RuntimeControlNative.Status badOwners = RuntimeControlNative.fromNative(
+                8, 1, 0, 41L,
+                true, true, true, true, true, true,
+                "artifact-41", "product_core.api/1.0.0@abcd1234", "v26.02-release",
+                "", 0L,
+                3, 3, -1, 0,
+                1, 2, 2,
+                new int[] {1, 2}, new int[] {1, 2, 3},
+                1, 1, 1,
+                88L, 88L, 41L, 0L, 88L, 88L,
+                false, true, 1, 4, 0,
+                false, true, true, "", 3L, 9L);
+        check(badOwners.code != 0 && !badOwners.coreReady,
+                "mismatched owner arrays fail closed");
+        RuntimeControlNative.Status uninitialized = RuntimeControlNative.fromNative(
+                8, 1, 7, 41L,
+                false, false, false, false, false, false,
+                "", "", "", "query failed", 0L,
+                0, 0, -1, 0,
+                0, 0, 0,
+                new int[0], new int[0],
+                0, 0, 0,
+                0L, 0L, 0L, 0L, 0L, 0L,
+                false, false, 0, 0, 0,
+                false, false, false, "", 0L, 0L);
         check(uninitialized.code == 7 && uninitialized.generation == 41
                         && uninitialized.productGraphVppOwnerCores.length == 0
                         && uninitialized.productGraphVppOwnerThreadIndexes.length == 0,
@@ -1400,68 +1413,10 @@ public final class AndroidRuntimeContractTest {
                 "native VPP revision stays in the revision field");
         check("query failed".equals(status.errorDetail),
                 "native error detail stays in the error field");
-        check(status.rootNfqueueQueueId == 176,
-                "native Root NFQUEUE queue id stays in the queue field");
-        check(status.rootNfqueueQueueLast == 177
-                        && status.rootNfqueueLaneCount == 2
-                        && status.rootNfqueueReadyLaneMask == 3,
-                "native Root NFQUEUE lane summary preserves its order");
-        check(status.rootNfqueueGeneration == 44L,
-                "native Root NFQUEUE generation stays in the generation field");
-        check(status.rootNfqueueVerdictAttempts == 5L
-                        && status.rootNfqueueInternalSettlements == 5L
-                        && status.rootNfqueueBufferReturns == 5L
-                        && status.rootNfqueueOriginLocalCompletions == 2L
-                        && status.rootNfqueueOriginRemoteCompletions == 3L
-                        && status.rootNfqueueLane0VerdictAttempts == 2L
-                        && status.rootNfqueueLane1VerdictAttempts == 3L,
-                "native Root NFQUEUE counters preserve their order");
-        check(status.rootNfqueueInputPackets == 4L
-                        && status.rootNfqueueOutputPackets == 5L
-                        && status.rootNfqueueIpv4Packets == 6L
-                        && status.rootNfqueueIpv6Packets == 7L
-                        && status.rootNfqueueTcpPackets == 8L
-                        && status.rootNfqueueUdpPackets == 9L
-                        && status.rootNfqueueUidKnownPackets == 10L
-                        && status.rootNfqueueUidUnknownPackets == 11L,
-                "native Root NFQUEUE S178 aggregate counters preserve their order");
-        check(status.rootNfqueueLastIpFamily == 6
-                        && status.rootNfqueueLastProtocol == 17
-                        && status.rootNfqueueLastHook == 1
-                        && status.rootNfqueueLastUidKnown == 0
-                        && status.rootNfqueueLastUid == -1
-                        && status.rootNfqueueLastQueueId == 177
-                        && status.rootNfqueueLastPacketId == 99,
-                "native Root NFQUEUE S178 last-packet fields preserve their order");
-        check(status.rootNfqueueVerdictSucceeded == 12L
-                        && status.rootNfqueueVerdictFailedDefinite == 13L
-                        && status.rootNfqueueVerdictOutcomeUnknown == 14L
-                        && status.rootNfqueueIngressIdentityMissing == 15L
-                        && status.rootNfqueueGraphSubmitFailOpens == 16L
-                        && status.rootNfqueueNonOwnerBypasses == 17L
-                        && status.rootNfqueueDuplicateCompletionDrops == 18L
-                        && status.rootNfqueueStaleCompletionDrops == 19L,
-                "native Root NFQUEUE S179 fault counters preserve their order");
-        check(status.vpnTunFdAttached == 20L
-                        && status.vpnDirectUdp4SocketAttached == 21L
-                        && status.vpnDirectUdp4ProtectSucceeded == 22L
-                        && status.vpnDirectUdp4BindSucceeded == 23L
-                        && status.vpnTunIngressPackets == 24L
-                        && status.vpnTunUdp4TunOriginPackets == 25L
-                        && status.vpnFlowStackAdmissions == 26L
-                        && status.vpnDirectUdp4SendSucceeded == 27L
-                        && status.vpnDirectUdp4TransportFailed == 28L
-                        && status.vpnFlowStackReturnPackets == 29L
-                        && status.vpnFlowStackReturnProvenancePackets == 30L
-                        && status.vpnTunWriteCompletions == 31L
-                        && status.vpnInfrastructureFaults == 32L
-                        && status.vpnDuplicateOrStaleDrops == 33L,
-                "native VPN UDP4 Direct Egress counters preserve their order");
+        check(status.vpnTunFdAttached == 20L,
+                "native VPN TUN attachment flag preserves its value");
         check(status.productGraphWorkerCount == 2
-                        && status.productGraphHashSeed == 8032009842424885559L
-                        && status.productGraphHandoffCredits == 32,
-                "native Product graph worker layout fields preserve their order");
-        check(status.productGraphVppWorkerCount == 2
+                        && status.productGraphVppWorkerCount == 2
                         && status.productGraphVppMainCore == 0
                         && status.productGraphVppWorker0ThreadIndex == 1
                         && status.productGraphVppWorker0Core == 1
@@ -1470,11 +1425,8 @@ public final class AndroidRuntimeContractTest {
                 "native Product graph VPP worker/core placement preserves its order");
         check(status.productGraphEnabled == 1
                         && status.productGraphAccepting == 1
-                        && status.productGraphWorkerLayoutReady == 1
-                        && status.productGraphObligationDebt == 34L
-                        && status.productGraphBufferDebt == 35L
-                        && status.productGraphHandoffDebt == 36L,
-                "native Product graph guardrail gauges preserve their order");
+                        && status.productGraphWorkerLayoutReady == 1,
+                "native Product graph readiness flags preserve their order");
         check(status.policyRequestedRevision == 88L
                         && status.policyActiveRevision == 88L
                         && status.policyGeneration == 41L
@@ -1489,7 +1441,7 @@ public final class AndroidRuntimeContractTest {
                 "native Product policy default-pass flag preserves its order");
         check(status.policyGateClaimCount == 1,
                 "native Product policy Gate claim count preserves its order");
-        check(status.policyL4RuleCount == 0,
+        check(status.policyL4RuleCount == 4,
                 "native Product policy L4 count preserves its order");
         check(status.policyLastApplyStatusCode == 0,
                 "native Product policy last apply status preserves its order");
@@ -1502,51 +1454,29 @@ public final class AndroidRuntimeContractTest {
         check("network-gate/v1/revision-88/uid-1010001/context-1/blocked".equals(
                         status.policySnapshotIdentity),
                 "native Product policy snapshot identity preserves its order");
-        check(status.policyGateSubjectUid == 1010001
-                        && status.policyGateNetworkContext == 1
-                        && status.policyGateBlocked
-                        && status.policyGateReasonId == 136000017
-                        && status.policyGateRuleId == 5836665117071779841L,
-                "native Product Gate fields preserve their order");
-        check(status.policyDropRecords == 3L
-                        && status.policyLastDropRevision == 88L
-                        && status.policyLastDropRuleId == 5836665117071779841L
-                        && status.policyLastDropCompletionAttempts == 1L
-                        && status.policyLastDropUid == 1010001
-                        && status.policyLastDropNetworkContext == 1
-                        && status.policyLastDropReasonId == 136000017
-                        && status.policyLastDropVerdict == 2
-                        && status.policyLastDropWinner == 1
-                        && status.policyLastDropUidKnown
-                        && status.policyLastDropDeviceDirection == 3,
-                "native Product Gate drop evidence fields preserve their order");
+        check(status.policyDropRecords == 3L && status.policyL4MatchRecords == 9L,
+                "native Product aggregate hit/drop counters preserve their order");
+    }
+
+    private static RuntimeControlNative.Status lifecycleStatus(
+            int code, long generation, boolean adapterAvailable,
+            int graphEnabled, int graphAccepting) {
+        return RuntimeControlNative.fromNative(
+                1, 1, code, generation,
+                true, adapterAvailable, false, true, true, true,
+                "product-core", "product_core.api/1.0.0@abcd1234",
+                "9258530f3804a152578ce11cc7c8a1e9eab88ed0", "", 0L,
+                2, 2, -1, 0,
+                1, 2, 2,
+                new int[] {1, 2}, new int[] {1, 2},
+                graphEnabled, graphAccepting, 1,
+                0L, 0L, 0L, 0L, 0L, 0L,
+                false, false, 0, 0, 0,
+                false, false, false, "", 0L, 0L);
     }
 
     private static void productCoreLifecycleRequiresTheExactLiveGeneration() throws Exception {
-        Method parser = RuntimeControlNative.class.getDeclaredMethod(
-                "parseStatus", String[].class, int.class);
-        parser.setAccessible(true);
-        String[] readyValues = {
-                "0", "42", "1", "0", "0", "1", "1", "1",
-                "product-core", "product_core.api/1.0.0@abcd1234",
-                "9258530f3804a152578ce11cc7c8a1e9eab88ed0", "", "1", "1",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "2", "8032009842424885559", "32", "2", "0", "1", "1",
-                "2", "2", "1", "1", "1", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "",
-                "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "0", "0", "0", "0", "0", "0"
-        };
-        RuntimeControlNative.Status ready = (RuntimeControlNative.Status) parser.invoke(
-                null, (Object) readyValues, 0);
+        RuntimeControlNative.Status ready = lifecycleStatus(0, 42L, false, 1, 1);
         check(ProductCoreLifecycle.validWorkerTopology(2, 3, 2),
                 "VPN two owners plus dedicated I/O worker is a valid management topology");
         check(!ProductCoreLifecycle.validWorkerTopology(2, 3, 0),
@@ -1561,10 +1491,7 @@ public final class AndroidRuntimeContractTest {
                         "product_core.api/1.0.0@abcd1234",
                         "9258530f3804a152578ce11cc7c8a1e9eab88ed0", 1, 1, ready).isEmpty(),
                 "healthy management remains usable without an active policy or Adapter");
-        String[] managementValues = readyValues.clone();
-        managementValues[72] = managementValues[73] = "0";
-        RuntimeControlNative.Status managementOnly = (RuntimeControlNative.Status) parser.invoke(
-                null, (Object) managementValues, 0);
+        RuntimeControlNative.Status managementOnly = lifecycleStatus(0, 42L, false, 0, 0);
         check(!ProductCoreLifecycle.requiresVpnDrain(false, managementOnly),
                 "a management-only generation with no graph, policy or TUN needs no TUN drain");
         check(ProductCoreLifecycle.requiresVpnDrain(false, ready),
@@ -1573,18 +1500,14 @@ public final class AndroidRuntimeContractTest {
                 "a started platform capture must always attempt its native drain");
         check(ProductCoreLifecycle.requiresVpnDrain(false, null),
                 "missing control evidence cannot authorize skipping the native drain");
-        managementValues[0] = "7";
-        RuntimeControlNative.Status failedManagement = (RuntimeControlNative.Status) parser.invoke(
-                null, (Object) managementValues, 0);
+        RuntimeControlNative.Status failedManagement = lifecycleStatus(7, 42L, false, 0, 0);
         check("product_core_query_failed".equals(ProductCoreLifecycle.validateManagement(
                         42L, "product-core", "product_core.api/1.0.0@abcd1234",
                         "9258530f3804a152578ce11cc7c8a1e9eab88ed0", 1, 1, failedManagement))
                         && ProductCoreLifecycle.requiresVpnDrain(false, failedManagement),
                 "an unavailable control query stays an infrastructure fault during policy repair");
 
-        readyValues[1] = "41";
-        RuntimeControlNative.Status stale = (RuntimeControlNative.Status) parser.invoke(
-                null, (Object) readyValues, 0);
+        RuntimeControlNative.Status stale = lifecycleStatus(0, 41L, false, 1, 1);
         check(!ProductCoreLifecycle.isReady(42L, "product-core",
                         "product_core.api/1.0.0@abcd1234",
                         "9258530f3804a152578ce11cc7c8a1e9eab88ed0", 1, 1, stale),
@@ -1594,10 +1517,7 @@ public final class AndroidRuntimeContractTest {
                         "9258530f3804a152578ce11cc7c8a1e9eab88ed0", 1, 1, stale)),
                 "management repair does not bypass generation fencing");
 
-        readyValues[1] = "42";
-        readyValues[3] = "1";
-        RuntimeControlNative.Status adapter = (RuntimeControlNative.Status) parser.invoke(
-                null, (Object) readyValues, 0);
+        RuntimeControlNative.Status adapter = lifecycleStatus(0, 42L, true, 1, 1);
         check(!ProductCoreLifecycle.isReady(42L, "product-core",
                         "product_core.api/1.0.0@abcd1234",
                         "9258530f3804a152578ce11cc7c8a1e9eab88ed0", 1, 1, adapter),
@@ -1733,21 +1653,13 @@ public final class AndroidRuntimeContractTest {
         return new RuntimeControlNative.Status(abiVersion, apiVersion, code, code, generation,
                 true, false, false, true, true, true, artifactId, apiIdentity, vppRevision,
                 "", "", "",
-                0L, 0L, 0L, -1,
-                0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                0, 0, 0, 0, 0, 0, 0,
-                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
-                0L, 0L, 0L, 0L, 0L, 0L,
-                1, 0L, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0L, 0L, 0L,
+                0L,
+                1, 1, -1, 0, 0, 0, 0, 0,
+                new int[] {0}, new int[] {1},
+                1, 1, 1,
                 0L, 0L, generation, 0L, 0L, 0L,
                 false, false, 0, 0, 0, false, false, false, "",
-                0, 0, false, 0, 0L, 0L, 0L, 0L, 0L,
-                0, 0, 0, 0, 0, false, 0,
-                0L, 0L, 0L, 0L, 0L, 0L,
-                0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                0L, 0L);
     }
 
     private static void productCoreNativeFailureCodesRemainVisible() {

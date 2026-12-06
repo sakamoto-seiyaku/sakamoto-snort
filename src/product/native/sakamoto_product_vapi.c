@@ -45,6 +45,8 @@ sakamoto_product_vapi_reply_size (vapi_msg_id_t id)
 {
   if (id == vapi_msg_id_product_core_status_reply)
     return sizeof (vapi_msg_product_core_status_reply);
+  if (id == vapi_msg_id_product_core_diagnostics_reply)
+    return sizeof (vapi_msg_product_core_diagnostics_reply);
   if (id == vapi_msg_id_product_core_observation_query_reply)
     return sizeof (vapi_msg_product_core_observation_query_reply);
   if (id == vapi_msg_id_product_core_flow_query_reply)
@@ -87,6 +89,12 @@ typedef struct {
   bool callback_called;
   sakamoto_product_status_t *status;
 } status_call_t;
+
+typedef struct {
+  uint32_t transport_code;
+  bool callback_called;
+  sakamoto_product_diagnostics_t *diagnostics;
+} diagnostics_call_t;
 
 typedef struct {
   bool called;
@@ -751,109 +759,15 @@ status_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
   call->status->core_ready = reply->core_ready != 0;
   call->status->adapter_available = reply->adapter_available != 0;
   call->status->protection_running = reply->protection_running != 0;
-  call->status->root_nfqueue_queue_id = reply->root_nfqueue_queue_id;
-  call->status->root_nfqueue_queue_last = reply->root_nfqueue_queue_last;
-  call->status->root_nfqueue_lane_count = reply->root_nfqueue_lane_count;
-  call->status->root_nfqueue_ready_lane_mask =
-    reply->root_nfqueue_ready_lane_mask;
-  call->status->root_nfqueue_generation = reply->root_nfqueue_generation;
-  call->status->root_nfqueue_verdict_attempts =
-    reply->root_nfqueue_verdict_attempts;
-  call->status->root_nfqueue_internal_settlements =
-    reply->root_nfqueue_internal_settlements;
-  call->status->root_nfqueue_buffer_returns =
-    reply->root_nfqueue_buffer_returns;
-  call->status->root_nfqueue_origin_local_completions =
-    reply->root_nfqueue_origin_local_completions;
-  call->status->root_nfqueue_origin_remote_completions =
-    reply->root_nfqueue_origin_remote_completions;
-  call->status->root_nfqueue_lane0_verdict_attempts =
-    reply->root_nfqueue_lane0_verdict_attempts;
-  call->status->root_nfqueue_lane1_verdict_attempts =
-    reply->root_nfqueue_lane1_verdict_attempts;
-  call->status->root_nfqueue_input_packets =
-    reply->root_nfqueue_input_packets;
-  call->status->root_nfqueue_output_packets =
-    reply->root_nfqueue_output_packets;
-  call->status->root_nfqueue_ipv4_packets =
-    reply->root_nfqueue_ipv4_packets;
-  call->status->root_nfqueue_ipv6_packets =
-    reply->root_nfqueue_ipv6_packets;
-  call->status->root_nfqueue_tcp_packets = reply->root_nfqueue_tcp_packets;
-  call->status->root_nfqueue_udp_packets = reply->root_nfqueue_udp_packets;
-  call->status->root_nfqueue_uid_known_packets =
-    reply->root_nfqueue_uid_known_packets;
-  call->status->root_nfqueue_uid_unknown_packets =
-    reply->root_nfqueue_uid_unknown_packets;
-  call->status->root_nfqueue_last_ip_family =
-    reply->root_nfqueue_last_ip_family;
-  call->status->root_nfqueue_last_protocol =
-    reply->root_nfqueue_last_protocol;
-  call->status->root_nfqueue_last_hook = reply->root_nfqueue_last_hook;
-  call->status->root_nfqueue_last_uid_known =
-    reply->root_nfqueue_last_uid_known;
-  call->status->root_nfqueue_last_uid = reply->root_nfqueue_last_uid;
-  call->status->root_nfqueue_last_queue_id =
-    reply->root_nfqueue_last_queue_id;
-  call->status->root_nfqueue_last_packet_id =
-    reply->root_nfqueue_last_packet_id;
-  call->status->root_nfqueue_verdict_succeeded =
-    reply->root_nfqueue_verdict_succeeded;
-  call->status->root_nfqueue_verdict_failed_definite =
-    reply->root_nfqueue_verdict_failed_definite;
-  call->status->root_nfqueue_verdict_outcome_unknown =
-    reply->root_nfqueue_verdict_outcome_unknown;
-  call->status->root_nfqueue_ingress_identity_missing =
-    reply->root_nfqueue_ingress_identity_missing;
-  call->status->root_nfqueue_graph_submit_fail_opens =
-    reply->root_nfqueue_graph_submit_fail_opens;
-  call->status->root_nfqueue_non_owner_bypasses =
-    reply->root_nfqueue_non_owner_bypasses;
-  call->status->root_nfqueue_duplicate_completion_drops =
-    reply->root_nfqueue_duplicate_completion_drops;
-  call->status->root_nfqueue_stale_completion_drops =
-    reply->root_nfqueue_stale_completion_drops;
   call->status->vpn_tun_fd_attached = reply->vpn_tun_fd_attached;
-  call->status->vpn_direct_udp4_socket_attached =
-    reply->vpn_direct_udp4_socket_attached;
-  call->status->vpn_direct_udp4_protect_succeeded =
-    reply->vpn_direct_udp4_protect_succeeded;
-  call->status->vpn_direct_udp4_bind_succeeded =
-    reply->vpn_direct_udp4_bind_succeeded;
-  call->status->vpn_tun_ingress_packets =
-    reply->vpn_tun_ingress_packets;
-  call->status->vpn_tun_udp4_tun_origin_packets =
-    reply->vpn_tun_udp4_tun_origin_packets;
-  call->status->vpn_flow_stack_admissions =
-    reply->vpn_flow_stack_admissions;
-  call->status->vpn_direct_udp4_send_succeeded =
-    reply->vpn_direct_udp4_send_succeeded;
-  call->status->vpn_direct_udp4_transport_failed =
-    reply->vpn_direct_udp4_transport_failed;
-  call->status->vpn_flow_stack_return_packets =
-    reply->vpn_flow_stack_return_packets;
-  call->status->vpn_flow_stack_return_provenance_packets =
-    reply->vpn_flow_stack_return_provenance_packets;
-  call->status->vpn_tun_write_completions =
-    reply->vpn_tun_write_completions;
-  call->status->vpn_infrastructure_faults =
-    reply->vpn_infrastructure_faults;
-  call->status->vpn_duplicate_or_stale_drops =
-    reply->vpn_duplicate_or_stale_drops;
   call->status->product_graph_worker_count =
     reply->product_graph_worker_count;
-  call->status->product_graph_hash_seed =
-    reply->product_graph_hash_seed;
-  call->status->product_graph_handoff_credits =
-    reply->product_graph_handoff_credits;
   call->status->product_graph_vpp_worker_count =
     reply->product_graph_vpp_worker_count;
   call->status->product_graph_tun_io_worker_index =
     reply->product_graph_tun_io_worker_index;
   call->status->product_graph_vpp_main_core =
     reply->product_graph_vpp_main_core;
-  call->status->product_graph_vpp_worker0_thread_index =
-    reply->product_graph_vpp_worker0_thread_index;
   call->status->product_graph_vpp_worker0_core =
     reply->product_graph_vpp_worker0_core;
   call->status->product_graph_vpp_worker1_thread_index =
@@ -871,12 +785,6 @@ status_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
   call->status->product_graph_accepting = reply->product_graph_accepting;
   call->status->product_graph_worker_layout_ready =
     reply->product_graph_worker_layout_ready;
-  call->status->product_graph_obligation_debt =
-    reply->product_graph_obligation_debt;
-  call->status->product_graph_buffer_debt =
-    reply->product_graph_buffer_debt;
-  call->status->product_graph_handoff_debt =
-    reply->product_graph_handoff_debt;
   call->status->policy_requested_revision =
     reply->policy_requested_revision;
   call->status->policy_active_revision = reply->policy_active_revision;
@@ -893,80 +801,8 @@ status_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
   call->status->policy_mixed_revision = reply->policy_mixed_revision;
   call->status->policy_artifact_match = reply->policy_artifact_match;
   call->status->policy_generation_match = reply->policy_generation_match;
-  call->status->policy_gate_subject_uid = reply->policy_gate_subject_uid;
-  call->status->policy_gate_network_context =
-    reply->policy_gate_network_context;
-  call->status->policy_gate_blocked = reply->policy_gate_blocked;
-  call->status->policy_gate_reason_id = reply->policy_gate_reason_id;
-  call->status->policy_gate_rule_id = reply->policy_gate_rule_id;
   call->status->policy_drop_records = reply->policy_drop_records;
-  call->status->policy_last_drop_revision = reply->policy_last_drop_revision;
-  call->status->policy_last_drop_rule_id = reply->policy_last_drop_rule_id;
-  call->status->policy_last_drop_completion_attempts =
-    reply->policy_last_drop_completion_attempts;
-  call->status->policy_last_drop_uid = reply->policy_last_drop_uid;
-  call->status->policy_last_drop_network_context =
-    reply->policy_last_drop_network_context;
-  call->status->policy_last_drop_reason_id = reply->policy_last_drop_reason_id;
-  call->status->policy_last_drop_verdict = reply->policy_last_drop_verdict;
-  call->status->policy_last_drop_winner = reply->policy_last_drop_winner;
-  call->status->policy_last_drop_uid_known =
-    reply->policy_last_drop_uid_known;
-  call->status->policy_last_drop_device_direction =
-    reply->policy_last_drop_device_direction;
-  call->status->policy_l4_active_revision = reply->policy_l4_active_revision;
-  call->status->policy_l4_rule_id = reply->policy_l4_rule_id;
   call->status->policy_l4_match_records = reply->policy_l4_match_records;
-  call->status->policy_l4_no_match_records = reply->policy_l4_no_match_records;
-  call->status->policy_l4_last_match_revision =
-    reply->policy_l4_last_match_revision;
-  call->status->policy_l4_last_match_rule_id =
-    reply->policy_l4_last_match_rule_id;
-  call->status->policy_l4_subject_uid = reply->policy_l4_subject_uid;
-  call->status->policy_l4_network_context = reply->policy_l4_network_context;
-  call->status->policy_l4_ip_family = reply->policy_l4_ip_family;
-  call->status->policy_l4_ip_protocol = reply->policy_l4_ip_protocol;
-  call->status->policy_l4_direction = reply->policy_l4_direction;
-  call->status->policy_l4_action = reply->policy_l4_action;
-  call->status->policy_l4_priority = reply->policy_l4_priority;
-  call->status->policy_l4_order = reply->policy_l4_order;
-  call->status->policy_l4_reason_id = reply->policy_l4_reason_id;
-  call->status->policy_l4_last_match_uid = reply->policy_l4_last_match_uid;
-  call->status->policy_l4_last_match_network_context =
-    reply->policy_l4_last_match_network_context;
-  call->status->policy_l4_last_match_reason_id =
-    reply->policy_l4_last_match_reason_id;
-  call->status->policy_l4_last_match_verdict =
-    reply->policy_l4_last_match_verdict;
-  call->status->policy_l4_last_match_winner = reply->policy_l4_last_match_winner;
-  call->status->policy_l4_last_match_uid_known =
-    reply->policy_l4_last_match_uid_known;
-  call->status->policy_l4_last_match_device_direction =
-    reply->policy_l4_last_match_device_direction;
-  call->status->policy_l4_last_match_action = reply->policy_l4_last_match_action;
-  call->status->policy_l4_last_evaluation_result =
-    reply->policy_l4_last_evaluation_result;
-  call->status->policy_l4_last_evaluation_verdict =
-    reply->policy_l4_last_evaluation_verdict;
-  call->status->policy_l4_last_evaluation_device_direction =
-    reply->policy_l4_last_evaluation_device_direction;
-  call->status->policy_l4_view_active = reply->policy_l4_view_active;
-  call->status->policy_l4_view_rule_count = reply->policy_l4_view_rule_count;
-  call->status->policy_l4_view_max_probes = reply->policy_l4_view_max_probes;
-  call->status->policy_l4_view_last_match_winner_rank =
-    reply->policy_l4_view_last_match_winner_rank;
-  call->status->policy_l4_view_last_match_probes =
-    reply->policy_l4_view_last_match_probes;
-  call->status->policy_l4_view_last_match_candidate_count =
-    reply->policy_l4_view_last_match_candidate_count;
-  call->status->policy_l4_view_last_no_match_reason =
-    reply->policy_l4_view_last_no_match_reason;
-  call->status->policy_l4_typed_match_policy_key =
-    reply->policy_l4_typed_match_policy_key;
-  call->status->policy_l4_typed_match_probe_key =
-    reply->policy_l4_typed_match_probe_key;
-  call->status->policy_l4_last_evaluation_probe_key =
-    reply->policy_l4_last_evaluation_probe_key;
   call->status->plugin_loaded = 1U;
   call->status->vapi_handle_live = 1U;
   call->status->generation_live = 1U;
@@ -994,6 +830,230 @@ status_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
                                      detail);
     }
   return VAPI_OK;
+}
+
+static vapi_error_e
+diagnostics_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
+                   bool is_last,
+                   vapi_payload_product_core_diagnostics_reply *reply)
+{
+  (void) context;
+  (void) is_last;
+  diagnostics_call_t *call = callback_context;
+  if (call == NULL)
+    return VAPI_EINVAL;
+  call->callback_called = true;
+  if (rv != VAPI_OK || reply == NULL)
+    {
+      const char *detail = rv != VAPI_OK
+        ? "VAPI diagnostics callback failed"
+        : "VAPI diagnostics callback returned a null reply";
+      call->transport_code = SAKAMOTO_PRODUCT_QUERY_FAILED;
+      sakamoto_product_diagnostics_error (call->diagnostics,
+                                          call->transport_code, detail);
+      return VAPI_OK;
+    }
+  sakamoto_product_diagnostics_t *out = call->diagnostics;
+  out->status_code = SAKAMOTO_PRODUCT_OK;
+  out->abi_version = reply->abi_version;
+  out->api_version = reply->api_version;
+  out->generation = reply->generation;
+  out->root_nfqueue_queue_id = reply->root_nfqueue_queue_id;
+  out->root_nfqueue_queue_last = reply->root_nfqueue_queue_last;
+  out->root_nfqueue_lane_count = reply->root_nfqueue_lane_count;
+  out->root_nfqueue_ready_lane_mask = reply->root_nfqueue_ready_lane_mask;
+  out->root_nfqueue_generation = reply->root_nfqueue_generation;
+  out->root_nfqueue_verdict_attempts = reply->root_nfqueue_verdict_attempts;
+  out->root_nfqueue_internal_settlements =
+    reply->root_nfqueue_internal_settlements;
+  out->root_nfqueue_buffer_returns = reply->root_nfqueue_buffer_returns;
+  out->root_nfqueue_origin_local_completions =
+    reply->root_nfqueue_origin_local_completions;
+  out->root_nfqueue_origin_remote_completions =
+    reply->root_nfqueue_origin_remote_completions;
+  out->root_nfqueue_lane0_verdict_attempts =
+    reply->root_nfqueue_lane0_verdict_attempts;
+  out->root_nfqueue_lane1_verdict_attempts =
+    reply->root_nfqueue_lane1_verdict_attempts;
+  out->root_nfqueue_input_packets = reply->root_nfqueue_input_packets;
+  out->root_nfqueue_output_packets = reply->root_nfqueue_output_packets;
+  out->root_nfqueue_ipv4_packets = reply->root_nfqueue_ipv4_packets;
+  out->root_nfqueue_ipv6_packets = reply->root_nfqueue_ipv6_packets;
+  out->root_nfqueue_tcp_packets = reply->root_nfqueue_tcp_packets;
+  out->root_nfqueue_udp_packets = reply->root_nfqueue_udp_packets;
+  out->root_nfqueue_uid_known_packets = reply->root_nfqueue_uid_known_packets;
+  out->root_nfqueue_uid_unknown_packets =
+    reply->root_nfqueue_uid_unknown_packets;
+  out->root_nfqueue_last_ip_family = reply->root_nfqueue_last_ip_family;
+  out->root_nfqueue_last_protocol = reply->root_nfqueue_last_protocol;
+  out->root_nfqueue_last_hook = reply->root_nfqueue_last_hook;
+  out->root_nfqueue_last_uid_known = reply->root_nfqueue_last_uid_known;
+  out->root_nfqueue_last_uid = reply->root_nfqueue_last_uid;
+  out->root_nfqueue_last_queue_id = reply->root_nfqueue_last_queue_id;
+  out->root_nfqueue_last_packet_id = reply->root_nfqueue_last_packet_id;
+  out->root_nfqueue_verdict_succeeded = reply->root_nfqueue_verdict_succeeded;
+  out->root_nfqueue_verdict_failed_definite =
+    reply->root_nfqueue_verdict_failed_definite;
+  out->root_nfqueue_verdict_outcome_unknown =
+    reply->root_nfqueue_verdict_outcome_unknown;
+  out->root_nfqueue_ingress_identity_missing =
+    reply->root_nfqueue_ingress_identity_missing;
+  out->root_nfqueue_graph_submit_fail_opens =
+    reply->root_nfqueue_graph_submit_fail_opens;
+  out->root_nfqueue_non_owner_bypasses =
+    reply->root_nfqueue_non_owner_bypasses;
+  out->root_nfqueue_duplicate_completion_drops =
+    reply->root_nfqueue_duplicate_completion_drops;
+  out->root_nfqueue_stale_completion_drops =
+    reply->root_nfqueue_stale_completion_drops;
+  out->vpn_direct_udp4_socket_attached =
+    reply->vpn_direct_udp4_socket_attached;
+  out->vpn_direct_udp4_protect_succeeded =
+    reply->vpn_direct_udp4_protect_succeeded;
+  out->vpn_direct_udp4_bind_succeeded = reply->vpn_direct_udp4_bind_succeeded;
+  out->vpn_tun_ingress_packets = reply->vpn_tun_ingress_packets;
+  out->vpn_tun_udp4_tun_origin_packets =
+    reply->vpn_tun_udp4_tun_origin_packets;
+  out->vpn_flow_stack_admissions = reply->vpn_flow_stack_admissions;
+  out->vpn_direct_udp4_send_succeeded = reply->vpn_direct_udp4_send_succeeded;
+  out->vpn_direct_udp4_transport_failed =
+    reply->vpn_direct_udp4_transport_failed;
+  out->vpn_flow_stack_return_packets = reply->vpn_flow_stack_return_packets;
+  out->vpn_flow_stack_return_provenance_packets =
+    reply->vpn_flow_stack_return_provenance_packets;
+  out->vpn_tun_write_completions = reply->vpn_tun_write_completions;
+  out->vpn_infrastructure_faults = reply->vpn_infrastructure_faults;
+  out->vpn_duplicate_or_stale_drops = reply->vpn_duplicate_or_stale_drops;
+  out->product_graph_hash_seed = reply->product_graph_hash_seed;
+  out->product_graph_handoff_credits = reply->product_graph_handoff_credits;
+  out->product_graph_vpp_worker0_thread_index =
+    reply->product_graph_vpp_worker0_thread_index;
+  out->product_graph_obligation_debt = reply->product_graph_obligation_debt;
+  out->product_graph_buffer_debt = reply->product_graph_buffer_debt;
+  out->product_graph_handoff_debt = reply->product_graph_handoff_debt;
+  out->policy_gate_subject_uid = reply->policy_gate_subject_uid;
+  out->policy_gate_network_context = reply->policy_gate_network_context;
+  out->policy_gate_blocked = reply->policy_gate_blocked != 0;
+  out->policy_gate_reason_id = reply->policy_gate_reason_id;
+  out->policy_gate_rule_id = reply->policy_gate_rule_id;
+  out->policy_last_drop_revision = reply->policy_last_drop_revision;
+  out->policy_last_drop_rule_id = reply->policy_last_drop_rule_id;
+  out->policy_last_drop_completion_attempts =
+    reply->policy_last_drop_completion_attempts;
+  out->policy_last_drop_uid = reply->policy_last_drop_uid;
+  out->policy_last_drop_network_context =
+    reply->policy_last_drop_network_context;
+  out->policy_last_drop_reason_id = reply->policy_last_drop_reason_id;
+  out->policy_last_drop_verdict = reply->policy_last_drop_verdict;
+  out->policy_last_drop_winner = reply->policy_last_drop_winner;
+  out->policy_last_drop_uid_known = reply->policy_last_drop_uid_known != 0;
+  out->policy_last_drop_device_direction =
+    reply->policy_last_drop_device_direction;
+  out->policy_l4_active_revision = reply->policy_l4_active_revision;
+  out->policy_l4_rule_id = reply->policy_l4_rule_id;
+  out->policy_l4_no_match_records = reply->policy_l4_no_match_records;
+  out->policy_l4_last_match_revision = reply->policy_l4_last_match_revision;
+  out->policy_l4_last_match_rule_id = reply->policy_l4_last_match_rule_id;
+  out->policy_l4_subject_uid = reply->policy_l4_subject_uid;
+  out->policy_l4_network_context = reply->policy_l4_network_context;
+  out->policy_l4_ip_family = reply->policy_l4_ip_family;
+  out->policy_l4_ip_protocol = reply->policy_l4_ip_protocol;
+  out->policy_l4_direction = reply->policy_l4_direction;
+  out->policy_l4_action = reply->policy_l4_action;
+  out->policy_l4_priority = reply->policy_l4_priority;
+  out->policy_l4_order = reply->policy_l4_order;
+  out->policy_l4_reason_id = reply->policy_l4_reason_id;
+  out->policy_l4_last_match_uid = reply->policy_l4_last_match_uid;
+  out->policy_l4_last_match_network_context =
+    reply->policy_l4_last_match_network_context;
+  out->policy_l4_last_match_reason_id = reply->policy_l4_last_match_reason_id;
+  out->policy_l4_last_match_verdict = reply->policy_l4_last_match_verdict;
+  out->policy_l4_last_match_winner = reply->policy_l4_last_match_winner;
+  out->policy_l4_last_match_uid_known = reply->policy_l4_last_match_uid_known;
+  out->policy_l4_last_match_device_direction =
+    reply->policy_l4_last_match_device_direction;
+  out->policy_l4_last_match_action = reply->policy_l4_last_match_action;
+  out->policy_l4_last_evaluation_result =
+    reply->policy_l4_last_evaluation_result;
+  out->policy_l4_last_evaluation_verdict =
+    reply->policy_l4_last_evaluation_verdict;
+  out->policy_l4_last_evaluation_device_direction =
+    reply->policy_l4_last_evaluation_device_direction;
+  out->policy_l4_view_active = reply->policy_l4_view_active;
+  out->policy_l4_view_rule_count = reply->policy_l4_view_rule_count;
+  out->policy_l4_view_max_probes = reply->policy_l4_view_max_probes;
+  out->policy_l4_view_last_match_winner_rank =
+    reply->policy_l4_view_last_match_winner_rank;
+  out->policy_l4_view_last_match_probes =
+    reply->policy_l4_view_last_match_probes;
+  out->policy_l4_view_last_match_candidate_count =
+    reply->policy_l4_view_last_match_candidate_count;
+  out->policy_l4_view_last_no_match_reason =
+    reply->policy_l4_view_last_no_match_reason;
+  out->policy_l4_typed_match_policy_key =
+    reply->policy_l4_typed_match_policy_key;
+  out->policy_l4_typed_match_probe_key =
+    reply->policy_l4_typed_match_probe_key;
+  out->policy_l4_last_evaluation_probe_key =
+    reply->policy_l4_last_evaluation_probe_key;
+  if (reply->retval != 0)
+    {
+      char detail[SAKAMOTO_PRODUCT_ERROR_DETAIL_MAX];
+      call->transport_code = SAKAMOTO_PRODUCT_QUERY_FAILED;
+      (void) snprintf (detail, sizeof (detail),
+                       "VPP diagnostics request returned retval=%d",
+                       (int) reply->retval);
+      sakamoto_product_diagnostics_error (out, call->transport_code, detail);
+    }
+  return VAPI_OK;
+}
+
+static uint32_t
+query_diagnostics (sakamoto_product_session_t *session,
+                   sakamoto_product_diagnostics_t *diagnostics)
+{
+  if (!vapi_is_msg_available (session->context,
+                              vapi_msg_id_product_core_diagnostics)
+      || !vapi_is_msg_available (session->context,
+                                 vapi_msg_id_product_core_diagnostics_reply))
+    {
+      sakamoto_product_diagnostics_error (
+        diagnostics, SAKAMOTO_PRODUCT_API_UNAVAILABLE,
+        "Product Core diagnostics VAPI messages are unavailable");
+      return SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+    }
+  vapi_msg_product_core_diagnostics *message =
+    vapi_alloc_product_core_diagnostics (session->context);
+  if (message == NULL)
+    {
+      sakamoto_product_diagnostics_error (
+        diagnostics, SAKAMOTO_PRODUCT_ALLOCATION_FAILED,
+        "cannot allocate VAPI diagnostics request");
+      return SAKAMOTO_PRODUCT_ALLOCATION_FAILED;
+    }
+  diagnostics_call_t call = {.transport_code = SAKAMOTO_PRODUCT_OK,
+                             .callback_called = false,
+                             .diagnostics = diagnostics};
+  vapi_error_e rv = vapi_product_core_diagnostics (
+    session->context, message, diagnostics_reply, &call);
+  release_unsent_request (session, rv, call.callback_called, message);
+  if (rv != VAPI_OK || !call.callback_called) session->connected = 0;
+  if (rv == VAPI_OK && !call.callback_called)
+    {
+      sakamoto_product_diagnostics_error (
+        diagnostics, SAKAMOTO_PRODUCT_QUERY_FAILED,
+        "VAPI diagnostics callback was not invoked");
+      return SAKAMOTO_PRODUCT_QUERY_FAILED;
+    }
+  if (rv != VAPI_OK && call.transport_code == SAKAMOTO_PRODUCT_OK)
+    {
+      sakamoto_product_diagnostics_error (
+        diagnostics, SAKAMOTO_PRODUCT_QUERY_FAILED,
+        "VAPI diagnostics request send failed");
+      return SAKAMOTO_PRODUCT_QUERY_FAILED;
+    }
+  return call.transport_code != SAKAMOTO_PRODUCT_OK ? call.transport_code
+                                                    : diagnostics->status_code;
 }
 
 static uint32_t
@@ -1206,6 +1266,52 @@ sakamoto_product_session_query (sakamoto_product_session_t *session,
         {
           sakamoto_product_status_error (
             out_status, SAKAMOTO_PRODUCT_STALE_HANDLE,
+            "VPP generation does not match the active generation");
+          code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+        }
+    }
+  session_unlock (session);
+  return code;
+}
+
+uint32_t
+sakamoto_product_session_query_diagnostics (
+  sakamoto_product_session_t *session, uint64_t expected_generation,
+  sakamoto_product_diagnostics_t *out_diagnostics)
+{
+  if (out_diagnostics == NULL)
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  sakamoto_product_diagnostics_reset (out_diagnostics, expected_generation);
+  if (session == NULL || expected_generation == 0U)
+    {
+      sakamoto_product_diagnostics_error (
+        out_diagnostics, SAKAMOTO_PRODUCT_INVALID_ARGUMENT,
+        "session and non-zero generation are required");
+      return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+    }
+  if (session_lock (session) != 0)
+    {
+      sakamoto_product_diagnostics_error (out_diagnostics,
+                                          SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+                                          "cannot lock VAPI session");
+      return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+    }
+  uint32_t code;
+  if (!session->connected || expected_generation != session->generation)
+    {
+      sakamoto_product_diagnostics_error (
+        out_diagnostics, SAKAMOTO_PRODUCT_STALE_HANDLE,
+        "session is retired or belongs to another generation");
+      code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+    }
+  else
+    {
+      code = query_diagnostics (session, out_diagnostics);
+      if (code == SAKAMOTO_PRODUCT_OK
+          && out_diagnostics->generation != expected_generation)
+        {
+          sakamoto_product_diagnostics_error (
+            out_diagnostics, SAKAMOTO_PRODUCT_STALE_HANDLE,
             "VPP generation does not match the active generation");
           code = SAKAMOTO_PRODUCT_STALE_HANDLE;
         }

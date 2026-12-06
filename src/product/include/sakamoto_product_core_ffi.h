@@ -64,6 +64,10 @@ uint32_t sakamoto_product_core_query(
     sakamoto_product_core_handle_t *handle, uint64_t generation,
     sakamoto_product_status_t *out_status);
 
+uint32_t sakamoto_product_core_query_diagnostics(
+    sakamoto_product_core_handle_t *handle, uint64_t generation,
+    sakamoto_product_diagnostics_t *out_diagnostics);
+
 uint32_t sakamoto_product_core_publish_network(
     sakamoto_product_core_handle_t *handle, uint64_t generation,
     const sakamoto_product_network_snapshot_t *snapshot);
@@ -91,11 +95,30 @@ typedef void (*sakamoto_control_call_fn)(void *, uint32_t, uint32_t,
 sakamoto_product_control_server_t *sakamoto_product_control_start(sakamoto_product_bytes_t,
     void *, sakamoto_control_call_fn);
 void sakamoto_product_control_shutdown(sakamoto_product_control_server_t *);
-/* Dispatch on the host's session owner, under the same exclusion as destroy.
- * A nonempty status selects status projection; otherwise dispatch management. */
+typedef struct {
+  sakamoto_product_bytes_t profile;
+  sakamoto_product_bytes_t state;
+  uint64_t generation;
+  sakamoto_product_bytes_t health;
+  uint8_t protection_running;
+  uint8_t reserved[7];
+  sakamoto_product_bytes_t error_code;
+  sakamoto_product_bytes_t error_message;
+} sakamoto_product_control_status_meta_t;
+
+/* Project ControlRuntimeStatus from compact Android lifecycle metadata plus
+ * live ProductCore health (when handle is non-NULL) through the single shared
+ * update_core_status projection used by Linux Host Firewall. */
+void sakamoto_product_control_status(
+    sakamoto_product_core_handle_t *handle, uint64_t generation,
+    const sakamoto_product_control_status_meta_t *meta,
+    sakamoto_control_reply_fn, void *);
+
+/* Dispatch management requests on the host's session owner, under the same
+ * exclusion as destroy. */
 void sakamoto_product_control_dispatch(sakamoto_product_core_handle_t *, uint64_t,
-    sakamoto_product_bytes_t store, sakamoto_product_bytes_t status,
-    sakamoto_product_bytes_t request, sakamoto_control_reply_fn, void *);
+    sakamoto_product_bytes_t store, sakamoto_product_bytes_t request,
+    sakamoto_control_reply_fn, void *);
 
 #ifdef __cplusplus
 }

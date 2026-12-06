@@ -32,8 +32,9 @@ define product_core_status {
 };
 
 /**
- * Product/core identity and readiness.  The fixed-size byte arrays are
- * bounded display values, not packet buffers or ownership handles.
+ * Compact Runtime Health identity, readiness, worker topology, and aggregate
+ * policy counters.  Per-lane NFQUEUE/VPN/graph/matcher-view counters live in
+ * the on-demand product_core_diagnostics message below.
  */
 define product_core_status_reply {
     u32 context;
@@ -44,6 +45,58 @@ define product_core_status_reply {
     bool core_ready;
     bool adapter_available;
     bool protection_running;
+    u64 vpn_tun_fd_attached;
+    u32 product_graph_worker_count;
+    u32 product_graph_vpp_worker_count;
+    u32 product_graph_vpp_main_core;
+    u32 product_graph_vpp_worker0_core;
+    u32 product_graph_vpp_worker1_thread_index;
+    u32 product_graph_vpp_worker1_core;
+    u32 product_graph_vpp_owner_thread_index[62];
+    u32 product_graph_vpp_owner_core[62];
+    u32 product_graph_enabled;
+    u32 product_graph_accepting;
+    u32 product_graph_worker_layout_ready;
+    u64 policy_requested_revision;
+    u64 policy_active_revision;
+    u64 policy_generation;
+    u64 policy_snapshot_hash;
+    u64 policy_worker0_revision;
+    u64 policy_worker1_revision;
+    u32 policy_snapshot_empty;
+    u32 policy_default_pass;
+    u32 policy_gate_claim_count;
+    u32 policy_l4_rule_count;
+    u32 policy_last_apply_status_code;
+    u32 policy_mixed_revision;
+    u32 policy_artifact_match;
+    u32 policy_generation_match;
+    u64 policy_drop_records;
+    u64 policy_l4_match_records;
+    string artifact_id[96];
+    string api_identity[96];
+    string vpp_revision[48];
+    string policy_snapshot_identity[96];
+    /* Logical VPP worker position of VPN TUN lane; ~0 for Root. */
+    u32 product_graph_tun_io_worker_index;
+};
+
+/**
+ * On-demand Packet Diagnostics query.  Carries per-lane NFQUEUE counters,
+ * VPN transport counters, graph debt/seed counters, and sticky last-match /
+ * matcher-view diagnostic evidence excluded from the Runtime Health hot path.
+ */
+define product_core_diagnostics {
+    u32 client_index;
+    u32 context;
+};
+
+define product_core_diagnostics_reply {
+    u32 context;
+    i32 retval;
+    u32 abi_version;
+    u32 api_version;
+    u64 generation;
     u32 root_nfqueue_queue_id;
     u32 root_nfqueue_queue_last;
     u32 root_nfqueue_lane_count;
@@ -79,7 +132,6 @@ define product_core_status_reply {
     u64 root_nfqueue_non_owner_bypasses;
     u64 root_nfqueue_duplicate_completion_drops;
     u64 root_nfqueue_stale_completion_drops;
-    u64 vpn_tun_fd_attached;
     u64 vpn_direct_udp4_socket_attached;
     u64 vpn_direct_udp4_protect_succeeded;
     u64 vpn_direct_udp4_bind_succeeded;
@@ -93,43 +145,17 @@ define product_core_status_reply {
     u64 vpn_tun_write_completions;
     u64 vpn_infrastructure_faults;
     u64 vpn_duplicate_or_stale_drops;
-    u32 product_graph_worker_count;
     u64 product_graph_hash_seed;
     u32 product_graph_handoff_credits;
-    u32 product_graph_vpp_worker_count;
-    u32 product_graph_vpp_main_core;
     u32 product_graph_vpp_worker0_thread_index;
-    u32 product_graph_vpp_worker0_core;
-    u32 product_graph_vpp_worker1_thread_index;
-    u32 product_graph_vpp_worker1_core;
-    u32 product_graph_vpp_owner_thread_index[62];
-    u32 product_graph_vpp_owner_core[62];
-    u32 product_graph_enabled;
-    u32 product_graph_accepting;
-    u32 product_graph_worker_layout_ready;
     u64 product_graph_obligation_debt;
     u64 product_graph_buffer_debt;
     u64 product_graph_handoff_debt;
-    u64 policy_requested_revision;
-    u64 policy_active_revision;
-    u64 policy_generation;
-    u64 policy_snapshot_hash;
-    u64 policy_worker0_revision;
-    u64 policy_worker1_revision;
-    u32 policy_snapshot_empty;
-    u32 policy_default_pass;
-    u32 policy_gate_claim_count;
-    u32 policy_l4_rule_count;
-    u32 policy_last_apply_status_code;
-    u32 policy_mixed_revision;
-    u32 policy_artifact_match;
-    u32 policy_generation_match;
     u32 policy_gate_subject_uid;
     u32 policy_gate_network_context;
     bool policy_gate_blocked;
     u32 policy_gate_reason_id;
     u64 policy_gate_rule_id;
-    u64 policy_drop_records;
     u64 policy_last_drop_revision;
     u64 policy_last_drop_rule_id;
     u64 policy_last_drop_completion_attempts;
@@ -140,10 +166,8 @@ define product_core_status_reply {
     u32 policy_last_drop_winner;
     bool policy_last_drop_uid_known;
     u32 policy_last_drop_device_direction;
-    /* S191 explicit L4 active-rule and evaluation evidence. */
     u64 policy_l4_active_revision;
     u64 policy_l4_rule_id;
-    u64 policy_l4_match_records;
     u64 policy_l4_no_match_records;
     u64 policy_l4_last_match_revision;
     u64 policy_l4_last_match_rule_id;
@@ -167,7 +191,6 @@ define product_core_status_reply {
     u32 policy_l4_last_evaluation_result;
     u32 policy_l4_last_evaluation_verdict;
     u32 policy_l4_last_evaluation_device_direction;
-    /* S192 bounded matcher-view evidence extension. */
     u32 policy_l4_view_active;
     u32 policy_l4_view_rule_count;
     u32 policy_l4_view_max_probes;
@@ -175,16 +198,9 @@ define product_core_status_reply {
     u32 policy_l4_view_last_match_probes;
     u32 policy_l4_view_last_match_candidate_count;
     u32 policy_l4_view_last_no_match_reason;
-    /* S192 typed-match/evaluation correlation keys. */
     u64 policy_l4_typed_match_policy_key;
     u64 policy_l4_typed_match_probe_key;
     u64 policy_l4_last_evaluation_probe_key;
-    string artifact_id[96];
-    string api_identity[96];
-    string vpp_revision[48];
-    string policy_snapshot_identity[96];
-    /* Logical VPP worker position of VPN TUN lane; ~0 for Root. */
-    u32 product_graph_tun_io_worker_index;
 };
 
 typedef product_network_entry {

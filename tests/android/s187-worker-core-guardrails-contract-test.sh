@@ -89,26 +89,29 @@ for command in ("resize", "reshard", "setWorker", "setPlacement"):
 if "workerCoreConfigMatches" in publish:
     raise AssertionError("worker readiness checks belong to live Product Core status")
 
-if "private static final int STATUS_VALUE_COUNT = 135" not in native_status:
-    raise AssertionError("S187 Product Core JNI status vector must include graph guardrail fields")
+if "public static final int PRODUCT_ABI_VERSION = 8;" not in native_status or "static Status fromNative(" not in native_status:
+    raise AssertionError("S187 Product Core JNI status must use compact typed ABI 8 Runtime Health")
 for token in (
         "public final int productGraphWorkerCount",
-        "public final long productGraphHashSeed",
-        "public final int productGraphHandoffCredits",
         "public final int productGraphEnabled",
         "public final int productGraphAccepting",
         "public final int productGraphVppWorkerCount",
         "public final int productGraphVppMainCore",
         "public final int productGraphVppWorker0Core",
         "public final int productGraphVppWorker1Core",
-        "public final int productGraphWorkerLayoutReady",
-        "public final long productGraphObligationDebt",
-        "public final long productGraphBufferDebt",
-        "public final long productGraphHandoffDebt"):
+        "public final int productGraphWorkerLayoutReady"):
     if token not in native_status:
         raise AssertionError("S187 native status missing " + token)
-if "_Static_assert(sizeof(sakamoto_product_status_t) == 1808U" not in abi_header:
-    raise AssertionError("S187 Product Core ABI must include graph guardrail fields")
+for token in (
+        "uint64_t product_graph_hash_seed;",
+        "uint32_t product_graph_handoff_credits;",
+        "uint64_t product_graph_obligation_debt;",
+        "uint64_t product_graph_buffer_debt;",
+        "uint64_t product_graph_handoff_debt;"):
+    if token not in abi_header:
+        raise AssertionError("S187 Product Core diagnostics ABI missing " + token)
+if "_Static_assert(sizeof(sakamoto_product_status_t) == 1160U" not in abi_header:
+    raise AssertionError("S187 Product Core ABI must match compact Runtime Health layout")
 PYCODE
 
 for token in \
@@ -120,7 +123,7 @@ for token in \
   'product_graph_vpp_worker_count: value.product_graph_vpp_worker_count' \
   'value.product_graph_worker_count = status.product_graph_worker_count' \
   'value.product_graph_vpp_worker_count = status.product_graph_vpp_worker_count' \
-  'assert_eq!(size_of::<ProductStatus>(), 1808)'; do
+  'assert_eq!(size_of::<ProductStatus>(), 1160)'; do
   grep -Fq -- "$token" "${rust_sources[@]}"
 done
 

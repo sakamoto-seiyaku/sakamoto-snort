@@ -178,6 +178,7 @@ cat >"$work_dir/product_core.api_enum.h" <<'EOF'
 #define VL_API_PRODUCT_CORE_RULE_CONFIG 20
 #define VL_API_PRODUCT_CORE_RULE_CONFIG_REPLY 21
 #define VL_API_PRODUCT_CORE_STATUS_REPLY 1
+#define VL_API_PRODUCT_CORE_DIAGNOSTICS_REPLY 2
 #define VL_API_PRODUCT_CORE_NETWORK_PUBLISH_REPLY 6
 #define VL_API_PRODUCT_CORE_ROOT_STOP_REPLY 7
 #define VL_API_PRODUCT_CORE_ROOT_STOP 8
@@ -208,6 +209,47 @@ typedef struct {
   u8 core_ready;
   u8 adapter_available;
   u8 protection_running;
+  uint64_t vpn_tun_fd_attached;
+  uint32_t product_graph_worker_count;
+  uint32_t product_graph_vpp_worker_count;
+  uint32_t product_graph_tun_io_worker_index;
+  uint32_t product_graph_vpp_main_core;
+  uint32_t product_graph_vpp_worker0_thread_index;
+  uint32_t product_graph_vpp_worker0_core;
+  uint32_t product_graph_vpp_worker1_thread_index;
+  uint32_t product_graph_vpp_worker1_core;
+  uint32_t product_graph_vpp_owner_thread_index[62];
+  uint32_t product_graph_vpp_owner_core[62];
+  uint32_t product_graph_enabled;
+  uint32_t product_graph_accepting;
+  uint32_t product_graph_worker_layout_ready;
+  uint64_t policy_requested_revision;
+  uint64_t policy_active_revision;
+  uint64_t policy_generation;
+  uint64_t policy_snapshot_hash;
+  uint64_t policy_worker0_revision;
+  uint64_t policy_worker1_revision;
+  uint32_t policy_snapshot_empty;
+  uint32_t policy_default_pass;
+  uint32_t policy_gate_claim_count;
+  uint32_t policy_l4_rule_count;
+  uint32_t policy_last_apply_status_code;
+  uint32_t policy_mixed_revision;
+  uint32_t policy_artifact_match;
+  uint32_t policy_generation_match;
+  uint64_t policy_drop_records;
+  uint64_t policy_l4_match_records;
+  u8 artifact_id[96];
+  u8 api_identity[96];
+  u8 vpp_revision[48];
+  u8 policy_snapshot_identity[96];
+} vl_api_product_core_status_reply_t;
+typedef struct { int unused; } vl_api_product_core_status_t;
+typedef struct {
+  int32_t retval;
+  uint32_t abi_version;
+  uint32_t api_version;
+  uint64_t generation;
   uint32_t root_nfqueue_queue_id;
   uint32_t root_nfqueue_queue_last;
   uint32_t root_nfqueue_lane_count;
@@ -243,7 +285,6 @@ typedef struct {
   uint64_t root_nfqueue_non_owner_bypasses;
   uint64_t root_nfqueue_duplicate_completion_drops;
   uint64_t root_nfqueue_stale_completion_drops;
-  uint64_t vpn_tun_fd_attached;
   uint64_t vpn_direct_udp4_socket_attached;
   uint64_t vpn_direct_udp4_protect_succeeded;
   uint64_t vpn_direct_udp4_bind_succeeded;
@@ -257,44 +298,17 @@ typedef struct {
   uint64_t vpn_tun_write_completions;
   uint64_t vpn_infrastructure_faults;
   uint64_t vpn_duplicate_or_stale_drops;
-  uint32_t product_graph_worker_count;
   uint64_t product_graph_hash_seed;
   uint32_t product_graph_handoff_credits;
-  uint32_t product_graph_vpp_worker_count;
-  uint32_t product_graph_tun_io_worker_index;
-  uint32_t product_graph_vpp_main_core;
   uint32_t product_graph_vpp_worker0_thread_index;
-  uint32_t product_graph_vpp_worker0_core;
-  uint32_t product_graph_vpp_worker1_thread_index;
-  uint32_t product_graph_vpp_worker1_core;
-  uint32_t product_graph_vpp_owner_thread_index[62];
-  uint32_t product_graph_vpp_owner_core[62];
-  uint32_t product_graph_enabled;
-  uint32_t product_graph_accepting;
-  uint32_t product_graph_worker_layout_ready;
   uint64_t product_graph_obligation_debt;
   uint64_t product_graph_buffer_debt;
   uint64_t product_graph_handoff_debt;
-  uint64_t policy_requested_revision;
-  uint64_t policy_active_revision;
-  uint64_t policy_generation;
-  uint64_t policy_snapshot_hash;
-  uint64_t policy_worker0_revision;
-  uint64_t policy_worker1_revision;
-  uint32_t policy_snapshot_empty;
-  uint32_t policy_default_pass;
-  uint32_t policy_gate_claim_count;
-  uint32_t policy_l4_rule_count;
-  uint32_t policy_last_apply_status_code;
-  uint32_t policy_mixed_revision;
-  uint32_t policy_artifact_match;
-  uint32_t policy_generation_match;
   uint32_t policy_gate_subject_uid;
   uint32_t policy_gate_network_context;
   u8 policy_gate_blocked;
   uint32_t policy_gate_reason_id;
   uint64_t policy_gate_rule_id;
-  uint64_t policy_drop_records;
   uint64_t policy_last_drop_revision;
   uint64_t policy_last_drop_rule_id;
   uint64_t policy_last_drop_completion_attempts;
@@ -307,7 +321,6 @@ typedef struct {
   uint32_t policy_last_drop_device_direction;
   uint64_t policy_l4_active_revision;
   uint64_t policy_l4_rule_id;
-  uint64_t policy_l4_match_records;
   uint64_t policy_l4_no_match_records;
   uint64_t policy_l4_last_match_revision;
   uint64_t policy_l4_last_match_rule_id;
@@ -341,12 +354,8 @@ typedef struct {
   u64 policy_l4_typed_match_policy_key;
   u64 policy_l4_typed_match_probe_key;
   u64 policy_l4_last_evaluation_probe_key;
-  u8 artifact_id[96];
-  u8 api_identity[96];
-  u8 vpp_revision[48];
-  u8 policy_snapshot_identity[96];
-} vl_api_product_core_status_reply_t;
-typedef struct { int unused; } vl_api_product_core_status_t;
+} vl_api_product_core_diagnostics_reply_t;
+typedef struct { int unused; } vl_api_product_core_diagnostics_t;
 typedef struct {
   u64 generation, revision, event_elapsed_ns;
   u32 count, reserved;
@@ -363,7 +372,7 @@ cat >"$work_dir/product_core_identity.h" <<'EOF'
 #ifndef SAKAMOTO_TEST_PRODUCT_CORE_IDENTITY_H
 #define SAKAMOTO_TEST_PRODUCT_CORE_IDENTITY_H
 #ifndef SAKAMOTO_PRODUCT_ABI_VERSION
-#define SAKAMOTO_PRODUCT_ABI_VERSION 7
+#define SAKAMOTO_PRODUCT_ABI_VERSION 8
 #endif
 #ifndef SAKAMOTO_PRODUCT_API_VERSION
 #define SAKAMOTO_PRODUCT_API_VERSION 1
@@ -382,6 +391,7 @@ setup_message_id_table (void)
   (void) vl_api_product_core_observation_query_t_handler;
   (void) vl_api_product_core_flow_query_t_handler;
   (void) vl_api_product_core_status_t_handler;
+  (void) vl_api_product_core_diagnostics_t_handler;
   (void) vl_api_product_core_rule_config_t_handler;
   (void) vl_api_product_core_network_publish_t_handler;
   (void) vl_api_product_core_root_stop_t_handler;
