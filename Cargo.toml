@@ -13,5 +13,8 @@ version = "0.1.0"
 # panics, while release and Android artifacts remain non-unwinding below.
 panic = "unwind"
 
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 panic = "abort"

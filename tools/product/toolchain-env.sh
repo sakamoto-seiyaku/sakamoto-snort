@@ -312,6 +312,92 @@ sakamoto_resolve_python_with_ply() {
   return 1
 }
 
+sakamoto_configure_sccache() {
+  SAKAMOTO_SCCACHE_WRAPPER=""
+  if [[ "${SAKAMOTO_DISABLE_SCCACHE:-0}" == "1" ]]; then
+    if [[ "${RUSTC_WRAPPER:-}" == *sccache* ]]; then
+      unset RUSTC_WRAPPER
+    fi
+    return 0
+  fi
+
+  # Respect an explicit non-sccache RUSTC_WRAPPER provided by the caller.
+  if [[ -n "${RUSTC_WRAPPER:-}" && "${RUSTC_WRAPPER}" != *sccache* ]]; then
+    return 0
+  fi
+
+  local sccache_bin=""
+  if ! sccache_bin="$(command -v sccache 2>/dev/null)"; then
+    return 0
+  fi
+
+  local base_cache="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}"
+  local sccache_dir="${SAKAMOTO_SCCACHE_DIR:-$base_cache/sakamoto-snort/sccache}"
+  local sccache_max="${SAKAMOTO_SCCACHE_MAX_SIZE:-8G}"
+
+  if ! mkdir -p "$sccache_dir" 2>/dev/null; then
+    return 0
+  fi
+  local probe="$sccache_dir/.sakamoto-write-probe.$$"
+  if ! (: > "$probe") 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$probe" 2>/dev/null || true
+
+  export SCCACHE_DIR="$sccache_dir"
+  export SCCACHE_CACHE_SIZE="$sccache_max"
+  export RUSTC_WRAPPER="$sccache_bin"
+  export CARGO_INCREMENTAL=0
+  export SAKAMOTO_SCCACHE_WRAPPER="$sccache_bin"
+  return 0
+}
+
+sakamoto_configure_host_rust_linker() {
+  SAKAMOTO_RUST_HOST_LINKER=""
+  if [[ "${SAKAMOTO_DISABLE_MOLD:-0}" == "1" ]]; then
+    if [[ "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}" == "-C link-arg=-fuse-ld=mold" ]]; then
+      unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+    fi
+    return 0
+  fi
+
+  if [[ "$(uname -s 2>/dev/null || true)" != "Linux" || "$(uname -m 2>/dev/null || true)" != "x86_64" ]]; then
+    return 0
+  fi
+
+  local mold_bin="" clang_bin=""
+  if ! mold_bin="$(command -v mold 2>/dev/null)"; then
+    return 0
+  fi
+  if ! clang_bin="$(command -v clang 2>/dev/null)"; then
+    return 0
+  fi
+
+  # Target-scoped env vars keep Docker containers and cross-targets (e.g. aarch64-linux-android)
+  # unaffected and never inject per-worktree --remap-path-prefix flags that defeat sccache.
+  if [[ -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" ]]; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$clang_bin"
+  fi
+  local existing_flags="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"
+  case " $existing_flags " in
+    *"-fuse-ld="*) ;;
+    *)
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${existing_flags:+${existing_flags} }-C link-arg=-fuse-ld=mold"
+      ;;
+  esac
+  export SAKAMOTO_RUST_HOST_LINKER="$mold_bin"
+  return 0
+}
+
+sakamoto_configure_rust_build_env() {
+  local target_kind="${1:-host}"
+  sakamoto_configure_sccache
+  if [[ "$target_kind" == "host" ]]; then
+    sakamoto_configure_host_rust_linker
+  fi
+  return 0
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   case "${1:-}" in
@@ -329,8 +415,17 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       printf 'DEXDUMP=%s\n' "$(sakamoto_resolve_android_build_tool dexdump)"
       printf 'LLVM_BIN=%s\n' "$(sakamoto_resolve_ndk_llvm_bin)"
       ;;
+    --print-rust-env)
+      sakamoto_configure_rust_build_env "${2:-host}"
+      printf 'RUSTC_WRAPPER=%s\n' "${RUSTC_WRAPPER:-}"
+      printf 'SCCACHE_DIR=%s\n' "${SCCACHE_DIR:-}"
+      printf 'SCCACHE_CACHE_SIZE=%s\n' "${SCCACHE_CACHE_SIZE:-}"
+      printf 'CARGO_INCREMENTAL=%s\n' "${CARGO_INCREMENTAL:-}"
+      printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=%s\n' "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}"
+      printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=%s\n' "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"
+      ;;
     *)
-      echo "usage: $0 [--print-python|--print-android-tools]" >&2
+      echo "usage: $0 [--print-python|--print-android-tools|--print-rust-env [host|cross]]" >&2
       exit 2
       ;;
   esac

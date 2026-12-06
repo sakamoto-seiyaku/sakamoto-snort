@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# Two-tier Build Cache v2 shell helper:
-# - Tier 1: cross-worktree shared ccache (${XDG_CACHE_HOME:-$HOME/.cache}/sakamoto-snort/ccache)
+# Two-tier Build Cache v2.1 shell helper:
+# - Tier 1: cross-worktree shared ccache & sccache (${XDG_CACHE_HOME:-$HOME/.cache}/sakamoto-snort/{ccache,sccache})
 # - Tier 2: per-checkout bounded named build trees under <repo_root>/build-output/.cache-v2/
-#   with exclusive flock and single flavor-manifest.json per named slot.
+#   with exclusive flock, warm cargo/* target clone for secondary worktrees, and single flavor-manifest.json per named slot.
 
 _SAKAMOTO_BUILD_CACHE_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _SAKAMOTO_BUILD_CACHE_PY="$_SAKAMOTO_BUILD_CACHE_SH_DIR/build-cache.py"
+_SAKAMOTO_BUILD_CACHE_REPO_ROOT="$(cd "$_SAKAMOTO_BUILD_CACHE_SH_DIR/../.." && pwd)"
+
+if ! declare -F sakamoto_configure_sccache >/dev/null 2>&1; then
+  # shellcheck source=./toolchain-env.sh
+  source "$_SAKAMOTO_BUILD_CACHE_SH_DIR/toolchain-env.sh"
+fi
 
 if ! declare -p PRODUCT_BUILD_CACHE_LOCK_FDS >/dev/null 2>&1; then
   declare -a PRODUCT_BUILD_CACHE_LOCK_FDS=()
 fi
 
 product_configure_ccache() {
+  local repo_root="${1:-$_SAKAMOTO_BUILD_CACHE_REPO_ROOT}"
   SAKAMOTO_CCACHE_LAUNCHER=""
   # Explicitly clear CMake compiler launchers when ccache is disabled or unavailable
   # so toggling SAKAMOTO_DISABLE_CCACHE=1 on an existing slot clears CMakeCache.txt.
@@ -49,12 +56,22 @@ product_configure_ccache() {
   fi
 
   export CCACHE_DIR="$ccache_dir"
-  SAKAMOTO_CCACHE_LAUNCHER="$ccache_bin"
+  export CCACHE_BASEDIR="$repo_root"
+  export CCACHE_NOHASHDIR="1"
+  export SAKAMOTO_CCACHE_LAUNCHER="$ccache_bin"
   SAKAMOTO_CMAKE_CCACHE_ARGS=(
     "-DCMAKE_C_COMPILER_LAUNCHER=$ccache_bin"
     "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccache_bin"
   )
   return 0
+}
+
+product_configure_sccache() {
+  sakamoto_configure_sccache
+}
+
+product_configure_rust_build_env() {
+  sakamoto_configure_rust_build_env "${1:-host}"
 }
 
 product_open_build_cache() {
@@ -112,11 +129,25 @@ for k, var in (
     ("lock_file", "PRODUCT_BUILD_CACHE_LOCK_FILE"),
     ("manifest", "PRODUCT_BUILD_CACHE_MANIFEST"),
     ("state", "PRODUCT_BUILD_CACHE_STATE"),
+    ("seed_status", "PRODUCT_BUILD_CACHE_SEED_STATUS"),
+    ("seeded_from", "PRODUCT_BUILD_CACHE_SEEDED_FROM"),
 ):
-    print(f"{var}={shlex.quote(str(d[k]))}")
+    raw = d.get(k)
+    val = "" if raw is None else str(raw)
+    print(f"{var}={shlex.quote(val)}")
 ' "$prep_json")"
   eval "$parsed"
+  # shellcheck disable=SC2034,SC2153
   product_build_cache_dir="$PRODUCT_BUILD_CACHE_DIR"
+
+  case "$slot" in
+    cargo/host)
+      sakamoto_configure_rust_build_env host
+      ;;
+    cargo/*)
+      sakamoto_configure_sccache
+      ;;
+  esac
 }
 
 product_configure_cached() {
@@ -158,5 +189,6 @@ product_close_build_cache() {
     eval "exec ${fd}>&-" 2>/dev/null || true
   done
   PRODUCT_BUILD_CACHE_LOCK_FDS=()
+  # shellcheck disable=SC2034
   PRODUCT_BUILD_CACHE_LOCK_FD=""
 }
