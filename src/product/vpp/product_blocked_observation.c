@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_blocked_observation.h"
+#include "product_flow_fast_aging_hook.h"
 #include "product_flow_tracker.h"
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,14 @@
 #define NO_SLOT UINT32_MAX
 #define IDLE_US UINT64_C (30000000)
 #define FLUSH_US UINT64_C (1000000)
+
+static inline uint64_t blocked_idle_us (void) {
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  uint64_t fast_us = product_blocked_debug_fast_idle_override_us ();
+  if (fast_us && fast_us < IDLE_US) return fast_us;
+#endif
+  return IDLE_US;
+}
 
 typedef struct {
   product_canonical_owner_key_t key;
@@ -143,7 +152,8 @@ void product_blocked_observation_observe (
         && key_equal (&s->key, &assignment->key)) break;
     index = s->next;
   }
-  if (index != NO_SLOT && mono_us >= o->slots[index].last_seen + IDLE_US) {
+  uint64_t idle_us = blocked_idle_us ();
+  if (index != NO_SLOT && mono_us >= o->slots[index].last_seen + idle_us) {
     export_record (o, index, PRODUCT_OBSERVATION_END);
     unlink_slot (o, index);
     index = NO_SLOT;
@@ -199,7 +209,7 @@ void product_blocked_observation_observe (
       || total_bytes - s->exported_bytes >= 65536)
     export_record (o, index, created ? PRODUCT_OBSERVATION_CREATE : 0);
   else if (!s->due) s->due = mono_us + FLUSH_US;
-  uint64_t next = s->due && s->due < mono_us + IDLE_US ? s->due : mono_us + IDLE_US;
+  uint64_t next = s->due && s->due < mono_us + idle_us ? s->due : mono_us + idle_us;
   if (next < o->next_deadline) o->next_deadline = next;
 }
 
@@ -212,10 +222,11 @@ void product_blocked_observation_flush_due (product_blocked_observation_t *o,
   if (!o || now_us < o->next_deadline) return;
   uint32_t emitted = 0;
   uint64_t next = UINT64_MAX;
+  uint64_t idle_us = blocked_idle_us ();
   for (uint32_t i = 0; i < o->capacity; i++) {
     blocked_slot_t *s = &o->slots[i];
     if (!s->used) continue;
-    uint64_t idle = s->last_seen + IDLE_US;
+    uint64_t idle = s->last_seen + idle_us;
     if (idle <= now_us && emitted < budget) {
       export_record (o, i, PRODUCT_OBSERVATION_END);
       unlink_slot (o, i);

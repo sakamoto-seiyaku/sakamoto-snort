@@ -76,39 +76,40 @@ class ControlAcceptance(core.Acceptance):
     def ready(self):
         def probe():
             return self.app_script(f"test -S {SOCKET}", expected=None).returncode == 0
-        self.wait(probe, bool, 10)
+        self.wait(probe, bool, 10, interval=0.08)
 
     def identity(self, path):
         return self.app_script(f"stat -c '%d:%i' {shlex.quote(path)}").stdout.decode().strip()
 
     def save_directory(self, path):
         backup = path + "." + Path(self.client).name
-        original = self.identity(path)
         qpath, qbackup = map(shlex.quote, (path, backup))
-        self.app_script(f"test ! -e {qbackup} && test ! -L {qbackup} && "
-                        f"test ! -L {qpath} && test -d {qpath} && mv {qpath} {qbackup}")
+        original = self.app_script(
+            f"test ! -e {qbackup} && test ! -L {qbackup} && "
+            f"test ! -L {qpath} && test -d {qpath} && "
+            f"orig=$(stat -c '%d:%i' {qpath}) && mv {qpath} {qbackup} && printf '%s\\n' \"$orig\""
+        ).stdout.decode().strip()
         record = {"path": path, "backup": backup, "original": original, "replacement": None}
         self.moved.append(record)
         # Claim the replacement before copying data, including if cp fails partway.
-        self.app_script(f"umask 077; mkdir {qpath}")
-        record["replacement"] = self.identity(path)
+        replacement = self.app_script(
+            f"umask 077 && mkdir {qpath} && stat -c '%d:%i' {qpath}"
+        ).stdout.decode().strip()
+        record["replacement"] = replacement
         self.app_script(f"cp -a {qbackup}/. {qpath}/")
 
     def run(self):
+        started_at = time.monotonic()
         try:
             assert self.state("stopped")["mayBeActive"] == "false"
             assert not self.chains("chains-before.json")
             self.app_script(f"test ! -e {SOCKET} && test ! -L {SOCKET}")
             if self.args.apk:
-                self.command("install", "-r", self.args.apk, label="install.txt")
-                paths = self.command("shell", "pm", "path", PKG).stdout.decode().splitlines()
-                assert len(paths) == 1 and paths[0].startswith("package:"), paths
-                installed = paths[0].removeprefix("package:")
-                device_digest = self.command("shell", "sha256sum", installed).stdout.split()[0].decode()
-                with self.args.apk.open("rb") as artifact:
-                    apk_digest = hashlib.file_digest(artifact, "sha256").hexdigest()
-                assert device_digest == apk_digest, "installed Debug APK differs"
-                self.result["checks"]["apk_sha256"] = apk_digest
+                apk_info = self.ensure_apk_installed(
+                    self.args.apk, force=getattr(self.args, "force_install", False)
+                )
+                self.result["checks"]["apk_sha256"] = apk_info["device_sha256"]
+                self.result["checks"]["apk_reused"] = apk_info["reused"]
             for path in (RULES, STORE):
                 self.save_directory(path)
             # Mark temporary device artifacts owned before writing so partial
@@ -119,9 +120,9 @@ class ControlAcceptance(core.Acceptance):
             # runas_app may read shell_data_file, but SELinux permits execution
             # from the debuggable package's own directory instead.
             self.client_copied = True
-            self.app_script(f"cp {self.client_upload} {self.client}")
-            self.app_script(f"chmod 700 {self.client}")
-            device_digest = self.app_script(f"sha256sum {self.client}").stdout.split()[0].decode()
+            device_digest = self.app_script(
+                f"cp {self.client_upload} {self.client} && chmod 700 {self.client} && sha256sum {self.client}"
+            ).stdout.split()[0].decode()
             with self.args.client.open("rb") as artifact:
                 client_digest = hashlib.file_digest(artifact, "sha256").hexdigest()
             assert device_digest == client_digest, "copied ARM64 client differs"
@@ -134,9 +135,15 @@ class ControlAcceptance(core.Acceptance):
             self.started_listener = True
             self.command("shell", "su", "-c", shlex.quote(shlex.join(listen)), label="listener-start.txt")
             self.ready()
-            self.listener_identity = self.identity(SOCKET)
-            mode = self.app_script(f"stat -c '%a %u' {SOCKET}", label="socket-mode.txt").stdout.split()
-            uid = self.app_script("id -u", label="client-uid.txt").stdout.strip()
+            sock_meta = self.app_script(
+                f"stat -c '%d:%i %a %u' {SOCKET} && id -u", label="socket-mode.txt"
+            ).stdout.decode().splitlines()
+            assert len(sock_meta) == 2, sock_meta
+            sock_parts = sock_meta[0].split()
+            assert len(sock_parts) == 3, sock_parts
+            self.listener_identity = sock_parts[0]
+            mode = [sock_parts[1].encode(), sock_parts[2].encode()]
+            uid = sock_meta[1].strip().encode()
             assert mode == [b"600", uid], mode
 
             ping = self.rpc("ping", "ping")
@@ -220,6 +227,7 @@ class ControlAcceptance(core.Acceptance):
                 self.result["status"] = "HOLD"
                 raise
             finally:
+                self.result["elapsed_s"] = round(time.monotonic() - started_at, 3)
                 self.save("device-result.json", self.result)
 
     def restore(self):
@@ -313,8 +321,10 @@ def main():
     parser.add_argument("--client", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--apk", type=Path, help="update the stopped device with this Debug APK")
+    parser.add_argument("--force-install", action="store_true",
+                        help="reinstall --apk even when installed base.apk SHA-256 already matches")
     args = parser.parse_args()
-    with core.device_lock(args.serial, owner="s344-control-ipc"):
+    with core.signal_cleanup_guard(), core.device_lock(args.serial, owner="s344-control-ipc"):
         acceptance = ControlAcceptance(args)
         acceptance.run()
         print(json.dumps(acceptance.result, ensure_ascii=False))

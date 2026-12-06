@@ -17,6 +17,7 @@ spec = importlib.util.spec_from_file_location("s332_runner", ROOT / "tests/devic
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 SELECTOR = "files/observation/t27-test.enabled"
+FAST_IDLE_SELECTOR = "files/observation/debug-fast-idle-ms.enabled"
 RULES = "files/rule-configuration"
 TEST_STORE = "files/observation/t27-test"
 INSTALLED_APK = "/data/app/fixture/base.apk"
@@ -62,10 +63,12 @@ class DeviceBoundary(runner.Acceptance):
                 raise RuntimeError("install unavailable")
             self.installed_apk = args[2].read_bytes()
         if args == ("shell", "pm", "path", runner.PKG):
-            assert self.installed_apk is not None
+            if self.installed_apk is None:
+                return ""
             return "package:" + INSTALLED_APK
         if args == ("shell", "sha256sum", INSTALLED_APK):
-            assert self.installed_apk is not None
+            if self.installed_apk is None:
+                return ""
             return hashlib.sha256(self.installed_apk).hexdigest() + "  " + INSTALLED_APK
         return "ok"
 
@@ -163,6 +166,33 @@ class OwnershipTests(unittest.TestCase):
 
     def test_owned_start_attempt_is_stopped_and_resources_are_restored(self):
         self.exercise("start")
+
+    def test_foreign_fast_idle_selector_is_refused_without_mutation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            test = DeviceBoundary(Path(temporary), "start")
+            marker = test.device / FAST_IDLE_SELECTOR
+            marker.write_bytes(b"2000\n")
+            before = {str(path.relative_to(test.device)): path.read_bytes()
+                      for path in test.device.rglob("*") if path.is_file()}
+            with self.assertRaisesRegex(RuntimeError, "existing resource: " + FAST_IDLE_SELECTOR):
+                test.run()
+            after = {str(path.relative_to(test.device)): path.read_bytes()
+                     for path in test.device.rglob("*") if path.is_file()}
+            self.assertEqual(before, after)
+            self.assertFalse(any(action[0] == "install" for action in test.actions))
+
+    def test_apk_install_skipped_when_sha256_matches_and_forced_when_requested(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            test = DeviceBoundary(Path(temporary), "start")
+            test.installed_apk = test.args.apk.read_bytes()
+            info = test.ensure_apk_installed(test.args.apk, force=False)
+            self.assertTrue(info["reused"])
+            self.assertEqual(info["local_sha256"], info["device_sha256"])
+            self.assertFalse(any(action[0] == "install" for action in test.actions))
+
+            info_forced = test.ensure_apk_installed(test.args.apk, force=True)
+            self.assertFalse(info_forced["reused"])
+            self.assertTrue(any(action[0] == "install" for action in test.actions))
 
 
 if __name__ == "__main__":

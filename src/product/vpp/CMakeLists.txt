@@ -302,6 +302,7 @@ add_vpp_plugin(product_core
     product_flow_end.c
     product_runtime_topology.c
     product_flow_expiry.c
+    product_flow_fast_aging_hook.c
     product_observation.c
     product_blocked_observation.c
     ../native/product_observation_transport.c
@@ -329,6 +330,8 @@ set_property(SOURCE
   "${SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE}"
   product_flow_end.c
   product_flow_expiry.c
+  product_flow_fast_aging_hook.c
+  product_blocked_observation.c
   product_root_nfqueue_adapter.c
   product_vpn_tun_mode.c
   product_vpn_tun_adapter.c

@@ -395,6 +395,30 @@ target_include_directories(sakamoto-product-flow-timeout-test PRIVATE src/produc
 target_compile_options(sakamoto-product-flow-timeout-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-flow-timeout-test COMMAND sakamoto-product-flow-timeout-test)
 
+add_executable(sakamoto-product-flow-fast-aging-prod-test
+  tests/host/product_flow_fast_aging_test.c
+  src/product/vpp/product_flow_fast_aging_hook.c
+  src/product/vpp/product_blocked_observation.c)
+target_include_directories(sakamoto-product-flow-fast-aging-prod-test PRIVATE
+  src/product/vpp src/product/include)
+target_compile_features(sakamoto-product-flow-fast-aging-prod-test PRIVATE c_std_11)
+target_compile_definitions(sakamoto-product-flow-fast-aging-prod-test PRIVATE
+  SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=0)
+target_compile_options(sakamoto-product-flow-fast-aging-prod-test PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME sakamoto-product-flow-fast-aging-prod-test COMMAND sakamoto-product-flow-fast-aging-prod-test)
+
+add_executable(sakamoto-product-flow-fast-aging-debug-test
+  tests/host/product_flow_fast_aging_test.c
+  src/product/vpp/product_flow_fast_aging_hook.c
+  src/product/vpp/product_blocked_observation.c)
+target_include_directories(sakamoto-product-flow-fast-aging-debug-test PRIVATE
+  src/product/vpp src/product/include)
+target_compile_features(sakamoto-product-flow-fast-aging-debug-test PRIVATE c_std_11)
+target_compile_definitions(sakamoto-product-flow-fast-aging-debug-test PRIVATE
+  SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1)
+target_compile_options(sakamoto-product-flow-fast-aging-debug-test PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME sakamoto-product-flow-fast-aging-debug-test COMMAND sakamoto-product-flow-fast-aging-debug-test)
+
 add_executable(sakamoto-product-diagnostic-hex-test tests/host/product_diagnostic_hex_test.c)
 target_include_directories(sakamoto-product-diagnostic-hex-test PRIVATE src/product/vpp)
 target_compile_options(sakamoto-product-diagnostic-hex-test PRIVATE -Wall -Wextra -Werror -pedantic)

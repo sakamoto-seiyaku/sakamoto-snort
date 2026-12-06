@@ -2,6 +2,7 @@
 #include "product_flow_expiry.h"
 #include "product_observation.h"
 #include "product_flow_timeout.h"
+#include "product_flow_fast_aging_hook.h"
 #include "product_packet_graph.h"
 #include "product_runtime_topology.h"
 #include <vlib/file.h>
@@ -161,6 +162,17 @@ refresh (expiry_owner_t *owner, const product_flow_entry_t *entry, u32 slot,
   u64 deadline;
   if (!product_flow_deadline (timeout, timestamp, &deadline))
     clib_panic ("flow expiry received an unsupported timeout class");
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  u64 fast_idle_us = product_flow_debug_fast_idle_override_us (timeout);
+  if (fast_idle_us)
+    {
+      u64 fast_deadline = timestamp > UINT64_MAX - fast_idle_us
+                            ? UINT64_MAX
+                            : timestamp + fast_idle_us;
+      if (fast_deadline < deadline)
+        deadline = fast_deadline;
+    }
+#endif
   if (product_flow_runtime_set_deadline (owner->runtime, slot, owner->generation,
         entry->incarnation, deadline, timeout) != PRODUCT_FLOW_ENTRY_STATUS_OK)
     clib_panic ("flow expiry deadline identity rejected");

@@ -495,7 +495,7 @@ run_host() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    product_configure_ccache
+    product_configure_ccache "$PWD"
     if [[ ! -f "$host_build/CMakeCache.txt" ]]; then
         echo "[host 0/4] Configuring shared Debug Host tree: $host_build"
         if command -v ninja >/dev/null 2>&1; then
@@ -520,6 +520,9 @@ run_host() {
         sakamoto-product-rule-config-test
         sakamoto-product-l4-policy-test
         sakamoto-product-flow-entry-test
+        sakamoto-product-flow-timeout-test
+        sakamoto-product-flow-fast-aging-prod-test
+        sakamoto-product-flow-fast-aging-debug-test
         sakamoto-product-dns-query-test
         sakamoto-product-dns-response-test
     )
@@ -542,6 +545,7 @@ run_host() {
     # Isolated Python suites use only tempdirs/read-only source inspection and
     # never touch build-output/ or source mtimes, so they overlap [host 1/4..2/4].
     local -a isolated_python_suites=(
+        tests/android/s332_runner_ownership_test.py
         tests/host/s360_device_lock_and_backup_test.py
         tests/host/s340_release_bundle_contract_test.py
         tests/host/product_build_cache_test.py
@@ -672,9 +676,68 @@ route_source() {
     awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i+1); exit } }'
 }
 
+resolve_android_control_client() {
+    local candidate="" common_git="" main_root=""
+    if [[ -n "${SAKAMOTO_CORE_CONTROL_CLIENT:-}" ]]; then
+        [[ -x "$SAKAMOTO_CORE_CONTROL_CLIENT" ]] ||
+            fail "SAKAMOTO_CORE_CONTROL_CLIENT is not executable: $SAKAMOTO_CORE_CONTROL_CLIENT"
+        realpath -e -- "$SAKAMOTO_CORE_CONTROL_CLIENT"
+        return 0
+    fi
+    common_git="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$common_git" ]]; then
+        main_root="$(cd "$common_git/.." 2>/dev/null && pwd)" || main_root=""
+    fi
+    local -a candidates=(
+        "$PWD/build-output/.cache-v2/cargo/android-arm64/aarch64-linux-android/release/sakamoto-control"
+        "$PWD/build-output/.cache-v2/device-tools/sakamoto-control-android-arm64"
+        "$PWD/build-output/s344-phase2/final-closure/sakamoto-control-android-arm64"
+    )
+    if [[ -n "$main_root" && "$main_root" != "$PWD" ]]; then
+        candidates+=(
+            "$main_root/build-output/.cache-v2/cargo/android-arm64/aarch64-linux-android/release/sakamoto-control"
+            "$main_root/build-output/.cache-v2/device-tools/sakamoto-control-android-arm64"
+            "$main_root/build-output/s344-phase2/final-closure/sakamoto-control-android-arm64"
+        )
+    fi
+    for candidate in "${candidates[@]}"; do
+        if [[ -x "$candidate" ]]; then
+            realpath -e -- "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_host_artifact() {
+    local candidate="" common_git="" main_root=""
+    if [[ -n "${SAKAMOTO_CORE_HOST_ARTIFACT:-}" ]]; then
+        [[ -x "$SAKAMOTO_CORE_HOST_ARTIFACT/bin/sakamoto-product-core-host" ]] ||
+            fail "SAKAMOTO_CORE_HOST_ARTIFACT missing bin/sakamoto-product-core-host: $SAKAMOTO_CORE_HOST_ARTIFACT"
+        realpath -e -- "$SAKAMOTO_CORE_HOST_ARTIFACT"
+        return 0
+    fi
+    common_git="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$common_git" ]]; then
+        main_root="$(cd "$common_git/.." 2>/dev/null && pwd)" || main_root=""
+    fi
+    local -a candidates=("$PWD/build-output/s61-recognition-20261102/product-vpp-host")
+    if [[ -n "$main_root" && "$main_root" != "$PWD" ]]; then
+        candidates+=("$main_root/build-output/s61-recognition-20261102/product-vpp-host")
+    fi
+    for candidate in "${candidates[@]}"; do
+        if [[ -x "$candidate/bin/sakamoto-product-core-host" ]]; then
+            realpath -e -- "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 run_device() {
-    local serial="$1" endpoint="${SAKAMOTO_CORE_PEER_IPV4:-}" host_artifact apk
+    local serial="$1" endpoint="${SAKAMOTO_CORE_PEER_IPV4:-}" host_artifact control_client apk
     local device_state android_route device_ip host_route output_root output lock_fd lock_path lock_owner
+    local t_start t_s332_end t_s344_end
     local -a adb=(./dev/adb -s "$serial")
     [[ -n "$serial" && "$serial" != */* ]] || fail "invalid device serial: $serial"
     output_root="${SAKAMOTO_CORE_DEVICE_OUTPUT_ROOT:-$PWD/build-output/core-regression}"
@@ -695,15 +758,19 @@ run_device() {
     [[ "${device_state%$'\r'}" == device ]] ||
         fail "device $serial is not ready; check ./dev/adb devices -l"
 
-    host_artifact="${SAKAMOTO_CORE_HOST_ARTIFACT:-build-output/s61-recognition-20261102/product-vpp-host}"
-    [[ -x "$host_artifact/bin/sakamoto-product-core-host" ]] ||
+    host_artifact="$(resolve_host_artifact)" ||
         fail "set SAKAMOTO_CORE_HOST_ARTIFACT to an existing Product Host artifact with saved-history support"
+    control_client="$(resolve_android_control_client)" ||
+        fail "set SAKAMOTO_CORE_CONTROL_CLIENT to an existing arm64 sakamoto-control binary for unified s344 verification"
     apk="${SAKAMOTO_CORE_APK:-}"
     local -a install=()
     if [[ -n "$apk" ]]; then
         [[ -f "$apk" ]] || fail "APK not found: $apk"
         apk="$(realpath -e -- "$apk")" || fail "cannot resolve APK path: $SAKAMOTO_CORE_APK"
         install=(--apk "$apk")
+        if [[ "${SAKAMOTO_CORE_FORCE_INSTALL:-0}" == "1" ]]; then
+            install+=(--force-install)
+        fi
     fi
 
     if [[ -z "$endpoint" ]]; then
@@ -718,11 +785,38 @@ run_device() {
     fi
 
     output="$(mktemp -d "$output_root/device.XXXXXXXX")"
+    mkdir -p "$output/s332" "$output/s344"
     printf 'Device %s | traffic peer %s | evidence %s\n' "$serial" "$endpoint" "$output"
-    # Keep the same open-file description across preflight and Python cleanup.
+    t_start="$(date +%s)"
+    # Phase 1: s332 debug query + UI + Root/VPN + host-saved (verifies/installs APK once).
+    # Keep the same open-file description across preflight, s332, and s344.
     SAKAMOTO_CORE_DEVICE_LOCK_FD="$lock_fd" \
-        python3 -B tests/device/s332-debug-query.py --serial "$serial" --output "$output" \
+        python3 -B tests/device/s332-debug-query.py --serial "$serial" --output "$output/s332" \
         --host-artifact "$host_artifact" --endpoint "$endpoint" "${install[@]}"
+    t_s332_end="$(date +%s)"
+    # s332 stops VPP capture via runtimeStop, which can leave an idle RuntimeService
+    # listening on control.sock. Stop the idle service cleanly so s344 starts from
+    # exact quiescence (matching standalone s344 preconditions).
+    "${adb[@]}" shell su -c \
+        'am stopservice --user 0 -n com.sakamoto.snort.androidruntime/.RuntimeService' \
+        >/dev/null 2>&1 || true
+    local q_try=0
+    while (( q_try < 25 )); do
+        if "${adb[@]}" shell run-as com.sakamoto.snort.androidruntime \
+            sh -c 'test ! -e files/product-control/control.sock && test ! -L files/product-control/control.sock' \
+            >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.2
+        q_try=$((q_try + 1))
+    done
+    # Phase 2: s344 control IPC in the same Debug session (no redundant APK reinstall).
+    SAKAMOTO_CORE_DEVICE_LOCK_FD="$lock_fd" \
+        python3 -B tests/device/s344-control-ipc.py --serial "$serial" --client "$control_client" \
+        --output "$output/s344"
+    t_s344_end="$(date +%s)"
+    printf 'Core regression (--device %s): PASS (s332=%ds s344=%ds total=%ds)\n' \
+        "$serial" "$((t_s332_end - t_start))" "$((t_s344_end - t_s332_end))" "$((t_s344_end - t_start))"
 }
 
 case "${1:-}" in

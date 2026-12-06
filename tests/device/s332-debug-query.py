@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import socket
 import struct
 import subprocess
@@ -24,6 +25,32 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = "com.sakamoto.snort.androidruntime"
+FAST_IDLE_SELECTOR = "files/observation/debug-fast-idle-ms.enabled"
+DEFAULT_FAST_IDLE_MS = 2500
+
+
+@contextmanager
+def signal_cleanup_guard():
+    """Convert SIGTERM into KeyboardInterrupt so finally blocks restore device state."""
+    previous = {}
+
+    def _handle(signum, _frame):
+        raise KeyboardInterrupt(f"interrupted by signal {signum}")
+
+    for sig in (signal.SIGTERM,):
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle)
+        except (ValueError, OSError):
+            pass
+    try:
+        yield
+    finally:
+        for sig, prev in previous.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
 
 
 @contextmanager
@@ -55,8 +82,74 @@ class Acceptance:
         self.owned, self.moved, self.original, self.peers = [], [], {}, []
         self.active = False
         self.selector_owned = False
+        self.fast_idle_owned = False
         self.ui_dump_owned = False
+        self._transport = None
         self.result = {"status": "HOLD", "runs": [], "source": "normal Root/VPN Product queries"}
+
+    @property
+    def transport(self):
+        if self._transport is None:
+            ft = load("s332_fast_transport", "tests/device/helpers/fast_transport.py")
+            self._transport = ft.FastDeviceTransport(
+                self.args.serial,
+                adb_fn=self.adb,
+                su_fn=self._su_transport,
+                remote_ui_xml="/sdcard/s332-ui.xml",
+            )
+        return self._transport
+
+    def _su_transport(self, script, *, stdout_only=False):
+        if stdout_only:
+            result = subprocess.run(
+                [str(ROOT / "dev/adb"), "-s", self.args.serial, "shell", "su", "-c", shlex.quote(script)],
+                capture_output=True,
+                timeout=45,
+            )
+            if result.returncode:
+                raise RuntimeError((result.stdout + result.stderr).decode(errors="replace"))
+            return result.stdout.decode(errors="replace").replace("\r", "")
+        return self.adb("shell", "su", "-c", shlex.quote(script))
+
+    def installed_apk_sha256(self):
+        raw = self.adb("shell", "pm", "path", PKG, check=False)
+        paths = [line.strip() for line in raw.splitlines() if line.strip().startswith("package:")]
+        if len(paths) != 1:
+            return None, None
+        installed_path = paths[0].removeprefix("package:")
+        out = self.adb("shell", "sha256sum", shlex.quote(installed_path), check=False)
+        parts = out.split()
+        if not parts or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            return installed_path, None
+        return installed_path, parts[0].lower()
+
+    def ensure_apk_installed(self, apk_path, *, force=False):
+        local_hash = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+        print(f"apk.local.sha256={local_hash}", flush=True)
+        if not force:
+            installed_path, current_hash = self.installed_apk_sha256()
+            if current_hash == local_hash:
+                print(f"apk.device.sha256={current_hash}", flush=True)
+                print("apk.install.skipped=sha256_match", flush=True)
+                return dict(
+                    local_sha256=local_hash,
+                    device_sha256=current_hash,
+                    reused=True,
+                    installed_path=installed_path,
+                )
+        self.save("install.txt", self.adb("install", "-r", apk_path))
+        paths = self.adb("shell", "pm", "path", PKG).splitlines()
+        assert len(paths) == 1 and paths[0].startswith("package:"), paths
+        installed_path = paths[0].removeprefix("package:")
+        installed_hash = self.adb("shell", "sha256sum", shlex.quote(installed_path)).split()[0].lower()
+        print(f"apk.device.sha256={installed_hash}", flush=True)
+        assert installed_hash == local_hash, f"installed APK differs: {installed_path}"
+        return dict(
+            local_sha256=local_hash,
+            device_sha256=installed_hash,
+            reused=False,
+            installed_path=installed_path,
+        )
 
     def save(self, name, value):
         (self.out / name).write_bytes(value if isinstance(value, bytes)
@@ -84,18 +177,18 @@ class Acceptance:
                     if "=" in line and not line.startswith("#"))
 
     def action(self, *args, fresh=False):
-        flags = ["-f", "0x10008000"] if fresh else []
+        flags = ["-W", "-f", "0x10008000"] if fresh else []
         return self.adb("shell", "am", "start", *flags, "-n", PKG + "/.DebugControlActivity", *args)
 
     @staticmethod
-    def wait(read, predicate, timeout=35):
+    def wait(read, predicate, timeout=35, interval=0.10):
         end = time.monotonic() + timeout
         value = None
         while time.monotonic() < end:
             value = read()
             if predicate(value):
                 return value
-            time.sleep(.15)
+            time.sleep(interval)
         raise RuntimeError("wait deadline: " + str(value)[:2000])
 
     def state(self, wanted):
@@ -126,11 +219,10 @@ class Acceptance:
         return query
 
     def dump(self):
-        remote = "/sdcard/s332-ui.xml"
-        self.adb("shell", "uiautomator", "dump", remote)
-        self.ui_dump_owned = True
-        raw = self.adb("exec-out", "cat", remote)
-        return raw, list(ET.fromstring(raw).iter("node"))
+        raw, root = self.transport.dump_ui()
+        if self.transport.ui_dump_owned:
+            self.ui_dump_owned = True
+        return raw, list(root.iter("node"))
 
     def tap(self, label):
         for _ in range(12):
@@ -139,29 +231,43 @@ class Acceptance:
                 if label not in (node.get("text"), node.get("content-desc")):
                     continue
                 x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
-                if node.get("enabled") == "true" and y2 - y1 >= 45 and 0 <= y1 and y2 <= 2300:
-                    self.adb("shell", "input", "tap", (x1 + x2) // 2, (y1 + y2) // 2)
+                if node.get("enabled") == "true" and y2 - y1 >= 45 and 100 <= y1 and y2 <= 2200:
+                    self.transport.click((x1 + x2) // 2, (y1 + y2) // 2)
                     return
-            self.adb("shell", "input", "swipe", 550, 1700, 550, 1000, 250)
+            self.transport.swipe(550, 1950, 550, 550, duration_s=0.14)
         raise RuntimeError("missing visible button " + label)
 
     def ui_query(self, label, history):
         # Existing scrolling scripts could begin below the controls and skip the
         # clipped result. Recreate only the Activity, then inspect actual bounds.
         self.action(fresh=True)
-        self.tap("Query history" if history else "Query health and flows")
+        button = "Query history" if history else "Query health and flows"
+        self.tap(button)
         description = "History result" if history else "Health and flow result"
-        for _ in range(12):
+        swipes = 0
+        retapped = False
+        tap_at = time.monotonic()
+        deadline = tap_at + 15.0
+        time.sleep(0.25)
+        while time.monotonic() < deadline:
             raw, nodes = self.dump()
             node = next((node for node in nodes if node.get("content-desc") == description), None)
             text = "" if node is None else node.get("text", "")
             if text and not text.startswith("Querying"):
                 (self.out / (label + "-ui.xml")).write_text(raw)
                 (self.out / (label + "-ui.txt")).write_text(text)
-                self.save(label + "-ui.png", self.adb("exec-out", "screencap", "-p", binary=True))
+                self.transport.screenshot(self.out / (label + "-ui.png"))
                 return text
             if node is None:
-                self.adb("shell", "input", "swipe", 550, 1700, 550, 1000, 250)
+                if swipes < 12:
+                    self.transport.swipe(550, 1950, 550, 550, duration_s=0.14)
+                    swipes += 1
+                    continue
+            elif not text and not retapped and time.monotonic() - tap_at >= 1.5:
+                retapped = True
+                self.tap(button)
+                tap_at = time.monotonic()
+            time.sleep(0.25)
         raise RuntimeError("query result not visible: " + description)
 
     def ui_history(self, label):
@@ -320,25 +426,23 @@ class Acceptance:
                     connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     connection.close()
 
+        started_at = time.monotonic()
+        fast_idle_ms = getattr(self.args, "fast_idle_ms", DEFAULT_FAST_IDLE_MS)
+        if fast_idle_ms != 0 and not (500 <= fast_idle_ms <= 30000):
+            raise ValueError(f"--fast-idle-ms must be 0 or in [500, 30000], got {fast_idle_ms}")
         try:
             self.shell("sh", "-c", shlex.quote("test ! -e files/observation/t27-test.enabled"))
+            if fast_idle_ms:
+                self.shell("sh", "-c", shlex.quote("test ! -e " + FAST_IDLE_SELECTOR))
             assert self.state("stopped")["mayBeActive"] == "false"
             self.original = {path: self.app(path, binary=True) for path in
                              ["files/observation/overall.json", "files/observation/overall.sqlite3",
                               "files/rule-configuration/rules.conf"]}
             if self.args.apk:
-                local_hash = hashlib.sha256(self.args.apk.read_bytes()).hexdigest()
-                print(f"apk.local.sha256={local_hash}", flush=True)
-                self.save("install.txt", self.adb("install", "-r", self.args.apk))
-                paths = self.adb("shell", "pm", "path", PKG).splitlines()
-                assert len(paths) == 1 and paths[0].startswith("package:"), paths
-                installed_path = paths[0].removeprefix("package:")
-                installed_hash = self.adb("shell", "sha256sum", shlex.quote(installed_path)).split()[0]
-                print(f"apk.device.sha256={installed_hash}", flush=True)
-                self.result["apk"] = dict(local_sha256=local_hash, device_sha256=installed_hash)
-                assert installed_hash == local_hash, f"installed APK differs: {installed_path}"
-            self.adb("shell", "input", "keyevent", "224")
-            self.adb("shell", "wm", "dismiss-keyguard")
+                self.result["apk"] = self.ensure_apk_installed(
+                    self.args.apk, force=getattr(self.args, "force_install", False)
+                )
+            self.adb("shell", "input keyevent 224; wm dismiss-keyguard")
             assert "uid=0" in self.shell("su", "-c", "id"), "KernelSU grant required"
             uid = int(self.shell("id", "-u").strip())
             for path in ["files/rule-configuration", "files/observation/t27-test"]:
@@ -349,6 +453,14 @@ class Acceptance:
             self.shell("mkdir", "-p", "files/rule-configuration", "files/observation/t27-test")
             self.shell("touch", "files/observation/t27-test.enabled")
             self.selector_owned = True
+            if fast_idle_ms:
+                if fast_idle_ms == DEFAULT_FAST_IDLE_MS:
+                    self.shell("touch", FAST_IDLE_SELECTOR)
+                else:
+                    self.adb("shell", "run-as", PKG, "sh", "-c",
+                             shlex.quote(f"printf '%d\\n' {int(fast_idle_ms)} > {FAST_IDLE_SELECTOR}"))
+                self.fast_idle_owned = True
+                self.result["fast_idle_ms"] = fast_idle_ms
             directory = self.out / "peer-http"
             directory.mkdir()
             peer = HttpPeer([endpoint], directory, time.monotonic() + 900, port=18080)
@@ -374,8 +486,8 @@ class Acceptance:
                 source = 57200 + index * 10
                 request = (f"GET /s332-{profile} HTTP/1.1\r\nHost: allowed.http.test\r\n\r\n").encode()
                 client_path = self.probe(profile + "-http", dict(endpoint=endpoint, source=source, port=18080,
-                    httpRequests=[request.hex()] * 16, httpSplit=[1] * 16, httpDelayMs=2000,
-                    httpTimeoutMs=1000, httpConnectDelayMs=1500 if profile == "vpn" else 0))
+                    httpRequests=[request.hex()] * 8, httpSplit=[1] * 8, httpDelayMs=500,
+                    httpTimeoutMs=600, httpConnectDelayMs=500 if profile == "vpn" else 0))
                 def named_flow():
                     query, row = self.selected_flow(profile + "-live", source)
                     names = row.get("target_names")
@@ -395,8 +507,8 @@ class Acceptance:
                 denied = ("GET /s332-denied HTTP/1.1\r\nHost: blocked.http.test\r\n\r\n"
                           "GET http://later.http.test/s332-later HTTP/1.1\r\n\r\n").encode()
                 denied_path = self.probe(profile + "-denied", dict(endpoint=endpoint, source=source + 1, port=18080,
-                    httpRequests=[denied.hex()], httpTimeoutMs=1000, httpHoldMs=500, httpGate=True,
-                    httpAfterMs=10000, httpConnectDelayMs=1500 if profile == "vpn" else 0))
+                    httpRequests=[denied.hex()], httpTimeoutMs=800, httpHoldMs=300, httpGate=True,
+                    httpAfterMs=1000, httpConnectDelayMs=500 if profile == "vpn" else 0))
                 denied_client = self.probe_result(denied_path, "http_done")
                 assert denied_client["httpResponses"][0]["status"] == "timeout", denied_client
                 denied_live, denied_flow = self.selected_flow(profile + "-denied-live", source + 1)
@@ -408,14 +520,17 @@ class Acceptance:
                 self.probe_result(denied_path)
                 # App UDP refusal can be a pre-Flow Blocked record, or a Flow
                 # after asynchronous VPN attribution. Preserve their true kind.
+                # pauseMs runs BEFORE each send: send step 0 immediately so the
+                # socket is live, pause 1500ms for async VPN UID attribution,
+                # then send step 1 while the flow is still active (< 2500ms).
                 blocked_path = self.probe(profile + "-blocked", dict(endpoint=endpoint, source=source + 2, port=44445,
-                    udpSteps=[{"send": "73333332", "pauseMs": 1500}, {"send": "73333332", "pauseMs": 1500}], udpTimeoutMs=300))
+                    udpSteps=[{"send": "73333332", "pauseMs": 0}, {"send": "73333332", "pauseMs": 1500}], udpTimeoutMs=250))
                 blocked_client = self.probe_result(blocked_path)
                 assert all(row["status"] == "timeout" for row in blocked_client["udpReplies"]), blocked_client
                 self.save(profile + "-blocked-result.json", blocked_client)
                 wire = f"{0x3320 + index:04x}" + "01000001000000000000076578616d706c6503636f6d0000010001"
                 dns_path = self.probe(profile + "-dns", dict(endpoint="1.1.1.1", source=source + 3, port=53,
-                    dnsQueries=[wire], dnsTimeoutMs=3000, dnsInitialDelayMs=3000))
+                    dnsQueries=[wire], dnsTimeoutMs=3000, dnsInitialDelayMs=500))
                 self.adb("shell", "input", "keyevent", "HOME")
                 self.state("running")
                 dns_client = self.probe_result(dns_path)
@@ -427,6 +542,8 @@ class Acceptance:
                 self.state("running")
                 def ended():
                     query = self.query(profile + "-ended")
+                    if query["consumer"]["overview"].get("blocked_active", 0) != 0:
+                        return None
                     rows = query["consumer"]["persistent"]["recent"]
                     return query if all(any(source_port in row["record"]["ports"]
                            and row["record"]["generation"] == generation
@@ -487,8 +604,10 @@ class Acceptance:
             for peer in self.peers:
                 peer.close()
             if not self.active and (self.original or self.moved or self.owned
-                                    or self.selector_owned or self.ui_dump_owned):
+                                    or self.selector_owned or self.fast_idle_owned or self.ui_dump_owned):
                 try:
+                    if self.fast_idle_owned:
+                        self.shell("rm", "-f", FAST_IDLE_SELECTOR)
                     if self.selector_owned:
                         self.shell("rm", "-f", "files/observation/t27-test.enabled")
                     for path, backup in reversed(self.moved):
@@ -504,6 +623,9 @@ class Acceptance:
                         directories_restored=True, final_state=self.state("stopped"))
                 except BaseException as error:
                     errors.append("restore " + repr(error))
+            if self._transport is not None:
+                self.result["transport"] = self._transport.stats()
+            self.result["elapsed_s"] = round(time.monotonic() - started_at, 3)
             if errors:
                 self.result.update(status="HOLD", cleanup_errors=errors)
             self.save("device-result.json", self.result)
@@ -514,13 +636,17 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--apk", type=Path, help="update an installed test app; default: reuse it")
+    parser.add_argument("--force-install", action="store_true",
+                        help="reinstall --apk even when installed base.apk SHA-256 already matches")
+    parser.add_argument("--fast-idle-ms", type=int, default=DEFAULT_FAST_IDLE_MS,
+                        help="debug-only VPP fast idle aging override in ms (0 disables; default: 2500)")
     parser.add_argument("--host-artifact", type=Path)
     parser.add_argument("--endpoint")
     parser.add_argument("--ui-only", action="store_true", help="read stopped validation UI without modifying configuration")
     args = parser.parse_args()
     if not args.ui_only and (not args.host_artifact or not args.endpoint):
         parser.error("full acceptance requires --host-artifact and --endpoint")
-    with device_lock(args.serial):
+    with signal_cleanup_guard(), device_lock(args.serial):
         test = Acceptance(args)
         if args.ui_only:
             assert test.state("stopped")["mayBeActive"] == "false"

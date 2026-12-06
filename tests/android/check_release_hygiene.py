@@ -48,6 +48,7 @@ JAVA_MARKERS = (
     "runtimeVpnFaultMode", "runtimeVpnFaultEvent", "handleVpnFaultEvent",
     "crashProductCoreOwnerProcess", "VPN_FAULT.CLOSE_TUN", "establish_null",
     "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", "SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY",
+    "SAKAMOTO_PRODUCT_DEBUG_FAST_IDLE_MS", "observation/debug-fast-idle-ms.enabled",
     "observation/t27-test.enabled", "observation/t27-test/overall.json",
     "observationOperation", "debug/traffic-probe.properties", "product-state/t13-sni-",
 )
@@ -62,6 +63,7 @@ PLUGIN_MARKERS = (
     "product root verdict-fault", "product root verdict-id-fault",
     "product tun fault", "product tun original-hold", "product tun return-hold",
     "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", "SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY",
+    "SAKAMOTO_PRODUCT_DEBUG_FAST_IDLE_MS",
     "s237 event=fault_input_capacity", "s237 event=fault_output_allocation",
     "SAKAMOTO_PRODUCT_VPN_HEV_TRACE", "s237 event=broker_reply",
     "s240 event=return_wire", "s298 event=write_wire",
@@ -72,6 +74,11 @@ PLUGIN_SYMBOLS = (
     "product_fragment_config_cli", "product_fragment_config_command",
     "product_fragment_handoff_capacity_cli", "product_fragment_handoff_capacity_command",
     "product_primary_misroute_cli", "product_packet_fragment_graph_init",
+    "product_flow_debug_fast_idle_override_us", "product_blocked_debug_fast_idle_override_us",
+)
+DEBUG_ONLY_EXPORTED_SYMBOLS = (
+    "product_flow_debug_fast_idle_override_us",
+    "product_blocked_debug_fast_idle_override_us",
 )
 REAL_ROOT_MARKER = b"s296 event=root_fault_transport_failed"
 # Rust stores the extension without the dot; Path::with_extension adds it.
@@ -92,7 +99,7 @@ def check_markers(payload, markers, *, present, label):
     print(f"{label}: {len(observed)}/{len(markers)} markers")
 
 
-def check_apk(apk, scratch, dexdump, *, debug):
+def check_apk(apk, scratch, dexdump, llvm_bin, *, debug):
     variant = "Debug" if debug else "Release"
     with ZipFile(apk) as archive:
         dex_files = sorted(name for name in archive.namelist()
@@ -142,6 +149,13 @@ def check_apk(apk, scratch, dexdump, *, debug):
     print(f"{variant} DEX hook invokes: {len(calls)}; normal health query present")
 
     check_markers(plugin, PLUGIN_MARKERS, present=debug, label=f"{variant} packaged VPP")
+    if not debug:
+        plugin_file = scratch / f"{variant.lower()}-{PLUGIN}"
+        plugin_file.write_bytes(plugin)
+        dynsyms = command(llvm_bin / "llvm-nm", "-D", "--defined-only", plugin_file)
+        leaked_dynsyms = [sym for sym in PLUGIN_SYMBOLS if sym in dynsyms]
+        assert not leaked_dynsyms, f"{variant} packaged VPP dynamic symbols: leaked {leaked_dynsyms}"
+        print(f"{variant} packaged VPP dynamic fault symbols: 0/{len(PLUGIN_SYMBOLS)}")
     assert REAL_ROOT_MARKER in plugin, f"{variant}: real Root fault reporting missing"
     assert (RUST_MARKER in rust) == debug, f"{variant}: unexpected Rust retention-sidecar state"
     print(f"{variant} Rust retention sidecar markers: {rust.count(RUST_MARKER)}")
@@ -153,6 +167,12 @@ def main():
     parser.add_argument("release_apk", type=Path)
     parser.add_argument("debug_apk", type=Path)
     parser.add_argument("release_symbols", type=Path, help="exact unstripped Release plugin")
+    parser.add_argument(
+        "--debug-symbols",
+        type=Path,
+        default=None,
+        help="optional unstripped Debug plugin to assert fast-aging symbols exist in Debug",
+    )
     parser.add_argument("--dexdump", type=Path, default=None)
     parser.add_argument("--llvm-bin", type=Path, default=None)
     args = parser.parse_args()
@@ -164,8 +184,8 @@ def main():
             args.llvm_bin = default_llvm_bin
     with TemporaryDirectory(prefix="sakamoto-release-hygiene-") as directory:
         scratch = Path(directory)
-        packaged = check_apk(args.release_apk, scratch, args.dexdump, debug=False)
-        check_apk(args.debug_apk, scratch, args.dexdump, debug=True)
+        packaged = check_apk(args.release_apk, scratch, args.dexdump, args.llvm_bin, debug=False)
+        debug_packaged = check_apk(args.debug_apk, scratch, args.dexdump, args.llvm_bin, debug=True)
         stripped = scratch / PLUGIN
         subprocess.run(
             [args.llvm_bin / "llvm-strip", "--strip-unneeded", "-o", stripped, args.release_symbols],
@@ -177,7 +197,23 @@ def main():
         assert not bad, f"Release native symbols: {bad}"
         disassembly = command(args.llvm_bin / "llvm-objdump", "-d", args.release_symbols)
         assert "product_vpn_tun_return_held" not in disassembly, "Release return-hold instruction"
-        print("Release VPP: exact APK match after strip; test symbols=0; return-hold calls=0")
+        for sym in DEBUG_ONLY_EXPORTED_SYMBOLS:
+            assert sym not in disassembly, f"Release fast-aging instruction: {sym}"
+        print("Release VPP: exact APK match after strip; test symbols=0; return-hold calls=0; fast-aging=0")
+        if args.debug_symbols is not None:
+            debug_stripped = scratch / f"debug-{PLUGIN}"
+            subprocess.run(
+                [args.llvm_bin / "llvm-strip", "--strip-unneeded", "-o", debug_stripped, args.debug_symbols],
+                check=True,
+            )
+            assert debug_stripped.read_bytes() == debug_packaged, "Debug symbols do not match the Debug APK plugin"
+            debug_syms = command(args.llvm_bin / "llvm-nm", "--defined-only", args.debug_symbols)
+            missing_debug = [sym for sym in DEBUG_ONLY_EXPORTED_SYMBOLS if sym not in debug_syms]
+            assert not missing_debug, f"Debug native fast-aging symbols missing: {missing_debug}"
+            print(
+                f"Debug VPP: exact APK match after strip; "
+                f"fast-aging symbols={len(DEBUG_ONLY_EXPORTED_SYMBOLS)}/{len(DEBUG_ONLY_EXPORTED_SYMBOLS)}"
+            )
 
 
 if __name__ == "__main__":
