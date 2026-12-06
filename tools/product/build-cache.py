@@ -13,7 +13,9 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -224,6 +226,234 @@ def lock_file_for_slot(cache_root: Path, slot: str) -> Path:
     return lock_path
 
 
+def _has_symlink_component(base: Path, target: Path) -> bool:
+    if base.is_symlink():
+        return True
+    try:
+        rel = target.relative_to(base)
+    except ValueError:
+        return target.is_symlink()
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _find_primary_checkout_root(repo_root: Path) -> Path | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--git-dir", "--git-common-dir"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    git_dir = Path(lines[0])
+    common_dir = Path(lines[1])
+    if not git_dir.is_absolute():
+        git_dir = repo_root / git_dir
+    if not common_dir.is_absolute():
+        common_dir = repo_root / common_dir
+    try:
+        git_dir_resolved = git_dir.resolve()
+        common_dir_resolved = common_dir.resolve()
+    except OSError:
+        return None
+    if git_dir_resolved == common_dir_resolved:
+        return None
+    if common_dir_resolved.name != ".git":
+        return None
+    primary_root = common_dir_resolved.parent
+    if primary_root == repo_root or not primary_root.is_dir():
+        return None
+    return primary_root
+
+
+def _cleanup_stale_seed_dirs(parent_dir: Path, leaf: str) -> None:
+    prefix = f".{leaf}.seed."
+    try:
+        entries = list(parent_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(prefix):
+            continue
+        if entry.is_symlink():
+            fail(f"refusing symlink build cache seed path: {entry}")
+        if entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
+def _open_primary_shared_lock_nb(primary_lock_path: Path) -> tuple[int | None, str]:
+    if primary_lock_path.is_symlink():
+        return None, "skipped_primary_symlink"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(primary_lock_path, flags)
+    except FileNotFoundError:
+        return None, "skipped_primary_missing"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "skipped_primary_symlink"
+        return None, "skipped_primary_invalid"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            os.close(fd)
+            return None, "skipped_primary_invalid"
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None, "skipped_primary_locked"
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return None, "skipped_primary_locked"
+        return None, "skipped_primary_invalid"
+    return fd, "ok"
+
+
+def _maybe_seed_cargo_slot(
+    repo_root: Path,
+    cache_root: Path,
+    slot: str,
+    slot_dir: Path,
+) -> tuple[str, str | None]:
+    if not slot.startswith("cargo/"):
+        return "not_applicable", None
+
+    parent_rel, leaf = slot.split("/", 1)
+    _cleanup_stale_seed_dirs(slot_dir.parent, leaf)
+
+    if os.environ.get("SAKAMOTO_DISABLE_WARM_CLONE") == "1":
+        return "skipped_disabled", None
+
+    default_cache_root = repo_root / "build-output" / ".cache-v2"
+    if cache_root != default_cache_root:
+        return "skipped_custom_cache_root", None
+
+    if slot_dir.is_symlink():
+        fail(f"refusing symlink build cache slot: {slot_dir}")
+    if slot_dir.exists():
+        if not slot_dir.is_dir():
+            fail(f"build cache slot is not a directory: {slot_dir}")
+        if any(slot_dir.iterdir()):
+            return "skipped_already_populated", None
+
+    primary_root = _find_primary_checkout_root(repo_root)
+    if primary_root is None:
+        return "skipped_not_worktree", None
+
+    primary_cache_root = primary_root / "build-output" / ".cache-v2"
+    primary_slot_dir = primary_cache_root / slot
+    primary_lock_path = primary_cache_root / parent_rel / f".{leaf}.lock"
+    primary_marker = primary_cache_root / CACHE_MARKER_NAME
+    primary_manifest = primary_slot_dir / MANIFEST_NAME
+
+    if (
+        _has_symlink_component(primary_root, primary_slot_dir)
+        or _has_symlink_component(primary_root, primary_lock_path)
+        or primary_marker.is_symlink()
+        or primary_manifest.is_symlink()
+    ):
+        return "skipped_primary_symlink", None
+
+    if not primary_slot_dir.is_dir() or not primary_marker.is_file():
+        return "skipped_primary_missing", None
+
+    try:
+        if primary_marker.read_text(encoding="utf-8").strip() != CACHE_SCHEMA:
+            return "skipped_primary_invalid", None
+    except OSError:
+        return "skipped_primary_invalid", None
+
+    primary_fd, lock_status = _open_primary_shared_lock_nb(primary_lock_path)
+    if primary_fd is None:
+        return lock_status, None
+
+    seed_dir = slot_dir.parent / f".{leaf}.seed.{os.getpid()}"
+    try:
+        if (
+            _has_symlink_component(primary_root, primary_slot_dir)
+            or primary_manifest.is_symlink()
+        ):
+            return "skipped_primary_symlink", None
+        if not primary_manifest.is_file():
+            return "skipped_primary_invalid", None
+
+        try:
+            primary_meta = json.loads(primary_manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return "skipped_primary_invalid", None
+
+        if (
+            not isinstance(primary_meta, dict)
+            or primary_meta.get("schema") != CACHE_SCHEMA
+            or primary_meta.get("slot") != slot
+        ):
+            return "skipped_primary_invalid", None
+
+        # Refuse if primary has an active/partial seed marker or no actual build artifacts.
+        try:
+            primary_entries = [p.name for p in primary_slot_dir.iterdir()]
+        except OSError:
+            return "skipped_primary_invalid", None
+        if any(name.startswith(f".{leaf}.seed.") for name in primary_entries):
+            return "skipped_primary_invalid", None
+        non_meta = [n for n in primary_entries if n not in (MANIFEST_NAME, ".cargo-lock")]
+        if not non_meta:
+            return "skipped_primary_empty", None
+
+        if seed_dir.is_symlink():
+            fail(f"refusing symlink build cache seed path: {seed_dir}")
+        if seed_dir.exists():
+            shutil.rmtree(seed_dir, ignore_errors=True)
+
+        cp_proc = subprocess.run(
+            ["cp", "-a", "--reflink=auto", "--", str(primary_slot_dir), str(seed_dir)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if cp_proc.returncode != 0:
+            shutil.rmtree(seed_dir, ignore_errors=True)
+            return "failed_copy", None
+
+        for strip_name in (MANIFEST_NAME, ".cargo-lock"):
+            strip_path = seed_dir / strip_name
+            if strip_path.is_symlink() or strip_path.is_file():
+                try:
+                    strip_path.unlink()
+                except OSError:
+                    pass
+
+        # Atomically replace non-existent or empty slot_dir so partial copy is never exposed.
+        os.rename(seed_dir, slot_dir)
+        return "seeded", str(primary_slot_dir)
+    except BaseException:
+        if seed_dir.exists() and not seed_dir.is_symlink():
+            shutil.rmtree(seed_dir, ignore_errors=True)
+        raise
+    finally:
+        try:
+            fcntl.flock(primary_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(primary_fd)
+
+
 def prepare_slot(
     repo_root: Path,
     cache_root: Path,
@@ -258,6 +488,11 @@ def prepare_slot(
     def _do_prepare() -> dict[str, object]:
         if slot_dir.is_symlink():
             fail(f"refusing symlink build cache slot: {slot_dir}")
+
+        seed_status, seeded_from = _maybe_seed_cargo_slot(
+            repo_root, cache_root, slot, slot_dir
+        )
+
         slot_dir.mkdir(parents=True, exist_ok=True)
         reject_symlinks_under(cache_root, slot_dir)
 
@@ -265,7 +500,7 @@ def prepare_slot(
         if manifest_path.is_symlink():
             fail(f"refusing symlink manifest: {manifest_path}")
 
-        state = "cold"
+        state = "seeded" if seed_status == "seeded" else "cold"
         if manifest_path.is_file():
             try:
                 existing = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -311,6 +546,8 @@ def prepare_slot(
             "lock_file": str(lock_path),
             "manifest": str(manifest_path),
             "state": state,
+            "seed_status": seed_status,
+            "seeded_from": seeded_from,
         }
 
     if lock_held:

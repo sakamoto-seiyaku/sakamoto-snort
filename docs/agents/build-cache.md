@@ -1,11 +1,15 @@
 # 编译缓存与空间
 
-## 编译（Build Cache v2）
+## 编译（Build Cache v2.1）
 
-- 使用 Android／Host Product builders 与两级共享编译缓存（Build Cache v2，`tools/product/build-cache.sh` / `tools/product/build-cache.py`）：
-  - **Tier 1（跨 worktree 共享对象缓存）**：有界 4 GiB 宿主机 `ccache`（`${XDG_CACHE_HOME:-$HOME/.cache}/sakamoto-snort/ccache`，可通过 `SAKAMOTO_CCACHE_DIR` 覆盖或 `SAKAMOTO_DISABLE_CCACHE=1` 禁用），跨 worktree 复用 C/C++ 编译单元。
-  - **Tier 2（按 checkout 隔离的命名槽位）**：位于 `<repo_root>/build-output/.cache-v2/`，按固定命名槽位管理并持有排他 `flock` 与单份 `flavor-manifest.json`（如 `cargo/host`、`host/vpp-native`、`android/arm64-production`、`android/arm64-debug-fault-hooks`、`apk/bytecode`、`android/vpp-stage`），不随发布目录变更而重建，避免多 worktree 共享同一 `CARGO_TARGET_DIR` 或 CMake 目录产生指纹乒乓。
-  - **工具链发现**：通过 `tools/product/toolchain-env.sh` 便携解析 Android SDK/NDK/build-tools、`android.jar` 与带 `ply` 的 Python 解释器；不硬编码机器路径，也不逐任务复制 SDK/NDK。
+- 使用 Android／Host Product builders 与两级共享编译缓存（Build Cache v2.1，`tools/product/build-cache.sh` / `tools/product/build-cache.py`）：
+  - **Tier 1（跨 worktree 共享对象缓存）**：
+    - 有界 4 GiB 宿主机 `ccache`（`${XDG_CACHE_HOME:-$HOME/.cache}/sakamoto-snort/ccache`，可通过 `SAKAMOTO_CCACHE_DIR` 覆盖或 `SAKAMOTO_DISABLE_CCACHE=1` 禁用），`product_configure_ccache` 自动导出 `CCACHE_BASEDIR`、`CCACHE_NOHASHDIR=1` 与 `hash_dir=false`，跨 worktree 复用 C/C++ 编译单元。
+    - 有界 8 GiB 宿主机 `sccache`（`${XDG_CACHE_HOME:-$HOME/.cache}/sakamoto-snort/sccache`，可通过 `SAKAMOTO_SCCACHE_DIR` / `SAKAMOTO_SCCACHE_MAX_SIZE` 覆盖或 `SAKAMOTO_DISABLE_SCCACHE=1` 禁用），打开 `cargo/*` 槽位时自动导出 `RUSTC_WRAPPER` 与 `CARGO_INCREMENTAL=0`（未安装时无感降级）。
+  - **Tier 2（按 checkout 隔离的命名槽位与热目标克隆）**：位于 `<repo_root>/build-output/.cache-v2/`，按固定命名槽位管理并持有排他 `flock` 与单份 `flavor-manifest.json`（如 `cargo/host`、`cargo/android-arm64`、`cargo/deb-debian13`、`cargo/deb-ubuntu2604`、`host/vpp-native`、`android/arm64-production`、`android/arm64-debug-fault-hooks`、`apk/bytecode`、`android/vpp-stage`），不随发布目录变更而重建，避免多 worktree 共享同一 `CARGO_TARGET_DIR` 或 CMake 目录产生指纹乒乓。二级 worktree 首次打开空 `cargo/*` 槽位时，在主 checkout 对应槽位持有非阻塞共享 `flock` 下经 `cp -a --reflink=auto` 拷贝到 `.seed.<pid>` 后原子 rename 完成热克隆（可通过 `SAKAMOTO_DISABLE_WARM_CLONE=1` 关闭；主槽位加锁、符号链接或元数据无效时自动拒绝并回退冷初始化）。
+  - **Cargo 开发构建与链接加速**：根 `Cargo.toml` 通过 `[profile.dev.package."*"] debug = 0` 削减第三方依赖调试信息体积；`tools/product/toolchain-env.sh` 在检测到宿主机 `mold` 与 `clang` 时按目标三元组动态启用 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` 与 `-C link-arg=-fuse-ld=mold`（可通过 `SAKAMOTO_DISABLE_MOLD=1` 关闭；不影响容器／交叉编译且不注入破坏 `sccache` 的 worktree 路径重映射）。
+  - **并行零拷贝双发行版 DEB 构建**：`packaging/deb/docker-build-and-verify.sh` 使用只读宿主机 `CARGO_HOME` 符号链接（免拷贝 `registry`/`git`）、非 root `-u "$(id -u):$(id -g)"`、静态宿主机 `sccache` + 共享 `SCCACHE_DIR` 与持久 `cargo/deb-<distro>` 槽位，多发行版默认 `--parallel` 并行构建与容器验收（可用 `--serial` 回退串行）。
+  - **工具链发现**：通过 `tools/product/toolchain-env.sh` 便携解析 Android SDK/NDK/build-tools、`android.jar`、带 `ply` 的 Python 解释器及 Rust `sccache`/`mold` 环境；不硬编码机器路径，也不逐任务复制 SDK/NDK。
   - **Host 回归树**：复用 `build-output/host-tests` 与 `cargo/host` 缓存槽，通过单一入口 `tests/run-core-regression.sh --host` 运行离线 Rust workspace、原生 C/CTest 及宿主机 Python 契约套件。
 - 缓存按 checkout、槽位、平台／ABI／API、工具链与 VPP 身份隔离；不以完整业务源码身份或发布路径分键。源文件、生成头和选项变化交由 Ninja／Cargo 跟踪，缓存命中不跳过现有输入与产物校验。
 - 只构建受影响目标；不例行 `cargo clean`、`--clean-first` 或删除缓存。冷构建仅用于明确的失效诊断／隔离测试，限定目录并说明原因。

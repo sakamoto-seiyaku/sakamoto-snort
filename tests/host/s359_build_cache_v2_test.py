@@ -2,6 +2,7 @@
 """SAKAMOTO-359 contract tests: portable toolchain, two-tier cache v2,
 incremental build.rs, deterministic APK bytecode cache, and atomic publish.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -487,7 +488,8 @@ touch "{acquired}"
         if shutil.which("ccache"):
             res = run_bash(
                 f'source "{BUILD_CACHE_SH}" && product_configure_ccache && '
-                'printf "LAUNCHER=%s\nDIR=%s\n" "$SAKAMOTO_CCACHE_LAUNCHER" "$CCACHE_DIR"',
+                'printf "LAUNCHER=%s\\nDIR=%s\\nBASEDIR=%s\\nNOHASHDIR=%s\\n" '
+                '"$SAKAMOTO_CCACHE_LAUNCHER" "$CCACHE_DIR" "${CCACHE_BASEDIR:-}" "${CCACHE_NOHASHDIR:-}"',
                 env=env,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -495,6 +497,8 @@ touch "{acquired}"
             self.assertTrue(kv["LAUNCHER"].endswith("ccache"))
             ccache_dir = Path(kv["DIR"])
             self.assertEqual(ccache_dir, xdg_cache / "sakamoto-snort/ccache")
+            self.assertEqual(Path(kv["BASEDIR"]).resolve(), ROOT.resolve())
+            self.assertEqual(kv["NOHASHDIR"], "1")
             conf = (ccache_dir / "ccache.conf").read_text()
             self.assertIn("max_size = 4.0G" if "4.0G" in conf else "max_size = 4G", conf)
             self.assertIn("compression = true", conf)
@@ -647,6 +651,271 @@ touch "{acquired}"
         self.assertIn(".cache-v2/cargo/deb-", script)
         self.assertNotIn("product-build-cache/deb-cargo", script)
         self.assertIn('VERSION="0.1.0~preview"', script)
+        # v2.1 zero-copy symlinks, non-root execution, static sccache mount, parallel/serial control.
+        self.assertNotIn("cp -a /host-cargo/", script)
+        self.assertIn("ln -s /host-cargo/registry /tmp/cargo-home/registry", script)
+        self.assertIn('-u "$(id -u):$(id -g)"', script)
+        self.assertIn("/opt/sccache/sccache", script)
+        self.assertIn("--parallel", script)
+        self.assertIn("--serial", script)
+
+    def test_tier1_sccache_and_mold_env_configuration(self):
+        xdg_cache = self.repo.parent / "xdg-cache-rust"
+        fake_bin = self.repo.parent / "fake-rust-tools"
+        make_executable(fake_bin / "sccache", "#!/bin/sh\necho 'sccache 0.21.0'\n")
+        make_executable(fake_bin / "mold", "#!/bin/sh\nexit 0\n")
+        make_executable(fake_bin / "clang", "#!/bin/sh\nexit 0\n")
+
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(
+                (
+                    "SCCACHE_",
+                    "SAKAMOTO_SCCACHE_",
+                    "SAKAMOTO_DISABLE_SCCACHE",
+                    "SAKAMOTO_DISABLE_MOLD",
+                    "RUSTC_WRAPPER",
+                    "CARGO_INCREMENTAL",
+                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_",
+                    "RUSTFLAGS",
+                )
+            )
+        }
+        base_env["XDG_CACHE_HOME"] = str(xdg_cache)
+        base_env["PATH"] = f"{fake_bin}:{base_env['PATH']}"
+
+        res = run_bash(
+            f'source "{TOOLCHAIN_SH}" && sakamoto_configure_rust_build_env host && '
+            'printf "WRAPPER=%s\\nDIR=%s\\nMAX=%s\\nINC=%s\\nLINKER=%s\\nFLAGS=%s\\n" '
+            '"${RUSTC_WRAPPER:-}" "${SCCACHE_DIR:-}" "${SCCACHE_CACHE_SIZE:-}" '
+            '"${CARGO_INCREMENTAL:-}" "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" '
+            '"${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"',
+            env=base_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        kv = dict(line.split("=", 1) for line in res.stdout.strip().splitlines())
+        self.assertEqual(kv["WRAPPER"], str(fake_bin / "sccache"))
+        self.assertEqual(Path(kv["DIR"]), xdg_cache / "sakamoto-snort/sccache")
+        self.assertEqual(kv["MAX"], "8G")
+        self.assertEqual(kv["INC"], "0")
+        self.assertEqual(kv["LINKER"], str(fake_bin / "clang"))
+        self.assertIn("-fuse-ld=mold", kv["FLAGS"])
+        self.assertNotIn("--remap-path-prefix", kv["FLAGS"])
+
+        # Cross target configures sccache without host mold flags.
+        res_cross = run_bash(
+            f'source "{TOOLCHAIN_SH}" && sakamoto_configure_rust_build_env cross && '
+            'printf "WRAPPER=%s\\nLINKER=%s\\nFLAGS=%s\\n" '
+            '"${RUSTC_WRAPPER:-}" "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" '
+            '"${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"',
+            env=base_env,
+        )
+        self.assertEqual(res_cross.returncode, 0, res_cross.stderr)
+        kv_cross = dict(line.split("=", 1) for line in res_cross.stdout.strip().splitlines())
+        self.assertEqual(kv_cross["WRAPPER"], str(fake_bin / "sccache"))
+        self.assertEqual(kv_cross["LINKER"], "")
+        self.assertEqual(kv_cross["FLAGS"], "")
+
+        # Explicit opt-outs disable sccache and mold cleanly.
+        env_dis = dict(base_env)
+        env_dis["SAKAMOTO_DISABLE_SCCACHE"] = "1"
+        env_dis["SAKAMOTO_DISABLE_MOLD"] = "1"
+        env_dis["RUSTC_WRAPPER"] = str(fake_bin / "sccache")
+        res_dis = run_bash(
+            f'source "{TOOLCHAIN_SH}" && sakamoto_configure_rust_build_env host && '
+            'printf "WRAPPER=%s\\nLINKER=%s\\nFLAGS=%s\\n" '
+            '"${RUSTC_WRAPPER:-}" "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" '
+            '"${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"',
+            env=env_dis,
+        )
+        self.assertEqual(res_dis.returncode, 0, res_dis.stderr)
+        kv_dis = dict(line.split("=", 1) for line in res_dis.stdout.strip().splitlines())
+        self.assertEqual(kv_dis["WRAPPER"], "")
+        self.assertEqual(kv_dis["LINKER"], "")
+        self.assertEqual(kv_dis["FLAGS"], "")
+
+        # Missing sccache/mold on PATH and read-only cache dir degrade gracefully.
+        empty_bin = self.repo.parent / "no-rust-accel-bin"
+        empty_bin.mkdir()
+        for tool in ("bash", "mkdir", "rm", "uname"):
+            found = shutil.which(tool)
+            if found:
+                (empty_bin / tool).symlink_to(found)
+        env_missing = dict(base_env)
+        env_missing["PATH"] = str(empty_bin)
+        res_missing = run_bash(
+            f'source "{TOOLCHAIN_SH}" && sakamoto_configure_rust_build_env host && '
+            'printf "WRAPPER=%s\\nFLAGS=%s\\n" "${RUSTC_WRAPPER:-}" '
+            '"${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"',
+            env=env_missing,
+        )
+        self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
+        kv_missing = dict(line.split("=", 1) for line in res_missing.stdout.strip().splitlines())
+        self.assertEqual(kv_missing["WRAPPER"], "")
+        self.assertEqual(kv_missing["FLAGS"], "")
+
+        ro_cache = self.repo.parent / "ro-sccache-xdg"
+        ro_cache.mkdir()
+        ro_cache.chmod(0o555)
+        env_ro = dict(base_env)
+        env_ro["XDG_CACHE_HOME"] = str(ro_cache)
+        res_ro = run_bash(
+            f'source "{TOOLCHAIN_SH}" && sakamoto_configure_sccache && '
+            'printf "WRAPPER=%s\\n" "${RUSTC_WRAPPER:-}"',
+            env=env_ro,
+        )
+        self.assertEqual(res_ro.returncode, 0, res_ro.stderr)
+        self.assertEqual(res_ro.stdout.strip(), "WRAPPER=")
+
+    def test_warm_cargo_target_clone_and_refusals(self):
+        git_primary = self.repo.parent / "git-primary"
+        git_secondary = self.repo.parent / "git-secondary"
+        git_primary.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(git_primary), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(git_primary), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(git_primary), check=True)
+        (git_primary / "README.md").write_text("seed\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(git_primary), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(git_primary), check=True)
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "-b", "wt-test", str(git_secondary)],
+            cwd=str(git_primary),
+            check=True,
+        )
+
+        def open_slot(repo_dir, slot, inputs, *, extra_env=None):
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("SAKAMOTO_DISABLE_WARM_CLONE", "SAKAMOTO_PRODUCT_BUILD_CACHE_DIR")
+            }
+            if extra_env:
+                env.update(extra_env)
+            cmd = [
+                "python3",
+                "-B",
+                str(BUILD_CACHE_PY),
+                "--repo-root",
+                str(repo_dir),
+                "--slot",
+                slot,
+            ]
+            for k, v in inputs.items():
+                cmd += ["--input", f"{k}={v}"]
+            return subprocess.run(cmd, env=env, text=True, capture_output=True)
+
+        # 1. Populate warm primary cargo/host slot.
+        prim_res = open_slot(git_primary, "cargo/host", {"profile": "primary"})
+        self.assertEqual(prim_res.returncode, 0, prim_res.stderr)
+        prim_data = json.loads(prim_res.stdout)
+        self.assertEqual(prim_data["seed_status"], "skipped_not_worktree")
+        prim_slot = Path(prim_data["build_dir"])
+        (prim_slot / "debug/deps").mkdir(parents=True)
+        (prim_slot / "debug/deps/libwarm_dep.rlib").write_bytes(b"WARM-RLIB")
+        (prim_slot / ".cargo-lock").write_text("stale-lock\n", encoding="utf-8")
+
+        # Leave a stale partial seed dir in secondary to verify cleanup before atomic seed.
+        sec_cargo_parent = git_secondary / "build-output/.cache-v2/cargo"
+        stale_seed = sec_cargo_parent / ".host.seed.99999"
+        stale_seed.mkdir(parents=True)
+        (stale_seed / "partial.tmp").write_text("partial\n", encoding="utf-8")
+        (git_secondary / "build-output/.cache-v2/.sakamoto-product-build-cache").write_text(
+            "sakamoto-product-build-cache/v2\n", encoding="utf-8"
+        )
+
+        # 2. Secondary worktree opens empty cargo/host -> atomically seeded via cp -a!
+        sec_res = open_slot(git_secondary, "cargo/host", {"profile": "secondary"})
+        self.assertEqual(sec_res.returncode, 0, sec_res.stderr)
+        sec_data = json.loads(sec_res.stdout)
+        self.assertEqual(sec_data["state"], "seeded")
+        self.assertEqual(sec_data["seed_status"], "seeded")
+        self.assertEqual(sec_data["seeded_from"], str(prim_slot))
+        sec_slot = Path(sec_data["build_dir"])
+        self.assertEqual((sec_slot / "debug/deps/libwarm_dep.rlib").read_bytes(), b"WARM-RLIB")
+        self.assertFalse((sec_slot / ".cargo-lock").exists())
+        self.assertFalse(stale_seed.exists())
+        self.assertEqual(list(sec_cargo_parent.glob(".host.seed.*")), [])
+        sec_manifest = json.loads((sec_slot / "flavor-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(sec_manifest["inputs"], {"profile": "secondary"})
+
+        # 3. Subsequent open on secondary is hot and does NOT overwrite secondary artifacts.
+        (sec_slot / "debug/deps/libwarm_dep.rlib").write_bytes(b"SECONDARY-MOD")
+        sec_hot = json.loads(open_slot(git_secondary, "cargo/host", {"profile": "secondary"}).stdout)
+        self.assertEqual(sec_hot["state"], "hot")
+        self.assertEqual(sec_hot["seed_status"], "skipped_already_populated")
+        self.assertEqual((sec_slot / "debug/deps/libwarm_dep.rlib").read_bytes(), b"SECONDARY-MOD")
+
+        # 4. Primary lock contention refuses without blocking.
+        prim_and = json.loads(open_slot(git_primary, "cargo/android-arm64", {"abi": "arm64"}).stdout)
+        prim_and_slot = Path(prim_and["build_dir"])
+        (prim_and_slot / "release").mkdir(parents=True)
+        (prim_and_slot / "release/libcore.so").write_bytes(b"ELF")
+        lock_ready = self.repo.parent / "prim-lock-ready"
+        lock_release = self.repo.parent / "prim-lock-release"
+        holder = subprocess.Popen(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                f'exec 9>"{prim_and["lock_file"]}" && flock -x 9 && touch "{lock_ready}" && '
+                f'while [[ ! -e "{lock_release}" ]]; do sleep 0.05; done',
+            ]
+        )
+        try:
+            deadline = time.time() + 5
+            while not lock_ready.exists() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(lock_ready.exists())
+            t0 = time.monotonic()
+            locked_res = open_slot(git_secondary, "cargo/android-arm64", {"abi": "arm64"})
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.5, "warm clone blocked on locked primary slot")
+            self.assertEqual(locked_res.returncode, 0, locked_res.stderr)
+            locked_data = json.loads(locked_res.stdout)
+            self.assertEqual(locked_data["state"], "cold")
+            self.assertEqual(locked_data["seed_status"], "skipped_primary_locked")
+            self.assertFalse((Path(locked_data["build_dir"]) / "release/libcore.so").exists())
+        finally:
+            lock_release.touch()
+            holder.wait(timeout=5)
+
+        # 5. Symlinked primary slot must be refused safely without following symlink.
+        prim_deb13 = json.loads(open_slot(git_primary, "cargo/deb-debian13", {"distro": "debian13"}).stdout)
+        prim_deb13_slot = Path(prim_deb13["build_dir"])
+        shutil.rmtree(prim_deb13_slot)
+        decoy_dir = self.repo.parent / "decoy-primary-slot"
+        decoy_dir.mkdir()
+        (decoy_dir / "secret.txt").write_text("do-not-copy\n", encoding="utf-8")
+        prim_deb13_slot.symlink_to(decoy_dir, target_is_directory=True)
+        sym_res = open_slot(git_secondary, "cargo/deb-debian13", {"distro": "debian13"})
+        self.assertEqual(sym_res.returncode, 0, sym_res.stderr)
+        sym_data = json.loads(sym_res.stdout)
+        self.assertEqual(sym_data["state"], "cold")
+        self.assertEqual(sym_data["seed_status"], "skipped_primary_symlink")
+        self.assertFalse((Path(sym_data["build_dir"]) / "secret.txt").exists())
+
+        # 6. Corrupt/invalid primary manifest must be refused cleanly.
+        prim_ubu = json.loads(open_slot(git_primary, "cargo/deb-ubuntu2604", {"distro": "ubuntu2604"}).stdout)
+        prim_ubu_slot = Path(prim_ubu["build_dir"])
+        (prim_ubu_slot / "release").mkdir(parents=True)
+        (prim_ubu_slot / "release/bin").write_bytes(b"ELF")
+        (prim_ubu_slot / "flavor-manifest.json").write_text("{corrupt-json", encoding="utf-8")
+        inv_res = open_slot(git_secondary, "cargo/deb-ubuntu2604", {"distro": "ubuntu2604"})
+        self.assertEqual(inv_res.returncode, 0, inv_res.stderr)
+        inv_data = json.loads(inv_res.stdout)
+        self.assertEqual(inv_data["state"], "cold")
+        self.assertEqual(inv_data["seed_status"], "skipped_primary_invalid")
+        self.assertFalse((Path(inv_data["build_dir"]) / "release/bin").exists())
+
+        # 7. Symlinked partial seed path inside secondary checkout must fail closed!
+        evil_seed = sec_cargo_parent / ".host.seed.evil"
+        evil_seed.symlink_to(decoy_dir, target_is_directory=True)
+        evil_res = open_slot(git_secondary, "cargo/host", {"profile": "secondary"})
+        self.assertNotEqual(evil_res.returncode, 0)
+        self.assertIn("symlink", evil_res.stderr.lower())
+        evil_seed.unlink()
 
 
 class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
@@ -658,75 +927,134 @@ class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_build_rs_rerun_if_changed_triggers_rebuild_on_private_header_touch(self):
-        target_dir = self.tmp_path / "cargo-host-target"
-        env = dict(os.environ)
-        env["CARGO_TARGET_DIR"] = str(target_dir)
-
-        # First compile using offline + locked.
-        first = subprocess.run(
-            ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core"],
-            cwd=str(ROOT),
-            env=env,
+        # Reuse the checkout's v2 cargo/host slot (with sccache + mold + warm-clone) under
+        # its slot flock so this contract runs in <=5s while still proving real build.rs
+        # rerun-if-changed emission, Fresh no-op check, and private-header touch rebuild.
+        init_proc = subprocess.run(
+            [
+                "python3",
+                "-B",
+                str(BUILD_CACHE_PY),
+                "--repo-root",
+                str(ROOT),
+                "--slot",
+                "cargo/host",
+                "--init-lock-only",
+            ],
             text=True,
             capture_output=True,
+            check=True,
         )
-        self.assertEqual(first.returncode, 0, first.stderr)
-
-        # Verify build.rs actually emitted rerun-if-changed for C sources & private headers.
-        outputs = list(target_dir.glob("debug/build/sakamoto-product-core-*/output"))
-        self.assertTrue(outputs, "expected cargo build-script output file")
-        emitted = "\n".join(p.read_text(encoding="utf-8") for p in outputs)
-        for required_rel in (
-            "src/product/native/product_observation_transport.c",
-            "src/product/native/sakamoto_product_vapi.c",
-            "src/product/native/product_client_heap.h",
-            "src/product/native/sakamoto_product_status.h",
-            "src/product/include/sakamoto_product_limits.h",
-            "src/product/include/sakamoto_product_abi.h",
-            "src/product/include/sakamoto_product_rule_config.h",
-        ):
-            self.assertIn(
-                f"cargo:rerun-if-changed=",
-                emitted,
-            )
-            self.assertIn(
-                required_rel,
-                emitted,
-                f"build.rs did not emit rerun-if-changed for {required_rel}",
-            )
-
-        # Second check with nothing touched must be Fresh (no rebuild).
-        second = subprocess.run(
-            ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core", "-vv"],
-            cwd=str(ROOT),
-            env=env,
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertNotIn("Running `", second.stderr)
-
-        # Touch a private header (restore exact timestamps in finally) and verify Cargo rebuilds!
-        private_header = ROOT / "src/product/native/product_client_heap.h"
-        orig_stat = private_header.stat()
+        lock_file = Path(json.loads(init_proc.stdout)["lock_file"])
+        lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            future_ns = max(orig_stat.st_mtime_ns, time.time_ns()) + 3_000_000_000
-            os.utime(private_header, ns=(orig_stat.st_atime_ns, future_ns))
-            third = subprocess.run(
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            prep_proc = subprocess.run(
+                [
+                    "python3",
+                    "-B",
+                    str(BUILD_CACHE_PY),
+                    "--repo-root",
+                    str(ROOT),
+                    "--slot",
+                    "cargo/host",
+                    "--lock-held",
+                    "--input",
+                    "profile=host-regression",
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            target_dir = Path(json.loads(prep_proc.stdout)["build_dir"])
+            env = dict(os.environ)
+            env["CARGO_TARGET_DIR"] = str(target_dir)
+            rust_env_proc = run_bash(
+                f'source "{TOOLCHAIN_SH}" && sakamoto_configure_rust_build_env host && '
+                'printf "RUSTC_WRAPPER=%s\\nSCCACHE_DIR=%s\\nSCCACHE_CACHE_SIZE=%s\\n'
+                'CARGO_INCREMENTAL=%s\\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=%s\\n'
+                'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=%s\\n" '
+                '"${RUSTC_WRAPPER:-}" "${SCCACHE_DIR:-}" "${SCCACHE_CACHE_SIZE:-}" '
+                '"${CARGO_INCREMENTAL:-}" "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" '
+                '"${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"',
+                env=env,
+                check=True,
+            )
+            for line in rust_env_proc.stdout.splitlines():
+                key, _, val = line.partition("=")
+                if val:
+                    env[key] = val
+
+            # First compile using offline + locked.
+            first = subprocess.run(
+                ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core"],
+                cwd=str(ROOT),
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(first.returncode, 0, first.stderr)
+
+            # Verify build.rs actually emitted rerun-if-changed for C sources & private headers.
+            outputs = list(target_dir.glob("debug/build/sakamoto-product-core-*/output"))
+            self.assertTrue(outputs, "expected cargo build-script output file")
+            emitted = "\n".join(p.read_text(encoding="utf-8") for p in outputs)
+            for required_rel in (
+                "src/product/native/product_observation_transport.c",
+                "src/product/native/sakamoto_product_vapi.c",
+                "src/product/native/product_client_heap.h",
+                "src/product/native/sakamoto_product_status.h",
+                "src/product/include/sakamoto_product_limits.h",
+                "src/product/include/sakamoto_product_abi.h",
+                "src/product/include/sakamoto_product_rule_config.h",
+            ):
+                self.assertIn(
+                    f"cargo:rerun-if-changed=",
+                    emitted,
+                )
+                self.assertIn(
+                    required_rel,
+                    emitted,
+                    f"build.rs did not emit rerun-if-changed for {required_rel}",
+                )
+
+            # Second check with nothing touched must be Fresh (no rebuild).
+            second = subprocess.run(
                 ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core", "-vv"],
                 cwd=str(ROOT),
                 env=env,
                 text=True,
                 capture_output=True,
             )
-            self.assertEqual(third.returncode, 0, third.stderr)
-            self.assertIn(
-                "Compiling sakamoto-product-core",
-                third.stderr,
-                "touching private header did not trigger sakamoto-product-core rebuild",
-            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertNotIn("Running `", second.stderr)
+
+            # Touch a private header (restore exact timestamps in finally) and verify Cargo rebuilds!
+            private_header = ROOT / "src/product/native/product_client_heap.h"
+            orig_stat = private_header.stat()
+            try:
+                future_ns = max(orig_stat.st_mtime_ns, time.time_ns()) + 3_000_000_000
+                os.utime(private_header, ns=(orig_stat.st_atime_ns, future_ns))
+                third = subprocess.run(
+                    ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core", "-vv"],
+                    cwd=str(ROOT),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(third.returncode, 0, third.stderr)
+                self.assertIn(
+                    "Compiling sakamoto-product-core",
+                    third.stderr,
+                    "touching private header did not trigger sakamoto-product-core rebuild",
+                )
+            finally:
+                os.utime(private_header, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
         finally:
-            os.utime(private_header, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     def test_build_debug_apk_dry_run_zero_mutation(self):
         script = ROOT / "app/android-runtime/scripts/build-debug-apk.sh"
