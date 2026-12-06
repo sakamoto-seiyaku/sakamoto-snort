@@ -131,10 +131,13 @@ class S59ZeroBytecodeContractTest(unittest.TestCase):
             p for d in watched_dirs for p in d.rglob("*")
             if p.name == "__pycache__" or p.suffix == ".pyc"
         }
+        env_without_pyc_flag = {
+            k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"
+        }
         proc = subprocess.run(
             ["bash", str(S59_CONTRACT)],
             cwd=str(ROOT),
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            env=env_without_pyc_flag,
             text=True,
             capture_output=True,
         )
@@ -242,6 +245,17 @@ class ReadOnlyHostDiagnosticsTest(unittest.TestCase):
                 )
                 self.assertEqual(query.returncode, 2)
                 self.assertNotIn("cannot create product build-output", query.stderr)
+
+                stop = subprocess.run(
+                    ["bash", str(tools_dir / "stop-host-vpp.sh")],
+                    cwd=str(fake_repo),
+                    env=clean_env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(stop.returncode, 2)
+                self.assertIn("runtime directory is missing", stop.stderr)
+                self.assertNotIn("cannot create product build-output", stop.stderr)
             finally:
                 fake_repo.chmod(0o755)
 
@@ -249,7 +263,7 @@ class ReadOnlyHostDiagnosticsTest(unittest.TestCase):
             outside = Path(tmp) / "outside"
             outside.mkdir()
             (fake_repo / "build-output").symlink_to(outside, target_is_directory=True)
-            for helper in ("host-residue-check.sh", "query-host-vpp.sh"):
+            for helper in ("host-residue-check.sh", "query-host-vpp.sh", "stop-host-vpp.sh"):
                 proc = subprocess.run(
                     ["bash", str(tools_dir / helper)],
                     cwd=str(fake_repo),

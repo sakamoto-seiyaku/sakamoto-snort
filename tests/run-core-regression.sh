@@ -110,7 +110,7 @@ for cand in candidates:
         resolved = cand.resolve(strict=True)
     except OSError:
         continue
-    if len(str(resolved)) > max_base_len:
+    if len(str(resolved)) + 12 > max_base_len:
         continue
     if not ancestors_trusted(resolved) or not writable(resolved):
         continue
@@ -125,10 +125,22 @@ raise SystemExit(
 PY
 }
 
+host_ephemeral_tmpdir=""
+
+cleanup_host_run() {
+    if declare -F product_close_build_cache >/dev/null 2>&1; then
+        product_close_build_cache || true
+    fi
+    if [[ -n "${host_ephemeral_tmpdir:-}" && -d "$host_ephemeral_tmpdir" ]]; then
+        rm -rf -- "$host_ephemeral_tmpdir" || true
+        host_ephemeral_tmpdir=""
+    fi
+}
+
 run_host() {
     local repo_root="$PWD"
     local lock_fd
-    local tmp_mode="" tmp_dir="" ephemeral_tmpdir=""
+    local tmp_spec="" tmp_mode="" tmp_dir=""
     local cargo_target_dir=""
     local -a cmake_gen_args=()
 
@@ -139,13 +151,9 @@ run_host() {
     # shellcheck source=tools/product/build-cache.sh
     source "$repo_root/tools/product/build-cache.sh"
 
-    cleanup_host_run() {
-        product_close_build_cache || true
-        if [[ -n "${ephemeral_tmpdir:-}" && -d "$ephemeral_tmpdir" ]]; then
-            rm -rf -- "$ephemeral_tmpdir" || true
-        fi
-    }
-    trap cleanup_host_run RETURN
+    trap cleanup_host_run EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     product_configure_ccache
     if [[ ! -f "$host_build/CMakeCache.txt" ]]; then
@@ -158,9 +166,10 @@ run_host() {
     fi
     require_host_assertions
 
-    IFS=$'\t' read -r tmp_mode tmp_dir < <(resolve_trusted_tmpdir)
+    tmp_spec="$(resolve_trusted_tmpdir)"
+    IFS=$'\t' read -r tmp_mode tmp_dir <<< "$tmp_spec"
     if [[ "$tmp_mode" == "EPHEMERAL" ]]; then
-        ephemeral_tmpdir="$tmp_dir"
+        host_ephemeral_tmpdir="$tmp_dir"
     fi
     export TMPDIR="$tmp_dir"
 

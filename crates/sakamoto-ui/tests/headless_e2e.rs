@@ -15,7 +15,7 @@ use sakamoto_ui::{PlatformMode, UiConfig};
 use serde_json::{json, Value};
 use std::fs;
 use std::net::IpAddr;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,8 +60,10 @@ fn make_trusted_test_dir() -> PathBuf {
     let pid = std::process::id();
     let root = std::env::temp_dir().join(format!("s338-ui-{pid}-{seq}"));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("create test socket dir");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).ok();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .expect("create test socket dir");
     fs::canonicalize(&root).expect("canonicalize test socket dir")
 }
 

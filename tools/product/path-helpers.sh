@@ -154,69 +154,29 @@ product_prepare_build_output() {
   product_require_config_safe_path "$canonical" || return
 }
 
-product_validate_product_root() {
+_product_validate_product_root_common() {
   local raw="$1"
   local kind="$2"
-  local build_output canonical base name
-  if [[ ! -d "$repo_root/build-output" || -L "$repo_root/build-output" ]]; then
-    product_path_error "product build-output directory is missing or unsafe"
-    return 2
-  fi
-  if ! base="$(realpath -e -- "$repo_root")"; then
-    product_path_error "repository root cannot be canonicalized"
-    return 2
-  fi
-  build_output="$base/build-output"
-  if ! base="$(realpath -e -- "$repo_root/build-output")" ||
-     [[ "$base" != "$build_output" ]]; then
-    product_path_error "product build-output resolves outside this checkout"
-    return 2
-  fi
-  canonical="$(product_canonical_for_write "$raw")" || return
-  if [[ "$canonical" == "$build_output" || "$canonical" != "$build_output/"* ]]; then
-    product_path_error "product $kind must stay below $build_output: $raw"
-    return 2
-  fi
-  if [[ -L "$raw" ]]; then
-    product_path_error "product $kind path must not be a symlink: $raw"
-    return 2
-  fi
-  name="$(basename -- "$canonical")"
-  case "$kind:$name" in
-    artifact:product-vpp-host|artifact:product-vpp-host-*) ;;
-    runtime:product-vpp-runtime|runtime:product-vpp-runtime-*) ;;
-    *)
-      product_path_error "unexpected product $kind directory name: $raw"
-      return 2
-      ;;
-  esac
-  product_require_config_safe_path "$canonical" || return
-  printf '%s\n' "$canonical"
-}
-
-product_validate_artifact_root() {
-  product_validate_product_root "$1" artifact
-}
-
-product_validate_runtime_root() {
-  product_validate_product_root "$1" runtime
-}
-
-product_validate_product_root_readonly() {
-  local raw="$1"
-  local kind="$2"
+  local require_existing="$3"
   local build_output canonical base resolved_build_output name
-  if [[ -L "$repo_root/build-output" ||
-        ( -e "$repo_root/build-output" && ! -d "$repo_root/build-output" ) ]]; then
-    product_path_error "product build-output directory is unsafe"
-    return 2
+  if [[ "$require_existing" == "1" ]]; then
+    if [[ ! -d "$repo_root/build-output" || -L "$repo_root/build-output" ]]; then
+      product_path_error "product build-output directory is missing or unsafe"
+      return 2
+    fi
+  else
+    if [[ -L "$repo_root/build-output" ||
+          ( -e "$repo_root/build-output" && ! -d "$repo_root/build-output" ) ]]; then
+      product_path_error "product build-output directory is unsafe"
+      return 2
+    fi
   fi
   if ! base="$(realpath -e -- "$repo_root")"; then
     product_path_error "repository root cannot be canonicalized"
     return 2
   fi
   build_output="$base/build-output"
-  if [[ -d "$repo_root/build-output" ]]; then
+  if [[ "$require_existing" == "1" || -d "$repo_root/build-output" ]]; then
     if ! resolved_build_output="$(realpath -e -- "$repo_root/build-output")" ||
        [[ "$resolved_build_output" != "$build_output" ]]; then
       product_path_error "product build-output resolves outside this checkout"
@@ -243,6 +203,22 @@ product_validate_product_root_readonly() {
   esac
   product_require_config_safe_path "$canonical" || return
   printf '%s\n' "$canonical"
+}
+
+product_validate_product_root() {
+  _product_validate_product_root_common "$1" "$2" 1
+}
+
+product_validate_artifact_root() {
+  product_validate_product_root "$1" artifact
+}
+
+product_validate_runtime_root() {
+  product_validate_product_root "$1" runtime
+}
+
+product_validate_product_root_readonly() {
+  _product_validate_product_root_common "$1" "$2" 0
 }
 
 product_validate_artifact_root_readonly() {
