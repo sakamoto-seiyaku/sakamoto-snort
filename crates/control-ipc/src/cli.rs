@@ -52,9 +52,7 @@ fn number<T: std::str::FromStr>(input: &str) -> Result<T, CliError> {
 }
 
 fn value(result: impl Serialize) -> Result<(Value, bool), CliError> {
-    let json = serde_json::to_value(result)
-        .map_err(|error| ClientError::Protocol(error.to_string()))?;
-    Ok((json, false))
+    reply_value(result, false)
 }
 
 fn reply_value(result: impl Serialize, rejected: bool) -> Result<(Value, bool), CliError> {

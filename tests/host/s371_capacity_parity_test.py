@@ -25,9 +25,8 @@ UI_IPC_RS = ROOT / "crates/sakamoto-ui/src/ipc.rs"
 CORE_RULE_CONFIG_RS = ROOT / "crates/product-core/src/rule_config.rs"
 CORE_RULE_IMPORT_RS = ROOT / "crates/product-core/src/rule_import.rs"
 
-_C_DEFINE_RE = re.compile(
-    r"^\s*#\s*define\s+(SAKAMOTO_[A-Z0-9_]+)\s+([^\r\n/]+?)(?:\s*(?:/\*.*\*/|//.*))?$"
-)
+_C_DEFINE_RE = re.compile(r"^\s*#\s*define\s+(SAKAMOTO_[A-Z0-9_]+)\s+(.+)$")
+_C_TRAILING_COMMENT_RE = re.compile(r"(?:\s*(?://[^\r\n]*|/\*.*?\*/))+\s*$")
 _C_INT_LITERAL_RE = re.compile(
     r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:[uU]?[lL]{0,2}|[lL]{0,2}[uU]?)$"
 )
@@ -115,7 +114,8 @@ def parse_c_macros(text: str, required_names: set[str] | None = None) -> dict[st
         match = _C_DEFINE_RE.match(line)
         if not match:
             continue
-        name, raw_value = match.group(1), match.group(2).strip()
+        name = match.group(1)
+        raw_value = _C_TRAILING_COMMENT_RE.sub("", match.group(2)).strip()
         # Ignore header include guards (e.g. `#define SAKAMOTO_PRODUCT_*_H`)
         if name.endswith("_H"):
             continue
@@ -263,8 +263,14 @@ class CapacityParityGuardTest(unittest.TestCase):
             )
 
     def test_fail_closed_parsers_reject_invalid_inputs_and_symlinks(self) -> None:
+        self.assertEqual(
+            parse_c_macros("#define SAKAMOTO_RULE_CONFIG_MAX_RULES 256 /* comment */\n"),
+            {"SAKAMOTO_RULE_CONFIG_MAX_RULES": 256},
+        )
         with self.assertRaises(ValueError):
             parse_c_macros("#define SAKAMOTO_RULE_CONFIG_MAX_RULES (128 + 128)\n")
+        with self.assertRaises(ValueError):
+            parse_c_macros("#define SAKAMOTO_RULE_CONFIG_MAX_NEW (512 / 2)\n")
         with self.assertRaises(ValueError):
             parse_c_macros(
                 "#define SAKAMOTO_RULE_CONFIG_MAX_RULES 256\n"

@@ -552,6 +552,7 @@ run_host() {
         tests/host/license_hygiene_test.py
         tests/host/product_output_cleanup_test.py
         tests/host/product_output_storage_test.py
+        tests/host/s371_capacity_parity_test.py
     )
     # Repo/cache-sensitive Python suites run in parallel after [host 1/4..3/4]
     # close cargo/host (e.g. s359 mutates a private header mtime temporarily).
@@ -559,7 +560,6 @@ run_host() {
         tests/host/s359_build_cache_v2_test.py
         tests/host/repository_navigation_test.py
         tests/host/s363_host_gate_and_hygiene_test.py
-        tests/host/s371_capacity_parity_test.py
     )
     # Keep in sync with every non-ignored #[cfg(feature = "test-fault-hooks")]
     # integration test under crates/product-core/tests/ (checked by s363 test).

@@ -771,7 +771,7 @@ pub fn parse_hex_expression(hex: &str) -> Result<Vec<u8>, &'static str> {
     if hex.is_empty()
         || hex.len() > RULE_EXPRESSION_MAX_BYTES * 2
         || hex.len() % 2 != 0
-        || !hex.is_ascii()
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err("expression must be 1..64 hex bytes");
     }
@@ -1163,7 +1163,10 @@ impl DirectRuleFields {
     /// If the expression is a single `PRODUCT_EXPRESSION_DOMAIN_LIST` (`0x11 <idx>`), return `Some(idx)`.
     pub fn domain_list_index(&self) -> Option<usize> {
         let hex = self.expression_hex.as_deref()?;
-        if hex.len() == 4 && hex.starts_with("11") {
+        if hex.len() == 4
+            && hex.starts_with("11")
+            && hex.as_bytes()[2..4].iter().all(u8::is_ascii_hexdigit)
+        {
             u8::from_str_radix(&hex[2..4], 16).ok().map(usize::from)
         } else {
             None
@@ -2202,14 +2205,25 @@ mod tests {
         .unwrap();
         assert_eq!(domain_rule.domain_list_index(), Some(63));
 
-        // Invalid expressions: odd hex, non-hex, >64 bytes, non-ASCII
+        // Invalid expressions: odd hex, signed `+`/`-` prefixes, non-hex, >64 bytes, non-ASCII
         let base = "0 0 1 0 0 0 0 0 0 2 * * 0 65535 0 65535";
-        for bad_hex in ["0".into(), "gg".into(), "aa".repeat(65), "éé".into()] {
+        for bad_hex in [
+            "0".into(),
+            "+a".into(),
+            "+1+2".into(),
+            "-1".into(),
+            "gg".into(),
+            "aa".repeat(65),
+            "éé".into(),
+        ] {
             assert!(
                 DirectRuleFields::parse(&format!("{base} {bad_hex}")).is_err(),
                 "expected invalid hex: {bad_hex}"
             );
         }
+        let mut bad_domain_rule = domain_rule.clone();
+        bad_domain_rule.expression_hex = Some("11+a".into());
+        assert_eq!(bad_domain_rule.domain_list_index(), None);
 
         // Invalid field counts, mismatched CIDR families, invalid protocol/direction/action/ports
         for bad in [
@@ -2515,6 +2529,35 @@ mod tests {
         assert!(validate_dns_upstream_params(true, Some("1.1.1.1"), Some(0)).is_err());
         assert!(validate_dns_upstream_params(true, Some("1.1.1.1"), Some(65536)).is_err());
         assert!(validate_dns_upstream_params(true, Some("dns.google"), Some(53)).is_err());
+
+        // DNS exceptions (`original` and `route <id>`) and undefined route / upstream checks
+        let with_exceptions = parse_dns_config_spec(
+            "upstream 0 udp cf 1.1.1.1 53\n\
+             upstream 1 udp google 8.8.8.8 53\n\
+             route 0 0\n\
+             route 1 1\n\
+             exception exact corp.internal original\n\
+             exception descendants example.org route 1\n",
+        )
+        .unwrap();
+        match with_exceptions {
+            DnsConfigSpec::Program { exceptions, .. } => {
+                assert_eq!(exceptions.len(), 2);
+                assert_eq!(exceptions[0].mode, DomainMatchMode::Exact);
+                assert_eq!(exceptions[0].target, 0);
+                assert_eq!(exceptions[0].name, "corp.internal");
+                assert_eq!(exceptions[1].mode, DomainMatchMode::Descendants);
+                assert_eq!(exceptions[1].target, 1);
+                assert_eq!(exceptions[1].route, 1);
+                assert_eq!(exceptions[1].name, "example.org");
+            }
+            _ => panic!("expected DNS program with exceptions"),
+        }
+        assert!(parse_dns_config_spec(
+            "upstream 0 udp cf 1.1.1.1 53\nroute 0 0\nexception exact a.example route 9\n"
+        )
+        .is_err());
+        assert!(parse_dns_config_spec("upstream 0 udp cf 1.1.1.1 53\nroute 0 3\n").is_err());
     }
 
     #[test]
@@ -2662,5 +2705,20 @@ mod tests {
         .unwrap();
         assert_eq!(no_stage.stage(), RuleReplyStage::Vpp);
         assert!(no_stage.check_ok().is_ok());
+
+        // Unknown VPP status code round-trips cleanly without panicking
+        let unknown = RuleConfigResultCode::from_raw(14);
+        assert_eq!(unknown, RuleConfigResultCode::Unknown(14));
+        assert_eq!(unknown.raw(), 14);
+        assert!(!unknown.is_ok());
+        assert!(
+            describe_vpp_result(
+                unknown,
+                RuleConfigResultCode::Ok,
+                RuleConfigResultCode::Ok,
+                u32::MAX,
+            )
+            .contains("[result=14]")
+        );
     }
 }
