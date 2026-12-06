@@ -181,7 +181,6 @@ run_host() {
     cargo_target_dir="$PRODUCT_BUILD_CACHE_DIR"
     CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked --workspace
     CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked -p sakamoto-product-core --features test-fault-hooks
-    product_close_build_cache
 
     echo "[host 2/4] Native C tests & CTest contracts ($host_build)"
     local -a native_tests=(
@@ -205,7 +204,8 @@ run_host() {
     local test_pattern
     test_pattern="$(IFS='|'; printf '%s' "${native_tests[*]}|${contracts[*]}")"
     cmake --build "$host_build" --parallel --target "${native_tests[@]}"
-    ctest --test-dir "$host_build" --output-on-failure --no-tests=error -R "^($test_pattern)$"
+    CARGO_TARGET_DIR="$cargo_target_dir" ctest --test-dir "$host_build" --output-on-failure --no-tests=error -R "^($test_pattern)$"
+    product_close_build_cache
 
     echo "[host 3/4] Android static shell contracts"
     bash tests/android/s54-root-permission-boundary-contract-test.sh

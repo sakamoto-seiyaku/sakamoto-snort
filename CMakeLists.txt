@@ -536,14 +536,16 @@ add_test(NAME sakamoto-product-path-contract
   COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_path_contract.sh")
 add_test(NAME sakamoto-product-core-profile-contract
   COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_core_profile_contract.sh")
+set(SAKAMOTO_CARGO_HOST_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build-output/.cache-v2/cargo/host"
+  CACHE PATH "Build Cache v2 Host Cargo target directory shared by CTest Rust tests")
 add_test(NAME sakamoto-control-ipc-protocol
-  COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/cargo-target"
-    cargo test --locked --offline --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
-    -p sakamoto-control-ipc --test protocol)
+  COMMAND bash -c
+    "exec env \"CARGO_TARGET_DIR=\${CARGO_TARGET_DIR:-\$1}\" cargo test --locked --offline --manifest-path \"\$2\" -p sakamoto-control-ipc --test protocol"
+    _ "${SAKAMOTO_CARGO_HOST_TARGET_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml")
 add_test(NAME sakamoto-product-control-socket
-  COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/cargo-target"
-    cargo test --locked --offline --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
-    -p sakamoto-product-core --features test-fault-hooks --test control_socket)
+  COMMAND bash -c
+    "exec env \"CARGO_TARGET_DIR=\${CARGO_TARGET_DIR:-\$1}\" cargo test --locked --offline --manifest-path \"\$2\" -p sakamoto-product-core --features test-fault-hooks --test control_socket"
+    _ "${SAKAMOTO_CARGO_HOST_TARGET_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml")
 add_test(NAME sakamoto-product-control-live
   COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1 PYTHONOPTIMIZE=0
     python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/control_ipc_live_test.py" --ctest)
