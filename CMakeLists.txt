@@ -376,8 +376,6 @@ target_link_libraries(sakamoto-product-rule-config-test PRIVATE sakamoto_product
 target_link_options(sakamoto-product-rule-config-test PRIVATE -Wl,--wrap=getrandom -Wl,--wrap=fsync -Wl,--wrap=malloc -Wl,--wrap=calloc
   -Wl,--wrap=product_domains_memory_alloc -Wl,--wrap=product_domains_memory_free)
 add_test(NAME sakamoto-product-rule-config-test COMMAND sakamoto-product-rule-config-test)
-add_test(NAME sakamoto-rule-config-android-contract
-  COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/android/t01-rule-configuration-test.sh")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(sakamoto-product-linux-network-test tests/host/product_linux_network_test.c)
   target_include_directories(sakamoto-product-linux-network-test PRIVATE src/product/include)

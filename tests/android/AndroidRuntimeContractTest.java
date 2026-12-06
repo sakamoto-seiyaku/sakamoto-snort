@@ -91,7 +91,7 @@ public final class AndroidRuntimeContractTest {
     private static void profilePreferenceControlsWaitForReadback(Path sources) throws IOException {
         String activity = new String(Files.readAllBytes(sources.resolve("DebugControlActivity.java")),
                 StandardCharsets.UTF_8);
-        String ui = sourceSection(activity, "private View buildUi()", "LinearLayout ruleButtons");
+        String ui = sourceSection(activity, "private View buildUi()", "LinearLayout appSelector");
         check(ui.contains("updateProfileControls();") && !ui.contains("backend.query(this).profile")
                         && ui.contains("if (profileControlsReady() && selected != displayedSelection)"),
                 "new UI gates the spinner and Start without using the runtime snapshot");
@@ -126,7 +126,7 @@ public final class AndroidRuntimeContractTest {
         String service = new String(Files.readAllBytes(sources.resolve("RuntimeService.java")),
                 StandardCharsets.UTF_8);
         String dispatch = sourceSection(service, "final boolean selectingProfile",
-                "if (ACTION_PRODUCT_SET_NETWORK_GATE");
+                "final boolean resuming = ACTION_PROTECTION_RESUME.equals(action);");
         check(dispatch.contains("ACTION_PRODUCT_PROFILE_QUERY.equals(action)")
                         && dispatch.contains("new ProductProfileRequest(profile, reply, startId)")
                         && dispatch.contains("enqueueLifecycle(request)"),
@@ -200,41 +200,19 @@ public final class AndroidRuntimeContractTest {
                 "product profile mutation has a stable service action");
         check(profile.profile == RuntimeProfile.VPN,
                 "product profile mutation preserves the selected profile");
-        check(profile.applicationSubjectId == null,
-                "product profile mutation does not carry an app binding subject");
-
-        ApplicationSubjectId subject = ApplicationSubjectId.fromUid(1010001);
-        RuntimeControlRequest gate = RuntimeControlRequest.decode(
-                RuntimeControlRequest.setNetworkGate(subject,
-                        NetworkContextId.MOBILE,
-                        true, "gate-request").encode());
-        check(gate.action == RuntimeControlRequest.Action.PRODUCT_SET_NETWORK_GATE,
-                "product Network Gate mutation is a first-class service request");
-        check(subject.equals(gate.applicationSubjectId),
-                "product Network Gate mutation preserves the complete UID subject");
         check(NetworkContextId.WIFI.wireId == 1 && NetworkContextId.MOBILE.wireId == 2
                         && NetworkContextId.VPN.wireId == 3,
                 "network scope IDs match the VPP rule configuration");
-        check(gate.networkContext == NetworkContextId.MOBILE,
-                "product Network Gate mutation preserves typed NetworkContextId");
-        check(gate.networkGateBlocked,
-                "product Network Gate mutation preserves blocked/open action");
-        check(gate.profile == null,
-                "product Network Gate mutation does not carry a runtime profile");
-        check(RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE.equals(
-                        RuntimeControlRequest.PRODUCT_SET_NETWORK_GATE),
-                "product Network Gate action has a stable protocol name");
         expectIllegalArgument("product profile select requires profile",
                 () -> RuntimeControlRequest.decode(map("protocolVersion",
                         Integer.toString(RuntimeControlProtocol.VERSION),
                         "requestId", "bad-profile",
                         "action", RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_SELECT)));
-        expectIllegalArgument("Network Gate without context is rejected",
+        expectIllegalArgument("retired legacy management action is rejected",
                 () -> RuntimeControlRequest.decode(map("protocolVersion",
                         Integer.toString(RuntimeControlProtocol.VERSION),
-                        "requestId", "bad-gate",
-                        "action", RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE,
-                        "applicationSubjectId", subject.encode())));
+                        "requestId", "bad-legacy-gate",
+                        "action", "product_set_network_gate")));
     }
 
     private static void lifecycleRequestOrderingRejectsDelayedStarts() {

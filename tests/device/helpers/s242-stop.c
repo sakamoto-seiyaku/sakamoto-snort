@@ -16,16 +16,18 @@ static uint64_t now_ns(void) {
 static sakamoto_product_bytes_t bytes(const char *text) {
   return (sakamoto_product_bytes_t){(const uint8_t *)text, (uint32_t)strlen(text)};
 }
-static void status_line(const char *phase, uint32_t code, const sakamoto_product_status_t *s) {
+static void status_line(const char *phase, uint32_t code,
+    const sakamoto_product_status_t *s,
+    const sakamoto_product_diagnostics_t *d) {
   printf("status phase=%s code=%u generation=%llu adapter=%u enabled=%u accepting=%u buffers=%llu obligations=%llu handoffs=%llu verdicts=%llu succeeded=%llu failed=%llu identity=%s artifact=%s mono_ns=%llu\n",
     phase, code, (unsigned long long)s->generation, s->adapter_available,
     s->product_graph_enabled, s->product_graph_accepting,
-    (unsigned long long)s->product_graph_buffer_debt,
-    (unsigned long long)s->product_graph_obligation_debt,
-    (unsigned long long)s->product_graph_handoff_debt,
-    (unsigned long long)s->root_nfqueue_verdict_attempts,
-    (unsigned long long)s->root_nfqueue_verdict_succeeded,
-    (unsigned long long)s->root_nfqueue_verdict_failed_definite,
+    (unsigned long long)(d ? d->product_graph_buffer_debt : 0U),
+    (unsigned long long)(d ? d->product_graph_obligation_debt : 0U),
+    (unsigned long long)(d ? d->product_graph_handoff_debt : 0U),
+    (unsigned long long)(d ? d->root_nfqueue_verdict_attempts : 0U),
+    (unsigned long long)(d ? d->root_nfqueue_verdict_succeeded : 0U),
+    (unsigned long long)(d ? d->root_nfqueue_verdict_failed_definite : 0U),
     s->api_identity, s->artifact_id, (unsigned long long)now_ns());
 }
 int main(int argc, char **argv) {
@@ -43,8 +45,12 @@ int main(int argc, char **argv) {
   if (!generation || !expected || budget > 5000) return 2;
   sakamoto_product_core_handle_t *handle = NULL;
   sakamoto_product_status_t status = {0};
+  sakamoto_product_diagnostics_t diagnostics = {0};
   uint32_t code = sakamoto_product_core_connect(bytes(argv[2]), generation, &handle, &status);
-  status_line("connect", code, &status);
+  if (!code && handle) {
+    (void)sakamoto_product_core_query_diagnostics(handle, generation, &diagnostics);
+  }
+  status_line("connect", code, &status, !code ? &diagnostics : NULL);
   if (code) return (int)code;
   if (argc == 7) {
     printf("stop_ready generation=%llu mono_ns=%llu\n", (unsigned long long)generation,
@@ -71,8 +77,12 @@ int main(int argc, char **argv) {
       nanosleep(&pause, NULL);
     } while (1);
     if (!code && stopped) {
+      memset(&diagnostics, 0, sizeof(diagnostics));
       code = sakamoto_product_core_query(handle, generation, &status);
-      status_line("stopped", code, &status);
+      if (!code) {
+        (void)sakamoto_product_core_query_diagnostics(handle, generation, &diagnostics);
+      }
+      status_line("stopped", code, &status, !code ? &diagnostics : NULL);
     }
   }
   uint32_t disconnected = sakamoto_product_core_disconnect(handle);

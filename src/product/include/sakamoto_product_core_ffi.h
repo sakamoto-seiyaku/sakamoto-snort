@@ -39,6 +39,17 @@ uint32_t sakamoto_product_core_observation_saved_query(
 uint32_t sakamoto_product_core_sni_query(
     sakamoto_product_core_handle_t *, uint64_t, uint32_t, uint32_t, uint64_t,
     sakamoto_product_sni_status_t *);
+typedef struct {
+  uint64_t generation;
+  uint64_t active_revision;
+  uint32_t save_error;
+  uint32_t compile_error;
+} sakamoto_product_policy_startup_t;
+
+uint32_t sakamoto_product_core_policy_startup_state(
+    sakamoto_product_core_handle_t *handle, uint64_t generation,
+    sakamoto_product_policy_startup_t *out_state);
+
 uint32_t sakamoto_product_core_rule_config(
     sakamoto_product_core_handle_t *, uint64_t generation,
     const sakamoto_product_rule_config_request_t *,
@@ -84,17 +95,34 @@ uint32_t sakamoto_product_core_destroy(
 
 
 /* The caller owns context through shutdown, which joins all workers.
- * Callbacks may run concurrently. Byte spans and
- * the reply sink are valid only for the synchronous call. Action: 0 management,
- * 1 status, 2 start, 3 stop, 4 pause, 5 resume. Profile: 0 default, 1 Root, 2 VPN. */
+ * Callbacks may run concurrently and handle only lifecycle/status requests:
+ * 1 status, 2 start, 3 stop, 4 pause, 5 resume. Profile: 0 default, 1 Root, 2 VPN.
+ * Management requests (rules.*, observations.*, health.ping) run directly on
+ * the Rust control-server worker thread via the lock-protected active session slot.
+ * Byte spans and the reply sink are valid only for the synchronous call. */
 #define SAKAMOTO_CONTROL_MAX_BYTES (2U * 1024U * 1024U)
 typedef struct sakamoto_product_control_server sakamoto_product_control_server_t;
 typedef void (*sakamoto_control_reply_fn)(void *, sakamoto_product_bytes_t);
 typedef void (*sakamoto_control_call_fn)(void *, uint32_t, uint32_t,
     sakamoto_product_bytes_t, sakamoto_control_reply_fn, void *);
-sakamoto_product_control_server_t *sakamoto_product_control_start(sakamoto_product_bytes_t,
-    void *, sakamoto_control_call_fn);
+sakamoto_product_control_server_t *sakamoto_product_control_start(
+    sakamoto_product_bytes_t socket_path,
+    sakamoto_product_bytes_t observation_store,
+    void *owner, sakamoto_control_call_fn call);
 void sakamoto_product_control_shutdown(sakamoto_product_control_server_t *);
+/* Attach an active ProductCore session to the control server's lock-protected
+ * session slot so UDS management and live status enrichment run directly in Rust.
+ * Atomically replaces any previous session after draining in-flight calls. */
+uint32_t sakamoto_product_control_server_attach_session(
+    sakamoto_product_control_server_t *server,
+    sakamoto_product_core_handle_t *handle,
+    uint64_t generation,
+    sakamoto_product_bytes_t observation_store);
+/* Atomically clear the active session slot (preventing new management calls
+ * from entering that generation) and synchronously drain all in-flight
+ * management/status calls before returning. */
+void sakamoto_product_control_server_detach_session(
+    sakamoto_product_control_server_t *server);
 typedef struct {
   sakamoto_product_bytes_t profile;
   sakamoto_product_bytes_t state;
@@ -112,12 +140,6 @@ typedef struct {
 void sakamoto_product_control_status(
     sakamoto_product_core_handle_t *handle, uint64_t generation,
     const sakamoto_product_control_status_meta_t *meta,
-    sakamoto_control_reply_fn, void *);
-
-/* Dispatch management requests on the host's session owner, under the same
- * exclusion as destroy. */
-void sakamoto_product_control_dispatch(sakamoto_product_core_handle_t *, uint64_t,
-    sakamoto_product_bytes_t store, sakamoto_product_bytes_t request,
     sakamoto_control_reply_fn, void *);
 
 #ifdef __cplusplus

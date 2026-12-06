@@ -23,7 +23,6 @@ final class RuntimeDebugFaultHooks {
             "runtimeVpnFaultMode";
     static final String EXTRA_VPN_FAULT_EVENT =
             "runtimeVpnFaultEvent";
-    private static final String EXTRA_OBSERVATION_OPERATION = "observationOperation";
 
     private RuntimeDebugFaultHooks() {}
 
@@ -35,36 +34,6 @@ final class RuntimeDebugFaultHooks {
         File files = service.getFilesDir();
         return debuggable(service) && new File(files, "observation/t27-test.enabled").isFile()
                 ? new File(files, "observation/t27-test/overall.json") : null;
-    }
-
-    static int readObservationOperation(RuntimeService service, Intent intent) {
-        int operation = intent.getIntExtra(EXTRA_OBSERVATION_OPERATION, 0);
-        if (operation < 0 || operation > 2 || (operation != 0 && !debuggable(service))) {
-            return -1;
-        }
-        return operation;
-    }
-
-    static void writeObservationOperation(Intent intent, int operation) {
-        intent.putExtra(EXTRA_OBSERVATION_OPERATION, operation);
-    }
-
-
-    static void querySni(RuntimeService service, Intent intent,
-                         java.util.function.Supplier<RuntimeControlNative.Session> session,
-                         AndroidManagementCommands responses) {
-        final String nonce = intent.getStringExtra("sniNonce");
-        final int worker = intent.getIntExtra("sniWorker", -1), slot = intent.getIntExtra("sniSlot", -1);
-        final long incarnation = intent.getLongExtra("sniIncarnation", 0L);
-        service.enqueueLifecycle(() -> {
-            if (nonce == null || !nonce.matches("[a-zA-Z0-9_-]{1,100}")) return;
-            String text = "error=management_unavailable\n";
-            try {
-                RuntimeControlNative.Session current = session.get();
-                if (current != null) text = current.querySni(worker, slot, incarnation);
-            } catch (RuntimeException error) { text = "error=sni_query_failed\n"; }
-            responses.writeControlResult("product-state/t13-sni-" + nonce + ".properties", text);
-        });
     }
 
     static boolean accept(RuntimeService service, Intent intent) {

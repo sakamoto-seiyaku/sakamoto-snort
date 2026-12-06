@@ -47,15 +47,6 @@ final class DebugRuntimeControlBackend extends RuntimeControlBackend {
         return startForeground(context, intent);
     }
 
-    public void querySni(Context context, String nonce, int worker, int slot, long incarnation) {
-        Intent intent = new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_SNI_QUERY)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, RuntimeControlProtocol.VERSION)
-                .putExtra("sniNonce", nonce).putExtra("sniWorker", worker)
-                .putExtra("sniSlot", slot).putExtra("sniIncarnation", incarnation);
-        context.startService(intent);
-    }
-
     /** Debug-only native allocator pressure; the service validates the request. */
     public StartResult startBufferPressureValidation(Context context, RuntimeProfile profile,
                                                        int buffers) {

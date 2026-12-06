@@ -10,7 +10,6 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 # their current entry points.
 contracts=(
   android-runtime-contract-test.sh
-  t01-rule-configuration-test.sh
   s173-product-failure-contract-test.sh
   s173-product-owner-contract-test.sh
   s196-runtime-instance-teardown-contract-test.sh

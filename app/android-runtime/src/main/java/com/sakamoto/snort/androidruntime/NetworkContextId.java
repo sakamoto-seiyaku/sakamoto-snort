@@ -1,6 +1,6 @@
 package com.sakamoto.snort.androidruntime;
 
-/** Network scope identifiers for RuleConfiguration requests. */
+/** Network scope identifiers matching VPP rule configuration wire IDs. */
 public enum NetworkContextId {
     WIFI(1, "wifi"),
     MOBILE(2, "mobile"),

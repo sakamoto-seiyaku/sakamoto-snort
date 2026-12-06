@@ -121,29 +121,10 @@ public final class RuntimeControlNative {
     }
 
     private static native Status nativeConnect(String apiSocket, long generation, long[] handleOut);
-    private static native byte[] nativeObservationQuery(long handle, long generation, int operation);
-    private static native byte[] nativeObservationPageQuery(long handle, long generation, int operation, int cursor);
-    private static native byte[] nativeObservationSavedQuery(String storePath);
-
-    public static String savedObservationPageQuery(String storePath) {
-        if (!LOADED) return "{\"error\":\"native_query_unavailable\"}";
-        byte[] reply = nativeObservationSavedQuery(storePath);
-        return reply == null ? "{\"error\":\"native_query_failed\"}"
-                : new String(reply, java.nio.charset.StandardCharsets.UTF_8);
-    }
-
     private static native Status nativeQuery(long handle, long generation);
+    private static native long[] nativePolicyStartupState(long handle, long generation);
     private static native int nativeObservationStart(long handle, long generation, String storePath,
             long bootCount);
-
-    private static native String nativeSniQuery(long handle, long generation,
-            int worker, int slot, long incarnation);
-    private static native long[] nativeCompleteRuleConfig(long handle, long generation,
-            int operation, long expectedSaved, long[] rules);
-    private static native byte[] nativeRuleImport(long handle, long generation,
-            int operation, long expectedSaved, byte[] document);
-    private static native long[] nativeRuleConfig(long handle, long generation,
-            int operation, long expectedSaved, int[] rule);
     private static native int nativeDisconnect(long handle);
 
     private static native int nativeDestroy(long handle);
@@ -155,19 +136,19 @@ public final class RuntimeControlNative {
             int dnsIfindex, byte[] originalDns);
 
     interface ControlDispatcher {
-        byte[] dispatchControl(int action, int profile, byte[] request);
+        byte[] dispatchControl(int action, int profile);
     }
 
-    static long startControl(String path, ControlDispatcher dispatcher) {
-        return LOADED ? nativeControlStart(path, dispatcher) : 0L;
+    static long startControl(String path, String observationStore, ControlDispatcher dispatcher) {
+        return LOADED ? nativeControlStart(path, observationStore, dispatcher) : 0L;
+    }
+
+    static void detachControlSession(long server) {
+        if (LOADED && server != 0L) nativeControlDetachSession(server);
     }
 
     static void stopControl(long server) {
         if (server != 0L) nativeControlShutdown(server);
-    }
-
-    static byte[] dispatchOfflineControl(String store, byte[] input) {
-        return LOADED ? nativeControlDispatch(0L, 0L, store, input) : null;
     }
 
     static byte[] offlineControlStatus(String profile, String state, long statusGeneration,
@@ -176,22 +157,46 @@ public final class RuntimeControlNative {
                 health, protectionRunning, errorCode, errorMessage) : null;
     }
 
-    private static native long nativeControlStart(String path, ControlDispatcher dispatcher);
+    private static native long nativeControlStart(String path, String observationStore,
+            ControlDispatcher dispatcher);
+    private static native int nativeControlAttachSession(long server, long handle, long generation,
+            String observationStore);
+    private static native void nativeControlDetachSession(long server);
     private static native void nativeControlShutdown(long server);
-    private static native byte[] nativeControlDispatch(long handle, long generation, String store,
-            byte[] input);
     private static native byte[] nativeControlStatus(long handle, long generation,
             String profile, String state, long statusGeneration,
             String health, boolean protectionRunning,
             String errorCode, String errorMessage);
 
+    /** Minimal VPP policy startup receipt for readiness & repair checks. */
+    public static final class PolicyStartupState {
+        public final int transportCode;
+        public final long generation;
+        public final long activeRevision;
+        public final int saveError;
+        public final int compileError;
+
+        PolicyStartupState(long[] values) {
+            if (values == null || values.length < 5) {
+                this.transportCode = -1;
+                this.generation = 0L;
+                this.activeRevision = 0L;
+                this.saveError = 0;
+                this.compileError = 0;
+            } else {
+                this.transportCode = (int) values[0];
+                this.generation = values[1];
+                this.activeRevision = values[2];
+                this.saveError = (int) values[3];
+                this.compileError = (int) values[4];
+            }
+        }
+    }
+
     public static final class Session implements AutoCloseable {
-        // The socket never owns or caches nativeHandle. This monitor also
-        // covers every existing JNI caller and closeAndGetStatus().
-        synchronized byte[] dispatchControl(long snapshotGeneration, String store, byte[] input) {
-            if (!LOADED || nativeHandle == 0L || generation != snapshotGeneration)
-                return dispatchOfflineControl(store, input);
-            return nativeControlDispatch(nativeHandle, generation, store, input);
+        synchronized int attachToControlServer(long server, String observationStore) {
+            if (!LOADED || server == 0L || nativeHandle == 0L) return -1;
+            return nativeControlAttachSession(server, nativeHandle, generation, observationStore);
         }
 
         synchronized byte[] controlStatus(long snapshotGeneration,
@@ -239,16 +244,11 @@ public final class RuntimeControlNative {
             return nativeHandle != 0L;
         }
 
-        public synchronized String querySni(int worker, int slot, long incarnation) {
-            if (!LOADED || nativeHandle == 0L) throw new IllegalStateException("VPP management is unavailable");
-            return nativeSniQuery(nativeHandle, generation, worker, slot, incarnation);
-        }
-
-        public synchronized RuleConfiguration.CompleteStatus completeRuleConfig(int operation,
-                long expectedSaved, long[] rules) {
-            if (!LOADED || nativeHandle == 0L) throw new IllegalStateException("VPP management is unavailable");
-            return new RuleConfiguration.CompleteStatus(nativeCompleteRuleConfig(nativeHandle, generation,
-                    operation, expectedSaved, rules));
+        public synchronized PolicyStartupState queryPolicyStartupState() {
+            if (!LOADED || nativeHandle == 0L) {
+                throw new IllegalStateException("VPP management is unavailable");
+            }
+            return new PolicyStartupState(nativePolicyStartupState(nativeHandle, generation));
         }
 
         /** Called by RuntimeService after the generation's policy graph is ready. */
@@ -260,39 +260,6 @@ public final class RuntimeControlNative {
             if (bootCount < -1L || bootCount > Integer.MAX_VALUE) return -1;
             return !LOADED || nativeHandle == 0L ? -1
                     : nativeObservationStart(nativeHandle, generation, storePath, bootCount);
-        }
-
-        public synchronized String observationQuery(int operation) {
-            if (!LOADED || nativeHandle == 0) return "{\"error\":\"disconnected\"}";
-            byte[] reply = nativeObservationQuery(nativeHandle, generation, operation);
-            return reply == null ? "{\"error\":\"native_query_failed\"}"
-                    : new String(reply, java.nio.charset.StandardCharsets.UTF_8);
-        }
-
-        public synchronized String observationPageQuery(int operation, int cursor) {
-            if (!LOADED || nativeHandle == 0) return "{\"error\":\"disconnected\"}";
-            byte[] reply = nativeObservationPageQuery(nativeHandle, generation, operation, cursor);
-            return reply == null ? "{\"error\":\"native_query_failed\"}"
-                    : new String(reply, java.nio.charset.StandardCharsets.UTF_8);
-        }
-
-        public synchronized String ruleImport(int operation, long expectedSaved, byte[] document) {
-            if (!LOADED || nativeHandle == 0L) throw new IllegalStateException("VPP management is unavailable");
-            if (operation < 0 || operation > 1 || (operation == 0 && document != null && document.length != 0))
-                throw new IllegalArgumentException("invalid import operation");
-            if (document != null && document.length > 1024 * 1024)
-                return "{\"stage\":\"prepare\",\"error\":\"input exceeds 1 MiB\"}";
-            byte[] response = nativeRuleImport(nativeHandle, generation, operation, expectedSaved, document);
-            if (response == null) throw new IllegalStateException("import transport failed; query before retrying");
-            return new String(response, java.nio.charset.StandardCharsets.UTF_8);
-        }
-
-        public synchronized RuleConfiguration.Status ruleConfig(int operation,
-                long expectedSaved, RuleConfiguration.Rule rule) {
-            if (!LOADED || nativeHandle == 0L)
-                throw new IllegalStateException("VPP management is unavailable");
-            return new RuleConfiguration.Status(nativeRuleConfig(nativeHandle, generation,
-                    operation, expectedSaved, rule.toWire()));
         }
 
         public synchronized Status lastStatus() {
@@ -396,17 +363,6 @@ public final class RuntimeControlNative {
         public final String policySnapshotIdentity;
         public final long policyDropRecords;
         public final long policyL4MatchRecords;
-
-        /*
-         * Zero-default legacy compatibility fields kept only so untouched
-         * AndroidManagementCommands (retired in SAKAMOTO-374) compiles without
-         * carrying packet diagnostics over VPP ABI 8 or JNI.
-         */
-        public final long policyL4LastMatchRevision = 0L;
-        public final long policyL4LastMatchRuleId = 0L;
-        public final int policyL4LastMatchAction = 0;
-        public final int policyL4LastEvaluationResult = 0;
-        public final int policyL4LastEvaluationVerdict = 0;
 
         /*
          * Legacy health evaluator aliases kept source-compatible with

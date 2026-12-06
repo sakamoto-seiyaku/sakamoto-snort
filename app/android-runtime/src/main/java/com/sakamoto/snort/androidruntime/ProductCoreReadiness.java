@@ -126,10 +126,13 @@ final class ProductCoreReadiness {
         return null;
     }
 
+    /** Maximum active L4 rules permitted by VPP policy snapshot validation. */
+    private static final int MAX_ACTIVE_RULES = 256;
+
     /** A policy error is repairable; timeout/control/Adapter faults are not policy errors. */
     RuntimeControlNative.Status awaitInitialPolicy(RuntimeControlNative.Session session, Process process,
             RuntimeProfile profile, long generation, BiConsumer<String, String> failure,
-            BiConsumer<RuntimeControlNative.Status, RuleConfiguration.CompleteStatus> repair) throws InterruptedException {
+            BiConsumer<RuntimeControlNative.Status, RuntimeControlNative.PolicyStartupState> repair) throws InterruptedException {
         for (int attempt = 0; attempt < HEALTH_ATTEMPTS; ++attempt) {
             if (process == null || !process.isAlive() || session == null || !session.isConnected()) {
                 failure.accept("product_core_session_missing", "Management runtime is unavailable");
@@ -141,7 +144,7 @@ final class ProductCoreReadiness {
                 failure.accept(validation, "Management status validation failed");
                 return null;
             }
-            RuleConfiguration.CompleteStatus config = session.completeRuleConfig(0, 0L, new long[0]);
+            RuntimeControlNative.PolicyStartupState config = session.queryPolicyStartupState();
             if (config.transportCode != 0 || config.generation != generation) {
                 failure.accept("product_core_query_failed", "Rule configuration query failed");
                 return null;
@@ -179,7 +182,7 @@ final class ProductCoreReadiness {
                 || !status.policySnapshotIdentity.startsWith("rule-config/1/"))
             return "product_policy_snapshot_identity_mismatch";
         if (!status.policyDefaultPass || status.policyGateClaimCount != 0
-                || status.policyL4RuleCount < 0 || status.policyL4RuleCount > RuleConfiguration.MAX_ACTIVE_RULES
+                || status.policyL4RuleCount < 0 || status.policyL4RuleCount > MAX_ACTIVE_RULES
                 || status.policySnapshotEmpty != (status.policyL4RuleCount == 0))
             return "product_policy_snapshot_unsupported";
         return "";

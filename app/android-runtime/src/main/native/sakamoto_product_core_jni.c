@@ -5,430 +5,9 @@
 #include "sakamoto_product_abi.h"
 #include "sakamoto_product_core_ffi.h"
 
-#include <inttypes.h>
-#include <arpa/inet.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-JNIEXPORT jbyteArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeObservationSavedQuery(
-    JNIEnv *env, jclass type, jstring store_path) {
-    (void) type;
-    if (!store_path) return NULL;
-    const char *path = (*env)->GetStringUTFChars(env, store_path, NULL);
-    if (!path) return NULL;
-    uint8_t *reply = malloc(SAKAMOTO_OBSERVATION_REPLY_BYTES);
-    if (!reply) { (*env)->ReleaseStringUTFChars(env, store_path, path); return NULL; }
-    uint32_t length = 0;
-    uint32_t code = sakamoto_product_core_observation_saved_query(
-        (sakamoto_product_bytes_t){.data=(const uint8_t *)path,
-            .length=(uint32_t)(*env)->GetStringUTFLength(env, store_path)},
-        reply, SAKAMOTO_OBSERVATION_REPLY_BYTES, &length);
-    (*env)->ReleaseStringUTFChars(env, store_path, path);
-    if (code) length = (uint32_t)snprintf((char *)reply, SAKAMOTO_OBSERVATION_REPLY_BYTES,
-        "{\"error\":\"observation_saved_query_failed\",\"code\":%" PRIu32 "}", code);
-    jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
-    if (result) (*env)->SetByteArrayRegion(env, result, 0, (jsize)length, (jbyte *)reply);
-    free(reply);
-    return result;
-}
-
-JNIEXPORT jbyteArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeObservationQuery(
-    JNIEnv *env, jclass type, jlong handle, jlong generation, jint operation) {
-    (void) type;
-    if (!handle || generation <= 0 || operation < 0 || operation > 2) return NULL;
-    uint8_t *reply = malloc(SAKAMOTO_OBSERVATION_REPLY_BYTES);
-    if (!reply) return NULL;
-    uint32_t length = 0;
-    uint32_t code = sakamoto_product_core_observation_query(
-        (sakamoto_product_core_handle_t *)(uintptr_t)handle, (uint64_t)generation,
-        (uint32_t)operation, reply, SAKAMOTO_OBSERVATION_REPLY_BYTES, &length);
-    if (code) length = (uint32_t)snprintf((char *)reply, SAKAMOTO_OBSERVATION_REPLY_BYTES,
-        "{\"error\":\"observation_query_failed\",\"code\":%" PRIu32 "}", code);
-    jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
-    if (result) (*env)->SetByteArrayRegion(env, result, 0, (jsize)length, (jbyte *)reply);
-    free(reply);
-    return result;
-}
-
-JNIEXPORT jbyteArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeObservationPageQuery(
-    JNIEnv *env, jclass type, jlong handle, jlong generation, jint operation, jint cursor) {
-    (void) type;
-    if (!handle || generation <= 0 || operation < 0 || operation > 2 || cursor < 0) return NULL;
-    uint8_t *reply = malloc(SAKAMOTO_OBSERVATION_REPLY_BYTES);
-    if (!reply) return NULL;
-    uint32_t length = 0;
-    uint32_t code = sakamoto_product_core_observation_page_query(
-        (sakamoto_product_core_handle_t *)(uintptr_t)handle, (uint64_t)generation,
-        (uint32_t)operation, (uint32_t)cursor, reply,
-        SAKAMOTO_OBSERVATION_REPLY_BYTES, &length);
-    if (code) length = (uint32_t)snprintf((char *)reply, SAKAMOTO_OBSERVATION_REPLY_BYTES,
-        "{\"error\":\"observation_page_query_failed\",\"code\":%" PRIu32 "}", code);
-    jbyteArray result = (*env)->NewByteArray(env, (jsize)length);
-    if (result) (*env)->SetByteArrayRegion(env, result, 0, (jsize)length, (jbyte *)reply);
-    free(reply);
-    return result;
-}
-
-JNIEXPORT jbyteArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeRuleImport(
-    JNIEnv *env, jclass type, jlong handle, jlong generation, jint operation,
-    jlong expected_saved, jbyteArray document) {
-    (void)type;
-    jsize length = document ? (*env)->GetArrayLength(env, document) : 0;
-    if (!handle || generation <= 0 || operation < 0 || operation > 1 ||
-        (uint32_t)length > SAKAMOTO_RULE_IMPORT_MAX_BYTES || (operation == 0 && length)) return NULL;
-    uint8_t *input = length ? malloc((size_t)length) : NULL;
-    uint8_t *reply = malloc(SAKAMOTO_RULE_IMPORT_REPLY_BYTES);
-    if ((length && !input) || !reply) { free(input); free(reply); return NULL; }
-    if (length) (*env)->GetByteArrayRegion(env, document, 0, length, (jbyte *)input);
-    if ((*env)->ExceptionCheck(env)) { free(input); free(reply); return NULL; }
-    uint32_t reply_length = 0;
-    uint32_t code = sakamoto_product_core_rule_import(
-        (sakamoto_product_core_handle_t *)(uintptr_t)handle, (uint64_t)generation,
-        (uint32_t)operation, (uint64_t)expected_saved,
-        (sakamoto_product_bytes_t){.data=input,.length=(uint32_t)length},
-        reply, SAKAMOTO_RULE_IMPORT_REPLY_BYTES, &reply_length);
-    free(input);
-    if (code) reply_length = (uint32_t)snprintf((char *)reply, SAKAMOTO_RULE_IMPORT_REPLY_BYTES,
-        "{\"stage\":\"transport\",\"code\":%" PRIu32 ",\"error\":\"query saved state before retrying\"}", code);
-    jbyteArray result = (*env)->NewByteArray(env, (jsize)reply_length);
-    if (result) (*env)->SetByteArrayRegion(env, result, 0, (jsize)reply_length, (jbyte *)reply);
-    free(reply);
-    return result;
-}
-
-JNIEXPORT jlongArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeRuleConfig (
-  JNIEnv *env, jclass type, jlong handle, jlong generation, jint operation,
-  jlong expected_saved, jintArray fields)
-{
-  (void) type;
-  sakamoto_product_rule_config_request_t request = {
-    .schema = 1, .operation = (uint32_t) operation,
-    .expected_saved_revision = (uint64_t) expected_saved
-  };
-  sakamoto_product_rule_config_status_t status = {0};
-  uint32_t code = SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
-  if (handle && generation > 0 && fields && (*env)->GetArrayLength (env, fields) == 9)
-    {
-      jint values[9];
-      (*env)->GetIntArrayRegion (env, fields, 0, 9, values);
-      if ((*env)->ExceptionCheck (env)) return NULL;
-      request.rule.present = (uint32_t) values[0];
-      request.rule.uid = (uint32_t) values[1];
-      request.rule.protocol = (uint32_t) values[2];
-      request.rule.direction = (uint32_t) values[3];
-      request.rule.action = (uint32_t) values[4];
-      request.rule.source_port = (uint32_t) values[5];
-      request.rule.destination_port = (uint32_t) values[6];
-      for (unsigned i = 0; i < 4; ++i)
-        {
-          request.rule.source_address[i] = (uint32_t) values[7] >> (24 - 8*i);
-          request.rule.destination_address[i] = (uint32_t) values[8] >> (24 - 8*i);
-        }
-      code = sakamoto_product_core_rule_config (
-        (sakamoto_product_core_handle_t *) (uintptr_t) handle,
-        (uint64_t) generation, &request, &status);
-    }
-  uint32_t source = 0, destination = 0;
-  for (unsigned i = 0; i < 4; ++i)
-    { source = (source << 8) | status.rule.source_address[i];
-      destination = (destination << 8) | status.rule.destination_address[i]; }
-  jlong values[] = { code, (jlong) status.generation,
-    (jlong) status.saved_revision, (jlong) status.active_revision,
-    (jlong) status.saved_rule_version, (jlong) status.active_rule_version,
-    status.result, status.save_error, status.compile_error, status.rule.present,
-    status.rule.uid, status.rule.protocol, status.rule.direction, status.rule.action,
-    status.rule.source_port, status.rule.destination_port, source, destination };
-  jlongArray result = (*env)->NewLongArray (env, 18);
-  if (result) (*env)->SetLongArrayRegion (env, result, 0, 18, values);
-  return result;
-}
-
-/* Shared positional layout is documented in T02_RULE_CONFIGURATION.md and
- * checked by the Java and production VAPI boundary tests. */
-enum {
-    COMPLETE_RULE_WORDS = 43,
-    DOMAIN_ENTRY_WORDS = 67,
-    COMPLETE_REPLY_HEADER_WORDS = 13,
-    COMPLETE_SOURCE_WORD = 18,
-    COMPLETE_DESTINATION_WORD = 22,
-    DNS_ENDPOINT_WORDS = 72, DNS_ROUTE_WORDS = 10, DNS_EXCEPTION_WORDS = 68,
-    DNS_CONFIG_WORDS = 12 + 8*DNS_ENDPOINT_WORDS + 8*DNS_ROUTE_WORDS + 32*DNS_EXCEPTION_WORDS,
-};
-
-/* The Java words use host-order numbers and big-endian packed byte strings.
- * All representation widths and offsets are fixed by the shared C ABI. */
-_Static_assert(sizeof(sakamoto_product_dns_config_t)==4U*DNS_CONFIG_WORDS,"DNS config word layout");
-static void dns_word_strings(uint32_t words[DNS_CONFIG_WORDS]) {
-    for(unsigned j=0;j<4;++j) words[4+j]=htonl(words[4+j]);
-    for(unsigned i=0;i<8;++i) for(unsigned j=4;j<DNS_ENDPOINT_WORDS;++j)
-        words[12+i*DNS_ENDPOINT_WORDS+j]=htonl(words[12+i*DNS_ENDPOINT_WORDS+j]);
-    unsigned exceptions=12+8*DNS_ENDPOINT_WORDS+8*DNS_ROUTE_WORDS;
-    for(unsigned i=0;i<32;++i) for(unsigned j=4;j<DNS_EXCEPTION_WORDS;++j)
-        words[exceptions+i*DNS_EXCEPTION_WORDS+j]=htonl(words[exceptions+i*DNS_EXCEPTION_WORDS+j]);
-}
-static int dns_read_words(JNIEnv *env,jlongArray fields,jsize offset,unsigned count,uint32_t *out) {
-    jlong words[DNS_ENDPOINT_WORDS];
-    if(count>DNS_ENDPOINT_WORDS) return 0;
-    (*env)->GetLongArrayRegion(env,fields,offset,count,words);
-    if((*env)->ExceptionCheck(env)) return 0;
-    for(unsigned i=0;i<count;++i) {
-        if(words[i]<0 || (uint64_t)words[i]>UINT32_MAX) return 0;
-        out[i]=words[i];
-    }
-    return 1;
-}
-
-JNIEXPORT jlongArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeCompleteRuleConfig(
-    JNIEnv *env, jclass type, jlong handle, jlong generation, jint operation, jlong expected_saved,
-    jlongArray fields) {
-    (void)type;
-    sakamoto_product_rule_config_request_t request = {.schema = SAKAMOTO_RULE_CONFIG_SCHEMA,
-                                                      .operation = (uint32_t)operation,
-                                                      .expected_saved_revision =
-                                                          (uint64_t)expected_saved};
-    sakamoto_product_rule_config_status_t status = {0};
-    uint32_t code = SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
-    jsize length = fields ? (*env)->GetArrayLength(env, fields) : -1;
-    jsize rule_offset = 0;
-    uint32_t rule_count = length >= 0 ? (uint32_t)length / COMPLETE_RULE_WORDS : UINT32_MAX;
-    int valid = length >= 0 && length % COMPLETE_RULE_WORDS == 0;
-    if (length > 0) {
-        jlong marker;
-        (*env)->GetLongArrayRegion(env, fields, 0, 1, &marker);
-        if ((*env)->ExceptionCheck(env)) return NULL;
-        if (marker == -3) {
-            jlong values[8];
-            if (operation != SAKAMOTO_RULE_CONFIG_DNS_UPSTREAM || length != 8) return NULL;
-            (*env)->GetLongArrayRegion(env, fields, 0, 8, values);
-            if ((*env)->ExceptionCheck(env)) return NULL;
-            for (unsigned i=1;i<8;++i)
-                if (values[i]<0 || (uint64_t)values[i]>UINT32_MAX) return NULL;
-            request.dns.enabled=values[1]; request.dns.family=values[2]; request.dns.port=values[3];
-            for (unsigned i=0;i<16;++i)
-                request.dns.address[i]=(uint64_t)values[4+i/4]>>(24-(i%4)*8);
-            valid=1; rule_count=0;
-        } else if (marker == -4) {
-            uint32_t header[4], words[DNS_CONFIG_WORDS]={0};
-            if(operation!=SAKAMOTO_RULE_CONFIG_DNS_UPSTREAM || length<5 ||
-                !dns_read_words(env,fields,1,4,header) || header[0]>1 || !header[1] || header[1]>8 ||
-                !header[2] || header[2]>8 || header[3]>32 || length != (jsize)(5+
-                    header[1]*DNS_ENDPOINT_WORDS+header[2]*DNS_ROUTE_WORDS+header[3]*DNS_EXCEPTION_WORDS)) return NULL;
-            words[0]=header[0]; words[8]=header[1]; words[9]=header[2]; words[10]=header[3];
-            jsize offset=5;
-            unsigned counts[3]={header[1],header[2],header[3]}, widths[3]={DNS_ENDPOINT_WORDS,DNS_ROUTE_WORDS,DNS_EXCEPTION_WORDS};
-            unsigned bases[3]={12,12+8*DNS_ENDPOINT_WORDS,12+8*DNS_ENDPOINT_WORDS+8*DNS_ROUTE_WORDS};
-            for(unsigned kind=0;kind<3;++kind) for(unsigned i=0;i<counts[kind];++i) {
-                if(!dns_read_words(env,fields,offset,widths[kind],words+bases[kind]+i*widths[kind])) return NULL;
-                offset+=widths[kind];
-            }
-            dns_word_strings(words); memcpy(&request.dns,words,sizeof(request.dns));
-            unsigned first=request.dns.routes[0].candidates[0];
-            if(first>=request.dns.endpoint_count) return NULL;
-            request.dns.family=request.dns.endpoints[first].family; request.dns.port=request.dns.endpoints[first].port;
-            memcpy(request.dns.address,request.dns.endpoints[first].address,16);
-            valid=1; rule_count=0;
-        } else if (marker == -1 || marker == -2) {
-            jlong header[7] = {0};
-            jsize header_words = marker == -2 ? 7 : 5;
-            if (length < header_words) return NULL;
-            (*env)->GetLongArrayRegion(env, fields, 0, header_words, header);
-            if ((*env)->ExceptionCheck(env)) return NULL;
-            if (header[1] < 0 || header[1] > SAKAMOTO_RULE_CONFIG_MAX_RULES || header[2] < 0 || header[2] > SAKAMOTO_RULE_CONFIG_MAX_GROUPS ||
-                header[3] < 0 || header[3] > SAKAMOTO_RULE_CONFIG_MAX_EDGES || header[4] < 0 || header[4] > SAKAMOTO_RULE_CONFIG_MAX_BINDINGS ||
-                header[5] < 0 || header[5] > SAKAMOTO_DOMAIN_MAX_LISTS ||
-                header[6] < 0 || header[6] > SAKAMOTO_DOMAIN_MAX_ENTRIES)
-                return NULL;
-            rule_offset = header_words; rule_count = header[1];
-            request.domains.list_count = header[5]; request.domains.entry_count = header[6];
-            request.graph.group_count = header[2]; request.graph.edge_count = header[3];
-            request.graph.binding_count = header[4];
-            valid = length == header_words + rule_count * COMPLETE_RULE_WORDS + header[2] + 3*header[3] + 5*header[4] + DOMAIN_ENTRY_WORDS*header[6];
-            if (!valid) return NULL;
-            jsize at = header_words + rule_count * COMPLETE_RULE_WORDS;
-            for (unsigned i = 0; i < request.graph.group_count; ++i) {
-                jlong value;
-                (*env)->GetLongArrayRegion(env, fields, at++, 1, &value);
-                if ((*env)->ExceptionCheck(env) || value < 0 || (uint64_t)value > UINT32_MAX) return NULL;
-                request.graph.groups[i] = value;
-            }
-            for (unsigned i = 0; i < request.graph.edge_count; ++i) {
-                jlong values[3];
-                (*env)->GetLongArrayRegion(env, fields, at, 3, values); at += 3;
-                if ((*env)->ExceptionCheck(env)) return NULL;
-                for (unsigned j = 0; j < 3; ++j) if (values[j] < 0 || (uint64_t)values[j] > UINT32_MAX) return NULL;
-                request.graph.edges[i] = (sakamoto_product_group_edge_t){values[0], values[1], values[2]};
-            }
-            for (unsigned i = 0; i < request.graph.binding_count; ++i) {
-                jlong values[5];
-                (*env)->GetLongArrayRegion(env, fields, at, 5, values); at += 5;
-                if ((*env)->ExceptionCheck(env)) return NULL;
-                for (unsigned j = 0; j < 5; ++j) if (values[j] < 0 || (uint64_t)values[j] > UINT32_MAX) return NULL;
-                request.graph.bindings[i] = (sakamoto_product_rule_binding_t){values[0], values[1], values[2], values[3], values[4]};
-            }
-            for (unsigned i = 0; i < request.domains.entry_count; ++i) {
-                jlong values[DOMAIN_ENTRY_WORDS];
-                (*env)->GetLongArrayRegion(env, fields, at, DOMAIN_ENTRY_WORDS, values); at += DOMAIN_ENTRY_WORDS;
-                if ((*env)->ExceptionCheck(env)) return NULL;
-                for (unsigned j = 0; j < DOMAIN_ENTRY_WORDS; ++j)
-                    if (values[j] < 0 || (uint64_t)values[j] > UINT32_MAX) return NULL;
-                request.domains.entries[i].list = values[0];
-                request.domains.entries[i].mode = values[1];
-                request.domains.entries[i].length = values[2];
-                for (unsigned j = 0; j < SAKAMOTO_DOMAIN_NAME_BYTES; ++j)
-                    request.domains.entries[i].name[j] = (uint64_t)values[3+j/4] >> (24-(j%4)*8);
-            }
-        }
-    }
-    if (handle && generation > 0 && valid && rule_count <= SAKAMOTO_RULE_CONFIG_MAX_RULES &&
-        (operation == 0 || operation == 2 || operation == 3 || operation == 4)) {
-        request.count = rule_count;
-        for (unsigned i = 0; i < request.count; ++i) {
-            jlong values[COMPLETE_RULE_WORDS];
-            (*env)->GetLongArrayRegion(env, fields, rule_offset + i * COMPLETE_RULE_WORDS, COMPLETE_RULE_WORDS,
-                                       values);
-            if ((*env)->ExceptionCheck(env))
-                return NULL;
-            for (unsigned j = 2; j < COMPLETE_RULE_WORDS; ++j)
-                if (values[j] < 0 || (uint64_t)values[j] > UINT32_MAX)
-                    return NULL;
-            request.rules[i].version = (uint64_t)values[0];
-            request.rules[i].base_version = (uint64_t)values[1];
-            request.rules[i].uid = (uint32_t)values[2];
-            request.rules[i].network_context = (uint32_t)values[3];
-            request.rules[i].ifindex = (uint32_t)values[4];
-            request.rules[i].priority = (uint32_t)values[5];
-            request.rules[i].order = (uint32_t)values[6];
-            request.rules[i].family = (uint32_t)values[7];
-            request.rules[i].protocol = (uint32_t)values[8];
-            request.rules[i].direction = (uint32_t)values[9];
-            request.rules[i].action = (uint32_t)values[10];
-            request.rules[i].source_prefix = (uint32_t)values[11];
-            request.rules[i].destination_prefix = (uint32_t)values[12];
-            request.rules[i].source_port_first = (uint32_t)values[13];
-            request.rules[i].source_port_last = (uint32_t)values[14];
-            request.rules[i].destination_port_first = (uint32_t)values[15];
-            request.rules[i].destination_port_last = (uint32_t)values[16];
-            request.rules[i].reserved = (uint32_t)values[17];
-            request.rules[i].expression_length = (uint32_t)values[26];
-            for (unsigned j = 0; j < 64; ++j)
-                request.rules[i].expression[j] = (uint64_t)values[27+j/4] >> (24-(j%4)*8);
-            for (unsigned j = 0; j < 16; ++j) {
-                request.rules[i].source_address[j] =
-                    (uint64_t)values[COMPLETE_SOURCE_WORD + j / 4] >> (24 - (j % 4) * 8);
-                request.rules[i].destination_address[j] =
-                    (uint64_t)values[COMPLETE_DESTINATION_WORD + j / 4] >> (24 - (j % 4) * 8);
-            }
-        }
-        code =
-            sakamoto_product_core_rule_config((sakamoto_product_core_handle_t *)(uintptr_t)handle,
-                                              (uint64_t)generation, &request, &status);
-    }
-    if (status.count > SAKAMOTO_RULE_CONFIG_MAX_RULES ||
-        status.active_count > SAKAMOTO_RULE_CONFIG_MAX_RULES ||
-        status.graph.group_count > SAKAMOTO_RULE_CONFIG_MAX_GROUPS || status.graph.edge_count > SAKAMOTO_RULE_CONFIG_MAX_EDGES || status.graph.binding_count > SAKAMOTO_RULE_CONFIG_MAX_BINDINGS ||
-        status.domains.list_count > SAKAMOTO_DOMAIN_MAX_LISTS || status.domains.entry_count > SAKAMOTO_DOMAIN_MAX_ENTRIES)
-        return NULL;
-    jlong header[] = {code,
-                      (jlong)status.generation,
-                      (jlong)status.saved_revision,
-                      (jlong)status.active_revision,
-                      (jlong)status.saved_rule_version,
-                      (jlong)status.active_rule_version,
-                      status.result,
-                      status.save_error,
-                      status.compile_error,
-                      status.count,
-                      status.active_count,
-                      status.error_index,
-                      status.compiler_status};
-    jlongArray result =
-        (*env)->NewLongArray(env, COMPLETE_REPLY_HEADER_WORDS + COMPLETE_RULE_WORDS * status.count +
-                                      status.active_count + 3 + status.graph.group_count +
-                                      3*status.graph.edge_count + 5*status.graph.binding_count +
-                                      2 + DOMAIN_ENTRY_WORDS*status.domains.entry_count + 2*DNS_CONFIG_WORDS);
-    if (!result)
-        return NULL;
-    (*env)->SetLongArrayRegion(env, result, 0, COMPLETE_REPLY_HEADER_WORDS, header);
-    for (unsigned i = 0; i < status.count; ++i) {
-        jlong values[COMPLETE_RULE_WORDS] = {(jlong)status.rules[i].version, 0};
-        values[2] = status.rules[i].uid;
-        values[3] = status.rules[i].network_context;
-        values[4] = status.rules[i].ifindex;
-        values[5] = status.rules[i].priority;
-        values[6] = status.rules[i].order;
-        values[7] = status.rules[i].family;
-        values[8] = status.rules[i].protocol;
-        values[9] = status.rules[i].direction;
-        values[10] = status.rules[i].action;
-        values[11] = status.rules[i].source_prefix;
-        values[12] = status.rules[i].destination_prefix;
-        values[13] = status.rules[i].source_port_first;
-        values[14] = status.rules[i].source_port_last;
-        values[15] = status.rules[i].destination_port_first;
-        values[16] = status.rules[i].destination_port_last;
-        values[17] = status.rules[i].reserved;
-        values[26] = status.rules[i].expression_length;
-        for (unsigned j = 0; j < 64; ++j)
-            values[27+j/4] |= (jlong)status.rules[i].expression[j] << (24-(j%4)*8);
-        for (unsigned j = 0; j < 16; ++j) {
-            values[COMPLETE_SOURCE_WORD + j / 4] |= (jlong)status.rules[i].source_address[j]
-                                                    << (24 - (j % 4) * 8);
-            values[COMPLETE_DESTINATION_WORD + j / 4] |=
-                (jlong)status.rules[i].destination_address[j] << (24 - (j % 4) * 8);
-        }
-        (*env)->SetLongArrayRegion(env, result,
-                                   COMPLETE_REPLY_HEADER_WORDS + i * COMPLETE_RULE_WORDS,
-                                   COMPLETE_RULE_WORDS, values);
-    }
-    for (unsigned i = 0; i < status.active_count; ++i) {
-        jlong version = (jlong)status.active_versions[i];
-        (*env)->SetLongArrayRegion(
-            env, result, COMPLETE_REPLY_HEADER_WORDS + status.count * COMPLETE_RULE_WORDS + i, 1,
-            &version);
-    }
-    jsize at = COMPLETE_REPLY_HEADER_WORDS + COMPLETE_RULE_WORDS * status.count + status.active_count;
-    jlong graph_header[] = {status.graph.group_count, status.graph.edge_count, status.graph.binding_count};
-    (*env)->SetLongArrayRegion(env, result, at, 3, graph_header); at += 3;
-    for (unsigned i = 0; i < status.graph.group_count; ++i) {
-        jlong value = status.graph.groups[i];
-        (*env)->SetLongArrayRegion(env, result, at++, 1, &value);
-    }
-    for (unsigned i = 0; i < status.graph.edge_count; ++i) {
-        const sakamoto_product_group_edge_t *e = &status.graph.edges[i];
-        jlong values[] = {e->group, e->kind, e->target};
-        (*env)->SetLongArrayRegion(env, result, at, 3, values); at += 3;
-    }
-    for (unsigned i = 0; i < status.graph.binding_count; ++i) {
-        const sakamoto_product_rule_binding_t *b = &status.graph.bindings[i];
-        jlong values[] = {b->id, b->uid, b->kind, b->target, b->mode};
-        (*env)->SetLongArrayRegion(env, result, at, 5, values); at += 5;
-    }
-    jlong domain_header[] = {status.domains.list_count, status.domains.entry_count};
-    (*env)->SetLongArrayRegion(env, result, at, 2, domain_header); at += 2;
-    for (unsigned i = 0; i < status.domains.entry_count; ++i) {
-        const sakamoto_product_domain_entry_t *entry = &status.domains.entries[i];
-        jlong values[DOMAIN_ENTRY_WORDS] = {entry->list, entry->mode, entry->length};
-        for (unsigned j = 0; j < SAKAMOTO_DOMAIN_NAME_BYTES; ++j)
-            values[3+j/4] |= (jlong)entry->name[j] << (24-(j%4)*8);
-        (*env)->SetLongArrayRegion(env, result, at, DOMAIN_ENTRY_WORDS, values); at += DOMAIN_ENTRY_WORDS;
-    }
-    const sakamoto_product_dns_config_t *dns[2]={&status.dns,&status.active_dns};
-    for (unsigned i=0;i<2;++i) {
-        uint32_t words[DNS_CONFIG_WORDS]; jlong values[DNS_CONFIG_WORDS];
-        memcpy(words,dns[i],sizeof(words)); dns_word_strings(words);
-        for(unsigned j=0;j<DNS_CONFIG_WORDS;++j) values[j]=words[j];
-        (*env)->SetLongArrayRegion(env,result,at,DNS_CONFIG_WORDS,values); at+=DNS_CONFIG_WORDS;
-    }
-    return result;
-}
 
 static void
 status_reset (sakamoto_product_status_t *status, uint64_t generation)
@@ -703,6 +282,32 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeQuery (
   return status_object (env, clazz, &status);
 }
 
+JNIEXPORT jlongArray JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativePolicyStartupState (
+    JNIEnv *env, jclass clazz, jlong handle, jlong generation)
+{
+  (void) clazz;
+  sakamoto_product_policy_startup_t state = {0};
+  uint32_t code = SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (handle && generation > 0)
+    {
+      code = sakamoto_product_core_policy_startup_state (
+          (sakamoto_product_core_handle_t *) (intptr_t) handle,
+          (uint64_t) generation, &state);
+    }
+  jlong values[5] = {
+    (jlong) code,
+    (jlong) state.generation,
+    (jlong) state.active_revision,
+    (jlong) state.save_error,
+    (jlong) state.compile_error,
+  };
+  jlongArray result = (*env)->NewLongArray (env, 5);
+  if (result != NULL)
+    (*env)->SetLongArrayRegion (env, result, 0, 5, values);
+  return result;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeStopRoot (
     JNIEnv *env, jclass clazz, jlong handle, jlong generation)
@@ -778,25 +383,6 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeDestroy (
       (sakamoto_product_core_handle_t *) (intptr_t) handle);
 }
 
-JNIEXPORT jstring JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeSniQuery(
-  JNIEnv *env,jclass type,jlong handle,jlong generation,jint worker,jint slot,jlong incarnation)
-{
-  (void)type;
-  sakamoto_product_sni_status_t s={0};
-  uint32_t code=SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
-  if(handle && generation>0 && worker>=0 && slot>=0 && incarnation>0)
-    code=sakamoto_product_core_sni_query((sakamoto_product_core_handle_t *)(uintptr_t)handle,
-      (uint64_t)generation,(uint32_t)worker,(uint32_t)slot,(uint64_t)incarnation,&s);
-  char text[1024];
-  snprintf(text,sizeof text,"code=%u\ngeneration=%" PRIu64 "\nworker=%u\nslot=%u\nincarnation=%" PRIu64
-    "\nresult=%u\nstop=%u\nattempts=%u\nbytes=%u\nwork=%u\ncacheBytes=%u\nprotocols=%" PRIu64
-    "\nprotocolsAvailable=%u\nname=%.*s\n",code,s.generation,s.worker,s.slot,s.incarnation,
-    s.result,s.stop,s.attempts,s.bytes,s.work,s.cache_bytes,s.protocols,s.protocols_available,
-    (int)s.name_length,s.name);
-  return (*env)->NewStringUTF(env,text);
-}
-
 typedef struct {
     JavaVM *vm;
     jobject service;
@@ -831,16 +417,14 @@ static jbyteArray product_control_array(JNIEnv *env, sakamoto_product_bytes_t by
 
 static void product_control_call(void *context, uint32_t action, uint32_t profile,
     sakamoto_product_bytes_t request, sakamoto_control_reply_fn reply, void *sink) {
+    (void)request;
     product_control_owner_t *owner = context;
     int attached;
     JNIEnv *env = product_control_env(owner->vm, &attached);
     if (!env) return;
     if ((*env)->PushLocalFrame(env, 4) == JNI_OK) {
-        jbyteArray input = product_control_array(env, request);
-        jbyteArray output = NULL;
-        if (input && !(*env)->ExceptionCheck(env))
-            output = (*env)->CallObjectMethod(env, owner->service, owner->dispatch,
-                    (jint)action, (jint)profile, input);
+        jbyteArray output = (*env)->CallObjectMethod(
+            env, owner->service, owner->dispatch, (jint)action, (jint)profile);
         if (output && !(*env)->ExceptionCheck(env)) {
             jsize length = (*env)->GetArrayLength(env, output);
             if (length > 0 && (uint32_t)length <= SAKAMOTO_CONTROL_MAX_BYTES) {
@@ -859,11 +443,12 @@ static void product_control_call(void *context, uint32_t action, uint32_t profil
 
 JNIEXPORT jlong JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlStart(
-    JNIEnv *env, jclass type, jstring path, jobject service) {
+    JNIEnv *env, jclass type, jstring path, jstring observation_store, jobject service) {
     (void)type;
+    if (!path || !observation_store || !service) return 0;
     jclass service_type = (*env)->GetObjectClass(env, service);
     if (!service_type) return 0;
-    jmethodID dispatch = (*env)->GetMethodID(env, service_type, "dispatchControl", "(II[B)[B");
+    jmethodID dispatch = (*env)->GetMethodID(env, service_type, "dispatchControl", "(II)[B");
     (*env)->DeleteLocalRef(env, service_type);
     if (!dispatch) return 0;
     product_control_owner_t *owner = calloc(1, sizeof(*owner));
@@ -874,12 +459,56 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlStart(
     if (!owner->service) { free(owner); return 0; }
     const char *path_chars = (*env)->GetStringUTFChars(env, path, NULL);
     if (!path_chars) { product_control_release(env, owner); return 0; }
+    const char *store_chars = (*env)->GetStringUTFChars(env, observation_store, NULL);
+    if (!store_chars) {
+        (*env)->ReleaseStringUTFChars(env, path, path_chars);
+        product_control_release(env, owner);
+        return 0;
+    }
     owner->server = sakamoto_product_control_start(
         (sakamoto_product_bytes_t){(const uint8_t *)path_chars, (uint32_t)strlen(path_chars)},
+        (sakamoto_product_bytes_t){(const uint8_t *)store_chars, (uint32_t)strlen(store_chars)},
         owner, product_control_call);
+    (*env)->ReleaseStringUTFChars(env, observation_store, store_chars);
     (*env)->ReleaseStringUTFChars(env, path, path_chars);
     if (!owner->server) { product_control_release(env, owner); return 0; }
     return (jlong)(uintptr_t)owner;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlAttachSession(
+    JNIEnv *env, jclass type, jlong server, jlong handle, jlong generation,
+    jstring observation_store) {
+    (void)type;
+    product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
+    if (!owner || !owner->server || !handle || generation <= 0) {
+        return (jint)SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+    }
+    const char *store_chars = NULL;
+    sakamoto_product_bytes_t store = {NULL, 0U};
+    if (observation_store) {
+        store_chars = (*env)->GetStringUTFChars(env, observation_store, NULL);
+        if (!store_chars) return (jint)SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+        store.data = (const uint8_t *)store_chars;
+        store.length = (uint32_t)strlen(store_chars);
+    }
+    uint32_t code = sakamoto_product_control_server_attach_session(
+        owner->server,
+        (sakamoto_product_core_handle_t *)(uintptr_t)handle,
+        (uint64_t)generation,
+        store);
+    if (store_chars) (*env)->ReleaseStringUTFChars(env, observation_store, store_chars);
+    return (jint)code;
+}
+
+JNIEXPORT void JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDetachSession(
+    JNIEnv *env, jclass type, jlong server) {
+    (void)env;
+    (void)type;
+    product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
+    if (!owner || !owner->server) return;
+    sakamoto_product_control_server_detach_session(owner->server);
 }
 
 JNIEXPORT void JNICALL
@@ -888,7 +517,7 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlShutdow
     (void)type;
     product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
     if (!owner) return;
-    // Shutdown joins the callback workers, including on accept-thread unwind.
+    // Shutdown detaches any active session and joins all callback workers.
     sakamoto_product_control_shutdown(owner->server);
     product_control_release(env, owner);
 }
@@ -901,35 +530,6 @@ typedef struct {
 static void product_control_java_reply(void *context, sakamoto_product_bytes_t response) {
     product_control_java_reply_t *sink = context;
     sink->output = product_control_array(sink->env, response);
-}
-
-JNIEXPORT jbyteArray JNICALL
-Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDispatch(
-    JNIEnv *env, jclass type, jlong handle, jlong generation, jstring store,
-    jbyteArray input) {
-    (void)type;
-    if (!store || !input) return NULL;
-    jsize length = (*env)->GetArrayLength(env, input);
-    if (length <= 0 || (uint32_t)length > SAKAMOTO_CONTROL_MAX_BYTES) return NULL;
-    const char *path = (*env)->GetStringUTFChars(env, store, NULL);
-    if (!path) return NULL;
-    jbyte *data = (*env)->GetByteArrayElements(env, input, NULL);
-    product_control_java_reply_t reply = {.env = env, .output = NULL};
-    if (data) {
-        sakamoto_product_bytes_t bytes = {(const uint8_t *)data, (uint32_t)length};
-        sakamoto_product_control_dispatch(
-            (sakamoto_product_core_handle_t *)(uintptr_t)handle,
-            generation > 0 ? (uint64_t)generation : 0U,
-            (sakamoto_product_bytes_t){(const uint8_t *)path, (uint32_t)strlen(path)},
-            bytes, product_control_java_reply, &reply);
-        (*env)->ReleaseByteArrayElements(env, input, data, JNI_ABORT);
-    }
-    (*env)->ReleaseStringUTFChars(env, store, path);
-    if ((*env)->ExceptionCheck(env)) {
-        if (reply.output) (*env)->DeleteLocalRef(env, reply.output);
-        return NULL;
-    }
-    return reply.output;
 }
 
 JNIEXPORT jbyteArray JNICALL

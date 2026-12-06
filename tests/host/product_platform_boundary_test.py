@@ -65,12 +65,13 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
         capture = body(service, "continueProductCoreStartup")
         self.ordered(capture, "readiness.awaitInitialPolicy(session, process",
                      "validateRuntimePolicySnapshot(generation, status)",
-                     "manageRuleConfiguration(productCoreSession, 0, 0L, RuleConfiguration.Rule.empty())",
+                     "startObservation(session, observationStorePath())",
                      "if (selected == RuntimeProfile.ROOT)",
                      "installProductRootNfqueueHook(activeWorkerPlacement.ownerCount, generation)",
-                     "productCaptureStarted = true", "publishProductCoreRunning(")
+                     "productCaptureStarted = true", "attachControlSession(session)",
+                     "publishProductCoreRunning(")
         self.ordered(body(readiness, "awaitInitialPolicy"),
-                     "session.completeRuleConfig(0, 0L, new long[0])",
+                     "session.queryPolicyStartupState()",
                      "config.activeRevision != 0 && status.policyActiveRevision == config.activeRevision",
                      "status.productGraphEnabled != 0) return status")
         install = body(firewall, "installProductRootNfqueueHook")
@@ -164,7 +165,7 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
         capture = body(service, "continueProductCoreStartup")
         self.ordered(capture, "readiness.awaitInitialPolicy(session, process",
                      "validateRuntimePolicySnapshot(generation, status)",
-                     "manageRuleConfiguration(productCoreSession, 0, 0L, RuleConfiguration.Rule.empty())",
+                     "startObservation(session, observationStorePath())",
                      "vpnCapture.start(")
         vpn = body(source(JAVA + "VpnCaptureSession.java"), "start")
         self.ordered(vpn, "tracker.dnsServers(underlay, ipv6)", '"vpn_dns_unavailable"',

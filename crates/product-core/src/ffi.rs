@@ -6,7 +6,8 @@ use crate::{
 };
 use std::os::raw::c_uint;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 #[repr(C)]
 pub(super) struct ProductSession {
@@ -80,10 +81,10 @@ pub unsafe extern "C" fn sakamoto_product_core_observation_start(
         return ErrorCode::InvalidArgument.raw();
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         match core.start_observation() {
             Ok(()) => 0,
             Err(_) => ErrorCode::ApiUnavailable.raw(),
@@ -114,16 +115,18 @@ pub unsafe extern "C" fn sakamoto_product_core_observation_start_at_boot(
         return ErrorCode::InvalidArgument.raw();
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
         let path = match socket_path(store_path) {
             Ok(path) => path,
             Err(_) => return ErrorCode::InvalidArgument.raw(),
         };
-        match core.start_observation_at_with_boot_count(std::path::Path::new(&path),
-            (boot_count >= 0).then_some(boot_count as u32)) {
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
+        match core.start_observation_at_with_boot_count(
+            std::path::Path::new(&path),
+            (boot_count >= 0).then_some(boot_count as u32),
+        ) {
             Ok(()) => 0,
             Err(_) => ErrorCode::ApiUnavailable.raw(),
         }
@@ -155,10 +158,10 @@ pub unsafe extern "C" fn sakamoto_product_core_observation_query(
         *out_length = 0;
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         if operation != 0 && core.pause_observation(operation == 1).is_err() {
             return ErrorCode::ApiUnavailable.raw();
         }
@@ -224,8 +227,10 @@ pub unsafe extern "C" fn sakamoto_product_core_observation_page_query(
     }
     unsafe { *out_length = 0; }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation { return ErrorCode::StaleHandle.raw(); }
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         if operation != 0 && core.pause_observation(operation == 1).is_err() {
             return ErrorCode::ApiUnavailable.raw();
         }
@@ -270,10 +275,10 @@ pub unsafe extern "C" fn sakamoto_product_core_rule_import(
         *out_length = 0;
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         let bytes = if input.length == 0 {
             &[][..]
         } else if input.length as usize > crate::rule_import::MAX_IMPORT_BYTES {
@@ -308,6 +313,56 @@ pub unsafe extern "C" fn sakamoto_product_core_rule_import(
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProductPolicyStartupState {
+    pub generation: u64,
+    pub active_revision: u64,
+    pub save_error: u32,
+    pub compile_error: u32,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_core_policy_startup_state(
+    handle: *mut ProductCoreHandle,
+    generation: u64,
+    out_state: *mut ProductPolicyStartupState,
+) -> c_uint {
+    if out_state.is_null() {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    unsafe {
+        *out_state = ProductPolicyStartupState::default();
+    }
+    if handle.is_null() || generation == 0 {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
+        match core.query_rule_config() {
+            Ok(status) => {
+                unsafe {
+                    *out_state = ProductPolicyStartupState {
+                        generation: status.generation,
+                        active_revision: status.active_revision,
+                        save_error: status.save_error,
+                        compile_error: status.compile_error,
+                    };
+                }
+                0
+            }
+            Err(ProductError::Native { code, .. }) => code.raw(),
+            Err(_) => ErrorCode::InternalError.raw(),
+        }
+    })) {
+        Ok(code) => code,
+        Err(_) => ErrorCode::InternalError.raw(),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn sakamoto_product_core_rule_config(
     handle: *mut ProductCoreHandle,
@@ -323,10 +378,10 @@ pub unsafe extern "C" fn sakamoto_product_core_rule_config(
         (*out_status).error_index = u32::MAX;
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         match core.rule_config_boxed(unsafe { &*request }) {
             Ok(status) => {
                 unsafe { out_status.copy_from_nonoverlapping(&*status, 1) };
@@ -352,10 +407,10 @@ pub unsafe extern "C" fn sakamoto_product_core_publish_network(
         return ErrorCode::InvalidArgument.raw();
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
+        let core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         match core.session {
             Some(session) => unsafe {
                 sakamoto_product_session_publish_network(session.as_ptr(), generation, snapshot)
@@ -381,10 +436,10 @@ pub unsafe extern "C" fn sakamoto_product_core_stop_root(
         return ErrorCode::InvalidArgument.raw();
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
+        let core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         match core.session {
             Some(session) => unsafe {
                 sakamoto_product_session_stop_root(session.as_ptr(), generation, out_stopped)
@@ -408,10 +463,26 @@ pub fn api_version() -> u32 {
 /// Opaque owner exposed by the small C facade below.
 ///
 /// The pointer is deliberately the only thing crossing the native boundary;
-/// ProductCore and its generated-VAPI session remain Rust-owned.
+/// ProductCore and its generated-VAPI session remain Rust-owned behind
+/// `Arc<Mutex<ProductCore>>` so the Android control server can share access
+/// through its lock-protected active session slot with zero raw-pointer sharing.
 #[repr(C)]
 pub struct ProductCoreHandle {
-    core: ProductCore,
+    core: Arc<Mutex<ProductCore>>,
+    generation: u64,
+}
+
+impl ProductCoreHandle {
+    fn lock_for_generation(&self, generation: u64) -> Result<MutexGuard<'_, ProductCore>, ErrorCode> {
+        if self.generation != generation {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let guard = self.core.lock().map_err(|_| ErrorCode::InternalError)?;
+        if guard.generation() != generation {
+            return Err(ErrorCode::StaleHandle);
+        }
+        Ok(guard)
+    }
 }
 
 pub(super) fn copy_status_text(destination: &mut [u8], value: &str) {
@@ -719,9 +790,13 @@ pub unsafe extern "C" fn sakamoto_product_core_connect(
         };
         match ProductCore::connect(Path::new(&path), generation) {
             Ok((core, status)) => {
+                let handle = ProductCoreHandle {
+                    generation: core.generation(),
+                    core: Arc::new(Mutex::new(core)),
+                };
                 unsafe {
                     *out_status = status_to_ffi(&status);
-                    *out_handle = Box::into_raw(Box::new(ProductCoreHandle { core }));
+                    *out_handle = Box::into_raw(Box::new(handle));
                 }
                 Ok(())
             }
@@ -756,15 +831,22 @@ pub unsafe extern "C" fn sakamoto_product_core_query(
         return ErrorCode::InvalidArgument.raw();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let handle = unsafe { &mut *handle };
-        if handle.core.generation() != generation {
-            let mut status = Status::empty(generation);
-            status.code = ErrorCode::StaleHandle;
-            status.error_detail = "Product Core generation does not match the handle".to_owned();
-            unsafe { *out_status = status_to_ffi(&status) };
-            return Err(ErrorCode::StaleHandle);
-        }
-        match handle.core.query() {
+        let handle = unsafe { &*handle };
+        let mut core = match handle.lock_for_generation(generation) {
+            Ok(core) => core,
+            Err(code) => {
+                let mut status = Status::empty(generation);
+                status.code = code;
+                status.error_detail = if code == ErrorCode::StaleHandle {
+                    "Product Core generation does not match the handle".to_owned()
+                } else {
+                    "Product Core session lock poisoned".to_owned()
+                };
+                unsafe { *out_status = status_to_ffi(&status) };
+                return Err(code);
+            }
+        };
+        match core.query() {
             Ok(status) => {
                 unsafe { *out_status = status_to_ffi(&status) };
                 Ok(())
@@ -803,15 +885,22 @@ pub unsafe extern "C" fn sakamoto_product_core_query_diagnostics(
         return ErrorCode::InvalidArgument.raw();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let handle = unsafe { &mut *handle };
-        if handle.core.generation() != generation {
-            let mut diag = Diagnostics::empty(generation);
-            diag.code = ErrorCode::StaleHandle;
-            diag.error_detail = "Product Core generation does not match the handle".to_owned();
-            unsafe { *out_diagnostics = diagnostics_to_ffi(&diag) };
-            return Err(ErrorCode::StaleHandle);
-        }
-        match handle.core.query_diagnostics() {
+        let handle = unsafe { &*handle };
+        let mut core = match handle.lock_for_generation(generation) {
+            Ok(core) => core,
+            Err(code) => {
+                let mut diag = Diagnostics::empty(generation);
+                diag.code = code;
+                diag.error_detail = if code == ErrorCode::StaleHandle {
+                    "Product Core generation does not match the handle".to_owned()
+                } else {
+                    "Product Core session lock poisoned".to_owned()
+                };
+                unsafe { *out_diagnostics = diagnostics_to_ffi(&diag) };
+                return Err(code);
+            }
+        };
+        match core.query_diagnostics() {
             Ok(diagnostics) => {
                 unsafe { *out_diagnostics = diagnostics_to_ffi(&diagnostics) };
                 Ok(())
@@ -841,8 +930,9 @@ pub unsafe extern "C" fn sakamoto_product_core_disconnect(
         return ErrorCode::InvalidArgument.raw();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let handle = unsafe { &mut *handle };
-        handle.core.disconnect().map_err(|error| error.code())
+        let handle = unsafe { &*handle };
+        let mut core = handle.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.disconnect().map_err(|error| error.code())
     }));
     match result {
         Ok(Ok(())) => ErrorCode::Ok.raw(),
@@ -858,8 +948,11 @@ pub unsafe extern "C" fn sakamoto_product_core_destroy(handle: *mut ProductCoreH
         return ErrorCode::InvalidArgument.raw();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut handle = unsafe { Box::from_raw(handle) };
-        let code = handle.core.disconnect().map_err(|error| error.code());
+        let handle = unsafe { Box::from_raw(handle) };
+        let code = {
+            let mut core = handle.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.disconnect().map_err(|error| error.code())
+        };
         drop(handle);
         code
     }));
@@ -886,10 +979,10 @@ pub unsafe extern "C" fn sakamoto_product_core_sni_query(
         *out = crate::SniStatus::default();
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let core = unsafe { &mut (*handle).core };
-        if core.generation != generation {
-            return ErrorCode::StaleHandle.raw();
-        }
+        let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+            Ok(core) => core,
+            Err(code) => return code.raw(),
+        };
         match core.query_sni(worker, slot, incarnation) {
             Ok(status) => {
                 unsafe { *out = status };
@@ -904,16 +997,128 @@ pub unsafe extern "C" fn sakamoto_product_core_sni_query(
     }
 }
 
-// Control IPC keeps only this callback owner. An Android ProductCoreHandle
-// crosses JNI only for a synchronous dispatch on its owning lifecycle worker.
+// Control IPC keeps this callback owner for lifecycle/status calls only
+// (`status`, `runtime.start`, `runtime.stop`, `runtime.pause`, `runtime.resume`).
+// All management requests (`rules.*`, `observations.*`, `health.ping`) execute
+// directly on the Rust control-server worker thread via `ActiveSessionSlot`.
 type ControlReplySink = unsafe extern "C" fn(*mut std::ffi::c_void, ProductBytes);
 type ControlCall = unsafe extern "C" fn(
     *mut std::ffi::c_void, u32, u32, ProductBytes, ControlReplySink, *mut std::ffi::c_void,
 );
 
+struct ActiveSession<T> {
+    core: Arc<Mutex<T>>,
+    generation: u64,
+}
+
+struct SlotState<T> {
+    active: Option<ActiveSession<T>>,
+    in_flight: usize,
+    observation_store: PathBuf,
+}
+
+struct ActiveSessionSlot<T = ProductCore> {
+    state: Mutex<SlotState<T>>,
+    drained: Condvar,
+}
+
+struct SessionLease<T> {
+    slot: Arc<ActiveSessionSlot<T>>,
+    session: Option<ActiveSession<T>>,
+    observation_store: PathBuf,
+}
+
+impl<T> ActiveSessionSlot<T> {
+    fn new(observation_store: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SlotState {
+                active: None,
+                in_flight: 0,
+                observation_store,
+            }),
+            drained: Condvar::new(),
+        })
+    }
+
+    fn attach(&self, core: Arc<Mutex<T>>, generation: u64, observation_store: Option<PathBuf>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Atomically stop any new callers from entering the prior generation and
+        // drain in-flight calls before publishing the new active session.
+        state.active = None;
+        state = self
+            .drained
+            .wait_while(state, |s| s.in_flight > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = observation_store {
+            state.observation_store = store;
+        }
+        state.active = Some(ActiveSession { core, generation });
+    }
+
+    fn detach(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = None;
+        let _guard = self
+            .drained
+            .wait_while(state, |s| s.in_flight > 0)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn acquire(self: &Arc<Self>) -> SessionLease<T> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let observation_store = state.observation_store.clone();
+        let session = state.active.as_ref().map(|active| ActiveSession {
+            core: Arc::clone(&active.core),
+            generation: active.generation,
+        });
+        if session.is_some() {
+            state.in_flight += 1;
+        }
+        SessionLease {
+            slot: Arc::clone(self),
+            session,
+            observation_store,
+        }
+    }
+}
+
+impl<T> SessionLease<T> {
+    fn observation_store(&self) -> &Path {
+        &self.observation_store
+    }
+
+    fn generation(&self) -> Option<u64> {
+        self.session.as_ref().map(|s| s.generation)
+    }
+
+    fn core(&self) -> Option<&Arc<Mutex<T>>> {
+        self.session.as_ref().map(|s| &s.core)
+    }
+}
+
+impl<T> Drop for SessionLease<T> {
+    fn drop(&mut self) {
+        // Drop the Arc<Mutex<T>> clone BEFORE decrementing in_flight and notifying
+        // detach waiters, guaranteeing strong_count returns to 1 before detach returns.
+        if self.session.take().is_some() {
+            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight -= 1;
+            if state.in_flight == 0 {
+                self.slot.drained.notify_all();
+            }
+        }
+    }
+}
+
+pub struct ProductControlServer {
+    server: crate::control_server::ControlServer,
+    slot: Arc<ActiveSessionSlot<ProductCore>>,
+}
+
 struct ForeignControl {
     owner: *mut std::ffi::c_void,
     call: ControlCall,
+    slot: Arc<ActiveSessionSlot<ProductCore>>,
 }
 
 // The host guarantees concurrent callback safety. The host owns the context
@@ -936,50 +1141,138 @@ fn control_argument(message: impl Into<String>) -> sakamoto_control_ipc::Control
     sakamoto_control_ipc::ControlError::new("invalid_argument", message)
 }
 
+fn enrich_android_status_with_slot(
+    result: serde_json::Value,
+    slot: &Arc<ActiveSessionSlot<ProductCore>>,
+) -> crate::control_server::ControlResult {
+    use crate::control_server::{status_value, update_core_status};
+    use sakamoto_control_ipc::{ControlRuntimeStatus, RuntimeState};
+    let mut status: ControlRuntimeStatus = match serde_json::from_value(result.clone()) {
+        Ok(status) => status,
+        Err(_) => return Ok(result),
+    };
+    if status.state != RuntimeState::Running || status.generation == 0 {
+        return Ok(result);
+    }
+    let lease = slot.acquire();
+    if lease.generation() != Some(status.generation) {
+        return Ok(result);
+    }
+    let Some(core) = lease.core() else {
+        return Ok(result);
+    };
+    let mut guard = match core.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            status.core_ready = false;
+            status.adapter_available = false;
+            status.protection_running = false;
+            status.policy_active_revision = None;
+            status.policy_effective_rules = None;
+            status.logical_hits = None;
+            status.actual_drops = None;
+            status.error_code = Some("internal_error".into());
+            status.error_message = Some("Product Core session lock poisoned".into());
+            return status_value(status);
+        }
+    };
+    match guard.query() {
+        Ok(live) => update_core_status(&mut status, &live),
+        Err(_) => {
+            status.core_ready = false;
+            status.adapter_available = false;
+            status.protection_running = false;
+            status.policy_active_revision = None;
+            status.policy_effective_rules = None;
+            status.logical_hits = None;
+            status.actual_drops = None;
+            status.error_code = Some("product_core_query_failed".into());
+            status.error_message = Some("Product Core health query failed".into());
+        }
+    }
+    drop(guard);
+    drop(lease);
+    status_value(status)
+}
+
 impl ForeignControl {
-    fn dispatch(&self, request: sakamoto_control_ipc::ControlRequest) -> crate::control_server::ControlResult {
+    fn dispatch(
+        &self,
+        request: sakamoto_control_ipc::ControlRequest,
+    ) -> crate::control_server::ControlResult {
+        use crate::control_server::dispatch_management;
         use sakamoto_control_ipc::{ControlError, ControlRequest, ControlResponse, RuntimeProfile};
-        let action = match &request {
-            ControlRequest::Status => 1,
-            ControlRequest::Start(_) => 2,
-            ControlRequest::Stop => 3,
-            ControlRequest::Pause => 4,
-            ControlRequest::Resume => 5,
-            _ => 0,
-        };
-        let profile = match &request {
-            ControlRequest::Start(params) => match params.profile {
-                None => 0,
-                Some(RuntimeProfile::Root) => 1,
-                Some(RuntimeProfile::Vpn) => 2,
-                Some(RuntimeProfile::LinuxHost) => return Err(ControlError::new("unsupported", "Android supports only root and vpn")),
-            },
-            _ => 0,
-        };
-        let request = if action == 0 {
-            serde_json::to_vec(&request).map_err(|error| control_argument(error.to_string()))?
-        } else {
-            Vec::new()
+        let (action, profile) = match &request {
+            ControlRequest::Status => (1u32, 0u32),
+            ControlRequest::Start(params) => {
+                let profile = match params.profile {
+                    None => 0,
+                    Some(RuntimeProfile::Root) => 1,
+                    Some(RuntimeProfile::Vpn) => 2,
+                    Some(RuntimeProfile::LinuxHost) => {
+                        return Err(ControlError::new(
+                            "unsupported",
+                            "Android supports only root and vpn",
+                        ));
+                    }
+                };
+                (2u32, profile)
+            }
+            ControlRequest::Stop => (3u32, 0u32),
+            ControlRequest::Pause => (4u32, 0u32),
+            ControlRequest::Resume => (5u32, 0u32),
+            // All management methods execute directly on the Rust control-server
+            // worker thread via the lock-protected active session slot (never crossing
+            // into Java or the Android lifecycle queue).
+            _ => {
+                let lease = self.slot.acquire();
+                let store = lease.observation_store().to_path_buf();
+                return match lease.core() {
+                    Some(core) => {
+                        let mut guard = core.lock().map_err(|_| {
+                            ControlError::new("internal_error", "Product Core session lock poisoned")
+                        })?;
+                        dispatch_management(request, Some(&mut guard), &store)
+                    }
+                    None => dispatch_management(request, None, &store),
+                };
+            }
         };
 
         unsafe extern "C" fn receive(out: *mut std::ffi::c_void, bytes: ProductBytes) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let out = unsafe { &mut *out.cast::<Option<ControlResponse>>() };
-                *out = unsafe { control_bytes(bytes) }.and_then(|bytes| serde_json::from_slice(bytes).ok());
+                *out = unsafe { control_bytes(bytes) }
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok());
             }));
         }
         let mut reply: Option<ControlResponse> = None;
         unsafe {
             (self.call)(
-                self.owner, action, profile,
-                ProductBytes { data: request.as_ptr(), length: request.len() as u32 },
-                receive, (&mut reply as *mut Option<ControlResponse>).cast(),
+                self.owner,
+                action,
+                profile,
+                ProductBytes {
+                    data: std::ptr::null(),
+                    length: 0,
+                },
+                receive,
+                (&mut reply as *mut Option<ControlResponse>).cast(),
             );
         }
         match reply {
-            Some(ControlResponse::Ok { result }) => Ok(result),
+            Some(ControlResponse::Ok { result }) => {
+                if matches!(action, 1 | 2 | 5) {
+                    enrich_android_status_with_slot(result, &self.slot)
+                } else {
+                    Ok(result)
+                }
+            }
             Some(ControlResponse::Error { error }) => Err(error),
-            None => Err(ControlError::new("android_dispatch_failed", "RuntimeService returned no valid control result")),
+            None => Err(ControlError::new(
+                "android_dispatch_failed",
+                "RuntimeService returned no valid control result",
+            )),
         }
     }
 }
@@ -987,16 +1280,26 @@ impl ForeignControl {
 #[no_mangle]
 pub unsafe extern "C" fn sakamoto_product_control_start(
     path: ProductBytes,
+    observation_store: ProductBytes,
     owner: *mut std::ffi::c_void,
     call: ControlCall,
-) -> *mut crate::control_server::ControlServer {
-    let foreign = ForeignControl { owner, call };
+) -> *mut ProductControlServer {
     match catch_unwind(AssertUnwindSafe(move || {
         let path = socket_path(path).ok()?;
-        match crate::control_server::ControlServer::bind(Path::new(&path), "android", &[],
-            move |request| foreign.dispatch(request))
-        {
-            Ok(server) => Some(Box::into_raw(Box::new(server))),
+        let store = socket_path(observation_store).ok()?;
+        let slot = ActiveSessionSlot::new(PathBuf::from(store));
+        let foreign = ForeignControl {
+            owner,
+            call,
+            slot: Arc::clone(&slot),
+        };
+        match crate::control_server::ControlServer::bind(
+            Path::new(&path),
+            "android",
+            &[],
+            move |request| foreign.dispatch(request),
+        ) {
+            Ok(server) => Some(Box::into_raw(Box::new(ProductControlServer { server, slot }))),
             Err(error) => {
                 eprintln!("control IPC: cannot listen at {path}: {error}");
                 None
@@ -1009,11 +1312,61 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn sakamoto_product_control_shutdown(server: *mut crate::control_server::ControlServer) {
-    if server.is_null() { return; }
+pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
+    server: *mut ProductControlServer,
+    handle: *mut ProductCoreHandle,
+    generation: u64,
+    observation_store: ProductBytes,
+) -> c_uint {
+    if server.is_null() || handle.is_null() || generation == 0 {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let server = unsafe { &*server };
+        let handle = unsafe { &*handle };
+        if handle.generation != generation {
+            return ErrorCode::StaleHandle.raw();
+        }
+        let store = if observation_store.length == 0 {
+            None
+        } else {
+            match socket_path(observation_store) {
+                Ok(path) => Some(PathBuf::from(path)),
+                Err(_) => return ErrorCode::InvalidArgument.raw(),
+            }
+        };
+        server
+            .slot
+            .attach(Arc::clone(&handle.core), generation, store);
+        ErrorCode::Ok.raw()
+    })) {
+        Ok(code) => code,
+        Err(_) => ErrorCode::InternalError.raw(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_control_server_detach_session(
+    server: *mut ProductControlServer,
+) {
+    if server.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let server = unsafe { &*server };
+        server.slot.detach();
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sakamoto_product_control_shutdown(server: *mut ProductControlServer) {
+    if server.is_null() {
+        return;
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let mut server = unsafe { Box::from_raw(server) };
-        if !server.shutdown() {
+        server.slot.detach();
+        if !server.server.shutdown() {
             eprintln!("control IPC: listener panicked; all callback workers joined");
         }
     }));
@@ -1133,13 +1486,21 @@ pub unsafe extern "C" fn sakamoto_product_control_status(
             let core_status = if handle.is_null() {
                 None
             } else {
-                let core = unsafe { &mut (*handle).core };
-                if core.generation() != generation {
-                    return Err(ControlError::new(
-                        "stale_session",
-                        "Product Core generation changed",
-                    ));
-                }
+                let mut core = match unsafe { (*handle).lock_for_generation(generation) } {
+                    Ok(core) => core,
+                    Err(ErrorCode::StaleHandle) => {
+                        return Err(ControlError::new(
+                            "stale_session",
+                            "Product Core generation changed",
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(ControlError::new(
+                            "internal_error",
+                            "Product Core session lock poisoned",
+                        ));
+                    }
+                };
                 core.query().ok()
             };
             let status = project_android_status(
@@ -1155,42 +1516,6 @@ pub unsafe extern "C" fn sakamoto_product_control_status(
             status_value(status)
         };
         serde_json::to_vec(&ControlResponse::from(project()))
-    }));
-    emit_control_reply(encoded, sink, sink_context);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn sakamoto_product_control_dispatch(
-    handle: *mut ProductCoreHandle,
-    generation: u64,
-    store: ProductBytes,
-    request: ProductBytes,
-    sink: ControlReplySink,
-    sink_context: *mut std::ffi::c_void,
-) {
-    use crate::control_server::dispatch_management;
-    use sakamoto_control_ipc::{ControlError, ControlResponse};
-    // Dev/test unwind builds contain dispatch and encoding panics at the
-    // ABI boundary. Workspace release builds use panic = "abort".
-    let encoded = catch_unwind(AssertUnwindSafe(|| {
-        let dispatch = || {
-            let core = if handle.is_null() {
-                None
-            } else {
-                // The caller holds its Session monitor, and its owning lifecycle
-                // queue cannot run disconnect/destroy until this dispatch returns.
-                let core = unsafe { &mut (*handle).core };
-                if core.generation() != generation {
-                    return Err(ControlError::new("stale_session", "Product Core generation changed"));
-                }
-                Some(core)
-            };
-            let store = socket_path(store).map_err(|_| control_argument("invalid observation path"))?;
-            let input = unsafe { control_bytes(request) }.ok_or_else(|| control_argument("invalid request bytes"))?;
-            let request = serde_json::from_slice(input).map_err(|error| control_argument(error.to_string()))?;
-            dispatch_management(request, core, Path::new(&store))
-        };
-        serde_json::to_vec(&ControlResponse::from(dispatch()))
     }));
     emit_control_reply(encoded, sink, sink_context);
 }
@@ -1306,5 +1631,345 @@ mod control_status_tests {
         assert_eq!(decoded.error_code, None);
         assert_eq!(decoded.error_message, None);
         assert_eq!(decoded.policy_active_revision, None);
+    }
+
+    #[test]
+    fn active_session_slot_detach_blocks_new_calls_and_drains_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct MockSession {
+            generation: u64,
+            destroyed: Arc<AtomicBool>,
+        }
+
+        let slot = ActiveSessionSlot::<MockSession>::new(PathBuf::from("/tmp/unused.json"));
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let session = Arc::new(Mutex::new(MockSession {
+            generation: 11,
+            destroyed: Arc::clone(&destroyed),
+        }));
+        slot.attach(Arc::clone(&session), 11, None);
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let worker = {
+            let slot = Arc::clone(&slot);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            std::thread::spawn(move || {
+                let lease = slot.acquire();
+                assert_eq!(lease.generation(), Some(11));
+                let core = lease.core().expect("attached session");
+                {
+                    let guard = core.lock().unwrap();
+                    assert_eq!(guard.generation, 11);
+                    assert!(!guard.destroyed.load(Ordering::Acquire));
+                }
+                entered.store(true, Ordering::Release);
+                let (lock, cv) = &*release;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+                // Still safe to access while holding the lease before drop!
+                let guard = core.lock().unwrap();
+                assert!(!guard.destroyed.load(Ordering::Acquire));
+                guard.generation
+            })
+        };
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let detach_done = Arc::new(AtomicBool::new(false));
+        let detacher = {
+            let slot = Arc::clone(&slot);
+            let detach_done = Arc::clone(&detach_done);
+            std::thread::spawn(move || {
+                slot.detach();
+                detach_done.store(true, Ordering::Release);
+            })
+        };
+
+        // Wait until detach has cleared the active slot so new callers see None.
+        let mut saw_detached = false;
+        for _ in 0..200 {
+            let probe = slot.acquire();
+            if probe.core().is_none() {
+                saw_detached = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(saw_detached, "detach must atomically clear active session");
+        assert!(
+            !detach_done.load(Ordering::Acquire),
+            "detach must wait for in-flight call to drain"
+        );
+
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(worker.join().unwrap(), 11);
+        detacher.join().unwrap();
+        assert!(detach_done.load(Ordering::Acquire));
+        assert_eq!(
+            Arc::strong_count(&session),
+            1,
+            "every lease Arc clone must be dropped before detach returns"
+        );
+        destroyed.store(true, Ordering::Release);
+        drop(session);
+    }
+
+    #[test]
+    fn active_session_slot_high_concurrency_attach_detach_reattach_destroy_race() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        struct MockSession {
+            generation: u64,
+            alive: Arc<AtomicBool>,
+            calls: u64,
+        }
+
+        impl Drop for MockSession {
+            fn drop(&mut self) {
+                self.alive.store(false, Ordering::Release);
+            }
+        }
+
+        let slot = ActiveSessionSlot::<MockSession>::new(PathBuf::from("/tmp/obs.json"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let attached_hits = Arc::new(AtomicUsize::new(0));
+        let detached_hits = Arc::new(AtomicUsize::new(0));
+        let max_seen_gen = Arc::new(AtomicU64::new(0));
+
+        let mut workers = Vec::new();
+        for _ in 0..12 {
+            let slot = Arc::clone(&slot);
+            let stop = Arc::clone(&stop);
+            let attached_hits = Arc::clone(&attached_hits);
+            let detached_hits = Arc::clone(&detached_hits);
+            let max_seen_gen = Arc::clone(&max_seen_gen);
+            workers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let lease = slot.acquire();
+                    if let (Some(gen), Some(core)) = (lease.generation(), lease.core()) {
+                        let mut guard = core.lock().unwrap();
+                        // Never see a destroyed session or mismatched generation.
+                        assert!(guard.alive.load(Ordering::Acquire));
+                        assert_eq!(guard.generation, gen);
+                        guard.calls += 1;
+                        attached_hits.fetch_add(1, Ordering::Relaxed);
+                        max_seen_gen.fetch_max(gen, Ordering::Relaxed);
+                    } else {
+                        detached_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+
+        for gen in 1..=200u64 {
+            let alive = Arc::new(AtomicBool::new(true));
+            let session = Arc::new(Mutex::new(MockSession {
+                generation: gen,
+                alive: Arc::clone(&alive),
+                calls: 0,
+            }));
+            slot.attach(
+                Arc::clone(&session),
+                gen,
+                Some(PathBuf::from(format!("/tmp/obs-{gen}.json"))),
+            );
+            std::thread::yield_now();
+            if gen % 3 == 0 {
+                // Also exercise direct reattach draining the prior generation before detach.
+                let next_alive = Arc::new(AtomicBool::new(true));
+                let next = Arc::new(Mutex::new(MockSession {
+                    generation: gen + 10_000,
+                    alive: Arc::clone(&next_alive),
+                    calls: 0,
+                }));
+                slot.attach(Arc::clone(&next), gen + 10_000, None);
+                assert_eq!(Arc::strong_count(&session), 1);
+                drop(session);
+                assert!(!alive.load(Ordering::Acquire));
+                slot.detach();
+                assert_eq!(Arc::strong_count(&next), 1);
+                drop(next);
+                assert!(!next_alive.load(Ordering::Acquire));
+            } else {
+                slot.detach();
+                assert_eq!(Arc::strong_count(&session), 1);
+                drop(session);
+                assert!(!alive.load(Ordering::Acquire));
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(attached_hits.load(Ordering::Relaxed) > 0);
+        assert!(detached_hits.load(Ordering::Relaxed) > 0);
+        assert!(max_seen_gen.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn android_control_server_dispatches_management_directly_in_rust_when_detached() {
+        use sakamoto_control_ipc::{ActivityPageParams, ClientError, ControlClient};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("s374-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("control.sock");
+        let store = dir.join("overall.json");
+        {
+            use crate::observation::{Attribution, FlowRecord};
+            use crate::observation_store::ObservationStore;
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64;
+            let mut db = ObservationStore::open(&store).expect("open sqlite store");
+            db.consume(
+                &[FlowRecord {
+                    generation: 5,
+                    slot: 1,
+                    incarnation: 1,
+                    sequence: 1,
+                    activity_utc_us: at,
+                    first_seen: 1,
+                    last_seen: 1,
+                    packets: [2, 0],
+                    bytes: [128, 0],
+                    ended: true,
+                    attribution: [
+                        Attribution {
+                            valid: true,
+                            segment: 1,
+                            activity_utc_us: at,
+                            policy_generation: 5,
+                            policy_revision: 1,
+                            policy_hash: 9,
+                            uid: 10123,
+                            winner: 65537,
+                            name: "s374-offline".into(),
+                            declared_action: 1,
+                            actual_action: 1,
+                            ..Default::default()
+                        },
+                        Attribution::default(),
+                    ],
+                    ..Default::default()
+                }],
+                at,
+            )
+            .expect("consume flow");
+            db.flush().expect("flush sqlite");
+        }
+        let calls = Box::into_raw(Box::new(AtomicUsize::new(0)));
+
+        unsafe extern "C" fn lifecycle_cb(
+            owner: *mut std::ffi::c_void,
+            action: u32,
+            _profile: u32,
+            _request: ProductBytes,
+            sink: ControlReplySink,
+            sink_ctx: *mut std::ffi::c_void,
+        ) {
+            let counter = unsafe { &*owner.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let pb = |s: &str| ProductBytes {
+                data: s.as_ptr(),
+                length: s.len() as u32,
+            };
+            assert_eq!(action, 1, "only status/lifecycle should invoke Java callback");
+            let meta = ProductControlStatusMeta {
+                profile: pb("root"),
+                state: pb("stopped"),
+                generation: 0,
+                health: pb("stopped"),
+                protection_running: 0,
+                reserved: [0; 7],
+                error_code: pb(""),
+                error_message: pb(""),
+            };
+            unsafe {
+                sakamoto_product_control_status(
+                    std::ptr::null_mut(),
+                    0,
+                    &meta,
+                    sink,
+                    sink_ctx,
+                );
+            }
+        }
+
+        let sock_str = sock.to_str().unwrap();
+        let store_str = store.to_str().unwrap();
+        let server = unsafe {
+            sakamoto_product_control_start(
+                ProductBytes {
+                    data: sock_str.as_ptr(),
+                    length: sock_str.len() as u32,
+                },
+                ProductBytes {
+                    data: store_str.as_ptr(),
+                    length: store_str.len() as u32,
+                },
+                calls.cast(),
+                lifecycle_cb,
+            )
+        };
+        assert!(!server.is_null(), "control server should bind");
+
+        let client = ControlClient::new(&sock);
+        // 1. health.ping runs in Rust without calling Java callback.
+        let ping = client.ping().expect("ping succeeds detached");
+        assert_eq!(ping.backend, "android");
+        assert_eq!(unsafe { (*calls).load(Ordering::SeqCst) }, 0);
+
+        // 2. observations.query & observations.activity_page run directly in Rust offline.
+        let obs = client.observations(0).expect("offline observations succeeds");
+        assert_eq!(obs["capture_state"], "stopped");
+        assert_eq!(obs["consumer"]["persistent"]["storage"], "sqlite");
+        assert_eq!(obs["consumer"]["persistent"]["packets"], serde_json::json!([2, 0]));
+        let page = client
+            .activity_page(ActivityPageParams::default())
+            .expect("offline activity_page succeeds");
+        assert!(page.total >= 1);
+        assert!(!page.items.is_empty());
+        assert_eq!(unsafe { (*calls).load(Ordering::SeqCst) }, 0);
+
+        // 3. rules.export fails cleanly with management_unavailable directly in Rust (0 Java calls!).
+        let err = client.rules_export().unwrap_err();
+        assert!(
+            matches!(err, ClientError::Remote { ref code, .. } if code == "management_unavailable"),
+            "unexpected detached rules.export error: {err:?}"
+        );
+        assert_eq!(unsafe { (*calls).load(Ordering::SeqCst) }, 0);
+
+        // 4. status crosses into the lifecycle callback exactly once.
+        let status = client.status().expect("status succeeds");
+        assert_eq!(status.platform, Platform::Android);
+        assert_eq!(status.state, RuntimeState::Stopped);
+        assert_eq!(unsafe { (*calls).load(Ordering::SeqCst) }, 1);
+
+        unsafe {
+            sakamoto_product_control_server_detach_session(server);
+            sakamoto_product_control_shutdown(server);
+            drop(Box::from_raw(calls));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

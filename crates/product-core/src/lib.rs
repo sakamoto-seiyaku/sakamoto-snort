@@ -20,12 +20,14 @@ pub mod observation_store;
 mod session;
 
 pub use ffi::{
-    abi_version, api_version, sakamoto_product_control_dispatch, sakamoto_product_control_shutdown,
+    abi_version, api_version, sakamoto_product_control_server_attach_session,
+    sakamoto_product_control_server_detach_session, sakamoto_product_control_shutdown,
     sakamoto_product_control_start, sakamoto_product_control_status, sakamoto_product_core_connect,
     sakamoto_product_core_destroy, sakamoto_product_core_disconnect,
-    sakamoto_product_core_publish_network, sakamoto_product_core_query,
-    sakamoto_product_core_query_diagnostics, sakamoto_product_core_stop_root,
-    ProductControlStatusMeta, ProductCoreHandle,
+    sakamoto_product_core_policy_startup_state, sakamoto_product_core_publish_network,
+    sakamoto_product_core_query, sakamoto_product_core_query_diagnostics,
+    sakamoto_product_core_stop_root, ProductControlServer, ProductControlStatusMeta,
+    ProductCoreHandle, ProductPolicyStartupState,
 };
 pub use session::ProductCore;
 

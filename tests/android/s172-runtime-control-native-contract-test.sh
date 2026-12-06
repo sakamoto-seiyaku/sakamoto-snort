@@ -24,6 +24,9 @@ for symbol in \
   sakamoto_product_core_query_diagnostics \
   sakamoto_product_core_disconnect \
   sakamoto_product_core_destroy \
+  sakamoto_product_core_policy_startup_state \
+  sakamoto_product_control_server_attach_session \
+  sakamoto_product_control_server_detach_session \
   sakamoto_product_control_status; do
   grep -Fq "$symbol" "$ffi_header"
   grep -Fq "$symbol" "$rust_source"
@@ -44,6 +47,9 @@ for symbol in \
   nativeQuery \
   nativeDisconnect \
   nativeDestroy \
+  nativePolicyStartupState \
+  nativeControlAttachSession \
+  nativeControlDetachSession \
   nativeControlStatus; do
   grep -Fq "$symbol" "$jni_source"
   grep -Fq "$symbol" "$java_source"
@@ -79,6 +85,18 @@ if grep -Fq 'rootNfqueueQueueId' "$java_source" || grep -Fq 'STATUS_WIRE_VALUE_C
   echo "retired 148-field packet-diagnostics wire status remains in Android JNI bridge" >&2
   exit 1
 fi
+for retired in \
+  nativeRuleConfig \
+  nativeCompleteRuleConfig \
+  nativeControlDispatch \
+  policyL4LastMatchRevision \
+  RuleConfiguration \
+  AndroidManagementCommands; do
+  if grep -Fq "$retired" "$jni_source" || grep -Fq "$retired" "$java_source"; then
+    echo "retired legacy control symbol remains in Android JNI bridge: $retired" >&2
+    exit 1
+  fi
+done
 for field in \
   'root_nfqueue_queue_id' \
   'root_nfqueue_lane_count' \

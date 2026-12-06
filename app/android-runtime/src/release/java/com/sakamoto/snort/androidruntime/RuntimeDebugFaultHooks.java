@@ -11,21 +11,11 @@ final class RuntimeDebugFaultHooks {
 
     private RuntimeDebugFaultHooks() {}
 
-
-    static void querySni(RuntimeService service, Intent intent,
-                         java.util.function.Supplier<RuntimeControlNative.Session> session,
-                         AndroidManagementCommands responses) {}
-
     static boolean accept(RuntimeService service, Intent intent) { return false; }
 
     static boolean consumeQuery(RuntimeService service, Intent intent) { return false; }
 
     static File t27ObservationStore(RuntimeService service) { return null; }
-
-    static int readObservationOperation(RuntimeService service, Intent intent) { return 0; }
-
-    static void writeObservationOperation(Intent intent, int operation) {}
-
 
     static void attach(String runtimePath, long generation, int rawFd, int controlledUid) {}
 

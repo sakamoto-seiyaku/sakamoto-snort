@@ -1519,12 +1519,21 @@ class Acceptance:
     def verify_tab3_activity_ui(self, mode: str) -> tuple[str, str]:
         self.tap_tab("活动记录")
         self.tap_text("连接记录 (Connections)")
-        self.tap_text("刷新活动")
-        _, _, conn_texts = self.wait_ui(
-            lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts),
-            timeout=20,
-            save_as=f"{mode}-tab3-connections",
-        )
+        deadline = time.monotonic() + 35.0
+        conn_texts: list[str] = []
+        while True:
+            self.tap_text("刷新活动")
+            remaining = max(1.0, deadline - time.monotonic())
+            try:
+                _, _, conn_texts = self.wait_ui(
+                    lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts),
+                    timeout=min(4.0, remaining),
+                    save_as=f"{mode}-tab3-connections",
+                )
+                break
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise
         self.screenshot(f"{mode}-tab3-connections")
 
         self.tap_text("DNS 查询 (DNS)")

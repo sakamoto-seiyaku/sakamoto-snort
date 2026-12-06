@@ -28,11 +28,11 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
-import java.util.concurrent.TimeoutException;
-import org.json.JSONException;
 import org.json.JSONObject;
 import java.util.Properties;
 import java.util.UUID;
@@ -40,7 +40,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -61,8 +60,6 @@ public final class RuntimeService extends VpnService {
             RuntimeControlProtocol.ACTION_PROTECTION_RESUME;
     public static final String ACTION_PRODUCT_PROFILE_SELECT =
             RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_SELECT;
-    public static final String ACTION_PRODUCT_SET_NETWORK_GATE =
-            RuntimeControlProtocol.ACTION_PRODUCT_SET_NETWORK_GATE;
 
     private WorkerPlacementPreferences placementPreferences;
     private WorkerCpuPlacement requestedWorkerPlacement = WorkerCpuPlacement.DEFAULT;
@@ -99,7 +96,6 @@ public final class RuntimeService extends VpnService {
     }
 
     VpnCaptureSession vpnCapture;
-    private AndroidManagementCommands management;
     private final ProductCoreReadiness readiness = new ProductCoreReadiness(this::appendLog);
     private final Object stateLock = new Object();
     UnderlayNetworkTracker underlayNetworkTracker;
@@ -147,8 +143,9 @@ public final class RuntimeService extends VpnService {
     volatile RuntimeSnapshot snapshot;
     private long controlServer;
     private volatile boolean controlServiceRequested;
+    private final Set<CompletableFuture<byte[]>> pendingControlCalls =
+            ConcurrentHashMap.newKeySet();
 
-    private static final int IPC_MANAGEMENT = 0;
     private static final int IPC_STATUS = 1;
     private static final int IPC_START = 2;
     private static final int IPC_STOP = 3;
@@ -173,7 +170,6 @@ public final class RuntimeService extends VpnService {
         vpnCapture = new VpnCaptureSession(this, this::appendLog);
         placementPreferences = new WorkerPlacementPreferences(
                 getSharedPreferences("worker-placement", MODE_PRIVATE));
-        management = new AndroidManagementCommands(getFilesDir(), this::appendLog);
         try {
             requestedWorkerPlacement = WorkerCpuPlacement.parse(getSharedPreferences(
                     "worker-placement", MODE_PRIVATE).getString("workerCpuIds", "1,2"));
@@ -211,6 +207,7 @@ public final class RuntimeService extends VpnService {
             previousInstance.serviceInstanceSuperseded = true;
             previousInstance.explicitLifecycle.invalidate();
             previousInstance.stopRequested = true;
+            previousInstance.cancelPendingControlCalls();
             previousInstance.appendLog("runtime_service_instance=superseded");
         }
         initializeDurableState();
@@ -227,15 +224,45 @@ public final class RuntimeService extends VpnService {
             // Resolve the platform alias, not any child socket path.
             String path = new File(getFilesDir().getCanonicalFile(),
                     "product-control/control.sock").getPath();
-            controlServer = RuntimeControlNative.startControl(path, this::dispatchControl);
+            String store = observationStorePath().getAbsolutePath();
+            controlServer = RuntimeControlNative.startControl(path, store, this::dispatchControl);
         } catch (java.io.IOException error) {
             appendLog("control_ipc=files_dir_unavailable " + messageOf(error));
             return;
         }
-        if (controlServer == 0L) appendLog("control_ipc=listen_failed");
+        if (controlServer == 0L) {
+            appendLog("control_ipc=listen_failed");
+        } else if (productCoreSession != null && productCaptureStarted
+                && snapshot != null && RuntimeSnapshot.STATE_RUNNING.equals(snapshot.state)) {
+            attachControlSession(productCoreSession);
+        }
+    }
+
+    private void attachControlSession(RuntimeControlNative.Session session) {
+        long server = controlServer;
+        if (server == 0L || session == null || !session.isConnected()) return;
+        int code = session.attachToControlServer(server, observationStorePath().getAbsolutePath());
+        if (code != 0) {
+            appendLog("control_ipc=attach_session_failed code=" + code
+                    + " generation=" + session.generation());
+        }
+    }
+
+    private void detachControlSession() {
+        long server = controlServer;
+        if (server != 0L) RuntimeControlNative.detachControlSession(server);
+    }
+
+    private void cancelPendingControlCalls() {
+        byte[] stoppingReply = controlError("server_stopping", "RuntimeService is stopping");
+        for (CompletableFuture<byte[]> pending : pendingControlCalls) {
+            pending.complete(stoppingReply);
+        }
     }
 
     private void closeControlListener() {
+        detachControlSession();
+        cancelPendingControlCalls();
         long server = controlServer;
         controlServer = 0;
         RuntimeControlNative.stopControl(server);
@@ -291,53 +318,6 @@ public final class RuntimeService extends VpnService {
             controlServiceRequested = true;
             return START_STICKY;
         }
-        if (ENABLE_TEST_FAULTS && RuntimeControlProtocol.ACTION_SNI_QUERY.equals(action)) {
-            RuntimeDebugFaultHooks.querySni(this, intent, () -> productCoreSession, management);
-            return START_STICKY;
-        }
-        if (RuntimeControlProtocol.ACTION_COMPLETE_RULE_CONFIG.equals(action)) {
-            final int operation = intent.getIntExtra("ruleOperation", 0);
-            final long expectedSaved = intent.getLongExtra("expectedSavedRevision", 0L);
-            final long[] rules = intent.getLongArrayExtra("completeRules");
-            enqueueLifecycle(() -> management.manageCompleteRuleConfiguration(productCoreSession, operation, expectedSaved, rules));
-            return START_STICKY;
-        }
-        if (RuntimeControlProtocol.ACTION_RULE_IMPORT.equals(action)) {
-            final String nonce = intent.getStringExtra("ruleImportNonce");
-            final int operation = intent.getIntExtra("ruleOperation", 0);
-            final long expectedSaved = intent.getLongExtra("expectedSavedRevision", 0L);
-            enqueueLifecycle(() -> management.manageRuleImport(productCoreSession,
-                        (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0, nonce, operation, expectedSaved));
-            return START_STICKY;
-        }
-        if (RuntimeControlProtocol.ACTION_OBSERVATION_QUERY.equals(action)) {
-            final String nonce = intent.getStringExtra("observationNonce");
-            final int cursor = intent.getIntExtra(RuntimeControlProtocol.EXTRA_OBSERVATION_CURSOR, 0);
-            enqueueLifecycle(() -> {
-                if (nonce == null || !nonce.matches("[a-zA-Z0-9_-]{1,100}")
-                        || cursor < 0 || cursor > 131072) return;
-                int operation = 0;
-                if (ENABLE_TEST_FAULTS) {
-                    operation = RuntimeDebugFaultHooks.readObservationOperation(this, intent);
-                    if (operation < 0) return;
-                }
-                management.queryObservation(nonce, cursor, operation, productCoreSession,
-                        observationStorePath(), snapshot, vpnProductFlowStack, underlayNetworkTracker);
-            });
-            return START_STICKY;
-        }
-        if (RuntimeControlProtocol.ACTION_RULE_CONFIG.equals(action)) {
-            final int operation = intent.getIntExtra("ruleOperation", 0);
-            final long expectedSaved = intent.getLongExtra("expectedSavedRevision", 0L);
-            final int[] fields = intent.getIntArrayExtra("ruleFields");
-            enqueueLifecycle(() -> {
-                try { management.manageRuleConfiguration(productCoreSession, operation, expectedSaved, RuleConfiguration.Rule.fromWire(fields)); }
-                catch (IllegalArgumentException error) {
-                    management.writeControlResult("product-state/rule-config.properties", "error=invalid_rule_request\n");
-                }
-            });
-            return START_STICKY;
-        }
         if (latestServiceInstance != this && (ACTION_START.equals(action)
                 || ACTION_STOP.equals(action) || ACTION_PROTECTION_PAUSE.equals(action)
                 || ACTION_PROTECTION_RESUME.equals(action))) {
@@ -374,32 +354,6 @@ public final class RuntimeService extends VpnService {
                 return START_NOT_STICKY;
             }
         }
-        ApplicationSubjectId requestedSubject = null;
-        if (intent != null
-                && intent.hasExtra(RuntimeControlProtocol.EXTRA_APPLICATION_SUBJECT)) {
-            try {
-                requestedSubject = ApplicationSubjectId.parse(intent.getStringExtra(
-                        RuntimeControlProtocol.EXTRA_APPLICATION_SUBJECT));
-            } catch (IllegalArgumentException error) {
-                enqueueLifecycle(() -> publishError("invalid_application_subject",
-                        error.getMessage(), currentMayBeActive(), currentPid()));
-                return START_NOT_STICKY;
-            }
-        }
-        NetworkContextId requestedNetworkContext = null;
-        if (intent != null && intent.hasExtra(RuntimeControlProtocol.EXTRA_NETWORK_CONTEXT)) {
-            try {
-                requestedNetworkContext = NetworkContextId.parse(
-                        intent.getStringExtra(RuntimeControlProtocol.EXTRA_NETWORK_CONTEXT));
-            } catch (IllegalArgumentException error) {
-                enqueueLifecycle(() -> publishError("invalid_network_context",
-                        error.getMessage(), currentMayBeActive(), currentPid()));
-                return START_NOT_STICKY;
-            }
-        }
-        final boolean requestedNetworkGateBlocked = intent != null
-                && intent.getBooleanExtra(RuntimeControlProtocol.EXTRA_NETWORK_GATE_BLOCKED,
-                        false);
 
         final boolean hasVpnFaultEvent = ENABLE_TEST_FAULTS
                 && RuntimeDebugFaultHooks.accept(this, intent);
@@ -426,19 +380,6 @@ public final class RuntimeService extends VpnService {
             } else if (!enqueueLifecycle(request)) {
                 replyProductProfile(reply, null, "runtime_control_busy");
             }
-            return START_STICKY;
-        }
-        if (ACTION_PRODUCT_SET_NETWORK_GATE.equals(action)) {
-            if (requestedSubject == null || requestedNetworkContext == null) {
-                enqueueLifecycle(() -> publishError("invalid_product_network_gate_request",
-                        "Network Gate mutation requires an application subject and network context",
-                        currentMayBeActive(), currentPid()));
-                return START_NOT_STICKY;
-            }
-            final ApplicationSubjectId subject = requestedSubject;
-            final NetworkContextId context = requestedNetworkContext;
-            enqueueLifecycle(() -> management.setProductNetworkGate(productCoreSession,
-                    subject, context, requestedNetworkGateBlocked));
             return START_STICKY;
         }
         final boolean resuming = ACTION_PROTECTION_RESUME.equals(action);
@@ -517,13 +458,7 @@ public final class RuntimeService extends VpnService {
                 || ACTION_PROTECTION_PAUSE.equals(action)
                 || ACTION_PROTECTION_RESUME.equals(action)
                 || RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_QUERY.equals(action)
-                || ACTION_PRODUCT_PROFILE_SELECT.equals(action)
-                || ACTION_PRODUCT_SET_NETWORK_GATE.equals(action)
-                || (ENABLE_TEST_FAULTS && RuntimeControlProtocol.ACTION_SNI_QUERY.equals(action))
-                || RuntimeControlProtocol.ACTION_RULE_CONFIG.equals(action)
-                || RuntimeControlProtocol.ACTION_RULE_IMPORT.equals(action)
-                || RuntimeControlProtocol.ACTION_OBSERVATION_QUERY.equals(action)
-                || RuntimeControlProtocol.ACTION_COMPLETE_RULE_CONFIG.equals(action);
+                || ACTION_PRODUCT_PROFILE_SELECT.equals(action);
     }
 
     private void queueHealthQuery(int requestStartId) {
@@ -685,51 +620,44 @@ public final class RuntimeService extends VpnService {
         }
     }
 
-    /** Called by owned JNI workers. Only the lifecycle queue can resolve the
-     * session, so an RPC finishes its native borrow before stop can close it. */
+    /** Called by owned Rust control-server workers for status and runtime.* only.
+     * Rules, observations, activity pages, and health.ping run directly in Rust. */
     @SuppressWarnings("unused")
-    private byte[] dispatchControl(int action, int profile, byte[] request) {
+    private byte[] dispatchControl(int action, int profile) {
         if (destroying || !isCurrentServiceInstance()) {
             return controlError("server_stopping", "RuntimeService is stopping");
         }
-        final FutureTask<byte[]> task;
-        if (action >= IPC_START && action <= IPC_RESUME) {
-            long expected = explicitLifecycle.current();
-            RuntimeProfile selected = profile == 1 ? RuntimeProfile.ROOT : profile == 2
-                    ? RuntimeProfile.VPN : (activeProfile == null ? RuntimeProfile.ROOT : activeProfile);
-            boolean starting = action == IPC_START || action == IPC_RESUME;
-            if (starting) {
-                String denied = controlStartPermission(selected);
-                if (denied != null) return controlError(denied, "Authorize protection before starting");
-            }
-            java.util.concurrent.CompletableFuture<Long> epoch = new java.util.concurrent.CompletableFuture<>();
-            task = new FutureTask<>(() -> runControl(action, selected, request, epoch.join()));
-            if (!submitExplicitLifecycle(starting ? expected : -1, !starting, false,
-                    accepted -> { epoch.complete(accepted); task.run(); },
-                    () -> { epoch.complete(-1L); task.run(); })) {
-                return explicitLifecycle.current() != expected && starting
-                        ? controlError("request_superseded", "A newer lifecycle request was accepted")
-                        : controlError("server_busy", "RuntimeService lifecycle queue is full or stopping");
-            }
-        } else {
-            task = new FutureTask<>(() -> runControl(action, null, request, 0));
-            if (!enqueueLifecycle(task)) {
-                return controlError("server_busy", "RuntimeService lifecycle queue is full");
-            }
-        }
+        final CompletableFuture<byte[]> reply = new CompletableFuture<>();
+        pendingControlCalls.add(reply);
         try {
-            for (;;) {
-                try {
-                    return task.get(50, TimeUnit.MILLISECONDS);
-                } catch (TimeoutException pending) {
-                    if (destroying || !isCurrentServiceInstance()) {
-                        task.cancel(false);
-                        return controlError("server_stopping", "RuntimeService is stopping");
-                    }
+            if (destroying || !isCurrentServiceInstance()) {
+                return controlError("server_stopping", "RuntimeService is stopping");
+            }
+            if (action >= IPC_START && action <= IPC_RESUME) {
+                long expected = explicitLifecycle.current();
+                RuntimeProfile selected = profile == 1 ? RuntimeProfile.ROOT : profile == 2
+                        ? RuntimeProfile.VPN : (activeProfile == null ? RuntimeProfile.ROOT : activeProfile);
+                boolean starting = action == IPC_START || action == IPC_RESUME;
+                if (starting) {
+                    String denied = controlStartPermission(selected);
+                    if (denied != null) return controlError(denied, "Authorize protection before starting");
+                }
+                if (!submitExplicitLifecycle(starting ? expected : -1, !starting, false,
+                        accepted -> completeControlCall(reply, action, selected, accepted),
+                        () -> completeControlCall(reply, action, selected, -1L))) {
+                    return explicitLifecycle.current() != expected && starting
+                            ? controlError("request_superseded", "A newer lifecycle request was accepted")
+                            : controlError("server_busy", "RuntimeService lifecycle queue is full or stopping");
+                }
+            } else {
+                Runnable task = () -> completeControlCall(reply, action, null, 0L);
+                if (!enqueueLifecycle(task)) {
+                    return controlError("server_busy", "RuntimeService lifecycle queue is full");
                 }
             }
+            return reply.get();
         } catch (InterruptedException error) {
-            task.cancel(false);
+            reply.cancel(false);
             Thread.currentThread().interrupt();
             return controlError("server_stopping", "control worker was interrupted");
         } catch (CancellationException error) {
@@ -737,6 +665,20 @@ public final class RuntimeService extends VpnService {
         } catch (ExecutionException error) {
             appendLog("control_ipc=dispatch_failed " + messageOf(error));
             return controlError("internal_error", "RuntimeService could not complete the request");
+        } finally {
+            pendingControlCalls.remove(reply);
+        }
+    }
+
+    private void completeControlCall(CompletableFuture<byte[]> reply, int action,
+            RuntimeProfile selected, long requestEpoch) {
+        try {
+            reply.complete(runControl(action, selected, requestEpoch));
+        } catch (Throwable error) {
+            appendLog("control_ipc=dispatch_failed "
+                    + (error instanceof Exception ? messageOf((Exception) error) : String.valueOf(error)));
+            reply.complete(controlError("internal_error",
+                    "RuntimeService could not complete the request"));
         }
     }
 
@@ -750,17 +692,21 @@ public final class RuntimeService extends VpnService {
                 RootNfqueueFirewallController::rootCommandAvailable);
     }
 
-    private byte[] runControl(int action, RuntimeProfile selected, byte[] request,
-                              long requestEpoch) {
+    private byte[] runControl(int action, RuntimeProfile selected, long requestEpoch) {
         if (destroying || !isCurrentServiceInstance()) {
             return controlError("server_stopping", "RuntimeService is stopping");
         }
         if (requestEpoch < 0 || (requestEpoch != 0 && requestEpoch != explicitLifecycle.current())) {
             return controlError("request_superseded", "A newer lifecycle request was accepted");
         }
-        if (action == IPC_MANAGEMENT) return controlReply(request);
         if (action == IPC_STATUS) {
-            refreshRuntimeHealth();
+            if (!hasRuntimeHandles() || !productCaptureStarted
+                    || snapshot == null || !RuntimeSnapshot.STATE_RUNNING.equals(snapshot.state)
+                    || !processAlive(vpp.process())) {
+                refreshRuntimeHealth();
+            }
+            // Live Runtime Health enrichment runs once on the Rust control
+            // server through the active session slot (no double VAPI query).
             return controlStatus();
         }
 
@@ -788,7 +734,6 @@ public final class RuntimeService extends VpnService {
         } else {
             return controlError("unsupported", "Unknown lifecycle operation");
         }
-        refreshRuntimeHealth();
         return controlStatus();
     }
 
@@ -809,27 +754,11 @@ public final class RuntimeService extends VpnService {
 
     private byte[] controlStatus() {
         RuntimeSnapshot current = snapshot;
-        RuntimeControlNative.Session session = productCoreSession;
         String errorCode = current.errorCode.isEmpty() ? null : current.errorCode;
         String errorMessage = current.errorMessage.isEmpty() ? null : current.errorMessage;
-        if (session != null && RuntimeSnapshot.STATE_RUNNING.equals(current.state)) {
-            return session.controlStatus(current.generation, current.profile.wireName,
-                    current.state, current.generation, current.coreHealth,
-                    current.protectionRunning, errorCode, errorMessage);
-        }
         return RuntimeControlNative.offlineControlStatus(current.profile.wireName,
                 current.state, current.generation, current.coreHealth,
                 current.protectionRunning, errorCode, errorMessage);
-    }
-
-    private byte[] controlReply(byte[] input) {
-        RuntimeSnapshot current = snapshot;
-        RuntimeControlNative.Session session = productCoreSession;
-        String store = observationStorePath().getAbsolutePath();
-        if (session != null && RuntimeSnapshot.STATE_RUNNING.equals(current.state)) {
-            return session.dispatchControl(current.generation, store, input);
-        }
-        return RuntimeControlNative.dispatchOfflineControl(store, input);
     }
 
     private static byte[] controlError(String code, String message) {
@@ -883,6 +812,7 @@ public final class RuntimeService extends VpnService {
             appendLog("product_profile_switch_barrier=begin from="
                     + runningProfile.wireName + " to=" + selected.wireName
                     + " generation=" + generation);
+            detachControlSession();
             final long requestEpoch = generationRequestEpoch;
             explicitLifecycle.runIfCurrent(requestEpoch, () -> stopRequested = true);
             boolean stopped;
@@ -1130,8 +1060,7 @@ public final class RuntimeService extends VpnService {
                 failProductCoreGeneration(validation, "VPP published an invalid rule snapshot");
                 return;
             }
-            management.manageRuleConfiguration(productCoreSession, 0, 0L, RuleConfiguration.Rule.empty());
-            if (!management.startObservation(this, session, observationStorePath())) {
+            if (!startObservation(session, observationStorePath())) {
                 failProductCoreGeneration("product_observation_start_failed",
                         "Flow observation ingestion could not start");
                 return;
@@ -1188,6 +1117,7 @@ public final class RuntimeService extends VpnService {
                 return;
             }
             productCaptureStarted = true;
+            attachControlSession(session);
             if (!publishProductCoreRunning(status, ProductCoreLifecycle.UNKNOWN_PID)) {
                 failProductCoreGeneration("runtime_state_persistence_unavailable",
                         "Product Core identity could not be published");
@@ -1199,6 +1129,18 @@ public final class RuntimeService extends VpnService {
         } catch (Exception error) {
             failProductCoreGeneration(startErrorCode("runtime_start_failed"), messageOf(error));
         }
+    }
+
+    private boolean startObservation(RuntimeControlNative.Session session, File storePath) {
+        if (session == null || !session.isConnected()) return false;
+        long bootCount = -1L;
+        try {
+            bootCount = android.provider.Settings.Global.getInt(
+                    getContentResolver(), android.provider.Settings.Global.BOOT_COUNT);
+        } catch (Throwable ignored) {
+            bootCount = -1L;
+        }
+        return session.startObservation(storePath.getAbsolutePath(), bootCount) == 0;
     }
 
     private void enqueueVpnBrokerFailure(long brokerGeneration, boolean identity) {
@@ -1214,7 +1156,7 @@ public final class RuntimeService extends VpnService {
     }
 
     private void publishProductManagement(RuntimeControlNative.Status status,
-                                          RuleConfiguration.CompleteStatus config) {
+                                          RuntimeControlNative.PolicyStartupState config) {
         String code = config.activeRevision == 0 ? "rule_configuration_not_active" : "capture_not_started";
         publish(new RuntimeSnapshot(RuntimeSnapshot.STATE_ERROR, activeProfile,
                 VppHealthHandshake.PROTOCOL, status.vppRevision, status.artifactId, deviceAbi(),
@@ -1253,7 +1195,7 @@ public final class RuntimeService extends VpnService {
             return null;
         }
         if (!productCaptureStarted) {
-            RuleConfiguration.CompleteStatus config = session.completeRuleConfig(0, 0L, new long[0]);
+            RuntimeControlNative.PolicyStartupState config = session.queryPolicyStartupState();
             if (config.transportCode != 0 || config.generation != generation) {
                 failProductCoreGeneration("product_core_query_failed", "Rule configuration query failed");
                 return null;
@@ -1329,6 +1271,7 @@ public final class RuntimeService extends VpnService {
 
     void failProductCoreGeneration(String code, String message) {
         if (isSupersededServiceInstance() || rootAuthorizationErrorLatched()) return;
+        detachControlSession();
         if (activeProfile == RuntimeProfile.ROOT) rootHealthyGeneration = 0;
         if (activeProfile == RuntimeProfile.ROOT
                 && ("unexpected_exit".equals(code)
@@ -1616,6 +1559,7 @@ public final class RuntimeService extends VpnService {
     }
 
     private RuntimeControlNative.Status closeProductCoreSession() {
+        detachControlSession();
         boolean tunClosed = true;
         boolean rootClosed = true;
         if (activeProfile == RuntimeProfile.ROOT && processAlive(this.vpp.process())) {
@@ -1747,6 +1691,7 @@ public final class RuntimeService extends VpnService {
             appendLog("lifecycle_teardown=skipped_superseded_service");
             return false;
         }
+        detachControlSession();
         if (!(productCoreSession != null && productCoreSession.isConnected())
                 && !processAlive(this.vpp.process()) && !vpnCapture.hasSocketBrokers()
                 && underlayNetworkTracker == null) {
@@ -1844,6 +1789,7 @@ public final class RuntimeService extends VpnService {
             appendLog("product_core_cleanup=skipped_superseded_service");
             return false;
         }
+        detachControlSession();
         initializeProfilePaths(activeProfile);
         ProductRuntimeOwnership.StopFailure failure = ownership.stopResidue(
                 activeProfile, this::isSupersededServiceInstance, ENABLE_TEST_FAULTS && cleanupFaultInjected);
@@ -2152,6 +2098,7 @@ public final class RuntimeService extends VpnService {
         destroying = true;
         explicitLifecycle.invalidate();
         stopRequested = true;
+        cancelPendingControlCalls();
         vpnRecoveryPendingEpoch = 0;
         rootRecoveryPendingEpoch = 0;
         if (SERVICE_INSTANCE_LOCK.tryLock()) {
@@ -2192,8 +2139,6 @@ public final class RuntimeService extends VpnService {
             for (Runnable task : discarded) {
                 if (task instanceof ProductProfileRequest) {
                     ((ProductProfileRequest) task).cancel();
-                } else if (task instanceof FutureTask) {
-                    ((FutureTask<?>) task).cancel(false);
                 }
             }
         }

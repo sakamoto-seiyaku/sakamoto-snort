@@ -51,7 +51,17 @@ JAVA_MARKERS = (
     "SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", "SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY",
     "SAKAMOTO_PRODUCT_DEBUG_FAST_IDLE_MS", "observation/debug-fast-idle-ms.enabled",
     "observation/t27-test.enabled", "observation/t27-test/overall.json",
-    "observationOperation", "debug/traffic-probe.properties", "product-state/t13-sni-",
+    "debug/traffic-probe.properties",
+)
+RETIRED_CONTROL_CLASSES = re.compile(
+    r"Class descriptor\s+: 'L[^']*/(?:RuleConfiguration|AndroidManagementCommands)"
+    r"(?:\$[^';]*)?;'"
+)
+RETIRED_CONTROL_MARKERS = (
+    "RuleConfiguration",
+    "AndroidManagementCommands",
+    "nativeRuleConfig",
+    "nativeCompleteRuleConfig",
 )
 PLUGIN_MARKERS = (
     "uid_source=CONTROLLED_TEST_PROVIDER", "product flow-end close", "product-flow-end-control",
@@ -116,15 +126,22 @@ def check_apk(apk, scratch, dexdump, llvm_bin, *, debug):
             dumps.append(command(dexdump, "-d", path))
         plugin = archive.read(LIBS + PLUGIN)
         rust = archive.read(LIBS + "libsakamoto_product_core.so")
+        jni = archive.read(LIBS + "libsakamoto_runtime_control.so")
         nsh_so = archive.read(LIBS + "libnsh.so")
     assert b"com/longbridge/nsh/TestAgent" not in nsh_so, f"{variant} libnsh.so embeds NSH TestAgent"
 
     dex_payload = b"\n".join(dex_bytes)
     check_markers(dex_payload, JAVA_MARKERS, present=debug, label=f"{variant} DEX")
+    check_markers(dex_payload, RETIRED_CONTROL_MARKERS, present=False,
+                  label=f"{variant} DEX retired legacy control")
+    check_markers(jni, RETIRED_CONTROL_MARKERS, present=False,
+                  label=f"{variant} JNI retired legacy control")
     assert not re.search(rb"product-state/s(?:17[6-9]|18[0-7])-", dex_payload), (
         f"{variant}: retired ticket evidence paths"
     )
     dex = "\n".join(dumps)
+    retired_classes = RETIRED_CONTROL_CLASSES.findall(dex)
+    assert not retired_classes, f"{variant}: retired legacy control classes: {retired_classes}"
     if not debug:
         assert "Lcom/longbridge/nsh/DevActivity;" not in dex, "Release DEX embeds NSH DevActivity"
         assert "Lcom/longbridge/nsh/TestAgent;" not in dex, "Release DEX embeds NSH TestAgent"

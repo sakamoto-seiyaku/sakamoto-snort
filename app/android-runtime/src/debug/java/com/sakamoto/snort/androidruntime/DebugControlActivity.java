@@ -106,12 +106,6 @@ public class DebugControlActivity extends Activity {
     private static final String EXTRA_DEBUG_UDP_LISTEN_NONCE = "debugUdpListenNonce";
     private static final String EXTRA_DEBUG_UDP_LISTEN_TIMEOUT_MILLIS =
             "debugUdpListenTimeoutMillis";
-    private static final String EXTRA_DEBUG_SET_NETWORK_GATE_SUBJECT =
-            "debugSetNetworkGateSubject";
-    private static final String EXTRA_DEBUG_SET_NETWORK_GATE_CONTEXT =
-            "debugSetNetworkGateContext";
-    private static final String EXTRA_DEBUG_SET_NETWORK_GATE_BLOCKED =
-            "debugSetNetworkGateBlocked";
     private static final String DEBUG_TRAFFIC_PROBE_RESULT_PATH =
             "debug/traffic-probe.properties";
     private static final String DEBUG_UDP_TRAFFIC_PROBE_RESULT_PATH =
@@ -144,22 +138,15 @@ public class DebugControlActivity extends Activity {
     private TextView profileStatus;
     private TextView statusView;
     private TextView actionView;
-    private TextView ruleConfigView, completeRuleView, historyView, dashboardView;
-    private final java.util.concurrent.atomic.AtomicBoolean historyQueryRunning =
-            new java.util.concurrent.atomic.AtomicBoolean();
+    private TextView dashboardView;
+    private TextView historyView;
     private final java.util.concurrent.atomic.AtomicBoolean dashboardQueryRunning =
             new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean historyQueryRunning =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private int nextFlowCursor;
-    private EditText completeRuleInput;
-    private long completeSavedRevision;
-    private java.util.Properties completeRuleProjection;
-    private final EditText[] ruleInputs = new EditText[5];
-    private long ruleSavedRevision;
     private Spinner appSpinner;
     private ImageView selectedAppIcon;
-    private Button wifiGateButton;
-    private Button mobileGateButton;
-    private Button vpnGateButton;
     private boolean suppressAppSelection;
     private ApplicationSubjectId selectedApplicationSubjectId;
     private boolean pendingStart;
@@ -234,29 +221,6 @@ public class DebugControlActivity extends Activity {
         if (debuggable && intent.hasExtra("s239ProbeNonce")) {
             FlowStackConcurrentProbe.start(this, intent.getStringExtra("s239ProbeNonce"),
                     intent.getStringExtra("s239ProbePlan"));
-            handled = true;
-        }
-        if (debuggable && intent.hasExtra("sniNonce")) {
-            backend.querySni(this, intent.getStringExtra("sniNonce"),
-                    intent.getIntExtra("sniWorker", -1), intent.getIntExtra("sniSlot", -1),
-                    intent.getLongExtra("sniIncarnation", 0L));
-            handled = true;
-        }
-        if (debuggable && intent.hasExtra("ruleImportNonce")) {
-            backend.ruleImport(this, intent.getStringExtra("ruleImportNonce"),
-                    intent.getIntExtra("ruleOperation", 0),
-                    intent.getLongExtra("expectedSavedRevision", 0L));
-            handled = true;
-        }
-        if (debuggable && intent.hasExtra("dnsUpstream")) {
-            backend.completeRuleConfig(this, 4, intent.getLongExtra("expectedSavedRevision", 0L),
-                    intent.getStringExtra("dnsUpstream"));
-            handled = true;
-        }
-        if (debuggable && intent.hasExtra("observationNonce")) {
-            backend.observationQuery(this, intent.getStringExtra("observationNonce"),
-                    intent.getIntExtra("observationOperation", 0),
-                    intent.getIntExtra(RuntimeControlProtocol.EXTRA_OBSERVATION_CURSOR, 0));
             handled = true;
         }
         if (debuggable && intent.hasExtra("t12ProbePlan")) {
@@ -466,22 +430,17 @@ public class DebugControlActivity extends Activity {
     }
 
     private boolean hasInteractiveDebugExtras(Intent intent) {
-        return intent.hasExtra("completeRuleText")
-                || intent.getBooleanExtra(EXTRA_DEBUG_TRAFFIC, false)
+        return intent.getBooleanExtra(EXTRA_DEBUG_TRAFFIC, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_UDP_TRAFFIC, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_DOWNLOAD, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_EXPORT_RELEASE_DIAGNOSTICS, false)
                 || intent.getBooleanExtra(EXTRA_DEBUG_LISTEN, false)
-                || intent.getBooleanExtra(EXTRA_DEBUG_UDP_LISTEN, false)
-                || intent.getStringExtra(EXTRA_DEBUG_SET_NETWORK_GATE_SUBJECT) != null;
+                || intent.getBooleanExtra(EXTRA_DEBUG_UDP_LISTEN, false);
     }
 
     private void applyControlIntent(Intent intent) {
         if (intent == null) {
             return;
-        }
-        if (intent.hasExtra("completeRuleText") && completeRuleInput != null) {
-            completeRuleInput.setText(intent.getStringExtra("completeRuleText"));
         }
         if (intent.hasExtra(EXTRA_RUNTIME_CLEANUP_FAULT)) {
             backend.setCleanupFault(this,
@@ -630,13 +589,6 @@ public class DebugControlActivity extends Activity {
             main.post(() -> runDebugUdpTrafficListener(
                     listenHost, port, timeoutMillis, listenNonce));
         }
-        String gateSubject = intent.getStringExtra(EXTRA_DEBUG_SET_NETWORK_GATE_SUBJECT);
-        if (gateSubject != null && !gateSubject.trim().isEmpty()) {
-            String context = intent.getStringExtra(EXTRA_DEBUG_SET_NETWORK_GATE_CONTEXT);
-            boolean blocked = intent.getBooleanExtra(
-                    EXTRA_DEBUG_SET_NETWORK_GATE_BLOCKED, true);
-            main.post(() -> requestDebugNetworkGate(gateSubject, context, blocked));
-        }
         if (intent.getBooleanExtra(EXTRA_DEBUG_EXPORT_RELEASE_DIAGNOSTICS, false)) {
             main.post(this::exportReleaseDiagnostics);
         }
@@ -709,78 +661,6 @@ public class DebugControlActivity extends Activity {
         buttons.addView(traffic, weighted());
         root.addView(buttons, fillWrap());
 
-        TextView ruleTitle = new TextView(this);
-        ruleTitle.setText("Online rule: exact IPv4 UDP (one direct application binding)");
-        root.addView(ruleTitle, fillWrap());
-        String[] hints = {"Application UID", "Source IPv4", "Destination IPv4", "Source port", "Destination port"};
-        String[] defaults = {Integer.toString(android.os.Process.myUid()), "127.0.0.1", "127.0.0.2", "32000", "40608"};
-        for (int i = 0; i < ruleInputs.length; ++i) {
-            EditText field = new EditText(this);
-            field.setSingleLine(true);
-            field.setHint(hints[i]); field.setContentDescription(hints[i]);
-            field.setText(defaults[i]); ruleInputs[i] = field;
-            root.addView(field, fillWrap());
-        }
-        LinearLayout ruleButtons = new LinearLayout(this);
-        String[] ruleLabels = {"Allow UDP", "Drop UDP", "Clear", "Query"};
-        for (int i = 0; i < ruleLabels.length; ++i) {
-            final int selected = i;
-            Button button = new Button(this); button.setText(ruleLabels[i]); button.setAllCaps(false);
-            button.setOnClickListener(view -> submitRuleConfiguration(selected));
-            ruleButtons.addView(button, weighted());
-        }
-        root.addView(ruleButtons, fillWrap());
-        ruleConfigView = new TextView(this);
-        root.addView(ruleConfigView, fillWrap());
-        completeRuleInput = new EditText(this);
-        completeRuleInput.setHint("Complete direct rules (diagnostic request)");
-        completeRuleInput.setContentDescription("Complete direct rules");
-        completeRuleInput.setMinLines(2); completeRuleInput.setMaxLines(3);
-        root.addView(completeRuleInput, fillWrap());
-        LinearLayout completeButtons = new LinearLayout(this);
-        Button replaceAll = new Button(this); replaceAll.setText("Replace all rules"); replaceAll.setAllCaps(false);
-        replaceAll.setOnClickListener(view -> submitCompleteRules(2)); completeButtons.addView(replaceAll, weighted());
-        Button queryAll = new Button(this); queryAll.setText("Query all rules"); queryAll.setAllCaps(false);
-        queryAll.setOnClickListener(view -> submitCompleteRules(0)); completeButtons.addView(queryAll, weighted());
-        root.addView(completeButtons, fillWrap());
-        Button dnsUpstream = new Button(this); dnsUpstream.setText("Set DNS upstream"); dnsUpstream.setAllCaps(false);
-        dnsUpstream.setOnClickListener(view -> submitCompleteRules(4)); root.addView(dnsUpstream, fillWrap());
-        TextView dnsHint = new TextView(this); dnsHint.setText("DNS: udp <IP> [port], or off. Ordered: upstream <index> <udp|tcp|dot> <identity> <connection IP|-> <port>; upstream <index> doh <https URL> [connection IP]; route <index> <upstream indices>; exception <exact|descendants> <name> <original|route index>. Default route: 0.");
-        root.addView(dnsHint, fillWrap());
-        completeRuleView = new TextView(this); root.addView(completeRuleView, fillWrap());
-
-        Button historyQuery = new Button(this);
-        historyQuery.setText("Query history");
-        historyQuery.setContentDescription("Query history");
-        historyQuery.setAllCaps(false);
-        historyQuery.setOnClickListener(view -> queryHistory());
-        root.addView(historyQuery, fillWrap());
-        historyView = new TextView(this);
-        historyView.setContentDescription("History result");
-
-        LinearLayout dashboardButtons = new LinearLayout(this);
-        Button dashboardQuery = new Button(this);
-        dashboardQuery.setText("Query health and flows");
-        dashboardQuery.setContentDescription("Query health and flows");
-        dashboardQuery.setAllCaps(false);
-        dashboardQuery.setOnClickListener(view -> queryDashboard(0));
-        dashboardButtons.addView(dashboardQuery, weighted());
-        Button nextFlows = new Button(this);
-        nextFlows.setText("Next flows");
-        nextFlows.setContentDescription("Next flows");
-        nextFlows.setAllCaps(false);
-        nextFlows.setOnClickListener(view -> {
-            if (nextFlowCursor != 0) queryDashboard(nextFlowCursor);
-            else if (dashboardView != null) dashboardView.append("\nEnd of current flow scan");
-        });
-        dashboardButtons.addView(nextFlows, weighted());
-        root.addView(dashboardButtons, fillWrap());
-        root.addView(historyView, fillWrap());
-        dashboardView = new TextView(this);
-        dashboardView.setContentDescription("Health and flow result");
-        root.addView(dashboardView, fillWrap());
-
-
         LinearLayout appSelector = new LinearLayout(this);
         appSelector.setOrientation(LinearLayout.HORIZONTAL);
         selectedAppIcon = new ImageView(this);
@@ -796,39 +676,16 @@ public class DebugControlActivity extends Activity {
                 ApplicationCatalogEntry row = selectedApplicationRow();
                 selectedApplicationSubjectId = row == null ? null : row.subjectId;
                 renderSelectedApplicationIcon(row);
-                updateSelectedApplicationButtons(row);
             }
 
             @Override
             public void onNothingSelected(AdapterView<?> parent) {
                 selectedApplicationSubjectId = null;
                 renderSelectedApplicationIcon(null);
-                updateSelectedApplicationButtons(null);
             }
         });
         appSelector.addView(appSpinner, weighted());
         root.addView(appSelector, fillWrap());
-
-        LinearLayout productButtons = new LinearLayout(this);
-        wifiGateButton = new Button(this);
-        wifiGateButton.setText("Block wifi");
-        wifiGateButton.setAllCaps(false);
-        wifiGateButton.setOnClickListener(view -> toggleSelectedNetworkGate(
-                NetworkContextId.WIFI));
-        productButtons.addView(wifiGateButton, weighted());
-        mobileGateButton = new Button(this);
-        mobileGateButton.setText("Block mobile");
-        mobileGateButton.setAllCaps(false);
-        mobileGateButton.setOnClickListener(view -> toggleSelectedNetworkGate(
-                NetworkContextId.MOBILE));
-        productButtons.addView(mobileGateButton, weighted());
-        vpnGateButton = new Button(this);
-        vpnGateButton.setText("Block vpn");
-        vpnGateButton.setAllCaps(false);
-        vpnGateButton.setOnClickListener(view -> toggleSelectedNetworkGate(
-                NetworkContextId.VPN));
-        productButtons.addView(vpnGateButton, weighted());
-        root.addView(productButtons, fillWrap());
 
         LinearLayout feedbackButtons = new LinearLayout(this);
         Button diagnostics = new Button(this);
@@ -837,6 +694,37 @@ public class DebugControlActivity extends Activity {
         diagnostics.setOnClickListener(view -> exportReleaseDiagnostics());
         feedbackButtons.addView(diagnostics, fillWrap());
         root.addView(feedbackButtons, fillWrap());
+
+        LinearLayout dashboardButtons = new LinearLayout(this);
+        Button dashboardQuery = new Button(this);
+        dashboardQuery.setText("Query health and flows");
+        dashboardQuery.setContentDescription("Query health and flows");
+        dashboardQuery.setAllCaps(false);
+        dashboardQuery.setOnClickListener(view -> queryDashboard(0));
+        dashboardButtons.addView(dashboardQuery, weighted());
+        Button nextFlows = new Button(this);
+        nextFlows.setText("Next flows");
+        nextFlows.setContentDescription("Next flows");
+        nextFlows.setAllCaps(false);
+        nextFlows.setOnClickListener(view -> queryDashboard(nextFlowCursor));
+        dashboardButtons.addView(nextFlows, weighted());
+        Button historyQuery = new Button(this);
+        historyQuery.setText("Query history");
+        historyQuery.setContentDescription("Query history");
+        historyQuery.setAllCaps(false);
+        historyQuery.setOnClickListener(view -> queryHistory());
+        dashboardButtons.addView(historyQuery, weighted());
+        root.addView(dashboardButtons, fillWrap());
+
+        dashboardView = new TextView(this);
+        dashboardView.setContentDescription("Health and flow result");
+        dashboardView.setPadding(0, dp(6), 0, dp(6));
+        root.addView(dashboardView, fillWrap());
+
+        historyView = new TextView(this);
+        historyView.setContentDescription("History result");
+        historyView.setPadding(0, dp(6), 0, dp(6));
+        root.addView(historyView, fillWrap());
 
         statusView = new TextView(this);
         statusView.setTextSize(15);
@@ -847,149 +735,152 @@ public class DebugControlActivity extends Activity {
         return scroller;
     }
 
-    private void queryHistory() {
-        if (!historyQueryRunning.compareAndSet(false, true)) return;
-        String nonce = "history-" + Long.toHexString(System.nanoTime());
-        File result = new File(getFilesDir(), "product-state/observation-" + nonce + ".json");
-        File[] stale = result.getParentFile().listFiles((directory, name) ->
-                name.startsWith("observation-history-") && name.endsWith(".json"));
-        if (stale != null) for (File file : stale) file.delete();
-        historyView.setText("Querying recent history…");
-        try {
-            backend.observationQuery(this, nonce, 0);
-        } catch (RuntimeException error) {
-            historyQueryRunning.set(false);
-            historyView.setText("History query unavailable");
-            return;
-        }
-        new Thread(() -> {
-            String display = "History query unavailable";
-            try {
-                JSONObject reply = takeObservationResult(result);
-                if (reply != null) display = renderHistory(reply);
-            } catch (IOException ignored) {
-                display = "History query unavailable";
-            } finally { historyQueryRunning.set(false); }
-            String finalDisplay = display;
-            main.post(() -> { if (historyView != null) historyView.setText(finalDisplay); });
-        }, "history-query").start();
-    }
-
     private void queryDashboard(int cursor) {
-        if (!dashboardQueryRunning.compareAndSet(false, true)) return;
-        String nonce = "dashboard-" + Long.toHexString(System.nanoTime());
-        File result = new File(getFilesDir(), "product-state/observation-" + nonce + ".json");
+        if (dashboardView == null || !dashboardQueryRunning.compareAndSet(false, true)) return;
         dashboardView.setText("Querying health and current flows…");
-        try {
-            backend.observationQuery(this, nonce, 0, cursor);
-        } catch (RuntimeException error) {
-            dashboardQueryRunning.set(false);
-            dashboardView.setText("Health query unavailable");
-            return;
-        }
         new Thread(() -> {
             String display = "Health query unavailable";
             int next = 0;
             try {
-                JSONObject reply = takeObservationResult(result);
-                if (reply != null) {
-                    display = renderDashboard(reply);
-                    JSONObject flows = reply.optJSONObject("current_flows");
-                    if (flows != null && !flows.has("error"))
-                        next = flows.optInt("next_cursor", 0);
+                JSONObject params = new JSONObject();
+                params.put("cursor", cursor);
+                JSONObject reply = callLocalControl("observations.query", params);
+                JSONObject runtimeStatus = null;
+                try {
+                    runtimeStatus = callLocalControl("status", null);
+                } catch (IOException | JSONException ignored) {
                 }
-            } catch (IOException ignored) {
+                if (reply != null) {
+                    display = renderDashboard(reply, runtimeStatus);
+                    JSONObject flows = reply.optJSONObject("current_flows");
+                    if (flows != null && !flows.has("error")) {
+                        next = flows.optInt("next_cursor", 0);
+                    }
+                }
+            } catch (IOException | JSONException ignored) {
                 display = "Health query unavailable";
-            } finally { dashboardQueryRunning.set(false); }
+            } finally {
+                dashboardQueryRunning.set(false);
+            }
             final String shown = display;
             final int following = next;
             main.post(() -> {
                 nextFlowCursor = following;
                 if (dashboardView != null) dashboardView.setText(shown);
             });
-        }, "dashboard-query").start();
+        }, "dashboard-uds-query").start();
     }
 
-    /** Read one nonce response within five seconds and remove it even if parsing fails. */
-    private static JSONObject takeObservationResult(File result) throws IOException {
-        JSONObject reply = null;
-        try {
-            for (int attempt = 0; attempt < 50; ++attempt) {
-                long size = result.length();
-                if (result.isFile() && size > 0 && size <= 4 * 1024 * 1024) {
-                    try (FileInputStream input = new FileInputStream(result)) {
-                        byte[] bytes = new byte[(int) size];
-                        int count = 0;
-                        while (count < bytes.length) {
-                            int read = input.read(bytes, count, bytes.length - count);
-                            if (read < 0) break;
-                            count += read;
-                        }
-                        if (count == bytes.length) {
-                            reply = new JSONObject(RuntimeEvidenceFormatter.queryDisplayDocument(
-                                    new String(bytes, StandardCharsets.UTF_8)));
-                            break;
-                        }
-                    } catch (IOException | JSONException ignored) {
-                        // The service may still be writing the response file.
+    private void queryHistory() {
+        if (historyView == null || !historyQueryRunning.compareAndSet(false, true)) return;
+        historyView.setText("Querying saved and live history…");
+        new Thread(() -> {
+            String display = "History query unavailable";
+            try {
+                JSONObject params = new JSONObject();
+                params.put("cursor", 0);
+                JSONObject reply = callLocalControl("observations.query", params);
+                if (reply != null) {
+                    display = renderHistory(reply);
+                }
+            } catch (IOException | JSONException ignored) {
+                display = "History query unavailable";
+            } finally {
+                historyQueryRunning.set(false);
+            }
+            final String shown = display;
+            main.post(() -> {
+                if (historyView != null) historyView.setText(shown);
+            });
+        }, "history-uds-query").start();
+    }
+
+    private JSONObject callLocalControl(String method, JSONObject params)
+            throws IOException, JSONException {
+        File socketFile = new File(getFilesDir(), "product-control/control.sock");
+        if (!socketFile.exists()) {
+            Intent listen = new Intent(this, RuntimeService.class)
+                    .setAction(RuntimeControlProtocol.ACTION_CONTROL_LISTEN)
+                    .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION,
+                            RuntimeControlProtocol.VERSION);
+            try {
+                startService(listen);
+            } catch (RuntimeException ignored) {
+            }
+            long deadline = System.nanoTime() + 3_000_000_000L;
+            while (!socketFile.exists() && System.nanoTime() < deadline) {
+                try { Thread.sleep(50); } catch (InterruptedException ignored) { break; }
+            }
+        }
+        JSONObject req = new JSONObject();
+        req.put("protocol_version", 1);
+        req.put("method", method);
+        if (params != null) req.put("params", params);
+        byte[] payload = (req.toString() + "\n").getBytes(StandardCharsets.UTF_8);
+        try (android.net.LocalSocket sock = new android.net.LocalSocket()) {
+            sock.connect(new android.net.LocalSocketAddress(
+                    socketFile.getAbsolutePath(),
+                    android.net.LocalSocketAddress.Namespace.FILESYSTEM));
+            sock.setSoTimeout(5000);
+            sock.getOutputStream().write(payload);
+            sock.getOutputStream().flush();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            java.io.InputStream input = sock.getInputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = input.read(buf)) >= 0) {
+                for (int i = 0; i < n; i++) {
+                    if (buf[i] == '\n') {
+                        out.write(buf, 0, i);
+                        return parseLocalControlReply(
+                                new String(out.toByteArray(), StandardCharsets.UTF_8));
                     }
                 }
-                try { Thread.sleep(100); } catch (InterruptedException ignored) { break; }
+                out.write(buf, 0, n);
+                if (out.size() > 2 * 1024 * 1024) {
+                    throw new IOException("control reply too large");
+                }
             }
-        } finally {
-            if (result.exists() && !result.delete()) throw new IOException("Cannot remove query response");
+            return parseLocalControlReply(new String(out.toByteArray(), StandardCharsets.UTF_8));
         }
-        return reply;
     }
 
-    private static String renderDashboard(JSONObject reply) {
+    private static JSONObject parseLocalControlReply(String raw)
+            throws IOException, JSONException {
+        JSONObject envelope = new JSONObject(RuntimeEvidenceFormatter.queryDisplayDocument(raw));
+        if (!"ok".equals(envelope.optString("outcome"))) {
+            JSONObject err = envelope.optJSONObject("error");
+            throw new IOException(err == null ? "control error" : err.optString("code", "error"));
+        }
+        JSONObject result = envelope.optJSONObject("result");
+        if (result == null) throw new IOException("missing result");
+        return result;
+    }
+
+    private static String renderDashboard(JSONObject reply, JSONObject runtimeStatus) {
         if (reply.has("error")) return "Health query error: " + reply.optString("error");
         StringBuilder text = new StringBuilder("Runtime / VPP / Rust health\n");
-        JSONObject runtime = reply.optJSONObject("runtime");
-        if (runtime == null) text.append("Runtime: unavailable\n");
-        else text.append("Runtime: ").append(runtime.optString("profile", "unknown"))
-                .append(" · ").append(runtime.optString("state", "unknown"))
-                .append(" · protection=").append(runtime.optString("protectionRunning", "unknown"))
-                .append(" · generation=").append(runtime.optString("generation", "unknown"))
-                .append(" · error=").append(runtime.optString("errorCode", "none")).append('\n');
-        if (runtime != null && runtime.has("underlayAvailable"))
-            text.append(runtime.optBoolean("underlayAvailable")
-                    ? "Underlying network: selected"
-                    : "Underlying network: unavailable")
-                    .append("; VPN protection ")
-                    .append(runtime.optBoolean("protectionRunning")
-                            ? "active\n" : "not running\n");
-        if (runtime != null && runtime.optBoolean("dnsRestartRequired"))
-            text.append("Underlying network or DNS changed: restart VPN to refresh DNS configuration\n");
-        JSONObject vpp = reply.optJSONObject("vpp");
-        if (vpp == null || vpp.has("error"))
-            text.append("VPP: unavailable ").append(vpp == null ? "" : vpp.optString("error")).append('\n');
-        else text.append("VPP: generation=").append(vpp.optString("generation"))
-                .append(" · adapter=").append(vpp.optBoolean("adapter_available"))
-                .append(" · protection=").append(vpp.optBoolean("protection_running"))
-                .append(" · RX root=").append(vpp.optString("root_input_packets"))
-                .append(" / VPN=").append(vpp.optString("vpn_tun_ingress_packets"))
-                .append(" · TX root verdicts=").append(vpp.optString("root_verdict_attempts"))
-                .append(" / VPN TUN=").append(vpp.optString("vpn_tun_write_completions"))
-                .append("\nRules: active=").append(vpp.optString("policy_active_revision"))
-                .append(" · hits=").append(vpp.optString("logical_hits"))
-                .append(" · policy drops=").append(vpp.optString("policy_drops"))
-                .append(" · runtime faults=").append(vpp.optString("vpn_infrastructure_faults"))
-                .append(" / root verdict failures=").append(vpp.optString("root_verdict_failed_definite"))
-                .append('\n');
-        JSONObject source = reply.optJSONObject("policy_source");
-        if (source == null || source.has("error") || "unavailable".equals(source.optString("state")))
-            text.append("Saved policy: unavailable\n");
-        else text.append("Saved policy: revision=").append(source.optString("saved_revision"))
-                .append(" · applied=").append(source.optString("active_revision"))
-                .append(" · save error=").append(source.optString("save_error"))
-                .append(" · compile error=").append(source.optString("compile_error"))
-                .append('\n');
+        if (runtimeStatus == null) {
+            text.append("Runtime: unavailable\n");
+        } else {
+            text.append("Runtime: ").append(runtimeStatus.optString("profile", "unknown"))
+                    .append(" · ").append(runtimeStatus.optString("state", "unknown"))
+                    .append(" · protection=").append(runtimeStatus.optBoolean("protection_running"))
+                    .append(" · generation=").append(runtimeStatus.optString("generation", "unknown"))
+                    .append(" · error=").append(runtimeStatus.isNull("error_code")
+                            ? "none" : runtimeStatus.optString("error_code", "none"))
+                    .append('\n')
+                    .append("Rules: active=").append(queryFact(runtimeStatus, "policy_active_revision"))
+                    .append(" · hits=").append(queryFact(runtimeStatus, "logical_hits"))
+                    .append(" · actual drops=").append(queryFact(runtimeStatus, "actual_drops"))
+                    .append('\n');
+        }
         JSONObject health = reply.optJSONObject("health");
-        if (health == null || "unavailable".equals(health.optString("state")))
-            text.append("Export: unavailable ").append(health == null ? reply.optString("error")
-                    : health.optString("reason")).append('\n');
-        else {
+        if (health == null || "unavailable".equals(health.optString("state"))) {
+            text.append("Export: unavailable ")
+                    .append(health == null ? reply.optString("error") : health.optString("reason"))
+                    .append('\n');
+        } else {
             text.append("Export: connected=").append(health.optInt("connected"))
                     .append(" · mapping bytes=").append(health.optString("mapping_bytes"))
                     .append('\n');
@@ -1005,16 +896,18 @@ public class DebugControlActivity extends Activity {
             }
         }
         JSONObject consumer = reply.optJSONObject("consumer");
-        if (consumer == null) text.append("Rust consumer: unavailable\n");
-        else {
+        if (consumer == null) {
+            text.append("Rust consumer: unavailable\n");
+        } else {
             text.append("Rust consumer: fresh=").append(consumer.optBoolean("query_fresh"))
                     .append(" · error=").append(consumer.optString("query_error", "none"))
                     .append(" · live=").append(consumer.optBoolean("live"))
                     .append(" · save error=").append(consumer.optString("store_error", "none"))
                     .append('\n');
             JSONObject persisted = consumer.optJSONObject("persistent");
-            if (persisted == null) text.append("Rust store: unavailable\n");
-            else {
+            if (persisted == null) {
+                text.append("Rust store: unavailable\n");
+            } else {
                 JSONObject coverage = persisted.optJSONObject("coverage");
                 text.append("Rust store: save error=").append(persisted.optString("save_error", "none"))
                         .append(" · gaps=").append(coverage == null ? "unknown" : coverage.optString("gaps"))
@@ -1030,11 +923,12 @@ public class DebugControlActivity extends Activity {
             }
         }
         JSONObject flows = reply.optJSONObject("current_flows");
-        if (flows == null || flows.has("error"))
-            text.append("Current flows: unavailable ").append(flows == null ? "" : flows.optString("error"));
-        else if ("stopped".equals(flows.optString("state")))
+        if (flows == null || flows.has("error")) {
+            text.append("Current flows: unavailable ")
+                    .append(flows == null ? "" : flows.optString("error"));
+        } else if ("stopped".equals(flows.optString("state"))) {
             text.append("Current flows: stopped\n");
-        else {
+        } else {
             text.append("Current flows: active=").append(flows.optJSONArray("active"))
                     .append(" · capacity=").append(flows.optJSONArray("capacity"))
                     .append(" · misses=").append(flows.optJSONArray("capacity_misses"))
@@ -1123,7 +1017,6 @@ public class DebugControlActivity extends Activity {
         return object == null || object.isNull(key) ? "unavailable" : object.opt(key).toString();
     }
 
-    /** Render the existing bounded query records without inventing missing facts. */
     private static void appendQueryRecords(StringBuilder text, String label, JSONObject rows,
                                            int displayLimit) {
         text.append(label).append(": ");
@@ -1135,8 +1028,9 @@ public class DebugControlActivity extends Activity {
         text.append("showing ").append(shown).append('/').append(keys.size())
                 .append(" returned records").append(shown < keys.size() ? " · display truncated" : "")
                 .append('\n');
-        for (int i = 0; i < shown; ++i)
+        for (int i = 0; i < shown; ++i) {
             text.append(keys.get(i)).append(" = ").append(rows.opt(keys.get(i))).append('\n');
+        }
     }
 
     private static String renderHistory(JSONObject reply) {
@@ -1146,8 +1040,9 @@ public class DebugControlActivity extends Activity {
         if (history == null) return "History query unavailable: " + queryFact(consumer, "query_error");
         StringBuilder text = new StringBuilder("Recent history · query ");
         text.append(consumer.optBoolean("query_fresh") ? "fresh" : "cached").append('\n');
-        if (!consumer.isNull("query_error"))
+        if (!consumer.isNull("query_error")) {
             text.append("Query error: ").append(consumer.opt("query_error")).append('\n');
+        }
         text.append("Visibility: ").append(queryFact(history, "visibility"))
                 .append(" · source ").append(queryFact(history, "history_source"))
                 .append(" · persistence ").append(queryFact(history, "persistence"))
@@ -1187,9 +1082,10 @@ public class DebugControlActivity extends Activity {
                     .append(queryFact(windows, "counts")).append(" · truncated ")
                     .append(queryFact(windows, "truncated"))
                     .append(" · query limit ").append(queryFact(windows, "query_limit")).append('\n');
-            for (String section : new String[]{"overall", "application_windows", "rule_windows", "protocol_windows"})
+            for (String section : new String[]{"overall", "application_windows", "rule_windows", "protocol_windows"}) {
                 appendQueryRecords(text, grain + " " + section,
                         windows == null ? null : windows.optJSONObject(section), 4);
+            }
         }
         text.append("Statistics are aggregates; expired visit details cannot be reconstructed.");
         return text.toString();
@@ -1334,84 +1230,10 @@ public class DebugControlActivity extends Activity {
     };
 
     private void refreshStatus() {
-        refreshRuleConfiguration();
-        refreshCompleteRules();
         if (statusView != null) {
             RuntimeSnapshot current = backend.query(this);
             setTextIfChanged(statusView, current.displayText() + "\n\n"
                     + initializationPlanText(current));
-        }
-        updateSelectedApplicationButtons(selectedApplicationRow());
-    }
-
-    private void submitCompleteRules(int operation) {
-        try {
-            backend.completeRuleConfig(this, operation, completeSavedRevision,
-                    operation == 0 ? "" : completeRuleInput.getText().toString());
-        } catch (RuntimeException error) { completeRuleView.setText("Rule request: " + error.getMessage()); }
-    }
-
-    private void refreshCompleteRules() {
-        if (completeRuleView == null) return;
-        File file = new File(getFilesDir(), "product-state/complete-rule-config.properties");
-        completeRuleProjection = null;
-        if (!file.isFile() || file.length() > 262144) return;
-        try (java.io.FileInputStream stream = new java.io.FileInputStream(file)) {
-            java.util.Properties values = new java.util.Properties(); values.load(stream);
-            completeSavedRevision = Long.parseUnsignedLong(values.getProperty("savedRevision", "0"));
-            RuntimeSnapshot current = backend.query(this);
-            if ("0".equals(values.getProperty("transportCode"))
-                    && Long.parseUnsignedLong(values.getProperty("generation", "0")) == current.generation
-                    && current.isActive()) completeRuleProjection = values;
-            setTextIfChanged(completeRuleView, "Saved " + values.getProperty("savedRevision", "?")
-                    + " / active " + values.getProperty("activeRevision", "?")
-                    + " / rules " + values.getProperty("count", "?")
-                    + "\nResult " + values.getProperty("result", "?")
-                    + " / save " + values.getProperty("saveError", "?")
-                    + " / compile " + values.getProperty("compileError", "?")
-                    + " / rule index " + values.getProperty("errorIndex", "?")
-                    + "\nWinner " + values.getProperty("winnerVersion", "0")
-                    + " / declared " + values.getProperty("winnerAction", "0")
-                    + " / actual verdict " + values.getProperty("verdict", "0")
-                    + "\nHits " + values.getProperty("logicalHits", "0")
-                    + " / actual drops " + values.getProperty("actualDrops", "0")
-                    + "\n" + values.getProperty("error", ""));
-        } catch (IOException | IllegalArgumentException ignored) {
-            setTextIfChanged(completeRuleView, "Complete rule status unavailable");
-        }
-    }
-
-    private void submitRuleConfiguration(int selected) {
-        try {
-            RuleConfiguration.Rule fields = selected >= 2 ? RuleConfiguration.Rule.empty() : RuleConfiguration.udp(
-                    Integer.parseInt(ruleInputs[0].getText().toString()),
-                    ruleInputs[1].getText().toString(), ruleInputs[2].getText().toString(),
-                    Integer.parseInt(ruleInputs[3].getText().toString()),
-                    Integer.parseInt(ruleInputs[4].getText().toString()), selected == 0 ? 1 : 2);
-            backend.ruleConfig(this, selected == 3 ? 0 : 1, ruleSavedRevision, fields);
-        } catch (RuntimeException error) {
-            ruleConfigView.setText("Rule request: " + error.getMessage());
-        }
-    }
-
-    private void refreshRuleConfiguration() {
-        if (ruleConfigView == null) return;
-        File file = new File(getFilesDir(), "product-state/rule-config.properties");
-        if (!file.isFile() || file.length() > 4096) return;
-        try (java.io.FileInputStream stream = new java.io.FileInputStream(file)) {
-            java.util.Properties values = new java.util.Properties(); values.load(stream);
-            ruleSavedRevision = Long.parseUnsignedLong(values.getProperty("savedRevision", "0"));
-            setTextIfChanged(ruleConfigView, "Saved " + values.getProperty("savedRevision", "?")
-                    + " / active " + values.getProperty("activeRevision", "?")
-                    + "\nRule version " + values.getProperty("savedRuleVersion", "?")
-                    + "\nResult " + values.getProperty("result", "?")
-                    + " / save " + values.getProperty("saveError", "?")
-                    + " / compile " + values.getProperty("compileError", "?")
-                    + "\nWinner " + values.getProperty("winnerVersion", "0")
-                    + " / action " + values.getProperty("winnerAction", "0")
-                    + "\n" + values.getProperty("error", ""));
-        } catch (IOException | IllegalArgumentException ignored) {
-            setTextIfChanged(ruleConfigView, "Rule status unavailable");
         }
     }
 
@@ -1588,7 +1410,6 @@ public class DebugControlActivity extends Activity {
         ApplicationCatalogEntry row = selectedPosition < 0 ? null : rows.get(selectedPosition);
         selectedApplicationSubjectId = row == null ? null : row.subjectId;
         renderSelectedApplicationIcon(row);
-        updateSelectedApplicationButtons(row);
     }
 
     private ApplicationCatalogEntry selectedApplicationRow() {
@@ -1600,30 +1421,6 @@ public class DebugControlActivity extends Activity {
             return (ApplicationCatalogEntry) selected;
         }
         return null;
-    }
-
-    private void updateSelectedApplicationButtons(ApplicationCatalogEntry row) {
-        updateNetworkGateButton(wifiGateButton, row,
-                NetworkContextId.WIFI);
-        updateNetworkGateButton(mobileGateButton, row,
-                NetworkContextId.MOBILE);
-        updateNetworkGateButton(vpnGateButton, row,
-                NetworkContextId.VPN);
-    }
-
-    private void updateNetworkGateButton(Button button, ApplicationCatalogEntry row,
-                                         NetworkContextId context) {
-        if (button == null) {
-            return;
-        }
-        boolean available = row != null && completeRuleProjection != null;
-        boolean disabled = false;
-        if (available) {
-            try { disabled = RuleConfiguration.networkDisabled(completeRuleProjection, row.subjectId.uid, context.wireId); }
-            catch (IllegalArgumentException error) { available = false; }
-        }
-        button.setEnabled(available);
-        button.setText((disabled ? "Open " : "Block ") + context.wireName);
     }
 
     private void renderSelectedApplicationIcon(ApplicationCatalogEntry row) {
@@ -1664,38 +1461,6 @@ public class DebugControlActivity extends Activity {
         } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
             return null;
         }
-    }
-
-    private void toggleSelectedNetworkGate(NetworkContextId context) {
-        ApplicationCatalogEntry row = selectedApplicationRow();
-        ApplicationSubjectId subjectId = row == null ? selectedApplicationSubjectId : row.subjectId;
-        if (subjectId == null || row == null || completeRuleProjection == null) {
-            action("Query online rules before changing network access.");
-            return;
-        }
-        boolean blocked = !RuleConfiguration.networkDisabled(completeRuleProjection, subjectId.uid, context.wireId);
-        backend.setNetworkGate(this, subjectId, context, blocked);
-        action("Network Gate " + (blocked ? "block" : "open")
-                + " requested for " + context.wireName
-                + " subject " + subjectId.encode() + ".");
-    }
-
-    private void requestDebugNetworkGate(String encodedSubject, String contextName,
-                                         boolean blocked) {
-        final ApplicationSubjectId subjectId;
-        final NetworkContextId context;
-        try {
-            subjectId = ApplicationSubjectId.parse(encodedSubject);
-            context = NetworkContextId.parse(contextName);
-        } catch (IllegalArgumentException error) {
-            action("Invalid debug Network Gate request: " + boundedError(error));
-            return;
-        }
-        backend.setNetworkGate(this, subjectId, context, blocked);
-        action("Debug Network Gate " + (blocked ? "block" : "open")
-                + " requested for " + context.wireName
-                + " subject " + subjectId.encode() + ".");
-        selectedApplicationSubjectId = subjectId;
     }
 
     private void runDebugTrafficProbe() {

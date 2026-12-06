@@ -83,58 +83,6 @@ public class RuntimeControlBackend {
                 .putExtra(RuntimeControlProtocol.EXTRA_PROFILE_REPLY, reply));
     }
 
-    public void setNetworkGate(Context context, ApplicationSubjectId subjectId,
-                               NetworkContextId networkContext,
-                               boolean blocked) {
-        context.startService(requestIntent(context,
-                RuntimeControlRequest.setNetworkGate(subjectId, networkContext, blocked)));
-    }
-
-    public void completeRuleConfig(Context context, int operation, long expectedSaved, String text) {
-        long[] rules = operation == 4 ? RuleConfiguration.dnsWire(text) : RuleConfiguration.completeWire(text);
-        context.startService(new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_COMPLETE_RULE_CONFIG)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, RuntimeControlProtocol.VERSION)
-                .putExtra(RuntimeControlProtocol.EXTRA_ACTION, RuntimeControlProtocol.ACTION_COMPLETE_RULE_CONFIG)
-                .putExtra("ruleOperation", operation).putExtra("expectedSavedRevision", expectedSaved)
-                .putExtra("completeRules", rules));
-    }
-
-    public void ruleImport(Context context, String nonce, int operation, long expectedSaved) {
-        context.startService(new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_RULE_IMPORT)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, RuntimeControlProtocol.VERSION)
-                .putExtra(RuntimeControlProtocol.EXTRA_ACTION, RuntimeControlProtocol.ACTION_RULE_IMPORT)
-                .putExtra("ruleImportNonce", nonce).putExtra("ruleOperation", operation)
-                .putExtra("expectedSavedRevision", expectedSaved));
-    }
-
-    public void observationQuery(Context context, String nonce, int operation) {
-        observationQuery(context, nonce, operation, 0);
-    }
-
-    public void observationQuery(Context context, String nonce, int operation, int cursor) {
-        Intent intent = new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_OBSERVATION_QUERY)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, RuntimeControlProtocol.VERSION)
-                .putExtra(RuntimeControlProtocol.EXTRA_ACTION, RuntimeControlProtocol.ACTION_OBSERVATION_QUERY)
-                .putExtra("observationNonce", nonce)
-                .putExtra(RuntimeControlProtocol.EXTRA_OBSERVATION_CURSOR, cursor);
-        if (RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS) {
-            RuntimeDebugFaultHooks.writeObservationOperation(intent, operation);
-        }
-        context.startService(intent);
-    }
-
-    public void ruleConfig(Context context, int operation, long expectedSaved, RuleConfiguration.Rule rule) {
-        context.startService(new Intent(context, RuntimeService.class)
-                .setAction(RuntimeControlProtocol.ACTION_RULE_CONFIG)
-                .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, RuntimeControlProtocol.VERSION)
-                .putExtra(RuntimeControlProtocol.EXTRA_ACTION, RuntimeControlProtocol.ACTION_RULE_CONFIG)
-                .putExtra("ruleOperation", operation).putExtra("expectedSavedRevision", expectedSaved)
-                .putExtra("ruleFields", rule.toWire()));
-    }
-
     static Intent requestIntent(Context context, RuntimeControlRequest request) {
         Intent intent = new Intent(context, RuntimeService.class)
                 .setAction(request.action.wireName)
@@ -145,16 +93,6 @@ public class RuntimeControlBackend {
                         SystemClock.elapsedRealtime());
         if (request.profile != null) {
             intent.putExtra(RuntimeControlProtocol.EXTRA_PROFILE, request.profile.wireName);
-        }
-        if (request.applicationSubjectId != null) {
-            intent.putExtra(RuntimeControlProtocol.EXTRA_APPLICATION_SUBJECT,
-                    request.applicationSubjectId.encode());
-        }
-        if (request.networkContext != null) {
-            intent.putExtra(RuntimeControlProtocol.EXTRA_NETWORK_CONTEXT,
-                    request.networkContext.wireName);
-            intent.putExtra(RuntimeControlProtocol.EXTRA_NETWORK_GATE_BLOCKED,
-                    request.networkGateBlocked);
         }
         return intent;
     }

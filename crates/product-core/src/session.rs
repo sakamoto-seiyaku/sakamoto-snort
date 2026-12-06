@@ -84,8 +84,16 @@ pub struct ProductCore {
     pub(super) generation: u64,
     pub(super) api_path: std::path::PathBuf,
     pub(super) observation: Option<crate::observation_service::ObservationService>,
-    _not_send_or_sync: PhantomData<*mut ()>,
+    _not_sync: PhantomData<std::cell::Cell<()>>,
 }
+
+// SAFETY: ProductCore owns a unique sakamoto_product_session handle whose C
+// implementation serializes every VAPI call under an internal pthread_mutex_t
+// and enters/leaves its client heap per call without thread-local affinity.
+// ObservationService is Send. Keeping ProductCore !Sync requires cross-thread
+// sharing to go through Mutex<ProductCore> (e.g. Arc<Mutex<ProductCore>> in
+// ProductCoreHandle and ActiveSessionSlot).
+unsafe impl Send for ProductCore {}
 
 impl ProductCore {
     pub fn connect(path: &Path, generation: u64) -> Result<(Self, Status), ProductError> {
@@ -173,7 +181,7 @@ impl ProductCore {
                 generation,
                 api_path,
                 observation: None,
-                _not_send_or_sync: PhantomData,
+                _not_sync: PhantomData,
             },
             status,
         ))
