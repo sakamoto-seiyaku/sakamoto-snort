@@ -517,6 +517,85 @@ class OwnershipTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             runner.Acceptance._assert_protocol_windows_equal({"k": entry_host}, {"k": entry_none_diff})
 
+    def test_control_listener_reattach_partial_failure_clears_stale_identity_and_stops_service(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            test = DeviceBoundary(Path(temporary), "none")
+            test.setup_control_client()
+            first_identity = test.control_listener_identity
+            self.assertIsNotNone(first_identity)
+            self.assertEqual(test.control_listener_pid, 4321)
+
+            # Simulate ACTION_STOP / stopSelf() removing control.sock.
+            (test.device / CONTROL_SOCKET).unlink()
+            test.listener_running = False
+            test.wait_control_socket_absent(timeout=2)
+            self.assertIsNone(test.control_listener_identity)
+            self.assertIsNone(test.control_listener_pid)
+
+            # Even if stale identity/PID were present, start_control_listener()
+            # clears them before re-attaching so a partial failure after the new
+            # socket appears still allows teardown to stop RuntimeService cleanly.
+            test.control_listener_identity = "1:999"
+            test.control_listener_pid = 9999
+            orig_app_script = test._app_script
+
+            def fail_on_stat(script, *, data=None, expected=0):
+                if "stat -c '%d:%i %a %u'" in script:
+                    raise RuntimeError("stat failed during reattach")
+                return orig_app_script(script, data=data, expected=expected)
+
+            with mock.patch.object(test, "_app_script", side_effect=fail_on_stat):
+                with self.assertRaisesRegex(RuntimeError, "stat failed during reattach"):
+                    test.start_control_listener(open_ui=False)
+
+            self.assertIsNone(test.control_listener_identity)
+            self.assertIsNone(test.control_listener_pid)
+            self.assertTrue((test.device / CONTROL_SOCKET).exists())
+            errors = test.teardown_control_client(stop_listener=True)
+            self.assertEqual(errors, [])
+            self.assertFalse((test.device / CONTROL_SOCKET).exists())
+            self.assertFalse(test.listener_running)
+
+    def test_ui_only_preserves_primary_exception_and_guards_ui_dump_rm(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            test = DeviceBoundary(Path(temporary), "none")
+            test.ui_dump_owned = True
+            orig_adb = test.adb
+
+            def fail_ui_dump_rm(*args, **kwargs):
+                if args[:3] == ("shell", "rm", "-f") and "/sdcard/s332-ui.xml" in args:
+                    raise TimeoutError("rm timeout")
+                return orig_adb(*args, **kwargs)
+
+            with mock.patch.object(test, "ui_history", side_effect=ValueError("primary ui failure")), \
+                    mock.patch.object(test, "teardown_control_client", return_value=["control_listener boom"]), \
+                    mock.patch.object(test, "adb", side_effect=fail_ui_dump_rm):
+                with self.assertRaises(ValueError) as ctx:
+                    test.run_ui_only()
+            self.assertEqual(str(ctx.exception), "primary ui failure")
+            self.assertEqual(
+                test.result["cleanup_errors"],
+                ["control_listener boom", "ui_dump TimeoutError('rm timeout')"],
+            )
+            if hasattr(ctx.exception, "__notes__"):
+                self.assertTrue(any("ui-only cleanup errors:" in n for n in ctx.exception.__notes__))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            test = DeviceBoundary(Path(temporary), "none")
+            test.ui_dump_owned = True
+            orig_adb = test.adb
+
+            def fail_ui_dump_rm(*args, **kwargs):
+                if args[:3] == ("shell", "rm", "-f") and "/sdcard/s332-ui.xml" in args:
+                    raise TimeoutError("rm timeout")
+                return orig_adb(*args, **kwargs)
+
+            with mock.patch.object(test, "ui_history", return_value=None), \
+                    mock.patch.object(test, "adb", side_effect=fail_ui_dump_rm):
+                with self.assertRaisesRegex(RuntimeError, "ui-only cleanup errors: ui_dump TimeoutError"):
+                    test.run_ui_only()
+            self.assertFalse((test.device / CONTROL_SOCKET).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

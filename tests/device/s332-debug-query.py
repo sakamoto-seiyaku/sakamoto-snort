@@ -17,6 +17,7 @@ import re
 import shlex
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -258,9 +259,13 @@ class Acceptance:
     @staticmethod
     def _validate_control_client(path):
         candidate = Path(path)
-        if candidate.is_symlink():
+        try:
+            info = os.lstat(candidate)
+        except OSError as error:
+            raise RuntimeError(f"control client is not accessible: {candidate}: {error}") from error
+        if stat.S_ISLNK(info.st_mode):
             raise RuntimeError(f"refusing symlinked control client: {candidate}")
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        if not stat.S_ISREG(info.st_mode) or not os.access(candidate, os.X_OK):
             raise RuntimeError(f"control client is not an executable file: {candidate}")
         return candidate
 
@@ -290,8 +295,10 @@ class Acceptance:
         for root in roots:
             for rel in rel_candidates:
                 candidate = root / rel
-                if candidate.exists() and not candidate.is_symlink() and candidate.is_file() and os.access(candidate, os.X_OK):
-                    return candidate
+                try:
+                    return self._validate_control_client(candidate)
+                except RuntimeError:
+                    continue
         raise RuntimeError(
             "missing arm64 sakamoto-control binary; pass --client or set SAKAMOTO_CORE_CONTROL_CLIENT"
         )
@@ -323,6 +330,10 @@ class Acceptance:
         return self.control_rpc(label, "rules-import", expected_revision, self.control_input, expected=expected)
 
     def start_control_listener(self, *, open_ui=True):
+        # Clear any prior listener identity/PID before re-attaching so a partial
+        # launch failure cannot falsely trip teardown's socket-replacement check.
+        self.control_listener_identity = None
+        self.control_listener_pid = None
         q_sock = shlex.quote(CONTROL_SOCKET)
         self._app_script(f"test ! -e {q_sock} && test ! -L {q_sock}")
         if open_ui:
@@ -372,6 +383,8 @@ class Acceptance:
             timeout,
             interval=0.08,
         )
+        self.control_listener_identity = None
+        self.control_listener_pid = None
 
     def setup_control_client(self):
         client_path = self.resolve_control_client()
@@ -945,6 +958,32 @@ class Acceptance:
                 self.result.update(status="HOLD", cleanup_errors=errors)
             self.save("device-result.json", self.result)
 
+    def run_ui_only(self):
+        primary_error = None
+        try:
+            assert self.state("stopped")["mayBeActive"] == "false"
+            self.setup_control_client()
+            self.ui_history("stopped")
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            if self.signal_guard is not None:
+                self.signal_guard.enter_teardown()
+            teardown_errors = self.teardown_control_client(stop_listener=True)
+            if self.ui_dump_owned:
+                try:
+                    self.adb("shell", "rm", "-f", "/sdcard/s332-ui.xml", check=False)
+                except BaseException as error:
+                    teardown_errors.append("ui_dump " + repr(error))
+            if teardown_errors:
+                self.result["cleanup_errors"] = teardown_errors
+                summary = "ui-only cleanup errors: " + "; ".join(teardown_errors)
+                if primary_error is None:
+                    raise RuntimeError(summary)
+                if hasattr(primary_error, "add_note"):
+                    primary_error.add_note(summary)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -966,19 +1005,8 @@ def main():
     with signal_cleanup_guard() as guard, device_lock(args.serial):
         test = Acceptance(args, signal_guard=guard)
         if args.ui_only:
-            try:
-                assert test.state("stopped")["mayBeActive"] == "false"
-                test.setup_control_client()
-                test.ui_history("stopped")
-                print("Stopped shared-query validation UI: PASS")
-            finally:
-                if guard is not None:
-                    guard.enter_teardown()
-                teardown_errors = test.teardown_control_client(stop_listener=True)
-                if test.ui_dump_owned:
-                    test.adb("shell", "rm", "-f", "/sdcard/s332-ui.xml", check=False)
-                if teardown_errors:
-                    raise RuntimeError("ui-only cleanup errors: " + "; ".join(teardown_errors))
+            test.run_ui_only()
+            print("Stopped shared-query validation UI: PASS")
             return
         test.run()
     print(json.dumps(test.result))
