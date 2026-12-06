@@ -10,7 +10,7 @@ LINUX_SRC_DIR="${REPO_ROOT}/packaging/linux"
 SYSTEMD_SRC_DIR="${REPO_ROOT}/packaging/systemd"
 
 DISTRO=""
-BASE_VERSION="0.1.0"
+BASE_VERSION="0.1.0~preview"
 HOST_ARTIFACT=""
 UI_BINARY=""
 OUTPUT_DIR=""
@@ -35,6 +35,31 @@ done
 
 [[ -n "$DISTRO" && -n "$HOST_ARTIFACT" && -n "$UI_BINARY" && -n "$OUTPUT_DIR" ]] || usage
 
+normalize_and_validate_version() {
+  local raw="$1"
+  local ver="${raw#v}"
+  local core=""
+  local pre=""
+
+  if [[ "$ver" =~ ^([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    core="${BASH_REMATCH[1]}"
+  elif [[ "$ver" =~ ^([0-9]+\.[0-9]+\.[0-9]+)[-~]([0-9A-Za-z]+([-~.][0-9A-Za-z]+)*)$ ]]; then
+    core="${BASH_REMATCH[1]}"
+    pre="${BASH_REMATCH[2]//-/.}"
+  else
+    echo "build-deb.sh: invalid --version=$raw (expected SemVer or Debian native tilde version, e.g. 0.1.0, v0.1.0-preview.1, 0.1.0~preview.1)" >&2
+    exit 2
+  fi
+
+  if [[ -n "$pre" ]]; then
+    BASE_VERSION="${core}~${pre}"
+  else
+    BASE_VERSION="${core}"
+  fi
+}
+
+normalize_and_validate_version "$BASE_VERSION"
+
 COMMON_DEPENDS="libstdc++6, libgcc-s1, libunwind8, liblzma5, libgtk-4-1 (>= 4.14), libglib2.0-0t64 | libglib2.0-0, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, nftables | iptables, bash, coreutils"
 
 case "$DISTRO" in
@@ -51,6 +76,13 @@ case "$DISTRO" in
     exit 2
     ;;
 esac
+
+if command -v dpkg >/dev/null 2>&1; then
+  if ! dpkg --validate-version "$PKG_VERSION" >/dev/null 2>&1; then
+    echo "build-deb.sh: invalid Debian package version: $PKG_VERSION" >&2
+    exit 2
+  fi
+fi
 
 HOST_ARTIFACT="$(readlink -f "$HOST_ARTIFACT")"
 UI_BINARY="$(readlink -f "$UI_BINARY")"

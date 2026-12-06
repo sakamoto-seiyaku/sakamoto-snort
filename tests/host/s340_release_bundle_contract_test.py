@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 DOCS_RELEASE_DIR = ROOT / "docs" / "release"
 STAGER_SCRIPT = ROOT / "tools" / "product" / "stage-v1-release-bundle.py"
+BUILD_DEB_SCRIPT = ROOT / "packaging" / "deb" / "build-deb.sh"
 
 RELEASE_DOCS = (
     "README.md",
@@ -187,8 +189,8 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
         self.inputs.mkdir()
         self.rc_apk = self.inputs / "sakamoto-runtime-release-candidate.apk"
         self.final_apk = self.inputs / "sakamoto-runtime-release.apk"
-        self.deb13 = self.inputs / "sakamoto-firewall_0.1.0+debian13_amd64.deb"
-        self.deb2604 = self.inputs / "sakamoto-firewall_0.1.0+ubuntu2604_amd64.deb"
+        self.deb13 = self.inputs / "sakamoto-firewall_0.1.0~preview+debian13_amd64.deb"
+        self.deb2604 = self.inputs / "sakamoto-firewall_0.1.0~preview+ubuntu2604_amd64.deb"
 
         self.rc_apk.write_bytes(b"PK\x03\x04synthetic-android-rc-apk-payload\n")
         self.final_apk.write_bytes(b"PK\x03\x04synthetic-android-final-apk-payload\n")
@@ -219,8 +221,8 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
 
         expected_installers = (
             "sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk",
-            "sakamoto-firewall_0.1.0+debian13_amd64.deb",
-            "sakamoto-firewall_0.1.0+ubuntu2604_amd64.deb",
+            "sakamoto-firewall_0.1.0~preview+debian13_amd64.deb",
+            "sakamoto-firewall_0.1.0~preview+ubuntu2604_amd64.deb",
         )
         for name in expected_installers:
             self.assertTrue((out_dir / name).is_file(), f"missing staged installer {name}")
@@ -292,7 +294,7 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
         # Case 1: 1-byte tamper in staged .deb
         tampered_deb_dir = self.tmp / "tampered-deb"
         shutil.copytree(base_out, tampered_deb_dir)
-        deb_file = tampered_deb_dir / "sakamoto-firewall_0.1.0+debian13_amd64.deb"
+        deb_file = tampered_deb_dir / "sakamoto-firewall_0.1.0~preview+debian13_amd64.deb"
         raw = bytearray(deb_file.read_bytes())
         raw[-1] ^= 0x01
         deb_file.write_bytes(bytes(raw))
@@ -520,6 +522,422 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
         )
         self.assertNotEqual(res_missing_doc.returncode, 0)
         self.assertIn("missing release doc", res_missing_doc.stderr)
+
+    def _make_docs_dir_for_version(self, normalized_version: str) -> Path:
+        docs_dir = self.tmp / f"docs-{normalized_version}"
+        if docs_dir.exists():
+            shutil.rmtree(docs_dir)
+        shutil.copytree(DOCS_RELEASE_DIR, docs_dir)
+        target_notes = docs_dir / f"RELEASE_NOTES_v{normalized_version}.md"
+        if not target_notes.exists():
+            shutil.copy2(docs_dir / "RELEASE_NOTES_v0.1.0-preview.md", target_notes)
+        return docs_dir
+
+    def _assert_dpkg_version_lt(self, earlier: str, later: str) -> None:
+        cmp_res = subprocess.run(
+            ["dpkg", "--compare-versions", earlier, "lt", later],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            cmp_res.returncode,
+            0,
+            f"expected Debian version {earlier!r} < {later!r} (stderr={cmp_res.stderr!r})",
+        )
+
+    def test_deb_prerelease_tilde_version_mapping_and_dpkg_ordering(self) -> None:
+        cases = (
+            ("0.1.0-preview", "0.1.0-preview", "0.1.0~preview"),
+            ("v0.1.0-preview.1", "0.1.0-preview.1", "0.1.0~preview.1"),
+            ("0.1.0-preview.2", "0.1.0-preview.2", "0.1.0~preview.2"),
+            ("v0.1.0", "0.1.0", "0.1.0"),
+        )
+        staged_deb_versions: dict[str, list[str]] = {"debian13": [], "ubuntu2604": []}
+
+        for raw_ver, expected_manifest_ver, expected_deb_base in cases:
+            with self.subTest(version=raw_ver):
+                docs_dir = self._make_docs_dir_for_version(expected_manifest_ver)
+                out_dir = self.tmp / f"bundle-ver-{expected_manifest_ver}"
+                res = run_stager(
+                    [
+                        "--version",
+                        raw_ver,
+                        "--android-rc-apk",
+                        str(self.rc_apk),
+                        "--debian13-deb",
+                        str(self.deb13),
+                        "--ubuntu2604-deb",
+                        str(self.deb2604),
+                        "--docs-dir",
+                        str(docs_dir),
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                )
+                self.assertEqual(res.returncode, 0, f"staging {raw_ver} failed: {res.stderr}")
+                manifest = json.loads((out_dir / "release-manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["version"], expected_manifest_ver)
+
+                installers_by_id = {entry["id"]: entry["filename"] for entry in manifest["installers"]}
+                deb13_name = f"sakamoto-firewall_{expected_deb_base}+debian13_amd64.deb"
+                deb2604_name = f"sakamoto-firewall_{expected_deb_base}+ubuntu2604_amd64.deb"
+                self.assertEqual(installers_by_id["linux_debian13_deb"], deb13_name)
+                self.assertEqual(installers_by_id["linux_ubuntu2604_deb"], deb2604_name)
+                self.assertTrue((out_dir / deb13_name).is_file())
+                self.assertTrue((out_dir / deb2604_name).is_file())
+
+                staged_deb_versions["debian13"].append(f"{expected_deb_base}+debian13")
+                staged_deb_versions["ubuntu2604"].append(f"{expected_deb_base}+ubuntu2604")
+
+        for distro, versions in staged_deb_versions.items():
+            for earlier, later in zip(versions, versions[1:]):
+                with self.subTest(distro=distro, earlier=earlier, later=later):
+                    self._assert_dpkg_version_lt(earlier, later)
+
+        for bad_ver in ("0.1.0-", "0.1.0~", "0.1.0-preview..1", "vv0.1.0", "invalid"):
+            with self.subTest(bad_version=bad_ver):
+                bad_res = run_stager(
+                    [
+                        "--version",
+                        bad_ver,
+                        "--android-rc-apk",
+                        str(self.rc_apk),
+                        "--debian13-deb",
+                        str(self.deb13),
+                        "--ubuntu2604-deb",
+                        str(self.deb2604),
+                        "--docs-dir",
+                        str(DOCS_RELEASE_DIR),
+                        "--output-dir",
+                        str(self.tmp / "bad-ver-out"),
+                    ]
+                )
+                self.assertNotEqual(bad_res.returncode, 0, f"invalid version {bad_ver!r} must fail")
+
+    def test_build_deb_script_tilde_version_normalization_and_validation(self) -> None:
+        true_bin = Path(shutil.which("true") or "/usr/bin/true")
+        host_art = self.tmp / "synthetic-host-artifact"
+        (host_art / "bin").mkdir(parents=True)
+        (host_art / "lib" / "vpp_plugins").mkdir(parents=True)
+        (host_art / "share" / "vpp" / "api" / "plugins").mkdir(parents=True)
+        (host_art / ".sakamoto-product-artifact").write_text("synthetic\n", encoding="utf-8")
+        (host_art / "product-vpp-artifact.properties").write_text("vpp=synthetic\n", encoding="utf-8")
+        (host_art / "share" / "vpp" / "api" / "plugins" / "product_core.api.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+        shutil.copy2(true_bin, host_art / "bin" / "sakamoto-product-core-host")
+        shutil.copy2(true_bin, host_art / "bin" / "vpp")
+        shutil.copy2(true_bin, host_art / "lib" / "vpp_plugins" / "product_core_plugin.so")
+        dummy_lib = host_art / "lib" / "libdummy.so.0"
+        dummy_lib.write_bytes(b"synthetic-shared-lib\n")
+        lib_sha = subprocess.check_output(
+            ["sha256sum", "libdummy.so.0"], cwd=host_art / "lib", text=True
+        )
+        (host_art / "vpp-libraries.sha256").write_text(lib_sha, encoding="utf-8")
+        ui_bin = self.tmp / "sakamoto-ui-linux"
+        shutil.copy2(true_bin, ui_bin)
+
+        deb_out = self.tmp / "built-debs"
+        build_cases = (
+            ("debian13", None, "0.1.0~preview+debian13"),
+            ("debian13", "v0.1.0-preview.1", "0.1.0~preview.1+debian13"),
+            ("debian13", "0.1.0~preview.2", "0.1.0~preview.2+debian13"),
+            ("debian13", "v0.1.0", "0.1.0+debian13"),
+            ("ubuntu2604", "v0.1.0-preview.1", "0.1.0~preview.1+ubuntu2604"),
+        )
+        debian13_versions: list[str] = []
+        for distro, ver_arg, expected_pkg_ver in build_cases:
+            with self.subTest(distro=distro, version=ver_arg):
+                cmd = [
+                    "bash",
+                    str(BUILD_DEB_SCRIPT),
+                    "--distro",
+                    distro,
+                    "--host-artifact",
+                    str(host_art),
+                    "--ui-binary",
+                    str(ui_bin),
+                    "--output-dir",
+                    str(deb_out),
+                ]
+                if ver_arg is not None:
+                    cmd.extend(["--version", ver_arg])
+                res = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, check=False)
+                self.assertEqual(res.returncode, 0, f"build-deb.sh failed: {res.stderr}")
+                expected_deb = deb_out / f"sakamoto-firewall_{expected_pkg_ver}_amd64.deb"
+                self.assertTrue(expected_deb.is_file(), f"expected {expected_deb} not created")
+                actual_ver = subprocess.check_output(
+                    ["dpkg-deb", "-f", str(expected_deb), "Version"], text=True
+                ).strip()
+                self.assertEqual(actual_ver, expected_pkg_ver)
+                if distro == "debian13":
+                    debian13_versions.append(actual_ver)
+
+        for earlier, later in zip(debian13_versions, debian13_versions[1:]):
+            self._assert_dpkg_version_lt(earlier, later)
+
+        for bad_ver in ("bad version", "0.1.0-", "0.1.0~", "0.1.0+debian13", "../0.1.0", "vv0.1.0"):
+            with self.subTest(invalid_deb_version=bad_ver):
+                res = subprocess.run(
+                    [
+                        "bash",
+                        str(BUILD_DEB_SCRIPT),
+                        "--distro",
+                        "debian13",
+                        "--version",
+                        bad_ver,
+                        "--host-artifact",
+                        str(host_art),
+                        "--ui-binary",
+                        str(ui_bin),
+                        "--output-dir",
+                        str(deb_out),
+                    ],
+                    cwd=ROOT,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"invalid version {bad_ver!r} must be rejected")
+                self.assertIn("invalid --version", res.stderr)
+
+    def test_ownership_marker_written_and_handled_by_verify_only(self) -> None:
+        fresh_dir = self.tmp / "bundle-owned-fresh"
+        res = run_stager(
+            [
+                "--android-rc-apk",
+                str(self.rc_apk),
+                "--debian13-deb",
+                str(self.deb13),
+                "--ubuntu2604-deb",
+                str(self.deb2604),
+                "--docs-dir",
+                str(DOCS_RELEASE_DIR),
+                "--output-dir",
+                str(fresh_dir),
+            ]
+        )
+        self.assertEqual(res.returncode, 0, f"fresh stage failed: {res.stderr}")
+        marker = fresh_dir / ".sakamoto-release-bundle-root"
+        self.assertTrue(marker.is_file() and not marker.is_symlink(), "missing regular ownership marker")
+        self.assertEqual(marker.read_text(encoding="utf-8").strip(), "sakamoto-release-bundle-v1")
+
+        sums_text = (fresh_dir / "SHA256SUMS").read_text(encoding="utf-8")
+        manifest_text = (fresh_dir / "release-manifest.json").read_text(encoding="utf-8")
+        self.assertNotIn(".sakamoto-release-bundle-root", sums_text)
+        self.assertNotIn(".sakamoto-release-bundle-root", manifest_text)
+
+        # Staging into an existing empty directory is also permitted.
+        empty_dir = self.tmp / "bundle-owned-empty"
+        empty_dir.mkdir()
+        res_empty = run_stager(
+            [
+                "--android-rc-apk",
+                str(self.rc_apk),
+                "--debian13-deb",
+                str(self.deb13),
+                "--ubuntu2604-deb",
+                str(self.deb2604),
+                "--docs-dir",
+                str(DOCS_RELEASE_DIR),
+                "--output-dir",
+                str(empty_dir),
+            ]
+        )
+        self.assertEqual(res_empty.returncode, 0, f"empty dir stage failed: {res_empty.stderr}")
+        self.assertTrue((empty_dir / ".sakamoto-release-bundle-root").is_file())
+
+        # --verify-only accepts staged bundle with valid marker and distributed copy without dotfile.
+        v_with_marker = run_stager(["--output-dir", str(fresh_dir), "--verify-only"])
+        self.assertEqual(v_with_marker.returncode, 0, v_with_marker.stderr)
+
+        no_dotfile_dir = self.tmp / "bundle-no-dotfile"
+        shutil.copytree(fresh_dir, no_dotfile_dir)
+        (no_dotfile_dir / ".sakamoto-release-bundle-root").unlink()
+        v_no_marker = run_stager(["--output-dir", str(no_dotfile_dir), "--verify-only"])
+        self.assertEqual(v_no_marker.returncode, 0, v_no_marker.stderr)
+
+        # --verify-only rejects tampered or symlinked ownership marker.
+        bad_marker_dir = self.tmp / "bundle-bad-marker"
+        shutil.copytree(fresh_dir, bad_marker_dir)
+        (bad_marker_dir / ".sakamoto-release-bundle-root").write_text("rogue-payload\n", encoding="utf-8")
+        v_bad_marker = run_stager(["--output-dir", str(bad_marker_dir), "--verify-only"])
+        self.assertNotEqual(v_bad_marker.returncode, 0, "tampered marker must fail verify-only")
+
+        sym_marker_dir = self.tmp / "bundle-symlink-marker"
+        shutil.copytree(fresh_dir, sym_marker_dir)
+        outside_marker = self.tmp / "outside-marker"
+        outside_marker.write_text("sakamoto-release-bundle-v1\n", encoding="utf-8")
+        (sym_marker_dir / ".sakamoto-release-bundle-root").unlink()
+        (sym_marker_dir / ".sakamoto-release-bundle-root").symlink_to(outside_marker)
+        v_sym_marker = run_stager(["--output-dir", str(sym_marker_dir), "--verify-only"])
+        self.assertNotEqual(v_sym_marker.returncode, 0, "symlinked marker must fail verify-only")
+
+    def test_stage_refuses_nonempty_unowned_directory_without_modifying_files(self) -> None:
+        base_args = [
+            "--android-rc-apk",
+            str(self.rc_apk),
+            "--debian13-deb",
+            str(self.deb13),
+            "--ubuntu2604-deb",
+            str(self.deb2604),
+            "--docs-dir",
+            str(DOCS_RELEASE_DIR),
+        ]
+
+        # Case 1: non-empty directory with no ownership marker at all
+        unowned = self.tmp / "unowned-user-dir"
+        unowned.mkdir()
+        precious = unowned / "precious.txt"
+        precious.write_text("do-not-delete\n", encoding="utf-8")
+        nested = unowned / "notes" / "keep.txt"
+        nested.parent.mkdir()
+        nested.write_text("keep-me\n", encoding="utf-8")
+
+        res1 = run_stager([*base_args, "--output-dir", str(unowned)])
+        self.assertNotEqual(res1.returncode, 0, "must refuse non-empty directory without ownership marker")
+        self.assertIn(".sakamoto-release-bundle-root", res1.stderr)
+        self.assertEqual(precious.read_text(encoding="utf-8"), "do-not-delete\n")
+        self.assertEqual(nested.read_text(encoding="utf-8"), "keep-me\n")
+        self.assertFalse((unowned / ".sakamoto-release-bundle-root").exists())
+        self.assertFalse((unowned / "docs").exists())
+        self.assertFalse((unowned / "SHA256SUMS").exists())
+
+        # Case 2: non-empty directory with symlinked ownership marker pointing to valid content
+        outside_marker = self.tmp / "valid-outside-marker"
+        outside_marker.write_text("sakamoto-release-bundle-v1\n", encoding="utf-8")
+        sym_unowned = self.tmp / "unowned-symlink-marker"
+        sym_unowned.mkdir()
+        (sym_unowned / "keep.txt").write_text("intact\n", encoding="utf-8")
+        (sym_unowned / ".sakamoto-release-bundle-root").symlink_to(outside_marker)
+
+        res2 = run_stager([*base_args, "--output-dir", str(sym_unowned)])
+        self.assertNotEqual(res2.returncode, 0, "must refuse symlinked ownership marker")
+        self.assertEqual((sym_unowned / "keep.txt").read_text(encoding="utf-8"), "intact\n")
+        self.assertFalse((sym_unowned / "docs").exists())
+
+        # Case 3: non-empty directory with invalid schema text or directory as marker
+        wrong_schema = self.tmp / "unowned-wrong-schema"
+        wrong_schema.mkdir()
+        (wrong_schema / "keep.txt").write_text("intact\n", encoding="utf-8")
+        (wrong_schema / ".sakamoto-release-bundle-root").write_text("wrong-schema\n", encoding="utf-8")
+        res3 = run_stager([*base_args, "--output-dir", str(wrong_schema)])
+        self.assertNotEqual(res3.returncode, 0, "must refuse wrong-schema marker")
+        self.assertEqual((wrong_schema / "keep.txt").read_text(encoding="utf-8"), "intact\n")
+
+        dir_marker = self.tmp / "unowned-dir-marker"
+        dir_marker.mkdir()
+        (dir_marker / "keep.txt").write_text("intact\n", encoding="utf-8")
+        (dir_marker / ".sakamoto-release-bundle-root").mkdir()
+        res4 = run_stager([*base_args, "--output-dir", str(dir_marker)])
+        self.assertNotEqual(res4.returncode, 0, "must refuse directory as ownership marker")
+        self.assertEqual((dir_marker / "keep.txt").read_text(encoding="utf-8"), "intact\n")
+
+    def test_staged_docs_are_offline_self_contained_outside_repo(self) -> None:
+        out_dir = self.tmp / "bundle-offline-docs"
+        self.assertFalse(out_dir.resolve().is_relative_to(ROOT.resolve()))
+        res = run_stager(
+            [
+                "--android-rc-apk",
+                str(self.rc_apk),
+                "--debian13-deb",
+                str(self.deb13),
+                "--ubuntu2604-deb",
+                str(self.deb2604),
+                "--docs-dir",
+                str(DOCS_RELEASE_DIR),
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        self.assertEqual(res.returncode, 0, f"staging failed: {res.stderr}")
+
+        # Verify-only and sha256sum -c must pass against the transformed staged docs.
+        verify = run_stager(["--output-dir", str(out_dir), "--verify-only"])
+        self.assertEqual(verify.returncode, 0, f"--verify-only failed: {verify.stderr}")
+        sha_check = subprocess.run(
+            ["sha256sum", "-c", "SHA256SUMS"],
+            cwd=out_dir,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(sha_check.returncode, 0, f"sha256sum -c failed: {sha_check.stderr}")
+
+        staged_docs_dir = (out_dir / "docs").resolve()
+        sibling_links_checked = 0
+        for doc_path in sorted(staged_docs_dir.glob("*.md")):
+            text = strip_fenced_code(doc_path.read_text(encoding="utf-8"))
+            for raw_target in re.findall(r"\[[^\]\n]+\]\(([^)\s]+)\)", text):
+                parsed = urlsplit(raw_target)
+                if parsed.scheme or parsed.netloc or not parsed.path:
+                    continue
+                rel_target = unquote(parsed.path)
+                with self.subTest(doc=doc_path.name, target=raw_target):
+                    self.assertNotIn(
+                        "..",
+                        PurePosixPath(rel_target).parts,
+                        f"escaping relative link remains in staged {doc_path.name}: {raw_target}",
+                    )
+                    resolved = (doc_path.parent / rel_target).resolve()
+                    self.assertTrue(
+                        resolved.is_relative_to(staged_docs_dir),
+                        f"link escapes staged docs/: {raw_target}",
+                    )
+                    self.assertTrue(
+                        resolved.is_file(),
+                        f"broken relative link in staged {doc_path.name}: {raw_target}",
+                    )
+                    sibling_links_checked += 1
+
+        self.assertGreaterEqual(sibling_links_checked, 10, "expected valid in-bundle sibling links")
+
+        # Internal sibling links remain clickable, while source-tree references remain readable.
+        staged_readme = (staged_docs_dir / "README.md").read_text(encoding="utf-8")
+        self.assertIn("(INSTALL_AND_QUICKSTART.zh-CN.md)", staged_readme)
+        self.assertIn("(INSTALL_AND_QUICKSTART.en.md)", staged_readme)
+        self.assertIn("(FEEDBACK_AND_DIAGNOSTICS.md)", staged_readme)
+        self.assertIn("GLOSSARY.md", staged_readme)
+        self.assertIn("ANDROID_V1_RELEASE_GATE.md", staged_readme)
+        self.assertNotIn("(../../GLOSSARY.md)", staged_readme)
+        self.assertNotIn("(../product/ANDROID_V1_RELEASE_GATE.md)", staged_readme)
+
+        # Repository source docs must NOT be mutated by staging.
+        repo_readme = (DOCS_RELEASE_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertIn("(../../GLOSSARY.md)", repo_readme)
+
+        # --verify-only must fail closed if a staged doc contains an escaping relative link,
+        # even when SHA256SUMS and release-manifest.json are rewritten to match.
+        broken_dir = self.tmp / "bundle-broken-doc-link"
+        shutil.copytree(out_dir, broken_dir)
+        readme_path = broken_dir / "docs" / "README.md"
+        tampered_text = readme_path.read_text(encoding="utf-8") + "\nSee [escape](../../GLOSSARY.md).\n"
+        readme_path.write_text(tampered_text, encoding="utf-8")
+        new_bytes = readme_path.read_bytes()
+        new_sha = hashlib.sha256(new_bytes).hexdigest()
+
+        sums_path = broken_dir / "SHA256SUMS"
+        updated_sums = []
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            digest, rel = line.split("  ", 1)
+            updated_sums.append(f"{new_sha if rel == 'docs/README.md' else digest}  {rel}")
+        sums_text = "\n".join(updated_sums) + "\n"
+        sums_path.write_text(sums_text, encoding="utf-8")
+        sums_sha = hashlib.sha256(sums_path.read_bytes()).hexdigest()
+
+        manifest_path = broken_dir / "release-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["checksums_sha256"] = sums_sha
+        for entry in manifest["docs"]:
+            if entry["path"] == "docs/README.md":
+                entry["size_bytes"] = len(new_bytes)
+                entry["sha256"] = new_sha
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        v_broken = run_stager(["--output-dir", str(broken_dir), "--verify-only"])
+        self.assertNotEqual(v_broken.returncode, 0, "escaping relative link in staged doc must fail verify-only")
+        self.assertIn("relative link", v_broken.stderr)
 
 
 if __name__ == "__main__":

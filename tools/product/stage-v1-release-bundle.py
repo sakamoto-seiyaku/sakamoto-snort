@@ -14,13 +14,22 @@ import re
 import shutil
 import sys
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 
 SCHEMA_VERSION = "sakamoto-release-bundle-v1"
 DEFAULT_VERSION = "0.1.0-preview"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
+FENCED_CODE_RE = re.compile(r"```.*?```", flags=re.S)
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
+_VERSION_IDENT = r"[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*"
+_PRERELEASE_IDENT = r"[0-9A-Za-z]+(?:[-~][0-9A-Za-z]+)*"
+VERSION_RE = re.compile(
+    rf"^(?P<core>[0-9]+\.[0-9]+\.[0-9]+)"
+    rf"(?:(?P<pre_sep>[-~])(?P<pre>{_PRERELEASE_IDENT}(?:\.{_PRERELEASE_IDENT})*))?"
+    rf"(?:\+(?P<build>{_VERSION_IDENT}(?:\.{_VERSION_IDENT})*))?$"
+)
 
 REQUIRED_INSTALLER_IDS = frozenset(
     {
@@ -31,6 +40,8 @@ REQUIRED_INSTALLER_IDS = frozenset(
 )
 ALLOWED_INSTALLER_IDS = REQUIRED_INSTALLER_IDS | frozenset({"android_final_apk"})
 CONTROL_METADATA_FILES = frozenset({"SHA256SUMS", "release-manifest.json"})
+OWNERSHIP_MARKER_FILENAME = ".sakamoto-release-bundle-root"
+OWNERSHIP_MARKER_CONTENT = f"{SCHEMA_VERSION}\n"
 ALLOWED_SUBDIRS = frozenset({"docs"})
 
 
@@ -58,10 +69,22 @@ def required_doc_filenames(version: str) -> tuple[str, ...]:
     )
 
 
-def base_deb_version(version: str) -> str:
-    if not VERSION_RE.match(version):
+def normalize_release_version(version: str) -> str:
+    normalized = version[1:] if version.startswith("v") else version
+    if not VERSION_RE.match(normalized):
         raise BundleError(f"invalid --version format: {version!r}")
-    return version.split("-", 1)[0].split("+", 1)[0]
+    return normalized
+
+
+def base_deb_version(version: str) -> str:
+    normalized = normalize_release_version(version)
+    match = VERSION_RE.match(normalized)
+    assert match is not None
+    core = match.group("core")
+    pre = match.group("pre")
+    if not pre:
+        return core
+    return f"{core}~{pre.replace('-', '.')}"
 
 
 def sha256_file(path: Path) -> str:
@@ -159,6 +182,54 @@ def _verify_manifest_file_entry(
     return filename, rel
 
 
+def validate_ownership_marker(output_dir: Path) -> None:
+    marker = output_dir / OWNERSHIP_MARKER_FILENAME
+    if marker.is_symlink():
+        raise BundleError(
+            f"refusing to stage into {output_dir}: ownership marker "
+            f"{OWNERSHIP_MARKER_FILENAME} must not be a symlink"
+        )
+    if not os.path.lexists(marker):
+        raise BundleError(
+            f"refusing to stage into non-empty unowned directory {output_dir}: "
+            f"missing ownership marker {OWNERSHIP_MARKER_FILENAME}"
+        )
+    if not marker.is_file():
+        raise BundleError(
+            f"refusing to stage into {output_dir}: ownership marker "
+            f"{OWNERSHIP_MARKER_FILENAME} is not a regular file"
+        )
+    try:
+        content = marker.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BundleError(
+            f"refusing to stage into {output_dir}: unreadable ownership marker "
+            f"{OWNERSHIP_MARKER_FILENAME}: {exc}"
+        ) from exc
+    if content.strip() != SCHEMA_VERSION:
+        raise BundleError(
+            f"refusing to stage into {output_dir}: invalid ownership marker "
+            f"{OWNERSHIP_MARKER_FILENAME} (expected {SCHEMA_VERSION!r})"
+        )
+
+
+def prepare_owned_output_dir(output_dir: Path) -> Path:
+    if output_dir.is_symlink():
+        raise BundleError(f"symlink not allowed for bundle output directory: {output_dir}")
+    if os.path.lexists(output_dir):
+        if not output_dir.is_dir():
+            raise BundleError(f"bundle output path is not a directory: {output_dir}")
+        with os.scandir(output_dir) as it:
+            has_entries = next(it, None) is not None
+        if has_entries:
+            validate_ownership_marker(output_dir)
+    else:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    resolved = output_dir.resolve()
+    atomic_write_text(resolved / OWNERSHIP_MARKER_FILENAME, OWNERSHIP_MARKER_CONTENT)
+    return resolved
+
+
 def _verify_bundle_tree_exact(root: Path, expected_rel_paths: set[str]) -> None:
     root_resolved = root.resolve()
     actual_files: set[str] = set()
@@ -180,9 +251,14 @@ def _verify_bundle_tree_exact(root: Path, expected_rel_paths: set[str]) -> None:
 
     walk_dir(root_resolved, "")
 
-    allowed_files = expected_rel_paths | set(CONTROL_METADATA_FILES)
+    marker_path = root_resolved / OWNERSHIP_MARKER_FILENAME
+    if os.path.lexists(marker_path):
+        validate_ownership_marker(root_resolved)
+
+    required_files = expected_rel_paths | set(CONTROL_METADATA_FILES)
+    allowed_files = required_files | {OWNERSHIP_MARKER_FILENAME}
     extra = sorted(actual_files - allowed_files)
-    missing = sorted(allowed_files - actual_files)
+    missing = sorted(required_files - actual_files)
     if extra:
         raise BundleError(f"untracked files in bundle: {extra}")
     if missing:
@@ -231,8 +307,92 @@ def atomic_write_text(dst: Path, text: str) -> str:
         raise
 
 
+def _is_valid_bundled_doc_link(raw_target: str, bundled_doc_names: set[str]) -> bool:
+    parsed = urlsplit(raw_target)
+    if parsed.scheme or parsed.netloc or not parsed.path:
+        return True
+    rel_path = unquote(parsed.path)
+    if rel_path.startswith("/") or "\\" in rel_path:
+        return False
+    pure = PurePosixPath(rel_path)
+    if ".." in pure.parts:
+        return False
+    parts = [part for part in pure.parts if part not in ("", ".")]
+    return len(parts) == 1 and parts[0] in bundled_doc_names
+
+
+def _format_source_tree_reference(label: str, raw_target: str, source_doc: Path) -> str:
+    parsed = urlsplit(raw_target)
+    rel_path = unquote(parsed.path)
+    repo_root_resolved = REPO_ROOT.resolve()
+    display_path = ""
+    try:
+        resolved = (source_doc.parent / rel_path).resolve()
+        if resolved.is_relative_to(repo_root_resolved):
+            display_path = resolved.relative_to(repo_root_resolved).as_posix()
+    except OSError:
+        display_path = ""
+
+    if not display_path:
+        stripped = [part for part in PurePosixPath(rel_path).parts if part not in ("", ".", "..")]
+        display_path = "/".join(stripped) if stripped else rel_path
+
+    if parsed.fragment:
+        display_path = f"{display_path}#{parsed.fragment}"
+
+    if label.strip("`") == display_path:
+        return f"`{display_path}`"
+    return f"{label} (`{display_path}`)"
+
+
+def rewrite_doc_for_bundle(text: str, source_doc: Path, bundled_doc_names: set[str]) -> str:
+    def rewrite_segment(segment: str) -> str:
+        def replace_link(match: re.Match[str]) -> str:
+            label, raw_target = match.group(1), match.group(2)
+            if _is_valid_bundled_doc_link(raw_target, bundled_doc_names):
+                return match.group(0)
+            return _format_source_tree_reference(label, raw_target, source_doc)
+
+        return MARKDOWN_LINK_RE.sub(replace_link, segment)
+
+    out_chunks: list[str] = []
+    cursor = 0
+    for code_match in FENCED_CODE_RE.finditer(text):
+        out_chunks.append(rewrite_segment(text[cursor : code_match.start()]))
+        out_chunks.append(code_match.group(0))
+        cursor = code_match.end()
+    out_chunks.append(rewrite_segment(text[cursor:]))
+    return "".join(out_chunks)
+
+
+def verify_staged_docs_self_contained(root: Path, staged_doc_names: set[str]) -> None:
+    docs_root = (root / "docs").resolve()
+    for name in sorted(staged_doc_names):
+        doc_path = docs_root / name
+        text = FENCED_CODE_RE.sub("", doc_path.read_text(encoding="utf-8"))
+        for match in MARKDOWN_LINK_RE.finditer(text):
+            raw_target = match.group(2)
+            parsed = urlsplit(raw_target)
+            if parsed.scheme or parsed.netloc or not parsed.path:
+                continue
+            rel_target = unquote(parsed.path)
+            if rel_target.startswith("/") or "\\" in rel_target or ".." in PurePosixPath(rel_target).parts:
+                raise BundleError(
+                    f"staged doc docs/{name} contains escaping relative link: {raw_target!r}"
+                )
+            resolved = (doc_path.parent / rel_target).resolve()
+            if not resolved.is_relative_to(docs_root):
+                raise BundleError(
+                    f"staged doc docs/{name} contains escaping relative link: {raw_target!r}"
+                )
+            if not resolved.is_file() or resolved.name not in staged_doc_names:
+                raise BundleError(
+                    f"staged doc docs/{name} contains broken relative link: {raw_target!r}"
+                )
+
+
 def stage_bundle(args: argparse.Namespace) -> dict:
-    version = args.version
+    version = normalize_release_version(args.version)
     deb_ver = base_deb_version(version)
 
     missing_flags = [
@@ -251,7 +411,7 @@ def stage_bundle(args: argparse.Namespace) -> dict:
     if not docs_dir.is_dir():
         raise BundleError(f"missing docs directory: {docs_dir}")
 
-    output_dir = Path(args.output_dir).resolve()
+    raw_output_dir = Path(args.output_dir)
 
     installer_specs: list[InstallerSpec] = [
         InstallerSpec(
@@ -302,7 +462,7 @@ def stage_bundle(args: argparse.Namespace) -> dict:
         validate_nonempty_regular_file(src, f"release doc {name}")
         doc_sources.append((name, src))
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = prepare_owned_output_dir(raw_output_dir)
     staged_docs_dir = output_dir / "docs"
     if staged_docs_dir.is_symlink():
         raise BundleError(f"symlink not allowed for docs directory: {staged_docs_dir}")
@@ -312,6 +472,7 @@ def stage_bundle(args: argparse.Namespace) -> dict:
     expected_root_names = (
         {spec.target_filename for spec in installer_specs}
         | set(CONTROL_METADATA_FILES)
+        | {OWNERSHIP_MARKER_FILENAME}
         | set(ALLOWED_SUBDIRS)
     )
     for existing in output_dir.iterdir():
@@ -352,7 +513,13 @@ def stage_bundle(args: argparse.Namespace) -> dict:
     manifest_docs: list[dict] = []
     for name, src in doc_sources:
         dst = staged_docs_dir / name
-        size, digest = atomic_copy_file(src, dst)
+        staged_text = rewrite_doc_for_bundle(
+            src.read_text(encoding="utf-8"), src, expected_doc_names
+        )
+        digest = atomic_write_text(dst, staged_text)
+        size = dst.stat().st_size
+        if size <= 0:
+            raise BundleError(f"staged doc became empty: {name}")
         rel_path = f"docs/{name}"
         checksum_entries[rel_path] = digest
         manifest_docs.append(
@@ -506,6 +673,7 @@ def verify_bundle(output_dir: Path) -> dict:
 
     # Walk the entire bundle tree recursively: reject symlinks, extra subdirs, or untracked files.
     _verify_bundle_tree_exact(root, manifest_paths)
+    verify_staged_docs_self_contained(root, seen_docs)
 
     return manifest
 
