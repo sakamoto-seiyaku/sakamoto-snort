@@ -378,6 +378,7 @@ class ActiveDocsAlignmentTest(unittest.TestCase):
         "docs/interfaces/T29_COMBINED_STRESS.md",
         "docs/agents/domain.md",
         "docs/agents/build-cache.md",
+        "docs/agents/verification-tiers.md",
     )
 
     def test_aligned_active_docs_local_links_resolve(self):
@@ -433,6 +434,38 @@ class ActiveDocsAlignmentTest(unittest.TestCase):
         self.assertIn("4 GiB", cache_doc)
         self.assertIn("toolchain-env.sh", cache_doc)
         self.assertIn("tests/run-core-regression.sh --host", cache_doc)
+
+        tiers_doc = (ROOT / "docs/agents/verification-tiers.md").read_text(encoding="utf-8")
+        self.assertIn("docs/agents/verification-tiers.md", agents)
+        self.assertLessEqual(len(agents.splitlines()), 40)
+        for token in ("L1", "L2", "L3", "shellcheck", "git diff --check", "__pycache__"):
+            self.assertIn(token, tiers_doc)
+
+    def test_host_regression_covers_all_non_ignored_fault_hook_tests(self):
+        runner = (ROOT / "tests/run-core-regression.sh").read_text(encoding="utf-8")
+        tests_dir = ROOT / "crates/product-core/tests"
+        expected: list[str] = []
+        for path in sorted(tests_dir.glob("*.rs")):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for idx, line in enumerate(lines):
+                if line.strip() != '#[cfg(feature = "test-fault-hooks")]':
+                    continue
+                window = lines[idx + 1 : idx + 6]
+                if any(w.strip().startswith("#[ignore") for w in window):
+                    continue
+                for w in window:
+                    match = re.match(r"\s*fn\s+([A-Za-z0-9_]+)\s*\(", w)
+                    if match:
+                        expected.append(match.group(1))
+                        break
+        self.assertGreaterEqual(len(expected), 5, f"unexpected fault-hook test scan: {expected}")
+        for name in expected:
+            with self.subTest(fault_hook_test=name):
+                self.assertIn(
+                    name,
+                    runner,
+                    f"non-ignored test-fault-hooks test missing from run-core-regression.sh: {name}",
+                )
 
 
 if __name__ == "__main__":

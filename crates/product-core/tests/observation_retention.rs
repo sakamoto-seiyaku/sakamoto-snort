@@ -6,11 +6,16 @@ const MINUTE: u64 = 60_000_000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
 
-#[test]
-fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generations() {
+fn run_real_clock_reconciliation(
+    window: std::time::Duration,
+    test_name: &str,
+    label: &str,
+    ignored_child: bool,
+    open_reconciler: impl FnOnce(&std::path::Path) -> Result<ObservationStore, String>,
+) {
     let seed_path = std::env::var_os("SAKAMOTO_RECEIPT_SEED_PATH");
     let path = seed_path.clone().map(std::path::PathBuf::from)
-        .unwrap_or_else(|| test_path("clock-reconcile-detail"));
+        .unwrap_or_else(|| test_path(label));
     let wall = || std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
     let dns = |generation, token| dns_record(generation, token, wall());
@@ -40,10 +45,12 @@ fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generation
         eprintln!("clock-reconcile-seed-process {}", std::process::id());
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "real_clock_reconciliation_preserves_fresh_details_across_close_and_generations",
-            "--nocapture"])
-        .env("SAKAMOTO_RECEIPT_SEED_PATH", &path).output().unwrap();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test_name, "--nocapture"]);
+    if ignored_child {
+        cmd.arg("--ignored");
+    }
+    let output = cmd.env("SAKAMOTO_RECEIPT_SEED_PATH", &path).output().unwrap();
     eprintln!("clock-reconcile-reader-process {}\n{}", std::process::id(),
         String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
@@ -52,7 +59,7 @@ fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generation
 
     let current_dns = dns(7, 3);
     let current_ends = [ended(7, 1, false), ended(7, 2, true)];
-    let mut store = ObservationStore::open(&path).unwrap();
+    let mut store = open_reconciler(&path).unwrap();
     store.begin_generation(7).unwrap();
     // Backward wall input places fresh rows ahead of genuinely old legacy keys.
     // The following stable forward correction must still expire the old rows.
@@ -60,6 +67,7 @@ fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generation
     store.consume_real(&current_ends, wall() - 4 * DAY).unwrap();
     store.tick_real(wall()).unwrap();
     let before = store.query();
+    assert_eq!(before["coverage"]["retention_clock_held"], true);
     assert_eq!(before["dns"]["retained_count"], 3);
     assert_eq!(before["dns"]["rejected"], 0);
     assert_eq!(before["recent_count"], 6);
@@ -67,9 +75,9 @@ fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generation
     assert_eq!(before["blocked"]["packets"], serde_json::json!([3, 0]));
     assert_eq!(before["rejected"], 0);
     let started = std::time::Instant::now();
-    std::thread::sleep(std::time::Duration::from_millis(60_100));
+    std::thread::sleep(window + std::time::Duration::from_millis(50));
     store.tick_real(wall()).unwrap();
-    assert!(started.elapsed() >= std::time::Duration::from_secs(60));
+    assert!(started.elapsed() >= window);
     assert_eq!(store.query()["coverage"]["retention_clock_held"], false);
     store.close().unwrap();
     drop(store);
@@ -102,6 +110,31 @@ fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generation
     assert_eq!(reopened.query()["packets"], serde_json::json!([9, 0]));
     drop(reopened);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "60s real-wall-clock soak; run via cargo test -- --ignored"]
+fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generations() {
+    run_real_clock_reconciliation(
+        std::time::Duration::from_secs(60),
+        "real_clock_reconciliation_preserves_fresh_details_across_close_and_generations",
+        "clock-reconcile-detail",
+        true,
+        ObservationStore::open,
+    );
+}
+
+#[cfg(feature = "test-fault-hooks")]
+#[test]
+fn real_clock_reconciliation_preserves_fresh_details_across_close_and_generations_fast() {
+    let window = std::time::Duration::from_millis(200);
+    run_real_clock_reconciliation(
+        window,
+        "real_clock_reconciliation_preserves_fresh_details_across_close_and_generations_fast",
+        "clock-reconcile-detail-fast",
+        false,
+        |path| ObservationStore::open_with_clock_reconcile_for_test(path, window),
+    );
 }
 
 fn dns_record(generation: u64, token: u64, utc: u64) -> DnsRecord {

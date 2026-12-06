@@ -41,6 +41,7 @@ ENTRIES = (
     "docs/agents/issue-tracker.md",
     "docs/agents/triage-labels.md",
     "docs/agents/build-cache.md",
+    "docs/agents/verification-tiers.md",
     "docs/reference/PROTOCOL_IDENTIFICATION_STELLAR_LPI_WRAPPER_INVENTORY.md",
     "docs/archived/README.md",
     "docs/archived/adr-legacy/README.md",

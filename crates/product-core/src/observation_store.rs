@@ -821,6 +821,7 @@ pub struct ObservationStore {
     clock_started: Instant,
     clock_held: bool,
     clock_candidate: Option<(u64, Instant)>,
+    clock_reconcile: Duration,
     stale_generations_pending: bool,
     receipt_now: Option<ReceiptClock>,
 }
@@ -1221,7 +1222,7 @@ impl ObservationStore {
         if wall_now_us > authorized.saturating_add(1_000_000) {
             self.clock_held = true;
             let stable = self.clock_candidate.as_ref().is_some_and(|(first_wall, first_at)| {
-                first_at.elapsed() >= CLOCK_RECONCILE
+                first_at.elapsed() >= self.clock_reconcile
                     && wall_now_us.abs_diff(first_wall.saturating_add(first_at.elapsed().as_micros() as u64))
                         <= 1_000_000
             });
@@ -1585,6 +1586,16 @@ impl ObservationStore {
         Self::open_mode(path, boot_count, false)
     }
 
+    #[cfg(feature = "test-fault-hooks")]
+    pub fn open_with_clock_reconcile_for_test(
+        path: &Path,
+        clock_reconcile: Duration,
+    ) -> Result<Self, String> {
+        let mut store = Self::open_mode(path, None, false)?;
+        store.clock_reconcile = clock_reconcile;
+        Ok(store)
+    }
+
     /// Read committed history without creating a store or changing its session.
     /// The shared store lock excludes the live writer; running callers must use
     /// its normal snapshot so already received pending increments stay visible.
@@ -1875,6 +1886,7 @@ impl ObservationStore {
             clock_started: Instant::now(),
             clock_held: false,
             clock_candidate: None,
+            clock_reconcile: CLOCK_RECONCILE,
             stale_generations_pending,
             receipt_now,
         };

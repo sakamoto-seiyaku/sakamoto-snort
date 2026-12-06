@@ -18,6 +18,7 @@
 
 - 复用 Build Cache v2（`build-output/.cache-v2/` 命名槽位与跨 worktree 有界 4 GiB `ccache`）与稳定 Host 构建树 `build-output/host-tests`，只构建受影响目标；默认宿主机回归单一入口为 `tests/run-core-regression.sh --host`（覆盖离线 Rust workspace、原生 C/CTest 及 Python 契约套件）；禁止逐任务／轮次重建依赖树、复制 SDK/NDK、例行 `clean` 或整目录删除 `build-output/`。
 - 每任务一个输出根，原始采集仅供当前验收／诊断；任务结束保留精简结论、可回溯源码、当前交付及一份恢复基线，用 `tools/product/clean-build-output.py` 先预览再显式 `--keep` 清理临时大文件。见 [docs/agents/build-cache.md](docs/agents/build-cache.md)。
+- 验证分层（L1 定向快验 / L2 宿主机门禁 / L3 真机与发布）及提交前自检清单（`shellcheck`、`git diff --check`、边界／信号路径与零 `__pycache__`）见 [docs/agents/verification-tiers.md](docs/agents/verification-tiers.md)。
 
 ## Agent skills
 

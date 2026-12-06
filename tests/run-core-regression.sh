@@ -126,10 +126,24 @@ PY
 }
 
 host_ephemeral_tmpdir=""
+host_stage_logdir=""
+host_bg_pids=()
 
 cleanup_host_run() {
+    local pid
+    for pid in "${host_bg_pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    host_bg_pids=()
     if declare -F product_close_build_cache >/dev/null 2>&1; then
         product_close_build_cache || true
+    fi
+    if [[ -n "${host_stage_logdir:-}" && -d "$host_stage_logdir" ]]; then
+        rm -rf -- "$host_stage_logdir" || true
+        host_stage_logdir=""
     fi
     if [[ -n "${host_ephemeral_tmpdir:-}" && -d "$host_ephemeral_tmpdir" ]]; then
         rm -rf -- "$host_ephemeral_tmpdir" || true
@@ -137,11 +151,209 @@ cleanup_host_run() {
     fi
 }
 
+run_python_suites_parallel() {
+    local max_workers="$1"
+    shift
+    PYTHONDONTWRITEBYTECODE=1 python3 -B - "$max_workers" "$@" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+max_workers = max(1, int(sys.argv[1]))
+suites = sys.argv[2:]
+active_lock = threading.Lock()
+active_procs: set[subprocess.Popen[str]] = set()
+interrupted = threading.Event()
+
+
+def _terminate_active(signum: int, _frame) -> None:
+    interrupted.set()
+    with active_lock:
+        for proc in list(active_procs):
+            if proc.poll() is None:
+                proc.terminate()
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGINT, _terminate_active)
+signal.signal(signal.SIGTERM, _terminate_active)
+
+
+def run_suite(suite: str) -> tuple[str, int, float, str, str]:
+    started = time.monotonic()
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONOPTIMIZE"] = "0"
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-m", "unittest", suite],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    with active_lock:
+        active_procs.add(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        with active_lock:
+            active_procs.discard(proc)
+    return suite, proc.returncode, time.monotonic() - started, stdout, stderr
+
+
+workers = min(len(suites), max_workers)
+failed = False
+with ThreadPoolExecutor(max_workers=workers) as pool:
+    for suite, rc, elapsed, stdout, stderr in pool.map(run_suite, suites):
+        status = "PASS" if rc == 0 else f"FAIL (exit {rc})"
+        print(f"  [{status}] {suite} ({elapsed:.2f}s)", flush=True)
+        if rc != 0:
+            failed = True
+            if stdout:
+                sys.stdout.write(stdout)
+            if stderr:
+                sys.stderr.write(stderr)
+            sys.stdout.flush()
+            sys.stderr.flush()
+
+if failed or interrupted.is_set():
+    raise SystemExit(1)
+PY
+}
+
+run_workspace_rust_tests_parallel() {
+    local cargo_target_dir="$1"
+    local max_workers="$2"
+    CARGO_TARGET_DIR="$cargo_target_dir" PYTHONDONTWRITEBYTECODE=1 \
+        python3 -B - "$max_workers" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+max_workers = max(1, int(sys.argv[1]))
+active_lock = threading.Lock()
+active_procs: set[subprocess.Popen[str]] = set()
+interrupted = threading.Event()
+
+
+def _terminate_active(signum: int, _frame) -> None:
+    interrupted.set()
+    with active_lock:
+        for proc in list(active_procs):
+            if proc.poll() is None:
+                proc.terminate()
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGINT, _terminate_active)
+signal.signal(signal.SIGTERM, _terminate_active)
+
+build = subprocess.run(
+    [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ],
+    stdout=subprocess.PIPE,
+    text=True,
+)
+if build.returncode != 0:
+    raise SystemExit(build.returncode)
+
+targets: list[tuple[str, str, str]] = []
+seen: set[str] = set()
+for line in build.stdout.splitlines():
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    msg = json.loads(line)
+    if msg.get("reason") != "compiler-artifact":
+        continue
+    if not msg.get("profile", {}).get("test"):
+        continue
+    executable = msg.get("executable")
+    if not executable or executable in seen:
+        continue
+    seen.add(executable)
+    manifest_dir = str(Path(msg["manifest_path"]).parent)
+    target = msg.get("target", {})
+    pkg_name = Path(manifest_dir).name
+    label = f"{pkg_name}::{target.get('name', Path(executable).name)}"
+    targets.append((label, executable, manifest_dir))
+
+if not targets:
+    raise SystemExit("Core regression: cargo test --workspace --no-run produced no test executables")
+
+
+def run_bin(entry: tuple[str, str, str]) -> tuple[str, int, float, str, str]:
+    label, executable, manifest_dir = entry
+    started = time.monotonic()
+    env = dict(os.environ)
+    env["CARGO_MANIFEST_DIR"] = manifest_dir
+    proc = subprocess.Popen(
+        [executable],
+        cwd=manifest_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    with active_lock:
+        active_procs.add(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        with active_lock:
+            active_procs.discard(proc)
+    return label, proc.returncode, time.monotonic() - started, stdout, stderr
+
+
+workers = min(len(targets), max_workers)
+failed = False
+with ThreadPoolExecutor(max_workers=workers) as pool:
+    for label, rc, elapsed, stdout, stderr in pool.map(run_bin, targets):
+        summary = ""
+        for line in reversed(stdout.splitlines()):
+            if line.startswith("test result:"):
+                summary = line
+                break
+        status = "PASS" if rc == 0 else f"FAIL (exit {rc})"
+        suffix = f" — {summary}" if summary else ""
+        print(f"  [{status}] {label} ({elapsed:.2f}s){suffix}", flush=True)
+        if rc != 0:
+            failed = True
+            if stdout:
+                sys.stdout.write(stdout)
+            if stderr:
+                sys.stderr.write(stderr)
+            sys.stdout.flush()
+            sys.stderr.flush()
+
+if failed or interrupted.is_set():
+    raise SystemExit(1)
+PY
+}
+
 run_host() {
     local repo_root="$PWD"
     local lock_fd
     local tmp_spec="" tmp_mode="" tmp_dir=""
     local cargo_target_dir=""
+    local jobs=""
     local -a cmake_gen_args=()
 
     mkdir -p "$host_build"
@@ -172,17 +384,9 @@ run_host() {
         host_ephemeral_tmpdir="$tmp_dir"
     fi
     export TMPDIR="$tmp_dir"
+    jobs="$(nproc 2>/dev/null || echo 4)"
+    host_stage_logdir="$(mktemp -d "$TMPDIR/sk-host-logs.XXXXXXXX")"
 
-    echo "[host 1/4] Rust workspace & fault-hook tests (offline, v2 cargo/host cache, TMPDIR=$TMPDIR)"
-    product_open_build_cache "$repo_root" cargo/host "" \
-        "profile=host-regression" \
-        "cargo=$(cargo --version)" \
-        "rustc=$(rustc --version)"
-    cargo_target_dir="$PRODUCT_BUILD_CACHE_DIR"
-    CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked --workspace
-    CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked -p sakamoto-product-core --features test-fault-hooks
-
-    echo "[host 2/4] Native C tests & CTest contracts ($host_build)"
     local -a native_tests=(
         sakamoto-product-host-fixture-abi-test
         sakamoto-product-rule-config-test
@@ -201,29 +405,128 @@ run_host() {
         sakamoto-product-control-socket
         sakamoto-hev-stage-cache-test
     )
+    local -a android_contracts=(
+        tests/android/s54-root-permission-boundary-contract-test.sh
+        tests/android/s54-upgrade-rollback-matrix-contract-test.sh
+        tests/android/s57-runtime-profile-initialization-contract-test.sh
+        tests/android/s59-v1-release-gate-contract-test.sh
+    )
+    # Isolated Python suites use only tempdirs/read-only source inspection and
+    # never touch build-output/ or source mtimes, so they overlap [host 1/4..2/4].
+    local -a isolated_python_suites=(
+        tests/host/s360_device_lock_and_backup_test.py
+        tests/host/s340_release_bundle_contract_test.py
+        tests/host/product_build_cache_test.py
+        tests/host/license_hygiene_test.py
+        tests/host/product_output_cleanup_test.py
+        tests/host/product_output_storage_test.py
+    )
+    # Repo/cache-sensitive Python suites run in parallel after [host 1/4..3/4]
+    # close cargo/host (e.g. s359 mutates a private header mtime temporarily).
+    local -a post_build_python_suites=(
+        tests/host/s359_build_cache_v2_test.py
+        tests/host/repository_navigation_test.py
+        tests/host/s363_host_gate_and_hygiene_test.py
+    )
+    # Keep in sync with every non-ignored #[cfg(feature = "test-fault-hooks")]
+    # integration test under crates/product-core/tests/ (checked by s363 test).
+    local -a fault_hook_tests=(
+        scaled_disk_pressure_reclaims_ended_detail_and_preserves_exact_totals
+        quota_rechecks_freed_pages_before_promoting_or_evicting_history
+        scaled_quota_promotes_old_minutes_before_shortening_aggregate_coverage
+        real_clock_reconciliation_preserves_fresh_details_across_close_and_generations_fast
+        dns_rows_obey_existing_database_byte_pressure
+    )
+
+    # Start independent native C build, read-only Android shell contracts, and
+    # isolated Python suites before acquiring cargo/host so they never inherit
+    # its cache slot lock.
+    local cmake_log="$host_stage_logdir/cmake-build.log"
+    local cmake_pid=""
+    cmake --build "$host_build" --parallel "$jobs" --target "${native_tests[@]}" \
+        >"$cmake_log" 2>&1 &
+    cmake_pid=$!
+    host_bg_pids+=("$cmake_pid")
+
+    local -a android_pids=()
+    local -a android_logs=()
+    local idx=0
+    local script="" log_file=""
+    for script in "${android_contracts[@]}"; do
+        log_file="$host_stage_logdir/android-${idx}.log"
+        bash "$script" >"$log_file" 2>&1 &
+        android_pids+=("$!")
+        android_logs+=("$log_file")
+        host_bg_pids+=("$!")
+        idx=$((idx + 1))
+    done
+
+    local python_bg_log="$host_stage_logdir/python-isolated.log"
+    local python_bg_pid=""
+    run_python_suites_parallel "$jobs" "${isolated_python_suites[@]}" \
+        >"$python_bg_log" 2>&1 &
+    python_bg_pid=$!
+    host_bg_pids+=("$python_bg_pid")
+
+    echo "[host 1/4] Rust workspace & fault-hook tests (offline, v2 cargo/host cache, parallel=$jobs, TMPDIR=$TMPDIR)"
+    product_open_build_cache "$repo_root" cargo/host "" \
+        "profile=host-regression" \
+        "cargo=$(cargo --version)" \
+        "rustc=$(rustc --version)"
+    cargo_target_dir="$PRODUCT_BUILD_CACHE_DIR"
+    run_workspace_rust_tests_parallel "$cargo_target_dir" "$jobs"
+    CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked --workspace --doc
+    CARGO_TARGET_DIR="$cargo_target_dir" cargo test --offline --locked \
+        -p sakamoto-product-core --features test-fault-hooks \
+        --test observation_retention --test dns_observation -- \
+        --exact "${fault_hook_tests[@]}"
+
+    echo "[host 2/4] Native C tests & CTest contracts ($host_build, parallel=$jobs)"
+    local cmake_status=0
+    wait "$cmake_pid" || cmake_status=$?
+    if [[ -s "$cmake_log" ]]; then
+        cat "$cmake_log"
+    fi
+    if [[ "$cmake_status" -ne 0 ]]; then
+        fail "native C build failed (exit $cmake_status)"
+    fi
     local test_pattern
     test_pattern="$(IFS='|'; printf '%s' "${native_tests[*]}|${contracts[*]}")"
-    cmake --build "$host_build" --parallel --target "${native_tests[@]}"
-    CARGO_TARGET_DIR="$cargo_target_dir" ctest --test-dir "$host_build" --output-on-failure --no-tests=error -R "^($test_pattern)$"
+    CARGO_TARGET_DIR="$cargo_target_dir" ctest --test-dir "$host_build" \
+        --parallel "$jobs" --output-on-failure --no-tests=error -R "^($test_pattern)$"
     product_close_build_cache
 
-    echo "[host 3/4] Android static shell contracts"
-    bash tests/android/s54-root-permission-boundary-contract-test.sh
-    bash tests/android/s54-upgrade-rollback-matrix-contract-test.sh
-    bash tests/android/s57-runtime-profile-initialization-contract-test.sh
-    bash tests/android/s59-v1-release-gate-contract-test.sh
+    echo "[host 3/4] Android static shell contracts (parallel=${#android_contracts[@]})"
+    local android_failed=0
+    local step_status=0
+    for idx in "${!android_contracts[@]}"; do
+        step_status=0
+        wait "${android_pids[$idx]}" || step_status=$?
+        if [[ -s "${android_logs[$idx]}" ]]; then
+            cat "${android_logs[$idx]}"
+        fi
+        if [[ "$step_status" -ne 0 ]]; then
+            printf 'Core regression: Android contract failed (%s, exit %d)\n' \
+                "${android_contracts[$idx]}" "$step_status" >&2
+            android_failed=1
+        fi
+    done
+    if [[ "$android_failed" -ne 0 ]]; then
+        exit 1
+    fi
 
-    echo "[host 4/4] Host Python contract suites (zero bytecode)"
-    PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest \
-        tests/host/repository_navigation_test.py \
-        tests/host/license_hygiene_test.py \
-        tests/host/s340_release_bundle_contract_test.py \
-        tests/host/s359_build_cache_v2_test.py \
-        tests/host/s360_device_lock_and_backup_test.py \
-        tests/host/product_build_cache_test.py \
-        tests/host/product_output_cleanup_test.py \
-        tests/host/product_output_storage_test.py \
-        tests/host/s363_host_gate_and_hygiene_test.py
+    echo "[host 4/4] Host Python contract suites (parallel=$(( ${#isolated_python_suites[@]} + ${#post_build_python_suites[@]} )), zero bytecode)"
+    local python_post_status=0
+    run_python_suites_parallel "$jobs" "${post_build_python_suites[@]}" || python_post_status=$?
+    local python_bg_status=0
+    wait "$python_bg_pid" || python_bg_status=$?
+    host_bg_pids=()
+    if [[ -s "$python_bg_log" ]]; then
+        cat "$python_bg_log"
+    fi
+    if [[ "$python_post_status" -ne 0 || "$python_bg_status" -ne 0 ]]; then
+        exit 1
+    fi
 
     echo "Core regression (--host): PASS"
 }
