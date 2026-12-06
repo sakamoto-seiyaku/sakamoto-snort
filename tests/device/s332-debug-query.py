@@ -10,12 +10,14 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shlex
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -25,6 +27,8 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = "com.sakamoto.snort.androidruntime"
+CONTROL_SOCKET = "files/product-control/control.sock"
+DEFAULT_CONTROL_TIMEOUT_MS = 35000
 FAST_IDLE_SELECTOR = "files/observation/debug-fast-idle-ms.enabled"
 DEFAULT_FAST_IDLE_MS = 2500
 
@@ -102,6 +106,16 @@ class Acceptance:
         self.fast_idle_owned = False
         self.ui_dump_owned = False
         self._transport = None
+        control_tag = f"s332-{time.monotonic_ns()}"
+        self.control_client_upload = f"/data/local/tmp/{control_tag}"
+        self.control_client = f"./files/{control_tag}"
+        self.control_input = f"files/{control_tag}.json"
+        self.control_client_pushed = False
+        self.control_client_copied = False
+        self.control_input_created = False
+        self.control_started_listener = False
+        self.control_listener_identity = None
+        self.control_listener_pid = None
         self.result = {"status": "HOLD", "runs": [], "source": "normal Root/VPN Product queries"}
 
     @property
@@ -216,23 +230,252 @@ class Acceptance:
             return value
         return self.wait(read, lambda value: value.get("state") == wanted)
 
-    def query(self, label, cursor=0):
-        nonce = "s332-" + label + "-" + str(time.monotonic_ns())
-        path = "files/product-state/observation-" + nonce + ".json"
-        self.owned.append(path)
-        self.action("--es", "observationNonce", nonce, "--ei", "observationOperation", 0,
-                    "--ei", "observationCursor", cursor)
-        def read():
+    def _adb_exec(self, *args, data=None, expected=0, timeout=60):
+        result = subprocess.run(
+            [str(ROOT / "dev/adb"), "-s", self.args.serial, *map(str, args)],
+            input=data,
+            capture_output=True,
+            timeout=timeout,
+        )
+        with (self.out / "device-operations.jsonl").open("a") as log:
+            log.write(json.dumps({
+                "at": time.time(),
+                "args": list(map(str, args)),
+                "code": result.returncode,
+            }) + "\n")
+        if expected is not None and result.returncode != expected:
+            raise RuntimeError(
+                f"adb {list(map(str, args))}: expected exit {expected}, got {result.returncode}: "
+                f"{result.stdout[-3000:]!r} {result.stderr[-3000:]!r}"
+            )
+        return result
+
+    def _app_script(self, script, *, data=None, expected=0):
+        return self._adb_exec(
+            "shell", "-T", "run-as", PKG, "sh", "-c", shlex.quote(script),
+            data=data, expected=expected,
+        )
+
+    @staticmethod
+    def _validate_control_client(path):
+        candidate = Path(path)
+        try:
+            info = os.lstat(candidate)
+        except OSError as error:
+            raise RuntimeError(f"control client is not accessible: {candidate}: {error}") from error
+        if stat.S_ISLNK(info.st_mode):
+            raise RuntimeError(f"refusing symlinked control client: {candidate}")
+        if not stat.S_ISREG(info.st_mode) or not os.access(candidate, os.X_OK):
+            raise RuntimeError(f"control client is not an executable file: {candidate}")
+        return candidate
+
+    def resolve_control_client(self):
+        explicit = getattr(self.args, "client", None)
+        if explicit is not None:
+            return self._validate_control_client(explicit)
+        env_client = os.environ.get("SAKAMOTO_CORE_CONTROL_CLIENT", "").strip()
+        if env_client:
+            return self._validate_control_client(Path(env_client))
+        roots = [ROOT]
+        try:
+            common_git = subprocess.check_output(
+                ["git", "rev-parse", "--git-common-dir"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL
+            ).strip()
+            if common_git:
+                main_root = (ROOT / common_git).resolve().parent
+                if main_root != ROOT:
+                    roots.append(main_root)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        rel_candidates = (
+            "build-output/.cache-v2/cargo/android-arm64/aarch64-linux-android/release/sakamoto-control",
+            "build-output/.cache-v2/device-tools/sakamoto-control-android-arm64",
+            "build-output/s344-phase2/final-closure/sakamoto-control-android-arm64",
+        )
+        for root in roots:
+            for rel in rel_candidates:
+                candidate = root / rel
+                try:
+                    return self._validate_control_client(candidate)
+                except RuntimeError:
+                    continue
+        raise RuntimeError(
+            "missing arm64 sakamoto-control binary; pass --client or set SAKAMOTO_CORE_CONTROL_CLIENT"
+        )
+
+    def control_rpc(self, label, *args, expected=0):
+        op = [
+            self.control_client,
+            "--socket", CONTROL_SOCKET,
+            "--timeout-ms", str(DEFAULT_CONTROL_TIMEOUT_MS),
+            *map(str, args),
+        ]
+        result = self._adb_exec("shell", "-T", "run-as", PKG, *op, expected=expected)
+        raw = result.stdout
+        if label:
+            self.save(label + ".json", raw)
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"unexpected UDS response type for {label}: {type(payload).__name__}")
+        return payload
+
+    def control_import_config(self, label, expected_revision, document, expected=0):
+        if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 0:
+            raise ValueError(f"expected_revision must be non-negative int, got {expected_revision!r}")
+        self.control_input_created = True
+        self._app_script(
+            f"umask 077; cat > {shlex.quote(self.control_input)}",
+            data=json.dumps(document).encode("utf-8"),
+        )
+        return self.control_rpc(label, "rules-import", expected_revision, self.control_input, expected=expected)
+
+    def start_control_listener(self, *, open_ui=True):
+        # Clear any prior listener identity/PID before re-attaching so a partial
+        # launch failure cannot falsely trip teardown's socket-replacement check.
+        self.control_listener_identity = None
+        self.control_listener_pid = None
+        q_sock = shlex.quote(CONTROL_SOCKET)
+        self._app_script(f"test ! -e {q_sock} && test ! -L {q_sock}")
+        if open_ui:
+            # Present the package UI so Android permits RuntimeService listener launch.
+            self.action(fresh=True)
+        listen = [
+            "am", "startservice", "--user", "0", "-n", f"{PKG}/.RuntimeService",
+            "-a", "control_listen", "--ei", "runtimeControlProtocolVersion", "1",
+        ]
+        self.control_started_listener = True
+        self._adb_exec("shell", "su", "-c", shlex.quote(shlex.join(listen)))
+        self.wait(
+            lambda: self._app_script(f"test -S {q_sock}", expected=None).returncode == 0,
+            bool,
+            10,
+            interval=0.08,
+        )
+        sock_meta = self._app_script(
+            f"stat -c '%d:%i %a %u' {q_sock} && id -u"
+        ).stdout.decode("utf-8").splitlines()
+        assert len(sock_meta) == 2, sock_meta
+        sock_parts = sock_meta[0].split()
+        assert len(sock_parts) == 3, sock_parts
+        self.control_listener_identity = sock_parts[0]
+        assert sock_parts[1] == "600" and sock_parts[2] == sock_meta[1].strip(), sock_meta
+        ping = self.control_rpc("control-ping", "ping")
+        assert (
+            isinstance(ping.get("protocol_version"), int)
+            and not isinstance(ping.get("protocol_version"), bool)
+            and ping["protocol_version"] == 1
+            and ping.get("backend") == "android"
+        ), ping
+        assert (
+            isinstance(ping.get("server_pid"), int)
+            and not isinstance(ping.get("server_pid"), bool)
+            and ping["server_pid"] > 0
+        ), ping
+        self.control_listener_pid = ping["server_pid"]
+
+    def wait_control_socket_absent(self, timeout=8):
+        q_sock = shlex.quote(CONTROL_SOCKET)
+        self.wait(
+            lambda: self._app_script(
+                f"test ! -e {q_sock} && test ! -L {q_sock}", expected=None
+            ).returncode == 0,
+            bool,
+            timeout,
+            interval=0.08,
+        )
+        self.control_listener_identity = None
+        self.control_listener_pid = None
+
+    def setup_control_client(self):
+        client_path = self.resolve_control_client()
+        q_sock = shlex.quote(CONTROL_SOCKET)
+        self._app_script(f"test ! -e {q_sock} && test ! -L {q_sock}")
+        self.control_client_pushed = True
+        self._adb_exec("push", client_path, self.control_client_upload)
+        self._adb_exec("shell", "chmod", "755", self.control_client_upload)
+        self.control_client_copied = True
+        q_upload = shlex.quote(self.control_client_upload)
+        q_client = shlex.quote(self.control_client)
+        device_digest = self._app_script(
+            f"cp {q_upload} {q_client} && chmod 700 {q_client} && sha256sum {q_client}"
+        ).stdout.decode("utf-8").split()[0].lower()
+        with client_path.open("rb") as artifact:
+            client_digest = hashlib.file_digest(artifact, "sha256").hexdigest().lower()
+        assert device_digest == client_digest, "copied ARM64 control client differs"
+        self.result["control_client_sha256"] = client_digest
+        self.start_control_listener(open_ui=True)
+
+    def teardown_control_client(self, *, stop_listener=True):
+        errors = []
+        if stop_listener and self.control_started_listener:
             try:
-                return json.loads(self.app(path, binary=True, check=False))
-            except (ValueError, UnicodeError):
-                return None
-        query = self.wait(read, lambda value: value is not None, 20)
-        self.save(label + ".json", query)
+                q_sock = shlex.quote(CONTROL_SOCKET)
+                state = self.properties(self.app("files/runtime-state/snapshot.properties"))
+                assert state.get("mayBeActive") == "false", (
+                    f"control listener teardown refused while runtime may be active: {state}"
+                )
+                sock_absent = (
+                    self._app_script(f"test ! -e {q_sock} && test ! -L {q_sock}", expected=None).returncode == 0
+                )
+                if not sock_absent:
+                    if self.control_listener_identity is not None:
+                        stat_res = self._app_script(f"stat -c '%d:%i' {q_sock}", expected=None)
+                        if stat_res.returncode == 0:
+                            current_id = stat_res.stdout.decode("utf-8").strip()
+                            assert current_id == self.control_listener_identity, "control socket was replaced"
+                            if self.control_listener_pid is not None:
+                                ping_res = self._adb_exec(
+                                    "shell", "-T", "run-as", PKG,
+                                    self.control_client, "--socket", CONTROL_SOCKET,
+                                    "--timeout-ms", str(DEFAULT_CONTROL_TIMEOUT_MS), "ping",
+                                    expected=None,
+                                )
+                                if ping_res.returncode == 0:
+                                    self.save("cleanup-ping.json", ping_res.stdout)
+                                    assert json.loads(ping_res.stdout.decode("utf-8")).get("server_pid") == self.control_listener_pid
+                    stop_cmd = shlex.join(["am", "stopservice", "--user", "0", "-n", f"{PKG}/.RuntimeService"])
+                    result = self._adb_exec("shell", "su", "-c", shlex.quote(stop_cmd), expected=None)
+                    if self.control_listener_identity is not None:
+                        combined_lines = (result.stdout + result.stderr).splitlines()
+                        stopped_ok = (
+                            b"Service stopped" in combined_lines
+                            or b"Service not stopped: was not running." in combined_lines
+                        )
+                        assert result.returncode in (0, 255) and stopped_ok, result
+                    self.wait_control_socket_absent(timeout=8)
+            except BaseException as error:
+                errors.append("control_listener " + repr(error))
+        if self.control_input_created:
+            try:
+                self._app_script(f"rm -f {shlex.quote(self.control_input)}")
+            except BaseException as error:
+                errors.append("control_input " + repr(error))
+        if self.control_client_copied:
+            try:
+                self._app_script(f"rm -f {shlex.quote(self.control_client)}")
+            except BaseException as error:
+                errors.append("control_client " + repr(error))
+        if self.control_client_pushed:
+            try:
+                self._adb_exec("shell", "rm", "-f", self.control_client_upload)
+            except BaseException as error:
+                errors.append("control_upload " + repr(error))
+        return errors
+
+    def query(self, label, cursor=0):
+        if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
+            raise ValueError(f"observation cursor must be non-negative int, got {cursor!r}")
+        save_label = label if cursor == 0 else f"{label}-cursor-{cursor}"
+        rpc_args = ("observations",) if cursor == 0 else ("observations", cursor)
+        query = self.control_rpc(save_label, *rpc_args)
         assert "error" not in query, query
-        consumer = query["consumer"]
-        assert consumer["query_fresh"] and consumer["query_error"] is None, consumer
-        assert consumer["persistent"]["save_error"] is None, consumer["persistent"]["save_error"]
+        if cursor == 0:
+            consumer = query["consumer"]
+            assert consumer["query_fresh"] and consumer["query_error"] is None, consumer
+            assert consumer["persistent"]["save_error"] is None, consumer["persistent"]["save_error"]
+        else:
+            flows = query["current_flows"]
+            assert flows["cursor"] == cursor and isinstance(flows["entries"], list), query
         return query
 
     def dump(self):
@@ -340,6 +583,40 @@ class Acceptance:
         assert self.state("stopped")["generation"] == state["generation"]
         return query, before
 
+    @staticmethod
+    def _assert_protocol_windows_equal(actual, expected):
+        """Compare protocol_windows exactly except IEEE-754 1-ULP float share roundtrip across UDS JSON."""
+        assert isinstance(actual, dict) and isinstance(expected, dict), (type(actual), type(expected))
+        assert set(actual) == set(expected), (sorted(actual), sorted(expected))
+        for key in sorted(expected):
+            act_entry = actual[key]
+            exp_entry = expected[key]
+            assert isinstance(act_entry, dict) and isinstance(exp_entry, dict), key
+            assert set(act_entry) == set(exp_entry), (key, sorted(act_entry), sorted(exp_entry))
+            for sub_key in exp_entry:
+                if sub_key == "share":
+                    continue
+                assert act_entry[sub_key] == exp_entry[sub_key], (key, sub_key, act_entry[sub_key], exp_entry[sub_key])
+            act_share = act_entry.get("share")
+            exp_share = exp_entry.get("share")
+            assert isinstance(act_share, dict) and isinstance(exp_share, dict), (key, act_share, exp_share)
+            assert set(act_share) == set(exp_share) == {"bytes", "packets"}, (key, act_share, exp_share)
+            for metric in ("bytes", "packets"):
+                act_vals = act_share[metric]
+                exp_vals = exp_share[metric]
+                assert isinstance(act_vals, list) and isinstance(exp_vals, list), (key, metric)
+                assert len(act_vals) == len(exp_vals) == 2, (key, metric, act_vals, exp_vals)
+                for idx, (act_val, exp_val) in enumerate(zip(act_vals, exp_vals)):
+                    if act_val is None or exp_val is None:
+                        assert act_val is None and exp_val is None, (key, metric, idx, act_val, exp_val)
+                    else:
+                        assert isinstance(act_val, (int, float)) and not isinstance(act_val, bool), (key, metric, idx, act_val)
+                        assert isinstance(exp_val, (int, float)) and not isinstance(exp_val, bool), (key, metric, idx, exp_val)
+                        assert math.isfinite(act_val) and math.isfinite(exp_val), (key, metric, idx, act_val, exp_val)
+                        assert math.isclose(act_val, exp_val, rel_tol=1e-15, abs_tol=1e-15), (
+                            key, metric, idx, act_val, exp_val, abs(act_val - exp_val),
+                        )
+
     def host_saved(self, label, data, expected):
         path = self.out / (label + ".sqlite3")
         path.write_bytes(data)
@@ -353,39 +630,64 @@ class Acceptance:
         self.save(label + "-host.json", actual)
         assert actual["capture_state"] == actual["current_flows"]["state"] == "stopped"
         for field in ["packets", "bytes", "recent", "dns", "minutes", "hour_windows", "day_windows",
-                      "application_windows", "protocol_windows", "rule_windows"]:
+                      "application_windows", "rule_windows"]:
             assert actual["consumer"]["persistent"][field] == expected["consumer"]["persistent"][field], field
+        self._assert_protocol_windows_equal(
+            actual["consumer"]["persistent"]["protocol_windows"],
+            expected["consumer"]["persistent"]["protocol_windows"],
+        )
         assert path.read_bytes() == data, "Host saved query changed SQLite"
 
     def rules(self, label, uid):
-        path = "files/product-state/complete-rule-config.properties"
-        self.action(fresh=True)
-        old = self.properties(self.app(path, check=False)).get("queryElapsedMillis")
-        self.tap("Query all rules")
-        baseline = self.wait(lambda: self.properties(self.app(path, check=False)),
-                             lambda value: value.get("queryElapsedMillis") not in (None, old))
-        assert baseline["result"] == "0" and baseline["generation"] == self.state("running")["generation"]
-        self.save(label + "-baseline-rules.json", baseline)
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid < 0:
+            raise ValueError(f"application uid must be non-negative int, got {uid!r}")
+        baseline = self.control_rpc(label + "-baseline-rules", "rules-export")
+        assert baseline["stage"] == "vpp" and baseline["result"] == 0, baseline
+        assert baseline["export_error"] is None, baseline
+        assert str(baseline["generation"]) == self.state("running")["generation"], baseline
+        expected_revision = baseline["saved_revision"]
+        assert isinstance(expected_revision, int) and not isinstance(expected_revision, bool) and expected_revision > 0, baseline
         # Ordinary direct rules have an implicit application binding. The UDP
         # rule can refuse before Flow allocation once attribution is available.
-        lines = ["lists 1", "domain 0 exact blocked.http.test",
-                 f"0 0 {uid} 4294967295 4294967295 5 0 17 0 2 * * 0 65535 44445 44445",
-                 f"0 0 {uid} 4294967295 4294967295 10 0 0 0 2 * * 0 65535 0 65535 1100",
-                 f"0 0 {uid} 4294967295 4294967295 1000 0 0 0 1 * * 0 65535 0 65535"]
-        request = self.out / "controlled-rules.txt"
-        request.write_text("\n".join(lines) + "\n")
-        remote = "/data/local/tmp/s332-rules.txt"
-        self.adb("push", request, remote)
-        command = f'am start -n {PKG}/.DebugControlActivity --es completeRuleText "$(cat {remote})"'
-        self.adb("shell", "sh", "-c", shlex.quote(command))
-        self.adb("shell", "rm", remote)
-        old = self.properties(self.app(path, check=False)).get("queryElapsedMillis")
-        self.tap("Replace all rules")
-        applied = self.wait(lambda: self.properties(self.app(path, check=False)),
-                            lambda value: value.get("queryElapsedMillis") not in (None, old))
-        self.save(label + "-rules.json", applied)
-        assert all(applied[key] == "0" for key in ["transportCode", "result", "saveError", "compileError"]), applied
-        assert applied["count"] == applied["activeCount"] == "3", applied
+        document = {
+            "format": "sakamoto-config-v1",
+            "rules": [
+                {
+                    "name": "s332-udp-deny",
+                    "source": "s332",
+                    "definition": f"0 0 {uid} 4294967295 4294967295 5 0 17 0 2 * * 0 65535 44445 44445",
+                },
+                {
+                    "name": "s332-domain-deny",
+                    "source": "s332",
+                    "definition": f"0 0 {uid} 4294967295 4294967295 10 0 0 0 2 * * 0 65535 0 65535 1100",
+                },
+                {
+                    "name": "s332-app-allow",
+                    "source": "s332",
+                    "definition": f"0 0 {uid} 4294967295 4294967295 1000 0 0 0 1 * * 0 65535 0 65535",
+                },
+            ],
+            "groups": [],
+            "edges": [],
+            "bindings": [],
+            "lists": [
+                {
+                    "name": "s332-blocked-domains",
+                    "source": "s332",
+                    "syntax": "native-v1",
+                    "entries": ["exact blocked.http.test"],
+                },
+            ],
+        }
+        applied = self.control_import_config(label + "-rules", expected_revision, document)
+        assert applied["stage"] == "vpp", applied
+        assert all(applied[key] == 0 for key in ["result", "save_error", "compile_error"]), applied
+        assert applied["active_revision"] == applied["saved_revision"], applied
+        assert applied["export_error"] is None, applied
+        exported_rules = applied["configuration"]["rules"]
+        assert len(exported_rules) == len(applied["active_versions"]) == 3, applied
+        assert applied["active_versions"][1] == exported_rules[1]["definition"].split()[0], applied
         return applied
 
     def probe(self, label, plan):
@@ -481,7 +783,9 @@ class Acceptance:
             sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sink.bind((endpoint, 44445))
             self.peers.append(sink)
+            self.setup_control_client()
             previous = None
+            previous_generation = None
             for index, profile in enumerate(["root", "vpn"]):
                 self.active = True
                 self.action("--ez", "runtimeStart", "true", "--es", "runtimeProfile", profile, fresh=True)
@@ -489,7 +793,7 @@ class Acceptance:
                 generation = int(state["generation"])
                 assert state["profile"] == profile and state["protectionRunning"] == "true", state
                 if previous:
-                    assert generation > int(previous["runtime"]["generation"])
+                    assert generation > previous_generation
                     baseline = self.query(profile + "-restart")
                     old = previous["consumer"]["persistent"]
                     new = baseline["consumer"]["persistent"]
@@ -527,7 +831,7 @@ class Acceptance:
                 denied_live, denied_flow = self.selected_flow(profile + "-denied-live", source + 1)
                 names = denied_flow["target_names"]
                 assert names["request"]["name"] == "later.http.test" and names["denied"]["name"] == "blocked.http.test", names
-                assert names["denied_rule"]["winner"] == rule["rule.1.version"], (names, rule)
+                assert names["denied_rule"]["winner"] == rule["active_versions"][1], (names, rule)
                 peer.reset(source + 1)
                 self.action()
                 self.probe_result(denied_path)
@@ -587,6 +891,12 @@ class Acceptance:
                 assert "health.category=" in diagnostics and "appDetail.activity" not in diagnostics, diagnostics
                 (self.out / (profile + "-diagnostics.txt")).write_text(diagnostics)
                 self.action("--ez", "runtimeStop", "true", fresh=True)
+                self.state("stopped")
+                # ACTION_STOP invokes RuntimeService.stopSelf(), which closes
+                # control.sock; wait for that teardown and bring up a fresh
+                # listener so the stopped-state UDS observation query succeeds.
+                self.wait_control_socket_absent(timeout=8)
+                self.start_control_listener(open_ui=True)
                 saved, data = self.stopped(profile + "-stopped")
                 self.active = False
                 assert all(key in saved["consumer"]["persistent"]["recent"] for key in persistent["recent"])
@@ -601,6 +911,8 @@ class Acceptance:
                     recent=saved["consumer"]["persistent"]["recent_count"],
                     dns=saved["consumer"]["persistent"]["dns"]["retained_count"]))
                 previous = saved
+                previous_generation = int(self.state("stopped")["generation"])
+                assert previous_generation == generation, (previous_generation, generation)
             self.result["status"] = "PASS"
         except BaseException as error:
             self.result.update(error=repr(error), traceback=traceback.format_exc())
@@ -618,6 +930,7 @@ class Acceptance:
                     errors.append("stop " + repr(error))
             for peer in self.peers:
                 peer.close()
+            errors.extend(self.teardown_control_client(stop_listener=not self.active))
             if not self.active and (self.original or self.moved or self.owned
                                     or self.selector_owned or self.fast_idle_owned or self.ui_dump_owned):
                 try:
@@ -645,12 +958,40 @@ class Acceptance:
                 self.result.update(status="HOLD", cleanup_errors=errors)
             self.save("device-result.json", self.result)
 
+    def run_ui_only(self):
+        primary_error = None
+        try:
+            assert self.state("stopped")["mayBeActive"] == "false"
+            self.setup_control_client()
+            self.ui_history("stopped")
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            if self.signal_guard is not None:
+                self.signal_guard.enter_teardown()
+            teardown_errors = self.teardown_control_client(stop_listener=True)
+            if self.ui_dump_owned:
+                try:
+                    self.adb("shell", "rm", "-f", "/sdcard/s332-ui.xml", check=False)
+                except BaseException as error:
+                    teardown_errors.append("ui_dump " + repr(error))
+            if teardown_errors:
+                self.result["cleanup_errors"] = teardown_errors
+                summary = "ui-only cleanup errors: " + "; ".join(teardown_errors)
+                if primary_error is None:
+                    raise RuntimeError(summary)
+                if hasattr(primary_error, "add_note"):
+                    primary_error.add_note(summary)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--apk", type=Path, help="update an installed test app; default: reuse it")
+    parser.add_argument("--client", type=Path, default=None,
+                        help="arm64 sakamoto-control UDS client; default: auto-resolve from build cache")
     parser.add_argument("--force-install", action="store_true",
                         help="reinstall --apk even when installed base.apk SHA-256 already matches")
     parser.add_argument("--fast-idle-ms", type=int, default=DEFAULT_FAST_IDLE_MS,
@@ -664,8 +1005,7 @@ def main():
     with signal_cleanup_guard() as guard, device_lock(args.serial):
         test = Acceptance(args, signal_guard=guard)
         if args.ui_only:
-            assert test.state("stopped")["mayBeActive"] == "false"
-            test.ui_history("stopped")
+            test.run_ui_only()
             print("Stopped shared-query validation UI: PASS")
             return
         test.run()

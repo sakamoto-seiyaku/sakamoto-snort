@@ -802,7 +802,7 @@ run_device() {
     # Keep the same open-file description across preflight, s332, and s344.
     SAKAMOTO_CORE_DEVICE_LOCK_FD="$lock_fd" \
         python3 -B tests/device/s332-debug-query.py --serial "$serial" --output "$output/s332" \
-        --host-artifact "$host_artifact" --endpoint "$endpoint" "${install[@]}"
+        --client "$control_client" --host-artifact "$host_artifact" --endpoint "$endpoint" "${install[@]}"
     t_s332_end="$(date +%s)"
     # s332 stops VPP capture via runtimeStop, which can leave an idle RuntimeService
     # listening on control.sock. Stop the idle service cleanly so s344 starts from
