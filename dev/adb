@@ -1,15 +1,23 @@
 #!/bin/bash
-# Canonical ADB wrapper for WSL2 device operations in this repository.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Canonical ADB wrapper for WSL2 and Linux device operations in this repository.
 #
-# Prefer Windows adb.exe for device compatibility. If direct WSL interop is
-# unavailable, retry through /init, then fall back to a working adb on PATH.
+# Precedence:
+#   1. Explicit SAKAMOTO_ADB override (executed verbatim).
+#   2. Native Linux ELF adb over ADB_SERVER_SOCKET (default tcp:127.0.0.1:5037
+#      on WSL2) when a native Linux ELF adb exists and the server socket
+#      responds (or SAKAMOTO_ADB_TRANSPORT=linux). Avoids WSL interop overhead
+#      and UtilAcceptVsock crashes.
+#   3. Windows adb.exe (SAKAMOTO_ADB_EXE override or default SDK path) when
+#      SAKAMOTO_ADB_TRANSPORT=windows or native Linux transport is unavailable.
+#   4. Native Linux ELF adb or non-wrapper adb on PATH.
 
 set -euo pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
-WIN_ADB="/mnt/c/Android/SDK/platform-tools/adb.exe"
+WIN_ADB="${SAKAMOTO_ADB_EXE:-/mnt/c/Android/SDK/platform-tools/adb.exe}"
 WIN_CMD="/mnt/c/Windows/System32/cmd.exe"
-WINDOWS_ADB_COMMAND=()
+TRANSPORT_MODE="${SAKAMOTO_ADB_TRANSPORT:-auto}"
 
 to_win_path() {
     local wsl_path="$1"
@@ -26,59 +34,188 @@ to_win_path() {
     printf "%s" "$wsl_path"
 }
 
-can_run_adb_candidate() {
-    "$@" version >/dev/null 2>&1
+is_wsl() {
+    if [ -n "${WSL_INTEROP:-}" ] || [ -n "${WSL_DISTRO_NAME:-}" ]; then
+        return 0
+    fi
+    if [ -r /proc/version ]; then
+        local ver=""
+        IFS= read -r ver < /proc/version || true
+        case "$ver" in
+            *[Mm]icrosoft*|*WSL*) return 0 ;;
+        esac
+    fi
+    return 1
 }
 
-select_windows_adb() {
+is_elf_binary() {
+    local path="$1"
+    [ -f "$path" ] && [ -x "$path" ] || return 1
+    local magic=""
+    LC_ALL=C IFS= read -r -n 4 magic < "$path" 2>/dev/null || return 1
+    [[ "$magic" == $'\x7fELF' ]]
+}
+
+is_pe_binary() {
+    local path="$1"
+    [ -f "$path" ] && [ -x "$path" ] || return 1
+    local magic=""
+    LC_ALL=C IFS= read -r -n 2 magic < "$path" 2>/dev/null || return 1
+    [[ "$magic" == "MZ" ]]
+}
+
+resolve_abs_path() {
+    local p="$1"
+    local dir base
+    dir="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 1
+    base="$(basename "$p")"
+    printf '%s/%s\n' "$dir" "$base"
+}
+
+find_linux_adb() {
+    if [ -n "${SAKAMOTO_LINUX_ADB_BIN:-}" ]; then
+        if [ -f "$SAKAMOTO_LINUX_ADB_BIN" ] && [ -x "$SAKAMOTO_LINUX_ADB_BIN" ]; then
+            printf '%s\n' "$SAKAMOTO_LINUX_ADB_BIN"
+            return 0
+        fi
+        return 1
+    fi
+
+    local xdg_data="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
+    local -a candidates=(
+        "${ANDROID_SDK_ROOT:+${ANDROID_SDK_ROOT}/platform-tools/adb}"
+        "${ANDROID_HOME:+${ANDROID_HOME}/platform-tools/adb}"
+        "${xdg_data}/android-sdk/platform-tools/adb"
+        "${HOME:+${HOME}/.local/share/android-sdk/platform-tools/adb}"
+        "${HOME:+${HOME}/Android/Sdk/platform-tools/adb}"
+        "/opt/android-sdk/platform-tools/adb"
+        "/usr/lib/android-sdk/platform-tools/adb"
+    )
+
+    local cand resolved
+    for cand in "${candidates[@]}"; do
+        [ -n "$cand" ] || continue
+        if is_elf_binary "$cand"; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    # Scan PATH for a native Linux ELF adb (skipping this wrapper and shell shims).
+    local -a path_dirs=()
+    IFS=':' read -r -a path_dirs <<< "${PATH:-}"
+    local dir
+    for dir in "${path_dirs[@]}"; do
+        [ -n "$dir" ] || continue
+        cand="${dir%/}/adb"
+        if [ ! -f "$cand" ] || [ ! -x "$cand" ]; then
+            continue
+        fi
+        resolved="$(resolve_abs_path "$cand" 2>/dev/null || true)"
+        if [ -n "$resolved" ] && [ "$resolved" = "$SCRIPT_PATH" ]; then
+            continue
+        fi
+        if is_elf_binary "$cand"; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+find_any_path_adb() {
+    local -a path_dirs=()
+    IFS=':' read -r -a path_dirs <<< "${PATH:-}"
+    local dir cand resolved
+    for dir in "${path_dirs[@]}"; do
+        [ -n "$dir" ] || continue
+        cand="${dir%/}/adb"
+        if [ ! -f "$cand" ] || [ ! -x "$cand" ]; then
+            continue
+        fi
+        resolved="$(resolve_abs_path "$cand" 2>/dev/null || true)"
+        if [ -n "$resolved" ] && [ "$resolved" = "$SCRIPT_PATH" ]; then
+            continue
+        fi
+        printf '%s\n' "$cand"
+        return 0
+    done
+    return 1
+}
+
+adb_socket_responds() {
+    local spec="$1"
+    case "$spec" in
+        tcp:*:*)
+            local rest="${spec#tcp:}"
+            local port="${rest##*:}"
+            local host="${rest%:*}"
+            if [[ "$host" == \[?*\] ]]; then
+                host="${host#\[}"
+                host="${host%\]}"
+            fi
+            [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 1
+            if [[ "$host" == "127.0.0.1" || "$host" == "localhost" || "$host" == "::1" ]]; then
+                (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null
+            elif command -v timeout >/dev/null 2>&1; then
+                # shellcheck disable=SC2016
+                timeout 0.5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null
+            else
+                (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null
+            fi
+            ;;
+        tcp:*)
+            local port="${spec#tcp:}"
+            [[ "$port" =~ ^[0-9]+$ ]] || return 1
+            (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
+            ;;
+        localfilesystem:*)
+            local sock_path="${spec#localfilesystem:}"
+            [ -S "$sock_path" ]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+wsl_direct_interop_enabled() {
+    local f line
+    for f in /proc/sys/fs/binfmt_misc/WSLInterop /proc/sys/fs/binfmt_misc/WSLInterop-late; do
+        if [ -r "$f" ]; then
+            IFS= read -r line < "$f" || true
+            if [ "$line" = "enabled" ]; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+exec_windows_adb() {
     [ -x "$WIN_ADB" ] || return 1
+    local -a converted=()
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" =~ ^/mnt/[a-zA-Z]/ ]] || [[ "$arg" == /* && -e "$arg" ]]; then
+            converted+=("$(to_win_path "$arg")")
+        else
+            converted+=("$arg")
+        fi
+    done
 
-    WINDOWS_ADB_COMMAND=("$WIN_ADB")
-    if can_run_adb_candidate "$WIN_ADB"; then
-        return 0
+    if ! is_pe_binary "$WIN_ADB" || wsl_direct_interop_enabled; then
+        exec "$WIN_ADB" ${converted[@]+"${converted[@]}"}
     fi
-
     if [ -x /init ] && [ -x "$WIN_CMD" ]; then
-        WINDOWS_ADB_COMMAND=(/init "$WIN_CMD" /C "$(to_win_path "$WIN_ADB")")
-        # The /init/cmd.exe bridge is the normal WSL2 route in environments
-        # where invoking adb.exe directly returns Exec format error.  Do not
-        # add a separate `adb version` health probe here: a transient probe
-        # failure previously made the wrapper report "adb not found" without
-        # attempting the real command.  Let that real command report its
-        # actual transport failure instead.
-        # If a known-good PATH adb exists, retain the probe so a broken bridge
-        # can still fall through to that alternative.  On the normal WSL2
-        # route there is no such alternative, so avoid a probe whose transient
-        # failure would discard the real command.
-        if ! can_use_path_adb; then
-            return 0
-        fi
-        if can_run_adb_candidate "${WINDOWS_ADB_COMMAND[@]}"; then
-            return 0
-        fi
-        WINDOWS_ADB_COMMAND=()
-        return 1
+        cd /mnt/c
+        exec /init "$WIN_CMD" /C "$(to_win_path "$WIN_ADB")" ${converted[@]+"${converted[@]}"}
     fi
-
-    WINDOWS_ADB_COMMAND=()
-    return 1
+    exec "$WIN_ADB" ${converted[@]+"${converted[@]}"}
 }
 
-can_use_path_adb() {
-    local path_adb
-    local resolved_path
-    path_adb="$(command -v adb || true)"
-    [ -n "$path_adb" ] || return 1
-    resolved_path="$(cd "$(dirname "$path_adb")" && pwd -P)/$(basename "$path_adb")"
-    if [ "$resolved_path" = "$SCRIPT_PATH" ]; then
-        return 1
-    fi
-    if "$path_adb" version >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
-}
-
+# 1. Explicit SAKAMOTO_ADB override preserves exact contract.
 if [ -n "${SAKAMOTO_ADB:-}" ]; then
     if [ ! -x "$SAKAMOTO_ADB" ] && ! command -v "$SAKAMOTO_ADB" >/dev/null 2>&1; then
         echo "[Sakamoto] ERROR: Explicit SAKAMOTO_ADB could not be launched: $SAKAMOTO_ADB" 1>&2
@@ -87,23 +224,50 @@ if [ -n "${SAKAMOTO_ADB:-}" ]; then
     exec "$SAKAMOTO_ADB" "$@"
 fi
 
-if select_windows_adb; then
-    converted=()
-    for arg in "$@"; do
-        if [[ "$arg" =~ ^/mnt/[a-zA-Z]/ ]] || [[ "$arg" == /* && -e "$arg" ]]; then
-            converted+=("$(to_win_path "$arg")")
+case "$TRANSPORT_MODE" in
+    auto|linux|windows) ;;
+    *)
+        echo "[Sakamoto] ERROR: Invalid SAKAMOTO_ADB_TRANSPORT='$TRANSPORT_MODE' (expected auto, linux, or windows)." 1>&2
+        exit 2
+        ;;
+esac
+
+# 2. Native Linux ELF adb transport (preferred on Linux and on WSL2 when ADB server socket responds).
+if [ "$TRANSPORT_MODE" != "windows" ]; then
+    LINUX_ADB="$(find_linux_adb || true)"
+    if [ -n "$LINUX_ADB" ]; then
+        if is_wsl || [ -x "$WIN_ADB" ]; then
+            TARGET_SOCKET="${ADB_SERVER_SOCKET:-tcp:127.0.0.1:5037}"
+            if [ "$TRANSPORT_MODE" = "linux" ] || adb_socket_responds "$TARGET_SOCKET"; then
+                export ADB_SERVER_SOCKET="$TARGET_SOCKET"
+                exec "$LINUX_ADB" "$@"
+            fi
         else
-            converted+=("$arg")
+            exec "$LINUX_ADB" "$@"
         fi
-    done
-    if [[ "${WINDOWS_ADB_COMMAND[1]:-}" == "$WIN_CMD" ]]; then
-        cd /mnt/c
+    elif [ "$TRANSPORT_MODE" = "linux" ]; then
+        echo "[Sakamoto] ERROR: SAKAMOTO_ADB_TRANSPORT=linux requested, but no native Linux ELF adb was found (set SAKAMOTO_LINUX_ADB_BIN or install Android platform-tools)." 1>&2
+        exit 127
     fi
-    exec "${WINDOWS_ADB_COMMAND[@]}" "${converted[@]}"
 fi
 
-if can_use_path_adb; then
-    exec "$(command -v adb)" "$@"
+# 3. Windows adb.exe fallback (WSL2 default when Linux adb or tcp:127.0.0.1:5037 is unavailable).
+if [ -x "$WIN_ADB" ]; then
+    exec_windows_adb "$@"
+fi
+
+if [ "$TRANSPORT_MODE" = "windows" ]; then
+    echo "[Sakamoto] ERROR: SAKAMOTO_ADB_TRANSPORT=windows requested, but Windows adb.exe was not found at: $WIN_ADB" 1>&2
+    exit 127
+fi
+
+# 4. Final fallback: any non-self adb on PATH (e.g., native Linux without Windows SDK).
+if [ -n "${LINUX_ADB:-}" ]; then
+    exec "$LINUX_ADB" "$@"
+fi
+PATH_ADB="$(find_any_path_adb || true)"
+if [ -n "$PATH_ADB" ]; then
+    exec "$PATH_ADB" "$@"
 fi
 
 echo "[Sakamoto] ERROR: adb not found. Install Android platform-tools or set SAKAMOTO_ADB." 1>&2
