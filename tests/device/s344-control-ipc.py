@@ -314,7 +314,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--apk", type=Path, help="update the stopped device with this Debug APK")
     args = parser.parse_args()
-    with core.device_lock(args.serial):
+    with core.device_lock(args.serial, owner="s344-control-ipc"):
         acceptance = ControlAcceptance(args)
         acceptance.run()
         print(json.dumps(acceptance.result, ensure_ascii=False))

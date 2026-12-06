@@ -28,24 +28,18 @@ PKG = "com.sakamoto.snort.androidruntime"
 
 
 @contextmanager
-def device_lock(serial):
-    if not serial or "/" in serial:
-        raise SystemExit(f"S332: invalid device serial: {serial}")
-    path = ROOT / "build-output" / f".core-regression-device-{serial}.lock"
-    inherited_fd = os.environ.get("SAKAMOTO_CORE_DEVICE_LOCK_FD")
-    if inherited_fd is None:
-        path.parent.mkdir(exist_ok=True)
-        lock = path.open("a")
-    else:
-        lock = os.fdopen(int(inherited_fd), "a")
-    with lock:
-        if not os.path.samestat(os.fstat(lock.fileno()), path.stat()):
-            raise SystemExit(f"S332: incorrect lock descriptor for device {serial}")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit(f"S332: device {serial} is locked by another regression") from None
-        yield
+def device_lock(serial, *, owner="s332-debug-query"):
+    lock_mod = load("s332_device_lock", "tests/device/helpers/device_lock.py")
+    try:
+        with lock_mod.device_lock(
+            serial,
+            owner=owner,
+            checkout=ROOT,
+            inherited_fd_env="SAKAMOTO_CORE_DEVICE_LOCK_FD",
+        ) as lease:
+            yield lease
+    except lock_mod.DeviceLockError as exc:
+        raise SystemExit(f"S332: {exc}") from None
 
 
 def load(name, relative):
