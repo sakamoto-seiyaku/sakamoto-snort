@@ -3,133 +3,23 @@ package com.sakamoto.snort.androidruntime;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.SystemClock;
-import android.os.ParcelFileDescriptor;
 
 import org.json.JSONException;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
-import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
-/** vNext control client for product-owned SCM_RIGHTS packet-adapter fd handoff. */
+/** Control socket JSON-RPC helper used by debug fault hooks. */
 public final class RuntimeControlFdClient {
     public static final String CONTROL_SOCKET_NAME = "sucre-snort-control-vnext";
-    public static final String HELLO = "HELLO";
-    public static final String VPN_TUN_ATTACH = "VPN_TUN.ATTACH";
-    public static final String VPN_TRANSPORT_ATTACH = "VPN_TRANSPORT.ATTACH";
-    public static final String VPN_UDP6_TRANSPORT_ATTACH = "VPN_UDP6_TRANSPORT.ATTACH";
-    public static final String VPN_TCP_TRANSPORT_ATTACH = "VPN_TCP_TRANSPORT.ATTACH";
-    public static final String VPN_TCP6_TRANSPORT_ATTACH = "VPN_TCP6_TRANSPORT.ATTACH";
     private static final int CONTROL_SOCKET_TIMEOUT_MILLIS = 2500;
     private static final int CONTROL_MAX_PAYLOAD_BYTES = 1024 * 1024;
 
     private RuntimeControlFdClient() {}
-
-    public static AttachResult waitForVpnTunHandoffReady() {
-        LocalSocket socket = null;
-        try {
-            socket = connectControlSocket();
-            OutputStream output = socket.getOutputStream();
-            byte[] frame = frameNetstring(requestPayload(0, HELLO, new JSONObject()));
-            output.write(frame);
-            output.flush();
-            JSONObject response = new JSONObject(
-                    new String(readNetstring(socket.getInputStream()), StandardCharsets.UTF_8));
-            if (!response.optBoolean("ok", false)) {
-                JSONObject error = response.optJSONObject("error");
-                return AttachResult.error(
-                        error == null ? "VPN_TUN_CONTROL_READY_FAILED"
-                                : error.optString("code", "VPN_TUN_CONTROL_READY_FAILED"),
-                        error == null ? "" : error.optString("message", ""));
-            }
-            JSONObject result = response.optJSONObject("result");
-            JSONArray capabilities = result == null
-                    ? new JSONArray()
-                    : result.optJSONArray("capabilities");
-            if (!hasCapability(capabilities, "vpn-tun-fd-handoff")) {
-                return AttachResult.error("VPN_TUN_HANDOFF_UNAVAILABLE",
-                        "native runtime did not advertise VPN TUN fd handoff");
-            }
-            if (!hasCapability(capabilities, "vpn-tun-transport-fd-handoff")) {
-                return AttachResult.error("VPN_TRANSPORT_HANDOFF_UNAVAILABLE",
-                        "native runtime did not advertise VPN transport fd handoff");
-            }
-            if (!hasCapability(capabilities, "vpn-direct-udp6-protected-socket-handoff")) {
-                return AttachResult.error("VPN_UDP6_TRANSPORT_HANDOFF_UNAVAILABLE",
-                        "native runtime did not advertise VPN UDP6 protected socket handoff");
-            }
-            if (!hasCapability(capabilities, "vpn-direct-tcp6-protected-socket-handoff")) {
-                return AttachResult.error("VPN_TCP6_TRANSPORT_HANDOFF_UNAVAILABLE",
-                        "native runtime did not advertise VPN TCP6 protected socket handoff");
-            }
-            return AttachResult.accepted(new JSONObject()
-                    .put("adapter", ProductPacketAdapterContract.VPN_ADAPTER)
-                    .put("fdAttached", false)
-                    .put("transportFdAttached", false)
-                    .put("ipv6Enabled", false));
-        } catch (Exception error) {
-            return AttachResult.error("VPN_TUN_CONTROL_READY_FAILED", messageOf(error));
-        } finally {
-            if (socket != null) {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                    // The readiness result above is the actionable failure.
-                }
-            }
-        }
-    }
-
-    /**
-     * Consumes {@code rawFd}: the local descriptor is closed after the complete netstring frame is
-     * written, while the native runtime receives an SCM_RIGHTS duplicate.
-     */
-    public static AttachResult attachVpnTun(int rawFd, boolean enableIpv6) {
-        JSONObject args = new JSONObject();
-        try {
-            args.put("enableIpv6", enableIpv6);
-        } catch (JSONException error) {
-            return AttachResult.error("VPN_TUN_ATTACH_INVALID_ARGUMENT", messageOf(error));
-        }
-        return callWithFd(1, VPN_TUN_ATTACH, args, rawFd);
-    }
-
-    /**
-     * Consumes {@code rawFd}: the local descriptor is closed after the complete netstring frame is
-     * written, while the native runtime receives an SCM_RIGHTS duplicate.
-     */
-    public static AttachResult attachVpnTransport(int rawFd) {
-        return callWithFd(2, VPN_TRANSPORT_ATTACH, new JSONObject(), rawFd);
-    }
-
-    /**
-     * Consumes {@code rawFd}: the local descriptor is closed after the complete netstring frame is
-     * written, while the native runtime receives an SCM_RIGHTS duplicate.
-     */
-    public static AttachResult attachVpnUdp6Transport(int rawFd) {
-        return callWithFd(182, VPN_UDP6_TRANSPORT_ATTACH, new JSONObject(), rawFd);
-    }
-
-    /**
-     * Consumes {@code rawFd}: the local descriptor is closed after the complete netstring frame is
-     * written, while the native runtime receives an SCM_RIGHTS duplicate.
-     */
-    public static AttachResult attachVpnTcpTransport(int rawFd) {
-        return callWithFd(181, VPN_TCP_TRANSPORT_ATTACH, new JSONObject(), rawFd);
-    }
-
-    /**
-     * Consumes {@code rawFd}: the local descriptor is closed after the complete netstring frame is
-     * written, while the native runtime receives an SCM_RIGHTS duplicate.
-     */
-    public static AttachResult attachVpnTcp6Transport(int rawFd) {
-        return callWithFd(183, VPN_TCP6_TRANSPORT_ATTACH, new JSONObject(), rawFd);
-    }
 
     public static AttachResult callJson(int id, String command, JSONObject args) {
         LocalSocket socket = null;
@@ -158,55 +48,6 @@ public final class RuntimeControlFdClient {
                     socket.close();
                 } catch (IOException ignored) {
                     // The call result above is the actionable failure.
-                }
-            }
-        }
-    }
-
-    private static AttachResult callWithFd(int id, String command, JSONObject args, int rawFd) {
-        if (rawFd < 0) {
-            return AttachResult.error(command + "_INVALID_FD", "raw fd is invalid");
-        }
-        ParcelFileDescriptor descriptor = null;
-        LocalSocket socket = null;
-        try {
-            descriptor = ParcelFileDescriptor.adoptFd(rawFd);
-            socket = connectControlSocket();
-            FileDescriptor fd = descriptor.getFileDescriptor();
-            socket.setFileDescriptorsForSend(new FileDescriptor[]{fd});
-            OutputStream output = socket.getOutputStream();
-            byte[] frame = frameNetstring(requestPayload(id, command, args));
-            output.write(frame);
-            output.flush();
-            socket.setFileDescriptorsForSend(null);
-            descriptor.close();
-            descriptor = null;
-
-            JSONObject response = new JSONObject(
-                    new String(readNetstring(socket.getInputStream()), StandardCharsets.UTF_8));
-            if (!response.optBoolean("ok", false)) {
-                JSONObject error = response.optJSONObject("error");
-                return AttachResult.error(
-                        error == null ? "RPC_FAILED" : error.optString("code", "RPC_FAILED"),
-                        error == null ? "" : error.optString("message", ""));
-            }
-            JSONObject result = response.optJSONObject("result");
-            return AttachResult.accepted(result == null ? new JSONObject() : result);
-        } catch (Exception error) {
-            return AttachResult.error(command + "_FAILED", messageOf(error));
-        } finally {
-            if (socket != null) {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                    // The attach result above is the actionable failure.
-                }
-            }
-            if (descriptor != null) {
-                try {
-                    descriptor.close();
-                } catch (IOException ignored) {
-                    // The attach result above is the actionable failure.
                 }
             }
         }
@@ -282,18 +123,6 @@ public final class RuntimeControlFdClient {
             throw new IOException("invalid netstring terminator");
         }
         return payload;
-    }
-
-    private static boolean hasCapability(JSONArray capabilities, String expected) {
-        if (capabilities == null) {
-            return false;
-        }
-        for (int index = 0; index < capabilities.length(); ++index) {
-            if (expected.equals(capabilities.optString(index))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static int readLength(InputStream input) throws IOException {

@@ -69,7 +69,7 @@ final class ProductRuntimeOwnership {
         ProductCoreOwner.OwnerRecord current = readProductCoreOwner(profileDirectory(owner.profile));
         if (!owner.sameInstallation(current) || owner.generation != current.generation
                 || !owner.token.equals(current.token)) return false;
-        RuntimeOwnershipReconciliation.CommandResult result = runProductCoreCommandResult(
+        CommandResult result = runProductCoreCommandResult(
                 ProductCoreOwner.buildSignalCommand(owner, vpp.getPath(), expectedUid(owner.profile),
                         pid, signal), owner.profile);
         return result.status == 0;
@@ -112,6 +112,16 @@ final class ProductRuntimeOwnership {
         StopFailure(String code, String detail) {
             this.code = code;
             this.detail = detail;
+        }
+    }
+
+    private static final class CommandResult {
+        final int status;
+        final String output;
+
+        CommandResult(int status, String output) {
+            this.status = status;
+            this.output = output == null ? "" : output;
         }
     }
 
@@ -331,7 +341,7 @@ final class ProductRuntimeOwnership {
     private ProductCoreOwner.ProcessState auditProductCoreProcess(
             ProductCoreOwner.OwnerRecord owner, File vpp) {
         try {
-            RuntimeOwnershipReconciliation.CommandResult result = runProductCoreCommandResult(
+            CommandResult result = runProductCoreCommandResult(
                     ProductCoreOwner.buildProcessAuditCommand(owner, vpp.getPath(),
                             owner.profile == RuntimeProfile.ROOT ? "0"
                                     : Integer.toString(android.os.Process.myUid())),
@@ -345,7 +355,7 @@ final class ProductRuntimeOwnership {
 
     long auditProductCoreProcessPid(ProductCoreOwner.OwnerRecord owner, File vpp) {
         try {
-            RuntimeOwnershipReconciliation.CommandResult result = runProductCoreCommandResult(
+            CommandResult result = runProductCoreCommandResult(
                     ProductCoreOwner.buildProcessAuditCommand(owner, vpp.getPath(),
                             owner.profile == RuntimeProfile.ROOT ? "0"
                                     : Integer.toString(android.os.Process.myUid())),
@@ -360,7 +370,7 @@ final class ProductRuntimeOwnership {
     /** Catch an unregistered VPP in either mutually-exclusive runtime identity. */
     private ProductCoreOwner.ProcessState auditGlobalProductCoreProcess(File vpp) {
         try {
-            RuntimeOwnershipReconciliation.CommandResult rootResult = runProductCoreCommandResult(
+            CommandResult rootResult = runProductCoreCommandResult(
                     ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(),
                             "0"), RuntimeProfile.ROOT);
             ProductCoreOwner.ProcessState root = ProductCoreOwner.processState(
@@ -368,7 +378,7 @@ final class ProductRuntimeOwnership {
             if (root != ProductCoreOwner.ProcessState.GONE) {
                 return root;
             }
-            RuntimeOwnershipReconciliation.CommandResult vpnResult = runProductCoreCommandResult(
+            CommandResult vpnResult = runProductCoreCommandResult(
                     ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(),
                             Integer.toString(android.os.Process.myUid())), RuntimeProfile.VPN);
             return ProductCoreOwner.processState(vpnResult.status, vpnResult.output);
@@ -379,14 +389,14 @@ final class ProductRuntimeOwnership {
     }
 
     /** Root owner inspection uses the same bounded privileged runner as launch/cleanup. */
-    private RuntimeOwnershipReconciliation.CommandResult runProductCoreCommandResult(
+    private CommandResult runProductCoreCommandResult(
             String command, RuntimeProfile profile) {
         Process process = null;
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         try {
             if (profile == RuntimeProfile.ROOT) {
                 if (!rootCommandAvailable()) {
-                    return new RuntimeOwnershipReconciliation.CommandResult(
+                    return new CommandResult(
                             ROOT_COMMAND_UNAVAILABLE, "PRODUCT_OWNER_AUDIT_ERROR=root");
                 }
                 process = rootShell(command)
@@ -397,7 +407,7 @@ final class ProductRuntimeOwnership {
             }
             if (!process.waitFor(3L, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
-                return new RuntimeOwnershipReconciliation.CommandResult(124,
+                return new CommandResult(124,
                         "PRODUCT_OWNER_AUDIT_ERROR=timeout");
             }
             try (InputStream input = process.getInputStream()) {
@@ -409,13 +419,13 @@ final class ProductRuntimeOwnership {
                     }
                 }
             }
-            return new RuntimeOwnershipReconciliation.CommandResult(process.exitValue(),
+            return new CommandResult(process.exitValue(),
                     output.toString(StandardCharsets.UTF_8.name()));
         } catch (Exception error) {
             if (process != null) {
                 process.destroyForcibly();
             }
-            return new RuntimeOwnershipReconciliation.CommandResult(125,
+            return new CommandResult(125,
                     "PRODUCT_OWNER_AUDIT_ERROR=runner");
         }
     }
@@ -452,7 +462,7 @@ final class ProductRuntimeOwnership {
 
     private boolean verifiedStopTarget(File vpp, ProductCoreOwner.ProfileFact fact) {
         if (fact.isUnknown()) return false;
-        RuntimeOwnershipReconciliation.CommandResult global = runProductCoreCommandResult(
+        CommandResult global = runProductCoreCommandResult(
                 ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(), expectedUid(fact.profile)),
                 fact.profile);
         if (!fact.isLive()) {

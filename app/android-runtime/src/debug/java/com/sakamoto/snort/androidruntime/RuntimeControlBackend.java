@@ -88,7 +88,6 @@ public class RuntimeControlBackend {
                 .setAction(request.action.wireName)
                 .putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, request.protocolVersion)
                 .putExtra(RuntimeControlProtocol.EXTRA_ACTION, request.action.wireName)
-                .putExtra(RuntimeControlProtocol.EXTRA_REQUEST_ID, request.requestId)
                 .putExtra(RuntimeControlProtocol.EXTRA_REQUEST_TIME_MILLIS,
                         SystemClock.elapsedRealtime());
         if (request.profile != null) {

@@ -2,6 +2,7 @@ package com.sakamoto.snort.androidruntime;
 
 /** Exact SAKAMOTO-172 core-only readiness predicate. */
 public final class ProductCoreLifecycle {
+    public static final String PROTOCOL = "vpp-runtime-health/v1";
     /** Android java.lang.Process does not expose a portable numeric PID. */
     public static final long UNKNOWN_PID = -1L;
 
@@ -93,16 +94,6 @@ public final class ProductCoreLifecycle {
                                   RuntimeControlNative.Status status) {
         return validate(generation, expectedArtifactId, expectedApiIdentity,
                 expectedVppRevision, expectedAbiVersion, expectedApiVersion, status, false);
-    }
-
-    /** Identity/protocol failures cannot become valid through connection retry. */
-    public static boolean isIdentityFailure(String code) {
-        return "product_protocol_mismatch".equals(code)
-                || "product_generation_mismatch".equals(code)
-                || "product_artifact_identity_mismatch".equals(code)
-                || "product_api_identity_mismatch".equals(code)
-                || "product_vpp_revision_mismatch".equals(code)
-                || "product_worker_layout_mismatch".equals(code);
     }
 
     /** Preserve the fixed native Product Core status tag at the visible runtime seam. */

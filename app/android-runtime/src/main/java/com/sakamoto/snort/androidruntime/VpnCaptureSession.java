@@ -71,7 +71,6 @@ final class VpnCaptureSession {
                 service, ipv6, ENABLE_TEST_FAULTS && graphValidation, dnsServers, mtu);
         if (!result.ok) return new StartResult(null, true, result.errorCode, result.errorMessage);
         try {
-            if (productFlowStack) tracker.pinVpnDns(underlay, ipv6, dnsServers);
             if ((ENABLE_TEST_FAULTS && hevValidation) || productFlowStack) {
                 startBrokers(tracker, runtime, generation, ownerCount, productFlowStack,
                         ENABLE_TEST_FAULTS && unknownContext, brokerFailure);
