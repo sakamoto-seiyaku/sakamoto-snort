@@ -39,16 +39,6 @@ public final class RuntimeControlNative {
         }
     }
 
-    /**
-     * Compatibility entry point for old supervisor call sites. It never
-     * invokes native code without an explicit generation; callers must use
-     * {@link #connect(String, long)}.
-     */
-    @Deprecated
-    public static Status query(String apiSocket) {
-        return Status.unavailable();
-    }
-
     /** Typed JNI factory for compact Runtime Health (ABI 8). */
     public static Status fromNative(
             int abiVersion, int apiVersion, int code, long generation,
@@ -201,18 +191,6 @@ public final class RuntimeControlNative {
             return nativeControlAttachSession(server, nativeHandle, generation, observationStore);
         }
 
-        synchronized byte[] controlStatus(long snapshotGeneration,
-                String profile, String state, long statusGeneration,
-                String health, boolean protectionRunning,
-                String errorCode, String errorMessage) {
-            if (!LOADED || nativeHandle == 0L || generation != snapshotGeneration) {
-                return offlineControlStatus(profile, state, statusGeneration,
-                        health, protectionRunning, errorCode, errorMessage);
-            }
-            return nativeControlStatus(nativeHandle, generation, profile, state, statusGeneration,
-                    health, protectionRunning, errorCode, errorMessage);
-        }
-
         /** Supervisor only: 0 draining, 1 native lanes closed, negative error.
          * Ordinary query client close must never stop the runtime. */
         public synchronized int stopRootStep() {
@@ -254,10 +232,6 @@ public final class RuntimeControlNative {
         }
 
         /** Called by RuntimeService after the generation's policy graph is ready. */
-        public synchronized int startObservation(String storePath) {
-            return startObservation(storePath, -1L);
-        }
-
         public synchronized int startObservation(String storePath, long bootCount) {
             if (bootCount < -1L || bootCount > Integer.MAX_VALUE) return -1;
             return !LOADED || nativeHandle == 0L ? -1
@@ -366,10 +340,7 @@ public final class RuntimeControlNative {
         public final long policyDropRecords;
         public final long policyL4MatchRecords;
 
-        /*
-         * Legacy health evaluator aliases kept source-compatible with
-         * VppHealthHandshake.
-         */
+        /* Legacy status metadata aliases retained for existing callers. */
         public final int controlAbiVersion;
         public final int transportCode;
         public final int vppRetval;

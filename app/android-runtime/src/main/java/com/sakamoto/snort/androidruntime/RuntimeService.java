@@ -69,8 +69,6 @@ public final class RuntimeService extends VpnService {
     private static final String TAG = "SakamotoRuntimeService";
     private static final String CHANNEL_ID = "sakamoto-runtime";
     private static final int NOTIFICATION_ID = 6701;
-    private static final long OWNERSHIP_RETRY_MILLIS = 50L;
-    private static final int OWNERSHIP_RETRY_ATTEMPTS = 2;
     /**
      * Android can create the replacement service before the old instance's
      * asynchronous onDestroy callback runs.  Only the latest instance may
@@ -495,7 +493,7 @@ public final class RuntimeService extends VpnService {
 
     private RuntimeControlNative.Status refreshRuntimeHealth() {
         if (hasRuntimeHandles()) return queryProductCoreRuntime();
-        reconcileDurableRuntime(true, healthQueryRevision.get());
+        reconcileProductCoreRuntime(true);
         return null;
     }
 
@@ -560,8 +558,6 @@ public final class RuntimeService extends VpnService {
         replacement.putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION,
                 RuntimeControlProtocol.VERSION);
         replacement.putExtra(RuntimeControlProtocol.EXTRA_ACTION, action);
-        replacement.putExtra(RuntimeControlProtocol.EXTRA_REQUEST_ID,
-                UUID.randomUUID().toString());
         replacement.putExtra(RuntimeControlProtocol.EXTRA_REQUEST_TIME_MILLIS,
                 SystemClock.elapsedRealtime());
         try {
@@ -604,7 +600,7 @@ public final class RuntimeService extends VpnService {
         if (foregroundStarted) {
             return true;
         }
-        RuntimeSnapshot pending = RuntimeSnapshot.starting(profile, VppHealthHandshake.PROTOCOL,
+        RuntimeSnapshot pending = RuntimeSnapshot.starting(profile, ProductCoreLifecycle.PROTOCOL,
                 "", "", generation);
         try {
             startForeground(NOTIFICATION_ID, buildNotification(pending),
@@ -946,7 +942,7 @@ public final class RuntimeService extends VpnService {
                     new File(profileRoot, "runtime").getCanonicalPath(),
                     new File(profileRoot, "runtime/api.sock").getCanonicalPath(),
                     payload.artifactId, payload.vppRevision);
-            if (!publish(RuntimeSnapshot.starting(selected, VppHealthHandshake.PROTOCOL,
+            if (!publish(RuntimeSnapshot.starting(selected, ProductCoreLifecycle.PROTOCOL,
                     payload.vppRevision, "", generation))) {
                 return;
             }
@@ -1165,7 +1161,7 @@ public final class RuntimeService extends VpnService {
                                           RuntimeControlNative.PolicyStartupState config) {
         String code = config.activeRevision == 0 ? "rule_configuration_not_active" : "capture_not_started";
         publish(new RuntimeSnapshot(RuntimeSnapshot.STATE_ERROR, activeProfile,
-                VppHealthHandshake.PROTOCOL, status.vppRevision, status.artifactId, deviceAbi(),
+                ProductCoreLifecycle.PROTOCOL, status.vppRevision, status.artifactId, deviceAbi(),
                 "ok", status.adapterAvailable
                         ? ProductPacketAdapterContract.forProfile(activeProfile).adapterName
                         : RuntimeSnapshot.ADAPTER_UNAVAILABLE,
@@ -1241,7 +1237,7 @@ public final class RuntimeService extends VpnService {
                 ProductPacketAdapterContract.forProfile(activeProfile);
         String adapterReadiness = status.adapterAvailable ? adapter.adapterName : RuntimeSnapshot.ADAPTER_UNAVAILABLE;
         boolean published = publish(RuntimeSnapshot.runningProduct(activeProfile,
-                VppHealthHandshake.PROTOCOL, status.vppRevision, status.artifactId,
+                ProductCoreLifecycle.PROTOCOL, status.vppRevision, status.artifactId,
                 deviceAbi(), adapterReadiness, status.protectionRunning, pid, generation));
         if (published) {
             if (activeProfile == RuntimeProfile.ROOT && rootRecoveryActive
@@ -1631,25 +1627,13 @@ public final class RuntimeService extends VpnService {
         return null;
     }
 
-    private void reconcileDurableRuntime() {
-        reconcileDurableRuntime(false);
-    }
-
-    private void reconcileDurableRuntime(boolean forceHealthQuery) {
-        reconcileDurableRuntime(forceHealthQuery, 0L);
-    }
-
-    private void reconcileDurableRuntime(boolean forceHealthQuery, long queryRevision) {
-        reconcileProductCoreRuntime(forceHealthQuery, queryRevision);
-    }
-
     /**
      * Product Core has no cross-service adoption. A service recreation first
      * audits both fixed durable owner records and app-UID process identities;
      * it leaves exact gone profiles for visible START to clean, while
      * live/unknown ownership remains an explicit blocking error.
      */
-    private void reconcileProductCoreRuntime(boolean forceHealthQuery, long queryRevision) {
+    private void reconcileProductCoreRuntime(boolean forceHealthQuery) {
         if (isSupersededServiceInstance() || rootAuthorizationErrorLatched()) return;
         if ((vpnRecoveryPendingEpoch != 0
                 && vpnRecoveryPendingEpoch == explicitLifecycle.current())
@@ -1853,7 +1837,7 @@ public final class RuntimeService extends VpnService {
 
     private void failSelectedProfileWithoutRuntime(String code, String message) {
         RuntimeProfile selected = activeProfile == null ? RuntimeProfile.ROOT : activeProfile;
-        publish(RuntimeSnapshot.error(selected, VppHealthHandshake.PROTOCOL, "", "", "",
+        publish(RuntimeSnapshot.error(selected, ProductCoreLifecycle.PROTOCOL, "", "", "",
                 code, message, false, -1L, generation));
         stopIfInactive();
     }

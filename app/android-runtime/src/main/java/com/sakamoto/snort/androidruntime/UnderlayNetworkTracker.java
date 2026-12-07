@@ -33,9 +33,6 @@ final class UnderlayNetworkTracker implements AutoCloseable {
     private long revision;
     private long nextUnderlayEpoch;
     private UnderlayListener underlayListener;
-    private Network vpnDnsEstablishedUnderlay;
-    private InetAddress[] vpnDnsEstablishedServers = new InetAddress[0];
-    private boolean vpnDnsIpv6Enabled;
     boolean active;
     private boolean registered;
     boolean debugMissing;
@@ -184,25 +181,6 @@ final class UnderlayNetworkTracker implements AutoCloseable {
         return servers.toArray(new InetAddress[0]);
     }
 
-    /** Android fixes Builder DNS for this TUN; an underlay/DNS change requires restart. */
-    synchronized void pinVpnDns(Underlay underlay, boolean ipv6, InetAddress[] dnsServers) {
-        vpnDnsEstablishedUnderlay = underlay.network;
-        vpnDnsEstablishedServers = dnsServers.clone();
-        vpnDnsIpv6Enabled = ipv6;
-    }
-
-    synchronized boolean vpnDnsRestartRequired() {
-        if (vpnDnsEstablishedUnderlay == null) return false;
-        Underlay current = currentUnderlay();
-        if (current == null) return false; // The separate underlay status reports offline.
-        if (!vpnDnsEstablishedUnderlay.equals(current.network)) return true;
-        List<InetAddress> currentServers = java.util.Arrays.asList(dnsServers(current, vpnDnsIpv6Enabled));
-        if (currentServers.size() != vpnDnsEstablishedServers.length) return true;
-        for (InetAddress server : vpnDnsEstablishedServers)
-            if (!currentServers.contains(server)) return true;
-        return false;
-    }
-
     synchronized void setUnderlayListener(UnderlayListener listener) {
         if (!active || !registered || underlayListener != null || listener == null)
             throw new IllegalStateException("underlay subscription unavailable or already attached");
@@ -286,8 +264,6 @@ final class UnderlayNetworkTracker implements AutoCloseable {
             boolean wasActive = active;
             active = false;
             underlayListener = null;
-            vpnDnsEstablishedUnderlay = null;
-            vpnDnsEstablishedServers = new InetAddress[0];
             if (registered) {
                 try {
                     manager.unregisterNetworkCallback(callback);

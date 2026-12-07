@@ -22,7 +22,6 @@ public final class RuntimeControlProtocol {
     /** Optional START-only experimental placement: worker 0, then worker 1. */
     public static final String EXTRA_WORKER_CPU_IDS = "runtimeWorkerCpuIds";
     public static final String EXTRA_TUN_IO_CPU_ID = "runtimeTunIoCpuId";
-    public static final String EXTRA_REQUEST_ID = "runtimeRequestId";
     /** Monotonic elapsed ordering lets the service discard delayed stale stop intents. */
     public static final String EXTRA_REQUEST_TIME_MILLIS = "runtimeRequestTimeMillis";
     private RuntimeControlProtocol() {}

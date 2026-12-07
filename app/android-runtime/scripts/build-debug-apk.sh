@@ -831,20 +831,11 @@ build_native_stage() {
   [[ "$product_vpp_runtime_closure_sha256" == "$vpp_runtime_closure_sha256" ]] || \
     die "product stage VPP runtime closure differs from its clean input stage"
 
-  for artifact in \
-    "$native_dir/libvpp_runtime.so" \
-    "$native_dir/libsakamoto_product_core.so" \
-    "$native_dir/libnsh.so" \
-    "$native_dir/$plugin_name"; do
-    artifact_description="$(file -Lb "$artifact")"
-    [[ "$artifact_description" == *'ARM aarch64'* ]] || \
-      die "staged artifact is not an arm64-v8a ELF: $artifact"
-  done
   for artifact in "$native_dir"/*.so*; do
     [[ -e "$artifact" || -L "$artifact" ]] || continue
     artifact_description="$($llvm_readelf -h "$artifact" 2>/dev/null)" || \
       die "cannot inspect staged ELF: $artifact"
-    [[ "$artifact_description" == *AArch64* ]] || \
+    [[ "$artifact_description" == *ELF64* && "$artifact_description" == *AArch64* ]] || \
       die "staged artifact is not an AArch64 ELF: $artifact"
   done
   rust_dynamic="$($llvm_readelf -d "$rust_library" 2>/dev/null)" || \
@@ -1371,10 +1362,6 @@ build_apk_only() {
   if [[ -z "$d8_jar" ]]; then
     d8_jar="${d8%/bin/d8}/lib/d8.jar"
   fi
-  elf_header="$($llvm_readelf -h "$plugin_source" 2>/dev/null)" || \
-    die "cannot inspect product stage plugin ELF"
-  [[ "$elf_header" == *AArch64* ]] || \
-    die "product stage plugin is not AArch64"
   jni_dynamic="$($llvm_readelf -d "$native_dir/libsakamoto_runtime_control.so" 2>/dev/null)" || \
     die "cannot inspect Product Core JNI dynamic dependencies"
   [[ "$jni_dynamic" == *'libsakamoto_product_core.so'* ]] || \
