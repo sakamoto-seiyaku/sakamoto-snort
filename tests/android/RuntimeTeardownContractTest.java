@@ -233,6 +233,105 @@ public final class RuntimeTeardownContractTest {
         }
     }
 
+    private static void inFlightHealthQueryDoesNotClearNewerStartForeground() throws Exception {
+        RuntimeLifecycleExecutor worker = new RuntimeLifecycleExecutor(new ReentrantLock());
+        ExplicitLifecycleQueue requests = new ExplicitLifecycleQueue();
+        CountDownLatch queryRunning = new CountDownLatch(1);
+        CountDownLatch releaseQuery = new CountDownLatch(1);
+        AtomicInteger latestStartId = new AtomicInteger(1);
+        java.util.concurrent.atomic.AtomicBoolean foregroundStarted =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean stopSelfCalled =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean startRan =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        Object fgLock = new Object();
+        try {
+            // Case 1: Intent ACTION_QUERY(startId=1) overlaps Intent ACTION_START(startId=2).
+            final long observedEpoch1 = requests.current();
+            worker.execute(() -> {
+                queryRunning.countDown();
+                try {
+                    await(releaseQuery);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (1 == latestStartId.get()) {
+                    requests.runIfCurrent(observedEpoch1, () -> {
+                        synchronized (fgLock) {
+                            if (1 != latestStartId.get()) return;
+                            foregroundStarted.set(false);
+                            stopSelfCalled.set(true);
+                        }
+                    });
+                }
+            });
+            await(queryRunning);
+            latestStartId.set(2);
+            synchronized (fgLock) {
+                foregroundStarted.set(true);
+            }
+            check(requests.submit(-1, (task, epoch) -> {
+                worker.execute(task);
+                return true;
+            }, () -> {}, epoch -> {
+                check(foregroundStarted.get(), "stale health_query cleared Intent START foreground");
+                startRan.set(true);
+            }, () -> { throw new AssertionError("Intent START was superseded"); }),
+                    "Intent START was not queued");
+            releaseQuery.countDown();
+            worker.submit(() -> {}).get(5L, TimeUnit.SECONDS);
+            check(startRan.get() && foregroundStarted.get() && !stopSelfCalled.get(),
+                    "in-flight health_query must not drop foreground or stopSelf on newer Intent START");
+
+            // Case 2: Intent ACTION_QUERY(startId=3) overlaps UDS runtime.start (startId unchanged).
+            latestStartId.set(3);
+            foregroundStarted.set(false);
+            stopSelfCalled.set(false);
+            startRan.set(false);
+            CountDownLatch queryRunning2 = new CountDownLatch(1);
+            CountDownLatch releaseQuery2 = new CountDownLatch(1);
+            final long observedEpoch2 = requests.current();
+            worker.execute(() -> {
+                queryRunning2.countDown();
+                try {
+                    await(releaseQuery2);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (3 == latestStartId.get()) {
+                    requests.runIfCurrent(observedEpoch2, () -> {
+                        synchronized (fgLock) {
+                            if (3 != latestStartId.get()) return;
+                            foregroundStarted.set(false);
+                            stopSelfCalled.set(true);
+                        }
+                    });
+                }
+            });
+            await(queryRunning2);
+            check(requests.submit(observedEpoch2, (task, epoch) -> {
+                worker.execute(task);
+                return true;
+            }, () -> {}, epoch -> {
+                synchronized (fgLock) {
+                    foregroundStarted.set(true);
+                }
+                startRan.set(true);
+            }, () -> { throw new AssertionError("UDS START was superseded"); }),
+                    "UDS START was not queued");
+            releaseQuery2.countDown();
+            worker.submit(() -> {}).get(5L, TimeUnit.SECONDS);
+            check(startRan.get() && foregroundStarted.get() && !stopSelfCalled.get(),
+                    "in-flight health_query must not stopSelf when UDS runtime.start advanced epoch");
+        } finally {
+            releaseQuery.countDown();
+            worker.shutdownNow();
+        }
+    }
+
     private static void permissionDenials() {
         java.util.function.BooleanSupplier notCalled = () -> {
             throw new AssertionError("probed another permission after denial");
@@ -253,6 +352,7 @@ public final class RuntimeTeardownContractTest {
         unclaimedNewInstanceAcceptsIntentAndRejectsSuperseded();
         inFlightPauseDoesNotBlockNewerStartOrStopService();
         fullQueueWaiterExitsOnNewerEpoch();
+        inFlightHealthQueryDoesNotClearNewerStartForeground();
         permissionDenials();
         System.out.println("interleaved teardown/START, lifecycle arbitration, and Root revocation contracts: PASS");
     }

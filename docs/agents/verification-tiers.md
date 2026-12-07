@@ -46,6 +46,7 @@ bash tests/android/<contract>.sh
   PYTHONDONTWRITEBYTECODE=1 python3 -B tests/device/s59-v1-release-acceptance.py --serial <serial> --apk <rc_apk> --endpoint <peer_ipv4> --phase vpn-only --output <dir>
   ```
 - **Native C / Rust / JNI 改动**：先跑对应 Rust/C L1 快验，再执行完整构建（`--stage-only` + `--apk-only`）+ L2 宿主机门禁（`bash tests/run-core-regression.sh --host`）+ L3 全量真机门禁（`bash tests/run-core-regression.sh --pixel6a` / `tests/device/s59-v1-release-acceptance.py --phase all`）。
+- **诊断取证提示**：排查故障时优先通过一次只读探针收齐当前假设所需的关联状态（如服务状态、日志与进程上下文），避免为逐项读取信息反复串行往返。
 
 ## L2 — 宿主机默认回归门禁（提交与交付前必跑）
 

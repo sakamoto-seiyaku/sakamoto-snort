@@ -46,6 +46,10 @@ destroy = body("public void onDestroy()")
 fail = body("void failProductCoreGeneration(")
 startup = body("private void continueProductCoreStartup()")
 recovery = body("private boolean recoverRootRuntimeAfterFailure(")
+vpn_recovery = body("private boolean recoverVpnFlowStackAfterFailure(")
+health_query = body("private void queueHealthQuery(")
+stop_inactive = body("private void stopIfInactive(int startId, long expectedEpoch)")
+clear_inactive = body("private synchronized void clearInactiveForegroundAndStop(")
 signal = body("private boolean signalExactOwner(", ownership)
 
 for token in (
@@ -81,7 +85,15 @@ ordered(startup, "InstallResult.AUTHORIZATION_REQUIRED",
         '"root_authorization_required"', '"Root NFQUEUE INPUT/OUTPUT hooks could not be installed"')
 ordered(fail, "publishError(RuntimeRecoveryPolicy.afterCleanup(code, clean)",
         "!clean, ProductCoreLifecycle.UNKNOWN_PID", "recoverRootRuntimeAfterFailure(clean, code, message)")
-ordered(recovery, '"root_authorization_required".equals(code)', "recoveryPolicy.afterFailure(")
+ordered(recovery, '"root_authorization_required".equals(code)', "recoveryPolicy.afterFailure(",
+        "ensureForeground(RuntimeProfile.ROOT)", "startRuntime(RuntimeProfile.ROOT)")
+ordered(vpn_recovery, "recoveryPolicy.afterVpnFlowStackFailure(",
+        "ensureForeground(RuntimeProfile.VPN)", "startRuntime(RuntimeProfile.VPN)")
+ordered(health_query, "observedLifecycleEpoch = explicitLifecycle.current()",
+        "refreshRuntimeHealth()", "stopIfInactive(", "observedLifecycleEpoch);")
+ordered(stop_inactive, "startId <= 0 || startId != latestStartId",
+        "explicitLifecycle.runIfCurrent(expectedEpoch", "clearInactiveForegroundAndStop(startId)")
+ordered(clear_inactive, "startId != latestStartId", "stopForeground(true)", "stopSelf(startId)")
 
 if "final boolean ownsServiceInstance = isCurrentServiceInstance()" not in destroy:
     raise AssertionError("onDestroy must capture instance ownership before queuing teardown")

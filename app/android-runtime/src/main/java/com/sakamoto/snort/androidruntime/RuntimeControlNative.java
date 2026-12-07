@@ -73,8 +73,10 @@ public final class RuntimeControlNative {
             boolean policyGenerationMatch,
             String policySnapshotIdentity,
             long policyDropRecords, long policyL4MatchRecords) {
-        if (!validOwnerIds(productGraphVppOwnerCores, productGraphWorkerCount, code == 0)
-                || !validOwnerIds(productGraphVppOwnerThreadIndexes, productGraphWorkerCount, code == 0)) {
+        if (!validOwnerIds(productGraphVppOwnerCores, productGraphWorkerCount,
+                        code == 0 ? -1 : Integer.MIN_VALUE)
+                || !validOwnerIds(productGraphVppOwnerThreadIndexes, productGraphWorkerCount,
+                        code == 0 ? 0 : Integer.MIN_VALUE)) {
             return Status.unavailable(generation);
         }
         int productGraphVppWorker0ThreadIndex = productGraphVppOwnerThreadIndexes.length > 0
@@ -104,15 +106,15 @@ public final class RuntimeControlNative {
                 policyDropRecords, policyL4MatchRecords);
     }
 
-    private static boolean validOwnerIds(int[] values, int owners, boolean requireNonNegative) {
+    private static boolean validOwnerIds(int[] values, int owners, int minValue) {
         if (values == null || owners < 0
                 || owners > WorkerCpuPlacement.PINNED_VPP_MAX_WORKERS
                 || values.length != owners) {
             return false;
         }
-        if (requireNonNegative) {
+        if (minValue > Integer.MIN_VALUE) {
             for (int value : values) {
-                if (value < 0) {
+                if (value < minValue) {
                     return false;
                 }
             }

@@ -1360,6 +1360,51 @@ public final class AndroidRuntimeContractTest {
                 false, true, true, "", 3L, 9L);
         check(badOwners.code != 0 && !badOwners.coreReady,
                 "mismatched owner arrays fail closed");
+        RuntimeControlNative.Status unpinnedCore = RuntimeControlNative.fromNative(
+                8, 1, 0, 41L,
+                true, true, true, true, true, true,
+                "artifact-41", "product_core.api/1.0.0@abcd1234", "v26.02-release",
+                "", 1L,
+                1, 2, 1, -1,
+                -1, -1, -1,
+                new int[] {-1}, new int[] {1},
+                1, 1, 1,
+                88L, 88L, 41L, 0L, 88L, 0L,
+                false, true, 0, 0, 0,
+                false, true, true, "", 0L, 0L);
+        check(unpinnedCore.code == 0 && unpinnedCore.vpnTunFdAttached == 1L
+                        && unpinnedCore.adapterAvailable && unpinnedCore.protectionRunning
+                        && unpinnedCore.productGraphVppOwnerCores.length == 1
+                        && unpinnedCore.productGraphVppOwnerCores[0] == -1,
+                "unpinned owner core (-1) must retain VAPI status so worker_placement_mismatch is reported");
+        RuntimeControlNative.Status invalidNegativeCore = RuntimeControlNative.fromNative(
+                8, 1, 0, 41L,
+                true, true, true, true, true, true,
+                "artifact-41", "product_core.api/1.0.0@abcd1234", "v26.02-release",
+                "", 1L,
+                1, 2, 1, 0,
+                -2, -1, -1,
+                new int[] {-2}, new int[] {1},
+                1, 1, 1,
+                88L, 88L, 41L, 0L, 88L, 0L,
+                false, true, 0, 0, 0,
+                false, true, true, "", 0L, 0L);
+        check(invalidNegativeCore.code != 0 && !invalidNegativeCore.coreReady,
+                "corrupt negative owner core below -1 must still fail closed");
+        RuntimeControlNative.Status invalidThreadIndex = RuntimeControlNative.fromNative(
+                8, 1, 0, 41L,
+                true, true, true, true, true, true,
+                "artifact-41", "product_core.api/1.0.0@abcd1234", "v26.02-release",
+                "", 1L,
+                1, 2, 1, 0,
+                1, -1, -1,
+                new int[] {1}, new int[] {-1},
+                1, 1, 1,
+                88L, 88L, 41L, 0L, 88L, 0L,
+                false, true, 0, 0, 0,
+                false, true, true, "", 0L, 0L);
+        check(invalidThreadIndex.code != 0 && !invalidThreadIndex.coreReady,
+                "negative owner thread index with code == 0 must still fail closed");
         RuntimeControlNative.Status uninitialized = RuntimeControlNative.fromNative(
                 8, 1, 7, 41L,
                 false, false, false, false, false, false,
