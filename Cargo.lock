@@ -2149,7 +2149,6 @@ dependencies = [
  "nsh-testing",
  "sakamoto-control-ipc",
  "sakamoto-product-core",
- "serde",
  "serde_json",
 ]
 

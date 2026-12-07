@@ -701,7 +701,7 @@ impl Overview {
 
 /// Saved-history branch of the shared activity query. It has no native session
 /// and cannot start capture or an observation consumer.
-pub fn saved_observation_page_json(path: &std::path::Path) -> String {
+pub fn saved_observation_page_value(path: &std::path::Path) -> serde_json::Value {
     let mut reply = serde_json::json!({
         "schema": 1, "capture_state": "stopped", "persistent_history": true,
         "current_flows": {"source":"vpp", "state":"stopped", "entries":[],
@@ -725,7 +725,13 @@ pub fn saved_observation_page_json(path: &std::path::Path) -> String {
                 "query_fresh":false, "query_error":error, "persistent":null});
         }
     }
-    reply.to_string()
+    reply
+}
+
+/// Saved-history branch of the shared activity query rendered as JSON text for
+/// CLI and C FFI text boundaries.
+pub fn saved_observation_page_json(path: &std::path::Path) -> String {
+    saved_observation_page_value(path).to_string()
 }
 
 fn unavailable_activity_facts() -> serde_json::Value {
@@ -751,9 +757,8 @@ impl ProductCore {
         Ok(page)
     }
 
-    pub fn observation_page_json(&mut self, cursor: u32) -> String {
-        let mut reply: serde_json::Value = serde_json::from_str(&self.observation_json())
-            .expect("observation JSON");
+    pub fn observation_page_value(&mut self, cursor: u32) -> serde_json::Value {
+        let mut reply = self.observation_value();
         reply["fact_availability"] = unavailable_activity_facts();
         reply["current_flows"] = match self.query_live_flows(cursor) {
             Ok(page) => page.json(),
@@ -816,7 +821,11 @@ impl ProductCore {
             }),
             Err(error) => serde_json::json!({"source":"vpp","error":format!("{error:?}")}),
         };
-        reply.to_string()
+        reply
+    }
+
+    pub fn observation_page_json(&mut self, cursor: u32) -> String {
+        self.observation_page_value(cursor).to_string()
     }
 
     pub fn query_observation_health(&mut self) -> Result<ObservationHealth, ProductError> {
@@ -866,7 +875,7 @@ impl ProductCore {
         Ok(())
     }
 
-    pub fn observation_json(&mut self) -> String {
+    pub fn observation_value(&mut self) -> serde_json::Value {
         let health = self.query_observation_health();
         let mut overview = self.observation.as_ref().map(|s| s.snapshot());
         if let Some(ref mut snapshot) = overview {
@@ -879,12 +888,14 @@ impl ProductCore {
         }
         match health {
             Ok(health) => serde_json::json!({ "schema": 1, "health": health,
-                "consumer": overview, "persistent_history": true })
-            .to_string(),
+                "consumer": overview, "persistent_history": true }),
             Err(error) => serde_json::json!({ "schema": 1, "error": format!("{error:?}"),
-                "consumer": overview, "persistent_history": true })
-            .to_string(),
+                "consumer": overview, "persistent_history": true }),
         }
+    }
+
+    pub fn observation_json(&mut self) -> String {
+        self.observation_value().to_string()
     }
 
     /// Controlled ingestion pause for bounded-loss validation. The packet
@@ -1287,5 +1298,78 @@ mod live_flow_query_tests {
         assert_eq!(status["blocked_active"], serde_json::json!([0, 0, 1]));
         assert_eq!(status["channels"].as_array().unwrap().len(), 6);
         assert_eq!(status["channels"][4]["attempted"], 9);
+    }
+
+    #[test]
+    fn observation_value_and_json_wrappers_are_identical_for_live_and_saved_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-obs-value-eq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Missing store
+        let missing = root.join("missing.json");
+        let missing_val = saved_observation_page_value(&missing);
+        let missing_json: serde_json::Value =
+            serde_json::from_str(&saved_observation_page_json(&missing)).unwrap();
+        assert_eq!(missing_val, missing_json);
+        assert_eq!(missing_val["error"], "history_unavailable");
+
+        // 2. Valid saved store
+        let valid = root.join("valid.json");
+        {
+            let mut db = crate::observation_store::ObservationStore::open(&valid).unwrap();
+            db.consume(
+                &[FlowRecord {
+                    generation: 3,
+                    slot: 1,
+                    incarnation: 1,
+                    sequence: 1,
+                    activity_utc_us: 1_700_000_000_000_000,
+                    first_seen: 1,
+                    last_seen: 1,
+                    packets: [4, 2],
+                    bytes: [512, 256],
+                    ended: true,
+                    ..Default::default()
+                }],
+                1_700_000_000_000_000,
+            )
+            .unwrap();
+            db.flush().unwrap();
+        }
+        let valid_val = saved_observation_page_value(&valid);
+        let valid_json: serde_json::Value =
+            serde_json::from_str(&saved_observation_page_json(&valid)).unwrap();
+        assert_eq!(valid_val, valid_json);
+        assert_eq!(valid_val["capture_state"], "stopped");
+        assert_eq!(valid_val["consumer"]["persistent"]["packets"], serde_json::json!([4, 2]));
+
+        // 3. Corrupt store
+        let corrupt = root.join("corrupt.json");
+        std::fs::write(&corrupt, b"not-sqlite-or-json").unwrap();
+        let corrupt_val = saved_observation_page_value(&corrupt);
+        let corrupt_json: serde_json::Value =
+            serde_json::from_str(&saved_observation_page_json(&corrupt)).unwrap();
+        assert_eq!(corrupt_val, corrupt_json);
+        assert_eq!(corrupt_val["error"], "history_query_failed");
+
+        // 4. Disconnected ProductCore value vs json equivalence (page 0 & non-zero cursor)
+        let mut core = crate::ProductCore::disconnected_for_test(9);
+        assert_eq!(
+            core.observation_value(),
+            serde_json::from_str::<serde_json::Value>(&core.observation_json()).unwrap()
+        );
+        for cursor in [0u32, 256u32] {
+            let page_val = core.observation_page_value(cursor);
+            let page_json: serde_json::Value =
+                serde_json::from_str(&core.observation_page_json(cursor)).unwrap();
+            assert_eq!(page_val, page_json);
+            assert_eq!(page_val["capture_state"], "unavailable");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

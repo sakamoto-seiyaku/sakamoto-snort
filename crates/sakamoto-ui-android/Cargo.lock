@@ -1523,7 +1523,6 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "sakamoto-control-ipc",
- "serde",
  "serde_json",
 ]
 

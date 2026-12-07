@@ -1979,7 +1979,6 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "sakamoto-control-ipc",
- "serde",
  "serde_json",
 ]
 
@@ -1987,7 +1986,6 @@ dependencies = [
 name = "sakamoto-ui-linux"
 version = "0.1.0"
 dependencies = [
- "nsh-core",
  "nsh-platform-linux",
  "sakamoto-ui",
 ]

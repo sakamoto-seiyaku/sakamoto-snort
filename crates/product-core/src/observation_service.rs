@@ -1545,13 +1545,6 @@ pub(crate) use live::ObservationService;
 pub(crate) struct ObservationService;
 #[cfg(not(product_vapi))]
 impl ObservationService {
-    pub(crate) fn start(_: &std::path::Path, _: u64, _: &std::path::Path) -> Result<Self, String> {
-        Err("observation_requires_product_vpp".into())
-    }
-    pub(crate) fn start_for_owners(_: &std::path::Path, _: u64, _: &std::path::Path,
-                                   _: u32) -> Result<Self, String> {
-        Err("observation_requires_product_vpp".into())
-    }
     pub(crate) fn start_for_owners_with_boot_count(_: &std::path::Path, _: u64,
         _: &std::path::Path, _: u32, _: Option<u32>) -> Result<Self, String> {
         Err("observation_requires_product_vpp".into())
@@ -1568,7 +1561,7 @@ impl ObservationService {
     pub(crate) fn pause(&self, _: bool) {}
 }
 
-#[allow(dead_code)]
+#[cfg(any(product_vapi, test))]
 fn resolve_activity_wait_result(
     finished: bool,
     completed: u64,

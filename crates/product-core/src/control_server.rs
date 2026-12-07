@@ -1,6 +1,6 @@
 //! Unix control transport and the platform-neutral Product Core dispatcher.
 use crate::{
-    observation::saved_observation_page_json, DirectRule, ProductCore, RuleConfigRequest, Status,
+    observation::saved_observation_page_value, DirectRule, ProductCore, RuleConfigRequest, Status,
 };
 use sakamoto_control_ipc::{
     connect_socket, decode_request, write_socket_frame, ControlError, ControlRequest,
@@ -70,12 +70,44 @@ pub fn update_core_status(target: &mut ControlRuntimeStatus, status: &Status) {
     target.actual_drops = Some(status.policy_drop_records);
 }
 
+struct BoundedCountingWriter {
+    limit: usize,
+    written: usize,
+}
+
+impl io::Write for BoundedCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(next) = self.written.checked_add(buf.len()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "serialized size exceeds limit",
+            ));
+        };
+        if next > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "serialized size exceeds limit",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_fits_within(value: &Value, limit: usize) -> bool {
+    let mut writer = BoundedCountingWriter { limit, written: 0 };
+    serde_json::to_writer(&mut writer, value).is_ok()
+}
+
 // Reserve space for the v1 envelope. History is optional detail; its aggregate
 // counters and visibility remain the same even when sections must be omitted.
 fn bound_observations(mut page: Value) -> Value {
     const RESULT_LIMIT: usize = MAX_FRAME_BYTES - 256;
-    let fits = |page: &Value| serde_json::to_vec(page).is_ok_and(|bytes| bytes.len() <= RESULT_LIMIT);
-    if fits(&page) {
+    if json_fits_within(&page, RESULT_LIMIT) {
         return page;
     }
     const DETAIL: &[&str] = &[
@@ -84,23 +116,28 @@ fn bound_observations(mut page: Value) -> Value {
     ];
     let mut omitted = Vec::new();
     for field in DETAIL {
+        let mut changed = false;
         if let Some(history) = page["consumer"]["persistent"].as_object_mut() {
             if let Some(value) = history.get_mut(*field) {
                 *value = if *field == "dns" { json!({"query_truncated": true}) } else { json!({}) };
                 omitted.push(*field);
+                changed = true;
             }
         }
-        page["history_truncated"] = json!(true);
-        page["history_omitted_sections"] = json!(omitted);
-        if fits(&page) {
-            return page;
+        if changed {
+            page["history_truncated"] = json!(true);
+            page["history_omitted_sections"] = json!(omitted);
+            if json_fits_within(&page, RESULT_LIMIT) {
+                return page;
+            }
         }
     }
     // Preserve the flow page and explicit history state even if future store
     // versions grow additional detail outside the known sections.
     page["consumer"]["persistent"] = Value::Null;
+    page["history_truncated"] = json!(true);
     page["history_omitted_sections"] = json!(["persistent"]);
-    if fits(&page) {
+    if json_fits_within(&page, RESULT_LIMIT) {
         return page;
     }
     // The VPP flow page itself is fixed-size (16 entries).
@@ -113,9 +150,7 @@ fn bound_observations(mut page: Value) -> Value {
 }
 
 pub fn query_saved_observations(store: &Path) -> ControlResult {
-    serde_json::from_str(&saved_observation_page_json(store))
-        .map(bound_observations)
-        .map_err(|error| ControlError::new("internal_error", error.to_string()))
+    Ok(bound_observations(saved_observation_page_value(store)))
 }
 
 pub fn query_saved_activity_page(
@@ -163,7 +198,7 @@ pub fn dispatch_management(
                 .map(|page| json!({"schema": 1, "current_flows":page.json()}))
                 .map_err(|error| ControlError::new("observation_query_failed",
                     format!("VPP flow query failed (native code {})", error.code().raw()))),
-            Some(core) => parse_json(core.observation_page_json(cursor)).map(bound_observations),
+            Some(core) => Ok(bound_observations(core.observation_page_value(cursor))),
             None => query_saved_observations(store),
         };
     }
@@ -933,5 +968,159 @@ mod tests {
         assert_eq!(result["consumer"]["persistent"]["recent"]["preserved"], true);
         assert_eq!(result["history_truncated"], true);
         assert_eq!(result["history_omitted_sections"], json!(["hour_windows"]));
+    }
+
+    #[test]
+    fn bounded_counting_writer_matches_to_vec_boundary_and_multibyte_utf8() {
+        let value = json!({
+            "ascii": "hello",
+            "utf8": "日本語🚀测试",
+            "nested": [1, 2, 3, {"key": "文".repeat(128)}]
+        });
+        let exact_len = serde_json::to_vec(&value).unwrap().len();
+        assert!(json_fits_within(&value, exact_len));
+        assert!(json_fits_within(&value, exact_len + 1));
+        assert!(!json_fits_within(&value, exact_len - 1));
+        assert!(!json_fits_within(&value, 0));
+    }
+
+    #[test]
+    fn bound_observations_preserves_omission_order_dns_persistent_and_consumer_fallbacks() {
+        // 1. Multi-section omission order through dns (using multi-byte UTF-8).
+        let huge = "文".repeat(MAX_FRAME_BYTES / 3);
+        let page = json!({
+            "schema": 1,
+            "capture_state": "running",
+            "persistent_history": true,
+            "current_flows": {"entries": [], "done": true, "next_cursor": 0},
+            "consumer": {
+                "persistent": {
+                    "day_windows": {"blob": huge},
+                    "recent": {"blob": "漢".repeat(MAX_FRAME_BYTES / 3)},
+                    "dns": {"blob": "字".repeat(MAX_FRAME_BYTES / 3)},
+                    "packets": [9, 4]
+                }
+            }
+        });
+        let bounded = bound_observations(page);
+        assert_eq!(bounded["history_truncated"], true);
+        assert_eq!(
+            bounded["history_omitted_sections"],
+            json!(["day_windows", "recent", "dns"])
+        );
+        assert_eq!(bounded["consumer"]["persistent"]["day_windows"], json!({}));
+        assert_eq!(bounded["consumer"]["persistent"]["recent"], json!({}));
+        assert_eq!(
+            bounded["consumer"]["persistent"]["dns"],
+            json!({"query_truncated": true})
+        );
+        assert_eq!(bounded["consumer"]["persistent"]["packets"], json!([9, 4]));
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_FRAME_BYTES - 256);
+
+        // 2. Unknown huge section inside persistent falls back to persistent = null.
+        let unknown_persistent = json!({
+            "schema": 1,
+            "capture_state": "running",
+            "persistent_history": true,
+            "current_flows": {"entries": [], "done": true, "next_cursor": 0},
+            "consumer": {
+                "persistent": {
+                    "future_section": "x".repeat(MAX_FRAME_BYTES)
+                }
+            }
+        });
+        let bounded_persistent = bound_observations(unknown_persistent);
+        assert_eq!(bounded_persistent["consumer"]["persistent"], Value::Null);
+        assert_eq!(bounded_persistent["history_truncated"], true);
+        assert_eq!(
+            bounded_persistent["history_omitted_sections"],
+            json!(["persistent"])
+        );
+        assert!(serde_json::to_vec(&bounded_persistent).unwrap().len() <= MAX_FRAME_BYTES - 256);
+
+        // 3. Huge non-persistent consumer payload falls back to minimal consumer omission.
+        let huge_consumer = json!({
+            "schema": 1,
+            "capture_state": "running",
+            "persistent_history": true,
+            "current_flows": {"entries": [], "done": true, "next_cursor": 16},
+            "consumer": {
+                "overview": "y".repeat(MAX_FRAME_BYTES),
+                "persistent": null
+            }
+        });
+        let bounded_consumer = bound_observations(huge_consumer);
+        assert_eq!(bounded_consumer["history_truncated"], true);
+        assert_eq!(
+            bounded_consumer["history_omitted_sections"],
+            json!(["consumer"])
+        );
+        assert_eq!(bounded_consumer["current_flows"]["next_cursor"], 16);
+        assert!(bounded_consumer.get("consumer").is_none());
+    }
+
+    #[test]
+    fn dispatch_management_observations_handles_live_nonzero_cursor_and_offline_corrupt_store() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-ctrl-obs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Offline missing store
+        let missing = root.join("missing.json");
+        let res = dispatch_management(
+            ControlRequest::Observations(sakamoto_control_ipc::ObservationsQueryParams {
+                cursor: 0,
+            }),
+            None,
+            &missing,
+        )
+        .expect("offline missing observations");
+        let expected: Value =
+            serde_json::from_str(&crate::observation::saved_observation_page_json(&missing))
+                .unwrap();
+        assert_eq!(res, bound_observations(expected));
+
+        // Offline corrupt store
+        let corrupt = root.join("corrupt.json");
+        std::fs::write(&corrupt, b"corrupt-bytes").unwrap();
+        let res = dispatch_management(
+            ControlRequest::Observations(sakamoto_control_ipc::ObservationsQueryParams {
+                cursor: 0,
+            }),
+            None,
+            &corrupt,
+        )
+        .expect("offline corrupt observations");
+        assert_eq!(res["error"], "history_query_failed");
+        assert_eq!(res["consumer"]["query_fresh"], false);
+
+        // Live path with cursor = 0 matches observation_page_json(0)
+        let mut core = ProductCore::disconnected_for_test(4);
+        let live_page0 = dispatch_management(
+            ControlRequest::Observations(sakamoto_control_ipc::ObservationsQueryParams {
+                cursor: 0,
+            }),
+            Some(&mut core),
+            &missing,
+        )
+        .expect("live page 0");
+        let expected_page0: Value = serde_json::from_str(&core.observation_page_json(0)).unwrap();
+        assert_eq!(live_page0, bound_observations(expected_page0));
+
+        // Live path with non-zero cursor returns observation_query_failed when disconnected
+        let err = dispatch_management(
+            ControlRequest::Observations(sakamoto_control_ipc::ObservationsQueryParams {
+                cursor: 32,
+            }),
+            Some(&mut core),
+            &missing,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "observation_query_failed");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
