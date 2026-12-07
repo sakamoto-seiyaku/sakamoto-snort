@@ -56,6 +56,7 @@ ENTRIES = (
     "tests/integration/README.md",
     "tests/archive/README.md",
     "tests/archive/device-legacy-202612/README.md",
+    "tests/archive/host-legacy-202612/README.md",
     "tests/archive/pre-vpp/README.md",
     "tests/archive/retired-contracts/README.md",
     "docs/maintenance/2026-09-13_REPOSITORY_ORGANIZATION.md",
@@ -97,12 +98,18 @@ class RepositoryNavigationTest(unittest.TestCase):
                 cmake,
             )
         )
+        runtime_cache_paths = set(
+            re.findall(
+                r'set\(\s*[A-Z0-9_]+\s+"\$\{CMAKE_CURRENT_SOURCE_DIR\}/(build-output/[^"]+)"\s+CACHE\s+PATH',
+                cmake,
+            )
+        )
         paths = re.findall(r'\$\{CMAKE_CURRENT_SOURCE_DIR\}/([^"]+)', cmake)
         self.assertGreater(len(paths), 20)
         for path in paths:
             with self.subTest(path=path):
                 self.assertNotIn("/archive/", path)
-                if path not in optional_paths:
+                if path not in optional_paths and path not in runtime_cache_paths:
                     self.assertTrue((ROOT / path).exists())
         for name in RETIRED_CONTRACTS:
             self.assertNotIn(name + "-contract-test.sh", cmake)
@@ -115,10 +122,15 @@ class RepositoryNavigationTest(unittest.TestCase):
             ("android", "s71-dual-profile-closure-gate-contract-test.sh"),
             ("device", "s59-final-release-evidence-suite.sh"),
             ("android", "s59-final-release-evidence-suite-contract-test.sh"),
+            ("host", "s174-product-vpp-graph-contract.sh"),
+            ("host", "s175-product-vpp-fragment-reassembly-contract.sh"),
+            ("host", "s175-product-vpp-graph-congestion-contract.sh"),
+            ("host", "s175-product-vpp-teardown-generation-contract.sh"),
         ):
             self.assertFalse((ROOT / "tests" / root / name).exists())
         for directory in ("tests/archive/pre-vpp", "tests/archive/retired-contracts",
-                          "tests/archive/device-legacy-202612"):
+                          "tests/archive/device-legacy-202612",
+                          "tests/archive/host-legacy-202612"):
             for path in (ROOT / directory).rglob("*"):
                 if path.is_file() and path.suffix in (".sh", ".py"):
                     with self.subTest(path=str(path.relative_to(ROOT))):

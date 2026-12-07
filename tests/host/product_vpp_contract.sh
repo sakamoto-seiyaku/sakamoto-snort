@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -24,7 +25,11 @@ testing_docs="$repo_root/docs/testing/README.md"
 grep -q '^add_vpp_plugin(product_core$' "$plugin_cmake"
 grep -Eq '^[[:space:]]+product_packet\.c$' "$plugin_cmake"
 grep -q 'SAKAMOTO_PRODUCT_HOST_EVIDENCE' "$plugin_cmake"
-grep -q 'product_packet_graph_host_evidence.c' "$plugin_cmake"
+grep -Fq 'set(SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE product_packet_graph.c)' "$plugin_cmake"
+if grep -Eq 'product_packet_graph_host_evidence\.c|host_fixtures_dir|SAKAMOTO_PRODUCT_HOST_EVIDENCE=1' "$plugin_cmake"; then
+  echo "plugin CMakeLists.txt must not wire removed Host-evidence sources or compile definitions" >&2
+  exit 1
+fi
 grep -q 'Android/default Product source closure contains Host evidence' "$plugin_cmake"
 # Product builds default OFF; the retained legacy Host branch is unavailable.
 grep -Fq 'host_evidence="${SAKAMOTO_PRODUCT_HOST_EVIDENCE:-OFF}"' "$builder"
@@ -34,7 +39,7 @@ grep -Fq '"Build the Host-only installed Product graph evidence seam" OFF)' "$pl
 grep -Fq 'SAKAMOTO_PRODUCT_HOST_EVIDENCE is forbidden for Android Product builds' "$plugin_cmake"
 grep -Fq 'Legacy Host-only evidence is unavailable on the current VPP pin' "$plugin_cmake"
 # ON must fail with guidance before stage/artifact validation or cleanup.
-if rejected="$(SAKAMOTO_PRODUCT_HOST_EVIDENCE=ON VPP_HOST_STAGE_DIR= \
+if rejected="$(SAKAMOTO_PRODUCT_HOST_EVIDENCE=ON VPP_HOST_STAGE_DIR='' \
     PRODUCT_ARTIFACT_DIR=/not-a-product-artifact bash "$builder" 2>&1)"; then
   echo "legacy Host evidence unexpectedly accepted" >&2
   exit 1
@@ -105,9 +110,12 @@ test -f "$host_fixtures"
 test -f "$host_fragment"
 test ! -e "$(dirname -- "$graph_source")/product_packet_fragment_graph.inc"
 # Fixtures retain the original conditional and translation-unit visibility.
-# They must not become an unconditional include or a separate compiled source.
+# They must not become an unconditional include or a separate compiled source,
+# and plugin CMake must reject SAKAMOTO_PRODUCT_HOST_EVIDENCE=ON without any
+# unreachable source/include/compile-definition wiring after FATAL_ERROR.
 python3 - "$graph_source" "$host_graph_source" "$host_fixtures" "$host_fragment" "$plugin_cmake" <<'PY'
 from pathlib import Path
+import re
 import sys
 
 graph, wrapper, fixtures, fragment, cmake = (Path(p).read_text() for p in sys.argv[1:])
@@ -116,14 +124,39 @@ assert graph.count(include) == 1, 'Host fixture include must occur exactly once'
 assert '#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n' + include + '\n#endif' in graph
 assert '#define SAKAMOTO_PRODUCT_HOST_EVIDENCE 1' in wrapper
 assert '#include "product_packet_graph.c"' in wrapper
-assert 'product_packet_graph_host_fixtures.inc' not in cmake
+for forbidden in (
+    'product_packet_graph_host_fixtures.inc',
+    'product_packet_fragment_graph.inc',
+    'product_packet_graph_host_evidence.c',
+    'host_fixtures_dir',
+    'SAKAMOTO_PRODUCT_HOST_EVIDENCE=1',
+):
+    assert forbidden not in cmake, 'forbidden Host-evidence wiring in CMake: ' + forbidden
+host_ev_block = re.search(
+    r'if\(SAKAMOTO_PRODUCT_HOST_EVIDENCE\)(.*?)else\(\)', cmake, flags=re.S
+)
+assert host_ev_block is not None, 'missing SAKAMOTO_PRODUCT_HOST_EVIDENCE rejection block'
+block_body = host_ev_block.group(1)
+assert 'if(ANDROID)' in block_body and 'SAKAMOTO_PRODUCT_HOST_EVIDENCE is forbidden for Android Product builds' in block_body
+assert 'Legacy Host-only evidence is unavailable on the current VPP pin' in block_body
+assert block_body.count('message(FATAL_ERROR') == 2, 'expected Android + Host FATAL_ERROR rejections'
+expected_block_re = re.compile(
+    r'^\s*if\(ANDROID\)\s+'
+    r'message\(FATAL_ERROR\s+"[^"]+"\s*\)\s+'
+    r'endif\(\)\s+'
+    r'message\(FATAL_ERROR(?:\s+"[^"]+")+\s*\)\s*$',
+    flags=re.S,
+)
+assert expected_block_re.match(block_body), (
+    'unexpected statements in SAKAMOTO_PRODUCT_HOST_EVIDENCE block:\n' + block_body
+)
+assert cmake.count('if(SAKAMOTO_PRODUCT_HOST_EVIDENCE)') == 1, 'unexpected extra HOST_EVIDENCE branch in CMake'
 fragment_include = '#include "product_packet_fragment_graph.inc"'
 assert graph.count(fragment_include) == 1
 assert ('#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n'
         'extern vlib_node_registration_t product_packet_test_ingress_node;\n'
         + fragment_include + '\n#endif') in graph
 assert 'VLIB_INIT_FUNCTION (product_packet_fragment_graph_init)' in fragment
-assert 'product_packet_fragment_graph.inc' not in cmake
 for definition in ('product_ipv4_fixture (', 'product_packet_graph_policy_fixture_cli (',
                    'product_packet_graph_disable_cli ('):
     assert '\n' + definition in fixtures, 'missing Host definition: ' + definition

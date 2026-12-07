@@ -248,10 +248,6 @@ if(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
   message(FATAL_ERROR
     "Legacy Host-only evidence is unavailable on the current VPP pin (removed reassembly interfaces). "
     "Use SAKAMOTO_PRODUCT_HOST_EVIDENCE=OFF for the Product mainline.")
-  set(host_fixtures_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/host/fixtures")
-  include_directories("${CMAKE_CURRENT_SOURCE_DIR}" "${host_fixtures_dir}")
-  set(SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE
-    "${host_fixtures_dir}/product_packet_graph_host_evidence.c")
 else()
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/product_packet_graph.c"
     SAKAMOTO_PRODUCT_PACKET_GRAPH_TEXT)
@@ -362,10 +358,6 @@ if(SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS OR
 endif()
 target_link_libraries(product_core_plugin sakamoto_hev_owner sakamoto_lpi sakamoto_quic_crypto sakamoto_dns_wire m)
 target_link_options(product_core_plugin PRIVATE -Wl,--exclude-libs,libsakamoto_dns_wire.a)
-if(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
-  target_compile_definitions(product_core_plugin PRIVATE
-    SAKAMOTO_PRODUCT_HOST_EVIDENCE=1)
-endif()
 if(ANDROID)
   # Inline native timer scheduling must use the same 1 ms tick as the
   # allowlisted Android VPP stage, not the upstream 10 us host default.

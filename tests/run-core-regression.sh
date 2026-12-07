@@ -557,9 +557,10 @@ run_host() {
     )
     # Repo/cache-sensitive Python suites run in parallel after [host 1/4..3/4]
     # close cargo/host (e.g. s359 mutates a private header mtime temporarily).
+    # repository_navigation_test.py already runs in [host 2/4] via CTest
+    # (sakamoto-repository-navigation-contract).
     local -a post_build_python_suites=(
         tests/host/s359_build_cache_v2_test.py
-        tests/host/repository_navigation_test.py
         tests/host/s363_host_gate_and_hygiene_test.py
     )
     # Keep in sync with every non-ignored #[cfg(feature = "test-fault-hooks")]

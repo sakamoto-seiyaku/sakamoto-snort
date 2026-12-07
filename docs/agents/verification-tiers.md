@@ -54,7 +54,7 @@ bash tests/android/<contract>.sh
 bash tests/run-core-regression.sh --host
 ```
 
-- 覆盖全部离线 Rust workspace 测试、`sakamoto-product-core` 全部非忽略 `test-fault-hooks` 集成测试（含 200ms 真实时钟快速对账测试）、9 个原生 C 测试、8 个 CTest 契约、4 个 Android 静态 shell 契约与 12 个宿主机 Python 契约套件。
+- 覆盖全部离线 Rust workspace 测试、`sakamoto-product-core` 全部非忽略 `test-fault-hooks` 集成测试（含 200ms 真实时钟快速对账测试）、9 个原生 C 测试、8 个 CTest 契约、4 个 Android 静态 shell 契约与 11 个宿主机 Python 契约套件。
 - 60 秒真实墙钟对账长跑保留为显式 `--ignored` 浸泡测试，不阻塞日常 `--host` 门禁，发版或修改时钟对账逻辑时可单独复验：
 
 ```sh

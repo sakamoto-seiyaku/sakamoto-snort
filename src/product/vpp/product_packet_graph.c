@@ -667,7 +667,6 @@ enum
 };
 
 #define PRODUCT_POLICY_VERDICT_ALLOW PRODUCT_POLICY_VERDICT_PASS_NEXT
-#define PRODUCT_PACKET_GRAPH_L4_MAX_PRIORITY UINT32_MAX
 
 typedef struct
 {
@@ -5749,18 +5748,6 @@ product_flow_capacity_cli (vlib_main_t *vm, unformat_input_t *input,
 VLIB_CLI_COMMAND (product_flow_capacity_command, static) = {
   .path = "product flow capacity", .short_help = "product flow capacity <entries-per-worker> (stopped only)",
   .function = product_flow_capacity_cli,
-};
-
-static clib_error_t *
-product_policy_publish_cli (vlib_main_t *vm, unformat_input_t *input,
-                            vlib_cli_command_t *command)
-{
-  (void) vm; (void) input; (void) command;
-  return clib_error_return (0, "retired: use the online Product rule configuration API");
-}
-VLIB_CLI_COMMAND (product_policy_publish_command, static) = {
-  .path = "product policy publish", .short_help = "product policy publish <revision> <hash> <uid> <rule-id>",
-  .function = product_policy_publish_cli, .is_mp_safe = 1,
 };
 
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
