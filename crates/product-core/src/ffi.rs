@@ -1141,58 +1141,71 @@ fn control_argument(message: impl Into<String>) -> sakamoto_control_ipc::Control
     sakamoto_control_ipc::ControlError::new("invalid_argument", message)
 }
 
+#[derive(serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum ControlReplyRef<'a, T: serde::Serialize> {
+    Ok { result: &'a T },
+    Error { error: &'a sakamoto_control_ipc::ControlError },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum StatusControlReply {
+    Ok { result: sakamoto_control_ipc::ControlRuntimeStatus },
+    Error { error: sakamoto_control_ipc::ControlError },
+}
+
+enum DecodedAndroidReply {
+    Status(sakamoto_control_ipc::ControlRuntimeStatus),
+    Raw(serde_json::Value),
+    Error(sakamoto_control_ipc::ControlError),
+}
+
+fn clear_android_status_core_fields(status: &mut sakamoto_control_ipc::ControlRuntimeStatus) {
+    status.core_ready = false;
+    status.adapter_available = false;
+    status.protection_running = false;
+    status.policy_active_revision = None;
+    status.policy_effective_rules = None;
+    status.logical_hits = None;
+    status.actual_drops = None;
+}
+
 fn enrich_android_status_with_slot(
-    result: serde_json::Value,
+    status: &mut sakamoto_control_ipc::ControlRuntimeStatus,
     slot: &Arc<ActiveSessionSlot<ProductCore>>,
-) -> crate::control_server::ControlResult {
-    use crate::control_server::{status_value, update_core_status};
-    use sakamoto_control_ipc::{ControlRuntimeStatus, RuntimeState};
-    let mut status: ControlRuntimeStatus = match serde_json::from_value(result.clone()) {
-        Ok(status) => status,
-        Err(_) => return Ok(result),
-    };
+) {
+    use crate::control_server::update_core_status;
+    use sakamoto_control_ipc::RuntimeState;
     if status.state != RuntimeState::Running || status.generation == 0 {
-        return Ok(result);
+        return;
     }
     let lease = slot.acquire();
     if lease.generation() != Some(status.generation) {
-        return Ok(result);
+        return;
     }
     let Some(core) = lease.core() else {
-        return Ok(result);
+        return;
     };
     let mut guard = match core.lock() {
         Ok(guard) => guard,
         Err(_) => {
-            status.core_ready = false;
-            status.adapter_available = false;
-            status.protection_running = false;
-            status.policy_active_revision = None;
-            status.policy_effective_rules = None;
-            status.logical_hits = None;
-            status.actual_drops = None;
+            clear_android_status_core_fields(status);
             status.error_code = Some("internal_error".into());
             status.error_message = Some("Product Core session lock poisoned".into());
-            return status_value(status);
+            return;
         }
     };
     match guard.query() {
-        Ok(live) => update_core_status(&mut status, &live),
+        Ok(live) => update_core_status(status, &live),
         Err(_) => {
-            status.core_ready = false;
-            status.adapter_available = false;
-            status.protection_running = false;
-            status.policy_active_revision = None;
-            status.policy_effective_rules = None;
-            status.logical_hits = None;
-            status.actual_drops = None;
+            clear_android_status_core_fields(status);
             status.error_code = Some("product_core_query_failed".into());
             status.error_message = Some("Product Core health query failed".into());
         }
     }
     drop(guard);
     drop(lease);
-    status_value(status)
 }
 
 impl ForeignControl {
@@ -1239,6 +1252,63 @@ impl ForeignControl {
             }
         };
 
+        if matches!(action, 1 | 2 | 5) {
+            unsafe extern "C" fn receive_status(out: *mut std::ffi::c_void, bytes: ProductBytes) {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let out = unsafe { &mut *out.cast::<Option<DecodedAndroidReply>>() };
+                    *out = unsafe { control_bytes(bytes) }.and_then(|bytes| {
+                        if let Ok(typed) = serde_json::from_slice::<StatusControlReply>(bytes) {
+                            Some(match typed {
+                                StatusControlReply::Ok { result } => {
+                                    DecodedAndroidReply::Status(result)
+                                }
+                                StatusControlReply::Error { error } => {
+                                    DecodedAndroidReply::Error(error)
+                                }
+                            })
+                        } else {
+                            serde_json::from_slice::<ControlResponse>(bytes).ok().map(
+                                |response| match response {
+                                    ControlResponse::Ok { result } => {
+                                        DecodedAndroidReply::Raw(result)
+                                    }
+                                    ControlResponse::Error { error } => {
+                                        DecodedAndroidReply::Error(error)
+                                    }
+                                },
+                            )
+                        }
+                    });
+                }));
+            }
+            let mut reply: Option<DecodedAndroidReply> = None;
+            unsafe {
+                (self.call)(
+                    self.owner,
+                    action,
+                    profile,
+                    ProductBytes {
+                        data: std::ptr::null(),
+                        length: 0,
+                    },
+                    receive_status,
+                    (&mut reply as *mut Option<DecodedAndroidReply>).cast(),
+                );
+            }
+            return match reply {
+                Some(DecodedAndroidReply::Status(mut status)) => {
+                    enrich_android_status_with_slot(&mut status, &self.slot);
+                    crate::control_server::status_value(status)
+                }
+                Some(DecodedAndroidReply::Raw(result)) => Ok(result),
+                Some(DecodedAndroidReply::Error(error)) => Err(error),
+                None => Err(ControlError::new(
+                    "android_dispatch_failed",
+                    "RuntimeService returned no valid control result",
+                )),
+            };
+        }
+
         unsafe extern "C" fn receive(out: *mut std::ffi::c_void, bytes: ProductBytes) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let out = unsafe { &mut *out.cast::<Option<ControlResponse>>() };
@@ -1261,13 +1331,7 @@ impl ForeignControl {
             );
         }
         match reply {
-            Some(ControlResponse::Ok { result }) => {
-                if matches!(action, 1 | 2 | 5) {
-                    enrich_android_status_with_slot(result, &self.slot)
-                } else {
-                    Ok(result)
-                }
-            }
+            Some(ControlResponse::Ok { result }) => Ok(result),
             Some(ControlResponse::Error { error }) => Err(error),
             None => Err(ControlError::new(
                 "android_dispatch_failed",
@@ -1470,10 +1534,9 @@ pub unsafe extern "C" fn sakamoto_product_control_status(
     sink: ControlReplySink,
     sink_context: *mut std::ffi::c_void,
 ) {
-    use crate::control_server::status_value;
-    use sakamoto_control_ipc::{ControlError, ControlResponse};
+    use sakamoto_control_ipc::ControlError;
     let encoded = catch_unwind(AssertUnwindSafe(|| {
-        let project = || {
+        let project = || -> Result<sakamoto_control_ipc::ControlRuntimeStatus, ControlError> {
             if meta.is_null() {
                 return Err(control_argument("missing status metadata"));
             }
@@ -1503,7 +1566,7 @@ pub unsafe extern "C" fn sakamoto_product_control_status(
                 };
                 core.query().ok()
             };
-            let status = project_android_status(
+            project_android_status(
                 &profile,
                 &state,
                 meta.generation,
@@ -1512,10 +1575,12 @@ pub unsafe extern "C" fn sakamoto_product_control_status(
                 error_code,
                 error_message,
                 core_status.as_ref(),
-            )?;
-            status_value(status)
+            )
         };
-        serde_json::to_vec(&ControlResponse::from(project()))
+        match project() {
+            Ok(status) => serde_json::to_vec(&ControlReplyRef::Ok { result: &status }),
+            Err(error) => serde_json::to_vec(&ControlReplyRef::<()>::Error { error: &error }),
+        }
     }));
     emit_control_reply(encoded, sink, sink_context);
 }
@@ -1971,5 +2036,193 @@ mod control_status_tests {
             drop(Box::from_raw(calls));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrich_android_status_with_slot_handles_edge_cases_in_place() {
+        let base_running = |generation: u64| ControlRuntimeStatus {
+            platform: Platform::Android,
+            profile: RuntimeProfile::Root,
+            state: RuntimeState::Running,
+            generation,
+            health: "running".into(),
+            core_ready: true,
+            adapter_available: true,
+            protection_running: true,
+            policy_active_revision: Some(5),
+            policy_effective_rules: Some(8),
+            logical_hits: Some(10),
+            actual_drops: Some(2),
+            error_code: None,
+            error_message: None,
+        };
+
+        let slot = ActiveSessionSlot::<ProductCore>::new(PathBuf::from("/tmp/unused.json"));
+
+        // 1. Detached slot leaves running status untouched.
+        let mut s = base_running(7);
+        enrich_android_status_with_slot(&mut s, &slot);
+        assert_eq!(s, base_running(7));
+
+        // 2. Non-running state or generation == 0 skips slot lookup.
+        let core = Arc::new(Mutex::new(ProductCore::disconnected_for_test(7)));
+        slot.attach(Arc::clone(&core), 7, None);
+
+        let mut stopped = base_running(7);
+        stopped.state = RuntimeState::Stopped;
+        let expected_stopped = stopped.clone();
+        enrich_android_status_with_slot(&mut stopped, &slot);
+        assert_eq!(stopped, expected_stopped);
+
+        let mut zero_gen = base_running(0);
+        let expected_zero = zero_gen.clone();
+        enrich_android_status_with_slot(&mut zero_gen, &slot);
+        assert_eq!(zero_gen, expected_zero);
+
+        // 3. Cross-generation mismatch leaves status untouched.
+        let mut stale = base_running(8);
+        enrich_android_status_with_slot(&mut stale, &slot);
+        assert_eq!(stale, base_running(8));
+
+        // 4. Matching generation with failing live query clears core fields & sets product_core_query_failed.
+        let mut live_err = base_running(7);
+        enrich_android_status_with_slot(&mut live_err, &slot);
+        assert!(!live_err.core_ready);
+        assert!(!live_err.adapter_available);
+        assert!(!live_err.protection_running);
+        assert_eq!(live_err.policy_active_revision, None);
+        assert_eq!(live_err.policy_effective_rules, None);
+        assert_eq!(live_err.logical_hits, None);
+        assert_eq!(live_err.actual_drops, None);
+        assert_eq!(live_err.error_code.as_deref(), Some("product_core_query_failed"));
+
+        // 5. Poisoned session lock clears core fields & sets internal_error.
+        let poisoned = Arc::new(Mutex::new(ProductCore::disconnected_for_test(9)));
+        let poisoned_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_clone.lock().unwrap();
+            panic!("poison test mutex");
+        })
+        .join();
+        slot.attach(poisoned, 9, None);
+
+        let mut poisoned_status = base_running(9);
+        enrich_android_status_with_slot(&mut poisoned_status, &slot);
+        assert!(!poisoned_status.core_ready);
+        assert!(!poisoned_status.protection_running);
+        assert_eq!(poisoned_status.policy_active_revision, None);
+        assert_eq!(poisoned_status.error_code.as_deref(), Some("internal_error"));
+
+        slot.detach();
+    }
+
+    #[test]
+    fn control_status_ffi_and_foreign_dispatch_preserve_wire_format_and_raw_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn capture(out: *mut std::ffi::c_void, bytes: ProductBytes) {
+            let slot = unsafe { &mut *out.cast::<Vec<u8>>() };
+            let slice = unsafe { std::slice::from_raw_parts(bytes.data, bytes.length as usize) };
+            slot.extend_from_slice(slice);
+        }
+
+        // 1. Direct error serialization via ControlReplyRef when meta is null.
+        let mut raw = Vec::new();
+        unsafe {
+            sakamoto_product_control_status(
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                capture,
+                (&mut raw as *mut Vec<u8>).cast(),
+            );
+        }
+        let resp: ControlResponse = serde_json::from_slice(&raw).expect("valid error reply");
+        assert!(matches!(resp, ControlResponse::Error { ref error } if error.code == "invalid_argument"));
+
+        // 2. ForeignControl::dispatch handles typed status enrichment AND raw non-status JSON fallback.
+        struct MockState {
+            calls: AtomicUsize,
+            payload: String,
+        }
+
+        unsafe extern "C" fn mock_cb(
+            owner: *mut std::ffi::c_void,
+            _action: u32,
+            _profile: u32,
+            _request: ProductBytes,
+            sink: ControlReplySink,
+            sink_ctx: *mut std::ffi::c_void,
+        ) {
+            let state = unsafe { &*owner.cast::<MockState>() };
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            let bytes = state.payload.as_bytes();
+            unsafe {
+                sink(
+                    sink_ctx,
+                    ProductBytes {
+                        data: bytes.as_ptr(),
+                        length: bytes.len() as u32,
+                    },
+                );
+            }
+        }
+
+        let slot = ActiveSessionSlot::<ProductCore>::new(PathBuf::from("/tmp/unused.json"));
+        slot.attach(Arc::new(Mutex::new(ProductCore::disconnected_for_test(12))), 12, None);
+
+        // Typed status reply -> enriched in place (live query fails on disconnected core)
+        let running_status = ControlRuntimeStatus {
+            platform: Platform::Android,
+            profile: RuntimeProfile::Root,
+            state: RuntimeState::Running,
+            generation: 12,
+            health: "running".into(),
+            core_ready: true,
+            adapter_available: true,
+            protection_running: true,
+            policy_active_revision: Some(3),
+            policy_effective_rules: Some(4),
+            logical_hits: Some(5),
+            actual_drops: Some(1),
+            error_code: None,
+            error_message: None,
+        };
+        let typed_state = Box::new(MockState {
+            calls: AtomicUsize::new(0),
+            payload: serde_json::to_string(&ControlReplyRef::Ok {
+                result: &running_status,
+            })
+            .unwrap(),
+        });
+        let foreign = ForeignControl {
+            owner: (&*typed_state as *const MockState as *mut MockState).cast(),
+            call: mock_cb,
+            slot: Arc::clone(&slot),
+        };
+        let enriched = foreign
+            .dispatch(sakamoto_control_ipc::ControlRequest::Status)
+            .expect("status dispatch succeeds");
+        assert_eq!(typed_state.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(enriched["error_code"], "product_core_query_failed");
+        assert_eq!(enriched["core_ready"], false);
+
+        // Non-status raw JSON payload on action=1 falls back to Value cleanly
+        let raw_state = Box::new(MockState {
+            calls: AtomicUsize::new(0),
+            payload: r#"{"outcome":"ok","result":{"custom":"passthrough"}}"#.into(),
+        });
+        let foreign_raw = ForeignControl {
+            owner: (&*raw_state as *const MockState as *mut MockState).cast(),
+            call: mock_cb,
+            slot: Arc::clone(&slot),
+        };
+        let passthrough = foreign_raw
+            .dispatch(sakamoto_control_ipc::ControlRequest::Status)
+            .expect("raw fallback succeeds");
+        assert_eq!(raw_state.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(passthrough, serde_json::json!({"custom": "passthrough"}));
+
+        slot.detach();
     }
 }

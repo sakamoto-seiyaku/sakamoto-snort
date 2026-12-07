@@ -551,3 +551,106 @@ pub fn run(args: impl IntoIterator<Item = String>) -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sakamoto_product_core::observation::FlowRecord;
+    use sakamoto_product_core::observation_store::ObservationStore;
+
+    fn test_options(store: PathBuf) -> Options {
+        Options {
+            socket: store.with_extension("sock"),
+            vpp: None,
+            generation: Some(1),
+            store,
+            uids: vec![],
+            ready: None,
+            start: None,
+            stop: None,
+        }
+    }
+
+    fn seed_saved_store(path: &Path) {
+        let mut db = ObservationStore::open(path).expect("open store");
+        db.consume(
+            &[FlowRecord {
+                generation: 11,
+                slot: 2,
+                incarnation: 1,
+                sequence: 1,
+                activity_utc_us: 1_700_000_000_000_000,
+                first_seen: 1,
+                last_seen: 1,
+                packets: [5, 3],
+                bytes: [640, 320],
+                ended: true,
+                ..Default::default()
+            }],
+            1_700_000_000_000_000,
+        )
+        .expect("consume flow");
+        db.flush().expect("flush store");
+    }
+
+    #[test]
+    fn linux_backend_offline_observations_reads_saved_store() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-linux-ctrl-offline-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let store = root.join("overall.json");
+        seed_saved_store(&store);
+
+        let mut backend = LinuxBackend::new(&test_options(store));
+        let reply = backend
+            .management(ControlRequest::Observations(
+                sakamoto_control_ipc::ObservationsQueryParams { cursor: 0 },
+            ))
+            .expect("offline observations");
+        assert_eq!(reply["capture_state"], "stopped");
+        assert_eq!(reply["consumer"]["persistent"]["packets"], serde_json::json!([5, 3]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "test-fault-hooks")]
+    #[test]
+    fn linux_backend_disconnect_falls_back_to_saved_observations_for_zero_and_nonzero_cursor() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-linux-ctrl-fallback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let store = root.join("overall.json");
+        seed_saved_store(&store);
+
+        for cursor in [0u32, 64u32] {
+            let mut backend = LinuxBackend::new(&test_options(store.clone()));
+            backend.state.state = RuntimeState::Running;
+            backend.core = Some(ProductCore::disconnected_for_test(11));
+
+            let reply = backend
+                .management(ControlRequest::Observations(
+                    sakamoto_control_ipc::ObservationsQueryParams { cursor },
+                ))
+                .expect("disconnect fallback returns saved observations");
+            assert_eq!(reply["capture_state"], "stopped");
+            assert_eq!(
+                reply["consumer"]["persistent"]["packets"],
+                serde_json::json!([5, 3])
+            );
+            assert!(backend.core.is_none(), "failed session must be retired");
+            assert_eq!(backend.state.state, RuntimeState::Error);
+            assert_eq!(
+                backend.state.error_code.as_deref(),
+                Some("product_core_query_failed")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

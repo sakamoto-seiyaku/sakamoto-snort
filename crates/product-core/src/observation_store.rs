@@ -1704,6 +1704,15 @@ impl ObservationStore {
                 meta: serde_json::from_slice(&meta).map_err(|e| e.to_string())?,
                 ..State::default()
             };
+            if state.meta.schema != 1 {
+                return Err("observation_store_schema".into());
+            }
+            let check_capacity = |len: usize, limit: usize| -> Result<(), String> {
+                if len > limit {
+                    return Err("observation_state_capacity".into());
+                }
+                Ok(())
+            };
             let mut statement = db
                 .prepare("SELECT kind,key,value FROM observation WHERE kind<>0")
                 .map_err(|e| e.to_string())?;
@@ -1718,85 +1727,99 @@ impl ObservationStore {
                             key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.baselines.len(), MAX_BASELINES)?;
                     }
                     2 => {
                         state.recent.insert(
                             key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.recent.len(), MAX_RECENT)?;
                     }
                     3 => {
                         state.minutes.insert(
                             key.parse::<u64>().map_err(|e| e.to_string())?,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.minutes.len(), MAX_MINUTES)?;
                     }
                     4 => {
                         state.applications.insert(
                             key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.applications.len(), MAX_EFFECT_WINDOWS)?;
                     }
                     5 => {
                         state.rules.insert(
                             key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.rules.len(), MAX_EFFECT_WINDOWS)?;
                     }
                     6 => {
                         state.unknown_minutes.insert(
                             key.parse::<u64>().map_err(|e| e.to_string())?,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.unknown_minutes.len(), MAX_MINUTES)?;
                     }
                     7 => {
                         state.protocols.insert(
                             key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.protocols.len(), MAX_PROTOCOL_WINDOWS)?;
                     }
                     8 => {
                         state.rule_names.insert(
                             key.parse::<u64>().map_err(|e| e.to_string())?,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
                         );
+                        check_capacity(state.rule_names.len(), MAX_RULE_NAMES)?;
                     }
                     9 | 14 => {
                         let target = if kind == 9 { &mut state.hours } else { &mut state.days };
                         target.totals.insert(key.parse::<u64>().map_err(|e| e.to_string())?,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+                        check_capacity(target.totals.len(), MAX_MINUTES)?;
                     }
                     10 | 15 => {
                         let target = if kind == 10 { &mut state.hours } else { &mut state.days };
                         target.applications.insert(key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+                        check_capacity(target.applications.len(), MAX_EFFECT_WINDOWS)?;
                     }
                     11 | 16 => {
                         let target = if kind == 11 { &mut state.hours } else { &mut state.days };
                         target.rules.insert(key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+                        check_capacity(target.rules.len(), MAX_EFFECT_WINDOWS)?;
                     }
                     12 | 17 => {
                         let target = if kind == 12 { &mut state.hours } else { &mut state.days };
                         target.unknown.insert(key.parse::<u64>().map_err(|e| e.to_string())?,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+                        check_capacity(target.unknown.len(), MAX_MINUTES)?;
                     }
                     13 | 18 => {
                         let target = if kind == 13 { &mut state.hours } else { &mut state.days };
                         target.protocols.insert(key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+                        check_capacity(target.protocols.len(), MAX_PROTOCOL_WINDOWS)?;
                     }
                     19 => {
                         state.end_markers.insert(key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+                        check_capacity(state.end_markers.len(), MAX_END_MARKERS)?;
                     }
                     20 => {
                         state.dns.insert(key,
                             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+                        check_capacity(state.dns.len(), MAX_DNS_RECENT)?;
                     }
                     _ => return Err("observation_store_schema".into()),
                 }
-                Self::validate_bounds(&state)?;
             }
             state
         } else {
@@ -3213,43 +3236,80 @@ impl ObservationStore {
         let keyword = keyword_raw.to_ascii_lowercase();
         let now = self.state.meta.retention_watermark_us;
 
-        let mut matched = Vec::new();
-        match params.kind {
+        let (total, end, items): (usize, usize, Vec<ActivityItem>) = match params.kind {
             ActivityKind::Connections => {
-                let mut rows: Vec<_> = self.state.recent.iter().collect();
-                rows.sort_unstable_by_key(|(key, row)| (
-                    self.detail_age(
-                        row.first_end_us.unwrap_or(now),
-                        row.first_end_clock.as_ref(),
-                        now,
-                    ),
-                    std::cmp::Reverse(*key),
-                ));
-                for (key, baseline) in rows {
-                    let item = self.flow_activity_item(key, baseline);
-                    if activity_matches(&item, &keyword) {
-                        matched.push(item);
+                let mut rows: Vec<(u64, std::cmp::Reverse<&str>, &Baseline)> = if keyword.is_empty()
+                {
+                    let mut all = Vec::with_capacity(self.state.recent.len());
+                    for (key, row) in &self.state.recent {
+                        let age = self.detail_age(
+                            row.first_end_us.unwrap_or(now),
+                            row.first_end_clock.as_ref(),
+                            now,
+                        );
+                        all.push((age, std::cmp::Reverse(key.as_str()), row));
                     }
-                }
+                    all
+                } else {
+                    self.state
+                        .recent
+                        .iter()
+                        .filter(|(_, row)| self.flow_matches_keyword(row, &keyword))
+                        .map(|(key, row)| {
+                            let age = self.detail_age(
+                                row.first_end_us.unwrap_or(now),
+                                row.first_end_clock.as_ref(),
+                                now,
+                            );
+                            (age, std::cmp::Reverse(key.as_str()), row)
+                        })
+                        .collect()
+                };
+                let (total, start, end) = select_activity_page(&mut rows, params.offset, limit);
+                let items = rows[start..end]
+                    .iter()
+                    .map(|(_, std::cmp::Reverse(key), baseline)| {
+                        self.flow_activity_item(key, baseline)
+                    })
+                    .collect();
+                (total, end, items)
             }
             ActivityKind::Dns => {
-                let mut rows: Vec<_> = self.state.dns.iter().collect();
-                rows.sort_unstable_by_key(|(key, row)| (
-                    self.detail_age(row.received_us, row.received_clock.as_ref(), now),
-                    std::cmp::Reverse(*key),
-                ));
-                for (key, stored) in rows {
-                    let item = dns_activity_item(key, stored);
-                    if activity_matches(&item, &keyword) {
-                        matched.push(item);
-                    }
-                }
+                let mut rows: Vec<(u64, std::cmp::Reverse<&str>, &DnsStored)> =
+                    if keyword.is_empty() {
+                        let mut all = Vec::with_capacity(self.state.dns.len());
+                        for (key, row) in &self.state.dns {
+                            let age = self.detail_age(
+                                row.received_us,
+                                row.received_clock.as_ref(),
+                                now,
+                            );
+                            all.push((age, std::cmp::Reverse(key.as_str()), row));
+                        }
+                        all
+                    } else {
+                        self.state
+                            .dns
+                            .iter()
+                            .filter(|(_, row)| dns_matches_keyword(row, &keyword))
+                            .map(|(key, row)| {
+                                let age = self.detail_age(
+                                    row.received_us,
+                                    row.received_clock.as_ref(),
+                                    now,
+                                );
+                                (age, std::cmp::Reverse(key.as_str()), row)
+                            })
+                            .collect()
+                    };
+                let (total, start, end) = select_activity_page(&mut rows, params.offset, limit);
+                let items = rows[start..end]
+                    .iter()
+                    .map(|(_, std::cmp::Reverse(key), stored)| dns_activity_item(key, stored))
+                    .collect();
+                (total, end, items)
             }
-        }
-        let total = matched.len();
-        let start = params.offset.min(total);
-        let end = start.saturating_add(limit).min(total);
-        let items: Vec<ActivityItem> = matched.into_iter().skip(start).take(end - start).collect();
+        };
         ActivityPageResponse {
             schema: 1,
             source: source.to_owned(),
@@ -3264,38 +3324,13 @@ impl ObservationStore {
         }
     }
 
-    fn flow_activity_item(
-        &self,
-        key: &str,
-        baseline: &Baseline,
-    ) -> sakamoto_control_ipc::ActivityItem {
-        let rec = &baseline.record;
-        let (src_ip, dst_ip) = format_flow_endpoints(rec.family, &rec.addresses);
-        let domain = rec.target_names.as_ref().and_then(|tn| {
-            tn.denied.name.as_deref()
-                .or(tn.sni.name.as_deref())
-                .or(tn.request.name.as_deref())
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-        });
-        let primary_attr = if rec.attribution[0].valid {
-            Some(&rec.attribution[0])
-        } else if rec.attribution[1].valid {
-            Some(&rec.attribution[1])
-        } else {
-            None
-        };
-        let action_code = if rec.blocked {
-            2
-        } else {
-            primary_attr.map_or(0, |a| a.actual_action)
-        };
-        let rule_name = primary_attr
+    fn flow_rule_name<'a>(&'a self, rec: &'a FlowRecord) -> Option<&'a str> {
+        flow_primary_attribution(rec)
             .and_then(|a| {
                 if !a.name.is_empty() {
-                    Some(a.name.clone())
+                    Some(a.name.as_str())
                 } else if a.winner != 0 {
-                    self.state.rule_names.get(&a.winner).and_then(Clone::clone)
+                    self.state.rule_names.get(&a.winner).and_then(Option::as_deref)
                 } else {
                     None
                 }
@@ -3304,8 +3339,47 @@ impl ObservationStore {
                 rec.target_names
                     .as_ref()
                     .filter(|tn| tn.denied_rule.valid && !tn.denied_rule.name.is_empty())
-                    .map(|tn| tn.denied_rule.name.clone())
-            });
+                    .map(|tn| tn.denied_rule.name.as_str())
+            })
+    }
+
+    fn flow_matches_keyword(&self, baseline: &Baseline, keyword: &str) -> bool {
+        let rec = &baseline.record;
+        let proto = protocol_keyword(rec.protocol);
+        if !proto.is_empty() && proto.contains(keyword) {
+            return true;
+        }
+        if action_label_lower(flow_action_code(rec)).contains(keyword) {
+            return true;
+        }
+        if flow_domain(rec).is_some_and(|d| contains_ascii_lower(d, keyword)) {
+            return true;
+        }
+        if self
+            .flow_rule_name(rec)
+            .is_some_and(|r| contains_ascii_lower(r, keyword))
+        {
+            return true;
+        }
+        if u32_contains(u32::from(rec.ports[0]), keyword)
+            || u32_contains(u32::from(rec.ports[1]), keyword)
+            || u32_contains(rec.uid, keyword)
+        {
+            return true;
+        }
+        flow_endpoints_match(rec.family, &rec.addresses, keyword)
+    }
+
+    fn flow_activity_item(
+        &self,
+        key: &str,
+        baseline: &Baseline,
+    ) -> sakamoto_control_ipc::ActivityItem {
+        let rec = &baseline.record;
+        let (src_ip, dst_ip) = format_flow_endpoints(rec.family, &rec.addresses);
+        let domain = flow_domain(rec).map(str::to_owned);
+        let action_code = flow_action_code(rec);
+        let rule_name = self.flow_rule_name(rec).map(str::to_owned);
         sakamoto_control_ipc::ActivityItem {
             id: key.to_owned(),
             kind: sakamoto_control_ipc::ActivityKind::Connections,
@@ -3328,6 +3402,195 @@ impl ObservationStore {
             bytes: rec.bytes,
         }
     }
+}
+
+fn select_activity_page<'a, T>(
+    rows: &mut [(u64, std::cmp::Reverse<&'a str>, &'a T)],
+    offset: usize,
+    limit: usize,
+) -> (usize, usize, usize) {
+    let total = rows.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    if start < end {
+        let cmp = |a: &(u64, std::cmp::Reverse<&str>, &T),
+                   b: &(u64, std::cmp::Reverse<&str>, &T)| (a.0, a.1).cmp(&(b.0, b.1));
+        if end < total {
+            rows.select_nth_unstable_by(end, cmp);
+        }
+        let window = &mut rows[..end];
+        if start > 0 {
+            window.select_nth_unstable_by(start, cmp);
+        }
+        window[start..].sort_unstable_by(cmp);
+    }
+    (total, start, end)
+}
+
+fn flow_primary_attribution(rec: &FlowRecord) -> Option<&Attribution> {
+    if rec.attribution[0].valid {
+        Some(&rec.attribution[0])
+    } else if rec.attribution[1].valid {
+        Some(&rec.attribution[1])
+    } else {
+        None
+    }
+}
+
+fn flow_domain(rec: &FlowRecord) -> Option<&str> {
+    rec.target_names.as_ref().and_then(|tn| {
+        tn.denied
+            .name
+            .as_deref()
+            .or(tn.sni.name.as_deref())
+            .or(tn.request.name.as_deref())
+            .filter(|name| !name.is_empty())
+    })
+}
+
+fn flow_action_code(rec: &FlowRecord) -> u8 {
+    if rec.blocked {
+        2
+    } else {
+        flow_primary_attribution(rec).map_or(0, |a| a.actual_action)
+    }
+}
+
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+fn contains_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
+fn u32_contains(value: u32, needle: &str) -> bool {
+    use std::fmt::Write;
+    let mut buf = StackBuf::<16>::new();
+    let _ = write!(&mut buf, "{value}");
+    buf.as_str().contains(needle)
+}
+
+fn ipv4_contains(octets: [u8; 4], needle: &str) -> bool {
+    use std::fmt::Write;
+    let mut buf = StackBuf::<16>::new();
+    let _ = write!(
+        &mut buf,
+        "{}",
+        std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3])
+    );
+    buf.as_str().contains(needle)
+}
+
+fn ipv6_contains(octets: [u8; 16], needle_lower: &str) -> bool {
+    use std::fmt::Write;
+    let mut buf = StackBuf::<64>::new();
+    let _ = write!(&mut buf, "{}", std::net::Ipv6Addr::from(octets));
+    contains_ascii_lower(buf.as_str(), needle_lower)
+}
+
+fn flow_endpoints_match(family: u8, addresses: &[u8], keyword: &str) -> bool {
+    match family {
+        4 if addresses.len() >= 8 => {
+            ipv4_contains([addresses[0], addresses[1], addresses[2], addresses[3]], keyword)
+                || ipv4_contains([addresses[4], addresses[5], addresses[6], addresses[7]], keyword)
+        }
+        6 if addresses.len() >= 32 => {
+            let src: [u8; 16] = addresses[0..16].try_into().unwrap();
+            let dst: [u8; 16] = addresses[16..32].try_into().unwrap();
+            ipv6_contains(src, keyword) || ipv6_contains(dst, keyword)
+        }
+        _ => false,
+    }
+}
+
+fn dns_ip_matches(family: u8, addr: &[u8; 16], keyword: &str) -> bool {
+    match family {
+        4 => ipv4_contains([addr[0], addr[1], addr[2], addr[3]], keyword),
+        6 => ipv6_contains(*addr, keyword),
+        _ => false,
+    }
+}
+
+fn protocol_keyword(protocol: u8) -> &'static str {
+    match protocol {
+        6 => "tcp",
+        17 => "udp",
+        1 => "icmp",
+        58 => "icmpv6",
+        _ => "",
+    }
+}
+
+fn action_label_lower(action: u8) -> &'static str {
+    match action {
+        1 => "allow",
+        2 => "drop",
+        _ => "observe",
+    }
+}
+
+fn dns_matches_keyword(stored: &DnsStored, keyword: &str) -> bool {
+    let rec = &stored.record;
+    let proto = protocol_keyword(rec.protocol);
+    if !proto.is_empty() && proto.contains(keyword) {
+        return true;
+    }
+    if action_label_lower(rec.actual_action).contains(keyword) {
+        return true;
+    }
+    if !rec.name.is_empty() && contains_ascii_lower(&rec.name, keyword) {
+        return true;
+    }
+    if !rec.rule_name.is_empty() && contains_ascii_lower(&rec.rule_name, keyword) {
+        return true;
+    }
+    if u32_contains(u32::from(rec.source_port), keyword)
+        || u32_contains(u32::from(rec.resolver_port), keyword)
+        || u32_contains(rec.uid, keyword)
+    {
+        return true;
+    }
+    dns_ip_matches(rec.family, &rec.source_address, keyword)
+        || dns_ip_matches(rec.family, &rec.resolver_address, keyword)
 }
 
 fn format_flow_endpoints(family: u8, addresses: &[u8]) -> (String, String) {
@@ -3396,6 +3659,7 @@ fn dns_activity_item(key: &str, stored: &DnsStored) -> sakamoto_control_ipc::Act
     }
 }
 
+#[cfg(test)]
 fn activity_matches(item: &sakamoto_control_ipc::ActivityItem, keyword: &str) -> bool {
     if keyword.is_empty() {
         return true;
@@ -3944,6 +4208,465 @@ mod tests {
         assert_eq!(empty["source"], "unavailable");
         assert_eq!(empty["total"], 0);
         assert_eq!(empty["items"].as_array().unwrap().len(), 0);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn open_mode_rejects_bad_schema_and_over_capacity_rows_early() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-obs-open-bounds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Bad schema version in meta row rejected immediately.
+        let bad_schema = root.join("bad-schema.json");
+        {
+            let mut store = ObservationStore::open(&bad_schema).unwrap();
+            store.flush().unwrap();
+            store.close().unwrap();
+        }
+        {
+            let db = rusqlite::Connection::open(bad_schema.with_extension("sqlite3")).unwrap();
+            let mut meta = State::default().meta;
+            meta.schema = 99;
+            let updated = db
+                .execute(
+                    "UPDATE observation SET value=?1 WHERE kind=0 AND key=''",
+                    rusqlite::params![serde_json::to_vec(&meta).unwrap()],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+        let err = ObservationStore::open_mode(&bad_schema, None, true)
+            .err()
+            .expect("bad schema must fail");
+        assert_eq!(err, "observation_store_schema");
+
+        // 2. Over-capacity DNS container rejected early during row loading.
+        let over_cap = root.join("over-cap.json");
+        {
+            let mut store = ObservationStore::open(&over_cap).unwrap();
+            store.flush().unwrap();
+            store.close().unwrap();
+        }
+        {
+            let mut db = rusqlite::Connection::open(over_cap.with_extension("sqlite3")).unwrap();
+            let tx = db.transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO observation(kind,key,value) VALUES (20, ?1, ?2)")
+                .unwrap();
+            let encoded = serde_json::to_vec(&DnsStored {
+                record: DnsRecord::default(),
+                received_us: 1_700_000_000_000_000,
+                received_clock: None,
+            })
+            .unwrap();
+            for i in 0..=MAX_DNS_RECENT {
+                stmt.execute(rusqlite::params![format!("dns-{i:05}"), &encoded])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let err = ObservationStore::open_mode(&over_cap, None, true)
+            .err()
+            .expect("over-capacity DNS table must fail");
+        assert_eq!(err, "observation_state_capacity");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality() {
+        use crate::observation::TargetNames;
+        use sakamoto_control_ipc::{ActivityItem, ActivityKind, ActivityPageParams};
+
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-obs-activity-fastpath-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("overall.json");
+        let base_us = 1_700_200_000_000_000u64;
+
+        let mut store = ObservationStore::open(&path).unwrap();
+        store
+            .state
+            .rule_names
+            .insert(70001, Some("CatalogLookupRule".into()));
+        store.dirty.rule_names.insert(70001);
+
+        // Seed 1: same-timestamp tie-breaking + rule_name fallback + IPv6 + UTF-8 + protocols
+        let mut special_flows = Vec::new();
+        for i in 0..12u32 {
+            let mut tn = TargetNames {
+                available: true,
+                ..Default::default()
+            };
+            match i % 3 {
+                0 => {
+                    tn.denied.name = Some(format!("DenyHost-{i}.Example"));
+                    tn.sni.name = Some("ignored-sni.example".into());
+                }
+                1 => {
+                    tn.sni.name = Some(format!("SniHost-{i}.Example"));
+                }
+                _ => {
+                    tn.request.name = Some(format!("ReqHost-{i}.测试.Example"));
+                }
+            }
+            if i == 2 {
+                tn.denied_rule.valid = true;
+                tn.denied_rule.name = "DeniedTargetFallback".into();
+            }
+            let (family, addresses) = if i % 2 == 0 {
+                (
+                    6u8,
+                    vec![
+                        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (i + 1) as u8,
+                        0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, (i + 1) as u8,
+                    ],
+                )
+            } else {
+                (4u8, vec![10, 20, 30, (i + 1) as u8, 198, 51, 100, (i + 1) as u8])
+            };
+            let protocol = match i % 4 {
+                0 => 6,
+                1 => 17,
+                2 => 1,
+                _ => 58,
+            };
+            let attr = match i {
+                0 => Attribution {
+                    valid: true,
+                    segment: 1,
+                    activity_utc_us: base_us,
+                    policy_generation: 9,
+                    policy_revision: 1,
+                    policy_hash: 7,
+                    uid: 20000 + i,
+                    winner: 70001,
+                    name: String::new(), // triggers state.rule_names lookup
+                    declared_action: 1,
+                    actual_action: 1,
+                    ..Default::default()
+                },
+                2 => Attribution::default(), // triggers target_names.denied_rule fallback
+                _ => Attribution {
+                    valid: true,
+                    segment: 1,
+                    activity_utc_us: base_us,
+                    policy_generation: 9,
+                    policy_revision: 1,
+                    policy_hash: 7,
+                    uid: 20000 + i,
+                    winner: 80000 + u64::from(i),
+                    name: format!("DirectRule-{i}"),
+                    declared_action: if i % 3 == 0 { 2 } else { 1 },
+                    actual_action: if i % 3 == 0 { 2 } else { 1 },
+                    ..Default::default()
+                },
+            };
+            special_flows.push(FlowRecord {
+                generation: 9,
+                owner: 0,
+                slot: i + 1,
+                incarnation: 1,
+                sequence: u64::from(i) + 1,
+                first_seen: 10,
+                last_seen: 20,
+                activity_utc_us: base_us, // identical timestamp for tie-breaking!
+                ended: true,
+                blocked: i == 2,
+                uid: 20000 + i,
+                network: 1,
+                family,
+                protocol,
+                ports: [31000 + i as u16, 8443 + i as u16],
+                addresses,
+                attribution: [attr, Attribution::default()],
+                target_names: Some(tn),
+                ..Default::default()
+            });
+        }
+        store.consume(&special_flows, base_us).unwrap();
+
+        // Seed 2: high-cardinality connections (2,200) and DNS (600) with shared timestamps
+        let bulk_flows: Vec<FlowRecord> = (0..2200u32)
+            .map(|i| {
+                let mut tn = TargetNames {
+                    available: true,
+                    ..Default::default()
+                };
+                tn.sni.name = Some(if i % 11 == 0 {
+                    format!("needle-{i}.bulk.example")
+                } else {
+                    format!("bulk-{i}.service.example")
+                });
+                FlowRecord {
+                    generation: 9,
+                    owner: 1,
+                    slot: 100 + i,
+                    incarnation: 2,
+                    sequence: 1000 + u64::from(i),
+                    first_seen: 1,
+                    last_seen: 2,
+                    activity_utc_us: base_us - u64::from(i / 8) * 1000,
+                    ended: true,
+                    uid: 30000 + (i % 50),
+                    network: 1,
+                    family: 4,
+                    protocol: if i % 2 == 0 { 6 } else { 17 },
+                    ports: [41000 + (i % 5000) as u16, 443],
+                    addresses: vec![10, 1, (i / 256) as u8, (i % 256) as u8, 93, 184, 216, 34],
+                    attribution: [
+                        Attribution {
+                            valid: true,
+                            segment: 1,
+                            activity_utc_us: base_us - u64::from(i / 8) * 1000,
+                            policy_generation: 9,
+                            policy_revision: 1,
+                            policy_hash: 7,
+                            uid: 30000 + (i % 50),
+                            winner: 90000 + u64::from(i % 7),
+                            name: format!("BulkRule-{}", i % 7),
+                            declared_action: if i % 9 == 0 { 2 } else { 1 },
+                            actual_action: if i % 9 == 0 { 2 } else { 1 },
+                            ..Default::default()
+                        },
+                        Attribution::default(),
+                    ],
+                    target_names: Some(tn),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        store.consume(&bulk_flows, base_us + 10_000).unwrap();
+
+        let bulk_dns: Vec<DnsRecord> = (0..600u32)
+            .map(|i| DnsRecord {
+                generation: 9,
+                owner: 0,
+                token: u64::from(i) + 1,
+                activity_utc_us: base_us - u64::from(i / 5) * 1000,
+                uid: 40000 + (i % 10),
+                network: 1,
+                slot: u32::MAX,
+                id: i as u16,
+                qtype: 28,
+                qclass: 1,
+                source_port: 51000 + i as u16,
+                resolver_port: 53,
+                family: if i % 3 == 0 { 6 } else { 4 },
+                protocol: 17,
+                direction: 3,
+                actual_action: if i % 5 == 0 { 2 } else { 1 },
+                domain_available: true,
+                stage: 1,
+                source_address: if i % 3 == 0 {
+                    [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]
+                } else {
+                    [10, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                },
+                resolver_address: if i % 3 == 0 {
+                    [0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]
+                } else {
+                    [8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                },
+                rule_name: if i % 5 == 0 {
+                    "DnsBlockMixed".into()
+                } else {
+                    "DnsAllowRule".into()
+                },
+                name: format!("q-{i}.{}", if i % 4 == 0 { "Alpha.Example" } else { "Beta.Example" }),
+                ..Default::default()
+            })
+            .collect();
+        store.consume_dns(&bulk_dns, base_us + 10_000).unwrap();
+
+        // Brute-force oracle using the original sort + activity_matches semantics.
+        let oracle = |store: &ObservationStore,
+                      kind: ActivityKind,
+                      keyword: Option<&str>,
+                      offset: usize,
+                      limit: usize|
+         -> (usize, Vec<ActivityItem>) {
+            let kw = keyword.unwrap_or("").trim().to_ascii_lowercase();
+            let now = store.state.meta.retention_watermark_us;
+            let mut items: Vec<ActivityItem> = match kind {
+                ActivityKind::Connections => {
+                    let mut rows: Vec<_> = store.state.recent.iter().collect();
+                    rows.sort_unstable_by_key(|(key, row)| {
+                        (
+                            store.detail_age(
+                                row.first_end_us.unwrap_or(now),
+                                row.first_end_clock.as_ref(),
+                                now,
+                            ),
+                            std::cmp::Reverse(*key),
+                        )
+                    });
+                    rows.into_iter()
+                        .map(|(k, b)| store.flow_activity_item(k, b))
+                        .filter(|item| activity_matches(item, &kw))
+                        .collect()
+                }
+                ActivityKind::Dns => {
+                    let mut rows: Vec<_> = store.state.dns.iter().collect();
+                    rows.sort_unstable_by_key(|(key, row)| {
+                        (
+                            store.detail_age(row.received_us, row.received_clock.as_ref(), now),
+                            std::cmp::Reverse(*key),
+                        )
+                    });
+                    rows.into_iter()
+                        .map(|(k, s)| dns_activity_item(k, s))
+                        .filter(|item| activity_matches(item, &kw))
+                        .collect()
+                }
+            };
+            let total = items.len();
+            let start = offset.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let slice = items.drain(start..end).collect();
+            (total, slice)
+        };
+
+        // Check empty-keyword pagination across first/middle/last/OOB pages + tie-breaking
+        for (offset, limit) in [
+            (0, 5),
+            (5, 7),
+            (0, 50),
+            (1000, 100),
+            (2180, 100),
+            (2212, 25),
+            (5000, 25),
+        ] {
+            let page = store.query_activity_page(
+                &ActivityPageParams {
+                    kind: ActivityKind::Connections,
+                    keyword: None,
+                    offset,
+                    limit,
+                },
+                "live_store",
+            );
+            let (expected_total, expected_items) =
+                oracle(&store, ActivityKind::Connections, None, offset, limit);
+            assert_eq!(page.total, expected_total, "offset={offset}");
+            assert_eq!(page.items, expected_items, "offset={offset}");
+            assert_eq!(page.has_more, offset.saturating_add(page.items.len()) < expected_total);
+        }
+
+        // Check every keyword search dimension against brute-force oracle
+        for kw in [
+            "CatalogLookupRule",
+            "deniedtargetfallback",
+            "2001:db8::1",
+            "198.51.100.2",
+            "8445",
+            "20004",
+            "icmpv6",
+            "DROP",
+            "测试",
+            "NEEDLE-",
+            "nonexistent-term",
+        ] {
+            for (offset, limit) in [(0, 10), (15, 20), (500, 10)] {
+                let page = store.query_activity_page(
+                    &ActivityPageParams {
+                        kind: ActivityKind::Connections,
+                        keyword: Some(kw.into()),
+                        offset,
+                        limit,
+                    },
+                    "live_store",
+                );
+                let (expected_total, expected_items) =
+                    oracle(&store, ActivityKind::Connections, Some(kw), offset, limit);
+                assert_eq!(page.total, expected_total, "kw={kw} offset={offset}");
+                assert_eq!(page.items, expected_items, "kw={kw} offset={offset}");
+            }
+        }
+
+        // Check DNS empty-keyword, keyword, IPv6, rule_name, OOB, tie-breaking
+        for kw in [None, Some("ALPHA.EXAMPLE"), Some("dnsblockmixed"), Some("2606:4700::1111"), Some("40003")] {
+            for (offset, limit) in [(0, 25), (40, 30), (600, 10)] {
+                let page = store.query_activity_page(
+                    &ActivityPageParams {
+                        kind: ActivityKind::Dns,
+                        keyword: kw.map(str::to_owned),
+                        offset,
+                        limit,
+                    },
+                    "live_store",
+                );
+                let (expected_total, expected_items) =
+                    oracle(&store, ActivityKind::Dns, kw, offset, limit);
+                assert_eq!(page.total, expected_total, "dns kw={kw:?} offset={offset}");
+                assert_eq!(page.items, expected_items, "dns kw={kw:?} offset={offset}");
+            }
+        }
+
+        // Verify live vs stopped (saved) consistency
+        let live_conn = store.query_activity_page(
+            &ActivityPageParams {
+                kind: ActivityKind::Connections,
+                keyword: Some("CatalogLookupRule".into()),
+                offset: 0,
+                limit: 25,
+            },
+            "live_store",
+        );
+        assert_eq!(live_conn.total, 1);
+        assert_eq!(
+            live_conn.items[0].rule_name.as_deref(),
+            Some("CatalogLookupRule")
+        );
+        let live_dns = store.query_activity_page(
+            &ActivityPageParams {
+                kind: ActivityKind::Dns,
+                keyword: Some("alpha.example".into()),
+                offset: 10,
+                limit: 25,
+            },
+            "live_store",
+        );
+
+        store.flush().unwrap();
+        store.close().unwrap();
+        drop(store);
+
+        let saved_conn = ObservationStore::query_saved_activity_page(
+            &path,
+            &ActivityPageParams {
+                kind: ActivityKind::Connections,
+                keyword: Some("CatalogLookupRule".into()),
+                offset: 0,
+                limit: 25,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved_conn.total, live_conn.total);
+        assert_eq!(saved_conn.items, live_conn.items);
+        assert_eq!(saved_conn.source, "saved_store");
+
+        let saved_dns = ObservationStore::query_saved_activity_page(
+            &path,
+            &ActivityPageParams {
+                kind: ActivityKind::Dns,
+                keyword: Some("alpha.example".into()),
+                offset: 10,
+                limit: 25,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved_dns.total, live_dns.total);
+        assert_eq!(saved_dns.items, live_dns.items);
 
         std::fs::remove_dir_all(root).unwrap();
     }

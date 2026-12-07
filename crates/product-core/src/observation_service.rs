@@ -1568,7 +1568,7 @@ impl ObservationService {
     pub(crate) fn pause(&self, _: bool) {}
 }
 
-#[allow(dead_code)]
+#[cfg(any(product_vapi, test))]
 fn resolve_activity_wait_result(
     finished: bool,
     completed: u64,

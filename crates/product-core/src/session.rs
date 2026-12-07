@@ -96,6 +96,18 @@ pub struct ProductCore {
 unsafe impl Send for ProductCore {}
 
 impl ProductCore {
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-fault-hooks"))]
+    pub fn disconnected_for_test(generation: u64) -> Self {
+        Self {
+            session: None,
+            generation,
+            api_path: std::path::PathBuf::new(),
+            observation: None,
+            _not_sync: PhantomData,
+        }
+    }
+
     pub fn connect(path: &Path, generation: u64) -> Result<(Self, Status), ProductError> {
         let api_path = path.to_path_buf();
         let actual_abi = abi_version();

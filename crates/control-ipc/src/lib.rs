@@ -609,16 +609,6 @@ impl ControlClient {
     pub fn rules_export_reply(&self) -> Result<RulesExportReply, ClientError> {
         self.call(ControlRequest::RulesExport)
     }
-    pub fn rules_import(
-        &self,
-        expected_saved_revision: u64,
-        document: Value,
-    ) -> Result<Value, ClientError> {
-        self.call(ControlRequest::RulesImport {
-            expected_saved_revision,
-            document,
-        })
-    }
     pub fn rules_import_reply(
         &self,
         expected_saved_revision: u64,
@@ -638,31 +628,12 @@ impl ControlClient {
             document,
         })
     }
-    pub fn rules_clear(&self, expected_saved_revision: u64) -> Result<Value, ClientError> {
-        self.call(ControlRequest::RulesClear {
-            expected_saved_revision,
-        })
-    }
     pub fn rules_clear_reply(
         &self,
         expected_saved_revision: u64,
     ) -> Result<RulesClearReply, ClientError> {
         self.call(ControlRequest::RulesClear {
             expected_saved_revision,
-        })
-    }
-    pub fn rules_set_dns(
-        &self,
-        expected_saved_revision: u64,
-        enabled: bool,
-        address: Option<String>,
-        port: Option<u32>,
-    ) -> Result<Value, ClientError> {
-        self.call(ControlRequest::RulesSetDns {
-            expected_saved_revision,
-            enabled,
-            address,
-            port,
         })
     }
     pub fn rules_set_dns_reply(
@@ -677,20 +648,6 @@ impl ControlClient {
             enabled,
             address,
             port,
-        })
-    }
-    pub fn rules_set_network_gate(
-        &self,
-        expected_saved_revision: u64,
-        uid: u32,
-        network_context: NetworkContext,
-        blocked: bool,
-    ) -> Result<Value, ClientError> {
-        self.call(ControlRequest::RulesSetNetworkGate {
-            expected_saved_revision,
-            uid,
-            network_context,
-            blocked,
         })
     }
     pub fn rules_set_network_gate_reply(

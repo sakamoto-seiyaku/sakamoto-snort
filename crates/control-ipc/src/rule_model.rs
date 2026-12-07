@@ -1661,31 +1661,6 @@ impl RuleOperationError {
     pub const fn is_save_failure(&self) -> bool {
         matches!(self.kind, RuleOperationErrorKind::SaveFailed)
     }
-
-    pub fn format_for_operation(&self, operation: &str) -> String {
-        match self.kind {
-            RuleOperationErrorKind::Prepare => {
-                format!("{operation} 预校验失败 (prepare): {}", self.message)
-            }
-            RuleOperationErrorKind::Transport => match self.transport_code {
-                Some(code) => format!(
-                    "{operation} 传输失败 (transport code={code}): {}",
-                    self.message
-                ),
-                None => format!("{operation} 传输失败 (transport): {}", self.message),
-            },
-            RuleOperationErrorKind::ExportFailed => {
-                format!("{operation} 导出失败: {}", self.message)
-            }
-            _ => {
-                let mut detail = format!("{operation}: {}", self.message);
-                if self.compiler_status != 0 {
-                    detail.push_str(&format!(" | compiler_status={}", self.compiler_status));
-                }
-                detail
-            }
-        }
-    }
 }
 
 impl fmt::Display for RuleOperationError {
