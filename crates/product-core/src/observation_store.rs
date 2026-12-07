@@ -3534,8 +3534,12 @@ fn flow_endpoints_match(family: u8, addresses: &[u8], keyword: &str) -> bool {
                 || ipv4_contains([addresses[4], addresses[5], addresses[6], addresses[7]], keyword)
         }
         6 if addresses.len() >= 32 => {
-            let src: [u8; 16] = addresses[0..16].try_into().unwrap();
-            let dst: [u8; 16] = addresses[16..32].try_into().unwrap();
+            let (Ok(src), Ok(dst)) = (
+                <[u8; 16]>::try_from(&addresses[0..16]),
+                <[u8; 16]>::try_from(&addresses[16..32]),
+            ) else {
+                return false;
+            };
             ipv6_contains(src, keyword) || ipv6_contains(dst, keyword)
         }
         _ => false,

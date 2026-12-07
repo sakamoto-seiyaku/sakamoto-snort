@@ -77,7 +77,12 @@ struct BoundedCountingWriter {
 
 impl io::Write for BoundedCountingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let next = self.written.saturating_add(buf.len());
+        let Some(next) = self.written.checked_add(buf.len()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "serialized size exceeds limit",
+            ));
+        };
         if next > self.limit {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
