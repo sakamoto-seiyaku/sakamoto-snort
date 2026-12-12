@@ -427,12 +427,12 @@ product_fragment_dispatch (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
       if (vlib_buffer_enqueue_to_thread_retained(vm, node, queue, &bi, &target, 1, &failed) != 1) {
         ASSERT(failed == bi);
         if (e.flags & PRODUCT_FRAGMENT_TRACE) {
-          vlib_frame_queue_main_t *fqm = vec_elt_at_index(vlib_get_thread_main()->frame_queue_mains, queue);
-          vlib_frame_queue_t *fq = fqm->vlib_frame_queues[target];
+          vlib_handoff_queue_main_t *hqm = vec_elt_at_index(vlib_get_main()->handoff_queue_mains, queue);
+          vlib_handoff_queue_t *hq = hqm->vlib_handoff_queues[target];
           fprintf(stderr, "s229 event=product_handoff_rejected thread=%u buffer=%u token=%llu generation=%llu family=%u reason=8 prepared=0 refs=1 queue=%u target_thread=%u slots=%u occupancy=%llu\n",
             vm->thread_index, bi, (unsigned long long)e.obligation.token,
             (unsigned long long)e.obligation.queue_generation, family, queue, target,
-            fq->nelts, (unsigned long long)(fq->tail-fq->head));
+            hq->size, (unsigned long long)(hq->tail-hq->head));
         }
         product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_HANDOFF);
       }
@@ -528,15 +528,15 @@ product_fragment_start (vlib_main_t *vm)
   if (!product_fragment_main.initialized) {
     for (u32 i = 0; i < 2; i++)
       product_fragment_main.handoff_queues[i] =
-        vlib_frame_queue_main_init(product_fragment_input_node.index, 64);
+        product_handoff_alloc(product_fragment_input_node.index, 64);
     product_fragment_main.initialized = 1;
   }
   if (product_fragment_contexts()) clib_panic("fragment contexts survived retirement");
   for (u32 i = 0; i < 2; i++) {
     u32 index = product_fragment_main.handoff_queues[i];
-    vlib_frame_queue_main_t *queue = vec_elt_at_index(vlib_get_thread_main()->frame_queue_mains, index);
+    vlib_handoff_queue_main_t *queue = vec_elt_at_index(vlib_get_main()->handoff_queue_mains, index);
     if (!product_capacity_ring_empty(index)) clib_panic("fragment queue survived retirement");
-    product_capacity_set_empty_ring(index, queue->frame_queue_nelts);
+    product_capacity_set_empty_ring(index, queue->size);
   }
   for (u32 i = 1; i <= product_packet_graph_worker_count (); i++) {
     product_fragment_table_destroy(&product_fragment_main.tables[i]);
@@ -596,13 +596,13 @@ product_fragment_status_cli (vlib_main_t *vm, unformat_input_t *input,
   for (u32 i = 0; product_fragment_main.initialized && i < 2; i++)
     {
       u32 index = product_fragment_main.handoff_queues[i];
-      vlib_frame_queue_main_t *fqm = vec_elt_at_index (vlib_get_thread_main ()->frame_queue_mains, index);
+      vlib_handoff_queue_main_t *hqm = vec_elt_at_index (vlib_get_main ()->handoff_queue_mains, index);
       u64 pending = 0; u32 slots = 0;
-      for (u32 t = 0; t < vec_len (fqm->vlib_frame_queues); t++)
-        if (fqm->vlib_frame_queues[t])
-          { pending += fqm->vlib_frame_queues[t]->tail - fqm->vlib_frame_queues[t]->head; slots = fqm->vlib_frame_queues[t]->nelts; }
+      for (u32 t = 0; t < vec_len (hqm->vlib_handoff_queues); t++)
+        if (hqm->vlib_handoff_queues[t])
+          { pending += hqm->vlib_handoff_queues[t]->tail - hqm->vlib_handoff_queues[t]->head; slots = hqm->vlib_handoff_queues[t]->size; }
       vlib_cli_output (vm, "reassembly.handoff family=%u queue=%u slots=%u default_slots=%u pending=%llu",
-        i ? 6 : 4, index, slots, fqm->frame_queue_nelts, (unsigned long long) pending);
+        i ? 6 : 4, index, slots, hqm->size, (unsigned long long) pending);
     }
   vlib_cli_output (vm, "reassembly.status generation=%llu accepting=%u contexts=%u originals=%llu retained=%llu completed=%llu timeout_ms=%u max_originals=%u",
     (unsigned long long) product_packet_graph_main.generation,
@@ -680,8 +680,8 @@ product_fragment_handoff_capacity_cli (vlib_main_t *vm, unformat_input_t *input,
   for (u32 i = 0; i < 2; i++)
     {
       u32 index = product_fragment_main.handoff_queues[i];
-      vlib_frame_queue_main_t *fqm = vec_elt_at_index (vlib_get_thread_main ()->frame_queue_mains, index);
-      product_capacity_set_empty_ring (index, slots ? slots : fqm->frame_queue_nelts);
+      vlib_handoff_queue_main_t *hqm = vec_elt_at_index (vlib_get_main ()->handoff_queue_mains, index);
+      product_capacity_set_empty_ring (index, slots ? slots : hqm->size);
     }
   vlib_cli_output (vm, "reassembly.handoff_capacity generation=%llu mode=%s ip4_queue=%u ip6_queue=%u",
     (unsigned long long) g->generation, slots ? "two-slots" : "default",

@@ -15,5 +15,7 @@ nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-
 nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
 nsh-platform-android = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
 
+[workspace]
+
 [profile.release]
 panic = "abort"

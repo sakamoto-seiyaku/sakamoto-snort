@@ -992,6 +992,7 @@ product_root_nfqueue_parse_packet (u8 *data, u32 length,
        * a complete NFQA_PACKET_HDR, not the numeric ID, makes it obligatory. */
       return packet->identity_present
              && (packet->hook == NF_INET_LOCAL_OUT
+                 || packet->hook == NF_INET_FORWARD
                  || packet->hook == NF_INET_LOCAL_IN)
              && (packet->ip_family == 4 || packet->ip_family == 6)
              && packet->payload != 0 && packet->payload_length != 0;
@@ -2007,6 +2008,10 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         clib_atomic_fetch_add_relax (&nm->tcp_packets, 1);
       else if (packet.protocol == IPPROTO_UDP)
         clib_atomic_fetch_add_relax (&nm->udp_packets, 1);
+      /* Keep raw attributes in observed for diagnostics. A socket UID on
+       * the router cannot identify a forwarded client's application. */
+      if (packet.hook == NF_INET_FORWARD)
+        packet.uid_present = 0;
       if (packet.uid_present)
         clib_atomic_fetch_add_relax (&nm->uid_known_packets, 1);
       else
@@ -2030,13 +2035,19 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       platform.uid = packet.uid_present ? packet.uid : 0;
       platform.availability = packet.uid_present ? PRODUCT_PLATFORM_UID_KNOWN : 0;
       platform.provenance = PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE;
-      platform.direction = packet.hook == NF_INET_LOCAL_OUT
-        ? PRODUCT_PACKET_DIRECTION_OUTPUT : packet.hook == NF_INET_LOCAL_IN
-        ? PRODUCT_PACKET_DIRECTION_INPUT : PRODUCT_PACKET_DIRECTION_UNKNOWN;
+      switch (packet.hook)
+        {
+        case NF_INET_LOCAL_IN: platform.direction = PRODUCT_PACKET_DIRECTION_INPUT; break;
+        case NF_INET_FORWARD: platform.direction = PRODUCT_PACKET_DIRECTION_FORWARD; break;
+        case NF_INET_LOCAL_OUT: platform.direction = PRODUCT_PACKET_DIRECTION_OUTPUT; break;
+        default: platform.direction = PRODUCT_PACKET_DIRECTION_UNKNOWN; break;
+        }
       product_root_dns_admission_facts_t tcp_route_facts = {0};
-      int retained_tcp_route = (packet.mark & PRODUCT_ROOT_DNS_TCP_MARK_MASK) &&
+      int retained_tcp_route = packet.hook != NF_INET_FORWARD &&
+        (packet.mark & PRODUCT_ROOT_DNS_TCP_MARK_MASK) &&
         product_root_dns_admission_query (packet.payload, packet.payload_length, &tcp_route_facts) && tcp_route_facts.protocol == 6;
-      if (product_root_dns_adapter_enabled () || retained_tcp_route)
+      if (packet.hook != NF_INET_FORWARD
+          && (product_root_dns_adapter_enabled () || retained_tcp_route))
         platform.reserved |= PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE;
 #ifdef __ANDROID__
       /* NFQA_UID identifies the actual outgoing socket owner. Android normal
@@ -2059,7 +2070,21 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           platform.linux_ifindex = packet.indev;
           platform.availability |= PRODUCT_PLATFORM_IFINDEX_KNOWN;
         }
-      if (platform.availability & PRODUCT_PLATFORM_IFINDEX_KNOWN)
+      else if (packet.hook == NF_INET_FORWARD)
+        {
+          if (packet.indev_present && packet.indev && packet.indev <= INT32_MAX)
+            {
+              platform.linux_ifindex = packet.indev;
+              platform.availability |= PRODUCT_PLATFORM_IFINDEX_KNOWN;
+            }
+          if (packet.outdev_present && packet.outdev && packet.outdev <= INT32_MAX)
+            {
+              platform.network_context_id = packet.outdev;
+              platform.availability |= PRODUCT_PLATFORM_EGRESS_IFINDEX_KNOWN;
+            }
+        }
+      if (packet.hook != NF_INET_FORWARD
+          && (platform.availability & PRODUCT_PLATFORM_IFINDEX_KNOWN))
         for (u32 i = 0; i < network->count; ++i)
           if (network->entries[i].linux_ifindex
               == platform.linux_ifindex)
@@ -2668,10 +2693,9 @@ product_root_nfqueue_adapter_start (vlib_main_t *vm, u64 generation)
     }
 
   /*
-   * Android Runtime Supervisor installs/removes the platform INPUT/OUTPUT
-   * hooks under KernelSU before launching Product VPP. VPP owns only the
-   * NFQUEUE netlink sockets, VPP file listeners, and Product Packet completion
-   * path.
+   * Android Runtime Supervisor owns INPUT/OUTPUT and optional FORWARD
+   * hooks under KernelSU. VPP owns only the NFQUEUE netlink sockets,
+   * VPP file listeners, and Product Packet completion path.
    */
   nm->hook_ready = 1;
   nm->available = 1;

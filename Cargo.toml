@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/control-ipc", "crates/product-core", "crates/sakamoto-ui"]
+members = [
+  "crates/control-ipc",
+  "crates/product-core",
+  "crates/sakamoto-ui",
+  "crates/svi-core",
+  "crates/svi-ffi",
+  "crates/skimg",
+]
 exclude = ["crates/sakamoto-ui-linux", "crates/sakamoto-ui-android"]
 resolver = "2"
 

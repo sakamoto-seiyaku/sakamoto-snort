@@ -11,6 +11,37 @@ enum
   PRODUCT_IP_PROTOCOL_UDP = 17,
 };
 
+product_packet_identity_t
+product_packet_identity (const product_platform_packet_facts_t *platform,
+                         product_deployment_mode_t deployment,
+                         uint64_t netns_domain_id)
+{
+  product_packet_identity_t identity = {
+    .deployment = deployment,
+    .netns_domain_id = netns_domain_id,
+    .egress_ifindex = product_packet_egress_ifindex (platform),
+  };
+  switch (platform->direction)
+    {
+    case PRODUCT_PACKET_DIRECTION_FORWARD:
+      identity.path = PRODUCT_PATH_TRANSIT_FORWARD;
+      /* This class describes a transit subject, never a resolved client ID
+       * or the UID of an application on the downstream device. */
+      identity.subject_kind =
+        (platform->availability & PRODUCT_PLATFORM_IFINDEX_KNOWN)
+          && identity.egress_ifindex ? PRODUCT_SUBJECT_CLIENT_DEVICE
+                                     : PRODUCT_SUBJECT_UNRESOLVED;
+      break;
+    case PRODUCT_PACKET_DIRECTION_INPUT:
+    case PRODUCT_PACKET_DIRECTION_OUTPUT:
+      identity.path = platform->direction;
+      identity.subject_kind = (platform->availability & PRODUCT_PLATFORM_UID_KNOWN)
+        ? PRODUCT_SUBJECT_APPLICATION : PRODUCT_SUBJECT_UNRESOLVED;
+      break;
+    }
+  return identity;
+}
+
 static uint16_t
 read_be16 (const uint8_t *value)
 {
@@ -123,6 +154,13 @@ product_owner_assign (const product_worker_layout_t *layout,
       hash = hash_byte (hash, key->query_class);
       hash = hash_u16 (hash, key->transport.query.identifier);
     }
+  /* FNV's odd multiplier leaves low-bit parity intact. Avalanche the whole
+   * symmetric key before reducing to a (frequently power-of-two) layout. */
+  hash ^= hash >> 33;
+  hash *= UINT64_C (0xff51afd7ed558ccd);
+  hash ^= hash >> 33;
+  hash *= UINT64_C (0xc4ceb9fe1a85ec53);
+  hash ^= hash >> 33;
   assignment->canonical_hash = hash;
   assignment->execution_owner = (uint16_t) (hash % layout->worker_count);
   assignment->valid = 1;

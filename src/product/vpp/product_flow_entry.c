@@ -596,6 +596,7 @@ product_flow_entry_observe_impl (
   if (!assignment_is_eligible (assignment)
       || (packet->device_direction != PRODUCT_PACKET_DIRECTION_UNKNOWN
           && packet->device_direction != PRODUCT_FLOW_ENTRY_DIRECTION_INPUT
+          && packet->device_direction != PRODUCT_FLOW_ENTRY_DIRECTION_FORWARD
           && packet->device_direction != PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT))
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET;
   if (stage_verdict == PRODUCT_FLOW_ENTRY_VERDICT_DROP)

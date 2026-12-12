@@ -86,8 +86,33 @@ typedef enum
 {
   PRODUCT_PACKET_DIRECTION_UNKNOWN = 0,
   PRODUCT_PACKET_DIRECTION_INPUT = 1,
+  PRODUCT_PACKET_DIRECTION_FORWARD = 2,
   PRODUCT_PACKET_DIRECTION_OUTPUT = 3,
 } product_packet_direction_t;
+
+typedef enum
+{
+  PRODUCT_DEPLOYMENT_ENDPOINT = 0,
+  PRODUCT_DEPLOYMENT_HOTSPOT,
+  PRODUCT_DEPLOYMENT_GATEWAY,
+} product_deployment_mode_t;
+
+typedef enum
+{
+  PRODUCT_SUBJECT_UNKNOWN = 0,
+  PRODUCT_SUBJECT_APPLICATION,
+  PRODUCT_SUBJECT_LOCAL_SERVICE,
+  PRODUCT_SUBJECT_CLIENT_DEVICE,
+  PRODUCT_SUBJECT_UNRESOLVED,
+} product_subject_kind_t;
+
+typedef enum
+{
+  PRODUCT_PATH_UNKNOWN = 0,
+  PRODUCT_PATH_LOCAL_IN = PRODUCT_PACKET_DIRECTION_INPUT,
+  PRODUCT_PATH_TRANSIT_FORWARD = PRODUCT_PACKET_DIRECTION_FORWARD,
+  PRODUCT_PATH_LOCAL_OUT = PRODUCT_PACKET_DIRECTION_OUTPUT,
+} product_path_kind_t;
 
 typedef enum
 {
@@ -106,6 +131,9 @@ enum
   PRODUCT_PLATFORM_CONTEXT_KNOWN = 1 << 2,
   /* Explicit original DNS App evidence, distinct from a known socket UID. */
   PRODUCT_PLATFORM_DNS_APP_RELIABLE = 1 << 3,
+  /* FORWARD has two interfaces, not a single endpoint network context.
+   * This tag and CONTEXT_KNOWN are mutually exclusive in the inline ABI. */
+  PRODUCT_PLATFORM_EGRESS_IFINDEX_KNOWN = 1 << 4,
 };
 
 enum
@@ -125,12 +153,46 @@ typedef struct
 {
   uint32_t uid;
   uint32_t linux_ifindex;
-  uint32_t network_context_id;
+  uint32_t network_context_id; /* tagged egress ifindex on FORWARD only */
   uint8_t availability;
   uint8_t direction; /* product_packet_direction_t */
   uint8_t provenance; /* product_packet_provenance_t */
   uint8_t reserved;
 } product_platform_packet_facts_t;
+
+/* Deployment and the stable routing domain come from the binding, not the
+ * IP parser, interface order, Android network type or owner hash. */
+typedef struct
+{
+  uint64_t netns_domain_id;
+  uint32_t egress_ifindex;
+  uint8_t deployment;   /* product_deployment_mode_t */
+  uint8_t subject_kind; /* product_subject_kind_t */
+  uint8_t path;         /* product_path_kind_t */
+} product_packet_identity_t;
+
+static inline uint32_t
+product_packet_egress_ifindex (const product_platform_packet_facts_t *platform)
+{
+  if (platform->direction == PRODUCT_PACKET_DIRECTION_FORWARD
+      && (platform->availability & PRODUCT_PLATFORM_EGRESS_IFINDEX_KNOWN))
+    return platform->network_context_id;
+  if (platform->direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+      && (platform->availability & PRODUCT_PLATFORM_IFINDEX_KNOWN))
+    return platform->linux_ifindex;
+  return 0;
+}
+
+static inline uint64_t
+product_packet_netns_domain_id (const product_packet_identity_t *identity)
+{
+  return identity->netns_domain_id;
+}
+
+product_packet_identity_t
+product_packet_identity (const product_platform_packet_facts_t *platform,
+                         product_deployment_mode_t deployment,
+                         uint64_t netns_domain_id);
 
 typedef enum
 {

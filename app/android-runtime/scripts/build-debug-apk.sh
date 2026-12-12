@@ -99,7 +99,7 @@ if [[ "$root_verdict_batch_experiment" != ON && "$root_verdict_batch_mode" != se
 fi
 if [[ "$root_batch_experiment" == ON ]]; then policy_qualification_counters=ON; fi
 expected_vpp_patch_series_count=19
-expected_vpp_patch_series_sha256=884aa3aac9457d8b34482f0d0c0faeb933831653f37e0f856fd8a6756a4ea400
+expected_vpp_patch_series_sha256=12b30fb7bda31393c8dfa1340d23d90db849e8d866169b01c4aab2ddca530f7f
 expected_vpp_core_patch_series_count="$(
   sed -n 's/^vpp.core.patch.count=//p' "$product_source_manifest"
 )"
@@ -664,11 +664,20 @@ build_native_stage() {
   if [[ -n "$python_path" ]]; then
     export PYTHONPATH="$python_path${PYTHONPATH:+:$PYTHONPATH}"
   fi
+  export CC_aarch64_linux_android="$android_clang"
+  export AR_aarch64_linux_android="$llvm_ar"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$android_clang"
+  svi_ffi_lib="$(bash "$repo_root/tools/product/build-svi-ffi.sh" \
+    --target "$android_target" \
+    --out-dir "$build_root/svi-ffi" \
+    --ar "$llvm_ar" \
+    --cargo-target-dir "$cargo_target_dir")"
   cmake_args=(
     -S "$repo_root/src/product/vpp"
     -B "$plugin_build"
     -G Ninja
     "-DPython3_EXECUTABLE=$python_bin"
+    "-DSAKAMOTO_SVI_FFI_LIB=$svi_ffi_lib"
     -DCMAKE_BUILD_TYPE=Release
     "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=$test_fault_hooks"
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain_file"
@@ -1397,9 +1406,10 @@ build_apk_only() {
   install -m 0644 "$repo_root/src/product/NOTICE.tcp" "$payload_assets/product-tcp-notices.txt"
   cat "$repo_root/third_party/rax/README.md" "$repo_root/third_party/rax/LICENSE" > "$payload_assets/product-domain-notices.txt"
   install -m 0644 "$repo_root/third_party/rust-import/NOTICE.txt" "$payload_assets/product-import-notices.txt"
-  cat "$repo_root/third_party/libprotoident/README.md" \
-      "$repo_root/third_party/libprotoident/COPYING.LESSER" \
-      "$repo_root/third_party/libprotoident/COPYING" > "$payload_assets/product-lpi-notices.txt"
+  printf '%s\n' \
+    "Sakamoto Vector Identify Engine (SVI) — native clean-room Rust/C protocol verifier (AGPL-3.0-only)." \
+    "third_party/libprotoident is no longer linked into the VPP datapath plugin." \
+    > "$payload_assets/product-lpi-notices.txt"
   cat "$repo_root/third_party/mbedtls/README.md" \
       "$repo_root/third_party/mbedtls/LICENSE" > "$payload_assets/product-quic-crypto-notices.txt"
   cat "$repo_root/third_party/cares/README.md" \

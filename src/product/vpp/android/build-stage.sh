@@ -2,6 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+# shellcheck source=/dev/null
 source "$repo_root/tools/product/toolchain-env.sh"
 pin_file="$repo_root/src/product/vpp/pinned-vpp-revision.txt"
 profile_module="$repo_root/src/product/vpp/android/apply-profile.sh"
@@ -20,7 +21,7 @@ cmake_bin="${SAKAMOTO_S172_CMAKE:-cmake}"
 build_jobs="${SAKAMOTO_S172_BUILD_JOBS:-2}"
 stage_marker_value="sakamoto-android-vpp-stage/v1"
 expected_patch_series_count=19
-expected_patch_series_sha256=884aa3aac9457d8b34482f0d0c0faeb933831653f37e0f856fd8a6756a4ea400
+expected_patch_series_sha256=12b30fb7bda31393c8dfa1340d23d90db849e8d866169b01c4aab2ddca530f7f
 expected_core_patch_series_count="$(
   sed -n 's/^vpp.core.patch.count=//p' "$identity_file"
 )"
@@ -193,11 +194,10 @@ core_patch_series_sha256="$(
 [[ "$patch_series_sha256" == "$expected_patch_series_sha256" ]] || \
   die "profile patch series hash does not match the product allowlist"
 
+# shellcheck source=/dev/null
 source "$repo_root/tools/product/build-cache.sh"
-if [[ -n "${SAKAMOTO_S172_CCACHE_DIR:-}" ]]; then
-  SAKAMOTO_CCACHE_DIR="$SAKAMOTO_S172_CCACHE_DIR"
-fi
-product_configure_ccache
+SAKAMOTO_CCACHE_DIR="${SAKAMOTO_S172_CCACHE_DIR:-${SAKAMOTO_CCACHE_DIR:-}}" \
+  product_configure_ccache
 product_open_build_cache "$repo_root" android/vpp-stage "$stage_dir" \
   "revision=$source_head" \
   "api=$android_api" \
@@ -206,8 +206,8 @@ product_open_build_cache "$repo_root" android/vpp-stage "$stage_dir" \
   "core_patch=$core_patch_series_sha256" \
   "android_patch=$patch_series_sha256" \
   "build_type=Release" \
-  "compiler_version=$($ndk_llvm_bin/clang --version | head -n 1)" \
-  "cmake=$($cmake_bin --version | head -n 1)" \
+  "compiler_version=$("$ndk_llvm_bin/clang" --version | head -n 1)" \
+  "cmake=$("$cmake_bin" --version | head -n 1)" \
   "ndk=$ndk_root" \
   "python=$python_bin"
 echo "buildCache=$PRODUCT_BUILD_CACHE_DIR"
@@ -260,7 +260,7 @@ configure_args=(
   -DVPP_RUNTIME_DIR=bin
   -DVPP_LIBRARY_DIR=lib
   -DVPP_SET_RPATH=OFF
-  -DVPP_BUILD_TESTS=OFF
+  -DVPP_TESTS=none
   -DVPP_BUILD_VPPINFRA_TESTS=OFF
   -DVPP_BUILD_PYTHON_API=OFF
   "-DVPP_APIGEN=$python_bin;$repo_root/tools/product/vpp-apigen-cache.py;$patched_source/src/tools/vppapigen/vppapigen"
@@ -350,6 +350,7 @@ done
 for header in \
   vppinfra/clib.h \
   vlib/vlib.h \
+  vlib/handoff.h \
   vlibapi/api.h \
   vlibmemory/api.h \
   vnet/plugin/plugin.h \
@@ -367,7 +368,8 @@ elf_is_aarch64() {
 
 elf_needed_is_allowed() {
   local artifact="$1"
-  local dynamic_log="$work_dir/$(basename -- "$artifact").dynamic"
+  local dynamic_log
+  dynamic_log="$work_dir/$(basename -- "$artifact").dynamic"
   local needed_name
   "$llvm_readelf" -d "$artifact" >"$dynamic_log" 2>/dev/null || return 1
   while IFS= read -r needed_name; do

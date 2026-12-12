@@ -1,11 +1,46 @@
 cmake_minimum_required(VERSION 3.18)
 
-project(sakamoto_snort_workspace LANGUAGES C CXX)
+project(sakamoto_snort_workspace LANGUAGES C)
 option(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   "Build the Root whole-path batch implementation" ON)
 option(SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
   "Record policy completion coupled to successful Root verdicts" OFF)
-add_subdirectory(third_party/libprotoident)
+set(SAKAMOTO_SVI_FFI_LIB "" CACHE FILEPATH
+  "Prebuilt #![no_std] SVI FFI static archive (libsvi_ffi.a)")
+if(SAKAMOTO_SVI_FFI_LIB)
+  set(_sakamoto_svi_ffi_archive "${SAKAMOTO_SVI_FFI_LIB}")
+else()
+  set(_sakamoto_svi_ffi_dir "${CMAKE_CURRENT_BINARY_DIR}/svi-ffi")
+  set(_sakamoto_svi_ffi_archive "${_sakamoto_svi_ffi_dir}/libsvi_ffi.a")
+  set(_sakamoto_svi_rust_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/Cargo.toml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/lib.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/catalog.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/extended.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/secure.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/tests.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-ffi/Cargo.toml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-ffi/src/lib.rs")
+  add_custom_command(
+    OUTPUT "${_sakamoto_svi_ffi_archive}"
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/product/build-svi-ffi.sh"
+      --target host
+      --out-dir "${_sakamoto_svi_ffi_dir}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/product/build-svi-ffi.sh"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock"
+      ${_sakamoto_svi_rust_sources}
+    COMMENT "Building verifier-only #![no_std] SVI FFI static archive"
+    VERBATIM)
+  add_custom_target(sakamoto_svi_ffi_build DEPENDS "${_sakamoto_svi_ffi_archive}")
+endif()
+add_library(sakamoto_svi_ffi STATIC IMPORTED GLOBAL)
+set_target_properties(sakamoto_svi_ffi PROPERTIES
+  IMPORTED_LOCATION "${_sakamoto_svi_ffi_archive}")
+if(TARGET sakamoto_svi_ffi_build)
+  add_dependencies(sakamoto_svi_ffi sakamoto_svi_ffi_build)
+endif()
 add_subdirectory(third_party/mbedtls)
 add_subdirectory(third_party/cares)
 
@@ -259,6 +294,10 @@ add_test(NAME sakamoto-product-vpn-uid-dns-test
 # testable before graph integration.
 add_library(sakamoto_product_flow_entry STATIC
   src/product/vpp/product_flow_entry.c
+  src/product/vpp/product_flow_slab.c
+  src/product/vpp/product_resource_scope.c
+  src/product/vpp/product_skimg.c
+  src/product/vpp/product_svi.c
   src/product/vpp/product_flow_lpi.c
   src/product/vpp/product_flow_sni.c
   src/product/vpp/product_flow_http.c
@@ -273,7 +312,7 @@ add_library(sakamoto_product_flow_entry STATIC
 target_include_directories(sakamoto_product_flow_entry PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/product/vpp"
 )
-target_link_libraries(sakamoto_product_flow_entry PUBLIC sakamoto_lpi sakamoto_quic_crypto)
+target_link_libraries(sakamoto_product_flow_entry PUBLIC sakamoto_svi_ffi sakamoto_quic_crypto)
 target_compile_features(sakamoto_product_flow_entry PRIVATE c_std_11)
 target_compile_options(sakamoto_product_flow_entry PRIVATE -Wall -Wextra -Werror)
 if(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
@@ -613,7 +652,7 @@ add_test(NAME sakamoto-product-http-policy-integration-test
     $<TARGET_FILE:sakamoto_product_domains>
     $<TARGET_FILE:sakamoto_product_dns>
     $<TARGET_FILE:sakamoto_dns_wire>
-    $<TARGET_FILE:sakamoto_lpi>
+    $<TARGET_FILE:sakamoto_svi_ffi>
     $<TARGET_FILE:sakamoto_quic_crypto>)
 
 add_executable(sakamoto-product-flow-dtls-test tests/host/product_flow_dtls_test.c

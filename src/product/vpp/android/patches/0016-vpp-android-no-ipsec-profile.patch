@@ -1,8 +1,8 @@
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 856edfa4..926713e1 100644
+index d0dd5256d6cb..c79e6110025c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -217,6 +217,12 @@ if(VPP_SET_RPATH)
+@@ -278,6 +278,12 @@ if(VPP_SET_RPATH)
  endif()
  set(CMAKE_INSTALL_MESSAGE NEVER)
  
@@ -16,10 +16,10 @@ index 856edfa4..926713e1 100644
  	${CMAKE_SOURCE_DIR}
  	${VPP_BINARY_DIR}
 diff --git a/src/vnet/CMakeLists.txt b/src/vnet/CMakeLists.txt
-index a37eed01..8d1ce045 100644
+index 978b29082e95..88e836f12c4e 100644
 --- a/src/vnet/CMakeLists.txt
 +++ b/src/vnet/CMakeLists.txt
-@@ -545,6 +545,7 @@ list(APPEND VNET_API_FILES crypto/crypto.api)
+@@ -523,6 +523,7 @@ list(APPEND VNET_API_FILES crypto/crypto.api)
  ##############################################################################
  # Layer 3 protocol: IPSec
  ##############################################################################
@@ -27,7 +27,7 @@ index a37eed01..8d1ce045 100644
  list(APPEND VNET_SOURCES
    ipsec/ipsec.c
    ipsec/ipsec_cli.c
-@@ -598,6 +599,7 @@ list(APPEND VNET_HEADERS
+@@ -575,6 +576,7 @@ list(APPEND VNET_HEADERS
    ipsec/esp.h
    ipsec/ah.h
  )
@@ -35,7 +35,7 @@ index a37eed01..8d1ce045 100644
  
  ##############################################################################
  # Layer 4 protocol: tcp
-@@ -1458,15 +1460,18 @@ add_vpp_library (vatclient
+@@ -1440,16 +1442,19 @@ add_vpp_library (vatclient
    DEPENDS api_headers
  )
  
@@ -48,6 +48,7 @@ index a37eed01..8d1ce045 100644
    session/session_test.c
    l2/l2_test.c
 -  ipsec/ipsec_test.c
+   tm/tm_test.c
  )
 +if(NOT SAKAMOTO_VPP_NO_IPSEC)
 +  list(APPEND VNET_VAT_TEST_SOURCES ipsec/ipsec_test.c)
@@ -57,7 +58,7 @@ index a37eed01..8d1ce045 100644
  ##############################################################################
  # VAT2 plugins
 diff --git a/src/vnet/gso/node.c b/src/vnet/gso/node.c
-index 3c0854f3..650ea3e8 100644
+index 3c0854f3be68..650ea3e88877 100644
 --- a/src/vnet/gso/node.c
 +++ b/src/vnet/gso/node.c
 @@ -876,11 +876,19 @@ VNET_FEATURE_INIT (gso_l2_ip6_node, static) = {
@@ -81,10 +82,10 @@ index 3c0854f3..650ea3e8 100644
 +#endif
  };
 diff --git a/src/vnet/interface_output.c b/src/vnet/interface_output.c
-index a4fc47db..58913749 100644
+index cebde8df0bd8..4b1fa7a49b5d 100644
 --- a/src/vnet/interface_output.c
 +++ b/src/vnet/interface_output.c
-@@ -1379,11 +1379,13 @@ VNET_FEATURE_INIT (span_tx, static) = {
+@@ -1368,11 +1368,13 @@ VNET_FEATURE_INIT (span_tx, static) = {
    .runs_before = VNET_FEATURES ("interface-output-arc-end"),
  };
  
@@ -99,7 +100,7 @@ index a4fc47db..58913749 100644
  VNET_FEATURE_INIT (interface_output_arc_end, static) = {
    .arc_name = "interface-output",
 diff --git a/src/vnet/ip/ip4_forward.c b/src/vnet/ip/ip4_forward.c
-index d072c45f..2a899834 100644
+index da99989c3160..9d791a356bad 100644
 --- a/src/vnet/ip/ip4_forward.c
 +++ b/src/vnet/ip/ip4_forward.c
 @@ -909,15 +909,21 @@ VNET_FEATURE_INIT (ip4_policer_classify, static) =
@@ -147,7 +148,7 @@ index d072c45f..2a899834 100644
  /* Built-in ip4 tx feature path definition */
  VNET_FEATURE_INIT (ip4_interface_output, static) =
 diff --git a/src/vnet/ip/ip6_forward.c b/src/vnet/ip/ip6_forward.c
-index 31aa0390..80f677e0 100644
+index 944b1d88714f..51c035f07891 100644
 --- a/src/vnet/ip/ip6_forward.c
 +++ b/src/vnet/ip/ip6_forward.c
 @@ -544,15 +544,21 @@ VNET_FEATURE_INIT (ip6_policer_classify, static) =
@@ -194,10 +195,10 @@ index 31aa0390..80f677e0 100644
  VNET_FEATURE_INIT (ip6_interface_output, static) = {
    .arc_name = "ip6-output",
 diff --git a/src/vnet/ip/reass/ip4_full_reass.c b/src/vnet/ip/reass/ip4_full_reass.c
-index c169d641..3bffb66e 100644
+index 1d2f531ac35d..6d0afdec8120 100644
 --- a/src/vnet/ip/reass/ip4_full_reass.c
 +++ b/src/vnet/ip/reass/ip4_full_reass.c
-@@ -1417,8 +1417,13 @@ VLIB_REGISTER_NODE (ip4_full_reass_node_feature) = {
+@@ -1442,8 +1442,13 @@ VLIB_REGISTER_NODE (ip4_full_reass_node_feature) = {
  VNET_FEATURE_INIT (ip4_full_reass_feature, static) = {
    .arc_name = "ip4-unicast",
    .node_name = "ip4-full-reassembly-feature",
@@ -212,10 +213,10 @@ index c169d641..3bffb66e 100644
  };
  
 diff --git a/src/vnet/ip/reass/ip6_full_reass.c b/src/vnet/ip/reass/ip6_full_reass.c
-index c6f4f6e0..028d2659 100644
+index c3e18bbe6c23..feb47fb9c3d2 100644
 --- a/src/vnet/ip/reass/ip6_full_reass.c
 +++ b/src/vnet/ip/reass/ip6_full_reass.c
-@@ -1513,8 +1513,12 @@ VLIB_REGISTER_NODE (ip6_full_reass_node_feature) = {
+@@ -1530,8 +1530,12 @@ VLIB_REGISTER_NODE (ip6_full_reass_node_feature) = {
  VNET_FEATURE_INIT (ip6_full_reassembly_feature, static) = {
      .arc_name = "ip6-unicast",
      .node_name = "ip6-full-reassembly-feature",

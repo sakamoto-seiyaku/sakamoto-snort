@@ -136,14 +136,14 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
       vlib_buffer_t *buffer = vlib_get_buffer (vm, bi);
       if (metadata->fragment_bundle_count && (metadata->state_bits & PRODUCT_META_TRACE))
         {
-          vlib_frame_queue_main_t *fqm = vec_elt_at_index (
-            vlib_get_thread_main ()->frame_queue_mains, graph->primary_frame_queue);
-          vlib_frame_queue_t *fq = fqm->vlib_frame_queues[batch->targets[i]];
+          vlib_handoff_queue_main_t *hqm = vec_elt_at_index (
+            vlib_get_main ()->handoff_queue_mains, graph->primary_frame_queue);
+          vlib_handoff_queue_t *hq = hqm->vlib_handoff_queues[batch->targets[i]];
           fprintf (stderr, "s229 event=product_handoff_rejected thread=%u buffer=%u token=%llu generation=%llu family=%u reason=8 prepared=1 refs=1 queue=%u target_thread=%u slots=%u occupancy=%llu originals=%u\n",
             vm->thread_index, bi, (unsigned long long) metadata->origin_obligation_id,
             (unsigned long long) metadata->generation, metadata->ip_family,
-            graph->primary_frame_queue, batch->targets[i], fq->nelts,
-            (unsigned long long) (fq->tail - fq->head), metadata->fragment_bundle_count);
+            graph->primary_frame_queue, batch->targets[i], hq->size,
+            (unsigned long long) (hq->tail - hq->head), metadata->fragment_bundle_count);
         }
       metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
       product_handoff_credit_release (graph, metadata->expected_owner);

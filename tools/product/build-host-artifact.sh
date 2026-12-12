@@ -329,10 +329,16 @@ for library_name in "${vpp_library_names[@]}"; do
   printf '%s  %s\n' "$(sha256sum -- "$core_library" | awk '{print $1}')" \
     "$library_name" >> "$libraries_manifest"
 done
+svi_ffi_dir="$native_cache_dir/svi-ffi"
+svi_ffi_lib="$(bash "$repo_root/tools/product/build-svi-ffi.sh" \
+  --target host \
+  --out-dir "$svi_ffi_dir" \
+  --cargo-target-dir "$host_cargo_target_dir")"
 plugin_build="$native_cache_dir/product-plugin-build"
 product_configure_cached "$plugin_build" \
   -S "$repo_root/src/product/vpp" -B "$plugin_build" -G Ninja \
   -DPython3_EXECUTABLE="$SAKAMOTO_PYTHON" \
+  -DSAKAMOTO_SVI_FFI_LIB="$svi_ffi_lib" \
   -DVPP_SOURCE_DIR="$vpp_source" \
   -DVPP_INCLUDE_DIR="$vpp_include" \
   -DVPP_APIGEN="$vpp_apigen" \

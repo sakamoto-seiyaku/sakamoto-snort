@@ -80,7 +80,17 @@ int main(void) {
       f.source_port = port;
       counts[assign(&f).execution_owner]++;
     }
-    assert(counts[0] == 2048 && counts[1] == 2048);
+    assert(counts[0] + counts[1] == 4096);
+    assert(counts[0] >= 1840 && counts[0] <= 2256);
+    assert(counts[1] >= 1840 && counts[1] <= 2256);
+    /* Stride-4 ports must also stay balanced (catches LSB parity skew). */
+    unsigned stride4[2] = {0};
+    for (unsigned i = 0; i < 1024; i++) {
+      f.source_port = (uint16_t)(10000 + i * 4);
+      stride4[assign(&f).execution_owner]++;
+    }
+    assert(stride4[0] >= 420 && stride4[0] <= 604);
+    assert(stride4[1] >= 420 && stride4[1] <= 604);
   }
 
   uint8_t packet[28] = {0x45,0,0,28,0,0,0,0,64,17};

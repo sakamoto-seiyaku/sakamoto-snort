@@ -1,153 +1,203 @@
-diff --git a/src/vlib/buffer_funcs.c b/src/vlib/buffer_funcs.c
-index ce09a51c600b30e3251bb2c657d67f636a21d58c..4a963a9518762e93d8c22a6c2e9258829422733b 100644
---- a/src/vlib/buffer_funcs.c
-+++ b/src/vlib/buffer_funcs.c
-@@ -292,7 +292,8 @@ vlib_buffer_enqueue_to_thread_inline (vlib_main_t *vm,
- 				      vlib_frame_queue_main_t *fqm,
- 				      u32 *buffer_indices, u16 *thread_indices,
- 				      u32 n_packets, int drop_on_congestion,
--				      int with_aux, u32 *aux_data)
-+				      int with_aux, u32 *aux_data,
-+				      u32 *failed_buffer_indices)
+diff --git a/src/vlib/handoff.c b/src/vlib/handoff.c
+index 1ceb3fb96438..cecbad8bc343 100644
+--- a/src/vlib/handoff.c
++++ b/src/vlib/handoff.c
+@@ -204,7 +204,7 @@ vlib_handoff_queue_dequeue_inline (vlib_main_t *vm, vlib_handoff_queue_main_t *h
+   if (n_deq)
+     {
+       hq->n_vectors += n_deq;
+-      __atomic_store_n (&hq->head, head, __ATOMIC_RELAXED);
++      __atomic_store_n (&hq->head, head, __ATOMIC_RELEASE);
+       if (n_deq >= dequeue_vector_limit)
+ 	__atomic_fetch_or (&vm->handoff_queue_pending_bmp, hqm->queue_bit, __ATOMIC_RELAXED);
+     }
+@@ -340,9 +340,8 @@ static_always_inline u32
+ vlib_handoff_enqueue_one_thread (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 				 vlib_handoff_queue_main_t *hqm, u32 *buffer_indices,
+ 				 clib_thread_index_t thread_index, u32 n_packets, int with_aux,
+-				 u32 *aux_data)
++				 u32 *aux_data, u32 *rejected_indices)
  {
-   u32 drop_list[VLIB_FRAME_SIZE], n_drop = 0;
-   vlib_frame_bitmap_t mask, used_elts = {};
-@@ -306,7 +307,10 @@ more:
-   clib_mask_compare_u16 (thread_index, thread_indices, mask, n_packets);
-   hf = vlib_get_frame_queue_elt (fqm, thread_index, drop_on_congestion);
+-  u8 do_wakeup = 0;
+   u64 head, start, tail, n_avail;
+   u32 n_drop = 0, n_enq, n_req, n_slots, *drop;
+   vlib_handoff_queue_t *hq = vec_elt (hqm->vlib_handoff_queues, thread_index);
+@@ -355,7 +354,7 @@ vlib_handoff_enqueue_one_thread (vlib_main_t *vm, vlib_node_runtime_t *node,
  
--  n_comp = clib_compress_u32 (hf ? hf->buffer_index : drop_list + n_drop,
-+  n_comp = clib_compress_u32 (
-+    hf ? hf->buffer_index :
-+         (failed_buffer_indices ? failed_buffer_indices + n_drop :
-+				    drop_list + n_drop),
- 			      buffer_indices, mask, n_packets);
+ retry:
+   tail = __atomic_load_n (&hq->tail, __ATOMIC_RELAXED);
+-  head = __atomic_load_n (&hq->head, __ATOMIC_RELAXED);
++  head = __atomic_load_n (&hq->head, __ATOMIC_ACQUIRE);
+   n_avail = head + size - tail;
+ 
+   if (n_avail < n_req)
+@@ -379,7 +378,6 @@ retry:
+     goto retry;
+ 
+   start = tail;
+-  do_wakeup = tail == head;
+ 
    if (with_aux)
-     clib_compress_u32 (hf ? hf->aux_data : drop_list + n_drop, aux_data, mask,
-@@ -340,7 +344,7 @@ more:
-       goto more;
+     vlib_buffer_copy_indices_to_ring (aux_slots[0].buffer_indices, aux_data,
+@@ -409,8 +407,13 @@ retry:
+ done:
+   if (PREDICT_FALSE (n_drop))
+     {
+-      __atomic_fetch_add (&hq->n_dropped, n_drop, __ATOMIC_RELAXED);
+-      vlib_buffer_free (vm, drop, n_drop);
++      if (rejected_indices)
++        vlib_buffer_copy_indices (rejected_indices, drop, n_drop);
++      else
++        {
++          __atomic_fetch_add (&hq->n_dropped, n_drop, __ATOMIC_RELAXED);
++          vlib_buffer_free (vm, drop, n_drop);
++        }
      }
  
--  if (drop_on_congestion && n_drop)
-+  if (drop_on_congestion && n_drop && !failed_buffer_indices)
-     vlib_buffer_free (vm, drop_list, n_drop);
+   if (PREDICT_TRUE (n_slots))
+@@ -418,8 +421,9 @@ done:
+       vlib_main_t *target_vm = vlib_get_main_by_index (thread_index);
  
-   return n_packets - n_drop;
-@@ -362,7 +366,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_fn)
+       __atomic_fetch_or (&target_vm->handoff_queue_pending_bmp, hqm->queue_bit, __ATOMIC_SEQ_CST);
+-      if (do_wakeup)
+-	vlib_thread_wakeup (thread_index);
++      /* A reservation is not publication. Even if tail differed from
++       * head at reservation, earlier work may already have drained. */
++      vlib_thread_wakeup (thread_index);
+     }
+ 
+   return n_enq;
+@@ -429,7 +433,7 @@ static_always_inline u32
+ vlib_buffer_enqueue_to_thread_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 				      vlib_handoff_queue_main_t *hqm, u32 *buffer_indices,
+ 				      u16 *thread_indices, u32 n_packets, int with_aux,
+-				      u32 *aux_data)
++				      u32 *aux_data, u32 *rejected_indices)
+ {
+   u32 enqueue_list[VLIB_FRAME_SIZE], enqueue_aux[VLIB_FRAME_SIZE];
+   vlib_frame_bitmap_t mask, used_elts = {};
+@@ -444,7 +448,8 @@ more:
+   if (with_aux)
+     clib_compress_u32 (enqueue_aux, aux_data, mask, n_packets);
+   n_enq = vlib_handoff_enqueue_one_thread (vm, node, hqm, enqueue_list, thread_index, n_comp,
+-					   with_aux, enqueue_aux);
++					   with_aux, enqueue_aux,
++					   rejected_indices ? rejected_indices + n_drop_total : NULL);
+   n_drop_total += n_comp - n_enq;
+ 
+   n_left -= n_comp;
+@@ -479,7 +484,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_fn)
+   while (n_packets >= VLIB_FRAME_SIZE)
      {
-       n_enq += vlib_buffer_enqueue_to_thread_inline (
- 	vm, node, fqm, buffer_indices, thread_indices, VLIB_FRAME_SIZE,
--	drop_on_congestion, 0 /* with_aux */, NULL);
-+	drop_on_congestion, 0 /* with_aux */, NULL, NULL);
+       n_enq += vlib_buffer_enqueue_to_thread_inline (vm, node, hqm, buffer_indices, thread_indices,
+-						     VLIB_FRAME_SIZE, 0 /* with_aux */, NULL);
++						     VLIB_FRAME_SIZE, 0 /* with_aux */, NULL, NULL);
        buffer_indices += VLIB_FRAME_SIZE;
        thread_indices += VLIB_FRAME_SIZE;
        n_packets -= VLIB_FRAME_SIZE;
-@@ -373,7 +377,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_fn)
+@@ -489,7 +494,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_fn)
+     return n_enq;
  
-   n_enq += vlib_buffer_enqueue_to_thread_inline (
-     vm, node, fqm, buffer_indices, thread_indices, n_packets,
--    drop_on_congestion, 0 /* with_aux */, NULL);
-+    drop_on_congestion, 0 /* with_aux */, NULL, NULL);
+   n_enq += vlib_buffer_enqueue_to_thread_inline (vm, node, hqm, buffer_indices, thread_indices,
+-						 n_packets, 0 /* with_aux */, NULL);
++						 n_packets, 0 /* with_aux */, NULL, NULL);
  
    return n_enq;
  }
-@@ -394,7 +398,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_with_aux_fn)
+@@ -507,7 +512,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_single_thread_fn)
+   while (n_packets >= VLIB_FRAME_SIZE)
      {
-       n_enq += vlib_buffer_enqueue_to_thread_inline (
- 	vm, node, fqm, buffer_indices, thread_indices, VLIB_FRAME_SIZE,
--	drop_on_congestion, 1 /* with_aux */, aux);
-+	drop_on_congestion, 1 /* with_aux */, aux, NULL);
+       n_enq += vlib_handoff_enqueue_one_thread (vm, node, hqm, buffer_indices, thread_index,
+-						VLIB_FRAME_SIZE, 0 /* with_aux */, 0);
++						VLIB_FRAME_SIZE, 0 /* with_aux */, 0, NULL);
        buffer_indices += VLIB_FRAME_SIZE;
-       thread_indices += VLIB_FRAME_SIZE;
        n_packets -= VLIB_FRAME_SIZE;
-@@ -405,7 +409,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_with_aux_fn)
+     }
+@@ -516,7 +521,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_single_thread_fn)
+     return n_enq;
  
-   n_enq += vlib_buffer_enqueue_to_thread_inline (
-     vm, node, fqm, buffer_indices, thread_indices, n_packets,
--    drop_on_congestion, 1 /* with_aux */, aux);
-+    drop_on_congestion, 1 /* with_aux */, aux, NULL);
+   n_enq += vlib_handoff_enqueue_one_thread (vm, node, hqm, buffer_indices, thread_index, n_packets,
+-					    0 /* with_aux */, 0);
++					    0 /* with_aux */, 0, NULL);
  
    return n_enq;
  }
-@@ -413,6 +417,36 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_with_aux_fn)
- CLIB_MARCH_FN_REGISTRATION (vlib_buffer_enqueue_to_thread_fn);
+@@ -532,7 +537,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_with_aux_fn)
+   while (n_packets >= VLIB_FRAME_SIZE)
+     {
+       n_enq += vlib_buffer_enqueue_to_thread_inline (vm, node, hqm, buffer_indices, thread_indices,
+-						     VLIB_FRAME_SIZE, 1 /* with_aux */, aux);
++						     VLIB_FRAME_SIZE, 1 /* with_aux */, aux, NULL);
+       buffer_indices += VLIB_FRAME_SIZE;
+       aux += VLIB_FRAME_SIZE;
+       thread_indices += VLIB_FRAME_SIZE;
+@@ -543,7 +548,7 @@ CLIB_MULTIARCH_FN (vlib_buffer_enqueue_to_thread_with_aux_fn)
+     return n_enq;
+ 
+   n_enq += vlib_buffer_enqueue_to_thread_inline (vm, node, hqm, buffer_indices, thread_indices,
+-						 n_packets, 1 /* with_aux */, aux);
++						 n_packets, 1 /* with_aux */, aux, NULL);
+ 
+   return n_enq;
+ }
+@@ -553,6 +558,31 @@ CLIB_MARCH_FN_REGISTRATION (vlib_buffer_enqueue_to_single_thread_fn);
  CLIB_MARCH_FN_REGISTRATION (vlib_buffer_enqueue_to_thread_with_aux_fn);
  
-+#ifndef CLIB_MARCH_VARIANT
+ #ifndef CLIB_MARCH_VARIANT
 +u32
-+vlib_buffer_enqueue_to_thread_retained_fn (
-+  vlib_main_t *vm, vlib_node_runtime_t *node, u32 frame_queue_index,
-+  u32 *buffer_indices, u16 *thread_indices, u32 n_packets,
-+  u32 *failed_buffer_indices)
++vlib_handoff_enqueue_retained (vlib_main_t *vm, vlib_node_runtime_t *node,
++                               u32 handoff_queue_index, u32 *buffer_indices,
++                               u16 *thread_indices, u32 n_packets,
++                               u32 *rejected_indices, u32 *n_rejected)
 +{
-+  vlib_thread_main_t *tm = vlib_get_thread_main ();
-+  vlib_frame_queue_main_t *fqm =
-+    vec_elt_at_index (tm->frame_queue_mains, frame_queue_index);
-+  u32 n_enq = 0;
-+
++  vlib_handoff_queue_main_t *hqm = vec_elt_at_index (vm->handoff_queue_mains, handoff_queue_index);
++  u32 accepted = 0;
++  ASSERT (!hqm->with_aux && n_rejected && (rejected_indices || !n_packets));
++  *n_rejected = 0;
 +  while (n_packets)
 +    {
-+      u32 n_this = clib_min (n_packets, VLIB_FRAME_SIZE);
-+      u32 n_this_enq = vlib_buffer_enqueue_to_thread_inline (
-+	vm, node, fqm, buffer_indices, thread_indices, n_this,
-+	1 /* dont_wait */, 0 /* with_aux */, NULL, failed_buffer_indices);
-+
-+      n_enq += n_this_enq;
-+      failed_buffer_indices += n_this - n_this_enq;
-+      buffer_indices += n_this;
-+      thread_indices += n_this;
-+      n_packets -= n_this;
++      u32 n = clib_min (n_packets, VLIB_FRAME_SIZE);
++      u32 sent = vlib_buffer_enqueue_to_thread_inline (
++        vm, node, hqm, buffer_indices, thread_indices, n, 0, NULL,
++        rejected_indices + *n_rejected);
++      accepted += sent;
++      *n_rejected += n - sent;
++      n_packets -= n;
++      buffer_indices += n;
++      thread_indices += n;
 +    }
-+
-+  return n_enq;
++  return accepted;
 +}
-+#endif
 +
- static_always_inline u32
- vlib_frame_queue_dequeue_inline (vlib_main_t *vm, vlib_frame_queue_main_t *fqm,
- 				 u8 with_aux)
-diff --git a/src/vlib/buffer_funcs.h b/src/vlib/buffer_funcs.h
-index e8b90e38058b1afe9fced5bc708a140f6ea842c1..1b6f11ba72778f2e02a854878f397151b8860327 100644
---- a/src/vlib/buffer_funcs.h
-+++ b/src/vlib/buffer_funcs.h
-@@ -45,6 +45,17 @@ typedef u32 (vlib_buffer_enqueue_to_thread_with_aux_fn_t) (
-   u32 *buffer_indices, u32 *aux, u16 *thread_indices, u32 n_packets,
-   int drop_on_congestion);
- 
-+/*
-+ * Try to enqueue without waiting for frame-queue space.  Rejected buffers are
-+ * not freed; their indices are compacted into failed_buffer_indices.  The
-+ * caller must provide room for n_packets failed indices and owns
-+ * every rejected buffer.  The return value is the number enqueued.
-+ */
-+u32 vlib_buffer_enqueue_to_thread_retained_fn (
-+  vlib_main_t *vm, vlib_node_runtime_t *node, u32 frame_queue_index,
-+  u32 *buffer_indices, u16 *thread_indices, u32 n_packets,
-+  u32 *failed_buffer_indices);
-+
- typedef struct
+ static vlib_handoff_queue_t *
+ vlib_handoff_queue_alloc (u32 size, u32 dequeue_vector_limit)
  {
-   vlib_buffer_enqueue_to_next_fn_t *buffer_enqueue_to_next_fn;
-diff --git a/src/vlib/buffer_node.h b/src/vlib/buffer_node.h
-index e7f0a4aa0acd65f5951365b12834cfb736803d59..cc6dcce854468ab0ffe3cd5321e3e372906d8627 100644
---- a/src/vlib/buffer_node.h
-+++ b/src/vlib/buffer_node.h
-@@ -427,6 +427,18 @@ vlib_buffer_enqueue_to_thread (vlib_main_t *vm, vlib_node_runtime_t *node,
- 	       n_packets, drop_on_congestion);
- }
- 
-+/* Nonblocking enqueue which retains ownership of every rejected buffer. */
-+static_always_inline u32
-+vlib_buffer_enqueue_to_thread_retained (
-+  vlib_main_t *vm, vlib_node_runtime_t *node, u32 frame_queue_index,
-+  u32 *buffer_indices, u16 *thread_indices, u32 n_packets,
-+  u32 *failed_buffer_indices)
-+{
-+  return vlib_buffer_enqueue_to_thread_retained_fn (
-+    vm, node, frame_queue_index, buffer_indices, thread_indices, n_packets,
-+    failed_buffer_indices);
-+}
+diff --git a/src/vlib/handoff.h b/src/vlib/handoff.h
+index ea2d11f485c9..7c7844720945 100644
+--- a/src/vlib/handoff.h
++++ b/src/vlib/handoff.h
+@@ -80,3 +80,24 @@ typedef struct
+ u32 vlib_handoff_alloc_queues (vlib_handoff_alloc_queues_args_t *a);
+ clib_error_t *vlib_handoff_queue_resize (u32 index, u32 queue_size);
+ extern clib_march_fn_registration *vlib_handoff_queues_dequeue_fn_march_fn_registrations;
 +
- static_always_inline u32
- vlib_buffer_enqueue_to_thread_with_aux (vlib_main_t *vm,
- 					vlib_node_runtime_t *node,
++/* Non-aux queues only. Caller supplies a separate n_packets-sized output.
++ * Return accepted count; caller retains each rejected index, grouped by
++ * destination within each input frame. No space wait and no implicit free. */
++u32 vlib_handoff_enqueue_retained (vlib_main_t *vm, vlib_node_runtime_t *node,
++                                   u32 handoff_queue_index, u32 *buffer_indices,
++                                   u16 *thread_indices, u32 n_packets,
++                                   u32 *rejected_indices, u32 *n_rejected);
++
++/* Product callers derive the rejected count as n_packets - accepted. */
++static_always_inline u32
++vlib_buffer_enqueue_to_thread_retained (vlib_main_t *vm, vlib_node_runtime_t *node,
++                                        u32 handoff_queue_index, u32 *buffer_indices,
++                                        u16 *thread_indices, u32 n_packets,
++                                        u32 *rejected_indices)
++{
++  u32 n_rejected;
++  return vlib_handoff_enqueue_retained (vm, node, handoff_queue_index, buffer_indices,
++                                        thread_indices, n_packets, rejected_indices,
++                                        &n_rejected);
++}

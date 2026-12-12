@@ -122,6 +122,8 @@ graph_prefix=r'''
 typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;
 typedef struct {u32 thread_index;} vlib_main_t;
 #define PRODUCT_GRAPH_WORKERS 2
+#define PRODUCT_GRAPH_PRIMARY_SLOTS 64
+#define PRODUCT_GRAPH_COMPLETION_SLOTS 128
 #define PRODUCT_GRAPH_DIAGNOSTIC_HANDOFF_CREDITS 48
 #define PRODUCT_EVIDENCE_ADD(field,n) ((void)0)
 #define PRODUCT_EVIDENCE_SUB(field,n) ((void)0)

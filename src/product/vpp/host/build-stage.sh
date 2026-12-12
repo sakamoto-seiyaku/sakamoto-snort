@@ -5,7 +5,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 apply_core="$script_dir/apply-core.sh"
 pin_file="$script_dir/pinned-vpp-revision.txt"
 identity_file="$script_dir/product-vpp-artifact.properties"
-host_excluded_plugins=af_xdp
+host_plugins=none
 source_dir=""
 stage_dir=""
 
@@ -86,7 +86,7 @@ source_closure_sha256="$({
   echo "corePatchSeriesCount=$core_count"
   echo "corePatchSeriesSha256=$core_sha256"
   echo "profile=host"
-  echo "excludedPlugins=$host_excluded_plugins"
+  echo "plugins=$host_plugins"
   echo "pythonApi=off"
 } | sha256sum | awk '{print $1}')"
 
@@ -159,10 +159,9 @@ else
     touch "$patched_source/build-root/.deps.ok"
   fi
 fi
-# AF_XDP is outside the Product NFQ/VPN packet path.  Excluding it also keeps
-# this Host stage independent of a host-global libbpf/libxdp installation.
-VPP_EXCLUDED_PLUGINS="$host_excluded_plugins" \
-VPP_EXTRA_CMAKE_ARGS=-DVPP_BUILD_PYTHON_API=OFF \
+# Only the separately built product_core plugin ships. In v26.10, excluding
+# af_xdp by name fails validation if its optional dependencies are absent.
+VPP_EXTRA_CMAKE_ARGS="-DVPP_PLUGINS=$host_plugins -DVPP_BUILD_PYTHON_API=OFF" \
   make -C "$patched_source" build-release
 prefix="$patched_source/build-root/install-vpp-native/vpp"
 [[ -x "$prefix/bin/vpp" ]] || die "patched VPP build did not produce a runtime"

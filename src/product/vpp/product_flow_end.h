@@ -3,12 +3,13 @@
 #define SAKAMOTO_PRODUCT_FLOW_END_H
 
 #include <vlib/vlib.h>
+#include <vnet/buffer.h>
 #include "product_flow_entry.h"
 
 /* Pinned vlib resets the entire first-cacheline template (including flags and
  * opaque) BEFORE the pool free callback. The discriminant must survive there.
  * opaque2 byte 55 bit 7 is reserved across the Product packet, fragment and
- * completion overlays. Upstream vnet_buffer2 places it in unused[4]; no enabled
+ * completion overlays. Upstream vnet_buffer2 places it in unused[5]; no enabled
  * upstream consumer owns it. Alloc always clears it, including non-Product
  * buffers. This does not enlarge vlib_buffer_t or reserve any packet payload.
  * See the S225 metadata audit for the pinned VLIB/VNET flag allocation. */
@@ -33,6 +34,9 @@ _Static_assert (offsetof (product_flow_end_metadata_t, is_flow_end) ==
                   PRODUCT_FLOW_END_DISCRIMINANT_OFFSET, "FlowEnd discriminant");
 _Static_assert (sizeof (product_flow_end_metadata_t) ==
                   sizeof (((vlib_buffer_t *) 0)->opaque2), "native opaque2 size");
+_Static_assert (offsetof (vnet_buffer_opaque2_t, unused[5]) + sizeof (u32) - 1 ==
+                  PRODUCT_FLOW_END_DISCRIMINANT_OFFSET,
+                "FlowEnd must occupy the last byte of VNET unused[5]");
 
 static_always_inline int
 product_buffer_is_flow_end (const vlib_buffer_t *buffer)

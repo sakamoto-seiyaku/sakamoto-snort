@@ -37,6 +37,7 @@
 
 #include <vlib/vlib.h>
 #include <vlib/threads.h>
+#include <vlib/handoff.h>
 #include <vnet/ip/ip.h>
 #include <vnet/buffer.h>
 #include <vnet/vnet.h>
@@ -55,16 +56,30 @@
 
 #define PRODUCT_GRAPH_VECTOR_COUNT 8
 #define PRODUCT_GRAPH_WORKERS PRODUCT_VPP_MAX_FLOW_OWNERS
-_Static_assert (PRODUCT_GRAPH_WORKERS + 2 == FRAME_QUEUE_MAX_NELTS,
-                "Product owner storage follows the pinned VPP thread limit");
+_Static_assert (PRODUCT_GRAPH_WORKERS == 62,
+                "Product owner storage follows the ordered-workers limit");
 #define PRODUCT_GRAPH_HASH_SEED UINT64_C (0x6f776e65722d3137)
 #define PRODUCT_GRAPH_HANDOFF_CREDITS 48
 #define PRODUCT_GRAPH_DIAGNOSTIC_HANDOFF_CREDITS 48
 
-_Static_assert (PRODUCT_GRAPH_HANDOFF_CREDITS < FRAME_QUEUE_MAX_NELTS,
-                "handoff credits must remain below the private FQM depth");
-_Static_assert (PRODUCT_GRAPH_DIAGNOSTIC_HANDOFF_CREDITS < 64,
+#define PRODUCT_GRAPH_PRIMARY_SLOTS 64
+#define PRODUCT_GRAPH_COMPLETION_SLOTS 128
+_Static_assert (PRODUCT_GRAPH_HANDOFF_CREDITS < PRODUCT_GRAPH_PRIMARY_SLOTS,
+                "handoff credits must remain below the private queue depth");
+_Static_assert (PRODUCT_GRAPH_DIAGNOSTIC_HANDOFF_CREDITS < PRODUCT_GRAPH_PRIMARY_SLOTS,
                 "diagnostic credits fit the existing primary ring");
+
+/* Each independent publish needs at least one slot. VPP takes buffer indices,
+ * so 64/128 slots require 2048/4096 indices, even for single-packet sends. */
+static u32
+product_handoff_alloc (u32 node_index, u32 slots)
+{
+  vlib_handoff_alloc_queues_args_t args = {
+    .node_index = node_index,
+    .queue_size = slots * VLIB_HANDOFF_QUEUE_SLOT_N_ELTS,
+  };
+  return vlib_handoff_alloc_queues (&args);
+}
 
 enum
 {
@@ -1118,7 +1133,7 @@ product_handoff_credit_release (product_packet_graph_main_t *graph,
 
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 /*
- * This FQM is private to the Product graph. Its 64 slots are guarded by only
+ * This handoff queue is private to the Product graph. Its 64 slots are guarded by only
  * 48 default packet credits per target worker. The retained enqueue is still nonblocking: a
  * rejected live buffer remains here with its obligation identity intact so
  * the Product terminal can settle it explicitly.
@@ -1249,31 +1264,33 @@ enum
 static int
 product_capacity_ring_empty (u32 queue_index)
 {
-  vlib_frame_queue_main_t *fqm = vec_elt_at_index (
-    vlib_get_thread_main ()->frame_queue_mains, queue_index);
-  for (u32 i = 0; i < vec_len (fqm->vlib_frame_queues); i++)
+  vlib_handoff_queue_main_t *hqm = vec_elt_at_index (
+    vlib_get_main ()->handoff_queue_mains, queue_index);
+  for (u32 i = 0; i < vec_len (hqm->vlib_handoff_queues); i++)
     {
-      vlib_frame_queue_t *fq = fqm->vlib_frame_queues[i];
-      if (fq && fq->head != fq->tail) return 0;
+      vlib_handoff_queue_t *hq = hqm->vlib_handoff_queues[i];
+      if (hq && clib_atomic_load_acq_n (&hq->head) != clib_atomic_load_relax_n (&hq->tail))
+        return 0;
     }
   return 1;
 }
 
 /* Called only while workers are quiesced and every carrier is settled.
- * Storage remains the original full-size native allocation. Reduced test
- * capacities exercise the actual retained backend's ring-full branch. */
+ * Keep hqm->size as the allocated slot count. Only the non-aux rings' active
+ * masks change, so the two-slot fault uses the real retained enqueue path. */
 static void
 product_capacity_set_empty_ring (u32 queue_index, u32 slots)
 {
-  vlib_frame_queue_main_t *fqm = vec_elt_at_index (
-    vlib_get_thread_main ()->frame_queue_mains, queue_index);
-  for (u32 i = 0; i < vec_len (fqm->vlib_frame_queues); i++)
+  vlib_handoff_queue_main_t *hqm = vec_elt_at_index (
+    vlib_get_main ()->handoff_queue_mains, queue_index);
+  ASSERT (!hqm->with_aux && slots && slots <= hqm->size && !(slots & (slots - 1)));
+  for (u32 i = 0; i < vec_len (hqm->vlib_handoff_queues); i++)
     {
-      vlib_frame_queue_t *fq = fqm->vlib_frame_queues[i];
-      if (!fq) continue;
-      ASSERT (fq->head == fq->tail);
-      fq->head = fq->tail = 0;
-      fq->nelts = slots;
+      vlib_handoff_queue_t *hq = hqm->vlib_handoff_queues[i];
+      if (!hq) continue;
+      ASSERT (hq->head == hq->tail);
+      hq->head = hq->tail = hq->trace_stop = 0;
+      hq->size = slots;
     }
 }
 
@@ -1332,14 +1349,16 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
       *reason = PRODUCT_PACKET_BYPASS_PRIMARY_ENQUEUE_REJECTED;
       if (metadata->fragment_bundle_count && (metadata->state_bits & PRODUCT_META_TRACE))
         {
-          vlib_frame_queue_main_t *fqm = vec_elt_at_index (
-            vlib_get_thread_main ()->frame_queue_mains, graph->primary_frame_queue);
-          vlib_frame_queue_t *fq = fqm->vlib_frame_queues[target];
+          vlib_handoff_queue_main_t *hqm = vec_elt_at_index (
+            vm->handoff_queue_mains, graph->primary_frame_queue);
+          vlib_handoff_queue_t *hq = hqm->vlib_handoff_queues[target];
+          u64 head = clib_atomic_load_acq_n (&hq->head);
+          u64 tail = clib_atomic_load_relax_n (&hq->tail);
           fprintf (stderr, "s229 event=product_handoff_rejected thread=%u buffer=%u token=%llu generation=%llu family=%u reason=8 prepared=1 refs=1 queue=%u target_thread=%u slots=%u occupancy=%llu originals=%u\n",
             vm->thread_index, bi, (unsigned long long)metadata->origin_obligation_id,
             (unsigned long long)metadata->generation, metadata->ip_family,
-            graph->primary_frame_queue, target, fq->nelts,
-            (unsigned long long)(fq->tail-fq->head), metadata->fragment_bundle_count);
+            graph->primary_frame_queue, target, hq->size,
+            (unsigned long long) (tail - head), metadata->fragment_bundle_count);
         }
       metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
       product_metadata_store (vlib_get_buffer (vm, bi), metadata);
@@ -2748,7 +2767,8 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   graph->misroute_next = 0;
 #endif
   product_capacity_configure_empty (graph,
-    product_packet_graph_default_handoff_credits (adapter_kind), 64, 128);
+    product_packet_graph_default_handoff_credits (adapter_kind),
+    PRODUCT_GRAPH_PRIMARY_SLOTS, PRODUCT_GRAPH_COMPLETION_SLOTS);
   graph->primary_published = graph->primary_received = graph->primary_rejected = 0;
   graph->primary_rejected_credit = graph->primary_rejected_enqueue = 0;
   graph->owner_delivery_checks = graph->owner_delivery_failures = 0;
@@ -5335,15 +5355,16 @@ product_capacity_cli (vlib_main_t *vm, unformat_input_t *input,
   if (unformat (input, "off"))
     {
       credits = product_packet_graph_default_handoff_credits (g->adapter_kind);
-      primary = 64; completion = 128;
+      primary = PRODUCT_GRAPH_PRIMARY_SLOTS;
+      completion = PRODUCT_GRAPH_COMPLETION_SLOTS;
     }
   else if (!unformat (input, "credits %u primary-slots %u completion-slots %u",
                       &credits, &primary, &completion))
     return clib_error_return (0, "expected off or credits N primary-slots N completion-slots N");
   if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT
       || credits > PRODUCT_GRAPH_DIAGNOSTIC_HANDOFF_CREDITS
-      || (primary != 2 && primary != 64)
-      || (completion != 2 && completion != 128))
+      || (primary != 2 && primary != PRODUCT_GRAPH_PRIMARY_SLOTS)
+      || (completion != 2 && completion != PRODUCT_GRAPH_COMPLETION_SLOTS))
     return clib_error_return (0, "unsupported diagnostic capacity");
   if (!g->accepting || g->lifecycle_obligations || g->lifecycle_buffers
       || g->lifecycle_handoffs || g->lifecycle_completion_frames
@@ -6081,22 +6102,23 @@ product_packet_graph_init (vlib_main_t *vm)
                              PRODUCT_GRAPH_HANDOFF_CREDITS);
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   graph->ingress_frame_queue =
-    vlib_frame_queue_main_init (product_packet_test_ingress_node.index, 0);
+    product_handoff_alloc (product_packet_test_ingress_node.index, PRODUCT_GRAPH_PRIMARY_SLOTS);
 #endif
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
   product_metadata_injection_frame_queue =
-    vlib_frame_queue_main_init (product_packet_admit_node.index, 64);
+    product_handoff_alloc (product_packet_admit_node.index, 64);
   product_completion_probe_frame_queue =
-    vlib_frame_queue_main_init (product_packet_origin_completion_node.index, 64);
+    product_handoff_alloc (product_packet_origin_completion_node.index, 64);
 #endif
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   graph->owner_guard_frame_queue =
-    vlib_frame_queue_main_init (product_packet_owner_guard_node.index, 0);
+    product_handoff_alloc (product_packet_owner_guard_node.index, PRODUCT_GRAPH_PRIMARY_SLOTS);
 #else
   graph->primary_frame_queue =
-    vlib_frame_queue_main_init (product_packet_policy_node.index, 64);
+    product_handoff_alloc (product_packet_policy_node.index, PRODUCT_GRAPH_PRIMARY_SLOTS);
   graph->completion_return_frame_queue =
-    vlib_frame_queue_main_init (product_packet_origin_completion_node.index, 128);
+    product_handoff_alloc (product_packet_origin_completion_node.index,
+                           PRODUCT_GRAPH_COMPLETION_SLOTS);
 #endif
   return 0;
 }

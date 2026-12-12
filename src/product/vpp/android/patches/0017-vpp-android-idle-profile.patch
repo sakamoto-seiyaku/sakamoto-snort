@@ -1,8 +1,8 @@
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 926713e1..6b013b4d 100644
+index c79e6110025c..f0c86ee98b6c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -223,6 +223,15 @@ if(SAKAMOTO_VPP_NO_IPSEC)
+@@ -284,6 +284,15 @@ if(SAKAMOTO_VPP_NO_IPSEC)
    add_compile_definitions(SAKAMOTO_VPP_NO_IPSEC=1)
  endif()
  
@@ -19,10 +19,10 @@ index 926713e1..6b013b4d 100644
  	${CMAKE_SOURCE_DIR}
  	${VPP_BINARY_DIR}
 diff --git a/src/vlib/file.c b/src/vlib/file.c
-index 286b0d1f..d1b3544a 100644
+index 02c63e351ff2..565434390450 100644
 --- a/src/vlib/file.c
 +++ b/src/vlib/file.c
-@@ -110,7 +110,11 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -112,7 +112,11 @@ vlib_file_poll (vlib_main_t *vm)
    struct epoll_event *e, epoll_events[16];
    int n_fds_ready;
    int is_main = (vm->thread_index == 0);
@@ -32,24 +32,9 @@ index 286b0d1f..d1b3544a 100644
    int timeout_ms = 0, max_timeout_ms = 10;
 +#endif
    u32 ticks;
+   u8 slept = 0;
  
-   /*
-@@ -133,8 +137,12 @@ vlib_file_poll (vlib_main_t *vm)
-   if (vlib_last_vectors_per_main_loop (vm) >= 2)
-     goto skip_loops;
- 
--  /* at least one node is polling */
--  if (nm->input_node_counts_by_state[VLIB_NODE_STATE_POLLING])
-+  /* A cloned worker may sleep when only main-thread input needs polling. */
-+  if (nm->input_node_counts_by_state[VLIB_NODE_STATE_POLLING]
-+#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
-+      && is_main
-+#endif
-+  )
-     goto skip_loops;
- 
-   /* pending APIs in the queue */
-@@ -146,9 +154,11 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -149,9 +153,11 @@ vlib_file_poll (vlib_main_t *vm)
        if (*vlib_worker_threads->wait_at_barrier)
  	goto epoll;
  
@@ -62,7 +47,7 @@ index 286b0d1f..d1b3544a 100644
  
    /* check for pending interrupts */
 diff --git a/src/vlib/stats/collector.c b/src/vlib/stats/collector.c
-index b23f3df5..f480c46d 100644
+index b23f3df5713c..f480c46d7e2b 100644
 --- a/src/vlib/stats/collector.c
 +++ b/src/vlib/stats/collector.c
 @@ -174,7 +174,12 @@ stat_segment_collector_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
@@ -79,7 +64,7 @@ index b23f3df5..f480c46d 100644
    return 0; /* or not */
  }
 diff --git a/src/vlib/tw_funcs.h b/src/vlib/tw_funcs.h
-index c64aaa3d..2224312c 100644
+index c64aaa3db45f..2224312cc859 100644
 --- a/src/vlib/tw_funcs.h
 +++ b/src/vlib/tw_funcs.h
 @@ -6,7 +6,11 @@
@@ -95,7 +80,7 @@ index c64aaa3d..2224312c 100644
  typedef enum
  {
 diff --git a/src/vnet/fib/fib_walk.c b/src/vnet/fib/fib_walk.c
-index a5a53d12..b1805534 100644
+index a5a53d127348..b180553426ed 100644
 --- a/src/vnet/fib/fib_walk.c
 +++ b/src/vnet/fib/fib_walk.c
 @@ -552,11 +552,15 @@ fib_walk_process (vlib_main_t * vm,
@@ -139,11 +124,11 @@ index a5a53d12..b1805534 100644
      }
  
 diff --git a/src/vnet/ip6-nd/ip6_mld.c b/src/vnet/ip6-nd/ip6_mld.c
-index 209aa4dd..dd5cbd2c 100644
+index ae71f45dc4dd..daa807f4c335 100644
 --- a/src/vnet/ip6-nd/ip6_mld.c
 +++ b/src/vnet/ip6-nd/ip6_mld.c
-@@ -401,7 +401,11 @@ ip6_mld_event_process (vlib_main_t * vm,
- 
+@@ -472,7 +472,11 @@ ip6_mld_event_process (vlib_main_t * vm,
+ {
    while (1)
      {
 +#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
@@ -151,14 +136,14 @@ index 209aa4dd..dd5cbd2c 100644
 +#else
        vlib_process_wait_for_event_or_clock (vm, 1. /* seconds */ );
 +#endif
+       vlib_process_get_events (vm, NULL);
  
-       if (!vlib_process_get_event_data (vm, &event_type))
- 	{
+       /* process interface list and send RAs as appropriate, update timer info */
 diff --git a/src/vnet/ip6-nd/ip6_ra.c b/src/vnet/ip6-nd/ip6_ra.c
-index 7c2a3d34..b106bf9b 100644
+index 08c6f4304d43..d6977d66c0a4 100644
 --- a/src/vnet/ip6-nd/ip6_ra.c
 +++ b/src/vnet/ip6-nd/ip6_ra.c
-@@ -1526,7 +1526,11 @@ ip6_ra_event_process (vlib_main_t * vm,
+@@ -1537,7 +1537,11 @@ ip6_ra_event_process (vlib_main_t * vm,
  
    while (1)
      {

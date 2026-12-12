@@ -22,9 +22,10 @@ typedef enum {
 /* Owner-local values only, embedded in FlowEntry. No heap/packet ownership. */
 typedef struct {
   uint64_t protocols;
-  uint32_t payload[2], lengths[2], observed[2], ips[2];
+  /* Extensions are owner-local; never serialized as catalog bits. */
+  uint32_t extended_protocols; /* 2001 + bit */
+  uint8_t last_evidence_tier, ech_seen, grpc_seen, tls_record_sides;
   uint32_t bytes;
-  uint16_t client_port, server_port;
   uint8_t attempts, available, stop_reason, last_outcome;
   uint32_t payload_packets[2];
   product_recognition_result_t sequence[PRODUCT_RECOGNITION_RESULTS];

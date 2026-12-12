@@ -14,6 +14,7 @@ final class RootNfqueueFirewallController {
     static final String PRODUCT_ROOT_NFQUEUE_LANES = "4";
     private static final String PRODUCT_ROOT_NFQUEUE_CHAIN = "SAKAMOTO_PRODUCT_OUTPUT";
     private static final String PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN = "SAKAMOTO_PRODUCT_INPUT";
+    private static final String PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN = "SAKAMOTO_PRODUCT_FORWARD";
     private static final String PRODUCT_ROOT_DNS_TCP_CHAIN = "SAKAMOTO_PRODUCT_S317_TCP";
     private static final String PRODUCT_ROOT_DNS_TCP_CT_CHAIN = "SAKAMOTO_PRODUCT_S317_CT";
     private static final String PRODUCT_ROOT_DNS_TCP_TABLE = "1396985427";
@@ -34,10 +35,16 @@ final class RootNfqueueFirewallController {
 
     private final int uid;
     private final Consumer<String> log;
+    private final boolean enableForwardHook;
 
     RootNfqueueFirewallController(int uid, Consumer<String> log) {
+        this(uid, log, false);
+    }
+
+    RootNfqueueFirewallController(int uid, Consumer<String> log, boolean enableForwardHook) {
         this.uid = uid;
         this.log = log;
+        this.enableForwardHook = enableForwardHook;
     }
 
     /** The caller must establish that cross-generation cleanup is authorized. */
@@ -57,12 +64,14 @@ final class RootNfqueueFirewallController {
             command.append(productRootDnsTcpCleanup(tool))
                     .append(removeChain(tool, "mangle", "OUTPUT", PRODUCT_ROOT_NFQUEUE_CHAIN))
                     .append(removeChain(tool, "mangle", "INPUT", PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN))
+                    .append(removeChain(tool, "mangle", "FORWARD", PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN))
                     .append(removeChain(tool, "mangle", "OUTPUT", LEGACY_OUTPUT_CHAIN))
                     .append(removeChain(tool, "mangle", "INPUT", LEGACY_INPUT_CHAIN));
         }
         // Deleting an already absent rule can fail. The final table reads,
         // not individual delete exit codes, prove both families are clean.
         String mangleChains = PRODUCT_ROOT_NFQUEUE_CHAIN + "|" + PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN
+                + "|" + PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN
                 + "|" + LEGACY_OUTPUT_CHAIN + "|" + LEGACY_INPUT_CHAIN
                 + "|" + PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
         return command.append("failed=0; ")
@@ -108,6 +117,10 @@ final class RootNfqueueFirewallController {
                         PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "176:177", ownerCount)
                 + productRootFamilyHooks("ip6tables", PRODUCT_ROOT_NFQUEUE_CHAIN,
                         PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "178:179", ownerCount);
+        if (enableForwardHook) {
+            command += productRootForwardHook("iptables", "176:177")
+                    + productRootForwardHook("ip6tables", "178:179");
+        }
         for (int attempt = 1; attempt <= PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS;
                 attempt++) {
             long began = SystemClock.elapsedRealtime();
@@ -207,6 +220,22 @@ final class RootNfqueueFirewallController {
         commands.append(tool).append(" -w -t mangle -A POSTROUTING -j ").append(ct).append("; ");
         commands.append(tool).append(" -w -t mangle -C POSTROUTING -j ").append(ct).append("; ");
         return commands.toString();
+    }
+
+    /** Transit shares the family queues, without local owner or DNS redirect rules. */
+    private static String productRootForwardHook(String tool, String range) {
+        String chain = PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN;
+        String table = tool + " -w -t mangle ";
+        String echo = "ip6tables".equals(tool) ? "ipv6-icmp --icmpv6-type " : "icmp --icmp-type ";
+        StringBuilder commands = new StringBuilder(table).append("-N ").append(chain).append("; ");
+        for (String match : new String[] {"udp", "tcp", echo + "echo-request", echo + "echo-reply"}) {
+            String rule = chain + " -p " + match + " -j NFQUEUE --queue-balance "
+                    + range + " --queue-bypass; ";
+            commands.append(table).append("-A ").append(rule)
+                    .append(table).append("-C ").append(rule);
+        }
+        return commands.append(table).append("-I FORWARD -j ").append(chain).append("; ")
+                .append(table).append("-C FORWARD -j ").append(chain).append("; ").toString();
     }
 
     /** Each family's TCP/UDP/Echo INPUT and OUTPUT share Q2. Kernel queue

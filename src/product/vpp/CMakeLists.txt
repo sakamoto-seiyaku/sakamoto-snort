@@ -5,7 +5,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE.tcp" DESTINATION share/lice
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/rax/LICENSE" DESTINATION share/licenses/sakamoto RENAME rax-LICENSE)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/cares/upstream/LICENSE.md"
   DESTINATION share/licenses/sakamoto RENAME c-ares-LICENSE)
-project(sakamoto_product_core_plugin LANGUAGES C CXX)
+project(sakamoto_product_core_plugin LANGUAGES C)
 option(SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   "Compile synthetic fault and validation hooks into the Product plugin" OFF)
 option(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -221,6 +221,18 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 # Run the pinned official generator unchanged. Normalize only its depfile so
 # an API with no imports does not make Ninja rebuild the plugin forever.
 set(VPP_APIGEN "${Python3_EXECUTABLE};${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/product/vpp-apigen-cache.py;${VPP_APIGEN}")
+# VPP 26.10's source VPPConfig.cmake contains @VPP_PLATFORM@/@VPP_RUNTIME_DIR@
+# configure placeholders; pre-seed defaults so direct source inclusion works
+# on both Linux Host and Android cross-builds.
+if(NOT DEFINED VPP_PLATFORM OR VPP_PLATFORM STREQUAL "@VPP_PLATFORM@")
+  set(VPP_PLATFORM "default" CACHE STRING "VPP target platform" FORCE)
+endif()
+if(NOT DEFINED VPP_RUNTIME_DIR OR VPP_RUNTIME_DIR STREQUAL "@VPP_RUNTIME_DIR@")
+  set(VPP_RUNTIME_DIR "${CMAKE_INSTALL_BINDIR}" CACHE STRING "Relative runtime directory path" FORCE)
+endif()
+if(NOT DEFINED VPP_LIBRARY_DIR OR VPP_LIBRARY_DIR STREQUAL "@VPP_LIBRARY_DIR@")
+  set(VPP_LIBRARY_DIR "${CMAKE_INSTALL_LIBDIR}" CACHE STRING "Relative library directory path" FORCE)
+endif()
 include("${VPP_SOURCE_DIR}/src/cmake/VPPConfig.cmake")
 include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -229,8 +241,15 @@ include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/hev"
                  "${CMAKE_CURRENT_BINARY_DIR}/hev")
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/libprotoident"
-                 "${CMAKE_CURRENT_BINARY_DIR}/libprotoident")
+set(SAKAMOTO_SVI_FFI_LIB "${SAKAMOTO_SVI_FFI_LIB}" CACHE FILEPATH
+  "Prebuilt #![no_std] SVI FFI static archive (libsvi_ffi.a)")
+if(NOT SAKAMOTO_SVI_FFI_LIB OR NOT EXISTS "${SAKAMOTO_SVI_FFI_LIB}")
+  message(FATAL_ERROR
+    "SAKAMOTO_SVI_FFI_LIB must point to a built libsvi_ffi.a static archive")
+endif()
+add_library(sakamoto_svi_ffi STATIC IMPORTED)
+set_target_properties(sakamoto_svi_ffi PROPERTIES
+  IMPORTED_LOCATION "${SAKAMOTO_SVI_FFI_LIB}")
 
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/mbedtls"
                  "${CMAKE_CURRENT_BINARY_DIR}/mbedtls")
@@ -288,6 +307,10 @@ add_vpp_plugin(product_core
     product_domains_memory.c
     product_domains_rax.c
     product_flow_entry.c
+    product_flow_slab.c
+    product_resource_scope.c
+    product_skimg.c
+    product_svi.c
     product_flow_lpi.c
     product_flow_sni.c
     product_flow_http.c
@@ -356,8 +379,8 @@ if(SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS OR
   target_compile_definitions(product_core_plugin PRIVATE
     SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS=1)
 endif()
-target_link_libraries(product_core_plugin sakamoto_hev_owner sakamoto_lpi sakamoto_quic_crypto sakamoto_dns_wire m)
-target_link_options(product_core_plugin PRIVATE -Wl,--exclude-libs,libsakamoto_dns_wire.a)
+target_link_libraries(product_core_plugin sakamoto_hev_owner sakamoto_svi_ffi sakamoto_quic_crypto sakamoto_dns_wire m)
+target_link_options(product_core_plugin PRIVATE -Wl,--exclude-libs,libsakamoto_dns_wire.a -Wl,--exclude-libs,libsvi_ffi.a)
 if(ANDROID)
   # Inline native timer scheduling must use the same 1 ms tick as the
   # allowlisted Android VPP stage, not the upstream 10 us host default.

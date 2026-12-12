@@ -102,24 +102,23 @@ typedef unsigned long uword;
 #define PRODUCT_EVIDENCE_ADD(name,value) do { (void)(value); } while (0)
 #define PRODUCT_EVIDENCE_SUB(name,value) do { (void)(value); } while (0)
 #define clib_panic(message) do { fputs((message), stderr); abort(); } while (0)
-typedef struct { u32 thread_index; } vlib_main_t;
+typedef struct { u32 size; u64 head, tail; } vlib_handoff_queue_t;
+typedef struct { vlib_handoff_queue_t **vlib_handoff_queues; } vlib_handoff_queue_main_t;
+typedef struct { u32 thread_index; vlib_handoff_queue_main_t *handoff_queue_mains; } vlib_main_t;
 typedef struct { u32 node_index; } vlib_node_runtime_t;
 typedef struct { u32 n_vectors, vectors[VLIB_FRAME_SIZE]; } vlib_frame_t;
-typedef struct { u32 nelts; u64 head, tail; } vlib_frame_queue_t;
-typedef struct { vlib_frame_queue_t **vlib_frame_queues; } vlib_frame_queue_main_t;
-typedef struct { vlib_frame_queue_main_t *frame_queue_mains; } vlib_thread_main_t;
 #define vec_elt_at_index(vector,index) (&(vector)[index])
-static_always_inline vlib_thread_main_t *vlib_get_thread_main(void) {
-  static vlib_frame_queue_t queues[PRODUCT_GRAPH_WORKERS + 1];
-  static vlib_frame_queue_t *pointers[PRODUCT_GRAPH_WORKERS + 1];
-  static vlib_frame_queue_main_t mains[32];
-  static vlib_thread_main_t threads = {.frame_queue_mains = mains};
+static_always_inline vlib_main_t *vlib_get_main(void) {
+  static vlib_handoff_queue_t queues[PRODUCT_GRAPH_WORKERS + 1];
+  static vlib_handoff_queue_t *pointers[PRODUCT_GRAPH_WORKERS + 1];
+  static vlib_handoff_queue_main_t mains[32];
+  static vlib_main_t main_vm = {.handoff_queue_mains = mains};
   for (u32 i = 0; i <= PRODUCT_GRAPH_WORKERS; ++i) {
     pointers[i] = &queues[i];
-    queues[i].nelts = 2;
+    queues[i].size = 2;
   }
-  for (u32 i = 0; i < 32; ++i) mains[i].vlib_frame_queues = pointers;
-  return &threads;
+  for (u32 i = 0; i < 32; ++i) mains[i].vlib_handoff_queues = pointers;
+  return &main_vm;
 }
 typedef struct {
   u8 opaque[40], opaque2[56];

@@ -552,7 +552,7 @@
      }
    return vapi_shm_client_disconnect (ctx);
  }
-@@ -1313,55 +1197,28 @@
+@@ -1312,55 +1196,28 @@
  static vapi_error_e
  vapi_sock_disconnect (vapi_ctx_t ctx)
  {
@@ -628,7 +628,7 @@
    ctx->connected = false;
    return rv;
  }
-@@ -1547,14 +1404,10 @@
+@@ -1546,14 +1403,10 @@
  }
  
  static vapi_error_e
@@ -645,7 +645,7 @@
  
    if (rv != VAPI_OK)
      {
-@@ -1571,9 +1424,9 @@
+@@ -1570,9 +1423,9 @@
    return rv;
  }
  
@@ -658,7 +658,7 @@
  {
    if (!ctx || !ctx->connected || !msg || !msg_size)
      {
-@@ -1584,7 +1437,9 @@
+@@ -1583,7 +1436,9 @@
  again:
    if (ctx->use_uds)
      {
@@ -669,7 +669,7 @@
      }
    else
      {
-@@ -1594,11 +1449,21 @@
+@@ -1593,11 +1448,21 @@
    if (rv != VAPI_OK)
      return rv;
  
@@ -691,7 +691,7 @@
  	  vapi_msg_memclnt_keepalive_reply *reply = NULL;
  	  do
  	    {
-@@ -1610,8 +1475,22 @@
+@@ -1609,8 +1474,22 @@
  	    vapi_lookup_vl_msg_id (ctx, vapi_msg_id_memclnt_keepalive_reply);
  	  reply->payload.retval = 0;
  	  vapi_msg_memclnt_keepalive_reply_hton (reply);
@@ -716,7 +716,7 @@
  	  vapi_msg_free (ctx, *msg);
  	  goto again;
  	}
-@@ -1620,6 +1499,22 @@
+@@ -1619,6 +1498,22 @@
    return rv;
  }
  
@@ -739,7 +739,7 @@
  vapi_error_e
  vapi_wait (vapi_ctx_t ctx)
  {
-@@ -1658,7 +1553,10 @@
+@@ -1657,7 +1552,10 @@
  	    ctx->requests[tmp].context == context ? "matched" : "stopped",
  	    tmp);
    vapi_error_e rv = VAPI_OK;
@@ -751,7 +751,7 @@
      {
        while (ctx->requests_start != tmp)
  	{
-@@ -1794,8 +1692,11 @@
+@@ -1793,8 +1691,11 @@
    return __vapi_metadata.msgs[id]->verify_msg_size (buf, buf_size);
  }
  
@@ -765,7 +765,7 @@
  {
    VAPI_DBG ("vapi_dispatch_one()");
    void *msg;
-@@ -1803,7 +1704,8 @@
+@@ -1802,7 +1703,8 @@
    svm_q_conditional_wait_t cond =
      vapi_is_nonblocking (ctx) ? (wait_time ? SVM_Q_TIMEDWAIT : SVM_Q_NOWAIT) :
  				      SVM_Q_WAIT;
@@ -775,7 +775,7 @@
    if (VAPI_OK != rv)
      {
        VAPI_DBG ("vapi_recv failed with rv=%d", rv);
-@@ -1825,6 +1727,16 @@
+@@ -1824,6 +1726,16 @@
        return VAPI_EINVAL;
      }
    const vapi_msg_id_t id = ctx->vl_msg_id_to_vapi_msg_t[vpp_id];
@@ -792,7 +792,7 @@
    vapi_get_swap_to_host_func (id) (msg);
    if (vapi_verify_msg_size (id, msg, size))
      {
-@@ -1834,7 +1746,8 @@
+@@ -1833,7 +1745,8 @@
    u32 context;
    if (vapi_msg_is_with_context (id))
      {
@@ -802,7 +802,7 @@
        /* is this a message originating from VAPI? */
        VAPI_DBG ("dispatch, context is %x", context);
        if (context & context_counter_mask)
-@@ -1851,6 +1764,13 @@
+@@ -1850,6 +1763,13 @@
  }
  
  vapi_error_e
@@ -816,7 +816,7 @@
  vapi_dispatch_one (vapi_ctx_t ctx)
  {
    return vapi_dispatch_one_timedwait (ctx, 0);
-@@ -1859,16 +1779,20 @@
+@@ -1858,16 +1778,20 @@
  vapi_error_e
  vapi_dispatch (vapi_ctx_t ctx)
  {
