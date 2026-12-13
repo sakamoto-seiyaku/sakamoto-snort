@@ -148,12 +148,29 @@ uint32_t product_flow_sni_retained_bytes(const product_flow_entry_t *entry)
 }
 void product_flow_sni_stop(product_flow_entry_t *entry,unsigned reason)
 {
-  if(!entry->sni.stop) entry->sni.stop=(uint8_t)reason;
+  /* The first stop publishes the final result and relinquishes this union.
+   * A later stop (notably END) may find live HTTP/SOCKS state in its place. */
+  if(entry->sni.stop) return;
+  entry->sni.stop=(uint8_t)reason;
   entry->sni.deadline_us=0;
-  /* Return all logical cache ranges immediately; reserved capacity belongs
-   * to the preallocated Flow pool and can never become a parser-slot quota. */
-  if(entry->key.protocol==17) memset(&entry->quic_crypto,0,sizeof entry->quic_crypto);
-  else memset(&entry->tcp_bytes,0,sizeof entry->tcp_bytes);
+  ++entry->names_revision;
+  if(entry->key.protocol==17) {
+    /* No CRYPTO writes precede authenticated anchoring or DTLS selection. */
+    if(entry->quic_crypto.anchored || entry->sni.dtls)
+      memset(&entry->quic_crypto,0,sizeof entry->quic_crypto);
+  } else if(entry->key.protocol==6) {
+    product_tcp_byte_cache_t *cache=&entry->tcp_bytes;
+    if(!cache->started[0] && !cache->started[1]) return;
+    /* Every write is covered by a merged range, including sparse data.
+     * Clear just those spans and the metadata, leaving a zero union. */
+    for(unsigned side=0;side<2;++side)
+      for(unsigned i=0;i<cache->range_count[side];++i) {
+        unsigned first=cache->ranges[side][i].first;
+        memset(cache->bytes[side]+first,0,cache->ranges[side][i].last-first);
+      }
+    size_t metadata=offsetof(product_tcp_byte_cache_t,base_sequence);
+    memset((uint8_t *)cache+metadata,0,sizeof *cache-metadata);
+  }
 }
 void product_flow_sni_observe(product_flow_entry_t *entry,
   const product_packet_facts_t *facts,const uint8_t *payload,uint32_t length)

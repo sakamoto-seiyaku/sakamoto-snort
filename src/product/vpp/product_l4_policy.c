@@ -1220,13 +1220,33 @@ cache_guard (product_policy_cache_guard_t *guard,
 #undef COPY
 }
 
+static inline uint64_t
+cache_mix_word (uint64_t state, const unsigned char *bytes)
+{
+  uint64_t word;
+  memcpy (&word, bytes, sizeof (word));
+  state ^= word;
+  return ((state << 27) | (state >> 37)) * UINT64_C (0x9e3779b185ebca87);
+}
+
 static product_policy_cache_entry_t *
 cache_entry (product_policy_cache_t *cache, const product_policy_cache_guard_t *guard)
 {
-  uint64_t hash = UINT64_C (14695981039346656037);
+  /* Two independent chains over the entire canonical guard. Only the slot
+   * depends on this native-endian hash; both callers compare all bytes. */
+  _Static_assert (sizeof (*guard) % sizeof (uint64_t) == 0, "whole guard words");
   const unsigned char *bytes = (const unsigned char *) guard;
-  for (size_t i = 0; i < sizeof (*guard); ++i)
-    hash = (hash ^ bytes[i]) * UINT64_C (1099511628211);
+  uint64_t even = UINT64_C (0x243f6a8885a308d3);
+  uint64_t odd = UINT64_C (0x13198a2e03707344);
+  size_t offset = 0;
+  for (; offset + 2 * sizeof (uint64_t) <= sizeof (*guard); offset += 2 * sizeof (uint64_t))
+    {
+      even = cache_mix_word (even, bytes + offset);
+      odd = cache_mix_word (odd, bytes + offset + sizeof (uint64_t));
+    }
+  if (offset < sizeof (*guard))
+    even = cache_mix_word (even, bytes + offset);
+  uint64_t hash = even ^ ((odd << 31) | (odd >> 33));
   /* Mix high bits before reducing to a power-of-two capacity. Sequential Flow
    * incarnations correlated with endpoint ports otherwise cluster in low bits. */
   hash ^= hash >> 33;

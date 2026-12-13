@@ -70,10 +70,17 @@ static void parser_deadline(void)
     60000000,PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED));
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,absent,10));
   assert(product_flow_runtime_next_deadline(pool)==100+PRODUCT_SNI_TIMEOUT_US);
+  product_flow_feature_snapshot_t snapshot;
+  product_flow_sync_features (&snapshot, o.entry, 1);
+  assert (!snapshot.names.sni_stop);
   uint32_t closed=99;
   assert(!product_flow_runtime_run_due(pool,100+PRODUCT_SNI_TIMEOUT_US,1,&closed));
   assert(!closed && o.entry->linked && o.entry->deadline_us==60000000);
   assert(o.entry->sni.stop==PRODUCT_SNI_TIMEOUT && !o.entry->sni.result);
+  assert (snapshot.copied_names_revision != o.entry->names_revision);
+  assert (snapshot.copied_recognition_revision == o.entry->recognition_revision);
+  product_flow_sync_features (&snapshot, o.entry, 0);
+  assert (snapshot.names.sni_stop == PRODUCT_SNI_TIMEOUT);
   assert(!o.entry->tcp_bytes.length[0]);
   assert(product_flow_runtime_next_deadline(pool)==60000000);
   product_flow_runtime_destroy(pool);
@@ -352,9 +359,23 @@ static void recognition_stopped_before_reassembly(void)
   for(unsigned i=0;i<10;++i) stream_send(&c,0,156,wire+56,3500,16);
   assert(c.observation.entry->lpi.stop_reason);
   assert(!c.observation.entry->sni.result && c.observation.entry->sni.bytes==3500);
+  product_flow_feature_snapshot_t snapshot;
+  product_flow_sync_features (&snapshot, c.observation.entry, 1);
+  uint32_t attempts = snapshot.recognition.payload_packets[0];
+  unsigned prior_results = snapshot.recognition.count;
   stream_send(&c,0,100,wire,56,16);
   assert(c.observation.entry->sni.result==PRODUCT_SNI_ABSENT);
   assert(c.observation.entry->lpi.available && (c.observation.entry->lpi.protocols&4));
+  assert (snapshot.copied_names_revision != c.observation.entry->names_revision);
+  assert (snapshot.copied_recognition_revision != c.observation.entry->recognition_revision);
+  product_flow_sync_features (&snapshot, c.observation.entry, 0);
+  assert (snapshot.names.sni_result == PRODUCT_SNI_ABSENT);
+  assert (snapshot.recognition.payload_packets[0] == attempts);
+  assert (snapshot.recognition.count == prior_results + 1);
+  assert (snapshot.recognition.sequence[prior_results].id == 1003);
+  assert (snapshot.recognition.sequence[prior_results].payload_packet == attempts);
+  static const unsigned char zero[sizeof (product_tcp_byte_cache_t)];
+  assert (!memcmp (&c.observation.entry->tcp_bytes, zero, sizeof zero));
   product_flow_runtime_destroy(c.pool);
 }
 static void record_split_and_pre_flow_drop(void)

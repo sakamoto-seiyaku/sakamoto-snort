@@ -100,6 +100,11 @@ static void independent_simultaneous_waiters(void)
  assert(replies==2&&received_ids[0]==0x1234&&received_ids[1]==0xabcd);
  assert(received_uids[0]==10123&&received_uids[1]==10124);
  assert(cancellations==1&&product_dns_proxy_resources(proxy).active==0);
+ assert(product_dns_proxy_deadline(proxy)==UINT64_MAX);
+ product_dns_proxy_advance(proxy,31000000,5,3);
+ assert(product_dns_proxy_resources(proxy).cache_entries==1);
+ product_dns_proxy_advance(proxy,31000001,5,3);
+ assert(!product_dns_proxy_resources(proxy).cache_entries && sends==1 && replies==2);
  product_dns_proxy_close(proxy);
 }
 static void submit_pair(product_dns_proxy_t *proxy,uint64_t delay)
@@ -133,6 +138,7 @@ static void cancelling_one_waiter_keeps_the_other_before_candidate_deadline(void
  product_dns_proxy_t *proxy=open_proxy();submit_pair(proxy,1000000);
  product_dns_proxy_cancel(proxy,&waiter_keys[0],2100000);
  assert(!replies&&!cancellations&&product_dns_proxy_resources(proxy).active==1);
+ assert(product_dns_proxy_deadline(proxy)==2500000);
  answer_pair(proxy,3500000);
  assert(replies==1&&received_uids[0]==10124&&received_codes[0]==0&&cancellations==1);
  assert(product_dns_proxy_resources(proxy).cancelled==1);

@@ -220,7 +220,6 @@ pub(super) fn verify(p: Packet, id: u16) -> Verdict {
                 require((uri == b"*" || uri.starts_with(b"rtsp://")) && fields.next().is_none())?;
             }
         }
-        2023 => return catalog::verify(p, id),
         _ => return None,
     }
     hit(

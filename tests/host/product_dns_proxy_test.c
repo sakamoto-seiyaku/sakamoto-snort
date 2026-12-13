@@ -263,6 +263,7 @@ static void request_lifetime_is_bounded_and_late_events_are_inert (void)
   product_dns_proxy_callbacks_t callbacks = {.send=send_query,.reply=reply,.cancel=cancel,.acquire=acquire};
   product_dns_proxy_t *proxy=product_dns_proxy_open (80,&route,&callbacks,NULL);
   unsigned before_replies=replies, before_cancellations=cancellations;
+  assert (product_dns_proxy_deadline (proxy)==UINT64_MAX);
   assert (proxy && product_dns_proxy_submit (proxy,&input,question,sizeof (question),&snapshot));
   product_dns_proxy_key_t old=sent_key;
   product_dns_proxy_resources_t resources=product_dns_proxy_resources (proxy);
@@ -274,6 +275,7 @@ static void request_lifetime_is_bounded_and_late_events_are_inert (void)
   product_dns_proxy_answer (proxy,&old,PRODUCT_DNS_PROXY_UDP,question,sizeof (question),104);
   resources=product_dns_proxy_resources (proxy);
   assert (!resources.active && resources.cancelled==1 && resources.stale==3 && replies==before_replies);
+  assert (product_dns_proxy_deadline (proxy)==UINT64_MAX);
   assert (cancellations==before_cancellations+1);
   ++input.token; input.identity.now_us=200;
   assert (product_dns_proxy_submit (proxy,&input,question,sizeof (question),&snapshot));
@@ -282,7 +284,9 @@ static void request_lifetime_is_bounded_and_late_events_are_inert (void)
   assert (product_dns_proxy_deadline (proxy)==200+PRODUCT_DNS_PROXY_RETRY_US);
   product_dns_proxy_advance (proxy,200+PRODUCT_DNS_PROXY_RETRY_US,0,1);
   assert (sends==first_sends+1 && !memcmp (&live,&sent_key,sizeof (live)) && sent_deadline==deadline);
+  assert (product_dns_proxy_deadline (proxy)==deadline);
   product_dns_proxy_advance (proxy,deadline,0,1);
+  assert (product_dns_proxy_deadline (proxy)==UINT64_MAX);
   product_dns_proxy_advance (proxy,deadline+1,0,1);
   assert (replies==before_replies+1 && (received[3]&15)==2 && completed.result==PRODUCT_DNS_PROXY_SERVFAIL);
   assert (!product_dns_proxy_resources (proxy).active && cancellations==before_cancellations+2);

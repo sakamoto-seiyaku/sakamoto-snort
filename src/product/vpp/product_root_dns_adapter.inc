@@ -64,6 +64,7 @@ typedef struct {
   product_dns_proxy_t *proxy;
   product_root_dns_io_t *io;
   product_root_dns_tcp_io_t *tcp_io;
+  u32 tcp_binding_active_count;
   root_dns_tcp_binding_t tcp_bindings[ROOT_DNS_TCP_BINDINGS];
   u64 tcp_admission_failed, tcp_identity_rejected;
   const product_l4_policy_view_t *event_view;
@@ -710,12 +711,26 @@ static void root_dns_tcp_delivered(void *opaque,u64 token,int success)
     return;
   }
 }
+/* Root and VPN share this owner-local pool. Refreshing a live binding does
+ * not acquire another slot; only release of an active slot decrements it. */
+static void root_dns_tcp_activate(root_dns_owner_t *owner, root_dns_tcp_binding_t *binding)
+{
+  if (!binding->active) {
+    binding->active = 1;
+    ++owner->tcp_binding_active_count;
+  }
+}
+static void root_dns_tcp_release(root_dns_owner_t *owner, root_dns_tcp_binding_t *binding)
+{
+  memset(binding, 0, sizeof(*binding));
+  --owner->tcp_binding_active_count;
+}
 static void root_dns_tcp_ended(void *opaque,u64 session,u64 now)
 {
   root_dns_owner_t *owner=opaque;
   for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
     if(owner->tcp_bindings[i].active && owner->tcp_bindings[i].session==session)
-      memset(&owner->tcp_bindings[i],0,sizeof(owner->tcp_bindings[i]));
+      root_dns_tcp_release(owner, &owner->tcp_bindings[i]);
   product_dns_proxy_session_end(owner->proxy,owner->generation,session,now);
 }
 static const product_root_dns_tcp_callbacks_t root_dns_tcp_callbacks={
@@ -955,6 +970,7 @@ void product_root_dns_adapter_quiesce (vlib_main_t *vm)
         (unsigned long long) (owner->proxy ? owner->cache_baseline_bytes : 0));
       product_root_dns_tcp_io_close(owner->tcp_io,root_dns_now(owner->vm)); owner->tcp_io=NULL;
       memset(owner->tcp_bindings,0,sizeof(owner->tcp_bindings));
+      owner->tcp_binding_active_count = 0;
       product_root_dns_io_close (owner->io); owner->io = NULL;
       root_dns_close_raw (owner);
     }
@@ -983,12 +999,13 @@ uint64_t product_root_dns_adapter_deadline (unsigned index)
   root_dns_owner_t *owner = &root_dns_owners[index];
   u64 next = product_dns_proxy_deadline (owner->proxy), io = product_root_dns_io_deadline (owner->io);
   u64 tcp=product_root_dns_tcp_io_deadline(owner->tcp_io); if(tcp<next)next=tcp;
-  for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
-    if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<next)
-      next=owner->tcp_bindings[i].deadline;
   if (io < next) next = io;
   if (owner->retry_at && owner->retry_at < next) next = owner->retry_at;
   if (!owner->replies && owner->raw_idle && owner->raw_idle < next) next = owner->raw_idle;
+  if (!owner->tcp_binding_active_count) return next;
+  for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
+    if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<next)
+      next=owner->tcp_bindings[i].deadline;
   return next;
 }
 uint32_t product_root_dns_adapter_pending (unsigned index)
@@ -1056,9 +1073,10 @@ void product_root_dns_adapter_expire (vlib_main_t *vm, uint64_t now)
   if(owner->tcp_io && !tcp_status.accepting && !tcp_status.clients) {
     product_root_dns_tcp_io_close(owner->tcp_io,now);owner->tcp_io=NULL;
   }
-  for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
-    if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<=now)
-      memset(&owner->tcp_bindings[i],0,sizeof(owner->tcp_bindings[i]));
+  if (owner->tcp_binding_active_count)
+    for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
+      if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<=now)
+        root_dns_tcp_release(owner, &owner->tcp_bindings[i]);
   if (owner->raw_idle && owner->raw_idle <= now) root_dns_close_raw (owner);
   root_dns_publish_ready (owner);
 }
@@ -1206,7 +1224,7 @@ static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 bi,product_packet_lease_t *le
   }
   if(!taken && !product_flow_entry_select_vpn_dns_tcp(product_packet_graph_main.flow_pools[index],flow->slot,
       owner->generation,flow->entry->incarnation,1))goto failed;
-  binding->active=1;
+  root_dns_tcp_activate(owner, binding);
   vlib_buffer_t *buffer=vlib_get_buffer(vm,bi);u64 session=0;
   product_vpn_flow_stack_input_result_t result=product_vpn_flow_stack_driver_local_tcp(vm,
     vlib_buffer_get_current(buffer),buffer->current_length,&lease->platform,
@@ -1281,7 +1299,7 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
   for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i) {
     root_dns_tcp_binding_t *candidate=&owner->tcp_bindings[i];
     if(candidate->active && !candidate->session && candidate->deadline<=now)
-      memset(candidate,0,sizeof(*candidate));
+      root_dns_tcp_release(owner, candidate);
     if(!candidate->active && !free_binding)free_binding=candidate;
     if(root_dns_tcp_same_tuple(candidate,lease) &&
         candidate->input.identity.generation==owner->generation &&
@@ -1325,7 +1343,7 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
   input->token=lease->origin_obligation_id;
   if(syn && !taken && !product_flow_entry_take_root_dns_tcp(product_packet_graph_main.flow_pools[index],
        flow->slot,owner->generation,flow->entry->incarnation))goto unavailable;
-  binding->active=1;
+  root_dns_tcp_activate(owner, binding);
   if(syn) { binding->syn_sequence=lease->facts.tcp_sequence;
     if(!binding->session)binding->deadline=now+PRODUCT_DNS_REQUEST_US; }
   lease->platform.reserved|=(index+1)<<PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT;
@@ -1554,7 +1572,7 @@ void product_root_dns_vpn_session_end (vlib_main_t *vm, uint64_t generation, uin
     if(owner->profile==2 && generation==owner->generation)
       for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
         if(owner->tcp_bindings[i].active && owner->tcp_bindings[i].session==session)
-          memset(&owner->tcp_bindings[i],0,sizeof(owner->tcp_bindings[i]));
+          root_dns_tcp_release(owner, &owner->tcp_bindings[i]);
   }
 }
 

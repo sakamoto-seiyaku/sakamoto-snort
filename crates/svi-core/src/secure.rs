@@ -32,13 +32,14 @@ fn hello(mut body: &[u8], client: bool) -> Option<u32> {
 
 #[inline]
 pub(super) fn tls(p: Packet, id: u16) -> Verdict {
-    let b = p.b;
-    require(matches!(b, [22, 3, 0..=3, ..]))?;
-    let len = be(b, 3)?;
+    let [22, 3, 0..=3, hi, lo, kind, a, b, c, rest @ ..] = p.b else {
+        return None;
+    };
+    let len = u16::from_be_bytes([*hi, *lo]) as usize;
     require((4..=18432).contains(&len))?;
-    let r = b.get(5..)?.get(..len)?;
-    let size = u24(r, 1)?;
-    let kind = byte(r, 0)?;
+    let record = rest.get(..len - 4)?;
+    let size = u32::from_be_bytes([0, *a, *b, *c]) as usize;
+    let kind = *kind;
     // A bare HelloRequest is only a hint; require both sides at the owner.
     if kind == 0 && size == 0 && id == 1003 {
         return Some(SkVerifyResult {
@@ -49,7 +50,7 @@ pub(super) fn tls(p: Packet, id: u16) -> Verdict {
         });
     }
     require(matches!(kind, 1 | 2))?;
-    let body = r.get(4..)?.get(..size);
+    let body = record.get(..size);
     let parsed = body.and_then(|s| hello(s, kind == 1));
     let flags = parsed.unwrap_or_default()
         | if size == 0 {
@@ -74,8 +75,12 @@ pub(super) fn tls(p: Packet, id: u16) -> Verdict {
 
 #[inline]
 fn varint(b: &mut &[u8]) -> Option<usize> {
-    let n = 1usize << (byte(b, 0)? >> 6);
-    let (first, rest) = take(b, n)?.split_first()?;
+    let (&first, tail) = b.split_first()?;
+    *b = tail;
+    if first < 64 {
+        return Some(first as usize);
+    }
+    let rest = take(b, (1usize << (first >> 6)) - 1)?;
     Some(
         rest.iter()
             .fold((first & 63) as usize, |a, &x| (a << 8) | x as usize),

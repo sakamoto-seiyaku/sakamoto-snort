@@ -82,7 +82,42 @@ typedef struct {
   uint32_t high_water;
   uint8_t accepting;
   product_dns_request_t requests[PRODUCT_DNS_REQUESTS];
+  /* Includes replied, ambiguous and generated-return tombstones. The minimum
+   * is valid exactly while nonempty; overflow_until is a separate timer. */
+  uint64_t min_request_deadline;
+  uint32_t active_count;
+  uint8_t min_deadline_valid;
+  uint64_t active_bitmap[PRODUCT_DNS_REQUESTS / 64U];
 } product_dns_owner_t;
+_Static_assert(PRODUCT_DNS_REQUESTS % 64U == 0, "DNS bitmap covers whole words");
+
+/* Preserve slot order. The caller may remove the current slot, but must not
+ * insert or remove other slots during iteration. */
+typedef struct {
+  const product_dns_owner_t *owner;
+  uint64_t bits;
+  unsigned word, remaining;
+} product_dns_request_iter_t;
+
+static inline product_dns_request_iter_t product_dns_active_requests (const product_dns_owner_t *owner)
+{
+  return (product_dns_request_iter_t) {.owner = owner, .remaining = owner->active_count};
+}
+
+static inline int product_dns_request_next (product_dns_request_iter_t *it, unsigned *index)
+{
+  if (!it->remaining) return 0;
+  while (!it->bits)
+    {
+      if (it->word == PRODUCT_DNS_REQUESTS / 64U) return 0;
+      it->bits = it->owner->active_bitmap[it->word++];
+    }
+  *index = (it->word - 1U) * 64U + (unsigned) __builtin_ctzll (it->bits);
+  it->bits &= it->bits - 1U;
+  --it->remaining;
+  return 1;
+}
+
 typedef struct {
   uint64_t lists;
   uint16_t length;

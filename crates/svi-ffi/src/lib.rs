@@ -2,9 +2,9 @@
 #![cfg_attr(all(not(test), panic = "abort"), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! The C plugin can link the release (panic=abort) staticlib directly.
-//! For a verifier-only archive, including the panic=unwind audit, emit
-//! one object without bundling the toolchain's core and compiler_builtins:
+//! The plugin uses tools/product/build-svi-ffi.sh for its fat-LTO archive.
+//! For the separate panic=unwind audit, emit one object without bundling
+//! the toolchain's core and compiler_builtins:
 //!
 //! ```sh
 //! CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=unwind \
@@ -60,12 +60,11 @@ pub extern "C" fn svi_protocol_count() -> u32 {
 /// All non-null payloads are immutable, contiguous, initialized and live
 /// for the call. Lengths are u16 and the ABI requires a 64-bit target.
 unsafe fn verify(job: &SkVerifyJob) -> SkVerifyResult {
-    let b = if job.payload.is_null() || job.payload_len == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller lends exactly payload_len readable bytes.
-        unsafe { slice::from_raw_parts(job.payload, job.payload_len as usize) }
-    };
+    if job.payload_len == 0 || job.payload.is_null() {
+        return SkVerifyResult::default();
+    }
+    // SAFETY: the caller lends exactly payload_len readable bytes.
+    let b = unsafe { slice::from_raw_parts(job.payload, job.payload_len as usize) };
     svi_core::verify(b, job.candidate_id, job.sport, job.dport)
 }
 
@@ -91,7 +90,12 @@ pub unsafe extern "C" fn svi_verify_batch(
     results: *mut SkVerifyResult,
     count: u32,
 ) {
-    if jobs.is_null() || results.is_null() || count == 0 {
+    if count == 0 || jobs.is_null() || results.is_null() {
+        return;
+    }
+    if count == 1 {
+        // SAFETY: the two non-null arrays each contain one disjoint element.
+        unsafe { results.write(verify(&*jobs)) };
         return;
     }
     // SAFETY: u32 counts fit isize byte limits on 64-bit. MaybeUninit
@@ -106,5 +110,41 @@ pub unsafe extern "C" fn svi_verify_batch(
     for (job, dst) in jobs.iter().zip(out) {
         // SAFETY: same payload lifetime as svi_verify_one.
         dst.write(unsafe { verify(job) });
+    }
+}
+
+#[test]
+fn batch_matches_one_and_writes_only_count_results() {
+    let payload = b"SSH-2.0-test\r\n";
+    let job = |id, len| SkVerifyJob {
+        payload: payload.as_ptr(),
+        payload_len: len,
+        candidate_id: id,
+        sport: 1234,
+        dport: 22,
+    };
+    let len = payload.len() as u16;
+    let jobs = [
+        job(1005, len),
+        job(1009, 0),
+        job(1002, len),
+        job(1005, len),
+        SkVerifyJob {
+            payload: core::ptr::null(),
+            ..job(1005, len)
+        },
+    ];
+    let sentinel = SkVerifyResult {
+        status: 255,
+        ..Default::default()
+    };
+    for count in 0..=jobs.len() {
+        let mut results = [sentinel; 6];
+        // SAFETY: disjoint arrays; every non-null payload borrows the literal.
+        unsafe { svi_verify_batch(jobs.as_ptr(), results.as_mut_ptr(), count as u32) };
+        for (i, job) in jobs.iter().take(count).enumerate() {
+            assert_eq!(results[i], unsafe { svi_verify_one(job) });
+        }
+        assert!(results[count..].iter().all(|r| *r == sentinel));
     }
 }

@@ -135,6 +135,49 @@ static void overlapping_lists(void) {
     product_domains_destroy(domains);
 }
 
+static void owner_memberships(void) {
+    sakamoto_product_domains_t source={.list_count=64,.entry_count=1,
+        .entries={{.list=63,.length=11,.name="example.com"}}};
+    product_domains_t *old=NULL, *next=NULL;
+    assert(!product_domains_build(&source,&old));
+    source.entries[0].list=0;
+    assert(!product_domains_build(&source,&next));
+
+    product_domain_cache_t cache={0}, peer={0};
+    product_domain_cache_key_t key={.generation=1,.revision=2,.snapshot_hash=3,.incarnation=4};
+    const uint64_t high=UINT64_C(1)<<63;
+    uint8_t name[]="example.com";
+    assert(product_domains_match_cached(&cache,old,key,name,11)==high);
+    assert(product_domains_match_cached(&cache,old,key,name,11)==high);
+    /* A changed last byte, and a shorter prefix of the original, must miss. */
+    name[10]='n';
+    assert(!product_domains_match_cached(&cache,old,key,name,11));
+    assert(!product_domains_match_cached(&cache,old,key,name,11));
+    const product_domain_cache_entry_t *slot=&cache.entries[key.incarnation % PRODUCT_DOMAIN_CACHE_SLOTS];
+    assert(slot->length==11 && !slot->domain_lists && !memcmp(slot->name,name,11));
+    name[10]='m';
+    assert(product_domains_match_cached(&cache,old,key,name,11)==high);
+    assert(!product_domains_match_cached(&cache,old,key,name,10));
+    assert(product_domains_match_cached(&cache,old,key,name,11)==high);
+
+    /* Each change alone must invalidate the same slot. A protected reader
+     * may still use the old snapshot after the new one has been queried. */
+    product_domain_cache_key_t changed[]={key,key,key,key,key};
+    ++changed[0].generation;
+    ++changed[1].revision;
+    ++changed[2].snapshot_hash;
+    changed[3].incarnation+=PRODUCT_DOMAIN_CACHE_SLOTS;
+    ++changed[4].domain_source;
+    for (size_t i=0;i<sizeof changed/sizeof changed[0];++i) {
+        assert(product_domains_match_cached(&cache,next,changed[i],name,11)==1);
+        assert(product_domains_match_cached(&cache,old,key,name,11)==high);
+    }
+    assert(product_domains_match_cached(&peer,next,changed[2],name,11)==1);
+    assert(slot->domain_lists==high && slot->key.snapshot_hash==key.snapshot_hash);
+    product_domains_destroy(next);
+    product_domains_destroy(old);
+}
+
 static unsigned long long clock_ns(void) {
     struct timespec value; assert(!clock_gettime(CLOCK_MONOTONIC,&value));
     return (unsigned long long)value.tv_sec*1000000000ULL+(unsigned long long)value.tv_nsec;
@@ -200,6 +243,7 @@ int main(void) {
     assert(clib_mem_init(NULL,8*1024*1024));
 #endif
     overlapping_lists();
+    owner_memberships();
     invalid_and_boundary_names();
     fault_cleanup_and_all_memberships();
     bounded_cost();

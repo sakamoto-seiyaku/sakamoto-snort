@@ -88,9 +88,13 @@ fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
 #[inline]
 fn vector<'a>(b: &mut &'a [u8], wide: bool) -> Option<&'a [u8]> {
     let n = if wide {
-        be(take(b, 2)?, 0)?
+        let (size, rest) = b.split_first_chunk::<2>()?;
+        *b = rest;
+        u16::from_be_bytes(*size) as usize
     } else {
-        byte(take(b, 1)?, 0)? as usize
+        let (&size, rest) = b.split_first()?;
+        *b = rest;
+        size as usize
     };
     take(b, n)
 }
@@ -139,6 +143,9 @@ impl Packet<'_> {
 /// A zero result is always a miss, including for unsupported transports/IDs.
 #[inline(always)]
 pub fn verify(b: &[u8], candidate: u16, sport: u16, dport: u16) -> SkVerifyResult {
+    if b.is_empty() || b.len() > u16::MAX as usize {
+        return SkVerifyResult::default();
+    }
     let id = candidate & !(UDP | FTP_CONTROL);
     let p = Packet {
         b,
@@ -148,9 +155,8 @@ pub fn verify(b: &[u8], candidate: u16, sport: u16, dport: u16) -> SkVerifyResul
         dport,
     };
     let result = match id {
-        _ if b.is_empty() || b.len() > u16::MAX as usize => None,
-        1001..=1020 => catalog::verify(p, id),
-        2001..=2023 => extended::verify(p, id),
+        1001..=1020 | 2023 => catalog::verify(p, id),
+        2001..=2022 => extended::verify(p, id),
         _ => None,
     };
     result.unwrap_or_default()

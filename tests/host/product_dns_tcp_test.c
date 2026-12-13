@@ -170,15 +170,38 @@ static void answers_use_original_caller_and_current_connected_alias_rules(void)
 static void tcp_id_reuse_after_an_answer_is_a_new_request(void)
 {
   reset();send(100,NULL,0,2);send(101,frame,sizeof(frame),0x18);
+  uint64_t first=input.identity.now_us+PRODUCT_DNS_REQUEST_US;
   reverse_direction();send(500,NULL,0,0x12);
   uint8_t wire[128];size_t length=reply_wire(wire);
   send(501,wire,length,0x18);
   assert(last_event.facts.correlation==PRODUCT_DNS_CORRELATED);
+  assert(requests.active_count==1 && product_dns_owner_deadline(&requests)==first);
   reverse_direction();send(132,frame,sizeof(frame),0x18);
   assert(last_event.facts.correlation==PRODUCT_DNS_CORRELATED);
+  assert(requests.active_count==1 && requests.high_water==1 && requests.active_bitmap[0]==1);
+  assert(requests.min_deadline_valid && product_dns_owner_deadline(&requests)==input.identity.now_us+PRODUCT_DNS_REQUEST_US);
   uint64_t token=input.token;
   reverse_direction();send(501+length,wire,length,0x18);
   assert(last_event.facts.correlation==PRODUCT_DNS_CORRELATED && last_event.facts.query_token==token);
+  assert(product_dns_owner_active(&requests,first)==1 && !requests.expired);
+}
+static void syn_data_binds_before_the_unbound_flow_timer_fires(void)
+{
+  reset();
+  assert(!owner.active && product_dns_tcp_deadline(&owner)==UINT64_MAX);
+  input.identity.incarnation=0;
+  send(100,frame,sizeof(frame),2);
+  uint64_t deadline=input.identity.now_us+PRODUCT_DNS_REQUEST_US;
+  assert(owner.active==1 && product_dns_tcp_deadline(&owner)==deadline);
+  assert(requests.active_count==1 && !requests.requests[0].identity.incarnation);
+  input.identity.incarnation=8;
+  product_dns_tcp_bind(&owner,&requests,&input.context,&input.identity);
+  assert(requests.requests[0].identity.incarnation==8);
+  assert(product_dns_tcp_deadline(&owner)==UINT64_MAX && product_dns_owner_deadline(&requests)==deadline);
+  product_dns_tcp_expire(&owner,deadline);
+  assert(owner.active==1 && !owner.expired);
+  assert(!product_dns_owner_active(&requests,deadline) && requests.expired==1);
+  assert(!requests.active_bitmap[0] && !requests.min_deadline_valid);
 }
 static void gaps_conflicts_midstream_limits_expiry_and_late_events_are_truthful(void)
 {
@@ -543,6 +566,7 @@ int main(void)
   rejection_covers_later_data_and_rechecks_current_policy();
   answers_use_original_caller_and_current_connected_alias_rules();
   tcp_id_reuse_after_an_answer_is_a_new_request();
+  syn_data_binds_before_the_unbound_flow_timer_fires();
   gaps_conflicts_midstream_limits_expiry_and_late_events_are_truthful();
   complete_frames_use_this_packets_post_facts_and_whole_rule_rank();
   unknown_caller_split_queries_and_answers_use_current_generic_uid();

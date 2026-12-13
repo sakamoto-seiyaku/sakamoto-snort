@@ -242,6 +242,7 @@ static int udp_default (const product_root_dns_io_t *io, const udp_socket_t *cha
 { return same_address (&io->resolver, io->resolver_length, &channel->resolver, channel->resolver_length); }
 static int udp_busy (const product_root_dns_io_t *io, unsigned channel)
 {
+  if (!io->status.requests) return 0;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_TRANSACTIONS; ++i)
     if (io->udp[i].active && io->udp[i].channel == channel) return 1;
   return 0;
@@ -851,11 +852,13 @@ void product_root_dns_io_ready (product_root_dns_io_t *io, uint64_t generation,
 uint64_t product_root_dns_io_deadline (const product_root_dns_io_t *io)
 {
   uint64_t due = UINT64_MAX;
-  if (io) for (unsigned i = 0; i < ROOT_DNS_UPSTREAM_SOCKETS; ++i)
-    if (io->channels[i].fd >= 0 && !udp_busy (io, i) &&
-        io->channels[i].last_activity + PRODUCT_ROOT_DNS_IDLE_US < due)
+  /* requests counts UDP only. Idle channels and TCP still own timers. */
+  if (!io || !io->status.sockets) return due;
+  for (unsigned i = 0; i < ROOT_DNS_UPSTREAM_SOCKETS; ++i)
+    if (io->channels[i].fd >= 0 &&
+        io->channels[i].last_activity + PRODUCT_ROOT_DNS_IDLE_US < due && !udp_busy (io, i))
       due = io->channels[i].last_activity + PRODUCT_ROOT_DNS_IDLE_US;
-  if(io)for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_SOCKETS;++i)
+  for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_SOCKETS;++i)
     if(io->tcp[i].fd>=0){
       if(io->tcp[i].deadline<due)due=io->tcp[i].deadline;
       if(io->tcp[i].progress_due&&io->tcp[i].progress_due<due)due=io->tcp[i].progress_due;
@@ -865,10 +868,10 @@ uint64_t product_root_dns_io_deadline (const product_root_dns_io_t *io)
 }
 void product_root_dns_io_expire (product_root_dns_io_t *io, uint64_t now)
 {
-  if (!io) return;
+  if (!io || !io->status.sockets) return;
   for (unsigned i = 0; i < ROOT_DNS_UPSTREAM_SOCKETS; ++i)
-    if (io->channels[i].fd >= 0 && !udp_busy (io, i) &&
-        io->channels[i].last_activity + PRODUCT_ROOT_DNS_IDLE_US <= now)
+    if (io->channels[i].fd >= 0 &&
+        io->channels[i].last_activity + PRODUCT_ROOT_DNS_IDLE_US <= now && !udp_busy (io, i))
       close_udp (io, &io->channels[i], !io->channels[i].authorized);
   for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_SOCKETS;++i)
     if(io->tcp[i].fd>=0){

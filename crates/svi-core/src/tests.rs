@@ -287,6 +287,38 @@ example!(
 );
 
 #[test]
+fn dns_compression_requires_a_prior_name() {
+    let mut reply = DNS.to_vec();
+    reply[2] = 0x81;
+    reply[7] = 1;
+    reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+    assert_eq!(verify(&reply, UDP | 1001, 53, 40000).status, MATCH);
+    reply[DNS.len() + 1] = 13;
+    assert_eq!(verify(&reply, UDP | 1001, 53, 40000).status, 0);
+
+    let mut cycle = DNS.to_vec();
+    cycle.splice(14..15, [0xc0, 12]);
+    assert_eq!(verify(&cycle, UDP | 1001, 40000, 53).status, 0);
+}
+
+#[test]
+fn hot_slot_boundaries() {
+    let mut ssh = resized(b"SSH-1.99-a", 253);
+    ssh[10..].fill(b'x');
+    ssh.extend(b"\r\n");
+    assert_eq!(verify(&ssh, 1005, 1, 22).status, MATCH);
+    ssh.insert(10, b'x');
+    assert_eq!(verify(&ssh, 1005, 1, 22).status, 0);
+    assert_eq!(verify(b"GET / HTTP/1.1 extra\r\n", 1002, 1, 80).status, 0);
+
+    let mut tls = hello(true, 0xfe0d);
+    tls[4] = 4; // The following bytes are outside this record.
+    let r = verify(&tls, 1003, 1, 443);
+    assert_eq!((r.status, r.evidence_tier, r.detail_flags), (MATCH, 1, 0));
+    assert_eq!(verify(&tls, 1010, 1, 990).status, 0);
+}
+
+#[test]
 fn grpc_requires_content_type() {
     let mut headers = b"\0\0\x13\x01\x04\0\0\0\x01\x83\x5f\x10application/grpc".to_vec();
     assert_eq!(verify(&headers, 2002, 1234, 80).detail_flags, GRPC);

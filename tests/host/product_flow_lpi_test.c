@@ -72,7 +72,19 @@ static void dns_budget (void)
   for(unsigned i=1;i<20;++i)
     assert (product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,dns,sizeof dns)==0);
   assert (o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==PRODUCT_LPI_STOP_PACKET_BUDGET);
+  assert (o.entry->sni.stop == PRODUCT_SNI_PACKET_BUDGET);
+  product_flow_entry_t stable;
+  memcpy (&stable, o.entry, sizeof stable);
   assert (product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,dns,sizeof dns)==0);
+  /* Packet validation still rejects mismatched tuples even after both budgets
+   * have stopped, without mutating flow state. */
+  assert (product_flow_entry_identify (pool, o.slot, 7, o.entry->incarnation, &wrong, dns, sizeof dns)
+          == PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
+  assert (!memcmp (&stable, o.entry, sizeof stable));
+  assert (product_flow_entry_identify (pool, UINT32_MAX, 7, o.entry->incarnation, &f, dns, sizeof dns)
+          == PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
+  assert (product_flow_entry_identify (pool, o.slot, 7, o.entry->incarnation, &f, NULL, sizeof dns)
+          == PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT);
   assert (o.entry->lpi.attempts==20 && o.entry->lpi.protocols==product_protocol_bit(1001));
   product_flow_recognition (o.entry, &recognition);
   assert (recognition.count == 1 && recognition.payload_packets[0] == 20
@@ -125,7 +137,9 @@ static void multi_result_and_reuse (void)
   f.transport_length=9;
   assert (product_flow_entry_identify(pool,o.slot,9,instance,&f,&tiny,1)==0);
   assert (o.entry->lpi.available && o.entry->lpi.protocols==published);
+  uint32_t revision = o.entry->recognition_revision;
   assert (product_flow_runtime_close(pool,o.slot,9,instance,PRODUCT_FLOW_END_CLOSED)==0);
+  assert (o.entry->recognition_revision > revision);
   product_flow_recognition (o.entry, &recognition);
   assert (recognition.count == 2 && recognition.payload_packets[0] == 3
           && recognition.stop_reason == PRODUCT_LPI_STOP_FLOW_END);

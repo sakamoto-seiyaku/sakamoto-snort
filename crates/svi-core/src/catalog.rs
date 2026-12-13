@@ -10,10 +10,10 @@ pub(super) fn verify(p: Packet, id: u16) -> Verdict {
         1003 | 1010 if !p.udp => secure::tls(p, id),
         1004 if p.udp => secure::quic(b),
         1005 if !p.udp => {
-            let s = line(b, 255)?;
-            let software = s
+            let rest = b
                 .strip_prefix(b"SSH-2.0-")
-                .or_else(|| s.strip_prefix(b"SSH-1.99-"))?;
+                .or_else(|| b.strip_prefix(b"SSH-1.99-"))?;
+            let software = line(rest, 255 - (b.len() - rest.len()))?;
             require(byte(software, 0)? > 32)?;
             hit(id, 2, 0)
         }
@@ -42,11 +42,24 @@ fn dns(p: Packet, id: u16) -> Verdict {
         id == 1001 && p.port(53)
     })?;
     let b = framed(p.b, p.udp)?;
-    require(b.len() <= 4096 && (be(b, 2)? & if mdns { 0x780f } else { 0x7840 }) == 0)?;
-    let q = be(b, 4)?;
-    let count = q + be(b, 6)? + be(b, 8)? + be(b, 10)?;
+    let header = b.first_chunk::<12>()?;
+    require(b.len() <= 4096 && (be(header, 2)? & if mdns { 0x780f } else { 0x7840 }) == 0)?;
+    let q = be(header, 4)?;
+    let count = q + be(header, 6)? + be(header, 8)? + be(header, 10)?;
     require((1..=64).contains(&count))?;
-    let mut labels = [0u8; 512];
+    // The first name cannot refer to an earlier name. A pointer to its
+    // own prefix would loop. Single-record queries need no 4K-bit map.
+    if count == 1 {
+        dns_records::<0>(b, q, 1)?;
+    } else {
+        dns_records::<512>(b, q, count)?;
+    }
+    hit(id, 2, 0)
+}
+
+#[inline]
+fn dns_records<const MAP_BYTES: usize>(b: &[u8], q: usize, count: usize) -> Option<()> {
+    let mut labels = [0u8; MAP_BYTES];
     let mut cursor = 12;
     let mut budget = 4096usize;
     for i in 0..count {
@@ -57,12 +70,15 @@ fn dns(p: Packet, id: u16) -> Verdict {
         loop {
             budget = budget.checked_sub(1)?;
             let size = byte(b, at)? as usize;
-            *labels.get_mut(at / 8)? |= 1 << (at % 8);
+            if MAP_BYTES != 0 {
+                *labels.get_mut(at / 8)? |= 1 << (at % 8);
+            }
             if size == 0 {
                 cursor = resume.unwrap_or(at + 1);
                 break;
             }
             if size >= 192 {
+                require(MAP_BYTES != 0)?;
                 let target = be(b, at)? & 0x3fff;
                 jumps += 1;
                 require(
@@ -81,8 +97,7 @@ fn dns(p: Packet, id: u16) -> Verdict {
         require(be(b, cursor)? != 0 && be(b, cursor + 2)? & 0x7fff != 0)?;
         cursor += if i < q { 4 } else { 10 + be(b, cursor + 8)? };
     }
-    require(cursor == b.len())?;
-    hit(id, 2, 0)
+    require(cursor == b.len())
 }
 
 #[inline]
@@ -93,7 +108,7 @@ fn http(b: &[u8], id: u16) -> Verdict {
         require(s.len() == 12 || byte(s, 12)? == 32)?;
         code == 101
     } else {
-        let mut fields = s.split(|&v| v == 32);
+        let mut fields = s.splitn(3, |&v| v == 32);
         let method = fields.next()?;
         require(
             matches!(
@@ -108,8 +123,7 @@ fn http(b: &[u8], id: u16) -> Verdict {
                     | b"CONNECT"
                     | b"TRACE"
             ) && !fields.next()?.is_empty()
-                && matches!(fields.next()?, b"HTTP/1.1" | b"HTTP/1.0")
-                && fields.next().is_none(),
+                && matches!(fields.next()?, b"HTTP/1.1" | b"HTTP/1.0"),
         )?;
         method == b"GET"
     };

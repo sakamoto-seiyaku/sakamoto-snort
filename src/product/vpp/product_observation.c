@@ -25,11 +25,10 @@ typedef struct {
   uint64_t activity_utc_us, activity_mono_us;
   uint64_t packets[2], bytes[2];
   product_observation_attribution_t attribution[2];
-  product_flow_names_t names;
-  product_flow_recognition_t recognition;
   uint8_t last_direction, flow_direction;
   uint8_t clock_changed;
   uint32_t previous, next;
+  product_flow_feature_snapshot_t features;
 } observation_slot_t;
 typedef struct {
   product_flow_runtime_t *runtime;
@@ -84,16 +83,21 @@ static void remove_pending (observation_owner_t *o, uint32_t slot) {
   else o->tail = s->previous;
   s->due = 0;
 }
+static int prepare_slot (observation_owner_t *o, uint32_t slot, uint64_t incarnation) {
+  observation_slot_t *s = &o->slots[slot];
+  if (s->incarnation == incarnation) return 0;
+  remove_pending (o, slot);
+  /* The first sample overwrites both projections, including their revisions. */
+  memset (s, 0, offsetof (observation_slot_t, features));
+  s->incarnation = incarnation;
+  return 1;
+}
 static void export_record (unsigned owner, const product_flow_entry_t *entry,
                            uint32_t slot, uint8_t flags) {
   observation_owner_t *o = &owners[owner];
   if (!transport || !entry || slot >= o->capacity) return;
   observation_slot_t *s = &o->slots[slot];
-  if (s->incarnation != entry->incarnation) {
-    remove_pending (o, slot);
-    *s = (observation_slot_t) { .incarnation = entry->incarnation };
-    flags |= PRODUCT_OBSERVATION_CREATE;
-  }
+  if (s->incarnation != entry->incarnation) return;
   if (s->sequence == UINT64_MAX) return; /* explicit lifetime cannot wrap */
   product_named_observation_record_t named = {0};
   product_observation_record_t r = {
@@ -128,9 +132,7 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
     r.ports[0] = entry->origin_is_endpoint_a ? entry->key.transport.ports.a : entry->key.transport.ports.b;
     r.ports[1] = entry->origin_is_endpoint_a ? entry->key.transport.ports.b : entry->key.transport.ports.a;
   } else r.ports[0] = entry->key.transport.query.identifier;
-  named.flow = r; named.names = s->names; named.recognition = s->recognition;
-  if (flags & PRODUCT_OBSERVATION_END)
-    named.recognition.stop_reason = entry->lpi.stop_reason;
+  named.flow = r; named.names = s->features.names; named.recognition = s->features.recognition;
   (void) product_observation_publish (transport, owner * 2, &named, r.length);
   /* A failed attempt is lost evidence, not a retry obligation. Later real
    * growth still carries the full cumulative value; loss remains in health. */
@@ -146,11 +148,7 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
   observation_owner_t *o = &owners[owner];
   if (slot >= o->capacity) return;
   observation_slot_t *s = &o->slots[slot];
-  int created = s->incarnation != entry->incarnation;
-  if (created) {
-    remove_pending (o, slot);
-    *s = (observation_slot_t) { .incarnation = entry->incarnation };
-  }
+  int created = prepare_slot (o, slot, entry->incarnation);
   unsigned side = entry->last_flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
   product_observation_attribution_t *a = &s->attribution[side];
   product_observation_attribution_t current = *context;
@@ -170,8 +168,7 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
     if (next == UINT64_MAX) a->valid = 0; /* no identifier reuse at exhaustion */
   }
   /* Copy only after the previous attribution boundary was exported. */
-  product_flow_names (entry, &s->names);
-  product_flow_recognition (entry, &s->recognition);
+  product_flow_sync_features (&s->features, entry, created);
   memcpy (s->packets, entry->side_packets, sizeof (s->packets));
   memcpy (s->bytes, entry->side_bytes, sizeof (s->bytes));
   s->last_direction = entry->last_device_direction;
@@ -205,7 +202,17 @@ void product_observation_end (vlib_main_t *vm, const product_flow_entry_t *entry
                               uint32_t slot) {
   unsigned owner = vlib_get_worker_index (vm->thread_index);
   if (owner >= PRODUCT_OBSERVATION_OWNERS) return;
-  export_record (owner, entry, slot, PRODUCT_OBSERVATION_END);
+  observation_owner_t *o = &owners[owner];
+  if (transport && entry && slot < o->capacity) {
+    int created = prepare_slot (o, slot, entry->incarnation);
+    product_flow_feature_snapshot_t *features = &o->slots[slot].features;
+    if (created) product_flow_sync_features (features, entry, 1);
+    /* END retains the last packet's names; only the terminal LPI stop
+     * accompanies that sample. No flush re-reads live feature state. */
+    features->recognition.stop_reason = entry->lpi.stop_reason;
+    export_record (owner, entry, slot, PRODUCT_OBSERVATION_END |
+                   (created ? PRODUCT_OBSERVATION_CREATE : 0));
+  }
   product_flow_expiry_changed (vm);
 }
 static void blocked_emit (void *context, const product_observation_record_t *record) {

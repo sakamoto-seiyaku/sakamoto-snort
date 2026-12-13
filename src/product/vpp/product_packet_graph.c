@@ -96,6 +96,10 @@ enum
   PRODUCT_META_HANDOFF_CREDIT = 1 << 7,
 };
 
+/* Keep ordinals for a later CLI increase, but stop contending on the
+ * counter once no legal limit can select another packet. */
+#define PRODUCT_GRAPH_TRACE_LIMIT_MAX 4096U
+
 /* Owner assignment is independent of parser and adapter identity. */
 typedef struct
 {
@@ -291,6 +295,7 @@ typedef struct
   u64 acquired, released, retired, mismatches;
   u64 generation, revision, snapshot_hash;
   product_policy_cache_t cache;
+  product_domain_cache_t sni_memberships;
 } product_policy_worker_t;
 
 typedef struct {
@@ -1381,7 +1386,9 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
 VLIB_NODE_FN (product_packet_admit_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
+#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   product_packet_graph_main_t *graph = &product_packet_graph_main;
+#endif
   u32 *from = vlib_frame_vector_args (frame);
   u32 index;
 
@@ -1530,13 +1537,15 @@ VLIB_NODE_FN (product_packet_admit_node)
         metadata.state_bits |= PRODUCT_META_POLICY_READY;
       if (admit_result != PRODUCT_PACKET_OK)
         metadata.state_bits &= ~PRODUCT_META_ADMITTED;
-      product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "admit");
-      if (metadata.state_bits & PRODUCT_META_TRACE)
-      fprintf(stderr, "s203 event=admit source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu parse=1 assignment=%u owner=%u family=%u protocol=%u src_port=%u dst_port=%u intent=%u\n",
-        product_packet_evidence_source (&lease), node->node_index, vm->thread_index, logical_worker, buffer_index,
-        (unsigned long long)metadata.origin_obligation_id, (unsigned long long)metadata.generation,
-        lease.assignment.valid, lease.assignment.execution_owner, lease.facts.ip_family, lease.facts.protocol,
-        lease.facts.source_port, lease.facts.destination_port, lease.terminal_intent);
+      if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
+        {
+          product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "admit");
+          fprintf (stderr, "s203 event=admit source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu parse=1 assignment=%u owner=%u family=%u protocol=%u src_port=%u dst_port=%u intent=%u\n",
+            product_packet_evidence_source (&lease), node->node_index, vm->thread_index, logical_worker, buffer_index,
+            (unsigned long long)metadata.origin_obligation_id, (unsigned long long)metadata.generation,
+            lease.assignment.valid, lease.assignment.execution_owner, lease.facts.ip_family, lease.facts.protocol,
+            lease.facts.source_port, lease.facts.destination_port, lease.terminal_intent);
+        }
 #endif
       product_metadata_store (buffer, &metadata);
       PRODUCT_EVIDENCE_ADD (admitted, 1);
@@ -1816,8 +1825,6 @@ VLIB_NODE_FN (product_packet_policy_node)
         frame->n_vectors, PRODUCT_FLOW_PREFETCH_BUCKET);
       product_batch_flow_prefetch (vm, buffers, index + 3,
         frame->n_vectors, PRODUCT_FLOW_PREFETCH_INDEX);
-      product_batch_flow_prefetch (vm, buffers, index + 1,
-        frame->n_vectors, PRODUCT_FLOW_PREFETCH_STATE);
 #endif
 
       product_metadata_load (buffer, &metadata);
@@ -1914,13 +1921,15 @@ VLIB_NODE_FN (product_packet_policy_node)
             lease.runtime_drop_reason = PRODUCT_PACKET_DROP_INVALID_ENVELOPE;
         }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "policy");
-      if (metadata.state_bits & PRODUCT_META_TRACE)
-      fprintf(stderr, "s203 event=policy source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu owner=%u stage=%u verdict=%u rule=%llu\n",
-        product_packet_evidence_source (&lease), node->node_index, vm->thread_index, vlib_get_worker_index(vm->thread_index),
-        buffer_index, (unsigned long long)metadata.origin_obligation_id, (unsigned long long)metadata.generation,
-        lease.assignment.execution_owner, evaluation.stage, evaluation.verdict,
-        (unsigned long long)evaluation.rule_id);
+      if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
+        {
+          product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "policy");
+          fprintf (stderr, "s203 event=policy source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu owner=%u stage=%u verdict=%u rule=%llu\n",
+            product_packet_evidence_source (&lease), node->node_index, vm->thread_index, vlib_get_worker_index(vm->thread_index),
+            buffer_index, (unsigned long long)metadata.origin_obligation_id, (unsigned long long)metadata.generation,
+            lease.assignment.execution_owner, evaluation.stage, evaluation.verdict,
+            (unsigned long long)evaluation.rule_id);
+        }
 #endif
       product_metadata_set_terminal_intent (&metadata, lease.terminal_intent);
       metadata.runtime_drop_reason = lease.runtime_drop_reason;
@@ -2391,12 +2400,14 @@ VLIB_NODE_FN (product_packet_terminal_node)
 #endif
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "terminal");
-      if (metadata.state_bits & PRODUCT_META_TRACE)
-      fprintf(stderr, "s203 event=terminal source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu intent=%u owner=%u\n",
-        product_packet_evidence_source (&lease), node->node_index, vm->thread_index, vlib_get_worker_index(vm->thread_index),
-        buffer_index, (unsigned long long)metadata.origin_obligation_id,
-        (unsigned long long)metadata.generation, lease.terminal_intent, lease.assignment.execution_owner);
+      if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
+        {
+          product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "terminal");
+          fprintf (stderr, "s203 event=terminal source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu intent=%u owner=%u\n",
+            product_packet_evidence_source (&lease), node->node_index, vm->thread_index, vlib_get_worker_index(vm->thread_index),
+            buffer_index, (unsigned long long)metadata.origin_obligation_id,
+            (unsigned long long)metadata.generation, lease.terminal_intent, lease.assignment.execution_owner);
+        }
       product_buffer_platform_metadata_t completion_metadata;
       clib_memcpy_fast (&completion_metadata, buffer->opaque, sizeof (completion_metadata));
       product_packet_completion_frame_t completion = {
@@ -2760,6 +2771,15 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   /* Controlled probes retain their bounded wire trace. Ordinary VPN must
    * never copy user packet payloads into the VPP diagnostic log. */
   graph->trace_limit = product_vpn_tun_product_mode () ? 0 : 256;
+  if (adapter_kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
+    {
+      /* Root may opt out before the first capture, without waiting for the
+       * CLI. Positive overrides still use product packet-trace limit. */
+      extern char *getenv (const char *);
+      const char *limit = getenv ("SAKAMOTO_PRODUCT_TRACE_LIMIT");
+      if (limit && !strcmp (limit, "0"))
+        graph->trace_limit = 0;
+    }
   clib_memset (graph->policy_hold_next_us, 0, sizeof (graph->policy_hold_next_us));
   graph->lifecycle_completion_frames = 0;
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
@@ -3576,8 +3596,12 @@ product_packet_graph_l4_view_evaluate (
   product_l4_policy_packet_t packet;
   product_l4_policy_view_t empty_view;
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-  u64 query_started = snapshot->trace ? product_packet_event_clock_ns () : 0;
-  u64 previous_hits = snapshot->cache ? snapshot->cache->hits : 0;
+  u64 query_started = 0, previous_hits = 0;
+  if (PREDICT_FALSE (snapshot->trace))
+    {
+      query_started = product_packet_event_clock_ns ();
+      if (snapshot->cache) previous_hits = snapshot->cache->hits;
+    }
 #endif
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   if (snapshot->prepared_query && snapshot->prepared_query->prepared &&
@@ -4149,11 +4173,13 @@ product_packet_graph_l4_status (product_packet_graph_l4_status_t *status)
     }
 }
 
+#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 static int
 product_packet_graph_l4_policy_view_active (product_packet_graph_main_t *graph)
 {
   return graph != 0 && clib_atomic_load_acq_n (&graph->l4_policy_view_active) != 0;
 }
+#endif
 
 static void
 product_packet_graph_record_policy_stage (
@@ -4373,12 +4399,12 @@ product_packet_graph_dns_response_prepare (
   product_policy_snapshot_t *snapshot, product_dns_response_t *response, int *observed)
 {
   *observed = 0;
-  if (product_root_dns_vpn_return_known (vm, buffer_index)) return;
   if ((lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
        lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN) ||
       lease->platform.direction != PRODUCT_PACKET_DIRECTION_INPUT ||
       lease->facts.protocol != 17 || lease->facts.source_port != 53 ||
       lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE) return;
+  if (product_root_dns_vpn_return_known (vm, buffer_index)) return;
   product_dns_context_t context = {
     .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
     .domains = snapshot->bank->generation == product_packet_graph_main.generation
@@ -4553,6 +4579,7 @@ product_packet_graph_dns_record (
 }
 
 typedef struct {
+  int dns_endpoint, complete, flow_observed, pending_valid;
   vlib_main_t *vm;
   product_packet_lease_t *lease;
   const product_policy_snapshot_t *snapshot;
@@ -4561,7 +4588,6 @@ typedef struct {
   product_l4_policy_status_t status;
   product_dns_tcp_event_t pending;
   u32 buffer_index;
-  int complete, flow_observed, pending_valid;
 } product_dns_tcp_graph_t;
 
 #include "product_root_dns_adapter.inc"
@@ -4654,26 +4680,22 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   product_packet_lease_t *lease, const product_policy_snapshot_t *snapshot,
   product_dns_tcp_graph_t *context)
 {
-  clib_memset (context, 0, sizeof (*context));
-  if (root_dns_tcp_selected (lease, snapshot)) return;
+  /* The caller reads match/status, flow and pending only under their
+   * respective publication flags. Proxy capture still needs the endpoint
+   * even when the original-stream observer is ineligible. */
+  context->complete = context->flow_observed = context->pending_valid = 0;
+  context->dns_endpoint = lease->facts.protocol == 6 &&
+    ((lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT && lease->facts.destination_port == 53) ||
+     (lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT && lease->facts.source_port == 53));
+  if (!context->dns_endpoint || root_dns_tcp_selected (lease, snapshot)) return;
   if ((lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
        lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
        lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN) ||
-      lease->facts.protocol != 6 || lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE ||
-      !lease->policy_owner_ready || lease->terminal_intent != PRODUCT_PACKET_INTENT_NONE ||
-      !((lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT && lease->facts.destination_port == 53) ||
-        (lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT && lease->facts.source_port == 53))) return;
+      lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE || !lease->policy_owner_ready ||
+      lease->terminal_intent != PRODUCT_PACKET_INTENT_NONE) return;
   unsigned owner = vlib_get_worker_index (vm->thread_index);
   product_dns_identity_t identity = product_packet_graph_dns_identity (vm, lease);
-  product_dns_context_t dns = {
-    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
-    .domains = snapshot->bank->generation == product_packet_graph_main.generation
-      ? snapshot->bank->domains : NULL,
-    .caller = (lease->platform.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE)
-      ? PRODUCT_DNS_CALLER_PLATFORM_APP : PRODUCT_DNS_CALLER_UNKNOWN,
-  };
-  product_packet_graph_l4_packet_projection (lease, &dns.packet);
-  context->vm = vm; context->lease = lease; context->snapshot = snapshot; context->buffer_index = buffer_index;
+  clib_memset (&context->flow, 0, sizeof (context->flow));
   context->flow.entry = product_flow_entry_current (product_packet_graph_main.flow_pools[owner],
     &lease->assignment, identity.generation, identity.now_us, &context->flow.slot);
   if(context->flow.entry && context->flow.entry->vpn_dns_tcp_taken &&
@@ -4704,6 +4726,16 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   /* A SYN without DNS bytes acquires observation state only after ordinary
    * Flow admission. Generic early DROP must not reserve a DNS flow slot. */
   if (!length && (lease->facts.tcp_flags & 2) && !context->flow.entry) return;
+  context->vm = vm; context->lease = lease; context->snapshot = snapshot; context->buffer_index = buffer_index;
+  clib_memset (&context->pending, 0, sizeof (context->pending));
+  product_dns_context_t dns = {
+    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
+    .domains = snapshot->bank->generation == product_packet_graph_main.generation
+      ? snapshot->bank->domains : NULL,
+    .caller = (lease->platform.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE)
+      ? PRODUCT_DNS_CALLER_PLATFORM_APP : PRODUCT_DNS_CALLER_UNKNOWN,
+  };
+  product_packet_graph_l4_packet_projection (lease, &dns.packet);
   product_l4_policy_view_t empty;
   const product_l4_policy_view_t *view = &snapshot->bank->view;
   if (snapshot->bank->generation != product_packet_graph_main.generation)
@@ -5006,8 +5038,16 @@ product_packet_graph_policy_on_owner (
       snapshot.protocols_available = observation.entry ? observation.entry->lpi.available : 0;
       snapshot.sni_result = observation.entry ? observation.entry->sni.result : 0;
       if (snapshot.domain_source == PRODUCT_POLICY_DOMAIN_SNI && snapshot.sni_result == PRODUCT_SNI_NAME)
-        snapshot.domain_lists = product_domains_match (snapshot.bank->domains,
-          (const uint8_t *) observation.entry->sni.name, observation.entry->sni.name_length);
+        {
+          product_domain_cache_key_t key = {
+            .generation = snapshot.identity.generation, .revision = snapshot.identity.revision,
+            .snapshot_hash = snapshot.identity.snapshot_hash, .incarnation = snapshot.flow_incarnation,
+            .domain_source = snapshot.domain_source,
+          };
+          snapshot.domain_lists = product_domains_match_cached (
+            worker ? &worker->sni_memberships : NULL, snapshot.bank->domains, key,
+            (const uint8_t *) observation.entry->sni.name, observation.entry->sni.name_length);
+        }
       snapshot.position = PRODUCT_L4_POLICY_POSITION_POST;
       http_decided = product_packet_graph_http_targets (vm, buffer_index, lease, &snapshot, &observation, &http_verdict);
     }
@@ -5018,11 +5058,10 @@ product_packet_graph_policy_on_owner (
   if (result == PRODUCT_PACKET_OK && !post_flow && !tcp.flow_observed
       && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE)
     product_packet_graph_flow_observe (vm, buffer_index, lease, evaluation, trace, &observation);
-  int root_tcp = result == PRODUCT_PACKET_OK &&
+  int root_tcp = result == PRODUCT_PACKET_OK && tcp.dns_endpoint &&
     (root_dns_tcp_capture(vm,buffer_index,lease,&snapshot,&observation) ||
      vpn_dns_tcp_capture(vm,buffer_index,lease,&snapshot,&observation));
-  if (result == PRODUCT_PACKET_OK && !root_tcp && observation.entry &&
-      lease->facts.protocol == 6 &&
+  if (result == PRODUCT_PACKET_OK && tcp.dns_endpoint && !root_tcp && observation.entry &&
       (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE ||
        lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN))
     {
@@ -5179,6 +5218,9 @@ product_packet_graph_submit_external_batch_internal (
   vlib_frame_t *frame = 0;
   u32 native_indices[VLIB_FRAME_SIZE];
   u32 *to = 0, submitted = 0;
+  const u32 trace_limit = graph->trace_limit; /* CLI updates under worker barrier. */
+  const int count_traces = trace_limit &&
+    __atomic_load_n (&graph->trace_packets, __ATOMIC_RELAXED) < PRODUCT_GRAPH_TRACE_LIMIT_MAX;
   if (!items || !accepted || count > VLIB_FRAME_SIZE)
     return 0;
   clib_memset (accepted, 0, count);
@@ -5213,7 +5255,7 @@ product_packet_graph_submit_external_batch_internal (
         .origin_obligation_id = obligation->token,
         .generation = obligation->queue_generation,
       };
-      if (clib_atomic_fetch_add_relax (&graph->trace_packets, 1) < graph->trace_limit)
+      if (count_traces && clib_atomic_fetch_add_relax (&graph->trace_packets, 1) < trace_limit)
         metadata.state_bits |= PRODUCT_META_TRACE;
       vlib_buffer_t *buffer = vlib_get_buffer (vm, items[i].buffer_index);
       product_buffer_platform_metadata_t saved = { .obligation = *obligation };
@@ -5318,7 +5360,9 @@ product_packet_graph_submit_external (vlib_main_t *vm, u32 buffer_index,
       obligation ? obligation->kind : PRODUCT_ADAPTER_OBLIGATION_NONE);
     return 0;
   }
-  if (clib_atomic_fetch_add_relax (&graph->trace_packets, 1) < graph->trace_limit)
+  if (graph->trace_limit &&
+      __atomic_load_n (&graph->trace_packets, __ATOMIC_RELAXED) < PRODUCT_GRAPH_TRACE_LIMIT_MAX &&
+      clib_atomic_fetch_add_relax (&graph->trace_packets, 1) < graph->trace_limit)
     metadata.state_bits |= PRODUCT_META_TRACE;
   metadata.origin_obligation_id = origin_obligation_id;
   metadata.generation = graph->generation;
@@ -5801,12 +5845,12 @@ product_packet_trace_limit_cli (vlib_main_t *vm, unformat_input_t *input,
   (void) command;
   if (product_vpn_tun_product_mode())
     return clib_error_return (0, "packet tracing is unavailable in Product VPN mode");
-  if (!unformat (input, "%u", &limit) || (limit && limit < 256) || limit > 4096
+  if (!unformat (input, "%u", &limit) || (limit && limit < 256) || limit > PRODUCT_GRAPH_TRACE_LIMIT_MAX
       || (limit && g->trace_packets && limit < g->trace_limit)
       || unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     return clib_error_return (0, "trace limit 0 disables future traces; positive 256..4096 may only increase after first packet");
-  /* Disabling future capture traces preserves the ordinal and each existing
-   * packet's saved trace flag. The CLI barrier protects this update. */
+  /* Disabling pauses the trace ordinal and preserves each existing packet's
+   * saved trace flag. The CLI barrier protects this update. */
   /* VPN attachment can generate kernel control packets before CLI is ready.
    * Increasing the cap under this CLI barrier does not reset the ordinal or
    * retroactively trace packets omitted before the increase. */

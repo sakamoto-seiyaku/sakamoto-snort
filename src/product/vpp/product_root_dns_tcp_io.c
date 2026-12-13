@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "product_root_dns_tcp_io.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -105,12 +108,16 @@ static int arm_client(product_root_dns_tcp_io_t *io,tcp_client_t *client,uint64_
   io->status.last_error=errno?errno:ENOMEM; ++io->status.capacity;
   close_client(io,client,now);return 0;
 }
-static int session_pending(const product_root_dns_tcp_io_t *io, uint64_t session)
+static int session_due(const product_root_dns_tcp_io_t *io, uint64_t session, uint64_t by)
 {
+  if(!io->status.pending && !io->status.outputs)return 0;
   for (unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_OUTPUTS;++i)
-    if (io->outputs[i].active && io->outputs[i].session==session) return 1;
+    if (io->outputs[i].active && io->outputs[i].session==session &&
+        io->outputs[i].deadline<=by) return 1;
   return 0;
 }
+static int session_pending(const product_root_dns_tcp_io_t *io, uint64_t session)
+{ return session_due(io,session,UINT64_MAX); }
 static int endpoint(int fd, unsigned family, product_root_dns_tcp_endpoint_t *endpoint)
 {
   struct sockaddr_storage peer={0}, original={0};
@@ -397,19 +404,15 @@ int product_root_dns_tcp_io_abandon(product_root_dns_tcp_io_t *io,uint64_t sessi
 }
 void product_root_dns_tcp_io_expire(product_root_dns_tcp_io_t *io,uint64_t now)
 {
-  if(!io)return;
+  if(!io || !io->status.clients)return;
   for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_CLIENTS;++i) {
     tcp_client_t *client=&io->clients[i];if(client->fd<0)continue;
     if((client->partial_deadline && client->partial_deadline<=now) ||
-        (!session_pending(io,client->cookie) && client->idle_deadline<=now)) {
+        (client->idle_deadline<=now && !session_pending(io,client->cookie))) {
       io->status.partial_expired+=client->partial_deadline && client->partial_deadline<=now;
       close_client(io,client,now);continue;
     }
-    int expired=0;
-    for(unsigned j=0;j<PRODUCT_ROOT_DNS_TCP_OUTPUTS;++j)
-      if(io->outputs[j].active && io->outputs[j].session==client->cookie &&
-          io->outputs[j].deadline<=now){expired=1;break;}
-    if(expired){close_client(io,client,now);continue;}
+    if(session_due(io,client->cookie,now)){close_client(io,client,now);continue;}
     if(client->read_resume && client->read_resume<=now) {
       client->read_resume=0;read_client(io,client,now);
     }
@@ -420,14 +423,16 @@ void product_root_dns_tcp_io_expire(product_root_dns_tcp_io_t *io,uint64_t now)
 }
 uint64_t product_root_dns_tcp_io_deadline(const product_root_dns_tcp_io_t *io)
 {
-  uint64_t next=UINT64_MAX;if(!io)return next;
+  uint64_t next=UINT64_MAX;
+  if(!io || (!io->status.clients && !io->status.pending && !io->status.outputs))return next;
   for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_CLIENTS;++i) {
     const tcp_client_t *client=&io->clients[i];if(client->fd<0)continue;
     if(client->partial_deadline && client->partial_deadline<next)next=client->partial_deadline;
     if(client->read_resume && client->read_resume<next)next=client->read_resume;
     if(client->write_resume && client->write_resume<next)next=client->write_resume;
-    if(!session_pending(io,client->cookie) && client->idle_deadline<next)next=client->idle_deadline;
+    if(client->idle_deadline<next && !session_pending(io,client->cookie))next=client->idle_deadline;
   }
+  if(!io->status.pending && !io->status.outputs)return next;
   for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_OUTPUTS;++i)
     if(io->outputs[i].active && io->outputs[i].deadline<next)next=io->outputs[i].deadline;
   return next;

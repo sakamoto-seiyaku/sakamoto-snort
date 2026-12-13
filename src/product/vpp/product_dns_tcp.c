@@ -82,11 +82,12 @@ void product_dns_tcp_stop(product_dns_tcp_owner_t *owner)
 {
   if(!owner) return;
   owner->accepting=0;
+  if(!owner->active) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n) release_flow(owner,n);
 }
 void product_dns_tcp_end(product_dns_tcp_owner_t *owner,uint64_t generation,uint64_t incarnation)
 {
-  if(!owner || owner->generation!=generation || !incarnation) return;
+  if(!owner || !owner->active || owner->generation!=generation || !incarnation) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     if(owner->flows[n] && owner->flows[n]->identity.incarnation==incarnation)
       {
@@ -97,7 +98,7 @@ void product_dns_tcp_end(product_dns_tcp_owner_t *owner,uint64_t generation,uint
 void product_dns_tcp_bind(product_dns_tcp_owner_t *owner,product_dns_owner_t *requests,const product_dns_context_t *context,
   const product_dns_identity_t *identity)
 {
-  if(!owner || !context || !identity || !owner->accepting ||
+  if(!owner || !owner->active || !context || !identity || !owner->accepting ||
     owner->generation!=identity->generation || !identity->incarnation) return;
   product_dns_tcp_input_t input={.context=*context,.identity=*identity};
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
@@ -106,23 +107,25 @@ void product_dns_tcp_bind(product_dns_tcp_owner_t *owner,product_dns_owner_t *re
         owner->flows[n]->identity.incarnation=identity->incarnation;
         /* An allowed SYN with DNS data can decide before FlowRuntime creates
          * its incarnation. Bind only that pending tuple after actual admission. */
-        if(requests && requests->accepting && requests->generation==identity->generation)
-          for(unsigned r=0;r<PRODUCT_DNS_REQUESTS;++r)
-            {
-              product_dns_request_t *request=&requests->requests[r];
-              if(request->active && !request->identity.incarnation &&
-                request->query.packet.protocol==6 &&
-                request->identity.generation==identity->generation &&
-                request->identity.network_revision==identity->network_revision &&
-                tuple(&request->query.packet,&context->packet,0))
-                request->identity.incarnation=identity->incarnation;
-            }
+        if(!requests || !requests->active_count || !requests->accepting ||
+           requests->generation!=identity->generation) continue;
+        product_dns_request_iter_t it=product_dns_active_requests(requests);
+        unsigned r;
+        while(product_dns_request_next(&it,&r))
+          {
+            product_dns_request_t *request=&requests->requests[r];
+            if(!request->identity.incarnation && request->query.packet.protocol==6 &&
+              request->identity.generation==identity->generation &&
+              request->identity.network_revision==identity->network_revision &&
+              tuple(&request->query.packet,&context->packet,0))
+              request->identity.incarnation=identity->incarnation;
+          }
       }
 }
 void product_dns_tcp_transport(product_dns_tcp_owner_t *owner,uint64_t generation,
   uint64_t incarnation,uint64_t session,uint64_t epoch,uint32_t context,int known)
 {
-  if(!owner || !owner->accepting || owner->generation!=generation || !incarnation || !session) return;
+  if(!owner || !owner->active || !owner->accepting || owner->generation!=generation || !incarnation || !session) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       product_dns_tcp_flow_t *f=owner->flows[n];
@@ -136,7 +139,7 @@ void product_dns_tcp_transport(product_dns_tcp_owner_t *owner,uint64_t generatio
 void product_dns_tcp_transport_bound(product_dns_tcp_owner_t *owner,uint64_t generation,
   uint64_t session,uint64_t epoch,uint32_t context,int known)
 {
-  if(!owner || !owner->accepting || owner->generation!=generation || !session || !epoch) return;
+  if(!owner || !owner->active || !owner->accepting || owner->generation!=generation || !session || !epoch) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       product_dns_tcp_flow_t *f=owner->flows[n];
@@ -148,7 +151,7 @@ void product_dns_tcp_transport_bound(product_dns_tcp_owner_t *owner,uint64_t gen
 }
 void product_dns_tcp_expire(product_dns_tcp_owner_t *owner,uint64_t now)
 {
-  if(!owner) return;
+  if(!owner || !owner->active) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       product_dns_tcp_flow_t *flow=owner->flows[n];
@@ -172,7 +175,7 @@ void product_dns_tcp_expire(product_dns_tcp_owner_t *owner,uint64_t now)
 uint64_t product_dns_tcp_deadline(const product_dns_tcp_owner_t *owner)
 {
   uint64_t next=UINT64_MAX;
-  if(!owner || !owner->accepting) return next;
+  if(!owner || !owner->active || !owner->accepting) return next;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       const product_dns_tcp_flow_t *flow=owner->flows[n];if(!flow) continue;

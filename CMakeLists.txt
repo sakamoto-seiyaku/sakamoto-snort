@@ -318,6 +318,18 @@ target_compile_options(sakamoto_product_flow_entry PRIVATE -Wall -Wextra -Werror
 if(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
   target_compile_definitions(sakamoto_product_flow_entry PUBLIC
     SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1)
+
+  # The prepared policy query is only available with the batch implementation.
+  # Build explicitly in a Release host tree; never run as part of CTest.
+  add_executable(sakamoto-v3-datapath-bench EXCLUDE_FROM_ALL
+    tests/benchmark/v3_datapath_bench.c
+    src/product/vpp/product_packet.c)
+  set_target_properties(sakamoto-v3-datapath-bench PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  target_compile_options(sakamoto-v3-datapath-bench PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(sakamoto-v3-datapath-bench PRIVATE
+    sakamoto_product_flow_entry sakamoto_product_dns
+    sakamoto_product_l4_policy sakamoto_product_domains)
 endif()
 
 add_executable(sakamoto-product-flow-entry-test

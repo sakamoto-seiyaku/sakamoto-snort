@@ -118,7 +118,9 @@ static void pipelined_and_successive_requests_are_reported_in_order (void)
   packet (&x, 0, five, sizeof (five) - 1, start);
   assert (http (&x)->pending_count == PRODUCT_HTTP_PENDING && http (&x)->more && http (&x)->completed_in_packet == 4);
   assert (!strcmp (http (&x)->pending[3].name, "d.test") && !strcmp (http (&x)->current.name, "d.test"));
+  uint32_t revision = x.o.entry->names_revision;
   resume (&x, five, sizeof (five) - 1, start, 0);
+  assert (x.o.entry->names_revision > revision);
   assert (http (&x)->pending_count == 1 && !http (&x)->more && !strcmp (http (&x)->pending[0].name, "e.test"));
   assert (resume_status (&x, five, sizeof (five) - 1, start) == PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);   /* nothing left */
   x.seq = start + sizeof (five) - 1;
@@ -135,7 +137,9 @@ static void pipelined_and_successive_requests_are_reported_in_order (void)
   start = x.seq;
   packet (&x, 0, five, sizeof (five) - 1, start);
   assert (http (&x)->more);
+  revision = x.o.entry->names_revision;
   assert (resume_give_up (&x, five, sizeof (five) - 1, start) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+  assert (x.o.entry->names_revision > revision);
   assert (http (&x)->unavailable && !http (&x)->more && http (&x)->parser.stop == PRODUCT_HTTP_STOP_HEAD_LIMIT);
   close_flow (&x);
 }
@@ -285,6 +289,89 @@ static void socks_flows_report_the_requested_target (void)
   close_flow (&x);
 }
 
+static void observation_feature_boundaries (void)
+{
+  flow_t x; open_flow (&x, 80);
+  product_flow_feature_snapshot_t snapshot = {0};
+  product_flow_sync_features (&snapshot, x.o.entry, 1);
+  assert (snapshot.names.available && snapshot.recognition.available);
+  assert (!snapshot.names.request_mode && !snapshot.recognition.payload_packets[0]);
+  send (&x, REQUEST);
+  product_flow_sync_features (&snapshot, x.o.entry, 0);
+  assert (snapshot.copied_names_revision == x.o.entry->names_revision);
+  assert (snapshot.copied_recognition_revision == x.o.entry->recognition_revision);
+  assert (!strcmp (snapshot.names.request.name, "example.test"));
+  assert (snapshot.recognition.payload_packets[0] == 1);
+
+  /* Sentinels in the local copy detect a redundant projection on a pure ACK. */
+  snapshot.names.reserved = 1; snapshot.recognition.reserved[0] = 1;
+  packet (&x, 0, NULL, 0, x.seq);
+  product_flow_sync_features (&snapshot, x.o.entry, 0);
+  assert (snapshot.names.reserved && snapshot.recognition.reserved[0]);
+  snapshot.names.reserved = 0; snapshot.recognition.reserved[0] = 0;
+  /* A retransmit changes only recognition; a rule change only the denial. */
+  packet (&x, 0, REQUEST, sizeof REQUEST - 1, 1000);
+  assert (snapshot.copied_names_revision == x.o.entry->names_revision);
+  product_flow_sync_features (&snapshot, x.o.entry, 0);
+  assert (snapshot.recognition.payload_packets[0] == 2);
+  product_observation_attribution_t rule = {.valid = 1, .winner = 7};
+  assert (!product_flow_http_deny (x.pool, x.o.slot, 7, x.o.entry->incarnation, &http (&x)->current, &rule));
+  product_flow_sync_features (&snapshot, x.o.entry, 0);
+  assert (snapshot.names.denied_rule.winner == 7);
+  assert (!product_flow_http_deny (x.pool, x.o.slot, 7, x.o.entry->incarnation, &http (&x)->denied, &rule));
+  assert (snapshot.copied_names_revision == x.o.entry->names_revision);
+  rule.winner = 8;
+  assert (!product_flow_http_deny (x.pool, x.o.slot, 7, x.o.entry->incarnation, &http (&x)->denied, &rule));
+  assert (snapshot.names.denied_rule.winner == 7); /* previous segment still intact */
+  product_flow_sync_features (&snapshot, x.o.entry, 0);
+  assert (snapshot.names.denied_rule.winner == 8);
+  send (&x, "GET / HTTP/1.1\r\nHost: next.test\r\n\r\n");
+  assert (!strcmp (snapshot.names.request.name, "example.test"));
+  product_flow_sync_features (&snapshot, x.o.entry, 0);
+  assert (!strcmp (snapshot.names.request.name, "next.test"));
+
+  /* Equal revisions in a different incarnation must not retain old bytes. */
+  uint64_t previous = x.o.entry->incarnation;
+  assert (!product_flow_runtime_flush (x.pool));
+  x.f.tcp_flags = 2;
+  packet (&x, 0, NULL, 0, x.seq - 1);
+  assert (x.o.created && x.o.entry->incarnation != previous);
+  snapshot.copied_names_revision = x.o.entry->names_revision;
+  snapshot.copied_recognition_revision = x.o.entry->recognition_revision;
+  product_flow_sync_features (&snapshot, x.o.entry, 1);
+  assert (!snapshot.names.request.kind && !snapshot.names.denied_rule.valid);
+  assert (!snapshot.recognition.count && !snapshot.recognition.payload_packets[0]);
+  close_flow (&x);
+}
+
+static void direct_targets_after_lpi_stop (void)
+{
+  flow_t x; open_flow (&x, 80);
+  for (unsigned i = 0; i < PRODUCT_LPI_MAX_ATTEMPTS; ++i)
+    packet (&x, 1, "reply", 5, x.reply_seq);
+  assert (x.o.entry->lpi.stop_reason && x.o.entry->sni.stop);
+  assert (x.o.entry->http_mode == PRODUCT_HTTP_UNDECIDED);
+  uint32_t revision = x.o.entry->recognition_revision;
+  send (&x, REQUEST);
+  assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->current.name, "example.test"));
+  send (&x, "CONNECT late.test:443 HTTP/1.1\r\nHost: late.test:443\r\n\r\n");
+  assert (http (&x)->pending_count == 1 && http (&x)->parser.stop == PRODUCT_HTTP_STOP_TUNNEL);
+  send (&x, "tunnel");
+  assert (!http (&x)->pending_count && !http (&x)->completed_in_packet);
+  assert (!strcmp (http (&x)->current.name, "late.test") && x.o.entry->recognition_revision == revision);
+  close_flow (&x);
+
+  open_flow (&x, 1080);
+  static const uint8_t s4[] = {4, 1, 0, 80, 203, 0, 113, 5, 0};
+  for (unsigned i = 0; i < PRODUCT_LPI_MAX_ATTEMPTS; ++i)
+    packet (&x, 0, s4, sizeof s4, x.seq);
+  assert (x.o.entry->lpi.stop_reason && http (&x)->socks.stop && !http (&x)->socks.confirmed);
+  packet (&x, 1, "\x00", 1, x.reply_seq);
+  packet (&x, 1, "\x5a", 1, x.reply_seq + 1);
+  assert (http (&x)->socks.confirmed && !http (&x)->pending_count);
+  close_flow (&x);
+}
+
 static void a_mid_connection_stop_leaves_no_known_target (void)
 {
   flow_t x; open_flow (&x, 80);
@@ -326,6 +413,8 @@ int main (void)
   denial_is_sticky_and_validated ();
   sni_deadline_never_touches_the_http_state ();
   socks_flows_report_the_requested_target ();
+  observation_feature_boundaries ();
+  direct_targets_after_lpi_stop ();
   a_mid_connection_stop_leaves_no_known_target ();
   puts ("Flow HTTP request targets PASS");
   return 0;

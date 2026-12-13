@@ -131,6 +131,56 @@ lifetime (unsigned family, unsigned capacity)
 }
 
 static void
+target_storage_lifetime (void)
+{
+  static const uint8_t request[] = "GET / HTTP/1.1\r\nHost: retained.test\r\n\r\n";
+  product_packet_facts_t f = {
+    .l3_status = PRODUCT_PACKET_L3_COMPLETE, .l4_status = PRODUCT_PACKET_L4_COMPLETE,
+    .ip_family = 4, .protocol = 6, .source_port = 42000, .destination_port = 80,
+    .tcp_flags = 16, .tcp_window = 65535, .tcp_sequence = 100,
+    .l4_header_length = 20, .transport_length = 20 + sizeof request - 1,
+  };
+  f.source_address[15] = 1; f.destination_address[15] = 2;
+  product_worker_layout_t layout = {1, 225};
+  product_owner_assignment_t a;
+  assert (!product_owner_assign (&layout, &f, &a));
+  product_flow_entry_packet_t packet = {.facts = &f, .policy = {5, 1, 225}, .timestamp = 1};
+  product_flow_runtime_t *runtime = NULL;
+  observation_t end = {0};
+  assert (!product_flow_runtime_create (&runtime, 0, 1, 5, 1));
+  assert (!product_flow_runtime_set_end_callback (runtime, ended, &end));
+  product_flow_entry_observation_t o;
+  uint64_t previous = 0;
+  /* Fresh calloc, then the same slot after END and after drained flush. */
+  for (unsigned pass = 0; pass < 3; ++pass)
+    {
+      assert (!product_flow_entry_observe (runtime, &a, &packet, 0, &o));
+      const product_flow_entry_t *e = o.entry;
+      assert (o.created && !o.slot && e->incarnation != previous);
+      assert (!e->names_revision && !e->recognition_revision && !e->http_mode);
+      assert (!e->sni.stop && !e->lpi.stop_reason && !e->lpi.result_count);
+      static const unsigned char zero[sizeof e->tcp_bytes];
+      assert (!memcmp (&e->tcp_bytes, zero, sizeof zero));
+      previous = e->incarnation;
+      assert (!product_flow_entry_identify (runtime, 0, 5, previous, &f, request, sizeof request - 1));
+      assert (e->names_revision && e->recognition_revision && e->http.pending_count == 1);
+      assert (!product_flow_http_deny (runtime, 0, 5, previous, &e->http.pending[0], NULL));
+      if (!pass)
+        {
+          assert (!product_flow_runtime_close (runtime, 0, 5, previous, PRODUCT_FLOW_END_CLOSED));
+          assert (end.calls == 1 && end.snapshot.http.has_denied);
+          assert (!strcmp (end.snapshot.http.denied.name, "retained.test"));
+          assert (product_flow_runtime_flush (runtime) == PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
+          assert (!memcmp (end.entry, &end.snapshot, sizeof end.snapshot));
+          assert (!product_flow_runtime_release_end (runtime, 0, 5, previous, PRODUCT_FLOW_END_CLOSED));
+        }
+      else
+        assert (!product_flow_runtime_flush (runtime));
+    }
+  product_flow_runtime_destroy (runtime);
+}
+
+static void
 colliding_close (void)
 {
   /* A full-hash collision chain must preserve unrelated identities when a
@@ -207,6 +257,8 @@ colliding_close (void)
 int
 main (void)
 {
+  assert (!product_lpi_init ());
+  target_storage_lifetime ();
   colliding_close ();
   for (unsigned family = 4; family <= 6; family += 2)
     for (unsigned capacity = 1; capacity <= 2; capacity++)

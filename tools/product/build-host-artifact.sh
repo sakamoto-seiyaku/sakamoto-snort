@@ -238,7 +238,7 @@ fi
 sakamoto_resolve_python_with_ply || exit 2
 
 source "$repo_root/tools/product/build-cache.sh"
-product_configure_ccache
+product_configure_ccache "$repo_root"
 product_open_build_cache "$repo_root" host/vpp-native "$artifact_root" \
   "target=$(rustc -vV | head -n 1)" \
   "cargo=$(cargo --version)" \
@@ -337,6 +337,7 @@ svi_ffi_lib="$(bash "$repo_root/tools/product/build-svi-ffi.sh" \
 plugin_build="$native_cache_dir/product-plugin-build"
 product_configure_cached "$plugin_build" \
   -S "$repo_root/src/product/vpp" -B "$plugin_build" -G Ninja \
+  -DCMAKE_BUILD_TYPE="${SAKAMOTO_HOST_BUILD_TYPE:-Release}" \
   -DPython3_EXECUTABLE="$SAKAMOTO_PYTHON" \
   -DSAKAMOTO_SVI_FFI_LIB="$svi_ffi_lib" \
   -DVPP_SOURCE_DIR="$vpp_source" \

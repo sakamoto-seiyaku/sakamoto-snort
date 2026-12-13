@@ -221,23 +221,47 @@ correlate (product_lpi_state_t *s, unsigned side, const product_packet_facts_t *
   }
 }
 
+static uint32_t sni_protocol (const product_flow_entry_t *entry)
+{
+  if (!entry->sni.result) return 0;
+  return entry->key.protocol == 17 ? (entry->sni.dtls ? 1020 : 1004) : 1003;
+}
+
+static int recognition_finished (const product_flow_entry_t *entry)
+{
+  if (!entry->lpi.stop_reason || !entry->sni.stop) return 0;
+  /* correlate() only runs on a budgeted submit. After the last one, only
+   * independent Hello completion can still add a catalog bit and its result.
+   * Both are published synchronously in the same owner call. */
+  if (entry->sni.result && !(entry->lpi.protocols & product_protocol_bit (sni_protocol (entry))))
+    return 0;
+  if (entry->key.protocol != 6 || entry->http_mode == PRODUCT_HTTP_NOT_HTTP) return 1;
+  /* A server-first exchange has not ruled out a client request yet. */
+  if (entry->http_mode == PRODUCT_HTTP_UNDECIDED) return 0;
+  const product_http_flow_t *h = &entry->http;
+  /* The next packet must retire the previous batch even after CONNECT. */
+  if (h->pending_count || h->completed_in_packet || h->more || h->overflow) return 0;
+  if (entry->http_mode == PRODUCT_HTTP_ACTIVE) return h->parser.stop != 0;
+  /* SOCKS4 may stop at the request but still needs the two reply bytes. */
+  return h->socks.stop && h->socks.server_bytes >= 2;
+}
+
 product_flow_entry_status_t product_flow_entry_identify (
   product_flow_runtime_t *pool, uint32_t slot, uint64_t generation,
   uint64_t incarnation, const product_packet_facts_t *facts,
   const uint8_t *payload, uint32_t length)
 {
   if (!pool || !facts || (length && !payload)) return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
-  product_flow_runtime_snapshot_t runtime = product_flow_runtime_snapshot (pool);
-  if (runtime.generation != generation) return PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION;
-  const product_flow_entry_t *borrowed = product_flow_runtime_entry (pool,slot);
-  if (!borrowed || !borrowed->linked || borrowed->incarnation != incarnation)
-    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
-  /* Entry is allocated mutable storage; the public query is const to prevent
-   * accidental mutation. Only this identity-validated owner operation writes. */
-  product_flow_entry_t *entry = (product_flow_entry_t *) borrowed;
+  product_flow_entry_t *entry;
+  product_flow_entry_status_t status = product_flow_runtime_active_entry (
+    pool, slot, generation, incarnation, &entry);
+  if (status) return status;
   product_lpi_state_t *state = &entry->lpi;
   if (entry->key.protocol != 6 && entry->key.protocol != 17) {
-    state->stop_reason = PRODUCT_LPI_STOP_UNSUPPORTED;
+    if (!state->stop_reason) {
+      state->stop_reason = PRODUCT_LPI_STOP_UNSUPPORTED;
+      ++entry->recognition_revision;
+    }
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
   unsigned source_is_a = entry->last_flow_direction == PRODUCT_FLOW_DIRECTION_ORIG
@@ -253,31 +277,39 @@ product_flow_entry_status_t product_flow_entry_identify (
       || facts->source_port != (source_is_a ? entry->key.transport.ports.a : entry->key.transport.ports.b)
       || facts->destination_port != (source_is_a ? entry->key.transport.ports.b : entry->key.transport.ports.a))
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET;
+  if (recognition_finished (entry)) return PRODUCT_FLOW_ENTRY_STATUS_OK;
+  uint64_t previous = product_flow_scheduled_deadline (entry);
   product_flow_sni_observe (entry, facts, payload, length);
   product_flow_http_observe (entry, facts, payload, length);
-  product_flow_runtime_features_changed (pool, slot);
+  product_flow_reschedule_if_changed (pool, slot, entry, previous);
   /* TLS has its own bounded lifetime. Reassembly can finish after recognition
    * stops on duplicate wire traffic; publish its valid evidence independently. */
-  uint32_t sni_id = entry->sni.result
-    ? (facts->protocol==17 ? (entry->sni.dtls ? 1020 : 1004) : 1003) : 0;
+  uint32_t sni_id = sni_protocol (entry);
   unsigned side = entry->last_flow_direction == PRODUCT_FLOW_DIRECTION_REPLY;
-  if (sni_id) {
+  int new_sni = sni_id && !(state->protocols & product_protocol_bit (sni_id));
+  if (new_sni) {
     state->protocols |= product_protocol_bit (sni_id);
     state->available = 1;
   }
   if (state->stop_reason || !length) {
-    record_result (state, sni_id, side);
+    if (new_sni) {
+      record_result (state, sni_id, side);
+      ++entry->recognition_revision;
+    }
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
+  /* Each submit changes payload_packets even on a miss. A rejected submit
+   * changes stop_reason. Include all results of this packet in one revision. */
+  ++entry->recognition_revision;
   if (length > PRODUCT_LPI_MAX_BYTES - state->bytes) {
     state->stop_reason = PRODUCT_LPI_STOP_BYTE_BUDGET;
-    record_result (state, sni_id, side);
+    if (new_sni) record_result (state, sni_id, side);
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
   state->bytes += length;
   ++state->attempts;
   ++state->payload_packets[side];
-  record_result (state, sni_id, side);
+  if (new_sni) record_result (state, sni_id, side);
   uint16_t context = state->protocols & product_protocol_bit (1008) ? SVI_FTP_CONTROL : 0;
   sk_verify_result_t verified = product_svi_identify (payload, (uint16_t)length,
     facts->source_port, facts->destination_port, facts->protocol, side, context);

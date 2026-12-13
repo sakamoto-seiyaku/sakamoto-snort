@@ -148,6 +148,9 @@ typedef struct
   uint64_t policy_snapshot_hash;
   uint64_t winner_rule_id;
   uint32_t reason_id;
+  /* Owner-local projection revisions, scoped to incarnation. Both counters
+   * occupy alignment gaps and are independent of policy invalidation. */
+  uint32_t recognition_revision;
   uint64_t incarnation;
   uint64_t side_packets[2]; /* ORIG, REPLY */
   uint64_t side_bytes[2];
@@ -163,6 +166,7 @@ typedef struct
   product_lpi_state_t lpi;
   product_sni_state_t sni;
   uint8_t http_mode;
+  uint32_t names_revision;
   /* key.protocol selects the independent lifetime/offset representation.
    * Neither transport borrows the other's semantics or adds a parser quota. */
   union {
@@ -343,7 +347,24 @@ product_flow_entry_status_t product_flow_entry_identify (
   const uint8_t *payload, uint32_t payload_length);
 
 /* Private owner composition after packet/identity validation. */
+product_flow_entry_status_t product_flow_runtime_active_entry (
+  product_flow_runtime_t *, uint32_t slot, uint64_t generation,
+  uint64_t incarnation, product_flow_entry_t **entry);
+/* Zero means the tracker has not installed a heap entry yet. */
+static inline uint64_t product_flow_scheduled_deadline (const product_flow_entry_t *entry)
+{
+  return entry->sni.deadline_us && entry->sni.deadline_us < entry->deadline_us
+    ? entry->sni.deadline_us : entry->deadline_us;
+}
 void product_flow_runtime_features_changed (product_flow_runtime_t *, uint32_t);
+static inline int
+product_flow_reschedule_if_changed (product_flow_runtime_t *pool, uint32_t slot,
+                                    const product_flow_entry_t *entry, uint64_t previous)
+{
+  if (previous == product_flow_scheduled_deadline (entry)) return 0;
+  product_flow_runtime_features_changed (pool, slot);
+  return 1;
+}
 uint32_t product_flow_sni_retained_bytes (const product_flow_entry_t *);
 void product_flow_sni_stop (product_flow_entry_t *, unsigned);
 /* Owner-thread observer for the packet that product_flow_sni_observe just saw. */
@@ -365,6 +386,28 @@ void product_flow_sni_observe (product_flow_entry_t *, const product_packet_fact
 /* Shared read-only projection for live queries and normal observation snapshots. */
 void product_flow_names (const product_flow_entry_t *, product_flow_names_t *);
 void product_flow_recognition (const product_flow_entry_t *, product_flow_recognition_t *);
+
+/* Owner-local copy at a packet boundary, never a borrow for a later flush.
+ * A fresh incarnation needs both projections even at revision zero. */
+typedef struct {
+  uint32_t copied_names_revision, copied_recognition_revision;
+  product_flow_names_t names;
+  product_flow_recognition_t recognition;
+} product_flow_feature_snapshot_t;
+
+static inline void
+product_flow_sync_features (product_flow_feature_snapshot_t *snapshot,
+                            const product_flow_entry_t *entry, int created)
+{
+  if (created || snapshot->copied_names_revision != entry->names_revision) {
+    product_flow_names (entry, &snapshot->names);
+    snapshot->copied_names_revision = entry->names_revision;
+  }
+  if (created || snapshot->copied_recognition_revision != entry->recognition_revision) {
+    product_flow_recognition (entry, &snapshot->recognition);
+    snapshot->copied_recognition_revision = entry->recognition_revision;
+  }
+}
 
 int product_flow_entry_select_vpn_dns_tcp(product_flow_runtime_t *, uint32_t slot,
   uint64_t generation, uint64_t incarnation, int local);

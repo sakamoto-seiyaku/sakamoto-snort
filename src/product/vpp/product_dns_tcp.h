@@ -11,7 +11,7 @@ typedef struct {
   uint64_t generation, allocated_bytes, high_water_bytes;
   uint64_t external_bytes; /* other DNS work on this same owner */
   uint64_t messages, duplicates, conflicts, gaps, midstream, capacity, expired;
-  uint32_t active, high_water;
+  uint32_t active, high_water; /* occupied flow slots, including unbound SYNs */
   uint8_t accepting;
   product_dns_tcp_flow_t *flows[PRODUCT_DNS_TCP_FLOWS];
 } product_dns_tcp_owner_t;

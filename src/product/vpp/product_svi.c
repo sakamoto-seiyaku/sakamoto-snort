@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_svi.h"
-#if defined(__AVX2__)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define SVI_DISPATCH_AVX2 1
 #include <immintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -88,16 +89,99 @@ include_slot (mask_t *m, unsigned i)
 static unsigned
 length_bucket (unsigned length)
 {
+#if defined(__GNUC__) || defined(__clang__)
+  /* Both rule minima and admitted payload lengths are nonzero. */
+  return __builtin_clz (1U) - __builtin_clz (length);
+#else
   unsigned bucket = 0;
   while (length >>= 1) ++bucket;
   return bucket;
+#endif
 }
+
+static inline uint64_t
+prune_lane0 (const index_t *t, const uint8_t keys[6], unsigned side,
+             unsigned bucket, unsigned sport, unsigned dport)
+{
+  uint64_t bits = (t->port[sport & 15].lane[0] | t->port[dport & 15].lane[0])
+                & t->direction[side].lane[0] & t->length[bucket].lane[0];
+  bits &= t->nibble[0][0][keys[0] & 15].lane[0] & t->nibble[0][1][keys[0] >> 4].lane[0];
+  bits &= t->nibble[1][0][keys[1] & 15].lane[0] & t->nibble[1][1][keys[1] >> 4].lane[0];
+  if (!bits) return 0;
+  bits &= t->nibble[2][0][keys[2] & 15].lane[0] & t->nibble[2][1][keys[2] >> 4].lane[0];
+  bits &= t->nibble[3][0][keys[3] & 15].lane[0] & t->nibble[3][1][keys[3] >> 4].lane[0];
+  if (!bits) return 0;
+  bits &= t->nibble[4][0][keys[4] & 15].lane[0] & t->nibble[4][1][keys[4] >> 4].lane[0];
+  bits &= t->nibble[5][0][keys[5] & 15].lane[0] & t->nibble[5][1][keys[5] >> 4].lane[0];
+  return bits;
+}
+
+static mask_t
+prune_baseline (const index_t *t, const uint8_t keys[6], unsigned side,
+                unsigned bucket, unsigned sport, unsigned dport)
+{
+  mask_t m;
+#if defined(__ARM_NEON)
+  for (unsigned j = 0; j < 4; j += 2) {
+    uint64x2_t lo = vorrq_u64 (vld1q_u64 (t->port[sport & 15].lane + j),
+                              vld1q_u64 (t->port[dport & 15].lane + j));
+    uint64x2_t hi = vandq_u64 (vld1q_u64 (t->direction[side].lane + j),
+                              vld1q_u64 (t->length[bucket].lane + j));
+    for (unsigned i = 0; i < 6; ++i) {
+      lo = vandq_u64 (lo, vld1q_u64 (t->nibble[i][0][keys[i] & 15].lane + j));
+      hi = vandq_u64 (hi, vld1q_u64 (t->nibble[i][1][keys[i] >> 4].lane + j));
+    }
+    vst1q_u64 (m.lane + j, vandq_u64 (lo, hi));
+  }
+#else
+  for (unsigned j = 0; j < 4; ++j) {
+    uint64_t bits = (t->port[sport & 15].lane[j] | t->port[dport & 15].lane[j])
+                  & t->direction[side].lane[j] & t->length[bucket].lane[j];
+    for (unsigned i = 0; i < 6; ++i)
+      bits &= t->nibble[i][0][keys[i] & 15].lane[j]
+            & t->nibble[i][1][keys[i] >> 4].lane[j];
+    m.lane[j] = bits;
+  }
+#endif
+  return m;
+}
+
+#ifdef SVI_DISPATCH_AVX2
+/* Only table rows are aligned. Keep vector types inside this function so
+ * the dispatcher and the rest of the plugin use the baseline calling ABI. */
+__attribute__((target("avx2")))
+static mask_t
+prune_avx2 (const index_t *t, const uint8_t keys[6], unsigned side,
+            unsigned bucket, unsigned sport, unsigned dport)
+{
+#define ROW(row) _mm256_load_si256 ((const __m256i *) &(row))
+  __m256i lo = _mm256_or_si256 (ROW (t->port[sport & 15]), ROW (t->port[dport & 15]));
+  __m256i hi = _mm256_and_si256 (ROW (t->direction[side]), ROW (t->length[bucket]));
+  for (unsigned i = 0; i < 6; ++i) {
+    lo = _mm256_and_si256 (lo, ROW (t->nibble[i][0][keys[i] & 15]));
+    hi = _mm256_and_si256 (hi, ROW (t->nibble[i][1][keys[i] >> 4]));
+  }
+#undef ROW
+  mask_t m;
+  _mm256_storeu_si256 ((__m256i *) &m, _mm256_and_si256 (lo, hi));
+  return m;
+}
+
+static mask_t (*prune) (const index_t *, const uint8_t *, unsigned, unsigned,
+                        unsigned, unsigned) = prune_baseline;
+#else
+#define prune prune_baseline
+#endif
 
 int
 product_svi_init (void)
 {
   if (svi_abi_version () != SVI_ABI_VERSION || svi_protocol_count () != SVI_PROTOCOL_COUNT)
     return -1;
+#ifdef SVI_DISPATCH_AVX2
+  /* Serialized startup before workers; no feature probing per packet. */
+  prune = __builtin_cpu_supports ("avx2") ? prune_avx2 : prune_baseline;
+#endif
   for (unsigned udp = 0; udp < 2; ++udp) {
     unsigned proto = udp ? UDP : TCP;
     index_t *table = &tables[udp];
@@ -125,60 +209,43 @@ product_svi_init (void)
   return 0;
 }
 
-static mask_t
-prune (const index_t *t, const uint8_t keys[6], unsigned side, unsigned length,
-       unsigned sport, unsigned dport)
+static unsigned
+first_slot (uint64_t bits)
 {
-  mask_t m;
-  for (unsigned i = 0; i < 4; ++i)
-    m.lane[i] = t->port[sport & 15].lane[i] | t->port[dport & 15].lane[i];
-  const mask_t *rows[14] = { &t->direction[side], &t->length[length_bucket (length)] };
-  for (unsigned i = 0; i < 6; ++i) {
-    rows[2 + 2*i] = &t->nibble[i][0][keys[i] & 15];
-    rows[3 + 2*i] = &t->nibble[i][1][keys[i] >> 4];
-  }
-#if defined(__AVX2__)
-  __m256i bits = _mm256_loadu_si256 ((const __m256i *)&m);
-  for (unsigned i = 0; i < 14; ++i)
-    bits = _mm256_and_si256 (bits, _mm256_loadu_si256 ((const __m256i *)rows[i]));
-  _mm256_storeu_si256 ((__m256i *)&m, bits);
-#elif defined(__ARM_NEON)
-  uint64x2_t lo = vld1q_u64 (m.lane), hi = vld1q_u64 (m.lane + 2);
-  for (unsigned i = 0; i < 14; ++i) {
-    lo = vandq_u64 (lo, vld1q_u64 (rows[i]->lane));
-    hi = vandq_u64 (hi, vld1q_u64 (rows[i]->lane + 2));
-  }
-  vst1q_u64 (m.lane, lo);
-  vst1q_u64 (m.lane + 2, hi);
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctzll (bits);
 #else
-  for (unsigned i = 0; i < 14; ++i)
-    for (unsigned j = 0; j < 4; ++j) m.lane[j] &= rows[i]->lane[j];
+  unsigned bit = 0;
+  for (; !(bits & 1); bits >>= 1) ++bit;
+  return bit;
 #endif
-  return m;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static sk_verify_result_t
 verify_slots (sk_verify_job_t base, mask_t candidates)
 {
   /* A batch contains survivors for this borrow only. No waiting, sorting
    * or advancing flow state speculatively across packets. */
-  sk_verify_job_t jobs[SLOTS];
-  sk_verify_result_t results[SLOTS];
+  sk_verify_job_t jobs[4];
+  sk_verify_result_t results[4];
   unsigned n = 0;
-  for (unsigned i = 0; i < 4; ++i) {
+  for (unsigned i = 0; i < (SLOTS + 63) / 64; ++i) {
     uint64_t bits = candidates.lane[i];
     while (bits) {
-#if defined(__GNUC__) || defined(__clang__)
-      unsigned bit = __builtin_ctzll (bits);
-#else
-      unsigned bit = 0;
-      for (uint64_t x = bits; !(x & 1); x >>= 1) ++bit;
-#endif
-      const rule_t *rule = &rules[64*i + bit];
+      const rule_t *rule = &rules[64*i + first_slot (bits)];
       bits &= bits - 1;
       if (base.payload_len < rule->minimum) continue;
       jobs[n] = base;
       jobs[n++].candidate_id |= rule->id;
+      if (n == 4) {
+        svi_verify_batch (jobs, results, n);
+        for (unsigned j = 0; j < n; ++j)
+          if (results[j].status) return results[j];
+        n = 0;
+      }
     }
   }
   if (n == 1) return svi_verify_one (jobs);
@@ -199,16 +266,20 @@ product_svi_identify (const uint8_t *p, uint16_t n, uint16_t sport, uint16_t dpo
   /* Hot misses always fall through. DNS IDs are unconstrained wire bytes:
    * never let a port hint hide a QUIC Initial on a DNS port. */
   unsigned id = 0;
-  if (proto == TCP && p[0] == 22)
-    id = sport == 990 || dport == 990 ? 1010 : 1003;
-  else if (proto == TCP && n >= 14 &&
-           (p[0]=='G' || p[0]=='P' || p[0]=='D' || p[0]=='H' ||
-            p[0]=='C' || p[0]=='O' || p[0]=='T'))
-    id = 1002;
-  else if (proto == UDP && n >= 1200 && (p[0] & 0xe0) == 0xc0)
+  if (proto == TCP) {
+    switch (p[0]) {
+    case 22:
+      if (n >= 9) id = sport == 990 || dport == 990 ? 1010 : 1003;
+      break;
+    case 'S':
+      if (n >= 11) id = 1005;
+      break;
+    case 'G': case 'P': case 'D': case 'H': case 'C': case 'O': case 'T':
+      if (n >= 14) id = 1002;
+      break;
+    }
+  } else if (n >= 1200 && (p[0] & 0xe0) == 0xc0)
     id = 1004;
-  else if (proto == TCP && p[0]=='S')
-    id = 1005;
   if (id) {
     job.candidate_id = flags | id;
     sk_verify_result_t r = svi_verify_one (&job);
@@ -223,14 +294,31 @@ product_svi_identify (const uint8_t *p, uint16_t n, uint16_t sport, uint16_t dpo
     }
     if (r.status) return r;
   }
-  if (n >= 12 && (sport == 53 || dport == 53 ||
-                  (proto == UDP && (sport == 5353 || dport == 5353)))) {
-    job.candidate_id = flags | (proto == UDP && (sport == 5353 || dport == 5353) ? 1006 : 1001);
+  int mdns = proto == UDP && (sport == 5353 || dport == 5353);
+  if (n >= 12 && (sport == 53 || dport == 53 || mdns)) {
+    job.candidate_id = flags | (mdns ? 1006 : 1001);
     sk_verify_result_t r = svi_verify_one (&job);
     if (r.status) return r;
   }
   uint8_t keys[6] = { (uint8_t)((proto << 1) | side), p[0],
     n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0, p[n-1] };
   job.candidate_id = flags;
-  return verify_slots (job, prune (&tables[proto == UDP], keys, side, n, sport, dport));
+  /* The current catalog fits one lane (SLOTS <= 64). Inline single-lane
+   * pruning avoids indirect-call and AVX-256 transition overhead while
+   * keeping the 4-lane AVX2/NEON path ready when SLOTS > 64. */
+  if (SLOTS <= 64) {
+    uint64_t bits = prune_lane0 (&tables[proto == UDP], keys, side,
+                                 length_bucket (n), sport, dport);
+    if (!bits) return (sk_verify_result_t){0};
+    if (!(bits & (bits - 1))) {
+      const rule_t *rule = &rules[first_slot (bits)];
+      if (n < rule->minimum) return (sk_verify_result_t){0};
+      job.candidate_id = flags | rule->id;
+      return svi_verify_one (&job);
+    }
+    mask_t candidates = { .lane = { bits, 0, 0, 0 } };
+    return verify_slots (job, candidates);
+  }
+  return verify_slots (job, prune (&tables[proto == UDP], keys, side,
+                                   length_bucket (n), sport, dport));
 }

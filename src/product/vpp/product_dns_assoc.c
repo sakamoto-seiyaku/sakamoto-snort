@@ -14,8 +14,28 @@ typedef struct {
 
 struct product_dns_assoc {
   assoc_entry_t entries[PRODUCT_DNS_ASSOC_ENTRIES];
+  uint64_t used_bitmap[PRODUCT_DNS_ASSOC_ENTRIES / 64U];
+  uint64_t min_expires;
+  uint8_t min_expires_valid;
   product_dns_assoc_stats_t stats;
 };
+
+static inline void assoc_mark_used (product_dns_assoc_t *table, unsigned i, uint64_t expires)
+{
+  table->used_bitmap[i >> 6] |= UINT64_C (1) << (i & 63U);
+  if (!table->min_expires_valid || expires < table->min_expires)
+    {
+      table->min_expires = expires;
+      table->min_expires_valid = 1;
+    }
+}
+
+static inline void assoc_mark_free (product_dns_assoc_t *table, unsigned i, uint64_t old_expires)
+{
+  table->used_bitmap[i >> 6] &= ~(UINT64_C (1) << (i & 63U));
+  if (table->min_expires_valid && old_expires == table->min_expires)
+    table->min_expires_valid = 0;
+}
 
 size_t product_dns_assoc_bytes (void) { return sizeof (product_dns_assoc_t); }
 
@@ -26,6 +46,9 @@ void product_dns_assoc_clear (product_dns_assoc_t *table)
 {
   if (!table) return;
   memset (table->entries, 0, sizeof (table->entries));
+  memset (table->used_bitmap, 0, sizeof (table->used_bitmap));
+  table->min_expires = 0;
+  table->min_expires_valid = 0;
   table->stats.count = 0;
 }
 
@@ -88,15 +111,33 @@ static unsigned entry_slot (product_dns_assoc_t *table, uint64_t now, int *evict
 {
   unsigned oldest = 0;
   *evicted = 0;
+  if (table->stats.count < PRODUCT_DNS_ASSOC_ENTRIES)
+    {
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
+        {
+          uint64_t free_bits = ~table->used_bitmap[w];
+          if (free_bits) return (w << 6) | (unsigned) __builtin_ctzll (free_bits);
+        }
+    }
   for (unsigned i = 0; i < PRODUCT_DNS_ASSOC_ENTRIES; ++i)
     {
       assoc_entry_t *e = &table->entries[i];
       if (!e->used) return i;
       if (e->expires <= now)
-        { memset (e, 0, sizeof (*e)); --table->stats.count; ++table->stats.expired; return i; }
+        {
+          uint64_t old_exp = e->expires;
+          memset (e, 0, sizeof (*e));
+          assoc_mark_free (table, i, old_exp);
+          --table->stats.count; ++table->stats.expired;
+          return i;
+        }
       if (e->expires < table->entries[oldest].expires) oldest = i;
     }
-  memset (&table->entries[oldest], 0, sizeof (table->entries[oldest]));
+  {
+    uint64_t old_exp = table->entries[oldest].expires;
+    memset (&table->entries[oldest], 0, sizeof (table->entries[oldest]));
+    assoc_mark_free (table, oldest, old_exp);
+  }
   --table->stats.count; ++table->stats.evicted; *evicted = 1;
   return oldest;
 }
@@ -181,16 +222,25 @@ unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wir
           lowered[k] = (char) (chain[k] >= 'A' && chain[k] <= 'Z' ? chain[k] + ('a' - 'A') : chain[k]);
         lowered[chain_length] = 0;
         assoc_entry_t *entry = NULL;
-        for (unsigned i = 0; i < PRODUCT_DNS_ASSOC_ENTRIES && !entry; ++i)
+        unsigned entry_index = 0;
+        if (table->stats.count)
           {
-            assoc_entry_t *e = &table->entries[i];
-            if (e->used && e->expires > now_us && e->family == found[f].family &&
-                !memcmp (e->address, found[f].address, 16) && !strcmp (e->name, lowered)) entry = e;
+            for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U && !entry; ++w)
+              for (uint64_t m = table->used_bitmap[w]; m; m &= m - 1)
+                {
+                  unsigned i = (w << 6) | (unsigned) __builtin_ctzll (m);
+                  assoc_entry_t *e = &table->entries[i];
+                  if (e->used && e->expires > now_us && e->family == found[f].family &&
+                      !memcmp (e->address, found[f].address, 16) && !strcmp (e->name, lowered))
+                    { entry = e; entry_index = i; break; }
+                }
           }
         int fresh = !entry, evicted = 0;
+        uint64_t prev_expires = fresh ? 0 : entry->expires;
         if (fresh)
           {
-            entry = &table->entries[entry_slot (table, now_us, &evicted)];
+            entry_index = entry_slot (table, now_us, &evicted);
+            entry = &table->entries[entry_index];
             entry->used = 1;
             memcpy (entry->name, lowered, chain_length + 1);
             memcpy (entry->address, found[f].address, 16);
@@ -202,6 +252,9 @@ unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wir
         entry->via_cname = response->names[n].source;
         entry->source = *source;
         entry->refreshed = now_us; entry->expires = now_us + PRODUCT_DNS_ASSOC_WINDOW_US;
+        if (!fresh && table->min_expires_valid && prev_expires == table->min_expires)
+          table->min_expires_valid = 0;
+        assoc_mark_used (table, entry_index, entry->expires);
         ++touched;
         if (result)
           {
@@ -218,16 +271,35 @@ unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wir
 void product_dns_assoc_advance (product_dns_assoc_t *table, uint64_t now_us,
   uint64_t network_revision, uint64_t route_revision)
 {
-  if (!table) return;
-  for (unsigned i = 0; i < PRODUCT_DNS_ASSOC_ENTRIES; ++i)
+  if (!table || !table->stats.count) return;
+  uint64_t next_min = UINT64_MAX;
+  for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
+    for (uint64_t m = table->used_bitmap[w]; m; m &= m - 1)
+      {
+        unsigned i = (w << 6) | (unsigned) __builtin_ctzll (m);
+        assoc_entry_t *e = &table->entries[i];
+        if (!e->used) { table->used_bitmap[w] &= ~(UINT64_C (1) << (i & 63U)); continue; }
+        if (e->expires <= now_us) ++table->stats.expired;
+        else if (!same_view (&e->source, network_revision, route_revision))
+          ++table->stats.view_dropped;
+        else
+          {
+            if (e->expires < next_min) next_min = e->expires;
+            continue;
+          }
+        memset (e, 0, sizeof (*e));
+        table->used_bitmap[w] &= ~(UINT64_C (1) << (i & 63U));
+        --table->stats.count;
+      }
+  if (table->stats.count && next_min != UINT64_MAX)
     {
-      assoc_entry_t *e = &table->entries[i];
-      if (!e->used) continue;
-      if (e->expires <= now_us) ++table->stats.expired;
-      else if (!same_view (&e->source, network_revision, route_revision))
-        ++table->stats.view_dropped;
-      else continue;
-      memset (e, 0, sizeof (*e)); --table->stats.count;
+      table->min_expires = next_min;
+      table->min_expires_valid = 1;
+    }
+  else
+    {
+      table->min_expires = 0;
+      table->min_expires_valid = 0;
     }
 }
 
@@ -237,17 +309,19 @@ void product_dns_assoc_qualify (const product_dns_assoc_t *table, uint64_t now_u
 {
   if (!out) return;
   memset (out, 0, sizeof (*out));
-  if (!table || !address || (family != 4 && family != 6)) return;
+  if (!table || !table->stats.count || !address || (family != 4 && family != 6)) return;
   const assoc_entry_t *first = NULL;
-  for (unsigned i = 0; i < PRODUCT_DNS_ASSOC_ENTRIES; ++i)
-    {
-      const assoc_entry_t *e = &table->entries[i];
-      if (!e->used || e->expires <= now_us || e->family != family ||
-          !same_view (&e->source, network_revision, route_revision) ||
-          memcmp (e->address, address, 16)) continue;
-      if (!first) first = e;
-      ++out->candidates;
-    }
+  for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
+    for (uint64_t m = table->used_bitmap[w]; m; m &= m - 1)
+      {
+        unsigned i = (w << 6) | (unsigned) __builtin_ctzll (m);
+        const assoc_entry_t *e = &table->entries[i];
+        if (!e->used || e->expires <= now_us || e->family != family ||
+            !same_view (&e->source, network_revision, route_revision) ||
+            memcmp (e->address, address, 16)) continue;
+        if (!first) first = e;
+        ++out->candidates;
+      }
   out->status = !out->candidates ? PRODUCT_DNS_ASSOC_NO_CANDIDATE :
     out->candidates == 1 ? PRODUCT_DNS_ASSOC_ONE_CANDIDATE : PRODUCT_DNS_ASSOC_MANY_CANDIDATES;
   if (out->candidates == 1)

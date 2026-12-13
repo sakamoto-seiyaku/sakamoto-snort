@@ -230,18 +230,11 @@ entry_protocol (const product_flow_entry_t *entry)
     : entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_TCP ? 0 : 1;
 }
 
-static uint64_t
-scheduled_deadline (const product_flow_entry_t *entry)
-{
-  return entry->sni.deadline_us && entry->sni.deadline_us < entry->deadline_us
-    ? entry->sni.deadline_us : entry->deadline_us;
-}
-
 static int
 timer_before (const product_flow_runtime_t *pool, uint32_t a, uint32_t b)
 {
-  uint64_t first = scheduled_deadline (&pool->slots[a].entry);
-  uint64_t second = scheduled_deadline (&pool->slots[b].entry);
+  uint64_t first = product_flow_scheduled_deadline (&pool->slots[a].entry);
+  uint64_t second = product_flow_scheduled_deadline (&pool->slots[b].entry);
   return first < second || (first == second && a < b);
 }
 
@@ -318,6 +311,8 @@ release_slot (product_flow_runtime_t *pool, uint32_t slot)
   memset (&pool->index[slot], 0, sizeof (pool->index[slot]));
   pool->index[slot].next = NO_SLOT;
 #endif
+  /* Only calloc and this final release publish free slots. The free list
+   * lives outside the entry, so every byte stays zero until allocation. */
   memset (&old->entry, 0, sizeof (old->entry));
   old->next = pool->free_head;
   pool->free_head = slot;
@@ -389,7 +384,10 @@ product_flow_runtime_close (product_flow_runtime_t *pool, uint32_t slot,
   old->entry.end_reason = reason;
   product_flow_sni_stop (&old->entry, PRODUCT_SNI_FLOW_END);
   if (!old->entry.lpi.stop_reason)
-    old->entry.lpi.stop_reason = PRODUCT_LPI_STOP_FLOW_END;
+    {
+      old->entry.lpi.stop_reason = PRODUCT_LPI_STOP_FLOW_END;
+      ++old->entry.recognition_revision;
+    }
   --pool->stats.linked_entries;
   ++pool->stats.ending_entries;
   ++pool->stats.protocol[entry_protocol (&old->entry)].closed;
@@ -413,6 +411,7 @@ product_flow_runtime_set_deadline (
   product_flow_entry_t *entry = &pool->slots[slot].entry;
   if (!entry->linked)
     return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
+  uint64_t previous = product_flow_scheduled_deadline (entry);
   if (!entry->deadline_us)
     {
       entry->heap_position = pool->stats.timer_entries++;
@@ -420,7 +419,7 @@ product_flow_runtime_set_deadline (
     }
   entry->deadline_us = deadline_us;
   entry->timeout_class = (uint8_t) timeout_class;
-  timer_reorder (pool, entry->heap_position);
+  product_flow_reschedule_if_changed (pool, slot, entry, previous);
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
 
@@ -436,7 +435,7 @@ uint64_t
 product_flow_runtime_next_deadline (const product_flow_runtime_t *pool)
 {
   return pool && pool->stats.timer_entries
-    ? scheduled_deadline (&pool->slots[pool->heap[0]].entry) : UINT64_MAX;
+    ? product_flow_scheduled_deadline (&pool->slots[pool->heap[0]].entry) : UINT64_MAX;
 }
 
 product_flow_entry_status_t
@@ -485,12 +484,8 @@ product_flow_runtime_release_end (product_flow_runtime_t *pool, uint32_t slot,
 }
 
 static void
-reset_storage (product_flow_runtime_t *pool)
+reset_links (product_flow_runtime_t *pool)
 {
-  memset (pool->slots, 0, sizeof (*pool->slots) * pool->stats.capacity);
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  memset (pool->index, 0, sizeof (*pool->index) * pool->stats.capacity);
-#endif
   for (uint32_t i = 0; i < pool->stats.capacity; i++)
     {
       pool->slots[i].next = i + 1 < pool->stats.capacity ? i + 1 : NO_SLOT;
@@ -556,7 +551,7 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
 #endif
     ;
   pool->bucket_count = buckets;
-  reset_storage (pool);
+  reset_links (pool);
   *runtime = pool;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
@@ -741,7 +736,6 @@ product_flow_entry_observe_impl (
       pool->buckets[bucket] = slot;
 #endif
       entry = &pool->slots[slot].entry;
-      memset (entry, 0, sizeof (*entry));
       entry->in_use = 1U;
       entry->heap_position = NO_SLOT;
       entry->linked = 1U;
@@ -889,7 +883,7 @@ product_flow_runtime_flush (product_flow_runtime_t *pool)
         release_slot (pool, slot);
         ++pool->stats.administrative_release_count;
       }
-  reset_storage (pool);
+  reset_links (pool);
   pool->stats.flush_count++;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
@@ -928,6 +922,24 @@ product_flow_runtime_entry (const product_flow_runtime_t *pool, uint32_t slot)
 {
   return pool && slot < pool->stats.capacity && pool->slots[slot].entry.in_use
     ? &pool->slots[slot].entry : NULL;
+}
+
+product_flow_entry_status_t
+product_flow_runtime_active_entry (product_flow_runtime_t *pool, uint32_t slot,
+                                   uint64_t generation, uint64_t incarnation,
+                                   product_flow_entry_t **entry)
+{
+  if (!pool || !entry)
+    return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
+  if (pool->stats.generation != generation)
+    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION;
+  if (slot >= pool->stats.capacity)
+    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
+  product_flow_entry_t *current = &pool->slots[slot].entry;
+  if (!current->in_use || !current->linked || current->incarnation != incarnation)
+    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
+  *entry = current;
+  return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
 
 uint32_t

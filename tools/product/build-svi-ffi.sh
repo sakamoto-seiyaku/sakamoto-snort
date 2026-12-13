@@ -47,6 +47,16 @@ done
 [[ -n "$out_dir" ]] || die "--out-dir is required"
 mkdir -p -- "$out_dir"
 
+# Use the same NDK as the caller's --ar, not the host ELF tools.
+if [[ "$target" == aarch64-linux-android ]]; then
+  ndk_bin="$(dirname -- "$(command -v "$ar_bin")")"
+  ld_bin="$ndk_bin/ld.lld"
+  nm_bin="$ndk_bin/llvm-nm"
+else
+  ld_bin="${LD:-ld}"
+  nm_bin="${NM:-nm}"
+fi
+
 obj_path="$out_dir/svi_ffi.o"
 archive_path="$out_dir/libsvi_ffi.a"
 tmp_archive="$out_dir/.libsvi_ffi.a.tmp.$$"
@@ -58,7 +68,9 @@ cargo_args=(
   --offline
   --locked
   --release
-  --crate-type rlib
+  --lib
+  --crate-type staticlib
+  --message-format=json-render-diagnostics
 )
 if [[ "$target" != "host" ]]; then
   cargo_args+=(--target "$target")
@@ -67,8 +79,35 @@ if [[ -n "$cargo_target_dir" ]]; then
   export CARGO_TARGET_DIR="$cargo_target_dir"
 fi
 
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-  cargo "${cargo_args[@]}" -- --emit=obj="$obj_path"
+# Fat LTO needs a final crate type, not an intermediate rlib. Use Cargo's
+# actual artifact (also on cache hits), never an untracked --emit side file.
+staticlib="$(
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+  CARGO_PROFILE_RELEASE_LTO=fat \
+  CARGO_PROFILE_RELEASE_PANIC=abort \
+    cargo "${cargo_args[@]}" | python3 -B -c '
+import json, sys
+for event in map(json.loads, sys.stdin):
+    if event["reason"] == "compiler-artifact" and event["target"]["name"] == "svi_ffi":
+        for path in event["filenames"]:
+            if path.endswith(".a"):
+                print(path)
+'
+)"
+[[ -f "$staticlib" ]] || die "Cargo did not produce the SVI staticlib"
+
+# Keep only the four ABI roots and their reachable sections. In particular
+# the staticlib panic handler must not enter the plugin's verifier archive.
+"$ld_bin" -r --gc-sections -u svi_abi_version -u svi_protocol_count \
+  -u svi_verify_one -u svi_verify_batch -o "$obj_path" "$staticlib"
+symbols="$("$nm_bin" "$obj_path")"
+for symbol in svi_abi_version svi_protocol_count svi_verify_one svi_verify_batch; do
+  grep -Eq " T ${symbol}$" <<< "$symbols" || die "missing ABI symbol: $symbol"
+done
+if grep -E 'panic|rust_begin_unwind|rust_eh_personality|_Unwind_|__rust_(alloc|dealloc|realloc)|__rg_| (malloc|calloc|realloc|free)$' <<< "$symbols" >&2; then
+  die "SVI verifier depends on panic, unwinding or allocation"
+fi
 
 rm -f -- "$tmp_archive"
 "$ar_bin" rcs "$tmp_archive" "$obj_path"
