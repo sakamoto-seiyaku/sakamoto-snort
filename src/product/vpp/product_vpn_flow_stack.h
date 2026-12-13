@@ -31,8 +31,9 @@ typedef enum {
 } product_vpn_flow_stack_output_result_t;
 
 /* Spans and facts are borrowed only until callback return. ACCEPTED means
- * an independent copy was submitted, not that policy or TUN delivery passed.
- * The callback must schedule, not recursively execute, the shared graph. */
+ * the graph owns an independent copy, not that policy or TUN delivery passed.
+ * Only infallible index publication may be deferred to the producing node's
+ * return boundary. Never execute the shared graph recursively. */
 typedef product_vpn_flow_stack_output_result_t (*product_vpn_flow_stack_output_fn)(
   void *opaque, const product_vpn_flow_stack_span_t *spans, unsigned count,
   size_t total, const product_platform_packet_facts_t *platform,

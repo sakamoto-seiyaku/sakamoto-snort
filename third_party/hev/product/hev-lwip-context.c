@@ -102,7 +102,7 @@ int hev_lwip_fin_only(const struct tcp_pcb *pcb)
   if (pcb->ooseq) return 0;
 #endif
   return pcb->state == LAST_ACK && (pcb->flags & TF_RXCLOSED) && !pcb->poll &&
-         !pcb->refused_data && tcp_sndbuf(pcb) == TCP_SND_BUF &&
+         !pcb->refused_data && pcb->snd_buf == TCP_SND_BUF &&
          !(pcb->unacked && pcb->unsent) && seg && !seg->next && !seg->len &&
          (seg->p->flags & FIN_ONLY) && (TCPH_FLAGS(seg->tcphdr) & TCP_FIN);
 }

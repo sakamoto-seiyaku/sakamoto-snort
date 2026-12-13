@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "hev-owner.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -160,7 +163,11 @@ int main(int argc, char **argv)
     fixture_t *f = &owners[i];
     int old_fd = f->descriptors[0];
     uint64_t old_session = f->sessions[0];
+    hev_owner_snapshot_t before = hev_owner_snapshot(f->owner);
     assert(inject(f, 40000, 99) == HEV_OWNER_INPUT_ACCEPTED); // Old unsent queue.
+    hev_owner_snapshot_t queued = hev_owner_snapshot(f->owner);
+    assert(queued.udp_fast_pending == 1 && queued.udp_fast_ready == 1);
+    assert(queued.pool_allocations == before.pool_allocations);
     struct sockaddr_storage peer;
     socklen_t peer_size = sizeof(peer);
     assert(!getsockname(old_fd, (struct sockaddr *)&peer, &peer_size));
@@ -172,6 +179,9 @@ int main(int argc, char **argv)
     assert(!f->invalidated);
     assert(!hev_owner_invalidate_underlay(f->owner, f->generation, 11));
     assert(f->invalidated == 1);
+    hev_owner_snapshot_t retired = hev_owner_snapshot(f->owner);
+    assert(!retired.udp_fast_pending && !retired.udp_fast_ready && !retired.input_packets);
+    assert(retired.udp_fast_discarded == 1 && retired.direct_sent == before.direct_sent);
     assert(inject(f, 40000, 99) == HEV_OWNER_INPUT_FAILED); // No overlapping replacement.
     hev_owner_binding_t old_binding = {11, 2, 1};
     assert(hev_owner_broker_complete(f->owner, f->generation, old_session, 1, &old_binding) == -1);
@@ -200,6 +210,7 @@ int main(int argc, char **argv)
     hev_owner_quiesce(f->owner); step(f);
     hev_owner_snapshot_t s = hev_owner_snapshot(f->owner);
     assert(s.stopped && !s.sessions && !s.sockets && !s.input_packets && !s.pbufs);
+    assert(!s.udp_fast_pending && !s.udp_fast_ready && s.udp_fast_discarded == 1);
     assert(s.sessions_created == s.sessions_closed && s.sockets_created == s.sockets_closed);
     assert(s.pool_allocations == s.pool_frees && s.ram_allocations == s.ram_frees && s.ref_allocations == s.ref_frees);
     assert(s.faults[HEV_OWNER_FAULT_NETWORK_UNREACHABLE] == 3);

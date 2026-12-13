@@ -97,5 +97,29 @@
     "file": "0020-bounded-fin-retry.patch",
     "purpose": "Schedule detached LAST_ACK standalone FIN retries before RTO prepare, bypass null polling and drain a fair owner budget after active timers without delaying protocol expiry",
     "regression": "tests/host/hev_owner_tcp_test.c"
+  },
+  {
+    "file": "0021-wide-tcp-send-window.patch",
+    "sha256": "aac691cdcbbd48174078a1b6fca8d422bbf0f3466d40ade5d727707fd4fd20a3",
+    "purpose": "Allow bounded wide Direct rings without zeroing payload, using full sender credit and u16 writes",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0022-bounded-tcp-drain.patch",
+    "sha256": "ac989295a75f8fe720b7a2c416460536cbf9104a5d51508f0c8bdaa512e83283",
+    "purpose": "Drain up to four negotiated MSS per Direct turn with no-copy ACK ownership and pending-output retries",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c"
+  },
+  {
+    "file": "0023-owner-context-hotpath.patch",
+    "sha256": "3c89c471c70b3d9161bead796974fc94219155e8c939a649167026baf779bb7d",
+    "purpose": "Pass the bound lwIP owner through TCP input and output and reuse it across PCB timer scans",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_lwip_state_audit.py"
+  },
+  {
+    "file": "0024-external-reactor-budget.patch",
+    "sha256": "201061b3129d39ca5bc0b8794a83435ed0de4f690e288257236e3b05e60816f5",
+    "purpose": "Poll external I/O every four runnable quanta with immediate full-batch, timer and exit checks",
+    "regression": "tests/host/hev_owner_scheduler_test.c"
   }
 ]

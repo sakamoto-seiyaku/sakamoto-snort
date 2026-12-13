@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "hev-owner.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -17,7 +20,7 @@ typedef struct {
   hev_owner_t *owner;
   uint64_t generation, pending[16];
   unsigned pending_count, requests, outputs, next_error, released;
-  int family, automatic, unreachable, endpoint;
+  int family, automatic, unreachable, endpoint, options;
   uint16_t port;
 } fixture_t;
 
@@ -81,27 +84,40 @@ static void trace(void *opaque, const hev_owner_event_t *event)
     ++f->released;
   }
 }
-static hev_owner_input_result_t inject(fixture_t *f, uint16_t source, uint32_t uid)
+static unsigned build_packet(fixture_t *f, uint8_t *packet, uint16_t source,
+                             unsigned payload, uint8_t byte, uint8_t subnet)
 {
-  unsigned char packet[49] = {0};
-  unsigned ip = f->family == 6 ? 40 : 20, total = ip + 9;
-  uint32_t pseudo;
+  unsigned ip = f->family == 6 ? (f->options ? 48 : 40) : (f->options ? 24 : 20);
+  unsigned datagram = payload + 8, total = ip + datagram;
+  memset(packet, 0, ip + 8);
+  uint32_t pseudo = 17 + datagram;
   if (f->family == 6) {
-    packet[0] = 0x60; packet[5] = 9; packet[6] = 17; packet[7] = 64;
+    packet[0] = 0x60; write16(packet + 4, total - 40); packet[7] = 64;
+    packet[f->options ? 40 : 6] = 17;
     assert(inet_pton(AF_INET6, "fd00::2", packet + 8) == 1);
+    packet[9] = subnet;
     assert(inet_pton(AF_INET6, f->unreachable ? "2001:db8::1" : "::1", packet + 24) == 1);
-    pseudo = sum(packet + 8, 32) + 26;
+    pseudo += sum(packet + 8, 32);
   } else {
-    packet[0] = 0x45; packet[3] = total; packet[8] = 64; packet[9] = 17;
+    packet[0] = 0x40 | (ip / 4); write16(packet + 2, total); packet[8] = 64; packet[9] = 17;
     assert(inet_pton(AF_INET, "10.0.0.2", packet + 12) == 1);
+    packet[13] = subnet;
     assert(inet_pton(AF_INET, f->unreachable ? "198.18.0.1" : "127.0.0.1", packet + 16) == 1);
-    write16(packet + 10, checksum(sum(packet, 20)));
-    pseudo = sum(packet + 12, 8) + 26;
+    write16(packet + 10, checksum(sum(packet, ip)));
+    pseudo += sum(packet + 12, 8);
   }
   write16(packet + ip, source); write16(packet + ip + 2, f->port);
-  write16(packet + ip + 4, 9); packet[ip + 8] = 42;
-  uint16_t check = checksum(pseudo + sum(packet + ip, 9));
+  write16(packet + ip + 4, datagram);
+  memset(packet + ip + 8, byte, payload);
+  uint16_t check = checksum(pseudo + sum(packet + ip, datagram));
   write16(packet + ip + 6, check ? check : 65535);
+  return total;
+}
+
+static hev_owner_input_result_t inject(fixture_t *f, uint16_t source, uint32_t uid)
+{
+  unsigned char packet[57];
+  unsigned total = build_packet(f, packet, source, 1, 42, 0);
   hev_owner_facts_t facts = {.uid = uid, .availability = HEV_OWNER_UID_KNOWN};
   return hev_owner_input_copy(f->owner, packet, total, &facts, f->generation);
 }
@@ -148,6 +164,7 @@ static void stop(fixture_t *f)
   for (unsigned i = 0; i < 32 && !hev_owner_snapshot(f->owner).stopped; ++i) step(f);
   hev_owner_snapshot_t s = hev_owner_snapshot(f->owner);
   assert(s.stopped && !s.sessions && !s.input_packets && !s.input_pbufs && !s.pbufs && !s.sockets);
+  assert(!s.udp_fast_pending && !s.udp_fast_ready && s.pool_allocations == s.pool_frees);
   assert(!s.pcbs && s.pcb_allocations == s.pcb_frees && !s.lwip_heap_live);
   assert(!s.sessions_live && !s.listener_pcb_live && !s.udp_pcb_live && !s.udp_live);
   assert(!s.broker_pending && !s.step_session_visits);
@@ -183,14 +200,192 @@ static void setup(fixture_t *f, int family, unsigned mode)
   if (mode == 3) config.max_sockets = 1;
   if (mode == 4) config.max_input_packets = 1;
   if (mode == 5) config.max_pbufs = 4;
+  if (mode == 6) config.max_packet_bytes = 4096;
+  if (mode == 7) config.max_input_packets = 1024;
+  if (mode == 8) {
+    config.max_sessions = config.max_sockets = 64;
+    config.max_pcbs = 66;
+    config.max_input_packets = 256;
+    config.max_pbufs = 128;
+  }
   f->owner = hev_owner_create(&config);
   assert(f->owner);
+}
+
+static void check_datagrams(int family)
+{
+  fixture_t f;
+  setup(&f, family, 6);
+  assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  echo(&f, 1);
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  hev_owner_input_context_t context;
+  uint8_t bytes[4097], *packet = bytes + 1; /* Deliberately unaligned. */
+  unsigned ip = family == 6 ? 40 : 20;
+  unsigned total = build_packet(&f, packet, 12345, 3, 43, 0);
+  hev_owner_snapshot_t before = hev_owner_snapshot(f.owner);
+  packet[total - 1] ^= 1;
+  assert(hev_owner_input_copy_context(f.owner, packet, total, &facts, f.generation,
+                                      &context) == HEV_OWNER_INPUT_FAILED);
+  assert(!context.session);
+  packet[total - 1] ^= 1;
+  write16(packet + ip + 4, 10);
+  assert(hev_owner_input_copy(f.owner, packet, total, &facts, f.generation) == HEV_OWNER_INPUT_FAILED);
+  write16(packet + ip + 4, 11);
+  if (family == 6) write16(packet + ip + 6, 0);
+  else packet[10] ^= 1;
+  assert(hev_owner_input_copy(f.owner, packet, total, &facts, f.generation) == HEV_OWNER_INPUT_FAILED);
+  hev_owner_snapshot_t bad = hev_owner_snapshot(f.owner);
+  assert(bad.udp_bad_checksum == 2 && bad.udp_bad_length == 1 && !bad.input_packets);
+  assert(bad.pool_allocations == before.pool_allocations && bad.input_copy_calls == before.input_copy_calls);
+  assert(bad.input_rejected == before.input_rejected + 3 && !bad.fault_count);
+  if (family == 4) {
+    /* VPP owns reassembly. An individual fragment cannot reach the fd. */
+    total = build_packet(&f, packet, 12345, 8, 99, 0);
+    packet[6] = 0x20;
+    write16(packet + 10, 0);
+    write16(packet + 10, checksum(sum(packet, 20)));
+    assert(hev_owner_input_copy_context(f.owner, packet, total, &facts, f.generation,
+                                        &context) == HEV_OWNER_INPUT_ACCEPTED);
+    assert(!context.session && !hev_owner_snapshot(f.owner).input_packets);
+  }
+  /* Three slab packets, a two-pbuf datagram, then a small legacy follower.
+   * Overwrite the borrowed input before any send can occur. */
+  const unsigned sizes[] = {0, 3, 2048, 2049, 1};
+  before = hev_owner_snapshot(f.owner);
+  for (unsigned i = 0; i < 5; ++i) {
+    total = build_packet(&f, packet, 12345, sizes[i], 10 + i, 0);
+    if (family == 4 && i == 2) write16(packet + ip + 6, 0);
+    assert(hev_owner_input_copy_context(f.owner, packet, total, &facts, f.generation,
+                                        &context) == HEV_OWNER_INPUT_ACCEPTED);
+    assert(context.session == f.pending[0] && context.underlay_epoch == 19);
+    assert(context.context_known && context.network_context == 2);
+    memset(packet, 0, total);
+  }
+  hev_owner_snapshot_t queued = hev_owner_snapshot(f.owner);
+  assert(queued.udp_fast_pending == 3 && queued.udp_fast_ready == 1 && queued.input_packets == 5);
+  assert(queued.pool_live == 3 && queued.pool_allocations == before.pool_allocations + 3);
+  for (unsigned i = 0; i < 8 && hev_owner_snapshot(f.owner).input_packets; ++i) step(&f);
+  for (unsigned i = 0; i < 5; ++i) {
+    assert(recv(f.endpoint, packet, 4096, 0) == (ssize_t)sizes[i]);
+    for (unsigned j = 0; j < sizes[i]; ++j) assert(packet[j] == 10 + i);
+  }
+  assert(recv(f.endpoint, packet, 1, 0) < 0 && errno == EAGAIN);
+  queued = hev_owner_snapshot(f.owner);
+  assert(!queued.input_packets && !queued.udp_fast_pending && !queued.pool_live);
+  assert(queued.direct_sent == 6 && queued.udp_send_datagrams == 6 && f.requests == 1);
+
+  /* These sources collide (identical low 16 bits and ports). The second
+   * PCB must not capture even one datagram of the first session. */
+  total = build_packet(&f, packet, 12345, 1, 42, 1);
+  uint64_t first = context.session;
+  assert(hev_owner_input_copy_context(f.owner, packet, total, &facts, f.generation,
+                                      &context) == HEV_OWNER_INPUT_ACCEPTED);
+  uint64_t second = context.session;
+  assert(second && second != first);
+  echo(&f, 1);
+  for (unsigned i = 0; i < 2; ++i) {
+    total = build_packet(&f, packet, 12345, 1, 42, i);
+    assert(hev_owner_input_copy_context(f.owner, packet, total, &facts, f.generation,
+                                        &context) == HEV_OWNER_INPUT_ACCEPTED);
+    assert(context.session == (i ? second : first));
+  }
+  assert(hev_owner_snapshot(f.owner).udp_fast_ready == 2);
+  echo(&f, 2);
+
+  /* POOL and slab use the same eight credits, in both directions. */
+  total = build_packet(&f, packet, 12345, 2049, 55, 1);
+  assert(hev_owner_input_copy(f.owner, packet, total, &facts, f.generation) == HEV_OWNER_INPUT_ACCEPTED);
+  for (unsigned i = 0; i < 6; ++i) assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  queued = hev_owner_snapshot(f.owner);
+  assert(queued.pool_live == 2 && queued.udp_fast_pending == 6);
+  assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_NO_CAPACITY);
+  assert(hev_owner_snapshot(f.owner).pool_allocations == queued.pool_allocations);
+  assert(hev_owner_input_copy(f.owner, packet, total, &facts, f.generation) == HEV_OWNER_INPUT_NO_CAPACITY);
+  assert(hev_owner_snapshot(f.owner).faults[HEV_OWNER_FAULT_PACKET_CREDIT] == 2);
+  stop(&f);
+}
+
+static void check_rotation(int family)
+{
+  fixture_t f;
+  setup(&f, family, 8);
+  uint8_t packet[49];
+  uint64_t sessions[64];
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  hev_owner_input_context_t context;
+  for (unsigned i = 0; i < 64; ++i) {
+    unsigned size = build_packet(&f, packet, 13000 + i, 1, 42, 0);
+    assert(hev_owner_input_copy_context(f.owner, packet, size, &facts, f.generation,
+                                        &context) == HEV_OWNER_INPUT_ACCEPTED);
+    sessions[i] = context.session;
+  }
+  echo(&f, 64);
+  assert(f.requests == 64);
+  hev_owner_snapshot_t before = hev_owner_snapshot(f.owner);
+  for (unsigned seq = 0; seq < 4; ++seq) {
+    for (unsigned i = 0; i < 64; ++i) {
+      unsigned size = build_packet(&f, packet, 13000 + i, 1, seq * 64 + i, 0);
+      assert(hev_owner_input_copy_context(f.owner, packet, size, &facts, f.generation,
+                                          &context) == HEV_OWNER_INPUT_ACCEPTED);
+      assert(context.session == sessions[i] && context.underlay_epoch == 19);
+    }
+  }
+  hev_owner_snapshot_t queued = hev_owner_snapshot(f.owner);
+  assert(queued.udp_fast_pending == 256 && queued.udp_fast_ready == 64);
+  assert(queued.pool_allocations == before.pool_allocations);
+  unsigned next[64] = {0};
+  while (queued.input_packets) {
+    hev_owner_step_result_t result = hev_owner_step(f.owner, 8, 10000);
+    hev_owner_snapshot_t after = hev_owner_snapshot(f.owner);
+    uint64_t count = after.direct_sent - queued.direct_sent;
+    assert(count && count <= 128 && (!after.input_packets || result.runnable));
+    for (uint64_t j = 0; j < count; ++j) {
+      uint8_t byte;
+      assert(recv(f.endpoint, &byte, 1, 0) == 1);
+      assert(byte / 64U == next[byte % 64U]);
+      ++next[byte % 64U];
+    }
+    queued = after;
+  }
+  for (unsigned i = 0; i < 64; ++i) assert(next[i] == 4);
+  assert(recv(f.endpoint, packet, 1, 0) < 0 && errno == EAGAIN);
+  assert(!queued.udp_fast_discarded && queued.udp_fast_enqueued == 256);
+  stop(&f);
+}
+
+static void check_slab(int family)
+{
+  fixture_t f;
+  setup(&f, family, 7);
+  assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  echo(&f, 1);
+  for (unsigned i = 0; i < 1024; ++i) assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_NO_CAPACITY);
+  hev_owner_snapshot_t full = hev_owner_snapshot(f.owner);
+  assert(full.input_peak == 1024 && full.udp_fast_pending == 1024 && !full.pool_live);
+  assert(hev_owner_step(f.owner, 8, 10000).runnable);
+  hev_owner_snapshot_t sent = hev_owner_snapshot(f.owner);
+  assert(sent.udp_fast_pending == 1008 && sent.direct_sent == full.direct_sent + 16);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  assert(sent.udp_send_max == 16 && sent.udp_send_calls == full.udp_send_calls + 1);
+#else
+  assert(sent.udp_send_max == 1 && sent.udp_send_calls == full.udp_send_calls + 16);
+#endif
+  for (unsigned i = 0; i < 16; ++i) assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(inject(&f, 12345, 10002) == HEV_OWNER_INPUT_FAILED);
+  hev_owner_snapshot_t closed = hev_owner_snapshot(f.owner);
+  assert(closed.udp_fast_discarded == 1024 && !closed.udp_fast_pending && !closed.udp_fast_ready);
+  stop(&f);
 }
 
 int main(int argc, char **argv)
 {
   alarm(15);
   int family = argc > 1 && !strcmp(argv[1], "ipv6") ? 6 : 4;
+  check_datagrams(family);
+  check_slab(family);
+  check_rotation(family);
   const hev_owner_fault_t reasons[] = {HEV_OWNER_FAULT_NONE,
     HEV_OWNER_FAULT_SESSION_CAPACITY, HEV_OWNER_FAULT_PCB_CAPACITY,
     HEV_OWNER_FAULT_SOCKET_CAPACITY, HEV_OWNER_FAULT_PACKET_CREDIT, HEV_OWNER_FAULT_PBUF_CAPACITY};
@@ -213,11 +408,22 @@ int main(int argc, char **argv)
       assert(inject(&f, 12346, 10001) == HEV_OWNER_INPUT_ACCEPTED);
       echo(&f, 1);
     } else {
+      /* Exercise the actual POOL cap on a connected session: IP options
+       * and Hop-by-Hop force the legacy path even after authorization. */
+      f.options = mode == 5;
       unsigned count = mode == 4 ? 1 : 4;
       for (unsigned i = 0; i < count; ++i)
         assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+      hev_owner_snapshot_t full = hev_owner_snapshot(f.owner);
+      assert(full.pool_live == (mode == 5 ? 4U : 0U));
+      assert(full.udp_fast_pending == (mode == 4 ? 1U : 0U));
       assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_NO_CAPACITY);
-      assert(hev_owner_snapshot(f.owner).sessions == 1);
+      hev_owner_snapshot_t refused = hev_owner_snapshot(f.owner);
+      assert(refused.sessions == 1 && refused.input_packets == count);
+      assert(refused.pool_allocations == full.pool_allocations);
+      assert(refused.input_copy_calls == full.input_copy_calls);
+      assert(refused.input_copy_bytes == full.input_copy_bytes);
+      assert(refused.faults[reasons[mode]] == full.faults[reasons[mode]] + 1);
       echo(&f, count);
       assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
       echo(&f, 1);

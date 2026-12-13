@@ -2073,6 +2073,8 @@ VLIB_NODE_FN(product_vpn_egress_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   u32 *from = vlib_frame_vector_args(frame);
+  product_packet_graph_vpn_batch_t returns = {.node = node, .next = 1};
+  int attempted = 0;
   for (u32 i = 0; i < frame->n_vectors; ++i) {
     vlib_buffer_t *buffer = vlib_get_buffer(vm, from[i]);
     product_buffer_metadata_t metadata;
@@ -2085,8 +2087,9 @@ VLIB_NODE_FN(product_vpn_egress_node)
         (lease.facts.protocol == 6 || lease.facts.protocol == 17) &&
         lease.facts.l4_status == PRODUCT_PACKET_L4_COMPLETE &&
         product_vpn_flow_stack_driver_enabled()) {
+      attempted = 1;
       product_vpn_flow_stack_input_result_t result = product_vpn_flow_stack_driver_input(
-        vm, node, vlib_buffer_get_current(buffer), buffer->current_length,
+        vm, &returns, vlib_buffer_get_current(buffer), buffer->current_length,
         &lease.platform, metadata.generation,
         product_vpn_tun_product_mode() ? product_flow_entry_current_incarnation(
           product_packet_graph_main.flow_pools[vlib_get_worker_index(vm->thread_index)],
@@ -2102,6 +2105,8 @@ VLIB_NODE_FN(product_vpn_egress_node)
     }
     vlib_buffer_enqueue_to_single_next(vm, node, &from[i], 0, 1);
   }
+  product_packet_graph_flush_vpn_returns(vm, &returns);
+  if (attempted) product_vpn_flow_stack_driver_input_done(vm);
   return frame->n_vectors;
 }
 VLIB_REGISTER_NODE(product_vpn_egress_node) = {
@@ -5284,14 +5289,24 @@ static int product_packet_graph_root_dns_return_valid (vlib_main_t *vm,
     obligation->origin_worker == vlib_get_worker_index (vm->thread_index);
 }
 
+void product_packet_graph_flush_vpn_returns (
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch)
+{
+  if (!batch->count) return;
+  /* The worker barrier cannot split a node invocation. Even if admission
+   * closes, no fallible operation remains for an already charged buffer. */
+  vlib_buffer_enqueue_to_single_next (vm, batch->node, batch->indices,
+                                      batch->next, batch->count);
+  batch->count = 0;
+}
+
 static u32
 product_packet_graph_submit_external_batch_internal (
   vlib_main_t *vm, const product_packet_graph_external_item_t *items,
-  u32 count, u8 *accepted, vlib_node_runtime_t *source_node, u32 next)
+  u32 count, u8 *accepted, product_packet_graph_vpn_batch_t *batch)
 {
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   vlib_frame_t *frame = 0;
-  u32 native_indices[VLIB_FRAME_SIZE];
   u32 *to = 0, submitted = 0;
   const u32 trace_limit = graph->trace_limit; /* CLI updates under worker barrier. */
   const int count_traces = trace_limit &&
@@ -5316,7 +5331,7 @@ product_packet_graph_submit_external_batch_internal (
       if (!vm || !product_packet_graph_origin_valid (graph, obligation) ||
           ((platform->provenance == PRODUCT_PACKET_PROVENANCE_ROOT_DNS_RETURN ||
              obligation->kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY) && !dns_return) ||
-          (platform->provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN && !vpn_return) ||
+          ((batch || platform->provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN) && !vpn_return) ||
           (!vpn_return && vm->thread_index !=
             vlib_get_worker_thread_index (obligation->origin_worker)) ||
           !obligation->token || obligation->queue_generation != graph->generation ||
@@ -5337,27 +5352,24 @@ product_packet_graph_submit_external_batch_internal (
       clib_memcpy_fast (buffer->opaque, &saved, sizeof (saved));
       product_metadata_store (buffer, &metadata);
       product_packet_graph_set_platform_facts (buffer, platform, metadata.generation);
-      if (!source_node && !frame)
+      if (!batch && !frame)
         {
           frame = vlib_get_frame_to_node (vm, product_packet_admit_node.index);
           to = vlib_frame_vector_args (frame);
         }
-      if (source_node) native_indices[submitted] = items[i].buffer_index;
+      if (batch) batch->indices[batch->count++] = items[i].buffer_index;
       else to[submitted] = items[i].buffer_index;
       ++submitted;
       accepted[i] = 1;
       clib_atomic_fetch_add_relax (&graph->lifecycle_obligations, 1);
       clib_atomic_fetch_add_relax (&graph->lifecycle_buffers, 1);
+      if (batch && batch->count == PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE)
+        product_packet_graph_flush_vpn_returns (vm, batch);
     }
-  if (submitted)
+  if (frame)
     {
-      if (source_node)
-        vlib_buffer_enqueue_to_single_next (vm, source_node, native_indices, next, submitted);
-      else
-        {
-          frame->n_vectors = submitted;
-          vlib_put_frame_to_node (vm, product_packet_admit_node.index, frame);
-        }
+      frame->n_vectors = submitted;
+      vlib_put_frame_to_node (vm, product_packet_admit_node.index, frame);
     }
   return submitted;
 }
@@ -5368,14 +5380,14 @@ product_packet_graph_submit_external_batch (
   u32 count, u8 *accepted)
 {
   return product_packet_graph_submit_external_batch_internal(vm, items, count,
-                                                            accepted, 0, 0);
+                                                            accepted, NULL);
 }
-int product_packet_graph_submit_vpn_return_next (
-  vlib_main_t *vm, vlib_node_runtime_t *node, u32 next, u32 buffer_index,
+int product_packet_graph_stage_vpn_return (
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch, u32 buffer_index,
   const product_platform_packet_facts_t *platform,
   const product_adapter_obligation_t *obligation)
 {
-  if (!node || !platform || !obligation ||
+  if (!batch || !batch->node || !platform || !obligation ||
       platform->provenance != PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN ||
       obligation->kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN)
     return 0;
@@ -5384,7 +5396,7 @@ int product_packet_graph_submit_vpn_return_next (
   };
   u8 accepted = 0;
   return product_packet_graph_submit_external_batch_internal(vm, &item, 1,
-                                                            &accepted, node, next) == 1;
+                                                            &accepted, batch) == 1;
 }
 
 int

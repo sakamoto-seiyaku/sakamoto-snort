@@ -1,0 +1,370 @@
+/* SPDX-License-Identifier: MIT */
+/* Included by hev-owner.c. All links, descriptors and credits are mutated
+ * synchronously by the bound owner, never by the broker or TUN worker. */
+
+static int udp_fast_init(udp_fast_t *udp)
+{
+  udp->payload = mmap(NULL, UDP_BLOCKS * UDP_BYTES, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (udp->payload == MAP_FAILED) return -1;
+  /* Only touch metadata. The first payload copy faults in its own page. */
+  for (unsigned i = 0; i < UDP_BLOCKS; ++i) udp->free_slots[i] = i;
+  udp->ready_tail = &udp->ready;
+  return 0;
+}
+
+static void udp_fast_destroy(hev_owner_t *owner)
+{
+  if (owner->stats.udp_fast_pending || owner->stats.udp_fast_ready ||
+      owner->udp.ready || owner->udp.ready_tail != &owner->udp.ready) abort();
+  for (unsigned i = 0; i < UDP_BUCKETS; ++i)
+    if (owner->udp.index[i]) abort();
+  if (munmap(owner->udp.payload, UDP_BLOCKS * UDP_BYTES)) abort();
+}
+
+/* Slow admission already owns the entire POOL chain. Fast admission needs
+ * one more block; neither side may spend the other's outstanding credits. */
+static uint64_t input_credits_used(const hev_owner_t *owner)
+{
+  return (uint64_t)owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] +
+         owner->stats.udp_fast_pending;
+}
+
+static void udp_admitted(owner_session_t *s)
+{
+  hev_owner_t *owner = s->owner;
+  select_input_context(s);
+  if (++owner->stats.input_packets > owner->stats.input_peak)
+    owner->stats.input_peak = owner->stats.input_packets;
+  owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
+}
+
+static const char *udp_conflict(const owner_session_t *s, const hev_owner_facts_t *facts)
+{
+  if ((s->facts.availability & facts->availability & HEV_OWNER_UID_KNOWN) &&
+      s->facts.uid != facts->uid) return "uid_conflict";
+  if (s->facts.flow_incarnation && facts->flow_incarnation &&
+      s->facts.flow_incarnation != facts->flow_incarnation) return "flow_incarnation_conflict";
+  /* An input observation can never authorize or rebind a socket. */
+  if (s->broker_state == 2 && facts->underlay_epoch &&
+      s->facts.underlay_epoch != facts->underlay_epoch) return "underlay_invalidated";
+  return NULL;
+}
+
+static void udp_learn_identity(owner_session_t *s, const hev_owner_facts_t *facts)
+{
+  if (!s->facts.flow_incarnation && facts->flow_incarnation) {
+    s->facts.flow_incarnation = facts->flow_incarnation;
+    s->fast.incarnation = facts->flow_incarnation;
+  }
+  if (!(s->facts.availability & HEV_OWNER_UID_KNOWN) &&
+      (facts->availability & HEV_OWNER_UID_KNOWN)) {
+    s->facts.uid = facts->uid;
+    s->facts.availability |= HEV_OWNER_UID_KNOWN;
+  }
+}
+
+static uint16_t udp_u16(const uint8_t *p)
+{ return ((uint16_t)p[0] << 8) | p[1]; }
+
+/* The pinned udp_input checks nonzero checksums but does not check the
+ * UDP length field or require the mandatory IPv6 checksum. Enforce both
+ * even on the first packet and the legacy extension-header path. */
+static int udp_header_valid(hev_owner_t *owner, const uint8_t *udp, size_t length, int v6)
+{
+  if (length < 8 || udp_u16(udp + 4) != length) {
+    ++owner->stats.udp_bad_length;
+    return 0;
+  }
+  if (v6 && !udp_u16(udp + 6)) {
+    ++owner->stats.udp_bad_checksum;
+    return 0;
+  }
+  return 1;
+}
+
+static const uint8_t *udp_ip_bytes(const ip_addr_t *ip)
+{
+  return IP_IS_V6(ip) ? (const uint8_t *)ip_2_ip6(ip)->addr
+                      : (const uint8_t *)&ip_2_ip4(ip)->addr;
+}
+
+/* The sole indexed route is connected Direct. Pretend PCBs name the
+ * application 'remote' (wire source) and the destination 'local'. */
+static unsigned udp_bucket(const uint8_t *src, const uint8_t *dst, unsigned width,
+                           uint16_t remote, uint16_t local)
+{
+  uint32_t hash = ((uint32_t)remote << 16 | local) ^ width;
+  hash ^= ((uint32_t)udp_u16(src + width - 2) << 16) | udp_u16(dst + width - 2);
+  hash ^= hash >> 16;
+  return (hash * UINT32_C(2654435761)) >> 23;
+}
+
+static void udp_fast_index(owner_session_t *s)
+{
+  hev_owner_t *owner = s->owner;
+  const struct udp_pcb *pcb = s->transport->pcb;
+  if (pcb->local_port == 5353 || pcb->remote_port == 5353 ||
+      ip_addr_ismulticast(&pcb->local_ip) || ip_addr_ismulticast(&pcb->remote_ip) ||
+      ip_addr_isany_val(pcb->local_ip) || ip_addr_isany_val(pcb->remote_ip) ||
+      ip_addr_isbroadcast(&pcb->local_ip, &owner->interface) ||
+      ip_addr_isbroadcast(&pcb->remote_ip, &owner->interface)) return;
+  unsigned bucket = udp_bucket(udp_ip_bytes(&pcb->remote_ip), udp_ip_bytes(&pcb->local_ip),
+                               IP_IS_V6_VAL(pcb->local_ip) ? 16 : 4,
+                               pcb->remote_port, pcb->local_port);
+  s->fast.generation = owner->config.generation;
+  s->fast.incarnation = s->facts.flow_incarnation;
+  s->fast.epoch = s->facts.underlay_epoch;
+  s->fast.link = &owner->udp.index[bucket];
+  s->fast.next = *s->fast.link;
+  if (s->fast.next) s->fast.next->fast.link = &s->fast.next;
+  *s->fast.link = s;
+}
+
+static owner_session_t *udp_fast_lookup(hev_owner_t *owner, const uint8_t *src,
+                                        unsigned width, const uint8_t *udp)
+{
+  uint16_t remote = udp_u16(udp), local = udp_u16(udp + 2);
+  const uint8_t *dst = src + width;
+  unsigned bucket = udp_bucket(src, dst, width, remote, local);
+  for (owner_session_t *s = owner->udp.index[bucket]; s; s = s->fast.next) {
+    const struct udp_pcb *pcb = s->transport->pcb;
+    if (pcb->remote_port == remote && pcb->local_port == local &&
+        IP_IS_V6_VAL(pcb->local_ip) == (width == 16) &&
+        !memcmp(udp_ip_bytes(&pcb->remote_ip), src, width) &&
+        !memcmp(udp_ip_bytes(&pcb->local_ip), dst, width)) return s;
+  }
+  return NULL;
+}
+
+static void udp_ready(owner_session_t *s)
+{
+  if (!s->fast.count || s->fast.ready_link || s->fast.waiting_write) return;
+  udp_fast_t *udp = &s->owner->udp;
+  s->fast.ready_link = udp->ready_tail;
+  *udp->ready_tail = s;
+  udp->ready_tail = &s->fast.ready_next;
+  ++s->owner->stats.udp_fast_ready;
+}
+
+static void udp_unready(owner_session_t *s)
+{
+  if (!s->fast.ready_link) return;
+  *s->fast.ready_link = s->fast.ready_next;
+  if (s->fast.ready_next) s->fast.ready_next->fast.ready_link = s->fast.ready_link;
+  else s->owner->udp.ready_tail = s->fast.ready_link;
+  s->fast.ready_link = NULL;
+  s->fast.ready_next = NULL;
+  --s->owner->stats.udp_fast_ready;
+}
+
+static void udp_release_prefix(owner_session_t *s, unsigned count)
+{
+  hev_owner_t *owner = s->owner;
+  udp_fast_t *udp = &owner->udp;
+  s->fast.count -= count;
+  owner->stats.input_packets -= count;
+  while (count--) {
+    uint16_t slot = s->fast.head;
+    s->fast.head = udp->slots[slot].next;
+    udp->free_slots[--owner->stats.udp_fast_pending] = slot;
+  }
+}
+
+static void udp_fast_remove(owner_session_t *s)
+{
+  if (!s->fast.link) return;
+  *s->fast.link = s->fast.next;
+  if (s->fast.next) s->fast.next->fast.link = s->fast.link;
+  s->fast.link = NULL;
+  s->fast.next = NULL;
+  udp_unready(s);
+  s->owner->stats.udp_fast_discarded += s->fast.count;
+  udp_release_prefix(s, s->fast.count);
+}
+
+/* Zero delegates to lwIP, including route changes and identity retirement.
+ * Nonzero finishes the input synchronously, with no borrowed bytes retained. */
+static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
+                          const hev_owner_facts_t *facts)
+{
+  int v6 = (ip[0] >> 4) == 6;
+  unsigned header = v6 ? 40 : 20;
+  if (v6) {
+    if (ip[6] != 17) return 0;
+  } else if (ip[0] != 0x45 || ip[9] != 17 || (udp_u16(ip + 6) & 0xbfff)) return 0;
+  if (udp_u16(ip + (v6 ? 4 : 2)) != length - (v6 ? 40 : 0)) {
+    ++owner->stats.udp_bad_length;
+    return 1;
+  }
+  if (facts->availability & (HEV_OWNER_LOCAL_UDP | HEV_OWNER_LOCAL_TCP)) return 0;
+  const uint8_t *udp = ip + header;
+  uint16_t datagram = (uint16_t)(length - header);
+  size_t payload = datagram - 8;
+  if (payload > UDP_BYTES) return 0;
+
+  owner_session_t *s = udp_fast_lookup(owner, ip + (v6 ? 8 : 12), v6 ? 16 : 4, udp);
+  if (!s || s->closing || s->broker_state != 2 || s->transport->frames ||
+      s->fast.generation != owner->config.generation || s->id != s->facts.transport_session ||
+      s->fast.incarnation != s->facts.flow_incarnation || !s->fast.epoch ||
+      s->fast.epoch != s->facts.underlay_epoch || udp_conflict(s, facts)) return 0;
+
+  if (!udp_header_valid(owner, udp, datagram, v6)) return 1;
+  /* A read-only stack view reuses lwIP's unaligned/odd-tail checksum code.
+   * The exact PCB comparison above verified both pseudo-header addresses. */
+  struct pbuf view = {.payload = (void *)udp, .len = datagram, .tot_len = datagram};
+  const struct udp_pcb *pcb = s->transport->pcb;
+  if ((!v6 && inet_chksum(ip, 20)) ||
+      (udp_u16(udp + 6) && ip_chksum_pseudo(&view, 17, datagram,
+                                            &pcb->remote_ip, &pcb->local_ip))) {
+    ++owner->stats.udp_bad_checksum;
+    return 1;
+  }
+  udp_learn_identity(s, facts);
+  if (input_credits_used(owner) >= owner->config.max_input_packets ||
+      owner->stats.udp_fast_pending == UDP_BLOCKS) {
+    owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
+    failure(owner, HEV_OWNER_FAULT_PACKET_CREDIT, s->id, ENOBUFS);
+    return 1;
+  }
+
+  udp_fast_t *pool = &owner->udp;
+  uint16_t slot = pool->free_slots[owner->stats.udp_fast_pending++];
+  pool->slots[slot].length = (uint16_t)payload;
+  if (payload) {
+    memcpy(pool->payload[slot], udp + 8, payload);
+    ++owner->stats.input_copy_calls;
+    owner->stats.input_copy_bytes += payload;
+  }
+  if (s->fast.count) pool->slots[s->fast.tail].next = slot;
+  else s->fast.head = slot;
+  s->fast.tail = slot;
+  ++s->fast.count;
+  ++owner->stats.udp_fast_enqueued;
+  udp_admitted(s);
+  udp_ready(s);
+  return 1;
+}
+
+static void udp_send_stats(hev_owner_t *owner, unsigned requested, int sent)
+{
+  hev_owner_snapshot_t *stats = &owner->stats;
+  if (!requested) return;
+  ++stats->udp_send_calls;
+  stats->udp_send_requested += requested;
+  if (requested > stats->udp_send_max) stats->udp_send_max = requested;
+  if (!sent) ++stats->udp_send_blocked;
+  if (sent > 0) {
+    if ((unsigned)sent < requested) ++stats->udp_send_partial;
+    stats->direct_sent += (unsigned)sent;
+    stats->udp_send_datagrams += (unsigned)sent;
+  }
+}
+
+/* Both queues share the same connected socket and edge-triggered task.
+ * MOD after EAGAIN also reports a transition that raced the failed call. */
+static int udp_write_interest(owner_session_t *s, int enable)
+{
+  if (hev_task_mod_fd(s->task, s->transport->base.fd, POLLIN | (enable ? POLLOUT : 0)))
+    return -1;
+  s->fast.waiting_write = enable;
+  return 0;
+}
+
+/* Return the error separately: a scalar fallback may hit EAGAIN after
+ * successfully sending a prefix. A positive sendmmsg ignores stale errno. */
+static int udp_fast_send(owner_session_t *s, unsigned count, unsigned *completed)
+{
+  hev_owner_t *owner = s->owner;
+  udp_fast_t *udp = &owner->udp;
+  int fd = s->transport->base.fd;
+  uint16_t slot = s->fast.head;
+#if defined(__linux__) && defined(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT)
+  struct iovec spans[UDP_BATCH];
+  struct mmsghdr messages[UDP_BATCH];
+  memset(messages, 0, count * sizeof(*messages));
+  for (unsigned i = 0; i < count; ++i) {
+    spans[i] = (struct iovec){udp->payload[slot], udp->slots[slot].length};
+    messages[i].msg_hdr.msg_iov = &spans[i];
+    messages[i].msg_hdr.msg_iovlen = 1;
+    slot = udp->slots[slot].next;
+  }
+  int sent = sendmmsg(fd, messages, count, MSG_DONTWAIT | MSG_NOSIGNAL);
+  if (sent > 0) {
+    if ((unsigned)sent > count) { udp_send_stats(owner, count, -1); return EIO; }
+    for (int i = 0; i < sent; ++i) {
+      if (messages[i].msg_len != spans[i].iov_len) {
+        udp_send_stats(owner, count, -1);
+        return EIO;
+      }
+    }
+    *completed = (unsigned)sent;
+    udp_send_stats(owner, count, sent);
+    return 0;
+  }
+  int error = sent < 0 ? errno : EIO;
+  if (error != ENOSYS) {
+    int blocked = error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
+    udp_send_stats(owner, count, blocked ? 0 : -1);
+    return error;
+  }
+  slot = s->fast.head;
+#endif
+  /* Scalar builds retain per-syscall diagnostics. A successful empty
+   * datagram consumes a slot even though send returns zero bytes. */
+  for (unsigned i = 0; i < count; ++i) {
+    uint16_t length = udp->slots[slot].length;
+    ssize_t n = send(fd, udp->payload[slot], length, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n != length) {
+      int scalar_error = n < 0 ? errno : EIO;
+      int blocked = scalar_error == EAGAIN || scalar_error == EWOULDBLOCK || scalar_error == EINTR;
+      udp_send_stats(owner, 1, blocked ? 0 : -1);
+      return scalar_error;
+    }
+    ++*completed;
+    udp_send_stats(owner, 1, 1);
+    slot = udp->slots[slot].next;
+  }
+  return 0;
+}
+
+/* One turn per initially ready session. Charge attempts, not successes, so
+ * even a wall of blocked sockets cannot monopolize the external scheduler. */
+static uint32_t udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
+{
+  unsigned turns = owner->stats.udp_fast_ready, budget = 128;
+  uint64_t start = now_ns();
+  uint64_t now = start;
+  uint64_t slice_ns = max_us > 200 ? 100000 : (uint64_t)max_us * 500;
+  while (turns && budget && now - start < slice_ns) {
+    owner_session_t *s = owner->udp.ready;
+    udp_unready(s);
+    --turns;
+    unsigned count = s->fast.count < UDP_BATCH ? s->fast.count : UDP_BATCH;
+    if (count > budget) count = budget;
+    budget -= count;
+    if (now / 1000000 >= s->deadline) {
+      close_session(s, "udp_expired");
+    } else {
+      unsigned sent = 0;
+      int error = udp_fast_send(s, count, &sent);
+      if (sent) {
+        udp_release_prefix(s, sent);
+        s->deadline = now / 1000000 + owner->config.udp_idle_timeout_ms;
+      }
+      if (error == EAGAIN || error == EWOULDBLOCK)
+        error = udp_write_interest(s, 1) ? errno : 0;
+      if (error && error != EINTR) {
+        failure(owner, HEV_OWNER_FAULT_SOCKET_IO, s->id, error);
+        close_session(s, "udp_send_failed");
+      } else {
+        /* Only the last fast completion opens the legacy send gate. */
+        if (!s->fast.count && s->transport->frames) hev_task_wakeup(s->task);
+        else udp_ready(s);
+      }
+    }
+    now = now_ns();
+  }
+  uint64_t used = (now - start) / 1000;
+  return max_us - (used < max_us / 2 ? (uint32_t)used : max_us / 2);
+}

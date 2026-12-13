@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -75,6 +78,45 @@ static void writer_job(void *opaque)
   assert(write(job->write_fd, "x", 1) == 1);
 }
 
+static void expire_during_turn(void *opaque)
+{
+  job_t *job = opaque;
+  unsigned before = io_scans;
+  usleep(30000);
+  hev_task_yield(HEV_TASK_YIELD);
+  /* The 20 ms timer expired before the fourth switch. */
+  assert(io_scans > before);
+  job->done = 1;
+}
+
+static void full_reactor(HevTaskSystemContext *context)
+{
+  enum { READERS = 65 }; /* Two full 32-event batches and a trailing edge. */
+  io_job_t jobs[READERS];
+  for (unsigned i = 0; i < READERS; ++i) {
+    int fds[2];
+    assert(!pipe(fds));
+    jobs[i] = (io_job_t){fds[0], fds[1], 0};
+    HevTask *reader = hev_task_new(32768);
+    assert(reader);
+    hev_task_run(reader, reader_job, &jobs[i]);
+  }
+  assert(hev_task_system_step(READERS, 200000) == READERS);
+  assert(!context->running_task_count);
+  for (unsigned i = 0; i < READERS; ++i)
+    assert(write(jobs[i].write_fd, "x", 1) == 1);
+  unsigned before = io_scans;
+  assert(hev_task_system_step(2, 200000) == 2);
+  assert(io_scans - before == 4); /* Two at entry, backlog at 1, exit at 2. */
+  assert(context->running_task_count == READERS - 2 && !context->external_events_more);
+  assert(hev_task_system_step(READERS, 200000) == READERS - 2);
+  for (unsigned i = 0; i < READERS; ++i) {
+    assert(jobs[i].done == 1);
+    close(jobs[i].read_fd);
+    close(jobs[i].write_fd);
+  }
+}
+
 int main (void)
 {
   alarm (5); /* A WAITING external turn must not enter a blocking scheduler. */
@@ -109,9 +151,14 @@ int main (void)
   printf("mixed runnable/waiting one-quantum turn: epoll scans=%u\n", io_scans - scans_before);
   fflush(stdout);
   assert(io_scans - scans_before == 2);
+  scans_before = io_scans;
+  assert(hev_task_system_step(9, 200000) == 9 && mixed.turns == 10);
+  assert(io_scans - scans_before == 4); /* Entry, 4, 8, budget exit. */
   while (!mixed.done) assert(hev_task_system_step(3, 20000) <= 3);
   hev_task_wakeup (task);
+  scans_before = io_scans;
   assert (hev_task_system_step (1, 20000) == 1 && parked.done);
+  assert(io_scans - scans_before == 2); /* Last runnable exited. */
 
   job_t timer = { 0 }; task = hev_task_new (32768); assert (task);
   hev_task_run (task, timer_job, &timer);
@@ -121,6 +168,13 @@ int main (void)
   assert (hev_task_system_step (2, 20000) == 1 && timer.done);
   assert (!context->total_task_count && !context->running_task_count);
   assert (hev_task_timer_get_timeout (context->timer) == -1);
+  job_t busy = {0}, due = {0};
+  task = hev_task_new(32768); assert(task);
+  hev_task_run(task, timer_job, &due);
+  task = hev_task_new(32768); assert(task);
+  hev_task_run(task, expire_during_turn, &busy);
+  assert(hev_task_system_step(8, 200000) == 4 && due.done && busy.done);
+  full_reactor(context);
   /* The external path still consumes real fd readiness. */
   int fds[2]; assert(!pipe(fds));
   io_job_t io = {fds[0], fds[1], 0};

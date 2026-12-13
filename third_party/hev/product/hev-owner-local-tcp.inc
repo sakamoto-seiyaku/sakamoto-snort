@@ -84,7 +84,7 @@ static int local_tcp_step(owner_session_t *s)
   local_tcp_output_t *o=local_tcp_first(s);
   if(o && s->tcp_accepted) {
     size_t count=o->length-o->written;
-    if(count>tcp_sndbuf(s->pcb))count=tcp_sndbuf(s->pcb);
+    if(count>s->pcb->snd_buf)count=s->pcb->snd_buf;
     if(count>16384)count=16384;
     if(count) {
       err_t result=tcp_write(s->pcb,o->wire+o->written,(u16_t)count,TCP_WRITE_FLAG_COPY);
@@ -93,7 +93,7 @@ static int local_tcp_step(owner_session_t *s)
         /* Continue only after actual write progress with remaining capacity.
          * ERR_MEM, a full sndbuf and an ACK wait need their event/TCP deadline,
          * never an occupancy-based polling turn. */
-        runnable=o->written<o->length && tcp_sndbuf(s->pcb)>0;
+        runnable=o->written<o->length && s->pcb->snd_buf>0;
       }
       else if(result!=ERR_MEM)close_session(s,"local_tcp_write_failed");
     }

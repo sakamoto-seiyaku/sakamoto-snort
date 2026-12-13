@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "hev-owner.h"
 #include "lwip/inet_chksum.h"
 #include <arpa/inet.h>
@@ -16,6 +19,8 @@ typedef struct {
   uint64_t generation, session;
   int original_fd;
   unsigned requests, outputs, conflicts;
+  int pressure, peer;
+  uint64_t local_session;
   hev_owner_facts_t returned;
   hev_owner_output_result_t output_result;
 } fixture_t;
@@ -55,10 +60,29 @@ static void trace(void *opaque, const hev_owner_event_t *event)
 {
   fixture_t *f = opaque;
   if (!strcmp(event->event, "uid_conflict")) ++f->conflicts;
+  if (f->pressure && !strcmp(event->event, "udp_connected")) {
+    /* Before HEV registers this descriptor, substitute a real bounded
+     * datagram socket for deterministic kernel backpressure. Keep both
+     * sendmmsg and the owner's actual edge-triggered reactor in the test. */
+    int pair[2];
+    assert(event->result == f->original_fd);
+    assert(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair));
+    assert(dup3(pair[0], f->original_fd, O_CLOEXEC) == f->original_fd);
+    close(pair[0]);
+    f->peer = pair[1];
+  }
 }
 
-static hev_owner_input_result_t inject_incarnation(hev_owner_t *owner, uint16_t port,
-                                      uint32_t uid, int known, uint64_t incarnation)
+static void local_udp(void *opaque, uint64_t generation, uint64_t session,
+                      const uint8_t *data, size_t length)
+{
+  fixture_t *f = opaque;
+  assert(generation == 7 && length == 1 && data[0] == 45);
+  f->local_session = session;
+}
+
+static hev_owner_input_result_t datagram(hev_owner_t *owner, uint16_t port,
+                                        const hev_owner_facts_t *facts, uint8_t byte)
 {
   unsigned char packet[29] = {
     0x45, 0, 0, 29, 0, 1, 0, 0, 64, 17, 0, 0,
@@ -66,12 +90,19 @@ static hev_owner_input_result_t inject_incarnation(hev_owner_t *owner, uint16_t 
     0x30, 0x39, 0, 0, 0, 9, 0, 0, 42
   };
   packet[22] = port >> 8; packet[23] = port;
+  packet[28] = byte;
   uint16_t checksum = inet_chksum(packet, 20);
   memcpy(packet + 10, &checksum, 2);
+  return hev_owner_input_copy(owner, packet, sizeof(packet), facts, 7);
+}
+
+static hev_owner_input_result_t inject_incarnation(hev_owner_t *owner, uint16_t port,
+                                      uint32_t uid, int known, uint64_t incarnation)
+{
   hev_owner_facts_t facts = {.uid = uid,
     .flow_incarnation = incarnation,
     .availability = known ? HEV_OWNER_UID_KNOWN : 0};
-  return hev_owner_input_copy(owner, packet, sizeof(packet), &facts, 7);
+  return datagram(owner, port, &facts, 42);
 }
 
 static hev_owner_input_result_t inject(hev_owner_t *owner, uint16_t port,
@@ -102,6 +133,99 @@ static void echo(hev_owner_t *owner, int endpoint, int transport_fd)
   step(owner);
 }
 
+static void check_pressure(hev_owner_config_t config, uint16_t port,
+                           const hev_owner_binding_t *binding)
+{
+  fixture_t f = {.pressure = 1};
+  config.opaque = &f;
+  config.max_input_packets = 16;
+  config.max_packet_bytes = 4096;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner && inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
+  step(owner);
+  assert(!hev_owner_broker_complete(owner, 7, f.session, 1, binding));
+  step(owner);
+  uint8_t byte;
+  assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 42);
+  unsigned filled = 0;
+  while (filled < 4096 && send(f.original_fd, "x", 1, MSG_DONTWAIT) == 1) ++filled;
+  assert(filled > 2 && filled < 4096 && errno == EAGAIN);
+  for (unsigned i = 0; i < 2; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  for (unsigned i = 0; i < 8; ++i)
+    assert(datagram(owner, port, &facts, i) == HEV_OWNER_INPUT_ACCEPTED);
+  step(owner);
+  hev_owner_snapshot_t s = hev_owner_snapshot(owner);
+  assert(s.udp_fast_pending == 6 && s.input_packets == 6 && s.direct_sent == 3);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  assert(s.udp_send_partial == 1 && s.udp_send_requested == 9 && s.udp_fast_ready == 1);
+  step(owner); /* Remaining six now hit EAGAIN. */
+#endif
+  s = hev_owner_snapshot(owner);
+  assert(s.udp_send_blocked == 1 && s.udp_fast_pending == 6 && !s.udp_fast_ready);
+  assert(datagram(owner, port, &facts, 8) == HEV_OWNER_INPUT_ACCEPTED);
+  /* Even though the legacy callback wakes the task, neither this large
+   * datagram nor its small follower may overtake the blocked prefix. */
+  uint8_t large[28 + 2049] = {
+    0x45, 0, 8, 29, 0, 1, 0, 0, 64, 17, 0, 0,
+    10, 0, 0, 2, 127, 0, 0, 1, 0x30, 0x39, 0, 0, 8, 9, 0, 0
+  };
+  large[22] = port >> 8; large[23] = port;
+  uint16_t check = inet_chksum(large, 20);
+  memcpy(large + 10, &check, 2);
+  memset(large + 28, 9, 2049);
+  assert(hev_owner_input_copy(owner, large, sizeof(large), &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(datagram(owner, port, &facts, 10) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(!hev_owner_step(owner, 4, 10000).runnable);
+  assert(hev_owner_snapshot(owner).udp_send_calls == s.udp_send_calls);
+  for (unsigned i = 2; i < filled; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
+  for (unsigned i = 0; i < 2; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == i);
+  struct pollfd ready = {hev_owner_poll_fd(owner), POLLIN, 0};
+  assert(poll(&ready, 1, 1000) == 1);
+  assert(hev_owner_step(owner, 4, 10000).runnable);
+  step(owner);
+  for (unsigned i = 2; i <= 8; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == i);
+  assert(recv(f.peer, large, sizeof(large), 0) == 2049);
+  for (unsigned i = 0; i < 2049; ++i) assert(large[i] == 9);
+  assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 10);
+  assert(recv(f.peer, &byte, 1, 0) == -1 && errno == EAGAIN);
+  s = hev_owner_snapshot(owner);
+  assert(!s.udp_fast_pending && !s.input_packets && !s.udp_fast_discarded);
+  assert(s.udp_fast_enqueued == 9 && s.udp_send_datagrams == 12 && s.direct_sent == 12);
+  assert(!s.fault_count && !s.pool_live);
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+  close(f.peer);
+}
+
+static void check_local_switch(hev_owner_config_t config, uint16_t port, int endpoint,
+                               const hev_owner_binding_t *binding)
+{
+  fixture_t f = {0};
+  config.opaque = &f;
+  config.local_udp = local_udp;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner && inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
+  step(owner);
+  assert(!hev_owner_broker_complete(owner, 7, f.session, 1, binding));
+  echo(owner, endpoint, f.original_fd);
+  assert(inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(hev_owner_snapshot(owner).udp_fast_pending == 1);
+  hev_owner_facts_t local = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN | HEV_OWNER_LOCAL_UDP};
+  assert(datagram(owner, port, &local, 45) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(f.local_session && f.local_session != f.session);
+  step(owner);
+  hev_owner_snapshot_t s = hev_owner_snapshot(owner);
+  assert(s.udp_fast_discarded == 1 && !s.udp_fast_ready && !s.udp_fast_pending);
+  assert(s.local_udp_sessions == 1 && !s.sockets && f.requests == 1);
+  uint8_t byte;
+  assert(recv(endpoint, &byte, 1, 0) == -1 && errno == EAGAIN);
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+}
+
 int main(void)
 {
   alarm(5);
@@ -122,6 +246,8 @@ int main(void)
     .task_stack_bytes = 32768, .broker_timeout_ms = 1000,
     .udp_idle_timeout_ms = 1000, .output = output, .broker = broker,
     .trace = trace, .opaque = &f};
+  check_pressure(config, port, &binding);
+  check_local_switch(config, port, endpoint, &binding);
   hev_owner_t *owner = hev_owner_create(&config);
   assert(owner);
   assert(inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
@@ -173,7 +299,9 @@ int main(void)
   /* Connected conflict: no queued input may be sent after the close gate. */
   int second_fd = f.original_fd;
   assert(inject(owner, port, 10002, 1) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(hev_owner_snapshot(owner).udp_fast_pending == 1);
   assert(inject(owner, port, 10003, 1) == HEV_OWNER_INPUT_FAILED);
+  assert(hev_owner_snapshot(owner).udp_fast_discarded == 1);
   step(owner);
   assert(f.conflicts == 2 && fcntl(second_fd, F_GETFD) == -1 && errno == EBADF);
   unsigned char byte;
@@ -192,6 +320,7 @@ int main(void)
   snapshot = hev_owner_snapshot(owner);
   assert(snapshot.stopped && !snapshot.sessions && !snapshot.pbufs);
   assert(!snapshot.input_packets && snapshot.direct_sent == 4);
+  assert(snapshot.udp_fast_discarded == 2 && !snapshot.udp_fast_pending && !snapshot.udp_fast_ready);
   assert(snapshot.sessions_created == snapshot.sessions_closed);
   assert(snapshot.sockets_created == snapshot.sockets_closed);
   assert(!snapshot.lwip_heap_live && !snapshot.pcbs && !snapshot.listener_pcb_live);
@@ -242,7 +371,11 @@ int main(void)
   echo(owner, endpoint, delayed.original_fd);
   assert(delayed.returned.flow_incarnation == UINT64_C(0x100000003));
   assert(inject_incarnation(owner, port, 10001, 1,
+                            UINT64_C(0x100000003)) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(hev_owner_snapshot(owner).udp_fast_pending == 1);
+  assert(inject_incarnation(owner, port, 10001, 1,
                             UINT64_C(0x100000004)) == HEV_OWNER_INPUT_FAILED);
+  assert(hev_owner_snapshot(owner).udp_fast_discarded == 1);
   step(owner);
   assert(!hev_owner_snapshot(owner).sessions);
   assert(inject_incarnation(owner, port, 10001, 1,

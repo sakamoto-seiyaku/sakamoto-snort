@@ -21,8 +21,13 @@ int product_vpn_flow_stack_driver_enabled(void);
 int product_vpn_flow_stack_driver_ready(void);
 /* Validation-only one-shot capacity rejection, configured under CLI barrier. */
 int product_vpn_flow_stack_driver_reject_after(uint32_t owner, uint32_t packets);
+struct product_packet_graph_vpn_batch;
+/* Finish once per attempted frame, including rejection with session close. */
+void product_vpn_flow_stack_driver_input_done(vlib_main_t *vm);
+void product_vpn_flow_stack_driver_return_recovered(uint32_t owner, uint64_t generation);
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
-  vlib_main_t *vm, vlib_node_runtime_t *node, const uint8_t *l3, size_t length,
+  vlib_main_t *vm, struct product_packet_graph_vpn_batch *batch,
+  const uint8_t *l3, size_t length,
   const product_platform_packet_facts_t *platform, uint64_t generation,
   uint64_t flow_incarnation, uint64_t request_token);
 

@@ -188,10 +188,14 @@ typedef struct {
   uint64_t lwip_heap_allocations, lwip_heap_frees;
   size_t lwip_heap_live, lwip_heap_bytes, lwip_heap_peak_bytes;
   uint8_t running, stopped;
+  /* Slab datagrams count in input_packets, never in the lwIP pbuf totals. */
+  uint64_t udp_fast_enqueued, udp_fast_discarded;
+  uint64_t udp_bad_length, udp_bad_checksum;
+  uint32_t udp_fast_pending, udp_fast_ready;
 } hev_owner_snapshot_t;
 
 typedef struct {
-  uint32_t quanta;
+  uint32_t quanta; /* Includes a bounded UDP drain turn, capped by the caller's budget. */
   uint32_t runnable;
   int timeout_ms; /* -1 means no HEV timer; not a FlowRuntime CT deadline. */
   uint8_t stopped;

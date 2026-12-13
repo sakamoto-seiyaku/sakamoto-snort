@@ -38,8 +38,9 @@ int product_vpn_tun_return_held(vlib_main_t *vm,
 #else
 #define product_vpn_tun_return_held(vm, completion) 0
 #endif
+struct product_packet_graph_vpn_batch;
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
-  vlib_main_t *vm, vlib_node_runtime_t *source_node, u32 source_next,
+  vlib_main_t *vm, struct product_packet_graph_vpn_batch *batch,
   const product_vpn_flow_stack_span_t *spans, unsigned count,
   size_t total, const product_platform_packet_facts_t *platform,
   uint64_t generation, uint64_t serial, uint64_t underlay_epoch,

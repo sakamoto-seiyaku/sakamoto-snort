@@ -82,13 +82,22 @@ static void udp_count(int id, uint64_t seq, int bytes, uint64_t key) {
   while (s->tuples[at] && s->tuples[at] != key) at = (at + 1) & (TUPLES - 1);
   if (!s->tuples[at]) { s->tuples[at] = key; s->unique_tuples++; }
 }
-static int server(const char *ip, int port) {
-  int ep = epoll_create1(EPOLL_CLOEXEC), listener = sock(SOCK_STREAM), one = 1;
-  if (ep < 0 || listener < 0) die("server socket");
-  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+/* A single supervised namespace can provide distinct cold TCP destinations
+ * without recycling the same four-tuples between measurements. */
+static int server(const char *ip, int port, int tcp_ports) {
+  int ep = epoll_create1(EPOLL_CLOEXEC), one = 1;
+  if (ep < 0) die("server epoll");
   struct sockaddr_in a = address(ip, port);
-  if (bind(listener, (void *)&a, sizeof(a)) || listen(listener, 4096)) die("listen");
-  watch(ep, listener, EPOLLIN, listener);
+  unsigned char listener[MAXFD] = {0};
+  for (int i = 0; i < tcp_ports; ++i) {
+    int fd = sock(SOCK_STREAM);
+    if (fd < 0 || fd >= MAXFD) die("server socket");
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    a.sin_port = htons(port + i);
+    if (bind(fd, (void *)&a, sizeof(a)) || listen(fd, 4096)) die("listen");
+    listener[fd] = 1;
+    watch(ep, fd, EPOLLIN, fd);
+  }
   unsigned char udp_fd[MAXFD] = {0}; int udp_port[MAXFD] = {0};
   peer_conn *conn = calloc(MAXFD, sizeof(*conn)); if (!conn) die("calloc");
   for (int p = 0; p < PORTS; p++) {
@@ -104,7 +113,7 @@ static int server(const char *ip, int port) {
     if (count < 0) { if (errno == EINTR) continue; die("epoll wait"); }
     for (int e = 0; e < count; e++) {
       int fd = (int)events[e].data.u32;
-      if (fd == listener) {
+      if (listener[fd]) {
         for (;;) { int c = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC); if (c < 0) break;
           if (c >= MAXFD) { close(c); continue; } memset(&conn[c], 0, sizeof(conn[c]));
           setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); watch(ep, c, EPOLLIN, c); }
@@ -175,9 +184,9 @@ static int server(const char *ip, int port) {
   return 0;
 }
 
-typedef struct { int fd, connected, sent, received; uint64_t since, sent_at; header h, reply; } client_conn;
+typedef struct { int fd, connected, sent, received; uint64_t since, sent_at, fin_at; header h, reply; } client_conn;
 typedef struct { uint64_t samples, hist[HIST]; } histogram;
-#define INTERVALS 60 /* One second per bin through the maximum client duration. */
+#define INTERVALS 180 /* One second per bin through the maximum client duration. */
 typedef struct { pthread_barrier_t ready, start; uint64_t begin, end; } paced_clock;
 typedef struct {
   int index, threads, flows, mode, id, port, fixed_port_base, fixed_port_stride, offered_rate, burst_size, tcp_latency_probes; const char *ip; uint64_t begin, end;
@@ -191,6 +200,9 @@ typedef struct {
   histogram latency;
   histogram *connect, *echo; /* Allocated only for tcp-new. */
   uint64_t connect_timeouts, send_timeouts, echo_timeouts;
+  int wait_eof;
+  uint64_t eof_seen, eof_errors, eof_timeouts, eof_cancelled, eof_ns;
+  uint64_t connect_errno[256]; /* Last bin includes out-of-range errors. */
   uint64_t opened[INTERVALS], done[INTERVALS];
   paced_clock *clock;
 } worker;
@@ -255,6 +267,10 @@ static void udp_wait(int probe, uint64_t deadline) {
   struct pollfd fd = {.fd = probe, .events = POLLIN};
   if (ppoll(&fd, 1, &timeout, NULL) < 0 && errno != EINTR) die("probe poll");
 }
+static void connect_error(worker *w, int error) {
+  unsigned bin = (unsigned)error;
+  ++w->connect_errno[bin < 255 ? bin : 255];
+}
 static void open_conn(worker *w, int ep, client_conn *c, int i, int probe) {
   memset(c, 0, sizeof(*c)); c->fd = sock(SOCK_STREAM); w->attempts++; c->since = now_ns();
   if (w->mode == 1) w->opened[interval(w, c->since)]++;
@@ -267,7 +283,7 @@ static void open_conn(worker *w, int ep, client_conn *c, int i, int probe) {
   }
   c->h = message(w->id, w->mode == 1 || probe ? 'E' : 'D', c->since, sizeof(header));
   struct sockaddr_in a = address(w->ip, w->port);
-  if (connect(c->fd, (void *)&a, sizeof(a)) && errno != EINPROGRESS) { w->errors++; close(c->fd); c->fd = -1; return; }
+  if (connect(c->fd, (void *)&a, sizeof(a)) && errno != EINPROGRESS) { connect_error(w, errno); w->errors++; close(c->fd); c->fd = -1; return; }
   watch(ep, c->fd, EPOLLOUT | EPOLLRDHUP, i);
 }
 static void *tcp_worker(void *arg) {
@@ -296,8 +312,23 @@ static void *tcp_worker(void *arg) {
     for (int j = 0; j < n; j++) {
       int i = (int)events[j].data.u32, probe = w->mode == 0 && i == w->flows, finish = 0, failed = 0;
       client_conn *s = &c[i]; if (s->fd < 0) continue;
+      /* Diagnostic only: after a verified echo, retain the file reference
+       * while the kernel processes the peer FIN. Never count EOF as echo. */
+      if (s->fin_at) {
+        char extra;
+        ssize_t got = recv(s->fd, &extra, 1, 0);
+        if (got < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (!got) {
+          ++w->eof_seen;
+          w->eof_ns += now_ns() - s->fin_at;
+        } else ++w->eof_errors;
+        finish = 1;
+      }
       if (!s->connected) { int error = 0; socklen_t len = sizeof(error);
-        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) failed = 1;
+        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) {
+          connect_error(w, error ? error : errno);
+          failed = 1;
+        }
         else {
           s->connected = 1;
           if (w->mode == 1) record_latency(w->connect, now_ns() - s->since);
@@ -314,7 +345,7 @@ static void *tcp_worker(void *arg) {
           modify(ep, s->fd, EPOLLIN | EPOLLRDHUP, i);
         }
       }
-      if (!failed && s->sent == (int)sizeof(header) && (events[j].events & EPOLLIN)) {
+      if (!finish && !failed && s->sent == (int)sizeof(header) && (events[j].events & EPOLLIN)) {
         ssize_t b = recv(s->fd, w->mode == 0 && !probe ? (void *)data : (char *)&s->reply + s->received,
                          w->mode == 0 && !probe ? sizeof(data) : sizeof(header) - (size_t)s->received, 0);
         if (b > 0) {
@@ -327,7 +358,15 @@ static void *tcp_worker(void *arg) {
               if (!probe) {
                 record_latency(w->echo, at - s->sent_at);
                 w->done[interval(w, at)]++;
-                w->completed++; w->bytes += sizeof(header); finish = 1;
+                w->completed++; w->bytes += sizeof(header);
+                if (w->wait_eof) {
+                  if (!shutdown(s->fd, SHUT_WR)) {
+                    s->fin_at = at;
+                    continue;
+                  }
+                  ++w->eof_errors;
+                }
+                finish = 1;
               } else { s->received = 0; next_probe = now_ns() + 20000000; }
             }
           } }
@@ -344,6 +383,15 @@ static void *tcp_worker(void *arg) {
     for (int i = 0; i < total; i++) {
       client_conn *s = &c[i]; int probe = w->mode == 0 && i == w->flows;
       if (s->fd < 0) { if (w->mode == 1 && !w->offered_rate) open_conn(w, ep, s, i, 0); continue; }
+      if (s->fin_at) {
+        if (now - s->fin_at < 1000000000) continue;
+        ++w->eof_timeouts;
+        epoll_ctl(ep, EPOLL_CTL_DEL, s->fd, NULL);
+        close(s->fd);
+        s->fd = -1;
+        if (!w->offered_rate) open_conn(w, ep, s, i, 0);
+        continue;
+      }
       if ((w->mode == 1 || probe || !s->connected) && now - s->since > 1000000000 && (!probe || !next_probe)) {
         if (w->mode == 1) {
           if (!s->connected) w->connect_timeouts++;
@@ -357,7 +405,11 @@ static void *tcp_worker(void *arg) {
       }
     }
   }
-  for (int i = 0; i < total; i++) if (c[i].fd >= 0) { if (w->mode == 1) w->cancelled++; close(c[i].fd); }
+  for (int i = 0; i < total; i++) if (c[i].fd >= 0) {
+    if (c[i].fin_at) ++w->eof_cancelled;
+    else if (w->mode == 1) w->cancelled++;
+    close(c[i].fd);
+  }
   pacing_finish(w);
   free(c); close(ep); return NULL;
 }
@@ -527,11 +579,13 @@ static void intervals(const char *name, const uint64_t *values, int ms) {
 }
 
 static int client(int argc, char **argv) {
-  if (argc < 9 || argc > 14) { fprintf(stderr, "client IP PORT CASE_ID tcp-fixed|tcp-new|udp-fixed|udp-new|udp-burst MS THREADS FLOWS_PER_THREAD [FIXED_SOURCE_PORT_BASE [FIXED_SOURCE_PORT_STRIDE [OFFERED_RATE [UDP_BURST_SIZE [TCP_LATENCY_PROBES]]]]]\nudp-burst only: ... MS 1 16 [FIXED_SOURCE_PORT_BASE [SILENCE_MS]]\n"); return 2; }
+  if (argc < 9 || argc > 14) { fprintf(stderr, "client IP PORT CASE_ID tcp-fixed|tcp-new|tcp-new-eof|udp-fixed|udp-new|udp-burst MS THREADS FLOWS_PER_THREAD [FIXED_SOURCE_PORT_BASE [FIXED_SOURCE_PORT_STRIDE [OFFERED_RATE [UDP_BURST_SIZE [TCP_LATENCY_PROBES]]]]]\nudp-burst only: ... MS 1 16 [FIXED_SOURCE_PORT_BASE [SILENCE_MS]]\n"); return 2; }
   const char *names[] = {"tcp-fixed", "tcp-new", "udp-fixed", "udp-new", "udp-burst"}; int mode = -1;
   for (int i = 0; i < 5; i++) if (!strcmp(argv[5], names[i])) mode = i;
+  int wait_eof = !strcmp(argv[5], "tcp-new-eof");
+  if (wait_eof) mode = 1;
   if (mode < 0) return 2;
-  int port = number(argv[3], 1024, 65472), id = number(argv[4], 0, CASES - 1), ms = number(argv[6], 100, 60000);
+  int port = number(argv[3], 1024, 65472), id = number(argv[4], 0, CASES - 1), ms = number(argv[6], 100, mode == 1 ? INTERVALS * 1000 : 60000);
   int threads = number(argv[7], 1, 8), flows = number(argv[8], 1, mode == 2 ? 2048 : 256);
   if (mode == 4 && (threads != 1 || flows != 16 || ms < 1000 || argc > 11)) return 2;
   int silence_ms = mode == 4 && argc == 11 ? number(argv[10], 0, ms - 1) : 300;
@@ -560,7 +614,7 @@ static int client(int argc, char **argv) {
     w[i] = (worker){.index=i, .threads=threads, .flows=flows, .mode=mode, .id=id, .port=port,
                     .fixed_port_base=fixed_port_base, .fixed_port_stride=fixed_port_stride,
                     .offered_rate=offered_rate, .burst_size=burst_size, .silence_ms=silence_ms,
-                    .tcp_latency_probes=tcp_latency_probes, .ip=argv[2], .begin=begin, .end=end,
+                    .wait_eof=wait_eof, .tcp_latency_probes=tcp_latency_probes, .ip=argv[2], .begin=begin, .end=end,
                     .clock=offered_rate ? &clock : NULL};
     if (phases) {
       w[i].connect = &phases[2 * i];
@@ -592,6 +646,12 @@ static int client(int argc, char **argv) {
       sum.connect_timeouts += w[i].connect_timeouts;
       sum.send_timeouts += w[i].send_timeouts;
       sum.echo_timeouts += w[i].echo_timeouts;
+      sum.eof_seen += w[i].eof_seen;
+      sum.eof_errors += w[i].eof_errors;
+      sum.eof_timeouts += w[i].eof_timeouts;
+      sum.eof_cancelled += w[i].eof_cancelled;
+      sum.eof_ns += w[i].eof_ns;
+      for (int j = 0; j < 256; ++j) sum.connect_errno[j] += w[i].connect_errno[j];
       for (int j = 0; j < INTERVALS; j++) {
         sum.opened[j] += w[i].opened[j];
         sum.done[j] += w[i].done[j];
@@ -603,12 +663,24 @@ static int client(int argc, char **argv) {
   double cpu = (after.ru_utime.tv_sec-before.ru_utime.tv_sec)+(after.ru_utime.tv_usec-before.ru_utime.tv_usec)/1e6+(after.ru_stime.tv_sec-before.ru_stime.tv_sec)+(after.ru_stime.tv_usec-before.ru_stime.tv_usec)/1e6;
   printf("{\"case\":\"%s\",\"case_id\":%d,\"pid\":%d,\"uid\":%d,\"start_monotonic_ns\":%"PRIu64",\"end_monotonic_ns\":%"PRIu64",\"requested_ms\":%d,\"threads\":%d,\"flows_per_thread\":%d,\"bytes\":%"PRIu64",\"packets\":%"PRIu64",\"attempts\":%"PRIu64",\"completed\":%"PRIu64",\"errors\":%"PRIu64",\"timeouts\":%"PRIu64",\"cancelled_at_deadline\":%"PRIu64",\"input_unique_udp_tuples\":%"PRIu64",\"tuple_space_exhausted\":%"PRIu64",\"latency_samples\":%"PRIu64",\"latency_overflow_samples\":%"PRIu64",\"p99_upper_us\":",names[mode],id,getpid(),getuid(),begin,finished,ms,threads,flows,sum.bytes,sum.packets,sum.attempts,sum.completed,sum.errors,sum.timeouts,sum.cancelled,sum.tuples,sum.exhausted,sum.latency.samples,sum.latency.hist[HIST-1]);
   percentile(&sum.latency, 99);
+  printf(",\"destination_port\":%d", port);
   printf(",\"p50_upper_us\":"); percentile(&sum.latency, 50);
   printf(",\"p95_upper_us\":"); percentile(&sum.latency, 95);
   if (mode == 1) {
     printf(",\"tcp_connect_timeouts\":%"PRIu64",\"tcp_send_timeouts\":%"PRIu64
            ",\"tcp_echo_timeouts\":%"PRIu64",\"tcp_inflight_at_deadline\":%"PRIu64,
            sum.connect_timeouts, sum.send_timeouts, sum.echo_timeouts, sum.cancelled);
+    printf(",\"tcp_wait_eof\":%s,\"tcp_eof_seen\":%"PRIu64",\"tcp_eof_errors\":%"PRIu64
+           ",\"tcp_eof_timeouts\":%"PRIu64",\"tcp_eof_cancelled\":%"PRIu64",\"tcp_eof_ns\":%"PRIu64,
+           wait_eof ? "true" : "false", sum.eof_seen, sum.eof_errors,
+           sum.eof_timeouts, sum.eof_cancelled, sum.eof_ns);
+    printf(",\"tcp_connect_errno\":{");
+    int comma = 0;
+    for (int i = 0; i < 256; ++i) if (sum.connect_errno[i]) {
+      printf("%s\"%d\":%"PRIu64, comma ? "," : "", i, sum.connect_errno[i]);
+      comma = 1;
+    }
+    printf("}");
     phase("connect", sum.connect);
     phase("echo", sum.echo);
     intervals("attempts", sum.opened, ms);
@@ -660,7 +732,7 @@ static proc_sample read_stat(const char *path) {
   return sample;
 }
 
-static int monitor(int pid, int ms, int interval_us) {
+static int monitor(int pid, int ms, int interval_us, int cpus) {
   uint64_t end = now_ns() + (uint64_t)ms * 1000000;
   char path[128];
   long hz = sysconf(_SC_CLK_TCK), pages = sysconf(_SC_PAGESIZE);
@@ -686,6 +758,17 @@ static int monitor(int pid, int ms, int interval_us) {
       comma = 1;
     }
     closedir(d);
+    if (cpus) {
+      printf("],\"cpu_khz\":[");
+      for (int cpu = 0; cpu < cpus; ++cpu) {
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+        FILE *freq = fopen(path, "r");
+        unsigned khz = 0;
+        if (!freq || fscanf(freq, "%u", &khz) != 1) die(path);
+        fclose(freq);
+        printf("%s%u", cpu ? "," : "", khz);
+      }
+    }
     printf("],\"read_end_ns\":%"PRIu64"}\n", now_ns());
     fflush(stdout);
     usleep(interval_us);
@@ -720,7 +803,8 @@ static int cli(int argc, char **argv) {
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
   if (fd < 0 || connect(fd, (void *)&a, sizeof(a))) die("CLI connect");
-  const size_t capacity = 32 * 1024 * 1024;
+  /* Up to four Pixel owners each report a full 8192-entry flow table. */
+  const size_t capacity = 96 * 1024 * 1024;
   char *all = calloc(capacity, 1), chunk[65536]; size_t used = 0; int sent = 0, telnet = 0, verb = 0;
   if (!all) die("calloc");
   while (!stopped) {
@@ -761,12 +845,14 @@ static int cli(int argc, char **argv) {
 int main(int argc,char **argv) {
   signal(SIGINT,stop_signal); signal(SIGTERM,stop_signal); signal(SIGPIPE,SIG_IGN);
   if(argc>=2 && !strcmp(argv[1],"client"))return client(argc,argv);
-  if(argc==4 && !strcmp(argv[1],"server"))return server(argv[2],number(argv[3],1024,65472));
-  if ((argc == 4 || argc == 5) && !strcmp(argv[1], "monitor"))
-    return monitor(number(argv[2], 1, 10000000), number(argv[3], 100, 61000),
-                   argc == 5 ? number(argv[4], 1000, 200000) : 200000);
+  if ((argc == 4 || argc == 5) && !strcmp(argv[1], "server"))
+    return server(argv[2], number(argv[3], 1024, 65472), argc == 5 ? number(argv[4], 1, PORTS) : 1);
+  if (argc >= 4 && argc <= 6 && !strcmp(argv[1], "monitor"))
+    return monitor(number(argv[2], 1, 10000000), number(argv[3], 100, 185000),
+                   argc >= 5 ? number(argv[4], 1000, 200000) : 200000,
+                   argc == 6 ? number(argv[5], 1, 1024) : 0);
   if (argc == 6 && !strcmp(argv[1], "query"))
     return query(argv[2], number(argv[3], 1024, 65472), number(argv[4], 0, CASES-1), argv[5]);
   if(argc>=4 && !strcmp(argv[1],"cli"))return cli(argc,argv);
-  fprintf(stderr,"server BIND_IP PORT | query IP PORT CASE_ID Q|R | client IP PORT CASE_ID CASE MS THREADS FLOWS | monitor PID MS [INTERVAL_US] | cli SOCKET COMMAND...\n");return 2;
+  fprintf(stderr,"server BIND_IP PORT [TCP_PORT_COUNT] | query IP PORT CASE_ID Q|R | client IP PORT CASE_ID CASE MS THREADS FLOWS | monitor PID MS [INTERVAL_US [CPU_COUNT]] | cli SOCKET COMMAND...\n");return 2;
 }

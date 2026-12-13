@@ -270,13 +270,21 @@ typedef struct
 u32 product_packet_graph_submit_external_batch (
   vlib_main_t *vm, const product_packet_graph_external_item_t *items,
   u32 count, u8 *accepted);
-/* Same ownership acceptance as submit_external; append a VPN return to the
- * producing node's native next frame. The registered next must be admit.
- * No private pending packet storage and no recursive graph execution. */
-int product_packet_graph_submit_vpn_return_next (
-  vlib_main_t *vm, vlib_node_runtime_t *node, u32 next, u32 buffer_index,
+/* Lifetime: one producing node invocation, with its registered admit next.
+ * Stage accepts ownership and charges graph debt synchronously. Flush only
+ * publishes already-owned indices and must precede return from the node. */
+#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE 64U
+typedef struct product_packet_graph_vpn_batch {
+  vlib_node_runtime_t *node;
+  u32 next, count;
+  u32 indices[PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE];
+} product_packet_graph_vpn_batch_t;
+int product_packet_graph_stage_vpn_return (
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch, u32 buffer_index,
   const product_platform_packet_facts_t *platform,
   const product_adapter_obligation_t *obligation);
+void product_packet_graph_flush_vpn_returns (
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch);
 
 int product_packet_graph_sni_query (uint64_t generation, uint32_t worker,
   uint32_t slot, uint64_t incarnation, sakamoto_product_sni_status_t *);

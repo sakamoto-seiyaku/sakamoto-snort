@@ -108,6 +108,8 @@ int hev_lwip_pcb_admit(unsigned type);
 void hev_lwip_pcb_allocated(unsigned type, void *object);
 void hev_lwip_pcb_freed(unsigned type, void *object);
 #if LWIP_TCP
+/* Internal synchronous output from TCP input/timers with an already bound owner. */
+err_t hev_lwip_tcp_output(hev_lwip_context_t *context, struct tcp_pcb *pcb);
 err_t hev_lwip_tcp_input_guard(struct tcp_pcb *pcb);
 int hev_lwip_fin_only(const struct tcp_pcb *pcb);
 void hev_lwip_fin_queued(struct pbuf *p);

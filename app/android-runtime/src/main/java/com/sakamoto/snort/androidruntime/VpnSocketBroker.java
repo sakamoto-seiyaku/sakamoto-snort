@@ -125,12 +125,13 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
-    private long successes, failures, recvNs, protectNs, bindNs, replyNs;
+    private long successes, failures, recvNs, lockNs, dupNs, protectNs, bindNs, replyNs;
 
     private void summary(boolean timing) {
         Log.i(TAG, "s237 broker_summary generation=" + generation + " owner=" + ownerIndex
                 + " success=" + successes + " rejected=" + failures
-                + (timing ? " recv_ns=" + recvNs + " protect_ns=" + protectNs
+                + (timing ? " recv_ns=" + recvNs + " lock_ns=" + lockNs
+                    + " dup_ns=" + dupNs + " protect_ns=" + protectNs
                     + " bind_ns=" + bindNs + " reply_ns=" + replyNs : ""));
     }
 
@@ -151,24 +152,27 @@ final class VpnSocketBroker implements AutoCloseable {
                     if (length < 0) throw new IOException("native broker channel closed");
                     if (length != 32 || exchange.received == null || exchange.received.length != 1)
                         throw new IOException("invalid socket broker envelope");
-                    message.clear();
-                    int magic = message.getInt(), operation = message.getInt();
-                    long requestGeneration = message.getLong(), session = message.getLong();
-                    int owner = message.getInt(), diagnostic = message.getInt();
+                    int magic = message.getInt(0), operation = message.getInt(4);
+                    long requestGeneration = message.getLong(8), session = message.getLong(16);
+                    int owner = message.getInt(24), diagnostic = message.getInt(28);
                     if (magic != MAGIC || operation != 1 || requestGeneration != generation
                             || session == 0 || owner != ownerIndex
                             || (diagnostic != 0 && diagnostic != 2 && diagnostic != 3)
                             || (diagnostic != 0 && (service.getApplicationInfo().flags
                                 & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0))
                         throw new IOException("invalid socket broker identity");
+                    if (timing) start = System.nanoTime();
                     synchronized (authorizationLock) {
+                        if (timing) lockNs += System.nanoTime() - start;
                         UnderlayNetworkTracker.Underlay binding = underlay;
                         long epoch = binding == null ? 0 : binding.epoch;
                         int flags = 0, error = binding == null ? 5 : 4, context = 0;
                         if (!stopping && binding != null) {
                             // dup supplies the public integer accessor required by protect(int).
                             // Both this reference and the received SCM_RIGHTS reference close here.
+                            if (timing) start = System.nanoTime();
                             try (ParcelFileDescriptor descriptor = ParcelFileDescriptor.dup(exchange.received[0])) {
+                                if (timing) dupNs += System.nanoTime() - start;
                                 boolean protectedSocket;
                                 if (timing) start = System.nanoTime();
                                 try {
@@ -207,7 +211,8 @@ final class VpnSocketBroker implements AutoCloseable {
                             context = binding.context;
                             if (context != 0) flags |= 4;
                         }
-                        if (detail || error != 0 || diagnostic != 0 || unknownContext) {
+                        if (detail || diagnostic != 0 || error != 0
+                                || (unknownContext && successes == 0)) {
                             Log.i(TAG, "s237 broker generation=" + generation + " session=" + session
                                     + " owner=" + owner + " flags=" + flags + " error=" + error
                                     + " epoch=" + epoch + " context=" + context + " diagnostic=" + diagnostic);
@@ -219,7 +224,7 @@ final class VpnSocketBroker implements AutoCloseable {
                         if (error == 0) successes++;
                         else failures++;
                     }
-                    if (((successes + failures) & 1023) == 0) summary(timing);
+                    if (timing && ((successes + failures) & 1023) == 0) summary(true);
                 } finally {
                     exchange.release();
                 }
@@ -230,7 +235,7 @@ final class VpnSocketBroker implements AutoCloseable {
         } finally {
             closeChannel();
             if (failed) reportFailure();
-            if (((successes + failures) & 1023) != 0) summary(timing);
+            if (!timing || ((successes + failures) & 1023) != 0) summary(timing);
         }
     }
 

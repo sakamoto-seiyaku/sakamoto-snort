@@ -58,15 +58,23 @@ static inline int product_vpn_return_credit_take(
   return 1;
 }
 
-static inline int product_vpn_return_credit_release(
+/* -1 stale, 0 ordinary release, 1 first room after exhaustion. Do not
+ * infer this edge from a later load: the producer can refill immediately. */
+static inline int product_vpn_return_credit_release_edge(
   product_vpn_return_credit_t *credit, uint64_t generation)
 {
   if (!generation || generation != credit->generation) return -1;
   uint32_t previous = __atomic_fetch_sub(&credit->in_use, 1, __ATOMIC_RELEASE);
   if (!previous) abort();
   /* Either the origin or a producer rolling back admission can free. */
-  if (previous == credit->capacity)
-    __atomic_fetch_add(&credit->recoveries, 1, __ATOMIC_RELAXED);
-  return 0;
+  if (previous != credit->capacity) return 0;
+  __atomic_fetch_add(&credit->recoveries, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
+static inline int product_vpn_return_credit_release(
+  product_vpn_return_credit_t *credit, uint64_t generation)
+{
+  return product_vpn_return_credit_release_edge(credit, generation) < 0 ? -1 : 0;
 }
 #endif

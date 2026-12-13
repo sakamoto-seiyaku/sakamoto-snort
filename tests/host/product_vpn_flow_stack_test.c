@@ -66,8 +66,26 @@ static void step(product_vpn_flow_stack_t *stack)
 {
   assert(product_vpn_flow_stack_step(stack, 4, 10000).quanta <= 4);
 }
+
+static void pending_edges(void)
+{
+  uint64_t pending = 0;
+  assert(product_vpn_stack_publish(&pending, 100));
+  /* The close caused by a rejected input and a broker event can land
+   * before the clear. Both must preserve the first ready timestamp. */
+  assert(!product_vpn_stack_publish(&pending, 101));
+  assert(!product_vpn_stack_publish(&pending, 102));
+  assert(product_vpn_stack_take_pending(&pending) == 100);
+  /* A credit recovery during step must post a new interrupt even if the
+   * current step returns idle and there is no timer or subsequent input. */
+  assert(product_vpn_stack_publish(&pending, 103));
+  assert(product_vpn_stack_take_pending(&pending) == 103);
+  assert(!product_vpn_stack_take_pending(&pending));
+}
+
 int main(int argc, char **argv)
 {
+  pending_edges();
   int bound = argc==2 && (!strcmp(argv[1],"local-bound") || !strcmp(argv[1],"local-bound6"));
   int to_direct = argc==2 && (!strcmp(argv[1],"local-to-direct") || !strcmp(argv[1],"local-to-direct6"));
   int to_local = argc==2 && (!strcmp(argv[1],"direct-to-local") || !strcmp(argv[1],"direct-to-local6"));

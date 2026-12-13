@@ -1,0 +1,69 @@
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -132,32 +132,24 @@
+         }
+     }
+     hev_task_mutex_lock (self->mutex);
+-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT
+-    /* Drain only already-ready bytes. Each write keeps the existing one-MSS
+-     * transaction bound; the round has a fixed eight-commit fairness bound. */
+-    for (unsigned int commit = 0; commit < 8; ++commit) {
+-        iovc = hev_ring_buffer_reading (self->buffer, iov);
+-        if (!iovc)
+-            break;
++    /* Bound work by the negotiated MSS, including across ring wrap. Only
++     * the individual write is narrow; tcp_sndbuf would saturate at 64K-1. */
++    const size_t mss = tcp_mss (self->pcb);
++    size_t budget = 4U * mss;
++    if (budget > self->buffer->rda_size)
++        budget = self->buffer->rda_size;
++    if (budget > self->pcb->snd_buf)
++        budget = self->pcb->snd_buf;
++    while (budget) {
++        hev_ring_buffer_reading (self->buffer, iov);
+         size_t length = iov[0].iov_len;
+-#else
+-    iovc = hev_ring_buffer_reading (self->buffer, iov);
+-    for (int i = 0; i < iovc; ++i) {
+-        size_t length = iov[i].iov_len;
+-#endif
+-        if (length > self->pcb->snd_buf)
+-            length = self->pcb->snd_buf;
+-        if (length > tcp_mss (self->pcb))
+-            length = tcp_mss (self->pcb);
++        if (length > budget)
++            length = budget;
++        if (length > mss)
++            length = mss;
+         if (length > UINT16_MAX)
+             length = UINT16_MAX;
+-        if (!length)
+-            break;
+-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT
+         void *data = iov[0].iov_base;
+-#else
+-        void *data = iov[i].iov_base;
+-#endif
+         err_t err = tcp_write (self->pcb, data, (u16_t)length, 0);
+         if (err != ERR_OK) {
+             if (err == ERR_MEM) ++self->direct_write_blocked;
+@@ -170,15 +162,14 @@
+         ++self->direct_commits;
+         self->direct_commit_bytes += length;
+         hev_ring_buffer_read_finish (self->buffer, length);
++        budget -= length;
+         res = 1;
+-#ifndef SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT
+-        if (length != iov[i].iov_len)
+-            break;
+-#endif
+     }
+     /* Callback rejection is one output-submission result. lwIP retains its
+      * segment for retry; later VPP Policy DROP is not even reported here. */
+-    if (self->pcb && res != -2) {
++    if (self->pcb && res != -2 &&
++        (self->direct_commits || self->pcb->unsent ||
++         (self->pcb->flags & TF_ACK_NOW))) {
+         ++self->direct_output_calls;
+         (void)tcp_output (self->pcb);
+     }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stable HEV compiler inputs retain unchanged files and reject unowned edits."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -17,6 +18,9 @@ def check_experiments():
     cmake = (ROOT / 'third_party/hev/CMakeLists.txt').read_text()
     android = (ROOT / 'app/android-runtime/scripts/build-debug-apk.sh').read_text()
     host = (ROOT / 'tools/product/build-host-artifact.sh').read_text()
+    assert 'vpnTcpBufferBytes=$vpn_tcp_buffer_bytes' in android
+    assert '"$staged_vpn_tcp_buffer_bytes" == "$vpn_tcp_buffer_bytes"' in android
+    assert 'experiment.vpn.tcp.buffer.bytes=$vpn_tcp_buffer_bytes' in host
     arms = ('UDP_BATCH', 'TCP_PROGRESS', 'TCP_BATCH')
     defaults = {'UDP_BATCH': 'ON', 'TCP_PROGRESS': 'OFF', 'TCP_BATCH': 'OFF'}
     keys = ['SAKAMOTO_PRODUCT_VPN_' + arm + '_EXPERIMENT' for arm in arms]
@@ -48,6 +52,14 @@ def check_experiments():
     default_values = [defaults[arm] for arm in arms]
     for builder in (android, host):
         parser = builder[builder.index('# Accept the same explicit'):builder.index('if [[ "$root_batch_experiment" != ON')]
+        key = 'SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT'
+        assert f'-D{key}=$vpn_tcp_buffer_experiment' in builder.replace('"', '')
+        for selected, size in ((None, '131072'), ('ON', '131072'), ('OFF', '32768')):
+            environment = {'PATH': os.environ['PATH']}
+            if selected:
+                environment[key] = selected
+            command = ['bash', '-ec', parser + 'echo "$vpn_tcp_buffer_experiment $vpn_tcp_buffer_bytes"', 'flags']
+            assert subprocess.check_output(command, env=environment, text=True).split() == [selected or 'ON', size]
         parser += 'echo "$vpn_udp_batch_experiment $vpn_tcp_progress_experiment $vpn_tcp_batch_experiment"'
         for selected in (None, *keys):
             environment = {'PATH': os.environ['PATH']}
@@ -68,6 +80,14 @@ def check_experiments():
 
 
 check_experiments()
+
+patches = ROOT / 'third_party/hev/patches'
+series = json.loads((patches / 'series.json').read_text())
+start = next(i for i, entry in enumerate(series) if entry['file'] == '0020-bounded-fin-retry.patch')
+for number in range(21, 25):
+    entry = series[start + number - 20]
+    assert entry['file'].startswith(f'{number:04d}-')
+    assert hashlib.sha256((patches / entry['file']).read_bytes()).hexdigest() == entry['sha256']
 
 
 def snapshot(root, version, glue):

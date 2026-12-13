@@ -4,6 +4,23 @@
 
 #include "product_vpn_flow_stack.h"
 
+/* Preserve the first ready timestamp. Even a coalesced publisher performs
+ * a release RMW: either the driver takes that event with its acquire, or
+ * the clear wins and a publisher posts a fresh interrupt. */
+static inline int product_vpn_stack_publish(uint64_t *pending, uint64_t now)
+{
+  uint64_t first = __atomic_load_n(pending, __ATOMIC_RELAXED);
+  while (!__atomic_compare_exchange_n(pending, &first, first ? first : now,
+                                      0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    ;
+  return first == 0;
+}
+
+static inline uint64_t product_vpn_stack_take_pending(uint64_t *pending)
+{
+  return __atomic_exchange_n(pending, 0, __ATOMIC_ACQ_REL);
+}
+
 /* Lifecycle/socket broker wiring only; ordinary packet callers do not see
  * socket descriptors. Submission borrows the original fd; SCM_RIGHTS creates
  * a broker-owned duplicate. Completion arrives later on this same owner. */

@@ -7,11 +7,12 @@ import android.net.VpnService;
 import android.util.Log;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Resolves only TCP/UDP tuple metadata for one native FlowOwner. Packet
@@ -80,31 +81,39 @@ final class VpnUidBroker implements AutoCloseable {
     private void run() {
         boolean failed = false;
         try {
+            InputStream input = channel.getInputStream();
+            OutputStream output = channel.getOutputStream();
+            ByteBuffer request = ByteBuffer.allocate(65).order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer reply = ByteBuffer.allocate(28).order(ByteOrder.BIG_ENDIAN);
+            reply.putInt(MAGIC).putInt(2).putLong(generation);
+            byte[] v4 = new byte[4], v6 = new byte[16];
             while (!stopping) {
-                byte[] bytes = new byte[65]; // Reject oversized SEQPACKET envelopes.
-                int length = channel.getInputStream().read(bytes);
+                int length = input.read(request.array()); // 65th byte rejects oversize.
                 FileDescriptor[] unexpected = channel.getAncillaryFileDescriptors();
                 closeUnexpected(unexpected);
                 if (length != 64 || (unexpected != null && unexpected.length != 0))
                     throw new IOException("invalid VPN UID request envelope");
-                ByteBuffer request = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+                request.clear();
                 int magic = request.getInt(), kind = request.getInt();
                 long requestedGeneration = request.getLong(), requestId = request.getLong();
                 int family = Byte.toUnsignedInt(request.get());
                 int protocol = Byte.toUnsignedInt(request.get());
                 int localPort = Short.toUnsignedInt(request.getShort());
                 int remotePort = Short.toUnsignedInt(request.getShort());
-                byte[] localBytes = new byte[16], remoteBytes = new byte[16];
-                request.get(localBytes); request.get(remoteBytes);
-                int reserved = Short.toUnsignedInt(request.getShort());
+                int reserved = Short.toUnsignedInt(request.getShort(62));
                 if (magic != MAGIC || kind != 1 || requestedGeneration != generation
                         || requestId == 0 || (family != 4 && family != 6)
                         || (protocol != 6 && protocol != 17) || reserved != 0)
                     throw new IOException("invalid VPN UID request identity");
-                InetAddress local = InetAddress.getByAddress(family == 4
-                        ? Arrays.copyOfRange(localBytes, 12, 16) : localBytes);
-                InetAddress remote = InetAddress.getByAddress(family == 4
-                        ? Arrays.copyOfRange(remoteBytes, 12, 16) : remoteBytes);
+                // Each address is right-aligned in a 16-byte slot. getByAddress
+                // takes its own copy; only wire scratch is reused, never a UID.
+                byte[] address = family == 4 ? v4 : v6;
+                request.position(46 - address.length);
+                request.get(address);
+                InetAddress local = InetAddress.getByAddress(address);
+                request.position(62 - address.length);
+                request.get(address);
+                InetAddress remote = InetAddress.getByAddress(address);
                 int uid;
                 try {
                     uid = connectivity.getConnectionOwnerUid(protocol,
@@ -115,9 +124,8 @@ final class VpnUidBroker implements AutoCloseable {
                     uid = android.os.Process.INVALID_UID;
                 }
                 if (stopping) return;
-                channel.getOutputStream().write(ByteBuffer.allocate(28)
-                        .order(ByteOrder.BIG_ENDIAN).putInt(MAGIC).putInt(2)
-                        .putLong(generation).putLong(requestId).putInt(uid).array());
+                reply.putLong(16, requestId).putInt(24, uid);
+                output.write(reply.array());
             }
         } catch (IOException | RuntimeException error) {
             failed = !stopping;

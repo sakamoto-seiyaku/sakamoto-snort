@@ -87,7 +87,7 @@ if(SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT)
     SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT=1)
 endif()
 option(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
-  "Use 65528-byte owner-local TCP sndbuf/ring with unchanged receive window" ON)
+  "Use 131072-byte owner-local TCP sndbuf/ring with unchanged receive window" ON)
 if(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT)
   target_compile_definitions(sakamoto_hev_lwip PUBLIC
     SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=1)
@@ -141,7 +141,7 @@ if(SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT)
 endif()
 # Match the artifact builders' wire values. Never publish a misspelled
 # -D value as a silently disabled arm of a comparison.
-foreach(experiment IN ITEMS UDP_BATCH TCP_PROGRESS TCP_BATCH)
+foreach(experiment IN ITEMS UDP_BATCH TCP_PROGRESS TCP_BATCH TCP_BUFFER)
   set(flag "SAKAMOTO_PRODUCT_VPN_${experiment}_EXPERIMENT")
   if(NOT "${${flag}}" MATCHES "^(ON|OFF)$")
     message(FATAL_ERROR "${flag} must be ON or OFF")
@@ -289,7 +289,7 @@ if(SAKAMOTO_HEV_TESTS)
   set_tests_properties(sakamoto-hev-lwip-test PROPERTIES TIMEOUT 5)
   add_executable(sakamoto-hev-memory-test
     "${SAKAMOTO_ROOT}/tests/host/hev_owner_memory_test.c")
-  target_link_libraries(sakamoto-hev-memory-test PRIVATE sakamoto_hev_memory)
+  target_link_libraries(sakamoto-hev-memory-test PRIVATE sakamoto_hev_memory sakamoto_hev_session)
   target_compile_options(sakamoto-hev-memory-test PRIVATE -Wall -Wextra -Werror)
   add_test(NAME sakamoto-hev-memory-test COMMAND sakamoto-hev-memory-test)
   set_tests_properties(sakamoto-hev-memory-test PROPERTIES TIMEOUT 5)

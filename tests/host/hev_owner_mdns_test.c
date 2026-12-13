@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "hev-owner.h"
 #include "lwip/inet_chksum.h"
 #include <arpa/inet.h>
@@ -72,6 +74,20 @@ int main(void)
   struct sockaddr_in again;socklen_t again_size=sizeof(again);
   assert(recvfrom(peer,&value,1,0,(void *)&again,&again_size)==1&&value==44);
   assert(again.sin_addr.s_addr==source.sin_addr.s_addr&&again.sin_port==source.sin_port);
+  /* Repeat after the authorized Direct queue has drained. Multicast
+   * must still use the destination-bearing HEV frame, never the slab. */
+  hev_owner_snapshot_t burst=hev_owner_snapshot(owner);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  assert(burst.udp_send_max==2&&burst.udp_send_calls==1);
+#else
+  assert(burst.udp_send_max==1&&burst.udp_send_calls==2);
+#endif
+  assert(hev_owner_input_copy(owner,packet,sizeof(packet),&facts,321)==HEV_OWNER_INPUT_ACCEPTED);
+  hev_owner_snapshot_t queued=hev_owner_snapshot(owner);
+  assert(!queued.udp_fast_enqueued&&queued.pool_live==1&&queued.pool_allocations==burst.pool_allocations+1);
+  step(owner);assert(poll(&ready,1,1000)==1);
+  assert(recvfrom(peer,&value,1,0,(void *)&again,&again_size)==1&&value==42);
+  assert(again.sin_addr.s_addr==source.sin_addr.s_addr&&again.sin_port==source.sin_port);
   int unrelated=socket(AF_INET,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);assert(unrelated>=0);
   value=43;assert(sendto(unrelated,&value,1,0,(void *)&source,size)==1);
   ready.fd=upstream;assert(poll(&ready,1,1000)==1);step(owner);assert(!outputs);
@@ -89,12 +105,8 @@ int main(void)
   hev_owner_quiesce(owner);step(owner);
   hev_owner_snapshot_t state=hev_owner_snapshot(owner);
   assert(state.stopped&&!state.sessions&&!state.pbufs&&!state.input_packets);
-  assert(state.sockets_created==state.sockets_closed&&state.direct_sent==2&&state.direct_received==3);
-#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
-  assert(state.udp_send_max==2&&state.udp_send_calls==1);
-#else
-  assert(state.udp_send_max==1&&state.udp_send_calls==2);
-#endif
+  assert(state.sockets_created==state.sockets_closed&&state.direct_sent==3&&state.direct_received==3);
+  assert(state.udp_send_calls==burst.udp_send_calls+1&&!state.udp_fast_enqueued);
   assert(!hev_owner_destroy(owner));
   owner=hev_owner_create(&config);assert(owner);
   assert(hev_owner_input_copy(owner,packet,sizeof(packet),&facts,321)==HEV_OWNER_INPUT_ACCEPTED);

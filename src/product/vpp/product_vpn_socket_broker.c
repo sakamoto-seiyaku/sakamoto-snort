@@ -94,41 +94,42 @@ unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
   product_vpn_socket_broker_invalidate_fn invalidate, void *opaque)
 {
   if (!broker || broker->fd < 0 || !reply) return 0;
-  if (budget > 32) budget = 32;
-  unsigned consumed = 0;
-  while (consumed < budget) {
-    unsigned char data[PRODUCT_VPN_BROKER_REPLY_BYTES];
-    union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(16 * sizeof(int))]; } control = {0};
-    struct iovec span = {.iov_base = data, .iov_len = sizeof(data)};
-    struct msghdr message = {.msg_iov = &span, .msg_iovlen = 1,
-      .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
-    ssize_t length = recvmsg(broker->fd, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    if (length < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
-    if (length < 0) {
+  if (!budget) return 0;
+  if (budget > PRODUCT_VPN_BROKER_BATCH) budget = PRODUCT_VPN_BROKER_BATCH;
+
+  /* A reply has no ancillary data. With no control storage Linux discards
+   * SCM_RIGHTS in-kernel and marks MSG_CTRUNC; never install untrusted fds
+   * (even for packets following EOF in the same vector). */
+  unsigned char bytes[PRODUCT_VPN_BROKER_BATCH][PRODUCT_VPN_BROKER_REPLY_BYTES];
+  struct iovec spans[PRODUCT_VPN_BROKER_BATCH];
+  struct mmsghdr messages[PRODUCT_VPN_BROKER_BATCH];
+  memset(messages, 0, budget * sizeof(*messages));
+  for (unsigned i = 0; i < budget; ++i) {
+    spans[i] = (struct iovec){bytes[i], sizeof(bytes[i])};
+    messages[i].msg_hdr.msg_iov = &spans[i];
+    messages[i].msg_hdr.msg_iovlen = 1;
+  }
+  int ready = recvmmsg(broker->fd, messages, budget, MSG_DONTWAIT | MSG_CMSG_CLOEXEC, NULL);
+  if (ready < 0) {
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
       ++broker->disconnected;
       product_vpn_socket_broker_close(broker);
-      break;
     }
-    int unexpected_control = 0;
-    for (struct cmsghdr *h = CMSG_FIRSTHDR(&message); h; h = CMSG_NXTHDR(&message, h)) {
-      unexpected_control = 1;
-      if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS ||
-          h->cmsg_len < CMSG_LEN(0)) continue;
-      size_t count = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-      for (size_t i = 0; i < count; ++i) {
-        int fd;
-        memcpy(&fd, (unsigned char *)CMSG_DATA(h) + i * sizeof(fd), sizeof(fd));
-        close(fd);
-      }
-    }
+    return 0;
+  }
+  unsigned consumed = 0;
+  while (consumed < (unsigned)ready && broker->fd >= 0) {
+    const unsigned char *data = bytes[consumed];
+    unsigned length = messages[consumed].msg_len;
+    int message_flags = messages[consumed].msg_hdr.msg_flags;
     if (!length) {
       ++broker->disconnected;
       product_vpn_socket_broker_close(broker);
       break;
     }
     ++consumed;
-    if (length != sizeof(data) || unexpected_control ||
-        (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+    if (length != PRODUCT_VPN_BROKER_REPLY_BYTES ||
+        (message_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
         get32(data) != PRODUCT_VPN_BROKER_MAGIC || (get32(data + 44) & ~7U)) {
       ++broker->rejected;
       continue;

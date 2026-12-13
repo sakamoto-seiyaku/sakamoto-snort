@@ -61,7 +61,33 @@ public final class VpnSocketBrokerShutdownTest {
         if (writes[0] != 2) throw new AssertionError("missing invalidation or reply");
     }
 
+    private static void alternatingControlBatch() throws Exception {
+        int[] released = {0}, writes = {0};
+        byte[][] storage = {null};
+        VpnSocketBroker.Exchange exchange = new VpnSocketBroker.Exchange(
+                fds -> released[0]++, packet -> {
+            int n = writes[0]++;
+            boolean reply = n % 2 == 0;
+            if (n == 0) storage[0] = packet;
+            ByteBuffer wire = ByteBuffer.wrap(packet);
+            if (packet != storage[0] || released[0] != n / 2 + 1
+                    || wire.getInt(4) != (reply ? 2 : 3)
+                    || wire.getLong(16) != (reply ? n + 1 : 0)
+                    || wire.getLong(32) != 11 + n / 2
+                    || wire.getInt(40) != (reply ? 42 : 0)
+                    || wire.getInt(44) != (reply ? 7 : 0))
+                throw new AssertionError("stale authorization or control storage");
+        });
+        for (int i = 0; i < 32; ++i) {
+            exchange.received = new FileDescriptor[]{new FileDescriptor()};
+            exchange.reply(7, 2 * i + 1, 1, 0, 11 + i, 42, 7);
+            exchange.invalidate(7, 1, 11 + i);
+        }
+        if (writes[0] != 64 || released[0] != 32) throw new AssertionError("batch imbalance");
+    }
+
     public static void main(String[] args) throws Exception {
+        alternatingControlBatch();
         invalidationBeforeAuthorization();
         ownershipAndReuse();
         CountDownLatch entered = new CountDownLatch(1);

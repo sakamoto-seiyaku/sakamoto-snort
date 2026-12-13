@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "hev-owner.h"
 #include "hev-lwip-context.h"
 #include "hev-socks5-session-udp.h"
@@ -6,6 +9,7 @@
 #include "kern/core/hev-task-system-private.h"
 #include "kern/task/hev-task-private.h"
 #include "lwip/init.h"
+#include "lwip/inet_chksum.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
@@ -13,8 +17,13 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
+
+_Static_assert(TCP_SND_BUF <= UINT16_MAX || sizeof(((struct tcp_pcb *)0)->snd_buf) >= 4,
+               "wide TCP ring requires full-width lwIP send credit");
 
 typedef struct {
   size_t used;
@@ -44,6 +53,12 @@ typedef struct owner_session {
   void *receive_arg;
   hev_owner_facts_t facts;
   uint64_t id, deadline;
+  struct {
+    struct owner_session *next, **link, *ready_next, **ready_link;
+    uint64_t generation, incarnation, epoch;
+    uint16_t head, tail, count;
+    uint8_t waiting_write;
+  } fast;
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
   uint64_t yield_ns;
   unsigned wait_reason;
@@ -66,6 +81,14 @@ typedef struct tcp_record {
 } tcp_record_t;
 
 enum { SESSION_BUCKETS = 256, TCP_BUCKET_BITS = 12, TCP_BUCKETS = 1 << TCP_BUCKET_BITS };
+enum { UDP_BUCKETS = 512, UDP_BLOCKS = 1024, UDP_BYTES = 2048, UDP_BATCH = 16 };
+
+typedef struct {
+  owner_session_t *index[UDP_BUCKETS], *ready, **ready_tail;
+  uint8_t (*payload)[UDP_BYTES];
+  uint16_t free_slots[UDP_BLOCKS];
+  struct { uint16_t next, length; } slots[UDP_BLOCKS];
+} udp_fast_t;
 
 struct hev_owner {
   hev_owner_config_t config;
@@ -82,6 +105,7 @@ struct hev_owner {
   struct tcp_pcb *tcp_listener;
   owner_session_t *sessions[SESSION_BUCKETS], *output_session;
   owner_session_t *local_tcp, *local_udp;
+  udp_fast_t udp;
   tcp_record_t *tuples[TCP_BUCKETS], *deferred;
   tcp_record_t *retry_head[2], **retry_tail[2];
   uint32_t retry_pending, retry_turn;
@@ -123,15 +147,16 @@ static uint64_t now_ms(void)
   return (uint64_t)t.tv_sec * 1000 + (unsigned long)t.tv_nsec / 1000000;
 }
 
-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
-enum { TCP_RUNNABLE, TCP_UPSTREAM, TCP_INNER_ACK, TCP_MEMORY,
-       TCP_UPLOAD, TCP_EOF, TCP_OTHER };
 static uint64_t now_ns(void)
 {
   struct timespec t;
   if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
   return (uint64_t)t.tv_sec * 1000000000ULL + t.tv_nsec;
 }
+
+#ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
+enum { TCP_RUNNABLE, TCP_UPSTREAM, TCP_INNER_ACK, TCP_MEMORY,
+       TCP_UPLOAD, TCP_EOF, TCP_OTHER };
 /* Store the sum of open interval start times by reason, not by task.
  * First wake moves a waiting interval to ready; resume closes it. Unsigned
  * differences are intentional: now * count and start sums wrap together. */
@@ -154,7 +179,7 @@ static unsigned tcp_wait_reason(const HevSocks5SessionTCP *tcp)
   if (tcp->direct_write_blocked) return TCP_MEMORY;
   if (tcp->queue) return TCP_UPLOAD;
   if (tcp->buffer->use_size == tcp->buffer->max_size ||
-      (tcp->buffer->rda_size && !tcp_sndbuf(tcp->pcb))) return TCP_INNER_ACK;
+      (tcp->buffer->rda_size && !tcp->pcb->snd_buf)) return TCP_INNER_ACK;
   if (tcp->direct_read_eagain) return TCP_UPSTREAM;
   if (tcp->direct_rx_eof) return TCP_EOF;
   return TCP_OTHER;
@@ -302,12 +327,17 @@ static void begin_broker(owner_session_t *s)
     owner->stats.broker_peak = owner->stats.broker_pending;
 }
 
+static void close_session(owner_session_t *, const char *);
+
+#include "hev-owner-udp-fast.inc"
+
 static void close_session(owner_session_t *session, const char *reason)
 {
   if (session->owner->input_context.session == session->id)
     memset(&session->owner->input_context, 0, sizeof(session->owner->input_context));
   if (session->closing) return;
   session->closing = 1; /* Gate send/receive before waking its task. */
+  if (session->transport) udp_fast_remove(session);
   if (session->broker_state == 1) {
     session->broker_state = -1;
     --session->owner->stats.broker_pending;
@@ -485,55 +515,78 @@ static void session_task(void *opaque)
     goto finished;
   }
   trace(owner, "udp_connected", session->id, transport, 0, transport->base.fd, 17);
-  if (hev_task_add_fd(task, transport->base.fd, POLLIN | POLLOUT)) {
+  if (hev_task_add_fd(task, transport->base.fd, POLLIN)) {
     failure(owner, HEV_OWNER_FAULT_SOCKET_IO, session->id, errno);
     goto finished;
   }
+  if (!mdns) udp_fast_index(session);
   session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
   while (owner->stats.running && !session->closing) {
-    int sent, received, result = ERR_OK;
     uint64_t now = now_ms();
     if (now >= session->deadline) break;
-    sent = hev_socks5_session_udp_direct_send(transport);
-    unsigned requested = transport->direct_send_requested;
-    if (requested) {
-      ++owner->stats.udp_send_calls;
-      owner->stats.udp_send_requested += requested;
-      if (requested > owner->stats.udp_send_max) owner->stats.udp_send_max = requested;
-      if (!sent) ++owner->stats.udp_send_blocked;
-      if (sent > 0 && (unsigned)sent < requested) ++owner->stats.udp_send_partial;
+    /* HEV wakes a task, not a particular direction. Confirm readiness on
+     * wake (including the continuation of an edge-triggered read burst).
+     * Steady fast uploads do not wake this task at all. */
+    struct pollfd fd = {transport->base.fd, POLLIN, 0};
+    if (session->fast.waiting_write) fd.events |= POLLOUT;
+    if (poll(&fd, 1, 0) < 0) {
+      if (errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); continue; }
+      goto socket_error;
     }
-    if (sent < 0) {
-      failure(owner, HEV_OWNER_FAULT_SOCKET_IO, session->id, errno);
-      break;
+    if (fd.revents & POLLNVAL) { errno = EBADF; goto socket_error; }
+    if (fd.revents & (POLLERR | POLLHUP)) {
+      int error = 0;
+      socklen_t size = sizeof(error);
+      if (getsockopt(fd.fd, SOL_SOCKET, SO_ERROR, &error, &size)) goto socket_error;
+      if (error || (fd.revents & POLLHUP)) {
+        errno = error ? error : EPIPE;
+        goto socket_error;
+      }
     }
-    if (sent) {
-      owner->stats.input_packets -= (unsigned)sent;
-      owner->stats.direct_sent += (unsigned)sent;
-      owner->stats.udp_send_datagrams += (unsigned)sent;
-      session->deadline = now + owner->config.udp_idle_timeout_ms;
+    if (fd.revents & POLLOUT) {
+      if (udp_write_interest(session, 0)) goto socket_error;
+      udp_ready(session);
     }
-    owner->output_session = session;
-    received = hev_socks5_session_udp_direct_receive(transport, owner->scratch,
-        owner->config.max_packet_bytes - (family == AF_INET6 ? 48 : 28), &result);
-    owner->output_session = NULL;
-    if (received < 0) {
-      failure(owner, HEV_OWNER_FAULT_SOCKET_IO, session->id, errno);
-      break;
+    /* A large/complex packet can park behind older slab data. Do not
+     * send it until the last slab prefix is confirmed. Conversely, even
+     * small packets stay on lwIP while any legacy frame is pending. */
+    if (transport->frames && !session->fast.count && !session->fast.waiting_write) {
+      int sent = hev_socks5_session_udp_direct_send(transport);
+      udp_send_stats(owner, transport->direct_send_requested, sent);
+      if (sent < 0) goto socket_error;
+      if (sent) {
+        owner->stats.input_packets -= (unsigned)sent;
+        session->deadline = now + owner->config.udp_idle_timeout_ms;
+      } else if (errno != EINTR && udp_write_interest(session, 1)) goto socket_error;
     }
-    if (received) {
-      ++owner->stats.direct_received;
-      session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
-      trace(owner, "direct_receive", session->id, transport, 0, result, 0);
+    int received = 0;
+    if (fd.revents & POLLIN) {
+      int result = ERR_OK;
+      owner->output_session = session;
+      received = hev_socks5_session_udp_direct_receive(transport, owner->scratch,
+          owner->config.max_packet_bytes - (family == AF_INET6 ? 48 : 28), &result);
+      owner->output_session = NULL;
+      if (received < 0) goto socket_error;
+      if (!received && errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); continue; }
+      if (received) {
+        ++owner->stats.direct_received;
+        session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
+        trace(owner, "direct_receive", session->id, transport, 0, result, 0);
+      }
     }
-    if (sent || received) hev_task_yield(HEV_TASK_YIELD);
+    if (received || (transport->frames && !session->fast.count && !session->fast.waiting_write))
+      hev_task_yield(HEV_TASK_YIELD);
     else {
       now = now_ms();
       if (now < session->deadline)
         hev_task_sleep((unsigned int)(session->deadline - now));
     }
   }
+  goto finished;
+socket_error:
+  failure(owner, HEV_OWNER_FAULT_SOCKET_IO, session->id, errno);
 finished:
+  udp_fast_remove(session);
   owner->stats.input_packets -= (unsigned)transport->frames;
   int fd = transport->base.fd;
   trace(owner, "session_closing", session->id, transport, 0, fd, 0);
@@ -552,23 +605,14 @@ static void receive_input(void *opaque, struct udp_pcb *pcb, struct pbuf *packet
   const hev_owner_facts_t *facts = &owner->input_facts;
   if (!packet) { close_session(session, "pcb_closed"); return; }
   if (session->closing || !owner->stats.running) goto rejected;
-  if ((session->facts.availability & facts->availability & HEV_OWNER_UID_KNOWN) &&
-      session->facts.uid != facts->uid) {
-    close_session(session, "uid_conflict");
+  if (!udp_header_valid(owner, ip_next_header_ptr(), (size_t)packet->tot_len + 8,
+                        IP_IS_V6_VAL(pcb->local_ip))) goto rejected;
+  const char *conflict = udp_conflict(session, facts);
+  if (conflict) {
+    close_session(session, conflict);
     goto rejected;
   }
-  if (session->facts.flow_incarnation && facts->flow_incarnation &&
-      session->facts.flow_incarnation != facts->flow_incarnation) {
-    close_session(session, "flow_incarnation_conflict");
-    goto rejected;
-  }
-  if (!session->facts.flow_incarnation)
-    session->facts.flow_incarnation = facts->flow_incarnation;
-  if (!session->local_tcp && !(session->facts.availability & HEV_OWNER_UID_KNOWN) &&
-      (facts->availability & HEV_OWNER_UID_KNOWN)) {
-    session->facts.uid = facts->uid;
-    session->facts.availability |= HEV_OWNER_UID_KNOWN;
-  }
+  udp_learn_identity(session, facts);
   if (!!session->local_udp != !!(facts->availability & HEV_OWNER_LOCAL_UDP)) {
     /* The current independent datagram has not entered the old transport.
      * Transfer only its PCB on this owner; old Direct tasks retain their queue
@@ -595,7 +639,7 @@ static void receive_input(void *opaque, struct udp_pcb *pcb, struct pbuf *packet
     owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
     return;
   }
-  if (owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] > owner->config.max_input_packets) {
+  if (input_credits_used(owner) > owner->config.max_input_packets) {
     pbuf_free(packet);
     owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
     failure(owner, HEV_OWNER_FAULT_PACKET_CREDIT, session->id, ENOBUFS);
@@ -608,11 +652,7 @@ static void receive_input(void *opaque, struct udp_pcb *pcb, struct pbuf *packet
     failure(owner, HEV_OWNER_FAULT_ALLOCATION, session->id, ENOMEM);
     return;
   }
-  select_input_context(session);
-  ++owner->stats.input_packets;
-  if (owner->stats.input_packets > owner->stats.input_peak)
-    owner->stats.input_peak = owner->stats.input_packets;
-  owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
+  udp_admitted(session);
   return;
 rejected:
   pbuf_free(packet);
@@ -630,7 +670,7 @@ static owner_session_t *new_udp_session(hev_owner_t *owner, struct udp_pcb *pcb)
     failure(owner, HEV_OWNER_FAULT_SESSION_CAPACITY, 0, ENOBUFS);
     goto rejected;
   }
-  if (owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] > owner->config.max_input_packets) {
+  if (input_credits_used(owner) > owner->config.max_input_packets) {
     failure(owner, HEV_OWNER_FAULT_PACKET_CREDIT, 0, ENOBUFS);
     goto rejected;
   }
@@ -684,8 +724,14 @@ rejected:
 static void create_session(void *opaque, struct udp_pcb *pcb, struct pbuf *packet,
                            const ip_addr_t *address, u16_t port)
 {
-  (void) packet; (void) address; (void) port;
-  if (!new_udp_session(opaque, pcb)) udp_remove(pcb);
+  (void)address; (void)port;
+  hev_owner_t *owner = opaque;
+  if (!udp_header_valid(owner, packet->payload, packet->tot_len, IP_IS_V6_VAL(pcb->local_ip))) {
+    owner->input_result = HEV_OWNER_INPUT_FAILED;
+    udp_remove(pcb);
+    return;
+  }
+  if (!new_udp_session(owner, pcb)) udp_remove(pcb);
 }
 
 static unsigned tuple_bucket(u16_t remote, u16_t local, const ip_addr_t *destination)
@@ -978,7 +1024,7 @@ static void tcp_session_task(void *opaque)
     u32_t flight = pcb->snd_nxt - pcb->lastack;
     u16_t mss = tcp_mss(pcb);
     if (used == transport->buffer->max_size) ++owner->stats.tcp_ring_full;
-    if (!tcp_sndbuf(pcb)) ++owner->stats.tcp_sndbuf_full;
+    if (!pcb->snd_buf) ++owner->stats.tcp_sndbuf_full;
     if (flight >= pcb->snd_wnd) ++owner->stats.tcp_window_full;
     if (flight >= pcb->cwnd) ++owner->stats.tcp_cwnd_full;
     if (pending) ++owner->stats.tcp_pending_rounds;
@@ -1158,7 +1204,7 @@ static err_t create_tcp_session(u8_t id, struct tcp_pcb_listen *listener,
   } else {
     task = hev_task_new(owner->config.task_stack_bytes);
     if (!task) { free(session); goto allocation_failed; }
-    session->tcp = hev_socks5_session_tcp_direct_new(pcb, &owner->mutex, TCP_SND_BUF);
+    session->tcp = hev_socks5_session_tcp_direct_new(pcb, &owner->mutex, (uint32_t)TCP_SND_BUF);
     if (!session->tcp) { hev_task_unref(task); free(session); goto allocation_failed; }
   }
   session->owner = owner;
@@ -1225,7 +1271,7 @@ static err_t guard_tcp_input(void *opaque, struct tcp_pcb *pcb)
       failure(owner, HEV_OWNER_FAULT_SESSION_CAPACITY, 0, ENOBUFS);
       return ERR_MEM;
     }
-    if (owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] > owner->config.max_input_packets) {
+    if (input_credits_used(owner) > owner->config.max_input_packets) {
       owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
       failure(owner, HEV_OWNER_FAULT_PACKET_CREDIT, 0, ENOBUFS);
       return ERR_MEM;
@@ -1265,7 +1311,7 @@ static err_t guard_tcp_input(void *opaque, struct tcp_pcb *pcb)
     return ERR_OK;
   }
   if (owner->lwip.tcp_in_length > !!(owner->lwip.tcp_in_flags & TCP_FIN) &&
-      owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] > owner->config.max_input_packets) {
+      input_credits_used(owner) > owner->config.max_input_packets) {
     owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
     failure(owner, HEV_OWNER_FAULT_PACKET_CREDIT, session->id, ENOBUFS);
     return ERR_MEM;
@@ -1287,7 +1333,7 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   hev_owner_t *owner = calloc(1, sizeof(*owner));
   if (!owner) return NULL;
   owner->config = *config;
-  owner->stats.tcp_buffer_bytes = TCP_SND_BUF;
+  owner->stats.tcp_buffer_bytes = (uint32_t)TCP_SND_BUF;
   if (!owner->config.max_pcbs) owner->config.max_pcbs = config->max_sessions + 2;
   if (!owner->config.max_sockets) owner->config.max_sockets = config->max_sessions;
   if (!owner->config.max_closing_pcbs)
@@ -1299,11 +1345,13 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   }
   owner->scratch = malloc(config->max_packet_bytes - 28);
   if (!owner->scratch) { free(owner); return NULL; }
+  if (udp_fast_init(&owner->udp)) { free(owner->scratch); free(owner); return NULL; }
   pthread_once(&classes_once, initialize_classes);
   HevTaskSystemContext *previous = hev_task_system_get_context();
   if (hev_task_system_set_context(NULL)) abort();
   if (hev_task_system_init()) {
     if (hev_task_system_set_context(previous)) abort();
+    udp_fast_destroy(owner);
     free(owner->scratch); free(owner); return NULL;
   }
   owner->scheduler = hev_task_system_get_context();
@@ -1367,6 +1415,7 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   hev_lwip_context_bind(previous_lwip);
   if (hev_task_system_set_context(previous)) abort();
   if (!owner->stats.running) {
+    udp_fast_destroy(owner);
     free(owner->scratch); free(owner); return NULL;
   }
   return owner;
@@ -1395,7 +1444,7 @@ hev_owner_input_result_t hev_owner_input_copy_context(hev_owner_t *owner,
 #endif
               )) {
     owner->input_result = HEV_OWNER_INPUT_UNSUPPORTED;
-  } else {
+  } else if (!udp_fast_input(owner, l3, length, facts)) {
     owner->input_facts = *facts;
     struct pbuf *packet = pbuf_alloc(PBUF_RAW, length, PBUF_POOL);
     if (!packet) owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
@@ -1529,6 +1578,9 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   hev_owner_step_result_t result = {.timeout_ms = -1};
   if (enter(owner, &scope)) return result;
   ++owner->stats.steps;
+  unsigned udp_turn = quanta && max_us && owner->udp.ready;
+  if (udp_turn)
+    max_us = udp_fast_drain(owner, max_us);
   /* One bounded protocol-timer turn at a time. No busy sleep or catch-up loop;
    * the external driver receives the next deadline through this same seam. */
   if (owner->stats.running && (owner->lwip.tcp_active || owner->lwip.tcp_timewait)) {
@@ -1561,9 +1613,13 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
     }
     if (owner->deferred) ++local_runnable;
   }
-  result.quanta = hev_task_system_step(quanta, max_us);
+  /* A fast-only turn must not look idle to the external driver. Charge
+   * one owner quantum, keeping at least one scheduler opportunity even
+   * when the caller drives a single quantum at a time. */
+  result.quanta = hev_task_system_step(quanta > 1 ? quanta - udp_turn : quanta, max_us);
   owner->stats.task_quanta += result.quanta;
-  result.runnable = owner->scheduler->running_task_count + local_runnable;
+  if (udp_turn && result.quanta < quanta) ++result.quanta;
+  result.runnable = owner->scheduler->running_task_count + local_runnable + owner->stats.udp_fast_ready;
   result.timeout_ms = hev_task_timer_get_timeout(owner->scheduler->timer);
   if (owner->stats.running && (owner->lwip.tcp_active || owner->lwip.tcp_timewait)) {
     uint64_t now = now_ms();
@@ -1658,6 +1714,7 @@ int hev_owner_destroy(hev_owner_t *owner)
   hev_task_system_fini();
   trace(owner, "owner_destroyed", 0, owner, owner->lwip.heap_live, 0, owner->lwip.pbufs);
   leave(owner, &scope);
+  udp_fast_destroy(owner);
   free(owner->scratch); free(owner);
   return 0;
 }

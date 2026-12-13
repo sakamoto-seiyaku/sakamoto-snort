@@ -158,8 +158,18 @@ int main(void)
   assert(send(pair[1], response, 48, 0) == 48);
   assert(product_vpn_socket_broker_receive(&broker, 32, reply, invalidate, &fixture) == 6);
   assert(broker.rejected == 8 && broker.stale == 4 && fixture.invalidations == 1);
-  close(original); close(pair[1]);
-  product_vpn_socket_broker_receive(&broker, 1, reply, invalidate, &fixture);
+  /* A full batch leaves the tail queued. Shutdown cannot overtake the
+   * final valid reply or expose a descriptor from the malformed one. */
+  make_reply(response, 7, 5, 3, 0);
+  for (unsigned i = 0; i < 33; ++i) assert(send(pair[1], response, 48, 0) == 48);
+  assert(sendmsg(pair[1], &message, 0) == 48);
+  assert(product_vpn_socket_broker_receive(&broker, 0, reply, invalidate, &fixture) == 0);
+  assert(product_vpn_socket_broker_receive(&broker, 99, reply, invalidate, &fixture) == 32);
+  assert(fixture.calls == 37 && broker.fd >= 0 && broker.rejected == 8);
+  close(pair[1]);
+  assert(product_vpn_socket_broker_receive(&broker, 32, reply, invalidate, &fixture) == 2);
+  assert(fixture.calls == 38 && broker.rejected == 9 && fcntl(original, F_GETFD) >= 0);
+  close(original);
   assert(broker.disconnected == 1 && broker.fd == -1);
   product_vpn_socket_broker_close(&broker);
   assert(fd_count() == baseline);

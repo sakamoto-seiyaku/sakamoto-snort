@@ -34,6 +34,7 @@
 #define TUN_PENDING PRODUCT_VPN_TUN_CAPTURE_CAPACITY
 #define TUN_CAPTURE_BUDGET PRODUCT_HANDOFF_COMPLETION_WINDOW
 #define TUN_CAPTURE_BATCH_CAPACITY PRODUCT_HANDOFF_COMPLETION_WINDOW
+#define TUN_CAPTURE_ALLOC_BATCH 16U
 #define TUN_BUFFER_RETRY_SECONDS 0.05
 
 _Static_assert(TUN_CAPTURE_BATCH_CAPACITY <= VLIB_FRAME_SIZE,
@@ -64,6 +65,7 @@ typedef struct {
   product_vpn_return_credit_t credit;
   product_vpn_return_stamp_t stamps;
   u64 next_token, packets, submitted, output_calls, copy_calls, copy_bytes;
+  u64 native_batches, native_packets;
   u64 no_credit, no_stamp, no_buffer, submitted_bytes, large_packets, packet_max;
   u64 sequence_exhausted;
   u32 next_stamp_slot;
@@ -108,6 +110,7 @@ static struct {
   u64 capture_batch_calls, capture_batch_packets, capture_batch_max;
   u64 capture_callbacks, capture_budget_exits, capture_callback_ns, capture_callback_max_ns;
   u64 capture_alloc_attempts, capture_alloc_failures, capture_read_pauses, capture_read_resumes;
+  u64 capture_alloc_calls, capture_alloc_buffers, capture_alloc_unused;
   u64 pause_pending_full, pause_next_slot_busy, pause_native_buffer, pause_primary_pressure;
   u64 resume_original_freed, resume_return_freed, resume_buffer_retry, resume_credit_available;
   u64 resume_without_progress;
@@ -303,7 +306,7 @@ uint32_t product_vpn_tun_return_available(uint32_t owner, uint64_t generation)
 }
 
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
-  vlib_main_t *vm, vlib_node_runtime_t *source_node, u32 source_next,
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch,
   const product_vpn_flow_stack_span_t *spans, unsigned count,
   size_t total, const product_platform_packet_facts_t *platform,
   uint64_t generation, uint64_t serial, uint64_t epoch,
@@ -422,9 +425,8 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
 #endif
   int accepted = 0;
   if (!rejected) {
-    if (source_node)
-      accepted = product_packet_graph_submit_vpn_return_next(vm, source_node,
-        source_next, bi, platform, &obligation);
+    if (batch)
+      accepted = product_packet_graph_stage_vpn_return(vm, batch, bi, platform, &obligation);
     else
       accepted = product_packet_graph_submit_external(vm, bi, platform, &obligation);
   }
@@ -436,7 +438,11 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
       (unsigned long long)generation, (unsigned long long)serial, bi, (unsigned long long)token);
     return PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED;
   }
-  /* Native scheduling now owns the independent buffer; never touch it again. */
+  /* Graph debt now covers this independent buffer, even before batch flush. */
+  if (batch) {
+    ++owner->native_packets;
+    if (batch->count == 1) ++owner->native_batches;
+  }
   ++owner->submitted;
   owner->submitted_bytes += total;
   if (total > 1500) ++owner->large_packets;
@@ -478,11 +484,13 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
   }
   int returned = o->packet_id != 0;
   if (returned) {
+    uint64_t incarnation;
     if (o->packet_id > active_owner_count() ||
         !(frame->flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) ||
         !(o->token & (1ULL << 63)) ||
         return_token_owner(o->token) != o->packet_id - 1 ||
-        !product_vpn_return_credit_used(&returns[o->packet_id - 1].credit)) {
+        !product_vpn_return_stamp_lookup(&returns[o->packet_id - 1].stamps,
+                                          o->queue_generation, o->token, &incarnation)) {
       ++tun.rejected;
       return 0;
     }
@@ -611,9 +619,12 @@ void product_vpn_tun_return_freed(vlib_main_t *vm, u32 bi,
       o->packet_id > active_owner_count() ||
       (frame->flags & PRODUCT_COMPLETION_REPLAY_PROBE) ||
       !product_vpn_return_stamp_release(&returns[o->packet_id - 1].stamps,
-                                         o->queue_generation, o->token) ||
-      product_vpn_return_credit_release(&returns[o->packet_id - 1].credit,
-                                         o->queue_generation)) abort();
+                                         o->queue_generation, o->token)) abort();
+  int recovered = product_vpn_return_credit_release_edge(&returns[o->packet_id - 1].credit,
+                                                          o->queue_generation);
+  if (recovered < 0) abort();
+  if (recovered)
+    product_vpn_flow_stack_driver_return_recovered(o->packet_id - 1, o->queue_generation);
   if (tun.read_paused == TUN_PAUSE_NATIVE_BUFFER)
     tun_resume_reads(vm, TUN_RESUME_RETURN);
   if (frame->flags & PRODUCT_COMPLETION_TRACE)
@@ -654,6 +665,7 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
   ++tun.capture_callbacks;
   product_packet_graph_external_item_t batch[TUN_CAPTURE_BATCH_CAPACITY];
   u32 count = 0;
+  u32 buffers[TUN_CAPTURE_ALLOC_BATCH], used = 0, allocated = 0;
   /* Bound the whole callback, not just each submission. Only N1 has a
    * known target before parsing. Never reserve or classify on this lane. */
   u32 read_budget = TUN_CAPTURE_BUDGET;
@@ -673,7 +685,8 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
     }
     tun_pending_t *pending = &tun.obligations[token % TUN_PENDING];
     if (pending->active) { tun_pause_reads(vm, TUN_PAUSE_NEXT_SLOT_BUSY); break; }
-    u32 bi;
+    /* Keep fault ordinals and alloc_attempts per read opportunity. A short
+     * native allocation is a usable prefix, not an all-or-nothing failure. */
     ++tun.capture_alloc_attempts;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
     int injected = tun.capture_alloc_attempts == tun.fault_capture_alloc_at;
@@ -681,7 +694,16 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
 #else
     const int injected = 0;
 #endif
-    if (injected || vlib_buffer_alloc (vm, &bi, 1) != 1) {
+    if (!injected && used == allocated) {
+      u32 request = read_budget - budget;
+      if (request > TUN_PENDING - tun.pending) request = TUN_PENDING - tun.pending;
+      if (request > TUN_CAPTURE_ALLOC_BATCH) request = TUN_CAPTURE_ALLOC_BATCH;
+      used = 0;
+      allocated = vlib_buffer_alloc(vm, buffers, request);
+      ++tun.capture_alloc_calls;
+      tun.capture_alloc_buffers += allocated;
+    }
+    if (injected || !allocated) {
       ++tun.capture_alloc_failures;
       if (tun.capture_alloc_failures <= 4 || !(tun.capture_alloc_failures & 63))
         fprintf(stderr, "s301 event=tun_buffer_unavailable generation=%llu thread=%u attempt=%llu injected=%u captured=%llu\n",
@@ -691,6 +713,7 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
       tun_pause_reads(vm, TUN_PAUSE_NATIVE_BUFFER);
       break;
     }
+    u32 bi = buffers[used];
     vlib_buffer_t *buffer = vlib_get_buffer (vm, bi);
     vlib_buffer_reset (buffer);
     clib_memset (buffer->opaque, 0, sizeof (buffer->opaque));
@@ -700,10 +723,10 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
     ssize_t length = read (tun.tun_fd, data, capacity);
     if (length <= 0) {
       int error = errno;
-      vlib_buffer_free (vm, &bi, 1);
       if (length < 0 && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR)) break;
       tun.errors++; __atomic_store_n(&tun.draining, 1, __ATOMIC_RELEASE); break;
     }
+    ++used;
     tun.captured++;
     ++captured;
     if ((u32) length >= capacity) {
@@ -765,6 +788,10 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
         vlib_buffer_free (vm, &bi, 1);
       } else tun.submitted++;
     }
+  }
+  if (used < allocated) {
+    vlib_buffer_free(vm, buffers + used, allocated - used);
+    tun.capture_alloc_unused += allocated - used;
   }
   /* Publish all ready captures even when the final read/allocation failed. */
   tun_submit_captured(vm, batch, count);
@@ -1041,6 +1068,9 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
       i, (unsigned long long)owner->credit.generation, owner->credit.capacity,
       product_vpn_return_credit_used(&owner->credit),
       (unsigned long long)owner->packets, (unsigned long long)owner->submitted);
+    vlib_cli_output(vm, "tun.return_batch owner=%u batches=%llu packets=%llu available=%u",
+      i, (unsigned long long)owner->native_batches, (unsigned long long)owner->native_packets,
+      product_vpn_tun_return_available(i, tun.generation));
     vlib_cli_output(vm, "tun.return_detail owner=%u no_credit=%llu no_stamp=%llu no_buffer=%llu bytes=%llu large_packets=%llu max_bytes=%llu",
       i, (unsigned long long)owner->no_credit, (unsigned long long)owner->no_stamp,
       (unsigned long long)owner->no_buffer, (unsigned long long)owner->submitted_bytes,
@@ -1081,6 +1111,9 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
     (unsigned long long)tun.capture_alloc_failures,
     (unsigned long long)tun.capture_read_pauses,
     (unsigned long long)tun.capture_read_resumes, (unsigned)!!tun.read_paused);
+  vlib_cli_output(vm, "tun.capture_alloc calls=%llu buffers=%llu unused=%llu batch_limit=%u",
+    (unsigned long long)tun.capture_alloc_calls, (unsigned long long)tun.capture_alloc_buffers,
+    (unsigned long long)tun.capture_alloc_unused, TUN_CAPTURE_ALLOC_BATCH);
   vlib_cli_output(vm, "tun.capture_pause pause_pending_full=%llu pause_next_slot_busy=%llu pause_native_buffer=%llu pause_primary_pressure=%llu",
     (unsigned long long)tun.pause_pending_full, (unsigned long long)tun.pause_next_slot_busy,
     (unsigned long long)tun.pause_native_buffer, (unsigned long long)tun.pause_primary_pressure);

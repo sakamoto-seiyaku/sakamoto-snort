@@ -48,6 +48,8 @@ metadata_end = source.index("_Static_assert (sizeof (product_packet_completion_f
 item_end = header.index("} product_packet_graph_external_item_t;")
 item_begin = header.rfind("typedef struct", 0, item_end)
 types = source[metadata_begin:metadata_end] + header[item_begin:item_end + len("} product_packet_graph_external_item_t;")]
+types += "\n" + header[header.index("#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE"):
+                       header.index("int product_packet_graph_stage_vpn_return")]
 
 prefix = r'''
 #include <assert.h>
@@ -226,9 +228,10 @@ dependencies = "\n".join(function(source, name) for name in (
     "product_packet_graph_origin_valid", "product_packet_graph_root_dns_return_valid", "product_packet_graph_start_external",
     "product_packet_graph_stop_external"))
 production = "\n".join(function(source, name) for name in (
+    "product_packet_graph_flush_vpn_returns",
     "product_packet_graph_submit_external_batch_internal",
     "product_packet_graph_submit_external_batch", "product_packet_graph_submit_external",
-    "product_packet_graph_submit_vpn_return_next"))
+    "product_packet_graph_stage_vpn_return"))
 
 native_path = os.environ.get("SAKAMOTO_TEST_VPP_BUFFER_FUNCS")
 native_source = ""
@@ -251,8 +254,10 @@ else:
     native_enqueue = r"""
 static void vlib_buffer_enqueue_to_single_next(vlib_main_t *vm,
   vlib_node_runtime_t *node, u32 *buffers, u16 next, u32 count) {
-  (void)vm;(void)node;(void)buffers;(void)next;(void)count;
-  forbidden_call("native enqueue requires SAKAMOTO_TEST_VPP_BUFFER_FUNCS");
+  assert(vm && node && node->node_index==19 && next==2 && native_callback_active);
+  assert(count && count<=PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE);
+  verify_native_publish(buffers,count);
+  ++native_puts;
 }
 """
 
@@ -617,11 +622,11 @@ static void startup_and_restart(void) {
   configured_owners = 2;
 }
 
-#if TEST_NATIVE_ENQUEUE
 static void native_return_frames(void) {
   reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
   vlib_main_t vm={.thread_index=3};
   vlib_node_runtime_t node={.node_index=19};
+  product_packet_graph_vpn_batch_t pending={.node=&node,.next=2};
   product_packet_graph_external_item_t items[8];
   for(u32 i=0;i<8;i++) {
     items[i]=root_item(20+i,2);
@@ -638,29 +643,41 @@ static void native_return_frames(void) {
   u8 accepted[8];expect(items,8,mask,accepted);
   native_frames[0].n_vectors=VLIB_FRAME_SIZE-2;
   native_callback_active=1;
-  assert(product_packet_graph_submit_external_batch_internal(&vm,items,8,accepted,&node,2)==4);
+  assert(product_packet_graph_submit_external_batch_internal(&vm,items,8,accepted,&pending)==4);
+  assert(!memcmp(mask,accepted,8) && !native_puts && pending.count==4);
+  product_packet_graph_flush_vpn_returns(&vm,&pending);
   native_callback_active=0;
-  assert(!memcmp(mask,accepted,8) && native_frames[0].n_vectors==VLIB_FRAME_SIZE);
+  assert(native_ordinal==4 && !pending.count);
+#if TEST_NATIVE_ENQUEUE
+  assert(native_frames[0].n_vectors==VLIB_FRAME_SIZE);
   assert(native_frames[1].n_vectors==2 && native_gets==2 && native_puts==2);
+#endif
   assert(!publications && !frame_allocations && gets==4);
   /* A producing callback appends successive single returns to the same native
    * next frame. A NULL source never falls through from return-next. */
   reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
   items[0]=items[1];items[0].buffer_index=7;
   const u8 one[]={1};expect(items,1,one,0);
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,0,2,7,&items[0].platform,&items[0].obligation));
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,&node,2,7,0,&items[0].obligation));
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,&node,2,7,&items[0].platform,0));
+  assert(!product_packet_graph_stage_vpn_return(&vm,0,7,&items[0].platform,&items[0].obligation));
+  assert(!product_packet_graph_stage_vpn_return(&vm,&pending,7,0,&items[0].obligation));
+  assert(!product_packet_graph_stage_vpn_return(&vm,&pending,7,&items[0].platform,0));
   assert(!native_puts && !publications && !gets);
   native_callback_active=1;
-  assert(product_packet_graph_submit_vpn_return_next(&vm,&node,2,7,&items[0].platform,&items[0].obligation));
+  assert(product_packet_graph_stage_vpn_return(&vm,&pending,7,&items[0].platform,&items[0].obligation));
+  assert(pending.count==1 && !native_puts);
+  product_packet_graph_flush_vpn_returns(&vm,&pending);
   native_callback_active=0;
-  assert(native_frames[0].n_vectors==1 && native_puts==1 && !publications);
+  assert(native_ordinal==1 && native_puts==1 && !publications);
+#if TEST_NATIVE_ENQUEUE
+  assert(native_frames[0].n_vectors==1);
+#endif
   /* The I/O worker cannot impersonate a generating FlowOwner. */
   vm.thread_index=7;
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,&node,2,UINT32_MAX,&items[0].platform,&items[0].obligation));
+  assert(!product_packet_graph_stage_vpn_return(&vm,&pending,UINT32_MAX,&items[0].platform,&items[0].obligation));
   assert(native_puts==1 && gets==1);
-  for(u32 count=VLIB_FRAME_SIZE-1;count<=VLIB_FRAME_SIZE+1;count++) {
+  const u32 sizes[]={32,63,64,65,96,128,VLIB_FRAME_SIZE-1,VLIB_FRAME_SIZE,VLIB_FRAME_SIZE+1};
+  for(u32 n=0;n<sizeof(sizes)/sizeof(sizes[0]);n++) {
+    u32 count=sizes[n];
     reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);vm.thread_index=3;
     product_packet_graph_external_item_t returns[VLIB_FRAME_SIZE+1];
     u8 ready[VLIB_FRAME_SIZE+1];memset(ready,1,sizeof(ready));
@@ -668,23 +685,39 @@ static void native_return_frames(void) {
       returns[i]=items[1];returns[i].buffer_index=i;
     }
     expect(returns,count,ready,0);native_incremental=1;
+    native_callback_active=1;
     for(u32 i=0;i<count;i++) {
-      native_callback_active=1;
-      assert(product_packet_graph_submit_vpn_return_next(&vm,&node,2,i,&returns[i].platform,&returns[i].obligation));
-      native_callback_active=0;
-      assert(native_ordinal==i+1 && !publications && !frame_allocations);
+      if(i==2)
+        assert(!product_packet_graph_stage_vpn_return(&vm,&pending,UINT32_MAX,
+                 &items[2].platform,&items[2].obligation));
+      assert(product_packet_graph_stage_vpn_return(&vm,&pending,i,&returns[i].platform,&returns[i].obligation));
+      assert(pending.count==(i+1)%64 && native_ordinal+pending.count==i+1);
+      assert(product_packet_graph_main.lifecycle_buffers==initial_buffers+i+1);
+      assert(product_packet_graph_main.lifecycle_obligations==initial_obligations+i+1);
+      assert(!publications && !frame_allocations);
     }
+    product_packet_graph_main.accepting=0;
+    assert(!product_packet_graph_stage_vpn_return(&vm,&pending,UINT32_MAX,
+             &items[1].platform,&items[1].obligation));
+    product_packet_graph_flush_vpn_returns(&vm,&pending);
+    product_packet_graph_flush_vpn_returns(&vm,&pending);
+    native_callback_active=0;
+    assert(!pending.count && native_ordinal==count);
+#if TEST_NATIVE_ENQUEUE
     assert(native_frames[0].n_vectors==(count<VLIB_FRAME_SIZE?count:VLIB_FRAME_SIZE));
     assert(native_frame_index==(count>VLIB_FRAME_SIZE));
     if(count>VLIB_FRAME_SIZE)assert(native_frames[1].n_vectors==1);
     for(u32 i=0;i<count;i++)assert(native_frames[i/VLIB_FRAME_SIZE].vectors[i%VLIB_FRAME_SIZE]==i);
-    assert(gets==count && native_puts==count);
+#endif
+    assert(gets==count && native_puts==(count+63)/64);
     assert(product_packet_graph_main.lifecycle_buffers==initial_buffers+count);
     assert(product_packet_graph_main.lifecycle_obligations==initial_obligations+count);
   }
-  puts("PASS actual pinned VPP native enqueue: partial/full/multiple frames at255/256/257, nonprefix rejection, original index order, debt-before-put, callback scheduling without graph execution");
-}
+  puts("PASS VPN graph staging: partial/full/stop flush, nonprefix rejection, original index order, debt-before-put");
+#if TEST_NATIVE_ENQUEUE
+  puts("PASS actual pinned VPP native enqueue: partial/full/multiple frames at255/256/257");
 #endif
+}
 
 static void root_dns_return_identity(void) {
   vlib_main_t vm={.thread_index=3};
@@ -745,9 +778,8 @@ int main(void) {
   /* Keep the unexpected-operation guard linked even when no forbidden seam
    * occurs in the extracted functions. */
   if (forbidden_calls) forbidden_call("preexisting operation");
-#if TEST_NATIVE_ENQUEUE
   native_return_frames();
-#else
+#if !TEST_NATIVE_ENQUEUE
   /* Explicit skip: Product acceptance still executes, but native get/put
    * behavior needs the configured, independently hashed pinned VPP source. */
   (void)test_native_get;(void)test_native_put;

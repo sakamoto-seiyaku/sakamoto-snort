@@ -52,6 +52,8 @@ typedef struct {
   int unreachable;
   unsigned other_outputs;
   int hold_ack, ack_released;
+  unsigned scale, zero_after;
+  struct tcp_pcb *window_pcb;
   unsigned held_acks;
   unsigned queued_at_ack_release;
   uint64_t ack_release_after, resumed_deadline;
@@ -82,7 +84,7 @@ static uint16_t checksum(uint32_t value)
   return (uint16_t)~value;
 }
 static uint8_t data_byte(const fixture_t *f, size_t offset)
-{ return (uint8_t)(offset * 29 + f->index * 71); }
+{ return (uint8_t)(offset * 29 + (offset >> 13) + f->index * 71); }
 
 static int broker(void *opaque, uint64_t generation, uint64_t session, int fd)
 {
@@ -159,7 +161,12 @@ static void trace(void *opaque, const hev_owner_event_t *event)
   if (getenv("HEV_TCP_TRACE"))
     fprintf(stderr, "owner=%d event=%s session=%llu bytes=%zu result=%d kind=%u\n", f->index,
       event->event, (unsigned long long)event->session, event->bytes, event->result, event->kind);
-  if (!strcmp(event->event, "tcp_pcb_destroyed")) ++f->destroyed;
+  if (f->scale && !strcmp(event->event, "tcp_pcb_created"))
+    f->window_pcb = (struct tcp_pcb *)event->object;
+  if (!strcmp(event->event, "tcp_pcb_destroyed")) {
+    f->window_pcb = NULL;
+    ++f->destroyed;
+  }
   if (!strcmp(event->event, "tcp_connected")) ++f->connects;
   if (!strcmp(event->event, "tcp_connect_failed")) ++f->connect_failed;
   if (!strcmp(event->event, "tcp_direct_receive")) ++f->direct_reads;
@@ -171,7 +178,7 @@ static hev_owner_input_result_t inject_port(fixture_t *f, uint16_t port, uint8_t
 {
   uint8_t packet[MTU] = {0};
   size_t ip_length = f->family == 6 ? 40 : 20;
-  size_t tcp_header = flags & 2 ? 24 : 20;
+  size_t tcp_header = flags & 2 ? (f->scale ? 28 : 24) : 20;
   size_t tcp_length = tcp_header + length, total = ip_length + tcp_length;
   assert(total <= sizeof(packet));
   uint32_t pseudo;
@@ -192,7 +199,11 @@ static hev_owner_input_result_t inject_port(fixture_t *f, uint16_t port, uint8_t
   write32(tcp + 4, seq);
   write32(tcp + 8, f->hold_ack && !f->ack_released ? f->held_ack_seq : f->receive_seq);
   tcp[12] = (uint8_t)((tcp_header / 4) << 4);
-  tcp[13] = flags; write16(tcp + 14, 32768);
+  tcp[13] = flags;
+  write16(tcp + 14, f->zero_after && f->received == f->zero_after ? 0 : 32768);
+  if ((flags & 2) && f->scale) {
+    tcp[24] = 1; tcp[25] = 3; tcp[26] = 3; tcp[27] = (uint8_t)f->scale;
+  }
   if (flags & 2) { tcp[20] = 2; tcp[21] = 4; write16(tcp + 22, CLIENT_MSS); }
   for (size_t i = 0; i < length; ++i) tcp[tcp_header + i] = data_byte(f, offset + i);
   write16(tcp + 16, checksum(pseudo + sum(tcp, tcp_length)));
@@ -247,6 +258,9 @@ static void consume(fixture_t *f)
     if (tcp[13] & 2) {
       assert(header >= 24 && tcp[20] == 2 && tcp[21] == 4);
       assert(read16(tcp + 22) == CLIENT_MSS);
+      assert(read16(tcp + 14) == 32768);
+      if (f->scale) assert(header == 28 && read32(tcp + 24) == 0x01030300);
+      else assert(header == 24);
       ++f->syns;
       if (f->drop_syn && !f->dropped) { f->dropped = 1; continue; }
       assert((tcp[13] & 16) && read32(tcp + 8) == 100001);
@@ -721,6 +735,103 @@ static void transport_churn(void)
   free(c);
 }
 
+/* Use one external quantum at a time to see the actual Direct drain bound,
+ * independent of how loopback splits or coalesces the peer's writes. */
+static void download(fixture_t *f, int peer, unsigned bytes, int closed_window)
+{
+  unsigned start = f->received, written = 0;
+  uint64_t deadline = millis() + 3000;
+  hev_owner_snapshot_t before = hev_owner_snapshot(f->owner);
+  uint64_t target = before.tcp_commit_bytes + bytes;
+  while (closed_window ? before.tcp_commit_bytes < target : f->received < start + bytes) {
+    assert(millis() < deadline);
+    if (written < bytes) {
+      uint8_t block[65536];
+      unsigned count = bytes - written;
+      if (count > sizeof(block)) count = sizeof(block);
+      for (unsigned i = 0; i < count; ++i) block[i] = data_byte(f, start + written + i);
+      ssize_t n = send(peer, block, count, MSG_NOSIGNAL);
+      if (n < 0) assert(errno == EAGAIN || errno == EWOULDBLOCK);
+      else written += (unsigned)n;
+    }
+    hev_owner_step_result_t step = hev_owner_step(f->owner, 1, 10000);
+    hev_owner_snapshot_t after = hev_owner_snapshot(f->owner);
+    assert(after.tcp_commit_bytes - before.tcp_commit_bytes <= 4U * CLIENT_MSS);
+    assert(after.tcp_output_calls - before.tcp_output_calls <= 1);
+    before = after;
+    consume(f);
+    if (!step.quanta) usleep(100);
+  }
+  assert(written == bytes && before.tcp_commit_bytes == target);
+}
+
+static void scaled_window(int family)
+{
+  fixture_t *f = calloc(1, sizeof(*f));
+  assert(f);
+  f->family = family;
+  f->generation = 24600;
+  f->scale = 3;
+  f->zero_after = 2U * TCP_SND_BUF;
+  int server = endpoint(family, &f->port);
+  hev_owner_config_t config = {.generation = f->generation, .max_sessions = 1,
+    .max_input_packets = 64, .max_pbufs = 512, .max_packet_bytes = MTU,
+    .task_stack_bytes = 65536, .broker_timeout_ms = 1000, .udp_idle_timeout_ms = 1000,
+    .output = output, .broker = broker, .trace = trace, .opaque = f};
+  f->owner = hev_owner_create(&config);
+  assert(f->owner);
+  inject(f, 2, 100000, 0, 0);
+  uint64_t deadline = millis() + 2000;
+  while (!f->connects) {
+    assert(millis() < deadline);
+    tick(f);
+  }
+  int peer = accept4(server, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+  assert(peer >= 0);
+  struct tcp_pcb *pcb = f->window_pcb;
+  assert(pcb && pcb->snd_scale == 3 && !pcb->rcv_scale && pcb->snd_wnd == 262144);
+  /* Grow cwnd with real ACKs, closing the peer window on the last one. */
+  download(f, peer, f->zero_after, 0);
+  assert(!pcb->snd_wnd && pcb->snd_buf == TCP_SND_BUF && pcb->cwnd >= TCP_SND_BUF);
+  f->hold_ack = 1;
+  f->held_ack_seq = f->receive_seq;
+  download(f, peer, TCP_SND_BUF, 1);
+  assert(f->received == f->zero_after && !pcb->snd_buf && !pcb->unacked);
+  assert(pcb->unsent && pcb->persist_backoff);
+  f->zero_after = 0;
+  inject(f, 16, f->send_seq, 0, 0);
+  consume(f);
+  assert(f->receive_seq - f->held_ack_seq == TCP_SND_BUF);
+  assert(!pcb->unsent && !pcb->persist_backoff && pcb->unacked);
+  /* A sub-segment ACK releases nothing. A cumulative ACK spanning more
+   * than 65535 bytes on the wide profile must leave only the final segment. */
+  ++f->held_ack_seq;
+  inject(f, 16, f->send_seq, 0, 0);
+  assert(!pcb->snd_buf);
+  f->held_ack_seq = f->receive_seq - 1;
+  inject(f, 16, f->send_seq, 0, 0);
+  assert(pcb->unacked && !pcb->unacked->next && pcb->unacked->len);
+  assert(pcb->snd_buf == TCP_SND_BUF - (unsigned)pcb->unacked->len);
+#ifdef SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
+  assert(pcb->snd_buf > UINT16_MAX);
+#endif
+  /* The ring wraps into the released prefix while the tail is still live. */
+  download(f, peer, 2U * CLIENT_MSS, 0);
+  f->ack_released = 1;
+  inject(f, 16, f->send_seq, 0, 0);
+  assert(pcb->snd_buf == TCP_SND_BUF && !pcb->unacked && !pcb->unsent);
+  hev_owner_snapshot_t s = hev_owner_snapshot(f->owner);
+  assert(s.tcp_commit_max >= 3 && s.tcp_commit_max <= 5 && s.tcp_output_calls < s.tcp_rx_rounds);
+  assert(!s.ref_live && !s.tcp_write_blocked && !s.fault_count);
+  hev_owner_quiesce(f->owner);
+  tick(f);
+  assert(hev_owner_snapshot(f->owner).stopped && !f->window_pcb);
+  assert(!hev_owner_destroy(f->owner));
+  close(peer);
+  close(server);
+  free(f);
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -732,6 +843,7 @@ int main(int argc, char **argv)
   int remote_fin = argc > 2 && !strcmp(argv[2], "remote-fin");
   int underlay = argc > 2 && !strcmp(argv[2], "underlay");
   int hold_ack = argc > 2 && !strcmp(argv[2], "hold-ack");
+  const unsigned payload = hold_ack ? TCP_SND_BUF + PAYLOAD : PAYLOAD;
   int pressure = 0;
   backpressure = argc <= 2;
   static const char *const pressure_names[] = {"session-capacity", "pcb-capacity",
@@ -757,7 +869,7 @@ int main(int argc, char **argv)
     f->reject_data = !pressure && !refusal && !reset && !remote_fin && !underlay && !hold_ack && i == 0;
     f->drop_data = !pressure && !refusal && !reset && !remote_fin && !underlay && !hold_ack && i == 1;
     hev_owner_config_t config = {.generation = f->generation, .owner_index = (uint32_t)i,
-      .max_sessions = 4, .max_input_packets = 64, .max_pbufs = 128,
+      .max_sessions = 4, .max_input_packets = 64, .max_pbufs = hold_ack ? 512 : 128,
       .max_packet_bytes = MTU, .task_stack_bytes = 65536, .broker_timeout_ms = 1000,
       .udp_idle_timeout_ms = 1000, .output = output, .broker = broker, .trace = trace, .opaque = f};
     if (f->pressure == 1) config.max_sessions = 1;
@@ -786,7 +898,7 @@ int main(int argc, char **argv)
       if (n > 0) {
         assert(send(peers[i], bytes, (size_t)n, MSG_NOSIGNAL) == n);
         server_bytes[i] += (unsigned)n;
-        if (remote_fin && server_bytes[i] == PAYLOAD) assert(!shutdown(peers[i], SHUT_WR));
+        if (remote_fin && server_bytes[i] == payload) assert(!shutdown(peers[i], SHUT_WR));
       }
       else if (n == 0) { close(peers[i]); peers[i] = -1; }
       else assert(errno == EAGAIN || errno == EWOULDBLOCK);
@@ -820,12 +932,12 @@ int main(int argc, char **argv)
         f->pressure_done = 1;
       }
       if (f->established && (!f->pressure || f->pressure_done) &&
-          f->sent < PAYLOAD && (hold_ack ? (!f->sent || f->acked == f->send_seq)
+          f->sent < payload && (hold_ack ? (!f->sent || f->acked == f->send_seq)
                                        : f->received == f->sent)) {
         /* A full receive-window burst exercises actual HEV pbuf-chain writes
          * and the return ring crossing its boundary on later bursts. */
         unsigned limit = f->sent + (f->pressure >= 4 ? 1024 : 32768);
-        if (limit > PAYLOAD) limit = PAYLOAD;
+        if (limit > payload) limit = payload;
         while (f->sent < limit) {
           unsigned chunk = MTU > 1500 && !f->pressure ? CLIENT_MSS : 1024;
           unsigned bytes = limit - f->sent < chunk ? limit - f->sent : chunk;
@@ -837,7 +949,7 @@ int main(int argc, char **argv)
         /* Release after the remote has queued more bytes than the ring can
          * hold. The owner must consume those already-readable bytes without
          * waiting for another EPOLLET transition or unrelated packet. */
-        assert(server_bytes[0] == PAYLOAD && server_bytes[1] == PAYLOAD);
+        assert(server_bytes[0] == payload && server_bytes[1] == payload);
         int queued = 0;
         assert(ioctl(f->fd, FIONREAD, &queued) == 0 && queued > 0);
         f->queued_at_ack_release = (unsigned)queued;
@@ -845,9 +957,9 @@ int main(int argc, char **argv)
         f->resumed_deadline = millis() + 200;
         inject(f, 16, f->send_seq, 0, 0);
       }
-      if (f->hold_ack && f->ack_released && f->received < PAYLOAD)
+      if (f->hold_ack && f->ack_released && f->received < payload)
         assert(millis() < f->resumed_deadline); /* No 1s TCP poll rescue. */
-      if (f->received == PAYLOAD && !f->fin_sent && (!remote_fin || f->fins)) {
+      if (f->received == payload && !f->fin_sent && (!remote_fin || f->fins)) {
         if (underlay) assert(!hev_owner_invalidate_underlay(f->owner, f->generation, 50 + i));
         else inject(f, reset ? 20 : 17, f->send_seq, 0, 0);
         ++f->send_seq; f->fin_sent = 1;
@@ -886,7 +998,7 @@ int main(int argc, char **argv)
                                       : HEV_OWNER_FAULT_CONNECT_REFUSED] == 1);
     }
     else {
-      assert(f->received == PAYLOAD && f->sent == PAYLOAD);
+      assert(f->received == payload && f->sent == payload);
       assert(f->connects == 1 && !f->connect_failed && f->rsts == (unsigned)underlay);
       if (underlay) {
         hev_owner_snapshot_t closed = hev_owner_snapshot(f->owner);
@@ -913,7 +1025,7 @@ int main(int argc, char **argv)
       assert(s.tcp_rx_rounds && s.tcp_read_calls && s.tcp_commits);
       assert(s.tcp_read_blocked == s.tcp_read_eagain + s.tcp_read_eintr);
       assert(s.tcp_read_blocked + s.tcp_read_eof <= s.tcp_read_calls);
-      assert(s.tcp_commit_bytes == PAYLOAD);
+      assert(s.tcp_commit_bytes == payload);
       assert(s.tcp_mss_min == CLIENT_MSS && s.tcp_mss_max == CLIENT_MSS);
       assert(s.tcp_idle_rounds <= s.tcp_rx_rounds);
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
@@ -927,12 +1039,12 @@ int main(int argc, char **argv)
 #endif
       assert(s.tcp_ring_peak && s.tcp_pending_peak <= s.tcp_ring_peak);
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
-      assert(s.tcp_buffer_bytes == 65528 && s.tcp_ring_peak <= 65528);
-      if (hold_ack) assert(s.tcp_ring_peak > 32768);
+      assert(s.tcp_buffer_bytes == 131072 && s.tcp_ring_peak <= 131072);
 #else
       assert(s.tcp_buffer_bytes == 32768 && s.tcp_ring_peak <= 32768);
 #endif
       if (hold_ack) {
+        assert(s.tcp_ring_peak == TCP_SND_BUF && s.tcp_ring_full);
         assert(f->held_acks && f->ack_released && f->queued_at_ack_release);
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
         assert(s.tcp_read_pauses && s.tcp_read_resumes && s.tcp_interest_changes >= 2);
@@ -953,16 +1065,11 @@ int main(int argc, char **argv)
        * the deterministic witness of an actual >8KiB inner segment. */
       if (MTU == 10000 && hold_ack) assert(f->max_data_length > 8192);
 #endif
-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT
-      assert(s.tcp_commit_max <= 8);
+      /* Four MSS in bytes, plus at most one split at the ring boundary. */
+      assert(s.tcp_commit_max <= 5 && s.tcp_output_calls <= s.tcp_rx_rounds);
       if (!pressure && !reset && !remote_fin && !underlay)
-        /* The peer echoes <=4KiB per read. At MSS9940 one commit can
-         * consume that entire burst; the old >=2 assertion is inapplicable. */
         assert(s.tcp_commit_max >= (4096U + CLIENT_MSS - 1) / CLIENT_MSS);
-      if (MTU == 10000 && hold_ack) assert(s.tcp_commit_max >= 2);
-#else
-      assert(s.tcp_commit_max <= 2); /* A wrapped ring can have two short spans. */
-#endif
+      if (hold_ack) assert(s.tcp_commit_max >= 2);
       printf("TCP%d owner=%d rx_rounds=%llu read_calls=%llu read_blocked=%llu commits=%llu bytes=%llu max_commits=%llu output_calls=%llu\n",
         family, i, (unsigned long long)s.tcp_rx_rounds,
         (unsigned long long)s.tcp_read_calls, (unsigned long long)s.tcp_read_blocked,
@@ -1004,6 +1111,7 @@ int main(int argc, char **argv)
   if (server >= 0) close(server);
   for (int i = 0; i < 2; ++i) if (peers[i] >= 0) close(peers[i]);
   free(fixtures);
+  if (hold_ack) scaled_window(family);
   if (argc == 1) transport_churn();
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :

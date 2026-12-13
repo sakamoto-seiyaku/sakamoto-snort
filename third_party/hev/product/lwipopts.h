@@ -16,11 +16,15 @@
 #define TCP_MSS 1360
 #endif
 #define TCP_WND 32768
+/* Accept the peer's send credit scale without scaling our receive window. */
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 0
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
-#define TCP_SND_BUF 65528
-/* Keep the 32KiB profile's low-water threshold. Deriving it from 65528
- * exceeds lwIP's 16-bit safety margin at MSS9940. The raw owner path has
- * LWIP_SOCKET/LWIP_NETCONN disabled; do not disable the sanity checks. */
+#define TCP_SND_BUF 131072
+/* RAM header + ROM payload per segment, with room for short/wrapped writes.
+ * Allow a normal 1360-byte peer MSS even on a jumbo inner interface. */
+#define TCP_SND_QUEUELEN (4 * ((TCP_SND_BUF + 1359) / 1360))
+/* Preserve the 32 KiB profile's low water mark and the 4*MSS u16 margin. */
 #define TCP_SNDLOWAT LWIP_MIN(LWIP_MAX(16384, (2 * TCP_MSS) + 1), 32767)
 #else
 #define TCP_SND_BUF 32768

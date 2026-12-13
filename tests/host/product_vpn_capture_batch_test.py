@@ -18,7 +18,7 @@ graph = (PRODUCT / "product_packet_graph.c").read_text()
 
 
 def function(name, source=source):
-    match = re.search(r"(?:static )?(?:inline )?(?:void|int|u32|uint32_t|clib_error_t \*)\s*" + name + r"\s*\(", source)
+    match = re.search(r"(?:static )?(?:inline )?(?:void|int|unsigned|u32|uint32_t|clib_error_t \*)\s*" + name + r"\s*\(", source)
     assert match, name
     opening = source.index("{", match.end())
     depth, end = 1, opening + 1
@@ -40,6 +40,7 @@ prefix = r'''
 #include <string.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include "product_runtime_topology.h"
 #include "product_packet.h"
@@ -47,6 +48,8 @@ prefix = r'''
 #include "product_packet_batch.h"
 #include "product_vpn_return_credit.h"
 #include "product_vpn_return_stamp.h"
+#include "product_vpn_flow_stack_private.h"
+#include "product_vpn_socket_broker.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -54,7 +57,7 @@ typedef uint64_t u64;
 typedef double f64;
 typedef struct { u32 thread_index; } vlib_main_t;
 typedef struct clib_file_s clib_file_t;
-struct clib_file_s { u32 file_descriptor, polling_thread_index; const char *(*read_function)(clib_file_t *); char *description; };
+struct clib_file_s { u32 file_descriptor, polling_thread_index, private_data; const char *(*read_function)(clib_file_t *); char *description; };
 typedef struct { u8 opaque[40], opaque2[56], data[256]; u16 current_length; } vlib_buffer_t;
 typedef struct { u64 revision, event_elapsed_ns; } sakamoto_product_network_snapshot_t;
 typedef const char clib_error_t;
@@ -66,6 +69,7 @@ typedef struct { u64 token; u32 buffer; u8 active; } tun_pending_t;
 #define TUN_PENDING 128
 #define TUN_CAPTURE_BUDGET 64
 #define TUN_CAPTURE_BATCH_CAPACITY 64
+#define TUN_CAPTURE_ALLOC_BATCH 16
 #define TUN_CONTROL_SLOTS 2
 #define PRODUCT_VPN_RETURN_WORKERS 2
 #define PRODUCT_VPN_RETURN_CAPACITY 128
@@ -92,10 +96,7 @@ typedef struct {
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static u32 active_owner_count(void) { return product_packet_graph_main.owner_count; }
-typedef struct {
-  struct { u32 input_packets; } snapshot;
-  unsigned high_input, stop_requested;
-} product_vpn_stack_owner_t;
+typedef struct product_packet_graph_vpn_batch product_packet_graph_vpn_batch_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 #define clib_atomic_cmp_and_swap_acq_relax_n(p,e,v,w) __atomic_compare_exchange_n((p),(e),(v),(w),__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)
 #define clib_atomic_load_acq_n(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
@@ -105,6 +106,7 @@ typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_han
 #define PRODUCT_EVIDENCE_ADD(field,n) ((void)0)
 void product_vpn_tun_primary_recovered(uint64_t generation);
 '''
+prefix += driver[driver.index("typedef struct {"):driver.index("static u32 active_owner_count")]
 prefix += function("driver_quanta", driver)
 prefix += function("product_vpn_tun_primary_watermark", tun_header)
 prefix += re.search(r"^#define PRODUCT_GRAPH_HANDOFF_CREDITS \d+$", graph, re.M).group(0) + "\n"
@@ -117,7 +119,7 @@ static vlib_buffer_t buffers[256];
 static unsigned allocated, freed[256], accepted[256], attempts[256], successful_read[256], pauses;
 static unsigned input_count, reads, fail_read_at, reject_odd;
 static int read_error, read_eof;
-static unsigned native_alloc_fail_at;
+static unsigned native_alloc_fail_at, alloc_calls, free_calls, free_last, read_index;
 static unsigned submit_calls, submit_sizes[256], submit_buffers[256], submit_count;
 static u64 debts[4];
 static unsigned configured;
@@ -135,6 +137,7 @@ static void vlib_cli_output(vlib_main_t *main, const char *format, ...) {
 }
 static vlib_main_t *vlib_get_main(void) { return &vm; }
 static u32 vlib_get_thread_index(void) { return vm.thread_index; }
+static u32 vlib_get_worker_index(u32 thread) { assert(thread); return thread - 1; }
 static u32 vlib_get_worker_thread_index(u32 worker) { return worker + 1; }
 static u64 trace_monotonic_ns(void) { static u64 now; return ++now; }
 static unsigned adds, scheduled, interrupts, release_on_delete;
@@ -142,11 +145,12 @@ typedef int vlib_node_runtime_t;
 typedef int vlib_frame_t;
 #define VLIB_NODE_FN(name) static unsigned name##_fn
 static struct { u32 index; } product_vpn_tun_buffer_retry_node = {31}, product_vpn_tun_credit_node = {32};
+static struct { u32 index; } product_vpn_flow_stack_input_node = {33};
 static vlib_main_t *vlib_get_main_by_index(u32 thread) {
   assert(thread == vm.thread_index); return &vm;
 }
 static void vlib_node_set_interrupt_pending(vlib_main_t *main, u32 node) {
-  assert(main == &vm && node == 32); ++interrupts;
+  assert(main == &vm && node == (vm.thread_index<=active_owner_count()?33U:32U)); ++interrupts;
 }
 static int vlib_node_is_scheduled(vlib_main_t *main, u32 node) {
   assert(main == &vm && node == 31); return scheduled;
@@ -179,26 +183,35 @@ static void product_root_dns_vpn_reply_freed(vlib_main_t *main, u32 bi,
   assert(main == &vm && bi == 99 && frame->obligation.packet_id == 1);
 }
 static int vlib_buffer_alloc(vlib_main_t *main, u32 *index, unsigned count) {
-  assert(main == &vm && count == 1 && allocated < 256);
-  if(allocated==native_alloc_fail_at)return 0;
-  *index = allocated++; return 1;
+  assert(main == &vm && count && count<=16 && allocated+count<=256);
+  assert(count<=TUN_PENDING-tun.pending);
+  ++alloc_calls;
+  if(count>native_alloc_fail_at-allocated)count=native_alloc_fail_at-allocated;
+  for(unsigned i=0;i<count;i++)index[i]=allocated++;
+  return (int)count;
 }
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *main, u32 index) {
-  assert(main == &vm && index < allocated && !freed[index]); return &buffers[index];
+  assert(main == &vm && index < allocated && !freed[index]);
+  read_index=index;return &buffers[index];
 }
 static void vlib_buffer_reset(vlib_buffer_t *buffer) { buffer->current_length = 0; }
 static void *vlib_buffer_get_current(vlib_buffer_t *buffer) { return buffer->data; }
 static u32 vlib_buffer_get_default_data_size(vlib_main_t *main) { assert(main == &vm); return 256; }
 static void vlib_buffer_free(vlib_main_t *main, u32 *index, unsigned count) {
-  assert(main == &vm && count == 1 && *index < allocated);
-  assert(!accepted[*index] && !freed[*index]); ++freed[*index];
+  assert(main == &vm && count && count<=16);
+  ++free_calls;free_last=count;
+  for(unsigned i=0;i<count;i++){
+    assert(index[i]<allocated && !accepted[index[i]] && !freed[index[i]]);
+    ++freed[index[i]];
+  }
 }
 static ssize_t fake_read(int fd, void *data, size_t capacity) {
+  if(fd==20){assert(capacity==sizeof(u64));*(u64 *)data=1;return sizeof(u64);}
   assert(fd == 19 && capacity == 256);
   if (reads == fail_read_at) { errno = read_error; return read_eof ? 0 : -1; }
   if (reads == input_count) { errno = EAGAIN; return -1; }
-  assert(allocated && data==buffers[allocated-1].data);
-  successful_read[allocated-1]=1;
+  assert(allocated && data==buffers[read_index].data && !successful_read[read_index]);
+  successful_read[read_index]=1;
   memset(data, (int)(++reads), 32); return 32;
 }
 #define read fake_read
@@ -248,12 +261,32 @@ static u32 clib_file_add(void *main,clib_file_t *file) {
 
 # Compile with the actual production constants so a changed threshold or READY
 # budget must satisfy the behavioral assertions below rather than fixture values.
-for constant in ("TUN_CAPTURE_BUDGET", "TUN_CAPTURE_BATCH_CAPACITY"):
+for constant in ("TUN_CAPTURE_BUDGET", "TUN_CAPTURE_BATCH_CAPACITY", "TUN_CAPTURE_ALLOC_BATCH"):
     definition = re.search(r"^#define " + constant + r" ([A-Z_0-9]+)$", source, re.M)
     assert definition, constant
     prefix = re.sub(r"^#define " + constant + r" \d+$", definition.group(0), prefix, flags=re.M)
 
 dependencies = r'''
+static u64 ticks, timer_deadline;
+static unsigned timer_calls, broker_messages;
+static u64 clock_ns(void) { return ++ticks; }
+static int set_timer(int fd, int flags, const struct itimerspec *timer, struct itimerspec *old) {
+  assert(fd==20 && flags==TFD_TIMER_ABSTIME && !old);
+  assert(!timer->it_interval.tv_sec && !timer->it_interval.tv_nsec);
+  timer_deadline=(u64)timer->it_value.tv_sec*1000000000+timer->it_value.tv_nsec;
+  ++timer_calls;return 0;
+}
+#define timerfd_settime set_timer
+static product_vpn_socket_broker_reply_fn reply;
+static product_vpn_socket_broker_invalidate_fn invalidate;
+unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker, unsigned budget,
+    product_vpn_socket_broker_reply_fn response, product_vpn_socket_broker_invalidate_fn event,
+    void *opaque) {
+  assert(opaque==&owners[1] && broker==&owners[1].broker && budget==8);
+  assert(response==reply && event==invalidate);
+  unsigned n=broker_messages<budget?broker_messages:budget;
+  broker_messages-=n;return n;
+}
 static unsigned submit_item(const product_packet_graph_external_item_t *item) {
   u32 index = item->buffer_index;
   assert(index < allocated && !freed[index] && !attempts[index]++);
@@ -287,6 +320,10 @@ static int product_packet_graph_submit_external(vlib_main_t *main, u32 index,
   return submit_item(&item);
 }
 '''
+dependencies += driver[driver.index("enum { STACK_REACTOR"):driver.index("static clib_error_t *read_ready")]
+dependencies += "".join(function(name, driver) for name in (
+    "schedule", "product_vpn_flow_stack_driver_input_done",
+    "product_vpn_flow_stack_driver_return_recovered", "arm_timer", "read_ready", "drain_broker"))
 
 suffix = r'''
 static void reset(unsigned limit, unsigned count) {
@@ -299,6 +336,7 @@ static void reset(unsigned limit, unsigned count) {
     .generation=tun.generation, .accepting=1, .enabled=1, .owner_count=2,
     .primary_credit_limit=48, .adapter_kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN};
   adds = scheduled = interrupts = release_on_delete = 0;
+  alloc_calls=free_calls=free_last=0;
   memset(returns, 0, sizeof(returns));
   tun.capture_batch_limit = limit; tun.test_uid = 10456; tun.test_uid_known = 1;
   tun.snapshot_interface = 9; allocated = reads = submit_calls = submit_count = pauses = 0;
@@ -309,6 +347,8 @@ static void callback(void) { clib_file_t file = {.file_descriptor = 19}; assert(
 static void audit(unsigned captured, unsigned delivered) {
   assert(tun.captured == captured && reads == captured && tun.submitted == delivered);
   assert(tun.pending == delivered && submit_count == delivered);
+  assert(tun.capture_alloc_calls==alloc_calls && tun.capture_alloc_buffers==allocated);
+  assert(tun.capture_alloc_unused==allocated-captured);
   unsigned ledger = 0, released = 0;
   for (unsigned i = 0; i < allocated; ++i) {
     assert(!(accepted[i] && freed[i])); released += freed[i];
@@ -407,14 +447,55 @@ static void recovery_watermark(void) {
 static void input_pressure(void) {
   product_vpn_stack_owner_t owner = {0};
   const u32 depth[] = {0, 512, 767, 768, 1024, 767, 512, 511, 767, 768};
-  const u32 turns[] = {8,   8,   8,  16,   16,  16,  16,   8,   8,  16};
+  const u32 turns[] = {8,   8,   8,  16,   32,  16,  16,   8,   8,  16};
   n1(64,0,48);
   for (unsigned i=0; i<sizeof(depth)/sizeof(depth[0]); ++i) {
     owner.snapshot.input_packets = depth[i];
     assert(driver_quanta(&owner)==turns[i]);
   }
   owner.stop_requested=1; assert(driver_quanta(&owner)==8);
-  owner.stop_requested=0; reset(64,0); assert(driver_quanta(&owner)==8);
+  owner.stop_requested=0; reset(64,0); assert(driver_quanta(&owner)==16);
+  owner.snapshot.input_packets=960; assert(driver_quanta(&owner)==32);
+  owner.snapshot.input_packets=0; assert(driver_quanta(&owner)==8);
+  owner.busy_turns=2; assert(driver_quanta(&owner)==16);
+  owner.busy_turns=4; assert(driver_quanta(&owner)==32);
+}
+static void owner_events(void) {
+  reset(64,0);vm.thread_index=2;
+  product_vpn_stack_owner_t *owner=&owners[1];
+  owner->stack=(product_vpn_flow_stack_t *)(void *)owner;
+  owner->generation=tun.generation;owner->ready=1;owner->timer_fd=20;
+  owner->armed_deadline_ns=UINT64_MAX;
+  clib_file_t event={.file_descriptor=20,.private_data=STACK_REACTOR};
+  product_vpn_flow_stack_driver_input_done(&vm);
+  u64 first=owner->pending_since_ns;
+  for(unsigned i=0;i<64;i++)product_vpn_flow_stack_driver_input_done(&vm);
+  assert(!read_ready(&event) && !drain_broker(owner) && !owner->broker_drains);
+  assert(interrupts==1 && owner->schedule_calls==1 && first);
+  assert(product_vpn_stack_take_pending(&owner->pending_since_ns)==first);
+  product_vpn_flow_stack_driver_return_recovered(1,tun.generation-1);
+  assert(interrupts==1);
+  product_vpn_flow_stack_driver_return_recovered(1,tun.generation);
+  assert(interrupts==2 && owner->credit_wakes==1 && !owners[0].pending_since_ns);
+  event.private_data=STACK_BROKER;broker_messages=10;
+  assert(!read_ready(&event) && interrupts==2 && owner->broker_ready);
+  assert(product_vpn_stack_take_pending(&owner->pending_since_ns)>first);
+  assert(drain_broker(owner)==8 && owner->broker_ready);
+  assert(drain_broker(owner)==2 && !owner->broker_ready);
+  assert(!drain_broker(owner) && owner->broker_drains==2);
+  arm_timer(owner,10,999000000);arm_timer(owner,9,1000500000);
+  assert(timer_calls==1 && timer_deadline==1009000000);
+  arm_timer(owner,3,1000500000);
+  assert(timer_calls==2 && timer_deadline==1003000000);
+  event.private_data=STACK_TIMER;
+  assert(!read_ready(&event) && owner->timer_wakes==1 && interrupts==3);
+  arm_timer(owner,0,1003000000);
+  assert(timer_calls==3 && timer_deadline==1003000000);
+  arm_timer(owner,-1,1003000001);arm_timer(owner,-1,1003000002);
+  assert(timer_calls==4 && !timer_deadline && owner->timer_arms==4);
+  owner->stop_requested=1;
+  product_vpn_flow_stack_driver_return_recovered(1,tun.generation);
+  assert(owner->credit_wakes==1);
 }
 static void credit_pressure(void) {
   product_packet_graph_main_t *g = &product_packet_graph_main;
@@ -510,6 +591,7 @@ int main(void) {
   generation_defaults();
   recovery_watermark();
   input_pressure();
+  owner_events();
   credit_pressure();
   blocked_reads();
   for (unsigned limit = 1; limit <= 64; ++limit) {
@@ -538,11 +620,17 @@ int main(void) {
   }
   for (unsigned limit = 1; limit <= 64; ++limit) {
     reset(limit, 64); callback(); audit(64, 64);
+    assert(alloc_calls==4 && !free_calls);
     assert(tun.capture_budget_exits == 1);
     assert(submit_calls == (64 + limit - 1) / limit);
     for (unsigned i = 0; i < submit_calls; ++i) assert(submit_sizes[i] <= limit);
   }
   reset(64, 3); callback(); audit(3, 3); assert(submit_calls == 1 && submit_sizes[0] == 3);
+  assert(alloc_calls==1 && free_calls==1 && free_last==13);
+  reset(64,0);callback();audit(0,0);
+  assert(alloc_calls==1 && free_calls==1 && free_last==16);
+  reset(64,2);native_alloc_fail_at=5;callback();audit(2,2);
+  assert(alloc_calls==1 && free_calls==1 && free_last==3 && !pauses);
   for(unsigned mode=0;mode<3;mode++) {
     reset(64,10); fail_read_at=3;
     read_eof=mode==0; read_error=mode==2 ? EINTR : EIO;
@@ -570,7 +658,7 @@ int main(void) {
   reset(16, 128); callback(); callback(); audit(128, 128); assert(pauses == 1 && submit_calls == 8);
   callback(); audit(128, 128); assert(reads == 128);
   reset(64, 3); tun.draining = 1; callback(); audit(0, 0); assert(!allocated && !submit_calls);
-  puts("PASS TUN N1 credit 48/49/64, min(capacity,32) recovery races, HEV 8/16 hysteresis, slot/return isolation, buffer retry, N2 default64/reset and all1..64 overrides, partial read/allocation, rejection settlement, capture128 bounds, drain");
+  puts("PASS TUN N1 credit 48/49/64, min(capacity,32) recovery races, HEV 8/16/32, timer and broker readiness, slot/return isolation, buffer retry, N2 default64/reset and all1..64 overrides, partial read/allocation, rejection settlement, capture128 bounds, drain");
   return 0;
 }
 '''
@@ -593,7 +681,19 @@ arm = resume.index("__atomic_exchange_n(&tun.primary_waiting, 1, __ATOMIC_ACQ_RE
 assert arm < resume.index("tun_primary_hint(watermark)") < resume.index("UNIX_FILE_UPDATE_ADD")
 turn = driver[driver.index("VLIB_NODE_FN(product_vpn_flow_stack_input_node)"):
               driver.index("VLIB_REGISTER_NODE(product_vpn_flow_stack_input_node)")]
-assert "product_vpn_flow_stack_step(owner->stack, driver_quanta(owner), 200)" in turn
+assert "product_vpn_flow_stack_step(owner->stack, quanta, budget_us)" in turn
+assert "spent_us < 200 ? 200 - (u32)spent_us : 1" in turn
+assert turn.index("product_vpn_stack_take_pending") < turn.index("drain_broker(owner)")
+assert "result.runnable || owner->broker_ready || more_local || result.stopped" in turn
+assert turn.index("product_packet_graph_flush_vpn_returns") < turn.index("if (result.stopped")
+egress = graph[graph.index("VLIB_NODE_FN(product_vpn_egress_node)"):
+               graph.index("VLIB_REGISTER_NODE(product_vpn_egress_node)")]
+assert egress.count("product_vpn_flow_stack_driver_input_done(") == 1
+assert egress.index("attempted = 1") < egress.index("product_vpn_flow_stack_driver_input(")
+assert egress.index("product_packet_graph_flush_vpn_returns") < egress.index("if (attempted)")
+packet_input = driver[driver.index("product_vpn_flow_stack_driver_input("):
+                      driver.index("void product_vpn_flow_stack_driver_input_done")]
+assert "schedule(" not in packet_input
 for field in ("pause_pending_full", "pause_next_slot_busy", "pause_native_buffer",
               "pause_primary_pressure", "resume_original_freed", "resume_return_freed",
               "resume_buffer_retry", "resume_credit_available", "resume_without_progress"):

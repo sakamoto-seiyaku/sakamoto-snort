@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_vpn_return_credit.h"
 #include "product_vpn_return_stamp.h"
+#include "product_vpn_flow_stack_private.h"
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
@@ -8,6 +9,7 @@
 
 enum { CAPACITY = 128, GENERATION = 239, ROUNDS = 100000 };
 static product_vpn_return_credit_t credits[2];
+static uint64_t pending[2], frame_posts[2], credit_posts[2], turns[2];
 
 static void return_lineage(void)
 {
@@ -61,11 +63,12 @@ static void isolation(unsigned exhausted)
     assert(product_vpn_return_credit_take(&credits[other], GENERATION));
   assert(product_vpn_return_credit_init(&credits[exhausted], GENERATION + 1, 1) == -1);
   assert(product_vpn_return_credit_release(&credits[exhausted], GENERATION - 1) == -1);
+  assert(product_vpn_return_credit_release_edge(credit, GENERATION - 1) == -1);
   assert(product_vpn_return_credit_used(&credits[exhausted]) == CAPACITY);
   /* Policy drop, write failure, normal completion and pre-accept rejection
    * all reach the same post-free credit operation. No delivery ACK follows. */
   for (unsigned i = 0; i < CAPACITY; ++i) {
-    assert(!product_vpn_return_credit_release(&credits[exhausted], GENERATION));
+    assert(product_vpn_return_credit_release_edge(credit, GENERATION) == (i == 0));
     assert(product_vpn_return_credit_available(credit, GENERATION) == i + 1);
     assert(credit->recoveries == edges + 1);
     assert(!product_vpn_return_credit_release(&credits[other], GENERATION));
@@ -75,9 +78,13 @@ static void isolation(unsigned exhausted)
 static void *producer(void *opaque)
 {
   product_vpn_return_credit_t *credit = opaque;
+  unsigned owner = (unsigned)(credit - credits);
   for (unsigned i = 0; i < ROUNDS; ++i) {
     while (!product_vpn_return_credit_take(credit, GENERATION)) sched_yield();
     assert(product_vpn_return_credit_used(credit) <= CAPACITY);
+    if (!(i % 16))
+      frame_posts[owner] += product_vpn_stack_publish(&pending[owner], i + 1);
+    turns[owner] += product_vpn_stack_take_pending(&pending[owner]) != 0;
   }
   return NULL;
 }
@@ -86,15 +93,23 @@ static void *consumer(void *opaque)
 {
   (void)opaque;
   unsigned freed[2] = {0};
+  uint64_t recoveries[2] = {credits[0].recoveries, credits[1].recoveries};
   while (freed[0] < ROUNDS || freed[1] < ROUNDS) {
     for (unsigned owner = 0; owner < 2; ++owner) {
       if (freed[owner] < ROUNDS && product_vpn_return_credit_used(&credits[owner])) {
-        assert(!product_vpn_return_credit_release(&credits[owner], GENERATION));
+        int edge = product_vpn_return_credit_release_edge(&credits[owner], GENERATION);
+        assert(edge == 0 || edge == 1);
+        if (edge) {
+          ++recoveries[owner];
+          credit_posts[owner] += product_vpn_stack_publish(&pending[owner], freed[owner] + 1);
+        }
         ++freed[owner];
       }
     }
     sched_yield();
   }
+  for (unsigned owner = 0; owner < 2; ++owner)
+    assert(recoveries[owner] == credits[owner].recoveries);
   return NULL;
 }
 
@@ -116,6 +131,10 @@ int main(void)
   for (unsigned i = 0; i < 2; ++i) assert(!pthread_join(writers[i], NULL));
   assert(!pthread_join(reader, NULL));
   for (unsigned i = 0; i < 2; ++i) {
+    /* A racing post either joined a consumed turn or remains pending.
+     * No timer or future packet may be needed to recreate the edge. */
+    turns[i] += product_vpn_stack_take_pending(&pending[i]) != 0;
+    assert(turns[i] && turns[i] == frame_posts[i] + credit_posts[i]);
     assert(!product_vpn_return_credit_used(&credits[i]));
     assert(credits[i].peak == CAPACITY && credits[i].empty_transitions == credits[i].recoveries);
     assert(!product_vpn_return_credit_init(&credits[i], GENERATION + 1, CAPACITY));
