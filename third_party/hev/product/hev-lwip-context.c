@@ -77,7 +77,7 @@ struct tcp_pcb **const *hev_lwip_tcp_lists(void)
 void tcp_timer_needed(void)
 {
   /* NO_SYS external-driver profile: the owner derives its next bounded
-   * tcp_tmr turn from its active/TIME_WAIT lists, without sys_timeout state. */
+   * tcp_tmr turn from active/TIME_WAIT lists and parked FIN deadlines. */
   assert(current);
 }
 err_t hev_lwip_tcp_input_guard(struct tcp_pcb *pcb)

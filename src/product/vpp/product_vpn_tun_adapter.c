@@ -143,6 +143,9 @@ static struct {
   u8 origin_worker, resume_pending;
   tun_pause_t read_paused;
   u8 owner_local_return, admit_hold, adaptive_alloc, start_quantum;
+  /* Unsubmitted indices: origin worker only, or shutdown at the barrier. */
+  u8 capture_buf_cache;
+  u32 cached_count, cached_buffers[32];
   u64 owner_local_return_mask;
   u64 primary_waiting;
   product_vpn_admit_hold_t hold;
@@ -339,6 +342,14 @@ static void tun_pause_reads(vlib_main_t *vm, tun_pause_t reason)
       !vlib_node_is_scheduled(vm, product_vpn_tun_buffer_retry_node.index))
     vlib_node_schedule(vm, product_vpn_tun_buffer_retry_node.index,
                        TUN_BUFFER_RETRY_SECONDS);
+}
+
+static void tun_capture_cache_drain(vlib_main_t *vm)
+{
+  if (!tun.cached_count) return;
+  vlib_buffer_free(vm, tun.cached_buffers, tun.cached_count);
+  tun.capture_alloc_unused += tun.cached_count;
+  tun.cached_count = 0;
 }
 
 static void tun_delete_read_file(void)
@@ -868,6 +879,7 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
   u32 count = 0;
   u32 buffers[TUN_CAPTURE_ALLOC_BATCH], used = 0, allocated = 0;
   u32 quantum = tun.start_quantum;
+  int transient = 0;
   /* Bound the whole callback, not just each submission. Only N1 has a
    * known target before parsing. Never reserve or classify on this lane. */
   u32 slots = TUN_PENDING - tun.capture.count;
@@ -911,9 +923,17 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
         if (request > chunk) request = chunk;
       }
       used = 0;
-      allocated = vlib_buffer_alloc(vm, buffers, request);
-      ++tun.capture_alloc_calls;
-      tun.capture_alloc_buffers += allocated;
+      /* A cached prefix alone satisfies this probe. Don't top it up:
+       * another EAGAIN must not cause another native allocation. */
+      if (tun.cached_count) {
+        allocated = request < tun.cached_count ? request : tun.cached_count;
+        tun.cached_count -= allocated;
+        memcpy(buffers, tun.cached_buffers + tun.cached_count, allocated * sizeof(u32));
+      } else {
+        allocated = vlib_buffer_alloc(vm, buffers, request);
+        ++tun.capture_alloc_calls;
+        tun.capture_alloc_buffers += allocated;
+      }
     }
     if (injected || !allocated) {
       ++tun.capture_alloc_failures;
@@ -935,7 +955,10 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
     ssize_t length = read (tun.tun_fd, data, capacity);
     if (length <= 0) {
       int error = errno;
-      if (length < 0 && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR)) break;
+      if (length < 0 && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR)) {
+        transient = 1;
+        break;
+      }
       ++tun.errors;
       __atomic_store_n(&tun.draining, 1, __ATOMIC_RELEASE);
       tun_pause_reads(vm, TUN_PAUSE_STOP);
@@ -1003,6 +1026,16 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
       } else tun.submitted++;
     }
   }
+  if (transient && tun.capture_buf_cache) {
+    u32 room = sizeof(tun.cached_buffers) / sizeof(tun.cached_buffers[0]) - tun.cached_count;
+    u32 keep = allocated - used < room ? allocated - used : room;
+    memcpy(tun.cached_buffers + tun.cached_count, buffers + used, keep * sizeof(u32));
+    tun.cached_count += keep;
+    used += keep;
+  }
+  /* Unused counts native indices actually returned without a packet, not
+   * repeated probes of the same cached index. */
+  if (__atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE)) tun_capture_cache_drain(vm);
   if (used < allocated) {
     vlib_buffer_free(vm, buffers + used, allocated - used);
     tun.capture_alloc_unused += allocated - used;
@@ -1100,6 +1133,7 @@ static int tun_stop (void) {
      * subscription before an already admitted packet can complete. */
     if (tun.tun_file != ~0U && !tun.read_paused)
       tun_pause_reads(tun.vm, TUN_PAUSE_STOP);
+    tun_capture_cache_drain(tun.vm);
     if (tun.hold.pending) tun_credit_interrupt();
     tun.original_hold_until = 0; /* Release bounded validation backlog. */
     fprintf(stderr, "s302 event=tun_read_quiesced generation=%llu pending=%u buffers=%llu obligations=%llu\n",
@@ -1274,6 +1308,7 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
   tun.owner_local_return = tun.owner_local_return_mask != 0;
   tun.admit_hold = tun_option("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD");
   tun.adaptive_alloc = tun_option("SAKAMOTO_PRODUCT_VPN_ADAPTIVE_ALLOC");
+  tun.capture_buf_cache = tun_option("SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE");
   tun.start_quantum = 1;
   clib_memset(&tun.hold, 0, sizeof(tun.hold));
   clib_memset(results, 0, sizeof(results));
@@ -1474,6 +1509,7 @@ static clib_error_t *tun_fault(vlib_main_t *vm, unformat_input_t *input,
     /* Exercise the same state left by a fatal read or token exhaustion:
      * draining is set, while the read fd is still epoll-subscribed. */
     __atomic_store_n(&tun.draining, 1, __ATOMIC_RELEASE);
+    tun_capture_cache_drain(vm);
     vlib_cli_output(vm, "tun.fault armed=pre-stop-draining generation=%llu",
       (unsigned long long)tun.generation);
     return NULL;
@@ -1573,12 +1609,12 @@ VLIB_CLI_COMMAND (product_tun_stop_command, static) = {
 
 #endif
 static clib_error_t *tun_exit (vlib_main_t *vm) {
-  (void) vm;
   if (!tun.enabled) return 0;
   /* VPP takes a permanent worker barrier before exit hooks. Normal STOP
    * already closed the drained TUN. On abrupt exit there can be no more
    * graph turns: leave the descriptor to process teardown, never recycle
    * its number while the generation still has live obligations. */
+  tun_capture_cache_drain(vm);
   if (tun.listener_file != ~0U) clib_file_del_by_index (&file_main, tun.listener_file);
   for (u32 i = 0; i < TUN_CONTROL_SLOTS; ++i)
     if (tun.controls[i].file != ~0U) clib_file_del_by_index (&file_main, tun.controls[i].file);

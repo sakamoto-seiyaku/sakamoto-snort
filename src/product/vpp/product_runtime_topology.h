@@ -10,20 +10,35 @@
 #define PRODUCT_VPP_MAX_FLOW_OWNERS SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS
 #define PRODUCT_OWNER_LUT_SIZE 64U
 
+typedef enum
+{
+  PRODUCT_TOPOLOGY_ROOT,
+  PRODUCT_TOPOLOGY_VPN,
+  PRODUCT_TOPOLOGY_INVALID,
+} product_runtime_topology_profile_t;
+
 /* Built once at graph startup, separately from the frequently queried
  * worker roles. Equal weights use the original full-hash modulo owner. */
 typedef struct
 {
-  uint8_t owner_lut[PRODUCT_OWNER_LUT_SIZE];
+  uint8_t default_lut[PRODUCT_OWNER_LUT_SIZE];
+  uint8_t tcp_lut[PRODUCT_OWNER_LUT_SIZE];
   uint32_t weight[PRODUCT_VPP_MAX_FLOW_OWNERS];
   uint8_t slots[PRODUCT_VPP_MAX_FLOW_OWNERS];
-  uint8_t weighted;
+  uint8_t weighted, tcp_weighted;
 } product_runtime_owner_map_t;
 
 /* Ordered VPP owner thread IDs only, never the main or TUN lane. A complete
  * SAKAMOTO_PRODUCT_OWNER_WEIGHTS list overrides affinity for this generation. */
 void product_runtime_topology_owner_map (product_runtime_owner_map_t *map,
-                                         uint32_t count, const int32_t *tids);
+                                         uint32_t count, const int32_t *tids,
+                                         product_runtime_topology_profile_t profile);
+
+/* Same generation policy for a known, ordered capacity snapshot. NULL means
+ * no complete, comparable CPU data was available. */
+void product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
+                                              uint32_t count, const uint32_t *capacities,
+                                              product_runtime_topology_profile_t profile);
 
 /* Bitmask of FlowOwners whose pinned CPU capacity is >= the TUN IO worker's
  * pinned CPU capacity. On heterogeneous big.LITTLE CPUs, fast owners write
@@ -42,13 +57,6 @@ typedef struct
   uint32_t vpp_worker_count;
   uint32_t tun_io_worker; /* UINT32_MAX for Root. */
 } product_runtime_topology_t;
-
-typedef enum
-{
-  PRODUCT_TOPOLOGY_ROOT,
-  PRODUCT_TOPOLOGY_VPN,
-  PRODUCT_TOPOLOGY_INVALID,
-} product_runtime_topology_profile_t;
 
 product_runtime_topology_t
 product_runtime_topology_current (product_runtime_topology_profile_t profile);

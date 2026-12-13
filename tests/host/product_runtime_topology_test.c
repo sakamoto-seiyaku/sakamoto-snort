@@ -1,27 +1,66 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#define _POSIX_C_SOURCE 200809L
 #include "product_runtime_topology.h"
 
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+static void
+protocol_maps (void)
+{
+  const uint32_t pixel[] = {160, 160, 160, 498};
+  const char *split = "SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT";
+  const char *weights = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
+  product_runtime_owner_map_t map, unified;
+  assert (!unsetenv (weights) && !unsetenv (split));
+  product_runtime_topology_map_capacities (&map, 4, pixel, PRODUCT_TOPOLOGY_VPN);
+  assert (map.weighted && !map.tcp_weighted && map.weight[3] == 320);
+  unsigned tcp[4] = {0}, udp[4] = {0};
+  for (unsigned slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    {
+      assert (map.tcp_lut[slot] == slot % 4 && map.default_lut[slot] < 4);
+      ++tcp[map.tcp_lut[slot]];
+      ++udp[map.default_lut[slot]];
+    }
+  for (unsigned i = 0; i < 4; ++i)
+    assert (tcp[i] == 16 && udp[i] == (i == 3 ? 25U : 13U) && udp[i] == map.slots[i]);
+
+  product_runtime_topology_map_capacities (&unified, 4, pixel, PRODUCT_TOPOLOGY_ROOT);
+  assert (unified.weight[3] == 200 && unified.slots[3] == 19);
+  assert (!setenv (split, "0", 1));
+  product_runtime_topology_map_capacities (&map, 4, pixel, PRODUCT_TOPOLOGY_VPN);
+  assert (!memcmp (&map, &unified, sizeof (map)));
+  assert (map.tcp_weighted && !memcmp (map.tcp_lut, map.default_lut, PRODUCT_OWNER_LUT_SIZE));
+  for (unsigned i = 0; i < 3; ++i) assert (map.slots[i] == 15);
+
+  assert (!setenv (split, "1", 1) && !setenv (weights, "1,1,1,5", 1));
+  product_runtime_topology_map_capacities (&map, 4, pixel, PRODUCT_TOPOLOGY_VPN);
+  assert (map.tcp_weighted && map.slots[3] == 40 && map.weight[3] == 5);
+  assert (!memcmp (map.tcp_lut, map.default_lut, PRODUCT_OWNER_LUT_SIZE));
+  assert (!unsetenv (split) && !unsetenv (weights));
+}
 
 int main (void)
 {
+  protocol_maps ();
   product_runtime_owner_map_t map;
   assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS", "4,4,4,5", 1));
-  product_runtime_topology_owner_map (&map, 4, NULL);
+  product_runtime_topology_owner_map (&map, 4, NULL, PRODUCT_TOPOLOGY_VPN);
   assert (map.weighted && map.slots[0] == 15 && map.slots[1] == 15 &&
           map.slots[2] == 15 && map.slots[3] == 19);
   const char *arms[] = { "14,14,14,22", "13,13,13,25" };
   for (unsigned i = 0; i < 2; ++i)
     {
       assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS", arms[i], 1));
-      product_runtime_topology_owner_map (&map, 4, NULL);
+      product_runtime_topology_owner_map (&map, 4, NULL, PRODUCT_TOPOLOGY_VPN);
+      assert (map.tcp_weighted && !memcmp (map.tcp_lut, map.default_lut, PRODUCT_OWNER_LUT_SIZE));
       assert (map.weighted && map.slots[3] == 22 + 3 * i);
       for (unsigned j = 0; j < 3; ++j) assert (map.slots[j] == 14 - i);
     }
   assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS", "1,1,1,1", 1));
-  product_runtime_topology_owner_map (&map, 4, NULL);
+  product_runtime_topology_owner_map (&map, 4, NULL, PRODUCT_TOPOLOGY_VPN);
   assert (!map.weighted);
   for (unsigned i = 0; i < 4; ++i) assert (map.slots[i] == 16);
   assert (!unsetenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS"));

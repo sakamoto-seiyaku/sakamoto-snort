@@ -196,7 +196,7 @@ production = "\n".join(function(name) for name in (
     "product_vpn_tun_submit_return", "tun_return_valid", "tun_owner_local_allowed",
     "product_vpn_tun_local_return",
     "product_vpn_tun_complete_from_graph", "tun_totals",
-    "product_vpn_tun_return_freed", "tun_stop"))
+    "product_vpn_tun_return_freed", "tun_capture_cache_drain", "tun_stop"))
 graph = (PRODUCT / "product_packet_graph.c").read_text()
 dispatch = graph.index("static_always_inline void\nproduct_terminal_completion")
 production += graph[dispatch:graph.index("\n}", dispatch) + 2]
@@ -345,7 +345,10 @@ static void stop_with_original(unsigned capacity_failure){
  }
  tun.original_hold_until=1;return_hold_until[0]=1;
  tun.hold.pending=1;
+ assert(vlib_buffer_alloc(&owner_vm,tun.cached_buffers,1)==1);
+ tun.cached_count=1;
  assert(tun_stop()==1 && tun.draining && !tun.original_hold_until && !quiesces);
+ assert(!tun.cached_count && freed[tun.cached_buffers[0]]==1 && tun.capture_alloc_unused==1);
  assert(drain_irqs==1);drain_irqs=0;tun.hold.pending=0;
  assert(!product_vpn_tun_complete_from_graph(&io,index+1,&c));
  assert(!product_vpn_tun_complete_from_graph(&owner_vm,index,&c));

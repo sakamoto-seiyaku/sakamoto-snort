@@ -81,6 +81,51 @@ static void expire_during_turn(void *opaque)
   job->done = 1;
 }
 
+static void progress_job(void *opaque)
+{
+  io_job_t *job = opaque;
+  HevTask *self = hev_task_self();
+  self->progress_ready = 1;
+  unsigned before = io_scans;
+  assert(write(job->write_fd, "x", 1) == 1);
+  for (unsigned i = 0; i < 8; ++i) {
+    hev_task_yield(HEV_TASK_YIELD);
+    assert(io_scans == before);
+  }
+  hev_task_yield(HEV_TASK_YIELD);
+  assert(io_scans > before);
+}
+
+static void progress_checkpoint(HevTaskSystemContext *context)
+{
+  int fds[2];
+  assert(!pipe(fds));
+  io_job_t io = {fds[0], fds[1], 0};
+  HevTask *reader = hev_task_new(32768), *busy = hev_task_new(32768);
+  assert(reader && busy);
+  hev_task_run(reader, reader_job, &io);
+  assert(hev_task_system_step(1, 200000) == 1);
+  hev_task_run(busy, progress_job, &io);
+  context->progress_until_ns = UINT64_MAX;
+  assert(hev_task_system_step(16, 200000) == 11 && io.done);
+  close(fds[0]);
+  close(fds[1]);
+
+  /* Even one eligible task must poll immediately when a timer expires. */
+  job_t timer = {0}, work = {0};
+  HevTask *sleeper = hev_task_new(32768);
+  assert(sleeper);
+  hev_task_run(sleeper, timer_job, &timer);
+  assert(hev_task_system_step(1, 200000) == 1);
+  busy = hev_task_new(32768);
+  assert(busy);
+  busy->progress_ready = 1;
+  hev_task_run(busy, expire_during_turn, &work);
+  context->progress_until_ns = UINT64_MAX;
+  assert(hev_task_system_step(8, 200000) == 3 && work.done && timer.done);
+  context->progress_until_ns = 0;
+}
+
 static void full_reactor(HevTaskSystemContext *context)
 {
   enum { READERS = 65 }; /* Two full 32-event batches and a trailing edge. */
@@ -183,6 +228,7 @@ int main (void)
   assert(io_scans - scans_before == 2);
   assert(hev_task_system_step(16, 200000) == 14 && slow.done && queued.done);
   full_reactor(context);
+  progress_checkpoint(context);
   /* The external path still consumes real fd readiness. */
   int fds[2]; assert(!pipe(fds));
   io_job_t io = {fds[0], fds[1], 0};

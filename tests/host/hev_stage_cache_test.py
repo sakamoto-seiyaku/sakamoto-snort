@@ -115,7 +115,7 @@ check_experiments()
 patches = ROOT / 'third_party/hev/patches'
 series = json.loads((patches / 'series.json').read_text())
 start = next(i for i, entry in enumerate(series) if entry['file'] == '0020-bounded-fin-retry.patch')
-for number in range(21, 30):
+for number in range(21, 33):
     entry = series[start + number - 20]
     assert entry['file'].startswith(f'{number:04d}-')
     assert hashlib.sha256((patches / entry['file']).read_bytes()).hexdigest() == entry['sha256']

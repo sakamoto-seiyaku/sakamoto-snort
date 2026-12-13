@@ -120,6 +120,16 @@ final class RuntimeDebugFaultHooks {
                     Log.isLoggable("SakamotoNoPressureDrain", Log.DEBUG) ? "0" : "1");
             builder.environment().put("SAKAMOTO_PRODUCT_VPN_UDP_GRO",
                     Log.isLoggable("SakamotoNoUdpGro", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HEV_MULTI_MSS_WRITE",
+                    Log.isLoggable("SakamotoSingleMssWrite", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HEV_ACK_REACTOR",
+                    Log.isLoggable("SakamotoLegacyReactor", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_WINDOW_CREDIT",
+                    Log.isLoggable("SakamotoPerPktCredit", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE",
+                    Log.isLoggable("SakamotoNoCaptureBufCache", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT",
+                    Log.isLoggable("SakamotoUnifiedLut", Log.DEBUG) ? "0" : "1");
             String weights = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
             if (!builder.environment().containsKey(weights)) {
                 // The dedicated TUN worker is not a flow owner.

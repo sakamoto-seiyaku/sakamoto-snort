@@ -118,7 +118,7 @@ prefix += "".join(function(name, graph) for name in (
     "product_packet_graph_handoff_credits", "product_packet_graph_primary_pressure",
     "product_packet_graph_primary_reject_mask",
     "product_packet_graph_primary_credit_available", "product_packet_graph_primary_zero_configured",
-    "product_handoff_credit_reserve", "product_handoff_credit_release",
+    "product_handoff_credit_take_up_to", "product_handoff_credit_reserve", "product_handoff_credit_release",
     "product_primary_credit_notify", "product_primary_credit_returned"))
 prefix += r'''
 enum { TEST_BUFFERS = TUN_PENDING + TUN_CAPTURE_BUDGET };
@@ -180,7 +180,7 @@ static void product_packet_graph_retry_admit(vlib_main_t *main, vlib_node_runtim
   assert(!"unexpected backlog");
 }
 static void dequeue(unsigned count) {
-  for (unsigned i=0; i<count; ++i) product_primary_credit_returned(&product_packet_graph_main, 0);
+  for (unsigned i=0; i<count; ++i) product_primary_credit_returned(&product_packet_graph_main, 0,1);
 }
 static void file_update(clib_file_t *file, int action) {
   assert(file == &subscription);
@@ -239,6 +239,9 @@ static const sakamoto_product_network_snapshot_t *product_network_snapshot_curre
   static const sakamoto_product_network_snapshot_t snapshot = {0}; return &snapshot;
 }
 static u64 product_packet_graph_trace_limit(void) { return 0; }
+static void clib_file_del_by_index(void *main, u32 index) {
+  assert(main == &file_main && index != ~0U);
+}
 static unsigned graph_starts, return_inits, listener_adds, snapshot_starts, driver_starts;
 static int product_vpn_tun_enabled(void) { return 1; }
 static u32 vlib_num_workers(void) { return 3; }
@@ -263,7 +266,9 @@ static int fake_unlink(const char *path) { assert(path && *path);return 0; }
 #define close fake_close
 #define unlink fake_unlink
 static int product_packet_graph_start_external(vlib_main_t *main,u64 generation,product_adapter_obligation_kind_t kind) {
-  assert(main==&vm && generation && kind==PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);++graph_starts;return 1;
+  assert(main==&vm && generation && kind==PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  product_packet_graph_main.generation=generation;
+  ++graph_starts;return 1;
 }
 static void product_packet_graph_stop_external(vlib_main_t *main) { assert(main==&vm); }
 static int product_vpn_flow_stack_driver_start(vlib_main_t *main,u64 generation) {
@@ -374,14 +379,20 @@ static void audit(unsigned captured, unsigned delivered) {
   assert(tun.captured == captured && reads == captured && tun.submitted == delivered);
   assert(tun.capture.count == delivered && submit_count == delivered);
   assert(tun.capture_alloc_calls==alloc_calls && tun.capture_alloc_buffers==allocated);
-  assert(tun.capture_alloc_unused==allocated-captured);
+  assert(tun.capture_alloc_unused + tun.cached_count == allocated - captured);
+  assert(tun.cached_count <= sizeof(tun.cached_buffers) / sizeof(tun.cached_buffers[0]));
+  for (unsigned i=0; i<tun.cached_count; ++i) {
+    unsigned bi = tun.cached_buffers[i];
+    assert(bi<allocated && !freed[bi] && !accepted[bi] && !successful_read[bi]);
+    for (unsigned j=0; j<i; ++j) assert(tun.cached_buffers[j]!=bi);
+  }
   unsigned ledger = 0, released = 0;
   for (unsigned i = 0; i < allocated; ++i) {
     assert(!(accepted[i] && freed[i])); released += freed[i];
     assert(attempts[i] == !!successful_read[i]);
   }
   for (unsigned i = 0; i < TUN_PENDING; ++i) ledger += tun.capture.slots[i].token != 0;
-  assert(ledger == delivered && released == allocated - delivered);
+  assert(ledger == delivered && released + tun.cached_count == allocated - delivered);
 }
 static void generation_defaults(void) {
   reset(1,0); tun.enabled=0;
@@ -389,15 +400,16 @@ static void generation_defaults(void) {
   assert(setenv("SAKAMOTO_PRODUCT_OWNER_COUNT","2",1)==0);
   assert(setenv("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID","3",1)==0);
   const char *arms[] = {"SAKAMOTO_PRODUCT_VPN_OWNER_LOCAL_RETURN",
-    "SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD", "SAKAMOTO_PRODUCT_VPN_ADAPTIVE_ALLOC"};
-  for(unsigned i=0;i<3;i++) assert(!unsetenv(arms[i]));
+    "SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD", "SAKAMOTO_PRODUCT_VPN_ADAPTIVE_ALLOC",
+    "SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE"};
+  for(unsigned i=0;i<4;i++) assert(!unsetenv(arms[i]));
   assert(product_vpn_tun_start(&vm,9001));
-  assert(tun.adaptive_alloc && tun.admit_hold && tun.owner_local_return && tun.start_quantum==1);
-  for(unsigned i=0;i<3;i++) {
+  assert(tun.capture_buf_cache && tun.adaptive_alloc && tun.admit_hold && tun.owner_local_return && tun.start_quantum==1);
+  for(unsigned i=0;i<4;i++) {
     assert(!setenv(arms[i],"0",1));
-    for(unsigned j=0;j<3;j++) assert(tun_option(arms[j])==(j>i));
+    for(unsigned j=0;j<4;j++) assert(tun_option(arms[j])==(j>i));
   }
-  assert(tun.adaptive_alloc && tun.admit_hold && tun.owner_local_return);
+  assert(tun.capture_buf_cache && tun.adaptive_alloc && tun.admit_hold && tun.owner_local_return);
   assert(tun.capture_batch_limit==64 && tun.generation==9001 && tun.enabled);
   assert(graph_starts==1 && driver_starts==1 && snapshot_starts==1 && listener_adds==1 && return_inits==2);
   unformat_input_t scalar={.value=1,.valid=1};
@@ -408,11 +420,14 @@ static void generation_defaults(void) {
   tun.enabled=0;
   returns[0].next_token=17; returns[0].sequence_exhausted=1;
   assert(product_vpn_tun_start(&vm,9002));
-  assert(!tun.adaptive_alloc && !tun.admit_hold && !tun.owner_local_return);
+  assert(!tun.capture_buf_cache && !tun.adaptive_alloc && !tun.admit_hold && !tun.owner_local_return);
   assert(tun.capture_batch_limit==64 && tun.generation==9002);
   assert(graph_starts==2 && driver_starts==2 && snapshot_starts==2 && listener_adds==2 && return_inits==4);
   for(unsigned i=0;i<2;i++)assert(returns[i].stamps.generation==9002 && returns[i].credit.generation==9002);
   assert(!returns[0].next_token && !returns[0].sequence_exhausted);
+  callback(); callback(); audit(0,0);
+  assert(alloc_calls==2 && free_calls==2 && !tun.cached_count);
+  assert(!unsetenv("SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE"));
 }
 static void n1(unsigned limit, unsigned count, u32 available) {
   reset(limit, count);
@@ -474,11 +489,24 @@ static void recovery_watermark(void) {
       callback(); audit(expected,expected);
     }
   }
+  /* FIFO recovers below the capture threshold. Jump past 32, then to
+   * full after a new arm. Neither edge may require an exact +1. */
+  n1(64,0,0); tun.primary_waiting=1|TUN_WAIT_CAPTURE;
+  product_primary_credit_returned(g,0,5);
+  assert(interrupts==1 && tun.primary_waiting==TUN_WAIT_CAPTURE);
+  product_primary_credit_returned(g,0,30);
+  assert(interrupts==2 && !tun.primary_waiting && g->handoff_credits[0]==35);
+  tun.primary_waiting=TUN_WAIT_CAPTURE;
+  product_primary_credit_returned(g,0,13);
+  assert(interrupts==3 && !tun.primary_waiting && !g->lifecycle_handoffs);
+  n1(64,0,0); tun.primary_waiting=1|TUN_WAIT_CAPTURE;
+  product_primary_credit_returned(g,0,48);
+  assert(interrupts==1 && !tun.primary_waiting && !g->lifecycle_handoffs);
   /* Multi-owner reopens on the first credit of ANY shard. */
   reset(64,4); g->handoff_credits[0]=g->handoff_credits[1]=0;
   g->lifecycle_handoffs=96; callback();
   assert(tun.primary_waiting && !allocated && pauses==1);
-  product_primary_credit_returned(g,1);
+  product_primary_credit_returned(g,1,1);
   assert(interrupts==1 && !tun.primary_waiting);
   product_vpn_tun_credit_node_fn(&vm,0,0);
   callback(); audit(1,1);
@@ -518,7 +546,7 @@ static void multi_pressure(void) {
   g->lifecycle_handoffs=192;
   callback(); audit(35,35);
   assert(tun.primary_waiting && !primary_scheduled && !scheduled && pauses==1);
-  product_primary_credit_returned(g,2);
+  product_primary_credit_returned(g,2,1);
   assert(interrupts==1 && !tun.primary_waiting);
   product_vpn_tun_credit_node_fn(&vm,0,0);
   callback(); audit(36,36);
@@ -752,6 +780,49 @@ static void blocked_reads(void) {
   scheduled=0; product_vpn_tun_buffer_retry_node_fn(&vm,0,0);
   assert(adds==2 && tun.resume_without_progress==1); callback(); audit(3,3);
 }
+static void cached_probes(void) {
+  reset(64,0);
+  tun.capture_buf_cache=tun_option("SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE");
+  tun.adaptive_alloc=1; tun.start_quantum=4; tun.last_read_count=8;
+  callback(); audit(0,0);
+  assert(tun.cached_count==4 && allocated==4);
+  for(unsigned i=0;i<32;++i) callback();
+  assert(tun.capture_alloc_attempts==33 && alloc_calls==1 && !free_calls);
+  assert(!tun.capture_alloc_unused && tun.cached_count==4);
+  fail_read_at=0; read_error=EINTR;
+  callback(); audit(0,0);
+  assert(!tun.errors && tun.cached_count==4 && alloc_calls==1);
+  fail_read_at=UINT32_MAX; input_count=2;
+  tun.fault_capture_alloc_at=tun.capture_alloc_attempts+2;
+  callback(); audit(1,1);
+  assert(!tun.fault_capture_alloc_at && tun.capture_alloc_attempts==36);
+  assert(scheduled && tun.capture_alloc_failures==1 && tun.cached_count==3);
+  scheduled=0; product_vpn_tun_buffer_retry_node_fn(&vm,0,0);
+  callback(); audit(2,2);
+  assert(tun.cached_count==2 && alloc_calls==1 && !free_calls);
+  tun_capture_cache_drain(&vm); audit(2,2);
+  assert(!tun.cached_count && free_last==2 && tun.capture_alloc_unused==2);
+
+  /* One index is in the current probe; the rest still reside in the cache. */
+  for(unsigned mode=0;mode<4;++mode) {
+    reset(64,0); tun.capture_buf_cache=1; tun.last_read_count=16;
+    callback(); audit(0,0);
+    assert(tun.cached_count==16 && !free_calls);
+    if(mode==3) {
+      strcpy(tun.path,"/tmp/capture-test");
+      assert(!tun_exit(&vm));
+    } else {
+      fail_read_at=0; read_eof=mode==0; read_error=EIO;
+      if(mode==2) tun.capture.last_token=INT64_MAX;
+      callback(); assert(tun.draining && tun.errors==1);
+    }
+    audit(0,0);
+    assert(!tun.cached_count && tun.capture_alloc_unused==16 && alloc_calls==1);
+    for(unsigned i=0;i<allocated;++i) assert(freed[i]==1);
+  }
+  puts("PASS EAGAIN/EINTR reuse, cached allocation fault ordinals, EOF/EIO/token exhaustion and exit drain");
+}
+
 static void adaptive_chunks(void) {
   reset(64,64); tun.adaptive_alloc=1; tun.start_quantum=1;
   tun.last_read_count=8; /* Prior non-sparse burst ended on EAGAIN. */
@@ -782,6 +853,7 @@ static void adaptive_chunks(void) {
 }
 int main(void) {
   generation_defaults();
+  cached_probes();
   adaptive_chunks();
   reset(64,64); tun.admit_hold=1;
   product_packet_graph_main.handoff_credits[0]=0;
@@ -880,7 +952,8 @@ pressure = "".join(function(name) for name in (
 for node in ("product_vpn_tun_buffer_retry_node", "product_vpn_tun_credit_node",
              "product_vpn_tun_primary_retry_node"):
     pressure += source[source.index(f"VLIB_NODE_FN({node})"):source.index(f"VLIB_REGISTER_NODE({node})")]
-assert "product_primary_credit_returned (graph, metadata.expected_owner)" in graph
+assert "product_primary_received (graph, metadata.expected_owner, 1)" in graph
+assert "if (received) product_primary_received (graph, worker, received);" in graph
 owner_release = function("product_primary_credit_notify", graph)
 assert "product_vpn_tun_primary_watermark (capacity)" in owner_release
 assert "previous < watermark && updated >= watermark" in owner_release
@@ -918,6 +991,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-vpn-capture-") as temporary:
     directory = Path(temporary)
     c_source, executable = directory / "capture.c", directory / "capture"
     c_source.write_text(prefix + header[item_begin:item_end] + dependencies + pressure
+                        + function("tun_capture_cache_drain") + function("tun_exit")
                         + function("tun_submit_captured") + function("tun_read_ready")
                         + function("tun_capture_batch_cli") + function("product_vpn_tun_start") + suffix)
     for mode in (0, 1):

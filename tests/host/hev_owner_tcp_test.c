@@ -36,6 +36,28 @@ _Static_assert(MEMP_MEM_MALLOC || MEMP_NUM_TCP_SEG >= TCP_SND_QUEUELEN,
 #endif
 static unsigned blocked_writes;
 static int backpressure;
+static int multi_enabled(void)
+{
+  const char *arm = getenv("SAKAMOTO_PRODUCT_HEV_MULTI_MSS_WRITE");
+  return !arm || strcmp(arm, "0");
+}
+
+/* Observe the real no-copy calls, including rollbacks under pbuf pressure. */
+typedef struct { const void *data; u16_t len; u8_t flags; err_t result; } write_call_t;
+static struct {
+  unsigned enabled, calls;
+  write_call_t call[COMMIT_MSS + 2];
+} writes;
+err_t __real_tcp_write(struct tcp_pcb *, const void *, u16_t, u8_t);
+err_t __wrap_tcp_write(struct tcp_pcb *pcb, const void *data, u16_t len, u8_t flags)
+{
+  err_t result = __real_tcp_write(pcb, data, len, flags);
+  if (writes.enabled) {
+    assert(writes.calls < COMMIT_MSS + 2);
+    writes.call[writes.calls++] = (write_call_t){data, len, flags, result};
+  }
+  return result;
+}
 
 /* Test-only syscall observation: execute the real kernel sendmsg, without
  * changing the Product splice implementation or substituting its result. */
@@ -60,8 +82,9 @@ typedef struct {
   int unreachable;
   unsigned other_outputs;
   int hold_ack, ack_released;
-  unsigned scale, zero_after;
+  unsigned scale, zero_after, queue_full_ring;
   struct tcp_pcb *window_pcb;
+  hev_lwip_context_t *lwip;
   unsigned held_acks;
   unsigned queued_at_ack_release;
   uint64_t ack_release_after, resumed_deadline;
@@ -102,6 +125,10 @@ static int broker(void *opaque, uint64_t generation, uint64_t session, int fd)
   assert(generation == f->generation && session && !f->broker_pending);
   assert(getpeername(fd, (struct sockaddr *)&address, &size) == -1 && errno == ENOTCONN);
   assert(fcntl(fd, F_GETFL) & O_NONBLOCK);
+  if (f->queue_full_ring) {
+    int bytes = 2 * TCP_SND_BUF;
+    assert(!setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)));
+  }
   if (backpressure) {
     int bytes = 4096;
     assert(!setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)));
@@ -169,8 +196,10 @@ static void trace(void *opaque, const hev_owner_event_t *event)
   if (getenv("HEV_TCP_TRACE"))
     fprintf(stderr, "owner=%d event=%s session=%llu bytes=%zu result=%d kind=%u\n", f->index,
       event->event, (unsigned long long)event->session, event->bytes, event->result, event->kind);
-  if (f->scale && !strcmp(event->event, "tcp_pcb_created"))
+  if (f->scale && !strcmp(event->event, "tcp_pcb_created")) {
+    f->lwip = hev_lwip_context_current();
     f->window_pcb = (struct tcp_pcb *)event->object;
+  }
   if (!strcmp(event->event, "tcp_pcb_destroyed")) {
     f->window_pcb = NULL;
     ++f->destroyed;
@@ -484,6 +513,8 @@ static void churn_fin_backlog(churn_t *c)
    * older FINs compete for the single zero-hint retry slot. */
   assert(!churn_credit && hev_owner_snapshot(c->raw.owner).tcp_last_ack == 1024);
   for (unsigned i = 0; i < 12; ++i) churn_slow_tick(c, 1);
+  /* Neither fast nor slow active scans should see these 1,024 held FINs. */
+  assert(!c->lwip->tcp_active);
   uint64_t deferred = c->lwip->fin_retry_deferred;
   assert(churn_slow_tick(c, 1) == 1);
   assert(c->lwip->fin_retry_deferred - deferred >= 1000);
@@ -1037,7 +1068,9 @@ static void scaled_window(int family)
   inject(f, 16, f->send_seq, 0, 0);
   assert(pcb->snd_buf == TCP_SND_BUF && !pcb->unacked && !pcb->unsent);
   hev_owner_snapshot_t s = hev_owner_snapshot(f->owner);
-  assert(s.tcp_commit_max >= (COMMIT_MSS < 3 ? COMMIT_MSS : 3));
+  if (multi_enabled() && COMMIT_MSS > 1)
+    assert(hev_owner_tcp_writes(f->owner).multi_mss_commits && s.tcp_commits * CLIENT_MSS < s.tcp_commit_bytes);
+  else assert(s.tcp_commit_max >= (COMMIT_MSS < 3 ? COMMIT_MSS : 3));
   assert(s.tcp_commit_max <= COMMIT_MSS + 1 && s.tcp_output_calls < s.tcp_rx_rounds);
   assert(s.tcp_wait_sndbuf_zero_ns && s.tcp_wait_ring_full_ns);
   assert(!s.ref_live && !s.tcp_write_blocked && !s.fault_count);
@@ -1153,11 +1186,237 @@ static void credit_case(int family, int cancel, int separate_ack)
   free(f);
 }
 
+/* Queue an exact read before dispatch, so the two A/B arms see identical
+ * bytes regardless of how the kernel segments loopback writes. */
+static void queue_download(fixture_t *f, int peer, unsigned length)
+{
+  uint8_t *bytes = malloc(length);
+  assert(bytes);
+  /* The short tail before a wrap may still be unsent due to Nagle. */
+  size_t offset = hev_owner_snapshot(f->owner).tcp_commit_bytes;
+  for (unsigned i = 0; i < length; ++i) bytes[i] = data_byte(f, offset + i);
+  assert(send(peer, bytes, length, MSG_NOSIGNAL) == (ssize_t)length);
+  free(bytes);
+  uint64_t deadline = millis() + 1000;
+  for (;;) {
+    int queued;
+    assert(!ioctl(f->fd, FIONREAD, &queued));
+    if ((unsigned)queued == length) break;
+    assert(millis() < deadline);
+    usleep(100);
+  }
+}
+
+static void progress_case(int multi, int reactor)
+{
+  const char *write_arm = "SAKAMOTO_PRODUCT_HEV_MULTI_MSS_WRITE";
+  const char *poll_arm = "SAKAMOTO_PRODUCT_HEV_ACK_REACTOR";
+  assert(!(multi ? unsetenv(write_arm) : setenv(write_arm, "0", 1)));
+  assert(!(reactor ? unsetenv(poll_arm) : setenv(poll_arm, "0", 1)));
+  fixture_t *f = calloc(1, sizeof(*f));
+  assert(f);
+  f->family = 4;
+  f->generation = 24800;
+  f->scale = 3;
+  f->queue_full_ring = 1;
+  int server = endpoint(4, &f->port);
+  hev_owner_config_t config = {.generation = f->generation, .max_sessions = 1,
+    .max_input_packets = 64, .max_pbufs = 512, .max_packet_bytes = MTU,
+    .task_stack_bytes = 65536, .broker_timeout_ms = 1000, .udp_idle_timeout_ms = 1000,
+    .output = output, .broker = broker, .trace = trace, .opaque = f};
+  f->owner = hev_owner_create(&config);
+  assert(f->owner);
+  inject(f, 2, 100000, 0, 0);
+  while (!f->connects) tick(f);
+  int peer = accept4(server, NULL, NULL, SOCK_CLOEXEC);
+  assert(peer >= 0);
+  download(f, peer, 2 * TCP_SND_BUF, 0);
+  assert(!hev_owner_step(f->owner, 32, 10000).runnable);
+  assert(f->window_pcb->cwnd >= TCP_SND_BUF);
+
+  unsigned budget = COMMIT_MSS * CLIENT_MSS;
+  if (budget > TCP_SND_BUF / 2) budget = TCP_SND_BUF / 2;
+  if (multi && budget > CLIENT_MSS) {
+    /* Real pbuf limit: one header and one ROM reference fit, two do not.
+     * The retried prefix is sent now; only the ACK frees its ring bytes. */
+    queue_download(f, peer, budget);
+    f->lwip->max_pbufs = 3;
+    writes.calls = 0;
+    writes.enabled = 1;
+    assert(hev_owner_step(f->owner, 1, 10000).quanta == 1);
+    writes.enabled = 0;
+    f->lwip->max_pbufs = config.max_pbufs;
+    assert(writes.calls == 3 && writes.call[0].result == ERR_MEM);
+    assert(writes.call[1].data == writes.call[0].data && writes.call[1].len == CLIENT_MSS);
+    assert(writes.call[1].result == ERR_OK && writes.call[2].result == ERR_MEM);
+    assert(hev_owner_tcp_writes(f->owner).multi_mss_fallback == 1);
+    assert(hev_owner_snapshot(f->owner).ref_live == 1 && f->head != f->tail);
+    assert(f->packets[f->head % QUEUE].bytes[33] & TCP_PSH);
+    unsigned end = f->received + budget;
+    consume(f);
+    while (f->received != end) tick(f);
+    assert(!hev_owner_step(f->owner, 32, 10000).runnable);
+  }
+
+  /* Keep the last ROM segment live across a wrap. The first call can
+   * only reference 17 bytes; all remaining calls start in the prefix. */
+  f->hold_ack = 1;
+  f->held_ack_seq = f->receive_seq;
+  download(f, peer, TCP_SND_BUF - 17, 1);
+  f->held_ack_seq = f->receive_seq - 1;
+  inject(f, 16, f->send_seq, 0, 0);
+  assert(hev_owner_snapshot(f->owner).ref_live);
+  queue_download(f, peer, budget);
+  writes.calls = 0;
+  writes.enabled = 1;
+  assert(hev_owner_step(f->owner, 1, 10000).quanta == 1);
+  writes.enabled = 0;
+  assert(writes.calls >= 2 && writes.call[0].len == 17);
+  assert((const uint8_t *)writes.call[1].data + TCP_SND_BUF - 17 == writes.call[0].data);
+  unsigned remaining = budget;
+  for (unsigned i = 0; i < writes.calls; ++i) {
+    unsigned limit = i ? (multi ? 6 : 1) * CLIENT_MSS : 17;
+    assert(writes.call[i].len == (remaining < limit ? remaining : limit));
+    assert(writes.call[i].result == ERR_OK);
+    remaining -= writes.call[i].len;
+    assert(writes.call[i].flags == (multi && remaining ? TCP_WRITE_FLAG_MORE : 0));
+  }
+  assert(!remaining);
+  f->hold_ack = 0;
+  consume(f);
+  inject(f, 16, f->send_seq, 0, 0);
+  consume(f);
+  assert(!hev_owner_step(f->owner, 32, 10000).runnable);
+  assert(f->window_pcb->snd_buf == TCP_SND_BUF);
+
+  /* Saturate once, then release one full ring per real cumulative ACK.
+   * No fd edges are needed while the peer keeps the socket readable. */
+  f->hold_ack = 1;
+  f->held_ack_seq = f->receive_seq;
+  download(f, peer, TCP_SND_BUF, 1);
+  assert(!hev_owner_step(f->owner, 32, 10000).runnable);
+  hev_owner_snapshot_t before = hev_owner_snapshot(f->owner);
+  enum { ROUNDS = 12 };
+  unsigned turn_bytes = COMMIT_MSS * CLIENT_MSS;
+  unsigned turns = (TCP_SND_BUF + turn_bytes - 1) / turn_bytes;
+  for (unsigned i = 0; i < ROUNDS; ++i) {
+    assert(!f->window_pcb->snd_buf && !f->window_pcb->unsent);
+    queue_download(f, peer, TCP_SND_BUF);
+    f->held_ack_seq = f->receive_seq;
+    inject(f, 16, f->send_seq, 0, 0);
+    unsigned end = f->received + TCP_SND_BUF;
+    for (unsigned n = 0; n < turns; ++n) {
+      hev_owner_step_result_t step = hev_owner_step(f->owner, 1, 10000);
+      assert(step.quanta == 1 && !!step.runnable == (n + 1 < turns));
+    }
+    consume(f);
+    assert(f->received == end);
+  }
+  hev_owner_snapshot_t after = hev_owner_snapshot(f->owner);
+  uint64_t polls = after.scheduler_io_polls - before.scheduler_io_polls;
+  uint64_t events = after.scheduler_io_events - before.scheduler_io_events;
+  uint64_t calls = after.tcp_commits - before.tcp_commits;
+  unsigned scalar = ROUNDS * ((TCP_SND_BUF + CLIENT_MSS - 1) / CLIENT_MSS);
+  printf("multi=%d reactor=%d bytes=%u commits=%llu polls=%llu events=%llu ACKs=%llu\n",
+    multi, reactor, ROUNDS * TCP_SND_BUF, (unsigned long long)calls,
+    (unsigned long long)polls, (unsigned long long)events,
+    (unsigned long long)(after.tcp_resume_rounds[2] - before.tcp_resume_rounds[2]));
+  assert(after.tcp_resume_rounds[2] - before.tcp_resume_rounds[2] == ROUNDS);
+  assert(after.tcp_commit_bytes - before.tcp_commit_bytes == ROUNDS * TCP_SND_BUF);
+  assert(after.tcp_read_calls - before.tcp_read_calls == ROUNDS);
+  if (!multi || COMMIT_MSS == 1) {
+    assert(calls == scalar && !hev_owner_tcp_writes(f->owner).multi_mss_commits);
+  } else {
+    unsigned spans = 0;
+    for (unsigned n = 0; n < TCP_SND_BUF; n += turn_bytes) {
+      unsigned bytes = LWIP_MIN(turn_bytes, TCP_SND_BUF - n);
+      spans += (bytes + 6 * CLIENT_MSS - 1) / (6 * CLIENT_MSS);
+    }
+    assert(calls == ROUNDS * spans);
+    if (COMMIT_MSS >= 4 && turns >= 4) assert(calls * 5 <= scalar * 2);
+  }
+  assert(polls >= ROUNDS && !events);
+  if (reactor) {
+    /* A narrow ring may fill in one quantum, leaving no continuation. */
+    if (turns > 1) assert(polls <= ROUNDS * turns);
+  }
+  else assert(polls == 2 * ROUNDS * turns);
+
+  /* EAGAIN must rearm POLLIN. The external driver can sleep to the TCP
+   * deadline and wake again on a later data edge, then see a separate EOF. */
+  f->hold_ack = 0;
+  inject(f, 16, f->send_seq, 0, 0);
+  hev_owner_step_result_t idle = hev_owner_step(f->owner, 32, 10000);
+  assert(!idle.runnable && idle.timeout_ms >= 0 && idle.timeout_ms <= TCP_TMR_INTERVAL);
+  assert(hev_owner_snapshot(f->owner).tcp_read_eagain > after.tcp_read_eagain);
+  struct pollfd poller = {hev_owner_poll_fd(f->owner), POLLIN, 0};
+  unsigned stamp = f->lwip->tcp_timer_count;
+  assert(!poll(&poller, 1, idle.timeout_ms + 1));
+  assert(!hev_owner_step(f->owner, 32, 10000).runnable);
+  assert(f->lwip->tcp_timer_count != stamp);
+  queue_download(f, peer, 73);
+  assert(poll(&poller, 1, 1000) == 1);
+  unsigned end = f->received + 73;
+  tick(f);
+  assert(f->received == end);
+  inject(f, 17, f->send_seq, 0, 0);
+  ++f->send_seq;
+  f->fin_sent = 1;
+  tick(f);
+  char byte;
+  assert(!recv(peer, &byte, 1, 0));
+  assert(!shutdown(peer, SHUT_WR));
+  f->hold_ack = 1;
+  f->held_ack_seq = f->receive_seq;
+  while (!f->fins) tick(f);
+  /* With only a parked FIN left, the driver still needs a deadline. An
+   * ACK one byte short cannot release either the tuple or the FIN. */
+  hev_lwip_context_t *previous = hev_lwip_context_bind(f->lwip);
+  tcp_slowtmr();
+  hev_lwip_context_bind(previous);
+  assert(!f->lwip->tcp_active && !f->lwip->tcp_timewait);
+  idle = hev_owner_step(f->owner, 32, 10000);
+  assert(!idle.runnable && idle.timeout_ms >= 0);
+  assert(hev_owner_snapshot(f->owner).tcp_fin_unacked == 1);
+  inject(f, 16, f->send_seq, 0, 0);
+  assert(!f->destroyed && hev_owner_snapshot(f->owner).tcp_last_ack == 1);
+  previous = hev_lwip_context_bind(f->lwip);
+  tcp_slowtmr();
+  hev_lwip_context_bind(previous);
+  assert(!f->lwip->tcp_active);
+  if (multi && !reactor) {
+    /* Exercise shutdown with neither an active nor TIME_WAIT list head. */
+    hev_owner_quiesce(f->owner);
+    tick(f);
+    assert(hev_owner_snapshot(f->owner).stopped);
+  } else {
+    f->hold_ack = 0;
+    inject(f, 16, f->send_seq, 0, 0);
+    assert(!hev_owner_snapshot(f->owner).tcp_detached && f->destroyed == 1);
+    hev_owner_quiesce(f->owner);
+    tick(f);
+  }
+  hev_owner_snapshot_t done = hev_owner_snapshot(f->owner);
+  assert(done.tcp_read_eof == 1 && !done.tcp_detached && !done.ref_live && !f->rsts);
+  assert(done.tcp_commit_bytes == f->received && f->destroyed == 1);
+  assert(!hev_owner_destroy(f->owner));
+  close(peer);
+  close(server);
+  free(f);
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
   alarm(25);
   int family = argc > 1 && !strcmp(argv[1], "ipv6") ? 6 : 4;
+  if (argc > 2 && !strcmp(argv[2], "progress")) {
+    assert(!setenv("SAKAMOTO_PRODUCT_VPN_TCP_ACK_SCHED", "1", 1));
+    progress_case(0, 0);
+    progress_case(1, 0);
+    progress_case(1, 1);
+    return 0;
+  }
   if (argc > 2 && !strcmp(argv[2], "credit")) {
     for (int cancel = 0; cancel < 3; ++cancel) credit_case(family, cancel, 0);
     credit_case(family, 0, 1);
@@ -1401,9 +1660,14 @@ int main(int argc, char **argv)
       /* Configured byte budget, plus at most one split at the ring boundary. */
       assert(s.tcp_commit_max <= COMMIT_MSS + 1 && s.tcp_output_calls <= s.tcp_rx_rounds);
       unsigned chunks = (4096U + CLIENT_MSS - 1) / CLIENT_MSS;
-      if (!pressure && !reset && !remote_fin && !underlay)
-        assert(s.tcp_commit_max >= (chunks < COMMIT_MSS ? chunks : COMMIT_MSS));
-      if (hold_ack && COMMIT_MSS >= 2) assert(s.tcp_commit_max >= 2);
+      if (multi_enabled() && COMMIT_MSS > 1) {
+        if (hold_ack || (chunks > 1 && !pressure && !reset && !remote_fin && !underlay))
+          assert(hev_owner_tcp_writes(f->owner).multi_mss_commits);
+      } else {
+        if (!pressure && !reset && !remote_fin && !underlay)
+          assert(s.tcp_commit_max >= (chunks < COMMIT_MSS ? chunks : COMMIT_MSS));
+        if (hold_ack && COMMIT_MSS >= 2) assert(s.tcp_commit_max >= 2);
+      }
       printf("TCP%d owner=%d rx_rounds=%llu read_calls=%llu read_blocked=%llu commits=%llu bytes=%llu max_commits=%llu output_calls=%llu\n",
         family, i, (unsigned long long)s.tcp_rx_rounds,
         (unsigned long long)s.tcp_read_calls, (unsigned long long)s.tcp_read_blocked,

@@ -84,7 +84,42 @@ product_batch_flow_prefetch (vlib_main_t *vm, vlib_buffer_t **buffers,
 }
 
 static void
-product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
+product_primary_batch_reject (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
+  product_buffer_metadata_t *metadata, product_packet_processing_bypass_reason_t reason)
+{
+  vlib_buffer_t *buffer = vlib_get_buffer (vm, bi);
+  metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
+  product_packet_lease_t lease;
+  product_lease_from_metadata (metadata, buffer, &lease);
+  if (product_packet_bypass_primary_capacity (&lease, reason) != PRODUCT_PACKET_OK)
+    {
+      lease.terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+      lease.terminal_count = 1;
+      lease.runtime_drop_reason = PRODUCT_PACKET_DROP_PRIMARY_HANDOFF_CONGESTION;
+    }
+  product_metadata_set_terminal_intent (metadata, lease.terminal_intent);
+  metadata->runtime_drop_reason = lease.runtime_drop_reason;
+  metadata->processing_bypass_reason = lease.processing_bypass_reason;
+  product_metadata_store (buffer, metadata);
+  if (metadata->state_bits & PRODUCT_META_TRACE)
+    fprintf (stderr, "s210 event=primary_rejected thread=%u buffer=%u token=%llu generation=%llu owner=%u intent=%u reason=%u retained=1 policy_evaluated=0\n",
+      vm->thread_index, bi, (unsigned long long) metadata->origin_obligation_id,
+      (unsigned long long) metadata->generation, metadata->expected_owner,
+      lease.terminal_intent, reason);
+  vlib_buffer_enqueue_to_single_next (vm, node, &bi, PRODUCT_ADMIT_NEXT_TERMINAL, 1);
+}
+
+static void
+product_primary_batch_rollback (product_packet_graph_main_t *graph, u16 owner, u32 count)
+{
+  clib_atomic_fetch_add_relax (&graph->enqueue_reject_by_owner[owner], count);
+  clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, count);
+  __atomic_fetch_add (&graph->primary_rejected, count, __ATOMIC_RELEASE);
+  product_primary_credit_returned (graph, owner, count);
+}
+
+static void
+product_primary_batch_publish (vlib_main_t *vm, vlib_node_runtime_t *node,
                               product_primary_batch_t *batch)
 {
   if (!batch->count) return;
@@ -94,6 +129,8 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
     graph->primary_frame_queue, batch->indices, batch->targets, batch->count, failed);
   u32 n_failed = batch->count - enqueued;
   u8 published[PRODUCT_GRAPH_WORKERS + 1] = {0};
+  u8 accepted[PRODUCT_GRAPH_WORKERS] = {0}, rollback[PRODUCT_GRAPH_WORKERS] = {0};
+  u64 owners = 0;
   product_packet_batch_stats_t *stats = product_packet_batch_counters (vm);
   stats->primary_calls++;
   stats->primary_vectors += enqueued;
@@ -105,9 +142,12 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
       int rejected = 0;
       for (u32 j = 0; j < n_failed; ++j) rejected |= failed[j] == bi;
       product_buffer_metadata_t *metadata = &batch->metadata[i];
+      u16 owner = metadata->expected_owner;
+      if (graph->window_credit) owners |= UINT64_C (1) << owner;
       if (!rejected)
         {
-          clib_atomic_fetch_add_relax (&graph->published_by_owner[metadata->expected_owner], 1);
+          if (graph->window_credit) ++accepted[owner];
+          else clib_atomic_fetch_add_relax (&graph->published_by_owner[owner], 1);
           if (!published[batch->targets[i]])
             { published[batch->targets[i]] = 1; stats->primary_publications++; }
           if (metadata->state_bits & PRODUCT_META_TRACE)
@@ -117,7 +157,6 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
               batch->targets[i]);
           continue; /* Only the local value copy remains available. */
         }
-      vlib_buffer_t *buffer = vlib_get_buffer (vm, bi);
       if (metadata->fragment_bundle_count && (metadata->state_bits & PRODUCT_META_TRACE))
         {
           vlib_handoff_queue_main_t *hqm = vec_elt_at_index (
@@ -129,36 +168,24 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
             graph->primary_frame_queue, batch->targets[i], hq->size,
             (unsigned long long) (hq->tail - hq->head), metadata->fragment_bundle_count);
         }
-      metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
-      product_primary_credit_returned (graph, metadata->expected_owner);
-      clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
-      clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, 1);
-      clib_atomic_fetch_add_relax (&graph->enqueue_reject_by_owner[metadata->expected_owner], 1);
-      product_packet_lease_t lease;
-      product_lease_from_metadata (metadata, buffer, &lease);
-      if (product_packet_bypass_primary_capacity (
-            &lease, PRODUCT_PACKET_BYPASS_PRIMARY_ENQUEUE_REJECTED) != PRODUCT_PACKET_OK)
-        {
-          lease.terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
-          lease.terminal_count = 1;
-          lease.runtime_drop_reason = PRODUCT_PACKET_DROP_PRIMARY_HANDOFF_CONGESTION;
-        }
-      product_metadata_set_terminal_intent (metadata, lease.terminal_intent);
-      metadata->runtime_drop_reason = lease.runtime_drop_reason;
-      metadata->processing_bypass_reason = lease.processing_bypass_reason;
-      product_metadata_store (buffer, metadata);
-      if (metadata->state_bits & PRODUCT_META_TRACE)
-        fprintf (stderr, "s210 event=primary_rejected thread=%u buffer=%u token=%llu generation=%llu owner=%u intent=%u reason=%u retained=1 policy_evaluated=0\n",
-          vm->thread_index, bi, (unsigned long long) metadata->origin_obligation_id,
-          (unsigned long long) metadata->generation, metadata->expected_owner,
-          lease.terminal_intent, PRODUCT_PACKET_BYPASS_PRIMARY_ENQUEUE_REJECTED);
-      vlib_buffer_enqueue_to_single_next (vm, node, &bi, PRODUCT_ADMIT_NEXT_TERMINAL, 1);
+      if (graph->window_credit) ++rollback[owner];
+      else product_primary_batch_rollback (graph, owner, 1);
+      product_primary_batch_reject (vm, node, bi, metadata,
+                                    PRODUCT_PACKET_BYPASS_PRIMARY_ENQUEUE_REJECTED);
+    }
+  while (owners)
+    {
+      u16 owner = __builtin_ctzll (owners);
+      if (accepted[owner])
+        clib_atomic_fetch_add_relax (&graph->published_by_owner[owner], accepted[owner]);
+      if (rollback[owner]) product_primary_batch_rollback (graph, owner, rollback[owner]);
+      owners &= owners - 1;
     }
   batch->count = 0;
 }
 
 static void
-product_primary_batch_stage (vlib_main_t *vm, vlib_node_runtime_t *node,
+product_primary_batch_stage (vlib_main_t *vm,
   product_primary_batch_t *batch, u32 bi, product_buffer_metadata_t *metadata)
 {
   u16 owner = metadata->expected_owner;
@@ -173,14 +200,59 @@ product_primary_batch_stage (vlib_main_t *vm, vlib_node_runtime_t *node,
   metadata->state_bits |= PRODUCT_META_HANDOFF_CREDIT;
   product_metadata_store (vlib_get_buffer (vm, bi), metadata);
   u32 i = batch->count++;
-  batch->indices[i] = bi; batch->targets[i] = target; batch->metadata[i] = *metadata;
+  batch->indices[i] = bi;
+  batch->targets[i] = target;
+  if (metadata != &batch->metadata[i]) batch->metadata[i] = *metadata;
   if (metadata->state_bits & PRODUCT_META_TRACE)
     fprintf (stderr, "s205 event=primary_publish thread=%u buffer=%u token=%llu generation=%llu owner=%u target_thread=%u primary=%u corrective=%u\n",
       vm->thread_index, bi, (unsigned long long) metadata->origin_obligation_id,
       (unsigned long long) metadata->generation, owner, target,
       metadata->primary_handoff_count, metadata->corrective_handoff_count);
-  if (batch->count == PRODUCT_PACKET_BATCH_SIZE)
-    product_primary_batch_flush (vm, node, batch);
+}
+
+/* Count canonical owners, then compact the granted prefixes in place.
+ * VPP's retained enqueue stably partitions by target in one native call.
+ * No packet can spend credit returned after its owner's reservation. */
+static void
+product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
+                             product_primary_batch_t *batch)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  if (batch->count && graph->window_credit)
+    {
+      u8 grants[PRODUCT_GRAPH_WORKERS] = {0};
+      u64 owners = 0;
+      u32 count = batch->count;
+      for (u32 i = 0; i < count; ++i)
+        {
+          u16 owner = batch->metadata[i].expected_owner;
+          ++grants[owner];
+          owners |= UINT64_C (1) << owner;
+        }
+      while (owners)
+        {
+          u16 owner = __builtin_ctzll (owners);
+          grants[owner] = product_primary_queued (vm, owner) ? 0 :
+            product_handoff_credit_take_up_to (graph, owner, grants[owner]);
+          owners &= owners - 1;
+        }
+      batch->count = 0;
+      for (u32 i = 0; i < count; ++i)
+        {
+          product_buffer_metadata_t *metadata = &batch->metadata[i];
+          u16 owner = metadata->expected_owner;
+          u32 bi = batch->indices[i];
+          if (grants[owner])
+            {
+              --grants[owner];
+              product_primary_batch_stage (vm, batch, bi, metadata);
+            }
+          else if (!product_primary_credit_miss (vm, bi, metadata))
+            product_primary_batch_reject (vm, node, bi, metadata,
+                                          PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED);
+        }
+    }
+  product_primary_batch_publish (vm, node, batch);
 }
 
 static int
@@ -190,8 +262,15 @@ product_primary_batch_append (vlib_main_t *vm, vlib_node_runtime_t *node,
 {
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   u16 owner = metadata->expected_owner;
-  if (batch->count == PRODUCT_PACKET_BATCH_SIZE)
-    product_primary_batch_flush (vm, node, batch);
+  if (graph->window_credit)
+    {
+      u32 i = batch->count++;
+      batch->indices[i] = bi;
+      batch->metadata[i] = *metadata;
+      if (batch->count == PRODUCT_PACKET_BATCH_SIZE)
+        product_primary_batch_flush (vm, node, batch);
+      return 1;
+    }
   int queued = product_primary_queued (vm, owner);
   int reserved = !queued && product_handoff_credit_reserve (
     graph, owner, PRODUCT_HANDOFF_PRIMARY, metadata->origin_obligation_id);
@@ -207,7 +286,9 @@ product_primary_batch_append (vlib_main_t *vm, vlib_node_runtime_t *node,
       *reason = PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED;
       return 0;
     }
-  product_primary_batch_stage (vm, node, batch, bi, metadata);
+  product_primary_batch_stage (vm, batch, bi, metadata);
+  if (batch->count == PRODUCT_PACKET_BATCH_SIZE)
+    product_primary_batch_publish (vm, node, batch);
   return 1;
 }
 

@@ -72,16 +72,6 @@ owner_cpu_weights (const uint32_t *cpus, uint32_t count, const char *attribute,
   for (uint32_t i = 0; i < count; ++i)
     if (!read_cpu_attribute (cpus[i], attribute, &weights[i]))
       return 0;
-  /* Auto-discovered ALU/freq ratios (e.g., 3.1:1 on big.LITTLE) over-skew
-   * syscall/Broker/copy-bound VPN owners (causing CPS imbalance and single-
-   * owner pressure pauses). Gently dampen auto weights to <= 1.25x min while
-   * keeping explicit SAKAMOTO_PRODUCT_OWNER_WEIGHTS overrides unclamped. */
-  uint32_t min_w = weights[0];
-  for (uint32_t i = 1; i < count; ++i)
-    if (weights[i] < min_w) min_w = weights[i];
-  uint64_t cap_w = ((uint64_t) min_w * 5U + 3U) / 4U;
-  for (uint32_t i = 0; i < count; ++i)
-    if (weights[i] > cap_w) weights[i] = (uint32_t) cap_w;
   return 1;
 }
 
@@ -126,25 +116,10 @@ product_runtime_topology_owner_local_return_mask (uint32_t count,
 static int
 owner_weights (const int32_t *tids, uint32_t count, uint32_t *weights)
 {
-  const char *list = getenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS");
-  if (list && *list) return owner_weight_override (list, count, weights);
   if (!tids) return 0;
   uint32_t cpus[PRODUCT_VPP_MAX_FLOW_OWNERS];
   for (uint32_t i = 0; i < count; ++i)
-    {
-      cpu_set_t allowed;
-      if (tids[i] <= 0 || sched_getaffinity (tids[i], sizeof (allowed), &allowed))
-        return 0;
-      uint32_t found = UINT32_MAX;
-      for (uint32_t cpu = 0; cpu < CPU_SETSIZE; ++cpu)
-        if (CPU_ISSET (cpu, &allowed))
-          {
-            if (found != UINT32_MAX) return 0;
-            found = cpu;
-          }
-      if (found == UINT32_MAX) return 0;
-      cpus[i] = found;
-    }
+    if (!single_pinned_cpu (tids[i], &cpus[i])) return 0;
   /* Never mix scheduler capacity and kHz in one map. */
   return owner_cpu_weights (cpus, count, "cpu_capacity", weights) ||
          owner_cpu_weights (cpus, count, "cpufreq/cpuinfo_max_freq", weights);
@@ -152,11 +127,46 @@ owner_weights (const int32_t *tids, uint32_t count, uint32_t *weights)
 
 void
 product_runtime_topology_owner_map (product_runtime_owner_map_t *map,
-                                    uint32_t count, const int32_t *tids)
+                                    uint32_t count, const int32_t *tids,
+                                    product_runtime_topology_profile_t profile)
+{
+  uint32_t capacities[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  const char *list = getenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS");
+  int discovered = count > 1 && count <= PRODUCT_VPP_MAX_FLOW_OWNERS &&
+    !(list && *list) && owner_weights (tids, count, capacities);
+  product_runtime_topology_map_capacities (map, count, discovered ? capacities : NULL, profile);
+}
+
+void
+product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
+                                         uint32_t count, const uint32_t *capacities,
+                                         product_runtime_topology_profile_t profile)
 {
   memset (map, 0, sizeof (*map));
   if (!count || count > PRODUCT_VPP_MAX_FLOW_OWNERS) return;
-  if (count > 1 && owner_weights (tids, count, map->weight))
+  const char *list = getenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS");
+  const char *option = getenv ("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT");
+  int split = profile == PRODUCT_TOPOLOGY_VPN && (!option || strcmp (option, "0"));
+  int valid = 0;
+  if (list && *list)
+    {
+      split = 0; /* Explicit weights are never capped, for either protocol. */
+      valid = owner_weight_override (list, count, map->weight);
+    }
+  else if (capacities)
+    {
+      uint32_t minimum = capacities[0];
+      for (uint32_t i = 1; i < count; ++i)
+        if (capacities[i] < minimum) minimum = capacities[i];
+      /* UDP can use up to 2x capacity. Root and unified VPN retain the
+       * historical ceil(1.25x) cap; TCP has one Broker per owner. */
+      uint64_t cap = split ? (uint64_t) minimum * 2 :
+                             ((uint64_t) minimum * 5 + 3) / 4;
+      for (uint32_t i = 0; i < count; ++i)
+        map->weight[i] = capacities[i] > cap ? (uint32_t) cap : capacities[i];
+      valid = minimum != 0;
+    }
+  if (valid)
     for (uint32_t i = 1; i < count; ++i)
       map->weighted |= map->weight[i] != map->weight[0];
 
@@ -187,20 +197,23 @@ product_runtime_topology_owner_map (product_runtime_owner_map_t *map,
       uint32_t owner = slot % count;
       if (used[owner] < map->slots[owner])
         {
-          map->owner_lut[slot] = owner;
+          map->default_lut[slot] = owner;
           ++used[owner];
         }
       else
-        map->owner_lut[slot] = UINT8_MAX;
+        map->default_lut[slot] = UINT8_MAX;
     }
   uint32_t next = 0;
   for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
-    if (map->owner_lut[slot] == UINT8_MAX)
+    if (map->default_lut[slot] == UINT8_MAX)
       {
         while (used[next] == map->slots[next]) ++next;
-        map->owner_lut[slot] = next;
+        map->default_lut[slot] = next;
         ++used[next];
       }
+  map->tcp_weighted = !split && map->weighted;
+  for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    map->tcp_lut[slot] = split ? slot % count : map->default_lut[slot];
 }
 
 product_runtime_topology_t

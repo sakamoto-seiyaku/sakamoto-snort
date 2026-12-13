@@ -59,6 +59,8 @@ typedef struct {
   /* The owner schedules retired records; lwIP retains both segment queues
    * and the actual RTO/backoff operation. */
   int (*tcp_fin_schedule)(struct tcp_pcb *pcb);
+  int (*tcp_fin_park)(struct tcp_pcb *pcb);
+  void (*tcp_fin_due)(void *opaque);
   void (*tcp_fin_drain)(void *opaque, void (*rexmit)(struct tcp_pcb *pcb));
   uint64_t fin_retry_attempts, fin_retry_deferred, fin_retry_submitted;
   void *tcp_opaque;

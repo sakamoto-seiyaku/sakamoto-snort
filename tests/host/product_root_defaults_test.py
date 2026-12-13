@@ -114,13 +114,18 @@ graph_prefix=r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include "product_packet.h"
 #include "product_root_defaults.h"
 #include "product_runtime_topology.h"
-typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;
+typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;
 typedef struct {u32 thread_index;} vlib_main_t;
+typedef struct {int lwp;} vlib_worker_thread_t;
+static vlib_worker_thread_t vlib_worker_threads[4];
+#define vec_len(v) (sizeof(v)/sizeof((v)[0]))
+static u32 vlib_get_worker_thread_index(u32 owner){return owner+1;}
 #define PRODUCT_GRAPH_WORKERS 2
 #define PRODUCT_GRAPH_PRIMARY_SLOTS 64
 #define PRODUCT_GRAPH_COMPLETION_SLOTS 128
@@ -142,11 +147,14 @@ typedef struct {
  u64 generation,lifecycle_obligations,lifecycle_buffers,lifecycle_handoffs,lifecycle_completion_frames;
  u32 enabled,accepting,trace_packets,trace_limit,policy_hold_next_us[2],misroute_next,flow_capacity;
  u64 primary_published,primary_received,primary_rejected,primary_rejected_credit,primary_rejected_enqueue,owner_delivery_checks,owner_delivery_failures;
+ u64 published_by_owner[2],credit_reject_by_owner[2],enqueue_reject_by_owner[2];
  u64 completion_returns,completion_deferred,completion_retry_attempts,completion_pending_returns;
  u32 l4_policy_bank_readers[2],l4_policy_active_bank,policy_publish_sequence;
  u64 l4_policy_banks[2],l4_policy_view_active,lifecycle_terminal_intents,lifecycle_settlements,lifecycle_returns;
  u32 primary_credit_limit,primary_ring_slots,completion_ring_slots,handoff_credits[2];
  u32 primary_frame_queue,completion_return_frame_queue;
+ u8 window_credit;
+ product_runtime_owner_map_t owner_map;
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static u64 product_packet_batch_stats[3];
@@ -186,7 +194,7 @@ static void product_root_dns_adapter_stop(vlib_main_t *vm){assert(vm);}
 static void product_root_dns_adapter_changed(void){}
 '''
 graph_prefix = '#define TEST_PRODUCTION_HANDOFF_CREDITS ' + re.search(r'^#define PRODUCT_GRAPH_HANDOFF_CREDITS (\d+)$', graph_source, re.M).group(1) + '\n' + graph_prefix
-graph_code=graph_prefix+''.join(graph_function(name) for name in ('product_packet_graph_default_handoff_credits','product_capacity_configure_empty','product_handoff_credit_reserve','product_handoff_credit_release','product_capacity_cli','product_packet_graph_handoff_credits','product_packet_graph_start_external'))+r'''
+graph_code=graph_prefix+''.join(graph_function(name) for name in ('product_packet_graph_default_handoff_credits','product_window_credit_enabled','product_capacity_configure_empty','product_handoff_credit_take_up_to','product_handoff_credit_reserve','product_handoff_credit_release','product_capacity_cli','product_packet_graph_handoff_credits','product_packet_graph_start_external'))+r'''
 int main(void){
  vlib_main_t vm={0};product_packet_graph_main_t *g=&product_packet_graph_main;
  assert(product_packet_graph_handoff_credits()==48);
@@ -214,7 +222,7 @@ int main(void){
    assert(g->lifecycle_handoffs==selected && g->handoff_credits[owner]==0);
    /* Capacity cannot change while these exact credits remain unsettled. */
    unformat_input_t off={0};assert(product_capacity_cli(&vm,&off,0));
-   for(u32 i=0;i<selected;i++)product_handoff_credit_release(g,owner);
+   for(u32 i=0;i<selected;i++)product_handoff_credit_release(g,owner,1);
    assert(!g->lifecycle_handoffs && g->handoff_credits[owner]==selected);
   }
  }

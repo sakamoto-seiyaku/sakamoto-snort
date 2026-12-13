@@ -78,6 +78,8 @@ typedef struct tcp_record {
   struct tcp_record *next, **link;
   struct tcp_record *deferred_next, **deferred_link;
   struct tcp_record *retry_next, **retry_link;
+  struct tcp_record *timer_next, **timer_link;
+  uint32_t parked_at;
   hev_owner_facts_t retired;
   enum tcp_state state;
   unsigned retry_lane;
@@ -85,6 +87,8 @@ typedef struct tcp_record {
 } tcp_record_t;
 
 enum { SESSION_BUCKETS = 256, TCP_BUCKET_BITS = 12, TCP_BUCKETS = 1 << TCP_BUCKET_BITS };
+enum { FIN_SLOTS = 256, FIN_EXPIRY = 2 * TCP_MSL / TCP_SLOW_INTERVAL + 1 };
+_Static_assert(FIN_EXPIRY <= FIN_SLOTS, "FIN wheel must cover strict 2MSL expiry");
 enum { UDP_BUCKETS = 512, UDP_BLOCKS = 1024, UDP_BYTES = 2048, UDP_BATCH = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE };
 enum { PRE_HS, BROKER_PENDING, OUTER_CONNECTING, ESTAB, INNER_FIN, OUTER_EOF,
        RING_ACK, RETIRING, DETACHED };
@@ -103,6 +107,8 @@ typedef struct {
 struct hev_owner {
   hev_owner_config_t config;
   hev_owner_stats_t stats;
+  hev_owner_tcp_writes_t writes;
+  uint32_t multi_mss, ack_reactor;
   owner_session_t *credit_waiters, **credit_tail, *tcp_input_session;
   uint32_t sndbuf_zero, ring_full, wide_rings;
   uint32_t waiting[7], ready[7];
@@ -119,6 +125,8 @@ struct hev_owner {
   tcp_record_t *tuples[TCP_BUCKETS], *deferred;
   tcp_record_t *retry_head[2], **retry_tail[2];
   uint32_t retry_pending, retry_turn;
+  tcp_record_t *fin_slots[FIN_SLOTS];
+  uint32_t parked_fins, stop_slot;
   hev_owner_facts_t input_facts;
   hev_owner_input_context_t input_context;
   hev_owner_input_result_t input_result;
@@ -202,6 +210,7 @@ static void tcp_data_deferred(struct tcp_pcb *pcb)
   tcp_record_t *r = tcp_ext_arg_get(pcb, 0);
   owner_session_t *s = r->active;
   s->tcp->direct_credit_blocked = 1;
+  s->task->progress_ready = 0;
   if (!s->credit_link) hev_task_wakeup(s->task);
 }
 
@@ -522,6 +531,7 @@ static void close_session(owner_session_t *session, const char *reason)
     memset(&session->owner->input_context, 0, sizeof(session->owner->input_context));
   if (session->closing) return;
   session->closing = 1; /* Gate send/receive before waking its task. */
+  if (session->task) session->task->progress_ready = 0;
   unlink_credit(session);
   set_stage(session, RETIRING);
   if (session->transport) udp_fast_remove(session);
@@ -1032,6 +1042,62 @@ static int schedule_fin_retry(struct tcp_pcb *pcb)
   return 1;
 }
 
+/* Only schedule_fin_retry's detached FIN-only PCBs can enter the wheel.
+ * The retry FIFO owns service order; even a queued FIN has a separate
+ * expiry ticket. Keep the PCB, tuple and real segment until lwIP frees it. */
+static int park_fin(struct tcp_pcb *pcb)
+{
+  tcp_record_t *r = tcp_ext_arg_get(pcb, 0);
+  if (r->deferred_link || pcb->persist_backoff ||
+      (pcb->flags & (TF_ACK_DELAY | TF_CLOSEPEND))) return 0;
+  hev_owner_t *owner = r->owner;
+  uint32_t now = owner->lwip.tcp_clock;
+  uint32_t delay = FIN_EXPIRY - (now - pcb->tmr);
+  if (pcb->nrtx >= TCP_MAXRTX) delay = 1;
+  else if (!r->retry_link) {
+    if (pcb->unsent || pcb->rtime >= pcb->rto) delay = 1;
+    else if (pcb->rtime >= 0 && (uint32_t)(pcb->rto - pcb->rtime) < delay)
+      delay = pcb->rto - pcb->rtime;
+  }
+  r->parked_at = now;
+  r->timer_link = &owner->fin_slots[(now + delay) % FIN_SLOTS];
+  r->timer_next = *r->timer_link;
+  if (r->timer_next) r->timer_next->timer_link = &r->timer_next;
+  *r->timer_link = r;
+  ++owner->parked_fins;
+  return 1;
+}
+
+static void unlink_fin_timer(tcp_record_t *r)
+{
+  *r->timer_link = r->timer_next;
+  if (r->timer_next) r->timer_next->timer_link = r->timer_link;
+  r->timer_next = NULL;
+  r->timer_link = NULL;
+  --r->owner->parked_fins;
+  struct tcp_pcb *pcb = r->pcb;
+  if (pcb->rtime >= 0) {
+    uint32_t elapsed = r->owner->lwip.tcp_clock - r->parked_at;
+    pcb->rtime = LWIP_MIN(INT16_MAX, pcb->rtime + elapsed);
+  }
+  /* The 8-bit traversal stamp may have wrapped while off-list. */
+  pcb->last_timer = r->owner->lwip.tcp_timer_count;
+}
+
+static void activate_fin(tcp_record_t *r)
+{
+  if (!r->timer_link) return;
+  unlink_fin_timer(r);
+  TCP_REG_ACTIVE(r->pcb);
+}
+
+static void due_fins(void *opaque)
+{
+  hev_owner_t *owner = opaque;
+  unsigned slot = (owner->lwip.tcp_clock + 1U) % FIN_SLOTS;
+  while (owner->fin_slots[slot]) activate_fin(owner->fin_slots[slot]);
+}
+
 static void drain_fin_retries(void *opaque, void (*rexmit)(struct tcp_pcb *))
 {
   hev_owner_t *owner = opaque;
@@ -1053,11 +1119,15 @@ static void drain_fin_retries(void *opaque, void (*rexmit)(struct tcp_pcb *))
     owner->retry_turn = lane ^ 1;
     tcp_record_t *r = owner->retry_head[lane];
     struct tcp_pcb *pcb = r->pcb;
+    int parked = r->timer_link != NULL;
+    if (parked) unlink_fin_timer(r);
     cancel_fin_retry(r);
     /* Failed attempts can only rejoin at the tail on a later tick. */
     ++attempts;
     if (pcb->rtime >= pcb->rto) rexmit(pcb);
     else tcp_output(pcb);
+    if (parked && (!hev_lwip_fin_only(pcb) || !park_fin(pcb)))
+      TCP_REG_ACTIVE(pcb);
   }
   unsigned submitted = (unsigned)(owner->stats.output_accepted - accepted);
   owner->lwip.fin_retry_attempts += attempts;
@@ -1175,6 +1245,7 @@ static void finish_direct(owner_session_t *session, int graceful)
   HevSocks5SessionTCP *transport = session->tcp;
   set_stage(session, RETIRING);
   unlink_credit(session);
+  session->task->progress_ready = 0;
   if (graceful && session->pcb) {
     trace(owner, "tcp_graceful_detach", session->id, session->pcb, 0,
           session->pcb->state, 6);
@@ -1459,6 +1530,8 @@ static void tcp_session_task(void *opaque)
       owner->stats.tcp_read_eintr += transport->direct_read_eintr;
       owner->stats.tcp_read_eof += transport->direct_read_eof;
       owner->stats.tcp_commits += transport->direct_commits;
+      owner->writes.multi_mss_commits += transport->direct_multi_commits;
+      owner->writes.multi_mss_fallback += transport->direct_multi_fallback;
       owner->stats.tcp_commit_bytes += transport->direct_commit_bytes;
       owner->stats.tcp_write_blocked += transport->direct_write_blocked;
       owner->stats.tcp_output_calls += transport->direct_output_calls;
@@ -1547,6 +1620,14 @@ static void tcp_session_task(void *opaque)
       defer = 1;
     }
     session->wait_reason = defer ? TCP_OTHER : runnable ? TCP_RUNNABLE : tcp_wait_reason(transport);
+    /* A continued productive drain can consume the next prefix immediately.
+     * A waiting task needs an actual ACK to re-arm this hint. */
+    session->task->progress_ready = session->wait_reason == TCP_RUNNABLE &&
+      transport->direct_commit_bytes && transport->buffer->rda_size && pcb->snd_buf &&
+      !transport->queue && !transport->pcb_eof &&
+      !transport->direct_rx_eof && !transport->direct_read_drained &&
+      !transport->direct_read_blocked && !transport->direct_write_blocked &&
+      !transport->direct_credit_blocked;
     unsigned reason = session->wait_reason;
     ++owner->stats.tcp_yields[reason];
     session->yield_ns = now_ns();
@@ -1627,6 +1708,7 @@ static err_t create_tcp_session(u8_t id, struct tcp_pcb_listen *listener,
       bytes = 131072U;
     session->tcp = hev_socks5_session_tcp_direct_new(pcb, &owner->mutex, bytes);
     if (!session->tcp) { hev_task_unref(task); free(session); goto allocation_failed; }
+    session->tcp->direct_multi_mss = owner->multi_mss;
     if (bytes > 131072U) ++owner->wide_rings;
     if (bytes < TCP_SND_BUF) ++owner->stats.tcp_tiered_allocations;
     owner->stats.tcp_ring_bytes += bytes;
@@ -1732,6 +1814,9 @@ static err_t guard_tcp_input(void *opaque, struct tcp_pcb *pcb)
     facts->availability |= HEV_OWNER_UID_KNOWN;
   }
   if (!session) {
+    /* Restore the matched PCB at the head before normal ACK/RST handling.
+     * A surviving FIN is reconsidered on the next slow tick. */
+    activate_fin(r);
     owner->input_context = (hev_owner_input_context_t) {
       .session = facts->transport_session, .underlay_epoch = facts->underlay_epoch,
       .network_context = facts->network_context,
@@ -1772,6 +1857,8 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   if (!owner) return NULL;
   owner->config = *config;
   if (default_on("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN", &owner->stats.pressure_drain) ||
+      default_on("SAKAMOTO_PRODUCT_HEV_MULTI_MSS_WRITE", &owner->multi_mss) ||
+      default_on("SAKAMOTO_PRODUCT_HEV_ACK_REACTOR", &owner->ack_reactor) ||
       default_on("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM", &owner->stats.fast_chksum) ||
       default_on("SAKAMOTO_PRODUCT_VPN_UDP_GRO", &owner->stats.udp_gro_enabled)) {
     free(owner);
@@ -1824,6 +1911,8 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
     owner->lwip.tcp_data_deferred = tcp_data_deferred;
   }
   owner->lwip.tcp_fin_schedule = schedule_fin_retry;
+  owner->lwip.tcp_fin_park = park_fin;
+  owner->lwip.tcp_fin_due = due_fins;
   owner->lwip.tcp_fin_drain = drain_fin_retries;
   owner->retry_tail[0] = &owner->retry_head[0];
   owner->retry_tail[1] = &owner->retry_head[1];
@@ -2035,6 +2124,12 @@ void hev_owner_quiesce(hev_owner_t *owner)
   leave(owner, &scope);
 }
 
+static int tcp_timer_active(const hev_owner_t *owner)
+{
+  return owner->stats.running &&
+    (owner->lwip.tcp_active || owner->lwip.tcp_timewait || owner->parked_fins);
+}
+
 hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
                                       uint32_t max_us)
 {
@@ -2048,10 +2143,12 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   if (udp_turn) udp_fast_drain(owner, max_us);
   /* One bounded protocol-timer turn at a time. No busy sleep or catch-up loop;
    * the external driver receives the next deadline through this same seam. */
-  if (owner->stats.running && (owner->lwip.tcp_active || owner->lwip.tcp_timewait)) {
+  int timer_due = 0;
+  if (tcp_timer_active(owner)) {
     uint64_t now = now_ms();
     if (!owner->next_tcp_timer) owner->next_tcp_timer = now + TCP_TMR_INTERVAL;
     if (now >= owner->next_tcp_timer) {
+      timer_due = 1;
       tcp_tmr();
       trace_tcp_window(owner);
       owner->next_tcp_timer += TCP_TMR_INTERVAL;
@@ -2075,6 +2172,7 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   if (owner->stats.running && owner->deferred) {
     for (unsigned i = 0; owner->deferred && i < 64; ++i) {
       ++owner->stats.step_closing_visits;
+      activate_fin(owner->deferred);
       tcp_abort(owner->deferred->pcb);
     }
     if (owner->deferred) ++local_runnable;
@@ -2083,6 +2181,10 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
    * planned slice, and rotate priority if it exhausted the entire turn. */
   uint32_t remaining = udp_turn ? step_remaining_us(start, max_us) : max_us;
   if (udp_turn && !remaining) owner->udp.scheduler_first = 1;
+  owner->scheduler->progress_until_ns =
+    owner->ack_reactor && owner->ack_sched && !timer_due && !owner->stats.broker_pending &&
+    !owner->stats.session_stage_live[PRE_HS] && !owner->stats.session_stage_live[OUTER_CONNECTING]
+      ? owner->next_tcp_timer * 1000000ULL : 0;
   result.quanta = hev_task_system_step(quanta > 1 ? quanta - udp_turn : quanta, remaining);
   owner->stats.task_quanta += result.quanta;
   /* A writable edge can make a blocked prefix executable during this
@@ -2097,7 +2199,7 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   if (udp_turn && result.quanta < quanta) ++result.quanta;
   result.runnable = owner->scheduler->running_task_count + local_runnable + owner->stats.udp_fast_ready;
   result.timeout_ms = hev_task_timer_get_timeout(owner->scheduler->timer);
-  if (owner->stats.running && (owner->lwip.tcp_active || owner->lwip.tcp_timewait)) {
+  if (tcp_timer_active(owner)) {
     uint64_t now = now_ms();
     if (!owner->next_tcp_timer) owner->next_tcp_timer = now + TCP_TMR_INTERVAL;
     int timeout = owner->next_tcp_timer > now ? (int)(owner->next_tcp_timer - now) : 0;
@@ -2106,6 +2208,10 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   if (!owner->stats.running && !owner->stats.sessions && !owner->stats.stopped) {
     for (unsigned i = 0; owner->lwip.detached && i < 128; ++i) {
       ++owner->stats.step_closing_visits;
+      if (!owner->lwip.tcp_active && owner->parked_fins) {
+        while (!owner->fin_slots[owner->stop_slot]) ++owner->stop_slot;
+        activate_fin(owner->fin_slots[owner->stop_slot]);
+      }
       tcp_abandon(owner->lwip.tcp_active ? owner->lwip.tcp_active : owner->lwip.tcp_timewait, 0);
     }
     if (owner->lwip.detached) ++result.runnable;
@@ -2244,6 +2350,13 @@ hev_owner_snapshot_t hev_owner_snapshot(const hev_owner_t *owner)
   result.lwip_heap_bytes = c->heap_bytes;
   result.lwip_heap_peak_bytes = c->heap_peak_bytes;
   return result;
+}
+
+hev_owner_tcp_writes_t hev_owner_tcp_writes(const hev_owner_t *owner)
+{
+  if (!owner || (owner->bound && !pthread_equal(owner->thread, pthread_self())))
+    return (hev_owner_tcp_writes_t){0};
+  return owner->writes;
 }
 
 int hev_owner_poll_fd(const hev_owner_t *owner)

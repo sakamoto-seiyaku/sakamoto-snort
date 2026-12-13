@@ -93,13 +93,14 @@ typedef unsigned long uword;
 #define PREDICT_FALSE(x) (x)
 #define LOAD 0
 #define clib_min(a,b) ((a) < (b) ? (a) : (b))
+#define clib_max(a,b) ((a) > (b) ? (a) : (b))
 #define round_pow2(value,align) (((value) + (align) - 1) & ~((align) - 1))
 #define clib_memset memset
 #define clib_atomic_load_acq_n(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define clib_atomic_fetch_add_relax(p,n) __atomic_fetch_add((p),(n),__ATOMIC_RELAXED)
+#define clib_atomic_fetch_add_relax(p,n) (track_add(p),__atomic_fetch_add((p),(n),__ATOMIC_RELAXED))
 #define clib_atomic_fetch_sub_relax(p,n) __atomic_fetch_sub((p),(n),__ATOMIC_RELAXED)
 #define clib_atomic_cmp_and_swap_acq_relax_n(p,e,v,w) \
-  __atomic_compare_exchange_n((p),(e),(v),(w),__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)
+  (++credit_cas,__atomic_compare_exchange_n((p),(e),(v),(w),__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
 #define PRODUCT_EVIDENCE_ADD(name,value) do { (void)(value); } while (0)
 #define PRODUCT_EVIDENCE_SUB(name,value) do { (void)(value); } while (0)
 #define clib_panic(message) do { fputs((message), stderr); abort(); } while (0)
@@ -128,7 +129,9 @@ typedef struct {
   u8 data[128];
 } vlib_buffer_t;
 typedef struct {
-  u64 generation, primary_published, primary_rejected;
+  u64 generation, primary_published, primary_rejected, primary_received;
+  u64 owner_delivery_checks, owner_delivery_failures;
+  u8 window_credit;
   u64 primary_rejected_credit, primary_rejected_enqueue;
   u64 published_by_owner[PRODUCT_GRAPH_WORKERS], credit_reject_by_owner[PRODUCT_GRAPH_WORKERS];
   u64 enqueue_reject_by_owner[PRODUCT_GRAPH_WORKERS];
@@ -144,7 +147,15 @@ typedef struct {
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
 static product_packet_graph_main_t product_packet_graph_main;
-static unsigned primary_edges;
+static unsigned primary_edges, credit_cas, credit_adds, debt_adds, published_adds;
+static void track_add(void *field) {
+  product_packet_graph_main_t *g=&product_packet_graph_main;
+  if(field==&g->lifecycle_handoffs) ++debt_adds;
+  for(unsigned i=0;i<PRODUCT_GRAPH_WORKERS;i++) {
+    if(field==&g->handoff_credits[i]) ++credit_adds;
+    if(field==&g->published_by_owner[i]) ++published_adds;
+  }
+}
 static void tun_credit_interrupt(void) { ++primary_edges; }
 static u32 vlib_get_worker_index(u32 thread) { assert(thread); return thread - 1; }
 static struct { u32 index; } product_packet_completion_retry_node = { 21 };
@@ -283,7 +294,7 @@ dependencies = "\n".join(function(graph, name) for name in (
     "product_packet_graph_platform_facts_unknown", "product_packet_graph_set_platform_facts",
     "product_packet_graph_get_platform_facts", "product_metadata_terminal_intent",
     "product_metadata_set_terminal_intent", "product_metadata_from_lease",
-    "product_lease_from_metadata", "product_handoff_credit_reserve", "product_handoff_credit_release"))
+    "product_lease_from_metadata", "product_handoff_credit_take_up_to", "product_handoff_credit_reserve", "product_handoff_credit_release"))
 tun_header = (PRODUCT / "product_vpn_tun_adapter.h").read_text()
 prefix += tun_header[tun_header.index("enum {"):tun_header.index("/* The native packet graph")]
 budget = graph.index("#define PRODUCT_COMPLETION_RETURN_CAPACITY")
@@ -323,6 +334,8 @@ dependencies += function(graph, "product_primary_queued")
 dependencies += function(graph, "product_primary_credit_miss")
 dependencies += function(graph, "product_primary_credit_notify")
 dependencies += function(graph, "product_primary_credit_returned")
+dependencies += function(graph, "product_primary_received")
+dependencies += function(graph, "product_window_credit_enabled")
 dependencies += function(admit, "product_batch_prefetch_buffer")
 stats = r'''
 static product_packet_batch_stats_t packet_stats[PRODUCT_GRAPH_WORKERS + 2];
@@ -333,10 +346,29 @@ static product_packet_batch_stats_t *product_packet_batch_counters(vlib_main_t *
 static product_completion_return_queue_t product_completion_returns[PRODUCT_GRAPH_WORKERS + 1];
 '''
 primary_helpers = "\n".join(function(admit, name) for name in (
-    "product_primary_batch_flush", "product_primary_batch_stage", "product_primary_batch_append"))
+    "product_primary_batch_reject", "product_primary_batch_rollback", "product_primary_batch_publish",
+    "product_primary_batch_stage", "product_primary_batch_flush", "product_primary_batch_append"))
 primary_helpers += function(graph, "product_packet_graph_retry_admit")
 primary_helpers += adapter[adapter.index("VLIB_NODE_FN(product_vpn_tun_credit_node)"):
                            adapter.index("VLIB_REGISTER_NODE(product_vpn_tun_credit_node)")]
+
+# Exercise the real frame loop; isolate policy decisions from credit accounting.
+primary_helpers += r'''
+typedef int product_policy_snapshot_t;
+typedef struct { u32 stage, verdict; u64 rule_id; } product_packet_graph_policy_evaluation_t;
+#define product_policy_snapshot_acquire(g,s) (*(s)=1)
+#define product_policy_snapshot_release(g,s) assert(*(s)==1)
+#define product_batch_flow_prefetch(...) ((void)0)
+#define product_vpn_uid_resolver_identify(...) 0
+#define product_metadata_trace(...) ((void)0)
+#define product_packet_evidence_source(lease) "capture"
+#define product_add_trace(...) ((void)0)
+#define product_packet_graph_policy_on_owner(vm,bi,lease,evaluation,trace,snapshot) \
+  (memset((evaluation),0,sizeof(*(evaluation))), PRODUCT_PACKET_OK)
+enum { PRODUCT_POLICY_NEXT_CONSUMER = 4 };
+'''
+primary_helpers += graph[graph.index("VLIB_NODE_FN (product_packet_policy_node)"):
+                         graph.index("VLIB_REGISTER_NODE (product_packet_policy_node)")]
 
 suffix = r'''
 static vlib_main_t vm = {.thread_index = 1};
@@ -454,7 +486,7 @@ static u32 vlib_buffer_enqueue_to_thread_retained(vlib_main_t *main,
     if (rejected[index]) continue;
     if (!published[targets[i]]) { published[targets[i]] = 1; ++physical_publications; }
     if (queue == product_packet_graph_main.primary_frame_queue && release_primary_on_transfer)
-      product_handoff_credit_release(&product_packet_graph_main, transferred_metadata[index].expected_owner);
+      product_handoff_credit_release(&product_packet_graph_main, transferred_metadata[index].expected_owner,1);
     ++accepted;
     poison(index); /* A native consumer may reclaim before retained enqueue returns. */
   }
@@ -464,7 +496,14 @@ static u32 vlib_buffer_enqueue_to_thread_retained(vlib_main_t *main,
 
 static void vlib_buffer_enqueue_to_single_next(vlib_main_t *main,
   vlib_node_runtime_t *runtime, u32 *indices, u32 next, u32 count) {
-  assert(main == &vm && runtime == &node && next == PRODUCT_ADMIT_NEXT_TERMINAL && count == 1);
+  assert(main == &vm && runtime == &node && count == 1);
+  if(next == PRODUCT_POLICY_NEXT_CONSUMER) {
+    product_buffer_metadata_t m;
+    product_metadata_load(vlib_get_buffer(main,indices[0]),&m);
+    assert(!(m.state_bits & PRODUCT_META_HANDOFF_CREDIT));
+    return;
+  }
+  assert(next == PRODUCT_ADMIT_NEXT_TERMINAL);
   assert(live[indices[0]] && ++terminals[indices[0]] == 1);
   product_metadata_load(vlib_get_buffer(main, indices[0]), &terminal_metadata[indices[0]]);
 }
@@ -492,6 +531,7 @@ static void reset(void) {
     .generation = 741, .primary_frame_queue = 17, .completion_return_frame_queue = 18,
     .primary_credit_limit = 32, .handoff_credits = {32,32},
   };
+  credit_cas = credit_adds = debt_adds = published_adds = 0;
   bulk_reads = prefetches = native_calls = physical_publications = 0;
   interrupts = scheduled = schedules = release_primary_on_transfer = 0;
   native_free_calls = origin_case = primary_edges = publish_count = 0;
@@ -569,13 +609,18 @@ static void seed_queue(u32 count, u16 head, int hold_all) {
   assert(product_packet_graph_main.completion_pending_returns == count);
 }
 
-static int admit_capture(u32 bi,u16 owner) {
-  product_primary_batch_t batch={0};
+static product_buffer_metadata_t capture_metadata(u32 bi,u16 owner) {
   product_buffer_metadata_t m=primary(bi,owner,PRODUCT_PACKET_PROVENANCE_VPN_TUN);
   product_adapter_obligation_t o={.queue_generation=tun.generation,.token=m.origin_obligation_id,
     .origin_worker=tun.origin_worker,.kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN};
   memcpy(vlib_get_buffer(&vm,bi)->opaque,&o,sizeof(o));
   product_vpn_pending_commit(&tun.capture,o.token,bi);
+  return m;
+}
+
+static int admit_capture(u32 bi,u16 owner) {
+  product_primary_batch_t batch={0};
+  product_buffer_metadata_t m=capture_metadata(bi,owner);
   product_packet_processing_bypass_reason_t reason=PRODUCT_PACKET_BYPASS_NONE;
   int ok=product_primary_batch_append(&vm,&node,&batch,bi,&m,&reason);
   product_primary_batch_flush(&vm,&node,&batch);
@@ -598,15 +643,15 @@ static void admit_hold(void) {
   assert(admit_capture(0,0) && admit_capture(1,0) && admit_capture(2,1));
   assert(tun.hold.pending==3 && tun.primary_waiting==3 && !primary_edges);
   assert(!native_calls && g->lifecycle_handoffs==4 && !g->primary_rejected);
-  product_primary_credit_returned(g,1);
+  product_primary_credit_returned(g,1,1);
   assert(primary_edges==1 && tun.primary_waiting==1);
   /* A fresh arrival behind the recovered head must not take its credit. */
   assert(admit_capture(3,1) && !native_calls && g->handoff_credits[1]==1);
   product_vpn_tun_credit_node_fn(&vm,&node,0);
   assert(publish_count==1 && publish_order[0]==2 && tun.hold.pending==3);
   assert(tun.primary_waiting==3 && g->lifecycle_handoffs==4);
-  product_primary_credit_returned(g,0);product_primary_credit_returned(g,0);
-  product_primary_credit_returned(g,1);
+  product_primary_credit_returned(g,0,1);product_primary_credit_returned(g,0,1);
+  product_primary_credit_returned(g,1,1);
   assert(primary_edges==3 && !tun.primary_waiting);
   product_vpn_tun_credit_node_fn(&vm,&node,0);
   assert(publish_count==4 && publish_order[1]==0 && publish_order[2]==3 && publish_order[3]==1);
@@ -615,7 +660,7 @@ static void admit_hold(void) {
   for(u32 i=0;i<4;i++){
     assert(transferred_metadata[i].expected_owner==(i>=2));
     assert(transferred_metadata[i].origin_obligation_id==10000+i && transfers[i]==1);
-    product_primary_credit_returned(g,i>=2);
+    product_primary_credit_returned(g,i>=2,1);
     assert(product_vpn_pending_release(&tun.capture,tun.generation,10000+i,i));
   }
   assert(!tun.capture.count && !g->lifecycle_handoffs);
@@ -651,6 +696,93 @@ static void admit_hold(void) {
   start_hold();tun.admit_hold=0;assert(!admit_capture(0,0) && !tun.hold.retained);
   vm.thread_index=1;
   puts("PASS live capture credit IRQ, owner FIFO/round robin, overflow, stop terminal and native reclaim");
+}
+
+static void window_capture(unsigned first,unsigned count,unsigned mixed) {
+  product_primary_batch_t batch={0};
+  product_packet_processing_bypass_reason_t reason=PRODUCT_PACKET_BYPASS_NONE;
+  for(unsigned i=first;i<first+count;i++) {
+    product_buffer_metadata_t m=capture_metadata(i,mixed ? i%2 : 0);
+    assert(product_primary_batch_append(&vm,&node,&batch,i,&m,&reason));
+  }
+  product_primary_batch_flush(&vm,&node,&batch);
+}
+
+static void window_credit(void) {
+  const char *key="SAKAMOTO_PRODUCT_VPN_WINDOW_CREDIT";
+  product_packet_graph_main_t *g=&product_packet_graph_main;
+  assert(!unsetenv(key));
+  assert(!product_window_credit_enabled(PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
+  start_hold();
+  g->window_credit=product_window_credit_enabled(g->adapter_kind);
+  assert(g->window_credit);
+  g->primary_credit_limit=4;
+  g->handoff_credits[0]=4; g->handoff_credits[1]=2; g->lifecycle_handoffs=2;
+  rejected[0]=rejected[4]=1;
+  window_capture(0,12,1);
+  const u32 prefix[]={0,1,2,3,4,6};
+  assert(native_calls==1 && physical_publications==2 && publish_count==6);
+  assert(!memcmp(publish_order,prefix,sizeof(prefix)));
+  assert(credit_cas==2 && debt_adds==2 && published_adds==2 && credit_adds==1);
+  assert(g->published_by_owner[0]==2 && g->published_by_owner[1]==2);
+  assert(g->handoff_credits[0]==2 && !g->handoff_credits[1] && g->lifecycle_handoffs==6);
+  assert(g->primary_rejected_enqueue==2 && !g->primary_rejected_credit);
+  assert(terminals[0] && terminals[4] && !(terminal_metadata[4].state_bits & PRODUCT_META_HANDOFF_CREDIT));
+  assert(tun.hold.retained==6 && tun.hold.pending==3 && tun.primary_waiting==2 && primary_edges==1);
+  /* Rollback restored two credits but a later arrival cannot leapfrog 8,10. */
+  window_capture(12,1,0);
+  assert(native_calls==1 && credit_cas==2 && tun.hold.queues[0].count==3);
+  product_primary_credit_returned(g,1,4);
+  product_vpn_tun_credit_node_fn(&vm,&node,0);
+  assert(credit_cas==4 && native_calls==2 && tun.hold.retried==6 && tun.hold.pending==1);
+  const u32 retried[]={8,5,10,7,9,11};
+  assert(!memcmp(publish_order+6,retried,sizeof(retried)));
+  product_primary_credit_returned(g,0,4);
+  product_vpn_tun_credit_node_fn(&vm,&node,0);
+  assert(publish_order[12]==12 && !tun.hold.pending && !tun.primary_waiting);
+  product_primary_credit_returned(g,0,1);
+  product_primary_credit_returned(g,1,4);
+  assert(!g->lifecycle_handoffs && g->handoff_credits[0]==4 && g->handoff_credits[1]==4);
+
+  for(unsigned hold=0;hold<=1;hold++) {
+    start_hold(); g->window_credit=1; tun.admit_hold=hold;
+    g->primary_credit_limit=48; g->handoff_credits[0]=47; g->lifecycle_handoffs=1;
+    window_capture(0,64,0);
+    assert(native_calls==1 && native_sizes[0]==47 && credit_cas==1 && g->lifecycle_handoffs==48);
+    assert(tun.hold.retained==16*hold && tun.hold.overflowed==hold);
+    assert(g->primary_rejected_credit==17-16*hold && !g->primary_rejected_enqueue);
+    for(unsigned i=0;i<64;i++) {
+      assert(transfers[i]==(i<47) && terminals[i]==(i>=47+16*hold));
+      if(terminals[i]) assert(terminal_metadata[i].runtime_drop_reason==PRODUCT_PACKET_DROP_PRIMARY_HANDOFF_CONGESTION);
+    }
+  }
+
+  for(unsigned enabled=0;enabled<=1;++enabled) {
+    assert(!setenv(key,enabled?"1":"0",1));
+    start_hold(); g->window_credit=product_window_credit_enabled(g->adapter_kind);
+    assert(g->window_credit==enabled);
+    g->primary_credit_limit=g->handoff_credits[0]=48; g->lifecycle_handoffs=0;
+    window_capture(0,48,0);
+    assert(credit_cas==(enabled?1:48) && debt_adds==credit_cas && published_adds==credit_cas);
+    assert(g->lifecycle_handoffs==48 && native_calls==1 && physical_publications==1);
+    /* Enqueue poisoned the source buffers. Restore saved metadata in fresh
+     * receiver buffers, including one local packet with no credit. */
+    vm.thread_index=1;
+    vlib_frame_t frame={.n_vectors=49};
+    for(unsigned i=0;i<49;i++) {
+      u32 bi=64+i;
+      product_buffer_metadata_t m=primary(bi,0,PRODUCT_PACKET_PROVENANCE_VPN_TUN);
+      if(i<48) m.state_bits |= transferred_metadata[i].state_bits & PRODUCT_META_HANDOFF_CREDIT;
+      product_metadata_store(vlib_get_buffer(&vm,bi),&m);
+      frame.vectors[i]=bi;
+    }
+    tun.primary_waiting=TUN_WAIT_CAPTURE;
+    assert(product_packet_policy_node_fn(&vm,&node,&frame)==49);
+    assert(credit_adds==credit_cas && g->primary_received==48 && !g->lifecycle_handoffs);
+    assert(g->handoff_credits[0]==48 && primary_edges==1 && !tun.primary_waiting);
+  }
+  assert(!unsetenv(key));
+  puts("PASS window grants, FIFO suffix, grouped rollback and policy frame: 48 packets use 1 vs 48 credit CAS/adds");
 }
 
 static void primary_mixed64_regression(void) {
@@ -802,7 +934,7 @@ static void primary_no_progress48(void) {
   assert(product_packet_graph_main.credit_reject_by_owner[1]==1);
   assert(!product_packet_graph_main.credit_reject_by_owner[0]);
   assert(product_packet_graph_main.published_by_owner[1]==48);
-  for(u32 i=0;i<48;i++)product_handoff_credit_release(&product_packet_graph_main,1);
+  for(u32 i=0;i<48;i++)product_handoff_credit_release(&product_packet_graph_main,1,1);
   assert(product_packet_graph_main.handoff_credits[1]==48 && !product_packet_graph_main.lifecycle_handoffs);
 }
 
@@ -1130,65 +1262,22 @@ static void origin_return_pressure(void) {
   assert(!product_packet_graph_main.lifecycle_completion_frames && product_packet_graph_main.lifecycle_returns==33);
 }
 
-static void owner_placement(void) {
-  product_runtime_owner_map_t *map = &product_packet_graph_main.owner_map;
-  const char *variable = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
-  assert(!unsetenv(variable));
-  for (u32 n=1; n<=PRODUCT_VPP_MAX_FLOW_OWNERS; ++n) {
-    product_runtime_topology_owner_map(map,n,NULL);
-    assert(!map->weighted);
-    for (u32 i=0; i<n; ++i) {
-      assert(map->weight[i]==1);
-      assert(map->slots[i]==64/n+(i<64%n));
-    }
-    for (u64 h=0; h<256; ++h) {
-      product_owner_assignment_t a={.canonical_hash=h,.execution_owner=h%n};
-      assert(map->owner_lut[h&63]==(h&63)%n);
-      assert(product_graph_owner(map,&a)==h%n);
-    }
-  }
-  const char *invalid_or_equal[]={"300,300,300,300","1,0,1,1","1,2,3","1,2,3,4,5",
-                                  "1,2,3,4294967296","1,-2,3,4","1,2,3,4x"};
-  for (unsigned i=0; i<sizeof(invalid_or_equal)/sizeof(invalid_or_equal[0]); ++i) {
-    assert(!setenv(variable,invalid_or_equal[i],1));
-    product_runtime_topology_owner_map(map,4,NULL);
-    assert(!map->weighted);
-    for (unsigned j=0; j<4; ++j) assert(map->weight[j]==1 && map->slots[j]==16);
-  }
-  assert(!setenv(variable,"1,1,1,4294967295",1));
-  product_runtime_topology_owner_map(map,4,NULL);
-  assert(map->weighted && map->slots[3]==61);
-  assert(!setenv(variable,"300,300,300,600",1));
-  product_runtime_topology_owner_map(map,4,NULL);
-  product_runtime_owner_map_t repeat;
-  product_runtime_topology_owner_map(&repeat,4,NULL);
-  assert(!memcmp(map,&repeat,sizeof(repeat)));
-  assert(map->weighted);
-  unsigned seen[4]={0}, changed=0;
-  for(unsigned slot=0;slot<64;++slot){
-    unsigned owner=map->owner_lut[slot];
-    assert(owner<4);
-    ++seen[owner];
-    changed+=owner!=slot%4;
-  }
-  assert(changed==9);
-  for(unsigned i=0;i<4;i++){
-    assert(map->weight[i]==(i==3?600u:300u));
-    assert(seen[i]==map->slots[i] && seen[i]==(i==3?25u:13u));
-  }
-  /* No mid-generation refresh, even if an override changes. */
-  assert(!setenv(variable,"1,1,1,1",1));
+static unsigned check_symmetric_flows(const product_runtime_owner_map_t *map,int tcp) {
   product_worker_layout_t layout={.worker_count=4,.hash_seed=UINT64_C(0x6f776e65722d3137)};
   unsigned remapped=0;
   for(unsigned port=10000;port<11024;++port){
-    u8 packet[28]={0x45,0,0,28,0,0,0,0,64,17,0,0,10,0,0,1,10,0,0,2,
+    u8 packet[40]={0x45,0,0,28,0,0,0,0,64,17,0,0,10,0,0,1,10,0,0,2,
                    port>>8,port&255,0,53,0,8,0,0};
-    product_packet_ingress_t ingress={.data=packet,.length=sizeof(packet),
+    if(tcp) {
+      packet[3]=40; packet[9]=6; packet[32]=0x50; packet[33]=2;
+    }
+    product_packet_ingress_t ingress={.data=packet,.length=packet[3],
       .origin_obligation_id=1,.current_worker=4,.io_only_worker=1};
     product_packet_lease_t first,reply,assembled;
     assert(product_packet_admit(&layout,&ingress,&first)==PRODUCT_PACKET_OK);
     u64 hash=first.assignment.canonical_hash;
-    u16 target=map->owner_lut[hash&63];
+    assert(first.assignment.key.kind==PRODUCT_OWNER_KEY_L4_PORTS);
+    u16 target=tcp ? map->tcp_lut[hash&63] : map->default_lut[hash&63];
     remapped+=target!=first.assignment.execution_owner;
     product_graph_admit_owner(map,&first,4);
     assert(first.assignment.execution_owner==target && first.primary_handoff_count==1);
@@ -1208,7 +1297,70 @@ static void owner_placement(void) {
     assert(reply.assignment.source_is_a!=first.assignment.source_is_a);
     assert(!reply.primary_handoff_count && reply.distribution==PRODUCT_PACKET_DISTRIBUTION_LOCAL);
   }
-  assert(remapped && !unsetenv(variable));
+  return remapped;
+}
+
+static void owner_placement(void) {
+  product_runtime_owner_map_t *map = &product_packet_graph_main.owner_map;
+  const char *variable = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
+  assert(!unsetenv(variable));
+  for (u32 n=1; n<=PRODUCT_VPP_MAX_FLOW_OWNERS; ++n) {
+    product_runtime_topology_owner_map(map,n,NULL, PRODUCT_TOPOLOGY_VPN);
+    assert(!map->weighted);
+    for (u32 i=0; i<n; ++i) {
+      assert(map->weight[i]==1);
+      assert(map->slots[i]==64/n+(i<64%n));
+    }
+    for (u64 h=0; h<256; ++h) {
+      product_owner_assignment_t a={.canonical_hash=h,.execution_owner=h%n};
+      assert(map->default_lut[h&63]==(h&63)%n);
+      assert(product_graph_owner(map,&a)==h%n);
+    }
+  }
+  const char *invalid_or_equal[]={"300,300,300,300","1,0,1,1","1,2,3","1,2,3,4,5",
+                                  "1,2,3,4294967296","1,-2,3,4","1,2,3,4x"};
+  for (unsigned i=0; i<sizeof(invalid_or_equal)/sizeof(invalid_or_equal[0]); ++i) {
+    assert(!setenv(variable,invalid_or_equal[i],1));
+    product_runtime_topology_owner_map(map,4,NULL, PRODUCT_TOPOLOGY_VPN);
+    assert(!map->weighted);
+    for (unsigned j=0; j<4; ++j) assert(map->weight[j]==1 && map->slots[j]==16);
+  }
+  assert(!setenv(variable,"1,1,1,4294967295",1));
+  product_runtime_topology_owner_map(map,4,NULL, PRODUCT_TOPOLOGY_VPN);
+  assert(map->weighted && map->slots[3]==61);
+  assert(!setenv(variable,"300,300,300,600",1));
+  product_runtime_topology_owner_map(map,4,NULL, PRODUCT_TOPOLOGY_VPN);
+  product_runtime_owner_map_t repeat;
+  product_runtime_topology_owner_map(&repeat,4,NULL, PRODUCT_TOPOLOGY_VPN);
+  assert(!memcmp(map,&repeat,sizeof(repeat)));
+  assert(map->weighted);
+  unsigned seen[4]={0}, changed=0;
+  for(unsigned slot=0;slot<64;++slot){
+    unsigned owner=map->default_lut[slot];
+    assert(owner<4);
+    ++seen[owner];
+    changed+=owner!=slot%4;
+  }
+  assert(changed==9);
+  for(unsigned i=0;i<4;i++){
+    assert(map->weight[i]==(i==3?600u:300u));
+    assert(seen[i]==map->slots[i] && seen[i]==(i==3?25u:13u));
+  }
+  /* No mid-generation refresh, even if an override changes. */
+  assert(!setenv(variable,"1,1,1,1",1));
+  assert(check_symmetric_flows(map,0) && check_symmetric_flows(map,1));
+  assert(!unsetenv(variable) && !unsetenv("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT"));
+  const u32 capacities[]={160,160,160,498};
+  product_runtime_topology_map_capacities(map,4,capacities,PRODUCT_TOPOLOGY_VPN);
+  assert(!setenv("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT","0",1));
+  assert(check_symmetric_flows(map,0) && !check_symmetric_flows(map,1));
+  for(unsigned slot=0;slot<64;slot++) {
+    product_owner_assignment_t other={.canonical_hash=slot,.execution_owner=slot%4,.key.protocol=58};
+    assert(product_graph_owner(map,&other)==map->default_lut[slot]);
+  }
+  product_runtime_topology_map_capacities(map,4,capacities,PRODUCT_TOPOLOGY_VPN);
+  assert(check_symmetric_flows(map,0) && check_symmetric_flows(map,1));
+  assert(!unsetenv("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT"));
   puts("PASS weighted owner mapping: full modulo fallback, 13/13/13/25, bidirectional and fragment identity");
 }
 
@@ -1276,6 +1428,7 @@ int main(void) {
   owner_placement();
   parsed_udp_facts_survive_inline_metadata();
   admit_hold();
+  window_credit();
   primary_mixed64_regression();
   primary_partial();
   primary_boundaries();

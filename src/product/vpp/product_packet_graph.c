@@ -320,6 +320,7 @@ typedef struct
   u32 misroute_next;
 #endif
   u32 primary_credit_limit, primary_ring_slots, completion_ring_slots;
+  u8 window_credit;
   u32 completion_pending_returns;
   u64 primary_published, primary_received, primary_rejected;
   u64 primary_rejected_credit, primary_rejected_enqueue;
@@ -501,9 +502,11 @@ product_graph_owner (const product_runtime_owner_map_t *map,
 {
   /* The equal-weight LUT begins with the identity permutation. Select the
    * index before the load, retaining full modulo even when N doesn't divide 64. */
-  u16 slot = map->weighted ? assignment->canonical_hash & (PRODUCT_OWNER_LUT_SIZE - 1)
-                           : assignment->execution_owner;
-  return map->owner_lut[slot];
+  int tcp = assignment->key.protocol == 6;
+  int weighted = tcp ? map->tcp_weighted : map->weighted;
+  u16 slot = weighted ? assignment->canonical_hash & (PRODUCT_OWNER_LUT_SIZE - 1)
+                      : assignment->execution_owner;
+  return tcp ? map->tcp_lut[slot] : map->default_lut[slot];
 }
 
 static_always_inline void
@@ -1131,14 +1134,30 @@ typedef enum
   PRODUCT_HANDOFF_CORRECTIVE,
 } product_handoff_stage_t;
 
+static u32
+product_handoff_credit_take_up_to (product_packet_graph_main_t *graph, u16 owner, u32 count)
+{
+  u32 available = clib_atomic_load_acq_n (&graph->handoff_credits[owner]);
+  while (available)
+    {
+      u32 grant = available < count ? available : count;
+      if (clib_atomic_cmp_and_swap_acq_relax_n (
+            &graph->handoff_credits[owner], &available, available - grant, 0))
+        {
+          PRODUCT_EVIDENCE_ADD (handoff_credit_debt, grant);
+          clib_atomic_fetch_add_relax (&graph->lifecycle_handoffs, grant);
+          return grant;
+        }
+    }
+  return 0;
+}
+
 static int
 product_handoff_credit_reserve (product_packet_graph_main_t *graph,
                                 u16 target_worker,
                                 product_handoff_stage_t stage,
                                 u64 obligation)
 {
-  u32 available;
-
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   if (graph->congestion_fixture && obligation == UINT64_C (174001)
       && stage == PRODUCT_HANDOFF_PRIMARY)
@@ -1148,26 +1167,15 @@ product_handoff_credit_reserve (product_packet_graph_main_t *graph,
   (void) obligation;
 #endif
 
-  available = clib_atomic_load_acq_n (&graph->handoff_credits[target_worker]);
-  while (available != 0)
-    if (clib_atomic_cmp_and_swap_acq_relax_n (
-          &graph->handoff_credits[target_worker], &available, available - 1,
-          0))
-      {
-        PRODUCT_EVIDENCE_ADD (handoff_credit_debt, 1);
-        clib_atomic_fetch_add_relax (&graph->lifecycle_handoffs, 1);
-        return 1;
-      }
-  return 0;
+  return product_handoff_credit_take_up_to (graph, target_worker, 1);
 }
 
 static u32
-product_handoff_credit_release (product_packet_graph_main_t *graph,
-                                u16 target_worker)
+product_handoff_credit_release (product_packet_graph_main_t *graph, u16 owner, u32 count)
 {
-  u32 previous = clib_atomic_fetch_add_relax (&graph->handoff_credits[target_worker], 1);
-  clib_atomic_fetch_sub_relax (&graph->lifecycle_handoffs, 1);
-  PRODUCT_EVIDENCE_SUB (handoff_credit_debt, 1);
+  u32 previous = clib_atomic_fetch_add_relax (&graph->handoff_credits[owner], count);
+  clib_atomic_fetch_sub_relax (&graph->lifecycle_handoffs, count);
+  PRODUCT_EVIDENCE_SUB (handoff_credit_debt, count);
   return previous;
 }
 
@@ -1175,12 +1183,13 @@ product_handoff_credit_release (product_packet_graph_main_t *graph,
 /* The last available credit can be restored by a retained enqueue
  * rejection as well as a dequeue. Both must honor an armed capture wait. */
 static void
-product_primary_credit_notify (product_packet_graph_main_t *graph, u16 owner, u32 previous)
+product_primary_credit_notify (product_packet_graph_main_t *graph, u16 owner,
+                               u32 previous, u32 count)
 {
   if (graph->adapter_kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN) return;
   if (graph->owner_count > 1)
     {
-      /* Every saturated shard has a 0 -> 1 edge. The origin rechecks the
+      /* Every saturated shard has a 0 -> non-zero edge. The origin rechecks the
        * mask after arming and bounds a partial-shard wait independently. */
       if (!previous) product_vpn_tun_primary_recovered (graph->generation, owner, 1);
       return;
@@ -1188,7 +1197,7 @@ product_primary_credit_notify (product_packet_graph_main_t *graph, u16 owner, u3
 
   u32 capacity = graph->primary_credit_limit;
   u32 watermark = product_vpn_tun_primary_watermark (capacity);
-  u32 updated = previous + 1;
+  u32 updated = previous + count;
   /* Full is the last possible edge before the owner goes idle. The
    * exchange consumes an arm only once, even if both edges are reached. */
   if ((previous < watermark && updated >= watermark) ||
@@ -1199,9 +1208,26 @@ product_primary_credit_notify (product_packet_graph_main_t *graph, u16 owner, u3
 }
 
 static void
-product_primary_credit_returned (product_packet_graph_main_t *graph, u16 owner)
+product_primary_credit_returned (product_packet_graph_main_t *graph, u16 owner, u32 count)
 {
-  product_primary_credit_notify (graph, owner, product_handoff_credit_release (graph, owner));
+  u32 previous = product_handoff_credit_release (graph, owner, count);
+  product_primary_credit_notify (graph, owner, previous, count);
+}
+
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+static int
+product_window_credit_enabled (product_adapter_obligation_kind_t kind)
+{
+  const char *option = getenv ("SAKAMOTO_PRODUCT_VPN_WINDOW_CREDIT");
+  return kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN && (!option || strcmp (option, "0"));
+}
+#endif
+
+static_always_inline void
+product_primary_received (product_packet_graph_main_t *graph, u16 owner, u32 count)
+{
+  clib_atomic_fetch_add_relax (&graph->primary_received, count);
+  product_primary_credit_returned (graph, owner, count);
 }
 #endif
 
@@ -1231,7 +1257,7 @@ product_handoff_enqueue (vlib_main_t *vm, vlib_node_runtime_t *node,
       && metadata->origin_obligation_id == UINT64_C (174002)
       && stage == PRODUCT_HANDOFF_CORRECTIVE)
     {
-      product_handoff_credit_release (graph, target_worker);
+      product_handoff_credit_release (graph, target_worker, 1);
       return 0;
     }
 #endif
@@ -1246,7 +1272,7 @@ product_handoff_enqueue (vlib_main_t *vm, vlib_node_runtime_t *node,
     {
       metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
       product_metadata_store (vlib_get_buffer (vm, buffer_index), metadata);
-      product_handoff_credit_release (graph, target_worker);
+      product_handoff_credit_release (graph, target_worker, 1);
       return 0;
     }
   return 1;
@@ -1463,11 +1489,11 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node, int reserve
       metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
       product_metadata_store (vlib_get_buffer (vm, bi), metadata);
       /* Publish the rejecting shard before waking a capture recheck. */
-      u32 previous = product_handoff_credit_release (graph, owner);
+      u32 previous = product_handoff_credit_release (graph, owner, 1);
       clib_atomic_fetch_add_relax (&graph->enqueue_reject_by_owner[owner], 1);
       clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, 1);
       __atomic_fetch_add (&graph->primary_rejected, 1, __ATOMIC_RELEASE);
-      product_primary_credit_notify (graph, owner, previous);
+      product_primary_credit_notify (graph, owner, previous, 1);
       return 0;
     }
   clib_atomic_fetch_add_relax (&graph->primary_published, 1);
@@ -1493,6 +1519,23 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_primary_batch_t batch;
   batch.count = 0;
+  u8 grants[PRODUCT_GRAPH_WORKERS] = {0};
+  if (graph->window_credit && !stopping)
+    {
+      /* Bound reservations by this turn's budget, even with >4 full
+       * FIFOs. The round-robin walk below spends every grant exactly once. */
+      u32 remaining = PRODUCT_PACKET_BATCH_SIZE;
+      u32 queues = __builtin_popcountll (ready);
+      for (u64 pending = ready; pending; pending &= pending - 1)
+        {
+          u16 owner = __builtin_ctzll (pending);
+          u32 request = clib_min (hold->queues[owner].count, remaining / queues);
+          grants[owner] = product_handoff_credit_take_up_to (graph, owner, request);
+          if (!grants[owner]) ready &= ~(UINT64_C (1) << owner);
+          remaining -= grants[owner];
+          --queues;
+        }
+    }
 #endif
   for (u32 budget = PRODUCT_PACKET_BATCH_SIZE; ready && budget; --budget)
     {
@@ -1507,8 +1550,9 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
       product_metadata_load (buffer, &metadata);
       ASSERT (metadata.expected_owner == owner && metadata.generation == graph->generation &&
               !(metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT));
-      if (!stopping && !product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
-                                                        metadata.origin_obligation_id))
+      if (!stopping && !graph->window_credit &&
+          !product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
+                                           metadata.origin_obligation_id))
         {
           ready &= ~bit;
           continue;
@@ -1523,7 +1567,8 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
         {
           ++hold->retried;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-          product_primary_batch_stage (vm, node, &batch, bi, &metadata);
+          if (graph->window_credit && !--grants[owner]) ready &= ~bit;
+          product_primary_batch_stage (vm, &batch, bi, &metadata);
           continue;
 #else
           product_packet_processing_bypass_reason_t reason;
@@ -1540,7 +1585,7 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
       vlib_buffer_enqueue_to_single_next (vm, node, &bi, PRODUCT_ADMIT_NEXT_TERMINAL, 1);
     }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  product_primary_batch_flush (vm, node, &batch);
+  product_primary_batch_publish (vm, node, &batch);
 #endif
 }
 #endif
@@ -1843,7 +1888,7 @@ VLIB_NODE_FN (product_packet_owner_guard_node)
       if (metadata.generation != graph->generation)
         {
           if (metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT)
-            product_handoff_credit_release (graph, metadata.expected_owner);
+            product_handoff_credit_release (graph, metadata.expected_owner, 1);
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
           PRODUCT_EVIDENCE_ADD (stale_events_rejected, 1);
 #endif
@@ -1860,7 +1905,7 @@ VLIB_NODE_FN (product_packet_owner_guard_node)
 #endif
       if (metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT)
         {
-          product_handoff_credit_release (graph, metadata.expected_owner);
+          product_handoff_credit_release (graph, metadata.expected_owner, 1);
           metadata.state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
           product_metadata_store (buffer, &metadata);
       }
@@ -1952,6 +1997,10 @@ VLIB_NODE_FN (product_packet_policy_node)
   u32 *from = vlib_frame_vector_args (frame);
   u32 index;
 
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  u16 worker = vlib_get_worker_index (vm->thread_index);
+  u32 received = 0;
+#endif
   PRODUCT_EVIDENCE_ADD (policy_vectors, frame->n_vectors);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
@@ -2007,10 +2056,13 @@ VLIB_NODE_FN (product_packet_policy_node)
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT)
         {
-          product_primary_credit_returned (graph, metadata.expected_owner);
+          /* Fault-injected misroutes still owe the canonical owner. */
+          if (graph->window_credit && metadata.expected_owner == worker)
+            ++received;
+          else
+            product_primary_received (graph, metadata.expected_owner, 1);
           metadata.state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
           product_metadata_store (buffer, &metadata);
-          clib_atomic_fetch_add_relax (&graph->primary_received, 1);
           if (metadata.state_bits & PRODUCT_META_TRACE)
             fprintf (stderr, "s205 event=primary_dequeue node=%u thread=%u buffer=%u token=%llu generation=%llu owner=%u primary=%u corrective=%u\n",
               node->node_index, vm->thread_index, buffer_index,
@@ -2123,6 +2175,9 @@ VLIB_NODE_FN (product_packet_policy_node)
       stats->policy_hold_max_ns = clib_max (stats->policy_hold_max_ns, held);
       product_policy_snapshot_release (graph, &batch_snapshot);
     }
+#endif
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  if (received) product_primary_received (graph, worker, received);
 #endif
   return frame->n_vectors;
 }
@@ -2991,10 +3046,11 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
       if (thread < vec_len (vlib_worker_threads))
         tids[owner] = vlib_worker_threads[thread].lwp;
     }
-  product_runtime_topology_owner_map (&graph->owner_map, graph->owner_count, tids);
+  product_runtime_topology_owner_map (&graph->owner_map, graph->owner_count, tids, profile);
 
   graph->generation = generation;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  graph->window_credit = product_window_credit_enabled (adapter_kind);
   clib_memset (product_packet_batch_stats, 0, sizeof (product_packet_batch_stats));
 #endif
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE

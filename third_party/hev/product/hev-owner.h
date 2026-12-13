@@ -288,6 +288,12 @@ void hev_owner_quiesce (hev_owner_t *owner);
 /* Close storage only after stopped and all accepted callback work has drained. */
 int hev_owner_destroy (hev_owner_t *owner);
 hev_owner_snapshot_t hev_owner_snapshot (const hev_owner_t *owner);
+/* Separate from the stable by-value snapshot. Counts successful spans > MSS
+ * and rounds that retried a rejected span at single-MSS granularity. */
+typedef struct {
+  uint64_t multi_mss_commits, multi_mss_fallback;
+} hev_owner_tcp_writes_t;
+hev_owner_tcp_writes_t hev_owner_tcp_writes (const hev_owner_t *owner);
 int hev_owner_poll_fd (const hev_owner_t *owner);
 const char *hev_owner_upstream_revision (void);
 

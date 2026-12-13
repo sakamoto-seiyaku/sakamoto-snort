@@ -1,0 +1,32 @@
+--- a/third-part/lwip/src/core/tcp.c
++++ b/third-part/lwip/src/core/tcp.c
+@@ -1264,6 +1264,11 @@
+
+   err = ERR_OK;
+
++  /* Restore elapsed RTO time up to (but excluding) this tick. Due
++   * PCBs then get the normal retry-limit and strict 2MSL checks. */
++  if (hev_ctx->tcp_fin_due) {
++    hev_ctx->tcp_fin_due(hev_ctx->tcp_opaque);
++  }
+   ++hev_ctx->tcp_clock;
+   ++hev_ctx->tcp_timer_count;
+
+@@ -1446,6 +1451,17 @@
+       if (hev_ctx->tcp_changed) {
+         goto tcp_slowtmr_start;
+       }
++    } else if (fin_managed && hev_ctx->tcp_fin_park && hev_ctx->tcp_fin_park(pcb)) {
++      /* The tuple index remains authoritative. Unlink with the cursor we
++       * already have instead of searching the active list on each close. */
++      struct tcp_pcb *next = pcb->next;
++      if (prev != NULL) {
++        prev->next = next;
++      } else {
++        hev_ctx->tcp_active = next;
++      }
++      pcb->next = NULL;
++      pcb = next;
+     } else {
+       /* get the 'next' element now and work with 'prev' below (in case of abort) */
+       prev = pcb;
