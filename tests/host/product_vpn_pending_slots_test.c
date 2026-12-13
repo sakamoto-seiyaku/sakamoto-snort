@@ -104,32 +104,40 @@ static void token_limit(void)
 static void held_slots(void)
 {
   product_vpn_pending_slots_t ledger = {.generation = GENERATION};
-  product_vpn_admit_fifo_t queues[16] = {0};
+  product_vpn_admit_fifo_t queues[4] = {0};
   /* All queues together still have only the original 256 capture slots. */
   for (unsigned i = 0; i < PRODUCT_VPN_PENDING_CAPACITY; ++i) {
     capture(&ledger, i);
-    assert(product_vpn_admit_push(&queues[i % 16], i));
+    assert(product_vpn_admit_push(&queues[i % 4], i));
   }
   assert(!product_vpn_pending_next(&ledger));
   assert(!product_vpn_admit_push(&queues[0], 256));
-  for (unsigned i = 0; i < 16; ++i) {
+  for (unsigned i = 0; i < 4; ++i) {
     product_vpn_admit_fifo_t *fifo = &queues[i];
     uint64_t replacement[7];
     for (unsigned n = 0; n < 7; ++n) {
       unsigned bi = product_vpn_admit_pop(fifo);
-      assert(bi == i + 16 * n);
+      assert(bi == i + 4 * n);
       assert(product_vpn_pending_release(&ledger, GENERATION, bi + 1, bi));
       replacement[n] = capture(&ledger, bi + 256);
       assert(product_vpn_admit_push(fifo, bi + 256));
     }
-    for (unsigned n = 7; n < 23; ++n) {
+    for (unsigned n = 7; n < 71; ++n) {
       unsigned bi = product_vpn_admit_pop(fifo);
-      assert(bi == i + 16 * n);
-      uint64_t token = n < 16 ? bi + 1 : replacement[n - 16];
+      assert(bi == i + 4 * n);
+      uint64_t token = n < 64 ? bi + 1 : replacement[n - 64];
       assert(product_vpn_pending_release(&ledger, GENERATION, token, bi));
     }
     assert(!fifo->count);
   }
+  /* Verify bounded runtime limit (e.g. 16-slot A/B cap). */
+  product_vpn_admit_fifo_t bounded = {0};
+  for (unsigned i = 0; i < 16; ++i)
+    assert(product_vpn_admit_push_limit(&bounded, i, 16));
+  assert(!product_vpn_admit_push_limit(&bounded, 16, 16));
+  for (unsigned i = 0; i < 16; ++i)
+    assert(product_vpn_admit_pop(&bounded) == i);
+  assert(!bounded.count);
   assert(!ledger.count);
 }
 

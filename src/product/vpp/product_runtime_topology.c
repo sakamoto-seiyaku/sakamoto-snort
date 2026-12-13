@@ -158,9 +158,12 @@ product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
       uint32_t minimum = capacities[0];
       for (uint32_t i = 1; i < count; ++i)
         if (capacities[i] < minimum) minimum = capacities[i];
-      /* UDP can use up to 2x capacity. Root and unified VPN retain the
+      /* UDP can use up to 3x capacity (2x via SAKAMOTO_PRODUCT_UDP_LUT_CAP=2)
+       * to match big.LITTLE core ratios. Root and unified VPN retain the
        * historical ceil(1.25x) cap; TCP has one Broker per owner. */
-      uint64_t cap = split ? (uint64_t) minimum * 2 :
+      const char *udp_cap = getenv ("SAKAMOTO_PRODUCT_UDP_LUT_CAP");
+      uint64_t udp_mult = (udp_cap && !strcmp (udp_cap, "2")) ? 2 : 3;
+      uint64_t cap = split ? (uint64_t) minimum * udp_mult :
                              ((uint64_t) minimum * 5 + 3) / 4;
       for (uint32_t i = 0; i < count; ++i)
         map->weight[i] = capacities[i] > cap ? (uint32_t) cap : capacities[i];

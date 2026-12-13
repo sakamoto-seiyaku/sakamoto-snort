@@ -142,6 +142,7 @@ static clib_error_t *read_ready(clib_file_t *file)
     }
   } else {
     if (file->private_data == STACK_BROKER) owner->broker_ready = 1;
+    else if (owner->stack) product_vpn_flow_stack_mark_reactor_ready(owner->stack);
     ++owner->ready_wakes;
   }
   schedule(vlib_get_main());
@@ -351,12 +352,15 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   const char *tiered = getenv("SAKAMOTO_PRODUCT_VPN_TCP_TIERED_RING");
   const char *direct = getenv("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT");
   const char *segment = getenv("SAKAMOTO_PRODUCT_VPN_UDP_SEGMENT");
+  const char *reactor_hint = getenv("SAKAMOTO_PRODUCT_VPN_REACTOR_HINT");
   if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
   if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
   if (segment && strcmp(segment, "0") && strcmp(segment, "1")) return 0;
+  if (reactor_hint && strcmp(reactor_hint, "0") && strcmp(reactor_hint, "1")) return 0;
   limits.tcp_tiered_ring = !tiered || *tiered == '1';
   limits.direct_connect = !direct || *direct == '1';
   limits.udp_segment = !segment || *segment == '1';
+  limits.reactor_hint = !reactor_hint || *reactor_hint == '1';
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Validation may reduce real startup limits, never resize live storage or
    * enlarge the development baseline. Owners retain independent quotas. */

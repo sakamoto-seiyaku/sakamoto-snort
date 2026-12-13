@@ -36,7 +36,7 @@ typedef struct {
   uint32_t max_packet_bytes, task_stack_bytes, broker_timeout_ms, idle_timeout_ms;
   uint32_t max_closing_pcbs;
   uint32_t tcp_tiered_ring, direct_connect;
-  uint32_t udp_segment;
+  uint32_t udp_segment, reactor_hint;
   uint32_t *pressure_active;
   uint32_t (*return_available)(uint32_t owner, uint64_t generation);
   product_vpn_flow_stack_output_fn output;
@@ -76,5 +76,6 @@ int product_vpn_flow_stack_broker_complete(product_vpn_flow_stack_t *stack,
   uint32_t network_context, int context_known);
 int product_vpn_flow_stack_invalidate_underlay(product_vpn_flow_stack_t *stack,
   uint64_t generation, uint64_t epoch);
+void product_vpn_flow_stack_mark_reactor_ready(product_vpn_flow_stack_t *stack);
 
 #endif

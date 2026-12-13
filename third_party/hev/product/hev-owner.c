@@ -1850,7 +1850,8 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
       !config->max_pbufs || config->max_packet_bytes < 29 ||
       config->max_packet_bytes > 65535 || config->task_stack_bytes < 32768 ||
       config->task_stack_bytes > INT_MAX || !config->broker_timeout_ms ||
-      config->tcp_tiered_ring > 1 || config->direct_connect > 1 || config->udp_segment > 1 ||
+      config->tcp_tiered_ring > 1 || config->direct_connect > 1 ||
+      config->udp_segment > 1 || config->reactor_hint > 1 ||
       !config->udp_idle_timeout_ms || !config->output || !config->broker)
     return NULL;
   hev_owner_t *owner = calloc(1, sizeof(*owner));
@@ -1895,6 +1896,8 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
     free(owner->scratch); free(owner); return NULL;
   }
   owner->scheduler = hev_task_system_get_context();
+  owner->scheduler->external_reactor_hint = !!config->reactor_hint;
+  owner->scheduler->external_reactor_ready = 1;
   hev_lwip_context_init(&owner->lwip);
   owner->lwip.max_pbufs = config->max_pbufs;
   owner->lwip.max_pcbs = owner->config.max_pcbs;
@@ -2117,6 +2120,8 @@ void hev_owner_quiesce(hev_owner_t *owner)
   if (owner->stats.running) {
     if (owner->stats.tcp_rx_rounds) trace_tcp_window(owner);
     owner->stats.running = 0;
+    owner->scheduler->external_reactor_hint = 0;
+    owner->scheduler->external_reactor_ready = 1;
     for (unsigned i = 0; i < SESSION_BUCKETS; ++i)
       for (owner_session_t *s = owner->sessions[i]; s; s = s->next)
         close_session(s, "quiesce");
@@ -2364,6 +2369,14 @@ int hev_owner_poll_fd(const hev_owner_t *owner)
   if (!owner || (owner->bound && !pthread_equal(owner->thread, pthread_self())))
     return -1;
   return owner->scheduler->reactor->fd;
+}
+
+void hev_owner_mark_reactor_ready(hev_owner_t *owner)
+{
+  if (!owner || !owner->scheduler ||
+      (owner->bound && !pthread_equal(owner->thread, pthread_self())))
+    return;
+  owner->scheduler->external_reactor_ready = 1;
 }
 
 const char *hev_owner_upstream_revision(void)

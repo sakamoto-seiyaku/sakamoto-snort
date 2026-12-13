@@ -130,6 +130,14 @@ final class RuntimeDebugFaultHooks {
                     Log.isLoggable("SakamotoNoCaptureBufCache", Log.DEBUG) ? "0" : "1");
             builder.environment().put("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT",
                     Log.isLoggable("SakamotoUnifiedLut", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_REACTOR_HINT",
+                    Log.isLoggable("SakamotoNoReactorHint", Log.DEBUG) ? "0" : "1");
+            if (Log.isLoggable("SakamotoSmallAdmitHold", Log.DEBUG)) {
+                builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD_LIMIT", "16");
+            }
+            if (Log.isLoggable("SakamotoUdpLutCap2", Log.DEBUG)) {
+                builder.environment().put("SAKAMOTO_PRODUCT_UDP_LUT_CAP", "2");
+            }
             String weights = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
             if (!builder.environment().containsKey(weights)) {
                 // The dedicated TUN worker is not a flow owner.

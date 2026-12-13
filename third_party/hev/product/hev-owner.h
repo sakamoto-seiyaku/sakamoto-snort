@@ -119,7 +119,7 @@ typedef struct {
    * Zero selects the default, storage is allocated only on demand. */
   uint32_t max_closing_pcbs;
   uint32_t tcp_tiered_ring, direct_connect;
-  uint32_t udp_segment;
+  uint32_t udp_segment, reactor_hint;
   /* Optional owner-lifetime publication slot; readers use atomic loads. */
   uint32_t *pressure_active;
   hev_owner_return_available_fn return_available;
@@ -295,6 +295,7 @@ typedef struct {
 } hev_owner_tcp_writes_t;
 hev_owner_tcp_writes_t hev_owner_tcp_writes (const hev_owner_t *owner);
 int hev_owner_poll_fd (const hev_owner_t *owner);
+void hev_owner_mark_reactor_ready (hev_owner_t *owner);
 const char *hev_owner_upstream_revision (void);
 
 #endif

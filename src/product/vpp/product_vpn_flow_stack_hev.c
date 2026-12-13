@@ -112,7 +112,8 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .max_pcbs = config->max_pcbs, .max_sockets = config->max_sockets,
     .max_closing_pcbs = config->max_closing_pcbs, .return_available = config->return_available,
     .tcp_tiered_ring = config->tcp_tiered_ring, .direct_connect = config->direct_connect,
-    .udp_segment = config->udp_segment, .pressure_active = config->pressure_active,
+    .udp_segment = config->udp_segment, .reactor_hint = config->reactor_hint,
+    .pressure_active = config->pressure_active,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
     .broker_timeout_ms = config->broker_timeout_ms,
@@ -230,6 +231,9 @@ int product_vpn_flow_stack_close(product_vpn_flow_stack_t *stack)
 
 int product_vpn_flow_stack_poll_fd(const product_vpn_flow_stack_t *stack)
 { return stack ? hev_owner_poll_fd(stack->owner) : -1; }
+
+void product_vpn_flow_stack_mark_reactor_ready(product_vpn_flow_stack_t *stack)
+{ if (stack) hev_owner_mark_reactor_ready(stack->owner); }
 
 int product_vpn_flow_stack_broker_complete(product_vpn_flow_stack_t *stack,
   uint64_t generation, uint64_t session, unsigned error, uint64_t epoch,

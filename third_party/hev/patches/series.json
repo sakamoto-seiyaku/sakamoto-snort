@@ -169,5 +169,11 @@
     "sha256": "7640cbe668d2cd4cec9867ba9afef3021c73226a5e66500e8ed717fd08fec32e",
     "purpose": "Return only due standalone LAST_ACK PCBs to the normal lwIP slow timer and unlink dormant FINs during its existing pass",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0033-reactor-ready-hint.patch",
+    "sha256": "c9272db7c08fa290647e176d3a471f155ddfa405752a00c78b02491a6a4c6342",
+    "purpose": "Skip redundant zero-timeout reactor epoll_wait calls when the external VPP reactor poll reported no ready socket events",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

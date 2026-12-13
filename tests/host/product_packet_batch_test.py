@@ -317,7 +317,7 @@ dependencies += r'''
 #define TUN_RESUME_CREDIT 3
 static struct {
   u64 generation, primary_waiting;
-  u32 origin_worker, stop_started, admit_hold;
+  u32 origin_worker, stop_started, admit_hold, admit_hold_limit;
   product_vpn_admit_hold_t hold;
   product_vpn_pending_slots_t capture;
 } tun;
@@ -665,6 +665,12 @@ static void admit_hold(void) {
   }
   assert(!tun.capture.count && !g->lifecycle_handoffs);
   start_hold();
+  for(u32 i=0;i<PRODUCT_VPN_ADMIT_HOLD_LIMIT;i++)assert(admit_capture(i,0));
+  assert(!admit_capture(PRODUCT_VPN_ADMIT_HOLD_LIMIT,0));
+  assert(g->primary_rejected_credit==1 && tun.hold.overflowed==1 && tun.hold.retained==PRODUCT_VPN_ADMIT_HOLD_LIMIT);
+  assert(!g->primary_published && tun.capture.count==PRODUCT_VPN_ADMIT_HOLD_LIMIT+1);
+  start_hold();
+  tun.admit_hold_limit=16;
   for(u32 i=0;i<16;i++)assert(admit_capture(i,0));
   assert(!admit_capture(16,0));
   assert(g->primary_rejected_credit==1 && tun.hold.overflowed==1 && tun.hold.retained==16);
@@ -744,15 +750,18 @@ static void window_credit(void) {
   product_primary_credit_returned(g,1,4);
   assert(!g->lifecycle_handoffs && g->handoff_credits[0]==4 && g->handoff_credits[1]==4);
 
-  for(unsigned hold=0;hold<=1;hold++) {
-    start_hold(); g->window_credit=1; tun.admit_hold=hold;
+  for(unsigned hold=0;hold<=2;hold++) {
+    start_hold(); g->window_credit=1; tun.admit_hold=hold!=0;
+    tun.admit_hold_limit=(hold==1)?16:PRODUCT_VPN_ADMIT_HOLD_LIMIT;
     g->primary_credit_limit=48; g->handoff_credits[0]=47; g->lifecycle_handoffs=1;
     window_capture(0,64,0);
+    unsigned retained = hold==0 ? 0 : (hold==1 ? 16 : 17);
+    unsigned overflow = hold==1 ? 1 : 0;
     assert(native_calls==1 && native_sizes[0]==47 && credit_cas==1 && g->lifecycle_handoffs==48);
-    assert(tun.hold.retained==16*hold && tun.hold.overflowed==hold);
-    assert(g->primary_rejected_credit==17-16*hold && !g->primary_rejected_enqueue);
+    assert(tun.hold.retained==retained && tun.hold.overflowed==overflow);
+    assert(g->primary_rejected_credit==17-retained && !g->primary_rejected_enqueue);
     for(unsigned i=0;i<64;i++) {
-      assert(transfers[i]==(i<47) && terminals[i]==(i>=47+16*hold));
+      assert(transfers[i]==(i<47) && terminals[i]==(i>=47+retained));
       if(terminals[i]) assert(terminal_metadata[i].runtime_drop_reason==PRODUCT_PACKET_DROP_PRIMARY_HANDOFF_CONGESTION);
     }
   }

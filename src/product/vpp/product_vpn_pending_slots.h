@@ -16,18 +16,26 @@ typedef struct {
 /* An index in this FIFO still occupies its original capture slot. Only
  * the TUN worker touches the queue; the native buffer retains both the
  * parsed graph metadata and the adapter obligation. */
-#define PRODUCT_VPN_ADMIT_HOLD_LIMIT 16U
+#define PRODUCT_VPN_ADMIT_HOLD_LIMIT 64U
 typedef struct {
   uint32_t indices[PRODUCT_VPN_ADMIT_HOLD_LIMIT];
   uint8_t head, count;
 } product_vpn_admit_fifo_t;
 
-static inline int product_vpn_admit_push(product_vpn_admit_fifo_t *fifo, uint32_t bi)
+static inline int product_vpn_admit_push_limit(product_vpn_admit_fifo_t *fifo,
+                                               uint32_t bi, uint32_t limit)
 {
-  if (fifo->count == PRODUCT_VPN_ADMIT_HOLD_LIMIT) return 0;
+  if (!limit || limit > PRODUCT_VPN_ADMIT_HOLD_LIMIT)
+    limit = PRODUCT_VPN_ADMIT_HOLD_LIMIT;
+  if (fifo->count >= limit) return 0;
   fifo->indices[(fifo->head + fifo->count) % PRODUCT_VPN_ADMIT_HOLD_LIMIT] = bi;
   ++fifo->count;
   return 1;
+}
+
+static inline int product_vpn_admit_push(product_vpn_admit_fifo_t *fifo, uint32_t bi)
+{
+  return product_vpn_admit_push_limit(fifo, bi, PRODUCT_VPN_ADMIT_HOLD_LIMIT);
 }
 
 static inline uint32_t product_vpn_admit_pop(product_vpn_admit_fifo_t *fifo)

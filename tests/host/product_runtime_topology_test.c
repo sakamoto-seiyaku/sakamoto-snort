@@ -13,10 +13,11 @@ protocol_maps (void)
   const uint32_t pixel[] = {160, 160, 160, 498};
   const char *split = "SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT";
   const char *weights = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
+  const char *udp_cap = "SAKAMOTO_PRODUCT_UDP_LUT_CAP";
   product_runtime_owner_map_t map, unified;
-  assert (!unsetenv (weights) && !unsetenv (split));
+  assert (!unsetenv (weights) && !unsetenv (split) && !unsetenv (udp_cap));
   product_runtime_topology_map_capacities (&map, 4, pixel, PRODUCT_TOPOLOGY_VPN);
-  assert (map.weighted && !map.tcp_weighted && map.weight[3] == 320);
+  assert (map.weighted && !map.tcp_weighted && map.weight[3] == 480);
   unsigned tcp[4] = {0}, udp[4] = {0};
   for (unsigned slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
     {
@@ -24,8 +25,16 @@ protocol_maps (void)
       ++tcp[map.tcp_lut[slot]];
       ++udp[map.default_lut[slot]];
     }
+  const unsigned expected_udp[4] = {11, 11, 10, 32};
   for (unsigned i = 0; i < 4; ++i)
-    assert (tcp[i] == 16 && udp[i] == (i == 3 ? 25U : 13U) && udp[i] == map.slots[i]);
+    assert (tcp[i] == 16 && udp[i] == expected_udp[i] && udp[i] == map.slots[i]);
+
+  assert (!setenv (udp_cap, "2", 1));
+  product_runtime_topology_map_capacities (&map, 4, pixel, PRODUCT_TOPOLOGY_VPN);
+  assert (map.weighted && !map.tcp_weighted && map.weight[3] == 320);
+  for (unsigned i = 0; i < 4; ++i)
+    assert (map.slots[i] == (i == 3 ? 25U : 13U));
+  assert (!unsetenv (udp_cap));
 
   product_runtime_topology_map_capacities (&unified, 4, pixel, PRODUCT_TOPOLOGY_ROOT);
   assert (unified.weight[3] == 200 && unified.slots[3] == 19);

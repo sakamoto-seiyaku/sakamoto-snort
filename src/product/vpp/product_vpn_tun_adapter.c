@@ -143,6 +143,7 @@ static struct {
   u8 origin_worker, resume_pending;
   tun_pause_t read_paused;
   u8 owner_local_return, admit_hold, adaptive_alloc, start_quantum;
+  u32 admit_hold_limit;
   /* Unsubmitted indices: origin worker only, or shutdown at the barrier. */
   u8 capture_buf_cache;
   u32 cached_count, cached_buffers[32];
@@ -203,7 +204,8 @@ static u32 tun_primary_hint(u32 minimum)
     /* A skewed burst may all hash to the weakest owner. Limit the first
      * burst to its credit plus one FIFO, then leave room for retries. */
     if (tun.admit_hold) {
-      u32 bound = tun.hold.pending ? 4 : pressure.min_owner_remaining + PRODUCT_VPN_ADMIT_HOLD_LIMIT;
+      u32 limit = tun.admit_hold_limit ? tun.admit_hold_limit : PRODUCT_VPN_ADMIT_HOLD_LIMIT;
+      u32 bound = tun.hold.pending ? 8 : pressure.min_owner_remaining + limit;
       if (window > bound) window = bound;
     }
     if (available > window) available = window;
@@ -255,7 +257,7 @@ int product_vpn_tun_admit_retain(uint32_t owner, uint32_t bi, uint64_t generatio
   product_vpn_pending_slot_t *slot = &tun.capture.slots[token % TUN_PENDING];
   if (slot->token != token || slot->buffer != bi) return 0;
   product_vpn_admit_fifo_t *fifo = &tun.hold.queues[owner];
-  if (!product_vpn_admit_push(fifo, bi)) {
+  if (!product_vpn_admit_push_limit(fifo, bi, tun.admit_hold_limit)) {
     ++tun.hold.overflowed;
     return 0;
   }
@@ -1307,6 +1309,15 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
   }
   tun.owner_local_return = tun.owner_local_return_mask != 0;
   tun.admit_hold = tun_option("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD");
+  tun.admit_hold_limit = PRODUCT_VPN_ADMIT_HOLD_LIMIT;
+  const char *hold_limit = getenv("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD_LIMIT");
+  if (hold_limit && *hold_limit) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long parsed = strtoul(hold_limit, &end, 10);
+    if (!errno && end && !*end && parsed >= 1 && parsed <= PRODUCT_VPN_ADMIT_HOLD_LIMIT)
+      tun.admit_hold_limit = (u32)parsed;
+  }
   tun.adaptive_alloc = tun_option("SAKAMOTO_PRODUCT_VPN_ADAPTIVE_ALLOC");
   tun.capture_buf_cache = tun_option("SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE");
   tun.start_quantum = 1;

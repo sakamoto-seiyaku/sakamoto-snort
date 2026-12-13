@@ -1405,6 +1405,39 @@ static void progress_case(int multi, int reactor)
   free(f);
 }
 
+static void reactor_hint_skips_idle_polls(void)
+{
+  fixture_t f = {.family = 4, .generation = 25900};
+  hev_owner_config_t config = {.generation = f.generation, .max_sessions = 4,
+    .max_input_packets = 32, .max_pbufs = 128, .max_packet_bytes = MTU,
+    .task_stack_bytes = 65536, .broker_timeout_ms = 1000, .udp_idle_timeout_ms = 1000,
+    .reactor_hint = 1, .output = output, .broker = broker, .trace = trace, .opaque = &f};
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner);
+  /* Initial step drains startup reactor readiness once. */
+  (void)hev_owner_step(owner, 4, 1000);
+  hev_owner_snapshot_t after_init = hev_owner_snapshot(owner);
+  assert(after_init.scheduler_io_polls == 1);
+  /* Subsequent idle steps with no reactor readiness skip epoll_wait(0). */
+  for (unsigned i = 0; i < 16; ++i)
+    (void)hev_owner_step(owner, 4, 1000);
+  hev_owner_snapshot_t skipped = hev_owner_snapshot(owner);
+  assert(skipped.scheduler_io_polls == 1);
+  /* External STACK_REACTOR readiness authorizes exactly one poll. */
+  hev_owner_mark_reactor_ready(owner);
+  (void)hev_owner_step(owner, 4, 1000);
+  (void)hev_owner_step(owner, 4, 1000);
+  hev_owner_snapshot_t marked = hev_owner_snapshot(owner);
+  assert(marked.scheduler_io_polls == 2);
+  /* Quiesce disables reactor_hint so shutdown always polls unconditionally. */
+  hev_owner_quiesce(owner);
+  hev_owner_step_result_t r = hev_owner_step(owner, 4, 1000);
+  assert(r.stopped);
+  hev_owner_snapshot_t stopped = hev_owner_snapshot(owner);
+  assert(stopped.scheduler_io_polls >= 3);
+  assert(!hev_owner_destroy(owner));
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1715,7 +1748,10 @@ int main(int argc, char **argv)
   for (int i = 0; i < 2; ++i) if (peers[i] >= 0) close(peers[i]);
   free(fixtures);
   if (hold_ack) scaled_window(family);
-  if (argc == 1) transport_churn();
+  if (argc == 1) {
+    transport_churn();
+    reactor_hint_skips_idle_polls();
+  }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :
          underlay ? "underlay invalidation/RST, no byte-stream reconnect" :

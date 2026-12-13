@@ -285,7 +285,11 @@ static u32 clib_file_add(void *main,clib_file_t *file) {
 
 dependencies = r'''
 static u64 ticks, timer_deadline;
-static unsigned timer_calls, broker_messages, broker_cost, notifications;
+static unsigned timer_calls, broker_messages, broker_cost, notifications, reactor_marks;
+void product_vpn_flow_stack_mark_reactor_ready(product_vpn_flow_stack_t *stack) {
+  assert(stack == owners[1].stack);
+  ++reactor_marks;
+}
 static uint32_t product_vpn_tun_return_available(uint32_t owner, uint64_t generation) {
   assert(owner==1 && vm.thread_index==2 && generation==tun.generation);
   return 16;
@@ -625,7 +629,7 @@ static void owner_events(void) {
   product_vpn_flow_stack_driver_input_done(&vm,0);
   u64 first=owner->pending_since_ns;
   for(unsigned i=0;i<64;i++)product_vpn_flow_stack_driver_input_done(&vm,0);
-  assert(!read_ready(&event) && !drain_broker(owner,ticks) && !owner->broker_drains);
+  assert(!read_ready(&event) && !drain_broker(owner,ticks) && !owner->broker_drains && reactor_marks==1);
   assert(interrupts==1 && owner->schedule_calls==1 && first);
   assert(product_vpn_stack_take_pending(&owner->pending_since_ns)==first);
   product_vpn_flow_stack_driver_return_recovered(1,tun.generation-1);
@@ -647,7 +651,7 @@ static void owner_events(void) {
   assert(owner->hev_step_ns==100 && owner->udp_drain_step_ns==10 && owner->mixed_step_ns==20);
   assert(owner->tcp_progress_step_ns==30 && owner->other_step_ns==40);
   event.private_data=STACK_BROKER;broker_messages=10;
-  assert(!read_ready(&event) && interrupts==2 && owner->broker_ready);
+  assert(!read_ready(&event) && interrupts==2 && owner->broker_ready && reactor_marks==1);
   assert(product_vpn_stack_take_pending(&owner->pending_since_ns)>first);
   assert(drain_broker(owner,ticks)==8 && owner->broker_ready);
   assert(drain_broker(owner,ticks)==2 && !owner->broker_ready);
@@ -855,10 +859,14 @@ int main(void) {
   generation_defaults();
   cached_probes();
   adaptive_chunks();
-  reset(64,64); tun.admit_hold=1;
+  reset(64,128); tun.admit_hold=1; tun.admit_hold_limit=64;
+  product_packet_graph_main.handoff_credits[0]=0;
+  callback(); audit(48,48);
+  tun.hold.pending=1; callback(); audit(56,56);
+  reset(64,64); tun.admit_hold=1; tun.admit_hold_limit=16;
   product_packet_graph_main.handoff_credits[0]=0;
   callback(); audit(16,16);
-  tun.hold.pending=1; callback(); audit(20,20);
+  tun.hold.pending=1; callback(); audit(24,24);
   assert(!pauses);
   recovery_watermark();
   multi_pressure();
