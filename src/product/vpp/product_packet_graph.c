@@ -2,13 +2,15 @@
 
 /*
  * Product VPP packet graph. Ordinary packet bytes stay in one native buffer
- * through admit, owner-local policy, terminal and origin completion. A remote
+ * through admit, owner-local policy, terminal and origin completion. Large
+ * Root skbs retain a linear staging slot under the same loan. A remote
  * assignment uses one Primary Handoff; historical Host-only fixture routes
  * are compiled separately from the product path.
  */
 
 #include "product_packet.h"
 #include "product_packet_graph.h"
+#include "product_packet_view.h"
 #include "product_packet_batch.h"
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 #include "product_fragment.h"
@@ -532,6 +534,7 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u64 admit_frames, admit_vectors, prepare_windows, prepared_packets;
+  u64 root_output_tcp_payload_bytes;
   u64 primary_calls, primary_publications, primary_vectors, primary_failed;
   u64 policy_claims, policy_packets, policy_hold_ns, policy_hold_max_ns;
   u64 completion_calls, completion_publications, completion_vectors;
@@ -930,6 +933,33 @@ product_metadata_from_lease (product_buffer_metadata_t *metadata,
   product_metadata_set_terminal_intent (metadata, lease->terminal_intent);
 }
 
+/* The native prefix and full inspection span have separate bounds. Keep
+ * both checks in scalar restoration, batch prefetch and terminal projection. */
+static_always_inline int
+product_metadata_span_valid (const product_buffer_metadata_t *metadata,
+                             const vlib_buffer_t *buffer)
+{
+  if (buffer->current_data != metadata->span_current_data ||
+      buffer->current_length != metadata->span_length)
+    return 0;
+  if (metadata->packet_length > buffer->current_length)
+    {
+      product_platform_packet_facts_t platform;
+      if (!product_packet_graph_get_platform_facts (buffer, metadata->generation, &platform)
+          || product_packet_view (buffer, &platform).length != metadata->packet_length)
+        return 0;
+    }
+  if (metadata->l3_status == PRODUCT_PACKET_L3_COMPLETE)
+    {
+      u32 addresses_end = metadata->ip_family == 4 ? 20 : 40;
+      u32 headers = metadata->l3_header_length + metadata->l4_header_length;
+      return (metadata->ip_family == 4 || metadata->ip_family == 6)
+        && addresses_end <= metadata->packet_length && addresses_end <= buffer->current_length
+        && headers <= metadata->packet_length && headers <= buffer->current_length;
+    }
+  return 1;
+}
+
 static int
 product_lease_from_metadata (const product_buffer_metadata_t *metadata,
                              const vlib_buffer_t *buffer, product_packet_lease_t *lease)
@@ -952,9 +982,7 @@ product_lease_from_metadata (const product_buffer_metadata_t *metadata,
   lease->settled = (metadata->state_bits & PRODUCT_META_SETTLED) != 0;
   /* The retained native span is immutable in this subgraph. No header decode,
    * pointer escape, or access after completion/free is permitted. */
-  if (buffer->current_data != metadata->span_current_data
-      || buffer->current_length != metadata->span_length
-      || metadata->packet_length > buffer->current_length)
+  if (!product_metadata_span_valid (metadata, buffer))
     goto invalid_span;
   facts->l3_status = metadata->l3_status;
   facts->l4_status = metadata->l4_status;
@@ -970,11 +998,6 @@ product_lease_from_metadata (const product_buffer_metadata_t *metadata,
       const u8 *packet = vlib_buffer_get_current ((vlib_buffer_t *) buffer);
       u32 offset = facts->ip_family == 4 ? 12 : 8;
       u32 width = facts->ip_family == 4 ? 4 : 16;
-      if ((facts->ip_family != 4 && facts->ip_family != 6)
-          || offset + 2 * width > facts->packet_length
-          || facts->l3_header_length > facts->packet_length
-          || facts->l3_header_length + facts->l4_header_length > facts->packet_length)
-        goto invalid_span;
       clib_memcpy_fast (facts->source_address + 16 - width, packet + offset, width);
       clib_memcpy_fast (facts->destination_address + 16 - width,
                         packet + offset + width, width);
@@ -1032,6 +1055,9 @@ product_lease_from_metadata (const product_buffer_metadata_t *metadata,
   else if (assignment->key.kind == PRODUCT_OWNER_KEY_ICMP_QUERY)
     assignment->key.transport.query.identifier = facts->icmp_identifier;
   product_packet_graph_get_platform_facts (buffer, metadata->generation, &lease->platform);
+  facts->is_gso = facts->l3_status == PRODUCT_PACKET_L3_COMPLETE
+    && lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+    && (lease->platform.availability & PRODUCT_PLATFORM_ROOT_GSO);
   return 1;
 
 invalid_span:
@@ -1515,7 +1541,9 @@ VLIB_NODE_FN (product_packet_admit_node)
       product_packet_lease_t *lease = &local_lease;
       product_metadata_load (buffer, &initial_metadata);
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      if (PREDICT_FALSE (product_packet_may_be_fragment (
+      product_packet_graph_get_platform_facts (buffer, initial->generation, &ingress.platform);
+      if (!(ingress.platform.availability & PRODUCT_PLATFORM_ROOT_GSO) &&
+          PREDICT_FALSE (product_packet_may_be_fragment (
             vlib_buffer_get_current (buffer), buffer->current_length)) &&
           product_fragment_dispatch (vm, node, buffer_index, initial))
         continue;
@@ -1563,11 +1591,12 @@ VLIB_NODE_FN (product_packet_admit_node)
       else
 #endif
         {
-          ingress.data = vlib_buffer_get_current (buffer);
-          ingress.length = buffer->current_length;
-          ingress.origin_obligation_id = initial->origin_obligation_id;
           product_packet_graph_get_platform_facts (
             buffer, initial->generation, &ingress.platform);
+          product_packet_view_t view = product_packet_view (buffer, &ingress.platform);
+          ingress.data = view.data;
+          ingress.length = view.length;
+          ingress.origin_obligation_id = initial->origin_obligation_id;
           admit_result = product_packet_admit (&layout, &ingress, lease);
         }
       /* Argument validation can return before admission writes the lease. */
@@ -1587,6 +1616,16 @@ VLIB_NODE_FN (product_packet_admit_node)
         }
 #endif
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      /* Compare application delivery against actual graph coverage. Queue
+       * overflow before kernel ID allocation cannot be seen in ID deltas. */
+      if (admit_result == PRODUCT_PACKET_OK && lease->facts.protocol == 6 &&
+          lease->facts.l4_status == PRODUCT_PACKET_L4_COMPLETE &&
+          lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT &&
+          lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE)
+        product_packet_batch_counters (vm)->root_output_tcp_payload_bytes +=
+          lease->facts.transport_length - lease->facts.l4_header_length;
+#endif
       /* Scalar and prepared packets converge here. Reassembly already
        * carries the immutable first-fragment assignment. */
       if (admit_result == PRODUCT_PACKET_OK && !initial->fragment_bundle_count)
@@ -2085,7 +2124,7 @@ VLIB_NODE_FN (product_flow_consumer_node)
           product_metadata_load (b, &metadata);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
           product_platform_packet_facts_t platform;
-          u8 intent = product_batch_metadata_span_valid (&metadata, b)
+          u8 intent = product_metadata_span_valid (&metadata, b)
             ? product_metadata_terminal_intent (&metadata) : PRODUCT_PACKET_INTENT_DROP_RUNTIME;
           if (product_packet_graph_get_platform_facts (b, metadata.generation, &platform) &&
               platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
@@ -3460,10 +3499,10 @@ product_packet_graph_flow_observe (
       u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
       u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
         ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
-      if (offset <= buffer->current_length && length <= buffer->current_length - offset)
+      const u8 *payload = product_packet_slice (buffer, &lease->platform, offset, length);
+      if (payload)
         status = product_flow_entry_identify (pool, observation.slot,
-          packet.policy.generation, entry->incarnation, &lease->facts,
-          (const u8 *) vlib_buffer_get_current (buffer) + offset, length);
+          packet.policy.generation, entry->incarnation, &lease->facts, payload, length);
       /* identify already updates the heap. The enclosing owner policy
        * call schedules once after observation and DNS consume this packet. */
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
@@ -4562,9 +4601,9 @@ product_packet_graph_dns_prepare (
   u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
   u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
     ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
-  if (offset <= buffer->current_length && length <= buffer->current_length - offset)
-    product_dns_inspect_query ((const u8 *) vlib_buffer_get_current (buffer) + offset,
-      length, &context, query);
+  const u8 *wire = product_packet_slice (buffer, &lease->platform, offset, length);
+  if (wire)
+    product_dns_inspect_query (wire, length, &context, query);
   else
     {
       product_dns_inspect_query (NULL, 0, &context, query);
@@ -4625,9 +4664,9 @@ product_packet_graph_dns_response_prepare (
   u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
     ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
   product_dns_owner_t *owner = &product_packet_graph_main.dns_requests[vlib_get_worker_index (vm->thread_index)];
-  if (offset <= buffer->current_length && length <= buffer->current_length - offset)
-    product_dns_inspect_response ((const u8 *) vlib_buffer_get_current (buffer) + offset,
-      length, &context, &identity, owner, response);
+  const u8 *wire = product_packet_slice (buffer, &lease->platform, offset, length);
+  if (wire)
+    product_dns_inspect_response (wire, length, &context, &identity, owner, response);
   else
     {
       product_dns_inspect_response (NULL, 0, &context, &identity, owner, response);
@@ -4931,7 +4970,8 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
   u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
     ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
-  u32 copied = offset <= buffer->current_length ? buffer->current_length - offset : 0;
+  product_packet_view_t capture = product_packet_view (buffer, &lease->platform);
+  u32 copied = offset <= capture.length ? capture.length - offset : 0;
   if (copied > length) copied = length;
   /* A SYN without DNS bytes acquires observation state only after ordinary
    * Flow admission. Generic early DROP must not reserve a DNS flow slot. */
@@ -4953,7 +4993,7 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   product_dns_tcp_input_t input = {
     .context = dns, .identity = identity,
     .policy = {snapshot->identity.generation, snapshot->identity.revision, snapshot->identity.snapshot_hash, 0},
-    .view = view, .bytes = copied ? (const u8 *) vlib_buffer_get_current (buffer) + offset : NULL,
+    .view = view, .bytes = copied ? capture.data + offset : NULL,
     .copied = copied, .length = length, .token = lease->origin_obligation_id,
     .sequence = lease->facts.tcp_sequence, .flags = lease->facts.tcp_flags,
     .flow_facts = product_packet_graph_dns_tcp_flow_facts, .flow_context = context,
@@ -5109,10 +5149,10 @@ product_packet_graph_http_targets (
       u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
       u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
         ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
-      int give_up = batch + 1 >= PRODUCT_HTTP_BATCHES ||
-        offset > buffer->current_length || length > buffer->current_length - offset;
+      const u8 *payload = product_packet_slice (buffer, &lease->platform, offset, length);
+      int give_up = batch + 1 >= PRODUCT_HTTP_BATCHES || !payload;
       if (product_flow_http_resume (pool, observation->slot, generation, entry->incarnation, &lease->facts,
-            (const u8 *) vlib_buffer_get_current (buffer) + offset, length, give_up) != PRODUCT_FLOW_ENTRY_STATUS_OK)
+            payload, payload ? length : 0, give_up) != PRODUCT_FLOW_ENTRY_STATUS_OK)
         return decided;
     }
 }
@@ -5317,8 +5357,7 @@ product_packet_graph_policy_on_owner (
       u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
       u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
         ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
-      const u8 *wire = offset <= buffer->current_length && length <= buffer->current_length - offset
-        ? (const u8 *) vlib_buffer_get_current (buffer) + offset : NULL;
+      const u8 *wire = product_packet_slice (buffer, &lease->platform, offset, length);
       product_packet_graph_dns_associate (vm, lease, &dns_response, wire, length, evaluation, &snapshot.assoc);
       product_packet_graph_dns_record (vm, lease, &snapshot, &dns_response.question,
         &dns_response, dns_response.correlation, evaluation, &observation);
@@ -5749,7 +5788,7 @@ product_batch_status_cli (vlib_main_t *vm, unformat_input_t *input,
 #endif
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   for (u32 i = 0; i <= vlib_num_workers (); ++i)
-    vlib_cli_output (vm, "batch.thread=%u admit_frames=%llu admit_vectors=%llu prepare_windows=%llu prepared_packets=%llu primary_calls=%llu primary_publications=%llu primary_vectors=%llu primary_failed=%llu policy_claims=%llu policy_packets=%llu policy_hold_ns=%llu policy_hold_max_ns=%llu completion_calls=%llu completion_publications=%llu completion_vectors=%llu retry_windows=%llu origin_frames=%llu origin_vectors=%llu",
+    vlib_cli_output (vm, "batch.thread=%u admit_frames=%llu admit_vectors=%llu prepare_windows=%llu prepared_packets=%llu primary_calls=%llu primary_publications=%llu primary_vectors=%llu primary_failed=%llu policy_claims=%llu policy_packets=%llu policy_hold_ns=%llu policy_hold_max_ns=%llu completion_calls=%llu completion_publications=%llu completion_vectors=%llu retry_windows=%llu origin_frames=%llu origin_vectors=%llu root_output_tcp_payload_bytes=%llu",
       i, (unsigned long long) stats[i].admit_frames,
       (unsigned long long) stats[i].admit_vectors,
       (unsigned long long) stats[i].prepare_windows,
@@ -5767,7 +5806,8 @@ product_batch_status_cli (vlib_main_t *vm, unformat_input_t *input,
       (unsigned long long) stats[i].completion_vectors,
       (unsigned long long) stats[i].retry_windows,
       (unsigned long long) stats[i].origin_frames,
-      (unsigned long long) stats[i].origin_vectors);
+      (unsigned long long) stats[i].origin_vectors,
+      (unsigned long long) stats[i].root_output_tcp_payload_bytes);
   vlib_cli_output (vm, "batch.enabled=1 input_window=%u prepare_window=%u publication_window=%u policy_window=%u retry_window=%u",
     PRODUCT_ROOT_INPUT_BATCH_SIZE, PRODUCT_PACKET_PREPARE_SIZE,
     PRODUCT_PACKET_BATCH_SIZE, PRODUCT_POLICY_BATCH_SIZE, PRODUCT_COMPLETION_BATCH_SIZE);

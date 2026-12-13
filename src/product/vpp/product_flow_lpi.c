@@ -320,6 +320,11 @@ product_flow_entry_status_t product_flow_entry_identify (
   /* Each submit changes payload_packets even on a miss. A rejected submit
    * changes stop_reason. Include all results of this packet in one revision. */
   ++entry->recognition_revision;
+  /* A coalesced TCP span may exceed the entire recognition budget on the
+   * first submit. Inspect the remaining stream prefix, never a partial UDP
+   * datagram. Tuple validation, SNI and HTTP above used the complete span. */
+  if (facts->is_gso && facts->protocol == 6 && length > PRODUCT_LPI_MAX_BYTES - state->bytes)
+    length = PRODUCT_LPI_MAX_BYTES - state->bytes;
   if (length > PRODUCT_LPI_MAX_BYTES - state->bytes) {
     state->stop_reason = PRODUCT_LPI_STOP_BYTE_BUDGET;
     if (new_sni) record_result (state, sni_id, side);

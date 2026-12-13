@@ -47,7 +47,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct {unsigned thread_index;} vlib_main_t;
-typedef struct {u32 current_length;u8 bytes[4096];} vlib_buffer_t;
+typedef struct {u32 current_length;u8 pre_data[128], bytes[4096];} vlib_buffer_t;
 static vlib_buffer_t buffer;
 static u64 clock_us=100;
 static unsigned flow_present, flow_observations, retire_during_flow;
@@ -100,6 +100,7 @@ static void product_packet_graph_dns_associate(vlib_main_t *vm,const product_pac
 static double vlib_time_now(vlib_main_t *v) {assert(v==&vm);return (double)clock_us/1000000.0;}
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *v,u32 index) {assert(v==&vm && index==3);return &buffer;}
 static void *vlib_buffer_get_current(vlib_buffer_t *b) {return b->bytes;}
+#include "product_packet_view.h"
 static struct {u64 revision;} network={5};
 static __typeof__(network) *product_network_snapshot_current(void) {return &network;}
 /* Original TCP fixture has no proxy owner; full Root work accounting is

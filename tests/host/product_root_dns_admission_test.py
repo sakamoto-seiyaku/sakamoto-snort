@@ -71,7 +71,7 @@ typedef struct {
   u64 generation, ingress_accepts, ingress_dns_drop_attempts;
   u64 ingress_normal_exhausted, ingress_envelope_rejected;
   u64 ingress_completion_rejected, ingress_graph_rejected;
-  u64 identity_losses;
+  u64 identity_losses, runtime_drops; u8 *staging;
 } product_root_nfqueue_lane_t;
 typedef struct {u32 thread_index;} vlib_main_t;
 typedef struct {u32 count;struct {u32 linux_ifindex,context;} entries[1];} sakamoto_product_network_snapshot_t;

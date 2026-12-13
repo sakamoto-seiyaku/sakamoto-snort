@@ -324,7 +324,7 @@ parse_transport (const uint8_t *packet, size_t packet_length,
 }
 
 static product_packet_result_t
-parse_ipv4 (const uint8_t *packet, size_t length,
+parse_ipv4 (const uint8_t *packet, size_t length, int gso,
             product_packet_facts_t *facts)
 {
   size_t header_length;
@@ -335,6 +335,8 @@ parse_ipv4 (const uint8_t *packet, size_t length,
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   header_length = (size_t) (packet[0] & 0x0fU) * 4U;
   packet_length = read_be16 (packet + 2);
+  if (gso && !packet_length)
+    packet_length = (uint16_t) length;
   if (header_length < 20 || packet_length < header_length)
     return PRODUCT_PACKET_INVALID_L3;
   if (header_length > length || packet_length > length)
@@ -356,7 +358,7 @@ parse_ipv4 (const uint8_t *packet, size_t length,
 }
 
 static product_packet_result_t
-parse_ipv6 (const uint8_t *packet, size_t length,
+parse_ipv6 (const uint8_t *packet, size_t length, int gso,
             product_packet_facts_t *facts)
 {
   size_t packet_length;
@@ -364,6 +366,8 @@ parse_ipv6 (const uint8_t *packet, size_t length,
   if (length < 40)
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   packet_length = 40U + read_be16 (packet + 4);
+  if (gso && packet_length == 40)
+    packet_length = length;
   if (packet_length > length)
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   if (packet_length > UINT32_MAX)
@@ -428,17 +432,26 @@ product_packet_parse_ingress (const product_worker_layout_t *layout,
   memset ((uint8_t *) lease + lifecycle, 0, sizeof (*lease) - lifecycle);
   lease->origin_obligation_id = ingress->origin_obligation_id;
   lease->platform = ingress->platform;
-  if (ingress->length == 0)
+  /* Only a complete Root capture can supply an offload length. Never
+   * promote an IP header's declaration to the number of readable bytes. */
+  int gso = ingress->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+    && (ingress->platform.availability & PRODUCT_PLATFORM_ROOT_GSO);
+  lease->facts.is_gso = gso;
+  if (ingress->length == 0 || (gso && ingress->length > UINT16_MAX))
     result = PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   else
     {
       version = ingress->data[0] >> 4;
       if (version == 4)
-        result = parse_ipv4 (ingress->data, ingress->length, &lease->facts);
+        result = parse_ipv4 (ingress->data, ingress->length, gso, &lease->facts);
       else if (version == 6)
-        result = parse_ipv6 (ingress->data, ingress->length, &lease->facts);
+        result = parse_ipv6 (ingress->data, ingress->length, gso, &lease->facts);
       else
         result = PRODUCT_PACKET_UNSUPPORTED_ENVELOPE;
+      if (gso && result == PRODUCT_PACKET_OK &&
+          (lease->facts.packet_length != ingress->length ||
+           lease->facts.l4_status == PRODUCT_PACKET_L4_UNAVAILABLE))
+        result = PRODUCT_PACKET_INVALID_L3;
     }
   if (result != PRODUCT_PACKET_OK)
     {

@@ -1155,8 +1155,7 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
   vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
   u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
   u32 length = lease->facts.transport_length - lease->facts.l4_header_length;
-  const u8 *wire = offset <= buffer->current_length && length <= buffer->current_length - offset
-    ? (const u8 *) vlib_buffer_get_current (buffer) + offset : NULL;
+  const u8 *wire = product_packet_slice (buffer, &lease->platform, offset, length);
   if (wire && length >= 4 && (wire[2] & 0x80)) return 0;
   if (owner->profile == 2) {
     size_t complete = 0; u64 session = 0;

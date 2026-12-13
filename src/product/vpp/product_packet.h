@@ -134,6 +134,11 @@ enum
   /* FORWARD has two interfaces, not a single endpoint network context.
    * This tag and CONTEXT_KNOWN are mutually exclusive in the inline ABI. */
   PRODUCT_PLATFORM_EGRESS_IFINDEX_KNOWN = 1 << 4,
+  /* Root capture details, never policy or owner keys. STAGED denotes a
+   * complete linear borrow larger than the native carrier's prefix. */
+  PRODUCT_PLATFORM_ROOT_GSO = 1 << 5,
+  PRODUCT_PLATFORM_ROOT_CSUM_NOT_READY = 1 << 6,
+  PRODUCT_PLATFORM_ROOT_STAGED = 1 << 7,
 };
 
 enum
@@ -280,6 +285,7 @@ typedef struct
   uint8_t icmp_type;
   uint8_t icmp_code;
   uint8_t icmp_identity_known;
+  uint8_t is_gso;
 } product_packet_facts_t;
 
 typedef struct

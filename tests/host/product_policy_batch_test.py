@@ -420,6 +420,7 @@ void product_observation_blocked(vlib_main_t *vm,const product_owner_assignment_
 static u32 *vlib_frame_vector_args(vlib_frame_t *f) { return f->vectors; }
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index) { (void)vm; return &buffers[index]; }
 #define vlib_buffer_get_current(buffer) ((buffer)->data)
+#include "product_packet_view.h"
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 static void vlib_get_buffers(vlib_main_t *vm,u32 *indices,vlib_buffer_t **out,u32 count) {
   for(u32 i=0;i<count;++i) out[i]=vlib_get_buffer(vm,indices[i]);
@@ -702,6 +703,32 @@ static product_packet_result_t invoke_owner(u32 buffer_index,product_packet_leas
     );
   product_policy_snapshot_release(&product_packet_graph_main,&snapshot);return result;
 }
+static void tcp_drop_equivalence(void) {
+  for(unsigned gso=0;gso<=1;++gso) {
+    reset_graph();
+    product_l4_policy_rule_t rule=source_rule(PRODUCT_L4_POLICY_ACTION_DROP);
+    rule.protocol=6;rule.destination_port_first=rule.destination_port_last=443;
+    assert(!product_l4_policy_compile(&product_packet_graph_main.l4_policy_banks[0].view,&rule,1));
+    static u8 bytes[65212]={0x45};
+    unsigned length=gso?sizeof(bytes):1500;
+    bytes[2]=length>>8;bytes[3]=length;bytes[9]=6;
+    bytes[20]=0x9c;bytes[21]=0x40;bytes[22]=1;bytes[23]=187;
+    bytes[32]=0x50;bytes[33]=16;
+    product_packet_ingress_t in={.data=bytes,.length=length,.origin_obligation_id=17,
+      .platform=packet_fixture().platform};
+    if(gso)in.platform.availability|=PRODUCT_PLATFORM_ROOT_GSO|PRODUCT_PLATFORM_ROOT_CSUM_NOT_READY;
+    product_worker_layout_t layout={.worker_count=1};
+    product_packet_lease_t lease;
+    assert(product_packet_admit(&layout,&in,&lease)==PRODUCT_PACKET_OK);
+    lease.policy_owner_ready=1;
+    product_packet_graph_policy_evaluation_t evaluation;
+    assert(invoke_owner(0,&lease,&evaluation)==PRODUCT_PACKET_OK);
+    assert(evaluation.matched && evaluation.policy_qualified && evaluation.rule_id==91);
+    assert(lease.runtime_drop_reason==PRODUCT_PACKET_DROP_POLICY_L4);
+    complete_fixture(evaluation,PRODUCT_PACKET_OK,lease,0,1,0);
+    assert(native_verdict==NF_DROP && !product_root_nfqueue_main.graph_submit_fail_opens);
+  }
+}
 static void expect_flow_commit(unsigned count,u64 winner,const char *scenario) {
   if(decision_submissions!=count) {
     fprintf(stderr,"REGRESSION: %s expected %u Flow decision submissions, observed %u\n",
@@ -776,6 +803,7 @@ int main(void) {
   bounded_node();
 #endif
   qualification();
+  tcp_drop_equivalence();
   flow_winner_commit();
   dns_dependency_advances_do_not_duplicate_flow_or_verdict();
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -799,6 +827,7 @@ typedef struct { u32 node_index; } vlib_node_runtime_t;
 typedef struct { u32 n_vectors, vectors[VLIB_FRAME_SIZE]; } vlib_frame_t;
 typedef struct {
  u32 flow_id_prefix[2],flow_id,index;
+ u8 pre_data[128];
  u8 data[64],opaque[sizeof(product_adapter_obligation_t)+sizeof(product_platform_packet_facts_t)];
  u16 current_length;
 } vlib_buffer_t;

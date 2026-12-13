@@ -21,6 +21,12 @@
   (PRODUCT_ROOT_RECEIVE_MAX_NORMAL + PRODUCT_ROOT_RECEIVE_RESERVE)
 #define PRODUCT_ROOT_RECEIVE_NONE UINT16_MAX
 
+/* One lazy netlink slot per existing loan, including reserve and diagnostic
+ * capacity. Recycling by batch index would race remote owner inspection. */
+#define PRODUCT_ROOT_NFQUEUE_SLOT_BYTES (72U * 1024U)
+#define PRODUCT_ROOT_NFQUEUE_ARENA_BYTES \
+  (PRODUCT_ROOT_RECEIVE_MAX_TOTAL * PRODUCT_ROOT_NFQUEUE_SLOT_BYTES)
+
 typedef struct
 {
   uint64_t generation;

@@ -86,8 +86,8 @@ static void parser_deadline(void)
   product_flow_runtime_destroy(pool);
 }
 
-static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned split,
-                                  int sequence_gap,int publish)
+static product_sni_state_t sample_capture(const uint8_t *bytes,unsigned length,unsigned split,
+                                          int sequence_gap,int publish,int is_gso)
 {
   product_flow_runtime_t *pool=NULL;assert(!product_flow_runtime_create(&pool,0,1,7,1));
   product_packet_facts_t f={.l3_status=1,.l4_status=1,.ip_family=4,.protocol=6,
@@ -101,6 +101,7 @@ static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned 
   do {
     unsigned count=length-at;
     if(!at && split && count>split) count=split;
+    f.is_gso=is_gso;
     f.transport_length=20+count;f.packet_length=20+f.transport_length;
     product_flow_entry_packet_t input={.facts=&f,.policy={7,publish && at?2:1,1},.uid=17,.timestamp=at+1};
     assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));assert(o.entry);
@@ -108,6 +109,10 @@ static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned 
     at+=count;f.tcp_sequence+=count;
     if(at<length) f.tcp_sequence+=(uint32_t)sequence_gap;
   } while(at<length);
+  if(is_gso) {
+    assert(o.entry->lpi.attempts==1 && o.entry->lpi.bytes==PRODUCT_LPI_MAX_BYTES);
+    assert(o.entry->lpi.stop_reason==PRODUCT_LPI_STOP_BYTE_BUDGET);
+  }
   product_sni_state_t result=o.entry->sni;
   if (result.result==PRODUCT_SNI_ABSENT) domain_consumer(o.entry,PRODUCT_SNI_ABSENT,"",6);
   if(result.stop) assert(!o.entry->cold);
@@ -115,6 +120,11 @@ static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned 
   assert(o.entry->linked);
   product_flow_runtime_destroy(pool);
   return result;
+}
+static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned split,
+                                  int sequence_gap,int publish)
+{
+  return sample_capture(bytes,length,split,sequence_gap,publish,0);
 }
 static void boundaries(void)
 {
@@ -130,6 +140,14 @@ static void boundaries(void)
     product_sni_state_t s=sample(absent,n,0,0,0);
     assert(!s.result && !s.stop);
   }
+  /* A >2 KiB ClientHello with a padding extension followed by bulk data.
+   * The full record (including the extension) must be present to confirm. */
+  static uint8_t aggregate[65212-40]={0};
+  memcpy(aggregate,absent,sizeof absent);
+  memcpy(aggregate+sizeof absent,(uint8_t[]){8,4,0,21,8,0},6);
+  aggregate[3]=aggregate[7]=8; aggregate[4]+=6; aggregate[8]+=6;
+  product_sni_state_t coalesced=sample_capture(aggregate,sizeof aggregate,0,0,0,1);
+  assert(coalesced.result==PRODUCT_SNI_ABSENT && coalesced.stop==PRODUCT_SNI_COMPLETE);
   /* Every possible TLS-record split, including across handshake/vector headers. */
   for(unsigned cut=1;cut<sizeof absent-5;++cut) {
     uint8_t wire[sizeof absent+5];

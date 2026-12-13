@@ -53,6 +53,7 @@ types = (graph[metadata_begin:metadata_end]
          + struct(graph, "product_packet_batch_stats_t")
          + graph[queue_begin:queue_end]
          + struct(admit, "product_primary_batch_t")
+         + struct(admit, "product_admit_prepared_t")
          + struct(graph, "product_origin_reclaim_t"))
 retry_begin = graph.index("VLIB_NODE_FN (product_packet_completion_retry_node)")
 retry_end = graph.index("VLIB_REGISTER_NODE (product_packet_completion_retry_node)", retry_begin)
@@ -70,6 +71,7 @@ prefix = r'''
 #include <sys/mman.h>
 #include <unistd.h>
 #include "product_packet.h"
+#include "product_fragment.h"
 #include "product_packet_completion.h"
 #include "product_packet_batch.h"
 #include "product_runtime_topology.h"
@@ -125,7 +127,7 @@ typedef struct {
   u8 opaque[40], opaque2[56];
   i16 current_data;
   u16 current_length;
-  u8 data[128];
+  u8 pre_data[128], data[2048];
 } vlib_buffer_t;
 typedef struct {
   u64 generation, primary_published, primary_rejected;
@@ -212,6 +214,7 @@ static u8 *vlib_buffer_get_current(vlib_buffer_t *buffer) {
   check_live_pointer(buffer);
   return buffer->data + buffer->current_data;
 }
+#include "product_packet_view.h"
 static int product_buffer_is_flow_end(const vlib_buffer_t *buffer) {
   check_live_pointer(buffer);
   return !!(buffer->opaque2[55] & PRODUCT_FLOW_END_DISCRIMINANT);
@@ -285,7 +288,7 @@ dependencies = "\n".join(function(graph, name) for name in (
     "product_packet_graph_platform_facts_unknown", "product_packet_graph_set_platform_facts",
     "product_packet_graph_get_platform_facts", "product_metadata_terminal_intent",
     "product_metadata_set_terminal_intent", "product_metadata_from_lease",
-    "product_lease_from_metadata", "product_handoff_credit_reserve", "product_handoff_credit_release"))
+    "product_metadata_span_valid", "product_lease_from_metadata", "product_handoff_credit_reserve", "product_handoff_credit_release"))
 tun_header = (PRODUCT / "product_vpn_tun_adapter.h").read_text()
 prefix += tun_header[tun_header.index("enum {"):tun_header.index("/* The native packet graph")]
 budget = graph.index("#define PRODUCT_COMPLETION_RETURN_CAPACITY")
@@ -314,7 +317,8 @@ static product_packet_batch_stats_t *product_packet_batch_counters(vlib_main_t *
 static product_completion_return_queue_t product_completion_returns[PRODUCT_GRAPH_WORKERS + 1];
 '''
 primary_helpers = "\n".join(function(admit, name) for name in (
-    "product_primary_batch_flush", "product_primary_batch_append"))
+    "product_primary_batch_flush", "product_primary_batch_append",
+    "product_admit_prepare_window", "product_batch_terminal_lease"))
 
 suffix = r'''
 static vlib_main_t vm = {.thread_index = 1};
@@ -1098,6 +1102,48 @@ static void owner_placement(void) {
   puts("PASS weighted owner mapping: full modulo fallback, 13/13/13/25, bidirectional and fragment identity");
 }
 
+static void staged_tcp_roundtrip(void) {
+  reset();
+  vlib_buffer_t *b=new_buffer(0);
+  static u8 wire[65212]={0x60};
+  wire[4]=(sizeof(wire)-40)>>8;wire[5]=(u8)(sizeof(wire)-40);wire[6]=6;
+  wire[40]=0x9c;wire[41]=0x40;wire[42]=1;wire[43]=187;
+  wire[52]=0x50;wire[53]=16;wire[sizeof(wire)-1]=0x7d;
+  memcpy(b->data,wire,sizeof(b->data));b->current_length=sizeof(b->data);
+  product_packet_view_t view={wire,sizeof(wire)};
+  memcpy(b->pre_data,&view,sizeof(view));
+  product_platform_packet_facts_t platform={
+    .availability=PRODUCT_PLATFORM_ROOT_STAGED|PRODUCT_PLATFORM_ROOT_GSO|PRODUCT_PLATFORM_ROOT_CSUM_NOT_READY,
+    .provenance=PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE};
+  product_buffer_metadata_t meta={.generation=741,.origin_obligation_id=31};
+  product_packet_graph_set_platform_facts(b,&platform,741);
+  product_metadata_store(b,&meta);
+  product_admit_prepared_t prepared;
+  product_worker_layout_t layout={.worker_count=2};
+  product_packet_ingress_t ingress={0};
+  product_admit_prepare_window(&vm,&b,0,1,&prepared,&layout,&ingress);
+  assert(prepared.ordinary && !prepared.fragment && prepared.result==PRODUCT_PACKET_OK);
+  assert(prepared.lease.facts.is_gso && prepared.lease.facts.destination_port==443);
+  product_metadata_from_lease(&meta,&prepared.lease,741,b);
+  product_metadata_store(b,&meta);
+  product_metadata_load(b,&meta);
+  assert(meta.packet_length==sizeof(wire) && meta.span_length==2048);
+  product_packet_lease_t restored;
+  assert(product_lease_from_metadata(&meta,b,&restored));
+  assert(!memcmp(&restored.facts,&prepared.lease.facts,sizeof(restored.facts)));
+  assert(product_packet_slice(b,&restored.platform,60,65152)[65151]==0x7d);
+  product_batch_terminal_lease(&meta,b,&restored);
+  assert(restored.facts.packet_length==sizeof(wire) && !restored.runtime_drop_reason);
+  meta.packet_length++;
+  assert(!product_lease_from_metadata(&meta,b,&restored));
+  meta.packet_length--;
+  platform.availability=0;
+  product_packet_graph_set_platform_facts(b,&platform,741);
+  assert(!product_lease_from_metadata(&meta,b,&restored));
+  assert(!product_packet_slice(b,&platform,60,65152));
+  puts("PASS staged IPv6 batch admit, native prefix, full DPI slice, terminal and span guards");
+}
+
 static void parsed_udp_facts_survive_inline_metadata(void) {
   for(unsigned profile=0;profile<3;profile++)
     for(unsigned payload=0;payload<=29;payload+=29)
@@ -1160,6 +1206,7 @@ int main(void) {
   assert(arena != MAP_FAILED);
   setvbuf(stdout, 0, _IONBF, 0);
   owner_placement();
+  staged_tcp_roundtrip();
   parsed_udp_facts_survive_inline_metadata();
   primary_mixed64_regression();
   primary_partial();
@@ -1192,7 +1239,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-packet-batch-") as temporary:
             f"-DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE={verdict_mode}"])
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         *flags, "-I", str(PRODUCT), str(c_source), str(PRODUCT / "product_packet.c"),
-                        str(PRODUCT / "product_runtime_topology.c"),
+                        str(PRODUCT / "product_runtime_topology.c"), str(PRODUCT / "product_fragment.c"),
                         "-o", str(executable)],
                        check=True, timeout=30)
         subprocess.run([str(executable)], check=True, timeout=5)
