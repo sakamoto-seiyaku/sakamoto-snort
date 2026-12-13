@@ -13,7 +13,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -32,6 +31,7 @@ final class VpnSocketBroker implements AutoCloseable {
     }
 
     interface Descriptor extends Closeable {
+        void dup(FileDescriptor fd) throws IOException;
         boolean protect(int diagnostic);
         void bind(UnderlayNetworkTracker.Underlay binding, int diagnostic) throws IOException;
     }
@@ -42,7 +42,7 @@ final class VpnSocketBroker implements AutoCloseable {
     interface Endpoint extends Sender {
         int read(byte[] packet) throws IOException;
         FileDescriptor[] received() throws IOException;
-        Descriptor dup(FileDescriptor fd) throws IOException;
+        Descriptor newDescriptor();
         void release(FileDescriptor[] fds) throws IOException;
         void shutdown();
     }
@@ -63,9 +63,14 @@ final class VpnSocketBroker implements AutoCloseable {
             return channel.getAncillaryFileDescriptors();
         }
 
-        public Descriptor dup(FileDescriptor fd) throws IOException {
+        public Descriptor newDescriptor() {
+            // Consumer-local wrapper. Each request still gets a fresh OS dup;
+            // no descriptor is shared with another consumer or reused after close.
             return new Descriptor() {
-                private final ParcelFileDescriptor descriptor = ParcelFileDescriptor.dup(fd);
+                private ParcelFileDescriptor descriptor;
+                public void dup(FileDescriptor fd) throws IOException {
+                    descriptor = ParcelFileDescriptor.dup(fd);
+                }
                 public boolean protect(int diagnostic) {
                     return service.protect(diagnostic == 2 ? -1 : descriptor.getFd());
                 }
@@ -74,7 +79,11 @@ final class VpnSocketBroker implements AutoCloseable {
                     if (diagnostic == 3) binding.network.bindSocket(new FileDescriptor());
                     else binding.network.bindSocket(descriptor.getFileDescriptor());
                 }
-                public void close() throws IOException { descriptor.close(); }
+                public void close() throws IOException {
+                    ParcelFileDescriptor owned = descriptor;
+                    descriptor = null;
+                    owned.close();
+                }
             };
         }
 
@@ -201,23 +210,22 @@ final class VpnSocketBroker implements AutoCloseable {
     }
 
     private static final class Request {
-        final long generation, session, enqueued;
-        final int diagnostic;
-        final FileDescriptor[] rights;
-        final UnderlayNetworkTracker.Underlay binding;
-        final long lockDelay;
-        long closeNs;
-        int error = 4, flags;
+        long session, enqueued, lockDelay, closeNs;
+        int diagnostic, error, flags;
+        FileDescriptor[] rights;
+        UnderlayNetworkTracker.Underlay binding;
 
-        Request(long generation, long session, int diagnostic, FileDescriptor[] rights,
-                UnderlayNetworkTracker.Underlay binding, long enqueued, long lockDelay) {
-            this.generation = generation;
+        void prepare(long session, int diagnostic, FileDescriptor[] rights,
+                     UnderlayNetworkTracker.Underlay binding, long enqueued, long lockDelay) {
             this.session = session;
             this.diagnostic = diagnostic;
             this.rights = rights;
             this.binding = binding;
             this.enqueued = enqueued;
             this.lockDelay = lockDelay;
+            closeNs = 0;
+            error = 4;
+            flags = 0;
         }
     }
 
@@ -234,7 +242,10 @@ final class VpnSocketBroker implements AutoCloseable {
     // Single producer, either zero (inline) or two fixed consumers. Never
     // hold this monitor across recv, dup, protect, bind, close or thread join.
     private final Object authorizationLock = new Object();
-    private final ArrayDeque<Request> queue = new ArrayDeque<>(QUEUE_CAPACITY);
+    // On dequeue each worker exchanges its empty slot for the queued one.
+    // No slot is visible to the reader during authorization, commit or logging.
+    private final Request[] queue;
+    private int head, queued;
     private volatile UnderlayNetworkTracker.Underlay underlay;
     private volatile boolean stopping;
     private boolean closed;
@@ -264,6 +275,8 @@ final class VpnSocketBroker implements AutoCloseable {
         this.log = log;
         thread = new Thread(this::run, "sakamoto-vpn-socket-broker-" + ownerIndex);
         workers = new Thread[concurrency == 1 ? 0 : concurrency];
+        queue = new Request[workers.length == 0 ? 0 : QUEUE_CAPACITY];
+        for (int i = 0; i < queue.length; ++i) queue[i] = new Request();
         for (int i = 0; i < workers.length; ++i)
             workers[i] = new Thread(this::work, "vpn-auth-" + ownerIndex + "-" + i);
     }
@@ -273,36 +286,35 @@ final class VpnSocketBroker implements AutoCloseable {
     private long now() { return timing ? System.nanoTime() : 0; }
 
     String summary() {
+        long accepted, rejected;
+        int peak;
         synchronized (authorizationLock) {
-            return "s237 broker_summary generation=" + generation + " owner=" + ownerIndex
-                    + " concurrency=" + concurrency + " success=" + successes + " rejected=" + failures
-                    + " queueHighWatermark=" + queueHighWatermark
-                    + (timing ? recvWaitNs.format("recvWaitNs")
-                        + requestReceiveNs.format("requestReceiveNs")
-                        + executorQueueDelayNs.format("executorQueueDelayNs")
-                        + authLockDelayNs.format("authLockDelayNs") + dupNs.format("dupNs")
-                        + protectNs.format("protectNs") + bindSocketNs.format("bindSocketNs")
-                        + closeFdNs.format("closeFdNs") + replySendNs.format("replySendNs") : "");
+            accepted = successes;
+            rejected = failures;
+            peak = queueHighWatermark;
         }
+        return "s237 broker_summary generation=" + generation + " owner=" + ownerIndex
+                + " concurrency=" + concurrency + " success=" + accepted + " rejected=" + rejected
+                + " queueHighWatermark=" + peak
+                + (timing ? recvWaitNs.format("recvWaitNs")
+                    + requestReceiveNs.format("requestReceiveNs")
+                    + executorQueueDelayNs.format("executorQueueDelayNs")
+                    + authLockDelayNs.format("authLockDelayNs") + dupNs.format("dupNs")
+                    + protectNs.format("protectNs") + bindSocketNs.format("bindSocketNs")
+                    + closeFdNs.format("closeFdNs") + replySendNs.format("replySendNs") : "");
     }
 
     private void run() {
         ByteBuffer message = ByteBuffer.allocate(33).order(ByteOrder.BIG_ENDIAN);
+        Request inline = workers.length == 0 ? new Request() : null;
         try {
+            Descriptor descriptor = inline == null ? null : endpoint.newDescriptor();
             for (Thread worker : workers) worker.start();
             while (!stopping) {
-                if (workers.length != 0) {
-                    // Apply backpressure before accepting another SCM_RIGHTS reference.
-                    synchronized (authorizationLock) {
-                        while (!stopping && queue.size() == QUEUE_CAPACITY) authorizationLock.wait();
-                        if (stopping) break;
-                    }
-                }
                 long start = now();
                 int length = endpoint.read(message.array()); // Detect oversized seqpackets.
                 long receivedAt = now();
                 FileDescriptor[] rights = endpoint.received();
-                Request request;
                 try {
                     if (length != 32 || rights == null || rights.length != 1 || rights[0] == null)
                         throw new IOException("invalid socket broker envelope");
@@ -316,23 +328,29 @@ final class VpnSocketBroker implements AutoCloseable {
                         requestReceiveNs.record(session, now() - receivedAt);
                         recvWaitNs.record(session, receivedAt - start);
                     }
-                    long lockStart = now();
-                    synchronized (authorizationLock) {
-                        if (stopping) break;
-                        long acquired = now();
-                        request = new Request(requested, session, diagnostic, rights, underlay,
-                                acquired, acquired - lockStart);
-                        if (workers.length != 0) {
-                            queue.addLast(request);
-                            queueHighWatermark = Math.max(queueHighWatermark, queue.size());
-                            authorizationLock.notifyAll();
+                    if (inline != null) {
+                        // Single reader owns the slot. The volatile snapshot
+                        // is revalidated under the commit lock after both closes.
+                        inline.prepare(session, diagnostic, rights, underlay, 0, 0);
+                        rights = null;
+                        execute(inline, descriptor);
+                    } else {
+                        long lockStart = now();
+                        synchronized (authorizationLock) {
+                            if (stopping) break;
+                            long acquired = now();
+                            Request slot = queue[(head + queued) % QUEUE_CAPACITY];
+                            slot.prepare(session, diagnostic, rights, underlay, acquired, acquired - lockStart);
+                            rights = null;
+                            queueHighWatermark = Math.max(queueHighWatermark, ++queued);
+                            authorizationLock.notify();
+                            // Never accept another SCM_RIGHTS reference while full.
+                            while (!stopping && queued == QUEUE_CAPACITY) authorizationLock.wait();
                         }
-                        rights = null; // Only the inline call, consumer or queue drain can release it.
                     }
                 } finally {
                     if (rights != null) endpoint.release(rights);
                 }
-                if (workers.length == 0) execute(request);
             }
         } catch (IOException | RuntimeException | InterruptedException error) {
             fail(error);
@@ -341,32 +359,40 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
+    private Request dequeueLocked(Request spare) {
+        Request request = queue[head];
+        queue[head] = spare;
+        head = (head + 1) % QUEUE_CAPACITY;
+        --queued;
+        return request;
+    }
+
     private void work() {
+        Request request = new Request();
         try {
+            Descriptor descriptor = endpoint.newDescriptor();
             while (true) {
-                Request request;
                 synchronized (authorizationLock) {
-                    while (!stopping && queue.isEmpty()) authorizationLock.wait();
+                    while (!stopping && queued == 0) authorizationLock.wait();
                     if (stopping) return;
-                    request = queue.removeFirst();
-                    if (queue.size() == QUEUE_CAPACITY - 1) authorizationLock.notifyAll();
+                    request = dequeueLocked(request);
+                    if (queued == QUEUE_CAPACITY - 1) authorizationLock.notifyAll();
                 }
-                execute(request);
+                execute(request, descriptor);
             }
         } catch (IOException | RuntimeException | InterruptedException error) {
             fail(error);
         }
     }
 
-    private void authorize(Request request) throws IOException {
+    private void authorize(Request request, Descriptor descriptor) throws IOException {
         if (request.binding == null) {
             request.error = 5;
             return;
         }
         long start = now();
-        Descriptor descriptor;
         try {
-            descriptor = endpoint.dup(request.rights[0]);
+            descriptor.dup(request.rights[0]);
         } finally {
             if (timing) dupNs.record(request.session, now() - start);
         }
@@ -405,14 +431,14 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
-    private void execute(Request request) throws IOException {
+    private void execute(Request request, Descriptor descriptor) throws IOException {
         try {
             if (stopping) return;
             if (timing) executorQueueDelayNs.record(request.session,
                     workers.length == 0 ? 0 : now() - request.enqueued);
             // Skip superseded queued work. This optimistic check never replaces
             // the commit check below: invalidation may race any platform call.
-            if (request.binding == underlay) authorize(request);
+            if (request.binding == underlay) authorize(request, descriptor);
         } catch (IOException | RuntimeException authorizationFailure) {
             request.error = 4;
             request.flags = 0;
@@ -420,6 +446,7 @@ final class VpnSocketBroker implements AutoCloseable {
             long start = now();
             try { endpoint.release(request.rights); }
             finally {
+                request.rights = null;
                 if (timing) closeFdNs.record(request.session, request.closeNs + (now() - start));
             }
         }
@@ -431,7 +458,7 @@ final class VpnSocketBroker implements AutoCloseable {
         synchronized (authorizationLock) {
             if (timing) authLockDelayNs.record(request.session, request.lockDelay + (now() - lockStart));
             if (stopping) return;
-            if (request.generation != generation || request.binding != underlay) {
+            if (request.binding != underlay) {
                 request.error = 4;
                 request.flags = 0;
                 epoch = 0;
@@ -442,6 +469,7 @@ final class VpnSocketBroker implements AutoCloseable {
                     if (context != 0) request.flags |= 4;
                 }
             }
+            request.binding = null;
             long start = now();
             try {
                 exchange.reply(generation, request.session, ownerIndex, request.error,
@@ -526,16 +554,19 @@ final class VpnSocketBroker implements AutoCloseable {
     }
 
     private void cancelQueued() {
-        while (true) {
-            Request request;
-            synchronized (authorizationLock) { request = queue.pollFirst(); }
-            if (request == null) return;
-            long start = now();
-            try { endpoint.release(request.rights); }
-            catch (IOException | RuntimeException error) {
-                log.accept("s237 queued fd close failed owner=" + ownerIndex + " error=" + error);
-            } finally {
-                if (timing) closeFdNs.record(request.session, now() - start);
+        // stopLocked has excluded the reader and workers. Serialize only
+        // competing drains (expectStop vs reader exit), so neither reports
+        // cancellation complete while the other still owns queued rights.
+        synchronized (queue) {
+            while (queued != 0) {
+                Request request = dequeueLocked(null);
+                long start = now();
+                try { endpoint.release(request.rights); }
+                catch (IOException | RuntimeException error) {
+                    log.accept("s237 queued fd close failed owner=" + ownerIndex + " error=" + error);
+                } finally {
+                    if (timing) closeFdNs.record(request.session, now() - start);
+                }
             }
         }
     }

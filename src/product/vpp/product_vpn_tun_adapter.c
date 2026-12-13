@@ -36,6 +36,7 @@
 #define TUN_CAPTURE_BATCH_CAPACITY PRODUCT_HANDOFF_COMPLETION_WINDOW
 #define TUN_CAPTURE_ALLOC_BATCH 16U
 #define TUN_BUFFER_RETRY_SECONDS 0.05
+#define TUN_PRIMARY_RETRY_SECONDS 0.00025
 
 _Static_assert(TUN_CAPTURE_BATCH_CAPACITY <= VLIB_FRAME_SIZE,
                "capture submission fits one native graph frame");
@@ -121,7 +122,10 @@ static struct {
   u32 tun_file, listener_file, snapshot_interface;
   u32 capture_batch_limit, last_read_count;
   u64 last_rejected, pressure_published;
-  u32 admission_pressure;
+  uint64_t rejected_by_owner[PRODUCT_VPN_RETURN_WORKERS];
+  u64 pressure_owners, stack_pressure_owners;
+  u32 admission_pressure, pressure_shift;
+  u8 partial_wait, primary_probe;
   int tun_fd, listener_fd;
   u8 enabled, draining, stop_started, graph_quiesced;
   u8 origin_worker, resume_pending;
@@ -139,6 +143,7 @@ static struct {
 
 extern vlib_node_registration_t product_vpn_tun_buffer_retry_node;
 extern vlib_node_registration_t product_vpn_tun_credit_node;
+extern vlib_node_registration_t product_vpn_tun_primary_retry_node;
 
 static u32 tun_primary_hint(u32 minimum)
 {
@@ -148,18 +153,36 @@ static u32 tun_primary_hint(u32 minimum)
   } else {
     product_primary_pressure_t pressure;
     product_packet_graph_primary_pressure(tun.generation, &pressure);
-    /* A rejected handoff halves the next capture windows. Recover only
-     * after a full clean window of real publications, not on fd wakes. */
-    if (pressure.rejected != tun.last_rejected) {
+    /* Repeated rejection on the same shard backs off 64 -> 32 -> 16 -> 8.
+     * Count real publications, not fd wakes or the armed recheck. */
+    if (pressure.rejected != tun.last_rejected || tun.stack_pressure_owners) {
+      u64 rejected = tun.stack_pressure_owners;
+      tun.stack_pressure_owners = 0;
+      if (pressure.rejected != tun.last_rejected)
+        rejected |= product_packet_graph_primary_reject_mask(tun.generation,
+                                                              tun.rejected_by_owner);
+      if (!(rejected & tun.pressure_owners)) tun.pressure_shift = 1;
+      else if (tun.pressure_shift < 3) ++tun.pressure_shift;
+      tun.pressure_owners = rejected;
       tun.last_rejected = pressure.rejected;
       tun.pressure_published = pressure.published;
-      tun.admission_pressure = 1;
     } else if (pressure.published - tun.pressure_published >= TUN_CAPTURE_BUDGET) {
-      tun.admission_pressure = 0;
+      tun.pressure_owners = 0;
+      tun.pressure_shift = 0;
     }
+    /* Never freeze healthy sibling owners behind a 250 us global TUN pause
+     * while total remaining credit across owners is non-zero (e.g. 64-flow TCP
+     * ACK bursts). Keep 64 -> 32 -> 16 -> 8 window pacing and throttle to a
+     * non-zero congested shard budget, pausing TUN only when all owners hit 0. */
+    u64 active_congested = pressure.congested_owner_mask & tun.pressure_owners;
+    tun.admission_pressure = tun.pressure_shift || active_congested;
+    tun.partial_wait = 0;
     available = pressure.remaining;
-    if (tun.admission_pressure && available > TUN_CAPTURE_BUDGET / 2)
-      available = TUN_CAPTURE_BUDGET / 2;
+    if (active_congested && pressure.min_owner_remaining > 0
+        && pressure.min_owner_remaining < available)
+      available = pressure.min_owner_remaining;
+    u32 window = TUN_CAPTURE_BUDGET >> tun.pressure_shift;
+    if (available > window) available = window;
   }
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* An explicitly zero-sized diagnostic ledger has no recovery edge.
@@ -197,6 +220,13 @@ static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
   if (!tun_primary_hint(watermark)) {
     /* Slot or native storage recovery alone cannot bypass credit pressure. */
     tun.read_paused = TUN_PAUSE_PRIMARY_PRESSURE;
+    /* A fully empty ledger wakes on the first credit of any shard. If
+     * only some are blocked, race their recovery against one bounded
+     * probe so an unrelated owner cannot be starved indefinitely. */
+    if (!tun.partial_wait) tun.primary_probe = 1;
+    else if (!vlib_node_is_scheduled(vm, product_vpn_tun_primary_retry_node.index))
+      vlib_node_schedule(vm, product_vpn_tun_primary_retry_node.index,
+                         TUN_PRIMARY_RETRY_SECONDS);
     return;
   }
   __atomic_store_n(&tun.primary_waiting, 0, __ATOMIC_RELEASE);
@@ -281,6 +311,23 @@ VLIB_NODE_FN(product_vpn_tun_credit_node)
 }
 VLIB_REGISTER_NODE(product_vpn_tun_credit_node) = {
   .name = "product-vpn-tun-credit", .type = VLIB_NODE_TYPE_INPUT,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
+
+VLIB_NODE_FN(product_vpn_tun_primary_retry_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  (void)node; (void)frame;
+  if (vm->thread_index == vlib_get_worker_thread_index(tun.origin_worker) &&
+      tun.read_paused == TUN_PAUSE_PRIMARY_PRESSURE && tun.partial_wait &&
+      !__atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE)) {
+    tun.primary_probe = 1;
+    tun_resume_reads(vm, TUN_RESUME_CREDIT);
+  }
+  return 0;
+}
+VLIB_REGISTER_NODE(product_vpn_tun_primary_retry_node) = {
+  .name = "product-vpn-tun-primary-retry", .type = VLIB_NODE_TYPE_SCHED,
   .state = VLIB_NODE_STATE_INTERRUPT,
 };
 
@@ -622,7 +669,15 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
       }
     }
   } else if (admitted) { ++tun.stack_accepted_originals; outcome = "ADMITTED"; }
-  else if (frame->flow_stack_result) { ++tun.stack_rejected_originals; outcome = "INPUT_REJECTED"; }
+  else if (frame->flow_stack_result) {
+    ++tun.stack_rejected_originals;
+    outcome = "INPUT_REJECTED";
+    if (frame->flow_stack_result == PRODUCT_VPN_FLOW_STACK_NO_CAPACITY + 1 &&
+        frame->producer_thread && frame->producer_thread < vm->thread_index) {
+      u32 owner = vlib_get_worker_index(frame->producer_thread);
+      if (owner < tun.origin_worker) tun.stack_pressure_owners |= UINT64_C(1) << owner;
+    }
+  }
   else if (unsupported) { tun.transport_unsupported++; outcome = "UNSUPPORTED"; }
   else { tun.transport_unavailable++; outcome = "UNAVAILABLE"; }
   if (returned) product_root_dns_vpn_reply_complete(vm, bi, frame,
@@ -705,6 +760,8 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
    * known target before parsing. Never reserve or classify on this lane. */
   u32 slots = TUN_PENDING - tun.capture.count;
   u32 credit = tun_primary_hint(1);
+  /* Preserve the first-credit edge even if it races the DEL before arm. */
+  tun.primary_probe = !credit && !tun.partial_wait;
   u32 read_budget = slots < TUN_CAPTURE_BUDGET ? slots : TUN_CAPTURE_BUDGET;
   if (credit < read_budget) read_budget = credit;
   if (!credit && slots) tun_pause_reads(vm, TUN_PAUSE_PRIMARY_PRESSURE);
@@ -901,7 +958,8 @@ static int tun_stop (void) {
      * consumed or rejected every admitted TUN packet. Keep its transport
      * turns and native return admission live until that boundary. */
     if (tun.capture.count) return 1;
-    if (tun.capture.occupied[0] || tun.capture.occupied[1]) abort();
+    for (u32 word = 0; word < PRODUCT_VPN_PENDING_WORDS; ++word)
+      if (tun.capture.occupied[word]) abort();
     tun.graph_quiesced = 1;
     clib_memset(return_hold_until, 0, sizeof(return_hold_until));
     product_vpn_flow_stack_driver_quiesce();
@@ -1034,6 +1092,10 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
   tun.capture = (product_vpn_pending_slots_t){.generation = generation};
   tun.last_read_count = tun.admission_pressure = 0;
   tun.last_rejected = tun.pressure_published = 0;
+  tun.pressure_owners = tun.stack_pressure_owners = 0;
+  tun.pressure_shift = tun.partial_wait = tun.primary_probe = 0;
+  clib_memset(tun.rejected_by_owner, 0, sizeof(tun.rejected_by_owner));
+  __atomic_store_n(&tun.primary_waiting, 0, __ATOMIC_RELEASE);
   tun.capture_batch_limit = TUN_CAPTURE_BATCH_CAPACITY;
   for (u32 i = 0; i < active_owner_count(); ++i)
     {

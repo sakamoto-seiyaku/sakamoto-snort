@@ -72,6 +72,8 @@ prefix = r'''
 #include "product_packet.h"
 #include "product_packet_completion.h"
 #include "product_packet_batch.h"
+#include "product_runtime_topology.h"
+#include "product_vpn_pending_slots.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t i16;
@@ -82,7 +84,6 @@ typedef unsigned long uword;
 #define SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS 1
 #define PRODUCT_GRAPH_WORKERS 2
 #define VLIB_FRAME_SIZE 256
-#define PRODUCT_COMPLETION_RETURN_CAPACITY 512
 #define PRODUCT_FLOW_END_DISCRIMINANT 0x80
 #define CLIB_CACHE_LINE_BYTES 64
 #define CLIB_CACHE_LINE_ALIGN_MARK(name)
@@ -137,6 +138,7 @@ typedef struct {
   u32 completion_pending_returns, lifecycle_buffers, lifecycle_obligations;
   u32 lifecycle_completion_frames, lifecycle_settlements, lifecycle_returns;
   u32 misroute_next, owner_count;
+  product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
 } product_packet_graph_main_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
@@ -278,14 +280,29 @@ static u64 product_packet_event_clock_ns(void) { return 70000; }
 '''
 
 dependencies = "\n".join(function(graph, name) for name in (
+    "product_graph_owner", "product_graph_admit_owner", "product_graph_fragment_assign",
     "product_metadata_load", "product_metadata_store",
     "product_packet_graph_platform_facts_unknown", "product_packet_graph_set_platform_facts",
     "product_packet_graph_get_platform_facts", "product_metadata_terminal_intent",
     "product_metadata_set_terminal_intent", "product_metadata_from_lease",
     "product_lease_from_metadata", "product_handoff_credit_reserve", "product_handoff_credit_release"))
 tun_header = (PRODUCT / "product_vpn_tun_adapter.h").read_text()
+prefix += tun_header[tun_header.index("enum {"):tun_header.index("/* The native packet graph")]
+budget = graph.index("#define PRODUCT_COMPLETION_RETURN_CAPACITY")
+prefix += graph[budget:graph.index("extern vlib_node_registration_t product_packet_completion_retry_node", budget)]
+# Exercise the real compile-time bounds above. Keep the wrap fixture small.
+prefix += """
+_Static_assert(PRODUCT_VPN_CARRIER_BUDGET(4) == 864, "MAX7 native buffer demand");
+_Static_assert(PRODUCT_VPN_CARRIER_BUDGET(PRODUCT_VPN_RETURN_WORKERS) == 8160,
+               "61-owner retry ledger");
+#undef PRODUCT_COMPLETION_RETURN_CAPACITY
+#define PRODUCT_COMPLETION_RETURN_CAPACITY 512
+"""
+assert "product_graph_admit_owner (&product_packet_graph_main.owner_map," in graph
+assert '#define product_owner_assign product_graph_fragment_assign\n#include "product_packet_reassembly_graph.inc"' in graph
 watermark = tun_header.index("static inline uint32_t product_vpn_tun_primary_watermark")
 dependencies += tun_header[watermark:tun_header.index("\n}", watermark)+2] + "\n"
+dependencies += function(graph, "product_primary_credit_notify")
 dependencies += function(graph, "product_primary_credit_returned")
 dependencies += function(admit, "product_batch_prefetch_buffer")
 stats = r'''
@@ -999,6 +1016,88 @@ static void origin_return_pressure(void) {
   assert(!product_packet_graph_main.lifecycle_completion_frames && product_packet_graph_main.lifecycle_returns==33);
 }
 
+static void owner_placement(void) {
+  product_runtime_owner_map_t *map = &product_packet_graph_main.owner_map;
+  const char *variable = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
+  assert(!unsetenv(variable));
+  for (u32 n=1; n<=PRODUCT_VPP_MAX_FLOW_OWNERS; ++n) {
+    product_runtime_topology_owner_map(map,n,NULL);
+    assert(!map->weighted);
+    for (u32 i=0; i<n; ++i) {
+      assert(map->weight[i]==1);
+      assert(map->slots[i]==64/n+(i<64%n));
+    }
+    for (u64 h=0; h<256; ++h) {
+      product_owner_assignment_t a={.canonical_hash=h,.execution_owner=h%n};
+      assert(map->owner_lut[h&63]==(h&63)%n);
+      assert(product_graph_owner(map,&a)==h%n);
+    }
+  }
+  const char *invalid_or_equal[]={"300,300,300,300","1,0,1,1","1,2,3","1,2,3,4,5",
+                                  "1,2,3,4294967296","1,-2,3,4","1,2,3,4x"};
+  for (unsigned i=0; i<sizeof(invalid_or_equal)/sizeof(invalid_or_equal[0]); ++i) {
+    assert(!setenv(variable,invalid_or_equal[i],1));
+    product_runtime_topology_owner_map(map,4,NULL);
+    assert(!map->weighted);
+    for (unsigned j=0; j<4; ++j) assert(map->weight[j]==1 && map->slots[j]==16);
+  }
+  assert(!setenv(variable,"1,1,1,4294967295",1));
+  product_runtime_topology_owner_map(map,4,NULL);
+  assert(map->weighted && map->slots[3]==61);
+  assert(!setenv(variable,"300,300,300,600",1));
+  product_runtime_topology_owner_map(map,4,NULL);
+  product_runtime_owner_map_t repeat;
+  product_runtime_topology_owner_map(&repeat,4,NULL);
+  assert(!memcmp(map,&repeat,sizeof(repeat)));
+  assert(map->weighted);
+  unsigned seen[4]={0}, changed=0;
+  for(unsigned slot=0;slot<64;++slot){
+    unsigned owner=map->owner_lut[slot];
+    assert(owner<4);
+    ++seen[owner];
+    changed+=owner!=slot%4;
+  }
+  assert(changed==9);
+  for(unsigned i=0;i<4;i++){
+    assert(map->weight[i]==(i==3?600u:300u));
+    assert(seen[i]==map->slots[i] && seen[i]==(i==3?25u:13u));
+  }
+  /* No mid-generation refresh, even if an override changes. */
+  assert(!setenv(variable,"1,1,1,1",1));
+  product_worker_layout_t layout={.worker_count=4,.hash_seed=UINT64_C(0x6f776e65722d3137)};
+  unsigned remapped=0;
+  for(unsigned port=10000;port<11024;++port){
+    u8 packet[28]={0x45,0,0,28,0,0,0,0,64,17,0,0,10,0,0,1,10,0,0,2,
+                   port>>8,port&255,0,53,0,8,0,0};
+    product_packet_ingress_t ingress={.data=packet,.length=sizeof(packet),
+      .origin_obligation_id=1,.current_worker=4,.io_only_worker=1};
+    product_packet_lease_t first,reply,assembled;
+    assert(product_packet_admit(&layout,&ingress,&first)==PRODUCT_PACKET_OK);
+    u64 hash=first.assignment.canonical_hash;
+    u16 target=map->owner_lut[hash&63];
+    remapped+=target!=first.assignment.execution_owner;
+    product_graph_admit_owner(map,&first,4);
+    assert(first.assignment.execution_owner==target && first.primary_handoff_count==1);
+    assert(first.distribution==PRODUCT_PACKET_DISTRIBUTION_PRIMARY_REMOTE);
+    product_owner_assignment_t fragment;
+    assert(product_graph_fragment_assign(&layout,&first.facts,&fragment)==PRODUCT_PACKET_OK);
+    assert(fragment.execution_owner==target && fragment.canonical_hash==hash);
+    ingress.io_only_worker=0; ingress.current_worker=target;
+    assert(product_packet_admit_selected(&layout,&ingress,&fragment,&assembled)==PRODUCT_PACKET_OK);
+    assert(!assembled.primary_handoff_count && assembled.assignment.execution_owner==target);
+    packet[15]=2; packet[19]=1;
+    packet[20]=0; packet[21]=53; packet[22]=port>>8; packet[23]=port&255;
+    assert(product_packet_admit(&layout,&ingress,&reply)==PRODUCT_PACKET_OK);
+    product_graph_admit_owner(map,&reply,target);
+    assert(reply.assignment.canonical_hash==hash && reply.assignment.execution_owner==target);
+    assert(!memcmp(&reply.assignment.key,&first.assignment.key,sizeof(first.assignment.key)));
+    assert(reply.assignment.source_is_a!=first.assignment.source_is_a);
+    assert(!reply.primary_handoff_count && reply.distribution==PRODUCT_PACKET_DISTRIBUTION_LOCAL);
+  }
+  assert(remapped && !unsetenv(variable));
+  puts("PASS weighted owner mapping: full modulo fallback, 13/13/13/25, bidirectional and fragment identity");
+}
+
 static void parsed_udp_facts_survive_inline_metadata(void) {
   for(unsigned profile=0;profile<3;profile++)
     for(unsigned payload=0;payload<=29;payload+=29)
@@ -1060,6 +1159,7 @@ int main(void) {
                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   assert(arena != MAP_FAILED);
   setvbuf(stdout, 0, _IONBF, 0);
+  owner_placement();
   parsed_udp_facts_survive_inline_metadata();
   primary_mixed64_regression();
   primary_partial();
@@ -1092,6 +1192,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-packet-batch-") as temporary:
             f"-DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE={verdict_mode}"])
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         *flags, "-I", str(PRODUCT), str(c_source), str(PRODUCT / "product_packet.c"),
+                        str(PRODUCT / "product_runtime_topology.c"),
                         "-o", str(executable)],
                        check=True, timeout=30)
         subprocess.run([str(executable)], check=True, timeout=5)

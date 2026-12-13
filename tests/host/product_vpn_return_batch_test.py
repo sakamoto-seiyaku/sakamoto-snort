@@ -15,6 +15,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 PRODUCT = ROOT / "src/product/vpp"
 source = (PRODUCT / "product_vpn_tun_adapter.c").read_text()
+tun_header = (PRODUCT / "product_vpn_tun_adapter.h").read_text()
 adapter_header = (PRODUCT / "product_root_dns_adapter.h").read_text()
 graph_header = (PRODUCT / "product_packet_graph.h").read_text()
 
@@ -64,10 +65,7 @@ typedef double f64;
 typedef struct {u32 thread_index;} vlib_main_t;
 typedef struct {u32 node_index;} vlib_node_runtime_t;
 typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;} vlib_buffer_t;
-#define TUN_PENDING 128
 #define TUN_CONTROL_SLOTS 4
-#define PRODUCT_VPN_RETURN_WORKERS 3
-#define PRODUCT_VPN_RETURN_CAPACITY 128
 #define CLIB_CACHE_LINE_BYTES 64
 #define clib_memset memset
 #define clib_memcpy_fast memcpy
@@ -75,8 +73,11 @@ typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;} vlib_
 #define SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT 1
 #endif
 #include "product_vpn_pending_slots.h"
+#include "product_runtime_topology.h"
 typedef struct {u32 file;int fd;} tun_control_t;
 """
+prefix += tun_header[tun_header.index("enum {"):tun_header.index("/* The native packet graph")]
+prefix += '_Static_assert(PRODUCT_VPN_TUN_CAPTURE_CAPACITY == 256 && PRODUCT_VPN_RETURN_CAPACITY == 128, "ledger sizes");\n'
 prefix += graph_header[graph_header.index("#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE"):
                        graph_header.index("int product_packet_graph_stage_vpn_return")]
 prefix += "\n".join(adapter_declaration(name) for name in (
@@ -207,6 +208,11 @@ static product_vpn_flow_stack_output_result_t output(vlib_node_runtime_t *source
 }
 static void rejection_paths(void){
  reset();
+ for(u32 owner=0;owner<owners;owner++){
+  u64 token=return_token_make(owner,return_sequence_limit(),127);
+  assert((token>>63)==1 && (token&127)==127 && return_token_owner(token)==owner);
+  assert(return_token_make(owner,2,0)-return_token_make(owner,1,0)==128);
+ }
  assert(product_vpn_tun_return_available(0,tun.generation)==128);
  assert(!product_vpn_tun_return_available(owners,tun.generation));
  assert(!product_vpn_tun_return_available(0,tun.generation-1));
@@ -286,25 +292,35 @@ static void early_recovery(void){
  assert(!returns[0].credit.recoveries && product_vpn_return_stamp_empty(&returns[0].stamps));
  assert(tun_stop()==0 && stops==1);
 }
-static void stop_with_original(void){
+static void stop_with_original(unsigned capacity_failure){
  reset();
  vlib_main_t io={owners+1};
  u32 index=allocated++;
  live[index]=1;
  ++scheduled;
+ tun.capture.last_token=254;
  u64 token=product_vpn_pending_next(&tun.capture);
  product_vpn_pending_commit(&tun.capture,token,index);
+ assert(token==255 && tun.capture.occupied[3]==(UINT64_C(1)<<63));
  product_packet_completion_frame_t c={
   .obligation={.token=token,.queue_generation=tun.generation,
     .kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN,.origin_worker=owners},
   .producer_thread=1,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
   .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+ if(capacity_failure){
+  c.producer_thread=owners;
+  c.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  c.runtime_drop_reason=PRODUCT_PACKET_DROP_NONE;
+  c.flow_stack_result=PRODUCT_VPN_FLOW_STACK_NO_CAPACITY+1;
+ }
  tun.original_hold_until=1;return_hold_until[0]=1;
  assert(tun_stop()==1 && tun.draining && !tun.original_hold_until && !quiesces);
  assert(!product_vpn_tun_complete_from_graph(&io,index+1,&c));
  assert(!product_vpn_tun_complete_from_graph(&owner_vm,index,&c));
  assert(tun.capture.count==1 && tun_stop()==1 && !quiesces);
  assert(product_vpn_tun_complete_from_graph(&io,index,&c));
+ assert(!tun.capture.occupied[3]);
+ assert(tun.stack_pressure_owners==(capacity_failure ? UINT64_C(1)<<(owners-1) : 0));
  assert(!product_vpn_tun_complete_from_graph(&io,index,&c));
  vlib_buffer_free(&io,&index,1);
  product_vpn_tun_return_freed(&io,index,&c);
@@ -385,7 +401,8 @@ static void mixed_completion(u32 producing_owner){
 }
 int main(void){
  for(owners=1;owners<=3;owners+=2){
-  owner_vm.thread_index=1;rejection_paths();early_recovery();stop_with_original();stop_with_returns();
+  owner_vm.thread_index=1;rejection_paths();early_recovery();
+  stop_with_original(0);stop_with_original(1);stop_with_returns();
   for(u32 owner=0;owner<owners;owner++)mixed_completion(owner);
  }
  printf("PASS actual TUN return TCP=%u: N1/N3 all owners, native-next selection and NULL fallback, callback-before-graph, single multi-span packet copy, reject/free/stamp/credit conservation, mixed policy/runtime/write/short/EAGAIN completion\n",TEST_TCP_BATCH);

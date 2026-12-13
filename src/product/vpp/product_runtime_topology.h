@@ -8,6 +8,22 @@
 /* Pinned VPP FRAME_QUEUE_MAX_NELTS is 64. Its >= guard requires main +
  * workers < 64, so the resource limit for Root owners is 62. */
 #define PRODUCT_VPP_MAX_FLOW_OWNERS SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS
+#define PRODUCT_OWNER_LUT_SIZE 64U
+
+/* Built once at graph startup, separately from the frequently queried
+ * worker roles. Equal weights use the original full-hash modulo owner. */
+typedef struct
+{
+  uint8_t owner_lut[PRODUCT_OWNER_LUT_SIZE];
+  uint32_t weight[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  uint8_t slots[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  uint8_t weighted;
+} product_runtime_owner_map_t;
+
+/* Ordered VPP owner thread IDs only, never the main or TUN lane. A complete
+ * SAKAMOTO_PRODUCT_OWNER_WEIGHTS list overrides affinity for this generation. */
+void product_runtime_topology_owner_map (product_runtime_owner_map_t *map,
+                                         uint32_t count, const int32_t *tids);
 
 /* A VPP worker position is not necessarily a FlowOwner position. VPN's TUN
  * origin lane is appended after the owners at position N. */

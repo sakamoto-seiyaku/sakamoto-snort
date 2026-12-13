@@ -27,6 +27,13 @@ enum { PAYLOAD = 73728, QUEUE = 256, MTU = SAKAMOTO_PRODUCT_VPN_TUN_MTU,
 enum { PAYLOAD = 73728, QUEUE = 256, MTU = 1500, CLIENT_MSS = 1360 };
 #endif
 enum { COMMIT_MSS = SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS };
+#ifdef SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
+/* Even on the jumbo profile a peer can negotiate a 1360-byte MSS. */
+_Static_assert(TCP_SND_QUEUELEN >= 2 * ((TCP_SND_BUF + 1359) / 1360 + 1),
+               "no-copy headers and payloads, including a wrapped write");
+_Static_assert(MEMP_MEM_MALLOC || MEMP_NUM_TCP_SEG >= TCP_SND_QUEUELEN,
+               "a fixed segment pool must cover the send queue");
+#endif
 static unsigned blocked_writes;
 static int backpressure;
 
@@ -660,6 +667,7 @@ static void churn_stop(churn_t *c)
 
 static void credit_fifo(hev_owner_config_t config, int server)
 {
+  enum { WAITERS = 3 };
   churn_t *c = calloc(1, sizeof(*c));
   assert(c);
   c->raw.generation = config.generation;
@@ -668,17 +676,18 @@ static void credit_fifo(hev_owner_config_t config, int server)
   config.opaque = c;
   c->raw.owner = hev_owner_create(&config);
   assert(c->raw.owner);
-  for (unsigned i = 0; i < 2; ++i) churn_inject(c, i, 2, 100000, 0);
-  authorize_wave(c, 2);
-  for (unsigned i = 0; i < 2; ++i) churn_inject(c, i, 16, 100001, 0);
+  for (unsigned i = 0; i < WAITERS; ++i) churn_inject(c, i, 2, 100000, 0);
+  authorize_wave(c, WAITERS);
+  for (unsigned i = 0; i < WAITERS; ++i) churn_inject(c, i, 16, 100001, 0);
   uint64_t deadline = millis() + 1000;
-  while (hev_owner_snapshot(c->raw.owner).session_stage_live[3] != 2) {
+  while (hev_owner_snapshot(c->raw.owner).session_stage_live[3] != WAITERS) {
     assert(millis() < deadline);
     churn_step(c);
   }
-  int peers[2];
-  uint8_t bytes[2] = {data_byte(&c->raw, 0), data_byte(&c->raw, 1)};
-  for (unsigned i = 0; i < 2; ++i) {
+  int peers[WAITERS];
+  uint8_t bytes[WAITERS];
+  for (unsigned i = 0; i < WAITERS; ++i) {
+    bytes[i] = data_byte(&c->raw, i);
     peers[i] = accept4(server, NULL, NULL, SOCK_CLOEXEC);
     assert(peers[i] >= 0);
     assert(send(peers[i], bytes, i + 1, MSG_NOSIGNAL) == (ssize_t)(i + 1));
@@ -690,17 +699,22 @@ static void credit_fifo(hev_owner_config_t config, int server)
   /* A single spare credit must pick the one-byte stream first. */
   churn_credit = 8;
   assert(hev_owner_notify_return_credit(c->raw.owner, config.generation, churn_credit) == 1);
-  assert(hev_owner_snapshot(c->raw.owner).tcp_credit_waiters_live == 1);
+  assert(hev_owner_snapshot(c->raw.owner).tcp_credit_waiters_live == 2);
   assert(hev_owner_step(c->raw.owner, 1, 10000).quanta == 1);
-  assert(c->streams[0].received + c->streams[1].received == 1);
-  assert(hev_owner_notify_return_credit(c->raw.owner, config.generation, churn_credit) == 1);
-  hev_owner_step(c->raw.owner, 4, 10000);
-  assert(c->streams[0].received + c->streams[1].received == 3);
-  assert(hev_owner_snapshot(c->raw.owner).tcp_credit_waiters_peak == 2);
+  assert(c->streams[0].received + c->streams[1].received + c->streams[2].received == 1);
+  /* One more commit's worth of room admits exactly two FIFO waiters.
+   * Neither needs another write, a second notification or a timer. */
+  churn_credit += COMMIT_MSS;
+  assert(hev_owner_notify_return_credit(c->raw.owner, config.generation, churn_credit) == 2);
+  assert(!hev_owner_notify_return_credit(c->raw.owner, config.generation, churn_credit));
+  hev_owner_step(c->raw.owner, 8, 10000);
+  assert(c->streams[0].received + c->streams[1].received + c->streams[2].received == 6);
+  hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
+  assert(s.tcp_credit_waiters_peak == WAITERS && !s.tcp_credit_waiters_live);
+  assert(s.tcp_credit_wakes == WAITERS && !s.tcp_credit_wake_timeouts);
   churn_stop(c);
   churn_credit = 0;
-  close(peers[0]);
-  close(peers[1]);
+  for (unsigned i = 0; i < WAITERS; ++i) close(peers[i]);
   free(c);
 }
 
@@ -886,11 +900,43 @@ static void scaled_window(int family)
   consume(f);
   assert(f->receive_seq - f->held_ack_seq == TCP_SND_BUF);
   assert(!pcb->unsent && !pcb->persist_backoff && pcb->unacked);
-  /* A sub-segment ACK releases nothing. A cumulative ACK spanning more
-   * than 65535 bytes on the wide profile must leave only the final segment. */
+
+  /* Drain any continuation before making the outer fd readable. With the
+   * entire ring in flight, a socket edge must not dispatch the reader. */
+  assert(!hev_owner_step(f->owner, 4, 10000).runnable);
+  hev_owner_snapshot_t full = hev_owner_snapshot(f->owner);
+  uint8_t more[CLIENT_MSS];
+  for (unsigned i = 0; i < sizeof(more); ++i) more[i] = data_byte(f, f->received + i);
+  assert(send(peer, more, sizeof(more), MSG_NOSIGNAL) == (ssize_t)sizeof(more));
+  struct pollfd readable = {f->fd, POLLIN, 0};
+  assert(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN));
+  assert(!hev_owner_step(f->owner, 4, 10000).quanta);
+
+  /* A real upload can still wake the task. No room is an ACK dependency,
+   * even when a peek would find payload and the credit hint is zero. */
+  credit_hint = 0;
+  inject(f, 24, f->send_seq, 0, 1);
+  ++f->send_seq;
+  assert(hev_owner_step(f->owner, 4, 10000).quanta);
+  hev_owner_snapshot_t blocked = hev_owner_snapshot(f->owner);
+  assert(blocked.direct_sent == full.direct_sent + 1);
+  assert(blocked.tcp_read_calls == full.tcp_read_calls && !blocked.tcp_credit_waiters_live);
+  assert(blocked.tcp_credit_waits == full.tcp_credit_waits);
+  credit_hint = UINT32_MAX;
+
+  /* A sub-segment ACK releases nothing. Coalesce the first small release
+   * only while at least another refill is already in flight. */
   ++f->held_ack_seq;
   inject(f, 16, f->send_seq, 0, 0);
   assert(!pcb->snd_buf);
+  unsigned first = pcb->unacked->len;
+  f->held_ack_seq += first - 1;
+  inject(f, 16, f->send_seq, 0, 0);
+  assert(pcb->snd_buf == first);
+  unsigned refill = 2U * CLIENT_MSS;
+  if (refill > TCP_SND_BUF / 4) refill = TCP_SND_BUF / 4;
+  if (first < refill) assert(!hev_owner_step(f->owner, 1, 10000).quanta);
+  /* The cumulative ACK spans more than 65535 bytes on wide profiles. */
   f->held_ack_seq = f->receive_seq - 1;
   inject(f, 16, f->send_seq, 0, 0);
   assert(pcb->unacked && !pcb->unacked->next && pcb->unacked->len);
@@ -898,8 +944,19 @@ static void scaled_window(int family)
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
   assert(pcb->snd_buf > UINT16_MAX);
 #endif
-  /* The ring wraps into the released prefix while the tail is still live. */
-  download(f, peer, 2U * CLIENT_MSS, 0);
+  /* No new peer write or timer: one ACK dispatch must consume the queued
+   * MSS, commit into the released prefix and submit it in the same round. */
+  assert(hev_owner_step(f->owner, 1, 10000).quanta == 1);
+  hev_owner_snapshot_t resumed = hev_owner_snapshot(f->owner);
+  assert(resumed.tcp_resume_rounds[2] == blocked.tcp_resume_rounds[2] + 1);
+  assert(resumed.tcp_read_calls == blocked.tcp_read_calls + 1);
+  assert(resumed.tcp_commit_bytes == blocked.tcp_commit_bytes + sizeof(more));
+  assert(resumed.tcp_output_calls == blocked.tcp_output_calls + 1);
+  consume(f);
+  assert(f->receive_seq - f->held_ack_seq == 1 + sizeof(more));
+  /* Once drained to EAGAIN, a fresh socket edge must work again. */
+  assert(!hev_owner_step(f->owner, 4, 10000).runnable);
+  download(f, peer, CLIENT_MSS, 0);
   f->ack_released = 1;
   inject(f, 16, f->send_seq, 0, 0);
   assert(pcb->snd_buf == TCP_SND_BUF && !pcb->unacked && !pcb->unsent);
@@ -919,7 +976,7 @@ static void scaled_window(int family)
 
 /* No peer write after the first park: both resumptions must be driven by
  * owner notification, not another EPOLLET transition or the fallback timer. */
-static void credit_case(int family, int cancel)
+static void credit_case(int family, int cancel, int separate_ack)
 {
   fixture_t *f = calloc(1, sizeof(*f));
   assert(f);
@@ -961,16 +1018,26 @@ static void credit_case(int family, int cancel)
     assert(f->received == CLIENT_MSS);
     credit_hint = 0;
     wait_for_credit_park(f);
-    assert(hev_owner_snapshot(f->owner).ref_live);
-    /* ACK releases the no-copy reference and the inner FIN half-closes
-     * the kernel socket while bulk credit is still unavailable. */
+    hev_owner_snapshot_t parked = hev_owner_snapshot(f->owner);
+    assert(parked.ref_live);
     f->held_ack_seq = f->receive_seq;
+    if (separate_ack) {
+      /* Release the no-copy reference without evicting this waiter from
+       * the FIFO or restarting its fallback deadline. */
+      inject(f, 16, f->send_seq, 0, 0);
+      s = hev_owner_snapshot(f->owner);
+      assert(!s.ref_live && s.tcp_credit_waiters_live == 1);
+      assert(s.tcp_credit_waits == parked.tcp_credit_waits);
+      assert(!hev_owner_step(f->owner, 1, 10000).quanta);
+    }
+    /* With or without a piggybacked ACK the FIN must wake the upload. */
     inject(f, 17, f->send_seq, 0, 0);
     f->fin_sent = 1;
     ++f->send_seq;
     wait_for_credit_park(f);
     s = hev_owner_snapshot(f->owner);
     assert(!s.ref_live && s.tcp_close_wait == 1 && s.session_stage_live[4] == 1);
+    assert(s.tcp_read_calls == parked.tcp_read_calls);
     struct pollfd read_end = {peer, POLLIN, 0};
     assert(poll(&read_end, 1, 1000) == 1 && recv(peer, bytes, 1, 0) == 0);
     credit_hint = 16;
@@ -1016,7 +1083,8 @@ int main(int argc, char **argv)
   alarm(25);
   int family = argc > 1 && !strcmp(argv[1], "ipv6") ? 6 : 4;
   if (argc > 2 && !strcmp(argv[2], "credit")) {
-    for (int cancel = 0; cancel < 3; ++cancel) credit_case(family, cancel);
+    for (int cancel = 0; cancel < 3; ++cancel) credit_case(family, cancel, 0);
+    credit_case(family, 0, 1);
     return 0;
   }
   int unreachable = argc > 2 && !strcmp(argv[2], "unreachable");

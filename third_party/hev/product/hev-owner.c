@@ -1132,7 +1132,10 @@ static void finish_direct(owner_session_t *session, int graceful)
 
 static int direct_graceful(HevSocks5SessionTCP *tcp)
 {
+  /* tcp_shutdown can return OK with FIN allocation still pending. Keep
+   * the task (and its drain bound) until the fast timer queues that FIN. */
   return tcp->direct_tx_eof && tcp->direct_fin_sent && !tcp->queue &&
+         (!tcp->pcb || !(tcp->pcb->flags & TF_CLOSEPEND)) &&
          !hev_ring_buffer_get_use_size(tcp->buffer);
 }
 
@@ -1159,11 +1162,12 @@ static void direct_input_done(owner_session_t *s)
     if (direct_graceful(tcp)) finish_direct(s, 1);
     return;
   }
-  if (s->closing || s->stage < ESTAB) return;
+  if (s->closing || s->stage < ESTAB || s->stage == RETIRING) return;
   tcp_pressure(s);
   if (!tcp->pcb_eof && !tcp->direct_rx_eof) return;
-  if (tcp->pcb_eof && !tcp->queue && tcp->direct_fin_sent &&
-      !tcp->direct_tx_eof && !tcp->buffer->use_size) {
+  /* Forward an upload FIN as soon as the last byte has been sent. Neither
+   * a full download ring nor awaiting the peer's EOF blocks SHUT_WR. */
+  if (tcp->pcb_eof && !tcp->queue && !tcp->direct_tx_eof) {
     if (hev_socks5_session_tcp_direct_send(tcp) == -2) {
       failure(owner, HEV_OWNER_FAULT_SOCKET_IO, s->id, errno);
       close_session(s, "tcp_shutdown_failed");
@@ -1177,6 +1181,50 @@ static void direct_input_done(owner_session_t *s)
     finish_direct(s, 1);
     owner->input_context = selected;
   }
+}
+
+/* Direct's existing lwIP poll wakes an otherwise blocked task each second.
+ * Use the same wrapping slow clock, without a session scan or extra timer. */
+typedef struct {
+  u32_t progress_tick, ack, probe_tick;
+  int draining;
+} direct_watch_t;
+
+enum { CLOSE_WAIT_STALL_TICKS = 60000 / TCP_SLOW_INTERVAL,
+       INNER_IDLE_TICKS = 60000 / TCP_SLOW_INTERVAL,
+       INNER_PROBE_TICKS = 10000 / TCP_SLOW_INTERVAL,
+       INNER_PROBES = 3 };
+
+static int direct_expired(owner_session_t *s, direct_watch_t *watch, int moved)
+{
+  struct tcp_pcb *pcb = s->pcb;
+  u32_t tick = s->owner->lwip.tcp_clock;
+  if (pcb->state == CLOSE_WAIT) {
+    /* A full no-copy ring cannot read EOF until an inner ACK frees space.
+     * Polls, retransmits and duplicate ACKs are not byte progress. */
+    if (!watch->draining || moved || watch->ack != pcb->lastack) {
+      watch->draining = 1;
+      watch->ack = pcb->lastack;
+      watch->progress_tick = tick;
+    } else if (tick - watch->progress_tick >= CLOSE_WAIT_STALL_TICKS) {
+      trace(s->owner, "tcp_close_wait_stalled", s->id, pcb,
+            s->tcp->buffer->use_size, ETIMEDOUT, 6);
+      return 1;
+    }
+  } else if (pcb->state == ESTABLISHED && tick - pcb->tmr >= INNER_IDLE_TICKS &&
+             tick - watch->probe_tick >= INNER_PROBE_TICKS) {
+    /* A lost final FIN/RST leaves no half-close to time out. Probe the
+     * inner endpoint, never the underlay. tcp_process resets keep_cnt_sent
+     * on input, so an idle but responsive endpoint can live indefinitely. */
+    if (pcb->keep_cnt_sent >= INNER_PROBES) {
+      trace(s->owner, "tcp_inner_unresponsive", s->id, pcb,
+            s->tcp->buffer->use_size, ETIMEDOUT, 6);
+      return 1;
+    }
+    watch->probe_tick = tick;
+    if (tcp_keepalive(pcb) == ERR_OK) ++pcb->keep_cnt_sent;
+  }
+  return 0;
 }
 
 static void tcp_session_task(void *opaque)
@@ -1277,6 +1325,7 @@ static void tcp_session_task(void *opaque)
   unsigned registered_events = POLLIN | POLLOUT;
 #endif
   unsigned resume_origin = HEV_TASK_WAKE_START;
+  direct_watch_t watch = {0};
   session->task->diagnostic_enabled = 1;
   while (owner->stats.running && !session->closing && transport->pcb) {
     uint64_t sent_before = transport->direct_sent_bytes;
@@ -1316,6 +1365,9 @@ static void tcp_session_task(void *opaque)
       hev_socks5_session_tcp_direct_receive_credit(transport, segments);
     int receive_error = received == -2 ? errno : 0;
     session->credit_probe = 0;
+    int idle = transport->direct_sent_bytes == sent_before &&
+        transport->direct_received_bytes == received_before &&
+        !transport->direct_commit_bytes;
     if (sent != -2) {
       ++owner->stats.tcp_rx_rounds;
       owner->stats.tcp_read_calls += transport->direct_read_calls;
@@ -1329,9 +1381,6 @@ static void tcp_session_task(void *opaque)
       owner->stats.tcp_output_calls += transport->direct_output_calls;
       if (transport->direct_commits > owner->stats.tcp_commit_max)
         owner->stats.tcp_commit_max = transport->direct_commits;
-      int idle = transport->direct_sent_bytes == sent_before &&
-          transport->direct_received_bytes == received_before &&
-          !transport->direct_commit_bytes;
       if (idle) ++owner->stats.tcp_idle_rounds;
       ++owner->stats.tcp_resume_rounds[resume_origin];
       if (idle) ++owner->stats.tcp_resume_idle[resume_origin];
@@ -1363,6 +1412,7 @@ static void tcp_session_task(void *opaque)
       graceful = 1;
       break;
     }
+    if (direct_expired(session, &watch, !idle)) break;
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
     /* A full ring cannot consume socket data. Keep the original owner and
      * transport state, but suppress new-data edges until space exists. ACK

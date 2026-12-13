@@ -4,17 +4,20 @@
 
 #include <stdint.h>
 
-#define PRODUCT_VPN_PENDING_CAPACITY 128U
+#define PRODUCT_VPN_PENDING_CAPACITY 256U
+#define PRODUCT_VPN_PENDING_WORDS (PRODUCT_VPN_PENDING_CAPACITY / 64U)
+_Static_assert(PRODUCT_VPN_PENDING_CAPACITY % 64U == 0,
+               "capture bitmap contains whole words");
 typedef struct {
   uint64_t token;
   uint32_t buffer;
 } product_vpn_pending_slot_t;
 
-/* Origin worker only. The low seven bits of the next sequence are also
+/* Origin worker only. The low eight bits of the next sequence are also
  * the rotating cursor. Never recycle a sequence within a generation. */
 typedef struct {
   uint64_t generation, last_token;
-  uint64_t occupied[2];
+  uint64_t occupied[PRODUCT_VPN_PENDING_WORDS];
   uint32_t count;
   product_vpn_pending_slot_t slots[PRODUCT_VPN_PENDING_CAPACITY];
 } product_vpn_pending_slots_t;
@@ -31,17 +34,18 @@ static inline uint64_t product_vpn_pending_next(const product_vpn_pending_slots_
   unsigned word = cursor / 64;
   uint64_t free_bits = ~ledger->occupied[word];
   uint64_t candidates = free_bits & (UINT64_MAX << (cursor % 64));
-  if (!candidates) {
-    word ^= 1;
+  for (unsigned step = 1; !candidates && step < PRODUCT_VPN_PENDING_WORDS; ++step) {
+    word = (word + 1) % PRODUCT_VPN_PENDING_WORDS;
     candidates = ~ledger->occupied[word];
-    if (!candidates) {
-      word ^= 1;
-      candidates = free_bits;
-    }
+  }
+  /* Only the prefix of the starting word remains after one rotation. */
+  if (!candidates) {
+    word = cursor / 64;
+    candidates = free_bits;
   }
   if (!candidates) return 0;
   unsigned slot = word * 64 + (unsigned)__builtin_ctzll(candidates);
-  next += (slot - cursor) % PRODUCT_VPN_PENDING_CAPACITY;
+  next += (slot + PRODUCT_VPN_PENDING_CAPACITY - cursor) % PRODUCT_VPN_PENDING_CAPACITY;
   return next <= INT64_MAX ? next : 0;
 }
 

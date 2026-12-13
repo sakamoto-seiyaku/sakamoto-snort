@@ -27,7 +27,7 @@ public final class VpnSocketBrokerOrderingTest {
         return new UnderlayNetworkTracker.Underlay(null, epoch, 42);
     }
 
-    private static final class Packet {
+    static final class Packet {
         final long id;
         final FileDescriptor fd = new FileDescriptor();
         FileDescriptor[] rights = {fd};
@@ -47,6 +47,15 @@ public final class VpnSocketBrokerOrderingTest {
         }
 
         void pause(String where) {
+            if (stage.equals("uncancellable") && where.equals("protect")) {
+                entered.countDown();
+                while (resume.getCount() != 0) {
+                    try {
+                        check(resume.await(5, TimeUnit.SECONDS), "platform call not released");
+                    } catch (InterruptedException ignored) { }
+                }
+                return;
+            }
             if (!stage.equals(where)) return;
             entered.countDown();
             try {
@@ -62,7 +71,7 @@ public final class VpnSocketBrokerOrderingTest {
         }
     }
 
-    private static final class Harness implements VpnSocketBroker.Endpoint, AutoCloseable {
+    static final class Harness implements VpnSocketBroker.Endpoint, AutoCloseable {
         final BlockingQueue<Packet> input = new LinkedBlockingQueue<>();
         final BlockingQueue<ByteBuffer> output = new LinkedBlockingQueue<>();
         final Map<FileDescriptor, Packet> descriptors = new ConcurrentHashMap<>();
@@ -70,14 +79,21 @@ public final class VpnSocketBrokerOrderingTest {
         final Semaphore reads = new Semaphore(0);
         final CountDownLatch failed = new CountDownLatch(1);
         final AtomicInteger failures = new AtomicInteger(), shutdowns = new AtomicInteger();
+        final AtomicInteger wrappers = new AtomicInteger();
+        final long generation;
+        final int owner;
         final VpnSocketBroker broker;
         final Packet eof = new Packet(-1, "");
         Packet current;
         volatile boolean loseInvalidation;
         boolean expectedFailure;
 
-        Harness(int concurrency) {
-            broker = new VpnSocketBroker(this, 7, 1, false, () -> {
+        Harness(int concurrency) { this(concurrency, 7, 1); }
+
+        Harness(int concurrency, long generation, int owner) {
+            this.generation = generation;
+            this.owner = owner;
+            broker = new VpnSocketBroker(this, generation, owner, false, () -> {
                 failures.incrementAndGet();
                 failed.countDown();
             }, concurrency, true, false, false, message -> {});
@@ -87,6 +103,7 @@ public final class VpnSocketBrokerOrderingTest {
 
         Packet offer(long session, String stage) {
             Packet p = new Packet(session, stage);
+            p.wire.putLong(8, generation).putInt(24, owner);
             submit(p);
             return p;
         }
@@ -111,11 +128,17 @@ public final class VpnSocketBrokerOrderingTest {
             return current.rights;
         }
 
-        public VpnSocketBroker.Descriptor dup(FileDescriptor fd) throws IOException {
-            Packet p = descriptors.get(fd);
-            if (p.stage.equals("dupFailure")) throw new IOException("dup");
-            p.duplicates++;
+        public VpnSocketBroker.Descriptor newDescriptor() {
+            wrappers.incrementAndGet();
             return new VpnSocketBroker.Descriptor() {
+                private Packet p;
+                public void dup(FileDescriptor fd) throws IOException {
+                    check(p == null, "overlapping consumer ownership");
+                    Packet next = descriptors.get(fd);
+                    if (next.stage.equals("dupFailure")) throw new IOException("dup");
+                    p = next;
+                    p.duplicates++;
+                }
                 public boolean protect(int diagnostic) {
                     p.protects++;
                     p.pause("protect");
@@ -130,8 +153,10 @@ public final class VpnSocketBrokerOrderingTest {
                     if (p.stage.equals("bindFailure")) throw new IOException("bind");
                 }
                 public void close() throws IOException {
-                    p.closed.incrementAndGet();
-                    if (p.stage.equals("closeFailure")) throw new IOException("close");
+                    Packet owned = p;
+                    p = null;
+                    owned.closed.incrementAndGet();
+                    if (owned.stage.equals("closeFailure")) throw new IOException("close");
                 }
             };
         }
@@ -146,8 +171,8 @@ public final class VpnSocketBrokerOrderingTest {
 
         public void send(byte[] data) throws IOException {
             ByteBuffer wire = ByteBuffer.wrap(data.clone());
-            check(data.length == 48 && wire.getInt(0) == 0x53323337 && wire.getLong(8) == 7
-                    && wire.getInt(24) == 1, "reply wire identity");
+            check(data.length == 48 && wire.getInt(0) == 0x53323337 && wire.getLong(8) == generation
+                    && wire.getInt(24) == owner, "reply wire identity");
             if (wire.getInt(4) == 2) {
                 Packet p = sessions.get(wire.getLong(16));
                 p.balanced(); // No native connect before both references close.
@@ -264,6 +289,32 @@ public final class VpnSocketBrokerOrderingTest {
         }
     }
 
+    private static void reuse(int concurrency) throws Exception {
+        try (Harness h = new Harness(concurrency)) {
+            // Wrap the queue several times. A previous success must not leak
+            // flags, authorization or rights into a denial on the same slot.
+            for (int i = 1; i <= 3 * VpnSocketBroker.QUEUE_CAPACITY; i++) {
+                boolean allow = i % 3 != 0;
+                h.offer(i, allow ? "" : "protectFalse");
+                h.expect(2, i, allow ? 0 : 2, 11, allow ? 7 : 0);
+            }
+            h.broker.close();
+            check(h.wrappers.get() == concurrency, "descriptor wrapper not consumer-local");
+        }
+    }
+
+    private static void independentOwners() throws Exception {
+        try (Harness a = new Harness(2); Harness b = new Harness(1, 7, 0)) {
+            Packet protect = a.offer(1, "protect"), bind = a.offer(2, "bind");
+            await(protect.entered);
+            await(bind.entered);
+            b.offer(1, "");
+            b.expect(2, 1, 0, 11, 7);
+            a.broker.close();
+            check(protect.binds == 0, "bind after cancellation");
+        }
+    }
+
     private static void stop() throws Exception {
         for (int concurrency : new int[]{1, 2}) {
             try (Harness h = new Harness(concurrency)) {
@@ -288,8 +339,15 @@ public final class VpnSocketBrokerOrderingTest {
             for (int i = 0; i < queued; ++i) h.offer(3 + i, "");
             check(h.reads.tryAcquire(queued + 3, 3, TimeUnit.SECONDS), "queue stalled");
             check(h.broker.summary().contains("queueHighWatermark=" + queued), "queue depth");
+            h.offer(3 + queued, "");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!h.broker.summary().contains("queueHighWatermark=" + VpnSocketBroker.QUEUE_CAPACITY)) {
+                check(System.nanoTime() < deadline, "queue did not fill");
+                Thread.sleep(1);
+            }
+            check(!h.reads.tryAcquire(), "reader accepted beyond capacity");
             h.broker.expectStop();
-            for (int i = 0; i < queued; ++i) {
+            for (int i = 0; i <= queued; ++i) {
                 Packet waiting = h.sessions.get(3L + i);
                 check(waiting.duplicates == 0, "cancelled task executed");
                 waiting.balanced();
@@ -364,6 +422,9 @@ public final class VpnSocketBrokerOrderingTest {
         }
         ordering("protect");
         ordering("bind");
+        independentOwners();
+        reuse(1);
+        reuse(2);
         queuedInvalidation();
         denials(1);
         denials(2);

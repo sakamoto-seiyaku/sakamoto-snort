@@ -883,6 +883,13 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                     "Product Core handles are inconsistent for the active generation");
             return;
         }
+        // A timed-out platform call may outlive the native process. Keep its
+        // broker handles reachable for STOP to retry before replacing them.
+        if (vpnCapture.hasSocketBrokers() || vpnCapture.hasUidBrokers()) {
+            publishError("cleanup_failed", "Stop the previous VPN brokers before restarting",
+                    true, ProductCoreLifecycle.UNKNOWN_PID);
+            return;
+        }
         activeProfile = selected;
         productCaptureStarted = false;
         activeWorkerPlacement = requestedWorkerPlacement;
@@ -1136,7 +1143,8 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                         underlayNetworkTracker, runtime, session, generation,
                         activeWorkerPlacement.ownerCount, adapter.enableIpv6, vpnPacketProfile.mtu,
                         vpnProductFlowStack, vpnGraphValidation, vpnHevValidation,
-                        hevUnknownContext, hevUnknownIdentity, vpnFaultMode, this::enqueueVpnBrokerFailure);
+                        hevUnknownContext, hevUnknownIdentity, vpnFaultMode,
+                        (id, identity) -> enqueueVpnBrokerFailure(session, id, identity));
                 if (capture.status == null) {
                     if (capture.establishFailed) {
                         failSelectedProfileWithoutRuntime(capture.code, capture.message);
@@ -1185,11 +1193,14 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         return session.startObservation(storePath.getAbsolutePath(), bootCount) == 0;
     }
 
-    private void enqueueVpnBrokerFailure(long brokerGeneration, boolean identity) {
+    private void enqueueVpnBrokerFailure(RuntimeControlNative.Session session,
+                                         long brokerGeneration, boolean identity) {
         enqueueLifecycle(() -> {
             boolean expected = identity ? vpnProductFlowStack
                     : (ENABLE_TEST_FAULTS && vpnHevValidation) || vpnProductFlowStack;
-            if (generation == brokerGeneration && expected && currentMayBeActive()) {
+            if (!stopRequested && !destroying && isCurrentServiceInstance()
+                    && generation == brokerGeneration && productCoreSession == session
+                    && expected && currentMayBeActive()) {
                 failProductCoreGeneration(identity ? "vpn_uid_broker_failed" : "vpn_socket_broker_failed",
                         identity ? "Android application identity channel failed"
                                  : "Native socket authorization channel failed");
@@ -1352,7 +1363,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         if (activeProfile == RuntimeProfile.ROOT)
             vpp.archiveNativeLog(getFilesDir(), profileRoot, "root-last-failure.log");
         if (closeFailed && nativeExitedBeforeTermination
-                && processStopped && ownerStopped && !vpnCapture.hasSocketBrokers()
+                && processStopped && ownerStopped && !vpnCapture.hasSocketBrokers() && !vpnCapture.hasUidBrokers()
                 && underlayNetworkTracker == null) {
             appendLog("product_core_close=os_reclaim_after_exit code=" + closeCode
                     + " generation=" + generation + " native_drain_claimed=0");
@@ -1738,7 +1749,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         }
         detachControlSession();
         if (!(productCoreSession != null && productCoreSession.isConnected())
-                && !processAlive(this.vpp.process()) && !vpnCapture.hasSocketBrokers()
+                && !processAlive(this.vpp.process()) && !vpnCapture.hasSocketBrokers() && !vpnCapture.hasUidBrokers()
                 && underlayNetworkTracker == null) {
             RuntimeProfile selected = snapshot == null || snapshot.profile == null
                     ? (activeProfile == null ? RuntimeProfile.ROOT : activeProfile)
@@ -1760,7 +1771,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             return stopProductCoreResidue();
         }
         if ((productCoreSession != null && productCoreSession.isConnected())
-                || processAlive(this.vpp.process()) || vpnCapture.hasSocketBrokers()
+                || processAlive(this.vpp.process()) || vpnCapture.hasSocketBrokers() || vpnCapture.hasUidBrokers()
                 || underlayNetworkTracker != null) {
             RuntimeSnapshot current = snapshot == null
                     ? RuntimeSnapshot.stopped(activeProfile, generation) : snapshot;

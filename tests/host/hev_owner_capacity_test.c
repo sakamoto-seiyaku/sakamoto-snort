@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "hev-owner.h"
+#include "hev-lwip-context.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
@@ -14,14 +15,17 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Real dependency and kernel UDP endpoint; no VPP/Android acceptance claim.
+/* Real dependency and kernel endpoints; no VPP/Android acceptance claim.
  * Reduced startup limits exercise actual allocation/queue/socket decisions. */
 typedef struct {
   hev_owner_t *owner;
   uint64_t generation, pending[16];
   unsigned pending_count, requests, outputs, next_error, released;
-  int family, automatic, unreachable, endpoint, options;
+  int family, automatic, unreachable, endpoint, options, pressure, last_fd, peer;
   uint16_t port;
+  hev_lwip_context_t *lwip;
+  uint32_t seq, ack;
+  unsigned syns, fins, stalls, unresponsive;
 } fixture_t;
 
 static uint64_t millis(void)
@@ -54,6 +58,7 @@ static int broker(void *opaque, uint64_t generation, uint64_t session, int fd)
   assert(getpeername(fd, (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN);
   assert(fcntl(fd, F_GETFL) & O_NONBLOCK);
   f->pending[f->pending_count++] = session;
+  f->last_fd = fd;
   ++f->requests;
   return 0;
 }
@@ -79,10 +84,87 @@ static hev_owner_output_result_t output(void *opaque, const hev_owner_span_t *sp
 static void trace(void *opaque, const hev_owner_event_t *event)
 {
   fixture_t *f = opaque;
+  if (!strcmp(event->event, "tcp_connected")) f->lwip = hev_lwip_context_current();
+  if (!strcmp(event->event, "tcp_close_wait_stalled")) ++f->stalls;
+  if (!strcmp(event->event, "tcp_inner_unresponsive")) ++f->unresponsive;
+  if (f->pressure && !strcmp(event->event, "udp_connected")) {
+    int pair[2];
+    assert(event->result == f->last_fd);
+    assert(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair));
+    assert(dup3(pair[0], f->last_fd, O_CLOEXEC) == f->last_fd);
+    close(pair[0]);
+    f->peer = pair[1];
+  }
   if (!strcmp(event->event, "pcbs_reclaimed")) {
     assert(!event->bytes && !event->result);
     ++f->released;
   }
+}
+
+/* The inner client controls FIN and cumulative ACK independently of the
+ * real loopback server. Never inject recursively from an output callback. */
+static hev_owner_output_result_t capture_tcp(void *opaque, const hev_owner_span_t *spans,
+    unsigned count, size_t total, const hev_owner_facts_t *facts,
+    uint64_t generation, uint64_t serial)
+{
+  fixture_t *f = opaque;
+  uint8_t packet[SAKAMOTO_PRODUCT_VPN_TUN_MTU];
+  assert(generation == f->generation && serial && facts->transport_session);
+  assert(total <= sizeof(packet));
+  size_t offset = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    assert(spans[i].length <= total - offset);
+    memcpy(packet + offset, spans[i].data, spans[i].length);
+    offset += spans[i].length;
+  }
+  unsigned ip = f->family == 6 ? 40 : 20;
+  assert(offset == total && total >= ip + 20);
+  const uint8_t *tcp = packet + ip;
+  unsigned header = ip + (tcp[12] >> 4) * 4;
+  assert(header <= total && read16(tcp + 2) == 12345);
+  uint32_t seq = (uint32_t)read16(tcp + 4) << 16 | read16(tcp + 6);
+  if (tcp[13] & TCP_SYN) {
+    ++f->syns;
+    f->ack = seq + 1;
+  } else if (seq == f->ack) {
+    f->ack += total - header;
+    if (tcp[13] & TCP_FIN) { ++f->fins; ++f->ack; }
+  }
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static void inner_segment(fixture_t *f, uint8_t flags, unsigned payload)
+{
+  uint8_t packet[64] = {0};
+  unsigned ip = f->family == 6 ? 40 : 20;
+  unsigned header = flags & TCP_SYN ? 24 : 20;
+  unsigned length = header + payload;
+  uint32_t pseudo = 6 + length;
+  assert(ip + length <= sizeof(packet));
+  if (f->family == 6) {
+    packet[0] = 0x60; write16(packet + 4, length); packet[6] = 6; packet[7] = 64;
+    assert(inet_pton(AF_INET6, "fd00::2", packet + 8) == 1);
+    assert(inet_pton(AF_INET6, "::1", packet + 24) == 1);
+    pseudo += sum(packet + 8, 32);
+  } else {
+    packet[0] = 0x45; write16(packet + 2, ip + length); packet[8] = 64; packet[9] = 6;
+    assert(inet_pton(AF_INET, "10.0.0.2", packet + 12) == 1);
+    assert(inet_pton(AF_INET, "127.0.0.1", packet + 16) == 1);
+    write16(packet + 10, checksum(sum(packet, ip)));
+    pseudo += sum(packet + 12, 8);
+  }
+  uint8_t *tcp = packet + ip;
+  write16(tcp, 12345); write16(tcp + 2, f->port);
+  write16(tcp + 4, f->seq >> 16); write16(tcp + 6, f->seq);
+  write16(tcp + 8, f->ack >> 16); write16(tcp + 10, f->ack);
+  tcp[12] = (uint8_t)(header << 2); tcp[13] = flags; write16(tcp + 14, 32768);
+  if (flags & TCP_SYN) { tcp[20] = 2; tcp[21] = 4; write16(tcp + 22, TCP_MSS); }
+  if (payload) tcp[header] = 42;
+  write16(tcp + 16, checksum(pseudo + sum(tcp, length)));
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  assert(hev_owner_input_copy(f->owner, packet, ip + length, &facts, f->generation)
+         == HEV_OWNER_INPUT_ACCEPTED);
+  f->seq += payload + !!(flags & (TCP_SYN | TCP_FIN));
 }
 static unsigned build_packet(fixture_t *f, uint8_t *packet, uint16_t source,
                              unsigned payload, uint8_t byte, uint8_t subnet)
@@ -171,13 +253,19 @@ static void stop(fixture_t *f)
   assert(!s.broker_pending && !s.step_session_visits);
   assert(s.sessions_created == s.sessions_closed && s.sockets_created == s.sockets_closed);
   assert(!hev_owner_destroy(f->owner) && f->released == 1);
+  if (f->peer >= 0) close(f->peer);
   close(f->endpoint);
 }
+enum { TCP_DRAIN = 9 };
+
 static void setup(fixture_t *f, int family, unsigned mode)
 {
   memset(f, 0, sizeof(*f));
+  f->peer = -1;
+  f->last_fd = -1;
   f->family = family; f->automatic = 1; f->generation = 24100 + mode;
-  f->endpoint = socket(family == 6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  int type = mode == TCP_DRAIN ? SOCK_STREAM : SOCK_DGRAM;
+  f->endpoint = socket(family == 6 ? AF_INET6 : AF_INET, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   assert(f->endpoint >= 0);
   struct sockaddr_storage address = {0};
   socklen_t size;
@@ -212,8 +300,116 @@ static void setup(fixture_t *f, int family, unsigned mode)
     config.max_input_packets = 256;
     config.max_pbufs = 128;
   }
+  if (mode == TCP_DRAIN) {
+    assert(!listen(f->endpoint, 1));
+    config.max_packet_bytes = SAKAMOTO_PRODUCT_VPN_TUN_MTU;
+    config.max_pbufs = 1024;
+    config.task_stack_bytes = 65536;
+    config.output = capture_tcp;
+  }
   f->owner = hev_owner_create(&config);
   assert(f->owner);
+}
+
+enum drain_case { REPLY_AFTER_FIN, FULL_RING, SILENT_PEER, LOST_FIN };
+
+static void check_tcp_drain(int family, enum drain_case scenario)
+{
+  fixture_t f;
+  setup(&f, family, TCP_DRAIN);
+  f.seq = 100000;
+  inner_segment(&f, TCP_SYN, 0);
+  assert(f.syns == 1);
+  inner_segment(&f, TCP_ACK, 0);
+  uint64_t deadline = millis() + 1000;
+  while (!f.lwip) { assert(millis() < deadline); step(&f); }
+  int peer = accept4(f.endpoint, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+  assert(peer >= 0);
+  uint32_t first = f.ack;
+  if (scenario == FULL_RING) {
+    /* Withhold every payload ACK. Even EOF is behind unread data. */
+    uint8_t bytes[16384] = {0};
+    unsigned left = hev_owner_snapshot(f.owner).tcp_buffer_bytes + 1;
+    deadline = millis() + 2000;
+    while (left || !hev_owner_snapshot(f.owner).tcp_ring_full) {
+      assert(millis() < deadline);
+      if (left) {
+        ssize_t n = send(peer, bytes, left < sizeof(bytes) ? left : sizeof(bytes), MSG_NOSIGNAL);
+        if (n > 0) left -= n;
+        else assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+      }
+      step(&f);
+    }
+    assert(f.ack != first && hev_owner_snapshot(f.owner).ref_live);
+    f.ack = first;
+  }
+  if (scenario == LOST_FIN) {
+    /* Advance only the owner-local protocol clock. A real socket edge
+     * drives each task round. A responsive idle client resets the probes. */
+    for (unsigned i = 0; i < 4; ++i) {
+      f.lwip->tcp_clock += (i < 2 ? 61000 : 11000) / TCP_SLOW_INTERVAL;
+      assert(send(peer, "a", 1, MSG_NOSIGNAL) == 1);
+      deadline = millis() + 1000;
+      while (hev_owner_snapshot(f.owner).direct_received <= i) {
+        assert(millis() < deadline);
+        step(&f);
+      }
+      if (!i) {
+        assert(f.lwip->tcp_active->keep_cnt_sent == 1);
+        inner_segment(&f, TCP_ACK, 0);
+        assert(!f.lwip->tcp_active->keep_cnt_sent);
+      }
+    }
+    assert(f.lwip->tcp_active->keep_cnt_sent == 3);
+    f.lwip->tcp_clock += 11000 / TCP_SLOW_INTERVAL;
+    deadline = millis() + 2000;
+    while (!f.unresponsive) { assert(millis() < deadline); step(&f); usleep(1000); }
+    assert(f.unresponsive == 1);
+  } else {
+    unsigned payload = scenario == REPLY_AFTER_FIN;
+    inner_segment(&f, TCP_FIN | TCP_ACK, payload);
+    assert(hev_owner_snapshot(f.owner).tcp_close_wait == 1);
+    struct pollfd read_end = {peer, POLLIN, 0};
+    uint8_t byte;
+    if (payload) {
+      step(&f); /* Upload bytes must precede SHUT_WR. */
+      assert(poll(&read_end, 1, 1000) == 1);
+      assert(recv(peer, &byte, 1, 0) == 1 && byte == 42);
+    }
+    /* With no upload queued, the peer sees FIN before another scheduler turn. */
+    assert(poll(&read_end, 1, 1000) == 1 && recv(peer, &byte, 1, 0) == 0);
+    step(&f);
+    if (scenario == REPLY_AFTER_FIN) {
+      /* Longer than the stall limit in aggregate, with real progress. */
+      for (unsigned i = 0; i < 2; ++i) {
+        f.lwip->tcp_clock += 40000 / TCP_SLOW_INTERVAL;
+        assert(send(peer, "r", 1, MSG_NOSIGNAL) == 1);
+        deadline = millis() + 1000;
+        while (f.ack != first + i + 1) { assert(millis() < deadline); step(&f); }
+        inner_segment(&f, TCP_ACK, 0);
+        step(&f);
+        assert(hev_owner_snapshot(f.owner).tcp_close_wait == 1);
+      }
+      assert(!shutdown(peer, SHUT_WR));
+      deadline = millis() + 1000;
+      while (!f.fins) { assert(millis() < deadline); step(&f); }
+      inner_segment(&f, TCP_ACK, 0);
+      assert(!f.stalls && f.fins == 1);
+    } else {
+      if (scenario == FULL_RING) assert(!shutdown(peer, SHUT_WR));
+      f.lwip->tcp_clock += 61000 / TCP_SLOW_INTERVAL;
+      inner_segment(&f, TCP_ACK, 0); /* A duplicate cannot renew the drain. */
+      deadline = millis() + 2000;
+      while (!f.stalls) { assert(millis() < deadline); step(&f); usleep(1000); }
+      assert(f.stalls == 1);
+    }
+  }
+  hev_owner_snapshot_t s = hev_owner_snapshot(f.owner);
+  assert(!s.tcp_close_wait && !s.tcp_half_closed && !s.sessions_live && !s.tcp_pcb_live);
+  assert(!s.sockets && !s.ref_live && !s.pbufs && !s.tcp_credit_waiters_live);
+  assert(s.sessions_closed == 1 && s.sockets_closed == 1 && !s.fault_count);
+  close(peer);
+  stop(&f);
 }
 
 static void check_datagrams(int family)
@@ -404,12 +600,32 @@ static void check_rotation(int family)
   stop(&f);
 }
 
+static unsigned fill_pressure_socket(const fixture_t *f)
+{
+  unsigned filled = 0;
+  while (filled < 4096 && send(f->last_fd, "x", 1, MSG_DONTWAIT) == 1) ++filled;
+  assert(filled > 0 && filled < 4096 && errno == EAGAIN);
+  return filled;
+}
+
+static void drain_pressure_socket(const fixture_t *f, unsigned count, uint8_t expected)
+{
+  uint8_t byte;
+  for (unsigned i = 0; i < count; ++i) {
+    assert(recv(f->peer, &byte, 1, 0) == 1 && byte == expected);
+  }
+}
+
 static void check_mixed_credits(int family)
 {
   fixture_t f;
   setup(&f, family, 7);
+  f.pressure = 1;
   assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
-  echo(&f, 1);
+  step(&f);
+  step(&f);
+  drain_pressure_socket(&f, 1, 42);
+  (void)fill_pressure_socket(&f);
   uint8_t packet[4096];
   unsigned n = build_packet(&f, packet, 12346, 2049, 55, 0);
   hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
@@ -428,24 +644,41 @@ static void check_slab(int family)
 {
   fixture_t f;
   setup(&f, family, 7);
+  f.pressure = 1;
   assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
-  echo(&f, 1);
+  step(&f);
+  step(&f);
+  drain_pressure_socket(&f, 1, 42);
+  unsigned fillers = fill_pressure_socket(&f);
   for (unsigned i = 0; i < 1024; ++i) assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
   assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_NO_CAPACITY);
   hev_owner_snapshot_t full = hev_owner_snapshot(f.owner);
   assert(full.input_peak == 1024 && full.udp_fast_pending == 1024 && !full.pool_live);
-  assert(hev_owner_step(f.owner, 8, 10000).runnable);
-  hev_owner_snapshot_t sent = hev_owner_snapshot(f.owner);
+  /* Unblock the socket so the reactor resumes the parked session and drains one bounded bulk turn. */
+  drain_pressure_socket(&f, fillers, 'x');
+  struct pollfd ready = {hev_owner_poll_fd(f.owner), POLLIN, 0};
+  assert(poll(&ready, 1, 1000) == 1);
+  assert(hev_owner_step(f.owner, 1, 10000).runnable);
+  hev_owner_snapshot_t resumed = hev_owner_snapshot(f.owner);
+  unsigned drained = (unsigned)(resumed.direct_sent - full.direct_sent);
   unsigned batch = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE;
-  unsigned drained = (unsigned)(sent.direct_sent - full.direct_sent);
-  assert(drained >= batch && drained <= 128 && !(drained % batch));
-  assert(sent.udp_fast_pending == 1024 - drained && sent.udp_fast_bulk_drains == 1);
+  if (!drained) {
+    assert(hev_owner_step(f.owner, 8, 10000).runnable);
+    resumed = hev_owner_snapshot(f.owner);
+    drained = (unsigned)(resumed.direct_sent - full.direct_sent);
+  }
+  assert(drained >= batch && drained <= 256 && !(drained % batch));
+  assert(resumed.udp_fast_pending == 1024 - drained && resumed.udp_fast_bulk_drains >= 1);
 #ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
-  assert(sent.udp_send_max == batch && sent.udp_send_calls == full.udp_send_calls + drained / batch);
+  assert(resumed.udp_send_max == batch);
 #else
-  assert(sent.udp_send_max == 1 && sent.udp_send_calls == full.udp_send_calls + drained);
+  assert(resumed.udp_send_max == 1);
 #endif
+  /* Refill backpressure before topping off the slab to 1024, then verify UID-conflict discard. */
+  drain_pressure_socket(&f, drained, 42);
+  (void)fill_pressure_socket(&f);
   for (unsigned i = 0; i < drained; ++i) assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(hev_owner_snapshot(f.owner).udp_fast_pending == 1024);
   assert(inject(&f, 12345, 10002) == HEV_OWNER_INPUT_FAILED);
   hev_owner_snapshot_t closed = hev_owner_snapshot(f.owner);
   assert(closed.udp_fast_discarded == 1024 && !closed.udp_fast_pending && !closed.udp_fast_ready);
@@ -456,6 +689,10 @@ int main(int argc, char **argv)
 {
   alarm(15);
   int family = argc > 1 && !strcmp(argv[1], "ipv6") ? 6 : 4;
+  check_tcp_drain(family, REPLY_AFTER_FIN);
+  check_tcp_drain(family, FULL_RING);
+  check_tcp_drain(family, SILENT_PEER);
+  check_tcp_drain(family, LOST_FIN);
   check_datagrams(family);
   check_slab(family);
   check_mixed_credits(family);

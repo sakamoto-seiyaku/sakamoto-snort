@@ -185,6 +185,8 @@ static void udp_fast_remove(owner_session_t *s)
   udp_release_prefix(s, s->fast.count);
 }
 
+static int udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_ms);
+
 /* Zero delegates to lwIP, including route changes and identity retirement.
  * Nonzero finishes the input synchronously, with no borrowed bytes retained. */
 static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
@@ -223,6 +225,13 @@ static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
     return 1;
   }
   udp_learn_identity(s, facts);
+  /* Reclaim before charging this packet, even if the slab is already full.
+   * Only a runnable Direct prefix is eligible; POLLOUT owns blocked queues. */
+  if (owner->stats.udp_fast_pending >= UDP_BLOCKS / 2 &&
+      s->fast.ready_link && s->fast.count >= UDP_BATCH) {
+    udp_flush_ready(s, UDP_BATCH, now_ms());
+    if (s->closing) return 1;
+  }
   if (input_credits_used(owner) >= owner->config.max_input_packets ||
       owner->stats.udp_fast_pending == UDP_BLOCKS) {
     owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
@@ -286,6 +295,8 @@ static int udp_fast_send(owner_session_t *s, unsigned count, unsigned *completed
   if (count > 1) {
     struct iovec spans[UDP_BATCH];
     struct mmsghdr messages[UDP_BATCH];
+    _Static_assert(UDP_BATCH == 16 || UDP_BATCH == 32, "unsupported UDP batch size");
+    _Static_assert(sizeof(spans) + sizeof(messages) <= 4096, "UDP batch exceeds stack budget");
     memset(messages, 0, count * sizeof(*messages));
     for (unsigned i = 0; i < count; ++i) {
       spans[i] = (struct iovec){udp->payload[slot], udp->slots[slot].length};
@@ -333,62 +344,78 @@ static int udp_fast_send(owner_session_t *s, unsigned count, unsigned *completed
   return 0;
 }
 
+/* Detach with the original count, then publish only the unsent suffix.
+ * The owner does not run session cleanup until after input/drain returns. */
+static int udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_ms)
+{
+  hev_owner_t *owner = s->owner;
+  udp_unready(s);
+  if (current_ms >= s->deadline) {
+    close_session(s, "udp_expired");
+    return 0;
+  }
+  unsigned sent = 0;
+  int error = udp_fast_send(s, count, &sent);
+  if (sent) {
+    udp_release_prefix(s, sent);
+    s->deadline = current_ms + owner->config.udp_idle_timeout_ms;
+  }
+  if (error == EAGAIN || error == EWOULDBLOCK)
+    error = udp_write_interest(s, 1) ? errno : 0;
+  if (error && error != EINTR) {
+    failure(owner, HEV_OWNER_FAULT_SOCKET_IO, s->id, error);
+    close_session(s, "udp_send_failed");
+    return 0;
+  }
+  /* Only the last fast completion opens the legacy send gate. */
+  if (!s->fast.count && s->transport->frames) hev_task_wakeup(s->task);
+  else udp_ready(s);
+  return sent == count;
+}
+
 static uint32_t step_remaining_us(uint64_t start, uint32_t max_us)
 {
   uint64_t elapsed = (now_ns() - start + 999) / 1000;
   return elapsed >= max_us ? 0 : max_us - (uint32_t)elapsed;
 }
 
-/* Count only executable packets: a blocked fd is not bulk backlog. Sparse
- * bursts get the whole available slice. In bulk, grant another FIFO sweep
- * only when every previous request completed; always charge attempts. */
+/* Sparse bursts get the whole slice without waiting for a batch. Only a
+ * full, successful request against runnable backlog earns extra time and
+ * attempts. A short send cancels the bonus and any further FIFO sweeps. */
 static void udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
 {
+  enum { NORMAL_LIMIT = 128, BULK_LIMIT = 256, MAX_SLICE_NS = 200000 };
   unsigned turns = owner->stats.udp_fast_ready;
   unsigned pending = owner->udp.ready_packets;
   int sparse = pending <= 16 || (turns <= 16 && pending <= 2 * turns);
-  unsigned budget = pending < 128 ? pending : 128;
+  unsigned attempted = 0, limit = NORMAL_LIMIT;
   uint64_t start = now_ns(), now = start;
-  uint64_t slice_ns = (uint64_t)max_us * 1000;
+  uint64_t available = (uint64_t)max_us * 1000;
+  uint64_t normal = available / 2 < MAX_SLICE_NS ? available / 2 : MAX_SLICE_NS;
+  uint64_t slice_ns = sparse ? available : normal;
   if (sparse) ++owner->stats.udp_fast_sparse_drains;
-  else {
-    ++owner->stats.udp_fast_bulk_drains;
-    slice_ns = slice_ns / 2 < 200000 ? slice_ns / 2 : 200000;
-  }
+  else ++owner->stats.udp_fast_bulk_drains;
   int efficient = 1;
-  while (turns && budget && now - start < slice_ns) {
+  while (turns && attempted < limit && now - start < slice_ns) {
     owner_session_t *s = owner->udp.ready;
-    udp_unready(s);
     --turns;
     unsigned count = s->fast.count < UDP_BATCH ? s->fast.count : UDP_BATCH;
-    if (count > budget) count = budget;
-    budget -= count;
-    if (now / 1000000 >= s->deadline) {
+    if (count > limit - attempted) count = limit - attempted;
+    attempted += count;
+    if (!udp_flush_ready(s, count, now / 1000000)) {
       efficient = 0;
-      close_session(s, "udp_expired");
-    } else {
-      unsigned sent = 0;
-      int error = udp_fast_send(s, count, &sent);
-      if (sent != count) efficient = 0;
-      if (sent) {
-        udp_release_prefix(s, sent);
-        s->deadline = now / 1000000 + owner->config.udp_idle_timeout_ms;
-      }
-      if (error == EAGAIN || error == EWOULDBLOCK)
-        error = udp_write_interest(s, 1) ? errno : 0;
-      if (error && error != EINTR) {
-        failure(owner, HEV_OWNER_FAULT_SOCKET_IO, s->id, error);
-        close_session(s, "udp_send_failed");
-      } else {
-        /* Only the last fast completion opens the legacy send gate. */
-        if (!s->fast.count && s->transport->frames) hev_task_wakeup(s->task);
-        else udp_ready(s);
-      }
+      limit = NORMAL_LIMIT;
+      if (!sparse) slice_ns = normal;
+    } else if (efficient && limit == NORMAL_LIMIT && pending >= 64 && count == UDP_BATCH) {
+      limit = BULK_LIMIT;
+      /* 100 -> 160 us in a 200 us Product turn; retain the absolute cap. */
+      slice_ns = available * 4 / 5;
+      if (slice_ns > MAX_SLICE_NS) slice_ns = MAX_SLICE_NS;
     }
     if (!turns && efficient && !sparse) turns = owner->stats.udp_fast_ready;
     now = now_ns();
   }
   if (now - start > slice_ns)
     trace(owner, "udp_drain_overrun_ns", 0, NULL, now - start - slice_ns,
-          now - start > (uint64_t)max_us * 1000, sparse);
+          now - start > available, sparse);
 }

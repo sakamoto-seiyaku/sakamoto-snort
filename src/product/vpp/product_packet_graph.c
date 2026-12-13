@@ -310,6 +310,7 @@ typedef struct
   vlib_main_t *vlib_main;
   product_adapter_obligation_kind_t adapter_kind;
   u32 owner_count;
+  product_runtime_owner_map_t owner_map;
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   u32 owner_guard_frame_queue;
 #else
@@ -489,6 +490,32 @@ typedef struct
 } product_packet_graph_main_t;
 
 static product_packet_graph_main_t product_packet_graph_main;
+
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+/* The packet kernel owns the symmetric key and hash. Only its final modulo
+ * projection changes, before publishing any assignment or reserving credit. */
+static_always_inline u16
+product_graph_owner (const product_runtime_owner_map_t *map,
+                     const product_owner_assignment_t *assignment)
+{
+  /* The equal-weight LUT begins with the identity permutation. Select the
+   * index before the load, retaining full modulo even when N doesn't divide 64. */
+  u16 slot = map->weighted ? assignment->canonical_hash & (PRODUCT_OWNER_LUT_SIZE - 1)
+                           : assignment->execution_owner;
+  return map->owner_lut[slot];
+}
+
+static_always_inline void
+product_graph_admit_owner (const product_runtime_owner_map_t *map,
+                           product_packet_lease_t *lease, u16 worker)
+{
+  u16 owner = product_graph_owner (map, &lease->assignment);
+  lease->assignment.execution_owner = owner;
+  lease->primary_handoff_count = owner != worker;
+  lease->distribution = owner == worker ? PRODUCT_PACKET_DISTRIBUTION_LOCAL
+                                         : PRODUCT_PACKET_DISTRIBUTION_PRIMARY_REMOTE;
+}
+#endif
 
 /* Worker roles are fixed when this graph generation starts. Admission uses
  * the committed owner count rather than reparsing launcher environment for
@@ -1147,14 +1174,13 @@ product_handoff_credit_release (product_packet_graph_main_t *graph,
 /* The last available credit can be restored by a retained enqueue
  * rejection as well as a dequeue. Both must honor an armed capture wait. */
 static void
-product_primary_credit_returned (product_packet_graph_main_t *graph, u16 owner)
+product_primary_credit_notify (product_packet_graph_main_t *graph, u32 previous)
 {
-  u32 previous = product_handoff_credit_release (graph, owner);
   if (graph->adapter_kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN) return;
   if (graph->owner_count > 1)
     {
-      /* A multi-shard wait is only for aggregate exhaustion. Any owner
-       * reopening can make progress; never wait for the slowest shard. */
+      /* Every saturated shard has a 0 -> 1 edge. The origin rechecks the
+       * mask after arming and bounds a partial-shard wait independently. */
       if (!previous) product_vpn_tun_primary_recovered (graph->generation);
       return;
     }
@@ -1167,6 +1193,12 @@ product_primary_credit_returned (product_packet_graph_main_t *graph, u16 owner)
   if ((previous < watermark && updated >= watermark) ||
       (updated && updated == capacity))
     product_vpn_tun_primary_recovered (graph->generation);
+}
+
+static void
+product_primary_credit_returned (product_packet_graph_main_t *graph, u16 owner)
+{
+  product_primary_credit_notify (graph, product_handoff_credit_release (graph, owner));
 }
 #endif
 
@@ -1362,9 +1394,9 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
                                        metadata->origin_obligation_id))
     {
       *reason = PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED;
-      clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
-      clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
       clib_atomic_fetch_add_relax (&graph->credit_reject_by_owner[owner], 1);
+      clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
+      __atomic_fetch_add (&graph->primary_rejected, 1, __ATOMIC_RELEASE);
       return 0;
     }
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
@@ -1402,10 +1434,12 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
       metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
       product_metadata_store (vlib_get_buffer (vm, bi), metadata);
-      product_primary_credit_returned (graph, owner);
-      clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
-      clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, 1);
+      /* Publish the rejecting shard before waking a capture recheck. */
+      u32 previous = product_handoff_credit_release (graph, owner);
       clib_atomic_fetch_add_relax (&graph->enqueue_reject_by_owner[owner], 1);
+      clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, 1);
+      __atomic_fetch_add (&graph->primary_rejected, 1, __ATOMIC_RELEASE);
+      product_primary_credit_notify (graph, previous);
       return 0;
     }
   clib_atomic_fetch_add_relax (&graph->primary_published, 1);
@@ -1553,10 +1587,13 @@ VLIB_NODE_FN (product_packet_admit_node)
         }
 #endif
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      /* Every successfully parsed L3 packet uses the same assignment. Missing
-       * typed transport facts remain unavailable to policy predicates. */
-      if (admit_result == PRODUCT_PACKET_OK)
-        lease->policy_owner_ready = lease->distribution == PRODUCT_PACKET_DISTRIBUTION_LOCAL;
+      /* Scalar and prepared packets converge here. Reassembly already
+       * carries the immutable first-fragment assignment. */
+      if (admit_result == PRODUCT_PACKET_OK && !initial->fragment_bundle_count)
+        product_graph_admit_owner (&product_packet_graph_main.owner_map,
+                                   lease, logical_worker);
+      lease->policy_owner_ready = admit_result == PRODUCT_PACKET_OK &&
+        lease->distribution == PRODUCT_PACKET_DISTRIBUTION_LOCAL;
 #endif
       product_metadata_from_lease (&metadata, lease,
                                    initial->generation, buffer);
@@ -2132,15 +2169,20 @@ VLIB_REGISTER_NODE(product_vpn_egress_node) = {
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 #define PRODUCT_COMPLETION_RETURN_CAPACITY 8192
+#define PRODUCT_VPN_CARRIER_BUDGET(owners) \
+  (PRODUCT_VPN_TUN_CAPTURE_CAPACITY + (owners) * PRODUCT_VPN_RETURN_CAPACITY + \
+   3 * PRODUCT_GRAPH_INJECTION_CAPACITY)
 _Static_assert (PRODUCT_COMPLETION_RETURN_CAPACITY >
                   PRODUCT_ROOT_COMPLETION_MAX_LANES * PRODUCT_ROOT_COMPLETION_MAX_CAPACITY
                   + 3 * PRODUCT_GRAPH_INJECTION_CAPACITY,
                 "return backlog covers every current admitted carrier");
+/* Retry storage covers all 61 possible producers (8160 indices). Native
+ * buffers are allocated on demand, not pre-reserved for inactive workers. */
 _Static_assert (PRODUCT_COMPLETION_RETURN_CAPACITY >
-                  PRODUCT_VPN_TUN_CAPTURE_CAPACITY +
-                  PRODUCT_VPN_RETURN_WORKERS * PRODUCT_VPN_RETURN_CAPACITY +
-                  3 * PRODUCT_GRAPH_INJECTION_CAPACITY,
+                  PRODUCT_VPN_CARRIER_BUDGET (PRODUCT_VPN_RETURN_WORKERS),
                 "return backlog covers VPN capture and all owner return allowances");
+_Static_assert (PRODUCT_VPN_CARRIER_BUDGET (4) < 2048U,
+                "MAX7 four-owner capture, returns and probes fit the virtual pool");
 extern vlib_node_registration_t product_packet_completion_retry_node;
 typedef struct
 {
@@ -2261,7 +2303,22 @@ extern vlib_node_registration_t product_packet_origin_completion_node;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static u32 product_completion_probe_frame_queue;
 #endif
+/* Bind the private reassembler's first-fragment selector here. In particular
+ * product_packet_admit_selected must never rehash or remap a saved bundle. */
+static product_packet_result_t
+product_graph_fragment_assign (const product_worker_layout_t *layout,
+                               const product_packet_facts_t *facts,
+                               product_owner_assignment_t *assignment)
+{
+  product_packet_result_t result = product_owner_assign (layout, facts, assignment);
+  if (result == PRODUCT_PACKET_OK)
+    assignment->execution_owner = product_graph_owner (&product_packet_graph_main.owner_map,
+                                                        assignment);
+  return result;
+}
+#define product_owner_assign product_graph_fragment_assign
 #include "product_packet_reassembly_graph.inc"
+#undef product_owner_assign
 #endif
 
 VLIB_NODE_FN (product_packet_terminal_node)
@@ -2816,6 +2873,14 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   graph->vlib_main = vm;
   graph->adapter_kind = adapter_kind;
   graph->owner_count = topology.owner_count;
+  int32_t tids[PRODUCT_GRAPH_WORKERS] = {0};
+  for (u32 owner = 0; owner < graph->owner_count; ++owner)
+    {
+      u32 thread = vlib_get_worker_thread_index (owner);
+      if (thread < vec_len (vlib_worker_threads))
+        tids[owner] = vlib_worker_threads[thread].lwp;
+    }
+  product_runtime_topology_owner_map (&graph->owner_map, graph->owner_count, tids);
 
   graph->generation = generation;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -2969,17 +3034,43 @@ product_packet_graph_primary_pressure (uint64_t generation, product_primary_pres
   out->published = clib_atomic_load_acq_n (&g->primary_published);
   out->rejected = clib_atomic_load_acq_n (&g->primary_rejected);
   out->min_backlog = g->primary_credit_limit;
+  out->min_owner_remaining = g->primary_credit_limit;
   for (u32 owner = 0; owner < g->owner_count; ++owner)
     {
       u32 remaining = clib_atomic_load_acq_n (&g->handoff_credits[owner]);
       u32 backlog = g->primary_credit_limit - remaining;
       out->remaining += remaining;
+      out->saturated_owner_mask |= (u64) (remaining == 0) << owner;
+      out->congested_owner_mask |= (u64) (remaining <= PRODUCT_PACKET_BATCH_SIZE / 4) << owner;
+      if (remaining < out->min_owner_remaining) out->min_owner_remaining = remaining;
       if (backlog < out->min_backlog) out->min_backlog = backlog;
       if (backlog > out->max_backlog) out->max_backlog = backlog;
     }
 #else
   (void) generation;
 #endif
+}
+
+uint64_t
+product_packet_graph_primary_reject_mask (uint64_t generation, uint64_t *previous)
+{
+  uint64_t mask = 0;
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  product_packet_graph_main_t *g = &product_packet_graph_main;
+  if (!generation || generation != g->generation ||
+      g->adapter_kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN) return 0;
+  for (u32 owner = 0; owner < g->owner_count; ++owner)
+    {
+      u64 rejected = clib_atomic_load_acq_n (&g->credit_reject_by_owner[owner]) +
+                     clib_atomic_load_acq_n (&g->enqueue_reject_by_owner[owner]);
+      mask |= (u64) (rejected != previous[owner]) << owner;
+      previous[owner] = rejected;
+    }
+#else
+  (void) generation;
+  (void) previous;
+#endif
+  return mask;
 }
 
 uint32_t
@@ -5603,13 +5694,16 @@ product_primary_status_cli (vlib_main_t *vm, unformat_input_t *input,
     clib_atomic_load_acq_n (&g->handoff_credits[1]),
     active_flows);
   for (u32 owner = 0; owner < g->owner_count; owner++)
-    vlib_cli_output (vm, "primary.owner=%u credit=%u flows=%u",
+    vlib_cli_output (vm, "primary.owner=%u credit=%u flows=%u weight=%u slots=%u",
       owner, clib_atomic_load_acq_n (&g->handoff_credits[owner]),
-      product_flow_entry_pool_active_count (g->flow_pools[owner]));
+      product_flow_entry_pool_active_count (g->flow_pools[owner]),
+      g->owner_map.weight[owner], (u32) g->owner_map.slots[owner]);
   product_primary_pressure_t pressure;
   product_packet_graph_primary_pressure (g->generation, &pressure);
-  vlib_cli_output (vm, "primary.pressure generation=%llu remaining=%u min_backlog=%u max_backlog=%u",
-    (unsigned long long) g->generation, pressure.remaining, pressure.min_backlog, pressure.max_backlog);
+  vlib_cli_output (vm, "primary.pressure generation=%llu remaining=%u min_backlog=%u max_backlog=%u min_owner_remaining=%u saturated_owner_mask=%llu congested_owner_mask=%llu",
+    (unsigned long long) g->generation, pressure.remaining, pressure.min_backlog, pressure.max_backlog,
+    pressure.min_owner_remaining, (unsigned long long) pressure.saturated_owner_mask,
+    (unsigned long long) pressure.congested_owner_mask);
   for (u32 owner = 0; owner < g->owner_count; ++owner)
     vlib_cli_output (vm, "primary.admission owner=%u published=%llu rejected_credit=%llu rejected_enqueue=%llu",
       owner, (unsigned long long) clib_atomic_load_acq_n (&g->published_by_owner[owner]),

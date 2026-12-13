@@ -217,9 +217,12 @@ uint32_t product_packet_graph_handoff_credits (void);
 /* Snapshot only. Admission still reserves the canonical owner's credit. */
 typedef struct {
   uint64_t published, rejected;
-  uint32_t remaining, min_backlog, max_backlog;
+  uint64_t saturated_owner_mask, congested_owner_mask;
+  uint32_t remaining, min_owner_remaining, min_backlog, max_backlog;
 } product_primary_pressure_t;
 void product_packet_graph_primary_pressure(uint64_t generation, product_primary_pressure_t *out);
+/* Capture-only cursor, sampled on a change in the aggregate reject count. */
+uint64_t product_packet_graph_primary_reject_mask (uint64_t generation, uint64_t *previous);
 uint32_t product_packet_graph_primary_credit_available (uint32_t owner, uint64_t generation);
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
 int product_packet_graph_primary_zero_configured (uint64_t generation);

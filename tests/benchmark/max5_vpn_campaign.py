@@ -75,7 +75,8 @@ class Device(quick.Device):
         except RuntimeError as error:
             if not TRANSIENT.search(str(error)):
                 raise
-        self.inspect(f'n=0; until [ -f {path}.done ]; do n=$((n+1)); test "$n" -lt 100 || exit 1; sleep .1; done')
+        self.inspect(f'n=0; until [ -f {path}.done ]; do n=$((n+1)); test "$n" -lt 100 || exit 1; sleep .1; done',
+                     timeout=20)
         return self.read_file(path, timeout=30)
 
     def wait_process_gone(self, name, timeout=10, cleanup=False):

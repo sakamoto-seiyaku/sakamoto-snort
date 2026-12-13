@@ -2,6 +2,7 @@ package com.sakamoto.snort.androidruntime;
 
 import java.nio.ByteBuffer;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** Real thread deadline/refusal regression; no Android socket behavior claim. */
 public final class VpnSocketBrokerShutdownTest {
@@ -28,8 +29,32 @@ public final class VpnSocketBrokerShutdownTest {
         if (writes[0] != 64) throw new AssertionError("batch imbalance");
     }
 
+    private static void retryAfterBlockedAuthorization() throws Exception {
+        try (VpnSocketBrokerOrderingTest.Harness h = new VpnSocketBrokerOrderingTest.Harness(2)) {
+            VpnSocketBrokerOrderingTest.Packet pending = h.offer(1, "uncancellable");
+            if (!pending.entered.await(3, TimeUnit.SECONDS))
+                throw new AssertionError("protect did not start");
+            h.offer(2, "");
+            h.expect(2, 2, 0, 11, 7);
+            if (h.broker.closeAndWait() || pending.closed.get() != 0 || pending.released.get() != 0)
+                throw new AssertionError("stop reclaimed an in-flight descriptor");
+            pending.resume.countDown();
+            if (!h.broker.closeAndWait() || pending.binds != 0 || !h.output.isEmpty())
+                throw new AssertionError("late authorization crossed stop");
+            pending.balanced();
+        }
+        // A new broker may reuse the session number, not the old generation.
+        try (VpnSocketBrokerOrderingTest.Harness h = new VpnSocketBrokerOrderingTest.Harness(2, 8, 1)) {
+            h.offer(1, "");
+            h.expect(2, 1, 0, 11, 7);
+            h.submit(new VpnSocketBrokerOrderingTest.Packet(2, "")); // generation 7
+            h.expectFailure();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         alternatingControlBatch();
+        retryAfterBlockedAuthorization();
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         Thread pending = new Thread(() -> {

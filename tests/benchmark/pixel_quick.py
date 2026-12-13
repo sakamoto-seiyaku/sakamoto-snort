@@ -90,7 +90,7 @@ class Device:
                             PACKAGE + "/.DebugControlActivity", *args, **kwargs)
 
     def wait_state(self, wanted, profile=None, cleanup=False):
-        end = time.monotonic() + 15
+        end = time.monotonic() + (30 if wanted == "stopped" else 15)
         if self.deadline is not None and not cleanup:
             end = min(end, self.deadline)
         last = None

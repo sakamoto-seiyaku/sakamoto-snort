@@ -10,8 +10,10 @@
 enum {
   PRODUCT_VPN_TUN_CAPTURE_CAPACITY = PRODUCT_VPN_PENDING_CAPACITY,
   PRODUCT_VPN_RETURN_WORKERS = PRODUCT_VPP_MAX_FLOW_OWNERS - 1,
-  PRODUCT_VPN_RETURN_CAPACITY = 128,
+  PRODUCT_VPN_RETURN_CAPACITY = 128U,
 };
+_Static_assert(PRODUCT_VPN_RETURN_CAPACITY == (1U << 7),
+               "return tokens reserve seven bits independently of capture");
 
 /* The native packet graph runs for either product VPN or controlled validation. */
 int product_vpn_tun_enabled (void);

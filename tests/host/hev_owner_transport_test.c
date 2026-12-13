@@ -12,7 +12,21 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
+
+/* Control elapsed time for one drain, not the socket or its completions.
+ * The host scheduler must not decide whether the packet limit is reached. */
+static uint64_t bulk_ns;
+
+int clock_gettime(clockid_t id, struct timespec *ts)
+{
+  if (id != CLOCK_MONOTONIC || !bulk_ns)
+    return (int)syscall(SYS_clock_gettime, id, ts);
+  ts->tv_sec = bulk_ns / 1000000000;
+  ts->tv_nsec = bulk_ns % 1000000000;
+  return 0;
+}
 
 #ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
 static int interrupt_batch;
@@ -27,7 +41,9 @@ int sendmmsg(int fd, struct mmsghdr *messages, unsigned count, int flags)
     errno = EINTR;
     return -1;
   }
-  return (int)syscall(SYS_sendmmsg, fd, messages, count, flags);
+  int sent = (int)syscall(SYS_sendmmsg, fd, messages, count, flags);
+  if (bulk_ns && sent > 0) bulk_ns += 600U * (unsigned)sent;
+  return sent;
 }
 #endif
 
@@ -151,25 +167,41 @@ static void echo(hev_owner_t *owner, int endpoint, int transport_fd)
   step(owner);
 }
 
-static void check_pressure(hev_owner_config_t config, uint16_t port,
-                           const hev_owner_binding_t *binding)
+static hev_owner_t *open_pressure(hev_owner_config_t config, uint16_t port,
+                                  const hev_owner_binding_t *binding, fixture_t *f)
 {
-  fixture_t f = {.pressure = 1};
-  config.opaque = &f;
-  const unsigned batch = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE;
-  config.max_input_packets = batch + 4;
-  config.max_packet_bytes = 4096;
+  f->pressure = 1;
+  config.opaque = f;
   hev_owner_t *owner = hev_owner_create(&config);
   assert(owner && inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
   step(owner);
-  assert(!hev_owner_broker_complete(owner, 7, f.session, 1, binding));
+  assert(!hev_owner_broker_complete(owner, 7, f->session, 1, binding));
   step(owner);
   uint8_t byte;
-  assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 42);
+  assert(recv(f->peer, &byte, 1, 0) == 1 && byte == 42);
+  return owner;
+}
+
+static unsigned leave_slots(const fixture_t *f, unsigned slots)
+{
+  uint8_t byte;
   unsigned filled = 0;
-  while (filled < 4096 && send(f.original_fd, "x", 1, MSG_DONTWAIT) == 1) ++filled;
-  assert(filled > 2 && filled < 4096 && errno == EAGAIN);
-  for (unsigned i = 0; i < 2; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
+  while (filled < 4096 && send(f->original_fd, "x", 1, MSG_DONTWAIT) == 1) ++filled;
+  assert(filled > slots && filled < 4096 && errno == EAGAIN);
+  for (unsigned i = 0; i < slots; ++i) assert(recv(f->peer, &byte, 1, 0) == 1 && byte == 'x');
+  return filled - slots;
+}
+
+static void check_pressure(hev_owner_config_t config, uint16_t port,
+                           const hev_owner_binding_t *binding)
+{
+  fixture_t f = {0};
+  const unsigned batch = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE;
+  config.max_input_packets = batch + 4;
+  config.max_packet_bytes = 4096;
+  hev_owner_t *owner = open_pressure(config, port, binding, &f);
+  uint8_t byte;
+  unsigned fillers = leave_slots(&f, 2);
   hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
   for (unsigned i = 0; i < batch; ++i)
     assert(datagram(owner, port, &facts, i) == HEV_OWNER_INPUT_ACCEPTED);
@@ -208,7 +240,7 @@ static void check_pressure(hev_owner_config_t config, uint16_t port,
   assert(datagram(owner, port, &facts, 10) == HEV_OWNER_INPUT_ACCEPTED);
   assert(!hev_owner_step(owner, 4, 10000).runnable);
   assert(hev_owner_snapshot(owner).udp_send_calls == s.udp_send_calls);
-  for (unsigned i = 2; i < filled; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
+  for (unsigned i = 0; i < fillers; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
   for (unsigned i = 0; i < 2; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == i);
   struct pollfd ready = {hev_owner_poll_fd(owner), POLLIN, 0};
   assert(poll(&ready, 1, 1000) == 1);
@@ -224,6 +256,127 @@ static void check_pressure(hev_owner_config_t config, uint16_t port,
   assert(s.udp_fast_enqueued == batch + 1 && s.udp_send_datagrams == batch + 4 &&
          s.direct_sent == batch + 4);
   assert(!s.fault_count && !s.pool_live);
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+  close(f.peer);
+}
+
+static hev_owner_step_result_t bulk_step(hev_owner_t *owner)
+{
+  struct timespec start;
+  assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+  bulk_ns = (uint64_t)start.tv_sec * 1000000000 + start.tv_nsec;
+  hev_owner_step_result_t result = hev_owner_step(owner, 1, 200);
+  bulk_ns = 0;
+  return result;
+}
+
+static void check_fast_drain(hev_owner_config_t config, uint16_t port,
+                             const hev_owner_binding_t *binding)
+{
+  const unsigned batch = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE;
+  const unsigned water = 512;
+  fixture_t f = {0};
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  config.max_input_packets = water; /* Force relief before the credit check. */
+  hev_owner_t *owner = open_pressure(config, port, binding, &f);
+  int buffer = 512 * 1024;
+  assert(!setsockopt(f.original_fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer)));
+  uint8_t byte;
+
+  /* A lone warm packet reaches the peer in the first dispatch. */
+  assert(datagram(owner, port, &facts, 99) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(hev_owner_step(owner, 1, 10000).quanta == 1);
+  assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 99);
+  hev_owner_snapshot_t warm = hev_owner_snapshot(owner);
+  assert(warm.udp_fast_sparse_drains == 1 && !warm.udp_fast_bulk_drains);
+  assert(!warm.udp_fast_pending && !warm.input_packets && warm.direct_sent == 2);
+
+  unsigned queued = 0, received = 0;
+  for (; queued < water; ++queued)
+    assert(datagram(owner, port, &facts, queued) == HEV_OWNER_INPUT_ACCEPTED);
+  hev_owner_snapshot_t full = hev_owner_snapshot(owner);
+  assert(full.udp_fast_pending == water && full.direct_sent == warm.direct_sent);
+  assert(datagram(owner, port, &facts, queued) == HEV_OWNER_INPUT_ACCEPTED);
+  ++queued;
+  hev_owner_snapshot_t relief = hev_owner_snapshot(owner);
+  assert(relief.steps == full.steps && relief.direct_sent == full.direct_sent + batch);
+  assert(relief.udp_fast_pending == queued - batch && relief.input_packets == queued - batch);
+  assert(relief.udp_fast_ready == 1 && !relief.fault_count);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  assert(relief.udp_send_calls == full.udp_send_calls + 1 && relief.udp_send_max == batch);
+#endif
+  for (; received < batch; ++received)
+    assert(recv(f.peer, &byte, 1, 0) == 1 && byte == (uint8_t)received);
+
+  /* 256 real datagrams cost 153.6 simulated us in batch mode: more than
+   * the normal 100 us, less than the promoted 160 us. Leave a ready suffix. */
+  hev_owner_step_result_t result = bulk_step(owner);
+  hev_owner_snapshot_t bulk = hev_owner_snapshot(owner);
+  assert(result.quanta == 1 && result.runnable && bulk.udp_fast_bulk_drains == 1);
+  assert(bulk.direct_sent == relief.direct_sent + 256);
+  assert(bulk.udp_fast_pending == relief.udp_fast_pending - 256);
+  assert(bulk.input_packets == bulk.udp_fast_pending && bulk.udp_fast_ready == 1);
+  for (; received < batch + 256; ++received)
+    assert(recv(f.peer, &byte, 1, 0) == 1 && byte == (uint8_t)received);
+
+  /* A short inline flush returns exactly two credits. After EAGAIN even
+   * more input at the high watermark cannot retry the parked suffix. */
+  unsigned fillers = leave_slots(&f, 2);
+  for (; queued < received + water; ++queued)
+    assert(datagram(owner, port, &facts, queued) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(datagram(owner, port, &facts, queued) == HEV_OWNER_INPUT_ACCEPTED);
+  ++queued;
+  hev_owner_snapshot_t partial = hev_owner_snapshot(owner);
+  assert(partial.direct_sent == bulk.direct_sent + 2 && partial.udp_fast_pending == water - 1);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  assert(partial.udp_send_partial == 1 && partial.udp_fast_ready == 1);
+#endif
+  assert(datagram(owner, port, &facts, queued) == HEV_OWNER_INPUT_ACCEPTED);
+  ++queued;
+  assert(datagram(owner, port, &facts, queued) == HEV_OWNER_INPUT_NO_CAPACITY);
+  hev_owner_snapshot_t blocked = hev_owner_snapshot(owner);
+  assert(blocked.udp_fast_pending == water && blocked.input_packets == water);
+  assert(!blocked.udp_fast_ready && blocked.udp_send_blocked == 1);
+  assert(datagram(owner, port, &facts, queued) == HEV_OWNER_INPUT_NO_CAPACITY);
+  step(owner);
+  assert(hev_owner_snapshot(owner).udp_send_calls == blocked.udp_send_calls);
+  for (unsigned i = 0; i < fillers; ++i)
+    assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
+  for (; received < queued - water; ++received)
+    assert(recv(f.peer, &byte, 1, 0) == 1 && byte == (uint8_t)received);
+
+  struct pollfd ready = {hev_owner_poll_fd(owner), POLLIN, 0};
+  assert(poll(&ready, 1, 1000) == 1);
+  /* Resume, then force EAGAIN immediately after one successful full batch.
+   * Wait for the writable edge with an empty socket before refilling it. */
+  assert(hev_owner_step(owner, 1, 10000).runnable);
+  assert(hev_owner_snapshot(owner).udp_fast_ready == 1);
+  fillers = leave_slots(&f, batch);
+  bulk_step(owner);
+  hev_owner_snapshot_t stalled = hev_owner_snapshot(owner);
+  assert(stalled.direct_sent == blocked.direct_sent + batch);
+  assert(stalled.udp_send_blocked == 2 && !stalled.udp_fast_ready);
+  assert(stalled.udp_fast_pending == water - batch && stalled.input_packets == water - batch);
+  for (unsigned i = 0; i < fillers; ++i)
+    assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
+  for (; received < queued - water + batch; ++received)
+    assert(recv(f.peer, &byte, 1, 0) == 1 && byte == (uint8_t)received);
+  assert(poll(&ready, 1, 1000) == 1);
+  for (unsigned turn = 0; received < queued && turn < water / batch + 2; ++turn) {
+    step(owner);
+    while (recv(f.peer, &byte, 1, 0) == 1) {
+      assert(received < queued && byte == (uint8_t)received);
+      ++received;
+    }
+    assert(errno == EAGAIN);
+  }
+  hev_owner_snapshot_t done = hev_owner_snapshot(owner);
+  assert(received == queued);
+  assert(!done.udp_fast_pending && !done.input_packets && !done.udp_fast_ready);
+  assert(!done.udp_fast_discarded && done.direct_sent == warm.direct_sent + queued);
+  assert(done.fault_count == 2 && done.faults[HEV_OWNER_FAULT_PACKET_CREDIT] == 2);
   hev_owner_quiesce(owner);
   step(owner);
   assert(!hev_owner_destroy(owner));
@@ -278,6 +431,7 @@ int main(void)
     .udp_idle_timeout_ms = 1000, .output = output, .broker = broker,
     .trace = trace, .opaque = &f};
   check_pressure(config, port, &binding);
+  check_fast_drain(config, port, &binding);
   check_local_switch(config, port, endpoint, &binding);
   hev_owner_t *owner = hev_owner_create(&config);
   assert(owner);

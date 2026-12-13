@@ -133,5 +133,11 @@
     "sha256": "eca89d9142aaf96382aaaf5d162965516f82dd8732a580a0a2a7319be5204214",
     "purpose": "Observe first wakes independently of socket interest and amortize external reactor polls only with sustained runnable backlog",
     "regression": "tests/host/hev_owner_scheduler_test.c; tests/host/hev_owner_transport_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0027-tcp-ring-full-interest-and-progress.patch",
+    "sha256": "f7ab4b5fd3252623d4f89a21e74cde767c3fe91e59018914d632a908faa98500",
+    "purpose": "Suppress saturated ring/sndbuf socket read interest by default, coalesce tiny initial ACK refill on saturated ring, and keep credit waiters in FIFO order",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

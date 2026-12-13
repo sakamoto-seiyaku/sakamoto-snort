@@ -1,9 +1,145 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "product_runtime_topology.h"
 #include <errno.h>
 #include <limits.h>
+#include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+_Static_assert (PRODUCT_OWNER_LUT_SIZE >= PRODUCT_VPP_MAX_FLOW_OWNERS &&
+                !(PRODUCT_OWNER_LUT_SIZE & (PRODUCT_OWNER_LUT_SIZE - 1)),
+                "one or more hash slots per owner, indexed by a mask");
+
+static int
+owner_weight_override (const char *list, uint32_t count, uint32_t *weights)
+{
+  for (uint32_t i = 0; i < count; ++i)
+    {
+      if (*list < '0' || *list > '9') return 0;
+      char *end;
+      errno = 0;
+      unsigned long value = strtoul (list, &end, 10);
+      if (errno || !value || value > UINT32_MAX ||
+          *end != (i + 1 == count ? '\0' : ',')) return 0;
+      weights[i] = (uint32_t) value;
+      list = end + 1;
+    }
+  return 1;
+}
+
+static int
+owner_cpu_weights (const uint32_t *cpus, uint32_t count, const char *attribute,
+                   uint32_t *weights)
+{
+  for (uint32_t i = 0; i < count; ++i)
+    {
+      char path[128];
+      snprintf (path, sizeof (path), "/sys/devices/system/cpu/cpu%u/%s",
+                cpus[i], attribute);
+      FILE *file = fopen (path, "r");
+      if (!file) return 0;
+      unsigned long value;
+      int valid = fscanf (file, "%lu", &value) == 1 && value && value <= UINT32_MAX;
+      fclose (file);
+      if (!valid) return 0;
+      weights[i] = (uint32_t) value;
+    }
+  /* Auto-discovered ALU/freq ratios (e.g., 3.1:1 on big.LITTLE) over-skew
+   * syscall/Broker/copy-bound VPN owners (causing CPS imbalance and single-
+   * owner pressure pauses). Gently dampen auto weights to <= 1.25x min while
+   * keeping explicit SAKAMOTO_PRODUCT_OWNER_WEIGHTS overrides unclamped. */
+  uint32_t min_w = weights[0];
+  for (uint32_t i = 1; i < count; ++i)
+    if (weights[i] < min_w) min_w = weights[i];
+  uint64_t cap_w = ((uint64_t) min_w * 5U + 3U) / 4U;
+  for (uint32_t i = 0; i < count; ++i)
+    if (weights[i] > cap_w) weights[i] = (uint32_t) cap_w;
+  return 1;
+}
+
+static int
+owner_weights (const int32_t *tids, uint32_t count, uint32_t *weights)
+{
+  const char *list = getenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS");
+  if (list && *list) return owner_weight_override (list, count, weights);
+  if (!tids) return 0;
+  uint32_t cpus[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  for (uint32_t i = 0; i < count; ++i)
+    {
+      cpu_set_t allowed;
+      if (tids[i] <= 0 || sched_getaffinity (tids[i], sizeof (allowed), &allowed))
+        return 0;
+      uint32_t found = UINT32_MAX;
+      for (uint32_t cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        if (CPU_ISSET (cpu, &allowed))
+          {
+            if (found != UINT32_MAX) return 0;
+            found = cpu;
+          }
+      if (found == UINT32_MAX) return 0;
+      cpus[i] = found;
+    }
+  /* Never mix scheduler capacity and kHz in one map. */
+  return owner_cpu_weights (cpus, count, "cpu_capacity", weights) ||
+         owner_cpu_weights (cpus, count, "cpufreq/cpuinfo_max_freq", weights);
+}
+
+void
+product_runtime_topology_owner_map (product_runtime_owner_map_t *map,
+                                    uint32_t count, const int32_t *tids)
+{
+  memset (map, 0, sizeof (*map));
+  if (!count || count > PRODUCT_VPP_MAX_FLOW_OWNERS) return;
+  if (count > 1 && owner_weights (tids, count, map->weight))
+    for (uint32_t i = 1; i < count; ++i)
+      map->weighted |= map->weight[i] != map->weight[0];
+
+  /* Give every owner a slot, then award each remaining slot to the largest
+   * deficit against its exact quota. Ties follow launcher order. */
+  int64_t total = 0, deficit[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  for (uint32_t i = 0; i < count; ++i)
+    {
+      if (!map->weighted) map->weight[i] = 1;
+      total += map->weight[i];
+      map->slots[i] = 1;
+    }
+  for (uint32_t i = 0; i < count; ++i)
+    deficit[i] = (int64_t) map->weight[i] * PRODUCT_OWNER_LUT_SIZE - total;
+  for (uint32_t slot = count; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    {
+      uint32_t best = 0;
+      for (uint32_t i = 1; i < count; ++i)
+        if (deficit[i] > deficit[best]) best = i;
+      ++map->slots[best];
+      deficit[best] -= total;
+    }
+
+  /* Keep every modulo bucket that fits its quota before filling holes. */
+  uint8_t used[PRODUCT_VPP_MAX_FLOW_OWNERS] = {0};
+  for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    {
+      uint32_t owner = slot % count;
+      if (used[owner] < map->slots[owner])
+        {
+          map->owner_lut[slot] = owner;
+          ++used[owner];
+        }
+      else
+        map->owner_lut[slot] = UINT8_MAX;
+    }
+  uint32_t next = 0;
+  for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    if (map->owner_lut[slot] == UINT8_MAX)
+      {
+        while (used[next] == map->slots[next]) ++next;
+        map->owner_lut[slot] = next;
+        ++used[next];
+      }
+}
 
 product_runtime_topology_t
 product_runtime_topology_current (product_runtime_topology_profile_t profile)
