@@ -657,6 +657,7 @@ static void churn_stop(churn_t *c)
     assert(step.stopped || step.runnable);
     s = hev_owner_snapshot(c->raw.owner);
   } while (!s.stopped);
+  assert(!s.tcp_ring_bytes);
   assert(!s.sessions_live && !s.pcbs && !s.sockets && !s.pbufs && !s.tcp_detached &&
          !s.tcp_time_wait && !s.broker_pending && !s.lwip_heap_live);
   assert(s.sessions_created == s.sessions_closed && s.sockets_created == s.sockets_closed);
@@ -718,6 +719,42 @@ static void credit_fifo(hev_owner_config_t config, int server)
   free(c);
 }
 
+static void tcp_tiered_and_direct_connect(hev_owner_config_t config, int server)
+{
+  churn_t *c = calloc(1, sizeof(*c));
+  assert(c);
+  c->raw.generation = config.generation;
+  c->raw.family = 4;
+  c->raw.port = ((churn_t *)config.opaque)->raw.port;
+  config.opaque = c;
+  config.tcp_tiered_ring = 1;
+  config.direct_connect = 1;
+  c->raw.owner = hev_owner_create(&config);
+  assert(c->raw.owner);
+  for (unsigned i = 0; i < 3; ++i) churn_inject(c, i, 2, 100000, 0);
+  authorize_wave(c, 3);
+  hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
+  assert(s.tcp_ring_bytes == 2U * TCP_SND_BUF + (TCP_SND_BUF > 131072 ? 131072 : TCP_SND_BUF));
+  assert(s.tcp_tiered_allocations == (TCP_SND_BUF > 131072));
+  assert(!s.tcp_connect_calls);
+  for (unsigned i = 0; i < 3; ++i) churn_inject(c, i, 16, 100001, 0);
+  uint64_t deadline = millis() + 1000;
+  while (hev_owner_snapshot(c->raw.owner).session_stage_live[3] != 3) {
+    assert(millis() < deadline);
+    churn_step(c);
+  }
+  s = hev_owner_snapshot(c->raw.owner);
+  assert(s.tcp_connect_calls == 3 && s.tcp_connect_max_us <= s.tcp_connect_total_us);
+  int peers[3];
+  for (unsigned i = 0; i < 3; ++i) {
+    peers[i] = accept4(server, NULL, NULL, SOCK_CLOEXEC);
+    assert(peers[i] >= 0);
+  }
+  churn_stop(c);
+  for (unsigned i = 0; i < 3; ++i) close(peers[i]);
+  free(c);
+}
+
 static void transport_churn(void)
 {
   churn_t *c = calloc(1, sizeof(*c));
@@ -732,6 +769,7 @@ static void transport_churn(void)
     .max_pbufs = 512, .max_packet_bytes = MTU, .task_stack_bytes = 65536,
     .broker_timeout_ms = 2500, .udp_idle_timeout_ms = 10000,
     .output = churn_output, .broker = churn_broker, .opaque = c, .return_available = return_pressure};
+  tcp_tiered_and_direct_connect(config, server);
   if (SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING) credit_fifo(config, server);
   c->raw.owner = hev_owner_create(&config);
   assert(c->raw.owner);

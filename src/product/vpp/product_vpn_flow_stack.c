@@ -322,6 +322,12 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   if (vlib_buffer_get_default_data_size(vm) <= limits.max_packet_bytes) return 0;
   for (u32 i = 0; i < active_owner_count(); ++i)
     if (owners[i].enabled) return 0;
+  const char *tiered = getenv("SAKAMOTO_PRODUCT_VPN_TCP_TIERED_RING");
+  const char *direct = getenv("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT");
+  if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
+  if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
+  limits.tcp_tiered_ring = !tiered || *tiered == '1';
+  limits.direct_connect = !direct || *direct == '1';
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Validation may reduce real startup limits, never resize live storage or
    * enlarge the development baseline. Owners retain independent quotas. */
@@ -779,6 +785,12 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
   for (u32 index = 0; index < active_owner_count(); ++index) {
   product_vpn_stack_owner_t *owner = &owners[index];
   product_vpn_flow_stack_snapshot_t *s = &owner->snapshot;
+  vlib_cli_output(vm, "flow_stack.broker_connect owner=%u direct_connect=%u tcp_connect_calls=%llu tcp_connect_total_us=%llu tcp_connect_max_us=%llu",
+    index, limits.direct_connect, (unsigned long long)s->tcp_connect_calls,
+    (unsigned long long)s->tcp_connect_total_us, (unsigned long long)s->tcp_connect_max_us);
+  vlib_cli_output(vm, "flow_stack.rings owner=%u tiered=%u tcp_ring_bytes=%llu tcp_ring_peak_bytes=%llu tcp_tiered_allocations=%llu",
+    index, limits.tcp_tiered_ring, (unsigned long long)s->tcp_ring_bytes,
+    (unsigned long long)s->tcp_ring_peak_bytes, (unsigned long long)s->tcp_tiered_allocations);
   vlib_cli_output(vm, "flow_stack.feedback owner=%u broker_drains=%llu credit_wakes=%llu",
     index, (unsigned long long)owner->broker_drains,
     (unsigned long long)__atomic_load_n(&owner->credit_wakes, __ATOMIC_RELAXED));

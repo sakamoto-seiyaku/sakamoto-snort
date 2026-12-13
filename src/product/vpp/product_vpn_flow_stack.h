@@ -82,6 +82,8 @@ typedef struct {
   uint32_t tcp_fin_unsent, tcp_fin_unacked, closing_sessions;
   uint64_t session_reject_tcp, session_reject_udp, pcb_reject_tcp, pcb_reject_udp;
   uint64_t step_session_visits, step_local_visits, step_closing_visits;
+  uint64_t tcp_connect_calls, tcp_connect_total_us, tcp_connect_max_us;
+  uint64_t tcp_ring_bytes, tcp_ring_peak_bytes, tcp_tiered_allocations;
   uint64_t broker_wait_ms[6]; /* completed: <1, <5, <20, <100, <500, >=500 */
   uint64_t tcp_return_deferrals;
   uint64_t direct_sent, direct_received, broker_requested, broker_completed;

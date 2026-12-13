@@ -111,6 +111,7 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .max_sessions = config->max_sessions, .max_input_packets = config->max_input_packets,
     .max_pcbs = config->max_pcbs, .max_sockets = config->max_sockets,
     .max_closing_pcbs = config->max_closing_pcbs, .return_available = config->return_available,
+    .tcp_tiered_ring = config->tcp_tiered_ring, .direct_connect = config->direct_connect,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
     .broker_timeout_ms = config->broker_timeout_ms,
@@ -259,6 +260,8 @@ product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
   COPY(tcp_fin_unsent); COPY(tcp_fin_unacked); COPY(closing_sessions);
   COPY(session_reject_tcp); COPY(session_reject_udp); COPY(pcb_reject_tcp); COPY(pcb_reject_udp);
   COPY(step_session_visits); COPY(step_local_visits); COPY(step_closing_visits);
+  COPY(tcp_connect_calls); COPY(tcp_connect_total_us); COPY(tcp_connect_max_us);
+  COPY(tcp_ring_bytes); COPY(tcp_ring_peak_bytes); COPY(tcp_tiered_allocations);
   COPY(tcp_return_deferrals);
   COPY(tcp_credit_waits); COPY(tcp_credit_wakes); COPY(tcp_credit_wake_timeouts);
   COPY(tcp_wait_sndbuf_zero_ns); COPY(tcp_wait_ring_full_ns);

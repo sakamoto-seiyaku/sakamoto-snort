@@ -2,6 +2,7 @@ package com.sakamoto.snort.androidruntime;
 
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.util.Log;
 
 import org.json.JSONObject;
 
@@ -97,6 +98,12 @@ final class RuntimeDebugFaultHooks {
     }
 
     private static void applyEnvironment(RuntimeService service, ProcessBuilder builder) {
+        if (debuggable(service) && "vpn".equals(builder.environment().get("SAKAMOTO_RUNTIME_PROFILE"))) {
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_TCP_TIERED_RING",
+                    Log.isLoggable("SakamotoNoTieredRing", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT",
+                    Log.isLoggable("SakamotoNoDirectConnect", Log.DEBUG) ? "0" : "1");
+        }
         String directory = trustDirectory(service);
         if (directory != null) {
             builder.environment().put("SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY", directory);

@@ -19,8 +19,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
+#include <unistd.h>
 
 _Static_assert(TCP_SND_BUF <= UINT16_MAX || sizeof(((struct tcp_pcb *)0)->snd_buf) >= 4,
                "wide TCP ring requires full-width lwIP send credit");
@@ -101,7 +103,7 @@ struct hev_owner {
   hev_owner_config_t config;
   hev_owner_snapshot_t stats;
   owner_session_t *credit_waiters, **credit_tail, *tcp_input_session;
-  uint32_t sndbuf_zero, ring_full;
+  uint32_t sndbuf_zero, ring_full, wide_rings;
   uint32_t waiting[7], ready[7];
   uint64_t wait_started[7], ready_started[7];
   hev_lwip_context_t lwip;
@@ -300,6 +302,22 @@ uint32_t hev_owner_notify_return_credit (hev_owner_t *owner, uint64_t generation
   owner->stats.tcp_credit_wakes += woke;
   leave(owner, &scope);
   return woke;
+}
+
+/* Upstream sockets have already been authorized by VpnService.protect() and
+ * Network.bindSocket() before reaching connect(). When direct_connect is
+ * enabled on Linux, invoke __NR_connect directly to skip Bionic libnetd_client
+ * synchronous fwmarkd IPCs; rollback via SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT=0. */
+static int owner_connect_protected(const hev_owner_t *owner, int fd,
+                                   const struct sockaddr *addr, socklen_t len)
+{
+#if defined(__linux__) && defined(__NR_connect)
+  if (owner->config.direct_connect)
+    return (int)syscall(__NR_connect, fd, addr, len);
+#else
+  (void)owner;
+#endif
+  return connect(fd, addr, len);
 }
 
 static void trace(hev_owner_t *owner, const char *event, uint64_t session,
@@ -650,7 +668,8 @@ static void session_task(void *opaque)
    * peer or treating mDNS as a DNS resolver transaction. */
   if (mdns ? hev_socks5_session_udp_direct_mdns(transport,
         (struct sockaddr *)&destination,destination_length)
-      : connect(transport->base.fd, (struct sockaddr *)&destination,destination_length)) {
+      : owner_connect_protected(owner, transport->base.fd,
+        (struct sockaddr *)&destination, destination_length)) {
     connect_failure(session, errno);
     goto finished;
   }
@@ -1122,6 +1141,8 @@ static void finish_direct(owner_session_t *session, int graceful)
     hev_socks5_session_tcp_direct_detach(transport);
   }
   int fd = HEV_SOCKS5(transport)->fd;
+  owner->stats.tcp_ring_bytes -= transport->buffer->max_size;
+  if (transport->buffer->max_size > 131072U) --owner->wide_rings;
   trace(owner, "session_closing", session->id, transport, 0, fd, 6);
   hev_object_unref(HEV_OBJECT(transport));
   if (fd >= 0) { ++owner->stats.sockets_closed; --owner->stats.sockets; }
@@ -1279,9 +1300,15 @@ static void tcp_session_task(void *opaque)
     failure(owner, HEV_OWNER_FAULT_SOCKET_IO, session->id, errno);
     goto finished;
   }
-  int connected = connect(socket_owner->fd, (struct sockaddr *)&destination,
-                          destination_length);
+  uint64_t connect_start = now_ns();
+  int connected = owner_connect_protected(owner, socket_owner->fd,
+                                          (struct sockaddr *)&destination,
+                                          destination_length);
   int connect_error = connected ? errno : 0;
+  uint64_t elapsed_us = (now_ns() - connect_start) / 1000;
+  ++owner->stats.tcp_connect_calls;
+  owner->stats.tcp_connect_total_us += elapsed_us;
+  if (elapsed_us > owner->stats.tcp_connect_max_us) owner->stats.tcp_connect_max_us = elapsed_us;
   trace(owner, "tcp_connect_attempt", session->id, transport, destination_length,
         connected, (unsigned)connect_error);
   if (connected && connect_error != EINPROGRESS) {
@@ -1521,8 +1548,18 @@ static err_t create_tcp_session(u8_t id, struct tcp_pcb_listen *listener,
   } else {
     task = hev_task_new(owner->config.task_stack_bytes);
     if (!task) { free(session); goto allocation_failed; }
-    session->tcp = hev_socks5_session_tcp_direct_new(pcb, &owner->mutex, (uint32_t)TCP_SND_BUF);
+    /* Choose once: lwIP can retain no-copy references until ACK. Never
+     * shrink, move or change the wrap point of a live Direct ring. */
+    uint32_t bytes = TCP_SND_BUF;
+    if (owner->config.tcp_tiered_ring && bytes > 131072U && owner->wide_rings >= 2)
+      bytes = 131072U;
+    session->tcp = hev_socks5_session_tcp_direct_new(pcb, &owner->mutex, bytes);
     if (!session->tcp) { hev_task_unref(task); free(session); goto allocation_failed; }
+    if (bytes > 131072U) ++owner->wide_rings;
+    if (bytes < TCP_SND_BUF) ++owner->stats.tcp_tiered_allocations;
+    owner->stats.tcp_ring_bytes += bytes;
+    if (owner->stats.tcp_ring_bytes > owner->stats.tcp_ring_peak_bytes)
+      owner->stats.tcp_ring_peak_bytes = owner->stats.tcp_ring_bytes;
   }
   session->owner = owner;
   session->task = task;
@@ -1648,6 +1685,7 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
       !config->max_pbufs || config->max_packet_bytes < 29 ||
       config->max_packet_bytes > 65535 || config->task_stack_bytes < 32768 ||
       config->task_stack_bytes > INT_MAX || !config->broker_timeout_ms ||
+      config->tcp_tiered_ring > 1 || config->direct_connect > 1 ||
       !config->udp_idle_timeout_ms || !config->output || !config->broker)
     return NULL;
   hev_owner_t *owner = calloc(1, sizeof(*owner));
