@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 
 /*
- * VPP-native Root packet I/O. Dual-stack Q2 per family maps each family
- * lane 0/1 to worker 0/1. The shared graph parses and selects its
+ * VPP-native Root packet I/O. Each family has a contiguous range;
+ * lane i polls on worker i modulo the owner count. The shared graph parses and selects its
  * owner; the origin Completion Frame consumer alone completes admitted NFQ
  * obligations. Wider hooks/protocols and queue-pressure qualification remain
  * separate acceptance work.
@@ -159,6 +159,9 @@ typedef struct
   u64 read_callbacks, read_empty_callbacks, read_budget_exits;
   u64 read_callback_datagrams, read_callback_max;
   u64 recv_calls, recv_eagain, recv_eintr, recv_enobufs;
+  u32 receive_target;
+  u64 loan_prepares, unused_loans;
+  u64 receive_batches[PRODUCT_ROOT_READ_BUDGET_LIMIT + 1];
   u32 last_cpu, callback_thread, callback_tls;
   u32 last_packet_id, last_queue_id, last_uid, last_ip_family;
   u32 last_protocol, last_hook, last_uid_known;
@@ -392,19 +395,23 @@ product_root_nfqueue_queue_from_env (void)
 static u32
 product_root_nfqueue_lanes_from_env (void)
 {
-  const char *value = getenv ("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES");
-  char *end = 0;
-  unsigned long parsed;
-
-  if (value == 0 || *value == '\0')
-    return PRODUCT_ROOT_NFQUEUE_DEFAULT_LANES;
-
-  errno = 0;
-  parsed = strtoul (value, &end, 10);
-  if (errno != 0 || end == value || *end != '\0' || parsed == 0
-      || parsed > PRODUCT_ROOT_NFQUEUE_MAX_LANES)
-    return PRODUCT_ROOT_NFQUEUE_DEFAULT_LANES;
-  return (u32) parsed;
+  const char *per = getenv ("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUES_PER_FAMILY");
+  const char *total = getenv ("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES");
+  u32 lanes = PRODUCT_ROOT_NFQUEUE_DEFAULT_LANES;
+  if (total && *total)
+    {
+      if (*total < '2' || *total > '8' || total[1] || (*total - '0') % 2)
+        return 0;
+      lanes = *total - '0';
+    }
+  if (per)
+    {
+      if (*per < '1' || *per > '4' || per[1]) return 0;
+      u32 requested = 2U * (*per - '0');
+      if (total && *total && requested != lanes) return 0;
+      lanes = requested;
+    }
+  return lanes;
 }
 
 static int
@@ -1268,7 +1275,7 @@ product_root_nfqueue_accept_unadmitted (product_root_nfqueue_main_t *nm,
             admission.packet_length);
         }
       if (lane->ingress_accepts + lane->ingress_dns_drop_attempts + lane->runtime_drops
-            <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+            <= product_packet_graph_trace_limit () / nm->lane_count)
         {
           flockfile (stderr);
           fprintf (stderr, "s233 event=ingress_verdict source=NFQ_CAPTURED generation=%llu thread=%u lane=%u queue=%u packet=%u reason=%s verdict=%u syscall_success=%u bytes=%u raw=",
@@ -1449,7 +1456,7 @@ product_root_nfqueue_prepare_completion (
 #else
   int send_flags = 0;
 #endif
-  if (lane->internal_settlements <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+  if (lane->internal_settlements <= product_packet_graph_trace_limit () / nm->lane_count)
     fprintf (stderr, "s203 event=verdict source=NFQ_CAPTURED thread=%u lane=%u queue=%u packet=%u obligation=%llu generation=%llu verdict=%u owner=%u\n",
       vm->thread_index, lane_index, lane->queue_id, packet_id,
       (unsigned long long) obligation->token, (unsigned long long) obligation->queue_generation,
@@ -1519,7 +1526,7 @@ product_root_nfqueue_finish_completion (product_root_verdict_work_t *work,
         clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, 1);
     }
   if (send_flags || (completion->flags & PRODUCT_COMPLETION_TRACE)
-      || lane->internal_settlements <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+      || lane->internal_settlements <= product_packet_graph_trace_limit () / nm->lane_count)
     fprintf (stderr, "s242 event=verdict_syscall source=NFQ_CAPTURED generation=%llu thread=%u lane=%u fd=%d queue=%u packet=%u token=%llu verdict=%u flags=%d result=%lld errno=%d outcome=%u\n",
       (unsigned long long) obligation->queue_generation, vm->thread_index,
       lane_index, lane->fd, lane->queue_id, packet_id,
@@ -1769,7 +1776,7 @@ product_root_input_batch_flush (vlib_main_t *vm,
           lane->packets_submitted++;
           clib_atomic_fetch_add_relax (&nm->packets_submitted, 1);
           if (lane->packets_submitted <=
-                product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+                product_packet_graph_trace_limit () / nm->lane_count)
             fprintf (stderr, "s203 event=frame_accept source=NFQ_CAPTURED thread=%u lane=%u queue=%u packet=%u buffer=%u obligation=%llu generation=%llu\n",
               vm->thread_index, lane->lane_index, lane->queue_id,
               obligation->packet_id, item->buffer_index,
@@ -1869,7 +1876,11 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
   const u32 data_size = vlib_buffer_get_default_data_size (vm);
   const u32 capacity = lane->staging ? PRODUCT_ROOT_NFQUEUE_SLOT_BYTES : data_size;
   u32 limit = clib_min (lane->read_budget, PRODUCT_ROOT_NFQUEUE_READ_BUDGET);
-  u32 want = limit, n_prep = 0;
+  /* One nonblocking call per dispatch. Grow on saturation, halve on
+   * sparse reads without undershooting observed demand. The CLI may
+   * explicitly tune the budget; the production ceiling remains 16. */
+  u32 target = clib_min (limit, clib_max (2U, lane->receive_target));
+  u32 want = target, n_prep = 0;
   int saved_errno;
   const char *operation = "recv";
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
@@ -1907,6 +1918,13 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
                           MSG_DONTWAIT | MSG_TRUNC, NULL);
       saved_errno = got < 0 ? errno : 0;
       limit = got > 0 ? (u32) got : 0;
+      lane->loan_prepares += n_prep;
+      lane->unused_loans += n_prep - limit;
+      if (got > 0) lane->receive_batches[limit]++;
+      if (limit == n_prep)
+        lane->receive_target = clib_min (lane->read_budget, 2 * target);
+      else if (got >= 0 || saved_errno == EAGAIN || saved_errno == EWOULDBLOCK)
+        lane->receive_target = clib_max (2U, clib_max (limit, target / 2));
       /* Undo unused loans in reverse order to restore the pool's free stack. */
       for (u32 i = n_prep; i > limit; --i)
         {
@@ -1958,7 +1976,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
             }
           lane->receive_datagrams++;
           lane->reserve_losses++;
-          if (lane->reserve_losses <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+          if (lane->reserve_losses <= product_packet_graph_trace_limit () / nm->lane_count)
             fprintf (stderr, "s233 event=ingress_loss generation=%llu thread=%u lane=%u queue=%u reason=reserve_exhausted bytes=%lld verdict_attempted=0\n",
               (unsigned long long) lane->generation, vm->thread_index,
               lane->lane_index, lane->queue_id, (long long) received);
@@ -2005,7 +2023,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         {
           lane->identity_losses++;
           clib_atomic_fetch_add_relax (&nm->ingress_identity_missing, 1);
-          if (lane->identity_losses <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+          if (lane->identity_losses <= product_packet_graph_trace_limit () / nm->lane_count)
             fprintf (stderr, "s233 event=ingress_loss generation=%llu thread=%u lane=%u queue=%u reason=missing_identity bytes=%lld verdict_attempted=0\n",
               (unsigned long long) lane->generation, vm->thread_index,
               lane->lane_index, lane->queue_id, (long long) received);
@@ -2035,7 +2053,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
 
       lane->callback_thread = vm->thread_index;
       lane->callback_tls = vlib_get_thread_index ();
-      if (lane->packets_seen < product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+      if (lane->packets_seen < product_packet_graph_trace_limit () / nm->lane_count)
         {
           lane->last_cpu = UINT32_MAX;
           syscall (SYS_getcpu, &lane->last_cpu, 0, 0);
@@ -2212,7 +2230,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           continue;
         }
       obligation_id = pending->completion.obligation.token;
-      if (lane->packets_seen <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+      if (lane->packets_seen <= product_packet_graph_trace_limit () / nm->lane_count)
         {
         fprintf (stderr, "s232 event=packet_snapshot generation=%llu token=%llu revision=%llu event_elapsed_ns=%llu ifindex=%u context=%u availability=%u\n",
           (unsigned long long) nm->generation, (unsigned long long) obligation_id,
@@ -2291,7 +2309,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         {
           lane->packets_submitted++;
           clib_atomic_fetch_add_relax (&nm->packets_submitted, 1);
-          if (lane->packets_submitted <= product_packet_graph_trace_limit () / PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+          if (lane->packets_submitted <= product_packet_graph_trace_limit () / nm->lane_count)
           fprintf(stderr, "s203 event=frame_accept source=NFQ_CAPTURED thread=%u lane=%u queue=%u packet=%u buffer=%u obligation=%llu generation=%llu\n",
             vm->thread_index, lane->lane_index, lane->queue_id, packet.packet_id,
             buffer_index, (unsigned long long)obligation_id,
@@ -2392,22 +2410,24 @@ product_root_nfqueue_error_ready (clib_file_t *file)
 
 static void
 product_root_nfqueue_reset_lane (product_root_nfqueue_lane_t *lane,
-                                 u32 lane_index, u32 queue_id, u32 owner_count)
+                                 u32 lane_index, u32 queue_id, u32 owner_count,
+                                 u32 per_family)
 {
   clib_memset (lane, 0, sizeof (*lane));
   lane->fd = -1;
   lane->clib_file_index = ~0;
   lane->queue_id = queue_id;
   lane->lane_index = lane_index;
-  lane->family_lane = lane_index % 2;
+  lane->family_lane = lane_index % per_family;
   /* NFQUEUE lane count stays independent of the selected FlowOwner count.
    * With one owner both IPv4 and IPv6 lanes enter on that worker. */
   ASSERT (owner_count > 0);
   lane->worker_index = lane->family_lane % owner_count;
-  lane->ip_family = lane_index < 2 ? 4 : 6;
+  lane->ip_family = lane_index < per_family ? 4 : 6;
   lane->last_uid = UINT32_MAX;
   lane->last_cpu = UINT32_MAX;
   lane->read_budget = PRODUCT_ROOT_DEFAULT_READ_BUDGET;
+  lane->receive_target = 2;
 }
 
 /* SO_RCVBUF is an ordinary, capped socket option. The returned value is the
@@ -2669,10 +2689,14 @@ product_root_nfqueue_adapter_start (vlib_main_t *vm, u64 generation)
 
   nm->vlib_main = vm;
   nm->queue_id = product_root_nfqueue_queue_from_env ();
-  nm->lane_count = product_root_nfqueue_lanes_from_env ();
-  if (nm->lane_count != PRODUCT_ROOT_NFQUEUE_MAX_LANES
-      || nm->queue_id > UINT16_MAX - (nm->lane_count - 1))
-    return 0;
+  u32 lanes = product_root_nfqueue_lanes_from_env ();
+  if (!lanes || lanes > PRODUCT_ROOT_NFQUEUE_MAX_LANES
+      || nm->queue_id > UINT16_MAX - (lanes - 1))
+    {
+      clib_warning ("Root requires 1..4 queues per family and a valid contiguous range");
+      return 0;
+    }
+  nm->lane_count = lanes;
   nm->queue_last = nm->queue_id + nm->lane_count - 1;
   if (!product_root_nfqueue_uid_from_env (&nm->uid_owner))
     {
@@ -2774,11 +2798,11 @@ product_root_nfqueue_adapter_start (vlib_main_t *vm, u64 generation)
   nm->hook_ready = 0;
   nm->available = 0;
 
-  for (index = 0; index < PRODUCT_ROOT_NFQUEUE_MAX_LANES; index++)
+  for (index = 0; index < nm->lane_count; index++)
     {
       product_root_nfqueue_reset_lane (&nm->lanes[index], index,
                                        nm->queue_id + index,
-                                       topology.owner_count);
+                                       topology.owner_count, nm->lane_count / 2);
       nm->lanes[index].generation = generation;
       nm->lanes[index].queue_maxlen = queue_maxlen;
     }
@@ -3398,6 +3422,13 @@ product_root_receive_status_cli (vlib_main_t *vm, unformat_input_t *input,
         (unsigned long long) lane->ingress_accepts,
         (unsigned long long) lane->capacity_bypasses,
         (unsigned long long) lane->policy_drops, (unsigned long long) lane->runtime_drops);
+      vlib_cli_output (vm, "root.loans lane=%u target=%u prepares=%llu unused=%llu overruns=%llu",
+        i, lane->receive_target, (unsigned long long) lane->loan_prepares,
+        (unsigned long long) lane->unused_loans, (unsigned long long) lane->receive_overruns);
+      for (u32 size = 1; size <= PRODUCT_ROOT_NFQUEUE_READ_BUDGET; ++size)
+        if (lane->receive_batches[size])
+          vlib_cli_output (vm, "root.batch lane=%u size=%u count=%llu",
+            i, size, (unsigned long long) lane->receive_batches[size]);
       vlib_cli_output (vm, "root.io generation=%llu lane=%u read_budget=%u rcvbuf_requested=%u rcvbuf_effective=%u callbacks=%llu empty_callbacks=%llu budget_exits=%llu callback_datagrams=%llu callback_max=%llu recv_calls=%llu recv_eagain=%llu recv_eintr=%llu recv_enobufs=%llu",
         (unsigned long long) lane->generation, i, lane->read_budget,
         lane->rcvbuf_requested, lane->rcvbuf_effective,

@@ -16,6 +16,8 @@ prefix = base['prefix'].replace('typedef int clib_error_t;\n', '').replace(
     'clib_error_t *(*read_function)(clib_file_t*);clib_error_t *(*error_function)(clib_file_t*);char *description;};')
 seams = r'''
 #include <sys/mman.h>
+#include <stdlib.h>
+#define PRODUCT_ROOT_NFQUEUE_DEFAULT_LANES 4
 static int product_root_nfqueue_last_errno, closed, configured, file_added, file_main;
 #define clib_warning(...) assert(0)
 static void vlib_buffer_free(vlib_main_t *v,u32 *indices,u32 count){
@@ -48,14 +50,14 @@ static u32 clib_file_add(int *main,clib_file_t *file){
 }
 '''
 production = ''.join(base['function'](name) for name in (
-    'product_root_nfqueue_reset_lane', 'product_root_nfqueue_open_lane',
+    'product_root_nfqueue_lanes_from_env', 'product_root_nfqueue_reset_lane', 'product_root_nfqueue_open_lane',
     'product_root_nfqueue_restore_withheld', 'product_root_nfqueue_release_pool'))
 main = r'''
 static void startup(void){
  memset(&product_root_nfqueue_main,0,sizeof(product_root_nfqueue_main));
  product_root_nfqueue_main.generation=42;product_root_nfqueue_main.lane_count=1;
  product_root_nfqueue_lane_t *lane=&product_root_nfqueue_main.lanes[0];
- product_root_nfqueue_reset_lane(lane,0,176,2);
+ product_root_nfqueue_reset_lane(lane,0,176,2,2);
  lane->generation=42;lane->queue_maxlen=PRODUCT_ROOT_DEFAULT_QUEUE_MAXLEN;
  u32 indices[PRODUCT_ROOT_RECEIVE_TOTAL];
  for(u32 i=0;i<PRODUCT_ROOT_RECEIVE_TOTAL;i++){indices[i]=i;memset(&buffers[i],0,sizeof(buffers[i]));buffers[i].ref_count=1;}
@@ -66,6 +68,22 @@ static void startup(void){
  controls=fail_get=fail_set=malformed_get=0;receive_error=EAGAIN;socket_capacity=212992;socket_cap=8*1024*1024;
 }
 int main(void){
+ const char *per="SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUES_PER_FAMILY";
+ const char *total="SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES";
+ assert(!unsetenv(per) && !unsetenv(total) && product_root_nfqueue_lanes_from_env()==4);
+ for(u32 n=1;n<=4;n++){
+  char value[]={(char)('0'+n),0};
+  assert(!setenv(per,value,1) && product_root_nfqueue_lanes_from_env()==2*n);
+  for(u32 i=0;i<2*n;i++){
+   product_root_nfqueue_lane_t *l=&product_root_nfqueue_main.lanes[i];
+   product_root_nfqueue_reset_lane(l,i,176+i,n,n);
+   assert(l->family_lane==i%n && l->worker_index==i%n && l->ip_family==(i<n?4:6));
+   assert(l->queue_id==176+i && l->receive_target==2);
+  }
+ }
+ assert(!setenv(total,"4",1) && !product_root_nfqueue_lanes_from_env());
+ assert(!setenv(per,"5",1) && !product_root_nfqueue_lanes_from_env());
+ assert(!unsetenv(per) && !setenv(total,"7",1) && !product_root_nfqueue_lanes_from_env());
  for(unsigned lifetime=0;lifetime<2;lifetime++){
   startup();product_root_nfqueue_main_t *nm=&product_root_nfqueue_main;
   product_root_nfqueue_lane_t *lane=&nm->lanes[0];
@@ -127,6 +145,8 @@ def graph_function(name):
         depth+=(graph_source[end]=='{')-(graph_source[end]=='}');end+=1
     return graph_source[begin:end]+'\n'
 graph_prefix=r'''
+#define _POSIX_C_SOURCE 200809L
+#include <stdlib.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -211,17 +231,23 @@ graph_code=graph_prefix+''.join(graph_function(name) for name in ('product_packe
 int main(void){
  vlib_main_t vm={0};product_packet_graph_main_t *g=&product_packet_graph_main;
  assert(product_packet_graph_handoff_credits()==48);
+ const char *align="SAKAMOTO_PRODUCT_ROOT_NFQUEUE_OWNER_ALIGN";
+ assert(!setenv(align,"bad",1));
+ assert(!product_packet_graph_start_external(&vm,42,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
+ assert(!unsetenv(align));
  g->completion_return_frame_queue=1;
  assert(product_packet_graph_start_external(&vm,42,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
  assert(g->primary_credit_limit==48 && g->enabled && g->accepting && g->adapter_kind==PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE);
+ assert(!g->owner_map.root_hash_owners && !setenv(align,"1",1));
  unsigned before=calls;
  assert(!product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE) && calls==before);
  g->enabled=g->accepting=0;g->primary_credit_limit=1;
  assert(product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
- assert(g->primary_credit_limit==48 && g->generation==43);
+ assert(g->primary_credit_limit==48 && g->generation==43 && g->owner_map.root_hash_owners==2);
  g->enabled=g->accepting=0;vpn_mode=1;
  assert(product_packet_graph_start_external(&vm,44,PRODUCT_ADAPTER_OBLIGATION_VPN_TUN));
  assert(g->primary_credit_limit==48 && !g->trace_limit && g->adapter_kind==PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+ assert(!g->owner_map.root_hash_owners);
  assert(g->primary_ring_slots==64 && g->completion_ring_slots==128);
  assert(ring_slots[0]==64 && ring_slots[1]==128);
  assert(g->handoff_credits[0]==48 && g->handoff_credits[1]==48);

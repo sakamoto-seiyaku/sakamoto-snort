@@ -200,12 +200,17 @@ static int product_root_nfqueue_transient_errno(int e){return e==EAGAIN||e==EWOU
 static void product_root_nfqueue_mark_lane_fault(product_root_nfqueue_main_t *nm,product_root_nfqueue_lane_t *lane,const char *cause,int e){(void)lane;assert(nm&&cause&&e);nm->fault_latched=1;}
 static int product_root_nfqueue_consume_control(product_root_nfqueue_lane_t *lane,const u8 *data,u32 length){(void)lane;(void)data;(void)length;return 0;}
 static void product_diagnostic_write_hex(FILE *stream,const u8 *data,u32 length){(void)stream;(void)data;(void)length;}
-static product_packet_graph_external_item_t captured[4];
+static product_packet_graph_external_item_t captured[64];
 static u32 product_packet_graph_submit_external_batch(vlib_main_t *v,
  const product_packet_graph_external_item_t *items,u32 count,u8 *accepted){
- assert(v==&vm&&count==1&&items);publications++;
- assert(queued<4);captured[queued]=items[0];
- accepted[0]=!reject_publication;queued+=accepted[0];return accepted[0];
+ assert(v==&vm && count && count<=16 && items && queued+count<=64);
+ assert(input_mode==8 || count==1);
+ publications++;
+ for(u32 i=0;i<count;i++){
+   accepted[i]=!reject_publication;
+   if(accepted[i])captured[queued++]=items[i];
+ }
+ return reject_publication?0:count;
 }
 '''
 

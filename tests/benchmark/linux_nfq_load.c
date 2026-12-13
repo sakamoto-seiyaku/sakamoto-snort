@@ -1,0 +1,179 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Matrix traffic only. The parent owns both namespaces and keeps the open
+ * TCP streams after drain so it can publish DROP on those very sockets. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { FLOWS = 16, TCP_TRIALS = 48, UDP_TRIALS = 512, MESSAGE = 128 };
+
+static void
+check(int ok, const char *what)
+{
+    if (!ok) {
+        perror(what);
+        exit(1);
+    }
+}
+
+static double
+now(void)
+{
+    struct timespec ts;
+    check(clock_gettime(CLOCK_MONOTONIC, &ts) == 0, "clock");
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+struct stream {
+    int tx, rx;
+    uint64_t sent, received;
+};
+
+static void
+bulk(char **args, int duplex)
+{
+    static char block[65536], sink[262144];
+    struct stream streams[2 * FLOWS] = {0};
+    struct pollfd fds[4 * FLOWS];
+    int count = 0;
+    for (int i = 0; i < FLOWS; ++i) {
+        int client = atoi(args[2*i]), server = atoi(args[2*i+1]);
+        streams[count++] = (struct stream){.tx=client, .rx=server};
+        if (duplex)
+            streams[count++] = (struct stream){.tx=server, .rx=client};
+    }
+    double start = now(), cutoff = start + 3;
+    for (;;) {
+        double t = now();
+        int sending = t < cutoff, active = 0;
+        for (int i = 0; i < count; ++i) {
+            struct stream *s = &streams[i];
+            if (sending)
+                fds[active++] = (struct pollfd){.fd=s->tx, .events=POLLOUT};
+            if (s->sent > s->received)
+                fds[active++] = (struct pollfd){.fd=s->rx, .events=POLLIN};
+        }
+        if (!active) break;
+        check(t < cutoff + 8, "bulk drain timeout");
+        check(poll(fds, active, 1000) >= 0, "poll");
+        int at = 0;
+        for (int i = 0; i < count; ++i) {
+            struct stream *s = &streams[i];
+            int outstanding = s->sent > s->received;
+            if (sending && fds[at++].revents) {
+                ssize_t n = send(s->tx, block, sizeof(block), MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (n > 0) s->sent += n;
+                else check(n < 0 && errno == EAGAIN, "bulk send");
+            }
+            if (outstanding && fds[at++].revents) {
+                ssize_t n = recv(s->rx, sink, sizeof(sink), MSG_DONTWAIT);
+                if (n > 0) s->received += n;
+                else check(n < 0 && errno == EAGAIN, "bulk recv");
+            }
+        }
+    }
+    uint64_t tx = 0, rx = 0;
+    for (int i = 0; i < count; ++i) {
+        check(streams[i].sent && streams[i].sent == streams[i].received, "stream byte mismatch");
+        if (duplex && (i & 1)) rx += streams[i].received;
+        else tx += streams[i].received;
+    }
+    printf("{\"seconds\":%.9f,\"tx\":%llu,\"rx\":%llu}\n", now()-start,
+           (unsigned long long)tx, (unsigned long long)rx);
+}
+
+struct trial {
+    int listener, udp, index;
+    struct sockaddr_in local, peer;
+    double end;
+};
+
+static pthread_barrier_t ready;
+
+static void *
+small(void *arg)
+{
+    struct trial *t = arg;
+    int udp = t->udp >= 0;
+    int count = udp ? UDP_TRIALS : TCP_TRIALS;
+    uint32_t msg[MESSAGE / 4] = {t->index}, reply[MESSAGE / 4];
+    pthread_barrier_wait(&ready);
+    for (int i = 0; i < count; ++i) {
+        msg[1] = i;
+        int sender = t->udp, receiver = t->listener;
+        if (!udp) {
+            sender = socket(AF_INET, SOCK_STREAM, 0);
+            check(sender >= 0, "socket");
+            check(!bind(sender, (void *)&t->local, sizeof(t->local)), "bind");
+            check(!connect(sender, (void *)&t->peer, sizeof(t->peer)), "connect");
+            receiver = accept(t->listener, NULL, NULL);
+            check(receiver >= 0, "accept");
+        }
+        check(send(sender, msg, sizeof(msg), MSG_NOSIGNAL) == MESSAGE, "small send");
+        struct sockaddr_in from;
+        socklen_t len = sizeof(from);
+        check(recvfrom(receiver, reply, sizeof(reply), udp ? MSG_TRUNC : MSG_WAITALL,
+                       (void *)&from, &len) == MESSAGE && !memcmp(msg, reply, MESSAGE),
+              "small request mismatch");
+        if (udp) {
+            check(sendto(receiver, reply, MESSAGE, 0, (void *)&from, len) == MESSAGE, "UDP reply");
+            check(recv(sender, reply, MESSAGE, MSG_TRUNC) == MESSAGE && !memcmp(msg, reply, MESSAGE),
+                  "UDP response mismatch");
+        } else {
+            close(receiver);
+            check(recv(sender, reply, MESSAGE, 0) == 0, "TCP EOF");
+            close(sender);
+        }
+    }
+    t->end = now();
+    return NULL;
+}
+
+static void
+mixed(char **args)
+{
+    pthread_t threads[2 * FLOWS];
+    struct trial trial[2 * FLOWS] = {0};
+    check(!pthread_barrier_init(&ready, NULL, 2 * FLOWS + 1), "barrier");
+    for (int i = 0; i < 2 * FLOWS; ++i) {
+        struct trial *t = &trial[i];
+        char **pair = args + (i / 2) * 3;
+        t->index = i;
+        t->listener = atoi(pair[i % 2]);
+        t->udp = i % 2 ? atoi(pair[2]) : -1;
+        socklen_t len = sizeof(t->peer);
+        check(!getsockname(t->listener, (void *)&t->peer, &len), "peer");
+        check(!getsockname(atoi(pair[2]), (void *)&t->local, &len), "local");
+        t->local.sin_port = 0;
+        check(!pthread_create(&threads[i], NULL, small, t), "thread");
+    }
+    double start = now(), end[2] = {start, start};
+    pthread_barrier_wait(&ready);
+    for (int i = 0; i < 2 * FLOWS; ++i) {
+        check(!pthread_join(threads[i], NULL), "join");
+        if (trial[i].end > end[i % 2]) end[i % 2] = trial[i].end;
+    }
+    printf("{\"seconds\":%.9f,\"tcp\":%d,\"udp\":%d,\"cps\":%.3f,\"udp_rps\":%.3f}\n",
+           now()-start, FLOWS*TCP_TRIALS, FLOWS*UDP_TRIALS,
+           FLOWS*TCP_TRIALS/(end[0]-start), FLOWS*UDP_TRIALS/(end[1]-start));
+}
+
+int
+main(int argc, char **argv)
+{
+    if (argc == 2 + 3*FLOWS && !strcmp(argv[1], "mixed"))
+        mixed(argv + 2);
+    else if (argc == 2 + 2*FLOWS && (!strcmp(argv[1], "bulk") || !strcmp(argv[1], "duplex")))
+        bulk(argv + 2, !strcmp(argv[1], "duplex"));
+    else return 2;
+    return 0;
+}

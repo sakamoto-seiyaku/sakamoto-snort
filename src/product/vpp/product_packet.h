@@ -330,6 +330,10 @@ typedef struct
 
 _Static_assert (sizeof (product_canonical_owner_key_t) == 40, "typed owner key");
 
+/* Placement only: the canonical key and flow-table hash stay intact. */
+uint16_t product_root_queue_owner (const product_canonical_owner_key_t *key,
+                                   uint16_t owners);
+
 /* The sole assignment interface consumes already parsed facts, never bytes or
  * platform/completion identity. A successful result is immutable downstream. */
 product_packet_result_t

@@ -87,6 +87,55 @@ hash_u16 (uint64_t hash, uint16_t value)
   return hash_byte (hash_byte (hash, (uint8_t) (value >> 8)), (uint8_t) value);
 }
 
+static uint32_t
+rotate_left (uint32_t x, unsigned shift)
+{
+  return (x << shift) | (x >> (32 - shift));
+}
+
+/* Bob Jenkins' public-domain lookup3, specialized to the 8/32-byte
+ * concatenation of sorted network addresses. Linux nft_jhash_eval uses
+ * native words for full blocks, little-endian tail bytes and reciprocal
+ * scaling (high product, NOT remainder). Use the L4 protocol as nft seed.
+ * Neither transport ports nor lane identity enter this placement hash. */
+uint16_t
+product_root_queue_owner (const product_canonical_owner_key_t *key, uint16_t owners)
+{
+  int ipv6 = key->ip_family == 6;
+  uint32_t c = UINT32_C (0xdeadbeef) + (ipv6 ? 32 : 8) + key->protocol;
+  uint32_t a = c, b = c;
+  const uint8_t *first = key->address_a + 12, *second = key->address_b + 12;
+  if (ipv6)
+    {
+      uint32_t block[6];
+      memcpy (block, key->address_a, 16);
+      memcpy (block + 4, key->address_b, 8);
+      for (unsigned i = 0; i < 6; i += 3)
+        {
+          a += block[i];
+          b += block[i + 1];
+          c += block[i + 2];
+          a = (a - c) ^ rotate_left (c, 4);  c += b;
+          b = (b - a) ^ rotate_left (a, 6);  a += c;
+          c = (c - b) ^ rotate_left (b, 8);  b += a;
+          a = (a - c) ^ rotate_left (c, 16); c += b;
+          b = (b - a) ^ rotate_left (a, 19); a += c;
+          c = (c - b) ^ rotate_left (b, 4);  b += a;
+        }
+      first = key->address_b + 8;
+    }
+  a += __builtin_bswap32 (read_be32 (first));
+  b += __builtin_bswap32 (read_be32 (second));
+  c = (c ^ b) - rotate_left (b, 14);
+  a = (a ^ c) - rotate_left (c, 11);
+  b = (b ^ a) - rotate_left (a, 25);
+  c = (c ^ b) - rotate_left (b, 16);
+  a = (a ^ c) - rotate_left (c, 4);
+  b = (b ^ a) - rotate_left (a, 14);
+  c = (c ^ b) - rotate_left (b, 24);
+  return (uint16_t) (((uint64_t) c * owners) >> 32);
+}
+
 static void
 clear_owner_assignment (product_owner_assignment_t *assignment)
 {

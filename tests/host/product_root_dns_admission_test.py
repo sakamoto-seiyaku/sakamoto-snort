@@ -60,6 +60,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 #define clib_atomic_fetch_add_relax(p,n) __atomic_fetch_add((p),(n),__ATOMIC_RELAXED)
 typedef struct {
   u64 graph_submit_fail_opens, ingress_identity_missing;
+  u32 lane_count;
 } product_root_nfqueue_main_t;
 typedef struct {
   u32 packet_id, uid; u8 hook, ip_family, protocol, uid_present, identity_present;
@@ -203,7 +204,7 @@ static u32 envelope6_hidden(u8 *wire,u32 packet_id,int loss) {
 }
 static void check(int active,u16 destination,int truncated,u32 expected) {
  u8 wire[256];u32 visible=envelope(wire,73,destination,truncated,truncated?4000:48);
- product_root_nfqueue_main_t nm={0};
+ product_root_nfqueue_main_t nm={.lane_count=4};
  product_root_nfqueue_lane_t lane={.generation=9,.queue_id=176};
  replacement_active=active;verdict_count=0;last_packet=last_verdict=0;
  observed=basic_failures=last_delivery=0;verdict_outcome=PRODUCT_VERDICT_SUCCEEDED;
@@ -215,7 +216,7 @@ static void check(int active,u16 destination,int truncated,u32 expected) {
 }
 static void check6(int active,u16 destination,int truncated,u32 expected) {
  u8 wire[256];u32 visible=envelope6(wire,74,destination,truncated);
- product_root_nfqueue_main_t nm={0};
+ product_root_nfqueue_main_t nm={.lane_count=4};
  product_root_nfqueue_lane_t lane={.generation=9,.queue_id=176};
  replacement_active=active;verdict_count=0;last_packet=last_verdict=0;
  observed=basic_failures=last_delivery=0;verdict_outcome=PRODUCT_VERDICT_SUCCEEDED;
@@ -225,7 +226,7 @@ static void check6(int active,u16 destination,int truncated,u32 expected) {
 }
 static void check6long(int active,int truncated,u32 expected) {
  u8 wire[512];u32 visible=envelope6_long(wire,75,truncated);
- product_root_nfqueue_main_t nm={0};
+ product_root_nfqueue_main_t nm={.lane_count=4};
  product_root_nfqueue_lane_t lane={.generation=9,.queue_id=176};
  replacement_active=active;verdict_count=0;last_packet=last_verdict=0;
  observed=basic_failures=last_delivery=0;verdict_outcome=PRODUCT_VERDICT_SUCCEEDED;
@@ -235,7 +236,7 @@ static void check6long(int active,int truncated,u32 expected) {
 }
 static void check6hidden(int active,int loss,u32 expected) {
  u8 wire[2304];u32 visible=envelope6_hidden(wire,76,loss);
- product_root_nfqueue_main_t nm={0};
+ product_root_nfqueue_main_t nm={.lane_count=4};
  product_root_nfqueue_lane_t lane={.generation=9,.queue_id=176};
  replacement_active=active;verdict_count=0;last_packet=last_verdict=0;
  observed=basic_failures=last_delivery=0;verdict_outcome=PRODUCT_VERDICT_SUCCEEDED;
@@ -246,7 +247,7 @@ static void check6hidden(int active,int loss,u32 expected) {
 }
 static void check_outcome(u32 outcome,u8 delivery) {
  u8 wire[256];u32 visible=envelope(wire,77,53,1,4000);
- product_root_nfqueue_main_t nm={0};
+ product_root_nfqueue_main_t nm={.lane_count=4};
  product_root_nfqueue_lane_t lane={.generation=9,.queue_id=176};
  replacement_active=1;verdict_count=0;last_packet=last_verdict=0;
  observed=basic_failures=last_delivery=0;verdict_outcome=outcome;

@@ -1102,6 +1102,52 @@ static void owner_placement(void) {
   puts("PASS weighted owner mapping: full modulo fallback, 13/13/13/25, bidirectional and fragment identity");
 }
 
+static void root_alignment(void) {
+  product_runtime_owner_map_t *map=&product_packet_graph_main.owner_map;
+  /* Independent lookup3 vectors: 10.252.0.15 -> .170 and 2001:db8::1 -> ::2. */
+  for (unsigned n=2;n<=4;n*=2) {
+    product_worker_layout_t layout={.worker_count=n,.hash_seed=123};
+    product_runtime_topology_owner_map(map,n,NULL);
+    map->root_hash_owners=n;
+    for (unsigned family=4;family<=6;family+=2)
+      for (unsigned udp=0;udp<=1;udp++) {
+        product_packet_facts_t f={.l3_status=PRODUCT_PACKET_L3_COMPLETE,
+          .l4_status=PRODUCT_PACKET_L4_COMPLETE,.ip_family=family,.protocol=udp?17:6,
+          .source_port=50001,.destination_port=19001};
+        const u8 v6[16]={0x20,1,0xd,0xb8}, v4[16]={[12]=10,[13]=252};
+        memcpy(f.source_address,family==4?v4:v6,16);
+        memcpy(f.destination_address,f.source_address,16);
+        f.source_address[15]=family==4?15:1;f.destination_address[15]=family==4?170:2;
+        unsigned bucket=family==4 ? (udp?3:2) : (udp?2:0);
+        unsigned owner=bucket*n/4;
+        product_owner_assignment_t first;
+        assert(product_graph_fragment_assign(&layout,&f,&first)==PRODUCT_PACKET_OK);
+        assert(first.execution_owner==owner);
+        const u8 flags[]={2,18,16,24,17,16};
+        for (unsigned i=0;i<sizeof(flags);i++) {
+          f.tcp_flags=udp?0:flags[i];
+          product_packet_lease_t lease={0};
+          assert(product_owner_assign(&layout,&f,&lease.assignment)==PRODUCT_PACKET_OK);
+          product_graph_admit_owner(map,&lease,i%2?owner:(owner+1)%n);
+          assert(lease.assignment.execution_owner==owner);
+          assert(lease.primary_handoff_count==!(i%2));
+          assert(lease.assignment.canonical_hash==first.canonical_hash);
+          assert(!memcmp(&lease.assignment.key,&first.key,sizeof(first.key)));
+          u8 tmp=f.source_address[15];f.source_address[15]=f.destination_address[15];f.destination_address[15]=tmp;
+          u16 port=f.source_port;f.source_port=f.destination_port;f.destination_port=port;
+        }
+        f.source_port++;
+        product_owner_assignment_t other;
+        assert(product_graph_fragment_assign(&layout,&f,&other)==PRODUCT_PACKET_OK);
+        assert(other.execution_owner==owner && other.canonical_hash!=first.canonical_hash);
+        f.protocol=family==4?1:58;
+        assert(product_owner_assign(&layout,&f,&other)==PRODUCT_PACKET_OK);
+        assert(product_graph_owner(map,&other)==other.execution_owner);
+      }
+  }
+  puts("PASS aligned TCP/UDP v4/v6, distinct port keys, fragments, wrong lane and ICMP fallback");
+}
+
 static void staged_tcp_roundtrip(void) {
   reset();
   vlib_buffer_t *b=new_buffer(0);
@@ -1206,6 +1252,7 @@ int main(void) {
   assert(arena != MAP_FAILED);
   setvbuf(stdout, 0, _IONBF, 0);
   owner_placement();
+  root_alignment();
   staged_tcp_roundtrip();
   parsed_udp_facts_survive_inline_metadata();
   primary_mixed64_regression();

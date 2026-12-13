@@ -494,12 +494,16 @@ typedef struct
 static product_packet_graph_main_t product_packet_graph_main;
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-/* The packet kernel owns the symmetric key and hash. Only its final modulo
- * projection changes, before publishing any assignment or reserving credit. */
+/* The packet kernel owns the symmetric key and flow-table hash. Select
+ * placement before publishing any assignment or reserving credit. */
 static_always_inline u16
 product_graph_owner (const product_runtime_owner_map_t *map,
                      const product_owner_assignment_t *assignment)
 {
+  /* The first fragment and both ordinary admission paths use this same
+   * generation-wide projection. A missteered packet must still hand off. */
+  if (map->root_hash_owners && assignment->key.kind == PRODUCT_OWNER_KEY_L4_PORTS)
+    return product_root_queue_owner (&assignment->key, map->root_hash_owners);
   /* The equal-weight LUT begins with the identity permutation. Select the
    * index before the load, retaining full modulo even when N doesn't divide 64. */
   u16 slot = map->weighted ? assignment->canonical_hash & (PRODUCT_OWNER_LUT_SIZE - 1)
@@ -534,7 +538,7 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u64 admit_frames, admit_vectors, prepare_windows, prepared_packets;
-  u64 root_output_tcp_payload_bytes;
+  u64 root_output_tcp_payload_bytes, root_input_tcp_payload_bytes;
   u64 primary_calls, primary_publications, primary_vectors, primary_failed;
   u64 policy_claims, policy_packets, policy_hold_ns, policy_hold_max_ns;
   u64 completion_calls, completion_publications, completion_vectors;
@@ -1621,10 +1625,14 @@ VLIB_NODE_FN (product_packet_admit_node)
        * overflow before kernel ID allocation cannot be seen in ID deltas. */
       if (admit_result == PRODUCT_PACKET_OK && lease->facts.protocol == 6 &&
           lease->facts.l4_status == PRODUCT_PACKET_L4_COMPLETE &&
-          lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT &&
           lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE)
-        product_packet_batch_counters (vm)->root_output_tcp_payload_bytes +=
-          lease->facts.transport_length - lease->facts.l4_header_length;
+        {
+          u32 bytes = lease->facts.transport_length - lease->facts.l4_header_length;
+          if (lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT)
+            product_packet_batch_counters (vm)->root_output_tcp_payload_bytes += bytes;
+          else if (lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)
+            product_packet_batch_counters (vm)->root_input_tcp_payload_bytes += bytes;
+        }
 #endif
       /* Scalar and prepared packets converge here. Reassembly already
        * carries the immutable first-fragment assignment. */
@@ -2909,6 +2917,13 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
       || clib_atomic_load_acq_n (&graph->lifecycle_completion_frames) != 0)
     return 0;
 
+  const char *align = profile == PRODUCT_TOPOLOGY_ROOT
+    ? getenv ("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_OWNER_ALIGN") : NULL;
+  if (align && strcmp (align, "0") && strcmp (align, "1"))
+    {
+      clib_warning ("Root NFQUEUE OWNER_ALIGN must be 0 or 1");
+      return 0;
+    }
   graph->vlib_main = vm;
   graph->adapter_kind = adapter_kind;
   graph->owner_count = topology.owner_count;
@@ -2920,6 +2935,8 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
         tids[owner] = vlib_worker_threads[thread].lwp;
     }
   product_runtime_topology_owner_map (&graph->owner_map, graph->owner_count, tids);
+  if (align && *align == '1')
+    graph->owner_map.root_hash_owners = graph->owner_count;
 
   graph->generation = generation;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -5788,7 +5805,7 @@ product_batch_status_cli (vlib_main_t *vm, unformat_input_t *input,
 #endif
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   for (u32 i = 0; i <= vlib_num_workers (); ++i)
-    vlib_cli_output (vm, "batch.thread=%u admit_frames=%llu admit_vectors=%llu prepare_windows=%llu prepared_packets=%llu primary_calls=%llu primary_publications=%llu primary_vectors=%llu primary_failed=%llu policy_claims=%llu policy_packets=%llu policy_hold_ns=%llu policy_hold_max_ns=%llu completion_calls=%llu completion_publications=%llu completion_vectors=%llu retry_windows=%llu origin_frames=%llu origin_vectors=%llu root_output_tcp_payload_bytes=%llu",
+    vlib_cli_output (vm, "batch.thread=%u admit_frames=%llu admit_vectors=%llu prepare_windows=%llu prepared_packets=%llu primary_calls=%llu primary_publications=%llu primary_vectors=%llu primary_failed=%llu policy_claims=%llu policy_packets=%llu policy_hold_ns=%llu policy_hold_max_ns=%llu completion_calls=%llu completion_publications=%llu completion_vectors=%llu retry_windows=%llu origin_frames=%llu origin_vectors=%llu root_output_tcp_payload_bytes=%llu root_input_tcp_payload_bytes=%llu",
       i, (unsigned long long) stats[i].admit_frames,
       (unsigned long long) stats[i].admit_vectors,
       (unsigned long long) stats[i].prepare_windows,
@@ -5807,7 +5824,8 @@ product_batch_status_cli (vlib_main_t *vm, unformat_input_t *input,
       (unsigned long long) stats[i].retry_windows,
       (unsigned long long) stats[i].origin_frames,
       (unsigned long long) stats[i].origin_vectors,
-      (unsigned long long) stats[i].root_output_tcp_payload_bytes);
+      (unsigned long long) stats[i].root_output_tcp_payload_bytes,
+      (unsigned long long) stats[i].root_input_tcp_payload_bytes);
   vlib_cli_output (vm, "batch.enabled=1 input_window=%u prepare_window=%u publication_window=%u policy_window=%u retry_window=%u",
     PRODUCT_ROOT_INPUT_BATCH_SIZE, PRODUCT_PACKET_PREPARE_SIZE,
     PRODUCT_PACKET_BATCH_SIZE, PRODUCT_POLICY_BATCH_SIZE, PRODUCT_COMPLETION_BATCH_SIZE);

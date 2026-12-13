@@ -71,6 +71,8 @@ typedef uint64_t u64;
 #define SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT 1
 #endif
 #define PRODUCT_GRAPH_WORKERS 3
+static struct { int32_t lwp; } vlib_worker_threads[10];
+#define vec_len(a) (sizeof(a)/sizeof((a)[0]))
 #define PRODUCT_VPN_RETURN_WORKERS 3
 #define SAKAMOTO_PRODUCT_HOST_EVIDENCE 1
 #define VLIB_FRAME_SIZE 256
@@ -96,6 +98,7 @@ typedef struct {
   vlib_main_t *vlib_main;
   u64 generation, trace_packets, trace_limit;
   u32 enabled, accepting, lifecycle_buffers, lifecycle_obligations, owner_count;
+  product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
   u32 lifecycle_handoffs, lifecycle_completion_frames, flow_capacity;
   u32 policy_hold_next_us[4], l4_policy_bank_readers[2], l4_policy_banks[2];

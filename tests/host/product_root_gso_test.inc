@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Included by the source-linked Root receiver fixture, under ASan/UBSan. */
 static void
-send_capture(int fd, unsigned family, unsigned length, unsigned id,
+enqueue_capture(int fd, unsigned family, unsigned length, unsigned id,
              unsigned seq, int zero, int gap)
 {
   static u8 wire[PRODUCT_ROOT_NFQUEUE_SLOT_BYTES + 4];
@@ -34,7 +34,42 @@ send_capture(int fd, unsigned family, unsigned length, unsigned id,
   offset = add_attr(wire,offset,NFQA_PAYLOAD,ip,length,length);
   nlh->nlmsg_len = gap == 2 ? sizeof(wire) : offset;
   assert(send(fd,wire,nlh->nlmsg_len,0) == nlh->nlmsg_len);
+}
+
+static void
+send_capture(int fd, unsigned family, unsigned length, unsigned id,
+             unsigned seq, int zero, int gap)
+{
+  enqueue_capture(fd,family,length,id,seq,zero,gap);
   assert(!product_root_nfqueue_read_ready(&file));
+}
+
+static void
+adaptive_receive(int sender, int receiver)
+{
+  reset(8,0,0,0);
+  lane->fd = file.file_descriptor = receiver;
+  lane->read_budget = 16;
+  unsigned prepared=0, used=0, sent=0;
+  /* Queue real datagrams before the first nonblocking call. A full read must not consume beyond its target. */
+  const unsigned sizes[] = {2,4,8,16,16,8,4,2,2};
+  const unsigned available[] = {30,0,0,0,1,1,1,1,0};
+  for (unsigned i=0;i<sizeof(sizes)/sizeof(sizes[0]);i++) {
+    for (unsigned j=0;j<available[i];j++)
+      enqueue_capture(sender,4,128,++sent,101,0,0);
+    assert(!product_root_nfqueue_read_ready(&file));
+    prepared+=sizes[i];
+    used+=i<4?sizes[i]:available[i];
+    assert(lane->recv_calls==i+1 && lane->loan_prepares==prepared);
+    assert(lane->receive_datagrams==used && lane->unused_loans==prepared-used);
+    assert(queued==used && lane->receive_pool.outstanding==prepared-lane->receive_returns);
+    release_queued();
+    assert(lane->receive_returns==prepared && !lane->receive_pool.outstanding);
+    assert(lane->receive_pool.normal_free==64 && lane->receive_pool.reserve_free==8);
+  }
+  assert(lane->receive_batches[16]==1 && lane->receive_batches[1]==4);
+  assert(lane->recv_eagain==1 && lane->read_budget_exits==1);
+  puts("Root adaptive recvmmsg: 2/4/8/16, sparse decay, EAGAIN, exact conservation PASS");
 }
 
 static void
@@ -42,6 +77,7 @@ gso_receive(void)
 {
   int fd[2];
   assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,fd));
+  adaptive_receive(fd[0],fd[1]);
   for (unsigned family=4;family<=6;family+=2)
     for (unsigned zero=0;zero<=1;zero++)
       {
