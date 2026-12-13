@@ -1,0 +1,25 @@
+--- a/src/hev-socks5-session-tcp.h
++++ b/src/hev-socks5-session-tcp.h
+@@ -40,6 +40,7 @@
+     int direct_write_error, direct_credit_blocked;
+     unsigned int direct_events;
+     int direct_peeked;
++    int direct_push_per_round;
+     unsigned int direct_deferred_bytes;
+     uint64_t direct_sent_bytes, direct_received_bytes, direct_ack_ns;
+     /* Last Direct receive round, consumed by the owner before the next call. */
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -242,7 +242,11 @@
+         if (length > UINT16_MAX)
+             length = UINT16_MAX;
+         void *data = iov[0].iov_base;
+-        err_t err = tcp_write (self->pcb, data, (u16_t)length, 0);
++        /* Only signal MORE for bytes already in this bounded drain. Never
++         * wait for a future read, extend the budget or defer tcp_output. */
++        u8_t flags = self->direct_push_per_round && length < budget
++                         ? TCP_WRITE_FLAG_MORE : 0;
++        err_t err = tcp_write (self->pcb, data, (u16_t)length, flags);
+         if (err != ERR_OK) {
+             if (err == ERR_MEM) ++self->direct_write_blocked;
+             self->direct_write_error = err;

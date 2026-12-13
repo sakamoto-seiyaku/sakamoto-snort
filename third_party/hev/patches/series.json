@@ -139,5 +139,10 @@
     "sha256": "f7ab4b5fd3252623d4f89a21e74cde767c3fe91e59018914d632a908faa98500",
     "purpose": "Suppress saturated ring/sndbuf socket read interest by default, coalesce tiny initial ACK refill on saturated ring, and keep credit waiters in FIFO order",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0028-direct-push-boundary.patch",
+    "purpose": "Offer a final TCP push per ready Direct drain for negotiated Linux VNET sessions",
+    "regression": "tests/benchmark/linux_tun_vnet_gate.py; tests/host/hev_owner_tcp_test.c"
   }
 ]

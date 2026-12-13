@@ -133,6 +133,8 @@ typedef struct {
   void (*local_close)(void *, uint64_t generation, uint64_t session);
   hev_owner_trace_fn trace;
   void *opaque;
+  /* Sample at session creation, after the platform has attached. */
+  int (*tcp_push_per_round)(void);
 } hev_owner_config_t;
 
 typedef struct {

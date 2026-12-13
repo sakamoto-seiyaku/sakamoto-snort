@@ -118,6 +118,7 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .output = output, .broker = broker, .trace = trace, .opaque = stack,
     .local_udp = config->local_udp ? local_udp : NULL, .local_close = local_close,
     .local_tcp_done=local_tcp_done,
+    .tcp_push_per_round = config->tcp_push_per_round,
   };
   stack->owner = hev_owner_create(&dependency);
   if (!stack->owner) { free(stack); return NULL; }

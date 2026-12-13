@@ -312,6 +312,7 @@ typedef struct
   vlib_main_t *vlib_main;
   product_adapter_obligation_kind_t adapter_kind;
   u32 owner_count;
+  u8 vpn_multi_queue;
   product_runtime_owner_map_t owner_map;
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   u32 owner_guard_frame_queue;
@@ -680,8 +681,14 @@ product_packet_graph_origin_valid (const product_packet_graph_main_t *graph,
   if (graph->adapter_kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
     return obligation->origin_worker < graph->owner_count;
   if (graph->adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN)
-    return graph->owner_count < PRODUCT_VPP_MAX_FLOW_OWNERS
-      && obligation->origin_worker == graph->owner_count;
+    {
+      if (graph->vpn_multi_queue)
+        return graph->owner_count <= PRODUCT_LINUX_TUN_MAX_QUEUES
+          && obligation->origin_worker < graph->owner_count && !obligation->origin_lane
+          && (!obligation->packet_id || obligation->packet_id == (u32) obligation->origin_worker + 1);
+      return graph->owner_count < PRODUCT_VPP_MAX_FLOW_OWNERS
+        && obligation->origin_worker == graph->owner_count;
+    }
   return 0;
 }
 
@@ -2223,6 +2230,10 @@ _Static_assert (PRODUCT_COMPLETION_RETURN_CAPACITY >
                   PRODUCT_ROOT_COMPLETION_MAX_LANES * PRODUCT_ROOT_COMPLETION_MAX_CAPACITY
                   + 3 * PRODUCT_GRAPH_INJECTION_CAPACITY,
                 "return backlog covers every current admitted carrier");
+_Static_assert (PRODUCT_COMPLETION_RETURN_CAPACITY >
+                PRODUCT_LINUX_TUN_MAX_QUEUES * (PRODUCT_VPN_TUN_CAPTURE_CAPACITY +
+                  PRODUCT_VPN_RETURN_CAPACITY) + 3 * PRODUCT_GRAPH_INJECTION_CAPACITY,
+                "return backlog covers all Linux multiqueue obligations");
 /* Retry storage covers all 61 possible producers (8160 indices). Native
  * buffers are allocated on demand, not pre-reserved for inactive workers. */
 _Static_assert (PRODUCT_COMPLETION_RETURN_CAPACITY >
@@ -2688,6 +2699,9 @@ product_origin_reclaim_flush (vlib_main_t *vm, product_origin_reclaim_t *batch)
 #endif
   for (u32 i = 0; i < batch->count; ++i)
     if (batch->free_native[i]) native[n_native++] = batch->indices[i];
+  if (graph->adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN)
+    product_vpn_tun_flush_approved (vm, batch->indices, batch->completion,
+                                    batch->valid_tun, batch->count);
   if (n_native) vlib_buffer_free (vm, native, n_native);
   for (u32 i = 0; i < batch->count; ++i)
     {
@@ -2810,6 +2824,11 @@ VLIB_NODE_FN (product_packet_origin_completion_node)
                                         completion.obligation.queue_generation) < return_window))
         product_origin_reclaim_flush (vm, &reclaim);
 #else
+      if (valid_tun_completion == PRODUCT_TUN_DEFERRED_WRITE)
+        {
+          u8 valid = valid_tun_completion;
+          product_vpn_tun_flush_approved (vm, &bi, &completion, &valid, 1);
+        }
       if (!root_buffer_returned)
         vlib_buffer_free (vm, &bi, 1);
       if (valid_tun_completion)
@@ -2927,6 +2946,7 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   graph->vlib_main = vm;
   graph->adapter_kind = adapter_kind;
   graph->owner_count = topology.owner_count;
+  graph->vpn_multi_queue = profile == PRODUCT_TOPOLOGY_VPN && topology.tun_io_worker == UINT32_MAX;
   int32_t tids[PRODUCT_GRAPH_WORKERS] = {0};
   for (u32 owner = 0; owner < graph->owner_count; ++owner)
     {
@@ -5232,6 +5252,10 @@ product_packet_graph_policy_on_owner (
   product_packet_batch_counters (vm)->policy_packets++;
 #else
   product_policy_snapshot_acquire (graph, &snapshot);
+#endif
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  if (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
+    product_vpn_tun_policy_revision (lease->origin_obligation_id, snapshot.identity.revision);
 #endif
   if (product_packet_graph_hydrate_root_orphan_tcp_uid (
         vm, lease, snapshot.identity.generation))

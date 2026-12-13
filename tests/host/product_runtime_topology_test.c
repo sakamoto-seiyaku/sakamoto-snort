@@ -85,5 +85,17 @@ int main (void)
   assert (!product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN).owner_count);
   assert (setenv ("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", "03", 1) == 0);
   assert (!product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN).owner_count);
+  assert (!setenv ("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE", "1", 1));
+  assert (!product_runtime_topology_valid (PRODUCT_TOPOLOGY_VPN, dedicated_one, 2));
+  for (int i = 1; i <= 5; ++i) {
+    char count[] = {(char) ('0' + i), 0};
+    assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_COUNT", count, 1));
+    vpn = product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN);
+    assert (vpn.tun_io_worker == UINT32_MAX);
+    assert (product_runtime_topology_valid (PRODUCT_TOPOLOGY_VPN, vpn, i) == (i <= 4));
+    assert (product_runtime_topology_current (PRODUCT_TOPOLOGY_ROOT).owner_count == (unsigned)i);
+  }
+  assert (!setenv ("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE", "yes", 1));
+  assert (!product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN).owner_count);
   return 0;
 }

@@ -289,6 +289,7 @@ static int start_owner(uint64_t generation, u32 index)
   config.generation = generation;
   config.owner_index = index;
   config.return_available = return_available;
+  config.tcp_push_per_round = product_vpn_tun_vnet_enabled;
   config.output = output; config.broker = request; config.trace = trace; config.opaque = owner;
   config.local_udp = local_udp; config.local_close = local_close;
   config.local_tcp_done=local_tcp_done;config.local_tcp_output=local_tcp_output;

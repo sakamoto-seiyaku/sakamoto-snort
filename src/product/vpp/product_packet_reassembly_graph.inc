@@ -86,8 +86,7 @@ product_fragment_load (vlib_main_t *vm, u32 bi)
       || envelope.obligation.queue_generation != product_packet_graph_main.generation
       || !envelope.obligation.token || !b->ref_count
       || (envelope.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN
-            ? envelope.obligation.origin_worker !=
-              product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN).tun_io_worker
+            ? !product_packet_graph_origin_valid (&product_packet_graph_main, &envelope.obligation)
             : envelope.obligation.origin_worker >= product_packet_graph_worker_count ())
       || (envelope.obligation.kind != PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE
           && envelope.obligation.kind != PRODUCT_ADAPTER_OBLIGATION_GRAPH_INJECTED

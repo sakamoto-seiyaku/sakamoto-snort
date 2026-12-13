@@ -1523,6 +1523,8 @@ static err_t create_tcp_session(u8_t id, struct tcp_pcb_listen *listener,
     if (!task) { free(session); goto allocation_failed; }
     session->tcp = hev_socks5_session_tcp_direct_new(pcb, &owner->mutex, (uint32_t)TCP_SND_BUF);
     if (!session->tcp) { hev_task_unref(task); free(session); goto allocation_failed; }
+    session->tcp->direct_push_per_round = owner->config.tcp_push_per_round &&
+      owner->config.tcp_push_per_round();
   }
   session->owner = owner;
   session->task = task;

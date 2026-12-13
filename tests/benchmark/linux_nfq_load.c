@@ -41,7 +41,15 @@ struct stream {
 static void
 bulk(char **args, int duplex)
 {
-    static char block[65536], sink[262144];
+    static char sink[262144];
+#ifdef VERIFY_STREAM_BYTES
+    /* The TUN gate checks every byte even during timed, partial writes.
+     * Two adjacent copies let send span a wrap with the same 64 KiB offer. */
+    enum { PERIOD = 65536 };
+    static char pattern[2 * FLOWS][2 * PERIOD];
+#else
+    static char block[65536];
+#endif
     struct stream streams[2 * FLOWS] = {0};
     struct pollfd fds[4 * FLOWS];
     int count = 0;
@@ -51,6 +59,15 @@ bulk(char **args, int duplex)
         if (duplex)
             streams[count++] = (struct stream){.tx=server, .rx=client};
     }
+#ifdef VERIFY_STREAM_BYTES
+    for (int i = 0; i < count; ++i) {
+        uint32_t state = i + 1;
+        for (int j = 0; j < PERIOD; ++j) {
+            state = state * 1664525u + 1013904223u;
+            pattern[i][j] = pattern[i][j + PERIOD] = (char)(state >> 24);
+        }
+    }
+#endif
     double start = now(), cutoff = start + 3;
     for (;;) {
         double t = now();
@@ -70,12 +87,23 @@ bulk(char **args, int duplex)
             struct stream *s = &streams[i];
             int outstanding = s->sent > s->received;
             if (sending && fds[at++].revents) {
+#ifdef VERIFY_STREAM_BYTES
+                ssize_t n = send(s->tx, pattern[i] + s->sent % PERIOD, PERIOD, MSG_DONTWAIT | MSG_NOSIGNAL);
+#else
                 ssize_t n = send(s->tx, block, sizeof(block), MSG_DONTWAIT | MSG_NOSIGNAL);
+#endif
                 if (n > 0) s->sent += n;
                 else check(n < 0 && errno == EAGAIN, "bulk send");
             }
             if (outstanding && fds[at++].revents) {
                 ssize_t n = recv(s->rx, sink, sizeof(sink), MSG_DONTWAIT);
+#ifdef VERIFY_STREAM_BYTES
+                for (ssize_t j = 0; j < n; j += PERIOD) {
+                    size_t bytes = n - j > PERIOD ? PERIOD : n - j;
+                    check(!memcmp(sink + j, pattern[i] + s->received % PERIOD, bytes),
+                          "stream payload mismatch");
+                }
+#endif
                 if (n > 0) s->received += n;
                 else check(n < 0 && errno == EAGAIN, "bulk recv");
             }

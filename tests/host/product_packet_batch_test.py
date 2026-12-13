@@ -251,6 +251,10 @@ static int product_root_nfqueue_complete_from_graph(vlib_main_t *, u32,
 static void product_root_nfqueue_complete_batch_from_graph(vlib_main_t *,
   const u32 *, const product_packet_completion_frame_t *, u32, u8 *);
 #endif
+static void product_vpn_tun_flush_approved(vlib_main_t *vm, const u32 *indices,
+  const product_packet_completion_frame_t *frames, const u8 *valid, u32 count) {
+  assert(vm && indices && frames && valid && count);
+}
 static int product_vpn_tun_complete_from_graph(vlib_main_t *, u32,
   const product_packet_completion_frame_t *);
 static void product_vpn_tun_return_freed(vlib_main_t *, u32,

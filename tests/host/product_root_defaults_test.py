@@ -188,6 +188,7 @@ typedef struct {
  u64 l4_policy_banks[2],l4_policy_view_active,lifecycle_terminal_intents,lifecycle_settlements,lifecycle_returns;
  u32 primary_credit_limit,primary_ring_slots,completion_ring_slots,handoff_credits[2];
  u32 primary_frame_queue,completion_return_frame_queue;
+ uint8_t vpn_multi_queue;
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static u64 product_packet_batch_stats[3];

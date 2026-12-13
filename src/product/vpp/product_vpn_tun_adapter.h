@@ -8,6 +8,7 @@
 #include "product_runtime_topology.h"
 
 enum {
+  PRODUCT_TUN_DEFERRED_WRITE = 2,
   PRODUCT_VPN_TUN_CAPTURE_CAPACITY = PRODUCT_VPN_PENDING_CAPACITY,
   PRODUCT_VPN_RETURN_WORKERS = PRODUCT_VPP_MAX_FLOW_OWNERS - 1,
   PRODUCT_VPN_RETURN_CAPACITY = 128U,
@@ -17,6 +18,7 @@ _Static_assert(PRODUCT_VPN_RETURN_CAPACITY == (1U << 7),
 
 /* The native packet graph runs for either product VPN or controlled validation. */
 int product_vpn_tun_enabled (void);
+int product_vpn_tun_vnet_enabled(void);
 int product_vpn_tun_product_mode (void);
 void product_vpn_tun_mode_init (void);
 /* Product readiness requires the TUN, graph and every configured egress shard. */
@@ -34,7 +36,7 @@ static inline uint32_t product_vpn_tun_primary_watermark(uint32_t capacity)
   return capacity < 32 ? capacity : 32;
 }
 
-/* Notify the dedicated I/O worker only if it armed a pressure wait. */
+/* Notify only origins that armed a pressure wait. */
 void product_vpn_tun_primary_recovered(uint64_t generation);
 /* Validation-only bounded delay; ownership stays in native completion storage. */
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
@@ -59,6 +61,11 @@ int product_vpn_tun_return_incarnation (u64 generation, u64 token,
 /* Invoked by the shared completion node on this obligation's origin worker. */
 int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 buffer_index,
   const product_packet_completion_frame_t *completion);
+/* The decision snapshot is recorded on the already live return stamp. */
+void product_vpn_tun_policy_revision(u64 token, u64 revision);
+/* Finish adjacent approved VNET returns before reclaiming ANY native buffer. */
+void product_vpn_tun_flush_approved(vlib_main_t *vm, const u32 *indices,
+  const product_packet_completion_frame_t *frames, const u8 *valid, u32 count);
 /* Only after a valid completion and native free; never for replay probes. */
 void product_vpn_tun_return_freed(vlib_main_t *vm, u32 buffer_index,
   const product_packet_completion_frame_t *completion);
