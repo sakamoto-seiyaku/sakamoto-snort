@@ -15,19 +15,21 @@
 #include <errno.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define NO_SLOT UINT32_MAX
 #define FLUSH_US UINT64_C (1000000)
 #define FLUSH_BUDGET 64
 typedef struct {
-  uint64_t incarnation, sequence, exported_packets, exported_bytes, due;
+  uint64_t incarnation, exported_packets, exported_bytes, due;
   uint64_t activity_utc_us, activity_mono_us;
-  uint64_t packets[2], bytes[2];
-  product_observation_attribution_t attribution[2];
   uint8_t last_direction, flow_direction;
   uint8_t clock_changed;
   uint32_t previous, next;
+  uint64_t packets[2], bytes[2];
+  product_observation_attribution_t attribution[2];
+  uint64_t sequence;
   product_flow_feature_snapshot_t features;
 } observation_slot_t;
 typedef struct {
@@ -42,12 +44,15 @@ void product_observation_current (unsigned owner, uint32_t slot,
                                   uint64_t incarnation,
                                   product_observation_attribution_t out[2]) {
   if (!out) return;
+  if (owner < PRODUCT_OBSERVATION_OWNERS && owners[owner].slots
+      && slot < owners[owner].capacity) {
+    const observation_slot_t *s = &owners[owner].slots[slot];
+    if (s->incarnation == incarnation) {
+      memcpy (out, s->attribution, 2 * sizeof (*out));
+      return;
+    }
+  }
   memset (out, 0, 2 * sizeof (*out));
-  if (owner >= PRODUCT_OBSERVATION_OWNERS || !owners[owner].slots
-      || slot >= owners[owner].capacity) return;
-  const observation_slot_t *s = &owners[owner].slots[slot];
-  if (s->incarnation != incarnation) return;
-  memcpy (out, s->attribution, 2 * sizeof (*out));
 }
 static product_blocked_observation_t *blocked[PRODUCT_OBSERVATION_OWNERS];
 static uint32_t blocked_capacity;
@@ -99,47 +104,79 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
   observation_slot_t *s = &o->slots[slot];
   if (s->incarnation != entry->incarnation) return;
   if (s->sequence == UINT64_MAX) return; /* explicit lifetime cannot wrap */
-  product_named_observation_record_t named = {0};
-  product_observation_record_t r = {
+  unsigned last_side = s->flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
+  const product_observation_attribution_t *last = &s->attribution[last_side];
+  product_named_observation_record_t named;
+  product_observation_record_t *r = &named.flow;
+  *r = (product_observation_record_t) {
     .length = sizeof (named),
     .version = PRODUCT_FLOW_RECOGNITION_VERSION,
     .flags = flags | (s->clock_changed ? PRODUCT_OBSERVATION_CLOCK_CHANGED : 0),
-    .owner = owner, .slot = slot, .uid = entry->uid,
+    .owner = owner, .slot = slot, .uid = last->uid,
     .generation = o->generation, .incarnation = entry->incarnation,
     .sequence = ++s->sequence, .first_seen = entry->first_seen, .last_seen = s->activity_mono_us,
-    .policy_revision = entry->policy_revision, .winner = entry->winner_rule_id,
-    .network = entry->network_context, .family = entry->key.ip_family,
+    .policy_revision = last->policy_revision, .winner = last->winner,
+    .network = last->network, .family = entry->key.ip_family,
     .protocol = entry->key.protocol, .origin_direction = entry->flow_origin_device_direction,
     .last_direction = s->last_direction, .flow_direction = s->flow_direction,
     .end_reason = entry->end_reason,
     .activity_utc_us = s->activity_utc_us,
   };
-  memcpy (r.packets, s->packets, sizeof (r.packets));
-  memcpy (r.bytes, s->bytes, sizeof (r.bytes));
-  memcpy (r.attribution, s->attribution, sizeof (r.attribution));
-  unsigned last_side = s->flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
-  r.uid = s->attribution[last_side].uid; r.network = s->attribution[last_side].network;
-  r.policy_revision = s->attribution[last_side].policy_revision;
-  r.winner = s->attribution[last_side].winner;
+  memcpy (r->packets, s->packets, sizeof (r->packets));
+  memcpy (r->bytes, s->bytes, sizeof (r->bytes));
+  memcpy (r->attribution, s->attribution, sizeof (r->attribution));
   unsigned bytes = entry->key.ip_family == 4 ? 4 : 16;
   const uint8_t *orig = entry->origin_is_endpoint_a ? entry->key.address_a : entry->key.address_b;
   const uint8_t *reply = entry->origin_is_endpoint_a ? entry->key.address_b : entry->key.address_a;
   /* Canonical keys retain IPv4 in the final four bytes of the 16-byte field. */
   if (entry->key.ip_family == 4) { orig += 12; reply += 12; }
-  memcpy (r.address, orig, bytes);
-  memcpy (r.address + bytes, reply, bytes);
+  memcpy (r->address, orig, bytes);
+  memcpy (r->address + bytes, reply, bytes);
   if (entry->key.kind == PRODUCT_OWNER_KEY_L4_PORTS) {
-    r.ports[0] = entry->origin_is_endpoint_a ? entry->key.transport.ports.a : entry->key.transport.ports.b;
-    r.ports[1] = entry->origin_is_endpoint_a ? entry->key.transport.ports.b : entry->key.transport.ports.a;
-  } else r.ports[0] = entry->key.transport.query.identifier;
-  named.flow = r; named.names = s->features.names; named.recognition = s->features.recognition;
-  (void) product_observation_publish (transport, owner * 2, &named, r.length);
+    r->ports[0] = entry->origin_is_endpoint_a ? entry->key.transport.ports.a : entry->key.transport.ports.b;
+    r->ports[1] = entry->origin_is_endpoint_a ? entry->key.transport.ports.b : entry->key.transport.ports.a;
+  } else r->ports[0] = entry->key.transport.query.identifier;
+  named.names = s->features.names;
+  named.recognition = s->features.recognition;
+  (void) product_observation_publish (transport, owner * 2, &named, r->length);
   /* A failed attempt is lost evidence, not a retry obligation. Later real
    * growth still carries the full cumulative value; loss remains in health. */
   s->exported_packets = s->packets[0] + s->packets[1];
   s->exported_bytes = s->bytes[0] + s->bytes[1];
   remove_pending (o, slot);
 }
+
+/* Compare the complete segment identity, including the name and explicit
+ * padding. Only the two live recognition fields come from the Flow. */
+static inline int
+same_attribution (const product_observation_attribution_t *a,
+                  const product_observation_attribution_t *context,
+                  const product_flow_entry_t *entry)
+{
+  enum {
+    first = offsetof (product_observation_attribution_t, policy_generation),
+    end = offsetof (product_observation_attribution_t, protocol_set),
+    tail = offsetof (product_observation_attribution_t, protocols_available)
+  };
+  _Static_assert ((end - first) % sizeof (uint64_t) == 0 &&
+                  tail + sizeof (uint64_t) == sizeof (*a), "whole attribution words");
+  const unsigned char *old = (const unsigned char *) a;
+  const unsigned char *next = (const unsigned char *) context;
+  uint64_t difference = a->protocol_set ^ entry->lpi.protocols;
+  for (size_t i = first; i < end; i += sizeof (uint64_t)) {
+    uint64_t x, y;
+    memcpy (&x, old + i, sizeof (x));
+    memcpy (&y, next + i, sizeof (y));
+    difference |= x ^ y;
+  }
+  /* Patch only the first byte of the final word, retaining protocol_padding. */
+  uint64_t actual, expected;
+  memcpy (&actual, old + tail, sizeof (actual));
+  memcpy (&expected, next + tail, sizeof (expected));
+  ((unsigned char *) &expected)[0] = entry->lpi.available;
+  return (difference | (actual ^ expected)) == 0;
+}
+
 void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *entry,
                                    uint32_t slot,
                                    const product_observation_attribution_t *context) {
@@ -151,18 +188,16 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
   int created = prepare_slot (o, slot, entry->incarnation);
   unsigned side = entry->last_flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
   product_observation_attribution_t *a = &s->attribution[side];
-  product_observation_attribution_t current = *context;
-  current.protocol_set = entry->lpi.protocols;
-  current.protocols_available = entry->lpi.available;
   /* The Flow tracker already processed this packet to produce policy inputs.
    * Observation accounting is independent: export its exact previous cumulative
    * boundary before adding this packet under its final logical winner. */
-  int changed = !a->segment || memcmp (&a->policy_generation, &current.policy_generation,
-    sizeof (*a) - offsetof (product_observation_attribution_t, policy_generation));
+  int changed = !a->segment || !same_attribution (a, context, entry);
   if (changed) {
     if (a->segment) export_record (owner, entry, slot, 0);
     uint64_t next = a->segment == UINT64_MAX ? UINT64_MAX : a->segment + 1;
-    *a = current;
+    *a = *context;
+    a->protocol_set = entry->lpi.protocols;
+    a->protocols_available = entry->lpi.available;
     a->segment = next;
     a->start_packets = s->packets[side]; a->start_bytes = s->bytes[side];
     if (next == UINT64_MAX) a->valid = 0; /* no identifier reuse at exhaustion */

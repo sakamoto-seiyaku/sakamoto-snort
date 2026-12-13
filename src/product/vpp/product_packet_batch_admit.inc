@@ -237,36 +237,35 @@ typedef struct
 
 static void
 product_admit_prepare_window (vlib_main_t *vm, vlib_buffer_t **buffers,
-  u32 base, u32 count, product_admit_prepared_t *prepared)
+  u32 base, u32 count, product_admit_prepared_t *prepared,
+  const product_worker_layout_t *layout, product_packet_ingress_t *ingress)
 {
-  product_worker_layout_t layout = {
-    .worker_count = product_packet_graph_worker_count (), .hash_seed = PRODUCT_GRAPH_HASH_SEED,
-  };
   product_packet_batch_stats_t *stats = product_packet_batch_counters (vm);
   stats->prepare_windows++;
   for (u32 i = 0; i < count; ++i)
     {
+      product_batch_prefetch_buffer (buffers, base + i + 2, base + count, 1);
       product_admit_prepared_t *item = &prepared[i];
-      clib_memset (item, 0, sizeof (*item));
+      item->ordinary = 0;
+      item->fragment = 0;
       vlib_buffer_t *buffer = buffers[base + i];
       product_metadata_load (buffer, &item->metadata);
       if (item->metadata.fragment_bundle_count) continue;
-      product_fragment_piece_t piece;
-      product_packet_facts_t facts;
-      item->fragment = product_fragment_parse (vlib_buffer_get_current (buffer),
-        buffer->current_length, &piece, &facts) != 0;
-      if (item->fragment) continue;
-      product_packet_ingress_t ingress = {
-        .data = vlib_buffer_get_current (buffer), .length = buffer->current_length,
-        .current_worker = vlib_get_worker_index (vm->thread_index),
-        .io_only_worker = product_packet_graph_io_only_ingress (
-          vlib_get_worker_index (vm->thread_index)),
-        .origin_obligation_id = item->metadata.origin_obligation_id,
-      };
-      if (!product_packet_graph_get_platform_facts (
-            buffer, item->metadata.generation, &ingress.platform))
-        product_packet_graph_platform_facts_unknown (&ingress.platform);
-      item->result = product_packet_admit (&layout, &ingress, &item->lease);
+      const u8 *data = vlib_buffer_get_current (buffer);
+      u32 length = buffer->current_length;
+      if (PREDICT_FALSE (product_packet_may_be_fragment (data, length)))
+        {
+          product_fragment_piece_t piece;
+          product_packet_facts_t facts;
+          item->fragment = product_fragment_parse (data, length, &piece, &facts) != 0;
+          if (item->fragment) continue;
+        }
+      ingress->data = data;
+      ingress->length = length;
+      ingress->origin_obligation_id = item->metadata.origin_obligation_id;
+      product_packet_graph_get_platform_facts (
+        buffer, item->metadata.generation, &ingress->platform);
+      item->result = product_packet_admit (layout, ingress, &item->lease);
       item->ordinary = 1;
       stats->prepared_packets++;
     }

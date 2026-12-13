@@ -8,6 +8,10 @@
  * separate acceptance work.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "product_root_nfqueue_adapter.h"
 #include "product_network_snapshot.h"
 #include "product_root_receive_pool.h"
@@ -37,6 +41,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -464,8 +469,9 @@ product_root_nfqueue_pending_find (product_root_nfqueue_lane_t *lane,
   product_root_nfqueue_pending_t *found = 0;
   u32 capacity = lane->receive_pool.normal_capacity ?
     lane->receive_pool.normal_capacity : PRODUCT_ROOT_NFQUEUE_PENDING_CAPACITY;
+  /* The receive pool admits only 64 or 128 normal slots. */
   product_root_nfqueue_pending_t *home =
-    &lane->pending[packet_id % capacity];
+    &lane->pending[packet_id & (capacity - 1)];
   if (home->completion.obligation.token &&
       home->completion.obligation.packet_id == packet_id &&
       home->completion.obligation.queue_generation == generation &&
@@ -521,7 +527,7 @@ product_root_nfqueue_reserve (product_root_nfqueue_main_t *nm,
     "each ledger bank covers 64 completion identities");
   u32 capacity = lane->receive_pool.normal_capacity ?
     lane->receive_pool.normal_capacity : PRODUCT_ROOT_NFQUEUE_PENDING_CAPACITY;
-  u32 home = packet_id % capacity;
+  u32 home = packet_id & (capacity - 1);
   u32 slot = home;
   product_root_nfqueue_pending_t *pending = &lane->pending[home];
   if (lane->next_obligation_token >=
@@ -643,15 +649,17 @@ product_nfnl_send (int fd, const struct nlmsghdr *nlh, int flags)
 }
 
 static void
-product_nfnl_fill_header (struct nlmsghdr *nlh, size_t message_size,
-                          u16 message_type, u32 queue_id)
+product_nfnl_fill_header (struct nlmsghdr *nlh, u16 message_type,
+                          u32 queue_id, u16 flags, u32 sequence)
 {
   struct nfgenmsg *nfgen;
 
-  clib_memset (nlh, 0, message_size);
+  /* Write the complete wire header. addattr initializes its own padding. */
   nlh->nlmsg_len = NLMSG_LENGTH (sizeof (*nfgen));
   nlh->nlmsg_type = product_nfnl_type (message_type);
-  nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  nlh->nlmsg_flags = flags;
+  nlh->nlmsg_seq = sequence;
+  nlh->nlmsg_pid = 0;
   nfgen = (struct nfgenmsg *) NLMSG_DATA (nlh);
   nfgen->nfgen_family = AF_UNSPEC;
   nfgen->version = NFNETLINK_V0;
@@ -723,8 +731,8 @@ product_nfqueue_send_config_command (int fd, u8 command, u32 queue_id,
   } request;
   struct nfqnl_msg_config_cmd cmd;
 
-  product_nfnl_fill_header (&request.nlh, sizeof (request),
-                            NFQNL_MSG_CONFIG, queue_id);
+  product_nfnl_fill_header (&request.nlh, NFQNL_MSG_CONFIG, queue_id,
+                            NLM_F_REQUEST | NLM_F_ACK, 0);
   clib_memset (&cmd, 0, sizeof (cmd));
   cmd.command = command;
   cmd.pf = htons (pf);
@@ -750,8 +758,8 @@ product_nfqueue_send_copy_packet (int fd, u32 queue_id, u32 queue_maxlen)
   u32 queue_flags = htonl (PRODUCT_ROOT_NFQUEUE_FLAGS);
   u32 maxlen = htonl (queue_maxlen);
 
-  product_nfnl_fill_header (&request.nlh, sizeof (request),
-                            NFQNL_MSG_CONFIG, queue_id);
+  product_nfnl_fill_header (&request.nlh, NFQNL_MSG_CONFIG, queue_id,
+                            NLM_F_REQUEST | NLM_F_ACK, 0);
   clib_memset (&params, 0, sizeof (params));
   params.copy_range = htonl (UINT16_MAX);
   params.copy_mode = NFQNL_COPY_PACKET;
@@ -804,20 +812,17 @@ static int
 product_nfqueue_fill_verdict (product_nfqueue_verdict_request_t *request,
   u32 queue_id, u32 packet_id, u32 verdict, int set_mark, u32 mark)
 {
-  struct nfqnl_msg_verdict_hdr verdict_header;
-  product_nfnl_fill_header (&request->nlh, sizeof (*request),
-                            NFQNL_MSG_VERDICT, queue_id);
-  /* Verdict ACKs share the ingress fd; preserve the original no-ACK request. */
-  request->nlh.nlmsg_flags = NLM_F_REQUEST;
-  /* Correlation for bounded control-error diagnostics, never ID authority. */
-  request->nlh.nlmsg_seq = packet_id;
-  clib_memset (&verdict_header, 0, sizeof (verdict_header));
-  verdict_header.verdict = htonl (verdict);
-  verdict_header.id = htonl (packet_id);
+  /* No ACK on the ingress fd. Sequence correlates control errors only. */
+  product_nfnl_fill_header (&request->nlh, NFQNL_MSG_VERDICT, queue_id,
+                            NLM_F_REQUEST, packet_id);
+  const struct nfqnl_msg_verdict_hdr verdict_header = {
+    .verdict = htonl (verdict), .id = htonl (packet_id),
+  };
   if (!product_nfnl_addattr (&request->nlh, sizeof (*request),
       NFQA_VERDICT_HDR, &verdict_header, sizeof (verdict_header))) return 0;
+  if (!set_mark) return 1;
   mark = htonl (mark);
-  return !set_mark || product_nfnl_addattr (&request->nlh, sizeof (*request),
+  return product_nfnl_addattr (&request->nlh, sizeof (*request),
     NFQA_MARK, &mark, sizeof (mark));
 }
 
@@ -1277,9 +1282,10 @@ product_root_nfqueue_prefetch_completion (vlib_main_t *vm,
     return;
   product_root_nfqueue_lane_t *lane = &nm->lanes[obligation->origin_lane];
   if (vm->thread_index != vlib_get_worker_thread_index (lane->worker_index)) return;
-  product_root_nfqueue_pending_t *pending = product_root_nfqueue_pending_find (
-    lane, obligation->packet_id, obligation->token, obligation->queue_generation);
-  if (pending) __builtin_prefetch (pending, 0, 1);
+  /* Hint the home slot without doing the actual identity lookup twice. */
+  u32 capacity = lane->receive_pool.normal_capacity ?
+    lane->receive_pool.normal_capacity : PRODUCT_ROOT_NFQUEUE_PENDING_CAPACITY;
+  __builtin_prefetch (&lane->pending[obligation->packet_id & (capacity - 1)], 0, 1);
 }
 #endif
 
@@ -1348,50 +1354,46 @@ product_root_nfqueue_prepare_completion (
     { rejection = "stale_carrier_or_intent"; goto stale; }
 
   int dns_admission_drop = 0;
-  if (capacity_bypass
-      || completion->terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER)
+  int set_mark = 0;
+  u32 mark = 0;
+  if (verdict == NF_ACCEPT)
     {
       vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
-      product_root_buffer_platform_metadata_t platform;
-      clib_memcpy_fast (&platform, buffer->opaque, sizeof (platform));
-      if ((platform.platform.reserved
-             & PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE)
-          && platform.platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
-          && platform.platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+      product_platform_packet_facts_t platform;
+      clib_memcpy_fast (&platform, (const u8 *) buffer->opaque +
+        offsetof (product_root_buffer_platform_metadata_t, platform), sizeof (platform));
+      unsigned selected = (platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_MASK)
+        >> PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT;
+      int root_output = platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+        && platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT;
+      if ((platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE)
+          && root_output && (capacity_bypass || !selected)
           && product_root_nfqueue_dns_query_candidate (
-            vlib_buffer_get_current (buffer), buffer->current_length)
-          && (capacity_bypass || !(platform.platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_MASK)))
+            vlib_buffer_get_current (buffer), buffer->current_length))
         {
           verdict = NF_DROP;
           dns_admission_drop = 1;
           lane->ingress_dns_drop_attempts++;
         }
+      else if (completion->root_dns_redirect_owner)
+        {
+          if (capacity_bypass || !selected || selected != completion->root_dns_redirect_owner
+              || selected > product_packet_graph_worker_count ()
+              || completion->producer_thread != vlib_get_worker_thread_index (selected - 1)
+              || !(platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID)
+              || !root_output || !product_root_dns_tcp_packet_bytes (
+                vlib_buffer_get_current (buffer), buffer->current_length))
+            verdict = NF_DROP;
+          else
+            {
+              mark = product_root_dns_original_mark (buffer);
+              u32 previous = mark & PRODUCT_ROOT_DNS_TCP_MARK_MASK;
+              u32 requested = selected << PRODUCT_ROOT_DNS_TCP_MARK_SHIFT;
+              if (previous && previous != requested) verdict = NF_DROP;
+              else { mark |= requested; set_mark = 1; }
+            }
+        }
     }
-
-  int set_mark = 0; u32 mark = 0;
-  if (completion->root_dns_redirect_owner) {
-    vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
-    product_root_buffer_platform_metadata_t platform;
-    clib_memcpy_fast (&platform, buffer->opaque, sizeof (platform));
-    unsigned selected = (platform.platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_MASK)
-      >> PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT;
-    if (verdict != NF_ACCEPT || capacity_bypass || !selected ||
-        selected != completion->root_dns_redirect_owner ||
-        selected > product_packet_graph_worker_count () ||
-        completion->producer_thread != vlib_get_worker_thread_index (selected - 1) ||
-        !(platform.platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID) ||
-        platform.platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE ||
-        platform.platform.direction != PRODUCT_PACKET_DIRECTION_OUTPUT ||
-        !product_root_dns_tcp_packet_bytes (vlib_buffer_get_current (buffer), buffer->current_length))
-      verdict = NF_DROP;
-    else {
-      mark = product_root_dns_original_mark (buffer);
-      u32 previous = mark & PRODUCT_ROOT_DNS_TCP_MARK_MASK;
-      u32 requested = selected << PRODUCT_ROOT_DNS_TCP_MARK_SHIFT;
-      if (previous && previous != requested) verdict = NF_DROP;
-      else { mark |= requested; set_mark = 1; }
-    }
-  }
 
   /* Commit identity consumption before the one native operation attempt. */
   product_root_nfqueue_pending_deactivate (nm, lane, pending);
@@ -1548,9 +1550,16 @@ product_root_nfqueue_complete_from_graph (vlib_main_t *vm, u32 buffer_index,
 static void
 product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32 count)
 {
+#if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 3
+  _Alignas (product_nfqueue_verdict_request_t)
+    u8 packed[PRODUCT_PACKET_BATCH_SIZE * sizeof (product_nfqueue_verdict_request_t)];
+  size_t bytes = 0;
+  int mixed = 0;
+#else
   product_nfqueue_verdict_request_t requests[PRODUCT_PACKET_BATCH_SIZE];
+#endif
 #if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 2
-  struct mmsghdr messages[PRODUCT_PACKET_BATCH_SIZE] = {0};
+  struct mmsghdr messages[PRODUCT_PACKET_BATCH_SIZE];
   struct iovec vectors[PRODUCT_PACKET_BATCH_SIZE];
 #endif
   struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
@@ -1565,44 +1574,50 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
   for (u32 i = 0; i < count; ++i)
     {
       ASSERT (work[i].lane == lane && work[i].send_flags == work[0].send_flags);
-      int filled = product_nfqueue_fill_verdict (&requests[i], lane->queue_id,
-        work[i].pending->completion.obligation.packet_id, work[i].verdict, work[i].set_mark, work[i].mark);
+      u32 packet_id = work[i].pending->completion.obligation.packet_id;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+      if (lane->verdict_id_fault_next && i == count / 2 && count >= 3 &&
+          !lane->verdict_id_probe_expired && !lane->identity_losses &&
+          !lane->reserve_losses && !lane->receive_overruns)
+        {
+          /* Only the wire ID changes; settle the original obligation once. */
+          lane->verdict_id_fault_next = 0;
+          fprintf (stderr, "s297 event=verdict_id_fault generation=%llu lane=%u original=%u wire=%u position=%u count=%u\n",
+            (unsigned long long) lane->generation, lane->lane_index, packet_id,
+            UINT32_MAX, i, count);
+          packet_id = UINT32_MAX;
+        }
+#endif
+#if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 3
+      /* Both wire lengths are aligned and at most one full request. */
+      product_nfqueue_verdict_request_t *request = (void *) (packed + bytes);
+#else
+      product_nfqueue_verdict_request_t *request = &requests[i];
+#endif
+      int filled = product_nfqueue_fill_verdict (request, lane->queue_id,
+        packet_id, work[i].verdict, work[i].set_mark, work[i].mark);
       ASSERT (filled);
       /* Optional NFQA_MARK is part of this same per-ID operation. Ordinary
        * requests keep their original one-attribute wire form. */
-      if (!filled || requests[i].nlh.nlmsg_len > sizeof (requests[i]) ||
-          NLMSG_ALIGN (requests[i].nlh.nlmsg_len) != requests[i].nlh.nlmsg_len)
+      if (!filled || request->nlh.nlmsg_len > sizeof (*request) ||
+          NLMSG_ALIGN (request->nlh.nlmsg_len) != request->nlh.nlmsg_len)
         {
           for (u32 j = 0; j < count; ++j)
             product_root_nfqueue_finish_completion (&work[j],
               PRODUCT_VERDICT_FAILED_DEFINITE, -1, EINVAL);
           return;
         }
-#if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 2
-      vectors[i] = (struct iovec) { &requests[i], requests[i].nlh.nlmsg_len };
-      messages[i].msg_hdr.msg_name = &kernel;
-      messages[i].msg_hdr.msg_namelen = sizeof (kernel);
-      messages[i].msg_hdr.msg_iov = &vectors[i];
-      messages[i].msg_hdr.msg_iovlen = 1;
+#if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 3
+      bytes += request->nlh.nlmsg_len;
+      mixed |= work[i].verdict != work[0].verdict;
+#elif SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 2
+      vectors[i] = (struct iovec) { request, request->nlh.nlmsg_len };
+      messages[i] = (struct mmsghdr) {
+        .msg_hdr = { .msg_name = &kernel, .msg_namelen = sizeof (kernel),
+                     .msg_iov = &vectors[i], .msg_iovlen = 1 },
+      };
 #endif
     }
-#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
-  if (lane->verdict_id_fault_next && !lane->verdict_id_probe_expired &&
-      !lane->identity_losses && !lane->reserve_losses && !lane->receive_overruns && count >= 3)
-    {
-      u32 at = count / 2;
-      u32 original_id = work[at].pending->completion.obligation.packet_id;
-      /* Only a newly created diagnostic generation with IDs far below wrap
-       * can arm this CLI probe. The original obligation remains unchanged. */
-      int filled = product_nfqueue_fill_verdict (&requests[at], lane->queue_id,
-        UINT32_MAX, work[at].verdict, work[at].set_mark, work[at].mark);
-      ASSERT (filled);
-      lane->verdict_id_fault_next = 0;
-      fprintf (stderr, "s297 event=verdict_id_fault generation=%llu lane=%u original=%u wire=%u position=%u count=%u\n",
-        (unsigned long long) lane->generation, lane->lane_index, original_id,
-        UINT32_MAX, at, count);
-    }
-#endif
 #if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 1
   /* Same prepared window and flush time as the other senders. */
   for (u32 i = 0; i < count; ++i)
@@ -1621,17 +1636,10 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
    * Native submit success does not confirm every NFQ handler or delivery.
    * In this kernel-port-0 path negative sendto returns precede dispatch;
    * an unexpected short return has no reliable per-ID successful prefix. */
-  u8 packed[sizeof (requests)]; size_t bytes = 0;
-  for (u32 i = 0; i < count; ++i) {
-    size_t length = requests[i].nlh.nlmsg_len;
-    clib_memcpy_fast (packed + bytes, &requests[i], length); bytes += length;
-  }
   lane->graph_packed_calls++;
   lane->graph_packed_requested += count;
   lane->graph_packed_max_messages = clib_max (lane->graph_packed_max_messages, count);
-  for (u32 i = 1; i < count; ++i)
-    if (work[i].verdict != work[0].verdict)
-      { lane->graph_packed_mixed_calls++; break; }
+  lane->graph_packed_mixed_calls += mixed;
   errno = 0;
   ssize_t sent = sendto (lane->fd, packed, bytes, work[0].send_flags,
     (struct sockaddr *) &kernel, sizeof (kernel));
@@ -1690,15 +1698,17 @@ product_root_nfqueue_complete_batch_from_graph (vlib_main_t *vm,
     {
       if (completions[i].obligation.kind != PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
         continue;
-      product_root_verdict_work_t next;
-      if (!product_root_nfqueue_prepare_completion (vm, indices[i], &completions[i], &next))
+      product_root_verdict_work_t *next = &work[n_work];
+      if (!product_root_nfqueue_prepare_completion (vm, indices[i], &completions[i], next))
         continue;
-      if (n_work && (work[0].lane != next.lane || work[0].send_flags != next.send_flags))
+      /* Preserve origin order: only a lane or syscall flag change splits a run. */
+      if (n_work && (work[0].lane != next->lane || work[0].send_flags != next->send_flags))
         {
           product_root_nfqueue_send_verdict_window (work, n_work);
+          work[0] = *next;
           n_work = 0;
         }
-      work[n_work++] = next;
+      ++n_work;
       returned[i] = 1;
     }
   if (n_work) product_root_nfqueue_send_verdict_window (work, n_work);
@@ -1827,14 +1837,63 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
     return 0;
 
   lane->read_callbacks++;
-  for (u32 budget = 0; budget < lane->read_budget; budget++)
+  struct mmsghdr msgs[PRODUCT_ROOT_NFQUEUE_READ_BUDGET];
+  struct iovec iovs[PRODUCT_ROOT_NFQUEUE_READ_BUDGET];
+  u16 slots[PRODUCT_ROOT_NFQUEUE_READ_BUDGET];
+  const u32 data_size = vlib_buffer_get_default_data_size (vm);
+  u32 limit = clib_min (lane->read_budget, PRODUCT_ROOT_NFQUEUE_READ_BUDGET);
+  u32 want = limit, n_prep = 0;
+  int saved_errno;
+  const char *operation = "recv";
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  /* The listener fixture must not dequeue anything beyond its first submit. */
+  if (lane->listener_fault_after_submit) want = 0;
+#endif
+#if defined(recv) && !defined(recvmmsg)
+  /* A scalar-only interposed socket must not be bypassed with a real fd. */
+  want = 0;
+#endif
+  for (; n_prep < want; ++n_prep)
+    {
+      u16 slot = product_root_receive_pool_take (
+        &lane->receive_pool, lane->generation, 0);
+      if (slot == PRODUCT_ROOT_RECEIVE_NONE) break;
+      slots[n_prep] = slot;
+      vlib_buffer_t *buffer = vlib_get_buffer (vm, lane->receive_pool.buffers[slot]);
+      if (PREDICT_FALSE (buffer->ref_count != 1
+                         || (buffer->flags & VLIB_BUFFER_NEXT_PRESENT)))
+        clib_panic ("Root receive buffer is not exclusively returned");
+      /* A returned buffer still points at the previous payload. Receive at
+       * the fresh template's zero offset, not that stale current_data. */
+      iovs[n_prep] = (struct iovec) { .iov_base = buffer->data, .iov_len = data_size };
+      msgs[n_prep] = (struct mmsghdr) {
+        .msg_hdr = { .msg_iov = &iovs[n_prep], .msg_iovlen = 1 },
+      };
+    }
+  if (n_prep)
+    {
+      lane->recv_calls++;
+      int got = recvmmsg ((int) file->file_descriptor, msgs, n_prep,
+                          MSG_DONTWAIT | MSG_TRUNC, NULL);
+      saved_errno = got < 0 ? errno : 0;
+      limit = got > 0 ? (u32) got : 0;
+      /* Undo unused loans in reverse order to restore the pool's free stack. */
+      for (u32 i = n_prep; i > limit; --i)
+        {
+          u16 slot = slots[i - 1];
+          product_root_nfqueue_return_receive (lane, slot, lane->receive_pool.buffers[slot]);
+        }
+      if (got < 0) goto receive_error;
+      lane->receive_datagrams += limit;
+    }
+
+  for (u32 budget = 0; budget < limit; budget++)
     {
       u32 buffer_index;
       u16 receive_slot;
       int reserve_buffer = 0;
       vlib_buffer_t *buffer;
       u8 *base;
-      u32 data_size;
       ssize_t received;
       product_root_nfqueue_packet_t packet;
       product_platform_packet_facts_t platform;
@@ -1845,7 +1904,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       int submitted;
 #endif
 
-      receive_slot = product_root_receive_pool_take (
+      receive_slot = n_prep ? slots[budget] : product_root_receive_pool_take (
         &lane->receive_pool, lane->generation, 0);
       if (receive_slot == PRODUCT_ROOT_RECEIVE_NONE)
         {
@@ -1863,23 +1922,9 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           received = recv (lane->fd, 0, 0, MSG_DONTWAIT | MSG_TRUNC);
           if (received < 0)
             {
-              int saved_errno = errno;
-              if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) lane->recv_eagain++;
-              else if (saved_errno == EINTR) lane->recv_eintr++;
-              else if (saved_errno == ENOBUFS) lane->recv_enobufs++;
-              if (product_root_nfqueue_transient_errno (saved_errno))
-                {
-                  if (saved_errno == ENOBUFS) lane->receive_overruns++;
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-                  product_root_input_batch_flush (vm, nm, lane, &batch);
-#endif
-                  return 0;
-                }
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-              product_root_input_batch_flush (vm, nm, lane, &batch);
-#endif
-              product_root_nfqueue_mark_lane_fault (nm, lane, "discard", saved_errno);
-              return clib_error_return_unix (0, "Root NFQUEUE discard");
+              saved_errno = errno;
+              operation = "discard";
+              goto receive_error;
             }
           lane->receive_datagrams++;
           lane->reserve_losses++;
@@ -1891,41 +1936,33 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         }
       buffer_index = lane->receive_pool.buffers[receive_slot];
       buffer = vlib_get_buffer (vm, buffer_index);
-      if (PREDICT_FALSE (buffer->ref_count != 1
-                        || (buffer->flags & VLIB_BUFFER_NEXT_PRESENT)))
+      if (!n_prep && PREDICT_FALSE (buffer->ref_count != 1
+                                   || (buffer->flags & VLIB_BUFFER_NEXT_PRESENT)))
         clib_panic ("Root receive buffer is not exclusively returned");
       buffer->template = vlib_get_buffer_pool (vm, buffer->buffer_pool_index)->buffer_template;
+      buffer->current_data = 0;
       buffer->trace_handle = buffer->total_length_not_including_first_buffer = 0;
       clib_memset (buffer->opaque2, 0, sizeof (buffer->opaque2));
       base = vlib_buffer_get_current (buffer);
-      data_size = vlib_buffer_get_default_data_size (vm);
-      lane->recv_calls++;
-      received = recv ((int) file->file_descriptor, base, data_size,
-                       MSG_DONTWAIT | MSG_TRUNC);
-      if (received < 0)
+      if (n_prep)
+        received = msgs[budget].msg_len;
+      else
         {
-          int saved_errno = errno;
-          if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) lane->recv_eagain++;
-          else if (saved_errno == EINTR) lane->recv_eintr++;
-          else if (saved_errno == ENOBUFS) lane->recv_enobufs++;
-          product_root_nfqueue_return_receive (lane, receive_slot, buffer_index);
-          if (product_root_nfqueue_transient_errno (saved_errno))
+          lane->recv_calls++;
+          received = recv ((int) file->file_descriptor, base, data_size,
+                           MSG_DONTWAIT | MSG_TRUNC);
+          if (received < 0)
             {
-              if (saved_errno == ENOBUFS) lane->receive_overruns++;
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-              product_root_input_batch_flush (vm, nm, lane, &batch);
-#endif
-              return 0;
+              saved_errno = errno;
+              product_root_nfqueue_return_receive (lane, receive_slot, buffer_index);
+              goto receive_error;
             }
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-          product_root_input_batch_flush (vm, nm, lane, &batch);
-#endif
-          product_root_nfqueue_mark_lane_fault (nm, lane, "recv", saved_errno);
-          return clib_error_return_unix (0, "Root NFQUEUE recv");
+          lane->receive_datagrams++;
         }
-      lane->receive_datagrams++;
       u32 visible = (u32) clib_min (received, (ssize_t) data_size);
-      if (received <= (ssize_t) data_size &&
+      int truncated = received > (ssize_t) data_size ||
+        (n_prep && (msgs[budget].msg_hdr.msg_flags & MSG_TRUNC));
+      if (!truncated &&
           product_root_nfqueue_consume_control (lane, base, visible))
         {
           product_root_nfqueue_return_receive (lane, receive_slot, buffer_index);
@@ -1951,7 +1988,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         && NFNL_SUBSYS_ID (nlh->nlmsg_type) == NFNL_SUBSYS_QUEUE
         && NFNL_MSG_TYPE (nlh->nlmsg_type) == NFQNL_MSG_PACKET
         && ntohs (((struct nfgenmsg *) NLMSG_DATA (nlh))->res_id) == lane->queue_id;
-      if (reserve_buffer || !single_packet || received > (ssize_t) data_size
+      if (reserve_buffer || !single_packet || truncated
           || !product_root_nfqueue_parse_packet (base, visible, &packet)
           || !product_root_nfqueue_capture_complete (&packet))
         {
@@ -2216,6 +2253,22 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
   product_root_input_batch_flush (vm, nm, lane, &batch);
 #endif
   return 0;
+
+receive_error:
+  if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) lane->recv_eagain++;
+  else if (saved_errno == EINTR) lane->recv_eintr++;
+  else if (saved_errno == ENOBUFS)
+    {
+      lane->recv_enobufs++;
+      lane->receive_overruns++;
+    }
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  product_root_input_batch_flush (vm, nm, lane, &batch);
+#endif
+  if (product_root_nfqueue_transient_errno (saved_errno)) return 0;
+  product_root_nfqueue_mark_lane_fault (nm, lane, operation, saved_errno);
+  errno = saved_errno;
+  return clib_error_return_unix (0, "Root NFQUEUE %s", operation);
 }
 
 static clib_error_t *
@@ -2484,8 +2537,8 @@ product_root_nfqueue_apply_maxlen (product_root_nfqueue_lane_t *lane, u32 maxlen
     u8 bytes[NLMSG_SPACE (sizeof (struct nfgenmsg)) + NFA_SPACE (sizeof (u32))];
     struct nlmsghdr nlh;
   } request;
-  product_nfnl_fill_header (&request.nlh, sizeof (request), NFQNL_MSG_CONFIG, lane->queue_id);
-  request.nlh.nlmsg_seq = UINT32_C (0xffff0000) | lane->queue_id;
+  product_nfnl_fill_header (&request.nlh, NFQNL_MSG_CONFIG, lane->queue_id,
+                            NLM_F_REQUEST | NLM_F_ACK, UINT32_C (0xffff0000) | lane->queue_id);
   u32 value = htonl (maxlen);
   if (!product_nfnl_addattr (&request.nlh, sizeof (request), NFQA_CFG_QUEUE_MAXLEN,
                             &value, sizeof (value)))

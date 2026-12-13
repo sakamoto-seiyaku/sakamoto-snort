@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-/* Build target sakamoto-v3-datapath-bench in a Release host tree. One owner,
- * preassigned packet facts, no VPP scheduler, sockets or observation export.
+/* Build target sakamoto-v3-datapath-bench in a Release host tree. Flow cases
+ * use one owner and preassigned facts; the final case measures ingress itself.
+ * No VPP scheduler, sockets or observation export.
  * The steady loop uses the same feature projection as product_observation_observed. */
 #define _POSIX_C_SOURCE 200809L
 #include "product_dns.h"
@@ -341,6 +342,84 @@ policy_and_domains (unsigned count)
   return sum;
 }
 
+static _Alignas (64) struct {
+  uint8_t wire[60];
+  uint32_t length;
+} frames[FLOWS];
+static const product_worker_layout_t parse_layout = { .worker_count = 4, .hash_seed = SEED };
+
+static void
+prepare_frames (void)
+{
+  /* Equal IPv4/IPv6 x TCP/UDP populations, both endpoint orderings.
+   * Build the wire headers once, outside the timed loop. */
+  for (unsigned i = 0; i < FLOWS; ++i) {
+    unsigned ipv6 = i & 1, tcp = i & 2, reverse = i & 4;
+    unsigned l3 = ipv6 ? 40 : 20, l4 = tcp ? 20 : 8;
+    uint8_t proto = tcp ? 6 : 17;
+    uint8_t *ip = frames[i].wire, *transport = ip + l3;
+    frames[i].length = l3 + l4;
+    if (ipv6) {
+      ip[0] = 0x60;
+      ip[5] = l4;
+      ip[6] = proto;
+      ip[7] = 64;
+      ip[8] = ip[24] = 0xfd;
+      ip[23] = reverse ? 2 : 1;
+      ip[39] = reverse ? 1 : 2;
+    } else {
+      ip[0] = 0x45;
+      ip[3] = l3 + l4;
+      ip[8] = 64;
+      ip[9] = proto;
+      ip[12] = ip[16] = 10;
+      ip[15] = reverse ? 2 : 1;
+      ip[19] = reverse ? 1 : 2;
+    }
+    uint16_t client = 42000 + i, server = tcp ? 443 : 53;
+    uint16_t source = reverse ? server : client, destination = reverse ? client : server;
+    transport[0] = source >> 8;
+    transport[1] = (uint8_t) source;
+    transport[2] = destination >> 8;
+    transport[3] = (uint8_t) destination;
+    if (tcp) {
+      transport[12] = 0x50;
+      transport[13] = 0x10;
+      transport[14] = transport[15] = 0xff;
+    } else {
+      transport[5] = l4;
+    }
+    product_packet_ingress_t ingress = {
+      .data = ip, .length = frames[i].length, .origin_obligation_id = i + 1
+    };
+    product_packet_lease_t lease;
+    CHECK (product_packet_admit (&parse_layout, &ingress, &lease) == PRODUCT_PACKET_OK);
+    CHECK (lease.facts.ip_family == (ipv6 ? 6 : 4) && lease.facts.protocol == proto
+           && lease.facts.l4_status == PRODUCT_PACKET_L4_COMPLETE
+           && lease.facts.source_port == source && lease.facts.destination_port == destination
+           && lease.assignment.valid && lease.assignment.key.kind == PRODUCT_OWNER_KEY_L4_PORTS
+           && lease.assignment.source_is_a == !reverse
+           && lease.assignment.execution_owner < parse_layout.worker_count);
+  }
+}
+
+static uint64_t
+packet_parse_and_owner (unsigned count)
+{
+  product_packet_ingress_t ingress = {0};
+  uint64_t sum = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    unsigned index = order[i % FLOWS];
+    ingress.data = frames[index].wire;
+    ingress.length = frames[index].length;
+    ingress.origin_obligation_id = index + 1;
+    product_packet_lease_t lease;
+    CHECK (product_packet_admit (&parse_layout, &ingress, &lease) == PRODUCT_PACKET_OK);
+    sum += lease.assignment.canonical_hash + lease.assignment.execution_owner + lease.facts.packet_length;
+  }
+  return sum;
+}
+
 int
 main (void)
 {
@@ -379,6 +458,8 @@ main (void)
   CHECK (cache.misses == 1 && cache.hits == WARMUP + SAMPLES * 128 * FLOWS - 1);
   product_domains_destroy (domains);
   measure ("svi_mix", svi_mix, 128 * FLOWS, "pkt", "Mpps", 1e3);
+  prepare_frames ();
+  measure ("packet_parse_and_owner", packet_parse_and_owner, 128 * FLOWS, "pkt", "Mpps", 1e3);
   puts ("\n}");
   return 0;
 }

@@ -100,19 +100,23 @@ length_bucket (unsigned length)
 }
 
 static inline uint64_t
-prune_lane0 (const index_t *t, const uint8_t keys[6], unsigned side,
-             unsigned bucket, unsigned sport, unsigned dport)
+prune_lane0 (const index_t *t, const uint8_t *p, unsigned n,
+             unsigned sport, unsigned dport)
 {
+  /* Selecting t already enforces the transport. Every rule admits both
+   * directions, so neither the direction row nor key 0 can remove a bit. */
   uint64_t bits = (t->port[sport & 15].lane[0] | t->port[dport & 15].lane[0])
-                & t->direction[side].lane[0] & t->length[bucket].lane[0];
-  bits &= t->nibble[0][0][keys[0] & 15].lane[0] & t->nibble[0][1][keys[0] >> 4].lane[0];
-  bits &= t->nibble[1][0][keys[1] & 15].lane[0] & t->nibble[1][1][keys[1] >> 4].lane[0];
+                & t->length[length_bucket (n)].lane[0];
+  bits &= t->nibble[1][0][p[0] & 15].lane[0] & t->nibble[1][1][p[0] >> 4].lane[0];
   if (!bits) return 0;
-  bits &= t->nibble[2][0][keys[2] & 15].lane[0] & t->nibble[2][1][keys[2] >> 4].lane[0];
-  bits &= t->nibble[3][0][keys[3] & 15].lane[0] & t->nibble[3][1][keys[3] >> 4].lane[0];
+  /* Only SOCKS5 and FTP data can survive buckets 0 and 1. Both have
+   * wildcard suffixes and tails; the caller checks their exact minima. */
+  if (n < 4) return bits;
+  bits &= t->nibble[2][0][p[1] & 15].lane[0] & t->nibble[2][1][p[1] >> 4].lane[0];
+  bits &= t->nibble[3][0][p[2] & 15].lane[0] & t->nibble[3][1][p[2] >> 4].lane[0];
   if (!bits) return 0;
-  bits &= t->nibble[4][0][keys[4] & 15].lane[0] & t->nibble[4][1][keys[4] >> 4].lane[0];
-  bits &= t->nibble[5][0][keys[5] & 15].lane[0] & t->nibble[5][1][keys[5] >> 4].lane[0];
+  bits &= t->nibble[4][0][p[3] & 15].lane[0] & t->nibble[4][1][p[3] >> 4].lane[0];
+  bits &= t->nibble[5][0][p[n-1] & 15].lane[0] & t->nibble[5][1][p[n-1] >> 4].lane[0];
   return bits;
 }
 
@@ -173,6 +177,22 @@ static mask_t (*prune) (const index_t *, const uint8_t *, unsigned, unsigned,
 #define prune prune_baseline
 #endif
 
+/* Compile necessary command initials into the existing first-byte rows.
+ * The nibble cross product is deliberately a superset; only the verifier
+ * decides whether a line is a command, reply or pending exchange. */
+static const char *
+command_initials (unsigned id)
+{
+  switch (id) {
+  case 1007: return "12345EeHh";          /* SMTP replies, EHLO, HELO */
+  case 1008: return "2AaEeFfPpRrSsUu";   /* FTP banner or command */
+  case 2014: return "adgrsv";             /* memcached */
+  case 2016: return ":JjNnPp";            /* IRC prefix or command */
+  case 2018: return "+-AaCcSsUu";         /* POP3 */
+  default: return NULL;
+  }
+}
+
 int
 product_svi_init (void)
 {
@@ -199,6 +219,16 @@ product_svi_init (void)
         unsigned shift = key > 0 && key < 5 ? (4 - key) * 8 : 0;
         uint8_t value = key == 0 ? proto << 1 : key == 5 ? (unsigned)r->tail : r->prefix >> shift;
         uint8_t mask = key == 0 ? 0xfe : key == 5 ? (r->tail < 0 ? 0 : 255) : r->mask >> shift;
+        const char *initials = key == 1 ? command_initials (r->id) : NULL;
+        if (initials) {
+          for (; *initials; ++initials) {
+            unsigned c = (unsigned char) *initials;
+            if ((c ^ value) & mask) continue;
+            include_slot (&table->nibble[key][0][c & 15], i);
+            include_slot (&table->nibble[key][1][c >> 4], i);
+          }
+          continue;
+        }
         for (unsigned h = 0; h < 2; ++h)
           for (unsigned v = 0; v < 16; ++v)
             if ((((value >> (4*h)) ^ v) & (mask >> (4*h)) & 15) == 0)
@@ -259,7 +289,8 @@ sk_verify_result_t
 product_svi_identify (const uint8_t *p, uint16_t n, uint16_t sport, uint16_t dport,
                       uint8_t proto, uint8_t side, uint16_t context)
 {
-  if (!p || !n || side > 1 || (proto != TCP && proto != UDP))
+  if (!n || !p) return (sk_verify_result_t){0};
+  if (side > 1 || (proto != TCP && proto != UDP))
     return (sk_verify_result_t){0};
   uint16_t flags = (proto == UDP ? SVI_UDP : 0) | (context & SVI_FTP_CONTROL);
   sk_verify_job_t job = { p, n, flags, sport, dport };
@@ -269,12 +300,15 @@ product_svi_identify (const uint8_t *p, uint16_t n, uint16_t sport, uint16_t dpo
   if (proto == TCP) {
     switch (p[0]) {
     case 22:
-      if (n >= 9) id = sport == 990 || dport == 990 ? 1010 : 1003;
+      if (n >= 9 && p[1] == 3 && p[2] <= 3) id = sport == 990 || dport == 990 ? 1010 : 1003;
       break;
     case 'S':
-      if (n >= 11) id = 1005;
+      if (n >= 11 && p[1] == 'S' && p[2] == 'H' && p[3] == '-') id = 1005;
       break;
-    case 'G': case 'P': case 'D': case 'H': case 'C': case 'O': case 'T':
+    case 'P':
+      if (n >= 14 && (p[1] == 'O' || p[1] == 'U' || p[1] == 'A')) id = 1002;
+      break;
+    case 'G': case 'D': case 'H': case 'C': case 'O': case 'T':
       if (n >= 14) id = 1002;
       break;
     }
@@ -287,7 +321,10 @@ product_svi_identify (const uint8_t *p, uint16_t n, uint16_t sport, uint16_t dpo
       job.candidate_id = flags | 1003;
       r = svi_verify_one (&job);
     }
-    if (id == 1002 && r.status && n >= 40 && (p[0]=='G' || p[0]=='H')) {
+    /* A verified HTTP line can upgrade only on GET or a 101 response. */
+    if (id == 1002 && r.status && n >= 40 &&
+        (p[0] == 'G' || (p[0] == 'H' && p[1] == 'T' &&
+                         p[9] == '1' && p[10] == '0' && p[11] == '1'))) {
       job.candidate_id = flags | 2023;
       sk_verify_result_t ws = svi_verify_one (&job);
       if (ws.status) return ws;
@@ -300,15 +337,12 @@ product_svi_identify (const uint8_t *p, uint16_t n, uint16_t sport, uint16_t dpo
     sk_verify_result_t r = svi_verify_one (&job);
     if (r.status) return r;
   }
-  uint8_t keys[6] = { (uint8_t)((proto << 1) | side), p[0],
-    n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0, p[n-1] };
   job.candidate_id = flags;
   /* The current catalog fits one lane (SLOTS <= 64). Inline single-lane
    * pruning avoids indirect-call and AVX-256 transition overhead while
    * keeping the 4-lane AVX2/NEON path ready when SLOTS > 64. */
   if (SLOTS <= 64) {
-    uint64_t bits = prune_lane0 (&tables[proto == UDP], keys, side,
-                                 length_bucket (n), sport, dport);
+    uint64_t bits = prune_lane0 (&tables[proto == UDP], p, n, sport, dport);
     if (!bits) return (sk_verify_result_t){0};
     if (!(bits & (bits - 1))) {
       const rule_t *rule = &rules[first_slot (bits)];
@@ -319,6 +353,8 @@ product_svi_identify (const uint8_t *p, uint16_t n, uint16_t sport, uint16_t dpo
     mask_t candidates = { .lane = { bits, 0, 0, 0 } };
     return verify_slots (job, candidates);
   }
+  uint8_t keys[6] = { (uint8_t)((proto << 1) | side), p[0],
+    n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0, p[n-1] };
   return verify_slots (job, prune (&tables[proto == UDP], keys, side,
                                    length_bucket (n), sport, dport));
 }

@@ -761,9 +761,9 @@ product_metadata_load (const vlib_buffer_t *buffer,
                        product_buffer_metadata_t *metadata)
 {
   clib_memcpy_fast (metadata, buffer->opaque2, PRODUCT_PACKET_METADATA_BYTES);
-  clib_memcpy_fast (&metadata->origin_obligation_id, buffer->opaque, sizeof (u64));
   product_buffer_platform_metadata_t platform;
   clib_memcpy_fast (&platform, buffer->opaque, sizeof (platform));
+  metadata->origin_obligation_id = platform.obligation.token;
   metadata->generation = platform.obligation.queue_generation;
 }
 
@@ -816,14 +816,17 @@ product_packet_graph_get_platform_facts (const vlib_buffer_t *buffer,
   product_buffer_platform_metadata_t metadata;
   if (!platform)
     return 0;
+  if (buffer && generation)
+    {
+      clib_memcpy_fast (&metadata, buffer->opaque, sizeof (metadata));
+      if (metadata.obligation.queue_generation == generation)
+        {
+          *platform = metadata.platform;
+          return 1;
+        }
+    }
   product_packet_graph_platform_facts_unknown (platform);
-  if (!buffer || !generation)
-    return 0;
-  clib_memcpy_fast (&metadata, buffer->opaque, sizeof (metadata));
-  if (metadata.obligation.queue_generation != generation)
-    return 0;
-  *platform = metadata.platform;
-  return 1;
+  return 0;
 }
 
 static u8
@@ -1392,11 +1395,21 @@ VLIB_NODE_FN (product_packet_admit_node)
   u32 *from = vlib_frame_vector_args (frame);
   u32 index;
 
+  const u16 logical_worker = (u16) vlib_get_worker_index (vm->thread_index);
+  const product_worker_layout_t layout = {
+    .worker_count = product_packet_graph_worker_count (),
+    .hash_seed = PRODUCT_GRAPH_HASH_SEED,
+  };
+  product_packet_ingress_t ingress = {
+    .current_worker = logical_worker,
+    .io_only_worker = product_packet_graph_io_only_ingress (logical_worker),
+  };
   PRODUCT_EVIDENCE_ADD (admit_vectors, frame->n_vectors);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
-  product_primary_batch_t primary = {0};
+  product_primary_batch_t primary;
+  primary.count = 0;
   product_admit_prepared_t prepared[PRODUCT_PACKET_PREPARE_SIZE];
   product_packet_batch_counters (vm)->admit_frames++;
   product_packet_batch_counters (vm)->admit_vectors += frame->n_vectors;
@@ -1409,47 +1422,42 @@ VLIB_NODE_FN (product_packet_admit_node)
       vlib_buffer_t *buffer = buffers[index];
       if (index % PRODUCT_PACKET_PREPARE_SIZE == 0)
         {
-          for (u32 k = 0; k < PRODUCT_PACKET_PREPARE_SIZE; ++k)
+          /* The window itself prefetches the remaining packets two ahead. */
+          for (u32 k = 0; k < 2; ++k)
             product_batch_prefetch_buffer (buffers,
               index + PRODUCT_PACKET_PREPARE_SIZE + k, frame->n_vectors, 1);
           product_admit_prepare_window (vm, buffers, index,
-            clib_min (PRODUCT_PACKET_PREPARE_SIZE, frame->n_vectors - index), prepared);
+            clib_min (PRODUCT_PACKET_PREPARE_SIZE, frame->n_vectors - index),
+            prepared, &layout, &ingress);
         }
       product_admit_prepared_t *item = &prepared[index % PRODUCT_PACKET_PREPARE_SIZE];
-#else
-      vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
-#endif
-      product_buffer_metadata_t initial_metadata;
-      product_buffer_metadata_t metadata;
-      product_packet_lease_t lease;
-      u16 logical_worker = (u16) vlib_get_worker_index (vm->thread_index);
-      product_packet_ingress_t ingress;
-      product_worker_layout_t layout = {
-        .worker_count = product_packet_graph_worker_count (),
-        .hash_seed = PRODUCT_GRAPH_HASH_SEED,
-      };
-
-      product_metadata_load (buffer, &initial_metadata);
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      if (item->fragment)
+      const product_buffer_metadata_t *initial = &item->metadata;
+      product_packet_lease_t *lease = &item->lease;
+      if (PREDICT_FALSE (item->fragment))
         {
           product_primary_batch_flush (vm, node, &primary);
-          if (product_fragment_dispatch (vm, node, buffer_index, &initial_metadata))
+          if (product_fragment_dispatch (vm, node, buffer_index, initial))
             continue;
         }
 #else
-      if (product_fragment_dispatch (vm, node, buffer_index, &initial_metadata))
+      vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
+      product_buffer_metadata_t initial_metadata;
+      const product_buffer_metadata_t *initial = &initial_metadata;
+      product_packet_lease_t local_lease;
+      product_packet_lease_t *lease = &local_lease;
+      product_metadata_load (buffer, &initial_metadata);
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+      if (PREDICT_FALSE (product_packet_may_be_fragment (
+            vlib_buffer_get_current (buffer), buffer->current_length)) &&
+          product_fragment_dispatch (vm, node, buffer_index, initial))
         continue;
-#endif
-#endif
-#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#else
       if (!clib_atomic_load_acq_n (&graph->accepting))
         {
           vlib_buffer_free (vm, &buffer_index, 1);
           continue;
         }
-      if (initial_metadata.generation != graph->generation)
+      if (initial->generation != graph->generation)
         {
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
           PRODUCT_EVIDENCE_ADD (stale_events_rejected, 1);
@@ -1469,39 +1477,34 @@ VLIB_NODE_FN (product_packet_admit_node)
       clib_atomic_fetch_add_relax (&graph->lifecycle_obligations, 1);
       clib_atomic_fetch_add_relax (&graph->lifecycle_buffers, 1);
 #endif
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      (void) ingress; (void) logical_worker; (void) layout;
-      lease = item->lease;
-#else
-      clib_memset (&ingress, 0, sizeof (ingress));
-      ingress.data = vlib_buffer_get_current (buffer);
-      ingress.length = buffer->current_length;
-      ingress.current_worker = logical_worker;
-      ingress.io_only_worker = product_packet_graph_io_only_ingress (logical_worker);
-      ingress.origin_obligation_id = initial_metadata.origin_obligation_id;
-      if (!product_packet_graph_get_platform_facts (
-            buffer, initial_metadata.generation, &ingress.platform))
-        product_packet_graph_platform_facts_unknown (&ingress.platform);
-      clib_memset (&lease, 0, sizeof (lease));
 #endif
+      product_buffer_metadata_t metadata;
       product_packet_result_t admit_result;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      if (item->ordinary)
+        admit_result = item->result;
+      else
+#endif
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      if (initial_metadata.fragment_bundle_count)
+      if (initial->fragment_bundle_count)
         {
-          if (!product_lease_from_metadata (&initial_metadata, buffer, &lease))
+          if (!product_lease_from_metadata (initial, buffer, lease))
             clib_panic ("prepared fragment packet metadata changed before admission");
           admit_result = PRODUCT_PACKET_OK;
         }
       else
 #endif
         {
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-          ASSERT (item->ordinary);
-          admit_result = item->result;
-#else
-          admit_result = product_packet_admit (&layout, &ingress, &lease);
-#endif
+          ingress.data = vlib_buffer_get_current (buffer);
+          ingress.length = buffer->current_length;
+          ingress.origin_obligation_id = initial->origin_obligation_id;
+          product_packet_graph_get_platform_facts (
+            buffer, initial->generation, &ingress.platform);
+          admit_result = product_packet_admit (&layout, &ingress, lease);
         }
+      /* Argument validation can return before admission writes the lease. */
+      if (PREDICT_FALSE (admit_result == PRODUCT_PACKET_INVALID_ARGUMENT))
+        clib_memset (lease, 0, sizeof (*lease));
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (admit_result != PRODUCT_PACKET_OK)
         {
@@ -1519,32 +1522,32 @@ VLIB_NODE_FN (product_packet_admit_node)
       /* Every successfully parsed L3 packet uses the same assignment. Missing
        * typed transport facts remain unavailable to policy predicates. */
       if (admit_result == PRODUCT_PACKET_OK)
-        lease.policy_owner_ready = lease.distribution == PRODUCT_PACKET_DISTRIBUTION_LOCAL;
+        lease->policy_owner_ready = lease->distribution == PRODUCT_PACKET_DISTRIBUTION_LOCAL;
 #endif
-      product_metadata_from_lease (&metadata, &lease,
-                                   initial_metadata.generation, buffer);
+      product_metadata_from_lease (&metadata, lease,
+                                   initial->generation, buffer);
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      metadata.fragment_bundle_head = initial_metadata.fragment_bundle_head;
-      metadata.fragment_bundle_count = initial_metadata.fragment_bundle_count;
+      metadata.fragment_bundle_head = initial->fragment_bundle_head;
+      metadata.fragment_bundle_count = initial->fragment_bundle_count;
 #endif
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (vm->thread_index == vlib_get_worker_thread_index (1))
         metadata.state_bits |= PRODUCT_META_ADMIT_THREAD_2;
 #endif
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      metadata.state_bits |= initial_metadata.state_bits & PRODUCT_META_TRACE;
-      if (lease.policy_owner_ready)
+      metadata.state_bits |= initial->state_bits & PRODUCT_META_TRACE;
+      if (lease->policy_owner_ready)
         metadata.state_bits |= PRODUCT_META_POLICY_READY;
       if (admit_result != PRODUCT_PACKET_OK)
         metadata.state_bits &= ~PRODUCT_META_ADMITTED;
       if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
         {
-          product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "admit");
+          product_metadata_trace (vm, node, buffer, buffer_index, &metadata, lease, "admit");
           fprintf (stderr, "s203 event=admit source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu parse=1 assignment=%u owner=%u family=%u protocol=%u src_port=%u dst_port=%u intent=%u\n",
-            product_packet_evidence_source (&lease), node->node_index, vm->thread_index, logical_worker, buffer_index,
+            product_packet_evidence_source (lease), node->node_index, vm->thread_index, logical_worker, buffer_index,
             (unsigned long long)metadata.origin_obligation_id, (unsigned long long)metadata.generation,
-            lease.assignment.valid, lease.assignment.execution_owner, lease.facts.ip_family, lease.facts.protocol,
-            lease.facts.source_port, lease.facts.destination_port, lease.terminal_intent);
+            lease->assignment.valid, lease->assignment.execution_owner, lease->facts.ip_family, lease->facts.protocol,
+            lease->facts.source_port, lease->facts.destination_port, lease->terminal_intent);
         }
 #endif
       product_metadata_store (buffer, &metadata);
@@ -1553,8 +1556,8 @@ VLIB_NODE_FN (product_packet_admit_node)
                          metadata.origin_obligation_id);
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      if (lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE
-          && lease.distribution == PRODUCT_PACKET_DISTRIBUTION_PRIMARY_REMOTE)
+      if (lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
+          && lease->distribution == PRODUCT_PACKET_DISTRIBUTION_PRIMARY_REMOTE)
         {
           product_packet_processing_bypass_reason_t reason = PRODUCT_PACKET_BYPASS_NONE;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -1565,28 +1568,28 @@ VLIB_NODE_FN (product_packet_admit_node)
 #endif
             continue;
           /* Retained rejection still owns this buffer on arrival worker. */
-          if (product_packet_bypass_primary_capacity (&lease, reason) != PRODUCT_PACKET_OK)
+          if (product_packet_bypass_primary_capacity (lease, reason) != PRODUCT_PACKET_OK)
             {
-              lease.terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
-              lease.terminal_count = 1;
-              lease.runtime_drop_reason = PRODUCT_PACKET_DROP_PRIMARY_HANDOFF_CONGESTION;
+              lease->terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+              lease->terminal_count = 1;
+              lease->runtime_drop_reason = PRODUCT_PACKET_DROP_PRIMARY_HANDOFF_CONGESTION;
             }
-          product_metadata_set_terminal_intent (&metadata, lease.terminal_intent);
-          metadata.runtime_drop_reason = lease.runtime_drop_reason;
-          metadata.processing_bypass_reason = lease.processing_bypass_reason;
+          product_metadata_set_terminal_intent (&metadata, lease->terminal_intent);
+          metadata.runtime_drop_reason = lease->runtime_drop_reason;
+          metadata.processing_bypass_reason = lease->processing_bypass_reason;
           product_metadata_store (buffer, &metadata);
           if (metadata.state_bits & PRODUCT_META_TRACE)
             fprintf (stderr, "s210 event=primary_rejected thread=%u buffer=%u token=%llu generation=%llu owner=%u intent=%u reason=%u retained=1 policy_evaluated=0\n",
               vm->thread_index, buffer_index,
               (unsigned long long) metadata.origin_obligation_id,
               (unsigned long long) metadata.generation, metadata.expected_owner,
-              lease.terminal_intent, reason);
+              lease->terminal_intent, reason);
         }
       vlib_buffer_enqueue_to_single_next (vm, node, &buffer_index,
-        lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE
+        lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
           ? PRODUCT_ADMIT_NEXT_POLICY : PRODUCT_ADMIT_NEXT_TERMINAL, 1);
 #else
-      if (lease.distribution == PRODUCT_PACKET_DISTRIBUTION_LOCAL)
+      if (lease->distribution == PRODUCT_PACKET_DISTRIBUTION_LOCAL)
         {
           PRODUCT_EVIDENCE_ADD (local_packets, 1);
           vlib_buffer_enqueue_to_single_next (
@@ -1597,10 +1600,10 @@ VLIB_NODE_FN (product_packet_admit_node)
           PRODUCT_EVIDENCE_ADD (remote_packets, 1);
           if (!product_handoff_enqueue (
                 vm, node, graph, buffer_index, &metadata,
-                lease.assignment.execution_owner, PRODUCT_HANDOFF_PRIMARY))
+                lease->assignment.execution_owner, PRODUCT_HANDOFF_PRIMARY))
             {
               product_mark_handoff_rejected (
-                graph, vm, buffer_index, &metadata, &lease,
+                graph, vm, buffer_index, &metadata, lease,
                 PRODUCT_HANDOFF_PRIMARY);
               vlib_buffer_enqueue_to_single_next (
                 vm, node, &buffer_index, PRODUCT_ADMIT_NEXT_TERMINAL, 1);
@@ -1612,10 +1615,10 @@ VLIB_NODE_FN (product_packet_admit_node)
               PRODUCT_EVIDENCE_ADD (primary_enqueues, 1);
               maximum = clib_atomic_load_acq_n (
                 &graph->primary_enqueue_max_per_packet);
-              if (maximum < lease.primary_handoff_count)
+              if (maximum < lease->primary_handoff_count)
                 clib_atomic_store_rel_n (
                   &graph->primary_enqueue_max_per_packet,
-                  lease.primary_handoff_count);
+                  lease->primary_handoff_count);
 #endif
             }
         }
@@ -1798,14 +1801,13 @@ VLIB_NODE_FN (product_packet_policy_node)
   for (index = 0; index < frame->n_vectors; index++)
     {
       u32 buffer_index = from[index];
-      vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
       product_buffer_metadata_t metadata;
       product_packet_lease_t lease;
       product_packet_graph_policy_evaluation_t evaluation;
       product_packet_result_t policy_result;
 
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      buffer = buffers[index];
+      vlib_buffer_t *buffer = buffers[index];
       if (index % PRODUCT_POLICY_BATCH_SIZE == 0)
         {
           if (index)
@@ -1825,6 +1827,8 @@ VLIB_NODE_FN (product_packet_policy_node)
         frame->n_vectors, PRODUCT_FLOW_PREFETCH_BUCKET);
       product_batch_flow_prefetch (vm, buffers, index + 3,
         frame->n_vectors, PRODUCT_FLOW_PREFETCH_INDEX);
+#else
+      vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
 #endif
 
       product_metadata_load (buffer, &metadata);
@@ -1852,16 +1856,15 @@ VLIB_NODE_FN (product_packet_policy_node)
               (unsigned long long) metadata.generation, metadata.expected_owner,
               metadata.primary_handoff_count, metadata.corrective_handoff_count);
         }
-#endif
-      product_lease_from_metadata (&metadata, buffer, &lease);
-      if (!product_packet_graph_get_platform_facts (buffer, metadata.generation,
-                                                  &lease.platform))
-        product_packet_graph_platform_facts_unknown (&lease.platform);
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+      /* Successful projection already includes generation-checked platform
+       * facts. Only the invalid-span exit stops before that load. */
+      if (PREDICT_FALSE (!product_lease_from_metadata (&metadata, buffer, &lease)))
+        product_packet_graph_get_platform_facts (buffer, metadata.generation,
+                                                 &lease.platform);
       /* Evidence check at the actual policy receiver. An implementation
        * error drops here; it never runs another selector or corrective hop. */
       int delivery_error = 0;
-      if (metadata.state_bits & PRODUCT_META_TRACE)
+      if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
         {
           clib_atomic_fetch_add_relax (&graph->owner_delivery_checks, 1);
           delivery_error = metadata.expected_owner != vlib_get_worker_index (vm->thread_index);
@@ -1903,6 +1906,10 @@ VLIB_NODE_FN (product_packet_policy_node)
             );
         }
 #else
+      product_lease_from_metadata (&metadata, buffer, &lease);
+      if (!product_packet_graph_get_platform_facts (buffer, metadata.generation,
+                                                  &lease.platform))
+        product_packet_graph_platform_facts_unknown (&lease.platform);
       policy_result = product_packet_graph_policy_on_owner (
             vm, buffer_index, &lease, &evaluation,
             metadata.state_bits & PRODUCT_META_TRACE
@@ -2227,7 +2234,8 @@ VLIB_NODE_FN (product_packet_terminal_node)
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
-  product_completion_batch_t returns = {0};
+  product_completion_batch_t returns;
+  returns.count = 0;
   ASSERT (!product_completion_dispatch[vm->thread_index].active);
   product_completion_dispatch[vm->thread_index].active = &returns;
 #endif
@@ -2577,7 +2585,8 @@ VLIB_NODE_FN (product_packet_origin_completion_node)
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   (void) graph;
   vlib_buffer_t *buffers[PRODUCT_PACKET_BATCH_SIZE];
-  product_origin_reclaim_t reclaim = {0};
+  product_origin_reclaim_t reclaim;
+  reclaim.count = 0;
   product_packet_batch_counters (vm)->origin_frames++;
   product_packet_batch_counters (vm)->origin_vectors += frame->n_vectors;
 #endif
@@ -4957,7 +4966,10 @@ product_packet_graph_policy_on_owner (
   product_policy_snapshot_t snapshot;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   snapshot = *batch_snapshot;
-  product_l4_policy_prepared_query_t prepared_query = {0};
+  /* Only this flag is read before product_l4_policy_prepare initializes
+   * the query for the first eligible lookup. */
+  product_l4_policy_prepared_query_t prepared_query;
+  prepared_query.prepared = 0;
   snapshot.prepared_query = &prepared_query;
   product_packet_batch_counters (vm)->policy_packets++;
 #else

@@ -13,8 +13,22 @@ typedef struct {
 
 _Static_assert (offsetof (flow_slot_t, entry) == 0,
                 "FlowEntry address validation requires slot offset zero");
+_Static_assert (sizeof (product_canonical_owner_key_t) == 5 * sizeof (uint64_t),
+                "Flow lookup compares five words of typed key");
+
+/* Cache the effective deadline (including SNI), not just the tracker's.
+ * Comparisons stay in the heap; only moves need the slot's reverse index. */
+typedef struct {
+  uint64_t deadline_us;
+  uint32_t slot;
+  uint32_t reserved;
+} flow_timer_heap_entry_t;
+
+_Static_assert (sizeof (flow_timer_heap_entry_t) == 16,
+                "Flow timer heap requires 16-byte entries");
 
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+enum { FLOW_INDEX_ALIGNMENT = 64 };
 /* Immutable identity projection, initialized only from its owning entry.
  * The array position is the slot; next is only the linked hash chain. Free
  * slots keep using flow_slot_t.next, so an END cannot become a free slot. */
@@ -24,8 +38,6 @@ typedef struct {
   uint32_t next;
 } flow_index_t;
 
-_Static_assert (sizeof (product_canonical_owner_key_t) == 40,
-                "Compact Flow index requires the current typed key");
 _Static_assert (sizeof (flow_index_t) == 56,
                 "Account for every compact Flow index byte");
 #endif
@@ -34,7 +46,7 @@ struct product_flow_runtime {
   product_flow_runtime_snapshot_t stats;
   flow_slot_t *slots;
   uint32_t *buckets;
-  uint32_t *heap;
+  flow_timer_heap_entry_t *heap;
   uint32_t bucket_count;
   uint32_t free_head;
   uint64_t next_incarnation;
@@ -66,14 +78,29 @@ protocol_index (const product_owner_assignment_t *assignment)
     : assignment->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_TCP ? 0 : 1;
 }
 
-static int
+static inline int
 key_equal (const product_canonical_owner_key_t *a,
            const product_canonical_owner_key_t *b)
 {
+  /* The assignment may only be aligned for the key's 16-bit ports. */
+  uint64_t left[5], right[5];
+  memcpy (left, a, sizeof left);
+  memcpy (right, b, sizeof right);
+  if (!((left[0] ^ right[0]) | (left[1] ^ right[1]) | (left[2] ^ right[2])
+        | (left[3] ^ right[3]) | (left[4] ^ right[4])))
+    return 1;
+
+  /* A full-hash collision may differ only in an irrelevant query_class
+   * or reserved half-word. Compare the typed fields and all address bytes. */
   if (a->kind != b->kind || a->ip_family != b->ip_family
-      || a->protocol != b->protocol
-      || memcmp (a->address_a, b->address_a, 16)
-      || memcmp (a->address_b, b->address_b, 16))
+      || a->protocol != b->protocol)
+    return 0;
+  memcpy (left, a->address_a, 16);
+  memcpy (left + 2, a->address_b, 16);
+  memcpy (right, b->address_a, 16);
+  memcpy (right + 2, b->address_b, 16);
+  if ((left[0] ^ right[0]) | (left[1] ^ right[1])
+      | (left[2] ^ right[2]) | (left[3] ^ right[3]))
     return 0;
   if (a->kind == PRODUCT_OWNER_KEY_L4_PORTS)
     return a->transport.ports.a == b->transport.ports.a
@@ -162,10 +189,11 @@ product_flow_runtime_prefetch (
       if (slot != NO_SLOT)
         {
           const product_flow_entry_t *entry = &pool->slots[slot].entry;
-          prefetch_read (entry);
           prefetch_read (&entry->incarnation);
-          prefetch_read (&entry->deadline_us);
+          prefetch_read (&entry->side_packets);
           prefetch_read (&entry->protocol_state);
+          prefetch_read (&entry->sni.deadline_us);
+          prefetch_read (&entry->lpi.stop_reason);
         }
     }
   /* No lookup conclusion escapes this synchronous owner-local call. The
@@ -233,49 +261,65 @@ entry_protocol (const product_flow_entry_t *entry)
 static int
 timer_before (const product_flow_runtime_t *pool, uint32_t a, uint32_t b)
 {
-  uint64_t first = product_flow_scheduled_deadline (&pool->slots[a].entry);
-  uint64_t second = product_flow_scheduled_deadline (&pool->slots[b].entry);
-  return first < second || (first == second && a < b);
+  const flow_timer_heap_entry_t *first = &pool->heap[a];
+  const flow_timer_heap_entry_t *second = &pool->heap[b];
+  return first->deadline_us < second->deadline_us
+    || (first->deadline_us == second->deadline_us && first->slot < second->slot);
 }
 
 static void
 timer_swap (product_flow_runtime_t *pool, uint32_t a, uint32_t b)
 {
-  uint32_t slot = pool->heap[a];
+  flow_timer_heap_entry_t timer = pool->heap[a];
   pool->heap[a] = pool->heap[b];
-  pool->heap[b] = slot;
-  pool->slots[pool->heap[a]].entry.heap_position = a;
-  pool->slots[slot].entry.heap_position = b;
+  pool->heap[b] = timer;
+  pool->slots[pool->heap[a].slot].entry.heap_position = a;
+  pool->slots[timer.slot].entry.heap_position = b;
 }
 
 static void
 timer_reorder (product_flow_runtime_t *pool, uint32_t position)
 {
-  if (position && timer_before (pool, pool->heap[position],
-                               pool->heap[(position - 1) / 2]))
+  if (position && timer_before (pool, position, (position - 1) / 2))
     {
       do {
         uint32_t parent = (position - 1) / 2;
-        if (!timer_before (pool, pool->heap[position], pool->heap[parent]))
-          break;
         timer_swap (pool, position, parent);
         position = parent;
-      } while (position);
+      } while (position && timer_before (pool, position, (position - 1) / 2));
       return;
     }
   while (position < pool->stats.timer_entries / 2)
     {
       uint32_t child = position * 2 + 1;
-      if (child + 1 < pool->stats.timer_entries &&
-          timer_before (pool, pool->heap[child + 1], pool->heap[child]))
+      if (child + 1 < pool->stats.timer_entries && timer_before (pool, child + 1, child))
         child++;
-      if (!timer_before (pool, pool->heap[child], pool->heap[position]))
+      if (!timer_before (pool, child, position))
         break;
       timer_swap (pool, position, child);
       position = child;
     }
   /* For odd counts the last internal node has two children; for even counts
    * it has one. The condition above includes that single-child node. */
+}
+
+static void
+timer_update (product_flow_runtime_t *pool, uint32_t slot, product_flow_entry_t *entry)
+{
+  uint64_t scheduled = product_flow_scheduled_deadline (entry);
+  uint32_t position = entry->heap_position;
+  if (position == NO_SLOT)
+    {
+      position = pool->stats.timer_entries++;
+      entry->heap_position = position;
+    }
+  else if (pool->heap[position].deadline_us == scheduled)
+    return; /* An earlier SNI deadline can mask a tracker refresh. */
+
+  pool->heap[position] = (flow_timer_heap_entry_t) {
+    .deadline_us = scheduled, .slot = slot,
+  };
+  timer_reorder (pool, position);
 }
 
 static void
@@ -289,7 +333,7 @@ timer_remove (product_flow_runtime_t *pool, product_flow_entry_t *entry)
   if (position != last)
     {
       pool->heap[position] = pool->heap[last];
-      pool->slots[pool->heap[position]].entry.heap_position = position;
+      pool->slots[pool->heap[position].slot].entry.heap_position = position;
       timer_reorder (pool, position);
     }
 }
@@ -311,9 +355,16 @@ release_slot (product_flow_runtime_t *pool, uint32_t slot)
   memset (&pool->index[slot], 0, sizeof (pool->index[slot]));
   pool->index[slot].next = NO_SLOT;
 #endif
-  /* Only calloc and this final release publish free slots. The free list
-   * lives outside the entry, so every byte stays zero until allocation. */
-  memset (&old->entry, 0, sizeof (old->entry));
+  /* Normal END has already stopped SNI: that clears all TCP ranges and
+   * metadata, or the anchored QUIC / selected DTLS buffer. Only HTTP and
+   * SOCKS can take the zero union over afterwards. A linked administrative
+   * release bypasses END, so it must also clear any live reassembly. */
+  if (old->entry.linked)
+    memset (&old->entry, 0, sizeof (old->entry));
+  else if (product_flow_direct_target (&old->entry))
+    memset (&old->entry, 0, offsetof (product_flow_entry_t, http) + sizeof (old->entry.http));
+  else
+    memset (&old->entry, 0, offsetof (product_flow_entry_t, tcp_bytes));
   old->next = pool->free_head;
   pool->free_head = slot;
   --pool->stats.active_entries;
@@ -411,31 +462,25 @@ product_flow_runtime_set_deadline (
   product_flow_entry_t *entry = &pool->slots[slot].entry;
   if (!entry->linked)
     return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
-  uint64_t previous = product_flow_scheduled_deadline (entry);
-  if (!entry->deadline_us)
-    {
-      entry->heap_position = pool->stats.timer_entries++;
-      pool->heap[entry->heap_position] = slot;
-    }
   entry->deadline_us = deadline_us;
   entry->timeout_class = (uint8_t) timeout_class;
-  product_flow_reschedule_if_changed (pool, slot, entry, previous);
+  timer_update (pool, slot, entry);
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
 
 void
 product_flow_runtime_features_changed (product_flow_runtime_t *pool, uint32_t slot)
 {
-  product_flow_entry_t *entry=&pool->slots[slot].entry;
-  if(entry->deadline_us && entry->heap_position!=NO_SLOT)
-    timer_reorder(pool,entry->heap_position);
+  product_flow_entry_t *entry = &pool->slots[slot].entry;
+  if (entry->deadline_us && entry->heap_position != NO_SLOT)
+    timer_update (pool, slot, entry);
 }
 
 uint64_t
 product_flow_runtime_next_deadline (const product_flow_runtime_t *pool)
 {
   return pool && pool->stats.timer_entries
-    ? product_flow_scheduled_deadline (&pool->slots[pool->heap[0]].entry) : UINT64_MAX;
+    ? pool->heap[0].deadline_us : UINT64_MAX;
 }
 
 product_flow_entry_status_t
@@ -449,16 +494,17 @@ product_flow_runtime_run_due (product_flow_runtime_t *pool, uint64_t now_us,
   while (processed++ < budget && pool->stats.timer_entries &&
          product_flow_runtime_next_deadline (pool) <= now_us)
     {
-      uint32_t slot = pool->heap[0];
-      product_flow_entry_t *entry=&pool->slots[slot].entry;
-      if(entry->sni.deadline_us && entry->sni.deadline_us<=now_us
-         && entry->deadline_us>now_us) {
-        product_flow_sni_stop(entry,PRODUCT_SNI_TIMEOUT);
-        timer_reorder(pool,entry->heap_position);
-        continue;
-      }
+      uint32_t slot = pool->heap[0].slot;
+      product_flow_entry_t *entry = &pool->slots[slot].entry;
+      if (entry->sni.deadline_us && entry->sni.deadline_us <= now_us
+          && entry->deadline_us > now_us)
+        {
+          product_flow_sni_stop (entry, PRODUCT_SNI_TIMEOUT);
+          product_flow_runtime_features_changed (pool, slot);
+          continue;
+        }
       product_flow_entry_status_t status = product_flow_runtime_close (
-        pool, slot, pool->stats.generation, pool->slots[slot].entry.incarnation,
+        pool, slot, pool->stats.generation, entry->incarnation,
         PRODUCT_FLOW_END_EXPIRED);
       if (status != PRODUCT_FLOW_ENTRY_STATUS_OK)
         return status;
@@ -511,9 +557,17 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   uint32_t buckets = 1;
   while (buckets < capacity * 2)
     buckets <<= 1;
-  if ((uint64_t) capacity * sizeof (flow_slot_t) > SIZE_MAX
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      || (uint64_t) capacity * sizeof (flow_index_t) > SIZE_MAX
+  /* Preserve the compact index stride. Only round the allocation, as
+   * required by C11 aligned_alloc for non-multiple-of-eight capacities. */
+  uint64_t index_bytes = (uint64_t) capacity * sizeof (flow_index_t);
+  index_bytes = (index_bytes + FLOW_INDEX_ALIGNMENT - 1) / FLOW_INDEX_ALIGNMENT
+                * FLOW_INDEX_ALIGNMENT;
+#endif
+  if ((uint64_t) capacity * sizeof (flow_slot_t) > SIZE_MAX
+      || (uint64_t) capacity * sizeof (flow_timer_heap_entry_t) > SIZE_MAX
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      || index_bytes > SIZE_MAX
 #endif
       || (uint64_t) buckets * sizeof (uint32_t) > SIZE_MAX)
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
@@ -524,7 +578,8 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   pool->buckets = calloc (buckets, sizeof (*pool->buckets));
   pool->heap = calloc (capacity, sizeof (*pool->heap));
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  pool->index = calloc (capacity, sizeof (*pool->index));
+  /* reset_links initializes next; key and hash are written before linking. */
+  pool->index = aligned_alloc (FLOW_INDEX_ALIGNMENT, (size_t) index_bytes);
 #endif
   if (!pool->slots || !pool->buckets || !pool->heap)
     {
@@ -547,7 +602,7 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
     + (uint64_t) capacity * sizeof (*pool->heap)
     + (uint64_t) buckets * sizeof (*pool->buckets)
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-    + (uint64_t) capacity * sizeof (*pool->index)
+    + index_bytes
 #endif
     ;
   pool->bucket_count = buckets;
@@ -580,8 +635,10 @@ product_flow_entry_observe_impl (
 {
   product_flow_entry_t *entry;
 
+  /* Every OK path publishes a complete tracker. Only clear the optional
+   * observation metadata here; finish_observation handles errors and padding. */
   if (observation != NULL)
-    memset (observation, 0, sizeof (*observation));
+    memset (observation, 0, offsetof (product_flow_entry_observation_t, tracker));
   if (pool == NULL || observation == NULL || pool->stats.worker_count == 0U
       || packet == NULL)
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
@@ -655,32 +712,23 @@ product_flow_entry_observe_impl (
       observation->previous_incarnation = previous_incarnation;
       slot = NO_SLOT;
     }
-  product_tcp_state_t tcp_candidate = {0};
-  product_tracker_result_t tcp_result = {0};
-  product_icmp_state_t icmp_candidate = {0};
-  product_tracker_result_t icmp_result = {0};
+  /* Trackers commit only accepted updates. An existing incarnation can be
+   * updated in place: INVALID and TCP replacement leave it untouched. New
+   * candidates still have to pass validation before consuming a free slot. */
+  product_flow_direction_t direction = PRODUCT_FLOW_DIRECTION_ORIG;
+  if (slot != NO_SLOT && assignment->source_is_a != pool->slots[slot].entry.origin_is_endpoint_a)
+    direction = PRODUCT_FLOW_DIRECTION_REPLY;
+  product_tcp_state_t tcp_candidate;
+  product_icmp_state_t icmp_candidate;
+  product_tracker_result_t tracker = {0};
   if (protocol == 0)
     {
-      product_flow_direction_t direction = PRODUCT_FLOW_DIRECTION_ORIG;
-      if (slot != NO_SLOT)
-        {
-          const product_flow_entry_t *old = &pool->slots[slot].entry;
-          tcp_candidate = old->protocol_state.tcp;
-          direction = assignment->source_is_a == old->origin_is_endpoint_a
-            ? PRODUCT_FLOW_DIRECTION_ORIG : PRODUCT_FLOW_DIRECTION_REPLY;
-        }
-      tcp_result = product_tcp_update(&tcp_candidate, packet->facts, direction);
-      if (tcp_result.update == PRODUCT_CT_UPDATE_INVALID)
-        {
-          ++pool->stats.protocol[protocol].invalid_packets;
-          if (slot == NO_SLOT)
-            {
-              observation->tracker = tcp_result;
-              observation->tracker.facts.direction = PRODUCT_FLOW_DIRECTION_UNKNOWN;
-              return PRODUCT_FLOW_ENTRY_STATUS_OK;
-            }
-        }
-      else if (tcp_result.create_replacement)
+      if (slot == NO_SLOT)
+        tcp_candidate = (product_tcp_state_t) {0};
+      tracker = product_tcp_update (slot == NO_SLOT ? &tcp_candidate
+                                    : &pool->slots[slot].entry.protocol_state.tcp,
+                                    packet->facts, direction);
+      if (tracker.create_replacement)
         {
           if (expected_incarnation)
             return PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND;
@@ -691,31 +739,28 @@ product_flow_entry_observe_impl (
           if (close_status != PRODUCT_FLOW_ENTRY_STATUS_OK)
             return close_status;
           slot = NO_SLOT;
-          tcp_candidate = (product_tcp_state_t){0};
-          tcp_result = product_tcp_update(&tcp_candidate, packet->facts, PRODUCT_FLOW_DIRECTION_ORIG);
-          tcp_result.close_old_instance = tcp_result.create_replacement = 1;
+          direction = PRODUCT_FLOW_DIRECTION_ORIG;
+          tcp_candidate = (product_tcp_state_t) {0};
+          tracker = product_tcp_update (&tcp_candidate, packet->facts, direction);
+          tracker.close_old_instance = tracker.create_replacement = 1;
         }
     }
-  if (protocol == 2)
+  else if (protocol == 2)
     {
-      product_flow_direction_t direction = PRODUCT_FLOW_DIRECTION_ORIG;
-      if (slot != NO_SLOT)
+      if (slot == NO_SLOT)
+        icmp_candidate = (product_icmp_state_t) {0};
+      tracker = product_icmp_update (slot == NO_SLOT ? &icmp_candidate
+                                     : &pool->slots[slot].entry.protocol_state.icmp,
+                                     packet->facts, direction);
+    }
+  if (tracker.update == PRODUCT_CT_UPDATE_INVALID)
+    {
+      ++pool->stats.protocol[protocol].invalid_packets;
+      if (slot == NO_SLOT)
         {
-          const product_flow_entry_t *old = &pool->slots[slot].entry;
-          icmp_candidate = old->protocol_state.icmp;
-          direction = assignment->source_is_a == old->origin_is_endpoint_a
-            ? PRODUCT_FLOW_DIRECTION_ORIG : PRODUCT_FLOW_DIRECTION_REPLY;
-        }
-      icmp_result = product_icmp_update (&icmp_candidate, packet->facts, direction);
-      if (icmp_result.update == PRODUCT_CT_UPDATE_INVALID)
-        {
-          ++pool->stats.protocol[protocol].invalid_packets;
-          if (slot == NO_SLOT)
-            {
-              observation->tracker = icmp_result;
-              observation->tracker.facts.direction = PRODUCT_FLOW_DIRECTION_UNKNOWN;
-              return PRODUCT_FLOW_ENTRY_STATUS_OK;
-            }
+          observation->tracker = tracker;
+          observation->tracker.facts.direction = PRODUCT_FLOW_DIRECTION_UNKNOWN;
+          return PRODUCT_FLOW_ENTRY_STATUS_OK;
         }
     }
   if (slot == NO_SLOT)
@@ -746,12 +791,14 @@ product_flow_entry_observe_impl (
       entry->uid = packet->uid;
       entry->network_context = packet->network_context;
       entry->flow_origin_device_direction = packet->device_direction;
-      entry->last_device_direction = packet->device_direction;
-      entry->last_flow_direction = PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_ORIG;
       entry->first_seen = packet->timestamp;
       entry->policy_generation = packet->policy.generation;
       entry->policy_revision = packet->policy.revision;
       entry->policy_snapshot_hash = packet->policy.snapshot_hash;
+      if (protocol == 0)
+        entry->protocol_state.tcp = tcp_candidate;
+      else if (protocol == 2)
+        entry->protocol_state.icmp = icmp_candidate;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       /* Publish only a fully initialized projection of the immutable identity.
        * Neither policy enrichment nor tracker updates may edit key/hash. */
@@ -795,8 +842,7 @@ product_flow_entry_observe_impl (
   entry->last_device_direction = packet->device_direction;
   /* Equal endpoints have one projection and remain ORIG; no device direction,
    * port magnitude or TCP flag is used to infer a client/server role. */
-  entry->last_flow_direction = assignment->source_is_a == entry->origin_is_endpoint_a
-    ? PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_ORIG : PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
+  entry->last_flow_direction = direction;
   observation->entry = entry;
   observation->slot = slot;
   observation->flow_direction = entry->last_flow_direction;
@@ -804,20 +850,29 @@ product_flow_entry_observe_impl (
   unsigned side = entry->last_flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
   entry->side_packets[side]++;
   entry->side_bytes[side] += packet->packet_bytes;
-  if (protocol == 0)
-    {
-      entry->protocol_state.tcp = tcp_candidate;
-      observation->tracker = tcp_result;
-    }
-  else if (protocol == 1)
-    observation->tracker = product_udp_update (
-      &entry->protocol_state.udp, packet->facts, observation->flow_direction);
-  else
-    {
-      entry->protocol_state.icmp = icmp_candidate;
-      observation->tracker = icmp_result;
-    }
+  if (protocol == 1)
+    tracker = product_udp_update (&entry->protocol_state.udp, packet->facts, direction);
+  observation->tracker = tracker;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
+}
+
+static inline product_flow_entry_status_t
+finish_observation (product_flow_entry_observation_t *observation,
+                    product_flow_entry_status_t status)
+{
+  if (observation)
+    {
+      /* Do not expose tail padding from a by-value tracker result. On error
+       * there was no tracker observation, even if an old flow expired. */
+      const size_t start = offsetof (product_flow_entry_observation_t, tracker);
+      const size_t end = offsetof (product_flow_entry_observation_t, tracker.create_replacement)
+                         + sizeof (observation->tracker.create_replacement);
+      if (status == PRODUCT_FLOW_ENTRY_STATUS_OK)
+        memset ((unsigned char *) observation + end, 0, sizeof (*observation) - end);
+      else
+        memset ((unsigned char *) observation + start, 0, sizeof (*observation) - start);
+    }
+  return status;
 }
 
 product_flow_entry_status_t
@@ -826,8 +881,9 @@ product_flow_entry_observe (
   const product_flow_entry_packet_t *packet, uint8_t stage_verdict,
   product_flow_entry_observation_t *observation)
 {
-  return product_flow_entry_observe_impl (pool, assignment, packet,
-                                          stage_verdict, observation, 0);
+  product_flow_entry_status_t status = product_flow_entry_observe_impl (
+    pool, assignment, packet, stage_verdict, observation, 0);
+  return finish_observation (observation, status);
 }
 
 product_flow_entry_status_t
@@ -836,9 +892,10 @@ product_flow_entry_observe_existing (
   const product_flow_entry_packet_t *packet, uint8_t stage_verdict,
   uint64_t expected_incarnation, product_flow_entry_observation_t *observation)
 {
-  return product_flow_entry_observe_impl (pool, assignment, packet,
-                                          stage_verdict, observation,
-                                          expected_incarnation ? expected_incarnation : UINT64_MAX);
+  product_flow_entry_status_t status = product_flow_entry_observe_impl (
+    pool, assignment, packet, stage_verdict, observation,
+    expected_incarnation ? expected_incarnation : UINT64_MAX);
+  return finish_observation (observation, status);
 }
 
 product_flow_entry_status_t

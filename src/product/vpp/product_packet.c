@@ -54,23 +54,12 @@ read_be32 (const uint8_t *value)
   return ((uint32_t) read_be16 (value) << 16) | read_be16 (value + 2);
 }
 
-static int
-endpoint_compare (const product_packet_endpoint_t *left,
-                  const product_packet_endpoint_t *right)
-{
-  int address_order = memcmp (left->address, right->address,
-                              sizeof (left->address));
-  if (address_order != 0)
-    return address_order;
-  if (left->port < right->port)
-    return -1;
-  return left->port > right->port;
-}
+#define PRODUCT_FNV_PRIME UINT64_C (1099511628211)
 
 static uint64_t
 hash_byte (uint64_t hash, uint8_t value)
 {
-  return (hash ^ value) * UINT64_C (1099511628211);
+  return (hash ^ value) * PRODUCT_FNV_PRIME;
 }
 
 static uint64_t
@@ -82,9 +71,27 @@ hash_bytes (uint64_t hash, const uint8_t *value, size_t length)
 }
 
 static uint64_t
+hash_ipv4_address (uint64_t hash, const uint8_t address[16])
+{
+  /* Each leading zero is just a multiplication in FNV-1a. Fold the
+   * twelve multiplications modulo 2^64 without changing the byte stream. */
+  const uint64_t p2 = PRODUCT_FNV_PRIME * PRODUCT_FNV_PRIME;
+  const uint64_t p4 = p2 * p2;
+  const uint64_t p12 = p4 * p4 * p4;
+  return hash_bytes (hash * p12, address + 12, 4);
+}
+
+static uint64_t
 hash_u16 (uint64_t hash, uint16_t value)
 {
   return hash_byte (hash_byte (hash, (uint8_t) (value >> 8)), (uint8_t) value);
+}
+
+static void
+clear_owner_assignment (product_owner_assignment_t *assignment)
+{
+  memset (assignment, 0, sizeof (*assignment));
+  assignment->execution_owner = PRODUCT_EXECUTION_OWNER_UNKNOWN;
 }
 
 product_packet_result_t
@@ -94,27 +101,28 @@ product_owner_assign (const product_worker_layout_t *layout,
 {
   if (assignment == NULL)
     return PRODUCT_PACKET_INVALID_ARGUMENT;
-  memset (assignment, 0, sizeof (*assignment));
-  assignment->execution_owner = PRODUCT_EXECUTION_OWNER_UNKNOWN;
   if (layout == NULL || facts == NULL || layout->worker_count == 0)
-    return PRODUCT_PACKET_INVALID_ARGUMENT;
+    {
+      clear_owner_assignment (assignment);
+      return PRODUCT_PACKET_INVALID_ARGUMENT;
+    }
   if (facts->l3_status != PRODUCT_PACKET_L3_COMPLETE
       || (facts->ip_family != 4 && facts->ip_family != 6))
-    return PRODUCT_PACKET_INVALID_L3;
+    {
+      clear_owner_assignment (assignment);
+      return PRODUCT_PACKET_INVALID_L3;
+    }
 
   product_canonical_owner_key_t *key = &assignment->key;
-  product_packet_endpoint_t source = {0}, destination = {0};
   key->kind = PRODUCT_OWNER_KEY_L3;
   key->ip_family = facts->ip_family;
   key->protocol = facts->protocol;
+  key->query_class = 0;
+  memset (&key->transport, 0, sizeof (key->transport));
   if (facts->l4_status == PRODUCT_PACKET_L4_COMPLETE
       && (facts->protocol == PRODUCT_IP_PROTOCOL_TCP
           || facts->protocol == PRODUCT_IP_PROTOCOL_UDP))
-    {
-      key->kind = PRODUCT_OWNER_KEY_L4_PORTS;
-      source.port = facts->source_port;
-      destination.port = facts->destination_port;
-    }
+    key->kind = PRODUCT_OWNER_KEY_L4_PORTS;
   else if (facts->icmp_identity_known && facts->icmp_code == 0
            && ((facts->ip_family == 4 && facts->protocol == 1
                 && (facts->icmp_type == 8 || facts->icmp_type == 0))
@@ -125,25 +133,48 @@ product_owner_assign (const product_worker_layout_t *layout,
       key->query_class = PRODUCT_ICMP_QUERY_ECHO;
       key->transport.query.identifier = facts->icmp_identifier;
     }
-  memcpy (source.address, facts->source_address, 16);
-  memcpy (destination.address, facts->destination_address, 16);
-  assignment->source_is_a = endpoint_compare (&source, &destination) <= 0;
-  const product_packet_endpoint_t *a = assignment->source_is_a ? &source : &destination;
-  const product_packet_endpoint_t *b = assignment->source_is_a ? &destination : &source;
-  memcpy (key->address_a, a->address, 16);
-  memcpy (key->address_b, b->address, 16);
+  /* Parsed IPv4 addresses are zero-extended. Preserve the full ordering
+   * and hash for callers supplying arbitrary 16-byte address facts. */
+  const uint8_t *source = facts->source_address;
+  const uint8_t *destination = facts->destination_address;
+  static const uint8_t zero_prefix[12] = {0};
+  int ipv4 = facts->ip_family == 4 &&
+             !memcmp (source, zero_prefix, sizeof (zero_prefix)) &&
+             !memcmp (destination, zero_prefix, sizeof (zero_prefix));
+  int order;
+  if (ipv4)
+    {
+      uint32_t src = read_be32 (source + 12);
+      uint32_t dst = read_be32 (destination + 12);
+      order = (src > dst) - (src < dst);
+    }
+  else
+    order = memcmp (source, destination, 16);
+  if (!order && key->kind == PRODUCT_OWNER_KEY_L4_PORTS)
+    order = (int) facts->source_port - (int) facts->destination_port;
+  int source_is_a = order <= 0;
+  memcpy (key->address_a, source_is_a ? source : destination, 16);
+  memcpy (key->address_b, source_is_a ? destination : source, 16);
   if (key->kind == PRODUCT_OWNER_KEY_L4_PORTS)
     {
-      key->transport.ports.a = a->port;
-      key->transport.ports.b = b->port;
+      key->transport.ports.a = source_is_a ? facts->source_port : facts->destination_port;
+      key->transport.ports.b = source_is_a ? facts->destination_port : facts->source_port;
     }
 
   uint64_t hash = UINT64_C (14695981039346656037) ^ layout->hash_seed;
   hash = hash_byte (hash, key->kind);
   hash = hash_byte (hash, key->ip_family);
   hash = hash_byte (hash, key->protocol);
-  hash = hash_bytes (hash, key->address_a, 16);
-  hash = hash_bytes (hash, key->address_b, 16);
+  if (ipv4)
+    {
+      hash = hash_ipv4_address (hash, key->address_a);
+      hash = hash_ipv4_address (hash, key->address_b);
+    }
+  else
+    {
+      hash = hash_bytes (hash, key->address_a, 16);
+      hash = hash_bytes (hash, key->address_b, 16);
+    }
   if (key->kind == PRODUCT_OWNER_KEY_L4_PORTS)
     {
       hash = hash_u16 (hash, key->transport.ports.a);
@@ -162,7 +193,11 @@ product_owner_assign (const product_worker_layout_t *layout,
   hash *= UINT64_C (0xc4ceb9fe1a85ec53);
   hash ^= hash >> 33;
   assignment->canonical_hash = hash;
+  /* Metadata round trips compare the complete assignment, including padding. */
+  const size_t tail = offsetof (product_owner_assignment_t, execution_owner);
+  memset ((uint8_t *) assignment + tail, 0, sizeof (*assignment) - tail);
   assignment->execution_owner = (uint16_t) (hash % layout->worker_count);
+  assignment->source_is_a = source_is_a;
   assignment->valid = 1;
   return PRODUCT_PACKET_OK;
 }
@@ -182,18 +217,6 @@ parse_transport (const uint8_t *packet, size_t packet_length,
   transport_length = packet_length - transport_offset;
   facts->transport_offset = (uint16_t) transport_offset;
   facts->transport_length = (uint16_t) transport_length;
-  /* These IPv6 next-header values describe deeper encapsulation, not a
-   * terminal transport already identified by this bounded parser. */
-  if (facts->ip_family == 6
-      && (facts->protocol == 0 || facts->protocol == 43
-          || facts->protocol == 44 || facts->protocol == 50
-          || facts->protocol == 51 || facts->protocol == 60
-          || facts->protocol == 135 || facts->protocol == 139
-          || facts->protocol == 140))
-    {
-      facts->l4_status = PRODUCT_PACKET_L4_UNAVAILABLE;
-      return PRODUCT_PACKET_OK;
-    }
   if (facts->protocol == PRODUCT_IP_PROTOCOL_TCP)
     {
       uint8_t header_length;
@@ -281,7 +304,16 @@ parse_transport (const uint8_t *packet, size_t packet_length,
     }
   else
     {
-      facts->l4_status = PRODUCT_PACKET_L4_OTHER_TERMINAL;
+      /* Deeper IPv6 encapsulation is not a terminal transport. */
+      if (facts->ip_family == 6
+          && (facts->protocol == 0 || facts->protocol == 43
+              || facts->protocol == 44 || facts->protocol == 50
+              || facts->protocol == 51 || facts->protocol == 60
+              || facts->protocol == 135 || facts->protocol == 139
+              || facts->protocol == 140))
+        facts->l4_status = PRODUCT_PACKET_L4_UNAVAILABLE;
+      else
+        facts->l4_status = PRODUCT_PACKET_L4_OTHER_TERMINAL;
       return PRODUCT_PACKET_OK;
     }
 
@@ -313,6 +345,8 @@ parse_ipv4 (const uint8_t *packet, size_t length,
 
   facts->ip_family = 4;
   facts->protocol = packet[9];
+  memset (facts->source_address, 0, 12);
+  memset (facts->destination_address, 0, 12);
   memcpy (facts->source_address + 12, packet + 12, 4);
   memcpy (facts->destination_address + 12, packet + 16, 4);
   facts->l3_header_length = (uint16_t) header_length;
@@ -384,10 +418,16 @@ product_packet_parse_ingress (const product_worker_layout_t *layout,
       || ingress->origin_obligation_id == 0)
     return PRODUCT_PACKET_INVALID_ARGUMENT;
 
-  memset (lease, 0, sizeof (*lease));
+  /* The L3 parsers fill both addresses and all L3 fields on success.
+   * Default the optional transport facts and the lease lifecycle only;
+   * assignment is written once by the selector or reassembly caller. */
+  const size_t transport = offsetof (product_packet_facts_t, source_port);
+  const size_t lifecycle = offsetof (product_packet_lease_t, distribution);
+  lease->facts.l4_status = PRODUCT_PACKET_L4_UNAVAILABLE;
+  memset ((uint8_t *) &lease->facts + transport, 0, sizeof (lease->facts) - transport);
+  memset ((uint8_t *) lease + lifecycle, 0, sizeof (*lease) - lifecycle);
   lease->origin_obligation_id = ingress->origin_obligation_id;
   lease->platform = ingress->platform;
-  lease->assignment.execution_owner = PRODUCT_EXECUTION_OWNER_UNKNOWN;
   if (ingress->length == 0)
     result = PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   else
@@ -402,6 +442,7 @@ product_packet_parse_ingress (const product_worker_layout_t *layout,
     }
   if (result != PRODUCT_PACKET_OK)
     {
+      clear_owner_assignment (&lease->assignment);
       if (result == PRODUCT_PACKET_INVALID_L3
           || result == PRODUCT_PACKET_TRUNCATED_ENVELOPE
           || result == PRODUCT_PACKET_UNSUPPORTED_ENVELOPE)
@@ -454,6 +495,7 @@ product_packet_admit_selected (const product_worker_layout_t *layout,
   product_packet_result_t result = product_packet_parse_ingress (layout, ingress, lease);
   if (result != PRODUCT_PACKET_OK) return result;
   const product_packet_facts_t *f = &lease->facts;
+  clear_owner_assignment (&lease->assignment);
   if (!assignment || assignment->valid != 1 || assignment->source_is_a > 1 ||
       assignment->execution_owner >= layout->worker_count)
     return PRODUCT_PACKET_INVALID_ARGUMENT;

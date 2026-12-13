@@ -27,6 +27,7 @@
 #include "sakamoto_product_abi.h"
 #include "sakamoto_product_dns_config_copy.h"
 #include "product_core_identity.h"
+#include "product_flow_fast_aging_hook.h"
 #include "product_l4_policy.h"
 #include "product_packet_graph.h"
 #include "product_root_nfqueue_adapter.h"
@@ -1025,6 +1026,10 @@ vl_api_product_core_root_stop_t_handler (vl_api_product_core_root_stop_t *mp)
 static clib_error_t *
 product_core_init (vlib_main_t *vm)
 {
+#ifndef SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  if (product_flow_fast_aging_latch_env)
+#endif
+    product_flow_fast_aging_latch_env ();
   product_vpn_tun_mode_init ();
   product_core_main_t *pcm = &product_core_main;
   pcm->vlib_main = vm;

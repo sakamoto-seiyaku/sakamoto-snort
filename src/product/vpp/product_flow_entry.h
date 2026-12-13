@@ -127,60 +127,67 @@ typedef struct {
 
 typedef struct
 {
-  product_canonical_owner_key_t key;
-  uint64_t canonical_hash;
-  uint8_t in_use;
-  uint8_t origin_is_endpoint_a;
-  uint8_t flow_origin_device_direction;
-  uint8_t last_device_direction;
-  uint8_t last_flow_direction;
-  uint8_t decision;
-  uint8_t linked;
-  uint8_t end_reason;
-  uint32_t uid;
-  uint32_t network_context;
-  uint64_t first_seen;
+  /* Keep the packet counters, policy identity and tracker ahead of all
+   * recognition storage. The typed key below tags the tracker union. */
+  uint64_t incarnation;
+  /* Deadline survives unlink for the END consumer; heap_position does not. */
+  uint64_t deadline_us;
   uint64_t last_seen;
   uint64_t packets;
   uint64_t bytes;
   uint64_t policy_generation;
   uint64_t policy_revision;
   uint64_t policy_snapshot_hash;
-  uint64_t winner_rule_id;
-  uint32_t reason_id;
-  /* Owner-local projection revisions, scoped to incarnation. Both counters
-   * occupy alignment gaps and are independent of policy invalidation. */
-  uint32_t recognition_revision;
-  uint64_t incarnation;
+
   uint64_t side_packets[2]; /* ORIG, REPLY */
   uint64_t side_bytes[2];
-  /* One indexed timer per linked entry, never a list of stale refreshes.
-   * Deadline survives unlink for the END consumer; heap_position does not. */
-  uint64_t deadline_us;
-  uint32_t heap_position;
-  uint8_t timeout_class;
-  /* Selection belongs to this incarnation, including closing/config-off late
-   * packets. It is not a cached DNS permission or a cross-flow association. */
-  uint8_t root_dns_tcp_taken;
-  uint8_t vpn_dns_tcp_taken, vpn_dns_tcp_decided;
-  product_lpi_state_t lpi;
-  product_sni_state_t sni;
-  uint8_t http_mode;
+  /* Owner-local projection revisions are independent of policy invalidation. */
+  uint32_t recognition_revision;
   uint32_t names_revision;
-  /* key.protocol selects the independent lifetime/offset representation.
-   * Neither transport borrows the other's semantics or adds a parser quota. */
-  union {
-    product_tcp_byte_cache_t tcp_bytes;
-    product_quic_crypto_t quic_crypto;
-    product_http_flow_t http;
-  };
-  /* The typed key is the protocol tag; every tracker shares this one pool. */
+  uint32_t heap_position;
+  uint32_t uid;
+  uint32_t network_context;
+  uint32_t reason_id;
+  uint8_t in_use;
+  uint8_t linked;
+  uint8_t origin_is_endpoint_a;
+  uint8_t last_device_direction;
+  uint8_t last_flow_direction;
+  uint8_t decision;
+  uint8_t timeout_class;
+  uint8_t http_mode;
+
   union {
     product_tcp_state_t tcp;
     product_udp_state_t udp;
     product_icmp_state_t icmp;
   } protocol_state;
+  uint8_t flow_origin_device_direction;
+  uint8_t end_reason;
+  /* Selection belongs to this incarnation, including closing/config-off late
+   * packets. It is not a cached DNS permission or a cross-flow association. */
+  uint8_t root_dns_tcp_taken;
+  uint8_t vpn_dns_tcp_taken, vpn_dns_tcp_decided;
+  uint64_t first_seen;
+  uint64_t winner_rule_id;
+
+  product_canonical_owner_key_t key;
+  uint64_t canonical_hash;
+  product_sni_state_t sni;
+  product_lpi_state_t lpi;
+  /* key.protocol selects the independent lifetime/offset representation.
+   * Keep this union last: release_slot clears the prefix independently. */
+  union {
+    product_tcp_byte_cache_t tcp_bytes;
+    product_quic_crypto_t quic_crypto;
+    product_http_flow_t http;
+  };
 } product_flow_entry_t;
+
+_Static_assert (offsetof (product_flow_entry_t, key) <= 192,
+                "Flow tracker and accounting must fit in the hot prefix");
+_Static_assert (offsetof (product_flow_entry_t, sni.deadline_us) + sizeof (uint64_t) <= 256,
+                "Both timer inputs must be in the first 256 bytes");
 /* Flow storage holds visible HTTP or SOCKS request targets. */
 static inline int product_flow_direct_target (const product_flow_entry_t *e)
 { return e->key.protocol == 6 && (e->http_mode == PRODUCT_HTTP_ACTIVE || e->http_mode == PRODUCT_HTTP_SOCKS); }

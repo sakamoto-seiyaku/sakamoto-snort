@@ -922,6 +922,46 @@ set_no_match (product_l4_policy_match_result_t *result,
   result->probe_limit = probe_limit;
 }
 
+static void
+packet_index_key (uint8_t *key, const product_l4_policy_packet_t *packet)
+{
+  /* Same low bound as index_bounds, without constructing a rule envelope. */
+  const uint16_t values[ENVELOPE_AXES] = {
+    packet->family, packet->protocol, packet->direction,
+    packet->source_port, packet->destination_port
+  };
+  for (unsigned i = 0; i < ENVELOPE_AXES; ++i)
+    {
+      key[2*i] = (uint8_t) (values[i] >> 8);
+      key[2*i+1] = (uint8_t) values[i];
+    }
+  memcpy (key + 10, packet->source_address, 16);
+  memcpy (key + 26, packet->destination_address, 16);
+}
+
+static inline uint64_t
+load_word (const unsigned char *bytes)
+{
+  uint64_t word;
+  memcpy (&word, bytes, sizeof (word));
+  return word;
+}
+
+/* Fixed-size keys may be unaligned. Reject a different first word, then
+ * reduce the remaining full words without a branch per equal pair. */
+static inline int
+key_equal (const unsigned char *a, const unsigned char *b, size_t length)
+{
+  if (load_word (a) != load_word (b)) return 0;
+  uint64_t difference = 0;
+  size_t offset = sizeof (uint64_t);
+  for (; offset + sizeof (uint64_t) <= length; offset += sizeof (uint64_t))
+    difference |= load_word (a + offset) ^ load_word (b + offset);
+  for (; offset < length; ++offset)
+    difference |= a[offset] ^ b[offset];
+  return difference == 0;
+}
+
 static product_l4_policy_status_t
 match_subject (const product_l4_policy_view_t *view,
                const product_l4_policy_uid_bucket_t *bucket,
@@ -965,7 +1005,7 @@ match_subject (const product_l4_policy_view_t *view,
           if (compiled->winner_rank >= best) break;
           ++result->key_probes;
           if ((position && compiled->position != position)
-              || memcmp (key, view->entries[entry].key, sizeof key) || checked[rule]) continue;
+              || checked[rule] || !key_equal (key, view->entries[entry].key, sizeof key)) continue;
           checked[rule] = 1;
           ++result->probes;
           /* These independent interval factors are a necessary candidate test.
@@ -1045,18 +1085,8 @@ product_l4_policy_match_position (const product_l4_policy_view_t *view,
       return PRODUCT_L4_POLICY_STATUS_OK;
     }
 
-  result->candidate_count = bucket->rule_count;
-  result->probe_limit = bucket->rule_count;
-  uint8_t packet_key[PRODUCT_L4_INDEX_KEY_BYTES], unused[PRODUCT_L4_INDEX_KEY_BYTES];
-  static_envelope_t values = envelope_any ();
-  values.low[ENVELOPE_FAMILY] = packet->family;
-  values.low[ENVELOPE_PROTOCOL] = packet->protocol;
-  values.low[ENVELOPE_DIRECTION] = packet->direction;
-  values.low[ENVELOPE_SOURCE_PORT] = packet->source_port;
-  values.low[ENVELOPE_DESTINATION_PORT] = packet->destination_port;
-  memcpy (values.address_low[0], packet->source_address, 16);
-  memcpy (values.address_low[1], packet->destination_address, 16);
-  index_bounds (&values, packet_key, unused);
+  uint8_t packet_key[PRODUCT_L4_INDEX_KEY_BYTES];
+  packet_index_key (packet_key, packet);
   return match_subject (view, bucket, packet_key, packet, position, result);
 #endif
 }
@@ -1094,22 +1124,13 @@ product_l4_policy_rule_rank (const product_l4_policy_view_t *view,
   return PRODUCT_L4_POLICY_STATUS_NOT_FOUND;
 }
 
-#if defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
-static void
-static_packet_projection (product_l4_policy_packet_t *projection,
-                          const product_l4_policy_packet_t *packet)
-{
-  memset (projection, 0, sizeof (*projection));
-#define COPY(field) projection->field = packet->field
-  COPY(uid); COPY(uid_known); COPY(family); COPY(protocol);
-  COPY(direction); COPY(direction_known); COPY(network_context_id);
-  COPY(network_context_known); COPY(ifindex); COPY(ifindex_known);
-  COPY(source_port); COPY(destination_port); COPY(ports_available);
-  memcpy (projection->source_address, packet->source_address, 16);
-  memcpy (projection->destination_address, packet->destination_address, 16);
-#undef COPY
-}
+/* The static prefix contains three u32s, two u16s, eight bytes and two
+ * addresses. Never import caller padding from the dynamic suffix. */
+#define STATIC_PACKET_BYTES offsetof (product_l4_policy_packet_t, ct_state)
+_Static_assert (STATIC_PACKET_BYTES == 12 + 4 + 8 + 2 * PRODUCT_L4_POLICY_ADDRESS_BYTES,
+                "padding-free static policy facts");
 
+#if defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
 product_l4_policy_status_t
 product_l4_policy_prepare (const product_l4_policy_view_t *view,
                           const product_l4_policy_packet_t *packet,
@@ -1134,20 +1155,8 @@ product_l4_policy_prepare (const product_l4_policy_view_t *view,
     }
   if (!query->subject) return PRODUCT_L4_POLICY_STATUS_OK;
 
-  static_packet_projection (&query->static_packet, packet);
-  /* This is the same canonical 42-byte packet key as the scalar path. No
-   * envelope or unused high bound is needed for an individual packet. */
-  const uint16_t values[ENVELOPE_AXES] = {
-    packet->family, packet->protocol, packet->direction,
-    packet->source_port, packet->destination_port
-  };
-  for (unsigned i = 0; i < ENVELOPE_AXES; ++i)
-    {
-      query->packet_key[2*i] = (uint8_t) (values[i] >> 8);
-      query->packet_key[2*i+1] = (uint8_t) values[i];
-    }
-  memcpy (query->packet_key + 10, packet->source_address, 16);
-  memcpy (query->packet_key + 26, packet->destination_address, 16);
+  memcpy (&query->static_packet, packet, STATIC_PACKET_BYTES);
+  packet_index_key (query->packet_key, packet);
   /* Preparation can run ahead within a protected, bounded node window. The
    * immutable subject's first mask/heads and first source are safe hints. */
   if (query->subject->subtable_count)
@@ -1190,20 +1199,19 @@ cache_guard (product_policy_cache_guard_t *guard,
 #endif
              )
 {
-  memset (guard, 0, sizeof (*guard));
+  _Static_assert (sizeof (*guard) == 4 * sizeof (uint64_t) + sizeof (guard->packet)
+                  + 2 * sizeof (uint32_t), "no padding outside the packet");
   guard->identity = *identity;
   guard->position = position;
   guard->dependencies = dependencies;
 #define COPY(field) guard->packet.field = packet->field
 #if defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
+  /* prepare zeroes the entire dynamic suffix, including all padding. */
   memcpy (&guard->packet, &query->static_packet, sizeof (guard->packet));
 #else
-  COPY(uid); COPY(uid_known); COPY(family); COPY(protocol);
-  COPY(direction); COPY(direction_known); COPY(network_context_id);
-  COPY(network_context_known); COPY(ifindex); COPY(ifindex_known);
-  COPY(source_port); COPY(destination_port); COPY(ports_available);
-  memcpy (guard->packet.source_address, packet->source_address, 16);
-  memcpy (guard->packet.destination_address, packet->destination_address, 16);
+  memcpy (&guard->packet, packet, STATIC_PACKET_BYTES);
+  memset ((unsigned char *) &guard->packet + STATIC_PACKET_BYTES, 0,
+          sizeof (guard->packet) - STATIC_PACKET_BYTES);
 #endif
   if (dependencies & PRODUCT_POLICY_DEP_CT)
     {
@@ -1214,18 +1222,16 @@ cache_guard (product_policy_cache_guard_t *guard,
     {
       COPY(protocol_set); COPY(protocol_set_known);
     }
-  if (dependencies & PRODUCT_POLICY_DEP_SNI) COPY(sni_result);
+  if (dependencies & (PRODUCT_POLICY_DEP_SNI | PRODUCT_POLICY_DEP_DOMAIN)) COPY(sni_result);
   if (dependencies & PRODUCT_POLICY_DEP_DOMAIN)
-    { COPY(sni_result); COPY(domain_lists); COPY(domain_source); COPY(domain_available); }
+    { COPY(domain_lists); COPY(domain_source); COPY(domain_available); }
 #undef COPY
 }
 
 static inline uint64_t
 cache_mix_word (uint64_t state, const unsigned char *bytes)
 {
-  uint64_t word;
-  memcpy (&word, bytes, sizeof (word));
-  state ^= word;
+  state ^= load_word (bytes);
   return ((state << 27) | (state >> 37)) * UINT64_C (0x9e3779b185ebca87);
 }
 
@@ -1255,7 +1261,16 @@ cache_entry (product_policy_cache_t *cache, const product_policy_cache_guard_t *
   hash *= UINT64_C (0xc4ceb9fe1a85ec53);
   hash ^= hash >> 33;
   unsigned capacity = cache->capacity ? cache->capacity : PRODUCT_POLICY_CACHE_CAPACITY;
+  if (!(capacity & (capacity - 1)))
+    return &cache->entries[hash & (capacity - 1)];
   return &cache->entries[hash % capacity];
+}
+
+static inline int
+cache_hit (const product_policy_cache_entry_t *entry, const product_policy_cache_guard_t *guard)
+{
+  return entry->valid && key_equal ((const unsigned char *) &entry->guard,
+                                    (const unsigned char *) guard, sizeof (*guard));
 }
 
 #if defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
@@ -1278,7 +1293,7 @@ product_l4_policy_match_prepared_cached (
   product_policy_cache_guard_t guard;
   cache_guard (&guard, packet, identity, position, query->subject->dependencies, query);
   product_policy_cache_entry_t *entry = cache_entry (cache, &guard);
-  if (entry->valid && !memcmp (&entry->guard, &guard, sizeof (guard)))
+  if (cache_hit (entry, &guard))
     {
       ++cache->hits;
       *result = entry->result;
@@ -1295,7 +1310,7 @@ product_l4_policy_match_prepared_cached (
     {
       if (entry->valid) ++cache->replacements;
       else ++cache->occupied;
-      entry->guard = guard;
+      memcpy (&entry->guard, &guard, sizeof (guard));
       entry->result = *result;
       entry->valid = 1;
     }
@@ -1336,7 +1351,7 @@ product_l4_policy_match_cached (
   cache_guard (&guard, packet, identity, position,
                bucket ? bucket->dependencies : PRODUCT_POLICY_DEP_STATIC);
   product_policy_cache_entry_t *entry = cache_entry (cache, &guard);
-  if (entry->valid && !memcmp (&entry->guard, &guard, sizeof (guard)))
+  if (cache_hit (entry, &guard))
     {
       ++cache->hits;
       *result = entry->result;
@@ -1353,7 +1368,7 @@ product_l4_policy_match_cached (
       result->subject_probes += probes;
       if (entry->valid) ++cache->replacements;
       else ++cache->occupied;
-      entry->guard = guard;
+      memcpy (&entry->guard, &guard, sizeof (guard));
       entry->result = *result;
       entry->valid = 1;
     }

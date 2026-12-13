@@ -235,6 +235,24 @@ typedef struct
   product_platform_packet_facts_t platform;
 } product_packet_ingress_t;
 
+/* Only rule out packets for which product_fragment_parse returns zero.
+ * IPv6 AH can precede Fragment, and a truncated payload is a reassembly
+ * error even when the first next-header is a terminal protocol. */
+static inline int
+product_packet_may_be_fragment (const uint8_t *data, size_t length)
+{
+  if (length >= 20 && (data[0] >> 4) == 4)
+    return ((((uint16_t) data[6] << 8) | data[7]) & 0x3fffU) != 0;
+  if (length >= 40 && (data[0] >> 4) == 6)
+    {
+      uint16_t payload = (uint16_t) (((uint16_t) data[4] << 8) | data[5]);
+      uint8_t next = data[6];
+      return payload > length - 40 || next == 44 || next == 0 || next == 43
+             || next == 60 || next == 51;
+    }
+  return 1;
+}
+
 typedef struct
 {
   uint8_t l3_status;

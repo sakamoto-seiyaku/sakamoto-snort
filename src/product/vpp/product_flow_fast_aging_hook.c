@@ -9,6 +9,9 @@ enum {
   PRODUCT_DEBUG_FAST_IDLE_MAX_MS = 30000,
 };
 
+static int s_env_latched;
+static uint64_t s_latched_idle_us;
+
 static uint64_t
 parse_debug_fast_idle_us (void)
 {
@@ -29,6 +32,23 @@ parse_debug_fast_idle_us (void)
   return ms * UINT64_C (1000);
 }
 
+void
+product_flow_fast_aging_latch_env (void)
+{
+  /* VPP initializes once before workers start, including for a zero override. */
+  if (s_env_latched)
+    return;
+  s_latched_idle_us = parse_debug_fast_idle_us ();
+  s_env_latched = 1;
+}
+
+static inline uint64_t
+debug_fast_idle_us (void)
+{
+  /* Standalone callers without plugin init can still change the environment. */
+  return s_env_latched ? s_latched_idle_us : parse_debug_fast_idle_us ();
+}
+
 uint64_t
 product_flow_debug_fast_idle_override_us (product_ct_timeout_t timeout)
 {
@@ -44,7 +64,7 @@ product_flow_debug_fast_idle_override_us (product_ct_timeout_t timeout)
     case PRODUCT_CT_TIMEOUT_TCP_CLOSED:
     case PRODUCT_CT_TIMEOUT_ICMP_FIRST:
     case PRODUCT_CT_TIMEOUT_ICMP_REPLY:
-      return parse_debug_fast_idle_us ();
+      return debug_fast_idle_us ();
     case PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED:
     case PRODUCT_CT_TIMEOUT_NONE:
     default:
@@ -55,7 +75,7 @@ product_flow_debug_fast_idle_override_us (product_ct_timeout_t timeout)
 uint64_t
 product_blocked_debug_fast_idle_override_us (void)
 {
-  return parse_debug_fast_idle_us ();
+  return debug_fast_idle_us ();
 }
 #else
 /* ISO C forbids an empty translation unit under -pedantic. */
