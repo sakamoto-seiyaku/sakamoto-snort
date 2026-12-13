@@ -159,17 +159,21 @@ target_storage_lifetime (void)
       assert (o.created && !o.slot && e->incarnation != previous);
       assert (!e->names_revision && !e->recognition_revision && !e->http_mode);
       assert (!e->sni.stop && !e->lpi.stop_reason && !e->lpi.result_count);
-      static const unsigned char zero[sizeof e->tcp_bytes];
-      assert (!memcmp (&e->tcp_bytes, zero, sizeof zero));
+      assert (!e->cold && !e->http_state);
       previous = e->incarnation;
       assert (!product_flow_entry_identify (runtime, 0, 5, previous, &f, request, sizeof request - 1));
-      assert (e->names_revision && e->recognition_revision && e->http.pending_count == 1);
-      assert (!product_flow_http_deny (runtime, 0, 5, previous, &e->http.pending[0], NULL));
+      assert (e->names_revision && e->recognition_revision && e->cold && e->http_state->pending_count == 1);
+      assert (!product_flow_http_deny (runtime, 0, 5, previous, &e->cold->pending[0], NULL));
       if (!pass)
         {
           assert (!product_flow_runtime_close (runtime, 0, 5, previous, PRODUCT_FLOW_END_CLOSED));
           assert (end.calls == 1 && end.snapshot.http.has_denied);
-          assert (!strcmp (end.snapshot.http.denied.name, "retained.test"));
+          assert (!end.snapshot.cold && end.snapshot.http_state);
+          assert (!strcmp (end.snapshot.http_state->denied.name, "retained.test"));
+          product_flow_names_t names;
+          product_flow_names (end.entry, &names);
+          assert (!strcmp (names.request.name, "retained.test"));
+          assert (!strcmp (names.denied.name, "retained.test"));
           assert (product_flow_runtime_flush (runtime) == PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
           assert (!memcmp (end.entry, &end.snapshot, sizeof end.snapshot));
           assert (!product_flow_runtime_release_end (runtime, 0, 5, previous, PRODUCT_FLOW_END_CLOSED));
@@ -177,6 +181,65 @@ target_storage_lifetime (void)
       else
         assert (!product_flow_runtime_flush (runtime));
     }
+  product_flow_runtime_destroy (runtime);
+}
+
+/* Fill the parser arena, retire two entries, then reuse their hot and
+ * cold slots in different orders while a previous END is still in flight. */
+static void
+cold_capacity_and_reuse (void)
+{
+  static const uint8_t head[] = "GET / HTTP/1.1\r\nHost: full.test\r\n\r\n";
+  static const uint8_t prefix[] = {22, 3, 3, 0, 45, 1};
+  product_packet_facts_t f = {
+    .l3_status = PRODUCT_PACKET_L3_COMPLETE, .l4_status = PRODUCT_PACKET_L4_COMPLETE,
+    .ip_family = 4, .protocol = 6, .destination_port = 80, .l4_header_length = 20,
+    .tcp_flags = 16, .tcp_window = 65535, .tcp_sequence = 100,
+    .transport_length = 20 + sizeof head - 1,
+  };
+  f.source_address[15] = 1; f.destination_address[15] = 2;
+  product_worker_layout_t layout = {1, 225};
+  product_flow_entry_packet_t packet = {.facts = &f, .policy = {5, 1, 225}, .timestamp = 1};
+  product_flow_runtime_t *runtime = NULL;
+  observation_t end = {0};
+  assert (!product_flow_runtime_create (&runtime, 0, 1, 5, 4));
+  assert (!product_flow_runtime_set_end_callback (runtime, ended, &end));
+  product_owner_assignment_t a;
+  product_flow_entry_observation_t o;
+  const product_flow_cold_t *cold[4];
+  uint64_t incarnation[4];
+  for (unsigned i = 0; i < 4; ++i)
+    {
+      f.source_port = (uint16_t) (42000 + i);
+      assert (!product_owner_assign (&layout, &f, &a));
+      assert (!product_flow_entry_observe (runtime, &a, &packet, 0, &o));
+      assert (o.created && o.slot == i && !o.entry->cold);
+      incarnation[i] = o.entry->incarnation;
+      assert (!product_flow_entry_identify (runtime, i, 5, incarnation[i], &f, head, sizeof head - 1));
+      cold[i] = o.entry->cold;
+      assert (cold[i] && !strcmp (cold[i]->pending[0].name, "full.test"));
+      for (unsigned j = 0; j < i; ++j) assert (cold[j] != cold[i]);
+    }
+  for (unsigned i = 1; i <= 2; ++i)
+    {
+      assert (!product_flow_runtime_close (runtime, i, 5, incarnation[i], PRODUCT_FLOW_END_CLOSED));
+      assert (!end.entry->cold && end.entry->http_state);
+    }
+  assert (!product_flow_runtime_release_end (runtime, 1, 5, incarnation[1], PRODUCT_FLOW_END_CLOSED));
+  f.source_port = 43000;
+  f.transport_length = 20 + sizeof prefix;
+  assert (!product_owner_assign (&layout, &f, &a));
+  assert (!product_flow_entry_observe (runtime, &a, &packet, 0, &o));
+  assert (o.created && o.slot == 1 && !o.entry->cold);
+  assert (!product_flow_entry_identify (runtime, 1, 5, o.entry->incarnation, &f, prefix, sizeof prefix));
+  assert (o.entry->cold == cold[2] && !o.entry->sni.stop);
+  assert (product_flow_sni_retained_bytes (o.entry) == sizeof prefix);
+  static const uint8_t zero[PRODUCT_TCP_CACHE_SIDE_BYTES];
+  assert (!memcmp (cold[2]->tcp_bytes.bytes[0] + sizeof prefix, zero, sizeof zero - sizeof prefix));
+  assert (!memcmp (cold[2]->tcp_bytes.bytes[1], zero, sizeof zero));
+  assert (!strcmp (end.entry->http_state->current.name, "full.test"));
+  assert (!product_flow_runtime_release_end (runtime, 2, 5, incarnation[2], PRODUCT_FLOW_END_CLOSED));
+  assert (!product_flow_runtime_flush (runtime));
   product_flow_runtime_destroy (runtime);
 }
 
@@ -259,6 +322,7 @@ main (void)
 {
   assert (!product_lpi_init ());
   target_storage_lifetime ();
+  cold_capacity_and_reuse ();
   colliding_close ();
   for (unsigned family = 4; family <= 6; family += 2)
     for (unsigned capacity = 1; capacity <= 2; capacity++)

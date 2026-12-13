@@ -1,15 +1,50 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 #include "product_flow_entry.h"
 
 #include <string.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+static void *
+lazy_zero_alloc (size_t bytes)
+{
+  if (!bytes)
+    return NULL;
+  void *p = mmap (NULL, bytes, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? NULL : p;
+}
+
+static void
+lazy_zero_free (void *p, size_t bytes)
+{
+  if (p && bytes)
+    munmap (p, bytes);
+}
 
 #define NO_SLOT UINT32_MAX
 typedef struct {
   product_flow_entry_t entry;
+  product_flow_runtime_t *owner;
   uint32_t next;
 } flow_slot_t;
+
+_Static_assert (sizeof (flow_slot_t) <= 760, "Flow slot must be at least 12x denser");
+
+/* END can remain in flight while other flows recycle their parser slots.
+ * Keep the final targets and diagnostic state, never the head or pending batch. */
+typedef union flow_http_end {
+  product_http_flow_t facts;
+  union flow_http_end *next;
+} flow_http_end_t;
 
 _Static_assert (offsetof (flow_slot_t, entry) == 0,
                 "FlowEntry address validation requires slot offset zero");
@@ -45,6 +80,10 @@ _Static_assert (sizeof (flow_index_t) == 56,
 struct product_flow_runtime {
   product_flow_runtime_snapshot_t stats;
   flow_slot_t *slots;
+  product_flow_cold_t *cold_slots, *cold_free;
+  flow_http_end_t *http_ends, *http_free;
+  size_t cold_bytes, http_end_bytes;
+  uint32_t cold_used, http_used;
   uint32_t *buckets;
   flow_timer_heap_entry_t *heap;
   uint32_t bucket_count;
@@ -56,6 +95,117 @@ struct product_flow_runtime {
   flow_index_t *index;
 #endif
 };
+
+/* The initial member of a live slot is its entry. Each slot can have at
+ * most one parser and at most one END, so neither arena can run out before
+ * the runtime itself. No link initialization walks the cold pages. */
+product_flow_cold_t *
+product_flow_cold_acquire (product_flow_entry_t *entry)
+{
+  product_flow_runtime_t *pool = ((flow_slot_t *) entry)->owner;
+  product_flow_cold_t *cold = pool->cold_free;
+  if (cold)
+    {
+      pool->cold_free = cold->next;
+      cold->next = NULL;
+    }
+  else
+    {
+      if (pool->cold_used == pool->stats.capacity) abort ();
+      cold = &pool->cold_slots[pool->cold_used++];
+    }
+  entry->cold = cold;
+  return cold;
+}
+
+static void
+clear_http (product_http_flow_t *h, const product_flow_entry_t *entry)
+{
+  if (h->has_current) memset (&h->current, 0, sizeof h->current);
+  if (h->has_recent_valid) memset (&h->recent_valid, 0, sizeof h->recent_valid);
+  if (entry->http.has_denied)
+    {
+      memset (&h->denied, 0, sizeof h->denied);
+      memset (&h->denied_rule, 0, sizeof h->denied_rule);
+    }
+  if (entry->http_mode == PRODUCT_HTTP_SOCKS)
+    memset (&h->socks, 0, sizeof h->socks);
+  else
+    memset (&h->parser, 0, sizeof h->parser);
+  memset (h, 0, offsetof (product_http_flow_t, current));
+}
+
+void
+product_flow_cold_release (product_flow_entry_t *entry)
+{
+  product_flow_cold_t *cold = entry->cold;
+  if (!cold) return;
+  product_flow_runtime_t *pool = ((flow_slot_t *) entry)->owner;
+  if (product_flow_direct_target (entry))
+    {
+      product_http_flow_t *h = &cold->http;
+      memset (cold->head, 0, h->head_used);
+      memset (cold->pending, 0, h->pending_used * sizeof cold->pending[0]);
+      clear_http (h, entry);
+      entry->http_state = NULL;
+    }
+  else if (entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_TCP)
+    {
+      product_tcp_byte_cache_t *cache = &cold->tcp_bytes;
+      for (unsigned side = 0; side < 2; ++side)
+        for (unsigned i = 0; i < cache->range_count[side]; ++i)
+          {
+            unsigned first = cache->ranges[side][i].first;
+            memset (cache->bytes[side] + first, 0, cache->ranges[side][i].last - first);
+          }
+      size_t metadata = offsetof (product_tcp_byte_cache_t, base_sequence);
+      memset ((uint8_t *) cache + metadata, 0, sizeof *cache - metadata);
+    }
+  else
+    {
+      product_quic_crypto_t *q = &cold->quic_crypto;
+      for (unsigned i = 0; i < q->range_count; ++i)
+        memset (q->bytes + q->ranges[i].first, 0, q->ranges[i].last - q->ranges[i].first);
+      size_t metadata = offsetof (product_quic_crypto_t, ranges);
+      memset ((uint8_t *) q + metadata, 0, sizeof *q - metadata);
+    }
+  entry->cold = NULL;
+  cold->next = pool->cold_free;
+  pool->cold_free = cold;
+}
+
+static void
+retain_http_end (product_flow_runtime_t *pool, product_flow_entry_t *entry)
+{
+  flow_http_end_t *end = pool->http_free;
+  if (end)
+    pool->http_free = end->next;
+  else
+    {
+      if (pool->http_used == pool->stats.capacity) abort ();
+      end = &pool->http_ends[pool->http_used++];
+    }
+  const product_http_flow_t *h = entry->http_state;
+  product_http_flow_t *saved = &end->facts;
+  memcpy (saved, h, offsetof (product_http_flow_t, current));
+  if (h->has_current) saved->current = h->current;
+  if (h->has_recent_valid) saved->recent_valid = h->recent_valid;
+  if (entry->http.has_denied)
+    {
+      saved->denied = h->denied;
+      saved->denied_rule = h->denied_rule;
+    }
+  if (entry->http_mode == PRODUCT_HTTP_SOCKS)
+    {
+      size_t offset = offsetof (product_socks_target_t, length);
+      memcpy ((uint8_t *) &saved->socks + offset, (const uint8_t *) &h->socks + offset,
+              sizeof h->socks - offset);
+    }
+  else
+    saved->parser = h->parser;
+  product_flow_cold_release (entry);
+  entry->http_state = saved;
+}
 
 static int
 assignment_is_eligible (const product_owner_assignment_t *assignment)
@@ -129,12 +279,10 @@ find_entry (const product_flow_runtime_t *pool,
       if (projection->canonical_hash != assignment->canonical_hash
           || !key_equal (&projection->key, &assignment->key))
         continue;
-      /* Bucket misses never touch the large entry. The matched entry remains
-       * authoritative; the index is not an independently mutable identity. */
+      /* The full typed key was compared above. It is immutable between
+       * index publication and unlink on this owner. */
       const product_flow_entry_t *entry = &pool->slots[index].entry;
-      if (entry->linked && entry->in_use
-          && entry->canonical_hash == assignment->canonical_hash
-          && key_equal (&entry->key, &assignment->key))
+      if (entry->linked && entry->in_use && entry->canonical_hash == assignment->canonical_hash)
         return index;
     }
 #else
@@ -185,13 +333,15 @@ product_flow_runtime_prefetch (
     }
   else if (stage == PRODUCT_FLOW_PREFETCH_STATE)
     {
-      uint32_t slot = find_entry (pool, assignment);
-      if (slot != NO_SLOT)
+      /* A hint for the likely head only. Leave chain traversal, collision
+       * resolution and incarnation checks to the consuming packet. */
+      uint32_t slot = pool->buckets[bucket];
+      if (slot != NO_SLOT && assignment->canonical_hash == pool->index[slot].canonical_hash)
         {
           const product_flow_entry_t *entry = &pool->slots[slot].entry;
           prefetch_read (&entry->incarnation);
-          prefetch_read (&entry->side_packets);
           prefetch_read (&entry->protocol_state);
+          prefetch_read (&entry->policy_revision);
           prefetch_read (&entry->sni.deadline_us);
           prefetch_read (&entry->lpi.stop_reason);
         }
@@ -344,9 +494,15 @@ release_slot (product_flow_runtime_t *pool, uint32_t slot)
   flow_slot_t *old = &pool->slots[slot];
   unsigned protocol = entry_protocol (&old->entry);
   timer_remove (pool, &old->entry);
-  /* Common cleanup for native END free and drained administrative cleanup.
-   * Current entries own only inline state: there are no attachment objects or
-   * retained packets to free. Future actual attachments belong at this seam. */
+  if (old->entry.cold)
+    product_flow_cold_release (&old->entry); /* drained administrative release */
+  else if (old->entry.http_state)
+    {
+      flow_http_end_t *end = (flow_http_end_t *) old->entry.http_state;
+      clear_http (&end->facts, &old->entry);
+      end->next = pool->http_free;
+      pool->http_free = end;
+    }
   if (old->entry.linked)
     --pool->stats.linked_entries;
   else
@@ -355,16 +511,7 @@ release_slot (product_flow_runtime_t *pool, uint32_t slot)
   memset (&pool->index[slot], 0, sizeof (pool->index[slot]));
   pool->index[slot].next = NO_SLOT;
 #endif
-  /* Normal END has already stopped SNI: that clears all TCP ranges and
-   * metadata, or the anchored QUIC / selected DTLS buffer. Only HTTP and
-   * SOCKS can take the zero union over afterwards. A linked administrative
-   * release bypasses END, so it must also clear any live reassembly. */
-  if (old->entry.linked)
-    memset (&old->entry, 0, sizeof (old->entry));
-  else if (product_flow_direct_target (&old->entry))
-    memset (&old->entry, 0, offsetof (product_flow_entry_t, http) + sizeof (old->entry.http));
-  else
-    memset (&old->entry, 0, offsetof (product_flow_entry_t, tcp_bytes));
+  memset (&old->entry, 0, sizeof old->entry);
   old->next = pool->free_head;
   pool->free_head = slot;
   --pool->stats.active_entries;
@@ -434,6 +581,8 @@ product_flow_runtime_close (product_flow_runtime_t *pool, uint32_t slot,
   old->entry.linked = 0;
   old->entry.end_reason = reason;
   product_flow_sni_stop (&old->entry, PRODUCT_SNI_FLOW_END);
+  if (product_flow_direct_target (&old->entry))
+    retain_http_end (pool, &old->entry);
   if (!old->entry.lpi.stop_reason)
     {
       old->entry.lpi.stop_reason = PRODUCT_LPI_STOP_FLOW_END;
@@ -564,7 +713,8 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   index_bytes = (index_bytes + FLOW_INDEX_ALIGNMENT - 1) / FLOW_INDEX_ALIGNMENT
                 * FLOW_INDEX_ALIGNMENT;
 #endif
-  if ((uint64_t) capacity * sizeof (flow_slot_t) > SIZE_MAX
+  if ((uint64_t) capacity * sizeof (product_flow_cold_t) > SIZE_MAX
+      || (uint64_t) capacity * sizeof (flow_slot_t) > SIZE_MAX
       || (uint64_t) capacity * sizeof (flow_timer_heap_entry_t) > SIZE_MAX
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       || index_bytes > SIZE_MAX
@@ -574,14 +724,20 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   product_flow_runtime_t *pool = calloc (1, sizeof (*pool));
   if (!pool)
     return PRODUCT_FLOW_ENTRY_STATUS_ALLOCATION_FAILED;
+  pool->cold_bytes = (size_t) capacity * sizeof (*pool->cold_slots);
+  pool->http_end_bytes = (size_t) capacity * sizeof (*pool->http_ends);
   pool->slots = calloc (capacity, sizeof (*pool->slots));
+  /* Bypass libvppinfra's calloc interposition so cold parser arenas stay
+   * demand-paged kernel zero pages instead of faulting VPP's main heap. */
+  pool->cold_slots = lazy_zero_alloc (pool->cold_bytes);
+  pool->http_ends = lazy_zero_alloc (pool->http_end_bytes);
   pool->buckets = calloc (buckets, sizeof (*pool->buckets));
   pool->heap = calloc (capacity, sizeof (*pool->heap));
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   /* reset_links initializes next; key and hash are written before linking. */
   pool->index = aligned_alloc (FLOW_INDEX_ALIGNMENT, (size_t) index_bytes);
 #endif
-  if (!pool->slots || !pool->buckets || !pool->heap)
+  if (!pool->slots || !pool->cold_slots || !pool->http_ends || !pool->buckets || !pool->heap)
     {
       product_flow_runtime_destroy (pool);
       return PRODUCT_FLOW_ENTRY_STATUS_ALLOCATION_FAILED;
@@ -599,6 +755,8 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   pool->stats.capacity = capacity;
   pool->stats.allocated_bytes = sizeof (*pool)
     + (uint64_t) capacity * sizeof (*pool->slots)
+    + (uint64_t) capacity * sizeof (*pool->cold_slots)
+    + (uint64_t) capacity * sizeof (*pool->http_ends)
     + (uint64_t) capacity * sizeof (*pool->heap)
     + (uint64_t) buckets * sizeof (*pool->buckets)
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -781,6 +939,7 @@ product_flow_entry_observe_impl (
       pool->buckets[bucket] = slot;
 #endif
       entry = &pool->slots[slot].entry;
+      pool->slots[slot].owner = pool;
       entry->in_use = 1U;
       entry->heap_position = NO_SLOT;
       entry->linked = 1U;
@@ -959,6 +1118,8 @@ product_flow_runtime_destroy (product_flow_runtime_t *pool)
 #endif
       )
     (void) product_flow_runtime_flush (pool);
+  lazy_zero_free (pool->http_ends, pool->http_end_bytes);
+  lazy_zero_free (pool->cold_slots, pool->cold_bytes);
   free (pool->slots);
   free (pool->buckets);
   free (pool->heap);

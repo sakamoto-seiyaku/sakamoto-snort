@@ -78,25 +78,8 @@ product_batch_flow_prefetch (vlib_main_t *vm, vlib_buffer_t **buffers,
     .key = { .kind = metadata.key_kind, .query_class = metadata.query_class,
       .ip_family = metadata.ip_family, .protocol = metadata.protocol },
   };
-  if (stage != PRODUCT_FLOW_PREFETCH_BUCKET)
-    {
-      const u8 *packet = vlib_buffer_get_current (buffer);
-      u32 width = metadata.ip_family == 4 ? 4 : 16;
-      u32 offset = metadata.ip_family == 4 ? 12 : 8;
-      u8 *source = assignment.source_is_a ? assignment.key.address_a : assignment.key.address_b;
-      u8 *destination = assignment.source_is_a ? assignment.key.address_b : assignment.key.address_a;
-      clib_memcpy_fast (source + 16 - width, packet + offset, width);
-      clib_memcpy_fast (destination + 16 - width, packet + offset + width, width);
-      if (metadata.key_kind == PRODUCT_OWNER_KEY_L4_PORTS)
-        {
-          assignment.key.transport.ports.a = assignment.source_is_a
-            ? metadata.source_port : metadata.destination_port;
-          assignment.key.transport.ports.b = assignment.source_is_a
-            ? metadata.destination_port : metadata.source_port;
-        }
-      else if (metadata.key_kind == PRODUCT_OWNER_KEY_ICMP_QUERY)
-        assignment.key.transport.query.identifier = metadata.transport.icmp.identifier;
-    }
+  /* Only the typed tag and supplied hash are needed for a read hint.
+   * The consumer still constructs and verifies the entire canonical key. */
   product_flow_runtime_prefetch (graph->flow_pools[worker], &assignment, stage);
 }
 

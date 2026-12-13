@@ -21,6 +21,25 @@
 #undef product_flow_quic_observe
 #undef product_quic_init
 
+/* Private parser probes also need an owner for on-demand CRYPTO storage. */
+static product_flow_entry_t *udp_entry(product_flow_runtime_t **pool)
+{
+  assert(!product_flow_runtime_create(pool,0,1,7,1));
+  product_packet_facts_t f={.l3_status=1,.l4_status=1,.ip_family=4,.protocol=17,
+    .source_port=42000,.destination_port=443,.l4_header_length=8,
+    .transport_length=1208,.packet_length=1228};
+  f.source_address[0]=10;f.destination_address[0]=11;
+  product_worker_layout_t layout={1,1};product_owner_assignment_t owner;
+  assert(!product_owner_assign(&layout,&f,&owner));
+  product_flow_entry_packet_t input={.facts=&f,.policy={7,1,1},.uid=17,.timestamp=1};
+  product_flow_entry_observation_t o;
+  assert(!product_flow_entry_observe(*pool,&owner,&input,0,&o));
+  product_flow_entry_t *entry=NULL;
+  assert(!product_flow_runtime_active_entry(*pool,o.slot,7,o.entry->incarnation,&entry));
+  assert(!entry->cold);
+  return entry;
+}
+
 static void rfc_keys_and_packet_number(void)
 {
   /* RFC 9001 Appendix A.1, client keys for the DCID in Appendix A.2. */
@@ -36,28 +55,30 @@ static void rfc_keys_and_packet_number(void)
   assert(!memcmp(keys.iv,iv,sizeof iv));
   assert(!memcmp(keys.hp,hp,sizeof hp));
 
-  product_flow_entry_t entry={0};
+  product_flow_runtime_t *pool=NULL;
+  product_flow_entry_t *entry=udp_entry(&pool);
   unsigned consumed=0;
   uint8_t bad[sizeof rfc_initial];
   memcpy(bad,rfc_initial,sizeof bad);
   bad[sizeof bad-1]^=1;
-  assert(initial(bad,sizeof bad,&entry,&consumed)==PRODUCT_SNI_QUIC_AUTH);
-  assert(!entry.quic_crypto.anchored && !entry.sni.bytes && !entry.sni.result);
-  assert(initial(rfc_initial,sizeof rfc_initial-1,&entry,&consumed)==PRODUCT_SNI_MALFORMED);
-  assert(!entry.quic_crypto.anchored && !entry.sni.work);
-  assert(initial(rfc_initial,sizeof rfc_initial,&entry,&consumed)==PRODUCT_SNI_COMPLETE);
-  assert(consumed==sizeof rfc_initial && entry.quic_crypto.anchored);
-  assert(entry.quic_crypto.largest_pn==2);
+  assert(initial(bad,sizeof bad,entry,&consumed)==PRODUCT_SNI_QUIC_AUTH);
+  assert(!entry->cold && !entry->sni.bytes && !entry->sni.result);
+  assert(initial(rfc_initial,sizeof rfc_initial-1,entry,&consumed)==PRODUCT_SNI_MALFORMED);
+  assert(!entry->cold && !entry->sni.work);
+  assert(initial(rfc_initial,sizeof rfc_initial,entry,&consumed)==PRODUCT_SNI_COMPLETE);
+  assert(consumed==sizeof rfc_initial && entry->cold->quic_crypto.anchored);
+  assert(entry->cold->quic_crypto.largest_pn==2);
 
   /* Just inside the half-window the duplicate authenticates as PN 2.
    * At the boundary it maps to 2^32+2, so the RFC tag must fail. */
   const uint64_t half_window=UINT64_C(1)<<31;
-  entry.quic_crypto.largest_pn=half_window;
-  assert(initial(rfc_initial,sizeof rfc_initial,&entry,&consumed)==PRODUCT_SNI_RUNNING);
-  assert(entry.quic_crypto.largest_pn==half_window);
-  entry.quic_crypto.largest_pn=half_window+1;
-  assert(initial(rfc_initial,sizeof rfc_initial,&entry,&consumed)==PRODUCT_SNI_QUIC_AUTH);
-  assert(entry.quic_crypto.largest_pn==half_window+1);
+  entry->cold->quic_crypto.largest_pn=half_window;
+  assert(initial(rfc_initial,sizeof rfc_initial,entry,&consumed)==PRODUCT_SNI_RUNNING);
+  assert(entry->cold->quic_crypto.largest_pn==half_window);
+  entry->cold->quic_crypto.largest_pn=half_window+1;
+  assert(initial(rfc_initial,sizeof rfc_initial,entry,&consumed)==PRODUCT_SNI_QUIC_AUTH);
+  assert(entry->cold->quic_crypto.largest_pn==half_window+1);
+  product_flow_runtime_destroy(pool);
 }
 
 static void rfc_work_budget(void)
@@ -66,14 +87,16 @@ static void rfc_work_budget(void)
    * and once for parsing. One byte less must stop before publication. */
   const unsigned hello=241,work=sizeof rfc_initial+2*hello;
   for(unsigned shortfall=0;shortfall<=1;++shortfall) {
-    product_flow_entry_t entry={0};
-    entry.key.protocol=17;
-    entry.sni.work=QUIC_WORK_LIMIT-work+shortfall;
-    product_flow_quic_observe(&entry,rfc_initial,sizeof rfc_initial);
-    assert(entry.sni.bytes==hello && !product_flow_sni_retained_bytes(&entry));
-    assert(entry.sni.work==(shortfall?QUIC_WORK_LIMIT-hello+1:QUIC_WORK_LIMIT));
-    assert(entry.sni.stop==(shortfall?PRODUCT_SNI_BYTE_BUDGET:PRODUCT_SNI_COMPLETE));
-    assert(entry.sni.result==(shortfall?PRODUCT_SNI_UNAVAILABLE:PRODUCT_SNI_NAME));
+    product_flow_runtime_t *pool=NULL;
+    product_flow_entry_t *entry=udp_entry(&pool);
+    entry->sni.work=QUIC_WORK_LIMIT-work+shortfall;
+    product_flow_quic_observe(entry,rfc_initial,sizeof rfc_initial);
+    assert(!entry->cold);
+    assert(entry->sni.bytes==hello && !product_flow_sni_retained_bytes(entry));
+    assert(entry->sni.work==(shortfall?QUIC_WORK_LIMIT-hello+1:QUIC_WORK_LIMIT));
+    assert(entry->sni.stop==(shortfall?PRODUCT_SNI_BYTE_BUDGET:PRODUCT_SNI_COMPLETE));
+    assert(entry->sni.result==(shortfall?PRODUCT_SNI_UNAVAILABLE:PRODUCT_SNI_NAME));
+    product_flow_runtime_destroy(pool);
   }
 }
 
@@ -236,8 +259,7 @@ static void ended(void *context,const product_flow_entry_t *entry,uint32_t slot,
   (void)slot;assert(reason==PRODUCT_FLOW_END_CLOSED);
   assert(!entry->linked && entry->sni.stop);
   assert(!product_flow_sni_retained_bytes(entry));
-  const uint8_t *bytes=(const uint8_t *)&entry->quic_crypto;
-  for(unsigned i=0;i<sizeof entry->quic_crypto;++i) assert(!bytes[i]);
+  assert(!entry->cold);
   ++((ended_t *)context)->calls;
 }
 static uint64_t now_ns(void)
@@ -287,7 +309,9 @@ static void load(const char *path,unsigned capacity,unsigned cycles)
         assert(product_flow_sni_retained_bytes(o.entry)==v->retained);
         total+=v->retained;slots[i]=o.slot;incarnations[i]=o.entry->incarnation;
         if(o.entry->sni.work>peak_work) peak_work=o.entry->sni.work;
-        if(o.entry->quic_crypto.range_count>peak_ranges) peak_ranges=o.entry->quic_crypto.range_count;
+        if(v->stop) assert(!o.entry->cold);
+        if(o.entry->cold && o.entry->cold->quic_crypto.range_count>peak_ranges)
+          peak_ranges=o.entry->cold->quic_crypto.range_count;
       }
       if(total>peak_retained) peak_retained=total;
       assert(product_flow_runtime_snapshot(pool).active_entries==capacity);++input.timestamp;
@@ -358,7 +382,7 @@ int main(int argc,char **argv)
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,
                                      (const uint8_t *)"x",1));
-  assert(!o.entry->sni.result && !o.entry->sni.stop);
+  assert(!o.entry->sni.result && !o.entry->sni.stop && !o.entry->cold);
   uint64_t incarnation=o.entry->incarnation;
   f.transport_length=(uint16_t)(size+8);f.packet_length=size+28;input.timestamp=2;
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));

@@ -3,8 +3,8 @@
 #include "product_hello.h"
 #include <string.h>
 
-/* RFC5246 6.2/7.4.1.2 and RFC8446 4.1.2/5.1. Record spans refer into the
- * sole TCP cache. Neither a second Hello nor packet storage is created. */
+/* RFC5246 6.2/7.4.1.2 and RFC8446 4.1.2/5.1. Record spans refer into
+ * the first packet or the sole reassembly cache, only during parsing. */
 #define TLS_RECORDS 32U
 #define TLS_EXTENSIONS 128U
 #define TLS_WORK_LIMIT 131072U
@@ -141,10 +141,10 @@ unsigned product_sni_parse_hello(const uint8_t *p,const product_hello_span_t *sp
 }
 uint32_t product_flow_sni_retained_bytes(const product_flow_entry_t *entry)
 {
-  if(entry->key.protocol==17) return entry->quic_crypto.length;
-  if(entry->key.protocol==6) return product_flow_direct_target(entry) ? 0
-    : entry->tcp_bytes.length[0]+entry->tcp_bytes.length[1];
-  return 0;
+  if(!entry->cold || product_flow_direct_target(entry)) return 0;
+  if(entry->key.protocol==17) return entry->cold->quic_crypto.length;
+  const product_tcp_byte_cache_t *cache=&entry->cold->tcp_bytes;
+  return cache->length[0]+cache->length[1];
 }
 void product_flow_sni_stop(product_flow_entry_t *entry,unsigned reason)
 {
@@ -154,23 +154,7 @@ void product_flow_sni_stop(product_flow_entry_t *entry,unsigned reason)
   entry->sni.stop=(uint8_t)reason;
   entry->sni.deadline_us=0;
   ++entry->names_revision;
-  if(entry->key.protocol==17) {
-    /* No CRYPTO writes precede authenticated anchoring or DTLS selection. */
-    if(entry->quic_crypto.anchored || entry->sni.dtls)
-      memset(&entry->quic_crypto,0,sizeof entry->quic_crypto);
-  } else if(entry->key.protocol==6) {
-    product_tcp_byte_cache_t *cache=&entry->tcp_bytes;
-    if(!cache->started[0] && !cache->started[1]) return;
-    /* Every write is covered by a merged range, including sparse data.
-     * Clear just those spans and the metadata, leaving a zero union. */
-    for(unsigned side=0;side<2;++side)
-      for(unsigned i=0;i<cache->range_count[side];++i) {
-        unsigned first=cache->ranges[side][i].first;
-        memset(cache->bytes[side]+first,0,cache->ranges[side][i].last-first);
-      }
-    size_t metadata=offsetof(product_tcp_byte_cache_t,base_sequence);
-    memset((uint8_t *)cache+metadata,0,sizeof *cache-metadata);
-  }
+  if(entry->cold) product_flow_cold_release(entry);
 }
 void product_flow_sni_observe(product_flow_entry_t *entry,
   const product_packet_facts_t *facts,const uint8_t *payload,uint32_t length)
@@ -190,31 +174,55 @@ void product_flow_sni_observe(product_flow_entry_t *entry,
     product_flow_sni_stop(entry,PRODUCT_SNI_TIMEOUT);return;
   }
   unsigned side=entry->last_flow_direction==PRODUCT_FLOW_DIRECTION_REPLY;
-  product_tcp_byte_cache_t *cache=&entry->tcp_bytes;
   uint32_t sequence=facts->tcp_sequence+!!(facts->tcp_flags&2);
-  if(!length) {
-    if((facts->tcp_flags&2) && !cache->started[side]) {
+  product_tcp_byte_cache_t *cache=entry->cold ? &entry->cold->tcp_bytes : NULL;
+  if(!length && !(facts->tcp_flags&2)) return;
+  if(cache) {
+    if(!cache->started[side]) {
       cache->started[side]=1;cache->base_sequence[side]=sequence;
     }
-    return;
+  } else if(!(entry->syn_started & (1U<<side))) {
+    entry->syn_started |= (uint8_t)(1U<<side);
+    entry->syn_sequence[side]=sequence;
   }
+  if(!length) return;
   if(!s->attempts) {
     s->started_us=entry->last_seen;
     s->deadline_us=entry->last_seen>UINT64_MAX-PRODUCT_SNI_TIMEOUT_US
       ? UINT64_MAX : entry->last_seen+PRODUCT_SNI_TIMEOUT_US;
   }
   ++s->attempts;
-  if(!cache->started[side]) {
-    cache->started[side]=1;cache->base_sequence[side]=sequence;
-  }
   /* Unsigned subtraction handles wrap; the admitted window is far below
    * half the sequence space. Data preceding the anchored start is unsupported. */
-  uint32_t first=sequence-cache->base_sequence[side];
+  uint32_t first=sequence-(cache ? cache->base_sequence[side] : entry->syn_sequence[side]);
   if(first>=PRODUCT_TCP_CACHE_SIDE_BYTES || length>PRODUCT_TCP_CACHE_SIDE_BYTES-first
      || length>TLS_WORK_LIMIT-s->work) {
     product_flow_sni_stop(entry,PRODUCT_SNI_BYTE_BUDGET);return;
   }
   s->work+=length;
+  if(!cache) {
+    /* First span: charge exactly the same unique and contiguous bytes, but
+     * parse directly from the synchronous borrow. A complete Hello or a
+     * non-TLS head needs no reassembly slot, even transiently. */
+    s->bytes+=length;
+    if(!first) {
+      s->work+=length; /* first span is at most 4096 bytes */
+      unsigned stop=client_hello(payload,length,s);
+      if(stop) {product_flow_sni_stop(entry,stop);return;}
+    }
+    cache=&product_flow_cold_acquire(entry)->tcp_bytes;
+    for(unsigned i=0;i<2;++i) {
+      cache->started[i]=(uint8_t)((entry->syn_started>>i)&1U);
+      cache->base_sequence[i]=entry->syn_sequence[i];
+    }
+    memcpy(cache->bytes[side]+first,payload,length);
+    cache->ranges[side][0].first=(uint16_t)first;
+    cache->ranges[side][0].last=(uint16_t)(first+length);
+    cache->range_count[side]=1;
+    cache->length[side]=(uint16_t)length;
+    if(!first) cache->contiguous[side]=(uint16_t)length;
+    return;
+  }
   unsigned last=first+length, count=cache->range_count[side], unique=length;
   unsigned begin=0,end=0, merged_first=first,merged_last=last;
   while(begin<count && cache->ranges[side][begin].last<first) ++begin;

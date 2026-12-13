@@ -158,7 +158,7 @@ static unsigned insert_crypto(product_quic_crypto_t *q,product_sni_state_t *s,
 }
 static unsigned frames(const uint8_t *p,unsigned n,product_flow_entry_t *entry)
 {
-  product_quic_crypto_t *q=&entry->quic_crypto;
+  product_quic_crypto_t *q=&entry->cold->quic_crypto;
   product_sni_state_t *state=&entry->sni;
   unsigned at=0,count=0,frame_count=0;
   while(at<n) {
@@ -205,7 +205,7 @@ static unsigned frames(const uint8_t *p,unsigned n,product_flow_entry_t *entry)
 static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
                         unsigned *consumed)
 {
-  product_quic_crypto_t *q=&entry->quic_crypto;
+  product_quic_crypto_t *q=entry->cold ? &entry->cold->quic_crypto : NULL;
   if(n<5) return PRODUCT_SNI_MALFORMED;
   uint32_t version=(uint32_t)p[1]<<24|(uint32_t)p[2]<<16|(uint32_t)p[3]<<8|p[4];
   if(version!=1) return PRODUCT_SNI_QUIC_VERSION;
@@ -215,7 +215,7 @@ static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
   unsigned dcid_size=p[at++];
   if(dcid_size>20 || dcid_size>n-at) return PRODUCT_SNI_MALFORMED;
   const uint8_t *dcid=p+at;at+=dcid_size;
-  if(q->anchored && (q->dcid_size!=dcid_size || memcmp(q->dcid,dcid,dcid_size)))
+  if(q && q->anchored && (q->dcid_size!=dcid_size || memcmp(q->dcid,dcid,dcid_size)))
     return PRODUCT_SNI_UNSUPPORTED;
   if(at==n) return PRODUCT_SNI_MALFORMED;
   unsigned scid_size=p[at++];
@@ -250,7 +250,7 @@ static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
   }
   /* RFC9000 Appendix A.3 after the first observed PN window. A missing
    * earlier flight cannot be guessed; only authenticated packets advance it. */
-  if(q->anchored) {
+  if(q && q->anchored) {
     uint64_t expected=q->largest_pn+1,window=UINT64_C(1)<<(8*pn_size);
     pn=(expected&~(window-1))|pn;
     if(pn+window/2<=expected && pn<(UINT64_C(1)<<62)-window) pn+=window;
@@ -267,6 +267,8 @@ static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
   if(rc==MBEDTLS_ERR_GCM_AUTH_FAILED) return PRODUCT_SNI_QUIC_AUTH;
   if(rc) return PRODUCT_SNI_CRYPTO_ERROR;
   if(packet[0]&12) return PRODUCT_SNI_MALFORMED;
+  /* Invalid or unauthenticated Initials never need reassembly storage. */
+  if(!q) q=&product_flow_cold_acquire(entry)->quic_crypto;
   if(!q->anchored) {
     memcpy(q->dcid,dcid,dcid_size);q->dcid_size=(uint8_t)dcid_size;
     q->direction=entry->last_flow_direction;q->anchored=1;q->largest_pn=pn;
@@ -292,8 +294,8 @@ void product_flow_quic_observe(product_flow_entry_t *entry,
   }
   s->work+=length;
   unsigned stop=PRODUCT_SNI_RUNNING;
-  if((payload[0]&0xc0)==0xc0 && (!entry->quic_crypto.anchored
-      || entry->quic_crypto.direction==entry->last_flow_direction)) {
+  if((payload[0]&0xc0)==0xc0 && (!entry->cold
+      || entry->cold->quic_crypto.direction==entry->last_flow_direction)) {
     /* Minimum Initial size applies to the UDP datagram, not each coalesced
      * QUIC packet. Bound crypto invocations independently of tiny framing. */
     if(length<1200) stop=PRODUCT_SNI_MALFORMED;

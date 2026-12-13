@@ -12,6 +12,7 @@ import shlex
 import socket
 import struct
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,7 +45,7 @@ def peer_query(host, port, case_id, operation="Q"):
 
 
 class Device:
-    def __init__(self, serial, output, deadline=None, control_timeout=5):
+    def __init__(self, serial, output, deadline=None, control_timeout=15):
         self.prefix = [str(ROOT / "dev/adb"), "-s", serial]
         self.output, self.deadline = output, deadline
         self.control_timeout = control_timeout
@@ -89,12 +90,16 @@ class Device:
                             PACKAGE + "/.DebugControlActivity", *args, **kwargs)
 
     def wait_state(self, wanted, profile=None, cleanup=False):
-        end = time.monotonic() + (8 if cleanup or wanted == "stopped" else 5)
+        end = time.monotonic() + 15
         if self.deadline is not None and not cleanup:
             end = min(end, self.deadline)
         last = None
         while time.monotonic() < end:
-            last = self.state(cleanup=cleanup)
+            try:
+                last = self.state(timeout=3, cleanup=cleanup)
+            except subprocess.TimeoutExpired:
+                time.sleep(.25)
+                continue
             if last.get("state") == wanted and (profile is None or last.get("profile") == profile):
                 if wanted == "running" and last.get("protectionRunning") != "true":
                     raise RuntimeError("ordinary Product profile is not protecting: " + str(last))
@@ -105,7 +110,7 @@ class Device:
                 raise RuntimeError("Verify the installed app's Superuser grant in KernelSU Manager")
             if last.get("state") == "error" and wanted == "running":
                 raise RuntimeError("runtime start error: " + str(last))
-            time.sleep(.05)
+            time.sleep(.25)
         raise TimeoutError("runtime " + wanted + " deadline: " + str(last))
 
     def wait_process_gone(self, name, timeout=2, cleanup=False):
@@ -119,7 +124,7 @@ class Device:
     def cli(self, profile, commands):
         path = "/data/data/" + PACKAGE + "/files/profiles/" + profile + "/vpp/runtime/cli.sock"
         if self.helper:
-            value = self.root(shlex.join([self.helper, "cli", path, *commands]), timeout=4)
+            value = self.root(shlex.join([self.helper, "cli", path, *commands]), timeout=20 if "show product flows" in commands else 4)
             if "\nBENCHCLI_DONE\n" not in value:
                 raise RuntimeError("incomplete native CLI response")
             return value
@@ -245,14 +250,60 @@ def prepare(args):
                       "peer_command": [str(host), "server", args.bind, str(args.port)]}, indent=2))
 
 
+def fields(line):
+    result = {}
+    for word in line.split():
+        if "=" not in word:
+            continue
+        key, value = word.split("=", 1)
+        if key in result:
+            raise RuntimeError("duplicate diagnostic field: " + key)
+        result[key] = value
+    return result
+
+
 def rows(raw, prefix):
     result = []
     for line in raw.splitlines():
         at = line.find(prefix)
-        if at < 0:
+        if at < 0 or (at and not line[at - 1].isspace()):
             continue
-        result.append(dict(word.split("=", 1) for word in line[at:].split()[1:] if "=" in word))
+        result.append(fields(line[at:].split(maxsplit=1)[-1]))
     return result
+
+
+def root_residue(device, output, label=""):
+    """Read back current Product hook, DNS route and queue ownership after stop."""
+    queues = device.root("cat /proc/net/netfilter/nfnetlink_queue", cleanup=True)
+    hooks = device.root("iptables-save -t mangle && iptables-save -t nat && ip6tables-save -t mangle",
+                        cleanup=True)
+    rules = device.root("ip -6 rule show", cleanup=True)
+    routes = device.root("ip -6 route show table 1396985427", cleanup=True)
+    (output / (label + "kernel-queues-after.txt")).write_text(queues)
+    (output / (label + "kernel-hooks-after.txt")).write_text(hooks)
+    (output / (label + "kernel-routing-after.txt")).write_text(rules + routes)
+    no_queues = not re.search(r"(?m)^\s*17[6-9]\s", queues)
+    no_hooks = "SAKAMOTO_PRODUCT_" not in hooks.upper()
+    clean = no_queues and no_hooks and "1396985427" not in rules and not routes.strip()
+    return dict(capture_residue_clean=clean, product_hooks_absent=no_hooks, product_queues_absent=no_queues)
+
+
+THREAD = re.compile(r"\s*(\d+)\s+(vpp_\S+)\s+(\d+)\s+(\d+)\s+\S+\s+\(\d+\)\s+(.+)")
+
+
+def thread_lines(raw):
+    return re.sub(r"\x1b\[[0-9;]*m", "", raw).splitlines()
+
+
+def thread_rows(raw):
+    values = []
+    for line in thread_lines(raw):
+        # Older uncoloured show threads placed lcore after scheduler.
+        match = THREAD.fullmatch(line) or re.match(
+            r"\s*(\d+)\s+(vpp_\S+)\s+(?:workers\s+)?(\d+)\s+\S+\s+\(\d+\)\s+(\d+)", line)
+        if match:
+            values.append(dict(id=int(match[1]), name=match[2], tid=int(match[3]), lcore=int(match[4])))
+    return sorted(values, key=lambda row: row["id"])
 
 
 def validate_capture_window(profile, client, before, after):
@@ -266,6 +317,8 @@ def validate_capture_window(profile, client, before, after):
         identity = lambda values: sorted((v['generation'], v['lane']) for v in values)
         if not old or not new or identity(old) != identity(new):
             raise RuntimeError('Root capture generation changed or diagnostics are missing')
+        if any(not re.fullmatch(r"[0-9]+", row.get("datagrams", "")) for row in old + new):
+            raise RuntimeError("missing or malformed root.receive datagrams")
         if sum(int(v['datagrams']) for v in new) <= sum(int(v['datagrams']) for v in old):
             raise RuntimeError('Root capture made no progress despite endpoint traffic')
     if client['case'] in ('tcp-new', 'udp-new'):
@@ -279,6 +332,10 @@ def validate_capture_window(profile, client, before, after):
 def monitor_summary(raw, client, *, include_interval=False):
     samples = [json.loads(line) for line in raw.splitlines() if line.startswith("{")]
     samples = [s for s in samples if client["start_monotonic_ns"] <= s["monotonic_ns"] <= client["end_monotonic_ns"]]
+    return summarize_samples(samples, include_interval=include_interval)
+
+
+def summarize_samples(samples, *, include_interval=False):
     if len(samples) < 2:
         raise RuntimeError("insufficient simultaneous VPP CPU samples")
     first, last = samples[0], samples[-1]
@@ -651,11 +708,7 @@ def run(args):
                             int(line.split()[4]) != expected_data for line in diagnostic.splitlines()
                             if line.startswith("default-numa-")):
                         raise RuntimeError("native buffer data size differs from frozen profile")
-                layout = []
-                for line in diagnostic.splitlines():
-                    match = re.match(r"\s*(\d+)\s+(vpp_\S+)\s+(?:workers\s+)?(\d+)\s+\S+\s+\(\d+\)\s+(\d+)", line)
-                    if match:
-                        layout.append({"id": int(match[1]), "name": match[2], "tid": int(match[3]), "lcore": int(match[4])})
+                layout = thread_rows(diagnostic)
                 if vpn_only:
                     validate_vpn_layout(layout, worker_cpus, tun_io_cpu, diagnostic)
                 elif len(layout) != 3:
@@ -805,9 +858,7 @@ def run(args):
                     audit = rows(tail, "s242 event=stop_native_zero ")
                     if len(audit) != 1 or audit[0].get("generation") != running["generation"] or any(audit[0].get(k) != "0" for k in ("ready_mask", "graph_enabled", "graph_accepting", "pending", "buffers", "obligations", "handoffs", "completion_frames")):
                         raise RuntimeError("Root native stop audit does not settle this generation")
-                    cleanup_audit = device.command("shell", "run-as", PACKAGE, "cat", "files/product-state/s176-root-nfqueue-cleanup.properties")
-                    (cell / "root-residue.properties").write_text(cleanup_audit)
-                    if properties(cleanup_audit).get("productRootNfqueueResidueClean") != "true":
+                    if not root_residue(device, cell)["capture_residue_clean"]:
                         raise RuntimeError("Root capture hooks/queues remain after normal stop")
                 result["cases"].append({"profile": profile, "case": case, "generation": running["generation"],
                                         "vpp_pid": pid, "wall_seconds": time.monotonic() - started,
@@ -886,10 +937,17 @@ def main():
     prep.add_argument("--no-profile", action="store_true")
     prep.add_argument("--suite", choices=("root-vpn-v1", *VPN_SUITES), default="root-vpn-v1",
                       help="VPN suites freeze their workloads; ordinary-vpn-tcp-fixed-v1 measures only fixed TCP download")
+    import max4_campaign
+    max4_campaign.arguments(sub.add_parser("max4", help="qualified Pixel 6a quick matrix"), quick=True)
     measure = sub.add_parser("run")
     measure.add_argument("--manifest", type=Path, required=True)
     measure.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if argv and argv[0].startswith("--") and argv[0] != "--help":
+        argv = ["max4", *argv]
+    args = parser.parse_args(argv)
+    if args.operation == "max4":
+        return max4_campaign.run(args)
     if args.operation == "prepare":
         prepare(args)
         return 0

@@ -8,14 +8,27 @@
 _Static_assert (PRODUCT_PROTOCOL_CATALOG_COUNT <= PRODUCT_RECOGNITION_RESULTS,
                 "recognition sequence holds every mapped catalog result");
 
+_Static_assert (PRODUCT_LPI_MAX_ATTEMPTS <= UINT8_MAX / 2, "Compact payload ordinal");
+
 static void record_result (product_lpi_state_t *state, uint32_t id, unsigned side)
 {
-  if (!product_protocol_bit (id)) return;
+  uint64_t mask = product_protocol_bit (id);
+  if (!mask) return;
+  unsigned bit = (unsigned) __builtin_ctzll (mask);
   for (unsigned i = 0; i < state->result_count; ++i)
-    if (state->sequence[i].id == id) return;
-  state->sequence[state->result_count++] = (product_recognition_result_t) {
-    .id = id, .payload_packet = state->attempts,
-    .flow_direction = side ? PRODUCT_FLOW_DIRECTION_REPLY : PRODUCT_FLOW_DIRECTION_ORIG,
+    if (state->sequence[i].bit == bit) return;
+  unsigned i = state->result_count++;
+  state->sequence[i].bit = (uint8_t) bit;
+  state->sequence[i].packet_side = (uint8_t) (state->attempts * 2U + side);
+}
+
+product_recognition_result_t product_flow_recognition_result (product_lpi_sample_t sample)
+{
+  return (product_recognition_result_t) {
+    .id = product_protocol_id_at (sample.bit),
+    .payload_packet = (uint8_t) (sample.packet_side >> 1),
+    .flow_direction = (sample.packet_side & 1) ? PRODUCT_FLOW_DIRECTION_REPLY
+                                               : PRODUCT_FLOW_DIRECTION_ORIG,
   };
 }
 
@@ -25,7 +38,8 @@ void product_flow_recognition (const product_flow_entry_t *entry,
   *out = (product_flow_recognition_t) { .available = 1,
     .count = entry->lpi.result_count, .stop_reason = entry->lpi.stop_reason };
   memcpy (out->payload_packets, entry->lpi.payload_packets, sizeof out->payload_packets);
-  memcpy (out->sequence, entry->lpi.sequence, sizeof out->sequence);
+  for (unsigned i = 0; i < out->count; ++i)
+    out->sequence[i] = product_flow_recognition_result (entry->lpi.sequence[i]);
 }
 
 int product_lpi_init (void)
@@ -238,9 +252,9 @@ static int recognition_finished (const product_flow_entry_t *entry)
   if (entry->key.protocol != 6 || entry->http_mode == PRODUCT_HTTP_NOT_HTTP) return 1;
   /* A server-first exchange has not ruled out a client request yet. */
   if (entry->http_mode == PRODUCT_HTTP_UNDECIDED) return 0;
-  const product_http_flow_t *h = &entry->http;
+  const product_http_flow_t *h = entry->http_state;
   /* The next packet must retire the previous batch even after CONNECT. */
-  if (h->pending_count || h->completed_in_packet || h->more || h->overflow) return 0;
+  if (h->pending_count || h->completed_in_packet || entry->http.more || h->overflow) return 0;
   if (entry->http_mode == PRODUCT_HTTP_ACTIVE) return h->parser.stop != 0;
   /* SOCKS4 may stop at the request but still needs the two reply bytes. */
   return h->socks.stop && h->socks.server_bytes >= 2;
@@ -277,6 +291,11 @@ product_flow_entry_status_t product_flow_entry_identify (
       || facts->source_port != (source_is_a ? entry->key.transport.ports.a : entry->key.transport.ports.b)
       || facts->destination_port != (source_is_a ? entry->key.transport.ports.b : entry->key.transport.ports.a))
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET;
+  /* A pure ACK without a pending Hello or request batch has no feature
+   * work. Keep the full tuple and length validation above this fast path. */
+  if (!length && facts->protocol == 6 && !(facts->tcp_flags & 2) &&
+      !entry->sni.deadline_us && !product_flow_direct_target (entry))
+    return PRODUCT_FLOW_ENTRY_STATUS_OK;
   if (recognition_finished (entry)) return PRODUCT_FLOW_ENTRY_STATUS_OK;
   uint64_t previous = product_flow_scheduled_deadline (entry);
   product_flow_sni_observe (entry, facts, payload, length);

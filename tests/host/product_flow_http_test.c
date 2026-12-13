@@ -31,6 +31,7 @@ static void open_flow (flow_t *x, unsigned port)
   assert (!product_owner_assign (&layout, &x->f, &x->owner));
   x->f.tcp_flags = 2;                       /* the connection opens with the client SYN */
   packet (x, 0, NULL, 0, x->seq - 1);
+  assert (!x->o.entry->cold && !x->o.entry->http_state);
   x->f.tcp_flags = 16;
 }
 
@@ -47,7 +48,7 @@ static void packet (flow_t *x, int reply, const void *bytes, unsigned size, uint
   assert (!product_flow_entry_identify (x->pool, x->o.slot, 7, x->o.entry->incarnation, f, bytes, size));
 }
 static void send (flow_t *x, const char *text) { packet (x, 0, text, (unsigned) strlen (text), x->seq); x->seq += (uint32_t) strlen (text); }
-static const product_http_flow_t *http (flow_t *x) { return &x->o.entry->http; }
+static const product_http_flow_t *http (flow_t *x) { return x->o.entry->http_state; }
 static void close_flow (flow_t *x) { product_flow_runtime_destroy (x->pool); }
 
 static product_packet_facts_t facts_at (flow_t *x, unsigned size, uint32_t sequence)
@@ -78,8 +79,8 @@ static void a_request_takes_the_flow_storage_from_sni (void)
   send (&x, REQUEST);
   assert (x.o.entry->http_mode == PRODUCT_HTTP_ACTIVE);
   assert (x.o.entry->sni.stop == PRODUCT_SNI_UNSUPPORTED && !x.o.entry->sni.result);
-  assert (http (&x)->pending_count == 1 && http (&x)->has_current && !http (&x)->has_denied);
-  assert (!strcmp (http (&x)->pending[0].name, "example.test") && http (&x)->pending[0].index == 0);
+  assert (http (&x)->pending_count == 1 && http (&x)->has_current && !x.o.entry->http.has_denied);
+  assert (!strcmp (x.o.entry->cold->pending[0].name, "example.test") && x.o.entry->cold->pending[0].index == 0);
   assert (http (&x)->completed_in_packet == 1 && !http (&x)->parser.stop);
   /* The next packet carries no head: nothing is pending, the current target stays. */
   packet (&x, 0, "", 0, x.seq);
@@ -106,22 +107,22 @@ static void pipelined_and_successive_requests_are_reported_in_order (void)
   flow_t x; open_flow (&x, 8080);
   send (&x, "GET /a HTTP/1.1\r\nHost: one.test\r\n\r\nGET http://two.test/b HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\nHost: three.test\r\n\r\n");
   assert (http (&x)->pending_count == 3 && http (&x)->completed_in_packet == 3);
-  assert (!strcmp (http (&x)->pending[0].name, "one.test") && !strcmp (http (&x)->pending[1].name, "two.test")
-          && !strcmp (http (&x)->pending[2].name, "three.test"));
+  assert (!strcmp (x.o.entry->cold->pending[0].name, "one.test") && !strcmp (x.o.entry->cold->pending[1].name, "two.test")
+          && !strcmp (x.o.entry->cold->pending[2].name, "three.test"));
   assert (!strcmp (http (&x)->current.name, "three.test"));
   send (&x, "GET /d HTTP/1.1\r\nHost: four.test\r\n\r\n");
-  assert (http (&x)->pending_count == 1 && http (&x)->pending[0].index == 3);
+  assert (http (&x)->pending_count == 1 && x.o.entry->cold->pending[0].index == 3);
   /* More heads than one batch in one packet: every head is still judged, batch by batch. */
   static const char five[] = "GET /1 HTTP/1.1\r\nHost: a.test\r\n\r\nGET /2 HTTP/1.1\r\nHost: b.test\r\n\r\n"
             "GET /3 HTTP/1.1\r\nHost: c.test\r\n\r\nGET /4 HTTP/1.1\r\nHost: d.test\r\n\r\nGET /5 HTTP/1.1\r\nHost: e.test\r\n\r\n";
   uint32_t start = x.seq;
   packet (&x, 0, five, sizeof (five) - 1, start);
-  assert (http (&x)->pending_count == PRODUCT_HTTP_PENDING && http (&x)->more && http (&x)->completed_in_packet == 4);
-  assert (!strcmp (http (&x)->pending[3].name, "d.test") && !strcmp (http (&x)->current.name, "d.test"));
+  assert (http (&x)->pending_count == PRODUCT_HTTP_PENDING && x.o.entry->http.more && http (&x)->completed_in_packet == 4);
+  assert (!strcmp (x.o.entry->cold->pending[3].name, "d.test") && !strcmp (http (&x)->current.name, "d.test"));
   uint32_t revision = x.o.entry->names_revision;
   resume (&x, five, sizeof (five) - 1, start, 0);
   assert (x.o.entry->names_revision > revision);
-  assert (http (&x)->pending_count == 1 && !http (&x)->more && !strcmp (http (&x)->pending[0].name, "e.test"));
+  assert (http (&x)->pending_count == 1 && !x.o.entry->http.more && !strcmp (x.o.entry->cold->pending[0].name, "e.test"));
   assert (resume_status (&x, five, sizeof (five) - 1, start) == PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);   /* nothing left */
   x.seq = start + sizeof (five) - 1;
   /* A refused packet whose batch was not finished: its retransmission resumes where parsing stopped. */
@@ -129,18 +130,18 @@ static void pipelined_and_successive_requests_are_reported_in_order (void)
             "GET /3 HTTP/1.1\r\nHost: c.test\r\n\r\nGET /4 HTTP/1.1\r\nHost: d.test\r\n\r\nGET /5 HTTP/1.1\r\nHost: f.test\r\n\r\n";
   start = x.seq;
   packet (&x, 0, six, sizeof (six) - 1, start);
-  assert (http (&x)->more);
+  assert (x.o.entry->http.more);
   packet (&x, 0, six, sizeof (six) - 1, start);              /* retransmission */
-  assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->pending[0].name, "f.test") && !http (&x)->more);
+  assert (http (&x)->pending_count == 1 && !strcmp (x.o.entry->cold->pending[0].name, "f.test") && !x.o.entry->http.more);
   /* A batch limit gives up on the rest: later requests have no known target. */
   x.seq = start + sizeof (six) - 1;
   start = x.seq;
   packet (&x, 0, five, sizeof (five) - 1, start);
-  assert (http (&x)->more);
+  assert (x.o.entry->http.more);
   revision = x.o.entry->names_revision;
   assert (resume_give_up (&x, five, sizeof (five) - 1, start) == PRODUCT_FLOW_ENTRY_STATUS_OK);
   assert (x.o.entry->names_revision > revision);
-  assert (http (&x)->unavailable && !http (&x)->more && http (&x)->parser.stop == PRODUCT_HTTP_STOP_HEAD_LIMIT);
+  assert (http (&x)->unavailable && !x.o.entry->http.more && http (&x)->parser.stop == PRODUCT_HTTP_STOP_HEAD_LIMIT);
   close_flow (&x);
 }
 
@@ -172,7 +173,7 @@ static void only_the_request_direction_is_parsed (void)
   packet (&x, 1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 38, x.reply_seq);
   assert (!http (&x)->pending_count && !http (&x)->parser.stop);
   send (&x, "\r\n");
-  assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->pending[0].name, "client.test"));
+  assert (http (&x)->pending_count == 1 && !strcmp (x.o.entry->cold->pending[0].name, "client.test"));
   close_flow (&x);
 }
 
@@ -190,7 +191,7 @@ static void flows_that_are_not_http_are_never_taken (void)
   close_flow (&x);
   open_flow (&x, 80);
   send (&x, "CONNECT secure.test:443 HTTP/1.1\r\nHost: secure.test:443\r\n\r\n");
-  assert (http (&x)->pending_count == 1 && http (&x)->pending[0].connect && http (&x)->parser.stop == PRODUCT_HTTP_STOP_TUNNEL);
+  assert (http (&x)->pending_count == 1 && x.o.entry->cold->pending[0].connect && http (&x)->parser.stop == PRODUCT_HTTP_STOP_TUNNEL);
   send (&x, "\x16\x03\x01\x00\x10 tunnelled bytes");
   assert (!http (&x)->pending_count);
   close_flow (&x);
@@ -200,13 +201,13 @@ static void denial_is_sticky_and_validated (void)
 {
   flow_t x; open_flow (&x, 80);
   send (&x, REQUEST);
-  product_http_request_t target = http (&x)->pending[0];
+  product_http_request_t target = x.o.entry->cold->pending[0];
   uint64_t incarnation = x.o.entry->incarnation;
   assert (product_flow_http_deny (x.pool, x.o.slot, 7, incarnation + 1, &target, NULL) == PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
   assert (product_flow_http_deny (x.pool, x.o.slot, 8, incarnation, &target, NULL) == PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION);
-  assert (!http (&x)->has_denied);
+  assert (!x.o.entry->http.has_denied);
   assert (!product_flow_http_deny (x.pool, x.o.slot, 7, incarnation, &target, NULL));
-  assert (http (&x)->has_denied && !strcmp (http (&x)->denied.name, "example.test"));
+  assert (x.o.entry->http.has_denied && !strcmp (http (&x)->denied.name, "example.test"));
   product_http_request_t other = target; strcpy (other.name, "other.test");
   product_observation_attribution_t denied_rule = { .valid = 1, .policy_generation = 7,
     .policy_revision = 19, .winner = 543, .actual_action = 2 };
@@ -214,7 +215,7 @@ static void denial_is_sticky_and_validated (void)
   assert (!product_flow_http_deny (x.pool, x.o.slot, 7, incarnation, &other, &denied_rule));
   assert (!strcmp (http (&x)->denied.name, "other.test"));            /* the latest refused target is kept */
   send (&x, "GET /y HTTP/1.1\r\nHost: later.test\r\n\r\n");
-  assert (http (&x)->has_denied && !strcmp (http (&x)->denied.name, "other.test"));   /* parsing never clears a refusal */
+  assert (x.o.entry->http.has_denied && !strcmp (http (&x)->denied.name, "other.test"));   /* parsing never clears a refusal */
   product_flow_names_t names;
   product_flow_names (x.o.entry, &names);
   assert (names.available && names.request_available);
@@ -259,7 +260,7 @@ static void socks_flows_report_the_requested_target (void)
   assert (http (&x)->socks.confirmed && !http (&x)->pending_count);
   static const uint8_t request[] = {5, 1, 0, 3, 11, 's', 'o', 'c', 'k', 's', '.', 't', 'e', 's', 't', 's', 0, 80};
   packet (&x, 0, request, sizeof (request), x.seq); x.seq += sizeof (request);
-  assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->pending[0].name, "socks.tests") && http (&x)->pending[0].port == 80);
+  assert (http (&x)->pending_count == 1 && !strcmp (x.o.entry->cold->pending[0].name, "socks.tests") && x.o.entry->cold->pending[0].port == 80);
   assert (http (&x)->socks.stop == PRODUCT_SOCKS_STOP_TUNNEL);
   packet (&x, 0, "GET / HTTP/1.1\r\nHost: inner.test\r\n\r\n", 37, x.seq);  /* tunnel bytes are not parsed */
   assert (!http (&x)->pending_count && !strcmp (http (&x)->current.name, "socks.tests"));
@@ -268,7 +269,7 @@ static void socks_flows_report_the_requested_target (void)
   open_flow (&x, 1080);
   static const uint8_t s4[] = {4, 1, 0, 80, 203, 0, 113, 5, 0};
   packet (&x, 0, s4, sizeof (s4), x.seq);
-  assert (http (&x)->pending_count == 1 && http (&x)->pending[0].kind == PRODUCT_HTTP_TARGET_IPV4 && http (&x)->pending[0].address[3] == 5);
+  assert (http (&x)->pending_count == 1 && x.o.entry->cold->pending[0].kind == PRODUCT_HTTP_TARGET_IPV4 && x.o.entry->cold->pending[0].address[3] == 5);
   packet (&x, 0, s4, sizeof (s4), x.seq);
   assert (!http (&x)->pending_count);
   packet (&x, 1, "\x00\x5a\x00\x00\x00\x00\x00\x00", 8, x.reply_seq);
@@ -278,9 +279,9 @@ static void socks_flows_report_the_requested_target (void)
   static const uint8_t s4a[] = {4, 1, 1, 187, 0, 0, 0, 9, 'u', 0, 'a', '.', 't', 'e', 's', 't', 0};
   packet (&x, 0, s4a, 5, x.seq);
   packet (&x, 0, s4a + 5, sizeof (s4a) - 5, x.seq + 5);
-  assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->pending[0].name, "a.test") && http (&x)->pending[0].port == 443);
-  assert (!product_flow_http_deny (x.pool, x.o.slot, 7, x.o.entry->incarnation, &http (&x)->pending[0], NULL));
-  assert (http (&x)->has_denied);
+  assert (http (&x)->pending_count == 1 && !strcmp (x.o.entry->cold->pending[0].name, "a.test") && x.o.entry->cold->pending[0].port == 443);
+  assert (!product_flow_http_deny (x.pool, x.o.slot, 7, x.o.entry->incarnation, &x.o.entry->cold->pending[0], NULL));
+  assert (x.o.entry->http.has_denied);
   close_flow (&x);
   /* Server-first bytes never decide the mode. */
   open_flow (&x, 21);
@@ -379,7 +380,7 @@ static void a_mid_connection_stop_leaves_no_known_target (void)
   assert (!http (&x)->unavailable);
   send (&x, "GET /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n");
   /* That head itself is reported; framing after it cannot be trusted, so later requests are unknown. */
-  assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->pending[0].name, "a.test"));
+  assert (http (&x)->pending_count == 1 && !strcmp (x.o.entry->cold->pending[0].name, "a.test"));
   assert (http (&x)->parser.stop == PRODUCT_HTTP_STOP_FRAMING && http (&x)->unavailable);
   close_flow (&x);
   open_flow (&x, 80);

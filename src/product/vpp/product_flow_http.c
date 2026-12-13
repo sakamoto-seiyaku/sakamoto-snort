@@ -7,23 +7,18 @@
  * payload byte is an upper-case letter is an HTTP candidate: TLS cannot start
  * that way, so SNI is stopped and its reserved storage is handed over. Any
  * other first byte leaves the flow alone for good. */
-_Static_assert (sizeof (product_http_flow_t) <= sizeof (product_tcp_byte_cache_t),
-  "HTTP state shares the TCP-owned reserved storage without growing the Flow");
+_Static_assert (offsetof (product_flow_cold_t, head) + PRODUCT_HTTP_HEAD_BYTES <=
+                sizeof (product_tcp_byte_cache_t), "HTTP storage fits the TCP cache");
 
 static void remember (product_flow_entry_t *entry, const product_http_request_t *request)
 {
-  product_http_flow_t *h = &entry->http;
+  product_http_flow_t *h = entry->http_state;
   h->current = *request; h->has_current = 1;
   if (request->kind) { h->recent_valid = *request; h->has_recent_valid = 1; }
-  h->pending[h->pending_count++] = *request;   /* callers stop feeding before the batch is full */
+  entry->cold->pending[h->pending_count++] = *request;
+  if (h->pending_used < h->pending_count) h->pending_used = h->pending_count;
   if (h->completed_in_packet < UINT16_MAX) ++h->completed_in_packet;
   ++entry->names_revision;
-}
-
-static unsigned request_stop (const product_flow_entry_t *entry)
-{
-  return entry->http_mode == PRODUCT_HTTP_SOCKS
-    ? entry->http.socks.stop : entry->http.parser.stop;
 }
 
 /* In-order bytes of one direction: 1 with payload and length trimmed to the new bytes,
@@ -46,7 +41,7 @@ static int in_order (uint32_t *next, uint8_t *valid, uint32_t sequence, const ui
 static void feed_target (product_flow_entry_t *entry, unsigned side, uint32_t sequence,
                          const uint8_t *payload, uint32_t length)
 {
-  product_http_flow_t *h = &entry->http;
+  product_http_flow_t *h = entry->http_state;
   if (entry->http_mode == PRODUCT_HTTP_SOCKS)
     {
       product_http_request_t request;
@@ -79,10 +74,16 @@ static void feed_target (product_flow_entry_t *entry, unsigned side, uint32_t se
    * for product_flow_http_resume, or for its retransmission if the packet is refused. */
   while (length)
     {
-      if (h->pending_count == PRODUCT_HTTP_PENDING) { h->more = 1; h->overflow = 1; break; }
+      if (h->pending_count == PRODUCT_HTTP_PENDING) { entry->http.more = 1; h->overflow = 1; break; }
       size_t consumed = 0;
       product_http_request_t request;
-      int result = product_http_target_feed (&h->parser, h->head, payload, length, &consumed, &request);
+      size_t start = h->parser.head_length;
+      int result = product_http_target_feed (&h->parser, entry->cold->head, payload, length, &consumed, &request);
+      /* A completed head may reset head_length inside feed. A body-only
+       * call does not write the head, even when it consumes many KiB. */
+      size_t touched = result == PRODUCT_HTTP_FEED_REQUEST ? start + consumed : h->parser.head_length;
+      if (touched > PRODUCT_HTTP_HEAD_BYTES) touched = PRODUCT_HTTP_HEAD_BYTES;
+      if (h->head_used < touched) h->head_used = (uint16_t) touched;
       if (result == PRODUCT_HTTP_FEED_REQUEST) remember (entry, &request);
       if (result == PRODUCT_HTTP_FEED_STOPPED) consumed = length;   /* nothing after a stop is parsed */
       h->next_sequence += (uint32_t) consumed;
@@ -105,20 +106,21 @@ void product_flow_http_observe (product_flow_entry_t *entry, const product_packe
       unsigned mode = first >= 'A' && first <= 'Z' ? PRODUCT_HTTP_ACTIVE
                     : first == 4 || first == 5 ? PRODUCT_HTTP_SOCKS : PRODUCT_HTTP_NOT_HTTP;
       if (mode == PRODUCT_HTTP_NOT_HTTP) { entry->http_mode = PRODUCT_HTTP_NOT_HTTP; return; }
-      /* First SNI stop leaves zero storage, even if an earlier reply stopped it. */
+      /* A previous reply may already have stopped SNI and released its slot. */
       product_flow_sni_stop (entry, PRODUCT_SNI_UNSUPPORTED);
-      if (mode == PRODUCT_HTTP_ACTIVE) product_http_target_init (&entry->http.parser);
-      else product_socks_target_init (&entry->http.socks, first);
-      entry->http.side = (uint8_t) side;
+      entry->http_state = &product_flow_cold_acquire (entry)->http;
+      if (mode == PRODUCT_HTTP_ACTIVE) product_http_target_init (&entry->http_state->parser);
+      else product_socks_target_init (&entry->http_state->socks, first);
+      entry->http_state->side = (uint8_t) side;
       entry->http_mode = (uint8_t) mode;
       ++entry->names_revision;
     }
-  product_http_flow_t *h = &entry->http;
-  h->pending_count = 0; h->overflow = 0; h->completed_in_packet = 0; h->more = 0;
+  product_http_flow_t *h = entry->http_state;
+  h->pending_count = 0; h->overflow = 0; h->completed_in_packet = 0; entry->http.more = 0;
   if (!length) return;
-  unsigned previous = request_stop (entry);
+  unsigned previous = product_flow_request_stop (entry);
   feed_target (entry, side, facts->tcp_sequence + !!(facts->tcp_flags & 2), payload, length);
-  unsigned stop = request_stop (entry);
+  unsigned stop = product_flow_request_stop (entry);
   if (stop != previous)
     {
       /* Only a tunnel keeps its target available after parsing stops. */
@@ -142,9 +144,9 @@ product_flow_entry_status_t product_flow_http_resume (product_flow_runtime_t *po
     return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
   if (give_up)
     {
-      product_http_target_lost (&entry->http.parser);
-      entry->http.parser.stop = PRODUCT_HTTP_STOP_HEAD_LIMIT;
-      entry->http.unavailable = 1; entry->http.more = 0; entry->http.pending_count = 0;
+      product_http_target_lost (&entry->http_state->parser);
+      entry->http_state->parser.stop = PRODUCT_HTTP_STOP_HEAD_LIMIT;
+      entry->http_state->unavailable = 1; entry->http.more = 0; entry->http_state->pending_count = 0;
       ++entry->names_revision;
       return PRODUCT_FLOW_ENTRY_STATUS_OK;
     }
@@ -168,11 +170,11 @@ product_flow_entry_status_t product_flow_http_deny (product_flow_runtime_t *pool
   static const product_observation_attribution_t no_rule;
   if (!rule) rule = &no_rule;
   if (entry->http.has_denied &&
-      (target == &entry->http.denied || !memcmp (target, &entry->http.denied, sizeof (*target))) &&
-      !memcmp (rule, &entry->http.denied_rule, sizeof (*rule)))
+      (target == &entry->http_state->denied || !memcmp (target, &entry->http_state->denied, sizeof (*target))) &&
+      !memcmp (rule, &entry->http_state->denied_rule, sizeof (*rule)))
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
-  entry->http.denied = *target; entry->http.has_denied = 1;
-  entry->http.denied_rule = *rule;
+  entry->http_state->denied = *target; entry->http.has_denied = 1;
+  entry->http_state->denied_rule = *rule;
   ++entry->names_revision;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
@@ -190,13 +192,13 @@ void product_flow_names (const product_flow_entry_t *entry, product_flow_names_t
       : entry->sni.dtls ? PRODUCT_TARGET_DTLS_SNI : PRODUCT_TARGET_QUIC_SNI;
   }
   if (!product_flow_direct_target (entry)) return;
-  const product_http_flow_t *h = &entry->http;
+  const product_http_flow_t *h = entry->http_state;
   out->request_mode = entry->http_mode;
-  out->request_stop = request_stop (entry);
+  out->request_stop = product_flow_request_stop (entry);
   out->request_available = h->has_current && h->current.kind && !h->unavailable;
   out->request_reason = h->has_current ? h->current.reason : 0;
   if (h->has_recent_valid) out->request = h->recent_valid;
-  if (h->has_denied) { out->denied = h->denied; out->denied_rule = h->denied_rule; }
+  if (entry->http.has_denied) { out->denied = h->denied; out->denied_rule = h->denied_rule; }
   product_target_value_t *values[] = { &out->request, &out->denied };
   for (unsigned i = 0; i < 2; i++) if (values[i]->kind) {
     values[i]->source = entry->http_mode == PRODUCT_HTTP_SOCKS

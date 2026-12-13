@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the actual Java packaged-profile gate without an Android runtime."""
+"""Exercise packaged profiles and the real startup.conf writer on the host JVM."""
 import os
 from pathlib import Path
 import subprocess
@@ -9,12 +9,17 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE_SETS = ROOT / 'app/android-runtime/src'
 MAIN_JAVA = SOURCE_SETS / 'main/java'
 DEBUG_JAVA = SOURCE_SETS / 'debug/java'
-SOURCE = MAIN_JAVA / 'com/sakamoto/snort/androidruntime/VpnPacketProfile.java'
+PACKAGE = MAIN_JAVA / 'com/sakamoto/snort/androidruntime'
+SOURCES = [PACKAGE / (name + '.java') for name in (
+    'VpnPacketProfile', 'VppProcessSupervisor', 'RuntimeProfile', 'ProductCoreOwner',
+    'WorkerCpuPlacement')]
 ANDROID_JAR = os.environ.get(
     'SAKAMOTO_ANDROID_ANDROID_JAR', '/home/js/android/lineage/prebuilts/sdk/36/public/android.jar')
 TEST = r'''
 package com.sakamoto.snort.androidruntime;
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.Properties;
 public final class ProfileTest {
   static Properties profile(String large,String mtu,String mss,String buffer,String virtual) {
@@ -26,6 +31,19 @@ public final class ProfileTest {
   static void reject(Properties p) throws Exception {
     try { VpnPacketProfile.fromManifest(p); throw new AssertionError("profile accepted: "+p); }
     catch(IOException expected) { }
+  }
+  static String startupBuffers(File base, RuntimeProfile mode, VpnPacketProfile packet, int count)
+      throws IOException {
+    File dir=Files.createTempDirectory(base.toPath(), mode.wireName).toFile();
+    String runtime=new File(dir, "runtime").getAbsolutePath();
+    ProductCoreOwner.OwnerRecord owner=ProductCoreOwner.OwnerRecord.create(
+        1, "00000000-0000-0000-0000-000000000001", mode, runtime,
+        runtime+"/api.sock", "host", "v26.10");
+    VppProcessSupervisor.prepareProductCoreProfile(dir, base, owner, WorkerCpuPlacement.DEFAULT,
+        mode==RuntimeProfile.VPN ? 3 : null, packet, count, false, null, 0);
+    String config=Files.readString(new File(dir, "startup.conf").toPath());
+    int start=config.indexOf("buffers {");
+    return start<0 ? "" : config.substring(start);
   }
   public static void main(String[] args) throws Exception {
     VpnPacketProfile original=VpnPacketProfile.fromManifest(new Properties());
@@ -53,6 +71,23 @@ public final class ProfileTest {
       catch(IOException expected) { }
     }
     assert !VpnPacketProfile.supportsMtu(9999) && !VpnPacketProfile.supportsMtu(0);
+    File base=new File(args[0]).getAbsoluteFile();
+    for (VpnPacketProfile packet:new VpnPacketProfile[]{original,previous,large,control}) {
+      for (int count:new int[]{0,512,4096})
+        assert startupBuffers(base, RuntimeProfile.VPN, packet, count).equals(packet.bufferConfig(count));
+      assert startupBuffers(base, RuntimeProfile.ROOT, packet, 0).equals(
+          "buffers {\n  virtual-only\n  buffers-per-numa 8192\n  default data-size 2048\n}\n");
+    }
+    assert startupBuffers(base, RuntimeProfile.ROOT, large, 8192).equals(
+        "buffers {\n  page-size default\n  buffers-per-numa 8192\n  default data-size 2048\n}\n");
+    for (int count:new int[]{-1,512,4096,8191,8193}) {
+      try {
+        startupBuffers(base, RuntimeProfile.ROOT, original, count);
+        throw new AssertionError("Root capacity accepted: "+count);
+      } catch(IOException expected) {
+        assert expected.getMessage().contains("Root buffer validation");
+      }
+    }
     System.out.println("VPN MTU/profile/storage/capacity agreement PASS");
   }
 }
@@ -61,10 +96,9 @@ with tempfile.TemporaryDirectory(prefix='vpn-packet-profile-') as folder:
     tmp = Path(folder)
     harness = tmp / 'ProfileTest.java'
     harness.write_text(TEST)
-    # Capacity overrides exercise Debug. javac resolves the real variant's
-    # constant but emits only the profile and harness for the host JVM.
+    # Resolve the Debug constant without emitting Android service classes.
     subprocess.run(['javac', '-implicit:none', '-classpath', ANDROID_JAR,
                     '-sourcepath', os.pathsep.join(map(str, (MAIN_JAVA, DEBUG_JAVA))),
-                    '-d', str(tmp), str(SOURCE), str(harness)], check=True)
+                    '-d', str(tmp), *map(str, SOURCES), str(harness)], check=True)
     subprocess.run(['java', '-ea', '-cp', str(tmp),
-                    'com.sakamoto.snort.androidruntime.ProfileTest'], check=True)
+                    'com.sakamoto.snort.androidruntime.ProfileTest', str(tmp)], check=True)

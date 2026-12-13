@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+import root_batch
+
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("pixel_quick", HERE / "pixel_quick.py")
 quick = importlib.util.module_from_spec(spec)
@@ -40,10 +42,43 @@ def choose_port():
     raise RuntimeError("no free contiguous peer port range")
 
 
+def offline():
+    client = dict(case_id=3, case="udp-fixed", packets=1000, offered_packets=1001, bytes=1200000,
+                  input_unique_udp_tuples=64, probe_requests=200, udp_send_errors=1, latency_samples=200,
+                  latency_overflow_samples=0, p50_upper_us=300, p95_upper_us=500, p99_upper_us=51000,
+                  start_monotonic_ns=1000000000, end_monotonic_ns=2000000000,
+                  errors=1, timeouts=0, pacing_capacity_missed=0, cancelled_at_deadline=0)
+    peer = dict(case_id=3, tcp_control_requests=2, udp_received_packets=997, udp_received_bytes=997*1200, udp_duplicates=2,
+                underlay_unique_tuples=64, sequence_overflow_packets=0, tuple_capacity_overflow_packets=0,
+                malformed=0, send_errors=0)
+    score = root_batch.endpoint(client, peer, 3)
+    assert score["udp_delivered_packets"] == score["delivered_pps"] == 995
+    assert score["udp_delivery_fraction"] == 995 / 1001 and score["udp_loss_packets"] == 6
+    assert score["p99_upper_us"] == 51000
+    for target, key, value in ((peer, "udp_received_packets", None), (peer, "udp_duplicates", -1),
+                               (peer, "udp_received_bytes", 0), (peer, "case_id", 4),
+                               (peer, "sequence_overflow_packets", 1), (client, "p99_upper_us", None),
+                               (client, "p95_upper_us", 10), (client, "p50_upper_us", True),
+                               (client, "latency_samples", 0), (client, "packets", "1000")):
+        bad = {**target, key: value}
+        if value is None:
+            del bad[key]
+        try:
+            root_batch.endpoint(bad if target is client else client, bad if target is peer else peer, 3)
+        except RuntimeError:
+            continue
+        raise AssertionError("invalid accounting accepted: " + key)
+    print("Offline UDP delivery, duplicate, malformed and latency checks: PASS")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, help="reuse an already compiled helper")
+    parser.add_argument("--offline", action="store_true", help="no compiler, binary or sockets")
     args = parser.parse_args()
+    offline()
+    if args.offline:
+        return
     with tempfile.TemporaryDirectory(prefix="sakamoto-socket-check-") as directory:
         binary = args.binary.resolve() if args.binary else Path(directory) / "socket-load"
         if not args.binary:
@@ -54,6 +89,27 @@ def main():
                                 stdout=subprocess.PIPE, text=True)
         try:
             assert json.loads(peer.stdout.readline())["ready"] is True
+            def control(op):
+                return json.loads(subprocess.check_output(
+                    [str(binary), "query", "127.0.0.1", str(port), "13", op], timeout=3))
+            assert control("R")["udp_received_packets"] == 0
+            burst = json.loads(subprocess.check_output(
+                [str(binary), "client", "127.0.0.1", str(port), "13", "udp-burst", "1200", "1", "16"],
+                timeout=3))
+            received = control("Q")
+            assert received["udp_received_packets"] == received["underlay_unique_tuples"] == 16
+            assert burst["latency_samples"] == burst["packets"] == 16
+            assert burst["burst_ns"] < burst["first_reply_ns"] <= burst["last_reply_ns"]
+            assert 0 < burst["p50_upper_us"] <= burst["p95_upper_us"] <= burst["p99_upper_us"]
+            samples = subprocess.check_output([str(binary), "monitor", str(peer.pid), "150", "10000"],
+                                              text=True, timeout=2).splitlines()
+            assert len(samples) >= 2
+            for line in samples:
+                row = json.loads(line)
+                assert row["monotonic_ns"] <= row["read_end_ns"]
+                assert row["pid"] == row["threads"][0]["tid"] == peer.pid
+                assert row["start_ticks"] == row["threads"][0]["start_ticks"]
+            print("Single burst, peer query and aligned /proc samples: PASS")
             for index, case in enumerate(quick.CASES):
                 quick.peer_query("127.0.0.1", port, index, "R")
                 started = time.monotonic()
@@ -179,6 +235,7 @@ def main():
                      str(duration), "4", str(flows), str(source), "1", str(rate)], text=True, timeout=2))
                 target = (rate * duration + 999) // 1000
                 offered = result["offered_packets"] if case == "udp-fixed" else result["attempts"]
+                assert 0 < result["p50_upper_us"] <= result["p95_upper_us"] <= result["p99_upper_us"]
                 assert result["offered_rate"] == rate and result["pacing_scheduled"] == target
                 assert offered + result["pacing_missed"] == target
                 assert result["pacing_missed"] <= max(4, target // 25), result

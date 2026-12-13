@@ -35,15 +35,15 @@ expect_fail() {
 [[ -f "$series_file" ]] || fail "missing ordered Product VPP core series"
 [[ -f "$identity_file" ]] || fail "missing Product VPP identity manifest"
 
-expected_series=$'0001-vlib-nonblocking-retained-enqueue.patch\n0003-ip-reass-active-expiry.patch\n0006-vlib-ordered-worker-cpus.patch\n0007-vlib-virtual-buffer-pool.patch'
+expected_series=$'0001-vlib-nonblocking-retained-enqueue.patch\n0003-ip-reass-active-expiry.patch\n0006-vlib-ordered-worker-cpus.patch\n0007-vlib-virtual-buffer-pool.patch\n0008-vlib-bounded-handoff-idle.patch'
 actual_series="$(sed -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d' "$series_file")"
 [[ "$actual_series" == "$expected_series" ]] || \
   fail "core patches are missing, duplicated, or out of order"
 
 expected_count="$(property vpp.core.patch.count)"
 expected_sha256="$(property vpp.core.patch.sha256)"
-fixed_sha256=c75ade5e5136a7097111bf5e0785b8250e0367983ab360775979ff53c2e28869
-[[ "$expected_count" == "4" ]] || fail "core patch count allowlist must remain 4"
+fixed_sha256=bd0582c67ba2448483c113b3e972aaa953e51f284487501128dd1f2effab3c72
+[[ "$expected_count" == "5" ]] || fail "core patch count allowlist must remain 5"
 [[ "$expected_sha256" =~ ^[[:xdigit:]]{64}$ ]] || \
   fail "core patch hash allowlist is not a SHA-256 digest"
 [[ "$expected_sha256" == "$fixed_sha256" ]] || \
@@ -64,7 +64,7 @@ actual_sha256="$({
 [[ "$actual_sha256" == "$expected_sha256" ]] || \
   fail "core patch bytes/order do not match the fixed Product allowlist"
 
-expected_paths=$'src/vlib/buffer.c\nsrc/vlib/buffer.h\nsrc/vlib/buffer_funcs.h\nsrc/vlib/handoff.c\nsrc/vlib/handoff.h\nsrc/vlib/threads.c\nsrc/vnet/ip/reass/ip4_full_reass.c\nsrc/vnet/ip/reass/ip4_sv_reass.c\nsrc/vnet/ip/reass/ip6_full_reass.c\nsrc/vnet/ip/reass/ip6_sv_reass.c'
+expected_paths=$'src/vlib/buffer.c\nsrc/vlib/buffer.h\nsrc/vlib/buffer_funcs.h\nsrc/vlib/file.c\nsrc/vlib/handoff.c\nsrc/vlib/handoff.h\nsrc/vlib/threads.c\nsrc/vnet/ip/reass/ip4_full_reass.c\nsrc/vnet/ip/reass/ip4_sv_reass.c\nsrc/vnet/ip/reass/ip6_full_reass.c\nsrc/vnet/ip/reass/ip6_sv_reass.c'
 
 # Source application is the public integration seam. A normal repository
 # checkout need not carry the large official VPP tree; formal Host evidence

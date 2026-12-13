@@ -3276,7 +3276,8 @@ product_packet_graph_flow_observe (
         status = product_flow_entry_identify (pool, observation.slot,
           packet.policy.generation, entry->incarnation, &lease->facts,
           (const u8 *) vlib_buffer_get_current (buffer) + offset, length);
-      product_flow_expiry_changed (vm);
+      /* identify already updates the heap. The enclosing owner policy
+       * call schedules once after observation and DNS consume this packet. */
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (trace)
         fprintf (stderr, "t13 event=sni token=%llu generation=%llu worker=%u slot=%u incarnation=%llu result=%u stop=%u attempts=%u bytes=%u work=%u cache_bytes=%u name=%s\n",
@@ -3286,24 +3287,32 @@ product_packet_graph_flow_observe (
           entry->sni.attempts, entry->sni.bytes, entry->sni.work,
           product_flow_sni_retained_bytes(entry),
           entry->sni.result==PRODUCT_SNI_NAME?entry->sni.name:"-");
-      if (trace && entry->key.protocol==6)
+      if (trace && entry->key.protocol==6) {
+        static const product_tcp_byte_cache_t empty;
+        const product_tcp_byte_cache_t *cache = entry->cold && !product_flow_direct_target (entry)
+          ? &entry->cold->tcp_bytes : &empty;
         fprintf (stderr, "t14 event=tcp_cache token=%llu generation=%llu worker=%u slot=%u incarnation=%llu bytes0=%u bytes1=%u contiguous0=%u contiguous1=%u ranges0=%u ranges1=%u span0=%u span1=%u\n",
           (unsigned long long)lease->origin_obligation_id,
           (unsigned long long)packet.policy.generation, worker, observation.slot,
           (unsigned long long)entry->incarnation,
-          entry->tcp_bytes.length[0],entry->tcp_bytes.length[1],
-          entry->tcp_bytes.contiguous[0],entry->tcp_bytes.contiguous[1],
-          entry->tcp_bytes.range_count[0],entry->tcp_bytes.range_count[1],
-          entry->tcp_bytes.range_count[0]?entry->tcp_bytes.ranges[0][entry->tcp_bytes.range_count[0]-1].last:0,
-          entry->tcp_bytes.range_count[1]?entry->tcp_bytes.ranges[1][entry->tcp_bytes.range_count[1]-1].last:0);
-      if (trace && entry->key.protocol==17)
+          cache->length[0],cache->length[1],
+          cache->contiguous[0],cache->contiguous[1],
+          cache->range_count[0],cache->range_count[1],
+          cache->range_count[0]?cache->ranges[0][cache->range_count[0]-1].last:0,
+          cache->range_count[1]?cache->ranges[1][cache->range_count[1]-1].last:0);
+      }
+      if (trace && entry->key.protocol==17) {
+        static const product_quic_crypto_t empty;
+        const product_quic_crypto_t *crypto = entry->cold
+          ? &entry->cold->quic_crypto : &empty;
         fprintf (stderr, "t16 event=quic_crypto token=%llu generation=%llu worker=%u slot=%u incarnation=%llu retained=%u contiguous=%u ranges=%u span=%u anchored=%u largest_pn=%llu\n",
           (unsigned long long)lease->origin_obligation_id,
           (unsigned long long)packet.policy.generation, worker, observation.slot,
-          (unsigned long long)entry->incarnation, entry->quic_crypto.length,
-          entry->quic_crypto.contiguous,entry->quic_crypto.range_count,
-          entry->quic_crypto.range_count?entry->quic_crypto.ranges[entry->quic_crypto.range_count-1].last:0,
-          entry->quic_crypto.anchored,(unsigned long long)entry->quic_crypto.largest_pn);
+          (unsigned long long)entry->incarnation, crypto->length,
+          crypto->contiguous,crypto->range_count,
+          crypto->range_count?crypto->ranges[crypto->range_count-1].last:0,
+          crypto->anchored,(unsigned long long)crypto->largest_pn);
+      }
       if (trace)
         fprintf (stderr, "t12 event=lpi token=%llu generation=%llu worker=%u slot=%u incarnation=%llu available=%u protocols=%llu attempts=%u bytes=%u stop=%u outcome=%u status=%u\n",
           (unsigned long long) lease->origin_obligation_id,
@@ -4395,7 +4404,9 @@ product_packet_graph_dns_identity (vlib_main_t *vm, const product_packet_lease_t
   if (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
     (void) product_vpn_tun_return_context (graph->generation, lease->origin_obligation_id,
       &identity.incarnation, &identity.transport_session, &identity.underlay_epoch);
-  else
+  /* TCP preparation borrows the actual entry at this same timestamp;
+   * post-observe binding already has it. Do not walk that chain twice. */
+  else if (lease->facts.protocol != 6)
     identity.incarnation = product_flow_entry_current_incarnation (
       graph->flow_pools[vlib_get_worker_index (vm->thread_index)], &lease->assignment,
       graph->generation, identity.now_us);
@@ -4707,6 +4718,8 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   clib_memset (&context->flow, 0, sizeof (context->flow));
   context->flow.entry = product_flow_entry_current (product_packet_graph_main.flow_pools[owner],
     &lease->assignment, identity.generation, identity.now_us, &context->flow.slot);
+  if (lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
+    identity.incarnation = context->flow.entry ? context->flow.entry->incarnation : 0;
   if(context->flow.entry && context->flow.entry->vpn_dns_tcp_taken &&
       (lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_VPN_TUN ||
        lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN))return;
@@ -4836,11 +4849,11 @@ product_packet_graph_http_batch (
 {
   static const product_http_request_t unknown;   /* no target: domain unavailable */
   product_packet_graph_main_t *graph = &product_packet_graph_main;
-  const product_http_flow_t *http = &entry->http;
+  const product_http_flow_t *http = entry->http_state;
   const product_http_request_t *targets[PRODUCT_HTTP_PENDING + 1];
   unsigned count = 0;
-  if (http->has_denied) targets[count++] = &http->denied;
-  for (unsigned i = 0; i < http->pending_count; ++i) targets[count++] = &http->pending[i];
+  if (entry->http.has_denied) targets[count++] = &http->denied;
+  for (unsigned i = 0; i < http->pending_count; ++i) targets[count++] = &entry->cold->pending[i];
   if (!count)
     {
       if (http->unavailable) targets[count++] = &unknown;
@@ -5705,7 +5718,7 @@ product_flow_status_cli (vlib_main_t *vm, unformat_input_t *input,
             product_flow_sni_retained_bytes(e),
             e->sni.result==PRODUCT_SNI_NAME?e->sni.name:"-");
           if(product_flow_direct_target(e)) {
-            const product_http_flow_t *h=&e->http;
+            const product_http_flow_t *h=e->http_state;
             int socks=e->http_mode==PRODUCT_HTTP_SOCKS;
             if(socks) vlib_cli_output (vm, "flow.socks worker=%u slot=%u incarnation=%llu version=%u socks4a=%u confirmed=%u method=%u command=%u reply=%u",
               worker, slot, (unsigned long long)e->incarnation, h->socks.version, h->socks.socks4a,
@@ -5716,24 +5729,34 @@ product_flow_status_cli (vlib_main_t *vm, unformat_input_t *input,
               h->completed_in_packet, h->next_sequence,
               h->has_current, (unsigned long long)h->current.index, h->current.kind, h->current.reason, h->current.port,
               h->current.kind==PRODUCT_HTTP_TARGET_NAME?h->current.name:"-", format_hex_bytes, h->current.address, 16,
-              h->has_denied, (unsigned long long)h->denied.index, h->denied.kind, h->denied.port,
+              e->http.has_denied, (unsigned long long)h->denied.index, h->denied.kind, h->denied.port,
               h->denied.kind==PRODUCT_HTTP_TARGET_NAME?h->denied.name:"-", format_hex_bytes, h->denied.address, 16);
           } else if(e->key.protocol==6) vlib_cli_output (vm, "flow.http worker=%u slot=%u incarnation=%llu mode=%u",
             worker, slot, (unsigned long long)e->incarnation, e->http_mode);
-          if(e->key.protocol==6 && !product_flow_direct_target(e)) vlib_cli_output (vm, "flow.tcp_cache worker=%u slot=%u incarnation=%llu bytes0=%u bytes1=%u contiguous0=%u contiguous1=%u ranges0=%u ranges1=%u span0=%u span1=%u reserved=%u range_limit=%u span_limit=%u",
-            worker, slot, (unsigned long long)e->incarnation,
-            e->tcp_bytes.length[0],e->tcp_bytes.length[1],
-            e->tcp_bytes.contiguous[0],e->tcp_bytes.contiguous[1],
-            e->tcp_bytes.range_count[0],e->tcp_bytes.range_count[1],
-            e->tcp_bytes.range_count[0]?e->tcp_bytes.ranges[0][e->tcp_bytes.range_count[0]-1].last:0,
-            e->tcp_bytes.range_count[1]?e->tcp_bytes.ranges[1][e->tcp_bytes.range_count[1]-1].last:0,
-            (unsigned)sizeof e->tcp_bytes,PRODUCT_TCP_CACHE_RANGES,PRODUCT_TCP_CACHE_SIDE_BYTES);
-          if(e->key.protocol==17) vlib_cli_output (vm, "flow.quic_crypto worker=%u slot=%u incarnation=%llu retained=%u contiguous=%u ranges=%u span=%u anchored=%u largest_pn=%llu reserved=%u range_limit=%u span_limit=%u",
-            worker,slot,(unsigned long long)e->incarnation,e->quic_crypto.length,
-            e->quic_crypto.contiguous,e->quic_crypto.range_count,
-            e->quic_crypto.range_count?e->quic_crypto.ranges[e->quic_crypto.range_count-1].last:0,
-            e->quic_crypto.anchored,(unsigned long long)e->quic_crypto.largest_pn,
-            (unsigned)sizeof e->quic_crypto,PRODUCT_QUIC_CRYPTO_RANGES,PRODUCT_QUIC_CRYPTO_BYTES);
+          if(e->key.protocol==6 && !product_flow_direct_target(e)) {
+            static const product_tcp_byte_cache_t empty;
+            const product_tcp_byte_cache_t *cache = e->cold
+              ? &e->cold->tcp_bytes : &empty;
+            vlib_cli_output (vm, "flow.tcp_cache worker=%u slot=%u incarnation=%llu bytes0=%u bytes1=%u contiguous0=%u contiguous1=%u ranges0=%u ranges1=%u span0=%u span1=%u reserved=%u range_limit=%u span_limit=%u",
+              worker, slot, (unsigned long long)e->incarnation,
+              cache->length[0],cache->length[1],
+              cache->contiguous[0],cache->contiguous[1],
+              cache->range_count[0],cache->range_count[1],
+              cache->range_count[0]?cache->ranges[0][cache->range_count[0]-1].last:0,
+              cache->range_count[1]?cache->ranges[1][cache->range_count[1]-1].last:0,
+              (unsigned)sizeof *cache,PRODUCT_TCP_CACHE_RANGES,PRODUCT_TCP_CACHE_SIDE_BYTES);
+          }
+          if(e->key.protocol==17) {
+            static const product_quic_crypto_t empty;
+            const product_quic_crypto_t *crypto = e->cold
+              ? &e->cold->quic_crypto : &empty;
+            vlib_cli_output (vm, "flow.quic_crypto worker=%u slot=%u incarnation=%llu retained=%u contiguous=%u ranges=%u span=%u anchored=%u largest_pn=%llu reserved=%u range_limit=%u span_limit=%u",
+              worker,slot,(unsigned long long)e->incarnation,crypto->length,
+              crypto->contiguous,crypto->range_count,
+              crypto->range_count?crypto->ranges[crypto->range_count-1].last:0,
+              crypto->anchored,(unsigned long long)crypto->largest_pn,
+              (unsigned)sizeof *crypto,PRODUCT_QUIC_CRYPTO_RANGES,PRODUCT_QUIC_CRYPTO_BYTES);
+          }
           vlib_cli_output (vm, "flow.lpi worker=%u slot=%u incarnation=%llu available=%u protocols=%llu attempts=%u bytes=%u stop=%u outcome=%u stop_reason=%s",
             worker, slot, (unsigned long long)e->incarnation, e->lpi.available,
             (unsigned long long)e->lpi.protocols, e->lpi.attempts, e->lpi.bytes,

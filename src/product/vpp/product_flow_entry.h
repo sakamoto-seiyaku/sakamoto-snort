@@ -4,9 +4,10 @@
 #define SAKAMOTO_PRODUCT_FLOW_ENTRY_H
 
 /*
- * Worker-local FlowRuntime owns one preallocated pool and hash index for all
- * tracked protocols. It is independent of VPP, Android, Rust and the policy
- * ABI. Early DROP only records rejection; PASS_NEXT performs lookup/create.
+ * Worker-local FlowRuntime owns the slot table, demand-backed parser and
+ * END arenas, and hash index for all tracked protocols. It is independent
+ * of VPP, Android, Rust and the policy ABI. Early DROP only records rejection;
+ * PASS_NEXT performs lookup/create.
  * Creation/destruction/flush require stopped or drained owner execution;
  * observe/decision never allocate heap or access a peer. Normal close/reuse
  * delivers an END via the composition callback, which allocates a VPP buffer.
@@ -95,95 +96,78 @@ typedef struct
   uint64_t timestamp;
 } product_flow_entry_packet_t;
 
-/* Only the current worker may mutate this state during packet processing. */
-/* Visible cleartext HTTP/1.x targets of one TCP flow. The head buffer and the
- * parser live in the Flow's TCP-owned reserved storage once SNI recognition has
- * been stopped for a flow whose first bytes are an HTTP request: neither
- * transport tag nor entry size grows, and TLS flows never touch it. */
+/* The owner keeps the request/denial facts available to the asynchronous END
+ * consumer. The head buffer and pending batch live only in the parser slot. */
 #define PRODUCT_HTTP_PENDING 4U
-/* http_mode: which direct-target protocol owns this flow's storage, decided by the first client byte. */
 enum { PRODUCT_HTTP_UNDECIDED = 0, PRODUCT_HTTP_ACTIVE, PRODUCT_HTTP_NOT_HTTP, PRODUCT_HTTP_SOCKS };
 typedef struct {
+  uint32_t next_sequence, server_next_sequence;
+  uint16_t completed_in_packet, head_used;
+  uint8_t server_seq_valid, side, seq_valid, has_current, has_recent_valid;
+  uint8_t pending_count, pending_used, overflow, unavailable;
+  product_http_request_t current, recent_valid, denied;
+  product_observation_attribution_t denied_rule;
   union {
-    struct { product_http_target_t parser; uint8_t head[PRODUCT_HTTP_HEAD_BYTES]; };
+    product_http_target_t parser;
     product_socks_target_t socks;
   };
-  uint32_t next_sequence, server_next_sequence;
-  uint8_t server_seq_valid;
-  uint16_t completed_in_packet;      /* heads finished by the latest observed packet */
-  uint8_t side, seq_valid, has_current, has_denied, pending_count, overflow;
-  /* more: this packet still has unparsed bytes after a full pending batch (resume them).
-   * unavailable: parsing stopped mid-connection for a non-tunnel reason, so later
-   * requests have no known target; the last target is no longer used. */
-  uint8_t more, unavailable;
-  /* current: last head seen; denied: the first target the policy refused, kept so the
-   * rest of the connection keeps being evaluated against it. pending: heads finished
-   * by the latest packet, for per-request evaluation. */
-  product_http_request_t current, denied, recent_valid;
-  uint8_t has_recent_valid;
-  product_observation_attribution_t denied_rule;
-  product_http_request_t pending[PRODUCT_HTTP_PENDING];
 } product_http_flow_t;
+
+/* A slot has exactly one owner and one interpretation. Only previously
+ * attached slots participate in the free list; virgin pages stay untouched. */
+typedef union product_flow_cold {
+  union product_flow_cold *next;
+  product_tcp_byte_cache_t tcp_bytes;
+  product_quic_crypto_t quic_crypto;
+  struct {
+    product_http_flow_t http;
+    product_http_request_t pending[PRODUCT_HTTP_PENDING];
+    uint8_t head[PRODUCT_HTTP_HEAD_BYTES];
+  };
+} product_flow_cold_t;
 
 typedef struct
 {
-  /* Keep the packet counters, policy identity and tracker ahead of all
-   * recognition storage. The typed key below tags the tracker union. */
-  uint64_t incarnation;
-  /* Deadline survives unlink for the END consumer; heap_position does not. */
-  uint64_t deadline_us;
-  uint64_t last_seen;
-  uint64_t packets;
-  uint64_t bytes;
-  uint64_t policy_generation;
-  uint64_t policy_revision;
-  uint64_t policy_snapshot_hash;
-
-  uint64_t side_packets[2]; /* ORIG, REPLY */
-  uint64_t side_bytes[2];
-  /* Owner-local projection revisions are independent of policy invalidation. */
-  uint32_t recognition_revision;
-  uint32_t names_revision;
+  /* Packet accounting, reverse heap link and transport update. */
+  uint64_t incarnation, deadline_us, last_seen, packets, bytes;
+  uint64_t side_packets[2];
   uint32_t heap_position;
-  uint32_t uid;
-  uint32_t network_context;
-  uint32_t reason_id;
-  uint8_t in_use;
-  uint8_t linked;
-  uint8_t origin_is_endpoint_a;
-  uint8_t last_device_direction;
-  uint8_t last_flow_direction;
-  uint8_t decision;
-  uint8_t timeout_class;
-  uint8_t http_mode;
-
+  uint8_t in_use, linked, origin_is_endpoint_a, last_flow_direction;
+  uint64_t side_bytes[2]; /* ORIG, REPLY */
   union {
     product_tcp_state_t tcp;
     product_udp_state_t udp;
     product_icmp_state_t icmp;
   } protocol_state;
-  uint8_t flow_origin_device_direction;
-  uint8_t end_reason;
-  /* Selection belongs to this incarnation, including closing/config-off late
-   * packets. It is not a cached DNS permission or a cross-flow association. */
-  uint8_t root_dns_tcp_taken;
-  uint8_t vpn_dns_tcp_taken, vpn_dns_tcp_decided;
-  uint64_t first_seen;
-  uint64_t winner_rule_id;
+  uint32_t recognition_revision, names_revision;
+  uint8_t last_device_direction, decision, timeout_class, http_mode;
 
-  product_canonical_owner_key_t key;
+  uint64_t policy_generation, policy_revision, policy_snapshot_hash;
+  uint64_t winner_rule_id, first_seen;
+  uint32_t uid, network_context, reason_id;
+  struct {
+    uint8_t more;       /* Resume the remainder of this packet after policy. */
+    uint8_t has_denied; /* Re-evaluate the sticky target under the current policy. */
+  } http;
+  uint8_t flow_origin_device_direction, syn_started;
+  uint8_t end_reason;
+  /* DNS selection belongs to this incarnation, not a cached permission. */
+  uint8_t root_dns_tcp_taken, vpn_dns_tcp_taken, vpn_dns_tcp_decided;
+  _Alignas (uint64_t) product_canonical_owner_key_t key;
   uint64_t canonical_hash;
+
   product_sni_state_t sni;
   product_lpi_state_t lpi;
-  /* key.protocol selects the independent lifetime/offset representation.
-   * Keep this union last: release_slot clears the prefix independently. */
-  union {
-    product_tcp_byte_cache_t tcp_bytes;
-    product_quic_crypto_t quic_crypto;
-    product_http_flow_t http;
-  };
+  /* Keep SYN anchors without mounting a byte cache for empty connections. */
+  uint32_t syn_sequence[2];
+  product_flow_cold_t *cold; /* NULL without a live producer */
+  product_http_flow_t *http_state; /* live parser facts or immutable END copy */
 } product_flow_entry_t;
 
+_Static_assert (sizeof (product_flow_entry_t) <= 752, "Keep owner slots compact");
+_Static_assert (offsetof (product_flow_entry_t, http_mode) < 128,
+                "Accounting and transport updates fit in the first 128 bytes");
+_Static_assert (sizeof (product_flow_cold_t) == 8344, "Bound parser reservation");
 _Static_assert (offsetof (product_flow_entry_t, key) <= 192,
                 "Flow tracker and accounting must fit in the hot prefix");
 _Static_assert (offsetof (product_flow_entry_t, sni.deadline_us) + sizeof (uint64_t) <= 256,
@@ -191,6 +175,12 @@ _Static_assert (offsetof (product_flow_entry_t, sni.deadline_us) + sizeof (uint6
 /* Flow storage holds visible HTTP or SOCKS request targets. */
 static inline int product_flow_direct_target (const product_flow_entry_t *e)
 { return e->key.protocol == 6 && (e->http_mode == PRODUCT_HTTP_ACTIVE || e->http_mode == PRODUCT_HTTP_SOCKS); }
+
+static inline unsigned product_flow_request_stop (const product_flow_entry_t *entry)
+{
+  return entry->http_mode == PRODUCT_HTTP_SOCKS
+    ? entry->http_state->socks.stop : entry->http_state->parser.stop;
+}
 
 typedef struct
 {
@@ -353,6 +343,10 @@ product_flow_entry_status_t product_flow_entry_identify (
   uint64_t incarnation, const product_packet_facts_t *,
   const uint8_t *payload, uint32_t payload_length);
 
+/* Owner-local parser lifetime. Only runtime entries can acquire a slot. */
+product_flow_cold_t *product_flow_cold_acquire (product_flow_entry_t *);
+void product_flow_cold_release (product_flow_entry_t *);
+
 /* Private owner composition after packet/identity validation. */
 product_flow_entry_status_t product_flow_runtime_active_entry (
   product_flow_runtime_t *, uint32_t slot, uint64_t generation,
@@ -392,6 +386,7 @@ void product_flow_sni_observe (product_flow_entry_t *, const product_packet_fact
 
 /* Shared read-only projection for live queries and normal observation snapshots. */
 void product_flow_names (const product_flow_entry_t *, product_flow_names_t *);
+product_recognition_result_t product_flow_recognition_result (product_lpi_sample_t);
 void product_flow_recognition (const product_flow_entry_t *, product_flow_recognition_t *);
 
 /* Owner-local copy at a packet boundary, never a borrow for a later flush.

@@ -52,6 +52,7 @@ static void send (flow_t *x, int reply, const uint8_t *bytes, unsigned size)
   product_flow_entry_packet_t input = {.facts = &f, .policy = {7, 1, 1}, .uid = 17, .timestamp = x->clock++};
   assert (!product_flow_entry_observe (x->pool, &owner, &input, 0, &x->o) && x->o.entry);
   assert (!product_flow_entry_identify (x->pool, x->o.slot, 7, x->o.entry->incarnation, &f, bytes, size));
+  if (x->o.entry->sni.stop) assert (!x->o.entry->cold);
 }
 
 static const product_flow_entry_t *e (flow_t *x) { return x->o.entry; }

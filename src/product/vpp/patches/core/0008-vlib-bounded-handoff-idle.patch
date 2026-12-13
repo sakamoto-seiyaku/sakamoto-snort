@@ -1,0 +1,81 @@
+diff --git a/src/vlib/file.c b/src/vlib/file.c
+index 02c63e351ff2..d32c8813488c 100644
+--- a/src/vlib/file.c
++++ b/src/vlib/file.c
+@@ -132,6 +132,13 @@ vlib_file_poll (vlib_main_t *vm)
+       goto epoll;
+     }
+ 
++#ifndef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
++  /* Dequeue runs before poll, but frame dispatch runs after it. Android
++   * already checks this work immediately after acknowledging the wakeup. */
++  if (vec_len (nm->pending_frames) || vec_len (nm->sched_node_pending))
++    goto epoll;
++#endif
++
+   /* we are busy, skip some loops before polling again */
+   if (vlib_last_vectors_per_main_loop (vm) >= 2)
+     goto skip_loops;
+diff --git a/src/vlib/handoff.c b/src/vlib/handoff.c
+index cecbad8bc343..cc990c3fd015 100644
+--- a/src/vlib/handoff.c
++++ b/src/vlib/handoff.c
+@@ -137,7 +137,7 @@ vlib_handoff_copy_indices_from_slot (u32 *dst, vlib_handoff_queue_slot_t *slot)
+   return n;
+ }
+ 
+-static_always_inline u32
++static_always_inline void
+ vlib_handoff_queue_dequeue_inline (vlib_main_t *vm, vlib_handoff_queue_main_t *hqm, u8 with_aux)
+ {
+   vlib_handoff_queue_t *hq = hqm->vlib_handoff_queues[vm->thread_index];
+@@ -214,8 +214,6 @@ vlib_handoff_queue_dequeue_inline (vlib_main_t *vm, vlib_handoff_queue_main_t *h
+       f->n_vectors = VLIB_FRAME_SIZE - n_free;
+       vlib_put_frame_to_node (vm, hqm->node_index, f);
+     }
+-
+-  return n_deq;
+ }
+ 
+ void __clib_section (".vlib_handoff_queues_dequeue_fn")
+@@ -224,7 +222,6 @@ CLIB_MULTIARCH_FN (vlib_handoff_queues_dequeue_fn)
+ {
+   vlib_handoff_queue_main_t *hqm;
+   u64 queues_bitmap;
+-  u32 n_deq = 0;
+ 
+   queues_bitmap = __atomic_exchange_n (&vm->handoff_queue_pending_bmp, 0, __ATOMIC_RELAXED);
+ 
+@@ -233,14 +230,11 @@ CLIB_MULTIARCH_FN (vlib_handoff_queues_dequeue_fn)
+       vec_foreach (hqm, vm->handoff_queue_mains)
+ 	{
+ 	  if (PREDICT_FALSE (hqm->with_aux))
+-	    n_deq += vlib_handoff_queue_dequeue_inline (vm, hqm, 1 /* with_aux */);
++	    vlib_handoff_queue_dequeue_inline (vm, hqm, 1 /* with_aux */);
+ 	  else
+-	    n_deq += vlib_handoff_queue_dequeue_inline (vm, hqm, 0 /* with_aux */);
++	    vlib_handoff_queue_dequeue_inline (vm, hqm, 0 /* with_aux */);
+ 	}
+ 
+-      if (PREDICT_TRUE (n_deq))
+-	vm->file_poll_no_sleep_epolls = 512;
+-
+       return;
+     }
+ 
+@@ -254,13 +248,10 @@ CLIB_MULTIARCH_FN (vlib_handoff_queues_dequeue_fn)
+ 
+       hqm = vec_elt_at_index (vm->handoff_queue_mains, hqm_index);
+       if (PREDICT_FALSE (hqm->with_aux))
+-	n_deq += vlib_handoff_queue_dequeue_inline (vm, hqm, 1 /* with_aux */);
++	vlib_handoff_queue_dequeue_inline (vm, hqm, 1 /* with_aux */);
+       else
+-	n_deq += vlib_handoff_queue_dequeue_inline (vm, hqm, 0 /* with_aux */);
++	vlib_handoff_queue_dequeue_inline (vm, hqm, 0 /* with_aux */);
+     }
+-
+-  if (PREDICT_TRUE (n_deq))
+-    vm->file_poll_no_sleep_epolls = 512;
+ }
+ 
+ CLIB_MARCH_FN_REGISTRATION (vlib_handoff_queues_dequeue_fn);

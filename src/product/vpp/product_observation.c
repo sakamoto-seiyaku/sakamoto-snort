@@ -9,6 +9,7 @@
 #include <vlib/unix/unix.h>
 #include <vlibmemory/socket_api.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/timerfd.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -21,24 +22,90 @@
 #define NO_SLOT UINT32_MAX
 #define FLUSH_US UINT64_C (1000000)
 #define FLUSH_BUDGET 64
+/* The wire attribution has a 64-byte rule name between valid and padding.
+ * Keep both directions' fixed fields here, including explicit ABI padding. */
+typedef struct {
+  uint64_t segment, start_packets, start_bytes, activity_utc_us;
+  uint64_t policy_generation, policy_revision, policy_hash, winner;
+  uint32_t uid, network;
+  uint8_t declared_action, actual_action, mode, valid, padding[4];
+  uint64_t protocol_set;
+  uint8_t protocols_available, protocol_padding[7];
+} observation_attribution_t;
+
+enum { RULE_NAME_BYTES = sizeof (((product_observation_attribution_t *) 0)->name) };
+_Static_assert (offsetof (observation_attribution_t, padding) ==
+                offsetof (product_observation_attribution_t, name) &&
+                offsetof (observation_attribution_t, protocol_set) + RULE_NAME_BYTES ==
+                offsetof (product_observation_attribution_t, protocol_set) &&
+                sizeof (observation_attribution_t) + RULE_NAME_BYTES ==
+                sizeof (product_observation_attribution_t), "Split attribution layout");
+
+/* Rule labels alone must not bring a kilobyte of target storage into RSS.
+ * Both arenas use one-based links (zero = absent), recycled before virgin. */
+typedef union {
+  uint32_t next;
+  uint8_t name[2][RULE_NAME_BYTES];
+} observation_rules_t;
+
+typedef union {
+  uint32_t next;
+  struct {
+    product_flow_names_t names;
+    product_flow_recognition_t recognition;
+  };
+} observation_detail_t;
+
 typedef struct {
   uint64_t incarnation, exported_packets, exported_bytes, due;
-  uint64_t activity_utc_us, activity_mono_us;
-  uint8_t last_direction, flow_direction;
-  uint8_t clock_changed;
-  uint32_t previous, next;
+  uint64_t activity_utc_us, activity_mono_us, sequence;
   uint64_t packets[2], bytes[2];
-  product_observation_attribution_t attribution[2];
-  uint64_t sequence;
-  product_flow_feature_snapshot_t features;
+  uint32_t previous, next, names_revision, recognition_revision;
+  uint32_t rules, detail;
+  product_lpi_sample_t first;
+  uint8_t last_direction, flow_direction, clock_changed;
+  uint8_t sni_result, sni_stop, stop_reason, payload_packets[2];
+  uint8_t result_count, request_mode, request_stop, request_reason;
+  observation_attribution_t attribution[2];
 } observation_slot_t;
+
+_Static_assert (PRODUCT_LPI_MAX_ATTEMPTS <= UINT8_MAX, "Bounded payload counters");
+_Static_assert (sizeof (observation_slot_t) == 320, "Observation hot budget");
+_Static_assert (sizeof (observation_detail_t) == 1208, "Observation detail budget");
+
 typedef struct {
-  product_flow_runtime_t *runtime;
+  /* Do not share the queue head or arena free lists between worker lines. */
+  _Alignas (64) product_flow_runtime_t *runtime;
   observation_slot_t *slots;
+  observation_rules_t *rules;
+  observation_detail_t *details;
+  size_t rules_bytes, details_bytes;
   uint32_t capacity, head, tail;
+  uint32_t rules_used, rules_free, details_used, details_free;
   uint64_t generation;
 } observation_owner_t;
 static observation_owner_t owners[PRODUCT_OBSERVATION_OWNERS];
+
+static const uint8_t *
+rule_name (const observation_owner_t *o, const observation_slot_t *s, unsigned side)
+{
+  static const uint8_t empty[RULE_NAME_BYTES];
+  return s->rules ? o->rules[s->rules - 1].name[side] : empty;
+}
+
+static void
+copy_attribution (const observation_owner_t *o, const observation_slot_t *s,
+                  product_observation_attribution_t out[2])
+{
+  for (unsigned side = 0; side < 2; ++side) {
+    const observation_attribution_t *a = &s->attribution[side];
+    memcpy (&out[side], a, offsetof (observation_attribution_t, padding));
+    memcpy (out[side].name, rule_name (o, s, side), RULE_NAME_BYTES);
+    memcpy ((uint8_t *) &out[side] + offsetof (product_observation_attribution_t, padding),
+            (const uint8_t *) a + offsetof (observation_attribution_t, padding),
+            sizeof (*a) - offsetof (observation_attribution_t, padding));
+  }
+}
 
 void product_observation_current (unsigned owner, uint32_t slot,
                                   uint64_t incarnation,
@@ -48,7 +115,7 @@ void product_observation_current (unsigned owner, uint32_t slot,
       && slot < owners[owner].capacity) {
     const observation_slot_t *s = &owners[owner].slots[slot];
     if (s->incarnation == incarnation) {
-      memcpy (out, s->attribution, 2 * sizeof (*out));
+      copy_attribution (&owners[owner], s, out);
       return;
     }
   }
@@ -88,15 +155,108 @@ static void remove_pending (observation_owner_t *o, uint32_t slot) {
   else o->tail = s->previous;
   s->due = 0;
 }
+static void
+release_detail (observation_owner_t *o, observation_slot_t *s)
+{
+  if (s->detail) {
+    o->details[s->detail - 1].next = o->details_free;
+    o->details_free = s->detail;
+    s->detail = 0;
+  }
+}
+
+static void
+release_rules (observation_owner_t *o, observation_slot_t *s)
+{
+  if (s->rules) {
+    o->rules[s->rules - 1].next = o->rules_free;
+    o->rules_free = s->rules;
+    s->rules = 0;
+  }
+}
+
 static int prepare_slot (observation_owner_t *o, uint32_t slot, uint64_t incarnation) {
   observation_slot_t *s = &o->slots[slot];
   if (s->incarnation == incarnation) return 0;
   remove_pending (o, slot);
-  /* The first sample overwrites both projections, including their revisions. */
-  memset (s, 0, offsetof (observation_slot_t, features));
+  release_detail (o, s);
+  release_rules (o, s);
+  memset (s, 0, sizeof (*s));
   s->incarnation = incarnation;
   return 1;
 }
+
+/* The common unnamed, single-label case stays entirely inline. Promotion
+ * copies both projections at this packet boundary, never at delayed flush. */
+static void
+sync_features (observation_owner_t *o, observation_slot_t *s,
+               const product_flow_entry_t *entry, int created)
+{
+  int names = created || s->names_revision != entry->names_revision;
+  int recognition = created || s->recognition_revision != entry->recognition_revision;
+  if (!names && !recognition) return;
+  const product_http_flow_t *http = entry->http_state;
+  if (!s->detail && (entry->sni.result == PRODUCT_SNI_NAME || entry->lpi.result_count > 1 ||
+                     (http && (http->has_recent_valid || entry->http.has_denied)))) {
+    if (o->details_free) {
+      s->detail = o->details_free;
+      o->details_free = o->details[s->detail - 1].next;
+    } else {
+      if (o->details_used == o->capacity) abort ();
+      s->detail = ++o->details_used;
+    }
+    names = recognition = 1;
+  }
+  if (s->detail) {
+    observation_detail_t *d = &o->details[s->detail - 1];
+    if (names) product_flow_names (entry, &d->names);
+    if (recognition) product_flow_recognition (entry, &d->recognition);
+  } else {
+    if (names) {
+      s->sni_result = entry->sni.result;
+      s->sni_stop = entry->sni.stop;
+      if (http) {
+        s->request_mode = entry->http_mode;
+        s->request_stop = product_flow_request_stop (entry);
+        s->request_reason = http->has_current ? http->current.reason : 0;
+      }
+    }
+    if (recognition) {
+      s->payload_packets[0] = (uint8_t) entry->lpi.payload_packets[0];
+      s->payload_packets[1] = (uint8_t) entry->lpi.payload_packets[1];
+      s->result_count = entry->lpi.result_count;
+      if (s->result_count) s->first = entry->lpi.sequence[0];
+    }
+  }
+  s->stop_reason = entry->lpi.stop_reason;
+  s->names_revision = entry->names_revision;
+  s->recognition_revision = entry->recognition_revision;
+}
+
+static void
+copy_features (const observation_owner_t *o, const observation_slot_t *s,
+               product_named_observation_record_t *record)
+{
+  if (s->detail) {
+    const observation_detail_t *d = &o->details[s->detail - 1];
+    record->names = d->names;
+    record->recognition = d->recognition;
+  } else {
+    record->names = (product_flow_names_t) {
+      .available = 1, .sni_result = s->sni_result, .sni_stop = s->sni_stop,
+      .request_mode = s->request_mode, .request_stop = s->request_stop,
+      .request_reason = s->request_reason,
+    };
+    record->recognition = (product_flow_recognition_t) {
+      .available = 1, .count = s->result_count,
+      .payload_packets = { s->payload_packets[0], s->payload_packets[1] },
+    };
+    if (s->result_count)
+      record->recognition.sequence[0] = product_flow_recognition_result (s->first);
+  }
+  record->recognition.stop_reason = s->stop_reason;
+}
+
 static void export_record (unsigned owner, const product_flow_entry_t *entry,
                            uint32_t slot, uint8_t flags) {
   observation_owner_t *o = &owners[owner];
@@ -105,7 +265,7 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
   if (s->incarnation != entry->incarnation) return;
   if (s->sequence == UINT64_MAX) return; /* explicit lifetime cannot wrap */
   unsigned last_side = s->flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
-  const product_observation_attribution_t *last = &s->attribution[last_side];
+  const observation_attribution_t *last = &s->attribution[last_side];
   product_named_observation_record_t named;
   product_observation_record_t *r = &named.flow;
   *r = (product_observation_record_t) {
@@ -124,7 +284,7 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
   };
   memcpy (r->packets, s->packets, sizeof (r->packets));
   memcpy (r->bytes, s->bytes, sizeof (r->bytes));
-  memcpy (r->attribution, s->attribution, sizeof (r->attribution));
+  copy_attribution (o, s, r->attribution);
   unsigned bytes = entry->key.ip_family == 4 ? 4 : 16;
   const uint8_t *orig = entry->origin_is_endpoint_a ? entry->key.address_a : entry->key.address_b;
   const uint8_t *reply = entry->origin_is_endpoint_a ? entry->key.address_b : entry->key.address_a;
@@ -136,8 +296,7 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
     r->ports[0] = entry->origin_is_endpoint_a ? entry->key.transport.ports.a : entry->key.transport.ports.b;
     r->ports[1] = entry->origin_is_endpoint_a ? entry->key.transport.ports.b : entry->key.transport.ports.a;
   } else r->ports[0] = entry->key.transport.query.identifier;
-  named.names = s->features.names;
-  named.recognition = s->features.recognition;
+  copy_features (o, s, &named);
   (void) product_observation_publish (transport, owner * 2, &named, r->length);
   /* A failed attempt is lost evidence, not a retry obligation. Later real
    * growth still carries the full cumulative value; loss remains in health. */
@@ -146,35 +305,48 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
   remove_pending (o, slot);
 }
 
-/* Compare the complete segment identity, including the name and explicit
- * padding. Only the two live recognition fields come from the Flow. */
-static inline int
-same_attribution (const product_observation_attribution_t *a,
+/* Protocol bits always come from the flow, not the policy context. Compare
+ * every other segment byte, including the two explicit padding fields. */
+static int
+same_attribution (const observation_owner_t *o, const observation_slot_t *s, unsigned side,
                   const product_observation_attribution_t *context,
                   const product_flow_entry_t *entry)
 {
-  enum {
-    first = offsetof (product_observation_attribution_t, policy_generation),
-    end = offsetof (product_observation_attribution_t, protocol_set),
-    tail = offsetof (product_observation_attribution_t, protocols_available)
-  };
-  _Static_assert ((end - first) % sizeof (uint64_t) == 0 &&
-                  tail + sizeof (uint64_t) == sizeof (*a), "whole attribution words");
-  const unsigned char *old = (const unsigned char *) a;
-  const unsigned char *next = (const unsigned char *) context;
-  uint64_t difference = a->protocol_set ^ entry->lpi.protocols;
-  for (size_t i = first; i < end; i += sizeof (uint64_t)) {
-    uint64_t x, y;
-    memcpy (&x, old + i, sizeof (x));
-    memcpy (&y, next + i, sizeof (y));
-    difference |= x ^ y;
+  const observation_attribution_t *a = &s->attribution[side];
+  size_t first = offsetof (observation_attribution_t, policy_generation);
+  return a->protocol_set == entry->lpi.protocols &&
+    a->protocols_available == entry->lpi.available &&
+    !memcmp ((const uint8_t *) a + first, (const uint8_t *) context + first,
+             offsetof (observation_attribution_t, padding) - first) &&
+    !memcmp (a->padding, context->padding, sizeof a->padding) &&
+    !memcmp (a->protocol_padding, context->protocol_padding, sizeof a->protocol_padding) &&
+    !memcmp (rule_name (o, s, side), context->name, RULE_NAME_BYTES);
+}
+
+static void
+set_attribution (observation_owner_t *o, observation_slot_t *s, unsigned side,
+                 const product_observation_attribution_t *context)
+{
+  observation_attribution_t *a = &s->attribution[side];
+  memcpy (a, context, offsetof (observation_attribution_t, padding));
+  memcpy (a->padding, context->padding, sizeof a->padding);
+  memcpy (a->protocol_padding, context->protocol_padding, sizeof a->protocol_padding);
+  static const uint8_t empty[RULE_NAME_BYTES];
+  int named = memcmp (context->name, empty, sizeof empty) != 0;
+  if (!s->rules) {
+    if (!named) return;
+    if (o->rules_free) {
+      s->rules = o->rules_free;
+      o->rules_free = o->rules[s->rules - 1].next;
+    } else {
+      if (o->rules_used == o->capacity) abort ();
+      s->rules = ++o->rules_used;
+    }
+    memset (o->rules[s->rules - 1].name[!side], 0, RULE_NAME_BYTES);
   }
-  /* Patch only the first byte of the final word, retaining protocol_padding. */
-  uint64_t actual, expected;
-  memcpy (&actual, old + tail, sizeof (actual));
-  memcpy (&expected, next + tail, sizeof (expected));
-  ((unsigned char *) &expected)[0] = entry->lpi.available;
-  return (difference | (actual ^ expected)) == 0;
+  memcpy (o->rules[s->rules - 1].name[side], context->name, RULE_NAME_BYTES);
+  if (!named && !memcmp (rule_name (o, s, !side), empty, sizeof empty))
+    release_rules (o, s);
 }
 
 void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *entry,
@@ -185,17 +357,18 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
   observation_owner_t *o = &owners[owner];
   if (slot >= o->capacity) return;
   observation_slot_t *s = &o->slots[slot];
+  uint32_t previous_head = o->head;
   int created = prepare_slot (o, slot, entry->incarnation);
   unsigned side = entry->last_flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
-  product_observation_attribution_t *a = &s->attribution[side];
+  observation_attribution_t *a = &s->attribution[side];
   /* The Flow tracker already processed this packet to produce policy inputs.
    * Observation accounting is independent: export its exact previous cumulative
    * boundary before adding this packet under its final logical winner. */
-  int changed = !a->segment || !same_attribution (a, context, entry);
+  int changed = !a->segment || !same_attribution (o, s, side, context, entry);
   if (changed) {
     if (a->segment) export_record (owner, entry, slot, 0);
     uint64_t next = a->segment == UINT64_MAX ? UINT64_MAX : a->segment + 1;
-    *a = *context;
+    set_attribution (o, s, side, context);
     a->protocol_set = entry->lpi.protocols;
     a->protocols_available = entry->lpi.available;
     a->segment = next;
@@ -203,7 +376,7 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
     if (next == UINT64_MAX) a->valid = 0; /* no identifier reuse at exhaustion */
   }
   /* Copy only after the previous attribution boundary was exported. */
-  product_flow_sync_features (&s->features, entry, created);
+  sync_features (o, s, entry, created);
   memcpy (s->packets, entry->side_packets, sizeof (s->packets));
   memcpy (s->bytes, entry->side_bytes, sizeof (s->bytes));
   s->last_direction = entry->last_device_direction;
@@ -231,7 +404,8 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
     else o->head = slot;
     o->tail = slot;
   }
-  product_flow_expiry_changed (vm);
+  /* Appending behind an existing sample cannot move the next wake. */
+  if (previous_head != o->head) product_flow_expiry_changed (vm);
 }
 void product_observation_end (vlib_main_t *vm, const product_flow_entry_t *entry,
                               uint32_t slot) {
@@ -240,13 +414,16 @@ void product_observation_end (vlib_main_t *vm, const product_flow_entry_t *entry
   observation_owner_t *o = &owners[owner];
   if (transport && entry && slot < o->capacity) {
     int created = prepare_slot (o, slot, entry->incarnation);
-    product_flow_feature_snapshot_t *features = &o->slots[slot].features;
-    if (created) product_flow_sync_features (features, entry, 1);
+    observation_slot_t *s = &o->slots[slot];
+    if (created) sync_features (o, s, entry, 1);
     /* END retains the last packet's names; only the terminal LPI stop
      * accompanies that sample. No flush re-reads live feature state. */
-    features->recognition.stop_reason = entry->lpi.stop_reason;
+    s->stop_reason = entry->lpi.stop_reason;
     export_record (owner, entry, slot, PRODUCT_OBSERVATION_END |
                    (created ? PRODUCT_OBSERVATION_CREATE : 0));
+    remove_pending (o, slot);
+    release_detail (o, s);
+    /* current() may still copy either direction until incarnation reuse. */
   }
   product_flow_expiry_changed (vm);
 }
@@ -373,6 +550,10 @@ void product_observation_unbind (void) {
   product_observation_quiesce ();
   product_observation_transport_destroy (transport); transport = NULL;
   for (unsigned i = 0; i < PRODUCT_OBSERVATION_OWNERS; i++) {
+    if (owners[i].details && owners[i].details_bytes)
+      munmap (owners[i].details, owners[i].details_bytes);
+    if (owners[i].rules && owners[i].rules_bytes)
+      munmap (owners[i].rules, owners[i].rules_bytes);
     free (owners[i].slots); memset (&owners[i], 0, sizeof (owners[i]));
     owners[i].head = owners[i].tail = NO_SLOT;
     product_blocked_observation_destroy (blocked[i]); blocked[i] = NULL;
@@ -391,9 +572,17 @@ int product_observation_bind (uint64_t generation, product_flow_runtime_t **runt
   for (unsigned i = 0; i < product_packet_graph_worker_count (); i++) {
     owners[i].runtime = runtimes[i]; owners[i].capacity = capacity; owners[i].generation = generation;
     owners[i].slots = calloc (capacity, sizeof (*owners[i].slots));
+    owners[i].rules_bytes = (size_t) capacity * sizeof (*owners[i].rules);
+    owners[i].details_bytes = (size_t) capacity * sizeof (*owners[i].details);
+    void *rules_map = mmap (NULL, owners[i].rules_bytes, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *details_map = mmap (NULL, owners[i].details_bytes, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    owners[i].rules = rules_map == MAP_FAILED ? NULL : rules_map;
+    owners[i].details = details_map == MAP_FAILED ? NULL : details_map;
     blocked[i] = product_blocked_observation_create (
       blocked_capacity, generation, i, blocked_emit, (void *) (uintptr_t) i);
-    if (!owners[i].slots || !blocked[i]
+    if (!owners[i].slots || !owners[i].rules || !owners[i].details || !blocked[i]
         || product_flow_runtime_snapshot (runtimes[i]).capacity != capacity) goto fail;
   }
   const char *api = (const char *) socket_main.socket_name;

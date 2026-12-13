@@ -64,7 +64,7 @@ esac
 # only the previously accepted release trimming and idle behavior.
 for required_setting in \
   '-DCMAKE_BUILD_TYPE=Release' \
-  '-DVPP_BUILD_TESTS=OFF' \
+  '-DVPP_TESTS=none' \
   '-DVPP_BUILD_VPPINFRA_TESTS=OFF' \
   '-DVPP_BUILD_PYTHON_API=OFF' \
   '-DVPP_MARCH_VARIANT_OCTEONTX2=OFF' \
@@ -78,20 +78,24 @@ for required_setting in \
     "stage builder does not enable $required_setting"
 done
 
+# Match literal variable references in build-stage.sh, not this shell's values.
+# shellcheck disable=SC2016
 require_literal "$stage_script" '[[ "$android_api" == "31" ]]' \
   "stage builder lost the Android API 31 boundary"
+# shellcheck disable=SC2016
 require_literal "$stage_script" '[[ "$android_abi" == "arm64-v8a" ]]' \
   "stage builder lost the arm64-v8a boundary"
 require_literal "$stage_script" 'elf_is_aarch64' \
   "stage builder lost the real AArch64 ELF gate"
 require_literal "$stage_script" '*experiments*|*poc*)' \
   "stage builder no longer rejects POC/experiment source"
+# shellcheck disable=SC2016
 require_literal "$stage_script" 'git -C "$source_dir" status --porcelain' \
   "stage builder no longer requires a clean pinned source"
 
 # The published manifest names the exact profile and reports measured payload
 # bytes (bin/lib/include/host-tools), rather than restating a historical size.
-require_regex "$stage_script" '^profile=(\$profile_name|android-api31-arm64)$' \
+require_regex "$stage_script" '^profile=([$]profile_name|android-api31-arm64)$' \
   "stage manifest does not record the Android profile identity"
 require_regex "$stage_script" '^stage(Payload|Size)Bytes=\$[a-z_]*stage[a-z_]*bytes$' \
   "stage manifest does not record the measured stage payload size"
@@ -112,6 +116,11 @@ profile_log="$work_dir/profile.log"
   --work-dir "$patched_source" >"$profile_log"
 require_literal "$profile_log" "profile=$profile_name" \
   "profile module did not identify the selected Android profile"
+require_literal "$profile_log" "compositionOrder=product-core,$profile_name" \
+  "Android patches must follow the common core"
+python3 -B "$repo_root/tests/host/vpp_handoff_idle_test.py" \
+  --source "$patched_source/src/vlib/handoff.c" --android || \
+  fail "composed profile lost bounded handoff idle or worker wakeup"
 
 # The source-level profile is opt-in and preserves the generic AArch64
 # armv8-a+crc baseline while removing only the five server-oriented variants.
@@ -142,7 +151,7 @@ configure_log="$work_dir/configure.log"
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM=android-31 \
   -DCMAKE_BUILD_TYPE=Release \
-  -DVPP_BUILD_TESTS=OFF \
+  -DVPP_TESTS=none \
   -DVPP_BUILD_VPPINFRA_TESTS=OFF \
   -DVPP_BUILD_PYTHON_API=OFF \
   -DVPP_MARCH_VARIANT_OCTEONTX2=OFF \
@@ -311,7 +320,7 @@ configure_off_log="$work_dir/configure-off.log"
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM=android-31 \
   -DCMAKE_BUILD_TYPE=Release \
-  -DVPP_BUILD_TESTS=OFF \
+  -DVPP_TESTS=none \
   -DVPP_BUILD_VPPINFRA_TESTS=OFF \
   -DVPP_BUILD_PYTHON_API=OFF \
   >"$configure_off_log" 2>&1 || {

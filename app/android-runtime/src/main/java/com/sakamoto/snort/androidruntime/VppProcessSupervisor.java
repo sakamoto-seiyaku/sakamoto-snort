@@ -24,6 +24,7 @@ final class VppProcessSupervisor {
 
     static final String VPP_BINARY = "libvpp_runtime.so";
     private static final String PRODUCT_PLUGIN_BINARY = "libproduct_core_plugin.so";
+    private static final int ROOT_BUFFERS_PER_NUMA = 8192;
     static final long STOP_TERM_MILLIS = 1500L;
     static final long STOP_KILL_MILLIS = 1500L;
     private final Consumer<String> log;
@@ -173,7 +174,7 @@ final class VppProcessSupervisor {
     }
 
     /**
-     * Keep the executable and startup config identical across profiles. Only
+     * Use the same executable and startup file convention across profiles. Only
      * Root crosses the privilege boundary; VPN/core-only remains a direct
      * app-UID VPP child with no Root NFQUEUE capability.
     */
@@ -204,6 +205,17 @@ final class VppProcessSupervisor {
             return rootShell(command);
         }
         return new ProcessBuilder(vpp.getPath(), "-c", startup.getPath());
+    }
+
+    private static String rootBufferConfig(int validationBuffers) throws IOException {
+        // Debug can request the ordinary-page control at full capacity. Never
+        // shrink Root's pool: FlowEnd allocations share it with receive loans.
+        if (validationBuffers != 0 && validationBuffers != ROOT_BUFFERS_PER_NUMA)
+            throw new IOException("Root buffer validation requires " + ROOT_BUFFERS_PER_NUMA);
+        return "buffers {\n"
+                + (validationBuffers == 0 ? "  virtual-only\n" : "  page-size default\n")
+                + "  buffers-per-numa " + ROOT_BUFFERS_PER_NUMA + "\n"
+                + "  default data-size 2048\n}\n";
     }
 
     static void prepareProductCoreProfile(File profile, File nativeDir,
@@ -243,10 +255,10 @@ final class VppProcessSupervisor {
                 + "plugins {\n  path " + nativeLibraryPath
                 + "\n  plugin default { disable }\n  plugin "
                 + PRODUCT_PLUGIN_BINARY + " { enable }\n}\n";
-        // Real startup pool reduction for allocator-pressure validation.
-        // It is neither a runtime fault result override nor a release default.
-        config += (owner.profile == RuntimeProfile.VPN ? vpnPacketProfile
-                : VpnPacketProfile.standard()).bufferConfig(ENABLE_TEST_FAULTS ? nativeBuffers : 0);
+        int validationBuffers = ENABLE_TEST_FAULTS ? nativeBuffers : 0;
+        config += owner.profile == RuntimeProfile.ROOT
+                ? rootBufferConfig(validationBuffers)
+                : vpnPacketProfile.bufferConfig(validationBuffers);
         if (ENABLE_TEST_FAULTS && vpnHevValidation) {
             // Test-only reductions of actual startup capacity, not runtime
             // resizing, production defaults, or manufactured fault counters.
