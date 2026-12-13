@@ -2,6 +2,7 @@
 #include "product_hello.h"
 #include "mbedtls/aes.h"
 #include "mbedtls/gcm.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/sha256.h"
 #include <string.h>
 
@@ -29,38 +30,87 @@ int product_quic_init(void)
 
 /* RFC2104 with fixed small public Initial keys, over the upstream SHA-256
  * primitive. Stack contexts avoid the generic MD/HKDF API's heap allocation. */
-static int initial_hmac(const uint8_t *key,unsigned key_size,
-  const uint8_t *input,unsigned size,uint8_t output[32])
+typedef struct {
+  mbedtls_sha256_context inner,outer;
+} initial_hmac_t;
+
+static int hmac_prepare(initial_hmac_t *h,const uint8_t *key,unsigned key_size)
 {
-  uint8_t pad[64],inner[32];
-  mbedtls_sha256_context ctx;
-  mbedtls_sha256_init(&ctx);
+  uint8_t pad[64];
   memset(pad,0x36,sizeof pad);
   for(unsigned i=0;i<key_size;++i) pad[i]^=key[i];
-  int rc=mbedtls_sha256_starts(&ctx,0);
-  if(!rc) rc=mbedtls_sha256_update(&ctx,pad,sizeof pad);
-  if(!rc) rc=mbedtls_sha256_update(&ctx,input,size);
-  if(!rc) rc=mbedtls_sha256_finish(&ctx,inner);
+  int rc=mbedtls_sha256_starts(&h->inner,0);
+  if(!rc) rc=mbedtls_sha256_update(&h->inner,pad,sizeof pad);
   for(unsigned i=0;i<sizeof pad;++i) pad[i]^=0x36^0x5c;
-  if(!rc) rc=mbedtls_sha256_starts(&ctx,0);
-  if(!rc) rc=mbedtls_sha256_update(&ctx,pad,sizeof pad);
-  if(!rc) rc=mbedtls_sha256_update(&ctx,inner,sizeof inner);
-  if(!rc) rc=mbedtls_sha256_finish(&ctx,output);
-  mbedtls_sha256_free(&ctx);
+  if(!rc) rc=mbedtls_sha256_starts(&h->outer,0);
+  if(!rc) rc=mbedtls_sha256_update(&h->outer,pad,sizeof pad);
+  mbedtls_platform_zeroize(pad,sizeof pad);
+  return rc;
+}
+static int hmac_finish(initial_hmac_t *h,const uint8_t *input,unsigned size,
+                       uint8_t output[32])
+{
+  uint8_t inner[32];
+  int rc=mbedtls_sha256_update(&h->inner,input,size);
+  if(!rc) rc=mbedtls_sha256_finish(&h->inner,inner);
+  if(!rc) rc=mbedtls_sha256_update(&h->outer,inner,sizeof inner);
+  if(!rc) rc=mbedtls_sha256_finish(&h->outer,output);
+  mbedtls_platform_zeroize(inner,sizeof inner);
   return rc;
 }
 /* RFC8446 HKDF-Expand-Label, empty context and <=32 output bytes: exactly
  * one RFC5869 expansion block. Labels below are fixed, never packet input. */
-static int initial_label(const uint8_t secret[32],const char *label,
-                          unsigned size,uint8_t *output)
+static int initial_label(initial_hmac_t *h,const char *label,unsigned size,
+                         uint8_t *output)
 {
   uint8_t info[32]={0},block[32];
   unsigned n=(unsigned)strlen(label);
   info[1]=(uint8_t)size;info[2]=(uint8_t)(6+n);
   memcpy(info+3,"tls13 ",6);memcpy(info+9,label,n);
   info[10+n]=1;
-  int rc=initial_hmac(secret,32,info,11+n,block);
+  int rc=hmac_finish(h,info,11+n,block);
   if(!rc) memcpy(output,block,size);
+  mbedtls_platform_zeroize(block,sizeof block);
+  return rc;
+}
+static int client_label(const initial_hmac_t *prepared,initial_hmac_t *scratch,
+                        const char *label,unsigned size,uint8_t *output)
+{
+  mbedtls_sha256_clone(&scratch->inner,&prepared->inner);
+  mbedtls_sha256_clone(&scratch->outer,&prepared->outer);
+  return initial_label(scratch,label,size,output);
+}
+typedef struct {
+  uint8_t key[16],iv[12],hp[16];
+} initial_keys_t;
+
+static int initial_keys(const uint8_t *dcid,unsigned dcid_size,initial_keys_t *keys)
+{
+  static const uint8_t salt[20]={0x38,0x76,0x2c,0xf7,0xf5,0x59,0x34,0xb3,
+    0x4d,0x17,0x9a,0xe6,0xa4,0xc8,0x0c,0xad,0xcc,0xbb,0x7f,0x0a};
+  uint8_t secret[32],client[32];
+  initial_hmac_t scratch,prepared;
+  mbedtls_sha256_init(&scratch.inner);
+  mbedtls_sha256_init(&scratch.outer);
+  mbedtls_sha256_init(&prepared.inner);
+  mbedtls_sha256_init(&prepared.outer);
+  /* Consume the one-shot states directly. Only the client secret's two
+   * pad blocks are shared, and only across this Initial's three labels. */
+  int rc=hmac_prepare(&scratch,salt,sizeof salt);
+  if(!rc) rc=hmac_finish(&scratch,dcid,dcid_size,secret);
+  if(!rc) rc=hmac_prepare(&scratch,secret,sizeof secret);
+  if(!rc) rc=initial_label(&scratch,"client in",sizeof client,client);
+  if(!rc) rc=hmac_prepare(&prepared,client,sizeof client);
+  if(!rc) rc=client_label(&prepared,&scratch,"quic key",sizeof keys->key,keys->key);
+  if(!rc) rc=client_label(&prepared,&scratch,"quic iv",sizeof keys->iv,keys->iv);
+  if(!rc) rc=client_label(&prepared,&scratch,"quic hp",sizeof keys->hp,keys->hp);
+  mbedtls_sha256_free(&prepared.outer);
+  mbedtls_sha256_free(&prepared.inner);
+  mbedtls_sha256_free(&scratch.outer);
+  mbedtls_sha256_free(&scratch.inner);
+  mbedtls_platform_zeroize(secret,sizeof secret);
+  mbedtls_platform_zeroize(client,sizeof client);
+  if(rc) mbedtls_platform_zeroize(keys,sizeof *keys);
   return rc;
 }
 static int varint(const uint8_t *p,unsigned n,unsigned *at,uint64_t *value)
@@ -181,19 +231,17 @@ static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
    * authenticated plaintext for borrowed spans. No Flow retains this buffer. */
   uint8_t packet[QUIC_PACKET_BYTES];
   memcpy(packet,p,end);
-  static const uint8_t salt[20]={0x38,0x76,0x2c,0xf7,0xf5,0x59,0x34,0xb3,
-    0x4d,0x17,0x9a,0xe6,0xa4,0xc8,0x0c,0xad,0xcc,0xbb,0x7f,0x0a};
-  uint8_t secret[32],client[32],key[16],iv[12],hp[16],mask[16];
-  if(initial_hmac(salt,sizeof salt,dcid,dcid_size,secret)
-     || initial_label(secret,"client in",32,client)
-     || initial_label(client,"quic key",16,key)
-     || initial_label(client,"quic iv",12,iv)
-     || initial_label(client,"quic hp",16,hp)) return PRODUCT_SNI_CRYPTO_ERROR;
+  initial_keys_t keys;
+  uint8_t mask[16];
+  if(initial_keys(dcid,dcid_size,&keys)) return PRODUCT_SNI_CRYPTO_ERROR;
   mbedtls_aes_context aes;mbedtls_aes_init(&aes);
-  int rc=mbedtls_aes_setkey_enc(&aes,hp,128);
+  int rc=mbedtls_aes_setkey_enc(&aes,keys.hp,128);
   if(!rc) rc=mbedtls_aes_crypt_ecb(&aes,MBEDTLS_AES_ENCRYPT,p+at+4,mask);
   mbedtls_aes_free(&aes);
-  if(rc) return PRODUCT_SNI_CRYPTO_ERROR;
+  if(rc) {
+    mbedtls_platform_zeroize(&keys,sizeof keys);
+    return PRODUCT_SNI_CRYPTO_ERROR;
+  }
   packet[0]^=mask[0]&15;
   unsigned pn_size=(packet[0]&3)+1;
   uint64_t pn=0;
@@ -208,13 +256,14 @@ static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
     if(pn+window/2<=expected && pn<(UINT64_C(1)<<62)-window) pn+=window;
     else if(pn>expected+window/2 && pn>=window) pn-=window;
   }
-  for(unsigned i=0;i<8;++i) iv[11-i]^=(uint8_t)(pn>>(8*i));
+  for(unsigned i=0;i<8;++i) keys.iv[11-i]^=(uint8_t)(pn>>(8*i));
   unsigned header=at+pn_size,body=end-header-16;
   mbedtls_gcm_context gcm;mbedtls_gcm_init(&gcm);
-  rc=mbedtls_gcm_setkey(&gcm,MBEDTLS_CIPHER_ID_AES,key,128);
-  if(!rc) rc=mbedtls_gcm_auth_decrypt(&gcm,body,iv,sizeof iv,packet,header,
+  rc=mbedtls_gcm_setkey(&gcm,MBEDTLS_CIPHER_ID_AES,keys.key,128);
+  if(!rc) rc=mbedtls_gcm_auth_decrypt(&gcm,body,keys.iv,sizeof keys.iv,packet,header,
     p+end-16,16,p+header,packet+header);
   mbedtls_gcm_free(&gcm);
+  mbedtls_platform_zeroize(&keys,sizeof keys);
   if(rc==MBEDTLS_ERR_GCM_AUTH_FAILED) return PRODUCT_SNI_QUIC_AUTH;
   if(rc) return PRODUCT_SNI_CRYPTO_ERROR;
   if(packet[0]&12) return PRODUCT_SNI_MALFORMED;

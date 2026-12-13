@@ -6,6 +6,8 @@ applicable_rule_versions. This collector never edits rules or installs artifacts
 --inspect reads current identity/diagnostics without starting or stopping runtime.
 Optional peer_control_host/peer_control_port route host queries separately from
 the device traffic peer_host/peer_port (for example an adb-forwarded local peer).
+worker_cpu_ids selects one or two ordered Root owners for this cell only; omit
+it to use saved W2 placement. read_budget (1..64) tunes all four Root lanes.
 """
 import argparse
 import base64
@@ -14,17 +16,21 @@ import json
 from pathlib import Path
 import re
 import shlex
+import signal
 import socket
 import struct
 import time
+import xml.etree.ElementTree as ET
 
 import pixel_quick as quick
 
-COMMANDS = ["show threads", "show product batch", "show product primary",
+COMMANDS = ["show threads", "show product topology", "show product batch", "show product primary",
             "show product completion", "show product root receive",
             "show product root lanes", "show product flows",
             "show product policy-index", "show product rule-budget"]
 SCOPE = "root_ordinary_subject_l4_succeeded"
+LANES = range(4)
+PLACEMENT = "shared_prefs/worker-placement.xml"
 ZERO_FIELDS = ("ready_mask", "graph_enabled", "graph_accepting", "pending",
                "buffers", "obligations", "handoffs", "completion_frames")
 
@@ -54,7 +60,18 @@ def one_row(raw, prefix):
     return values[0]
 
 
-def batch(raw, expected):
+def owner_count(worker_cpu_ids):
+    return 2 if worker_cpu_ids is None else len(worker_cpu_ids)
+
+
+def indexed_rows(raw, prefix, key, count):
+    rows = quick.rows(raw, prefix)
+    if sorted(row.get(key, "") for row in rows) != [str(i) for i in range(count)]:
+        raise RuntimeError(f"missing, duplicate or unexpected {prefix}{key}")
+    return sorted(rows, key=lambda row: int(row[key]))
+
+
+def batch(raw, expected, worker_cpu_ids=None):
     enabled, qualification = marker_rows(raw, "batch.enabled="), marker_rows(raw, "batch.qualification=")
     if len(enabled) != 1 or enabled[0]["batch.enabled"] != str(int(expected == "on")):
         raise RuntimeError("batch backend differs from --expect-batch")
@@ -74,27 +91,84 @@ def batch(raw, expected):
         raise RuntimeError("negative qualified packet or VPP process CPU counter")
     if matched_allow + matched_drop > counter:
         raise RuntimeError("matched successful verdicts exceed qualified packets")
-    threads = marker_rows(raw, "batch.thread=")
-    if expected == "on" and sorted(int(row["batch.thread"]) for row in threads) != [0, 1, 2]:
-        raise RuntimeError("candidate lacks main + W2 batch counters")
+    threads = sorted(marker_rows(raw, "batch.thread="), key=lambda row: int(row["batch.thread"]))
+    count = owner_count(worker_cpu_ids)
+    ids = list(range(count + 1)) if expected == "on" else []
+    if [int(row["batch.thread"]) for row in threads] != ids:
+        raise RuntimeError(f"unexpected main + W{count} batch counters for backend {expected}")
     return {"config": enabled[0], "qualified_succeeded": counter, "cpu_ns": cpu_ns,
             "matched_allow_succeeded": matched_allow, "matched_drop_succeeded": matched_drop,
             "threads": threads}
 
 
-def thread_layout(raw):
+def thread_layout(raw, worker_cpu_ids=None):
     values = []
     for line in raw.splitlines():
         match = re.match(r"\s*(\d+)\s+(vpp_\S+)\s+(?:workers\s+)?(\d+)\s+\S+\s+\(\d+\)\s+(\d+)", line)
         if match:
             values.append(dict(id=int(match[1]), name=match[2], tid=int(match[3]), lcore=int(match[4])))
-    if sorted(value["id"] for value in values) != [0, 1, 2]:
-        raise RuntimeError("ordinary Root requires VPP main + W2")
+    values.sort(key=lambda row: row["id"])
+    count = owner_count(worker_cpu_ids)
+    roles = [(0, "vpp_main")] + [(i + 1, f"vpp_wk_{i}") for i in range(count)]
+    if ([(row["id"], row["name"]) for row in values] != roles
+            or len({row["tid"] for row in values}) != count + 1):
+        raise RuntimeError(f"ordinary Root requires VPP main + W{count}")
+    cpus = [row["lcore"] for row in values[1:]]
+    if (values[0]["lcore"] != 0 or any(not 1 <= cpu < 1024 for cpu in cpus)
+            or worker_cpu_ids is not None and cpus != list(worker_cpu_ids)):
+        raise RuntimeError("VPP thread CPU placement mismatch")
     return values
 
 
-def resource_identity(raw):
+def check_topology(raw, layout):
+    # show product topology reports actual singleton sched_getaffinity masks.
+    profiles = marker_rows(raw, "topology.profile=")
+    count = len(layout) - 1
+    if (len(profiles) != 1 or profiles[0].get("topology.profile") != "root"
+            or profiles[0].get("ready") != "1"
+            or any(profiles[0].get(key) != str(count) for key in
+                   ("owner_count", "vpp_worker_count", "actual_vpp_workers"))):
+        raise RuntimeError("Root topology owner count or readiness mismatch")
+    main = one_row(raw, "topology.main ")
+    owners = marker_rows(raw, "topology.owner=")
+    actual = sorted((row["topology.owner"], row.get("thread_index", ""), row.get("actual_core", ""))
+                    for row in owners)
+    if (main.get("thread_index") != "0" or main.get("actual_core") != "0"
+            or actual != [(str(i), str(i + 1), str(row["lcore"]))
+                          for i, row in enumerate(layout[1:])]):
+        raise RuntimeError("Root topology owner CPU affinity mismatch")
+
+
+def resource_identity(raw, worker_cpu_ids=None):
     """Freeze capacity and placement, independently of memory cost/occupancy."""
+    layout = thread_layout(raw, worker_cpu_ids)
+    check_topology(raw, layout)
+    count = owner_count(worker_cpu_ids)
+    indexed_rows(raw, "flow.runtime ", "worker", count)
+    indexed_rows(raw, "policy.worker ", "worker", count)
+    pools = indexed_rows(raw, "flow.pool ", "worker", count)
+    owners = [str(i) for i in range(count)]
+    if (sorted(row["primary.owner"] for row in marker_rows(raw, "primary.owner=")) != owners
+            or one_row(raw, "primary.status ").get("owner_failures") != "0"
+            or any(row.get("wrong_owner") != "0" for row in pools)
+            or any(row.get("worker") not in owners for row in quick.rows(raw, "flow.entry "))):
+        raise RuntimeError("Root primary or flow ownership mismatch")
+    receives = indexed_rows(raw, "root.receive ", "lane", len(LANES))
+    lanes = indexed_rows(raw, "root.lane ", "lane", len(LANES))
+    for i, lane in enumerate(lanes):
+        family_lane = i % 2
+        worker = family_lane % count
+        thread = str(worker + 1)
+        if (lane.get("family") != ("4" if i < 2 else "6")
+                or lane.get("family_lane") != str(family_lane)
+                or lane.get("worker") != str(worker) or lane.get("thread") != thread
+                or any(lane.get(key) != receives[i].get(key) for key in ("family", "queue"))):
+            raise RuntimeError(f"Root lane {i} owner mapping mismatch")
+        # Idle lanes have no callback yet; getcpu is only sampled with tracing.
+        callback = (lane.get("callback_thread"), lane.get("callback_tls"))
+        if ((int(lane["captured"]) and callback != (thread, thread))
+                or lane.get("cpu") not in ("4294967295", str(layout[worker + 1]["lcore"]))):
+            raise RuntimeError(f"Root lane {i} callback placement mismatch")
     fields = {"root.receive ": ("lane", "family", "queue", "flags", "maxlen", "allocated"),
               "root.lane ": ("lane", "family", "family_lane", "worker", "thread", "queue"),
               "flow.runtime ": ("worker", "capacity")}
@@ -105,9 +179,7 @@ def resource_identity(raw):
     result["capacity.status"] = {key: capacity[key]
                                  for key in ("credits", "primary_slots", "completion_slots")}
     result["threads"] = [{key: row[key] for key in ("id", "name", "lcore")}
-                         for row in thread_layout(raw)]
-    if len(result["flow.runtime"]) != 2 or not result["root.receive"] or not result["root.lane"]:
-        raise RuntimeError("incomplete Root resource identity")
+                         for row in layout]
     return result
 
 
@@ -126,16 +198,29 @@ def rule_source(device, manifest, output, label, strict=True):
     if hashlib.sha256(payload).hexdigest() != manifest["rules_sha256"]:
         raise RuntimeError("frozen rule-source SHA-256 changed")
     # Decode identities only. VPP remains the sole compiler/evaluator.
-    if len(payload) < 24 or payload[:8] not in (b"SKRULE02", b"SKRULE03", b"SKRULE04", b"SKRULE05", b"SKRULE06"):
+    if len(payload) < 24 or not re.fullmatch(rb"SKRULE0[2-8]", payload[:8]):
         raise RuntimeError("unsupported or truncated rule-source identity header")
     revision, count, retained = struct.unpack_from("<QII", payload, 8)
-    # product_rule_config.c encode()/RULE_FIELDS: two u64 identities, sixteen
-    # u32 fields, two 16-byte addresses; SKRULE04+ adds u32 length + 64 bytes.
-    stride = 2 * 8 + 16 * 4 + 2 * 16 + (4 + 64 if payload[:8] >= b"SKRULE04" else 0)
-    if len(payload) < 24 + retained * 8 + count * stride:
+    if not revision or count > 256 or retained > 4096 or count > retained:
+        raise RuntimeError("invalid rule-source identity header")
+    # product_rule_config.c decode(): SKRULE04+ adds 68 expression bytes.
+    # SKRULE07/08 DNS sections follow the rule table, not individual rows.
+    stride = 180 if payload[:8] >= b"SKRULE04" else 112
+    offset = 24 + retained * 8
+    if len(payload) < offset + count * stride:
         raise RuntimeError("truncated rule-source identities")
-    versions = [struct.unpack_from("<Q", payload, 24 + retained * 8 + i * stride)[0]
-                for i in range(count)]
+    retained_versions = struct.unpack_from(f"<{retained}Q", payload, 24)
+    if (any((version >> 16) == 0 or (version & 0xffff) == 0 for version in retained_versions)
+            or len({version >> 16 for version in retained_versions}) != retained):
+        raise RuntimeError("invalid retained rule identity")
+    available = set(retained_versions)
+    versions = []
+    for i in range(count):
+        version, base = struct.unpack_from("<QQ", payload, offset + i * stride)
+        if base or version not in available:
+            raise RuntimeError("invalid, duplicate or unretained rule version")
+        versions.append(version)
+        available.remove(version)
     identity = {"revision": revision, "count": count, "versions": versions}
     save(output, label + "-rule-identity.json", identity)
     if (strict and count <= 0
@@ -161,25 +246,56 @@ def matching_flows(raw, manifest, case):
                     for side in ("a", "b"))]
 
 
-def sum_delta(before, after, prefix, field):
-    value = sum(int(row.get(field, 0)) for row in quick.rows(after, prefix)) - sum(
-        int(row.get(field, 0)) for row in quick.rows(before, prefix))
-    if value < 0:
-        raise RuntimeError("diagnostic counter moved backwards: " + prefix + field)
-    return value
+def read_budget(raw, generation, requested, prefix="root.io "):
+    rows = indexed_rows(raw, prefix, "lane", len(LANES))
+    if any(row.get("generation") != str(generation) for row in rows):
+        raise RuntimeError("Root I/O generation changed or is missing: " + prefix)
+    budgets = {int(row.get("read_budget", 0)) for row in rows}
+    if (len(budgets) != 1 or not 1 <= min(budgets) <= 64
+            or requested is not None and budgets != {requested}):
+        raise RuntimeError("effective Root read_budget mismatch: " + prefix)
+    return budgets.pop()
+
+
+def tune_read_budget(device, output, generation, budget):
+    # Before warmup, with no graph debt; request 0 leaves SO_RCVBUF alone.
+    commands = [f"product root io-tuning {lane} {budget} 0" for lane in LANES]
+    raw = save(output, "io-tuning.txt", device.cli("root", commands + ["show product root receive"]))
+    read_budget(raw, generation, budget, "root.io_tuning ")
+    read_budget(raw, generation, budget)
+
+
+def counter_deltas(before, after, prefix, fields, key="lane", count=len(LANES)):
+    """Reject an individual reset even when another lane grew by more."""
+    def rows(raw):
+        return indexed_rows(raw, prefix, key, count) if key else [one_row(raw, prefix)]
+
+    totals = dict.fromkeys(fields, 0)
+    for old, new in zip(rows(before), rows(after)):
+        for field in fields:
+            if not all(row.get(field, "").isdecimal() for row in (old, new)):
+                raise RuntimeError("missing or invalid diagnostic counter: " + prefix + field)
+            delta = int(new[field]) - int(old[field])
+            if delta < 0:
+                raise RuntimeError("diagnostic counter moved backwards: " + prefix + field)
+            totals[field] += delta
+    return totals
 
 
 def validate_window(manifest, case, expected, generation, before, after):
-    old, new = batch(before, expected), batch(after, expected)
-    if old["config"] != new["config"] or thread_layout(before) != thread_layout(after):
+    cpus = manifest.get("worker_cpu_ids")
+    old, new = batch(before, expected, cpus), batch(after, expected, cpus)
+    if old["config"] != new["config"] or thread_layout(before, cpus) != thread_layout(after, cpus):
         raise RuntimeError("batch configuration or VPP thread identity changed")
-    identity = resource_identity(before)
-    if resource_identity(after) != identity or (manifest.get("resource_identity") is not None
-                                                and manifest["resource_identity"] != identity):
+    identity = resource_identity(before, cpus)
+    if resource_identity(after, cpus) != identity or (manifest.get("resource_identity") is not None
+                                                      and manifest["resource_identity"] != identity):
         raise RuntimeError("Root resource identity changed or differs from manifest")
+    effective_budget = read_budget(before, generation, manifest.get("read_budget"))
+    read_budget(after, generation, effective_budget)
     for raw in (before, after):
         for prefix in ("root.receive ", "root.lane ", "primary.status ", "completion.status ",
-                       "flow.runtime ", "policy.snapshot ", "policy.worker "):
+                       "flow.runtime ", "policy.snapshot ", "policy.worker ", "policy.plan "):
             values = quick.rows(raw, prefix)
             if not values or any(row.get("generation") != str(generation) for row in values):
                 raise RuntimeError("capture/policy generation changed or is missing: " + prefix)
@@ -229,14 +345,28 @@ def validate_window(manifest, case, expected, generation, before, after):
             raise RuntimeError("TCP churn lacks actual Flow create/end progress")
     elif not applicable:
         raise RuntimeError("load has no progressing app-UID/peer/protocol FlowEntry")
-    lane_delta = {key: sum_delta(before, after, "root.lane ", key)
-                  for key in ("captured", "submitted", "verdicts", "succeeded", "failed", "duplicate")}
+    lane_delta = counter_deltas(before, after, "root.lane ",
+                                ("captured", "submitted", "verdicts", "succeeded", "failed",
+                                 "duplicate", "local", "remote"))
     if lane_delta["succeeded"] < q:
         raise RuntimeError("qualified delta exceeds successful Root verdicts")
-    receive_delta = {key: sum_delta(before, after, "root.receive ", key)
-                     for key in ("datagrams", "ingress_accepts", "reserve_accepts", "reserve_losses", "identity_losses")}
+    receive_delta = counter_deltas(before, after, "root.receive ", (
+        "datagrams", "ingress_accepts", "reserve_accepts", "reserve_losses", "identity_losses"))
+    io_delta = counter_deltas(before, after, "root.io ", (
+        "callbacks", "empty_callbacks", "budget_exits", "callback_datagrams",
+        "recv_calls", "recv_eagain", "recv_eintr", "recv_enobufs"))
+    verdict_delta = counter_deltas(before, after, "root.verdict_io ", (
+        "sendto_calls", "sendmmsg_calls", "sendmmsg_requested", "sendmmsg_sent", "partial_calls",
+        "windows", "window_messages", "packed_calls", "packed_requested", "packed_sent",
+        "packed_bytes", "packed_mixed_calls"))
+    control_delta = counter_deltas(before, after, "root.control ", ("replies", "errors", "malformed"))
+    completion_delta = counter_deltas(before, after, "completion.status ", ("local", "remote"), key=None)
+    misses = counter_deltas(before, after, "flow.runtime ", ("capacity_misses",),
+                            key="worker", count=owner_count(cpus))
     thread_deltas = []
     for a, b in zip(old["threads"], new["threads"]):
+        if a.keys() != b.keys() or "policy_hold_max_ns" not in b:
+            raise RuntimeError("missing or changed batch thread counters")
         delta = {key: int(b[key]) - int(a[key]) for key in b if key != "batch.thread"
                  and key != "policy_hold_max_ns"}
         if a["batch.thread"] != b["batch.thread"] or any(value < 0 for value in delta.values()):
@@ -272,7 +402,9 @@ def validate_window(manifest, case, expected, generation, before, after):
             "memory_footprint_before": memory_footprint(before),
             "memory_footprint_after": memory_footprint(after),
             "root_lane_deltas": lane_delta, "root_receive_deltas": receive_delta,
-            "flow_capacity_misses": sum_delta(before, after, "flow.runtime ", "capacity_misses"),
+            "read_budget": effective_budget, "root_io_deltas": io_delta,
+            "root_verdict_io_deltas": verdict_delta, "root_control_deltas": control_delta,
+            "completion_deltas": completion_delta, "flow_capacity_misses": misses["capacity_misses"],
             "batch_thread_deltas": thread_deltas, "batch_totals": totals, "batch_ratios": ratios}
 
 
@@ -281,12 +413,13 @@ def cpu_summary(raw, client, layout):
     selected = [row for row in samples if client["start_monotonic_ns"] <= row["monotonic_ns"] <= client["end_monotonic_ns"]]
     if len(selected) < 2:
         raise RuntimeError("insufficient VPP CPU samples inside actual client start/end")
-    expected = {row["tid"] for row in layout}
+    expected = {row["tid"]: row["lcore"] for row in layout}
     first = selected[0]
     for row in selected:
         if (row["pid"] != first["pid"] or row["clock_ticks"] != first["clock_ticks"]
-                or {thread["tid"] for thread in row["threads"]} != expected):
-            raise RuntimeError("VPP process/thread CPU sample identity changed")
+                or len(row["threads"]) != len(expected)
+                or {thread["tid"]: thread["last_cpu"] for thread in row["threads"]} != expected):
+            raise RuntimeError("VPP process/thread CPU sample identity or placement changed")
     summary = quick.monitor_summary(raw, client)
     seconds = (client["end_monotonic_ns"] - client["start_monotonic_ns"]) / 1e9
     summary["coverage_fraction"] = summary["sample_coverage_seconds"] / seconds
@@ -325,12 +458,67 @@ def stop_audit(device, output, generation, label=""):
     return audit_result
 
 
+def placement_command(device, script):
+    return device.command("shell", "run-as", quick.PACKAGE, "sh", "-c",
+                          shlex.quote(script), cleanup=True)
+
+
+def saved_placement(device):
+    """Keep the original bytes, including an absent file or workerCpuIds key."""
+    data = placement_command(device, f"""
+        [ ! -L {PLACEMENT} ] && [ ! -e {PLACEMENT}.bak ] || exit 1
+        if [ -e {PLACEMENT} ]; then base64 {PLACEMENT}; else echo absent; fi
+    """).strip()
+    if data == "absent":
+        return {"xml_base64": None, "values": {}}
+    encoded = "".join(data.split())
+    root = ET.fromstring(base64.b64decode(encoded, validate=True))
+    values = {item.get("name"): item.text for item in root if item.tag == "string"}
+    if root.tag != "map" or None in values or len(values) != len(root):
+        raise RuntimeError("unrecognized saved worker placement")
+    return {"xml_base64": encoded, "values": values}
+
+
+def restore_placement(device, original, requested):
+    # Never close a live service to restore preferences. Once ordinary stop
+    # has completed, evict Android's cached SharedPreferences before replacing.
+    device.wait_state("stopped", cleanup=True)
+    device.wait_process_gone("libvpp_runtime.so", cleanup=True)
+    if saved_placement(device) == original:
+        return
+    device.command("shell", "am", "force-stop", quick.PACKAGE, cleanup=True)
+    device.wait_process_gone(quick.PACKAGE + ":runtime", cleanup=True)
+    current = saved_placement(device)
+    if current["values"] != {**original["values"], "workerCpuIds": requested}:
+        raise RuntimeError("unrelated worker placement change; refusing to overwrite it")
+    encoded = original["xml_base64"]
+    if encoded is None:
+        placement_command(device, f"rm {PLACEMENT}")
+    else:
+        placement_command(device, f"""
+            tmp=$(mktemp {PLACEMENT}.XXXXXX) || exit 1
+            trap 'rm -f "$tmp"' EXIT
+            echo {shlex.quote(encoded)} | base64 -d > "$tmp" && mv "$tmp" {PLACEMENT}
+        """)
+    if saved_placement(device) != original:
+        raise RuntimeError("saved worker placement restoration readback failed")
+
+
 def manifest_check(manifest, strict=True):
     for key in ("serial", "uid", "apk", "apk_sha256", "rules_path", "rules_sha256",
                 "source_sha256",
                 "android_binary", "android_sha256", "remote", "peer_host", "peer_port"):
         if key not in manifest:
             raise RuntimeError("missing frozen manifest field: " + key)
+    if "worker_cpu_ids" in manifest:
+        cpus = manifest["worker_cpu_ids"]
+        if (not isinstance(cpus, list) or len(cpus) not in (1, 2)
+                or any(type(cpu) is not int or not 1 <= cpu < 1024 for cpu in cpus)):
+            raise RuntimeError("worker_cpu_ids requires one or two ordered CPU IDs in 1..1023")
+    if "read_budget" in manifest:
+        budget = manifest["read_budget"]
+        if type(budget) is not int or not 1 <= budget <= 64:
+            raise RuntimeError("read_budget must be an integer in 1..64")
     if not strict:
         return
     if (not isinstance(manifest.get("rules_count"), int) or manifest["rules_count"] <= 0
@@ -348,10 +536,12 @@ def run(args):
               "profile": "root", "expect_batch": args.expect_batch, "started_utc_ns": time.time_ns(),
               "runner_sha256": quick.digest(__file__), "measurement": None}
     device = None
+    original_placement = None
     active, monitor_pid, generation = False, None, None
     try:
         manifest = result["manifest"] = json.loads(args.manifest.read_text())
         manifest_check(manifest, strict=not args.inspect)
+        cpus = manifest.get("worker_cpu_ids")
         burst_size = manifest.get("udp_burst_size", 1)
         if (not isinstance(burst_size, int) or not 1 <= burst_size <= 16 * manifest.get("threads", 4)
                 or burst_size > 1 and (args.case != "udp-fixed" or not manifest.get("offered_rate"))):
@@ -384,9 +574,10 @@ def run(args):
             state = device.state()
             if state.get("state") == "running" and state.get("profile") == "root":
                 diagnostic = save(output, "inspect-cli.txt", device.cli("root", COMMANDS))
-                result["resource_identity"] = resource_identity(diagnostic)
+                result["resource_identity"] = resource_identity(diagnostic, cpus)
+                result["read_budget"] = read_budget(diagnostic, state["generation"], manifest.get("read_budget"))
                 result["memory_footprint"] = memory_footprint(diagnostic)
-                result["batch"] = batch(diagnostic, args.expect_batch)
+                result["batch"] = batch(diagnostic, args.expect_batch, cpus)
             result["status"] = "INSPECTED"
         else:
             state = device.state()
@@ -395,8 +586,15 @@ def run(args):
             case_id = manifest.get("case_id", 0)
             peer_before = query_peer(manifest, case_id, "R")
             save(output, "peer-before.json", peer_before)
+            start_args = ["--ez", "runtimeStart", "true", "--es", "runtimeProfile", "root"]
+            if cpus is not None:
+                requested = ",".join(map(str, cpus))
+                start_args.extend(["--es", "runtimeWorkerCpuIds", requested])
+                original_placement = save(output, "placement-before.json", saved_placement(device))
+                result["original_worker_cpu_ids"] = original_placement["values"].get("workerCpuIds")
+                result["placement_restored"] = False
             active = True
-            save(output, "start.txt", device.action("--ez", "runtimeStart", "true", "--es", "runtimeProfile", "root"))
+            save(output, "start.txt", device.action(*start_args))
             running = save(output, "running.json", device.wait_state("running", "root"))
             generation = result["generation"] = running["generation"]
             pids = device.command("shell", "pidof", "libvpp_runtime.so").strip().split()
@@ -406,6 +604,8 @@ def run(args):
             startup = save(output, "startup.conf", device.command("shell", "run-as", quick.PACKAGE, "cat", "files/profiles/root/vpp/startup.conf"))
             result["startup_sha256"] = hashlib.sha256(startup.encode()).hexdigest()
             save(output, "owner.properties", device.command("shell", "run-as", quick.PACKAGE, "cat", "files/profiles/root/vpp/owner.properties"))
+            if "read_budget" in manifest:
+                tune_read_budget(device, output, generation, manifest["read_budget"])
             # Warm the actual workload and UID; warm counters are excluded by the before CLI.
             def client_command(duration, identity):
                 argv = [helper, "client", manifest["peer_host"], str(manifest["peer_port"]), str(identity), args.case,
@@ -429,8 +629,9 @@ def run(args):
             before_start = time.monotonic_ns()
             before = save(output, "before-cli.txt", device.cli("root", COMMANDS))
             before_end = time.monotonic_ns()
-            batch(before, args.expect_batch)
-            layout = thread_layout(before)
+            batch(before, args.expect_batch, cpus)
+            layout = thread_layout(before, cpus)
+            read_budget(before, generation, manifest.get("read_budget"))
             remote_cpu = manifest["remote"] + "/root-batch-" + hashlib.sha256(str(output).encode()).hexdigest()[:12] + "-cpu.jsonl"
             monitor = shlex.join([helper, "monitor", str(pid), str(min(cell_ms + 1500, 61000))]) + " > " + shlex.quote(remote_cpu) + " 2>&1 < /dev/null & echo monitor=$!"
             monitor_text = save(output, "sampler.txt", device.root(monitor))
@@ -507,6 +708,12 @@ def run(args):
                     device.wait_process_gone("libvpp_runtime.so", cleanup=True)
             except Exception as error:
                 result["errors"].append("ordinary stop cleanup: " + str(error))
+        if original_placement is not None:
+            try:
+                restore_placement(device, original_placement, requested)
+                result["placement_restored"] = True
+            except Exception as error:
+                result["errors"].append("worker placement restoration: " + str(error))
         if device is not None and "manifest" in result and (output / "before-rules.conf").exists():
             try:
                 rule_source(device, result["manifest"], output, "after", strict=not args.inspect)
@@ -531,6 +738,10 @@ def run(args):
 
 
 def main():
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

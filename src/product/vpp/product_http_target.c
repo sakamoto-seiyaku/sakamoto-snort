@@ -260,10 +260,22 @@ int product_http_target_feed (product_http_target_t *t, uint8_t head[PRODUCT_HTT
             }
           if (t->head_length == PRODUCT_HTTP_HEAD_BYTES)
             { result = stop (t, PRODUCT_HTTP_STOP_HEAD_LIMIT); break; }
-          head[t->head_length++] = (uint8_t) c; ++at;
-          if (c == '\n' && t->head_length >= 4 && !memcmp (head + t->head_length - 4, "\r\n\r\n", 4))
+          {
+            size_t take = length - at;
+            size_t room = PRODUCT_HTTP_HEAD_BYTES - t->head_length;
+            if (take > room) take = room;
+            const uint8_t *start = bytes + at;
+            const uint8_t *lf = memchr (start, '\n', take);
+            if (lf) take = (size_t) (lf - start) + 1;
+            memcpy (head + t->head_length, start, take);
+            t->head_length += take;
+            at += take;
+            if (!lf) break;
+          }
+          /* Check the accumulated head: the delimiter may span calls. */
+          if (t->head_length >= 4 && !memcmp (head + t->head_length - 4, "\r\n\r\n", 4))
             result = parse_head (t, head, t->head_length, request);
-          else if (c == '\n' && !t->line_length)
+          else if (!t->line_length)
             {
               /* First line complete: refuse a non-HTTP stream before buffering any more of it. */
               t->line_length = t->head_length;

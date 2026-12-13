@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#define _POSIX_C_SOURCE 200809L
+#undef NDEBUG /* Assertions drive the producer even in a Release benchmark. */
 #include "product_flow_entry.h"
+#include "product_hello.h"
 #include "product_protocol_catalog.h"
 #include "product_l4_policy.h"
 #include "product_domain_consumer.h"
@@ -9,6 +12,70 @@
 #include <time.h>
 #include <string.h>
 #include "fixtures/quic-v1-rfc9001.h"
+
+/* Inspect private derivation and PN state before terminal SNI cleanup.
+ * Keep the public producer and benchmark linked to the library as usual. */
+#define product_quic_init local_quic_init
+#define product_flow_quic_observe local_quic_observe
+#include "../../src/product/vpp/product_flow_quic.c"
+#undef product_flow_quic_observe
+#undef product_quic_init
+
+static void rfc_keys_and_packet_number(void)
+{
+  /* RFC 9001 Appendix A.1, client keys for the DCID in Appendix A.2. */
+  static const uint8_t key[16]={0x1f,0x36,0x96,0x13,0xdd,0x76,0xd5,0x46,
+    0x77,0x30,0xef,0xcb,0xe3,0xb1,0xa2,0x2d};
+  static const uint8_t iv[12]={0xfa,0x04,0x4b,0x2f,0x42,0xa3,0xfd,0x3b,
+    0x46,0xfb,0x25,0x5c};
+  static const uint8_t hp[16]={0x9f,0x50,0x44,0x9e,0x04,0xa0,0xe8,0x10,
+    0x28,0x3a,0x1e,0x99,0x33,0xad,0xed,0xd2};
+  initial_keys_t keys;
+  assert(!initial_keys(rfc_initial+6,rfc_initial[5],&keys));
+  assert(!memcmp(keys.key,key,sizeof key));
+  assert(!memcmp(keys.iv,iv,sizeof iv));
+  assert(!memcmp(keys.hp,hp,sizeof hp));
+
+  product_flow_entry_t entry={0};
+  unsigned consumed=0;
+  uint8_t bad[sizeof rfc_initial];
+  memcpy(bad,rfc_initial,sizeof bad);
+  bad[sizeof bad-1]^=1;
+  assert(initial(bad,sizeof bad,&entry,&consumed)==PRODUCT_SNI_QUIC_AUTH);
+  assert(!entry.quic_crypto.anchored && !entry.sni.bytes && !entry.sni.result);
+  assert(initial(rfc_initial,sizeof rfc_initial-1,&entry,&consumed)==PRODUCT_SNI_MALFORMED);
+  assert(!entry.quic_crypto.anchored && !entry.sni.work);
+  assert(initial(rfc_initial,sizeof rfc_initial,&entry,&consumed)==PRODUCT_SNI_COMPLETE);
+  assert(consumed==sizeof rfc_initial && entry.quic_crypto.anchored);
+  assert(entry.quic_crypto.largest_pn==2);
+
+  /* Just inside the half-window the duplicate authenticates as PN 2.
+   * At the boundary it maps to 2^32+2, so the RFC tag must fail. */
+  const uint64_t half_window=UINT64_C(1)<<31;
+  entry.quic_crypto.largest_pn=half_window;
+  assert(initial(rfc_initial,sizeof rfc_initial,&entry,&consumed)==PRODUCT_SNI_RUNNING);
+  assert(entry.quic_crypto.largest_pn==half_window);
+  entry.quic_crypto.largest_pn=half_window+1;
+  assert(initial(rfc_initial,sizeof rfc_initial,&entry,&consumed)==PRODUCT_SNI_QUIC_AUTH);
+  assert(entry.quic_crypto.largest_pn==half_window+1);
+}
+
+static void rfc_work_budget(void)
+{
+  /* A.2 carries a 241-byte ClientHello, charged once for reassembly
+   * and once for parsing. One byte less must stop before publication. */
+  const unsigned hello=241,work=sizeof rfc_initial+2*hello;
+  for(unsigned shortfall=0;shortfall<=1;++shortfall) {
+    product_flow_entry_t entry={0};
+    entry.key.protocol=17;
+    entry.sni.work=QUIC_WORK_LIMIT-work+shortfall;
+    product_flow_quic_observe(&entry,rfc_initial,sizeof rfc_initial);
+    assert(entry.sni.bytes==hello && !product_flow_sni_retained_bytes(&entry));
+    assert(entry.sni.work==(shortfall?QUIC_WORK_LIMIT-hello+1:QUIC_WORK_LIMIT));
+    assert(entry.sni.stop==(shortfall?PRODUCT_SNI_BYTE_BUDGET:PRODUCT_SNI_COMPLETE));
+    assert(entry.sni.result==(shortfall?PRODUCT_SNI_UNAVAILABLE:PRODUCT_SNI_NAME));
+  }
+}
 
 /* Literal complete winners for unavailable/name/absence. The first query
  * warms an ALLOW before the public producer updates facts on the same Flow. */
@@ -269,7 +336,11 @@ int main(int argc,char **argv)
     expected_result=(unsigned)atoi(argv[2]);expected_stop=(unsigned)atoi(argv[3]);name=argv[4];
   } else assert(argc==1);
   assert(!product_lpi_init());
-  if(argc==1) unfinished_budget();
+  if(argc==1) {
+    rfc_keys_and_packet_number();
+    rfc_work_budget();
+    unfinished_budget();
+  }
   product_flow_runtime_t *pool=NULL;
   assert(!product_flow_runtime_create(&pool,0,1,7,1));
   product_packet_facts_t f={.l3_status=1,.l4_status=1,.ip_family=4,.protocol=17,

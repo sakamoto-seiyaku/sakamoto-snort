@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shlex
 import struct
 import tempfile
 
@@ -12,25 +13,42 @@ import root_batch as collector
 
 MANIFEST = {"uid": 12632, "peer_host": "192.168.4.5", "peer_port": 40720,
             "rules_count": 1, "rules_revision": 9, "applicable_rule_versions": [65537]}
-LAYOUT = ("0 vpp_main 100 other (0) 0 0 0\n"
-          "1 vpp_wk_0 workers 101 other (0) 1 1 0\n"
-          "2 vpp_wk_1 workers 102 other (0) 2 2 0\n")
 
 
-def diagnostic(step=0, enabled=False):
-    lines = [LAYOUT, "batch.enabled=" + str(int(enabled)),
+def diagnostic(step=0, enabled=False, cpus=(1, 2), budget=16):
+    count = len(cpus)
+    lines = ["0 vpp_main 100 other (0) 0 0 0",
+             f"topology.profile=root owner_count={count} vpp_worker_count={count} actual_vpp_workers={count} ready=1",
+             "topology.main thread_index=0 actual_core=0",
+             "batch.enabled=" + str(int(enabled)),
              f"batch.qualification=1 scope={collector.SCOPE} policy_qualified_succeeded={100 + step * 80} policy_qualified_matched_allow_succeeded={100 + step * 80} policy_qualified_matched_drop_succeeded=0 cpu_ns={1000000000 + step * 2000000000}",
              "capacity.status credits=32 primary_slots=64 completion_slots=128",
-             "primary.status generation=1846 published=10",
-             "completion.status generation=1846 pending=0",
+             "primary.status generation=1846 published=10 owner_failures=0",
+             f"completion.status generation=1846 pending=0 local={240 + step * 240} remote={160 + step * 160}",
              "policy.snapshot generation=1846 revision=9 snapshot_hash=55 sequence=2 publications=1",
              "policy.plan generation=1846 revision=9 hash=55 direct=1 factorized=0 residual=0",
              "rule.budget saved=9 active=9 compile_error=0"]
     for lane in range(4):
-        lines += [f"root.receive generation=1846 lane={lane} family=4 queue={176 + lane} flags=2 maxlen=1024 allocated=20 datagrams={100 + step * 100} ingress_accepts=1 reserve_accepts=0 reserve_losses=0 identity_losses=0",
-                  f"root.lane generation=1846 lane={lane} family=4 family_lane={lane % 2} worker={lane % 2} thread={lane % 2 + 1} queue={176 + lane} captured={100 + step * 100} submitted={100 + step * 100} verdicts={100 + step * 100} succeeded={100 + step * 100} failed=0 duplicate=0"]
-    for worker in range(2):
-        lines += [f"flow.runtime worker={worker} generation=1846 capacity=1024 allocated_bytes=65536 entry_bytes=64 capacity_misses=0",
+        family = 4 if lane < 2 else 6
+        worker = (lane % 2) % count
+        thread = worker + 1
+        n = 100 + step * 100
+        lines += [f"root.receive generation=1846 lane={lane} family={family} queue={176 + lane} flags=2 maxlen=1024 allocated=20 datagrams={n} ingress_accepts=1 reserve_accepts=0 reserve_losses=0 identity_losses=0",
+                  f"root.io generation=1846 lane={lane} read_budget={budget} callbacks={n} empty_callbacks=0 budget_exits=0 "
+                  f"callback_datagrams={n} callback_max=8 recv_calls={n + 10} recv_eagain=10 recv_eintr=0 recv_enobufs={step}",
+                  f"root.lane generation=1846 lane={lane} family={family} family_lane={lane % 2} worker={worker} thread={thread} "
+                  f"callback_thread={thread} callback_tls={thread} cpu={cpus[worker]} queue={176 + lane} captured={n} "
+                  f"submitted={n} verdicts={n} succeeded={n} failed=0 duplicate=0 local={60 + step * 60} remote={40 + step * 40}",
+                  f"root.verdict_io lane={lane} sendto_calls=0 sendmmsg_calls=0 sendmmsg_requested=0 sendmmsg_sent=0 partial_calls=0 "
+                  f"windows={n // 4} window_messages={n} packed_calls={n // 4} packed_requested={n} packed_sent={n} "
+                  f"packed_bytes={n * 32} packed_mixed_calls=0 packed_max_messages=4",
+                  f"root.control lane={lane} replies={step} errors={step} malformed=0"]
+    for worker, cpu in enumerate(cpus):
+        lines += [f"{worker + 1} vpp_wk_{worker} workers {101 + worker} other (0) {cpu} {cpu} 0",
+                  f"topology.owner={worker} thread_index={worker + 1} actual_core={cpu}",
+                  f"primary.owner={worker} credit=32 flows=1",
+                  f"flow.pool worker={worker} entries=1 wrong_owner=0",
+                  f"flow.runtime worker={worker} generation=1846 capacity=1024 allocated_bytes=65536 entry_bytes=64 capacity_misses=0",
                   f"policy.worker worker={worker} generation=1846 revision=9 snapshot_hash=55"]
     lines += [f"flow.entry worker=0 slot=0 incarnation=1 protocol=17 uid=12632 rule=65537 revision=9 policy_generation=1846 decision=1 key_a=000000000000000000000000c0a80405 key_b=000000000000000000000000c0a80402 port_a=40720 port_b=42000 packets={10 + step * 90}"]
     if enabled:
@@ -39,7 +57,7 @@ def diagnostic(step=0, enabled=False):
                   "policy_packets", "policy_hold_ns", "completion_calls", "completion_publications",
                   "completion_vectors", "retry_windows", "origin_frames", "origin_vectors")
         lines += ["batch.thread=" + str(thread) + " " + " ".join(f"{key}={10 + step * 10}" for key in fields)
-                  + " policy_hold_max_ns=100" for thread in range(3)]
+                  + " policy_hold_max_ns=100" for thread in range(count + 1)]
     return "\n".join(lines) + "\n"
 
 
@@ -64,6 +82,17 @@ assert qualified["applicable_flows"][0]["uid"] == "12632"
 assert qualified["policy_qualified_matched_allow_succeeded"] == 80
 assert qualified["policy_qualified_matched_drop_succeeded"] == 0
 assert qualified["batch_ratios"] == {}
+assert qualified["read_budget"] == 16
+assert qualified["root_io_deltas"]["recv_calls"] == 400
+assert qualified["root_io_deltas"]["recv_enobufs"] == 4
+assert qualified["root_verdict_io_deltas"]["windows"] == 100
+assert qualified["root_verdict_io_deltas"]["window_messages"] == 400
+assert qualified["root_verdict_io_deltas"]["packed_calls"] == 100
+assert qualified["root_verdict_io_deltas"]["packed_sent"] == 400
+assert qualified["root_control_deltas"]["errors"] == 4
+assert qualified["completion_deltas"] == {"local": 240, "remote": 160}
+assert qualified["root_lane_deltas"]["local"] == 240
+assert qualified["root_lane_deltas"]["remote"] == 160
 candidate = collector.validate_window(MANIFEST, "udp-fixed", "on", "1846", diagnostic(enabled=True), diagnostic(1, enabled=True))
 assert candidate["batch_totals"]["admit_frames"] == 30
 assert candidate["batch_ratios"]["primary_vectors_per_publication"] == 1
@@ -92,6 +121,75 @@ reject(lambda: validate(after.replace("packets=100\n", "packets=10\n")), "FlowEn
 reject(lambda: validate(after.replace("capacity=1024", "capacity=2048")), "resource")
 reject(lambda: validate(after.replace("publications=1", "publications=2")), "republished")
 reject(lambda: collector.batch(diagnostic(enabled=True).replace("batch.thread=2", "batch.thread=3"), "on"), "W2")
+
+# The requested order defines the owners, never the number of observed rows.
+prepared = {**MANIFEST, **dict.fromkeys(("serial", "apk", "apk_sha256", "rules_path", "rules_sha256",
+                                         "source_sha256", "android_binary", "android_sha256", "remote"), "fixture")}
+for cpus in ([1], [4], [6], [1, 2], [4, 5], [6, 7], [7, 6]):
+    requested = {**prepared, "worker_cpu_ids": cpus, "read_budget": 32}
+    collector.manifest_check(requested)
+    window = collector.validate_window(requested, "udp-fixed", "on", "1846",
+                                       diagnostic(0, True, cpus, 32), diagnostic(1, True, cpus, 32))
+    resources = window["resource_identity"]
+    assert [row["lcore"] for row in resources["threads"]] == [0, *cpus]
+    assert len(resources["flow.runtime"]) == len(cpus)
+    assert all(int(row["worker"]) == int(row["family_lane"]) % len(cpus) for row in resources["root.lane"])
+    assert window["batch_totals"]["admit_frames"] == (len(cpus) + 1) * 10
+    assert window["read_budget"] == 32
+for invalid in ([], [1, 2, 3], [0], [1024], [True], "1,2", None):
+    reject(lambda: collector.manifest_check({**prepared, "worker_cpu_ids": invalid}), "worker_cpu_ids")
+for invalid in (0, 65, "32", False, None):
+    reject(lambda: collector.manifest_check({**prepared, "read_budget": invalid}), "read_budget")
+reject(lambda: collector.validate_window(MANIFEST, "udp-fixed", "off", "1846",
+       diagnostic(cpus=[1]), diagnostic(1, cpus=[1])), "W2")
+reject(lambda: collector.validate_window({**MANIFEST, "worker_cpu_ids": [2, 1]}, "udp-fixed", "off",
+       "1846", before, after), "placement")
+reject(lambda: collector.batch(diagnostic(enabled=True), "on", [1]), "W1")
+reject(lambda: validate(after.replace("topology.owner=1 thread_index=2 actual_core=2",
+                                     "topology.owner=1 thread_index=2 actual_core=1")), "affinity")
+reject(lambda: validate(after.replace("owner_count=2", "owner_count=1")), "owner count")
+reject(lambda: validate(after.replace("2 vpp_wk_1", "missing")), "W2")
+reject(lambda: validate(after.replace("flow.runtime worker=1", "flow.runtime worker=0")), "flow.runtime")
+reject(lambda: validate(after.replace("flow.pool worker=1", "missing")), "flow.pool")
+reject(lambda: validate(after.replace("primary.owner=1", "primary.owner=0")), "ownership")
+reject(lambda: validate(after.replace("wrong_owner=0", "wrong_owner=1")), "ownership")
+reject(lambda: validate(after.replace("flow.entry worker=0", "flow.entry worker=2")), "ownership")
+reject(lambda: validate(after.replace("policy.worker worker=1", "missing")), "policy.worker")
+reject(lambda: validate(after.replace("family_lane=1 worker=1", "family_lane=1 worker=0")), "mapping")
+reject(lambda: validate(after.replace("worker=0 thread=1", "worker=0 thread=2")), "mapping")
+reject(lambda: validate(after.replace("callback_tls=2", "callback_tls=1")), "callback")
+reject(lambda: validate(after.replace("cpu=1 queue=176", "cpu=2 queue=176")), "callback")
+assert validate(after.replace("cpu=1 queue=176", "cpu=4294967295 queue=176"))["read_budget"] == 16
+reject(lambda: validate(after.replace("root.io generation=1846", "root.io generation=1847", 1)), "generation")
+reject(lambda: validate(after.replace("policy.plan generation=1846", "policy.plan generation=1847")), "generation")
+reject(lambda: collector.validate_window({**MANIFEST, "read_budget": 32}, "udp-fixed", "off",
+       "1846", before, after), "read_budget")
+reject(lambda: validate(after.replace("read_budget=16", "read_budget=32", 1)), "read_budget")
+reject(lambda: validate(after.replace("read_budget=16", "read_budget=32")), "read_budget")
+reject(lambda: validate(after.replace("root.verdict_io lane=3", "root.verdict_io lane=0")), "root.verdict_io")
+reject(lambda: validate(after.replace("recv_enobufs=1", "", 1)), "recv_enobufs")
+reject(lambda: validate(after.replace("errors=1", "errors=-1", 1)), "errors")
+# Per-lane regressions cannot be masked by a positive aggregate.
+reject(lambda: validate(after.replace("recv_calls=210", "recv_calls=109", 1)), "backwards")
+reject(lambda: validate(after.replace("packed_sent=200", "packed_sent=99", 1)), "backwards")
+reject(lambda: validate(after.replace("windows=50", "windows=24", 1)), "backwards")
+reject(lambda: validate(after.replace("remote=320", "remote=159")), "backwards")
+
+
+class TuningDevice:
+    def cli(self, profile, commands):
+        assert profile == "root"
+        assert commands == [f"product root io-tuning {i} 32 0" for i in range(4)] + ["show product root receive"]
+        return "".join(f"root.io_tuning generation=1846 lane={i} read_budget=32\n"
+                       for i in range(4)) + diagnostic(budget=self.effective)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    tuning = TuningDevice()
+    tuning.effective = 32
+    collector.tune_read_budget(tuning, Path(directory), "1846", 32)
+    tuning.effective = 16
+    reject(lambda: collector.tune_read_budget(tuning, Path(directory), "1846", 32), "read_budget")
 
 # An increased allocator footprint is observable, not increased packet capacity.
 larger = after.replace("allocated_bytes=65536", "allocated_bytes=122888").replace("entry_bytes=64", "entry_bytes=120")
@@ -162,6 +260,7 @@ assert cpu["sample_start_monotonic_ns"] == 1100000000
 reject(lambda: collector.cpu_summary(json.dumps(cpu_rows[1]), client, layout), "insufficient")
 changed = [cpu_rows[1], sample(10900000000, 110, tids=(100, 101, 999))]
 reject(lambda: collector.cpu_summary("\n".join(json.dumps(row) for row in changed), client, layout), "identity")
+reject(lambda: collector.cpu_summary(raw.replace('"last_cpu": 1', '"last_cpu": 2'), client, layout), "placement")
 short = [cpu_rows[1], sample(3100000000, 20)]
 reject(lambda: collector.cpu_summary("\n".join(json.dumps(row) for row in short), client, layout), "90%")
 
@@ -190,12 +289,29 @@ with tempfile.TemporaryDirectory() as directory:
     assert len(fields) == 16
     stride = 2 * 8 + len(fields) * 4 + 2 * 16 + 4 + 64
     assert stride == 180
-    payload = (b"SKRULE06" + struct.pack("<QIIQQ", 9, 2, 2, 65537, 131073)
-               + struct.pack("<QQ", 65537, 0) + bytes(stride - 16)
-               + struct.pack("<QQ", 131073, 0) + bytes(stride - 16))
-    two = {**source_manifest, "rules_count": 2, "applicable_rule_versions": [65537, 131073],
-           "rules_sha256": collector.hashlib.sha256(payload).hexdigest()}
-    assert collector.rule_source(SourceDevice(), two, output, "two")["versions"] == [65537, 131073]
+    header = struct.pack("<QIIQQQ", 9, 2, 3, 65537, 196609, 131073)
+    rules = b"".join(struct.pack("<QQ16I", version, 0, 12632, 0, 0, 0, order, 4, 17, 1, 1,
+                                 0, 0, 0, 65535, 0, 65535, 0) + bytes(stride - 80)
+                     for order, version in enumerate((65537, 131073)))
+    for magic, dns_bytes in ((b"SKRULE06", 0), (b"SKRULE07", 32), (b"SKRULE08", 48)):
+        # Empty graph and domain tables, two metadata records, disabled DNS.
+        payload = magic + header + rules + bytes(12 + 8 + 2 * 192 + dns_bytes)
+        two = {**source_manifest, "rules_count": 2, "applicable_rule_versions": [65537, 131073],
+               "rules_sha256": collector.hashlib.sha256(payload).hexdigest()}
+        assert collector.rule_source(SourceDevice(), two, output, "two")["versions"] == [65537, 131073]
+    for payload, reason in (
+            (b"SKRULE09" + header + rules, "header"),
+            (b"SKRULE07" + header[:15], "header"),
+            (b"SKRULE08" + struct.pack("<QII", 0, 0, 0), "header"),
+            (b"SKRULE08" + struct.pack("<QII", 9, 257, 257), "header"),
+            (b"SKRULE08" + struct.pack("<QII", 9, 2, 4097), "header"),
+            (b"SKRULE07" + header + rules[:-1], "truncated"),
+            (b"SKRULE08" + header[:-8] + struct.pack("<Q", 131072) + rules, "retained"),
+            (b"SKRULE08" + header[:-8] + struct.pack("<Q", 65538) + rules, "retained"),
+            (b"SKRULE08" + header + rules[:stride] * 2, "duplicate"),
+            (b"SKRULE08" + header + struct.pack("<QQ", 65537, 1) + rules[16:], "version")):
+        invalid = {**two, "rules_sha256": collector.hashlib.sha256(payload).hexdigest()}
+        reject(lambda: collector.rule_source(SourceDevice(), invalid, output, "bad"), reason)
 
 
 class StopDevice:
@@ -240,5 +356,46 @@ with tempfile.TemporaryDirectory() as directory:
     reject(lambda: collector.stop_audit(target, output, "1846", "queue-"), "independent")
     target.queues = "42 0 0 2 4096 0 0 1 1\n"
     assert collector.stop_audit(target, output, "1846", "unrelated-")["product_queues_absent"]
+
+
+class PlacementDevice(StopDevice):
+    def __init__(self, xml):
+        self.data = base64.b64encode(xml).decode() if xml else "absent"
+        self.closed = False
+
+    def wait_process_gone(self, name, **kwargs):
+        if name == collector.quick.PACKAGE + ":runtime":
+            assert self.closed
+        else:
+            super().wait_process_gone(name, **kwargs)
+
+    def command(self, *args, **kwargs):
+        if args == ("shell", "am", "force-stop", collector.quick.PACKAGE):
+            self.closed = True
+            return ""
+        assert args[:-1] == ("shell", "run-as", collector.quick.PACKAGE, "sh", "-c")
+        script, = shlex.split(args[-1])
+        if "echo absent" in script:
+            return self.data
+        assert self.closed
+        if script == "rm shared_prefs/worker-placement.xml":
+            self.data = "absent"
+        else:
+            assert 'mv "$tmp" shared_prefs/worker-placement.xml' in script
+            self.data = re.search(r"echo (\S+) \| base64 -d", script)[1]
+        return ""
+
+
+saved_xml = b'<map><string name="workerCpuIds">2,1</string><string name="tunIoCpuId">3</string></map>'
+for original_xml, current_xml in (
+        (saved_xml, saved_xml.replace(b"2,1", b"6")),
+        (None, b'<map><string name="workerCpuIds">6</string></map>')):
+    original = collector.saved_placement(PlacementDevice(original_xml))
+    device = PlacementDevice(current_xml)
+    collector.restore_placement(device, original, "6")
+    assert collector.saved_placement(device) == original
+original = collector.saved_placement(PlacementDevice(saved_xml))
+device = PlacementDevice(saved_xml.replace(b"2,1", b"6").replace(b">3<", b">4<"))
+reject(lambda: collector.restore_placement(device, original, "6"), "unrelated")
 
 print("Root batch qualification / CPU-window regression checks: PASS")
