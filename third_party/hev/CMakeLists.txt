@@ -120,7 +120,7 @@ set_target_properties(sakamoto_hev_session PROPERTIES POSITION_INDEPENDENT_CODE 
 target_compile_features(sakamoto_hev_session PRIVATE c_std_11)
 target_compile_definitions(sakamoto_hev_session PRIVATE SAKAMOTO_HEV_DIRECT_ONLY=1 _GNU_SOURCE)
 option(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
-  "Send bounded ready UDP datagrams in one owner-local syscall" OFF)
+  "Send bounded ready UDP datagrams in one owner-local syscall" ON)
 if(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT)
   target_compile_definitions(sakamoto_hev_session PUBLIC
     SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=1)
@@ -139,6 +139,14 @@ if(SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT)
   target_compile_definitions(sakamoto_hev_session PUBLIC
     SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=1)
 endif()
+# Match the artifact builders' wire values. Never publish a misspelled
+# -D value as a silently disabled arm of a comparison.
+foreach(experiment IN ITEMS UDP_BATCH TCP_PROGRESS TCP_BATCH)
+  set(flag "SAKAMOTO_PRODUCT_VPN_${experiment}_EXPERIMENT")
+  if(NOT "${${flag}}" MATCHES "^(ON|OFF)$")
+    message(FATAL_ERROR "${flag} must be ON or OFF")
+  endif()
+endforeach()
 target_include_directories(sakamoto_hev_session PUBLIC
   "${HEV_SOURCE}/src" "${HEV_SOURCE}/src/core/src"
   "${HEV_SOURCE}/src/misc")

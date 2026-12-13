@@ -44,6 +44,8 @@ int main(int argc,char **argv)
  assert(!hev_owner_local_tcp_next(f.owner,f.generation,&session,&token,message,sizeof(message),&length));
  hev_owner_snapshot_t s=hev_owner_snapshot(f.owner);
  assert(s.sessions==2 && s.local_tcp_pending==128 && !f.failed);
+ assert(s.sessions_live==2 && s.tcp_established==2 && s.tcp_pcb_live==2);
+ assert(s.step_local_visits && s.step_session_visits==s.step_local_visits && !s.step_closing_visits);
  hev_owner_binding_t binding={.underlay_epoch=99,.network_context=7,.context_known=1};
  uint8_t reply[sizeof(q)];memcpy(reply,q,sizeof(q));reply[2]=0x81;reply[3]=0x80;
  assert(!hev_owner_local_tcp_reply(f.owner,f.generation,newer.session,tokens[0],reply,sizeof(reply),&binding));
@@ -60,6 +62,7 @@ int main(int argc,char **argv)
  select_client(&f,&newer);flush(&f,3);
  hev_owner_quiesce(f.owner);hev_owner_step(f.owner,64,10000);s=hev_owner_snapshot(f.owner);
  assert(s.stopped && !s.sessions && !s.sockets && !s.pbufs && !s.local_tcp_bytes && !s.local_tcp_pending);
+ assert(!s.local_tcp_sessions && !s.tcp_pcb_live && !s.listener_pcb_live && !s.pcbs);
  assert(f.done==3 && f.failed==127);
  for(unsigned i=1;i<128;++i) {
   unsigned matches=0;for(unsigned j=0;j<127;++j)matches+=tokens[i]==f.failed_tokens[j];

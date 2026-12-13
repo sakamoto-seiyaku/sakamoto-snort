@@ -87,5 +87,15 @@
     "file": "0018-direct-mdns-datagrams.patch",
     "purpose": "Keep mDNS on the authorized original multicast network using the existing bounded Direct UDP queue/session, preserving actual peer source and ordinary packet policy",
     "regression": "tests/host/hev_owner_mdns_test.c; tests/device/s321-dns-routing-semantics.py"
+  },
+  {
+    "file": "0019-owner-transport-lifecycle.patch",
+    "purpose": "Owner-indexed TCP demultiplexing through the existing guard, inner state transitions and FIN-only credit accounting; aggregate first-wake attribution and reuse synchronous input context",
+    "regression": "tests/host/hev_owner_tcp_test.c"
+  },
+  {
+    "file": "0020-bounded-fin-retry.patch",
+    "purpose": "Schedule detached LAST_ACK standalone FIN retries before RTO prepare, bypass null polling and drain a fair owner budget after active timers without delaying protocol expiry",
+    "regression": "tests/host/hev_owner_tcp_test.c"
   }
 ]

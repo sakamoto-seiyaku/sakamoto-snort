@@ -14,6 +14,7 @@
 #include "product_dns_proxy.h"
 #include "product_dns_assoc.h"
 #include "product_vpn_flow_stack.h"
+#include "product_vpn_return_stamp.h"
 #define SAKAMOTO_PRODUCT_VPN_TUN_MTU 10000
 #include "product_root_dns_io.h"
 #include "product_root_dns_tcp_io.h"
@@ -165,6 +166,10 @@ uint64_t product_flow_entry_current_incarnation(product_flow_runtime_t *pool,
 }
 static int product_vpn_tun_return_context(u64 generation,u64 token,u64 *inc,u64 *session,u64 *epoch) {
  (void)generation;(void)token;(void)inc;(void)session;(void)epoch;return 0;
+}
+static product_vpn_return_stamp_t tcp_stamps;
+static int product_vpn_tun_return_incarnation(u64 generation,u64 token,u64 *inc) {
+ return product_vpn_return_stamp_lookup(&tcp_stamps,generation,token,inc);
 }
 static void product_policy_snapshot_acquire(product_packet_graph_main_t *graph,product_policy_snapshot_t *out) {assert(graph==&product_packet_graph_main);*out=snapshot;}
 static void product_policy_snapshot_release(product_packet_graph_main_t *graph,product_policy_snapshot_t *out) {assert(graph==&product_packet_graph_main&&out->bank==&bank);}
@@ -346,7 +351,11 @@ void product_root_dns_adapter_expire(vlib_main_t *,uint64_t);
 #define setsockopt fixture_setsockopt
 #define close fixture_close
 #define sendto fixture_sendto
+/* Count real adapter loads without adding counters to the product path. */
+static unsigned adapter_loads;
+#define __atomic_load_n(ptr,order) (++adapter_loads, __atomic_load_n(ptr,order))
 #include "product_root_dns_adapter.inc"
+#undef __atomic_load_n
 #undef socket
 #undef setsockopt
 #undef close
@@ -357,14 +366,21 @@ static int product_vpn_flow_stack_driver_local_reply_context(vlib_main_t *vm,u64
 {
  (void)binding;assert(vm==&worker&&generation==product_packet_graph_main.generation&&(session==71||(dual_channels&&session==72)));
  if(dual_channels)channel_reply(session,0,message,length);
- if(!submit_allowed)return -1;
- u32 index;assert(vlib_buffer_alloc(vm,&index,1));
+ u32 index;
+ if(!vlib_buffer_alloc(vm,&index,1)) {
+  for(unsigned i=1;i<132;++i)assert(allocated[i]);
+  return -1;
+ }
  buffers[index].current_length=length;memcpy(buffers[index].data,message,length);
  product_adapter_obligation_t obligation={.token=(UINT64_C(1)<<63)|index,
   .queue_generation=generation,.kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN,.packet_id=1};
  product_platform_packet_facts_t platform={.provenance=PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN,.direction=1,.uid=dual_channels&&session==72?10124:10123,.availability=PRODUCT_PLATFORM_UID_KNOWN};
  product_root_dns_vpn_return_admit(vm,index,&obligation,&platform);
- assert(product_packet_graph_submit_external(vm,index,&platform,&obligation));return 0;
+ assert(root_dns_owners[0].vpn_reply&&root_dns_return(&root_dns_owners[0],index,&obligation)==root_dns_owners[0].vpn_reply);
+ int accepted=product_packet_graph_submit_external(vm,index,&platform,&obligation);
+ assert(accepted==!!submit_allowed);
+ if(accepted)return 0;
+ vlib_buffer_free(vm,&index,1);return -1;
 }
 
 static const uint8_t question[]={0x12,0x34,1,0,0,1,0,0,0,0,0,0,
@@ -394,6 +410,9 @@ static unsigned pending(void) {for(unsigned i=1;i<132;++i)if(submitted[i])return
 static void finish(unsigned deny,unsigned write_failure) {
  unsigned index=pending();assert(index);product_packet_completion_frame_t completion={.obligation=admitted_obligation[index],
   .terminal_intent=deny?PRODUCT_PACKET_INTENT_DROP_RUNTIME:PRODUCT_PACKET_INTENT_PASS_ADAPTER,.runtime_drop_reason=deny?PRODUCT_PACKET_DROP_POLICY_L4:0};
+ root_dns_owner_t *owner=&root_dns_owners[0];
+ assert(completion.obligation.packet_id && completion.obligation.packet_id<=ROOT_DNS_REPLIES);
+ assert(root_dns_return(owner,index,&completion.obligation)==&owner->reply[completion.obligation.packet_id-1]);
  product_packet_lease_t returning={.platform=admitted_platform[index]};
  product_packet_graph_policy_evaluation_t policy={.generation=product_packet_graph_main.generation,.revision=7,.snapshot_hash=789,
   .matched=deny,.rule_id=deny?999:0,.declared_action=deny?2:1,.actual_action=deny?2:1};
@@ -587,6 +606,42 @@ static void vpn_authority(void)
  start_profile=1;
  puts("VPN effective route: pending/denied protect not ready; success ready and stale generation rejected PASS");
 }
+static void assert_vpn_empty(void)
+{
+ root_dns_owner_t *owner=&root_dns_owners[0];
+ assert(!owner->vpn_reply&&!product_root_dns_adapter_pending(0));
+ for(unsigned i=0;i<ROOT_DNS_REPLIES;++i)assert(!owner->reply[i].state);
+ for(unsigned i=0;i<PRODUCT_VPN_RETURN_STAMP_SLOTS;++i)
+  for(unsigned word=0;word<ROOT_DNS_REPLY_WORDS;++word)
+   assert(!owner->vpn_token_slot_to_reply[i][word]);
+}
+
+static void ordinary_vpn_returns(unsigned active)
+{
+ vlib_main_t tun_io={2};
+ unsigned before=record_count;
+ product_packet_lease_t returning={.platform={.provenance=PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN}};
+ product_packet_graph_policy_evaluation_t policy={.generation=77,.revision=999};
+ for(unsigned i=0;i<4096;++i) {
+  returning.facts.protocol=(i&128)?6:17;
+  product_packet_completion_frame_t frame={.obligation={
+   .kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN,.queue_generation=77,.packet_id=1,
+   .token=(UINT64_C(1)<<63)|((u64)(10000+i)<<7)|(i&127)}};
+  product_buffer_platform_metadata_t saved={returning.platform,frame.obligation};
+  memcpy(buffers[131].opaque,&saved,sizeof(saved));
+  adapter_loads=0;
+  assert(!product_root_dns_vpn_return_known(&worker,131));
+  root_dns_return_policy(&worker,131,&returning,&policy);
+  product_root_dns_vpn_reply_complete(&tun_io,131,&frame,PRODUCT_DNS_DELIVERY_POLICY_DROP);
+  product_root_dns_vpn_reply_freed(&tun_io,131,&frame);
+  /* Four lookups: only pending when idle. With one live reply each
+   * inspects at most one two-word bucket and one candidate identity. */
+  if(!active)assert(adapter_loads==4);
+  else assert(adapter_loads<=4*(1+ROOT_DNS_REPLY_WORDS+3));
+ }
+ assert(record_count==before&&product_root_dns_adapter_pending(0)==active);
+}
+
 static void vpn_returns(void)
 {
  vlib_main_t tun_io={2};
@@ -594,8 +649,25 @@ static void vpn_returns(void)
   initialize(77,4);
   root_dns_owner_t *owner=&root_dns_owners[0];root_dns_close_raw(owner);owner->profile=2;
   lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_VPN_TUN;buffers[0].data[0]=0x45;
+  if(delivery==PRODUCT_DNS_DELIVERY_KERNEL_ACCEPTED) {
+   /* Failure before admit, then graph rejection after admit. */
+   u32 held[131];
+   for(unsigned i=0;i<131;++i)assert(vlib_buffer_alloc(&worker,&held[i],1));
+   consume();answer(0);assert_vpn_empty();
+   vlib_buffer_free(&worker,held,131);
+   reset_terminal();submit_allowed=0;unsigned prior=freed;
+   consume();answer(0);submit_allowed=1;
+   assert(owner->reply_rejected==2&&!owner->last_reply_token&&freed==prior+1&&!pending());
+   assert_vpn_empty();reset_terminal();
+  }
   consume();answer(0);unsigned index=pending();assert(index&&product_root_dns_adapter_pending(0)==1);
   product_packet_completion_frame_t completion={.obligation=admitted_obligation[index]};
+  assert(product_root_dns_vpn_return_known(&worker,index));
+  product_packet_lease_t returning={.platform=admitted_platform[index]};
+  int deny=delivery==PRODUCT_DNS_DELIVERY_POLICY_DROP;
+  product_packet_graph_policy_evaluation_t policy={.generation=77,.revision=7,.snapshot_hash=789,
+   .matched=deny,.rule_id=deny?999:0,.declared_action=deny?2:1,.actual_action=deny?2:1};
+  root_dns_return_policy(&worker,index,&returning,&policy);
   unsigned before=record_count;
   product_root_dns_vpn_reply_complete(&tun_io,index,&completion,delivery);
   assert(record_count==before&&owner->reply[0].state==2);
@@ -612,12 +684,137 @@ static void vpn_returns(void)
   const product_dns_observation_record_t *record=&records[record_count-1];
   assert(record->stage==4&&record->adapter_profile==2&&record->return_provenance==3);
   assert(record->transport_session==71&&record->return_packet_uid==10123&&record->delivery==delivery);
+  assert(record->return_policy_revision==7&&record->return_policy_hash==789);
+  assert(record->return_actual_action==(deny?2:1)&&record->return_winner==(deny?999U:0U));
+  assert_vpn_empty();
   product_root_dns_vpn_reply_complete(&tun_io,index,&completion,delivery);
   product_root_dns_vpn_reply_freed(&tun_io,index,&completion);
   product_root_dns_adapter_expire(&worker,++now_us);assert(record_count==before+1);
   close_owner();assert(raw_created==raw_closed);
  }
  puts("VPN TUN complete/native free -> original owner normal export; four delivery outcomes and stale events: PASS");
+}
+
+/* Mirror HEV's per-packet begin/end and TUN's stamp lifetime. In particular,
+ * the adapter does not get a submit result in the end callback. */
+static u32 vpn_tcp_segment(unsigned sequence,unsigned stamp)
+{
+ root_dns_owner_t *owner=&root_dns_owners[0];
+ assert(product_root_dns_vpn_tcp_output(&worker,77,71,11,1));
+ root_dns_reply_t *reply=owner->vpn_reply;
+ u32 bi;assert(vlib_buffer_alloc(&worker,&bi,1));
+ product_adapter_obligation_t obligation={.token=(UINT64_C(1)<<63)|((u64)sequence<<7)|stamp,
+  .queue_generation=77,.kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN,.packet_id=1};
+ product_platform_packet_facts_t platform={.provenance=PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN,
+  .direction=PRODUCT_PACKET_DIRECTION_INPUT,.uid=10123,.availability=PRODUCT_PLATFORM_UID_KNOWN};
+ assert(product_vpn_return_stamp_publish(&tcp_stamps,77,obligation.token,8));
+ product_root_dns_vpn_return_admit(&worker,bi,&obligation,&platform);
+ assert(reply->state==1&&root_dns_return(owner,bi,&obligation)==reply);
+ int accepted=product_packet_graph_submit_external(&worker,bi,&platform,&obligation);
+ if(!accepted) {
+  vlib_buffer_free(&worker,&bi,1);
+  assert(product_vpn_return_stamp_release(&tcp_stamps,77,obligation.token));
+ }
+ assert(product_root_dns_vpn_tcp_output(&worker,77,71,11,0));
+ assert(!owner->vpn_reply&&reply->state==accepted);
+ assert(root_dns_return(owner,bi,&obligation)==(accepted?reply:NULL));
+ return accepted?bi:0;
+}
+
+static void vpn_tcp_free_segment(u32 bi,int deny)
+{
+ vlib_main_t tun_io={2};
+ product_packet_completion_frame_t frame={.obligation=admitted_obligation[bi]};
+ root_dns_reply_t *reply=root_dns_return(&root_dns_owners[0],bi,&frame.obligation);
+ assert(reply&&reply->state==1&&product_root_dns_vpn_return_known(&worker,bi));
+ product_packet_lease_t returning={.platform=admitted_platform[bi]};
+ product_packet_graph_policy_evaluation_t policy={.generation=77,.revision=7,.snapshot_hash=789,
+  .matched=deny,.rule_id=deny?999:0,.declared_action=deny?2:1,.actual_action=deny?2:1};
+ root_dns_return_policy(&worker,bi,&returning,&policy);
+ product_root_dns_vpn_reply_complete(&tun_io,bi,&frame,
+  deny?PRODUCT_DNS_DELIVERY_POLICY_DROP:PRODUCT_DNS_DELIVERY_KERNEL_ACCEPTED);
+ assert(reply->state==2&&reply->record.return_actual_action==(deny?2:1));
+ vlib_buffer_free(&worker,&bi,1);submitted[bi]=0;
+ product_root_dns_vpn_reply_freed(&tun_io,bi,&frame);
+ assert(reply->state==3);
+ assert(product_vpn_return_stamp_release(&tcp_stamps,77,frame.obligation.token));
+}
+
+static void vpn_tcp_index(void)
+{
+ start_profile=2;vpn_tcp_fixture_enabled=1;
+ initialize(77,4);tcp_stamps.generation=77;
+ assert(!product_root_dns_vpn_authorized(&worker,77,last_cookie,0,99,9,1));
+ root_dns_owner_t *owner=&root_dns_owners[0];
+ assert_vpn_empty();ordinary_vpn_returns(0);
+ lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_VPN_TUN;
+ lease.facts.protocol=6;lease.facts.l4_header_length=lease.facts.transport_length=20;
+ lease.facts.tcp_flags=2;
+ assert(vpn_dns_tcp_capture(&worker,0,&lease,&snapshot,&flow));
+ product_root_dns_vpn_tcp_query(&worker,77,71,11,question,sizeof(question));
+ answer(0);
+ vpn_dns_tcp_delivery_t *message=&owner->vpn_tcp[0];
+ assert(message->active&&message->token==11);
+ unsigned before=record_count;
+ assert(product_root_dns_vpn_tcp_output(&worker,77,71,11,1));
+ assert(product_root_dns_vpn_tcp_output(&worker,77,71,11,0));
+ assert(!message->packets);assert_vpn_empty();
+
+ u32 bi=vpn_tcp_segment(1,93);assert(bi);
+ product_adapter_obligation_t old=admitted_obligation[bi],bad=old;
+ ordinary_vpn_returns(1);
+ assert(owner->reply[0].state==1&&!owner->reply[0].record.return_policy_revision);
+ assert(!root_dns_return(owner,bi+1,&old));
+ bad.token+=128;assert(!root_dns_return(owner,bi,&bad));
+ bad=old;bad.packet_id=2;assert(!root_dns_return(owner,bi,&bad));
+ bad=old;bad.kind=PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY;assert(!root_dns_return(owner,bi,&bad));
+ bad=old;bad.queue_generation+=UINT64_C(1)<<32;assert(!root_dns_return(owner,bi,&bad));
+ vlib_main_t tun_io={2};
+ product_packet_completion_frame_t stale={.obligation=bad};
+ product_root_dns_vpn_reply_complete(&tun_io,bi,&stale,PRODUCT_DNS_DELIVERY_POLICY_DROP);
+ assert(owner->reply[0].state==1);
+ vpn_tcp_free_segment(bi,1);
+ /* A rejected retry must remove only its own bit and packet count. */
+ submit_allowed=0;assert(!vpn_tcp_segment(2,93));submit_allowed=1;
+ assert(message->packets==1&&product_root_dns_adapter_pending(0)==1);
+ assert(root_dns_return(owner,bi,&old)==&owner->reply[0]);
+ assert(vpn_tcp_segment(3,93)==bi);
+ product_adapter_obligation_t retry=admitted_obligation[bi];
+ assert(root_dns_return(owner,bi,&old)==&owner->reply[0]&&owner->reply[0].state==3);
+ assert(root_dns_return(owner,bi,&retry)==&owner->reply[1]&&message->packets==2);
+ root_dns_vpn_reclaim(owner);
+ assert(!root_dns_return(owner,bi,&old)&&message->packets==1);
+ assert(root_dns_return(owner,bi,&retry)==&owner->reply[1]);
+ assert(message->failure_delivery==PRODUCT_DNS_DELIVERY_POLICY_DROP&&message->record.return_winner==999);
+
+ /* All 128 stamp positions, permuted independently of the DNS slots. */
+ for(unsigned i=1;i<ROOT_DNS_REPLIES;++i)assert(vpn_tcp_segment(i+3,i^93)==i+1);
+ assert(product_root_dns_adapter_pending(0)==128&&message->packets==128);
+ assert(!product_root_dns_vpn_tcp_output(&worker,77,71,11,1));
+ stale.obligation=old;
+ product_root_dns_vpn_reply_complete(&tun_io,bi,&stale,PRODUCT_DNS_DELIVERY_POLICY_DROP);
+ stale.obligation=retry;stale.flags=PRODUCT_COMPLETION_REPLAY_PROBE;
+ product_root_dns_vpn_reply_complete(&tun_io,bi,&stale,PRODUCT_DNS_DELIVERY_POLICY_DROP);
+ assert(owner->reply[0].state==1&&owner->reply[1].state==1);
+ for(unsigned i=1;i<=ROOT_DNS_REPLIES;++i) {
+  adapter_loads=0;
+  assert(product_root_dns_vpn_return_known(&worker,i));
+  assert(adapter_loads<=1+ROOT_DNS_REPLY_WORDS+3);
+ }
+ product_root_dns_adapter_quiesce(&worker);
+ product_root_dns_vpn_tcp_done(&worker,77,71,11,1);
+ for(unsigned i=ROOT_DNS_REPLIES;i>0;--i)vpn_tcp_free_segment(i,0);
+ assert(product_vpn_return_stamp_empty(&tcp_stamps)&&record_count==before);
+ assert(product_root_dns_adapter_pending(0)==128&&message->packets==128);
+ root_dns_vpn_reclaim(owner);
+ assert_vpn_empty();assert(!message->active&&record_count==before+1);
+ const product_dns_observation_record_t *record=&records[before];
+ assert(record->stage==4&&record->protocol==6&&record->query_token==11&&record->transport_session==71);
+ assert(record->delivery==PRODUCT_DNS_DELIVERY_KERNEL_ACCEPTED&&record->return_packet_uid==10123);
+ assert(record->return_policy_revision==7&&record->return_actual_action==1&&!record->return_winner);
+ assert(record->return_token==admitted_obligation[128].token);
+ close_owner();start_profile=1;vpn_tcp_fixture_enabled=0;
+ puts("VPN DNS indexed mixed traffic, rollback, stamp reuse and multi-segment TCP drain: PASS");
 }
 static void assert_cli_route_ready(int expected) {
  cli_output[0]=0;root_dns_status_cli(&worker,NULL,NULL);
@@ -1336,7 +1533,7 @@ int main(int argc,char **argv) {
  if(argc>1&&!strcmp(argv[1],"tcp-unknown")){tcp_unknown_caller();return 0;}
  if(argc>1&&!strcmp(argv[1],"idle-health")){root_idle_health();return 0;}
  if(argc>1&&!strcmp(argv[1],"vpn-authority")){vpn_authority();return 0;}
- if(argc>1&&!strcmp(argv[1],"vpn-return")){vpn_returns();return 0;}
+ if(argc>1&&!strcmp(argv[1],"vpn-return")){vpn_returns();vpn_tcp_index();return 0;}
  if(argc>1&&!strcmp(argv[1],"crossover")){crossover();return 0;}
  if(argc>1&&!strcmp(argv[1],"reverse-crossover")){reverse_crossover();return 0;}
  if(argc>1&&!strcmp(argv[1],"generation")){

@@ -21,6 +21,16 @@ int product_vpn_tun_product_ready (void);
 int product_vpn_tun_start (vlib_main_t *vm, u64 generation);
 u64 product_vpn_tun_attached (void);
 u64 product_vpn_tun_captured (void);
+/* Owner-side hint, not a reservation or a promise of a later wakeup. */
+uint32_t product_vpn_tun_return_available(uint32_t owner, uint64_t generation);
+/* N1 only: the owner crossing and the origin's armed recheck must agree. */
+static inline uint32_t product_vpn_tun_primary_watermark(uint32_t capacity)
+{
+  return capacity < 32 ? capacity : 32;
+}
+
+/* Notify the dedicated I/O worker only if it armed a pressure wait. */
+void product_vpn_tun_primary_recovered(uint64_t generation);
 /* Validation-only bounded delay; ownership stays in native completion storage. */
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 int product_vpn_tun_return_held(vlib_main_t *vm,

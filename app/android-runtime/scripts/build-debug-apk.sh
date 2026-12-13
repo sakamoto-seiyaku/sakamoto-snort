@@ -29,7 +29,18 @@ root_verdict_sender_default=sendmmsg
 if [[ "$root_verdict_batch_experiment" == ON ]]; then root_verdict_sender_default=packed; fi
 root_verdict_batch_mode="${SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE:-$root_verdict_sender_default}"
 policy_qualification_counters="${SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS:-$root_batch_experiment}"
-vpn_udp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT:-OFF}"
+# Accept the same explicit -D switches as standalone HEV. CLI wins over env.
+build_args=()
+for arg in "$@"; do
+  case "$arg" in
+    -DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT="${arg#*=}" ;;
+    -DSAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT="${arg#*=}" ;;
+    -DSAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT="${arg#*=}" ;;
+    *) build_args+=("$arg") ;;
+  esac
+done
+set -- "${build_args[@]}"
+vpn_udp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT-ON}"
 if [[ "$vpn_udp_batch_experiment" != ON && "$vpn_udp_batch_experiment" != OFF ]]; then
   echo "SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT must be ON or OFF" >&2
   exit 2
@@ -63,12 +74,12 @@ if [[ "$vpn_tcp_buffer_experiment" != ON && "$vpn_tcp_buffer_experiment" != OFF 
 fi
 vpn_tcp_buffer_bytes=32768
 if [[ "$vpn_tcp_buffer_experiment" == ON ]]; then vpn_tcp_buffer_bytes=65528; fi
-vpn_tcp_progress_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT:-OFF}"
+vpn_tcp_progress_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT-OFF}"
 if [[ "$vpn_tcp_progress_experiment" != ON && "$vpn_tcp_progress_experiment" != OFF ]]; then
   echo "SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT must be ON or OFF" >&2
   exit 2
 fi
-vpn_tcp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT:-OFF}"
+vpn_tcp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT-OFF}"
 if [[ "$vpn_tcp_batch_experiment" != ON && "$vpn_tcp_batch_experiment" != OFF ]]; then
   echo "SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT must be ON or OFF" >&2
   exit 2
@@ -115,6 +126,8 @@ check_java_cleanup_dir=""
 usage() {
   cat >&2 <<'EOF'
 usage: build-debug-apk.sh [--dry-run|--stage-only|--apk-only|--check-java]
+
+  [-DSAKAMOTO_PRODUCT_VPN_{UDP_BATCH,TCP_PROGRESS,TCP_BATCH}_EXPERIMENT=ON|OFF]
 
 Required production VAPI inputs:
   SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR
@@ -709,6 +722,16 @@ build_native_stage() {
   # clean input stage is never mutated by an install rule.
   cmake --build "$plugin_build" --target product_core_plugin \
     --parallel "${SAKAMOTO_ANDROID_BUILD_JOBS:-2}"
+  local setting expected
+  # Check the effective HEV options after Ninja's possible auto-reconfigure.
+  for setting in "UDP_BATCH=$vpn_udp_batch_experiment" "TCP_BATCH=$vpn_tcp_batch_experiment" \
+                 "TCP_PROGRESS=$vpn_tcp_progress_experiment"; do
+    expected="SAKAMOTO_PRODUCT_VPN_${setting%=*}_EXPERIMENT:BOOL=${setting#*=}"
+    if ! grep -Fxq "$expected" "$plugin_build/CMakeCache.txt"; then
+      echo "HEV cache does not match requested $expected" >&2
+      exit 2
+    fi
+  done
   plugin_source="$plugin_build/lib/vpp_plugins/$plugin_build_name"
   [[ -f "$plugin_source" ]] || \
     die "production VPP plugin was not built: $plugin_source"
@@ -1165,15 +1188,11 @@ build_apk_only() {
   require_product_manifest_line "androidApi=$android_api"
   require_product_manifest_line "vppRevision=$expected_revision"
   require_product_manifest_line "testFaultHooks=$test_fault_hooks"
-  # Older qualified stages predate these optional experiment fields and are OFF.
-  local staged_batch staged_verdict_batch staged_verdict_mode staged_qualification staged_vpn_udp_batch staged_vpn_tcp_batch staged_vpn_large_segment
-  staged_vpn_udp_batch="$(sed -n 's/^vpnUdpBatchExperiment=//p' "$product_manifest")"
-  staged_vpn_udp_batch="${staged_vpn_udp_batch:-OFF}"
-  staged_vpn_tcp_batch="$(sed -n 's/^vpnTcpBatchExperiment=//p' "$product_manifest")"
-  staged_vpn_tcp_batch="${staged_vpn_tcp_batch:-OFF}"
-  local staged_vpn_tcp_progress
-  staged_vpn_tcp_progress="$(sed -n 's/^vpnTcpProgressExperiment=//p' "$product_manifest")"
-  staged_vpn_tcp_progress="${staged_vpn_tcp_progress:-OFF}"
+  local staged_batch staged_verdict_batch staged_verdict_mode staged_qualification staged_vpn_large_segment
+  local staged_vpn_udp_batch staged_vpn_tcp_batch staged_vpn_tcp_progress
+  staged_vpn_udp_batch="$(strict_manifest_value "$product_manifest" vpnUdpBatchExperiment)"
+  staged_vpn_tcp_batch="$(strict_manifest_value "$product_manifest" vpnTcpBatchExperiment)"
+  staged_vpn_tcp_progress="$(strict_manifest_value "$product_manifest" vpnTcpProgressExperiment)"
   # Missing buffer fields describe the legacy 32 KiB payload, even though new
   # builds default to ON. Keep that identity so apk-only rejects stale stages.
   local staged_vpn_tcp_buffer staged_vpn_tcp_buffer_bytes

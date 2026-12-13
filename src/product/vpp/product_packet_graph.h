@@ -214,6 +214,11 @@ uint32_t product_packet_graph_trace_limit (void);
 uint32_t product_packet_graph_worker_count (void);
 uint64_t product_packet_graph_hash_seed (void);
 uint32_t product_packet_graph_handoff_credits (void);
+/* Snapshot only. Admission still reserves the canonical owner's credit. */
+uint32_t product_packet_graph_primary_credit_available (uint32_t owner, uint64_t generation);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+int product_packet_graph_primary_zero_configured (uint64_t generation);
+#endif
 uint32_t product_packet_graph_enabled (void);
 uint32_t product_packet_graph_accepting (void);
 uint64_t product_packet_graph_obligation_debt (void);

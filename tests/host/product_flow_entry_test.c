@@ -186,6 +186,85 @@ static void record_uid_replacement(void *context,const product_flow_entry_t *ent
   ended_slot=slot;ended_incarnation=entry->incarnation;
 }
 
+static void vpn_capacity(void) {
+  const uint32_t capacity=8192;
+  const product_worker_layout_t vpn={1,layout.hash_seed};
+  product_flow_runtime_t *pool=NULL;
+  product_flow_entry_observation_t o;
+  product_packet_facts_t f=facts(4,17,10000);
+  product_owner_assignment_t a;
+  product_flow_entry_packet_t p=packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,64,1);
+  p.facts=&f;
+  assert(!product_flow_runtime_create(&pool,0,1,1,capacity));
+  assert(!product_flow_runtime_set_end_callback(pool,record_uid_replacement,NULL));
+  assert(!product_flow_runtime_entry(pool,capacity-1));
+  for(uint32_t i=0;i<2;i++) {
+    f.source_port=10000+i;
+    assert(product_owner_assign(&vpn,&f,&a)==PRODUCT_PACKET_OK);
+    assert(!product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o));
+    assert(o.created && o.slot==i && o.entry->incarnation==i+1);
+    assert(!product_flow_runtime_close(pool,i,1,i+1,PRODUCT_FLOW_END_REPLACED));
+    assert(ended_slot==i && ended_incarnation==i+1);
+    assert(!product_flow_entry_current_incarnation(pool,&a,1,1));
+  }
+  /* Neither pending END was reusable. Releasing in ascending order puts
+   * slot 1, then 0, ahead of the untouched suffix beginning at slot 2. */
+  for(uint32_t i=0;i<2;i++)
+    assert(!product_flow_runtime_release_end(pool,i,1,i+1,PRODUCT_FLOW_END_REPLACED));
+  for(uint32_t i=0;i<capacity;i++) {
+    f.source_port=20000+i;
+    assert(product_owner_assign(&vpn,&f,&a)==PRODUCT_PACKET_OK);
+    assert(!product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o));
+    assert(o.created && o.slot==(i<2 ? 1-i : i) && o.entry->incarnation==i+3);
+    assert(o.entry->packets==1 && !o.entry->end_reason && !o.entry->deadline_us);
+    assert(!product_flow_runtime_set_deadline(pool,o.slot,1,o.entry->incarnation,
+                                             100+i,PRODUCT_CT_TIMEOUT_OTHER_FIRST));
+  }
+  product_flow_runtime_snapshot_t s=product_flow_runtime_snapshot(pool);
+  assert(s.capacity==capacity && s.active_entries==capacity && s.high_watermark==capacity);
+  assert(s.timer_entries==capacity && product_flow_runtime_next_deadline(pool)==100);
+
+  /* The last tuple disappears from lookup but continues to consume capacity
+   * until its END returns. Each failed attempt counts, even for one tuple. */
+  uint64_t old=o.entry->incarnation;
+  assert(!product_flow_runtime_close(pool,capacity-1,1,old,PRODUCT_FLOW_END_REPLACED));
+  assert(ended_slot==capacity-1 && ended_incarnation==old);
+  assert(product_flow_runtime_flush(pool)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
+  for(unsigned i=0;i<2;i++)
+    assert(product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o)
+           ==PRODUCT_FLOW_ENTRY_STATUS_CAPACITY_EXCEEDED);
+  s=product_flow_runtime_snapshot(pool);
+  assert(s.active_entries==capacity && s.linked_entries==capacity-1 && s.ending_entries==1);
+  assert(s.timer_entries==capacity-1 && s.capacity_rejection_count==2);
+  assert(s.protocol[1].capacity_misses==2 && !o.entry && !o.created);
+  assert(!product_flow_runtime_release_end(pool,ended_slot,1,old,PRODUCT_FLOW_END_REPLACED));
+  assert(!product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o));
+  assert(o.created && o.slot==capacity-1 && o.entry->incarnation==old+1);
+  assert(product_flow_runtime_release_end(pool,ended_slot,1,old,PRODUCT_FLOW_END_REPLACED)
+         ==PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND);
+
+  assert(!product_flow_runtime_flush(pool));
+  s=product_flow_runtime_snapshot(pool);
+  assert(s.flush_count==1 && s.administrative_release_count==capacity);
+  assert(!s.active_entries && !s.timer_entries && s.high_watermark==capacity);
+  assert(product_flow_runtime_next_deadline(pool)==UINT64_MAX);
+  assert(!product_flow_entry_current_incarnation(pool,&a,1,1));
+  assert(!product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o));
+  assert(o.created && o.slot==0 && o.entry->incarnation==old+2 && o.entry->packets==1);
+  product_flow_runtime_destroy(pool);
+
+  pool=NULL;
+  assert(!product_flow_runtime_create(&pool,0,1,2,capacity));
+  s=product_flow_runtime_snapshot(pool);
+  assert(!s.high_watermark && !s.protocol[1].capacity_misses && !s.flush_count);
+  assert(product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o)
+         ==PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION);
+  p.policy.generation=2;
+  assert(!product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o));
+  assert(o.created && o.slot==0 && o.entry->incarnation==1);
+  product_flow_runtime_destroy(pool);
+}
+
 static void unknown_uid_enrichment(void) {
   product_packet_facts_t f=facts(4,17,32111);
   product_owner_assignment_t a=assign(f);
@@ -291,6 +370,7 @@ int main(void) {
   assert(product_flow_runtime_create(&invalid,2,2,1,3)==PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT && !invalid);
   assert(product_flow_runtime_create(&invalid,0,2,0,3)==PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT && !invalid);
   mixed_capacity();
+  vpn_capacity();
   /* S221: Echo queries share FlowEntry storage with TCP and UDP. */
   for (unsigned family=4;family<=6;family+=2) {
     product_packet_facts_t echo=facts(family,family==4?1:58,0);

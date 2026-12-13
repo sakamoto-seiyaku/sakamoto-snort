@@ -4,10 +4,70 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import subprocess
+import os
+import re
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('stage_hev', ROOT/'tools/product/stage-hev.py')
 stage = importlib.util.module_from_spec(spec); spec.loader.exec_module(stage)
+
+
+def check_experiments():
+    cmake = (ROOT / 'third_party/hev/CMakeLists.txt').read_text()
+    android = (ROOT / 'app/android-runtime/scripts/build-debug-apk.sh').read_text()
+    host = (ROOT / 'tools/product/build-host-artifact.sh').read_text()
+    arms = ('UDP_BATCH', 'TCP_PROGRESS', 'TCP_BATCH')
+    defaults = {'UDP_BATCH': 'ON', 'TCP_PROGRESS': 'OFF', 'TCP_BATCH': 'OFF'}
+    keys = ['SAKAMOTO_PRODUCT_VPN_' + arm + '_EXPERIMENT' for arm in arms]
+    for arm, key in zip(arms, keys):
+        name = 'vpn_' + arm.lower()
+        var = '$' + name + '_experiment'
+        prop = 'vpn' + arm.title().replace('_', '') + 'Experiment'
+        assert re.search(r'option\(' + key + r'\s+"[^"]+" ' + defaults[arm] + r'\)', cmake)
+        assert key + '=1' in cmake
+        for builder in (android, host):
+            assert f'"{name}={var}"' in builder
+            assert f'-D{key}={var}' in builder.replace('"', '')
+            assert f'"{arm}={var}"' in builder and 'CMakeCache.txt' in builder
+        assert f'{prop}={var}' in android
+        assert f'strict_manifest_value "$product_manifest" {prop}' in android
+        assert f'"$staged_{name}" == "{var}"' in android
+        assert 'experiment.' + name.replace('_', '.') + '=' + var in host
+    # Exercise the APK reader with real properties, including ambiguous stages.
+    start = android.index('die() {')
+    functions = android[start:android.index('mode=build', start)]
+    command = ['bash', '-ec', functions + 'strict_manifest_value /dev/stdin "$1"', 'manifest']
+    for key in ('vpnUdpBatchExperiment', 'vpnTcpProgressExperiment', 'vpnTcpBatchExperiment'):
+        for value in ('OFF', 'ON'):
+            line = f'{key}={value}\n'
+            assert subprocess.check_output([*command, key], input=line, text=True).strip() == value
+            for bad in ('', line + line):
+                assert subprocess.run([*command, key], input=bad, text=True, capture_output=True).returncode == 2
+    # Run the actual input parsers only, without a toolchain or a cache write.
+    default_values = [defaults[arm] for arm in arms]
+    for builder in (android, host):
+        parser = builder[builder.index('# Accept the same explicit'):builder.index('if [[ "$root_batch_experiment" != ON')]
+        parser += 'echo "$vpn_udp_batch_experiment $vpn_tcp_progress_experiment $vpn_tcp_batch_experiment"'
+        for selected in (None, *keys):
+            environment = {'PATH': os.environ['PATH']}
+            if selected:
+                environment[selected] = 'ON'
+            command = ['bash', '-ec', parser, 'flags']
+            expected = ['ON' if k == selected else d for k, d in zip(keys, default_values)]
+            assert subprocess.check_output(command, env=environment, text=True).split() == expected
+            if selected:
+                command.append(f'-D{selected}=ON')
+                clean = {'PATH': os.environ['PATH']}
+                assert subprocess.check_output(command, env=clean, text=True).split() == expected
+                command[-1] = f'-D{selected}=OFF'
+                expected_off = ['OFF' if k == selected else d for k, d in zip(keys, default_values)]
+                assert subprocess.check_output(command, env=environment, text=True).split() == expected_off
+                command[-1] = f'-D{selected}=invalid'
+                assert subprocess.run(command, env=environment, capture_output=True).returncode == 2
+
+
+check_experiments()
 
 
 def snapshot(root, version, glue):

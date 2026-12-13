@@ -25,6 +25,7 @@ final class VppProcessSupervisor {
     static final String VPP_BINARY = "libvpp_runtime.so";
     private static final String PRODUCT_PLUGIN_BINARY = "libproduct_core_plugin.so";
     private static final int ROOT_BUFFERS_PER_NUMA = 8192;
+    private static final int VPN_FLOW_ENTRIES = 8192;
     static final long STOP_TERM_MILLIS = 1500L;
     static final long STOP_KILL_MILLIS = 1500L;
     private final Consumer<String> log;
@@ -259,6 +260,7 @@ final class VppProcessSupervisor {
         config += owner.profile == RuntimeProfile.ROOT
                 ? rootBufferConfig(validationBuffers)
                 : vpnPacketProfile.bufferConfig(validationBuffers);
+        int flowEntries = VPN_FLOW_ENTRIES;
         if (ENABLE_TEST_FAULTS && vpnHevValidation) {
             // Test-only reductions of actual startup capacity, not runtime
             // resizing, production defaults, or manufactured fault counters.
@@ -276,8 +278,10 @@ final class VppProcessSupervisor {
             if (hevFlowEntries < 0 || hevFlowEntries > 1024)
                 throw new IOException("invalid FlowRuntime validation capacity");
             if (hevFlowEntries != 0)
-                config += "product-flow-runtime { entries " + hevFlowEntries + " }\n";
+                flowEntries = hevFlowEntries;
         }
+        if (owner.profile == RuntimeProfile.VPN)
+            config += "product-flow-runtime { entries " + flowEntries + " }\n";
         ProductCoreOwner.writeAtomic(new File(profile, "startup.conf"),
                 config.getBytes(StandardCharsets.UTF_8));
     }

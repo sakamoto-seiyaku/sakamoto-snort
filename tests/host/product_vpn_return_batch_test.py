@@ -37,7 +37,7 @@ def function(name):
 
 owner_begin = source.rfind("typedef struct", 0, source.index("product_vpn_return_credit_t credit;"))
 owner_end = source.index("static u32 active_owner_count", owner_begin)
-tun_begin = source.index("static struct {", owner_end)
+tun_begin = source.index("typedef enum {\n  TUN_READ_ACTIVE", owner_end)
 tun_end = source.index("extern vlib_node_registration_t", tun_begin)
 prefix = r"""
 #define _GNU_SOURCE
@@ -81,6 +81,8 @@ prefix += "\n".join(adapter_declaration(name) for name in (
     "product_root_dns_vpn_reply_freed")) + "\n"
 deps = r"""
 static u32 owners=2;
+static u32 accepting;
+static u32 product_packet_graph_accepting(void){return accepting;}
 static u32 active_owner_count(void){return owners;}
 static u32 vlib_get_worker_index(u32 thread){assert(thread);return thread-1;}
 static u32 vlib_get_worker_thread_index(u32 worker){return worker+1;}
@@ -106,7 +108,9 @@ static u32 vlib_buffer_get_default_data_size(vlib_main_t *vm){assert(vm);return 
 static void vlib_buffer_free(vlib_main_t *vm,u32 *index,u32 count){
  assert(vm && count==1 && *index<allocated && live[*index] && !freed[*index]);live[*index]=0;freed[*index]++;
 }
-static void tun_resume_reads(vlib_main_t *vm){assert(vm->thread_index==owners+1);}
+static void tun_resume_reads(vlib_main_t *vm,tun_resume_t reason){
+ assert(vm->thread_index==owners+1 && reason==TUN_RESUME_RETURN && tun.read_paused==TUN_PAUSE_NATIVE_BUFFER);
+}
 static int schedule_return(vlib_main_t *vm,u32 index,const product_platform_packet_facts_t *platform,
  const product_adapter_obligation_t *obligation){
  assert(callback_active && !graph_runs && vm->thread_index<=owners && live[index]);
@@ -142,7 +146,7 @@ void product_root_dns_vpn_reply_freed(vlib_main_t *vm,u32 index,
 }
 """
 production = "\n".join(function(name) for name in (
-    "return_sequence_limit", "return_token_owner", "return_token_make",
+    "return_sequence_limit", "return_token_owner", "return_token_make", "product_vpn_tun_return_available",
     "product_vpn_tun_submit_return", "product_vpn_tun_complete_from_graph",
     "product_vpn_tun_return_freed"))
 suffix = r"""
@@ -152,7 +156,7 @@ static void reset(void){
  memset(&tun,0,sizeof(tun));memset(returns,0,sizeof(returns));memset(buffers,0,sizeof(buffers));
  memset(live,0,sizeof(live));memset(freed,0,sizeof(freed));
  allocated=alloc_fail=next_calls=fallback_calls=scheduled=callback_active=graph_runs=graph_reject=0;
- tun.generation=7041;tun.origin_worker=owners;tun.tun_fd=19;
+ tun.generation=7041;tun.origin_worker=owners;tun.tun_fd=19;tun.enabled=1;accepting=1;
  for(unsigned i=0;i<owners;i++){
   assert(!product_vpn_return_credit_init(&returns[i].credit,tun.generation,128));
   returns[i].stamps.generation=tun.generation;
@@ -176,6 +180,29 @@ static product_vpn_flow_stack_output_result_t output(vlib_node_runtime_t *source
  return result;
 }
 static void rejection_paths(void){
+ reset();
+ assert(product_vpn_tun_return_available(0,tun.generation)==128);
+ assert(!product_vpn_tun_return_available(owners,tun.generation));
+ assert(!product_vpn_tun_return_available(0,tun.generation-1));
+ accepting=0;assert(!product_vpn_tun_return_available(0,tun.generation));accepting=1;
+ for(u32 n=1;n<=128;n++){
+  assert(product_vpn_return_credit_take(&returns[0].credit,tun.generation));
+  assert(product_vpn_tun_return_available(0,tun.generation)==128-n);
+ }
+ for(u32 n=1;n<=128;n++){
+  assert(!product_vpn_return_credit_release(&returns[0].credit,tun.generation));
+  assert(product_vpn_tun_return_available(0,tun.generation)==n);
+ }
+ assert(returns[0].credit.peak==128 && returns[0].credit.empty_transitions==1 && returns[0].credit.recoveries==1);
+ returns[0].next_token=return_sequence_limit()-1;
+ assert(product_vpn_tun_return_available(0,tun.generation)==1);
+ graph_reject=1;
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED);
+ assert(returns[0].next_token==return_sequence_limit() && freed[0]==1);
+ assert(!product_vpn_tun_return_available(0,tun.generation));
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY);
+ assert(returns[0].sequence_exhausted==1 && !returns[0].no_credit && allocated==1);
+ assert(!product_vpn_return_credit_used(&returns[0].credit) && product_vpn_return_stamp_empty(&returns[0].stamps));
  reset();graph_reject=1;
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED);
  assert(next_calls==1 && !fallback_calls && !scheduled && allocated==1 && freed[0]==1);
@@ -192,6 +219,8 @@ static void rejection_paths(void){
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY);
  assert(allocated==1 && next_calls==1 && scheduled==1 && returns[0].no_credit==1);
+ assert(!product_vpn_tun_return_available(0,tun.generation) && !returns[0].sequence_exhausted);
+ assert(returns[0].credit.peak==1 && returns[0].credit.empty_transitions==1 && !returns[0].credit.recoveries);
  vlib_main_t io_vm={owners+1};u32 index=publication_order[0];
  product_packet_completion_frame_t completion={.obligation=obligations[index],.producer_thread=1,
   .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
@@ -199,7 +228,9 @@ static void rejection_paths(void){
  assert(product_vpn_tun_complete_from_graph(&io_vm,index,&completion));
  vlib_buffer_free(&io_vm,&index,1);product_vpn_tun_return_freed(&io_vm,index,&completion);
  assert(!product_vpn_return_credit_used(&returns[0].credit) && product_vpn_return_stamp_empty(&returns[0].stamps));
+ assert(product_vpn_tun_return_available(0,tun.generation)==1 && returns[0].credit.recoveries==1);
  reset();tun.graph_quiesced=1;
+ assert(!product_vpn_tun_return_available(0,tun.generation));
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED && !allocated);
  reset();owner_vm.thread_index=owners+1;
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED && !allocated);owner_vm.thread_index=1;
@@ -209,6 +240,8 @@ static void mixed_completion(u32 producing_owner){
  for(unsigned i=0;i<6;i++)assert(output(i==5?0:&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
  assert(next_calls==5 && fallback_calls==1 && scheduled==6 && !graph_runs);
  assert(product_vpn_return_credit_used(&returns[producing_owner].credit)==6);
+ for(u32 i=0;i<owners;++i)
+  assert(product_vpn_tun_return_available(i,tun.generation)==(i==producing_owner?122u:128u));
  assert(returns[producing_owner].copy_calls==6 && returns[producing_owner].copy_bytes==48);
  tun.fault_write_short_at=2;tun.fault_write_eagain_at=3;
  vlib_main_t io_vm={owners+1};
@@ -223,6 +256,7 @@ static void mixed_completion(u32 producing_owner){
   assert(product_vpn_return_credit_used(&returns[producing_owner].credit)==6-i);
   vlib_buffer_free(&io_vm,&index,1);
   product_vpn_tun_return_freed(&io_vm,index,&completion);
+  assert(product_vpn_tun_return_available(producing_owner,tun.generation)==123+i);
   assert(!live[index] && freed[index]==1 && product_vpn_return_credit_used(&returns[producing_owner].credit)==5-i);
  }
  assert(tun.completed==6 && tun.policy_drops==1 && tun.runtime_drops==1);
@@ -240,6 +274,10 @@ int main(void){
  return 0;
 }
 """
+for field in ("return_credit_peak", "return_credit_empty_transitions",
+              "return_credit_recoveries", "return_credit_sequence_exhausted"):
+    assert f"{field}=%" in function("tun_status")
+assert "(sequence << 7) | slot" in function("return_token_make")
 with tempfile.TemporaryDirectory(prefix="sakamoto-vpn-return-") as temporary:
     directory = Path(temporary)
     c_source, executable = directory / "return.c", directory / "return"

@@ -110,6 +110,7 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .generation = config->generation, .owner_index = config->owner_index,
     .max_sessions = config->max_sessions, .max_input_packets = config->max_input_packets,
     .max_pcbs = config->max_pcbs, .max_sockets = config->max_sockets,
+    .max_closing_pcbs = config->max_closing_pcbs, .return_available = config->return_available,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
     .broker_timeout_ms = config->broker_timeout_ms,
@@ -244,6 +245,15 @@ product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
   COPY(input_accepted); COPY(input_rejected); COPY(input_copy_calls); COPY(input_copy_bytes);
   COPY(output_accepted); COPY(output_rejected);
   COPY(sessions_created); COPY(sessions_closed); COPY(sockets_created); COPY(sockets_closed);
+  COPY(sessions_live); COPY(sessions_peak); COPY(udp_live); COPY(broker_pending); COPY(broker_peak);
+  COPY(tcp_connecting); COPY(tcp_established); COPY(tcp_half_closed); COPY(tcp_detached);
+  COPY(tcp_last_ack); COPY(tcp_time_wait); COPY(tcp_closing);
+  COPY(tcp_pcb_live); COPY(udp_pcb_live); COPY(listener_pcb_live);
+  COPY(tcp_fin_unsent); COPY(tcp_fin_unacked); COPY(closing_sessions);
+  COPY(session_reject_tcp); COPY(session_reject_udp); COPY(pcb_reject_tcp); COPY(pcb_reject_udp);
+  COPY(step_session_visits); COPY(step_local_visits); COPY(step_closing_visits);
+  COPY(tcp_return_deferrals);
+  for (unsigned i = 0; i < 6; ++i) COPY(broker_wait_ms[i]);
   COPY(direct_sent); COPY(direct_received); COPY(broker_requested); COPY(broker_completed);
   COPY(udp_send_calls); COPY(udp_send_requested); COPY(udp_send_datagrams);
   COPY(udp_send_partial); COPY(udp_send_blocked); COPY(udp_send_max);
@@ -270,6 +280,8 @@ product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
   COPY(local_tcp_bytes); COPY(local_tcp_peak_bytes); COPY(local_tcp_frames); COPY(local_tcp_delivered); COPY(local_tcp_failed);
   COPY(sessions); COPY(input_packets); COPY(pbufs); COPY(pbuf_peak); COPY(running); COPY(stopped);
   COPY(pcbs); COPY(pcb_peak); COPY(sockets); COPY(socket_peak); COPY(input_pbufs);
+  COPY(pool_live); COPY(ram_live); COPY(ref_live);
+  COPY(lwip_heap_live); COPY(lwip_heap_bytes); COPY(lwip_heap_peak_bytes);
   COPY(pcb_allocations); COPY(pcb_frees);
   COPY(fault_count); COPY(first_fault_ms); COPY(last_fault_ms); COPY(last_fault_session);
   COPY(last_fault_error);

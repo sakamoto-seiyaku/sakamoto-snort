@@ -242,6 +242,10 @@ static int product_vpn_tun_complete_from_graph(vlib_main_t *, u32,
   const product_packet_completion_frame_t *);
 static void product_vpn_tun_return_freed(vlib_main_t *, u32,
   const product_packet_completion_frame_t *);
+static uint32_t product_vpn_tun_return_available(uint32_t owner, uint64_t generation) {
+  assert(!owner && generation==product_packet_graph_main.generation);
+  return origin_case==2 ? 0 : 128;
+}
 /* Existing batch fixtures use NFQ/TUN carriers; Root DNS return behavior has
  * its complete source-linked Adapter fixture and native device acceptance. */
 static void product_root_dns_reply_complete(vlib_main_t *vm,u32 index,
@@ -927,6 +931,38 @@ static void origin_window_matrix(void) {
   puts("PASS origin64 boundary matrix: native256 frames consumed64+partial, mixed Root pool/VPN native free, free-before-return-credit and zero final lifecycle debt");
 }
 
+static void origin_return_pressure(void) {
+  reset();
+  origin_case = 2;
+  vlib_frame_t frame = {.n_vectors=65};
+  for (u32 i=0; i<frame.n_vectors; ++i) {
+    prepare_origin(i, PRODUCT_ADAPTER_OBLIGATION_VPN_TUN, 0);
+    frame.vectors[i] = i;
+  }
+  assert(product_packet_origin_completion_node_fn(&vm,&node,&frame)==65);
+  assert(native_free_calls==5 && native_free_sizes[4]==1);
+  for (u32 i=0; i<4; ++i) assert(native_free_sizes[i]==16);
+  for (u32 i=0; i<65; ++i)
+    assert(vpn_return_reclaims[i]==1 && native_frees[i]==1 && !live[i]);
+  assert(!product_packet_graph_main.lifecycle_buffers && !product_packet_graph_main.lifecycle_obligations);
+  assert(!product_packet_graph_main.lifecycle_completion_frames && product_packet_graph_main.lifecycle_returns==65);
+  reset();
+  origin_case = 2;
+  frame.n_vectors = 33;
+  for (u32 i=0; i<frame.n_vectors; ++i) {
+    prepare_origin(i, PRODUCT_ADAPTER_OBLIGATION_VPN_TUN, 0);
+    if (i % 2) {
+      origin_expected[i].flags = 0;
+      origin_expected[i].obligation.packet_id = 0;
+      memcpy(vlib_get_buffer(&vm,i)->opaque2, &origin_expected[i], sizeof(origin_expected[i]));
+    }
+  }
+  assert(product_packet_origin_completion_node_fn(&vm,&node,&frame)==33);
+  assert(native_free_calls==2 && native_free_sizes[0]==31 && native_free_sizes[1]==2);
+  assert(!product_packet_graph_main.lifecycle_buffers && !product_packet_graph_main.lifecycle_obligations);
+  assert(!product_packet_graph_main.lifecycle_completion_frames && product_packet_graph_main.lifecycle_returns==33);
+}
+
 static void parsed_udp_facts_survive_inline_metadata(void) {
   for(unsigned profile=0;profile<3;profile++)
     for(unsigned payload=0;payload<=29;payload+=29)
@@ -1001,6 +1037,7 @@ int main(void) {
   held_and_blocked_target();
   origin_reclaim();
   origin_window_matrix();
+  origin_return_pressure();
   assert(munmap(arena, page_bytes * TEST_BUFFERS) == 0);
   puts("PASS actual Product primary/completion/origin batch helpers and ON retry/origin nodes");
   return 0;

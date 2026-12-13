@@ -12,7 +12,8 @@ DEBUG_JAVA = SOURCE_SETS / 'debug/java'
 PACKAGE = MAIN_JAVA / 'com/sakamoto/snort/androidruntime'
 SOURCES = [PACKAGE / (name + '.java') for name in (
     'VpnPacketProfile', 'VppProcessSupervisor', 'RuntimeProfile', 'ProductCoreOwner',
-    'WorkerCpuPlacement')]
+    'WorkerCpuPlacement', 'VpnSocketBroker', 'UnderlayNetworkTracker')]
+SOURCES.append(ROOT / 'tests/android/VpnSocketBrokerShutdownTest.java')
 ANDROID_JAR = os.environ.get(
     'SAKAMOTO_ANDROID_ANDROID_JAR', '/home/js/android/lineage/prebuilts/sdk/36/public/android.jar')
 TEST = r'''
@@ -32,17 +33,19 @@ public final class ProfileTest {
     try { VpnPacketProfile.fromManifest(p); throw new AssertionError("profile accepted: "+p); }
     catch(IOException expected) { }
   }
-  static String startupBuffers(File base, RuntimeProfile mode, VpnPacketProfile packet, int count)
-      throws IOException {
+  static String startupPools(File base, RuntimeProfile mode, VpnPacketProfile packet, int count,
+                             boolean hevValidation, int flowEntries) throws IOException {
     File dir=Files.createTempDirectory(base.toPath(), mode.wireName).toFile();
     String runtime=new File(dir, "runtime").getAbsolutePath();
     ProductCoreOwner.OwnerRecord owner=ProductCoreOwner.OwnerRecord.create(
         1, "00000000-0000-0000-0000-000000000001", mode, runtime,
         runtime+"/api.sock", "host", "v26.10");
     VppProcessSupervisor.prepareProductCoreProfile(dir, base, owner, WorkerCpuPlacement.DEFAULT,
-        mode==RuntimeProfile.VPN ? 3 : null, packet, count, false, null, 0);
+        mode==RuntimeProfile.VPN ? 3 : null, packet, count, hevValidation, null, flowEntries);
     String config=Files.readString(new File(dir, "startup.conf").toPath());
     int start=config.indexOf("buffers {");
+    int flow=config.indexOf("product-flow-runtime");
+    if(flow>=0 && (start<0 || flow<start)) start=flow;
     return start<0 ? "" : config.substring(start);
   }
   public static void main(String[] args) throws Exception {
@@ -72,17 +75,32 @@ public final class ProfileTest {
     }
     assert !VpnPacketProfile.supportsMtu(9999) && !VpnPacketProfile.supportsMtu(0);
     File base=new File(args[0]).getAbsoluteFile();
+    String vpnFlows="product-flow-runtime { entries 8192 }\n";
     for (VpnPacketProfile packet:new VpnPacketProfile[]{original,previous,large,control}) {
       for (int count:new int[]{0,512,4096})
-        assert startupBuffers(base, RuntimeProfile.VPN, packet, count).equals(packet.bufferConfig(count));
-      assert startupBuffers(base, RuntimeProfile.ROOT, packet, 0).equals(
+        assert startupPools(base, RuntimeProfile.VPN, packet, count, false, 0)
+            .equals(packet.bufferConfig(count)+vpnFlows);
+      assert startupPools(base, RuntimeProfile.ROOT, packet, 0, false, 0).equals(
           "buffers {\n  virtual-only\n  buffers-per-numa 8192\n  default data-size 2048\n}\n");
     }
-    assert startupBuffers(base, RuntimeProfile.ROOT, large, 8192).equals(
+    assert startupPools(base, RuntimeProfile.VPN, original, 0, false, 1).equals(vpnFlows);
+    assert startupPools(base, RuntimeProfile.VPN, original, 0, true, 0).equals(vpnFlows);
+    for (int entries:new int[]{1,1024})
+      assert startupPools(base, RuntimeProfile.VPN, large, 512, true, entries)
+          .equals(large.bufferConfig(512)+"product-flow-runtime { entries "+entries+" }\n");
+    for (int entries:new int[]{-1,1025,8192}) {
+      try {
+        startupPools(base, RuntimeProfile.VPN, original, 0, true, entries);
+        throw new AssertionError("HEV validation capacity accepted: "+entries);
+      } catch(IOException expected) {
+        assert expected.getMessage().contains("FlowRuntime validation capacity");
+      }
+    }
+    assert startupPools(base, RuntimeProfile.ROOT, large, 8192, false, 0).equals(
         "buffers {\n  page-size default\n  buffers-per-numa 8192\n  default data-size 2048\n}\n");
     for (int count:new int[]{-1,512,4096,8191,8193}) {
       try {
-        startupBuffers(base, RuntimeProfile.ROOT, original, count);
+        startupPools(base, RuntimeProfile.ROOT, original, count, false, 0);
         throw new AssertionError("Root capacity accepted: "+count);
       } catch(IOException expected) {
         assert expected.getMessage().contains("Root buffer validation");
@@ -102,3 +120,5 @@ with tempfile.TemporaryDirectory(prefix='vpn-packet-profile-') as folder:
                     '-d', str(tmp), *map(str, SOURCES), str(harness)], check=True)
     subprocess.run(['java', '-ea', '-cp', str(tmp),
                     'com.sakamoto.snort.androidruntime.ProfileTest', str(tmp)], check=True)
+    subprocess.run(['java', '-ea', '-cp', os.pathsep.join((str(tmp), ANDROID_JAR)),
+                    'com.sakamoto.snort.androidruntime.VpnSocketBrokerShutdownTest'], check=True)

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "hev-owner.h"
+#include "hev-lwip-context.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
@@ -315,6 +316,411 @@ static int endpoint(int family, uint16_t *port)
   return fd;
 }
 
+/* One owner and one generation throughout. The first wave downloads
+ * from 64 real peers and closes peer-first. Subsequent waves echo a
+ * 24-byte request and deliberately withhold the final ACK. */
+enum { WIDTH = 64, WAVES = 18, CONNECTIONS = WIDTH * WAVES, FIRST_PORT = 20000 };
+typedef struct {
+  uint64_t session;
+  uint32_t ack, received, acked;
+  unsigned fin, first_rejected, failed_retries;
+} stream_t;
+typedef struct {
+  fixture_t raw;
+  hev_lwip_context_t *lwip;
+  stream_t streams[CONNECTIONS + 1];
+  uint64_t pending[WIDTH];
+  unsigned requests, replies, reject_fin;
+  unsigned retries, rejected_streams, reject_retries;
+} churn_t;
+
+static uint32_t churn_credit;
+
+static uint32_t return_pressure(uint32_t owner, uint64_t generation)
+{
+  assert(owner == 0 && generation == 24500);
+  return churn_credit; /* Zero throughout ordinary churn must not stop progress. */
+}
+
+static int churn_broker(void *opaque, uint64_t generation, uint64_t id, int fd)
+{
+  churn_t *c = opaque;
+  assert(generation == c->raw.generation && id && fd >= 0 && c->requests < WIDTH);
+  c->pending[c->requests++] = id;
+  return 0;
+}
+
+static hev_owner_output_result_t churn_output(void *opaque, const hev_owner_span_t *spans,
+    unsigned count, size_t total, const hev_owner_facts_t *facts, uint64_t generation,
+    uint64_t serial)
+{
+  churn_t *c = opaque;
+  uint8_t packet[MTU];
+  assert(generation == c->raw.generation && serial && total <= sizeof(packet));
+  if (!c->lwip) c->lwip = hev_lwip_context_current();
+  assert(c->lwip && c->lwip == hev_lwip_context_current());
+  size_t n = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    assert(spans[i].length <= total - n);
+    memcpy(packet + n, spans[i].data, spans[i].length);
+    n += spans[i].length;
+  }
+  assert(n == total && n >= 28 && facts->transport_session && facts->uid == 10001);
+  if (packet[9] == 17) {
+    assert(n == 29 && packet[28] == 42 && facts->underlay_epoch == 19);
+    ++c->replies;
+    return HEV_OWNER_OUTPUT_ACCEPTED;
+  }
+  assert(packet[9] == 6 && n >= 40);
+  uint8_t *tcp = packet + 20;
+  unsigned slot = read16(tcp + 2) - FIRST_PORT;
+  assert(slot <= CONNECTIONS && !(tcp[13] & 4));
+  assert(!checksum(sum(packet + 12, 8) + 6 + (uint32_t)n - 20 + sum(tcp, n - 20)));
+  stream_t *s = &c->streams[slot];
+  uint32_t seq = read32(tcp + 4);
+  if (tcp[13] & 2) {
+    assert(!s->session || s->session == facts->transport_session);
+    s->session = facts->transport_session;
+    s->ack = seq + 1;
+  } else {
+    assert(s->session == facts->transport_session && facts->underlay_epoch == 19);
+    unsigned header = (tcp[12] >> 4) * 4;
+    assert(n >= 20 + header);
+    unsigned bytes = (unsigned)n - 20 - header;
+    if (bytes && seq == s->ack) {
+      for (unsigned i = 0; i < bytes; ++i)
+        assert(tcp[header+i] == data_byte(&c->raw, s->received+i));
+      s->ack += bytes;
+      s->received += bytes;
+    }
+    if ((tcp[13] & 1) && s->fin) {
+      assert(!bytes && seq + 1 == s->ack);
+      ++c->retries;
+      if (c->reject_retries) {
+        if (!s->failed_retries++) ++c->rejected_streams;
+        return HEV_OWNER_OUTPUT_NO_MEMORY;
+      }
+    } else if (tcp[13] & 1) {
+      assert(seq + bytes == s->ack);
+      if ((slot == WIDTH || slot == CONNECTIONS - WIDTH) && !s->first_rejected) {
+        s->first_rejected = 1;
+        ++c->reject_fin;
+        return HEV_OWNER_OUTPUT_NO_MEMORY;
+      }
+      if (s->first_rejected) ++c->retries;
+      ++s->ack;
+      s->fin = 1;
+    }
+  }
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static void churn_inject(churn_t *c, unsigned slot, uint8_t flags, uint32_t seq, size_t bytes)
+{
+  c->raw.receive_seq = c->streams[slot].ack;
+  assert(inject_port(&c->raw, FIRST_PORT + slot, flags, seq, 0, bytes) == HEV_OWNER_INPUT_ACCEPTED);
+}
+
+static void churn_step(churn_t *c)
+{
+  unsigned rejected = c->reject_fin;
+  hev_owner_step_result_t step = hev_owner_step(c->raw.owner, 128, 10000);
+  if (!rejected && c->reject_fin) {
+    hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
+    assert(s.tcp_fin_unsent == 1 && s.faults[HEV_OWNER_FAULT_OUTPUT_CAPACITY] == 1);
+  }
+  if (!step.runnable) {
+    struct pollfd poller = {hev_owner_poll_fd(c->raw.owner), POLLIN, 0};
+    assert(poll(&poller, 1, 1) >= 0);
+  }
+}
+
+/* Only detached PCBs remain. Run the same slow timer synchronously on the
+ * owner thread without waiting minutes or touching any PCB/timer fields. */
+static unsigned churn_slow_tick(churn_t *c, unsigned limit)
+{
+  hev_lwip_context_t *ctx = c->lwip;
+  unsigned before = c->retries;
+  uint64_t attempts = ctx->fin_retry_attempts, submitted = ctx->fin_retry_submitted;
+  uint64_t deferred = ctx->fin_retry_deferred;
+  hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
+  assert(!s.sessions_live);
+  hev_lwip_context_t *previous = hev_lwip_context_bind(ctx);
+  tcp_slowtmr();
+  hev_lwip_context_bind(previous);
+  unsigned sent = c->retries - before;
+  assert(sent <= limit && ctx->fin_retry_attempts - attempts == sent);
+  assert(ctx->fin_retry_submitted - submitted == (c->reject_retries ? 0 : sent));
+  assert(hev_owner_snapshot(c->raw.owner).tcp_return_deferrals - s.tcp_return_deferrals ==
+         ctx->fin_retry_deferred - deferred);
+  return sent;
+}
+
+static void churn_fin_backlog(churn_t *c)
+{
+  /* The last 64 live streams must echo and submit first FINs while 1024
+   * older FINs compete for the single zero-hint retry slot. */
+  assert(!churn_credit && hev_owner_snapshot(c->raw.owner).tcp_last_ack == 1024);
+  for (unsigned i = 0; i < 12; ++i) churn_slow_tick(c, 1);
+  uint64_t deferred = c->lwip->fin_retry_deferred;
+  assert(churn_slow_tick(c, 1) == 1);
+  assert(c->lwip->fin_retry_deferred - deferred >= 1000);
+}
+
+static void churn_fin_retries(churn_t *c)
+{
+  const unsigned held = CONNECTIONS - WIDTH;
+  /* Fail every output, including unsent retries. A denied RTO must leave
+   * its original FIN unacked. No null-poll second attempt in the same tick. */
+  c->reject_retries = 1;
+  churn_credit = 16;
+  assert(churn_slow_tick(c, 4) == 4);
+  hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
+  assert(s.tcp_fin_unsent == 4 && s.tcp_fin_unacked == held - 4);
+  churn_credit = 128;
+  /* Streams already retried during churn_fin_backlog have doubled RTO (up to
+   * 12 slow ticks) before re-entering the FIFO behind earlier failures. */
+  for (unsigned i = 0; i < held / 32 + 16 && c->rejected_streams < held; ++i) {
+    assert(churn_slow_tick(c, 32) == 32);
+    s = hev_owner_snapshot(c->raw.owner);
+    assert(s.tcp_last_ack == held && s.tcp_fin_unsent == c->rejected_streams);
+    assert(s.tcp_fin_unacked == held - c->rejected_streams && s.pbufs == held);
+  }
+  /* Every tuple, not just the list head, got a turn despite repeated loss. */
+  assert(c->rejected_streams == held);
+  churn_credit = 0;
+  c->reject_retries = 0;
+  for (unsigned i = 1; i <= 4; ++i) {
+    assert(churn_slow_tick(c, 1) == 1);
+    s = hev_owner_snapshot(c->raw.owner);
+    assert(s.tcp_fin_unacked == i && s.tcp_fin_unsent == held - i);
+  }
+}
+
+static void authorize_wave(churn_t *c, unsigned count)
+{
+  const hev_owner_binding_t binding = {19, 2, 1};
+  while (c->requests < count) churn_step(c);
+  assert(c->requests == count && hev_owner_snapshot(c->raw.owner).broker_pending == count);
+  while (c->requests) {
+    uint64_t id = c->pending[--c->requests];
+    assert(!hev_owner_broker_complete(c->raw.owner, c->raw.generation, id, 1, &binding));
+    assert(hev_owner_broker_complete(c->raw.owner, c->raw.generation, id, 1, &binding) == -1);
+  }
+}
+
+static void churn_wave(churn_t *c, unsigned start, int server)
+{
+  int peers[WIDTH];
+  unsigned accepted = 0, done = 0;
+  unsigned uploaded[WIDTH] = {0};
+  uint8_t data[CLIENT_MSS];
+  for (unsigned i = 0; i < sizeof(data); ++i) data[i] = data_byte(&c->raw, i);
+  for (unsigned i = 0; i < WIDTH; ++i) churn_inject(c, start+i, 2, 100000, 0);
+  assert(hev_owner_snapshot(c->raw.owner).tcp_connecting == WIDTH);
+  authorize_wave(c, WIDTH);
+  for (unsigned i = 0; i < WIDTH; ++i) {
+    churn_inject(c, start+i, 16, 100001, 0);
+    if (start) churn_inject(c, start+i, 24, 100001, 24);
+  }
+  assert(hev_owner_snapshot(c->raw.owner).tcp_established == WIDTH);
+  while (done != WIDTH) {
+    churn_step(c);
+    while (accepted < WIDTH) {
+      int fd = accept4(server, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+      if (fd < 0) { assert(errno == EAGAIN || errno == EWOULDBLOCK); break; }
+      peers[accepted++] = fd;
+      if (!start) assert(send(fd, data, sizeof(data), MSG_NOSIGNAL) == (ssize_t)sizeof(data));
+    }
+    if (start) {
+      for (unsigned i = 0; i < accepted; ++i) if (uploaded[i] < 24) {
+        uint8_t request[24];
+        ssize_t n = recv(peers[i], request, 24 - uploaded[i], 0);
+        if (n < 0) { assert(errno == EAGAIN || errno == EWOULDBLOCK); continue; }
+        assert(n > 0 && !memcmp(request, data + uploaded[i], (size_t)n));
+        uploaded[i] += (unsigned)n;
+        if (uploaded[i] == 24) assert(send(peers[i], data, 24, MSG_NOSIGNAL) == 24);
+      }
+    }
+    done = 0;
+    for (unsigned i = start; i < start + WIDTH; ++i) {
+      stream_t *s = &c->streams[i];
+      if (s->acked != s->received) {
+        s->acked = s->received;
+        churn_inject(c, i, 16, start ? 100025 : 100001, 0);
+      }
+      done += s->received == (start ? 24U : (unsigned)sizeof(data));
+    }
+  }
+  assert(accepted == WIDTH);
+  if (!start) {
+    for (unsigned i = 0; i < WIDTH; ++i) assert(!shutdown(peers[i], SHUT_WR));
+    for (unsigned i = 0; i < WIDTH; ++i) {
+      while (!c->streams[i].fin) churn_step(c);
+      /* Cross one FIN before acknowledging the peer's FIN. */
+      if (!i) --c->streams[i].ack;
+      churn_inject(c, i, 17, 100001, 0);
+      if (!i) {
+        assert(hev_owner_snapshot(c->raw.owner).tcp_closing == 1);
+        ++c->streams[i].ack;
+        churn_inject(c, i, 16, 100002, 0);
+      }
+    }
+  } else {
+    for (unsigned i = start; i < start + WIDTH; ++i) churn_inject(c, i, 17, 100025, 0);
+  }
+  for (unsigned i = 0; i < WIDTH; ++i) {
+    ssize_t n;
+    while ((n = recv(peers[i], data, 1, 0)) < 0) {
+      assert(errno == EAGAIN || errno == EWOULDBLOCK);
+      churn_step(c);
+    }
+    assert(n == 0);
+    close(peers[i]);
+  }
+  while (hev_owner_snapshot(c->raw.owner).sessions_live) churn_step(c);
+  if (start == CONNECTIONS - WIDTH) {
+    /* A rejected first FIN competes with the RTO backlog at zero credit.
+     * It must get a turn within two ticks, not after 1024 retransmits. */
+    assert(c->streams[start].first_rejected);
+    for (unsigned i = 0; i < 2 && !c->streams[start].fin; ++i) churn_slow_tick(c, 1);
+    assert(c->streams[start].fin);
+  }
+  for (unsigned i = start; i < start + WIDTH; ++i)
+    while (!c->streams[i].fin) churn_step(c);
+  hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
+  assert(!s.sessions && !s.sockets && !s.broker_pending && !s.input_pbufs && !s.ref_live);
+  assert(s.sessions_created == s.sessions_closed && s.sockets_created == s.sockets_closed);
+  assert(s.tcp_detached == start + WIDTH && s.tcp_pcb_live == s.tcp_detached);
+  assert(s.tcp_time_wait == WIDTH && s.tcp_last_ack == start);
+  assert(s.pbufs == start && s.ram_live == start && s.tcp_fin_unacked == start && !s.tcp_fin_unsent);
+  assert(s.pcbs == start + WIDTH + 2 && s.pcb_allocations - s.pcb_frees == s.pcbs);
+  assert(!s.step_session_visits && !s.step_local_visits && !s.step_closing_visits);
+}
+
+static void churn_udp(churn_t *c)
+{
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t size = sizeof(address);
+  assert(fd >= 0 && !bind(fd, (struct sockaddr *)&address, size));
+  assert(!getsockname(fd, (struct sockaddr *)&address, &size));
+  uint8_t packet[29] = {0x45,0,0,29,0,1,0,0,64,17,0,0,
+    10,0,0,2,127,0,0,1,0x30,0x39,0,0,0,9,0,0,42};
+  memcpy(packet + 22, &address.sin_port, 2);
+  write16(packet + 10, checksum(sum(packet, 20)));
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  assert(hev_owner_input_copy(c->raw.owner, packet, sizeof(packet), &facts,
+                              c->raw.generation) == HEV_OWNER_INPUT_ACCEPTED);
+  authorize_wave(c, 1);
+  uint8_t byte;
+  ssize_t n;
+  do {
+    churn_step(c);
+    n = recvfrom(fd, &byte, 1, 0, (struct sockaddr *)&address, &size);
+  } while (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  assert(n == 1 && byte == 42);
+  assert(sendto(fd, &byte, 1, 0, (struct sockaddr *)&address, size) == 1);
+  while (!c->replies) churn_step(c);
+  assert(c->replies == 1);
+  close(fd);
+}
+
+static void churn_stop(churn_t *c)
+{
+  hev_owner_snapshot_t s;
+  hev_owner_quiesce(c->raw.owner);
+  do {
+    hev_owner_step_result_t step = hev_owner_step(c->raw.owner, 128, 10000);
+    assert(step.stopped || step.runnable);
+    s = hev_owner_snapshot(c->raw.owner);
+  } while (!s.stopped);
+  assert(!s.sessions_live && !s.pcbs && !s.sockets && !s.pbufs && !s.tcp_detached &&
+         !s.tcp_time_wait && !s.broker_pending && !s.lwip_heap_live);
+  assert(s.sessions_created == s.sessions_closed && s.sockets_created == s.sockets_closed);
+  assert(s.pcb_allocations == s.pcb_frees && s.pool_allocations == s.pool_frees &&
+         s.ram_allocations == s.ram_frees && s.ref_allocations == s.ref_frees);
+  assert(!hev_owner_destroy(c->raw.owner));
+}
+
+static void transport_churn(void)
+{
+  churn_t *c = calloc(1, sizeof(*c));
+  assert(c);
+  c->raw.generation = 24500;
+  c->raw.family = 4;
+  backpressure = 0;
+  int server = endpoint(4, &c->raw.port);
+  assert(!listen(server, 128));
+  hev_owner_config_t config = {.generation = c->raw.generation, .max_sessions = 256,
+    .max_pcbs = 258, .max_closing_pcbs = CONNECTIONS, .max_input_packets = 1024,
+    .max_pbufs = 512, .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .broker_timeout_ms = 2500, .udp_idle_timeout_ms = 10000,
+    .output = churn_output, .broker = churn_broker, .opaque = c, .return_available = return_pressure};
+  c->raw.owner = hev_owner_create(&config);
+  assert(c->raw.owner);
+  for (unsigned start = 0; start < CONNECTIONS; start += WIDTH) {
+    if (start == CONNECTIONS - WIDTH) churn_fin_backlog(c);
+    churn_wave(c, start, server);
+  }
+  hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
+  assert(s.sessions_peak == WIDTH && s.broker_peak == WIDTH && c->reject_fin == 2);
+  assert(!s.session_reject_tcp && !s.pcb_reject_tcp);
+  assert(s.tcp_return_deferrals > c->lwip->fin_retry_deferred); /* Bulk pacing too. */
+  churn_fin_retries(c);
+  /* Even at the TCP retirement limit, UDP has its original admission budget. */
+  c->raw.receive_seq = 0;
+  assert(inject_port(&c->raw, FIRST_PORT + CONNECTIONS, 2, 100000, 0, 0)
+         == HEV_OWNER_INPUT_NO_CAPACITY);
+  churn_udp(c);
+  s = hev_owner_snapshot(c->raw.owner);
+  assert(s.pcb_reject_tcp == 1 && !s.pcb_reject_udp && !s.session_reject_udp);
+  assert(s.udp_live == 1 && s.udp_pcb_live == 1 && !s.step_session_visits);
+  /* Real delayed ACKs free exactly the FIN pbufs and PCBs, not TIME_WAIT. */
+  for (unsigned i = WIDTH; i < CONNECTIONS; ++i) churn_inject(c, i, 16, 100026, 0);
+  s = hev_owner_snapshot(c->raw.owner);
+  assert(!s.pbufs && !s.tcp_fin_unacked && !s.tcp_fin_unsent && !s.tcp_last_ack &&
+         s.tcp_detached == WIDTH);
+  /* A UID conflict on a retired tuple must reject the triggering input
+   * and unlink only the matching deferred record on the next owner turn. */
+  c->raw.index = 1;
+  assert(inject_port(&c->raw, FIRST_PORT, 16, 100002, 0, 0) == HEV_OWNER_INPUT_FAILED);
+  c->raw.index = 0;
+  assert(hev_owner_snapshot(c->raw.owner).closing_sessions == 1);
+  churn_step(c);
+  s = hev_owner_snapshot(c->raw.owner);
+  assert(!s.closing_sessions && s.tcp_time_wait == WIDTH - 1 && s.step_closing_visits == 1);
+  churn_inject(c, CONNECTIONS, 2, 100000, 0);
+  assert(hev_owner_snapshot(c->raw.owner).tcp_connecting == 1);
+  churn_stop(c);
+
+  /* Independent expiry case: more outstanding FINs than can be serviced
+   * in 2MSL at one attempt per tick. Deferral must not extend lifetime. */
+  uint16_t port = c->raw.port;
+  memset(c, 0, sizeof(*c));
+  c->raw.port = port;
+  c->raw.family = 4;
+  c->raw.generation = config.generation;
+  c->raw.owner = hev_owner_create(&config);
+  assert(c->raw.owner);
+  for (unsigned start = 0; start <= 512; start += WIDTH) churn_wave(c, start, server);
+  c->reject_retries = 1;
+  for (unsigned i = 0; i <= 2 * TCP_MSL / TCP_SLOW_INTERVAL; ++i) {
+    churn_slow_tick(c, 1);
+    if (i == TCP_MSL / TCP_SLOW_INTERVAL) {
+      s = hev_owner_snapshot(c->raw.owner);
+      assert(s.tcp_last_ack == 512 && s.tcp_time_wait == WIDTH && s.pbufs == 512);
+    }
+  }
+  s = hev_owner_snapshot(c->raw.owner);
+  assert(c->rejected_streams && c->rejected_streams < 512 && c->lwip->fin_retry_deferred);
+  assert(!s.tcp_last_ack && !s.tcp_time_wait && !s.tcp_detached && !s.tcp_pcb_live);
+  assert(!s.tcp_fin_unsent && !s.tcp_fin_unacked && !s.pbufs);
+  churn_stop(c);
+  close(server);
+  free(c);
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -492,7 +898,10 @@ int main(int argc, char **argv)
       }
       assert(f->direct_reads && f->direct_writes);
       if (remote_fin) {
-        assert(hev_owner_snapshot(f->owner).sessions == 1 && !f->destroyed);
+        hev_owner_snapshot_t detached = hev_owner_snapshot(f->owner);
+        assert(!detached.sessions_live && !detached.sessions && !f->destroyed);
+        assert(detached.tcp_detached == 1 && detached.tcp_time_wait == 1 &&
+               detached.tcp_pcb_live == 1 && !detached.pbufs);
         /* The detached TIME_WAIT PCB still has correct return facts. */
         inject(f, 17, f->send_seq - 1, 0, 0); consume(f);
       }
@@ -571,9 +980,14 @@ int main(int argc, char **argv)
     }
     assert(s.sessions_created == s.sessions_closed && s.sockets_created == s.sockets_closed);
     assert(s.pool_allocations == s.pool_frees && s.ram_allocations == s.ram_frees &&
-           s.ref_allocations == s.ref_frees && s.lwip_heap_live == 2);
+           s.ref_allocations == s.ref_frees && !s.lwip_heap_live);
     assert(f->destroyed == (f->pressure == 3 ? 2U : 1U));
-    assert(s.pcbs == 2 && s.pcb_allocations - s.pcb_frees == 2 && !s.sockets);
+    assert(!s.pcbs && s.pcb_allocations == s.pcb_frees && !s.sockets);
+    assert(!s.tcp_pcb_live && !s.listener_pcb_live && !s.tcp_detached && !s.broker_pending);
+    assert(!s.tcp_connecting && !s.tcp_established && !s.tcp_half_closed &&
+           !s.tcp_last_ack && !s.tcp_time_wait && !s.tcp_closing);
+    if (f->pressure == 1) assert(s.session_reject_tcp && !s.session_reject_udp);
+    if (f->pressure == 2) assert(s.pcb_reject_tcp && !s.pcb_reject_udp);
     if (f->pressure) {
       static const hev_owner_fault_t reasons[] = {HEV_OWNER_FAULT_NONE,
         HEV_OWNER_FAULT_SESSION_CAPACITY, HEV_OWNER_FAULT_PCB_CAPACITY,
@@ -590,6 +1004,7 @@ int main(int argc, char **argv)
   if (server >= 0) close(server);
   for (int i = 0; i < 2; ++i) if (peers[i] >= 0) close(peers[i]);
   free(fixtures);
+  if (argc == 1) transport_churn();
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :
          underlay ? "underlay invalidation/RST, no byte-stream reconnect" :

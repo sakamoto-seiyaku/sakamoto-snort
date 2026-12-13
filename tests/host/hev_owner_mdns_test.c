@@ -57,11 +57,21 @@ int main(void)
   assert(hev_owner_input_copy(owner,packet,sizeof(packet),&facts,321)==HEV_OWNER_INPUT_ACCEPTED);
   step(owner);assert(session&&!hev_owner_snapshot(owner).direct_sent);
   struct pollfd ready={.fd=peer,.events=POLLIN};assert(!poll(&ready,1,20));
+  /* Both queued requests must keep the multicast destination, even when
+   * sendmmsg builds multiple message headers before the first reply. */
+  packet[28]=44;
+  assert(hev_owner_input_copy(owner,packet,sizeof(packet),&facts,321)==HEV_OWNER_INPUT_ACCEPTED);
+  step(owner);assert(!poll(&ready,1,20));
+  packet[28]=42;
   hev_owner_binding_t binding={.underlay_epoch=8,.network_context=9,.context_known=1};
   assert(!hev_owner_broker_complete(owner,321,session,1,&binding));step(owner);
   assert(poll(&ready,1,1000)==1);
   struct sockaddr_in source;socklen_t size=sizeof(source);uint8_t value;
   assert(recvfrom(peer,&value,1,0,(void *)&source,&size)==1&&value==42);
+  step(owner);assert(poll(&ready,1,1000)==1);
+  struct sockaddr_in again;socklen_t again_size=sizeof(again);
+  assert(recvfrom(peer,&value,1,0,(void *)&again,&again_size)==1&&value==44);
+  assert(again.sin_addr.s_addr==source.sin_addr.s_addr&&again.sin_port==source.sin_port);
   int unrelated=socket(AF_INET,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);assert(unrelated>=0);
   value=43;assert(sendto(unrelated,&value,1,0,(void *)&source,size)==1);
   ready.fd=upstream;assert(poll(&ready,1,1000)==1);step(owner);assert(!outputs);
@@ -79,7 +89,12 @@ int main(void)
   hev_owner_quiesce(owner);step(owner);
   hev_owner_snapshot_t state=hev_owner_snapshot(owner);
   assert(state.stopped&&!state.sessions&&!state.pbufs&&!state.input_packets);
-  assert(state.sockets_created==state.sockets_closed&&state.direct_sent==1&&state.direct_received==3);
+  assert(state.sockets_created==state.sockets_closed&&state.direct_sent==2&&state.direct_received==3);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  assert(state.udp_send_max==2&&state.udp_send_calls==1);
+#else
+  assert(state.udp_send_max==1&&state.udp_send_calls==2);
+#endif
   assert(!hev_owner_destroy(owner));
   owner=hev_owner_create(&config);assert(owner);
   assert(hev_owner_input_copy(owner,packet,sizeof(packet),&facts,321)==HEV_OWNER_INPUT_ACCEPTED);

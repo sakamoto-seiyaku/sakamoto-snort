@@ -127,6 +127,10 @@ int main(void)
   assert(inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
   step(owner);
   assert(f.requests == 1 && !hev_owner_snapshot(owner).direct_sent);
+  hev_owner_snapshot_t pending = hev_owner_snapshot(owner);
+  assert(pending.broker_pending == 1 && pending.broker_peak == 1);
+  assert(hev_owner_broker_complete(owner, 8, f.session, 1, &binding) == -1);
+  assert(hev_owner_snapshot(owner).broker_pending == 1);
   uint64_t first = f.session;
   int first_fd = f.original_fd;
   assert(inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
@@ -135,21 +139,27 @@ int main(void)
    * that session even with a full input queue; another packet cannot replace
    * it before task cleanup. */
   assert(inject(owner, port, 10002, 1) == HEV_OWNER_INPUT_FAILED);
-  assert(f.conflicts == 1);
+  assert(f.conflicts == 1 && !hev_owner_snapshot(owner).broker_pending);
   assert(inject(owner, port, 10002, 1) == HEV_OWNER_INPUT_FAILED);
   assert(hev_owner_broker_complete(owner, 7, first, 1, &binding) == -1);
   step(owner);
   assert(fcntl(first_fd, F_GETFD) == -1 && errno == EBADF);
   hev_owner_snapshot_t snapshot = hev_owner_snapshot(owner);
   assert(!snapshot.sessions && !snapshot.input_packets && !snapshot.pbufs);
-  assert(snapshot.direct_sent == 0 && snapshot.sockets_closed == 1);
+  assert(snapshot.direct_sent == 0 && snapshot.sockets_closed == 1 && !snapshot.broker_pending);
   assert(inject(owner, port, 10002, 1) == HEV_OWNER_INPUT_ACCEPTED);
   step(owner);
   assert(f.requests == 2 && f.session != first);
+  usleep(10000); /* Complete after an actual pending interval. */
   assert(hev_owner_broker_complete(owner, 7, first, 1, &binding) == -1);
   assert(!hev_owner_broker_complete(owner, 7, f.session, 1, &binding));
   echo(owner, endpoint, f.original_fd);
   assert(f.outputs == 1 && f.returned.uid == 10002);
+  assert(hev_owner_broker_complete(owner, 7, f.session, 1, &binding) == -1);
+  snapshot = hev_owner_snapshot(owner);
+  assert(!snapshot.broker_pending && snapshot.broker_completed == 1);
+  assert(snapshot.broker_wait_ms[2] + snapshot.broker_wait_ms[3] +
+         snapshot.broker_wait_ms[4] + snapshot.broker_wait_ms[5] == 1);
   assert(f.returned.underlay_epoch == 12 && f.returned.network_context == 2);
   uint64_t second = f.session;
   /* Unknown input does not conflict or erase the reliable session UID. */
@@ -184,7 +194,8 @@ int main(void)
   assert(!snapshot.input_packets && snapshot.direct_sent == 4);
   assert(snapshot.sessions_created == snapshot.sessions_closed);
   assert(snapshot.sockets_created == snapshot.sockets_closed);
-  assert(snapshot.lwip_heap_live == 2); /* owner UDP and TCP listeners remain */
+  assert(!snapshot.lwip_heap_live && !snapshot.pcbs && !snapshot.listener_pcb_live);
+  assert(!snapshot.broker_pending && !snapshot.step_session_visits && !snapshot.udp_live);
   assert(!hev_owner_destroy(owner));
   /* The Product owner retires its UDP socket before the shortest VPP UDP
    * FlowEntry timeout. A same-UID packet with the next full-width flow

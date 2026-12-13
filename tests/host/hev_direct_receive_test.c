@@ -67,6 +67,41 @@ static int receive_ready(HevSocks5SessionUDP *session, void *scratch, int *resul
   return status;
 }
 
+/* Exercise the same queue with real, connected IPv4 and IPv6 underlay fds. */
+static void ready_boundaries(HevSocks5SessionUDP *session, struct udp_pcb *pcb,
+                             int peer, unsigned baseline)
+{
+  const unsigned sizes[] = {1, 8, 9, 16};
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  const unsigned budget = 8;
+#else
+  const unsigned budget = 1;
+#endif
+  session->direct_frame_limit = 16;
+  for (unsigned n = 0; n < sizeof(sizes) / sizeof(sizes[0]); ++n) {
+    for (unsigned i = 0; i < sizes[n]; ++i) {
+      struct pbuf *frame = pbuf_alloc(PBUF_RAW, i ? 1 : 0, PBUF_RAM);
+      assert(frame);
+      if (i) *(unsigned char *)frame->payload = (unsigned char)i;
+      pcb->recv(pcb->recv_arg, pcb, frame, &pcb->remote_ip, pcb->remote_port);
+    }
+    for (unsigned left = sizes[n]; left;) {
+      unsigned count = left < budget ? left : budget;
+      assert(hev_socks5_session_udp_direct_send(session) == (int)count);
+      left -= count;
+      assert(session->direct_send_requested == count && (unsigned)session->frames == left);
+    }
+    assert(allocations == baseline);
+    for (unsigned i = 0; i < sizes[n]; ++i) {
+      struct pollfd ready = {.fd = peer, .events = POLLIN};
+      unsigned char value[2];
+      assert(poll(&ready, 1, 1000) == 1);
+      assert(recv(peer, value, sizeof(value), 0) == (i ? 1 : 0));
+      if (i) assert(value[0] == i);
+    }
+  }
+}
+
 static void run(void *unused)
 {
   hev_lwip_context_t context;
@@ -146,6 +181,18 @@ static void run(void *unused)
   assert(!memcmp(sent, "abcdef", 6));
   assert(!session->frames && allocations == baseline);
   assert(hev_socks5_session_udp_direct_send(session) == 0);
+  ready_boundaries(session, pcb, sender, baseline);
+  struct sockaddr_in6 loop6 = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  socklen_t size6 = sizeof(loop6);
+  int peer6 = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+  int ipv4 = session->base.fd;
+  session->base.fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+  assert(peer6 >= 0 && session->base.fd >= 0);
+  assert(!bind(peer6, (struct sockaddr *)&loop6, size6));
+  assert(!getsockname(peer6, (struct sockaddr *)&loop6, &size6));
+  assert(!connect(session->base.fd, (struct sockaddr *)&loop6, size6));
+  ready_boundaries(session, pcb, peer6, baseline);
+  close(peer6); close(session->base.fd); session->base.fd = ipv4;
   /* Datagram send backpressure is deterministic on a bounded local socket
    * pair. This proves the existing sendmsg splice's EAGAIN behavior, not an
    * Android or IP-underlay failure claim. Its retained HEV frame is unchanged. */

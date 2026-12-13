@@ -9,6 +9,7 @@ import android.system.Os;
 import android.util.Log;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -23,6 +24,7 @@ final class VpnSocketBroker implements AutoCloseable {
     private final LocalSocket channel;
     private final VpnService service;
     private final Object authorizationLock = new Object();
+    private final Exchange exchange = new Exchange(VpnSocketBroker::closeReceived, this::sendControl);
     private UnderlayNetworkTracker.Underlay underlay;
     private final long generation;
     private final int ownerIndex;
@@ -79,18 +81,77 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
+    interface Releaser { void close(FileDescriptor[] fds) throws IOException; }
+    interface Sender { void send(byte[] packet) throws IOException; }
+
+    /** The reader owns request and received. Both writers hold authorizationLock
+     * until sendControl returns, so they can share the response buffer. */
+    static final class Exchange {
+        final ByteBuffer request = ByteBuffer.allocate(33).order(ByteOrder.BIG_ENDIAN);
+        private final ByteBuffer response = ByteBuffer.allocate(48).order(ByteOrder.BIG_ENDIAN);
+        private final Releaser releaser;
+        private final Sender sender;
+        FileDescriptor[] received;
+
+        Exchange(Releaser releaser, Sender sender) {
+            this.releaser = releaser;
+            this.sender = sender;
+        }
+
+        void release() throws IOException {
+            FileDescriptor[] owned = received;
+            received = null; // Never retry close, even if the descriptor number is reused.
+            if (owned != null) releaser.close(owned);
+        }
+
+        void reply(long generation, long session, int owner, int error,
+                   long epoch, int context, int flags) throws IOException {
+            release();
+            write(2, generation, session, owner, error, epoch, context, flags);
+        }
+
+        void invalidate(long generation, int owner, long epoch) throws IOException {
+            // A not-yet-authorized request can be waiting for the lock.
+            // Invalidation must not consume its SCM_RIGHTS reference.
+            write(3, generation, 0, owner, 0, epoch, 0, 0);
+        }
+
+        private void write(int operation, long generation, long session, int owner,
+                           int error, long epoch, int context, int flags) throws IOException {
+            response.clear();
+            response.putInt(MAGIC).putInt(operation).putLong(generation).putLong(session)
+                    .putInt(owner).putInt(error).putLong(epoch).putInt(context).putInt(flags);
+            sender.send(response.array());
+        }
+    }
+
+    private long successes, failures, recvNs, protectNs, bindNs, replyNs;
+
+    private void summary(boolean timing) {
+        Log.i(TAG, "s237 broker_summary generation=" + generation + " owner=" + ownerIndex
+                + " success=" + successes + " rejected=" + failures
+                + (timing ? " recv_ns=" + recvNs + " protect_ns=" + protectNs
+                    + " bind_ns=" + bindNs + " reply_ns=" + replyNs : ""));
+    }
+
     private void run() {
         boolean failed = false;
+        boolean timing = false;
         try {
+            boolean detail = Log.isLoggable(TAG, Log.DEBUG);
+            timing = Log.isLoggable("SakamotoBrokerTiming", Log.DEBUG);
+            InputStream input = channel.getInputStream();
+            ByteBuffer message = exchange.request;
             while (!stopping) {
-                byte[] request = new byte[33]; // Detect oversized seqpacket messages.
-                int length = channel.getInputStream().read(request);
-                FileDescriptor[] received = channel.getAncillaryFileDescriptors();
+                long start = timing ? System.nanoTime() : 0;
+                int length = input.read(message.array()); // 33rd byte detects oversized seqpackets.
+                exchange.received = channel.getAncillaryFileDescriptors();
                 try {
+                    if (timing) recvNs += System.nanoTime() - start; // Includes blocking wait.
                     if (length < 0) throw new IOException("native broker channel closed");
-                    if (length != 32 || received == null || received.length != 1)
+                    if (length != 32 || exchange.received == null || exchange.received.length != 1)
                         throw new IOException("invalid socket broker envelope");
-                    ByteBuffer message = ByteBuffer.wrap(request).order(ByteOrder.BIG_ENDIAN);
+                    message.clear();
                     int magic = message.getInt(), operation = message.getInt();
                     long requestGeneration = message.getLong(), session = message.getLong();
                     int owner = message.getInt(), diagnostic = message.getInt();
@@ -107,14 +168,18 @@ final class VpnSocketBroker implements AutoCloseable {
                         if (!stopping && binding != null) {
                             // dup supplies the public integer accessor required by protect(int).
                             // Both this reference and the received SCM_RIGHTS reference close here.
-                            try (ParcelFileDescriptor descriptor = ParcelFileDescriptor.dup(received[0])) {
-                                if (diagnostic == 2) {
-                                    // Actual platform failure on an invalid descriptor; the real
-                                    // socket never becomes eligible for native connect/send.
-                                    error = service.protect(-1) ? 4 : 2;
-                                } else if (!service.protect(descriptor.getFd())) error = 2;
-                                else {
+                            try (ParcelFileDescriptor descriptor = ParcelFileDescriptor.dup(exchange.received[0])) {
+                                boolean protectedSocket;
+                                if (timing) start = System.nanoTime();
+                                try {
+                                    protectedSocket = service.protect(diagnostic == 2 ? -1 : descriptor.getFd());
+                                } finally {
+                                    if (timing) protectNs += System.nanoTime() - start;
+                                }
+                                if (!protectedSocket) error = 2;
+                                else if (diagnostic != 2) {
                                     flags |= 1;
+                                    if (timing) start = System.nanoTime();
                                     try {
                                         if (diagnostic == 3) {
                                             binding.network.bindSocket(new FileDescriptor());
@@ -125,10 +190,14 @@ final class VpnSocketBroker implements AutoCloseable {
                                             error = 0;
                                         }
                                     } catch (IOException | RuntimeException bindFailure) {
+                                        Log.e(TAG, "s237 bind failed", bindFailure);
                                         error = 3;
+                                    } finally {
+                                        if (timing) bindNs += System.nanoTime() - start;
                                     }
                                 }
                             } catch (IOException | RuntimeException authorizationFailure) {
+                                Log.e(TAG, "s237 authorization failed", authorizationFailure);
                                 // A partial authorization never permits native connect/send.
                                 error = 4;
                             }
@@ -138,19 +207,21 @@ final class VpnSocketBroker implements AutoCloseable {
                             context = binding.context;
                             if (context != 0) flags |= 4;
                         }
-                        Log.i(TAG, "s237 broker generation=" + generation + " session=" + session
-                                + " owner=" + owner + " flags=" + flags + " error=" + error
-                                + " epoch=" + epoch + " context=" + context + " diagnostic=" + diagnostic);
-                        // Close received ownership before reporting completion; no descriptor
-                        // remains in Java after the native session becomes eligible to connect.
-                        closeReceived(received);
-                        received = null;
-                        sendControl(ByteBuffer.allocate(48).order(ByteOrder.BIG_ENDIAN)
-                                .putInt(MAGIC).putInt(2).putLong(generation).putLong(session)
-                                .putInt(owner).putInt(error).putLong(epoch).putInt(context).putInt(flags).array());
+                        if (detail || error != 0 || diagnostic != 0 || unknownContext) {
+                            Log.i(TAG, "s237 broker generation=" + generation + " session=" + session
+                                    + " owner=" + owner + " flags=" + flags + " error=" + error
+                                    + " epoch=" + epoch + " context=" + context + " diagnostic=" + diagnostic);
+                        }
+                        // dup is already closed. Release SCM_RIGHTS before native may connect.
+                        if (timing) start = System.nanoTime();
+                        exchange.reply(generation, session, owner, error, epoch, context, flags);
+                        if (timing) replyNs += System.nanoTime() - start;
+                        if (error == 0) successes++;
+                        else failures++;
                     }
+                    if (((successes + failures) & 1023) == 0) summary(timing);
                 } finally {
-                    closeReceived(received);
+                    exchange.release();
                 }
             }
         } catch (IOException | RuntimeException error) {
@@ -159,6 +230,7 @@ final class VpnSocketBroker implements AutoCloseable {
         } finally {
             closeChannel();
             if (failed) reportFailure();
+            if (((successes + failures) & 1023) != 0) summary(timing);
         }
     }
 
@@ -168,10 +240,7 @@ final class VpnSocketBroker implements AutoCloseable {
                 if (stopping) return;
                 underlay = selected;
                 if (invalidatedEpoch != 0) {
-                    sendControl(ByteBuffer.allocate(48).order(ByteOrder.BIG_ENDIAN)
-                            .putInt(MAGIC).putInt(3).putLong(generation).putLong(0)
-                            .putInt(ownerIndex).putInt(0).putLong(invalidatedEpoch)
-                            .putInt(0).putInt(0).array());
+                    exchange.invalidate(generation, ownerIndex, invalidatedEpoch);
                 }
                 Log.i(TAG, "s243 underlay generation=" + generation + " owner=" + ownerIndex
                         + " invalidated=" + invalidatedEpoch
@@ -202,13 +271,18 @@ final class VpnSocketBroker implements AutoCloseable {
         if (!stopping && failureDelivered.compareAndSet(false, true)) failure.run();
     }
 
-    private static void closeReceived(FileDescriptor[] descriptors) {
+    private static void closeReceived(FileDescriptor[] descriptors) throws IOException {
+        ErrnoException failure = null;
         if (descriptors == null) return;
         for (FileDescriptor descriptor : descriptors) {
             if (descriptor == null) continue;
             try { Os.close(descriptor); }
-            catch (ErrnoException error) { Log.e(TAG, "received fd close failed", error); }
+            catch (ErrnoException error) {
+                Log.e(TAG, "received fd close failed", error);
+                failure = error;
+            }
         }
+        if (failure != null) throw new IOException("could not release broker ownership", failure);
     }
 
     void expectStop() { stopping = true; }

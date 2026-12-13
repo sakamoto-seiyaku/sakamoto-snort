@@ -397,6 +397,119 @@ maxlen1024；128槽接收池和身份账本配套调整，reserve仍8。原64记
 扩容档不作为原固定预算batch规格的默认采用验收。原APK/配置/Stopped已恢复，
 见[全部结果与界限](../../docs/testing/2026-10-13_ROOT_NFQUEUE_CAPACITY_TUNING.md)。
 
+## MAX5 ordinary VPN · Pixel 6a
+
+Use a stopped, consented **debug** build on Pixel `28201JEGR0XPAJ`. The test
+fixture needs a root shell for its private network namespace and /proc reads.
+The traffic client runs as Android shell UID 2000 on CPU6, the peer on CPU7;
+the app itself uses ordinary VPN protection. No external peer is required.
+Keep the same rules, DNS, observation settings, network, charging and thermal
+conditions across both arms.
+
+### Build one variable at a time
+
+UDP batch, TCP progress and TCP batch default to **OFF**. For each arm use
+the same setting for the Host artifact, Android native stage and APK assembly.
+For example, with the normal VPP inputs and explicit Android stage directory
+already exported:
+
+```sh
+export SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=ON
+export SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=OFF
+export SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT=OFF
+rtk proxy tools/product/build-host-artifact.sh
+rtk proxy app/android-runtime/scripts/build-debug-apk.sh --stage-only
+rtk proxy app/android-runtime/scripts/build-debug-apk.sh --apk-only
+```
+
+Both builders also accept the corresponding
+`-DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=ON` form (CLI overrides environment).
+For the progress arm, set UDP batch OFF and TCP progress ON; use all OFF for
+scalar. The named cache slots stay bounded. The flags enter the flavor record
+and CMake arguments; builders check the effective CMake cache before publication.
+An APK-only stage missing any of these fields, duplicating it or disagreeing
+with the request must be restaged.
+
+The broker samples log settings at startup. For per-session S237 evidence set
+`log.tag.SakamotoSocketBroker` to `DEBUG` before starting the VPN; for cumulative
+timings set `log.tag.SakamotoBrokerTiming` to `DEBUG`. Use `./dev/adb shell setprop`
+and restore the prior values after diagnosis. `broker_summary` is per owner and
+generation, every 1024 replies and at exit for the remainder. Receive includes
+blocking wait; reply includes received-FD release. Keep both diagnostics off
+for timed A/B runs.
+
+### Collect and compare
+
+Prepare after installing each APK. Use a fresh output directory per run;
+the campaign does not install or switch APKs. Example for one A window set:
+
+```sh
+rtk proxy python3 -B tests/benchmark/pixel_quick.py prepare \
+  --suite ordinary-vpn-v1 --peer 10.251.99.2 --port 40720 --no-profile \
+  --output build-output/max5/prepared-A1
+rtk proxy python3 -B tests/benchmark/max5_vpn_campaign.py \
+  --manifest build-output/max5/prepared-A1/manifest.json --label MAX4v2 \
+  --mode quick --cpu-placement 1,2 --out-dir build-output/max5/A1
+```
+
+Repeat for B1 with the MAX5 APK, then run offline:
+
+```sh
+rtk proxy python3 -B tests/benchmark/max5_vpn_report.py \
+  --baseline build-output/max5/A1 --candidate build-output/max5/B1 \
+  --out-dir build-output/max5/comparison
+rtk proxy python3 -B tests/benchmark/test_max5_vpn_report.py
+```
+
+The offline tests read `../v3-perfmax/vpn-baseline` relative to the repo root
+or `MAX5_VPN_BASELINE` if supplied. Only the archive-specific cases skip when
+those original files are absent.
+
+- **quick**: fresh TCP64, TCP1, TCP-new, UDP 12 kpps and unpaced windows
+  (6 s each), then TCP64 → TCP-new → UDP 12 kpps in one generation, idle,
+  and a cold/warm pair of 16-datagram bursts. **full** uses 20 s main windows,
+  adds paced TCP-new at 100/200 attempts/s, UDP at 8/16/24/32/48/64 kpps,
+  60 s idle, and 3/10/30 s silent bursts. The 30 s case is cold only: the
+  ordinary UDP session expires earlier. A warm window rejects reauthorization.
+- Owner/I/O defaults to `1,2`; use `4,2`, `1,4` or `4,5` only in matched arms.
+  Each lifetime verifies normal stop and the native debt log. The campaign
+  restores the original worker-placement XML (including absence). It refuses
+  preexisting fixture links/routes, owns `mx4host` ↔ `mx4peer`, and places
+  `pref 14000 to 10.251.99.2/32 lookup main` **after** VPN priority 13000.
+  Peer reset/query run inside the namespace. A valid window needs matching
+  UID/tuple progress, TUN and HEV deltas, and independent peer receipts.
+- Run **ABBA + BAAB** for formal comparisons. Repeat `--baseline` and
+  `--candidate` in acquisition order within each arm. `report.md` and
+  `report.json` use paired ratios, per-window limits and nearest-rank burst
+  p99 across repetitions. Probe latencies are histogram upper bounds; null
+  means no successful sample or overflow. UDP delivery divides distinct
+  receipts by offered payloads; goodput uses distinct peer bytes and actual
+  client elapsed time. Pacing misses above 1% fail the rate comparison.
+  Capacity misses disqualify tracked CPS. CPU uses same-task tick deltas;
+  TCP64 RSS peak is sampled during client time, never a lifetime maximum.
+- The campaign exits nonzero for invalid windows and retains raw evidence.
+  Report exit 1 means a failed gate; 2 means open evidence (including power,
+  scheduler wakeups and thermal/long-run checks that require separate
+  measurements). The measured-window verdict is shown separately. A lost ADB
+  response is recovered from the same remote result, not by replaying load.
+  On interrupted cleanup inspect `campaign.json`, `placement-before.json`,
+  `peer-supervisor.log` and `peer-cleanup.txt` before restarting.
+
+### Helper compatibility
+
+`tcp-new` still sends a 24-byte echo and has one 1 s timeout from the attempt
+start. `tcp_{connect,send,echo}_timeouts` partition that total by outstanding
+stage. Connect timing ends at SO_ERROR success; echo timing starts after
+the full write. Both add p50/p95/p99 upper bounds in µs. The per-interval
+arrays use 1 s bins (last possibly partial); inflight at deadline equals
+cancelled, not timed out.
+
+Only `udp-burst` takes `[FIXED_SOURCE_PORT_BASE [SILENCE_MS]]` after the
+original required arguments. Silence is inside MS and defaults to 300 ms.
+Example: `client 10.251.99.2 40720 7 udp-burst 4600 1 16 24000 3000`.
+The existing paced UDP shape remains
+`client 10.251.99.2 40720 7 udp-fixed 20000 4 16 25000 1 12000 1`.
+
 ## Ordinary VPN UDP ready-send experiment
 
 `SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=ON` selects bounded `sendmmsg`

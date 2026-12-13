@@ -72,6 +72,17 @@ typedef struct {
   uint64_t input_accepted, input_rejected, input_copy_calls, input_copy_bytes;
   uint64_t output_accepted, output_rejected;
   uint64_t sessions_created, sessions_closed, sockets_created, sockets_closed;
+  /* Active transport slots exclude retired TCP records. PCB states are
+   * inner TCP states; detached overlaps LAST_ACK/CLOSING/TIME_WAIT. */
+  uint32_t sessions_live, sessions_peak, udp_live, broker_pending, broker_peak;
+  uint32_t tcp_connecting, tcp_established, tcp_half_closed, tcp_detached;
+  uint32_t tcp_last_ack, tcp_time_wait, tcp_closing;
+  uint32_t tcp_pcb_live, udp_pcb_live, listener_pcb_live;
+  uint32_t tcp_fin_unsent, tcp_fin_unacked, closing_sessions;
+  uint64_t session_reject_tcp, session_reject_udp, pcb_reject_tcp, pcb_reject_udp;
+  uint64_t step_session_visits, step_local_visits, step_closing_visits;
+  uint64_t broker_wait_ms[6]; /* completed: <1, <5, <20, <100, <500, >=500 */
+  uint64_t tcp_return_deferrals;
   uint64_t direct_sent, direct_received, broker_requested, broker_completed;
   uint64_t udp_send_calls, udp_send_requested, udp_send_datagrams;
   uint64_t udp_send_partial, udp_send_blocked, udp_send_max;
@@ -91,6 +102,8 @@ typedef struct {
   uint64_t tcp_resume_rounds[8], tcp_resume_idle[8];
   uint64_t scheduler_io_polls, scheduler_io_events;
   uint32_t sessions, input_packets, pbufs, pbuf_peak;
+  uint32_t pool_live, ram_live, ref_live;
+  size_t lwip_heap_live, lwip_heap_bytes, lwip_heap_peak_bytes;
   uint32_t local_udp_sessions, local_udp_peak;
   uint32_t local_tcp_sessions, local_tcp_peak, local_tcp_pending, local_tcp_outputs;
   uint32_t local_tcp_pending_peak, local_tcp_output_peak;

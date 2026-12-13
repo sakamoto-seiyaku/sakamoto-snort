@@ -88,11 +88,54 @@ err_t hev_lwip_tcp_input_guard(struct tcp_pcb *pcb)
 }
 #endif
 
+/* The pinned pbuf flags use 0x01..0x20. Only standalone FINs are
+ * reclassified; a segment referencing ring data never gets this credit.
+ * The pbuf stays on lwIP's real queues until final free, including RTO. */
+enum { FIN_ONLY = 0x40, FIN_SUBMITTED = 0x80 };
+
+int hev_lwip_fin_only(const struct tcp_pcb *pcb)
+{
+  /* FIN_ONLY identifies tcp_enqueue_flags(TCP_FIN), never a FIN piggybacked
+   * on payload. Also exclude any other outstanding segment or receive data. */
+  const struct tcp_seg *seg = pcb->unacked ? pcb->unacked : pcb->unsent;
+#if TCP_QUEUE_OOSEQ
+  if (pcb->ooseq) return 0;
+#endif
+  return pcb->state == LAST_ACK && (pcb->flags & TF_RXCLOSED) && !pcb->poll &&
+         !pcb->refused_data && tcp_sndbuf(pcb) == TCP_SND_BUF &&
+         !(pcb->unacked && pcb->unsent) && seg && !seg->next && !seg->len &&
+         (seg->p->flags & FIN_ONLY) && (TCPH_FLAGS(seg->tcphdr) & TCP_FIN);
+}
+
+void hev_lwip_fin_queued(struct pbuf *p)
+{
+  if (!current->max_closing_pcbs) return;
+  if (current->fin_pbufs >= current->max_closing_pcbs) abort();
+  p->flags |= FIN_ONLY;
+  ++current->fin_pbufs;
+}
+
+void hev_lwip_fin_submitted(struct pbuf *p)
+{
+  if ((p->flags & (FIN_ONLY | FIN_SUBMITTED)) == FIN_ONLY) {
+    p->flags |= FIN_SUBMITTED;
+    ++current->fin_submitted;
+  }
+}
+
+void hev_lwip_fin_requeued(struct pbuf *p)
+{
+  if (p->flags & FIN_SUBMITTED) {
+    p->flags &= ~FIN_SUBMITTED;
+    --current->fin_submitted;
+  }
+}
+
 void *hev_lwip_pbuf_allocate(unsigned kind, size_t size)
 {
   void *object;
   assert(current && kind < HEV_LWIP_PBUF_KINDS);
-  if (current->pbufs >= current->max_pbufs) {
+  if (current->pbufs - current->fin_pbufs >= current->max_pbufs) {
     if (current->resource_failure)
       current->resource_failure(current->resource_opaque, HEV_LWIP_RESOURCE_PBUF);
     return NULL;
@@ -119,6 +162,11 @@ void hev_lwip_pbuf_deallocate(void *object, unsigned kind)
 {
   assert(current && object && kind < HEV_LWIP_PBUF_KINDS);
   assert(current->pbufs && current->pbuf_live[kind]);
+  const struct pbuf *p = object;
+  if (kind == HEV_LWIP_PBUF_RAM && (p->flags & FIN_ONLY)) {
+    --current->fin_pbufs;
+    if (p->flags & FIN_SUBMITTED) --current->fin_submitted;
+  }
   ++current->pbuf_frees[kind];
   --current->pbuf_live[kind];
   --current->pbufs;
@@ -139,7 +187,14 @@ int hev_lwip_pcb_admit(unsigned type)
 {
   if (!is_pcb(type)) return 1;
   if (!current) abort();
-  if (current->pcbs < current->max_pcbs) return 1;
+  /* Reserve retirement capacity before accepting a SYN, never at FIN
+   * (where allocation failure could otherwise strand an active slot).
+   * UDP cannot consume these tickets and retired TCP cannot consume UDP. */
+  if (current->pcbs - current->detached < current->max_pcbs &&
+      (type != MEMP_TCP_PCB || !current->max_closing_pcbs ||
+       current->tcp_count < current->max_closing_pcbs)) return 1;
+  if (type == MEMP_UDP_PCB) ++current->pcb_reject_udp;
+  else ++current->pcb_reject_tcp;
   if (current->resource_failure)
     current->resource_failure(current->resource_opaque, HEV_LWIP_RESOURCE_PCB);
   return 0;
@@ -154,7 +209,9 @@ void hev_lwip_pcb_allocated(unsigned type, void *object)
       current->resource_failure(current->resource_opaque, HEV_LWIP_RESOURCE_PCB_ALLOCATION);
     return;
   }
-  if (current->pcbs >= current->max_pcbs) abort();
+  if (current->pcbs - current->detached >= current->max_pcbs) abort();
+  if (type == MEMP_TCP_PCB) ++current->tcp_count;
+  if (type == MEMP_UDP_PCB) ++current->udp_count;
   ++current->pcb_allocations;
   if (++current->pcbs > current->pcb_peak) current->pcb_peak = current->pcbs;
 }
@@ -163,6 +220,8 @@ void hev_lwip_pcb_freed(unsigned type, void *object)
 {
   if (!is_pcb(type) || !object) return;
   if (!current || !current->pcbs) abort();
+  if (type == MEMP_TCP_PCB) --current->tcp_count;
+  if (type == MEMP_UDP_PCB) --current->udp_count;
   --current->pcbs;
   ++current->pcb_frees;
 }

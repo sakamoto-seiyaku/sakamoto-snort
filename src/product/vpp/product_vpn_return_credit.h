@@ -15,6 +15,9 @@ typedef struct {
   uint64_t generation;
   uint32_t capacity;
   uint32_t in_use;
+  uint32_t peak;
+  uint64_t empty_transitions;
+  uint64_t recoveries;
 } product_vpn_return_credit_t;
 
 _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0),
@@ -24,6 +27,13 @@ static inline uint32_t product_vpn_return_credit_used(
   const product_vpn_return_credit_t *credit)
 { return __atomic_load_n(&credit->in_use, __ATOMIC_ACQUIRE); }
 
+static inline uint32_t product_vpn_return_credit_available(
+  const product_vpn_return_credit_t *credit, uint64_t generation)
+{
+  if (!generation || generation != credit->generation) return 0;
+  return credit->capacity - product_vpn_return_credit_used(credit);
+}
+
 /* Called under the lifecycle barrier, never over a live generation. */
 static inline int product_vpn_return_credit_init(
   product_vpn_return_credit_t *credit, uint64_t generation, uint32_t capacity)
@@ -31,16 +41,20 @@ static inline int product_vpn_return_credit_init(
   if (!generation || !capacity || product_vpn_return_credit_used(credit)) return -1;
   credit->generation = generation;
   credit->capacity = capacity;
+  credit->peak = 0;
+  credit->empty_transitions = credit->recoveries = 0;
   return 0;
 }
 
 static inline int product_vpn_return_credit_take(
   product_vpn_return_credit_t *credit, uint64_t generation)
 {
-  if (generation != credit->generation || !generation ||
-      product_vpn_return_credit_used(credit) >= credit->capacity) return 0;
-  /* Single producer: a concurrent free can only make more room. */
-  __atomic_fetch_add(&credit->in_use, 1, __ATOMIC_RELAXED);
+  if (!product_vpn_return_credit_available(credit, generation)) return 0;
+  /* Single producer: a concurrent free can only make more room. Count edges
+   * at the RMW, not from a later sample or repeated failed attempts. */
+  uint32_t used = __atomic_add_fetch(&credit->in_use, 1, __ATOMIC_RELAXED);
+  if (used > credit->peak) credit->peak = used;
+  if (used == credit->capacity) ++credit->empty_transitions;
   return 1;
 }
 
@@ -48,7 +62,11 @@ static inline int product_vpn_return_credit_release(
   product_vpn_return_credit_t *credit, uint64_t generation)
 {
   if (!generation || generation != credit->generation) return -1;
-  if (!__atomic_fetch_sub(&credit->in_use, 1, __ATOMIC_RELEASE)) abort();
+  uint32_t previous = __atomic_fetch_sub(&credit->in_use, 1, __ATOMIC_RELEASE);
+  if (!previous) abort();
+  /* Either the origin or a producer rolling back admission can free. */
+  if (previous == credit->capacity)
+    __atomic_fetch_add(&credit->recoveries, 1, __ATOMIC_RELAXED);
   return 0;
 }
 #endif

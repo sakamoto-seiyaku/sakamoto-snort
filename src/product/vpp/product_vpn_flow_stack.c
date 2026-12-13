@@ -29,6 +29,7 @@ typedef struct {
   uint64_t ready_delay_ns, ready_delay_max_ns, ready_delay_over_1ms;
   uint64_t step_ns, step_max_ns, step_over_1ms;
   uint32_t index;
+  unsigned high_input;
   uint8_t *local_message;
   size_t local_capacity, local_length;
   uint64_t local_session;
@@ -50,10 +51,15 @@ static u32 active_owner_count(void) { return product_packet_graph_worker_count()
 static product_vpn_flow_stack_config_t limits = {
   .max_sessions = 256, .max_input_packets = 1024, .max_pbufs = 8192,
   .max_pcbs = 258, .max_sockets = 256,
+  /* 200 passive closes/s for two MSLs plus the active population.
+   * Tickets are not preallocated PCBs, task stacks or payload buffers. */
+  .max_closing_pcbs = 24576,
   .max_packet_bytes = SAKAMOTO_PRODUCT_VPN_TUN_MTU,
   .task_stack_bytes = 32768,
   .broker_timeout_ms = 2500, .idle_timeout_ms = 60000,
 };
+static const product_vpn_flow_stack_return_available_fn return_available =
+  product_vpn_tun_return_available;
 extern vlib_node_registration_t product_vpn_flow_stack_input_node;
 
 static u64 clock_ns(void)
@@ -75,12 +81,14 @@ static void schedule(vlib_main_t *vm)
   vlib_node_set_interrupt_pending(vm, product_vpn_flow_stack_input_node.index);
 }
 
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 static u64 clock_ms(void)
 {
   struct timespec time;
   if (clock_gettime(CLOCK_MONOTONIC, &time)) abort();
   return (u64)time.tv_sec * 1000 + time.tv_nsec / 1000000;
 }
+#endif
 
 static void arm_timer(product_vpn_stack_owner_t *owner, int timeout_ms)
 {
@@ -240,6 +248,7 @@ static int start_owner(uint64_t generation, u32 index)
   }
   owner->index = index;
   owner->generation = generation;
+  owner->high_input = 0;
   owner->broker.fd = -1;
   owner->timer_fd = -1;
   owner->reactor_file = owner->timer_file = owner->broker_file = ~0U;
@@ -249,6 +258,7 @@ static int start_owner(uint64_t generation, u32 index)
 #endif
   config.generation = generation;
   config.owner_index = index;
+  config.return_available = return_available;
   config.output = output; config.broker = request; config.trace = trace; config.opaque = owner;
   config.local_udp = local_udp; config.local_close = local_close;
   config.local_tcp_done=local_tcp_done;config.local_tcp_output=local_tcp_output;
@@ -498,6 +508,16 @@ int product_vpn_flow_stack_driver_dns_authorize(vlib_main_t *vm, uint64_t genera
   return product_vpn_socket_broker_request(&owner->broker, generation, cookie | (UINT64_C(1) << 63), fd);
 }
 
+static u32 driver_quanta(product_vpn_stack_owner_t *owner)
+{
+  if (active_owner_count() != 1 || __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE))
+    return 8;
+  /* Use the previous turn's published depth, without a second HEV snapshot. */
+  if (owner->snapshot.input_packets >= 768) owner->high_input = 1;
+  else if (owner->snapshot.input_packets < 512) owner->high_input = 0;
+  return owner->high_input ? 16 : 8;
+}
+
 VLIB_NODE_FN(product_vpn_flow_stack_input_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -515,11 +535,11 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     if (delay > owner->ready_delay_max_ns) owner->ready_delay_max_ns = delay;
     if (delay > 1000000) ++owner->ready_delay_over_1ms;
   }
-  owner->snapshot = product_vpn_flow_stack_snapshot(owner->stack);
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (owner->hold_until_ms && !__atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) {
     u64 now = clock_ms();
     if (now < owner->hold_until_ms) {
+      owner->snapshot = product_vpn_flow_stack_snapshot(owner->stack);
       arm_timer(owner, (int)(owner->hold_until_ms - now));
       return 0; /* Diagnostic gate, not an OS sleep or a substitute queue. */
     }
@@ -532,6 +552,7 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     __atomic_store_n(&owner->stop_requested, 1, __ATOMIC_RELEASE);
   }
   if (__atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) {
+    owner->snapshot = product_vpn_flow_stack_snapshot(owner->stack);
     if (owner->snapshot.running)
       fprintf(stderr, "s237 event=quiesce_begin generation=%llu owner=%u thread=%u sessions=%u inputs=%u pbufs=%u sent=%llu outputs=%llu\n",
         (unsigned long long)owner->generation, owner->index, vm->thread_index, owner->snapshot.sessions,
@@ -543,7 +564,8 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
   owner->output_node = node;
   owner->output_next = 0; /* product-vpn-flow-stack-input -> product-packet-admit */
   u64 step_started = clock_ns();
-  product_vpn_flow_stack_step_result_t result = product_vpn_flow_stack_step(owner->stack, 8, 200);
+  product_vpn_flow_stack_step_result_t result =
+    product_vpn_flow_stack_step(owner->stack, driver_quanta(owner), 200);
   if(!owner->stop_requested)local_tcp_drain(owner);
   u64 step_elapsed = clock_ns() - step_started;
   owner->step_ns += step_elapsed;
@@ -648,6 +670,28 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
   vlib_cli_output(vm, "flow_stack.limits owner=%u sessions=%u pcbs=%u sockets=%u packets=%u pbufs=%u live_resize=0",
     index, limits.max_sessions, limits.max_pcbs, limits.max_sockets,
     limits.max_input_packets, limits.max_pbufs);
+  vlib_cli_output(vm, "flow_stack.lifecycle owner=%u sessions_live=%u sessions_created=%llu sessions_closed=%llu sessions_peak=%u udp_live=%u broker_pending=%u broker_peak=%u",
+    index, s->sessions_live, (unsigned long long)s->sessions_created,
+    (unsigned long long)s->sessions_closed, s->sessions_peak, s->udp_live, s->broker_pending, s->broker_peak);
+  vlib_cli_output(vm, "flow_stack.broker_wait_histogram owner=%u lt1_ms=%llu lt5_ms=%llu lt20_ms=%llu lt100_ms=%llu lt500_ms=%llu ge500_ms=%llu",
+    index, (unsigned long long)s->broker_wait_ms[0], (unsigned long long)s->broker_wait_ms[1],
+    (unsigned long long)s->broker_wait_ms[2], (unsigned long long)s->broker_wait_ms[3],
+    (unsigned long long)s->broker_wait_ms[4], (unsigned long long)s->broker_wait_ms[5]);
+  vlib_cli_output(vm, "flow_stack.tcp_state owner=%u tcp_connecting=%u tcp_established=%u tcp_half_closed=%u tcp_detached=%u tcp_last_ack=%u tcp_time_wait=%u tcp_closing=%u tcp_fin_unsent=%u tcp_fin_unacked=%u",
+    index, s->tcp_connecting, s->tcp_established, s->tcp_half_closed, s->tcp_detached,
+    s->tcp_last_ack, s->tcp_time_wait, s->tcp_closing, s->tcp_fin_unsent, s->tcp_fin_unacked);
+  vlib_cli_output(vm, "flow_stack.memory owner=%u pool_live=%u ram_live=%u ref_live=%u lwip_heap_live=%llu lwip_heap_bytes=%llu lwip_heap_peak_bytes=%llu",
+    index, s->pool_live, s->ram_live, s->ref_live, (unsigned long long)s->lwip_heap_live,
+    (unsigned long long)s->lwip_heap_bytes, (unsigned long long)s->lwip_heap_peak_bytes);
+  vlib_cli_output(vm, "flow_stack.pcb owner=%u tcp_pcb_live=%u udp_pcb_live=%u listener_pcb_live=%u max_closing_pcbs=%u total_pcb_limit=%u total_pbuf_limit=%u",
+    index, s->tcp_pcb_live, s->udp_pcb_live, s->listener_pcb_live, limits.max_closing_pcbs,
+    limits.max_pcbs + limits.max_closing_pcbs, limits.max_pbufs + limits.max_closing_pcbs);
+  vlib_cli_output(vm, "flow_stack.admission owner=%u session_reject_tcp=%llu session_reject_udp=%llu pcb_reject_tcp=%llu pcb_reject_udp=%llu",
+    index, (unsigned long long)s->session_reject_tcp, (unsigned long long)s->session_reject_udp,
+    (unsigned long long)s->pcb_reject_tcp, (unsigned long long)s->pcb_reject_udp);
+  vlib_cli_output(vm, "flow_stack.work owner=%u step_session_visits=%llu step_local_visits=%llu step_closing_visits=%llu closing_sessions=%u tcp_return_deferrals=%llu",
+    index, (unsigned long long)s->step_session_visits, (unsigned long long)s->step_local_visits,
+    (unsigned long long)s->step_closing_visits, s->closing_sessions, (unsigned long long)s->tcp_return_deferrals);
   vlib_cli_output(vm, "flow_stack.resources owner=%u pcbs=%u pcb_peak=%u pcb_allocations=%llu pcb_frees=%llu sockets=%u socket_peak=%u input_pbufs=%u pbuf_peak=%u",
     index, s->pcbs, s->pcb_peak, (unsigned long long)s->pcb_allocations,
     (unsigned long long)s->pcb_frees, s->sockets, s->socket_peak, s->input_pbufs, s->pbuf_peak);

@@ -1130,14 +1130,35 @@ product_handoff_credit_reserve (product_packet_graph_main_t *graph,
   return 0;
 }
 
-static void
+static u32
 product_handoff_credit_release (product_packet_graph_main_t *graph,
                                 u16 target_worker)
 {
-  clib_atomic_fetch_add_relax (&graph->handoff_credits[target_worker], 1);
+  u32 previous = clib_atomic_fetch_add_relax (&graph->handoff_credits[target_worker], 1);
   clib_atomic_fetch_sub_relax (&graph->lifecycle_handoffs, 1);
   PRODUCT_EVIDENCE_SUB (handoff_credit_debt, 1);
+  return previous;
 }
+
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+static void
+product_primary_credit_dequeued (product_packet_graph_main_t *graph, u16 owner)
+{
+  u32 previous = product_handoff_credit_release (graph, owner);
+  if (graph->owner_count != 1 ||
+      graph->adapter_kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN)
+    return;
+
+  u32 capacity = graph->primary_credit_limit;
+  u32 watermark = product_vpn_tun_primary_watermark (capacity);
+  u32 updated = previous + 1;
+  /* Full is the last possible edge before the owner goes idle. The
+   * exchange consumes an arm only once, even if both edges are reached. */
+  if ((previous < watermark && updated >= watermark) ||
+      (updated && updated == capacity))
+    product_vpn_tun_primary_recovered (graph->generation);
+}
+#endif
 
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 /*
@@ -1845,7 +1866,7 @@ VLIB_NODE_FN (product_packet_policy_node)
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT)
         {
-          product_handoff_credit_release (graph, metadata.expected_owner);
+          product_primary_credit_dequeued (graph, metadata.expected_owner);
           metadata.state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
           product_metadata_store (buffer, &metadata);
           clib_atomic_fetch_add_relax (&graph->primary_received, 1);
@@ -2524,7 +2545,7 @@ typedef struct
   u32 indices[PRODUCT_PACKET_BATCH_SIZE];
   product_packet_completion_frame_t completion[PRODUCT_PACKET_BATCH_SIZE];
   u8 free_native[PRODUCT_PACKET_BATCH_SIZE], valid_tun[PRODUCT_PACKET_BATCH_SIZE];
-  u32 count;
+  u32 count, return_count;
 } product_origin_reclaim_t;
 
 static void
@@ -2574,7 +2595,7 @@ product_origin_reclaim_flush (vlib_main_t *vm, product_origin_reclaim_t *batch)
           clib_atomic_load_acq_n (&graph->lifecycle_obligations),
           clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
     }
-  batch->count = 0;
+  batch->count = batch->return_count = 0;
 }
 #endif
 VLIB_NODE_FN (product_packet_origin_completion_node)
@@ -2586,7 +2607,7 @@ VLIB_NODE_FN (product_packet_origin_completion_node)
   (void) graph;
   vlib_buffer_t *buffers[PRODUCT_PACKET_BATCH_SIZE];
   product_origin_reclaim_t reclaim;
-  reclaim.count = 0;
+  reclaim.count = reclaim.return_count = 0;
   product_packet_batch_counters (vm)->origin_frames++;
   product_packet_batch_counters (vm)->origin_vectors += frame->n_vectors;
 #endif
@@ -2654,7 +2675,15 @@ VLIB_NODE_FN (product_packet_origin_completion_node)
       reclaim.completion[at] = completion;
       reclaim.free_native[at] = !root_buffer_returned;
       reclaim.valid_tun[at] = valid_tun_completion;
-      if (reclaim.count == PRODUCT_PACKET_BATCH_SIZE)
+      /* Sample every 16 returns, even with interleaved originals. Under
+       * pressure free the completed prefix before doing more TUN writes. */
+      enum { return_window = PRODUCT_PACKET_BATCH_SIZE / 4 };
+      int returned = valid_tun_completion && completion.obligation.packet_id;
+      if (returned) ++reclaim.return_count;
+      if (reclaim.count == PRODUCT_PACKET_BATCH_SIZE ||
+          (returned && reclaim.return_count % return_window == 0 &&
+           product_vpn_tun_return_available (completion.obligation.packet_id - 1,
+                                             completion.obligation.queue_generation) < return_window))
         product_origin_reclaim_flush (vm, &reclaim);
 #else
       if (!root_buffer_returned)
@@ -2905,6 +2934,27 @@ product_packet_graph_handoff_credits (void)
 #endif
   return PRODUCT_GRAPH_HANDOFF_CREDITS;
 }
+
+uint32_t
+product_packet_graph_primary_credit_available (uint32_t owner, uint64_t generation)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  if (!generation || !clib_atomic_load_acq_n (&graph->accepting) ||
+      !clib_atomic_load_acq_n (&graph->enabled) || graph->generation != generation ||
+      owner >= graph->owner_count)
+    return 0;
+  return clib_atomic_load_acq_n (&graph->handoff_credits[owner]);
+}
+
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+int
+product_packet_graph_primary_zero_configured (uint64_t generation)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  return clib_atomic_load_acq_n (&graph->accepting) && graph->generation == generation &&
+    graph->adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN && !graph->primary_credit_limit;
+}
+#endif
 
 uint32_t
 product_packet_graph_enabled (void)

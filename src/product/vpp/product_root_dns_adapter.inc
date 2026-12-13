@@ -12,8 +12,11 @@
 #include "product_root_dns_tcp_mark.h"
 #include "product_dns_tls.h"
 #include "product_dns_bootstrap.h"
+#include "product_vpn_return_stamp.h"
 
 #define ROOT_DNS_REPLIES 128U
+#define ROOT_DNS_REPLY_WORDS (ROOT_DNS_REPLIES / 64U)
+_Static_assert (ROOT_DNS_REPLIES % 64U == 0, "VPN DNS index must cover every reply");
 #define ROOT_DNS_WATCHES (PRODUCT_DNS_PROXY_SOCKETS + PRODUCT_ROOT_DNS_TCP_CLIENTS + 2U)
 #define ROOT_DNS_TCP_BINDINGS 128U
 typedef struct {
@@ -56,6 +59,9 @@ typedef struct {
   u32 owner, replies, high_water_replies, last_error;
   u8 ready, stopping, profile;
   root_dns_reply_t *vpn_reply;
+  /* One bucket per TUN stamp, one bit per independent DNS reply slot.
+   * A stamp can be reused while earlier native frees await owner export. */
+  u64 vpn_token_slot_to_reply[PRODUCT_VPN_RETURN_STAMP_SLOTS][ROOT_DNS_REPLY_WORDS];
   vpn_dns_tcp_delivery_t vpn_tcp[128];
   u8 vpn_message[SAKAMOTO_PRODUCT_VPN_TUN_MTU];
   root_dns_binding_t vpn_bindings[PRODUCT_DNS_PROXY_SOCKETS], current_binding;
@@ -473,6 +479,23 @@ static void root_dns_return_fence (root_dns_owner_t *owner, const product_dns_ob
   product_dns_generated_return (&product_packet_graph_main.dns_requests[owner->owner], &query, root_dns_now (owner->vm));
 }
 
+static inline u64 *root_dns_vpn_bucket (root_dns_owner_t *owner, u64 token)
+{
+  return owner->vpn_token_slot_to_reply[token & (PRODUCT_VPN_RETURN_STAMP_SLOTS - 1)];
+}
+
+/* Only the FlowOwner writes membership. Retire exactly this slot, never
+ * another version of the same stamp. Pending reaches zero last, including
+ * on synchronous graph rejection (no completion/free will follow). */
+static void root_dns_vpn_retire (root_dns_owner_t *owner, root_dns_reply_t *reply)
+{
+  unsigned slot = reply - owner->reply;
+  u64 *bucket = root_dns_vpn_bucket (owner, reply->obligation.token);
+  __atomic_store_n (&reply->state, 0, __ATOMIC_RELEASE);
+  __atomic_fetch_and (&bucket[slot / 64], ~(UINT64_C (1) << (slot % 64)), __ATOMIC_RELEASE);
+  __atomic_fetch_sub (&owner->replies, 1, __ATOMIC_RELEASE);
+}
+
 static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
   const uint8_t *message, size_t length)
 {
@@ -539,7 +562,7 @@ static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
       __atomic_load_n (&owner->reply[slot].state, __ATOMIC_ACQUIRE); ++slot) ;
     if (slot == ROOT_DNS_REPLIES) { ++owner->reply_rejected; return 0; }
     root_dns_reply_t *reply = &owner->reply[slot];
-    memset (reply, 0, sizeof (*reply));
+    reply->tcp_message = 0;
     reply->record = root_dns_record (owner, event);
     reply->record.output_bytes = length;
     reply->record.query_token = event->input.token;
@@ -551,8 +574,6 @@ static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
     reply->record.return_provenance = PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN;
     reply->record.return_packet_uid = event->input.context.packet.uid_known
       ? event->input.context.packet.uid : UINT32_MAX;
-    __atomic_add_fetch (&owner->replies, 1, __ATOMIC_RELAXED);
-    if (owner->replies > owner->high_water_replies) owner->high_water_replies = owner->replies;
     owner->vpn_reply = reply;
     product_vpn_flow_stack_transport_t binding = {
       .underlay_epoch = owner->current_binding.epoch, .network_context = owner->current_binding.context,
@@ -560,9 +581,9 @@ static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
     int result = product_vpn_flow_stack_driver_local_reply_context (owner->vm, owner->generation,
       event->input.identity.transport_session, message, length, &binding);
     owner->vpn_reply = NULL;
-    if (result || !reply->state) {
-      __atomic_store_n (&reply->state, 0, __ATOMIC_RELEASE);
-      __atomic_fetch_sub (&owner->replies, 1, __ATOMIC_RELAXED);
+    u8 state = __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE);
+    if (result || !state) {
+      if (state == 1) root_dns_vpn_retire (owner, reply);
       owner->last_reply_token = 0; ++owner->reply_rejected; return 0;
     }
     ++owner->reply_admitted; return 1;
@@ -1026,7 +1047,7 @@ static void vpn_dns_tcp_finish(root_dns_owner_t *owner,vpn_dns_tcp_delivery_t *m
 }
 static void root_dns_vpn_reclaim (root_dns_owner_t *owner)
 {
-  if (owner->profile != 2) return;
+  if (owner->profile != 2 || !__atomic_load_n (&owner->replies, __ATOMIC_ACQUIRE)) return;
   for (unsigned i = 0; i < ROOT_DNS_REPLIES; ++i) {
     root_dns_reply_t *reply = &owner->reply[i];
     if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 3) continue;
@@ -1052,8 +1073,7 @@ static void root_dns_vpn_reclaim (root_dns_owner_t *owner)
         vpn_dns_tcp_finish(owner,message);
       }
     } else { product_observation_dns(owner->vm,&reply->record);++owner->returned; }
-    __atomic_fetch_sub (&owner->replies, 1, __ATOMIC_RELAXED);
-    __atomic_store_n (&reply->state, 0, __ATOMIC_RELEASE);
+    root_dns_vpn_retire (owner, reply);
   }
 }
 void product_root_dns_adapter_expire (vlib_main_t *vm, uint64_t now)
@@ -1363,16 +1383,32 @@ unavailable:
   return 1;
 }
 
+static inline int root_dns_vpn_identity (const root_dns_owner_t *owner,
+  const product_adapter_obligation_t *obligation)
+{
+  return obligation->kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN &&
+    obligation->queue_generation == owner->generation &&
+    obligation->packet_id == owner->owner + 1 && obligation->token;
+}
+
 static root_dns_reply_t *root_dns_return (root_dns_owner_t *owner, u32 buffer,
   const product_adapter_obligation_t *obligation)
 {
   if (owner->profile == 2) {
-    if (obligation->kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ||
-        obligation->queue_generation != owner->generation || obligation->packet_id != owner->owner + 1) return NULL;
-    for (unsigned i = 0; i < ROOT_DNS_REPLIES; ++i) {
-      root_dns_reply_t *reply = &owner->reply[i];
-      if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) &&
-          reply->buffer == buffer && reply->obligation.token == obligation->token) return reply;
+    if (!root_dns_vpn_identity (owner, obligation) ||
+        !__atomic_load_n (&owner->replies, __ATOMIC_ACQUIRE)) return NULL;
+    const u64 *bucket = root_dns_vpn_bucket (owner, obligation->token);
+    for (unsigned word = 0; word < ROOT_DNS_REPLY_WORDS; ++word) {
+      u64 candidates = __atomic_load_n (&bucket[word], __ATOMIC_ACQUIRE);
+      for (; candidates; candidates &= candidates - 1) {
+        root_dns_reply_t *reply = &owner->reply[word * 64 + __builtin_ctzll (candidates)];
+        /* An unrelated return can sample a retiring bit during slot reuse.
+         * Only a live full-token match owns access to the observation. */
+        if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n (&reply->buffer, __ATOMIC_RELAXED) == buffer &&
+            __atomic_load_n (&reply->obligation.token, __ATOMIC_RELAXED) == obligation->token)
+          return reply;
+      }
     }
     return NULL;
   }
@@ -1392,7 +1428,7 @@ static void root_dns_return_policy (vlib_main_t *vm, u32 buffer, const product_p
   product_buffer_platform_metadata_t saved;
   memcpy (&saved, vlib_get_buffer (vm, buffer)->opaque, sizeof (saved));
   root_dns_reply_t *reply = root_dns_return (owner, buffer, &saved.obligation);
-  if (!reply || reply->state != 1) return;
+  if (!reply || __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 1) return;
   reply->record.return_policy_generation = evaluation->generation;
   reply->record.return_policy_revision = evaluation->revision;
   reply->record.return_policy_hash = evaluation->snapshot_hash;
@@ -1408,16 +1444,27 @@ void product_root_dns_vpn_return_admit (vlib_main_t *vm, uint32_t buffer,
   if (index >= root_dns_owner_count) return;
   root_dns_owner_t *owner = &root_dns_owners[index];
   root_dns_reply_t *reply = owner->vpn_reply;
-  if (!reply || owner->profile != 2) return;
-  reply->buffer = buffer; reply->obligation = *obligation;
-  if(reply->tcp_message) {
-    ++owner->vpn_tcp[reply->tcp_message-1].packets;
-    __atomic_add_fetch(&owner->replies,1,__ATOMIC_RELAXED);
-    if(owner->replies>owner->high_water_replies)owner->high_water_replies=owner->replies;
-  }
+  if (!reply || owner->profile != 2 || !root_dns_vpn_identity (owner, obligation) ||
+      __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE)) return;
+  __atomic_store_n (&reply->buffer, buffer, __ATOMIC_RELAXED);
+  __atomic_store_n (&reply->obligation.token, obligation->token, __ATOMIC_RELAXED);
+  reply->obligation.queue_generation = obligation->queue_generation;
+  reply->obligation.packet_id = obligation->packet_id;
+  reply->obligation.kind = obligation->kind;
+  reply->obligation.origin_worker = obligation->origin_worker;
+  reply->obligation.origin_lane = obligation->origin_lane;
+  if (reply->tcp_message) ++owner->vpn_tcp[reply->tcp_message - 1].packets;
   reply->record.return_token = obligation->token;
   reply->record.return_packet_uid = (platform->availability & PRODUCT_PLATFORM_UID_KNOWN) ? platform->uid : UINT32_MAX;
   owner->last_reply_token = obligation->token;
+  /* Both UDP and TCP publish here, before graph submission. The graph
+   * handoff orders these stores before the I/O worker's first count load;
+   * state=1 commits the initialized reply, membership and pending count. */
+  unsigned slot = reply - owner->reply;
+  u64 *bucket = root_dns_vpn_bucket (owner, obligation->token);
+  __atomic_fetch_or (&bucket[slot / 64], UINT64_C (1) << (slot % 64), __ATOMIC_RELEASE);
+  u32 pending = __atomic_add_fetch (&owner->replies, 1, __ATOMIC_RELEASE);
+  if (pending > owner->high_water_replies) owner->high_water_replies = pending;
   __atomic_store_n (&reply->state, 1, __ATOMIC_RELEASE);
 }
 int product_root_dns_vpn_return_known (vlib_main_t *vm, uint32_t buffer)
@@ -1428,15 +1475,26 @@ int product_root_dns_vpn_return_known (vlib_main_t *vm, uint32_t buffer)
   memcpy (&saved, vlib_get_buffer (vm, buffer)->opaque, sizeof (saved));
   return root_dns_return (&root_dns_owners[index], buffer, &saved.obligation) != NULL;
 }
+static inline root_dns_reply_t *root_dns_vpn_completion_reply (u32 buffer,
+  const product_packet_completion_frame_t *completion, u8 expected)
+{
+  unsigned index = completion->obligation.packet_id - 1;
+  if (index >= root_dns_owner_count || root_dns_owners[index].profile != 2 ||
+      (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE)) return NULL;
+  root_dns_reply_t *reply = root_dns_return (&root_dns_owners[index], buffer, &completion->obligation);
+  /* A late callback could have matched state 3 just before owner reuse.
+   * Recheck the token after acquiring the phase we intend to advance. */
+  if (!reply || __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != expected ||
+      __atomic_load_n (&reply->obligation.token, __ATOMIC_RELAXED) != completion->obligation.token)
+    return NULL;
+  return reply;
+}
 void product_root_dns_vpn_reply_complete (vlib_main_t *vm, uint32_t buffer,
   const product_packet_completion_frame_t *completion, uint8_t delivery)
 {
-  unsigned index = completion->obligation.packet_id - 1;
-  if (index >= root_dns_owner_count || root_dns_owners[index].profile != 2) return;
-  root_dns_reply_t *reply = root_dns_return (&root_dns_owners[index], buffer, &completion->obligation);
-  if (!reply || __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 1 ||
-      (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE)) return;
   (void) vm;
+  root_dns_reply_t *reply = root_dns_vpn_completion_reply (buffer, completion, 1);
+  if (!reply) return;
   reply->record.stage = 4;
   reply->record.direction = reply->record.packet_direction = PRODUCT_PACKET_DIRECTION_INPUT;
   reply->record.delivery = delivery;
@@ -1446,12 +1504,9 @@ void product_root_dns_vpn_reply_freed (vlib_main_t *vm, uint32_t buffer,
   const product_packet_completion_frame_t *completion)
 {
   (void) vm;
-  unsigned index = completion->obligation.packet_id - 1;
-  if (index >= root_dns_owner_count || root_dns_owners[index].profile != 2) return;
-  root_dns_owner_t *owner = &root_dns_owners[index];
-  root_dns_reply_t *reply = root_dns_return (owner, buffer, &completion->obligation);
-  if (!reply || (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE)) return;
-  if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 2) return;
+  root_dns_reply_t *reply = root_dns_vpn_completion_reply (buffer, completion, 2);
+  if (!reply) return;
+  root_dns_owner_t *owner = &root_dns_owners[completion->obligation.packet_id - 1];
   __atomic_store_n (&reply->state, 3, __ATOMIC_RELEASE);
   vlib_node_set_interrupt_pending (owner->vm, product_root_dns_node.index);
 }
@@ -1519,7 +1574,19 @@ int product_root_dns_vpn_tcp_output(vlib_main_t *vm,uint64_t generation,uint64_t
   if(owner->generation!=generation || owner->profile!=2)return 0;
   if(!begin) {
     root_dns_reply_t *reply=owner->vpn_reply;owner->vpn_reply=NULL;
-    if(reply && !reply->state)memset(reply,0,sizeof(*reply));
+    /* HEV's end callback has no submit result. A graph rejection releases
+     * the stamp synchronously; a successful native free publishes state 3
+     * BEFORE releasing it. Read state after the stamp's acquire, not before. */
+    u64 incarnation;
+    if (reply && reply->tcp_message && __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) == 1 &&
+        !product_vpn_tun_return_incarnation (generation, reply->obligation.token, &incarnation) &&
+        __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) == 1) {
+      vpn_dns_tcp_delivery_t *message = &owner->vpn_tcp[reply->tcp_message - 1];
+      --message->packets;
+      root_dns_vpn_retire (owner, reply);
+      owner->last_reply_token = 0;
+      vpn_dns_tcp_finish (owner, message);
+    }
     return 1;
   }
   if(owner->stopping || owner->vpn_reply)return 0;
@@ -1527,9 +1594,10 @@ int product_root_dns_vpn_tcp_output(vlib_main_t *vm,uint64_t generation,uint64_t
   for(message=0;message<128;++message)
     if(owner->vpn_tcp[message].active && owner->vpn_tcp[message].session==session && owner->vpn_tcp[message].token==token)break;
   if(message==128)return 0;
-  for(slot=0;slot<ROOT_DNS_REPLIES && owner->reply[slot].state;++slot) ;
+  for (slot = 0; slot < ROOT_DNS_REPLIES &&
+       __atomic_load_n (&owner->reply[slot].state, __ATOMIC_ACQUIRE); ++slot) ;
   if(slot==ROOT_DNS_REPLIES)return 0;
-  root_dns_reply_t *reply=&owner->reply[slot];memset(reply,0,sizeof(*reply));
+  root_dns_reply_t *reply=&owner->reply[slot];
   reply->record=owner->vpn_tcp[message].record;reply->tcp_message=message+1;
   owner->vpn_reply=reply;return 1;
 }

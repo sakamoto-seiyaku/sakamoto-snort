@@ -47,6 +47,13 @@ typedef struct {
    * neither a packet map nor a retained VPP/FlowEntry pointer. */
   const struct tcp_pcb *tcp_output_pcb;
   err_t (*tcp_input_guard)(void *opaque, struct tcp_pcb *pcb);
+  struct tcp_pcb *(*tcp_lookup)(void *opaque, u16_t remote_port, u16_t local_port);
+  void (*tcp_transition)(struct tcp_pcb *pcb);
+  /* The owner schedules retired records; lwIP retains both segment queues
+   * and the actual RTO/backoff operation. */
+  int (*tcp_fin_schedule)(struct tcp_pcb *pcb);
+  void (*tcp_fin_drain)(void *opaque, void (*rexmit)(struct tcp_pcb *pcb));
+  uint64_t fin_retry_attempts, fin_retry_deferred, fin_retry_submitted;
   void *tcp_opaque;
 #endif
 #if LWIP_IPV6
@@ -70,6 +77,9 @@ typedef struct {
 #endif
   uint32_t max_pbufs, pbufs, pbuf_peak;
   uint32_t max_pcbs, pcbs, pcb_peak;
+  uint32_t tcp_count, udp_count, detached, max_closing_pcbs;
+  uint32_t fin_pbufs, fin_submitted;
+  uint64_t pcb_reject_tcp, pcb_reject_udp;
   uint64_t pcb_allocations, pcb_frees;
   void (*resource_failure)(void *opaque, unsigned resource);
   void *resource_opaque;
@@ -84,7 +94,8 @@ typedef struct {
 
 void hev_lwip_context_init(hev_lwip_context_t *context);
 hev_lwip_context_t *hev_lwip_context_bind(hev_lwip_context_t *context);
-hev_lwip_context_t *hev_lwip_context_current(void);
+/* Pure, not const: bind/restore invalidates the lookup. */
+hev_lwip_context_t *hev_lwip_context_current(void) __attribute__((pure));
 u16_t *hev_lwip_udp_port(void);
 u16_t *hev_lwip_ip_id(void);
 u8_t *hev_lwip_netif_num(void);
@@ -98,6 +109,10 @@ void hev_lwip_pcb_allocated(unsigned type, void *object);
 void hev_lwip_pcb_freed(unsigned type, void *object);
 #if LWIP_TCP
 err_t hev_lwip_tcp_input_guard(struct tcp_pcb *pcb);
+int hev_lwip_fin_only(const struct tcp_pcb *pcb);
+void hev_lwip_fin_queued(struct pbuf *p);
+void hev_lwip_fin_submitted(struct pbuf *p);
+void hev_lwip_fin_requeued(struct pbuf *p);
 #endif
 
 #endif

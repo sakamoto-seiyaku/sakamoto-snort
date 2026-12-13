@@ -82,7 +82,7 @@ static int local_tcp_step(owner_session_t *s)
   local_tcp_t *c=s->local_tcp;
   int runnable=0;
   local_tcp_output_t *o=local_tcp_first(s);
-  if(o && s->tcp_accepted && !c->fin) {
+  if(o && s->tcp_accepted) {
     size_t count=o->length-o->written;
     if(count>tcp_sndbuf(s->pcb))count=tcp_sndbuf(s->pcb);
     if(count>16384)count=16384;
@@ -102,9 +102,16 @@ static int local_tcp_step(owner_session_t *s)
   int pending=0;
   for(unsigned i=0;i<HEV_OWNER_LOCAL_TCP_PENDING;++i)
     if(s->owner->local_outputs[i].session==s->id)pending=1;
-  if(c->eof && !pending && !c->used && !c->fin) {
-    /* FIN is transport state; the ext-arg keeps identity until final PCB death. */
-    if(tcp_close(s->pcb)==ERR_OK)c->fin=1;
+  if(c->eof && !pending && !c->used && !s->closing) {
+    /* Every frame has been acknowledged. No DNS object or client slot
+     * needs to wait for the final transport ACK. */
+    if(tcp_shutdown(s->pcb,0,1)==ERR_OK) {
+      (void)tcp_shutdown(s->pcb,1,0);
+      tcp_arg(s->pcb,NULL);tcp_recv(s->pcb,NULL);tcp_sent(s->pcb,NULL);
+      close_session(s,"local_tcp_detached");
+      retire_tcp(s);
+      return 0;
+    }
   }
   if(c->eof && !pending && c->used && (c->used<2 || c->used<(size_t)(((unsigned)c->input[0]<<8)|c->input[1])+2))
     close_session(s,"local_tcp_partial_fin");
@@ -121,7 +128,11 @@ int hev_owner_local_tcp_next(hev_owner_t *owner,uint64_t generation,uint64_t *se
   uint64_t *token,uint8_t *message,size_t capacity,size_t *length)
 {
   owner_scope_t scope;
-  if(!owner || generation!=owner->config.generation || !session || !token || !message || !length || enter(owner,&scope))return -1;
+  if(!owner || generation!=owner->config.generation || !session || !token || !message || !length)return -1;
+  /* No mutable protocol or scheduler access on the empty drain path. */
+  if(owner->bound && pthread_equal(owner->thread,pthread_self()) && !owner->entered &&
+     !owner->local_tcp)return 0;
+  if(enter(owner,&scope))return -1;
   int result=0;
   local_tcp_output_t *free_output=NULL;
   for(unsigned i=0;i<HEV_OWNER_LOCAL_TCP_PENDING;++i)
@@ -129,7 +140,7 @@ int hev_owner_local_tcp_next(hev_owner_t *owner,uint64_t generation,uint64_t *se
   /* Choose the next ready session by its stable owner-local identity. A
    * busy stream cannot repeatedly take slots freed by another stream. */
   owner_session_t *next=NULL,*wrapped=NULL;
-  for(owner_session_t *s=owner->sessions;s;s=s->next) {
+  for(owner_session_t *s=owner->local_tcp;s;s=s->local_next) {
     if(!s->local_tcp || s->closing || !owner->stats.running)continue;
     local_tcp_t *c=s->local_tcp;
     if(c->used<2)continue;
@@ -166,8 +177,7 @@ int hev_owner_local_tcp_reply(hev_owner_t *owner,uint64_t generation,uint64_t se
   owner_scope_t scope;
   if(!owner || generation!=owner->config.generation || !message || length>65535 || enter(owner,&scope))return -1;
   int result=-1;
-  owner_session_t *client=owner->sessions;
-  while(client && client->id!=session)client=client->next;
+  owner_session_t *client=find_session(owner,session);
   if(!client || !client->local_tcp || client->closing) {leave(owner,&scope);return -1;}
   for(unsigned i=0;i<HEV_OWNER_LOCAL_TCP_PENDING;++i) {
     local_tcp_output_t *o=&owner->local_outputs[i];

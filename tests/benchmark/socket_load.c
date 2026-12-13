@@ -175,7 +175,9 @@ static int server(const char *ip, int port) {
   return 0;
 }
 
-typedef struct { int fd, connected, sent, received; uint64_t since; header h, reply; } client_conn;
+typedef struct { int fd, connected, sent, received; uint64_t since, sent_at; header h, reply; } client_conn;
+typedef struct { uint64_t samples, hist[HIST]; } histogram;
+#define INTERVALS 60 /* One second per bin through the maximum client duration. */
 typedef struct { pthread_barrier_t ready, start; uint64_t begin, end; } paced_clock;
 typedef struct {
   int index, threads, flows, mode, id, port, fixed_port_base, fixed_port_stride, offered_rate, burst_size, tcp_latency_probes; const char *ip; uint64_t begin, end;
@@ -184,10 +186,28 @@ typedef struct {
   uint64_t tcp_download_connections, tcp_probe_connections, tcp_download_streams_with_data;
   uint64_t offered_packets, probe_requests, pacing_cursor, pacing_scheduled, pacing_missed, pacing_capacity_missed;
   uint64_t pacing_behind_events, pacing_max_behind_ns;
-  uint64_t samples, hist[HIST], burst_ns, first_reply_ns, last_reply_ns;
+  uint64_t burst_ns, first_reply_ns, last_reply_ns;
+  int silence_ms;
+  histogram latency;
+  histogram *connect, *echo; /* Allocated only for tcp-new. */
+  uint64_t connect_timeouts, send_timeouts, echo_timeouts;
+  uint64_t opened[INTERVALS], done[INTERVALS];
   paced_clock *clock;
 } worker;
-static void latency(worker *w, uint64_t ns) { uint64_t bucket = ns / 100000; if (bucket >= HIST) bucket = HIST - 1; w->hist[bucket]++; w->samples++; }
+static void record_latency(histogram *h, uint64_t ns) {
+  uint64_t bucket = ns / 100000;
+  if (bucket >= HIST) bucket = HIST - 1;
+  h->hist[bucket]++;
+  h->samples++;
+}
+static void merge(histogram *sum, const histogram *h) {
+  sum->samples += h->samples;
+  for (int i = 0; i < HIST; i++) sum->hist[i] += h->hist[i];
+}
+/* Keep events settled in the last epoll turn in the last scheduled bin. */
+static unsigned interval(const worker *w, uint64_t at) {
+  return (unsigned)(((at < w->end ? at : w->end - 1) - w->begin) / 1000000000);
+}
 static void pacing_start(worker *w) {
   if (!w->offered_rate) return;
   pthread_barrier_wait(&w->clock->ready);
@@ -237,6 +257,7 @@ static void udp_wait(int probe, uint64_t deadline) {
 }
 static void open_conn(worker *w, int ep, client_conn *c, int i, int probe) {
   memset(c, 0, sizeof(*c)); c->fd = sock(SOCK_STREAM); w->attempts++; c->since = now_ns();
+  if (w->mode == 1) w->opened[interval(w, c->since)]++;
   if (c->fd < 0) { w->errors++; return; }
   int one = 1; setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   if (w->fixed_port_base) {
@@ -279,6 +300,7 @@ static void *tcp_worker(void *arg) {
         if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) failed = 1;
         else {
           s->connected = 1;
+          if (w->mode == 1) record_latency(w->connect, now_ns() - s->since);
           if (w->mode == 0) {
             if (probe) w->tcp_probe_connections++;
             else w->tcp_download_connections++;
@@ -287,7 +309,10 @@ static void *tcp_worker(void *arg) {
       if (!failed && s->sent < (int)sizeof(header)) {
         ssize_t b = send(s->fd, (char *)&s->h + s->sent, sizeof(header) - (size_t)s->sent, MSG_NOSIGNAL);
         if (b > 0) s->sent += (int)b; else if (errno != EAGAIN && errno != EINTR) failed = 1;
-        if (s->sent == (int)sizeof(header)) modify(ep, s->fd, EPOLLIN | EPOLLRDHUP, i);
+        if (s->sent == (int)sizeof(header)) {
+          if (w->mode == 1) s->sent_at = now_ns();
+          modify(ep, s->fd, EPOLLIN | EPOLLRDHUP, i);
+        }
       }
       if (!failed && s->sent == (int)sizeof(header) && (events[j].events & EPOLLIN)) {
         ssize_t b = recv(s->fd, w->mode == 0 && !probe ? (void *)data : (char *)&s->reply + s->received,
@@ -296,8 +321,15 @@ static void *tcp_worker(void *arg) {
           if (w->mode == 0 && !probe) { w->bytes += (uint64_t)b; if (!s->received) { s->received = 1; w->tcp_download_streams_with_data++; } }
           else { s->received += (int)b; if (s->received == (int)sizeof(header)) {
             if (memcmp(&s->reply, &s->h, sizeof(header))) failed = 1;
-            else { latency(w, now_ns() - s->since); if (!probe) { w->completed++; w->bytes += sizeof(header); finish = 1; }
-              else { s->received = 0; next_probe = now_ns() + 20000000; } }
+            else {
+              uint64_t at = now_ns();
+              record_latency(&w->latency, at - s->since);
+              if (!probe) {
+                record_latency(w->echo, at - s->sent_at);
+                w->done[interval(w, at)]++;
+                w->completed++; w->bytes += sizeof(header); finish = 1;
+              } else { s->received = 0; next_probe = now_ns() + 20000000; }
+            }
           } }
         } else if (!b || (errno != EAGAIN && errno != EINTR)) failed = 1;
       }
@@ -313,6 +345,11 @@ static void *tcp_worker(void *arg) {
       client_conn *s = &c[i]; int probe = w->mode == 0 && i == w->flows;
       if (s->fd < 0) { if (w->mode == 1 && !w->offered_rate) open_conn(w, ep, s, i, 0); continue; }
       if ((w->mode == 1 || probe || !s->connected) && now - s->since > 1000000000 && (!probe || !next_probe)) {
+        if (w->mode == 1) {
+          if (!s->connected) w->connect_timeouts++;
+          else if (s->sent < (int)sizeof(header)) w->send_timeouts++;
+          else w->echo_timeouts++;
+        }
         epoll_ctl(ep, EPOLL_CTL_DEL, s->fd, NULL); close(s->fd); s->fd = -1; w->timeouts++;
         if (w->mode == 1 && !w->offered_rate) open_conn(w, ep, s, i, 0);
       } else if (probe && next_probe && now >= next_probe) {
@@ -344,7 +381,9 @@ static void *burst_worker(void *arg) {
     messages[i].msg_hdr = (struct msghdr){.msg_name = &to[i], .msg_namelen = sizeof(to[i]),
                                           .msg_iov = &io[i], .msg_iovlen = 1};
   }
-  usleep(300000);
+  uint64_t wake = now_ns() + (uint64_t)w->silence_ms * 1000000;
+  while (!stopped && now_ns() < wake) udp_wait(-1, wake);
+  if (stopped || now_ns() >= w->end) { close(fd); return NULL; }
   w->burst_ns = now_ns();
   w->offered_packets = 16;
   int n = sendmmsg(fd, messages, 16, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -352,7 +391,7 @@ static void *burst_worker(void *arg) {
   w->bytes = w->packets * sizeof(data[0]);
   w->errors = 16 - w->packets;
   unsigned seen = 0;
-  while (!stopped && w->samples < w->packets && now_ns() < w->end) {
+  while (!stopped && w->latency.samples < w->packets && now_ns() < w->end) {
     udp_wait(fd, w->end);
     header reply;
     struct sockaddr_in from;
@@ -368,11 +407,11 @@ static void *burst_worker(void *arg) {
       break;
     }
     seen |= 1u << seq;
-    if (!w->samples) w->first_reply_ns = at;
+    if (!w->latency.samples) w->first_reply_ns = at;
     w->last_reply_ns = at;
-    latency(w, at - w->burst_ns);
+    record_latency(&w->latency, at - w->burst_ns);
   }
-  w->timeouts = w->packets - w->samples;
+  w->timeouts = w->packets - w->latency.samples;
   close(fd);
   while (!stopped && now_ns() < w->end) udp_wait(-1, w->end);
   return NULL;
@@ -445,7 +484,7 @@ static void *udp_worker(void *arg) {
     }
     uint64_t now = now_ns();
     if (probe_since) { header reply; ssize_t b = recv(probe, &reply, sizeof(reply), MSG_DONTWAIT);
-      if (b == sizeof(reply) && ntohl(reply.magic) == MAGIC && ntohl(reply.op) == 'P' && ntohl(reply.id) == (unsigned)w->id && ntohl(reply.size) == sizeof(reply) && be64toh(reply.seq) == probe_since) { latency(w, now_ns() - probe_since); probe_since = 0; }
+      if (b == sizeof(reply) && ntohl(reply.magic) == MAGIC && ntohl(reply.op) == 'P' && ntohl(reply.id) == (unsigned)w->id && ntohl(reply.size) == sizeof(reply) && be64toh(reply.seq) == probe_since) { record_latency(&w->latency, now_ns() - probe_since); probe_since = 0; }
       else if (now - probe_since > 1000000000) { w->timeouts++; probe_since = 0; }
     }
     if (!probe_since && now >= next_probe) { header h = message(w->id, 'P', now, sizeof(header));
@@ -465,7 +504,7 @@ static void *udp_worker(void *arg) {
   free(used); free(fds); close(probe); return NULL;
 }
 /* Nearest rank; the last bucket is unbounded, never a latency estimate. */
-static void percentile(const worker *w, unsigned rank) {
+static void percentile(const histogram *w, unsigned rank) {
   uint64_t target = (w->samples * rank + 99) / 100, cumulative = 0;
   for (int i = 0; target && i < HIST - 1; ++i) {
     cumulative += w->hist[i];
@@ -474,15 +513,29 @@ static void percentile(const worker *w, unsigned rank) {
   printf("null");
 }
 
+static void phase(const char *name, const histogram *h) {
+  printf(",\"tcp_%s_samples\":%"PRIu64",\"tcp_%s_overflow_samples\":%"PRIu64,
+         name, h->samples, name, h->hist[HIST - 1]);
+  printf(",\"tcp_%s_p50_upper_us\":", name); percentile(h, 50);
+  printf(",\"tcp_%s_p95_upper_us\":", name); percentile(h, 95);
+  printf(",\"tcp_%s_p99_upper_us\":", name); percentile(h, 99);
+}
+static void intervals(const char *name, const uint64_t *values, int ms) {
+  printf(",\"tcp_%s_per_interval\":[", name);
+  for (int i = 0; i * 1000 < ms; ++i) printf("%s%"PRIu64, i ? "," : "", values[i]);
+  printf("]");
+}
+
 static int client(int argc, char **argv) {
-  if (argc < 9 || argc > 14) { fprintf(stderr, "client IP PORT CASE_ID tcp-fixed|tcp-new|udp-fixed|udp-new|udp-burst MS THREADS FLOWS_PER_THREAD [FIXED_SOURCE_PORT_BASE [FIXED_SOURCE_PORT_STRIDE [OFFERED_RATE [UDP_BURST_SIZE [TCP_LATENCY_PROBES]]]]]\n"); return 2; }
+  if (argc < 9 || argc > 14) { fprintf(stderr, "client IP PORT CASE_ID tcp-fixed|tcp-new|udp-fixed|udp-new|udp-burst MS THREADS FLOWS_PER_THREAD [FIXED_SOURCE_PORT_BASE [FIXED_SOURCE_PORT_STRIDE [OFFERED_RATE [UDP_BURST_SIZE [TCP_LATENCY_PROBES]]]]]\nudp-burst only: ... MS 1 16 [FIXED_SOURCE_PORT_BASE [SILENCE_MS]]\n"); return 2; }
   const char *names[] = {"tcp-fixed", "tcp-new", "udp-fixed", "udp-new", "udp-burst"}; int mode = -1;
   for (int i = 0; i < 5; i++) if (!strcmp(argv[5], names[i])) mode = i;
   if (mode < 0) return 2;
   int port = number(argv[3], 1024, 65472), id = number(argv[4], 0, CASES - 1), ms = number(argv[6], 100, 60000);
   int threads = number(argv[7], 1, 8), flows = number(argv[8], 1, mode == 2 ? 2048 : 256);
-  if (mode == 4 && (threads != 1 || flows != 16 || ms < 1000 || argc > 10)) return 2;
-  int fixed_port_stride = argc >= 11 ? number(argv[10], 1, 16) : 1;
+  if (mode == 4 && (threads != 1 || flows != 16 || ms < 1000 || argc > 11)) return 2;
+  int silence_ms = mode == 4 && argc == 11 ? number(argv[10], 0, ms - 1) : 300;
+  int fixed_port_stride = mode != 4 && argc >= 11 ? number(argv[10], 1, 16) : 1;
   int fixed_port_base = argc >= 10 ? number(argv[9], 0, 65535 - (threads * flows + threads - 1) * fixed_port_stride) : 0;
   int offered_rate = argc >= 12 ? number(argv[11], 0, 1000000) : 0;
   int burst_size = argc >= 13 ? number(argv[12], 1, threads * 16) : 1;
@@ -494,11 +547,28 @@ static int client(int argc, char **argv) {
   if (burst_size > 1 && (!offered_rate || mode != 2)) { fprintf(stderr, "UDP_BURST_SIZE requires paced udp-fixed\n"); return 2; }
   address(argv[2], port); signal(SIGPIPE, SIG_IGN);
   worker *w = calloc((size_t)threads, sizeof(*w)); pthread_t ids[8]; if (!w) die("calloc");
+  histogram *phases = NULL;
+  if (mode == 1) {
+    phases = calloc(2 * ((size_t)threads + 1), sizeof(*phases));
+    if (!phases) die("TCP phase histograms");
+  }
   struct rusage before, after; getrusage(RUSAGE_SELF, &before); uint64_t begin = now_ns(), end = begin + (uint64_t)ms * 1000000, setup_begin = begin, pacing_setup_ns = 0;
   paced_clock clock;
   if (offered_rate && (pthread_barrier_init(&clock.ready, NULL, (unsigned)threads + 1)
                        || pthread_barrier_init(&clock.start, NULL, (unsigned)threads + 1))) die("pacing barrier");
-  for (int i = 0; i < threads; i++) { w[i] = (worker){.index=i,.threads=threads,.flows=flows,.mode=mode,.id=id,.port=port,.fixed_port_base=fixed_port_base,.fixed_port_stride=fixed_port_stride,.offered_rate=offered_rate,.burst_size=burst_size,.tcp_latency_probes=tcp_latency_probes,.ip=argv[2],.begin=begin,.end=end,.clock=offered_rate ? &clock : NULL}; if (pthread_create(&ids[i], NULL, mode < 2 ? tcp_worker : mode == 4 ? burst_worker : udp_worker, &w[i])) die("pthread_create"); }
+  for (int i = 0; i < threads; i++) {
+    w[i] = (worker){.index=i, .threads=threads, .flows=flows, .mode=mode, .id=id, .port=port,
+                    .fixed_port_base=fixed_port_base, .fixed_port_stride=fixed_port_stride,
+                    .offered_rate=offered_rate, .burst_size=burst_size, .silence_ms=silence_ms,
+                    .tcp_latency_probes=tcp_latency_probes, .ip=argv[2], .begin=begin, .end=end,
+                    .clock=offered_rate ? &clock : NULL};
+    if (phases) {
+      w[i].connect = &phases[2 * i];
+      w[i].echo = &phases[2 * i + 1];
+    }
+    if (pthread_create(&ids[i], NULL, mode < 2 ? tcp_worker : mode == 4 ? burst_worker : udp_worker,
+                       &w[i])) die("pthread_create");
+  }
   if (offered_rate) {
     pthread_barrier_wait(&clock.ready);
     begin = clock.begin = now_ns(); end = clock.end = begin + (uint64_t)ms * 1000000;
@@ -506,19 +576,46 @@ static int client(int argc, char **argv) {
     pthread_barrier_wait(&clock.start);
   }
   worker sum = {0};
+  if (phases) {
+    sum.connect = &phases[2 * threads];
+    sum.echo = &phases[2 * threads + 1];
+  }
   for (int i = 0; i < threads; i++) { pthread_join(ids[i], NULL);
-    sum.bytes+=w[i].bytes; sum.packets+=w[i].packets; sum.attempts+=w[i].attempts; sum.completed+=w[i].completed; sum.errors+=w[i].errors; sum.timeouts+=w[i].timeouts; sum.cancelled+=w[i].cancelled; sum.tuples+=w[i].tuples; sum.samples+=w[i].samples; sum.exhausted+=w[i].exhausted;
+    sum.bytes+=w[i].bytes; sum.packets+=w[i].packets; sum.attempts+=w[i].attempts; sum.completed+=w[i].completed; sum.errors+=w[i].errors; sum.timeouts+=w[i].timeouts; sum.cancelled+=w[i].cancelled; sum.tuples+=w[i].tuples; sum.exhausted+=w[i].exhausted;
     sum.tcp_download_streams_with_data+=w[i].tcp_download_streams_with_data; sum.tcp_download_connections+=w[i].tcp_download_connections; sum.tcp_probe_connections+=w[i].tcp_probe_connections;
     sum.offered_packets+=w[i].offered_packets; sum.probe_requests+=w[i].probe_requests; sum.pacing_scheduled+=w[i].pacing_scheduled; sum.pacing_missed+=w[i].pacing_missed; sum.pacing_capacity_missed+=w[i].pacing_capacity_missed; sum.pacing_behind_events+=w[i].pacing_behind_events;
     if (w[i].pacing_max_behind_ns > sum.pacing_max_behind_ns) sum.pacing_max_behind_ns = w[i].pacing_max_behind_ns;
-    for (int j=0;j<HIST;j++) sum.hist[j]+=w[i].hist[j]; }
+    merge(&sum.latency, &w[i].latency);
+    if (mode == 1) {
+      merge(sum.connect, w[i].connect);
+      merge(sum.echo, w[i].echo);
+      sum.connect_timeouts += w[i].connect_timeouts;
+      sum.send_timeouts += w[i].send_timeouts;
+      sum.echo_timeouts += w[i].echo_timeouts;
+      for (int j = 0; j < INTERVALS; j++) {
+        sum.opened[j] += w[i].opened[j];
+        sum.done[j] += w[i].done[j];
+      }
+    }
+  }
   uint64_t finished = now_ns(); getrusage(RUSAGE_SELF, &after);
   if (offered_rate) { pthread_barrier_destroy(&clock.ready); pthread_barrier_destroy(&clock.start); }
   double cpu = (after.ru_utime.tv_sec-before.ru_utime.tv_sec)+(after.ru_utime.tv_usec-before.ru_utime.tv_usec)/1e6+(after.ru_stime.tv_sec-before.ru_stime.tv_sec)+(after.ru_stime.tv_usec-before.ru_stime.tv_usec)/1e6;
-  printf("{\"case\":\"%s\",\"case_id\":%d,\"pid\":%d,\"uid\":%d,\"start_monotonic_ns\":%"PRIu64",\"end_monotonic_ns\":%"PRIu64",\"requested_ms\":%d,\"threads\":%d,\"flows_per_thread\":%d,\"bytes\":%"PRIu64",\"packets\":%"PRIu64",\"attempts\":%"PRIu64",\"completed\":%"PRIu64",\"errors\":%"PRIu64",\"timeouts\":%"PRIu64",\"cancelled_at_deadline\":%"PRIu64",\"input_unique_udp_tuples\":%"PRIu64",\"tuple_space_exhausted\":%"PRIu64",\"latency_samples\":%"PRIu64",\"latency_overflow_samples\":%"PRIu64",\"p99_upper_us\":",names[mode],id,getpid(),getuid(),begin,finished,ms,threads,flows,sum.bytes,sum.packets,sum.attempts,sum.completed,sum.errors,sum.timeouts,sum.cancelled,sum.tuples,sum.exhausted,sum.samples,sum.hist[HIST-1]);
-  percentile(&sum, 99);
-  printf(",\"p50_upper_us\":"); percentile(&sum, 50);
-  printf(",\"p95_upper_us\":"); percentile(&sum, 95);
+  printf("{\"case\":\"%s\",\"case_id\":%d,\"pid\":%d,\"uid\":%d,\"start_monotonic_ns\":%"PRIu64",\"end_monotonic_ns\":%"PRIu64",\"requested_ms\":%d,\"threads\":%d,\"flows_per_thread\":%d,\"bytes\":%"PRIu64",\"packets\":%"PRIu64",\"attempts\":%"PRIu64",\"completed\":%"PRIu64",\"errors\":%"PRIu64",\"timeouts\":%"PRIu64",\"cancelled_at_deadline\":%"PRIu64",\"input_unique_udp_tuples\":%"PRIu64",\"tuple_space_exhausted\":%"PRIu64",\"latency_samples\":%"PRIu64",\"latency_overflow_samples\":%"PRIu64",\"p99_upper_us\":",names[mode],id,getpid(),getuid(),begin,finished,ms,threads,flows,sum.bytes,sum.packets,sum.attempts,sum.completed,sum.errors,sum.timeouts,sum.cancelled,sum.tuples,sum.exhausted,sum.latency.samples,sum.latency.hist[HIST-1]);
+  percentile(&sum.latency, 99);
+  printf(",\"p50_upper_us\":"); percentile(&sum.latency, 50);
+  printf(",\"p95_upper_us\":"); percentile(&sum.latency, 95);
+  if (mode == 1) {
+    printf(",\"tcp_connect_timeouts\":%"PRIu64",\"tcp_send_timeouts\":%"PRIu64
+           ",\"tcp_echo_timeouts\":%"PRIu64",\"tcp_inflight_at_deadline\":%"PRIu64,
+           sum.connect_timeouts, sum.send_timeouts, sum.echo_timeouts, sum.cancelled);
+    phase("connect", sum.connect);
+    phase("echo", sum.echo);
+    intervals("attempts", sum.opened, ms);
+    intervals("completed", sum.done, ms);
+    free(phases);
+  }
+  if (mode == 4) printf(",\"silence_ms\":%d", silence_ms);
   if (mode == 4)
     printf(",\"burst_ns\":%"PRIu64",\"first_reply_ns\":%"PRIu64",\"last_reply_ns\":%"PRIu64,
            w[0].burst_ns, w[0].first_reply_ns, w[0].last_reply_ns);

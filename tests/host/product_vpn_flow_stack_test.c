@@ -160,6 +160,8 @@ int main(int argc, char **argv)
     assert(fixture.session == transport.session && fixture.fd == 0);
     product_vpn_flow_stack_snapshot_t before = product_vpn_flow_stack_snapshot(stack);
     assert(!before.sockets_created && !before.broker_requested && !before.direct_sent);
+    assert(before.udp_live == 1 && before.udp_pcb_live == 1 && before.sessions_peak == 1);
+    assert(before.listener_pcb_live == 2 && !before.tcp_pcb_live);
     uint8_t reply = 42;
     assert(product_vpn_flow_stack_local_udp_reply(stack, 8, fixture.session, &reply, 1) < 0);
     assert(!product_vpn_flow_stack_local_udp_reply(stack, 9, fixture.session, &reply, 1));
@@ -189,7 +191,11 @@ int main(int argc, char **argv)
   memset(input, 0, input_length); /* Borrow ended; copied packet must survive. */
   step(stack);
   assert(transport.session==fixture.session); /* Actual selected, pending session. */
-  assert(fixture.session && !product_vpn_flow_stack_snapshot(stack).direct_sent);
+  product_vpn_flow_stack_snapshot_t pending = product_vpn_flow_stack_snapshot(stack);
+  assert(fixture.session && !pending.direct_sent);
+  assert(pending.broker_pending == 1 && pending.broker_peak == 1 && pending.sessions_live == 1);
+  assert(pending.udp_live == 1 && pending.listener_pcb_live == 2 && pending.udp_pcb_live == 1);
+  assert(!pending.step_session_visits && !pending.step_local_visits && !pending.step_closing_visits);
   assert(!product_vpn_flow_stack_broker_complete(stack, 9, fixture.session, 0, 13, 0, 1));
   step(stack);
   struct pollfd ready = {.fd = endpoint, .events = POLLIN};
@@ -217,6 +223,10 @@ int main(int argc, char **argv)
   step(stack);
   product_vpn_flow_stack_snapshot_t s = product_vpn_flow_stack_snapshot(stack);
   assert(s.stopped && !s.pbufs && !s.sessions && !s.input_packets);
+  assert(!s.sessions_live && s.sessions_created == s.sessions_closed && !s.broker_pending);
+  assert(!s.pcbs && !s.listener_pcb_live && !s.udp_pcb_live && s.pcb_allocations == s.pcb_frees);
+  assert(!s.udp_live && !s.tcp_detached && !s.closing_sessions);
+  if (!to_local) assert(!s.step_session_visits);
   assert(s.direct_sent == 1 && s.direct_received == 1 && s.output_accepted == 1U+to_direct+to_local);
   assert(!product_vpn_flow_stack_close(stack));
   close(endpoint);

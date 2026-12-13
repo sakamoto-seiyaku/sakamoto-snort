@@ -44,9 +44,16 @@ static void return_lineage(void)
 static void isolation(unsigned exhausted)
 {
   unsigned other = exhausted ^ 1;
-  for (unsigned i = 0; i < CAPACITY; ++i)
+  product_vpn_return_credit_t *credit = &credits[exhausted];
+  uint64_t edges = credit->empty_transitions;
+  for (unsigned i = 0; i < CAPACITY; ++i) {
+    assert(product_vpn_return_credit_available(credit, GENERATION) == CAPACITY - i);
     assert(product_vpn_return_credit_take(&credits[exhausted], GENERATION));
+  }
   assert(!product_vpn_return_credit_take(&credits[exhausted], GENERATION));
+  assert(!product_vpn_return_credit_available(credit, GENERATION));
+  assert(credit->peak == CAPACITY && credit->empty_transitions == edges + 1);
+  assert(credit->recoveries == edges);
   assert(!product_vpn_return_credit_used(&credits[other]));
   /* Submitting a native frame does not release its live buffer allowance.
    * The other owner can independently fill its entire allowance. */
@@ -59,6 +66,8 @@ static void isolation(unsigned exhausted)
    * all reach the same post-free credit operation. No delivery ACK follows. */
   for (unsigned i = 0; i < CAPACITY; ++i) {
     assert(!product_vpn_return_credit_release(&credits[exhausted], GENERATION));
+    assert(product_vpn_return_credit_available(credit, GENERATION) == i + 1);
+    assert(credit->recoveries == edges + 1);
     assert(!product_vpn_return_credit_release(&credits[other], GENERATION));
   }
 }
@@ -108,7 +117,11 @@ int main(void)
   assert(!pthread_join(reader, NULL));
   for (unsigned i = 0; i < 2; ++i) {
     assert(!product_vpn_return_credit_used(&credits[i]));
+    assert(credits[i].peak == CAPACITY && credits[i].empty_transitions == credits[i].recoveries);
     assert(!product_vpn_return_credit_init(&credits[i], GENERATION + 1, CAPACITY));
+    assert(!credits[i].peak && !credits[i].empty_transitions && !credits[i].recoveries);
+    assert(!product_vpn_return_credit_available(&credits[i], GENERATION));
+    assert(product_vpn_return_credit_available(&credits[i], GENERATION + 1) == CAPACITY);
     assert(!product_vpn_return_credit_take(&credits[i], GENERATION));
     assert(product_vpn_return_credit_release(&credits[i], GENERATION) == -1);
   }

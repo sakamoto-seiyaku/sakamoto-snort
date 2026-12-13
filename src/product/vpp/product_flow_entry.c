@@ -87,12 +87,16 @@ struct product_flow_runtime {
   uint32_t *buckets;
   flow_timer_heap_entry_t *heap;
   uint32_t bucket_count;
-  uint32_t free_head;
+  /* Below virgin_next each slot is linked, awaiting END, or on free_head.
+   * In the suffix only entry must be zero (fresh mmap or release_slot);
+   * allocation overwrites owner and next before either is read. */
+  uint32_t free_head, virgin_next;
   uint64_t next_incarnation;
   product_flow_end_callback_t end_callback;
   void *end_context;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   flow_index_t *index;
+  size_t index_bytes;
 #endif
 };
 
@@ -542,7 +546,7 @@ validate_end_identity (const product_flow_runtime_t *pool, uint32_t slot,
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
   if (pool->stats.generation != generation)
     return PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION;
-  if (slot >= pool->stats.capacity || !pool->slots[slot].entry.in_use
+  if (slot >= pool->virgin_next || !pool->slots[slot].entry.in_use
       || pool->slots[slot].entry.incarnation != incarnation)
     return PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
@@ -681,16 +685,12 @@ product_flow_runtime_release_end (product_flow_runtime_t *pool, uint32_t slot,
 static void
 reset_links (product_flow_runtime_t *pool)
 {
-  for (uint32_t i = 0; i < pool->stats.capacity; i++)
-    {
-      pool->slots[i].next = i + 1 < pool->stats.capacity ? i + 1 : NO_SLOT;
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      pool->index[i].next = NO_SLOT;
-#endif
-    }
+  /* Slot zero is valid. Only bucket heads need the sentinel up front:
+   * each chain link is written before the slot becomes reachable. */
   for (uint32_t i = 0; i < pool->bucket_count; i++)
     pool->buckets[i] = NO_SLOT;
-  pool->free_head = 0;
+  pool->free_head = NO_SLOT;
+  pool->virgin_next = 0;
   pool->stats.timer_entries = 0;
 }
 
@@ -707,8 +707,8 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   while (buckets < capacity * 2)
     buckets <<= 1;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  /* Preserve the compact index stride. Only round the allocation, as
-   * required by C11 aligned_alloc for non-multiple-of-eight capacities. */
+  /* mmap is page aligned. Preserve the existing cache-line reservation
+   * and byte accounting even for non-multiple-of-eight capacities. */
   uint64_t index_bytes = (uint64_t) capacity * sizeof (flow_index_t);
   index_bytes = (index_bytes + FLOW_INDEX_ALIGNMENT - 1) / FLOW_INDEX_ALIGNMENT
                 * FLOW_INDEX_ALIGNMENT;
@@ -724,18 +724,19 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   product_flow_runtime_t *pool = calloc (1, sizeof (*pool));
   if (!pool)
     return PRODUCT_FLOW_ENTRY_STATUS_ALLOCATION_FAILED;
+  /* Destruction also unmaps partially constructed runtimes. */
+  pool->stats.capacity = capacity;
   pool->cold_bytes = (size_t) capacity * sizeof (*pool->cold_slots);
   pool->http_end_bytes = (size_t) capacity * sizeof (*pool->http_ends);
-  pool->slots = calloc (capacity, sizeof (*pool->slots));
-  /* Bypass libvppinfra's calloc interposition so cold parser arenas stay
-   * demand-paged kernel zero pages instead of faulting VPP's main heap. */
+  /* Bypass libvppinfra's calloc interposition for demand-paged arenas. */
+  pool->slots = lazy_zero_alloc ((size_t) capacity * sizeof (*pool->slots));
   pool->cold_slots = lazy_zero_alloc (pool->cold_bytes);
   pool->http_ends = lazy_zero_alloc (pool->http_end_bytes);
-  pool->buckets = calloc (buckets, sizeof (*pool->buckets));
-  pool->heap = calloc (capacity, sizeof (*pool->heap));
+  pool->buckets = malloc ((size_t) buckets * sizeof (*pool->buckets));
+  pool->heap = lazy_zero_alloc ((size_t) capacity * sizeof (*pool->heap));
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  /* reset_links initializes next; key and hash are written before linking. */
-  pool->index = aligned_alloc (FLOW_INDEX_ALIGNMENT, (size_t) index_bytes);
+  pool->index_bytes = (size_t) index_bytes;
+  pool->index = lazy_zero_alloc (pool->index_bytes);
 #endif
   if (!pool->slots || !pool->cold_slots || !pool->http_ends || !pool->buckets || !pool->heap)
     {
@@ -752,7 +753,6 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   pool->stats.worker_index = worker_index;
   pool->stats.worker_count = worker_count;
   pool->stats.generation = generation;
-  pool->stats.capacity = capacity;
   pool->stats.allocated_bytes = sizeof (*pool)
     + (uint64_t) capacity * sizeof (*pool->slots)
     + (uint64_t) capacity * sizeof (*pool->cold_slots)
@@ -926,13 +926,16 @@ product_flow_entry_observe_impl (
       if (expected_incarnation)
         return PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND;
       slot = pool->free_head;
-      if (slot == NO_SLOT)
+      if (slot != NO_SLOT)
+        pool->free_head = pool->slots[slot].next;
+      else if (pool->virgin_next < pool->stats.capacity)
+        slot = pool->virgin_next++;
+      else
         {
           pool->stats.capacity_rejection_count++;
           pool->stats.protocol[protocol].capacity_misses++;
           return PRODUCT_FLOW_ENTRY_STATUS_CAPACITY_EXCEEDED;
         }
-      pool->free_head = pool->slots[slot].next;
       uint32_t bucket = bucket_for (pool, assignment->canonical_hash);
 #ifndef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       pool->slots[slot].next = pool->buckets[bucket];
@@ -1067,7 +1070,7 @@ product_flow_entry_set_decision (product_flow_runtime_t *pool,
   if (pool == NULL || borrowed == NULL || pool->stats.worker_count == 0U)
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
   uintptr_t address = (uintptr_t) borrowed, begin = (uintptr_t) pool->slots;
-  if (address < begin || address - begin >= sizeof (*pool->slots) * pool->stats.capacity
+  if (address < begin || address - begin >= sizeof (*pool->slots) * pool->virgin_next
       || (address - begin) % sizeof (*pool->slots) != 0 || !borrowed->linked)
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
   product_flow_entry_t *entry = &pool->slots[(address - begin) / sizeof (*pool->slots)].entry;
@@ -1093,7 +1096,7 @@ product_flow_runtime_flush (product_flow_runtime_t *pool)
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
   if (pool->stats.ending_entries)
     return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
-  for (uint32_t slot = 0; slot < pool->stats.capacity; slot++)
+  for (uint32_t slot = 0; slot < pool->virgin_next; slot++)
     if (pool->slots[slot].entry.in_use)
       {
         release_slot (pool, slot);
@@ -1112,19 +1115,15 @@ product_flow_runtime_destroy (product_flow_runtime_t *pool)
   /* Destruction is only legal after the native graph has drained. */
   if (pool->stats.ending_entries)
     abort ();
-  if (pool->slots && pool->buckets
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      && pool->index
-#endif
-      )
+  if (pool->stats.active_entries)
     (void) product_flow_runtime_flush (pool);
   lazy_zero_free (pool->http_ends, pool->http_end_bytes);
   lazy_zero_free (pool->cold_slots, pool->cold_bytes);
-  free (pool->slots);
+  lazy_zero_free (pool->slots, (size_t) pool->stats.capacity * sizeof (*pool->slots));
   free (pool->buckets);
-  free (pool->heap);
+  lazy_zero_free (pool->heap, (size_t) pool->stats.capacity * sizeof (*pool->heap));
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  free (pool->index);
+  lazy_zero_free (pool->index, pool->index_bytes);
 #endif
   free (pool);
 }
@@ -1138,7 +1137,7 @@ product_flow_runtime_snapshot (const product_flow_runtime_t *pool)
 const product_flow_entry_t *
 product_flow_runtime_entry (const product_flow_runtime_t *pool, uint32_t slot)
 {
-  return pool && slot < pool->stats.capacity && pool->slots[slot].entry.in_use
+  return pool && slot < pool->virgin_next && pool->slots[slot].entry.in_use
     ? &pool->slots[slot].entry : NULL;
 }
 
@@ -1151,7 +1150,7 @@ product_flow_runtime_active_entry (product_flow_runtime_t *pool, uint32_t slot,
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
   if (pool->stats.generation != generation)
     return PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION;
-  if (slot >= pool->stats.capacity)
+  if (slot >= pool->virgin_next)
     return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
   product_flow_entry_t *current = &pool->slots[slot].entry;
   if (!current->in_use || !current->linked || current->incarnation != incarnation)
@@ -1169,7 +1168,7 @@ product_flow_entry_pool_active_count (const product_flow_runtime_t *pool)
 int product_flow_entry_take_root_dns_tcp(product_flow_runtime_t *pool,uint32_t slot,
   uint64_t generation,uint64_t incarnation)
 {
-  if(!pool || generation!=pool->stats.generation || slot>=pool->stats.capacity)return 0;
+  if(!pool || generation!=pool->stats.generation || slot>=pool->virgin_next)return 0;
   product_flow_entry_t *entry=&pool->slots[slot].entry;
   if(!entry->in_use || !entry->linked || entry->incarnation!=incarnation || entry->key.protocol!=6)return 0;
   entry->root_dns_tcp_taken=1;return 1;
@@ -1178,7 +1177,7 @@ int product_flow_entry_take_root_dns_tcp(product_flow_runtime_t *pool,uint32_t s
 int product_flow_entry_select_vpn_dns_tcp(product_flow_runtime_t *pool,uint32_t slot,
   uint64_t generation,uint64_t incarnation,int local)
 {
-  if(!pool || generation!=pool->stats.generation || slot>=pool->stats.capacity)return 0;
+  if(!pool || generation!=pool->stats.generation || slot>=pool->virgin_next)return 0;
   product_flow_entry_t *entry=&pool->slots[slot].entry;
   if(!entry->in_use || !entry->linked || entry->incarnation!=incarnation || entry->key.protocol!=6)return 0;
   if(entry->vpn_dns_tcp_decided)return entry->vpn_dns_tcp_taken==!!local;

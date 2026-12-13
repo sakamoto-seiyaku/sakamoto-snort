@@ -77,8 +77,13 @@ int main(void)
    * that broker reference does not close the HEV-owned original reference. */
   struct sockaddr_in address = {.sin_family = AF_INET,
     .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-  assert(!bind(duplicate, (struct sockaddr *)&address, sizeof(address)));
-  close(duplicate);
+  unsigned transferred = fd_count();
+  int protect_fd = dup(duplicate);
+  assert(protect_fd >= 0 && protect_fd != duplicate && fd_count() == transferred + 1);
+  assert(!bind(protect_fd, (struct sockaddr *)&address, sizeof(address)));
+  assert(!close(protect_fd) && fd_count() == transferred);
+  assert(!close(duplicate) && fd_count() == transferred - 1);
+  assert(fcntl(original, F_GETFD) >= 0);
   socklen_t size = sizeof(address);
   assert(!getsockname(original, (struct sockaddr *)&address, &size) && address.sin_port);
   fixture_t fixture = {0};

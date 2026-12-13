@@ -103,6 +103,9 @@ typedef struct {
 } hev_owner_event_t;
 typedef void (*hev_owner_trace_fn) (void *opaque, const hev_owner_event_t *event);
 
+/* Hint only: never reserves a credit or gates protocol/control output. */
+typedef uint32_t (*hev_owner_return_available_fn)(uint32_t owner, uint64_t generation);
+
 typedef struct {
   uint64_t generation;
   uint32_t owner_index;
@@ -110,6 +113,12 @@ typedef struct {
   /* Zero selects max_sessions+2 PCBs (including two listeners), and
    * max_sessions sockets. Fixed before admission, not live resize knobs. */
   uint32_t max_pcbs, max_sockets;
+  /* Each TCP admission reserves one retirement ticket until PCB death.
+   * max_pcbs covers active PCBs + listeners; total PCBs <= max_pcbs +
+   * max_closing_pcbs. At most one extra FIN-only RAM pbuf per ticket.
+   * Zero selects the default, storage is allocated only on demand. */
+  uint32_t max_closing_pcbs;
+  hev_owner_return_available_fn return_available;
   uint32_t max_input_packets;
   uint32_t max_pbufs;
   uint32_t max_packet_bytes;
@@ -131,6 +140,17 @@ typedef struct {
   uint64_t input_copy_calls, input_copy_bytes;
   uint64_t output_calls, output_accepted, output_rejected;
   uint64_t sessions_created, sessions_closed, sockets_created, sockets_closed;
+  /* Active transport slots exclude retired TCP records. PCB states are
+   * inner TCP states; detached overlaps LAST_ACK/CLOSING/TIME_WAIT. */
+  uint32_t sessions_live, sessions_peak, udp_live, broker_pending, broker_peak;
+  uint32_t tcp_connecting, tcp_established, tcp_half_closed, tcp_detached;
+  uint32_t tcp_last_ack, tcp_time_wait, tcp_closing;
+  uint32_t tcp_pcb_live, udp_pcb_live, listener_pcb_live;
+  uint32_t tcp_fin_unsent, tcp_fin_unacked, closing_sessions;
+  uint64_t session_reject_tcp, session_reject_udp, pcb_reject_tcp, pcb_reject_udp;
+  uint64_t step_session_visits, step_local_visits, step_closing_visits;
+  uint64_t broker_wait_ms[6]; /* completed: <1, <5, <20, <100, <500, >=500 */
+  uint64_t tcp_return_deferrals;
   uint64_t direct_sent, direct_received, broker_requested, broker_completed;
   uint64_t udp_send_calls, udp_send_requested, udp_send_datagrams;
   uint64_t udp_send_partial, udp_send_blocked, udp_send_max;

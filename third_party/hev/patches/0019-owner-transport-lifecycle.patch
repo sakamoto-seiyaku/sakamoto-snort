@@ -1,0 +1,146 @@
+--- a/third-part/lwip/src/include/lwip/ip.h
++++ b/third-part/lwip/src/include/lwip/ip.h
+@@ -138,3 +138,3 @@
+ };
+-struct ip_globals *hev_lwip_ip_data(void);
++struct ip_globals *hev_lwip_ip_data(void) __attribute__((pure));
+ #define ip_data (*hev_lwip_ip_data())
+--- a/third-part/lwip/src/core/tcp_in.c
++++ b/third-part/lwip/src/core/tcp_in.c
+@@ -242,6 +242,16 @@
+     }
+   }
+
++  /* The owner indexes every passive-open PCB until ext-arg destruction.
++   * Rejoin the normal guard and protocol paths, including TIME_WAIT. */
++  hev_lwip_context_t *ctx = hev_lwip_context_current();
++  if (ctx->tcp_lookup) {
++    pcb = ctx->tcp_lookup(ctx->tcp_opaque, ctx->tcp_in_header->src, ctx->tcp_in_header->dest);
++    if (!pcb) goto lookup_listener;
++    if (pcb->state == TIME_WAIT) goto matched_timewait;
++    goto matched_active;
++  }
++
+   /* Demultiplex an incoming segment. First, we check if it is destined
+      for an active connection. */
+   prev = NULL;
+@@ -295,6 +305,7 @@
+           pcb->local_port == hev_in_tcphdr->dest &&
+           ip_addr_eq(&pcb->remote_ip, ip_current_src_addr()) &&
+           ip_addr_eq(&pcb->local_ip, ip_current_dest_addr())) {
++matched_timewait:
+         /* We don't really care enough to move this PCB to the front
+            of the list since we are not very likely to receive that
+            many segments for connections in TIME-WAIT. */
+@@ -311,6 +322,7 @@
+       }
+     }
+
++lookup_listener:
+     /* Finally, if we still did not get a match, we check all PCBs that
+        are LISTENing for incoming connections. */
+     prev = NULL;
+@@ -389,6 +401,7 @@
+     }
+   }
+
++matched_active:
+ #if TCP_INPUT_DEBUG
+   LWIP_DEBUGF(TCP_INPUT_DEBUG, ("+-+-+-+-+-+-+-+-+-+-+-+-+-+- tcp_input: flags "));
+   tcp_debug_print_flags(TCPH_FLAGS(hev_in_tcphdr));
+@@ -440,7 +453,11 @@
+       }
+     }
+     tcp_input_pcb = pcb;
++    enum tcp_state before = pcb->state;
+     err = tcp_process(pcb);
++    if (err != ERR_ABRT && before != pcb->state && ctx->tcp_transition) {
++      ctx->tcp_transition(pcb);
++    }
+     /* A return value of ERR_ABRT means that tcp_abort() was called
+        and that the pcb has been freed. If so, we don't do anything. */
+     if (err != ERR_ABRT) {
+--- a/third-part/lwip/src/core/tcp.c
++++ b/third-part/lwip/src/core/tcp.c
+@@ -439,6 +439,8 @@
+   }
+
+   if (err == ERR_OK) {
++    hev_lwip_context_t *ctx = hev_lwip_context_current();
++    if (ctx->tcp_transition) ctx->tcp_transition(pcb);
+     /* To ensure all data has been sent when tcp_close returns, we have
+        to make sure tcp_output doesn't fail.
+        Since we don't really have to ensure all data has been sent when tcp_close
+--- a/third-part/lwip/src/core/tcp_out.c
++++ b/third-part/lwip/src/core/tcp_out.c
+@@ -1114,6 +1114,8 @@
+   pcb->unsent_oversize = 0;
+ #endif /* TCP_OVERSIZE */
+
++  if (flags == TCP_FIN) hev_lwip_fin_queued(p);
++
+   /* SYN and FIN bump the sequence number */
+   if ((flags & TCP_SYN) || (flags & TCP_FIN)) {
+     pcb->snd_lbb++;
+@@ -1371,6 +1373,7 @@
+ #if TCP_OVERSIZE_DBGCHECK
+     seg->oversize_left = 0;
+ #endif /* TCP_OVERSIZE_DBGCHECK */
++    if (TCPH_FLAGS(seg->tcphdr) & TCP_FIN) hev_lwip_fin_submitted(seg->p);
+     pcb->unsent = seg->next;
+     if (pcb->state != SYN_SENT) {
+       tcp_clear_flags(pcb, TF_ACK_DELAY | TF_ACK_NOW);
+@@ -1660,6 +1663,7 @@
+     LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_rexmit_rto: segment busy\n"));
+     return ERR_VAL;
+   }
++  if (TCPH_FLAGS(seg->tcphdr) & TCP_FIN) hev_lwip_fin_requeued(seg->p);
+   /* concatenate unsent queue after unacked queue */
+   seg->next = pcb->unsent;
+ #if TCP_OVERSIZE_DBGCHECK
+@@ -1749,6 +1753,7 @@
+     return ERR_VAL;
+   }
+
++  if (TCPH_FLAGS(seg->tcphdr) & TCP_FIN) hev_lwip_fin_requeued(seg->p);
+   /* Move the first unacked segment to the unsent queue */
+   /* Keep the unsent queue sorted. */
+   pcb->unacked = seg->next;
+--- a/third-part/lwip/src/core/udp.c
++++ b/third-part/lwip/src/core/udp.c
+@@ -200,6 +200,7 @@
+   u16_t src, dest;
+   u8_t broadcast;
+   u8_t for_us = 0;
++  const struct ip_globals *input_ip = hev_lwip_ip_data();
+
+   LWIP_UNUSED_ARG(inp);
+
+@@ -263,8 +264,8 @@
+     if (pcb->pretend_netif_idx != NETIF_NO_INDEX) {
+       if ((pcb->flags & UDP_FLAGS_CONNECTED) &&
+           (pcb->remote_port == src) && (pcb->local_port == dest) &&
+-          ip_addr_cmp(&pcb->remote_ip, ip_current_src_addr()) &&
+-          ip_addr_cmp(&pcb->local_ip, ip_current_dest_addr())) {
++          ip_addr_cmp(&pcb->remote_ip, &input_ip->current_iphdr_src) &&
++          ip_addr_cmp(&pcb->local_ip, &input_ip->current_iphdr_dest)) {
+         break;
+       }
+       prev = pcb;
+--- a/third-part/hev-task-system/src/kern/task/hev-task-private.h
++++ b/third-part/hev-task-system/src/kern/task/hev-task-private.h
+@@ -46,4 +46,5 @@
+     /* Opt-in wall-clock wait attribution, never used for scheduling. */
+     uint64_t diagnostic_ready_ns;
++    void (*diagnostic_wake) (void *data, uint64_t ready_ns);
+     unsigned int diagnostic_enabled, diagnostic_origin;
+ #endif
+--- a/third-part/hev-task-system/src/kern/core/hev-task-system-schedule.c
++++ b/third-part/hev-task-system/src/kern/core/hev-task-system-schedule.c
+@@ -157,4 +157,6 @@
+         clock_gettime (CLOCK_MONOTONIC, &now);
+         task->diagnostic_ready_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
++        if (task->diagnostic_wake)
++            task->diagnostic_wake (task->data, task->diagnostic_ready_ns);
+     }
+ #endif

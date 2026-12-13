@@ -66,6 +66,11 @@ static void run(void *unused)
   assert(poll(&ready,1,1000)==1);
   assert(hev_socks5_session_udp_direct_receive(session,scratch,sizeof(scratch),&result)==1);
   assert(outputs==1&&allocations==baseline); /* Never feed the return back. */
+  /* A unicast reply must never replace the next query's multicast target. */
+  assert(session->direct_destination_length==sizeof(group));
+  const struct sockaddr_in *target=(const void *)&session->direct_destination;
+  assert(target->sin_family==AF_INET&&target->sin_port==group.sin_port);
+  assert(target->sin_addr.s_addr==group.sin_addr.s_addr);
   int original=session->base.fd;hev_object_unref(HEV_OBJECT(session));
   assert(fcntl(original,F_GETFD)<0&&errno==EBADF&&!udp_pcbs);assert(!close(peer));
   netif_remove(&netif);hev_lwip_context_bind(NULL);assert(!allocations);

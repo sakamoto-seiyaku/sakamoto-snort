@@ -79,7 +79,7 @@ typedef struct {
   observation_slot_t *slots;
   observation_rules_t *rules;
   observation_detail_t *details;
-  size_t rules_bytes, details_bytes;
+  size_t slots_bytes, rules_bytes, details_bytes;
   uint32_t capacity, head, tail;
   uint32_t rules_used, rules_free, details_used, details_free;
   uint64_t generation;
@@ -554,13 +554,24 @@ void product_observation_unbind (void) {
       munmap (owners[i].details, owners[i].details_bytes);
     if (owners[i].rules && owners[i].rules_bytes)
       munmap (owners[i].rules, owners[i].rules_bytes);
-    free (owners[i].slots); memset (&owners[i], 0, sizeof (owners[i]));
+    if (owners[i].slots && owners[i].slots_bytes)
+      munmap (owners[i].slots, owners[i].slots_bytes);
+    memset (&owners[i], 0, sizeof (owners[i]));
     owners[i].head = owners[i].tail = NO_SLOT;
     product_blocked_observation_destroy (blocked[i]); blocked[i] = NULL;
   }
   blocked_capacity = 0;
   claimed = 0;
 }
+
+/* A virgin slot has no pending deadline, rule or detail. prepare_slot
+ * initializes just that incarnation; flush_due walks only the pending list. */
+static void *map_observation_arena (size_t bytes) {
+  void *p = mmap (NULL, bytes, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? NULL : p;
+}
+
 int product_observation_bind (uint64_t generation, product_flow_runtime_t **runtimes) {
   product_observation_unbind ();
   if (!runtimes) return 1;
@@ -571,15 +582,12 @@ int product_observation_bind (uint64_t generation, product_flow_runtime_t **runt
   if (!transport) goto fail;
   for (unsigned i = 0; i < product_packet_graph_worker_count (); i++) {
     owners[i].runtime = runtimes[i]; owners[i].capacity = capacity; owners[i].generation = generation;
-    owners[i].slots = calloc (capacity, sizeof (*owners[i].slots));
+    owners[i].slots_bytes = (size_t) capacity * sizeof (*owners[i].slots);
     owners[i].rules_bytes = (size_t) capacity * sizeof (*owners[i].rules);
     owners[i].details_bytes = (size_t) capacity * sizeof (*owners[i].details);
-    void *rules_map = mmap (NULL, owners[i].rules_bytes, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    void *details_map = mmap (NULL, owners[i].details_bytes, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    owners[i].rules = rules_map == MAP_FAILED ? NULL : rules_map;
-    owners[i].details = details_map == MAP_FAILED ? NULL : details_map;
+    owners[i].slots = map_observation_arena (owners[i].slots_bytes);
+    owners[i].rules = map_observation_arena (owners[i].rules_bytes);
+    owners[i].details = map_observation_arena (owners[i].details_bytes);
     blocked[i] = product_blocked_observation_create (
       blocked_capacity, generation, i, blocked_emit, (void *) (uintptr_t) i);
     if (!owners[i].slots || !owners[i].rules || !owners[i].details || !blocked[i]

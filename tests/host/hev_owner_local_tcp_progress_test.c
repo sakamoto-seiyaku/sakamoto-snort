@@ -75,6 +75,19 @@ int main(int argc,char **argv)
   assert(bound<8);
  }
  assert(f.done==2 && f.received_length==sizeof(frame)+65537);
+ assert(inject(&f,17,NULL,0)==HEV_OWNER_INPUT_ACCEPTED);++f.seq;
+ hev_owner_step(f.owner,16,10000);
+ hev_owner_snapshot_t retired=hev_owner_snapshot(f.owner);
+ assert(!retired.local_tcp_sessions && !retired.local_tcp_bytes && !retired.sessions_live);
+ assert(retired.tcp_detached==1 && retired.tcp_last_ack==1 && retired.tcp_fin_unacked==1);
+ assert(f.packet[ip+13]&1);++f.ack;
+ for(unsigned i=0;i<8;++i) {
+  assert(!hev_owner_local_tcp_next(f.owner,f.generation,&session,&token,readback,sizeof(readback),&length));
+  hev_owner_step(f.owner,16,10000);
+ }
+ assert(hev_owner_snapshot(f.owner).step_local_visits==retired.step_local_visits);
+ assert(inject(&f,16,NULL,0)==HEV_OWNER_INPUT_ACCEPTED);
+ assert(!hev_owner_snapshot(f.owner).tcp_detached && !hev_owner_snapshot(f.owner).pbufs);
  hev_owner_quiesce(f.owner);hev_owner_step(f.owner,64,10000);hev_owner_snapshot_t end=hev_owner_snapshot(f.owner);
  assert(end.stopped && !end.sessions && !end.sockets && !end.pbufs && !end.local_tcp_pending && !end.local_tcp_outputs && !end.local_tcp_bytes);
  assert(!hev_owner_destroy(f.owner));

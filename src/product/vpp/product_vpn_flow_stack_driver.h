@@ -4,6 +4,11 @@
 #include "product_vpn_flow_stack.h"
 #include <vlib/vlib.h>
 
+/* Optional generation-local TUN hint, supplied at owner startup. NULL
+ * preserves normal scheduling. This is not a credit reservation. */
+typedef uint32_t (*product_vpn_flow_stack_return_available_fn)(
+  uint32_t owner, uint64_t generation);
+
 /* Native lifecycle wiring. Start/attach/stop request are control operations
  * under the VPP worker barrier. Mutable stack operations execute only on the
  * selected worker, including close. Every frozen graph owner has an independent

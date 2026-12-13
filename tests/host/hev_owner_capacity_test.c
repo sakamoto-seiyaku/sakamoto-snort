@@ -148,7 +148,9 @@ static void stop(fixture_t *f)
   for (unsigned i = 0; i < 32 && !hev_owner_snapshot(f->owner).stopped; ++i) step(f);
   hev_owner_snapshot_t s = hev_owner_snapshot(f->owner);
   assert(s.stopped && !s.sessions && !s.input_packets && !s.input_pbufs && !s.pbufs && !s.sockets);
-  assert(s.pcbs == 2 && s.pcb_allocations - s.pcb_frees == 2);
+  assert(!s.pcbs && s.pcb_allocations == s.pcb_frees && !s.lwip_heap_live);
+  assert(!s.sessions_live && !s.listener_pcb_live && !s.udp_pcb_live && !s.udp_live);
+  assert(!s.broker_pending && !s.step_session_visits);
   assert(s.sessions_created == s.sessions_closed && s.sockets_created == s.sockets_closed);
   assert(!hev_owner_destroy(f->owner) && f->released == 1);
   close(f->endpoint);
@@ -222,6 +224,9 @@ int main(int argc, char **argv)
       assert(f.requests == 1 && hev_owner_snapshot(f.owner).sessions_created == 1);
     }
     hev_owner_snapshot_t s = hev_owner_snapshot(f.owner);
+    assert(s.sessions_live == 1 && s.udp_live == 1 && s.udp_pcb_live == 1);
+    assert(s.listener_pcb_live == 2 && !s.session_reject_tcp && !s.pcb_reject_tcp);
+    assert(s.session_reject_udp == (unsigned)(mode == 1) && s.pcb_reject_udp == (unsigned)(mode == 2));
     assert(s.faults[reasons[mode]] && s.first_fault_ms && s.last_fault_ms >= s.first_fault_ms);
     stop(&f);
     printf("UDP%d capacity=%u current-packet/new-flow recovery and residue PASS\n", family, mode);
