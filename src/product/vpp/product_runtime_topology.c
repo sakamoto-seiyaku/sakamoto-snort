@@ -32,22 +32,46 @@ owner_weight_override (const char *list, uint32_t count, uint32_t *weights)
 }
 
 static int
+read_cpu_attribute (uint32_t cpu, const char *attribute, uint32_t *out)
+{
+  char path[128];
+  snprintf (path, sizeof (path), "/sys/devices/system/cpu/cpu%u/%s",
+            cpu, attribute);
+  FILE *file = fopen (path, "r");
+  if (!file) return 0;
+  unsigned long value;
+  int valid = fscanf (file, "%lu", &value) == 1 && value && value <= UINT32_MAX;
+  fclose (file);
+  if (!valid) return 0;
+  *out = (uint32_t) value;
+  return 1;
+}
+
+static int
+single_pinned_cpu (int32_t tid, uint32_t *out_cpu)
+{
+  cpu_set_t allowed;
+  if (tid <= 0 || sched_getaffinity (tid, sizeof (allowed), &allowed))
+    return 0;
+  uint32_t found = UINT32_MAX;
+  for (uint32_t cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+    if (CPU_ISSET (cpu, &allowed))
+      {
+        if (found != UINT32_MAX) return 0;
+        found = cpu;
+      }
+  if (found == UINT32_MAX) return 0;
+  *out_cpu = found;
+  return 1;
+}
+
+static int
 owner_cpu_weights (const uint32_t *cpus, uint32_t count, const char *attribute,
                    uint32_t *weights)
 {
   for (uint32_t i = 0; i < count; ++i)
-    {
-      char path[128];
-      snprintf (path, sizeof (path), "/sys/devices/system/cpu/cpu%u/%s",
-                cpus[i], attribute);
-      FILE *file = fopen (path, "r");
-      if (!file) return 0;
-      unsigned long value;
-      int valid = fscanf (file, "%lu", &value) == 1 && value && value <= UINT32_MAX;
-      fclose (file);
-      if (!valid) return 0;
-      weights[i] = (uint32_t) value;
-    }
+    if (!read_cpu_attribute (cpus[i], attribute, &weights[i]))
+      return 0;
   /* Auto-discovered ALU/freq ratios (e.g., 3.1:1 on big.LITTLE) over-skew
    * syscall/Broker/copy-bound VPN owners (causing CPS imbalance and single-
    * owner pressure pauses). Gently dampen auto weights to <= 1.25x min while
@@ -59,6 +83,44 @@ owner_cpu_weights (const uint32_t *cpus, uint32_t count, const char *attribute,
   for (uint32_t i = 0; i < count; ++i)
     if (weights[i] > cap_w) weights[i] = (uint32_t) cap_w;
   return 1;
+}
+
+uint64_t
+product_runtime_topology_owner_local_return_mask (uint32_t count,
+                                                  const int32_t *owner_tids,
+                                                  int32_t io_tid)
+{
+  if (!count || count > PRODUCT_VPP_MAX_FLOW_OWNERS || count > 64) return 0;
+  uint64_t all_mask = count == 64 ? ~0ULL : ((1ULL << count) - 1ULL);
+  if (!owner_tids || io_tid <= 0) return all_mask;
+  uint32_t io_cpu = 0;
+  if (!single_pinned_cpu (io_tid, &io_cpu)) return all_mask;
+  uint32_t cpus[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  for (uint32_t i = 0; i < count; ++i)
+    if (!single_pinned_cpu (owner_tids[i], &cpus[i])) return all_mask;
+  static const char *const attrs[2] = {
+    "cpu_capacity",
+    "cpufreq/cpuinfo_max_freq",
+  };
+  for (uint32_t a = 0; a < 2; ++a)
+    {
+      uint32_t io_cap = 0;
+      if (!read_cpu_attribute (io_cpu, attrs[a], &io_cap)) continue;
+      uint64_t mask = 0;
+      int ok = 1;
+      for (uint32_t i = 0; i < count; ++i)
+        {
+          uint32_t cap = 0;
+          if (!read_cpu_attribute (cpus[i], attrs[a], &cap))
+            {
+              ok = 0;
+              break;
+            }
+          if (cap >= io_cap) mask |= (1ULL << i);
+        }
+      if (ok) return mask;
+    }
+  return all_mask;
 }
 
 static int

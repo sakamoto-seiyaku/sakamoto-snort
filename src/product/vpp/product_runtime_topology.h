@@ -25,6 +25,15 @@ typedef struct
 void product_runtime_topology_owner_map (product_runtime_owner_map_t *map,
                                          uint32_t count, const int32_t *tids);
 
+/* Bitmask of FlowOwners whose pinned CPU capacity is >= the TUN IO worker's
+ * pinned CPU capacity. On heterogeneous big.LITTLE CPUs, fast owners write
+ * graph-approved TUN returns locally while slower little owners offload heavy
+ * kernel skb allocation/receive work to a faster TUN IO core. Falls back to
+ * all-owners local when affinity or capacity metadata is unavailable. */
+uint64_t product_runtime_topology_owner_local_return_mask (uint32_t count,
+                                                           const int32_t *owner_tids,
+                                                           int32_t io_tid);
+
 /* A VPP worker position is not necessarily a FlowOwner position. VPN's TUN
  * origin lane is appended after the owners at position N. */
 typedef struct

@@ -109,11 +109,29 @@ final class RuntimeDebugFaultHooks {
                     Log.isLoggable("SakamotoEagerHttpCold", Log.DEBUG) ? "0" : "1");
             builder.environment().put("SAKAMOTO_PRODUCT_VPN_TCP_ACK_SCHED",
                     Log.isLoggable("SakamotoNoAckSched", Log.DEBUG) ? "0" : "1");
-            if (Log.isLoggable("SakamotoEqualWeights", Log.DEBUG)) {
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_OWNER_LOCAL_RETURN",
+                    Log.isLoggable("SakamotoCentralTunWrite", Log.DEBUG) ? "0"
+                            : (Log.isLoggable("SakamotoAllLocalTunWrite", Log.DEBUG) ? "all" : "1"));
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD",
+                    Log.isLoggable("SakamotoNoAdmitHold", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADAPTIVE_ALLOC",
+                    Log.isLoggable("SakamotoLegacyCaptureAlloc", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN",
+                    Log.isLoggable("SakamotoNoPressureDrain", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_UDP_GRO",
+                    Log.isLoggable("SakamotoNoUdpGro", Log.DEBUG) ? "0" : "1");
+            String weights = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
+            if (!builder.environment().containsKey(weights)) {
                 // The dedicated TUN worker is not a flow owner.
-                int owners = Integer.parseInt(builder.environment().get("SAKAMOTO_PRODUCT_OWNER_COUNT"));
-                builder.environment().put("SAKAMOTO_PRODUCT_OWNER_WEIGHTS",
-                        String.join(",", java.util.Collections.nCopies(owners, "1")));
+                String owners = builder.environment().get("SAKAMOTO_PRODUCT_OWNER_COUNT");
+                if (Log.isLoggable("SakamotoEqualWeights", Log.DEBUG)) {
+                    builder.environment().put(weights, String.join(",",
+                            java.util.Collections.nCopies(Integer.parseInt(owners), "1")));
+                } else if ("4".equals(owners) && Log.isLoggable("SakamotoMidWeight22", Log.DEBUG)) {
+                    builder.environment().put(weights, "14,14,14,22");
+                } else if ("4".equals(owners) && Log.isLoggable("SakamotoMidWeight25", Log.DEBUG)) {
+                    builder.environment().put(weights, "13,13,13,25");
+                }
             }
         }
         String directory = trustDirectory(service);

@@ -15,6 +15,12 @@ enum {
 _Static_assert(PRODUCT_VPN_RETURN_CAPACITY == (1U << 7),
                "return tokens reserve seven bits independently of capture");
 
+typedef struct product_vpn_admit_hold {
+  product_vpn_admit_fifo_t queues[PRODUCT_VPN_RETURN_WORKERS];
+  uint64_t pending, retained, retried, overflowed, drained_on_stop;
+  uint32_t cursor;
+} product_vpn_admit_hold_t;
+
 /* The native packet graph runs for either product VPN or controlled validation. */
 int product_vpn_tun_enabled (void);
 int product_vpn_tun_product_mode (void);
@@ -34,8 +40,10 @@ static inline uint32_t product_vpn_tun_primary_watermark(uint32_t capacity)
   return capacity < 32 ? capacity : 32;
 }
 
-/* Notify the dedicated I/O worker only if it armed a pressure wait. */
-void product_vpn_tun_primary_recovered(uint64_t generation);
+/* Capture and individual FIFO waiters share an interrupt, not an arm. */
+void product_vpn_tun_primary_recovered(uint64_t generation, uint32_t owner, int capture);
+int product_vpn_tun_admit_pending(uint32_t owner);
+int product_vpn_tun_admit_retain(uint32_t owner, uint32_t bi, uint64_t generation, uint64_t token);
 /* Validation-only bounded delay; ownership stays in native completion storage. */
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
 int product_vpn_tun_return_held(vlib_main_t *vm,
@@ -56,7 +64,11 @@ int product_vpn_tun_return_context (u64 generation, u64 token,
 int product_vpn_tun_return_incarnation (u64 generation, u64 token,
   u64 *incarnation);
 
-/* Invoked by the shared completion node on this obligation's origin worker. */
+/* Select the local edge only for a live producer-owned return. The
+ * obligation itself always retains the dedicated TUN origin. */
+int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi,
+  const product_packet_completion_frame_t *completion);
+/* Shared completion node, on the selected endpoint. */
 int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 buffer_index,
   const product_packet_completion_frame_t *completion);
 /* Only after a valid completion and native free; never for replay probes. */

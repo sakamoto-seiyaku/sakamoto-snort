@@ -22,14 +22,6 @@ static void udp_fast_destroy(hev_owner_t *owner)
   if (munmap(owner->udp.payload, UDP_BLOCKS * UDP_BYTES)) abort();
 }
 
-/* Slow admission already owns the entire POOL chain. Fast admission needs
- * one more block; neither side may spend the other's outstanding credits. */
-static uint64_t input_credits_used(const hev_owner_t *owner)
-{
-  return (uint64_t)owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] +
-         owner->stats.udp_fast_pending;
-}
-
 static void udp_admitted(owner_session_t *s)
 {
   hev_owner_t *owner = s->owner;
@@ -227,8 +219,18 @@ static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
   udp_learn_identity(s, facts);
   /* Reclaim before charging this packet, even if the slab is already full.
    * Only a runnable Direct prefix is eligible; POLLOUT owns blocked queues. */
-  if (owner->stats.udp_fast_pending >= UDP_BLOCKS / 2 &&
-      s->fast.ready_link && s->fast.count >= UDP_BATCH) {
+  if (owner->stats.pressure_drain && owner->stats.pressure_active &&
+      owner->udp.ready && (owner->udp.ready_packets >= UDP_BATCH ||
+                           owner->stats.udp_fast_pending >= UDP_BLOCKS / 2)) {
+    /* Fan-out can fill the slab without *any* flow having a full batch.
+     * Spend at most one FIFO prefix on this validated input. A short
+     * request rotates to the tail; never retry a blocked fd inline. */
+    owner_session_t *head = owner->udp.ready;
+    unsigned count = head->fast.count < UDP_BATCH ? head->fast.count : UDP_BATCH;
+    udp_flush_ready(head, count, now_ms());
+    if (s->closing) return 1;
+  } else if (owner->stats.udp_fast_pending >= UDP_BLOCKS / 2 &&
+             s->fast.ready_link && s->fast.count >= UDP_BATCH) {
     udp_flush_ready(s, UDP_BATCH, now_ms());
     if (s->closing) return 1;
   }
@@ -354,6 +356,42 @@ static int udp_plain_send(owner_session_t *s, unsigned count, unsigned *complete
 #ifndef UDP_MAX_SEGMENTS
 #define UDP_MAX_SEGMENTS 64
 #endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+
+static void udp_enable_gro(owner_session_t *s)
+{
+  int one = 1;
+  if (!setsockopt(s->transport->base.fd, SOL_UDP, UDP_GRO, &one, sizeof(one)))
+    s->udp_gro = 1;
+  else if (errno == ENOPROTOOPT || errno == EOPNOTSUPP || errno == EINVAL)
+    ++s->owner->stats.udp_gro_unsupported;
+  else
+    trace(s->owner, "udp_gro_unavailable", s->id, s->transport, 0, errno, 17);
+}
+
+/* Linux emits a native int, unlike UDP_SEGMENT's u16. Also accept
+ * a u16 ancillary value without assuming little-endian padding. */
+static int udp_gro_size(struct msghdr *msg)
+{
+  for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+    if (c->cmsg_level != SOL_UDP || c->cmsg_type != UDP_GRO) continue;
+    if (c->cmsg_len == CMSG_LEN(sizeof(int))) {
+      int size;
+      memcpy(&size, CMSG_DATA(c), sizeof(size));
+      return size > 0 && size <= UINT16_MAX ? size : -1;
+    }
+    if (c->cmsg_len == CMSG_LEN(sizeof(uint16_t))) {
+      uint16_t size;
+      memcpy(&size, CMSG_DATA(c), sizeof(size));
+      return size ? size : -1;
+    }
+    return -1;
+  }
+  return 0;
+}
+
 enum { UDP_GSO_V4_BYTES = 1500 - 20 - 8, UDP_GSO_V6_BYTES = 1500 - 40 - 8 };
 
 /* Batch ordinary messages up to the first legal pair. An empty datagram
@@ -434,6 +472,60 @@ static int udp_gso_send(owner_session_t *s, unsigned *count, unsigned *completed
 }
 #endif
 
+static void udp_received(owner_session_t *s, int result)
+{
+  ++s->owner->stats.direct_received;
+  trace(s->owner, "direct_receive", s->id, s->transport, 0, result, 0);
+}
+
+/* One recvmsg per task turn. All segments borrow the owner scratch area
+ * synchronously and take separate pbuf, checksum and graph decisions. */
+static int udp_receive(owner_session_t *s, unsigned capacity)
+{
+  hev_owner_t *owner = s->owner;
+  HevSocks5SessionUDP *transport = s->transport;
+#ifdef __linux__
+  if (s->udp_gro) {
+    _Alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))];
+    struct iovec span = {owner->scratch, UINT16_MAX};
+    struct msghdr msg = {.msg_iov = &span, .msg_iovlen = 1,
+                         .msg_control = control, .msg_controllen = sizeof(control)};
+    ssize_t n = recvmsg(transport->base.fd, &msg, MSG_DONTWAIT | MSG_TRUNC);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
+    int size = (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ? -1 : udp_gro_size(&msg);
+    if (size < 0 || n > UINT16_MAX) {
+      udp_received(s, ERR_BUF);
+      return 1;
+    }
+    unsigned remaining = (unsigned)n;
+    unsigned segment = size && n > size ? (unsigned)size : remaining;
+    if (remaining > segment) {
+      unsigned count = (remaining + segment - 1) / segment;
+      ++owner->stats.udp_gro_calls;
+      owner->stats.udp_gro_segments += count;
+      owner->stats.udp_gro_bytes += remaining;
+      if (count > owner->stats.udp_gro_max_segments) owner->stats.udp_gro_max_segments = count;
+    }
+    /* A zero-length UDP datagram is data, not EOF. An oversized logical
+     * datagram consumes only itself, never a valid short final segment. */
+    unsigned char *payload = owner->scratch;
+    do {
+      unsigned length = remaining < segment ? remaining : segment;
+      int result = length > capacity ? ERR_BUF :
+        hev_socks5_session_udp_direct_output(transport, payload, length, &transport->pcb->local_ip);
+      udp_received(s, result);
+      remaining -= length;
+      payload += length;
+    } while (remaining);
+    return 1;
+  }
+#endif
+  int result = ERR_OK;
+  int received = hev_socks5_session_udp_direct_receive(transport, owner->scratch, capacity, &result);
+  if (received > 0) udp_received(s, result);
+  return received;
+}
+
 /* Narrow the request at a run boundary, independently of any short send. */
 static int udp_fast_send(owner_session_t *s, unsigned *count, unsigned *completed)
 {
@@ -461,6 +553,8 @@ static unsigned udp_flush_ready(owner_session_t *s, unsigned count, uint64_t cur
   unsigned sent = 0;
   int error = udp_fast_send(s, &count, &sent);
   if (sent) {
+    if (owner->stats.pressure_drain && owner->stats.pressure_active)
+      ++owner->stats.pressure_drains;
     udp_release_prefix(s, sent);
     s->deadline = current_ms + owner->config.udp_idle_timeout_ms;
   }
@@ -484,8 +578,8 @@ static uint32_t step_remaining_us(uint64_t start, uint32_t max_us)
 }
 
 /* Sparse bursts get the whole slice without waiting for a batch. Only a
- * full, successful request against runnable backlog earns extra time and
- * attempts. A short send cancels the bonus and any further FIFO sweeps. */
+ * full, successful request earns extra attempts. A short send cancels
+ * the bonus and any further FIFO sweeps. */
 static void udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
 {
   enum { NORMAL_LIMIT = 128, BULK_LIMIT = 256, MAX_SLICE_NS = 200000 };
@@ -496,7 +590,12 @@ static void udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
   uint64_t start = now_ns(), now = start;
   uint64_t available = (uint64_t)max_us * 1000;
   uint64_t normal = available / 2 < MAX_SLICE_NS ? available / 2 : MAX_SLICE_NS;
-  uint64_t slice_ns = sparse ? available : normal;
+  /* Under pressure even fan-out without one full batch gets the bulk
+   * slice up front. Reserve a fifth of the turn for other work. */
+  uint64_t bulk = available * 4 / 5;
+  if (bulk > MAX_SLICE_NS) bulk = MAX_SLICE_NS;
+  int pressure = owner->stats.pressure_drain && owner->stats.pressure_active;
+  uint64_t slice_ns = sparse ? available : pressure ? bulk : normal;
   if (sparse) ++owner->stats.udp_fast_sparse_drains;
   else ++owner->stats.udp_fast_bulk_drains;
   int efficient = 1;
@@ -517,9 +616,7 @@ static void udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
       if (efficient) ++turns;
     } else if (efficient && limit == NORMAL_LIMIT && pending >= 64 && count == UDP_BATCH) {
       limit = BULK_LIMIT;
-      /* 100 -> 160 us in a 200 us Product turn; retain the absolute cap. */
-      slice_ns = available * 4 / 5;
-      if (slice_ns > MAX_SLICE_NS) slice_ns = MAX_SLICE_NS;
+      slice_ns = bulk;
     }
     if (!turns && efficient && !sparse) turns = owner->stats.udp_fast_ready;
     now = now_ns();

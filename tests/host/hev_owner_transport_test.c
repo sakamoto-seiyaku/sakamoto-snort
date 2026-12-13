@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -74,6 +75,32 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
     }
   }
   return syscall(SYS_sendmsg, fd, msg, flags);
+}
+
+/* Observe selection of the real pinned scalar implementation, including
+ * checksums generated while the HEV owner is bound. */
+static unsigned scalar_calls;
+uint16_t __real_lwip_standard_chksum(const void *src, int len);
+uint16_t __wrap_lwip_standard_chksum(const void *src, int len)
+{
+  ++scalar_calls;
+  return __real_lwip_standard_chksum(src, len);
+}
+
+static int gro_error;
+static unsigned gro_attempts;
+
+int setsockopt(int fd, int level, int name, const void *value, socklen_t len)
+{
+  if (level == IPPROTO_UDP && name == 104) {
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof(peer);
+    assert(!getpeername(fd, (struct sockaddr *)&peer, &size));
+    assert(len == sizeof(int) && *(const int *)value == 1);
+    ++gro_attempts;
+    if (gro_error) { errno = gro_error; return -1; }
+  }
+  return syscall(SYS_setsockopt, fd, level, name, value, len);
 }
 
 /* Actual HEV owner/session/lwIP and UDP endpoint. Broker is deliberately a
@@ -231,6 +258,100 @@ static void warm_udp(hev_owner_t *owner, fixture_t *f, int v6, int endpoint, uin
   assert(!hev_owner_broker_complete(owner, 7, f->session, 1, &binding));
   step(owner);
   expect_payload(endpoint, 42, 1);
+}
+
+enum { GRO_SIZE = 1201, GRO_TAIL = 333, GRO_TOTAL = 2 * GRO_SIZE + GRO_TAIL };
+
+static hev_owner_output_result_t gro_output(void *opaque, const hev_owner_span_t *spans,
+    unsigned count, size_t total, const hev_owner_facts_t *facts,
+    uint64_t generation, uint64_t serial)
+{
+  fixture_t *f = opaque;
+  uint8_t packet[1500];
+  assert(generation == 7 && serial == f->outputs + 1 && f->outputs < 3);
+  assert(facts->transport_session == f->session && facts->underlay_epoch == 12);
+  assert(facts->uid == 10001 && (facts->availability & HEV_OWNER_UID_KNOWN));
+  size_t offset = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    assert(spans[i].length <= sizeof(packet) - offset);
+    memcpy(packet + offset, spans[i].data, spans[i].length);
+    offset += spans[i].length;
+  }
+  unsigned ip = (packet[0] >> 4) == 6 ? 40 : 20;
+  unsigned payload = f->outputs == 2 ? GRO_TAIL : GRO_SIZE;
+  assert(total == offset && total == ip + 8 + payload);
+  uint8_t *udp = packet + ip;
+  assert(udp[2] == 0x30 && udp[3] == 0x39 && (udp[6] || udp[7]));
+  assert(udp[4] * 256U + udp[5] == payload + 8);
+  struct pbuf p = {.payload = udp, .len = payload + 8, .tot_len = payload + 8};
+  if (ip == 40) {
+    ip6_addr_t src = {0}, dst = {0};
+    memcpy(src.addr, packet + 8, 16);
+    memcpy(dst.addr, packet + 24, 16);
+    assert(!ip6_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  } else {
+    ip4_addr_t src, dst;
+    memcpy(&src.addr, packet + 12, 4);
+    memcpy(&dst.addr, packet + 16, 4);
+    assert(!inet_chksum(packet, ip) && !inet_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  }
+  for (unsigned i = 0; i < payload; ++i) assert(udp[8 + i] == (uint8_t)(f->outputs + i));
+  /* Losing the middle graph admission cannot consume the tail. */
+  return ++f->outputs == 2 ? HEV_OWNER_OUTPUT_REJECTED : HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static void check_gro(hev_owner_config_t config, int v6, int error, int enabled)
+{
+  int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  assert(fd >= 0);
+  struct sockaddr_in addr4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+  struct sockaddr *addr = v6 ? (struct sockaddr *)&addr6 : (struct sockaddr *)&addr4;
+  socklen_t len = v6 ? sizeof(addr6) : sizeof(addr4);
+  assert(!bind(fd, addr, len) && !getsockname(fd, addr, &len));
+  fixture_t f = {0};
+  config.output = gro_output;
+  config.opaque = &f;
+  gro_error = error;
+  gro_attempts = scalar_calls = 0;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner);
+  warm_udp(owner, &f, v6, fd, ntohs(v6 ? addr6.sin6_port : addr4.sin_port));
+  assert(gro_attempts == (unsigned)enabled);
+  gro_error = 0;
+  assert(!getsockname(f.original_fd, addr, &len));
+  /* Real loopback UDP_SEGMENT produces one GRO cmsg on the connected
+   * socket, or three scalar datagrams if setsockopt was unavailable. */
+  uint8_t payload[GRO_TOTAL];
+  for (unsigned i = 0; i < GRO_TOTAL; ++i) payload[i] = i / GRO_SIZE + i % GRO_SIZE;
+  uint16_t size = GRO_SIZE;
+  _Alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof(size))] = {0};
+  struct iovec span = {payload, sizeof(payload)};
+  struct msghdr msg = {.msg_iov = &span, .msg_iovlen = 1, .msg_name = addr, .msg_namelen = len,
+                       .msg_control = control, .msg_controllen = sizeof(control)};
+  struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = IPPROTO_UDP;
+  c->cmsg_type = 103;
+  c->cmsg_len = CMSG_LEN(sizeof(size));
+  memcpy(CMSG_DATA(c), &size, sizeof(size));
+  assert(syscall(SYS_sendmsg, fd, &msg, 0) == GRO_TOTAL);
+  struct pollfd ready = {f.original_fd, POLLIN, 0};
+  assert(poll(&ready, 1, 1000) == 1);
+  for (int i = 0; i < 8 && f.outputs < 3; ++i) step(owner);
+  hev_owner_snapshot_t s = hev_owner_snapshot(owner);
+  unsigned merged = enabled && !error;
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+  assert(!!scalar_calls == !s.fast_chksum);
+#endif
+  assert(s.udp_gro_enabled == (unsigned)enabled && s.udp_gro_unsupported == !!error);
+  assert(s.udp_gro_calls == merged && s.udp_gro_segments == 3 * merged);
+  assert(s.udp_gro_max_segments == 3 * merged && s.udp_gro_bytes == GRO_TOTAL * merged);
+  assert(f.outputs == 3 && s.direct_received == 3 && s.output_accepted == 2 && s.output_rejected == 1);
+  assert(s.fault_count == 1 && s.faults[HEV_OWNER_FAULT_OUTPUT_REJECTED] == 1 && !s.pbufs);
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+  close(fd);
 }
 
 static void check_burst(hev_owner_config_t config, int v6, int endpoint, uint16_t port,
@@ -626,9 +747,42 @@ static void check_local_switch(hev_owner_config_t config, uint16_t port, int end
   assert(!hev_owner_destroy(owner));
 }
 
-int main(void)
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+static void check_chksum(void)
+{
+  static const uint16_t lengths[] = {255, 511, 1460, 9940, 9980, 65534, 65535};
+  _Alignas(8) static uint8_t input[UINT16_MAX + 8], copy[UINT16_MAX + 16];
+  uint32_t seed = 0x579dac13U;
+  for (unsigned pattern = 0; pattern < 5; ++pattern) {
+    for (unsigned i = 0; i < sizeof(input); ++i) {
+      seed = seed * 1664525U + 1013904223U;
+      input[i] = pattern == 0 ? 0 : pattern == 1 ? 255 : seed >> 24;
+    }
+    for (unsigned n = 0; n < 130 + sizeof(lengths) / sizeof(*lengths); ++n) {
+      uint16_t len = n < 130 ? n : lengths[n - 130];
+      for (unsigned offset = 0; offset < 8; ++offset) {
+        uint8_t *src = input + offset;
+        uint16_t expected = lwip_standard_chksum(src, len);
+        assert(sakamoto_lwip_chksum(src, len) == expected);
+        assert((inet_chksum(src, len) ^ expected) == UINT16_MAX);
+        for (unsigned d = 0; d < 8; ++d) {
+          uint8_t *dst = copy + 8 + d;
+          memset(dst - 1, 0xa5, (size_t)len + 2);
+          assert(LWIP_CHKSUM_COPY(dst, src, len) == expected);
+          assert(!memcmp(src, dst, len) && dst[-1] == 0xa5 && dst[len] == 0xa5);
+        }
+      }
+    }
+  }
+}
+#endif
+
+int main(int argc, char **argv)
 {
   alarm(5);
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+  if (argc == 2 && !strcmp(argv[1], "chksum")) { check_chksum(); return 0; }
+#endif
   int endpoint = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   assert(endpoint >= 0);
   struct sockaddr_in address = {.sin_family = AF_INET,
@@ -646,9 +800,26 @@ int main(void)
     .task_stack_bytes = 32768, .broker_timeout_ms = 1000,
     .udp_idle_timeout_ms = 1000, .output = output, .broker = broker,
     .trace = trace, .opaque = &f};
+  if (argc == 2 && !strcmp(argv[1], "gro")) {
+    close(endpoint);
+    check_gro(config, 0, 0, 1);
+    check_gro(config, 1, 0, 1);
+    check_gro(config, 0, ENOPROTOOPT, 1);
+    check_gro(config, 0, EOPNOTSUPP, 1);
+    check_gro(config, 0, EINVAL, 1);
+    assert(!setenv("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM", "0", 1));
+    check_gro(config, 0, 0, 1);
+    assert(scalar_calls);
+    assert(!setenv("SAKAMOTO_PRODUCT_VPN_UDP_GRO", "0", 1));
+    check_gro(config, 0, 0, 0);
+    return 0;
+  }
   check_udp_segment(config, endpoint, port);
   check_pressure(config, port, &binding);
+  /* Pin the original half-slab relief and syscall budgets in the rollback arm. */
+  assert(!setenv("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN", "0", 1));
   check_fast_drain(config, port, &binding);
+  assert(!unsetenv("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN"));
   check_local_switch(config, port, endpoint, &binding);
   hev_owner_t *owner = hev_owner_create(&config);
   assert(owner);

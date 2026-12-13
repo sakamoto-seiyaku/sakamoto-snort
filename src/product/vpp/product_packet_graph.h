@@ -214,6 +214,11 @@ uint32_t product_packet_graph_trace_limit (void);
 uint32_t product_packet_graph_worker_count (void);
 uint64_t product_packet_graph_hash_seed (void);
 uint32_t product_packet_graph_handoff_credits (void);
+/* The TUN credit input and admit node share the terminal edge. */
+#define PRODUCT_ADMIT_TERMINAL_EDGE 0
+struct product_vpn_admit_hold;
+void product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
+  struct product_vpn_admit_hold *hold, int stopping);
 /* Snapshot only. Admission still reserves the canonical owner's credit. */
 typedef struct {
   uint64_t published, rejected;

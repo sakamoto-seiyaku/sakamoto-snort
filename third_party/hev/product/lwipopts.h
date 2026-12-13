@@ -5,6 +5,7 @@
 /* Dual-stack transport profile. VPP owns shared validation/reassembly/policy;
  * lwIP owns TCP/UDP transport and its own protocol-required buffering. */
 #include <stddef.h>
+#include <stdint.h>
 #define NO_SYS 1
 #define SYS_LIGHTWEIGHT_PROT 0
 #define LWIP_TIMERS 0
@@ -79,7 +80,20 @@ void hev_lwip_free(void *memory);
 #define PBUF_LINK_HLEN 0
 #define CHECKSUM_CHECK_IP 1
 #define CHECKSUM_CHECK_UDP 1
+#define CHECKSUM_CHECK_TCP 1
 #define LWIP_CHECKSUM_ON_COPY 1
+#ifndef SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+#define SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM 1
+#endif
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+/* Keep the pinned scalar implementation for the runtime comparison arm. */
+#define LWIP_CHKSUM_ALGORITHM 2
+uint16_t lwip_standard_chksum(const void *dataptr, int len);
+uint16_t sakamoto_lwip_chksum(const void *dataptr, int len);
+uint16_t sakamoto_lwip_chksum_copy(void *dst, const void *src, uint16_t len);
+#define LWIP_CHKSUM sakamoto_lwip_chksum
+#define LWIP_CHKSUM_COPY sakamoto_lwip_chksum_copy
+#endif
 #define LWIP_DONT_PROVIDE_BYTEORDER_FUNCTIONS
 
 #endif

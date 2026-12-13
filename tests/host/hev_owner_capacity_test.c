@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -24,7 +25,7 @@ typedef struct {
   int family, automatic, unreachable, endpoint, options, pressure, last_fd, peer;
   uint16_t port;
   hev_lwip_context_t *lwip;
-  uint32_t seq, ack;
+  uint32_t seq, ack, pressure_active;
   unsigned syns, fins, stalls, unresponsive;
 } fixture_t;
 
@@ -247,6 +248,7 @@ static void stop(fixture_t *f)
   hev_owner_snapshot_t s = hev_owner_snapshot(f->owner);
   assert(s.stopped && !s.sessions && !s.input_packets && !s.input_pbufs && !s.pbufs && !s.sockets);
   assert(!s.udp_fast_pending && !s.udp_fast_ready && s.pool_allocations == s.pool_frees);
+  assert(!s.input_occupancy && !s.pressure_active && !__atomic_load_n(&f->pressure_active, __ATOMIC_ACQUIRE));
   for (unsigned i = 0; i < 9; ++i) assert(!s.session_stage_live[i]);
   assert(!s.pcbs && s.pcb_allocations == s.pcb_frees && !s.lwip_heap_live);
   assert(!s.sessions_live && !s.listener_pcb_live && !s.udp_pcb_live && !s.udp_live);
@@ -307,6 +309,7 @@ static void setup(fixture_t *f, int family, unsigned mode)
     config.task_stack_bytes = 65536;
     config.output = capture_tcp;
   }
+  config.pressure_active = &f->pressure_active;
   f->owner = hev_owner_create(&config);
   assert(f->owner);
 }
@@ -553,7 +556,10 @@ static void check_sparse_fds(int family)
   stop(&f);
 }
 
-static void check_rotation(int family)
+/* With pressure disabled this checks the original bounded 128-packet
+ * rotation. With it enabled, no single queue reaches a full batch: only
+ * owner-wide pressure can free credits before the first scheduler step. */
+static void check_rotation(int family, int pressure)
 {
   fixture_t f;
   setup(&f, family, 8);
@@ -570,19 +576,43 @@ static void check_rotation(int family)
   echo(&f, 64);
   assert(f.requests == 64);
   hev_owner_snapshot_t before = hev_owner_snapshot(f.owner);
+  assert(before.pressure_drain == (unsigned)pressure);
+  unsigned next[64] = {0};
   for (unsigned seq = 0; seq < 4; ++seq) {
     for (unsigned i = 0; i < 64; ++i) {
-      unsigned size = build_packet(&f, packet, 13000 + i, 1, seq * 64 + i, 0);
+      /* The fourth wave targets a different session from the FIFO head. */
+      unsigned id = pressure && seq == 3 ? (i + 32) % 64 : i;
+      unsigned size = build_packet(&f, packet, 13000 + id, 1, seq * 64 + id, 0);
       assert(hev_owner_input_copy_context(f.owner, packet, size, &facts, f.generation,
                                           &context) == HEV_OWNER_INPUT_ACCEPTED);
-      assert(context.session == sessions[i] && context.underlay_epoch == 19);
+      assert(context.session == sessions[id] && context.underlay_epoch == 19);
+      unsigned n = 64 * seq + i + 1;
+      if (n == 191 || n == 192 || (pressure && (n == 223 || n == 224))) {
+        hev_owner_snapshot_t s = hev_owner_snapshot(f.owner);
+        unsigned used = n <= 192 ? n : 192 - 2 * (n - 192);
+        assert(s.input_occupancy == used && s.input_highwater == (n < 192 ? n : 192));
+        assert(s.pressure_active == (n >= 192 && n < 224));
+        assert(s.pressure_active == __atomic_load_n(&f.pressure_active, __ATOMIC_ACQUIRE));
+      }
     }
   }
   hev_owner_snapshot_t queued = hev_owner_snapshot(f.owner);
-  assert(queued.udp_fast_pending == 256 && queued.udp_fast_ready == 64);
+  assert(queued.pressure_enters == 1 && !queued.fault_count && queued.steps == before.steps);
+  if (pressure) {
+    assert(!queued.pressure_active && queued.pressure_drains == 32);
+    assert(queued.udp_fast_pending == 160 && queued.udp_fast_ready == 64);
+    assert(queued.direct_sent == before.direct_sent + 96);
+    for (unsigned i = 0; i < 96; ++i) {
+      uint8_t byte;
+      assert(recv(f.endpoint, &byte, 1, 0) == 1);
+      assert(byte % 64U == i / 3 && byte / 64U == next[i / 3]++);
+    }
+  } else {
+    assert(queued.udp_fast_pending == 256 && queued.udp_fast_ready == 64);
+    assert(queued.pressure_active && queued.input_highwater == 256 && !queued.pressure_drains);
+  }
   assert(queued.session_stage_live[3] == 64 && queued.session_stage_highwater[0] == 64);
   assert(queued.pool_allocations == before.pool_allocations);
-  unsigned next[64] = {0};
   while (queued.input_packets) {
     hev_owner_step_result_t result = hev_owner_step(f.owner, 8, 10000);
     hev_owner_snapshot_t after = hev_owner_snapshot(f.owner);
@@ -637,9 +667,12 @@ static void check_mixed_credits(int family)
     assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
   hev_owner_snapshot_t s = hev_owner_snapshot(f.owner);
   assert(s.pool_live == 2 && s.udp_fast_pending == 1022);
+  assert(s.input_occupancy == 1024 && s.input_highwater == 1024 && s.pressure_active);
+  assert(s.pressure_enters == 1 && !s.pressure_drains && !s.udp_fast_ready);
   assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_NO_CAPACITY);
   assert(hev_owner_input_copy(f.owner, packet, n, &facts, f.generation) == HEV_OWNER_INPUT_NO_CAPACITY);
   assert(hev_owner_snapshot(f.owner).faults[HEV_OWNER_FAULT_PACKET_CREDIT] == 2);
+  assert(hev_owner_snapshot(f.owner).input_highwater == 1024);
   stop(&f);
 }
 
@@ -692,6 +725,10 @@ int main(int argc, char **argv)
 {
   alarm(15);
   int family = argc > 1 && !strcmp(argv[1], "ipv6") ? 6 : 4;
+  if (argc == 3 && !strcmp(argv[2], "pressure")) {
+    check_rotation(family, 1);
+    return 0;
+  }
   check_tcp_drain(family, REPLY_AFTER_FIN);
   check_tcp_drain(family, FULL_RING);
   check_tcp_drain(family, SILENT_PEER);
@@ -700,7 +737,9 @@ int main(int argc, char **argv)
   check_slab(family);
   check_mixed_credits(family);
   check_sparse_fds(family);
-  check_rotation(family);
+  assert(!setenv("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN", "0", 1));
+  check_rotation(family, 0);
+  assert(!unsetenv("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN"));
   const hev_owner_fault_t reasons[] = {HEV_OWNER_FAULT_NONE,
     HEV_OWNER_FAULT_SESSION_CAPACITY, HEV_OWNER_FAULT_PCB_CAPACITY,
     HEV_OWNER_FAULT_SOCKET_CAPACITY, HEV_OWNER_FAULT_PACKET_CREDIT, HEV_OWNER_FAULT_PBUF_CAPACITY};

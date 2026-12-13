@@ -12,6 +12,14 @@ int main (void)
   product_runtime_topology_owner_map (&map, 4, NULL);
   assert (map.weighted && map.slots[0] == 15 && map.slots[1] == 15 &&
           map.slots[2] == 15 && map.slots[3] == 19);
+  const char *arms[] = { "14,14,14,22", "13,13,13,25" };
+  for (unsigned i = 0; i < 2; ++i)
+    {
+      assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS", arms[i], 1));
+      product_runtime_topology_owner_map (&map, 4, NULL);
+      assert (map.weighted && map.slots[3] == 22 + 3 * i);
+      for (unsigned j = 0; j < 3; ++j) assert (map.slots[j] == 14 - i);
+    }
   assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS", "1,1,1,1", 1));
   product_runtime_topology_owner_map (&map, 4, NULL);
   assert (!map.weighted);

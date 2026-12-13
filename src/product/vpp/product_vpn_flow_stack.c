@@ -34,6 +34,7 @@ typedef struct {
   uint64_t last_turn_ns, sparse_turns, broker_budget_hits, notified_tasks;
   uint32_t index, credit_recovered, broker_budget, fixed_broker_budget;
   unsigned sparse;
+  uint32_t pressure_active;
   unsigned high_input, busy_turns, broker_ready;
   uint8_t *local_message;
   size_t local_capacity, local_length;
@@ -79,6 +80,16 @@ static void schedule(vlib_main_t *vm)
   if (!product_vpn_stack_publish(&owner->pending_since_ns, clock_ns())) return;
   __atomic_fetch_add(&owner->schedule_calls, 1, __ATOMIC_RELAXED);
   vlib_node_set_interrupt_pending(vm, product_vpn_flow_stack_input_node.index);
+}
+
+uint32_t product_vpn_flow_stack_pressure_active(uint32_t index, uint64_t generation)
+{
+  if (index >= active_owner_count()) return 0;
+  product_vpn_stack_owner_t *owner = &owners[index];
+  if (!__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE) ||
+      owner->generation != generation ||
+      __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) return 0;
+  return __atomic_load_n(&owner->pressure_active, __ATOMIC_ACQUIRE);
 }
 
 void product_vpn_flow_stack_driver_return_recovered(uint32_t index, uint64_t generation)
@@ -289,6 +300,7 @@ static int start_owner(uint64_t generation, u32 index)
   owner->index = index;
   owner->generation = generation;
   owner->high_input = owner->busy_turns = owner->broker_ready = 0;
+  config.pressure_active = &owner->pressure_active;
   owner->credit_recovered = 0;
   if (!configure_broker_budget(owner)) return 0;
   owner->last_turn_ns = 0;
@@ -572,11 +584,15 @@ int product_vpn_flow_stack_driver_dns_authorize(vlib_main_t *vm, uint64_t genera
 static u32 driver_quanta(product_vpn_stack_owner_t *owner)
 {
   if (__atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) return 8;
-  /* Per-shard hysteresis, plus sustained runnable work even at low input
-   * depth (downloads). Never schedule on depth alone: it may be blocked. */
-  if (owner->snapshot.input_packets >= 768) owner->high_input = 1;
-  else if (owner->snapshot.input_packets < 512) owner->high_input = 0;
-  if (owner->snapshot.input_packets >= 960 || owner->busy_turns >= 4) return 32;
+  /* Depth alone never schedules a turn: all sockets may be blocked.
+   * Keep the original packet-count ramp for pressure-drain comparisons. */
+  uint32_t depth = owner->snapshot.input_packets;
+  if (owner->snapshot.pressure_drain) {
+    owner->high_input = __atomic_load_n(&owner->pressure_active, __ATOMIC_RELAXED);
+    depth = owner->snapshot.input_occupancy;
+  } else if (depth >= 768) owner->high_input = 1;
+  else if (depth < 512) owner->high_input = 0;
+  if (depth >= 960 || owner->busy_turns >= 4) return 32;
   /* Serve the first fan-out after idle without waiting for busy hysteresis. */
   return owner->sparse || owner->high_input || owner->busy_turns >= 2 ? 16 : 8;
 }
@@ -860,6 +876,13 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)s->udp_send_requested, (unsigned long long)s->udp_send_datagrams,
     (unsigned long long)s->udp_send_partial, (unsigned long long)s->udp_send_blocked,
     (unsigned long long)s->udp_send_max);
+  vlib_cli_output(vm, "flow_stack.pressure owner=%u enabled=%u pressure_active=%u pressure_enters=%llu pressure_drains=%llu input_occupancy=%u input_highwater=%u fast_chksum=%u",
+    index, s->pressure_drain, s->pressure_active, (unsigned long long)s->pressure_enters,
+    (unsigned long long)s->pressure_drains, s->input_occupancy, s->input_highwater, s->fast_chksum);
+  vlib_cli_output(vm, "flow_stack.udp_gro owner=%u enabled=%u calls=%llu segments=%llu bytes=%llu unsupported=%llu max_segs=%llu",
+    index, s->udp_gro_enabled, (unsigned long long)s->udp_gro_calls,
+    (unsigned long long)s->udp_gro_segments, (unsigned long long)s->udp_gro_bytes,
+    (unsigned long long)s->udp_gro_unsupported, (unsigned long long)s->udp_gro_max_segments);
   vlib_cli_output(vm, "flow_stack.udp_gso owner=%u enabled=%u calls=%llu segments=%llu bytes=%llu fallback=%llu unsupported=%llu max_segs=%llu",
     index, limits.udp_segment, (unsigned long long)s->udp_gso_calls,
     (unsigned long long)s->udp_gso_segments, (unsigned long long)s->udp_gso_bytes,

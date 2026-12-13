@@ -13,6 +13,31 @@ typedef struct {
   uint32_t buffer;
 } product_vpn_pending_slot_t;
 
+/* An index in this FIFO still occupies its original capture slot. Only
+ * the TUN worker touches the queue; the native buffer retains both the
+ * parsed graph metadata and the adapter obligation. */
+#define PRODUCT_VPN_ADMIT_HOLD_LIMIT 16U
+typedef struct {
+  uint32_t indices[PRODUCT_VPN_ADMIT_HOLD_LIMIT];
+  uint8_t head, count;
+} product_vpn_admit_fifo_t;
+
+static inline int product_vpn_admit_push(product_vpn_admit_fifo_t *fifo, uint32_t bi)
+{
+  if (fifo->count == PRODUCT_VPN_ADMIT_HOLD_LIMIT) return 0;
+  fifo->indices[(fifo->head + fifo->count) % PRODUCT_VPN_ADMIT_HOLD_LIMIT] = bi;
+  ++fifo->count;
+  return 1;
+}
+
+static inline uint32_t product_vpn_admit_pop(product_vpn_admit_fifo_t *fifo)
+{
+  uint32_t bi = fifo->indices[fifo->head];
+  fifo->head = (fifo->head + 1) % PRODUCT_VPN_ADMIT_HOLD_LIMIT;
+  --fifo->count;
+  return bi;
+}
+
 /* Origin worker only. The low eight bits of the next sequence are also
  * the rotating cursor. Never recycle a sequence within a generation. */
 typedef struct {

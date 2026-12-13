@@ -1,0 +1,47 @@
+--- a/src/hev-socks5-session-udp.h
++++ b/src/hev-socks5-session-udp.h
+@@ -14,2 +14,3 @@
+ #include <hev-task-mutex.h>
++#include <lwip/ip_addr.h>
+ #include <sys/socket.h>
+@@ -80,2 +81,5 @@
+ int hev_socks5_session_udp_direct_send (HevSocks5SessionUDP *self);
++/* Synchronously borrow one complete payload, including a split GRO segment. */
++int hev_socks5_session_udp_direct_output (HevSocks5SessionUDP *self,
++    void *payload, u16_t length, const ip_addr_t *source);
+ int hev_socks5_session_udp_direct_receive (HevSocks5SessionUDP *self,
+--- a/src/hev-socks5-session-udp.c
++++ b/src/hev-socks5-session-udp.c
+@@ -411,3 +411,2 @@
+     ip_addr_t source = self->pcb->local_ip;
+-    struct pbuf *packet;
+     ssize_t result;
+@@ -475,7 +474,13 @@
+     }
+-    packet = pbuf_alloc_reference (scratch, result, PBUF_REF);
+-    if (!packet) {
+-        *output_result = ERR_MEM;
+-        return 1;
+-    }
++    *output_result = hev_socks5_session_udp_direct_output (self, scratch, result, &source);
++    return 1;
++}
++
++int
++hev_socks5_session_udp_direct_output (HevSocks5SessionUDP *self,
++    void *payload, u16_t length, const ip_addr_t *source)
++{
++    struct pbuf *packet = pbuf_alloc_reference (payload, length, PBUF_REF);
++    if (!packet)
++        return ERR_MEM;
+     hev_task_mutex_lock (self->mutex);
+@@ -483,3 +488,3 @@
+     if (self->direct_destination_length) self->pcb->ttl = 255;
+-    *output_result = udp_sendfrom (self->pcb, packet, &source, self->pcb->local_port);
++    int result = udp_sendfrom (self->pcb, packet, source, self->pcb->local_port);
+     self->pcb->ttl = ttl;
+@@ -487,3 +492,3 @@
+     pbuf_free (packet);
+-    return 1;
++    return result;
+ }

@@ -137,7 +137,7 @@ typedef struct {
   u32 handoff_credits[PRODUCT_GRAPH_WORKERS], lifecycle_handoffs;
   u32 completion_pending_returns, lifecycle_buffers, lifecycle_obligations;
   u32 lifecycle_completion_frames, lifecycle_settlements, lifecycle_returns;
-  u32 misroute_next, owner_count;
+  u32 misroute_next, owner_count, accepting, enabled;
   product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
 } product_packet_graph_main_t;
@@ -145,10 +145,8 @@ typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_han
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
 static product_packet_graph_main_t product_packet_graph_main;
 static unsigned primary_edges;
-static void product_vpn_tun_primary_recovered(uint64_t generation) {
-  assert(generation==product_packet_graph_main.generation);
-  ++primary_edges;
-}
+static void tun_credit_interrupt(void) { ++primary_edges; }
+static u32 vlib_get_worker_index(u32 thread) { assert(thread); return thread - 1; }
 static struct { u32 index; } product_packet_completion_retry_node = { 21 };
 #define TEST_BUFFERS 768
 static u8 *arena;
@@ -188,7 +186,7 @@ static void checked_prefetch(const void *pointer, size_t bytes, unsigned mode) {
 #define vlib_prefetch_buffer_header(buffer,mode) checked_prefetch((buffer),sizeof(*(buffer)),(mode))
 #define vlib_prefetch_buffer_data(buffer,mode) checked_prefetch((buffer)->data,sizeof((buffer)->data),(mode))
 static u32 vlib_get_worker_thread_index(u32 worker) {
-  assert(worker < PRODUCT_GRAPH_WORKERS);
+  assert(worker <= PRODUCT_GRAPH_WORKERS);
   return worker + 1;
 }
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm, u32 index) {
@@ -302,22 +300,47 @@ assert "product_graph_admit_owner (&product_packet_graph_main.owner_map," in gra
 assert '#define product_owner_assign product_graph_fragment_assign\n#include "product_packet_reassembly_graph.inc"' in graph
 watermark = tun_header.index("static inline uint32_t product_vpn_tun_primary_watermark")
 dependencies += tun_header[watermark:tun_header.index("\n}", watermark)+2] + "\n"
+adapter = (PRODUCT / "product_vpn_tun_adapter.c").read_text()
+dependencies += r'''
+#define TUN_PENDING PRODUCT_VPN_PENDING_CAPACITY
+#define TUN_RESUME_CREDIT 3
+static struct {
+  u64 generation, primary_waiting;
+  u32 origin_worker, stop_started, admit_hold;
+  product_vpn_admit_hold_t hold;
+  product_vpn_pending_slots_t capture;
+} tun;
+static void tun_resume_reads(vlib_main_t *main, unsigned reason) {
+  assert(main && reason == TUN_RESUME_CREDIT);
+}
+'''
+dependencies += re.search(r"^#define TUN_WAIT_CAPTURE .*", adapter, re.M).group(0) + "\n"
+dependencies += function(graph, "product_packet_graph_primary_credit_available")
+dependencies += adapter[adapter.index("void product_vpn_tun_primary_recovered"):
+                        adapter.index("/* Only the origin worker")]
+dependencies += function(graph, "product_packet_graph_io_only_ingress")
+dependencies += function(graph, "product_primary_queued")
+dependencies += function(graph, "product_primary_credit_miss")
 dependencies += function(graph, "product_primary_credit_notify")
 dependencies += function(graph, "product_primary_credit_returned")
 dependencies += function(admit, "product_batch_prefetch_buffer")
 stats = r'''
-static product_packet_batch_stats_t packet_stats[PRODUCT_GRAPH_WORKERS + 1];
+static product_packet_batch_stats_t packet_stats[PRODUCT_GRAPH_WORKERS + 2];
 static product_packet_batch_stats_t *product_packet_batch_counters(vlib_main_t *vm) {
-  assert(vm && vm->thread_index <= PRODUCT_GRAPH_WORKERS);
+  assert(vm && vm->thread_index <= PRODUCT_GRAPH_WORKERS + 1);
   return &packet_stats[vm->thread_index];
 }
 static product_completion_return_queue_t product_completion_returns[PRODUCT_GRAPH_WORKERS + 1];
 '''
 primary_helpers = "\n".join(function(admit, name) for name in (
-    "product_primary_batch_flush", "product_primary_batch_append"))
+    "product_primary_batch_flush", "product_primary_batch_stage", "product_primary_batch_append"))
+primary_helpers += function(graph, "product_packet_graph_retry_admit")
+primary_helpers += adapter[adapter.index("VLIB_NODE_FN(product_vpn_tun_credit_node)"):
+                           adapter.index("VLIB_REGISTER_NODE(product_vpn_tun_credit_node)")]
 
 suffix = r'''
 static vlib_main_t vm = {.thread_index = 1};
+static u32 publish_order[TEST_BUFFERS], publish_count;
 static vlib_node_runtime_t node = {.node_index = 21};
 static product_buffer_metadata_t transferred_metadata[TEST_BUFFERS], terminal_metadata[TEST_BUFFERS];
 
@@ -364,6 +387,9 @@ static int product_vpn_tun_complete_from_graph(vlib_main_t *main, u32 index,
   assert(main == &vm && live[index] && ++vpn_callbacks[index] == 1);
   assert_local_completion(index, item);
   assert(item->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  if(origin_case==3)
+    assert(product_vpn_pending_release(&tun.capture,item->obligation.queue_generation,
+                                       item->obligation.token,index));
   return !(item->flags & PRODUCT_COMPLETION_REPLAY_PROBE);
 }
 
@@ -415,6 +441,7 @@ static u32 vlib_buffer_enqueue_to_thread_retained(vlib_main_t *main,
     ++attempted[index];
     if (queue == product_packet_graph_main.primary_frame_queue) {
       assert(count <= PRODUCT_PACKET_BATCH_SIZE);
+      publish_order[publish_count++] = index;
       product_metadata_load((vlib_buffer_t *)(arena + page_bytes * index), &transferred_metadata[index]);
       assert(transferred_metadata[index].state_bits & PRODUCT_META_HANDOFF_CREDIT);
     } else {
@@ -467,7 +494,9 @@ static void reset(void) {
   };
   bulk_reads = prefetches = native_calls = physical_publications = 0;
   interrupts = scheduled = schedules = release_primary_on_transfer = 0;
-  native_free_calls = origin_case = primary_edges = 0;
+  native_free_calls = origin_case = primary_edges = publish_count = 0;
+  memset(&tun,0,sizeof(tun));tun.generation=tun.capture.generation=741;
+  tun.origin_worker=2;
 }
 
 static vlib_buffer_t *new_buffer(u32 index) {
@@ -538,6 +567,90 @@ static void seed_queue(u32 count, u16 head, int hold_all) {
     product_completion_defer(&vm, i, &item);
   }
   assert(product_packet_graph_main.completion_pending_returns == count);
+}
+
+static int admit_capture(u32 bi,u16 owner) {
+  product_primary_batch_t batch={0};
+  product_buffer_metadata_t m=primary(bi,owner,PRODUCT_PACKET_PROVENANCE_VPN_TUN);
+  product_adapter_obligation_t o={.queue_generation=tun.generation,.token=m.origin_obligation_id,
+    .origin_worker=tun.origin_worker,.kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN};
+  memcpy(vlib_get_buffer(&vm,bi)->opaque,&o,sizeof(o));
+  product_vpn_pending_commit(&tun.capture,o.token,bi);
+  product_packet_processing_bypass_reason_t reason=PRODUCT_PACKET_BYPASS_NONE;
+  int ok=product_primary_batch_append(&vm,&node,&batch,bi,&m,&reason);
+  product_primary_batch_flush(&vm,&node,&batch);
+  if(!ok) assert(reason==PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED);
+  return ok;
+}
+
+static void start_hold(void) {
+  reset();vm.thread_index=3;tun.admit_hold=1;
+  product_packet_graph_main_t *g=&product_packet_graph_main;
+  g->owner_count=2;g->enabled=g->accepting=1;
+  g->adapter_kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN;
+  g->primary_credit_limit=2;g->handoff_credits[0]=g->handoff_credits[1]=0;
+  g->lifecycle_handoffs=4;
+}
+
+static void admit_hold(void) {
+  product_packet_graph_main_t *g=&product_packet_graph_main;
+  start_hold();
+  assert(admit_capture(0,0) && admit_capture(1,0) && admit_capture(2,1));
+  assert(tun.hold.pending==3 && tun.primary_waiting==3 && !primary_edges);
+  assert(!native_calls && g->lifecycle_handoffs==4 && !g->primary_rejected);
+  product_primary_credit_returned(g,1);
+  assert(primary_edges==1 && tun.primary_waiting==1);
+  /* A fresh arrival behind the recovered head must not take its credit. */
+  assert(admit_capture(3,1) && !native_calls && g->handoff_credits[1]==1);
+  product_vpn_tun_credit_node_fn(&vm,&node,0);
+  assert(publish_count==1 && publish_order[0]==2 && tun.hold.pending==3);
+  assert(tun.primary_waiting==3 && g->lifecycle_handoffs==4);
+  product_primary_credit_returned(g,0);product_primary_credit_returned(g,0);
+  product_primary_credit_returned(g,1);
+  assert(primary_edges==3 && !tun.primary_waiting);
+  product_vpn_tun_credit_node_fn(&vm,&node,0);
+  assert(publish_count==4 && publish_order[1]==0 && publish_order[2]==3 && publish_order[3]==1);
+  assert(!tun.hold.pending && tun.hold.retried==4 && tun.hold.retained==4);
+  assert(g->primary_published==4 && !g->primary_rejected && g->lifecycle_handoffs==4);
+  for(u32 i=0;i<4;i++){
+    assert(transferred_metadata[i].expected_owner==(i>=2));
+    assert(transferred_metadata[i].origin_obligation_id==10000+i && transfers[i]==1);
+    product_primary_credit_returned(g,i>=2);
+    assert(product_vpn_pending_release(&tun.capture,tun.generation,10000+i,i));
+  }
+  assert(!tun.capture.count && !g->lifecycle_handoffs);
+  start_hold();
+  for(u32 i=0;i<16;i++)assert(admit_capture(i,0));
+  assert(!admit_capture(16,0));
+  assert(g->primary_rejected_credit==1 && tun.hold.overflowed==1 && tun.hold.retained==16);
+  assert(!g->primary_published && tun.capture.count==17);
+  start_hold();
+  /* Stop while saturated: settle the same native indices through terminal
+   * and the production origin node without waiting for another credit. */
+  for(u32 i=0;i<32;i++)assert(admit_capture(i,i%2));
+  tun.stop_started=1;tun.primary_waiting=0;origin_case=3;
+  product_vpn_tun_credit_node_fn(&vm,&node,0);
+  assert(tun.hold.drained_on_stop==32 && !tun.hold.pending && !tun.hold.retried);
+  assert(!native_calls && tun.capture.count==32 && g->lifecycle_handoffs==4);
+  vlib_frame_t frame={.n_vectors=32};
+  for(u32 i=0;i<32;i++){
+    assert(terminals[i]==1 && live[i] && !attempted[i]);
+    assert(product_metadata_terminal_intent(&terminal_metadata[i])==PRODUCT_PACKET_INTENT_DROP_RUNTIME);
+    assert(!(terminal_metadata[i].state_bits & PRODUCT_META_HANDOFF_CREDIT));
+    vlib_buffer_t *b=vlib_get_buffer(&vm,i);
+    memcpy(&origin_expected[i].obligation,b->opaque,sizeof(product_adapter_obligation_t));
+    origin_expected[i].terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+    origin_expected[i].flags=0;
+    memcpy(b->opaque2,&origin_expected[i],sizeof(origin_expected[i]));
+    ++g->lifecycle_completion_frames; frame.vectors[i]=i;
+  }
+  assert(product_packet_origin_completion_node_fn(&vm,&node,&frame)==32);
+  assert(!tun.capture.count && !g->lifecycle_buffers && !g->lifecycle_obligations);
+  assert(!g->lifecycle_completion_frames && g->lifecycle_returns==32);
+  for(u32 i=0;i<32;i++)assert(native_frees[i]==1);
+  start_hold();tun.admit_hold=0;assert(!admit_capture(0,0) && !tun.hold.retained);
+  vm.thread_index=1;
+  puts("PASS live capture credit IRQ, owner FIFO/round robin, overflow, stop terminal and native reclaim");
 }
 
 static void primary_mixed64_regression(void) {
@@ -659,6 +772,7 @@ static void primary_boundaries(void) {
   product_packet_graph_main.handoff_credits[0]=0;
   product_packet_graph_main.handoff_credits[1]=1;
   product_packet_graph_main.lifecycle_handoffs=63;
+  tun.primary_waiting=TUN_WAIT_CAPTURE;
   metadata=primary(0,1,PRODUCT_PACKET_PROVENANCE_VPN_TUN);
   rejected[0]=1;
   assert(product_primary_batch_append(&vm,&node,&batch,0,&metadata,&reason));
@@ -1161,6 +1275,7 @@ int main(void) {
   setvbuf(stdout, 0, _IONBF, 0);
   owner_placement();
   parsed_udp_facts_survive_inline_metadata();
+  admit_hold();
   primary_mixed64_regression();
   primary_partial();
   primary_boundaries();

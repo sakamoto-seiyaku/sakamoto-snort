@@ -330,6 +330,7 @@ typedef struct
   u64 completion_returns, completion_deferred, completion_retry_attempts;
 #endif
   u32 handoff_credits[PRODUCT_GRAPH_WORKERS];
+  u8 lifecycle_cacheline_pad[64];
   u32 lifecycle_obligations;
   u32 lifecycle_buffers;
   u32 lifecycle_handoffs;
@@ -1174,14 +1175,14 @@ product_handoff_credit_release (product_packet_graph_main_t *graph,
 /* The last available credit can be restored by a retained enqueue
  * rejection as well as a dequeue. Both must honor an armed capture wait. */
 static void
-product_primary_credit_notify (product_packet_graph_main_t *graph, u32 previous)
+product_primary_credit_notify (product_packet_graph_main_t *graph, u16 owner, u32 previous)
 {
   if (graph->adapter_kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN) return;
   if (graph->owner_count > 1)
     {
       /* Every saturated shard has a 0 -> 1 edge. The origin rechecks the
        * mask after arming and bounds a partial-shard wait independently. */
-      if (!previous) product_vpn_tun_primary_recovered (graph->generation);
+      if (!previous) product_vpn_tun_primary_recovered (graph->generation, owner, 1);
       return;
     }
 
@@ -1192,13 +1193,15 @@ product_primary_credit_notify (product_packet_graph_main_t *graph, u32 previous)
    * exchange consumes an arm only once, even if both edges are reached. */
   if ((previous < watermark && updated >= watermark) ||
       (updated && updated == capacity))
-    product_vpn_tun_primary_recovered (graph->generation);
+    product_vpn_tun_primary_recovered (graph->generation, owner, 1);
+  else if (!previous)
+    product_vpn_tun_primary_recovered (graph->generation, owner, 0);
 }
 
 static void
 product_primary_credit_returned (product_packet_graph_main_t *graph, u16 owner)
 {
-  product_primary_credit_notify (graph, product_handoff_credit_release (graph, owner));
+  product_primary_credit_notify (graph, owner, product_handoff_credit_release (graph, owner));
 }
 #endif
 
@@ -1322,10 +1325,11 @@ enum
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   PRODUCT_ADMIT_NEXT_FRAGMENT_STEER,
   PRODUCT_ADMIT_NEXT_OWNER_GUARD,
-#endif
   PRODUCT_ADMIT_NEXT_POLICY,
   PRODUCT_ADMIT_NEXT_TERMINAL,
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#else
+  PRODUCT_ADMIT_NEXT_TERMINAL = PRODUCT_ADMIT_TERMINAL_EDGE,
+  PRODUCT_ADMIT_NEXT_POLICY,
   PRODUCT_ADMIT_NEXT_REASSEMBLY,
 #endif
   PRODUCT_ADMIT_N_NEXT,
@@ -1378,11 +1382,35 @@ product_capacity_configure_empty (product_packet_graph_main_t *graph,
     clib_atomic_store_rel_n (&graph->handoff_credits[i], credits);
 }
 
+/* Only the dedicated VPN capture worker may see or mutate the FIFO.
+ * Remote HEV returns, reassembly owners and Root retain their own paths. */
+static_always_inline int
+product_primary_queued (vlib_main_t *vm, u16 owner)
+{
+  return product_packet_graph_io_only_ingress (vlib_get_worker_index (vm->thread_index))
+    && product_vpn_tun_admit_pending (owner);
+}
+
+static int
+product_primary_credit_miss (vlib_main_t *vm, u32 bi, const product_buffer_metadata_t *metadata)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  u16 owner = metadata->expected_owner;
+  if (graph->primary_credit_limit &&
+      product_packet_graph_io_only_ingress (vlib_get_worker_index (vm->thread_index)) &&
+      product_vpn_tun_admit_retain (owner, bi, metadata->generation, metadata->origin_obligation_id))
+    return 1;
+  clib_atomic_fetch_add_relax (&graph->credit_reject_by_owner[owner], 1);
+  clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
+  __atomic_fetch_add (&graph->primary_rejected, 1, __ATOMIC_RELEASE);
+  return 0;
+}
+
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 #include "product_packet_batch_admit.inc"
 #else
 static int
-product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
+product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node, int reserved,
                           u32 bi, product_buffer_metadata_t *metadata,
                           product_packet_processing_bypass_reason_t *reason)
 {
@@ -1390,13 +1418,13 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
   u16 owner = metadata->expected_owner;
   u16 target = vlib_get_worker_thread_index (owner);
   u32 failed;
-  if (!product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
-                                       metadata->origin_obligation_id))
+  if (!reserved &&
+      (product_primary_queued (vm, owner) ||
+       !product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
+                                        metadata->origin_obligation_id)))
     {
+      if (product_primary_credit_miss (vm, bi, metadata)) return 1;
       *reason = PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED;
-      clib_atomic_fetch_add_relax (&graph->credit_reject_by_owner[owner], 1);
-      clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
-      __atomic_fetch_add (&graph->primary_rejected, 1, __ATOMIC_RELEASE);
       return 0;
     }
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
@@ -1439,7 +1467,7 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
       clib_atomic_fetch_add_relax (&graph->enqueue_reject_by_owner[owner], 1);
       clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, 1);
       __atomic_fetch_add (&graph->primary_rejected, 1, __ATOMIC_RELEASE);
-      product_primary_credit_notify (graph, previous);
+      product_primary_credit_notify (graph, owner, previous);
       return 0;
     }
   clib_atomic_fetch_add_relax (&graph->primary_published, 1);
@@ -1452,6 +1480,69 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
   return 1;
 }
 #endif
+
+/* A credit IRQ executes on the capture worker even when reads remain active.
+ * Visit one head per owner per round; a miss retires that owner for this turn.
+ * Never re-enter the parser or reserve credit for an item still waiting. */
+void
+product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
+                                  struct product_vpn_admit_hold *hold, int stopping)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  u64 ready = hold->pending;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  product_primary_batch_t batch;
+  batch.count = 0;
+#endif
+  for (u32 budget = PRODUCT_PACKET_BATCH_SIZE; ready && budget; --budget)
+    {
+      u64 next = ready & (~UINT64_C (0) << hold->cursor);
+      u16 owner = __builtin_ctzll (next ? next : ready);
+      u64 bit = UINT64_C (1) << owner;
+      hold->cursor = owner + 1;
+      product_vpn_admit_fifo_t *fifo = &hold->queues[owner];
+      u32 bi = fifo->indices[fifo->head];
+      vlib_buffer_t *buffer = vlib_get_buffer (vm, bi);
+      product_buffer_metadata_t metadata;
+      product_metadata_load (buffer, &metadata);
+      ASSERT (metadata.expected_owner == owner && metadata.generation == graph->generation &&
+              !(metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT));
+      if (!stopping && !product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
+                                                        metadata.origin_obligation_id))
+        {
+          ready &= ~bit;
+          continue;
+        }
+      product_vpn_admit_pop (fifo);
+      if (!fifo->count)
+        {
+          hold->pending &= ~bit;
+          ready &= ~bit;
+        }
+      if (!stopping)
+        {
+          ++hold->retried;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+          product_primary_batch_stage (vm, node, &batch, bi, &metadata);
+          continue;
+#else
+          product_packet_processing_bypass_reason_t reason;
+          if (product_primary_handoff (vm, node, 1, bi, &metadata, &reason)) continue;
+#endif
+        }
+      else
+        ++hold->drained_on_stop;
+      /* Stop and scalar enqueue rejection settle via ordinary terminal
+       * and origin reclaim. No bypass and no additional buffer ownership. */
+      product_metadata_set_terminal_intent (&metadata, PRODUCT_PACKET_INTENT_DROP_RUNTIME);
+      metadata.runtime_drop_reason = PRODUCT_PACKET_DROP_PRIMARY_HANDOFF_CONGESTION;
+      product_metadata_store (buffer, &metadata);
+      vlib_buffer_enqueue_to_single_next (vm, node, &bi, PRODUCT_ADMIT_NEXT_TERMINAL, 1);
+    }
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  product_primary_batch_flush (vm, node, &batch);
+#endif
+}
 #endif
 
 VLIB_NODE_FN (product_packet_admit_node)
@@ -1635,7 +1726,7 @@ VLIB_NODE_FN (product_packet_admit_node)
           if (product_primary_batch_append (vm, node, &primary,
                 buffer_index, &metadata, &reason))
 #else
-          if (product_primary_handoff (vm, node, buffer_index, &metadata, &reason))
+          if (product_primary_handoff (vm, node, 0, buffer_index, &metadata, &reason))
 #endif
             continue;
           /* Retained rejection still owns this buffer on arrival worker. */
@@ -2316,9 +2407,33 @@ product_graph_fragment_assign (const product_worker_layout_t *layout,
                                                         assignment);
   return result;
 }
+extern vlib_node_registration_t product_packet_terminal_node;
+
+/* The immutable generation map gives every packet of a flow (including
+ * a reassembled first-fragment assignment) the same policy owner. Only
+ * that owner, when also the stamped HEV producer, takes the local edge.
+ * Never switch writers on pressure or a failed syscall. Reassembly errors
+ * outside terminal retain their original remote settlement path. */
+static_always_inline void
+product_terminal_completion (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
+                             const product_packet_completion_frame_t *completion)
+{
+  if ((vm->thread_index == vlib_get_worker_thread_index (completion->obligation.origin_worker)
+       || ((completion->flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
+           node->node_index == product_packet_terminal_node.index &&
+           product_vpn_tun_local_return (vm, bi, completion)))
+      && !product_vpn_tun_return_held (vm, completion))
+    vlib_buffer_enqueue_to_single_next (vm, node, &bi, 0, 1);
+  else
+    product_completion_return (vm, node, bi, completion);
+}
+
+/* Fanout at terminal must use the same local edge as unfragmented packets. */
+#define product_completion_return product_terminal_completion
 #define product_owner_assign product_graph_fragment_assign
 #include "product_packet_reassembly_graph.inc"
 #undef product_owner_assign
+#undef product_completion_return
 #endif
 
 VLIB_NODE_FN (product_packet_terminal_node)
@@ -2565,11 +2680,7 @@ VLIB_NODE_FN (product_packet_terminal_node)
           completion.obligation.packet_id, completion.obligation.origin_lane,
           completion.terminal_intent, (u32)sizeof (completion),
           clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
-      if (vm->thread_index == vlib_get_worker_thread_index (completion.obligation.origin_worker)
-          && !product_vpn_tun_return_held(vm, &completion))
-        vlib_buffer_enqueue_to_single_next (vm, node, &buffer_index, 0, 1);
-      else
-        product_completion_return (vm, node, buffer_index, &completion);
+      product_terminal_completion (vm, node, buffer_index, &completion);
       continue;
 #endif
       vlib_buffer_free (vm, &buffer_index, 1);

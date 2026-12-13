@@ -65,7 +65,7 @@ typedef struct owner_session {
   uint64_t yield_ns;
   unsigned wait_reason, stage;
   uint8_t sndbuf_zero, ring_full, credit_probe;
-  uint8_t udp_gso_disabled;
+  uint8_t udp_gso_disabled, udp_gro;
   int closing, broker_state, tcp_accepted, udp;
 } owner_session_t;
 
@@ -102,7 +102,7 @@ typedef struct {
 
 struct hev_owner {
   hev_owner_config_t config;
-  hev_owner_snapshot_t stats;
+  hev_owner_stats_t stats;
   owner_session_t *credit_waiters, **credit_tail, *tcp_input_session;
   uint32_t sndbuf_zero, ring_full, wide_rings;
   uint32_t waiting[7], ready[7];
@@ -281,8 +281,34 @@ static int enter(hev_owner_t *owner, owner_scope_t *scope)
   return 0;
 }
 
+/* Slow admission already owns the entire POOL chain. Fast admission needs
+ * one more block; neither side may spend the other's outstanding credits. */
+static uint64_t input_credits_used(const hev_owner_t *owner)
+{
+  return (uint64_t)owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] +
+         owner->stats.udp_fast_pending;
+}
+
+/* Publish retained credits at the owner boundary, not the speculative
+ * POOL allocation used to inspect an ACK or a rejected datagram. */
+static void publish_input_pressure(hev_owner_t *owner)
+{
+  hev_owner_stats_t *stats = &owner->stats;
+  uint32_t used = input_credits_used(owner);
+  uint32_t budget = owner->config.max_input_packets;
+  stats->input_occupancy = used;
+  if (used > stats->input_highwater) stats->input_highwater = used;
+  uint32_t active = stats->pressure_active ? used > budget / 2 : used >= budget - budget / 4;
+  if (active == stats->pressure_active) return;
+  stats->pressure_active = active;
+  if (active) ++stats->pressure_enters;
+  if (owner->config.pressure_active)
+    __atomic_store_n(owner->config.pressure_active, active, __ATOMIC_RELEASE);
+}
+
 static void leave(hev_owner_t *owner, owner_scope_t *scope)
 {
+  publish_input_pressure(owner);
   if (hev_task_system_set_context(scope->scheduler)) abort();
   hev_lwip_context_bind(scope->lwip);
   owner->entered = 0;
@@ -423,6 +449,14 @@ static void pbuf_event(void *opaque, void *object, unsigned kind, int allocated)
 {
   hev_owner_t *owner = opaque;
   trace(owner, allocated ? "pbuf_alloc" : "pbuf_free", 0, object, 0, 0, kind);
+}
+
+int hev_owner_scalar_chksum(void)
+{
+  const hev_lwip_context_t *ctx = hev_lwip_context_current();
+  if (!ctx || ctx->pbuf_event != pbuf_event) return 0;
+  const hev_owner_t *owner = ctx->pbuf_opaque;
+  return !owner->stats.fast_chksum;
 }
 
 static void select_input_context(owner_session_t *session)
@@ -675,6 +709,18 @@ static void session_task(void *opaque)
     connect_failure(session, errno);
     goto finished;
   }
+#ifdef __linux__
+  if (!mdns && owner->stats.udp_gro_enabled) {
+    /* The first GRO setsockopt can outlast an entire scheduler turn.
+     * Give already-runnable work (especially broker submissions) a turn
+     * first, then recheck the close gate before touching this socket. */
+    if (owner->scheduler->running_task_count > 1) {
+      hev_task_yield(HEV_TASK_YIELD);
+      if (!owner->stats.running || session->closing || !transport->pcb) goto finished;
+    }
+    udp_enable_gro(session);
+  }
+#endif
   set_stage(session, ESTAB);
   trace(owner, "udp_connected", session->id, transport, 0, transport->base.fd, 17);
   if (hev_task_add_fd(task, transport->base.fd, POLLIN)) {
@@ -723,18 +769,13 @@ static void session_task(void *opaque)
     }
     int received = 0;
     if (fd.revents & POLLIN) {
-      int result = ERR_OK;
+      unsigned capacity = owner->config.max_packet_bytes - (family == AF_INET6 ? 48 : 28);
       owner->output_session = session;
-      received = hev_socks5_session_udp_direct_receive(transport, owner->scratch,
-          owner->config.max_packet_bytes - (family == AF_INET6 ? 48 : 28), &result);
+      received = udp_receive(session, capacity);
       owner->output_session = NULL;
       if (received < 0) goto socket_error;
       if (!received && errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); continue; }
-      if (received) {
-        ++owner->stats.direct_received;
-        session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
-        trace(owner, "direct_receive", session->id, transport, 0, result, 0);
-      }
+      if (received) session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
     }
     if (received || (transport->frames && !session->fast.count && !session->fast.waiting_write))
       hev_task_yield(HEV_TASK_YIELD);
@@ -1708,6 +1749,14 @@ static err_t guard_tcp_input(void *opaque, struct tcp_pcb *pcb)
   return ERR_OK;
 }
 
+static int default_on(const char *name, uint32_t *enabled)
+{
+  const char *value = getenv(name);
+  if (value && strcmp(value, "0") && strcmp(value, "1")) return -1;
+  *enabled = !value || *value == '1';
+  return 0;
+}
+
 hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
 {
   if (!config || !config->generation || !config->max_sessions ||
@@ -1722,6 +1771,17 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   hev_owner_t *owner = calloc(1, sizeof(*owner));
   if (!owner) return NULL;
   owner->config = *config;
+  if (default_on("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN", &owner->stats.pressure_drain) ||
+      default_on("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM", &owner->stats.fast_chksum) ||
+      default_on("SAKAMOTO_PRODUCT_VPN_UDP_GRO", &owner->stats.udp_gro_enabled)) {
+    free(owner);
+    return NULL;
+  }
+  owner->stats.fast_chksum &= SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM;
+#ifndef __linux__
+  owner->stats.udp_gro_enabled = 0;
+#endif
+  if (config->pressure_active) __atomic_store_n(config->pressure_active, 0, __ATOMIC_RELEASE);
   const char *ack_sched = getenv("SAKAMOTO_PRODUCT_VPN_TCP_ACK_SCHED");
   owner->ack_sched = !ack_sched || strcmp(ack_sched, "0") != 0;
   owner->credit_tail = &owner->credit_waiters;
@@ -1735,7 +1795,8 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
     free(owner);
     return NULL;
   }
-  owner->scratch = malloc(config->max_packet_bytes - 28);
+  /* One synchronous receive at a time; no task retains the borrowed bytes. */
+  owner->scratch = malloc(owner->stats.udp_gro_enabled ? UINT16_MAX : config->max_packet_bytes - 28);
   if (!owner->scratch) { free(owner); return NULL; }
   if (udp_fast_init(&owner->udp)) { free(owner->scratch); free(owner); return NULL; }
   pthread_once(&classes_once, initialize_classes);

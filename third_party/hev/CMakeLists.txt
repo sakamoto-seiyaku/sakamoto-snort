@@ -50,6 +50,7 @@ target_link_libraries(sakamoto_hev_task PUBLIC Threads::Threads)
 set(HEV_LWIP "${HEV_SOURCE}/third-part/lwip/src")
 add_library(sakamoto_hev_lwip STATIC
   "${HEV_SOURCE}/sakamoto/hev-lwip-context.c"
+  "${HEV_SOURCE}/sakamoto/hev-lwip-chksum.c"
   "${HEV_LWIP}/core/init.c" "${HEV_LWIP}/core/def.c"
   "${HEV_LWIP}/core/inet_chksum.c" "${HEV_LWIP}/core/ip.c"
   "${HEV_LWIP}/core/mem.c" "${HEV_LWIP}/core/memp.c"
@@ -205,6 +206,8 @@ if(SAKAMOTO_HEV_TESTS)
     add_test(NAME sakamoto-hev-owner-${family}-udp-capacity-test COMMAND sh
       "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-capacity-test> ${family})
     set_tests_properties(sakamoto-hev-owner-${family}-udp-capacity-test PROPERTIES TIMEOUT 20)
+    add_test(NAME sakamoto-hev-owner-${family}-pressure-drain-test COMMAND sh
+      "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-capacity-test> ${family} pressure)
   endforeach()
   add_executable(sakamoto-hev-owner-local-tcp-progress-test "${SAKAMOTO_ROOT}/tests/host/hev_owner_local_tcp_progress_test.c")
   target_link_libraries(sakamoto-hev-owner-local-tcp-progress-test PRIVATE sakamoto_hev_owner)
@@ -282,11 +285,14 @@ if(SAKAMOTO_HEV_TESTS)
   add_executable(sakamoto-hev-owner-transport-test
     "${SAKAMOTO_ROOT}/tests/host/hev_owner_transport_test.c")
   target_link_libraries(sakamoto-hev-owner-transport-test PRIVATE sakamoto_hev_owner)
-  target_link_options(sakamoto-hev-owner-transport-test PRIVATE -Wl,--gc-sections)
+  target_link_options(sakamoto-hev-owner-transport-test PRIVATE -Wl,--gc-sections -Wl,--wrap=lwip_standard_chksum)
   target_compile_options(sakamoto-hev-owner-transport-test PRIVATE -Wall -Wextra -Werror)
   add_test(NAME sakamoto-hev-owner-transport-test COMMAND sh
     "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-transport-test>)
   set_tests_properties(sakamoto-hev-owner-transport-test PROPERTIES TIMEOUT 5)
+  add_test(NAME sakamoto-hev-owner-udp-gro-test COMMAND sh
+    "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-transport-test> gro)
+  add_test(NAME sakamoto-hev-lwip-chksum-test COMMAND sakamoto-hev-owner-transport-test chksum)
   add_executable(sakamoto-hev-owner-mdns-test
     "${SAKAMOTO_ROOT}/tests/host/hev_owner_mdns_test.c")
   target_link_libraries(sakamoto-hev-owner-mdns-test PRIVATE sakamoto_hev_owner)

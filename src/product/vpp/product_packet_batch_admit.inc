@@ -157,31 +157,14 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
   batch->count = 0;
 }
 
-static int
-product_primary_batch_append (vlib_main_t *vm, vlib_node_runtime_t *node,
-  product_primary_batch_t *batch, u32 bi, product_buffer_metadata_t *metadata,
-  product_packet_processing_bypass_reason_t *reason)
+static void
+product_primary_batch_stage (vlib_main_t *vm, vlib_node_runtime_t *node,
+  product_primary_batch_t *batch, u32 bi, product_buffer_metadata_t *metadata)
 {
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
   u16 owner = metadata->expected_owner;
-  if (batch->count == PRODUCT_PACKET_BATCH_SIZE)
-    product_primary_batch_flush (vm, node, batch);
-  int reserved = product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
-                                                 metadata->origin_obligation_id);
-  if (!reserved && batch->count)
-    {
-      product_primary_batch_flush (vm, node, batch);
-      reserved = product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
-                                                 metadata->origin_obligation_id);
-    }
-  if (!reserved)
-    {
-      *reason = PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED;
-      clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
-      clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
-      clib_atomic_fetch_add_relax (&graph->credit_reject_by_owner[owner], 1);
-      return 0;
-    }
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+#endif
   u16 target = vlib_get_worker_thread_index (owner);
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (graph->misroute_next)
@@ -198,7 +181,34 @@ product_primary_batch_append (vlib_main_t *vm, vlib_node_runtime_t *node,
       metadata->primary_handoff_count, metadata->corrective_handoff_count);
   if (batch->count == PRODUCT_PACKET_BATCH_SIZE)
     product_primary_batch_flush (vm, node, batch);
-  return 1; /* This dispatch owns queued items until flush publishes them. */
+}
+
+static int
+product_primary_batch_append (vlib_main_t *vm, vlib_node_runtime_t *node,
+  product_primary_batch_t *batch, u32 bi, product_buffer_metadata_t *metadata,
+  product_packet_processing_bypass_reason_t *reason)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  u16 owner = metadata->expected_owner;
+  if (batch->count == PRODUCT_PACKET_BATCH_SIZE)
+    product_primary_batch_flush (vm, node, batch);
+  int queued = product_primary_queued (vm, owner);
+  int reserved = !queued && product_handoff_credit_reserve (
+    graph, owner, PRODUCT_HANDOFF_PRIMARY, metadata->origin_obligation_id);
+  if (!reserved && !queued && batch->count)
+    {
+      product_primary_batch_flush (vm, node, batch);
+      reserved = product_handoff_credit_reserve (graph, owner, PRODUCT_HANDOFF_PRIMARY,
+                                                 metadata->origin_obligation_id);
+    }
+  if (!reserved)
+    {
+      if (product_primary_credit_miss (vm, bi, metadata)) return 1;
+      *reason = PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED;
+      return 0;
+    }
+  product_primary_batch_stage (vm, node, batch, bi, metadata);
+  return 1;
 }
 
 static_always_inline void

@@ -89,6 +89,12 @@ typedef struct {
   uint64_t direct_sent, direct_received, broker_requested, broker_completed;
   uint64_t udp_send_calls, udp_send_requested, udp_send_datagrams;
   uint64_t udp_send_partial, udp_send_blocked, udp_send_max;
+  /* Credits count retained POOL buffers plus fast datagrams, not flows. */
+  uint32_t input_occupancy, input_highwater, pressure_active, pressure_drain;
+  uint64_t pressure_enters, pressure_drains;
+  uint32_t udp_gro_enabled, fast_chksum;
+  uint64_t udp_gro_calls, udp_gro_segments, udp_gro_bytes;
+  uint64_t udp_gro_unsupported, udp_gro_max_segments;
   uint64_t udp_gso_calls, udp_gso_segments, udp_gso_bytes;
   uint64_t udp_gso_fallback, udp_gso_unsupported, udp_gso_max_segments;
   uint64_t tcp_rx_rounds, tcp_read_calls, tcp_read_blocked;
@@ -131,6 +137,9 @@ typedef struct {
   uint32_t session_stage_live[9], session_stage_highwater[9];
   uint32_t tcp_fin_wait_1, tcp_fin_wait_2, tcp_close_wait;
 } product_vpn_flow_stack_snapshot_t;
+
+/* Cross-worker hint only. Never reserves capacity or gates control traffic. */
+uint32_t product_vpn_flow_stack_pressure_active(uint32_t owner, uint64_t generation);
 
 const char *product_vpn_flow_stack_fault_name(product_vpn_flow_stack_fault_t fault);
 
