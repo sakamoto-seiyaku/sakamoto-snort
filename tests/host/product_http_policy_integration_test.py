@@ -40,6 +40,7 @@ static double vlib_time_now(vlib_main_t *vm) {
   assert(vm->thread_index == 1); return (double)clock_us / 1000000.0;
 }
 #define vlib_buffer_get_current(b) ((b)->data)
+#include "product_packet_view.h"
 """
     fixture = (ROOT / "tests/host/product_http_policy_integration_test.c").read_text()
     mutations = (

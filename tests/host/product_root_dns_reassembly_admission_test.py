@@ -98,10 +98,9 @@ static u32 vlib_get_worker_thread_index(u32 worker){return worker+1;}
 static u32 vlib_get_worker_index(u32 thread){return thread-1;}
 static u32 product_packet_graph_worker_count(void){return 1;}
 static u32 product_packet_graph_trace_limit(void){return 0;}
-typedef struct {u32 tun_io_worker;} product_runtime_topology_t;
-#define PRODUCT_TOPOLOGY_VPN 1
-static product_runtime_topology_t product_runtime_topology_current(int profile) {
-  assert(profile==PRODUCT_TOPOLOGY_VPN);return (product_runtime_topology_t){.tun_io_worker=1};
+static int product_packet_graph_origin_valid(const product_packet_graph_main_t *graph,
+ const product_adapter_obligation_t *obligation) {
+  return graph->adapter_kind==obligation->kind && obligation->origin_worker==1;
 }
 static struct {u32 index;} product_packet_origin_completion_node={17};
 static u32 emitted[2], emitted_count;

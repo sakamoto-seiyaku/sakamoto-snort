@@ -51,6 +51,8 @@ prefix = r'''
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
+#include "product_flow_tracker.h"
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -68,7 +70,7 @@ typedef struct {u32 file_descriptor,polling_thread_index;uword private_data;} cl
 typedef int clib_error_t;
 typedef struct {
   u32 flow_id_prefix[2],flow_id;
- u8 data[2048],opaque[40],opaque2[56];u32 ref_count,flags,template,trace_handle;
+ u8 pre_data[128], data[2048],opaque[40],opaque2[56];u32 ref_count,flags,template,trace_handle;
  u32 total_length_not_including_first_buffer,buffer_pool_index;i16 current_data;u16 current_length;
 } vlib_buffer_t;
 typedef struct {u32 buffer_index;product_platform_packet_facts_t platform;product_adapter_obligation_t obligation;} product_packet_graph_external_item_t;
@@ -108,6 +110,7 @@ static struct {u32 buffer_template;} buffer_pool;
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *v,u32 index){assert(v==&vm&&index<PRODUCT_ROOT_RECEIVE_TOTAL);return &buffers[index];}
 #define vlib_get_buffer_pool(v,index) (&buffer_pool)
 #define vlib_buffer_get_current(buffer) ((buffer)->data+(buffer)->current_data)
+#include "product_packet_view.h"
 static u32 vlib_buffer_get_default_data_size(vlib_main_t *v){assert(v==&vm);return 2048;}
 '''
 
@@ -182,15 +185,32 @@ static ssize_t fake_recv(int fd,void *target,size_t capacity,int flags){
  nlh->nlmsg_len=(input_mode==1||input_mode==4||input_mode==5||input_mode==7)?offset+declared-bytes:offset;
  return (input_mode==1||input_mode==4||input_mode==5||input_mode==7)?nlh->nlmsg_len:offset;
 }
+/* Use real recvmmsg on the GSO datagram pair, retaining the existing
+ * scalar receive seam for DNS/reserve cases. */
+static int receive_batch(int fd,struct mmsghdr *msgs,unsigned n,int flags,struct timespec *timeout){
+ if(input_mode==8)return recvmmsg(fd,msgs,n,flags,timeout);
+ assert(n==1);struct iovec *iov=msgs->msg_hdr.msg_iov;
+ ssize_t size=fake_recv(fd,iov->iov_base,iov->iov_len,flags);
+ if(size<0)return -1;
+ msgs->msg_len=size;return 1;
+}
+#define recvmmsg receive_batch
 #define recv fake_recv
 static int product_root_nfqueue_transient_errno(int e){return e==EAGAIN||e==EWOULDBLOCK||e==EINTR||e==ENOBUFS;}
 static void product_root_nfqueue_mark_lane_fault(product_root_nfqueue_main_t *nm,product_root_nfqueue_lane_t *lane,const char *cause,int e){(void)lane;assert(nm&&cause&&e);nm->fault_latched=1;}
 static int product_root_nfqueue_consume_control(product_root_nfqueue_lane_t *lane,const u8 *data,u32 length){(void)lane;(void)data;(void)length;return 0;}
 static void product_diagnostic_write_hex(FILE *stream,const u8 *data,u32 length){(void)stream;(void)data;(void)length;}
+static product_packet_graph_external_item_t captured[64];
 static u32 product_packet_graph_submit_external_batch(vlib_main_t *v,
  const product_packet_graph_external_item_t *items,u32 count,u8 *accepted){
- assert(v==&vm&&count==1&&items);publications++;
- accepted[0]=!reject_publication;queued+=accepted[0];return accepted[0];
+ assert(v==&vm && count && count<=16 && items && queued+count<=64);
+ assert(input_mode==8 || count==1);
+ publications++;
+ for(u32 i=0;i<count;i++){
+   accepted[i]=!reject_publication;
+   if(accepted[i])captured[queued++]=items[i];
+ }
+ return reject_publication?0:count;
 }
 '''
 
@@ -241,7 +261,9 @@ static void run(unsigned mode,int active,int reject,int reserve,u32 expected,int
  assert(observed==typed);assert(basic_failures==(expected==NF_DROP&&!submitted));
  release_queued();assert(!lane->pending_count&&!product_root_nfqueue_main.pending_count);
 }
+#include "product_root_gso_test.inc"
 int main(void){
+ gso_receive();
  run(0,1,0,0,NF_ACCEPT,1);            /* ordinary active query reaches graph */
  run(1,1,0,0,NF_DROP,0);             /* oversized IPv4 */
  run(1,0,0,0,NF_ACCEPT,0);           /* replacement off */
@@ -265,7 +287,8 @@ with tempfile.TemporaryDirectory(prefix="product-root-dns-receiver-") as temp:
         os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
         "-I", str(PRODUCT), "-I", str(ROOT / "src/product/include"),
-        str(source), "-o", str(binary),
+        "-I", str(ROOT / "tests/host"), str(source), str(PRODUCT / "product_packet.c"),
+        str(PRODUCT / "product_flow_tcp.c"), "-o", str(binary),
     ], check=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     subprocess.run([str(binary)], check=True, timeout=15,

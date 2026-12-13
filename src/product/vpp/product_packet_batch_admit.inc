@@ -8,26 +8,6 @@ typedef struct
   u32 count;
 } product_primary_batch_t;
 
-static_always_inline int
-product_batch_metadata_span_valid (const product_buffer_metadata_t *metadata,
-                                   const vlib_buffer_t *buffer)
-{
-  if (buffer->current_data != metadata->span_current_data ||
-      buffer->current_length != metadata->span_length ||
-      metadata->packet_length > buffer->current_length)
-    return 0;
-  if (metadata->l3_status == PRODUCT_PACKET_L3_COMPLETE)
-    {
-      u32 offset = metadata->ip_family == 4 ? 12 : 8;
-      u32 width = metadata->ip_family == 4 ? 4 : 16;
-      return (metadata->ip_family == 4 || metadata->ip_family == 6) &&
-        offset + 2 * width <= metadata->packet_length &&
-        metadata->l3_header_length <= metadata->packet_length &&
-        metadata->l3_header_length + metadata->l4_header_length <= metadata->packet_length;
-    }
-  return 1;
-}
-
 static void
 product_batch_terminal_lease (const product_buffer_metadata_t *metadata,
   const vlib_buffer_t *buffer, product_packet_lease_t *lease)
@@ -40,7 +20,7 @@ product_batch_terminal_lease (const product_buffer_metadata_t *metadata,
   lease->runtime_drop_reason = metadata->runtime_drop_reason;
   lease->processing_bypass_reason = metadata->processing_bypass_reason;
   lease->settled = !!(metadata->state_bits & PRODUCT_META_SETTLED);
-  if (!product_batch_metadata_span_valid (metadata, buffer))
+  if (!product_metadata_span_valid (metadata, buffer))
     {
       lease->policy_owner_ready = 0;
       lease->terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
@@ -70,7 +50,7 @@ product_batch_flow_prefetch (vlib_main_t *vm, vlib_buffer_t **buffers,
       metadata.l3_status != PRODUCT_PACKET_L3_COMPLETE ||
       metadata.expected_owner != worker ||
       product_metadata_terminal_intent (&metadata) != PRODUCT_PACKET_INTENT_NONE ||
-      !product_batch_metadata_span_valid (&metadata, buffer))
+      !product_metadata_span_valid (&metadata, buffer))
     return;
   product_owner_assignment_t assignment = {
     .valid = 1, .execution_owner = worker, .canonical_hash = metadata.canonical_hash,
@@ -328,20 +308,22 @@ product_admit_prepare_window (vlib_main_t *vm, vlib_buffer_t **buffers,
       vlib_buffer_t *buffer = buffers[base + i];
       product_metadata_load (buffer, &item->metadata);
       if (item->metadata.fragment_bundle_count) continue;
-      const u8 *data = vlib_buffer_get_current (buffer);
-      u32 length = buffer->current_length;
-      if (PREDICT_FALSE (product_packet_may_be_fragment (data, length)))
+      product_packet_graph_get_platform_facts (
+        buffer, item->metadata.generation, &ingress->platform);
+      product_packet_view_t view = product_packet_view (buffer, &ingress->platform);
+      /* Aggregates are not IP fragments. Reject malformed/fragmented GSO
+       * in the shared parser rather than reassembling a carrier prefix. */
+      if (!(ingress->platform.availability & PRODUCT_PLATFORM_ROOT_GSO)
+          && PREDICT_FALSE (product_packet_may_be_fragment (view.data, view.length)))
         {
           product_fragment_piece_t piece;
           product_packet_facts_t facts;
-          item->fragment = product_fragment_parse (data, length, &piece, &facts) != 0;
+          item->fragment = product_fragment_parse (view.data, view.length, &piece, &facts) != 0;
           if (item->fragment) continue;
         }
-      ingress->data = data;
-      ingress->length = length;
+      ingress->data = view.data;
+      ingress->length = view.length;
       ingress->origin_obligation_id = item->metadata.origin_obligation_id;
-      product_packet_graph_get_platform_facts (
-        buffer, item->metadata.generation, &ingress->platform);
       item->result = product_packet_admit (layout, ingress, &item->lease);
       item->ordinary = 1;
       stats->prepared_packets++;

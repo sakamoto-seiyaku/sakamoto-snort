@@ -195,6 +195,11 @@ void product_flow_sni_observe(product_flow_entry_t *entry,
   /* Unsigned subtraction handles wrap; the admitted window is far below
    * half the sequence space. Data preceding the anchored start is unsupported. */
   uint32_t first=sequence-(cache ? cache->base_sequence[side] : entry->syn_sequence[side]);
+  /* A complete Hello can precede many kilobytes of coalesced data. Charge
+   * only the intersection with the existing stream window; never extend it. */
+  if(facts->is_gso && first<PRODUCT_TCP_CACHE_SIDE_BYTES &&
+     length>PRODUCT_TCP_CACHE_SIDE_BYTES-first)
+    length=PRODUCT_TCP_CACHE_SIDE_BYTES-first;
   if(first>=PRODUCT_TCP_CACHE_SIDE_BYTES || length>PRODUCT_TCP_CACHE_SIDE_BYTES-first
      || length>TLS_WORK_LIMIT-s->work) {
     product_flow_sni_stop(entry,PRODUCT_SNI_BYTE_BUDGET);return;

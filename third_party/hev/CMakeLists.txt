@@ -88,7 +88,7 @@ if(SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT)
     SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT=1)
 endif()
 option(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
-  "Use wide owner-local TCP sndbuf/ring with unchanged receive window" ON)
+  "Use wide owner-local TCP sndbuf/ring independently of receive credit" ON)
 if(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT)
   target_compile_definitions(sakamoto_hev_lwip PUBLIC
     SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=1)
@@ -135,7 +135,15 @@ if(NOT SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT AND
    NOT SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES STREQUAL "131072")
   message(FATAL_ERROR "256 KiB requires SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=ON")
 endif()
-hev_tuning(sakamoto_hev_session TCP_COMMIT_MSS 4 "1|2|4|8"
+set(rcv_wnd_default 32768)
+set(commit_mss_default 4)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SAKAMOTO_PRODUCT_VPN_TUN_MTU STREQUAL "10000")
+  set(rcv_wnd_default 59640)
+  set(commit_mss_default 6)
+endif()
+hev_tuning(sakamoto_hev_lwip TCP_RCV_WND_BYTES ${rcv_wnd_default} "32768|59640|61440"
+  "Unscaled TCP receive credit, bounded by the Direct pbuf chain")
+hev_tuning(sakamoto_hev_session TCP_COMMIT_MSS ${commit_mss_default} "1|2|4|6|8"
   "Maximum negotiated MSS per Direct receive round")
 hev_tuning(sakamoto_hev_session TCP_CREDIT_PACING 1 "0|1"
   "Early return backpressure (0 selects MAX6)")

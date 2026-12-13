@@ -268,7 +268,7 @@ product_core_topology_status_cli (vlib_main_t *vm, unformat_input_t *input,
     vlib_num_workers (), clib_atomic_load_acq_n (&product_core_worker_ready_count),
     product_vpn_tun_enabled (),
     product_core_graph_worker_layout_ready ());
-  if (profile == PRODUCT_TOPOLOGY_VPN)
+  if (profile == PRODUCT_TOPOLOGY_VPN && topology.tun_io_worker != UINT32_MAX)
     vlib_cli_output (vm,
       "topology.tun_io_lane=0 worker=%u thread_index=%u actual_core=%u is_flow_owner=%u",
       topology.tun_io_worker,
@@ -1120,6 +1120,7 @@ product_core_start_adapters (vlib_main_t *vm, vlib_node_runtime_t *node,
       vlib_process_wait_for_event_or_clock (vm, 0.001);
     }
   if (!product_core_profile_is_root () &&
+      product_core_topology ().tun_io_worker != UINT32_MAX &&
       !product_core_tun_io_cpu_ready (product_core_topology ()))
     {
       clib_warning ("Product VPN tunIoCpuId rejected before adapter capture: missing or conflicts with actual affinity");

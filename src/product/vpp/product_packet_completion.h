@@ -8,7 +8,7 @@
  * The 64-slot diagnostic configuration and capacity qualification are separate. */
 #define PRODUCT_ROOT_COMPLETION_CAPACITY 64
 #define PRODUCT_ROOT_COMPLETION_MAX_CAPACITY 128
-#define PRODUCT_ROOT_COMPLETION_MAX_LANES 4
+#define PRODUCT_ROOT_COMPLETION_MAX_LANES 8
 #define PRODUCT_GRAPH_INJECTION_CAPACITY 32
 
 /* After terminal, this value replaces PacketFacts in opaque2. The native

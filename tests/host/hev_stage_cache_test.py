@@ -67,14 +67,28 @@ def check_experiments():
             'REACTOR_CADENCE': ('0', '1', '4'),
             'UDP_BATCH_SIZE': ('16', '32'),
         }
+        if builder == host:
+            tuning['TCP_COMMIT_MSS'] = ('6', '1', '2', '4', '8')
+            tuning['TCP_RCV_WND_BYTES'] = ('59640', '32768', '61440')
+            for mtu, large in (('1500', 'OFF'), ('3000', 'ON')):
+                env = {'PATH': os.environ['PATH'], 'SAKAMOTO_PRODUCT_VPN_TUN_MTU': mtu,
+                       'SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT': large}
+                command = ['bash', '-ec', parser + 'echo "$vpn_tcp_rcv_wnd_bytes $vpn_tcp_commit_mss"', 'flags']
+                assert subprocess.check_output(command, env=env, text=True).split() == ['32768', '4']
         for arm, choices in tuning.items():
             key = 'SAKAMOTO_PRODUCT_VPN_' + arm
             name = 'vpn_' + arm.lower()
-            assert f' {arm} {choices[0]} "' in cmake
+            if arm in ('TCP_COMMIT_MSS', 'TCP_RCV_WND_BYTES'):
+                default = 'commit_mss_default' if arm == 'TCP_COMMIT_MSS' else 'rcv_wnd_default'
+                assert f'set({default} {choices[0]})' in cmake and f' {arm} ${{{default}}} "' in cmake
+            else:
+                assert f' {arm} {choices[0]} "' in cmake
             assert f'"{name}=${name}"' in builder
             assert f'-D{key}=${name}' in builder.replace('"', '')
             assert f'"{arm}=${name}"' in builder and ':STRING=' in builder
-            if arm != 'TCP_WINDOW_BYTES':
+            if arm == 'TCP_RCV_WND_BYTES':
+                assert 'experiment.vpn.tcp.rcv.wnd.bytes=$vpn_tcp_rcv_wnd_bytes' in host
+            elif arm != 'TCP_WINDOW_BYTES':
                 prop = 'vpn' + arm.title().replace('_', '')
                 assert f'{prop}=${name}' in android
                 assert f'strict_manifest_value "$product_manifest" {prop}' in android
@@ -115,7 +129,7 @@ check_experiments()
 patches = ROOT / 'third_party/hev/patches'
 series = json.loads((patches / 'series.json').read_text())
 start = next(i for i, entry in enumerate(series) if entry['file'] == '0020-bounded-fin-retry.patch')
-for number in range(21, 33):
+for number in range(21, 36):
     entry = series[start + number - 20]
     assert entry['file'].startswith(f'{number:04d}-')
     assert hashlib.sha256((patches / entry['file']).read_bytes()).hexdigest() == entry['sha256']

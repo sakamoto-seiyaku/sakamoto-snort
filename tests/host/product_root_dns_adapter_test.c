@@ -43,7 +43,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uintptr_t uword;
 typedef struct { unsigned thread_index; } vlib_main_t;
-typedef struct { u32 current_length, flags, flow_id; u8 opaque[128], data[2048]; } vlib_buffer_t;
+typedef struct { u32 current_length, flags, flow_id; u8 pre_data[128], opaque[128], data[2048]; } vlib_buffer_t;
 typedef char clib_error_t;
 typedef int unformat_input_t;
 typedef struct { const char *path, *short_help; void *function; } vlib_cli_command_t;
@@ -143,6 +143,7 @@ static double vlib_time_now(vlib_main_t *vm) {assert(vm==&worker);return now_us/
 static unsigned vlib_buffer_get_default_data_size(vlib_main_t *vm) {(void)vm;return 2048;}
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index) {assert(vm==&worker&&index<132);return &buffers[index];}
 static void *vlib_buffer_get_current(vlib_buffer_t *buffer) {return buffer->data;}
+#include "product_packet_view.h"
 static unsigned vlib_buffer_alloc(vlib_main_t *vm,u32 *out,unsigned count) {
  assert(vm==&worker&&count==1);for(unsigned i=1;i<132;++i)if(!allocated[i]){allocated[i]=1;memset(&buffers[i],0,sizeof(buffers[i]));*out=i;return 1;}return 0;
 }

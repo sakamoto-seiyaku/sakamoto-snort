@@ -134,6 +134,11 @@ enum
   /* FORWARD has two interfaces, not a single endpoint network context.
    * This tag and CONTEXT_KNOWN are mutually exclusive in the inline ABI. */
   PRODUCT_PLATFORM_EGRESS_IFINDEX_KNOWN = 1 << 4,
+  /* Root capture details, never policy or owner keys. STAGED denotes a
+   * complete linear borrow larger than the native carrier's prefix. */
+  PRODUCT_PLATFORM_ROOT_GSO = 1 << 5,
+  PRODUCT_PLATFORM_ROOT_CSUM_NOT_READY = 1 << 6,
+  PRODUCT_PLATFORM_ROOT_STAGED = 1 << 7,
 };
 
 enum
@@ -280,6 +285,7 @@ typedef struct
   uint8_t icmp_type;
   uint8_t icmp_code;
   uint8_t icmp_identity_known;
+  uint8_t is_gso;
 } product_packet_facts_t;
 
 typedef struct
@@ -323,6 +329,10 @@ typedef struct
 } product_owner_assignment_t;
 
 _Static_assert (sizeof (product_canonical_owner_key_t) == 40, "typed owner key");
+
+/* Placement only: the canonical key and flow-table hash stay intact. */
+uint16_t product_root_queue_owner (const product_canonical_owner_key_t *key,
+                                   uint16_t owners);
 
 /* The sole assignment interface consumes already parsed facts, never bytes or
  * platform/completion identity. A successful result is immutable downstream. */

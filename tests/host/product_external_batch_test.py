@@ -71,6 +71,8 @@ typedef uint64_t u64;
 #define SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT 1
 #endif
 #define PRODUCT_GRAPH_WORKERS 3
+static struct { int32_t lwp; } vlib_worker_threads[10];
+#define vec_len(a) (sizeof(a)/sizeof((a)[0]))
 #define PRODUCT_VPN_RETURN_WORKERS 3
 #define SAKAMOTO_PRODUCT_HOST_EVIDENCE 1
 #define VLIB_FRAME_SIZE 256
@@ -95,7 +97,9 @@ typedef struct { unsigned pairs; } product_dns_assoc_t;
 typedef struct {
   vlib_main_t *vlib_main;
   u64 generation, trace_packets, trace_limit;
+  u8 vpn_multi_queue;
   u32 enabled, accepting, lifecycle_buffers, lifecycle_obligations, owner_count;
+  product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
   u32 lifecycle_handoffs, lifecycle_completion_frames, flow_capacity;
   u32 policy_hold_next_us[4], l4_policy_bank_readers[2], l4_policy_banks[2];
@@ -321,7 +325,8 @@ static void reset_kind(product_adapter_obligation_kind_t kind) {
   snprintf(owners, sizeof(owners), "%u", configured_owners);
   assert(setenv("SAKAMOTO_PRODUCT_OWNER_COUNT", owners, 1) == 0);
   assert(setenv("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", "3", 1) == 0);
-  actual_workers = configured_owners + (kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  actual_workers = configured_owners + (kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN &&
+      !getenv("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE"));
   unsigned initial_topology_reads = topology_reads;
   product_packet_graph_main = (product_packet_graph_main_t){0};
   static vlib_main_t startup_vm = {0};
@@ -531,6 +536,31 @@ static void topology_matrix(void) {
     }
   }
   configured_owners = 2;
+}
+
+static void vpn_multi_queue(void) {
+  assert(!setenv("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE", "1", 1));
+  reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  assert(product_packet_graph_main.vpn_multi_queue && actual_workers == 2);
+  assert(!unsetenv("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE"));
+  /* Admission must retain the committed shape even after an env change. */
+  vlib_main_t vm = {.thread_index = vlib_get_worker_thread_index(1)};
+  product_packet_graph_external_item_t items[5];
+  for (unsigned i = 0; i < 5; ++i) {
+    items[i] = root_item(11+i, 1);
+    items[i].obligation.kind = PRODUCT_ADAPTER_OBLIGATION_VPN_TUN;
+    items[i].obligation.origin_lane = 0;
+    items[i].obligation.packet_id = i < 2 ? 0 : 2;
+    items[i].platform.provenance = i < 2 ? PRODUCT_PACKET_PROVENANCE_VPN_TUN
+                                         : PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN;
+    items[i].platform.direction = i < 2 ? PRODUCT_PACKET_DIRECTION_OUTPUT
+                                        : PRODUCT_PACKET_DIRECTION_INPUT;
+  }
+  items[1].obligation.origin_worker = 0; /* wrong capture worker */
+  items[3].obligation.origin_worker = 0; /* wrong return queue */
+  items[4].obligation.origin_worker = 2; /* no dedicated lane */
+  const u8 mask[] = {1,0,1,0,0};
+  batch(&vm, items, 5, mask);
 }
 
 static void invalid_snapshot_and_inactive(void) {
@@ -801,6 +831,7 @@ int main(void) {
   startup_and_restart();
   invalid_snapshot_and_inactive();
   topology_matrix();
+  vpn_multi_queue();
   mixed_root();
   rejected_and_empty();
   frame_bound();

@@ -33,6 +33,9 @@ typedef struct {
   uint8_t eof;
   uint8_t input[65537 + TCP_WND];
 } local_tcp_t;
+_Static_assert(HEV_OWNER_LOCAL_TCP_CLIENTS * sizeof(local_tcp_t) +
+               HEV_OWNER_LOCAL_TCP_PENDING * HEV_OWNER_LOCAL_TCP_INLINE_BYTES <=
+               HEV_OWNER_LOCAL_TCP_BYTES, "local DNS inputs and reserved replies must fit");
 typedef struct {
   uint64_t session, token, deadline, order;
   uint8_t *wire;
@@ -1709,6 +1712,8 @@ static err_t create_tcp_session(u8_t id, struct tcp_pcb_listen *listener,
     session->tcp = hev_socks5_session_tcp_direct_new(pcb, &owner->mutex, bytes);
     if (!session->tcp) { hev_task_unref(task); free(session); goto allocation_failed; }
     session->tcp->direct_multi_mss = owner->multi_mss;
+    session->tcp->direct_push_per_round = owner->config.tcp_push_per_round &&
+      owner->config.tcp_push_per_round();
     if (bytes > 131072U) ++owner->wide_rings;
     if (bytes < TCP_SND_BUF) ++owner->stats.tcp_tiered_allocations;
     owner->stats.tcp_ring_bytes += bytes;

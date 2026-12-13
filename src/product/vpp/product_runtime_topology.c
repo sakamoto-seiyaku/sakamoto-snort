@@ -219,6 +219,17 @@ product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
     map->tcp_lut[slot] = split ? slot % count : map->default_lut[slot];
 }
 
+/* An invalid opt-in must not accidentally select the dedicated lane. */
+static int
+vpn_multi_queue (void)
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+  const char *value = getenv ("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE");
+  if (value && strcmp (value, "0")) return !strcmp (value, "1") ? 1 : -1;
+#endif
+  return 0;
+}
+
 product_runtime_topology_t
 product_runtime_topology_current (product_runtime_topology_profile_t profile)
 {
@@ -243,6 +254,13 @@ product_runtime_topology_current (product_runtime_topology_profile_t profile)
           || parsed > PRODUCT_VPP_MAX_FLOW_OWNERS)
         return (product_runtime_topology_t) { .tun_io_worker = UINT32_MAX };
       owners = (uint32_t) parsed;
+    }
+  int mq = profile == PRODUCT_TOPOLOGY_VPN ? vpn_multi_queue () : 0;
+  if (mq)
+    {
+      if (mq != 1 || owners > PRODUCT_LINUX_TUN_MAX_QUEUES)
+        return (product_runtime_topology_t) { .tun_io_worker = UINT32_MAX };
+      return (product_runtime_topology_t) { owners, owners, UINT32_MAX };
     }
   /* VPN reserves one pinned VPP worker position for its TUN origin lane. */
   if (profile == PRODUCT_TOPOLOGY_VPN && owners >= PRODUCT_VPP_MAX_FLOW_OWNERS)
@@ -281,6 +299,11 @@ product_runtime_topology_valid (product_runtime_topology_profile_t profile,
     return 0;
   if (profile == PRODUCT_TOPOLOGY_ROOT)
     return topology.owner_count <= PRODUCT_VPP_MAX_FLOW_OWNERS
+           && topology.vpp_worker_count == topology.owner_count
+           && topology.tun_io_worker == UINT32_MAX;
+  int mq = profile == PRODUCT_TOPOLOGY_VPN ? vpn_multi_queue () : 0;
+  if (mq)
+    return mq == 1 && topology.owner_count <= PRODUCT_LINUX_TUN_MAX_QUEUES
            && topology.vpp_worker_count == topology.owner_count
            && topology.tun_io_worker == UINT32_MAX;
   if (profile == PRODUCT_TOPOLOGY_VPN)

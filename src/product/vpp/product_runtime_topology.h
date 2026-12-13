@@ -8,6 +8,7 @@
 /* Pinned VPP FRAME_QUEUE_MAX_NELTS is 64. Its >= guard requires main +
  * workers < 64, so the resource limit for Root owners is 62. */
 #define PRODUCT_VPP_MAX_FLOW_OWNERS SAKAMOTO_PRODUCT_MAX_FLOW_OWNERS
+#define PRODUCT_LINUX_TUN_MAX_QUEUES 4U
 #define PRODUCT_OWNER_LUT_SIZE 64U
 
 typedef enum
@@ -26,6 +27,7 @@ typedef struct
   uint32_t weight[PRODUCT_VPP_MAX_FLOW_OWNERS];
   uint8_t slots[PRODUCT_VPP_MAX_FLOW_OWNERS];
   uint8_t weighted, tcp_weighted;
+  uint8_t root_hash_owners; /* Zero unless Root requests nft jhash placement. */
 } product_runtime_owner_map_t;
 
 /* Ordered VPP owner thread IDs only, never the main or TUN lane. A complete
@@ -55,7 +57,7 @@ typedef struct
 {
   uint32_t owner_count;
   uint32_t vpp_worker_count;
-  uint32_t tun_io_worker; /* UINT32_MAX for Root. */
+  uint32_t tun_io_worker; /* UINT32_MAX for Root or Linux owner-local queues. */
 } product_runtime_topology_t;
 
 product_runtime_topology_t

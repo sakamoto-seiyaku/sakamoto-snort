@@ -48,7 +48,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct { unsigned thread_index; } vlib_main_t;
-typedef struct { u32 current_length; u8 data[256]; } vlib_buffer_t;
+typedef struct { u32 current_length; u8 pre_data[128], data[256]; } vlib_buffer_t;
 static vlib_buffer_t buffer;
 typedef struct {
   u64 observed, complete, unknown_caller, allowed, dropped, unchecked;
@@ -78,6 +78,7 @@ static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm, u32 index) {
   assert(vm->thread_index == 1 && index == 3); return &buffer;
 }
 static void *vlib_buffer_get_current(vlib_buffer_t *b) { return b->data; }
+#include "product_packet_view.h"
 typedef char clib_error_t;
 typedef int unformat_input_t;
 typedef int vlib_cli_command_t;

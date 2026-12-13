@@ -35,7 +35,12 @@ plugins {{ path {artifact}/lib/vpp_plugins plugin default {{ disable }} plugin p
 ''')
             env = dict(os.environ, LD_LIBRARY_PATH=str(artifact/'lib'), SAKAMOTO_PRODUCT_GENERATION='23319',
                        SAKAMOTO_RUNTIME_PROFILE='root', SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID='0',
-                       SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES='4', SAKAMOTO_PRODUCT_ROOT_NFQUEUE_MAXLEN=str(maximum))
+                       SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES='4', SAKAMOTO_PRODUCT_ROOT_NFQUEUE_MAXLEN=str(maximum),
+                       SAKAMOTO_RULE_CONFIG_PATH=str(runtime/'rules.conf'))
+            env.pop('SAKAMOTO_PRODUCT_ROOT_NFQUEUE_GSO', None)
+            if maximum == 1:
+                env['SAKAMOTO_PRODUCT_ROOT_NFQUEUE_GSO'] = '0'
+            flags = 9 if maximum == 1 else 13
             log = a.output/f'maxlen-{maximum}.log'
             with log.open('w') as stream:
                 process = subprocess.Popen([str(artifact/'bin/vpp'), '-c', str(config)], env=env,
@@ -44,14 +49,14 @@ plugins {{ path {artifact}/lib/vpp_plugins plugin default {{ disable }} plugin p
             report['cases'].append(record)
             try:
                 end = time.monotonic()+10
-                while 'lane=3 family=6 queue=179 flags=9' not in log.read_text():
+                while f'lane=3 family=6 queue=179 flags={flags} ' not in log.read_text():
                     assert process.poll() is None and time.monotonic() < end, (process.returncode, log.read_text())
                     time.sleep(.05)
                 for label, command in (('open', 'show product root receive'), ('stop', 'product root stop'),
                                        ('closed', 'show product root receive')):
                     text = subprocess.check_output([str(vppctl), '-s', str(runtime/'cli.sock'), command], env=env, text=True)
                     (a.output/f'{maximum}-{label}.txt').write_text(text)
-                    expected = 'allocated=72 normal_free=64 reserve_free=8 loans=0' if label == 'open' else 'allocated=0 normal_free=0 reserve_free=0 loans=0'
+                    expected = 'allocated=136 normal_free=128 reserve_free=8 loans=0' if label == 'open' else 'allocated=0 normal_free=0 reserve_free=0 loans=0'
                     if label == 'stop':
                         assert 'root.stop=ok' in text, text
                     else:

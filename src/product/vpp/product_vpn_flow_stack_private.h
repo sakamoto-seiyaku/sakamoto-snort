@@ -47,6 +47,8 @@ typedef struct {
   void (*local_close)(void *, uint64_t generation, uint64_t session);
   product_vpn_flow_stack_trace_fn trace;
   void *opaque;
+  /* Sample at session creation, after the platform has attached. */
+  int (*tcp_push_per_round)(void);
 } product_vpn_flow_stack_config_t;
 
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_local_udp(

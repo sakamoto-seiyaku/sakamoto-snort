@@ -175,5 +175,17 @@
     "sha256": "c9272db7c08fa290647e176d3a471f155ddfa405752a00c78b02491a6a4c6342",
     "purpose": "Skip redundant zero-timeout reactor epoll_wait calls when the external VPP reactor poll reported no ready socket events",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0034-direct-push-boundary.patch",
+    "sha256": "38a119729589edeaaa891bb258185140c67abbafc47b197d66a993d1132016b1",
+    "purpose": "Offer a final TCP push per ready Direct drain for negotiated Linux VNET sessions",
+    "regression": "tests/benchmark/linux_tun_vnet_gate.py; tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0035-reopen-receive-window.patch",
+    "sha256": "9ff0d35e257fdd65a8c1704133ebc78650df93ea4aee494be0711da86f78ff2c",
+    "purpose": "Reopen a closed enlarged TCP receive window on the first returned byte",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_lwip_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

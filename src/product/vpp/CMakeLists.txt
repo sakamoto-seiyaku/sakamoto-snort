@@ -331,6 +331,7 @@ add_vpp_plugin(product_core
     product_root_nfqueue_adapter.c
     product_vpn_tun_mode.c
     product_vpn_tun_adapter.c
+    product_linux_tun_vnet.c
     product_vpn_uid_resolver.c
     product_vpn_flow_stack_hev.c
     product_vpn_flow_stack.c
