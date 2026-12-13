@@ -21,6 +21,12 @@
  * head buffer must stay stable and untouched between calls for one connection. */
 #define PRODUCT_HTTP_HEAD_BYTES 4096U
 #define PRODUCT_HTTP_FIELDS 64U
+#define PRODUCT_HTTP_METHOD_BYTES 16U
+
+/* Known tokens need at most eight bytes. The target grammar also accepts
+ * extension methods, so keep a possible extension distinct from a miss. */
+enum { PRODUCT_PREFIX_INVALID, PRODUCT_PREFIX_MORE, PRODUCT_PREFIX_EXTENSION, PRODUCT_PREFIX_MATCH };
+int product_http_target_prefix (const uint8_t *bytes, size_t length);
 
 #define PRODUCT_HTTP_STRAY_LINE_BYTES 8U
 #define PRODUCT_HTTP_TRAILER_BYTES 1024U

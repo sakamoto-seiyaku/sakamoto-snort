@@ -2,6 +2,7 @@
 #include "product_flow_entry.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -14,7 +15,7 @@ typedef struct {
 } flow_t;
 
 static void packet (flow_t *x, int reply, const void *bytes, unsigned size, uint32_t sequence);
-static void open_flow (flow_t *x, unsigned port)
+static void open_flow_at (flow_t *x, unsigned port, uint32_t sequence)
 {
   memset (x, 0, sizeof (*x));
   assert (!product_flow_runtime_create (&x->pool, 0, 1, 7, 1));
@@ -26,7 +27,7 @@ static void open_flow (flow_t *x, unsigned port)
   x->reply.source_port = (uint16_t) port; x->reply.destination_port = 42000;
   memset (x->reply.source_address, 0, 16); memset (x->reply.destination_address, 0, 16);
   x->reply.source_address[0] = 11; x->reply.destination_address[0] = 10;
-  x->seq = 1000; x->reply_seq = 5000; x->clock = 1;
+  x->seq = sequence; x->reply_seq = 5000; x->clock = 1;
   product_worker_layout_t layout = {1, 1};
   assert (!product_owner_assign (&layout, &x->f, &x->owner));
   x->f.tcp_flags = 2;                       /* the connection opens with the client SYN */
@@ -34,6 +35,8 @@ static void open_flow (flow_t *x, unsigned port)
   assert (!x->o.entry->cold && !x->o.entry->http_state);
   x->f.tcp_flags = 16;
 }
+
+static void open_flow (flow_t *x, unsigned port) { open_flow_at (x, port, 1000); }
 
 static void packet (flow_t *x, int reply, const void *bytes, unsigned size, uint32_t sequence)
 {
@@ -95,11 +98,116 @@ static void a_head_split_across_packets_completes_on_its_last_fragment (void)
     {
       flow_t x; open_flow (&x, 80);
       packet (&x, 0, REQUEST, (unsigned) split, x.seq); x.seq += (uint32_t) split;
-      assert (x.o.entry->http_mode == PRODUCT_HTTP_ACTIVE && !http (&x)->pending_count && !http (&x)->has_current);
+      if (split < 4)
+        assert (x.o.entry->http_mode == PRODUCT_HTTP_UNDECIDED && !http (&x) && !x.o.entry->cold);
+      else
+        assert (x.o.entry->http_mode == PRODUCT_HTTP_ACTIVE && !http (&x)->pending_count && !http (&x)->has_current);
       packet (&x, 0, REQUEST + split, (unsigned) (n - split), x.seq); x.seq += (uint32_t) (n - split);
       assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->current.name, "example.test"));
       close_flow (&x);
     }
+}
+
+static void prefix_equivalence (void)
+{
+  const char *methods[] = {"GET", "POST", "CONNECT", "OPTIONS", "DELETE", "PATCH", "HEAD",
+                           "PUT", "TRACE", "HTTP/1.1", "PROPFIND", "VERSION-CONTROL"};
+  for (unsigned i = 0; i < sizeof methods / sizeof methods[0]; ++i)
+    {
+      const char *method = methods[i];
+      int response = !strcmp (method, "HTTP/1.1");
+      int connect = !strcmp (method, "CONNECT");
+      int absolute = !strcmp (method, "PUT");
+      const char *target = connect ? "peer.test:443" : absolute ? "http://peer.test/path?q" :
+                           !strcmp (method, "OPTIONS") ? "*" : "/path?q";
+      char wire[192];
+      if (response) strcpy (wire, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+      else snprintf (wire, sizeof wire, "%s %s HTTP/1.1\r\nHost: Peer.Test\r\n\r\n", method, target);
+      product_flow_names_t baseline;
+      for (int lazy = 0; lazy <= 1; ++lazy)
+        for (int split = 0; split <= 1; ++split)
+          {
+            assert (!setenv ("SAKAMOTO_PRODUCT_HTTP_LAZY_COLD", lazy ? "1" : "0", 1));
+            flow_t x; open_flow (&x, 80);
+            if (!split) send (&x, wire);
+            else for (unsigned j = 0; wire[j]; ++j)
+              {
+                packet (&x, 0, wire + j, 1, x.seq++);
+                if (lazy && i < 10)
+                  {
+                    size_t token = response ? 5 : strlen (method) + 1;
+                    assert (product_flow_runtime_snapshot (x.pool).cold_acquires == (j + 1 >= token));
+                  }
+              }
+            product_flow_runtime_snapshot_t stats = product_flow_runtime_snapshot (x.pool);
+            assert (stats.http_lazy_cold == lazy && stats.http_cold_allocs == 1);
+            /* The request-only parser stops at the response status line.
+             * STOP consumes that packet, not any later header packets. */
+            uint32_t expected = response && split ? 1000 + strlen ("HTTP/1.1 200 OK\r\n") : x.seq;
+            assert (http (&x) && http (&x)->next_sequence == expected);
+            product_flow_names_t names;
+            product_flow_names (x.o.entry, &names);
+            if (!lazy && !split) baseline = names;
+            else assert (!memcmp (&baseline, &names, sizeof names));
+            if (response)
+              assert (!http (&x)->has_current && names.request_stop == PRODUCT_HTTP_STOP_NOT_HTTP);
+            else
+              {
+                assert (!memcmp (x.o.entry->cold->head, wire, strlen (wire)));
+                assert (http (&x)->pending_count == 1 && names.request_available);
+                assert (!strcmp (names.request.name, "peer.test"));
+                assert (names.request.source == (connect ? PRODUCT_TARGET_HTTP_CONNECT :
+                        absolute ? PRODUCT_TARGET_HTTP_ABSOLUTE : PRODUCT_TARGET_HTTP_HOST));
+                if (connect) assert (names.request.port == 443);
+              }
+            close_flow (&x);
+          }
+    }
+  assert (!unsetenv ("SAKAMOTO_PRODUCT_HTTP_LAZY_COLD"));
+}
+
+static void cold_rejections (void)
+{
+  const char *payloads[] = {"SBN1...", "SSH-2.0-OpenSSH_9\r\n", "AUTH ...", "GETX ...", "PONG...", "Z",
+                            "POST\t/x", "HTTP!", "OPTIONSX / invalid\r\n", "ABCDEFGHIJKLMNOPQ"};
+  for (unsigned i = 0; i < sizeof payloads / sizeof payloads[0]; ++i)
+    for (int split = 0; split <= 1; ++split)
+      {
+        flow_t x; open_flow (&x, 80);
+        if (!split) send (&x, payloads[i]);
+        else for (const char *p = payloads[i]; *p; ++p) packet (&x, 0, p, 1, x.seq++);
+        product_flow_runtime_snapshot_t stats = product_flow_runtime_snapshot (x.pool);
+        assert (stats.http_lazy_cold && !stats.http_cold_allocs && !stats.cold_acquires);
+        assert (x.o.entry->http_mode == PRODUCT_HTTP_NOT_HTTP && !http (&x) && !x.o.entry->cold);
+        close_flow (&x);
+      }
+  assert (!setenv ("SAKAMOTO_PRODUCT_HTTP_LAZY_COLD", "0", 1));
+  flow_t x; open_flow (&x, 22);
+  send (&x, "SSH-2.0-Test\r\n");
+  assert (product_flow_runtime_snapshot (x.pool).http_cold_allocs == 1);
+  assert (http (&x)->parser.stop == PRODUCT_HTTP_STOP_NOT_HTTP);
+  close_flow (&x);
+  assert (!unsetenv ("SAKAMOTO_PRODUCT_HTTP_LAZY_COLD"));
+}
+
+static void prefix_order (void)
+{
+  flow_t x; open_flow_at (&x, 80, UINT32_MAX - 1);
+  packet (&x, 0, "GE", 2, x.seq);
+  assert (x.o.entry->http_prefix_next == 0 && x.o.entry->http.prefix_length == 2);
+  packet (&x, 0, "GE", 2, x.seq);
+  packet (&x, 1, "HTTP/1.1 200 OK\r\n", 17, x.reply_seq);
+  assert (!product_flow_runtime_snapshot (x.pool).cold_acquires);
+  packet (&x, 0, REQUEST + 1, sizeof REQUEST - 2, x.seq + 1);
+  assert (http (&x)->pending_count == 1 && !strcmp (http (&x)->current.name, "example.test"));
+  assert (!memcmp (x.o.entry->cold->head, REQUEST, sizeof REQUEST - 1));
+  close_flow (&x);
+  open_flow (&x, 80);
+  send (&x, "G");
+  packet (&x, 0, REQUEST + 2, sizeof REQUEST - 3, x.seq + 1);
+  send (&x, REQUEST + 1);
+  assert (!http (&x) && !product_flow_runtime_snapshot (x.pool).cold_acquires);
+  close_flow (&x);
 }
 
 static void pipelined_and_successive_requests_are_reported_in_order (void)
@@ -186,8 +294,7 @@ static void flows_that_are_not_http_are_never_taken (void)
   close_flow (&x);
   open_flow (&x, 22);
   send (&x, "SSH-2.0-OpenSSH_9\r\n");
-  assert (x.o.entry->http_mode == PRODUCT_HTTP_ACTIVE && http (&x)->parser.stop == PRODUCT_HTTP_STOP_NOT_HTTP);
-  assert (!http (&x)->has_current);
+  assert (x.o.entry->http_mode == PRODUCT_HTTP_NOT_HTTP && !http (&x));
   close_flow (&x);
   open_flow (&x, 80);
   send (&x, "CONNECT secure.test:443 HTTP/1.1\r\nHost: secure.test:443\r\n\r\n");
@@ -405,6 +512,9 @@ static void a_mid_connection_stop_leaves_no_known_target (void)
 int main (void)
 {
   assert (!product_lpi_init ());
+  cold_rejections ();
+  prefix_equivalence ();
+  prefix_order ();
   a_request_takes_the_flow_storage_from_sni ();
   a_head_split_across_packets_completes_on_its_last_fragment ();
   pipelined_and_successive_requests_are_reported_in_order ();
@@ -417,6 +527,6 @@ int main (void)
   observation_feature_boundaries ();
   direct_targets_after_lpi_stop ();
   a_mid_connection_stop_leaves_no_known_target ();
-  puts ("Flow HTTP request targets PASS");
+  printf ("Flow HTTP request targets PASS entry=%zu cold=%zu\n", sizeof (product_flow_entry_t), sizeof (product_flow_cold_t));
   return 0;
 }

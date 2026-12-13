@@ -36,6 +36,7 @@ typedef struct {
   uint32_t max_packet_bytes, task_stack_bytes, broker_timeout_ms, idle_timeout_ms;
   uint32_t max_closing_pcbs;
   uint32_t tcp_tiered_ring, direct_connect;
+  uint32_t udp_segment;
   uint32_t (*return_available)(uint32_t owner, uint64_t generation);
   product_vpn_flow_stack_output_fn output;
   product_vpn_flow_stack_broker_fn broker;

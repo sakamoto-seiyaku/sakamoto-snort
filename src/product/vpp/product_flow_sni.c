@@ -207,6 +207,12 @@ void product_flow_sni_observe(product_flow_entry_t *entry,
     s->bytes+=length;
     if(!first) {
       s->work+=length; /* first span is at most 4096 bytes */
+      /* HTTP takes uppercase origin bytes immediately, even before a
+       * five-byte TLS header. Don't fault a transient TLS slot for them. */
+      if(!side && length<5 && payload[0]>='A' && payload[0]<='Z' &&
+         product_flow_http_lazy_cold(entry)) {
+        product_flow_sni_stop(entry,PRODUCT_SNI_UNSUPPORTED);return;
+      }
       unsigned stop=client_hello(payload,length,s);
       if(stop) {product_flow_sni_stop(entry,stop);return;}
     }

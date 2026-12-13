@@ -185,7 +185,7 @@ static void udp_fast_remove(owner_session_t *s)
   udp_release_prefix(s, s->fast.count);
 }
 
-static int udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_ms);
+static unsigned udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_ms);
 
 /* Zero delegates to lwIP, including route changes and identity retirement.
  * Nonzero finishes the input synchronously, with no borrowed bytes retained. */
@@ -285,7 +285,7 @@ static int udp_write_interest(owner_session_t *s, int enable)
 
 /* Return the error separately: a scalar fallback may hit EAGAIN after
  * successfully sending a prefix. A positive sendmmsg ignores stale errno. */
-static int udp_fast_send(owner_session_t *s, unsigned count, unsigned *completed)
+static int udp_plain_send(owner_session_t *s, unsigned count, unsigned *completed)
 {
   hev_owner_t *owner = s->owner;
   udp_fast_t *udp = &owner->udp;
@@ -344,9 +344,113 @@ static int udp_fast_send(owner_session_t *s, unsigned count, unsigned *completed
   return 0;
 }
 
+#ifdef __linux__
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_MAX_SEGMENTS
+#define UDP_MAX_SEGMENTS 64
+#endif
+enum { UDP_GSO_V4_BYTES = 1500 - 20 - 8, UDP_GSO_V6_BYTES = 1500 - 40 - 8 };
+
+/* Batch ordinary messages up to the first legal pair. An empty datagram
+ * must travel separately: a zero-byte tail has no GSO boundary. */
+static unsigned udp_plain_prefix(const owner_session_t *s, unsigned count)
+{
+  const udp_fast_t *udp = &s->owner->udp;
+  unsigned cap = IP_IS_V6_VAL(s->transport->pcb->local_ip) ? UDP_GSO_V6_BYTES : UDP_GSO_V4_BYTES;
+  uint16_t slot = s->fast.head;
+  uint16_t seg_len = udp->slots[slot].length;
+  for (unsigned i = 0; i + 1 < count; ++i) {
+    slot = udp->slots[slot].next;
+    uint16_t len = udp->slots[slot].length;
+    if (seg_len && seg_len <= cap && len && len <= seg_len) return i;
+    seg_len = len;
+  }
+  return count;
+}
+
+/* Only the indexed, connected Direct queue reaches here. */
+static int udp_gso_send(owner_session_t *s, unsigned *count, unsigned *completed)
+{
+  hev_owner_t *owner = s->owner;
+  udp_fast_t *udp = &owner->udp;
+  uint16_t slot = s->fast.head;
+  uint16_t seg_len = udp->slots[slot].length;
+  enum { MAX_SEGS = UDP_BATCH < UDP_MAX_SEGMENTS ? UDP_BATCH : UDP_MAX_SEGMENTS };
+  struct iovec spans[MAX_SEGS];
+  _Alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof(seg_len))] = {0};
+  struct msghdr msg = {.msg_iov = spans, .msg_control = control,
+                       .msg_controllen = sizeof(control)};
+  _Static_assert(sizeof(spans) + sizeof(control) + sizeof(msg) <= 4096,
+                 "UDP GSO exceeds stack budget");
+  /* IPv4 allows 65507 payload bytes, IPv6 65527. With at most 32 slots,
+   * even the larger segment size fits with room to spare. */
+  _Static_assert(MAX_SEGS * UDP_GSO_V4_BYTES <= 65507 - 8, "UDP GSO payload too large");
+  unsigned total = 0, n = 0;
+  while (n < *count && n < MAX_SEGS) {
+    uint16_t len = udp->slots[slot].length;
+    if (!len || len > seg_len) break;
+    spans[n++] = (struct iovec){udp->payload[slot], len};
+    total += len;
+    if (len < seg_len) break;
+    slot = udp->slots[slot].next;
+  }
+  *count = n;
+  msg.msg_iovlen = n;
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_UDP;
+  cmsg->cmsg_type = UDP_SEGMENT;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(seg_len));
+  memcpy(CMSG_DATA(cmsg), &seg_len, sizeof(seg_len));
+  ssize_t sent = sendmsg(s->transport->base.fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+  hev_owner_snapshot_t *stats = &owner->stats;
+  if (sent == total) {
+    *completed = n;
+    udp_send_stats(owner, n, n);
+    ++stats->udp_gso_calls;
+    stats->udp_gso_segments += n;
+    stats->udp_gso_bytes += total;
+    if (n > stats->udp_gso_max_segments) stats->udp_gso_max_segments = n;
+    return 0;
+  }
+  int error = sent < 0 ? errno : EIO;
+  int blocked = error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
+  udp_send_stats(owner, n, blocked ? 0 : -1);
+  /* Only a rejected request is safe to replay. A short positive return
+   * is not a datagram count and must take the terminal socket path. */
+  if (sent >= 0) return EIO;
+  if (error == ENOPROTOOPT || error == EOPNOTSUPP || error == ENOSYS) {
+    owner->udp_gso_unsupported = 1;
+    ++stats->udp_gso_unsupported;
+  } else if (error == EINVAL || error == EMSGSIZE || error == EIO) {
+    s->udp_gso_disabled = 1;
+    ++stats->udp_gso_fallback;
+  } else return error;
+  return udp_plain_send(s, n, completed);
+}
+#endif
+
+/* Narrow the request at a run boundary, independently of any short send. */
+static int udp_fast_send(owner_session_t *s, unsigned *count, unsigned *completed)
+{
+#ifdef __linux__
+  if (*count > 1 && s->owner->config.udp_segment && !s->owner->udp_gso_unsupported &&
+      !s->udp_gso_disabled) {
+    unsigned plain = udp_plain_prefix(s, *count);
+    if (!plain) return udp_gso_send(s, count, completed);
+    *count = plain;
+  }
+#endif
+  return udp_plain_send(s, *count, completed);
+}
+
 /* Detach with the original count, then publish only the unsent suffix.
- * The owner does not run session cleanup until after input/drain returns. */
-static int udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_ms)
+ * Return the size of a fully sent request, or zero on a stall/partial. */
+static unsigned udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_ms)
 {
   hev_owner_t *owner = s->owner;
   udp_unready(s);
@@ -355,7 +459,7 @@ static int udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_
     return 0;
   }
   unsigned sent = 0;
-  int error = udp_fast_send(s, count, &sent);
+  int error = udp_fast_send(s, &count, &sent);
   if (sent) {
     udp_release_prefix(s, sent);
     s->deadline = current_ms + owner->config.udp_idle_timeout_ms;
@@ -370,7 +474,7 @@ static int udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_
   /* Only the last fast completion opens the legacy send gate. */
   if (!s->fast.count && s->transport->frames) hev_task_wakeup(s->task);
   else udp_ready(s);
-  return sent == count;
+  return sent == count ? sent : 0;
 }
 
 static uint32_t step_remaining_us(uint64_t start, uint32_t max_us)
@@ -401,11 +505,16 @@ static void udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
     --turns;
     unsigned count = s->fast.count < UDP_BATCH ? s->fast.count : UDP_BATCH;
     if (count > limit - attempted) count = limit - attempted;
-    attempted += count;
-    if (!udp_flush_ready(s, count, now / 1000000)) {
+    unsigned flushed = udp_flush_ready(s, count, now / 1000000);
+    attempted += flushed ? flushed : count;
+    if (!flushed) {
       efficient = 0;
       limit = NORMAL_LIMIT;
       if (!sparse) slice_ns = normal;
+    } else if (flushed < count) {
+      /* A run boundary is not backpressure. Rotate through the ready FIFO
+       * and check the same time and packet budgets before its suffix. */
+      if (efficient) ++turns;
     } else if (efficient && limit == NORMAL_LIMIT && pending >= 64 && count == UDP_BATCH) {
       limit = BULK_LIMIT;
       /* 100 -> 160 us in a 200 us Product turn; retain the absolute cap. */

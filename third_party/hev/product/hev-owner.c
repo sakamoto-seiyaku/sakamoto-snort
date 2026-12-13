@@ -65,6 +65,7 @@ typedef struct owner_session {
   uint64_t yield_ns;
   unsigned wait_reason, stage;
   uint8_t sndbuf_zero, ring_full, credit_probe;
+  uint8_t udp_gso_disabled;
   int closing, broker_state, tcp_accepted, udp;
 } owner_session_t;
 
@@ -126,7 +127,8 @@ struct hev_owner {
   local_tcp_output_t local_outputs[HEV_OWNER_LOCAL_TCP_PENDING];
   pthread_t thread;
   unsigned char *scratch;
-  int bound, entered, input_active;
+  int bound, entered, input_active, ack_sched;
+  uint8_t udp_gso_unsupported;
 };
 
 typedef struct {
@@ -256,10 +258,10 @@ static unsigned tcp_wait_reason(const HevSocks5SessionTCP *tcp)
   /* Mutually exclusive explanation, in order of retry dependency. */
   if (tcp->direct_write_blocked) return TCP_MEMORY;
   if (tcp->queue) return TCP_UPLOAD;
-  if (tcp->buffer->use_size == tcp->buffer->max_size ||
-      (tcp->buffer->rda_size && !tcp->pcb->snd_buf)) return TCP_INNER_ACK;
-  if (tcp->direct_read_eagain) return TCP_UPSTREAM;
+  if (tcp->buffer->use_size == tcp->buffer->max_size || !tcp->pcb->snd_buf)
+    return TCP_INNER_ACK;
   if (tcp->direct_rx_eof) return TCP_EOF;
+  if (tcp->direct_read_eagain || tcp->direct_read_drained) return TCP_UPSTREAM;
   return TCP_OTHER;
 }
 
@@ -1353,6 +1355,9 @@ static void tcp_session_task(void *opaque)
 #endif
   unsigned resume_origin = HEV_TASK_WAKE_START;
   direct_watch_t watch = {0};
+  /* The fd was registered for input before connect. Even an edge delivered
+   * during the handshake remains latched until the first splice. */
+  transport->direct_read_drained = owner->ack_sched;
   session->task->diagnostic_enabled = 1;
   while (owner->stats.running && !session->closing && transport->pcb) {
     uint64_t sent_before = transport->direct_sent_bytes;
@@ -1373,8 +1378,14 @@ static void tcp_session_task(void *opaque)
     if (!owner->stats.tcp_mss_min || mss < owner->stats.tcp_mss_min)
       owner->stats.tcp_mss_min = mss;
     if (mss > owner->stats.tcp_mss_max) owner->stats.tcp_mss_max = mss;
+    if (owner->ack_sched) {
+      if (session->task->io_events & (POLLIN | POLLERR | POLLHUP))
+        transport->direct_read_drained = 0;
+      session->task->io_events = 0;
+    }
     int sent = hev_socks5_session_tcp_direct_send(transport);
     int send_error = sent == -2 ? errno : 0;
+    int retry_upload = transport->queue && (sent > 0 || (!sent && errno == EINTR));
     unsigned segments = COMMIT_MSS;
     if (SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING && owner->config.return_available &&
         sent != -2 && !transport->direct_fin_sent) {
@@ -1396,6 +1407,10 @@ static void tcp_session_task(void *opaque)
         transport->direct_received_bytes == received_before &&
         !transport->direct_commit_bytes;
     if (sent != -2) {
+      /* Include saturation reached on the final turn: there need not be
+       * another round before an ACK releases the no-copy ring. */
+      size_t filled = transport->buffer->use_size;
+      if (filled > owner->stats.tcp_ring_peak) owner->stats.tcp_ring_peak = filled;
       ++owner->stats.tcp_rx_rounds;
       owner->stats.tcp_read_calls += transport->direct_read_calls;
       owner->stats.tcp_read_blocked += transport->direct_read_blocked;
@@ -1462,8 +1477,24 @@ static void tcp_session_task(void *opaque)
     }
 #endif
     int runnable = sent > 0 || received > 0;
+    if (owner->ack_sched) {
+      /* Positive reads (even short ones) and EINTR do not consume the
+       * edge. When interest is suspended, probe on the first ACK with
+       * room: data or FIN may have arrived while POLLIN was disabled. */
+      int full = !pcb->snd_buf || transport->buffer->use_size == transport->buffer->max_size;
+      if (full) transport->direct_read_drained = 0;
+      else if (transport->direct_read_eagain) transport->direct_read_drained = 1;
+      int can_read = !full && !transport->direct_rx_eof && !transport->direct_read_drained;
+      int can_commit = transport->buffer->rda_size && pcb->snd_buf &&
+                       !transport->direct_write_blocked;
+      int fin_pending = transport->direct_rx_eof && !transport->direct_fin_sent &&
+                        !transport->buffer->rda_size;
+      /* Retain the productive-turn retry for a deferred tcp_shutdown.
+       * A queued upload after EAGAIN needs POLLOUT, not a busy retry. */
+      runnable = retry_upload || (received > 0 && (can_read || can_commit || fin_pending));
+    }
     int defer = 0;
-    if (transport->direct_credit_blocked && sent <= 0) {
+    if (transport->direct_credit_blocked && (owner->ack_sched ? !retry_upload : sent <= 0)) {
       defer = park_credit(session);
       if (!defer) runnable = 1;
     } else if (!SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING && owner->config.return_available &&
@@ -1685,12 +1716,14 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
       !config->max_pbufs || config->max_packet_bytes < 29 ||
       config->max_packet_bytes > 65535 || config->task_stack_bytes < 32768 ||
       config->task_stack_bytes > INT_MAX || !config->broker_timeout_ms ||
-      config->tcp_tiered_ring > 1 || config->direct_connect > 1 ||
+      config->tcp_tiered_ring > 1 || config->direct_connect > 1 || config->udp_segment > 1 ||
       !config->udp_idle_timeout_ms || !config->output || !config->broker)
     return NULL;
   hev_owner_t *owner = calloc(1, sizeof(*owner));
   if (!owner) return NULL;
   owner->config = *config;
+  const char *ack_sched = getenv("SAKAMOTO_PRODUCT_VPN_TCP_ACK_SCHED");
+  owner->ack_sched = !ack_sched || strcmp(ack_sched, "0") != 0;
   owner->credit_tail = &owner->credit_waiters;
   owner->stats.tcp_buffer_bytes = (uint32_t)TCP_SND_BUF;
   if (!owner->config.max_pcbs) owner->config.max_pcbs = config->max_sessions + 2;

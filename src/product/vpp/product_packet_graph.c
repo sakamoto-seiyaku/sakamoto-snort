@@ -5885,10 +5885,11 @@ product_flow_status_cli (vlib_main_t *vm, unformat_input_t *input,
         (unsigned long long)policy->revision, (unsigned long long)policy->snapshot_hash,
         (unsigned long long) g->flow_unavailable[worker],
         (unsigned long long) (pool->revision_mismatch_count + g->flow_mutation_errors[worker]));
-      vlib_cli_output (vm, "flow.runtime worker=%u generation=%llu capacity=%u high_watermark=%u allocated_bytes=%llu entry_bytes=%u capacity_misses=%llu",
+      vlib_cli_output (vm, "flow.runtime worker=%u generation=%llu capacity=%u high_watermark=%u allocated_bytes=%llu entry_bytes=%u capacity_misses=%llu http_lazy_cold=%u http_cold_allocs=%llu cold_acquires=%llu",
         worker, (unsigned long long) pool->generation, pool->capacity, pool->high_watermark,
         (unsigned long long) pool->allocated_bytes, (u32) sizeof (product_flow_entry_t),
-        (unsigned long long) pool->capacity_rejection_count);
+        (unsigned long long) pool->capacity_rejection_count, pool->http_lazy_cold,
+        (unsigned long long) pool->http_cold_allocs, (unsigned long long) pool->cold_acquires);
       vlib_cli_output (vm, "flow.health worker=%u generation=%llu state=%s reason=%s capacity_misses=%llu retained_for_generation=1",
         worker, (unsigned long long) pool->generation,
         pool->capacity_rejection_count ? "error" : "ok",

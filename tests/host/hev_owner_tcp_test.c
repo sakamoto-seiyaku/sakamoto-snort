@@ -779,6 +779,10 @@ static void transport_churn(void)
   }
   hev_owner_snapshot_t s = hev_owner_snapshot(c->raw.owner);
   assert(s.sessions_peak == WIDTH && s.broker_peak == WIDTH && c->reject_fin == 2);
+  printf("churn flows=%u reads=%llu eagain=%llu continue_idle=%llu runnable=%llu\n",
+         CONNECTIONS, (unsigned long long)s.tcp_read_calls,
+         (unsigned long long)s.tcp_read_eagain, (unsigned long long)s.tcp_resume_idle[0],
+         (unsigned long long)s.tcp_yields[0]);
   assert(!s.session_reject_tcp && !s.pcb_reject_tcp);
   assert(s.tcp_return_deferrals > c->lwip->fin_retry_deferred); /* Bulk pacing too. */
   if (SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING)
@@ -890,6 +894,8 @@ static void wait_for_credit_park(fixture_t *f)
 
 static void scaled_window(int family)
 {
+  const char *arm = getenv("SAKAMOTO_PRODUCT_VPN_TCP_ACK_SCHED");
+  int ack_sched = !arm || strcmp(arm, "0");
   fixture_t *f = calloc(1, sizeof(*f));
   assert(f);
   f->family = family;
@@ -923,6 +929,12 @@ static void scaled_window(int family)
   download(f, peer, TCP_SND_BUF, 1);
   assert(f->received == f->zero_after && !pcb->snd_buf && !pcb->unacked);
   assert(pcb->unsent && pcb->persist_backoff);
+  /* The last bounded commit has no possible successor until the window
+   * opens. The control arm spends one continuation discovering that. */
+  hev_owner_snapshot_t saturated = hev_owner_snapshot(f->owner);
+  assert(!hev_owner_step(f->owner, 4, 10000).runnable);
+  hev_owner_snapshot_t parked = hev_owner_snapshot(f->owner);
+  assert(parked.tcp_resume_idle[0] - saturated.tcp_resume_idle[0] == (unsigned)!ack_sched);
   f->zero_after = 0;
   if (SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING) credit_hint = 0;
   inject(f, 16, f->send_seq, 0, 0);
@@ -960,6 +972,11 @@ static void scaled_window(int family)
   assert(blocked.direct_sent == full.direct_sent + 1);
   assert(blocked.tcp_read_calls == full.tcp_read_calls && !blocked.tcp_credit_waiters_live);
   assert(blocked.tcp_credit_waits == full.tcp_credit_waits);
+  assert(blocked.tcp_yields[0] - full.tcp_yields[0] == (unsigned)!ack_sched);
+  assert(blocked.tcp_resume_idle[0] - full.tcp_resume_idle[0] == (unsigned)!ack_sched);
+  printf("TCP%d ack_sched=%d zero_window_continue_idle=%llu full_upload_runnable=%llu\n",
+    family, ack_sched, (unsigned long long)(parked.tcp_resume_idle[0] - saturated.tcp_resume_idle[0]),
+    (unsigned long long)(blocked.tcp_yields[0] - full.tcp_yields[0]));
   credit_hint = UINT32_MAX;
 
   /* A sub-segment ACK releases nothing. Coalesce the first small release
@@ -994,6 +1011,27 @@ static void scaled_window(int family)
   assert(f->receive_seq - f->held_ack_seq == 1 + sizeof(more));
   /* Once drained to EAGAIN, a fresh socket edge must work again. */
   assert(!hev_owner_step(f->owner, 4, 10000).runnable);
+  hev_owner_snapshot_t empty = hev_owner_snapshot(f->owner);
+  assert(empty.tcp_read_eagain > resumed.tcp_read_eagain);
+  inject(f, 24, f->send_seq, 1, 1);
+  ++f->send_seq;
+  assert(hev_owner_step(f->owner, 4, 10000).quanta);
+  hev_owner_snapshot_t upload = hev_owner_snapshot(f->owner);
+  assert(upload.direct_sent == empty.direct_sent + 1);
+  if (ack_sched) assert(upload.tcp_read_calls == empty.tcp_read_calls);
+  else assert(upload.tcp_read_eagain > empty.tcp_read_eagain);
+  /* The upload callback wins the wake. EPOLLIN arrives while the task is
+   * already runnable and must still be consumed in that same quantum. */
+  inject(f, 24, f->send_seq, 2, 1);
+  ++f->send_seq;
+  for (unsigned i = 0; i < sizeof(more); ++i) more[i] = data_byte(f, f->received + i);
+  assert(send(peer, more, sizeof(more), MSG_NOSIGNAL) == (ssize_t)sizeof(more));
+  assert(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN));
+  assert(hev_owner_step(f->owner, 1, 10000).quanta == 1);
+  hev_owner_snapshot_t raced = hev_owner_snapshot(f->owner);
+  assert(raced.tcp_resume_rounds[3] == upload.tcp_resume_rounds[3] + 1);
+  assert(raced.tcp_commit_bytes == upload.tcp_commit_bytes + sizeof(more));
+  consume(f);
   download(f, peer, CLIENT_MSS, 0);
   f->ack_released = 1;
   inject(f, 16, f->send_seq, 0, 0);
@@ -1240,6 +1278,12 @@ int main(int argc, char **argv)
         assert(server_bytes[0] == payload && server_bytes[1] == payload);
         int queued = 0;
         assert(ioctl(f->fd, FIONREAD, &queued) == 0 && queued > 0);
+        /* Verify saturation before opening the window. Counting entries
+         * into an already-full round would require the very idle dispatch
+         * the ACK scheduler removes. */
+        hev_owner_snapshot_t stalled = hev_owner_snapshot(f->owner);
+        assert(stalled.tcp_ring_peak == TCP_SND_BUF && stalled.tcp_wait_ring_full_ns > 10000000);
+        assert(stalled.tcp_wait_sndbuf_zero_ns > 10000000 && stalled.ref_live);
         f->queued_at_ack_release = (unsigned)queued;
         f->ack_released = 1;
         f->resumed_deadline = millis() + 200;
@@ -1331,7 +1375,6 @@ int main(int argc, char **argv)
       assert(s.tcp_buffer_bytes == 32768 && s.tcp_ring_peak <= 32768);
 #endif
       if (hold_ack) {
-        assert(s.tcp_ring_peak == TCP_SND_BUF && s.tcp_ring_full);
         assert(f->held_acks && f->ack_released && f->queued_at_ack_release);
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
         assert(s.tcp_read_pauses && s.tcp_read_resumes && s.tcp_interest_changes >= 2);

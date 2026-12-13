@@ -249,7 +249,10 @@ static int recognition_finished (const product_flow_entry_t *entry)
    * Both are published synchronously in the same owner call. */
   if (entry->sni.result && !(entry->lpi.protocols & product_protocol_bit (sni_protocol (entry))))
     return 0;
-  if (entry->key.protocol != 6 || entry->http_mode == PRODUCT_HTTP_NOT_HTTP) return 1;
+  if (entry->key.protocol != 6) return 1;
+  /* The standard method filter can reject before a fragmented extension
+   * method has enough syntax to decide its request target. */
+  if (entry->http_mode == PRODUCT_HTTP_NOT_HTTP) return !entry->http.prefix_length;
   /* A server-first exchange has not ruled out a client request yet. */
   if (entry->http_mode == PRODUCT_HTTP_UNDECIDED) return 0;
   const product_http_flow_t *h = entry->http_state;

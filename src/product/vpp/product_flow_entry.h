@@ -146,25 +146,30 @@ typedef struct
   uint64_t winner_rule_id, first_seen;
   uint32_t uid, network_context, reason_id;
   struct {
-    uint8_t more;       /* Resume the remainder of this packet after policy. */
-    uint8_t has_denied; /* Re-evaluate the sticky target under the current policy. */
+    uint8_t more : 1;       /* Resume the remainder of this packet after policy. */
+    uint8_t has_denied : 1; /* Re-evaluate the sticky target under the current policy. */
+    uint8_t prefix_length;
   } http;
   uint8_t flow_origin_device_direction, syn_started;
   uint8_t end_reason;
   /* DNS selection belongs to this incarnation, not a cached permission. */
   uint8_t root_dns_tcp_taken, vpn_dns_tcp_taken, vpn_dns_tcp_decided;
+  uint32_t http_prefix_next;
   _Alignas (uint64_t) product_canonical_owner_key_t key;
   uint64_t canonical_hash;
 
   product_sni_state_t sni;
   product_lpi_state_t lpi;
-  /* Keep SYN anchors without mounting a byte cache for empty connections. */
-  uint32_t syn_sequence[2];
+  /* Only the stopped SNI producer may hand its SYN anchors to HTTP. */
+  union {
+    uint32_t syn_sequence[2];
+    uint8_t http_prefix[PRODUCT_HTTP_METHOD_BYTES];
+  };
   product_flow_cold_t *cold; /* NULL without a live producer */
   product_http_flow_t *http_state; /* live parser facts or immutable END copy */
 } product_flow_entry_t;
 
-_Static_assert (sizeof (product_flow_entry_t) <= 752, "Keep owner slots compact");
+_Static_assert (sizeof (product_flow_entry_t) <= 744, "Keep owner slots compact");
 _Static_assert (offsetof (product_flow_entry_t, http_mode) < 128,
                 "Accounting and transport updates fit in the first 128 bytes");
 _Static_assert (sizeof (product_flow_cold_t) == 8344, "Bound parser reservation");
@@ -220,6 +225,8 @@ typedef struct
   uint64_t revision_invalidation_count;
   uint64_t revision_mismatch_count;
   uint64_t flush_count;
+  uint64_t cold_acquires, http_cold_allocs;
+  uint8_t http_lazy_cold;
   struct {
     uint32_t active;
     uint64_t creates;
@@ -345,6 +352,7 @@ product_flow_entry_status_t product_flow_entry_identify (
 
 /* Owner-local parser lifetime. Only runtime entries can acquire a slot. */
 product_flow_cold_t *product_flow_cold_acquire (product_flow_entry_t *);
+int product_flow_http_lazy_cold (const product_flow_entry_t *);
 void product_flow_cold_release (product_flow_entry_t *);
 
 /* Private owner composition after packet/identity validation. */

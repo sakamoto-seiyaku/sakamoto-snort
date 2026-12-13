@@ -32,7 +32,7 @@ typedef struct {
   uint64_t broker_ns, local_tcp_ns, return_flush_ns, hev_step_ns;
   uint64_t udp_drain_step_ns, tcp_progress_step_ns, mixed_step_ns, other_step_ns;
   uint64_t last_turn_ns, sparse_turns, broker_budget_hits, notified_tasks;
-  uint32_t index, credit_recovered, broker_budget;
+  uint32_t index, credit_recovered, broker_budget, fixed_broker_budget;
   unsigned sparse;
   unsigned high_input, busy_turns, broker_ready;
   uint8_t *local_message;
@@ -258,6 +258,20 @@ static void trace(void *opaque, const char *event, uint64_t serial,
     (unsigned long long)session, (unsigned long long)object, bytes, result, kind);
 }
 
+/* Unset retains the latency-aware 8/16/32 ramp. A fixed arm also pins the
+ * first drain of each burst, before there is evidence of a full batch. */
+static int configure_broker_budget(product_vpn_stack_owner_t *owner)
+{
+  const char *value = getenv("SAKAMOTO_PRODUCT_VPN_BROKER_DRAIN_BUDGET");
+  if (!value) owner->fixed_broker_budget = 0;
+  else if (!strcmp(value, "8")) owner->fixed_broker_budget = 8;
+  else if (!strcmp(value, "16")) owner->fixed_broker_budget = 16;
+  else if (!strcmp(value, "32")) owner->fixed_broker_budget = 32;
+  else return 0;
+  owner->broker_budget = owner->fixed_broker_budget ? owner->fixed_broker_budget : 8;
+  return 1;
+}
+
 static int start_owner(uint64_t generation, u32 index)
 {
   product_vpn_stack_owner_t *owner = &owners[index];
@@ -276,7 +290,7 @@ static int start_owner(uint64_t generation, u32 index)
   owner->generation = generation;
   owner->high_input = owner->busy_turns = owner->broker_ready = 0;
   owner->credit_recovered = 0;
-  owner->broker_budget = 8;
+  if (!configure_broker_budget(owner)) return 0;
   owner->last_turn_ns = 0;
   owner->armed_deadline_ns = UINT64_MAX;
   owner->broker.fd = -1;
@@ -324,10 +338,13 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
     if (owners[i].enabled) return 0;
   const char *tiered = getenv("SAKAMOTO_PRODUCT_VPN_TCP_TIERED_RING");
   const char *direct = getenv("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT");
+  const char *segment = getenv("SAKAMOTO_PRODUCT_VPN_UDP_SEGMENT");
   if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
   if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
+  if (segment && strcmp(segment, "0") && strcmp(segment, "1")) return 0;
   limits.tcp_tiered_ring = !tiered || *tiered == '1';
   limits.direct_connect = !direct || *direct == '1';
+  limits.udp_segment = !segment || *segment == '1';
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Validation may reduce real startup limits, never resize live storage or
    * enlarge the development baseline. Owners retain independent quotas. */
@@ -577,10 +594,10 @@ static unsigned drain_broker(product_vpn_stack_owner_t *owner, u64 turn_started)
   u64 finished = clock_ns();
   owner->broker_ns += finished - started;
   owner->broker_ready = received == budget && !owner->broker.disconnected;
-  owner->broker_budget = 8;
+  owner->broker_budget = owner->fixed_broker_budget ? owner->fixed_broker_budget : 8;
   if (owner->broker_ready) {
     ++owner->broker_budget_hits;
-    if (finished - turn_started < 50000)
+    if (!owner->fixed_broker_budget && finished - turn_started < 50000)
       owner->broker_budget = budget < PRODUCT_VPN_BROKER_BATCH ? 2 * budget : budget;
   }
   return received;
@@ -843,6 +860,11 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)s->udp_send_requested, (unsigned long long)s->udp_send_datagrams,
     (unsigned long long)s->udp_send_partial, (unsigned long long)s->udp_send_blocked,
     (unsigned long long)s->udp_send_max);
+  vlib_cli_output(vm, "flow_stack.udp_gso owner=%u enabled=%u calls=%llu segments=%llu bytes=%llu fallback=%llu unsupported=%llu max_segs=%llu",
+    index, limits.udp_segment, (unsigned long long)s->udp_gso_calls,
+    (unsigned long long)s->udp_gso_segments, (unsigned long long)s->udp_gso_bytes,
+    (unsigned long long)s->udp_gso_fallback, (unsigned long long)s->udp_gso_unsupported,
+    (unsigned long long)s->udp_gso_max_segments);
   vlib_cli_output(vm, "flow_stack.limits owner=%u sessions=%u pcbs=%u sockets=%u packets=%u pbufs=%u live_resize=0",
     index, limits.max_sessions, limits.max_pcbs, limits.max_sockets,
     limits.max_input_packets, limits.max_pbufs);
@@ -891,11 +913,11 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)owner->broker.replies, (unsigned long long)owner->broker.stale,
     (unsigned long long)owner->broker.rejected);
   broker_status(vm, owner);
-  vlib_cli_output(vm, "flow_stack.turn_timing owner=%u queue_ns=%llu broker_ns=%llu hev_step_ns=%llu local_tcp_ns=%llu return_flush_ns=%llu sparse_turns=%llu broker_budget=%u broker_budget_hits=%llu",
+  vlib_cli_output(vm, "flow_stack.turn_timing owner=%u queue_ns=%llu broker_ns=%llu hev_step_ns=%llu local_tcp_ns=%llu return_flush_ns=%llu sparse_turns=%llu broker_budget=%u broker_budget_hits=%llu fixed_broker_budget=%u",
     index, (unsigned long long)owner->ready_delay_ns, (unsigned long long)owner->broker_ns,
     (unsigned long long)owner->hev_step_ns, (unsigned long long)owner->local_tcp_ns,
     (unsigned long long)owner->return_flush_ns, (unsigned long long)owner->sparse_turns,
-    owner->broker_budget, (unsigned long long)owner->broker_budget_hits);
+    owner->broker_budget, (unsigned long long)owner->broker_budget_hits, owner->fixed_broker_budget);
   vlib_cli_output(vm, "flow_stack.step_activity owner=%u udp_drain_step_ns=%llu tcp_progress_step_ns=%llu mixed_step_ns=%llu other_step_ns=%llu",
     index, (unsigned long long)owner->udp_drain_step_ns, (unsigned long long)owner->tcp_progress_step_ns,
     (unsigned long long)owner->mixed_step_ns, (unsigned long long)owner->other_step_ns);

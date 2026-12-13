@@ -89,6 +89,8 @@ typedef struct {
   uint64_t direct_sent, direct_received, broker_requested, broker_completed;
   uint64_t udp_send_calls, udp_send_requested, udp_send_datagrams;
   uint64_t udp_send_partial, udp_send_blocked, udp_send_max;
+  uint64_t udp_gso_calls, udp_gso_segments, udp_gso_bytes;
+  uint64_t udp_gso_fallback, udp_gso_unsupported, udp_gso_max_segments;
   uint64_t tcp_rx_rounds, tcp_read_calls, tcp_read_blocked;
   uint64_t tcp_read_eagain, tcp_read_eintr, tcp_read_eof;
   uint64_t tcp_commits, tcp_commit_bytes, tcp_write_blocked, tcp_output_calls;

@@ -103,6 +103,18 @@ final class RuntimeDebugFaultHooks {
                     Log.isLoggable("SakamotoNoTieredRing", Log.DEBUG) ? "0" : "1");
             builder.environment().put("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT",
                     Log.isLoggable("SakamotoNoDirectConnect", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_UDP_SEGMENT",
+                    Log.isLoggable("SakamotoNoUdpSegment", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HTTP_LAZY_COLD",
+                    Log.isLoggable("SakamotoEagerHttpCold", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_TCP_ACK_SCHED",
+                    Log.isLoggable("SakamotoNoAckSched", Log.DEBUG) ? "0" : "1");
+            if (Log.isLoggable("SakamotoEqualWeights", Log.DEBUG)) {
+                // The dedicated TUN worker is not a flow owner.
+                int owners = Integer.parseInt(builder.environment().get("SAKAMOTO_PRODUCT_OWNER_COUNT"));
+                builder.environment().put("SAKAMOTO_PRODUCT_OWNER_WEIGHTS",
+                        String.join(",", java.util.Collections.nCopies(owners, "1")));
+            }
         }
         String directory = trustDirectory(service);
         if (directory != null) {

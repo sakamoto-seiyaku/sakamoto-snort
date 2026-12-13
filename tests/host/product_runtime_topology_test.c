@@ -7,6 +7,16 @@
 
 int main (void)
 {
+  product_runtime_owner_map_t map;
+  assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS", "4,4,4,5", 1));
+  product_runtime_topology_owner_map (&map, 4, NULL);
+  assert (map.weighted && map.slots[0] == 15 && map.slots[1] == 15 &&
+          map.slots[2] == 15 && map.slots[3] == 19);
+  assert (!setenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS", "1,1,1,1", 1));
+  product_runtime_topology_owner_map (&map, 4, NULL);
+  assert (!map.weighted);
+  for (unsigned i = 0; i < 4; ++i) assert (map.slots[i] == 16);
+  assert (!unsetenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS"));
   assert (!product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN).owner_count);
   assert (setenv ("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", "3", 1) == 0);
   product_runtime_topology_t root =

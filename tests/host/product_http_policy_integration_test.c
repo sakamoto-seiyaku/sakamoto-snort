@@ -145,6 +145,18 @@ static void fragmented_request(void)
   product_flow_names_t repeated = names();
   assert(repeated.request.index == first.request.index && repeated.denied.index == first.denied.index);
   close_flow();
+
+  /* Neither split fast tokens nor extension methods may bypass Host policy
+   * when the classifier runs out of packet attempts before the target. */
+  const char *requests[] = {"PATCH / HTTP/1.1\r\nHost: blocked.test\r\n\r\n",
+                            "PROPFIND / HTTP/1.1\r\nHost: blocked.test\r\n\r\n"};
+  for (unsigned i = 0; i < sizeof requests / sizeof requests[0]; ++i) {
+    open_flow(80, 0);
+    for (const char *p = requests[i]; *p; ++p) r = packet(0, p, 1);
+    assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP && r.rule_id == 71);
+    assert(names().denied_rule.winner == 71);
+    close_flow();
+  }
 }
 
 static void stopped(void)

@@ -331,7 +331,9 @@ static void check_tcp_drain(int family, enum drain_case scenario)
     uint8_t bytes[16384] = {0};
     unsigned left = hev_owner_snapshot(f.owner).tcp_buffer_bytes + 1;
     deadline = millis() + 2000;
-    while (left || !hev_owner_snapshot(f.owner).tcp_ring_full) {
+    /* A saturated task can park directly. Observe actual full-ring time,
+     * not whether a redundant round started while it was full. */
+    while (left || !hev_owner_snapshot(f.owner).tcp_wait_ring_full_ns) {
       assert(millis() < deadline);
       if (left) {
         ssize_t n = send(peer, bytes, left < sizeof(bytes) ? left : sizeof(bytes), MSG_NOSIGNAL);
@@ -340,6 +342,7 @@ static void check_tcp_drain(int family, enum drain_case scenario)
       }
       step(&f);
     }
+    assert(hev_owner_snapshot(f.owner).tcp_ring_peak == hev_owner_snapshot(f.owner).tcp_buffer_bytes);
     assert(f.ack != first && hev_owner_snapshot(f.owner).ref_live);
     f.ack = first;
   }

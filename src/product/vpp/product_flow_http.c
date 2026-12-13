@@ -2,11 +2,7 @@
 #include "product_flow_entry.h"
 #include <string.h>
 
-/* Cleartext HTTP/1.x request targets of one TCP flow. Runs on the owner thread
- * immediately after SNI recognition saw the same packet. A flow whose first
- * payload byte is an upper-case letter is an HTTP candidate: TLS cannot start
- * that way, so SNI is stopped and its reserved storage is handed over. Any
- * other first byte leaves the flow alone for good. */
+/* Cleartext HTTP/1.x request targets, after SNI saw the same packet. */
 _Static_assert (offsetof (product_flow_cold_t, head) + PRODUCT_HTTP_HEAD_BYTES <=
                 sizeof (product_tcp_byte_cache_t), "HTTP storage fits the TCP cache");
 
@@ -31,7 +27,7 @@ static int in_order (uint32_t *next, uint8_t *valid, uint32_t sequence, const ui
   if (delta > 0) return -1;
   if (delta < 0)
     {
-      uint32_t overlap = (uint32_t) -delta;
+      uint32_t overlap = *next - sequence;
       if (overlap >= *length) return 0;
       *payload += overlap; *length -= overlap;
     }
@@ -92,34 +88,83 @@ static void feed_target (product_flow_entry_t *entry, unsigned side, uint32_t se
     }
 }
 
+/* Borrow the current span. Only a split token needs replay; overlap is
+ * trimmed here exactly as in feed_target, including across sequence wrap. */
+static int prefix_ready (product_flow_entry_t *entry, uint32_t sequence,
+                         const uint8_t **payload, uint32_t *length)
+{
+  unsigned saved = entry->http.prefix_length;
+  uint8_t valid = saved != 0;
+  int order = in_order (&entry->http_prefix_next, &valid, sequence, payload, length);
+  if (!order) return 0;
+  if (order < 0)
+    {
+      entry->http.prefix_length = 0;
+      entry->http_mode = PRODUCT_HTTP_NOT_HTTP;
+      return 0;
+    }
+  uint8_t joined[PRODUCT_HTTP_METHOD_BYTES + 1];
+  const uint8_t *p = *payload;
+  unsigned take = *length < sizeof joined - saved ? *length : sizeof joined - saved;
+  if (saved)
+    {
+      memcpy (joined, entry->http_prefix, saved);
+      memcpy (joined + saved, p, take);
+      p = joined;
+    }
+  int result = product_http_target_prefix (p, saved + take);
+  if (result == PRODUCT_PREFIX_MATCH) return 1;
+  if (result != PRODUCT_PREFIX_MORE) entry->http_mode = PRODUCT_HTTP_NOT_HTTP;
+  if (result == PRODUCT_PREFIX_INVALID) entry->http.prefix_length = 0;
+  else
+    {
+      memcpy (entry->http_prefix + saved, *payload, take);
+      entry->http.prefix_length = saved + take;
+      entry->http_prefix_next += take;
+    }
+  return 0;
+}
+
 void product_flow_http_observe (product_flow_entry_t *entry, const product_packet_facts_t *facts,
   const uint8_t *payload, uint32_t length)
 {
-  if (entry->key.protocol != 6 || facts->protocol != 6 || entry->http_mode == PRODUCT_HTTP_NOT_HTTP) return;
+  if (entry->key.protocol != 6 || facts->protocol != 6) return;
   unsigned side = entry->last_flow_direction == PRODUCT_FLOW_DIRECTION_REPLY;
-  if (entry->http_mode == PRODUCT_HTTP_UNDECIDED)
+  uint32_t sequence = facts->tcp_sequence + !!(facts->tcp_flags & 2);
+  if (!product_flow_direct_target (entry))
     {
       /* Only the connection's first client bytes decide. TLS starts with 0x16, so neither an upper-case
        * HTTP method nor a SOCKS version byte can be a ClientHello. */
-      if (!length || side) return;
-      unsigned first = payload[0];
+      unsigned saved = entry->http.prefix_length;
+      if (!length || side || (entry->http_mode == PRODUCT_HTTP_NOT_HTTP && !saved)) return;
+      unsigned first = saved ? entry->http_prefix[0] : payload[0];
       unsigned mode = first >= 'A' && first <= 'Z' ? PRODUCT_HTTP_ACTIVE
                     : first == 4 || first == 5 ? PRODUCT_HTTP_SOCKS : PRODUCT_HTTP_NOT_HTTP;
       if (mode == PRODUCT_HTTP_NOT_HTTP) { entry->http_mode = PRODUCT_HTTP_NOT_HTTP; return; }
       /* A previous reply may already have stopped SNI and released its slot. */
       product_flow_sni_stop (entry, PRODUCT_SNI_UNSUPPORTED);
+      if (mode == PRODUCT_HTTP_ACTIVE && product_flow_http_lazy_cold (entry))
+        {
+          if (!prefix_ready (entry, sequence, &payload, &length)) return;
+          sequence = entry->http_prefix_next;
+        }
+      entry->http_mode = (uint8_t) mode;
       entry->http_state = &product_flow_cold_acquire (entry)->http;
       if (mode == PRODUCT_HTTP_ACTIVE) product_http_target_init (&entry->http_state->parser);
       else product_socks_target_init (&entry->http_state->socks, first);
       entry->http_state->side = (uint8_t) side;
-      entry->http_mode = (uint8_t) mode;
+      if (saved)
+        {
+          feed_target (entry, side, sequence - saved, entry->http_prefix, saved);
+          entry->http.prefix_length = 0;
+        }
       ++entry->names_revision;
     }
   product_http_flow_t *h = entry->http_state;
   h->pending_count = 0; h->overflow = 0; h->completed_in_packet = 0; entry->http.more = 0;
   if (!length) return;
   unsigned previous = product_flow_request_stop (entry);
-  feed_target (entry, side, facts->tcp_sequence + !!(facts->tcp_flags & 2), payload, length);
+  feed_target (entry, side, sequence, payload, length);
   unsigned stop = product_flow_request_stop (entry);
   if (stop != previous)
     {

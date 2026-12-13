@@ -6,7 +6,6 @@
 
 enum { S_HEAD, S_BODY, S_CHUNK_SIZE, S_CHUNK_DATA, S_CHUNK_CRLF, S_TRAILERS, S_STOPPED };
 #define CHUNK_LINE_BYTES 256U
-#define METHOD_BYTES 16U
 
 void product_http_target_init (product_http_target_t *t)
 { memset (t, 0, sizeof (*t)); t->state = S_HEAD; }
@@ -25,6 +24,36 @@ static int tchar (unsigned c)
 {
   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
     (c && strchr ("!#$%&'*+-.^_`|~", (int) c));
+}
+
+int product_http_target_prefix (const uint8_t *p, size_t n)
+{
+  static const char tokens[][9] = {
+    "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ",
+    "CONNECT ", "TRACE ", "HTTP/"
+  };
+  for (unsigned i = 0; i < sizeof tokens / sizeof tokens[0]; ++i)
+    {
+      if (p[0] != (uint8_t) tokens[i][0]) continue;
+      size_t size = strlen (tokens[i]);
+      if (!memcmp (p, tokens[i], n < size ? n : size))
+        return n < size ? PRODUCT_PREFIX_MORE : PRODUCT_PREFIX_MATCH;
+    }
+
+  /* Do not turn the fast token list into a policy allowlist. For an
+   * extension, require a token, SP and request-target syntax before
+   * promoting. Invalid bytes cannot be rescued by a later request. */
+  size_t at = 0;
+  while (at < n && at < PRODUCT_HTTP_METHOD_BYTES && tchar (p[at])) ++at;
+  if (at == n) return PRODUCT_PREFIX_EXTENSION;
+  if (p[at++] != ' ') return PRODUCT_PREFIX_INVALID;
+  size_t target = at;
+  while (at < n && p[at] > ' ' && p[at] < 0x7f) ++at;
+  if (at == n) return n > PRODUCT_HTTP_METHOD_BYTES ? PRODUCT_PREFIX_MATCH : PRODUCT_PREFIX_EXTENSION;
+  if (at == target || p[at] != ' ') return PRODUCT_PREFIX_INVALID;
+  size_t left = n - at;
+  if (memcmp (p + at, " HTTP/", left < 6 ? left : 6)) return PRODUCT_PREFIX_INVALID;
+  return left >= 6 || n > PRODUCT_HTTP_METHOD_BYTES ? PRODUCT_PREFIX_MATCH : PRODUCT_PREFIX_EXTENSION;
 }
 
 /* host [":" port], or "[" IPv6 "]" [":" port]. The bytes are not NUL terminated. */
@@ -130,7 +159,7 @@ static int parse_head (product_http_target_t *t, const uint8_t *h, size_t n, pro
   size_t at = 0;
   while (at < line_end && tchar (h[at])) ++at;
   size_t method_length = at;
-  if (!method_length || method_length > METHOD_BYTES || at >= line_end || h[at] != ' ')
+  if (!method_length || method_length > PRODUCT_HTTP_METHOD_BYTES || at >= line_end || h[at] != ' ')
     return stop (t, t->requests ? PRODUCT_HTTP_STOP_MALFORMED : PRODUCT_HTTP_STOP_NOT_HTTP);
   const uint8_t *method = h;
   ++at;

@@ -47,6 +47,35 @@ int sendmmsg(int fd, struct mmsghdr *messages, unsigned count, int flags)
 }
 #endif
 
+/* Observe the actual ancillary requests, including failed attempts. Only
+ * inject a result when explicitly armed; normal bursts go to the kernel. */
+static unsigned gso_attempts;
+static int gso_error;
+enum { GSO_SHORT = -1 };
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+{
+  if (msg->msg_controllen) {
+    const struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);
+    assert(cmsg && cmsg->cmsg_level == IPPROTO_UDP && cmsg->cmsg_type == 103);
+    assert(cmsg->cmsg_len == CMSG_LEN(sizeof(uint16_t)));
+    assert(msg->msg_iovlen >= 2 && msg->msg_iovlen <= SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE);
+    uint16_t segment;
+    memcpy(&segment, CMSG_DATA(cmsg), sizeof(segment));
+    assert(segment == msg->msg_iov[0].iov_len && segment);
+    ++gso_attempts;
+    if (gso_error) {
+      int error = gso_error;
+      gso_error = 0;
+      if (bulk_ns) bulk_ns += 1000000; /* Observe queue state before the next reactor turn. */
+      if (error == GSO_SHORT) return 1;
+      errno = error;
+      return -1;
+    }
+  }
+  return syscall(SYS_sendmsg, fd, msg, flags);
+}
+
 /* Actual HEV owner/session/lwIP and UDP endpoint. Broker is deliberately a
  * request recorder: no Android bind/protect or VPP delivery claim. */
 typedef struct {
@@ -147,6 +176,193 @@ static void step(hev_owner_t *owner)
 {
   hev_owner_step_result_t result = hev_owner_step(owner, 4, 10000);
   assert(result.quanta <= 4);
+}
+
+static hev_owner_step_result_t bulk_step(hev_owner_t *owner);
+
+static void queue_payload(hev_owner_t *owner, int v6, uint16_t port, unsigned seq, uint16_t len)
+{
+  uint8_t packet[1600] = {0};
+  unsigned header = v6 ? 40 : 20;
+  uint16_t size = 8 + len;
+  assert(header + size <= sizeof(packet));
+  uint8_t *udp = packet + header;
+  udp[0] = 0x30; udp[1] = 0x39; udp[2] = port >> 8; udp[3] = port;
+  udp[4] = size >> 8; udp[5] = size;
+  for (unsigned i = 0; i < len; ++i) udp[8 + i] = seq + 13 * i;
+  if (v6) {
+    packet[0] = 0x60; packet[4] = size >> 8; packet[5] = size;
+    packet[6] = 17; packet[7] = 64;
+    ip6_addr_t src = {0}, dst = {0};
+    assert(inet_pton(AF_INET6, "fd00::2", src.addr) == 1);
+    assert(inet_pton(AF_INET6, "::1", dst.addr) == 1);
+    memcpy(packet + 8, src.addr, 16);
+    memcpy(packet + 24, dst.addr, 16);
+    struct pbuf p = {.payload = udp, .len = size, .tot_len = size};
+    uint16_t check = ip6_chksum_pseudo(&p, 17, size, &src, &dst);
+    if (!check) check = UINT16_MAX;
+    memcpy(udp + 6, &check, 2);
+  } else {
+    packet[0] = 0x45; packet[2] = (header + size) >> 8; packet[3] = header + size;
+    packet[8] = 64; packet[9] = 17;
+    assert(inet_pton(AF_INET, "10.0.0.2", packet + 12) == 1);
+    assert(inet_pton(AF_INET, "127.0.0.1", packet + 16) == 1);
+    uint16_t check = inet_chksum(packet, header);
+    memcpy(packet + 10, &check, 2);
+  }
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  assert(hev_owner_input_copy(owner, packet, header + size, &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+}
+
+static void expect_payload(int endpoint, unsigned seq, uint16_t len)
+{
+  uint8_t data[1600];
+  struct pollfd ready = {endpoint, POLLIN, 0};
+  assert(poll(&ready, 1, 1000) == 1);
+  assert(recv(endpoint, data, sizeof(data), MSG_TRUNC) == len);
+  for (unsigned i = 0; i < len; ++i) assert(data[i] == (uint8_t)(seq + 13 * i));
+}
+
+static void warm_udp(hev_owner_t *owner, fixture_t *f, int v6, int endpoint, uint16_t port)
+{
+  const hev_owner_binding_t binding = {.underlay_epoch = 12};
+  queue_payload(owner, v6, port, 42, 1);
+  step(owner);
+  assert(!hev_owner_broker_complete(owner, 7, f->session, 1, &binding));
+  step(owner);
+  expect_payload(endpoint, 42, 1);
+}
+
+static void check_burst(hev_owner_config_t config, int v6, int endpoint, uint16_t port,
+                        const uint16_t *lengths, unsigned count, unsigned calls,
+                        unsigned segments, unsigned bytes, unsigned max_segments)
+{
+  fixture_t f = {0};
+  config.opaque = &f;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner);
+  warm_udp(owner, &f, v6, endpoint, port);
+  gso_attempts = 0;
+  for (unsigned i = 0; i < count; ++i) queue_payload(owner, v6, port, i, lengths[i]);
+  assert(hev_owner_snapshot(owner).udp_fast_pending == count);
+  step(owner);
+  for (unsigned i = 0; i < count; ++i) expect_payload(endpoint, i, lengths[i]);
+  uint8_t byte;
+  assert(recv(endpoint, &byte, 1, 0) == -1 && errno == EAGAIN);
+  hev_owner_snapshot_t s = hev_owner_snapshot(owner);
+  assert(!s.udp_fast_pending && !s.input_packets && !s.udp_fast_discarded && !s.fault_count);
+  assert(s.direct_sent == count + 1 && s.udp_send_datagrams == count + 1);
+  assert(s.udp_send_requested == count + 1 && !s.udp_send_partial && !s.udp_send_blocked);
+  assert(gso_attempts == calls && s.udp_gso_calls == calls && s.udp_gso_segments == segments);
+  assert(s.udp_gso_bytes == bytes && s.udp_gso_max_segments == max_segments);
+  assert(!s.udp_gso_fallback && !s.udp_gso_unsupported);
+  if (segments == count) assert(s.udp_send_calls == 1 + calls);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  if (!segments) assert(s.udp_send_calls == 2);
+#endif
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+}
+
+static void check_gso_error(hev_owner_config_t config, int endpoint, uint16_t port, int error)
+{
+  fixture_t f = {0};
+  config.opaque = &f;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner);
+  warm_udp(owner, &f, 0, endpoint, port);
+  gso_attempts = 0;
+  gso_error = error;
+  queue_payload(owner, 0, port, 1, 1200);
+  queue_payload(owner, 0, port, 2, 300);
+  if (error == EAGAIN || error == EINTR) bulk_step(owner);
+  else step(owner);
+  hev_owner_snapshot_t s = hev_owner_snapshot(owner);
+  assert(!gso_error && gso_attempts == 1 && !s.udp_gso_calls);
+  if (error == GSO_SHORT || error == ECONNREFUSED) {
+    assert(s.faults[HEV_OWNER_FAULT_SOCKET_IO] == 1 && s.udp_fast_discarded == 2);
+    assert(s.last_fault_error == (error == GSO_SHORT ? EIO : error));
+    assert(!s.udp_fast_pending && !s.input_packets && s.direct_sent == 1);
+  } else if (error == EAGAIN || error == EINTR) {
+    assert(s.udp_send_blocked == 1 && s.udp_fast_pending == 2 && s.input_packets == 2);
+    assert(s.direct_sent == 1 && !s.fault_count);
+    assert(s.udp_fast_ready == (error == EINTR));
+    if (error == EAGAIN) {
+      struct pollfd ready = {hev_owner_poll_fd(owner), POLLIN, 0};
+      assert(poll(&ready, 1, 1000) == 1);
+    }
+    for (unsigned i = 0; i < 3 && !hev_owner_snapshot(owner).udp_gso_calls; ++i) step(owner);
+    assert(gso_attempts == 2 && hev_owner_snapshot(owner).udp_gso_segments == 2);
+    expect_payload(endpoint, 1, 1200);
+    expect_payload(endpoint, 2, 300);
+  } else {
+    int unsupported = error == ENOPROTOOPT || error == EOPNOTSUPP || error == ENOSYS;
+    assert(s.udp_gso_unsupported == (unsigned)unsupported && s.udp_gso_fallback == !unsupported);
+    assert(!s.fault_count && !s.udp_fast_pending && s.udp_send_datagrams == 3);
+    expect_payload(endpoint, 1, 1200);
+    expect_payload(endpoint, 2, 300);
+    /* The same session never probes again. Only owner-wide failures also
+     * suppress GSO on a newly authorized replacement session. */
+    for (unsigned fresh = 0; fresh <= 1; ++fresh) {
+      if (fresh) {
+        assert(!hev_owner_invalidate_underlay(owner, 7, 12));
+        step(owner);
+        warm_udp(owner, &f, 0, endpoint, port);
+      }
+      queue_payload(owner, 0, port, 3, 500);
+      queue_payload(owner, 0, port, 4, 500);
+      step(owner);
+      expect_payload(endpoint, 3, 500);
+      expect_payload(endpoint, 4, 500);
+      assert(gso_attempts == 1 + fresh * !unsupported);
+    }
+  }
+  uint8_t byte;
+  assert(recv(endpoint, &byte, 1, 0) == -1 && errno == EAGAIN);
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+}
+
+static void check_udp_segment(hev_owner_config_t config, int endpoint, uint16_t port)
+{
+  config.max_packet_bytes = 1600;
+  config.max_input_packets = 32;
+  config.udp_segment = 2;
+  assert(!hev_owner_create(&config));
+  enum { BATCH = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE };
+  uint16_t equal[BATCH];
+  for (unsigned i = 0; i < BATCH; ++i) equal[i] = 1200;
+  config.udp_segment = 0;
+  check_burst(config, 0, endpoint, port, equal, 16, 0, 0, 0, 0);
+  config.udp_segment = 1;
+  check_burst(config, 0, endpoint, port, equal, 1, 0, 0, 0, 0);
+  check_burst(config, 0, endpoint, port, equal, 16, 1, 16, 19200, 16);
+  if (BATCH > 16)
+    check_burst(config, 0, endpoint, port, equal, BATCH, 1, BATCH, BATCH * 1200, BATCH);
+  const uint16_t tail[] = {1200, 1200, 1200, 1200, 1200, 300};
+  const uint16_t mixed[] = {1200, 1200, 500, 1200, 1200};
+  const uint16_t rising[] = {500, 1200};
+  const uint16_t edges[] = {1473, 1473, 1472, 1472, 0, 500, 500, 1200, 1200};
+  check_burst(config, 0, endpoint, port, tail, 6, 1, 6, 6300, 6);
+  check_burst(config, 0, endpoint, port, mixed, 5, 2, 5, 5300, 3);
+  check_burst(config, 0, endpoint, port, rising, 2, 0, 0, 0, 0);
+  check_burst(config, 0, endpoint, port, edges, 9, 3, 6, 6344, 2);
+  const int errors[] = {ENOPROTOOPT, EOPNOTSUPP, ENOSYS, EINVAL, EMSGSIZE, EIO,
+                        EINTR, EAGAIN, ECONNREFUSED, GSO_SHORT};
+  for (unsigned i = 0; i < sizeof(errors) / sizeof(*errors); ++i)
+    check_gso_error(config, endpoint, port, errors[i]);
+
+  int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  assert(fd >= 0);
+  struct sockaddr_in6 addr = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+  socklen_t size = sizeof(addr);
+  assert(!bind(fd, (struct sockaddr *)&addr, size));
+  assert(!getsockname(fd, (struct sockaddr *)&addr, &size));
+  const uint16_t ipv6[] = {1453, 1453, 1452, 1452, 301};
+  check_burst(config, 1, fd, ntohs(addr.sin6_port), ipv6, 5, 1, 3, 3205, 3);
+  close(fd);
 }
 
 static void echo(hev_owner_t *owner, int endpoint, int transport_fd)
@@ -430,6 +646,7 @@ int main(void)
     .task_stack_bytes = 32768, .broker_timeout_ms = 1000,
     .udp_idle_timeout_ms = 1000, .output = output, .broker = broker,
     .trace = trace, .opaque = &f};
+  check_udp_segment(config, endpoint, port);
   check_pressure(config, port, &binding);
   check_fast_drain(config, port, &binding);
   check_local_switch(config, port, endpoint, &binding);

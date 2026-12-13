@@ -284,7 +284,8 @@ if(SAKAMOTO_HEV_TESTS)
   target_link_libraries(sakamoto-hev-owner-transport-test PRIVATE sakamoto_hev_owner)
   target_link_options(sakamoto-hev-owner-transport-test PRIVATE -Wl,--gc-sections)
   target_compile_options(sakamoto-hev-owner-transport-test PRIVATE -Wall -Wextra -Werror)
-  add_test(NAME sakamoto-hev-owner-transport-test COMMAND sakamoto-hev-owner-transport-test)
+  add_test(NAME sakamoto-hev-owner-transport-test COMMAND sh
+    "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-transport-test>)
   set_tests_properties(sakamoto-hev-owner-transport-test PROPERTIES TIMEOUT 5)
   add_executable(sakamoto-hev-owner-mdns-test
     "${SAKAMOTO_ROOT}/tests/host/hev_owner_mdns_test.c")

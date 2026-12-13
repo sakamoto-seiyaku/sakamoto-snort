@@ -100,6 +100,12 @@ struct product_flow_runtime {
 #endif
 };
 
+int
+product_flow_http_lazy_cold (const product_flow_entry_t *entry)
+{
+  return ((const flow_slot_t *) entry)->owner->stats.http_lazy_cold;
+}
+
 /* The initial member of a live slot is its entry. Each slot can have at
  * most one parser and at most one END, so neither arena can run out before
  * the runtime itself. No link initialization walks the cold pages. */
@@ -107,6 +113,8 @@ product_flow_cold_t *
 product_flow_cold_acquire (product_flow_entry_t *entry)
 {
   product_flow_runtime_t *pool = ((flow_slot_t *) entry)->owner;
+  ++pool->stats.cold_acquires;
+  if (entry->http_mode == PRODUCT_HTTP_ACTIVE) ++pool->stats.http_cold_allocs;
   product_flow_cold_t *cold = pool->cold_free;
   if (cold)
     {
@@ -750,6 +758,8 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
       return PRODUCT_FLOW_ENTRY_STATUS_ALLOCATION_FAILED;
     }
 #endif
+  const char *lazy = getenv ("SAKAMOTO_PRODUCT_HTTP_LAZY_COLD");
+  pool->stats.http_lazy_cold = !lazy || strcmp (lazy, "0") != 0;
   pool->stats.worker_index = worker_index;
   pool->stats.worker_count = worker_count;
   pool->stats.generation = generation;

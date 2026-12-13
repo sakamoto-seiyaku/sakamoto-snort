@@ -338,7 +338,7 @@ static int product_packet_graph_submit_external(vlib_main_t *main, u32 index,
 '''
 dependencies += driver[driver.index("enum { STACK_REACTOR"):driver.index("static clib_error_t *read_ready")]
 dependencies += "".join(function(name, driver) for name in (
-    "schedule", "product_vpn_flow_stack_driver_input_done",
+    "schedule", "configure_broker_budget", "product_vpn_flow_stack_driver_input_done",
     "product_vpn_flow_stack_driver_return_recovered", "arm_timer", "read_ready", "drain_broker",
     "consume_return_credit", "record_step"))
 
@@ -572,7 +572,8 @@ static void owner_events(void) {
   owner->index=1;
   owner->stack=(product_vpn_flow_stack_t *)(void *)owner;
   owner->generation=tun.generation;owner->ready=1;owner->timer_fd=20;
-  owner->broker_budget=8;
+  const char *budget_key="SAKAMOTO_PRODUCT_VPN_BROKER_DRAIN_BUDGET";
+  assert(!unsetenv(budget_key) && configure_broker_budget(owner) && owner->broker_budget==8);
   owner->armed_deadline_ns=UINT64_MAX;
   clib_file_t event={.file_descriptor=20,.private_data=STACK_REACTOR};
   product_vpn_flow_stack_driver_input_done(&vm,0);
@@ -614,6 +615,18 @@ static void owner_events(void) {
   broker_cost=0;
   assert(drain_broker(owner,ticks)==8 && owner->broker_ready);
   assert(drain_broker(owner,ticks)==4 && !owner->broker_ready && !broker_messages);
+  for (unsigned budget=8;budget<=32;budget*=2) {
+    char value[8]; snprintf(value,sizeof(value),"%u",budget);
+    assert(!setenv(budget_key,value,1) && configure_broker_budget(owner));
+    owner->broker_ready=1;broker_messages=2*budget+1;
+    assert(drain_broker(owner,ticks)==budget && owner->broker_budget==budget);
+    broker_cost=110000;
+    assert(drain_broker(owner,ticks)==budget && owner->broker_ready);
+    assert(drain_broker(owner,ticks)==1 && !owner->broker_ready && owner->broker_budget==budget);
+    broker_cost=0;
+  }
+  assert(!setenv(budget_key,"33",1) && !configure_broker_budget(owner));
+  assert(!unsetenv(budget_key) && configure_broker_budget(owner));
   arm_timer(owner,10,999000000);arm_timer(owner,9,1000500000);
   assert(timer_calls==1 && timer_deadline==1009000000);
   arm_timer(owner,3,1000500000);

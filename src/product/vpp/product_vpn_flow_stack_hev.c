@@ -112,6 +112,7 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .max_pcbs = config->max_pcbs, .max_sockets = config->max_sockets,
     .max_closing_pcbs = config->max_closing_pcbs, .return_available = config->return_available,
     .tcp_tiered_ring = config->tcp_tiered_ring, .direct_connect = config->direct_connect,
+    .udp_segment = config->udp_segment,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
     .broker_timeout_ms = config->broker_timeout_ms,
@@ -278,6 +279,8 @@ product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
   COPY(direct_sent); COPY(direct_received); COPY(broker_requested); COPY(broker_completed);
   COPY(udp_send_calls); COPY(udp_send_requested); COPY(udp_send_datagrams);
   COPY(udp_send_partial); COPY(udp_send_blocked); COPY(udp_send_max);
+  COPY(udp_gso_calls); COPY(udp_gso_segments); COPY(udp_gso_bytes);
+  COPY(udp_gso_fallback); COPY(udp_gso_unsupported); COPY(udp_gso_max_segments);
   COPY(tcp_rx_rounds); COPY(tcp_read_calls); COPY(tcp_read_blocked);
   COPY(tcp_read_eagain); COPY(tcp_read_eintr); COPY(tcp_read_eof);
   COPY(tcp_commits); COPY(tcp_commit_bytes); COPY(tcp_write_blocked);
