@@ -6,8 +6,9 @@
 #include <sys/uio.h>
 
 enum {
+  PRODUCT_VNET_MALFORMED = -2,
   PRODUCT_VNET_HEADER = 10,
-  /* One extra byte detects truncation even with read(2) on a TUN fd. */
+  /* One extra byte detects truncation even on a TUN fd. */
   PRODUCT_VNET_STORAGE = PRODUCT_VNET_HEADER + UINT16_MAX + 1,
   PRODUCT_VNET_GROUP = 64,
   PRODUCT_VNET_TCP4 = 1, PRODUCT_VNET_TCP6 = 4, PRODUCT_VNET_UDP = 5,
@@ -27,6 +28,10 @@ typedef struct {
 
 int product_vnet_decode(product_vnet_rx_t *rx, const uint8_t *wire, size_t length,
                         unsigned mtu, unsigned mss);
+/* Read one envelope into an empty RX cursor. Returns the first L3 length,
+ * PRODUCT_VNET_MALFORMED, or readv's EOF/error. Only scratch is retained. */
+ssize_t product_vnet_receive(product_vnet_rx_t *rx, int fd, uint8_t *scratch,
+                             uint8_t *out, size_t capacity, unsigned mtu, unsigned mss);
 size_t product_vnet_next(product_vnet_rx_t *rx, uint8_t *out, size_t capacity);
 
 typedef struct {

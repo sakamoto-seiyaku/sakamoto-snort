@@ -133,6 +133,49 @@ static void check_pbuf_budget(struct fixture *f)
   f->context.max_pbufs = UINT32_MAX;
 }
 
+#if TCP_WND > 32768
+static unsigned acks, advertised;
+
+static err_t window_ack(struct netif *netif, struct pbuf *p, const ip4_addr_t *dest)
+{
+  unsigned char packet[40];
+  assert(netif == netif_default && ip4_addr4(dest) == 2);
+  assert(p->tot_len == sizeof(packet));
+  assert(pbuf_copy_partial(p, packet, sizeof(packet), 0) == sizeof(packet));
+  assert(packet[9] == 6 && packet[33] == TCP_ACK);
+  advertised = packet[34] * 256U + packet[35];
+  ++acks;
+  return ERR_OK;
+}
+
+static void check_window_updates(struct fixture *f)
+{
+  struct tcp_pcb *pcb = tcp_new();
+  assert(pcb && pcb->rcv_wnd == TCP_WND && !TCP_RCV_SCALE);
+  IP_ADDR4(&pcb->local_ip, 10, 0, 0, 1);
+  IP_ADDR4(&pcb->remote_ip, 10, 0, 0, 2);
+  f->interface.output = window_ack;
+  pcb->state = ESTABLISHED;
+  pcb->mss = TCP_MSS;
+  pcb->rcv_nxt = 100000;
+  pcb->rcv_wnd -= TCP_WND_UPDATE_THRESHOLD;
+  pcb->rcv_ann_wnd = pcb->rcv_wnd;
+  pcb->rcv_ann_right_edge = pcb->rcv_nxt + pcb->rcv_wnd;
+  tcp_recved(pcb, TCP_MSS);
+  assert(!acks);
+  tcp_recved(pcb, TCP_WND_UPDATE_THRESHOLD - TCP_MSS);
+  assert(acks == 1 && advertised == TCP_WND);
+  /* Even one byte freed by a short upstream send must break persist. */
+  pcb->rcv_nxt = pcb->rcv_ann_right_edge;
+  pcb->rcv_ann_wnd = pcb->rcv_wnd = 0;
+  tcp_recved(pcb, 1);
+  assert(acks == 2 && advertised == 1 && pcb->rcv_ann_right_edge == pcb->rcv_nxt + 1);
+  pcb->state = CLOSED;
+  assert(tcp_close(pcb) == ERR_OK);
+  f->interface.output = NULL;
+}
+#endif
+
 int main(void)
 {
   struct fixture a, b;
@@ -140,6 +183,9 @@ int main(void)
   const char *a_text;
   setup(&a);
   check_pbuf_budget(&a);
+#if TCP_WND > 32768
+  check_window_updates(&a);
+#endif
   a_text = ip4addr_ntoa(netif_ip4_addr(&a.interface));
   assert(!strcmp(a_text, "10.0.0.1"));
   inject(1, 9000); inject(1, 9001); inject(2, 9000); inject(1, 9000);

@@ -15,7 +15,20 @@
 #else
 #define TCP_MSS 1360
 #endif
-#define TCP_WND 32768
+/* Direct appends all outstanding upload bytes to one u16_t pbuf chain.
+ * Keep the legacy profile for standalone consumers without build flags. */
+#ifndef SAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES
+#define SAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES 32768
+#endif
+#define TCP_WND SAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES
+#if TCP_WND > 65535
+#error "Direct upload credit must fit pbuf.tot_len and tcp_recved"
+#endif
+#if TCP_WND > 32768
+/* Two full jumbo segments at 59640 B. Normal delayed ACKs may advertise
+ * credit earlier; reopening a closed window never waits for this mark. */
+#define TCP_WND_UPDATE_THRESHOLD (TCP_WND / 3)
+#endif
 /* Accept the peer's send credit scale without scaling our receive window. */
 #define LWIP_WND_SCALE 1
 #define TCP_RCV_SCALE 0

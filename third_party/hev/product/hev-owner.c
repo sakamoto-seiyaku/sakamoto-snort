@@ -31,6 +31,9 @@ typedef struct {
   uint8_t eof;
   uint8_t input[65537 + TCP_WND];
 } local_tcp_t;
+_Static_assert(HEV_OWNER_LOCAL_TCP_CLIENTS * sizeof(local_tcp_t) +
+               HEV_OWNER_LOCAL_TCP_PENDING * HEV_OWNER_LOCAL_TCP_INLINE_BYTES <=
+               HEV_OWNER_LOCAL_TCP_BYTES, "local DNS inputs and reserved replies must fit");
 typedef struct {
   uint64_t session, token, deadline, order;
   uint8_t *wire;

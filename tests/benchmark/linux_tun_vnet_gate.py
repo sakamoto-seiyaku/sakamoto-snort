@@ -197,6 +197,9 @@ class TunProduct(Product):
         require(props["vpp.revision"] == pin, "wrong VPP revision")
         self.mtu = int(props["experiment.vpn.tun.mtu"])
         self.buffer = int(props["experiment.vpn.buffer.data.bytes"])
+        self.tcp_profile = {name: int(props[key]) for name, key in (
+            ("tcp_rcv_wnd_bytes", "experiment.vpn.tcp.rcv.wnd.bytes"),
+            ("tcp_commit_mss", "experiment.vpn.tcp.commit.mss")) if key in props}
         self.env = dict(os.environ, LD_LIBRARY_PATH=str(self.artifact / "lib"),
                         SAKAMOTO_PRODUCT_GENERATION=GEN, SAKAMOTO_RUNTIME_PROFILE="vpn",
                         SAKAMOTO_PRODUCT_VPN_PRODUCT="1", SAKAMOTO_PRODUCT_VPN_HEV="1",
@@ -423,16 +426,17 @@ def delta(before, after):
         "tx_single_writes", "local_captures", "remote_handoffs", "local_returns")}
 
 
-def timed(load, workload, pairs):
+def timed(load, workload, pairs, workers):
     fds = []
     for pair in pairs:
         for sock in pair:
             sock.setblocking(True)
             fds.append(sock.fileno())
-    proc = subprocess.run([load, workload, *map(str, fds)], pass_fds=fds, text=True,
+    proc = subprocess.run([load, workload, "--workers", str(workers), *map(str, fds)], pass_fds=fds, text=True,
                           capture_output=True, timeout=16)
     require(not proc.returncode, proc.stderr)
     report = json.loads(proc.stdout)
+    report["load_workers"] = workers
     require(report["tx"] > 0 and bool(report["rx"]) == (workload == "duplex"), report)
     report["gbps"] = (report["tx"] + report["rx"]) * 8 / report["seconds"] / 1e9
     return report
@@ -490,7 +494,8 @@ def exercise(args, result):
         if args.case != "direct":
             runtime = stack.enter_context(tempfile.TemporaryDirectory(prefix="vnet-"))
             product = stack.enter_context(TunProduct(args, Path(runtime), int(mapping[1])).running())
-            result.update(mtu=product.mtu, uid=product.uid, queues=product.queues, vnet=product.vnet)
+            result.update(mtu=product.mtu, uid=product.uid, queues=product.queues, vnet=product.vnet,
+                          **product.tcp_profile)
             initial = product.snapshot()
         result["udp"] = udp_trial(udp, args.family, product)
         if product:
@@ -505,8 +510,7 @@ def exercise(args, result):
                     udp_flow["orig_packets"] == udp_flow["reply_packets"] == 136 and
                     udp_flow["orig_bytes"] == udp_flow["reply_bytes"] == logical_bytes, udp_flow)
             result["udp"]["observation"] = udp_flow
-        # 32 KiB lwIP receive windows may prevent any TSO at jumbo MSS.
-        # Test offload explicitly without changing the bulk benchmark MSS.
+        # Keep the explicit offload witness independent of the jumbo profile.
         if product:
             before = product.snapshot()
         with connection(listener, args.family, product, mss=1360) as (client, server):
@@ -523,7 +527,7 @@ def exercise(args, result):
             for workload in ("bulk", "duplex"):
                 if product:
                     before, start_cpu = product.snapshot(), product.cpu()
-                report = timed(args.out_dir.parent / "load", workload, pairs)
+                report = timed(args.out_dir.parent / "load", workload, pairs, args.load_workers)
                 result[workload] = report
                 if product:
                     report["vpp_cpu_s"] = product.cpu() - start_cpu
@@ -562,6 +566,8 @@ def main():
                         ROOT / "build-output/product-vpp-host"))
     parser.add_argument("--stage", type=Path, default=os.getenv("VPP_HOST_STAGE_DIR"))
     parser.add_argument("--family", type=int, choices=ADDRESSES, default=4)
+    parser.add_argument("--load-workers", type=int, choices=(1, 2, 4, 8, 16), default=4,
+                        help="divide 16 TCP pairs across bulk/duplex workers (default: 4)")
     parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
     parser.add_argument("--case", choices=ARMS, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -589,7 +595,8 @@ def main():
         path.mkdir()
         proc = subprocess.run(["unshare", "-Urn", sys.executable, "-B", str(Path(__file__).resolve()),
                                "--case", arm, "--artifact", args.artifact, "--stage", args.stage,
-                               "--family", str(args.family), "--out-dir", path],
+                               "--family", str(args.family), "--load-workers", str(args.load_workers),
+                               "--out-dir", path],
                               env=dict(os.environ, TUN_PARENT_NETNS=os.readlink("/proc/self/ns/net")))
         result = path / "result.json"
         run = json.loads(result.read_text()) if result.exists() else {

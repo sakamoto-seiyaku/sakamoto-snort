@@ -1,0 +1,18 @@
+--- a/third-part/lwip/src/core/tcp.c
++++ b/third-part/lwip/src/core/tcp.c
+@@ -1010,5 +1010,15 @@
+   }
+
++#if TCP_WND > 32768
++  /* A short Direct send may be the only credit returned for a while.
++   * Reopen a closed advertised window even below the usual MSS floor. */
++  if (len && pcb->rcv_ann_right_edge == pcb->rcv_nxt) {
++    pcb->rcv_ann_wnd = pcb->rcv_wnd;
++    tcp_ack_now(pcb);
++    tcp_output(pcb);
++    return;
++  }
++#endif
+   wnd_inflation = tcp_update_rcv_ann_wnd(pcb);
+
+   /* If the change in the right edge of window is significant (default

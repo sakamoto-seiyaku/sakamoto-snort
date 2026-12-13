@@ -130,6 +130,7 @@ typedef struct {
   u64 fault_capture_alloc_at;
   u64 pregraph_returns, local, remote;
   u32 tun_file, last_read_count;
+  u32 last_submit_loop, submitted_this_loop;
   u64 last_rejected, pressure_published;
   uint64_t rejected_by_owner[PRODUCT_VPN_RETURN_WORKERS];
   u64 pressure_owners, stack_pressure_owners;
@@ -892,12 +893,20 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
   /* Bound the whole callback, not just each submission. Only N1 has a
    * known target before parsing. Never reserve or classify on this lane. */
   u32 slots = TUN_PENDING - lane->capture.count;
+  if (lane->last_submit_loop != vm->main_loop_count) {
+    lane->last_submit_loop = vm->main_loop_count;
+    lane->submitted_this_loop = 0;
+  }
   u32 credit = tun_primary_hint(lane, 1);
+  u32 in_loop_submitted = active_owner_count() == 1 ? lane->submitted_this_loop : 0;
+  if (in_loop_submitted)
+    credit = credit > in_loop_submitted ? credit - in_loop_submitted : 0;
   /* Preserve the first-credit edge even if it races the DEL before arm. */
   lane->primary_probe = !credit && !lane->partial_wait;
   u32 read_budget = slots < TUN_CAPTURE_BUDGET ? slots : TUN_CAPTURE_BUDGET;
   if (credit < read_budget) read_budget = credit;
-  if (!credit && slots) tun_pause_reads(vm, lane, TUN_PAUSE_PRIMARY_PRESSURE);
+  if (!credit && slots && !in_loop_submitted)
+    tun_pause_reads(vm, lane, TUN_PAUSE_PRIMARY_PRESSURE);
   for (u32 budget = 0; budget < read_budget && lane->capture.count < TUN_PENDING; ++budget) {
     u64 token = product_vpn_pending_next(&lane->capture);
     if (!token || (tun.mq && token >> 61 != (u64)(lane - tun.lanes))) {
@@ -947,19 +956,19 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
     ssize_t length;
     if (tun.framing == LINUX_VNET_HDR) {
       if (!lane->rx.remaining) {
-        length = read(lane->tun_fd, lane->wire, sizeof(lane->wire));
-        if (length <= 0) goto read_failed;
-        ++lane->rx_envelopes;
-        if (!product_vnet_decode(&lane->rx, lane->wire, length,
-              SAKAMOTO_PRODUCT_VPN_TUN_MTU, TUN_TCP_MSS)) {
+        length = product_vnet_receive(&lane->rx, lane->tun_fd, lane->wire, data,
+                                      capacity, SAKAMOTO_PRODUCT_VPN_TUN_MTU, TUN_TCP_MSS);
+        if (length == PRODUCT_VNET_MALFORMED) {
+          ++lane->rx_envelopes;
           ++lane->rx_malformed;
           continue;
         }
+        if (length <= 0) goto read_failed;
+        ++lane->rx_envelopes;
         if (lane->rx.type == PRODUCT_VNET_UDP) ++lane->rx_gso_udp;
         else if (lane->rx.type) ++lane->rx_gso_tcp;
         if (lane->rx.partial) ++lane->rx_csum_normalized;
-      }
-      length = product_vnet_next(&lane->rx, data, capacity);
+      } else length = product_vnet_next(&lane->rx, data, capacity);
       if (length) ++lane->rx_segments_out;
     } else length = read (lane->tun_fd, data, capacity);
 read_failed:
@@ -1039,6 +1048,7 @@ read_failed:
   }
   /* Publish all ready captures even when the final read/allocation failed. */
   tun_submit_captured(vm, batch, count);
+  lane->submitted_this_loop += captured;
   if (lane->capture.count == TUN_PENDING) tun_pause_reads(vm, lane, TUN_PAUSE_PENDING_FULL);
   if (lane->rx.remaining && !lane->read_paused)
     vlib_node_set_interrupt_pending(vm, product_vpn_tun_tail_node.index);

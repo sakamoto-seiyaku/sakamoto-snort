@@ -29,6 +29,7 @@ policy_qualification_counters="${SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS:
 for arg in "$@"; do
   case "$arg" in
     -DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES=*) SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES="${arg#*=}" ;;
+    -DSAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES=*) SAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES="${arg#*=}" ;;
     -DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS=*) SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS="${arg#*=}" ;;
     -DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING=*) SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING="${arg#*=}" ;;
     -DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE=*) SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE="${arg#*=}" ;;
@@ -76,10 +77,21 @@ case "$vpn_tcp_window_bytes" in
   131072|262144) ;;
   *) echo "SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES must be 131072|262144" >&2; exit 2 ;;
 esac
-vpn_tcp_commit_mss="${SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS-4}"
+vpn_rcv_default=32768
+vpn_commit_default=4
+if ((vpn_tcp_mss >= 4096)); then
+  vpn_rcv_default=59640
+  vpn_commit_default=6
+fi
+vpn_tcp_rcv_wnd_bytes="${SAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES-$vpn_rcv_default}"
+case "$vpn_tcp_rcv_wnd_bytes" in
+  32768|59640|61440) ;;
+  *) echo "SAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES must be 32768|59640|61440" >&2; exit 2 ;;
+esac
+vpn_tcp_commit_mss="${SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS-$vpn_commit_default}"
 case "$vpn_tcp_commit_mss" in
-  1|2|4|8) ;;
-  *) echo "SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS must be 1|2|4|8" >&2; exit 2 ;;
+  1|2|4|6|8) ;;
+  *) echo "SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS must be 1|2|4|6|8" >&2; exit 2 ;;
 esac
 vpn_tcp_credit_pacing="${SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING-1}"
 case "$vpn_tcp_credit_pacing" in
@@ -297,6 +309,7 @@ product_open_build_cache "$repo_root" host/vpp-native "$artifact_root" \
   "vpn_tcp_batch=$vpn_tcp_batch_experiment" \
   "vpn_tcp_progress=$vpn_tcp_progress_experiment" \
   "vpn_tcp_window_bytes=$vpn_tcp_window_bytes" \
+  "vpn_tcp_rcv_wnd_bytes=$vpn_tcp_rcv_wnd_bytes" \
   "vpn_tcp_commit_mss=$vpn_tcp_commit_mss" \
   "vpn_tcp_credit_pacing=$vpn_tcp_credit_pacing" \
   "vpn_reactor_cadence=$vpn_reactor_cadence" \
@@ -401,6 +414,7 @@ product_configure_cached "$plugin_build" \
   -DSAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT="$vpn_tcp_batch_experiment" \
   -DSAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT="$vpn_tcp_progress_experiment" \
   -DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES="$vpn_tcp_window_bytes" \
+  -DSAKAMOTO_PRODUCT_VPN_TCP_RCV_WND_BYTES="$vpn_tcp_rcv_wnd_bytes" \
   -DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS="$vpn_tcp_commit_mss" \
   -DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING="$vpn_tcp_credit_pacing" \
   -DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE="$vpn_reactor_cadence" \
@@ -424,6 +438,7 @@ for setting in "UDP_BATCH=$vpn_udp_batch_experiment" "TCP_BATCH=$vpn_tcp_batch_e
   fi
 done
 for setting in "TCP_WINDOW_BYTES=$vpn_tcp_window_bytes" \
+               "TCP_RCV_WND_BYTES=$vpn_tcp_rcv_wnd_bytes" \
                "TCP_COMMIT_MSS=$vpn_tcp_commit_mss" \
                "TCP_CREDIT_PACING=$vpn_tcp_credit_pacing" \
                "REACTOR_CADENCE=$vpn_reactor_cadence" \
@@ -496,6 +511,7 @@ cp "$repo_root/src/product/vpp/product-vpp-artifact.properties" \
   echo "experiment.vpn.udp.batch=$vpn_udp_batch_experiment"
   echo "experiment.vpn.tcp.batch=$vpn_tcp_batch_experiment"
   echo "experiment.vpn.tcp.progress=$vpn_tcp_progress_experiment"
+  echo "experiment.vpn.tcp.rcv.wnd.bytes=$vpn_tcp_rcv_wnd_bytes"
   echo "experiment.vpn.tcp.commit.mss=$vpn_tcp_commit_mss"
   echo "experiment.vpn.tcp.credit.pacing=$vpn_tcp_credit_pacing"
   echo "experiment.vpn.reactor.cadence=$vpn_reactor_cadence"

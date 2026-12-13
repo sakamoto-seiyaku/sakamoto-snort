@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static unsigned get(const uint8_t *p) { return p[0] * 256U + p[1]; }
 static void put(uint8_t *p, unsigned value) { p[0] = value >> 8; p[1] = value; }
@@ -29,6 +31,10 @@ static void verify(const uint8_t *ip, unsigned n, unsigned l4, unsigned proto)
     assert(sum(ip, 20, 0) == 65535);
   } else assert(get(ip + 4) == n - 40);
   if (proto == 17) assert(get(ip + l4 + 4) == n - l4);
+  unsigned field = l4 + (proto == 6 ? 16 : 6);
+  unsigned seed = sum(ip + l4, field - l4, pseudo(ip, n, l4, proto));
+  unsigned expected = 65535 - sum(ip + field + 2, n - field - 2, seed);
+  assert(get(ip + field) == (!expected && proto == 17 ? 65535 : expected));
   assert(sum(ip + l4, n - l4, pseudo(ip, n, l4, proto)) == 65535);
 }
 
@@ -158,9 +164,87 @@ static void group_limits(void)
   assert(run.length == 48 + 6*9900);
 }
 
+static void jumbo_run(void)
+{
+  static uint8_t packets[7][10000];
+  product_vnet_tx_t run = {0};
+  product_vnet_lineage_t id = {1, 2, 3, 4, 5, 0};
+  for (unsigned i = 0; i < 7; ++i) {
+    packet(packets[i], 20, 6, 9940);
+    uint8_t *ip = packets[i] + PRODUCT_VNET_HEADER;
+    put(ip + 2, 9980);
+    put(ip + 4, i);
+    put(ip + 24, 0);
+    put(ip + 26, i * 9940);
+    ip[32] = 0x50;
+    ip[33] = 0x10;
+    assert(product_vnet_append(&run, ip, 9980, id) == (i < 6));
+  }
+  assert(product_vnet_iov(&run) == 8 && run.length + PRODUCT_VNET_HEADER == 59690);
+}
+
+static void native_rx(int *fd, unsigned l4, unsigned proto, unsigned bytes, unsigned stride)
+{
+  static uint8_t wire[PRODUCT_VNET_STORAGE + 1], scratch[PRODUCT_VNET_STORAGE];
+  uint8_t native[10240], reference[10000];
+  product_vnet_rx_t rx = {0}, baseline;
+  size_t n = packet(wire, l4, proto, bytes);
+  if (!stride) wire[1] = wire[2] = 0;
+  wire[4] = stride;
+  wire[5] = stride >> 8;
+  memset(scratch, 0xff, sizeof(scratch));
+  assert(send(fd[0], wire, n, 0) == (ssize_t)n);
+  ssize_t first = product_vnet_receive(&rx, fd[1], scratch, native, sizeof(native), 10000, 9940);
+  assert(first > 0 && product_vnet_decode(&baseline, wire, n, 10000, 9940));
+  if (!stride) {
+    assert(!rx.remaining && !rx.packet.ip);
+    for (size_t i = PRODUCT_VNET_HEADER; i < n; ++i) assert(scratch[i] == 0xff);
+  }
+  while (baseline.remaining) {
+    size_t length = product_vnet_next(&baseline, reference, sizeof(reference));
+    if (baseline.index == 1) assert(length == (size_t)first);
+    else assert(product_vnet_next(&rx, native, sizeof(native)) == length);
+    assert(length && !memcmp(native, reference, length) && rx.remaining == baseline.remaining);
+    verify(native, length, l4, proto);
+    unsigned header = baseline.packet.header;
+    assert(!memcmp(native + header, wire + PRODUCT_VNET_HEADER + header +
+                   (baseline.index - 1) * stride, length - header));
+    memset(native, 0, sizeof(native)); /* Graph now owns this segment. */
+  }
+  if (!stride) {
+    memset(wire, 0, PRODUCT_VNET_HEADER);
+    for (unsigned flags = 0; flags <= 2; flags += 2) {
+      wire[0] = flags;
+      assert(send(fd[0], wire, n, 0) == (ssize_t)n);
+      assert(product_vnet_receive(&rx, fd[1], scratch, native, sizeof(native), 10000, 9940)
+             == (ssize_t)(n - PRODUCT_VNET_HEADER));
+      assert(!memcmp(native, wire + PRODUCT_VNET_HEADER, n - PRODUCT_VNET_HEADER));
+    }
+  }
+  if (n == PRODUCT_VNET_STORAGE - 1) {
+    for (unsigned extra = 1; extra <= 2; ++extra) {
+      assert(send(fd[0], wire, n + extra, 0) == (ssize_t)(n + extra));
+      assert(product_vnet_receive(&rx, fd[1], scratch, native, sizeof(native), 10000, 9940)
+             == PRODUCT_VNET_MALFORMED && !rx.remaining);
+    }
+  }
+}
+
 int main(void)
 {
   group_limits();
+  jumbo_run();
+  int fd[2];
+  assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, fd));
+  for (unsigned l4 = 20; l4 <= 40; l4 += 20) {
+    for (unsigned proto = 6; proto <= 17; proto += 11) {
+      native_rx(fd, l4, proto, 9935, 0);
+      native_rx(fd, l4, proto, 225, 101);
+      native_rx(fd, l4, proto, 59641, 9933);
+      native_rx(fd, l4, proto, 65535 - l4 - (proto == 6 ? 24 : 8), 9936);
+    }
+  }
+  close(fd[0]); close(fd[1]);
   exercise(20, 6); exercise(40, 6); exercise(20, 17); exercise(40, 17);
   static uint8_t wire[PRODUCT_VNET_STORAGE];
   product_vnet_rx_t rx;

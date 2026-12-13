@@ -38,42 +38,34 @@ struct stream {
     uint64_t sent, received;
 };
 
-static void
-bulk(char **args, int duplex)
-{
-    static char sink[262144];
+static pthread_barrier_t ready;
 #ifdef VERIFY_STREAM_BYTES
-    /* The TUN gate checks every byte even during timed, partial writes.
-     * Two adjacent copies let send span a wrap with the same 64 KiB offer. */
-    enum { PERIOD = 65536 };
-    static char pattern[2 * FLOWS][2 * PERIOD];
+/* Two adjacent copies let partial writes and verification span a wrap. */
+enum { PERIOD = 65536 };
+static char pattern[2 * FLOWS][2 * PERIOD];
 #else
-    static char block[65536];
+static const char block[65536];
 #endif
-    struct stream streams[2 * FLOWS] = {0};
+
+struct bulk_worker {
+    struct stream *streams;
+    int begin, end;
+    double cutoff, finish;
+};
+
+static void *
+pump(void *arg)
+{
+    struct bulk_worker *worker = arg;
+    char sink[262144];
     struct pollfd fds[4 * FLOWS];
-    int count = 0;
-    for (int i = 0; i < FLOWS; ++i) {
-        int client = atoi(args[2*i]), server = atoi(args[2*i+1]);
-        streams[count++] = (struct stream){.tx=client, .rx=server};
-        if (duplex)
-            streams[count++] = (struct stream){.tx=server, .rx=client};
-    }
-#ifdef VERIFY_STREAM_BYTES
-    for (int i = 0; i < count; ++i) {
-        uint32_t state = i + 1;
-        for (int j = 0; j < PERIOD; ++j) {
-            state = state * 1664525u + 1013904223u;
-            pattern[i][j] = pattern[i][j + PERIOD] = (char)(state >> 24);
-        }
-    }
-#endif
-    double start = now(), cutoff = start + 3;
+    pthread_barrier_wait(&ready);
+    double cutoff = worker->cutoff;
     for (;;) {
         double t = now();
         int sending = t < cutoff, active = 0;
-        for (int i = 0; i < count; ++i) {
-            struct stream *s = &streams[i];
+        for (int i = worker->begin; i < worker->end; ++i) {
+            struct stream *s = &worker->streams[i];
             if (sending)
                 fds[active++] = (struct pollfd){.fd=s->tx, .events=POLLOUT};
             if (s->sent > s->received)
@@ -83,8 +75,8 @@ bulk(char **args, int duplex)
         check(t < cutoff + 8, "bulk drain timeout");
         check(poll(fds, active, 1000) >= 0, "poll");
         int at = 0;
-        for (int i = 0; i < count; ++i) {
-            struct stream *s = &streams[i];
+        for (int i = worker->begin; i < worker->end; ++i) {
+            struct stream *s = &worker->streams[i];
             int outstanding = s->sent > s->received;
             if (sending && fds[at++].revents) {
 #ifdef VERIFY_STREAM_BYTES
@@ -109,13 +101,55 @@ bulk(char **args, int duplex)
             }
         }
     }
+    worker->finish = now();
+    return NULL;
+}
+
+static void
+bulk(char **args, int duplex, int workers)
+{
+    struct stream streams[2 * FLOWS] = {0};
+    int count = 0;
+    for (int i = 0; i < FLOWS; ++i) {
+        int client = atoi(args[2*i]), server = atoi(args[2*i+1]);
+        streams[count++] = (struct stream){.tx=client, .rx=server};
+        if (duplex)
+            streams[count++] = (struct stream){.tx=server, .rx=client};
+    }
+#ifdef VERIFY_STREAM_BYTES
+    for (int i = 0; i < count; ++i) {
+        uint32_t state = i + 1;
+        for (int j = 0; j < PERIOD; ++j) {
+            state = state * 1664525u + 1013904223u;
+            pattern[i][j] = pattern[i][j + PERIOD] = (char)(state >> 24);
+        }
+    }
+#endif
+    /* Both directions of each socket pair stay on one worker. Global
+     * stream indices keep the byte patterns distinct across workers. */
+    pthread_t threads[FLOWS];
+    struct bulk_worker jobs[FLOWS];
+    check(!pthread_barrier_init(&ready, NULL, workers + 1), "barrier");
+    int width = count / workers;
+    for (int i = 0; i < workers; ++i) {
+        jobs[i] = (struct bulk_worker){.streams=streams, .begin=i*width, .end=(i+1)*width};
+        check(!pthread_create(&threads[i], NULL, pump, &jobs[i]), "thread");
+    }
+    double start = now(), finish = start;
+    for (int i = 0; i < workers; ++i) jobs[i].cutoff = start + 3;
+    pthread_barrier_wait(&ready);
+    for (int i = 0; i < workers; ++i) {
+        check(!pthread_join(threads[i], NULL), "join");
+        if (jobs[i].finish > finish) finish = jobs[i].finish;
+    }
+    check(!pthread_barrier_destroy(&ready), "barrier destroy");
     uint64_t tx = 0, rx = 0;
     for (int i = 0; i < count; ++i) {
         check(streams[i].sent && streams[i].sent == streams[i].received, "stream byte mismatch");
         if (duplex && (i & 1)) rx += streams[i].received;
         else tx += streams[i].received;
     }
-    printf("{\"seconds\":%.9f,\"tx\":%llu,\"rx\":%llu}\n", now()-start,
+    printf("{\"seconds\":%.9f,\"tx\":%llu,\"rx\":%llu}\n", finish-start,
            (unsigned long long)tx, (unsigned long long)rx);
 }
 
@@ -124,8 +158,6 @@ struct trial {
     struct sockaddr_in local, peer;
     double end;
 };
-
-static pthread_barrier_t ready;
 
 static void *
 small(void *arg)
@@ -200,8 +232,17 @@ main(int argc, char **argv)
 {
     if (argc == 2 + 3*FLOWS && !strcmp(argv[1], "mixed"))
         mixed(argv + 2);
-    else if (argc == 2 + 2*FLOWS && (!strcmp(argv[1], "bulk") || !strcmp(argv[1], "duplex")))
-        bulk(argv + 2, !strcmp(argv[1], "duplex"));
-    else return 2;
+    else if (argc >= 2 && (!strcmp(argv[1], "bulk") || !strcmp(argv[1], "duplex"))) {
+        int workers = 1;
+        char **pairs = argv + 2;
+        if (argc == 4 + 2*FLOWS && !strcmp(argv[2], "--workers")) {
+            char *end;
+            long n = strtol(argv[3], &end, 10);
+            if (*end || n < 1 || n > FLOWS || FLOWS % n) return 2;
+            workers = (int)n;
+            pairs += 2;
+        } else if (argc != 2 + 2*FLOWS) return 2;
+        bulk(pairs, !strcmp(argv[1], "duplex"), workers);
+    } else return 2;
     return 0;
 }

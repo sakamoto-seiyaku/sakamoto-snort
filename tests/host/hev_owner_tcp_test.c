@@ -55,6 +55,7 @@ typedef struct {
   uint32_t send_seq, receive_seq, acked, sent, received, held_ack_seq;
   unsigned head, tail, outputs, syns, fins, rsts, destroyed, connects, connect_failed;
   unsigned direct_reads, direct_writes, max_data_length;
+  size_t direct_bytes;
   int established, fin_sent;
   int pressure, pressure_done;
   int unreachable;
@@ -178,7 +179,10 @@ static void trace(void *opaque, const hev_owner_event_t *event)
   if (!strcmp(event->event, "tcp_connected")) ++f->connects;
   if (!strcmp(event->event, "tcp_connect_failed")) ++f->connect_failed;
   if (!strcmp(event->event, "tcp_direct_receive")) ++f->direct_reads;
-  if (!strcmp(event->event, "tcp_direct_send")) ++f->direct_writes;
+  if (!strcmp(event->event, "tcp_direct_send")) {
+    ++f->direct_writes;
+    f->direct_bytes += event->bytes;
+  }
 }
 
 static hev_owner_input_result_t inject_port(fixture_t *f, uint16_t port, uint8_t flags,
@@ -266,7 +270,7 @@ static void consume(fixture_t *f)
     if (tcp[13] & 2) {
       assert(header >= 24 && tcp[20] == 2 && tcp[21] == 4);
       assert(read16(tcp + 22) == CLIENT_MSS);
-      assert(read16(tcp + 14) == 32768);
+      assert(read16(tcp + 14) == TCP_WND);
       if (f->scale) assert(header == 28 && read32(tcp + 24) == 0x01030300);
       else assert(header == 24);
       ++f->syns;
@@ -809,19 +813,39 @@ static void download(fixture_t *f, int peer, unsigned bytes, int closed_window)
   uint64_t deadline = millis() + 3000;
   hev_owner_snapshot_t before = hev_owner_snapshot(f->owner);
   uint64_t target = before.tcp_commit_bytes + bytes;
+  unsigned burst = COMMIT_MSS * CLIENT_MSS;
+  int first_round = closed_window && burst <= 65536 && burst <= bytes;
   while (closed_window ? before.tcp_commit_bytes < target : f->received < start + bytes) {
     assert(millis() < deadline);
-    if (written < bytes) {
+    unsigned offer = first_round ? burst : bytes;
+    if (written < offer) {
       uint8_t block[65536];
-      unsigned count = bytes - written;
+      unsigned count = offer - written;
       if (count > sizeof(block)) count = sizeof(block);
       for (unsigned i = 0; i < count; ++i) block[i] = data_byte(f, start + written + i);
       ssize_t n = send(peer, block, count, MSG_NOSIGNAL);
       if (n < 0) assert(errno == EAGAIN || errno == EWOULDBLOCK);
       else written += (unsigned)n;
     }
+    if (first_round) {
+      /* Make exactly one round available before dispatch, independent of
+       * loopback segmentation. The closed peer window retains every PSH. */
+      int queued;
+      assert(!ioctl(f->fd, FIONREAD, &queued));
+      if (queued < (int)burst) { usleep(100); continue; }
+    }
     hev_owner_step_result_t step = hev_owner_step(f->owner, 1, 10000);
     hev_owner_snapshot_t after = hev_owner_snapshot(f->owner);
+    if (first_round && after.tcp_commit_bytes != before.tcp_commit_bytes) {
+      assert(after.tcp_commit_bytes - before.tcp_commit_bytes == burst);
+      struct tcp_seg *seg = f->window_pcb->unsent;
+      for (unsigned i = 1; i <= COMMIT_MSS; ++i, seg = seg->next) {
+        assert(seg && seg->len == CLIENT_MSS);
+        assert(!!(TCPH_FLAGS(seg->tcphdr) & TCP_PSH) == (i == COMMIT_MSS));
+      }
+      assert(!seg);
+      first_round = 0;
+    }
     assert(after.tcp_commit_bytes - before.tcp_commit_bytes <= (unsigned)COMMIT_MSS * CLIENT_MSS);
     assert(after.tcp_output_calls - before.tcp_output_calls <= 1);
     before = after;
@@ -850,6 +874,46 @@ static void wait_for_credit_park(fixture_t *f)
   assert(s.tcp_credit_waiters_live == 1 && s.tcp_credit_waiters_peak == 1);
 }
 
+static void upload_window(fixture_t *f, int peer)
+{
+  /* Hold the Direct task off-CPU. Queue the second MSS first, then fill
+   * exactly one receive window without returning a byte to lwIP. */
+  struct tcp_pcb *pcb = f->window_pcb;
+  assert(pcb->rcv_wnd == TCP_WND && !pcb->ooseq);
+  inject(f, 16, f->send_seq + CLIENT_MSS, CLIENT_MSS, CLIENT_MSS);
+  assert(pcb->ooseq && pcb->rcv_nxt == f->send_seq);
+  inject(f, 16, f->send_seq, 0, CLIENT_MSS);
+  assert(!pcb->ooseq && pcb->rcv_nxt == f->send_seq + 2 * CLIENT_MSS);
+  for (unsigned offset = 2 * CLIENT_MSS; offset < TCP_WND; offset += CLIENT_MSS) {
+    unsigned n = TCP_WND - offset;
+    inject(f, 16, f->send_seq + offset, offset, n < CLIENT_MSS ? n : CLIENT_MSS);
+  }
+  f->send_seq += TCP_WND;
+  assert(!pcb->rcv_wnd && !pcb->refused_data && pcb->rcv_nxt == f->send_seq);
+  consume(f);
+  unsigned before = f->outputs;
+  inject(f, 16, f->send_seq, TCP_WND, 1);
+  consume(f);
+  assert(f->outputs == before + 1 && f->acked == f->send_seq && !pcb->rcv_ann_wnd);
+
+  unsigned received = 0;
+  uint64_t deadline = millis() + 2000;
+  while (received < TCP_WND) {
+    assert(millis() < deadline);
+    tick(f);
+    uint8_t bytes[8192];
+    ssize_t n = recv(peer, bytes, sizeof(bytes), 0);
+    if (n < 0) { assert(errno == EAGAIN || errno == EWOULDBLOCK); continue; }
+    assert(n > 0);
+    for (ssize_t i = 0; i < n; ++i) assert(bytes[i] == data_byte(f, received + i));
+    received += (unsigned)n;
+  }
+  assert(received == TCP_WND && f->direct_bytes == TCP_WND);
+  assert(pcb->rcv_wnd == TCP_WND && pcb->rcv_ann_right_edge == f->send_seq + TCP_WND);
+}
+
+static int push_per_round(void) { return 1; }
+
 static void scaled_window(int family)
 {
   fixture_t *f = calloc(1, sizeof(*f));
@@ -865,6 +929,7 @@ static void scaled_window(int family)
     .task_stack_bytes = 65536, .broker_timeout_ms = 1000, .udp_idle_timeout_ms = 1000,
     .output = output, .broker = broker, .trace = trace, .opaque = f};
   config.return_available = credit_available;
+  config.tcp_push_per_round = push_per_round;
   f->owner = hev_owner_create(&config);
   assert(f->owner);
   inject(f, 2, 100000, 0, 0);
@@ -877,6 +942,7 @@ static void scaled_window(int family)
   assert(peer >= 0);
   struct tcp_pcb *pcb = f->window_pcb;
   assert(pcb && pcb->snd_scale == 3 && !pcb->rcv_scale && pcb->snd_wnd == 262144);
+  upload_window(f, peer);
   /* Grow cwnd with real ACKs, closing the peer window on the last one. */
   download(f, peer, f->zero_after, 0);
   assert(!pcb->snd_wnd && pcb->snd_buf == TCP_SND_BUF && pcb->cwnd >= TCP_SND_BUF);
@@ -1186,7 +1252,7 @@ int main(int argc, char **argv)
                                        : f->received == f->sent)) {
         /* A full receive-window burst exercises actual HEV pbuf-chain writes
          * and the return ring crossing its boundary on later bursts. */
-        unsigned limit = f->sent + (f->pressure >= 4 ? 1024 : 32768);
+        unsigned limit = f->sent + (f->pressure >= 4 ? 1024 : TCP_WND);
         if (limit > payload) limit = payload;
         while (f->sent < limit) {
           unsigned chunk = MTU > 1500 && !f->pressure ? CLIENT_MSS : 1024;

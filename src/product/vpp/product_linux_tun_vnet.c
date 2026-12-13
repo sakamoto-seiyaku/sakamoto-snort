@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_linux_tun_vnet.h"
+#include <arpa/inet.h>
+#include <errno.h>
 #include <string.h>
 
 /* Linux TUN is negotiated little endian. Packet fields are network order.
@@ -40,6 +42,27 @@ static unsigned fold(unsigned sum)
   return (sum & 65535) + (sum >> 16);
 }
 
+/* Unaligned, including odd GSO strides. At most 32767 native words fit
+ * in a packet; fold once before converting their sum to network order. */
+static unsigned copy_sum16(uint8_t *restrict dst, const uint8_t *restrict src,
+                           unsigned length)
+{
+  unsigned sum = 0;
+  for (unsigned i = 0; i < length / 2; ++i) {
+    uint16_t word;
+    memcpy(&word, src + 2*i, sizeof(word));
+    memcpy(dst + 2*i, &word, sizeof(word));
+    sum += word;
+  }
+  sum = ntohs(fold(sum));
+  if (length & 1) {
+    uint8_t last = src[length - 1];
+    dst[length - 1] = last;
+    sum += last << 8;
+  }
+  return sum;
+}
+
 static int parse(product_vnet_packet_t *p, const uint8_t *ip, size_t n, int transport)
 {
   if (!ip || n < 20 || n > UINT16_MAX) return 0;
@@ -70,9 +93,11 @@ static int parse(product_vnet_packet_t *p, const uint8_t *ip, size_t n, int tran
   return 1;
 }
 
-static void lengths_and_checksum(uint8_t *ip, unsigned length, unsigned l4,
-                                 unsigned proto, int partial)
+static void lengths_and_checksum(uint8_t *ip, unsigned length,
+                                 const product_vnet_packet_t *p,
+                                 int partial, unsigned payload_sum)
 {
+  unsigned l4 = p->l4, proto = p->protocol;
   unsigned n = length - l4, sum = n + proto;
   if (ip[0] >> 4 == 4) {
     put(ip + 2, length);
@@ -90,13 +115,13 @@ static void lengths_and_checksum(uint8_t *ip, unsigned length, unsigned l4,
     put(field, fold(sum));
   } else {
     put(field, 0);
-    unsigned value = 65535 - fold(sum + sum16(transport, n));
+    unsigned value = 65535 - fold(sum + sum16(transport, p->header - l4) + payload_sum);
     put(field, !value && proto == 17 ? 65535 : value);
   }
 }
 
-int product_vnet_decode(product_vnet_rx_t *rx, const uint8_t *wire, size_t length,
-                        unsigned mtu, unsigned mss)
+static int decode(product_vnet_rx_t *rx, const uint8_t *wire, const uint8_t *ip,
+                  size_t length, unsigned mtu, unsigned mss)
 {
   *rx = (product_vnet_rx_t){0};
   if (!wire || length <= PRODUCT_VNET_HEADER || length >= PRODUCT_VNET_STORAGE ||
@@ -106,8 +131,7 @@ int product_vnet_decode(product_vnet_rx_t *rx, const uint8_t *wire, size_t lengt
   /* NEEDS_CSUM and DATA_VALID are mutually exclusive. */
   int partial = flags == 1;
   product_vnet_packet_t p;
-  if (flags > 2 || !parse(&p, wire + PRODUCT_VNET_HEADER,
-                           length - PRODUCT_VNET_HEADER, partial) ||
+  if (flags > 2 || !parse(&p, ip, length - PRODUCT_VNET_HEADER, partial) ||
       hint > p.length || (hint && hint < p.header) ||
       (partial ? start != p.l4 || offset != (p.protocol == 6 ? 16U : 6U)
                : start || offset)) return 0;
@@ -133,6 +157,13 @@ int product_vnet_decode(product_vnet_rx_t *rx, const uint8_t *wire, size_t lengt
   return 1;
 }
 
+int product_vnet_decode(product_vnet_rx_t *rx, const uint8_t *wire, size_t length,
+                        unsigned mtu, unsigned mss)
+{
+  const uint8_t *ip = wire && length > PRODUCT_VNET_HEADER ? wire + PRODUCT_VNET_HEADER : NULL;
+  return decode(rx, wire, ip, length, mtu, mss);
+}
+
 size_t product_vnet_next(product_vnet_rx_t *rx, uint8_t *out, size_t capacity)
 {
   if (!rx->remaining || !out) return 0;
@@ -141,8 +172,15 @@ size_t product_vnet_next(product_vnet_rx_t *rx, uint8_t *out, size_t capacity)
   if (rx->type && bytes > rx->size) bytes = rx->size;
   unsigned n = p->header + bytes;
   if (n > capacity) return 0;
-  memcpy(out, p->ip, p->header);
-  memcpy(out + p->header, p->ip + p->header + rx->offset, bytes);
+  unsigned payload_sum = 0;
+  if (out == p->ip) {
+    if (rx->partial) payload_sum = sum16(out + p->header, bytes);
+  } else if (rx->partial) {
+    memcpy(out, p->ip, p->header);
+    payload_sum = copy_sum16(out + p->header, p->ip + p->header + rx->offset, bytes);
+  } else {
+    memcpy(out, p->ip, n);
+  }
   if (rx->type) {
     if ((out[0] >> 4) == 4) put(out + 4, be16(out + 4) + rx->index);
     if (p->protocol == 6) {
@@ -154,11 +192,41 @@ size_t product_vnet_next(product_vnet_rx_t *rx, uint8_t *out, size_t capacity)
       if (rx->index) tcp[13] &= ~0x80;
     }
   }
-  if (rx->partial) lengths_and_checksum(out, n, p->l4, p->protocol, 0);
+  if (rx->partial) lengths_and_checksum(out, n, p, 0, payload_sum);
   rx->offset += bytes;
   ++rx->index;
   --rx->remaining;
   return n;
+}
+
+ssize_t product_vnet_receive(product_vnet_rx_t *rx, int fd, uint8_t *scratch,
+                             uint8_t *out, size_t capacity, unsigned mtu, unsigned mss)
+{
+  /* The MTU prefix holds every header parse() can inspect (60 + 60).
+   * Keep the full envelope plus the truncation sentinel across all spans. */
+  if (mtu < 120 || mtu > 10000 || capacity <= mtu) {
+    errno = EINVAL;
+    return -1;
+  }
+  uint8_t *tail = scratch + PRODUCT_VNET_HEADER;
+  struct iovec spans[] = {
+    {scratch, PRODUCT_VNET_HEADER}, {out, mtu},
+    {tail + mtu, PRODUCT_VNET_STORAGE - PRODUCT_VNET_HEADER - mtu}
+  };
+  ssize_t length = readv(fd, spans, 3);
+  if (length <= 0) return length;
+  if (!decode(rx, scratch, out, length, mtu, mss)) return PRODUCT_VNET_MALFORMED;
+  if (rx->remaining > 1) {
+    /* Preserve the original header before normalizing segment zero. Only
+     * the unconsumed suffix of the native prefix needs staging for pauses. */
+    unsigned header = rx->packet.header, first = header + rx->size;
+    unsigned end = rx->packet.length < mtu ? rx->packet.length : mtu;
+    memcpy(tail, out, header);
+    memcpy(tail + first, out + first, end - first);
+  }
+  size_t first = product_vnet_next(rx, out, capacity);
+  rx->packet.ip = rx->remaining ? tail : NULL;
+  return first;
 }
 
 static int compatible(const product_vnet_tx_t *run, const product_vnet_packet_t *p,
@@ -238,7 +306,7 @@ unsigned product_vnet_iov(product_vnet_tx_t *run)
   put_le(v + 4, run->size);
   put_le(v + 6, p->l4);
   put_le(v + 8, p->protocol == 6 ? 16 : 6);
-  lengths_and_checksum(run->header, run->length, p->l4, p->protocol, 1);
+  lengths_and_checksum(run->header, run->length, p, 1, 0);
   run->iov[1] = (struct iovec){run->header, p->header};
   return run->count + 2;
 }

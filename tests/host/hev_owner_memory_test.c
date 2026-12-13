@@ -80,7 +80,7 @@ static void sender_credit(hev_lwip_context_t *ctx)
 static void fin_credit(hev_lwip_context_t *ctx)
 {
   struct tcp_pcb *tcp = tcp_new();
-  assert(tcp && tcp->snd_buf == TCP_SND_BUF && tcp->rcv_wnd == 32768);
+  assert(tcp && tcp->snd_buf == TCP_SND_BUF && tcp->rcv_wnd == TCP_WND);
   assert(sizeof(tcp->snd_buf) == sizeof(uint32_t));
   ctx->max_closing_pcbs = 1;
   tcp->state = LAST_ACK;

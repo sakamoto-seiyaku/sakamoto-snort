@@ -56,7 +56,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef double f64;
-typedef struct { u32 thread_index; } vlib_main_t;
+typedef struct { u32 thread_index, main_loop_count; } vlib_main_t;
 typedef struct clib_file_s clib_file_t;
 struct clib_file_s { u32 file_descriptor, polling_thread_index, private_data; const char *(*read_function)(clib_file_t *); char *description; };
 typedef struct { u8 opaque[40], opaque2[56], data[256]; u16 current_length; } vlib_buffer_t;
@@ -363,7 +363,7 @@ static void reset(unsigned limit, unsigned count) {
   input_count = count; fail_read_at = UINT32_MAX; reject_odd = 0; read_error = EAGAIN; read_eof = 0; native_alloc_fail_at = UINT32_MAX;
   tun.enabled = 1; memset(debts, 0, sizeof(debts)); configured = 0;
 }
-static void callback(void) { clib_file_t file = {.file_descriptor = 19}; assert(!tun_read_ready(&file)); }
+static void callback(void) { vm.main_loop_count++; clib_file_t file = {.file_descriptor = 19}; assert(!tun_read_ready(&file)); }
 static void audit(unsigned captured, unsigned delivered) {
   assert(tun.lanes[0].captured == captured && reads == captured && tun.lanes[0].submitted == delivered);
   assert(tun.lanes[0].capture.count == delivered && submit_count == delivered);
