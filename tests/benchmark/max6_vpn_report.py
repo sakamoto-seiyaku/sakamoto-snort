@@ -56,15 +56,29 @@ def workload(name, mode):
     return spec
 
 
-def port_plan(schedule, base):
+def port_plan(schedule, base, *, specs=None, select_tcp=None):
     require(type(base) is int and 1024 <= base <= 65472, "invalid destination block")
-    ports, next_tcp = {}, base
+    ports, next_tcp, udp = {}, base, {}
     for group in schedule:
         for name in group:
             case = name.removeprefix("seq-")
+            spec = specs[name] if specs else {}
+            case = spec.get("case", case)
+            require(name not in ports, "duplicate window")
             if case.startswith(("tcp", "churn-")):
                 next_tcp += 1
+                if select_tcp:
+                    selected = select_tcp(name, next_tcp)
+                    require(selected >= next_tcp, "reused TCP port")
+                    next_tcp = selected
                 ports[name] = next_tcp
+                next_tcp += spec.get("dst_port_span", 1) - 1
+            elif specs and case.startswith("udp-"):
+                # Only a cold/warm pair (and repetitions of that same
+                # silence in fresh generations) deliberately reuses tuples.
+                cell = spec.get("silence_ms", name)
+                ports[name] = udp.setdefault(cell, base + 64 * len(udp))
+                require(ports[name] <= 65472, "UDP block overflows")
             else:
                 ports[name] = base
     require(next_tcp < base + 64, "too many TCP destinations")
@@ -100,13 +114,119 @@ FIELDS = {
 }
 STATES = "tcp_detached tcp_last_ack tcp_time_wait tcp_fin_unsent tcp_fin_unacked".split()
 
+OPTIONAL_ROWS = {
+    "tun.return_watermarks": "",
+    "primary.admission": "published rejected_credit rejected_enqueue",
+    "primary.pressure": "",
+    "flow_stack.tcp_close": "",
+    "flow_stack.turn_timing": "queue_ns broker_ns hev_step_ns local_tcp_ns return_flush_ns sparse_turns broker_budget_hits",
+    "flow_stack.step_activity": "udp_drain_step_ns tcp_progress_step_ns mixed_step_ns other_step_ns",
+    "primary.status": "published received rejected owner_checks owner_failures returns deferred retries",
+    "tun.return": "packets submitted",
+    "tun.return_batch": "batches packets",
+    "tun.write_size": "bytes large_packets",
+    "tun.write_result": "short eagain error",
+    "tun.capture_batch": "calls packets",
+    "flow_stack.feedback": "broker_drains credit_wakes",
+    "tun.capture_alloc": "calls buffers unused",
+    "flow_stack.scheduler_io": "polls events",
+}
+EXTRA = set("""
+    tcp_credit_waits tcp_credit_wakes tcp_wait_sndbuf_zero_ns tcp_wait_ring_full_ns
+    tcp_retransmissions inner_ack_gap_ns udp_fast_sparse_drains udp_fast_bulk_drains
+    udp_fast_sparse udp_bulk_drains policy_accepted primary_admitted broker_auth_errors
+    stale_accepted policy_bypass ct_bypass svi_bypass read_ns write_ns read_bytes
+    read_calls write_calls syscalls wakeups admissions output_rejected outputs
+    sent received rejected alloc_attempts pregraph_returns transport_unavailable local remote
+""".split())
+
+
+def diagnostics(raw, n, totals):
+    """Dimensioned series cannot be keyed by owner alone. Keep distributions
+    and occupancy as two snapshots, never as differences of percentiles."""
+    def parse(text):
+        result = {}
+        for line in text.splitlines():
+            prefix, _, values = line.partition(" ")
+            row = quick.fields(values)
+            if "generation" in row:
+                require(number(row, "generation") == totals["generation"], prefix + " generation")
+            if prefix == "flow_stack.failure":
+                continue
+            keys = set(row) & (EXTRA | {"session_stage_live", "session_stage_highwater"})
+            if prefix == "flow_stack.tcp_wait":
+                keys.update(("yields", "wait_ns", "ready_ns"))
+            if prefix == "flow_stack.tcp_wake":
+                keys.update(("rounds", "idle"))
+            if prefix == "tun.copies" and "calls" in row:
+                keys.add("calls")
+            if prefix.startswith(("broker.", "flow_stack.broker_", "flow_stack.session_stage",
+                                  "flow_stack.tcp_credit", "flow_stack.udp_fast",
+                                  "flow_stack.tcp_wait_", "tun.capture_feedback")):
+                keys.update(k for k, v in row.items() if v.isdecimal())
+            keys -= set(FIELDS.get(prefix, "").split()) | set(OPTIONAL_ROWS.get(prefix, "").split())
+            keys -= {"owner", "worker", "generation", "session"}
+            if not keys:
+                continue
+            owner = number(row, "owner") if "owner" in row else None
+            require(owner is None or owner < n, "diagnostic owner")
+            dims = ".".join(row[k] for k in ("reason", "origin", "stage", "phase", "session") if k in row)
+            for key in keys:
+                field = ".".join(filter(None, (prefix, dims, key)))
+                require((owner, field) not in result, "duplicate diagnostic " + field)
+                gauge = (re.search(r"(?:^|_)(?:peak|high_?water(?:mark)?|live|p\d+|max|min|pending|last|pressure|limit|capacity)(?:_|$)", key)
+                         or key in ("stage", "active", "current", "udp_fast_ready"))
+                result[owner, field] = number(row, key), bool(gauge)
+        return result
+    a, b = map(parse, raw)
+    require(a.keys() == b.keys(), "diagnostic coverage changed")
+    coverage = {}
+    for (owner, field), (start, gauge) in a.items():
+        if owner is not None:
+            coverage.setdefault(field, set()).add(owner)
+        end = b[owner, field][0]
+        if gauge:
+            totals["gauges"].setdefault(field, {})[str(owner)] = [start, end]
+            continue
+        require(end >= start, "counter reset: " + field)
+        totals[field] = totals.get(field, 0) + end - start
+        if owner is not None:
+            totals["owners"][owner][field] = end - start
+    require(all(v == set(range(n)) for v in coverage.values()), "incomplete diagnostic owner coverage")
+
+
+def graph_delta(before, after, n):
+    """Batch policy counts include both directions. Keep per-thread and total."""
+    def parse(text):
+        threads = {}
+        for line in text.splitlines():
+            if line.startswith("batch.thread="):
+                row = quick.fields(line)
+                tid = number(row, "batch.thread")
+                require(tid not in threads, "duplicate batch thread")
+                threads[tid] = row
+        return threads
+    a, b = map(parse, (before, after))
+    require(a.keys() == b.keys() and (not a or set(a) == set(range(n + 2))), "batch thread coverage")
+    result = {}
+    for i, row in a.items():
+        require(row.keys() == b[i].keys(), "changed batch vocabulary")
+        for key in row:
+            if key in ("batch.thread", "policy_hold_max_ns"):
+                continue
+            value = delta(row, b[i], key)
+            result[f"batch.thread{i}.{key}"] = value
+            name = "batch." + key
+            result[name] = result.get(name, 0) + value
+    return result
+
 
 def indexed(raw, prefix, n):
     rows = quick.rows(raw, prefix + " ")
     if prefix == "flow.protocol":
         rows = [r for r in rows if r["protocol"] == "tcp"]
     key = ("worker" if prefix.startswith("flow.") else
-           "owner" if prefix.startswith("flow_stack.") or prefix.startswith("tun.return") else None)
+           "owner" if prefix.startswith(("flow_stack.", "tun.return", "primary.admission")) else None)
     if key is None:
         require(len(rows) == 1, "missing or duplicate " + prefix)
         return [rows[0]]
@@ -125,15 +245,14 @@ def closing(raw, n, generation):
 
 def counter_delta(before, after, n=1):
     raw = ["\n".join(line for line in text.splitlines() if line.startswith(
-        ("tun.", "primary.", "flow.runtime ", "flow.pool ", "flow.protocol ", "flow_stack.")))
+        ("tun.", "primary.", "flow.runtime ", "flow.pool ", "flow.protocol ", "flow_stack.", "broker.")))
            for text in (before, after)]
     generation = number(old.one(raw[0], "tun.status"), "generation")
     require(generation > 0, "missing generation")
     quick.validate_vpn_window(generation, {}, *raw, n)
     totals = {"generation": generation, "owners": [{} for _ in range(n)], "gauges": {}}
     fields_by_row = dict(FIELDS)
-    for prefix, keys in (("flow_stack.feedback", "broker_drains credit_wakes"),
-                         ("tun.capture_alloc", "calls buffers unused")):
+    for prefix, keys in OPTIONAL_ROWS.items():
         if any(prefix + " " in text for text in raw):
             fields_by_row[prefix] = keys
     for prefix, fields in fields_by_row.items():
@@ -159,8 +278,26 @@ def counter_delta(before, after, n=1):
                 if "owner" in start or "worker" in start:
                     totals["owners"][i][field] = value
         totals["gauges"][prefix] = [
-            [{k: int(v) for k, v in row.items() if k not in keys and v.isdecimal()} for row in rows]
+            [{k: int(v) for k, v in row.items() if k not in keys and k not in EXTRA and v.isdecimal()}
+             for row in rows]
             for rows in (a, b)]
+    diagnostics(raw, n, totals)
+    totals.update(graph_delta(before, after, n))
+    for protocol in ("udp", "icmp_query"):
+        def protocol_rows(text):
+            entries = [r for r in quick.rows(text, "flow.protocol ") if r["protocol"] == protocol]
+            by_worker = {number(r, "worker"): r for r in entries}
+            require(not entries or (len(entries) == n and set(by_worker) == set(range(n))),
+                    "protocol coverage: " + protocol)
+            return by_worker
+        a, b = map(protocol_rows, raw)
+        require(a.keys() == b.keys(), "changed protocol coverage")
+        for i, start in a.items():
+            for key in FIELDS["flow.protocol"].split():
+                field = f"flow.{protocol}.{key}"
+                value = delta(start, b[i], key)
+                totals["owners"][i][field] = value
+                totals[field] = totals.get(field, 0) + value
     # Preserve the MAX5 gate vocabulary; never mix same-named counters.
     for prefix, names in old.TUN.items():
         for key in names.split():
@@ -186,20 +323,29 @@ def counter_delta(before, after, n=1):
     return totals
 
 
+def task_ticks(line):
+    name, identity, _ = old.stat(line)
+    fields = line.rsplit(") ", 1)[1].split()
+    return name, (identity, int(fields[11]), int(fields[12]))
+
+
 def cpu_seconds(before, after, hz, n=1):
     def tasks(text):
-        rows = [old.stat(line) for line in text.splitlines()]
-        by_name = {name: (identity, ticks) for name, identity, ticks in rows}
+        rows = [task_ticks(line) for line in text.splitlines()]
+        by_name = dict(rows)
         require(len(rows) == len(by_name) and {"vpp_main", *(f"vpp_wk_{i}" for i in range(n + 1))}
                 <= by_name.keys(), "missing or duplicate worker")
         return by_name
     a, b = tasks(before), tasks(after)
     require(hz > 0 and a.keys() == b.keys(), "task set changed")
-    seconds = {}
-    for key, (identity, ticks) in b.items():
-        require(a[key][0] == identity and ticks >= a[key][1], "thread restarted")
-        seconds[key] = (ticks - a[key][1]) / hz
-    return dict(threads=seconds, vpp=sum(seconds.values()), io=seconds[f"vpp_wk_{n}"],
+    seconds, split = {}, {}
+    for key, (identity, user, system) in b.items():
+        user -= a[key][1]
+        system -= a[key][2]
+        require(a[key][0] == identity and min(user, system) >= 0, "thread restarted or ticks reset")
+        split[key] = dict(tid=identity[0], start_ticks=identity[1], utime=user, stime=system)
+        seconds[key] = (user + system) / hz
+    return dict(threads=seconds, ticks=split, vpp=sum(seconds.values()), io=seconds[f"vpp_wk_{n}"],
                 owner=sum(seconds[f"vpp_wk_{i}"] for i in range(n)))
 
 
@@ -235,16 +381,19 @@ def flow_progress(before, after, client, port):
                 continue
             src, dst = ("a", "b") if row["origin_is_a"] == "1" else ("b", "a")
             remote = number(row, "port_" + dst)
-            if row["key_" + dst] != old.PEER_KEY or not port <= remote < port + (1 if tcp else 64):
+            span = client.get("dst_port_span", 1) if tcp else 64
+            if row["key_" + dst] != old.PEER_KEY or not port <= remote < port + span:
                 continue
             local = number(row, "port_" + src)
             base = client["fixed_source_port_base"]
             if base and local != (base if client["case"] == "udp-burst" else base + remote - port):
                 continue
             key = row["worker"], row["slot"], row["incarnation"]
+            require(key not in entries, "duplicate CT slot")
             entries[key] = number(row, "orig_packets"), row["uid"]
         return entries
     a, b = ledger(before), ledger(after)
+    require(all(b[key][0] >= a[key][0] for key in a.keys() & b.keys()), "CT original counter reset")
     active = {key for key, (packets, _) in b.items() if packets > a.get(key, (0, None))[0]}
     # A short-lived socket may already be gone when UID resolution runs.
     # Require positive UID evidence independently of destination-wide CT.
@@ -263,19 +412,47 @@ def samples(folder, client, identity, duration):
         rows = [s for s in rows if client["start_monotonic_ns"] <= s["monotonic_ns"]
                 <= s["read_end_ns"] <= client["end_monotonic_ns"]]
     require(len(rows) >= 4 * duration, "incomplete monitor")
+    for a, b in zip(rows, rows[1:]):
+        require(a["read_end_ns"] <= b["monotonic_ns"] and b["utime"] >= a["utime"]
+                and b["stime"] >= a["stime"], "nonmonotonic monitor")
+        start = {t["tid"]: t for t in a["threads"]}
+        require(len(start) == len(a["threads"]) == len(b["threads"])
+                and start.keys() == {t["tid"] for t in b["threads"]}, "monitor task set changed")
+        for t in b["threads"]:
+            prior = start[t["tid"]]
+            require(t["start_ticks"] == prior["start_ticks"] and t["utime"] >= prior["utime"]
+                    and t["stime"] >= prior["stime"], "monitor task restarted or ticks reset")
     require(all((s["pid"], s["start_ticks"]) == identity and len(s["cpu_khz"]) == 8
                 and min(s["cpu_khz"]) > 0 and s["threads"][0]["tid"] == s["pid"] for s in rows),
             "monitor identity/frequency mismatch")
-    return dict(sampled_peak_mib=max(s["threads"][0]["rss_pages"] * s["page_size"] for s in rows) / (1 << 20),
+    rss = [s["threads"][0]["rss_pages"] * s["page_size"] / (1 << 20) for s in rows]
+    start = client["start_monotonic_ns"] if client else rows[0]["monotonic_ns"]
+    floors = {}
+    for sample, value in zip(rows, rss):
+        interval = (sample["monotonic_ns"] - start) // 15000000000
+        floors[interval] = min(floors.get(interval, value), value)
+    return dict(sampled_peak_mib=max(rss), rss_floor_mib_per_15s=list(floors.values()),
                 cpu_khz=[dict(min=min(v), median=median(v), max=max(v))
                          for v in zip(*(s["cpu_khz"] for s in rows))])
+
+
+def check_listener(peer, port):
+    base = count(peer, "port")
+    require(peer.get("ready") is True and peer.get("bind") == old.HOST
+            and base <= port and (port - base) % 64 == 0
+            and port + 63 < base + count(peer, "udp_ports") <= 65536,
+            "UDP destination block outside peer listeners or offset from base")
+
+
+def window_spec(index, name):
+    return index["plan"]["specs"][name] if "plan" in index else workload(name, index["mode"])
 
 
 def measure(folder, index):
     name = folder.name
     owners, io = placement(index["placement"])
     n = len(owners)
-    spec = workload(name, index["mode"])
+    spec = window_spec(index, name)
     meta = read(folder / "window.json")
     port, generation = count(meta, "port"), count(meta, "generation")
     require(meta["spec"] == spec and port == index["ports"][name], "wrong workload or port")
@@ -289,7 +466,8 @@ def measure(folder, index):
     rules = pair("rules")
     env = pair("environment")
     row = {"port": port, "battery": [dict(re.findall(
-        r"(temperature|charge_counter|current_now|voltage_now)[:=]\s*(-?\d+)", text)) for text in env]}
+        r"(temperature|charge_counter|current_now|voltage_now|energy_now|energy_uptime|status|Thermal Status)[:=]\s*(\S+)",
+        text)) for text in env]}
     for text in rules:
         (verify_direct if direct else verify_rules)(text)
     client = {}
@@ -303,6 +481,8 @@ def measure(folder, index):
                 and count(peer, "tcp_control_requests") == 2 and not any(count(reset, k) for k in
                 ("udp_received_packets", "tcp_offered_bytes", "tcp_requests")), "missing peer reset")
         row.update(old.endpoint(client, peer, case_id))
+        if "plan" in index or "payload_corruption" in client:
+            row["payload_corruption"] = sum(count(x, "payload_corruption") for x in (client, peer))
         require(spec["requested_ms"] / 1000 <= row["seconds"] <= spec["requested_ms"] / 1000 + .5,
                 "client missed its duration")
         row["generator_s"] = client["generator_cpu_seconds"]
@@ -310,15 +490,28 @@ def measure(folder, index):
         require(all(math.isfinite(v) and v >= 0 for v in (row["generator_s"], row["peer_s"])),
                 "invalid endpoint CPU")
         if "delivered_packets" in row:
+            check_listener(read(folder.parent / "peer.json"), port)
+            if spec["case"] == "udp-fixed":
+                require(row["tuples"] == client["input_unique_udp_tuples"] == 64,
+                        "UDP requires 64 actual input and peer tuples")
             row["pps"] = row["delivered_packets"] / row["seconds"]
         else:
             a, b = [read(folder / f"{side}-port.json") for side in ("before", "after")]
-            require(a["port"] == b["port"] == port and a["ephemeral_range"] == b["ephemeral_range"]
+            require(a.get("span", 1) == b.get("span", 1) == spec.get("dst_port_span", 1)
+                    and a["port"] == b["port"] == port and a["ephemeral_range"] == b["ephemeral_range"]
                     and count(a, "sockets") == count(a, "time_wait") == count(a, "underlay_time_wait") == 0
                     and count(b, "sockets") >= count(b, "time_wait") >= count(b, "underlay_time_wait"),
                     "TCP destination was not cold or ephemeral range changed")
             row["port_state"] = [a, b]
         if spec["case"] == "tcp-new":
+            if "plan" in index:
+                bins = client["tcp_attempts_per_port"]
+                require(len(bins) == spec["dst_port_span"] and all(type(x) is int and x > 0 for x in bins)
+                        and sum(bins) == row["attempts"], "incomplete TCP destination span")
+                row["attempts_per_port"] = bins
+                count(client, "tcp_max_cancel_age_ns")
+            row["max_cancel_age_ns"] = client.get("tcp_max_cancel_age_ns")
+            row["timeout_upper_rate"] = (row["timeouts"] + row["cancelled_at_deadline"]) / row["attempts"]
             row["connect_errno"] = client["tcp_connect_errno"]
             require(isinstance(row["connect_errno"], dict) and
                     all(k.isdigit() and type(v) is int and v > 0 for k, v in row["connect_errno"].items())
@@ -330,6 +523,14 @@ def measure(folder, index):
     if direct:
         peer_pid = count(read(folder.parent / "peer.json"), "pid")
         first = json.loads((folder / "monitor.jsonl").read_text().splitlines()[0])
+        if "plan" in index:
+            (_, start), (_, end) = map(task_ticks, pair("stat"))
+            require(start[0] == end[0] == (peer_pid, first["start_ticks"])
+                    and end[1] >= start[1] and end[2] >= start[2], "DIRECT process changed")
+            row.update(memory_before=old.memory(pair("smaps_rollup")[0]),
+                       memory_after=old.memory(pair("smaps_rollup")[1]),
+                       peer_ticks=dict(tid=peer_pid, start_ticks=start[0][1],
+                                       utime=end[1]-start[1], stime=end[2]-start[2]))
         row.update(samples(folder, client, (peer_pid, first["start_ticks"]), row["seconds"]))
         return row
 
@@ -347,9 +548,21 @@ def measure(folder, index):
     ticks = count(index, "clock_ticks")
     tasks = pair("stat")
     cpu = cpu_seconds(*tasks, ticks, n)
-    a, b = map(old.stat, pair("runtime-stat"))
-    require(a[:2] == b[:2] and b[2] >= a[2], "RuntimeService process changed")
-    cpu["runtime"] = (b[2] - a[2]) / ticks
+    (name0, a), (name1, b) = map(task_ticks, pair("runtime-stat"))
+    require(name0 == name1 and a[0] == b[0] and b[1] >= a[1] and b[2] >= a[2],
+            "RuntimeService process changed or ticks reset")
+    cpu["runtime_ticks"] = dict(tid=a[0][0], start_ticks=a[0][1], utime=b[1]-a[1], stime=b[2]-a[2])
+    cpu["runtime"] = (b[1] - a[1] + b[2] - a[2]) / ticks
+    if "plan" in index:
+        require(meta["pid"] == cpu["ticks"]["vpp_main"]["tid"] and meta["service"] == a[0][0],
+                "window PID mismatch")
+        for cli in (before, after):
+            require(all(cmd + "\n" in cli for cmd in ("show threads", "show runtime",
+                    "show product primary", "show product tun", "show product flow-stack",
+                    "show product flows")), "incomplete scaling CLI")
+            require(all(cpu["ticks"][t["name"]]["tid"] == t["tid"] for t in quick.thread_rows(cli)),
+                    "CLI TID mismatch")
+        require("primary.status.published" in d, "missing primary status")
     t0, t1 = (float(t.split()[0]) for t in pair("uptime"))
     require(math.isfinite(t1 - t0) and t1 - t0 >= spec["requested_ms"] / 1000 - .01, "short CPU interval")
     start, end = map(old.memory, pair("smaps_rollup"))
@@ -375,7 +588,11 @@ def measure(folder, index):
                vpp_s_gib=cpu["vpp"] * (1 << 30) / row["delivered_bytes"])
     if spec["case"] == "tcp-new":
         tracked = not d["flow.runtime.capacity_misses"] and d["flow.protocol.creates"] >= row["completed"]
+        if "plan" in index:
+            tracked = (tracked and not d["flow.protocol.capacity_misses"]
+                       and (name.startswith("churn-") or sum(states.values()) >= row["completed"]))
         row.update(tracked_cps=row["cps"] if tracked else None, ct_states=states,
+                   ct_9_9=states.get("9/9", 0),
                    capture_minus_unsupported_and_copies=d["captured"] - d["tun.transport.unsupported"]
                    - d["flow_stack.copies.calls"])
         series = {"before": closing(before, n, generation)}
@@ -383,8 +600,9 @@ def measure(folder, index):
             for seconds in range(15, spec["requested_ms"] // 1000, 15):
                 series[str(seconds)] = closing((folder / f"closing-{seconds}.txt").read_text(), n, generation)
         series["after"] = closing(after, n, generation)
-        if not name.startswith("seq-"):
+        if "plan" in index or not name.startswith("seq-"):
             series["drain"] = closing((folder / "drain.txt").read_text(), n, generation)
+            row["last_ack"] = sum(o["tcp_last_ack"] for o in series["drain"])
             row["closing_excess"] = sum(max(0, y[key] - x[key]) for x, y in
                 zip(series["before"], series["drain"]) for key in ("tcp_detached", "tcp_last_ack",
                                                                     "tcp_fin_unsent", "tcp_fin_unacked"))
@@ -394,15 +612,20 @@ def measure(folder, index):
     return row
 
 
-def collect(folder):
+def collect(folder, plan=None):
     folder = Path(folder)
     idx = read(folder / "campaign.json")
-    require(idx["schema"] == "max6-vpn-v1" and idx["cleanup"] is True
+    require(idx["schema"] == ("max7-vpn-v1" if plan else "max6-vpn-v1") and idx["cleanup"] is True
             and idx["status"] in ("COMPLETE", "INVALID") and type(idx["physical"]) is bool,
             "unfinished campaign")
     n = len(placement(idx["placement"])[0])
-    schedule = groups(idx["mode"], idx["physical"])
-    require(idx["ports"] == port_plan(schedule, idx["base"]) and idx["windows"] ==
+    schedule = plan["groups"] if plan else groups(idx["mode"], idx["physical"])
+    if plan:
+        peer = read(folder / "peer.json")
+        require(plan == idx["plan"] and peer["tcp_ports"] == plan["tcp_ports"]
+                and peer["udp_ports"] == plan["udp_ports"] and peer["port"] == idx["base"],
+                "changed scaling plan or listener coverage")
+    require(idx["ports"] == (plan["ports"] if plan else port_plan(schedule, idx["base"])) and idx["windows"] ==
             [name for group in schedule for name in group], "incomplete schedule or reused destination")
     generations, data, errors = set(), {}, dict(idx["errors"])
     for group in schedule:
@@ -417,13 +640,15 @@ def collect(folder):
             generations.add(generation)
             quick.validate_vpn_stop((first / "native-stop.txt").read_text(), generation, n)
         for case_id, name in enumerate(group, start=1):
+            if name in errors and not (folder / name / "window.json").exists():
+                continue
             try:
                 meta = read(folder / name / "window.json")
                 require(meta["generation"] == generation and meta["case_id"] == case_id,
                         "case or sequence generation mismatch")
                 data[name] = measure(folder / name, idx)
             except (ValueError, RuntimeError, OSError, KeyError, TypeError, ArithmeticError, IndexError) as error:
-                errors[name] = str(error)
+                errors.setdefault(name, str(error))
     return dict(path=str(folder), index=idx, data=data, errors=errors)
 
 
@@ -463,7 +688,9 @@ def gates_for(name, pairs):
                          status="PASS" if ok else "FAIL"))
 
     seen = {r["metric"] for r in rows}
-    for key in ("write_failed", "SESSION_CAPACITY", "PCB_CAPACITY", "flow.runtime.capacity_misses"):
+    for key in ("write_failed", "SESSION_CAPACITY", "PCB_CAPACITY", "SOCKET_CAPACITY",
+                "no_stamp", "no_buffer", "tun.return_pressure.return_credit_sequence_exhausted",
+                "tun.capture_pause.pause_next_slot_busy", "flow.runtime.capacity_misses"):
         if key not in seen:
             bound(key, 0)
     if short in ("tcp64", "tcp1"):
@@ -471,6 +698,11 @@ def gates_for(name, pairs):
         if short == "tcp64":
             rows = [r for r in rows if r["metric"] != "credit_rate"]
             bound("credit_rate", .001, strict=True)
+        else:
+            bound("no_credit", 0)
+    elif name == "idle":
+        rows = [r for r in rows if r["metric"] != "idle_cpu_pct"]
+        bound("idle_cpu_pct", .2)
     elif short == "udp-unpaced":
         bound("pps", 35000, True)
         bound("mbps", 336, True)
@@ -478,6 +710,8 @@ def gates_for(name, pairs):
         bound("delivery", .99, True)
     elif short.startswith("tcp-new") or name.startswith("churn-"):
         bound("errors", 0)
+        if "p50_upper_us" not in seen:
+            bound("p50_upper_us", 30000)
         if "timeout_rate" not in seen:
             bound("timeout_rate", .01)
             bound("p99_upper_us", 150000)
@@ -489,7 +723,25 @@ def gates_for(name, pairs):
         if name == "tcp-new-eof":
             for key in ("errors", "timeouts"):
                 bound("eof_" + key, 0)
-            bound("eof_seen", 1, True)
+            bound("eof_seen", 1000, True)
+            bound("eof_cancelled", 0)
+            bound("ct_9_9", 1000, True)
+            bound("last_ack", 0)
+        if any(r.get("cancelled_at_deadline", 0) for r in b):
+            rows.append(dict(window=name, metric="deadline tail", limit="≤ 150 ms",
+                             status="FAIL" if any((r.get("max_cancel_age_ns") or 0) > 150000000
+                                                  for r in b) else "OPEN"))
+    if short in ("udp-12k", "udp-24k"):
+        bound("PACKET_CREDIT", 0)
+    if "burst" in name:
+        for gate in rows:
+            if gate["metric"].startswith("p99_") and len(pairs) < 100:
+                gate["status"] = "OPEN"
+    if name != "idle":
+        if all("payload_corruption" in r for r in b):
+            bound("payload_corruption", 0)
+        else:
+            rows.append(dict(window=name, metric="payload_corruption", limit="0", status="OPEN"))
     return rows
 
 

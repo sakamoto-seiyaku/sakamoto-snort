@@ -45,7 +45,7 @@ static err_t local_tcp_receive(void *opaque,struct tcp_pcb *pcb,struct pbuf *p,e
 {
   owner_session_t *s=opaque;local_tcp_t *c=s->local_tcp;
   if(error!=ERR_OK || s->closing || !s->owner->stats.running)return ERR_MEM;
-  if(!p) {c->eof=1;return ERR_OK;}
+  if(!p) {set_stage(s,INNER_FIN);c->eof=1;return ERR_OK;}
   if(p->tot_len>sizeof(c->input)-c->used)return ERR_MEM;
   if(pbuf_copy_partial(p,c->input+c->used,p->tot_len,0)!=p->tot_len)return ERR_MEM;
   if(!c->used)c->partial_deadline=now_ms()+10000;
@@ -110,6 +110,7 @@ static int local_tcp_step(owner_session_t *s)
       tcp_arg(s->pcb,NULL);tcp_recv(s->pcb,NULL);tcp_sent(s->pcb,NULL);
       close_session(s,"local_tcp_detached");
       retire_tcp(s);
+      free(s);
       return 0;
     }
   }

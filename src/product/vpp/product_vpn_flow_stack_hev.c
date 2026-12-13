@@ -209,6 +209,13 @@ product_vpn_flow_stack_step_result_t product_vpn_flow_stack_step(
   return (product_vpn_flow_stack_step_result_t){r.quanta, r.runnable, r.timeout_ms, r.stopped};
 }
 
+uint32_t product_vpn_flow_stack_notify_return_credit(product_vpn_flow_stack_t *stack,
+  uint64_t generation, uint32_t available)
+{
+  if (!stack || generation != stack->config.generation) return 0;
+  return hev_owner_notify_return_credit(stack->owner, generation, available);
+}
+
 void product_vpn_flow_stack_quiesce(product_vpn_flow_stack_t *stack)
 { if (stack) hev_owner_quiesce(stack->owner); }
 
@@ -253,6 +260,17 @@ product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
   COPY(session_reject_tcp); COPY(session_reject_udp); COPY(pcb_reject_tcp); COPY(pcb_reject_udp);
   COPY(step_session_visits); COPY(step_local_visits); COPY(step_closing_visits);
   COPY(tcp_return_deferrals);
+  COPY(tcp_credit_waits); COPY(tcp_credit_wakes); COPY(tcp_credit_wake_timeouts);
+  COPY(tcp_wait_sndbuf_zero_ns); COPY(tcp_wait_ring_full_ns);
+  COPY(tcp_credit_waiters_live); COPY(tcp_credit_waiters_peak);
+  COPY(tcp_fin_wait_1); COPY(tcp_fin_wait_2); COPY(tcp_close_wait);
+  for (unsigned i = 0; i < 9; ++i) {
+    COPY(session_stage_live[i]); COPY(session_stage_highwater[i]);
+  }
+  COPY(udp_fast_enqueued); COPY(udp_fast_discarded);
+  COPY(udp_bad_length); COPY(udp_bad_checksum);
+  COPY(udp_fast_pending); COPY(udp_fast_ready);
+  COPY(udp_fast_sparse_drains); COPY(udp_fast_bulk_drains);
   for (unsigned i = 0; i < 6; ++i) COPY(broker_wait_ms[i]);
   COPY(direct_sent); COPY(direct_received); COPY(broker_requested); COPY(broker_completed);
   COPY(udp_send_calls); COPY(udp_send_requested); COPY(udp_send_datagrams);

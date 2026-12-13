@@ -381,6 +381,12 @@ target_include_directories(sakamoto-product-vpn-return-credit-test PRIVATE src/p
 target_compile_options(sakamoto-product-vpn-return-credit-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(sakamoto-product-vpn-return-credit-test PRIVATE pthread)
 add_test(NAME sakamoto-product-vpn-return-credit-test COMMAND sakamoto-product-vpn-return-credit-test)
+add_executable(sakamoto-product-vpn-pending-slots-test
+  tests/host/product_vpn_pending_slots_test.c)
+target_include_directories(sakamoto-product-vpn-pending-slots-test PRIVATE src/product/vpp)
+target_compile_features(sakamoto-product-vpn-pending-slots-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-vpn-pending-slots-test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME sakamoto-product-vpn-pending-slots-test COMMAND sakamoto-product-vpn-pending-slots-test)
 add_executable(sakamoto-product-vpn-tun-write-test
   tests/host/product_vpn_tun_write_test.c)
 target_include_directories(sakamoto-product-vpn-tun-write-test PRIVATE src/product/vpp)

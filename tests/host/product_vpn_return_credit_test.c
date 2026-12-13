@@ -43,6 +43,51 @@ static void return_lineage(void)
   assert(product_vpn_return_stamp_empty(&ledger));
 }
 
+static void crossings(void)
+{
+  product_vpn_return_credit_t credit = {0};
+  assert(!product_vpn_return_credit_init(&credit, GENERATION, CAPACITY));
+  int recovered = 0;
+  for (unsigned i = 0; i < CAPACITY - 9; ++i)
+    assert(product_vpn_return_credit_take(&credit, GENERATION));
+  assert(product_vpn_return_credit_arm(&credit, GENERATION, 9, &recovered) == 9);
+  assert(!recovered && !credit.wake_armed);
+  assert(product_vpn_return_credit_take(&credit, GENERATION));
+  assert(!product_vpn_return_credit_arm(&credit, GENERATION - 1, 8, &recovered));
+  assert(!credit.wake_armed);
+  assert(product_vpn_return_credit_arm(&credit, GENERATION, 8, &recovered) == 8);
+  assert(!recovered && credit.wake_armed);
+  assert(product_vpn_return_credit_release_edge(&credit, GENERATION - 1) == -1);
+  for (unsigned available = 9; available <= 17; ++available)
+    assert(product_vpn_return_credit_release_edge(&credit, GENERATION) == (available == 16));
+  assert(!credit.wake_armed && !credit.recoveries);
+
+  /* Crossing before the exchange, after the owner's initial low sample. */
+  for (unsigned i = 0; i < 9; ++i) assert(product_vpn_return_credit_take(&credit, GENERATION));
+  uint32_t low = product_vpn_return_credit_available(&credit, GENERATION);
+  assert(low == 8);
+  for (unsigned i = 0; i < 8; ++i)
+    assert(!product_vpn_return_credit_release_edge(&credit, GENERATION));
+  assert(product_vpn_return_credit_arm(&credit, GENERATION, low, &recovered) == 16);
+  assert(recovered && !credit.wake_armed);
+
+  /* Crossing between the arm and its acquire recheck: only the origin posts. */
+  for (unsigned i = 0; i < 8; ++i) assert(product_vpn_return_credit_take(&credit, GENERATION));
+  __atomic_exchange_n(&credit.wake_armed, 1, __ATOMIC_ACQ_REL);
+  for (unsigned i = 0; i < 8; ++i)
+    assert(product_vpn_return_credit_release_edge(&credit, GENERATION) == (i == 7));
+  assert(product_vpn_return_credit_recheck(&credit, low, &recovered) == 16);
+  assert(!recovered && !credit.wake_armed);
+
+  /* Even an isolated 0 -> 1 before the arm cannot disappear. */
+  for (unsigned i = 0; i < 16; ++i) assert(product_vpn_return_credit_take(&credit, GENERATION));
+  assert(!product_vpn_return_credit_release_edge(&credit, GENERATION));
+  assert(product_vpn_return_credit_arm(&credit, GENERATION, 0, &recovered) == 1);
+  assert(recovered && !credit.wake_armed && credit.recoveries == 1);
+  while (product_vpn_return_credit_used(&credit))
+    assert(!product_vpn_return_credit_release_edge(&credit, GENERATION));
+}
+
 static void isolation(unsigned exhausted)
 {
   unsigned other = exhausted ^ 1;
@@ -54,6 +99,9 @@ static void isolation(unsigned exhausted)
   }
   assert(!product_vpn_return_credit_take(&credits[exhausted], GENERATION));
   assert(!product_vpn_return_credit_available(credit, GENERATION));
+  int recovered;
+  assert(!product_vpn_return_credit_arm(credit, GENERATION, 0, &recovered));
+  assert(!recovered && credit->wake_armed);
   assert(credit->peak == CAPACITY && credit->empty_transitions == edges + 1);
   assert(credit->recoveries == edges);
   assert(!product_vpn_return_credit_used(&credits[other]));
@@ -80,7 +128,13 @@ static void *producer(void *opaque)
   product_vpn_return_credit_t *credit = opaque;
   unsigned owner = (unsigned)(credit - credits);
   for (unsigned i = 0; i < ROUNDS; ++i) {
-    while (!product_vpn_return_credit_take(credit, GENERATION)) sched_yield();
+    while (!product_vpn_return_credit_take(credit, GENERATION)) {
+      int recovered;
+      product_vpn_return_credit_arm(credit, GENERATION, 0, &recovered);
+      if (recovered)
+        frame_posts[owner] += product_vpn_stack_publish(&pending[owner], i + 1);
+      sched_yield();
+    }
     assert(product_vpn_return_credit_used(credit) <= CAPACITY);
     if (!(i % 16))
       frame_posts[owner] += product_vpn_stack_publish(&pending[owner], i + 1);
@@ -93,14 +147,12 @@ static void *consumer(void *opaque)
 {
   (void)opaque;
   unsigned freed[2] = {0};
-  uint64_t recoveries[2] = {credits[0].recoveries, credits[1].recoveries};
   while (freed[0] < ROUNDS || freed[1] < ROUNDS) {
     for (unsigned owner = 0; owner < 2; ++owner) {
       if (freed[owner] < ROUNDS && product_vpn_return_credit_used(&credits[owner])) {
         int edge = product_vpn_return_credit_release_edge(&credits[owner], GENERATION);
         assert(edge == 0 || edge == 1);
         if (edge) {
-          ++recoveries[owner];
           credit_posts[owner] += product_vpn_stack_publish(&pending[owner], freed[owner] + 1);
         }
         ++freed[owner];
@@ -108,14 +160,13 @@ static void *consumer(void *opaque)
     }
     sched_yield();
   }
-  for (unsigned owner = 0; owner < 2; ++owner)
-    assert(recoveries[owner] == credits[owner].recoveries);
   return NULL;
 }
 
 int main(void)
 {
   return_lineage();
+  crossings();
   for (unsigned i = 0; i < 2; ++i) {
     assert(product_vpn_return_credit_init(&credits[i], 0, CAPACITY) == -1);
     assert(product_vpn_return_credit_init(&credits[i], GENERATION, 0) == -1);
@@ -139,6 +190,7 @@ int main(void)
     assert(credits[i].peak == CAPACITY && credits[i].empty_transitions == credits[i].recoveries);
     assert(!product_vpn_return_credit_init(&credits[i], GENERATION + 1, CAPACITY));
     assert(!credits[i].peak && !credits[i].empty_transitions && !credits[i].recoveries);
+    assert(!credits[i].wake_armed);
     assert(!product_vpn_return_credit_available(&credits[i], GENERATION));
     assert(product_vpn_return_credit_available(&credits[i], GENERATION + 1) == CAPACITY);
     assert(!product_vpn_return_credit_take(&credits[i], GENERATION));

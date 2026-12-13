@@ -165,6 +165,7 @@ static void stop(fixture_t *f)
   hev_owner_snapshot_t s = hev_owner_snapshot(f->owner);
   assert(s.stopped && !s.sessions && !s.input_packets && !s.input_pbufs && !s.pbufs && !s.sockets);
   assert(!s.udp_fast_pending && !s.udp_fast_ready && s.pool_allocations == s.pool_frees);
+  for (unsigned i = 0; i < 9; ++i) assert(!s.session_stage_live[i]);
   assert(!s.pcbs && s.pcb_allocations == s.pcb_frees && !s.lwip_heap_live);
   assert(!s.sessions_live && !s.listener_pcb_live && !s.udp_pcb_live && !s.udp_live);
   assert(!s.broker_pending && !s.step_session_visits);
@@ -201,7 +202,10 @@ static void setup(fixture_t *f, int family, unsigned mode)
   if (mode == 4) config.max_input_packets = 1;
   if (mode == 5) config.max_pbufs = 4;
   if (mode == 6) config.max_packet_bytes = 4096;
-  if (mode == 7) config.max_input_packets = 1024;
+  if (mode == 7) {
+    config.max_input_packets = 1024;
+    config.max_packet_bytes = 4096;
+  }
   if (mode == 8) {
     config.max_sessions = config.max_sockets = 64;
     config.max_pcbs = 66;
@@ -306,6 +310,50 @@ static void check_datagrams(int family)
   stop(&f);
 }
 
+/* One warm burst and one after idle. The latency bound is one owner
+ * dispatch, not a wall-clock threshold dependent on host scheduling. */
+static void check_sparse_fds(int family)
+{
+  fixture_t f;
+  setup(&f, family, 8);
+  for (unsigned i = 0; i < 16; ++i)
+    assert(inject(&f, 14000 + i, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  echo(&f, 16);
+  uint16_t peers[16];
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    if (pass) usleep(10000);
+    hev_owner_snapshot_t before = hev_owner_snapshot(f.owner);
+    for (unsigned i = 0; i < 16; ++i) {
+      uint8_t packet[49];
+      unsigned size = build_packet(&f, packet, 14000 + i, 1, i, 0);
+      hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+      assert(hev_owner_input_copy(f.owner, packet, size, &facts, f.generation) ==
+             HEV_OWNER_INPUT_ACCEPTED);
+    }
+    assert(hev_owner_snapshot(f.owner).udp_fast_ready == 16);
+    assert(hev_owner_step(f.owner, 1, 10000).quanta == 1);
+    hev_owner_snapshot_t after = hev_owner_snapshot(f.owner);
+    assert(!after.udp_fast_ready && !after.udp_fast_pending);
+    assert(after.udp_fast_sparse_drains == before.udp_fast_sparse_drains + 1);
+    assert(after.direct_sent == before.direct_sent + 16 && after.session_stage_live[3] == 16);
+    for (unsigned i = 0; i < 16; ++i) {
+      struct sockaddr_storage remote;
+      socklen_t len = sizeof(remote);
+      uint8_t byte;
+      assert(recvfrom(f.endpoint, &byte, 1, 0, (struct sockaddr *)&remote, &len) == 1);
+      assert(byte == i);
+      uint16_t port = family == 6 ? ((struct sockaddr_in6 *)&remote)->sin6_port
+                                  : ((struct sockaddr_in *)&remote)->sin_port;
+      if (pass) assert(peers[i] == port);
+      else {
+        for (unsigned j = 0; j < i; ++j) assert(peers[j] != port);
+        peers[i] = port;
+      }
+    }
+  }
+  stop(&f);
+}
+
 static void check_rotation(int family)
 {
   fixture_t f;
@@ -333,6 +381,7 @@ static void check_rotation(int family)
   }
   hev_owner_snapshot_t queued = hev_owner_snapshot(f.owner);
   assert(queued.udp_fast_pending == 256 && queued.udp_fast_ready == 64);
+  assert(queued.session_stage_live[3] == 64 && queued.session_stage_highwater[0] == 64);
   assert(queued.pool_allocations == before.pool_allocations);
   unsigned next[64] = {0};
   while (queued.input_packets) {
@@ -351,6 +400,27 @@ static void check_rotation(int family)
   for (unsigned i = 0; i < 64; ++i) assert(next[i] == 4);
   assert(recv(f.endpoint, packet, 1, 0) < 0 && errno == EAGAIN);
   assert(!queued.udp_fast_discarded && queued.udp_fast_enqueued == 256);
+  assert(queued.udp_fast_bulk_drains > before.udp_fast_bulk_drains);
+  stop(&f);
+}
+
+static void check_mixed_credits(int family)
+{
+  fixture_t f;
+  setup(&f, family, 7);
+  assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  echo(&f, 1);
+  uint8_t packet[4096];
+  unsigned n = build_packet(&f, packet, 12346, 2049, 55, 0);
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  assert(hev_owner_input_copy(f.owner, packet, n, &facts, f.generation) == HEV_OWNER_INPUT_ACCEPTED);
+  for (unsigned i = 0; i < 1022; ++i)
+    assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  hev_owner_snapshot_t s = hev_owner_snapshot(f.owner);
+  assert(s.pool_live == 2 && s.udp_fast_pending == 1022);
+  assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_NO_CAPACITY);
+  assert(hev_owner_input_copy(f.owner, packet, n, &facts, f.generation) == HEV_OWNER_INPUT_NO_CAPACITY);
+  assert(hev_owner_snapshot(f.owner).faults[HEV_OWNER_FAULT_PACKET_CREDIT] == 2);
   stop(&f);
 }
 
@@ -366,13 +436,16 @@ static void check_slab(int family)
   assert(full.input_peak == 1024 && full.udp_fast_pending == 1024 && !full.pool_live);
   assert(hev_owner_step(f.owner, 8, 10000).runnable);
   hev_owner_snapshot_t sent = hev_owner_snapshot(f.owner);
-  assert(sent.udp_fast_pending == 1008 && sent.direct_sent == full.direct_sent + 16);
+  unsigned batch = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE;
+  unsigned drained = (unsigned)(sent.direct_sent - full.direct_sent);
+  assert(drained >= batch && drained <= 128 && !(drained % batch));
+  assert(sent.udp_fast_pending == 1024 - drained && sent.udp_fast_bulk_drains == 1);
 #ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
-  assert(sent.udp_send_max == 16 && sent.udp_send_calls == full.udp_send_calls + 1);
+  assert(sent.udp_send_max == batch && sent.udp_send_calls == full.udp_send_calls + drained / batch);
 #else
-  assert(sent.udp_send_max == 1 && sent.udp_send_calls == full.udp_send_calls + 16);
+  assert(sent.udp_send_max == 1 && sent.udp_send_calls == full.udp_send_calls + drained);
 #endif
-  for (unsigned i = 0; i < 16; ++i) assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
+  for (unsigned i = 0; i < drained; ++i) assert(inject(&f, 12345, 10001) == HEV_OWNER_INPUT_ACCEPTED);
   assert(inject(&f, 12345, 10002) == HEV_OWNER_INPUT_FAILED);
   hev_owner_snapshot_t closed = hev_owner_snapshot(f.owner);
   assert(closed.udp_fast_discarded == 1024 && !closed.udp_fast_pending && !closed.udp_fast_ready);
@@ -385,6 +458,8 @@ int main(int argc, char **argv)
   int family = argc > 1 && !strcmp(argv[1], "ipv6") ? 6 : 4;
   check_datagrams(family);
   check_slab(family);
+  check_mixed_credits(family);
+  check_sparse_fds(family);
   check_rotation(family);
   const hev_owner_fault_t reasons[] = {HEV_OWNER_FAULT_NONE,
     HEV_OWNER_FAULT_SESSION_CAPACITY, HEV_OWNER_FAULT_PCB_CAPACITY,

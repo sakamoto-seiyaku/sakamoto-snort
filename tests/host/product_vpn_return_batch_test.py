@@ -74,7 +74,7 @@ typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;} vlib_
 #if TEST_TCP_BATCH
 #define SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT 1
 #endif
-typedef struct {u64 token;u32 buffer;u8 active;} tun_pending_t;
+#include "product_vpn_pending_slots.h"
 typedef struct {u32 file;int fd;} tun_control_t;
 """
 prefix += graph_header[graph_header.index("#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE"):
@@ -99,7 +99,9 @@ static unsigned graph_reject,credit_wakes,stops,quiesces;
 static f64 return_hold_until[PRODUCT_VPN_RETURN_WORKERS];
 static void product_vpn_flow_stack_driver_return_recovered(u32 owner,u64 generation){
  assert(generation==tun.generation && owner<owners);
- assert(product_vpn_return_credit_available(&returns[owner].credit,generation)==1);
+ u32 room=product_vpn_return_credit_available(&returns[owner].credit,generation);
+ assert(room==1 || room==16);
+ assert(!returns[owner].credit.wake_armed);
  ++credit_wakes;
 }
 static void tun_pause_reads(vlib_main_t *vm,tun_pause_t why){assert(vm && why==TUN_PAUSE_STOP);}
@@ -167,7 +169,8 @@ void product_root_dns_vpn_reply_freed(vlib_main_t *vm,u32 index,
 }
 """
 production = "\n".join(function(name) for name in (
-    "return_sequence_limit", "return_token_owner", "return_token_make", "product_vpn_tun_return_available",
+    "return_sequence_limit", "return_token_owner", "return_token_make", "tun_return_room",
+    "product_vpn_tun_return_peek", "product_vpn_tun_return_available", "tun_release_credit",
     "product_vpn_tun_submit_return", "product_vpn_tun_complete_from_graph",
     "product_vpn_tun_return_freed", "tun_stop"))
 suffix = r"""
@@ -179,7 +182,7 @@ static void reset(void){
  memset(live,0,sizeof(live));memset(freed,0,sizeof(freed));
  allocated=alloc_fail=next_calls=fallback_calls=scheduled=callback_active=graph_runs=graph_reject=0;
  credit_wakes=stops=quiesces=0;tun.vm=&owner_vm;tun.tun_file=~0U;
- tun.generation=7041;tun.origin_worker=owners;tun.tun_fd=19;tun.enabled=1;accepting=1;
+ tun.generation=7041;tun.capture.generation=tun.generation;tun.origin_worker=owners;tun.tun_fd=19;tun.enabled=1;accepting=1;
  for(unsigned i=0;i<owners;i++){
   assert(!product_vpn_return_credit_init(&returns[i].credit,tun.generation,128));
   returns[i].stamps.generation=tun.generation;
@@ -259,6 +262,55 @@ static void rejection_paths(void){
  reset();owner_vm.thread_index=owners+1;
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED && !allocated);owner_vm.thread_index=1;
 }
+static void early_recovery(void){
+ reset();
+ returns[0].credit.capacity=32;
+ for(unsigned i=0;i<24;i++)assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(product_vpn_tun_return_peek(0,tun.generation)==8 && !returns[0].credit.wake_armed);
+ assert(product_vpn_tun_return_available(0,tun.generation)==8 && returns[0].credit.wake_armed);
+ vlib_main_t io={owners+1};
+ for(unsigned i=0;i<24;i++){
+  u32 index=publication_order[23-i];
+  product_packet_completion_frame_t c={.obligation=obligations[index],.producer_thread=1,
+    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
+    .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+  assert(product_vpn_tun_complete_from_graph(&io,index,&c));
+  vlib_buffer_free(&io,&index,1);
+  uint64_t lineage;
+  assert(product_vpn_return_stamp_lookup(&returns[0].stamps,tun.generation,c.obligation.token,&lineage));
+  assert(product_vpn_return_credit_used(&returns[0].credit)==24-i);
+  product_vpn_tun_return_freed(&io,index,&c);
+  assert(!product_vpn_return_stamp_lookup(&returns[0].stamps,tun.generation,c.obligation.token,&lineage));
+  assert(credit_wakes==(i>=7));
+ }
+ assert(!returns[0].credit.recoveries && product_vpn_return_stamp_empty(&returns[0].stamps));
+ assert(tun_stop()==0 && stops==1);
+}
+static void stop_with_original(void){
+ reset();
+ vlib_main_t io={owners+1};
+ u32 index=allocated++;
+ live[index]=1;
+ ++scheduled;
+ u64 token=product_vpn_pending_next(&tun.capture);
+ product_vpn_pending_commit(&tun.capture,token,index);
+ product_packet_completion_frame_t c={
+  .obligation={.token=token,.queue_generation=tun.generation,
+    .kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN,.origin_worker=owners},
+  .producer_thread=1,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
+  .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+ tun.original_hold_until=1;return_hold_until[0]=1;
+ assert(tun_stop()==1 && tun.draining && !tun.original_hold_until && !quiesces);
+ assert(!product_vpn_tun_complete_from_graph(&io,index+1,&c));
+ assert(!product_vpn_tun_complete_from_graph(&owner_vm,index,&c));
+ assert(tun.capture.count==1 && tun_stop()==1 && !quiesces);
+ assert(product_vpn_tun_complete_from_graph(&io,index,&c));
+ assert(!product_vpn_tun_complete_from_graph(&io,index,&c));
+ vlib_buffer_free(&io,&index,1);
+ product_vpn_tun_return_freed(&io,index,&c);
+ assert(tun_stop()==0 && quiesces==1 && stops==1 && !return_hold_until[0]);
+ assert(!tun.capture.count && !product_packet_graph_buffer_debt() && !product_packet_graph_obligation_debt());
+}
 static void stop_with_returns(void){
  reset();
  returns[0].credit.capacity=32;
@@ -273,6 +325,8 @@ static void stop_with_returns(void){
   }
   assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
  }
+ assert(!product_vpn_tun_return_peek(0,tun.generation) && !returns[0].credit.wake_armed);
+ assert(!product_vpn_tun_return_available(0,tun.generation) && returns[0].credit.wake_armed);
  assert(tun_stop()==1 && tun.draining && tun.graph_quiesced && !stops);
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED && allocated==33);
  vlib_main_t io={owners+1};
@@ -331,7 +385,7 @@ static void mixed_completion(u32 producing_owner){
 }
 int main(void){
  for(owners=1;owners<=3;owners+=2){
-  owner_vm.thread_index=1;rejection_paths();stop_with_returns();
+  owner_vm.thread_index=1;rejection_paths();early_recovery();stop_with_original();stop_with_returns();
   for(u32 owner=0;owner<owners;owner++)mixed_completion(owner);
  }
  printf("PASS actual TUN return TCP=%u: N1/N3 all owners, native-next selection and NULL fallback, callback-before-graph, single multi-span packet copy, reject/free/stamp/credit conservation, mixed policy/runtime/write/short/EAGAIN completion\n",TEST_TCP_BATCH);

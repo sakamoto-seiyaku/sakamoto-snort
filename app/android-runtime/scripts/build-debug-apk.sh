@@ -33,6 +33,11 @@ policy_qualification_counters="${SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS:
 build_args=()
 for arg in "$@"; do
   case "$arg" in
+    -DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES=*) SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES="${arg#*=}" ;;
+    -DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS=*) SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS="${arg#*=}" ;;
+    -DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING=*) SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING="${arg#*=}" ;;
+    -DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE=*) SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE="${arg#*=}" ;;
+    -DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE=*) SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE="${arg#*=}" ;;
     -DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT="${arg#*=}" ;;
     -DSAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT="${arg#*=}" ;;
     -DSAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT="${arg#*=}" ;;
@@ -72,8 +77,37 @@ if [[ "$vpn_tcp_buffer_experiment" != ON && "$vpn_tcp_buffer_experiment" != OFF 
   echo "SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT must be ON or OFF" >&2
   exit 2
 fi
+vpn_tcp_window_bytes="${SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES-131072}"
+case "$vpn_tcp_window_bytes" in
+  131072|262144) ;;
+  *) echo "SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES must be 131072|262144" >&2; exit 2 ;;
+esac
+vpn_tcp_commit_mss="${SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS-4}"
+case "$vpn_tcp_commit_mss" in
+  1|2|4|8) ;;
+  *) echo "SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS must be 1|2|4|8" >&2; exit 2 ;;
+esac
+vpn_tcp_credit_pacing="${SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING-1}"
+case "$vpn_tcp_credit_pacing" in
+  0|1) ;;
+  *) echo "SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING must be 0|1" >&2; exit 2 ;;
+esac
+vpn_reactor_cadence="${SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE-0}"
+case "$vpn_reactor_cadence" in
+  0|1|4) ;;
+  *) echo "SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE must be 0|1|4" >&2; exit 2 ;;
+esac
+vpn_udp_batch_size="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE-16}"
+case "$vpn_udp_batch_size" in
+  16|32) ;;
+  *) echo "SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE must be 16|32" >&2; exit 2 ;;
+esac
+if [[ "$vpn_tcp_buffer_experiment" == OFF && "$vpn_tcp_window_bytes" != 131072 ]]; then
+  echo "256 KiB requires SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=ON" >&2
+  exit 2
+fi
 vpn_tcp_buffer_bytes=32768
-if [[ "$vpn_tcp_buffer_experiment" == ON ]]; then vpn_tcp_buffer_bytes=131072; fi
+if [[ "$vpn_tcp_buffer_experiment" == ON ]]; then vpn_tcp_buffer_bytes=$vpn_tcp_window_bytes; fi
 vpn_tcp_progress_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT-OFF}"
 if [[ "$vpn_tcp_progress_experiment" != ON && "$vpn_tcp_progress_experiment" != OFF ]]; then
   echo "SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT must be ON or OFF" >&2
@@ -128,6 +162,12 @@ usage() {
 usage: build-debug-apk.sh [--dry-run|--stage-only|--apk-only|--check-java]
 
   [-DSAKAMOTO_PRODUCT_VPN_{UDP_BATCH,TCP_PROGRESS,TCP_BATCH}_EXPERIMENT=ON|OFF]
+
+  [-DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES=131072|262144]
+  [-DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS=1|2|4|8]
+  [-DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING=0|1]
+  [-DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE=0|1|4]
+  [-DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE=16|32]
 
 Required production VAPI inputs:
   SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR
@@ -642,6 +682,11 @@ build_native_stage() {
     "vpn_udp_batch=$vpn_udp_batch_experiment" \
     "vpn_tcp_batch=$vpn_tcp_batch_experiment" \
     "vpn_tcp_progress=$vpn_tcp_progress_experiment" \
+    "vpn_tcp_window_bytes=$vpn_tcp_window_bytes" \
+    "vpn_tcp_commit_mss=$vpn_tcp_commit_mss" \
+    "vpn_tcp_credit_pacing=$vpn_tcp_credit_pacing" \
+    "vpn_reactor_cadence=$vpn_reactor_cadence" \
+    "vpn_udp_batch_size=$vpn_udp_batch_size" \
     "vpn_tcp_buffer=$vpn_tcp_buffer_experiment" \
     "vpn_large_segment=$vpn_large_segment_experiment" \
     "vpn_tun_mtu=$vpn_tun_mtu" \
@@ -707,6 +752,11 @@ build_native_stage() {
     "-DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=$vpn_udp_batch_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT=$vpn_tcp_batch_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=$vpn_tcp_progress_experiment"
+    "-DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES=$vpn_tcp_window_bytes"
+    "-DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS=$vpn_tcp_commit_mss"
+    "-DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING=$vpn_tcp_credit_pacing"
+    "-DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE=$vpn_reactor_cadence"
+    "-DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE=$vpn_udp_batch_size"
     "-DSAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=$vpn_tcp_buffer_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT=$vpn_large_segment_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_TUN_MTU=$vpn_tun_mtu"
@@ -725,8 +775,19 @@ build_native_stage() {
   local setting expected
   # Check the effective HEV options after Ninja's possible auto-reconfigure.
   for setting in "UDP_BATCH=$vpn_udp_batch_experiment" "TCP_BATCH=$vpn_tcp_batch_experiment" \
-                 "TCP_PROGRESS=$vpn_tcp_progress_experiment"; do
+                 "TCP_PROGRESS=$vpn_tcp_progress_experiment" "TCP_BUFFER=$vpn_tcp_buffer_experiment"; do
     expected="SAKAMOTO_PRODUCT_VPN_${setting%=*}_EXPERIMENT:BOOL=${setting#*=}"
+    if ! grep -Fxq "$expected" "$plugin_build/CMakeCache.txt"; then
+      echo "HEV cache does not match requested $expected" >&2
+      exit 2
+    fi
+  done
+  for setting in "TCP_WINDOW_BYTES=$vpn_tcp_window_bytes" \
+                 "TCP_COMMIT_MSS=$vpn_tcp_commit_mss" \
+                 "TCP_CREDIT_PACING=$vpn_tcp_credit_pacing" \
+                 "REACTOR_CADENCE=$vpn_reactor_cadence" \
+                 "UDP_BATCH_SIZE=$vpn_udp_batch_size"; do
+    expected="SAKAMOTO_PRODUCT_VPN_${setting%=*}:STRING=${setting#*=}"
     if ! grep -Fxq "$expected" "$plugin_build/CMakeCache.txt"; then
       echo "HEV cache does not match requested $expected" >&2
       exit 2
@@ -950,6 +1011,10 @@ rootBatchExperiment=$root_batch_experiment
 vpnUdpBatchExperiment=$vpn_udp_batch_experiment
 vpnTcpBatchExperiment=$vpn_tcp_batch_experiment
 vpnTcpProgressExperiment=$vpn_tcp_progress_experiment
+vpnTcpCommitMss=$vpn_tcp_commit_mss
+vpnTcpCreditPacing=$vpn_tcp_credit_pacing
+vpnReactorCadence=$vpn_reactor_cadence
+vpnUdpBatchSize=$vpn_udp_batch_size
 vpnTcpBufferExperiment=$vpn_tcp_buffer_experiment
 vpnTcpBufferBytes=$vpn_tcp_buffer_bytes
 vpnLargeSegmentExperiment=$vpn_large_segment_experiment
@@ -1042,6 +1107,10 @@ PY
   echo "vpnUdpBatchExperiment=$vpn_udp_batch_experiment"
   echo "vpnTcpBatchExperiment=$vpn_tcp_batch_experiment"
   echo "vpnTcpProgressExperiment=$vpn_tcp_progress_experiment"
+  echo "vpnTcpCommitMss=$vpn_tcp_commit_mss"
+  echo "vpnTcpCreditPacing=$vpn_tcp_credit_pacing"
+  echo "vpnReactorCadence=$vpn_reactor_cadence"
+  echo "vpnUdpBatchSize=$vpn_udp_batch_size"
   echo "vpnTcpBufferExperiment=$vpn_tcp_buffer_experiment"
   echo "vpnTcpBufferBytes=$vpn_tcp_buffer_bytes"
   echo "vpnLargeSegmentExperiment=$vpn_large_segment_experiment"
@@ -1193,6 +1262,14 @@ build_apk_only() {
   staged_vpn_udp_batch="$(strict_manifest_value "$product_manifest" vpnUdpBatchExperiment)"
   staged_vpn_tcp_batch="$(strict_manifest_value "$product_manifest" vpnTcpBatchExperiment)"
   staged_vpn_tcp_progress="$(strict_manifest_value "$product_manifest" vpnTcpProgressExperiment)"
+  local staged_vpn_tcp_commit_mss
+  staged_vpn_tcp_commit_mss="$(strict_manifest_value "$product_manifest" vpnTcpCommitMss)"
+  local staged_vpn_tcp_credit_pacing
+  staged_vpn_tcp_credit_pacing="$(strict_manifest_value "$product_manifest" vpnTcpCreditPacing)"
+  local staged_vpn_reactor_cadence
+  staged_vpn_reactor_cadence="$(strict_manifest_value "$product_manifest" vpnReactorCadence)"
+  local staged_vpn_udp_batch_size
+  staged_vpn_udp_batch_size="$(strict_manifest_value "$product_manifest" vpnUdpBatchSize)"
   # Missing buffer fields describe the legacy 32 KiB payload, even though new
   # builds default to ON. Keep that identity so apk-only rejects stale stages.
   local staged_vpn_tcp_buffer staged_vpn_tcp_buffer_bytes
@@ -1223,6 +1300,10 @@ build_apk_only() {
      "$staged_vpn_udp_batch" == "$vpn_udp_batch_experiment" &&
      "$staged_vpn_tcp_batch" == "$vpn_tcp_batch_experiment" &&
      "$staged_vpn_tcp_progress" == "$vpn_tcp_progress_experiment" &&
+     "$staged_vpn_tcp_commit_mss" == "$vpn_tcp_commit_mss" &&
+     "$staged_vpn_tcp_credit_pacing" == "$vpn_tcp_credit_pacing" &&
+     "$staged_vpn_reactor_cadence" == "$vpn_reactor_cadence" &&
+     "$staged_vpn_udp_batch_size" == "$vpn_udp_batch_size" &&
      "$staged_vpn_tcp_buffer" == "$vpn_tcp_buffer_experiment" &&
      "$staged_vpn_tcp_buffer_bytes" == "$vpn_tcp_buffer_bytes" &&
      "$staged_vpn_large_segment" == "$vpn_large_segment_experiment" &&

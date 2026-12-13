@@ -87,8 +87,10 @@ public final class WorkerCpuPlacement {
                 + "\n  ordered-workers " + encode() + "\n}\n\n";
     }
 
-    /** VPN requires a separate, explicit I/O binding after the owner CPUs. */
+    /** Owners may share CPUs, but VPN needs one more worker and a distinct I/O CPU. */
     public int parseTunIoCpuId(String value) {
+        if (ownerCount > VPN_MAX_OWNER_COUNT)
+            throw new IllegalArgumentException("VPN requires a pinned VPP worker slot for TUN I/O");
         if (value == null || !value.matches("[0-9]{1,10}"))
             throw new IllegalArgumentException("tunIoCpuId requires one decimal CPU ID");
         long parsed = Long.parseLong(value);
@@ -101,8 +103,6 @@ public final class WorkerCpuPlacement {
     }
 
     public String vpnStartupConfig(String tunIoCpuId) {
-        if (ownerCount > VPN_MAX_OWNER_COUNT)
-            throw new IllegalArgumentException("VPN requires a pinned VPP worker slot for TUN I/O");
         int cpu = parseTunIoCpuId(tunIoCpuId);
         return "cpu {\n  main-core 0\n  workers " + (ownerCount + 1)
                 + "\n  ordered-workers " + encode() + "," + cpu + "\n}\n\n";

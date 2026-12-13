@@ -11,7 +11,25 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+static int interrupt_batch;
+
+/* A single interrupted fast syscall exceeds the entire step budget. All
+ * other sends use the kernel, including the partial and EAGAIN paths. */
+int sendmmsg(int fd, struct mmsghdr *messages, unsigned count, int flags)
+{
+  if (interrupt_batch) {
+    interrupt_batch = 0;
+    usleep(3000);
+    errno = EINTR;
+    return -1;
+  }
+  return (int)syscall(SYS_sendmmsg, fd, messages, count, flags);
+}
+#endif
 
 /* Actual HEV owner/session/lwIP and UDP endpoint. Broker is deliberately a
  * request recorder: no Android bind/protect or VPP delivery claim. */
@@ -138,7 +156,8 @@ static void check_pressure(hev_owner_config_t config, uint16_t port,
 {
   fixture_t f = {.pressure = 1};
   config.opaque = &f;
-  config.max_input_packets = 16;
+  const unsigned batch = SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE;
+  config.max_input_packets = batch + 4;
   config.max_packet_bytes = 4096;
   hev_owner_t *owner = hev_owner_create(&config);
   assert(owner && inject(owner, port, 10001, 1) == HEV_OWNER_INPUT_ACCEPTED);
@@ -152,18 +171,29 @@ static void check_pressure(hev_owner_config_t config, uint16_t port,
   assert(filled > 2 && filled < 4096 && errno == EAGAIN);
   for (unsigned i = 0; i < 2; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 'x');
   hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
-  for (unsigned i = 0; i < 8; ++i)
+  for (unsigned i = 0; i < batch; ++i)
     assert(datagram(owner, port, &facts, i) == HEV_OWNER_INPUT_ACCEPTED);
+#ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
+  uint64_t polls = hev_owner_snapshot(owner).scheduler_io_polls;
+  interrupt_batch = 1;
+  assert(hev_owner_step(owner, 4, 1000).runnable);
+  hev_owner_snapshot_t interrupted = hev_owner_snapshot(owner);
+  assert(!interrupt_batch && interrupted.udp_fast_pending == batch && interrupted.direct_sent == 1);
+  assert(interrupted.udp_fast_ready == 1 && interrupted.scheduler_io_polls == polls);
+#endif
   step(owner);
   hev_owner_snapshot_t s = hev_owner_snapshot(owner);
-  assert(s.udp_fast_pending == 6 && s.input_packets == 6 && s.direct_sent == 3);
+  assert(s.udp_fast_pending == batch - 2 && s.input_packets == batch - 2 && s.direct_sent == 3);
 #ifdef SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
-  assert(s.udp_send_partial == 1 && s.udp_send_requested == 9 && s.udp_fast_ready == 1);
-  step(owner); /* Remaining six now hit EAGAIN. */
+  assert(s.udp_send_partial == 1 && s.udp_send_requested == 1 + 2 * batch && s.udp_fast_ready == 1);
+  step(owner); /* Remaining prefix now hits EAGAIN. */
+  const unsigned blocked = 2; /* EINTR and EAGAIN */
+#else
+  const unsigned blocked = 1;
 #endif
   s = hev_owner_snapshot(owner);
-  assert(s.udp_send_blocked == 1 && s.udp_fast_pending == 6 && !s.udp_fast_ready);
-  assert(datagram(owner, port, &facts, 8) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(s.udp_send_blocked == blocked && s.udp_fast_pending == batch - 2 && !s.udp_fast_ready);
+  assert(datagram(owner, port, &facts, batch) == HEV_OWNER_INPUT_ACCEPTED);
   /* Even though the legacy callback wakes the task, neither this large
    * datagram nor its small follower may overtake the blocked prefix. */
   uint8_t large[28 + 2049] = {
@@ -184,14 +214,15 @@ static void check_pressure(hev_owner_config_t config, uint16_t port,
   assert(poll(&ready, 1, 1000) == 1);
   assert(hev_owner_step(owner, 4, 10000).runnable);
   step(owner);
-  for (unsigned i = 2; i <= 8; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == i);
+  for (unsigned i = 2; i <= batch; ++i) assert(recv(f.peer, &byte, 1, 0) == 1 && byte == i);
   assert(recv(f.peer, large, sizeof(large), 0) == 2049);
   for (unsigned i = 0; i < 2049; ++i) assert(large[i] == 9);
   assert(recv(f.peer, &byte, 1, 0) == 1 && byte == 10);
   assert(recv(f.peer, &byte, 1, 0) == -1 && errno == EAGAIN);
   s = hev_owner_snapshot(owner);
   assert(!s.udp_fast_pending && !s.input_packets && !s.udp_fast_discarded);
-  assert(s.udp_fast_enqueued == 9 && s.udp_send_datagrams == 12 && s.direct_sent == 12);
+  assert(s.udp_fast_enqueued == batch + 1 && s.udp_send_datagrams == batch + 4 &&
+         s.direct_sent == batch + 4);
   assert(!s.fault_count && !s.pool_live);
   hev_owner_quiesce(owner);
   step(owner);
@@ -255,6 +286,7 @@ int main(void)
   assert(f.requests == 1 && !hev_owner_snapshot(owner).direct_sent);
   hev_owner_snapshot_t pending = hev_owner_snapshot(owner);
   assert(pending.broker_pending == 1 && pending.broker_peak == 1);
+  assert(pending.session_stage_live[1] == 1 && pending.session_stage_highwater[0] == 1);
   assert(hev_owner_broker_complete(owner, 8, f.session, 1, &binding) == -1);
   assert(hev_owner_snapshot(owner).broker_pending == 1);
   uint64_t first = f.session;
@@ -266,6 +298,7 @@ int main(void)
    * it before task cleanup. */
   assert(inject(owner, port, 10002, 1) == HEV_OWNER_INPUT_FAILED);
   assert(f.conflicts == 1 && !hev_owner_snapshot(owner).broker_pending);
+  assert(hev_owner_snapshot(owner).session_stage_live[7] == 1);
   assert(inject(owner, port, 10002, 1) == HEV_OWNER_INPUT_FAILED);
   assert(hev_owner_broker_complete(owner, 7, first, 1, &binding) == -1);
   step(owner);

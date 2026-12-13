@@ -5,6 +5,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+enum {
+  PRODUCT_VPN_RETURN_LOW_WATERMARK = 8,
+  PRODUCT_VPN_RETURN_RECOVERY_WATERMARK = 16,
+};
+
 /* One ledger per generating worker, fixed for a drained runtime generation.
  * Only that worker takes credits. The current native buffer holder returns
  * one credit AFTER freeing its storage (including pre-accept failures).
@@ -16,6 +21,7 @@ typedef struct {
   uint32_t capacity;
   uint32_t in_use;
   uint32_t peak;
+  uint32_t wake_armed;
   uint64_t empty_transitions;
   uint64_t recoveries;
 } product_vpn_return_credit_t;
@@ -42,6 +48,7 @@ static inline int product_vpn_return_credit_init(
   credit->generation = generation;
   credit->capacity = capacity;
   credit->peak = 0;
+  __atomic_store_n(&credit->wake_armed, 0, __ATOMIC_RELAXED);
   credit->empty_transitions = credit->recoveries = 0;
   return 0;
 }
@@ -58,8 +65,41 @@ static inline int product_vpn_return_credit_take(
   return 1;
 }
 
-/* -1 stale, 0 ordinary release, 1 first room after exhaustion. Do not
- * infer this edge from a later load: the producer can refill immediately. */
+static inline uint32_t product_vpn_return_recovery_watermark(
+  const product_vpn_return_credit_t *credit)
+{
+  return credit->capacity < PRODUCT_VPN_RETURN_RECOVERY_WATERMARK
+    ? credit->capacity : PRODUCT_VPN_RETURN_RECOVERY_WATERMARK;
+}
+
+/* Pair the two RMWs even when no arm was present. A release ordered before
+ * the arm is visible on recheck; a later release owns the notification if
+ * it wins the exchange. Only the producer can reduce available capacity. */
+static inline uint32_t product_vpn_return_credit_recheck(
+  product_vpn_return_credit_t *credit, uint32_t observed, int *recovered)
+{
+  uint32_t available = credit->capacity - product_vpn_return_credit_used(credit);
+  *recovered = 0;
+  if (available >= product_vpn_return_recovery_watermark(credit) ||
+      (!observed && available))
+    *recovered = __atomic_exchange_n(&credit->wake_armed, 0, __ATOMIC_ACQ_REL);
+  return available;
+}
+
+static inline uint32_t product_vpn_return_credit_arm(
+  product_vpn_return_credit_t *credit, uint64_t generation, uint32_t observed,
+  int *recovered)
+{
+  *recovered = 0;
+  if (!generation || generation != credit->generation) return 0;
+  if (observed > PRODUCT_VPN_RETURN_LOW_WATERMARK ||
+      observed == credit->capacity) return observed;
+  __atomic_exchange_n(&credit->wake_armed, 1, __ATOMIC_ACQ_REL);
+  return product_vpn_return_credit_recheck(credit, observed, recovered);
+}
+
+/* -1 stale, 0 ordinary release, 1 consumed an owner arm. The legacy
+ * recoveries counter still measures exactly the 0 -> 1 capacity edge. */
 static inline int product_vpn_return_credit_release_edge(
   product_vpn_return_credit_t *credit, uint64_t generation)
 {
@@ -67,9 +107,19 @@ static inline int product_vpn_return_credit_release_edge(
   uint32_t previous = __atomic_fetch_sub(&credit->in_use, 1, __ATOMIC_RELEASE);
   if (!previous) abort();
   /* Either the origin or a producer rolling back admission can free. */
-  if (previous != credit->capacity) return 0;
-  __atomic_fetch_add(&credit->recoveries, 1, __ATOMIC_RELAXED);
-  return 1;
+  if (previous == credit->capacity)
+    __atomic_fetch_add(&credit->recoveries, 1, __ATOMIC_RELAXED);
+  else {
+    uint32_t available = credit->capacity - previous + 1;
+    uint32_t watermark = product_vpn_return_recovery_watermark(credit);
+    if (available < watermark) return 0;
+    /* The crossing itself always exchanges, even when unarmed. Above
+     * it the arm/recheck already observes that crossing, so the common
+     * uncongested release need not write the owner's cache line again. */
+    if (available > watermark && !__atomic_load_n(&credit->wake_armed, __ATOMIC_ACQUIRE))
+      return 0;
+  }
+  return __atomic_exchange_n(&credit->wake_armed, 0, __ATOMIC_ACQ_REL);
 }
 
 static inline int product_vpn_return_credit_release(

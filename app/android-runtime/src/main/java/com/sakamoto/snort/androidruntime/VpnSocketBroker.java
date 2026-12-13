@@ -7,44 +7,96 @@ import android.os.ParcelFileDescriptor;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import java.io.Closeable;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
-/** Generation-scoped Android socket authorization. No packet bytes, HEV
- * scheduler or transport session execute in this process/thread. */
+/** Generation-scoped Android socket authorization. Only the native owner
+ * applies replies to sessions. The broker never sees packet bytes. */
 final class VpnSocketBroker implements AutoCloseable {
     private static final String TAG = "SakamotoSocketBroker";
     private static final int MAGIC = 0x53323337;
-    // Android's public OsConstants omits these flags. Values are the Bionic
-    // sys/socket.h ABI, verified against the pinned Android/NDK headers.
+    // Public OsConstants omits these Bionic sys/socket.h flags.
     private static final int MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000;
-    private final LocalSocket channel;
-    private final VpnService service;
-    private final Object authorizationLock = new Object();
-    private final Exchange exchange = new Exchange(VpnSocketBroker::closeReceived, this::sendControl);
-    private UnderlayNetworkTracker.Underlay underlay;
-    private final long generation;
-    private final int ownerIndex;
-    private final Runnable failure;
-    private final boolean unknownContext;
-    private final Thread thread;
-    private volatile boolean stopping;
-    private final java.util.concurrent.atomic.AtomicBoolean failureDelivered =
-            new java.util.concurrent.atomic.AtomicBoolean();
+    static final int QUEUE_CAPACITY = 32;
 
-    private VpnSocketBroker(LocalSocket channel, VpnService service,
-                            long generation, int ownerIndex,
-                            boolean unknownContext, Runnable failure) {
-        this.channel = channel;
-        this.service = service;
-        this.generation = generation;
-        this.ownerIndex = ownerIndex;
-        this.failure = failure;
-        this.unknownContext = unknownContext;
-        this.thread = new Thread(this::run, "sakamoto-vpn-socket-broker-" + ownerIndex);
+    interface Startup {
+        int brokerConcurrency();
+        boolean brokerTiming();
+    }
+
+    interface Descriptor extends Closeable {
+        boolean protect(int diagnostic);
+        void bind(UnderlayNetworkTracker.Underlay binding, int diagnostic) throws IOException;
+    }
+
+    interface Sender { void send(byte[] packet) throws IOException; }
+
+    /** The only platform operations replaced by the host ordering tests. */
+    interface Endpoint extends Sender {
+        int read(byte[] packet) throws IOException;
+        FileDescriptor[] received() throws IOException;
+        Descriptor dup(FileDescriptor fd) throws IOException;
+        void release(FileDescriptor[] fds) throws IOException;
+        void shutdown();
+    }
+
+    private static final class AndroidEndpoint implements Endpoint {
+        private final LocalSocket channel;
+        private final VpnService service;
+        private final InputStream input;
+
+        AndroidEndpoint(LocalSocket channel, VpnService service) throws IOException {
+            this.channel = channel;
+            this.service = service;
+            input = channel.getInputStream();
+        }
+
+        public int read(byte[] packet) throws IOException { return input.read(packet); }
+        public FileDescriptor[] received() throws IOException {
+            return channel.getAncillaryFileDescriptors();
+        }
+
+        public Descriptor dup(FileDescriptor fd) throws IOException {
+            return new Descriptor() {
+                private final ParcelFileDescriptor descriptor = ParcelFileDescriptor.dup(fd);
+                public boolean protect(int diagnostic) {
+                    return service.protect(diagnostic == 2 ? -1 : descriptor.getFd());
+                }
+                public void bind(UnderlayNetworkTracker.Underlay binding, int diagnostic)
+                        throws IOException {
+                    if (diagnostic == 3) binding.network.bindSocket(new FileDescriptor());
+                    else binding.network.bindSocket(descriptor.getFileDescriptor());
+                }
+                public void close() throws IOException { descriptor.close(); }
+            };
+        }
+
+        public void release(FileDescriptor[] fds) throws IOException { closeReceived(fds); }
+
+        public void send(byte[] data) throws IOException {
+            // No blocking write under the commit lock. A lost invalidation is fatal.
+            try {
+                int sent = Os.sendto(channel.getFileDescriptor(), data, 0, data.length,
+                        MSG_DONTWAIT | MSG_NOSIGNAL, null, 0);
+                if (sent != data.length) throw new IOException("short broker control write");
+            } catch (ErrnoException error) {
+                throw new IOException("broker control send failed", error);
+            }
+        }
+
+        public void shutdown() {
+            // close alone cannot wake a blocking recvmsg holding a socket reference.
+            try { channel.shutdownInput(); } catch (IOException ignored) { }
+            try { channel.shutdownOutput(); } catch (IOException ignored) { }
+            try { channel.close(); } catch (IOException ignored) { }
+        }
     }
 
     static VpnSocketBroker start(VpnService service, String runtimePath,
@@ -70,10 +122,16 @@ final class VpnSocketBroker implements AutoCloseable {
             if (length != 4 || (unexpected != null && unexpected.length != 0)
                     || ByteBuffer.wrap(response).order(ByteOrder.BIG_ENDIAN).getInt() != 0)
                 throw new IOException("native socket broker registration rejected");
-            socket.setSoTimeout(0); // Only this control thread waits; close wakes it.
-            VpnSocketBroker broker = new VpnSocketBroker(socket, service,
-                    generation, ownerIndex, unknownContext, failure);
-            broker.thread.start();
+            socket.setSoTimeout(0);
+            Startup options = service instanceof Startup ? (Startup) service : null;
+            boolean debug = (service.getApplicationInfo().flags
+                    & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            VpnSocketBroker broker = new VpnSocketBroker(new AndroidEndpoint(socket, service),
+                    generation, ownerIndex, unknownContext, failure,
+                    options == null ? 1 : options.brokerConcurrency(),
+                    options != null && options.brokerTiming(), debug, Log.isLoggable(TAG, Log.DEBUG),
+                    message -> Log.i(TAG, message));
+            broker.start();
             retained = true;
             return broker;
         } finally {
@@ -81,38 +139,19 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
-    interface Releaser { void close(FileDescriptor[] fds) throws IOException; }
-    interface Sender { void send(byte[] packet) throws IOException; }
-
-    /** The reader owns request and received. Both writers hold authorizationLock
-     * until sendControl returns, so they can share the response buffer. */
+    /** Shared only by the two serialized control writers. Never owns an fd. */
     static final class Exchange {
-        final ByteBuffer request = ByteBuffer.allocate(33).order(ByteOrder.BIG_ENDIAN);
         private final ByteBuffer response = ByteBuffer.allocate(48).order(ByteOrder.BIG_ENDIAN);
-        private final Releaser releaser;
         private final Sender sender;
-        FileDescriptor[] received;
 
-        Exchange(Releaser releaser, Sender sender) {
-            this.releaser = releaser;
-            this.sender = sender;
-        }
-
-        void release() throws IOException {
-            FileDescriptor[] owned = received;
-            received = null; // Never retry close, even if the descriptor number is reused.
-            if (owned != null) releaser.close(owned);
-        }
+        Exchange(Sender sender) { this.sender = sender; }
 
         void reply(long generation, long session, int owner, int error,
                    long epoch, int context, int flags) throws IOException {
-            release();
             write(2, generation, session, owner, error, epoch, context, flags);
         }
 
         void invalidate(long generation, int owner, long epoch) throws IOException {
-            // A not-yet-authorized request can be waiting for the lock.
-            // Invalidation must not consume its SCM_RIGHTS reference.
             write(3, generation, 0, owner, 0, epoch, 0, 0);
         }
 
@@ -125,180 +164,397 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
-    private long successes, failures, recvNs, lockNs, dupNs, protectNs, bindNs, replyNs;
+    /** Upper bounds of power-of-two ns buckets, capped by the observed maximum. */
+    static final class Histogram {
+        private final long[] buckets = new long[64];
+        private long count, total, max, maxSession;
 
-    private void summary(boolean timing) {
-        Log.i(TAG, "s237 broker_summary generation=" + generation + " owner=" + ownerIndex
-                + " success=" + successes + " rejected=" + failures
-                + (timing ? " recv_ns=" + recvNs + " lock_ns=" + lockNs
-                    + " dup_ns=" + dupNs + " protect_ns=" + protectNs
-                    + " bind_ns=" + bindNs + " reply_ns=" + replyNs : ""));
+        synchronized void record(long session, long ns) {
+            buckets[ns <= 1 ? 0 : 64 - Long.numberOfLeadingZeros(ns - 1)]++;
+            count++;
+            total += ns;
+            if (ns > max) {
+                max = ns;
+                maxSession = session;
+            }
+        }
+
+        private long percentile(int percent) {
+            long rank = (count * percent + 99) / 100;
+            for (int i = 0; i < buckets.length - 1; ++i)
+                if ((rank -= buckets[i]) <= 0) return Math.min(max, 1L << i);
+            return max;
+        }
+
+        synchronized String format(String name) {
+            StringBuilder sparse = new StringBuilder();
+            for (int i = 0; i < buckets.length; ++i) {
+                if (buckets[i] == 0) continue;
+                if (sparse.length() != 0) sparse.append('|');
+                sparse.append(i).append(':').append(buckets[i]);
+            }
+            return " " + name + "={count=" + count + ",total=" + total
+                    + ",p50=" + percentile(50) + ",p95=" + percentile(95)
+                    + ",p99=" + percentile(99) + ",max=" + max
+                    + ",maxSession=" + Long.toUnsignedString(maxSession) + ",log2=" + sparse + "}";
+        }
+    }
+
+    private static final class Request {
+        final long generation, session, enqueued;
+        final int diagnostic;
+        final FileDescriptor[] rights;
+        final UnderlayNetworkTracker.Underlay binding;
+        final long lockDelay;
+        long closeNs;
+        int error = 4, flags;
+
+        Request(long generation, long session, int diagnostic, FileDescriptor[] rights,
+                UnderlayNetworkTracker.Underlay binding, long enqueued, long lockDelay) {
+            this.generation = generation;
+            this.session = session;
+            this.diagnostic = diagnostic;
+            this.rights = rights;
+            this.binding = binding;
+            this.enqueued = enqueued;
+            this.lockDelay = lockDelay;
+        }
+    }
+
+    private final Endpoint endpoint;
+    private final Exchange exchange;
+    private final long generation;
+    private final int ownerIndex, concurrency;
+    private final boolean unknownContext, timing, debug, detail;
+    private final Runnable failure;
+    private final Consumer<String> log;
+    private final Thread thread;
+    private final Thread[] workers;
+    private final AtomicBoolean summarized = new AtomicBoolean();
+    // Single producer, either zero (inline) or two fixed consumers. Never
+    // hold this monitor across recv, dup, protect, bind, close or thread join.
+    private final Object authorizationLock = new Object();
+    private final ArrayDeque<Request> queue = new ArrayDeque<>(QUEUE_CAPACITY);
+    private volatile UnderlayNetworkTracker.Underlay underlay;
+    private volatile boolean stopping;
+    private boolean closed;
+    private Throwable fatal;
+    private int queueHighWatermark;
+    private long successes, failures;
+    private final Histogram recvWaitNs = new Histogram(), requestReceiveNs = new Histogram(),
+            executorQueueDelayNs = new Histogram(),
+            authLockDelayNs = new Histogram(), dupNs = new Histogram(), protectNs = new Histogram(),
+            bindSocketNs = new Histogram(), closeFdNs = new Histogram(), replySendNs = new Histogram();
+
+    VpnSocketBroker(Endpoint endpoint, long generation, int ownerIndex, boolean unknownContext,
+                    Runnable failure, int concurrency, boolean timing, boolean debug, boolean detail,
+                    Consumer<String> log) {
+        if (concurrency != 1 && concurrency != 2)
+            throw new IllegalArgumentException("broker concurrency must be 1 or 2");
+        this.endpoint = endpoint;
+        exchange = new Exchange(endpoint);
+        this.generation = generation;
+        this.ownerIndex = ownerIndex;
+        this.unknownContext = unknownContext;
+        this.failure = failure;
+        this.concurrency = concurrency;
+        this.timing = timing;
+        this.debug = debug;
+        this.detail = detail;
+        this.log = log;
+        thread = new Thread(this::run, "sakamoto-vpn-socket-broker-" + ownerIndex);
+        workers = new Thread[concurrency == 1 ? 0 : concurrency];
+        for (int i = 0; i < workers.length; ++i)
+            workers[i] = new Thread(this::work, "vpn-auth-" + ownerIndex + "-" + i);
+    }
+
+    void start() { thread.start(); }
+
+    private long now() { return timing ? System.nanoTime() : 0; }
+
+    String summary() {
+        synchronized (authorizationLock) {
+            return "s237 broker_summary generation=" + generation + " owner=" + ownerIndex
+                    + " concurrency=" + concurrency + " success=" + successes + " rejected=" + failures
+                    + " queueHighWatermark=" + queueHighWatermark
+                    + (timing ? recvWaitNs.format("recvWaitNs")
+                        + requestReceiveNs.format("requestReceiveNs")
+                        + executorQueueDelayNs.format("executorQueueDelayNs")
+                        + authLockDelayNs.format("authLockDelayNs") + dupNs.format("dupNs")
+                        + protectNs.format("protectNs") + bindSocketNs.format("bindSocketNs")
+                        + closeFdNs.format("closeFdNs") + replySendNs.format("replySendNs") : "");
+        }
     }
 
     private void run() {
-        boolean failed = false;
-        boolean timing = false;
+        ByteBuffer message = ByteBuffer.allocate(33).order(ByteOrder.BIG_ENDIAN);
         try {
-            boolean detail = Log.isLoggable(TAG, Log.DEBUG);
-            timing = Log.isLoggable("SakamotoBrokerTiming", Log.DEBUG);
-            InputStream input = channel.getInputStream();
-            ByteBuffer message = exchange.request;
+            for (Thread worker : workers) worker.start();
             while (!stopping) {
-                long start = timing ? System.nanoTime() : 0;
-                int length = input.read(message.array()); // 33rd byte detects oversized seqpackets.
-                exchange.received = channel.getAncillaryFileDescriptors();
-                try {
-                    if (timing) recvNs += System.nanoTime() - start; // Includes blocking wait.
-                    if (length < 0) throw new IOException("native broker channel closed");
-                    if (length != 32 || exchange.received == null || exchange.received.length != 1)
-                        throw new IOException("invalid socket broker envelope");
-                    int magic = message.getInt(0), operation = message.getInt(4);
-                    long requestGeneration = message.getLong(8), session = message.getLong(16);
-                    int owner = message.getInt(24), diagnostic = message.getInt(28);
-                    if (magic != MAGIC || operation != 1 || requestGeneration != generation
-                            || session == 0 || owner != ownerIndex
-                            || (diagnostic != 0 && diagnostic != 2 && diagnostic != 3)
-                            || (diagnostic != 0 && (service.getApplicationInfo().flags
-                                & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0))
-                        throw new IOException("invalid socket broker identity");
-                    if (timing) start = System.nanoTime();
+                if (workers.length != 0) {
+                    // Apply backpressure before accepting another SCM_RIGHTS reference.
                     synchronized (authorizationLock) {
-                        if (timing) lockNs += System.nanoTime() - start;
-                        UnderlayNetworkTracker.Underlay binding = underlay;
-                        long epoch = binding == null ? 0 : binding.epoch;
-                        int flags = 0, error = binding == null ? 5 : 4, context = 0;
-                        if (!stopping && binding != null) {
-                            // dup supplies the public integer accessor required by protect(int).
-                            // Both this reference and the received SCM_RIGHTS reference close here.
-                            if (timing) start = System.nanoTime();
-                            try (ParcelFileDescriptor descriptor = ParcelFileDescriptor.dup(exchange.received[0])) {
-                                if (timing) dupNs += System.nanoTime() - start;
-                                boolean protectedSocket;
-                                if (timing) start = System.nanoTime();
-                                try {
-                                    protectedSocket = service.protect(diagnostic == 2 ? -1 : descriptor.getFd());
-                                } finally {
-                                    if (timing) protectNs += System.nanoTime() - start;
-                                }
-                                if (!protectedSocket) error = 2;
-                                else if (diagnostic != 2) {
-                                    flags |= 1;
-                                    if (timing) start = System.nanoTime();
-                                    try {
-                                        if (diagnostic == 3) {
-                                            binding.network.bindSocket(new FileDescriptor());
-                                            error = 4; // Unexpected invalid-fd success is not a bind failure.
-                                        } else {
-                                            binding.network.bindSocket(descriptor.getFileDescriptor());
-                                            flags |= 2;
-                                            error = 0;
-                                        }
-                                    } catch (IOException | RuntimeException bindFailure) {
-                                        Log.e(TAG, "s237 bind failed", bindFailure);
-                                        error = 3;
-                                    } finally {
-                                        if (timing) bindNs += System.nanoTime() - start;
-                                    }
-                                }
-                            } catch (IOException | RuntimeException authorizationFailure) {
-                                Log.e(TAG, "s237 authorization failed", authorizationFailure);
-                                // A partial authorization never permits native connect/send.
-                                error = 4;
-                            }
-                        }
-                        if (error != 0) flags &= ~2;
-                        if (error == 0 && !unknownContext) {
-                            context = binding.context;
-                            if (context != 0) flags |= 4;
-                        }
-                        if (detail || diagnostic != 0 || error != 0
-                                || (unknownContext && successes == 0)) {
-                            Log.i(TAG, "s237 broker generation=" + generation + " session=" + session
-                                    + " owner=" + owner + " flags=" + flags + " error=" + error
-                                    + " epoch=" + epoch + " context=" + context + " diagnostic=" + diagnostic);
-                        }
-                        // dup is already closed. Release SCM_RIGHTS before native may connect.
-                        if (timing) start = System.nanoTime();
-                        exchange.reply(generation, session, owner, error, epoch, context, flags);
-                        if (timing) replyNs += System.nanoTime() - start;
-                        if (error == 0) successes++;
-                        else failures++;
+                        while (!stopping && queue.size() == QUEUE_CAPACITY) authorizationLock.wait();
+                        if (stopping) break;
                     }
-                    if (timing && ((successes + failures) & 1023) == 0) summary(true);
-                } finally {
-                    exchange.release();
                 }
+                long start = now();
+                int length = endpoint.read(message.array()); // Detect oversized seqpackets.
+                long receivedAt = now();
+                FileDescriptor[] rights = endpoint.received();
+                Request request;
+                try {
+                    if (length != 32 || rights == null || rights.length != 1 || rights[0] == null)
+                        throw new IOException("invalid socket broker envelope");
+                    long requested = message.getLong(8), session = message.getLong(16);
+                    int diagnostic = message.getInt(28);
+                    if (message.getInt(0) != MAGIC || message.getInt(4) != 1
+                            || requested != generation || session == 0 || message.getInt(24) != ownerIndex
+                            || (diagnostic != 0 && (!debug || (diagnostic != 2 && diagnostic != 3))))
+                        throw new IOException("invalid socket broker identity");
+                    if (timing) {
+                        requestReceiveNs.record(session, now() - receivedAt);
+                        recvWaitNs.record(session, receivedAt - start);
+                    }
+                    long lockStart = now();
+                    synchronized (authorizationLock) {
+                        if (stopping) break;
+                        long acquired = now();
+                        request = new Request(requested, session, diagnostic, rights, underlay,
+                                acquired, acquired - lockStart);
+                        if (workers.length != 0) {
+                            queue.addLast(request);
+                            queueHighWatermark = Math.max(queueHighWatermark, queue.size());
+                            authorizationLock.notifyAll();
+                        }
+                        rights = null; // Only the inline call, consumer or queue drain can release it.
+                    }
+                } finally {
+                    if (rights != null) endpoint.release(rights);
+                }
+                if (workers.length == 0) execute(request);
             }
-        } catch (IOException | RuntimeException error) {
-            failed = !stopping;
-            if (failed) Log.e(TAG, "s237 broker failed", error);
+        } catch (IOException | RuntimeException | InterruptedException error) {
+            fail(error);
         } finally {
             closeChannel();
-            if (failed) reportFailure();
-            if (!timing || ((successes + failures) & 1023) != 0) summary(timing);
         }
+    }
+
+    private void work() {
+        try {
+            while (true) {
+                Request request;
+                synchronized (authorizationLock) {
+                    while (!stopping && queue.isEmpty()) authorizationLock.wait();
+                    if (stopping) return;
+                    request = queue.removeFirst();
+                    if (queue.size() == QUEUE_CAPACITY - 1) authorizationLock.notifyAll();
+                }
+                execute(request);
+            }
+        } catch (IOException | RuntimeException | InterruptedException error) {
+            fail(error);
+        }
+    }
+
+    private void authorize(Request request) throws IOException {
+        if (request.binding == null) {
+            request.error = 5;
+            return;
+        }
+        long start = now();
+        Descriptor descriptor;
+        try {
+            descriptor = endpoint.dup(request.rights[0]);
+        } finally {
+            if (timing) dupNs.record(request.session, now() - start);
+        }
+        try {
+            if (stopping) return;
+            start = now();
+            boolean protectedSocket;
+            try {
+                protectedSocket = descriptor.protect(request.diagnostic);
+            } finally {
+                if (timing) protectNs.record(request.session, now() - start);
+            }
+            if (!protectedSocket) {
+                request.error = 2;
+                return;
+            }
+            if (stopping || request.diagnostic == 2) return;
+            request.flags = 1;
+            start = now();
+            try {
+                descriptor.bind(request.binding, request.diagnostic);
+                // Even unexpected invalid-fd success must not authorize the real socket.
+                if (request.diagnostic != 3) {
+                    request.flags |= 2;
+                    request.error = 0;
+                }
+            } catch (IOException | RuntimeException bindFailure) {
+                request.error = 3;
+            } finally {
+                if (timing) bindSocketNs.record(request.session, now() - start);
+            }
+        } finally {
+            start = now();
+            try { descriptor.close(); }
+            finally { request.closeNs = now() - start; }
+        }
+    }
+
+    private void execute(Request request) throws IOException {
+        try {
+            if (stopping) return;
+            if (timing) executorQueueDelayNs.record(request.session,
+                    workers.length == 0 ? 0 : now() - request.enqueued);
+            // Skip superseded queued work. This optimistic check never replaces
+            // the commit check below: invalidation may race any platform call.
+            if (request.binding == underlay) authorize(request);
+        } catch (IOException | RuntimeException authorizationFailure) {
+            request.error = 4;
+            request.flags = 0;
+        } finally {
+            long start = now();
+            try { endpoint.release(request.rights); }
+            finally {
+                if (timing) closeFdNs.record(request.session, request.closeNs + (now() - start));
+            }
+        }
+        // Both references have been released. Only this boundary publishes a result.
+        long lockStart = now();
+        long epoch;
+        int context = 0;
+        boolean trace;
+        synchronized (authorizationLock) {
+            if (timing) authLockDelayNs.record(request.session, request.lockDelay + (now() - lockStart));
+            if (stopping) return;
+            if (request.generation != generation || request.binding != underlay) {
+                request.error = 4;
+                request.flags = 0;
+                epoch = 0;
+            } else {
+                epoch = underlay == null ? 0 : underlay.epoch;
+                if (request.error == 0 && !unknownContext) {
+                    context = underlay.context;
+                    if (context != 0) request.flags |= 4;
+                }
+            }
+            long start = now();
+            try {
+                exchange.reply(generation, request.session, ownerIndex, request.error,
+                        epoch, context, request.flags);
+            } catch (IOException | RuntimeException error) {
+                stopLocked(error);
+                throw error;
+            } finally {
+                if (timing) replySendNs.record(request.session, now() - start);
+            }
+            trace = detail || request.diagnostic != 0
+                    || (unknownContext && request.error == 0 && successes == 0);
+            if (request.error == 0) successes++;
+            else failures++;
+        }
+        if (trace) log.accept("s237 broker generation=" + generation + " session=" + request.session
+                + " owner=" + ownerIndex + " flags=" + request.flags + " error=" + request.error
+                + " epoch=" + epoch + " context=" + context + " diagnostic=" + request.diagnostic);
     }
 
     void updateUnderlay(UnderlayNetworkTracker.Underlay selected, long invalidatedEpoch) {
         try {
             synchronized (authorizationLock) {
                 if (stopping) return;
-                underlay = selected;
-                if (invalidatedEpoch != 0) {
-                    exchange.invalidate(generation, ownerIndex, invalidatedEpoch);
+                // The tracker can re-emit the same immutable facts. Retain the
+                // snapshot identity only for an uninterrupted, unchanged binding.
+                if (selected == null || selected.epoch <= 0 || selected.epoch == invalidatedEpoch) {
+                    underlay = null;
+                } else if (underlay == null || selected.epoch != underlay.epoch
+                        || selected.network != underlay.network || selected.context != underlay.context) {
+                    // Unique identity even across A -> B -> A. A worker cannot
+                    // reuse its old epoch/network snapshot after reselection.
+                    underlay = new UnderlayNetworkTracker.Underlay(
+                            selected.network, selected.epoch, selected.context);
                 }
-                Log.i(TAG, "s243 underlay generation=" + generation + " owner=" + ownerIndex
-                        + " invalidated=" + invalidatedEpoch
-                        + " selected=" + (selected == null ? 0 : selected.epoch)
-                        + " network=" + (selected == null ? 0 : selected.network.getNetworkHandle()));
+                if (invalidatedEpoch != 0) {
+                    try {
+                        exchange.invalidate(generation, ownerIndex, invalidatedEpoch);
+                    } catch (IOException | RuntimeException error) {
+                        // Do not let a worker commit between a lost retirement and teardown.
+                        stopLocked(error);
+                        throw error;
+                    }
+                }
             }
+            log.accept("s243 underlay generation=" + generation + " owner=" + ownerIndex
+                    + " invalidated=" + invalidatedEpoch
+                    + " selected=" + (selected == null ? 0 : selected.epoch)
+                    + " network=" + (selected == null || selected.network == null
+                            ? 0 : selected.network.getNetworkHandle()));
         } catch (IOException | RuntimeException error) {
-            Log.e(TAG, "s243 underlay control failed", error);
-            closeChannel();
-            reportFailure();
+            fail(error);
         }
-    }
-
-    private void sendControl(byte[] data) throws IOException {
-        // SEQPACKET preserves the order of authorization and invalidation.
-        // A full channel is a visible infrastructure failure, never a silent
-        // lost invalidation or a blocking network-callback queue.
-        try {
-            int sent = Os.sendto(channel.getFileDescriptor(), data, 0, data.length,
-                    MSG_DONTWAIT | MSG_NOSIGNAL, null, 0);
-            if (sent != data.length) throw new IOException("short broker control write");
-        } catch (ErrnoException error) {
-            throw new IOException("broker control send failed", error);
-        }
-    }
-
-    private void reportFailure() {
-        if (!stopping && failureDelivered.compareAndSet(false, true)) failure.run();
     }
 
     private static void closeReceived(FileDescriptor[] descriptors) throws IOException {
-        ErrnoException failure = null;
+        Exception failure = null;
         if (descriptors == null) return;
         for (FileDescriptor descriptor : descriptors) {
             if (descriptor == null) continue;
             try { Os.close(descriptor); }
-            catch (ErrnoException error) {
-                Log.e(TAG, "received fd close failed", error);
-                failure = error;
-            }
+            catch (ErrnoException | RuntimeException error) { failure = error; }
         }
         if (failure != null) throw new IOException("could not release broker ownership", failure);
     }
 
-    void expectStop() { stopping = true; }
+    private void stopLocked(Throwable error) {
+        if (stopping) return;
+        stopping = true;
+        fatal = error;
+        authorizationLock.notifyAll();
+    }
+
+    private void fail(Throwable error) {
+        synchronized (authorizationLock) { stopLocked(error); }
+        closeChannel();
+    }
+
+    void expectStop() {
+        synchronized (authorizationLock) { stopLocked(null); }
+        cancelQueued();
+    }
+
+    private void cancelQueued() {
+        while (true) {
+            Request request;
+            synchronized (authorizationLock) { request = queue.pollFirst(); }
+            if (request == null) return;
+            long start = now();
+            try { endpoint.release(request.rights); }
+            catch (IOException | RuntimeException error) {
+                log.accept("s237 queued fd close failed owner=" + ownerIndex + " error=" + error);
+            } finally {
+                if (timing) closeFdNs.record(request.session, now() - start);
+            }
+        }
+    }
 
     void closeChannel() {
-        // LocalSocket.close() alone does not cancel a concurrent blocking
-        // recvmsg: that syscall retains the socket's file reference. Shutdown
-        // wakes both read/write first, including the broker-failure path.
-        try { channel.shutdownInput(); } catch (IOException ignored) { }
-        try { channel.shutdownOutput(); } catch (IOException ignored) { }
-        try { channel.close(); } catch (IOException ignored) { }
+        synchronized (authorizationLock) {
+            // Debug channel-loss injection enters here without expectStop().
+            if (!stopping) stopLocked(new IOException("broker channel closed"));
+            if (closed) return;
+            closed = true;
+        }
+        endpoint.shutdown();
+        cancelQueued();
+        for (Thread worker : workers)
+            if (worker != Thread.currentThread()) worker.interrupt();
+        if (fatal != null) {
+            log.accept("s237 broker failed owner=" + ownerIndex + " error=" + fatal);
+            failure.run();
+        }
     }
 
     static boolean awaitExit(Thread worker, long timeoutMillis) {
@@ -309,10 +565,15 @@ final class VpnSocketBroker implements AutoCloseable {
     }
 
     boolean closeAndWait() {
-        stopping = true;
+        long deadline = System.nanoTime() + 1_000_000_000L;
+        expectStop();
         closeChannel();
         thread.interrupt();
-        return awaitExit(thread, 1000);
+        if (!awaitExit(thread, (deadline - System.nanoTime()) / 1_000_000L)) return false;
+        for (Thread worker : workers)
+            if (!awaitExit(worker, (deadline - System.nanoTime()) / 1_000_000L)) return false;
+        if (summarized.compareAndSet(false, true)) log.accept(summary());
+        return true;
     }
 
     @Override public void close() {

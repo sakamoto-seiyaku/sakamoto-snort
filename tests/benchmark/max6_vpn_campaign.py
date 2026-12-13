@@ -17,7 +17,7 @@ import zipfile
 import pixel_quick as quick
 import root_batch
 import max6_vpn_report as report
-from max5_vpn_campaign import Device, execute_once, retry_read
+from max5_vpn_campaign import Device as BaseDevice, execute_once, retry_read
 from max5_vpn_report import HOST, PORT, UID, require
 from root_batch import save
 
@@ -27,10 +27,28 @@ COMMANDS = ("show threads", "show product topology", "show product primary", "sh
 RULE = "pref 14000 to 10.251.99.2/32 lookup main"
 
 
+class Device(BaseDevice):
+    def inspect(self, command, **kwargs):
+        # WSL adb.exe may return success with an empty/truncated stdout pipe.
+        # An empty property or log is legitimate only with the trailing marker.
+        marker = "MAX6_READ_END"
+        script = f"(\n{command}\n)\nrc=$?\n[ \"$rc\" = 0 ] || exit \"$rc\"\necho {marker}"
+        kwargs.setdefault("timeout", 5)
+
+        def once():
+            value = self.root(script, **kwargs)
+            if not value.endswith(marker + "\n"):
+                raise RuntimeError("pipe closed during diagnostic read")
+            return value[:-len(marker)-1]
+
+        return retry_read(once)
+
+
 @contextmanager
-def isolated_peer(device, remote, base, listeners):
+def isolated_peer(device, remote, base, listeners, udp_ports=64):
     """One device-side supervisor owns the namespace, PID, link and rule even on EOF."""
-    command = shlex.join(["taskset", "80", device.helper, "server", HOST, str(base), str(listeners)])
+    command = shlex.join(["taskset", "80", device.helper, "server", HOST, str(base),
+                          str(listeners), str(udp_ports)])
     child = """set -e
         n=0
         until ip link show mx4peer >/dev/null 2>&1; do
@@ -103,7 +121,8 @@ def isolated_peer(device, remote, base, listeners):
             pid, raw = ready.strip().splitlines()
             info = json.loads(raw)
             require(re.fullmatch("[1-9][0-9]*", pid) and info.get("ready") is True
-                    and info["bind"] == HOST and info["port"] == base, "isolated peer not ready")
+                    and info["bind"] == HOST and info["port"] == base and info["udp_ports"] == udp_ports
+                    and info["tcp_ports"] == listeners, "isolated peer not ready")
             save(device.output, "peer.json", dict(info, pid=int(pid)))
 
             def query(name, case_id, op):
@@ -178,7 +197,11 @@ def lifetime(device, placement, folder, remote):
         device.wait_process_gone("libvpp_runtime.so", timeout=10, cleanup=True)
         # As in pixel_quick, wait for native exit before evicting the stopped
         # app's SharedPreferences cache and pending onDestroy callbacks.
-        device.force_stop()
+        try:
+            if retained and getattr(device, "scaling", False):
+                save(folder, "broker-stop.txt", broker_log(device, service))
+        finally:
+            device.force_stop()
         device.wait_process_gone(quick.PACKAGE + ":runtime", timeout=10, cleanup=True)
         if retained:
             raw = save(folder, "native-stop.txt", device.read_stop_log(retained))
@@ -229,19 +252,24 @@ def run_client(device, path, spec, case_id, port):
         argv += [spec["fixed_source_port_base"], spec["silence_ms"]]
     elif spec["case"] in ("udp-fixed", "tcp-new"):
         argv += [spec["fixed_source_port_base"], 1, spec["offered_rate"], 1]
+        if "dst_port_span" in spec:
+            argv += ["--dst-port-span", spec["dst_port_span"]]
+    elif spec["fixed_source_port_base"]:
+        argv += ["--client-port", spec["fixed_source_port_base"]]
     # No su here. A complete remote result survives a lost ADB reply. Never run
     # the same load twice against a partially consumed generation.
     cmd = f'test "$(id -u)" = {UID} && ' + shlex.join(list(map(str, argv)))
     return execute_once(device, cmd, path, spec["requested_ms"] / 1000)
 
 
-def port_state(device, port):
+def port_state(device, port, span=1):
     # /proc uses little-endian IPv4 words. Include mapped IPv4 TCP6 entries;
     # distinguish the veth underlay source from the inner tunnel address.
-    suffix = f"0263FB0A:{port:04X}"
+    suffixes = {f"0263FB0A:{p:04X}" for p in range(port, port + span)}
+    pattern = "|".join(sorted(suffixes))
     raw = device.inspect(f"""set -e
         cat /proc/sys/net/ipv4/ip_local_port_range
-        grep -h -F '{suffix}' /proc/net/tcp /proc/net/tcp6 || test "$?" -eq 1
+        grep -h -E '{pattern}' /proc/net/tcp /proc/net/tcp6 || test "$?" -eq 1
         echo PORT_END""", timeout=30)
     lines = raw.splitlines()
     require(len(lines) >= 2 and lines[-1] == "PORT_END", "missing TCP tuple ledger")
@@ -249,15 +277,43 @@ def port_state(device, port):
     active = tw = outer = 0
     for line in lines[1:-1]:
         local, peer, state = line.split()[1:4]
-        if peer not in (suffix, "0000000000000000FFFF0000" + suffix):
+        if peer.removeprefix("0000000000000000FFFF0000") not in suffixes:
             continue
         active += 1
         if state == "06":
             tw += 1
             if local.split(":")[0].endswith("0163FB0A"):
                 outer += 1
-    return dict(port=port, ephemeral_range=[lo, hi], sockets=active,
+    return dict(port=port, span=span, ephemeral_range=[lo, hi], sockets=active,
                 time_wait=tw, underlay_time_wait=outer)
+
+
+def broker_log(device, service):
+    return device.inspect(f"logcat -d -v raw --pid={service} -s SakamotoSocketBroker:I", timeout=5)
+
+
+@contextmanager
+def broker_timing(device, enable, index):
+    key = "log.tag.SakamotoBrokerTiming"
+    def readback():
+        return device.inspect("getprop " + key, timeout=5).strip()
+    previous = readback()
+    index["broker_timing_property"] = "D" if enable else previous
+    index["broker_parallel_property"] = device.inspect(
+        "getprop log.tag.SakamotoBrokerParallel", timeout=5).strip()
+    if not enable or previous == "D":
+        yield
+        return
+    try:
+        device.root("setprop " + key + " D")
+        require(readback() == "D", "broker timing not enabled")
+        yield
+    finally:
+        current = readback()
+        if current != previous:
+            require(current == "D", "broker setting changed externally")
+            device.root(shlex.join(["setprop", key, previous]), cleanup=True)
+            require(readback() == previous, "broker timing restore failed")
 
 
 def snapshot(device, folder, side, pid, service):
@@ -268,6 +324,10 @@ def snapshot(device, folder, side, pid, service):
             raw = retry_read(lambda: device.cli("vpn", COMMANDS))
             save(folder, side + "-cli.txt", raw)
             save(folder, side + "-smaps_rollup.txt", device.inspect(f"cat /proc/{pid}/smaps_rollup"))
+            if getattr(device, "scaling", False):
+                save(folder, side + "-broker.txt", broker_log(device, service))
+                save(folder, side + "-runtime-smaps.txt",
+                     device.inspect(f"cat /proc/{service}/smaps_rollup", timeout=5))
         else:
             report.verify_direct(rules)
             require(device.state()["state"] == "stopped", "direct control no longer stopped")
@@ -275,10 +335,30 @@ def snapshot(device, folder, side, pid, service):
                     if pid else "")
         save(folder, side + "-environment.txt", device.inspect(
             affinity + "cat /sys/devices/system/cpu/online; dumpsys battery | grep temperature; "
-            "for f in charge_counter current_now voltage_now; do "
+            "dumpsys thermalservice | grep 'Thermal Status:'; "
+            "echo energy_uptime=$(cut -d' ' -f1 /proc/uptime); "
+            "for f in charge_counter current_now voltage_now energy_now status; do "
             'p=/sys/class/power_supply/battery/$f; if [ -r "$p" ]; then echo "$f=$(cat "$p")"; fi; done'))
     if side == "before":
         diagnostics()
+    if getattr(device, "scaling", False):
+        target = pid or report.read(device.output / "peer.json")["pid"]
+        save(folder, side + "-scheduler.txt", device.inspect(f"""set -e
+            for task in /proc/{target}/task/*; do
+                echo "tid=$(basename "$task")"
+                cat "$task/schedstat"
+                grep -E '^(Cpus_allowed_list:|voluntary_ctxt_switches:|nonvoluntary_ctxt_switches:)' "$task/status"
+                grep -E 'nr_wakeups[[:space:]]*:' "$task/sched" || :
+                grep -E '^sysc[wr]:' "$task/io"
+            done
+            for path in /sys/devices/system/cpu/cpufreq/policy*/stats/time_in_state; do
+                if [ -r "$path" ]; then echo "freq=$path"; cat "$path"; fi
+            done
+            echo END""", timeout=5))
+        if not pid:
+            save(folder, side + "-stat.txt", device.inspect(f"cat /proc/{target}/stat", timeout=5))
+            save(folder, side + "-smaps_rollup.txt",
+                 device.inspect(f"cat /proc/{target}/smaps_rollup", timeout=5))
     if pid:
         text = device.inspect(f"cat /proc/uptime /proc/{service}/stat /proc/{pid}/task/*/stat")
         uptime, runtime, tasks = text.split("\n", 2)
@@ -289,13 +369,17 @@ def snapshot(device, folder, side, pid, service):
         diagnostics()
 
 
-def capture(device, query, remote, folder, index, case_id, runtime):
+def capture(device, query, remote, folder, index, case_id, runtime, profiler=None):
     name = folder.name
     generation, pid, service = runtime
-    spec = report.workload(name, index["mode"])
+    spec = report.window_spec(index, name)
     idle = spec["case"] == "idle"
     port = index["ports"][name]
-    save(folder, "window.json", dict(generation=generation, case_id=case_id, spec=spec, port=port))
+    span = spec.get("dst_port_span", 1)
+    save(folder, "window.json", dict(generation=generation, pid=pid, service=service,
+                                     case_id=case_id, spec=spec, port=port))
+    if spec["case"].startswith("udp-"):
+        report.check_listener(report.read(device.output / "peer.json"), port)
     if idle:
         device.command("shell", "input", "keyevent", "KEYCODE_HOME")
         time.sleep(3)
@@ -305,17 +389,34 @@ def capture(device, query, remote, folder, index, case_id, runtime):
                 and not (peer["udp_received_packets"] or peer["tcp_requests"]
                          or peer["tcp_offered_bytes"]), "peer reset failed")
     if spec["case"].startswith("tcp"):
-        old = save(folder, "before-port.json", port_state(device, port))
+        old = save(folder, "before-port.json", port_state(device, port, span))
         require(old["sockets"] == 0, "destination is not cold; choose another --port-base")
     snapshot(device, folder, "before", pid, service)
     duration = spec["requested_ms"]
+    profile = (profiler(device, remote, folder, index, runtime)
+               if profiler and not idle else nullcontext())
+    with profile:
+        load(device, remote, folder, pid, spec, case_id, port, duration)
+        snapshot(device, folder, "after", pid, service)
+    if not idle:
+        save(folder, "peer.json", query(name, case_id, "Q"))
+    if spec["case"].startswith("tcp"):
+        save(folder, "after-port.json", port_state(device, port, span))
+    save(folder, "monitor.jsonl", device.read_file(f"{remote}/{name}.jsonl"))
+    if pid and spec["case"] == "tcp-new" and ("plan" in index or not name.startswith("seq-")):
+        time.sleep(1)
+        save(folder, "drain.txt", retry_read(lambda: device.cli("vpn", ("show product flow-stack",))))
+
+
+def load(device, remote, folder, pid, spec, case_id, port, duration):
+    name = folder.name
     # One bounded monitor per window, not per thread. Keep it alive only for
     # the client interval. The peer is the physical control's reference PID.
     target = pid or report.read(device.output / "peer.json")["pid"]
     monitor = f"{remote}/{name}.jsonl"
     device.root(f"{device.helper} monitor {target} {duration + 600} 200000 8 "
                 f"> {monitor} 2>/dev/null </dev/null &")
-    if idle:
+    if spec["case"] == "idle":
         time.sleep(duration / 1000)
     else:
         args = (device, remote + "/" + name + ".json", spec, case_id, port)
@@ -335,29 +436,21 @@ def capture(device, query, remote, folder, index, case_id, runtime):
                 save(folder, "client.json", result.result())
         else:
             save(folder, "client.json", run_client(*args))
-    snapshot(device, folder, "after", pid, service)
-    if not idle:
-        save(folder, "peer.json", query(name, case_id, "Q"))
-    if spec["case"].startswith("tcp"):
-        save(folder, "after-port.json", port_state(device, port))
-    save(folder, "monitor.jsonl", device.read_file(monitor))
-    if pid and spec["case"] == "tcp-new" and not name.startswith("seq-"):
-        time.sleep(1)
-        save(folder, "drain.txt", retry_read(lambda: device.cli("vpn", ("show product flow-stack",))))
 
 
-def run(args):
+def run(args, plan=None, before_window=None, profiler=None):
     report.placement(args.cpu_placement)
-    schedule = report.groups(args.mode, args.physical)
+    schedule = plan["groups"] if plan else report.groups(args.mode, args.physical)
     base = args.port_base
     if base is None:
         base = (12000 if args.physical else 26000) + 64 * secrets.randbelow(120)
-    ports = report.port_plan(schedule, base)
+    ports = plan["ports"] if plan else report.port_plan(schedule, base)
     manifest = report.read(args.manifest)
     output = args.out_dir.resolve()
     output.mkdir(parents=True, exist_ok=False)
     require(manifest.get("serial") == quick.SERIAL, "wrong Pixel serial")
     device = Device(manifest["serial"], output)
+    device.scaling = plan is not None
     require(device.command("shell", "id", "-u").strip() == str(UID), "non-shell adb client")
     initial = device.state()
     require(initial.get("state") == "stopped" and initial.get("mayBeActive") == "false",
@@ -370,6 +463,16 @@ def run(args):
                  clock_ticks=int(device.inspect("getconf CLK_TCK").strip()),
                  windows=[], errors={}, cleanup=False,
                  **{k: manifest[k] for k in ("serial", "apk_sha256", "rules_sha256", "android_sha256")})
+    if plan:
+        index.update(schema="max7-vpn-v1", plan=plan, profiled=profiler is not None,
+                     build=device.inspect("getprop ro.build.fingerprint", timeout=5).strip(),
+                     boot_id=device.inspect("cat /proc/sys/kernel/random/boot_id", timeout=5).strip(),
+                     mtu=10000, fixture="su netns/veth", product="ordinary VpnService")
+    device.inspect("""set -e
+        ! ip link show mx4host >/dev/null 2>&1 || exit 1
+        ! ip link show mx4peer >/dev/null 2>&1 || exit 1
+        if ip -4 rule show | grep -q 'to 10\\.251\\.99\\.2\\b'; then exit 1; fi
+        if ip -4 route show table main | grep -q '10\\.251\\.99\\.0/30'; then exit 1; fi""")
     save(output, "campaign.json", index)
     remote = device.command("shell", "mktemp", "-d", "/data/local/tmp/max6.XXXXXXXX").strip()
     require(re.fullmatch(r"/data/local/tmp/max6\.[A-Za-z0-9]{8}", remote), "unsafe device directory")
@@ -378,7 +481,10 @@ def run(args):
     generations = set()
     try:
         try:
-            with isolated_peer(device, remote, base, max(ports.values()) - base + 1) as query:
+            tcp = plan["tcp_ports"] if plan else max(ports.values()) - base + 1
+            udp = plan["udp_ports"] if plan else 64
+            timing = broker_timing(device, args.broker_timing, index) if plan and not args.physical else nullcontext()
+            with isolated_peer(device, remote, base, tcp, udp) as query, timing:
                 for group in schedule:
                     first = output / group[0]
                     first.mkdir()
@@ -392,11 +498,14 @@ def run(args):
                             folder = output / name
                             if folder != first:
                                 folder.mkdir()
-                            capture(device, query, remote, folder, index, case_id, runtime)
+                            if not before_window or before_window(device, folder, index, runtime) is not False:
+                                capture(device, query, remote, folder, index, case_id, runtime, profiler)
                             index["windows"].append(name)
                             save(output, "campaign.json", index)
                     # Don't insert host-side report computation between sequence phases.
                     for name in group:
+                        if name in index["errors"]:
+                            continue
                         try:
                             save(output / name, "metrics.json", report.measure(output / name, index))
                         except (ValueError, KeyError, RuntimeError, TypeError, ArithmeticError, OSError, IndexError) as error:
@@ -407,15 +516,21 @@ def run(args):
                 restore(device, original, args.cpu_placement)
         rules = device.inspect("sha256sum " + shlex.quote(manifest["rules_path"]))
         require(rules.split()[0] == index["rules_sha256"], "rules changed")
-        # Only the private mktemp directory created above, after native stop,
-        # reader completion and link/process audit. Preserve it on cleanup failure.
-        device.root(f"cd {remote} && rm -f ./*.log ./*.log.ready ./*.log.done ./*.json ./*.jsonl "
-                    f"./peer.pid ./cleaned ./rules.original ./routes.original && rmdir {remote}")
-        index["cleanup"] = True
         index["status"] = "INVALID" if index["errors"] else "COMPLETE"
     finally:
-        index["finished_ns"] = time.time_ns()
-        save(output, "campaign.json", index)
+        try:
+            # Only the private directory, after the peer/process/link audit.
+            if (output / "peer-cleanup.txt").exists():
+                audit = (output / "peer-cleanup.txt").read_text()
+                require("done" in audit.splitlines() and not re.search(
+                    r"mx4host|mx4peer|to 10\.251\.99\.2\b", audit), "unsafe peer teardown")
+                device.root(f"cd {remote} && rm -f ./*.log ./*.log.ready ./*.log.done ./*.json ./*.jsonl "
+                            f"./*.json.tmp ./peer.pid ./cleaned ./rules.original ./routes.original && rmdir {remote}",
+                            cleanup=True)
+                index["cleanup"] = True
+        finally:
+            index["finished_ns"] = time.time_ns()
+            save(output, "campaign.json", index)
     return int(index["status"] != "COMPLETE")
 
 

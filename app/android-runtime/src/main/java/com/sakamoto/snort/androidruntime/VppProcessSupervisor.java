@@ -42,7 +42,7 @@ final class VppProcessSupervisor {
     Process launch(Payload payload, File profileRoot, ProductCoreOwner.OwnerRecord owner,
                    File rules, int uid, int ownerCount, Integer activeTunIoCpuId,
                    boolean vpnProductFlowStack, boolean vpnGraphValidation, boolean vpnHevValidation,
-                   String hevLimits, String rootFaultSocket, String rootNfqueueFaultMode,
+                   String hevLimits, boolean brokerTiming, String rootFaultSocket, String rootNfqueueFaultMode,
                    String rootExports, Consumer<ProcessBuilder> debugEnvironment) throws IOException {
         RuntimeProfile selected = owner.profile;
         ProcessBuilder builder = buildProductCoreProcessBuilder(
@@ -63,8 +63,7 @@ final class VppProcessSupervisor {
                 Integer.toString(ownerCount));
         if (ENABLE_TEST_FAULTS && debugEnvironment != null) debugEnvironment.accept(builder);
         if (selected == RuntimeProfile.VPN)
-            environment.put("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID",
-                    Integer.toString(activeTunIoCpuId));
+            configureVpnStartup(environment, activeTunIoCpuId, brokerTiming, vpnHevValidation, hevLimits);
         if (ENABLE_TEST_FAULTS && vpnGraphValidation) {
             environment.put("SAKAMOTO_PRODUCT_VPN_GRAPH_VALIDATION", "1");
         }
@@ -75,8 +74,6 @@ final class VppProcessSupervisor {
             environment.put("SAKAMOTO_PRODUCT_VPN_HEV", "1");
             if (ENABLE_TEST_FAULTS && vpnHevValidation)
                 environment.put("SAKAMOTO_PRODUCT_VPN_HEV_TRACE", "1");
-            if (ENABLE_TEST_FAULTS && hevLimits != null && !hevLimits.isEmpty())
-                environment.put("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS", hevLimits);
         }
         if (selected == RuntimeProfile.ROOT) {
             environment.put("SAKAMOTO_PRODUCT_ROOT_FAULT_SOCKET", rootFaultSocket);
@@ -87,6 +84,34 @@ final class VppProcessSupervisor {
                 environment.put("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", rootNfqueueFaultMode);
         }
         return launch(builder, profileRoot);
+    }
+
+    static void configureVpnStartup(Map<String, String> environment, int tunIoCpuId,
+                                    boolean brokerTiming, boolean hevValidation, String hevLimits)
+            throws IOException {
+        environment.put("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", Integer.toString(tunIoCpuId));
+        environment.put("SAKAMOTO_PRODUCT_VPN_BROKER_TIMING", brokerTiming ? "1" : "0");
+        if (ENABLE_TEST_FAULTS) {
+            environment.remove("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS");
+            if (hevValidation && hevLimits != null && !hevLimits.isEmpty()) {
+                validateHevLimits(hevLimits);
+                environment.put("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS", hevLimits);
+            }
+        }
+    }
+
+    // Same startup-only limits as product_vpn_flow_stack_driver_start:
+    // sessions, PCBs, sockets, input packets and pbufs (not FlowTable entries).
+    private static void validateHevLimits(String limits) throws IOException {
+        if (!limits.matches("[0-9]{1,5}(,[0-9]{1,5}){4}"))
+            throw new IOException("invalid HEV validation limits");
+        String[] values = limits.split(",");
+        int[] maximum = {256, 258, 256, 1024, 8192};
+        for (int i = 0; i < values.length; ++i) {
+            int value = Integer.parseInt(values[i]);
+            if (value < (i == 1 ? 3 : 1) || value > maximum[i])
+                throw new IOException("HEV validation limit outside reduction range");
+        }
     }
 
     private Process launch(ProcessBuilder builder, File profile) throws IOException {
@@ -261,20 +286,10 @@ final class VppProcessSupervisor {
                 ? rootBufferConfig(validationBuffers)
                 : vpnPacketProfile.bufferConfig(validationBuffers);
         int flowEntries = VPN_FLOW_ENTRIES;
-        if (ENABLE_TEST_FAULTS && vpnHevValidation) {
+        if (ENABLE_TEST_FAULTS && owner.profile == RuntimeProfile.VPN && vpnHevValidation) {
             // Test-only reductions of actual startup capacity, not runtime
             // resizing, production defaults, or manufactured fault counters.
-            if (hevLimits != null && !hevLimits.isEmpty()) {
-                if (!hevLimits.matches("[0-9]{1,5}(,[0-9]{1,5}){4}"))
-                    throw new IOException("invalid HEV validation limits");
-                String[] values = hevLimits.split(",");
-                int[] maximum = {256, 258, 256, 1024, 8192};
-                for (int i = 0; i < values.length; ++i) {
-                    int value = Integer.parseInt(values[i]);
-                    if (value < (i == 1 ? 3 : 1) || value > maximum[i])
-                        throw new IOException("HEV validation limit outside reduction range");
-                }
-            }
+            if (hevLimits != null && !hevLimits.isEmpty()) validateHevLimits(hevLimits);
             if (hevFlowEntries < 0 || hevFlowEntries > 1024)
                 throw new IOException("invalid FlowRuntime validation capacity");
             if (hevFlowEntries != 0)

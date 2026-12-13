@@ -1,6 +1,6 @@
 """Offline MAX6 contracts; no device, compiler or peer required."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import max6_vpn_campaign as campaign
 import max6_vpn_report as report
@@ -48,6 +48,14 @@ def status(name, **changes):
 
 
 class Contracts(unittest.TestCase):
+    @patch("max5_vpn_campaign.time.sleep")
+    def test_successful_but_truncated_pipe_only_retries_read(self, sleep):
+        device = campaign.Device.__new__(campaign.Device)
+        device.root = Mock(side_effect=["short", "complete\nMAX6_READ_END\n"])
+        self.assertEqual(device.inspect("cat state"), "complete\n")
+        self.assertEqual(device.root.call_count, 2)
+        self.assertEqual(device.root.call_args.kwargs["timeout"], 5)
+
     def test_schedule(self):
         names = [name for group in report.groups("quick") for name in group]
         self.assertEqual(names, [*report.COLD, *report.old.SEQUENCE, "idle", "idle-burst", "warm-burst"])
@@ -79,6 +87,16 @@ class Contracts(unittest.TestCase):
         report.verify_direct(good)
         with self.assertRaises(ValueError):
             report.verify_direct(good + "13000: from all lookup tun0")
+
+    def test_listener_alignment_and_extent(self):
+        peer = dict(ready=True, bind=report.old.HOST, port=29500, udp_ports=64)
+        report.check_listener(peer, 29500)
+        for port in (29499, 29503, 29564):
+            with self.assertRaises(ValueError):
+                report.check_listener(peer, port)
+        report.check_listener(dict(peer, udp_ports=128), 29564)
+        with self.assertRaises(ValueError):
+            report.check_listener(dict(peer, udp_ports=63), 29500)
 
     def test_port_ledger_separates_inner_outer_and_local(self):
         device = Mock()
@@ -139,6 +157,62 @@ PORT_END
             with self.assertRaises((ValueError, RuntimeError)):
                 report.counter_delta(text, bad, 2)
 
+    def test_track_diagnostics_and_gauges(self):
+        def extra(value):
+            return cli() + "\n" + "\n".join(
+                f"flow_stack.tcp_wait owner={i} reason=inner_ack yields=1 wait_ns={value} ready_ns=3\n"
+                f"flow_stack.tcp_wake owner={i} origin=ack rounds={value} idle=1\n"
+                f"flow_stack.tcp_credit owner={i} tcp_credit_waits={value} tcp_credit_wakes={value}\n"
+                f"flow_stack.tcp_wait_buffer owner={i} tcp_wait_ring_full_ns={value} tcp_wait_sndbuf_zero_ns={value}\n"
+                f"flow_stack.session_stage owner={i} stage=3 session_stage_live={20-value} session_stage_highwater=20\n"
+                f"flow_stack.udp_fast owner={i} udp_fast_ready={20-value} udp_fast_sparse_drains={value} udp_fast_bulk_drains={value}\n"
+                f"primary.admission owner={i} published={value} rejected_credit=0 rejected_enqueue=0"
+                for i in (0, 1))
+        d = report.counter_delta(extra(15), extra(17), 2)
+        for field in ("tcp_wait.inner_ack.wait_ns", "tcp_wake.ack.rounds", "tcp_credit.tcp_credit_waits",
+                      "tcp_credit.tcp_credit_wakes", "tcp_wait_buffer.tcp_wait_ring_full_ns",
+                      "tcp_wait_buffer.tcp_wait_sndbuf_zero_ns", "udp_fast.udp_fast_sparse_drains",
+                      "udp_fast.udp_fast_bulk_drains"):
+            self.assertEqual(d["flow_stack." + field], 4)
+            self.assertEqual(d["owners"][1]["flow_stack." + field], 2)
+        self.assertEqual(d["primary.admission.published"], 4)
+        self.assertEqual(d["gauges"]["flow_stack.session_stage.3.session_stage_live"]["0"], [5, 3])
+        self.assertEqual(d["gauges"]["flow_stack.session_stage.3.session_stage_highwater"]["1"], [20, 20])
+        with self.assertRaises(ValueError):
+            report.counter_delta(extra(17), extra(15), 2)
+
+    def test_ticks_must_advance_independently(self):
+        def stat(user, system):
+            return "\n".join(f"{i+1} ({name}) S " + "0 " * 10 + f"{user} {system}" + " 0" * 6 + " 200"
+                             for i, name in enumerate(("vpp_main", "vpp_wk_0", "vpp_wk_1")))
+        cpu = report.cpu_seconds(stat(5, 9), stat(8, 13), 100)
+        self.assertEqual(cpu["ticks"]["vpp_wk_0"], dict(tid=2, start_ticks=200, utime=3, stime=4))
+        with self.assertRaises(ValueError):
+            report.cpu_seconds(stat(5, 9), stat(4, 13), 100)
+
+    def test_batch_deltas_preserve_threads_and_skip_max(self):
+        def batch(value):
+            return "\n".join(f"batch.thread={i} policy_packets={i*value} policy_hold_max_ns={100-value}"
+                             for i in range(3))
+        d = report.graph_delta(batch(10), batch(14), 1)
+        self.assertEqual(d["batch.thread2.policy_packets"], 8)
+        self.assertEqual(d["batch.policy_packets"], 12)
+        self.assertNotIn("batch.policy_hold_max_ns", d)
+        with self.assertRaises(ValueError):
+            report.graph_delta(batch(14), batch(10), 1)
+
+    def test_native_broker_phase_percentiles_are_not_counters(self):
+        def snapshot(total, percentile):
+            return (cli(1) + "\nflow_stack.broker_timing owner=0 phase=enqueue count=5 "
+                    f"total_ns={total} p50_ns={percentile} max_ns=80 max_session=3")
+        d = report.counter_delta(snapshot(200, 50), snapshot(240, 40))
+        prefix = "flow_stack.broker_timing.enqueue."
+        self.assertEqual(d[prefix + "total_ns"], 40)
+        self.assertEqual(d["gauges"][prefix + "p50_ns"]["0"], [50, 40])
+        self.assertNotIn(prefix + "max_session", d)
+        with self.assertRaises(ValueError):
+            report.counter_delta(snapshot(240, 40), snapshot(200, 50))
+
     def test_cpu_uses_hottest_thread_not_sum_or_mean(self):
         def stat(ticks):
             return "\n".join(f"{i} ({name}) S " + "0 " * 10 + str(v) + " 0" * 7 + " 250"
@@ -168,6 +242,10 @@ PORT_END
         self.assertEqual(status("seq-udp-12k", delivery=.995)["delivery"], "PASS")
         self.assertEqual(status("udp-unpaced", pps=34999)["pps"], "FAIL")
         self.assertEqual(status("idle", idle_cpu_pct=1.1)["idle_cpu_pct"], "FAIL")
+        self.assertEqual(status("idle", idle_cpu_pct=.2)["idle_cpu_pct"], "PASS")
+        self.assertEqual(status("idle", idle_cpu_pct=.201)["idle_cpu_pct"], "FAIL")
+        self.assertEqual(status("tcp-new", cancelled_at_deadline=1, max_cancel_age_ns=200000000)
+                         ["deadline tail"], "FAIL")
 
     def test_failure_not_masked_by_speed(self):
         fast = row(mbps=2100)
@@ -189,6 +267,8 @@ PORT_END
         self.assertEqual(report.flow_progress("", raw, client, 28000), (1, {"9/7": 2}))
         self.assertEqual(report.flow_progress(raw, raw, client, 28000), (0, {}))
         self.assertEqual(report.flow_progress("", raw, client, 28001), (0, {}))
+        self.assertEqual(report.flow_progress("", raw, dict(client, dst_port_span=8), 27993),
+                         (1, {"9/7": 2}))
 
 
 if __name__ == "__main__":

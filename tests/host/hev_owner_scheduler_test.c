@@ -40,15 +40,11 @@ static void parked_job (void *opaque)
 static void timer_job (void *opaque)
 {
   job_t *job = opaque;
-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
   HevTask *self = hev_task_self();
   self->diagnostic_enabled = 1;
   self->diagnostic_origin = HEV_TASK_WAKE_OTHER;
-#endif
   hev_task_sleep (20);
-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
   assert(self->diagnostic_ready_ns && self->diagnostic_origin == HEV_TASK_WAKE_TIMER);
-#endif
   job->done = 1;
 }
 typedef struct { int read_fd, write_fd; unsigned done; } io_job_t;
@@ -56,16 +52,12 @@ static void reader_job(void *opaque)
 {
   io_job_t *job = opaque;
   HevTask *self = hev_task_self();
-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
   self->diagnostic_enabled = 1;
   self->diagnostic_ready_ns = 0;
   self->diagnostic_origin = HEV_TASK_WAKE_OTHER;
-#endif
   assert(!hev_task_add_fd(self, job->read_fd, POLLIN));
   hev_task_yield(HEV_TASK_WAITIO);
-#ifdef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
   assert(self->diagnostic_ready_ns && self->diagnostic_origin == HEV_TASK_WAKE_IO);
-#endif
   char value;
   assert(read(job->read_fd, &value, 1) == 1 && value == 'x');
   hev_task_del_fd(self, job->read_fd);
@@ -126,6 +118,12 @@ int main (void)
   HevTask *ta = hev_task_new (32768), *tb = hev_task_new (32768);
   assert (ta && tb);
   hev_task_run (ta, yield_job, &a); hev_task_run (tb, yield_job, &b);
+  unsigned first = io_scans;
+  assert(hev_task_system_step(9, 200000) == 9);
+  /* Entry and exit are mandatory. Adaptive scans 1..4 then amortizes. */
+  unsigned expected = SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE == 1 ? 10 :
+                      SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE == 4 ? 4 : 7;
+  assert(io_scans - first == expected);
   for (unsigned turn = 0; turn < 30 && (!a.done || !b.done); turn++)
     {
       unsigned used = hev_task_system_step (3, 20000);
@@ -153,7 +151,7 @@ int main (void)
   assert(io_scans - scans_before == 2);
   scans_before = io_scans;
   assert(hev_task_system_step(9, 200000) == 9 && mixed.turns == 10);
-  assert(io_scans - scans_before == 4); /* Entry, 4, 8, budget exit. */
+  assert(io_scans - scans_before == 10); /* Last runnable: no skipped edge. */
   while (!mixed.done) assert(hev_task_system_step(3, 20000) <= 3);
   hev_task_wakeup (task);
   scans_before = io_scans;
@@ -174,6 +172,16 @@ int main (void)
   task = hev_task_new(32768); assert(task);
   hev_task_run(task, expire_during_turn, &busy);
   assert(hev_task_system_step(8, 200000) == 4 && due.done && busy.done);
+  /* Deadline expiry forces a scan even with runnable work left. */
+  job_t slow = {0}, queued = {0};
+  task = hev_task_new(32768); assert(task);
+  hev_task_run(task, expire_during_turn, &slow);
+  task = hev_task_new(32768); assert(task);
+  hev_task_run(task, yield_job, &queued);
+  scans_before = io_scans;
+  assert(hev_task_system_step(16, 10000) == 1 && !queued.turns);
+  assert(io_scans - scans_before == 2);
+  assert(hev_task_system_step(16, 200000) == 14 && slow.done && queued.done);
   full_reactor(context);
   /* The external path still consumes real fd readiness. */
   int fds[2]; assert(!pipe(fds));

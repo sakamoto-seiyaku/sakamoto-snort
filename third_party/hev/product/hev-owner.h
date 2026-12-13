@@ -164,7 +164,7 @@ typedef struct {
   uint64_t tcp_ring_peak, tcp_pending_peak, tcp_flight_peak;
   uint32_t tcp_mss_min, tcp_mss_max, tcp_buffer_bytes;
   uint64_t tcp_interest_changes, tcp_read_pauses, tcp_read_resumes;
-  /* Opt-in TCP wait diagnostics. Reasons: runnable, upstream, inner_ack,
+  /* TCP wait diagnostics. Reasons: runnable, upstream, inner_ack,
    * memory, upload, eof, other. Origins: continue, io, ack, recv, poll,
    * timer, other, start. Times sum session wall intervals, never CPU time. */
   uint64_t tcp_yields[7], tcp_wait_ns[7], tcp_ready_ns[7];
@@ -192,6 +192,20 @@ typedef struct {
   uint64_t udp_fast_enqueued, udp_fast_discarded;
   uint64_t udp_bad_length, udp_bad_checksum;
   uint32_t udp_fast_pending, udp_fast_ready;
+  uint64_t tcp_credit_waits;
+  uint64_t tcp_credit_wakes;
+  uint64_t tcp_credit_wake_timeouts;
+  uint64_t tcp_wait_sndbuf_zero_ns;
+  uint64_t tcp_wait_ring_full_ns;
+  uint64_t udp_fast_sparse_drains;
+  uint64_t udp_fast_bulk_drains;
+  uint32_t tcp_credit_waiters_live;
+  uint32_t tcp_credit_waiters_peak;
+  /* 0..7 partition active slots; 8 counts independent retired PCBs.
+   * Highwater is a coherent sample at peak/threshold crossing or refusal. */
+  uint32_t session_stage_live[9]; /* 0:pre_hs 1:broker 2:connecting 3:estab 4:inner_fin 5:outer_eof 6:ring_ack 7:retiring 8:detached */
+  uint32_t session_stage_highwater[9];
+  uint32_t tcp_fin_wait_1, tcp_fin_wait_2, tcp_close_wait;
 } hev_owner_snapshot_t;
 
 typedef struct {
@@ -210,6 +224,8 @@ typedef struct {
  * the tuple remains unavailable until task cleanup, then a later packet creates
  * a new session requiring a fresh broker result. Unknown is not a mismatch. */
 hev_owner_t *hev_owner_create (const hev_owner_config_t *config);
+/* Owner thread only. A recovery hint wakes FIFO tasks, never reserves output. */
+uint32_t hev_owner_notify_return_credit (hev_owner_t *owner, uint64_t generation, uint32_t available);
 hev_owner_input_result_t hev_owner_input_copy (
   hev_owner_t *owner, const uint8_t *l3, size_t length,
   const hev_owner_facts_t *facts, uint64_t generation);

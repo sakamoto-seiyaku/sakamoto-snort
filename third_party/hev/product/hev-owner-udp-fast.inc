@@ -16,7 +16,7 @@ static int udp_fast_init(udp_fast_t *udp)
 static void udp_fast_destroy(hev_owner_t *owner)
 {
   if (owner->stats.udp_fast_pending || owner->stats.udp_fast_ready ||
-      owner->udp.ready || owner->udp.ready_tail != &owner->udp.ready) abort();
+      owner->udp.ready_packets || owner->udp.ready || owner->udp.ready_tail != &owner->udp.ready) abort();
   for (unsigned i = 0; i < UDP_BUCKETS; ++i)
     if (owner->udp.index[i]) abort();
   if (munmap(owner->udp.payload, UDP_BLOCKS * UDP_BYTES)) abort();
@@ -144,6 +144,7 @@ static void udp_ready(owner_session_t *s)
   s->fast.ready_link = udp->ready_tail;
   *udp->ready_tail = s;
   udp->ready_tail = &s->fast.ready_next;
+  udp->ready_packets += s->fast.count;
   ++s->owner->stats.udp_fast_ready;
 }
 
@@ -155,6 +156,7 @@ static void udp_unready(owner_session_t *s)
   else s->owner->udp.ready_tail = s->fast.ready_link;
   s->fast.ready_link = NULL;
   s->fast.ready_next = NULL;
+  s->owner->udp.ready_packets -= s->fast.count;
   --s->owner->stats.udp_fast_ready;
 }
 
@@ -242,7 +244,8 @@ static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
   ++s->fast.count;
   ++owner->stats.udp_fast_enqueued;
   udp_admitted(s);
-  udp_ready(s);
+  if (s->fast.ready_link) ++pool->ready_packets;
+  else udp_ready(s);
   return 1;
 }
 
@@ -280,35 +283,37 @@ static int udp_fast_send(owner_session_t *s, unsigned count, unsigned *completed
   int fd = s->transport->base.fd;
   uint16_t slot = s->fast.head;
 #if defined(__linux__) && defined(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT)
-  struct iovec spans[UDP_BATCH];
-  struct mmsghdr messages[UDP_BATCH];
-  memset(messages, 0, count * sizeof(*messages));
-  for (unsigned i = 0; i < count; ++i) {
-    spans[i] = (struct iovec){udp->payload[slot], udp->slots[slot].length};
-    messages[i].msg_hdr.msg_iov = &spans[i];
-    messages[i].msg_hdr.msg_iovlen = 1;
-    slot = udp->slots[slot].next;
-  }
-  int sent = sendmmsg(fd, messages, count, MSG_DONTWAIT | MSG_NOSIGNAL);
-  if (sent > 0) {
-    if ((unsigned)sent > count) { udp_send_stats(owner, count, -1); return EIO; }
-    for (int i = 0; i < sent; ++i) {
-      if (messages[i].msg_len != spans[i].iov_len) {
-        udp_send_stats(owner, count, -1);
-        return EIO;
-      }
+  if (count > 1) {
+    struct iovec spans[UDP_BATCH];
+    struct mmsghdr messages[UDP_BATCH];
+    memset(messages, 0, count * sizeof(*messages));
+    for (unsigned i = 0; i < count; ++i) {
+      spans[i] = (struct iovec){udp->payload[slot], udp->slots[slot].length};
+      messages[i].msg_hdr.msg_iov = &spans[i];
+      messages[i].msg_hdr.msg_iovlen = 1;
+      slot = udp->slots[slot].next;
     }
-    *completed = (unsigned)sent;
-    udp_send_stats(owner, count, sent);
-    return 0;
+    int sent = sendmmsg(fd, messages, count, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (sent > 0) {
+      if ((unsigned)sent > count) { udp_send_stats(owner, count, -1); return EIO; }
+      for (int i = 0; i < sent; ++i) {
+        if (messages[i].msg_len != spans[i].iov_len) {
+          udp_send_stats(owner, count, -1);
+          return EIO;
+        }
+      }
+      *completed = (unsigned)sent;
+      udp_send_stats(owner, count, sent);
+      return 0;
+    }
+    int error = sent < 0 ? errno : EIO;
+    if (error != ENOSYS) {
+      int blocked = error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
+      udp_send_stats(owner, count, blocked ? 0 : -1);
+      return error;
+    }
+    slot = s->fast.head;
   }
-  int error = sent < 0 ? errno : EIO;
-  if (error != ENOSYS) {
-    int blocked = error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
-    udp_send_stats(owner, count, blocked ? 0 : -1);
-    return error;
-  }
-  slot = s->fast.head;
 #endif
   /* Scalar builds retain per-syscall diagnostics. A successful empty
    * datagram consumes a slot even though send returns zero bytes. */
@@ -328,14 +333,29 @@ static int udp_fast_send(owner_session_t *s, unsigned count, unsigned *completed
   return 0;
 }
 
-/* One turn per initially ready session. Charge attempts, not successes, so
- * even a wall of blocked sockets cannot monopolize the external scheduler. */
-static uint32_t udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
+static uint32_t step_remaining_us(uint64_t start, uint32_t max_us)
 {
-  unsigned turns = owner->stats.udp_fast_ready, budget = 128;
-  uint64_t start = now_ns();
-  uint64_t now = start;
-  uint64_t slice_ns = max_us > 200 ? 100000 : (uint64_t)max_us * 500;
+  uint64_t elapsed = (now_ns() - start + 999) / 1000;
+  return elapsed >= max_us ? 0 : max_us - (uint32_t)elapsed;
+}
+
+/* Count only executable packets: a blocked fd is not bulk backlog. Sparse
+ * bursts get the whole available slice. In bulk, grant another FIFO sweep
+ * only when every previous request completed; always charge attempts. */
+static void udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
+{
+  unsigned turns = owner->stats.udp_fast_ready;
+  unsigned pending = owner->udp.ready_packets;
+  int sparse = pending <= 16 || (turns <= 16 && pending <= 2 * turns);
+  unsigned budget = pending < 128 ? pending : 128;
+  uint64_t start = now_ns(), now = start;
+  uint64_t slice_ns = (uint64_t)max_us * 1000;
+  if (sparse) ++owner->stats.udp_fast_sparse_drains;
+  else {
+    ++owner->stats.udp_fast_bulk_drains;
+    slice_ns = slice_ns / 2 < 200000 ? slice_ns / 2 : 200000;
+  }
+  int efficient = 1;
   while (turns && budget && now - start < slice_ns) {
     owner_session_t *s = owner->udp.ready;
     udp_unready(s);
@@ -344,10 +364,12 @@ static uint32_t udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
     if (count > budget) count = budget;
     budget -= count;
     if (now / 1000000 >= s->deadline) {
+      efficient = 0;
       close_session(s, "udp_expired");
     } else {
       unsigned sent = 0;
       int error = udp_fast_send(s, count, &sent);
+      if (sent != count) efficient = 0;
       if (sent) {
         udp_release_prefix(s, sent);
         s->deadline = now / 1000000 + owner->config.udp_idle_timeout_ms;
@@ -363,8 +385,10 @@ static uint32_t udp_fast_drain(hev_owner_t *owner, uint32_t max_us)
         else udp_ready(s);
       }
     }
+    if (!turns && efficient && !sparse) turns = owner->stats.udp_fast_ready;
     now = now_ns();
   }
-  uint64_t used = (now - start) / 1000;
-  return max_us - (used < max_us / 2 ? (uint32_t)used : max_us / 2);
+  if (now - start > slice_ns)
+    trace(owner, "udp_drain_overrun_ns", 0, NULL, now - start - slice_ns,
+          now - start > (uint64_t)max_us * 1000, sparse);
 }

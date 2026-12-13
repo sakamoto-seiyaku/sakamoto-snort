@@ -146,6 +146,9 @@ int main(int argc, char **argv)
     .output = output, .broker = broker, .local_udp = local_udp, .opaque = &fixture};
   product_vpn_flow_stack_t *stack = product_vpn_flow_stack_create(&config);
   assert(stack);
+  assert(!product_vpn_flow_stack_notify_return_credit(stack, 8, 16));
+  assert(!product_vpn_flow_stack_notify_return_credit(stack, 9, 0));
+  assert(!product_vpn_flow_stack_notify_return_credit(stack, 9, 16));
   product_platform_packet_facts_t platform = {.uid = 0,
     .availability = PRODUCT_PLATFORM_UID_KNOWN,
     .direction = PRODUCT_PACKET_DIRECTION_INPUT,
@@ -212,6 +215,11 @@ int main(int argc, char **argv)
   product_vpn_flow_stack_snapshot_t pending = product_vpn_flow_stack_snapshot(stack);
   assert(fixture.session && !pending.direct_sent);
   assert(pending.broker_pending == 1 && pending.broker_peak == 1 && pending.sessions_live == 1);
+  assert(pending.session_stage_live[1] == 1); /* BROKER_PENDING */
+  unsigned sampled = 0;
+  for (unsigned i = 0; i < 8; ++i) sampled += pending.session_stage_highwater[i];
+  /* A local-to-Direct replacement briefly owns both session slots. */
+  assert(sampled == pending.sessions_peak && sampled == 1U + to_direct);
   assert(pending.udp_live == 1 && pending.listener_pcb_live == 2 && pending.udp_pcb_live == 1);
   assert(!pending.step_session_visits && !pending.step_local_visits && !pending.step_closing_visits);
   assert(!product_vpn_flow_stack_broker_complete(stack, 9, fixture.session, 0, 13, 0, 1));
@@ -244,6 +252,11 @@ int main(int argc, char **argv)
   assert(!s.sessions_live && s.sessions_created == s.sessions_closed && !s.broker_pending);
   assert(!s.pcbs && !s.listener_pcb_live && !s.udp_pcb_live && s.pcb_allocations == s.pcb_frees);
   assert(!s.udp_live && !s.tcp_detached && !s.closing_sessions);
+  assert(!s.tcp_credit_waits && !s.tcp_credit_wakes && !s.tcp_credit_wake_timeouts);
+  assert(!s.tcp_credit_waiters_live && !s.tcp_credit_waiters_peak);
+  assert(!s.tcp_fin_wait_1 && !s.tcp_fin_wait_2 && !s.tcp_close_wait);
+  assert(!s.udp_fast_pending && !s.udp_fast_ready && !s.udp_fast_discarded);
+  for (unsigned i = 0; i < 9; ++i) assert(!s.session_stage_live[i]);
   if (!to_local) assert(!s.step_session_visits);
   assert(s.direct_sent == 1 && s.direct_received == 1 && s.output_accepted == 1U+to_direct+to_local);
   assert(!product_vpn_flow_stack_close(stack));

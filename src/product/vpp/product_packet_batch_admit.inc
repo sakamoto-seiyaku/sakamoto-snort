@@ -107,6 +107,7 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
       product_buffer_metadata_t *metadata = &batch->metadata[i];
       if (!rejected)
         {
+          clib_atomic_fetch_add_relax (&graph->published_by_owner[metadata->expected_owner], 1);
           if (!published[batch->targets[i]])
             { published[batch->targets[i]] = 1; stats->primary_publications++; }
           if (metadata->state_bits & PRODUCT_META_TRACE)
@@ -129,9 +130,10 @@ product_primary_batch_flush (vlib_main_t *vm, vlib_node_runtime_t *node,
             (unsigned long long) (hq->tail - hq->head), metadata->fragment_bundle_count);
         }
       metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
-      product_handoff_credit_release (graph, metadata->expected_owner);
+      product_primary_credit_returned (graph, metadata->expected_owner);
       clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
       clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, 1);
+      clib_atomic_fetch_add_relax (&graph->enqueue_reject_by_owner[metadata->expected_owner], 1);
       product_packet_lease_t lease;
       product_lease_from_metadata (metadata, buffer, &lease);
       if (product_packet_bypass_primary_capacity (
@@ -177,6 +179,7 @@ product_primary_batch_append (vlib_main_t *vm, vlib_node_runtime_t *node,
       *reason = PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED;
       clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
       clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
+      clib_atomic_fetch_add_relax (&graph->credit_reject_by_owner[owner], 1);
       return 0;
     }
   u16 target = vlib_get_worker_thread_index (owner);

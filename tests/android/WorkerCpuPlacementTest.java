@@ -39,6 +39,16 @@ public final class WorkerCpuPlacementTest {
         require(single.vpnStartupConfig(4).equals(
                 "cpu {\n  main-core 0\n  workers 2\n  ordered-workers 3,4\n}\n\n"),
                 "VPN N=1 starts one owner and one distinct I/O worker");
+        for (String arm : new String[] {"1:2", "4:5", "1,2:4", "4,5:2",
+                "1,2,3:4", "1,2,3:5", "1,2,3,4:5"}) {
+            String[] parts = arm.split(":");
+            WorkerCpuPlacement owners = WorkerCpuPlacement.parse(parts[0]);
+            int count = parts[0].split(",").length;
+            require(owners.vpnStartupConfig(parts[1]).equals("cpu {\n  main-core 0\n  workers "
+                    + (count + 1) + "\n  ordered-workers " + parts[0] + "," + parts[1] + "\n}\n\n"), arm);
+            require(owners.startupConfig().equals("cpu {\n  main-core 0\n  workers "
+                    + count + "\n  ordered-workers " + parts[0] + "\n}\n\n"), "Root " + arm);
+        }
         for (String invalidIo : new String[] {null, "", "0", "1", "3", "1024", "x", "4,5"}) {
             try {
                 forward.vpnStartupConfig(invalidIo);

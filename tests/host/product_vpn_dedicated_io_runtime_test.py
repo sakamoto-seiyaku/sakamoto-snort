@@ -21,11 +21,16 @@ vppctl = stage/'source/build-root/install-vpp-native/vpp/bin/vppctl'
 (output/'plugin.sha256').write_text(hashlib.sha256(
     (artifact/'lib/vpp_plugins/product_core_plugin.so').read_bytes()).hexdigest()+'\n')
 
-for label, owner_count, configured in [('missing', 2, False),
-                                       ('dedicated', 2, True),
-                                       ('single-owner', 1, True),
-                                       ('shared-three', 3, True),
-                                       ('shared-four', 4, True)]:
+cases = [('missing', [1, 2], 3, False), ('dedicated', [1, 2], 3, True),
+         ('single-owner', [1], 2, True), ('shared-three', [1, 2, 1], 3, True),
+         ('shared-four', [1, 2, 1, 2], 3, True)]
+# Indices into this process's allowed CPU set, not device-specific CPU IDs.
+if len(cpus) >= 5:
+    cases.append(('three-io4', [1, 2, 3], 4, True))
+if len(cpus) >= 6:
+    cases.extend([('three-io5', [1, 2, 3], 5, True),
+                  ('four-io5', [1, 2, 3, 4], 5, True)])
+for label, owner_indices, io_index, configured in cases:
     case = output/label
     case.mkdir()
     runtime = case/'runtime'
@@ -33,9 +38,9 @@ for label, owner_count, configured in [('missing', 2, False),
     assert len(os.fsencode(runtime/'tun-control.sock')) < 108, \
         'output path is too long for the Product TUN Unix socket'
     config = case/'startup.conf'
-    owners = [cpus[1], cpus[2], cpus[1], cpus[2]][:owner_count] \
-        if owner_count >= 3 else cpus[1:1+owner_count]
-    io_cpu = cpus[3] if owner_count >= 3 else cpus[1+owner_count]
+    owners = [cpus[index] for index in owner_indices]
+    owner_count = len(owners)
+    io_cpu = cpus[io_index]
     config.write_text(f'''cpu {{ main-core {cpus[0]} workers {owner_count+1} ordered-workers {','.join(map(str, owners))},{io_cpu} }}
 unix {{ nodaemon cli-no-pager runtime-dir {runtime} cli-listen {runtime}/cli.sock }}
 socksvr {{ socket-name {runtime}/api.sock }}

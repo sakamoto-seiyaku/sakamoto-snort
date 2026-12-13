@@ -397,6 +397,133 @@ maxlen1024；128槽接收池和身份账本配套调整，reserve仍8。原64记
 扩容档不作为原固定预算batch规格的默认采用验收。原APK/配置/Stopped已恢复，
 见[全部结果与界限](../../docs/testing/2026-10-13_ROOT_NFQUEUE_CAPACITY_TUNING.md)。
 
+## MAX6v2 / MAX7 · ordinary VPN scaling on Pixel 6a
+
+Start with a stopped, consented debug APK, the selected benchmark network and
+the same rules on both arms. The fixture uses root for veth/netns, diagnostics
+and profiling through `./dev/adb`; the product uses ordinary VpnService. The
+traffic client is shell UID 2000 on CPU6; the peer runs on CPU7. Prepare once
+per installed APK **after** updating the helper. The collector does not install
+APKs. Use fresh output directories.
+
+```sh
+rtk proxy python3 -B tests/benchmark/pixel_quick.py prepare \
+  --suite ordinary-vpn-v1 --peer 10.251.99.2 --port 40720 --no-profile \
+  --output build-output/max7/prepared-A
+rtk proxy python3 -B tests/benchmark/max7_vpn_scaling.py \
+  --manifest build-output/max7/prepared-A/manifest.json --label M6 \
+  --mode quick --port-base 8000 --out-dir build-output/max7/A1
+rtk proxy python3 -B tests/benchmark/max7_vpn_scaling.py \
+  --manifest build-output/max7/prepared-A/manifest.json --label M6 \
+  --mode tcp1-causal --cpu-placement 1,2,3,4:5 --owner 0 --client-port 23000 \
+  --port-base 19000 --out-dir build-output/max7/causal-A
+rtk proxy python3 -B tests/benchmark/max7_vpn_limits.py \
+  --candidate build-output/max7/causal-A --out-dir build-output/max7/causal-report
+```
+
+### Choose the experiment
+
+- Default placements: `1:2`, `4:5`, `1,2:4`, `4,5:2`, `1,2,3,4:5`. Add
+  `--extended` for `1:4`, `1:5`, `4:2`, `1,2,3:4`, `1,2,3:5` or repeat
+  `--cpu-placement` to select individual cells. Reserve 2048 consecutive
+  destination ports per placement per arm (DIRECT first, VPN second).
+  Use disjoint A/B ranges, e.g. 8000 and 32000. TCP uses cold ports verified
+  in both TCP socket tables. Each UDP stage starts at its own aligned
+  64-port base from `max6_vpn_report.port_plan()`. The ready message must
+  cover the whole block. A 61-tuple result is INVALID, never rescaled.
+- `quick`: fresh TCP1, TCP64 → TCP1 → TCP64 → TCP-new → UDP 12k, independent
+  ordinary single- and eight-destination TCP-new, UDP 12k/24k/unpaced,
+  5 s idle and a cold/warm 16-packet burst pair. Each group uses a fresh
+  generation. There is no VPN idle cell in the stopped DIRECT arm.
+- `full`: longer windows plus TCP-new 100/200 attempts/s, the independent
+  100/s EOF diagnostic, 60/180 s eight-port churn, UDP 8/16/32/48/64k,
+  60 s idle and 1/3/10/30 s silence. At 30 s the ordinary HEV session has
+  expired: measure cold only. Use `--burst-samples 20` per round for 100
+  independent bursts per silence over five pairs. Warm requires zero new
+  Broker requests and cold requires at least 16. Both require 16/16 echoes.
+- `tcp1-causal`: F0 fresh TCP1, F1 immediately after TCP64 (no deliberate
+  sleep), F2 after TCP64 and confirmed empty transport. Replay reports
+  actual inter-window gaps. Drain timeout after 180 s invalidates F2.
+  The Pixel IPv4 hash selects destinations for the same download owner and
+  a stable probe owner. Actual CT UID, ports, worker, reply progress and
+  owner commit bytes are authoritative. Change `--owner` to isolate a
+  different core. Keep interest/cadence build switches fixed for F0–F2.
+- `--broker-timing` temporarily sets the timing log property and restores
+  its prior value. Use it in a separate diagnostic round. Java distributions
+  (including queue, lock, dup, protect, bind, close and reply) and native
+  enqueue/receive/round-trip distributions belong to the generation in
+  `broker_by_generation`. Receive wait includes blocking. Never subtract
+  percentiles or attribute a generation total to one sequential window.
+
+### Endpoint and replay contracts
+
+`socket-load server IP BASE [TCP_PORT_COUNT [UDP_PORT_COUNT]]` keeps the
+1/64 defaults. Append `--client-port P` to `client IP PORT ID tcp-fixed MS 1 1`
+to bind P and P+1 (probe). `timeseries_100ms` counts delivered bytes per
+bin, including the last partial bin. `zero_progress_ms_per_second` sums
+empty bins; `max_stall_ms` measures inter-read gaps including the edges.
+`tcp_info` samples at close or peer query (client inner leg, peer outer sender);
+null means unavailable. TCP-new accepts `--dst-port-span N` (1–64). Keep
+the plain 24-byte echo → close result separate from `tcp-new-eof` or
+`tcp-new --mode close-eof` (append the option after positional arguments).
+Per-port attempts, connect errors, EOF debt and oldest deadline cancellation
+remain visible. Only completed echoes backed by CT creates without capacity
+misses qualify for tracked CPS.
+
+```sh
+rtk proxy python3 -B tests/benchmark/max7_vpn_limits.py \
+  --baseline build-output/max7/A1 --candidate build-output/max7/B1 \
+  --out-dir build-output/max7/AB1
+rtk proxy python3 -B tests/benchmark/test_max6_vpn_report.py
+rtk proxy python3 -B tests/benchmark/test_max7_vpn_limits.py
+```
+
+Repeat baseline/candidate arguments in acquisition order within each arm.
+For the burst reference use a matched MAX5v2 arm labelled \`MAX5v2\`.
+Qualification requires at least five alternating pairs (ABBA or BAAB
+blocks), the same device, Android build, helper, rules, MTU and topology,
+and ≥1000 TCP probes per arm. `summary.md` lists median/worst rates and
+paired changes. `limits.json` retains per-window checks, costs, pressure,
+owner attribution and the attained coverage of the paired median interval
+(only 93.75% for five independent pairs). Exit codes: PASS 0, FAIL 1,
+OPEN 2. Invalid captures cannot pass. Missing bypass, energy, thermal or
+long-term evidence remains OPEN; instant battery current is not energy.
+
+Replay reads raw evidence, not cached metrics. Each VPN window brackets
+the client with CLI (the registered flow command is `show product flows`),
+task identity, affinity, user/system ticks, scheduler, frequency, RSS/PSS
+and environment snapshots. Rates use client monotonic elapsed time. The
+UDP ledger reports signed differences and total VPP CPU per unit at each
+stage. TUN, primary, policy and HEV include concurrent traffic and probes;
+without an explicit policy counter, publications less policy drops is only
+a bound. Negative gaps expose mixed scope. Only peer-deduplicated payload
+counts toward goodput. DIRECT (P0) and full-core projections are separate
+from product measurements (P1 TUN, P2 graph, P3 transport, P4 Broker/socket,
+P5 end-to-end). Lost WSL replies retry reads, never the load. Check
+`campaign.json`, `peer-cleanup.txt`, `placement-before.json` and native
+stop logs before resuming after interrupted teardown.
+
+### Profile against an unprofiled round
+
+```sh
+rtk proxy python3 -B tests/benchmark/max7_vpn_profile.py capture \
+  --manifest build-output/max7/prepared-A/manifest.json --label M6-profile \
+  --mode quick --port-base 32000 --out-dir build-output/max7/profile-A
+rtk proxy python3 -B tests/benchmark/max7_vpn_profile.py report \
+  --round build-output/max7/profile-A --control build-output/max7/A1 \
+  --symbolizer "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-symbolizer" \
+  --object "$RECORDED_DSO=$MATCHING_UNSTRIPPED_ELF" --out-dir build-output/max7/hotspots
+```
+
+Use NDK r29's simpleperf directory with `--sdk` if it differs from the
+repository default. Repeat `--object` for exact recorded DSO paths. The
+reports retain every sampled leaf, split VPP workers and RuntimeService
+threads by TID and user/kernel domain, and compare CPU-clock shares with
+independently bracketed /proc ticks. PMU counts are in-window sample-period
+estimates. No off-CPU duration is added to CPU service. Unsupported events,
+unresolved syscall attribution and missing denominators yield absent/null
+costs. Compare `profiled_over_control` before using hotspot evidence.
+
 ## MAX5 ordinary VPN · Pixel 6a
 
 Use a stopped, consented **debug** build on Pixel `28201JEGR0XPAJ`. The test

@@ -4,10 +4,11 @@
 #include <vlib/vlib.h>
 #include "product_packet_completion.h"
 #include "product_vpn_flow_stack.h"
+#include "product_vpn_pending_slots.h"
 #include "product_runtime_topology.h"
 
 enum {
-  PRODUCT_VPN_TUN_CAPTURE_CAPACITY = 128,
+  PRODUCT_VPN_TUN_CAPTURE_CAPACITY = PRODUCT_VPN_PENDING_CAPACITY,
   PRODUCT_VPN_RETURN_WORKERS = PRODUCT_VPP_MAX_FLOW_OWNERS - 1,
   PRODUCT_VPN_RETURN_CAPACITY = 128,
 };
@@ -21,7 +22,9 @@ int product_vpn_tun_product_ready (void);
 int product_vpn_tun_start (vlib_main_t *vm, u64 generation);
 u64 product_vpn_tun_attached (void);
 u64 product_vpn_tun_captured (void);
-/* Owner-side hint, not a reservation or a promise of a later wakeup. */
+/* Origin reclaim and CLI must never arm an owner waiter. */
+uint32_t product_vpn_tun_return_peek(uint32_t owner, uint64_t generation);
+/* Owner-only: arms recovery at low water. Does not reserve a credit. */
 uint32_t product_vpn_tun_return_available(uint32_t owner, uint64_t generation);
 /* N1 only: the owner crossing and the origin's armed recheck must agree. */
 static inline uint32_t product_vpn_tun_primary_watermark(uint32_t capacity)

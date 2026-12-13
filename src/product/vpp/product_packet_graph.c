@@ -322,6 +322,9 @@ typedef struct
   u32 completion_pending_returns;
   u64 primary_published, primary_received, primary_rejected;
   u64 primary_rejected_credit, primary_rejected_enqueue;
+  u64 published_by_owner[PRODUCT_GRAPH_WORKERS];
+  u64 credit_reject_by_owner[PRODUCT_GRAPH_WORKERS];
+  u64 enqueue_reject_by_owner[PRODUCT_GRAPH_WORKERS];
   u64 owner_delivery_checks, owner_delivery_failures;
   u64 completion_returns, completion_deferred, completion_retry_attempts;
 #endif
@@ -1013,7 +1016,6 @@ invalid_span:
   return 0;
 }
 
-#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 static u64
 product_packet_event_clock_ns (void)
 {
@@ -1023,6 +1025,7 @@ product_packet_event_clock_ns (void)
   return (u64) value.tv_sec * UINT64_C (1000000000) + value.tv_nsec;
 }
 
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 static const char *
 product_packet_evidence_source (const product_packet_lease_t *lease)
 {
@@ -1141,13 +1144,20 @@ product_handoff_credit_release (product_packet_graph_main_t *graph,
 }
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+/* The last available credit can be restored by a retained enqueue
+ * rejection as well as a dequeue. Both must honor an armed capture wait. */
 static void
-product_primary_credit_dequeued (product_packet_graph_main_t *graph, u16 owner)
+product_primary_credit_returned (product_packet_graph_main_t *graph, u16 owner)
 {
   u32 previous = product_handoff_credit_release (graph, owner);
-  if (graph->owner_count != 1 ||
-      graph->adapter_kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN)
-    return;
+  if (graph->adapter_kind != PRODUCT_ADAPTER_OBLIGATION_VPN_TUN) return;
+  if (graph->owner_count > 1)
+    {
+      /* A multi-shard wait is only for aggregate exhaustion. Any owner
+       * reopening can make progress; never wait for the slowest shard. */
+      if (!previous) product_vpn_tun_primary_recovered (graph->generation);
+      return;
+    }
 
   u32 capacity = graph->primary_credit_limit;
   u32 watermark = product_vpn_tun_primary_watermark (capacity);
@@ -1354,6 +1364,7 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
       *reason = PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED;
       clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
       clib_atomic_fetch_add_relax (&graph->primary_rejected_credit, 1);
+      clib_atomic_fetch_add_relax (&graph->credit_reject_by_owner[owner], 1);
       return 0;
     }
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
@@ -1391,12 +1402,14 @@ product_primary_handoff (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
       metadata->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
       product_metadata_store (vlib_get_buffer (vm, bi), metadata);
-      product_handoff_credit_release (graph, owner);
+      product_primary_credit_returned (graph, owner);
       clib_atomic_fetch_add_relax (&graph->primary_rejected, 1);
       clib_atomic_fetch_add_relax (&graph->primary_rejected_enqueue, 1);
+      clib_atomic_fetch_add_relax (&graph->enqueue_reject_by_owner[owner], 1);
       return 0;
     }
   clib_atomic_fetch_add_relax (&graph->primary_published, 1);
+  clib_atomic_fetch_add_relax (&graph->published_by_owner[owner], 1);
   /* The receiver may already own/free bi. Read only this local metadata copy. */
   if (metadata->state_bits & PRODUCT_META_TRACE)
     fprintf (stderr, "s205 event=primary_accepted thread=%u buffer=%u token=%llu generation=%llu owner=%u target_thread=%u\n",
@@ -1866,7 +1879,7 @@ VLIB_NODE_FN (product_packet_policy_node)
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT)
         {
-          product_primary_credit_dequeued (graph, metadata.expected_owner);
+          product_primary_credit_returned (graph, metadata.expected_owner);
           metadata.state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
           product_metadata_store (buffer, &metadata);
           clib_atomic_fetch_add_relax (&graph->primary_received, 1);
@@ -2073,7 +2086,9 @@ VLIB_NODE_FN(product_vpn_egress_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   u32 *from = vlib_frame_vector_args(frame);
-  product_packet_graph_vpn_batch_t returns = {.node = node, .next = 1};
+  product_packet_graph_vpn_batch_t returns = {
+    .node = node, .next = 1, .flush_first = frame->n_vectors <= 4,
+  };
   int attempted = 0;
   for (u32 i = 0; i < frame->n_vectors; ++i) {
     vlib_buffer_t *buffer = vlib_get_buffer(vm, from[i]);
@@ -2106,7 +2121,7 @@ VLIB_NODE_FN(product_vpn_egress_node)
     vlib_buffer_enqueue_to_single_next(vm, node, &from[i], 0, 1);
   }
   product_packet_graph_flush_vpn_returns(vm, &returns);
-  if (attempted) product_vpn_flow_stack_driver_input_done(vm);
+  if (attempted) product_vpn_flow_stack_driver_input_done(vm, returns.flush_ns);
   return frame->n_vectors;
 }
 VLIB_REGISTER_NODE(product_vpn_egress_node) = {
@@ -2687,8 +2702,8 @@ VLIB_NODE_FN (product_packet_origin_completion_node)
       if (returned) ++reclaim.return_count;
       if (reclaim.count == PRODUCT_PACKET_BATCH_SIZE ||
           (returned && reclaim.return_count % return_window == 0 &&
-           product_vpn_tun_return_available (completion.obligation.packet_id - 1,
-                                             completion.obligation.queue_generation) < return_window))
+           product_vpn_tun_return_peek (completion.obligation.packet_id - 1,
+                                        completion.obligation.queue_generation) < return_window))
         product_origin_reclaim_flush (vm, &reclaim);
 #else
       if (!root_buffer_returned)
@@ -2834,6 +2849,9 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
     PRODUCT_GRAPH_PRIMARY_SLOTS, PRODUCT_GRAPH_COMPLETION_SLOTS);
   graph->primary_published = graph->primary_received = graph->primary_rejected = 0;
   graph->primary_rejected_credit = graph->primary_rejected_enqueue = 0;
+  clib_memset (graph->published_by_owner, 0, sizeof (graph->published_by_owner));
+  clib_memset (graph->credit_reject_by_owner, 0, sizeof (graph->credit_reject_by_owner));
+  clib_memset (graph->enqueue_reject_by_owner, 0, sizeof (graph->enqueue_reject_by_owner));
   graph->owner_delivery_checks = graph->owner_delivery_failures = 0;
   graph->completion_returns = graph->completion_deferred = graph->completion_retry_attempts = 0;
   graph->completion_pending_returns = 0;
@@ -2938,6 +2956,30 @@ product_packet_graph_handoff_credits (void)
     return product_packet_graph_main.primary_credit_limit;
 #endif
   return PRODUCT_GRAPH_HANDOFF_CREDITS;
+}
+
+void
+product_packet_graph_primary_pressure (uint64_t generation, product_primary_pressure_t *out)
+{
+  *out = (product_primary_pressure_t){0};
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  product_packet_graph_main_t *g = &product_packet_graph_main;
+  if (!generation || generation != g->generation || !g->owner_count ||
+      !clib_atomic_load_acq_n (&g->enabled) || !clib_atomic_load_acq_n (&g->accepting)) return;
+  out->published = clib_atomic_load_acq_n (&g->primary_published);
+  out->rejected = clib_atomic_load_acq_n (&g->primary_rejected);
+  out->min_backlog = g->primary_credit_limit;
+  for (u32 owner = 0; owner < g->owner_count; ++owner)
+    {
+      u32 remaining = clib_atomic_load_acq_n (&g->handoff_credits[owner]);
+      u32 backlog = g->primary_credit_limit - remaining;
+      out->remaining += remaining;
+      if (backlog < out->min_backlog) out->min_backlog = backlog;
+      if (backlog > out->max_backlog) out->max_backlog = backlog;
+    }
+#else
+  (void) generation;
+#endif
 }
 
 uint32_t
@@ -5295,8 +5337,11 @@ void product_packet_graph_flush_vpn_returns (
   if (!batch->count) return;
   /* The worker barrier cannot split a node invocation. Even if admission
    * closes, no fallible operation remains for an already charged buffer. */
+  u64 started = product_packet_event_clock_ns ();
   vlib_buffer_enqueue_to_single_next (vm, batch->node, batch->indices,
                                       batch->next, batch->count);
+  batch->flush_ns += product_packet_event_clock_ns () - started;
+  batch->flush_first = 0;
   batch->count = 0;
 }
 
@@ -5363,7 +5408,7 @@ product_packet_graph_submit_external_batch_internal (
       accepted[i] = 1;
       clib_atomic_fetch_add_relax (&graph->lifecycle_obligations, 1);
       clib_atomic_fetch_add_relax (&graph->lifecycle_buffers, 1);
-      if (batch && batch->count == PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE)
+      if (batch && (batch->flush_first || batch->count == PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE))
         product_packet_graph_flush_vpn_returns (vm, batch);
     }
   if (frame)
@@ -5561,6 +5606,15 @@ product_primary_status_cli (vlib_main_t *vm, unformat_input_t *input,
     vlib_cli_output (vm, "primary.owner=%u credit=%u flows=%u",
       owner, clib_atomic_load_acq_n (&g->handoff_credits[owner]),
       product_flow_entry_pool_active_count (g->flow_pools[owner]));
+  product_primary_pressure_t pressure;
+  product_packet_graph_primary_pressure (g->generation, &pressure);
+  vlib_cli_output (vm, "primary.pressure generation=%llu remaining=%u min_backlog=%u max_backlog=%u",
+    (unsigned long long) g->generation, pressure.remaining, pressure.min_backlog, pressure.max_backlog);
+  for (u32 owner = 0; owner < g->owner_count; ++owner)
+    vlib_cli_output (vm, "primary.admission owner=%u published=%llu rejected_credit=%llu rejected_enqueue=%llu",
+      owner, (unsigned long long) clib_atomic_load_acq_n (&g->published_by_owner[owner]),
+      (unsigned long long) clib_atomic_load_acq_n (&g->credit_reject_by_owner[owner]),
+      (unsigned long long) clib_atomic_load_acq_n (&g->enqueue_reject_by_owner[owner]));
   vlib_cli_output (vm, "primary.rejection generation=%llu credit=%llu enqueue=%llu",
     (unsigned long long) g->generation,
     (unsigned long long) clib_atomic_load_acq_n (&g->primary_rejected_credit),

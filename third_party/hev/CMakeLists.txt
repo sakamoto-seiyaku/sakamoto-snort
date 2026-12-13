@@ -87,7 +87,7 @@ if(SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT)
     SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT=1)
 endif()
 option(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
-  "Use 131072-byte owner-local TCP sndbuf/ring with unchanged receive window" ON)
+  "Use wide owner-local TCP sndbuf/ring with unchanged receive window" ON)
 if(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT)
   target_compile_definitions(sakamoto_hev_lwip PUBLIC
     SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=1)
@@ -119,6 +119,29 @@ add_library(sakamoto_hev_session STATIC
 set_target_properties(sakamoto_hev_session PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(sakamoto_hev_session PRIVATE c_std_11)
 target_compile_definitions(sakamoto_hev_session PRIVATE SAKAMOTO_HEV_DIRECT_ONLY=1 _GNU_SOURCE)
+function(hev_tuning target setting default choices description)
+  set(key "SAKAMOTO_PRODUCT_VPN_${setting}")
+  set(${key} "${default}" CACHE STRING "${description}")
+  if(NOT "${${key}}" MATCHES "^(${choices})$")
+    message(FATAL_ERROR "${key} must match ${choices}")
+  endif()
+  target_compile_definitions(${target} PUBLIC "${key}=${${key}}")
+endfunction()
+
+hev_tuning(sakamoto_hev_lwip TCP_WINDOW_BYTES 131072 "131072|262144"
+  "Wide TCP send buffer and Direct ring bytes")
+if(NOT SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT AND
+   NOT SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES STREQUAL "131072")
+  message(FATAL_ERROR "256 KiB requires SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=ON")
+endif()
+hev_tuning(sakamoto_hev_session TCP_COMMIT_MSS 4 "1|2|4|8"
+  "Maximum negotiated MSS per Direct receive round")
+hev_tuning(sakamoto_hev_session TCP_CREDIT_PACING 1 "0|1"
+  "Early return backpressure (0 selects MAX6)")
+hev_tuning(sakamoto_hev_task REACTOR_CADENCE 0 "0|1|4"
+  "External poll interval in quanta (0 selects adaptive)")
+hev_tuning(sakamoto_hev_session UDP_BATCH_SIZE 16 "16|32"
+  "Maximum datagrams per fast UDP syscall")
 option(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
   "Send bounded ready UDP datagrams in one owner-local syscall" ON)
 if(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT)
@@ -134,8 +157,6 @@ endif()
 option(SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
   "Gate socket readiness by the owner-local TCP ring and pending writes" OFF)
 if(SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT)
-  target_compile_definitions(sakamoto_hev_task PUBLIC
-    SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=1)
   target_compile_definitions(sakamoto_hev_session PUBLIC
     SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=1)
 endif()
@@ -219,6 +240,10 @@ if(SAKAMOTO_HEV_TESTS)
   add_test(NAME sakamoto-hev-owner-tcp6-test COMMAND ${HEV_TCP_TEST_COMMAND} ipv6)
   set_tests_properties(sakamoto-hev-owner-tcp4-test sakamoto-hev-owner-tcp6-test PROPERTIES TIMEOUT 30)
   foreach(family IN ITEMS ipv4 ipv6)
+    if(SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING)
+      add_test(NAME sakamoto-hev-owner-${family}-credit-test COMMAND ${HEV_TCP_TEST_COMMAND} ${family} credit)
+      set_tests_properties(sakamoto-hev-owner-${family}-credit-test PROPERTIES TIMEOUT 10)
+    endif()
     foreach(mode IN ITEMS refusal unreachable reset remote-fin underlay hold-ack session-capacity pcb-capacity
                            socket-capacity packet-credit pbuf-capacity)
       add_test(NAME sakamoto-hev-owner-${family}-${mode}-test COMMAND ${HEV_TCP_TEST_COMMAND} ${family} ${mode})

@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "product_vpn_socket_broker.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -48,6 +52,61 @@ static void make_reply(unsigned char *data, uint64_t generation,
   put64(data + 8, generation); put64(data + 16, session); put32(data + 24, 1);
   put32(data + 28, error); put64(data + 32, 11); put32(data + 44, flags);
 }
+
+/* Model the owner accepting exactly one completion per pending session. */
+static int complete_once(void *opaque, uint64_t generation, uint64_t session,
+                         unsigned error, uint64_t epoch, uint32_t context, int known)
+{
+  unsigned *pending = opaque;
+  assert(generation == 7 && epoch == 11 && !error && !context && !known);
+  if (session > 2 || !pending[session]) return -1;
+  pending[session] = 0;
+  return 0;
+}
+
+static void batch_stats(int original)
+{
+  int pair[2];
+  assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+  product_vpn_socket_broker_t broker;
+  assert(!setenv("SAKAMOTO_PRODUCT_VPN_BROKER_TIMING", "1", 1));
+  assert(!product_vpn_socket_broker_open(&broker, pair[0], 7, 1));
+  assert(!unsetenv("SAKAMOTO_PRODUCT_VPN_BROKER_TIMING"));
+  unsigned pending[] = {0, 1, 1};
+  unsigned char data[48];
+  for (unsigned session = 1; session <= 2; ++session) {
+    assert(!product_vpn_socket_broker_request(&broker, 7, session, original));
+    assert(recv(pair[1], data, sizeof(data), 0) == 32);
+  }
+  /* Reversed completion followed by duplicate and expired IDs. */
+  for (unsigned i = 0; i < 58; ++i) {
+    make_reply(data, 7, i == 0 ? 2 : i < 3 ? 1 : 3, 3, 0);
+    assert(send(pair[1], data, 48, 0) == 48);
+  }
+  assert(!product_vpn_socket_broker_receive(&broker, 0, complete_once, NULL, pending));
+  for (unsigned budget = 8; budget <= 32; budget *= 2)
+    assert(product_vpn_socket_broker_receive(&broker, budget, complete_once, NULL, pending) == budget);
+  assert(product_vpn_socket_broker_receive(&broker, 32, complete_once, NULL, pending) == 2);
+  assert(!product_vpn_socket_broker_receive(&broker, 32, complete_once, NULL, pending));
+  assert(!pending[1] && !pending[2] && broker.replies == 2 && broker.stale == 56);
+  product_vpn_broker_stats_t stats;
+  product_vpn_socket_broker_snapshot(&broker, &stats);
+  assert(stats.owner == 1 && stats.generation == 7 && stats.timing);
+  assert(stats.receive_calls == 5 && stats.datagrams == 58 && stats.full_batches == 3);
+  assert(stats.would_block == 1 && stats.batch_high_watermark == 32);
+  assert(stats.budget_calls[8] == 1 && stats.budget_calls[16] == 1 && stats.budget_calls[32] == 3);
+  assert(stats.budget_hits[8] == 1 && stats.budget_hits[16] == 1 && stats.budget_hits[32] == 1);
+  assert(stats.batch_size[8] == 1 && stats.batch_size[16] == 1 &&
+         stats.batch_size[32] == 1 && stats.batch_size[2] == 1);
+  assert(stats.enqueue_ns.count == 2 && stats.receive_batch_ns.count == 4);
+  assert(stats.round_trip_ns.count == 2 && !stats.timing_evictions && stats.unmatched_replies == 56);
+  assert(product_vpn_broker_percentile_ns(&stats.round_trip_ns, 99) == stats.round_trip_ns.max);
+  close(pair[1]);
+  assert(!product_vpn_socket_broker_receive(&broker, 32, complete_once, NULL, pending));
+  assert(broker.disconnected == 1 && broker.stats.datagrams == 58);
+  product_vpn_socket_broker_close(&broker);
+}
+
 int main(void)
 {
   unsigned baseline = fd_count();
@@ -58,6 +117,7 @@ int main(void)
   assert(fcntl(pair[0], F_GETFL) & O_NONBLOCK);
   int original = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   assert(original >= 0);
+  batch_stats(original);
   assert(product_vpn_socket_broker_request(&broker, 6, 5, original) == -1);
   assert(!product_vpn_socket_broker_request(&broker, 7, 5, original));
   unsigned char request[32];

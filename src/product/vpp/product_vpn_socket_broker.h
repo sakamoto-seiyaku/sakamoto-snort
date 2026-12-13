@@ -22,6 +22,7 @@ enum {
   PRODUCT_VPN_BROKER_REQUEST_BYTES = 32,
   PRODUCT_VPN_BROKER_REPLY_BYTES = 48,
   PRODUCT_VPN_BROKER_BATCH = 32,
+  PRODUCT_VPN_BROKER_TIMING_SLOTS = 512,
   PRODUCT_VPN_BROKER_PROTECTED = 1,
   PRODUCT_VPN_BROKER_BOUND = 2,
   PRODUCT_VPN_BROKER_CONTEXT_KNOWN = 4,
@@ -31,6 +32,23 @@ enum {
   PRODUCT_VPN_BROKER_ERROR_NO_UNDERLAY = 5,
 };
 
+/* Owner-local observations, never part of a datagram. Times are ns. */
+typedef struct {
+  uint64_t count, total, max, max_session, buckets[65];
+} product_vpn_broker_time_t;
+
+typedef struct {
+  uint64_t generation;
+  uint32_t owner, timing;
+  uint64_t receive_calls, datagrams, full_batches, would_block, interrupted;
+  uint64_t budget_calls[PRODUCT_VPN_BROKER_BATCH + 1];
+  uint64_t budget_hits[PRODUCT_VPN_BROKER_BATCH + 1];
+  uint64_t batch_size[PRODUCT_VPN_BROKER_BATCH + 1]; /* Nonempty drains only. */
+  unsigned batch_high_watermark;
+  uint64_t timing_evictions, unmatched_replies;
+  product_vpn_broker_time_t enqueue_ns, receive_batch_ns, round_trip_ns;
+} product_vpn_broker_stats_t;
+
 typedef struct {
   int fd;
   uint32_t owner;
@@ -38,6 +56,9 @@ typedef struct {
   uint64_t requests, replies, rejected, stale, disconnected, invalidations;
   uint64_t fault_request_at;
   uint32_t fault_operation;
+  product_vpn_broker_stats_t stats;
+  /* Bounded telemetry only. Collisions never decide whether to deliver a reply. */
+  struct { uint64_t session, start_ns; } pending[PRODUCT_VPN_BROKER_TIMING_SLOTS];
 } product_vpn_socket_broker_t;
 
 typedef int (*product_vpn_socket_broker_reply_fn)(void *opaque,
@@ -51,6 +72,12 @@ typedef int (*product_vpn_socket_broker_invalidate_fn)(void *opaque,
 int product_vpn_socket_broker_open(product_vpn_socket_broker_t *broker,
   int fd, uint64_t generation, uint32_t owner);
 void product_vpn_socket_broker_close(product_vpn_socket_broker_t *broker);
+/* Snapshot on the owner or under its barrier. Calls include empty polls;
+ * full_batches means the caller's clamped 8/16/32 (or other) budget was used. */
+void product_vpn_socket_broker_snapshot(const product_vpn_socket_broker_t *broker,
+  product_vpn_broker_stats_t *out);
+uint64_t product_vpn_broker_percentile_ns(const product_vpn_broker_time_t *time,
+  unsigned percentile);
 /* Borrows original_fd. Successful send creates a receiver-owned descriptor
  * reference, never transfers the HEV session's original reference. */
 int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,

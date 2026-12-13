@@ -60,6 +60,37 @@ def check_experiments():
                 environment[key] = selected
             command = ['bash', '-ec', parser + 'echo "$vpn_tcp_buffer_experiment $vpn_tcp_buffer_bytes"', 'flags']
             assert subprocess.check_output(command, env=environment, text=True).split() == [selected or 'ON', size]
+        tuning = {
+            'TCP_WINDOW_BYTES': ('131072', '262144'),
+            'TCP_COMMIT_MSS': ('4', '1', '2', '8'),
+            'TCP_CREDIT_PACING': ('1', '0'),
+            'REACTOR_CADENCE': ('0', '1', '4'),
+            'UDP_BATCH_SIZE': ('16', '32'),
+        }
+        for arm, choices in tuning.items():
+            key = 'SAKAMOTO_PRODUCT_VPN_' + arm
+            name = 'vpn_' + arm.lower()
+            assert f' {arm} {choices[0]} "' in cmake
+            assert f'"{name}=${name}"' in builder
+            assert f'-D{key}=${name}' in builder.replace('"', '')
+            assert f'"{arm}=${name}"' in builder and ':STRING=' in builder
+            if arm != 'TCP_WINDOW_BYTES':
+                prop = 'vpn' + arm.title().replace('_', '')
+                assert f'{prop}=${name}' in android
+                assert f'strict_manifest_value "$product_manifest" {prop}' in android
+                assert f'"$staged_{name}" == "${name}"' in android
+                assert 'experiment.' + name.replace('_', '.') + '=$' + name in host
+            observed = 'vpn_tcp_buffer_bytes' if arm == 'TCP_WINDOW_BYTES' else name
+            command = ['bash', '-ec', parser + 'echo "$' + observed + '"', 'flags']
+            clean = {'PATH': os.environ['PATH']}
+            assert subprocess.check_output(command, env=clean, text=True).strip() == choices[0]
+            for value in choices:
+                env = {**clean, key: value}
+                assert subprocess.check_output(command, env=env, text=True).strip() == value
+                override = [*command, f'-D{key}={value}']
+                assert subprocess.check_output(override, env=clean, text=True).strip() == value
+            for bad in ('', '3', 'invalid'):
+                assert subprocess.run([*command, f'-D{key}={bad}'], env=clean, capture_output=True).returncode == 2
         parser += 'echo "$vpn_udp_batch_experiment $vpn_tcp_progress_experiment $vpn_tcp_batch_experiment"'
         for selected in (None, *keys):
             environment = {'PATH': os.environ['PATH']}
@@ -84,10 +115,14 @@ check_experiments()
 patches = ROOT / 'third_party/hev/patches'
 series = json.loads((patches / 'series.json').read_text())
 start = next(i for i, entry in enumerate(series) if entry['file'] == '0020-bounded-fin-retry.patch')
-for number in range(21, 25):
+for number in range(21, 27):
     entry = series[start + number - 20]
     assert entry['file'].startswith(f'{number:04d}-')
     assert hashlib.sha256((patches / entry['file']).read_bytes()).hexdigest() == entry['sha256']
+
+
+assert [entry['file'] for entry in series[start + 5:start + 7]] == [
+    '0025-credit-aware-tcp-progress.patch', '0026-sparse-reactor-cadence.patch']
 
 
 def snapshot(root, version, glue):

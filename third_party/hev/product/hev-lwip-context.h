@@ -49,6 +49,13 @@ typedef struct {
   err_t (*tcp_input_guard)(void *opaque, struct tcp_pcb *pcb);
   struct tcp_pcb *(*tcp_lookup)(void *opaque, u16_t remote_port, u16_t local_port);
   void (*tcp_transition)(struct tcp_pcb *pcb);
+  uint32_t (*tcp_data_budget)(struct tcp_pcb *pcb);
+  void (*tcp_data_deferred)(struct tcp_pcb *pcb);
+  void (*tcp_flight)(struct tcp_pcb *pcb, uint32_t bytes, int sent);
+  /* Cumulative owner-local observations, independent of socket interest. */
+  uint64_t tcp_flight_bytes, tcp_flight_updated_ns, tcp_flight_byte_ns;
+  uint64_t tcp_ack_wakes, tcp_ack_to_ready_ns, tcp_ack_ready_to_run_ns;
+  uint64_t tcp_rexmit_requeues, tcp_rto_commits, tcp_zero_windows, tcp_delayed_ack_expiries;
   /* The owner schedules retired records; lwIP retains both segment queues
    * and the actual RTO/backoff operation. */
   int (*tcp_fin_schedule)(struct tcp_pcb *pcb);
@@ -111,6 +118,7 @@ void hev_lwip_pcb_freed(unsigned type, void *object);
 /* Internal synchronous output from TCP input/timers with an already bound owner. */
 err_t hev_lwip_tcp_output(hev_lwip_context_t *context, struct tcp_pcb *pcb);
 err_t hev_lwip_tcp_input_guard(struct tcp_pcb *pcb);
+uint64_t hev_lwip_flight_integral(const hev_lwip_context_t *context, uint64_t now_ns);
 int hev_lwip_fin_only(const struct tcp_pcb *pcb);
 void hev_lwip_fin_queued(struct pbuf *p);
 void hev_lwip_fin_submitted(struct pbuf *p);

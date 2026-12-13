@@ -121,5 +121,17 @@
     "sha256": "201061b3129d39ca5bc0b8794a83435ed0de4f690e288257236e3b05e60816f5",
     "purpose": "Poll external I/O every four runnable quanta with immediate full-batch, timer and exit checks",
     "regression": "tests/host/hev_owner_scheduler_test.c"
+  },
+  {
+    "file": "0025-credit-aware-tcp-progress.patch",
+    "sha256": "8a9e98732518a7e6904acc02f266c2d7d45a86fa76fad465b2057711e9e1a9ed",
+    "purpose": "Bound Direct reads and commits by return headroom, pace window-reopened payload without gating control, and observe TCP flight, ACK and retransmission progress",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_lwip_state_audit.py"
+  },
+  {
+    "file": "0026-sparse-reactor-cadence.patch",
+    "sha256": "eca89d9142aaf96382aaaf5d162965516f82dd8732a580a0a2a7319be5204214",
+    "purpose": "Observe first wakes independently of socket interest and amortize external reactor polls only with sustained runnable backlog",
+    "regression": "tests/host/hev_owner_scheduler_test.c; tests/host/hev_owner_transport_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

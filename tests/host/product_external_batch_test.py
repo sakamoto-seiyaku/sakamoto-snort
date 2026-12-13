@@ -107,6 +107,7 @@ typedef struct {
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static unsigned dns_stops, tcp_stops;
+static u64 product_packet_event_clock_ns(void) { static u64 tick; return ++tick; }
 static u32 product_packet_graph_worker_count(void) { return product_packet_graph_main.owner_count; }
 static void product_dns_owner_stop(product_dns_owner_t *owner) { owner->active=0; ++dns_stops; }
 static void product_dns_tcp_stop(product_dns_tcp_owner_t *owner) {
@@ -671,6 +672,18 @@ static void native_return_frames(void) {
 #if TEST_NATIVE_ENQUEUE
   assert(native_frames[0].n_vectors==1);
 #endif
+  /* The first sparse return is published immediately, even before the
+   * callback exits. Debt and producer validation still precede enqueue. */
+  reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  expect(items,1,one,0);
+  pending.flush_first=1;
+  u64 before=pending.flush_ns;
+  native_callback_active=1;
+  assert(product_packet_graph_stage_vpn_return(&vm,&pending,7,&items[0].platform,&items[0].obligation));
+  assert(!pending.flush_first && !pending.count && native_puts==1 && native_ordinal==1);
+  product_packet_graph_flush_vpn_returns(&vm,&pending);
+  assert(pending.flush_ns==before+1 && native_puts==1);
+  native_callback_active=0;
   /* The I/O worker cannot impersonate a generating FlowOwner. */
   vm.thread_index=7;
   assert(!product_packet_graph_stage_vpn_return(&vm,&pending,UINT32_MAX,&items[0].platform,&items[0].obligation));

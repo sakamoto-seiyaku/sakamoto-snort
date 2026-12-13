@@ -129,16 +129,24 @@ typedef struct {
 typedef struct {
   u64 generation, primary_published, primary_rejected;
   u64 primary_rejected_credit, primary_rejected_enqueue;
+  u64 published_by_owner[PRODUCT_GRAPH_WORKERS], credit_reject_by_owner[PRODUCT_GRAPH_WORKERS];
+  u64 enqueue_reject_by_owner[PRODUCT_GRAPH_WORKERS];
   u64 completion_returns, completion_deferred, completion_retry_attempts;
   u32 primary_frame_queue, completion_return_frame_queue, primary_credit_limit;
   u32 handoff_credits[PRODUCT_GRAPH_WORKERS], lifecycle_handoffs;
   u32 completion_pending_returns, lifecycle_buffers, lifecycle_obligations;
   u32 lifecycle_completion_frames, lifecycle_settlements, lifecycle_returns;
-  u32 misroute_next;
+  u32 misroute_next, owner_count;
+  product_adapter_obligation_kind_t adapter_kind;
 } product_packet_graph_main_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
 static product_packet_graph_main_t product_packet_graph_main;
+static unsigned primary_edges;
+static void product_vpn_tun_primary_recovered(uint64_t generation) {
+  assert(generation==product_packet_graph_main.generation);
+  ++primary_edges;
+}
 static struct { u32 index; } product_packet_completion_retry_node = { 21 };
 #define TEST_BUFFERS 768
 static u8 *arena;
@@ -242,7 +250,7 @@ static int product_vpn_tun_complete_from_graph(vlib_main_t *, u32,
   const product_packet_completion_frame_t *);
 static void product_vpn_tun_return_freed(vlib_main_t *, u32,
   const product_packet_completion_frame_t *);
-static uint32_t product_vpn_tun_return_available(uint32_t owner, uint64_t generation) {
+static uint32_t product_vpn_tun_return_peek(uint32_t owner, uint64_t generation) {
   assert(!owner && generation==product_packet_graph_main.generation);
   return origin_case==2 ? 0 : 128;
 }
@@ -275,6 +283,10 @@ dependencies = "\n".join(function(graph, name) for name in (
     "product_packet_graph_get_platform_facts", "product_metadata_terminal_intent",
     "product_metadata_set_terminal_intent", "product_metadata_from_lease",
     "product_lease_from_metadata", "product_handoff_credit_reserve", "product_handoff_credit_release"))
+tun_header = (PRODUCT / "product_vpn_tun_adapter.h").read_text()
+watermark = tun_header.index("static inline uint32_t product_vpn_tun_primary_watermark")
+dependencies += tun_header[watermark:tun_header.index("\n}", watermark)+2] + "\n"
+dependencies += function(graph, "product_primary_credit_returned")
 dependencies += function(admit, "product_batch_prefetch_buffer")
 stats = r'''
 static product_packet_batch_stats_t packet_stats[PRODUCT_GRAPH_WORKERS + 1];
@@ -438,7 +450,7 @@ static void reset(void) {
   };
   bulk_reads = prefetches = native_calls = physical_publications = 0;
   interrupts = scheduled = schedules = release_primary_on_transfer = 0;
-  native_free_calls = origin_case = 0;
+  native_free_calls = origin_case = primary_edges = 0;
 }
 
 static vlib_buffer_t *new_buffer(u32 index) {
@@ -524,6 +536,11 @@ static void primary_mixed64_regression(void) {
   assert(native_sizes[0]==64 && batch.count==0);
   assert(product_packet_graph_main.handoff_credits[0]==16 && product_packet_graph_main.handoff_credits[1]==16);
   assert(product_packet_graph_main.lifecycle_handoffs==64);
+  for(unsigned i=0;i<2;++i) {
+    assert(product_packet_graph_main.published_by_owner[i]==32);
+    assert(!product_packet_graph_main.credit_reject_by_owner[i]);
+    assert(!product_packet_graph_main.enqueue_reject_by_owner[i]);
+  }
 }
 
 static void primary_partial(void) {
@@ -539,6 +556,10 @@ static void primary_partial(void) {
   product_primary_batch_flush(&vm, &node, &batch);
   assert(batch.count == 0 && native_calls == 1 && native_sizes[0] == 8);
   assert(product_packet_graph_main.primary_published == 5 && product_packet_graph_main.primary_rejected == 3);
+  assert(product_packet_graph_main.published_by_owner[0] == 3);
+  assert(product_packet_graph_main.published_by_owner[1] == 2);
+  assert(product_packet_graph_main.enqueue_reject_by_owner[0] == 1);
+  assert(product_packet_graph_main.enqueue_reject_by_owner[1] == 2);
   assert(product_packet_graph_main.primary_rejected_enqueue == 3 && product_packet_graph_main.primary_rejected_credit == 0);
   assert(product_packet_graph_main.handoff_credits[0] == 29 && product_packet_graph_main.handoff_credits[1] == 30);
   assert(product_packet_graph_main.lifecycle_handoffs == 5);
@@ -615,6 +636,18 @@ static void primary_boundaries(void) {
   product_primary_batch_flush(&vm, &node, &batch);
   assert(product_packet_graph_main.handoff_credits[0] == 32 && product_packet_graph_main.handoff_credits[1] == 32);
   assert(product_packet_graph_main.lifecycle_handoffs == 0);
+  reset();
+  product_packet_graph_main.adapter_kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN;
+  product_packet_graph_main.owner_count=2;
+  product_packet_graph_main.handoff_credits[0]=0;
+  product_packet_graph_main.handoff_credits[1]=1;
+  product_packet_graph_main.lifecycle_handoffs=63;
+  metadata=primary(0,1,PRODUCT_PACKET_PROVENANCE_VPN_TUN);
+  rejected[0]=1;
+  assert(product_primary_batch_append(&vm,&node,&batch,0,&metadata,&reason));
+  product_primary_batch_flush(&vm,&node,&batch);
+  assert(primary_edges==1 && product_packet_graph_main.handoff_credits[1]==1);
+  assert(product_packet_graph_main.enqueue_reject_by_owner[1]==1);
   puts("PASS primary 64-window/explicit32-credit bounds: flush-before-exhaustion, retained release retry, canonical owner credit, nonblocking rejection");
 }
 
@@ -635,6 +668,9 @@ static void primary_no_progress48(void) {
   assert(!product_packet_graph_main.handoff_credits[1] && product_packet_graph_main.handoff_credits[0]==48);
   assert(product_packet_graph_main.lifecycle_handoffs==48 && live[48] && !attempted[48]);
   assert(product_packet_graph_main.primary_rejected_credit==1);
+  assert(product_packet_graph_main.credit_reject_by_owner[1]==1);
+  assert(!product_packet_graph_main.credit_reject_by_owner[0]);
+  assert(product_packet_graph_main.published_by_owner[1]==48);
   for(u32 i=0;i<48;i++)product_handoff_credit_release(&product_packet_graph_main,1);
   assert(product_packet_graph_main.handoff_credits[1]==48 && !product_packet_graph_main.lifecycle_handoffs);
 }

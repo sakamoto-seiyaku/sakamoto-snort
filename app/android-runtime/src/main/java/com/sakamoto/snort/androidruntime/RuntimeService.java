@@ -50,7 +50,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * supervision, and cleanup. It intentionally remains alive when the Activity
  * is closed or recreated.</p>
  */
-public final class RuntimeService extends VpnService {
+public final class RuntimeService extends VpnService implements VpnSocketBroker.Startup {
     public static final String ACTION_START = RuntimeControlProtocol.ACTION_START;
     public static final String ACTION_QUERY = RuntimeControlProtocol.ACTION_QUERY;
     public static final String ACTION_STOP = RuntimeControlProtocol.ACTION_STOP;
@@ -108,6 +108,11 @@ public final class RuntimeService extends VpnService {
     boolean dnsTestTrust;
     private int requestedHevFlowEntries, hevFlowEntries;
     private int requestedNativeBuffers, nativeBuffers;
+    private int activeBrokerConcurrency = 1;
+    private boolean activeBrokerTiming;
+
+    @Override public int brokerConcurrency() { return activeBrokerConcurrency; }
+    @Override public boolean brokerTiming() { return activeBrokerTiming; }
     private VpnPacketProfile vpnPacketProfile = VpnPacketProfile.standard();
     private final RuntimeLifecycleExecutor lifecycle =
             new RuntimeLifecycleExecutor(SERVICE_INSTANCE_LOCK);
@@ -170,8 +175,7 @@ public final class RuntimeService extends VpnService {
         placementPreferences = new WorkerPlacementPreferences(
                 getSharedPreferences("worker-placement", MODE_PRIVATE));
         try {
-            requestedWorkerPlacement = WorkerCpuPlacement.parse(getSharedPreferences(
-                    "worker-placement", MODE_PRIVATE).getString("workerCpuIds", "1,2"));
+            requestedWorkerPlacement = placementPreferences.savedWorkers();
             activeWorkerPlacement = requestedWorkerPlacement;
         } catch (IllegalArgumentException error) {
             // A corrupt saved choice is not permission to choose other CPUs.
@@ -431,7 +435,24 @@ public final class RuntimeService extends VpnService {
                     requestedNativeBuffers = 0;
                 }
                 if (resuming && !selectWorkerPlacement(profile, null, null)) return;
-                startRuntime(profile);
+                int concurrency = defaultBrokerConcurrency(profile);
+                if (ENABLE_TEST_FAULTS && profile == RuntimeProfile.VPN && !resuming
+                        && intent != null && intent.hasExtra("debugVpnBrokerConcurrency")
+                        && (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    concurrency = intent.getIntExtra("debugVpnBrokerConcurrency", 0);
+                    if (concurrency != 1 && concurrency != 2) {
+                        publishError("invalid_vpn_broker_concurrency",
+                                "debugVpnBrokerConcurrency requires 1 or 2", currentMayBeActive(), currentPid());
+                        return;
+                    }
+                    if (activeProfile == RuntimeProfile.VPN && vpnCapture.hasSocketBrokers()
+                            && concurrency != activeBrokerConcurrency) {
+                        publishError("vpn_broker_requires_restart",
+                                "Stop VPN before changing broker concurrency", true, currentPid());
+                        return;
+                    }
+                }
+                startRuntime(profile, concurrency);
             }, () -> {});
             return START_STICKY;
         }
@@ -725,7 +746,7 @@ public final class RuntimeService extends VpnService {
             if (!selectWorkerPlacement(selected, null, null) || !ensureForeground(selected)) {
                 return controlLifecycleError("runtime_start_failed");
             }
-            startRuntime(selected);
+            startRuntime(selected, defaultBrokerConcurrency(selected));
             if (!RuntimeSnapshot.STATE_RUNNING.equals(snapshot.state) || snapshot.profile != selected)
                 return controlLifecycleError("runtime_start_failed");
         } else if (action == IPC_STOP || action == IPC_PAUSE) {
@@ -784,15 +805,28 @@ public final class RuntimeService extends VpnService {
         }
     }
 
+    // Sample once per launch, including starts from the debug Activity which
+    // forwards only its own typed extras. Recovery retains the failed arm.
+    private int defaultBrokerConcurrency(RuntimeProfile profile) {
+        return ENABLE_TEST_FAULTS && profile == RuntimeProfile.VPN
+                && (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && Log.isLoggable("SakamotoBrokerParallel", Log.DEBUG) ? 2 : 1;
+    }
+
+    /** Automatic recovery retries the same experiment, not a new debug setting. */
     private void startRuntime(RuntimeProfile requestedProfile) {
+        startRuntime(requestedProfile, activeBrokerConcurrency);
+    }
+
+    private void startRuntime(RuntimeProfile requestedProfile, int concurrency) {
         if (destroying || stopRequested || isSupersededServiceInstance()) {
             return;
         }
-        startProductCoreRuntime(requestedProfile);
+        startProductCoreRuntime(requestedProfile, concurrency);
     }
 
     /** Start the profile-specific Product VPP runtime under its exact Adapter contract. */
-    private void startProductCoreRuntime(RuntimeProfile requestedProfile) {
+    private void startProductCoreRuntime(RuntimeProfile requestedProfile, int concurrency) {
         RuntimeProfile selected = requestedProfile == null
                 ? (activeProfile == null ? RuntimeProfile.ROOT : activeProfile)
                 : requestedProfile;
@@ -853,6 +887,9 @@ public final class RuntimeService extends VpnService {
         productCaptureStarted = false;
         activeWorkerPlacement = requestedWorkerPlacement;
         activeTunIoCpuId = requestedTunIoCpuId;
+        activeBrokerConcurrency = selected == RuntimeProfile.VPN ? concurrency : 1;
+        activeBrokerTiming = selected == RuntimeProfile.VPN
+                && Log.isLoggable("SakamotoBrokerTiming", Log.DEBUG);
         initializeProfilePaths(selected);
         if (ENABLE_TEST_FAULTS) {
             vpnGraphValidation = selected == RuntimeProfile.VPN && requestedVpnGraphValidation;
@@ -961,11 +998,14 @@ public final class RuntimeService extends VpnService {
             }
             Process process = vpp.launch(payload, profileRoot, owner, new File(ruleDirectory, "rules.conf"),
                     getApplicationInfo().uid, activeWorkerPlacement.ownerCount, activeTunIoCpuId,
-                    vpnProductFlowStack, vpnGraphValidation, vpnHevValidation, hevLimits,
+                    vpnProductFlowStack, vpnGraphValidation, vpnHevValidation, hevLimits, activeBrokerTiming,
                     rootFaultChannel == null ? null : rootFaultChannel.path(), rootNfqueueFaultMode,
                     ENABLE_TEST_FAULTS ? RuntimeDebugFaultHooks.rootExports(this) : "",
                     ENABLE_TEST_FAULTS ? RuntimeDebugFaultHooks.launchEnvironment(this) : null);
-            appendLog("product_core_launch=started generation=" + generation);
+            appendLog("product_core_launch=started generation=" + generation
+                    + (selected == RuntimeProfile.VPN ? " workerCpuIds=" + activeWorkerPlacement.encode()
+                        + " tunIoCpuId=" + activeTunIoCpuId + " brokerConcurrency=" + activeBrokerConcurrency
+                        + " brokerTiming=" + activeBrokerTiming : ""));
             if (selected == RuntimeProfile.ROOT) {
                 final RootFaultChannel channel = rootFaultChannel;
                 final long launchedGeneration = generation;
@@ -1307,7 +1347,8 @@ public final class RuntimeService extends VpnService {
                 && ownership.verifiedGenerationForStop(rollback, activeProfile, generation)
                 && ownership.terminateProductCoreOwnerProcess(rollback, activeProfile);
         boolean processStopped = ownerStopped && vpp.terminateProductCoreProcess();
-        if (ENABLE_TEST_FAULTS && vpnHevValidation) vpp.archiveNativeLog(getFilesDir(), profileRoot, "s237-last-failure.log");
+        if (ENABLE_TEST_FAULTS && (vpnHevValidation || activeBrokerTiming))
+            vpp.archiveNativeLog(getFilesDir(), profileRoot, "s237-last-failure.log");
         if (activeProfile == RuntimeProfile.ROOT)
             vpp.archiveNativeLog(getFilesDir(), profileRoot, "root-last-failure.log");
         if (closeFailed && nativeExitedBeforeTermination
@@ -1588,7 +1629,7 @@ public final class RuntimeService extends VpnService {
             tunClosed = vpnCapture.drain(productCoreSession, vpp.process(), profileRoot, generation,
                     productCaptureStarted, status -> readiness.validateManagement(generation, status));
             if (!tunClosed) vpp.archiveNativeLog(getFilesDir(), profileRoot, "s297-last-stop-failure.log");
-            if (ENABLE_TEST_FAULTS && vpnHevValidation)
+            if (ENABLE_TEST_FAULTS && (vpnHevValidation || activeBrokerTiming))
                 vpp.archiveNativeLog(getFilesDir(), profileRoot, "s237-last-stop.log");
         }
         // Keep platform facts available until native ingress is quiesced and

@@ -20,7 +20,10 @@
 #define LWIP_WND_SCALE 1
 #define TCP_RCV_SCALE 0
 #ifdef SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
-#define TCP_SND_BUF 131072
+#ifndef SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES
+#define SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES 131072
+#endif
+#define TCP_SND_BUF SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES
 /* RAM header + ROM payload per segment, with room for short/wrapped writes.
  * Allow a normal 1360-byte peer MSS even on a jumbo inner interface. */
 #define TCP_SND_QUEUELEN (4 * ((TCP_SND_BUF + 1359) / 1360))

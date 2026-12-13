@@ -5,10 +5,72 @@
 #include "product_vpn_socket_broker.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t monotonic_ns(void)
+{
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+  return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
+}
+
+static void record_time(product_vpn_broker_time_t *time, uint64_t session,
+                        uint64_t start, uint64_t end)
+{
+  if (!start || end < start) return;
+  uint64_t ns = end - start;
+  unsigned bucket = ns <= 1 ? 0 : 64 - __builtin_clzll(ns - 1);
+  ++time->buckets[bucket];
+  ++time->count;
+  time->total += ns;
+  if (ns > time->max) { time->max = ns; time->max_session = session; }
+}
+
+uint64_t product_vpn_broker_percentile_ns(const product_vpn_broker_time_t *time,
+  unsigned percentile)
+{
+  if (!time || !time->count || !percentile || percentile > 100) return 0;
+  uint64_t rank = (time->count * percentile + 99) / 100;
+  for (unsigned i = 0; i < 64; ++i) {
+    if (rank <= time->buckets[i]) {
+      uint64_t upper = UINT64_C(1) << i;
+      return upper < time->max ? upper : time->max;
+    }
+    rank -= time->buckets[i];
+  }
+  return time->max;
+}
+
+void product_vpn_socket_broker_snapshot(const product_vpn_socket_broker_t *broker,
+  product_vpn_broker_stats_t *out)
+{
+  if (broker && out) *out = broker->stats;
+}
+
+static void report_time(const product_vpn_broker_stats_t *stats, const char *name,
+                        const product_vpn_broker_time_t *time)
+{
+  fprintf(stderr, "s237 broker_timing generation=%" PRIu64 " owner=%" PRIu32
+    " stage=%s count=%" PRIu64 " total=%" PRIu64 " p50=%" PRIu64 " p95=%" PRIu64
+    " p99=%" PRIu64 " max=%" PRIu64 " max_session=%" PRIu64 "\n",
+    stats->generation, stats->owner, name, time->count, time->total,
+    product_vpn_broker_percentile_ns(time, 50), product_vpn_broker_percentile_ns(time, 95),
+    product_vpn_broker_percentile_ns(time, 99), time->max, time->max_session);
+}
+
+/* Include the DNS namespace bit in the index. Always compare the entire
+ * session: evicted, duplicate and late replies must never borrow a sample. */
+static unsigned timing_slot(uint64_t session)
+{
+  return (unsigned)((session ^ (session >> 55)) % PRODUCT_VPN_BROKER_TIMING_SLOTS);
+}
 
 static void put32(unsigned char *p, uint32_t value)
 { for (unsigned i = 0; i < 4; ++i) p[i] = value >> (24 - i * 8); }
@@ -45,6 +107,10 @@ int product_vpn_socket_broker_open(product_vpn_socket_broker_t *broker,
   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC))
     goto rejected;
   broker->fd = fd; broker->generation = generation; broker->owner = owner;
+  broker->stats.generation = generation;
+  broker->stats.owner = owner;
+  const char *timing = getenv("SAKAMOTO_PRODUCT_VPN_BROKER_TIMING");
+  broker->stats.timing = timing && !strcmp(timing, "1");
   return 0;
 rejected:
   if (fd >= 0) close(fd);
@@ -53,9 +119,26 @@ rejected:
 
 void product_vpn_socket_broker_close(product_vpn_socket_broker_t *broker)
 {
-  if (!broker) return;
-  if (broker->fd >= 0) close(broker->fd);
+  if (!broker || broker->fd < 0) return;
+  close(broker->fd);
   broker->fd = -1;
+  const product_vpn_broker_stats_t *stats = &broker->stats;
+  if (stats->timing) {
+    fprintf(stderr, "s237 broker_batches generation=%" PRIu64 " owner=%" PRIu32
+      " calls=%" PRIu64 " datagrams=%" PRIu64 " full=%" PRIu64 " would_block=%" PRIu64
+      " budget8_calls=%" PRIu64 " budget8_hits=%" PRIu64
+      " budget16_calls=%" PRIu64 " budget16_hits=%" PRIu64
+      " budget32_calls=%" PRIu64 " budget32_hits=%" PRIu64
+      " interrupted=%" PRIu64 " high_watermark=%u evictions=%" PRIu64 " unmatched=%" PRIu64 "\n",
+      stats->generation, stats->owner, stats->receive_calls, stats->datagrams,
+      stats->full_batches, stats->would_block, stats->budget_calls[8], stats->budget_hits[8],
+      stats->budget_calls[16], stats->budget_hits[16], stats->budget_calls[32], stats->budget_hits[32],
+      stats->interrupted, stats->batch_high_watermark,
+      stats->timing_evictions, stats->unmatched_replies);
+    report_time(stats, "enqueueNs", &stats->enqueue_ns);
+    report_time(stats, "receiveBatchNs", &stats->receive_batch_ns);
+    report_time(stats, "roundTripNs", &stats->round_trip_ns);
+  }
 }
 
 int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
@@ -78,11 +161,19 @@ int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
   header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
   header->cmsg_len = CMSG_LEN(sizeof(int));
   memcpy(CMSG_DATA(header), &original_fd, sizeof(original_fd));
+  uint64_t start = broker->stats.timing ? monotonic_ns() : 0;
   if (sendmsg(broker->fd, &message, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof(data)) {
     ++broker->rejected;
     return -1;
   }
   ++broker->requests;
+  if (start) {
+    record_time(&broker->stats.enqueue_ns, session, start, monotonic_ns());
+    unsigned slot = timing_slot(session);
+    if (broker->pending[slot].session) ++broker->stats.timing_evictions;
+    broker->pending[slot].session = session;
+    broker->pending[slot].start_ns = start;
+  }
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (inject) { broker->fault_request_at = 0; broker->fault_operation = 0; }
 #endif
@@ -109,13 +200,34 @@ unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
     messages[i].msg_hdr.msg_iov = &spans[i];
     messages[i].msg_hdr.msg_iovlen = 1;
   }
+  product_vpn_broker_stats_t *stats = &broker->stats;
+  ++stats->receive_calls;
+  ++stats->budget_calls[budget];
+  uint64_t start = stats->timing ? monotonic_ns() : 0;
   int ready = recvmmsg(broker->fd, messages, budget, MSG_DONTWAIT | MSG_CMSG_CLOEXEC, NULL);
   if (ready < 0) {
-    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK) ++stats->would_block;
+    else if (errno == EINTR) ++stats->interrupted;
+    else {
       ++broker->disconnected;
       product_vpn_socket_broker_close(broker);
     }
     return 0;
+  }
+  uint64_t received = stats->timing ? monotonic_ns() : 0;
+  /* A disconnected seqpacket peer may fill the rest of the vector with
+   * zero-length EOFs. Account actual datagrams before any callback/close. */
+  unsigned count = 0;
+  while (count < (unsigned)ready && messages[count].msg_len) ++count;
+  if (count) {
+    stats->datagrams += count;
+    ++stats->batch_size[count];
+    if (count == budget) {
+      ++stats->full_batches;
+      ++stats->budget_hits[budget];
+    }
+    if (count > stats->batch_high_watermark) stats->batch_high_watermark = count;
+    if (start) record_time(&stats->receive_batch_ns, 0, start, received);
   }
   unsigned consumed = 0;
   while (consumed < (unsigned)ready && broker->fd >= 0) {
@@ -159,6 +271,13 @@ unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
           && error != PRODUCT_VPN_BROKER_ERROR_NO_UNDERLAY)) {
       ++broker->rejected;
       continue;
+    }
+    if (stats->timing) {
+      unsigned slot = timing_slot(session);
+      if (broker->pending[slot].session == session) {
+        record_time(&stats->round_trip_ns, session, broker->pending[slot].start_ns, received);
+        broker->pending[slot].session = 0;
+      } else ++stats->unmatched_replies;
     }
     if (reply(opaque, generation, session, error, get64(data + 32),
               get32(data + 40), !!(flags & PRODUCT_VPN_BROKER_CONTEXT_KNOWN)))

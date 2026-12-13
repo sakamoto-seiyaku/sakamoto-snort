@@ -23,7 +23,8 @@ int product_vpn_flow_stack_driver_ready(void);
 int product_vpn_flow_stack_driver_reject_after(uint32_t owner, uint32_t packets);
 struct product_packet_graph_vpn_batch;
 /* Finish once per attempted frame, including rejection with session close. */
-void product_vpn_flow_stack_driver_input_done(vlib_main_t *vm);
+void product_vpn_flow_stack_driver_input_done(vlib_main_t *vm, uint64_t flush_ns);
+/* Cross-worker publication only. HEV consumes the edge on its own worker. */
 void product_vpn_flow_stack_driver_return_recovered(uint32_t owner, uint64_t generation);
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
   vlib_main_t *vm, struct product_packet_graph_vpn_batch *batch,

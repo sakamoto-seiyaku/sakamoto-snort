@@ -215,6 +215,11 @@ uint32_t product_packet_graph_worker_count (void);
 uint64_t product_packet_graph_hash_seed (void);
 uint32_t product_packet_graph_handoff_credits (void);
 /* Snapshot only. Admission still reserves the canonical owner's credit. */
+typedef struct {
+  uint64_t published, rejected;
+  uint32_t remaining, min_backlog, max_backlog;
+} product_primary_pressure_t;
+void product_packet_graph_primary_pressure(uint64_t generation, product_primary_pressure_t *out);
 uint32_t product_packet_graph_primary_credit_available (uint32_t owner, uint64_t generation);
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
 int product_packet_graph_primary_zero_configured (uint64_t generation);
@@ -277,6 +282,8 @@ u32 product_packet_graph_submit_external_batch (
 typedef struct product_packet_graph_vpn_batch {
   vlib_node_runtime_t *node;
   u32 next, count;
+  u64 flush_ns;
+  u8 flush_first;
   u32 indices[PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE];
 } product_packet_graph_vpn_batch_t;
 int product_packet_graph_stage_vpn_return (

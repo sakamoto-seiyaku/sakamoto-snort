@@ -29,7 +29,11 @@ typedef struct {
   uint64_t ready_delay_ns, ready_delay_max_ns, ready_delay_over_1ms;
   uint64_t step_ns, step_max_ns, step_over_1ms;
   uint64_t armed_deadline_ns, broker_drains, credit_wakes;
-  uint32_t index;
+  uint64_t broker_ns, local_tcp_ns, return_flush_ns, hev_step_ns;
+  uint64_t udp_drain_step_ns, tcp_progress_step_ns, mixed_step_ns, other_step_ns;
+  uint64_t last_turn_ns, sparse_turns, broker_budget_hits, notified_tasks;
+  uint32_t index, credit_recovered, broker_budget;
+  unsigned sparse;
   unsigned high_input, busy_turns, broker_ready;
   uint8_t *local_message;
   size_t local_capacity, local_length;
@@ -84,6 +88,7 @@ void product_vpn_flow_stack_driver_return_recovered(uint32_t index, uint64_t gen
   if (!__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE) ||
       owner->generation != generation ||
       __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) return;
+  __atomic_store_n(&owner->credit_recovered, 1, __ATOMIC_RELEASE);
   __atomic_fetch_add(&owner->credit_wakes, 1, __ATOMIC_RELAXED);
   schedule(vlib_get_main_by_index(vlib_get_worker_thread_index(index)));
 }
@@ -270,6 +275,9 @@ static int start_owner(uint64_t generation, u32 index)
   owner->index = index;
   owner->generation = generation;
   owner->high_input = owner->busy_turns = owner->broker_ready = 0;
+  owner->credit_recovered = 0;
+  owner->broker_budget = 8;
+  owner->last_turn_ns = 0;
   owner->armed_deadline_ns = UINT64_MAX;
   owner->broker.fd = -1;
   owner->timer_fd = -1;
@@ -450,11 +458,13 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
   return result;
 }
 
-void product_vpn_flow_stack_driver_input_done(vlib_main_t *vm)
+void product_vpn_flow_stack_driver_input_done(vlib_main_t *vm, uint64_t flush_ns)
 {
   if (!vm->thread_index || vlib_get_worker_index(vm->thread_index) >= active_owner_count())
     return;
-  if (owners[vlib_get_worker_index(vm->thread_index)].stack) schedule(vm);
+  product_vpn_stack_owner_t *owner = &owners[vlib_get_worker_index(vm->thread_index)];
+  owner->return_flush_ns += flush_ns;
+  if (owner->stack) schedule(vm);
 }
 
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_local_udp(
@@ -544,16 +554,63 @@ static u32 driver_quanta(product_vpn_stack_owner_t *owner)
   if (owner->snapshot.input_packets >= 768) owner->high_input = 1;
   else if (owner->snapshot.input_packets < 512) owner->high_input = 0;
   if (owner->snapshot.input_packets >= 960 || owner->busy_turns >= 4) return 32;
-  return owner->high_input || owner->busy_turns >= 2 ? 16 : 8;
+  /* Serve the first fan-out after idle without waiting for busy hysteresis. */
+  return owner->sparse || owner->high_input || owner->busy_turns >= 2 ? 16 : 8;
 }
 
-static unsigned drain_broker(product_vpn_stack_owner_t *owner)
+static unsigned drain_broker(product_vpn_stack_owner_t *owner, u64 turn_started)
 {
   if (!owner->broker_ready) return 0;
+  u64 started = clock_ns();
+  unsigned budget = owner->broker_budget;
   ++owner->broker_drains;
-  unsigned received = product_vpn_socket_broker_receive(&owner->broker, 8, reply, invalidate, owner);
-  owner->broker_ready = received == 8 && !owner->broker.disconnected;
+  /* Only a full receive is backlog evidence. Grow a single ordered vector
+   * if doubling its observed cost still leaves half the turn for HEV. */
+  unsigned received = product_vpn_socket_broker_receive(&owner->broker, budget,
+    reply, invalidate, owner);
+  u64 finished = clock_ns();
+  owner->broker_ns += finished - started;
+  owner->broker_ready = received == budget && !owner->broker.disconnected;
+  owner->broker_budget = 8;
+  if (owner->broker_ready) {
+    ++owner->broker_budget_hits;
+    if (finished - turn_started < 50000)
+      owner->broker_budget = budget < PRODUCT_VPN_BROKER_BATCH ? 2 * budget : budget;
+  }
   return received;
+}
+
+static void consume_return_credit(product_vpn_stack_owner_t *owner)
+{
+  if (__atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) return;
+  unsigned recovered = __atomic_exchange_n(&owner->credit_recovered, 0, __ATOMIC_ACQ_REL);
+  if (!recovered && !owner->snapshot.tcp_credit_waiters_live) return;
+  /* A different output may already have spent the edge. Re-arm on the
+   * actual owner before entering HEV, never from the origin worker. */
+  u32 available = product_vpn_tun_return_available(owner->index, owner->generation);
+  /* HEV wakes a bounded FIFO prefix. A partial wake can leave room
+   * without another crossing, so check live waiters on subsequent turns. */
+  owner->notified_tasks += product_vpn_flow_stack_notify_return_credit(
+    owner->stack, owner->generation, available);
+}
+
+/* HEV executes both transports inside a single opaque step. Classify its
+ * wall interval once, by actual progress; mixed work is never double billed. */
+static void record_step(product_vpn_stack_owner_t *owner,
+  const product_vpn_flow_stack_snapshot_t *after, u64 elapsed)
+{
+  const product_vpn_flow_stack_snapshot_t *before = &owner->snapshot;
+  int udp = after->udp_fast_sparse_drains != before->udp_fast_sparse_drains ||
+            after->udp_fast_bulk_drains != before->udp_fast_bulk_drains ||
+            after->udp_send_calls != before->udp_send_calls;
+  int tcp = after->tcp_rx_rounds != before->tcp_rx_rounds ||
+            after->tcp_commits != before->tcp_commits ||
+            after->tcp_output_calls != before->tcp_output_calls;
+  owner->hev_step_ns += elapsed;
+  if (udp && tcp) owner->mixed_step_ns += elapsed;
+  else if (udp) owner->udp_drain_step_ns += elapsed;
+  else if (tcp) owner->tcp_progress_step_ns += elapsed;
+  else owner->other_step_ns += elapsed;
 }
 
 VLIB_NODE_FN(product_vpn_flow_stack_input_node)
@@ -585,9 +642,16 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     owner->hold_until_ms = 0;
   }
 #endif
-  product_packet_graph_vpn_batch_t returns = {.node = node, .next = 0};
+  owner->sparse = !owner->last_turn_ns || turn_started - owner->last_turn_ns >= 1000000;
+  if (owner->sparse) {
+    ++owner->sparse_turns;
+    owner->busy_turns = 0;
+  }
+  product_packet_graph_vpn_batch_t returns = {
+    .node = node, .next = 0, .flush_first = owner->sparse,
+  };
   owner->output_batch = &returns;
-  unsigned received = drain_broker(owner);
+  unsigned received = drain_broker(owner, turn_started);
   if (owner->broker.disconnected) {
     __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&owner->stop_requested, 1, __ATOMIC_RELEASE);
@@ -604,17 +668,25 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
   }
   /* One cooperative 200 us turn, not 200 us per quantum. A slow broker
    * still leaves HEV a progress opportunity; zero would disable its cap. */
+  consume_return_credit(owner);
+  u32 quanta = driver_quanta(owner);
   u64 step_started = clock_ns();
   u64 spent_us = (step_started - turn_started) / 1000;
   u32 budget_us = spent_us < 200 ? 200 - (u32)spent_us : 1;
-  u32 quanta = driver_quanta(owner);
   product_vpn_flow_stack_step_result_t result =
     product_vpn_flow_stack_step(owner->stack, quanta, budget_us);
   u64 timer_base = clock_ns();
+  /* Publish sparse returns before local DNS work, including a partial tail.
+   * Keep the original inclusive step_timing series for AB comparisons. */
+  if (owner->sparse) product_packet_graph_flush_vpn_returns(vm, &returns);
+  u64 local_started = clock_ns();
   int more_local = !owner->stop_requested && local_tcp_drain(owner, turn_started + 200000);
+  owner->local_tcp_ns += clock_ns() - local_started;
   owner->output_batch = NULL;
   product_packet_graph_flush_vpn_returns(vm, &returns);
-  u64 step_elapsed = clock_ns() - step_started;
+  owner->return_flush_ns += returns.flush_ns;
+  owner->last_turn_ns = clock_ns();
+  u64 step_elapsed = owner->last_turn_ns - step_started;
   if (!result.runnable || result.quanta < quanta || step_elapsed >= 200000)
     owner->busy_turns = 0;
   else if (owner->busy_turns < 4)
@@ -623,7 +695,9 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
   if (step_elapsed > owner->step_max_ns) owner->step_max_ns = step_elapsed;
   if (step_elapsed > 1000000) ++owner->step_over_1ms;
   if (!received && !result.quanta && !result.runnable) ++owner->empty_steps;
-  owner->snapshot = product_vpn_flow_stack_snapshot(owner->stack);
+  product_vpn_flow_stack_snapshot_t after = product_vpn_flow_stack_snapshot(owner->stack);
+  record_step(owner, &after, timer_base - step_started);
+  owner->snapshot = after;
   if (result.stopped && !product_root_dns_adapter_pending(owner->index) && !product_packet_graph_buffer_debt() &&
       !product_packet_graph_obligation_debt() && !product_packet_graph_completion_frame_debt()) {
     unsubscribe(&owner->reactor_file); unsubscribe(&owner->broker_file);
@@ -649,8 +723,20 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
       (unsigned long long)product_packet_graph_completion_frame_debt(), owner->snapshot.local_udp_sessions);
     vlib_node_set_state(vm, node->node_index, VLIB_NODE_STATE_DISABLED);
   } else {
-    arm_timer(owner, result.timeout_ms, timer_base);
-    if (result.runnable || owner->broker_ready || more_local || result.stopped) schedule(vm);
+    /* A stopped shard cannot retire another worker's graph debt. Use a
+     * shutdown-only one-shot rather than spinning the input node. */
+    arm_timer(owner, result.stopped ? 1 : result.timeout_ms, timer_base);
+    if (!result.stopped) {
+      unsigned runnable = result.runnable || owner->broker_ready || more_local;
+      if (!runnable && after.tcp_credit_waiters_live) {
+        /* Do not post a speculative turn for blocked waiters. If all the
+         * previously woken tasks went idle, post only for a real new wake. */
+        u64 previous = owner->notified_tasks;
+        consume_return_credit(owner);
+        runnable = owner->notified_tasks != previous;
+      }
+      if (runnable) schedule(vm);
+    }
   }
   return received + result.quanta;
 }
@@ -659,6 +745,31 @@ VLIB_REGISTER_NODE(product_vpn_flow_stack_input_node) = {
   .state = VLIB_NODE_STATE_DISABLED,
   .n_next_nodes = 1, .next_nodes = {[0] = "product-packet-admit"},
 };
+
+static void broker_status(vlib_main_t *vm, const product_vpn_stack_owner_t *owner)
+{
+  product_vpn_broker_stats_t stats;
+  product_vpn_socket_broker_snapshot(&owner->broker, &stats);
+  vlib_cli_output(vm, "flow_stack.broker_receive owner=%u receive_calls=%llu datagrams=%llu full_batches=%llu would_block=%llu interrupted=%llu batch_high_watermark=%u timing_evictions=%llu unmatched_replies=%llu",
+    owner->index, (unsigned long long)stats.receive_calls, (unsigned long long)stats.datagrams,
+    (unsigned long long)stats.full_batches, (unsigned long long)stats.would_block,
+    (unsigned long long)stats.interrupted, stats.batch_high_watermark,
+    (unsigned long long)stats.timing_evictions, (unsigned long long)stats.unmatched_replies);
+  if (!stats.timing) return;
+  const product_vpn_broker_time_t *times[] = {
+    &stats.enqueue_ns, &stats.receive_batch_ns, &stats.round_trip_ns,
+  };
+  static const char *names[] = {"enqueue", "receive_batch", "round_trip"};
+  for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); ++i) {
+    const product_vpn_broker_time_t *t = times[i];
+    vlib_cli_output(vm, "flow_stack.broker_timing owner=%u phase=%s count=%llu total_ns=%llu p50_ns=%llu p95_ns=%llu p99_ns=%llu max_ns=%llu max_session=%llu",
+      owner->index, names[i], (unsigned long long)t->count, (unsigned long long)t->total,
+      (unsigned long long)product_vpn_broker_percentile_ns(t, 50),
+      (unsigned long long)product_vpn_broker_percentile_ns(t, 95),
+      (unsigned long long)product_vpn_broker_percentile_ns(t, 99),
+      (unsigned long long)t->max, (unsigned long long)t->max_session);
+  }
+}
 
 static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
                             vlib_cli_command_t *command)
@@ -767,6 +878,31 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)s->sockets_closed, (unsigned long long)owner->broker.requests,
     (unsigned long long)owner->broker.replies, (unsigned long long)owner->broker.stale,
     (unsigned long long)owner->broker.rejected);
+  broker_status(vm, owner);
+  vlib_cli_output(vm, "flow_stack.turn_timing owner=%u queue_ns=%llu broker_ns=%llu hev_step_ns=%llu local_tcp_ns=%llu return_flush_ns=%llu sparse_turns=%llu broker_budget=%u broker_budget_hits=%llu",
+    index, (unsigned long long)owner->ready_delay_ns, (unsigned long long)owner->broker_ns,
+    (unsigned long long)owner->hev_step_ns, (unsigned long long)owner->local_tcp_ns,
+    (unsigned long long)owner->return_flush_ns, (unsigned long long)owner->sparse_turns,
+    owner->broker_budget, (unsigned long long)owner->broker_budget_hits);
+  vlib_cli_output(vm, "flow_stack.step_activity owner=%u udp_drain_step_ns=%llu tcp_progress_step_ns=%llu mixed_step_ns=%llu other_step_ns=%llu",
+    index, (unsigned long long)owner->udp_drain_step_ns, (unsigned long long)owner->tcp_progress_step_ns,
+    (unsigned long long)owner->mixed_step_ns, (unsigned long long)owner->other_step_ns);
+  vlib_cli_output(vm, "flow_stack.tcp_credit owner=%u tcp_credit_waits=%llu tcp_credit_wakes=%llu tcp_credit_wake_timeouts=%llu tcp_credit_waiters_live=%u tcp_credit_waiters_peak=%u notified_tasks=%llu",
+    index, (unsigned long long)s->tcp_credit_waits, (unsigned long long)s->tcp_credit_wakes,
+    (unsigned long long)s->tcp_credit_wake_timeouts, s->tcp_credit_waiters_live,
+    s->tcp_credit_waiters_peak, (unsigned long long)owner->notified_tasks);
+  vlib_cli_output(vm, "flow_stack.tcp_wait_buffer owner=%u tcp_wait_sndbuf_zero_ns=%llu tcp_wait_ring_full_ns=%llu",
+    index, (unsigned long long)s->tcp_wait_sndbuf_zero_ns, (unsigned long long)s->tcp_wait_ring_full_ns);
+  vlib_cli_output(vm, "flow_stack.udp_fast owner=%u udp_fast_enqueued=%llu udp_fast_discarded=%llu udp_bad_length=%llu udp_bad_checksum=%llu udp_fast_pending=%u udp_fast_ready=%u udp_fast_sparse_drains=%llu udp_fast_bulk_drains=%llu",
+    index, (unsigned long long)s->udp_fast_enqueued, (unsigned long long)s->udp_fast_discarded,
+    (unsigned long long)s->udp_bad_length, (unsigned long long)s->udp_bad_checksum,
+    s->udp_fast_pending, s->udp_fast_ready, (unsigned long long)s->udp_fast_sparse_drains,
+    (unsigned long long)s->udp_fast_bulk_drains);
+  vlib_cli_output(vm, "flow_stack.tcp_close owner=%u tcp_fin_wait_1=%u tcp_fin_wait_2=%u tcp_close_wait=%u",
+    index, s->tcp_fin_wait_1, s->tcp_fin_wait_2, s->tcp_close_wait);
+  for (unsigned i = 0; i < 9; ++i)
+    vlib_cli_output(vm, "flow_stack.session_stage owner=%u stage=%u session_stage_live=%u session_stage_highwater=%u",
+      index, i, s->session_stage_live[i], s->session_stage_highwater[i]);
   }
   return NULL;
 }

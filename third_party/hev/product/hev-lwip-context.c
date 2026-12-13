@@ -86,6 +86,12 @@ err_t hev_lwip_tcp_input_guard(struct tcp_pcb *pcb)
   return current->tcp_input_guard ?
     current->tcp_input_guard(current->tcp_opaque, pcb) : ERR_OK;
 }
+/* Includes the still-open interval; take unsigned deltas between samples. */
+uint64_t hev_lwip_flight_integral(const hev_lwip_context_t *context, uint64_t now_ns)
+{
+  return context->tcp_flight_byte_ns +
+    context->tcp_flight_bytes * (now_ns - context->tcp_flight_updated_ns);
+}
 #endif
 
 /* The pinned pbuf flags use 0x01..0x20. Only standalone FINs are

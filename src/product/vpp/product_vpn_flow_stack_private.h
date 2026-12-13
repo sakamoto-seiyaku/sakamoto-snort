@@ -65,6 +65,9 @@ uint64_t product_vpn_flow_stack_local_tcp_reservation(const product_vpn_flow_sta
 
 product_vpn_flow_stack_t *product_vpn_flow_stack_create(
   const product_vpn_flow_stack_config_t *config);
+/* Only the owning worker, outside an active HEV call. */
+uint32_t product_vpn_flow_stack_notify_return_credit(product_vpn_flow_stack_t *stack,
+  uint64_t generation, uint32_t available);
 int product_vpn_flow_stack_broker_complete(product_vpn_flow_stack_t *stack,
   uint64_t generation, uint64_t session, unsigned error, uint64_t underlay_epoch,
   uint32_t network_context, int context_known);

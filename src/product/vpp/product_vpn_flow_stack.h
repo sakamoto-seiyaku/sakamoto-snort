@@ -116,6 +116,16 @@ typedef struct {
   product_vpn_flow_stack_fault_t last_fault;
   int last_fault_error;
   uint8_t running, stopped;
+  uint64_t udp_fast_enqueued, udp_fast_discarded, udp_bad_length, udp_bad_checksum;
+  uint32_t udp_fast_pending, udp_fast_ready;
+  uint64_t tcp_credit_waits, tcp_credit_wakes, tcp_credit_wake_timeouts;
+  uint64_t tcp_wait_sndbuf_zero_ns, tcp_wait_ring_full_ns;
+  uint64_t udp_fast_sparse_drains, udp_fast_bulk_drains;
+  uint32_t tcp_credit_waiters_live, tcp_credit_waiters_peak;
+  /* 0..7 partition active slots; 8 is detached. Highwater is a coherent
+   * occupancy sample, not the sum of independent per-stage maxima. */
+  uint32_t session_stage_live[9], session_stage_highwater[9];
+  uint32_t tcp_fin_wait_1, tcp_fin_wait_2, tcp_close_wait;
 } product_vpn_flow_stack_snapshot_t;
 
 const char *product_vpn_flow_stack_fault_name(product_vpn_flow_stack_fault_t fault);

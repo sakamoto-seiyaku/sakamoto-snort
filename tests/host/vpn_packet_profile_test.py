@@ -12,15 +12,20 @@ DEBUG_JAVA = SOURCE_SETS / 'debug/java'
 PACKAGE = MAIN_JAVA / 'com/sakamoto/snort/androidruntime'
 SOURCES = [PACKAGE / (name + '.java') for name in (
     'VpnPacketProfile', 'VppProcessSupervisor', 'RuntimeProfile', 'ProductCoreOwner',
-    'WorkerCpuPlacement', 'VpnSocketBroker', 'UnderlayNetworkTracker')]
-SOURCES.append(ROOT / 'tests/android/VpnSocketBrokerShutdownTest.java')
+    'WorkerCpuPlacement', 'WorkerPlacementPreferences', 'VpnSocketBroker', 'UnderlayNetworkTracker')]
+BROKER_TESTS = ('VpnSocketBrokerShutdownTest', 'VpnSocketBrokerOrderingTest')
+SOURCES.extend(ROOT / 'tests/android' / (name + '.java') for name in BROKER_TESTS)
 ANDROID_JAR = os.environ.get(
     'SAKAMOTO_ANDROID_ANDROID_JAR', '/home/js/android/lineage/prebuilts/sdk/36/public/android.jar')
 TEST = r'''
 package com.sakamoto.snort.androidruntime;
+import android.content.SharedPreferences;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 public final class ProfileTest {
   static Properties profile(String large,String mtu,String mss,String buffer,String virtual) {
@@ -32,6 +37,83 @@ public final class ProfileTest {
   static void reject(Properties p) throws Exception {
     try { VpnPacketProfile.fromManifest(p); throw new AssertionError("profile accepted: "+p); }
     catch(IOException expected) { }
+  }
+  static void placementRestart(File base) throws Exception {
+    Map<String,String> saved=new HashMap<>();
+    ClassLoader loader=ProfileTest.class.getClassLoader();
+    Object editor=Proxy.newProxyInstance(loader,new Class[]{SharedPreferences.Editor.class},
+        (proxy,method,args)->{
+          switch(method.getName()) {
+            case "putString": saved.put((String)args[0],(String)args[1]); return proxy;
+            case "commit": return true;
+            default: throw new AssertionError(method);
+          }
+        });
+    SharedPreferences prefs=(SharedPreferences)Proxy.newProxyInstance(loader,
+        new Class[]{SharedPreferences.class},(proxy,method,args)->{
+          switch(method.getName()) {
+            case "edit": return editor;
+            case "getString": return saved.getOrDefault(args[0],(String)args[1]);
+            default: throw new AssertionError(method);
+          }
+        });
+    WorkerPlacementPreferences choices=new WorkerPlacementPreferences(prefs);
+    assert choices.savedWorkers().equals(WorkerCpuPlacement.DEFAULT);
+    try {
+      choices.select(RuntimeProfile.VPN,null,null,false,null,null,null);
+      throw new AssertionError("implicit TUN CPU");
+    } catch(WorkerPlacementPreferences.InvalidPlacement error) {
+      assert error.code.equals("invalid_tun_io_cpu_id");
+    }
+    for(String arm:new String[]{"1,2,3:4","1,2,3:5","1,2,3,4:5"}) {
+      String[] parts=arm.split(":");
+      WorkerPlacementPreferences.Selection selection=choices.select(
+          RuntimeProfile.VPN,parts[0],parts[1],false,null,null,null);
+      assert choices.persist(RuntimeProfile.VPN,selection.workers,selection.tunIoCpuId);
+      assert choices.persist(RuntimeProfile.ROOT,selection.workers,null);
+      choices=new WorkerPlacementPreferences(prefs);
+      WorkerPlacementPreferences.Selection restart=choices.select(
+          RuntimeProfile.VPN,null,null,false,null,null,null);
+      assert restart.workers.encode().equals(parts[0]);
+      assert restart.tunIoCpuId.toString().equals(parts[1]);
+      assert choices.select(RuntimeProfile.ROOT,null,null,false,null,null,null).tunIoCpuId==null;
+      try {
+        choices.select(RuntimeProfile.VPN,null,"6",true,RuntimeProfile.VPN,
+            restart.workers,restart.tunIoCpuId);
+        throw new AssertionError("changed live IO CPU");
+      } catch(WorkerPlacementPreferences.InvalidPlacement error) {
+        assert error.code.equals("worker_placement_requires_restart");
+      }
+      File dir=Files.createTempDirectory(base.toPath(),"placement").toFile();
+      String runtime=new File(dir,"runtime").getAbsolutePath();
+      ProductCoreOwner.OwnerRecord owner=ProductCoreOwner.OwnerRecord.create(
+          1,"00000000-0000-0000-0000-000000000001",RuntimeProfile.VPN,runtime,
+          runtime+"/api.sock","host","v26.10");
+      VppProcessSupervisor.prepareProductCoreProfile(dir,base,owner,restart.workers,
+          restart.tunIoCpuId,VpnPacketProfile.standard(),0,false,null,0);
+      String config=Files.readString(new File(dir,"startup.conf").toPath());
+      assert config.contains("ordered-workers "+parts[0]+","+parts[1]+"\n");
+      assert config.endsWith("product-flow-runtime { entries 8192 }\n");
+    }
+  }
+  static void startupEnvironment() throws Exception {
+    Map<String,String> env=new HashMap<>();
+    String key="SAKAMOTO_PRODUCT_VPN_HEV_LIMITS";
+    for(String limits:new String[]{"1,3,1,1,1","256,258,256,1024,8192"}) {
+      VppProcessSupervisor.configureVpnStartup(env,5,true,true,limits);
+      assert limits.equals(env.get(key));
+      assert "5".equals(env.get("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID"));
+      assert "1".equals(env.get("SAKAMOTO_PRODUCT_VPN_BROKER_TIMING"));
+    }
+    VppProcessSupervisor.configureVpnStartup(env,4,false,false,"1,3,1,1,1");
+    assert !env.containsKey(key) && "0".equals(env.get("SAKAMOTO_PRODUCT_VPN_BROKER_TIMING"));
+    for(String limits:new String[]{"1,2,1,1,1","0,3,1,1,1","257,3,1,1,1","1,259,1,1,1",
+        "1,3,257,1,1","1,3,1,1025,1","1,3,1,1,8193","1,3,1,1","1,3,1,1,1,1"}) {
+      try {
+        VppProcessSupervisor.configureVpnStartup(env,5,false,true,limits);
+        throw new AssertionError("invalid limits "+limits);
+      } catch(IOException expected) { assert !env.containsKey(key); }
+    }
   }
   static String startupPools(File base, RuntimeProfile mode, VpnPacketProfile packet, int count,
                              boolean hevValidation, int flowEntries) throws IOException {
@@ -75,6 +157,8 @@ public final class ProfileTest {
     }
     assert !VpnPacketProfile.supportsMtu(9999) && !VpnPacketProfile.supportsMtu(0);
     File base=new File(args[0]).getAbsoluteFile();
+    placementRestart(base);
+    startupEnvironment();
     String vpnFlows="product-flow-runtime { entries 8192 }\n";
     for (VpnPacketProfile packet:new VpnPacketProfile[]{original,previous,large,control}) {
       for (int count:new int[]{0,512,4096})
@@ -118,7 +202,9 @@ with tempfile.TemporaryDirectory(prefix='vpn-packet-profile-') as folder:
     subprocess.run(['javac', '-implicit:none', '-classpath', ANDROID_JAR,
                     '-sourcepath', os.pathsep.join(map(str, (MAIN_JAVA, DEBUG_JAVA))),
                     '-d', str(tmp), *map(str, SOURCES), str(harness)], check=True)
-    subprocess.run(['java', '-ea', '-cp', str(tmp),
+    classpath = os.pathsep.join((str(tmp), ANDROID_JAR))
+    subprocess.run(['java', '-ea', '-cp', classpath,
                     'com.sakamoto.snort.androidruntime.ProfileTest', str(tmp)], check=True)
-    subprocess.run(['java', '-ea', '-cp', os.pathsep.join((str(tmp), ANDROID_JAR)),
-                    'com.sakamoto.snort.androidruntime.VpnSocketBrokerShutdownTest'], check=True)
+    for name in BROKER_TESTS:
+        subprocess.run(['java', '-ea', '-cp', classpath,
+                        'com.sakamoto.snort.androidruntime.' + name], check=True, timeout=30)
