@@ -34,6 +34,14 @@ typedef struct {
   uint8_t flags; /* TCP wire flags; SYN anchors each direction's first byte */
   product_dns_tcp_flow_facts_t flow_facts;
   void *flow_context;
+  /* Optional authoritative policy matcher (e.g. SKIMG002) used in place of
+   * legacy `view` before recording requests or blocking retransmissions. */
+  product_l4_policy_status_t (*custom_match) (
+    void *ctx, const product_l4_policy_packet_t *packet,
+    const product_dns_response_t *facts, uint8_t stage,
+    product_l4_policy_position_t position, product_l4_policy_match_result_t *match);
+  int (*custom_is_domain_drop) (void *ctx, const product_l4_policy_match_result_t *match);
+  void *custom_match_context;
 } product_dns_tcp_input_t;
 
 typedef struct {

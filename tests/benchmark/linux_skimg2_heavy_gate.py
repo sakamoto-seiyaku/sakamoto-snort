@@ -47,6 +47,38 @@ from linux_nfq_matrix_gate import (  # noqa: E402
 
 HTTP_PORT = 18080
 TLS_PORT = 18443
+DNS_PORT = 53
+
+
+def require_isolated_netns() -> None:
+    """Refuse to run --inside on the host network namespace."""
+    self_ns = os.readlink("/proc/self/ns/net")
+    try:
+        init_ns = os.readlink("/proc/1/ns/net")
+    except OSError:
+        init_ns = ""
+    uid_map = Path("/proc/self/uid_map").read_text().strip()
+    # Unprivileged unshare -Urn maps uid 0 -> non-zero host uid, and has a distinct netns
+    require(
+        os.environ.get("SAKAMOTO_SKIMG2_GATE_ISOLATED") == "1"
+        and (not init_ns or self_ns != init_ns)
+        and bool(uid_map)
+        and not uid_map.startswith("0 0 "),
+        f"refusing to run --inside outside isolated unshare -Urn (netns={self_ns} uid_map={uid_map!r})",
+    )
+
+
+def build_dns_query(domain: str, qid: int = 0x1234) -> bytes:
+    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
+    return struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + labels + struct.pack("!HH", 1, 1)
+
+
+def build_dns_reply(query: bytes) -> bytes:
+    qid = struct.unpack("!H", query[:2])[0]
+    qsec = query[12:]
+    # Pointer to offset 12 (0xc00c), Type A, Class IN, TTL 60, RDLEN 4, 198.51.100.7
+    ans = struct.pack("!HHHLH4s", 0xC00C, 1, 1, 60, 4, socket.inet_aton("198.51.100.7"))
+    return struct.pack("!HHHHHH", qid, 0x8180, 1, 1, 0, 0) + qsec + ans
 
 
 def parse_kv(text: str) -> dict[str, str]:
@@ -108,19 +140,11 @@ class StandaloneSkimg2Product(MatrixProduct):
         self.env["SAKAMOTO_PRODUCT_SKIMG2_DIR"] = str(trusted_dir)
 
     def policy(self, drop):
-        # Explicitly install ZERO legacy rules so SKIMG002 is the SOLE policy engine.
-        initial = self.rules("export")
-        doc = initial["configuration"]
-        doc["rules"] = []
-        path = self.out / "empty-legacy.json"
-        path.write_text(json.dumps(doc, indent=2))
-        applied = self.rules("import", str(initial["saved_revision"]), path)
-        active = self.rules("export")
-        require(
-            active["active_revision"] == applied["saved_revision"] == active["saved_revision"]
-            and len(active["active_versions"]) == 0,
-            f"failed to clear legacy policy: {active}",
-        )
+        # Intentionally DO NOT publish any legacy policy snapshot at startup!
+        # The legacy bank stays at generation=0, revision=0, snapshot_hash=0 so
+        # SKIMG002 MUST supply its own non-zero snapshot_hash (otherwise FlowEntry
+        # rejects every packet with INVALID_REVISION).
+        return
 
     def install_hooks(self):
         rules = (
@@ -128,7 +152,8 @@ class StandaloneSkimg2Product(MatrixProduct):
             if self.nft
             else ["*filter", ":INPUT ACCEPT [0:0]", ":FORWARD ACCEPT [0:0]", ":OUTPUT ACCEPT [0:0]"]
         )
-        tcp_ports_nft = f"{{ {PORT}, {HTTP_PORT}, {TLS_PORT} }}"
+        tcp_ports_nft = f"{{ {PORT}, {HTTP_PORT}, {TLS_PORT}, {DNS_PORT} }}"
+        udp_ports_nft = f"{{ {PORT}, {DNS_PORT} }}"
         for chain, interface, port_dir, first, second in (
             ("output", "o", "d", "s", "d"),
             ("input", "i", "s", "d", "s"),
@@ -137,14 +162,14 @@ class StandaloneSkimg2Product(MatrixProduct):
                 rules.append(f"add chain ip matrix {chain} {{ type filter hook {chain} priority 0; }}")
             for proto, seed in (("tcp", 6), ("udp", 17)):
                 if self.nft:
-                    pset = tcp_ports_nft if proto == "tcp" else str(PORT)
+                    pset = tcp_ports_nft if proto == "tcp" else udp_ports_nft
                     rules.append(
                         f'add rule ip matrix {chain} {interface}ifname "veth0" '
                         f"{proto} {port_dir}port {pset} counter queue to jhash "
                         f"ip {first}addr . ip {second}addr mod {self.width} seed {seed} offset {BASE}"
                     )
                 else:
-                    plist = (PORT, HTTP_PORT, TLS_PORT) if proto == "tcp" else (PORT,)
+                    plist = (PORT, HTTP_PORT, TLS_PORT, DNS_PORT) if proto == "tcp" else (PORT, DNS_PORT)
                     for i, (local_ip, remote_ip) in enumerate(PAIRS):
                         bucket = i % 4 if proto == "tcp" else i // 4
                         queue = BASE + bucket * self.width // 4
@@ -161,6 +186,18 @@ class StandaloneSkimg2Product(MatrixProduct):
             command("nft", "-f", path)
         else:
             command("iptables-restore", path)
+
+    def hooks(self):
+        if self.nft:
+            return super().hooks()
+        table = command("iptables-save", "-c", "-t", "filter")
+        counts = [
+            (chain.lower(), int(n))
+            for n, chain in re.findall(r"^\[(\d+):\d+\] -A (OUTPUT|INPUT) .* -j NFQUEUE ", table, re.M)
+        ]
+        expected = 2 * len(PAIRS) * (4 + 2)
+        require(len(counts) == expected, f"iptables hook counts {len(counts)} != {expected}")
+        return counts
 
 
 @contextmanager
@@ -202,9 +239,87 @@ def gate_endpoints():
                 tls_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 tls_srv.bind((PAIRS[1][1], TLS_PORT))
                 tls_srv.listen(8)
+                dns_udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                dns_udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                dns_udp.bind((PAIRS[1][1], DNS_PORT))
+                dns_tcp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                dns_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                dns_tcp.bind((PAIRS[1][1], DNS_PORT))
+                dns_tcp.listen(8)
             finally:
                 os.setns(home.fileno(), os.CLONE_NEWNET)
-        yield listeners, http_srv, tls_srv
+        yield listeners, http_srv, tls_srv, dns_udp, dns_tcp
+
+
+def run_udp_dns_probe(
+    srv: socket.socket, local_ip: str, remote_ip: str, domain: str, expect_allow: bool
+) -> dict:
+    srv.settimeout(0.5 if not expect_allow else 1.5)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cli.bind((local_ip, 0))
+    cli.settimeout(0.5 if not expect_allow else 1.5)
+    q = build_dns_query(domain, 0x2233 if expect_allow else 0x2244)
+    got_server = 0
+    got_client = 0
+    try:
+        cli.sendto(q, (remote_ip, DNS_PORT))
+        try:
+            data, peer = srv.recvfrom(2048)
+            got_server = len(data)
+            srv.sendto(build_dns_reply(data), peer)
+        except socket.timeout:
+            got_server = 0
+        if expect_allow:
+            rep, _ = cli.recvfrom(2048)
+            got_client = len(rep)
+    finally:
+        cli.close()
+    if expect_allow:
+        require(got_server == len(q) and got_client > len(q),
+                f"UDP DNS ALLOW failed for {domain}: srv={got_server} cli={got_client}")
+    else:
+        require(got_server == 0, f"UDP DNS DROP LEAK for {domain}: {got_server} bytes reached resolver")
+    return {"domain": domain, "expect_allow": expect_allow, "server_bytes": got_server}
+
+
+def run_tcp_dns_probe(
+    srv: socket.socket, local_ip: str, remote_ip: str, domain: str, expect_allow: bool
+) -> dict:
+    srv.settimeout(2.0)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    cli.bind((local_ip, 0))
+    cli.settimeout(1.5)
+    q = build_dns_query(domain, 0x3344 if expect_allow else 0x3355)
+    framed = struct.pack("!H", len(q)) + q
+    got_server = 0
+    got_client = 0
+    try:
+        cli.connect((remote_ip, DNS_PORT))
+        conn, _ = srv.accept()
+        conn.settimeout(0.6 if not expect_allow else 1.5)
+        try:
+            cli.sendall(framed)
+            try:
+                data = conn.recv(4096)
+                got_server = len(data)
+                if data:
+                    rep = build_dns_reply(data[2:])
+                    conn.sendall(struct.pack("!H", len(rep)) + rep)
+            except socket.timeout:
+                got_server = 0
+            if expect_allow:
+                rep_data = cli.recv(4096)
+                got_client = len(rep_data)
+        finally:
+            conn.close()
+    finally:
+        cli.close()
+    if expect_allow:
+        require(got_server == len(framed) and got_client > len(framed),
+                f"TCP DNS ALLOW failed for {domain}: srv={got_server} cli={got_client}")
+    else:
+        require(got_server == 0, f"TCP DNS DROP LEAK for {domain}: {got_server} bytes reached resolver")
+    return {"domain": domain, "expect_allow": expect_allow, "server_bytes": got_server}
 
 
 def run_domain_probe(
@@ -267,6 +382,7 @@ def run_udp_probe(srv: socket.socket, local_ip: str, remote_ip: str, port: int, 
 
 
 def run_inside_ns(args: argparse.Namespace) -> dict:
+    require_isolated_netns()
     uid = args.uid
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -355,8 +471,13 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         ns_args.out_dir.mkdir(parents=True, exist_ok=True)
         product = StandaloneSkimg2Product(ns_args, runtime, uid, trusted_dir)
 
-        with gate_endpoints() as (listeners, http_srv, tls_srv), product.running():
+        with gate_endpoints() as (listeners, http_srv, tls_srv, dns_udp, dns_tcp), product.running():
             smaps_before = read_smaps_rollup_kib(product.pid)
+            require("Pss_Anon" in smaps_before and "Pss_File" in smaps_before, f"incomplete smaps: {smaps_before}")
+            # Confirm legacy bank is truly unpublished (revision=0, snapshot_hash=0)
+            _, flows0 = vppctl(product, "show", "product", "flows")
+            require("snapshot_hash=0" in flows0 and "revision=0" in flows0,
+                    f"expected unpublished zero-hash legacy bank at boot: {flows0}")
 
             # Check 1: Exact-reason negative rejections (product_skimg_error_t: PAYLOAD_CRC=4, NOT_READ_ONLY=19)
             rc_bad, out_bad = vppctl(product, "product", "skimg2", "publish", str(img_bad))
@@ -422,6 +543,26 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             require(drops_after_tls > drops_after_http,
                     f"TLS SNI domain DROP did not increment skimg2 drops: {drops_after_http} -> {drops_after_tls}")
 
+            # Check 3b: Real UDP DNS & TCP DNS domain enforcement (port 53) against 300k-domain table!
+            udp_dns_allow = run_udp_dns_probe(dns_udp, peer_l, peer_r, "allowed.example.test", expect_allow=True)
+            udp_dns_block = run_udp_dns_probe(dns_udp, peer_l, peer_r, "sub.blocked.example.test", expect_allow=False)
+            _, show_post_udns = vppctl(product, "show", "product", "skimg2")
+            drops_after_udns = int(parse_kv(show_post_udns)["drops"])
+            require(drops_after_udns > drops_after_tls,
+                    f"UDP DNS domain DROP did not increment skimg2 drops: {drops_after_tls} -> {drops_after_udns}")
+
+            tcp_dns_allow = run_tcp_dns_probe(dns_tcp, peer_l, peer_r, "allowed.example.test", expect_allow=True)
+            tcp_dns_block = run_tcp_dns_probe(dns_tcp, peer_l, peer_r, "sub.blocked.example.test", expect_allow=False)
+            _, show_post_tdns = vppctl(product, "show", "product", "skimg2")
+            drops_after_tdns = int(parse_kv(show_post_tdns)["drops"])
+            require(drops_after_tdns > drops_after_udns,
+                    f"TCP DNS domain DROP did not increment skimg2 drops: {drops_after_udns} -> {drops_after_tdns}")
+
+            # Verify FlowEntry recorded stage_verdict DROP (decision=2, rule=900002) for blocked domain flows!
+            _, flows_dom = vppctl(product, "show", "product", "flows")
+            require("decision=2 rule=900002" in flows_dom and "denied_valid=1" in flows_dom,
+                    f"expected FlowEntry decision=2 rule=900002 and HTTP denied_valid=1: {flows_dom}")
+
             # Check 4: Real UDP probe through standalone SKIMG002
             udp_res = run_udp_probe(listeners[0][1], target_l, target_r, PORT, count=32)
 
@@ -484,19 +625,18 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 bulk_cpu_s = (cpu_after[0] - cpu_before[0]) + (cpu_after[1] - cpu_before[1])
                 bulk_cpu_s_gib = bulk_cpu_s * (1024**3) / max(bulk_bytes, 1)
 
-            # 6b) Concurrent mid-stream hot-swap rev=1 -> rev=2 while unaffected pairs 1..7 transfer!
+            # 6b) Concurrent mid-stream hot-swap rev=1 -> rev=2 while unaffected pairs transfer!
             swap_result: dict = {}
             def do_midstream_swap():
                 time.sleep(0.5)
-                t_s = time.monotonic()
+                swap_result["t_start"] = time.monotonic()
                 rc_s, out_s = vppctl(product, "product", "skimg2", "publish", str(img_deny))
-                swap_result["ms"] = (time.monotonic() - t_s) * 1000.0
+                swap_result["t_end"] = time.monotonic()
+                swap_result["ms"] = (swap_result["t_end"] - swap_result["t_start"]) * 1000.0
                 swap_result["rc"] = rc_s
                 swap_result["out"] = out_s
 
             with ExitStack() as swap_stack:
-                # 16 unaffected TCP pairs (2 on pair 1 + 1 each on pairs 2..15) so
-                # linux_nfq_load runs all 16 flows at full speed while rev=2 drops pair 0!
                 swap_pairs = [(PAIRS[1], listeners[1][0])] + [
                     (PAIRS[i], listeners[i][0]) for i in range(1, len(PAIRS))
                 ]
@@ -513,11 +653,13 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                     swap_socks.extend((c, s))
                 swap_fds = [s.fileno() for s in swap_socks]
                 th = threading.Thread(target=do_midstream_swap)
+                t_load_start = time.monotonic()
                 th.start()
                 p_swap_load = subprocess.run(
                     [str(load_bin), "bulk", *map(str, swap_fds)],
                     pass_fds=swap_fds, text=True, capture_output=True, timeout=16,
                 )
+                t_load_end = time.monotonic()
                 th.join(timeout=10)
                 require(p_swap_load.returncode == 0, f"concurrent swap load failed: {p_swap_load.stderr}")
                 swap_bulk_json = json.loads(p_swap_load.stdout)
@@ -525,6 +667,11 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
 
             require(swap_result.get("rc") == 0 and "status=ok" in swap_result.get("out", ""),
                     f"concurrent mid-stream hot-swap failed: {swap_result}")
+            require(
+                t_load_start < swap_result["t_start"] < swap_result["t_end"] < t_load_end,
+                f"hot-swap did not overlap active transfer: load=[{t_load_start:.3f},{t_load_end:.3f}] "
+                f"swap=[{swap_result['t_start']:.3f},{swap_result['t_end']:.3f}]",
+            )
             pub2_ms = swap_result["ms"]
             time.sleep(0.05)
             _, show2 = vppctl(product, "show", "product", "skimg2")
@@ -593,9 +740,33 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             rc_rb, out_rb = vppctl(product, "product", "skimg2", "publish", str(img_deny))
             require("rc=21" in out_rb,
                     f"post-clear rollback of rev=2 must fail with rc=21 (STALE): rc={rc_rb} out={out_rb}")
+            # Prove ZERO leaked legacy bank readers by swapping BOTH legacy banks
+            # (non-empty -> empty) after multiple SKIMG002 publishes (a leaked reader
+            # deadlocks waiting for the retired bank to drain!).
+            _, flows_pre_leg = vppctl(product, "show", "product", "flows")
+            require("readers0=0 readers1=0" in flows_pre_leg,
+                    f"leaked legacy bank reader before post-clear publish: {flows_pre_leg}")
+            for leg_i in range(2):
+                init_leg = product.rules("export")
+                leg_doc = init_leg["configuration"]
+                leg_doc["rules"] = (
+                    [{"name": "PostClearProbe", "source": "skimg2-gate",
+                      "definition": f"0 0 {uid} 4294967295 4294967295 20 6 6 3 1 "
+                                    f"10.252.0.0/25 10.252.0.128/25 0 65535 {PORT} {PORT}"}]
+                    if leg_i == 0 else []
+                )
+                leg_path = product.out / f"post-clear-legacy-{leg_i}.json"
+                leg_path.write_text(json.dumps(leg_doc, indent=2))
+                app_leg = product.rules("import", str(init_leg["saved_revision"]), leg_path)
+                require(app_leg["saved_revision"] != init_leg["saved_revision"]
+                        and app_leg["active_revision"] == app_leg["saved_revision"],
+                        f"legacy publish {leg_i} failed after skimg2 clear: {app_leg}")
             smaps_after_clear = read_smaps_rollup_kib(product.pid)
+            require("Pss_Anon" in smaps_rev2 and "Pss_File" in smaps_rev2
+                    and "Pss_Anon" in smaps_after_clear and "Pss_File" in smaps_after_clear,
+                    "missing required smaps_rollup keys")
 
-            # Check 9: Strict NFQ health via authoritative product.snapshot() keys (zero silent defaults!)
+            # Check 9: Strict NFQ health + hook vs capture accounting (zero silent defaults!)
             nfq_snap = product.snapshot()
             for req_key in (
                 "recv_enobufs",
@@ -608,15 +779,35 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 "id_gaps",
                 "settlement_errors",
                 "malformed",
+                "captured",
+                "local",
+                "remote",
+                "output",
+                "input",
             ):
                 require(req_key in nfq_snap, f"missing required NFQ metric key: {req_key}")
-                require(nfq_snap[req_key] == 0, f"NFQ fault {req_key}={nfq_snap[req_key]} (snap={nfq_snap})")
+            for fault_key in (
+                "recv_enobufs",
+                "overruns",
+                "graph_submit_fail_opens",
+                "capacity_bypasses",
+                "ingress_envelope_rejected",
+                "identity_losses",
+                "reserve_losses",
+                "id_gaps",
+                "settlement_errors",
+                "malformed",
+                "remote",
+            ):
+                require(nfq_snap[fault_key] == 0, f"NFQ fault {fault_key}={nfq_snap[fault_key]}")
+            hook_gap = nfq_snap["output"] + nfq_snap["input"] - nfq_snap["captured"]
+            require(hook_gap == 0, f"NFQ hook_gap={hook_gap} (out={nfq_snap['output']} in={nfq_snap['input']} cap={nfq_snap['captured']})")
             enobufs = nfq_snap["recv_enobufs"]
             fail_open = nfq_snap["graph_submit_fail_opens"]
 
             # Check 10: Explicit PSS delta assertions (RO file-backed mmap must not bloat anon RAM!)
-            anon_delta_kib = smaps_rev2.get("Pss_Anon", 0) - smaps_before.get("Pss_Anon", 0)
-            file_delta_kib = smaps_rev2.get("Pss_File", 0) - smaps_before.get("Pss_File", 0)
+            anon_delta_kib = smaps_rev2["Pss_Anon"] - smaps_before["Pss_Anon"]
+            file_delta_kib = smaps_rev2["Pss_File"] - smaps_before["Pss_File"]
             require(anon_delta_kib <= 4096, f"SKIMG002 anon PSS bloat too high: +{anon_delta_kib} KiB")
             require(file_delta_kib <= 20480, f"SKIMG002 file PSS exceeds 20 MiB cap: +{file_delta_kib} KiB")
 
@@ -640,7 +831,16 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             "tls_sni_allow": tls_allow,
             "tls_sni_block": tls_block,
             "tls_sni_drop_delta": drops_after_tls - drops_after_http,
+            "udp_dns_allow": udp_dns_allow,
+            "udp_dns_block": udp_dns_block,
+            "udp_dns_drop_delta": drops_after_udns - drops_after_tls,
+            "tcp_dns_allow": tcp_dns_allow,
+            "tcp_dns_block": tcp_dns_block,
+            "tcp_dns_drop_delta": drops_after_tdns - drops_after_udns,
         },
+        "concurrent_swap_overlap_verified": True,
+        "post_clear_legacy_publish_no_reader_leak": True,
+        "nfq_hook_gap": hook_gap,
         "udp_probe": udp_res,
         "target_4mib_mbps": round(target_mbps, 2),
         "bulk_16flow_mbps": round(bulk_mbps, 2),
@@ -683,6 +883,8 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.inside:
+        env = dict(os.environ)
+        env["SAKAMOTO_SKIMG2_GATE_ISOLATED"] = "1"
         cmd = [
             "unshare", "-Urn", "--",
             sys.executable, str(Path(__file__).resolve()),
@@ -697,7 +899,7 @@ def main() -> int:
             "--ip4", str(args.ip4),
             "--ip6", str(args.ip6),
         ]
-        p = subprocess.run(cmd)
+        p = subprocess.run(cmd, env=env)
         return p.returncode
 
     summary = run_inside_ns(args)

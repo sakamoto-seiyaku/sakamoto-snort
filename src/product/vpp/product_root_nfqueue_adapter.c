@@ -1161,6 +1161,9 @@ product_root_nfqueue_unadmitted_dns_query (const u8 *data, u32 length,
 #ifdef __ANDROID__
       if (uid_present && uid % 100000U >= 10000U && uid % 100000U <= 19999U)
         platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
+#else
+      if (uid_present && uid >= 1000U)
+        platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
 #endif
       if (outdev_present)
         {
@@ -2172,6 +2175,12 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
        * do not map them to one or use a Flow/IP guess for DNS policy. */
       if (packet.uid_present && packet.hook == NF_INET_LOCAL_OUT &&
           packet.uid % 100000U >= 10000U && packet.uid % 100000U <= 19999U)
+        platform.availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
+#else
+      /* On Linux, local user-process UIDs (>= 1000) come directly from NFQA_UID;
+       * system/stub-resolver UIDs (< 1000) remain UNKNOWN caller. */
+      if (packet.uid_present && packet.hook == NF_INET_LOCAL_OUT &&
+          packet.uid >= 1000U)
         platform.availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
 #endif
       if (packet.hook == NF_INET_LOCAL_OUT && packet.outdev_present

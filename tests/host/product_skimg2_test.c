@@ -420,12 +420,16 @@ int main(int argc, char **argv) {
            (unsigned long long)total_evals);
     assert(total_evals > 10000);
 
-    /* Trusted directory boundary & subject kind mask checks */
-    char tdir[128], tfile[256], tlink[256];
+    /* Trusted directory boundary, ancestor symlink, subject kind & domain-use checks */
+    char tdir[128], tdir_sym[160], tfile[256], tfile_via_sym[256], tlink[256];
     snprintf(tdir, sizeof(tdir), "/tmp/skimg2-trusted-%d", (int)getpid());
+    snprintf(tdir_sym, sizeof(tdir_sym), "/tmp/skimg2-tsym-%d", (int)getpid());
     mkdir(tdir, 0700);
     chmod(tdir, 0700);
+    unlink(tdir_sym);
+    assert(symlink(tdir, tdir_sym) == 0);
     snprintf(tfile, sizeof(tfile), "%s/ok.skimg2", tdir);
+    snprintf(tfile_via_sym, sizeof(tfile_via_sym), "%s/ok.skimg2", tdir_sym);
     snprintf(tlink, sizeof(tlink), "%s/sym.skimg2", tdir);
     write_temp(tfile, raw, raw_len);
     unlink(tlink);
@@ -433,6 +437,9 @@ int main(int argc, char **argv) {
     product_skimg2_handle_t *ht = NULL;
     /* Outside trusted dir must be rejected */
     assert(product_skimg2_map_trusted_path(tdir, tmp_path, 0, &ht, &err) == 0);
+    assert(err == PRODUCT_SKIMG_NOT_READ_ONLY);
+    /* Ancestor symlink in trusted_dir must be rejected */
+    assert(product_skimg2_map_trusted_path(tdir_sym, tfile_via_sym, 0, &ht, &err) == 0);
     assert(err == PRODUCT_SKIMG_NOT_READ_ONLY);
     /* Symlink inside trusted dir must be rejected */
     assert(product_skimg2_map_trusted_path(tdir, tlink, 0, &ht, &err) == 0);
@@ -445,9 +452,30 @@ int main(int argc, char **argv) {
     assert(product_skimg2_map_trusted_path(tdir, tfile, 0, &ht, &err) == 1);
     assert(product_skimg2_file_crc32(ht) != 0);
     assert((product_skimg2_subject_kind_mask(ht) & ~PRODUCT_SKIMG2_SUPPORTED_SUBJECT_MASK) == 0);
+    if (synth_path[0]) {
+        /* Synthetic image rule 0 has empty predicate (no domain); rule 1 is out-of-range */
+        assert(product_skimg2_rule_uses_domain(ht, 0) == 0);
+        assert(product_skimg2_rule_uses_domain(ht, 999) == 0);
+    }
     product_skimg2_release(ht);
+    /* Unknown subject_kind > SKIMG2_SUBJECT_SUBNET must fail streaming verify */
+    if (synth_path[0]) {
+        uint8_t *bad_kind = malloc(raw_len);
+        assert(bad_kind != NULL);
+        memcpy(bad_kind, raw, raw_len);
+        uint64_t bind_off = 0;
+        memcpy(&bind_off, bad_kind + sizeof(skimg2_header_t) + offsetof(skimg_section_desc_t, offset), 8);
+        uint32_t bad_sk = 99U;
+        memcpy(bad_kind + bind_off, &bad_sk, 4);
+        reseal(bad_kind, raw_len);
+        write_temp(tfile, bad_kind, raw_len);
+        assert(product_skimg2_map_trusted_path(tdir, tfile, 0, &ht, &err) == 0);
+        assert(err == PRODUCT_SKIMG_KIND);
+        free(bad_kind);
+    }
     unlink(tlink);
     unlink(tfile);
+    unlink(tdir_sym);
     rmdir(tdir);
 
     /* Post-clear monotonic rollback protection: rev=20 was published, clear,

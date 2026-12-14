@@ -422,6 +422,7 @@ static product_skimg_error_t verify_fd_streaming(
     for (uint32_t i = 0; i < dir_out[SKIMG2_SEC_BIND].entry_count; ++i) {
         skimg2_bind_t b;
         if (!seq_win_read(&wa, &b, sizeof(b))) { err = PRODUCT_SKIMG_IO; goto out; }
+        if (b.subject_kind > SKIMG2_SUBJECT_SUBNET) { err = PRODUCT_SKIMG_KIND; goto out; }
         if (i && (prev_skind > b.subject_kind ||
                   (prev_skind == b.subject_kind && prev_sid >= b.subject_id))) {
             err = PRODUCT_SKIMG_ORDER; goto out;
@@ -665,35 +666,59 @@ int product_skimg2_map_path(const char *path, uint64_t max_bytes,
     return ok;
 }
 
+static int open_dir_nofollow(const char *abs_dir) {
+    if (!abs_dir || abs_dir[0] != '/') return -1;
+    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const char *p = abs_dir;
+    while (*p == '/') p++;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || len >= NAME_MAX ||
+            (len == 1 && p[0] == '.') ||
+            (len == 2 && p[0] == '.' && p[1] == '.')) {
+            close(fd);
+            return -1;
+        }
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, len);
+        comp[len] = '\0';
+        int next = openat(fd, comp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        close(fd);
+        if (next < 0) return -1;
+        fd = next;
+        p = slash ? slash + 1 : p + len;
+        while (*p == '/') p++;
+    }
+    return fd;
+}
+
 int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
                                     uint64_t max_bytes,
                                     product_skimg2_handle_t **out,
                                     product_skimg_error_t *err) {
     if (!out) return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
     *out = NULL;
-    if (!trusted_dir || !trusted_dir[0] || !path || path[0] != '/')
+    if (!trusted_dir || trusted_dir[0] != '/' || !path || path[0] != '/')
         return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
-    const char *slash = strrchr(path, '/');
-    if (!slash || slash == path || !slash[1])
-        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
-    const char *base = slash + 1;
-    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
-        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
-    size_t dir_len = (size_t)(slash - path);
-    char req_dir[PATH_MAX];
-    if (dir_len >= sizeof(req_dir))
-        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
-    memcpy(req_dir, path, dir_len);
-    req_dir[dir_len] = '\0';
-
-    char real_trusted[PATH_MAX], real_req[PATH_MAX];
-    if (!realpath(trusted_dir, real_trusted) || !realpath(req_dir, real_req))
-        return skimg2_ret(err, PRODUCT_SKIMG_IO);
-    if (strcmp(real_trusted, real_req) != 0)
+    size_t tlen = strlen(trusted_dir);
+    while (tlen > 1 && trusted_dir[tlen - 1] == '/') tlen--;
+    if (strncmp(path, trusted_dir, tlen) != 0 || path[tlen] != '/')
+        return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+    const char *base = path + tlen + 1;
+    if (!base[0] || strchr(base, '/') != NULL ||
+        strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
         return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
 
-    int dirfd = open(real_trusted, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (dirfd < 0) return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    char tdir_clean[PATH_MAX];
+    if (tlen >= sizeof(tdir_clean))
+        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    memcpy(tdir_clean, trusted_dir, tlen);
+    tdir_clean[tlen] = '\0';
+
+    int dirfd = open_dir_nofollow(tdir_clean);
+    if (dirfd < 0) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
     struct stat dst;
     uid_t euid = geteuid();
     if (fstat(dirfd, &dst) || !S_ISDIR(dst.st_mode) ||
@@ -735,8 +760,9 @@ uint32_t product_skimg2_subject_kind_mask(const product_skimg2_handle_t *h) {
     uint32_t count = h->secs[SKIMG2_SEC_BIND].count;
     uint32_t mask = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (binds[i].subject_kind < 32U)
-            mask |= (1U << binds[i].subject_kind);
+        if (binds[i].subject_kind >= 31U)
+            return UINT32_MAX;
+        mask |= (1U << binds[i].subject_kind);
     }
     return mask;
 }
@@ -778,6 +804,68 @@ int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx
     return 1;
 }
 
+static int pred_scan_domain(const uint8_t *b, size_t len, size_t *pos, unsigned depth) {
+    if (depth > SKIMG2_MAX_PRED_DEPTH || *pos >= len) return 0;
+    uint8_t op = b[(*pos)++];
+    switch (op) {
+    case SKIMG2_OP_TRUE:
+    case SKIMG2_OP_SNI_ABSENT:
+        return 0;
+    case SKIMG2_OP_NOT:
+        return pred_scan_domain(b, len, pos, depth + 1);
+    case SKIMG2_OP_AND:
+    case SKIMG2_OP_OR: {
+        if (*pos >= len) return 0;
+        uint8_t cnt = b[(*pos)++];
+        int found = 0;
+        for (uint8_t i = 0; i < cnt; ++i)
+            found |= pred_scan_domain(b, len, pos, depth + 1);
+        return found;
+    }
+    case SKIMG2_OP_FAMILY:
+    case SKIMG2_OP_PROTOCOL:
+    case SKIMG2_OP_DIRECTION:
+    case SKIMG2_OP_CT_STATE:
+    case SKIMG2_OP_FLOW_DIRECTION:
+        *pos += 1;
+        return 0;
+    case SKIMG2_OP_APP_PROTOCOL:
+        *pos += 2;
+        return 0;
+    case SKIMG2_OP_NETWORK_CTX:
+    case SKIMG2_OP_IFINDEX:
+    case SKIMG2_OP_SRC_PORT_RANGE:
+    case SKIMG2_OP_DST_PORT_RANGE:
+    case SKIMG2_OP_SRC_IP_SET:
+    case SKIMG2_OP_DST_IP_SET:
+        *pos += 4;
+        return 0;
+    case SKIMG2_OP_SRC_CIDR4:
+    case SKIMG2_OP_DST_CIDR4:
+        *pos += 5;
+        return 0;
+    case SKIMG2_OP_SRC_CIDR6:
+    case SKIMG2_OP_DST_CIDR6:
+        *pos += 17;
+        return 0;
+    case SKIMG2_OP_DOMAIN_SET:
+        *pos += 4;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int product_skimg2_rule_uses_domain(const product_skimg2_handle_t *h, uint32_t rule_idx) {
+    if (!h || rule_idx >= h->secs[SKIMG2_SEC_RULE].count) return 0;
+    const skimg2_rule_t *rules = (const skimg2_rule_t *)h->secs[SKIMG2_SEC_RULE].base;
+    const skimg2_rule_t *r = &rules[rule_idx];
+    if (r->pred_len == 0) return 0;
+    size_t pos = 0;
+    return pred_scan_domain(h->secs[SKIMG2_SEC_PRED_BYTES].base + r->pred_off,
+                            r->pred_len, &pos, 0);
+}
+
 /* ============================================================================
  * Window-Pinned Epoch Slot (<= 2 resident images, zero per-packet atomics)
  * ============================================================================ */
@@ -794,6 +882,13 @@ int product_skimg2_slot_can_publish(product_skimg2_slot_t *slot) {
     if (!slot) return 0;
     product_skimg2_slot_collect(slot);
     return slot->retired == NULL;
+}
+
+int product_skimg2_slot_is_active(product_skimg2_slot_t *slot) {
+    if (!slot) return 0;
+    product_skimg2_slot_collect(slot);
+    return __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE) != NULL ||
+           slot->retired != NULL;
 }
 
 static int retired_reclaimable(const product_skimg2_slot_t *slot) {

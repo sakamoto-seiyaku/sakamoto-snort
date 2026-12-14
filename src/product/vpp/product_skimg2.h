@@ -179,9 +179,13 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
 int product_skimg2_map_path(const char *path, uint64_t max_bytes,
                             product_skimg2_handle_t **out,
                             product_skimg_error_t *err);
-/* Enforces an immutable publish boundary: `path` must resolve directly inside
- * `trusted_dir` (no symlinks, parent owned by euid/root and not group/world
- * writable, regular single-link 0444 file owned by euid/root). */
+/* Enforces a private service-owned publish directory boundary: every ancestor
+ * component of `trusted_dir` is traversed with O_DIRECTORY|O_NOFOLLOW,
+ * `path` must be an immediate regular single-link 0444 child owned by
+ * euid/root (no symlinks, no traversal). Note: on ordinary filesystems
+ * permissions do not revoke a pre-existing write FD held by the same UID;
+ * kernel-enforced anti-SIGBUS immutability requires product_skimg2_map_fd()
+ * on a full-sealed memfd (F_SEAL_WRITE|SHRINK|GROW|SEAL) or read-only mount. */
 int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
                                     uint64_t max_bytes,
                                     product_skimg2_handle_t **out,
@@ -206,6 +210,8 @@ uint32_t product_skimg2_ip6_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_default_visibility_mask(const product_skimg2_handle_t *h);
 int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx,
                              const char **name_out, uint16_t *len_out);
+/* Returns 1 iff rule `rule_idx` references SKIMG2_OP_DOMAIN_SET in its predicate. */
+int product_skimg2_rule_uses_domain(const product_skimg2_handle_t *h, uint32_t rule_idx);
 
 /* Window-pinned epoch reclamation slot: at most 2 resident images (active +
  * at most 1 retired).
@@ -237,6 +243,8 @@ void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count
 /* Admission check before mmap: reclaims retired if safe and returns 1 iff
  * slot can accept a new image without exceeding 2 resident mappings. */
 int product_skimg2_slot_can_publish(product_skimg2_slot_t *slot);
+/* Reclaims retired if safe and returns 1 if an active or retired image exists. */
+int product_skimg2_slot_is_active(product_skimg2_slot_t *slot);
 /* Returns PRODUCT_SKIMG_OK, PRODUCT_SKIMG_STALE, PRODUCT_SKIMG_ARGUMENT, or
  * (product_skimg_error_t)PRODUCT_SKIMG2_BUSY if a retired image is still pinned. */
 int product_skimg2_slot_publish(product_skimg2_slot_t *slot,

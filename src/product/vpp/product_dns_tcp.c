@@ -214,15 +214,21 @@ static void coverage(const product_dns_tcp_input_t *input,unsigned reason,
   product_dns_inspect_query(NULL,0,&input->context,&event.facts.question);
   event.facts.question.coverage=reason;
   event.facts.question.tcp_sequence=input->sequence;
-  event.status=product_l4_policy_match_position(input->view,&event.facts.question.packet,
-    PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
+  if(input->custom_match)
+    event.status=input->custom_match(input->custom_match_context,&event.facts.question.packet,
+      &event.facts,event.stage,PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
+  else
+    event.status=product_l4_policy_match_position(input->view,&event.facts.question.packet,
+      PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
   if(event.stage==2) event.facts.correlation=PRODUCT_DNS_UNMATCHED;
   observer(context,&event);
 }
 static int policy_rejection(const product_dns_tcp_input_t *input,const product_dns_tcp_event_t *event)
 {
-  return !event->status && event->match.actual_action==PRODUCT_L4_POLICY_ACTION_DROP &&
-    event->match.rule_index<input->view->rule_count &&
+  if(event->status || event->match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP) return 0;
+  if(input->custom_is_domain_drop)
+    return input->custom_is_domain_drop(input->custom_match_context,&event->match);
+  return event->match.rule_index<input->view->rule_count &&
     product_static_expression_domain_references(input->view->rules[event->match.rule_index].source.expression,
       input->view->rules[event->match.rule_index].source.expression_length)!=0;
 }
@@ -256,7 +262,10 @@ static void match_position(const product_dns_tcp_input_t *input,product_dns_tcp_
    * qualifying the original DNS caller or rewriting the retained question. */
   if(event->facts.question.caller==PRODUCT_DNS_CALLER_UNKNOWN)
     {packet.uid=input->context.packet.uid;packet.uid_known=input->context.packet.uid_known;}
-  if(event->stage==1)
+  if(input->custom_match)
+    event->status=input->custom_match(input->custom_match_context,&packet,&event->facts,
+      event->stage,position,&event->match);
+  else if(event->stage==1)
     event->status=product_l4_policy_match_position(input->view,&packet,
       position,&event->match);
   else
