@@ -181,9 +181,12 @@ int product_skimg2_map_path(const char *path, uint64_t max_bytes,
                             product_skimg_error_t *err);
 void product_skimg2_release(product_skimg2_handle_t *h);
 
+#define PRODUCT_SKIMG2_DEFAULT_MAX_BYTES (20ULL * 1024ULL * 1024ULL)
+
 uint64_t product_skimg2_generation(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_revision(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_epoch(const product_skimg2_handle_t *h);
+uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_bind_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_domain_count(const product_skimg2_handle_t *h);
@@ -194,9 +197,15 @@ int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx
                              const char **name_out, uint16_t *len_out);
 
 /* Window-pinned epoch reclamation slot: at most 2 resident images (active +
- * at most 1 retired). Workers pin ONCE per frame/batch (zero per-packet
- * atomics). Publish accepts strictly increasing (generation, revision) —
- * including same-generation higher revision. */
+ * at most 1 retired).
+ * Concurrency contract:
+ * - Single control writer (serialized by caller/VPP main thread) calls
+ *   init/can_publish/publish/clear/collect/destroy.
+ * - Each worker in [0, worker_count) owns its exclusive cache-line pin slot
+ *   and must not nest pin() calls.
+ * - Caller must quiesce all workers (e.g. VPP worker barrier) before destroy().
+ * Publish accepts strictly increasing (generation, revision) — including
+ * same-generation higher revision. */
 typedef struct __attribute__((aligned(64))) {
     uint64_t pinned_epoch; /* 0 = unpinned */
 } product_skimg2_worker_pin_t;
@@ -211,6 +220,9 @@ typedef struct {
 } product_skimg2_slot_t;
 
 void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count);
+/* Admission check before mmap: reclaims retired if safe and returns 1 iff
+ * slot can accept a new image without exceeding 2 resident mappings. */
+int product_skimg2_slot_can_publish(product_skimg2_slot_t *slot);
 /* Returns PRODUCT_SKIMG_OK, PRODUCT_SKIMG_STALE, PRODUCT_SKIMG_ARGUMENT, or
  * (product_skimg_error_t)PRODUCT_SKIMG2_BUSY if a retired image is still pinned. */
 int product_skimg2_slot_publish(product_skimg2_slot_t *slot,

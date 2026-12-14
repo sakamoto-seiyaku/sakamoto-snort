@@ -388,6 +388,14 @@ target_include_directories(sakamoto-product-vpn-pending-slots-test PRIVATE src/p
 target_compile_features(sakamoto-product-vpn-pending-slots-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-vpn-pending-slots-test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME sakamoto-product-vpn-pending-slots-test COMMAND sakamoto-product-vpn-pending-slots-test)
+add_executable(sakamoto-product-skimg2-test
+  tests/host/product_skimg2_test.c
+  src/product/vpp/product_skimg2.c)
+target_include_directories(sakamoto-product-skimg2-test PRIVATE src/product/vpp)
+target_compile_features(sakamoto-product-skimg2-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-skimg2-test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(sakamoto-product-skimg2-test PRIVATE pthread)
+add_test(NAME sakamoto-product-skimg2-test COMMAND sakamoto-product-skimg2-test)
 foreach(test linux_tun_vnet runtime_topology)
   string(REPLACE "_" "-" slug "${test}")
   set(target sakamoto-product-${slug}-test)

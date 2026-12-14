@@ -569,6 +569,9 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0) return skimg2_ret(err, PRODUCT_SKIMG_IO);
     if ((fl & O_ACCMODE) != O_RDONLY) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+    /* Require read-only inode permissions (e.g. 0444 published by atomic rename
+     * into a private directory) so non-root writers cannot mutate in place. */
+    if ((st_before.st_mode & 0222) != 0) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
     if (st_before.st_size < (off_t)sizeof(skimg2_header_t))
         return skimg2_ret(err, PRODUCT_SKIMG_TRUNCATED);
     if ((uint64_t)st_before.st_size > max_bytes || (uint64_t)st_before.st_size > UINT32_MAX)
@@ -585,7 +588,8 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
     if (fstat(fd, &st_after) ||
         st_after.st_dev != st_before.st_dev ||
         st_after.st_ino != st_before.st_ino ||
-        st_after.st_size != st_before.st_size) {
+        st_after.st_size != st_before.st_size ||
+        st_after.st_mode != st_before.st_mode) {
         return skimg2_ret(err, PRODUCT_SKIMG_IO);
     }
 
@@ -641,6 +645,9 @@ uint64_t product_skimg2_revision(const product_skimg2_handle_t *h) {
 uint64_t product_skimg2_epoch(const product_skimg2_handle_t *h) {
     return h ? h->epoch : 0;
 }
+uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h) {
+    return h ? (uint64_t)h->size : 0;
+}
 uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h) {
     return h ? h->secs[SKIMG2_SEC_RULE].count : 0;
 }
@@ -666,6 +673,11 @@ int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx
         return 0;
     const skimg2_rule_t *rules = (const skimg2_rule_t *)h->secs[SKIMG2_SEC_RULE].base;
     const skimg2_rule_t *r = &rules[rule_idx];
+    if (r->name_len == 0) {
+        *name_out = "";
+        *len_out = 0;
+        return 1;
+    }
     *name_out = (const char *)(h->secs[SKIMG2_SEC_RULE_NAMES].base + r->name_off);
     *len_out = r->name_len;
     return 1;
@@ -678,7 +690,15 @@ int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx
 void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count) {
     if (!slot) return;
     memset(slot, 0, sizeof(*slot));
-    slot->worker_count = worker_count > SKIMG2_MAX_WORKERS ? SKIMG2_MAX_WORKERS : worker_count;
+    if (worker_count == 0 || worker_count > SKIMG2_MAX_WORKERS)
+        worker_count = SKIMG2_MAX_WORKERS;
+    slot->worker_count = worker_count;
+}
+
+int product_skimg2_slot_can_publish(product_skimg2_slot_t *slot) {
+    if (!slot) return 0;
+    product_skimg2_slot_collect(slot);
+    return slot->retired == NULL;
 }
 
 static int retired_reclaimable(const product_skimg2_slot_t *slot) {
@@ -753,7 +773,8 @@ void product_skimg2_slot_destroy(product_skimg2_slot_t *slot) {
 
 const product_skimg2_handle_t *product_skimg2_window_pin(
     product_skimg2_slot_t *slot, uint32_t worker_index) {
-    if (!slot || worker_index >= SKIMG2_MAX_WORKERS) return NULL;
+    if (!slot || worker_index >= slot->worker_count || worker_index >= SKIMG2_MAX_WORKERS)
+        return NULL;
     /* Announce conservative epoch <= current published_epoch before loading current.
      * Using 1 before reading published_epoch guarantees any concurrent retirement
      * sees a non-zero pin <= retired_epoch until we refine or unpin. */
@@ -769,7 +790,8 @@ const product_skimg2_handle_t *product_skimg2_window_pin(
 
 void product_skimg2_window_unpin(product_skimg2_slot_t *slot,
                                  uint32_t worker_index) {
-    if (!slot || worker_index >= SKIMG2_MAX_WORKERS) return;
+    if (!slot || worker_index >= slot->worker_count || worker_index >= SKIMG2_MAX_WORKERS)
+        return;
     __atomic_store_n(&slot->pins[worker_index].pinned_epoch, 0ULL, __ATOMIC_RELEASE);
 }
 

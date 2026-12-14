@@ -145,6 +145,7 @@ typedef struct {
   u32 misroute_next, owner_count, accepting, enabled;
   product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
+  int skimg2_slot;
 } product_packet_graph_main_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
@@ -379,8 +380,11 @@ typedef struct { u32 stage, verdict; u64 rule_id; } product_packet_graph_policy_
 #define product_metadata_trace(...) ((void)0)
 #define product_packet_evidence_source(lease) "capture"
 #define product_add_trace(...) ((void)0)
-#define product_packet_graph_policy_on_owner(vm,bi,lease,evaluation,trace,snapshot) \
-  (memset((evaluation),0,sizeof(*(evaluation))), PRODUCT_PACKET_OK)
+typedef struct product_skimg2_handle product_skimg2_handle_t;
+#define product_skimg2_window_pin(slot,worker) ((void)(slot),(void)(worker),(const product_skimg2_handle_t *)0)
+#define product_skimg2_window_unpin(slot,worker) ((void)(slot),(void)(worker))
+#define product_packet_graph_policy_on_owner(vm,bi,lease,evaluation,trace,skimg2,snapshot) \
+  ((void)(skimg2), memset((evaluation),0,sizeof(*(evaluation))), PRODUCT_PACKET_OK)
 enum { PRODUCT_POLICY_NEXT_CONSUMER = 4 };
 '''
 primary_helpers += graph[graph.index("VLIB_NODE_FN (product_packet_policy_node)"):

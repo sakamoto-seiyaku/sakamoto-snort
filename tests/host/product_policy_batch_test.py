@@ -69,6 +69,7 @@ fixture_cli = function(FIXTURES, "product_packet_graph_policy_fixture_cli", "sta
 projection = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_l4_direction_from_platform", "static void"),
     ("product_packet_graph_l4_packet_projection", "static void"),
+    ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
     ("product_packet_graph_l4_view_evaluate", "static product_l4_policy_status_t")))
 stage = function(GRAPH, "product_packet_graph_policy_stage_snapshot", "static product_packet_result_t")
 http_targets = function(GRAPH, "product_packet_graph_http_batch", "static int") + function(GRAPH, "product_packet_graph_http_targets", "static int")
@@ -126,6 +127,7 @@ prefix = r'''
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "product_packet_graph.h"
+#include "product_skimg2.h"
 #include "product_dns.h"
 #include "product_dns_tcp.h"
 #include "product_dns_route.h"
@@ -673,7 +675,7 @@ static void qualification(void) {
     if(scenario==11) g->l4_policy_banks[0].generation=8;
     if(scenario==12) g->l4_policy_banks[0].revision=0;
     product_policy_snapshot_t snapshot;product_policy_snapshot_acquire(g,&snapshot);
-    product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,0,&lease,&evaluation,0
+    product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,0,&lease,&evaluation,0,NULL
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       ,&snapshot
 #endif
@@ -696,7 +698,7 @@ static product_packet_result_t invoke_owner(u32 buffer_index,product_packet_leas
   product_packet_graph_policy_evaluation_t *evaluation) {
   vlib_main_t vm={.thread_index=1};product_policy_snapshot_t snapshot;
   product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
-  product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,buffer_index,lease,evaluation,0
+  product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,buffer_index,lease,evaluation,0,NULL
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
     ,&snapshot
 #endif
@@ -851,6 +853,7 @@ if __name__ == "__main__":
                             "-I" + str(directory), "-I" + str(ROOT / "src/product/include"),
                             "-I" + str(ROOT / "src/product/vpp"), str(test),
                             str(ROOT / "src/product/vpp/product_l4_policy.c"),
+                            str(ROOT / "src/product/vpp/product_skimg2.c"),
                             str(ROOT / "src/product/vpp/product_packet.c"), "-o", str(binary)], check=True)
             result = subprocess.run([str(binary)], timeout=10)
             if result.returncode:

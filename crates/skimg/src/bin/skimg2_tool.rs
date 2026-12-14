@@ -35,6 +35,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut ip4_n = 80_000u32;
     let mut ip6_n = 20_000u32;
     let mut target_uid = 1000u32;
+    let mut target_port = 40001u16;
     let mut drop_target = false;
     let mut run_budget = 1024 * 1024usize; // 1 MiB run chunks -> <8 MiB total RAM
 
@@ -50,6 +51,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--ip4" => { i += 1; ip4_n = args[i].parse()?; }
             "--ip6" => { i += 1; ip6_n = args[i].parse()?; }
             "--uid" => { i += 1; target_uid = args[i].parse()?; }
+            "--port" => { i += 1; target_port = args[i].parse()?; }
             "--drop-target" => { drop_target = true; }
             "--run-budget" => { i += 1; run_budget = args[i].parse()?; }
             other => return Err(format!("unknown arg: {other}").into()),
@@ -103,10 +105,11 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         comp.add_domain(&dom, DomainEntrySpec { flags: 0, service_id: (idx % 500) + 1, set_ids: vec![set_id] })?;
     }
 
-    // 2. Add 80,000 IPv4 CIDRs + 20,000 IPv6 CIDRs (including live gate subnet 10.252.0.128/25 -> set 500)
+    // 2. Add 80,000 IPv4 CIDRs + 20,000 IPv6 CIDRs (including live gate subnet 10.252.0.128/25 -> set 500, target 10.252.0.137/32 -> set 501)
     comp.add_ipv4(Ipv4Addr::new(10, 252, 0, 0), 16, IpEntrySpec { flags: 0, geo_or_tag: 10, set_ids: vec![499] })?;
     comp.add_ipv4(Ipv4Addr::new(10, 252, 0, 128), 25, IpEntrySpec { flags: 0, geo_or_tag: 11, set_ids: vec![500] })?;
-    for idx in 2..ip4_n {
+    comp.add_ipv4(Ipv4Addr::new(10, 252, 0, 137), 32, IpEntrySpec { flags: 0, geo_or_tag: 12, set_ids: vec![501] })?;
+    for idx in 3..ip4_n {
         let (a, b, c, pfx) = if idx < 10_002 {
             // 10,000 unique /16 CIDRs: 11..50.0..255.0.0/16
             let k = idx - 2;
@@ -220,10 +223,10 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             pred: Some(Pred::And(vec![
                 Pred::Family(4),
                 Pred::Direction(3),
-                Pred::DstIpSet(500),
+                Pred::DstIpSet(if drop_target { 501 } else { 500 }),
                 Pred::Or(vec![
-                    Pred::And(vec![Pred::Protocol(6), Pred::DstPortRange(40001, 40001)]),
-                    Pred::And(vec![Pred::Protocol(17), Pred::DstPortRange(40001, 40001)]),
+                    Pred::And(vec![Pred::Protocol(6), Pred::DstPortRange(target_port, target_port)]),
+                    Pred::And(vec![Pred::Protocol(17), Pred::DstPortRange(target_port, target_port)]),
                 ]),
             ])),
         })?;
@@ -244,7 +247,6 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let total_bytes = comp.finish_to_path(&out_path)?;
-    drop(comp);
     let hwm = read_vm_hwm_kib().unwrap_or(0);
     println!(
         "compiled path={} bytes={} rules={} domains={} ip4={} ip6={} vm_hwm_kib={}",
@@ -263,7 +265,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut out = fs::File::create(&opath)?;
         // Emit deterministic oracle cases (TSV) for C differential check
         let cases: Vec<(u32, u8, u8, u8, [u8; 4], u16, Option<&str>)> = vec![
-            (target_uid, 4, 6, 3, [10, 252, 0, 137], 40001, None),
+            (target_uid, 4, 6, 3, [10, 252, 0, 137], target_port, None),
             (target_uid, 4, 17, 3, [10, 252, 0, 137], 40001, None),
             (target_uid, 4, 17, 3, [10, 252, 0, 137], 44444, None),
             (target_uid, 4, 6, 3, [10, 252, 0, 137], 443, Some("leaf.sub.blocked.example.test")),

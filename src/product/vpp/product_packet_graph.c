@@ -16,6 +16,7 @@
 #include "product_fragment.h"
 #endif
 #include "product_core_policy.h"
+#include "product_skimg2.h"
 #include "product_flow_entry.h"
 #include "product_dns_assoc.h"
 #include "product_protocol_catalog.h"
@@ -284,6 +285,9 @@ typedef struct
   u8 sni_result;
   u64 domain_lists;
   u8 domain_source, domain_available;
+  const char *domain_name;
+  u16 domain_name_len;
+  const product_skimg2_handle_t *skimg2;
   const product_dns_response_t *dns_response;
   product_dns_assoc_admission_t assoc; /* admission of this packet's allowed answer */
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -428,6 +432,13 @@ typedef struct
   u32 l4_last_match_reason_id;
   u32 l4_last_match_verdict;
   u32 l4_last_match_winner;
+  product_skimg2_slot_t skimg2_slot;
+  u64 skimg2_publishes;
+  u64 skimg2_clears;
+  u64 skimg2_evals;
+  u64 skimg2_matches;
+  u64 skimg2_drops;
+  u64 skimg2_shadows;
   u32 l4_last_match_uid_known;
   u32 l4_last_match_device_direction;
   u32 l4_last_match_action;
@@ -594,6 +605,9 @@ product_policy_snapshot_acquire (product_packet_graph_main_t *graph,
       snapshot->domain_lists = 0;
       snapshot->domain_source = PRODUCT_POLICY_DOMAIN_SNI;
       snapshot->domain_available = 0;
+      snapshot->domain_name = NULL;
+      snapshot->domain_name_len = 0;
+      snapshot->skimg2 = NULL;
       snapshot->dns_response = NULL;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       snapshot->prepared_query = 0;
@@ -636,7 +650,8 @@ product_policy_domains_clear (product_packet_graph_main_t *graph)
 
 static product_packet_result_t product_packet_graph_policy_on_owner (
   vlib_main_t *vm, u32 buffer_index, product_packet_lease_t *lease,
-  product_packet_graph_policy_evaluation_t *evaluation, int trace
+  product_packet_graph_policy_evaluation_t *evaluation, int trace,
+  const product_skimg2_handle_t *frame_skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   , const product_policy_snapshot_t *batch_snapshot
 #endif
@@ -2059,6 +2074,10 @@ VLIB_NODE_FN (product_packet_policy_node)
   u32 received = 0;
 #endif
   PRODUCT_EVIDENCE_ADD (policy_vectors, frame->n_vectors);
+  u32 skimg2_worker = vm->thread_index > 0
+    ? vlib_get_worker_index (vm->thread_index) : 0;
+  const product_skimg2_handle_t *frame_skimg2 =
+    product_skimg2_window_pin (&graph->skimg2_slot, skimg2_worker);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
@@ -2170,7 +2189,7 @@ VLIB_NODE_FN (product_packet_policy_node)
             }
           policy_result = product_packet_graph_policy_on_owner (
             vm, buffer_index, &lease, &evaluation,
-            metadata.state_bits & PRODUCT_META_TRACE
+            metadata.state_bits & PRODUCT_META_TRACE, frame_skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
             , &batch_snapshot
 #endif
@@ -2183,7 +2202,7 @@ VLIB_NODE_FN (product_packet_policy_node)
         product_packet_graph_platform_facts_unknown (&lease.platform);
       policy_result = product_packet_graph_policy_on_owner (
             vm, buffer_index, &lease, &evaluation,
-            metadata.state_bits & PRODUCT_META_TRACE
+            metadata.state_bits & PRODUCT_META_TRACE, frame_skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
             , &batch_snapshot
 #endif
@@ -2236,6 +2255,7 @@ VLIB_NODE_FN (product_packet_policy_node)
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   if (received) product_primary_received (graph, worker, received);
 #endif
+  product_skimg2_window_unpin (&graph->skimg2_slot, skimg2_worker);
   return frame->n_vectors;
 }
 
@@ -4041,6 +4061,104 @@ product_packet_graph_l4_match_association (
 }
 
 static product_l4_policy_status_t
+product_packet_graph_skimg2_evaluate (
+  product_packet_graph_main_t *graph, const product_policy_snapshot_t *snapshot,
+  const product_l4_policy_packet_t *packet, product_l4_policy_match_result_t *match)
+{
+  product_skimg2_packet_t sk_pkt;
+  product_skimg2_eval_result_t sk_res;
+  clib_memset (&sk_pkt, 0, sizeof (sk_pkt));
+  clib_memset (match, 0, sizeof (*match));
+
+  sk_pkt.subjects[0].kind = SKIMG2_SUBJECT_ANY;
+  sk_pkt.subjects[0].id = 0;
+  sk_pkt.subject_count = 1;
+  if (packet->uid_known)
+    {
+      sk_pkt.subjects[sk_pkt.subject_count].kind = SKIMG2_SUBJECT_UID;
+      sk_pkt.subjects[sk_pkt.subject_count].id = packet->uid;
+      sk_pkt.subject_count++;
+    }
+  sk_pkt.family = packet->family == PRODUCT_L4_POLICY_FAMILY_IPV4 ? 4
+    : (packet->family == PRODUCT_L4_POLICY_FAMILY_IPV6 ? 6 : 0);
+  sk_pkt.protocol = packet->protocol;
+  sk_pkt.direction = packet->direction_known ? packet->direction : 0;
+  sk_pkt.position = snapshot->position == PRODUCT_L4_POLICY_POSITION_PRE
+    ? SKIMG2_POS_PRE : SKIMG2_POS_ALL;
+  if (sk_pkt.family == 4)
+    {
+      clib_memcpy_fast (sk_pkt.src_addr, packet->source_address, 4);
+      clib_memcpy_fast (sk_pkt.dst_addr, packet->destination_address, 4);
+    }
+  else if (sk_pkt.family == 6)
+    {
+      clib_memcpy_fast (sk_pkt.src_addr, packet->source_address, 16);
+      clib_memcpy_fast (sk_pkt.dst_addr, packet->destination_address, 16);
+    }
+  sk_pkt.src_port = packet->source_port;
+  sk_pkt.dst_port = packet->destination_port;
+  sk_pkt.ports_available = packet->ports_available ? 1 : 0;
+  sk_pkt.network_ctx = packet->network_context_id;
+  sk_pkt.network_ctx_known = packet->network_context_known ? 1 : 0;
+  sk_pkt.ifindex = packet->ifindex;
+  sk_pkt.ifindex_known = packet->ifindex_known ? 1 : 0;
+  sk_pkt.ct_state = packet->ct_state;
+  sk_pkt.ct_state_known = packet->ct_state_known ? 1 : 0;
+  sk_pkt.flow_direction = packet->flow_direction;
+  sk_pkt.flow_direction_known = packet->flow_direction_known ? 1 : 0;
+  sk_pkt.protocol_set = packet->protocol_set;
+  sk_pkt.protocol_set_known = packet->protocol_set_known ? 1 : 0;
+  sk_pkt.sni_result = packet->sni_result;
+  if (snapshot->domain_available && snapshot->domain_name && snapshot->domain_name_len)
+    {
+      sk_pkt.domain = snapshot->domain_name;
+      sk_pkt.domain_len = snapshot->domain_name_len;
+    }
+
+  product_skimg2_eval (snapshot->skimg2, &sk_pkt, &sk_res);
+  clib_atomic_fetch_add_relax (&graph->skimg2_evals, 1);
+  if (sk_res.shadow_count)
+    clib_atomic_fetch_add_relax (&graph->skimg2_shadows, sk_res.shadow_count);
+
+  match->candidate_count = product_skimg2_rule_count (snapshot->skimg2) ? 1 : 0;
+  if (sk_res.matched && !sk_res.deferred_to_post)
+    {
+      u8 act = (sk_res.action.access == SKIMG2_ACCESS_DROP
+                || sk_res.action.access == SKIMG2_ACCESS_REJECT)
+        ? PRODUCT_L4_POLICY_ACTION_DROP : PRODUCT_L4_POLICY_ACTION_ALLOW;
+      match->evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
+      match->rule_id = sk_res.rule_id;
+      match->rule_index = sk_res.rule_idx;
+      match->winner_rank = sk_res.winner_rank;
+      match->reason_id = sk_res.reason_id;
+      match->mode = SKIMG2_MODE_ENFORCE;
+      match->action = act;
+      match->actual_action = act;
+      clib_atomic_fetch_add_relax (&graph->skimg2_matches, 1);
+      if (act == PRODUCT_L4_POLICY_ACTION_DROP)
+        clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
+    }
+  else if (!sk_res.deferred_to_post
+           && snapshot->position != PRODUCT_L4_POLICY_POSITION_PRE
+           && (sk_res.action.access == SKIMG2_ACCESS_DROP
+               || sk_res.action.access == SKIMG2_ACCESS_REJECT))
+    {
+      match->evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
+      match->rule_index = UINT32_MAX;
+      match->mode = SKIMG2_MODE_ENFORCE;
+      match->action = PRODUCT_L4_POLICY_ACTION_DROP;
+      match->actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+      clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
+    }
+  else
+    {
+      match->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+      match->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
+    }
+  return PRODUCT_L4_POLICY_STATUS_OK;
+}
+
+static product_l4_policy_status_t
 product_packet_graph_l4_view_evaluate (
   product_packet_graph_main_t *graph, const product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot, product_l4_policy_match_result_t *match)
@@ -4072,6 +4190,8 @@ product_packet_graph_l4_view_evaluate (
   packet.ct_state_known = snapshot->ct.state != PRODUCT_CT_UNKNOWN;
   packet.flow_direction = snapshot->ct.direction;
   packet.flow_direction_known = snapshot->ct.direction != PRODUCT_FLOW_DIRECTION_UNKNOWN;
+  if (snapshot->skimg2 && !snapshot->dns_response)
+    return product_packet_graph_skimg2_evaluate (graph, snapshot, &packet, match);
   if (snapshot->bank->generation != graph->generation)
     {
       product_l4_policy_init (&empty_view);
@@ -4822,6 +4942,8 @@ product_packet_graph_dns_prepare (
   snapshot->domain_source = query->packet.domain_source;
   snapshot->domain_available = query->packet.domain_available;
   snapshot->domain_lists = query->packet.domain_lists;
+  snapshot->domain_name = query->name_length ? query->name : NULL;
+  snapshot->domain_name_len = query->name_length;
   return PRODUCT_PACKET_OK;
 }
 
@@ -5303,6 +5425,8 @@ product_packet_graph_http_batch (
       snapshot->domain_source = entry->http_mode == PRODUCT_HTTP_SOCKS
         ? PRODUCT_POLICY_DOMAIN_SOCKS_TARGET : PRODUCT_POLICY_DOMAIN_HTTP_TARGET;
       snapshot->domain_available = named;
+      snapshot->domain_name = named ? target->name : NULL;
+      snapshot->domain_name_len = named ? target->name_length : 0;
       snapshot->domain_lists = named ? product_domains_match (snapshot->bank->domains,
         (const uint8_t *) target->name, target->name_length) : 0;
       if (product_packet_graph_l4_view_evaluate (graph, lease, snapshot, &result) != PRODUCT_L4_POLICY_STATUS_OK)
@@ -5404,7 +5528,8 @@ product_packet_graph_hydrate_root_orphan_tcp_uid (
 static product_packet_result_t
 product_packet_graph_policy_on_owner (
   vlib_main_t *vm, u32 buffer_index, product_packet_lease_t *lease,
-  product_packet_graph_policy_evaluation_t *evaluation, int trace
+  product_packet_graph_policy_evaluation_t *evaluation, int trace,
+  const product_skimg2_handle_t *frame_skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   , const product_policy_snapshot_t *batch_snapshot
 #endif
@@ -5423,6 +5548,14 @@ product_packet_graph_policy_on_owner (
 #else
   product_policy_snapshot_acquire (graph, &snapshot);
 #endif
+  snapshot.skimg2 = frame_skimg2;
+  snapshot.domain_name = NULL;
+  snapshot.domain_name_len = 0;
+  if (frame_skimg2)
+    {
+      snapshot.identity.generation = graph->generation;
+      snapshot.identity.revision = product_skimg2_revision (frame_skimg2);
+    }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   if (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
     product_vpn_tun_policy_revision (lease->origin_obligation_id, snapshot.identity.revision);
@@ -5503,6 +5636,9 @@ product_packet_graph_policy_on_owner (
       snapshot.sni_result = observation.entry ? observation.entry->sni.result : 0;
       if (snapshot.domain_source == PRODUCT_POLICY_DOMAIN_SNI && snapshot.sni_result == PRODUCT_SNI_NAME)
         {
+          snapshot.domain_name = observation.entry->sni.name;
+          snapshot.domain_name_len = observation.entry->sni.name_length;
+          snapshot.domain_available = snapshot.domain_name_len != 0;
           product_domain_cache_key_t key = {
             .generation = snapshot.identity.generation, .revision = snapshot.identity.revision,
             .snapshot_hash = snapshot.identity.snapshot_hash, .incarnation = snapshot.flow_incarnation,
@@ -5601,11 +5737,25 @@ product_packet_graph_policy_on_owner (
         .mode = evaluation->matched ? evaluation->mode : 0,
         .valid = result == PRODUCT_PACKET_OK && snapshot.identity.revision != 0,
       };
-      if (evaluation->matched && evaluation->rule_index < snapshot.bank->view.rule_count)
+      if (evaluation->matched)
         {
-          const product_l4_policy_rule_t *rule = &snapshot.bank->view.rules[evaluation->rule_index].source;
-          if (rule->rule_id == context.winner) memcpy (context.name, rule->name, sizeof (context.name));
-          else context.valid = 0;
+          if (snapshot.skimg2)
+            {
+              const char *rname = NULL;
+              u16 rlen = 0;
+              if (product_skimg2_rule_name (snapshot.skimg2, evaluation->rule_index, &rname, &rlen) && rlen)
+                {
+                  size_t cp = rlen < sizeof (context.name) - 1 ? rlen : sizeof (context.name) - 1;
+                  memcpy (context.name, rname, cp);
+                  context.name[cp] = 0;
+                }
+            }
+          else if (evaluation->rule_index < snapshot.bank->view.rule_count)
+            {
+              const product_l4_policy_rule_t *rule = &snapshot.bank->view.rules[evaluation->rule_index].source;
+              if (rule->rule_id == context.winner) memcpy (context.name, rule->name, sizeof (context.name));
+              else context.valid = 0;
+            }
         }
       if (observation.entry)
         product_observation_observed (vm, observation.entry, observation.slot, &context);
@@ -5629,8 +5779,9 @@ product_packet_graph_policy_on_owner (
     result == PRODUCT_PACKET_OK && eligible &&
     early_status == PRODUCT_L4_POLICY_STATUS_OK && !evaluation->terminal_preserved &&
     evaluation->stage == PRODUCT_PACKET_GRAPH_POLICY_STAGE_L4 &&
-    snapshot.bank->generation == graph->generation && snapshot.identity.revision != 0 &&
-    snapshot.bank->view.rule_count != 0 &&
+    ((snapshot.skimg2 && product_skimg2_rule_count (snapshot.skimg2) != 0) ||
+     (snapshot.bank->generation == graph->generation && snapshot.identity.revision != 0 &&
+      snapshot.bank->view.rule_count != 0)) &&
     lease->processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE &&
     (lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE ||
      (lease->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME &&
@@ -5640,9 +5791,10 @@ product_packet_graph_policy_on_owner (
     {
       worker->released++;
       worker->retired += published_sequence != snapshot.sequence;
-      worker->mismatches += snapshot.bank->revision != snapshot.identity.revision
-        || snapshot.bank->snapshot_hash != snapshot.identity.snapshot_hash
-        || (snapshot.bank->generation != 0 && snapshot.bank->generation != snapshot.identity.generation);
+      if (!snapshot.skimg2)
+        worker->mismatches += snapshot.bank->revision != snapshot.identity.revision
+          || snapshot.bank->snapshot_hash != snapshot.identity.snapshot_hash
+          || (snapshot.bank->generation != 0 && snapshot.bank->generation != snapshot.identity.generation);
     }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   if (trace)
@@ -6638,6 +6790,7 @@ product_packet_graph_init (vlib_main_t *vm)
   clib_error_t *flow_end_error = product_flow_end_init (vm);
   if (flow_end_error)
     return flow_end_error;
+  product_skimg2_slot_init (&graph->skimg2_slot, product_packet_graph_worker_count ());
   /* Storage belongs to an Adapter generation and is allocated at start. */
   for (worker = 0; worker < product_packet_graph_worker_count (); worker++)
     clib_atomic_store_rel_n (&graph->handoff_credits[worker],
@@ -6781,3 +6934,145 @@ int product_packet_graph_sni_query (uint64_t generation, uint32_t worker,
   vlib_worker_thread_barrier_release(vm);
   return rv;
 }
+
+static clib_error_t *
+product_skimg2_publish_cli (vlib_main_t *vm, unformat_input_t *input,
+                            vlib_cli_command_t *cmd)
+{
+  (void) cmd;
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  u8 *path = NULL;
+  u64 max_bytes = PRODUCT_SKIMG2_DEFAULT_MAX_BYTES;
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "max-bytes %llu", &max_bytes))
+        ;
+      else if (!path && unformat (input, "%s", &path))
+        ;
+      else
+        {
+          vec_free (path);
+          return clib_error_return (0, "usage: product skimg2 publish <path> [max-bytes <N>]");
+        }
+    }
+  if (!path)
+    return clib_error_return (0, "usage: product skimg2 publish <path> [max-bytes <N>]");
+
+  product_packet_graph_policy_writer_lock (graph);
+  int can = product_skimg2_slot_can_publish (&graph->skimg2_slot);
+  product_packet_graph_policy_writer_unlock (graph);
+  if (!can)
+    {
+      vec_free (path);
+      return clib_error_return (0, "skimg2 publish busy: retired image still pinned");
+    }
+
+  product_skimg2_handle_t *h = NULL;
+  product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  if (!product_skimg2_map_path ((const char *) path, (size_t) max_bytes, &h, &err))
+    {
+      vec_free (path);
+      return clib_error_return (0, "skimg2 verify/map failed: err=%d", (int) err);
+    }
+  vec_free (path);
+
+  product_packet_graph_policy_writer_lock (graph);
+  int pub = product_skimg2_slot_publish (&graph->skimg2_slot, h);
+  if (pub == PRODUCT_SKIMG_OK)
+    graph->skimg2_publishes++;
+  product_packet_graph_policy_writer_unlock (graph);
+
+  if (pub != PRODUCT_SKIMG_OK)
+    {
+      product_skimg2_release (h);
+      return clib_error_return (0, "skimg2 slot publish rejected: rc=%d", pub);
+    }
+  vlib_cli_output (vm,
+    "skimg2.publish status=ok generation=%llu revision=%llu epoch=%llu rules=%u domains=%u ip4=%u ip6=%u bytes=%llu",
+    (unsigned long long) product_skimg2_generation (h),
+    (unsigned long long) product_skimg2_revision (h),
+    (unsigned long long) product_skimg2_epoch (h),
+    product_skimg2_rule_count (h),
+    product_skimg2_domain_count (h),
+    product_skimg2_ip4_count (h),
+    product_skimg2_ip6_count (h),
+    (unsigned long long) product_skimg2_mapped_bytes (h));
+  return 0;
+}
+
+VLIB_CLI_COMMAND (product_skimg2_publish_command, static) = {
+  .path = "product skimg2 publish",
+  .short_help = "product skimg2 publish <path> [max-bytes <N>]",
+  .function = product_skimg2_publish_cli,
+};
+
+static clib_error_t *
+product_skimg2_clear_cli (vlib_main_t *vm, unformat_input_t *input,
+                          vlib_cli_command_t *cmd)
+{
+  (void) input;
+  (void) cmd;
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  product_packet_graph_policy_writer_lock (graph);
+  int rc = product_skimg2_slot_clear (&graph->skimg2_slot);
+  if (rc == PRODUCT_SKIMG_OK)
+    graph->skimg2_clears++;
+  product_packet_graph_policy_writer_unlock (graph);
+  if (rc != PRODUCT_SKIMG_OK)
+    return clib_error_return (0, "skimg2 clear busy: rc=%d", rc);
+  vlib_cli_output (vm, "skimg2.clear status=ok");
+  return 0;
+}
+
+VLIB_CLI_COMMAND (product_skimg2_clear_command, static) = {
+  .path = "product skimg2 clear",
+  .short_help = "product skimg2 clear",
+  .function = product_skimg2_clear_cli,
+};
+
+static clib_error_t *
+show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
+                         vlib_cli_command_t *cmd)
+{
+  (void) input;
+  (void) cmd;
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  product_packet_graph_policy_writer_lock (graph);
+  product_skimg2_slot_collect (&graph->skimg2_slot);
+  const product_skimg2_handle_t *cur = graph->skimg2_slot.current;
+  int retired_present = graph->skimg2_slot.retired != NULL;
+  u64 gen = cur ? product_skimg2_generation (cur) : 0;
+  u64 rev = cur ? product_skimg2_revision (cur) : 0;
+  u64 ep = cur ? product_skimg2_epoch (cur) : 0;
+  u32 rules = cur ? product_skimg2_rule_count (cur) : 0;
+  u32 doms = cur ? product_skimg2_domain_count (cur) : 0;
+  u32 ip4 = cur ? product_skimg2_ip4_count (cur) : 0;
+  u32 ip6 = cur ? product_skimg2_ip6_count (cur) : 0;
+  u64 bytes = cur ? product_skimg2_mapped_bytes (cur) : 0;
+  u64 pubs = graph->skimg2_publishes;
+  u64 clears = graph->skimg2_clears;
+  product_packet_graph_policy_writer_unlock (graph);
+
+  vlib_cli_output (vm,
+    "skimg2 active=%u generation=%llu revision=%llu epoch=%llu rules=%u domains=%u ip4=%u ip6=%u bytes=%llu retired=%u publishes=%llu clears=%llu evals=%llu matches=%llu drops=%llu shadows=%llu",
+    cur != NULL,
+    (unsigned long long) gen,
+    (unsigned long long) rev,
+    (unsigned long long) ep,
+    rules, doms, ip4, ip6,
+    (unsigned long long) bytes,
+    retired_present,
+    (unsigned long long) pubs,
+    (unsigned long long) clears,
+    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_evals),
+    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_matches),
+    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_drops),
+    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_shadows));
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_product_skimg2_command, static) = {
+  .path = "show product skimg2",
+  .short_help = "show product skimg2",
+  .function = show_product_skimg2_cli,
+};

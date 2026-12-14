@@ -472,6 +472,15 @@ impl SetPool {
         &self.ids[first as usize..(first + count) as usize]
     }
 
+    fn validate_set_limit(&self) -> Result<(), Error> {
+        for &(_, count) in &self.vecs {
+            if (count as usize) > MAX_ACCUM_SETS {
+                return Err(Error::Bounds);
+            }
+        }
+        Ok(())
+    }
+
     fn union(&mut self, a: u32, b: u32) -> u32 {
         if a == b || b == NO_SET_VEC {
             return a;
@@ -727,6 +736,7 @@ impl Skimg2Builder {
             ip6_rows.extend_from_slice(&vec_idx.to_le_bytes());
         }
 
+        set_pool.validate_set_limit()?;
         let mut set_vec_rows = Vec::with_capacity(set_pool.vecs.len() * STRIDES_V2[SEC_SET_VEC]);
         for &(first, count) in &set_pool.vecs {
             set_vec_rows.extend_from_slice(&first.to_le_bytes());
@@ -1184,7 +1194,8 @@ impl Skimg2ExternalCompiler {
     }
 
     /// Finalize into `dest_path` atomically (0o444 RO inode), keeping peak RAM bounded.
-    pub fn finish_to_path(&mut self, dest_path: impl AsRef<Path>) -> io::Result<u64> {
+    /// Consumes `self` so a failed compile can never be retried in a partial state.
+    pub fn finish_to_path(mut self, dest_path: impl AsRef<Path>) -> io::Result<u64> {
         if self.default_action_idx != NO_DEFAULT_ACTION
             && (self.default_action_idx as usize) >= self.actions.len()
         {
@@ -1257,6 +1268,7 @@ impl Skimg2ExternalCompiler {
         self.v6_runs.push(ip6_sec_path.clone());
 
         // Drop intermediate SetPool immediately; final_sets contains ONLY live final rows
+        final_sets.validate_set_limit().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.set_pool = final_sets;
 
         // Compile small in-memory control sections (rules/binds/actions/sets/scopes)
@@ -2271,10 +2283,12 @@ fn validate_ip_sec<const W: usize, const S: usize>(
     Ok(starts)
 }
 
-fn push_set_unique(dst: &mut Vec<u32>, id: u32) {
-    if dst.len() < MAX_ACCUM_SETS {
-        if let Err(pos) = dst.binary_search(&id) {
+fn push_set_unique(dst: &mut Vec<u32>, overflow: &mut bool, id: u32) {
+    if let Err(pos) = dst.binary_search(&id) {
+        if dst.len() < MAX_ACCUM_SETS {
             dst.insert(pos, id);
+        } else {
+            *overflow = true;
         }
     }
 }
@@ -2310,7 +2324,7 @@ impl Skimg2<'_> {
         }
     }
 
-    fn append_set_vec(&self, vec_idx: u32, dst: &mut Vec<u32>) {
+    fn append_set_vec(&self, vec_idx: u32, dst: &mut Vec<u32>, overflow: &mut bool) {
         if vec_idx == NO_SET_VEC {
             return;
         }
@@ -2318,15 +2332,21 @@ impl Skimg2<'_> {
         let first = u32_at(self.secs[SEC_SET_VEC], off) as usize;
         let count = u32_at(self.secs[SEC_SET_VEC], off + 4) as usize;
         for i in first..first + count {
-            push_set_unique(dst, u32_at(self.secs[SEC_SET_IDS], i * 4));
+            push_set_unique(dst, overflow, u32_at(self.secs[SEC_SET_IDS], i * 4));
         }
     }
 
     pub fn collect_domain_sets(&self, name: &str) -> (Vec<u32>, u32) {
+        let (sets, service_id, _) = self.collect_domain_sets_checked(name);
+        (sets, service_id)
+    }
+
+    fn collect_domain_sets_checked(&self, name: &str) -> (Vec<u32>, u32, bool) {
         let mut sets = Vec::new();
+        let mut overflow = false;
         let mut service_id = 0u32;
         let Ok(key) = domain_key_v2(name) else {
-            return (sets, 0);
+            return (sets, 0, false);
         };
         let full_len = key.len();
         let mut suffix = key.as_bytes();
@@ -2347,7 +2367,7 @@ impl Skimg2<'_> {
                     Ordering::Equal => {
                         let flags = u16_at(r, 6);
                         if (flags & DOMAIN_FLAG_EXACT) == 0 || suffix.len() == full_len {
-                            self.append_set_vec(u32_at(r, 8), &mut sets);
+                            self.append_set_vec(u32_at(r, 8), &mut sets, &mut overflow);
                             if service_id == 0 {
                                 service_id = u32_at(r, 12);
                             }
@@ -2361,15 +2381,17 @@ impl Skimg2<'_> {
                 None => break,
             }
         }
-        (sets, service_id)
+        (sets, service_id, overflow)
     }
 
     pub fn collect_ip4_sets(&self, addr: [u8; 4]) -> (Vec<u32>, u16) {
-        self.collect_ip_sets::<4, 12>(self.secs[SEC_IP4], &self.v4_starts, addr)
+        let (sets, geo, _) = self.collect_ip_sets::<4, 12>(self.secs[SEC_IP4], &self.v4_starts, addr);
+        (sets, geo)
     }
 
     pub fn collect_ip6_sets(&self, addr: [u8; 16]) -> (Vec<u32>, u16) {
-        self.collect_ip_sets::<16, 24>(self.secs[SEC_IP6], &self.v6_starts, addr)
+        let (sets, geo, _) = self.collect_ip_sets::<16, 24>(self.secs[SEC_IP6], &self.v6_starts, addr);
+        (sets, geo)
     }
 
     fn collect_ip_sets<const W: usize, const S: usize>(
@@ -2377,8 +2399,9 @@ impl Skimg2<'_> {
         sec: &[u8],
         starts: &[usize],
         addr: [u8; W],
-    ) -> (Vec<u32>, u16) {
+    ) -> (Vec<u32>, u16, bool) {
         let mut sets = Vec::new();
+        let mut overflow = false;
         let mut geo = 0u16;
         let mut end = sec.len() / S;
         for &start in starts.iter().rev() {
@@ -2394,7 +2417,7 @@ impl Skimg2<'_> {
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                     Ordering::Equal => {
-                        self.append_set_vec(u32_at(row, W + 4), &mut sets);
+                        self.append_set_vec(u32_at(row, W + 4), &mut sets, &mut overflow);
                         if geo == 0 {
                             geo = u16_at(row, W + 2);
                         }
@@ -2403,7 +2426,7 @@ impl Skimg2<'_> {
                 }
             }
         }
-        (sets, geo)
+        (sets, geo, overflow)
     }
 
     fn find_bind(&self, sub: SubjectKey) -> Option<(usize, usize)> {
@@ -2431,9 +2454,9 @@ impl Skimg2<'_> {
         &self,
         bytes: &[u8],
         pkt: &EvalPacket<'_>,
-        dom_sets: &[u32],
-        src_sets: &[u32],
-        dst_sets: &[u32],
+        dom_sets: (&[u32], bool),
+        src_sets: (&[u32], bool),
+        dst_sets: (&[u32], bool),
     ) -> Tri {
         if bytes.is_empty() {
             return Tri::True;
@@ -2442,9 +2465,9 @@ impl Skimg2<'_> {
             b: &[u8],
             pos: &mut usize,
             pkt: &EvalPacket<'_>,
-            dom_sets: &[u32],
-            src_sets: &[u32],
-            dst_sets: &[u32],
+            dom_sets: (&[u32], bool),
+            src_sets: (&[u32], bool),
+            dst_sets: (&[u32], bool),
         ) -> Tri {
             let op = b[*pos];
             *pos += 1;
@@ -2611,8 +2634,10 @@ impl Skimg2<'_> {
                     *pos += 4;
                     if pkt.domain.is_none() {
                         Tri::Unknown
-                    } else if dom_sets.binary_search(&id).is_ok() {
+                    } else if dom_sets.0.binary_search(&id).is_ok() {
                         Tri::True
+                    } else if dom_sets.1 {
+                        Tri::Unknown
                     } else {
                         Tri::False
                     }
@@ -2622,8 +2647,10 @@ impl Skimg2<'_> {
                     *pos += 4;
                     if pkt.family != 4 && pkt.family != 6 {
                         Tri::Unknown
-                    } else if src_sets.binary_search(&id).is_ok() {
+                    } else if src_sets.0.binary_search(&id).is_ok() {
                         Tri::True
+                    } else if src_sets.1 {
+                        Tri::Unknown
                     } else {
                         Tri::False
                     }
@@ -2633,8 +2660,10 @@ impl Skimg2<'_> {
                     *pos += 4;
                     if pkt.family != 4 && pkt.family != 6 {
                         Tri::Unknown
-                    } else if dst_sets.binary_search(&id).is_ok() {
+                    } else if dst_sets.0.binary_search(&id).is_ok() {
                         Tri::True
+                    } else if dst_sets.1 {
+                        Tri::Unknown
                     } else {
                         Tri::False
                     }
@@ -2648,19 +2677,27 @@ impl Skimg2<'_> {
 
     /// Reference scalar evaluator: multi-subject k-way merge in global winner_rank order.
     pub fn eval(&self, pkt: &EvalPacket<'_>) -> EvalResult {
-        let (dom_sets, service_id) = match pkt.domain {
-            Some(d) => self.collect_domain_sets(d),
-            None => (Vec::new(), 0),
+        let (dom_sets, service_id, dom_ov) = match pkt.domain {
+            Some(d) => self.collect_domain_sets_checked(d),
+            None => (Vec::new(), 0, false),
         };
-        let (src_sets, src_geo) = match pkt.family {
-            4 => self.collect_ip4_sets(pkt.src_addr[..4].try_into().unwrap()),
-            6 => self.collect_ip6_sets(pkt.src_addr),
-            _ => (Vec::new(), 0),
+        let (src_sets, src_geo, src_ov) = match pkt.family {
+            4 => self.collect_ip_sets::<4, 12>(
+                self.secs[SEC_IP4],
+                &self.v4_starts,
+                pkt.src_addr[..4].try_into().unwrap(),
+            ),
+            6 => self.collect_ip_sets::<16, 24>(self.secs[SEC_IP6], &self.v6_starts, pkt.src_addr),
+            _ => (Vec::new(), 0, false),
         };
-        let (dst_sets, dst_geo) = match pkt.family {
-            4 => self.collect_ip4_sets(pkt.dst_addr[..4].try_into().unwrap()),
-            6 => self.collect_ip6_sets(pkt.dst_addr),
-            _ => (Vec::new(), 0),
+        let (dst_sets, dst_geo, dst_ov) = match pkt.family {
+            4 => self.collect_ip_sets::<4, 12>(
+                self.secs[SEC_IP4],
+                &self.v4_starts,
+                pkt.dst_addr[..4].try_into().unwrap(),
+            ),
+            6 => self.collect_ip_sets::<16, 24>(self.secs[SEC_IP6], &self.v6_starts, pkt.dst_addr),
+            _ => (Vec::new(), 0, false),
         };
 
         let mut cursors: Vec<(usize, usize)> = Vec::new();
@@ -2718,9 +2755,9 @@ impl Skimg2<'_> {
             let tri = self.eval_pred(
                 &preds[pred_off..pred_off + pred_len],
                 pkt,
-                &dom_sets,
-                &src_sets,
-                &dst_sets,
+                (&dom_sets, dom_ov),
+                (&src_sets, src_ov),
+                (&dst_sets, dst_ov),
             );
             if tri == Tri::Unknown {
                 if pkt.position == POS_PRE && mode == MODE_ENFORCE {
@@ -3114,11 +3151,12 @@ mod tests {
 
     #[test]
     fn v2_external_cross_run_multi_pass_exact_equivalence() {
-        // Force > 32 runs (budget 64 KiB + 4,000 domains = multiple runs & cross-run duplicates)
+        // Force > 32 runs (budget 8 KiB + 4,000 domains + second pass cross-run duplicates)
         let dir = std::env::temp_dir().join(format!("skimg2-multipass-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut mem = Skimg2Builder::new(9, 1);
-        let mut ext = Skimg2ExternalCompiler::new(&dir, 9, 1, 64 * 1024).unwrap();
+        let mut ext = Skimg2ExternalCompiler::new(&dir, 9, 1, 8 * 1024).unwrap();
+        ext.run_budget_bytes = 4 * 1024; /* exercise >32-run multi-pass reduction in unit test */
         let act = ActionSpec { access: ACCESS_ALLOW, ..Default::default() };
         let a_m = mem.add_action(act).unwrap();
         let a_e = ext.add_action(act).unwrap();
@@ -3129,22 +3167,25 @@ mod tests {
             let s1 = DomainEntrySpec { flags: 0, service_id: (i % 9) + 1, set_ids: vec![(i % 13) + 1] };
             mem.add_domain(&d, s1.clone()).unwrap();
             ext.add_domain(&d, s1).unwrap();
-            if i % 5 == 0 {
-                // Cross-run duplicate key merging additional set_id
-                let s2 = DomainEntrySpec { flags: 0, service_id: 99, set_ids: vec![50 + (i % 7)] };
-                mem.add_domain(&d, s2.clone()).unwrap();
-                ext.add_domain(&d, s2).unwrap();
-            }
             let ip = Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xff) as u8, 0);
             let e1 = IpEntrySpec { flags: 0, geo_or_tag: (i % 20) as u16 + 1, set_ids: vec![(i % 11) + 1] };
             mem.add_ipv4(ip, 24, e1.clone()).unwrap();
             ext.add_ipv4(ip, 24, e1).unwrap();
-            if i % 7 == 0 {
-                let e2 = IpEntrySpec { flags: 0, geo_or_tag: 777, set_ids: vec![80] };
-                mem.add_ipv4(ip, 24, e2.clone()).unwrap();
-                ext.add_ipv4(ip, 24, e2).unwrap();
-            }
         }
+        // Second pass guarantees true cross-run duplicates across > 32 domain runs!
+        for i in (0..4000u32).step_by(5) {
+            let d = format!("node{:04}.sub{:02}.zone.example.com", i, i % 37);
+            let s2 = DomainEntrySpec { flags: 0, service_id: 99, set_ids: vec![50 + (i % 7)] };
+            mem.add_domain(&d, s2.clone()).unwrap();
+            ext.add_domain(&d, s2).unwrap();
+        }
+        for i in (0..4000u32).step_by(7) {
+            let ip = Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xff) as u8, 0);
+            let e2 = IpEntrySpec { flags: 0, geo_or_tag: 777, set_ids: vec![80] };
+            mem.add_ipv4(ip, 24, e2.clone()).unwrap();
+            ext.add_ipv4(ip, 24, e2).unwrap();
+        }
+        assert!(ext.dom_runs.len() > 32, "expected >32 runs, got {}", ext.dom_runs.len());
         let mem_bytes = mem.build().unwrap();
         let out_path = dir.join("mp.skimg2");
         ext.finish_to_path(&out_path).unwrap();
@@ -3162,8 +3203,53 @@ mod tests {
             let ip = [10, (i >> 8) as u8, (i & 0xff) as u8, 1];
             assert_eq!(img_e.collect_ip4_sets(ip), img_m.collect_ip4_sets(ip));
         }
-        drop(ext);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_rejects_over_64_sets_and_overflow_returns_unknown() {
+        let mut b = Skimg2Builder::new(1, 1);
+        b.add_domain(
+            "overflow.example.com",
+            DomainEntrySpec { flags: 0, service_id: 1, set_ids: (1..=65).collect() },
+        )
+        .unwrap();
+        assert_eq!(b.build().unwrap_err(), Error::Bounds);
+
+        // 2 suffixes x 33 distinct sets = 66 accumulated -> overflow -> Not(DomainSet(999)) = Unknown!
+        let mut b2 = Skimg2Builder::new(1, 1);
+        let a = b2.add_action(ActionSpec { access: ACCESS_DROP, ..Default::default() }).unwrap();
+        b2.add_domain(
+            "example.com",
+            DomainEntrySpec { flags: 0, service_id: 1, set_ids: (1..=33).collect() },
+        )
+        .unwrap();
+        b2.add_domain(
+            "sub.example.com",
+            DomainEntrySpec { flags: 0, service_id: 2, set_ids: (34..=66).collect() },
+        )
+        .unwrap();
+        b2.add_rule(RuleSpec {
+            rule_id: 500,
+            winner_rank: 1,
+            action_idx: a,
+            position: POS_POST,
+            mode: MODE_ENFORCE,
+            reason_id: 500,
+            flags: 0,
+            name: "neg-ov".into(),
+            subjects: vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }],
+            pred: Some(Pred::Not(Box::new(Pred::DomainSet(999)))),
+        })
+        .unwrap();
+        let bytes = b2.build().unwrap();
+        let img = verify_skimg2(&bytes).unwrap();
+        let mut pkt = EvalPacket::default();
+        pkt.subjects = vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }];
+        pkt.position = POS_ALL;
+        pkt.domain = Some("sub.example.com");
+        let r = img.eval(&pkt);
+        assert!(!r.matched); // Not(Unknown) == Unknown -> does NOT falsely match!
     }
 
     #[test]

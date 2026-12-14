@@ -59,10 +59,11 @@ static uint8_t *read_file_all(const char *path, size_t *len_out) {
 
 static int write_temp(const char *path, const uint8_t *buf, size_t len) {
     unlink(path);
-    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0444);
     assert(fd >= 0);
     ssize_t w = write(fd, buf, len);
     assert(w == (ssize_t)len);
+    assert(fchmod(fd, 0444) == 0);
     close(fd);
     return 0;
 }
@@ -158,37 +159,131 @@ static void *worker_fn(void *arg) {
     return NULL;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <heavy.skimg2> <oracle.tsv>\n", argv[0]);
-        return 2;
-    }
-    const char *img_path = argv[1];
-    const char *oracle_path = argv[2];
+static uint8_t *build_synthetic_skimg2(size_t *out_len) {
+    /* Minimal valid SKIMG002 with 1 BIND, 1 RULE_REF, 1 RULE (empty name ->
+     * exercises NULL+0 guard), 1 ACTION, 1 DOMAIN ("moc.elpmaxe"), 1 STRINGS,
+     * 1 IP4 (10.252.0.137/32), 1 SET_VEC, 1 SET_IDS. All 8-byte aligned. */
+    const uint32_t hdr_sz = 64, dir_sz = 9 * 32;
+    uint32_t off = hdr_sz + dir_sz;
+    uint32_t off_bind = off; off += 24;
+    uint32_t off_rref = off; off += 8;
+    uint32_t off_rule = off; off += 40;
+    uint32_t off_act  = off; off += 24;
+    uint32_t off_dom  = off; off += 16;
+    uint32_t off_str  = off; off += 16;
+    uint32_t off_ip4  = off; off += 16;
+    uint32_t off_svec = off; off += 8;
+    uint32_t off_sids = off; off += 8;
 
-    /* 1. Map & verify heavy 5k/300k/100k image via 256 KiB dual-window streaming pread */
+    uint8_t *b = calloc(1, off);
+    assert(b != NULL);
+    skimg2_header_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, "SKIMG002", 8);
+    h.format_version = 2;
+    h.section_count = 9;
+    h.generation = 1;
+    h.revision = 1;
+    h.total_bytes = off;
+    h.default_action_idx = 0;
+    h.default_visibility_mask = 0x7;
+    memcpy(b, &h, sizeof(h));
+
+    skimg_section_desc_t d[9] = {
+        { SKIMG2_SEC_BIND,     0, off_bind, 24, 1, 24 },
+        { SKIMG2_SEC_RULE_REF, 0, off_rref,  4, 1,  4 },
+        { SKIMG2_SEC_RULE,     0, off_rule, 40, 1, 40 },
+        { SKIMG2_SEC_ACTION,   0, off_act,  24, 1, 24 },
+        { SKIMG2_SEC_DOMAIN,   0, off_dom,  16, 1, 16 },
+        { SKIMG2_SEC_STRINGS,  0, off_str,  11, 11, 1 },
+        { SKIMG2_SEC_IP4,      0, off_ip4,  12, 1, 12 },
+        { SKIMG2_SEC_SET_VEC,  0, off_svec,  8, 1,  8 },
+        { SKIMG2_SEC_SET_IDS,  0, off_sids,  4, 1,  4 },
+    };
+    memcpy(b + hdr_sz, d, sizeof(d));
+
+    skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, 1 };
+    memcpy(b + off_bind, &bind, sizeof(bind));
+    uint32_t rref = 0;
+    memcpy(b + off_rref, &rref, 4);
+    skimg2_rule_t rule;
+    memset(&rule, 0, sizeof(rule));
+    rule.rule_id = 900001;
+    rule.winner_rank = 1;
+    rule.action_idx = 0;
+    rule.position = SKIMG2_POS_PRE;
+    rule.mode = SKIMG2_MODE_ENFORCE;
+    rule.reason_id = 1;
+    memcpy(b + off_rule, &rule, sizeof(rule));
+    skimg2_action_t act;
+    memset(&act, 0, sizeof(act));
+    act.access = SKIMG2_ACCESS_ALLOW;
+    memcpy(b + off_act, &act, sizeof(act));
+    skimg2_domain_t dom = { 0, 11, 0, 0, 42 };
+    memcpy(b + off_dom, &dom, sizeof(dom));
+    memcpy(b + off_str, "moc.elpmaxe", 11);
+    skimg2_ip4_t ip4 = { {10, 252, 0, 137}, 32, 0, 7, 0 };
+    memcpy(b + off_ip4, &ip4, sizeof(ip4));
+    skimg2_set_vec_t svec = { 0, 1 };
+    memcpy(b + off_svec, &svec, sizeof(svec));
+    uint32_t sid = 10;
+    memcpy(b + off_sids, &sid, 4);
+
+    reseal(b, off);
+    *out_len = off;
+    return b;
+}
+
+int main(int argc, char **argv) {
+    char synth_path[256] = {0};
+    int synthetic = (argc < 3);
+    const char *img_path = NULL;
+    const char *oracle_path = NULL;
+    if (synthetic) {
+        size_t slen = 0;
+        uint8_t *sb = build_synthetic_skimg2(&slen);
+        snprintf(synth_path, sizeof(synth_path), "/tmp/skimg2-synth-%d.bin", (int)getpid());
+        write_temp(synth_path, sb, slen);
+        free(sb);
+        img_path = synth_path;
+    } else {
+        img_path = argv[1];
+        oracle_path = argv[2];
+    }
+
+    /* 1. Map & verify image via 256 KiB dual-window streaming pread */
     product_skimg2_handle_t *h1 = NULL;
     product_skimg_error_t err = PRODUCT_SKIMG_OK;
     assert(product_skimg2_map_path(img_path, 20ULL * 1024ULL * 1024ULL, &h1, &err) == 1);
     assert(err == PRODUCT_SKIMG_OK && h1 != NULL);
-    assert(product_skimg2_rule_count(h1) == 5000);
-    assert(product_skimg2_domain_count(h1) == 300000);
-    assert(product_skimg2_ip4_count(h1) == 80000);
-    assert(product_skimg2_ip6_count(h1) == 20000);
-    printf("mapped heavy image: gen=%llu rev=%llu rules=%u domains=%u ip4=%u ip6=%u\n",
-           (unsigned long long)product_skimg2_generation(h1),
-           (unsigned long long)product_skimg2_revision(h1),
-           product_skimg2_rule_count(h1),
-           product_skimg2_domain_count(h1),
-           product_skimg2_ip4_count(h1),
-           product_skimg2_ip6_count(h1));
-
-    /* 2. Differential zero-diff check against Rust scalar oracle */
-    check_oracle_tsv(h1, oracle_path);
+    if (synthetic) {
+        assert(product_skimg2_rule_count(h1) == 1);
+        assert(product_skimg2_domain_count(h1) == 1);
+        assert(product_skimg2_ip4_count(h1) == 1);
+        /* Verify empty RULE_NAMES section never performs NULL+0 UB */
+        const char *rn = NULL;
+        uint16_t rlen = 99;
+        assert(product_skimg2_rule_name(h1, 0, &rn, &rlen) == 1);
+        assert(rn != NULL && rlen == 0 && rn[0] == '\0');
+    } else {
+        assert(product_skimg2_rule_count(h1) == 5000);
+        assert(product_skimg2_domain_count(h1) == 300000);
+        assert(product_skimg2_ip4_count(h1) == 80000);
+        assert(product_skimg2_ip6_count(h1) == 20000);
+        printf("mapped heavy image: gen=%llu rev=%llu rules=%u domains=%u ip4=%u ip6=%u\n",
+               (unsigned long long)product_skimg2_generation(h1),
+               (unsigned long long)product_skimg2_revision(h1),
+               product_skimg2_rule_count(h1),
+               product_skimg2_domain_count(h1),
+               product_skimg2_ip4_count(h1),
+               product_skimg2_ip6_count(h1));
+        /* 2. Differential zero-diff check against Rust scalar oracle */
+        check_oracle_tsv(h1, oracle_path);
+    }
 
     /* 3. Negative / tamper tests */
     product_skimg2_handle_t *bad = NULL;
-    assert(product_skimg2_map_path(img_path, 1024, &bad, &err) == 0);
+    assert(product_skimg2_map_path(img_path, 64, &bad, &err) == 0);
     assert(err == PRODUCT_SKIMG_OVERSIZED && bad == NULL);
 
     size_t raw_len = 0;
@@ -196,13 +291,17 @@ int main(int argc, char **argv) {
     char tmp_path[256];
     snprintf(tmp_path, sizeof(tmp_path), "/tmp/skimg2-test-%d.bin", (int)getpid());
 
-    /* O_RDWR fd must fail NOT_READ_ONLY */
-    write_temp(tmp_path, raw, raw_len);
-    int rw_fd = open(tmp_path, O_RDWR);
+    /* O_RDWR fd and writable 0600 file must both fail NOT_READ_ONLY */
+    unlink(tmp_path);
+    int rw_fd = open(tmp_path, O_CREAT | O_EXCL | O_RDWR, 0600);
     assert(rw_fd >= 0);
+    assert(write(rw_fd, raw, raw_len) == (ssize_t)raw_len);
     assert(product_skimg2_map_fd(rw_fd, 0, &bad, &err) == 0);
     assert(err == PRODUCT_SKIMG_NOT_READ_ONLY && bad == NULL);
     close(rw_fd);
+    /* Even opened O_RDONLY, writable mode 0600 must be rejected! */
+    assert(product_skimg2_map_path(tmp_path, 0, &bad, &err) == 0);
+    assert(err == PRODUCT_SKIMG_NOT_READ_ONLY && bad == NULL);
 
     /* Payload CRC flip */
     raw[raw_len - 1] ^= 0x55;
@@ -265,19 +364,24 @@ int main(int argc, char **argv) {
     product_skimg2_slot_init(&slot, 4);
     assert(product_skimg2_slot_publish(&slot, h1) == PRODUCT_SKIMG_OK);
 
+    /* Out-of-range worker_index >= worker_count must be rejected cleanly */
+    assert(product_skimg2_window_pin(&slot, 4) == NULL);
+
     /* Worker 0 pins rev=1 */
     const product_skimg2_handle_t *pinned = product_skimg2_window_pin(&slot, 0);
     assert(pinned == h1);
 
     /* Same gen (1), higher rev (2) publishes OK, holding rev=1 in retired */
     assert(product_skimg2_slot_publish(&slot, h2) == PRODUCT_SKIMG_OK);
+    assert(product_skimg2_slot_can_publish(&slot) == 0);
     /* Stale rev=2 rejected */
     assert(product_skimg2_slot_publish(&slot, h2) == PRODUCT_SKIMG2_BUSY);
     /* rev=3 blocked with BUSY while worker 0 still pins rev=1 (<= 2 resident images!) */
     assert(product_skimg2_slot_publish(&slot, h3) == PRODUCT_SKIMG2_BUSY);
 
-    /* Worker 0 unpins -> rev=1 reclaimed -> rev=3 succeeds! */
+    /* Worker 0 unpins -> rev=1 reclaimed -> can_publish==1 -> rev=3 succeeds! */
     product_skimg2_window_unpin(&slot, 0);
+    assert(product_skimg2_slot_can_publish(&slot) == 1);
     assert(product_skimg2_slot_publish(&slot, h3) == PRODUCT_SKIMG_OK);
     /* Stale rev=2 (gen=1, rev=2 < rev=3) rejected with STALE */
     write_temp(tmp_path, rev2, raw_len);
@@ -318,6 +422,7 @@ int main(int argc, char **argv) {
 
     product_skimg2_slot_destroy(&slot);
     unlink(tmp_path);
+    if (synth_path[0]) unlink(synth_path);
     free(rev2);
     free(rev3);
     free(raw);
