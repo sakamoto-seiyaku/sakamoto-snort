@@ -24,6 +24,7 @@ import secrets
 import select
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -53,11 +54,20 @@ TLS_PORT = 18443
 DNS_PORT = 53
 
 
-def require_isolated_netns(ready_fd: int) -> None:
-    """Refuse to run --inside unless invoked by our own fresh unshare -Urn launcher."""
+def require_isolated_netns(ready_fd: int, ack_fd: int) -> None:
+    """Refuse to run --inside unless a live launcher completes a two-way FIFO handshake."""
     nonce = os.environ.get("SAKAMOTO_SKIMG2_GATE_NONCE", "")
-    require(len(nonce) == 32 and ready_fd >= 0,
-            "refusing direct --inside invocation outside launcher unshare -Urn")
+    require(
+        len(nonce) == 32
+        and all(c in "0123456789abcdef" for c in nonce)
+        and ready_fd >= 0
+        and ack_fd >= 0,
+        "refusing direct --inside invocation outside launcher unshare -Urn",
+    )
+    require(
+        stat.S_ISFIFO(os.fstat(ready_fd).st_mode) and stat.S_ISFIFO(os.fstat(ack_fd).st_mode),
+        "handshake descriptors must be private pipes created by launcher",
+    )
     NS_GET_USERNS = 0xB701
     net_fd = os.open("/proc/self/ns/net", os.O_RDONLY)
     owner_fd = -1
@@ -84,9 +94,22 @@ def require_isolated_netns(ready_fd: int) -> None:
         f"(owner={(st_owner.st_dev, st_owner.st_ino)} user={(st_user.st_dev, st_user.st_ino)} "
         f"uid_map={uid_lines!r} ifaces={ifaces!r})",
     )
-    # Acknowledge fresh netns creation back to parent launcher over private pipe
-    os.write(ready_fd, nonce.encode("ascii"))
+    # Two-way handshake: send fresh challenge to launcher and wait for exact SHA-256(nonce:challenge)
+    challenge = secrets.token_hex(16)
+    expected_ack = hashlib.sha256(f"{nonce}:{challenge}".encode("ascii")).hexdigest()
+    os.write(ready_fd, challenge.encode("ascii"))
     os.close(ready_fd)
+    rlist, _, _ = select.select([ack_fd], [], [], 5.0)
+    require(bool(rlist), "timed out waiting for launcher handshake ack")
+    got_ack = b""
+    while len(got_ack) < 64:
+        chunk = os.read(ack_fd, 64 - len(got_ack))
+        if not chunk:
+            break
+        got_ack += chunk
+    os.close(ack_fd)
+    require(got_ack.decode("ascii", errors="replace") == expected_ack,
+            "launcher handshake ack mismatch; refusing to proceed")
 
 
 def build_dns_query(domain: str, qid: int = 0x1234) -> bytes:
@@ -406,7 +429,7 @@ def run_udp_probe(srv: socket.socket, local_ip: str, remote_ip: str, port: int, 
 
 
 def run_inside_ns(args: argparse.Namespace) -> dict:
-    require_isolated_netns(args.ready_fd)
+    require_isolated_netns(args.ready_fd, args.ack_fd)
     run_id = args.run_id
     require(bool(run_id), "missing --run-id")
     git_p = subprocess.run(
@@ -416,16 +439,21 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
     require(git_p.returncode == 0 and len(git_p.stdout.strip()) == 40,
             f"failed to resolve git HEAD: rc={git_p.returncode} err={git_p.stderr}")
     git_head_full = git_p.stdout.strip()
-    git_head = git_head_full[:8]
     plugin_path = (Path(args.artifact) / "lib/vpp_plugins/product_core_plugin.so").resolve()
     require(plugin_path.is_file(), f"missing plugin binary: {plugin_path}")
     plugin_st_before = plugin_path.stat()
     plugin_sha256 = hashlib.sha256(plugin_path.read_bytes()).hexdigest()
     props_path = Path(args.artifact) / "product-vpp-artifact.properties"
-    if props_path.is_file():
-        props_text = props_path.read_text()
-        require(plugin_sha256 in props_text,
-                f"plugin_sha256 {plugin_sha256} does not match {props_path}")
+    require(props_path.is_file(), f"missing required artifact manifest: {props_path}")
+    props_map: dict[str, str] = {}
+    for ln in props_path.read_text().splitlines():
+        if "=" in ln and not ln.lstrip().startswith("#"):
+            k, v = ln.split("=", 1)
+            props_map[k.strip()] = v.strip()
+    require(
+        props_map.get("product.plugin.sha256") == plugin_sha256,
+        f"manifest product.plugin.sha256={props_map.get('product.plugin.sha256')!r} != {plugin_sha256}",
+    )
     uid = args.uid
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -515,14 +543,24 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         product = StandaloneSkimg2Product(ns_args, runtime, uid, trusted_dir)
 
         with gate_endpoints() as (listeners, http_srv, tls_srv, dns_udp, dns_tcp), product.running():
-            # Verify VPP process actually mapped our exact resolved product_core_plugin.so inode!
-            maps_text = Path(f"/proc/{product.pid}/maps").read_text()
+            # Verify VPP process mapped exact product_core_plugin.so by parsed (dev, inode, pathname)!
+            expected_dev = f"{os.major(plugin_st_before.st_dev):02x}:{os.minor(plugin_st_before.st_dev):02x}"
+            expected_ino = str(plugin_st_before.st_ino)
+            expected_path = str(plugin_path)
+            plugin_maps_lines: list[str] = []
+            for ln in Path(f"/proc/{product.pid}/maps").read_text().splitlines():
+                parts = ln.split(None, 5)
+                if (
+                    len(parts) == 6
+                    and parts[3] == expected_dev
+                    and parts[4] == expected_ino
+                    and parts[5].strip() == expected_path
+                ):
+                    plugin_maps_lines.append(ln)
             require(
-                any(
-                    str(plugin_path) in ln and f" {plugin_st_before.st_ino} " in ln
-                    for ln in maps_text.splitlines()
-                ),
-                f"VPP pid={product.pid} did not map expected plugin {plugin_path} (ino={plugin_st_before.st_ino})",
+                bool(plugin_maps_lines),
+                f"VPP pid={product.pid} did not map expected plugin {expected_path} "
+                f"(dev={expected_dev} ino={expected_ino})",
             )
             smaps_before = read_smaps_rollup_kib(product.pid)
             require("Pss_Anon" in smaps_before and "Pss_File" in smaps_before, f"incomplete smaps: {smaps_before}")
@@ -966,10 +1004,10 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
     return {
         "verdict": "PASS",
         "run_id": run_id,
-        "git_head": git_head,
-        "git_head_full": git_head_full,
+        "git_head": git_head_full,
         "plugin_path": str(plugin_path),
         "plugin_sha256": plugin_sha256,
+        "plugin_maps": plugin_maps_lines,
         "standalone_unpublished_legacy_bank": True,
         "boot_legacy_publications": 0,
         "rules": args.rules,
@@ -1033,6 +1071,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--inside", action="store_true")
     ap.add_argument("--ready-fd", type=int, default=-1)
+    ap.add_argument("--ack-fd", type=int, default=-1)
     ap.add_argument("--run-id", default="")
     ap.add_argument("--stage", default=str(ROOT / "build-output/vpp-host-stage"))
     ap.add_argument("--artifact", default=str(ROOT / "build-output/product-vpp-host"))
@@ -1052,8 +1091,10 @@ def main() -> int:
             (out_root / stale).unlink(missing_ok=True)
         run_id = uuid.uuid4().hex
         nonce = secrets.token_hex(16)
-        r_fd, w_fd = os.pipe()
-        os.set_inheritable(w_fd, True)
+        c2p_r, c2p_w = os.pipe()
+        p2c_r, p2c_w = os.pipe()
+        os.set_inheritable(c2p_w, True)
+        os.set_inheritable(p2c_r, True)
         env = dict(os.environ)
         env["SAKAMOTO_SKIMG2_GATE_ISOLATED"] = "1"
         env["SAKAMOTO_SKIMG2_GATE_NONCE"] = nonce
@@ -1061,7 +1102,8 @@ def main() -> int:
             "unshare", "-Urn", "--",
             sys.executable, str(Path(__file__).resolve()),
             "--inside",
-            "--ready-fd", str(w_fd),
+            "--ready-fd", str(c2p_w),
+            "--ack-fd", str(p2c_r),
             "--run-id", run_id,
             "--stage", args.stage,
             "--artifact", args.artifact,
@@ -1073,19 +1115,23 @@ def main() -> int:
             "--ip4", str(args.ip4),
             "--ip6", str(args.ip6),
         ]
-        p = subprocess.Popen(cmd, env=env, pass_fds=(w_fd,))
-        os.close(w_fd)
-        ack = b""
-        while len(ack) < len(nonce):
-            chunk = os.read(r_fd, len(nonce) - len(ack))
+        p = subprocess.Popen(cmd, env=env, pass_fds=(c2p_w, p2c_r))
+        os.close(c2p_w)
+        os.close(p2c_r)
+        challenge = b""
+        while len(challenge) < 32:
+            chunk = os.read(c2p_r, 32 - len(challenge))
             if not chunk:
                 break
-            ack += chunk
-        os.close(r_fd)
-        rc = p.wait()
-        if rc == 0 and ack.decode("ascii", errors="replace") != nonce:
-            raise SystemExit("launcher failed to receive fresh unshare -Urn handshake nonce")
-        return rc
+            challenge += chunk
+        os.close(c2p_r)
+        if len(challenge) == 32:
+            ack_str = hashlib.sha256(
+                f"{nonce}:{challenge.decode('ascii', errors='replace')}".encode("ascii")
+            ).hexdigest()
+            os.write(p2c_w, ack_str.encode("ascii"))
+        os.close(p2c_w)
+        return p.wait()
 
     summary = run_inside_ns(args)
     out_path = Path(args.out_dir) / "summary.json"
