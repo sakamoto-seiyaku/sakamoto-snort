@@ -1,0 +1,326 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "product_skimg2.h"
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static void sleep_us(long us) {
+    struct timespec ts = { 0, us * 1000L };
+    nanosleep(&ts, NULL);
+}
+
+static uint32_t crc32c_buf(const uint8_t *b, size_t n) {
+    uint32_t table[256];
+    for (unsigned i = 0; i < 256; ++i) {
+        uint32_t x = i;
+        for (unsigned j = 0; j < 8; ++j)
+            x = (x >> 1) ^ ((x & 1) ? 0x82f63b78u : 0);
+        table[i] = x;
+    }
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < n; ++i)
+        crc = (crc >> 8) ^ table[(crc ^ b[i]) & 255U];
+    return ~crc;
+}
+
+static void reseal(uint8_t *buf, size_t n) {
+    memset(buf + 44, 0, 8);
+    uint32_t pcrc = crc32c_buf(buf + 64, n - 64);
+    memcpy(buf + 48, &pcrc, 4);
+    uint32_t hcrc = crc32c_buf(buf, 64);
+    memcpy(buf + 44, &hcrc, 4);
+}
+
+static uint8_t *read_file_all(const char *path, size_t *len_out) {
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    struct stat st;
+    assert(fstat(fd, &st) == 0);
+    uint8_t *buf = malloc((size_t)st.st_size);
+    assert(buf != NULL);
+    ssize_t r = read(fd, buf, (size_t)st.st_size);
+    assert(r == st.st_size);
+    close(fd);
+    *len_out = (size_t)st.st_size;
+    return buf;
+}
+
+static int write_temp(const char *path, const uint8_t *buf, size_t len) {
+    unlink(path);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0);
+    ssize_t w = write(fd, buf, len);
+    assert(w == (ssize_t)len);
+    close(fd);
+    return 0;
+}
+
+static void check_oracle_tsv(const product_skimg2_handle_t *h, const char *oracle_path) {
+    FILE *fp = fopen(oracle_path, "r");
+    assert(fp != NULL);
+    char line[1024];
+    int checked = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned uid, fam, proto, dir, dport;
+        unsigned exp_matched, exp_access, exp_sh_cnt, exp_svc;
+        unsigned long long exp_rule, exp_sh_rule;
+        char ip_s[64], dom_s[300];
+        int n = sscanf(line, "%u\t%u\t%u\t%u\t%63s\t%u\t%299s\t%u\t%llu\t%u\t%u\t%llu\t%u",
+                       &uid, &fam, &proto, &dir, ip_s, &dport, dom_s,
+                       &exp_matched, &exp_rule, &exp_access, &exp_sh_cnt, &exp_sh_rule, &exp_svc);
+        assert(n == 13);
+
+        product_skimg2_packet_t pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+        pkt.subjects[1] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_UID, uid };
+        pkt.subject_count = 2;
+        pkt.family = (uint8_t)fam;
+        pkt.protocol = (uint8_t)proto;
+        pkt.direction = (uint8_t)dir;
+        pkt.dst_port = (uint16_t)dport;
+        pkt.ports_available = 1;
+        pkt.position = SKIMG2_POS_ALL;
+        assert(inet_pton(AF_INET, ip_s, pkt.dst_addr) == 1);
+        if (strcmp(dom_s, "-") != 0) {
+            pkt.domain = dom_s;
+            pkt.domain_len = strlen(dom_s);
+            pkt.domain_available = 1;
+        }
+
+        product_skimg2_eval_result_t res;
+        product_skimg2_eval(h, &pkt, &res);
+        if (res.matched != exp_matched || res.rule_id != exp_rule ||
+            res.action.access != exp_access || res.shadow_count != exp_sh_cnt ||
+            res.shadow_rule_id != exp_sh_rule || res.service_id != exp_svc) {
+            fprintf(stderr, "ORACLE MISMATCH line %d: got m=%u r=%llu a=%u sc=%u sr=%llu svc=%u, "
+                            "exp m=%u r=%llu a=%u sc=%u sr=%llu svc=%u\n",
+                    checked + 1, res.matched, (unsigned long long)res.rule_id, res.action.access,
+                    res.shadow_count, (unsigned long long)res.shadow_rule_id, res.service_id,
+                    exp_matched, exp_rule, exp_access, exp_sh_cnt, exp_sh_rule, exp_svc);
+            abort();
+        }
+        checked++;
+    }
+    fclose(fp);
+    assert(checked >= 8);
+    printf("oracle_diff_check: %d/%d EXACT MATCH\n", checked, checked);
+}
+
+typedef struct {
+    product_skimg2_slot_t *slot;
+    uint32_t worker_idx;
+    volatile int *stop;
+    uint64_t evals;
+} worker_arg_t;
+
+static void *worker_fn(void *arg) {
+    worker_arg_t *wa = (worker_arg_t *)arg;
+    product_skimg2_packet_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+    pkt.subjects[1] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_UID, 1000 };
+    pkt.subject_count = 2;
+    pkt.family = 4;
+    pkt.protocol = 6;
+    pkt.direction = 3;
+    pkt.dst_port = 40001;
+    pkt.ports_available = 1;
+    pkt.position = SKIMG2_POS_ALL;
+    pkt.dst_addr[0] = 10; pkt.dst_addr[1] = 252; pkt.dst_addr[2] = 0; pkt.dst_addr[3] = 137;
+
+    while (!__atomic_load_n(wa->stop, __ATOMIC_ACQUIRE)) {
+        const product_skimg2_handle_t *h = product_skimg2_window_pin(wa->slot, wa->worker_idx);
+        if (h) {
+            for (int k = 0; k < 64; ++k) {
+                product_skimg2_eval_result_t r;
+                product_skimg2_eval(h, &pkt, &r);
+                assert(r.matched == 1);
+                assert(r.rule_id == 900001);
+                assert(r.action.access == SKIMG2_ACCESS_ALLOW || r.action.access == SKIMG2_ACCESS_DROP);
+                wa->evals++;
+            }
+            product_skimg2_window_unpin(wa->slot, wa->worker_idx);
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s <heavy.skimg2> <oracle.tsv>\n", argv[0]);
+        return 2;
+    }
+    const char *img_path = argv[1];
+    const char *oracle_path = argv[2];
+
+    /* 1. Map & verify heavy 5k/300k/100k image via 256 KiB dual-window streaming pread */
+    product_skimg2_handle_t *h1 = NULL;
+    product_skimg_error_t err = PRODUCT_SKIMG_OK;
+    assert(product_skimg2_map_path(img_path, 20ULL * 1024ULL * 1024ULL, &h1, &err) == 1);
+    assert(err == PRODUCT_SKIMG_OK && h1 != NULL);
+    assert(product_skimg2_rule_count(h1) == 5000);
+    assert(product_skimg2_domain_count(h1) == 300000);
+    assert(product_skimg2_ip4_count(h1) == 80000);
+    assert(product_skimg2_ip6_count(h1) == 20000);
+    printf("mapped heavy image: gen=%llu rev=%llu rules=%u domains=%u ip4=%u ip6=%u\n",
+           (unsigned long long)product_skimg2_generation(h1),
+           (unsigned long long)product_skimg2_revision(h1),
+           product_skimg2_rule_count(h1),
+           product_skimg2_domain_count(h1),
+           product_skimg2_ip4_count(h1),
+           product_skimg2_ip6_count(h1));
+
+    /* 2. Differential zero-diff check against Rust scalar oracle */
+    check_oracle_tsv(h1, oracle_path);
+
+    /* 3. Negative / tamper tests */
+    product_skimg2_handle_t *bad = NULL;
+    assert(product_skimg2_map_path(img_path, 1024, &bad, &err) == 0);
+    assert(err == PRODUCT_SKIMG_OVERSIZED && bad == NULL);
+
+    size_t raw_len = 0;
+    uint8_t *raw = read_file_all(img_path, &raw_len);
+    char tmp_path[256];
+    snprintf(tmp_path, sizeof(tmp_path), "/tmp/skimg2-test-%d.bin", (int)getpid());
+
+    /* O_RDWR fd must fail NOT_READ_ONLY */
+    write_temp(tmp_path, raw, raw_len);
+    int rw_fd = open(tmp_path, O_RDWR);
+    assert(rw_fd >= 0);
+    assert(product_skimg2_map_fd(rw_fd, 0, &bad, &err) == 0);
+    assert(err == PRODUCT_SKIMG_NOT_READ_ONLY && bad == NULL);
+    close(rw_fd);
+
+    /* Payload CRC flip */
+    raw[raw_len - 1] ^= 0x55;
+    write_temp(tmp_path, raw, raw_len);
+    assert(product_skimg2_map_path(tmp_path, 0, &bad, &err) == 0);
+    assert(err == PRODUCT_SKIMG_PAYLOAD_CRC && bad == NULL);
+    raw[raw_len - 1] ^= 0x55;
+
+    /* Truncated file */
+    write_temp(tmp_path, raw, raw_len - 16);
+    assert(product_skimg2_map_path(tmp_path, 0, &bad, &err) == 0);
+    assert(err == PRODUCT_SKIMG_TRUNCATED && bad == NULL);
+
+    /* Break parent-child monotonic STRINGS invariant (with valid resealed CRC!) */
+    {
+        uint8_t *broken = malloc(raw_len);
+        assert(broken != NULL);
+        memcpy(broken, raw, raw_len);
+        /* Locate DOMAIN section descriptor (kind == 6) in directory */
+        uint32_t sec_count = 0;
+        memcpy(&sec_count, broken + 40, 4);
+        uint64_t dom_off = 0;
+        for (uint32_t s = 0; s < sec_count; ++s) {
+            skimg_section_desc_t d;
+            memcpy(&d, broken + 64 + s * sizeof(d), sizeof(d));
+            if (d.kind == SKIMG2_SEC_DOMAIN) {
+                dom_off = d.offset;
+                break;
+            }
+        }
+        assert(dom_off != 0);
+        /* Corrupt first domain row's name_off from 0 -> 1 to break monotonic packing */
+        uint32_t bad_off = 1;
+        memcpy(broken + dom_off, &bad_off, 4);
+        reseal(broken, raw_len);
+        write_temp(tmp_path, broken, raw_len);
+        assert(product_skimg2_map_path(tmp_path, 0, &bad, &err) == 0);
+        assert(err == PRODUCT_SKIMG_DOMAIN && bad == NULL);
+        free(broken);
+    }
+
+    /* Same-generation higher revision hot-swap + <= 2 resident BUSY bound */
+    uint8_t *rev2 = malloc(raw_len);
+    uint8_t *rev3 = malloc(raw_len);
+    assert(rev2 && rev3);
+    memcpy(rev2, raw, raw_len);
+    memcpy(rev3, raw, raw_len);
+    uint64_t r2 = 2, r3 = 3;
+    memcpy(rev2 + 24, &r2, 8); reseal(rev2, raw_len);
+    memcpy(rev3 + 24, &r3, 8); reseal(rev3, raw_len);
+
+    write_temp(tmp_path, rev2, raw_len);
+    product_skimg2_handle_t *h2 = NULL;
+    assert(product_skimg2_map_path(tmp_path, 0, &h2, &err) == 1);
+    write_temp(tmp_path, rev3, raw_len);
+    product_skimg2_handle_t *h3 = NULL;
+    assert(product_skimg2_map_path(tmp_path, 0, &h3, &err) == 1);
+
+    product_skimg2_slot_t slot;
+    product_skimg2_slot_init(&slot, 4);
+    assert(product_skimg2_slot_publish(&slot, h1) == PRODUCT_SKIMG_OK);
+
+    /* Worker 0 pins rev=1 */
+    const product_skimg2_handle_t *pinned = product_skimg2_window_pin(&slot, 0);
+    assert(pinned == h1);
+
+    /* Same gen (1), higher rev (2) publishes OK, holding rev=1 in retired */
+    assert(product_skimg2_slot_publish(&slot, h2) == PRODUCT_SKIMG_OK);
+    /* Stale rev=2 rejected */
+    assert(product_skimg2_slot_publish(&slot, h2) == PRODUCT_SKIMG2_BUSY);
+    /* rev=3 blocked with BUSY while worker 0 still pins rev=1 (<= 2 resident images!) */
+    assert(product_skimg2_slot_publish(&slot, h3) == PRODUCT_SKIMG2_BUSY);
+
+    /* Worker 0 unpins -> rev=1 reclaimed -> rev=3 succeeds! */
+    product_skimg2_window_unpin(&slot, 0);
+    assert(product_skimg2_slot_publish(&slot, h3) == PRODUCT_SKIMG_OK);
+    /* Stale rev=2 (gen=1, rev=2 < rev=3) rejected with STALE */
+    write_temp(tmp_path, rev2, raw_len);
+    product_skimg2_handle_t *h2_stale = NULL;
+    assert(product_skimg2_map_path(tmp_path, 0, &h2_stale, &err) == 1);
+    assert(product_skimg2_slot_publish(&slot, h2_stale) == PRODUCT_SKIMG_STALE);
+    product_skimg2_release(h2_stale);
+
+    /* 4. Multi-threaded hot-swap concurrency test (4 workers + live publisher) */
+    volatile int stop = 0;
+    pthread_t th[4];
+    worker_arg_t args[4];
+    for (int i = 0; i < 4; ++i) {
+        args[i] = (worker_arg_t){ &slot, (uint32_t)i, &stop, 0 };
+        assert(pthread_create(&th[i], NULL, worker_fn, &args[i]) == 0);
+    }
+    for (uint64_t r = 4; r <= 20; ++r) {
+        memcpy(rev3 + 24, &r, 8);
+        reseal(rev3, raw_len);
+        write_temp(tmp_path, rev3, raw_len);
+        product_skimg2_handle_t *hn = NULL;
+        assert(product_skimg2_map_path(tmp_path, 0, &hn, &err) == 1);
+        int rc;
+        while ((rc = product_skimg2_slot_publish(&slot, hn)) == PRODUCT_SKIMG2_BUSY)
+            sleep_us(100);
+        assert(rc == PRODUCT_SKIMG_OK);
+        sleep_us(500);
+    }
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    uint64_t total_evals = 0;
+    for (int i = 0; i < 4; ++i) {
+        pthread_join(th[i], NULL);
+        total_evals += args[i].evals;
+    }
+    printf("mt_hotswap_stress: 4 workers x 17 live swaps = %llu evals OK\n",
+           (unsigned long long)total_evals);
+    assert(total_evals > 10000);
+
+    product_skimg2_slot_destroy(&slot);
+    unlink(tmp_path);
+    free(rev2);
+    free(rev3);
+    free(raw);
+    printf("PRODUCT_SKIMG2_TEST_PASS\n");
+    return 0;
+}

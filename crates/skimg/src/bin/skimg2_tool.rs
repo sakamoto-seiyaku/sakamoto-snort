@@ -140,113 +140,111 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         comp.add_ipv6(Ipv6Addr::from(addr), pfx, IpEntrySpec { flags: 0, geo_or_tag: (idx % 250) as u16 + 1, set_ids: vec![set_id] })?;
     }
 
-    // 3. Add 5,000 multi-subject rules:
-    //    - Rank 1: Global shadow rule watching UDP port 44444
-    //    - Ranks 2..rules_n-2: Realistic multi-subject (UIDs 10000..10255 + GROUP + ANY) rules
-    //    - Rank rules_n-1: Active gate target rule for target_uid -> dst 10.252.0.128/25 (set 500) TCP port 40001
-    //      (ALLOW in normal revision, DROP in revocation revision!)
-    //    - Rank rules_n: Domain-set POST rule blocking set 77 for target_uid
-    comp.add_rule(RuleSpec {
-        rule_id: 1,
-        winner_rank: 1,
-        action_idx: a_shadow,
-        position: POS_PRE,
-        mode: MODE_SHADOW,
-        reason_id: 1,
-        flags: 0,
-        name: "shadow-probe".into(),
-        subjects: vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }],
-        pred: Some(Pred::And(vec![Pred::Protocol(17), Pred::DstPortRange(44444, 44444)])),
-    })?;
-
-    let bulk_end = rules_n.saturating_sub(2);
-    for rank in 2..=bulk_end {
-        let uid = 10_000 + (rank % 256);
-        let action_idx = if (rank & 3) == 0 { a_drop } else { a_allow };
-        let mode = if (rank % 31) == 0 { MODE_SHADOW } else { MODE_ENFORCE };
-        let pos = if (rank % 5) == 0 { POS_POST } else { POS_PRE };
-        let pred = match rank % 4 {
-            0 => Pred::And(vec![
-                Pred::Family(4),
-                Pred::Protocol(6),
-                Pred::DstIpSet((rank % 64) + 100),
-                Pred::DstPortRange(8000 + (rank % 1000) as u16, 8000 + (rank % 1000) as u16),
-            ]),
-            1 => Pred::And(vec![
-                Pred::Family(4),
-                Pred::Protocol(17),
-                Pred::DstPortRange(10000 + (rank % 2000) as u16, 10010 + (rank % 2000) as u16),
-            ]),
-            2 => Pred::And(vec![
-                Pred::Family(6),
-                Pred::DstIpSet((rank % 64) + 200),
-            ]),
-            _ => Pred::And(vec![
-                Pred::Protocol(6),
-                Pred::DomainSet((rank % 64) + 1),
-            ]),
-        };
-        let mut subjects = vec![SubjectKey { kind: SUBJECT_UID, id: uid as u64 }];
-        if (rank % 16) == 0 {
-            subjects.push(SubjectKey { kind: SUBJECT_GROUP, id: (rank % 8) as u64 });
-        }
-        // Put 12 non-matching rules on target_uid so target_uid actually scans real multi-rule slices!
-        if rank <= 13 {
-            subjects.push(SubjectKey { kind: SUBJECT_UID, id: target_uid as u64 });
-        }
+    // 3. Add rules (supports --rules 0 cleanly for zero-rule image tests!)
+    if rules_n >= 1 {
         comp.add_rule(RuleSpec {
-            rule_id: rank as u64,
-            winner_rank: rank,
-            action_idx,
-            position: pos,
-            mode,
-            reason_id: rank,
+            rule_id: 1,
+            winner_rank: 1,
+            action_idx: a_shadow,
+            position: POS_PRE,
+            mode: MODE_SHADOW,
+            reason_id: 1,
             flags: 0,
-            name: format!("rule-{rank}"),
-            subjects,
-            pred: Some(pred),
+            name: "shadow-probe".into(),
+            subjects: vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }],
+            pred: Some(Pred::And(vec![Pred::Protocol(17), Pred::DstPortRange(44444, 44444)])),
         })?;
     }
 
-    // Target live-gate TCP/UDP rule for target_uid hitting 10.252.0.128/25 (set 500)
-    let live_rank = bulk_end + 1;
-    comp.add_rule(RuleSpec {
-        rule_id: 900_001,
-        winner_rank: live_rank,
-        action_idx: if drop_target { a_drop } else { a_allow },
-        position: POS_PRE,
-        mode: MODE_ENFORCE,
-        reason_id: 900_001,
-        flags: 0,
-        name: if drop_target { "gate-revoke-drop".into() } else { "gate-allow".into() },
-        subjects: vec![SubjectKey { kind: SUBJECT_UID, id: target_uid as u64 }],
-        pred: Some(Pred::And(vec![
-            Pred::Family(4),
-            Pred::Direction(3),
-            Pred::DstIpSet(500),
-            Pred::Or(vec![
-                Pred::And(vec![Pred::Protocol(6), Pred::DstPortRange(40001, 40001)]),
-                Pred::And(vec![Pred::Protocol(17), Pred::DstPortRange(40001, 40001)]),
-            ]),
-        ])),
-    })?;
+    if rules_n >= 3 {
+        let bulk_end = rules_n - 2;
+        for rank in 2..=bulk_end {
+            let uid = 10_000 + (rank % 256);
+            let action_idx = if (rank & 3) == 0 { a_drop } else { a_allow };
+            let mode = if (rank % 31) == 0 { MODE_SHADOW } else { MODE_ENFORCE };
+            let pos = if (rank % 5) == 0 { POS_POST } else { POS_PRE };
+            let pred = match rank % 4 {
+                0 => Pred::And(vec![
+                    Pred::Family(4),
+                    Pred::Protocol(6),
+                    Pred::DstIpSet((rank % 64) + 100),
+                    Pred::DstPortRange(8000 + (rank % 1000) as u16, 8000 + (rank % 1000) as u16),
+                ]),
+                1 => Pred::And(vec![
+                    Pred::Family(4),
+                    Pred::Protocol(17),
+                    Pred::DstPortRange(10000 + (rank % 2000) as u16, 10010 + (rank % 2000) as u16),
+                ]),
+                2 => Pred::And(vec![
+                    Pred::Family(6),
+                    Pred::DstIpSet((rank % 64) + 200),
+                ]),
+                _ => Pred::And(vec![
+                    Pred::Protocol(6),
+                    Pred::DomainSet((rank % 64) + 1),
+                ]),
+            };
+            let mut subjects = vec![SubjectKey { kind: SUBJECT_UID, id: uid as u64 }];
+            if (rank % 16) == 0 {
+                subjects.push(SubjectKey { kind: SUBJECT_GROUP, id: (rank % 8) as u64 });
+            }
+            if rank <= 13 {
+                subjects.push(SubjectKey { kind: SUBJECT_UID, id: target_uid as u64 });
+            }
+            comp.add_rule(RuleSpec {
+                rule_id: rank as u64,
+                winner_rank: rank,
+                action_idx,
+                position: pos,
+                mode,
+                reason_id: rank,
+                flags: 0,
+                name: format!("rule-{rank}"),
+                subjects,
+                pred: Some(pred),
+            })?;
+        }
 
-    let post_rank = live_rank + 1;
-    comp.add_rule(RuleSpec {
-        rule_id: 900_002,
-        winner_rank: post_rank,
-        action_idx: a_drop,
-        position: POS_POST,
-        mode: MODE_ENFORCE,
-        reason_id: 900_002,
-        flags: 0,
-        name: "post-domain-block".into(),
-        subjects: vec![SubjectKey { kind: SUBJECT_UID, id: target_uid as u64 }],
-        pred: Some(Pred::DomainSet(77)),
-    })?;
+        // Target live-gate TCP/UDP rule for target_uid hitting 10.252.0.128/25 (set 500)
+        let live_rank = bulk_end + 1;
+        comp.add_rule(RuleSpec {
+            rule_id: 900_001,
+            winner_rank: live_rank,
+            action_idx: if drop_target { a_drop } else { a_allow },
+            position: POS_PRE,
+            mode: MODE_ENFORCE,
+            reason_id: 900_001,
+            flags: 0,
+            name: if drop_target { "gate-revoke-drop".into() } else { "gate-allow".into() },
+            subjects: vec![SubjectKey { kind: SUBJECT_UID, id: target_uid as u64 }],
+            pred: Some(Pred::And(vec![
+                Pred::Family(4),
+                Pred::Direction(3),
+                Pred::DstIpSet(500),
+                Pred::Or(vec![
+                    Pred::And(vec![Pred::Protocol(6), Pred::DstPortRange(40001, 40001)]),
+                    Pred::And(vec![Pred::Protocol(17), Pred::DstPortRange(40001, 40001)]),
+                ]),
+            ])),
+        })?;
+
+        let post_rank = live_rank + 1;
+        comp.add_rule(RuleSpec {
+            rule_id: 900_002,
+            winner_rank: post_rank,
+            action_idx: a_drop,
+            position: POS_POST,
+            mode: MODE_ENFORCE,
+            reason_id: 900_002,
+            flags: 0,
+            name: "post-domain-block".into(),
+            subjects: vec![SubjectKey { kind: SUBJECT_UID, id: target_uid as u64 }],
+            pred: Some(Pred::DomainSet(77)),
+        })?;
+    }
 
     let total_bytes = comp.finish_to_path(&out_path)?;
-    let _ = fs::remove_dir_all(&scratch);
+    drop(comp);
     let hwm = read_vm_hwm_kib().unwrap_or(0);
     println!(
         "compiled path={} bytes={} rules={} domains={} ip4={} ip6={} vm_hwm_kib={}",

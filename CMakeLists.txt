@@ -297,6 +297,7 @@ add_library(sakamoto_product_flow_entry STATIC
   src/product/vpp/product_flow_slab.c
   src/product/vpp/product_resource_scope.c
   src/product/vpp/product_skimg.c
+  src/product/vpp/product_skimg2.c
   src/product/vpp/product_svi.c
   src/product/vpp/product_flow_lpi.c
   src/product/vpp/product_flow_sni.c

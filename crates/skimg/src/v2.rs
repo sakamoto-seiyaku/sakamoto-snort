@@ -19,8 +19,22 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static SCRATCH_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MERGE_MAX_FANIN: usize = 32;
+const MERGE_READER_CAP: usize = 16 * 1024;
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
 
 use crate::{crc32c, Error, ResourceScope, DESC, HEADER};
 
@@ -534,6 +548,9 @@ impl Skimg2Builder {
         let key = domain_key_v2(name)?;
         match self.domains.get_mut(&key) {
             Some((flags, svc, sets)) => {
+                if (*flags & DOMAIN_FLAG_EXACT) != (entry.flags & DOMAIN_FLAG_EXACT) {
+                    return Err(Error::Conflict);
+                }
                 *flags |= entry.flags;
                 if *svc == 0 {
                     *svc = entry.service_id;
@@ -914,6 +931,7 @@ impl Drop for Skimg2ExternalCompiler {
         {
             let _ = fs::remove_file(p);
         }
+        let _ = fs::remove_dir_all(&self.scratch_dir);
     }
 }
 
@@ -924,8 +942,11 @@ impl Skimg2ExternalCompiler {
         revision: u64,
         run_budget_bytes: usize,
     ) -> io::Result<Self> {
-        let dir = scratch_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        let base = scratch_dir.as_ref();
+        fs::create_dir_all(base)?;
+        let seq = SCRATCH_INSTANCE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = base.join(format!(".skimg2-work-{}-{}", std::process::id(), seq));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
         Ok(Self {
             scratch_dir: dir,
             run_budget_bytes: run_budget_bytes.max(64 * 1024),
@@ -1045,11 +1066,14 @@ impl Skimg2ExternalCompiler {
         }
         self.dom_buf.sort();
         let path = self.run_path("dom");
-        let mut w = BufWriter::with_capacity(64 * 1024, File::create(&path)?);
+        let mut w = BufWriter::with_capacity(64 * 1024, create_private_file(&path)?);
         let mut pending: Option<DomainRec> = None;
         for rec in self.dom_buf.drain(..) {
             match &mut pending {
                 Some(p) if p.key == rec.key => {
+                    if (p.flags & DOMAIN_FLAG_EXACT) != (rec.flags & DOMAIN_FLAG_EXACT) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Conflict));
+                    }
                     p.flags |= rec.flags;
                     if p.service_id == 0 {
                         p.service_id = rec.service_id;
@@ -1087,7 +1111,7 @@ impl Skimg2ExternalCompiler {
         }
         self.v4_buf.sort();
         let path = self.run_path("v4");
-        let mut w = BufWriter::with_capacity(64 * 1024, File::create(&path)?);
+        let mut w = BufWriter::with_capacity(64 * 1024, create_private_file(&path)?);
         let mut pending: Option<Ip4Rec> = None;
         for r in self.v4_buf.drain(..) {
             match &mut pending {
@@ -1126,7 +1150,7 @@ impl Skimg2ExternalCompiler {
         }
         self.v6_buf.sort();
         let path = self.run_path("v6");
-        let mut w = BufWriter::with_capacity(64 * 1024, File::create(&path)?);
+        let mut w = BufWriter::with_capacity(64 * 1024, create_private_file(&path)?);
         let mut pending: Option<Ip6Rec> = None;
         for r in self.v6_buf.drain(..) {
             match &mut pending {
@@ -1161,29 +1185,79 @@ impl Skimg2ExternalCompiler {
 
     /// Finalize into `dest_path` atomically (0o444 RO inode), keeping peak RAM bounded.
     pub fn finish_to_path(&mut self, dest_path: impl AsRef<Path>) -> io::Result<u64> {
+        if self.default_action_idx != NO_DEFAULT_ACTION
+            && (self.default_action_idx as usize) >= self.actions.len()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Bounds));
+        }
         self.flush_dom_run()?;
         self.flush_v4_run()?;
         self.flush_v6_run()?;
 
-        // Merge runs into three temporary section files (domain rows + strings, ip4, ip6)
+        // Multi-pass bounded fan-in (<= 32 open runs x 16 KiB = 512 KiB) + final-only SetPool compaction
+        let mut final_sets = SetPool::default();
+        let dom_runs = std::mem::take(&mut self.dom_runs);
+        let dom_collapsed = reduce_domain_runs(
+            dom_runs,
+            &self.scratch_dir,
+            &mut self.next_run_id,
+            &mut self.set_pool,
+        )?;
         let dom_rows_path = self.run_path("sec-dom");
         let dom_str_path = self.run_path("sec-str");
-        let ip4_sec_path = self.run_path("sec-ip4");
-        let ip6_sec_path = self.run_path("sec-ip6");
-
-        let (dom_count, str_bytes) =
-            merge_domain_runs(&self.dom_runs, &dom_rows_path, &dom_str_path, &mut self.set_pool)?;
-        let v4_count = merge_fixed_ip_runs::<12, 4>(&self.v4_runs, &ip4_sec_path, &mut self.set_pool)?;
-        let v6_count = merge_fixed_ip_runs::<24, 16>(&self.v6_runs, &ip6_sec_path, &mut self.set_pool)?;
-
-        // Remove raw input runs immediately to save disk space
-        for p in self.dom_runs.drain(..).chain(self.v4_runs.drain(..)).chain(self.v6_runs.drain(..)) {
+        let (dom_count, str_bytes) = merge_domain_runs_final(
+            &dom_collapsed,
+            &dom_rows_path,
+            &dom_str_path,
+            &self.set_pool,
+            &mut final_sets,
+        )?;
+        for p in dom_collapsed {
             let _ = fs::remove_file(p);
         }
         self.dom_runs.push(dom_rows_path.clone());
         self.dom_runs.push(dom_str_path.clone());
+
+        let v4_runs = std::mem::take(&mut self.v4_runs);
+        let v4_collapsed = reduce_fixed_ip_runs::<12, 4>(
+            v4_runs,
+            &self.scratch_dir,
+            &mut self.next_run_id,
+            &mut self.set_pool,
+        )?;
+        let ip4_sec_path = self.run_path("sec-ip4");
+        let v4_count = merge_fixed_ip_runs_final::<12, 4>(
+            &v4_collapsed,
+            &ip4_sec_path,
+            &self.set_pool,
+            &mut final_sets,
+        )?;
+        for p in v4_collapsed {
+            let _ = fs::remove_file(p);
+        }
         self.v4_runs.push(ip4_sec_path.clone());
+
+        let v6_runs = std::mem::take(&mut self.v6_runs);
+        let v6_collapsed = reduce_fixed_ip_runs::<24, 16>(
+            v6_runs,
+            &self.scratch_dir,
+            &mut self.next_run_id,
+            &mut self.set_pool,
+        )?;
+        let ip6_sec_path = self.run_path("sec-ip6");
+        let v6_count = merge_fixed_ip_runs_final::<24, 16>(
+            &v6_collapsed,
+            &ip6_sec_path,
+            &self.set_pool,
+            &mut final_sets,
+        )?;
+        for p in v6_collapsed {
+            let _ = fs::remove_file(p);
+        }
         self.v6_runs.push(ip6_sec_path.clone());
+
+        // Drop intermediate SetPool immediately; final_sets contains ONLY live final rows
+        self.set_pool = final_sets;
 
         // Compile small in-memory control sections (rules/binds/actions/sets/scopes)
         let mut rule_rows = Vec::with_capacity(self.rules.len() * STRIDES_V2[SEC_RULE]);
@@ -1373,12 +1447,22 @@ impl Skimg2ExternalCompiler {
                             payload_crc.update(&copy_buf[..n]);
                             copied += n;
                         }
-                        debug_assert_eq!(copied, *expected_len);
+                        if copied != *expected_len {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "temporary section length mismatch",
+                            ));
+                        }
                         cursor += copied;
                     }
                 }
             }
-            debug_assert_eq!(cursor, size);
+            if cursor != size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "final image size mismatch",
+                ));
+            }
             w.flush()?;
             drop(w);
 
@@ -1388,6 +1472,7 @@ impl Skimg2ExternalCompiler {
             hdr[44..48].copy_from_slice(&hcrc.to_le_bytes());
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&hdr)?;
+            file.set_permissions(fs::Permissions::from_mode(0o444))?;
             file.sync_all()?;
             Ok(())
         })();
@@ -1397,18 +1482,29 @@ impl Skimg2ExternalCompiler {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        fs::rename(&tmp, dest)?;
+        if let Err(e) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Ok(dir_fd) = File::open(parent) {
+            let _ = dir_fd.sync_all();
+        }
         Ok(size as u64)
     }
 }
 
 fn read_dom_rec(r: &mut BufReader<File>) -> io::Result<Option<DomainRec>> {
-    let mut hdr = [0u8; 12];
-    match r.read_exact(&mut hdr) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let mut first = [0u8; 1];
+    match r.read(&mut first)? {
+        0 => return Ok(None),
+        1 => {}
+        _ => unreachable!(),
     }
+    let mut rest = [0u8; 11];
+    r.read_exact(&mut rest)?;
+    let mut hdr = [0u8; 12];
+    hdr[0] = first[0];
+    hdr[1..12].copy_from_slice(&rest);
     let len = u16::from_le_bytes(hdr[0..2].try_into().unwrap()) as usize;
     let flags = u16::from_le_bytes(hdr[2..4].try_into().unwrap());
     let service_id = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
@@ -1425,61 +1521,138 @@ fn read_dom_rec(r: &mut BufReader<File>) -> io::Result<Option<DomainRec>> {
     }))
 }
 
-fn merge_domain_runs(
+fn reduce_domain_runs(
+    mut runs: Vec<PathBuf>,
+    scratch_dir: &Path,
+    next_id: &mut u32,
+    set_pool: &mut SetPool,
+) -> io::Result<Vec<PathBuf>> {
+    while runs.len() > MERGE_MAX_FANIN {
+        let mut next_level = Vec::new();
+        for chunk in runs.chunks(MERGE_MAX_FANIN) {
+            let out_path = scratch_dir.join(format!(".skimg2-dom-r-{}-{}.run", std::process::id(), *next_id));
+            *next_id += 1;
+            let mut readers: Vec<BufReader<File>> = Vec::with_capacity(chunk.len());
+            let mut heap: BinaryHeap<Reverse<(DomainRec, usize)>> = BinaryHeap::new();
+            for (i, p) in chunk.iter().enumerate() {
+                let mut r = BufReader::with_capacity(MERGE_READER_CAP, File::open(p)?);
+                if let Some(rec) = read_dom_rec(&mut r)? {
+                    heap.push(Reverse((rec, i)));
+                }
+                readers.push(r);
+            }
+            let mut w = BufWriter::with_capacity(64 * 1024, create_private_file(&out_path)?);
+            let mut pending: Option<DomainRec> = None;
+            while let Some(Reverse((rec, idx))) = heap.pop() {
+                if let Some(next) = read_dom_rec(&mut readers[idx])? {
+                    heap.push(Reverse((next, idx)));
+                }
+                match &mut pending {
+                    Some(p) if p.key == rec.key => {
+                        if (p.flags & DOMAIN_FLAG_EXACT) != (rec.flags & DOMAIN_FLAG_EXACT) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Conflict));
+                        }
+                        p.flags |= rec.flags;
+                        if p.service_id == 0 {
+                            p.service_id = rec.service_id;
+                        }
+                        p.set_vec_idx = set_pool.union(p.set_vec_idx, rec.set_vec_idx);
+                    }
+                    Some(p) => {
+                        w.write_all(&(p.key.len() as u16).to_le_bytes())?;
+                        w.write_all(&p.flags.to_le_bytes())?;
+                        w.write_all(&p.service_id.to_le_bytes())?;
+                        w.write_all(&p.set_vec_idx.to_le_bytes())?;
+                        w.write_all(p.key.as_bytes())?;
+                        *p = rec;
+                    }
+                    None => pending = Some(rec),
+                }
+            }
+            if let Some(p) = pending {
+                w.write_all(&(p.key.len() as u16).to_le_bytes())?;
+                w.write_all(&p.flags.to_le_bytes())?;
+                w.write_all(&p.service_id.to_le_bytes())?;
+                w.write_all(&p.set_vec_idx.to_le_bytes())?;
+                w.write_all(p.key.as_bytes())?;
+            }
+            w.flush()?;
+            drop(readers);
+            for p in chunk {
+                let _ = fs::remove_file(p);
+            }
+            next_level.push(out_path);
+        }
+        runs = next_level;
+    }
+    Ok(runs)
+}
+
+fn merge_domain_runs_final(
     runs: &[PathBuf],
     rows_out: &Path,
     str_out: &Path,
-    set_pool: &mut SetPool,
+    src_pool: &SetPool,
+    dst_pool: &mut SetPool,
 ) -> io::Result<(usize, usize)> {
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(runs.len());
     let mut heap: BinaryHeap<Reverse<(DomainRec, usize)>> = BinaryHeap::new();
     for (i, p) in runs.iter().enumerate() {
-        let mut r = BufReader::with_capacity(32 * 1024, File::open(p)?);
+        let mut r = BufReader::with_capacity(MERGE_READER_CAP, File::open(p)?);
         if let Some(rec) = read_dom_rec(&mut r)? {
             heap.push(Reverse((rec, i)));
         }
         readers.push(r);
     }
-    let mut w_rows = BufWriter::with_capacity(64 * 1024, File::create(rows_out)?);
-    let mut w_str = BufWriter::with_capacity(64 * 1024, File::create(str_out)?);
+    let mut w_rows = BufWriter::with_capacity(64 * 1024, create_private_file(rows_out)?);
+    let mut w_str = BufWriter::with_capacity(64 * 1024, create_private_file(str_out)?);
     let mut count = 0usize;
     let mut str_off = 0usize;
-    let mut pending: Option<DomainRec> = None;
+    let mut pending: Option<(String, u16, u32, Vec<u32>)> = None;
 
     while let Some(Reverse((rec, idx))) = heap.pop() {
         if let Some(next) = read_dom_rec(&mut readers[idx])? {
             heap.push(Reverse((next, idx)));
         }
+        let rec_ids = src_pool.get(rec.set_vec_idx);
         match &mut pending {
-            Some(p) if p.key == rec.key => {
-                p.flags |= rec.flags;
-                if p.service_id == 0 {
-                    p.service_id = rec.service_id;
+            Some((pkey, pflags, psvc, psets)) if *pkey == rec.key => {
+                if (*pflags & DOMAIN_FLAG_EXACT) != (rec.flags & DOMAIN_FLAG_EXACT) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Conflict));
                 }
-                p.set_vec_idx = set_pool.union(p.set_vec_idx, rec.set_vec_idx);
+                *pflags |= rec.flags;
+                if *psvc == 0 {
+                    *psvc = rec.service_id;
+                }
+                psets.extend_from_slice(rec_ids);
             }
-            Some(p) => {
+            Some((pkey, pflags, psvc, psets)) => {
+                let sv_idx = dst_pool.intern(std::mem::take(psets));
                 w_rows.write_all(&(str_off as u32).to_le_bytes())?;
-                w_rows.write_all(&(p.key.len() as u16).to_le_bytes())?;
-                w_rows.write_all(&p.flags.to_le_bytes())?;
-                w_rows.write_all(&p.set_vec_idx.to_le_bytes())?;
-                w_rows.write_all(&p.service_id.to_le_bytes())?;
-                w_str.write_all(p.key.as_bytes())?;
-                str_off += p.key.len();
+                w_rows.write_all(&(pkey.len() as u16).to_le_bytes())?;
+                w_rows.write_all(&pflags.to_le_bytes())?;
+                w_rows.write_all(&sv_idx.to_le_bytes())?;
+                w_rows.write_all(&psvc.to_le_bytes())?;
+                w_str.write_all(pkey.as_bytes())?;
+                str_off += pkey.len();
                 count += 1;
-                *p = rec;
+                *pkey = rec.key;
+                *pflags = rec.flags;
+                *psvc = rec.service_id;
+                *psets = rec_ids.to_vec();
             }
-            None => pending = Some(rec),
+            None => pending = Some((rec.key, rec.flags, rec.service_id, rec_ids.to_vec())),
         }
     }
-    if let Some(p) = pending {
+    if let Some((pkey, pflags, psvc, psets)) = pending {
+        let sv_idx = dst_pool.intern(psets);
         w_rows.write_all(&(str_off as u32).to_le_bytes())?;
-        w_rows.write_all(&(p.key.len() as u16).to_le_bytes())?;
-        w_rows.write_all(&p.flags.to_le_bytes())?;
-        w_rows.write_all(&p.set_vec_idx.to_le_bytes())?;
-        w_rows.write_all(&p.service_id.to_le_bytes())?;
-        w_str.write_all(p.key.as_bytes())?;
-        str_off += p.key.len();
+        w_rows.write_all(&(pkey.len() as u16).to_le_bytes())?;
+        w_rows.write_all(&pflags.to_le_bytes())?;
+        w_rows.write_all(&sv_idx.to_le_bytes())?;
+        w_rows.write_all(&psvc.to_le_bytes())?;
+        w_str.write_all(pkey.as_bytes())?;
+        str_off += pkey.len();
         count += 1;
     }
     w_rows.flush()?;
@@ -1488,69 +1661,138 @@ fn merge_domain_runs(
 }
 
 fn read_fixed_row<const S: usize>(r: &mut BufReader<File>) -> io::Result<Option<[u8; S]>> {
+    let mut first = [0u8; 1];
+    match r.read(&mut first)? {
+        0 => return Ok(None),
+        1 => {}
+        _ => unreachable!(),
+    }
     let mut buf = [0u8; S];
-    match r.read_exact(&mut buf) {
-        Ok(()) => Ok(Some(buf)),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(e) => Err(e),
+    buf[0] = first[0];
+    r.read_exact(&mut buf[1..])?;
+    Ok(Some(buf))
+}
+
+#[derive(Eq, PartialEq)]
+struct IpMergeItem<const S: usize, const W: usize>([u8; S], usize);
+impl<const S: usize, const W: usize> Ord for IpMergeItem<S, W> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.0[W], &self.0[..W], self.1).cmp(&(other.0[W], &other.0[..W], other.1))
+    }
+}
+impl<const S: usize, const W: usize> PartialOrd for IpMergeItem<S, W> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
-fn merge_fixed_ip_runs<const S: usize, const W: usize>(
+fn reduce_fixed_ip_runs<const S: usize, const W: usize>(
+    mut runs: Vec<PathBuf>,
+    scratch_dir: &Path,
+    next_id: &mut u32,
+    set_pool: &mut SetPool,
+) -> io::Result<Vec<PathBuf>> {
+    while runs.len() > MERGE_MAX_FANIN {
+        let mut next_level = Vec::new();
+        for chunk in runs.chunks(MERGE_MAX_FANIN) {
+            let out_path = scratch_dir.join(format!(".skimg2-ip-r-{}-{}.run", std::process::id(), *next_id));
+            *next_id += 1;
+            let mut readers: Vec<BufReader<File>> = Vec::with_capacity(chunk.len());
+            let mut heap: BinaryHeap<Reverse<IpMergeItem<S, W>>> = BinaryHeap::new();
+            for (i, p) in chunk.iter().enumerate() {
+                let mut r = BufReader::with_capacity(MERGE_READER_CAP, File::open(p)?);
+                if let Some(row) = read_fixed_row::<S>(&mut r)? {
+                    heap.push(Reverse(IpMergeItem(row, i)));
+                }
+                readers.push(r);
+            }
+            let mut w = BufWriter::with_capacity(64 * 1024, create_private_file(&out_path)?);
+            let mut pending: Option<[u8; S]> = None;
+            while let Some(Reverse(IpMergeItem(row, idx))) = heap.pop() {
+                if let Some(next) = read_fixed_row::<S>(&mut readers[idx])? {
+                    heap.push(Reverse(IpMergeItem(next, idx)));
+                }
+                match &mut pending {
+                    Some(p) if p[W] == row[W] && p[..W] == row[..W] => {
+                        p[W + 1] |= row[W + 1];
+                        if p[W + 2] == 0 && p[W + 3] == 0 {
+                            p[W + 2] = row[W + 2];
+                            p[W + 3] = row[W + 3];
+                        }
+                        let va = u32::from_le_bytes(p[W + 4..W + 8].try_into().unwrap());
+                        let vb = u32::from_le_bytes(row[W + 4..W + 8].try_into().unwrap());
+                        let merged = set_pool.union(va, vb);
+                        p[W + 4..W + 8].copy_from_slice(&merged.to_le_bytes());
+                    }
+                    Some(p) => {
+                        w.write_all(p)?;
+                        *p = row;
+                    }
+                    None => pending = Some(row),
+                }
+            }
+            if let Some(p) = pending {
+                w.write_all(&p)?;
+            }
+            w.flush()?;
+            drop(readers);
+            for p in chunk {
+                let _ = fs::remove_file(p);
+            }
+            next_level.push(out_path);
+        }
+        runs = next_level;
+    }
+    Ok(runs)
+}
+
+fn merge_fixed_ip_runs_final<const S: usize, const W: usize>(
     runs: &[PathBuf],
     out_path: &Path,
-    set_pool: &mut SetPool,
+    src_pool: &SetPool,
+    dst_pool: &mut SetPool,
 ) -> io::Result<usize> {
-    #[derive(Eq, PartialEq)]
-    struct Item<const S: usize, const W: usize>([u8; S], usize);
-    impl<const S: usize, const W: usize> Ord for Item<S, W> {
-        fn cmp(&self, other: &Self) -> Ordering {
-            (self.0[W], &self.0[..W]).cmp(&(other.0[W], &other.0[..W]))
-        }
-    }
-    impl<const S: usize, const W: usize> PartialOrd for Item<S, W> {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(runs.len());
-    let mut heap: BinaryHeap<Reverse<Item<S, W>>> = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<IpMergeItem<S, W>>> = BinaryHeap::new();
     for (i, p) in runs.iter().enumerate() {
-        let mut r = BufReader::with_capacity(32 * 1024, File::open(p)?);
+        let mut r = BufReader::with_capacity(MERGE_READER_CAP, File::open(p)?);
         if let Some(row) = read_fixed_row::<S>(&mut r)? {
-            heap.push(Reverse(Item(row, i)));
+            heap.push(Reverse(IpMergeItem(row, i)));
         }
         readers.push(r);
     }
-    let mut w = BufWriter::with_capacity(64 * 1024, File::create(out_path)?);
+    let mut w = BufWriter::with_capacity(64 * 1024, create_private_file(out_path)?);
     let mut count = 0usize;
-    let mut pending: Option<[u8; S]> = None;
-    while let Some(Reverse(Item(row, idx))) = heap.pop() {
+    let mut pending: Option<([u8; S], Vec<u32>)> = None;
+    while let Some(Reverse(IpMergeItem(row, idx))) = heap.pop() {
         if let Some(next) = read_fixed_row::<S>(&mut readers[idx])? {
-            heap.push(Reverse(Item(next, idx)));
+            heap.push(Reverse(IpMergeItem(next, idx)));
         }
+        let va = u32::from_le_bytes(row[W + 4..W + 8].try_into().unwrap());
+        let row_ids = src_pool.get(va);
         match &mut pending {
-            Some(p) if p[W] == row[W] && p[..W] == row[..W] => {
+            Some((p, psets)) if p[W] == row[W] && p[..W] == row[..W] => {
                 p[W + 1] |= row[W + 1];
                 if p[W + 2] == 0 && p[W + 3] == 0 {
                     p[W + 2] = row[W + 2];
                     p[W + 3] = row[W + 3];
                 }
-                let va = u32::from_le_bytes(p[W + 4..W + 8].try_into().unwrap());
-                let vb = u32::from_le_bytes(row[W + 4..W + 8].try_into().unwrap());
-                let merged = set_pool.union(va, vb);
-                p[W + 4..W + 8].copy_from_slice(&merged.to_le_bytes());
+                psets.extend_from_slice(row_ids);
             }
-            Some(p) => {
+            Some((p, psets)) => {
+                let sv_idx = dst_pool.intern(std::mem::take(psets));
+                p[W + 4..W + 8].copy_from_slice(&sv_idx.to_le_bytes());
                 w.write_all(p)?;
                 count += 1;
                 *p = row;
+                *psets = row_ids.to_vec();
             }
-            None => pending = Some(row),
+            None => pending = Some((row, row_ids.to_vec())),
         }
     }
-    if let Some(p) = pending {
+    if let Some((mut p, psets)) = pending {
+        let sv_idx = dst_pool.intern(psets);
+        p[W + 4..W + 8].copy_from_slice(&sv_idx.to_le_bytes());
         w.write_all(&p)?;
         count += 1;
     }
@@ -1887,8 +2129,9 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
         return Err(Error::Bounds);
     }
 
-    // Validate BIND + RULE_REF (monotonic rule_idx == monotonic winner_rank inside each bind)
+    // Validate BIND + monotonic RULE_REF
     let mut prev_sub: Option<(u32, u64)> = None;
+    let mut ref_cursor = 0usize;
     for row in secs[SEC_BIND].chunks_exact(STRIDES_V2[SEC_BIND]) {
         let skind = u32_at(row, 0);
         let sid = u64_at(row, 8);
@@ -1898,7 +2141,7 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
             return Err(Error::Order);
         }
         prev_sub = Some((skind, sid));
-        if first > ref_count || count > ref_count - first {
+        if first != ref_cursor || count > ref_count - ref_cursor {
             return Err(Error::Bounds);
         }
         let mut prev_ridx: Option<u32> = None;
@@ -1912,6 +2155,10 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
             }
             prev_ridx = Some(ridx);
         }
+        ref_cursor += count;
+    }
+    if ref_cursor != ref_count {
+        return Err(Error::Bounds);
     }
 
     // Validate SET_VEC + monotonic SET_IDS
@@ -1919,7 +2166,7 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
     for row in secs[SEC_SET_VEC].chunks_exact(STRIDES_V2[SEC_SET_VEC]) {
         let first = u32_at(row, 0) as usize;
         let count = u32_at(row, 4) as usize;
-        if first != set_cursor || count == 0 || count > set_id_count - set_cursor {
+        if first != set_cursor || count == 0 || count > MAX_ACCUM_SETS || count > set_id_count - set_cursor {
             return Err(Error::Order);
         }
         let mut prev_id: Option<u32> = None;
@@ -2265,7 +2512,9 @@ impl Skimg2<'_> {
                     let net: [u8; 4] = b[*pos..*pos + 4].try_into().unwrap();
                     let pfx = b[*pos + 4];
                     *pos += 5;
-                    if pkt.family != 4 {
+                    if pkt.family == 0 {
+                        Tri::Unknown
+                    } else if pkt.family != 4 {
                         Tri::False
                     } else if mask_ip(pkt.src_addr[..4].try_into().unwrap(), pfx).unwrap() == net {
                         Tri::True
@@ -2277,7 +2526,9 @@ impl Skimg2<'_> {
                     let net: [u8; 4] = b[*pos..*pos + 4].try_into().unwrap();
                     let pfx = b[*pos + 4];
                     *pos += 5;
-                    if pkt.family != 4 {
+                    if pkt.family == 0 {
+                        Tri::Unknown
+                    } else if pkt.family != 4 {
                         Tri::False
                     } else if mask_ip(pkt.dst_addr[..4].try_into().unwrap(), pfx).unwrap() == net {
                         Tri::True
@@ -2289,7 +2540,9 @@ impl Skimg2<'_> {
                     let net: [u8; 16] = b[*pos..*pos + 16].try_into().unwrap();
                     let pfx = b[*pos + 16];
                     *pos += 17;
-                    if pkt.family != 6 {
+                    if pkt.family == 0 {
+                        Tri::Unknown
+                    } else if pkt.family != 6 {
                         Tri::False
                     } else if mask_ip(pkt.src_addr, pfx).unwrap() == net {
                         Tri::True
@@ -2301,7 +2554,9 @@ impl Skimg2<'_> {
                     let net: [u8; 16] = b[*pos..*pos + 16].try_into().unwrap();
                     let pfx = b[*pos + 16];
                     *pos += 17;
-                    if pkt.family != 6 {
+                    if pkt.family == 0 {
+                        Tri::Unknown
+                    } else if pkt.family != 6 {
                         Tri::False
                     } else if mask_ip(pkt.dst_addr, pfx).unwrap() == net {
                         Tri::True
@@ -2447,14 +2702,14 @@ impl Skimg2<'_> {
 
             let row = &rules[min_ridx as usize * 40..(min_ridx as usize + 1) * 40];
             let rule_pos = row[22];
+            let mode = row[23];
             if pkt.position == POS_PRE && rule_pos == POS_POST {
-                saw_higher_post = true;
+                if mode == MODE_ENFORCE {
+                    saw_higher_post = true;
+                }
                 continue;
             }
             if pkt.position == POS_POST && rule_pos == POS_PRE {
-                // In two-stage PRE->POST execution, if a PRE enforce rule was blocked
-                // by a higher-rank POST rule, POST evaluates ALL rules (POS_ALL).
-                // Pure POS_POST only evaluates POST rules.
                 continue;
             }
 
@@ -2467,6 +2722,12 @@ impl Skimg2<'_> {
                 &src_sets,
                 &dst_sets,
             );
+            if tri == Tri::Unknown {
+                if pkt.position == POS_PRE && mode == MODE_ENFORCE {
+                    saw_higher_post = true;
+                }
+                continue;
+            }
             if tri != Tri::True {
                 continue;
             }
@@ -2474,7 +2735,6 @@ impl Skimg2<'_> {
             let rule_id = u64_at(row, 0);
             let winner_rank = u32_at(row, 8);
             let action_idx = u32_at(row, 12);
-            let mode = row[23];
             let reason_id = u32_at(row, 24);
             let action = self.action_at(action_idx);
 
@@ -2777,6 +3037,133 @@ mod tests {
         assert!(all_ok.matched);
         assert_eq!(all_ok.rule_id, 2);
         assert_eq!(all_ok.action.access, ACCESS_ALLOW);
+    }
+
+    #[test]
+    fn v2_kleene_unknown_family_and_shadow_no_defer_and_exact_conflict() {
+        // 1. Exact vs Suffix conflict on same domain rejected
+        let mut bc = Skimg2Builder::new(4, 1);
+        bc.add_domain("dup.test", DomainEntrySpec { flags: 0, service_id: 1, set_ids: vec![1] }).unwrap();
+        assert_eq!(
+            bc.add_domain("dup.test", DomainEntrySpec { flags: DOMAIN_FLAG_EXACT, service_id: 2, set_ids: vec![2] }),
+            Err(Error::Conflict)
+        );
+
+        // 2. family==0 makes NOT(SrcCidr4) Unknown (never falsely True); POST Shadow does NOT defer PRE
+        let mut b = Skimg2Builder::new(4, 2);
+        let a_allow = b.add_action(ActionSpec { access: ACCESS_ALLOW, ..Default::default() }).unwrap();
+        let a_drop = b.add_action(ActionSpec { access: ACCESS_DROP, observe_tags: 9, ..Default::default() }).unwrap();
+        b.add_rule(RuleSpec {
+            rule_id: 10,
+            winner_rank: 1,
+            action_idx: a_drop,
+            position: POS_POST,
+            mode: MODE_SHADOW,
+            reason_id: 10,
+            flags: 0,
+            name: "post-shadow".into(),
+            subjects: vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }],
+            pred: None,
+        }).unwrap();
+        b.add_rule(RuleSpec {
+            rule_id: 11,
+            winner_rank: 2,
+            action_idx: a_drop,
+            position: POS_PRE,
+            mode: MODE_ENFORCE,
+            reason_id: 11,
+            flags: 0,
+            name: "not-cidr4".into(),
+            subjects: vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }],
+            pred: Some(Pred::Not(Box::new(Pred::SrcCidr4([10, 0, 0, 0], 8)))),
+        }).unwrap();
+        b.add_rule(RuleSpec {
+            rule_id: 12,
+            winner_rank: 3,
+            action_idx: a_allow,
+            position: POS_PRE,
+            mode: MODE_ENFORCE,
+            reason_id: 12,
+            flags: 0,
+            name: "fallback-allow".into(),
+            subjects: vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }],
+            pred: None,
+        }).unwrap();
+        let bytes = b.build().unwrap();
+        let img = verify_skimg2(&bytes).unwrap();
+
+        // Unknown family (0): rule 11 is Unknown -> defers PRE, does NOT match rule 11 or bypass to rule 12!
+        let mut pkt = EvalPacket {
+            subjects: vec![SubjectKey { kind: SUBJECT_ANY, id: 0 }],
+            family: 0,
+            position: POS_PRE,
+            ..Default::default()
+        };
+        let r0 = img.eval(&pkt);
+        assert!(!r0.matched);
+        assert!(r0.deferred_to_post);
+
+        // Known IPv4 10.1.2.3: rule 10 is POST Shadow (does NOT defer!), rule 11 is False, rule 12 ALLOW wins!
+        pkt.family = 4;
+        pkt.src_addr[..4].copy_from_slice(&[10, 1, 2, 3]);
+        let r4 = img.eval(&pkt);
+        assert!(r4.matched);
+        assert!(!r4.deferred_to_post);
+        assert_eq!(r4.rule_id, 12);
+    }
+
+    #[test]
+    fn v2_external_cross_run_multi_pass_exact_equivalence() {
+        // Force > 32 runs (budget 64 KiB + 4,000 domains = multiple runs & cross-run duplicates)
+        let dir = std::env::temp_dir().join(format!("skimg2-multipass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mem = Skimg2Builder::new(9, 1);
+        let mut ext = Skimg2ExternalCompiler::new(&dir, 9, 1, 64 * 1024).unwrap();
+        let act = ActionSpec { access: ACCESS_ALLOW, ..Default::default() };
+        let a_m = mem.add_action(act).unwrap();
+        let a_e = ext.add_action(act).unwrap();
+        mem.default_action_idx = a_m;
+        ext.default_action_idx = a_e;
+        for i in 0..4000u32 {
+            let d = format!("node{:04}.sub{:02}.zone.example.com", i, i % 37);
+            let s1 = DomainEntrySpec { flags: 0, service_id: (i % 9) + 1, set_ids: vec![(i % 13) + 1] };
+            mem.add_domain(&d, s1.clone()).unwrap();
+            ext.add_domain(&d, s1).unwrap();
+            if i % 5 == 0 {
+                // Cross-run duplicate key merging additional set_id
+                let s2 = DomainEntrySpec { flags: 0, service_id: 99, set_ids: vec![50 + (i % 7)] };
+                mem.add_domain(&d, s2.clone()).unwrap();
+                ext.add_domain(&d, s2).unwrap();
+            }
+            let ip = Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xff) as u8, 0);
+            let e1 = IpEntrySpec { flags: 0, geo_or_tag: (i % 20) as u16 + 1, set_ids: vec![(i % 11) + 1] };
+            mem.add_ipv4(ip, 24, e1.clone()).unwrap();
+            ext.add_ipv4(ip, 24, e1).unwrap();
+            if i % 7 == 0 {
+                let e2 = IpEntrySpec { flags: 0, geo_or_tag: 777, set_ids: vec![80] };
+                mem.add_ipv4(ip, 24, e2.clone()).unwrap();
+                ext.add_ipv4(ip, 24, e2).unwrap();
+            }
+        }
+        let mem_bytes = mem.build().unwrap();
+        let out_path = dir.join("mp.skimg2");
+        ext.finish_to_path(&out_path).unwrap();
+        let ext_bytes = fs::read(&out_path).unwrap();
+        let img_m = verify_skimg2(&mem_bytes).unwrap();
+        let img_e = verify_skimg2(&ext_bytes).unwrap();
+        assert_eq!(img_e.domain_count(), img_m.domain_count());
+        assert_eq!(img_e.ip4_count(), img_m.ip4_count());
+        // Verify zero-bloat SetPool compaction & exact duplicate geo_or_tag stability
+        for i in (0..4000u32).step_by(5) {
+            let d = format!("node{:04}.sub{:02}.zone.example.com", i, i % 37);
+            assert_eq!(img_e.collect_domain_sets(&d), img_m.collect_domain_sets(&d));
+        }
+        for i in (0..4000u32).step_by(7) {
+            let ip = [10, (i >> 8) as u8, (i & 0xff) as u8, 1];
+            assert_eq!(img_e.collect_ip4_sets(ip), img_m.collect_ip4_sets(ip));
+        }
+        drop(ext);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,292 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef SAKAMOTO_PRODUCT_SKIMG2_H
+#define SAKAMOTO_PRODUCT_SKIMG2_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "product_skimg.h"
+
+/* SKIMG002: executable immutable policy image. Little-endian scalars;
+ * IPv4/IPv6 network octets in network byte order. Parent-child tables are
+ * packed in strict monotonic row order so VPP can verify every section via
+ * at most two 256 KiB sequential pread windows (<= 1 MiB scratch) before mmap. */
+
+#define SKIMG2_MAGIC "SKIMG002"
+#define SKIMG2_VERSION 2U
+#define SKIMG2_DEFAULT_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
+#define SKIMG2_MAX_PRED_DEPTH 8U
+#define SKIMG2_MAX_PRED_BYTES 512U
+#define SKIMG2_MAX_SUBJECTS 8U
+#define SKIMG2_MAX_ACCUM_SETS 64U
+#define SKIMG2_MAX_WORKERS 64U
+#define SKIMG2_NO_SET_VEC UINT32_MAX
+#define SKIMG2_NO_DEFAULT_ACTION UINT32_MAX
+
+enum {
+    SKIMG2_SEC_BIND = 1,
+    SKIMG2_SEC_RULE_REF = 2,
+    SKIMG2_SEC_RULE = 3,
+    SKIMG2_SEC_ACTION = 4,
+    SKIMG2_SEC_PRED_BYTES = 5,
+    SKIMG2_SEC_DOMAIN = 6,
+    SKIMG2_SEC_STRINGS = 7,
+    SKIMG2_SEC_IP4 = 8,
+    SKIMG2_SEC_IP6 = 9,
+    SKIMG2_SEC_SET_VEC = 10,
+    SKIMG2_SEC_SET_IDS = 11,
+    SKIMG2_SEC_SCOPE = 12,
+    SKIMG2_SEC_RULE_NAMES = 13,
+    SKIMG2_MAX_SEC = SKIMG2_SEC_RULE_NAMES
+};
+
+enum {
+    SKIMG2_SUBJECT_ANY = 0,
+    SKIMG2_SUBJECT_UID = 1,
+    SKIMG2_SUBJECT_GROUP = 2,
+    SKIMG2_SUBJECT_DEVICE = 3,
+    SKIMG2_SUBJECT_SUBNET = 4
+};
+
+enum {
+    SKIMG2_POS_ALL = 0,
+    SKIMG2_POS_PRE = 1,
+    SKIMG2_POS_POST = 2
+};
+
+enum {
+    SKIMG2_MODE_ENFORCE = 0,
+    SKIMG2_MODE_SHADOW = 1
+};
+
+enum {
+    SKIMG2_ACCESS_NONE = 0,
+    SKIMG2_ACCESS_ALLOW = 1,
+    SKIMG2_ACCESS_DROP = 2,
+    SKIMG2_ACCESS_REJECT = 3
+};
+
+#define SKIMG2_DOMAIN_FLAG_EXACT (1U << 0)
+
+enum {
+    SKIMG2_OP_TRUE = 0,
+    SKIMG2_OP_AND = 1,
+    SKIMG2_OP_OR = 2,
+    SKIMG2_OP_NOT = 3,
+    SKIMG2_OP_FAMILY = 4,
+    SKIMG2_OP_PROTOCOL = 5,
+    SKIMG2_OP_DIRECTION = 6,
+    SKIMG2_OP_NETWORK_CTX = 7,
+    SKIMG2_OP_IFINDEX = 8,
+    SKIMG2_OP_SRC_CIDR4 = 9,
+    SKIMG2_OP_DST_CIDR4 = 10,
+    SKIMG2_OP_SRC_CIDR6 = 11,
+    SKIMG2_OP_DST_CIDR6 = 12,
+    SKIMG2_OP_SRC_PORT_RANGE = 13,
+    SKIMG2_OP_DST_PORT_RANGE = 14,
+    SKIMG2_OP_CT_STATE = 15,
+    SKIMG2_OP_FLOW_DIRECTION = 16,
+    SKIMG2_OP_APP_PROTOCOL = 17,
+    SKIMG2_OP_SNI_ABSENT = 18,
+    SKIMG2_OP_DOMAIN_SET = 19,
+    SKIMG2_OP_SRC_IP_SET = 20,
+    SKIMG2_OP_DST_IP_SET = 21
+};
+
+typedef struct {
+    uint8_t magic[8];
+    uint32_t format_version, flags;
+    uint64_t generation, revision, total_bytes;
+    uint32_t section_count, header_crc32c, payload_crc32c;
+    uint32_t default_action_idx;
+    uint32_t default_visibility_mask;
+    uint32_t reserved;
+} skimg2_header_t;
+
+typedef struct {
+    uint32_t subject_kind, flags;
+    uint64_t subject_id;
+    uint32_t first_ref, ref_count;
+} skimg2_bind_t;
+
+typedef struct {
+    uint64_t rule_id;
+    uint32_t winner_rank, action_idx;
+    uint32_t pred_off;
+    uint16_t pred_len;
+    uint8_t position, mode;
+    uint32_t reason_id;
+    uint16_t flags, name_len;
+    uint32_t name_off, reserved;
+} skimg2_rule_t;
+
+typedef struct {
+    uint8_t access, inspect_tier;
+    uint16_t flags;
+    uint32_t observe_tags;
+    uint32_t scope_id;
+    uint32_t route_or_reject;
+    uint32_t visibility_mask;
+    uint32_t reserved;
+} skimg2_action_t;
+
+typedef struct {
+    uint32_t name_off;
+    uint16_t name_len, flags;
+    uint32_t set_vec_idx, service_id;
+} skimg2_domain_t;
+
+typedef struct {
+    uint8_t net[4];
+    uint8_t prefix_len, flags;
+    uint16_t geo_or_tag;
+    uint32_t set_vec_idx;
+} skimg2_ip4_t;
+
+typedef struct {
+    uint8_t net[16];
+    uint8_t prefix_len, flags;
+    uint16_t geo_or_tag;
+    uint32_t set_vec_idx;
+} skimg2_ip6_t;
+
+typedef struct {
+    uint32_t first_id, id_count;
+} skimg2_set_vec_t;
+
+_Static_assert(sizeof(skimg2_header_t) == 64, "skimg2 header");
+_Static_assert(offsetof(skimg2_header_t, header_crc32c) == 44, "skimg2 crc offset");
+_Static_assert(offsetof(skimg2_header_t, default_action_idx) == 52, "skimg2 default_action");
+_Static_assert(sizeof(skimg2_bind_t) == 24, "skimg2 bind");
+_Static_assert(sizeof(skimg2_rule_t) == 40, "skimg2 rule");
+_Static_assert(sizeof(skimg2_action_t) == 24, "skimg2 action");
+_Static_assert(sizeof(skimg2_domain_t) == 16, "skimg2 domain");
+_Static_assert(sizeof(skimg2_ip4_t) == 12, "skimg2 ip4");
+_Static_assert(sizeof(skimg2_ip6_t) == 24, "skimg2 ip6");
+_Static_assert(sizeof(skimg2_set_vec_t) == 8, "skimg2 set_vec");
+
+typedef enum {
+    PRODUCT_SKIMG2_OK = 0,
+    PRODUCT_SKIMG2_BUSY = 100
+} product_skimg2_extra_error_t;
+
+typedef struct product_skimg2_handle product_skimg2_handle_t;
+
+/* Verification reads through at most two 256 KiB sequential pread windows
+ * (<= 1 MiB scratch) and maps the immutable inode only after 100% pass. */
+int product_skimg2_map_fd(int fd, uint64_t max_bytes,
+                          product_skimg2_handle_t **out,
+                          product_skimg_error_t *err);
+int product_skimg2_map_path(const char *path, uint64_t max_bytes,
+                            product_skimg2_handle_t **out,
+                            product_skimg_error_t *err);
+void product_skimg2_release(product_skimg2_handle_t *h);
+
+uint64_t product_skimg2_generation(const product_skimg2_handle_t *h);
+uint64_t product_skimg2_revision(const product_skimg2_handle_t *h);
+uint64_t product_skimg2_epoch(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_bind_count(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_domain_count(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_ip4_count(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_ip6_count(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_default_visibility_mask(const product_skimg2_handle_t *h);
+int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx,
+                             const char **name_out, uint16_t *len_out);
+
+/* Window-pinned epoch reclamation slot: at most 2 resident images (active +
+ * at most 1 retired). Workers pin ONCE per frame/batch (zero per-packet
+ * atomics). Publish accepts strictly increasing (generation, revision) —
+ * including same-generation higher revision. */
+typedef struct __attribute__((aligned(64))) {
+    uint64_t pinned_epoch; /* 0 = unpinned */
+} product_skimg2_worker_pin_t;
+
+typedef struct {
+    product_skimg2_handle_t *current;
+    product_skimg2_handle_t *retired;
+    uint64_t published_epoch;
+    uint64_t retired_epoch;
+    uint32_t worker_count;
+    product_skimg2_worker_pin_t pins[SKIMG2_MAX_WORKERS];
+} product_skimg2_slot_t;
+
+void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count);
+/* Returns PRODUCT_SKIMG_OK, PRODUCT_SKIMG_STALE, PRODUCT_SKIMG_ARGUMENT, or
+ * (product_skimg_error_t)PRODUCT_SKIMG2_BUSY if a retired image is still pinned. */
+int product_skimg2_slot_publish(product_skimg2_slot_t *slot,
+                                product_skimg2_handle_t *next);
+int product_skimg2_slot_clear(product_skimg2_slot_t *slot);
+void product_skimg2_slot_collect(product_skimg2_slot_t *slot);
+void product_skimg2_slot_destroy(product_skimg2_slot_t *slot);
+
+/* Hot-path per-window pin/unpin (called once per VPP frame/batch). */
+const product_skimg2_handle_t *product_skimg2_window_pin(
+    product_skimg2_slot_t *slot, uint32_t worker_index);
+void product_skimg2_window_unpin(product_skimg2_slot_t *slot,
+                                 uint32_t worker_index);
+
+typedef struct {
+    uint32_t kind;
+    uint64_t id;
+} product_skimg2_subject_t;
+
+typedef struct {
+    product_skimg2_subject_t subjects[SKIMG2_MAX_SUBJECTS];
+    uint32_t subject_count;
+    uint8_t family;
+    uint8_t protocol;
+    uint8_t direction;
+    uint8_t position; /* SKIMG2_POS_ALL / PRE / POST */
+    uint32_t network_ctx;
+    uint8_t network_ctx_known;
+    uint32_t ifindex;
+    uint8_t ifindex_known;
+    uint16_t src_port, dst_port;
+    uint8_t ports_available;
+    uint8_t src_addr[16];
+    uint8_t dst_addr[16];
+    uint8_t ct_state, ct_state_known;
+    uint8_t flow_direction, flow_direction_known;
+    uint64_t protocol_set;
+    uint8_t protocol_set_known;
+    uint8_t sni_result;
+    const char *domain;
+    size_t domain_len;
+    uint8_t domain_available;
+} product_skimg2_packet_t;
+
+typedef struct {
+    uint8_t matched;
+    uint8_t deferred_to_post;
+    uint64_t rule_id;
+    uint32_t rule_idx;
+    uint32_t winner_rank;
+    uint32_t reason_id;
+    skimg2_action_t action;
+    uint32_t shadow_count;
+    uint64_t shadow_rule_id;
+    uint32_t shadow_observe_tags;
+    uint32_t service_id;
+    uint16_t src_geo_or_tag;
+    uint16_t dst_geo_or_tag;
+    uint32_t evaluated_rules;
+} product_skimg2_eval_result_t;
+
+void product_skimg2_eval(const product_skimg2_handle_t *h,
+                         const product_skimg2_packet_t *pkt,
+                         product_skimg2_eval_result_t *out);
+
+uint32_t product_skimg2_collect_domain_sets(const product_skimg2_handle_t *h,
+                                            const char *domain, size_t len,
+                                            uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
+                                            uint32_t *service_id_out);
+uint32_t product_skimg2_collect_ip4_sets(const product_skimg2_handle_t *h,
+                                         const uint8_t addr[4],
+                                         uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
+                                         uint16_t *geo_out);
+uint32_t product_skimg2_collect_ip6_sets(const product_skimg2_handle_t *h,
+                                         const uint8_t addr[16],
+                                         uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
+                                         uint16_t *geo_out);
+
+#endif

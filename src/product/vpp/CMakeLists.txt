@@ -310,6 +310,7 @@ add_vpp_plugin(product_core
     product_flow_slab.c
     product_resource_scope.c
     product_skimg.c
+    product_skimg2.c
     product_svi.c
     product_flow_lpi.c
     product_flow_sni.c
