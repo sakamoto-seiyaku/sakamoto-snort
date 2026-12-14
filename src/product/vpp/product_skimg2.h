@@ -24,6 +24,7 @@
 #define SKIMG2_NO_SET_VEC UINT32_MAX
 #define SKIMG2_NO_DEFAULT_ACTION UINT32_MAX
 #define SKIMG2_NO_SCOPE UINT32_MAX
+#define SKIMG2_INVALID_SCOPE (UINT32_MAX - 1U)
 
 enum {
     SKIMG2_SEC_BIND = 1,
@@ -241,6 +242,7 @@ typedef struct __attribute__((aligned(64))) {
 typedef struct {
     product_skimg2_handle_t *current;
     product_skimg2_handle_t *retired;
+    uint64_t slot_id; /* process-unique monotonic instance ID */
     uint64_t published_epoch;
     uint64_t retired_epoch;
     uint64_t high_generation;
@@ -251,6 +253,16 @@ typedef struct {
     uint8_t allow_scope_lease;
     product_skimg2_worker_pin_t pins[SKIMG2_MAX_WORKERS];
 } product_skimg2_slot_t;
+
+/* One-shot flow-owned connection-limit binding token. Never stores raw
+ * pointers into a handle; product_skimg2_scope_close() consumes `active`
+ * exactly once so duplicate or stale closes can never decrement another flow. */
+typedef struct {
+    uint64_t slot_id;
+    uint64_t epoch;
+    uint32_t scope_idx;
+    uint32_t active;
+} product_skimg2_scope_binding_t;
 
 void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count);
 void product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease);
@@ -279,8 +291,18 @@ const product_skimg2_handle_t *product_skimg2_window_pin(
 void product_skimg2_window_unpin(product_skimg2_slot_t *slot,
                                  uint32_t worker_index);
 
-/* Runtime Resource Scope ledger bound to each published SKIMG002 handle epoch. */
+/* Runtime Resource Scope ledger bound to each published SKIMG002 handle epoch.
+ * Caller contract:
+ *  - `h` MUST remain pinned by `product_skimg2_window_pin()` for the full call;
+ *  - `scope_idx` MUST come from `product_skimg2_scope_find(h, ...)` on that same `h`;
+ *  - `product_skimg2_scope_release_worker_leases()` MUST only be called by
+ *    `worker_index` itself or by the control thread after workers are quiesced.
+ * Retired handles immediately fail closed on admit/open so two epochs never
+ * simultaneously authorize traffic during an overlapping window. */
+uint64_t product_skimg2_slot_id(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_scope_count(const product_skimg2_handle_t *h);
+/* Returns SKIMG2_NO_SCOPE for scope_id == 0, [0, scope_count) on match, or
+ * SKIMG2_INVALID_SCOPE when a non-zero scope_id cannot be resolved (fail closed). */
 uint32_t product_skimg2_scope_find(const product_skimg2_handle_t *h, uint32_t scope_id);
 sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
                                              uint32_t scope_idx,
@@ -289,10 +311,9 @@ sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
                                              uint32_t bytes);
 sk_scope_result_t product_skimg2_scope_open(const product_skimg2_handle_t *h,
                                             uint32_t scope_idx,
-                                            uint64_t *bound_epoch_out);
+                                            product_skimg2_scope_binding_t *binding);
 void product_skimg2_scope_close(const product_skimg2_handle_t *h,
-                                uint32_t scope_idx,
-                                uint64_t bound_epoch);
+                                product_skimg2_scope_binding_t *binding);
 void product_skimg2_scope_release_worker_leases(const product_skimg2_handle_t *h,
                                                 uint32_t worker_index,
                                                 uint64_t now_ns);

@@ -236,6 +236,12 @@ sk_resource_scope_open (sk_resource_scope_t *scope, uint64_t generation)
 void
 sk_resource_scope_close (sk_resource_scope_t *scope, uint64_t generation)
 {
-  if (scope && generation == scope->generation && scope->profile.max_connections)
-    atomic_fetch_sub_explicit (&scope->connections, 1, memory_order_relaxed);
+  if (!scope || generation != scope->generation || !scope->profile.max_connections)
+    return;
+  uint32_t count = atomic_load_explicit (&scope->connections, memory_order_relaxed);
+  while (count > 0
+         && !atomic_compare_exchange_weak_explicit (&scope->connections, &count,
+              count - 1, memory_order_relaxed, memory_order_relaxed))
+    {
+    }
 }

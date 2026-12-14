@@ -2179,6 +2179,9 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
     let mut ref_cursor = 0usize;
     for row in secs[SEC_BIND].chunks_exact(STRIDES_V2[SEC_BIND]) {
         let skind = u32_at(row, 0);
+        if skind > SUBJECT_SUBNET {
+            return Err(Error::Kind);
+        }
         let sid = u64_at(row, 8);
         let first = u32_at(row, 16) as usize;
         let count = u32_at(row, 20) as usize;
@@ -3369,10 +3372,85 @@ mod tests {
 
         // Adding scope 77 makes build() + verify_skimg2() succeed!
         b.add_scope(ResourceScope {
-            scope_id: 77, mode: 1, rate_bps: 5_000_000, burst_bytes: 65_536, max_conns: 8, flags: 0,
+            scope_id: 77, mode: 1, rate_bps: 5_000_000, burst_bytes: u32::MAX as u64, max_conns: 8, flags: 0,
         }).unwrap();
         let bytes = b.build().unwrap();
         let img = verify_skimg2(&bytes).unwrap();
         assert_eq!(img.generation, 9);
+
+        // Raw wire corruption tests directly against verify_skimg2():
+        // Helper to reseal header+payload CRC32C after mutating raw wire bytes
+        let reseal = |buf: &mut Vec<u8>| {
+            buf[44..52].fill(0);
+            let pcrc = crc32c(&buf[64..]);
+            buf[48..52].copy_from_slice(&pcrc.to_le_bytes());
+            let hcrc = crc32c(&buf[..64]);
+            buf[44..48].copy_from_slice(&hcrc.to_le_bytes());
+        };
+        let find_sec_off = |buf: &[u8], kind: u32| -> usize {
+            let n = u32_at(buf, 40) as usize;
+            for i in 0..n {
+                let d = &buf[64 + i * 32..64 + (i + 1) * 32];
+                if u32_at(d, 0) == kind {
+                    return u64_at(d, 8) as usize;
+                }
+            }
+            panic!("missing section {kind}");
+        };
+        let act_off = find_sec_off(&bytes, SEC_ACTION as u32);
+        let scp_off = find_sec_off(&bytes, SEC_SCOPE as u32);
+
+        // 1) Non-zero reserved byte in SCOPE row -> Error::Reserved
+        let mut c1 = bytes.clone();
+        c1[scp_off + 5] = 1;
+        reseal(&mut c1);
+        assert_eq!(verify_skimg2(&c1).unwrap_err(), Error::Reserved);
+
+        // 2) Non-empty SCOPE table + ACTION pointing to missing scope_id (88) -> Error::Bounds
+        let mut c2 = bytes.clone();
+        c2[act_off + 8..act_off + 12].copy_from_slice(&88u32.to_le_bytes());
+        reseal(&mut c2);
+        assert_eq!(verify_skimg2(&c2).unwrap_err(), Error::Bounds);
+
+        // 3) burst_bytes = u32::MAX + 1 on wire -> Error::Oversized
+        let mut c3 = bytes.clone();
+        c3[scp_off + 16..scp_off + 24].copy_from_slice(&(u32::MAX as u64 + 1).to_le_bytes());
+        reseal(&mut c3);
+        assert_eq!(verify_skimg2(&c3).unwrap_err(), Error::Oversized);
+
+        // 4) Two-scope image: out-of-order / duplicate scope_id on wire -> Error::Order
+        let mut b2 = Skimg2Builder::new(10, 1);
+        b2.add_scope(ResourceScope {
+            scope_id: 10, mode: 0, rate_bps: 1000, burst_bytes: 1000, max_conns: 1, flags: 0,
+        }).unwrap();
+        b2.add_scope(ResourceScope {
+            scope_id: 20, mode: 1, rate_bps: 2000, burst_bytes: 2000, max_conns: 2, flags: 0,
+        }).unwrap();
+        let mut b2_bytes = b2.build().unwrap();
+        let s2_off = find_sec_off(&b2_bytes, SEC_SCOPE as u32);
+        // Duplicate scope_id (10, 10)
+        b2_bytes[s2_off + 32..s2_off + 36].copy_from_slice(&10u32.to_le_bytes());
+        reseal(&mut b2_bytes);
+        assert_eq!(verify_skimg2(&b2_bytes).unwrap_err(), Error::Order);
+        // Reversed scope_id (20, 10)
+        b2_bytes[s2_off..s2_off + 4].copy_from_slice(&20u32.to_le_bytes());
+        reseal(&mut b2_bytes);
+        assert_eq!(verify_skimg2(&b2_bytes).unwrap_err(), Error::Order);
+
+        // 5) Exact MAX_SCOPES=1024 OK, 1025th rejected as Oversized
+        let mut bmax = Skimg2Builder::new(11, 1);
+        for id in 1..=(MAX_SCOPES as u32) {
+            bmax.add_scope(ResourceScope {
+                scope_id: id, mode: 0, rate_bps: 0, burst_bytes: 0, max_conns: 1, flags: 0,
+            }).unwrap();
+        }
+        assert_eq!(
+            bmax.add_scope(ResourceScope {
+                scope_id: (MAX_SCOPES as u32) + 1, mode: 0, rate_bps: 0, burst_bytes: 0, max_conns: 1, flags: 0,
+            }),
+            Err(Error::Oversized)
+        );
+        let max_bytes = bmax.build().unwrap();
+        assert!(verify_skimg2(&max_bytes).is_ok());
     }
 }
