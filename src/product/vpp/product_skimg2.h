@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "product_skimg.h"
+#include "product_resource_scope.h"
 
 /* SKIMG002: executable immutable policy image. Little-endian scalars;
  * IPv4/IPv6 network octets in network byte order. Parent-child tables are
@@ -19,8 +20,10 @@
 #define SKIMG2_MAX_SUBJECTS 8U
 #define SKIMG2_MAX_ACCUM_SETS 64U
 #define SKIMG2_MAX_WORKERS 64U
+#define SKIMG2_MAX_SCOPES 1024U
 #define SKIMG2_NO_SET_VEC UINT32_MAX
 #define SKIMG2_NO_DEFAULT_ACTION UINT32_MAX
+#define SKIMG2_NO_SCOPE UINT32_MAX
 
 enum {
     SKIMG2_SEC_BIND = 1,
@@ -244,19 +247,28 @@ typedef struct {
     uint64_t high_revision;
     uint32_t worker_count;
     uint8_t has_published;
+    /* 0 = force exact SK_SCOPE_MODE_CAS (Root NFQUEUE); 1 = allow LEASE scopes (VPN). */
+    uint8_t allow_scope_lease;
     product_skimg2_worker_pin_t pins[SKIMG2_MAX_WORKERS];
 } product_skimg2_slot_t;
 
 void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count);
+void product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease);
+/* Monotonic nanoseconds matching the clock used by product_skimg2_slot_publish(). */
+uint64_t product_skimg2_monotonic_ns(void);
 /* Admission check before mmap: reclaims retired if safe and returns 1 iff
  * slot can accept a new image without exceeding 2 resident mappings. */
 int product_skimg2_slot_can_publish(product_skimg2_slot_t *slot);
 /* Reclaims retired if safe and returns 1 if an active or retired image exists. */
 int product_skimg2_slot_is_active(product_skimg2_slot_t *slot);
-/* Returns PRODUCT_SKIMG_OK, PRODUCT_SKIMG_STALE, PRODUCT_SKIMG_ARGUMENT, or
- * (product_skimg_error_t)PRODUCT_SKIMG2_BUSY if a retired image is still pinned. */
+/* Returns PRODUCT_SKIMG_OK, PRODUCT_SKIMG_STALE, PRODUCT_SKIMG_ARGUMENT,
+ * PRODUCT_SKIMG_MEMORY, or (product_skimg_error_t)PRODUCT_SKIMG2_BUSY if a
+ * retired image is still pinned. */
 int product_skimg2_slot_publish(product_skimg2_slot_t *slot,
                                 product_skimg2_handle_t *next);
+int product_skimg2_slot_publish_at(product_skimg2_slot_t *slot,
+                                   product_skimg2_handle_t *next,
+                                   uint64_t now_ns);
 int product_skimg2_slot_clear(product_skimg2_slot_t *slot);
 void product_skimg2_slot_collect(product_skimg2_slot_t *slot);
 void product_skimg2_slot_destroy(product_skimg2_slot_t *slot);
@@ -266,6 +278,24 @@ const product_skimg2_handle_t *product_skimg2_window_pin(
     product_skimg2_slot_t *slot, uint32_t worker_index);
 void product_skimg2_window_unpin(product_skimg2_slot_t *slot,
                                  uint32_t worker_index);
+
+/* Runtime Resource Scope ledger bound to each published SKIMG002 handle epoch. */
+uint32_t product_skimg2_scope_count(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_scope_find(const product_skimg2_handle_t *h, uint32_t scope_id);
+sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
+                                             uint32_t scope_idx,
+                                             uint32_t worker_index,
+                                             uint64_t now_ns,
+                                             uint32_t bytes);
+sk_scope_result_t product_skimg2_scope_open(const product_skimg2_handle_t *h,
+                                            uint32_t scope_idx,
+                                            uint64_t *bound_epoch_out);
+void product_skimg2_scope_close(const product_skimg2_handle_t *h,
+                                uint32_t scope_idx,
+                                uint64_t bound_epoch);
+void product_skimg2_scope_release_worker_leases(const product_skimg2_handle_t *h,
+                                                uint32_t worker_index,
+                                                uint64_t now_ns);
 
 typedef struct {
     uint32_t kind;

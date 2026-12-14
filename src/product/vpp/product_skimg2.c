@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
 #ifndef F_GET_SEALS
@@ -98,6 +99,10 @@ struct product_skimg2_handle {
     skimg2_table_t secs[SKIMG2_MAX_SEC + 1];
     skimg2_prefix_index_t v4, v6;
     skimg2_aux_index_t aux;
+    sk_resource_scope_t *scopes;
+    sk_resource_local_t *locals;
+    uint32_t scope_count;
+    uint32_t scope_worker_count;
 };
 
 static inline uint32_t load_be32(const uint8_t p[4]) {
@@ -683,6 +688,7 @@ static product_skimg_error_t verify_fd_streaming(
 
     /* 1. ACTION (single 256 KiB sequential window) */
     seq_win_t wa, wb;
+    int any_action_scope = 0;
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_ACTION].offset, dir_out[SKIMG2_SEC_ACTION].length);
     for (uint32_t i = 0; i < action_count; ++i) {
@@ -691,6 +697,7 @@ static product_skimg_error_t verify_fd_streaming(
         if (a.access > SKIMG2_ACCESS_REJECT || a.inspect_tier > 3 || a.reserved != 0) {
             err = PRODUCT_SKIMG_RESERVED; goto out;
         }
+        if (a.scope_id != 0) any_action_scope = 1;
     }
 
     /* 2. RULE + monotonic PRED_BYTES + monotonic RULE_NAMES (dual 256 KiB windows) */
@@ -893,18 +900,44 @@ static product_skimg_error_t verify_fd_streaming(
         prev6 = r;
     }
 
-    /* 8. SCOPE (single 256 KiB window) */
+    /* 8. SCOPE (single 256 KiB window + profile validity + ACTION->SCOPE referential integrity) */
+    uint32_t scope_count = dir_out[SKIMG2_SEC_SCOPE].entry_count;
+    if (scope_count > SKIMG2_MAX_SCOPES) { err = PRODUCT_SKIMG_OVERSIZED; goto out; }
+    uint32_t scope_ids[SKIMG2_MAX_SCOPES];
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_SCOPE].offset, dir_out[SKIMG2_SEC_SCOPE].length);
     uint32_t prev_scope = 0;
-    for (uint32_t i = 0; i < dir_out[SKIMG2_SEC_SCOPE].entry_count; ++i) {
+    for (uint32_t i = 0; i < scope_count; ++i) {
         skimg_scope_entry_t s;
         if (!seq_win_read(&wa, &s, sizeof(s))) { err = PRODUCT_SKIMG_IO; goto out; }
         if (s.reserved[0] || s.reserved[1] || s.reserved[2]) {
             err = PRODUCT_SKIMG_RESERVED; goto out;
         }
+        if (s.scope_id == 0) { err = PRODUCT_SKIMG_BOUNDS; goto out; }
+        if (s.mode > SK_SCOPE_MODE_LEASE) { err = PRODUCT_SKIMG_STRIDE; goto out; }
+        if ((s.rate_bps == 0) != (s.burst_bytes == 0)) { err = PRODUCT_SKIMG_STRIDE; goto out; }
+        if (s.burst_bytes > UINT32_MAX) { err = PRODUCT_SKIMG_OVERSIZED; goto out; }
         if (i && prev_scope >= s.scope_id) { err = PRODUCT_SKIMG_ORDER; goto out; }
         prev_scope = s.scope_id;
+        scope_ids[i] = s.scope_id;
+    }
+    if (any_action_scope) {
+        seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
+                     dir_out[SKIMG2_SEC_ACTION].offset, dir_out[SKIMG2_SEC_ACTION].length);
+        for (uint32_t i = 0; i < action_count; ++i) {
+            skimg2_action_t a;
+            if (!seq_win_read(&wa, &a, sizeof(a))) { err = PRODUCT_SKIMG_IO; goto out; }
+            if (a.scope_id == 0) continue;
+            uint32_t lo = 0, hi = scope_count;
+            int found = 0;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) >> 1;
+                if (scope_ids[mid] == a.scope_id) { found = 1; break; }
+                if (scope_ids[mid] < a.scope_id) lo = mid + 1;
+                else hi = mid;
+            }
+            if (!found) { err = PRODUCT_SKIMG_BOUNDS; goto out; }
+        }
     }
 
     *hdr_out = hdr;
@@ -1096,6 +1129,8 @@ int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
 
 void product_skimg2_release(product_skimg2_handle_t *h) {
     if (h && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        free(h->locals);
+        free(h->scopes);
         aux_index_free(&h->aux);
         munmap((void *)h->header, h->size);
         free(h);
@@ -1240,6 +1275,18 @@ void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count
     slot->worker_count = worker_count;
 }
 
+void product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease) {
+    if (!slot) return;
+    slot->allow_scope_lease = allow_lease ? 1U : 0U;
+}
+
+uint64_t product_skimg2_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
 int product_skimg2_slot_can_publish(product_skimg2_slot_t *slot) {
     if (!slot) return 0;
     product_skimg2_slot_collect(slot);
@@ -1274,11 +1321,87 @@ void product_skimg2_slot_collect(product_skimg2_slot_t *slot) {
     }
 }
 
-int product_skimg2_slot_publish(product_skimg2_slot_t *slot,
-                                product_skimg2_handle_t *next) {
+static int skimg2_init_handle_scopes(product_skimg2_handle_t *next,
+                                     uint32_t worker_count, int allow_lease,
+                                     int is_reload, uint64_t now_ns,
+                                     uint64_t new_epoch) {
+    uint32_t sc = next->secs[SKIMG2_SEC_SCOPE].count;
+    if (sc == 0) return PRODUCT_SKIMG_OK;
+    if (sc > SKIMG2_MAX_SCOPES) return PRODUCT_SKIMG_OVERSIZED;
+
+    const skimg_scope_entry_t *entries =
+        (const skimg_scope_entry_t *)next->secs[SKIMG2_SEC_SCOPE].base;
+    int need_locals = 0;
+    if (allow_lease) {
+        for (uint32_t i = 0; i < sc; ++i) {
+            if (entries[i].mode == SK_SCOPE_MODE_LEASE) {
+                need_locals = 1;
+                break;
+            }
+        }
+    }
+
+    void *scopes_ptr = NULL;
+    if (posix_memalign(&scopes_ptr, 128, (size_t)sc * sizeof(sk_resource_scope_t)) != 0 ||
+        !scopes_ptr) {
+        return PRODUCT_SKIMG_MEMORY;
+    }
+    sk_resource_scope_t *scopes = (sk_resource_scope_t *)scopes_ptr;
+    memset(scopes, 0, (size_t)sc * sizeof(sk_resource_scope_t));
+
+    sk_resource_local_t *locals = NULL;
+    if (need_locals) {
+        size_t local_count = (size_t)worker_count * (size_t)sc;
+        void *locals_ptr = NULL;
+        if (posix_memalign(&locals_ptr, 64, local_count * sizeof(sk_resource_local_t)) != 0 ||
+            !locals_ptr) {
+            free(scopes);
+            return PRODUCT_SKIMG_MEMORY;
+        }
+        locals = (sk_resource_local_t *)locals_ptr;
+        memset(locals, 0, local_count * sizeof(sk_resource_local_t));
+    }
+
+    for (uint32_t i = 0; i < sc; ++i) {
+        const skimg_scope_entry_t *e = &entries[i];
+        sk_scope_mode_t mode = (allow_lease && e->mode == SK_SCOPE_MODE_LEASE)
+            ? SK_SCOPE_MODE_LEASE : SK_SCOPE_MODE_CAS;
+        sk_scope_profile_t prof;
+        prof.bytes_per_second = e->rate_bps;
+        prof.quota_bytes = 0;
+        prof.burst_bytes = (uint32_t)e->burst_bytes;
+        prof.max_connections = e->max_conns;
+        prof.worker_count = worker_count;
+        prof.mode = mode;
+
+        int ok;
+        if (!is_reload) {
+            ok = sk_resource_scope_init(&scopes[i], &prof, now_ns, new_epoch);
+        } else {
+            ok = sk_resource_scope_init(&scopes[i], &prof, now_ns, new_epoch - 1ULL) &&
+                 sk_resource_scope_reload(&scopes[i], &prof, now_ns, new_epoch);
+        }
+        if (!ok) {
+            free(locals);
+            free(scopes);
+            return PRODUCT_SKIMG_STRIDE;
+        }
+    }
+
+    next->scopes = scopes;
+    next->locals = locals;
+    next->scope_count = sc;
+    next->scope_worker_count = worker_count;
+    return PRODUCT_SKIMG_OK;
+}
+
+int product_skimg2_slot_publish_at(product_skimg2_slot_t *slot,
+                                   product_skimg2_handle_t *next,
+                                   uint64_t now_ns) {
     if (!slot || !next) return PRODUCT_SKIMG_ARGUMENT;
     product_skimg2_slot_collect(slot);
     if (slot->retired) return PRODUCT_SKIMG2_BUSY;
+    if (next->epoch != 0) return PRODUCT_SKIMG_ARGUMENT;
     product_skimg2_handle_t *cur = __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE);
     uint64_t ng = next->header->generation;
     uint64_t nr = next->header->revision;
@@ -1293,6 +1416,13 @@ int product_skimg2_slot_publish(product_skimg2_slot_t *slot,
             return PRODUCT_SKIMG_STALE;
     }
     uint64_t new_epoch = slot->published_epoch + 1;
+    uint32_t wc = slot->worker_count ? slot->worker_count : SKIMG2_MAX_WORKERS;
+    int s_err = skimg2_init_handle_scopes(next, wc, slot->allow_scope_lease,
+                                          slot->has_published ? 1 : 0,
+                                          now_ns, new_epoch);
+    if (s_err != PRODUCT_SKIMG_OK)
+        return s_err;
+
     next->epoch = new_epoch;
     slot->high_generation = ng;
     slot->high_revision = nr;
@@ -1305,6 +1435,11 @@ int product_skimg2_slot_publish(product_skimg2_slot_t *slot,
         product_skimg2_slot_collect(slot);
     }
     return PRODUCT_SKIMG_OK;
+}
+
+int product_skimg2_slot_publish(product_skimg2_slot_t *slot,
+                                product_skimg2_handle_t *next) {
+    return product_skimg2_slot_publish_at(slot, next, product_skimg2_monotonic_ns());
 }
 
 int product_skimg2_slot_clear(product_skimg2_slot_t *slot) {
@@ -1354,6 +1489,73 @@ void product_skimg2_window_unpin(product_skimg2_slot_t *slot,
     if (!slot || worker_index >= slot->worker_count || worker_index >= SKIMG2_MAX_WORKERS)
         return;
     __atomic_store_n(&slot->pins[worker_index].pinned_epoch, 0ULL, __ATOMIC_RELEASE);
+}
+
+uint32_t product_skimg2_scope_count(const product_skimg2_handle_t *h) {
+    return h ? h->secs[SKIMG2_SEC_SCOPE].count : 0;
+}
+
+uint32_t product_skimg2_scope_find(const product_skimg2_handle_t *h, uint32_t scope_id) {
+    if (!h || scope_id == 0) return SKIMG2_NO_SCOPE;
+    const skimg_scope_entry_t *entries =
+        (const skimg_scope_entry_t *)h->secs[SKIMG2_SEC_SCOPE].base;
+    uint32_t lo = 0, hi = h->secs[SKIMG2_SEC_SCOPE].count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (entries[mid].scope_id == scope_id) return mid;
+        if (entries[mid].scope_id < scope_id) lo = mid + 1;
+        else hi = mid;
+    }
+    return SKIMG2_NO_SCOPE;
+}
+
+sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
+                                             uint32_t scope_idx,
+                                             uint32_t worker_index,
+                                             uint64_t now_ns,
+                                             uint32_t bytes) {
+    if (scope_idx == SKIMG2_NO_SCOPE)
+        return SK_SCOPE_ALLOW;
+    if (!h || !h->scopes || h->epoch == 0 || scope_idx >= h->scope_count)
+        return SK_SCOPE_RATE_LIMITED;
+    sk_resource_scope_t *sc = &h->scopes[scope_idx];
+    sk_resource_local_t *loc = NULL;
+    if (h->locals && worker_index < h->scope_worker_count)
+        loc = &h->locals[(size_t)worker_index * (size_t)h->scope_count + scope_idx];
+    return sk_resource_scope_admit(sc, loc, now_ns, bytes, h->epoch);
+}
+
+sk_scope_result_t product_skimg2_scope_open(const product_skimg2_handle_t *h,
+                                            uint32_t scope_idx,
+                                            uint64_t *bound_epoch_out) {
+    if (bound_epoch_out) *bound_epoch_out = 0;
+    if (scope_idx == SKIMG2_NO_SCOPE)
+        return SK_SCOPE_ALLOW;
+    if (!h || !h->scopes || h->epoch == 0 || scope_idx >= h->scope_count)
+        return SK_SCOPE_QUOTA_EXCEEDED;
+    sk_scope_result_t res = sk_resource_scope_open(&h->scopes[scope_idx], h->epoch);
+    if (res == SK_SCOPE_ALLOW && bound_epoch_out)
+        *bound_epoch_out = h->epoch;
+    return res;
+}
+
+void product_skimg2_scope_close(const product_skimg2_handle_t *h,
+                                uint32_t scope_idx,
+                                uint64_t bound_epoch) {
+    if (!h || !h->scopes || bound_epoch == 0 || h->epoch != bound_epoch ||
+        scope_idx >= h->scope_count)
+        return;
+    sk_resource_scope_close(&h->scopes[scope_idx], bound_epoch);
+}
+
+void product_skimg2_scope_release_worker_leases(const product_skimg2_handle_t *h,
+                                                uint32_t worker_index,
+                                                uint64_t now_ns) {
+    if (!h || !h->scopes || !h->locals || worker_index >= h->scope_worker_count)
+        return;
+    size_t base = (size_t)worker_index * (size_t)h->scope_count;
+    for (uint32_t i = 0; i < h->scope_count; ++i)
+        sk_resource_local_release(&h->scopes[i], &h->locals[base + i], now_ns);
 }
 
 /* ============================================================================

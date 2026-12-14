@@ -667,6 +667,201 @@ static void test_deterministic_cut1b1_edges(void) {
     printf("deterministic_cut1b1_edges: PASS (interleaved, PRE-defer, OR/NOT-L4, 1B/253B, 64->65-ovf, 8193-hit)\n");
 }
 
+/* Cut 1b-2: SCOPE validation, referential integrity, CAS/LEASE policing,
+ * max_connections open/close, and hot-swap epoch isolation. */
+static uint8_t *build_scoped_skimg2(uint64_t gen, uint64_t rev,
+                                    const skimg_scope_entry_t *scopes, uint32_t n_scopes,
+                                    uint32_t action_scope_id, size_t *out_len) {
+    uint32_t n_secs = n_scopes ? 5 : 4;
+    uint32_t hdr_sz = 64, dir_sz = n_secs * 32;
+    uint32_t off = hdr_sz + dir_sz;
+    uint32_t off_bind = off; off += 24;
+    uint32_t off_rref = off; off += 8;
+    uint32_t off_rule = off; off += 40;
+    uint32_t off_act  = off; off += 24;
+    uint32_t off_scp  = off;
+    if (n_scopes) off += n_scopes * (uint32_t)sizeof(skimg_scope_entry_t);
+
+    uint8_t *b = calloc(1, off);
+    assert(b != NULL);
+    skimg2_header_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, "SKIMG002", 8);
+    h.format_version = 2;
+    h.section_count = n_secs;
+    h.generation = gen;
+    h.revision = rev;
+    h.total_bytes = off;
+    h.default_action_idx = 0;
+    memcpy(b, &h, sizeof(h));
+
+    skimg_section_desc_t d[5] = {
+        { SKIMG2_SEC_BIND,     0, off_bind, 24, 1, 24 },
+        { SKIMG2_SEC_RULE_REF, 0, off_rref,  4, 1,  4 },
+        { SKIMG2_SEC_RULE,     0, off_rule, 40, 1, 40 },
+        { SKIMG2_SEC_ACTION,   0, off_act,  24, 1, 24 },
+        { SKIMG2_SEC_SCOPE,    0, off_scp, (uint64_t)n_scopes * 32ULL, n_scopes, 32 },
+    };
+    memcpy(b + hdr_sz, d, n_secs * sizeof(skimg_section_desc_t));
+
+    skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, 1 };
+    memcpy(b + off_bind, &bind, sizeof(bind));
+    uint32_t rref = 0;
+    memcpy(b + off_rref, &rref, 4);
+    skimg2_rule_t rule;
+    memset(&rule, 0, sizeof(rule));
+    rule.rule_id = 7001; rule.winner_rank = 1; rule.action_idx = 0;
+    rule.position = SKIMG2_POS_PRE; rule.mode = SKIMG2_MODE_ENFORCE;
+    memcpy(b + off_rule, &rule, sizeof(rule));
+    skimg2_action_t act;
+    memset(&act, 0, sizeof(act));
+    act.access = SKIMG2_ACCESS_ALLOW;
+    act.scope_id = action_scope_id;
+    memcpy(b + off_act, &act, sizeof(act));
+    if (n_scopes)
+        memcpy(b + off_scp, scopes, n_scopes * sizeof(skimg_scope_entry_t));
+
+    reseal(b, off);
+    *out_len = off;
+    return b;
+}
+
+static void test_cut1b2_scope_runtime(void) {
+    char spath[256];
+    snprintf(spath, sizeof(spath), "/tmp/skimg2-scope-%d.bin", (int)getpid());
+    product_skimg2_handle_t *h = NULL;
+    product_skimg_error_t err = PRODUCT_SKIMG_OK;
+    size_t len = 0;
+
+    /* 1. Validation negatives: dangling action.scope_id, scope_id==0, mode>1,
+     *    mismatched rate/burst, burst > UINT32_MAX */
+    uint8_t *raw = build_scoped_skimg2(10, 1, NULL, 0, 42, &len);
+    write_temp(spath, raw, len); free(raw);
+    assert(product_skimg2_map_path(spath, 0, &h, &err) == 0 && err == PRODUCT_SKIMG_BOUNDS);
+
+    skimg_scope_entry_t bad_s;
+    memset(&bad_s, 0, sizeof(bad_s));
+    bad_s.scope_id = 0; bad_s.rate_bps = 1000; bad_s.burst_bytes = 1000;
+    raw = build_scoped_skimg2(10, 1, &bad_s, 1, 0, &len);
+    write_temp(spath, raw, len); free(raw);
+    assert(product_skimg2_map_path(spath, 0, &h, &err) == 0 && err == PRODUCT_SKIMG_BOUNDS);
+
+    memset(&bad_s, 0, sizeof(bad_s));
+    bad_s.scope_id = 1; bad_s.mode = 2; bad_s.rate_bps = 1000; bad_s.burst_bytes = 1000;
+    raw = build_scoped_skimg2(10, 1, &bad_s, 1, 1, &len);
+    write_temp(spath, raw, len); free(raw);
+    assert(product_skimg2_map_path(spath, 0, &h, &err) == 0 && err == PRODUCT_SKIMG_STRIDE);
+
+    memset(&bad_s, 0, sizeof(bad_s));
+    bad_s.scope_id = 1; bad_s.rate_bps = 1000; bad_s.burst_bytes = 0;
+    raw = build_scoped_skimg2(10, 1, &bad_s, 1, 1, &len);
+    write_temp(spath, raw, len); free(raw);
+    assert(product_skimg2_map_path(spath, 0, &h, &err) == 0 && err == PRODUCT_SKIMG_STRIDE);
+
+    memset(&bad_s, 0, sizeof(bad_s));
+    bad_s.scope_id = 1; bad_s.rate_bps = 1000; bad_s.burst_bytes = (uint64_t)UINT32_MAX + 1ULL;
+    raw = build_scoped_skimg2(10, 1, &bad_s, 1, 1, &len);
+    write_temp(spath, raw, len); free(raw);
+    assert(product_skimg2_map_path(spath, 0, &h, &err) == 0 && err == PRODUCT_SKIMG_OVERSIZED);
+
+    /* 2. Valid dual-scope image:
+     *    scope 10 (CAS): 1 MB/s, 4000 B burst, max_conns = 2
+     *    scope 20 (LEASE): 10 MB/s, 20000 B burst, max_conns = 0 */
+    skimg_scope_entry_t scs[2];
+    memset(scs, 0, sizeof(scs));
+    scs[0].scope_id = 10; scs[0].mode = SK_SCOPE_MODE_CAS;
+    scs[0].rate_bps = 1000000ULL; scs[0].burst_bytes = 4000ULL; scs[0].max_conns = 2;
+    scs[1].scope_id = 20; scs[1].mode = SK_SCOPE_MODE_LEASE;
+    scs[1].rate_bps = 10000000ULL; scs[1].burst_bytes = 20000ULL; scs[1].max_conns = 0;
+
+    raw = build_scoped_skimg2(10, 1, scs, 2, 10, &len);
+    write_temp(spath, raw, len); free(raw);
+    assert(product_skimg2_map_path(spath, 0, &h, &err) == 1);
+    assert(product_skimg2_scope_count(h) == 2);
+    uint32_t idx10 = product_skimg2_scope_find(h, 10);
+    uint32_t idx20 = product_skimg2_scope_find(h, 20);
+    assert(idx10 == 0 && idx20 == 1);
+    assert(product_skimg2_scope_find(h, 99) == SKIMG2_NO_SCOPE);
+    assert(product_skimg2_scope_find(h, 0) == SKIMG2_NO_SCOPE);
+
+    /* Unpublished handle must fail closed on non-NO_SCOPE admit/open! */
+    assert(product_skimg2_scope_admit(h, idx10, 0, 1000000ULL, 1000) == SK_SCOPE_RATE_LIMITED);
+    uint64_t ep_out = 99;
+    assert(product_skimg2_scope_open(h, idx10, &ep_out) == SK_SCOPE_QUOTA_EXCEEDED && ep_out == 0);
+    assert(product_skimg2_scope_admit(h, SKIMG2_NO_SCOPE, 0, 1000000ULL, 1000) == SK_SCOPE_ALLOW);
+
+    /* 3. Publish into CAS-only slot (Root NFQUEUE): first publish starts FULL */
+    product_skimg2_slot_t slot;
+    product_skimg2_slot_init(&slot, 2);
+    product_skimg2_slot_set_allow_lease(&slot, 0);
+    const uint64_t T0 = UINT64_C(1000000000);
+    assert(product_skimg2_slot_publish_at(&slot, h, T0) == PRODUCT_SKIMG_OK);
+    /* Double-publish of same handle rejected */
+    assert(product_skimg2_slot_publish_at(&slot, h, T0) == PRODUCT_SKIMG_ARGUMENT);
+
+    const product_skimg2_handle_t *p1 = product_skimg2_window_pin(&slot, 0);
+    assert(p1 == h);
+    /* Burst is 4000 B: 2 x 2000 B allowed at T0, 3rd 1000 B rate-limited! */
+    assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 2000) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 2000) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 1000) == SK_SCOPE_RATE_LIMITED);
+    /* After 1 ms at 1 MB/s -> 1000 B refilled -> 1000 B allowed, next 100 B limited! */
+    assert(product_skimg2_scope_admit(p1, idx10, 0, T0 + 1000000ULL, 1000) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_admit(p1, idx10, 0, T0 + 1000000ULL, 100) == SK_SCOPE_RATE_LIMITED);
+    /* max_conns == 2: open 2 OK, 3rd rejected, close 1 -> open 3rd OK! */
+    uint64_t e1 = 0, e2 = 0, e3 = 0;
+    assert(product_skimg2_scope_open(p1, idx10, &e1) == SK_SCOPE_ALLOW && e1 == 1);
+    assert(product_skimg2_scope_open(p1, idx10, &e2) == SK_SCOPE_ALLOW && e2 == 1);
+    assert(product_skimg2_scope_open(p1, idx10, &e3) == SK_SCOPE_QUOTA_EXCEEDED && e3 == 0);
+    product_skimg2_scope_close(p1, idx10, e1);
+    assert(product_skimg2_scope_open(p1, idx10, &e3) == SK_SCOPE_ALLOW && e3 == 1);
+    product_skimg2_window_unpin(&slot, 0);
+
+    /* 4. Hot-swap to rev=2 at T1: reload starts EMPTY (no burst doubling!),
+     *    and closing stale epoch=1 on epoch=2 handle is a safe no-op! */
+    raw = build_scoped_skimg2(10, 2, scs, 2, 10, &len);
+    write_temp(spath, raw, len); free(raw);
+    product_skimg2_handle_t *h2 = NULL;
+    assert(product_skimg2_map_path(spath, 0, &h2, &err) == 1);
+    const uint64_t T1 = T0 + 10000000ULL;
+    assert(product_skimg2_slot_publish_at(&slot, h2, T1) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p2 = product_skimg2_window_pin(&slot, 0);
+    assert(p2 == h2 && product_skimg2_epoch(p2) == 2);
+    /* Reload started empty: 1000 B at T1 rejected; after 1 ms (1000 B earned) allowed! */
+    assert(product_skimg2_scope_admit(p2, idx10, 0, T1, 1000) == SK_SCOPE_RATE_LIMITED);
+    assert(product_skimg2_scope_admit(p2, idx10, 0, T1 + 1000000ULL, 1000) == SK_SCOPE_ALLOW);
+    /* Stale epoch=1 close MUST NOT underflow epoch=2 connection counter! */
+    product_skimg2_scope_close(p2, idx10, e2);
+    uint64_t n1 = 0, n2 = 0, n3 = 0;
+    assert(product_skimg2_scope_open(p2, idx10, &n1) == SK_SCOPE_ALLOW && n1 == 2);
+    assert(product_skimg2_scope_open(p2, idx10, &n2) == SK_SCOPE_ALLOW && n2 == 2);
+    assert(product_skimg2_scope_open(p2, idx10, &n3) == SK_SCOPE_QUOTA_EXCEEDED && n3 == 0);
+    product_skimg2_window_unpin(&slot, 0);
+    product_skimg2_slot_destroy(&slot);
+
+    /* 5. VPN LEASE slot (allow_scope_lease=1): local leases + release back to central + OOB worker fallback */
+    raw = build_scoped_skimg2(11, 1, scs, 2, 20, &len);
+    write_temp(spath, raw, len); free(raw);
+    product_skimg2_handle_t *h3 = NULL;
+    assert(product_skimg2_map_path(spath, 0, &h3, &err) == 1);
+    product_skimg2_slot_t lslot;
+    product_skimg2_slot_init(&lslot, 2);
+    product_skimg2_slot_set_allow_lease(&lslot, 1);
+    assert(product_skimg2_slot_publish_at(&lslot, h3, T0) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p3 = product_skimg2_window_pin(&lslot, 0);
+    assert(product_skimg2_scope_admit(p3, idx20, 0, T0, 1000) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_admit(p3, idx20, 0, T0, 1000) == SK_SCOPE_ALLOW);
+    /* Worker 0 returns unused speculative lease credit before worker 1 bursts */
+    product_skimg2_scope_release_worker_leases(p3, 0, T0);
+    /* Out-of-range worker_index safely falls back to central CAS without OOB */
+    assert(product_skimg2_scope_admit(p3, idx20, 99, T0, 1000) == SK_SCOPE_ALLOW);
+    product_skimg2_window_unpin(&lslot, 0);
+    product_skimg2_slot_destroy(&lslot);
+
+    unlink(spath);
+    printf("cut1b2_scope_runtime: PASS (validate, CAS, LEASE, max_conns, reload-empty, epoch-iso)\n");
+}
+
 /* Build a multi-rule, multi-predicate synthetic SKIMG002 exercising every
  * Cut 1b-1 acceleration seam: Kleene 3-valued UNKNOWNs, contradictory AND
  * conjuncts, OP_PROTOCOL(0), OR/NOT, SHADOW + PRE->POST deferral, underscore
@@ -1093,6 +1288,7 @@ int main(int argc, char **argv) {
         check_oracle_tsv(h1, oracle_path);
     }
     test_deterministic_cut1b1_edges();
+    test_cut1b2_scope_runtime();
     test_indexed_differential_fuzz(synthetic ? NULL : h1);
 
     /* 3. Negative / tamper tests */

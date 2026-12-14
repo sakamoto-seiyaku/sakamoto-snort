@@ -45,6 +45,7 @@ pub const MAX_PRED_DEPTH: usize = 8;
 pub const MAX_PRED_BYTES: usize = 512;
 pub const MAX_SUBJECTS: usize = 8;
 pub const MAX_ACCUM_SETS: usize = 64;
+pub const MAX_SCOPES: usize = 1024;
 
 pub const SEC_BIND: usize = 1;
 pub const SEC_RULE_REF: usize = 2;
@@ -433,6 +434,22 @@ impl StreamingCrc32c {
     }
 }
 
+fn validate_scope_spec(scope: &ResourceScope) -> Result<(), Error> {
+    if scope.scope_id == 0 {
+        return Err(Error::Bounds);
+    }
+    if scope.mode > 1 {
+        return Err(Error::Stride);
+    }
+    if (scope.rate_bps == 0) != (scope.burst_bytes == 0) {
+        return Err(Error::Stride);
+    }
+    if scope.burst_bytes > u32::MAX as u64 {
+        return Err(Error::Oversized);
+    }
+    Ok(())
+}
+
 fn canonicalize_sets(ids: &mut Vec<u32>) {
     ids.sort_unstable();
     ids.dedup();
@@ -617,6 +634,10 @@ impl Skimg2Builder {
     }
 
     pub fn add_scope(&mut self, scope: ResourceScope) -> Result<(), Error> {
+        validate_scope_spec(&scope)?;
+        if self.scopes.len() >= MAX_SCOPES {
+            return Err(Error::Oversized);
+        }
         if self.scopes.insert(scope.scope_id, scope).is_some() {
             return Err(Error::Conflict);
         }
@@ -628,6 +649,11 @@ impl Skimg2Builder {
             && (self.default_action_idx as usize) >= self.actions.len()
         {
             return Err(Error::Bounds);
+        }
+        for a in &self.actions {
+            if a.scope_id != 0 && !self.scopes.contains_key(&a.scope_id) {
+                return Err(Error::Bounds);
+            }
         }
 
         let mut set_pool = SetPool::default();
@@ -1007,6 +1033,10 @@ impl Skimg2ExternalCompiler {
     }
 
     pub fn add_scope(&mut self, scope: ResourceScope) -> Result<(), Error> {
+        validate_scope_spec(&scope)?;
+        if self.scopes.len() >= MAX_SCOPES {
+            return Err(Error::Oversized);
+        }
         if self.scopes.insert(scope.scope_id, scope).is_some() {
             return Err(Error::Conflict);
         }
@@ -1324,6 +1354,9 @@ impl Skimg2ExternalCompiler {
         }
         let mut action_rows = Vec::with_capacity(self.actions.len() * STRIDES_V2[SEC_ACTION]);
         for a in &self.actions {
+            if a.scope_id != 0 && !self.scopes.contains_key(&a.scope_id) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Bounds));
+            }
             action_rows.push(a.access);
             action_rows.push(a.inspect_tier);
             action_rows.extend_from_slice(&a.flags.to_le_bytes());
@@ -2226,17 +2259,37 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
     let v4_starts = validate_ip_sec::<4, 12>(secs[SEC_IP4], set_vec_count)?;
     let v6_starts = validate_ip_sec::<16, 24>(secs[SEC_IP6], set_vec_count)?;
 
-    // Validate SCOPE
+    // Validate SCOPE + referential integrity from ACTION.scope_id
+    let scope_count = secs[SEC_SCOPE].len() / STRIDES_V2[SEC_SCOPE];
+    if scope_count > MAX_SCOPES {
+        return Err(Error::Oversized);
+    }
+    let mut scope_ids = Vec::with_capacity(scope_count);
     let mut prev_scope: Option<u32> = None;
     for row in secs[SEC_SCOPE].chunks_exact(STRIDES_V2[SEC_SCOPE]) {
         if row[5..8] != [0; 3] {
             return Err(Error::Reserved);
         }
-        let id = u32_at(row, 0);
-        if prev_scope.is_some_and(|p| p >= id) {
+        let scope = ResourceScope {
+            scope_id: u32_at(row, 0),
+            mode: row[4],
+            rate_bps: u64_at(row, 8),
+            burst_bytes: u64_at(row, 16),
+            max_conns: u32_at(row, 24),
+            flags: u32_at(row, 28),
+        };
+        validate_scope_spec(&scope)?;
+        if prev_scope.is_some_and(|p| p >= scope.scope_id) {
             return Err(Error::Order);
         }
-        prev_scope = Some(id);
+        prev_scope = Some(scope.scope_id);
+        scope_ids.push(scope.scope_id);
+    }
+    for row in secs[SEC_ACTION].chunks_exact(STRIDES_V2[SEC_ACTION]) {
+        let sid = u32_at(row, 8);
+        if sid != 0 && scope_ids.binary_search(&sid).is_err() {
+            return Err(Error::Bounds);
+        }
     }
 
     Ok(Skimg2 {
@@ -3278,5 +3331,48 @@ mod tests {
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
         assert_eq!(verify_skimg2(&bytes).unwrap_err(), Error::PayloadCrc);
+    }
+
+    #[test]
+    fn v2_scope_validation_and_referential_integrity() {
+        let mut b = Skimg2Builder::new(9, 1);
+        assert_eq!(
+            b.add_scope(ResourceScope {
+                scope_id: 0, mode: 0, rate_bps: 1000, burst_bytes: 1000, max_conns: 0, flags: 0,
+            }),
+            Err(Error::Bounds)
+        );
+        assert_eq!(
+            b.add_scope(ResourceScope {
+                scope_id: 1, mode: 2, rate_bps: 1000, burst_bytes: 1000, max_conns: 0, flags: 0,
+            }),
+            Err(Error::Stride)
+        );
+        assert_eq!(
+            b.add_scope(ResourceScope {
+                scope_id: 1, mode: 0, rate_bps: 1000, burst_bytes: 0, max_conns: 0, flags: 0,
+            }),
+            Err(Error::Stride)
+        );
+        assert_eq!(
+            b.add_scope(ResourceScope {
+                scope_id: 1, mode: 0, rate_bps: 1000, burst_bytes: u32::MAX as u64 + 1, max_conns: 0, flags: 0,
+            }),
+            Err(Error::Oversized)
+        );
+        // Dangling action.scope_id must fail build()
+        let a_bad = b.add_action(ActionSpec {
+            access: ACCESS_ALLOW, scope_id: 77, ..Default::default()
+        }).unwrap();
+        b.default_action_idx = a_bad;
+        assert_eq!(b.build().unwrap_err(), Error::Bounds);
+
+        // Adding scope 77 makes build() + verify_skimg2() succeed!
+        b.add_scope(ResourceScope {
+            scope_id: 77, mode: 1, rate_bps: 5_000_000, burst_bytes: 65_536, max_conns: 8, flags: 0,
+        }).unwrap();
+        let bytes = b.build().unwrap();
+        let img = verify_skimg2(&bytes).unwrap();
+        assert_eq!(img.generation, 9);
     }
 }

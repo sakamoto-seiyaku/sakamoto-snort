@@ -1079,6 +1079,7 @@ if __name__ == "__main__":
                             "-I" + str(ROOT / "src/product/vpp"), str(test),
                             str(ROOT / "src/product/vpp/product_l4_policy.c"),
                             str(ROOT / "src/product/vpp/product_skimg2.c"),
+                            str(ROOT / "src/product/vpp/product_resource_scope.c"),
                             str(ROOT / "src/product/vpp/product_packet.c"), "-o", str(binary)], check=True)
             result = subprocess.run([str(binary)], timeout=10)
             if result.returncode:

@@ -390,7 +390,8 @@ target_compile_options(sakamoto-product-vpn-pending-slots-test PRIVATE -Wall -We
 add_test(NAME sakamoto-product-vpn-pending-slots-test COMMAND sakamoto-product-vpn-pending-slots-test)
 add_executable(sakamoto-product-skimg2-test
   tests/host/product_skimg2_test.c
-  src/product/vpp/product_skimg2.c)
+  src/product/vpp/product_skimg2.c
+  src/product/vpp/product_resource_scope.c)
 target_include_directories(sakamoto-product-skimg2-test PRIVATE src/product/vpp)
 target_compile_features(sakamoto-product-skimg2-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-skimg2-test PRIVATE -Wall -Wextra -Werror)
