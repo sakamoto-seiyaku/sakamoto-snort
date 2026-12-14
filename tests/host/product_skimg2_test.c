@@ -278,6 +278,352 @@ static void assert_eval_parity(const product_skimg2_handle_t *h,
     }
 }
 
+/* Deterministic boundary tests for:
+ *  - Interleaved non-subset 2-subject merge (ra < rb, rb < ra, ra == rb)
+ *  - Contradictory PRE ENFORCE rule deferring lower-rank winner on UNKNOWN
+ *  - Nested AND, OR containing L4, NOT containing L4 (no false fast-reject)
+ *  - Domain bucket ASCII boundaries ('-', '.', '0', '_', 'a', 'z', 1B & 253B)
+ *  - 64 -> 65 set accumulation overflow returning TRI_UNKNOWN deferral
+ *  - 8193-rule graceful fallback when rule_fast cap (8192) is exceeded */
+static void test_deterministic_cut1b1_edges(void) {
+    /* Part A: 10 deterministic rules + interleaved ANY/UID binds + bucket boundaries + 65-set overflow */
+    const uint32_t n_rules = 10;
+    const uint32_t n_binds = 2;
+    /* Interleaved non-subset refs:
+     * ANY: [1, 3, 4, 5, 7, 8, 9] (7 refs)
+     * UID 1000: [0, 2, 4, 6, 8]  (5 refs) -> exercises rb < ra (0<1, 2<3, 6<7), ra == rb (4, 8), ra < rb (1<2, 3<4, 5<6) */
+    const uint32_t any_refs[7] = { 1, 3, 4, 5, 7, 8, 9 };
+    const uint32_t uid_refs[5] = { 0, 2, 4, 6, 8 };
+    const uint32_t n_rrefs = 12;
+    const uint32_t n_acts = 3;
+
+    /* 7 sorted reversed domain keys covering ASCII bucket boundaries + 1B + 253B + 65-set overflow:
+     *  0: "0"                 ('0' 1-byte)
+     *  1: "0.0-a"             ('0', '.')
+     *  2: "_a"                ('_')
+     *  3: "a"                 ('a' 1-byte)
+     *  4: "com.ovf"           (ovf.com -> sets 1..33)
+     *  5: "com.ovf.sub"       (sub.ovf.com -> sets 34..66 => total 66 > 64 overflow!)
+     *  6: 253-byte max key starting with "zz." (valid 61-char labels with '-') */
+    char long_dom[254];
+    {
+        /* Reversed 253-byte valid domain: "zz." (3) + 4x(61 'a' + '.') + 2 'z' -> let's build exact 253 bytes */
+        size_t p = 0;
+        long_dom[p++] = 'z'; long_dom[p++] = 'z'; long_dom[p++] = '.';
+        for (int g = 0; g < 4; ++g) {
+            for (int k = 0; k < 61; ++k) long_dom[p++] = (g == 0 && k == 10) ? '-' : 'a';
+            long_dom[p++] = '.';
+        }
+        /* 3 + 4*62 = 251 bytes; add "zz" => 253 bytes! */
+        long_dom[p++] = 'z'; long_dom[p++] = 'z';
+        long_dom[p] = '\0';
+        assert(p == 253);
+    }
+    const char *dom_keys[7] = { "0", "0.0-a", "_a", "a", "com.ovf", "com.ovf.sub", long_dom };
+    const uint32_t n_doms = 7;
+    /* SET_VEC: vec 0 -> {1..33} (33 ids), vec 1 -> {34..66} (33 ids), vec 2 -> {99} (1 id) */
+    const uint32_t n_svecs = 3;
+    const uint32_t n_sids = 67;
+    const uint32_t dom_svecs[7] = { 2, 2, 2, 2, 0, 1, 2 };
+    const uint32_t dom_svcs[7]  = { 1, 2, 3, 4, 5, 6, 7 };
+
+    uint8_t preds[512];
+    memset(preds, 0, sizeof(preds));
+    skimg2_rule_t rules[10];
+    memset(rules, 0, sizeof(rules));
+    uint32_t poff = 0;
+
+    for (uint32_t i = 0; i < n_rules; ++i) {
+        rules[i].rule_id = 5000 + i;
+        rules[i].winner_rank = i + 1;
+        rules[i].action_idx = (i == 9) ? 0 : 1; /* 9=ALLOW fallback, others=DROP */
+        rules[i].position = SKIMG2_POS_PRE;
+        rules[i].mode = SKIMG2_MODE_ENFORCE;
+        rules[i].reason_id = i + 1;
+        rules[i].pred_off = poff;
+        uint8_t *p = preds + poff;
+        uint32_t l = 0;
+        if (i == 0) {
+            /* UID-only PRE ENFORCE contradictory FAMILY==4 && FAMILY==6 (must defer on family==0!) */
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 4;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 6;
+        } else if (i == 1) {
+            /* ANY-only SHADOW on dst_port==8080 (tests shadow_count & interleaved ordering) */
+            uint16_t dp = 8080;
+            rules[i].mode = SKIMG2_MODE_SHADOW;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &dp, 2); l += 2; memcpy(p + l, &dp, 2); l += 2;
+        } else if (i == 2) {
+            /* UID-only Nested AND(AND(FAMILY==4, PROTOCOL==6), DST_PORT==8080) */
+            uint16_t dp = 8080;
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 4;
+            p[l++] = SKIMG2_OP_PROTOCOL; p[l++] = 6;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &dp, 2); l += 2; memcpy(p + l, &dp, 2); l += 2;
+        } else if (i == 3) {
+            /* ANY-only OR containing L4: OR(DST_PORT==80, DST_PORT==443) */
+            uint16_t a = 80, b = 443;
+            p[l++] = SKIMG2_OP_OR; p[l++] = 2;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &a, 2); l += 2; memcpy(p + l, &a, 2); l += 2;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &b, 2); l += 2; memcpy(p + l, &b, 2); l += 2;
+        } else if (i == 4) {
+            /* Shared ANY+UID: AND(PROTOCOL==17, NOT(DST_PORT==53)) -> tests L4 inside NOT & ra==rb dedup */
+            uint16_t dp = 53;
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_PROTOCOL; p[l++] = 17;
+            p[l++] = SKIMG2_OP_NOT;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &dp, 2); l += 2; memcpy(p + l, &dp, 2); l += 2;
+        } else if (i == 5) {
+            /* ANY-only: DOMAIN_SET(999) (not in 1..66 -> UNKNOWN on 65-set overflow, FALSE otherwise) */
+            uint32_t sid = 999;
+            p[l++] = SKIMG2_OP_DOMAIN_SET; memcpy(p + l, &sid, 4); l += 4;
+        } else if (i == 6) {
+            /* UID-only: DOMAIN_SET(99) -> matches boundary keys including 1B & 253B */
+            uint32_t sid = 99;
+            p[l++] = SKIMG2_OP_DOMAIN_SET; memcpy(p + l, &sid, 4); l += 4;
+        } else if (i == 7) {
+            /* ANY-only: OP_PROTOCOL(0) */
+            p[l++] = SKIMG2_OP_PROTOCOL; p[l++] = 0;
+        } else if (i == 8) {
+            /* Shared ANY+UID: AND(FAMILY==6, DST_PORT==9000) */
+            uint16_t dp = 9000;
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 6;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &dp, 2); l += 2; memcpy(p + l, &dp, 2); l += 2;
+        } else {
+            /* Rule 9: ANY-only catch-all PRE ALLOW (must be deferred by rule 0 when family==0, or rule 5 on 65-set overflow!) */
+            p[l++] = SKIMG2_OP_TRUE;
+        }
+        rules[i].pred_len = (uint16_t)l;
+        poff += l;
+    }
+
+    size_t str_len = 0;
+    for (uint32_t i = 0; i < n_doms; ++i) str_len += strlen(dom_keys[i]);
+    uint32_t hdr_sz = 64, dir_sz = 9 * 32;
+    uint32_t off = hdr_sz + dir_sz;
+    uint32_t off_bind = off; off += (uint32_t)((n_binds * 24 + 7) & ~7U);
+    uint32_t off_rref = off; off += (uint32_t)((n_rrefs * 4 + 7) & ~7U);
+    uint32_t off_rule = off; off += (uint32_t)((n_rules * 40 + 7) & ~7U);
+    uint32_t off_act  = off; off += (uint32_t)((n_acts * 24 + 7) & ~7U);
+    uint32_t off_pred = off; off += (uint32_t)((poff + 7) & ~7U);
+    uint32_t off_dom  = off; off += (uint32_t)((n_doms * 16 + 7) & ~7U);
+    uint32_t off_str  = off; off += (uint32_t)((str_len + 7) & ~7U);
+    uint32_t off_svec = off; off += (uint32_t)((n_svecs * 8 + 7) & ~7U);
+    uint32_t off_sids = off; off += (uint32_t)((n_sids * 4 + 7) & ~7U);
+
+    uint8_t *buf = calloc(1, off);
+    assert(buf != NULL);
+    skimg2_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "SKIMG002", 8);
+    hdr.format_version = 2; hdr.section_count = 9;
+    hdr.generation = 88; hdr.revision = 1; hdr.total_bytes = off;
+    hdr.default_action_idx = 0;
+    memcpy(buf, &hdr, sizeof(hdr));
+    skimg_section_desc_t d[9] = {
+        { SKIMG2_SEC_BIND,       0, off_bind, n_binds * 24, n_binds, 24 },
+        { SKIMG2_SEC_RULE_REF,   0, off_rref, n_rrefs * 4,  n_rrefs,  4 },
+        { SKIMG2_SEC_RULE,       0, off_rule, n_rules * 40, n_rules, 40 },
+        { SKIMG2_SEC_ACTION,     0, off_act,  n_acts * 24,  n_acts,  24 },
+        { SKIMG2_SEC_PRED_BYTES, 0, off_pred, poff,         poff,     1 },
+        { SKIMG2_SEC_DOMAIN,     0, off_dom,  n_doms * 16,  n_doms,  16 },
+        { SKIMG2_SEC_STRINGS,    0, off_str,  (uint64_t)str_len, (uint32_t)str_len, 1 },
+        { SKIMG2_SEC_SET_VEC,    0, off_svec, n_svecs * 8,  n_svecs,  8 },
+        { SKIMG2_SEC_SET_IDS,    0, off_sids, n_sids * 4,   n_sids,   4 },
+    };
+    memcpy(buf + hdr_sz, d, sizeof(d));
+    skimg2_bind_t binds[2] = {
+        { SKIMG2_SUBJECT_ANY, 0, 0, 0, 7 },
+        { SKIMG2_SUBJECT_UID, 0, 1000, 7, 5 },
+    };
+    memcpy(buf + off_bind, binds, sizeof(binds));
+    memcpy(buf + off_rref, any_refs, sizeof(any_refs));
+    memcpy(buf + off_rref + sizeof(any_refs), uid_refs, sizeof(uid_refs));
+    memcpy(buf + off_rule, rules, sizeof(rules));
+    skimg2_action_t acts[3];
+    memset(acts, 0, sizeof(acts));
+    acts[0].access = SKIMG2_ACCESS_ALLOW;
+    acts[1].access = SKIMG2_ACCESS_DROP; acts[1].observe_tags = 0x55;
+    acts[2].access = SKIMG2_ACCESS_REJECT;
+    memcpy(buf + off_act, acts, sizeof(acts));
+    memcpy(buf + off_pred, preds, poff);
+    uint32_t soff = 0;
+    for (uint32_t i = 0; i < n_doms; ++i) {
+        uint16_t dl = (uint16_t)strlen(dom_keys[i]);
+        skimg2_domain_t de = { soff, dl, 0, dom_svecs[i], dom_svcs[i] };
+        memcpy(buf + off_dom + i * sizeof(de), &de, sizeof(de));
+        memcpy(buf + off_str + soff, dom_keys[i], dl);
+        soff += dl;
+    }
+    skimg2_set_vec_t svecs[3] = { {0, 33}, {33, 33}, {66, 1} };
+    uint32_t sids[67];
+    for (uint32_t i = 0; i < 66; ++i) sids[i] = i + 1;
+    sids[66] = 99;
+    memcpy(buf + off_svec, svecs, sizeof(svecs));
+    memcpy(buf + off_sids, sids, sizeof(sids));
+    reseal(buf, off);
+
+    char epath[256];
+    snprintf(epath, sizeof(epath), "/tmp/skimg2-edges-%d.bin", (int)getpid());
+    write_temp(epath, buf, off);
+    free(buf);
+    product_skimg2_handle_t *he = NULL;
+    product_skimg_error_t err = PRODUCT_SKIMG_OK;
+    assert(product_skimg2_map_path(epath, 0, &he, &err) == 1);
+
+    /* Case 1: Contradictory PRE ENFORCE rule 0 with family==0 MUST defer lower-rank rule 9! */
+    product_skimg2_packet_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.subject_count = 2;
+    pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+    pkt.subjects[1] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_UID, 1000 };
+    pkt.position = SKIMG2_POS_PRE;
+    pkt.family = 0; pkt.protocol = 6; pkt.ports_available = 1; pkt.dst_port = 12345;
+    pkt.domain_available = 1; pkt.domain = "miss.test"; pkt.domain_len = 9;
+    product_skimg2_eval_result_t r;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 0 && r.deferred_to_post == 1 && r.evaluated_rules == 10);
+    assert_eval_parity(he, &pkt, "contradictory-pre-unknown-defer");
+
+    /* Case 2: Same packet with family==4 -> rule 0 is FALSE, rule 9 ALLOW wins! */
+    pkt.family = 4;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 5009 && r.deferred_to_post == 0 && r.evaluated_rules == 10);
+    assert_eval_parity(he, &pkt, "contradictory-pre-known-pass");
+
+    /* Case 3: Interleaved shadow rule 1 (ANY) + nested-AND rule 2 (UID) on dst_port==8080 */
+    pkt.dst_port = 8080;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 5002 && r.shadow_count == 1 &&
+           r.shadow_rule_id == 5001 && r.evaluated_rules == 3);
+    assert_eval_parity(he, &pkt, "interleaved-shadow-and-nested-and");
+
+    /* Case 4: OR(dst_port==80, 443) matches BOTH 80 and 443 (never falsely fast-rejected!) */
+    pkt.dst_port = 443;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 5003 && r.evaluated_rules == 4);
+    assert_eval_parity(he, &pkt, "or-l4-443");
+
+    /* Case 5: NOT(dst_port==53) inside shared rule 4 (deduped ra==rb -> evaluated_rules==5!) */
+    pkt.protocol = 17; pkt.dst_port = 5353;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 5004 && r.evaluated_rules == 5);
+    assert_eval_parity(he, &pkt, "not-l4-match-dedup");
+    pkt.dst_port = 53;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 5009 && r.evaluated_rules == 10);
+    assert_eval_parity(he, &pkt, "not-l4-exclude");
+
+    /* Case 6: 65-set overflow on "sub.ovf.com" -> rule 5 DOMAIN_SET(999) returns UNKNOWN -> defers rule 9! */
+    pkt.protocol = 6; pkt.dst_port = 12345;
+    pkt.domain = "sub.ovf.com"; pkt.domain_len = strlen(pkt.domain);
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 0 && r.deferred_to_post == 1 && r.service_id == 6);
+    assert_eval_parity(he, &pkt, "set-overflow-65-defer");
+
+    /* Case 7: Domain bucket boundaries including '-', '.', '0', '_', 'a', 'z', 1B & 253B max key! */
+    /* Build forward domain corresponding to 253-byte reversed key `long_dom` */
+    char long_fwd[254];
+    {
+        size_t pos = 0, end = 253;
+        for (;;) {
+            size_t st = end;
+            while (st && long_dom[st - 1] != '.') --st;
+            if (pos) long_fwd[pos++] = '.';
+            memcpy(long_fwd + pos, long_dom + st, end - st);
+            pos += end - st;
+            if (!st) break;
+            end = st - 1;
+        }
+        long_fwd[pos] = '\0';
+        assert(pos == 253);
+    }
+    const char *bound_doms[5] = { "0", "0-a.0", "_a", "a", long_fwd };
+    const uint32_t bound_svcs[5] = { 1, 2, 3, 4, 7 };
+    for (int k = 0; k < 5; ++k) {
+        pkt.domain = bound_doms[k]; pkt.domain_len = strlen(bound_doms[k]);
+        product_skimg2_eval(he, &pkt, &r);
+        assert(r.matched == 1 && r.rule_id == 5006 && r.service_id == bound_svcs[k]);
+        assert_eval_parity(he, &pkt, "domain-bucket-boundary");
+    }
+
+    product_skimg2_release(he);
+    unlink(epath);
+
+    /* Part B: 8193 rules (> SKIMG2_MAX_FAST_RULES=8192) -> graceful unindexed fallback! */
+    const uint32_t big_n = 8193;
+    uint32_t bp_off = 0;
+    uint8_t big_pred[5]; /* rule 8192 has DOMAIN_SET(77) */
+    big_pred[0] = SKIMG2_OP_DOMAIN_SET;
+    uint32_t bsid = 77;
+    memcpy(big_pred + 1, &bsid, 4);
+    uint32_t b_hdr = 64, b_dir = 5 * 32;
+    uint32_t boff = b_hdr + b_dir;
+    uint32_t b_bind = boff; boff += 24;
+    uint32_t b_rref = boff; boff += (uint32_t)((big_n * 4 + 7) & ~7U);
+    uint32_t b_rule = boff; boff += (uint32_t)((big_n * 40 + 7) & ~7U);
+    uint32_t b_act  = boff; boff += 24;
+    uint32_t b_pred = boff; boff += 8;
+    uint8_t *bb = calloc(1, boff);
+    assert(bb != NULL);
+    skimg2_header_t bh;
+    memset(&bh, 0, sizeof(bh));
+    memcpy(bh.magic, "SKIMG002", 8);
+    bh.format_version = 2; bh.section_count = 5;
+    bh.generation = 89; bh.revision = 1; bh.total_bytes = boff;
+    bh.default_action_idx = 0;
+    memcpy(bb, &bh, sizeof(bh));
+    skimg_section_desc_t bd[5] = {
+        { SKIMG2_SEC_BIND,       0, b_bind, 24,        1,     24 },
+        { SKIMG2_SEC_RULE_REF,   0, b_rref, big_n * 4, big_n,  4 },
+        { SKIMG2_SEC_RULE,       0, b_rule, big_n * 40, big_n, 40 },
+        { SKIMG2_SEC_ACTION,     0, b_act,  24,        1,     24 },
+        { SKIMG2_SEC_PRED_BYTES, 0, b_pred, 5,         5,      1 },
+    };
+    memcpy(bb + b_hdr, bd, sizeof(bd));
+    skimg2_bind_t bbind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, big_n };
+    memcpy(bb + b_bind, &bbind, sizeof(bbind));
+    uint32_t *brrefs = (uint32_t *)(bb + b_rref);
+    skimg2_rule_t *brules = (skimg2_rule_t *)(bb + b_rule);
+    for (uint32_t i = 0; i < big_n; ++i) {
+        brrefs[i] = i;
+        brules[i].rule_id = i + 1;
+        brules[i].winner_rank = i + 1;
+        brules[i].action_idx = 0;
+        brules[i].position = (i == big_n - 1) ? SKIMG2_POS_POST : SKIMG2_POS_PRE;
+        brules[i].mode = SKIMG2_MODE_ENFORCE;
+        brules[i].pred_off = bp_off;
+        brules[i].pred_len = (i == big_n - 1) ? 5 : 0;
+        if (i == big_n - 1) bp_off += 5;
+    }
+    skimg2_action_t bact;
+    memset(&bact, 0, sizeof(bact));
+    bact.access = SKIMG2_ACCESS_DROP;
+    memcpy(bb + b_act, &bact, sizeof(bact));
+    memcpy(bb + b_pred, big_pred, 5);
+    reseal(bb, boff);
+
+    snprintf(epath, sizeof(epath), "/tmp/skimg2-8193-%d.bin", (int)getpid());
+    write_temp(epath, bb, boff);
+    free(bb);
+    product_skimg2_handle_t *hbig = NULL;
+    assert(product_skimg2_map_path(epath, 0, &hbig, &err) == 1);
+    assert(product_skimg2_rule_count(hbig) == big_n);
+    assert(product_skimg2_rule_uses_domain(hbig, 0) == 0);
+    assert(product_skimg2_rule_uses_domain(hbig, big_n - 1) == 1);
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.subject_count = 1;
+    pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+    pkt.position = SKIMG2_POS_POST;
+    pkt.domain_available = 1; pkt.domain = "x.test"; pkt.domain_len = 6;
+    assert_eval_parity(hbig, &pkt, "8193-rules-fallback");
+    product_skimg2_release(hbig);
+    unlink(epath);
+    printf("deterministic_cut1b1_edges: PASS (interleaved, PRE-defer, OR/NOT-L4, 1B/253B, 65-set-ovf, 8193-fallback)\n");
+}
+
 /* Build a multi-rule, multi-predicate synthetic SKIMG002 exercising every
  * Cut 1b-1 acceleration seam: Kleene 3-valued UNKNOWNs, contradictory AND
  * conjuncts, OP_PROTOCOL(0), OR/NOT, SHADOW + PRE->POST deferral, underscore
@@ -291,18 +637,18 @@ static void test_indexed_differential_fuzz(const product_skimg2_handle_t *heavy_
     const uint32_t n_sids = 3;
     const uint32_t n_ip4 = 4;
     const uint32_t n_ip6 = 3;
-    /* Sorted reversed domain keys (strict ASCII order):
+    /* Sorted reversed-label domain keys (strict ASCII order):
      * 0: "a" (1-byte TLD)
-     * 1: "apra.revloser.snd_" (_dns.resolver.arpa, exact)
-     * 2: "moc.elpmaxe" (example.com, suffix)
-     * 3: "moc.elpmaxe.bus" (sub.example.com, exact)
-     * 4: "tset.dekcolb" (blocked.test, suffix) */
+     * 1: "arpa.resolver._dns" (_dns.resolver.arpa, exact)
+     * 2: "com.example" (example.com, suffix)
+     * 3: "com.example.sub" (sub.example.com, exact)
+     * 4: "test.blocked" (blocked.test, suffix) */
     const char *dom_keys[5] = {
         "a",
-        "apra.revloser.snd_",
-        "moc.elpmaxe",
-        "moc.elpmaxe.bus",
-        "tset.dekcolb"
+        "arpa.resolver._dns",
+        "com.example",
+        "com.example.sub",
+        "test.blocked"
     };
     const uint16_t dom_flags[5] = { 0, SKIMG2_DOMAIN_FLAG_EXACT, 0, SKIMG2_DOMAIN_FLAG_EXACT, 0 };
     const uint32_t dom_svecs[5] = { 0, 1, 0, 1, 2 };
@@ -553,41 +899,104 @@ static void test_indexed_differential_fuzz(const product_skimg2_handle_t *heavy_
     printf("indexed_diff_fuzz_synthetic: 5000/5000 EXACT MATCH (516 rules)\n");
 
     if (heavy_h) {
+        static const char *tlds[4] = { "com", "net", "org", "io" };
         uint64_t hrng = 0x9876543210abcdefULL;
+        uint32_t dom_hits = 0, ip4_hits = 0, ip6_hits = 0;
         for (int i = 0; i < 4096; ++i) {
             uint64_t r = diff_rng(&hrng);
-            char dombuf[64];
-            snprintf(dombuf, sizeof(dombuf), "h%u.sub%u.d%06u.test",
-                     (unsigned)(r & 31), (unsigned)((r >> 5) & 63),
-                     (unsigned)((r >> 12) % 600000));
+            char dombuf[96];
+            /* Half positive (in-table exact + subdomain suffix matching skimg2_tool gen-heavy),
+             * half near-miss negatives! */
+            if ((i & 1) == 0) {
+                uint32_t idx = 3U + (uint32_t)((r >> 12) % 299997U);
+                if (i & 2) {
+                    snprintf(dombuf, sizeof(dombuf), "sub.h%u.b%u.cat%u.%s",
+                             idx, idx % 1024U, idx % 64U, tlds[idx & 3U]);
+                } else {
+                    snprintf(dombuf, sizeof(dombuf), "h%u.b%u.cat%u.%s",
+                             idx, idx % 1024U, idx % 64U, tlds[idx & 3U]);
+                }
+            } else {
+                uint32_t idx = 300003U + (uint32_t)((r >> 12) % 200000U);
+                snprintf(dombuf, sizeof(dombuf), "h%u.b%u.cat%u.%s",
+                         idx, idx % 1024U, idx % 64U, tlds[idx & 3U]);
+            }
             product_skimg2_packet_t pkt;
             memset(&pkt, 0, sizeof(pkt));
             pkt.subject_count = 2;
             pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
             pkt.subjects[1] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_UID, 1000 + (r % 16) };
-            pkt.family = (r & 1) ? 4 : 6;
+            pkt.family = (i & 4) ? 6 : 4;
             pkt.protocol = (r & 2) ? 6 : 17;
             pkt.direction = (uint8_t)(1 + ((r >> 2) % 3));
             pkt.position = (uint8_t)((r >> 4) % 3);
             pkt.ports_available = 1;
             pkt.src_port = (uint16_t)(40000 + (r & 1023));
             pkt.dst_port = (uint16_t)((r & 8) ? 18080 : (40000 + ((r >> 10) & 255)));
-            pkt.skip_metadata = (uint8_t)((r >> 6) & 1);
-            pkt.domain_available = (uint8_t)((r >> 7) & 1);
+            pkt.skip_metadata = 0; /* verify full service_id & geo_or_tag hits too */
+            pkt.domain_available = 1;
             pkt.domain = dombuf;
             pkt.domain_len = strlen(dombuf);
             if (pkt.family == 4) {
+                if ((i & 1) == 0) {
+                    /* Bulk /16 (11..50.x) or /24 (60..61.x.y) positive CIDRs */
+                    if (r & 16) {
+                        uint32_t k = 1U + (uint32_t)((r >> 20) % 9999U);
+                        pkt.dst_addr[0] = (uint8_t)(11U + (k / 256U));
+                        pkt.dst_addr[1] = (uint8_t)(k % 256U);
+                        pkt.dst_addr[2] = (uint8_t)(r >> 36);
+                        pkt.dst_addr[3] = (uint8_t)(r >> 44);
+                    } else {
+                        uint32_t k = (uint32_t)((r >> 20) % 69998U);
+                        pkt.dst_addr[0] = (uint8_t)(60U + (k >> 16));
+                        pkt.dst_addr[1] = (uint8_t)((k >> 8) & 0xffU);
+                        pkt.dst_addr[2] = (uint8_t)(k & 0xffU);
+                        pkt.dst_addr[3] = (uint8_t)(r >> 44);
+                    }
+                } else {
+                    pkt.dst_addr[0] = 198; pkt.dst_addr[1] = 51;
+                    pkt.dst_addr[2] = (uint8_t)(r >> 20); pkt.dst_addr[3] = (uint8_t)(r >> 28);
+                }
                 pkt.src_addr[0] = 10; pkt.src_addr[1] = 252;
-                pkt.src_addr[2] = (uint8_t)(r >> 20); pkt.src_addr[3] = (uint8_t)(r >> 28);
-                pkt.dst_addr[0] = 10; pkt.dst_addr[1] = 252;
-                pkt.dst_addr[2] = 0; pkt.dst_addr[3] = (uint8_t)(128 + ((r >> 36) & 63));
+                pkt.src_addr[2] = 0; pkt.src_addr[3] = (uint8_t)(128 + ((r >> 32) & 63));
             } else {
-                pkt.src_addr[0] = 0x20; pkt.src_addr[1] = 0x01; pkt.src_addr[15] = (uint8_t)(r >> 20);
-                pkt.dst_addr[0] = 0x20; pkt.dst_addr[1] = 0x01; pkt.dst_addr[15] = (uint8_t)(r >> 28);
+                pkt.src_addr[0] = 0x20; pkt.src_addr[1] = 0x01;
+                pkt.src_addr[2] = 0x0d; pkt.src_addr[3] = 0xb8;
+                pkt.dst_addr[0] = 0x20; pkt.dst_addr[1] = 0x01;
+                pkt.dst_addr[2] = 0x0d; pkt.dst_addr[3] = 0xb8;
+                if ((i & 1) == 0) {
+                    if (r & 16) {
+                        uint32_t idx6 = (uint32_t)((r >> 20) % 4000U);
+                        pkt.dst_addr[4] = (uint8_t)((idx6 >> 8) & 0xffU);
+                        pkt.dst_addr[5] = (uint8_t)(idx6 & 0xffU);
+                        pkt.dst_addr[15] = (uint8_t)(r >> 40);
+                    } else {
+                        uint32_t k6 = (uint32_t)((r >> 20) % 16000U);
+                        pkt.dst_addr[4] = (uint8_t)(0x80U | (k6 >> 16));
+                        pkt.dst_addr[5] = (uint8_t)((k6 >> 8) & 0xffU);
+                        pkt.dst_addr[6] = (uint8_t)(k6 & 0xffU);
+                        pkt.dst_addr[15] = (uint8_t)(r >> 40);
+                    }
+                } else {
+                    pkt.dst_addr[4] = 0x7f; pkt.dst_addr[5] = 0xff;
+                    pkt.dst_addr[15] = (uint8_t)(r >> 40);
+                }
             }
             assert_eval_parity(heavy_h, &pkt, "heavy-5k-300k-100k");
+            product_skimg2_eval_result_t check_r;
+            product_skimg2_eval(heavy_h, &pkt, &check_r);
+            if (check_r.service_id != 0) dom_hits++;
+            if (pkt.family == 4 && check_r.dst_geo_or_tag != 0) ip4_hits++;
+            if (pkt.family == 6 && check_r.dst_geo_or_tag != 0) ip6_hits++;
+            /* Also cross-check skip_metadata=1 decision parity */
+            pkt.skip_metadata = 1;
+            assert_eval_parity(heavy_h, &pkt, "heavy-5k-300k-100k-skipmeta");
         }
-        printf("indexed_diff_fuzz_heavy: 4096/4096 EXACT MATCH\n");
+        assert(dom_hits >= 1500);
+        assert(ip4_hits >= 800);
+        assert(ip6_hits >= 800);
+        printf("indexed_diff_fuzz_heavy: 4096/4096 EXACT MATCH (pos hits: dom=%u ip4=%u ip6=%u)\n",
+               dom_hits, ip4_hits, ip6_hits);
     }
 }
 
@@ -637,6 +1046,7 @@ int main(int argc, char **argv) {
         /* 2. Differential zero-diff check against Rust scalar oracle */
         check_oracle_tsv(h1, oracle_path);
     }
+    test_deterministic_cut1b1_edges();
     test_indexed_differential_fuzz(synthetic ? NULL : h1);
 
     /* 3. Negative / tamper tests */

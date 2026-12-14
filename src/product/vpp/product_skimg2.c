@@ -1486,16 +1486,39 @@ static uint32_t collect_ip4_sets_ex(const product_skimg2_handle_t *h,
     if (!t.count) return 0;
     const skimg2_ip4_t *rows = (const skimg2_ip4_t *)t.base;
     const skimg2_prefix_index_t *idx = &h->v4;
-    uint32_t addr_be = load_be32(addr);
     uint32_t out_count = 0;
     uint16_t geo = 0;
     uint32_t end = t.count;
+    if (!use_index) {
+        uint8_t key[4];
+        memcpy(key, addr, 4);
+        for (uint32_t g = idx->count; g; --g) {
+            uint32_t lo = idx->starts[g - 1], hi = end;
+            end = lo;
+            uint8_t prefix = rows[lo].prefix_len;
+            mask_ip(key, 4, prefix);
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) >> 1;
+                int cmp = memcmp(rows[mid].net, key, 4);
+                if (cmp == 0) {
+                    append_set_vec(h, rows[mid].set_vec_idx, sets, &out_count, overflow_out);
+                    if (geo == 0) geo = rows[mid].geo_or_tag;
+                    break;
+                }
+                if (cmp < 0) lo = mid + 1;
+                else hi = mid;
+            }
+        }
+        if (geo_out) *geo_out = geo;
+        return out_count;
+    }
+    uint32_t addr_be = load_be32(addr);
     for (uint32_t g = idx->count; g; --g) {
         uint32_t lo = idx->starts[g - 1], hi = end;
         end = lo;
         uint8_t prefix = rows[lo].prefix_len;
         uint32_t key_be = mask_be32(addr_be, prefix);
-        if (use_index && !bloom_maybe_has(&h->aux.ip4_bloom, hash_ip4_prefix(key_be, prefix)))
+        if (!bloom_maybe_has(&h->aux.ip4_bloom, hash_ip4_prefix(key_be, prefix)))
             continue;
         while (lo < hi) {
             uint32_t mid = (lo + hi) >> 1;
@@ -1823,16 +1846,23 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
     ctx.dom_loaded = 0; ctx.src_loaded = 0; ctx.dst_loaded = 0;
     ctx.use_index = (uint8_t)(use_index != 0);
 
-    /* Populate optional metadata only when caller requests it AND the image
-     * actually carries non-zero metadata in the corresponding table; otherwise
-     * keep all 300k-domain / 100k-CIDR lookups strictly lazy on predicate hit. */
-    if (!pkt->skip_metadata) {
-        if ((!use_index || h->aux.has_domain_service_id) &&
+    /* Unindexed scalar oracle always eagerly evaluates domain/IP tables.
+     * Indexed evaluator skips metadata lookups unless caller needs them AND
+     * the image carries non-zero metadata; predicates still trigger lazy load. */
+    if (!use_index) {
+        if (pkt->domain_available && pkt->domain && pkt->domain_len)
+            ensure_dom_sets(&ctx);
+        if (pkt->family == 4 || pkt->family == 6) {
+            ensure_src_ip_sets(&ctx);
+            ensure_dst_ip_sets(&ctx);
+        }
+    } else if (!pkt->skip_metadata) {
+        if (h->aux.has_domain_service_id &&
             pkt->domain_available && pkt->domain && pkt->domain_len) {
             ensure_dom_sets(&ctx);
         }
-        if ((pkt->family == 4 && (!use_index || h->aux.has_ip4_geo_tag)) ||
-            (pkt->family == 6 && (!use_index || h->aux.has_ip6_geo_tag))) {
+        if ((pkt->family == 4 && h->aux.has_ip4_geo_tag) ||
+            (pkt->family == 6 && h->aux.has_ip6_geo_tag)) {
             ensure_src_ip_sets(&ctx);
             ensure_dst_ip_sets(&ctx);
         }
@@ -1861,12 +1891,10 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
 
     for (;;) {
         uint32_t min_ridx;
-        if (n_curs == 0) {
-            break;
-        } else if (n_curs == 1) {
+        if (use_index && n_curs == 1) {
             if (curs[0] >= ends[0]) break;
             min_ridx = refs[curs[0]++];
-        } else if (n_curs == 2) {
+        } else if (use_index && n_curs == 2) {
             int a_ok = curs[0] < ends[0];
             int b_ok = curs[1] < ends[1];
             if (!a_ok && !b_ok) break;
