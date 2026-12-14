@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod verify;
+pub mod v2;
 pub use verify::{verify_skimg, Skimg};
 #[cfg(test)]
 mod tests;
