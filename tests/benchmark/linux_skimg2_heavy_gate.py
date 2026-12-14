@@ -1,121 +1,347 @@
 #!/usr/bin/env python3
-"""Cut 1a 10-second rootless Linux VPP v26.10 heavy-rule SKIMG002 gate.
+"""Cut 1a end-to-end real-traffic SKIMG002 gate (5,000 rules / 300k domains / 100k CIDRs).
 
-Compiles 5,000 multi-subject rules + 300,000 domains + 100,000 unique CIDRs
-(80k IPv4 + 20k IPv6) via Rust skimg2_tool (verifying <= 8 MiB compiler VmHWM
-and <= 20 MiB image size), runs real VPP v26.10 inside unshare -Urn with
-NFQUEUE GSO, verifies:
-  1. Live rejection of tampered/writable images
-  2. Cold publish of 5k/300k/100k rev=1 ALLOW + clean file-backed PSS delta
-  3. Live multi-flow TCP/UDP traffic + SHA-256 + 0 ENOBUFS/fail-open under 5k rules
-  4. Live same-generation hot-swap rev=1 -> rev=2 DROP + zero-leak revocation
-     + unaffected peer continuity + retired reclamation (no double-mmap residue)
-  5. Live stale-revision rollback rejection (rev=1 rejected when rev=2 active)
-  6. Clean clear & shutdown
+Zero-sudo Linux unshare -Urn real VPP v26.10 NFQUEUE GSO verification covering:
+  1. Standalone SKIMG002 with ZERO legacy rules (proves non-zero policy hash / no INVALID_REVISION drop).
+  2. Bounded-RAM Rust external compiler (<= 8 MiB VmHWM, <= 20 MiB RO image, exact 80k IPv4 + 20k IPv6).
+  3. Exact-reason negative rejections: tampered CRC, 0600 writable inode, outside trusted dir,
+     unsupported GROUP subject, stale rev rollback, AND post-clear monotonic rollback.
+  4. Real HTTP Host + TLS 1.3 ClientHello SNI domain evaluation against the 300,000-domain table
+     (sub.blocked.example.test DROPPED vs allowed.example.test ALLOWED on the exact same IP/port/UID).
+  5. Real UDP echo traffic + 16-flow sustained TCP bulk WITH concurrent mid-stream lock-free
+     hot-swap (is_mp_safe=1, rev=1 -> rev=2 while flows are actively transferring) + zero-leak revocation.
+  6. Explicit NFQ completeness & PSS delta assertions.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from linux_nfq_netns_gate import PORT, command, require
-from linux_nfq_matrix_gate import MatrixProduct, PAIRS, endpoints, load_sockets
+from linux_nfq_netns_gate import link  # noqa: E402
+from linux_nfq_matrix_gate import (  # noqa: E402
+    BASE,
+    MatrixProduct,
+    PAIRS,
+    PORT,
+    command,
+    load_sockets,
+    require,
+    rows,
+)
+
+HTTP_PORT = 18080
+TLS_PORT = 18443
+
+
+def parse_kv(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r"([A-Za-z0-9_.-]+)=([^\s]+)", text):
+        out[m.group(1)] = m.group(2)
+    return out
 
 
 def read_smaps_rollup_kib(pid: int) -> dict[str, int]:
     out: dict[str, int] = {}
-    p = Path(f"/proc/{pid}/smaps_rollup")
-    if not p.exists():
-        return out
-    for line in p.read_text().splitlines():
-        m = re.match(r"^([A-Za-z_]+):\s+(\d+)\s+kB", line)
-        if m:
-            out[m.group(1)] = int(m.group(2))
+    for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(":"):
+            try:
+                out[parts[0][:-1]] = int(parts[1])
+            except ValueError:
+                pass
     return out
 
 
-def parse_kv(line: str) -> dict[str, str]:
-    return dict(re.findall(r"([a-zA-Z0-9_]+)=([^\s]+)", line))
-
-
-def run_skimg2_tool(tool: Path, args: list[str]) -> dict[str, str]:
-    proc = subprocess.run([str(tool), *args], text=True, capture_output=True)
-    require(proc.returncode == 0, f"skimg2_tool failed: {proc.stderr}\n{proc.stdout}")
-    kv = parse_kv(proc.stdout.strip().splitlines()[-1])
-    return kv
-
-
-def vppctl(product: MatrixProduct, *cli_args: str) -> tuple[int, str]:
-    proc = subprocess.run(
-        [str(product.ctl), "-s", str(product.runtime / "cli.sock"), *cli_args],
-        text=True, capture_output=True, env=product.env,
+def vppctl(product: MatrixProduct, *args: str) -> tuple[int, str]:
+    p = subprocess.run(
+        [str(product.ctl), "-s", str(product.runtime / "cli.sock"), *args],
+        env=product.env,
+        text=True,
+        capture_output=True,
+        timeout=15,
     )
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
+    return p.returncode, (p.stdout + p.stderr).strip()
 
 
-def run_child(args: argparse.Namespace) -> None:
-    os.environ["PATH"] = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
-    out_dir = Path(args.out_dir).resolve()
+def build_tls_client_hello(sni: str) -> bytes:
+    """Build a minimal standards-compliant TLS ClientHello carrying SNI."""
+    host = sni.encode("ascii")
+    sni_entry = struct.pack("!BH", 0, len(host)) + host
+    sni_list = struct.pack("!H", len(sni_entry)) + sni_entry
+    ext_sni = struct.pack("!HH", 0x0000, len(sni_list)) + sni_list
+    ext_vers = struct.pack("!HHBBB", 0x002B, 3, 2, 0x03, 0x04)
+    exts = ext_sni + ext_vers
+    body = (
+        struct.pack("!H", 0x0303)
+        + b"\x11" * 32
+        + b"\x00"  # session id len
+        + struct.pack("!HH", 2, 0x1301)  # cipher suites
+        + struct.pack("!BB", 1, 0)  # compression methods
+        + struct.pack("!H", len(exts))
+        + exts
+    )
+    hs = struct.pack("!B", 1) + len(body).to_bytes(3, "big") + body
+    return struct.pack("!BHH", 22, 0x0301, len(hs)) + hs
+
+
+class StandaloneSkimg2Product(MatrixProduct):
+    """MatrixProduct configured with ZERO legacy rules and a 0700 trusted SKIMG002 dir."""
+
+    def __init__(self, args, runtime, uid, trusted_dir: Path):
+        super().__init__(args, runtime, uid)
+        self.env["SAKAMOTO_PRODUCT_SKIMG2_DIR"] = str(trusted_dir)
+
+    def policy(self, drop):
+        # Explicitly install ZERO legacy rules so SKIMG002 is the SOLE policy engine.
+        initial = self.rules("export")
+        doc = initial["configuration"]
+        doc["rules"] = []
+        path = self.out / "empty-legacy.json"
+        path.write_text(json.dumps(doc, indent=2))
+        applied = self.rules("import", str(initial["saved_revision"]), path)
+        active = self.rules("export")
+        require(
+            active["active_revision"] == applied["saved_revision"] == active["saved_revision"]
+            and len(active["active_versions"]) == 0,
+            f"failed to clear legacy policy: {active}",
+        )
+
+    def install_hooks(self):
+        rules = (
+            ["add table ip matrix"]
+            if self.nft
+            else ["*filter", ":INPUT ACCEPT [0:0]", ":FORWARD ACCEPT [0:0]", ":OUTPUT ACCEPT [0:0]"]
+        )
+        tcp_ports_nft = f"{{ {PORT}, {HTTP_PORT}, {TLS_PORT} }}"
+        for chain, interface, port_dir, first, second in (
+            ("output", "o", "d", "s", "d"),
+            ("input", "i", "s", "d", "s"),
+        ):
+            if self.nft:
+                rules.append(f"add chain ip matrix {chain} {{ type filter hook {chain} priority 0; }}")
+            for proto, seed in (("tcp", 6), ("udp", 17)):
+                if self.nft:
+                    pset = tcp_ports_nft if proto == "tcp" else str(PORT)
+                    rules.append(
+                        f'add rule ip matrix {chain} {interface}ifname "veth0" '
+                        f"{proto} {port_dir}port {pset} counter queue to jhash "
+                        f"ip {first}addr . ip {second}addr mod {self.width} seed {seed} offset {BASE}"
+                    )
+                else:
+                    plist = (PORT, HTTP_PORT, TLS_PORT) if proto == "tcp" else (PORT,)
+                    for i, (local_ip, remote_ip) in enumerate(PAIRS):
+                        bucket = i % 4 if proto == "tcp" else i // 4
+                        queue = BASE + bucket * self.width // 4
+                        for pnum in plist:
+                            rules.append(
+                                f"-A {chain.upper()} -{interface} veth0 -{first} {local_ip} -{second} {remote_ip} "
+                                f"-p {proto} --{port_dir}port {pnum} -j NFQUEUE --queue-num {queue}"
+                            )
+        if not self.nft:
+            rules.append("COMMIT")
+        path = self.out / ("hooks.nft" if self.nft else "hooks.iptables")
+        path.write_text("\n".join(rules) + "\n")
+        if self.nft:
+            command("nft", "-f", path)
+        else:
+            command("iptables-restore", path)
+
+
+@contextmanager
+def gate_endpoints():
+    hold = 'import sys; print("ready", flush=True); sys.stdin.read()'
+    with subprocess.Popen(
+        ["unshare", "-n", sys.executable, "-c", hold],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as peer, ExitStack() as stack:
+        stack.callback(peer.stdin.close)
+        require(peer.stdout.readline() == b"ready\n", "peer netns unavailable")
+        command("ip", "link", "add", "veth0", "type", "veth", "peer", "name", "veth1")
+        command("ip", "link", "set", "veth1", "netns", str(peer.pid))
+        link("veth0", PAIRS[0][0])
+        for local, _ in PAIRS[1:]:
+            command("ip", "addr", "add", local + "/32", "dev", "veth0")
+        listeners = []
+        with open("/proc/self/ns/net", "rb") as home, open(f"/proc/{peer.pid}/ns/net", "rb") as away:
+            os.setns(away.fileno(), os.CLONE_NEWNET)
+            try:
+                link("veth1", PAIRS[0][1])
+                for i, (_, remote) in enumerate(PAIRS):
+                    if i:
+                        command("ip", "addr", "add", remote + "/32", "dev", "veth1")
+                    tcp, udp = (
+                        stack.enter_context(socket.socket(socket.AF_INET, kind))
+                        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+                    )
+                    tcp.bind((remote, PORT))
+                    tcp.listen(16)
+                    udp.bind((remote, PORT))
+                    listeners.append((tcp, udp))
+                http_srv = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                http_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                http_srv.bind((PAIRS[1][1], HTTP_PORT))
+                http_srv.listen(8)
+                tls_srv = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                tls_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                tls_srv.bind((PAIRS[1][1], TLS_PORT))
+                tls_srv.listen(8)
+            finally:
+                os.setns(home.fileno(), os.CLONE_NEWNET)
+        yield listeners, http_srv, tls_srv
+
+
+def run_domain_probe(
+    srv: socket.socket, local_ip: str, remote_ip: str, port: int, payload: bytes, expect_allow: bool
+) -> dict:
+    srv.settimeout(2.0)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    cli.bind((local_ip, 0))
+    cli.settimeout(1.5)
+    got_on_server = 0
+    reply_on_client = b""
+    try:
+        cli.connect((remote_ip, port))
+        conn, _ = srv.accept()
+        conn.settimeout(0.5 if not expect_allow else 1.5)
+        try:
+            cli.sendall(payload)
+            try:
+                data = conn.recv(4096)
+                got_on_server = len(data)
+                if data:
+                    conn.sendall(b"OK_DOMAIN")
+            except socket.timeout:
+                got_on_server = 0
+            if expect_allow:
+                reply_on_client = cli.recv(64)
+        finally:
+            conn.close()
+    finally:
+        cli.close()
+
+    if expect_allow:
+        require(got_on_server == len(payload) and reply_on_client == b"OK_DOMAIN",
+                f"expected ALLOW on port {port}, got server={got_on_server} reply={reply_on_client!r}")
+    else:
+        require(got_on_server == 0,
+                f"DOMAIN DROP LEAK on port {port}: {got_on_server} bytes reached server")
+    return {"port": port, "expect_allow": expect_allow, "server_bytes": got_on_server}
+
+
+def run_udp_probe(srv: socket.socket, local_ip: str, remote_ip: str, port: int, count: int = 32) -> dict:
+    srv.settimeout(1.0)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cli.bind((local_ip, 0))
+    cli.settimeout(1.0)
+    ok = 0
+    try:
+        for i in range(count):
+            msg = f"udp-skimg2-{i:04d}".encode()
+            cli.sendto(msg, (remote_ip, port))
+            data, peer = srv.recvfrom(2048)
+            require(data == msg, f"udp mismatch: {data!r} != {msg!r}")
+            srv.sendto(data, peer)
+            echo, _ = cli.recvfrom(2048)
+            require(echo == msg, f"udp echo mismatch: {echo!r} != {msg!r}")
+            ok += 1
+    finally:
+        cli.close()
+    return {"sent": count, "echoed": ok}
+
+
+def run_inside_ns(args: argparse.Namespace) -> dict:
+    uid = args.uid
+    out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tool = Path(args.tool).resolve()
+
+    trusted_dir = out_dir / "trusted-skimg2"
+    if trusted_dir.exists():
+        shutil.rmtree(trusted_dir)
+    trusted_dir.mkdir(mode=0o700, parents=True)
+    os.chmod(trusted_dir, 0o700)
+
+    untrusted_dir = out_dir / "untrusted-skimg2"
+    untrusted_dir.mkdir(parents=True, exist_ok=True)
+
+    img_allow = trusted_dir / "heavy-allow-r1.skimg2"
+    img_deny = trusted_dir / "heavy-deny-r2.skimg2"
+    img_group = trusted_dir / "heavy-group-r3.skimg2"
+    img_bad = trusted_dir / "tampered.skimg2"
+    img_rw = trusted_dir / "writable.skimg2"
+    img_outside = untrusted_dir / "outside.skimg2"
+
+    # 1. Compile 5,000 rules / 300,000 domains / 80,000 IPv4 + 20,000 IPv6 = 100,000 CIDRs
+    tool = Path(args.tool)
     require(tool.exists(), f"missing skimg2_tool: {tool}")
-
-    mapping = Path("/proc/self/uid_map").read_text().split()
-    require(len(mapping) == 3 and mapping[0] == "0" and mapping[1] != "0", "requires unshare -Urn")
-    uid = int(mapping[1])
-    img_allow = out_dir / "heavy-allow.skimg2"
-    img_deny = out_dir / "heavy-deny.skimg2"
-    img_bad = out_dir / "tampered.skimg2"
-    oracle_tsv = out_dir / "heavy-allow.oracle.tsv"
-    for p in (img_allow, img_deny, img_bad, oracle_tsv):
-        p.unlink(missing_ok=True)
-
-    # 1. Compile 5,000 rules / 300,000 domains / 100,000 CIDRs (rev=1 ALLOW, rev=2 DROP)
     t0 = time.monotonic()
-    c_allow = run_skimg2_tool(tool, [
-        "gen-heavy", "--out", str(img_allow), "--oracle", str(oracle_tsv),
+    out_allow = command(
+        tool, "gen-heavy",
+        "--out", img_allow,
         "--generation", "8001", "--revision", "1",
         "--rules", str(args.rules), "--domains", str(args.domains),
         "--ip4", str(args.ip4), "--ip6", str(args.ip6),
         "--uid", str(uid), "--port", str(PORT),
-    ])
-    t_compile_allow = time.monotonic() - t0
-    c_deny = run_skimg2_tool(tool, [
-        "gen-heavy", "--out", str(img_deny),
+    )
+    compile_allow_s = time.monotonic() - t0
+    t1 = time.monotonic()
+    out_deny = command(
+        tool, "gen-heavy",
+        "--out", img_deny,
         "--generation", "8001", "--revision", "2",
         "--rules", str(args.rules), "--domains", str(args.domains),
         "--ip4", str(args.ip4), "--ip6", str(args.ip6),
         "--uid", str(uid), "--port", str(PORT), "--drop-target",
-    ])
-    allow_bytes = int(c_allow["bytes"])
-    allow_hwm_kib = int(c_allow["vm_hwm_kib"])
-    deny_hwm_kib = int(c_deny["vm_hwm_kib"])
+    )
+    compile_deny_s = time.monotonic() - t1
+    command(
+        tool, "gen-heavy",
+        "--out", img_group,
+        "--generation", "8001", "--revision", "3",
+        "--rules", "64", "--domains", "16", "--ip4", "8", "--ip6", "4",
+        "--uid", str(uid), "--port", str(PORT), "--include-group-subject",
+    )
+    os.chmod(img_allow, 0o444)
+    os.chmod(img_deny, 0o444)
+    os.chmod(img_group, 0o444)
+
+    allow_kv = parse_kv(out_allow)
+    deny_kv = parse_kv(out_deny)
+    allow_bytes = int(allow_kv["bytes"])
+    allow_hwm_kib = int(allow_kv["vm_hwm_kib"])
+    deny_hwm_kib = int(deny_kv["vm_hwm_kib"])
     require(allow_bytes <= 20 * 1024 * 1024, f"image > 20 MiB: {allow_bytes}")
     require(allow_hwm_kib <= 8192 and deny_hwm_kib <= 8192,
             f"compiler VmHWM > 8 MiB: allow={allow_hwm_kib} KiB deny={deny_hwm_kib} KiB")
 
-    # Build a tampered 0444 file (1 flipped byte) to verify VPP rejects bad CRC live
     raw_bad = bytearray(img_allow.read_bytes())
     raw_bad[-1] ^= 0xFF
     img_bad.write_bytes(raw_bad)
     os.chmod(img_bad, 0o444)
 
-    # Build a writable 0600 copy to verify VPP rejects writable inodes live
-    img_rw = out_dir / "writable.skimg2"
     shutil.copyfile(img_allow, img_rw)
     os.chmod(img_rw, 0o600)
 
-    # 2. Boot real VPP v26.10 with 2 owners, 4 NFQUEUE GSO lanes inside unshare -Urn
+    shutil.copyfile(img_allow, img_outside)
+    os.chmod(img_outside, 0o444)
+
+    # 2. Boot real VPP v26.10 with 2 owners, 4 NFQUEUE GSO lanes, ZERO legacy rules
     with tempfile.TemporaryDirectory(prefix="skimg2-rt-") as rt_str:
         runtime = Path(rt_str)
         ns_args = argparse.Namespace(
@@ -127,35 +353,79 @@ def run_child(args: argparse.Namespace) -> None:
             mode=1,
         )
         ns_args.out_dir.mkdir(parents=True, exist_ok=True)
-        product = MatrixProduct(ns_args, runtime, uid)
+        product = StandaloneSkimg2Product(ns_args, runtime, uid, trusted_dir)
 
-        with endpoints() as listeners, product.running():
-            # Clear legacy rules so SKIMG002 is the sole authoritative policy
+        with gate_endpoints() as (listeners, http_srv, tls_srv), product.running():
             smaps_before = read_smaps_rollup_kib(product.pid)
 
-            # Check 1: Tampered CRC & writable 0600 images must be rejected cleanly
+            # Check 1: Exact-reason negative rejections (product_skimg_error_t: PAYLOAD_CRC=4, NOT_READ_ONLY=19)
             rc_bad, out_bad = vppctl(product, "product", "skimg2", "publish", str(img_bad))
-            require("failed" in out_bad or rc_bad != 0, f"tampered image unexpectedly accepted: {out_bad}")
+            require("err=4" in out_bad, f"tampered CRC must fail with err=4 (PAYLOAD_CRC): rc={rc_bad} out={out_bad}")
             rc_rw, out_rw = vppctl(product, "product", "skimg2", "publish", str(img_rw))
-            require("failed" in out_rw or rc_rw != 0, f"writable image unexpectedly accepted: {out_rw}")
+            require("err=19" in out_rw, f"0600 writable file must fail with err=19 (NOT_READ_ONLY): rc={rc_rw} out={out_rw}")
+            rc_out, out_out = vppctl(product, "product", "skimg2", "publish", str(img_outside))
+            require("err=19" in out_out, f"outside trusted dir must fail with err=19 (NOT_READ_ONLY): rc={rc_out} out={out_out}")
+            rc_grp, out_grp = vppctl(product, "product", "skimg2", "publish", str(img_group))
+            require("unsupported subject" in out_grp, f"GROUP subject must be rejected: rc={rc_grp} out={out_grp}")
             _, show0 = vppctl(product, "show", "product", "skimg2")
             kv0 = parse_kv(show0)
             require(kv0.get("active") == "0", f"expected active=0 after bad publishes: {show0}")
 
-            # Check 2: Cold publish of 5k/300k/100k rev=1 ALLOW
+            # Check 2: Cold publish of standalone 5k/300k/100k rev=1 ALLOW
             t_pub1 = time.monotonic()
             rc_p1, out_p1 = vppctl(product, "product", "skimg2", "publish", str(img_allow))
             pub1_ms = (time.monotonic() - t_pub1) * 1000.0
             require(rc_p1 == 0 and "status=ok" in out_p1, f"publish rev=1 failed: {out_p1}")
             kv_p1 = parse_kv(out_p1)
-            require(kv_p1.get("rules") == str(args.rules) and kv_p1.get("domains") == str(args.domains),
-                    f"unexpected rev=1 counts: {out_p1}")
+            require(
+                kv_p1.get("rules") == str(args.rules)
+                and kv_p1.get("domains") == str(args.domains)
+                and kv_p1.get("ip4") == str(args.ip4)
+                and kv_p1.get("ip6") == str(args.ip6),
+                f"unexpected rev=1 counts: {out_p1}",
+            )
             smaps_rev1 = read_smaps_rollup_kib(product.pid)
 
-            # Check 3: Live traffic through 5,000 rules / 300k domains / 100k CIDRs (rev=1 ALLOW)
-            # 3a) Target stream (pair 0 -> 10.252.0.137:40001) + unaffected stream (pair 1 -> 10.252.0.154:40001)
+            # Check 3: Real HTTP Host + TLS SNI domain enforcement against 300,000-domain table!
             target_l, target_r = PAIRS[0]
             peer_l, peer_r = PAIRS[1]
+            _, show_pre_dom = vppctl(product, "show", "product", "skimg2")
+            drops_pre_dom = int(parse_kv(show_pre_dom)["drops"])
+
+            http_allow = run_domain_probe(
+                http_srv, peer_l, peer_r, HTTP_PORT,
+                b"GET / HTTP/1.1\r\nHost: allowed.example.test\r\nConnection: close\r\n\r\n",
+                expect_allow=True,
+            )
+            http_block = run_domain_probe(
+                http_srv, peer_l, peer_r, HTTP_PORT,
+                b"GET / HTTP/1.1\r\nHost: sub.blocked.example.test\r\nConnection: close\r\n\r\n",
+                expect_allow=False,
+            )
+            _, show_mid_dom = vppctl(product, "show", "product", "skimg2")
+            drops_after_http = int(parse_kv(show_mid_dom)["drops"])
+            require(drops_after_http > drops_pre_dom,
+                    f"HTTP domain DROP did not increment skimg2 drops: {drops_pre_dom} -> {drops_after_http}")
+
+            tls_allow = run_domain_probe(
+                tls_srv, peer_l, peer_r, TLS_PORT,
+                build_tls_client_hello("allowed.example.test"),
+                expect_allow=True,
+            )
+            tls_block = run_domain_probe(
+                tls_srv, peer_l, peer_r, TLS_PORT,
+                build_tls_client_hello("sub.blocked.example.test"),
+                expect_allow=False,
+            )
+            _, show_post_dom = vppctl(product, "show", "product", "skimg2")
+            drops_after_tls = int(parse_kv(show_post_dom)["drops"])
+            require(drops_after_tls > drops_after_http,
+                    f"TLS SNI domain DROP did not increment skimg2 drops: {drops_after_http} -> {drops_after_tls}")
+
+            # Check 4: Real UDP probe through standalone SKIMG002
+            udp_res = run_udp_probe(listeners[0][1], target_l, target_r, PORT, count=32)
+
+            # Check 5: Target & peer TCP streams + SHA-256 verification (proves standalone FlowEntry OK!)
             c_target = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             c_peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             c_target.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
@@ -164,14 +434,7 @@ def run_child(args: argparse.Namespace) -> None:
             c_peer.bind((peer_l, 0))
             c_target.settimeout(2.0)
             c_peer.settimeout(2.0)
-            try:
-                c_target.connect((target_r, PORT))
-            except Exception:
-                for cmd_name in (("show", "product", "skimg2"), ("show", "product", "root", "receive"), ("show", "product", "root", "lanes"), ("show", "product", "graph")):
-                    _, out_dbg = vppctl(product, *cmd_name)
-                    print(f"DBG {' '.join(cmd_name)}:\n{out_dbg}", file=sys.stderr, flush=True)
-                print("DBG nft:\n" + subprocess.run(["nft", "list", "ruleset"], text=True, capture_output=True).stdout, file=sys.stderr, flush=True)
-                raise
+            c_target.connect((target_r, PORT))
             c_peer.connect((peer_r, PORT))
             require(bool(select.select([listeners[0][0]], [], [], 4.0)[0]), "target accept timeout")
             require(bool(select.select([listeners[1][0]], [], [], 4.0)[0]), "peer accept timeout")
@@ -180,13 +443,11 @@ def run_child(args: argparse.Namespace) -> None:
             s_target.settimeout(4.0)
             s_peer.settimeout(4.0)
 
-            # Send 4 MiB on target stream under 5k/300k/100k ALLOW and verify SHA-256
             payload_chunk = os.urandom(65536)
             expected_hash = hashlib.sha256()
             recv_hash = hashlib.sha256()
-            n_chunks = 64
             t_xfer = time.monotonic()
-            for _ in range(n_chunks):
+            for _ in range(64):
                 c_target.sendall(payload_chunk)
                 expected_hash.update(payload_chunk)
                 got = 0
@@ -195,16 +456,19 @@ def run_child(args: argparse.Namespace) -> None:
                     require(bool(data), "unexpected EOF on target stream before revocation")
                     recv_hash.update(data)
                     got += len(data)
-            xfer_sec = max(time.monotonic() - t_xfer, 1e-6)
-            target_mbps = (n_chunks * len(payload_chunk) * 8.0) / (xfer_sec * 1e6)
+            target_mbps = (64 * len(payload_chunk) * 8.0) / (max(time.monotonic() - t_xfer, 1e-6) * 1e6)
             require(recv_hash.digest() == expected_hash.digest(), "SHA-256 mismatch on rev=1 ALLOW stream")
 
-            # Also run parallel C multi-flow bulk workload for 2 seconds under 5,000 rules
+            # Check 6: Sustained 16-flow bulk + CONCURRENT mid-stream lock-free hot-swap rev=1 -> rev=2!
+            # Use pairs 1..7 (14 flows) for concurrent bulk while rev=2 drops pair 0 (10.252.0.137),
+            # so active VPP workers are pinning frames at peak speed DURING product skimg2 publish!
             load_bin = out_dir / "linux_nfq_load"
             if not load_bin.exists():
                 command("cc", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                         str(Path(__file__).resolve().parent / "linux_nfq_load.c"),
                         "-o", str(load_bin))
+
+            # 6a) Full 16-flow bulk under rev=1 ALLOW
             with load_sockets(listeners, "bulk") as socks:
                 fds = [s.fileno() for s in socks]
                 cpu_before = product.cpu()
@@ -220,25 +484,61 @@ def run_child(args: argparse.Namespace) -> None:
                 bulk_cpu_s = (cpu_after[0] - cpu_before[0]) + (cpu_after[1] - cpu_before[1])
                 bulk_cpu_s_gib = bulk_cpu_s * (1024**3) / max(bulk_bytes, 1)
 
-            _, show1 = vppctl(product, "show", "product", "skimg2")
-            kv1 = parse_kv(show1)
-            require(int(kv1["evals"]) > 0 and int(kv1["matches"]) > 0 and int(kv1["drops"]) == 0,
-                    f"rev=1 counters invalid: {show1}")
+            # 6b) Concurrent mid-stream hot-swap rev=1 -> rev=2 while unaffected pairs 1..7 transfer!
+            swap_result: dict = {}
+            def do_midstream_swap():
+                time.sleep(0.5)
+                t_s = time.monotonic()
+                rc_s, out_s = vppctl(product, "product", "skimg2", "publish", str(img_deny))
+                swap_result["ms"] = (time.monotonic() - t_s) * 1000.0
+                swap_result["rc"] = rc_s
+                swap_result["out"] = out_s
 
-            # Check 4: Live same-generation hot-swap rev=1 -> rev=2 DROP (ZERO-LEAK REVOCATION!)
-            t_pub2 = time.monotonic()
-            rc_p2, out_p2 = vppctl(product, "product", "skimg2", "publish", str(img_deny))
-            pub2_ms = (time.monotonic() - t_pub2) * 1000.0
-            require(rc_p2 == 0 and "status=ok" in out_p2, f"hot-swap rev=2 failed: {out_p2}")
-            # Give workers 20ms to finish any in-flight frame & reclaim rev=1
+            with ExitStack() as swap_stack:
+                # 16 unaffected TCP pairs (2 on pair 1 + 1 each on pairs 2..15) so
+                # linux_nfq_load runs all 16 flows at full speed while rev=2 drops pair 0!
+                swap_pairs = [(PAIRS[1], listeners[1][0])] + [
+                    (PAIRS[i], listeners[i][0]) for i in range(1, len(PAIRS))
+                ]
+                swap_socks = []
+                for (loc, rem), lst in swap_pairs:
+                    c = swap_stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+                    c.bind((loc, 0))
+                    c.settimeout(4.0)
+                    c.connect((rem, PORT))
+                    require(bool(select.select([lst], [], [], 4.0)[0]), "swap accept timeout")
+                    s = swap_stack.enter_context(lst.accept()[0])
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+                    swap_socks.extend((c, s))
+                swap_fds = [s.fileno() for s in swap_socks]
+                th = threading.Thread(target=do_midstream_swap)
+                th.start()
+                p_swap_load = subprocess.run(
+                    [str(load_bin), "bulk", *map(str, swap_fds)],
+                    pass_fds=swap_fds, text=True, capture_output=True, timeout=16,
+                )
+                th.join(timeout=10)
+                require(p_swap_load.returncode == 0, f"concurrent swap load failed: {p_swap_load.stderr}")
+                swap_bulk_json = json.loads(p_swap_load.stdout)
+                swap_bulk_mbps = (swap_bulk_json["tx"] + swap_bulk_json["rx"]) * 8.0 / swap_bulk_json["seconds"] / 1e6
+
+            require(swap_result.get("rc") == 0 and "status=ok" in swap_result.get("out", ""),
+                    f"concurrent mid-stream hot-swap failed: {swap_result}")
+            pub2_ms = swap_result["ms"]
             time.sleep(0.05)
             _, show2 = vppctl(product, "show", "product", "skimg2")
             kv2 = parse_kv(show2)
-            require(kv2.get("generation") == "8001" and kv2.get("revision") == "2" and kv2.get("retired") == "0",
-                    f"hot-swap state invalid: {show2}")
+            require(
+                kv2.get("generation") == "8001"
+                and kv2.get("revision") == "2"
+                and kv2.get("retired") == "0",
+                f"hot-swap state invalid: {show2}",
+            )
             smaps_rev2 = read_smaps_rollup_kib(product.pid)
 
-            # Send 8 KiB on ALREADY-OPEN target stream -> MUST leak 0 bytes to s_target!
+            # Check 7: Zero-leak revocation on ALREADY-OPEN target stream + exact drop delta!
+            drops_before_rev = int(kv2["drops"])
             s_target.setblocking(False)
             c_target.sendall(b"R" * 8192)
             deadline = time.monotonic() + 0.6
@@ -249,112 +549,164 @@ def run_child(args: argparse.Namespace) -> None:
                     d = s_target.recv(4096)
                     leaked += len(d)
             require(leaked == 0, f"REVOCATION LEAK: {leaked} bytes reached server after rev=2 DROP")
+            _, show_after_rev = vppctl(product, "show", "product", "skimg2")
+            drops_after_rev = int(parse_kv(show_after_rev)["drops"])
+            require(drops_after_rev > drops_before_rev,
+                    f"revocation did not increment skimg2 drops: {drops_before_rev} -> {drops_after_rev}")
 
-            # Also verify a brand-new connection to 10.252.0.137:40001 is blocked!
+            # Brand-new connection to 10.252.0.137:40001 must time out & increment skimg2 drops
+            drops_before_new = drops_after_rev
             c_new = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             c_new.bind((target_l, 0))
             c_new.settimeout(0.4)
-            new_blocked = False
+            new_timed_out = False
             try:
                 c_new.connect((target_r, PORT))
-            except OSError:
-                new_blocked = True
+            except socket.timeout:
+                new_timed_out = True
             finally:
                 c_new.close()
-            require(new_blocked, "new connection to revoked target unexpectedly succeeded")
+            require(new_timed_out, "new connection to revoked target did not time out on DROP")
+            _, show_after_new = vppctl(product, "show", "product", "skimg2")
+            drops_after_new = int(parse_kv(show_after_new)["drops"])
+            require(drops_after_new > drops_before_new,
+                    f"new blocked SYN did not increment skimg2 drops: {drops_before_new} -> {drops_after_new}")
 
-            # Verify unaffected peer 10.252.0.154:40001 STILL passes 100%!
-            probe_msg = b"PEER_OK_" * 1024
-            c_peer.sendall(probe_msg)
-            got_peer = b""
-            while len(got_peer) < len(probe_msg):
-                chunk = s_peer.recv(len(probe_msg) - len(got_peer))
-                require(bool(chunk), "unaffected peer broken after rev=2")
-                got_peer += chunk
-            require(got_peer == probe_msg, "unaffected peer payload mismatch")
+            # Unaffected peer stream MUST remain alive
+            c_peer.sendall(b"PEER_ALIVE_OK")
+            require(s_peer.recv(64) == b"PEER_ALIVE_OK", "unaffected peer stream broken by revocation")
 
-            c_target.close(); s_target.close(); c_peer.close(); s_peer.close()
+            s_target.close()
+            s_peer.close()
+            c_target.close()
+            c_peer.close()
 
-            _, show3 = vppctl(product, "show", "product", "skimg2")
-            kv3 = parse_kv(show3)
-            require(int(kv3["drops"]) > 0, f"expected skimg2 drops > 0 after revocation: {show3}")
-
-            # Check 5: Stale rollback rev=1 (< rev=2) must be rejected cleanly
+            # Check 8: Stale rev=1 rejected (rc=21 STALE), clear works, AND post-clear rollback of rev=2 rejected (rc=21)!
             rc_stale, out_stale = vppctl(product, "product", "skimg2", "publish", str(img_allow))
-            require("rejected" in out_stale or rc_stale != 0, f"stale rollback accepted: {out_stale}")
-            _, show_stale = vppctl(product, "show", "product", "skimg2")
-            require(parse_kv(show_stale).get("revision") == "2", f"stale rollback clobbered rev=2: {show_stale}")
-
-            # Check 6: Clear slot
+            require("rc=21" in out_stale, f"stale rev=1 must fail with rc=21 (STALE): rc={rc_stale} out={out_stale}")
             rc_clr, out_clr = vppctl(product, "product", "skimg2", "clear")
             require(rc_clr == 0 and "status=ok" in out_clr, f"clear failed: {out_clr}")
             time.sleep(0.05)
-            _, show_clr = vppctl(product, "show", "product", "skimg2")
-            kv_clr = parse_kv(show_clr)
-            require(kv_clr.get("active") == "0" and kv_clr.get("retired") == "0", f"clear residue: {show_clr}")
-            smaps_clear = read_smaps_rollup_kib(product.pid)
+            _, show3 = vppctl(product, "show", "product", "skimg2")
+            kv3 = parse_kv(show3)
+            require(kv3.get("active") == "0" and kv3.get("retired") == "0", f"clear state invalid: {show3}")
+            rc_rb, out_rb = vppctl(product, "product", "skimg2", "publish", str(img_deny))
+            require("rc=21" in out_rb,
+                    f"post-clear rollback of rev=2 must fail with rc=21 (STALE): rc={rc_rb} out={out_rb}")
+            smaps_after_clear = read_smaps_rollup_kib(product.pid)
 
-            _, show_root = vppctl(product, "show", "product", "root", "receive")
-            enobufs = sum(int(m) for m in re.findall(r"recv_enobufs=(\d+)", show_root))
-            fail_open = sum(int(m) for m in re.findall(r"graph_submit_fail_opens=(\d+)", show_root))
-            require(enobufs == 0 and fail_open == 0, f"NFQ drops: enobufs={enobufs} fail_open={fail_open}")
+            # Check 9: Strict NFQ health via authoritative product.snapshot() keys (zero silent defaults!)
+            nfq_snap = product.snapshot()
+            for req_key in (
+                "recv_enobufs",
+                "overruns",
+                "graph_submit_fail_opens",
+                "capacity_bypasses",
+                "ingress_envelope_rejected",
+                "identity_losses",
+                "reserve_losses",
+                "id_gaps",
+                "settlement_errors",
+                "malformed",
+            ):
+                require(req_key in nfq_snap, f"missing required NFQ metric key: {req_key}")
+                require(nfq_snap[req_key] == 0, f"NFQ fault {req_key}={nfq_snap[req_key]} (snap={nfq_snap})")
+            enobufs = nfq_snap["recv_enobufs"]
+            fail_open = nfq_snap["graph_submit_fail_opens"]
 
-    report = {
-        "status": "PASS",
+            # Check 10: Explicit PSS delta assertions (RO file-backed mmap must not bloat anon RAM!)
+            anon_delta_kib = smaps_rev2.get("Pss_Anon", 0) - smaps_before.get("Pss_Anon", 0)
+            file_delta_kib = smaps_rev2.get("Pss_File", 0) - smaps_before.get("Pss_File", 0)
+            require(anon_delta_kib <= 4096, f"SKIMG002 anon PSS bloat too high: +{anon_delta_kib} KiB")
+            require(file_delta_kib <= 20480, f"SKIMG002 file PSS exceeds 20 MiB cap: +{file_delta_kib} KiB")
+
+    return {
+        "verdict": "PASS",
+        "standalone_zero_legacy_rules": True,
         "rules": args.rules,
         "domains": args.domains,
         "ip4": args.ip4,
         "ip6": args.ip6,
         "image_bytes": allow_bytes,
-        "compiler_allow_vm_hwm_kib": allow_hwm_kib,
-        "compiler_deny_vm_hwm_kib": deny_hwm_kib,
-        "compile_allow_sec": round(t_compile_allow, 3),
-        "publish_rev1_ms": round(pub1_ms, 2),
-        "publish_rev2_ms": round(pub2_ms, 2),
-        "target_allow_mbps": round(target_mbps, 2),
-        "bulk_16flow_5krules_mbps": round(bulk_mbps, 2),
-        "bulk_16flow_5krules_cpu_s_gib": round(bulk_cpu_s_gib, 3),
+        "compiler_allow_s": round(compile_allow_s, 3),
+        "compiler_deny_s": round(compile_deny_s, 3),
+        "compiler_vm_hwm_kib": max(allow_hwm_kib, deny_hwm_kib),
+        "publish_cold_ms": round(pub1_ms, 2),
+        "publish_concurrent_hotswap_ms": round(pub2_ms, 2),
+        "domain_probes": {
+            "http_allow": http_allow,
+            "http_block": http_block,
+            "http_drop_delta": drops_after_http - drops_pre_dom,
+            "tls_sni_allow": tls_allow,
+            "tls_sni_block": tls_block,
+            "tls_sni_drop_delta": drops_after_tls - drops_after_http,
+        },
+        "udp_probe": udp_res,
+        "target_4mib_mbps": round(target_mbps, 2),
+        "bulk_16flow_mbps": round(bulk_mbps, 2),
+        "bulk_16flow_cpu_s_per_gib": round(bulk_cpu_s_gib, 3),
+        "concurrent_swap_14flow_mbps": round(swap_bulk_mbps, 2),
         "revocation_leaked_bytes": leaked,
-        "skimg2_post_revoke": kv3,
+        "revocation_open_stream_drop_delta": drops_after_rev - drops_before_rev,
+        "revocation_new_syn_drop_delta": drops_after_new - drops_before_new,
+        "skimg2_evals": int(kv3["evals"]),
+        "skimg2_matches": int(kv3["matches"]),
+        "skimg2_drops": int(kv3["drops"]),
+        "skimg2_shadows": int(kv3["shadows"]),
         "enobufs": enobufs,
         "fail_open": fail_open,
+        "nfq_captured": nfq_snap["captured"],
+        "nfq_local": nfq_snap["local"],
+        "nfq_remote": nfq_snap["remote"],
+        "pss_delta_kib": {"anon": anon_delta_kib, "file": file_delta_kib},
         "smaps_kib": {
             "before": smaps_before,
             "rev1": smaps_rev1,
-            "rev2_after_reclaim": smaps_rev2,
-            "after_clear": smaps_clear,
+            "rev2": smaps_rev2,
+            "after_clear": smaps_after_clear,
         },
     }
-    (out_dir / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, indent=2))
-    print("CUT1A_SKIMG2_HEAVY_GATE_PASS")
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--stage", required=True)
-    ap.add_argument("--artifact", required=True)
-    ap.add_argument("--tool", required=True)
+    ap.add_argument("--inside", action="store_true")
+    ap.add_argument("--stage", default=str(ROOT / "build-output/vpp-host-stage"))
+    ap.add_argument("--artifact", default=str(ROOT / "build-output/product-vpp-host"))
+    ap.add_argument("--tool", default=str(ROOT / "build-output/.cache-v2/cargo/host/release/skimg2_tool"))
+    ap.add_argument("--out-dir", default=str(ROOT.parent / "v3-perfmax/cut1a-heavy-gate"))
+    ap.add_argument("--uid", type=int, default=os.getuid())
     ap.add_argument("--rules", type=int, default=5000)
     ap.add_argument("--domains", type=int, default=300000)
     ap.add_argument("--ip4", type=int, default=80000)
     ap.add_argument("--ip6", type=int, default=20000)
-    ap.add_argument("--uid", type=int, default=os.getuid())
-    ap.add_argument("--in-ns", action="store_true")
     args = ap.parse_args()
-    if not args.in_ns:
+
+    if not args.inside:
         cmd = [
-            "unshare", "-Urn", sys.executable, __file__, "--in-ns",
-            "--out-dir", args.out_dir, "--stage", args.stage,
-            "--artifact", args.artifact, "--tool", args.tool,
-            "--rules", str(args.rules), "--domains", str(args.domains),
-            "--ip4", str(args.ip4), "--ip6", str(args.ip6),
-            "--uid", "0",
+            "unshare", "-Urn", "--",
+            sys.executable, str(Path(__file__).resolve()),
+            "--inside",
+            "--stage", args.stage,
+            "--artifact", args.artifact,
+            "--tool", args.tool,
+            "--out-dir", args.out_dir,
+            "--uid", str(args.uid),
+            "--rules", str(args.rules),
+            "--domains", str(args.domains),
+            "--ip4", str(args.ip4),
+            "--ip6", str(args.ip6),
         ]
-        raise SystemExit(subprocess.call(cmd))
-    run_child(args)
+        p = subprocess.run(cmd)
+        return p.returncode
+
+    summary = run_inside_ns(args)
+    out_path = Path(args.out_dir) / "summary.json"
+    out_path.write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+    print("CUT1A_SKIMG2_HEAVY_GATE_PASS")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

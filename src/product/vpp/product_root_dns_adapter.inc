@@ -1129,7 +1129,7 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
   if (index >= root_dns_owner_count) return 0;
   root_dns_owner_t *owner = &root_dns_owners[index]; u64 now = root_dns_now (vm);
   root_dns_sync (owner, now);
-  if (!snapshot->bank->dns.enabled) return 0;
+  if (!snapshot->bank->dns.enabled || snapshot->skimg2) return 0;
   product_dns_proxy_input_t input = {.identity = {.generation = owner->generation,
       .incarnation = flow->entry ? flow->entry->incarnation : 0,
       .network_revision = product_network_snapshot_current ()->revision, .now_us = now, .profile = owner->profile},
@@ -1272,7 +1272,8 @@ failed:
 static int root_dns_tcp_selected(const product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot)
 {
-  return lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
+  return !snapshot->skimg2 &&
+    lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
     snapshot->bank->dns.enabled && lease->facts.protocol==6 &&
     ((lease->platform.direction==PRODUCT_PACKET_DIRECTION_OUTPUT && lease->facts.destination_port==53) ||
      (lease->platform.direction==PRODUCT_PACKET_DIRECTION_INPUT && lease->facts.source_port==53));

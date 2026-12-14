@@ -179,13 +179,24 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
 int product_skimg2_map_path(const char *path, uint64_t max_bytes,
                             product_skimg2_handle_t **out,
                             product_skimg_error_t *err);
+/* Enforces an immutable publish boundary: `path` must resolve directly inside
+ * `trusted_dir` (no symlinks, parent owned by euid/root and not group/world
+ * writable, regular single-link 0444 file owned by euid/root). */
+int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
+                                    uint64_t max_bytes,
+                                    product_skimg2_handle_t **out,
+                                    product_skimg_error_t *err);
 void product_skimg2_release(product_skimg2_handle_t *h);
 
 #define PRODUCT_SKIMG2_DEFAULT_MAX_BYTES (20ULL * 1024ULL * 1024ULL)
+#define PRODUCT_SKIMG2_SUPPORTED_SUBJECT_MASK \
+    ((1U << SKIMG2_SUBJECT_ANY) | (1U << SKIMG2_SUBJECT_UID))
 
 uint64_t product_skimg2_generation(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_revision(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_epoch(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_file_crc32(const product_skimg2_handle_t *h);
+uint32_t product_skimg2_subject_kind_mask(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_bind_count(const product_skimg2_handle_t *h);
@@ -215,7 +226,10 @@ typedef struct {
     product_skimg2_handle_t *retired;
     uint64_t published_epoch;
     uint64_t retired_epoch;
+    uint64_t high_generation;
+    uint64_t high_revision;
     uint32_t worker_count;
+    uint8_t has_published;
     product_skimg2_worker_pin_t pins[SKIMG2_MAX_WORKERS];
 } product_skimg2_slot_t;
 

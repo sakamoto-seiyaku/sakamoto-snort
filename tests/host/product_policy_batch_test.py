@@ -70,6 +70,7 @@ projection = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_l4_direction_from_platform", "static void"),
     ("product_packet_graph_l4_packet_projection", "static void"),
     ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
+    ("product_packet_graph_skimg2_dns_response_evaluate", "static product_l4_policy_status_t"),
     ("product_packet_graph_l4_view_evaluate", "static product_l4_policy_status_t")))
 stage = function(GRAPH, "product_packet_graph_policy_stage_snapshot", "static product_packet_result_t")
 http_targets = function(GRAPH, "product_packet_graph_http_batch", "static int") + function(GRAPH, "product_packet_graph_http_targets", "static int")

@@ -1,16 +1,28 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
 #endif
 #include "product_skimg2.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#define F_SEAL_WRITE 0x0008
+#endif
+#endif
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "Direct SKIMG002 mappings require a little-endian host"
@@ -557,6 +569,17 @@ static int skimg2_ret(product_skimg_error_t *err, product_skimg_error_t code) {
     return code == PRODUCT_SKIMG_OK;
 }
 
+static int fd_is_fully_sealed(int fd) {
+#if defined(__linux__)
+    int seals = fcntl(fd, F_GET_SEALS);
+    const int req = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    return seals >= 0 && (seals & req) == req;
+#else
+    (void)fd;
+    return 0;
+#endif
+}
+
 int product_skimg2_map_fd(int fd, uint64_t max_bytes,
                           product_skimg2_handle_t **out,
                           product_skimg_error_t *err) {
@@ -569,9 +592,16 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0) return skimg2_ret(err, PRODUCT_SKIMG_IO);
     if ((fl & O_ACCMODE) != O_RDONLY) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
-    /* Require read-only inode permissions (e.g. 0444 published by atomic rename
-     * into a private directory) so non-root writers cannot mutate in place. */
-    if ((st_before.st_mode & 0222) != 0) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+    /* Require either kernel-enforced memfd seals or an immutable single-link
+     * read-only file owned by euid/root so non-privileged writers cannot mutate
+     * or truncate the backing inode after verification. */
+    if (!fd_is_fully_sealed(fd)) {
+        uid_t euid = geteuid();
+        if ((st_before.st_mode & 0222) != 0) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+        if (st_before.st_nlink != 1) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+        if (st_before.st_uid != euid && st_before.st_uid != 0)
+            return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+    }
     if (st_before.st_size < (off_t)sizeof(skimg2_header_t))
         return skimg2_ret(err, PRODUCT_SKIMG_TRUNCATED);
     if ((uint64_t)st_before.st_size > max_bytes || (uint64_t)st_before.st_size > UINT32_MAX)
@@ -589,7 +619,13 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
         st_after.st_dev != st_before.st_dev ||
         st_after.st_ino != st_before.st_ino ||
         st_after.st_size != st_before.st_size ||
-        st_after.st_mode != st_before.st_mode) {
+        st_after.st_mode != st_before.st_mode ||
+        st_after.st_nlink != st_before.st_nlink ||
+        st_after.st_uid != st_before.st_uid ||
+        st_after.st_mtim.tv_sec != st_before.st_mtim.tv_sec ||
+        st_after.st_mtim.tv_nsec != st_before.st_mtim.tv_nsec ||
+        st_after.st_ctim.tv_sec != st_before.st_ctim.tv_sec ||
+        st_after.st_ctim.tv_nsec != st_before.st_ctim.tv_nsec) {
         return skimg2_ret(err, PRODUCT_SKIMG_IO);
     }
 
@@ -629,6 +665,51 @@ int product_skimg2_map_path(const char *path, uint64_t max_bytes,
     return ok;
 }
 
+int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
+                                    uint64_t max_bytes,
+                                    product_skimg2_handle_t **out,
+                                    product_skimg_error_t *err) {
+    if (!out) return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    *out = NULL;
+    if (!trusted_dir || !trusted_dir[0] || !path || path[0] != '/')
+        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path || !slash[1])
+        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    const char *base = slash + 1;
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    size_t dir_len = (size_t)(slash - path);
+    char req_dir[PATH_MAX];
+    if (dir_len >= sizeof(req_dir))
+        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    memcpy(req_dir, path, dir_len);
+    req_dir[dir_len] = '\0';
+
+    char real_trusted[PATH_MAX], real_req[PATH_MAX];
+    if (!realpath(trusted_dir, real_trusted) || !realpath(req_dir, real_req))
+        return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    if (strcmp(real_trusted, real_req) != 0)
+        return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+
+    int dirfd = open(real_trusted, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirfd < 0) return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    struct stat dst;
+    uid_t euid = geteuid();
+    if (fstat(dirfd, &dst) || !S_ISDIR(dst.st_mode) ||
+        (dst.st_uid != euid && dst.st_uid != 0) ||
+        (dst.st_mode & 0022) != 0) {
+        close(dirfd);
+        return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+    }
+    int fd = openat(dirfd, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(dirfd);
+    if (fd < 0) return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    int ok = product_skimg2_map_fd(fd, max_bytes, out, err);
+    close(fd);
+    return ok;
+}
+
 void product_skimg2_release(product_skimg2_handle_t *h) {
     if (h && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         munmap((void *)h->header, h->size);
@@ -644,6 +725,20 @@ uint64_t product_skimg2_revision(const product_skimg2_handle_t *h) {
 }
 uint64_t product_skimg2_epoch(const product_skimg2_handle_t *h) {
     return h ? h->epoch : 0;
+}
+uint32_t product_skimg2_file_crc32(const product_skimg2_handle_t *h) {
+    return h ? (h->header->header_crc32c ^ h->header->payload_crc32c) : 0;
+}
+uint32_t product_skimg2_subject_kind_mask(const product_skimg2_handle_t *h) {
+    if (!h) return 0;
+    const skimg2_bind_t *binds = (const skimg2_bind_t *)h->secs[SKIMG2_SEC_BIND].base;
+    uint32_t count = h->secs[SKIMG2_SEC_BIND].count;
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (binds[i].subject_kind < 32U)
+            mask |= (1U << binds[i].subject_kind);
+    }
+    return mask;
 }
 uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h) {
     return h ? (uint64_t)h->size : 0;
@@ -728,14 +823,23 @@ int product_skimg2_slot_publish(product_skimg2_slot_t *slot,
     product_skimg2_slot_collect(slot);
     if (slot->retired) return PRODUCT_SKIMG2_BUSY;
     product_skimg2_handle_t *cur = __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE);
-    if (cur) {
-        uint64_t cg = cur->header->generation, ng = next->header->generation;
-        uint64_t cr = cur->header->revision, nr = next->header->revision;
+    uint64_t ng = next->header->generation;
+    uint64_t nr = next->header->revision;
+    if (slot->has_published) {
+        if (ng < slot->high_generation ||
+            (ng == slot->high_generation && nr <= slot->high_revision))
+            return PRODUCT_SKIMG_STALE;
+    } else if (cur) {
+        uint64_t cg = cur->header->generation;
+        uint64_t cr = cur->header->revision;
         if (ng < cg || (ng == cg && nr <= cr))
             return PRODUCT_SKIMG_STALE;
     }
     uint64_t new_epoch = slot->published_epoch + 1;
     next->epoch = new_epoch;
+    slot->high_generation = ng;
+    slot->high_revision = nr;
+    slot->has_published = 1;
     __atomic_store_n(&slot->published_epoch, new_epoch, __ATOMIC_RELEASE);
     product_skimg2_handle_t *old = __atomic_exchange_n(&slot->current, next, __ATOMIC_SEQ_CST);
     if (old) {

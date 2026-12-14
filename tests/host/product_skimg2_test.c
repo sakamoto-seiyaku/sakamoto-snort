@@ -420,6 +420,45 @@ int main(int argc, char **argv) {
            (unsigned long long)total_evals);
     assert(total_evals > 10000);
 
+    /* Trusted directory boundary & subject kind mask checks */
+    char tdir[128], tfile[256], tlink[256];
+    snprintf(tdir, sizeof(tdir), "/tmp/skimg2-trusted-%d", (int)getpid());
+    mkdir(tdir, 0700);
+    chmod(tdir, 0700);
+    snprintf(tfile, sizeof(tfile), "%s/ok.skimg2", tdir);
+    snprintf(tlink, sizeof(tlink), "%s/sym.skimg2", tdir);
+    write_temp(tfile, raw, raw_len);
+    unlink(tlink);
+    assert(symlink(tfile, tlink) == 0);
+    product_skimg2_handle_t *ht = NULL;
+    /* Outside trusted dir must be rejected */
+    assert(product_skimg2_map_trusted_path(tdir, tmp_path, 0, &ht, &err) == 0);
+    assert(err == PRODUCT_SKIMG_NOT_READ_ONLY);
+    /* Symlink inside trusted dir must be rejected */
+    assert(product_skimg2_map_trusted_path(tdir, tlink, 0, &ht, &err) == 0);
+    /* Group-writable trusted dir must be rejected */
+    chmod(tdir, 0770);
+    assert(product_skimg2_map_trusted_path(tdir, tfile, 0, &ht, &err) == 0);
+    assert(err == PRODUCT_SKIMG_NOT_READ_ONLY);
+    chmod(tdir, 0700);
+    /* Valid 0444 regular single-link file inside 0700 trusted dir passes */
+    assert(product_skimg2_map_trusted_path(tdir, tfile, 0, &ht, &err) == 1);
+    assert(product_skimg2_file_crc32(ht) != 0);
+    assert((product_skimg2_subject_kind_mask(ht) & ~PRODUCT_SKIMG2_SUPPORTED_SUBJECT_MASK) == 0);
+    product_skimg2_release(ht);
+    unlink(tlink);
+    unlink(tfile);
+    rmdir(tdir);
+
+    /* Post-clear monotonic rollback protection: rev=20 was published, clear,
+     * then re-publishing rev=20 (or rev=3) MUST fail with PRODUCT_SKIMG_STALE! */
+    assert(product_skimg2_slot_clear(&slot) == PRODUCT_SKIMG_OK);
+    write_temp(tmp_path, rev3, raw_len); /* rev3 currently holds r=20 */
+    product_skimg2_handle_t *h_rollback = NULL;
+    assert(product_skimg2_map_path(tmp_path, 0, &h_rollback, &err) == 1);
+    assert(product_skimg2_slot_publish(&slot, h_rollback) == PRODUCT_SKIMG_STALE);
+    product_skimg2_release(h_rollback);
+
     product_skimg2_slot_destroy(&slot);
     unlink(tmp_path);
     if (synth_path[0]) unlink(synth_path);

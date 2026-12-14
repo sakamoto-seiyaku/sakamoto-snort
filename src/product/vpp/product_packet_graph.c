@@ -4109,6 +4109,7 @@ product_packet_graph_skimg2_evaluate (
   sk_pkt.protocol_set = packet->protocol_set;
   sk_pkt.protocol_set_known = packet->protocol_set_known ? 1 : 0;
   sk_pkt.sni_result = packet->sni_result;
+  sk_pkt.domain_available = snapshot->domain_available ? 1 : 0;
   if (snapshot->domain_available && snapshot->domain_name && snapshot->domain_name_len)
     {
       sk_pkt.domain = snapshot->domain_name;
@@ -4134,6 +4135,8 @@ product_packet_graph_skimg2_evaluate (
       match->mode = SKIMG2_MODE_ENFORCE;
       match->action = act;
       match->actual_action = act;
+      match->stage_verdict = act == PRODUCT_L4_POLICY_ACTION_DROP
+        ? PRODUCT_L4_POLICY_VERDICT_DROP : PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
       clib_atomic_fetch_add_relax (&graph->skimg2_matches, 1);
       if (act == PRODUCT_L4_POLICY_ACTION_DROP)
         clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
@@ -4148,12 +4151,48 @@ product_packet_graph_skimg2_evaluate (
       match->mode = SKIMG2_MODE_ENFORCE;
       match->action = PRODUCT_L4_POLICY_ACTION_DROP;
       match->actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+      match->stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
       clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
     }
   else
     {
       match->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
       match->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
+    }
+  return PRODUCT_L4_POLICY_STATUS_OK;
+}
+
+static product_l4_policy_status_t
+product_packet_graph_skimg2_dns_response_evaluate (
+  product_packet_graph_main_t *graph, const product_policy_snapshot_t *snapshot,
+  const product_l4_policy_packet_t *packet, const product_dns_response_t *response,
+  product_l4_policy_match_result_t *result)
+{
+  product_l4_policy_packet_t candidate = *packet;
+  product_policy_snapshot_t cand_snap = *snapshot;
+  clib_memset (result, 0, sizeof (*result));
+  cand_snap.dns_response = NULL;
+  cand_snap.domain_source = PRODUCT_POLICY_DOMAIN_DNS_QNAME;
+  if (response->correlation == PRODUCT_DNS_CORRELATED
+      && response->question.caller == PRODUCT_DNS_CALLER_PLATFORM_APP)
+    {
+      candidate.uid = response->query_uid;
+      candidate.uid_known = 1;
+    }
+  unsigned count = response->name_count ? response->name_count : 1;
+  for (unsigned i = 0; i < count; ++i)
+    {
+      cand_snap.domain_available = response->name_count ? response->names[i].available : 0;
+      cand_snap.domain_name = (response->name_count && response->names[i].length)
+        ? response->names[i].name : NULL;
+      cand_snap.domain_name_len = response->name_count ? response->names[i].length : 0;
+      product_l4_policy_match_result_t match;
+      product_l4_policy_status_t status = product_packet_graph_skimg2_evaluate (
+        graph, &cand_snap, &candidate, &match);
+      if (status != PRODUCT_L4_POLICY_STATUS_OK)
+        return status;
+      if (!i || (match.evaluation && (!result->evaluation || match.winner_rank < result->winner_rank)))
+        *result = match;
     }
   return PRODUCT_L4_POLICY_STATUS_OK;
 }
@@ -4190,8 +4229,11 @@ product_packet_graph_l4_view_evaluate (
   packet.ct_state_known = snapshot->ct.state != PRODUCT_CT_UNKNOWN;
   packet.flow_direction = snapshot->ct.direction;
   packet.flow_direction_known = snapshot->ct.direction != PRODUCT_FLOW_DIRECTION_UNKNOWN;
-  if (snapshot->skimg2 && !snapshot->dns_response)
-    return product_packet_graph_skimg2_evaluate (graph, snapshot, &packet, match);
+  if (snapshot->skimg2)
+    return snapshot->dns_response
+      ? product_packet_graph_skimg2_dns_response_evaluate (
+          graph, snapshot, &packet, snapshot->dns_response, match)
+      : product_packet_graph_skimg2_evaluate (graph, snapshot, &packet, match);
   if (snapshot->bank->generation != graph->generation)
     {
       product_l4_policy_init (&empty_view);
@@ -4917,7 +4959,8 @@ product_packet_graph_dns_prepare (
       lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE)
     return PRODUCT_PACKET_OK;
   product_dns_context_t context = {
-    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
+    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation
+      || snapshot->skimg2 != NULL,
     .domains = snapshot->bank->generation == product_packet_graph_main.generation
       ? snapshot->bank->domains : NULL,
     .caller = (lease->platform.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE)
@@ -4982,7 +5025,8 @@ product_packet_graph_dns_response_prepare (
       lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE) return;
   if (product_root_dns_vpn_return_known (vm, buffer_index)) return;
   product_dns_context_t context = {
-    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
+    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation
+      || snapshot->skimg2 != NULL,
     .domains = snapshot->bank->generation == product_packet_graph_main.generation
       ? snapshot->bank->domains : NULL,
   };
@@ -5098,7 +5142,14 @@ product_packet_graph_dns_record (
   memcpy (record.source_address, query->packet.source_address, 16);
   memcpy (record.resolver_address, query->packet.destination_address, 16);
   memcpy (record.name, query->name, sizeof (record.name));
-  if (evaluation->matched && evaluation->rule_index < snapshot->bank->view.rule_count)
+  if (evaluation->matched && snapshot->skimg2)
+    {
+      const char *rname = NULL;
+      u16 rlen = 0;
+      if (product_skimg2_rule_name (snapshot->skimg2, evaluation->rule_index, &rname, &rlen) && rlen)
+        memcpy (record.rule_name, rname, rlen < sizeof (record.rule_name) ? rlen : sizeof (record.rule_name) - 1);
+    }
+  else if (evaluation->matched && evaluation->rule_index < snapshot->bank->view.rule_count)
     {
       const product_l4_policy_rule_t *rule = &snapshot->bank->view.rules[evaluation->rule_index].source;
       if (rule->rule_id == record.winner)
@@ -5218,7 +5269,28 @@ product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t
   if (event->facts.question.coverage != PRODUCT_DNS_QUERY_COMPLETE && !event->message_sequence)
     { context->pending = *event; context->pending_valid = 1; return; }
   const product_l4_policy_match_result_t *match = &event->match;
+  product_l4_policy_status_t status = event->status;
+  product_l4_policy_match_result_t sk_match = {0};
   const product_policy_snapshot_t *snapshot = context->snapshot;
+  if (snapshot->skimg2 && event->facts.question.coverage == PRODUCT_DNS_QUERY_COMPLETE)
+    {
+      product_policy_snapshot_t tcp_snap = *snapshot;
+      tcp_snap.position = PRODUCT_L4_POLICY_POSITION_POST;
+      if (event->stage == 2)
+        status = product_packet_graph_skimg2_dns_response_evaluate (
+          &product_packet_graph_main, &tcp_snap, &event->facts.question.packet,
+          &event->facts, &sk_match);
+      else
+        {
+          tcp_snap.domain_source = PRODUCT_POLICY_DOMAIN_DNS_QNAME;
+          tcp_snap.domain_available = event->facts.question.packet.domain_available;
+          tcp_snap.domain_name = event->facts.question.name_length ? event->facts.question.name : NULL;
+          tcp_snap.domain_name_len = event->facts.question.name_length;
+          status = product_packet_graph_skimg2_evaluate (
+            &product_packet_graph_main, &tcp_snap, &event->facts.question.packet, &sk_match);
+        }
+      match = &sk_match;
+    }
   product_packet_graph_policy_evaluation_t evaluation = {
     .generation = snapshot->identity.generation,
     .revision = snapshot->identity.revision, .snapshot_hash = snapshot->identity.snapshot_hash,
@@ -5228,7 +5300,7 @@ product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t
     .matched = match->evaluation, .rule_id = match->rule_id, .rule_index = match->rule_index,
     .declared_action = match->action, .actual_action = match->actual_action,
     .mode = match->mode, .reason_id = match->reason_id,
-    .terminal_preserved = event->status != PRODUCT_L4_POLICY_STATUS_OK,
+    .terminal_preserved = status != PRODUCT_L4_POLICY_STATUS_OK,
   };
   product_policy_snapshot_t recorded = *snapshot;
   memset (&recorded.assoc, 0, sizeof (recorded.assoc));
@@ -5246,7 +5318,7 @@ product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t
       || (event->continuation && match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP))
     {
       if (!context->complete || context->match.actual_action != PRODUCT_L4_POLICY_ACTION_DROP)
-        { context->match = *match; context->status = event->status; }
+        { context->match = *match; context->status = status; }
       context->complete = 1;
     }
 }
@@ -5308,7 +5380,8 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   context->vm = vm; context->lease = lease; context->snapshot = snapshot; context->buffer_index = buffer_index;
   clib_memset (&context->pending, 0, sizeof (context->pending));
   product_dns_context_t dns = {
-    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
+    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation
+      || snapshot->skimg2 != NULL,
     .domains = snapshot->bank->generation == product_packet_graph_main.generation
       ? snapshot->bank->domains : NULL,
     .caller = (lease->platform.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE)
@@ -5468,7 +5541,14 @@ product_packet_graph_http_targets (
               .declared_action = chosen->action, .actual_action = chosen->actual_action,
               .mode = chosen->mode, .valid = 1,
             };
-            if (chosen->rule_index < snapshot->bank->view.rule_count)
+            if (snapshot->skimg2)
+              {
+                const char *rname = NULL;
+                u16 rlen = 0;
+                if (product_skimg2_rule_name (snapshot->skimg2, chosen->rule_index, &rname, &rlen) && rlen)
+                  memcpy (rule.name, rname, rlen < sizeof (rule.name) ? rlen : sizeof (rule.name) - 1);
+              }
+            else if (chosen->rule_index < snapshot->bank->view.rule_count)
               memcpy (rule.name, snapshot->bank->view.rules[chosen->rule_index].source.name, sizeof (rule.name));
             (void) product_flow_http_deny (pool, observation->slot, generation, entry->incarnation,
               refused_target, &rule);
@@ -5553,8 +5633,15 @@ product_packet_graph_policy_on_owner (
   snapshot.domain_name_len = 0;
   if (frame_skimg2)
     {
+      u64 sk_gen = product_skimg2_generation (frame_skimg2);
+      u64 sk_rev = product_skimg2_revision (frame_skimg2);
+      u64 sk_ep = product_skimg2_epoch (frame_skimg2);
+      u64 sk_crc = product_skimg2_file_crc32 (frame_skimg2);
+      u64 h = (sk_gen * 0x9e3779b97f4a7c15ULL) ^ (sk_rev * 0xbf58476d1ce4e5b9ULL)
+            ^ (sk_ep * 0x94d049bb133111ebULL) ^ sk_crc;
       snapshot.identity.generation = graph->generation;
-      snapshot.identity.revision = product_skimg2_revision (frame_skimg2);
+      snapshot.identity.revision = sk_rev ? sk_rev : sk_ep;
+      snapshot.identity.snapshot_hash = h ? h : 1ULL;
     }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   if (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
@@ -6958,6 +7045,16 @@ product_skimg2_publish_cli (vlib_main_t *vm, unformat_input_t *input,
   if (!path)
     return clib_error_return (0, "usage: product skimg2 publish <path> [max-bytes <N>]");
 
+  product_policy_snapshot_t cur_snap;
+  product_policy_snapshot_acquire (graph, &cur_snap);
+  int legacy_dns_enabled = cur_snap.bank && cur_snap.bank->generation == graph->generation
+    && cur_snap.bank->dns.enabled;
+  if (legacy_dns_enabled)
+    {
+      vec_free (path);
+      return clib_error_return (0, "skimg2 publish rejected: legacy root dns proxy enabled");
+    }
+
   product_packet_graph_policy_writer_lock (graph);
   int can = product_skimg2_slot_can_publish (&graph->skimg2_slot);
   product_packet_graph_policy_writer_unlock (graph);
@@ -6967,14 +7064,27 @@ product_skimg2_publish_cli (vlib_main_t *vm, unformat_input_t *input,
       return clib_error_return (0, "skimg2 publish busy: retired image still pinned");
     }
 
+  const char *trusted_dir = getenv ("SAKAMOTO_PRODUCT_SKIMG2_DIR");
+  if (!trusted_dir || !trusted_dir[0])
+    trusted_dir = "/run/sakamoto/skimg2";
+
   product_skimg2_handle_t *h = NULL;
   product_skimg_error_t err = PRODUCT_SKIMG_OK;
-  if (!product_skimg2_map_path ((const char *) path, (size_t) max_bytes, &h, &err))
+  if (!product_skimg2_map_trusted_path (trusted_dir, (const char *) path,
+                                        (size_t) max_bytes, &h, &err))
     {
       vec_free (path);
       return clib_error_return (0, "skimg2 verify/map failed: err=%d", (int) err);
     }
   vec_free (path);
+
+  u32 subj_mask = product_skimg2_subject_kind_mask (h);
+  if (subj_mask & ~PRODUCT_SKIMG2_SUPPORTED_SUBJECT_MASK)
+    {
+      product_skimg2_release (h);
+      return clib_error_return (0, "skimg2 publish rejected: unsupported subject mask=0x%x",
+                                subj_mask);
+    }
 
   product_packet_graph_policy_writer_lock (graph);
   int pub = product_skimg2_slot_publish (&graph->skimg2_slot, h);
@@ -7004,6 +7114,7 @@ VLIB_CLI_COMMAND (product_skimg2_publish_command, static) = {
   .path = "product skimg2 publish",
   .short_help = "product skimg2 publish <path> [max-bytes <N>]",
   .function = product_skimg2_publish_cli,
+  .is_mp_safe = 1,
 };
 
 static clib_error_t *
@@ -7028,6 +7139,7 @@ VLIB_CLI_COMMAND (product_skimg2_clear_command, static) = {
   .path = "product skimg2 clear",
   .short_help = "product skimg2 clear",
   .function = product_skimg2_clear_cli,
+  .is_mp_safe = 1,
 };
 
 static clib_error_t *
@@ -7075,4 +7187,5 @@ VLIB_CLI_COMMAND (show_product_skimg2_command, static) = {
   .path = "show product skimg2",
   .short_help = "show product skimg2",
   .function = show_product_skimg2_cli,
+  .is_mp_safe = 1,
 };

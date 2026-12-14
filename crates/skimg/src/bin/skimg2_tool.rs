@@ -37,6 +37,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut target_uid = 1000u32;
     let mut target_port = 40001u16;
     let mut drop_target = false;
+    let mut include_group_subject = false;
     let mut run_budget = 1024 * 1024usize; // 1 MiB run chunks -> <8 MiB total RAM
 
     let mut i = 0;
@@ -53,6 +54,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--uid" => { i += 1; target_uid = args[i].parse()?; }
             "--port" => { i += 1; target_port = args[i].parse()?; }
             "--drop-target" => { drop_target = true; }
+            "--include-group-subject" => { include_group_subject = true; }
             "--run-budget" => { i += 1; run_budget = args[i].parse()?; }
             other => return Err(format!("unknown arg: {other}").into()),
         }
@@ -188,7 +190,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ]),
             };
             let mut subjects = vec![SubjectKey { kind: SUBJECT_UID, id: uid as u64 }];
-            if (rank % 16) == 0 {
+            if include_group_subject && (rank % 16) == 0 {
                 subjects.push(SubjectKey { kind: SUBJECT_GROUP, id: (rank % 8) as u64 });
             }
             if rank <= 13 {
