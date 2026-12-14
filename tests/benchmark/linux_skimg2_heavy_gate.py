@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -51,8 +53,11 @@ TLS_PORT = 18443
 DNS_PORT = 53
 
 
-def require_isolated_netns() -> None:
-    """Refuse to run --inside unless kernel NS_GET_USERNS proves we own a fresh empty netns."""
+def require_isolated_netns(ready_fd: int) -> None:
+    """Refuse to run --inside unless invoked by our own fresh unshare -Urn launcher."""
+    nonce = os.environ.get("SAKAMOTO_SKIMG2_GATE_NONCE", "")
+    require(len(nonce) == 32 and ready_fd >= 0,
+            "refusing direct --inside invocation outside launcher unshare -Urn")
     NS_GET_USERNS = 0xB701
     net_fd = os.open("/proc/self/ns/net", os.O_RDONLY)
     owner_fd = -1
@@ -79,6 +84,9 @@ def require_isolated_netns() -> None:
         f"(owner={(st_owner.st_dev, st_owner.st_ino)} user={(st_user.st_dev, st_user.st_ino)} "
         f"uid_map={uid_lines!r} ifaces={ifaces!r})",
     )
+    # Acknowledge fresh netns creation back to parent launcher over private pipe
+    os.write(ready_fd, nonce.encode("ascii"))
+    os.close(ready_fd)
 
 
 def build_dns_query(domain: str, qid: int = 0x1234) -> bytes:
@@ -398,7 +406,26 @@ def run_udp_probe(srv: socket.socket, local_ip: str, remote_ip: str, port: int, 
 
 
 def run_inside_ns(args: argparse.Namespace) -> dict:
-    require_isolated_netns()
+    require_isolated_netns(args.ready_fd)
+    run_id = args.run_id
+    require(bool(run_id), "missing --run-id")
+    git_p = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+        text=True, capture_output=True, check=False,
+    )
+    require(git_p.returncode == 0 and len(git_p.stdout.strip()) == 40,
+            f"failed to resolve git HEAD: rc={git_p.returncode} err={git_p.stderr}")
+    git_head_full = git_p.stdout.strip()
+    git_head = git_head_full[:8]
+    plugin_path = (Path(args.artifact) / "lib/vpp_plugins/product_core_plugin.so").resolve()
+    require(plugin_path.is_file(), f"missing plugin binary: {plugin_path}")
+    plugin_st_before = plugin_path.stat()
+    plugin_sha256 = hashlib.sha256(plugin_path.read_bytes()).hexdigest()
+    props_path = Path(args.artifact) / "product-vpp-artifact.properties"
+    if props_path.is_file():
+        props_text = props_path.read_text()
+        require(plugin_sha256 in props_text,
+                f"plugin_sha256 {plugin_sha256} does not match {props_path}")
     uid = args.uid
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -488,6 +515,15 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         product = StandaloneSkimg2Product(ns_args, runtime, uid, trusted_dir)
 
         with gate_endpoints() as (listeners, http_srv, tls_srv, dns_udp, dns_tcp), product.running():
+            # Verify VPP process actually mapped our exact resolved product_core_plugin.so inode!
+            maps_text = Path(f"/proc/{product.pid}/maps").read_text()
+            require(
+                any(
+                    str(plugin_path) in ln and f" {plugin_st_before.st_ino} " in ln
+                    for ln in maps_text.splitlines()
+                ),
+                f"VPP pid={product.pid} did not map expected plugin {plugin_path} (ino={plugin_st_before.st_ino})",
+            )
             smaps_before = read_smaps_rollup_kib(product.pid)
             require("Pss_Anon" in smaps_before and "Pss_File" in smaps_before, f"incomplete smaps: {smaps_before}")
             # Confirm boot-time legacy bank is TRULY UNPUBLISHED:
@@ -582,16 +618,24 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             tcp_dns_allow = run_tcp_dns_probe(dns_tcp, peer_l, peer_r, "allowed.example.test", expect_allow=True)
             tcp_dns_unknown_caller = run_tcp_dns_probe(dns_tcp, peer_l, peer_r, "sub.blocked.example.test", expect_allow=True)
 
-            # Verify exact 5-tuple + incarnation + active rev=1 SKIMG002 snapshot_hash attribution!
+            # Verify exact 5-tuple (key_a, key_b, proto=6, sport, dport) + incarnation + rev=1 snapshot_hash!
             _, flows_dom = vppctl(product, "show", "product", "flows")
-            (out_dir / "flows_dom.txt").write_text(flows_dom + "\n")
+            (out_dir / "flows_dom.txt").write_text(
+                f"# run_id={run_id} git_head={git_head_full} plugin_sha256={plugin_sha256} rev1_snapshot_hash={rev1_hash}\n"
+                + flows_dom + "\n"
+            )
+            peer_l_hex = "00" * 12 + socket.inet_aton(peer_l).hex()
+            peer_r_hex = "00" * 12 + socket.inet_aton(peer_r).hex()
             all_lines = flows_dom.splitlines()
             flow_kvs = [parse_kv(ln) for ln in all_lines if ln.strip().startswith("flow.entry ")]
             http_kvs = [parse_kv(ln) for ln in all_lines if ln.strip().startswith("flow.http ")]
             sni_kvs = [parse_kv(ln) for ln in all_lines if ln.strip().startswith("flow.sni ")]
             http_drop_flows = [
                 kv for kv in flow_kvs
-                if kv.get("port_a") == str(http_block["local_port"])
+                if kv.get("protocol") == "6"
+                and kv.get("key_a") == peer_l_hex
+                and kv.get("key_b") == peer_r_hex
+                and kv.get("port_a") == str(http_block["local_port"])
                 and kv.get("port_b") == str(HTTP_PORT)
                 and kv.get("decision") == "2"
                 and kv.get("rule") == "900002"
@@ -599,7 +643,10 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             ]
             tls_drop_flows = [
                 kv for kv in flow_kvs
-                if kv.get("port_a") == str(tls_block["local_port"])
+                if kv.get("protocol") == "6"
+                and kv.get("key_a") == peer_l_hex
+                and kv.get("key_b") == peer_r_hex
+                and kv.get("port_a") == str(tls_block["local_port"])
                 and kv.get("port_b") == str(TLS_PORT)
                 and kv.get("decision") == "2"
                 and kv.get("rule") == "900002"
@@ -750,6 +797,9 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             evals_before_delta = swap_result["evals_before"] - evals_pre_swap_load
             evals_after_delta = evals_after_swap_load - swap_result["evals_after"]
             (out_dir / "swap_window.json").write_text(json.dumps({
+                "run_id": run_id,
+                "git_head": git_head_full,
+                "plugin_sha256": plugin_sha256,
                 "t_load_start": t_load_start, "t_swap_start": swap_result["t_start"],
                 "t_swap_end": swap_result["t_end"], "t_load_end": t_load_end,
                 "evals_pre_load": evals_pre_swap_load, "evals_before_swap": swap_result["evals_before"],
@@ -905,16 +955,20 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             require(anon_delta_kib <= 4096, f"SKIMG002 anon PSS bloat too high: +{anon_delta_kib} KiB")
             require(file_delta_kib <= 20480, f"SKIMG002 file PSS exceeds 20 MiB cap: +{file_delta_kib} KiB")
 
-    git_head = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
-        text=True, capture_output=True, check=False,
-    ).stdout.strip()
-    plugin_path = Path(args.artifact) / "lib/vpp_plugins/product_core_plugin.so"
-    plugin_sha256 = hashlib.sha256(plugin_path.read_bytes()).hexdigest() if plugin_path.exists() else ""
+    # Confirm plugin binary did not change on disk during measurement
+    plugin_st_after = plugin_path.stat()
+    require(
+        (plugin_st_after.st_dev, plugin_st_after.st_ino) == (plugin_st_before.st_dev, plugin_st_before.st_ino)
+        and hashlib.sha256(plugin_path.read_bytes()).hexdigest() == plugin_sha256,
+        f"plugin binary mutated during run: {plugin_path}",
+    )
 
     return {
         "verdict": "PASS",
+        "run_id": run_id,
         "git_head": git_head,
+        "git_head_full": git_head_full,
+        "plugin_path": str(plugin_path),
         "plugin_sha256": plugin_sha256,
         "standalone_unpublished_legacy_bank": True,
         "boot_legacy_publications": 0,
@@ -978,6 +1032,8 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--inside", action="store_true")
+    ap.add_argument("--ready-fd", type=int, default=-1)
+    ap.add_argument("--run-id", default="")
     ap.add_argument("--stage", default=str(ROOT / "build-output/vpp-host-stage"))
     ap.add_argument("--artifact", default=str(ROOT / "build-output/product-vpp-host"))
     ap.add_argument("--tool", default=str(ROOT / "build-output/.cache-v2/cargo/host/release/skimg2_tool"))
@@ -990,14 +1046,23 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.inside:
-        # Remove any stale PASS summary before running so a failed run never leaves old PASS behind!
-        (Path(args.out_dir) / "summary.json").unlink(missing_ok=True)
+        # Remove stale evidence files so a failed run never leaves old PASS artifacts behind!
+        out_root = Path(args.out_dir)
+        for stale in ("summary.json", "flows_dom.txt", "swap_window.json"):
+            (out_root / stale).unlink(missing_ok=True)
+        run_id = uuid.uuid4().hex
+        nonce = secrets.token_hex(16)
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(w_fd, True)
         env = dict(os.environ)
         env["SAKAMOTO_SKIMG2_GATE_ISOLATED"] = "1"
+        env["SAKAMOTO_SKIMG2_GATE_NONCE"] = nonce
         cmd = [
             "unshare", "-Urn", "--",
             sys.executable, str(Path(__file__).resolve()),
             "--inside",
+            "--ready-fd", str(w_fd),
+            "--run-id", run_id,
             "--stage", args.stage,
             "--artifact", args.artifact,
             "--tool", args.tool,
@@ -1008,8 +1073,19 @@ def main() -> int:
             "--ip4", str(args.ip4),
             "--ip6", str(args.ip6),
         ]
-        p = subprocess.run(cmd, env=env)
-        return p.returncode
+        p = subprocess.Popen(cmd, env=env, pass_fds=(w_fd,))
+        os.close(w_fd)
+        ack = b""
+        while len(ack) < len(nonce):
+            chunk = os.read(r_fd, len(nonce) - len(ack))
+            if not chunk:
+                break
+            ack += chunk
+        os.close(r_fd)
+        rc = p.wait()
+        if rc == 0 and ack.decode("ascii", errors="replace") != nonce:
+            raise SystemExit("launcher failed to receive fresh unshare -Urn handshake nonce")
+        return rc
 
     summary = run_inside_ns(args)
     out_path = Path(args.out_dir) / "summary.json"
