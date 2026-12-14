@@ -1553,6 +1553,7 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
 {
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   u64 ready = hold->pending;
+  u32 retry_budget = PRODUCT_PACKET_BATCH_SIZE * 2;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_primary_batch_t batch;
   batch.count = 0;
@@ -1561,7 +1562,7 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
     {
       /* Bound reservations by this turn's budget, even with >4 full
        * FIFOs. The round-robin walk below spends every grant exactly once. */
-      u32 remaining = PRODUCT_PACKET_BATCH_SIZE;
+      u32 remaining = retry_budget;
       u32 queues = __builtin_popcountll (ready);
       for (u64 pending = ready; pending; pending &= pending - 1)
         {
@@ -1574,7 +1575,7 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
     }
 #endif
-  for (u32 budget = PRODUCT_PACKET_BATCH_SIZE; ready && budget; --budget)
+  for (u32 budget = retry_budget; ready && budget; --budget)
     {
       u64 next = ready & (~UINT64_C (0) << hold->cursor);
       u16 owner = __builtin_ctzll (next ? next : ready);
@@ -1606,6 +1607,8 @@ product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
           if (graph->window_credit && !--grants[owner]) ready &= ~bit;
           product_primary_batch_stage (vm, &batch, bi, &metadata);
+          if (batch.count == PRODUCT_PACKET_BATCH_SIZE)
+            product_primary_batch_publish (vm, node, &batch);
           continue;
 #else
           product_packet_processing_bypass_reason_t reason;

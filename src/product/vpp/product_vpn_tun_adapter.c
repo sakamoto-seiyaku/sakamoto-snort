@@ -241,10 +241,20 @@ static u32 tun_primary_hint(tun_lane_t *lane, u32 minimum)
       available = pressure.min_owner_remaining;
     u32 window = TUN_CAPTURE_BUDGET >> lane->pressure_shift;
     /* A skewed burst may all hash to the weakest owner. Limit the first
-     * burst to its credit plus one FIFO, then leave room for retries. */
+     * burst to its credit plus one FIFO, then leave room for retries.
+     * When any owner approaches its hold limit, tighten capture softly
+     * (without globally pausing healthy siblings or spinning credit wakes). */
     if (tun.admit_hold) {
       u32 limit = tun.admit_hold_limit ? tun.admit_hold_limit : PRODUCT_VPN_ADMIT_HOLD_LIMIT;
-      u32 bound = lane->hold.pending ? 8 : pressure.min_owner_remaining + limit;
+      u32 bound = pressure.min_owner_remaining + limit;
+      if (lane->hold.pending) {
+        u32 max_hold = 0;
+        for (u64 m = lane->hold.pending; m; m &= m - 1) {
+          u32 c = lane->hold.queues[__builtin_ctzll(m)].count;
+          if (c > max_hold) max_hold = c;
+        }
+        bound = (max_hold + 8 >= limit) ? 2 : 8;
+      }
       if (window > bound) window = bound;
     }
     if (available > window) available = window;

@@ -16,7 +16,7 @@ typedef struct {
 /* An index in this FIFO still occupies its original capture slot. Only
  * the TUN worker touches the queue; the native buffer retains both the
  * parsed graph metadata and the adapter obligation. */
-#define PRODUCT_VPN_ADMIT_HOLD_LIMIT 64U
+#define PRODUCT_VPN_ADMIT_HOLD_LIMIT 128U
 typedef struct {
   uint32_t indices[PRODUCT_VPN_ADMIT_HOLD_LIMIT];
   uint8_t head, count;

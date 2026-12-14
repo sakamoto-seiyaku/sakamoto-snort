@@ -134,6 +134,8 @@ final class RuntimeDebugFaultHooks {
                     Log.isLoggable("SakamotoNoReactorHint", Log.DEBUG) ? "0" : "1");
             if (Log.isLoggable("SakamotoSmallAdmitHold", Log.DEBUG)) {
                 builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD_LIMIT", "16");
+            } else if (Log.isLoggable("SakamotoAdmitHold64", Log.DEBUG)) {
+                builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD_LIMIT", "64");
             }
             if (Log.isLoggable("SakamotoUdpLutCap2", Log.DEBUG)) {
                 builder.environment().put("SAKAMOTO_PRODUCT_UDP_LUT_CAP", "2");
@@ -167,6 +169,10 @@ final class RuntimeDebugFaultHooks {
         if (!service.rootNfqueueFaultMode.isEmpty()) {
             exports.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE=")
                     .append(RuntimeService.shellQuote(service.rootNfqueueFaultMode));
+        }
+        if (debuggable(service)) {
+            exports.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_GSO=")
+                    .append(Log.isLoggable("SakamotoNoRootGso", Log.DEBUG) ? "0" : "1");
         }
         String directory = trustDirectory(service);
         if (directory != null) {

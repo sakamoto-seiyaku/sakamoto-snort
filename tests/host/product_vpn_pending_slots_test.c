@@ -111,7 +111,13 @@ static void held_slots(void)
     assert(product_vpn_admit_push(&queues[i % 4], i));
   }
   assert(!product_vpn_pending_next(&ledger));
-  assert(!product_vpn_admit_push(&queues[0], 256));
+  assert(!product_vpn_admit_push_limit(&queues[0], 256, 64));
+  {
+    product_vpn_admit_fifo_t single = {0};
+    for (unsigned i = 0; i < PRODUCT_VPN_ADMIT_HOLD_LIMIT; ++i)
+      assert(product_vpn_admit_push(&single, i));
+    assert(!product_vpn_admit_push(&single, PRODUCT_VPN_ADMIT_HOLD_LIMIT));
+  }
   for (unsigned i = 0; i < 4; ++i) {
     product_vpn_admit_fifo_t *fifo = &queues[i];
     uint64_t replacement[7];
