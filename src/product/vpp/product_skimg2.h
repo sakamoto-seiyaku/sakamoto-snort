@@ -295,6 +295,9 @@ typedef struct {
     const char *domain;
     size_t domain_len;
     uint8_t domain_available;
+    /* When non-zero, omit optional service_id/geo_or_tag metadata unless an
+     * evaluated rule predicate actually requires domain/IP set lookups. */
+    uint8_t skip_metadata;
 } product_skimg2_packet_t;
 
 typedef struct {
@@ -317,6 +320,10 @@ typedef struct {
 void product_skimg2_eval(const product_skimg2_handle_t *h,
                          const product_skimg2_packet_t *pkt,
                          product_skimg2_eval_result_t *out);
+/* Unindexed full-semantics scalar evaluator (for differential oracle testing). */
+void product_skimg2_eval_scalar(const product_skimg2_handle_t *h,
+                                const product_skimg2_packet_t *pkt,
+                                product_skimg2_eval_result_t *out);
 
 uint32_t product_skimg2_collect_domain_sets(const product_skimg2_handle_t *h,
                                             const char *domain, size_t len,

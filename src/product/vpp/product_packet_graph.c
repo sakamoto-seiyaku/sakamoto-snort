@@ -4110,6 +4110,7 @@ product_packet_graph_skimg2_evaluate (
   sk_pkt.protocol_set_known = packet->protocol_set_known ? 1 : 0;
   sk_pkt.sni_result = packet->sni_result;
   sk_pkt.domain_available = snapshot->domain_available ? 1 : 0;
+  sk_pkt.skip_metadata = 1;
   if (snapshot->domain_available && snapshot->domain_name && snapshot->domain_name_len)
     {
       sk_pkt.domain = snapshot->domain_name;
@@ -4217,6 +4218,7 @@ product_packet_graph_skimg2_dns_response_evaluate (
   sk_pkt.protocol_set = candidate.protocol_set;
   sk_pkt.protocol_set_known = candidate.protocol_set_known ? 1 : 0;
   sk_pkt.sni_result = candidate.sni_result;
+  sk_pkt.skip_metadata = 1;
 
   unsigned count = response->name_count ? response->name_count : 1;
   int have_explicit = 0;

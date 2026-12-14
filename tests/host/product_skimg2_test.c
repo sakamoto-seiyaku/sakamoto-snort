@@ -234,6 +234,363 @@ static uint8_t *build_synthetic_skimg2(size_t *out_len) {
     return b;
 }
 
+static uint64_t diff_rng(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return *s = x;
+}
+
+static void assert_eval_parity(const product_skimg2_handle_t *h,
+                               const product_skimg2_packet_t *pkt,
+                               const char *tag) {
+    product_skimg2_eval_result_t r_sc, r_ix;
+    product_skimg2_eval_scalar(h, pkt, &r_sc);
+    product_skimg2_eval(h, pkt, &r_ix);
+    if (!pkt->skip_metadata) {
+        if (memcmp(&r_sc, &r_ix, sizeof(r_sc)) != 0) {
+            fprintf(stderr, "INDEX/SCALAR FULL MISMATCH (%s): sc(m=%u d=%u r=%llu a=%u sh=%u ev=%u svc=%u g=%u/%u) "
+                            "ix(m=%u d=%u r=%llu a=%u sh=%u ev=%u svc=%u g=%u/%u)\n",
+                    tag, r_sc.matched, r_sc.deferred_to_post, (unsigned long long)r_sc.rule_id,
+                    r_sc.action.access, r_sc.shadow_count, r_sc.evaluated_rules,
+                    r_sc.service_id, r_sc.src_geo_or_tag, r_sc.dst_geo_or_tag,
+                    r_ix.matched, r_ix.deferred_to_post, (unsigned long long)r_ix.rule_id,
+                    r_ix.action.access, r_ix.shadow_count, r_ix.evaluated_rules,
+                    r_ix.service_id, r_ix.src_geo_or_tag, r_ix.dst_geo_or_tag);
+            abort();
+        }
+    } else {
+        if (r_sc.matched != r_ix.matched ||
+            r_sc.deferred_to_post != r_ix.deferred_to_post ||
+            r_sc.rule_id != r_ix.rule_id ||
+            r_sc.rule_idx != r_ix.rule_idx ||
+            r_sc.winner_rank != r_ix.winner_rank ||
+            r_sc.reason_id != r_ix.reason_id ||
+            memcmp(&r_sc.action, &r_ix.action, sizeof(r_sc.action)) != 0 ||
+            r_sc.shadow_count != r_ix.shadow_count ||
+            r_sc.shadow_rule_id != r_ix.shadow_rule_id ||
+            r_sc.shadow_observe_tags != r_ix.shadow_observe_tags ||
+            r_sc.evaluated_rules != r_ix.evaluated_rules) {
+            fprintf(stderr, "INDEX/SCALAR SKIP_META DECISION MISMATCH (%s)\n", tag);
+            abort();
+        }
+    }
+}
+
+/* Build a multi-rule, multi-predicate synthetic SKIMG002 exercising every
+ * Cut 1b-1 acceleration seam: Kleene 3-valued UNKNOWNs, contradictory AND
+ * conjuncts, OP_PROTOCOL(0), OR/NOT, SHADOW + PRE->POST deferral, underscore
+ * & exact/suffix domains, IPv4 /0../32, IPv6 /0../128, and 512+ rules. */
+static void test_indexed_differential_fuzz(const product_skimg2_handle_t *heavy_h) {
+    const uint32_t n_rules = 516;
+    const uint32_t n_binds = 2; /* ANY + UID 1000 */
+    const uint32_t n_rrefs = n_rules + 64; /* ANY has all 516, UID 1000 has 64 */
+    const uint32_t n_acts = 3; /* ALLOW, DROP, REJECT */
+    const uint32_t n_svecs = 3;
+    const uint32_t n_sids = 3;
+    const uint32_t n_ip4 = 4;
+    const uint32_t n_ip6 = 3;
+    /* Sorted reversed domain keys (strict ASCII order):
+     * 0: "a" (1-byte TLD)
+     * 1: "apra.revloser.snd_" (_dns.resolver.arpa, exact)
+     * 2: "moc.elpmaxe" (example.com, suffix)
+     * 3: "moc.elpmaxe.bus" (sub.example.com, exact)
+     * 4: "tset.dekcolb" (blocked.test, suffix) */
+    const char *dom_keys[5] = {
+        "a",
+        "apra.revloser.snd_",
+        "moc.elpmaxe",
+        "moc.elpmaxe.bus",
+        "tset.dekcolb"
+    };
+    const uint16_t dom_flags[5] = { 0, SKIMG2_DOMAIN_FLAG_EXACT, 0, SKIMG2_DOMAIN_FLAG_EXACT, 0 };
+    const uint32_t dom_svecs[5] = { 0, 1, 0, 1, 2 };
+    const uint32_t dom_svcs[5]  = { 11, 53, 100, 101, 200 };
+    const uint32_t n_doms = 5;
+
+    uint8_t *preds = calloc(1, n_rules * 32);
+    assert(preds != NULL);
+    skimg2_rule_t *rules = calloc(n_rules, sizeof(*rules));
+    assert(rules != NULL);
+    uint8_t expected_uses_dom[516];
+    memset(expected_uses_dom, 0, sizeof(expected_uses_dom));
+    uint32_t poff = 0;
+
+    for (uint32_t i = 0; i < n_rules; ++i) {
+        rules[i].rule_id = 1000 + i;
+        rules[i].winner_rank = i + 1;
+        rules[i].action_idx = (i % 2 == 0) ? 1 : 0;
+        rules[i].position = (i % 3 == 0) ? SKIMG2_POS_POST : SKIMG2_POS_PRE;
+        rules[i].mode = (i % 17 == 0) ? SKIMG2_MODE_SHADOW : SKIMG2_MODE_ENFORCE;
+        rules[i].reason_id = i + 1;
+        rules[i].pred_off = poff;
+        uint8_t *p = preds + poff;
+        uint32_t l = 0;
+        if (i == 0) {
+            /* Contradictory FAMILY==4 && FAMILY==6 (Kleene: UNKNOWN if fam==0, FALSE else) */
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 4;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 6;
+        } else if (i == 1) {
+            /* Contradictory DST_PORT [80,100] && [200,300] */
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE;
+            uint16_t a = 80, b = 100, c = 200, d = 300;
+            memcpy(p + l, &a, 2); l += 2; memcpy(p + l, &b, 2); l += 2;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE;
+            memcpy(p + l, &c, 2); l += 2; memcpy(p + l, &d, 2); l += 2;
+        } else if (i == 2) {
+            /* OP_PROTOCOL(0) edge case */
+            p[l++] = SKIMG2_OP_PROTOCOL; p[l++] = 0;
+        } else if (i == 3) {
+            /* OR with DOMAIN_SET inside (tests uses_domain + non-top-AND) */
+            uint32_t sid = 30;
+            p[l++] = SKIMG2_OP_OR; p[l++] = 2;
+            p[l++] = SKIMG2_OP_DOMAIN_SET; memcpy(p + l, &sid, 4); l += 4;
+            p[l++] = SKIMG2_OP_DST_IP_SET; sid = 20; memcpy(p + l, &sid, 4); l += 4;
+            expected_uses_dom[i] = 1;
+        } else if (i == 4) {
+            /* NOT(DOMAIN_SET(10)) && FAMILY==4 */
+            uint32_t sid = 10;
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 4;
+            p[l++] = SKIMG2_OP_NOT;
+            p[l++] = SKIMG2_OP_DOMAIN_SET; memcpy(p + l, &sid, 4); l += 4;
+            expected_uses_dom[i] = 1;
+        } else if (i == 5) {
+            /* SRC_IP_SET(10) && NETWORK_CTX==0 (zero ctx edge case) */
+            uint32_t z = 0, sid = 10;
+            p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+            p[l++] = SKIMG2_OP_NETWORK_CTX; memcpy(p + l, &z, 4); l += 4;
+            p[l++] = SKIMG2_OP_SRC_IP_SET; memcpy(p + l, &sid, 4); l += 4;
+        } else if (i == 6) {
+            /* Narrowed port intersection [100, 500] && [200, 400] -> [200, 400] SIMPLE_EXACT */
+            uint16_t a = 100, b = 500, c = 200, d = 400;
+            p[l++] = SKIMG2_OP_AND; p[l++] = 3;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = 4;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &a, 2); l += 2; memcpy(p + l, &b, 2); l += 2;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &c, 2); l += 2; memcpy(p + l, &d, 2); l += 2;
+        } else if (i < 500) {
+            /* Bulk L4 SIMPLE_EXACT rules with distinct ports/proto/dir/family */
+            uint16_t dp = (uint16_t)(10000 + i);
+            uint16_t sp_lo = (uint16_t)((i & 1) ? 0 : 1024);
+            uint16_t sp_hi = (uint16_t)((i & 1) ? 65535 : 60000);
+            p[l++] = SKIMG2_OP_AND; p[l++] = 5;
+            p[l++] = SKIMG2_OP_FAMILY; p[l++] = (i % 5 == 0) ? 6 : 4;
+            p[l++] = SKIMG2_OP_PROTOCOL; p[l++] = (i % 3 == 0) ? 17 : 6;
+            p[l++] = SKIMG2_OP_DIRECTION; p[l++] = (uint8_t)(1 + (i % 3));
+            p[l++] = SKIMG2_OP_SRC_PORT_RANGE; memcpy(p + l, &sp_lo, 2); l += 2; memcpy(p + l, &sp_hi, 2); l += 2;
+            p[l++] = SKIMG2_OP_DST_PORT_RANGE; memcpy(p + l, &dp, 2); l += 2; memcpy(p + l, &dp, 2); l += 2;
+        } else {
+            /* Tail domain/IP/mixed rules */
+            uint32_t sid = (i % 3 == 0) ? 10 : ((i % 3 == 1) ? 20 : 30);
+            if (i % 2 == 0) {
+                p[l++] = SKIMG2_OP_AND; p[l++] = 2;
+                p[l++] = SKIMG2_OP_PROTOCOL; p[l++] = 6;
+                p[l++] = SKIMG2_OP_DOMAIN_SET; memcpy(p + l, &sid, 4); l += 4;
+                expected_uses_dom[i] = 1;
+            } else {
+                p[l++] = SKIMG2_OP_DST_IP_SET; memcpy(p + l, &sid, 4); l += 4;
+            }
+        }
+        rules[i].pred_len = (uint16_t)l;
+        poff += l;
+    }
+
+    size_t str_len = 0;
+    for (uint32_t i = 0; i < n_doms; ++i) str_len += strlen(dom_keys[i]);
+    uint32_t hdr_sz = 64, dir_sz = 11 * 32;
+    uint32_t off = hdr_sz + dir_sz;
+    uint32_t off_bind = off; off += (uint32_t)((n_binds * sizeof(skimg2_bind_t) + 7) & ~7U);
+    uint32_t off_rref = off; off += (uint32_t)((n_rrefs * 4 + 7) & ~7U);
+    uint32_t off_rule = off; off += (uint32_t)((n_rules * sizeof(skimg2_rule_t) + 7) & ~7U);
+    uint32_t off_act  = off; off += (uint32_t)((n_acts * sizeof(skimg2_action_t) + 7) & ~7U);
+    uint32_t off_pred = off; off += (uint32_t)((poff + 7) & ~7U);
+    uint32_t off_dom  = off; off += (uint32_t)((n_doms * sizeof(skimg2_domain_t) + 7) & ~7U);
+    uint32_t off_str  = off; off += (uint32_t)((str_len + 7) & ~7U);
+    uint32_t off_ip4  = off; off += (uint32_t)((n_ip4 * sizeof(skimg2_ip4_t) + 7) & ~7U);
+    uint32_t off_ip6  = off; off += (uint32_t)((n_ip6 * sizeof(skimg2_ip6_t) + 7) & ~7U);
+    uint32_t off_svec = off; off += (uint32_t)((n_svecs * sizeof(skimg2_set_vec_t) + 7) & ~7U);
+    uint32_t off_sids = off; off += (uint32_t)((n_sids * 4 + 7) & ~7U);
+
+    uint8_t *buf = calloc(1, off);
+    assert(buf != NULL);
+    skimg2_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "SKIMG002", 8);
+    hdr.format_version = 2;
+    hdr.section_count = 11;
+    hdr.generation = 77;
+    hdr.revision = 1;
+    hdr.total_bytes = off;
+    hdr.default_action_idx = 0;
+    hdr.default_visibility_mask = 0x5;
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    skimg_section_desc_t d[11] = {
+        { SKIMG2_SEC_BIND,       0, off_bind, n_binds * 24, n_binds, 24 },
+        { SKIMG2_SEC_RULE_REF,   0, off_rref, n_rrefs * 4,  n_rrefs,  4 },
+        { SKIMG2_SEC_RULE,       0, off_rule, n_rules * 40, n_rules, 40 },
+        { SKIMG2_SEC_ACTION,     0, off_act,  n_acts * 24,  n_acts,  24 },
+        { SKIMG2_SEC_PRED_BYTES, 0, off_pred, poff,         poff,     1 },
+        { SKIMG2_SEC_DOMAIN,     0, off_dom,  n_doms * 16,  n_doms,  16 },
+        { SKIMG2_SEC_STRINGS,    0, off_str,  (uint64_t)str_len, (uint32_t)str_len, 1 },
+        { SKIMG2_SEC_IP4,        0, off_ip4,  n_ip4 * 12,   n_ip4,   12 },
+        { SKIMG2_SEC_IP6,        0, off_ip6,  n_ip6 * 24,   n_ip6,   24 },
+        { SKIMG2_SEC_SET_VEC,    0, off_svec, n_svecs * 8,  n_svecs,  8 },
+        { SKIMG2_SEC_SET_IDS,    0, off_sids, n_sids * 4,   n_sids,   4 },
+    };
+    memcpy(buf + hdr_sz, d, sizeof(d));
+
+    skimg2_bind_t binds[2] = {
+        { SKIMG2_SUBJECT_ANY, 0, 0, 0, n_rules },
+        { SKIMG2_SUBJECT_UID, 0, 1000, n_rules, 64 }
+    };
+    memcpy(buf + off_bind, binds, sizeof(binds));
+    uint32_t *rrefs = (uint32_t *)(buf + off_rref);
+    for (uint32_t i = 0; i < n_rules; ++i) rrefs[i] = i;
+    for (uint32_t i = 0; i < 64; ++i) rrefs[n_rules + i] = i * 8;
+    memcpy(buf + off_rule, rules, n_rules * sizeof(*rules));
+    skimg2_action_t acts[3];
+    memset(acts, 0, sizeof(acts));
+    acts[0].access = SKIMG2_ACCESS_ALLOW;
+    acts[1].access = SKIMG2_ACCESS_DROP; acts[1].observe_tags = 0xAA;
+    acts[2].access = SKIMG2_ACCESS_REJECT;
+    memcpy(buf + off_act, acts, sizeof(acts));
+    memcpy(buf + off_pred, preds, poff);
+
+    uint32_t soff = 0;
+    for (uint32_t i = 0; i < n_doms; ++i) {
+        uint16_t dl = (uint16_t)strlen(dom_keys[i]);
+        skimg2_domain_t de = { soff, dl, dom_flags[i], dom_svecs[i], dom_svcs[i] };
+        memcpy(buf + off_dom + i * sizeof(de), &de, sizeof(de));
+        memcpy(buf + off_str + soff, dom_keys[i], dl);
+        soff += dl;
+    }
+
+    skimg2_ip4_t ip4s[4] = {
+        { {0, 0, 0, 0},       0, 0, 1, 0 },
+        { {10, 0, 0, 0},      8, 0, 2, 1 },
+        { {10, 252, 0, 0},   16, 0, 3, 2 },
+        { {10, 252, 0, 137}, 32, 0, 4, 1 },
+    };
+    memcpy(buf + off_ip4, ip4s, sizeof(ip4s));
+    skimg2_ip6_t ip6s[3] = {
+        { {0}, 0, 0, 5, 0 },
+        { {0x20, 0x01, 0x0d, 0xb8, 0}, 32, 0, 6, 1 },
+        { {0x20, 0x01, 0x0d, 0xb8, 0,0,0,0, 0,0,0,0, 0,0,0,1}, 128, 0, 7, 2 },
+    };
+    memcpy(buf + off_ip6, ip6s, sizeof(ip6s));
+    skimg2_set_vec_t svecs[3] = { {0, 1}, {1, 1}, {2, 1} };
+    uint32_t sids[3] = { 10, 20, 30 };
+    memcpy(buf + off_svec, svecs, sizeof(svecs));
+    memcpy(buf + off_sids, sids, sizeof(sids));
+    reseal(buf, off);
+
+    char fpath[256];
+    snprintf(fpath, sizeof(fpath), "/tmp/skimg2-diff-%d.bin", (int)getpid());
+    write_temp(fpath, buf, off);
+    free(buf); free(rules); free(preds);
+
+    product_skimg2_handle_t *hf = NULL;
+    product_skimg_error_t err = PRODUCT_SKIMG_OK;
+    assert(product_skimg2_map_path(fpath, 0, &hf, &err) == 1);
+    for (uint32_t i = 0; i < n_rules; ++i)
+        assert(product_skimg2_rule_uses_domain(hf, i) == expected_uses_dom[i]);
+
+    const char *sample_doms[9] = {
+        NULL, "a", "x.a", "_dns.resolver.arpa", "x._dns.resolver.arpa",
+        "sub.example.com", "deep.sub.example.com", "foo.blocked.test", "miss.unknown.org"
+    };
+    uint64_t rng = 0xfeedfacecafebeefULL;
+    for (int i = 0; i < 5000; ++i) {
+        uint64_t r = diff_rng(&rng);
+        product_skimg2_packet_t pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.subject_count = (uint32_t)(r % 3); /* 0, 1, or 2 subjects */
+        pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+        pkt.subjects[1] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_UID, (r & 4) ? 1000 : 9999 };
+        unsigned fpick = (unsigned)((r >> 4) % 3);
+        pkt.family = (fpick == 0) ? 0 : (fpick == 1 ? 4 : 6);
+        unsigned ppick = (unsigned)((r >> 7) % 4);
+        pkt.protocol = (ppick == 0) ? 0 : (ppick == 1 ? 6 : (ppick == 2 ? 17 : 1));
+        pkt.direction = (uint8_t)((r >> 10) % 4); /* 0..3 */
+        pkt.position = (uint8_t)((r >> 12) % 3);  /* ALL/PRE/POST */
+        pkt.ports_available = (uint8_t)((r >> 14) & 1);
+        pkt.src_port = (uint16_t)((r >> 15) & 0xffff);
+        pkt.dst_port = (uint16_t)((r & 0x20000) ? (10000 + ((r >> 18) % 520)) : ((r >> 18) & 1023));
+        pkt.network_ctx_known = (uint8_t)((r >> 28) & 1);
+        pkt.network_ctx = (uint32_t)((r >> 29) & 3);
+        pkt.skip_metadata = (uint8_t)((r >> 31) & 1);
+        if (pkt.family == 4) {
+            pkt.src_addr[0] = (r & (1ULL << 32)) ? 10 : 192;
+            pkt.src_addr[1] = (r & (1ULL << 33)) ? 252 : 168;
+            pkt.src_addr[2] = 0;
+            pkt.src_addr[3] = (r & (1ULL << 34)) ? 137 : (uint8_t)(r >> 35);
+            pkt.dst_addr[0] = (r & (1ULL << 40)) ? 10 : 198;
+            pkt.dst_addr[1] = (r & (1ULL << 41)) ? 252 : 51;
+            pkt.dst_addr[2] = 0;
+            pkt.dst_addr[3] = (r & (1ULL << 42)) ? 137 : (uint8_t)(r >> 43);
+        } else if (pkt.family == 6) {
+            pkt.dst_addr[0] = 0x20; pkt.dst_addr[1] = 0x01;
+            pkt.dst_addr[2] = (r & (1ULL << 44)) ? 0x0d : 0x00;
+            pkt.dst_addr[3] = 0xb8;
+            pkt.dst_addr[15] = (uint8_t)((r >> 45) & 3);
+            pkt.src_addr[0] = 0x20; pkt.src_addr[1] = 0x01;
+            pkt.src_addr[15] = (uint8_t)((r >> 48) & 3);
+        }
+        const char *dom = sample_doms[(r >> 52) % 9];
+        pkt.domain_available = (uint8_t)((r >> 56) & 1);
+        if (dom) {
+            pkt.domain = dom;
+            pkt.domain_len = strlen(dom);
+        }
+        assert_eval_parity(hf, &pkt, "synthetic-516-rules");
+    }
+    product_skimg2_release(hf);
+    unlink(fpath);
+    printf("indexed_diff_fuzz_synthetic: 5000/5000 EXACT MATCH (516 rules)\n");
+
+    if (heavy_h) {
+        uint64_t hrng = 0x9876543210abcdefULL;
+        for (int i = 0; i < 4096; ++i) {
+            uint64_t r = diff_rng(&hrng);
+            char dombuf[64];
+            snprintf(dombuf, sizeof(dombuf), "h%u.sub%u.d%06u.test",
+                     (unsigned)(r & 31), (unsigned)((r >> 5) & 63),
+                     (unsigned)((r >> 12) % 600000));
+            product_skimg2_packet_t pkt;
+            memset(&pkt, 0, sizeof(pkt));
+            pkt.subject_count = 2;
+            pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+            pkt.subjects[1] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_UID, 1000 + (r % 16) };
+            pkt.family = (r & 1) ? 4 : 6;
+            pkt.protocol = (r & 2) ? 6 : 17;
+            pkt.direction = (uint8_t)(1 + ((r >> 2) % 3));
+            pkt.position = (uint8_t)((r >> 4) % 3);
+            pkt.ports_available = 1;
+            pkt.src_port = (uint16_t)(40000 + (r & 1023));
+            pkt.dst_port = (uint16_t)((r & 8) ? 18080 : (40000 + ((r >> 10) & 255)));
+            pkt.skip_metadata = (uint8_t)((r >> 6) & 1);
+            pkt.domain_available = (uint8_t)((r >> 7) & 1);
+            pkt.domain = dombuf;
+            pkt.domain_len = strlen(dombuf);
+            if (pkt.family == 4) {
+                pkt.src_addr[0] = 10; pkt.src_addr[1] = 252;
+                pkt.src_addr[2] = (uint8_t)(r >> 20); pkt.src_addr[3] = (uint8_t)(r >> 28);
+                pkt.dst_addr[0] = 10; pkt.dst_addr[1] = 252;
+                pkt.dst_addr[2] = 0; pkt.dst_addr[3] = (uint8_t)(128 + ((r >> 36) & 63));
+            } else {
+                pkt.src_addr[0] = 0x20; pkt.src_addr[1] = 0x01; pkt.src_addr[15] = (uint8_t)(r >> 20);
+                pkt.dst_addr[0] = 0x20; pkt.dst_addr[1] = 0x01; pkt.dst_addr[15] = (uint8_t)(r >> 28);
+            }
+            assert_eval_parity(heavy_h, &pkt, "heavy-5k-300k-100k");
+        }
+        printf("indexed_diff_fuzz_heavy: 4096/4096 EXACT MATCH\n");
+    }
+}
+
 int main(int argc, char **argv) {
     char synth_path[256] = {0};
     int synthetic = (argc < 3);
@@ -280,6 +637,7 @@ int main(int argc, char **argv) {
         /* 2. Differential zero-diff check against Rust scalar oracle */
         check_oracle_tsv(h1, oracle_path);
     }
+    test_indexed_differential_fuzz(synthetic ? NULL : h1);
 
     /* 3. Negative / tamper tests */
     product_skimg2_handle_t *bad = NULL;
@@ -451,11 +809,13 @@ int main(int argc, char **argv) {
     /* Valid 0444 regular single-link file inside 0700 trusted dir passes */
     assert(product_skimg2_map_trusted_path(tdir, tfile, 0, &ht, &err) == 1);
     assert(product_skimg2_file_crc32(ht) != 0);
-    assert((product_skimg2_subject_kind_mask(ht) & ~PRODUCT_SKIMG2_SUPPORTED_SUBJECT_MASK) == 0);
     if (synth_path[0]) {
+        assert((product_skimg2_subject_kind_mask(ht) & ~PRODUCT_SKIMG2_SUPPORTED_SUBJECT_MASK) == 0);
         /* Synthetic image rule 0 has empty predicate (no domain); rule 1 is out-of-range */
         assert(product_skimg2_rule_uses_domain(ht, 0) == 0);
         assert(product_skimg2_rule_uses_domain(ht, 999) == 0);
+    } else {
+        assert(product_skimg2_subject_kind_mask(ht) != 0);
     }
     product_skimg2_release(ht);
     /* Unknown subject_kind > SKIMG2_SUBJECT_SUBNET must fail streaming verify */

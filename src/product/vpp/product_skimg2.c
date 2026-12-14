@@ -30,6 +30,42 @@
 
 #define SKIMG2_WINDOW_BYTES (256U * 1024U)
 #define SKIMG2_MAX_NAME 253U
+#define SKIMG2_DOM_ALPHA 40U
+#define SKIMG2_DOM_BUCKETS (SKIMG2_DOM_ALPHA * SKIMG2_DOM_ALPHA)
+#define SKIMG2_MAX_FAST_RULES 8192U
+#define SKIMG2_DOM_BLOOM_MAX_BYTES (256U * 1024U)
+#define SKIMG2_IP4_BLOOM_MAX_BYTES (64U * 1024U)
+#define SKIMG2_IP6_BLOOM_MAX_BYTES (32U * 1024U)
+
+enum {
+    SKIMG2_RFAST_SRC_PORT    = 1U << 0,
+    SKIMG2_RFAST_DST_PORT    = 1U << 1,
+    SKIMG2_RFAST_NET_CTX     = 1U << 2,
+    SKIMG2_RFAST_USES_DOMAIN = 1U << 3,
+    SKIMG2_RFAST_SIMPLE_EXACT = 1U << 4,
+    SKIMG2_RFAST_POS_POST    = 1U << 5,
+    SKIMG2_RFAST_SHADOW      = 1U << 6
+};
+
+typedef struct {
+    uint8_t req_family;
+    uint8_t req_proto;
+    uint8_t req_dir;
+    uint8_t flags;
+    uint16_t src_port_lo;
+    uint16_t src_port_hi;
+    uint16_t dst_port_lo;
+    uint16_t dst_port_hi;
+    uint32_t req_net_ctx;
+} skimg2_rule_fast_t;
+
+_Static_assert(sizeof(skimg2_rule_fast_t) == 16, "skimg2 rule_fast size");
+
+typedef struct {
+    uint64_t *words;     /* 64-byte aligned cache-line blocks (8 u64s/block) */
+    uint32_t block_mask; /* num_blocks - 1 */
+    uint32_t bytes;
+} skimg2_bloom_t;
 
 typedef struct {
     const uint8_t *base;
@@ -42,6 +78,18 @@ typedef struct {
     uint32_t starts[129];
 } skimg2_prefix_index_t;
 
+typedef struct {
+    skimg2_rule_fast_t *rule_fast;
+    uint32_t rule_fast_count;
+    skimg2_bloom_t dom_bloom;
+    skimg2_bloom_t ip4_bloom;
+    skimg2_bloom_t ip6_bloom;
+    uint32_t dom_starts[SKIMG2_DOM_BUCKETS + 1];
+    uint8_t has_domain_service_id;
+    uint8_t has_ip4_geo_tag;
+    uint8_t has_ip6_geo_tag;
+} skimg2_aux_index_t;
+
 struct product_skimg2_handle {
     const skimg2_header_t *header;
     size_t size;
@@ -49,7 +97,127 @@ struct product_skimg2_handle {
     uint64_t refs;
     skimg2_table_t secs[SKIMG2_MAX_SEC + 1];
     skimg2_prefix_index_t v4, v6;
+    skimg2_aux_index_t aux;
 };
+
+static inline uint32_t load_be32(const uint8_t p[4]) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline uint32_t mask_be32(uint32_t v, unsigned prefix) {
+    if (prefix == 0) return 0;
+    if (prefix >= 32) return v;
+    return v & (~0U << (32U - prefix));
+}
+
+static inline uint64_t mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t hash_bytes64(const uint8_t *p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)n * 0x9e3779b97f4a7c15ULL);
+    size_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h = mix64(h ^ w);
+        i += 8;
+    }
+    uint64_t tail = 0;
+    for (size_t k = 0; i + k < n; ++k)
+        tail |= (uint64_t)p[i + k] << (k * 8U);
+    return mix64(h ^ tail);
+}
+
+static inline uint64_t hash_ip4_prefix(uint32_t net_be32, uint8_t prefix) {
+    return mix64(((uint64_t)prefix << 32) | (uint64_t)net_be32);
+}
+
+static inline uint64_t hash_ip6_prefix(const uint8_t net[16], uint8_t prefix) {
+    uint64_t a, b;
+    memcpy(&a, net, 8);
+    memcpy(&b, net + 8, 8);
+    return mix64(mix64(a ^ ((uint64_t)prefix * 0x9e3779b97f4a7c15ULL)) ^ b);
+}
+
+static int bloom_alloc(skimg2_bloom_t *b, uint32_t count, uint32_t max_bytes) {
+    memset(b, 0, sizeof(*b));
+    if (count == 0) return 1;
+    uint32_t bytes = 64U;
+    while (bytes < max_bytes && bytes < count)
+        bytes <<= 1;
+    if (bytes > max_bytes) bytes = max_bytes;
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 64, bytes) != 0 || !ptr)
+        return 0;
+    memset(ptr, 0, bytes);
+    b->words = (uint64_t *)ptr;
+    b->block_mask = (bytes / 64U) - 1U;
+    b->bytes = bytes;
+    return 1;
+}
+
+static void bloom_free(skimg2_bloom_t *b) {
+    free(b->words);
+    memset(b, 0, sizeof(*b));
+}
+
+static inline void bloom_add(skimg2_bloom_t *b, uint64_t hv) {
+    if (!b->words) return;
+    uint32_t h1 = (uint32_t)hv;
+    uint32_t h2 = (uint32_t)(hv >> 32);
+    uint64_t *blk = b->words + ((size_t)(h2 & b->block_mask) << 3);
+    uint32_t p0 = h1 & 511U;
+    uint32_t p1 = (h1 >> 9) & 511U;
+    uint32_t p2 = (h1 >> 18) & 511U;
+    uint32_t p3 = (((h1 >> 27) & 31U) | (((h2 >> 12) & 15U) << 5)) & 511U;
+    blk[p0 >> 6] |= 1ULL << (p0 & 63U);
+    blk[p1 >> 6] |= 1ULL << (p1 & 63U);
+    blk[p2 >> 6] |= 1ULL << (p2 & 63U);
+    blk[p3 >> 6] |= 1ULL << (p3 & 63U);
+}
+
+static inline int bloom_maybe_has(const skimg2_bloom_t *b, uint64_t hv) {
+    if (!b->words) return 1;
+    uint32_t h1 = (uint32_t)hv;
+    uint32_t h2 = (uint32_t)(hv >> 32);
+    const uint64_t *blk = b->words + ((size_t)(h2 & b->block_mask) << 3);
+    uint32_t p0 = h1 & 511U;
+    uint32_t p1 = (h1 >> 9) & 511U;
+    uint32_t p2 = (h1 >> 18) & 511U;
+    uint32_t p3 = (((h1 >> 27) & 31U) | (((h2 >> 12) & 15U) << 5)) & 511U;
+    return ((blk[p0 >> 6] >> (p0 & 63U)) &
+            (blk[p1 >> 6] >> (p1 & 63U)) &
+            (blk[p2 >> 6] >> (p2 & 63U)) &
+            (blk[p3 >> 6] >> (p3 & 63U)) & 1ULL) != 0;
+}
+
+static inline uint32_t dom_char_rank(uint8_t c) {
+    if (c == '-') return 1U;
+    if (c == '.') return 2U;
+    if (c >= '0' && c <= '9') return 3U + (uint32_t)(c - '0');
+    if (c == '_') return 13U;
+    if (c >= 'a' && c <= 'z') return 14U + (uint32_t)(c - 'a');
+    return 0U;
+}
+
+static inline uint32_t dom_bucket_id(const uint8_t *k, size_t len) {
+    uint32_t r0 = len ? dom_char_rank(k[0]) : 0U;
+    uint32_t r1 = len > 1 ? dom_char_rank(k[1]) : 0U;
+    return r0 * SKIMG2_DOM_ALPHA + r1;
+}
+
+static void aux_index_free(skimg2_aux_index_t *aux) {
+    free(aux->rule_fast);
+    bloom_free(&aux->dom_bloom);
+    bloom_free(&aux->ip4_bloom);
+    bloom_free(&aux->ip6_bloom);
+    memset(aux, 0, sizeof(*aux));
+}
 
 static const uint32_t skimg2_strides[SKIMG2_MAX_SEC + 1] = {
     0,
@@ -273,12 +441,166 @@ static product_skimg_error_t validate_pred_bytes(const uint8_t *b, size_t len) {
     return pos == len ? PRODUCT_SKIMG_OK : PRODUCT_SKIMG_BOUNDS;
 }
 
-/* Streaming pread verification using at most 2 x 256 KiB buffers (<= 1 MiB). */
+/* Extract Kleene-sound top-level AND necessary conditions for O(1) rule
+ * rejection and zero-bytecode simple L4 evaluation. Only flattens top-level
+ * AND chains (never crosses OR/NOT); sets SKIMG2_RFAST_SIMPLE_EXACT iff the
+ * entire AST is completely captured without conflicting constraints. */
+static void extract_rule_fast_walk(const uint8_t *b, size_t *pos, int in_top_and,
+                                   skimg2_rule_fast_t *rf, int *simple_exact) {
+    uint8_t op = b[(*pos)++];
+    switch (op) {
+    case SKIMG2_OP_TRUE:
+        return;
+    case SKIMG2_OP_AND: {
+        uint8_t n = b[(*pos)++];
+        for (uint8_t i = 0; i < n; ++i)
+            extract_rule_fast_walk(b, pos, in_top_and, rf, simple_exact);
+        return;
+    }
+    case SKIMG2_OP_OR: {
+        *simple_exact = 0;
+        uint8_t n = b[(*pos)++];
+        for (uint8_t i = 0; i < n; ++i)
+            extract_rule_fast_walk(b, pos, 0, rf, simple_exact);
+        return;
+    }
+    case SKIMG2_OP_NOT:
+        *simple_exact = 0;
+        extract_rule_fast_walk(b, pos, 0, rf, simple_exact);
+        return;
+    case SKIMG2_OP_FAMILY: {
+        uint8_t f = b[(*pos)++];
+        if (in_top_and) {
+            if (rf->req_family == 0) rf->req_family = f;
+            else if (rf->req_family != f) *simple_exact = 0;
+        }
+        return;
+    }
+    case SKIMG2_OP_PROTOCOL: {
+        uint8_t p = b[(*pos)++];
+        if (in_top_and && p != 0) {
+            if (rf->req_proto == 0) rf->req_proto = p;
+            else if (rf->req_proto != p) *simple_exact = 0;
+        } else {
+            *simple_exact = 0;
+        }
+        return;
+    }
+    case SKIMG2_OP_DIRECTION: {
+        uint8_t d = b[(*pos)++];
+        if (in_top_and) {
+            if (rf->req_dir == 0) rf->req_dir = d;
+            else if (rf->req_dir != d) *simple_exact = 0;
+        }
+        return;
+    }
+    case SKIMG2_OP_NETWORK_CTX: {
+        uint32_t v; memcpy(&v, b + *pos, 4); *pos += 4;
+        if (in_top_and) {
+            if (!(rf->flags & SKIMG2_RFAST_NET_CTX)) {
+                rf->req_net_ctx = v;
+                rf->flags |= SKIMG2_RFAST_NET_CTX;
+            } else if (rf->req_net_ctx != v) {
+                *simple_exact = 0;
+            }
+        }
+        return;
+    }
+    case SKIMG2_OP_SRC_PORT_RANGE: {
+        uint16_t lo, hi;
+        memcpy(&lo, b + *pos, 2); memcpy(&hi, b + *pos + 2, 2);
+        *pos += 4;
+        if (in_top_and) {
+            if (!(rf->flags & SKIMG2_RFAST_SRC_PORT)) {
+                rf->src_port_lo = lo;
+                rf->src_port_hi = hi;
+                rf->flags |= SKIMG2_RFAST_SRC_PORT;
+            } else {
+                if (lo > rf->src_port_lo) rf->src_port_lo = lo;
+                if (hi < rf->src_port_hi) rf->src_port_hi = hi;
+                if (rf->src_port_lo > rf->src_port_hi) *simple_exact = 0;
+            }
+        }
+        return;
+    }
+    case SKIMG2_OP_DST_PORT_RANGE: {
+        uint16_t lo, hi;
+        memcpy(&lo, b + *pos, 2); memcpy(&hi, b + *pos + 2, 2);
+        *pos += 4;
+        if (in_top_and) {
+            if (!(rf->flags & SKIMG2_RFAST_DST_PORT)) {
+                rf->dst_port_lo = lo;
+                rf->dst_port_hi = hi;
+                rf->flags |= SKIMG2_RFAST_DST_PORT;
+            } else {
+                if (lo > rf->dst_port_lo) rf->dst_port_lo = lo;
+                if (hi < rf->dst_port_hi) rf->dst_port_hi = hi;
+                if (rf->dst_port_lo > rf->dst_port_hi) *simple_exact = 0;
+            }
+        }
+        return;
+    }
+    case SKIMG2_OP_DOMAIN_SET:
+        *simple_exact = 0;
+        rf->flags |= SKIMG2_RFAST_USES_DOMAIN;
+        *pos += 4;
+        return;
+    case SKIMG2_OP_IFINDEX:
+    case SKIMG2_OP_SRC_IP_SET:
+    case SKIMG2_OP_DST_IP_SET:
+        *simple_exact = 0;
+        *pos += 4;
+        return;
+    case SKIMG2_OP_SRC_CIDR4:
+    case SKIMG2_OP_DST_CIDR4:
+        *simple_exact = 0;
+        *pos += 5;
+        return;
+    case SKIMG2_OP_SRC_CIDR6:
+    case SKIMG2_OP_DST_CIDR6:
+        *simple_exact = 0;
+        *pos += 17;
+        return;
+    case SKIMG2_OP_CT_STATE:
+    case SKIMG2_OP_FLOW_DIRECTION:
+        *simple_exact = 0;
+        *pos += 1;
+        return;
+    case SKIMG2_OP_APP_PROTOCOL:
+        *simple_exact = 0;
+        *pos += 2;
+        return;
+    case SKIMG2_OP_SNI_ABSENT:
+        *simple_exact = 0;
+        return;
+    default:
+        *simple_exact = 0;
+        return;
+    }
+}
+
+static void build_rule_fast(const skimg2_rule_t *r, const uint8_t *pred_buf,
+                            skimg2_rule_fast_t *rf) {
+    memset(rf, 0, sizeof(*rf));
+    if (r->position == SKIMG2_POS_POST) rf->flags |= SKIMG2_RFAST_POS_POST;
+    if (r->mode == SKIMG2_MODE_SHADOW) rf->flags |= SKIMG2_RFAST_SHADOW;
+    int simple_exact = 1;
+    if (r->pred_len) {
+        size_t pos = 0;
+        extract_rule_fast_walk(pred_buf, &pos, 1, rf, &simple_exact);
+    }
+    if (simple_exact) rf->flags |= SKIMG2_RFAST_SIMPLE_EXACT;
+}
+
+/* Streaming pread verification using at most 2 x 256 KiB buffers (<= 1 MiB total
+ * including bounded auxiliary indices built inline in the same sequential pass). */
 static product_skimg_error_t verify_fd_streaming(
     int fd, size_t size, skimg2_header_t *hdr_out,
     skimg_section_desc_t dir_out[SKIMG2_MAX_SEC + 1],
-    skimg2_prefix_index_t *v4_out, skimg2_prefix_index_t *v6_out)
+    skimg2_prefix_index_t *v4_out, skimg2_prefix_index_t *v6_out,
+    skimg2_aux_index_t *aux_out)
 {
+    memset(aux_out, 0, sizeof(*aux_out));
     uint8_t *win_a = malloc(SKIMG2_WINDOW_BYTES);
     uint8_t *win_b = malloc(SKIMG2_WINDOW_BYTES);
     if (!win_a || !win_b) {
@@ -372,6 +694,11 @@ static product_skimg_error_t verify_fd_streaming(
     }
 
     /* 2. RULE + monotonic PRED_BYTES + monotonic RULE_NAMES (dual 256 KiB windows) */
+    if (rule_count > 0 && rule_count <= SKIMG2_MAX_FAST_RULES) {
+        aux_out->rule_fast = calloc(rule_count, sizeof(skimg2_rule_fast_t));
+        if (!aux_out->rule_fast) { err = PRODUCT_SKIMG_MEMORY; goto out; }
+        aux_out->rule_fast_count = rule_count;
+    }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_RULE].offset, dir_out[SKIMG2_SEC_RULE].length);
     seq_win_init(&wb, fd, win_b, SKIMG2_WINDOW_BYTES,
@@ -399,6 +726,8 @@ static product_skimg_error_t verify_fd_streaming(
             err = validate_pred_bytes(pred_buf, r.pred_len);
             if (err) goto out;
         }
+        if (aux_out->rule_fast)
+            build_rule_fast(&r, pred_buf, &aux_out->rule_fast[i]);
         pred_cursor += r.pred_len;
         if (r.name_off != name_cursor ||
             r.name_len > dir_out[SKIMG2_SEC_RULE_NAMES].length - name_cursor) {
@@ -470,6 +799,10 @@ static product_skimg_error_t verify_fd_streaming(
     if (set_cursor != set_id_count) { err = PRODUCT_SKIMG_BOUNDS; goto out; }
 
     /* 5. DOMAIN + monotonic STRINGS (dual 256 KiB windows — ZERO random seeks!) */
+    if (!bloom_alloc(&aux_out->dom_bloom, dir_out[SKIMG2_SEC_DOMAIN].entry_count,
+                     SKIMG2_DOM_BLOOM_MAX_BYTES)) {
+        err = PRODUCT_SKIMG_MEMORY; goto out;
+    }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_DOMAIN].offset, dir_out[SKIMG2_SEC_DOMAIN].length);
     seq_win_init(&wb, fd, win_b, SKIMG2_WINDOW_BYTES,
@@ -493,6 +826,9 @@ static product_skimg_error_t verify_fd_streaming(
         if (d.set_vec_idx != SKIMG2_NO_SET_VEC && d.set_vec_idx >= set_vec_count) {
             err = PRODUCT_SKIMG_BOUNDS; goto out;
         }
+        bloom_add(&aux_out->dom_bloom, hash_bytes64(cur_dom, d.name_len));
+        aux_out->dom_starts[dom_bucket_id(cur_dom, d.name_len) + 1]++;
+        if (d.service_id != 0) aux_out->has_domain_service_id = 1;
         memcpy(prev_dom, cur_dom, d.name_len);
         prev_dom_len = d.name_len;
         str_cursor += d.name_len;
@@ -500,9 +836,15 @@ static product_skimg_error_t verify_fd_streaming(
     if (str_cursor != dir_out[SKIMG2_SEC_STRINGS].length) {
         err = PRODUCT_SKIMG_BOUNDS; goto out;
     }
+    for (uint32_t b = 1; b <= SKIMG2_DOM_BUCKETS; ++b)
+        aux_out->dom_starts[b] += aux_out->dom_starts[b - 1];
 
-    /* 6. IP4 (single 256 KiB window + builds prefix_index_t) */
+    /* 6. IP4 (single 256 KiB window + builds prefix_index_t + 64B-blocked bloom) */
     memset(v4_out, 0, sizeof(*v4_out));
+    if (!bloom_alloc(&aux_out->ip4_bloom, dir_out[SKIMG2_SEC_IP4].entry_count,
+                     SKIMG2_IP4_BLOOM_MAX_BYTES)) {
+        err = PRODUCT_SKIMG_MEMORY; goto out;
+    }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_IP4].offset, dir_out[SKIMG2_SEC_IP4].length);
     skimg2_ip4_t prev4;
@@ -519,11 +861,17 @@ static product_skimg_error_t verify_fd_streaming(
         }
         if (!i || prev4.prefix_len != r.prefix_len)
             v4_out->starts[v4_out->count++] = i;
+        bloom_add(&aux_out->ip4_bloom, hash_ip4_prefix(load_be32(r.net), r.prefix_len));
+        if (r.geo_or_tag != 0) aux_out->has_ip4_geo_tag = 1;
         prev4 = r;
     }
 
-    /* 7. IP6 (single 256 KiB window + builds prefix_index_t) */
+    /* 7. IP6 (single 256 KiB window + builds prefix_index_t + 64B-blocked bloom) */
     memset(v6_out, 0, sizeof(*v6_out));
+    if (!bloom_alloc(&aux_out->ip6_bloom, dir_out[SKIMG2_SEC_IP6].entry_count,
+                     SKIMG2_IP6_BLOOM_MAX_BYTES)) {
+        err = PRODUCT_SKIMG_MEMORY; goto out;
+    }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_IP6].offset, dir_out[SKIMG2_SEC_IP6].length);
     skimg2_ip6_t prev6;
@@ -540,6 +888,8 @@ static product_skimg_error_t verify_fd_streaming(
         }
         if (!i || prev6.prefix_len != r.prefix_len)
             v6_out->starts[v6_out->count++] = i;
+        bloom_add(&aux_out->ip6_bloom, hash_ip6_prefix(r.net, r.prefix_len));
+        if (r.geo_or_tag != 0) aux_out->has_ip6_geo_tag = 1;
         prev6 = r;
     }
 
@@ -562,6 +912,8 @@ static product_skimg_error_t verify_fd_streaming(
 out:
     free(win_a);
     free(win_b);
+    if (err != PRODUCT_SKIMG_OK)
+        aux_index_free(aux_out);
     return err;
 }
 
@@ -612,7 +964,8 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
     skimg2_header_t hdr;
     skimg_section_desc_t dir[SKIMG2_MAX_SEC + 1];
     skimg2_prefix_index_t v4, v6;
-    product_skimg_error_t code = verify_fd_streaming(fd, size, &hdr, dir, &v4, &v6);
+    skimg2_aux_index_t aux;
+    product_skimg_error_t code = verify_fd_streaming(fd, size, &hdr, dir, &v4, &v6, &aux);
     if (code) return skimg2_ret(err, code);
 
     /* Ensure the inode did not mutate between streaming verify and mmap */
@@ -627,13 +980,18 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
         st_after.st_mtim.tv_nsec != st_before.st_mtim.tv_nsec ||
         st_after.st_ctim.tv_sec != st_before.st_ctim.tv_sec ||
         st_after.st_ctim.tv_nsec != st_before.st_ctim.tv_nsec) {
+        aux_index_free(&aux);
         return skimg2_ret(err, PRODUCT_SKIMG_IO);
     }
 
     void *base = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    if (base == MAP_FAILED) {
+        aux_index_free(&aux);
+        return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    }
     product_skimg2_handle_t *h = calloc(1, sizeof(*h));
     if (!h) {
+        aux_index_free(&aux);
         munmap(base, size);
         return skimg2_ret(err, PRODUCT_SKIMG_MEMORY);
     }
@@ -642,6 +1000,7 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
     h->refs = 1;
     h->v4 = v4;
     h->v6 = v6;
+    h->aux = aux;
     for (unsigned k = 1; k <= SKIMG2_MAX_SEC; ++k) {
         if (dir[k].kind == k) {
             h->secs[k].base = (const uint8_t *)base + dir[k].offset;
@@ -737,6 +1096,7 @@ int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
 
 void product_skimg2_release(product_skimg2_handle_t *h) {
     if (h && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        aux_index_free(&h->aux);
         munmap((void *)h->header, h->size);
         free(h);
     }
@@ -858,6 +1218,8 @@ static int pred_scan_domain(const uint8_t *b, size_t len, size_t *pos, unsigned 
 
 int product_skimg2_rule_uses_domain(const product_skimg2_handle_t *h, uint32_t rule_idx) {
     if (!h || rule_idx >= h->secs[SKIMG2_SEC_RULE].count) return 0;
+    if (h->aux.rule_fast && rule_idx < h->aux.rule_fast_count)
+        return (h->aux.rule_fast[rule_idx].flags & SKIMG2_RFAST_USES_DOMAIN) != 0;
     const skimg2_rule_t *rules = (const skimg2_rule_t *)h->secs[SKIMG2_SEC_RULE].base;
     const skimg2_rule_t *r = &rules[rule_idx];
     if (r->pred_len == 0) return 0;
@@ -1044,7 +1406,8 @@ static uint32_t collect_domain_sets_ex(const product_skimg2_handle_t *h,
                                        const char *domain, size_t len,
                                        uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
                                        uint32_t *service_id_out,
-                                       uint8_t *overflow_out) {
+                                       uint8_t *overflow_out,
+                                       int use_index) {
     if (service_id_out) *service_id_out = 0;
     if (overflow_out) *overflow_out = 0;
     if (!h || !domain || !len || len > SKIMG2_MAX_NAME + 1) return 0;
@@ -1068,6 +1431,7 @@ static uint32_t collect_domain_sets_ex(const product_skimg2_handle_t *h,
 
     const skimg2_domain_t *rows = (const skimg2_domain_t *)h->secs[SKIMG2_SEC_DOMAIN].base;
     uint32_t row_count = h->secs[SKIMG2_SEC_DOMAIN].count;
+    if (!row_count) return 0;
     const uint8_t *strs = h->secs[SKIMG2_SEC_STRINGS].base;
     size_t full_len = n;
     uint32_t out_count = 0;
@@ -1075,6 +1439,15 @@ static uint32_t collect_domain_sets_ex(const product_skimg2_handle_t *h,
 
     while (n) {
         uint32_t lo = 0, hi = row_count;
+        if (use_index) {
+            uint32_t bid = dom_bucket_id(key, n);
+            lo = h->aux.dom_starts[bid];
+            hi = h->aux.dom_starts[bid + 1];
+            if (lo >= hi || !bloom_maybe_has(&h->aux.dom_bloom, hash_bytes64(key, n))) {
+                while (n && key[--n] != '.') {}
+                continue;
+            }
+        }
         while (lo < hi) {
             uint32_t mid = (lo + hi) >> 1;
             const skimg2_domain_t *r = &rows[mid];
@@ -1099,38 +1472,76 @@ uint32_t product_skimg2_collect_domain_sets(const product_skimg2_handle_t *h,
                                             const char *domain, size_t len,
                                             uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
                                             uint32_t *service_id_out) {
-    return collect_domain_sets_ex(h, domain, len, sets, service_id_out, NULL);
+    return collect_domain_sets_ex(h, domain, len, sets, service_id_out, NULL, 1);
 }
 
-static uint32_t collect_ip_sets(const product_skimg2_handle_t *h,
-                                skimg2_table_t t, const skimg2_prefix_index_t *idx,
-                                const uint8_t *addr, unsigned width, unsigned stride,
-                                uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
-                                uint16_t *geo_out, uint8_t *overflow_out) {
+static uint32_t collect_ip4_sets_ex(const product_skimg2_handle_t *h,
+                                    const uint8_t addr[4],
+                                    uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
+                                    uint16_t *geo_out, uint8_t *overflow_out,
+                                    int use_index) {
     if (geo_out) *geo_out = 0;
     if (overflow_out) *overflow_out = 0;
+    skimg2_table_t t = h->secs[SKIMG2_SEC_IP4];
     if (!t.count) return 0;
-    uint8_t key[16];
-    memcpy(key, addr, width);
+    const skimg2_ip4_t *rows = (const skimg2_ip4_t *)t.base;
+    const skimg2_prefix_index_t *idx = &h->v4;
+    uint32_t addr_be = load_be32(addr);
     uint32_t out_count = 0;
     uint16_t geo = 0;
     uint32_t end = t.count;
     for (uint32_t g = idx->count; g; --g) {
         uint32_t lo = idx->starts[g - 1], hi = end;
         end = lo;
-        unsigned prefix = t.base[(size_t)lo * stride + width];
-        mask_ip(key, width, prefix);
+        uint8_t prefix = rows[lo].prefix_len;
+        uint32_t key_be = mask_be32(addr_be, prefix);
+        if (use_index && !bloom_maybe_has(&h->aux.ip4_bloom, hash_ip4_prefix(key_be, prefix)))
+            continue;
         while (lo < hi) {
             uint32_t mid = (lo + hi) >> 1;
-            const uint8_t *row = t.base + (size_t)mid * stride;
-            int cmp = memcmp(row, key, width);
+            uint32_t row_be = load_be32(rows[mid].net);
+            if (row_be == key_be) {
+                append_set_vec(h, rows[mid].set_vec_idx, sets, &out_count, overflow_out);
+                if (geo == 0) geo = rows[mid].geo_or_tag;
+                break;
+            }
+            if (row_be < key_be) lo = mid + 1;
+            else hi = mid;
+        }
+    }
+    if (geo_out) *geo_out = geo;
+    return out_count;
+}
+
+static uint32_t collect_ip6_sets_ex(const product_skimg2_handle_t *h,
+                                    const uint8_t addr[16],
+                                    uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
+                                    uint16_t *geo_out, uint8_t *overflow_out,
+                                    int use_index) {
+    if (geo_out) *geo_out = 0;
+    if (overflow_out) *overflow_out = 0;
+    skimg2_table_t t = h->secs[SKIMG2_SEC_IP6];
+    if (!t.count) return 0;
+    const skimg2_ip6_t *rows = (const skimg2_ip6_t *)t.base;
+    const skimg2_prefix_index_t *idx = &h->v6;
+    uint8_t key[16];
+    memcpy(key, addr, 16);
+    uint32_t out_count = 0;
+    uint16_t geo = 0;
+    uint32_t end = t.count;
+    for (uint32_t g = idx->count; g; --g) {
+        uint32_t lo = idx->starts[g - 1], hi = end;
+        end = lo;
+        uint8_t prefix = rows[lo].prefix_len;
+        mask_ip(key, 16, prefix);
+        if (use_index && !bloom_maybe_has(&h->aux.ip6_bloom, hash_ip6_prefix(key, prefix)))
+            continue;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi) >> 1;
+            int cmp = memcmp(rows[mid].net, key, 16);
             if (cmp == 0) {
-                uint32_t vec_idx;
-                uint16_t tag;
-                memcpy(&tag, row + width + 2, 2);
-                memcpy(&vec_idx, row + width + 4, 4);
-                append_set_vec(h, vec_idx, sets, &out_count, overflow_out);
-                if (geo == 0) geo = tag;
+                append_set_vec(h, rows[mid].set_vec_idx, sets, &out_count, overflow_out);
+                if (geo == 0) geo = rows[mid].geo_or_tag;
                 break;
             }
             if (cmp < 0) lo = mid + 1;
@@ -1146,8 +1557,7 @@ uint32_t product_skimg2_collect_ip4_sets(const product_skimg2_handle_t *h,
                                          uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
                                          uint16_t *geo_out) {
     if (!h || !addr) { if (geo_out) *geo_out = 0; return 0; }
-    return collect_ip_sets(h, h->secs[SKIMG2_SEC_IP4], &h->v4, addr, 4,
-                           sizeof(skimg2_ip4_t), sets, geo_out, NULL);
+    return collect_ip4_sets_ex(h, addr, sets, geo_out, NULL, 1);
 }
 
 uint32_t product_skimg2_collect_ip6_sets(const product_skimg2_handle_t *h,
@@ -1155,26 +1565,66 @@ uint32_t product_skimg2_collect_ip6_sets(const product_skimg2_handle_t *h,
                                          uint32_t sets[SKIMG2_MAX_ACCUM_SETS],
                                          uint16_t *geo_out) {
     if (!h || !addr) { if (geo_out) *geo_out = 0; return 0; }
-    return collect_ip_sets(h, h->secs[SKIMG2_SEC_IP6], &h->v6, addr, 16,
-                           sizeof(skimg2_ip6_t), sets, geo_out, NULL);
+    return collect_ip6_sets_ex(h, addr, sets, geo_out, NULL, 1);
 }
 
 enum { TRI_FALSE = 0, TRI_TRUE = 1, TRI_UNKNOWN = 2 };
 
 typedef struct {
+    const product_skimg2_handle_t *h;
     const product_skimg2_packet_t *pkt;
-    const uint32_t *dom_sets;
-    uint32_t dom_count;
-    uint8_t dom_overflow;
-    const uint32_t *src_sets;
-    uint32_t src_count;
-    uint8_t src_overflow;
-    const uint32_t *dst_sets;
-    uint32_t dst_count;
-    uint8_t dst_overflow;
+    product_skimg2_eval_result_t *out;
+    uint32_t dom_sets[SKIMG2_MAX_ACCUM_SETS];
+    uint32_t src_sets[SKIMG2_MAX_ACCUM_SETS];
+    uint32_t dst_sets[SKIMG2_MAX_ACCUM_SETS];
+    uint32_t dom_count, src_count, dst_count;
+    uint8_t dom_overflow, src_overflow, dst_overflow;
+    uint8_t dom_loaded, src_loaded, dst_loaded;
+    uint8_t use_index;
 } eval_ctx_t;
 
-static int eval_pred_step(const uint8_t *b, size_t *pos, const eval_ctx_t *ctx) {
+static inline void ensure_dom_sets(eval_ctx_t *ctx) {
+    if (ctx->dom_loaded) return;
+    ctx->dom_loaded = 1;
+    const product_skimg2_packet_t *pkt = ctx->pkt;
+    if (pkt->domain_available && pkt->domain && pkt->domain_len) {
+        ctx->dom_count = collect_domain_sets_ex(
+            ctx->h, pkt->domain, pkt->domain_len, ctx->dom_sets,
+            &ctx->out->service_id, &ctx->dom_overflow, ctx->use_index);
+    }
+}
+
+static inline void ensure_src_ip_sets(eval_ctx_t *ctx) {
+    if (ctx->src_loaded) return;
+    ctx->src_loaded = 1;
+    const product_skimg2_packet_t *pkt = ctx->pkt;
+    if (pkt->family == 4) {
+        ctx->src_count = collect_ip4_sets_ex(
+            ctx->h, pkt->src_addr, ctx->src_sets,
+            &ctx->out->src_geo_or_tag, &ctx->src_overflow, ctx->use_index);
+    } else if (pkt->family == 6) {
+        ctx->src_count = collect_ip6_sets_ex(
+            ctx->h, pkt->src_addr, ctx->src_sets,
+            &ctx->out->src_geo_or_tag, &ctx->src_overflow, ctx->use_index);
+    }
+}
+
+static inline void ensure_dst_ip_sets(eval_ctx_t *ctx) {
+    if (ctx->dst_loaded) return;
+    ctx->dst_loaded = 1;
+    const product_skimg2_packet_t *pkt = ctx->pkt;
+    if (pkt->family == 4) {
+        ctx->dst_count = collect_ip4_sets_ex(
+            ctx->h, pkt->dst_addr, ctx->dst_sets,
+            &ctx->out->dst_geo_or_tag, &ctx->dst_overflow, ctx->use_index);
+    } else if (pkt->family == 6) {
+        ctx->dst_count = collect_ip6_sets_ex(
+            ctx->h, pkt->dst_addr, ctx->dst_sets,
+            &ctx->out->dst_geo_or_tag, &ctx->dst_overflow, ctx->use_index);
+    }
+}
+
+static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx) {
     const product_skimg2_packet_t *pkt = ctx->pkt;
     uint8_t op = b[(*pos)++];
     switch (op) {
@@ -1299,18 +1749,21 @@ static int eval_pred_step(const uint8_t *b, size_t *pos, const eval_ctx_t *ctx) 
     case SKIMG2_OP_DOMAIN_SET: {
         uint32_t id; memcpy(&id, b + *pos, 4); *pos += 4;
         if (!pkt->domain_available) return TRI_UNKNOWN;
+        ensure_dom_sets(ctx);
         if (set_contains(ctx->dom_sets, ctx->dom_count, id)) return TRI_TRUE;
         return ctx->dom_overflow ? TRI_UNKNOWN : TRI_FALSE;
     }
     case SKIMG2_OP_SRC_IP_SET: {
         uint32_t id; memcpy(&id, b + *pos, 4); *pos += 4;
         if (pkt->family != 4 && pkt->family != 6) return TRI_UNKNOWN;
+        ensure_src_ip_sets(ctx);
         if (set_contains(ctx->src_sets, ctx->src_count, id)) return TRI_TRUE;
         return ctx->src_overflow ? TRI_UNKNOWN : TRI_FALSE;
     }
     case SKIMG2_OP_DST_IP_SET: {
         uint32_t id; memcpy(&id, b + *pos, 4); *pos += 4;
         if (pkt->family != 4 && pkt->family != 6) return TRI_UNKNOWN;
+        ensure_dst_ip_sets(ctx);
         if (set_contains(ctx->dst_sets, ctx->dst_count, id)) return TRI_TRUE;
         return ctx->dst_overflow ? TRI_UNKNOWN : TRI_FALSE;
     }
@@ -1353,33 +1806,36 @@ static int find_bind(const product_skimg2_handle_t *h, uint32_t kind, uint64_t i
     return 0;
 }
 
-void product_skimg2_eval(const product_skimg2_handle_t *h,
-                         const product_skimg2_packet_t *pkt,
-                         product_skimg2_eval_result_t *out) {
+static void skimg2_eval_impl(const product_skimg2_handle_t *h,
+                             const product_skimg2_packet_t *pkt,
+                             product_skimg2_eval_result_t *out,
+                             int use_index) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!h || !pkt) return;
 
-    uint32_t dom_sets[SKIMG2_MAX_ACCUM_SETS];
-    uint32_t src_sets[SKIMG2_MAX_ACCUM_SETS];
-    uint32_t dst_sets[SKIMG2_MAX_ACCUM_SETS];
-    uint32_t dom_count = 0, src_count = 0, dst_count = 0;
-    uint8_t dom_ov = 0, src_ov = 0, dst_ov = 0;
+    eval_ctx_t ctx;
+    ctx.h = h;
+    ctx.pkt = pkt;
+    ctx.out = out;
+    ctx.dom_count = 0; ctx.src_count = 0; ctx.dst_count = 0;
+    ctx.dom_overflow = 0; ctx.src_overflow = 0; ctx.dst_overflow = 0;
+    ctx.dom_loaded = 0; ctx.src_loaded = 0; ctx.dst_loaded = 0;
+    ctx.use_index = (uint8_t)(use_index != 0);
 
-    if (pkt->domain_available && pkt->domain && pkt->domain_len) {
-        dom_count = collect_domain_sets_ex(
-            h, pkt->domain, pkt->domain_len, dom_sets, &out->service_id, &dom_ov);
-    }
-    if (pkt->family == 4) {
-        src_count = collect_ip_sets(h, h->secs[SKIMG2_SEC_IP4], &h->v4, pkt->src_addr, 4,
-                                    sizeof(skimg2_ip4_t), src_sets, &out->src_geo_or_tag, &src_ov);
-        dst_count = collect_ip_sets(h, h->secs[SKIMG2_SEC_IP4], &h->v4, pkt->dst_addr, 4,
-                                    sizeof(skimg2_ip4_t), dst_sets, &out->dst_geo_or_tag, &dst_ov);
-    } else if (pkt->family == 6) {
-        src_count = collect_ip_sets(h, h->secs[SKIMG2_SEC_IP6], &h->v6, pkt->src_addr, 16,
-                                    sizeof(skimg2_ip6_t), src_sets, &out->src_geo_or_tag, &src_ov);
-        dst_count = collect_ip_sets(h, h->secs[SKIMG2_SEC_IP6], &h->v6, pkt->dst_addr, 16,
-                                    sizeof(skimg2_ip6_t), dst_sets, &out->dst_geo_or_tag, &dst_ov);
+    /* Populate optional metadata only when caller requests it AND the image
+     * actually carries non-zero metadata in the corresponding table; otherwise
+     * keep all 300k-domain / 100k-CIDR lookups strictly lazy on predicate hit. */
+    if (!pkt->skip_metadata) {
+        if ((!use_index || h->aux.has_domain_service_id) &&
+            pkt->domain_available && pkt->domain && pkt->domain_len) {
+            ensure_dom_sets(&ctx);
+        }
+        if ((pkt->family == 4 && (!use_index || h->aux.has_ip4_geo_tag)) ||
+            (pkt->family == 6 && (!use_index || h->aux.has_ip6_geo_tag))) {
+            ensure_src_ip_sets(&ctx);
+            ensure_dst_ip_sets(&ctx);
+        }
     }
 
     uint32_t curs[SKIMG2_MAX_SUBJECTS];
@@ -1399,50 +1855,112 @@ void product_skimg2_eval(const product_skimg2_handle_t *h,
     const skimg2_rule_t *rules = (const skimg2_rule_t *)h->secs[SKIMG2_SEC_RULE].base;
     const skimg2_action_t *actions = (const skimg2_action_t *)h->secs[SKIMG2_SEC_ACTION].base;
     const uint8_t *preds = h->secs[SKIMG2_SEC_PRED_BYTES].base;
-
-    eval_ctx_t ctx = { pkt, dom_sets, dom_count, dom_ov,
-                       src_sets, src_count, src_ov,
-                       dst_sets, dst_count, dst_ov };
+    const skimg2_rule_fast_t *rfast = (use_index && h->aux.rule_fast) ? h->aux.rule_fast : NULL;
+    uint32_t rfast_count = rfast ? h->aux.rule_fast_count : 0;
     int saw_higher_defer = 0;
 
     for (;;) {
-        uint32_t min_ridx = UINT32_MAX;
-        for (uint32_t i = 0; i < n_curs; ++i) {
-            if (curs[i] < ends[i]) {
-                uint32_t ridx = refs[curs[i]];
-                if (ridx < min_ridx) min_ridx = ridx;
+        uint32_t min_ridx;
+        if (n_curs == 0) {
+            break;
+        } else if (n_curs == 1) {
+            if (curs[0] >= ends[0]) break;
+            min_ridx = refs[curs[0]++];
+        } else if (n_curs == 2) {
+            int a_ok = curs[0] < ends[0];
+            int b_ok = curs[1] < ends[1];
+            if (!a_ok && !b_ok) break;
+            if (a_ok && b_ok) {
+                uint32_t ra = refs[curs[0]], rb = refs[curs[1]];
+                if (ra < rb) { min_ridx = ra; curs[0]++; }
+                else if (rb < ra) { min_ridx = rb; curs[1]++; }
+                else { min_ridx = ra; curs[0]++; curs[1]++; }
+            } else if (a_ok) {
+                min_ridx = refs[curs[0]++];
+            } else {
+                min_ridx = refs[curs[1]++];
+            }
+        } else {
+            min_ridx = UINT32_MAX;
+            for (uint32_t i = 0; i < n_curs; ++i) {
+                if (curs[i] < ends[i]) {
+                    uint32_t ridx = refs[curs[i]];
+                    if (ridx < min_ridx) min_ridx = ridx;
+                }
+            }
+            if (min_ridx == UINT32_MAX) break;
+            for (uint32_t i = 0; i < n_curs; ++i) {
+                if (curs[i] < ends[i] && refs[curs[i]] == min_ridx) curs[i]++;
             }
         }
-        if (min_ridx == UINT32_MAX) break;
-        for (uint32_t i = 0; i < n_curs; ++i) {
-            if (curs[i] < ends[i] && refs[curs[i]] == min_ridx) curs[i]++;
+
+        const skimg2_rule_fast_t *rf = (min_ridx < rfast_count) ? &rfast[min_ridx] : NULL;
+        uint8_t r_pos, r_mode;
+        if (rf) {
+            r_pos = (rf->flags & SKIMG2_RFAST_POS_POST) ? SKIMG2_POS_POST : SKIMG2_POS_PRE;
+            r_mode = (rf->flags & SKIMG2_RFAST_SHADOW) ? SKIMG2_MODE_SHADOW : SKIMG2_MODE_ENFORCE;
+        } else {
+            r_pos = rules[min_ridx].position;
+            r_mode = rules[min_ridx].mode;
         }
 
-        const skimg2_rule_t *r = &rules[min_ridx];
-        if (pkt->position == SKIMG2_POS_PRE && r->position == SKIMG2_POS_POST) {
-            if (r->mode == SKIMG2_MODE_ENFORCE) saw_higher_defer = 1;
+        if (pkt->position == SKIMG2_POS_PRE && r_pos == SKIMG2_POS_POST) {
+            if (r_mode == SKIMG2_MODE_ENFORCE) saw_higher_defer = 1;
             continue;
         }
-        if (pkt->position == SKIMG2_POS_POST && r->position == SKIMG2_POS_PRE)
+        if (pkt->position == SKIMG2_POS_POST && r_pos == SKIMG2_POS_PRE)
             continue;
 
         out->evaluated_rules++;
-        int tri = TRI_TRUE;
+        int tri;
+        if (rf) {
+            if (rf->req_family && pkt->family != 0 && pkt->family != rf->req_family)
+                continue;
+            if (rf->req_proto && pkt->protocol != 0 && pkt->protocol != rf->req_proto)
+                continue;
+            if (rf->req_dir && pkt->direction != 0 && pkt->direction != rf->req_dir)
+                continue;
+            if ((rf->flags & SKIMG2_RFAST_DST_PORT) && pkt->ports_available &&
+                (pkt->dst_port < rf->dst_port_lo || pkt->dst_port > rf->dst_port_hi))
+                continue;
+            if ((rf->flags & SKIMG2_RFAST_SRC_PORT) && pkt->ports_available &&
+                (pkt->src_port < rf->src_port_lo || pkt->src_port > rf->src_port_hi))
+                continue;
+            if ((rf->flags & SKIMG2_RFAST_NET_CTX) && pkt->network_ctx_known &&
+                pkt->network_ctx != rf->req_net_ctx)
+                continue;
+            if (rf->flags & SKIMG2_RFAST_SIMPLE_EXACT) {
+                int unknown = (rf->req_family && pkt->family == 0) ||
+                              (rf->req_proto && pkt->protocol == 0) ||
+                              (rf->req_dir && pkt->direction == 0) ||
+                              ((rf->flags & (SKIMG2_RFAST_SRC_PORT | SKIMG2_RFAST_DST_PORT)) &&
+                               !pkt->ports_available) ||
+                              ((rf->flags & SKIMG2_RFAST_NET_CTX) && !pkt->network_ctx_known);
+                tri = unknown ? TRI_UNKNOWN : TRI_TRUE;
+                goto have_tri;
+            }
+        }
+
+        const skimg2_rule_t *r = &rules[min_ridx];
+        tri = TRI_TRUE;
         if (r->pred_len) {
             size_t pos = 0;
             tri = eval_pred_step(preds + r->pred_off, &pos, &ctx);
         }
+
+    have_tri:
         if (tri == TRI_UNKNOWN) {
-            if (pkt->position == SKIMG2_POS_PRE && r->mode == SKIMG2_MODE_ENFORCE)
+            if (pkt->position == SKIMG2_POS_PRE && r_mode == SKIMG2_MODE_ENFORCE)
                 saw_higher_defer = 1;
             continue;
         }
         if (tri != TRI_TRUE) continue;
 
-        skimg2_action_t act = actions[r->action_idx];
-        if (r->mode == SKIMG2_MODE_SHADOW) {
+        const skimg2_rule_t *rw = &rules[min_ridx];
+        skimg2_action_t act = actions[rw->action_idx];
+        if (r_mode == SKIMG2_MODE_SHADOW) {
             if (out->shadow_count == 0) {
-                out->shadow_rule_id = r->rule_id;
+                out->shadow_rule_id = rw->rule_id;
                 out->shadow_observe_tags = act.observe_tags;
             }
             if (out->shadow_count < UINT32_MAX) out->shadow_count++;
@@ -1456,14 +1974,26 @@ void product_skimg2_eval(const product_skimg2_handle_t *h,
         }
 
         out->matched = 1;
-        out->rule_id = r->rule_id;
+        out->rule_id = rw->rule_id;
         out->rule_idx = min_ridx;
-        out->winner_rank = r->winner_rank;
-        out->reason_id = r->reason_id;
+        out->winner_rank = rw->winner_rank;
+        out->reason_id = rw->reason_id;
         out->action = act;
         return;
     }
 
     out->deferred_to_post = (uint8_t)(pkt->position == SKIMG2_POS_PRE && saw_higher_defer);
     out->action = default_action(h);
+}
+
+void product_skimg2_eval(const product_skimg2_handle_t *h,
+                         const product_skimg2_packet_t *pkt,
+                         product_skimg2_eval_result_t *out) {
+    skimg2_eval_impl(h, pkt, out, 1);
+}
+
+void product_skimg2_eval_scalar(const product_skimg2_handle_t *h,
+                                const product_skimg2_packet_t *pkt,
+                                product_skimg2_eval_result_t *out) {
+    skimg2_eval_impl(h, pkt, out, 0);
 }
