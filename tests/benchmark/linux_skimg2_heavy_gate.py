@@ -449,7 +449,8 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
     for ln in props_path.read_text().splitlines():
         if "=" in ln and not ln.lstrip().startswith("#"):
             k, v = ln.split("=", 1)
-            props_map[k.strip()] = v.strip()
+            require(k not in props_map, f"duplicate manifest key in {props_path}: {k!r}")
+            props_map[k] = v
     require(
         props_map.get("product.plugin.sha256") == plugin_sha256,
         f"manifest product.plugin.sha256={props_map.get('product.plugin.sha256')!r} != {plugin_sha256}",
@@ -554,7 +555,7 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                     len(parts) == 6
                     and parts[3] == expected_dev
                     and parts[4] == expected_ino
-                    and parts[5].strip() == expected_path
+                    and parts[5] == expected_path
                 ):
                     plugin_maps_lines.append(ln)
             require(
