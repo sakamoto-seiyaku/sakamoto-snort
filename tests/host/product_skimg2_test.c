@@ -297,17 +297,18 @@ static void test_deterministic_cut1b1_edges(void) {
     const uint32_t n_rrefs = 12;
     const uint32_t n_acts = 3;
 
-    /* 7 sorted reversed domain keys covering ASCII bucket boundaries + 1B + 253B + 65-set overflow:
-     *  0: "0"                 ('0' 1-byte)
-     *  1: "0.0-a"             ('0', '.')
-     *  2: "_a"                ('_')
-     *  3: "a"                 ('a' 1-byte)
-     *  4: "com.ovf"           (ovf.com -> sets 1..33)
-     *  5: "com.ovf.sub"       (sub.ovf.com -> sets 34..66 => total 66 > 64 overflow!)
-     *  6: 253-byte max key starting with "zz." (valid 61-char labels with '-') */
+    /* 8 sorted reversed domain keys covering ASCII bucket boundaries + 1B + 253B + exact 64->65 overflow:
+     *  0: "0"                       ('0' 1-byte)
+     *  1: "0.0-a"                   ('0', '.')
+     *  2: "_a"                      ('_')
+     *  3: "a"                       ('a' 1-byte)
+     *  4: "com.ovf"                 (ovf.com -> sets 1..32, 32 IDs)
+     *  5: "com.ovf.exact64"         (exact64.ovf.com -> +33..64 = exact 64 IDs, NO overflow)
+     *  6: "com.ovf.exact64.over65"  (over65.exact64.ovf.com -> +65 = 65 IDs, OVERFLOW!)
+     *  7: 253-byte max key starting with "zz." (valid 61-char labels with '-') */
     char long_dom[254];
     {
-        /* Reversed 253-byte valid domain: "zz." (3) + 4x(61 'a' + '.') + 2 'z' -> let's build exact 253 bytes */
+        /* Reversed 253-byte valid domain: "zz." (3) + 4x(61 'a' + '.') + 2 'z' -> exact 253 bytes */
         size_t p = 0;
         long_dom[p++] = 'z'; long_dom[p++] = 'z'; long_dom[p++] = '.';
         for (int g = 0; g < 4; ++g) {
@@ -319,13 +320,16 @@ static void test_deterministic_cut1b1_edges(void) {
         long_dom[p] = '\0';
         assert(p == 253);
     }
-    const char *dom_keys[7] = { "0", "0.0-a", "_a", "a", "com.ovf", "com.ovf.sub", long_dom };
-    const uint32_t n_doms = 7;
-    /* SET_VEC: vec 0 -> {1..33} (33 ids), vec 1 -> {34..66} (33 ids), vec 2 -> {99} (1 id) */
-    const uint32_t n_svecs = 3;
-    const uint32_t n_sids = 67;
-    const uint32_t dom_svecs[7] = { 2, 2, 2, 2, 0, 1, 2 };
-    const uint32_t dom_svcs[7]  = { 1, 2, 3, 4, 5, 6, 7 };
+    const char *dom_keys[8] = {
+        "0", "0.0-a", "_a", "a",
+        "com.ovf", "com.ovf.exact64", "com.ovf.exact64.over65", long_dom
+    };
+    const uint32_t n_doms = 8;
+    /* SET_VEC: vec 0 -> {1..32} (32), vec 1 -> {33..64} (32), vec 2 -> {65} (1), vec 3 -> {99} (1) */
+    const uint32_t n_svecs = 4;
+    const uint32_t n_sids = 66;
+    const uint32_t dom_svecs[8] = { 3, 3, 3, 3, 0, 1, 2, 3 };
+    const uint32_t dom_svcs[8]  = { 1, 2, 3, 4, 5, 6, 7, 8 };
 
     uint8_t preds[512];
     memset(preds, 0, sizeof(preds));
@@ -457,10 +461,10 @@ static void test_deterministic_cut1b1_edges(void) {
         memcpy(buf + off_str + soff, dom_keys[i], dl);
         soff += dl;
     }
-    skimg2_set_vec_t svecs[3] = { {0, 33}, {33, 33}, {66, 1} };
-    uint32_t sids[67];
-    for (uint32_t i = 0; i < 66; ++i) sids[i] = i + 1;
-    sids[66] = 99;
+    skimg2_set_vec_t svecs[4] = { {0, 32}, {32, 32}, {64, 1}, {65, 1} };
+    uint32_t sids[66];
+    for (uint32_t i = 0; i < 65; ++i) sids[i] = i + 1;
+    sids[65] = 99;
     memcpy(buf + off_svec, svecs, sizeof(svecs));
     memcpy(buf + off_sids, sids, sizeof(sids));
     reseal(buf, off);
@@ -499,8 +503,19 @@ static void test_deterministic_cut1b1_edges(void) {
     assert(r.matched == 1 && r.rule_id == 5002 && r.shadow_count == 1 &&
            r.shadow_rule_id == 5001 && r.evaluated_rules == 3);
     assert_eval_parity(he, &pkt, "interleaved-shadow-and-nested-and");
+    /* Nested-AND inner mismatch: keep dst_port==8080, change inner protocol=1 -> rule 2 MUST miss! */
+    pkt.protocol = 1;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 5009 && r.shadow_count == 1 &&
+           r.shadow_rule_id == 5001 && r.evaluated_rules == 10);
+    assert_eval_parity(he, &pkt, "nested-and-inner-mismatch");
+    pkt.protocol = 6;
 
     /* Case 4: OR(dst_port==80, 443) matches BOTH 80 and 443 (never falsely fast-rejected!) */
+    pkt.dst_port = 80;
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 5003 && r.evaluated_rules == 4);
+    assert_eval_parity(he, &pkt, "or-l4-80");
     pkt.dst_port = 443;
     product_skimg2_eval(he, &pkt, &r);
     assert(r.matched == 1 && r.rule_id == 5003 && r.evaluated_rules == 4);
@@ -516,11 +531,17 @@ static void test_deterministic_cut1b1_edges(void) {
     assert(r.matched == 1 && r.rule_id == 5009 && r.evaluated_rules == 10);
     assert_eval_parity(he, &pkt, "not-l4-exclude");
 
-    /* Case 6: 65-set overflow on "sub.ovf.com" -> rule 5 DOMAIN_SET(999) returns UNKNOWN -> defers rule 9! */
+    /* Case 6: Exact 64 -> 65 set accumulation boundary:
+     *  - "exact64.ovf.com" collects exact 64 distinct IDs -> NO overflow -> rule 5 FALSE -> rule 9 ALLOW wins!
+     *  - "over65.exact64.ovf.com" collects 65 distinct IDs -> OVERFLOW -> rule 5 UNKNOWN -> deferred_to_post==1! */
     pkt.protocol = 6; pkt.dst_port = 12345;
-    pkt.domain = "sub.ovf.com"; pkt.domain_len = strlen(pkt.domain);
+    pkt.domain = "exact64.ovf.com"; pkt.domain_len = strlen(pkt.domain);
     product_skimg2_eval(he, &pkt, &r);
-    assert(r.matched == 0 && r.deferred_to_post == 1 && r.service_id == 6);
+    assert(r.matched == 1 && r.rule_id == 5009 && r.deferred_to_post == 0 && r.service_id == 6);
+    assert_eval_parity(he, &pkt, "set-exact-64-no-overflow");
+    pkt.domain = "over65.exact64.ovf.com"; pkt.domain_len = strlen(pkt.domain);
+    product_skimg2_eval(he, &pkt, &r);
+    assert(r.matched == 0 && r.deferred_to_post == 1 && r.service_id == 7);
     assert_eval_parity(he, &pkt, "set-overflow-65-defer");
 
     /* Case 7: Domain bucket boundaries including '-', '.', '0', '_', 'a', 'z', 1B & 253B max key! */
@@ -541,7 +562,7 @@ static void test_deterministic_cut1b1_edges(void) {
         assert(pos == 253);
     }
     const char *bound_doms[5] = { "0", "0-a.0", "_a", "a", long_fwd };
-    const uint32_t bound_svcs[5] = { 1, 2, 3, 4, 7 };
+    const uint32_t bound_svcs[5] = { 1, 2, 3, 4, 8 };
     for (int k = 0; k < 5; ++k) {
         pkt.domain = bound_doms[k]; pkt.domain_len = strlen(bound_doms[k]);
         product_skimg2_eval(he, &pkt, &r);
@@ -552,35 +573,44 @@ static void test_deterministic_cut1b1_edges(void) {
     product_skimg2_release(he);
     unlink(epath);
 
-    /* Part B: 8193 rules (> SKIMG2_MAX_FAST_RULES=8192) -> graceful unindexed fallback! */
+    /* Part B: 8193 rules (> SKIMG2_MAX_FAST_RULES=8192) -> graceful unindexed fallback
+     * with positive tail-rule match on DOMAIN_SET(77) via real DOMAIN/STRINGS/SET tables! */
     const uint32_t big_n = 8193;
     uint32_t bp_off = 0;
     uint8_t big_pred[5]; /* rule 8192 has DOMAIN_SET(77) */
     big_pred[0] = SKIMG2_OP_DOMAIN_SET;
     uint32_t bsid = 77;
     memcpy(big_pred + 1, &bsid, 4);
-    uint32_t b_hdr = 64, b_dir = 5 * 32;
+    uint32_t b_hdr = 64, b_dir = 9 * 32;
     uint32_t boff = b_hdr + b_dir;
     uint32_t b_bind = boff; boff += 24;
     uint32_t b_rref = boff; boff += (uint32_t)((big_n * 4 + 7) & ~7U);
     uint32_t b_rule = boff; boff += (uint32_t)((big_n * 40 + 7) & ~7U);
     uint32_t b_act  = boff; boff += 24;
     uint32_t b_pred = boff; boff += 8;
+    uint32_t b_dom  = boff; boff += 16;
+    uint32_t b_str  = boff; boff += 8;
+    uint32_t b_svec = boff; boff += 8;
+    uint32_t b_sids = boff; boff += 8;
     uint8_t *bb = calloc(1, boff);
     assert(bb != NULL);
     skimg2_header_t bh;
     memset(&bh, 0, sizeof(bh));
     memcpy(bh.magic, "SKIMG002", 8);
-    bh.format_version = 2; bh.section_count = 5;
+    bh.format_version = 2; bh.section_count = 9;
     bh.generation = 89; bh.revision = 1; bh.total_bytes = boff;
     bh.default_action_idx = 0;
     memcpy(bb, &bh, sizeof(bh));
-    skimg_section_desc_t bd[5] = {
-        { SKIMG2_SEC_BIND,       0, b_bind, 24,        1,     24 },
-        { SKIMG2_SEC_RULE_REF,   0, b_rref, big_n * 4, big_n,  4 },
+    skimg_section_desc_t bd[9] = {
+        { SKIMG2_SEC_BIND,       0, b_bind, 24,         1,     24 },
+        { SKIMG2_SEC_RULE_REF,   0, b_rref, big_n * 4,  big_n,  4 },
         { SKIMG2_SEC_RULE,       0, b_rule, big_n * 40, big_n, 40 },
-        { SKIMG2_SEC_ACTION,     0, b_act,  24,        1,     24 },
-        { SKIMG2_SEC_PRED_BYTES, 0, b_pred, 5,         5,      1 },
+        { SKIMG2_SEC_ACTION,     0, b_act,  24,         1,     24 },
+        { SKIMG2_SEC_PRED_BYTES, 0, b_pred, 5,          5,      1 },
+        { SKIMG2_SEC_DOMAIN,     0, b_dom,  16,         1,     16 },
+        { SKIMG2_SEC_STRINGS,    0, b_str,  6,          6,      1 },
+        { SKIMG2_SEC_SET_VEC,    0, b_svec, 8,          1,      8 },
+        { SKIMG2_SEC_SET_IDS,    0, b_sids, 4,          1,      4 },
     };
     memcpy(bb + b_hdr, bd, sizeof(bd));
     skimg2_bind_t bbind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, big_n };
@@ -603,6 +633,12 @@ static void test_deterministic_cut1b1_edges(void) {
     bact.access = SKIMG2_ACCESS_DROP;
     memcpy(bb + b_act, &bact, sizeof(bact));
     memcpy(bb + b_pred, big_pred, 5);
+    skimg2_domain_t bdom = { 0, 6, 0, 0, 770 };
+    memcpy(bb + b_dom, &bdom, sizeof(bdom));
+    memcpy(bb + b_str, "test.x", 6);
+    skimg2_set_vec_t bsvec = { 0, 1 };
+    memcpy(bb + b_svec, &bsvec, sizeof(bsvec));
+    memcpy(bb + b_sids, &bsid, 4);
     reseal(bb, boff);
 
     snprintf(epath, sizeof(epath), "/tmp/skimg2-8193-%d.bin", (int)getpid());
@@ -618,10 +654,17 @@ static void test_deterministic_cut1b1_edges(void) {
     pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
     pkt.position = SKIMG2_POS_POST;
     pkt.domain_available = 1; pkt.domain = "x.test"; pkt.domain_len = 6;
-    assert_eval_parity(hbig, &pkt, "8193-rules-fallback");
+    product_skimg2_eval(hbig, &pkt, &r);
+    assert(r.matched == 1 && r.rule_id == 8193 && r.action.access == SKIMG2_ACCESS_DROP &&
+           r.evaluated_rules == 1 && r.service_id == 770);
+    assert_eval_parity(hbig, &pkt, "8193-rules-fallback-hit");
+    pkt.domain = "miss.test"; pkt.domain_len = 9;
+    product_skimg2_eval(hbig, &pkt, &r);
+    assert(r.matched == 0 && r.evaluated_rules == 1);
+    assert_eval_parity(hbig, &pkt, "8193-rules-fallback-miss");
     product_skimg2_release(hbig);
     unlink(epath);
-    printf("deterministic_cut1b1_edges: PASS (interleaved, PRE-defer, OR/NOT-L4, 1B/253B, 65-set-ovf, 8193-fallback)\n");
+    printf("deterministic_cut1b1_edges: PASS (interleaved, PRE-defer, OR/NOT-L4, 1B/253B, 64->65-ovf, 8193-hit)\n");
 }
 
 /* Build a multi-rule, multi-predicate synthetic SKIMG002 exercising every
@@ -985,6 +1028,9 @@ static void test_indexed_differential_fuzz(const product_skimg2_handle_t *heavy_
             assert_eval_parity(heavy_h, &pkt, "heavy-5k-300k-100k");
             product_skimg2_eval_result_t check_r;
             product_skimg2_eval(heavy_h, &pkt, &check_r);
+            int expect_pos = ((i & 1) == 0);
+            assert((check_r.service_id != 0) == expect_pos);
+            assert((check_r.dst_geo_or_tag != 0) == expect_pos);
             if (check_r.service_id != 0) dom_hits++;
             if (pkt.family == 4 && check_r.dst_geo_or_tag != 0) ip4_hits++;
             if (pkt.family == 6 && check_r.dst_geo_or_tag != 0) ip6_hits++;
@@ -992,10 +1038,10 @@ static void test_indexed_differential_fuzz(const product_skimg2_handle_t *heavy_
             pkt.skip_metadata = 1;
             assert_eval_parity(heavy_h, &pkt, "heavy-5k-300k-100k-skipmeta");
         }
-        assert(dom_hits >= 1500);
-        assert(ip4_hits >= 800);
-        assert(ip6_hits >= 800);
-        printf("indexed_diff_fuzz_heavy: 4096/4096 EXACT MATCH (pos hits: dom=%u ip4=%u ip6=%u)\n",
+        assert(dom_hits == 2048);
+        assert(ip4_hits == 1024);
+        assert(ip6_hits == 1024);
+        printf("indexed_diff_fuzz_heavy: 4096/4096 EXACT MATCH (exact pos hits: dom=%u ip4=%u ip6=%u)\n",
                dom_hits, ip4_hits, ip6_hits);
     }
 }
