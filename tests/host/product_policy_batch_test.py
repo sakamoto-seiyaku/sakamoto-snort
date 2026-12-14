@@ -923,71 +923,98 @@ static product_skimg2_handle_t *pb_build_skimg2(int default_drop) {
   return out;
 }
 static void skimg2_standalone_zero_legacy_and_dns_response_precedence(void) {
-  /* 1) True unpublished zero-hash legacy bank (gen=0, rev=0, hash=0) + standalone SKIMG002:
-   *    verifies non-zero evaluation.snapshot_hash and explicit DROP verdict propagation! */
+  /* 1) True unpublished zero-hash legacy bank (runtime gen=7, banks zeroed:
+   *    revision=0, snapshot_hash=0, publications=0) acquired via real
+   *    product_policy_snapshot_acquire() + standalone SKIMG002! */
   reset_graph();
-  product_packet_graph_main.generation = 0;
-  product_packet_graph_main.l4_policy_banks[0].revision = 0;
-  product_packet_graph_main.l4_policy_banks[0].snapshot_hash = 0;
-  product_packet_graph_main.l4_policy_banks[0].view.rule_count = 0;
+  product_packet_graph_main.generation = 7;
+  memset(product_packet_graph_main.l4_policy_banks, 0, sizeof(product_packet_graph_main.l4_policy_banks));
+  product_packet_graph_main.l4_policy_active_bank = 0;
+  product_packet_graph_main.policy_publish_sequence = 0;
+  product_packet_graph_main.l4_policy_view_active = 0;
   product_skimg2_handle_t *h_allow = pb_build_skimg2(0);
   product_skimg2_handle_t *h_drop = pb_build_skimg2(1);
 
   product_policy_snapshot_t snap;
   memset(&snap, 0, sizeof(snap));
-  snap.position = PRODUCT_L4_POLICY_POSITION_PRE;
-  snap.skimg2 = h_allow;
   product_l4_policy_packet_t pkt;
   memset(&pkt, 0, sizeof(pkt));
-  pkt.family = 4; pkt.protocol = 17; pkt.direction = PRODUCT_L4_POLICY_DIRECTION_OUTPUT;
+  pkt.family = PRODUCT_L4_POLICY_FAMILY_IPV4;
+  pkt.protocol = 17; pkt.direction = PRODUCT_L4_POLICY_DIRECTION_OUTPUT;
   pkt.uid = 10123; pkt.uid_known = 1; pkt.domain_available = 1;
-  pkt.ct_state = PRODUCT_CT_NEW; pkt.ct_state_known = 0;
-  /* Cross-candidate DNS response PRE deferral:
-   * Name 0 "a.example.test" hits rank 2 ALLOW (PRE-complete),
-   * Name 1 "b.example.test" hits rank 1 DROP gated on CT_STATE==ESTABLISHED (defers at PRE!).
-   * At PRE, aggregate MUST defer (NO_MATCH) instead of prematurely committing rank 2 ALLOW! */
-  product_dns_response_t resp;
-  memset(&resp, 0, sizeof(resp));
-  resp.name_count = 2;
-  resp.names[0].available = 1; resp.names[0].length = (uint16_t)strlen("a.example.test");
-  strcpy(resp.names[0].name, "a.example.test");
-  resp.names[1].available = 1; resp.names[1].length = (uint16_t)strlen("b.example.test");
-  strcpy(resp.names[1].name, "b.example.test");
-  product_l4_policy_match_result_t m;
-  assert(product_packet_graph_skimg2_dns_response_evaluate(
-           &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
-  assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_NO_MATCH);
-  /* At POST with CT_STATE==ESTABLISHED, rank 1 DROP on "b.example.test" beats rank 2 ALLOW on "a.example.test"! */
-  snap.position = PRODUCT_L4_POLICY_POSITION_POST;
-  pkt.ct_state = PRODUCT_CT_ESTABLISHED; pkt.ct_state_known = 1;
-  assert(product_packet_graph_skimg2_dns_response_evaluate(
-           &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
-  assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
-  assert(m.rule_id == 701 && m.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
-  /* Default DROP image: Name 0 "unlisted.test" hits default DROP, Name 1 "a.example.test" hits explicit rank 2 ALLOW.
-   * Explicit ALLOW MUST beat default DROP! */
-  snap.skimg2 = h_drop;
-  resp.names[0].length = (uint16_t)strlen("unlisted.test");
-  strcpy(resp.names[0].name, "unlisted.test");
-  resp.names[1].length = (uint16_t)strlen("a.example.test");
-  strcpy(resp.names[1].name, "a.example.test");
-  assert(product_packet_graph_skimg2_dns_response_evaluate(
-           &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
-  assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
-  assert(m.rule_id == 702 && m.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
 
-  /* Drive real product_packet_graph_policy_on_owner with zero-initialized legacy bank + default-DROP SKIMG002! */
+  /* Test BOTH candidate orders so a broken "last candidate wins" bug cannot pass! */
+  const char *ab_orders[2][2] = {
+    { "a.example.test", "b.example.test" },
+    { "b.example.test", "a.example.test" },
+  };
+  for (unsigned ord = 0; ord < 2; ++ord) {
+    product_dns_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.name_count = 2;
+    for (unsigned k = 0; k < 2; ++k) {
+      resp.names[k].available = 1;
+      resp.names[k].length = (uint16_t)strlen(ab_orders[ord][k]);
+      strcpy(resp.names[k].name, ab_orders[ord][k]);
+    }
+    product_l4_policy_match_result_t m;
+    /* At PRE with ct_state unknown, "b.example.test" defers rank 0 DROP while
+     * "a.example.test" matches rank 1 ALLOW. Aggregate MUST defer in BOTH orders! */
+    snap.skimg2 = h_allow;
+    snap.position = PRODUCT_L4_POLICY_POSITION_PRE;
+    pkt.ct_state = PRODUCT_CT_NEW; pkt.ct_state_known = 0;
+    assert(product_packet_graph_skimg2_dns_response_evaluate(
+             &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
+    assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_NO_MATCH);
+    /* At POST with CT_STATE==ESTABLISHED, rank 0 DROP on "b.example.test" beats
+     * rank 1 ALLOW on "a.example.test" in BOTH orders! */
+    snap.position = PRODUCT_L4_POLICY_POSITION_POST;
+    pkt.ct_state = PRODUCT_CT_ESTABLISHED; pkt.ct_state_known = 1;
+    assert(product_packet_graph_skimg2_dns_response_evaluate(
+             &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
+    assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+    assert(m.rule_id == 701 && m.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  }
+
+  /* Default DROP image: explicit ALLOW beats default DROP in BOTH candidate orders! */
+  const char *def_orders[2][2] = {
+    { "unlisted.test", "a.example.test" },
+    { "a.example.test", "unlisted.test" },
+  };
+  for (unsigned ord = 0; ord < 2; ++ord) {
+    product_dns_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.name_count = 2;
+    for (unsigned k = 0; k < 2; ++k) {
+      resp.names[k].available = 1;
+      resp.names[k].length = (uint16_t)strlen(def_orders[ord][k]);
+      strcpy(resp.names[k].name, def_orders[ord][k]);
+    }
+    product_l4_policy_match_result_t m;
+    snap.skimg2 = h_drop;
+    snap.position = PRODUCT_L4_POLICY_POSITION_POST;
+    pkt.ct_state = PRODUCT_CT_ESTABLISHED; pkt.ct_state_known = 1;
+    assert(product_packet_graph_skimg2_dns_response_evaluate(
+             &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
+    assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+    assert(m.rule_id == 702 && m.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+  }
+
+  /* Drive real product_packet_graph_policy_on_owner via real product_policy_snapshot_acquire()
+   * against the truly unpublished legacy bank (revision=0, snapshot_hash=0, publications=0)! */
   product_packet_lease_t lease = packet_fixture();
   product_packet_graph_policy_evaluation_t ev;
   vlib_main_t vm = {.thread_index = 1};
-  product_policy_snapshot_t empty_snap;
-  memset(&empty_snap, 0, sizeof(empty_snap));
+  product_policy_snapshot_t acquired;
+  product_policy_snapshot_acquire(&product_packet_graph_main, &acquired);
+  assert(acquired.identity.revision == 0 && acquired.identity.snapshot_hash == 0);
   assert(product_packet_graph_policy_on_owner(&vm, 0, &lease, &ev, 0, h_drop
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-    , &empty_snap
+    , &acquired
 #endif
     ) == PRODUCT_PACKET_OK);
-  assert(ev.snapshot_hash != 0);
+  product_policy_snapshot_release(&product_packet_graph_main, &acquired);
+  assert(ev.generation == 7 && ev.revision == 2 && ev.snapshot_hash != 0);
   assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
   assert(ev.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
   assert(lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4);

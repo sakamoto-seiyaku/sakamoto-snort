@@ -7290,6 +7290,15 @@ show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
   u64 gen = cur ? product_skimg2_generation (cur) : 0;
   u64 rev = cur ? product_skimg2_revision (cur) : 0;
   u64 ep = cur ? product_skimg2_epoch (cur) : 0;
+  u64 crc = cur ? product_skimg2_file_crc32 (cur) : 0;
+  u64 shash = 0;
+  if (cur)
+    {
+      shash = (gen * 0x9e3779b97f4a7c15ULL) ^ (rev * 0xbf58476d1ce4e5b9ULL)
+            ^ (ep * 0x94d049bb133111ebULL) ^ crc;
+      if (!shash)
+        shash = 1ULL;
+    }
   u32 rules = cur ? product_skimg2_rule_count (cur) : 0;
   u32 doms = cur ? product_skimg2_domain_count (cur) : 0;
   u32 ip4 = cur ? product_skimg2_ip4_count (cur) : 0;
@@ -7300,11 +7309,12 @@ show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
   product_packet_graph_policy_writer_unlock (graph);
 
   vlib_cli_output (vm,
-    "skimg2 active=%u generation=%llu revision=%llu epoch=%llu rules=%u domains=%u ip4=%u ip6=%u bytes=%llu retired=%u publishes=%llu clears=%llu evals=%llu matches=%llu drops=%llu shadows=%llu",
+    "skimg2 active=%u generation=%llu revision=%llu epoch=%llu snapshot_hash=%llu rules=%u domains=%u ip4=%u ip6=%u bytes=%llu retired=%u publishes=%llu clears=%llu evals=%llu matches=%llu drops=%llu shadows=%llu",
     cur != NULL,
     (unsigned long long) gen,
     (unsigned long long) rev,
     (unsigned long long) ep,
+    (unsigned long long) shash,
     rules, doms, ip4, ip6,
     (unsigned long long) bytes,
     retired_present,

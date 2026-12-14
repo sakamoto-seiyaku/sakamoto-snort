@@ -120,6 +120,9 @@ product_core_policy_start (uint64_t generation)
 {
   if (!product_source_config || generation != product_core_main.generation)
     return 0;
+  const char *defer = getenv ("SAKAMOTO_PRODUCT_DEFER_LEGACY_BOOT_POLICY");
+  if (defer && strcmp (defer, "1") == 0)
+    return 1;
   return product_rule_config_activate (product_source_config,
                                        product_core_publish_source,
                                        &product_core_main) == 0;

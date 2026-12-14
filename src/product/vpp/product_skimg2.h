@@ -184,8 +184,10 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
 int product_skimg2_map_path(const char *path, uint64_t max_bytes,
                             product_skimg2_handle_t **out,
                             product_skimg_error_t *err);
-/* Enforces a private service-owned publish directory boundary: every ancestor
- * component of `trusted_dir` is traversed with O_DIRECTORY|O_NOFOLLOW,
+/* Enforces a service-owned publish directory boundary: every ancestor
+ * component of `trusted_dir` is traversed with O_DIRECTORY|O_NOFOLLOW
+ * (without enforcing ancestor owner/mode), `trusted_dir` itself must be owned
+ * by euid/root with no group/other write bits ((st_mode & 0022) == 0), and
  * `path` must be an immediate regular single-link child with no write bits
  * ((st_mode & 0222) == 0) owned by euid/root (no symlinks, no traversal).
  * Note: on ordinary filesystems (including read-only bind mounts writable
