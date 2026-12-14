@@ -397,7 +397,10 @@ static void complete_message(product_dns_tcp_owner_t *owner,product_dns_owner_t 
       if(!flow->retired && event.facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE)
         {
           unsigned n=event.stage==2;
-          flow->fact[n]=event;flow->fact_valid[n]=1;flow->checked=input->policy;
+          flow->fact[n]=event;
+          /* Never retain a pointer to the stack-local wire[] buffer across packets. */
+          flow->fact[n].wire=NULL;flow->fact[n].wire_length=0;
+          flow->fact_valid[n]=1;flow->checked=input->policy;
           if(policy_rejection(input,&event)) flow->blocked=n+1;
         }
       observer(context,&event);

@@ -559,6 +559,88 @@ static void malformed_lengths_truncation_and_seeded_mutations_release_owned_work
     }
 }
 
+typedef struct {
+  int drop_stage; /* 0 = allow all, 1 = drop stage 1, 2 = drop stage 2 */
+  unsigned calls;
+} custom_tcp_dns_policy_t;
+static product_l4_policy_status_t custom_tcp_dns_match(
+  void *ctx, const product_l4_policy_packet_t *packet,
+  const product_dns_response_t *facts, uint8_t stage,
+  product_l4_policy_position_t position, product_l4_policy_match_result_t *result)
+{
+  (void)position;
+  custom_tcp_dns_policy_t *p = ctx;
+  ++p->calls;
+  memset(result, 0, sizeof(*result));
+  int dom_avail = stage == 2
+    ? (facts && facts->name_count && facts->names[0].available)
+    : (packet && packet->domain_available);
+  if (!dom_avail)
+    return PRODUCT_L4_POLICY_STATUS_OK;
+  int drop = (p->drop_stage == (int)stage);
+  result->evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
+  result->rule_id = drop ? 901 : 902;
+  result->reason_id = result->rule_id;
+  result->actual_action = drop ? PRODUCT_L4_POLICY_ACTION_DROP : PRODUCT_L4_POLICY_ACTION_ALLOW;
+  result->action = result->actual_action;
+  result->candidate_count = 1;
+  return PRODUCT_L4_POLICY_STATUS_OK;
+}
+static int custom_tcp_dns_is_domain_drop(void *ctx, const product_l4_policy_match_result_t *match)
+{
+  (void)ctx;
+  return match && match->evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH
+      && match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP && match->rule_id == 901;
+}
+static void custom_match_drop_retransmit_and_safe_wire_recheck(void)
+{
+  /* 1) Stage-1 query domain DROP via custom_match -> retransmission stays blocked
+   *    -> policy flip to ALLOW unblocks and registers request cleanly. */
+  reset();
+  custom_tcp_dns_policy_t pol = {.drop_stage = 1, .calls = 0};
+  input.custom_match = custom_tcp_dns_match;
+  input.custom_is_domain_drop = custom_tcp_dns_is_domain_drop;
+  input.custom_match_context = &pol;
+  send(100, NULL, 0, 2);
+  send(101, frame, sizeof(frame), 0x18);
+  assert(rejected == 1 && last_complete_event.stage == 1);
+  assert(last_complete_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  /* Retransmit while policy is still DROP -> blocked continuation, NOT allowed. */
+  send(101, frame, sizeof(frame), 0x18);
+  assert(rejected == 2 && last_complete_event.continuation);
+  assert(last_complete_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  /* Policy flips to ALLOW -> retransmit re-evaluates to ALLOW and registers correlation. */
+  pol.drop_stage = 0;
+  ++input.policy.revision;
+  input.policy.hash = 777;
+  send(101, frame, sizeof(frame), 0x18);
+  assert(last_complete_event.continuation && last_complete_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+
+  /* 2) Stage-2 response domain DROP -> retransmission stays blocked -> policy flip
+   *    to ALLOW MUST NOT expose dangling stack wire pointer (event->wire == NULL)! */
+  pol.drop_stage = 2;
+  ++input.policy.revision;
+  input.policy.hash = 778;
+  reverse_direction();
+  send(500, NULL, 0, 0x12);
+  uint8_t wire[128];
+  size_t rlen = reply_wire(wire);
+  send(501, wire, rlen, 0x18);
+  assert(last_event.stage == 2 && last_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  /* Retransmit response while blocked */
+  send(501, wire, rlen, 0x18);
+  assert(last_event.continuation && last_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  assert(last_event.wire == NULL && last_event.wire_length == 0);
+  /* Flip policy to ALLOW and retransmit: retained fact MUST have wire == NULL! */
+  pol.drop_stage = 0;
+  ++input.policy.revision;
+  input.policy.hash = 779;
+  send(501, wire, rlen, 0x18);
+  assert(last_complete_event.continuation && last_complete_event.stage == 2);
+  assert(last_complete_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+  assert(last_complete_event.wire == NULL && last_complete_event.wire_length == 0);
+}
+
 int main(void)
 {
   split_coalesced_and_continuous_frames_move_the_window();
@@ -578,6 +660,7 @@ int main(void)
   malformed_frames_preserve_rejection_current_policy_and_deadlines();
   pipelined_request_capacity_and_owner_isolation_remain_bounded();
   malformed_lengths_truncation_and_seeded_mutations_release_owned_work();
+  custom_match_drop_retransmit_and_safe_wire_recheck();
   product_dns_owner_stop(&requests);
   puts("continuous original-path TCP DNS: PASS");
 }

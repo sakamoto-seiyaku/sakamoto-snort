@@ -799,6 +799,202 @@ static void dns_dependency_advances_do_not_duplicate_flow_or_verdict(void) {
     complete_fixture(evaluation,result,lease,0,1,0); // Actual Root completion, including duplicate rejection.
   }
 }
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static uint32_t pb_crc32c(const uint8_t *d, size_t n) {
+  uint32_t c = UINT32_MAX;
+  for (size_t i = 0; i < n; ++i) {
+    c ^= d[i];
+    for (unsigned b = 0; b < 8; ++b)
+      c = (c >> 1) ^ ((c & 1u) ? 0x82f63b78u : 0u);
+  }
+  return ~c;
+}
+/* Builds a valid SKIMG002 file with:
+ * - Action 0: DROP (default if default_drop!=0), Action 1: ALLOW (default if default_drop==0)
+ * - Rule 0 (rank 1, rule_id 701): CT_STATE==ESTABLISHED && DOMAIN_SET(0) -> DROP
+ * - Rule 1 (rank 2, rule_id 702): DOMAIN_SET(1) -> ALLOW
+ * - Domain 0: "a.example.test" -> set 1; Domain 1: "b.example.test" -> set 0.
+ * Reverse canonical strings: "tset.elpmaxe.a" < "tset.elpmaxe.b". */
+static product_skimg2_handle_t *pb_build_skimg2(int default_drop) {
+  const char *d0 = "test.example.a";
+  const char *d1 = "test.example.b";
+  size_t d0_len = strlen(d0), d1_len = strlen(d1);
+  /* Rule 0 pred (len 10): AND(2), CT_STATE(ESTABLISHED), DOMAIN_SET(0) */
+  uint8_t pred[16];
+  memset(pred, 0, sizeof(pred));
+  /* Predicate bytecode format (see crates/skimg/src/v2.rs & product_skimg2.c):
+   * OP_AND: [op, count_u8]
+   * OP_CT_STATE: [op, ct_u8]
+   * OP_DOMAIN_SET: [op, set_id_u32_le] */
+  uint32_t set0 = 0, set1 = 1;
+  pred[0] = SKIMG2_OP_AND; pred[1] = 2;
+  pred[2] = SKIMG2_OP_CT_STATE; pred[3] = PRODUCT_CT_ESTABLISHED;
+  pred[4] = SKIMG2_OP_DOMAIN_SET; memcpy(pred + 5, &set0, 4);
+  /* Rule 1 pred (offset 9, len 5): DOMAIN_SET(1) */
+  pred[9] = SKIMG2_OP_DOMAIN_SET; memcpy(pred + 10, &set1, 4);
+
+  const uint32_t hdr_sz = 64, dir_sz = 10 * 32;
+  uint32_t off = hdr_sz + dir_sz;
+  uint32_t off_bind = off; off += 24;
+  uint32_t off_rref = off; off += 8;
+  uint32_t off_rule = off; off += 80;
+  uint32_t off_act  = off; off += 48;
+  uint32_t off_pred = off; off += 16;
+  uint32_t off_dom  = off; off += 32;
+  uint32_t off_str  = off; off += 32;
+  uint32_t off_ip4  = off; off += 16;
+  uint32_t off_svec = off; off += 16;
+  uint32_t off_sids = off; off += 8;
+
+  uint8_t *b = calloc(1, off); assert(b != NULL);
+  skimg2_header_t h; memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION;
+  h.section_count = 10;
+  h.generation = 8001;
+  h.revision = default_drop ? 2 : 1;
+  h.total_bytes = off;
+  h.default_action_idx = default_drop ? 0 : 1;
+  h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+
+  skimg_section_desc_t d[10] = {
+    { SKIMG2_SEC_BIND,       0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF,   0, off_rref,  8, 2,  4 },
+    { SKIMG2_SEC_RULE,       0, off_rule, 80, 2, 40 },
+    { SKIMG2_SEC_ACTION,     0, off_act,  48, 2, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred, 14, 14, 1 },
+    { SKIMG2_SEC_DOMAIN,     0, off_dom,  32, 2, 16 },
+    { SKIMG2_SEC_STRINGS,    0, off_str,  (uint32_t)(d0_len + d1_len), (uint32_t)(d0_len + d1_len), 1 },
+    { SKIMG2_SEC_IP4,        0, off_ip4,  12, 1, 12 },
+    { SKIMG2_SEC_SET_VEC,    0, off_svec, 16, 2,  8 },
+    { SKIMG2_SEC_SET_IDS,    0, off_sids,  8, 2,  4 },
+  };
+  memcpy(b + hdr_sz, d, sizeof(d));
+
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, 2 };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rrefs[2] = { 0, 1 };
+  memcpy(b + off_rref, rrefs, sizeof(rrefs));
+  skimg2_rule_t rules[2];
+  memset(rules, 0, sizeof(rules));
+  rules[0].rule_id = 701; rules[0].winner_rank = 0; rules[0].action_idx = 0;
+  rules[0].pred_off = 0; rules[0].pred_len = 9;
+  rules[0].position = SKIMG2_POS_PRE; rules[0].mode = SKIMG2_MODE_ENFORCE; rules[0].reason_id = 701;
+  rules[1].rule_id = 702; rules[1].winner_rank = 1; rules[1].action_idx = 1;
+  rules[1].pred_off = 9; rules[1].pred_len = 5;
+  rules[1].position = SKIMG2_POS_PRE; rules[1].mode = SKIMG2_MODE_ENFORCE; rules[1].reason_id = 702;
+  memcpy(b + off_rule, rules, sizeof(rules));
+  skimg2_action_t acts[2]; memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = SKIMG2_ACCESS_ALLOW;
+  memcpy(b + off_act, acts, sizeof(acts));
+  memcpy(b + off_pred, pred, 14);
+  skimg2_domain_t doms[2] = {
+    { 0, (uint16_t)d0_len, SKIMG2_DOMAIN_FLAG_EXACT, 0, 0 },
+    { (uint32_t)d0_len, (uint16_t)d1_len, SKIMG2_DOMAIN_FLAG_EXACT, 1, 0 },
+  };
+  memcpy(b + off_dom, doms, sizeof(doms));
+  memcpy(b + off_str, d0, d0_len);
+  memcpy(b + off_str + d0_len, d1, d1_len);
+  skimg2_set_vec_t svecs[2] = { { 0, 1 }, { 1, 1 } };
+  memcpy(b + off_svec, svecs, sizeof(svecs));
+  uint32_t sids[2] = { 1, 0 };
+  memcpy(b + off_sids, sids, sizeof(sids));
+  skimg2_ip4_t ip4 = { {198, 51, 100, 1}, 32, 0, 0, 0 };
+  memcpy(b + off_ip4, &ip4, sizeof(ip4));
+
+  uint32_t pcrc = pb_crc32c(b + 64, off - 64);
+  memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = pb_crc32c(b, 64);
+  memcpy(b + 44, &hcrc, 4);
+
+  char tmpl[] = "/tmp/skimg2-pb-XXXXXX";
+  int fd = mkstemp(tmpl); assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd);
+  free(b);
+  product_skimg2_handle_t *out = NULL; product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &out, &err) == 1 && out != NULL);
+  unlink(tmpl);
+  return out;
+}
+static void skimg2_standalone_zero_legacy_and_dns_response_precedence(void) {
+  /* 1) True unpublished zero-hash legacy bank (gen=0, rev=0, hash=0) + standalone SKIMG002:
+   *    verifies non-zero evaluation.snapshot_hash and explicit DROP verdict propagation! */
+  reset_graph();
+  product_packet_graph_main.generation = 0;
+  product_packet_graph_main.l4_policy_banks[0].revision = 0;
+  product_packet_graph_main.l4_policy_banks[0].snapshot_hash = 0;
+  product_packet_graph_main.l4_policy_banks[0].view.rule_count = 0;
+  product_skimg2_handle_t *h_allow = pb_build_skimg2(0);
+  product_skimg2_handle_t *h_drop = pb_build_skimg2(1);
+
+  product_policy_snapshot_t snap;
+  memset(&snap, 0, sizeof(snap));
+  snap.position = PRODUCT_L4_POLICY_POSITION_PRE;
+  snap.skimg2 = h_allow;
+  product_l4_policy_packet_t pkt;
+  memset(&pkt, 0, sizeof(pkt));
+  pkt.family = 4; pkt.protocol = 17; pkt.direction = PRODUCT_L4_POLICY_DIRECTION_OUTPUT;
+  pkt.uid = 10123; pkt.uid_known = 1; pkt.domain_available = 1;
+  pkt.ct_state = PRODUCT_CT_NEW; pkt.ct_state_known = 0;
+  /* Cross-candidate DNS response PRE deferral:
+   * Name 0 "a.example.test" hits rank 2 ALLOW (PRE-complete),
+   * Name 1 "b.example.test" hits rank 1 DROP gated on CT_STATE==ESTABLISHED (defers at PRE!).
+   * At PRE, aggregate MUST defer (NO_MATCH) instead of prematurely committing rank 2 ALLOW! */
+  product_dns_response_t resp;
+  memset(&resp, 0, sizeof(resp));
+  resp.name_count = 2;
+  resp.names[0].available = 1; resp.names[0].length = (uint16_t)strlen("a.example.test");
+  strcpy(resp.names[0].name, "a.example.test");
+  resp.names[1].available = 1; resp.names[1].length = (uint16_t)strlen("b.example.test");
+  strcpy(resp.names[1].name, "b.example.test");
+  product_l4_policy_match_result_t m;
+  assert(product_packet_graph_skimg2_dns_response_evaluate(
+           &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
+  assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_NO_MATCH);
+  /* At POST with CT_STATE==ESTABLISHED, rank 1 DROP on "b.example.test" beats rank 2 ALLOW on "a.example.test"! */
+  snap.position = PRODUCT_L4_POLICY_POSITION_POST;
+  pkt.ct_state = PRODUCT_CT_ESTABLISHED; pkt.ct_state_known = 1;
+  assert(product_packet_graph_skimg2_dns_response_evaluate(
+           &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
+  assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(m.rule_id == 701 && m.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  /* Default DROP image: Name 0 "unlisted.test" hits default DROP, Name 1 "a.example.test" hits explicit rank 2 ALLOW.
+   * Explicit ALLOW MUST beat default DROP! */
+  snap.skimg2 = h_drop;
+  resp.names[0].length = (uint16_t)strlen("unlisted.test");
+  strcpy(resp.names[0].name, "unlisted.test");
+  resp.names[1].length = (uint16_t)strlen("a.example.test");
+  strcpy(resp.names[1].name, "a.example.test");
+  assert(product_packet_graph_skimg2_dns_response_evaluate(
+           &product_packet_graph_main, &snap, &pkt, &resp, &m) == PRODUCT_L4_POLICY_STATUS_OK);
+  assert(m.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(m.rule_id == 702 && m.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+
+  /* Drive real product_packet_graph_policy_on_owner with zero-initialized legacy bank + default-DROP SKIMG002! */
+  product_packet_lease_t lease = packet_fixture();
+  product_packet_graph_policy_evaluation_t ev;
+  vlib_main_t vm = {.thread_index = 1};
+  product_policy_snapshot_t empty_snap;
+  memset(&empty_snap, 0, sizeof(empty_snap));
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &lease, &ev, 0, h_drop
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &empty_snap
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.snapshot_hash != 0);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+  assert(ev.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  assert(lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4);
+
+  product_skimg2_release(h_allow);
+  product_skimg2_release(h_drop);
+}
 int main(void) {
   clear_replaces_l4_matrix();
   reader_protection();
@@ -809,6 +1005,7 @@ int main(void) {
   tcp_drop_equivalence();
   flow_winner_commit();
   dns_dependency_advances_do_not_duplicate_flow_or_verdict();
+  skimg2_standalone_zero_legacy_and_dns_response_precedence();
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   puts("PASS actual policy/Root code: 16-packet revision windows, bank readers, PRE/cache-hit and POST winner commits, qualified/matched ALLOW/DROP verdicts, fragments, replay and failed-send pool return");
 #else

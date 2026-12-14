@@ -4251,6 +4251,16 @@ product_packet_graph_skimg2_dns_response_evaluate (
     }
 
   result->candidate_count = product_skimg2_rule_count (snapshot->skimg2) ? 1 : 0;
+  /* At PRE, if any candidate name deferred a higher-priority rule to POST
+   * (e.g. awaiting CT/Flow facts), do not commit a lower-priority explicit
+   * match from another candidate name; defer the whole response to POST so
+   * all candidates compete by global minimum winner_rank once facts are ready. */
+  if (snapshot->position == PRODUCT_L4_POLICY_POSITION_PRE && any_deferred)
+    {
+      result->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+      result->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
+      return PRODUCT_L4_POLICY_STATUS_OK;
+    }
   if (have_explicit)
     {
       u8 act = (best_explicit.action.access == SKIMG2_ACCESS_DROP

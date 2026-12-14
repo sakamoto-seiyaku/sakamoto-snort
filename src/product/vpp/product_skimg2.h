@@ -172,7 +172,12 @@ typedef enum {
 typedef struct product_skimg2_handle product_skimg2_handle_t;
 
 /* Verification reads through at most two 256 KiB sequential pread windows
- * (<= 1 MiB scratch) and maps the immutable inode only after 100% pass. */
+ * (<= 1 MiB scratch) and maps the backing fd only after 100% pass.
+ * Accepted backing files:
+ *  - an O_RDONLY full-sealed memfd (F_SEAL_SEAL|SHRINK|GROW|WRITE), which gives
+ *    kernel-enforced immutability and anti-SIGBUS protection; or
+ *  - an O_RDONLY single-link regular file with no write bits ((st_mode & 0222) == 0)
+ *    owned by euid or root. */
 int product_skimg2_map_fd(int fd, uint64_t max_bytes,
                           product_skimg2_handle_t **out,
                           product_skimg_error_t *err);
@@ -181,11 +186,12 @@ int product_skimg2_map_path(const char *path, uint64_t max_bytes,
                             product_skimg_error_t *err);
 /* Enforces a private service-owned publish directory boundary: every ancestor
  * component of `trusted_dir` is traversed with O_DIRECTORY|O_NOFOLLOW,
- * `path` must be an immediate regular single-link 0444 child owned by
- * euid/root (no symlinks, no traversal). Note: on ordinary filesystems
- * permissions do not revoke a pre-existing write FD held by the same UID;
- * kernel-enforced anti-SIGBUS immutability requires product_skimg2_map_fd()
- * on a full-sealed memfd (F_SEAL_WRITE|SHRINK|GROW|SEAL) or read-only mount. */
+ * `path` must be an immediate regular single-link child with no write bits
+ * ((st_mode & 0222) == 0) owned by euid/root (no symlinks, no traversal).
+ * Note: on ordinary filesystems (including read-only bind mounts writable
+ * elsewhere), mode bits do not revoke a pre-existing write FD held by the same
+ * UID; kernel-enforced anti-SIGBUS immutability requires product_skimg2_map_fd()
+ * on an O_RDONLY full-sealed memfd (F_SEAL_WRITE|SHRINK|GROW|SEAL). */
 int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
                                     uint64_t max_bytes,
                                     product_skimg2_handle_t **out,

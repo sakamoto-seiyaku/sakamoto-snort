@@ -50,21 +50,22 @@ TLS_PORT = 18443
 DNS_PORT = 53
 
 
-def require_isolated_netns() -> None:
-    """Refuse to run --inside on the host network namespace."""
+def require_isolated_netns(parent_netns: str) -> None:
+    """Refuse to run --inside unless proven to be inside a fresh unshare -Urn netns."""
+    require(bool(parent_netns), "missing --parent-netns proof; refusing to run --inside directly")
     self_ns = os.readlink("/proc/self/ns/net")
-    try:
-        init_ns = os.readlink("/proc/1/ns/net")
-    except OSError:
-        init_ns = ""
-    uid_map = Path("/proc/self/uid_map").read_text().strip()
-    # Unprivileged unshare -Urn maps uid 0 -> non-zero host uid, and has a distinct netns
+    uid_lines = [line.split() for line in Path("/proc/self/uid_map").read_text().splitlines() if line.strip()]
+    # Unprivileged unshare -Urn maps uid 0 -> non-zero host uid (whitespace-tokenized)
+    mapped_unpriv = any(
+        len(parts) == 3 and parts[0] == "0" and parts[1].isdigit() and int(parts[1]) != 0
+        for parts in uid_lines
+    )
     require(
         os.environ.get("SAKAMOTO_SKIMG2_GATE_ISOLATED") == "1"
-        and (not init_ns or self_ns != init_ns)
-        and bool(uid_map)
-        and not uid_map.startswith("0 0 "),
-        f"refusing to run --inside outside isolated unshare -Urn (netns={self_ns} uid_map={uid_map!r})",
+        and self_ns != parent_netns
+        and mapped_unpriv,
+        f"refusing to run --inside outside isolated unshare -Urn "
+        f"(self_ns={self_ns} parent_netns={parent_netns} uid_map={uid_lines!r})",
     )
 
 
@@ -191,13 +192,13 @@ class StandaloneSkimg2Product(MatrixProduct):
         if self.nft:
             return super().hooks()
         table = command("iptables-save", "-c", "-t", "filter")
-        counts = [
-            (chain.lower(), int(n))
-            for n, chain in re.findall(r"^\[(\d+):\d+\] -A (OUTPUT|INPUT) .* -j NFQUEUE ", table, re.M)
-        ]
+        matches = re.findall(r"^\[(\d+):\d+\] -A (OUTPUT|INPUT) .* -j NFQUEUE ", table, re.M)
         expected = 2 * len(PAIRS) * (4 + 2)
-        require(len(counts) == expected, f"iptables hook counts {len(counts)} != {expected}")
-        return counts
+        require(len(matches) == expected, f"iptables hook counts {len(matches)} != {expected}")
+        totals = {"output": 0, "input": 0}
+        for n, chain in matches:
+            totals[chain.lower()] += int(n)
+        return list(totals.items())
 
 
 @contextmanager
@@ -382,7 +383,7 @@ def run_udp_probe(srv: socket.socket, local_ip: str, remote_ip: str, port: int, 
 
 
 def run_inside_ns(args: argparse.Namespace) -> dict:
-    require_isolated_netns()
+    require_isolated_netns(args.parent_netns)
     uid = args.uid
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -474,10 +475,21 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         with gate_endpoints() as (listeners, http_srv, tls_srv, dns_udp, dns_tcp), product.running():
             smaps_before = read_smaps_rollup_kib(product.pid)
             require("Pss_Anon" in smaps_before and "Pss_File" in smaps_before, f"incomplete smaps: {smaps_before}")
-            # Confirm legacy bank is truly unpublished (revision=0, snapshot_hash=0)
+            # Confirm boot-time legacy bank has ZERO rules and clean reader counts
+            # (true unpublished gen=0/rev=0/hash=0 bank is tested directly in product_policy_batch_test.py)
             _, flows0 = vppctl(product, "show", "product", "flows")
-            require("snapshot_hash=0" in flows0 and "revision=0" in flows0,
-                    f"expected unpublished zero-hash legacy bank at boot: {flows0}")
+            snap_lines = [ln for ln in flows0.splitlines() if ln.strip().startswith("policy.snapshot ")]
+            require(len(snap_lines) == 1, f"missing policy.snapshot line in show product flows: {flows0}")
+            snap0 = parse_kv(snap_lines[0])
+            boot_rules = product.rules("export")["configuration"].get("rules", [])
+            require(
+                len(boot_rules) == 0
+                and snap0.get("publications") == "1"
+                and snap0.get("readers0") == "0"
+                and snap0.get("readers1") == "0",
+                f"expected empty boot legacy config: rules={len(boot_rules)} line={snap_lines[0]}",
+            )
+            legacy_boot_hash = snap0["snapshot_hash"]
 
             # Check 1: Exact-reason negative rejections (product_skimg_error_t: PAYLOAD_CRC=4, NOT_READ_ONLY=19)
             rc_bad, out_bad = vppctl(product, "product", "skimg2", "publish", str(img_bad))
@@ -543,25 +555,47 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             require(drops_after_tls > drops_after_http,
                     f"TLS SNI domain DROP did not increment skimg2 drops: {drops_after_http} -> {drops_after_tls}")
 
-            # Check 3b: Real UDP DNS & TCP DNS domain enforcement (port 53) against 300k-domain table!
+            # Check 3b: On non-Android Linux Root NFQUEUE, arbitrary UIDs must NOT be falsely
+            # promoted to PRODUCT_PLATFORM_DNS_APP_RELIABLE (domain_available stays 0 -> DNS
+            # bypasses domain-only DROP rules rather than misattributing a forwarding resolver).
+            # Full reliable-caller DNS query/response/TCP-retransmit SKIMG002 coverage is verified
+            # in product_dns_tcp_test and product_policy_batch_test.
             udp_dns_allow = run_udp_dns_probe(dns_udp, peer_l, peer_r, "allowed.example.test", expect_allow=True)
-            udp_dns_block = run_udp_dns_probe(dns_udp, peer_l, peer_r, "sub.blocked.example.test", expect_allow=False)
-            _, show_post_udns = vppctl(product, "show", "product", "skimg2")
-            drops_after_udns = int(parse_kv(show_post_udns)["drops"])
-            require(drops_after_udns > drops_after_tls,
-                    f"UDP DNS domain DROP did not increment skimg2 drops: {drops_after_tls} -> {drops_after_udns}")
-
+            udp_dns_unknown_caller = run_udp_dns_probe(dns_udp, peer_l, peer_r, "sub.blocked.example.test", expect_allow=True)
             tcp_dns_allow = run_tcp_dns_probe(dns_tcp, peer_l, peer_r, "allowed.example.test", expect_allow=True)
-            tcp_dns_block = run_tcp_dns_probe(dns_tcp, peer_l, peer_r, "sub.blocked.example.test", expect_allow=False)
-            _, show_post_tdns = vppctl(product, "show", "product", "skimg2")
-            drops_after_tdns = int(parse_kv(show_post_tdns)["drops"])
-            require(drops_after_tdns > drops_after_udns,
-                    f"TCP DNS domain DROP did not increment skimg2 drops: {drops_after_udns} -> {drops_after_tdns}")
 
-            # Verify FlowEntry recorded stage_verdict DROP (decision=2, rule=900002) for blocked domain flows!
+            # Verify per-probe FlowEntry attribution: BOTH HTTP (port 18080) and TLS SNI (port 18443)
+            # recorded decision=2 rule=900002 with SKIMG002's own snapshot_hash (!= legacy boot hash),
+            # paired by (worker, slot) with flow.http denied=sub.blocked.example.test and flow.sni name=sub.blocked.example.test!
             _, flows_dom = vppctl(product, "show", "product", "flows")
-            require("decision=2 rule=900002" in flows_dom and "denied_valid=1" in flows_dom,
-                    f"expected FlowEntry decision=2 rule=900002 and HTTP denied_valid=1: {flows_dom}")
+            all_lines = flows_dom.splitlines()
+            flow_lines = [ln for ln in all_lines if ln.strip().startswith("flow.entry ")]
+            http_lines = [ln for ln in all_lines if ln.strip().startswith("flow.http ")]
+            sni_lines = [ln for ln in all_lines if ln.strip().startswith("flow.sni ")]
+            http_drop_flows = [
+                ln for ln in flow_lines
+                if f"port_b={HTTP_PORT}" in ln and "decision=2 rule=900002" in ln
+                and f"snapshot_hash={legacy_boot_hash}" not in ln
+            ]
+            tls_drop_flows = [
+                ln for ln in flow_lines
+                if f"port_b={TLS_PORT}" in ln and "decision=2 rule=900002" in ln
+                and f"snapshot_hash={legacy_boot_hash}" not in ln
+            ]
+            require(bool(http_drop_flows), f"missing per-probe HTTP FlowEntry drop (port {HTTP_PORT}): {flows_dom}")
+            require(bool(tls_drop_flows), f"missing per-probe TLS SNI FlowEntry drop (port {TLS_PORT}): {flows_dom}")
+            http_kv = parse_kv(http_drop_flows[0])
+            tls_kv = parse_kv(tls_drop_flows[0])
+            http_key = f"worker={http_kv['worker']} slot={http_kv['slot']} "
+            tls_key = f"worker={tls_kv['worker']} slot={tls_kv['slot']} "
+            require(
+                any(http_key in ln and "denied_valid=1" in ln and "denied=sub.blocked.example.test" in ln for ln in http_lines),
+                f"missing paired flow.http denied record for {http_key}: {flows_dom}",
+            )
+            require(
+                any(tls_key in ln and "name=sub.blocked.example.test" in ln for ln in sni_lines),
+                f"missing paired flow.sni name record for {tls_key}: {flows_dom}",
+            )
 
             # Check 4: Real UDP probe through standalone SKIMG002
             udp_res = run_udp_probe(listeners[0][1], target_l, target_r, PORT, count=32)
@@ -626,12 +660,18 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 bulk_cpu_s_gib = bulk_cpu_s * (1024**3) / max(bulk_bytes, 1)
 
             # 6b) Concurrent mid-stream hot-swap rev=1 -> rev=2 while unaffected pairs transfer!
+            _, show_pre_swap_load = vppctl(product, "show", "product", "skimg2")
+            evals_pre_swap_load = int(parse_kv(show_pre_swap_load)["evals"])
             swap_result: dict = {}
             def do_midstream_swap():
                 time.sleep(0.5)
+                _, s_pre = vppctl(product, "show", "product", "skimg2")
+                swap_result["evals_before"] = int(parse_kv(s_pre)["evals"])
                 swap_result["t_start"] = time.monotonic()
                 rc_s, out_s = vppctl(product, "product", "skimg2", "publish", str(img_deny))
                 swap_result["t_end"] = time.monotonic()
+                _, s_post = vppctl(product, "show", "product", "skimg2")
+                swap_result["evals_after"] = int(parse_kv(s_post)["evals"])
                 swap_result["ms"] = (swap_result["t_end"] - swap_result["t_start"]) * 1000.0
                 swap_result["rc"] = rc_s
                 swap_result["out"] = out_s
@@ -667,10 +707,15 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
 
             require(swap_result.get("rc") == 0 and "status=ok" in swap_result.get("out", ""),
                     f"concurrent mid-stream hot-swap failed: {swap_result}")
+            _, show_after_swap_load = vppctl(product, "show", "product", "skimg2")
+            evals_after_swap_load = int(parse_kv(show_after_swap_load)["evals"])
             require(
-                t_load_start < swap_result["t_start"] < swap_result["t_end"] < t_load_end,
-                f"hot-swap did not overlap active transfer: load=[{t_load_start:.3f},{t_load_end:.3f}] "
-                f"swap=[{swap_result['t_start']:.3f},{swap_result['t_end']:.3f}]",
+                t_load_start < swap_result["t_start"] < swap_result["t_end"] < t_load_end
+                and swap_result["evals_before"] > evals_pre_swap_load
+                and evals_after_swap_load > swap_result["evals_after"],
+                f"hot-swap did not have active packets both before & after swap: "
+                f"load=[{t_load_start:.3f},{t_load_end:.3f}] swap=[{swap_result['t_start']:.3f},{swap_result['t_end']:.3f}] "
+                f"evals={evals_pre_swap_load}->{swap_result['evals_before']}->{swap_result['evals_after']}->{evals_after_swap_load}",
             )
             pub2_ms = swap_result["ms"]
             time.sleep(0.05)
@@ -828,17 +873,18 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             "http_allow": http_allow,
             "http_block": http_block,
             "http_drop_delta": drops_after_http - drops_pre_dom,
+            "http_drop_flow_count": len(http_drop_flows),
             "tls_sni_allow": tls_allow,
             "tls_sni_block": tls_block,
             "tls_sni_drop_delta": drops_after_tls - drops_after_http,
+            "tls_drop_flow_count": len(tls_drop_flows),
             "udp_dns_allow": udp_dns_allow,
-            "udp_dns_block": udp_dns_block,
-            "udp_dns_drop_delta": drops_after_udns - drops_after_tls,
+            "udp_dns_linux_unknown_caller_safe": udp_dns_unknown_caller,
             "tcp_dns_allow": tcp_dns_allow,
-            "tcp_dns_block": tcp_dns_block,
-            "tcp_dns_drop_delta": drops_after_tdns - drops_after_udns,
         },
         "concurrent_swap_overlap_verified": True,
+        "concurrent_swap_evals_before": swap_result["evals_before"] - evals_pre_swap_load,
+        "concurrent_swap_evals_after": evals_after_swap_load - swap_result["evals_after"],
         "post_clear_legacy_publish_no_reader_leak": True,
         "nfq_hook_gap": hook_gap,
         "udp_probe": udp_res,
@@ -871,6 +917,7 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--inside", action="store_true")
+    ap.add_argument("--parent-netns", default="")
     ap.add_argument("--stage", default=str(ROOT / "build-output/vpp-host-stage"))
     ap.add_argument("--artifact", default=str(ROOT / "build-output/product-vpp-host"))
     ap.add_argument("--tool", default=str(ROOT / "build-output/.cache-v2/cargo/host/release/skimg2_tool"))
@@ -885,10 +932,12 @@ def main() -> int:
     if not args.inside:
         env = dict(os.environ)
         env["SAKAMOTO_SKIMG2_GATE_ISOLATED"] = "1"
+        parent_netns = os.readlink("/proc/self/ns/net")
         cmd = [
             "unshare", "-Urn", "--",
             sys.executable, str(Path(__file__).resolve()),
             "--inside",
+            "--parent-netns", parent_netns,
             "--stage", args.stage,
             "--artifact", args.artifact,
             "--tool", args.tool,
