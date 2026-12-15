@@ -23,12 +23,20 @@ def main():
     args = parser.parse_args()
     # Assertion failures in negative witnesses must not leave core dumps.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    types = "".join(graph.typedef(graph.GRAPH, name) for name in (
-        "product_packet_graph_l4_policy_bank_t", "product_policy_snapshot_t"))
+    types = (
+        "#define SKIMG2_PACKET_MAX_SCOPES 16U\n"
+        + "".join(graph.typedef(graph.GRAPH, name) for name in (
+            "product_packet_graph_l4_policy_bank_t", "product_policy_snapshot_t",
+            "product_skimg2_packet_scopes_t"))
+    )
     host = r"""
 typedef struct {
   u64 generation;
   product_flow_runtime_t *flow_pools[PRODUCT_GRAPH_WORKERS];
+  u64 skimg2_evals;
+  u64 skimg2_shadows;
+  u64 skimg2_matches;
+  u64 skimg2_drops;
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static vlib_buffer_t packet_buffer;
@@ -45,8 +53,8 @@ static double vlib_time_now(vlib_main_t *vm) {
     fixture = (ROOT / "tests/host/product_http_policy_integration_test.c").read_text()
     mutations = (
         ("batch", "pipeline", "if (!entry->http.more) return decided;", "return decided;"),
-        ("availability", "stopped", "if (http->unavailable) targets[count++] = &unknown;",
-         "if (0) targets[count++] = &unknown;"),
+        ("availability", "stopped", "if (http->unavailable)",
+         "if (0)"),
         ("denial", "denial", "if (refused_target) {", "if (0) {"),
         ("root_orphan_retransmit", "root_orphan",
          "lease->platform.availability |= PRODUCT_PLATFORM_UID_KNOWN;",
@@ -71,6 +79,7 @@ static double vlib_time_now(vlib_main_t *vm) {
                 "-I" + str(directory), "-I" + str(ROOT / "src/product/include"),
                 "-I" + str(ROOT / "src/product/vpp"), str(source),
                 str(ROOT / "src/product/vpp/product_packet.c"),
+                str(ROOT / "src/product/vpp/product_skimg2.c"),
                 "-Wl,--start-group", *args.libraries, "-Wl,--end-group", "-lstdc++", "-lm", "-o", str(binary)], check=True)
             result = subprocess.run([str(binary), case], capture_output=True, text=True, timeout=10)
             if fault == "current":

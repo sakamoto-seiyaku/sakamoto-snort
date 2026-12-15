@@ -92,7 +92,10 @@ static product_l4_policy_match_result_t packet(unsigned reply, const void *bytes
   snapshot.prepared_query = &prepared;
 #endif
   product_l4_policy_match_result_t result = {0};
-  if (!product_packet_graph_http_targets(&vm, 0, &current, &snapshot, &observation, &result))
+  product_skimg2_packet_scopes_t http_scopes = {0};
+  int fresh_target = 0;
+  if (!product_packet_graph_http_targets(&vm, 0, &current, &snapshot, &observation, &result,
+        &http_scopes, &fresh_target))
     assert(!product_packet_graph_l4_view_evaluate(&product_packet_graph_main, &current, &snapshot, &result));
   return result;
 }
@@ -286,7 +289,10 @@ static void root_orphan_retransmit(void)
   snapshot.prepared_query = &prepared;
 #endif
   memset(&r, 0, sizeof(r));
-  if (!product_packet_graph_http_targets(&vm, 0, &orphan, &snapshot, &observation, &r))
+  product_skimg2_packet_scopes_t http_scopes = {0};
+  int fresh_target = 0;
+  if (!product_packet_graph_http_targets(&vm, 0, &orphan, &snapshot, &observation, &r,
+        &http_scopes, &fresh_target))
     assert(!product_packet_graph_l4_view_evaluate(&product_packet_graph_main, &orphan, &snapshot, &r));
   assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP && r.rule_id == 71);
   assert((orphan.platform.availability & PRODUCT_PLATFORM_UID_KNOWN) && orphan.platform.uid == 17);

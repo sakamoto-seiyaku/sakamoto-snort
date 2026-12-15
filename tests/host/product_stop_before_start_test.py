@@ -18,6 +18,7 @@ callback = 'static void\n' + source[begin:end]
 code = r'''
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 typedef struct { int thread_index; } vlib_main_t;
 typedef struct { unsigned active; } product_dns_owner_t;
 typedef struct { unsigned active; unsigned long long allocated_bytes; } product_dns_tcp_owner_t;
@@ -27,6 +28,8 @@ typedef struct {
   unsigned accepting, enabled, generation;
   product_dns_owner_t dns_requests[2];
   product_dns_tcp_owner_t dns_tcp[2];
+  void *dns_tcp_deferred[2];
+  void *http_txn_scratch[2];
   product_dns_assoc_t *dns_assoc[2];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
@@ -75,6 +78,8 @@ int main(void) {
   for(unsigned n=0;n<2;++n) {
     product_packet_graph_main.dns_tcp[n].active=3;
     product_packet_graph_main.dns_tcp[n].allocated_bytes=192*1024;
+    product_packet_graph_main.dns_tcp_deferred[n]=malloc(16);
+    product_packet_graph_main.http_txn_scratch[n]=malloc(16);
   }
   product_packet_graph_stop_external(&vm);
   assert(calls==8 && !product_packet_graph_main.accepting && !product_packet_graph_main.enabled);
@@ -85,6 +90,10 @@ int main(void) {
   assert(tcp_stops==2 && !product_packet_graph_main.dns_tcp[0].active
     && !product_packet_graph_main.dns_tcp[1].active && !product_packet_graph_main.dns_tcp[0].allocated_bytes
     && !product_packet_graph_main.dns_tcp[1].allocated_bytes);
+  for(unsigned n=0;n<2;++n) {
+    assert(!product_packet_graph_main.dns_tcp_deferred[n]
+      && !product_packet_graph_main.http_txn_scratch[n]);
+  }
   return 0;
 }
 '''
