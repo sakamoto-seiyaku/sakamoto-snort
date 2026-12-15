@@ -1698,6 +1698,11 @@ VLIB_NODE_FN (product_packet_admit_node)
 #endif
   u32 *from = vlib_frame_vector_args (frame);
   u32 index;
+  ASSERT (frame->n_vectors <= VLIB_FRAME_SIZE);
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  u32 out_policy[VLIB_FRAME_SIZE], out_terminal[VLIB_FRAME_SIZE];
+  u32 out_policy_n = 0, out_terminal_n = 0;
+#endif
 
   const u16 logical_worker = (u16) vlib_get_worker_index (vm->thread_index);
   const product_worker_layout_t layout = {
@@ -1909,9 +1914,10 @@ VLIB_NODE_FN (product_packet_admit_node)
               (unsigned long long) metadata.generation, metadata.expected_owner,
               lease->terminal_intent, reason);
         }
-      vlib_buffer_enqueue_to_single_next (vm, node, &buffer_index,
-        lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
-          ? PRODUCT_ADMIT_NEXT_POLICY : PRODUCT_ADMIT_NEXT_TERMINAL, 1);
+      if (lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE)
+        out_policy[out_policy_n++] = buffer_index;
+      else
+        out_terminal[out_terminal_n++] = buffer_index;
 #else
       if (lease->distribution == PRODUCT_PACKET_DISTRIBUTION_LOCAL)
         {
@@ -1948,6 +1954,14 @@ VLIB_NODE_FN (product_packet_admit_node)
         }
 #endif
     }
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  if (out_policy_n)
+    vlib_buffer_enqueue_to_single_next (
+      vm, node, out_policy, PRODUCT_ADMIT_NEXT_POLICY, out_policy_n);
+  if (out_terminal_n)
+    vlib_buffer_enqueue_to_single_next (
+      vm, node, out_terminal, PRODUCT_ADMIT_NEXT_TERMINAL, out_terminal_n);
+#endif
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_primary_batch_flush (vm, node, &primary);
 #endif
@@ -2666,6 +2680,12 @@ VLIB_NODE_FN (product_packet_terminal_node)
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   u32 *from = vlib_frame_vector_args (frame);
   u32 index;
+  ASSERT (frame->n_vectors <= VLIB_FRAME_SIZE);
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  u32 local_out[VLIB_FRAME_SIZE];
+  u32 local_out_n = 0;
+  u32 pending_local_life = 0;
+#endif
 
   PRODUCT_EVIDENCE_ADD (terminal_vectors, frame->n_vectors);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -2894,6 +2914,24 @@ VLIB_NODE_FN (product_packet_terminal_node)
       /* End the packet metadata lifetime. Only this 32-byte value survives
        * into origin completion; packet bytes remain unchanged and owned. */
       clib_memcpy_fast (buffer->opaque2, &completion, sizeof (completion));
+      int local_origin =
+        (vm->thread_index == vlib_get_worker_thread_index (completion.obligation.origin_worker)
+         || ((completion.flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
+             node->node_index == product_packet_terminal_node.index &&
+             product_vpn_tun_local_return (vm, buffer_index, &completion)))
+        && !product_vpn_tun_return_held (vm, &completion);
+      if (local_origin && PREDICT_TRUE (!(completion.flags & PRODUCT_COMPLETION_TRACE)))
+        {
+          local_out[local_out_n++] = buffer_index;
+          pending_local_life++;
+          continue;
+        }
+      if (pending_local_life)
+        {
+          clib_atomic_fetch_add_relax (&graph->lifecycle_completion_frames, pending_local_life);
+          clib_atomic_fetch_add_relax (&graph->lifecycle_terminal_intents, pending_local_life);
+          pending_local_life = 0;
+        }
       clib_atomic_fetch_add_relax (&graph->lifecycle_completion_frames, 1);
       clib_atomic_fetch_add_relax (&graph->lifecycle_terminal_intents, 1);
       if (completion.flags & PRODUCT_COMPLETION_TRACE)
@@ -2904,7 +2942,10 @@ VLIB_NODE_FN (product_packet_terminal_node)
           completion.obligation.packet_id, completion.obligation.origin_lane,
           completion.terminal_intent, (u32)sizeof (completion),
           clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
-      product_terminal_completion (vm, node, buffer_index, &completion);
+      if (local_origin)
+        local_out[local_out_n++] = buffer_index;
+      else
+        product_terminal_completion (vm, node, buffer_index, &completion);
       continue;
 #endif
       vlib_buffer_free (vm, &buffer_index, 1);
@@ -2931,6 +2972,15 @@ VLIB_NODE_FN (product_packet_terminal_node)
         }
 #endif
     }
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  if (pending_local_life)
+    {
+      clib_atomic_fetch_add_relax (&graph->lifecycle_completion_frames, pending_local_life);
+      clib_atomic_fetch_add_relax (&graph->lifecycle_terminal_intents, pending_local_life);
+    }
+  if (local_out_n)
+    vlib_buffer_enqueue_to_single_next (vm, node, local_out, 0, local_out_n);
+#endif
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_completion_batch_flush (vm, node, &returns);
   product_completion_dispatch[vm->thread_index].active = 0;
@@ -7413,10 +7463,13 @@ product_packet_graph_submit_external_batch_internal (
       if (count_traces && clib_atomic_fetch_add_relax (&graph->trace_packets, 1) < trace_limit)
         metadata.state_bits |= PRODUCT_META_TRACE;
       vlib_buffer_t *buffer = vlib_get_buffer (vm, items[i].buffer_index);
-      product_buffer_platform_metadata_t saved = { .obligation = *obligation };
+      product_buffer_platform_metadata_t saved = {
+        .obligation = *obligation,
+        .platform = *platform,
+      };
+      saved.obligation.queue_generation = metadata.generation;
       clib_memcpy_fast (buffer->opaque, &saved, sizeof (saved));
-      product_metadata_store (buffer, &metadata);
-      product_packet_graph_set_platform_facts (buffer, platform, metadata.generation);
+      clib_memcpy_fast (buffer->opaque2, &metadata, PRODUCT_PACKET_METADATA_BYTES);
       if (!batch && !frame)
         {
           frame = vlib_get_frame_to_node (vm, product_packet_admit_node.index);
@@ -7426,13 +7479,18 @@ product_packet_graph_submit_external_batch_internal (
       else to[submitted] = items[i].buffer_index;
       ++submitted;
       accepted[i] = 1;
-      clib_atomic_fetch_add_relax (&graph->lifecycle_obligations, 1);
-      clib_atomic_fetch_add_relax (&graph->lifecycle_buffers, 1);
-      if (batch && (batch->flush_first || batch->count == PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE))
-        product_packet_graph_flush_vpn_returns (vm, batch);
+      if (batch)
+        {
+          clib_atomic_fetch_add_relax (&graph->lifecycle_obligations, 1);
+          clib_atomic_fetch_add_relax (&graph->lifecycle_buffers, 1);
+          if (batch->flush_first || batch->count == PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE)
+            product_packet_graph_flush_vpn_returns (vm, batch);
+        }
     }
   if (frame)
     {
+      clib_atomic_fetch_add_relax (&graph->lifecycle_obligations, submitted);
+      clib_atomic_fetch_add_relax (&graph->lifecycle_buffers, submitted);
       frame->n_vectors = submitted;
       vlib_put_frame_to_node (vm, product_packet_admit_node.index, frame);
     }

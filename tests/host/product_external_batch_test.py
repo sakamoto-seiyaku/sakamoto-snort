@@ -834,6 +834,7 @@ static void single_wrapper(void) {
 }
 
 int main(void) {
+  (void)product_metadata_store;
   /* Keep the unexpected-operation guard linked even when no forbidden seam
    * occurs in the extracted functions. */
   if (forbidden_calls) forbidden_call("preexisting operation");

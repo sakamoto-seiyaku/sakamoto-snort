@@ -1322,6 +1322,7 @@ typedef struct
   product_root_nfqueue_pending_t *pending;
   u32 buffer_index, verdict, mark;
   int send_flags, capacity_bypass, dns_admission_drop, set_mark;
+  u8 origin_local, batch_nm;
 } product_root_verdict_work_t;
 
 static int
@@ -1331,6 +1332,7 @@ product_root_nfqueue_prepare_completion (
   product_root_verdict_work_t *work)
 {
   product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
+  u8 batch_nm = work->batch_nm;
   const product_adapter_obligation_t *obligation = &completion->obligation;
   u32 lane_index = obligation->origin_lane;
   u32 packet_id = obligation->packet_id;
@@ -1432,13 +1434,39 @@ product_root_nfqueue_prepare_completion (
   /* Commit identity consumption before the one native operation attempt. */
   product_root_nfqueue_pending_deactivate (nm, lane, pending);
   pending->completion = *completion;
-  if (completion->producer_thread == vm->thread_index)
-    { lane->origin_local_completions++; clib_atomic_fetch_add_relax (&nm->origin_local_completions, 1); }
+  u8 origin_local = completion->producer_thread == vm->thread_index;
+  if (origin_local)
+    {
+      lane->origin_local_completions++;
+      if (!batch_nm) clib_atomic_fetch_add_relax (&nm->origin_local_completions, 1);
+    }
   else
-    { lane->origin_remote_completions++; clib_atomic_fetch_add_relax (&nm->origin_remote_completions, 1); }
-  lane->buffer_returns++; clib_atomic_fetch_add_relax (&nm->buffer_returns, 1);
-  lane->internal_settlements++; clib_atomic_fetch_add_relax (&nm->internal_settlements, 1);
-  product_root_nfqueue_record_verdict_attempt (nm, lane, packet_id);
+    {
+      lane->origin_remote_completions++;
+      if (!batch_nm) clib_atomic_fetch_add_relax (&nm->origin_remote_completions, 1);
+    }
+  lane->buffer_returns++;
+  lane->internal_settlements++;
+  if (!batch_nm)
+    {
+      clib_atomic_fetch_add_relax (&nm->buffer_returns, 1);
+      clib_atomic_fetch_add_relax (&nm->internal_settlements, 1);
+      product_root_nfqueue_record_verdict_attempt (nm, lane, packet_id);
+    }
+  else
+    {
+      lane->verdict_attempts++;
+      lane->last_verdict_packet_id = packet_id;
+      lane->verdict_packet_id_known = 1;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && defined(SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT)
+      if (packet_id >= 4096 || lane->verdict_attempts >= 4096 ||
+          lane->identity_losses || lane->reserve_losses || lane->receive_overruns)
+        {
+          lane->verdict_id_probe_expired = 1;
+          lane->verdict_id_fault_next = 0;
+        }
+#endif
+    }
   if (completion->flags & PRODUCT_COMPLETION_TRACE)
     fprintf (stderr, "s210 event=origin_completion thread=%u buffer=%u token=%llu generation=%llu packet=%u lane=%u intent=%u drop_reason=%u bypass_reason=%u verdict=%u\n",
       vm->thread_index, buffer_index, (unsigned long long) obligation->token,
@@ -1467,6 +1495,7 @@ product_root_nfqueue_prepare_completion (
     .vm = vm, .lane = lane, .pending = pending, .buffer_index = buffer_index,
     .verdict = verdict, .send_flags = send_flags, .capacity_bypass = capacity_bypass,
     .dns_admission_drop = dns_admission_drop, .set_mark = set_mark, .mark = mark,
+    .origin_local = origin_local, .batch_nm = batch_nm,
   };
   return 1;
 
@@ -1499,7 +1528,8 @@ product_root_nfqueue_finish_completion (product_root_verdict_work_t *work,
   int dns_admission_drop = work->dns_admission_drop;
   if (outcome == PRODUCT_VERDICT_SUCCEEDED)
     {
-      lane->verdict_succeeded++; clib_atomic_fetch_add_relax (&nm->verdict_succeeded, 1);
+      lane->verdict_succeeded++;
+      if (!work->batch_nm) clib_atomic_fetch_add_relax (&nm->verdict_succeeded, 1);
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
       if ((completion->flags & PRODUCT_COMPLETION_POLICY_QUALIFIED)
           && !capacity_bypass && !dns_admission_drop &&
@@ -1519,11 +1549,14 @@ product_root_nfqueue_finish_completion (product_root_verdict_work_t *work,
   else
     {
       lane->verdict_failed++;
-      clib_atomic_fetch_add_relax (&nm->verdict_failed, 1);
-      if (outcome == PRODUCT_VERDICT_FAILED_DEFINITE)
-        clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, 1);
-      else
-        clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, 1);
+      if (!work->batch_nm)
+        {
+          clib_atomic_fetch_add_relax (&nm->verdict_failed, 1);
+          if (outcome == PRODUCT_VERDICT_FAILED_DEFINITE)
+            clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, 1);
+          else
+            clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, 1);
+        }
     }
   if (send_flags || (completion->flags & PRODUCT_COMPLETION_TRACE)
       || lane->internal_settlements <= product_packet_graph_trace_limit () / nm->lane_count)
@@ -1562,7 +1595,7 @@ int
 product_root_nfqueue_complete_from_graph (vlib_main_t *vm, u32 buffer_index,
   const product_packet_completion_frame_t *completion)
 {
-  product_root_verdict_work_t work;
+  product_root_verdict_work_t work = { .batch_nm = 0 };
   if (!product_root_nfqueue_prepare_completion (vm, buffer_index, completion, &work))
     return 0;
   work.lane->graph_sendto_calls++;
@@ -1636,6 +1669,12 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
       if (!filled || request->nlh.nlmsg_len > sizeof (*request) ||
           NLMSG_ALIGN (request->nlh.nlmsg_len) != request->nlh.nlmsg_len)
         {
+          if (work[0].batch_nm)
+            {
+              product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
+              clib_atomic_fetch_add_relax (&nm->verdict_failed, count);
+              clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, count);
+            }
           for (u32 j = 0; j < count; ++j)
             product_root_nfqueue_finish_completion (&work[j],
               PRODUCT_VERDICT_FAILED_DEFINITE, -1, EINVAL);
@@ -1654,6 +1693,7 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
     }
 #if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 1
   /* Same prepared window and flush time as the other senders. */
+  u32 nm_ok = 0, nm_fail_def = 0, nm_fail_unk = 0;
   for (u32 i = 0; i < count; ++i)
     {
       lane->graph_sendto_calls++;
@@ -1663,7 +1703,22 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
       int error = sent < 0 ? errno : 0;
       u32 outcome = sent == requests[i].nlh.nlmsg_len ? PRODUCT_VERDICT_SUCCEEDED
         : sent < 0 ? PRODUCT_VERDICT_FAILED_DEFINITE : PRODUCT_VERDICT_OUTCOME_UNKNOWN;
+      if (work[i].batch_nm)
+        {
+          if (outcome == PRODUCT_VERDICT_SUCCEEDED) ++nm_ok;
+          else if (outcome == PRODUCT_VERDICT_FAILED_DEFINITE) ++nm_fail_def;
+          else ++nm_fail_unk;
+        }
       product_root_nfqueue_finish_completion (&work[i], outcome, sent, error);
+    }
+  if (work[0].batch_nm)
+    {
+      product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
+      if (nm_ok) clib_atomic_fetch_add_relax (&nm->verdict_succeeded, nm_ok);
+      if (nm_fail_def + nm_fail_unk)
+        clib_atomic_fetch_add_relax (&nm->verdict_failed, nm_fail_def + nm_fail_unk);
+      if (nm_fail_def) clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, nm_fail_def);
+      if (nm_fail_unk) clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, nm_fail_unk);
     }
 #elif SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 3
   /* A single contiguous command datagram, with each child length unchanged.
@@ -1682,9 +1737,24 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
     : sent < 0 ? PRODUCT_VERDICT_FAILED_DEFINITE : PRODUCT_VERDICT_OUTCOME_UNKNOWN;
   if (sent > 0) lane->graph_packed_bytes += sent;
   if (outcome == PRODUCT_VERDICT_SUCCEEDED) lane->graph_packed_sent += count;
+  if (work[0].batch_nm)
+    {
+      product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
+      if (outcome == PRODUCT_VERDICT_SUCCEEDED)
+        clib_atomic_fetch_add_relax (&nm->verdict_succeeded, count);
+      else
+        {
+          clib_atomic_fetch_add_relax (&nm->verdict_failed, count);
+          if (outcome == PRODUCT_VERDICT_FAILED_DEFINITE)
+            clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, count);
+          else
+            clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, count);
+        }
+    }
   for (u32 i = 0; i < count; ++i)
     product_root_nfqueue_finish_completion (&work[i], outcome, sent, error);
 #else
+  u32 nm_ok = 0, nm_fail_def = 0, nm_fail_unk = 0;
   for (u32 first = 0; first < count;)
     {
       lane->graph_sendmmsg_calls++;
@@ -1699,6 +1769,11 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
         {
           u32 at = first + i;
           int full = messages[at].msg_len == requests[at].nlh.nlmsg_len;
+          if (work[at].batch_nm)
+            {
+              if (full) ++nm_ok;
+              else ++nm_fail_unk;
+            }
           product_root_nfqueue_finish_completion (&work[at],
             full ? PRODUCT_VERDICT_SUCCEEDED : PRODUCT_VERDICT_OUTCOME_UNKNOWN,
             messages[at].msg_len, 0);
@@ -1712,8 +1787,22 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
       lane->graph_sendmmsg_partial_calls += succeeded != 0;
       u32 outcome = succeeded || error == EFAULT || error == EINTR
         ? PRODUCT_VERDICT_OUTCOME_UNKNOWN : PRODUCT_VERDICT_FAILED_DEFINITE;
+      if (work[first].batch_nm)
+        {
+          if (outcome == PRODUCT_VERDICT_FAILED_DEFINITE) ++nm_fail_def;
+          else ++nm_fail_unk;
+        }
       product_root_nfqueue_finish_completion (&work[first], outcome, -1, error);
       ++first;
+    }
+  if (work[0].batch_nm)
+    {
+      product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
+      if (nm_ok) clib_atomic_fetch_add_relax (&nm->verdict_succeeded, nm_ok);
+      if (nm_fail_def + nm_fail_unk)
+        clib_atomic_fetch_add_relax (&nm->verdict_failed, nm_fail_def + nm_fail_unk);
+      if (nm_fail_def) clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, nm_fail_def);
+      if (nm_fail_unk) clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, nm_fail_unk);
     }
 #endif
 }
@@ -1723,8 +1812,9 @@ product_root_nfqueue_complete_batch_from_graph (vlib_main_t *vm,
   const u32 *indices, const product_packet_completion_frame_t *completions,
   u32 count, u8 *returned)
 {
+  product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
   product_root_verdict_work_t work[PRODUCT_PACKET_BATCH_SIZE];
-  u32 n_work = 0;
+  u32 n_work = 0, nm_local = 0, nm_remote = 0;
   clib_memset (returned, 0, count * sizeof (*returned));
   ASSERT (count <= PRODUCT_PACKET_BATCH_SIZE);
   if (count > PRODUCT_PACKET_BATCH_SIZE) return;
@@ -1733,19 +1823,36 @@ product_root_nfqueue_complete_batch_from_graph (vlib_main_t *vm,
       if (completions[i].obligation.kind != PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
         continue;
       product_root_verdict_work_t *next = &work[n_work];
+      next->batch_nm = 1;
       if (!product_root_nfqueue_prepare_completion (vm, indices[i], &completions[i], next))
         continue;
       /* Preserve origin order: only a lane or syscall flag change splits a run. */
       if (n_work && (work[0].lane != next->lane || work[0].send_flags != next->send_flags))
         {
+          if (nm_local) clib_atomic_fetch_add_relax (&nm->origin_local_completions, nm_local);
+          if (nm_remote) clib_atomic_fetch_add_relax (&nm->origin_remote_completions, nm_remote);
+          clib_atomic_fetch_add_relax (&nm->buffer_returns, n_work);
+          clib_atomic_fetch_add_relax (&nm->internal_settlements, n_work);
+          clib_atomic_fetch_add_relax (&nm->verdict_attempts, n_work);
           product_root_nfqueue_send_verdict_window (work, n_work);
           work[0] = *next;
           n_work = 0;
+          nm_local = nm_remote = 0;
         }
+      if (next->origin_local) ++nm_local;
+      else ++nm_remote;
       ++n_work;
       returned[i] = 1;
     }
-  if (n_work) product_root_nfqueue_send_verdict_window (work, n_work);
+  if (n_work)
+    {
+      if (nm_local) clib_atomic_fetch_add_relax (&nm->origin_local_completions, nm_local);
+      if (nm_remote) clib_atomic_fetch_add_relax (&nm->origin_remote_completions, nm_remote);
+      clib_atomic_fetch_add_relax (&nm->buffer_returns, n_work);
+      clib_atomic_fetch_add_relax (&nm->internal_settlements, n_work);
+      clib_atomic_fetch_add_relax (&nm->verdict_attempts, n_work);
+      product_root_nfqueue_send_verdict_window (work, n_work);
+    }
 }
 #endif
 
@@ -1881,6 +1988,8 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
    * explicitly tune the budget; the production ceiling remains 16. */
   u32 target = clib_min (limit, clib_max (2U, lane->receive_target));
   u32 want = target, n_prep = 0;
+  u32 b_seen = 0, b_in = 0, b_out = 0, b_v4 = 0, b_v6 = 0;
+  u32 b_tcp = 0, b_udp = 0, b_uid_ok = 0, b_uid_unk = 0;
   int saved_errno;
   const char *operation = "recv";
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
@@ -1935,6 +2044,10 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       lane->receive_datagrams += limit;
     }
 
+  const sakamoto_product_network_snapshot_t *cached_network =
+    n_prep ? product_network_snapshot_current () : 0;
+  int cached_dns_adapter = n_prep ? product_root_dns_adapter_enabled () : 0;
+
   for (u32 budget = 0; budget < limit; budget++)
     {
       u32 buffer_index;
@@ -1945,7 +2058,8 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       ssize_t received;
       product_root_nfqueue_packet_t packet;
       product_platform_packet_facts_t platform;
-      const sakamoto_product_network_snapshot_t *network = product_network_snapshot_current ();
+      const sakamoto_product_network_snapshot_t *network =
+        n_prep ? cached_network : product_network_snapshot_current ();
       product_root_nfqueue_pending_t *pending;
       u64 obligation_id;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS || !defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
@@ -2059,7 +2173,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           syscall (SYS_getcpu, &lane->last_cpu, 0, 0);
         }
       lane->packets_seen++;
-      clib_atomic_fetch_add_relax (&nm->packets_seen, 1);
+      b_seen++;
       product_root_nfqueue_packet_t observed = packet;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       /* Capture scope belongs to the supervisor's kernel rules. A configured
@@ -2083,26 +2197,18 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         default: break;
         }
 #endif
-      if (packet.hook == NF_INET_LOCAL_IN)
-        clib_atomic_fetch_add_relax (&nm->input_packets, 1);
-      else if (packet.hook == NF_INET_LOCAL_OUT)
-        clib_atomic_fetch_add_relax (&nm->output_packets, 1);
-      if (packet.ip_family == 4)
-        clib_atomic_fetch_add_relax (&nm->ipv4_packets, 1);
-      else if (packet.ip_family == 6)
-        clib_atomic_fetch_add_relax (&nm->ipv6_packets, 1);
-      if (packet.protocol == IPPROTO_TCP)
-        clib_atomic_fetch_add_relax (&nm->tcp_packets, 1);
-      else if (packet.protocol == IPPROTO_UDP)
-        clib_atomic_fetch_add_relax (&nm->udp_packets, 1);
+      if (packet.hook == NF_INET_LOCAL_IN) b_in++;
+      else if (packet.hook == NF_INET_LOCAL_OUT) b_out++;
+      if (packet.ip_family == 4) b_v4++;
+      else if (packet.ip_family == 6) b_v6++;
+      if (packet.protocol == IPPROTO_TCP) b_tcp++;
+      else if (packet.protocol == IPPROTO_UDP) b_udp++;
       /* Keep raw attributes in observed for diagnostics. A socket UID on
        * the router cannot identify a forwarded client's application. */
       if (packet.hook == NF_INET_FORWARD)
         packet.uid_present = 0;
-      if (packet.uid_present)
-        clib_atomic_fetch_add_relax (&nm->uid_known_packets, 1);
-      else
-        clib_atomic_fetch_add_relax (&nm->uid_unknown_packets, 1);
+      if (packet.uid_present) b_uid_ok++;
+      else b_uid_unk++;
       lane->last_packet_id = packet.packet_id;
       lane->last_queue_id = lane->queue_id;
       lane->last_uid = packet.uid_present ? packet.uid : UINT32_MAX;
@@ -2110,7 +2216,6 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       lane->last_protocol = packet.protocol;
       lane->last_hook = packet.hook;
       lane->last_uid_known = packet.uid_present ? 1 : 0;
-      clib_atomic_store_rel_n (&nm->last_lane, lane->lane_index);
       if (lane->staging)
         {
           /* The descriptor in headroom is private to this immutable loan;
@@ -2125,8 +2230,10 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         }
       clib_memset (&platform, 0, sizeof (platform));
       product_root_dns_capture_mark (buffer, packet.mark);
-      if (packet.hook == NF_INET_LOCAL_OUT && product_root_dns_tcp_packet_bytes (
-            packet.payload, packet.payload_length))
+      if (packet.hook == NF_INET_LOCAL_OUT
+          && (packet.ip_family != 4 || packet.protocol == IPPROTO_TCP)
+          && packet.protocol != IPPROTO_UDP
+          && product_root_dns_tcp_packet_bytes (packet.payload, packet.payload_length))
         platform.reserved |= PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID;
       platform.uid = packet.uid_present ? packet.uid : 0;
       platform.availability = packet.uid_present ? PRODUCT_PLATFORM_UID_KNOWN : 0;
@@ -2163,7 +2270,8 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         (packet.mark & PRODUCT_ROOT_DNS_TCP_MARK_MASK) &&
         product_root_dns_admission_query (packet.payload, packet.payload_length, &tcp_route_facts) && tcp_route_facts.protocol == 6;
       if (packet.hook != NF_INET_FORWARD
-          && (product_root_dns_adapter_enabled () || retained_tcp_route))
+          && ((n_prep ? cached_dns_adapter : product_root_dns_adapter_enabled ())
+              || retained_tcp_route))
         platform.reserved |= PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE;
 #ifdef __ANDROID__
       /* NFQA_UID identifies the actual outgoing socket owner. Android normal
@@ -2283,6 +2391,19 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         submitted = product_root_input_batch_flush (vm, nm, lane, &batch) != 0;
       if (submitted && lane->listener_fault_after_submit)
         {
+          if (b_seen)
+            {
+              clib_atomic_fetch_add_relax (&nm->packets_seen, b_seen);
+              if (b_in) clib_atomic_fetch_add_relax (&nm->input_packets, b_in);
+              if (b_out) clib_atomic_fetch_add_relax (&nm->output_packets, b_out);
+              if (b_v4) clib_atomic_fetch_add_relax (&nm->ipv4_packets, b_v4);
+              if (b_v6) clib_atomic_fetch_add_relax (&nm->ipv6_packets, b_v6);
+              if (b_tcp) clib_atomic_fetch_add_relax (&nm->tcp_packets, b_tcp);
+              if (b_udp) clib_atomic_fetch_add_relax (&nm->udp_packets, b_udp);
+              if (b_uid_ok) clib_atomic_fetch_add_relax (&nm->uid_known_packets, b_uid_ok);
+              if (b_uid_unk) clib_atomic_fetch_add_relax (&nm->uid_unknown_packets, b_uid_unk);
+              clib_atomic_store_rel_n (&nm->last_lane, lane->lane_index);
+            }
           lane->listener_fault_after_submit = 0;
           fprintf (stderr, "s296 event=inflight_fault_fixture generation=%llu lane=%u pending=%u packet=%u\n",
             (unsigned long long) nm->generation, lane->lane_index,
@@ -2317,6 +2438,19 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
           if (lane->listener_fault_after_submit)
             {
+              if (b_seen)
+                {
+                  clib_atomic_fetch_add_relax (&nm->packets_seen, b_seen);
+                  if (b_in) clib_atomic_fetch_add_relax (&nm->input_packets, b_in);
+                  if (b_out) clib_atomic_fetch_add_relax (&nm->output_packets, b_out);
+                  if (b_v4) clib_atomic_fetch_add_relax (&nm->ipv4_packets, b_v4);
+                  if (b_v6) clib_atomic_fetch_add_relax (&nm->ipv6_packets, b_v6);
+                  if (b_tcp) clib_atomic_fetch_add_relax (&nm->tcp_packets, b_tcp);
+                  if (b_udp) clib_atomic_fetch_add_relax (&nm->udp_packets, b_udp);
+                  if (b_uid_ok) clib_atomic_fetch_add_relax (&nm->uid_known_packets, b_uid_ok);
+                  if (b_uid_unk) clib_atomic_fetch_add_relax (&nm->uid_unknown_packets, b_uid_unk);
+                  clib_atomic_store_rel_n (&nm->last_lane, lane->lane_index);
+                }
               lane->listener_fault_after_submit = 0;
               fprintf (stderr, "s296 event=inflight_fault_fixture generation=%llu lane=%u pending=%u packet=%u\n",
                 (unsigned long long) nm->generation, lane->lane_index,
@@ -2328,12 +2462,38 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         }
 #endif
     }
+  if (b_seen)
+    {
+      clib_atomic_fetch_add_relax (&nm->packets_seen, b_seen);
+      if (b_in) clib_atomic_fetch_add_relax (&nm->input_packets, b_in);
+      if (b_out) clib_atomic_fetch_add_relax (&nm->output_packets, b_out);
+      if (b_v4) clib_atomic_fetch_add_relax (&nm->ipv4_packets, b_v4);
+      if (b_v6) clib_atomic_fetch_add_relax (&nm->ipv6_packets, b_v6);
+      if (b_tcp) clib_atomic_fetch_add_relax (&nm->tcp_packets, b_tcp);
+      if (b_udp) clib_atomic_fetch_add_relax (&nm->udp_packets, b_udp);
+      if (b_uid_ok) clib_atomic_fetch_add_relax (&nm->uid_known_packets, b_uid_ok);
+      if (b_uid_unk) clib_atomic_fetch_add_relax (&nm->uid_unknown_packets, b_uid_unk);
+      clib_atomic_store_rel_n (&nm->last_lane, lane->lane_index);
+    }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_root_input_batch_flush (vm, nm, lane, &batch);
 #endif
   return 0;
 
 receive_error:
+  if (b_seen)
+    {
+      clib_atomic_fetch_add_relax (&nm->packets_seen, b_seen);
+      if (b_in) clib_atomic_fetch_add_relax (&nm->input_packets, b_in);
+      if (b_out) clib_atomic_fetch_add_relax (&nm->output_packets, b_out);
+      if (b_v4) clib_atomic_fetch_add_relax (&nm->ipv4_packets, b_v4);
+      if (b_v6) clib_atomic_fetch_add_relax (&nm->ipv6_packets, b_v6);
+      if (b_tcp) clib_atomic_fetch_add_relax (&nm->tcp_packets, b_tcp);
+      if (b_udp) clib_atomic_fetch_add_relax (&nm->udp_packets, b_udp);
+      if (b_uid_ok) clib_atomic_fetch_add_relax (&nm->uid_known_packets, b_uid_ok);
+      if (b_uid_unk) clib_atomic_fetch_add_relax (&nm->uid_unknown_packets, b_uid_unk);
+      clib_atomic_store_rel_n (&nm->last_lane, lane->lane_index);
+    }
   if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) lane->recv_eagain++;
   else if (saved_errno == EINTR) lane->recv_eintr++;
   else if (saved_errno == ENOBUFS)
