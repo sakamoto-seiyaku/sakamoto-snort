@@ -710,28 +710,12 @@ product_policy_snapshot_acquire (product_packet_graph_main_t *graph,
                                __ATOMIC_SEQ_CST);
           continue;
         }
-      snapshot->ct = (product_ct_facts_t) {0};
-      snapshot->cache = 0;
-      snapshot->flow_incarnation = 0;
-      snapshot->protocols = 0;
-      snapshot->protocols_available = 0;
-      snapshot->sni_result = 0;
-      snapshot->domain_lists = 0;
+      clib_memset (snapshot, 0, sizeof (*snapshot));
       snapshot->domain_source = PRODUCT_POLICY_DOMAIN_SNI;
-      snapshot->domain_available = 0;
-      snapshot->domain_name = NULL;
-      snapshot->domain_name_len = 0;
-      snapshot->skimg2 = NULL;
-      snapshot->dns_response = NULL;
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      snapshot->prepared_query = 0;
-#endif
       snapshot->position = PRODUCT_L4_POLICY_POSITION_ALL;
       snapshot->bank = &graph->l4_policy_banks[index];
       snapshot->bank_index = index;
       snapshot->sequence = sequence;
-      snapshot->trace = 0;
-      snapshot->hold_us = 0;
       snapshot->identity = (product_flow_policy_identity_t) {
         snapshot->bank->generation ? snapshot->bank->generation : graph->generation,
         snapshot->bank->revision, snapshot->bank->snapshot_hash
@@ -2232,10 +2216,12 @@ VLIB_NODE_FN (product_packet_policy_node)
 #endif
 
   product_policy_frame_telemetry_t frame_tel;
+  int frame_tel_active = frame->n_vectors && vm->thread_index > 0
+    && skimg2_worker < PRODUCT_GRAPH_WORKERS;
   if (frame->n_vectors)
     {
       u64 frame_now_us = (u64) (vlib_time_now (vm) * 1000000.0);
-      if (skimg2_worker < PRODUCT_GRAPH_WORKERS)
+      if (frame_tel_active)
         {
           clib_memset (&frame_tel, 0,
                        offsetof (product_policy_frame_telemetry_t, last_policy_eval));
@@ -2410,7 +2396,7 @@ VLIB_NODE_FN (product_packet_policy_node)
     {
       product_observation_frame_end (vm);
       product_flow_expiry_frame_end (vm);
-      if (skimg2_worker < PRODUCT_GRAPH_WORKERS)
+      if (frame_tel_active)
         {
           graph->policy_worker_frame[skimg2_worker] = NULL;
           product_policy_frame_flush (graph, &frame_tel);
@@ -7233,7 +7219,9 @@ product_packet_graph_policy_on_owner (
       if (pre_ce && pre_ce->in_use && pre_ce->linked
           && pre_cslot < graph->flow_capacity
           && !product_flow_direct_target (pre_ce)
-          && (lease->facts.protocol == 17 || pre_ce->http_mode == PRODUCT_HTTP_NOT_HTTP))
+          && (lease->facts.protocol == 17
+              || (pre_ce->http_mode == PRODUCT_HTTP_NOT_HTTP
+                  && pre_ce->http.prefix_length == 0)))
         {
           u8 pred_side = lease->assignment.source_is_a != pre_ce->origin_is_endpoint_a ? 1U : 0U;
           const product_skimg2_dir_plan_t *plan =
@@ -7256,7 +7244,8 @@ product_packet_graph_policy_on_owner (
                   && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
                   && !product_flow_direct_target (observation.entry)
                   && (lease->facts.protocol == 17
-                      || observation.entry->http_mode == PRODUCT_HTTP_NOT_HTTP)
+                      || (observation.entry->http_mode == PRODUCT_HTTP_NOT_HTTP
+                          && observation.entry->http.prefix_length == 0))
                   && observation.tracker.facts.state == plan->ct_state
                   && observation.tracker.facts.direction == plan->flow_direction
                   && observation.entry->recognition_revision == plan->recognition_revision
@@ -7359,7 +7348,8 @@ product_packet_graph_policy_on_owner (
       else if (eligible && early_status == PRODUCT_L4_POLICY_STATUS_OK && !post_flow)
         {
           stage_winner = &early;
-          plan_source_kind = 1;
+          if (snapshot.skimg2)
+            plan_source_kind = 1;
         }
       else if (http_decided)
         stage_winner = &http_verdict;
@@ -7579,8 +7569,10 @@ product_packet_graph_policy_on_owner (
             }
         }
       /* Populate per-direction steady-state SKIMG002 ALLOW plan on miss. */
-      if (!plan_hit && !scope_rejected && plan_source_kind != 0
+      if (!plan_hit && !scope_rejected && snapshot.skimg2 && plan_source_kind != 0
+          && !is_dns_tcp && !dns_observed && !dns_response_observed
           && !snapshot.dns_response && !tcp.dns_endpoint && !http_decided
+          && snapshot.domain_source != PRODUCT_POLICY_DOMAIN_DNS_QNAME
           && !evaluation->terminal_preserved
           && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
           && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
@@ -7590,7 +7582,8 @@ product_packet_graph_policy_on_owner (
           && lease->facts.l4_status == PRODUCT_PACKET_L4_COMPLETE
           && (lease->facts.protocol == 6 || lease->facts.protocol == 17)
           && (lease->facts.protocol == 17
-              || observation.entry->http_mode == PRODUCT_HTTP_NOT_HTTP)
+              || (observation.entry->http_mode == PRODUCT_HTTP_NOT_HTTP
+                  && observation.entry->http.prefix_length == 0))
           && !product_flow_direct_target (observation.entry)
           && observation.tracker.facts.state != PRODUCT_CT_UNKNOWN
           && observation.tracker.facts.state != PRODUCT_CT_INVALID

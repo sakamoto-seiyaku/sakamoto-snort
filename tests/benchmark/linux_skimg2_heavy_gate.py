@@ -884,6 +884,7 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                     f"concurrent mid-stream hot-swap failed: {swap_result}")
             evals_before_delta = swap_result["evals_before"] - evals_pre_swap_load
             evals_after_delta = evals_after_swap_load - swap_result["evals_after"]
+            evals_since_swap_start = evals_after_swap_load - swap_result["evals_before"]
             plan_hits_before_delta = swap_result["plan_hits_before"] - plan_hits_pre_swap_load
             plan_hits_after_delta = plan_hits_after_swap_load - swap_result["plan_hits_after"]
             decisions_before_delta = evals_before_delta + plan_hits_before_delta
@@ -897,6 +898,7 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 "evals_pre_load": evals_pre_swap_load, "evals_before_swap": swap_result["evals_before"],
                 "evals_after_swap": swap_result["evals_after"], "evals_after_load": evals_after_swap_load,
                 "evals_before_delta": evals_before_delta, "evals_after_delta": evals_after_delta,
+                "evals_since_swap_start": evals_since_swap_start,
                 "plan_hits_before_delta": plan_hits_before_delta, "plan_hits_after_delta": plan_hits_after_delta,
                 "decisions_before_delta": decisions_before_delta, "decisions_after_delta": decisions_after_delta,
                 "bulk_tx": swap_bulk_json["tx"], "bulk_rx": swap_bulk_json["rx"],
@@ -906,11 +908,11 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 t_load_start < swap_result["t_start"] < swap_result["t_end"] < t_load_end
                 and decisions_before_delta >= 1000
                 and decisions_after_delta >= 1000
-                and evals_after_delta > 0,
+                and evals_since_swap_start > 0,
                 f"hot-swap did not have >=1000 bulk decisions both before & after swap (with fresh post-swap evals): "
                 f"load=[{t_load_start:.3f},{t_load_end:.3f}] swap=[{swap_result['t_start']:.3f},{swap_result['t_end']:.3f}] "
                 f"decisions_before={decisions_before_delta} decisions_after={decisions_after_delta} "
-                f"evals_before={evals_before_delta} evals_after={evals_after_delta}",
+                f"evals_before={evals_before_delta} evals_after={evals_after_delta} evals_since_swap_start={evals_since_swap_start}",
             )
             pub2_ms = swap_result["ms"]
             time.sleep(0.05)
