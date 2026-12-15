@@ -1229,47 +1229,53 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                                  target_rate_bps: float = 25_000_000.0):
                 ip_len = payload_len + 28  # IPv4(20) + UDP(8)
                 rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-                rx.settimeout(0.25)
+                rx.setblocking(False)
                 tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
                 tx.bind((src_ip, 0))
                 rx_pkts = 0
                 first_rx_t = 0.0
                 last_rx_t = 0.0
-                stop_rx = threading.Event()
-                def rx_loop():
+                def drain_rx():
                     nonlocal rx_pkts, first_rx_t, last_rx_t
-                    while not stop_rx.is_set():
+                    while True:
                         try:
                             data, _ = rx.recvfrom(4096)
-                            if len(data) == payload_len:
-                                now_r = time.monotonic()
-                                if first_rx_t == 0.0:
-                                    first_rx_t = now_r
-                                last_rx_t = now_r
-                                rx_pkts += 1
-                        except socket.timeout:
-                            if stop_rx.is_set():
-                                break
-                t_rx = threading.Thread(target=rx_loop)
-                t_rx.start()
+                        except BlockingIOError:
+                            break
+                        if len(data) == payload_len:
+                            now_r = time.monotonic()
+                            if first_rx_t == 0.0:
+                                first_rx_t = now_r
+                            last_rx_t = now_r
+                            rx_pkts += 1
                 payload = b"U" * payload_len
                 t0 = time.monotonic()
-                batch = 20
+                # Interleave small-batch sends with non-blocking rx drains in one thread
+                # to avoid Python GIL starvation overflowing unprivileged rmem_max (212 KiB).
+                batch = 4
                 for idx in range(0, pkt_count, batch):
                     n = min(batch, pkt_count - idx)
                     for _ in range(n):
                         tx.sendto(payload, (dst_ip, PORT))
+                    drain_rx()
                     sent_bytes = (idx + n) * ip_len
                     want_t = t0 + (sent_bytes / target_rate_bps)
-                    now = time.monotonic()
-                    if want_t > now:
-                        time.sleep(want_t - now)
+                    while True:
+                        now = time.monotonic()
+                        if now >= want_t:
+                            break
+                        drain_rx()
+                        rem = want_t - time.monotonic()
+                        if rem > 0.0002:
+                            time.sleep(min(rem, 0.0005))
                 t1 = time.monotonic()
                 elapsed = max(t1 - t0, 1e-6)
-                time.sleep(0.08)
-                stop_rx.set()
-                t_rx.join(timeout=2.0)
+                drain_deadline = time.monotonic() + 0.12
+                while time.monotonic() < drain_deadline:
+                    drain_rx()
+                    time.sleep(0.002)
+                rx.settimeout(0.25)
                 tx.close()
                 rx_span = max(last_rx_t - first_rx_t, 1e-6) if first_rx_t > 0.0 else 0.0
                 return rx_pkts, rx_pkts * ip_len, elapsed, pkt_count * ip_len, t0, t1, first_rx_t, last_rx_t, rx_span
