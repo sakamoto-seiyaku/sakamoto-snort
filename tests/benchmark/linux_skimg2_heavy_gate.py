@@ -1251,35 +1251,37 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                             rx_pkts += 1
                 payload = b"U" * payload_len
                 t0 = time.monotonic()
-                # Interleave small-batch sends with non-blocking rx drains in one thread
-                # and cap catch-up burst rate after host scheduling stalls so unprivileged
-                # rmem_max (212 KiB) never overflows on UDP receive.
-                batch = 4
-                min_batch_dt = 0.5 * (batch * ip_len / target_rate_bps)
-                for idx in range(0, pkt_count, batch):
-                    batch_t0 = time.monotonic()
-                    n = min(batch, pkt_count - idx)
-                    for _ in range(n):
-                        tx.sendto(payload, (dst_ip, PORT))
-                    drain_rx()
-                    sent_bytes = (idx + n) * ip_len
-                    want_t = max(t0 + (sent_bytes / target_rate_bps), batch_t0 + min_batch_dt)
-                    while True:
-                        now = time.monotonic()
-                        if now >= want_t:
-                            break
+                try:
+                    # Interleave small-batch sends with non-blocking rx drains in one thread
+                    # and cap catch-up burst rate after host scheduling stalls so unprivileged
+                    # rmem_max (212 KiB) never overflows on UDP receive.
+                    batch = 4
+                    min_batch_dt = 0.5 * (batch * ip_len / target_rate_bps)
+                    for idx in range(0, pkt_count, batch):
+                        batch_t0 = time.monotonic()
+                        n = min(batch, pkt_count - idx)
+                        for _ in range(n):
+                            tx.sendto(payload, (dst_ip, PORT))
                         drain_rx()
-                        rem = want_t - time.monotonic()
-                        if rem > 0.0002:
-                            time.sleep(min(rem, 0.0005))
-                t1 = time.monotonic()
-                elapsed = max(t1 - t0, 1e-6)
-                drain_deadline = time.monotonic() + 0.15
-                while time.monotonic() < drain_deadline:
-                    drain_rx()
-                    time.sleep(0.002)
-                rx.settimeout(0.25)
-                tx.close()
+                        sent_bytes = (idx + n) * ip_len
+                        want_t = max(t0 + (sent_bytes / target_rate_bps), batch_t0 + min_batch_dt)
+                        while True:
+                            now = time.monotonic()
+                            if now >= want_t:
+                                break
+                            drain_rx()
+                            rem = want_t - time.monotonic()
+                            if rem > 0.0002:
+                                time.sleep(min(rem, 0.0005))
+                    t1 = time.monotonic()
+                    elapsed = max(t1 - t0, 1e-6)
+                    drain_deadline = time.monotonic() + 0.15
+                    while time.monotonic() < drain_deadline:
+                        drain_rx()
+                        time.sleep(0.002)
+                finally:
+                    rx.settimeout(0.25)
+                    tx.close()
                 rx_span = max(last_rx_t - first_rx_t, 1e-6) if first_rx_t > 0.0 else 0.0
                 return rx_pkts, rx_pkts * ip_len, elapsed, pkt_count * ip_len, t0, t1, first_rx_t, last_rx_t, rx_span
 
