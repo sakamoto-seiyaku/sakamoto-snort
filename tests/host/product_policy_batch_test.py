@@ -94,6 +94,8 @@ recorders = (
         ("product_packet_graph_record_l4_view_match", "static void"),
         ("product_packet_graph_record_l4_view_no_match", "static void"),
         ("product_policy_frame_flush_pending_match", "static void"),
+        ("product_policy_frame_policy_key", "static u64"),
+        ("product_policy_frame_flush_pending_no_match", "static void"),
         ("product_policy_frame_record_policy_stage", "static void"),
         ("product_policy_frame_record_l4_match", "static void"),
         ("product_policy_frame_record_l4_no_match", "static void"),
@@ -128,7 +130,7 @@ qualified_flag = statement(terminal, "if ((metadata.reserved_bits & 1U)")
 matched_flag = statement(terminal, "if ((completion.flags & PRODUCT_COMPLETION_POLICY_QUALIFIED)")
 completion_flag = qualified_flag + "\n" + matched_flag
 assert fragment_at < terminal.index(qualified_flag), "fragment fanout must precede ordinary qualification"
-metadata_flag = statement(node, "metadata.reserved_bits =")
+metadata_flag = statement(node, "mp->reserved_bits =").replace("mp->", "metadata.")
 completion = "".join(function(ADAPTER, name, result) for name, result in (
     ("product_root_nfqueue_dns_query_candidate", "static int"),
     ("product_root_nfqueue_record_verdict_attempt", "static void"),
@@ -925,12 +927,15 @@ static void bounded_node(void) {
   for(u32 i=0;i<6;++i) {
     frame.vectors[i]=120+i; buffers[120+i].index=120+i; buffers[120+i].current_length=64;
     metadata_storage[120+i]=(product_buffer_metadata_t){
-      .generation=7, .assignment_valid=1, .l3_status=PRODUCT_PACKET_L3_COMPLETE,
+      .generation=7, .origin_obligation_id=9000+i, .assignment_valid=1,
+      .l3_status=PRODUCT_PACKET_L3_COMPLETE,
       .expected_owner=0, .canonical_hash=(i % 2 == 0) ? 1ULL : 2ULL, .packet_length=64
     };
   }
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==6);
   assert(policy_calls==6 && enqueued==6 && enqueue_calls==1);
+  for(u32 i=0;i<6;++i)
+    assert(metadata_storage[120+i].generation==7 && metadata_storage[120+i].origin_obligation_id==9000+i);
   assert(prefetch_bucket_calls==6 && prefetch_index_calls==6 && match_index_calls==3);
   /* 3 hits all resolve to slot 0 and deduplicate consecutive identical slots -> 1 state prefetch */
   assert(prefetch_state_calls==1);
@@ -2942,6 +2947,109 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     g->http_txn_scratch[0] = NULL;
     controlled_proto = 0;
     controlled_http_mode = 0;
+    product_skimg2_window_unpin(&g->skimg2_slot, 0);
+  }
+
+  /* Case 16 (Cut 3e): Frame-coalesced non-DROP NO_MATCH telemetry & sticky-match ordering +
+   * frame-hoisted context (has_frame_ctx). */
+  {
+    /* 16a: Coalescing 5 non-DROP NO_MATCH packets with no active typed match on this policy_key */
+    u64 nm_before = g->l4_no_match_records;
+    u64 vnm_before = g->l4_policy_view_no_match_records;
+    g->l4_typed_match_policy_key = 0;
+    g->l4_last_evaluation_result = PRODUCT_PACKET_GRAPH_L4_EVALUATION_MATCH;
+    product_policy_frame_telemetry_t tel_nm;
+    memset(&tel_nm, 0, sizeof(tel_nm));
+    product_l4_policy_match_result_t nm_res;
+    memset(&nm_res, 0, sizeof(nm_res));
+    nm_res.evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+    nm_res.stage_verdict = PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+    nm_res.no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
+    nm_res.candidate_count = 1;
+    for (u16 k = 0; k < 5; ++k) {
+      product_packet_lease_t l_nm = scoped_lease((u16)(5000 + k), 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+      product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 77, 0x7777ULL, 1, &nm_res, &l_nm);
+    }
+    /* Not yet flushed to global counters until frame_flush */
+    assert(g->l4_no_match_records == nm_before);
+    assert(g->l4_policy_view_no_match_records == vnm_before);
+    assert(tel_nm.has_pending_no_match == 1 && tel_nm.l4_no_match_records == 5);
+    product_policy_frame_flush(g, &tel_nm);
+    assert(g->l4_no_match_records == nm_before + 5);
+    assert(g->l4_policy_view_no_match_records == vnm_before + 5);
+    assert(g->l4_last_evaluation_result == PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH);
+    /* Verify probe_key matches the 5th (last) packet exactly */
+    product_packet_lease_t l_last = scoped_lease(5004, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    u64 pk_last = product_packet_graph_l4_match_policy_key(7, 77, 0x7777ULL);
+    u64 expect_probe = 0, expect_subj = 0;
+    product_packet_graph_l4_match_evidence_keys(&l_last, pk_last, &expect_probe, &expect_subj);
+    assert(g->l4_last_evaluation_probe_key == expect_probe);
+
+    /* 16b: Same-policy_key sticky typed MATCH -> related NO_MATCH (same subject, diff port) ->
+     * unrelated NO_MATCH (unknown UID) in one frame must NOT drop the related NO_MATCH! */
+    u64 nm_b2 = g->l4_no_match_records;
+    u64 m_b2 = g->l4_match_records;
+    memset(&tel_nm, 0, sizeof(tel_nm));
+    product_packet_lease_t l_m = scoped_lease(443, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_l4_policy_match_result_t m_res;
+    memset(&m_res, 0, sizeof(m_res));
+    m_res.evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
+    m_res.rule_id = 9001; m_res.action = PRODUCT_L4_POLICY_ACTION_ALLOW;
+    m_res.actual_action = PRODUCT_L4_POLICY_ACTION_ALLOW;
+    m_res.stage_verdict = PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+    m_res.candidate_count = 1;
+    product_policy_frame_record_l4_match(g, &tel_nm, &l_m, 7, 88, 0x8888ULL, &m_res);
+    /* Related NO_MATCH for same subject on port 8080 -> flushes pending match first, buffers NO_MATCH */
+    product_packet_lease_t l_rel = scoped_lease(8080, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 88, 0x8888ULL, 1, &nm_res, &l_rel);
+    /* Unrelated NO_MATCH (unknown UID) -> MUST flush l_rel first (can_overwrite==0)! */
+    product_packet_lease_t l_unrel = scoped_lease(9090, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_unrel.platform.availability &= ~PRODUCT_PLATFORM_UID_KNOWN;
+    product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 88, 0x8888ULL, 1, &nm_res, &l_unrel);
+    product_policy_frame_flush(g, &tel_nm);
+    assert(g->l4_match_records == m_b2 + 1);
+    assert(g->l4_no_match_records == nm_b2 + 2);
+    /* l_rel was materialized before l_unrel, so l4_last_evaluation_result became NO_MATCH! */
+    assert(g->l4_last_evaluation_result == PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH);
+    /* Final probe_key belongs to l_unrel */
+    u64 pk_88 = product_packet_graph_l4_match_policy_key(7, 88, 0x8888ULL);
+    product_packet_graph_l4_match_evidence_keys(&l_unrel, pk_88, &expect_probe, &expect_subj);
+    assert(g->l4_last_evaluation_probe_key == expect_probe);
+
+    /* 16c: Frame-hoisted context (has_frame_ctx=1) skips live product_observation_active()
+     * and carries hoisted SKIMG2 identity accurately. */
+    const product_skimg2_handle_t *p_ctx = product_skimg2_window_pin(&g->skimg2_slot, 0);
+    assert(p_ctx != NULL);
+    memset(&tel_nm, 0, sizeof(tel_nm));
+    tel_nm.has_frame_ctx = 1;
+    tel_nm.frame_skimg2 = p_ctx;
+    tel_nm.frame_has_scopes = product_skimg2_scope_count(p_ctx) > 0 ? 1 : 0;
+    tel_nm.frame_obs_active = 0; /* Even if obs_active_flag==1, hoisted 0 governs the frame */
+    tel_nm.frame_skimg2_has_rules = product_skimg2_rule_count(p_ctx) != 0 ? 1 : 0;
+    tel_nm.frame_skimg2_identity.generation = g->generation;
+    tel_nm.frame_skimg2_identity.revision = 555;
+    tel_nm.frame_skimg2_identity.snapshot_hash = 0x5555ULL;
+    obs_active_flag = 1;
+    u32 obs_c = obs_observed_calls;
+    g->policy_worker_frame[0] = &tel_nm;
+    controlled_proto = 17;
+    controlled_entry.in_use = 1; controlled_entry.linked = 1;
+    controlled_entry.incarnation = 960; controlled_inc = 960;
+    controlled_entry.http.identify_done = 1; controlled_identify_done = 1;
+    product_packet_lease_t l_ctx = scoped_lease(443, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_ctx.assignment.source_is_a = 1;
+    product_packet_graph_policy_evaluation_t ev_ctx;
+    memset(&ev_ctx, 0, sizeof(ev_ctx));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_ctx, &ev_ctx, 0, p_ctx
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    g->policy_worker_frame[0] = NULL;
+    product_policy_frame_flush(g, &tel_nm);
+    assert(ev_ctx.revision == 555 && ev_ctx.snapshot_hash == 0x5555ULL);
+    assert(obs_observed_calls == obs_c); /* Hoisted frame_obs_active=0 governed */
+    controlled_identify_done = 0; controlled_proto = 0;
     product_skimg2_window_unpin(&g->skimg2_slot, 0);
   }
 

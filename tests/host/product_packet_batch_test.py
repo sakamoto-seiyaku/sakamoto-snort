@@ -381,7 +381,13 @@ primary_helpers += adapter[adapter.index("VLIB_NODE_FN(product_vpn_tun_credit_no
 primary_helpers += r'''
 typedef int product_policy_snapshot_t;
 typedef struct { u32 stage, verdict; u64 rule_id; } product_packet_graph_policy_evaluation_t;
-typedef struct { u8 last_policy_eval; } product_policy_frame_telemetry_t;
+typedef struct {
+  u8 has_frame_ctx, frame_has_scopes, frame_obs_active, frame_skimg2_has_rules;
+  u8 last_policy_eval;
+  const void *frame_skimg2;
+  struct { u64 generation, revision, snapshot_hash; } frame_skimg2_identity;
+} product_policy_frame_telemetry_t;
+static int product_observation_active(void) { return 0; }
 static u32 policy_frame_flushes;
 static void product_policy_frame_flush(product_packet_graph_main_t *g, product_policy_frame_telemetry_t *t) {
   (void)g; (void)t; policy_frame_flushes++;
@@ -408,6 +414,11 @@ typedef struct product_skimg2_handle product_skimg2_handle_t;
 #define product_skimg2_window_pin(slot,worker) ((void)(slot),(void)(worker),(const product_skimg2_handle_t *)0)
 #define product_skimg2_window_unpin(slot,worker) ((void)(slot),(void)(worker))
 #define product_skimg2_scope_count(h) ((void)(h), 0U)
+#define product_skimg2_generation(h) ((void)(h), 0ULL)
+#define product_skimg2_revision(h) ((void)(h), 0ULL)
+#define product_skimg2_epoch(h) ((void)(h), 0ULL)
+#define product_skimg2_file_crc32(h) ((void)(h), 0U)
+#define product_skimg2_rule_count(h) ((void)(h), 0U)
 #define product_skimg2_monotonic_ns() (0ULL)
 static u32 expiry_frame_begins, expiry_frame_ends;
 static void product_flow_expiry_frame_begin(vlib_main_t *vm) { (void)vm; expiry_frame_begins++; }

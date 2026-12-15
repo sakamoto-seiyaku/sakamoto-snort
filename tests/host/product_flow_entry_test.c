@@ -709,6 +709,17 @@ int main(void) {
       assert(uo.reused == 1 && uo.slot == slot_a);
       assert(product_flow_entry_observe_hinted(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_b, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
       assert(uo.reused == 1 && uo.slot == slot_a);
+      /* Cut 3e: product_flow_entry_observe_verified fast-path + mismatch fallbacks */
+      uint64_t inc_a = uo.entry->incarnation;
+      assert(product_flow_direct_target(uo.entry) == 0);
+      assert(product_flow_entry_observe_verified(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, inc_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.reused == 1 && uo.slot == slot_a && uo.entry->incarnation == inc_a);
+      /* Stale incarnation falls back cleanly to find_entry_hinted and still finds slot_a */
+      assert(product_flow_entry_observe_verified(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, inc_a + 999ULL, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.reused == 1 && uo.slot == slot_a && uo.entry->incarnation == inc_a);
+      /* Cross-flow assignment mismatch (ub passed with slot_a/inc_a) MUST NOT alias slot_a */
+      assert(product_flow_entry_observe_verified(cpool, &ub, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, inc_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.reused == 1 && uo.slot == slot_b);
       /* Drive UDP recognition to packet-budget stop -> entry->http.identify_done flips to 1 */
       static const uint8_t payload[16] = { 0x01, 0x02, 0x03, 0x04 };
       uf.transport_length = 8U + sizeof(payload);

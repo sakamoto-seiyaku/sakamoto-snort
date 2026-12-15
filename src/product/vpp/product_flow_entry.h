@@ -179,9 +179,11 @@ _Static_assert (offsetof (product_flow_entry_t, key) <= 192,
                 "Flow tracker and accounting must fit in the hot prefix");
 _Static_assert (offsetof (product_flow_entry_t, sni.deadline_us) + sizeof (uint64_t) <= 256,
                 "Both timer inputs must be in the first 256 bytes");
-/* Flow storage holds visible HTTP or SOCKS request targets. */
+/* Flow storage holds visible HTTP or SOCKS request targets.
+ * Check hot CL1 http_mode before CL3 key.protocol to avoid demand-fetching CL3
+ * on steady-state UDP and non-HTTP TCP packets. */
 static inline int product_flow_direct_target (const product_flow_entry_t *e)
-{ return e->key.protocol == 6 && (e->http_mode == PRODUCT_HTTP_ACTIVE || e->http_mode == PRODUCT_HTTP_SOCKS); }
+{ return (e->http_mode == PRODUCT_HTTP_ACTIVE || e->http_mode == PRODUCT_HTTP_SOCKS) && e->key.protocol == 6; }
 
 static inline unsigned product_flow_request_stop (const product_flow_entry_t *entry)
 {
@@ -340,6 +342,19 @@ product_flow_entry_observe_hinted (product_flow_runtime_t *pool,
                                    uint8_t stage_verdict,
                                    uint32_t hint_slot,
                                    product_flow_entry_observation_t *observation);
+
+/* Variant for an owner slot/incarnation just verified by product_flow_entry_current_hinted
+ * on the same owner thread with the same assignment and generation. Validates CL0
+ * in_use, linked and 64-bit incarnation; falls back to find_entry_hinted on any mismatch
+ * (for example, test-fault flow end between preview and observe). */
+product_flow_entry_status_t
+product_flow_entry_observe_verified (product_flow_runtime_t *pool,
+                                     const product_owner_assignment_t *assignment,
+                                     const product_flow_entry_packet_t *packet,
+                                     uint8_t stage_verdict,
+                                     uint32_t verified_slot,
+                                     uint64_t verified_incarnation,
+                                     product_flow_entry_observation_t *observation);
 
 /* Observe only the exact flow incarnation carried by its HEV return token.
  * A retired transport cannot create or mutate a replacement application flow. */

@@ -366,7 +366,10 @@ product_flow_runtime_prefetch_index_slot (
   uint32_t slot = pool->buckets[bucket_for (pool, canonical_hash)];
   if (slot == NO_SLOT || slot >= pool->virgin_next)
     return NO_SLOT;
+  /* A packed 56-byte flow_index_t straddles 64B cache lines on 5/8 of slots;
+   * prefetch both the start (key) and canonical_hash before Stage 3 match. */
   prefetch_read (&pool->index[slot]);
+  prefetch_read (&pool->index[slot].canonical_hash);
   return slot;
 }
 
@@ -880,7 +883,7 @@ product_flow_entry_observe_impl (
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_flow_entry_packet_t *packet, uint8_t stage_verdict,
   product_flow_entry_observation_t *observation, uint64_t expected_incarnation,
-  uint32_t hint_slot)
+  uint32_t hint_slot, uint64_t verified_incarnation)
 {
   product_flow_entry_t *entry;
 
@@ -932,7 +935,20 @@ product_flow_entry_observe_impl (
           || (protocol == 2 && (!packet->facts->icmp_identity_known
               || packet->facts->icmp_identifier != assignment->key.transport.query.identifier)))
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET;
-  uint32_t slot = find_entry_hinted (pool, assignment, hint_slot);
+  uint32_t slot;
+  if (verified_incarnation && hint_slot < pool->virgin_next
+      && pool->slots[hint_slot].entry.in_use
+      && pool->slots[hint_slot].entry.linked
+      && pool->slots[hint_slot].entry.incarnation == verified_incarnation
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      && pool->index[hint_slot].canonical_hash == assignment->canonical_hash
+#else
+      && pool->slots[hint_slot].entry.canonical_hash == assignment->canonical_hash
+#endif
+     )
+    slot = hint_slot;
+  else
+    slot = find_entry_hinted (pool, assignment, hint_slot);
   if (expected_incarnation)
     {
       if (slot == NO_SLOT)
@@ -1135,7 +1151,7 @@ product_flow_entry_observe (
   product_flow_entry_observation_t *observation)
 {
   product_flow_entry_status_t status = product_flow_entry_observe_impl (
-    pool, assignment, packet, stage_verdict, observation, 0, NO_SLOT);
+    pool, assignment, packet, stage_verdict, observation, 0, NO_SLOT, 0);
   return finish_observation (observation, status);
 }
 
@@ -1146,7 +1162,20 @@ product_flow_entry_observe_hinted (
   uint32_t hint_slot, product_flow_entry_observation_t *observation)
 {
   product_flow_entry_status_t status = product_flow_entry_observe_impl (
-    pool, assignment, packet, stage_verdict, observation, 0, hint_slot);
+    pool, assignment, packet, stage_verdict, observation, 0, hint_slot, 0);
+  return finish_observation (observation, status);
+}
+
+product_flow_entry_status_t
+product_flow_entry_observe_verified (
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  const product_flow_entry_packet_t *packet, uint8_t stage_verdict,
+  uint32_t verified_slot, uint64_t verified_incarnation,
+  product_flow_entry_observation_t *observation)
+{
+  product_flow_entry_status_t status = product_flow_entry_observe_impl (
+    pool, assignment, packet, stage_verdict, observation, 0, verified_slot,
+    verified_incarnation);
   return finish_observation (observation, status);
 }
 
@@ -1158,7 +1187,7 @@ product_flow_entry_observe_existing (
 {
   product_flow_entry_status_t status = product_flow_entry_observe_impl (
     pool, assignment, packet, stage_verdict, observation,
-    expected_incarnation ? expected_incarnation : UINT64_MAX, NO_SLOT);
+    expected_incarnation ? expected_incarnation : UINT64_MAX, NO_SLOT, 0);
   return finish_observation (observation, status);
 }
 

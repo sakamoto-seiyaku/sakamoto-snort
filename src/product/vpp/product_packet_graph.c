@@ -269,7 +269,9 @@ typedef struct
 } product_packet_graph_l4_policy_bank_t;
 
 /* Per-worker stack-resident frame telemetry accumulator for product_packet_policy_node.
- * Outside a policy node frame, snapshot->frame_tel is NULL and callers publish directly. */
+ * Outside a policy node frame, snapshot->frame_tel is NULL and callers publish directly.
+ * All zero-initialized counters and flags precede last_policy_eval so frame start clears
+ * them with one prefix memset while leaving lazy payload copies untouched until needed. */
 typedef struct
 {
   u64 skimg2_evals;
@@ -283,9 +285,24 @@ typedef struct
   u64 policy_stage_drops;
   u64 l4_policy_view_match_records;
   u64 l4_match_records;
+  u64 l4_policy_view_no_match_records;
+  u64 l4_no_match_records;
   u8 has_last_policy_eval;
   u8 has_pending_match;
+  u8 has_pending_no_match;
+  u8 pending_no_match_unrelated;
+  u8 has_frame_ctx;
+  u8 frame_has_scopes;
+  u8 frame_obs_active;
+  u8 frame_skimg2_has_rules;
+  u8 cached_pk_valid;
   product_packet_graph_policy_evaluation_t last_policy_eval;
+  const product_skimg2_handle_t *frame_skimg2;
+  product_flow_policy_identity_t frame_skimg2_identity;
+  u64 cached_pk_gen;
+  u64 cached_pk_rev;
+  u64 cached_pk_hash;
+  u64 cached_policy_key;
   u64 pending_match_generation;
   u64 pending_match_revision;
   u64 pending_match_snapshot_hash;
@@ -293,6 +310,14 @@ typedef struct
   product_packet_facts_t pending_match_facts;
   product_platform_packet_facts_t pending_match_platform;
   u32 pending_match_terminal_count;
+  u64 pending_no_match_generation;
+  u64 pending_no_match_revision;
+  u64 pending_no_match_snapshot_hash;
+  u32 pending_no_match_view_rule_count;
+  product_l4_policy_match_result_t pending_no_match_result;
+  product_packet_facts_t pending_no_match_facts;
+  product_platform_packet_facts_t pending_no_match_platform;
+  u32 pending_no_match_terminal_count;
 } product_policy_frame_telemetry_t;
 
 /* One reader claim protects the complete Gate/L4 bank through owner mutation. */
@@ -403,7 +428,9 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u64 acquired, released, retired, mismatches;
   u64 generation, revision, snapshot_hash;
+  u64 verified_incarnation;
   u32 hint_slot;
+  u32 verified_slot;
   product_policy_cache_t cache;
   product_domain_cache_t sni_memberships;
 } product_policy_worker_t;
@@ -2232,6 +2259,23 @@ VLIB_NODE_FN (product_packet_policy_node)
         {
           clib_memset (&frame_tel, 0,
                        offsetof (product_policy_frame_telemetry_t, last_policy_eval));
+          frame_tel.has_frame_ctx = 1;
+          frame_tel.frame_skimg2 = frame_skimg2;
+          frame_tel.frame_has_scopes = frame_has_scopes ? 1 : 0;
+          frame_tel.frame_obs_active = product_observation_active () ? 1 : 0;
+          if (frame_skimg2)
+            {
+              u64 sk_gen = product_skimg2_generation (frame_skimg2);
+              u64 sk_rev = product_skimg2_revision (frame_skimg2);
+              u64 sk_ep = product_skimg2_epoch (frame_skimg2);
+              u64 sk_crc = product_skimg2_file_crc32 (frame_skimg2);
+              u64 h = (sk_gen * 0x9e3779b97f4a7c15ULL) ^ (sk_rev * 0xbf58476d1ce4e5b9ULL)
+                    ^ (sk_ep * 0x94d049bb133111ebULL) ^ sk_crc;
+              frame_tel.frame_skimg2_identity.generation = graph->generation;
+              frame_tel.frame_skimg2_identity.revision = sk_rev ? sk_rev : sk_ep;
+              frame_tel.frame_skimg2_identity.snapshot_hash = h ? h : 1ULL;
+              frame_tel.frame_skimg2_has_rules = product_skimg2_rule_count (frame_skimg2) != 0 ? 1 : 0;
+            }
           graph->policy_worker_frame[skimg2_worker] = &frame_tel;
         }
       product_flow_expiry_frame_begin (vm);
@@ -2324,18 +2368,21 @@ VLIB_NODE_FN (product_packet_policy_node)
           else
             win_prepared = 0;
         }
+      product_buffer_metadata_t *mp;
       if (win_prepared)
-        metadata = win_meta[win_k];
+        mp = &win_meta[win_k];
       else
         {
           product_batch_prefetch_buffer (buffers, index + 4, frame->n_vectors, 1);
           product_metadata_load (buffer, &metadata);
+          mp = &metadata;
         }
 #else
       vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
       product_metadata_load (buffer, &metadata);
+      product_buffer_metadata_t *mp = &metadata;
 #endif
-      if (metadata.generation != graph->generation)
+      if (mp->generation != graph->generation)
         {
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
           PRODUCT_EVIDENCE_ADD (stale_events_rejected, 1);
@@ -2346,39 +2393,39 @@ VLIB_NODE_FN (product_packet_policy_node)
           continue;
         }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      if (metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT)
+      if (mp->state_bits & PRODUCT_META_HANDOFF_CREDIT)
         {
           /* Fault-injected misroutes still owe the canonical owner. */
-          if (graph->window_credit && metadata.expected_owner == worker)
+          if (graph->window_credit && mp->expected_owner == worker)
             ++received;
           else
-            product_primary_received (graph, metadata.expected_owner, 1);
-          metadata.state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
-          product_metadata_store (buffer, &metadata);
-          if (metadata.state_bits & PRODUCT_META_TRACE)
+            product_primary_received (graph, mp->expected_owner, 1);
+          mp->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
+          product_metadata_store (buffer, mp);
+          if (mp->state_bits & PRODUCT_META_TRACE)
             fprintf (stderr, "s205 event=primary_dequeue node=%u thread=%u buffer=%u token=%llu generation=%llu owner=%u primary=%u corrective=%u\n",
               node->node_index, vm->thread_index, buffer_index,
-              (unsigned long long) metadata.origin_obligation_id,
-              (unsigned long long) metadata.generation, metadata.expected_owner,
-              metadata.primary_handoff_count, metadata.corrective_handoff_count);
+              (unsigned long long) mp->origin_obligation_id,
+              (unsigned long long) mp->generation, mp->expected_owner,
+              mp->primary_handoff_count, mp->corrective_handoff_count);
         }
       /* Successful projection already includes generation-checked platform
        * facts. Only the invalid-span exit stops before that load. */
-      if (PREDICT_FALSE (!product_lease_from_metadata (&metadata, buffer, &lease)))
-        product_packet_graph_get_platform_facts (buffer, metadata.generation,
+      if (PREDICT_FALSE (!product_lease_from_metadata (mp, buffer, &lease)))
+        product_packet_graph_get_platform_facts (buffer, mp->generation,
                                                  &lease.platform);
       /* Evidence check at the actual policy receiver. An implementation
        * error drops here; it never runs another selector or corrective hop. */
       int delivery_error = 0;
-      if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
+      if (PREDICT_FALSE (mp->state_bits & PRODUCT_META_TRACE))
         {
           clib_atomic_fetch_add_relax (&graph->owner_delivery_checks, 1);
-          delivery_error = metadata.expected_owner != vlib_get_worker_index (vm->thread_index);
+          delivery_error = mp->expected_owner != vlib_get_worker_index (vm->thread_index);
           if (delivery_error)
             clib_atomic_fetch_add_relax (&graph->owner_delivery_failures, 1);
           fprintf (stderr, "s205 event=owner_delivery node=%u thread=%u buffer=%u token=%llu owner=%u actual_worker=%u match=%u\n",
             node->node_index, vm->thread_index, buffer_index,
-            (unsigned long long) metadata.origin_obligation_id, metadata.expected_owner,
+            (unsigned long long) mp->origin_obligation_id, mp->expected_owner,
             vlib_get_worker_index (vm->thread_index), !delivery_error);
         }
       if (delivery_error)
@@ -2396,13 +2443,13 @@ VLIB_NODE_FN (product_packet_policy_node)
               lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE &&
               product_vpn_uid_resolver_identify (vm,
                 graph->flow_pools[vlib_get_worker_index (vm->thread_index)],
-                &lease.assignment, &lease.facts, &lease.platform, metadata.generation))
+                &lease.assignment, &lease.facts, &lease.platform, mp->generation))
             product_packet_graph_set_platform_facts(buffer, &lease.platform,
-                                                    metadata.generation);
+                                                    mp->generation);
           if (lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE)
             {
               lease.policy_owner_ready = 1;
-              metadata.state_bits |= PRODUCT_META_POLICY_READY;
+              mp->state_bits |= PRODUCT_META_POLICY_READY;
             }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
           if (win_prepared)
@@ -2411,7 +2458,7 @@ VLIB_NODE_FN (product_packet_policy_node)
 #endif
           policy_result = product_packet_graph_policy_on_owner (
             vm, buffer_index, &lease, &evaluation,
-            metadata.state_bits & PRODUCT_META_TRACE, frame_skimg2
+            mp->state_bits & PRODUCT_META_TRACE, frame_skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
             , &batch_snapshot
 #endif
@@ -2422,8 +2469,8 @@ VLIB_NODE_FN (product_packet_policy_node)
 #endif
         }
 #else
-      product_lease_from_metadata (&metadata, buffer, &lease);
-      if (!product_packet_graph_get_platform_facts (buffer, metadata.generation,
+      product_lease_from_metadata (mp, buffer, &lease);
+      if (!product_packet_graph_get_platform_facts (buffer, mp->generation,
                                                   &lease.platform))
         product_packet_graph_platform_facts_unknown (&lease.platform);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -2433,7 +2480,7 @@ VLIB_NODE_FN (product_packet_policy_node)
 #endif
       policy_result = product_packet_graph_policy_on_owner (
             vm, buffer_index, &lease, &evaluation,
-            metadata.state_bits & PRODUCT_META_TRACE, frame_skimg2
+            mp->state_bits & PRODUCT_META_TRACE, frame_skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
             , &batch_snapshot
 #endif
@@ -2453,27 +2500,27 @@ VLIB_NODE_FN (product_packet_policy_node)
             lease.runtime_drop_reason = PRODUCT_PACKET_DROP_INVALID_ENVELOPE;
         }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-      if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
+      if (PREDICT_FALSE (mp->state_bits & PRODUCT_META_TRACE))
         {
-          product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "policy");
+          product_metadata_trace (vm, node, buffer, buffer_index, mp, &lease, "policy");
           fprintf (stderr, "s203 event=policy source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu owner=%u stage=%u verdict=%u rule=%llu\n",
             product_packet_evidence_source (&lease), node->node_index, vm->thread_index, vlib_get_worker_index(vm->thread_index),
-            buffer_index, (unsigned long long)metadata.origin_obligation_id, (unsigned long long)metadata.generation,
+            buffer_index, (unsigned long long)mp->origin_obligation_id, (unsigned long long)mp->generation,
             lease.assignment.execution_owner, evaluation.stage, evaluation.verdict,
             (unsigned long long)evaluation.rule_id);
         }
 #endif
-      product_metadata_set_terminal_intent (&metadata, lease.terminal_intent);
-      metadata.runtime_drop_reason = lease.runtime_drop_reason;
-      metadata.processing_bypass_reason = lease.processing_bypass_reason;
+      product_metadata_set_terminal_intent (mp, lease.terminal_intent);
+      mp->runtime_drop_reason = lease.runtime_drop_reason;
+      mp->processing_bypass_reason = lease.processing_bypass_reason;
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
-      metadata.reserved_bits = (metadata.reserved_bits & ~3U) |
+      mp->reserved_bits = (mp->reserved_bits & ~3U) |
         (policy_result == PRODUCT_PACKET_OK && evaluation.policy_qualified
           ? (1U | (evaluation.matched ? 2U : 0U)) : 0U);
 #endif
-      product_metadata_store (buffer, &metadata);
+      product_metadata_store (buffer, mp);
       product_add_trace (vm, node, buffer, PRODUCT_TRACE_POLICY,
-                         metadata.origin_obligation_id);
+                         mp->origin_obligation_id);
       out[out_n++] = buffer_index;
     }
   if (out_n)
@@ -4063,22 +4110,39 @@ product_packet_graph_flow_observe (
   /* A HEV return can arrive after its old app's FlowEntry was retired.
    * It can still reach TUN, but it cannot create a new app flow; only a
    * device-origin packet may establish the replacement incarnation. */
-  int existing_only = product_vpn_tun_product_mode () &&
-    lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN &&
-    lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT;
+  int existing_only =
+    PREDICT_FALSE (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN) &&
+    lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT &&
+    product_vpn_tun_product_mode ();
   u64 return_incarnation = 0;
   if (existing_only &&
       (!product_vpn_tun_return_incarnation(evaluation->generation,
           lease->origin_obligation_id, &return_incarnation) ||
        !return_incarnation))
     return;
-  u32 hint_slot = (worker < PRODUCT_GRAPH_WORKERS
-                   && product_packet_graph_main.policy_workers[worker].hint_slot)
-    ? (product_packet_graph_main.policy_workers[worker].hint_slot - 1U) : UINT32_MAX;
-  product_flow_entry_status_t status = existing_only
-    ? product_flow_entry_observe_existing (pool, &lease->assignment,
-        &packet, stage_verdict, return_incarnation, &observation)
-    : product_flow_entry_observe_hinted (pool, &lease->assignment,
+  u32 hint_slot = UINT32_MAX;
+  u32 verified_slot = UINT32_MAX;
+  u64 verified_incarnation = 0;
+  if (worker < PRODUCT_GRAPH_WORKERS)
+    {
+      const product_policy_worker_t *pw = &product_packet_graph_main.policy_workers[worker];
+      if (pw->hint_slot)
+        hint_slot = pw->hint_slot - 1U;
+      if (pw->verified_slot && pw->verified_incarnation)
+        {
+          verified_slot = pw->verified_slot - 1U;
+          verified_incarnation = pw->verified_incarnation;
+        }
+    }
+  product_flow_entry_status_t status;
+  if (existing_only)
+    status = product_flow_entry_observe_existing (pool, &lease->assignment,
+        &packet, stage_verdict, return_incarnation, &observation);
+  else if (verified_incarnation)
+    status = product_flow_entry_observe_verified (pool, &lease->assignment,
+        &packet, stage_verdict, verified_slot, verified_incarnation, &observation);
+  else
+    status = product_flow_entry_observe_hinted (pool, &lease->assignment,
         &packet, stage_verdict, hint_slot, &observation);
   if (existing_only && status == PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND)
     return;
@@ -5411,6 +5475,51 @@ product_policy_frame_flush_pending_match (
     tel->pending_match_snapshot_hash, &tel->pending_match_result);
 }
 
+static u64
+product_policy_frame_policy_key (
+  product_policy_frame_telemetry_t *tel, u64 generation, u64 revision,
+  u64 snapshot_hash)
+{
+  if (tel && tel->cached_pk_valid && tel->cached_pk_gen == generation
+      && tel->cached_pk_rev == revision && tel->cached_pk_hash == snapshot_hash)
+    return tel->cached_policy_key;
+  u64 key = product_packet_graph_l4_match_policy_key (
+    generation, revision, snapshot_hash);
+  if (tel)
+    {
+      tel->cached_pk_gen = generation;
+      tel->cached_pk_rev = revision;
+      tel->cached_pk_hash = snapshot_hash;
+      tel->cached_policy_key = key;
+      tel->cached_pk_valid = 1;
+    }
+  return key;
+}
+
+static void
+product_policy_frame_flush_pending_no_match (
+  product_packet_graph_main_t *graph, product_policy_frame_telemetry_t *tel)
+{
+  if (!graph || !tel || !tel->has_pending_no_match)
+    return;
+  tel->has_pending_no_match = 0;
+  /* record_l4_view_no_match adds +1 to both no-match counters; deduct 1 here
+   * so the frame-end counter flush never double-counts the materialized item. */
+  if (tel->l4_policy_view_no_match_records)
+    tel->l4_policy_view_no_match_records--;
+  if (tel->l4_no_match_records)
+    tel->l4_no_match_records--;
+  product_packet_lease_t tmp;
+  clib_memset (&tmp, 0, sizeof (tmp));
+  tmp.facts = tel->pending_no_match_facts;
+  tmp.platform = tel->pending_no_match_platform;
+  tmp.terminal_count = tel->pending_no_match_terminal_count;
+  product_packet_graph_record_l4_view_no_match (
+    graph, tel->pending_no_match_generation, tel->pending_no_match_revision,
+    tel->pending_no_match_snapshot_hash, tel->pending_no_match_view_rule_count,
+    &tel->pending_no_match_result, &tmp);
+}
+
 static void
 product_policy_frame_record_policy_stage (
   product_packet_graph_main_t *graph, product_policy_frame_telemetry_t *tel,
@@ -5435,6 +5544,8 @@ product_policy_frame_record_l4_match (
 {
   if (!graph || !lease || !match)
     return;
+  if (tel && tel->has_pending_no_match)
+    product_policy_frame_flush_pending_no_match (graph, tel);
   if (tel && match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP)
     {
       tel->l4_policy_view_match_records++;
@@ -5461,7 +5572,44 @@ product_policy_frame_record_l4_no_match (
   const product_l4_policy_match_result_t *match,
   const product_packet_lease_t *lease)
 {
+  if (!graph || !match || !lease)
+    return;
   product_policy_frame_flush_pending_match (graph, tel);
+  if (tel && match->stage_verdict != PRODUCT_L4_POLICY_VERDICT_DROP)
+    {
+      u8 cur_unrelated = (view_rule_count != 0
+                          && (!(lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
+                              || match->candidate_count == 0)) ? 1 : 0;
+      if (tel->has_pending_no_match)
+        {
+          int can_overwrite = 0;
+          if (cur_unrelated && tel->pending_no_match_unrelated)
+            can_overwrite = 1;
+          else if (!cur_unrelated)
+            {
+              u64 pk = product_policy_frame_policy_key (
+                tel, generation, revision, snapshot_hash);
+              if (clib_atomic_load_acq_n (&graph->l4_typed_match_policy_key) != pk)
+                can_overwrite = 1;
+            }
+          if (!can_overwrite)
+            product_policy_frame_flush_pending_no_match (graph, tel);
+        }
+      tel->l4_policy_view_no_match_records++;
+      tel->l4_no_match_records++;
+      tel->pending_no_match_generation = generation;
+      tel->pending_no_match_revision = revision;
+      tel->pending_no_match_snapshot_hash = snapshot_hash;
+      tel->pending_no_match_view_rule_count = view_rule_count;
+      tel->pending_no_match_result = *match;
+      tel->pending_no_match_facts = lease->facts;
+      tel->pending_no_match_platform = lease->platform;
+      tel->pending_no_match_terminal_count = lease->terminal_count;
+      tel->pending_no_match_unrelated = cur_unrelated;
+      tel->has_pending_no_match = 1;
+      return;
+    }
+  product_policy_frame_flush_pending_no_match (graph, tel);
   product_packet_graph_record_l4_view_no_match (
     graph, generation, revision, snapshot_hash, view_rule_count, match, lease);
 }
@@ -5473,6 +5621,7 @@ product_policy_frame_flush (
   if (!graph || !tel)
     return;
   product_policy_frame_flush_pending_match (graph, tel);
+  product_policy_frame_flush_pending_no_match (graph, tel);
   if (tel->has_last_policy_eval)
     {
       tel->has_last_policy_eval = 0;
@@ -5500,6 +5649,10 @@ product_policy_frame_flush (
     clib_atomic_fetch_add_relax (&graph->l4_policy_view_match_records, tel->l4_policy_view_match_records);
   if (tel->l4_match_records)
     clib_atomic_fetch_add_relax (&graph->l4_match_records, tel->l4_match_records);
+  if (tel->l4_policy_view_no_match_records)
+    clib_atomic_fetch_add_relax (&graph->l4_policy_view_no_match_records, tel->l4_policy_view_no_match_records);
+  if (tel->l4_no_match_records)
+    clib_atomic_fetch_add_relax (&graph->l4_no_match_records, tel->l4_no_match_records);
 }
 
 static product_packet_result_t
@@ -7108,24 +7261,33 @@ product_packet_graph_policy_on_owner (
     ? graph->policy_workers[tel_worker].hint_slot : 0U;
   u32 owner_hint_slot = saved_hint_slot ? (saved_hint_slot - 1U) : UINT32_MAX;
   int hint_slot_overridden = 0;
+  int frame_ctx_valid = snapshot.frame_tel && snapshot.frame_tel->has_frame_ctx
+    && snapshot.frame_tel->frame_skimg2 == frame_skimg2;
   if (frame_skimg2)
     {
-      u64 sk_gen = product_skimg2_generation (frame_skimg2);
-      u64 sk_rev = product_skimg2_revision (frame_skimg2);
-      u64 sk_ep = product_skimg2_epoch (frame_skimg2);
-      u64 sk_crc = product_skimg2_file_crc32 (frame_skimg2);
-      u64 h = (sk_gen * 0x9e3779b97f4a7c15ULL) ^ (sk_rev * 0xbf58476d1ce4e5b9ULL)
-            ^ (sk_ep * 0x94d049bb133111ebULL) ^ sk_crc;
-      snapshot.identity.generation = graph->generation;
-      snapshot.identity.revision = sk_rev ? sk_rev : sk_ep;
-      snapshot.identity.snapshot_hash = h ? h : 1ULL;
+      if (frame_ctx_valid)
+        snapshot.identity = snapshot.frame_tel->frame_skimg2_identity;
+      else
+        {
+          u64 sk_gen = product_skimg2_generation (frame_skimg2);
+          u64 sk_rev = product_skimg2_revision (frame_skimg2);
+          u64 sk_ep = product_skimg2_epoch (frame_skimg2);
+          u64 sk_crc = product_skimg2_file_crc32 (frame_skimg2);
+          u64 h = (sk_gen * 0x9e3779b97f4a7c15ULL) ^ (sk_rev * 0xbf58476d1ce4e5b9ULL)
+                ^ (sk_ep * 0x94d049bb133111ebULL) ^ sk_crc;
+          snapshot.identity.generation = graph->generation;
+          snapshot.identity.revision = sk_rev ? sk_rev : sk_ep;
+          snapshot.identity.snapshot_hash = h ? h : 1ULL;
+        }
     }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-  if (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
+  if (PREDICT_FALSE (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN))
     product_vpn_tun_policy_revision (lease->origin_obligation_id, snapshot.identity.revision);
 #endif
-  if (product_packet_graph_hydrate_root_orphan_tcp_uid (
-        vm, lease, snapshot.identity.generation))
+  if (PREDICT_FALSE (!(lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
+                     && lease->facts.protocol == PRODUCT_L4_POLICY_PROTOCOL_TCP)
+      && product_packet_graph_hydrate_root_orphan_tcp_uid (
+           vm, lease, snapshot.identity.generation))
     {
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       product_packet_graph_set_platform_facts (vlib_get_buffer (vm, buffer_index),
@@ -7153,7 +7315,10 @@ product_packet_graph_policy_on_owner (
   const product_flow_entry_t *pre_ce = NULL;
   u32 pre_cslot = UINT32_MAX;
   int pre_ce_checked = 0;
-  if (frame_skimg2 && product_skimg2_scope_count (frame_skimg2) > 0
+  int has_scopes = frame_skimg2
+    && (frame_ctx_valid ? snapshot.frame_tel->frame_has_scopes
+                        : (product_skimg2_scope_count (frame_skimg2) > 0));
+  if (has_scopes
       && lease->facts.protocol == 6
       && vm->thread_index > 0 && vm->thread_index <= product_packet_graph_worker_count ())
     {
@@ -7315,8 +7480,12 @@ product_packet_graph_policy_on_owner (
                 .snapshot_hash = snapshot.identity.snapshot_hash,
                 .verdict = PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT,
               };
+              graph->policy_workers[tel_worker].verified_slot = pre_cslot + 1U;
+              graph->policy_workers[tel_worker].verified_incarnation = pre_ce->incarnation;
               product_packet_graph_flow_observe (
                 vm, buffer_index, lease, &pending, trace, &observation);
+              graph->policy_workers[tel_worker].verified_slot = 0U;
+              graph->policy_workers[tel_worker].verified_incarnation = 0U;
               plan_flow_observed = 1;
               if (observation.entry && !observation.created
                   && observation.slot == pre_cslot
@@ -7839,7 +8008,9 @@ product_packet_graph_policy_on_owner (
   int blocked_packet = result == PRODUCT_PACKET_OK && eligible && !post_flow
     && evaluation->matched && evaluation->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
     && lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4;
-  if ((observation.entry || blocked_packet) && product_observation_active ())
+  int obs_active = frame_ctx_valid
+    ? snapshot.frame_tel->frame_obs_active : product_observation_active ();
+  if ((observation.entry || blocked_packet) && obs_active)
     {
       product_observation_attribution_t context = {
         .policy_generation = snapshot.identity.generation,
@@ -7902,7 +8073,9 @@ product_packet_graph_policy_on_owner (
     result == PRODUCT_PACKET_OK && eligible &&
     early_status == PRODUCT_L4_POLICY_STATUS_OK && !evaluation->terminal_preserved &&
     evaluation->stage == PRODUCT_PACKET_GRAPH_POLICY_STAGE_L4 &&
-    ((snapshot.skimg2 && product_skimg2_rule_count (snapshot.skimg2) != 0) ||
+    ((snapshot.skimg2
+      && (frame_ctx_valid ? snapshot.frame_tel->frame_skimg2_has_rules
+                          : (product_skimg2_rule_count (snapshot.skimg2) != 0))) ||
      (snapshot.bank->generation == graph->generation && snapshot.identity.revision != 0 &&
       snapshot.bank->view.rule_count != 0)) &&
     lease->processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE &&
