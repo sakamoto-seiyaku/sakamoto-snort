@@ -503,6 +503,7 @@ void product_dns_inspect_response_ex (const uint8_t *wire, size_t length,
 {
   inspect_response_message (wire, length, context, out);
   if (!out || !context || !identity) return;
+  out->reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
   if (!owner || !owner->accepting || identity->generation != owner->generation ||
       context->packet.direction != 1 || !identity->incarnation || !out->question.name_length) return;
   (void) product_dns_owner_active (owner, identity->now_us);
@@ -542,10 +543,21 @@ void product_dns_inspect_response_ex (const uint8_t *wire, size_t length,
         {
           r->replied = 1;
           ++owner->matched;
+          out->reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
+        }
+      else
+        {
+          out->reply_commit = PRODUCT_DNS_REPLY_COMMIT_MATCHED;
         }
       break;
     }
-  if (commit_reply && out->correlation != PRODUCT_DNS_CORRELATED) ++owner->unmatched;
+  if (out->correlation != PRODUCT_DNS_CORRELATED)
+    {
+      if (commit_reply)
+        ++owner->unmatched;
+      else
+        out->reply_commit = PRODUCT_DNS_REPLY_COMMIT_UNMATCHED;
+    }
   response_names (context, out);
 }
 
@@ -557,18 +569,22 @@ void product_dns_inspect_response (const uint8_t *wire, size_t length,
 }
 
 void product_dns_commit_response_reply (product_dns_owner_t *owner,
-  uint64_t generation, uint64_t query_token, int correlated)
+  uint64_t generation, product_dns_response_t *response)
 {
-  if (!owner || !owner->accepting || owner->generation != generation) return;
-  if (!correlated)
+  if (!owner || !owner->accepting || owner->generation != generation || !response) return;
+  uint8_t action = response->reply_commit;
+  response->reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
+  if (action == PRODUCT_DNS_REPLY_COMMIT_UNMATCHED)
     {
       ++owner->unmatched;
       return;
     }
+  if (action != PRODUCT_DNS_REPLY_COMMIT_MATCHED)
+    return;
   for (unsigned i = 0; i < (unsigned) (sizeof (owner->requests) / sizeof (owner->requests[0])); ++i)
     {
       product_dns_request_t *r = &owner->requests[i];
-      if (r->active && r->token == query_token)
+      if (r->active && r->token == response->query_token)
         {
           r->replied = 1;
           ++owner->matched;

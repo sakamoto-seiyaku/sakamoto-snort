@@ -67,6 +67,7 @@ typedef struct {
  product_dns_owner_status_t dns[2];
  product_dns_owner_t dns_requests[2];
  product_dns_tcp_owner_t dns_tcp[2];
+ product_dns_tcp_deferred_scratch_t *dns_tcp_deferred[2];
  product_flow_runtime_t *flow_pools[2];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
@@ -668,11 +669,13 @@ static product_l4_policy_status_t test_scoped_custom_match(
 }
 typedef struct {
  unsigned calls;
+ product_dns_tcp_event_t events[8];
  product_dns_tcp_event_t last;
 } scope_retransmit_obs_t;
 static void scope_retransmit_observer(void *ctx,const product_dns_tcp_event_t *ev)
 {
  scope_retransmit_obs_t *o=ctx;
+ if (o->calls < 8) o->events[o->calls]=*ev;
  o->calls++;
  o->last=*ev;
 }
@@ -690,31 +693,62 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
   .sequence=1000,.flags=2,.token=101,.defer_remember=1};
  scope_retransmit_obs_t obs={0};
  product_dns_tcp_process(tcp_owner,req_owner,&syn,scope_retransmit_observer,&obs);
+ product_dns_tcp_txn_commit(tcp_owner);
  assert(obs.calls==0);
- /* 2) First query frame at seq=1001 with defer_remember=1 -> observer sees scope_id=42 & needs_remember=1,
-  *    and product_dns_remember has NOT been called yet (req_owner->active == 0)! */
+ /* 2) Sol P1-1: Coalesced TWO frames (frame1 + frame2) in ONE TCP segment with defer_remember=1:
+  *    - Both frames emit scope_id=42 & needs_remember=1, req_owner->active == 0!
+  *    - Owner budget tracks lazy txn allocation cleanly (< PRODUCT_DNS_WORK_BYTES).
+  *    - Simulate SCOPE rejection via product_dns_tcp_txn_rollback() -> rolls back BOTH frames & counters! */
+ uint8_t two_frames[sizeof(frame)*2];
+ memcpy(two_frames, frame, sizeof(frame));
+ memcpy(two_frames + sizeof(frame), frame, sizeof(frame));
+ two_frames[sizeof(frame) + 2] = 0x56; /* distinct TXID for frame 2 */
+ two_frames[sizeof(frame) + 3] = 0x78;
  product_dns_tcp_input_t qin={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
-  .bytes=frame,.copied=sizeof(frame),.length=sizeof(frame),.sequence=1001,.flags=0x18,.token=101,
+  .bytes=two_frames,.copied=sizeof(two_frames),.length=sizeof(two_frames),.sequence=1001,.flags=0x18,.token=101,
   .custom_match=test_scoped_custom_match,.defer_remember=1};
  product_dns_tcp_process(tcp_owner,req_owner,&qin,scope_retransmit_observer,&obs);
- assert(obs.calls==1 && obs.last.match.skimg2_scope_id==42 && obs.last.needs_remember==1);
- assert(obs.last.facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
+ assert(obs.calls==2 && obs.events[0].match.skimg2_scope_id==42 && obs.events[1].match.skimg2_scope_id==42);
+ assert(obs.events[0].needs_remember==1 && obs.events[1].needs_remember==1);
  assert(product_dns_owner_active(req_owner,100)==0);
- /* Simulate SCOPE byte rejection: mark sequence pending instead of remembering! */
- product_dns_tcp_mark_scope_rejected(tcp_owner,77,88,1,obs.last.sequence);
- /* 3) Retransmission of exact same seq=1001 MUST NOT become OLD_BYTES; MUST replay scope_id=42! */
+ assert(tcp_owner->allocated_bytes > 0 && tcp_owner->allocated_bytes <= PRODUCT_DNS_WORK_BYTES);
+ /* Roll back the rejected coalesced segment! */
+ product_dns_tcp_txn_rollback(tcp_owner);
+ assert(tcp_owner->messages == 0);
+ /* 3) Split/partial retransmission of frame 1 first (half bytes, then rest of frame 1) + frame 2:
+  *    MUST NOT drop frame 1 or frame 2 to OLD_BYTES; BOTH MUST replay scope_id=42! */
+ size_t split_pt = sizeof(frame) / 2;
  memset(&obs,0,sizeof(obs));
- product_dns_tcp_process(tcp_owner,req_owner,&qin,scope_retransmit_observer,&obs);
- assert(obs.calls==1 && obs.last.match.skimg2_scope_id==42 && obs.last.needs_remember==1);
- assert(obs.last.facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
- /* 4) Now SCOPE admits the retransmission: clear pending + commit remember -> response correlates! */
- product_dns_tcp_clear_scope_rejected(tcp_owner,77,88,1,obs.last.sequence);
+ product_dns_tcp_input_t part1 = qin;
+ part1.bytes = two_frames; part1.copied = split_pt; part1.length = split_pt; part1.sequence = 1001;
+ product_dns_tcp_process(tcp_owner,req_owner,&part1,scope_retransmit_observer,&obs);
+ assert(obs.calls==1 && obs.events[0].facts.question.coverage==PRODUCT_DNS_TCP_PENDING); /* incomplete frame 1 buffered cleanly */
+ product_dns_tcp_txn_commit(tcp_owner);
+
+ memset(&obs,0,sizeof(obs));
+ product_dns_tcp_input_t part2 = qin;
+ part2.bytes = two_frames + split_pt;
+ part2.copied = sizeof(two_frames) - split_pt;
+ part2.length = sizeof(two_frames) - split_pt;
+ part2.sequence = 1001 + (uint32_t)split_pt;
+ product_dns_tcp_process(tcp_owner,req_owner,&part2,scope_retransmit_observer,&obs);
+ assert(obs.calls==2 && obs.events[0].match.skimg2_scope_id==42 && obs.events[1].match.skimg2_scope_id==42);
+ assert(obs.events[0].facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
+ assert(obs.events[1].facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
+ /* 4) Now SCOPE admits the split retransmission: commit txn + commit remember -> responses correlate! */
+ product_dns_tcp_txn_commit(tcp_owner);
  product_dns_policy_identity_t pol={77,3,123,777};
- product_dns_correlation_t corr=product_dns_remember(req_owner,&obs.last.facts.question,&id,101,&pol);
- assert(corr==PRODUCT_DNS_CORRELATED);
- product_dns_tcp_record_correlation(tcp_owner,77,88,obs.last.message_sequence,corr);
- assert(product_dns_owner_active(req_owner,100)==1);
- /* Deferred response inspection (commit_reply=0) correlates WITHOUT mutating req_owner->matched! */
+ for (unsigned k = 0; k < 2; ++k) {
+  product_dns_correlation_t corr=product_dns_remember(req_owner,&obs.events[k].facts.question,&id,101,&pol);
+  assert(corr==PRODUCT_DNS_CORRELATED);
+  product_dns_tcp_record_correlation(tcp_owner,77,88,obs.events[k].message_sequence,corr);
+ }
+ assert(product_dns_owner_active(req_owner,100)==2);
+ /* 5) Sol P2-1: Deferred response inspection (commit_reply=0) carries explicit reply_commit enum:
+  *    - Uncorrelated non-matching response sets REPLY_COMMIT_UNMATCHED (doesn't touch req_owner until commit).
+  *    - Matched response sets REPLY_COMMIT_MATCHED (doesn't touch req_owner->matched until commit);
+  *      committing once sets matched==1 and resets reply_commit=NONE so a second commit is a no-op!
+  *    - AMBIGUOUS response leaves reply_commit=NONE so commit does NOT increment unmatched! */
  static const uint8_t resp_wire[]={0x12,0x34,0x81,0x80,0,1,0,1,0,0,0,0,
   7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1,
   0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,198,51,100,9};
@@ -724,9 +758,19 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
  memcpy(rctx.packet.destination_address,dns.packet.source_address,16);
  product_dns_response_t resp;
  product_dns_inspect_response_ex(resp_wire,sizeof(resp_wire),&rctx,&id,req_owner,&resp,0);
- assert(resp.correlation==PRODUCT_DNS_CORRELATED && req_owner->matched==0);
- product_dns_commit_response_reply(req_owner,77,resp.query_token,1);
- assert(req_owner->matched==1);
+ assert(resp.correlation==PRODUCT_DNS_CORRELATED && resp.reply_commit==PRODUCT_DNS_REPLY_COMMIT_MATCHED);
+ assert(req_owner->matched==0 && req_owner->unmatched==0);
+ product_dns_commit_response_reply(req_owner,77,&resp);
+ assert(req_owner->matched==1 && req_owner->unmatched==0 && resp.reply_commit==PRODUCT_DNS_REPLY_COMMIT_NONE);
+ /* Second commit (e.g. continuation) is a strict no-op! */
+ product_dns_commit_response_reply(req_owner,77,&resp);
+ assert(req_owner->matched==1 && req_owner->unmatched==0);
+ /* Wrong generation or NONE commit MUST NOT increment unmatched! */
+ product_dns_response_t skipped_resp = {0};
+ skipped_resp.correlation = PRODUCT_DNS_AMBIGUOUS;
+ skipped_resp.reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
+ product_dns_commit_response_reply(req_owner,77,&skipped_resp);
+ assert(req_owner->unmatched==0);
 }
 int main(void)
 {
@@ -772,16 +816,22 @@ defines=['-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1']if batch[1]=='ON'else[]
 print('TCP graph policy ABI: ROOT_BATCH_EXPERIMENT='+batch[1]+' case='+args.case,flush=True)
 with tempfile.TemporaryDirectory(prefix='sakamoto-dns-tcp-graph-') as tmp:
     source, binary = Path(tmp) / 'test.c', Path(tmp) / 'test'
-    source.write_text(prefix + tcp_selected_fixture()
+    prefix_fixed = prefix.replace(
+        'typedef struct {\n u64 generation;',
+        '#define PRODUCT_DNS_TCP_MAX_PACKET_SCOPES 16U\n'
+        '#define PRODUCT_DNS_TCP_MAX_DEFERRED 16U\n'
+        + typedef('product_dns_tcp_deferred_t')
+        + typedef('product_dns_tcp_deferred_scratch_t')
+        + 'typedef struct {\n u64 generation;',
+        1,
+    )
+    source.write_text(prefix_fixed + tcp_selected_fixture()
         + function('product_packet_graph_l4_direction_from_platform', 'static void')
         + function('product_packet_graph_l4_packet_projection', 'static void')
         + function('product_packet_graph_dns_identity', 'static product_dns_identity_t')
         + function('product_packet_graph_dns_request_transport', 'void')
         + function('product_packet_graph_dns_transport_bound', 'void')
         + function('product_packet_graph_dns_record', 'static void')
-        + '#define PRODUCT_DNS_TCP_MAX_PACKET_SCOPES 16U\n'
-        + '#define PRODUCT_DNS_TCP_MAX_DEFERRED 16U\n'
-        + typedef('product_dns_tcp_deferred_t')
         + typedef('product_dns_tcp_graph_t')
         + function('product_packet_graph_dns_tcp_flow_facts', 'static int')
         + function('product_packet_graph_dns_tcp_add_scope', 'static void')

@@ -342,6 +342,7 @@ void product_skimg2_scope_release_worker_leases(const product_skimg2_handle_t *h
 typedef void (*product_skimg2_inflight_hook_t)(const product_skimg2_handle_t *h, void *ctx);
 void product_skimg2_set_test_inflight_hook(product_skimg2_inflight_hook_t hook, void *ctx);
 void product_skimg2_set_test_retire_hook(product_skimg2_inflight_hook_t hook, void *ctx);
+void product_skimg2_set_test_fail_lease_alloc(int fail);
 #endif
 
 typedef struct {

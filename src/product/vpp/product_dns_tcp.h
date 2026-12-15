@@ -7,6 +7,7 @@
 #define PRODUCT_DNS_TCP_FLOW_BYTES (192U * 1024U)
 
 typedef struct product_dns_tcp_flow product_dns_tcp_flow_t;
+typedef struct product_dns_tcp_txn product_dns_tcp_txn_t;
 typedef struct {
   uint64_t generation, allocated_bytes, high_water_bytes;
   uint64_t external_bytes; /* other DNS work on this same owner */
@@ -14,6 +15,7 @@ typedef struct {
   uint32_t active, high_water; /* occupied flow slots, including unbound SYNs */
   uint8_t accepting;
   product_dns_tcp_flow_t *flows[PRODUCT_DNS_TCP_FLOWS];
+  product_dns_tcp_txn_t *txn; /* single synchronous packet rollback slot inside 8 MiB budget */
 } product_dns_tcp_owner_t;
 
 /* The Adapter's existing Flow stage supplies this packet's current dynamic
@@ -83,8 +85,8 @@ void product_dns_tcp_process (product_dns_tcp_owner_t *, product_dns_owner_t *,
 void product_dns_tcp_record_correlation (product_dns_tcp_owner_t *,
   uint64_t generation, uint64_t incarnation, uint64_t message_sequence,
   product_dns_correlation_t correlation);
-void product_dns_tcp_mark_scope_rejected (product_dns_tcp_owner_t *,
-  uint64_t generation, uint64_t incarnation, uint8_t stage, uint32_t sequence);
-void product_dns_tcp_clear_scope_rejected (product_dns_tcp_owner_t *,
-  uint64_t generation, uint64_t incarnation, uint8_t stage, uint32_t sequence);
+/* Commit or roll back the synchronous packet framing transaction started when
+ * product_dns_tcp_process() ran with input->defer_remember != 0. */
+void product_dns_tcp_txn_commit (product_dns_tcp_owner_t *);
+void product_dns_tcp_txn_rollback (product_dns_tcp_owner_t *);
 #endif

@@ -109,6 +109,8 @@ typedef struct {
   u32 lifecycle_terminal_intents, lifecycle_settlements, lifecycle_returns;
   product_dns_owner_t dns_requests[PRODUCT_GRAPH_WORKERS];
   product_dns_tcp_owner_t dns_tcp[PRODUCT_GRAPH_WORKERS];
+  void *dns_tcp_deferred[PRODUCT_GRAPH_WORKERS];
+  void *http_txn_scratch[PRODUCT_GRAPH_WORKERS];
   product_dns_assoc_t *dns_assoc[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;

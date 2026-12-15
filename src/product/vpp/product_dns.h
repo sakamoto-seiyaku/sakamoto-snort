@@ -67,6 +67,11 @@ typedef enum {
   PRODUCT_DNS_REQUEST_CAPACITY,
   PRODUCT_DNS_BINDING_UNAVAILABLE,
 } product_dns_correlation_t;
+typedef enum {
+  PRODUCT_DNS_REPLY_COMMIT_NONE = 0,
+  PRODUCT_DNS_REPLY_COMMIT_MATCHED = 1,
+  PRODUCT_DNS_REPLY_COMMIT_UNMATCHED = 2,
+} product_dns_reply_commit_t;
 typedef struct {
   product_dns_query_t query;
   product_dns_identity_t identity;
@@ -130,7 +135,7 @@ typedef struct {
   uint64_t query_token, query_incarnation, transport_session, underlay_epoch;
   uint32_t query_uid;
   uint16_t matched_requests, retransmits, rcode;
-  uint8_t correlation, name_count, chain_status, query_uid_known;
+  uint8_t correlation, name_count, chain_status, query_uid_known, reply_commit;
   product_dns_name_t names[PRODUCT_DNS_NAMES];
 } product_dns_response_t;
 _Static_assert(sizeof(product_dns_owner_t) + sizeof(product_dns_response_t) +
@@ -163,7 +168,7 @@ void product_dns_inspect_response_ex (const uint8_t *, size_t,
   const product_dns_context_t *, const product_dns_identity_t *,
   product_dns_owner_t *, product_dns_response_t *, int commit_reply);
 void product_dns_commit_response_reply (product_dns_owner_t *,
-  uint64_t generation, uint64_t query_token, int correlated);
+  uint64_t generation, product_dns_response_t *response);
 /* A proxy transport already supplies one exact live request identity. The
  * complete answer still has to match its ID and full Question; this does not
  * consult or guess from the original-path correspondence table. */

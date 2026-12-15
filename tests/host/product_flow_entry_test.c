@@ -2,6 +2,7 @@
 #include "product_flow_entry.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const product_worker_layout_t layout={2,UINT64_C(0x6f776e65722d3137)};
@@ -479,6 +480,78 @@ int main(void) {
   a.valid=0;assert(product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o)==PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
   product_flow_runtime_flush(pool);assert(product_flow_entry_pool_active_count(pool)==0);
   product_flow_runtime_destroy(pool);
-  puts("S208/S209/S221 owner-local FlowRuntime, typed pool and snapshot properties: PASS");
+  /* Sol P1-3 & P1-5: Real FlowRuntime TCP FIN/RST rollback (including expiry heap deadline!)
+   * AND coalesced HTTP parser rollback (rejected target A + target B replays target A on retry)! */
+  {
+    product_packet_facts_t hf = facts(4, 6, 80);
+    product_owner_assignment_t ha = assign(hf), hrep = reverse(hf);
+    product_flow_runtime_t *hpool = NULL;
+    product_flow_entry_observation_t ho;
+    assert(product_flow_runtime_create(&hpool, ha.execution_owner, 2, 1, 16) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    /* 3-way TCP handshake + deadline install (matching product_packet_graph_flow_observe) */
+    product_flow_entry_packet_t hp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 60, 1000000ULL);
+    hf.tcp_flags = 0x02; hf.tcp_sequence = 100; hp.facts = &hf;
+    assert(product_flow_entry_observe(hpool, &ha, &hp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    uint32_t hslot = ho.slot; uint64_t hinc = ho.entry->incarnation;
+    assert(product_flow_runtime_set_deadline(hpool, hslot, 1, hinc, 1000000ULL + 30000000ULL, ho.tracker.timeout) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    product_packet_facts_t rf = hf;
+    memcpy(rf.source_address, hf.destination_address, 16);
+    memcpy(rf.destination_address, hf.source_address, 16);
+    rf.source_port = hf.destination_port; rf.destination_port = hf.source_port;
+    rf.tcp_flags = 0x12; rf.tcp_sequence = 500; rf.tcp_acknowledgment = 101;
+    hp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_INPUT, 60, 1000100ULL); hp.facts = &rf;
+    assert(product_flow_entry_observe(hpool, &hrep, &hp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    hf.tcp_flags = 0x10; hf.tcp_sequence = 101; hf.tcp_acknowledgment = 501;
+    hp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52, 1000200ULL); hp.facts = &hf;
+    assert(product_flow_entry_observe(hpool, &ha, &hp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.tracker.timeout == PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED);
+    assert(product_flow_runtime_set_deadline(hpool, hslot, 1, hinc, 1000200ULL + 300000000ULL, ho.tracker.timeout) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED);
+    /* P1-3: Snapshot pre-FIN CT state + deadline, observe FIN (shortens deadline), then restore! */
+    product_tcp_state_t saved_tcp = ho.entry->protocol_state.tcp;
+    product_ct_timeout_t saved_tclass = (product_ct_timeout_t)ho.entry->timeout_class;
+    uint64_t saved_deadline = ho.entry->deadline_us;
+    hf.tcp_flags = 0x11; /* FIN|ACK */
+    hp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52, 1000300ULL); hp.facts = &hf;
+    assert(product_flow_entry_observe(hpool, &ha, &hp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.tracker.timeout == PRODUCT_CT_TIMEOUT_TCP_CLOSING);
+    assert(product_flow_runtime_set_deadline(hpool, hslot, 1, hinc, 1000300ULL + 5000000ULL, ho.tracker.timeout) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    uint64_t fin_deadline = ho.entry->deadline_us;
+    assert(ho.entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_CLOSING && fin_deadline < saved_deadline);
+    assert(product_flow_entry_restore_tcp_state(hpool, hslot, 1, hinc, &saved_tcp, saved_tclass, saved_deadline) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED && ho.entry->deadline_us == saved_deadline);
+    /* Advance past fin_deadline (but before saved_deadline): heap MUST NOT prematurely expire this flow! */
+    uint32_t expired_cnt = 99;
+    assert(product_flow_runtime_run_due(hpool, fin_deadline + 1000ULL, 16, &expired_cnt) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(expired_cnt == 0 && product_flow_entry_pool_active_count(hpool) == 1);
+
+    /* P1-5: Coalesced HTTP requests (scoped a.example + unscoped b.example) in ONE TCP segment:
+     *       Snapshot BEFORE identify -> identify parses both a.example & b.example -> SCOPE rejects ->
+     *       restore snapshot -> retry MUST replay a.example (cannot skip to b.example)! */
+    static const char coalesced[] =
+      "GET /a HTTP/1.1\r\nHost: a.example\r\n\r\n"
+      "GET /b HTTP/1.1\r\nHost: b.example\r\n\r\n";
+    product_flow_http_snapshot_t *hsnap = calloc(1, sizeof(*hsnap));
+    assert(hsnap != NULL);
+    product_flow_http_snapshot_capture(ho.entry, hsnap);
+    assert(hsnap->valid == 1);
+    hf.tcp_flags = 0x18; hf.tcp_sequence = 101;
+    hf.transport_length = 20U + (uint16_t)(sizeof(coalesced) - 1);
+    assert(product_flow_entry_identify(hpool, hslot, 1, hinc, &hf, (const uint8_t *)coalesced, (uint32_t)(sizeof(coalesced) - 1)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.entry->cold != NULL && ho.entry->cold->http.pending_count == 2);
+    assert(ho.entry->cold->pending[0].name_length == 9 && memcmp(ho.entry->cold->pending[0].name, "a.example", 9) == 0);
+    assert(ho.entry->cold->pending[1].name_length == 9 && memcmp(ho.entry->cold->pending[1].name, "b.example", 9) == 0);
+    /* SCOPE rejected coalesced segment -> restore parser progress! */
+    assert(product_flow_http_snapshot_restore(hpool, hslot, 1, hinc, hsnap) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.entry->cold == NULL && ho.entry->http_mode == 0);
+    /* Retransmit the same segment -> a.example MUST be re-parsed as pending[0] (NOT skipped as old bytes)! */
+    assert(product_flow_entry_identify(hpool, hslot, 1, hinc, &hf, (const uint8_t *)coalesced, (uint32_t)(sizeof(coalesced) - 1)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.entry->cold != NULL && ho.entry->cold->http.pending_count == 2);
+    assert(ho.entry->cold->pending[0].name_length == 9 && memcmp(ho.entry->cold->pending[0].name, "a.example", 9) == 0);
+    assert(ho.entry->cold->pending[1].name_length == 9 && memcmp(ho.entry->cold->pending[1].name, "b.example", 9) == 0);
+    free(hsnap);
+    product_flow_runtime_destroy(hpool);
+  }
+  puts("S208/S209/S221 owner-local FlowRuntime, typed pool, TCP CT restore and HTTP rollback properties: PASS");
   return 0;
 }

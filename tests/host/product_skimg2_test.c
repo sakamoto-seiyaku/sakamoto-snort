@@ -1015,7 +1015,43 @@ static void test_cut1b2_scope_runtime(void) {
         assert(product_skimg2_scope_admit(p3_cas, idx20, 0, t_cas, 1000) == SK_SCOPE_ALLOW);
     assert(product_skimg2_scope_admit(p3_cas, idx20, 1, t_cas, 4000) == SK_SCOPE_ALLOW);
     product_skimg2_window_unpin(&lslot, 0);
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+    /* Sol P2-3a: CAS -> LEASE allocation failure MUST return PRODUCT_SKIMG_MEMORY and leave
+     * the existing CAS mode, epoch, and live ledger completely intact! */
+    product_skimg2_set_test_fail_lease_alloc(1);
+    assert(product_skimg2_slot_set_allow_lease(&lslot, 1) == PRODUCT_SKIMG_MEMORY);
+    assert(lslot.allow_scope_lease == 0 && product_skimg2_scope_handle_allow_lease(h3) == 0);
+    assert(product_skimg2_epoch(h3) == 2);
+    /* Live CAS connection count (2/2 on idx10) MUST remain intact after failed switch! */
+    product_skimg2_scope_binding_t cb3 = {0};
+    assert(product_skimg2_scope_open(h3, idx10, &cb3) == SK_SCOPE_QUOTA_EXCEEDED);
+    product_skimg2_set_test_fail_lease_alloc(0);
+    /* Now CAS -> LEASE succeeds cleanly! */
+    assert(product_skimg2_slot_set_allow_lease(&lslot, 1) == PRODUCT_SKIMG_OK);
+    assert(lslot.allow_scope_lease == 1 && product_skimg2_scope_handle_allow_lease(h3) == 1);
+    assert(product_skimg2_epoch(h3) == 3);
+#endif
     product_skimg2_slot_destroy(&lslot);
+
+    /* Sol P2-3b: Scope-less current image MUST ALSO require worker pin quiescence before mode switch! */
+    {
+        raw = build_scoped_skimg2(12, 1, NULL, 0, 0, &len);
+        write_temp(spath, raw, len); free(raw);
+        product_skimg2_handle_t *h_noscope = NULL;
+        assert(product_skimg2_map_path(spath, 0, &h_noscope, &err) == 1);
+        assert(product_skimg2_scope_count(h_noscope) == 0);
+        product_skimg2_slot_t zslot;
+        product_skimg2_slot_init(&zslot, 2);
+        assert(product_skimg2_slot_publish_at(&zslot, h_noscope, T0) == PRODUCT_SKIMG_OK);
+        const product_skimg2_handle_t *pz = product_skimg2_window_pin(&zslot, 1);
+        assert(pz == h_noscope);
+        assert(product_skimg2_slot_set_allow_lease(&zslot, 1) == PRODUCT_SKIMG2_BUSY);
+        assert(zslot.allow_scope_lease == 0);
+        product_skimg2_window_unpin(&zslot, 1);
+        assert(product_skimg2_slot_set_allow_lease(&zslot, 1) == PRODUCT_SKIMG_OK);
+        assert(zslot.allow_scope_lease == 1);
+        product_skimg2_slot_destroy(&zslot);
+    }
 
 #ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
     /* 7. Deterministic concurrent in-flight drain proof for BOTH publish() AND clear():

@@ -121,6 +121,7 @@ static _Atomic(product_skimg2_inflight_hook_t) skimg2_test_inflight_hook = NULL;
 static _Atomic(void *) skimg2_test_inflight_ctx = NULL;
 static _Atomic(product_skimg2_inflight_hook_t) skimg2_test_retire_hook = NULL;
 static _Atomic(void *) skimg2_test_retire_ctx = NULL;
+static _Atomic int skimg2_test_fail_lease_alloc = 0;
 
 void product_skimg2_set_test_inflight_hook(product_skimg2_inflight_hook_t hook, void *ctx) {
     atomic_store_explicit(&skimg2_test_inflight_ctx, ctx, memory_order_release);
@@ -130,6 +131,10 @@ void product_skimg2_set_test_inflight_hook(product_skimg2_inflight_hook_t hook, 
 void product_skimg2_set_test_retire_hook(product_skimg2_inflight_hook_t hook, void *ctx) {
     atomic_store_explicit(&skimg2_test_retire_ctx, ctx, memory_order_release);
     atomic_store_explicit(&skimg2_test_retire_hook, hook, memory_order_release);
+}
+
+void product_skimg2_set_test_fail_lease_alloc(int fail) {
+    atomic_store_explicit(&skimg2_test_fail_lease_alloc, fail ? 1 : 0, memory_order_release);
 }
 #endif
 
@@ -154,12 +159,18 @@ static inline void skimg2_scope_leave(product_skimg2_handle_t *hm) {
 static inline void skimg2_scope_retire_and_drain(product_skimg2_handle_t *hm) {
     atomic_fetch_or_explicit(&hm->scope_state, SKIMG2_SCOPE_STATE_CLOSED, memory_order_acq_rel);
 #ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
-    product_skimg2_inflight_hook_t rhk =
-        atomic_load_explicit(&skimg2_test_retire_hook, memory_order_acquire);
-    if (rhk) rhk(hm, atomic_load_explicit(&skimg2_test_retire_ctx, memory_order_acquire));
+    int notified = 0;
 #endif
     while ((atomic_load_explicit(&hm->scope_state, memory_order_acquire) &
             ~SKIMG2_SCOPE_STATE_CLOSED) != 0U) {
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+        if (!notified) {
+            notified = 1;
+            product_skimg2_inflight_hook_t rhk =
+                atomic_load_explicit(&skimg2_test_retire_hook, memory_order_acquire);
+            if (rhk) rhk(hm, atomic_load_explicit(&skimg2_test_retire_ctx, memory_order_acquire));
+        }
+#endif
         sched_yield();
     }
 }
@@ -1394,6 +1405,10 @@ static int skimg2_slot_reset_scopes_mode(product_skimg2_slot_t *slot, uint8_t ta
     uint32_t lease_n = 0;
 
     if (!can_reuse_inplace) {
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+        if (atomic_load_explicit(&skimg2_test_fail_lease_alloc, memory_order_acquire))
+            return PRODUCT_SKIMG_MEMORY;
+#endif
         int a_err = skimg2_alloc_handle_scopes(cur, wc, target_mode,
                                                &scopes, &locals, &lease_slot, &lease_n);
         if (a_err != PRODUCT_SKIMG_OK)
@@ -1469,11 +1484,11 @@ int product_skimg2_slot_reset_scopes(product_skimg2_slot_t *slot) {
 int product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease) {
     if (!slot) return PRODUCT_SKIMG_ARGUMENT;
     uint8_t mode = allow_lease ? 1U : 0U;
+    if (!skimg2_all_workers_quiesced(slot))
+        return PRODUCT_SKIMG2_BUSY;
     product_skimg2_handle_t *cur = __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE);
     if (cur && cur->scope_count > 0 && cur->allow_scope_lease != mode)
         return skimg2_slot_reset_scopes_mode(slot, mode);
-    if (cur && cur->scope_count > 0 && !skimg2_all_workers_quiesced(slot))
-        return PRODUCT_SKIMG2_BUSY;
     slot->allow_scope_lease = mode;
     if (cur)
         cur->allow_scope_lease = mode;

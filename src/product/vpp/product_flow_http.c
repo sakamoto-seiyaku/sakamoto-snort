@@ -224,6 +224,106 @@ product_flow_entry_status_t product_flow_http_deny (product_flow_runtime_t *pool
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
 
+void product_flow_http_snapshot_capture (const product_flow_entry_t *entry,
+  product_flow_http_snapshot_t *out)
+{
+  if (!out) return;
+  out->valid = 0;
+  if (!entry || entry->key.protocol != 6) return;
+  out->had_direct_target = 0;
+  out->had_non_http_cold = 0;
+  out->http_mode = entry->http_mode;
+  out->more = entry->http.more;
+  out->has_denied = entry->http.has_denied;
+  out->prefix_length = entry->http.prefix_length;
+  memcpy (out->http_prefix, entry->http_prefix, sizeof (out->http_prefix));
+  out->http_prefix_next = entry->http_prefix_next;
+  out->names_revision = entry->names_revision;
+  out->sni = entry->sni;
+  out->head_length = 0;
+  if (product_flow_direct_target (entry) && entry->cold && entry->http_state == &entry->cold->http)
+    {
+      out->had_direct_target = 1;
+      out->http = entry->cold->http;
+      if (out->http.pending_count)
+        {
+          unsigned n = out->http.pending_count <= PRODUCT_HTTP_PENDING
+            ? out->http.pending_count : PRODUCT_HTTP_PENDING;
+          memcpy (out->pending, entry->cold->pending, n * sizeof (out->pending[0]));
+        }
+      uint16_t hlen = entry->http_mode == PRODUCT_HTTP_ACTIVE
+        ? entry->cold->http.parser.head_length : 0;
+      if (hlen > PRODUCT_HTTP_HEAD_BYTES) hlen = PRODUCT_HTTP_HEAD_BYTES;
+      out->head_length = hlen;
+      if (hlen)
+        memcpy (out->head, entry->cold->head, hlen);
+    }
+  else if (entry->cold != NULL)
+    {
+      out->had_non_http_cold = 1;
+    }
+  out->valid = 1;
+}
+
+product_flow_entry_status_t product_flow_http_snapshot_restore (
+  product_flow_runtime_t *pool, uint32_t slot, uint64_t generation,
+  uint64_t incarnation, const product_flow_http_snapshot_t *snap)
+{
+  if (!pool || !snap || !snap->valid) return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
+  product_flow_entry_t *entry = NULL;
+  product_flow_entry_status_t status = product_flow_runtime_active_entry (
+    pool, slot, generation, incarnation, &entry);
+  if (status) return status;
+  if (entry->key.protocol != 6) return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
+  if (!snap->had_direct_target)
+    {
+      if (product_flow_direct_target (entry) && entry->cold)
+        product_flow_cold_release (entry);
+      entry->http_mode = snap->http_mode;
+      entry->http.more = snap->more;
+      entry->http.has_denied = snap->has_denied;
+      entry->http.prefix_length = snap->prefix_length;
+      memcpy (entry->http_prefix, snap->http_prefix, sizeof (entry->http_prefix));
+      entry->http_prefix_next = snap->http_prefix_next;
+      entry->names_revision = snap->names_revision;
+      if (!snap->had_non_http_cold)
+        entry->sni = snap->sni;
+      return PRODUCT_FLOW_ENTRY_STATUS_OK;
+    }
+  if (!entry->cold || !product_flow_direct_target (entry))
+    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
+  product_http_flow_t *cur = &entry->cold->http;
+  if (cur->head_used)
+    {
+      uint16_t clear_h = cur->head_used <= PRODUCT_HTTP_HEAD_BYTES
+        ? cur->head_used : PRODUCT_HTTP_HEAD_BYTES;
+      memset (entry->cold->head, 0, clear_h);
+    }
+  if (cur->pending_used)
+    {
+      unsigned clear_p = cur->pending_used <= PRODUCT_HTTP_PENDING
+        ? cur->pending_used : PRODUCT_HTTP_PENDING;
+      memset (entry->cold->pending, 0, clear_p * sizeof (entry->cold->pending[0]));
+    }
+  entry->http_mode = snap->http_mode;
+  entry->http.more = snap->more;
+  entry->http.has_denied = snap->has_denied;
+  entry->http.prefix_length = snap->prefix_length;
+  entry->names_revision = snap->names_revision;
+  entry->sni = snap->sni;
+  entry->cold->http = snap->http;
+  entry->http_state = &entry->cold->http;
+  if (snap->http.pending_count)
+    {
+      unsigned n = snap->http.pending_count <= PRODUCT_HTTP_PENDING
+        ? snap->http.pending_count : PRODUCT_HTTP_PENDING;
+      memcpy (entry->cold->pending, snap->pending, n * sizeof (snap->pending[0]));
+    }
+  if (snap->head_length)
+    memcpy (entry->cold->head, snap->head, snap->head_length);
+  return PRODUCT_FLOW_ENTRY_STATUS_OK;
+}
+
 void product_flow_names (const product_flow_entry_t *entry, product_flow_names_t *out)
 {
   memset (out, 0, sizeof (*out));

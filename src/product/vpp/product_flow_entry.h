@@ -389,6 +389,31 @@ product_flow_entry_status_t product_flow_http_resume (product_flow_runtime_t *, 
 product_flow_entry_status_t product_flow_http_deny (product_flow_runtime_t *, uint32_t slot,
   uint64_t generation, uint64_t incarnation, const product_http_request_t *,
   const product_observation_attribution_t *);
+/* Synchronous per-packet HTTP/SOCKS parser snapshot/rollback so SCOPE rejection
+ * of a coalesced HTTP segment never advances next_sequence or leaves a later
+ * unscoped target as h->current for retransmissions. */
+typedef struct {
+  uint8_t valid;
+  uint8_t had_direct_target;
+  uint8_t had_non_http_cold;
+  uint8_t http_mode;
+  uint8_t more;
+  uint8_t has_denied;
+  uint8_t prefix_length;
+  uint8_t http_prefix[PRODUCT_HTTP_METHOD_BYTES];
+  uint32_t http_prefix_next;
+  uint32_t names_revision;
+  product_sni_state_t sni;
+  uint16_t head_length;
+  product_http_flow_t http;
+  product_http_request_t pending[PRODUCT_HTTP_PENDING];
+  uint8_t head[PRODUCT_HTTP_HEAD_BYTES];
+} product_flow_http_snapshot_t;
+void product_flow_http_snapshot_capture (const product_flow_entry_t *entry,
+  product_flow_http_snapshot_t *out);
+product_flow_entry_status_t product_flow_http_snapshot_restore (
+  product_flow_runtime_t *pool, uint32_t slot, uint64_t generation,
+  uint64_t incarnation, const product_flow_http_snapshot_t *snap);
 void product_flow_sni_observe (product_flow_entry_t *, const product_packet_facts_t *,
                                const uint8_t *, uint32_t);
 

@@ -1043,20 +1043,51 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                     f"scoped rev=6 show invalid: {show_sc6_pre}")
             conn_lim_shrink_before = int(kv_sc6_pre["conn_limited"])
 
-            # Probe reverse (server->client) delivery on BOTH sc2 and sc4 under rev=6 (max_conns=1)
-            def probe_reverse_alive(c_sock: socket.socket, s_sock: socket.socket, tag: bytes) -> bool:
-                c_sock.settimeout(0.35)
-                s_sock.sendall(tag)
-                try:
-                    got = c_sock.recv(len(tag))
-                    return got == tag
-                except socket.timeout:
-                    return False
+            # Sol P2-4: Exact full-marker bidirectional probes + per-probe conn_limited attribution
+            def recv_exact(sock: socket.socket, n: int, timeout_s: float = 0.45) -> bytes:
+                deadline = time.monotonic() + timeout_s
+                chunks = bytearray()
+                while len(chunks) < n:
+                    rem_t = deadline - time.monotonic()
+                    if rem_t <= 0:
+                        break
+                    sock.settimeout(rem_t)
+                    try:
+                        part = sock.recv(n - len(chunks))
+                    except socket.timeout:
+                        break
+                    if not part:
+                        break
+                    chunks.extend(part)
+                return bytes(chunks)
 
-            sc2_rev_ok = probe_reverse_alive(sc2, ss2, b"REV2")
-            sc4_rev_ok = probe_reverse_alive(sc4, ss4, b"REV4")
+            def probe_dir_alive(tx_sock: socket.socket, rx_sock: socket.socket, tag: bytes) -> bool:
+                tx_sock.sendall(tag)
+                return recv_exact(rx_sock, len(tag), 0.45) == tag
+
+            # Reverse (server -> client) probes with isolated conn_limited deltas
+            sc2_rev_ok = probe_dir_alive(ss2, sc2, b"REV2_OK!")
+            _, show_sc6_after_sc2_rev = vppctl(product, "show", "product", "skimg2")
+            conn_after_sc2_rev = int(parse_kv(show_sc6_after_sc2_rev)["conn_limited"])
+            sc4_rev_ok = probe_dir_alive(ss4, sc4, b"REV4_OK!")
+            _, show_sc6_after_sc4_rev = vppctl(product, "show", "product", "skimg2")
+            conn_after_sc4_rev = int(parse_kv(show_sc6_after_sc4_rev)["conn_limited"])
             require((1 if sc2_rev_ok else 0) + (1 if sc4_rev_ok else 0) == 1,
                     f"cap shrink 2->1 expected exactly 1 reverse-alive survivor, got sc2={sc2_rev_ok} sc4={sc4_rev_ok}")
+            rev_evict_conn_delta = conn_after_sc4_rev - conn_lim_shrink_before
+            require(rev_evict_conn_delta > 0,
+                    f"evicted flow reverse probe did not independently increment conn_limited: {conn_lim_shrink_before} -> {conn_after_sc4_rev}")
+
+            # Forward (client -> server) probes: survivor MUST still pass forward, evicted flow MUST drop forward too!
+            sc2_fwd_ok = probe_dir_alive(sc2, ss2, b"FWD2_OK!")
+            sc4_fwd_ok = probe_dir_alive(sc4, ss4, b"FWD4_OK!")
+            _, show_sc6_after_fwd = vppctl(product, "show", "product", "skimg2")
+            conn_after_fwd = int(parse_kv(show_sc6_after_fwd)["conn_limited"])
+            require(sc2_fwd_ok == sc2_rev_ok and sc4_fwd_ok == sc4_rev_ok,
+                    f"bidirectional mismatch after shrink 2->1: rev=({sc2_rev_ok},{sc4_rev_ok}) fwd=({sc2_fwd_ok},{sc4_fwd_ok})")
+            fwd_evict_conn_delta = conn_after_fwd - conn_after_sc4_rev
+            require(fwd_evict_conn_delta > 0,
+                    f"evicted flow forward probe did not independently increment conn_limited: {conn_after_sc4_rev} -> {conn_after_fwd}")
 
             # Brand-new connection under rev=6 (max_conns=1, 1 survivor occupying sole slot) MUST be blocked!
             sc5 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1072,8 +1103,9 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             require(sc5_blocked, "new connection bypassed rev=6 shrunk max_conns=1 cap!")
             _, show_sc6_post = vppctl(product, "show", "product", "skimg2")
             conn_lim_shrink_after = int(parse_kv(show_sc6_post)["conn_limited"])
-            require(conn_lim_shrink_after > conn_lim_shrink_before,
-                    f"cap shrink rejection did not increment conn_limited: {conn_lim_shrink_before} -> {conn_lim_shrink_after}")
+            syn_blocked_conn_delta = conn_lim_shrink_after - conn_after_fwd
+            require(syn_blocked_conn_delta > 0,
+                    f"new SYN under rev=6 did not independently increment conn_limited: {conn_after_fwd} -> {conn_lim_shrink_after}")
 
             for sock_x in (sc2, ss2, sc4, ss4):
                 sock_x.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -1146,13 +1178,19 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
                 tx.bind((src_ip, 0))
                 rx_pkts = 0
+                first_rx_t = 0.0
+                last_rx_t = 0.0
                 stop_rx = threading.Event()
                 def rx_loop():
-                    nonlocal rx_pkts
+                    nonlocal rx_pkts, first_rx_t, last_rx_t
                     while not stop_rx.is_set():
                         try:
                             data, _ = rx.recvfrom(4096)
                             if len(data) == payload_len:
+                                now_r = time.monotonic()
+                                if first_rx_t == 0.0:
+                                    first_rx_t = now_r
+                                last_rx_t = now_r
                                 rx_pkts += 1
                         except socket.timeout:
                             if stop_rx.is_set():
@@ -1177,29 +1215,34 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 stop_rx.set()
                 t_rx.join(timeout=2.0)
                 tx.close()
-                return rx_pkts, rx_pkts * ip_len, elapsed, pkt_count * ip_len, t0, t1
+                rx_span = max(last_rx_t - first_rx_t, 1e-6) if first_rx_t > 0.0 else 0.0
+                return rx_pkts, rx_pkts * ip_len, elapsed, pkt_count * ip_len, t0, t1, rx_span
 
             # Wait 0.06s so rev=6's token bucket refills to full 262,144 B burst after TCP smoke.
             time.sleep(0.06)
-            unscoped_rx_pkts, unscoped_ip_bytes, unscoped_elapsed, unscoped_offered, _, _ = run_udp_envelope(listeners[1][1], peer_l, peer_r)
+            unscoped_rx_pkts, unscoped_ip_bytes, unscoped_elapsed, unscoped_offered, _, _, unscoped_rx_span = run_udp_envelope(listeners[1][1], peer_l, peer_r)
             require(unscoped_rx_pkts == 5000,
                     f"unscoped UDP control lost datagrams: {unscoped_rx_pkts}/5000 in {unscoped_elapsed:.6f}s")
 
             _, show_udp_pre = vppctl(product, "show", "product", "skimg2")
             udp_rl_before = int(parse_kv(show_udp_pre)["rate_limited"])
-            scoped_rx_pkts, scoped_ip_bytes, scoped_elapsed, scoped_offered, udp_t0, udp_t1 = run_udp_envelope(listeners[0][1], target_l, target_r)
+            scoped_rx_pkts, scoped_ip_bytes, scoped_elapsed, scoped_offered, udp_t0, udp_t1, scoped_rx_span = run_udp_envelope(listeners[0][1], target_l, target_r)
             _, show_udp_post = vppctl(product, "show", "product", "skimg2")
             kv_udp_post = parse_kv(show_udp_post)
             udp_rl_after = int(kv_udp_post["rate_limited"])
             udp_rl_delta = udp_rl_after - udp_rl_before
-            expected_max_ip_bytes = 262_144.0 + 10_000_000.0 * scoped_elapsed
+            # Use max(tx_elapsed, rx_span) as physical policing interval upper bound (and verify tx vs rx span agree closely)
+            policing_span = max(scoped_elapsed, scoped_rx_span)
+            expected_max_ip_bytes = 262_144.0 + 10_000_000.0 * policing_span
+            require(abs(scoped_elapsed - scoped_rx_span) < 0.03,
+                    f"UDP tx_elapsed ({scoped_elapsed:.6f}s) diverged from rx_span ({scoped_rx_span:.6f}s)")
             require(udp_rl_delta > 0,
                     f"paced scoped UDP probe did not trigger rate_limited: {udp_rl_before} -> {udp_rl_after}")
             require(scoped_rx_pkts + udp_rl_delta == 5000,
                     f"scoped UDP datagram conservation mismatch: rx={scoped_rx_pkts} + rate_limited={udp_rl_delta} != 5000")
             require(int(0.85 * expected_max_ip_bytes) <= scoped_ip_bytes <= int(1.03 * expected_max_ip_bytes),
                     f"scoped UDP accepted bytes outside tight [0.85x, 1.03x] burst+rate*t envelope: "
-                    f"got={scoped_ip_bytes} B expected_max={expected_max_ip_bytes:.1f} B elapsed={scoped_elapsed:.6f}s")
+                    f"got={scoped_ip_bytes} B expected_max={expected_max_ip_bytes:.1f} B tx={scoped_elapsed:.6f}s rx={scoped_rx_span:.6f}s")
             require(scoped_ip_bytes < int(unscoped_ip_bytes * 0.60),
                     f"scoped UDP not throttled relative to unscoped control: scoped={scoped_ip_bytes} vs unscoped={unscoped_ip_bytes}")
 
@@ -1236,6 +1279,13 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 "rev6_shrink_pre_show": show_sc6_pre.strip(),
                 "rev6_shrink_post_show": show_sc6_post.strip(),
                 "shrink_reverse_alive": {"sc2": sc2_rev_ok, "sc4": sc4_rev_ok},
+                "shrink_forward_alive": {"sc2": sc2_fwd_ok, "sc4": sc4_fwd_ok},
+                "shrink_conn_deltas": {
+                    "evicted_reverse": rev_evict_conn_delta,
+                    "evicted_forward": fwd_evict_conn_delta,
+                    "new_syn": syn_blocked_conn_delta,
+                },
+                "udp_rx_span_s": round(scoped_rx_span, 6),
                 "tcp_pre_show": show_tcp_pre.strip(),
                 "tcp_post_show": show_tcp_post.strip(),
                 "udp_pre_show": show_udp_pre.strip(),
