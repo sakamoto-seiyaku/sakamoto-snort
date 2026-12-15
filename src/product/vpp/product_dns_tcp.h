@@ -42,6 +42,8 @@ typedef struct {
     product_l4_policy_position_t position, product_l4_policy_match_result_t *match);
   int (*custom_is_domain_drop) (void *ctx, const product_l4_policy_match_result_t *match);
   void *custom_match_context;
+  /* When non-zero, defer product_dns_remember() until caller commits after final SCOPE gate. */
+  uint8_t defer_remember;
 } product_dns_tcp_input_t;
 
 typedef struct {
@@ -50,7 +52,8 @@ typedef struct {
   product_l4_policy_status_t status;
   uint64_t message_sequence;
   uint32_t sequence;
-  uint8_t stage, continuation;
+  uint8_t stage, continuation, needs_remember;
+  product_dns_identity_t remember_identity;
   const uint8_t *wire; /* this message's DNS bytes, borrowed for the observer call only */
   size_t wire_length;
 } product_dns_tcp_event_t;
@@ -76,4 +79,7 @@ void product_dns_tcp_transport_bound (product_dns_tcp_owner_t *, uint64_t genera
   uint64_t session, uint64_t epoch, uint32_t context, int known);
 void product_dns_tcp_process (product_dns_tcp_owner_t *, product_dns_owner_t *,
   const product_dns_tcp_input_t *, product_dns_tcp_observer_t, void *);
+void product_dns_tcp_record_correlation (product_dns_tcp_owner_t *,
+  uint64_t generation, uint64_t incarnation, uint64_t message_sequence,
+  product_dns_correlation_t correlation);
 #endif

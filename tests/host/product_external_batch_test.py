@@ -98,9 +98,11 @@ typedef struct {
   vlib_main_t *vlib_main;
   u64 generation, trace_packets, trace_limit;
   u8 vpn_multi_queue;
+  u8 window_credit;
   u32 enabled, accepting, lifecycle_buffers, lifecycle_obligations, owner_count;
   product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
+  int skimg2_slot;
   u32 lifecycle_handoffs, lifecycle_completion_frames, flow_capacity;
   u32 policy_hold_next_us[4], l4_policy_bank_readers[2], l4_policy_banks[2];
   u32 l4_policy_active_bank, policy_publish_sequence, l4_policy_view_active;
@@ -110,6 +112,16 @@ typedef struct {
   product_dns_assoc_t *dns_assoc[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
+static int skimg2_allow_lease_last = -1;
+static void product_skimg2_slot_set_allow_lease(int *slot, int allow) {
+  assert(slot == &product_packet_graph_main.skimg2_slot);
+  skimg2_allow_lease_last = allow;
+}
+#if TEST_BATCH
+static u8 product_window_credit_enabled(product_adapter_obligation_kind_t kind) {
+  return kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? 1U : 0U;
+}
+#endif
 static unsigned dns_stops, tcp_stops;
 static u64 product_packet_event_clock_ns(void) { static u64 tick; return ++tick; }
 static u32 product_packet_graph_worker_count(void) { return product_packet_graph_main.owner_count; }

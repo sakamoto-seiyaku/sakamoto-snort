@@ -288,7 +288,6 @@ typedef struct
   const char *domain_name;
   u16 domain_name_len;
   const product_skimg2_handle_t *skimg2;
-  u32 *skimg2_scope_idx_out;
   const product_dns_response_t *dns_response;
   product_dns_assoc_admission_t assoc; /* admission of this packet's allowed answer */
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -300,6 +299,9 @@ typedef struct
 {
   u64 incarnation;
   product_skimg2_scope_binding_t binding;
+  u32 scope_id;
+  u8 over_cap_evict;
+  u8 pad[3];
 } product_flow_scope_slot_t;
 
 typedef struct
@@ -452,6 +454,7 @@ typedef struct
   u64 skimg2_scope_rate_limited;
   u64 skimg2_scope_quota_exceeded;
   u64 skimg2_scope_conn_limited;
+  u64 skimg2_scope_errors;
   u32 l4_last_match_uid_known;
   u32 l4_last_match_device_direction;
   u32 l4_last_match_action;
@@ -3508,10 +3511,40 @@ failed:
 }
 
 static void
+product_packet_graph_skimg2_release_all_bindings (product_packet_graph_main_t *graph)
+{
+  if (!graph)
+    return;
+  const product_skimg2_handle_t *cur =
+    __atomic_load_n (&graph->skimg2_slot.current, __ATOMIC_ACQUIRE);
+  u64 now_ns = cur ? product_skimg2_monotonic_ns () : 0;
+  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+    {
+      if (graph->flow_scopes[w])
+        {
+          if (cur)
+            {
+              for (u32 s = 0; s < graph->flow_capacity; ++s)
+                {
+                  if (graph->flow_scopes[w][s].binding.active)
+                    product_skimg2_scope_close (cur, &graph->flow_scopes[w][s].binding);
+                }
+            }
+          clib_memset (graph->flow_scopes[w], 0,
+                       (size_t) graph->flow_capacity * sizeof (product_flow_scope_slot_t));
+        }
+      if (cur)
+        product_skimg2_scope_release_worker_leases (cur, w, now_ns);
+    }
+}
+
+static void
 product_packet_graph_flow_pools_abort (product_packet_graph_main_t *graph)
 {
   product_observation_unbind ();
   product_flow_end_unbind ();
+  product_packet_graph_skimg2_release_all_bindings (graph);
+  (void) product_skimg2_slot_reset_scopes (&graph->skimg2_slot);
   for (u32 worker = 0; worker < product_packet_graph_worker_count (); worker++)
     {
       product_flow_runtime_destroy (graph->flow_pools[worker]);
@@ -3534,15 +3567,13 @@ product_packet_graph_flow_pools_flush (product_packet_graph_main_t *graph)
   if (graph == 0
       || clib_atomic_load_acq_n (&graph->flow_pools_initialized) == 0)
     return;
+  product_packet_graph_skimg2_release_all_bindings (graph);
+  (void) product_skimg2_slot_reset_scopes (&graph->skimg2_slot);
   for (worker = 0; worker < product_packet_graph_worker_count (); worker++)
     {
       if (PREDICT_FALSE (product_flow_runtime_flush (graph->flow_pools[worker]) !=
                         PRODUCT_FLOW_ENTRY_STATUS_OK))
         clib_panic ("FlowRuntime flush attempted before END graph drain");
-      if (graph->flow_scopes[worker])
-        clib_memset (graph->flow_scopes[worker], 0,
-                     (size_t) graph->flow_capacity * sizeof (product_flow_scope_slot_t));
-
     }
   clib_atomic_store_rel_n (&graph->flow_active_policy_revision, 0);
   clib_atomic_store_rel_n (&graph->flow_active_snapshot_hash, 0);
@@ -4158,9 +4189,9 @@ product_packet_graph_skimg2_evaluate (
   if (sk_res.shadow_count)
     clib_atomic_fetch_add_relax (&graph->skimg2_shadows, sk_res.shadow_count);
 
-  if (snapshot->skimg2_scope_idx_out)
-    *snapshot->skimg2_scope_idx_out = SKIMG2_NO_SCOPE;
   match->candidate_count = product_skimg2_rule_count (snapshot->skimg2) ? 1 : 0;
+  match->skimg2_scope_id = 0;
+  match->skimg2_deferred_to_post = sk_res.deferred_to_post ? 1 : 0;
   if (sk_res.matched && !sk_res.deferred_to_post)
     {
       u8 act = (sk_res.action.access == SKIMG2_ACCESS_DROP
@@ -4179,9 +4210,8 @@ product_packet_graph_skimg2_evaluate (
       clib_atomic_fetch_add_relax (&graph->skimg2_matches, 1);
       if (act == PRODUCT_L4_POLICY_ACTION_DROP)
         clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
-      else if (snapshot->skimg2_scope_idx_out && sk_res.action.scope_id != 0)
-        *snapshot->skimg2_scope_idx_out =
-          product_skimg2_scope_find (snapshot->skimg2, sk_res.action.scope_id);
+      else if (sk_res.action.scope_id != 0)
+        match->skimg2_scope_id = sk_res.action.scope_id;
     }
   else if (!sk_res.deferred_to_post
            && snapshot->position != PRODUCT_L4_POLICY_POSITION_PRE
@@ -4202,9 +4232,8 @@ product_packet_graph_skimg2_evaluate (
       match->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
       if (!sk_res.deferred_to_post
           && snapshot->position != PRODUCT_L4_POLICY_POSITION_PRE
-          && snapshot->skimg2_scope_idx_out && sk_res.action.scope_id != 0)
-        *snapshot->skimg2_scope_idx_out =
-          product_skimg2_scope_find (snapshot->skimg2, sk_res.action.scope_id);
+          && sk_res.action.scope_id != 0)
+        match->skimg2_scope_id = sk_res.action.scope_id;
     }
   return PRODUCT_L4_POLICY_STATUS_OK;
 }
@@ -4299,12 +4328,12 @@ product_packet_graph_skimg2_dns_response_evaluate (
     }
 
   result->candidate_count = product_skimg2_rule_count (snapshot->skimg2) ? 1 : 0;
+  result->skimg2_scope_id = 0;
+  result->skimg2_deferred_to_post = any_deferred ? 1 : 0;
   /* At PRE, if any candidate name deferred a higher-priority rule to POST
    * (e.g. awaiting CT/Flow facts), do not commit a lower-priority explicit
    * match from another candidate name; defer the whole response to POST so
    * all candidates compete by global minimum winner_rank once facts are ready. */
-  if (snapshot->skimg2_scope_idx_out)
-    *snapshot->skimg2_scope_idx_out = SKIMG2_NO_SCOPE;
   if (snapshot->position == PRODUCT_L4_POLICY_POSITION_PRE && any_deferred)
     {
       result->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
@@ -4329,9 +4358,8 @@ product_packet_graph_skimg2_dns_response_evaluate (
       clib_atomic_fetch_add_relax (&graph->skimg2_matches, 1);
       if (act == PRODUCT_L4_POLICY_ACTION_DROP)
         clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
-      else if (snapshot->skimg2_scope_idx_out && best_explicit.action.scope_id != 0)
-        *snapshot->skimg2_scope_idx_out =
-          product_skimg2_scope_find (snapshot->skimg2, best_explicit.action.scope_id);
+      else if (best_explicit.action.scope_id != 0)
+        result->skimg2_scope_id = best_explicit.action.scope_id;
     }
   else if (!any_deferred
            && snapshot->position != PRODUCT_L4_POLICY_POSITION_PRE
@@ -4352,9 +4380,8 @@ product_packet_graph_skimg2_dns_response_evaluate (
       result->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
       if (!any_deferred
           && snapshot->position != PRODUCT_L4_POLICY_POSITION_PRE
-          && snapshot->skimg2_scope_idx_out && last_res.action.scope_id != 0)
-        *snapshot->skimg2_scope_idx_out =
-          product_skimg2_scope_find (snapshot->skimg2, last_res.action.scope_id);
+          && last_res.action.scope_id != 0)
+        result->skimg2_scope_id = last_res.action.scope_id;
     }
   return PRODUCT_L4_POLICY_STATUS_OK;
 }
@@ -4985,14 +5012,17 @@ product_packet_graph_record_policy_stage (
 }
 
 static product_packet_result_t
-product_packet_graph_policy_stage_snapshot (
+product_packet_graph_policy_stage_snapshot_ex (
   product_packet_lease_t *lease, product_packet_graph_policy_evaluation_t *evaluation,
   const product_policy_snapshot_t *snapshot,
-  const product_l4_policy_match_result_t *early_winner)
+  const product_l4_policy_match_result_t *early_winner,
+  int defer_publish, u32 *scope_id_out, int *publish_pending_out)
 {
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   product_l4_policy_match_result_t matched_view;
   product_packet_result_t result;
+  if (scope_id_out) *scope_id_out = 0;
+  if (publish_pending_out) *publish_pending_out = 0;
   clib_memset (evaluation, 0, sizeof (*evaluation));
   evaluation->generation = snapshot->identity.generation;
   evaluation->revision = snapshot->identity.revision;
@@ -5093,9 +5123,26 @@ product_packet_graph_policy_stage_snapshot (
         graph, evaluation->generation, evaluation->revision,
         evaluation->snapshot_hash, snapshot->bank->view.rule_count, &matched_view, lease);
     }
+  if (scope_id_out)
+    *scope_id_out = matched_view.skimg2_scope_id;
+  if (defer_publish)
+    {
+      if (publish_pending_out) *publish_pending_out = 1;
+      return PRODUCT_PACKET_OK;
+    }
   clib_atomic_fetch_add_relax (&graph->policy_stage_pass_next, 1);
   product_packet_graph_record_policy_stage (graph, evaluation);
   return PRODUCT_PACKET_OK;
+}
+
+static product_packet_result_t
+product_packet_graph_policy_stage_snapshot (
+  product_packet_lease_t *lease, product_packet_graph_policy_evaluation_t *evaluation,
+  const product_policy_snapshot_t *snapshot,
+  const product_l4_policy_match_result_t *early_winner)
+{
+  return product_packet_graph_policy_stage_snapshot_ex (
+    lease, evaluation, snapshot, early_winner, 0, NULL, NULL);
 }
 
 product_packet_result_t
@@ -5373,6 +5420,14 @@ product_packet_graph_dns_record (
     }
 }
 
+#define PRODUCT_DNS_TCP_MAX_PACKET_SCOPES 16U
+
+typedef struct {
+  product_dns_tcp_event_t event;
+  u8 *wire_copy;
+  size_t wire_len;
+} product_dns_tcp_deferred_t;
+
 typedef struct {
   int dns_endpoint, complete, flow_observed, pending_valid;
   vlib_main_t *vm;
@@ -5383,6 +5438,14 @@ typedef struct {
   product_l4_policy_status_t status;
   product_dns_tcp_event_t pending;
   u32 buffer_index;
+  u8 defer_commit;
+  u8 scope_overflow;
+  u8 deferred_oom;
+  u32 scope_id_count;
+  u32 scope_ids[PRODUCT_DNS_TCP_MAX_PACKET_SCOPES];
+  product_dns_tcp_deferred_t *deferred;
+  u32 deferred_count;
+  u32 deferred_cap;
 } product_dns_tcp_graph_t;
 
 #include "product_root_dns_adapter.inc"
@@ -5460,37 +5523,85 @@ product_packet_graph_dns_tcp_skimg2_is_domain_drop (
 }
 
 static void
+product_packet_graph_dns_tcp_add_scope (product_dns_tcp_graph_t *context, u32 scope_id)
+{
+  if (!scope_id) return;
+  for (u32 i = 0; i < context->scope_id_count; ++i)
+    if (context->scope_ids[i] == scope_id)
+      return;
+  if (context->scope_id_count < PRODUCT_DNS_TCP_MAX_PACKET_SCOPES)
+    context->scope_ids[context->scope_id_count++] = scope_id;
+  else
+    context->scope_overflow = 1;
+}
+
+static void
 product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t *event)
 {
   product_dns_tcp_graph_t *context = opaque;
   /* Every known frame, including a malformed DNS body, already ran the
    * synchronous PRE/Flow/POST policy seam and has its own message identity.
-   * Publish it now rather than overwriting an earlier frame in this packet.
-   * Byte-level pending/gap coverage still uses the final generic packet verdict. */
+   * Byte-level pending/gap coverage still uses the final generic packet verdict
+   * and never pollutes the winning complete-frame match or scope list. */
   if (event->facts.question.coverage != PRODUCT_DNS_QUERY_COMPLETE && !event->message_sequence)
     { context->pending = *event; context->pending_valid = 1; return; }
   const product_l4_policy_match_result_t *match = &event->match;
   product_l4_policy_status_t status = event->status;
-  const product_policy_snapshot_t *snapshot = context->snapshot;
-  product_packet_graph_policy_evaluation_t evaluation = {
-    .generation = snapshot->identity.generation,
-    .revision = snapshot->identity.revision, .snapshot_hash = snapshot->identity.snapshot_hash,
-    .stage = PRODUCT_PACKET_GRAPH_POLICY_STAGE_L4,
-    .verdict = match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
-      ? PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP : PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT,
-    .matched = match->evaluation, .rule_id = match->rule_id, .rule_index = match->rule_index,
-    .declared_action = match->action, .actual_action = match->actual_action,
-    .mode = match->mode, .reason_id = match->reason_id,
-    .terminal_preserved = status != PRODUCT_L4_POLICY_STATUS_OK,
-  };
-  product_policy_snapshot_t recorded = *snapshot;
-  memset (&recorded.assoc, 0, sizeof (recorded.assoc));
-  if (event->stage == 2)
-    product_packet_graph_dns_associate (context->vm, context->lease, &event->facts,
-      event->wire, event->wire_length, &evaluation, &recorded.assoc);
-  product_packet_graph_dns_record (context->vm, context->lease, &recorded,
-    &event->facts.question, event->stage == 2 ? &event->facts : NULL,
-    event->facts.correlation, &evaluation, &context->flow);
+  if (context->defer_commit)
+    {
+      if (context->deferred_count == context->deferred_cap)
+        {
+          u32 ncap = context->deferred_cap ? context->deferred_cap * 2U : 4U;
+          product_dns_tcp_deferred_t *arr = realloc (
+            context->deferred, (size_t) ncap * sizeof (*arr));
+          if (!arr)
+            { context->deferred_oom = 1; }
+          else
+            { context->deferred = arr; context->deferred_cap = ncap; }
+        }
+      if (!context->deferred_oom)
+        {
+          product_dns_tcp_deferred_t *slot = &context->deferred[context->deferred_count++];
+          memset (slot, 0, sizeof (*slot));
+          slot->event = *event;
+          slot->event.wire = NULL;
+          slot->event.wire_length = 0;
+          if (event->stage == 2 && event->wire && event->wire_length)
+            {
+              slot->wire_copy = malloc (event->wire_length);
+              if (slot->wire_copy)
+                {
+                  memcpy (slot->wire_copy, event->wire, event->wire_length);
+                  slot->wire_len = event->wire_length;
+                }
+              else
+                context->deferred_oom = 1;
+            }
+        }
+    }
+  else
+    {
+      const product_policy_snapshot_t *snapshot = context->snapshot;
+      product_packet_graph_policy_evaluation_t evaluation = {
+        .generation = snapshot->identity.generation,
+        .revision = snapshot->identity.revision, .snapshot_hash = snapshot->identity.snapshot_hash,
+        .stage = PRODUCT_PACKET_GRAPH_POLICY_STAGE_L4,
+        .verdict = match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
+          ? PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP : PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT,
+        .matched = match->evaluation, .rule_id = match->rule_id, .rule_index = match->rule_index,
+        .declared_action = match->action, .actual_action = match->actual_action,
+        .mode = match->mode, .reason_id = match->reason_id,
+        .terminal_preserved = status != PRODUCT_L4_POLICY_STATUS_OK,
+      };
+      product_policy_snapshot_t recorded = *snapshot;
+      memset (&recorded.assoc, 0, sizeof (recorded.assoc));
+      if (event->stage == 2)
+        product_packet_graph_dns_associate (context->vm, context->lease, &event->facts,
+          event->wire, event->wire_length, &evaluation, &recorded.assoc);
+      product_packet_graph_dns_record (context->vm, context->lease, &recorded,
+        &event->facts.question, event->stage == 2 ? &event->facts : NULL,
+        event->facts.correlation, &evaluation, &context->flow);
+    }
   /* A retained ALLOW only releases its DNS flow restriction. Independently
    * applicable rules still evaluate this actual packet's direction and tuple.
    * Every complete frame has its own whole-rule winner; the first rejecting
@@ -5498,10 +5609,89 @@ product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t
   if ((!event->continuation && event->facts.question.coverage == PRODUCT_DNS_QUERY_COMPLETE)
       || (event->continuation && match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP))
     {
+      if (!event->continuation && status == PRODUCT_L4_POLICY_STATUS_OK
+          && match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP
+          && match->skimg2_scope_id != 0)
+        product_packet_graph_dns_tcp_add_scope (context, match->skimg2_scope_id);
       if (!context->complete || context->match.actual_action != PRODUCT_L4_POLICY_ACTION_DROP)
         { context->match = *match; context->status = status; }
       context->complete = 1;
     }
+}
+
+static void
+product_packet_graph_dns_tcp_commit (
+  vlib_main_t *vm, product_packet_lease_t *lease,
+  const product_policy_snapshot_t *snapshot,
+  const product_packet_graph_policy_evaluation_t *packet_eval,
+  const product_flow_entry_observation_t *observation,
+  product_dns_tcp_graph_t *context)
+{
+  if (!context || !context->deferred)
+    return;
+  int packet_allowed = !packet_eval->terminal_preserved
+    && packet_eval->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
+    && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE;
+  unsigned owner = vlib_get_worker_index (vm->thread_index);
+  for (u32 i = 0; i < context->deferred_count; ++i)
+    {
+      product_dns_tcp_deferred_t *d = &context->deferred[i];
+      product_dns_tcp_event_t *ev = &d->event;
+      const product_l4_policy_match_result_t *match = &ev->match;
+      int frame_allowed = packet_allowed
+        && ev->status == PRODUCT_L4_POLICY_STATUS_OK
+        && match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP;
+      if (frame_allowed && ev->needs_remember)
+        {
+          product_dns_identity_t id = ev->remember_identity;
+          if (!id.incarnation && observation->entry)
+            id.incarnation = observation->entry->incarnation;
+          product_dns_policy_identity_t policy = {
+            snapshot->identity.generation, snapshot->identity.revision,
+            snapshot->identity.snapshot_hash,
+            match->evaluation ? match->rule_id : 0
+          };
+          ev->facts.correlation = product_dns_remember (
+            &product_packet_graph_main.dns_requests[owner],
+            &ev->facts.question, &id, lease->origin_obligation_id, &policy);
+          product_dns_tcp_record_correlation (
+            &product_packet_graph_main.dns_tcp[owner],
+            snapshot->identity.generation, id.incarnation,
+            ev->message_sequence, ev->facts.correlation);
+        }
+      product_packet_graph_policy_evaluation_t evaluation = {
+        .generation = snapshot->identity.generation,
+        .revision = snapshot->identity.revision,
+        .snapshot_hash = snapshot->identity.snapshot_hash,
+        .stage = PRODUCT_PACKET_GRAPH_POLICY_STAGE_L4,
+        .verdict = frame_allowed
+          ? PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
+          : PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP,
+        .matched = match->evaluation,
+        .rule_id = match->rule_id,
+        .rule_index = match->rule_index,
+        .declared_action = match->evaluation ? match->action : PRODUCT_L4_POLICY_ACTION_ALLOW,
+        .actual_action = frame_allowed
+          ? (match->evaluation ? match->actual_action : PRODUCT_L4_POLICY_ACTION_ALLOW)
+          : PRODUCT_L4_POLICY_ACTION_DROP,
+        .mode = match->mode,
+        .reason_id = match->reason_id,
+        .terminal_preserved = ev->status != PRODUCT_L4_POLICY_STATUS_OK,
+      };
+      product_policy_snapshot_t recorded = *snapshot;
+      memset (&recorded.assoc, 0, sizeof (recorded.assoc));
+      if (frame_allowed && ev->stage == 2 && d->wire_copy && d->wire_len)
+        product_packet_graph_dns_associate (vm, lease, &ev->facts,
+          d->wire_copy, d->wire_len, &evaluation, &recorded.assoc);
+      product_packet_graph_dns_record (vm, lease, &recorded,
+        &ev->facts.question, ev->stage == 2 ? &ev->facts : NULL,
+        ev->facts.correlation, &evaluation, observation->entry ? observation : &context->flow);
+      free (d->wire_copy);
+    }
+  free (context->deferred);
+  context->deferred = NULL;
+  context->deferred_count = 0;
+  context->deferred_cap = 0;
 }
 
 static void
@@ -5512,7 +5702,7 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   /* The caller reads match/status, flow and pending only under their
    * respective publication flags. Proxy capture still needs the endpoint
    * even when the original-stream observer is ineligible. */
-  context->complete = context->flow_observed = context->pending_valid = 0;
+  clib_memset (context, 0, sizeof (*context));
   context->dns_endpoint = lease->facts.protocol == 6 &&
     ((lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT && lease->facts.destination_port == 53) ||
      (lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT && lease->facts.source_port == 53));
@@ -5573,6 +5763,7 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
   const product_l4_policy_view_t *view = &snapshot->bank->view;
   if (snapshot->bank->generation != product_packet_graph_main.generation)
     { product_l4_policy_init (&empty); view = &empty; }
+  context->defer_commit = (snapshot->skimg2 && product_skimg2_scope_count (snapshot->skimg2) > 0) ? 1 : 0;
   product_dns_tcp_input_t input = {
     .context = dns, .identity = identity,
     .policy = {snapshot->identity.generation, snapshot->identity.revision, snapshot->identity.snapshot_hash, 0},
@@ -5583,6 +5774,7 @@ product_packet_graph_dns_tcp_prepare (vlib_main_t *vm, u32 buffer_index,
     .custom_match = snapshot->skimg2 ? product_packet_graph_dns_tcp_skimg2_match : NULL,
     .custom_is_domain_drop = snapshot->skimg2 ? product_packet_graph_dns_tcp_skimg2_is_domain_drop : NULL,
     .custom_match_context = (void *) snapshot,
+    .defer_remember = context->defer_commit,
   };
   product_packet_graph_main.dns_tcp[owner].external_bytes = root_dns_tcp_other_bytes (owner);
   product_dns_tcp_process (&product_packet_graph_main.dns_tcp[owner],
@@ -5820,98 +6012,214 @@ product_packet_graph_skimg2_flow_end (vlib_main_t *vm, uint32_t slot,
         }
     }
   fs->incarnation = 0;
+  fs->scope_id = 0;
+  fs->over_cap_evict = 0;
   clib_memset (&fs->binding, 0, sizeof (fs->binding));
 }
 
+static int
+product_packet_graph_skimg2_force_drop (product_packet_lease_t *lease)
+{
+  if (!lease || lease->settled)
+    return 0;
+  if (lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE)
+    return product_packet_set_terminal (lease, PRODUCT_PACKET_INTENT_DROP_RUNTIME)
+           == PRODUCT_PACKET_OK;
+  if (lease->terminal_intent == PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS
+      && lease->processing_bypass_reason == PRODUCT_PACKET_BYPASS_FLOW_CAPACITY)
+    {
+      lease->terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+      lease->processing_bypass_reason = 0;
+      return 1;
+    }
+  return 0;
+}
+
 static void
+product_packet_graph_skimg2_record_scope_drop (
+  product_packet_graph_main_t *graph, product_packet_lease_t *lease,
+  product_packet_graph_policy_evaluation_t *evaluation,
+  sk_scope_result_t res, int is_conn)
+{
+  if (!product_packet_graph_skimg2_force_drop (lease))
+    return;
+  lease->runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4;
+  evaluation->terminal_preserved = 0;
+  evaluation->verdict = PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP;
+  if (!evaluation->matched)
+    evaluation->declared_action = PRODUCT_L4_POLICY_ACTION_ALLOW;
+  evaluation->actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+  if (res == SK_SCOPE_RETIRED || res == SK_SCOPE_INVALID)
+    clib_atomic_fetch_add_relax (&graph->skimg2_scope_errors, 1);
+  else if (is_conn)
+    clib_atomic_fetch_add_relax (&graph->skimg2_scope_conn_limited, 1);
+  else if (res == SK_SCOPE_QUOTA_EXCEEDED)
+    clib_atomic_fetch_add_relax (&graph->skimg2_scope_quota_exceeded, 1);
+  else
+    clib_atomic_fetch_add_relax (&graph->skimg2_scope_rate_limited, 1);
+  clib_atomic_fetch_add_relax (&graph->policy_stage_drops, 1);
+}
+
+static int
+product_packet_graph_skimg2_is_orig_direction (
+  const product_packet_lease_t *lease,
+  const product_flow_entry_observation_t *observation)
+{
+  if (!observation || !observation->entry)
+    return 1;
+  if (observation->tracker.facts.direction == PRODUCT_FLOW_DIRECTION_ORIG)
+    return 1;
+  if (observation->tracker.facts.direction == PRODUCT_FLOW_DIRECTION_REPLY)
+    return 0;
+  return lease->platform.direction == observation->entry->flow_origin_device_direction;
+}
+
+static void
+product_packet_graph_skimg2_release_slot_binding (
+  const product_skimg2_handle_t *h, product_flow_scope_slot_t *fs)
+{
+  if (!fs)
+    return;
+  if (fs->binding.active)
+    product_skimg2_scope_close (h, &fs->binding);
+  fs->scope_id = 0;
+  fs->over_cap_evict = 0;
+}
+
+/* Enforces one non-zero SKIMG002 scope_id (connection cap + byte rate/burst/quota).
+ * Uses provisional connection open so byte rejection rolls back any newly opened
+ * connection slot (and unlinks a newly created flow). Defers TCP FIN_WAIT/CLOSED
+ * terminal release until byte admission succeeds so a rate-dropped FIN/RST cannot
+ * prematurely free an active connection slot. Returns 1 on ALLOW, 0 on DROP. */
+static int
 product_packet_graph_skimg2_enforce_scope (
   vlib_main_t *vm, product_packet_graph_main_t *graph,
   product_packet_lease_t *lease, const product_policy_snapshot_t *snapshot,
   product_packet_graph_policy_evaluation_t *evaluation,
-  product_flow_entry_observation_t *observation, u32 scope_idx)
+  product_flow_entry_observation_t *observation, u32 scope_id,
+  int *tcp_terminal_release_out)
 {
-  if (!snapshot->skimg2 || scope_idx == SKIMG2_NO_SCOPE)
-    return;
+  if (!snapshot->skimg2 || scope_id == 0)
+    return 1;
+  u32 scope_idx = product_skimg2_scope_find (snapshot->skimg2, scope_id);
+  if (scope_idx >= product_skimg2_scope_count (snapshot->skimg2))
+    {
+      product_packet_graph_skimg2_record_scope_drop (
+        graph, lease, evaluation, SK_SCOPE_INVALID, 0);
+      return 0;
+    }
+
   u32 owner = (vm && vm->thread_index > 0)
     ? vlib_get_worker_index (vm->thread_index) : SKIMG2_MAX_WORKERS;
+  u32 max_conns = product_skimg2_scope_max_conns (snapshot->skimg2, scope_idx);
+  int have_slot = observation && observation->entry && owner < PRODUCT_GRAPH_WORKERS
+    && graph->flow_scopes[owner] && observation->slot < graph->flow_capacity;
+  int tcp_terminal = have_slot && observation->entry->key.protocol == 6
+    && (observation->entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_CLOSED
+        || observation->entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_FIN_WAIT);
+  product_flow_scope_slot_t *fs = have_slot
+    ? &graph->flow_scopes[owner][observation->slot] : NULL;
+  u64 inc = have_slot ? observation->entry->incarnation : 0;
 
-  /* 1. Concurrent connection admission (max_connections) bound to flow slot.
-   *    TCP flows in terminal CLOSED/FIN_WAIT state release their slot and never
-   *    re-acquire one on trailing RST/FIN packets. */
-  if (observation && observation->entry && owner < PRODUCT_GRAPH_WORKERS
-      && graph->flow_scopes[owner] && observation->slot < graph->flow_capacity)
+  if (have_slot && fs->incarnation != inc)
     {
-      int tcp_terminal = observation->entry->key.protocol == 6
-        && (observation->entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_CLOSED
-            || observation->entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_FIN_WAIT);
-      product_flow_scope_slot_t *fs = &graph->flow_scopes[owner][observation->slot];
-      u64 inc = observation->entry->incarnation;
-      if (fs->incarnation != inc)
+      if (fs->binding.active)
+        product_skimg2_scope_close (snapshot->skimg2, &fs->binding);
+      clib_memset (fs, 0, sizeof (*fs));
+      fs->incarnation = inc;
+    }
+
+  /* 1. Provisional concurrent connection admission (max_connections). */
+  product_skimg2_scope_binding_t provisional = {0};
+  int opened_provisional = 0;
+  int commit_slot_binding = 0;
+
+  if (tcp_terminal)
+    {
+      if (fs->binding.active && tcp_terminal_release_out)
+        *tcp_terminal_release_out = 1;
+    }
+  else if (max_conns > 0)
+    {
+      if (!have_slot)
         {
-          if (fs->binding.active)
-            product_skimg2_scope_close (snapshot->skimg2, &fs->binding);
-          clib_memset (fs, 0, sizeof (*fs));
-          fs->incarnation = inc;
+          /* Flow pool full or no owner flow slot: fail closed for connection-capped scopes. */
+          product_packet_graph_skimg2_record_scope_drop (
+            graph, lease, evaluation, SK_SCOPE_QUOTA_EXCEEDED, 1);
+          return 0;
         }
-      if (tcp_terminal)
+      int already_bound = fs->binding.active && !fs->over_cap_evict
+        && fs->binding.slot_id == product_skimg2_slot_id (snapshot->skimg2)
+        && fs->binding.epoch == product_skimg2_epoch (snapshot->skimg2)
+        && fs->binding.scope_idx == scope_idx;
+      if (!already_bound)
         {
-          if (fs->binding.active)
-            product_skimg2_scope_close (snapshot->skimg2, &fs->binding);
-        }
-      else
-        {
-          int already_bound = fs->binding.active
-            && fs->binding.slot_id == product_skimg2_slot_id (snapshot->skimg2)
-            && fs->binding.epoch == product_skimg2_epoch (snapshot->skimg2)
-            && fs->binding.scope_idx == scope_idx;
-          if (!already_bound)
+          sk_scope_result_t ores = product_skimg2_scope_open (
+            snapshot->skimg2, scope_idx, &provisional);
+          if (ores != SK_SCOPE_ALLOW)
             {
-              if (fs->binding.active)
-                product_skimg2_scope_close (snapshot->skimg2, &fs->binding);
-              sk_scope_result_t ores = product_skimg2_scope_open (
-                snapshot->skimg2, scope_idx, &fs->binding);
-              if (ores != SK_SCOPE_ALLOW)
+              product_packet_graph_skimg2_record_scope_drop (
+                graph, lease, evaluation, ores, 1);
+              if (observation->created && graph->flow_pools[owner])
                 {
-                  if (product_packet_set_terminal (lease, PRODUCT_PACKET_INTENT_DROP_RUNTIME)
-                      == PRODUCT_PACKET_OK)
-                    {
-                      lease->runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4;
-                      evaluation->verdict = PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP;
-                      clib_atomic_fetch_add_relax (&graph->skimg2_scope_conn_limited, 1);
-                      clib_atomic_fetch_add_relax (&graph->policy_stage_drops, 1);
-                    }
-                  if (observation->created && graph->flow_pools[owner])
-                    {
-                      (void) product_flow_runtime_close (
-                        graph->flow_pools[owner], observation->slot,
-                        snapshot->identity.generation, inc, PRODUCT_FLOW_END_CLOSED);
-                      observation->entry = NULL;
-                    }
-                  return;
+                  (void) product_flow_runtime_close (
+                    graph->flow_pools[owner], observation->slot,
+                    snapshot->identity.generation, inc, PRODUCT_FLOW_END_CLOSED);
+                  observation->entry = NULL;
                 }
+              return 0;
             }
+          opened_provisional = 1;
+          commit_slot_binding = 1;
         }
     }
 
-  /* 2. Packet byte rate/burst/quota policing on pinned epoch clock. */
+  /* 2. Whole-packet byte rate/burst/quota admission on pinned epoch clock. */
   u64 now_ns = (owner < PRODUCT_GRAPH_WORKERS && graph->skimg2_worker_frame_now_ns[owner])
     ? graph->skimg2_worker_frame_now_ns[owner] : product_skimg2_monotonic_ns ();
   sk_scope_result_t ares = product_skimg2_scope_admit (
     snapshot->skimg2, scope_idx, owner, now_ns, lease->facts.packet_length);
   if (ares != SK_SCOPE_ALLOW)
     {
-      if (product_packet_set_terminal (lease, PRODUCT_PACKET_INTENT_DROP_RUNTIME)
-          == PRODUCT_PACKET_OK)
+      if (opened_provisional && provisional.active)
+        product_skimg2_scope_close (snapshot->skimg2, &provisional);
+      if (have_slot && observation->created && graph->flow_pools[owner])
         {
-          lease->runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4;
-          evaluation->verdict = PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP;
-          if (ares == SK_SCOPE_QUOTA_EXCEEDED)
-            clib_atomic_fetch_add_relax (&graph->skimg2_scope_quota_exceeded, 1);
-          else
-            clib_atomic_fetch_add_relax (&graph->skimg2_scope_rate_limited, 1);
-          clib_atomic_fetch_add_relax (&graph->policy_stage_drops, 1);
+          product_packet_graph_skimg2_release_slot_binding (snapshot->skimg2, fs);
+          fs->incarnation = 0;
+          (void) product_flow_runtime_close (
+            graph->flow_pools[owner], observation->slot,
+            snapshot->identity.generation, inc, PRODUCT_FLOW_END_CLOSED);
+          observation->entry = NULL;
+        }
+      product_packet_graph_skimg2_record_scope_drop (
+        graph, lease, evaluation, ares, 0);
+      return 0;
+    }
+
+  /* 3. Commit provisional connection binding or reconcile scope transition. */
+  if (have_slot && !tcp_terminal)
+    {
+      if (commit_slot_binding)
+        {
+          if (fs->binding.active)
+            product_skimg2_scope_close (snapshot->skimg2, &fs->binding);
+          fs->binding = provisional;
+          fs->scope_id = scope_id;
+          fs->over_cap_evict = 0;
+        }
+      else if (max_conns == 0 && fs->binding.active
+               && product_packet_graph_skimg2_is_orig_direction (lease, observation))
+        {
+          product_packet_graph_skimg2_release_slot_binding (snapshot->skimg2, fs);
+          fs->scope_id = scope_id;
+        }
+      else if (max_conns == 0 && !fs->binding.active)
+        {
+          fs->scope_id = scope_id;
         }
     }
+  return 1;
 }
 
 static product_packet_result_t
@@ -5937,9 +6245,7 @@ product_packet_graph_policy_on_owner (
 #else
   product_policy_snapshot_acquire (graph, &snapshot);
 #endif
-  u32 skimg2_scope_idx = SKIMG2_NO_SCOPE;
   snapshot.skimg2 = frame_skimg2;
-  snapshot.skimg2_scope_idx_out = &skimg2_scope_idx;
   snapshot.domain_name = NULL;
   snapshot.domain_name_len = 0;
   if (frame_skimg2)
@@ -6049,37 +6355,131 @@ product_packet_graph_policy_on_owner (
       snapshot.position = PRODUCT_L4_POLICY_POSITION_POST;
       http_decided = product_packet_graph_http_targets (vm, buffer_index, lease, &snapshot, &observation, &http_verdict);
     }
-  product_packet_result_t result = product_packet_graph_policy_stage_snapshot (
+  u32 policy_scope_id = 0;
+  int policy_publish_pending = 0;
+  product_packet_result_t result = product_packet_graph_policy_stage_snapshot_ex (
     lease, evaluation, &snapshot,
     eligible && early_status == PRODUCT_L4_POLICY_STATUS_OK && !post_flow ? &early
-      : http_decided ? &http_verdict : 0);
+      : http_decided ? &http_verdict : 0,
+    1, &policy_scope_id, &policy_publish_pending);
   if (result == PRODUCT_PACKET_OK && !post_flow && !tcp.flow_observed
       && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE)
     product_packet_graph_flow_observe (vm, buffer_index, lease, evaluation, trace, &observation);
-  /* Release concurrent connection slot promptly when either direction moves a
-   * TCP flow into CLOSED or FIN_WAIT (before the 30-45s TIME_WAIT GC timer). */
-  if (result == PRODUCT_PACKET_OK && snapshot.skimg2 && observation.entry
-      && observation.entry->key.protocol == 6
-      && (observation.entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_CLOSED
-          || observation.entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_FIN_WAIT))
+
+  /* Resolve SCOPE enforcement, flow-pool capacity-bypass guards, and owner slot
+   * reconciliation BEFORE publishing the effective policy verdict once. */
+  if (result == PRODUCT_PACKET_OK && snapshot.skimg2)
     {
+      int flow_cap_bypass =
+        lease->terminal_intent == PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS
+        && lease->processing_bypass_reason == PRODUCT_PACKET_BYPASS_FLOW_CAPACITY;
       u32 owner_idx = vm->thread_index > 0
         ? vlib_get_worker_index (vm->thread_index) : PRODUCT_GRAPH_WORKERS;
-      if (owner_idx < PRODUCT_GRAPH_WORKERS && graph->flow_scopes[owner_idx]
-          && observation.slot < graph->flow_capacity)
+      int have_slot = observation.entry != NULL && owner_idx < PRODUCT_GRAPH_WORKERS
+        && graph->flow_scopes[owner_idx] && observation.slot < graph->flow_capacity;
+      product_flow_scope_slot_t *fs = have_slot
+        ? &graph->flow_scopes[owner_idx][observation.slot] : NULL;
+      int tcp_terminal = have_slot && observation.entry->key.protocol == 6
+        && (observation.entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_CLOSED
+            || observation.entry->timeout_class == PRODUCT_CT_TIMEOUT_TCP_FIN_WAIT);
+
+      /* Unresolved POST under flow-pool exhaustion cannot bypass when active scopes exist. */
+      if (post_flow && flow_cap_bypass && product_skimg2_scope_count (snapshot.skimg2) > 0)
         {
-          product_flow_scope_slot_t *fs = &graph->flow_scopes[owner_idx][observation.slot];
-          if (fs->incarnation == observation.entry->incarnation && fs->binding.active)
-            product_skimg2_scope_close (snapshot.skimg2, &fs->binding);
+          if (early.skimg2_deferred_to_post)
+            {
+              product_packet_graph_skimg2_record_scope_drop (
+                graph, lease, evaluation, SK_SCOPE_QUOTA_EXCEEDED, 1);
+            }
+          else
+            {
+              product_l4_policy_match_result_t fallback = {0};
+              snapshot.position = PRODUCT_L4_POLICY_POSITION_POST;
+              if (product_packet_graph_l4_view_evaluate (graph, lease, &snapshot, &fallback)
+                  != PRODUCT_L4_POLICY_STATUS_OK
+                  || fallback.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
+                {
+                  product_packet_graph_skimg2_record_scope_drop (
+                    graph, lease, evaluation, SK_SCOPE_INVALID, 0);
+                }
+              else if (fallback.skimg2_scope_id != 0)
+                {
+                  policy_scope_id = fallback.skimg2_scope_id;
+                }
+            }
+        }
+
+      int allow_for_scope =
+        (evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
+         && (lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE || flow_cap_bypass));
+      if (allow_for_scope)
+        {
+          int tcp_terminal_release_pending = 0;
+          int scope_admitted = 1;
+          if (tcp.complete && (tcp.scope_overflow || tcp.deferred_oom))
+            {
+              product_packet_graph_skimg2_record_scope_drop (
+                graph, lease, evaluation, SK_SCOPE_INVALID, 0);
+              scope_admitted = 0;
+            }
+          else if (tcp.complete && tcp.scope_id_count > 0)
+            {
+              for (u32 si = 0; si < tcp.scope_id_count; ++si)
+                {
+                  if (!product_packet_graph_skimg2_enforce_scope (
+                        vm, graph, lease, &snapshot, evaluation, &observation,
+                        tcp.scope_ids[si], &tcp_terminal_release_pending))
+                    {
+                      scope_admitted = 0;
+                      break;
+                    }
+                }
+            }
+          else if (policy_scope_id != 0)
+            {
+              scope_admitted = product_packet_graph_skimg2_enforce_scope (
+                vm, graph, lease, &snapshot, evaluation, &observation,
+                policy_scope_id, &tcp_terminal_release_pending);
+            }
+          else if (have_slot && fs->incarnation == observation.entry->incarnation
+                   && fs->binding.active)
+            {
+              /* Unscoped PASS_NEXT: release binding on TCP terminal or when the
+               * flow's origin direction explicitly leaves its previous scope;
+               * an unscoped reverse-direction reply packet preserves the binding. */
+              if (tcp_terminal
+                  || product_packet_graph_skimg2_is_orig_direction (lease, &observation))
+                product_packet_graph_skimg2_release_slot_binding (snapshot.skimg2, fs);
+            }
+
+          /* Release TCP terminal binding ONLY after the FIN/RST packet itself is admitted. */
+          if (scope_admitted && tcp_terminal_release_pending && have_slot
+              && observation.entry && fs->incarnation == observation.entry->incarnation
+              && fs->binding.active)
+            product_packet_graph_skimg2_release_slot_binding (snapshot.skimg2, fs);
+        }
+      else if (!evaluation->terminal_preserved
+               && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP
+               && have_slot && fs->incarnation == observation.entry->incarnation
+               && fs->binding.active)
+        {
+          /* Policy-level DROP (not transient byte policing) releases any old connection slot. */
+          product_packet_graph_skimg2_release_slot_binding (snapshot.skimg2, fs);
         }
     }
-  if (result == PRODUCT_PACKET_OK && snapshot.skimg2
-      && !evaluation->terminal_preserved
-      && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
-      && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
-      && skimg2_scope_idx != SKIMG2_NO_SCOPE)
-    product_packet_graph_skimg2_enforce_scope (
-      vm, graph, lease, &snapshot, evaluation, &observation, skimg2_scope_idx);
+
+  /* Publish the effective policy verdict and pass counter exactly once. */
+  if (result == PRODUCT_PACKET_OK && policy_publish_pending)
+    {
+      if (!evaluation->terminal_preserved
+          && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT)
+        clib_atomic_fetch_add_relax (&graph->policy_stage_pass_next, 1);
+      product_packet_graph_record_policy_stage (graph, evaluation);
+    }
+
+  /* Commit deferred TCP DNS request/association side effects only after final admission. */
+  if (tcp.deferred)
+    product_packet_graph_dns_tcp_commit (vm, lease, &snapshot, evaluation, &observation, &tcp);
   int root_tcp = result == PRODUCT_PACKET_OK && tcp.dns_endpoint &&
     (root_dns_tcp_capture(vm,buffer_index,lease,&snapshot,&observation) ||
      vpn_dns_tcp_capture(vm,buffer_index,lease,&snapshot,&observation));
@@ -6155,7 +6555,8 @@ product_packet_graph_policy_on_owner (
         .network = (lease->platform.availability & PRODUCT_PLATFORM_CONTEXT_KNOWN)
           ? lease->platform.network_context_id : PRODUCT_FLOW_ENTRY_NETWORK_CONTEXT_UNKNOWN,
         .declared_action = evaluation->matched ? evaluation->declared_action : PRODUCT_L4_POLICY_ACTION_ALLOW,
-        .actual_action = evaluation->matched ? evaluation->actual_action : PRODUCT_L4_POLICY_ACTION_ALLOW,
+        .actual_action = (evaluation->matched || evaluation->actual_action != 0)
+          ? evaluation->actual_action : PRODUCT_L4_POLICY_ACTION_ALLOW,
         .mode = evaluation->matched ? evaluation->mode : 0,
         .valid = result == PRODUCT_PACKET_OK && snapshot.identity.revision != 0,
       };
@@ -7357,6 +7758,60 @@ int product_packet_graph_sni_query (uint64_t generation, uint32_t worker,
   return rv;
 }
 
+static void
+product_packet_graph_skimg2_reconcile_live_scopes (
+  product_packet_graph_main_t *graph, const product_skimg2_handle_t *next_h)
+{
+  if (!graph)
+    return;
+  u32 workers = product_packet_graph_worker_count ();
+  if (workers > PRODUCT_GRAPH_WORKERS)
+    workers = PRODUCT_GRAPH_WORKERS;
+  for (u32 w = 0; w < workers; ++w)
+    {
+      if (!graph->flow_scopes[w])
+        continue;
+      product_flow_runtime_t *pool = graph->flow_pools[w];
+      for (u32 slot = 0; slot < graph->flow_capacity; ++slot)
+        {
+          product_flow_scope_slot_t *fs = &graph->flow_scopes[w][slot];
+          if (!fs->binding.active && !fs->over_cap_evict && !fs->scope_id)
+            continue;
+          const product_flow_entry_t *e = pool ? product_flow_runtime_entry (pool, slot) : NULL;
+          if (!e || !e->in_use || !e->linked || e->incarnation != fs->incarnation)
+            {
+              clib_memset (fs, 0, sizeof (*fs));
+              continue;
+            }
+          if (e->key.protocol == 6
+              && (e->timeout_class == PRODUCT_CT_TIMEOUT_TCP_CLOSED
+                  || e->timeout_class == PRODUCT_CT_TIMEOUT_TCP_FIN_WAIT))
+            {
+              clib_memset (fs, 0, sizeof (*fs));
+              continue;
+            }
+          u32 sid = fs->scope_id;
+          clib_memset (&fs->binding, 0, sizeof (fs->binding));
+          fs->over_cap_evict = 0;
+          if (!next_h || sid == 0)
+            {
+              fs->scope_id = 0;
+              continue;
+            }
+          u32 new_idx = product_skimg2_scope_find (next_h, sid);
+          if (new_idx >= product_skimg2_scope_count (next_h))
+            {
+              fs->scope_id = 0;
+              continue;
+            }
+          if (product_skimg2_scope_max_conns (next_h, new_idx) == 0)
+            continue;
+          if (product_skimg2_scope_open (next_h, new_idx, &fs->binding) != SK_SCOPE_ALLOW)
+            fs->over_cap_evict = 1;
+        }
+    }
+}
+
 static clib_error_t *
 product_skimg2_publish_cli (vlib_main_t *vm, unformat_input_t *input,
                             vlib_cli_command_t *cmd)
@@ -7420,14 +7875,43 @@ product_skimg2_publish_cli (vlib_main_t *vm, unformat_input_t *input,
                                 subj_mask);
     }
 
+  int need_scope_barrier = product_skimg2_scope_count (h) > 0;
   product_packet_graph_policy_writer_lock (graph);
+  const product_skimg2_handle_t *prev =
+    __atomic_load_n (&graph->skimg2_slot.current, __ATOMIC_ACQUIRE);
+  if (prev && product_skimg2_scope_count (prev) > 0)
+    need_scope_barrier = 1;
   active_bank = __atomic_load_n (&graph->l4_policy_active_bank, __ATOMIC_SEQ_CST);
   legacy_dns_enabled =
     graph->l4_policy_banks[active_bank].generation == graph->generation
     && graph->l4_policy_banks[active_bank].dns.enabled;
-  int pub = legacy_dns_enabled ? -1 : product_skimg2_slot_publish (&graph->skimg2_slot, h);
-  if (pub == PRODUCT_SKIMG_OK)
-    graph->skimg2_publishes++;
+  int pub = -1;
+  if (!legacy_dns_enabled)
+    {
+      if (need_scope_barrier)
+        {
+          vlib_worker_thread_barrier_sync (vm);
+          if (prev)
+            {
+              u64 now_ns = product_skimg2_monotonic_ns ();
+              for (u32 w = 0; w < product_packet_graph_worker_count (); ++w)
+                product_skimg2_scope_release_worker_leases (prev, w, now_ns);
+            }
+          pub = product_skimg2_slot_publish (&graph->skimg2_slot, h);
+          if (pub == PRODUCT_SKIMG_OK)
+            {
+              graph->skimg2_publishes++;
+              product_packet_graph_skimg2_reconcile_live_scopes (graph, h);
+            }
+          vlib_worker_thread_barrier_release (vm);
+        }
+      else
+        {
+          pub = product_skimg2_slot_publish (&graph->skimg2_slot, h);
+          if (pub == PRODUCT_SKIMG_OK)
+            graph->skimg2_publishes++;
+        }
+    }
   product_packet_graph_policy_writer_unlock (graph);
 
   if (legacy_dns_enabled)
@@ -7469,9 +7953,30 @@ product_skimg2_clear_cli (vlib_main_t *vm, unformat_input_t *input,
   (void) cmd;
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   product_packet_graph_policy_writer_lock (graph);
-  int rc = product_skimg2_slot_clear (&graph->skimg2_slot);
-  if (rc == PRODUCT_SKIMG_OK)
-    graph->skimg2_clears++;
+  const product_skimg2_handle_t *prev =
+    __atomic_load_n (&graph->skimg2_slot.current, __ATOMIC_ACQUIRE);
+  int need_scope_barrier = prev && product_skimg2_scope_count (prev) > 0;
+  int rc;
+  if (need_scope_barrier)
+    {
+      vlib_worker_thread_barrier_sync (vm);
+      u64 now_ns = product_skimg2_monotonic_ns ();
+      for (u32 w = 0; w < product_packet_graph_worker_count (); ++w)
+        product_skimg2_scope_release_worker_leases (prev, w, now_ns);
+      rc = product_skimg2_slot_clear (&graph->skimg2_slot);
+      if (rc == PRODUCT_SKIMG_OK)
+        {
+          graph->skimg2_clears++;
+          product_packet_graph_skimg2_reconcile_live_scopes (graph, NULL);
+        }
+      vlib_worker_thread_barrier_release (vm);
+    }
+  else
+    {
+      rc = product_skimg2_slot_clear (&graph->skimg2_slot);
+      if (rc == PRODUCT_SKIMG_OK)
+        graph->skimg2_clears++;
+    }
   product_packet_graph_policy_writer_unlock (graph);
   if (rc != PRODUCT_SKIMG_OK)
     return clib_error_return (0, "skimg2 clear busy: rc=%d", rc);
@@ -7520,7 +8025,7 @@ show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
   product_packet_graph_policy_writer_unlock (graph);
 
   vlib_cli_output (vm,
-    "skimg2 active=%u generation=%llu revision=%llu epoch=%llu snapshot_hash=%llu rules=%u domains=%u ip4=%u ip6=%u scopes=%u bytes=%llu retired=%u publishes=%llu clears=%llu evals=%llu matches=%llu drops=%llu shadows=%llu rate_limited=%llu quota_exceeded=%llu conn_limited=%llu",
+    "skimg2 active=%u generation=%llu revision=%llu epoch=%llu snapshot_hash=%llu rules=%u domains=%u ip4=%u ip6=%u scopes=%u bytes=%llu retired=%u publishes=%llu clears=%llu evals=%llu matches=%llu drops=%llu shadows=%llu rate_limited=%llu quota_exceeded=%llu conn_limited=%llu scope_errors=%llu",
     cur != NULL,
     (unsigned long long) gen,
     (unsigned long long) rev,
@@ -7537,7 +8042,8 @@ show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_shadows),
     (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_rate_limited),
     (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_quota_exceeded),
-    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_conn_limited));
+    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_conn_limited),
+    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_errors));
   return 0;
 }
 

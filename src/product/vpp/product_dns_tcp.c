@@ -331,14 +331,22 @@ static int recheck(product_dns_tcp_flow_t *flow,product_dns_owner_t *requests,co
           event.match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP &&
           event.facts.correlation==PRODUCT_DNS_CORRELATION_NONE)
         {
-          /* A once-rejected TCP frame can now progress via kernel retransmit.
-           * Record its new allowed control point without rewriting the old
-           * rejection. Previously admitted requests retain their own history. */
-          product_dns_policy_identity_t policy=input->policy;
-          policy.winner=event.match.evaluation?event.match.rule_id:0;
-          event.facts.correlation=product_dns_remember(requests,&event.facts.question,
-            &identity,input->token,&policy);
-          flow->fact[n].facts.correlation=event.facts.correlation;
+          if(input->defer_remember)
+            {
+              event.needs_remember=1;
+              event.remember_identity=identity;
+            }
+          else
+            {
+              /* A once-rejected TCP frame can now progress via kernel retransmit.
+               * Record its new allowed control point without rewriting the old
+               * rejection. Previously admitted requests retain their own history. */
+              product_dns_policy_identity_t policy=input->policy;
+              policy.winner=event.match.evaluation?event.match.rule_id:0;
+              event.facts.correlation=product_dns_remember(requests,&event.facts.question,
+                &identity,input->token,&policy);
+              flow->fact[n].facts.correlation=event.facts.correlation;
+            }
         }
       observer(context,&event);
       if(flow->retired || event.status) return 1;
@@ -377,10 +385,18 @@ static void complete_message(product_dns_tcp_owner_t *owner,product_dns_owner_t 
       current_names(input,&event);match_event(input,flow,&event,&identity);
       if(!event.status && event.match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP)
         {
-          product_dns_policy_identity_t policy=input->policy;
-          policy.winner=event.match.evaluation?event.match.rule_id:0;
-          event.facts.correlation=product_dns_remember(requests,&event.facts.question,
-            &identity,input->token,&policy);
+          if(input->defer_remember)
+            {
+              event.needs_remember=1;
+              event.remember_identity=identity;
+            }
+          else
+            {
+              product_dns_policy_identity_t policy=input->policy;
+              policy.winner=event.match.evaluation?event.match.rule_id:0;
+              event.facts.correlation=product_dns_remember(requests,&event.facts.question,
+                &identity,input->token,&policy);
+            }
         }
     }
   else
@@ -543,4 +559,23 @@ void product_dns_tcp_process(product_dns_tcp_owner_t *owner,product_dns_owner_t 
   if(flow->retired)
     for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
       if(owner->flows[n]==flow) {release_flow(owner,n);break;}
+}
+
+void product_dns_tcp_record_correlation(product_dns_tcp_owner_t *owner,
+  uint64_t generation,uint64_t incarnation,uint64_t message_sequence,
+  product_dns_correlation_t correlation)
+{
+  if(!owner || owner->generation!=generation || !message_sequence) return;
+  for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
+    {
+      product_dns_tcp_flow_t *flow=owner->flows[n];
+      if(!flow || flow->retired) continue;
+      if(incarnation && flow->identity.incarnation && flow->identity.incarnation!=incarnation)
+        continue;
+      if(flow->fact_valid[0] && flow->fact[0].message_sequence==message_sequence)
+        {
+          flow->fact[0].facts.correlation=correlation;
+          return;
+        }
+    }
 }

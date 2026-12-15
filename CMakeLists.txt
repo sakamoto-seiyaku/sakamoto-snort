@@ -393,6 +393,7 @@ add_executable(sakamoto-product-skimg2-test
   src/product/vpp/product_skimg2.c
   src/product/vpp/product_resource_scope.c)
 target_include_directories(sakamoto-product-skimg2-test PRIVATE src/product/vpp)
+target_compile_definitions(sakamoto-product-skimg2-test PRIVATE SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS=1)
 target_compile_features(sakamoto-product-skimg2-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-skimg2-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(sakamoto-product-skimg2-test PRIVATE pthread)

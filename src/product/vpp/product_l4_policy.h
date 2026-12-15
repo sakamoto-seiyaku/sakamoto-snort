@@ -267,6 +267,10 @@ typedef struct
   uint32_t candidate_count;
   uint32_t subtable_probes;
   uint32_t key_probes;
+  /* SKIMG002 scope_id bound to the winning ALLOW/default action (0 = unscoped). */
+  uint32_t skimg2_scope_id;
+  /* 1 when SKIMG002 PRE evaluation deferred a higher-priority flow-dependent rule to POST. */
+  uint8_t skimg2_deferred_to_post;
 } product_l4_policy_match_result_t;
 
 product_l4_policy_status_t product_static_expression_validate (const uint8_t *, uint32_t);

@@ -17,6 +17,8 @@ typedef enum
   SK_SCOPE_ALLOW = 0,
   SK_SCOPE_RATE_LIMITED,
   SK_SCOPE_QUOTA_EXCEEDED,
+  SK_SCOPE_RETIRED,
+  SK_SCOPE_INVALID,
 } sk_scope_result_t;
 
 typedef struct

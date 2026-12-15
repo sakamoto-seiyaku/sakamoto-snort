@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -106,9 +107,50 @@ struct product_skimg2_handle {
     uint32_t scope_count;
     uint32_t lease_scope_count;
     uint32_t scope_worker_count;
-    _Atomic uint32_t scope_inflight;
-    _Atomic uint8_t scopes_retired;
+    uint8_t allow_scope_lease;
+    /* Single atomic admission gate: bit 31 = CLOSED (retired), bits 0..30 = in-flight callers.
+     * Both enter CAS and retire fetch_or serialize in this single atomic object's modification
+     * order under C11 §7.17.3, eliminating any cross-object acquire/SC reordering hazard. */
+    _Atomic uint32_t scope_state;
 };
+
+#define SKIMG2_SCOPE_STATE_CLOSED (1U << 31)
+
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+static _Atomic(product_skimg2_inflight_hook_t) skimg2_test_inflight_hook = NULL;
+static _Atomic(void *) skimg2_test_inflight_ctx = NULL;
+
+void product_skimg2_set_test_inflight_hook(product_skimg2_inflight_hook_t hook, void *ctx) {
+    atomic_store_explicit(&skimg2_test_inflight_ctx, ctx, memory_order_release);
+    atomic_store_explicit(&skimg2_test_inflight_hook, hook, memory_order_release);
+}
+#endif
+
+static inline int skimg2_scope_enter(product_skimg2_handle_t *hm) {
+    uint32_t s = atomic_load_explicit(&hm->scope_state, memory_order_acquire);
+    for (;;) {
+        if ((s & SKIMG2_SCOPE_STATE_CLOSED) != 0U)
+            return 0;
+        if (s >= (SKIMG2_SCOPE_STATE_CLOSED - 1U))
+            return 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &hm->scope_state, &s, s + 1U,
+                memory_order_acq_rel, memory_order_acquire))
+            return 1;
+    }
+}
+
+static inline void skimg2_scope_leave(product_skimg2_handle_t *hm) {
+    atomic_fetch_sub_explicit(&hm->scope_state, 1U, memory_order_release);
+}
+
+static inline void skimg2_scope_retire_and_drain(product_skimg2_handle_t *hm) {
+    atomic_fetch_or_explicit(&hm->scope_state, SKIMG2_SCOPE_STATE_CLOSED, memory_order_acq_rel);
+    while ((atomic_load_explicit(&hm->scope_state, memory_order_acquire) &
+            ~SKIMG2_SCOPE_STATE_CLOSED) != 0U) {
+        sched_yield();
+    }
+}
 
 static _Atomic uint64_t skimg2_next_slot_id = 1;
 
@@ -1288,9 +1330,80 @@ void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count
     slot->slot_id = atomic_fetch_add_explicit(&skimg2_next_slot_id, 1ULL, memory_order_relaxed);
 }
 
+static int skimg2_alloc_handle_scopes(product_skimg2_handle_t *next,
+                                      uint32_t worker_count, int allow_lease,
+                                      sk_resource_scope_t **scopes_out,
+                                      sk_resource_local_t **locals_out,
+                                      uint16_t **lease_slot_out,
+                                      uint32_t *lease_count_out);
+static int skimg2_init_allocated_scopes(product_skimg2_handle_t *next,
+                                        sk_resource_scope_t *scopes,
+                                        uint32_t worker_count, int allow_lease,
+                                        int is_reload, uint64_t now_ns,
+                                        uint64_t new_epoch);
+
+int product_skimg2_slot_reset_scopes(product_skimg2_slot_t *slot) {
+    if (!slot) return PRODUCT_SKIMG_ARGUMENT;
+    product_skimg2_slot_collect(slot);
+    product_skimg2_handle_t *cur = __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE);
+    if (!cur) return PRODUCT_SKIMG_OK;
+    uint32_t sc = cur->secs[SKIMG2_SEC_SCOPE].count;
+    if (sc == 0) {
+        cur->allow_scope_lease = slot->allow_scope_lease;
+        return PRODUCT_SKIMG_OK;
+    }
+    uint32_t wc = slot->worker_count ? slot->worker_count : SKIMG2_MAX_WORKERS;
+    sk_resource_scope_t *scopes = NULL;
+    sk_resource_local_t *locals = NULL;
+    uint16_t *lease_slot = NULL;
+    uint32_t lease_n = 0;
+    int a_err = skimg2_alloc_handle_scopes(cur, wc, slot->allow_scope_lease,
+                                           &scopes, &locals, &lease_slot, &lease_n);
+    if (a_err != PRODUCT_SKIMG_OK)
+        return a_err;
+
+    /* Close gate and drain any in-flight scope callers before swapping ledgers. */
+    skimg2_scope_retire_and_drain(cur);
+    uint64_t now_ns = product_skimg2_monotonic_ns();
+    uint64_t new_epoch = slot->published_epoch + 1ULL;
+    int i_err = skimg2_init_allocated_scopes(cur, scopes, wc, slot->allow_scope_lease,
+                                             0, now_ns, new_epoch);
+    if (i_err != PRODUCT_SKIMG_OK) {
+        atomic_fetch_and_explicit(&cur->scope_state, ~SKIMG2_SCOPE_STATE_CLOSED, memory_order_release);
+        free(lease_slot);
+        free(locals);
+        free(scopes);
+        return i_err;
+    }
+    /* Release old worker leases (best-effort) and free old ledger arrays. */
+    for (uint32_t w = 0; w < cur->scope_worker_count; ++w)
+        product_skimg2_scope_release_worker_leases(cur, w, now_ns);
+    free(cur->scope_lease_slot);
+    free(cur->locals);
+    free(cur->scopes);
+    cur->scopes = scopes;
+    cur->locals = locals;
+    cur->scope_lease_slot = lease_slot;
+    cur->scope_count = sc;
+    cur->lease_scope_count = lease_n;
+    cur->scope_worker_count = wc;
+    cur->allow_scope_lease = slot->allow_scope_lease;
+    cur->epoch = new_epoch;
+    __atomic_store_n(&slot->published_epoch, new_epoch, __ATOMIC_RELEASE);
+    atomic_store_explicit(&cur->scope_state, 0U, memory_order_release);
+    return PRODUCT_SKIMG_OK;
+}
+
 void product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease) {
     if (!slot) return;
-    slot->allow_scope_lease = allow_lease ? 1U : 0U;
+    uint8_t mode = allow_lease ? 1U : 0U;
+    slot->allow_scope_lease = mode;
+    product_skimg2_handle_t *cur = __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE);
+    if (cur && cur->scope_count > 0 && cur->allow_scope_lease != mode) {
+        (void)product_skimg2_slot_reset_scopes(slot);
+    } else if (cur) {
+        cur->allow_scope_lease = mode;
+    }
 }
 
 uint64_t product_skimg2_monotonic_ns(void) {
@@ -1488,9 +1601,7 @@ static int skimg2_slot_publish_internal(product_skimg2_slot_t *slot,
     /* Retire old handle's scope ledger and drain all in-flight authorizations
      * BEFORE capturing start_ns or exposing next, preventing dual-ledger overlap. */
     if (cur && cur->scope_count > 0) {
-        atomic_store_explicit(&cur->scopes_retired, 1, memory_order_seq_cst);
-        while (atomic_load_explicit(&cur->scope_inflight, memory_order_acquire) != 0) {
-        }
+        skimg2_scope_retire_and_drain(cur);
     }
 
     /* Capture monotonic timestamp AFTER draining cur, immediately before swap. */
@@ -1500,7 +1611,7 @@ static int skimg2_slot_publish_internal(product_skimg2_slot_t *slot,
                                              now_ns, new_epoch);
     if (i_err != PRODUCT_SKIMG_OK) {
         if (cur && cur->scope_count > 0)
-            atomic_store_explicit(&cur->scopes_retired, 0, memory_order_release);
+            atomic_fetch_and_explicit(&cur->scope_state, ~SKIMG2_SCOPE_STATE_CLOSED, memory_order_release);
         free(lease_slot);
         free(locals);
         free(scopes);
@@ -1513,10 +1624,10 @@ static int skimg2_slot_publish_internal(product_skimg2_slot_t *slot,
     next->scope_count = next_sc;
     next->lease_scope_count = lease_n;
     next->scope_worker_count = wc;
+    next->allow_scope_lease = slot->allow_scope_lease;
     next->slot_id = slot->slot_id;
     next->epoch = new_epoch;
-    atomic_init(&next->scope_inflight, 0);
-    atomic_init(&next->scopes_retired, 0);
+    atomic_init(&next->scope_state, 0U);
 
     slot->high_generation = ng;
     slot->high_revision = nr;
@@ -1524,7 +1635,7 @@ static int skimg2_slot_publish_internal(product_skimg2_slot_t *slot,
     __atomic_store_n(&slot->published_epoch, new_epoch, __ATOMIC_RELEASE);
     product_skimg2_handle_t *old = __atomic_exchange_n(&slot->current, next, __ATOMIC_SEQ_CST);
     if (old) {
-        atomic_store_explicit(&old->scopes_retired, 1, memory_order_seq_cst);
+        atomic_fetch_or_explicit(&old->scope_state, SKIMG2_SCOPE_STATE_CLOSED, memory_order_acq_rel);
         slot->retired = old;
         slot->retired_epoch = new_epoch - 1;
         product_skimg2_slot_collect(slot);
@@ -1549,15 +1660,13 @@ int product_skimg2_slot_clear(product_skimg2_slot_t *slot) {
     if (slot->retired) return PRODUCT_SKIMG2_BUSY;
     product_skimg2_handle_t *cur = __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE);
     if (cur && cur->scope_count > 0) {
-        atomic_store_explicit(&cur->scopes_retired, 1, memory_order_seq_cst);
-        while (atomic_load_explicit(&cur->scope_inflight, memory_order_acquire) != 0) {
-        }
+        skimg2_scope_retire_and_drain(cur);
     }
     uint64_t new_epoch = slot->published_epoch + 1;
     __atomic_store_n(&slot->published_epoch, new_epoch, __ATOMIC_RELEASE);
     product_skimg2_handle_t *old = __atomic_exchange_n(&slot->current, NULL, __ATOMIC_SEQ_CST);
     if (old) {
-        atomic_store_explicit(&old->scopes_retired, 1, memory_order_seq_cst);
+        atomic_fetch_or_explicit(&old->scope_state, SKIMG2_SCOPE_STATE_CLOSED, memory_order_acq_rel);
         slot->retired = old;
         slot->retired_epoch = new_epoch - 1;
         product_skimg2_slot_collect(slot);
@@ -1618,6 +1727,24 @@ uint32_t product_skimg2_scope_find(const product_skimg2_handle_t *h, uint32_t sc
     return SKIMG2_INVALID_SCOPE;
 }
 
+uint32_t product_skimg2_scope_id_at(const product_skimg2_handle_t *h, uint32_t scope_idx) {
+    if (!h || scope_idx >= h->secs[SKIMG2_SEC_SCOPE].count) return 0;
+    const skimg_scope_entry_t *entries =
+        (const skimg_scope_entry_t *)h->secs[SKIMG2_SEC_SCOPE].base;
+    return entries[scope_idx].scope_id;
+}
+
+uint32_t product_skimg2_scope_max_conns(const product_skimg2_handle_t *h, uint32_t scope_idx) {
+    if (!h || scope_idx >= h->secs[SKIMG2_SEC_SCOPE].count) return 0;
+    const skimg_scope_entry_t *entries =
+        (const skimg_scope_entry_t *)h->secs[SKIMG2_SEC_SCOPE].base;
+    return entries[scope_idx].max_conns;
+}
+
+int product_skimg2_scope_handle_allow_lease(const product_skimg2_handle_t *h) {
+    return h ? (int)h->allow_scope_lease : 0;
+}
+
 sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
                                              uint32_t scope_idx,
                                              uint32_t worker_index,
@@ -1627,13 +1754,15 @@ sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
         return SK_SCOPE_ALLOW;
     if (!h || !h->scopes || h->epoch == 0 || scope_idx >= h->scope_count ||
         worker_index >= h->scope_worker_count)
-        return SK_SCOPE_RATE_LIMITED;
+        return SK_SCOPE_INVALID;
     product_skimg2_handle_t *hm = (product_skimg2_handle_t *)h;
-    atomic_fetch_add_explicit(&hm->scope_inflight, 1U, memory_order_seq_cst);
-    if (atomic_load_explicit(&hm->scopes_retired, memory_order_seq_cst)) {
-        atomic_fetch_sub_explicit(&hm->scope_inflight, 1U, memory_order_release);
-        return SK_SCOPE_RATE_LIMITED;
-    }
+    if (!skimg2_scope_enter(hm))
+        return SK_SCOPE_RETIRED;
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+    product_skimg2_inflight_hook_t hk =
+        atomic_load_explicit(&skimg2_test_inflight_hook, memory_order_acquire);
+    if (hk) hk(h, atomic_load_explicit(&skimg2_test_inflight_ctx, memory_order_acquire));
+#endif
     sk_resource_scope_t *sc = &hm->scopes[scope_idx];
     sk_resource_local_t *loc = NULL;
     if (hm->locals && hm->scope_lease_slot && hm->scope_lease_slot[scope_idx] != UINT16_MAX) {
@@ -1641,24 +1770,26 @@ sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
         loc = &hm->locals[(size_t)worker_index * (size_t)hm->lease_scope_count + lslot];
     }
     sk_scope_result_t res = sk_resource_scope_admit(sc, loc, now_ns, bytes, hm->epoch);
-    atomic_fetch_sub_explicit(&hm->scope_inflight, 1U, memory_order_release);
+    skimg2_scope_leave(hm);
     return res;
 }
 
 sk_scope_result_t product_skimg2_scope_open(const product_skimg2_handle_t *h,
                                             uint32_t scope_idx,
                                             product_skimg2_scope_binding_t *binding) {
-    if (!binding || binding->active) return SK_SCOPE_QUOTA_EXCEEDED;
+    if (!binding || binding->active) return SK_SCOPE_INVALID;
     if (scope_idx == SKIMG2_NO_SCOPE)
         return SK_SCOPE_ALLOW;
     if (!h || !h->scopes || h->epoch == 0 || scope_idx >= h->scope_count)
-        return SK_SCOPE_QUOTA_EXCEEDED;
+        return SK_SCOPE_INVALID;
     product_skimg2_handle_t *hm = (product_skimg2_handle_t *)h;
-    atomic_fetch_add_explicit(&hm->scope_inflight, 1U, memory_order_seq_cst);
-    if (atomic_load_explicit(&hm->scopes_retired, memory_order_seq_cst)) {
-        atomic_fetch_sub_explicit(&hm->scope_inflight, 1U, memory_order_release);
-        return SK_SCOPE_QUOTA_EXCEEDED;
-    }
+    if (!skimg2_scope_enter(hm))
+        return SK_SCOPE_RETIRED;
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+    product_skimg2_inflight_hook_t hk =
+        atomic_load_explicit(&skimg2_test_inflight_hook, memory_order_acquire);
+    if (hk) hk(h, atomic_load_explicit(&skimg2_test_inflight_ctx, memory_order_acquire));
+#endif
     sk_scope_result_t res = sk_resource_scope_open(&hm->scopes[scope_idx], hm->epoch);
     if (res == SK_SCOPE_ALLOW && hm->scopes[scope_idx].profile.max_connections != 0) {
         binding->slot_id = hm->slot_id;
@@ -1666,7 +1797,7 @@ sk_scope_result_t product_skimg2_scope_open(const product_skimg2_handle_t *h,
         binding->scope_idx = scope_idx;
         binding->active = 1;
     }
-    atomic_fetch_sub_explicit(&hm->scope_inflight, 1U, memory_order_release);
+    skimg2_scope_leave(hm);
     return res;
 }
 

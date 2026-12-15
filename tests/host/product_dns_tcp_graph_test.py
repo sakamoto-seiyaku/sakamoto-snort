@@ -44,6 +44,7 @@ prefix = r"""
 #include "product_flow_entry.h"
 #include "sakamoto_product_observation.h"
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct {unsigned thread_index;} vlib_main_t;
@@ -77,8 +78,24 @@ typedef struct {
  bank_t *bank;
  struct {u64 generation,revision,snapshot_hash;} identity;
  unsigned trace;
+ const void *skimg2;
  product_dns_assoc_admission_t assoc;
 } product_policy_snapshot_t;
+static uint32_t product_skimg2_scope_count(const void *h) { (void)h; return 0; }
+static int product_skimg2_rule_name(const void *h, uint32_t idx, const char **name, uint16_t *len) {
+ (void)h; (void)idx; (void)name; (void)len; return 0;
+}
+static product_l4_policy_status_t product_packet_graph_dns_tcp_skimg2_match(
+ void *opaque, const product_l4_policy_packet_t *packet,
+ const product_dns_response_t *facts, uint8_t stage,
+ product_l4_policy_position_t position, product_l4_policy_match_result_t *match) {
+ (void)opaque;(void)packet;(void)facts;(void)stage;(void)position;(void)match;assert(0);
+ return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
+}
+static int product_packet_graph_dns_tcp_skimg2_is_domain_drop(
+ void *opaque, const product_l4_policy_match_result_t *match) {
+ (void)opaque;(void)match;assert(0);return 0;
+}
 typedef struct {
  u64 generation,revision,snapshot_hash,rule_id;
  u32 rule_index,reason_id;
@@ -686,8 +703,11 @@ with tempfile.TemporaryDirectory(prefix='sakamoto-dns-tcp-graph-') as tmp:
         + function('product_packet_graph_dns_request_transport', 'void')
         + function('product_packet_graph_dns_transport_bound', 'void')
         + function('product_packet_graph_dns_record', 'static void')
+        + '#define PRODUCT_DNS_TCP_MAX_PACKET_SCOPES 16U\n'
+        + typedef('product_dns_tcp_deferred_t')
         + typedef('product_dns_tcp_graph_t')
         + function('product_packet_graph_dns_tcp_flow_facts', 'static int')
+        + function('product_packet_graph_dns_tcp_add_scope', 'static void')
         + function('product_packet_graph_dns_tcp_record', 'static void')
         + function('product_packet_graph_dns_tcp_prepare', 'static void') + suffix)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', *defines,

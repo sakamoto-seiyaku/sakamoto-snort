@@ -265,7 +265,13 @@ typedef struct {
 } product_skimg2_scope_binding_t;
 
 void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count);
+/* Updates Root CAS (0) vs VPN LEASE (1) mode for future publications AND
+ * safely reconfigures any surviving current handle's runtime scope ledger
+ * when the mode changes (caller must hold control/quiesce synchronization). */
 void product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease);
+/* Resets runtime scope ledgers on any surviving current handle (clearing all
+ * connection counters and worker leases under a fresh epoch) at adapter stop/restart. */
+int product_skimg2_slot_reset_scopes(product_skimg2_slot_t *slot);
 /* Monotonic nanoseconds matching the clock used by product_skimg2_slot_publish(). */
 uint64_t product_skimg2_monotonic_ns(void);
 /* Admission check before mmap: reclaims retired if safe and returns 1 iff
@@ -311,6 +317,9 @@ uint32_t product_skimg2_scope_count(const product_skimg2_handle_t *h);
 /* Returns SKIMG2_NO_SCOPE for scope_id == 0, [0, scope_count) on match, or
  * SKIMG2_INVALID_SCOPE when a non-zero scope_id cannot be resolved (fail closed). */
 uint32_t product_skimg2_scope_find(const product_skimg2_handle_t *h, uint32_t scope_id);
+uint32_t product_skimg2_scope_id_at(const product_skimg2_handle_t *h, uint32_t scope_idx);
+uint32_t product_skimg2_scope_max_conns(const product_skimg2_handle_t *h, uint32_t scope_idx);
+int product_skimg2_scope_handle_allow_lease(const product_skimg2_handle_t *h);
 sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
                                              uint32_t scope_idx,
                                              uint32_t worker_index,
@@ -324,6 +333,10 @@ void product_skimg2_scope_close(const product_skimg2_handle_t *h,
 void product_skimg2_scope_release_worker_leases(const product_skimg2_handle_t *h,
                                                 uint32_t worker_index,
                                                 uint64_t now_ns);
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+typedef void (*product_skimg2_inflight_hook_t)(const product_skimg2_handle_t *h, void *ctx);
+void product_skimg2_set_test_inflight_hook(product_skimg2_inflight_hook_t hook, void *ctx);
+#endif
 
 typedef struct {
     uint32_t kind;

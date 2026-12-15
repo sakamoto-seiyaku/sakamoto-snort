@@ -726,6 +726,56 @@ static uint8_t *build_scoped_skimg2(uint64_t gen, uint64_t rev,
     return b;
 }
 
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+typedef struct {
+    _Atomic int entered;
+    _Atomic int release;
+    const product_skimg2_handle_t *target;
+} inflight_gate_t;
+
+static void test_inflight_pause_hook(const product_skimg2_handle_t *h, void *ctx) {
+    inflight_gate_t *g = (inflight_gate_t *)ctx;
+    if (!g || h != g->target) return;
+    atomic_store_explicit(&g->entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&g->release, memory_order_acquire)) {
+        struct timespec ts = { 0, 200000 }; /* 0.2ms */
+        nanosleep(&ts, NULL);
+    }
+}
+
+typedef struct {
+    product_skimg2_slot_t *slot;
+    const product_skimg2_handle_t *h;
+    uint32_t scope_idx;
+    uint64_t now_ns;
+    sk_scope_result_t res;
+} worker_admit_args_t;
+
+static void *worker_admit_thread(void *arg) {
+    worker_admit_args_t *a = (worker_admit_args_t *)arg;
+    a->res = product_skimg2_scope_admit(a->h, a->scope_idx, 0, a->now_ns, 500);
+    return NULL;
+}
+
+typedef struct {
+    product_skimg2_slot_t *slot;
+    product_skimg2_handle_t *next; /* NULL means clear() */
+    uint64_t now_ns;
+    int rc;
+    _Atomic int done;
+} ctrl_op_args_t;
+
+static void *ctrl_op_thread(void *arg) {
+    ctrl_op_args_t *a = (ctrl_op_args_t *)arg;
+    if (a->next)
+        a->rc = product_skimg2_slot_publish_at(a->slot, a->next, a->now_ns);
+    else
+        a->rc = product_skimg2_slot_clear(a->slot);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+#endif
+
 static void test_cut1b2_scope_runtime(void) {
     char spath[256];
     snprintf(spath, sizeof(spath), "/tmp/skimg2-scope-%d.bin", (int)getpid());
@@ -785,13 +835,13 @@ static void test_cut1b2_scope_runtime(void) {
     assert(product_skimg2_scope_find(h, 0) == SKIMG2_NO_SCOPE);
     assert(product_skimg2_scope_find(NULL, 10) == SKIMG2_INVALID_SCOPE);
 
-    /* Unpublished handle & SKIMG2_INVALID_SCOPE must both fail closed! */
-    assert(product_skimg2_scope_admit(h, idx10, 0, 1000000ULL, 1000) == SK_SCOPE_RATE_LIMITED);
-    assert(product_skimg2_scope_admit(h, SKIMG2_INVALID_SCOPE, 0, 1000000ULL, 1000) == SK_SCOPE_RATE_LIMITED);
+    /* Unpublished handle & SKIMG2_INVALID_SCOPE must both fail closed with SK_SCOPE_INVALID! */
+    assert(product_skimg2_scope_admit(h, idx10, 0, 1000000ULL, 1000) == SK_SCOPE_INVALID);
+    assert(product_skimg2_scope_admit(h, SKIMG2_INVALID_SCOPE, 0, 1000000ULL, 1000) == SK_SCOPE_INVALID);
     product_skimg2_scope_binding_t b_unpub;
     memset(&b_unpub, 0, sizeof(b_unpub));
-    assert(product_skimg2_scope_open(h, idx10, &b_unpub) == SK_SCOPE_QUOTA_EXCEEDED && !b_unpub.active);
-    assert(product_skimg2_scope_open(h, SKIMG2_INVALID_SCOPE, &b_unpub) == SK_SCOPE_QUOTA_EXCEEDED && !b_unpub.active);
+    assert(product_skimg2_scope_open(h, idx10, &b_unpub) == SK_SCOPE_INVALID && !b_unpub.active);
+    assert(product_skimg2_scope_open(h, SKIMG2_INVALID_SCOPE, &b_unpub) == SK_SCOPE_INVALID && !b_unpub.active);
     assert(product_skimg2_scope_admit(h, SKIMG2_NO_SCOPE, 0, 1000000ULL, 1000) == SK_SCOPE_ALLOW);
 
     /* 3. Publish into CAS-only slot (Root NFQUEUE): first publish starts FULL;
@@ -806,8 +856,8 @@ static void test_cut1b2_scope_runtime(void) {
 
     const product_skimg2_handle_t *p1 = product_skimg2_window_pin(&slot, 0);
     assert(p1 == h);
-    /* OOB worker_index MUST fail closed */
-    assert(product_skimg2_scope_admit(p1, idx10, 2, T0, 1000) == SK_SCOPE_RATE_LIMITED);
+    /* OOB worker_index MUST fail closed with SK_SCOPE_INVALID (distinct from rate limit) */
+    assert(product_skimg2_scope_admit(p1, idx10, 2, T0, 1000) == SK_SCOPE_INVALID);
     /* Burst is 4000 B: 2 x 2000 B allowed at T0, 3rd 1000 B rate-limited! */
     assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 2000) == SK_SCOPE_ALLOW);
     assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 2000) == SK_SCOPE_ALLOW);
@@ -827,7 +877,7 @@ static void test_cut1b2_scope_runtime(void) {
     assert(product_skimg2_scope_open(p1, idx10, &b2) == SK_SCOPE_ALLOW && b2.active && b2.epoch == 1);
     assert(product_skimg2_scope_open(p1, idx10, &b3) == SK_SCOPE_QUOTA_EXCEEDED && !b3.active);
     /* Already-active binding cannot be opened again */
-    assert(product_skimg2_scope_open(p1, idx10, &b1) == SK_SCOPE_QUOTA_EXCEEDED);
+    assert(product_skimg2_scope_open(p1, idx10, &b1) == SK_SCOPE_INVALID);
     product_skimg2_scope_close(p1, &b1);
     assert(!b1.active);
     /* Duplicate close of b1 is a strict no-op: only 1 slot freed (NOT 2!) */
@@ -881,21 +931,26 @@ static void test_cut1b2_scope_runtime(void) {
     assert(product_skimg2_map_path(spath, 0, &h2, &err) == 1);
     const uint64_t T1 = T0 + 10000000ULL;
     assert(product_skimg2_slot_publish_at(&slot, h2, T1) == PRODUCT_SKIMG_OK);
-    /* Worker 0 still holds p1 -> p1 MUST immediately fail closed on admit & open! */
-    assert(product_skimg2_scope_admit(p1, idx10, 0, T1 + 5000000ULL, 1000) == SK_SCOPE_RATE_LIMITED);
-    assert(product_skimg2_scope_open(p1, idx10, &b4) == SK_SCOPE_QUOTA_EXCEEDED);
+    /* Worker 0 still holds p1 -> p1 MUST immediately fail closed with SK_SCOPE_RETIRED! */
+    assert(product_skimg2_scope_admit(p1, idx10, 0, T1 + 5000000ULL, 1000) == SK_SCOPE_RETIRED);
+    assert(product_skimg2_scope_open(p1, idx10, &b4) == SK_SCOPE_RETIRED);
     /* Worker 1 pins p2 concurrently while p1 is still pinned */
     const product_skimg2_handle_t *p2 = product_skimg2_window_pin(&slot, 1);
     assert(p2 == h2 && product_skimg2_epoch(p2) == 2);
     /* Reload started empty: 1000 B at T1 rejected; after 1 ms (1000 B earned) allowed! */
     assert(product_skimg2_scope_admit(p2, idx10, 1, T1, 1000) == SK_SCOPE_RATE_LIMITED);
     assert(product_skimg2_scope_admit(p2, idx10, 1, T1 + 1000000ULL, 1000) == SK_SCOPE_ALLOW);
-    /* Stale epoch=1 binding b2 close on p2 consumes b2 safely without touching p2! */
-    product_skimg2_scope_close(p2, &b2);
-    assert(!b2.active);
+    /* Fill p2 to 2/2 BEFORE testing stale epoch=1 binding b2 close so an underflow
+     * guard on an empty counter cannot mask a wrong decrement! */
     product_skimg2_scope_binding_t n1 = {0}, n2 = {0}, n3 = {0};
     assert(product_skimg2_scope_open(p2, idx10, &n1) == SK_SCOPE_ALLOW && n1.epoch == 2);
     assert(product_skimg2_scope_open(p2, idx10, &n2) == SK_SCOPE_ALLOW && n2.epoch == 2);
+    assert(product_skimg2_scope_open(p2, idx10, &n3) == SK_SCOPE_QUOTA_EXCEEDED && !n3.active);
+    /* Stale epoch=1 binding b2 close on FULL p2 consumes b2 without decrementing p2! */
+    assert(b2.active == 1 && b2.epoch == 1);
+    product_skimg2_scope_close(p2, &b2);
+    assert(!b2.active);
+    /* p2 MUST remain full (2/2)! */
     assert(product_skimg2_scope_open(p2, idx10, &n3) == SK_SCOPE_QUOTA_EXCEEDED && !n3.active);
     product_skimg2_window_unpin(&slot, 0);
     product_skimg2_window_unpin(&slot, 1);
@@ -926,13 +981,92 @@ static void test_cut1b2_scope_runtime(void) {
     /* Worker 0 returns its 3000 B unused local lease -> central now has 4000 B -> worker 1 2500 B ALLOWED! */
     product_skimg2_scope_release_worker_leases(p3, 0, T0);
     assert(product_skimg2_scope_admit(p3, idx20, 1, T0, 2500) == SK_SCOPE_ALLOW);
-    /* OOB worker_index fails closed even in LEASE slot */
-    assert(product_skimg2_scope_admit(p3, idx20, 99, T0, 100) == SK_SCOPE_RATE_LIMITED);
+    /* OOB worker_index fails closed with SK_SCOPE_INVALID even in LEASE slot */
+    assert(product_skimg2_scope_admit(p3, idx20, 99, T0, 100) == SK_SCOPE_INVALID);
+    assert(product_skimg2_scope_handle_allow_lease(p3) == 1);
+    /* 6. Adapter mode switch (VPN LEASE -> Root CAS) on a surviving handle MUST
+     *    re-instantiate its runtime ledger in CAS mode with a fresh epoch & zeroed connections! */
+    product_skimg2_scope_binding_t lb1 = {0}, lb2 = {0};
+    assert(product_skimg2_scope_open(p3, idx10, &lb1) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_open(p3, idx10, &lb2) == SK_SCOPE_ALLOW);
+    product_skimg2_window_unpin(&lslot, 0);
+    product_skimg2_slot_set_allow_lease(&lslot, 0); /* switches surviving h3 from LEASE -> CAS! */
+    const product_skimg2_handle_t *p3_cas = product_skimg2_window_pin(&lslot, 0);
+    assert(p3_cas == h3 && product_skimg2_scope_handle_allow_lease(p3_cas) == 0);
+    assert(product_skimg2_epoch(p3_cas) == 2); /* fresh epoch invalidates old lb1/lb2 */
+    /* Connections reset to 0: 2 fresh connections MUST open cleanly! */
+    product_skimg2_scope_binding_t cb1 = {0}, cb2 = {0};
+    assert(product_skimg2_scope_open(p3_cas, idx10, &cb1) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_open(p3_cas, idx10, &cb2) == SK_SCOPE_ALLOW);
+    /* Forced-CAS check on scope 20 (burst=8000): 4 x 1000 B on worker 0 leaves EXACT 4000 B for worker 1! */
+    uint64_t t_cas = product_skimg2_monotonic_ns();
+    for (int k = 0; k < 4; ++k)
+        assert(product_skimg2_scope_admit(p3_cas, idx20, 0, t_cas, 1000) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_admit(p3_cas, idx20, 1, t_cas, 4000) == SK_SCOPE_ALLOW);
     product_skimg2_window_unpin(&lslot, 0);
     product_skimg2_slot_destroy(&lslot);
 
+#ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
+    /* 7. Deterministic concurrent in-flight drain proof for BOTH publish() AND clear():
+     *    Pause an already-entered worker inside scope_admit(); verify publish() and
+     *    clear() block until the in-flight worker leaves (would FAIL if drain loop deleted!). */
+    for (int test_clear = 0; test_clear < 2; ++test_clear) {
+        scs[1].burst_bytes = 20000ULL;
+        raw = build_scoped_skimg2(20 + (uint64_t)test_clear, 1, scs, 2, 10, &len);
+        write_temp(spath, raw, len); free(raw);
+        product_skimg2_handle_t *ha = NULL;
+        assert(product_skimg2_map_path(spath, 0, &ha, &err) == 1);
+        product_skimg2_handle_t *hb2 = NULL;
+        if (!test_clear) {
+            raw = build_scoped_skimg2(20 + (uint64_t)test_clear, 2, scs, 2, 10, &len);
+            write_temp(spath, raw, len); free(raw);
+            assert(product_skimg2_map_path(spath, 0, &hb2, &err) == 1);
+        }
+        product_skimg2_slot_t dslot;
+        product_skimg2_slot_init(&dslot, 2);
+        assert(product_skimg2_slot_publish_at(&dslot, ha, T0) == PRODUCT_SKIMG_OK);
+        const product_skimg2_handle_t *pa = product_skimg2_window_pin(&dslot, 0);
+        assert(pa == ha);
+
+        inflight_gate_t gate;
+        atomic_init(&gate.entered, 0);
+        atomic_init(&gate.release, 0);
+        gate.target = pa;
+        product_skimg2_set_test_inflight_hook(test_inflight_pause_hook, &gate);
+
+        worker_admit_args_t wargs = { &dslot, pa, idx10, T0, SK_SCOPE_INVALID };
+        pthread_t wt, ct;
+        assert(pthread_create(&wt, NULL, worker_admit_thread, &wargs) == 0);
+        while (!atomic_load_explicit(&gate.entered, memory_order_acquire)) {
+            struct timespec ts = { 0, 200000 };
+            nanosleep(&ts, NULL);
+        }
+
+        ctrl_op_args_t cargs = { &dslot, hb2, T0 + 10000000ULL, -99, 0 };
+        atomic_init(&cargs.done, 0);
+        assert(pthread_create(&ct, NULL, ctrl_op_thread, &cargs) == 0);
+
+        /* Control thread MUST still be blocked waiting for the in-flight worker! */
+        struct timespec hold = { 0, 15000000 }; /* 15 ms */
+        nanosleep(&hold, NULL);
+        assert(atomic_load_explicit(&cargs.done, memory_order_acquire) == 0);
+
+        /* Release worker -> both worker and control thread complete cleanly */
+        atomic_store_explicit(&gate.release, 1, memory_order_release);
+        assert(pthread_join(wt, NULL) == 0);
+        assert(pthread_join(ct, NULL) == 0);
+        product_skimg2_set_test_inflight_hook(NULL, NULL);
+        assert(wargs.res == SK_SCOPE_ALLOW);
+        assert(cargs.rc == PRODUCT_SKIMG_OK);
+        /* Subsequent calls on retired pa MUST immediately return SK_SCOPE_RETIRED */
+        assert(product_skimg2_scope_admit(pa, idx10, 0, T0 + 20000000ULL, 100) == SK_SCOPE_RETIRED);
+        product_skimg2_window_unpin(&dslot, 0);
+        product_skimg2_slot_destroy(&dslot);
+    }
+#endif
+
     unlink(spath);
-    printf("cut1b2_scope_runtime: PASS (validate, CAS, real-LEASE-release, max_conns-oneshot, dual-pin-hotswap, epoch-iso)\n");
+    printf("cut1b2_scope_runtime: PASS (validate, CAS, real-LEASE-release, mode-switch-reset, in-flight-drain, max_conns-oneshot, dual-pin-hotswap, full-ledger-stale-close)\n");
 }
 
 /* Build a multi-rule, multi-predicate synthetic SKIMG002 exercising every
