@@ -403,6 +403,7 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u64 acquired, released, retired, mismatches;
   u64 generation, revision, snapshot_hash;
+  u32 hint_slot;
   product_policy_cache_t cache;
   product_domain_cache_t sni_memberships;
 } product_policy_worker_t;
@@ -541,7 +542,6 @@ typedef struct
   product_flow_scope_slot_t *flow_scopes[PRODUCT_GRAPH_WORKERS];
   product_flow_skimg2_plan_t *flow_plans[PRODUCT_GRAPH_WORKERS];
   product_policy_frame_telemetry_t *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
-  u32 policy_worker_hint_slot[PRODUCT_GRAPH_WORKERS];
   const product_skimg2_handle_t *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_publishes;
@@ -2296,8 +2296,12 @@ VLIB_NODE_FN (product_packet_policy_node)
                 }
               for (u32 k = 0; k < win_n; ++k)
                 if (win_elig[k])
-                  win_slot[k] = product_flow_runtime_prefetch_hint_slot (
+                  win_slot[k] = product_flow_runtime_prefetch_index_slot (
                     win_pool, win_meta[k].canonical_hash);
+              for (u32 k = 0; k < win_n; ++k)
+                if (win_elig[k] && win_slot[k] != SK_FLOW_SLOT_MISS)
+                  win_slot[k] = product_flow_runtime_match_index_slot (
+                    win_pool, win_slot[k], win_meta[k].canonical_hash);
               if (sk_wave_partition_hits (win_slot, win_n, hit_idx, &n_hits, miss_idx, &n_misses) == 0)
                 {
                   u32 prev_slot = SK_FLOW_SLOT_MISS;
@@ -2402,7 +2406,7 @@ VLIB_NODE_FN (product_packet_policy_node)
             }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
           if (win_prepared)
-            graph->policy_worker_hint_slot[skimg2_worker] =
+            graph->policy_workers[skimg2_worker].hint_slot =
               win_slot[win_k] != SK_FLOW_SLOT_MISS ? (win_slot[win_k] + 1U) : 0U;
 #endif
           policy_result = product_packet_graph_policy_on_owner (
@@ -2414,7 +2418,7 @@ VLIB_NODE_FN (product_packet_policy_node)
             );
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
           if (win_prepared)
-            graph->policy_worker_hint_slot[skimg2_worker] = 0U;
+            graph->policy_workers[skimg2_worker].hint_slot = 0U;
 #endif
         }
 #else
@@ -2424,7 +2428,7 @@ VLIB_NODE_FN (product_packet_policy_node)
         product_packet_graph_platform_facts_unknown (&lease.platform);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       if (win_prepared)
-        graph->policy_worker_hint_slot[skimg2_worker] =
+        graph->policy_workers[skimg2_worker].hint_slot =
           win_slot[win_k] != SK_FLOW_SLOT_MISS ? (win_slot[win_k] + 1U) : 0U;
 #endif
       policy_result = product_packet_graph_policy_on_owner (
@@ -2436,7 +2440,7 @@ VLIB_NODE_FN (product_packet_policy_node)
             );
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       if (win_prepared)
-        graph->policy_worker_hint_slot[skimg2_worker] = 0U;
+        graph->policy_workers[skimg2_worker].hint_slot = 0U;
 #endif
 #endif
       if (policy_result != PRODUCT_PACKET_OK
@@ -4069,8 +4073,8 @@ product_packet_graph_flow_observe (
        !return_incarnation))
     return;
   u32 hint_slot = (worker < PRODUCT_GRAPH_WORKERS
-                   && product_packet_graph_main.policy_worker_hint_slot[worker])
-    ? (product_packet_graph_main.policy_worker_hint_slot[worker] - 1U) : UINT32_MAX;
+                   && product_packet_graph_main.policy_workers[worker].hint_slot)
+    ? (product_packet_graph_main.policy_workers[worker].hint_slot - 1U) : UINT32_MAX;
   product_flow_entry_status_t status = existing_only
     ? product_flow_entry_observe_existing (pool, &lease->assignment,
         &packet, stage_verdict, return_incarnation, &observation)
@@ -7101,8 +7105,9 @@ product_packet_graph_policy_on_owner (
   snapshot.frame_tel = tel_worker < PRODUCT_GRAPH_WORKERS
     ? graph->policy_worker_frame[tel_worker] : NULL;
   u32 saved_hint_slot = tel_worker < PRODUCT_GRAPH_WORKERS
-    ? graph->policy_worker_hint_slot[tel_worker] : 0U;
+    ? graph->policy_workers[tel_worker].hint_slot : 0U;
   u32 owner_hint_slot = saved_hint_slot ? (saved_hint_slot - 1U) : UINT32_MAX;
+  int hint_slot_overridden = 0;
   if (frame_skimg2)
     {
       u64 sk_gen = product_skimg2_generation (frame_skimg2);
@@ -7293,7 +7298,11 @@ product_packet_graph_policy_on_owner (
               || (pre_ce->http_mode == PRODUCT_HTTP_NOT_HTTP
                   && pre_ce->http.prefix_length == 0)))
         {
-          graph->policy_worker_hint_slot[tel_worker] = pre_cslot + 1U;
+          if (pre_cslot + 1U != saved_hint_slot)
+            {
+              graph->policy_workers[tel_worker].hint_slot = pre_cslot + 1U;
+              hint_slot_overridden = 1;
+            }
           u8 pred_side = lease->assignment.source_is_a != pre_ce->origin_is_endpoint_a ? 1U : 0U;
           const product_skimg2_dir_plan_t *plan =
             &graph->flow_plans[tel_worker][pre_cslot].dir[pred_side];
@@ -7920,8 +7929,8 @@ product_packet_graph_policy_on_owner (
       (unsigned long long) snapshot.bank->generation, (unsigned long long) snapshot.bank->revision,
       (unsigned long long) snapshot.bank->snapshot_hash, (unsigned long long) product_packet_event_clock_ns ());
 #endif
-  if (tel_worker < PRODUCT_GRAPH_WORKERS)
-    graph->policy_worker_hint_slot[tel_worker] = saved_hint_slot;
+  if (hint_slot_overridden)
+    graph->policy_workers[tel_worker].hint_slot = saved_hint_slot;
 #ifndef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_policy_snapshot_release (graph, &snapshot);
 #endif

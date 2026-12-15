@@ -317,11 +317,22 @@ find_entry_hinted (const product_flow_runtime_t *pool,
 {
   if (hint_slot < pool->virgin_next)
     {
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      const flow_index_t *projection = &pool->index[hint_slot];
+      if (projection->canonical_hash == assignment->canonical_hash
+          && key_equal (&projection->key, &assignment->key))
+        {
+          const product_flow_entry_t *entry = &pool->slots[hint_slot].entry;
+          if (entry->linked && entry->in_use)
+            return hint_slot;
+        }
+#else
       const product_flow_entry_t *entry = &pool->slots[hint_slot].entry;
       if (entry->linked && entry->in_use
           && entry->canonical_hash == assignment->canonical_hash
           && key_equal (&entry->key, &assignment->key))
         return hint_slot;
+#endif
     }
   return find_entry (pool, assignment);
 }
@@ -347,7 +358,7 @@ product_flow_runtime_prefetch_bucket (
 }
 
 uint32_t
-product_flow_runtime_prefetch_hint_slot (
+product_flow_runtime_prefetch_index_slot (
   const product_flow_runtime_t *pool, uint64_t canonical_hash)
 {
   if (!pool || !pool->buckets || !pool->bucket_count)
@@ -355,9 +366,26 @@ product_flow_runtime_prefetch_hint_slot (
   uint32_t slot = pool->buckets[bucket_for (pool, canonical_hash)];
   if (slot == NO_SLOT || slot >= pool->virgin_next)
     return NO_SLOT;
-  if (pool->index[slot].canonical_hash != canonical_hash)
-    return NO_SLOT;
+  prefetch_read (&pool->index[slot]);
   return slot;
+}
+
+uint32_t
+product_flow_runtime_match_index_slot (
+  const product_flow_runtime_t *pool, uint32_t slot, uint64_t canonical_hash)
+{
+  if (!pool || slot == NO_SLOT || slot >= pool->virgin_next)
+    return NO_SLOT;
+  const flow_index_t *projection = &pool->index[slot];
+  return projection->canonical_hash == canonical_hash ? slot : NO_SLOT;
+}
+
+uint32_t
+product_flow_runtime_prefetch_hint_slot (
+  const product_flow_runtime_t *pool, uint64_t canonical_hash)
+{
+  uint32_t slot = product_flow_runtime_prefetch_index_slot (pool, canonical_hash);
+  return product_flow_runtime_match_index_slot (pool, slot, canonical_hash);
 }
 
 void
@@ -370,11 +398,6 @@ product_flow_runtime_prefetch_slot_state (
   prefetch_read (&entry->incarnation);
   prefetch_read (&entry->protocol_state);
   prefetch_read (&entry->policy_revision);
-  if (!entry->http.identify_done)
-    {
-      prefetch_read (&entry->sni.deadline_us);
-      prefetch_read (&entry->lpi.stop_reason);
-    }
 }
 
 void

@@ -260,6 +260,10 @@ void product_flow_runtime_prefetch (
   const product_owner_assignment_t *assignment, product_flow_prefetch_stage_t stage);
 void product_flow_runtime_prefetch_bucket (
   const product_flow_runtime_t *runtime, uint64_t canonical_hash);
+uint32_t product_flow_runtime_prefetch_index_slot (
+  const product_flow_runtime_t *runtime, uint64_t canonical_hash);
+uint32_t product_flow_runtime_match_index_slot (
+  const product_flow_runtime_t *runtime, uint32_t slot, uint64_t canonical_hash);
 uint32_t product_flow_runtime_prefetch_hint_slot (
   const product_flow_runtime_t *runtime, uint64_t canonical_hash);
 void product_flow_runtime_prefetch_slot_state (

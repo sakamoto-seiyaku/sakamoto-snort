@@ -1469,7 +1469,9 @@ product_root_nfqueue_prepare_completion (
 #else
   int send_flags = 0;
 #endif
-  if (lane->internal_settlements <= product_packet_graph_trace_limit () / nm->lane_count)
+  u32 prep_tlim = product_packet_graph_trace_limit ();
+  u64 prep_lane_tlim = !prep_tlim ? 0 : (nm->lane_count <= 1 ? prep_tlim : prep_tlim / nm->lane_count);
+  if (prep_lane_tlim && lane->internal_settlements <= prep_lane_tlim)
     fprintf (stderr, "s203 event=verdict source=NFQ_CAPTURED thread=%u lane=%u queue=%u packet=%u obligation=%llu generation=%llu verdict=%u owner=%u\n",
       vm->thread_index, lane_index, lane->queue_id, packet_id,
       (unsigned long long) obligation->token, (unsigned long long) obligation->queue_generation,
@@ -1516,7 +1518,8 @@ product_root_nfqueue_finish_completion (product_root_verdict_work_t *work,
       lane->verdict_succeeded++;
       if (!work->batch_nm) clib_atomic_fetch_add_relax (&nm->verdict_succeeded, 1);
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
-      if ((completion->flags & PRODUCT_COMPLETION_POLICY_QUALIFIED)
+      if (!work->batch_nm
+          && (completion->flags & PRODUCT_COMPLETION_POLICY_QUALIFIED)
           && !capacity_bypass && !dns_admission_drop &&
           !(completion->flags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
         {
@@ -1543,8 +1546,10 @@ product_root_nfqueue_finish_completion (product_root_verdict_work_t *work,
             clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, 1);
         }
     }
+  u32 fin_tlim = product_packet_graph_trace_limit ();
+  u64 fin_lane_tlim = !fin_tlim ? 0 : (nm->lane_count <= 1 ? fin_tlim : fin_tlim / nm->lane_count);
   if (send_flags || (completion->flags & PRODUCT_COMPLETION_TRACE)
-      || lane->internal_settlements <= product_packet_graph_trace_limit () / nm->lane_count)
+      || (fin_lane_tlim && lane->internal_settlements <= fin_lane_tlim))
     fprintf (stderr, "s242 event=verdict_syscall source=NFQ_CAPTURED generation=%llu thread=%u lane=%u fd=%d queue=%u packet=%u token=%llu verdict=%u flags=%d result=%lld errno=%d outcome=%u\n",
       (unsigned long long) obligation->queue_generation, vm->thread_index,
       lane_index, lane->fd, lane->queue_id, packet_id,
@@ -1681,6 +1686,9 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
 #if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 1
   /* Same prepared window and flush time as the other senders. */
   u32 nm_ok = 0, nm_fail_def = 0, nm_fail_unk = 0;
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+  u32 pq_ok = 0, pq_allow = 0, pq_drop = 0;
+#endif
   for (u32 i = 0; i < count; ++i)
     {
       lane->graph_sendto_calls++;
@@ -1692,7 +1700,24 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
         : sent < 0 ? PRODUCT_VERDICT_FAILED_DEFINITE : PRODUCT_VERDICT_OUTCOME_UNKNOWN;
       if (work[0].batch_nm)
         {
-          if (outcome == PRODUCT_VERDICT_SUCCEEDED) ++nm_ok;
+          if (outcome == PRODUCT_VERDICT_SUCCEEDED)
+            {
+              ++nm_ok;
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+              u32 cflags = work[i].pending->completion.flags;
+              if ((cflags & PRODUCT_COMPLETION_POLICY_QUALIFIED)
+                  && !work[i].capacity_bypass && !work[i].dns_admission_drop
+                  && !(cflags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
+                {
+                  ++pq_ok;
+                  if (cflags & PRODUCT_COMPLETION_POLICY_QUALIFIED_MATCHED)
+                    {
+                      if (work[i].verdict == NF_ACCEPT) ++pq_allow;
+                      else ++pq_drop;
+                    }
+                }
+#endif
+            }
           else if (outcome == PRODUCT_VERDICT_FAILED_DEFINITE) ++nm_fail_def;
           else ++nm_fail_unk;
         }
@@ -1706,6 +1731,11 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
         clib_atomic_fetch_add_relax (&nm->verdict_failed, nm_fail_def + nm_fail_unk);
       if (nm_fail_def) clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, nm_fail_def);
       if (nm_fail_unk) clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, nm_fail_unk);
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+      if (pq_ok) __atomic_fetch_add (&lane->policy_qualified_succeeded, pq_ok, __ATOMIC_RELAXED);
+      if (pq_allow) __atomic_fetch_add (&lane->policy_qualified_matched_allow_succeeded, pq_allow, __ATOMIC_RELAXED);
+      if (pq_drop) __atomic_fetch_add (&lane->policy_qualified_matched_drop_succeeded, pq_drop, __ATOMIC_RELAXED);
+#endif
     }
 #elif SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 3
   /* A single contiguous command datagram, with each child length unchanged.
@@ -1728,7 +1758,30 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
     {
       product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
       if (outcome == PRODUCT_VERDICT_SUCCEEDED)
-        clib_atomic_fetch_add_relax (&nm->verdict_succeeded, count);
+        {
+          clib_atomic_fetch_add_relax (&nm->verdict_succeeded, count);
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+          u32 pq_ok = 0, pq_allow = 0, pq_drop = 0;
+          for (u32 i = 0; i < count; ++i)
+            {
+              u32 cflags = work[i].pending->completion.flags;
+              if ((cflags & PRODUCT_COMPLETION_POLICY_QUALIFIED)
+                  && !work[i].capacity_bypass && !work[i].dns_admission_drop
+                  && !(cflags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
+                {
+                  ++pq_ok;
+                  if (cflags & PRODUCT_COMPLETION_POLICY_QUALIFIED_MATCHED)
+                    {
+                      if (work[i].verdict == NF_ACCEPT) ++pq_allow;
+                      else ++pq_drop;
+                    }
+                }
+            }
+          if (pq_ok) __atomic_fetch_add (&lane->policy_qualified_succeeded, pq_ok, __ATOMIC_RELAXED);
+          if (pq_allow) __atomic_fetch_add (&lane->policy_qualified_matched_allow_succeeded, pq_allow, __ATOMIC_RELAXED);
+          if (pq_drop) __atomic_fetch_add (&lane->policy_qualified_matched_drop_succeeded, pq_drop, __ATOMIC_RELAXED);
+#endif
+        }
       else
         {
           clib_atomic_fetch_add_relax (&nm->verdict_failed, count);
@@ -1742,6 +1795,9 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
     product_root_nfqueue_finish_completion (&work[i], outcome, sent, error);
 #else
   u32 nm_ok = 0, nm_fail_def = 0, nm_fail_unk = 0;
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+  u32 pq_ok = 0, pq_allow = 0, pq_drop = 0;
+#endif
   for (u32 first = 0; first < count;)
     {
       lane->graph_sendmmsg_calls++;
@@ -1758,7 +1814,24 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
           int full = messages[at].msg_len == requests[at].nlh.nlmsg_len;
           if (work[0].batch_nm)
             {
-              if (full) ++nm_ok;
+              if (full)
+                {
+                  ++nm_ok;
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+                  u32 cflags = work[at].pending->completion.flags;
+                  if ((cflags & PRODUCT_COMPLETION_POLICY_QUALIFIED)
+                      && !work[at].capacity_bypass && !work[at].dns_admission_drop
+                      && !(cflags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
+                    {
+                      ++pq_ok;
+                      if (cflags & PRODUCT_COMPLETION_POLICY_QUALIFIED_MATCHED)
+                        {
+                          if (work[at].verdict == NF_ACCEPT) ++pq_allow;
+                          else ++pq_drop;
+                        }
+                    }
+#endif
+                }
               else ++nm_fail_unk;
             }
           product_root_nfqueue_finish_completion (&work[at],
@@ -1790,6 +1863,11 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
         clib_atomic_fetch_add_relax (&nm->verdict_failed, nm_fail_def + nm_fail_unk);
       if (nm_fail_def) clib_atomic_fetch_add_relax (&nm->verdict_failed_definite, nm_fail_def);
       if (nm_fail_unk) clib_atomic_fetch_add_relax (&nm->verdict_outcome_unknown, nm_fail_unk);
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+      if (pq_ok) __atomic_fetch_add (&lane->policy_qualified_succeeded, pq_ok, __ATOMIC_RELAXED);
+      if (pq_allow) __atomic_fetch_add (&lane->policy_qualified_matched_allow_succeeded, pq_allow, __ATOMIC_RELAXED);
+      if (pq_drop) __atomic_fetch_add (&lane->policy_qualified_matched_drop_succeeded, pq_drop, __ATOMIC_RELAXED);
+#endif
     }
 #endif
 }
@@ -1860,6 +1938,10 @@ product_root_input_batch_flush (vlib_main_t *vm,
   if (!batch->count) return 0;
   u32 submitted = product_packet_graph_submit_external_batch (
     vm, batch->items, batch->count, accepted);
+  u32 flush_tlim = product_packet_graph_trace_limit ();
+  u64 lane_tlim = !flush_tlim ? 0 : (nm->lane_count <= 1 ? flush_tlim : flush_tlim / nm->lane_count);
+  if (submitted)
+    clib_atomic_fetch_add_relax (&nm->packets_submitted, submitted);
   for (u32 i = 0; i < batch->count; ++i)
     {
       const product_packet_graph_external_item_t *item = &batch->items[i];
@@ -1867,9 +1949,7 @@ product_root_input_batch_flush (vlib_main_t *vm,
       if (accepted[i])
         {
           lane->packets_submitted++;
-          clib_atomic_fetch_add_relax (&nm->packets_submitted, 1);
-          if (lane->packets_submitted <=
-                product_packet_graph_trace_limit () / nm->lane_count)
+          if (lane_tlim && lane->packets_submitted <= lane_tlim)
             fprintf (stderr, "s203 event=frame_accept source=NFQ_CAPTURED thread=%u lane=%u queue=%u packet=%u buffer=%u obligation=%llu generation=%llu\n",
               vm->thread_index, lane->lane_index, lane->queue_id,
               obligation->packet_id, item->buffer_index,
@@ -2053,6 +2133,8 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
   const sakamoto_product_network_snapshot_t *cached_network =
     n_prep ? product_network_snapshot_current () : 0;
   int cached_dns_adapter = n_prep ? product_root_dns_adapter_enabled () : 0;
+  u32 read_tlim = product_packet_graph_trace_limit ();
+  const u64 read_lane_tlim = !read_tlim ? 0 : (nm->lane_count <= 1 ? read_tlim : read_tlim / nm->lane_count);
 
   for (u32 budget = 0; budget < limit; budget++)
     {
@@ -2096,7 +2178,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
             }
           lane->receive_datagrams++;
           lane->reserve_losses++;
-          if (lane->reserve_losses <= product_packet_graph_trace_limit () / nm->lane_count)
+          if (read_lane_tlim && lane->reserve_losses <= read_lane_tlim)
             fprintf (stderr, "s233 event=ingress_loss generation=%llu thread=%u lane=%u queue=%u reason=reserve_exhausted bytes=%lld verdict_attempted=0\n",
               (unsigned long long) lane->generation, vm->thread_index,
               lane->lane_index, lane->queue_id, (long long) received);
@@ -2143,7 +2225,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         {
           lane->identity_losses++;
           clib_atomic_fetch_add_relax (&nm->ingress_identity_missing, 1);
-          if (lane->identity_losses <= product_packet_graph_trace_limit () / nm->lane_count)
+          if (read_lane_tlim && lane->identity_losses <= read_lane_tlim)
             fprintf (stderr, "s233 event=ingress_loss generation=%llu thread=%u lane=%u queue=%u reason=missing_identity bytes=%lld verdict_attempted=0\n",
               (unsigned long long) lane->generation, vm->thread_index,
               lane->lane_index, lane->queue_id, (long long) received);
@@ -2173,14 +2255,17 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
 
       lane->callback_thread = vm->thread_index;
       lane->callback_tls = vlib_get_thread_index ();
-      if (lane->packets_seen < product_packet_graph_trace_limit () / nm->lane_count)
+      int trace_seen = read_lane_tlim && lane->packets_seen < read_lane_tlim;
+      if (trace_seen)
         {
           lane->last_cpu = UINT32_MAX;
           syscall (SYS_getcpu, &lane->last_cpu, 0, 0);
         }
       lane->packets_seen++;
       b_seen++;
-      product_root_nfqueue_packet_t observed = packet;
+      product_root_nfqueue_packet_t observed;
+      if (trace_seen)
+        observed = packet;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
       /* Capture scope belongs to the supervisor's kernel rules. A configured
        * subject is not a packet identity, including across user namespaces.
@@ -2271,10 +2356,15 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         case NF_INET_LOCAL_OUT: platform.direction = PRODUCT_PACKET_DIRECTION_OUTPUT; break;
         default: platform.direction = PRODUCT_PACKET_DIRECTION_UNKNOWN; break;
         }
-      product_root_dns_admission_facts_t tcp_route_facts = {0};
-      int retained_tcp_route = packet.hook != NF_INET_FORWARD &&
-        (packet.mark & PRODUCT_ROOT_DNS_TCP_MARK_MASK) &&
-        product_root_dns_admission_query (packet.payload, packet.payload_length, &tcp_route_facts) && tcp_route_facts.protocol == 6;
+      int retained_tcp_route = 0;
+      if (packet.hook != NF_INET_FORWARD
+          && (packet.mark & PRODUCT_ROOT_DNS_TCP_MARK_MASK))
+        {
+          product_root_dns_admission_facts_t tcp_route_facts = {0};
+          retained_tcp_route = product_root_dns_admission_query (
+            packet.payload, packet.payload_length, &tcp_route_facts)
+            && tcp_route_facts.protocol == 6;
+        }
       if (packet.hook != NF_INET_FORWARD
           && ((n_prep ? cached_dns_adapter : product_root_dns_adapter_enabled ())
               || retained_tcp_route))
@@ -2344,7 +2434,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           continue;
         }
       obligation_id = pending->completion.obligation.token;
-      if (lane->packets_seen <= product_packet_graph_trace_limit () / nm->lane_count)
+      if (trace_seen)
         {
         fprintf (stderr, "s232 event=packet_snapshot generation=%llu token=%llu revision=%llu event_elapsed_ns=%llu ifindex=%u context=%u availability=%u\n",
           (unsigned long long) nm->generation, (unsigned long long) obligation_id,
@@ -2424,7 +2514,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         {
           lane->packets_submitted++;
           clib_atomic_fetch_add_relax (&nm->packets_submitted, 1);
-          if (lane->packets_submitted <= product_packet_graph_trace_limit () / nm->lane_count)
+          if (read_lane_tlim && lane->packets_submitted <= read_lane_tlim)
           fprintf(stderr, "s203 event=frame_accept source=NFQ_CAPTURED thread=%u lane=%u queue=%u packet=%u buffer=%u obligation=%llu generation=%llu\n",
             vm->thread_index, lane->lane_index, lane->queue_id, packet.packet_id,
             buffer_index, (unsigned long long)obligation_id,

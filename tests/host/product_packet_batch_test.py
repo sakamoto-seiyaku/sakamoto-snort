@@ -149,7 +149,7 @@ typedef struct {
   const void *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
   void *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
-  u32 policy_worker_hint_slot[PRODUCT_GRAPH_WORKERS];
+  struct { u32 hint_slot; } policy_workers[PRODUCT_GRAPH_WORKERS];
   void *flow_pools[PRODUCT_GRAPH_WORKERS];
   void *flow_plans[PRODUCT_GRAPH_WORKERS];
   void *flow_scopes[PRODUCT_GRAPH_WORKERS];
@@ -394,7 +394,8 @@ typedef void product_flow_runtime_t;
 typedef struct { u8 pad[64]; } product_flow_skimg2_plan_t;
 typedef struct { u8 pad[64]; } product_flow_scope_slot_t;
 static void product_flow_runtime_prefetch_bucket(const void *p, u64 h) { (void)p; (void)h; }
-static u32 product_flow_runtime_prefetch_hint_slot(const void *p, u64 h) { (void)p; (void)h; return SK_FLOW_SLOT_MISS; }
+static u32 product_flow_runtime_prefetch_index_slot(const void *p, u64 h) { (void)p; (void)h; return SK_FLOW_SLOT_MISS; }
+static u32 product_flow_runtime_match_index_slot(const void *p, u32 s, u64 h) { (void)p; (void)s; (void)h; return SK_FLOW_SLOT_MISS; }
 static void product_flow_runtime_prefetch_slot_state(const void *p, u32 s) { (void)p; (void)s; }
 static int sk_wave_partition_hits(const u32 *slots, u32 n, u16 *hits, u16 *nh, u16 *misses, u16 *nm) {
   (void)slots; (void)n; (void)hits; (void)misses; if(nh)*nh=0; if(nm)*nm=0; return 0;

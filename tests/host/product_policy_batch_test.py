@@ -491,8 +491,10 @@ static u64 product_packet_event_clock_ns(void) { static u64 clock; return ++cloc
 static void product_batch_prefetch_buffer(vlib_buffer_t **b,u32 index,u32 count,int data) {
   (void)b; (void)index; (void)count; (void)data;
 }
-static u32 prefetch_bucket_calls, prefetch_hint_calls, prefetch_state_calls;
+static u32 prefetch_bucket_calls, prefetch_index_calls, match_index_calls, prefetch_hint_calls, prefetch_state_calls;
 static u32 stub_hint_slot_override = UINT32_MAX;
+static u32 inflight_hint_slots[32];
+static u32 inflight_hint_count;
 static int product_buffer_is_flow_end(const vlib_buffer_t *b) { (void)b; return 0; }
 static product_packet_terminal_intent_t product_metadata_terminal_intent(const product_buffer_metadata_t *m) {
   return (product_packet_terminal_intent_t)((m->state_bits >> 2) & 3U);
@@ -502,6 +504,16 @@ static int product_metadata_span_valid(const product_buffer_metadata_t *m, const
 }
 void product_flow_runtime_prefetch_bucket(const product_flow_runtime_t *pool, uint64_t canonical_hash) {
   (void)pool; (void)canonical_hash; prefetch_bucket_calls++;
+}
+uint32_t product_flow_runtime_prefetch_index_slot(const product_flow_runtime_t *pool, uint64_t canonical_hash) {
+  (void)pool; prefetch_index_calls++;
+  if (stub_hint_slot_override != UINT32_MAX) return stub_hint_slot_override;
+  return (canonical_hash & 1ULL) ? 0U : SK_FLOW_SLOT_MISS;
+}
+uint32_t product_flow_runtime_match_index_slot(const product_flow_runtime_t *pool, uint32_t slot, uint64_t canonical_hash) {
+  (void)pool; match_index_calls++;
+  if (slot == SK_FLOW_SLOT_MISS) return SK_FLOW_SLOT_MISS;
+  return (canonical_hash & 1ULL) ? slot : SK_FLOW_SLOT_MISS;
 }
 uint32_t product_flow_runtime_prefetch_hint_slot(const product_flow_runtime_t *pool, uint64_t canonical_hash) {
   (void)pool; prefetch_hint_calls++;
@@ -530,6 +542,10 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
   if(publish_inside_node) assert(e->generation==7);
   revisions[index]=e->revision; ++policy_calls;
   ++flow_observe_calls;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  if (inflight_hint_count < 32)
+    inflight_hint_slots[inflight_hint_count++] = product_packet_graph_main.policy_workers[0].hint_slot;
+#endif
   if(flow_interface_mode==1) {
     controlled_entry=(product_flow_entry_t){.in_use=1,.linked=1,.incarnation=77,
       .policy_generation=e->generation,.policy_revision=e->revision,.policy_snapshot_hash=e->snapshot_hash};
@@ -893,10 +909,12 @@ static void bounded_node(void) {
   assert(freed==3 && policy_calls==3 && enqueued==3 && enqueue_calls==1);
   assert(enqueued_indices[0]==100 && enqueued_indices[1]==102 && enqueued_indices[2]==104);
   assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
-  /* Cut 3c: multi-packet window with active flow_pools[0] drives sk_wave_partition_hits,
-   * bucket/hint/state prefetch, and cleans up policy_worker_hint_slot[0] after each packet. */
+  /* Cut 3c/3d: multi-packet window with active flow_pools[0] drives 3-stage wave prefetch
+   * (bucket -> index -> match -> sk_wave_partition_hits -> state), propagates in-flight
+   * policy_workers[0].hint_slot (slot+1 on hit, 0 on miss), and clears it after each packet. */
   reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
-  prefetch_bucket_calls=0; prefetch_hint_calls=0; prefetch_state_calls=0;
+  prefetch_bucket_calls=0; prefetch_index_calls=0; match_index_calls=0; prefetch_hint_calls=0; prefetch_state_calls=0;
+  inflight_hint_count=0; memset(inflight_hint_slots, 0, sizeof(inflight_hint_slots));
   stub_hint_slot_override = UINT32_MAX;
   int dummy_pool_w = 1;
   product_flow_skimg2_plan_t dummy_plans[4]; memset(dummy_plans, 0, sizeof(dummy_plans));
@@ -913,10 +931,13 @@ static void bounded_node(void) {
   }
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==6);
   assert(policy_calls==6 && enqueued==6 && enqueue_calls==1);
-  assert(prefetch_bucket_calls==6 && prefetch_hint_calls==6);
+  assert(prefetch_bucket_calls==6 && prefetch_index_calls==6 && match_index_calls==3);
   /* 3 hits all resolve to slot 0 and deduplicate consecutive identical slots -> 1 state prefetch */
   assert(prefetch_state_calls==1);
-  assert(product_packet_graph_main.policy_worker_hint_slot[0]==0U);
+  /* Verify in-flight hint_slot propagation: even indices hit slot 0 (-> 1U), odd indices miss (-> 0U) */
+  assert(inflight_hint_count==6);
+  for(u32 i=0;i<6;++i) assert(inflight_hint_slots[i] == ((i % 2 == 0) ? 1U : 0U));
+  assert(product_packet_graph_main.policy_workers[0].hint_slot==0U);
   product_packet_graph_main.flow_pools[0] = NULL;
   product_packet_graph_main.flow_plans[0] = NULL;
   product_packet_graph_main.flow_capacity = 0;
@@ -2798,9 +2819,10 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     product_policy_snapshot_release(g, &snap_drop);
   }
 
-  /* Case 14 (Cut 3c): product_observation_active()==0 skips observation emission,
+  /* Case 14 (Cut 3c/3d): product_observation_active()==0 skips observation emission,
    * steady-state plan_hit with identify_done==1 skips redundant expiry_changed(),
-   * and multi-packet window in product_packet_policy_node drives sk_wave_partition_hits. */
+   * and under active scopes tcp_payload_len>0 && identify_done==1 skips HTTP snapshot capture.
+   * (Multi-packet sk_wave_partition_hits + in-flight hint_slot propagation are tested in bounded_node.) */
   {
     product_skimg2_handle_t *h_c3 = build_pre_kind_img(21, 1);
     assert(h_c3 != NULL);
@@ -2848,7 +2870,7 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     assert(g->skimg2_plan_hits == ph0 + 1);
     assert(obs_observed_calls == obs0);
     assert(expiry_changed_calls == exp0);
-    assert(g->policy_worker_hint_slot[0] == 0U);
+    assert(g->policy_workers[0].hint_slot == 0U);
     /* Pkt 3: identify_done==0 & lpi/sni incomplete still calls expiry_changed even on plan HIT */
     controlled_identify_done = 0;
     controlled_entry.http.identify_done = 0;
@@ -2863,6 +2885,63 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
       ) == PRODUCT_PACKET_OK);
     assert(obs_observed_calls == obs0 + 1);
     assert(expiry_changed_calls == exp0 + 1);
+    product_skimg2_window_unpin(&g->skimg2_slot, 0);
+  }
+  /* Case 15 (Cut 3d / P2-3): Under active scopes with tcp_payload_len > 0,
+   * identify_done == 1 skips product_flow_http_snapshot_capture, while identify_done == 0 calls it. */
+  {
+    product_skimg2_handle_t *h_sc = build_prefinal_img(22, SKIMG2_ACCESS_ALLOW, 42, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE, 0);
+    assert(h_sc != NULL);
+    assert(product_skimg2_slot_publish(&g->skimg2_slot, h_sc) == 0);
+    const product_skimg2_handle_t *p_sc = product_skimg2_window_pin(&g->skimg2_slot, 0);
+    assert(p_sc != NULL && product_skimg2_scope_count(p_sc) == 1);
+    product_flow_http_snapshot_t hsnap_buf;
+    g->http_txn_scratch[0] = &hsnap_buf;
+    memset(&controlled_entry, 0, sizeof(controlled_entry));
+    controlled_entry.in_use = 1; controlled_entry.linked = 1;
+    controlled_entry.incarnation = 950; controlled_inc = 950;
+    controlled_entry.origin_is_endpoint_a = 1;
+    controlled_proto = 6; controlled_entry.key.protocol = 6;
+    controlled_http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_http_prefix_len = 0;
+    controlled_entry.http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_entry.lpi.stop_reason = 1;
+    controlled_entry.sni.stop = 1;
+    controlled_entry.http.identify_done = 1;
+    controlled_identify_done = 1;
+    controlled_slot = 6;
+    current_lookup_entry = &controlled_entry;
+    current_lookup_slot = controlled_slot;
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    memset(plan_slots, 0, sizeof(plan_slots));
+    product_packet_lease_t l_sc = scoped_lease(443, 120, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_sc.assignment.source_is_a = 1;
+    l_sc.facts.l4_header_length = 20;
+    l_sc.facts.transport_length = 100; /* tcp_payload_len == 80 > 0 */
+    l_sc.facts.tcp_flags = 0x18;
+    product_packet_graph_policy_evaluation_t ev_sc;
+    u32 hc0 = http_capture_calls;
+    memset(&ev_sc, 0, sizeof(ev_sc));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_sc, &ev_sc, 0, p_sc
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(http_capture_calls == hc0); /* Skipped because identify_done == 1! */
+    /* Now flip identify_done == 0 -> MUST capture HTTP snapshot */
+    controlled_identify_done = 0;
+    controlled_entry.http.identify_done = 0;
+    controlled_entry.lpi.stop_reason = 0;
+    memset(&ev_sc, 0, sizeof(ev_sc));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_sc, &ev_sc, 0, p_sc
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(http_capture_calls == hc0 + 1);
+    g->http_txn_scratch[0] = NULL;
+    controlled_proto = 0;
+    controlled_http_mode = 0;
     product_skimg2_window_unpin(&g->skimg2_slot, 0);
   }
 

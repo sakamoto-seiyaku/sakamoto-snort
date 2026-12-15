@@ -143,6 +143,16 @@ clear_owner_assignment (product_owner_assignment_t *assignment)
   assignment->execution_owner = PRODUCT_EXECUTION_OWNER_UNKNOWN;
 }
 
+static int
+prefix12_is_zero (const uint8_t address[16])
+{
+  uint64_t hi;
+  uint32_t mid;
+  memcpy (&hi, address, sizeof (hi));
+  memcpy (&mid, address + sizeof (hi), sizeof (mid));
+  return (hi | (uint64_t) mid) == 0;
+}
+
 product_packet_result_t
 product_owner_assign (const product_worker_layout_t *layout,
                       const product_packet_facts_t *facts,
@@ -186,10 +196,8 @@ product_owner_assign (const product_worker_layout_t *layout,
    * and hash for callers supplying arbitrary 16-byte address facts. */
   const uint8_t *source = facts->source_address;
   const uint8_t *destination = facts->destination_address;
-  static const uint8_t zero_prefix[12] = {0};
-  int ipv4 = facts->ip_family == 4 &&
-             !memcmp (source, zero_prefix, sizeof (zero_prefix)) &&
-             !memcmp (destination, zero_prefix, sizeof (zero_prefix));
+  int ipv4 = facts->ip_family == 4
+    && prefix12_is_zero (source) && prefix12_is_zero (destination);
   int order;
   if (ipv4)
     {
@@ -245,7 +253,13 @@ product_owner_assign (const product_worker_layout_t *layout,
   /* Metadata round trips compare the complete assignment, including padding. */
   const size_t tail = offsetof (product_owner_assignment_t, execution_owner);
   memset ((uint8_t *) assignment + tail, 0, sizeof (*assignment) - tail);
-  assignment->execution_owner = (uint16_t) (hash % layout->worker_count);
+  uint32_t workers = layout->worker_count;
+  if (workers == 1U)
+    assignment->execution_owner = 0;
+  else if ((workers & (workers - 1U)) == 0U)
+    assignment->execution_owner = (uint16_t) (hash & (workers - 1U));
+  else
+    assignment->execution_owner = (uint16_t) (hash % workers);
   assignment->source_is_a = source_is_a;
   assignment->valid = 1;
   return PRODUCT_PACKET_OK;

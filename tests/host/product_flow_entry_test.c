@@ -722,11 +722,119 @@ int main(void) {
       assert(uo.entry->sni.deadline_us == 0);
       assert(product_flow_scheduled_deadline(uo.entry) == uo.entry->deadline_us);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      /* Verify 3-stage wave prefetch (bucket -> index -> match -> state) unconditionally hits */
       product_flow_runtime_prefetch_bucket(cpool, ua.canonical_hash);
-      uint32_t hint_a = product_flow_runtime_prefetch_hint_slot(cpool, ua.canonical_hash);
-      if (hint_a != UINT32_MAX) product_flow_runtime_prefetch_slot_state(cpool, hint_a);
+      uint32_t idx_a = product_flow_runtime_prefetch_index_slot(cpool, ua.canonical_hash);
+      assert(idx_a != UINT32_MAX);
+      uint32_t hint_a = product_flow_runtime_match_index_slot(cpool, idx_a, ua.canonical_hash);
+      assert(hint_a == slot_a);
+      assert(product_flow_runtime_prefetch_hint_slot(cpool, ua.canonical_hash) == slot_a);
+      assert(product_flow_runtime_match_index_slot(cpool, idx_a, ua.canonical_hash ^ 1ULL) == UINT32_MAX);
+      product_flow_runtime_prefetch_slot_state(cpool, hint_a);
+      assert(product_flow_runtime_prefetch_index_slot(NULL, ua.canonical_hash) == UINT32_MAX);
       assert(product_flow_runtime_prefetch_hint_slot(NULL, ua.canonical_hash) == UINT32_MAX);
 #endif
+      /* P2-3: Unlinked/closing slot (in_use==1 && linked==0) MUST be rejected by find_entry_hinted */
+      {
+        product_flow_runtime_t *epool = NULL;
+        assert(product_flow_runtime_create(&epool, 0, 1, 1, 8) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        assert(product_flow_runtime_set_end_callback(epool, record_uid_replacement, NULL) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        product_flow_entry_observation_t eo = {0};
+        product_flow_entry_packet_t ep = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 64, 7000000ULL);
+        ep.facts = &uf;
+        assert(product_flow_entry_observe(epool, &ua, &ep, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &eo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        uint32_t eslot = eo.slot; uint64_t einc = eo.entry->incarnation;
+        assert(product_flow_runtime_close(epool, eslot, 1, einc, PRODUCT_FLOW_END_REPLACED) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        assert(product_flow_runtime_entry(epool, eslot)->in_use == 1 && product_flow_runtime_entry(epool, eslot)->linked == 0);
+        assert(product_flow_entry_current_hinted(epool, &ua, 1, 7000200ULL, eslot, &found) == NULL && found == UINT32_MAX);
+        assert(product_flow_runtime_release_end(epool, eslot, 1, einc, PRODUCT_FLOW_END_REPLACED) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        product_flow_runtime_destroy(epool);
+      }
+      /* P2-3: TCP non-HTTP flow reaches identify_done==1, then snapshot_restore resets it 1 -> 0 */
+      {
+        product_packet_facts_t tf = facts(4, 6, 8443);
+        tf.source_port = 44001;
+        product_owner_assignment_t ta, trep;
+        assert(product_owner_assign(&single_layout, &tf, &ta) == PRODUCT_PACKET_OK);
+        product_packet_facts_t trf = tf;
+        memcpy(trf.source_address, tf.destination_address, 16);
+        memcpy(trf.destination_address, tf.source_address, 16);
+        trf.source_port = tf.destination_port; trf.destination_port = tf.source_port;
+        assert(product_owner_assign(&single_layout, &trf, &trep) == PRODUCT_PACKET_OK);
+        product_flow_entry_observation_t to = {0};
+        product_flow_entry_packet_t tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 60, 8000000ULL);
+        tf.tcp_flags = 0x02; tf.tcp_sequence = 100; tp.facts = &tf;
+        assert(product_flow_entry_observe(cpool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        uint32_t tslot = to.slot; uint64_t tinc = to.entry->incarnation;
+        trf.tcp_flags = 0x12; trf.tcp_sequence = 200; trf.tcp_acknowledgment = 101;
+        tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_INPUT, 60, 8000100ULL); tp.facts = &trf;
+        assert(product_flow_entry_observe(cpool, &trep, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        tf.tcp_flags = 0x10; tf.tcp_sequence = 101; tf.tcp_acknowledgment = 201;
+        tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52, 8000200ULL); tp.facts = &tf;
+        assert(product_flow_entry_observe(cpool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        /* Capture snapshot before driving non-HTTP binary payload to stop */
+        product_flow_http_snapshot_capture(to.entry, hsnap);
+        assert(to.entry->http.identify_done == 0U);
+        static const uint8_t bin_pay[24] = { 0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44 };
+        tf.tcp_flags = 0x18; tf.transport_length = 20U + sizeof(bin_pay);
+        for (unsigned k = 0; k < PRODUCT_LPI_MAX_ATTEMPTS + 2U; ++k) {
+          tf.tcp_sequence = 101U + k * (uint32_t)sizeof(bin_pay);
+          tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52 + sizeof(bin_pay), 8001000ULL + k * 100ULL);
+          tp.facts = &tf;
+          assert(product_flow_entry_observe(cpool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+          assert(product_flow_entry_identify(cpool, tslot, 1, tinc, &tf, bin_pay, sizeof(bin_pay)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        }
+        assert(to.entry->http_mode == PRODUCT_HTTP_NOT_HTTP);
+        assert(to.entry->http.identify_done == 1U && product_flow_entry_is_identify_done(to.entry) == 1);
+        /* Rollback via product_flow_http_snapshot_restore MUST clear identify_done 1 -> 0 */
+        assert(product_flow_http_snapshot_restore(cpool, tslot, 1, tinc, hsnap) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        assert(to.entry->http.identify_done == 0U && product_flow_entry_is_identify_done(to.entry) == 0);
+      }
+      /* P2-3: TCP HTTP direct-target flow MUST keep identify_done==0 even after LPI+SNI stop */
+      {
+        product_packet_facts_t hf2 = facts(4, 6, 8080);
+        hf2.source_port = 44002;
+        product_owner_assignment_t ha2, hrep2;
+        assert(product_owner_assign(&single_layout, &hf2, &ha2) == PRODUCT_PACKET_OK);
+        product_packet_facts_t hrf2 = hf2;
+        memcpy(hrf2.source_address, hf2.destination_address, 16);
+        memcpy(hrf2.destination_address, hf2.source_address, 16);
+        hrf2.source_port = hf2.destination_port; hrf2.destination_port = hf2.source_port;
+        assert(product_owner_assign(&single_layout, &hrf2, &hrep2) == PRODUCT_PACKET_OK);
+        product_flow_entry_observation_t ho2 = {0};
+        product_flow_entry_packet_t hp2 = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 60, 9000000ULL);
+        hf2.tcp_flags = 0x02; hf2.tcp_sequence = 500; hp2.facts = &hf2;
+        assert(product_flow_entry_observe(cpool, &ha2, &hp2, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho2) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        uint32_t hslot2 = ho2.slot; uint64_t hinc2 = ho2.entry->incarnation;
+        hrf2.tcp_flags = 0x12; hrf2.tcp_sequence = 600; hrf2.tcp_acknowledgment = 501;
+        hp2 = packet(PRODUCT_FLOW_ENTRY_DIRECTION_INPUT, 60, 9000100ULL); hp2.facts = &hrf2;
+        assert(product_flow_entry_observe(cpool, &hrep2, &hp2, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho2) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        hf2.tcp_flags = 0x10; hf2.tcp_sequence = 501; hf2.tcp_acknowledgment = 601;
+        hp2 = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52, 9000200ULL); hp2.facts = &hf2;
+        assert(product_flow_entry_observe(cpool, &ha2, &hp2, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho2) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        static const uint8_t http_req[] = "GET http://keep.example/ HTTP/1.1\r\nHost: keep.example\r\n\r\n";
+        hf2.tcp_flags = 0x18; hf2.transport_length = 20U + (uint16_t)(sizeof(http_req) - 1U);
+        for (unsigned k = 0; k < PRODUCT_LPI_MAX_ATTEMPTS + 2U; ++k) {
+          hf2.tcp_sequence = 501U + k * (uint32_t)(sizeof(http_req) - 1U);
+          hp2 = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52 + (sizeof(http_req) - 1U), 9001000ULL + k * 100ULL);
+          hp2.facts = &hf2;
+          assert(product_flow_entry_observe(cpool, &ha2, &hp2, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho2) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+          assert(product_flow_entry_identify(cpool, hslot2, 1, hinc2, &hf2, http_req, sizeof(http_req) - 1U) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        }
+        assert(ho2.entry->http_mode == PRODUCT_HTTP_ACTIVE);
+        assert(ho2.entry->lpi.stop_reason != 0 && ho2.entry->sni.stop != 0);
+        assert(ho2.entry->http.identify_done == 0U && product_flow_entry_is_identify_done(ho2.entry) == 0);
+      }
+      /* Cut 3d: product_owner_assign fast modulo parity across worker_count=1, power-of-2, non-power-of-2 */
+      {
+        const uint32_t wcounts[] = { 1U, 2U, 3U, 4U, 5U, 8U, 12U, 16U };
+        for (size_t wi = 0; wi < sizeof(wcounts) / sizeof(wcounts[0]); ++wi) {
+          product_worker_layout_t wl = { wcounts[wi], UINT64_C(0x6f776e65722d3137) };
+          product_owner_assignment_t wa;
+          assert(product_owner_assign(&wl, &uf, &wa) == PRODUCT_PACKET_OK);
+          assert(wa.execution_owner == (uint16_t)(wa.canonical_hash % wcounts[wi]));
+        }
+      }
       product_flow_runtime_destroy(cpool);
     }
     free(hsnap);
