@@ -191,8 +191,14 @@ typedef struct {
  u8 window_credit;
  uint8_t vpn_multi_queue;
  product_runtime_owner_map_t owner_map;
+ int skimg2_slot;
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
+static int skimg2_allow_lease_last = -1;
+static void product_skimg2_slot_set_allow_lease(int *slot, int allow){
+ assert(slot == &product_packet_graph_main.skimg2_slot);
+ skimg2_allow_lease_last = allow;
+}
 static u64 product_packet_batch_stats[3];
 static unsigned calls,flow_end_debt,vpn_mode,policy_ready=1;
 static unsigned product_flow_end_buffer_debt(void){return flow_end_debt;}
@@ -240,6 +246,7 @@ int main(void){
  assert(!unsetenv(align));
  g->completion_return_frame_queue=1;
  assert(product_packet_graph_start_external(&vm,42,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
+ assert(skimg2_allow_lease_last==0);
  assert(g->primary_credit_limit==48 && g->enabled && g->accepting && g->adapter_kind==PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE);
  assert(!g->owner_map.root_hash_owners && !setenv(align,"1",1));
  unsigned before=calls;
@@ -249,6 +256,7 @@ int main(void){
  assert(g->primary_credit_limit==48 && g->generation==43 && g->owner_map.root_hash_owners==2);
  g->enabled=g->accepting=0;vpn_mode=1;
  assert(product_packet_graph_start_external(&vm,44,PRODUCT_ADAPTER_OBLIGATION_VPN_TUN));
+ assert(skimg2_allow_lease_last==1);
  assert(g->primary_credit_limit==48 && !g->trace_limit && g->adapter_kind==PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
  assert(!g->owner_map.root_hash_owners);
  assert(g->primary_ring_slots==64 && g->completion_ring_slots==128);

@@ -812,9 +812,11 @@ static void test_cut1b2_scope_runtime(void) {
     assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 2000) == SK_SCOPE_ALLOW);
     assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 2000) == SK_SCOPE_ALLOW);
     assert(product_skimg2_scope_admit(p1, idx10, 0, T0, 1000) == SK_SCOPE_RATE_LIMITED);
-    /* Wire LEASE scope 20 in forced-CAS slot: exact 20000 B burst across workers, 0 lease withhold! */
-    assert(product_skimg2_scope_admit(p1, idx20, 0, T0, 10000) == SK_SCOPE_ALLOW);
-    assert(product_skimg2_scope_admit(p1, idx20, 1, T0, 10000) == SK_SCOPE_ALLOW);
+    /* Wire LEASE scope 20 in forced-CAS slot: 4 x 1000 B on worker 0 leaves exact
+     * 16000 B centrally for worker 1 (would FAIL if LEASE withheld speculative credit!). */
+    for (int k = 0; k < 4; ++k)
+        assert(product_skimg2_scope_admit(p1, idx20, 0, T0, 1000) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_admit(p1, idx20, 1, T0, 16000) == SK_SCOPE_ALLOW);
     assert(product_skimg2_scope_admit(p1, idx20, 1, T0, 1) == SK_SCOPE_RATE_LIMITED);
     /* After 1 ms at 1 MB/s -> 1000 B refilled -> 1000 B allowed, next 100 B limited! */
     assert(product_skimg2_scope_admit(p1, idx10, 0, T0 + 1000000ULL, 1000) == SK_SCOPE_ALLOW);
@@ -833,6 +835,41 @@ static void test_cut1b2_scope_runtime(void) {
     assert(product_skimg2_scope_open(p1, idx10, &b3) == SK_SCOPE_ALLOW && b3.active && b3.epoch == 1);
     product_skimg2_scope_binding_t b4 = {0};
     assert(product_skimg2_scope_open(p1, idx10, &b4) == SK_SCOPE_QUOTA_EXCEEDED && !b4.active);
+
+    /* Wrong-slot same-epoch close test: open 2 connections in slot B (epoch 1, full),
+     * pass slot A's binding b3 to slot B -> MUST NOT consume b3 OR decrement slot B;
+     * closing b3 on its real slot A afterwards MUST succeed and free 1 slot in A! */
+    raw = build_scoped_skimg2(10, 1, scs, 2, 10, &len);
+    write_temp(spath, raw, len); free(raw);
+    product_skimg2_handle_t *hb = NULL;
+    assert(product_skimg2_map_path(spath, 0, &hb, &err) == 1);
+    product_skimg2_slot_t slot_b;
+    product_skimg2_slot_init(&slot_b, 2);
+    assert(product_skimg2_slot_publish_at(&slot_b, hb, T0) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *pb = product_skimg2_window_pin(&slot_b, 0);
+    assert(pb == hb && product_skimg2_epoch(pb) == 1 &&
+           product_skimg2_slot_id(pb) != product_skimg2_slot_id(p1));
+    product_skimg2_scope_binding_t bb1 = {0}, bb2 = {0}, bb3 = {0};
+    assert(product_skimg2_scope_open(pb, idx10, &bb1) == SK_SCOPE_ALLOW);
+    assert(product_skimg2_scope_open(pb, idx10, &bb2) == SK_SCOPE_ALLOW);
+    product_skimg2_scope_close(pb, &b3); /* wrong slot! */
+    assert(b3.active == 1); /* preserved for slot A */
+    assert(product_skimg2_scope_open(pb, idx10, &bb3) == SK_SCOPE_QUOTA_EXCEEDED); /* slot B still full */
+    product_skimg2_window_unpin(&slot_b, 0);
+    product_skimg2_slot_destroy(&slot_b);
+
+    /* Free b3 on slot A BEFORE hot-swap so p1 has a free connection slot (1/2) ->
+     * proves dual-pin retired check below actively blocks open() on p1 rather than full-cap! */
+    product_skimg2_scope_close(p1, &b3);
+    assert(!b3.active);
+
+    /* Direct zero-count underflow protection on sk_resource_scope_close() */
+    sk_resource_scope_t zscope;
+    sk_scope_profile_t zprof = { 0, 0, 0, 1, 1, SK_SCOPE_MODE_CAS };
+    assert(sk_resource_scope_init(&zscope, &zprof, T0, 1) == 1);
+    sk_resource_scope_close(&zscope, 1); /* count is 0 -> must NOT wrap to UINT32_MAX! */
+    assert(sk_resource_scope_open(&zscope, 1) == SK_SCOPE_ALLOW);
+    assert(sk_resource_scope_open(&zscope, 1) == SK_SCOPE_QUOTA_EXCEEDED);
 
     /* 4. Dual-pin scoped hot-swap (worker 0 STILL pins p1 while rev=2 publishes at T1!):
      *    - Old handle p1 immediately fails closed (no dual-ledger overlap!)

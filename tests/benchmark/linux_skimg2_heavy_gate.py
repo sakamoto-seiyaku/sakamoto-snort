@@ -471,6 +471,7 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
     img_allow = trusted_dir / "heavy-allow-r1.skimg2"
     img_deny = trusted_dir / "heavy-deny-r2.skimg2"
     img_group = trusted_dir / "heavy-group-r3.skimg2"
+    img_scoped = trusted_dir / "heavy-scoped-r4.skimg2"
     img_bad = trusted_dir / "tampered.skimg2"
     img_rw = trusted_dir / "writable.skimg2"
     img_outside = untrusted_dir / "outside.skimg2"
@@ -505,9 +506,23 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         "--rules", "64", "--domains", "16", "--ip4", "8", "--ip6", "4",
         "--uid", str(uid), "--port", str(PORT), "--include-group-subject",
     )
+    out_scoped = command(
+        tool, "gen-heavy",
+        "--out", img_scoped,
+        "--generation", "8001", "--revision", "4",
+        "--rules", str(args.rules), "--domains", str(args.domains),
+        "--ip4", str(args.ip4), "--ip6", str(args.ip6),
+        "--uid", str(uid), "--port", str(PORT),
+        "--scope-rate-bps", "10000000",
+        "--scope-burst-bytes", "262144",
+        "--scope-max-conns", "2",
+    )
     os.chmod(img_allow, 0o444)
     os.chmod(img_deny, 0o444)
     os.chmod(img_group, 0o444)
+    os.chmod(img_scoped, 0o444)
+    scoped_hwm_kib = int(parse_kv(out_scoped)["vm_hwm_kib"])
+    require(scoped_hwm_kib <= 8192, f"scoped compiler VmHWM > 8 MiB: {scoped_hwm_kib} KiB")
 
     allow_kv = parse_kv(out_allow)
     deny_kv = parse_kv(out_deny)
@@ -911,7 +926,122 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             c_target.close()
             c_peer.close()
 
-            # Check 8: Stale rev=1 rejected (rc=21 STALE), clear works, AND post-clear rollback of rev=2 rejected (rc=21)!
+            # Check 7b: Live SCOPE enforcement (rev=4: 5k/300k/100k with max_conns=2 & rate_bps=10MB/s=80Mbps on target)
+            rc_sc, out_sc = vppctl(product, "product", "skimg2", "publish", str(img_scoped))
+            require(rc_sc == 0 and "status=ok" in out_sc and "scopes=1" in out_sc,
+                    f"scoped rev=4 publish failed: rc={rc_sc} out={out_sc}")
+            time.sleep(0.05)
+            _, show_sc0 = vppctl(product, "show", "product", "skimg2")
+            kv_sc0 = parse_kv(show_sc0)
+            require(kv_sc0.get("revision") == "4" and kv_sc0.get("scopes") == "1",
+                    f"scoped show invalid: {show_sc0}")
+            conn_lim_before = int(kv_sc0["conn_limited"])
+            rate_lim_before = int(kv_sc0["rate_limited"])
+
+            # 7b-1) max_connections = 2: 2 concurrent flows succeed, 3rd blocked, close 1 -> 4th succeeds!
+            def open_scoped_pair(tag: bytes):
+                c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                c.bind((target_l, 0))
+                c.settimeout(2.0)
+                c.connect((target_r, PORT))
+                require(bool(select.select([listeners[0][0]], [], [], 2.0)[0]), f"scoped accept timeout {tag!r}")
+                s, _ = listeners[0][0].accept()
+                s.settimeout(2.0)
+                c.sendall(tag)
+                require(s.recv(len(tag)) == tag, f"scoped echo mismatch {tag!r}")
+                return c, s
+
+            sc1, ss1 = open_scoped_pair(b"SC1")
+            sc2, ss2 = open_scoped_pair(b"SC2")
+            sc3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sc3.bind((target_l, 0))
+            sc3.settimeout(0.4)
+            sc3_blocked = False
+            try:
+                sc3.connect((target_r, PORT))
+            except socket.timeout:
+                sc3_blocked = True
+            finally:
+                sc3.close()
+            require(sc3_blocked, "3rd concurrent connection was NOT blocked by max_conns=2 scope")
+            _, show_sc1 = vppctl(product, "show", "product", "skimg2")
+            conn_lim_after = int(parse_kv(show_sc1)["conn_limited"])
+            require(conn_lim_after > conn_lim_before,
+                    f"max_conns=2 rejection did not increment conn_limited: {conn_lim_before} -> {conn_lim_after}")
+
+            # Close sc1 cleanly (RST via SO_LINGER={1,0} guarantees immediate FlowEnd unlink!)
+            sc1.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            sc1.close()
+            ss1.close()
+            time.sleep(0.15)
+            sc4, ss4 = open_scoped_pair(b"SC4")
+            for sock_x in (sc2, ss2, sc4, ss4):
+                sock_x.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                sock_x.close()
+            time.sleep(0.15)
+
+            # 7b-2) rate_bps = 10 MB/s (80 Mbps) CAS policing: stream 6 MiB, assert rate_limited > 0 & clamped Mbps!
+            sr_c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sr_c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+            sr_c.bind((target_l, 0))
+            sr_c.settimeout(4.0)
+            sr_c.connect((target_r, PORT))
+            require(bool(select.select([listeners[0][0]], [], [], 4.0)[0]), "rate accept timeout")
+            sr_s, _ = listeners[0][0].accept()
+            sr_s.settimeout(4.0)
+            sr_chunk = os.urandom(65536)
+            sr_exp_hash = hashlib.sha256()
+            sr_got_hash = hashlib.sha256()
+            sr_chunks = 96  # 6 MiB
+            sr_err: list[Exception] = []
+            def sr_receiver():
+                try:
+                    rem = sr_chunks * len(sr_chunk)
+                    while rem > 0:
+                        d = sr_s.recv(min(65536, rem))
+                        if not d:
+                            raise RuntimeError(f"scoped rate stream EOF with {rem} B left")
+                        sr_got_hash.update(d)
+                        rem -= len(d)
+                except Exception as exc:
+                    sr_err.append(exc)
+            t_sr_th = threading.Thread(target=sr_receiver)
+            t_sr_th.start()
+            t_sr0 = time.monotonic()
+            for _ in range(sr_chunks):
+                sr_c.sendall(sr_chunk)
+                sr_exp_hash.update(sr_chunk)
+            t_sr_th.join(timeout=15.0)
+            sr_elapsed = max(time.monotonic() - t_sr0, 1e-6)
+            require(not t_sr_th.is_alive() and not sr_err, f"scoped rate stream failed: {sr_err}")
+            require(sr_got_hash.digest() == sr_exp_hash.digest(), "SHA-256 mismatch on scoped rate stream")
+            scoped_rate_mbps = (sr_chunks * len(sr_chunk) * 8.0) / (sr_elapsed * 1e6)
+            sr_c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            sr_c.close()
+            sr_s.close()
+
+            _, show_sc2 = vppctl(product, "show", "product", "skimg2")
+            kv_sc2 = parse_kv(show_sc2)
+            rate_lim_after = int(kv_sc2["rate_limited"])
+            require(rate_lim_after > rate_lim_before,
+                    f"80 Mbps scope did not trigger rate_limited: {rate_lim_before} -> {rate_lim_after}")
+            require(10.0 <= scoped_rate_mbps <= 140.0,
+                    f"80 Mbps scope failed to clamp throughput cleanly: {scoped_rate_mbps:.2f} Mbps")
+
+            # Unscoped peer stream still works cleanly during rev=4 scoped policy
+            up_c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            up_c.bind((peer_l, 0))
+            up_c.settimeout(2.0)
+            up_c.connect((peer_r, PORT))
+            require(bool(select.select([listeners[1][0]], [], [], 2.0)[0]), "unscoped peer accept timeout")
+            up_s, _ = listeners[1][0].accept()
+            up_s.settimeout(2.0)
+            up_c.sendall(b"UNSCOPED_PEER_OK")
+            require(up_s.recv(64) == b"UNSCOPED_PEER_OK", "unscoped peer broken under rev=4")
+            up_c.close()
+            up_s.close()
+
+            # Check 8: Stale rev=1 rejected (rc=21 STALE), clear works, AND post-clear rollback of rev=4 rejected (rc=21)!
             rc_stale, out_stale = vppctl(product, "product", "skimg2", "publish", str(img_allow))
             require("rc=21" in out_stale, f"stale rev=1 must fail with rc=21 (STALE): rc={rc_stale} out={out_stale}")
             rc_clr, out_clr = vppctl(product, "product", "skimg2", "clear")
@@ -920,9 +1050,9 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             _, show3 = vppctl(product, "show", "product", "skimg2")
             kv3 = parse_kv(show3)
             require(kv3.get("active") == "0" and kv3.get("retired") == "0", f"clear state invalid: {show3}")
-            rc_rb, out_rb = vppctl(product, "product", "skimg2", "publish", str(img_deny))
+            rc_rb, out_rb = vppctl(product, "product", "skimg2", "publish", str(img_scoped))
             require("rc=21" in out_rb,
-                    f"post-clear rollback of rev=2 must fail with rc=21 (STALE): rc={rc_rb} out={out_rb}")
+                    f"post-clear rollback of rev=4 must fail with rc=21 (STALE): rc={rc_rb} out={out_rb}")
             # Prove ZERO leaked legacy bank readers by swapping BOTH legacy banks
             # (non-empty -> empty) after multiple SKIMG002 publishes (a leaked reader
             # deadlocks waiting for the retired bank to drain!).
@@ -1053,6 +1183,13 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         "skimg2_matches": int(kv3["matches"]),
         "skimg2_drops": int(kv3["drops"]),
         "skimg2_shadows": int(kv3["shadows"]),
+        "scope_enforcement": {
+            "max_conns": 2,
+            "conn_limited_delta": conn_lim_after - conn_lim_before,
+            "rate_bps": 10_000_000,
+            "scoped_rate_mbps": round(scoped_rate_mbps, 2),
+            "rate_limited_delta": rate_lim_after - rate_lim_before,
+        },
         "enobufs": enobufs,
         "fail_open": fail_open,
         "nfq_captured": nfq_snap["captured"],

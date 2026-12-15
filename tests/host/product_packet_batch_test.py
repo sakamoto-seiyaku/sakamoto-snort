@@ -146,6 +146,8 @@ typedef struct {
   product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
   int skimg2_slot;
+  const void *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
+  u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
@@ -383,6 +385,8 @@ typedef struct { u32 stage, verdict; u64 rule_id; } product_packet_graph_policy_
 typedef struct product_skimg2_handle product_skimg2_handle_t;
 #define product_skimg2_window_pin(slot,worker) ((void)(slot),(void)(worker),(const product_skimg2_handle_t *)0)
 #define product_skimg2_window_unpin(slot,worker) ((void)(slot),(void)(worker))
+#define product_skimg2_scope_count(h) ((void)(h), 0U)
+#define product_skimg2_monotonic_ns() (0ULL)
 #define product_packet_graph_policy_on_owner(vm,bi,lease,evaluation,trace,skimg2,snapshot) \
   ((void)(skimg2), memset((evaluation),0,sizeof(*(evaluation))), PRODUCT_PACKET_OK)
 enum { PRODUCT_POLICY_NEXT_CONSUMER = 4 };

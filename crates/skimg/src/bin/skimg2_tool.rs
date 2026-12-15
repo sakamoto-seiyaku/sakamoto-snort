@@ -14,6 +14,7 @@ use skimg::v2::{
     Skimg2ExternalCompiler, SubjectKey, ACCESS_ALLOW, ACCESS_DROP, MODE_ENFORCE, MODE_SHADOW,
     POS_ALL, POS_POST, POS_PRE, SUBJECT_ANY, SUBJECT_GROUP, SUBJECT_UID,
 };
+use skimg::ResourceScope;
 
 fn read_vm_hwm_kib() -> Option<u64> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
@@ -38,6 +39,9 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut target_port = 40001u16;
     let mut drop_target = false;
     let mut include_group_subject = false;
+    let mut scope_rate_bps = 0u64;
+    let mut scope_burst_bytes = 0u64;
+    let mut scope_max_conns = 0u32;
     let mut run_budget = 1024 * 1024usize; // 1 MiB run chunks -> <8 MiB total RAM
 
     let mut i = 0;
@@ -55,6 +59,9 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--port" => { i += 1; target_port = args[i].parse()?; }
             "--drop-target" => { drop_target = true; }
             "--include-group-subject" => { include_group_subject = true; }
+            "--scope-rate-bps" => { i += 1; scope_rate_bps = args[i].parse()?; }
+            "--scope-burst-bytes" => { i += 1; scope_burst_bytes = args[i].parse()?; }
+            "--scope-max-conns" => { i += 1; scope_max_conns = args[i].parse()?; }
             "--run-budget" => { i += 1; run_budget = args[i].parse()?; }
             other => return Err(format!("unknown arg: {other}").into()),
         }
@@ -89,6 +96,27 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         visibility_mask: 0x0f,
         ..Default::default()
     })?;
+    let has_scope = scope_rate_bps != 0 || scope_max_conns != 0;
+    let a_allow_scoped = if has_scope {
+        comp.add_scope(ResourceScope {
+            scope_id: 1,
+            mode: 0, /* CAS exact policing */
+            rate_bps: scope_rate_bps,
+            burst_bytes: scope_burst_bytes,
+            max_conns: scope_max_conns,
+            flags: 0,
+        })?;
+        comp.add_action(ActionSpec {
+            access: ACCESS_ALLOW,
+            inspect_tier: 1,
+            observe_tags: 0x04,
+            scope_id: 1,
+            visibility_mask: 0x0f,
+            ..Default::default()
+        })?
+    } else {
+        a_allow
+    };
     comp.default_action_idx = a_allow;
 
     // 1. Add 300,000 realistic multi-level domains (including _dns QName and multi-set suffix)
@@ -211,21 +239,28 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Target live-gate TCP/UDP rule for target_uid hitting 10.252.0.128/25 (set 500)
+        // or exact target 10.252.0.137/32 (set 501) when drop_target or scoped!
         let live_rank = bulk_end + 1;
         comp.add_rule(RuleSpec {
             rule_id: 900_001,
             winner_rank: live_rank,
-            action_idx: if drop_target { a_drop } else { a_allow },
+            action_idx: if drop_target { a_drop } else if has_scope { a_allow_scoped } else { a_allow },
             position: POS_PRE,
             mode: MODE_ENFORCE,
             reason_id: 900_001,
             flags: 0,
-            name: if drop_target { "gate-revoke-drop".into() } else { "gate-allow".into() },
+            name: if drop_target {
+                "gate-revoke-drop".into()
+            } else if has_scope {
+                "gate-scoped-allow".into()
+            } else {
+                "gate-allow".into()
+            },
             subjects: vec![SubjectKey { kind: SUBJECT_UID, id: target_uid as u64 }],
             pred: Some(Pred::And(vec![
                 Pred::Family(4),
                 Pred::Direction(3),
-                Pred::DstIpSet(if drop_target { 501 } else { 500 }),
+                Pred::DstIpSet(if drop_target || has_scope { 501 } else { 500 }),
                 Pred::Or(vec![
                     Pred::And(vec![Pred::Protocol(6), Pred::DstPortRange(target_port, target_port)]),
                     Pred::And(vec![Pred::Protocol(17), Pred::DstPortRange(target_port, target_port)]),

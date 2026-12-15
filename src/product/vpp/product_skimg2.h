@@ -295,10 +295,17 @@ void product_skimg2_window_unpin(product_skimg2_slot_t *slot,
  * Caller contract:
  *  - `h` MUST remain pinned by `product_skimg2_window_pin()` for the full call;
  *  - `scope_idx` MUST come from `product_skimg2_scope_find(h, ...)` on that same `h`;
- *  - `product_skimg2_scope_release_worker_leases()` MUST only be called by
- *    `worker_index` itself or by the control thread after workers are quiesced.
- * Retired handles immediately fail closed on admit/open so two epochs never
- * simultaneously authorize traffic during an overlapping window. */
+ *  - `SKIMG2_NO_SCOPE` (explicit scope_id == 0) is an intentional fast-path
+ *    exemption returning SK_SCOPE_ALLOW before worker/retirement checks;
+ *  - LEASE `admit()` accesses worker-private local state for `worker_index` and
+ *    MUST only be invoked by that worker; `release_worker_leases()` MUST only
+ *    be called by `worker_index` itself or by the control thread after workers
+ *    are quiesced;
+ *  - `product_skimg2_scope_binding_t` MUST be zero-initialized, never copied,
+ *    and operated on serially by a single flow owner.
+ * Publishing a replacement or clearing a slot retires the previous handle and
+ * drains all in-flight scope authorizations before starting the next epoch's
+ * clock, so two epochs can never simultaneously authorize traffic. */
 uint64_t product_skimg2_slot_id(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_scope_count(const product_skimg2_handle_t *h);
 /* Returns SKIMG2_NO_SCOPE for scope_id == 0, [0, scope_count) on match, or

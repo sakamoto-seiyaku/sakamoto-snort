@@ -3452,5 +3452,30 @@ mod tests {
         );
         let max_bytes = bmax.build().unwrap();
         assert!(verify_skimg2(&max_bytes).is_ok());
+
+        // 6) Raw wire 1025-scope image directly rejected by verify_skimg2() as Error::Oversized
+        let mut wire_1025 = max_bytes.clone();
+        let mut extra_row = Vec::with_capacity(32);
+        extra_row.extend_from_slice(&((MAX_SCOPES as u32) + 1).to_le_bytes());
+        extra_row.extend_from_slice(&[0u8; 4]);
+        extra_row.extend_from_slice(&0u64.to_le_bytes());
+        extra_row.extend_from_slice(&0u64.to_le_bytes());
+        extra_row.extend_from_slice(&1u32.to_le_bytes());
+        extra_row.extend_from_slice(&0u32.to_le_bytes());
+        wire_1025.extend_from_slice(&extra_row);
+        let new_total = wire_1025.len() as u64;
+        wire_1025[32..40].copy_from_slice(&new_total.to_le_bytes());
+        let sec_n = u32_at(&wire_1025, 40) as usize;
+        for i in 0..sec_n {
+            let off = 64 + i * 32;
+            if u32_at(&wire_1025, off) == SEC_SCOPE as u32 {
+                let new_cnt = (MAX_SCOPES as u32) + 1;
+                let new_len = (new_cnt as u64) * 32;
+                wire_1025[off + 16..off + 24].copy_from_slice(&new_len.to_le_bytes());
+                wire_1025[off + 24..off + 28].copy_from_slice(&new_cnt.to_le_bytes());
+            }
+        }
+        reseal(&mut wire_1025);
+        assert_eq!(verify_skimg2(&wire_1025).unwrap_err(), Error::Oversized);
     }
 }

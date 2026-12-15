@@ -75,7 +75,8 @@ projection = "".join(function(GRAPH, name, result) for name, result in (
 stage = function(GRAPH, "product_packet_graph_policy_stage_snapshot", "static product_packet_result_t")
 http_targets = function(GRAPH, "product_packet_graph_http_batch", "static int") + function(GRAPH, "product_packet_graph_http_targets", "static int")
 hydrate_root_orphan_uid = function(GRAPH, "product_packet_graph_hydrate_root_orphan_tcp_uid", "static int")
-owner = hydrate_root_orphan_uid + function(GRAPH, "product_packet_graph_policy_on_owner", "static product_packet_result_t")
+enforce_scope = function(GRAPH, "product_packet_graph_skimg2_enforce_scope", "static void")
+owner = hydrate_root_orphan_uid + enforce_scope + function(GRAPH, "product_packet_graph_policy_on_owner", "static product_packet_result_t")
 flow_commit = function(GRAPH, "product_packet_graph_flow_record_decision", "static product_flow_entry_status_t")
 node_start = GRAPH.index("VLIB_NODE_FN (product_packet_policy_node)")
 node = GRAPH[node_start:closing_brace(GRAPH, GRAPH.index("{", node_start))] + "\n"
@@ -168,7 +169,7 @@ uint32_t product_packet_graph_trace_limit(void) { return 0; }
 
 private_types = "".join(typedef(GRAPH, name) for name in (
     "product_packet_graph_l4_policy_bank_t", "product_policy_snapshot_t",
-    "product_policy_worker_t", "product_compact_owner_assignment_t",
+    "product_flow_scope_slot_t", "product_policy_worker_t", "product_compact_owner_assignment_t",
     "product_transport_metadata_t", "product_buffer_metadata_t",
     "product_packet_batch_stats_t", "product_dns_tcp_graph_t"))
 private_types += anonymous_enum(GRAPH, "PRODUCT_META_ADMITTED") + graph_type
@@ -192,6 +193,10 @@ void product_observation_basic(vlib_main_t *vm,unsigned outcome,u32 bytes) {
   (void)vm;(void)outcome;(void)bytes;assert(0);
 }
 static void product_root_dns_adapter_changed(void) {}
+product_flow_entry_status_t product_flow_runtime_close(
+  product_flow_runtime_t *r, uint32_t s, uint64_t g, uint64_t inc, product_flow_end_reason_t reason) {
+  (void)r; (void)s; (void)g; (void)inc; (void)reason; return PRODUCT_FLOW_ENTRY_STATUS_OK;
+}
 static int root_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
  const product_policy_snapshot_t *snapshot,const product_flow_entry_observation_t *flow) {
  (void)vm;(void)index;(void)snapshot;(void)flow;
