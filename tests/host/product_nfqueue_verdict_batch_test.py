@@ -653,36 +653,41 @@ static void diagnostic_guard_expiry(void) {
   reset(0);
   product_root_nfqueue_lane_t *lane=&product_root_nfqueue_main.lanes[0];
   lane->verdict_id_fault_next=1;
-  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,4095);
+  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,4095,0);
   assert(lane->verdict_id_fault_next && !lane->verdict_id_probe_expired);
   assert(lane->last_verdict_packet_id==4095 && lane->verdict_packet_id_known);
 
   reset(0); lane->verdict_id_fault_next=1;
-  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,4096);
+  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,4096,0);
   assert(lane->verdict_id_probe_expired && !lane->verdict_id_fault_next);
   assert(lane->last_verdict_packet_id==4096 && lane->verdict_attempts==1);
-  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,0);
+  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,0,0);
   assert(lane->verdict_id_probe_expired && !lane->verdict_id_fault_next);
   assert(lane->last_verdict_packet_id==0 && lane->verdict_attempts==2);
   assert(product_root_nfqueue_main.verdict_attempts==2);
 
   reset(0); lane->verdict_id_fault_next=1;
   lane->verdict_attempts=product_root_nfqueue_main.verdict_attempts=4094;
-  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,10);
+  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,10,0);
   assert(lane->verdict_attempts==4095 && !lane->verdict_id_probe_expired && lane->verdict_id_fault_next);
-  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,11);
+  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,11,0);
   assert(lane->verdict_attempts==4096 && lane->verdict_id_probe_expired && !lane->verdict_id_fault_next);
   assert(product_root_nfqueue_main.verdict_attempts==4096);
+
+  reset(0); lane->verdict_id_fault_next=1;
+  product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,4096,1);
+  assert(lane->verdict_id_probe_expired && !lane->verdict_id_fault_next);
+  assert(lane->verdict_attempts==1 && product_root_nfqueue_main.verdict_attempts==0);
 
   for (u32 loss=0;loss<3;loss++) {
     reset(0); lane->verdict_id_fault_next=1;
     if (loss==0) lane->identity_losses=1;
     else if (loss==1) lane->reserve_losses=1;
     else lane->receive_overruns=1;
-    product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,7);
+    product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,7,0);
     assert(lane->verdict_id_probe_expired && !lane->verdict_id_fault_next);
     lane->identity_losses=lane->reserve_losses=lane->receive_overruns=0;
-    product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,8);
+    product_root_nfqueue_record_verdict_attempt(&product_root_nfqueue_main,lane,8,0);
     assert(lane->verdict_id_probe_expired && !lane->verdict_id_fault_next);
     assert(lane->verdict_attempts==2 && product_root_nfqueue_main.verdict_attempts==2);
     assert(!calls && !sent_count && !product_root_nfqueue_main.pending_count);

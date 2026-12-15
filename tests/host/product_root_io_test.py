@@ -188,7 +188,9 @@ int main(void){
  reset();remaining=70;assert(!product_root_nfqueue_read_ready(&file));
  assert(physical_reads==64 && remaining==6 && lane->pending_count==64 && queued==64 && publications==2);
  assert(lane->read_budget_exits==1 && lane->read_callback_max==64 && lane->read_callback_datagrams==64);
+ assert(product_root_nfqueue_main.packets_seen==64 && product_root_nfqueue_main.output_packets==64 && product_root_nfqueue_main.ipv4_packets==64 && product_root_nfqueue_main.udp_packets==64 && product_root_nfqueue_main.last_lane==lane->lane_index);
  drain();assert(!product_root_nfqueue_read_ready(&file));assert(queued==70 && remaining==0 && physical_reads==71);
+ assert(product_root_nfqueue_main.packets_seen==70 && product_root_nfqueue_main.output_packets==70 && product_root_nfqueue_main.ipv4_packets==70 && product_root_nfqueue_main.udp_packets==70);
  assert(lane->recv_eagain==1 && lane->read_callbacks==2 && lane->read_budget_exits==1);drain();
  reset();assert(product_root_nfqueue_apply_io_tuning(lane,32,0));remaining=70;
  assert(!product_root_nfqueue_read_ready(&file));assert(remaining==38 && queued==32 && publications==1);drain();
@@ -203,7 +205,8 @@ int main(void){
  assert(lane->recv_calls==3 && lane->recv_eagain==1 && lane->recv_eintr==1 && lane->recv_enobufs==1 && lane->receive_overruns==1);
  lane->receive_paused=1;assert(!product_root_nfqueue_read_ready(&file));assert(lane->read_callbacks==3 && physical_reads==3);
  reset();lane->listener_fault_after_submit=1;remaining=4;assert(product_root_nfqueue_read_ready(&file));
- assert(remaining==3 && queued==1 && lane->read_callback_datagrams==1 && !lane->read_budget_exits);drain();
+ assert(remaining==3 && queued==1 && lane->read_callback_datagrams==1 && !lane->read_budget_exits);
+ assert(product_root_nfqueue_main.packets_seen==1 && product_root_nfqueue_main.output_packets==1 && product_root_nfqueue_main.ipv4_packets==1 && product_root_nfqueue_main.udp_packets==1);drain();
  reset();assert(product_root_nfqueue_apply_io_tuning(lane,32,1048576));assert(socket_capacity==524288 && lane->rcvbuf_effective==524288 && lane->rcvbuf_requested==1048576 && lane->read_budget==32);
  assert(product_root_nfqueue_apply_io_tuning(lane,64,0));assert(sets==1 && lane->rcvbuf_requested==1048576 && lane->read_budget==64);
  unsigned prior_gets=gets;assert(!product_root_nfqueue_apply_io_tuning(lane,0,0));assert(!product_root_nfqueue_apply_io_tuning(lane,65,0));assert(!product_root_nfqueue_apply_io_tuning(lane,32,1048577));assert(gets==prior_gets && sets==1);

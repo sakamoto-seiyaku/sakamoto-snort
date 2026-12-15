@@ -166,6 +166,12 @@ static ssize_t fake_recv(int fd,void *target,size_t capacity,int flags){
  if(input_mode==6||input_mode==7){
    bytes=sizeof(packet);packet[0]=0x60;packet[4]=0x0f;packet[5]=0xa0;packet[6]=0;packet[7]=64;
    packet[40]=17;packet[41]=255; /* final protocol/port beyond visible prefix */
+ } else if(input_mode==9){
+   /* IPv6 Hop-by-Hop extension header (NextHeader=0 -> TCP=6) dst port 53. */
+   bytes=68;packet[0]=0x60;packet[4]=0;packet[5]=28;packet[6]=0;packet[7]=64;
+   packet[40]=6;packet[41]=0; /* 8-byte Hop-by-Hop header, next=TCP */
+   packet[48]=0x9c;packet[49]=0x40;packet[50]=0;packet[51]=53;
+   packet[60]=0x50;packet[61]=0x02; /* data offset=5 (20B), SYN */
  } else if(input_mode==4){
    bytes=324;packet[0]=0x60;packet[4]=1;packet[5]=28;packet[6]=0;packet[7]=64;
    packet[40]=17;packet[41]=32;packet[304]=0x9c;packet[305]=0x40;
@@ -274,6 +280,10 @@ int main(void){
  run(5,1,0,0,NF_ACCEPT,0);           /* unrelated truncated UDP */
  run(6,1,0,0,NF_DROP,0);             /* complete envelope, CAP_LEN hides final protocol/port */
  run(7,1,0,0,NF_DROP,0);             /* MSG_TRUNC hides final protocol/port */
+ reset(9,1,0,0);assert(!product_root_nfqueue_read_ready(&file));
+ assert(queued==1 && (captured[0].platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID));
+ assert(product_root_nfqueue_main.packets_seen==1 && product_root_nfqueue_main.output_packets==1 && product_root_nfqueue_main.ipv6_packets==1 && product_root_nfqueue_main.uid_known_packets==1);
+ release_queued();assert(!lane->pending_count&&!product_root_nfqueue_main.pending_count);
  puts("Root DNS actual receiver: recv/MSG_TRUNC/CAP_LEN/reserve/batch rejection v4/v6 active/off/non-DNS PASS");
 }
 '''

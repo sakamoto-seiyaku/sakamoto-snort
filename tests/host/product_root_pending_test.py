@@ -128,7 +128,7 @@ static product_packet_completion_frame_t completion(product_root_nfqueue_pending
 static void finish(product_root_nfqueue_pending_t *p,u32 outcome){
  product_root_verdict_work_t work;
  product_packet_completion_frame_t value=completion(p);
- assert(product_root_nfqueue_prepare_completion(&vm,p->buffer_index,&value,&work));
+ assert(product_root_nfqueue_prepare_completion(&vm,p->buffer_index,&value,&work,0));
  assert(work.pending==p);
  product_root_nfqueue_finish_completion(&work,outcome,outcome==PRODUCT_VERDICT_SUCCEEDED?32:-1,
                                        outcome==PRODUCT_VERDICT_SUCCEEDED?0:EIO);
@@ -147,10 +147,10 @@ static void retained_old_loan(void){
  product_packet_completion_frame_t saved=completion(next);
  u32 buffer=next->buffer_index;finish(next,PRODUCT_VERDICT_SUCCEEDED);
  product_root_verdict_work_t work;
- assert(!product_root_nfqueue_prepare_completion(&vm,buffer,&saved,&work));
+ assert(!product_root_nfqueue_prepare_completion(&vm,buffer,&saved,&work,0));
  assert(lane->duplicate_completion_drops==1 && old->active && lane->pending_count==1);
  product_root_nfqueue_pending_t *newer=borrow(129);
- assert(!product_root_nfqueue_prepare_completion(&vm,buffer,&saved,&work));
+ assert(!product_root_nfqueue_prepare_completion(&vm,buffer,&saved,&work,0));
  assert(product_root_nfqueue_main.stale_completion_drops==1 && newer->active);
  finish(newer,PRODUCT_VERDICT_FAILED_DEFINITE);finish(old,PRODUCT_VERDICT_SUCCEEDED);
  assert(!lane->pending_count && !product_root_nfqueue_main.pending_count);
@@ -176,9 +176,9 @@ static void packet_id_wrap_and_wrong_identity(void){
  product_root_nfqueue_pending_t *a=borrow(UINT32_MAX),*b=borrow(0),*c=borrow(64);
  product_packet_completion_frame_t value=completion(c);
  product_root_verdict_work_t work;
- value.obligation.token++;assert(!product_root_nfqueue_prepare_completion(&vm,c->buffer_index,&value,&work));
- value=completion(c);value.obligation.queue_generation--;assert(!product_root_nfqueue_prepare_completion(&vm,c->buffer_index,&value,&work));
- value=completion(c);assert(!product_root_nfqueue_prepare_completion(&vm,c->buffer_index+1,&value,&work));
+ value.obligation.token++;assert(!product_root_nfqueue_prepare_completion(&vm,c->buffer_index,&value,&work,0));
+ value=completion(c);value.obligation.queue_generation--;assert(!product_root_nfqueue_prepare_completion(&vm,c->buffer_index,&value,&work,0));
+ value=completion(c);assert(!product_root_nfqueue_prepare_completion(&vm,c->buffer_index+1,&value,&work,0));
  assert(c->active && lane->pending_count==3);
  finish(c,PRODUCT_VERDICT_SUCCEEDED);finish(b,PRODUCT_VERDICT_SUCCEEDED);finish(a,PRODUCT_VERDICT_SUCCEEDED);
  assert(!lane->pending_count && !lane->receive_pool.outstanding && lane->receive_pool.normal_free==64);

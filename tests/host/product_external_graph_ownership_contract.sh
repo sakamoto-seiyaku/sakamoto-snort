@@ -30,6 +30,8 @@ assert submit.index("lifecycle_obligations, 1") < submit.index("vlib_put_frame_t
 assert submit.index("product_packet_graph_submit_external_batch") < submit.index("#else")
 assert submit_batch.index("product_packet_graph_origin_valid") < submit_batch.index("accepted[i] = 1")
 assert submit_batch.index("accepted[i] = 1") < submit_batch.index("lifecycle_obligations, 1") < submit_batch.index("vlib_put_frame_to_node")
+assert submit_batch.index("accepted[i] = 1") < submit_batch.index("lifecycle_obligations, submitted") < submit_batch.index("vlib_put_frame_to_node")
+assert submit_batch.index("accepted[i] = 1") < submit_batch.index("lifecycle_buffers, submitted") < submit_batch.index("vlib_put_frame_to_node")
 for forbidden in ("vlib_buffer_free", "product_owner_assign", "expected_owner", "external_result", "product_packet_graph_policy_on_owner"):
     assert forbidden not in submit, forbidden
 for source in (graph, header, nfq, tun):
