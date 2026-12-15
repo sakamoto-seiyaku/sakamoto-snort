@@ -83,6 +83,8 @@ typedef struct {
   uint32_t capacity, head, tail;
   uint32_t rules_used, rules_free, details_used, details_free;
   uint64_t generation;
+  uint64_t frame_mono_us, frame_utc_us;
+  uint8_t frame_depth, frame_utc_sampled, frame_utc_valid;
 } observation_owner_t;
 static observation_owner_t owners[PRODUCT_OBSERVATION_OWNERS];
 
@@ -349,6 +351,85 @@ set_attribution (observation_owner_t *o, observation_slot_t *s, unsigned side,
     release_rules (o, s);
 }
 
+static inline uint64_t
+observation_sample_utc_us (observation_owner_t *o, uint64_t mono_us)
+{
+  if (o->frame_depth)
+    {
+      if (!o->frame_utc_sampled)
+        {
+          struct timespec wall;
+          o->frame_utc_sampled = 1;
+          if (!clock_gettime (CLOCK_REALTIME, &wall) && wall.tv_sec >= 0)
+            {
+              o->frame_utc_us =
+                (uint64_t) wall.tv_sec * UINT64_C (1000000) + wall.tv_nsec / 1000;
+              o->frame_utc_valid = 1;
+            }
+          else
+            {
+              o->frame_utc_us = 0;
+              o->frame_utc_valid = 0;
+            }
+        }
+      if (!o->frame_utc_valid)
+        return 0;
+      return o->frame_utc_us +
+             (mono_us > o->frame_mono_us ? mono_us - o->frame_mono_us : 0);
+    }
+  struct timespec wall;
+  if (!clock_gettime (CLOCK_REALTIME, &wall) && wall.tv_sec >= 0)
+    return (uint64_t) wall.tv_sec * UINT64_C (1000000) + wall.tv_nsec / 1000;
+  return 0;
+}
+
+void
+product_observation_frame_begin (vlib_main_t *vm, uint64_t frame_mono_us)
+{
+  if (!vm || !vm->thread_index)
+    return;
+  unsigned owner = vlib_get_worker_index (vm->thread_index);
+  if (owner >= PRODUCT_OBSERVATION_OWNERS)
+    return;
+  observation_owner_t *o = &owners[owner];
+  if (o->frame_depth == 0)
+    {
+      o->frame_mono_us = frame_mono_us;
+      o->frame_utc_us = 0;
+      o->frame_utc_sampled = 0;
+      o->frame_utc_valid = 0;
+    }
+  if (o->frame_depth < UINT8_MAX)
+    o->frame_depth++;
+}
+
+void
+product_observation_frame_end (vlib_main_t *vm)
+{
+  if (!vm || !vm->thread_index)
+    return;
+  unsigned owner = vlib_get_worker_index (vm->thread_index);
+  if (owner >= PRODUCT_OBSERVATION_OWNERS)
+    return;
+  observation_owner_t *o = &owners[owner];
+  if (!o->frame_depth || --o->frame_depth != 0)
+    return;
+  o->frame_utc_sampled = 0;
+  o->frame_utc_valid = 0;
+}
+
+uint64_t
+product_observation_frame_mono_us (vlib_main_t *vm)
+{
+  if (vm && vm->thread_index)
+    {
+      unsigned owner = vlib_get_worker_index (vm->thread_index);
+      if (owner < PRODUCT_OBSERVATION_OWNERS && owners[owner].frame_depth)
+        return owners[owner].frame_mono_us;
+    }
+  return (uint64_t) (vlib_time_now (vm) * 1000000.0);
+}
+
 void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *entry,
                                    uint32_t slot,
                                    const product_observation_attribution_t *context) {
@@ -383,10 +464,7 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
   s->flow_direction = entry->last_flow_direction;
   /* Only real packet activity samples wall time. Pending flush and END retain
    * the sample even across a wall-clock step or a long idle timeout. */
-  struct timespec wall;
-  uint64_t utc = 0;
-  if (!clock_gettime (CLOCK_REALTIME, &wall) && wall.tv_sec >= 0)
-    utc = (uint64_t) wall.tv_sec * UINT64_C (1000000) + wall.tv_nsec / 1000;
+  uint64_t utc = observation_sample_utc_us (o, entry->last_seen);
   if (s->activity_utc_us && entry->last_seen >= s->activity_mono_us) {
     uint64_t expected = s->activity_utc_us + entry->last_seen - s->activity_mono_us;
     uint64_t difference = utc > expected ? utc - expected : expected - utc;
@@ -398,7 +476,9 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
       || entry->bytes - s->exported_bytes >= 65536) {
     export_record (owner, entry, slot, created ? PRODUCT_OBSERVATION_CREATE : 0);
   } else if (!s->due) {
-    s->due = (uint64_t) (vlib_time_now (vm) * 1000000.0) + FLUSH_US;
+    uint64_t now_us = o->frame_depth ? o->frame_mono_us
+      : (uint64_t) (vlib_time_now (vm) * 1000000.0);
+    s->due = now_us + FLUSH_US;
     s->previous = o->tail; s->next = NO_SLOT;
     if (o->tail != NO_SLOT) o->slots[o->tail].next = slot;
     else o->head = slot;
@@ -438,11 +518,10 @@ void product_observation_blocked (vlib_main_t *vm,
   const product_observation_attribution_t *context) {
   unsigned owner = vlib_get_worker_index (vm->thread_index);
   if (owner >= PRODUCT_OBSERVATION_OWNERS || !transport || !blocked[owner]) return;
-  uint64_t mono = (uint64_t) (vlib_time_now (vm) * 1000000.0);
-  struct timespec wall;
-  uint64_t utc = 0;
-  if (!clock_gettime (CLOCK_REALTIME, &wall) && wall.tv_sec >= 0)
-    utc = (uint64_t) wall.tv_sec * UINT64_C (1000000) + wall.tv_nsec / 1000;
+  observation_owner_t *o = &owners[owner];
+  uint64_t mono = o->frame_depth ? o->frame_mono_us
+    : (uint64_t) (vlib_time_now (vm) * 1000000.0);
+  uint64_t utc = observation_sample_utc_us (o, mono);
   uint64_t old_misses = product_blocked_observation_misses (blocked[owner]);
   product_blocked_observation_observe (blocked[owner], assignment, uid, network,
                                       device_direction, bytes, mono, utc, context);
@@ -543,6 +622,12 @@ void product_observation_quiesce (void) {
   negotiation_file = ~0U; negotiation_fd = -1;
   if (listener_file != ~0U) clib_file_del_by_index (&file_main, listener_file);
   peer_file = listener_file = ~0U;
+  for (unsigned i = 0; i < PRODUCT_OBSERVATION_OWNERS; i++)
+    {
+      owners[i].frame_depth = 0;
+      owners[i].frame_utc_sampled = 0;
+      owners[i].frame_utc_valid = 0;
+    }
   if (socket_path[0]) unlink (socket_path);
   socket_path[0] = 0;
 }

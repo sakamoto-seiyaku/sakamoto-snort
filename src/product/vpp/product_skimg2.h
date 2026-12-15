@@ -381,6 +381,7 @@ typedef struct {
 typedef struct {
     uint8_t matched;
     uint8_t deferred_to_post;
+    uint8_t shadow_deferred;
     uint64_t rule_id;
     uint32_t rule_idx;
     uint32_t winner_rank;

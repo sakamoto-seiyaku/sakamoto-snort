@@ -390,6 +390,13 @@ typedef struct product_skimg2_handle product_skimg2_handle_t;
 static u32 expiry_frame_begins, expiry_frame_ends;
 static void product_flow_expiry_frame_begin(vlib_main_t *vm) { (void)vm; expiry_frame_begins++; }
 static void product_flow_expiry_frame_end(vlib_main_t *vm) { (void)vm; expiry_frame_ends++; }
+static u32 obs_frame_begins, obs_frame_ends;
+static double vlib_time_now(vlib_main_t *vm) { (void)vm; return 1.0; }
+static void product_observation_frame_begin(vlib_main_t *vm, u64 now_us) { (void)vm; (void)now_us; obs_frame_begins++; }
+static void product_observation_frame_end(vlib_main_t *vm) { (void)vm; obs_frame_ends++; }
+#ifndef ASSERT
+#define ASSERT(x) assert(x)
+#endif
 #define product_packet_graph_policy_on_owner(vm,bi,lease,evaluation,trace,skimg2,snapshot) \
   ((void)(skimg2), memset((evaluation),0,sizeof(*(evaluation))), PRODUCT_PACKET_OK)
 enum { PRODUCT_POLICY_NEXT_CONSUMER = 4 };

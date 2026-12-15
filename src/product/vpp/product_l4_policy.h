@@ -271,6 +271,11 @@ typedef struct
   uint32_t skimg2_scope_id;
   /* 1 when SKIMG002 PRE evaluation deferred a higher-priority flow-dependent rule to POST. */
   uint8_t skimg2_deferred_to_post;
+  /* 1 when SKIMG002 PRE exhausted all bound rules with zero POST/UNKNOWN deferrals
+   * (enforce or shadow), making the POST outcome equal to the image default action. */
+  uint8_t skimg2_pre_final;
+  /* 1 when skimg2_pre_final is set and the image default action is DROP/REJECT. */
+  uint8_t skimg2_default_drop;
 } product_l4_policy_match_result_t;
 
 product_l4_policy_status_t product_static_expression_validate (const uint8_t *, uint32_t);

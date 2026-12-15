@@ -581,9 +581,16 @@ const product_flow_entry_t *product_flow_entry_current(product_flow_runtime_t *p
   return NULL;
 }
 static u32 expiry_frame_begins, expiry_frame_ends;
+static u32 obs_frame_begins, obs_frame_ends;
 void product_flow_expiry_frame_begin(vlib_main_t *vm) { (void)vm; expiry_frame_begins++; }
 void product_flow_expiry_frame_end(vlib_main_t *vm) { (void)vm; expiry_frame_ends++; }
 void product_flow_expiry_changed(vlib_main_t *vm) {(void)vm;}
+void product_observation_frame_begin(vlib_main_t *vm, u64 frame_mono_us) { (void)vm; (void)frame_mono_us; obs_frame_begins++; }
+void product_observation_frame_end(vlib_main_t *vm) { (void)vm; obs_frame_ends++; }
+u64 product_observation_frame_mono_us(vlib_main_t *vm) { return (u64)(vlib_time_now(vm) * 1000000.0); }
+#ifndef ASSERT
+#define ASSERT(x) assert(x)
+#endif
 product_flow_entry_status_t product_flow_http_resume(product_flow_runtime_t *pool,uint32_t slot,uint64_t generation,
   uint64_t incarnation,const product_packet_facts_t *facts,const uint8_t *payload,uint32_t length,int give_up) {
   (void)pool;(void)slot;(void)generation;(void)incarnation;(void)facts;(void)payload;(void)length;(void)give_up;
@@ -656,8 +663,13 @@ static void product_add_trace(vlib_main_t *vm,vlib_node_runtime_t *node,vlib_buf
   (void)vm; (void)node; (void)b; (void)stage; (void)token;
 }
 static u32 enqueued, enqueue_calls;
+static u32 enqueued_indices[VLIB_FRAME_SIZE];
 static void vlib_buffer_enqueue_to_single_next(vlib_main_t *vm,vlib_node_runtime_t *node,u32 *indices,u32 next,u32 count) {
-  (void)vm; (void)node; (void)indices; (void)next; enqueued+=count; ++enqueue_calls;
+  (void)vm; (void)node;
+  assert(next == PRODUCT_POLICY_NEXT_CONSUMER);
+  assert(count >= 1 && count <= VLIB_FRAME_SIZE && enqueued + count <= VLIB_FRAME_SIZE);
+  for (u32 i = 0; i < count; ++i) enqueued_indices[enqueued + i] = indices[i];
+  enqueued+=count; ++enqueue_calls;
 }
 static void product_fragment_terminal(vlib_main_t *vm,vlib_node_runtime_t *node,u32 index,
   const product_buffer_metadata_t *m,const product_packet_lease_t *lease) {
@@ -791,11 +803,12 @@ static void bounded_node(void) {
     metadata_storage[i]=(product_buffer_metadata_t){.generation=7};
   }
   publish_inside_node=1;
-  enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0;
+  enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==33);
   assert(policy_calls==33 && enqueued==33 && enqueue_calls==1 && !freed);
-  assert(expiry_frame_begins==1 && expiry_frame_ends==1);
+  assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
   for(u32 i=0;i<33;++i) {
+    assert(enqueued_indices[i]==i);
     assert(revisions[i]==1+i/16 && (metadata_storage[i].reserved_bits & 1U));
   }
   assert(product_packet_batch_stats[1].policy_claims==3);
@@ -803,15 +816,28 @@ static void bounded_node(void) {
   assert(product_packet_graph_main.policy_workers[0].released==33);
   assert(!product_packet_graph_main.l4_policy_bank_readers[0] && !product_packet_graph_main.l4_policy_bank_readers[1]);
   frame.n_vectors=0; assert(product_packet_policy_node(&vm,&node_runtime,&frame)==0);
-  assert(product_packet_batch_stats[1].policy_claims==3 && expiry_frame_begins==1 && expiry_frame_ends==1 && enqueue_calls==1);
+  assert(product_packet_batch_stats[1].policy_claims==3 && expiry_frame_begins==1 && expiry_frame_ends==1
+         && obs_frame_begins==1 && obs_frame_ends==1 && enqueue_calls==1);
+  /* Mixed live + stale frame must preserve FIFO order of surviving indices. */
+  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
+  frame.n_vectors=6;
+  for(u32 i=0;i<6;++i) {
+    frame.vectors[i]=100+i; buffers[100+i].index=100+i;
+    metadata_storage[100+i]=(product_buffer_metadata_t){.generation=(i%2==0)?7:6};
+  }
+  product_packet_graph_main.lifecycle_buffers=product_packet_graph_main.lifecycle_obligations=6;
+  assert(product_packet_policy_node(&vm,&node_runtime,&frame)==6);
+  assert(freed==3 && policy_calls==3 && enqueued==3 && enqueue_calls==1);
+  assert(enqueued_indices[0]==100 && enqueued_indices[1]==102 && enqueued_indices[2]==104);
+  assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
   /* Every item may take the early stale-generation continue; the final claim
    * still has to be released. The 17th item also exercises a partial window. */
-  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; frame.n_vectors=17;
-  for(u32 i=0;i<17;++i) metadata_storage[i].generation=6;
+  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0; frame.n_vectors=17;
+  for(u32 i=0;i<17;++i) { frame.vectors[i]=i; buffers[i].index=i; metadata_storage[i].generation=6; }
   product_packet_graph_main.lifecycle_buffers=product_packet_graph_main.lifecycle_obligations=17;
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==17);
   assert(freed==17 && !policy_calls && !enqueued && !enqueue_calls && product_packet_batch_stats[1].policy_claims==2);
-  assert(expiry_frame_begins==1 && expiry_frame_ends==1);
+  assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
   assert(!product_packet_graph_main.l4_policy_bank_readers[0] && !product_packet_graph_main.l4_policy_bank_readers[1]);
 }
 #endif
@@ -1937,6 +1963,182 @@ static void skimg2_scope_lifecycle_matrix(void) {
   flow_interface_mode = 0;
   puts("PASS SKIMG2 scope lifecycle: atomic-multi-scope-rollback, tokenless+capped-union, TCP-DNS-FIN-CT-restore, cap-shrink-REPLY-evict, same-handle-PRE-DROP-release, pool-full, malformed-OOM, NO_MATCH-DROP telemetry");
 }
+
+static product_skimg2_handle_t *build_prefinal_img(uint64_t rev, uint8_t default_access,
+                                                   uint32_t default_scope_id,
+                                                   uint8_t rule_pos, uint8_t rule_mode) {
+  uint8_t pred[5];
+  uint16_t p9999 = 9999;
+  if (rule_pos == SKIMG2_POS_POST) {
+    pred[0] = SKIMG2_OP_TRUE;
+  } else {
+    pred[0] = SKIMG2_OP_DST_PORT_RANGE;
+    memcpy(pred + 1, &p9999, 2);
+    memcpy(pred + 3, &p9999, 2);
+  }
+  uint16_t pred_len = (rule_pos == SKIMG2_POS_POST) ? 1 : 5;
+  int has_scope = default_scope_id != 0;
+  uint32_t nsec = has_scope ? 6 : 5;
+  uint32_t hdr_sz = 64;
+  uint32_t off = hdr_sz + nsec * 32;
+  uint32_t off_bind = off; off += 24;
+  uint32_t off_rref = off; off += 8;
+  uint32_t off_rule = off; off += 40;
+  uint32_t off_act = off; off += 48;
+  uint32_t off_pred = off; off += 8;
+  uint32_t off_scope = off; if (has_scope) off += (uint32_t)sizeof(skimg_scope_entry_t);
+
+  uint8_t *b = calloc(1, off); assert(b != NULL);
+  skimg2_header_t h; memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION;
+  h.section_count = nsec;
+  h.generation = 9002;
+  h.revision = rev;
+  h.total_bytes = off;
+  h.default_action_idx = 1;
+  h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+
+  skimg_section_desc_t d[6] = {
+    { SKIMG2_SEC_BIND,       0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF,   0, off_rref,  4, 1,  4 },
+    { SKIMG2_SEC_RULE,       0, off_rule, 40, 1, 40 },
+    { SKIMG2_SEC_ACTION,     0, off_act,  48, 2, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred, pred_len, pred_len, 1 },
+    { SKIMG2_SEC_SCOPE,      0, off_scope, (uint32_t)sizeof(skimg_scope_entry_t), 1, (uint32_t)sizeof(skimg_scope_entry_t) },
+  };
+  memcpy(b + hdr_sz, d, nsec * sizeof(skimg_section_desc_t));
+
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, 1 };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rref = 0; memcpy(b + off_rref, &rref, 4);
+  skimg2_rule_t rule; memset(&rule, 0, sizeof(rule));
+  rule.rule_id = 910; rule.winner_rank = 0; rule.action_idx = 0;
+  rule.pred_off = 0; rule.pred_len = pred_len;
+  rule.position = rule_pos; rule.mode = rule_mode; rule.reason_id = 910;
+  memcpy(b + off_rule, &rule, sizeof(rule));
+  skimg2_action_t acts[2]; memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = default_access; acts[1].scope_id = default_scope_id;
+  memcpy(b + off_act, acts, sizeof(acts));
+  memcpy(b + off_pred, pred, pred_len);
+  if (has_scope) {
+    skimg_scope_entry_t sc; memset(&sc, 0, sizeof(sc));
+    sc.scope_id = default_scope_id; sc.rate_bps = 1000000ULL;
+    sc.burst_bytes = 500ULL; sc.max_conns = 0; sc.mode = SK_SCOPE_MODE_CAS;
+    memcpy(b + off_scope, &sc, sizeof(sc));
+  }
+  uint32_t pcrc = pb_crc32c(b + 64, off - 64); memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = pb_crc32c(b, 64); memcpy(b + 44, &hcrc, 4);
+
+  char tmpl[] = "/tmp/skimg2-pf-XXXXXX";
+  int fd = mkstemp(tmpl); assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd); free(b);
+  product_skimg2_handle_t *out = NULL; product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &out, &err) == 1 && out != NULL);
+  unlink(tmpl);
+  return out;
+}
+
+static void skimg2_pre_final_fast_path(void) {
+  reset_graph();
+  product_packet_graph_main_t *g = &product_packet_graph_main;
+  static product_flow_scope_slot_t scopes_buf[16];
+  memset(scopes_buf, 0, sizeof(scopes_buf));
+  g->flow_scopes[0] = scopes_buf;
+  g->flow_capacity = 16;
+  g->flow_pools[0] = (product_flow_runtime_t *)(uintptr_t)0x3000;
+  flow_interface_mode = 4;
+  controlled_slot = 0; controlled_inc = 501; controlled_created = 1;
+  controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+  controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+  vlib_main_t vm = {.thread_index = 1};
+  product_policy_snapshot_t acq;
+  product_policy_snapshot_acquire(g, &acq);
+  product_skimg2_slot_init(&g->skimg2_slot, 1);
+
+  /* Case A: PRE-only non-matching rules + default ALLOW -> exactly 1 eval (POST skipped). */
+  product_skimg2_handle_t *h_allow = build_prefinal_img(1, SKIMG2_ACCESS_ALLOW, 0, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE);
+  assert(product_skimg2_slot_publish(&g->skimg2_slot, h_allow) == PRODUCT_SKIMG_OK);
+  const product_skimg2_handle_t *p = product_skimg2_window_pin(&g->skimg2_slot, 0);
+  product_packet_lease_t l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  product_packet_graph_policy_evaluation_t ev = {0};
+  u64 e0 = g->skimg2_evals, d0 = g->skimg2_drops;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+  assert(g->skimg2_evals == e0 + 1 && g->skimg2_drops == d0);
+  product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+  /* Case B: PRE-only non-matching rules + scoped default ALLOW -> 1 eval, scope still enforced. */
+  const u64 T_PF = 1000000000ULL;
+  product_skimg2_handle_t *h_sc = build_prefinal_img(2, SKIMG2_ACCESS_ALLOW, 42, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE);
+  assert(product_skimg2_slot_publish_at(&g->skimg2_slot, h_sc, T_PF) == PRODUCT_SKIMG_OK);
+  p = product_skimg2_window_pin(&g->skimg2_slot, 0);
+  g->skimg2_worker_frame_now_ns[0] = T_PF + 10000000ULL; /* +10 ms: bucket full at 500 B */
+  l = scoped_lease(8080, 400, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT && g->skimg2_evals == e0 + 1);
+  /* Second 400B packet at the same timestamp exceeds remaining 100B -> scope DROP with still only 1 eval! */
+  controlled_created = 0;
+  l = scoped_lease(8080, 400, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP && g->skimg2_evals == e0 + 1);
+  product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+  /* Case C: PRE-only non-matching rules + default DROP -> 1 eval, 1 drop, verdict DROP. */
+  product_skimg2_handle_t *h_drop = build_prefinal_img(3, SKIMG2_ACCESS_DROP, 0, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE);
+  assert(product_skimg2_slot_publish(&g->skimg2_slot, h_drop) == PRODUCT_SKIMG_OK);
+  p = product_skimg2_window_pin(&g->skimg2_slot, 0);
+  l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals; d0 = g->skimg2_drops;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+  assert(g->skimg2_evals == e0 + 1 && g->skimg2_drops == d0 + 1);
+  product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+  /* Case D: POST SHADOW rule -> PRE must NOT short-circuit; POST runs (2 evals, 1 shadow). */
+  product_skimg2_handle_t *h_sh = build_prefinal_img(4, SKIMG2_ACCESS_ALLOW, 0, SKIMG2_POS_POST, SKIMG2_MODE_SHADOW);
+  assert(product_skimg2_slot_publish(&g->skimg2_slot, h_sh) == PRODUCT_SKIMG_OK);
+  p = product_skimg2_window_pin(&g->skimg2_slot, 0);
+  l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals; u64 s0 = g->skimg2_shadows;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+  assert(g->skimg2_evals == e0 + 2 && g->skimg2_shadows == s0 + 1);
+  product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+  product_skimg2_slot_destroy(&g->skimg2_slot);
+  product_policy_snapshot_release(g, &acq);
+  g->flow_scopes[0] = NULL;
+  g->flow_pools[0] = NULL;
+  flow_interface_mode = 0;
+  puts("PASS SKIMG2 pre_final fast path: default ALLOW/scoped/DROP skip redundant POST (1 eval); POST SHADOW still evaluates POST (2 evals)");
+}
 int main(void) {
   clear_replaces_l4_matrix();
   reader_protection();
@@ -1949,6 +2151,7 @@ int main(void) {
   dns_dependency_advances_do_not_duplicate_flow_or_verdict();
   skimg2_standalone_zero_legacy_and_dns_response_precedence();
   skimg2_scope_lifecycle_matrix();
+  skimg2_pre_final_fast_path();
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   puts("PASS actual policy/Root code: 16-packet revision windows, bank readers, PRE/cache-hit and POST winner commits, qualified/matched ALLOW/DROP verdicts, fragments, replay and failed-send pool return");
 #else

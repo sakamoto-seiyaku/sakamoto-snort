@@ -212,8 +212,8 @@ product_flow_expiry_frame_begin (vlib_main_t *vm)
   if (!vm || !vm->thread_index || vm->thread_index > active_owner_count)
     return;
   expiry_owner_t *owner = current_owner (vm);
-  owner->in_frame = 1;
-  owner->schedule_dirty = 0;
+  ASSERT (owner->in_frame < UINT8_MAX);
+  owner->in_frame++;
 }
 
 void
@@ -222,7 +222,8 @@ product_flow_expiry_frame_end (vlib_main_t *vm)
   if (!vm || !vm->thread_index || vm->thread_index > active_owner_count)
     return;
   expiry_owner_t *owner = current_owner (vm);
-  owner->in_frame = 0;
+  if (!owner->in_frame || --owner->in_frame != 0)
+    return;
   if (owner->schedule_dirty)
     {
       owner->schedule_dirty = 0;
@@ -341,6 +342,7 @@ product_flow_expiry_quiesce (void)
   for (u32 i = 0; i < active_owner_count; i++)
     {
       expiry_owner_t *owner = &owners[i];
+      owner->in_frame = owner->schedule_dirty = 0;
       if (owner->mode)
         {
           vlib_main_t *vm = vlib_get_main_by_index (vlib_get_worker_thread_index (i));
@@ -351,7 +353,6 @@ product_flow_expiry_quiesce (void)
           owner->timer_file = ~0U;
           owner->timer_fd = -1;
           owner->mode = owner->initialize = 0;
-          owner->in_frame = owner->schedule_dirty = 0;
           owner->scheduled_us = UINT64_MAX;
           owner->pending_stale = owner->due_backlog = 0;
         }

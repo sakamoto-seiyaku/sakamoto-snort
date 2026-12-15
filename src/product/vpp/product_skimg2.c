@@ -2449,6 +2449,7 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
     const skimg2_rule_fast_t *rfast = (use_index && h->aux.rule_fast) ? h->aux.rule_fast : NULL;
     uint32_t rfast_count = rfast ? h->aux.rule_fast_count : 0;
     int saw_higher_defer = 0;
+    int saw_shadow_defer = 0;
 
     for (;;) {
         uint32_t min_ridx;
@@ -2495,6 +2496,7 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
 
         if (pkt->position == SKIMG2_POS_PRE && r_pos == SKIMG2_POS_POST) {
             if (r_mode == SKIMG2_MODE_ENFORCE) saw_higher_defer = 1;
+            else saw_shadow_defer = 1;
             continue;
         }
         if (pkt->position == SKIMG2_POS_POST && r_pos == SKIMG2_POS_PRE)
@@ -2539,8 +2541,10 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
 
     have_tri:
         if (tri == TRI_UNKNOWN) {
-            if (pkt->position == SKIMG2_POS_PRE && r_mode == SKIMG2_MODE_ENFORCE)
-                saw_higher_defer = 1;
+            if (pkt->position == SKIMG2_POS_PRE) {
+                if (r_mode == SKIMG2_MODE_ENFORCE) saw_higher_defer = 1;
+                else saw_shadow_defer = 1;
+            }
             continue;
         }
         if (tri != TRI_TRUE) continue;
@@ -2558,11 +2562,13 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
 
         if (pkt->position == SKIMG2_POS_PRE && saw_higher_defer) {
             out->deferred_to_post = 1;
+            out->shadow_deferred = (uint8_t)(saw_shadow_defer != 0);
             out->action = default_action(h);
             return;
         }
 
         out->matched = 1;
+        out->shadow_deferred = (uint8_t)(pkt->position == SKIMG2_POS_PRE && saw_shadow_defer);
         out->rule_id = rw->rule_id;
         out->rule_idx = min_ridx;
         out->winner_rank = rw->winner_rank;
@@ -2572,6 +2578,7 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
     }
 
     out->deferred_to_post = (uint8_t)(pkt->position == SKIMG2_POS_PRE && saw_higher_defer);
+    out->shadow_deferred = (uint8_t)(pkt->position == SKIMG2_POS_PRE && saw_shadow_defer);
     out->action = default_action(h);
 }
 
