@@ -508,6 +508,11 @@ add_executable(sakamoto-product-flow-expiry-test tests/host/product_flow_expiry_
 target_link_libraries(sakamoto-product-flow-expiry-test PRIVATE sakamoto_product_flow_entry)
 target_compile_options(sakamoto-product-flow-expiry-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-flow-expiry-test COMMAND sakamoto-product-flow-expiry-test)
+
+add_executable(sakamoto-product-flow-slab-test tests/host/product_flow_slab_test.c)
+target_link_libraries(sakamoto-product-flow-slab-test PRIVATE sakamoto_product_flow_entry)
+target_compile_options(sakamoto-product-flow-slab-test PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME sakamoto-product-flow-slab-test COMMAND sakamoto-product-flow-slab-test)
 add_executable(sakamoto-product-root-receive-pool-test tests/host/product_root_receive_pool_test.c)
 target_include_directories(sakamoto-product-root-receive-pool-test PRIVATE src/product/vpp)
 target_compile_options(sakamoto-product-root-receive-pool-test PRIVATE -Wall -Wextra -Werror -pedantic)
