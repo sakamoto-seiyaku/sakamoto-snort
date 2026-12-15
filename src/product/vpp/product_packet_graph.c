@@ -6924,7 +6924,8 @@ product_packet_graph_policy_on_owner (
       else if (http_decided)
         stage_winner = &http_verdict;
       else if (post_flow && snapshot.skimg2 && !snapshot.dns_response
-               && early.skimg2_pre_final)
+               && early.skimg2_pre_final
+               && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE)
         {
           pre_final_post = early;
           if (early.skimg2_default_drop)
@@ -6980,6 +6981,20 @@ product_packet_graph_policy_on_owner (
               product_packet_graph_skimg2_record_scope_drop (
                 graph, lease, evaluation, SK_SCOPE_INVALID, 0);
               scope_rejected = 1;
+            }
+          else if (early.skimg2_pre_final)
+            {
+              if (early.skimg2_default_drop)
+                {
+                  clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
+                  product_packet_graph_skimg2_record_scope_drop (
+                    graph, lease, evaluation, SK_SCOPE_INVALID, 0);
+                  scope_rejected = 1;
+                }
+              else if (early.skimg2_scope_id != 0)
+                {
+                  policy_scope_id = early.skimg2_scope_id;
+                }
             }
           else
             {

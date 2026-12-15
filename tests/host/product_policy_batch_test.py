@@ -1966,17 +1966,24 @@ static void skimg2_scope_lifecycle_matrix(void) {
 
 static product_skimg2_handle_t *build_prefinal_img(uint64_t rev, uint8_t default_access,
                                                    uint32_t default_scope_id,
-                                                   uint8_t rule_pos, uint8_t rule_mode) {
+                                                   uint8_t rule_pos, uint8_t rule_mode,
+                                                   uint8_t rule_ct_unknown) {
   uint8_t pred[5];
   uint16_t p9999 = 9999;
-  if (rule_pos == SKIMG2_POS_POST) {
+  uint16_t pred_len;
+  if (rule_ct_unknown) {
+    pred[0] = SKIMG2_OP_CT_STATE;
+    pred[1] = PRODUCT_CT_ESTABLISHED;
+    pred_len = 2;
+  } else if (rule_pos == SKIMG2_POS_POST) {
     pred[0] = SKIMG2_OP_TRUE;
+    pred_len = 1;
   } else {
     pred[0] = SKIMG2_OP_DST_PORT_RANGE;
     memcpy(pred + 1, &p9999, 2);
     memcpy(pred + 3, &p9999, 2);
+    pred_len = 5;
   }
-  uint16_t pred_len = (rule_pos == SKIMG2_POS_POST) ? 1 : 5;
   int has_scope = default_scope_id != 0;
   uint32_t nsec = has_scope ? 6 : 5;
   uint32_t hdr_sz = 64;
@@ -2061,7 +2068,7 @@ static void skimg2_pre_final_fast_path(void) {
   product_skimg2_slot_init(&g->skimg2_slot, 1);
 
   /* Case A: PRE-only non-matching rules + default ALLOW -> exactly 1 eval (POST skipped). */
-  product_skimg2_handle_t *h_allow = build_prefinal_img(1, SKIMG2_ACCESS_ALLOW, 0, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE);
+  product_skimg2_handle_t *h_allow = build_prefinal_img(1, SKIMG2_ACCESS_ALLOW, 0, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE, 0);
   assert(product_skimg2_slot_publish(&g->skimg2_slot, h_allow) == PRODUCT_SKIMG_OK);
   const product_skimg2_handle_t *p = product_skimg2_window_pin(&g->skimg2_slot, 0);
   product_packet_lease_t l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
@@ -2078,7 +2085,7 @@ static void skimg2_pre_final_fast_path(void) {
 
   /* Case B: PRE-only non-matching rules + scoped default ALLOW -> 1 eval, scope still enforced. */
   const u64 T_PF = 1000000000ULL;
-  product_skimg2_handle_t *h_sc = build_prefinal_img(2, SKIMG2_ACCESS_ALLOW, 42, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE);
+  product_skimg2_handle_t *h_sc = build_prefinal_img(2, SKIMG2_ACCESS_ALLOW, 42, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE, 0);
   assert(product_skimg2_slot_publish_at(&g->skimg2_slot, h_sc, T_PF) == PRODUCT_SKIMG_OK);
   p = product_skimg2_window_pin(&g->skimg2_slot, 0);
   g->skimg2_worker_frame_now_ns[0] = T_PF + 10000000ULL; /* +10 ms: bucket full at 500 B */
@@ -2103,8 +2110,65 @@ static void skimg2_pre_final_fast_path(void) {
   product_skimg2_window_unpin(&g->skimg2_slot, 0);
 
   /* Case C: PRE-only non-matching rules + default DROP -> 1 eval, 1 drop, verdict DROP. */
-  product_skimg2_handle_t *h_drop = build_prefinal_img(3, SKIMG2_ACCESS_DROP, 0, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE);
+  product_skimg2_handle_t *h_drop = build_prefinal_img(3, SKIMG2_ACCESS_DROP, 0, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE, 0);
   assert(product_skimg2_slot_publish(&g->skimg2_slot, h_drop) == PRODUCT_SKIMG_OK);
+  p = product_skimg2_window_pin(&g->skimg2_slot, 0);
+  l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals; d0 = g->skimg2_drops;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+  assert(g->skimg2_evals == e0 + 1 && g->skimg2_drops == d0 + 1);
+
+  /* Case E (P1-1): unscoped flow_cap_bypass + default DROP -> terminal preserved, 0 phantom skimg2_drops! */
+  flow_interface_mode = 3;
+  l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals; d0 = g->skimg2_drops;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT && ev.terminal_preserved == 1);
+  assert(g->skimg2_evals == e0 + 1 && g->skimg2_drops == d0);
+
+  /* Case G (P1-1): flow runtime drop + default DROP -> terminal preserved, 0 phantom skimg2_drops! */
+  flow_interface_mode = 2;
+  l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals; d0 = g->skimg2_drops;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP && ev.terminal_preserved == 1);
+  assert(g->skimg2_evals == e0 + 1 && g->skimg2_drops == d0);
+  product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+  /* Case F (P1-1 + P2-4): scoped image (active_scopes > 0) + flow_cap_bypass + default DROP ->
+   * fail-closed DROP with EXACTLY +1 skimg2_drops (never +2) and 1 skimg2_eval! */
+  flow_interface_mode = 3;
+  product_skimg2_handle_t *h_sc_drop = build_prefinal_img(4, SKIMG2_ACCESS_DROP, 42, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE, 0);
+  assert(product_skimg2_slot_publish_at(&g->skimg2_slot, h_sc_drop, T_PF) == PRODUCT_SKIMG_OK);
+  p = product_skimg2_window_pin(&g->skimg2_slot, 0);
+  l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals; d0 = g->skimg2_drops;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+  assert(g->skimg2_evals == e0 + 1 && g->skimg2_drops == d0 + 1);
+  product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+  /* Case H1: default REJECT -> 1 eval, 1 drop, verdict DROP. */
+  flow_interface_mode = 4;
+  product_skimg2_handle_t *h_rej = build_prefinal_img(5, SKIMG2_ACCESS_REJECT, 0, SKIMG2_POS_PRE, SKIMG2_MODE_ENFORCE, 0);
+  assert(product_skimg2_slot_publish(&g->skimg2_slot, h_rej) == PRODUCT_SKIMG_OK);
   p = product_skimg2_window_pin(&g->skimg2_slot, 0);
   l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
   e0 = g->skimg2_evals; d0 = g->skimg2_drops;
@@ -2118,11 +2182,26 @@ static void skimg2_pre_final_fast_path(void) {
   product_skimg2_window_unpin(&g->skimg2_slot, 0);
 
   /* Case D: POST SHADOW rule -> PRE must NOT short-circuit; POST runs (2 evals, 1 shadow). */
-  product_skimg2_handle_t *h_sh = build_prefinal_img(4, SKIMG2_ACCESS_ALLOW, 0, SKIMG2_POS_POST, SKIMG2_MODE_SHADOW);
+  product_skimg2_handle_t *h_sh = build_prefinal_img(6, SKIMG2_ACCESS_ALLOW, 0, SKIMG2_POS_POST, SKIMG2_MODE_SHADOW, 0);
   assert(product_skimg2_slot_publish(&g->skimg2_slot, h_sh) == PRODUCT_SKIMG_OK);
   p = product_skimg2_window_pin(&g->skimg2_slot, 0);
   l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
   e0 = g->skimg2_evals; u64 s0 = g->skimg2_shadows;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+  assert(g->skimg2_evals == e0 + 2 && g->skimg2_shadows == s0 + 1);
+  product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+  /* Case H2: PRE TRI_UNKNOWN (CT_STATE) SHADOW rule -> PRE must NOT short-circuit; POST runs (2 evals, 1 shadow). */
+  product_skimg2_handle_t *h_unk = build_prefinal_img(7, SKIMG2_ACCESS_ALLOW, 0, SKIMG2_POS_PRE, SKIMG2_MODE_SHADOW, 1);
+  assert(product_skimg2_slot_publish(&g->skimg2_slot, h_unk) == PRODUCT_SKIMG_OK);
+  p = product_skimg2_window_pin(&g->skimg2_slot, 0);
+  l = scoped_lease(8080, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  e0 = g->skimg2_evals; s0 = g->skimg2_shadows;
   assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
     , &acq
@@ -2137,7 +2216,7 @@ static void skimg2_pre_final_fast_path(void) {
   g->flow_scopes[0] = NULL;
   g->flow_pools[0] = NULL;
   flow_interface_mode = 0;
-  puts("PASS SKIMG2 pre_final fast path: default ALLOW/scoped/DROP skip redundant POST (1 eval); POST SHADOW still evaluates POST (2 evals)");
+  puts("PASS SKIMG2 pre_final fast path: default ALLOW/scoped/DROP/REJECT skip POST (1 eval); flow_cap_bypass/runtime-drop keep exact skimg2_drops; POST & PRE-UNKNOWN SHADOW still evaluate POST (2 evals)");
 }
 int main(void) {
   clear_replaces_l4_matrix();

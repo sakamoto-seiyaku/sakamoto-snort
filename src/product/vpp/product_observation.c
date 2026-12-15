@@ -132,6 +132,8 @@ static uid_t consumer_uid;
 static int claimed;
 static char socket_path[sizeof (((struct sockaddr_un *) 0)->sun_path)];
 
+static uint64_t observation_sample_utc_us (observation_owner_t *o, uint64_t mono_us);
+
 void product_observation_dns (vlib_main_t *vm, const product_dns_observation_record_t *input) {
   unsigned owner = vlib_get_worker_index (vm->thread_index);
   if (!transport || !input || owner >= PRODUCT_OBSERVATION_OWNERS ||
@@ -141,10 +143,12 @@ void product_observation_dns (vlib_main_t *vm, const product_dns_observation_rec
   record.version = product_dns_observation_wire_version (&record);
   record.flags = PRODUCT_OBSERVATION_DNS;
   record.owner = owner;
-  record.mono_us = (uint64_t) (vlib_time_now (vm) * 1000000.0);
-  struct timespec wall;
-  if (!clock_gettime (CLOCK_REALTIME, &wall))
-    record.activity_utc_us = (uint64_t) wall.tv_sec * 1000000U + wall.tv_nsec / 1000U;
+  observation_owner_t *o = &owners[owner];
+  record.mono_us = o->frame_depth ? o->frame_mono_us
+                                  : (uint64_t) (vlib_time_now (vm) * 1000000.0);
+  uint64_t wall_us = observation_sample_utc_us (o, record.mono_us);
+  if (wall_us)
+    record.activity_utc_us = wall_us;
   (void) product_observation_publish (transport, owner * 2, &record, record.length);
 }
 
@@ -399,8 +403,8 @@ product_observation_frame_begin (vlib_main_t *vm, uint64_t frame_mono_us)
       o->frame_utc_sampled = 0;
       o->frame_utc_valid = 0;
     }
-  if (o->frame_depth < UINT8_MAX)
-    o->frame_depth++;
+  ASSERT (o->frame_depth < UINT8_MAX);
+  o->frame_depth++;
 }
 
 void
