@@ -76,13 +76,13 @@ typedef struct {
   product_dns_query_t query;
   product_dns_identity_t identity;
   product_dns_policy_identity_t policy;
-  uint64_t token, transport_token, deadline;
+  uint64_t token, transport_token, deadline, request_seq;
   uint32_t bound_context;
   uint16_t retransmits, requests;
   uint8_t active, replied, ambiguous, bound_context_known, generated_return;
 } product_dns_request_t;
 typedef struct {
-  uint64_t generation, overflow_until;
+  uint64_t generation, overflow_until, next_request_seq;
   uint64_t expired, capacity, retransmits, ambiguous, matched, unmatched;
   uint32_t high_water;
   uint8_t accepting;
@@ -133,7 +133,8 @@ typedef struct {
   product_dns_query_t question;
   product_dns_policy_identity_t query_policy;
   uint64_t query_token, query_incarnation, transport_session, underlay_epoch;
-  uint32_t query_uid;
+  uint64_t matched_request_seq;
+  uint32_t query_uid, matched_request_slot;
   uint16_t matched_requests, retransmits, rcode;
   uint8_t correlation, name_count, chain_status, query_uid_known, reply_commit;
   product_dns_name_t names[PRODUCT_DNS_NAMES];

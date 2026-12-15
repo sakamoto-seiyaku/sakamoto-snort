@@ -136,8 +136,11 @@ static int root_dns_owner_current (const root_dns_owner_t *owner, u64 revision, 
 
 static u64 root_dns_other_bytes (root_dns_owner_t *owner)
 {
+  u64 deferred_bytes = product_packet_graph_main.dns_tcp_deferred[owner->owner]
+    ? sizeof (product_dns_tcp_deferred_scratch_t) : 0;
   return sizeof (*owner) + sizeof (product_dns_owner_t) + sizeof (product_dns_tcp_owner_t) +
-    product_packet_graph_main.dns_tcp[owner->owner].allocated_bytes + product_root_dns_io_config_reservation (&owner->route) +
+    product_packet_graph_main.dns_tcp[owner->owner].allocated_bytes + deferred_bytes +
+    product_root_dns_io_config_reservation (&owner->route) +
     (owner->profile == 2 ? product_vpn_flow_stack_driver_dns_reservation (owner->owner) : 0) +
     (owner->profile==1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES : 0) +
     ROOT_DNS_REPLIES * (sizeof (vlib_buffer_t) + vlib_buffer_get_default_data_size (owner->vm));
@@ -145,8 +148,10 @@ static u64 root_dns_other_bytes (root_dns_owner_t *owner)
 
 static u64 root_dns_tcp_other_bytes (unsigned owner)
 {
-  if (owner >= root_dns_owner_count) return 0;
-  return sizeof (root_dns_owner_t) +
+  u64 deferred_bytes = (owner < PRODUCT_GRAPH_WORKERS && product_packet_graph_main.dns_tcp_deferred[owner])
+    ? sizeof (product_dns_tcp_deferred_scratch_t) : 0;
+  if (owner >= root_dns_owner_count) return deferred_bytes;
+  return deferred_bytes + sizeof (root_dns_owner_t) +
     (root_dns_owners[owner].profile==1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES : 0) +
     (root_dns_owners[owner].profile == 2 ? product_vpn_flow_stack_driver_dns_reservation (owner) : 0) +
     ROOT_DNS_REPLIES *

@@ -72,6 +72,30 @@ projection = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
     ("product_packet_graph_skimg2_dns_response_evaluate", "static product_l4_policy_status_t"),
     ("product_packet_graph_l4_view_evaluate", "static product_l4_policy_status_t")))
+recorders = (
+    anonymous_enum(GRAPH, "PRODUCT_POLICY_VERDICT_PASS_NEXT")
+    + "#define PRODUCT_POLICY_VERDICT_ALLOW PRODUCT_POLICY_VERDICT_PASS_NEXT\n"
+    + anonymous_enum(GRAPH, "PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_NONE")
+    + "#define PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_OFFSET UINT64_C(14695981039346656037)\n"
+    + "#define PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_PRIME UINT64_C(1099511628211)\n"
+    + "#define static_always_inline static inline\n"
+    + "".join(function(GRAPH, name, result) for name, result in (
+        ("product_packet_graph_l4_evidence_hash_byte", "static u64"),
+        ("product_packet_graph_l4_evidence_hash_u16", "static u64"),
+        ("product_packet_graph_l4_evidence_hash_u32", "static u64"),
+        ("product_packet_graph_l4_evidence_hash_u64", "static u64"),
+        ("product_packet_graph_l4_evidence_hash_bytes", "static u64"),
+        ("product_packet_graph_l4_match_policy_key", "static u64"),
+        ("product_packet_graph_l4_match_evidence_prefix", "static_always_inline u64"),
+        ("product_packet_graph_l4_match_evidence_suffix", "static_always_inline u64"),
+        ("product_packet_graph_l4_match_evidence_key", "static u64"),
+        ("product_packet_graph_l4_match_evidence_keys", "static void"),
+        ("product_packet_graph_l4_match_association_remember", "static void"),
+        ("product_packet_graph_l4_match_association", "static int"),
+        ("product_packet_graph_record_l4_view_match", "static void"),
+        ("product_packet_graph_record_l4_view_no_match", "static void"),
+    ))
+)
 stage = function(GRAPH, "product_packet_graph_policy_stage_snapshot_ex", "static product_packet_result_t")
 http_targets = (function(GRAPH, "product_packet_graph_skimg2_scopes_add", "static void")
                 + function(GRAPH, "product_packet_graph_http_batch", "static int")
@@ -114,7 +138,7 @@ completion = "".join(function(ADAPTER, name, result) for name, result in (
 # graph storage is irrelevant to these seams and is not synthesized as a model.
 main_type = typedef(GRAPH, "product_packet_graph_main_t")
 plain_main = re.sub(r'/\*.*?\*/', '', main_type, flags=re.S)
-required = sorted(set(re.findall(r'graph->(\w+)', snapshot_functions + publisher + projection + stage + owner + node + fixture_cli)))
+required = sorted(set(re.findall(r'graph->(\w+)', snapshot_functions + publisher + projection + recorders + stage + owner + node + fixture_cli)))
 members = []
 for member in required:
     match = re.search(r'(?m)^\s*([^\n;]*\b' + re.escape(member) + r'\b[^\n;]*;)', plain_main)
@@ -397,6 +421,8 @@ static u8 controlled_proto = 6;
 static u8 controlled_timeout_class = PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED;
 static u8 controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
 static u8 controlled_origin_dev_dir = PRODUCT_PACKET_DIRECTION_OUTPUT;
+static u8 controlled_http_mode = 0;
+static product_http_flow_t *controlled_http_state = NULL;
 static char controlled_pool;
 static product_flow_policy_identity_t submitted_identity;
 static u64 submitted_winner;
@@ -429,11 +455,6 @@ static void product_batch_flow_prefetch(vlib_main_t *vm,vlib_buffer_t **b,u32 in
   (void)vm; (void)b; (void)index; (void)count; (void)phase;
 }
 #endif
-static u8 last_l4_match_actual_action;
-static u32 last_l4_match_calls;
-static u32 last_no_match_calls;
-static u8 last_no_match_verdict;
-static u8 last_no_match_actual;
 static u8 last_stage_verdict;
 static u32 last_stage_calls;
 static void product_packet_graph_record_policy_stage(product_packet_graph_main_t *g,
@@ -442,17 +463,10 @@ static void product_packet_graph_record_policy_stage(product_packet_graph_main_t
 }
 static void product_packet_graph_record_l4_view_match(product_packet_graph_main_t *g,
   const product_packet_lease_t *l,u64 generation,u64 revision,u64 hash,
-  const product_l4_policy_match_result_t *r) {
-  (void)g; (void)l; (void)generation; (void)revision; (void)hash;
-  last_l4_match_calls++; last_l4_match_actual_action = r->actual_action;
-}
+  const product_l4_policy_match_result_t *r);
 static void product_packet_graph_record_l4_view_no_match(product_packet_graph_main_t *g,
   u64 generation,u64 revision,u64 hash,u32 count,const product_l4_policy_match_result_t *r,
-  const product_packet_lease_t *l) {
-  (void)g; (void)l; (void)generation; (void)revision; (void)hash; (void)count;
-  last_no_match_calls++;
-  if (r) { last_no_match_verdict = r->stage_verdict; last_no_match_actual = r->actual_action; }
-}
+  const product_packet_lease_t *l);
 static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
   const product_packet_graph_policy_evaluation_t *e,int trace,product_flow_entry_observation_t *out) {
   (void)vm; (void)trace; memset(out,0,sizeof(*out));
@@ -476,7 +490,8 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
   if(flow_interface_mode==4) {
     controlled_entry=(product_flow_entry_t){.in_use=1,.linked=1,.incarnation=controlled_inc,
       .policy_generation=e->generation,.policy_revision=e->revision,.policy_snapshot_hash=e->snapshot_hash,
-      .timeout_class=controlled_timeout_class,.flow_origin_device_direction=controlled_origin_dev_dir};
+      .timeout_class=controlled_timeout_class,.flow_origin_device_direction=controlled_origin_dev_dir,
+      .http_mode=controlled_http_mode,.http_state=controlled_http_state};
     controlled_entry.key.protocol=controlled_proto;
     out->entry=&controlled_entry;out->slot=controlled_slot;out->created=controlled_created;
     out->tracker.facts.state=PRODUCT_CT_ESTABLISHED;
@@ -1351,7 +1366,9 @@ static void skimg2_scope_lifecycle_matrix(void) {
   flow_interface_mode = 4; controlled_slot = 1; controlled_inc = 101;
   controlled_created = 1; controlled_proto = 17; controlled_timeout_class = 0;
   controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG; controlled_origin_dev_dir = PRODUCT_PACKET_DIRECTION_OUTPUT;
-  flow_close_calls = 0; last_l4_match_calls = 0; last_stage_calls = 0;
+  flow_close_calls = 0; last_stage_calls = 0;
+  u64 l4_match_before = g->l4_match_records;
+  u64 policy_drop_rec_before = g->policy_drop_records;
   u64 pass_before = g->policy_stage_pass_next, drop_before = g->policy_stage_drops;
   product_packet_lease_t l = scoped_lease(443, 3000, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
   product_packet_graph_policy_evaluation_t ev;
@@ -1362,7 +1379,8 @@ static void skimg2_scope_lifecycle_matrix(void) {
     ) == PRODUCT_PACKET_OK);
   assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
   assert(ev.declared_action == PRODUCT_L4_POLICY_ACTION_ALLOW && ev.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
-  assert(last_l4_match_calls == 1 && last_l4_match_actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  assert(g->l4_match_records == l4_match_before + 1 && g->l4_last_evaluation_verdict == PRODUCT_POLICY_VERDICT_DROP);
+  assert(g->policy_drop_records == policy_drop_rec_before + 1);
   assert(last_stage_calls == 1 && last_stage_verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
   assert(g->policy_stage_pass_next == pass_before && g->policy_stage_drops == drop_before + 1);
   assert(g->skimg2_scope_rate_limited == 1 && g->skimg2_scope_errors == 0);
@@ -1434,6 +1452,32 @@ static void skimg2_scope_lifecycle_matrix(void) {
     ev_obs.tracker.facts.direction = PRODUCT_FLOW_DIRECTION_ORIG;
     assert(product_packet_graph_skimg2_enforce_scope_set(&vm, g, &l, &snap_ev, &ev, &ev_obs, &empty_sc, 0) == 0);
     assert(scopes_buf[6].evicted_count == 1);
+    /* Sol New P1-C: Retained-only HTTP target (http->current, completed_in_packet==0, pending_count==0)
+     * on an ORIG packet going through the REAL product_packet_graph_policy_on_owner path MUST NOT
+     * count as an ORIG departure and MUST preserve evicted_scope_ids[0]==10! */
+    {
+      product_http_flow_t retained_http = {0};
+      retained_http.has_current = 1;
+      retained_http.completed_in_packet = 0;
+      retained_http.pending_count = 0;
+      retained_http.current.kind = PRODUCT_HTTP_TARGET_NAME;
+      memcpy(retained_http.current.name, "unscoped.example", 16);
+      retained_http.current.name_length = 16;
+      controlled_proto = 6;
+      controlled_http_mode = PRODUCT_HTTP_ACTIVE;
+      controlled_http_state = &retained_http;
+      controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+      l = scoped_lease(80, 120, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p_ev
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      controlled_http_mode = 0;
+      controlled_http_state = NULL;
+      assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+      assert(scopes_buf[6].evicted_count == 1 && scopes_buf[6].evicted_scope_ids[0] == 10);
+    }
     /* Release occupant's scope 10 -> now slot 6 matching scope 10 reacquires and clears eviction! */
     product_skimg2_scope_close(p_ev, &occ_b);
     product_skimg2_packet_scopes_t sc10 = { .ids = {10}, .count = 1 };
@@ -1441,19 +1485,47 @@ static void skimg2_scope_lifecycle_matrix(void) {
     assert(scopes_buf[6].evicted_count == 0 && scopes_buf[6].bindings[0].active);
     /* Cleanup slot 6 */
     product_packet_graph_skimg2_release_slot_binding(p_ev, &scopes_buf[6]);
-    /* P2-2: Scoped default action (NO_MATCH) rate-dropped MUST publish NO_MATCH + DROP verdict! */
-    last_no_match_calls = 0; last_no_match_verdict = 0; last_no_match_actual = 0;
-    controlled_slot = 7; controlled_inc = 707; controlled_created = 1;
-    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
-    l = scoped_lease(80, 3000, 6, PRODUCT_PACKET_DIRECTION_OUTPUT); /* port 80 -> default scope 20 (burst 2000B) */
-    assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p_ev
+    /* Sol New P2-B (REAL recorder!): Seed a sticky known-UID rule match first, then trigger
+     * BOTH an unknown-UID and an unrelated-UID scoped-default (NO_MATCH) rate drop:
+     * BOTH MUST increment policy_drop_records AND update l4_last_evaluation_verdict to DROP
+     * while preserving the sticky l4_last_match_rule_id! */
+    {
+      u64 saved_sticky_rule = g->l4_last_match_rule_id;
+      assert(saved_sticky_rule != 0);
+      u64 pdrop_before = g->policy_drop_records;
+      u64 nomatch_before = g->l4_no_match_records;
+      controlled_slot = 7; controlled_inc = 707; controlled_created = 1;
+      controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+      /* 1) Unknown-UID scoped-default DROP (view_rule_count > 0 -> unrelated_no_match==1!) */
+      l = scoped_lease(80, 3000, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+      l.platform.availability &= ~PRODUCT_PLATFORM_UID_KNOWN;
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p_ev
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      , &acq
+        , &acq
 #endif
-      ) == PRODUCT_PACKET_OK);
-    assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
-    assert(last_no_match_calls == 1 && last_no_match_verdict == PRODUCT_L4_POLICY_VERDICT_DROP
-           && last_no_match_actual == PRODUCT_L4_POLICY_ACTION_DROP);
+        ) == PRODUCT_PACKET_OK);
+      assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+      assert(g->l4_no_match_records == nomatch_before + 1);
+      assert(g->policy_drop_records == pdrop_before + 1);
+      assert(g->l4_last_evaluation_result == PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH);
+      assert(g->l4_last_evaluation_verdict == PRODUCT_POLICY_VERDICT_DROP);
+      assert(g->l4_last_match_rule_id == saved_sticky_rule);
+      /* 2) Unrelated known-UID scoped-default DROP (drop_association == UNRELATED!) */
+      l = scoped_lease(80, 3000, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+      l.platform.uid = 99999;
+      l.platform.availability |= PRODUCT_PLATFORM_UID_KNOWN;
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p_ev
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+      assert(g->l4_no_match_records == nomatch_before + 2);
+      assert(g->policy_drop_records == pdrop_before + 2);
+      assert(g->l4_last_evaluation_result == PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH);
+      assert(g->l4_last_evaluation_verdict == PRODUCT_POLICY_VERDICT_DROP);
+      assert(g->l4_last_match_rule_id == saved_sticky_rule);
+    }
     product_skimg2_window_unpin(&ev_slot, 0);
     product_skimg2_slot_destroy(&ev_slot);
     /* Restore slot 2 state for subsequent tests */
@@ -1527,6 +1599,38 @@ static void skimg2_scope_lifecycle_matrix(void) {
   assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
   assert(scopes_buf[2].bindings[0].active); /* NOT released when FIN was rate-dropped! */
   assert(tcp_restore_calls == 1 && tcp_restore_last_timeout == PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED);
+
+  /* 4b) Sol New P1-B: Ordinary non-FIN TCP ACK/data packet (0x18) that is rate-dropped MUST ALSO
+   *     trigger product_flow_entry_restore_tcp_state so ACK/data tracker & deadline refresh are undone! */
+  current_lookup_entry = &pre_tcp_entry; current_lookup_slot = 2;
+  tcp_restore_calls = 0;
+  l = scoped_lease(443, 1500, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  l.facts.tcp_flags = 0x18; /* PSH|ACK (NOT FIN/RST) */
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p1
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  current_lookup_entry = NULL;
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+  assert(tcp_restore_calls == 1 && tcp_restore_last_timeout == PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED);
+
+  /* 4c) Sol New P1-D: Missing HTTP rollback storage (http_txn_scratch[0] == NULL) on an existing
+   *     TCP flow with payload MUST fail closed BEFORE invoking flow_observe / HTTP parser! */
+  g->http_txn_scratch[0] = NULL;
+  current_lookup_entry = &pre_tcp_entry; current_lookup_slot = 2;
+  flow_observe_calls = 0;
+  l = scoped_lease(443, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  l.facts.tcp_flags = 0x18;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p1
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  current_lookup_entry = NULL;
+  g->http_txn_scratch[0] = http_scratch;
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+  assert(flow_observe_calls == 0); /* parser/flow MUST NOT advance without rollback scratch! */
 
   /* Advance clock by 2 ms (+2000 B earned) -> FIN_WAIT packet admitted -> binding released! */
   g->skimg2_worker_frame_now_ns[0] = T0 + 2000000ULL;
@@ -1745,6 +1849,20 @@ static void skimg2_scope_lifecycle_matrix(void) {
   assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
   assert(dns_txn_rollback_calls == 1);
   assert(tcp_restore_calls == 1 && tcp_restore_last_timeout == PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED);
+
+  /* 9b) Sol New P1-B: Deferred-DNS overflow AFTER POST creates a new flow MUST ALSO unlink the created flow! */
+  controlled_slot = 10; controlled_inc = 1010; controlled_created = 1;
+  flow_close_calls = 0; dns_txn_rollback_calls = 0;
+  l = scoped_lease(53, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  l.facts.tcp_flags = 0x18;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p3
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+  assert(dns_txn_rollback_calls == 1);
+  assert(flow_close_calls == 1 && flow_close_last_slot == 10 && flow_close_last_inc == 1010);
   tcp_fixture_mode = 0;
 
   product_skimg2_window_unpin(&g->skimg2_slot, 0);
@@ -1803,7 +1921,7 @@ if __name__ == "__main__":
         (directory / "vlib").mkdir()
         (directory / "vlib/vlib.h").write_text(vlib_stub)
         test = directory / "test.c"
-        code = prefix + mark_fixture() + private_types + hooks + snapshot_code + publisher + stubs + projection + flow_commit + stage + http_targets + owner
+        code = prefix + mark_fixture() + private_types + hooks + snapshot_code + publisher + "\n#undef __atomic_load_n\n" + stubs + projection + recorders + flow_commit + stage + http_targets + owner
         code += function(GRAPH, "product_metadata_set_terminal_intent", "static void")
         test.write_text(code + fixture_cli_seams + fixture_cli + node + flag_wrappers + completion + suffix)
         failures = []

@@ -525,6 +525,23 @@ int main(void) {
     assert(product_flow_runtime_run_due(hpool, fin_deadline + 1000ULL, 16, &expired_cnt) == PRODUCT_FLOW_ENTRY_STATUS_OK);
     assert(expired_cnt == 0 && product_flow_entry_pool_active_count(hpool) == 1);
 
+    /* P1-3b: Ordinary non-FIN TCP ACK/data packet also mutates CT state and refreshes deadline;
+     *        restoring MUST undo both tracker progress and the refreshed deadline in the timer heap! */
+    saved_tcp = ho.entry->protocol_state.tcp;
+    saved_tclass = (product_ct_timeout_t)ho.entry->timeout_class;
+    saved_deadline = ho.entry->deadline_us;
+    hf.tcp_flags = 0x18; hf.tcp_sequence = 101; hf.transport_length = 20U + 100U;
+    hp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 152, 1005000ULL); hp.facts = &hf;
+    assert(product_flow_entry_observe(hpool, &ha, &hp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(product_flow_runtime_set_deadline(hpool, hslot, 1, hinc, 1005000ULL + 300000000ULL, ho.tracker.timeout) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.entry->deadline_us > saved_deadline);
+    assert(memcmp(&ho.entry->protocol_state.tcp, &saved_tcp, sizeof(saved_tcp)) != 0);
+    assert(product_flow_entry_restore_tcp_state(hpool, hslot, 1, hinc, &saved_tcp, saved_tclass, saved_deadline) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert(ho.entry->deadline_us == saved_deadline);
+    assert(memcmp(&ho.entry->protocol_state.tcp, &saved_tcp, sizeof(saved_tcp)) == 0);
+    /* Reset transport_length for subsequent HTTP/SOCKS tests */
+    hf.transport_length = 20U;
+
     /* P1-5: Coalesced HTTP requests (scoped a.example + unscoped b.example) in ONE TCP segment:
      *       Snapshot BEFORE identify -> identify parses both a.example & b.example -> SCOPE rejects ->
      *       restore snapshot -> retry MUST replay a.example (cannot skip to b.example)! */
@@ -549,6 +566,60 @@ int main(void) {
     assert(ho.entry->cold != NULL && ho.entry->cold->http.pending_count == 2);
     assert(ho.entry->cold->pending[0].name_length == 9 && memcmp(ho.entry->cold->pending[0].name, "a.example", 9) == 0);
     assert(ho.entry->cold->pending[1].name_length == 9 && memcmp(ho.entry->cold->pending[1].name, "b.example", 9) == 0);
+
+    /* P1-5b: SOCKS5 transactional rollback on a fresh flow (client greeting + CONNECT a.example) */
+    {
+      product_packet_facts_t sf = facts(PRODUCT_FLOW_ENTRY_FAMILY_IPV4, PRODUCT_FLOW_ENTRY_PROTOCOL_TCP, 1080);
+      sf.source_port = 42001;
+      product_owner_assignment_t sa, srep;
+      assert(product_owner_assign(&layout, &sf, &sa) == PRODUCT_PACKET_OK);
+      srep = sa; srep.source_is_a = !sa.source_is_a;
+      product_flow_entry_observation_t so = {0};
+      product_flow_entry_packet_t sp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 60, 2000000ULL);
+      sf.tcp_flags = 0x02; sf.tcp_sequence = 300; sp.facts = &sf;
+      assert(product_flow_entry_observe(hpool, &sa, &sp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &so) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      uint32_t sslot = so.slot; uint64_t sinc = so.entry->incarnation;
+      product_packet_facts_t srf = sf;
+      memcpy(srf.source_address, sf.destination_address, 16);
+      memcpy(srf.destination_address, sf.source_address, 16);
+      srf.source_port = sf.destination_port; srf.destination_port = sf.source_port;
+      srf.tcp_flags = 0x12; srf.tcp_sequence = 700; srf.tcp_acknowledgment = 301;
+      sp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_INPUT, 60, 2000100ULL); sp.facts = &srf;
+      assert(product_flow_entry_observe(hpool, &srep, &sp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &so) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      sf.tcp_flags = 0x10; sf.tcp_sequence = 301; sf.tcp_acknowledgment = 701;
+      sp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52, 2000200ULL); sp.facts = &sf;
+      assert(product_flow_entry_observe(hpool, &sa, &sp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &so) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      static const uint8_t s5_greet[] = { 0x05, 0x01, 0x00 };
+      static const uint8_t s5_srv[]   = { 0x05, 0x00 };
+      static const uint8_t s5_req[]   = { 0x05, 0x01, 0x00, 0x03, 9, 'a','.','e','x','a','m','p','l','e', 0x01, 0xbb };
+      sf.tcp_flags = 0x18; sf.tcp_sequence = 301; sf.transport_length = 20U + sizeof(s5_greet);
+      sp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52 + sizeof(s5_greet), 2000300ULL); sp.facts = &sf;
+      assert(product_flow_entry_observe(hpool, &sa, &sp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &so) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(product_flow_entry_identify(hpool, sslot, 1, sinc, &sf, s5_greet, sizeof(s5_greet)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      srf.tcp_flags = 0x18; srf.tcp_sequence = 701; srf.tcp_acknowledgment = 301U + sizeof(s5_greet);
+      srf.transport_length = 20U + sizeof(s5_srv);
+      sp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_INPUT, 52 + sizeof(s5_srv), 2000400ULL); sp.facts = &srf;
+      assert(product_flow_entry_observe(hpool, &srep, &sp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &so) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(product_flow_entry_identify(hpool, sslot, 1, sinc, &srf, s5_srv, sizeof(s5_srv)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      /* Snapshot right BEFORE SOCKS5 CONNECT target segment */
+      product_flow_http_snapshot_capture(so.entry, hsnap);
+      assert(hsnap->valid == 1);
+      sf.tcp_sequence = 301U + sizeof(s5_greet); sf.tcp_acknowledgment = 701U + sizeof(s5_srv);
+      sf.transport_length = 20U + sizeof(s5_req);
+      sp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52 + sizeof(s5_req), 2000500ULL); sp.facts = &sf;
+      assert(product_flow_entry_observe(hpool, &sa, &sp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &so) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(product_flow_entry_identify(hpool, sslot, 1, sinc, &sf, s5_req, sizeof(s5_req)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(so.entry->http_mode == PRODUCT_HTTP_SOCKS && so.entry->cold != NULL);
+      assert(so.entry->cold->http.pending_count == 1 && so.entry->cold->pending[0].name_length == 9
+             && memcmp(so.entry->cold->pending[0].name, "a.example", 9) == 0);
+      /* SCOPE rejects SOCKS5 CONNECT -> restore -> retry MUST re-parse a.example! */
+      assert(product_flow_http_snapshot_restore(hpool, sslot, 1, sinc, hsnap) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(so.entry->cold == NULL || so.entry->cold->http.pending_count == 0);
+      assert(product_flow_entry_identify(hpool, sslot, 1, sinc, &sf, s5_req, sizeof(s5_req)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(so.entry->http_mode == PRODUCT_HTTP_SOCKS && so.entry->cold != NULL);
+      assert(so.entry->cold->http.pending_count == 1 && so.entry->cold->pending[0].name_length == 9
+             && memcmp(so.entry->cold->pending[0].name, "a.example", 9) == 0);
+    }
     free(hsnap);
     product_flow_runtime_destroy(hpool);
   }

@@ -55,7 +55,7 @@ typedef struct {
   uint64_t message_sequence;
   uint32_t sequence;
   uint32_t frame_length;
-  uint8_t stage, continuation, needs_remember;
+  uint8_t stage, continuation, needs_remember, txn_unavailable;
   product_dns_identity_t remember_identity;
   const uint8_t *wire; /* this message's DNS bytes, borrowed for the observer call only */
   size_t wire_length;

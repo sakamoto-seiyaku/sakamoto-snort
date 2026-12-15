@@ -330,7 +330,7 @@ product_dns_correlation_t product_dns_remember (product_dns_owner_t *owner,
     }
   owner->requests[empty] = (product_dns_request_t) {.query = *query, .identity = *identity,
     .policy = *policy, .token = token, .transport_token = token, .deadline = identity->now_us + PRODUCT_DNS_REQUEST_US,
-    .requests = 1};
+    .request_seq = ++owner->next_request_seq, .requests = 1};
   activate_request (owner, empty);
   return PRODUCT_DNS_CORRELATED;
 }
@@ -504,6 +504,8 @@ void product_dns_inspect_response_ex (const uint8_t *wire, size_t length,
   inspect_response_message (wire, length, context, out);
   if (!out || !context || !identity) return;
   out->reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
+  out->matched_request_seq = 0;
+  out->matched_request_slot = UINT32_MAX;
   if (!owner || !owner->accepting || identity->generation != owner->generation ||
       context->packet.direction != 1 || !identity->incarnation || !out->question.name_length) return;
   (void) product_dns_owner_active (owner, identity->now_us);
@@ -539,11 +541,15 @@ void product_dns_inspect_response_ex (const uint8_t *wire, size_t length,
       out->question.caller = r->query.caller;
       out->transport_session = r->identity.transport_session;
       out->underlay_epoch = r->identity.underlay_epoch;
+      out->matched_request_slot = i;
+      out->matched_request_seq = r->request_seq;
       if (commit_reply)
         {
           r->replied = 1;
           ++owner->matched;
           out->reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
+          out->matched_request_seq = 0;
+          out->matched_request_slot = UINT32_MAX;
         }
       else
         {
@@ -581,10 +587,14 @@ void product_dns_commit_response_reply (product_dns_owner_t *owner,
     }
   if (action != PRODUCT_DNS_REPLY_COMMIT_MATCHED)
     return;
-  for (unsigned i = 0; i < (unsigned) (sizeof (owner->requests) / sizeof (owner->requests[0])); ++i)
+  unsigned cap = (unsigned) (sizeof (owner->requests) / sizeof (owner->requests[0]));
+  unsigned slot = response->matched_request_slot;
+  if (slot < cap && response->matched_request_seq != 0)
     {
-      product_dns_request_t *r = &owner->requests[i];
-      if (r->active && r->token == response->query_token)
+      product_dns_request_t *r = &owner->requests[slot];
+      if (r->active && r->request_seq == response->matched_request_seq
+          && r->token == response->query_token
+          && same_question (&r->query, &response->question))
         {
           r->replied = 1;
           ++owner->matched;

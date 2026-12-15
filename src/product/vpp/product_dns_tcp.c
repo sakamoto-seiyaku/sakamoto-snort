@@ -556,7 +556,19 @@ void product_dns_tcp_process(product_dns_tcp_owner_t *owner,product_dns_owner_t 
           owner->allocated_bytes>PRODUCT_DNS_WORK_BYTES-scratch-owner->external_bytes ||
           sizeof(product_dns_tcp_txn_t)>PRODUCT_DNS_WORK_BYTES-scratch-owner->external_bytes-owner->allocated_bytes ||
           !(owner->txn=calloc(1,sizeof(product_dns_tcp_txn_t))))
-        {++owner->capacity;if(input->length) coverage(input,PRODUCT_DNS_CAPACITY,observer,context);return;}
+        {
+          ++owner->capacity;
+          product_dns_tcp_event_t ev={0};
+          ev.facts.question.packet=input->context.packet;
+          ev.facts.question.caller=input->context.caller;
+          ev.facts.question.coverage=PRODUCT_DNS_CAPACITY;
+          ev.facts.correlation=PRODUCT_DNS_CORRELATION_NONE;
+          ev.stage=input->context.packet.direction==1 ? 2 : 1;
+          ev.sequence=input->sequence;
+          ev.txn_unavailable=1;
+          observer(context,&ev);
+          return;
+        }
       owner->allocated_bytes+=sizeof(product_dns_tcp_txn_t);
       if(owner->high_water_bytes<owner->allocated_bytes) owner->high_water_bytes=owner->allocated_bytes;
     }

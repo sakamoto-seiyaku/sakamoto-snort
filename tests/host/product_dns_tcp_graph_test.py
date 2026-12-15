@@ -699,11 +699,11 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
   *    - Both frames emit scope_id=42 & needs_remember=1, req_owner->active == 0!
   *    - Owner budget tracks lazy txn allocation cleanly (< PRODUCT_DNS_WORK_BYTES).
   *    - Simulate SCOPE rejection via product_dns_tcp_txn_rollback() -> rolls back BOTH frames & counters! */
- uint8_t two_frames[sizeof(frame)*2];
+ static const uint8_t frame2[]={0,28,0x56,0x78,1,0,0,1,0,0,0,0,0,0,
+  6,'s','e','c','o','n','d',3,'c','o','m',0,0,1,0,1};
+ uint8_t two_frames[sizeof(frame)+sizeof(frame2)];
  memcpy(two_frames, frame, sizeof(frame));
- memcpy(two_frames + sizeof(frame), frame, sizeof(frame));
- two_frames[sizeof(frame) + 2] = 0x56; /* distinct TXID for frame 2 */
- two_frames[sizeof(frame) + 3] = 0x78;
+ memcpy(two_frames + sizeof(frame), frame2, sizeof(frame2));
  product_dns_tcp_input_t qin={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
   .bytes=two_frames,.copied=sizeof(two_frames),.length=sizeof(two_frames),.sequence=1001,.flags=0x18,.token=101,
   .custom_match=test_scoped_custom_match,.defer_remember=1};
@@ -744,33 +744,63 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
   product_dns_tcp_record_correlation(tcp_owner,77,88,obs.events[k].message_sequence,corr);
  }
  assert(product_dns_owner_active(req_owner,100)==2);
- /* 5) Sol P2-1: Deferred response inspection (commit_reply=0) carries explicit reply_commit enum:
-  *    - Uncorrelated non-matching response sets REPLY_COMMIT_UNMATCHED (doesn't touch req_owner until commit).
-  *    - Matched response sets REPLY_COMMIT_MATCHED (doesn't touch req_owner->matched until commit);
-  *      committing once sets matched==1 and resets reply_commit=NONE so a second commit is a no-op!
-  *    - AMBIGUOUS response leaves reply_commit=NONE so commit does NOT increment unmatched! */
- static const uint8_t resp_wire[]={0x12,0x34,0x81,0x80,0,1,0,1,0,0,0,0,
+ /* 5) Sol New P1-A + P2-1: Reverse-order replies for coalesced queries sharing token=101!
+  *    Reply for Q2 (second.com, id=0x5678) arrives FIRST -> committing it MUST mark ONLY Q2
+  *    as replied and MUST leave Q1 (example.com, id=0x1234) unreplied so Q1's later reply matches! */
+ static const uint8_t resp2_wire[]={0x56,0x78,0x81,0x80,0,1,0,1,0,0,0,0,
+  6,'s','e','c','o','n','d',3,'c','o','m',0,0,1,0,1,
+  0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,198,51,100,10};
+ static const uint8_t resp1_wire[]={0x12,0x34,0x81,0x80,0,1,0,1,0,0,0,0,
   7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1,
   0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,198,51,100,9};
  product_dns_context_t rctx=dns;
  rctx.packet.direction=1; rctx.packet.source_port=53; rctx.packet.destination_port=40000;
  memcpy(rctx.packet.source_address,dns.packet.destination_address,16);
  memcpy(rctx.packet.destination_address,dns.packet.source_address,16);
- product_dns_response_t resp;
- product_dns_inspect_response_ex(resp_wire,sizeof(resp_wire),&rctx,&id,req_owner,&resp,0);
- assert(resp.correlation==PRODUCT_DNS_CORRELATED && resp.reply_commit==PRODUCT_DNS_REPLY_COMMIT_MATCHED);
+ product_dns_response_t resp2, resp1;
+ product_dns_inspect_response_ex(resp2_wire,sizeof(resp2_wire),&rctx,&id,req_owner,&resp2,0);
+ assert(resp2.correlation==PRODUCT_DNS_CORRELATED && resp2.reply_commit==PRODUCT_DNS_REPLY_COMMIT_MATCHED);
+ assert(resp2.matched_request_seq!=0 && resp2.matched_request_slot<PRODUCT_DNS_REQUESTS);
  assert(req_owner->matched==0 && req_owner->unmatched==0);
- product_dns_commit_response_reply(req_owner,77,&resp);
- assert(req_owner->matched==1 && req_owner->unmatched==0 && resp.reply_commit==PRODUCT_DNS_REPLY_COMMIT_NONE);
+ product_dns_commit_response_reply(req_owner,77,&resp2);
+ assert(req_owner->matched==1 && req_owner->unmatched==0 && resp2.reply_commit==PRODUCT_DNS_REPLY_COMMIT_NONE);
+ /* Verify EXACT slot: Q2 replied==1, Q1 still replied==0! */
+ assert(req_owner->requests[resp2.matched_request_slot].replied==1);
+ unsigned q1_replied = 99, q2_replied = 99;
+ for (unsigned ri = 0; ri < PRODUCT_DNS_REQUESTS; ++ri) {
+  if (!req_owner->requests[ri].active) continue;
+  if (req_owner->requests[ri].query.id == 0x1234) q1_replied = req_owner->requests[ri].replied;
+  if (req_owner->requests[ri].query.id == 0x5678) q2_replied = req_owner->requests[ri].replied;
+ }
+ assert(q1_replied == 0 && q2_replied == 1);
  /* Second commit (e.g. continuation) is a strict no-op! */
- product_dns_commit_response_reply(req_owner,77,&resp);
+ product_dns_commit_response_reply(req_owner,77,&resp2);
  assert(req_owner->matched==1 && req_owner->unmatched==0);
+ /* Now Q1 reply arrives -> MUST correlate and commit exact Q1 slot! */
+ product_dns_inspect_response_ex(resp1_wire,sizeof(resp1_wire),&rctx,&id,req_owner,&resp1,0);
+ assert(resp1.correlation==PRODUCT_DNS_CORRELATED && resp1.reply_commit==PRODUCT_DNS_REPLY_COMMIT_MATCHED);
+ assert(resp1.matched_request_slot != resp2.matched_request_slot);
+ product_dns_commit_response_reply(req_owner,77,&resp1);
+ assert(req_owner->matched==2 && req_owner->unmatched==0);
+ assert(req_owner->requests[resp1.matched_request_slot].replied==1);
  /* Wrong generation or NONE commit MUST NOT increment unmatched! */
  product_dns_response_t skipped_resp = {0};
  skipped_resp.correlation = PRODUCT_DNS_AMBIGUOUS;
  skipped_resp.reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
  product_dns_commit_response_reply(req_owner,77,&skipped_resp);
  assert(req_owner->unmatched==0);
+
+ /* 6) Sol New P1-D: DNS transaction storage unavailable under budget pressure emits txn_unavailable=1! */
+ product_dns_tcp_owner_t *oom_tcp = calloc(1, sizeof(*oom_tcp));
+ assert(oom_tcp != NULL);
+ product_dns_tcp_start(oom_tcp, 77);
+ oom_tcp->external_bytes = PRODUCT_DNS_WORK_BYTES;
+ memset(&obs, 0, sizeof(obs));
+ product_dns_tcp_process(oom_tcp, req_owner, &qin, scope_retransmit_observer, &obs);
+ assert(obs.calls == 1 && obs.events[0].txn_unavailable == 1);
+ assert(oom_tcp->active == 0 && oom_tcp->txn == NULL);
+ product_dns_tcp_stop(oom_tcp);
+ free(oom_tcp);
 }
 int main(void)
 {

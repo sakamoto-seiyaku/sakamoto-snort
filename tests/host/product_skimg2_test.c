@@ -1086,7 +1086,9 @@ static void test_cut1b2_scope_runtime(void) {
         worker_admit_args_t wargs = { &dslot, pa, idx10, T0, SK_SCOPE_INVALID };
         pthread_t wt, ct;
         assert(pthread_create(&wt, NULL, worker_admit_thread, &wargs) == 0);
+        uint64_t wait_deadline = product_skimg2_monotonic_ns() + 2000000000ULL;
         while (!atomic_load_explicit(&gate.entered, memory_order_acquire)) {
+            assert(product_skimg2_monotonic_ns() < wait_deadline && "timed out waiting for worker inflight hook");
             struct timespec ts = { 0, 200000 };
             nanosleep(&ts, NULL);
         }
@@ -1095,9 +1097,12 @@ static void test_cut1b2_scope_runtime(void) {
         atomic_init(&cargs.done, 0);
         assert(pthread_create(&ct, NULL, ctrl_op_thread, &cargs) == 0);
 
-        /* Deterministically wait until the control thread has executed CLOSED retirement
-         * and entered the drain loop; THEN verify it cannot finish while worker is held! */
+        /* Deterministically wait (with bounded 2s timeout) until the control thread has
+         * executed CLOSED retirement and entered the nonzero-inflight drain loop;
+         * THEN verify it cannot finish while worker is held! */
+        wait_deadline = product_skimg2_monotonic_ns() + 2000000000ULL;
         while (!atomic_load_explicit(&gate.retire_reached, memory_order_acquire)) {
+            assert(product_skimg2_monotonic_ns() < wait_deadline && "timed out waiting for retire drain hook");
             struct timespec ts = { 0, 200000 };
             nanosleep(&ts, NULL);
         }
