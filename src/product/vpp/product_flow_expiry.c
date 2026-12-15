@@ -181,7 +181,7 @@ refresh (expiry_owner_t *owner, const product_flow_entry_t *entry, u32 slot,
    * Timeout class changes, shortenings, new entries, and fast-idle overrides
    * always update immediately; expiry never extends past the protocol bound. */
   if (!fast_idle_us && entry->deadline_us != 0 && entry->heap_position != UINT32_MAX
-      && entry->timeout_class == (u8) timeout && deadline > entry->deadline_us
+      && entry->timeout_class == (u8) timeout && deadline >= entry->deadline_us
       && deadline > timestamp)
     {
       u64 duration = deadline - timestamp;

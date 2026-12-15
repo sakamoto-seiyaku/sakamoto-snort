@@ -6796,6 +6796,10 @@ product_packet_graph_policy_on_owner (
     product_packet_graph_dns_tcp_prepare (vm, buffer_index, lease, &snapshot, &tcp);
   else
     {
+      _Static_assert (offsetof (product_dns_tcp_graph_t, deferred_wire_bytes)
+                        + sizeof (size_t)
+                      == sizeof (product_dns_tcp_graph_t),
+                      "update inactive product_dns_tcp_graph_t init when adding trailing fields");
       tcp.dns_endpoint = 0;
       tcp.complete = 0;
       tcp.flow_observed = 0;
@@ -6805,6 +6809,9 @@ product_packet_graph_policy_on_owner (
       tcp.deferred_oom = 0;
       tcp.flow_capacity_hit = 0;
       tcp.scope_id_count = 0;
+      tcp.scratch = NULL;
+      tcp.deferred_count = 0;
+      tcp.deferred_wire_bytes = 0;
     }
   if (!http_snap_failed
       && PREDICT_FALSE (lease->facts.protocol == 17

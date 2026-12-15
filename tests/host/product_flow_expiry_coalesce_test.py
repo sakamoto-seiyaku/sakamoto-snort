@@ -146,7 +146,9 @@ int main(void) {
   assert(entry.deadline_us == t0 + other_first_us);
   assert(entry.timeout_class == PRODUCT_CT_TIMEOUT_OTHER_FIRST);
 
-  /* 2. Steady-state same-class packets within < 1s coalesce (0 heap moves, 0 schedules). */
+  /* 2. Steady-state same-class packets (including same-timestamp intra-frame bursts
+   *    where deadline == entry.deadline_us, and advances < 1s) coalesce with 0 heap moves. */
+  product_flow_expiry_observed(&vm, &obs, t0);
   product_flow_expiry_observed(&vm, &obs, t0 + 500ULL);
   product_flow_expiry_observed(&vm, &obs, t0 + 999999ULL);
   assert(set_deadline_calls == 1);
@@ -158,6 +160,24 @@ int main(void) {
   assert(set_deadline_calls == 2);
   assert(schedule_calls == 2);
   assert(entry.deadline_us == t0 + 1000000ULL + other_first_us);
+
+  /* 3b. UINT64_MAX saturation safety: timestamp == UINT64_MAX never underflows or coalesces. */
+  product_flow_entry_t sat_entry = entry;
+  sat_entry.deadline_us = UINT64_MAX;
+  sat_entry.heap_position = 0;
+  sat_entry.timeout_class = PRODUCT_CT_TIMEOUT_OTHER_FIRST;
+  product_flow_entry_observation_t sat_obs = obs;
+  sat_obs.entry = &sat_entry;
+  mutable_entry_for_test = &sat_entry;
+  unsigned before_sat = set_deadline_calls;
+  product_flow_expiry_observed(&vm, &sat_obs, UINT64_MAX);
+  assert(set_deadline_calls == before_sat + 1 && sat_entry.deadline_us == UINT64_MAX);
+  /* Near-saturation timestamp where deadline == UINT64_MAX > timestamp coalesces cleanly. */
+  product_flow_expiry_observed(&vm, &sat_obs, UINT64_MAX - 10ULL);
+  assert(set_deadline_calls == before_sat + 1);
+  mutable_entry_for_test = &entry;
+  set_deadline_calls = 2;
+  schedule_calls = 2;
 
   /* 4. Frame coalescing + nested frame depth + mixed observed/changed. */
   product_flow_expiry_frame_begin(&vm);
