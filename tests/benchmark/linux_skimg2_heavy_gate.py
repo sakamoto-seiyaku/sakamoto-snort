@@ -827,12 +827,16 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             def do_midstream_swap():
                 time.sleep(0.5)
                 _, s_pre = vppctl(product, "show", "product", "skimg2")
-                swap_result["evals_before"] = int(parse_kv(s_pre)["evals"])
+                kv_pre = parse_kv(s_pre)
+                swap_result["evals_before"] = int(kv_pre["evals"])
+                swap_result["plan_hits_before"] = int(kv_pre.get("plan_hits", 0))
                 swap_result["t_start"] = time.monotonic()
                 rc_s, out_s = vppctl(product, "product", "skimg2", "publish", str(img_deny))
                 swap_result["t_end"] = time.monotonic()
                 _, s_post = vppctl(product, "show", "product", "skimg2")
-                swap_result["evals_after"] = int(parse_kv(s_post)["evals"])
+                kv_post = parse_kv(s_post)
+                swap_result["evals_after"] = int(kv_post["evals"])
+                swap_result["plan_hits_after"] = int(kv_post.get("plan_hits", 0))
                 swap_result["ms"] = (swap_result["t_end"] - swap_result["t_start"]) * 1000.0
                 swap_result["rc"] = rc_s
                 swap_result["out"] = out_s
@@ -853,9 +857,11 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
                     swap_socks.extend((c, s))
                 swap_fds = [s.fileno() for s in swap_socks]
-                # Sample evals AFTER all 16 sockets are established and right BEFORE bulk load
+                # Sample evals & plan_hits AFTER all 16 sockets are established and right BEFORE bulk load
                 _, show_pre_swap_load = vppctl(product, "show", "product", "skimg2")
-                evals_pre_swap_load = int(parse_kv(show_pre_swap_load)["evals"])
+                kv_pre_swap_load = parse_kv(show_pre_swap_load)
+                evals_pre_swap_load = int(kv_pre_swap_load["evals"])
+                plan_hits_pre_swap_load = int(kv_pre_swap_load.get("plan_hits", 0))
                 th = threading.Thread(target=do_midstream_swap)
                 t_load_start = time.monotonic()
                 th.start()
@@ -864,9 +870,11 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                     pass_fds=swap_fds, text=True, capture_output=True, timeout=16,
                 )
                 t_load_end = time.monotonic()
-                # Sample evals BEFORE closing sockets so teardown FINs are excluded!
+                # Sample evals & plan_hits BEFORE closing sockets so teardown FINs are excluded!
                 _, show_after_swap_load = vppctl(product, "show", "product", "skimg2")
-                evals_after_swap_load = int(parse_kv(show_after_swap_load)["evals"])
+                kv_after_swap_load = parse_kv(show_after_swap_load)
+                evals_after_swap_load = int(kv_after_swap_load["evals"])
+                plan_hits_after_swap_load = int(kv_after_swap_load.get("plan_hits", 0))
                 th.join(timeout=10)
                 require(p_swap_load.returncode == 0, f"concurrent swap load failed: {p_swap_load.stderr}")
                 swap_bulk_json = json.loads(p_swap_load.stdout)
@@ -876,6 +884,10 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                     f"concurrent mid-stream hot-swap failed: {swap_result}")
             evals_before_delta = swap_result["evals_before"] - evals_pre_swap_load
             evals_after_delta = evals_after_swap_load - swap_result["evals_after"]
+            plan_hits_before_delta = swap_result["plan_hits_before"] - plan_hits_pre_swap_load
+            plan_hits_after_delta = plan_hits_after_swap_load - swap_result["plan_hits_after"]
+            decisions_before_delta = evals_before_delta + plan_hits_before_delta
+            decisions_after_delta = evals_after_delta + plan_hits_after_delta
             (out_dir / "swap_window.json").write_text(json.dumps({
                 "run_id": run_id,
                 "git_head": git_head_full,
@@ -885,16 +897,20 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
                 "evals_pre_load": evals_pre_swap_load, "evals_before_swap": swap_result["evals_before"],
                 "evals_after_swap": swap_result["evals_after"], "evals_after_load": evals_after_swap_load,
                 "evals_before_delta": evals_before_delta, "evals_after_delta": evals_after_delta,
+                "plan_hits_before_delta": plan_hits_before_delta, "plan_hits_after_delta": plan_hits_after_delta,
+                "decisions_before_delta": decisions_before_delta, "decisions_after_delta": decisions_after_delta,
                 "bulk_tx": swap_bulk_json["tx"], "bulk_rx": swap_bulk_json["rx"],
                 "bulk_seconds": swap_bulk_json["seconds"],
             }, indent=2) + "\n")
             require(
                 t_load_start < swap_result["t_start"] < swap_result["t_end"] < t_load_end
-                and evals_before_delta >= 1000
-                and evals_after_delta >= 1000,
-                f"hot-swap did not have >=1000 bulk evals both before & after swap: "
+                and decisions_before_delta >= 1000
+                and decisions_after_delta >= 1000
+                and evals_after_delta > 0,
+                f"hot-swap did not have >=1000 bulk decisions both before & after swap (with fresh post-swap evals): "
                 f"load=[{t_load_start:.3f},{t_load_end:.3f}] swap=[{swap_result['t_start']:.3f},{swap_result['t_end']:.3f}] "
-                f"before={evals_before_delta} after={evals_after_delta}",
+                f"decisions_before={decisions_before_delta} decisions_after={decisions_after_delta} "
+                f"evals_before={evals_before_delta} evals_after={evals_after_delta}",
             )
             pub2_ms = swap_result["ms"]
             time.sleep(0.05)
@@ -1499,6 +1515,10 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         "concurrent_swap_overlap_verified": True,
         "concurrent_swap_evals_before": evals_before_delta,
         "concurrent_swap_evals_after": evals_after_delta,
+        "concurrent_swap_plan_hits_before": plan_hits_before_delta,
+        "concurrent_swap_plan_hits_after": plan_hits_after_delta,
+        "concurrent_swap_decisions_before": decisions_before_delta,
+        "concurrent_swap_decisions_after": decisions_after_delta,
         "post_clear_legacy_publish_no_reader_leak": True,
         "nfq_hook_gap": hook_gap,
         "udp_probe": udp_res,
@@ -1510,6 +1530,7 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         "revocation_open_stream_drop_delta": drops_after_rev - drops_before_rev,
         "revocation_new_syn_drop_delta": drops_after_new - drops_before_new,
         "skimg2_evals": int(kv3["evals"]),
+        "skimg2_plan_hits": int(kv3.get("plan_hits", 0)),
         "skimg2_matches": int(kv3["matches"]),
         "skimg2_drops": int(kv3["drops"]),
         "skimg2_shadows": int(kv3["shadows"]),

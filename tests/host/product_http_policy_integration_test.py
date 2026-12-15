@@ -26,7 +26,9 @@ def main():
     types = (
         "#define SKIMG2_PACKET_MAX_SCOPES 16U\n"
         + "".join(graph.typedef(graph.GRAPH, name) for name in (
-            "product_packet_graph_l4_policy_bank_t", "product_policy_snapshot_t",
+            "product_packet_graph_l4_policy_bank_t",
+            "product_policy_frame_telemetry_t",
+            "product_policy_snapshot_t",
             "product_skimg2_packet_scopes_t"))
     )
     host = r"""

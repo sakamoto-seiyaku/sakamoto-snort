@@ -276,6 +276,10 @@ typedef struct
   uint8_t skimg2_pre_final;
   /* 1 when skimg2_pre_final is set and the image default action is DROP/REJECT. */
   uint8_t skimg2_default_drop;
+  /* 1 when SKIMG002 evaluation produced an explicit rule match (for plan cache replay). */
+  uint8_t skimg2_matched_rule;
+  /* Shadow rule hit count observed during SKIMG002 evaluation (for plan cache replay). */
+  uint32_t skimg2_shadow_count;
 } product_l4_policy_match_result_t;
 
 product_l4_policy_status_t product_static_expression_validate (const uint8_t *, uint32_t);

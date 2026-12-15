@@ -148,6 +148,7 @@ typedef struct {
   int skimg2_slot;
   const void *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
+  void *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
@@ -375,6 +376,11 @@ primary_helpers += adapter[adapter.index("VLIB_NODE_FN(product_vpn_tun_credit_no
 primary_helpers += r'''
 typedef int product_policy_snapshot_t;
 typedef struct { u32 stage, verdict; u64 rule_id; } product_packet_graph_policy_evaluation_t;
+typedef struct { u8 last_policy_eval; } product_policy_frame_telemetry_t;
+static u32 policy_frame_flushes;
+static void product_policy_frame_flush(product_packet_graph_main_t *g, product_policy_frame_telemetry_t *t) {
+  (void)g; (void)t; policy_frame_flushes++;
+}
 #define product_policy_snapshot_acquire(g,s) (*(s)=1)
 #define product_policy_snapshot_release(g,s) assert(*(s)==1)
 #define product_batch_flow_prefetch(...) ((void)0)
