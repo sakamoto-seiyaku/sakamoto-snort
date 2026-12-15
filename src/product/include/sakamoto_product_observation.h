@@ -211,6 +211,8 @@ int product_observation_publish (product_observation_transport_t *, unsigned cha
                                  const void *, uint32_t length);
 void product_observation_account (product_observation_transport_t *, unsigned owner,
                                   unsigned outcome, uint32_t bytes);
+void product_observation_account_batch (product_observation_transport_t *, unsigned owner,
+                                        const uint64_t packets[3], const uint64_t bytes[3]);
 void product_observation_allocation_lost (product_observation_transport_t *, unsigned channel);
 void product_observation_transport_status (product_observation_transport_t *,
                                            product_observation_status_t *);

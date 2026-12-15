@@ -35,9 +35,11 @@ static inline product_root_dns_admission_classification_t
 product_root_dns_admission_classify (const uint8_t *data, uint32_t length,
                                      product_root_dns_admission_facts_t *out)
 {
-  product_root_dns_admission_facts_t facts = {0};
   if (!data || !length)
     return PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE;
+  product_root_dns_admission_facts_t facts;
+  if (out)
+    memset (&facts, 0, sizeof (facts));
   uint32_t at;
   uint8_t protocol;
   if ((data[0] >> 4) == 4)
@@ -48,10 +50,13 @@ product_root_dns_admission_classify (const uint8_t *data, uint32_t length,
       if (at < 20 || (product_root_dns_admission_be16 (data + 6) & 0x1fff))
         return PRODUCT_ROOT_DNS_ADMISSION_NON_DNS;
       protocol = data[9];
-      facts.family = 4;
-      facts.packet_length = product_root_dns_admission_be16 (data + 2);
-      memcpy (facts.source_address, data + 12, 4);
-      memcpy (facts.resolver_address, data + 16, 4);
+      if (out)
+        {
+          facts.family = 4;
+          facts.packet_length = product_root_dns_admission_be16 (data + 2);
+          memcpy (facts.source_address, data + 12, 4);
+          memcpy (facts.resolver_address, data + 16, 4);
+        }
       if (at > length)
         {
           if (out) *out = facts;
@@ -64,10 +69,13 @@ product_root_dns_admission_classify (const uint8_t *data, uint32_t length,
         return PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE;
       at = 40;
       protocol = data[6];
-      facts.family = 6;
-      facts.packet_length = 40 + product_root_dns_admission_be16 (data + 4);
-      memcpy (facts.source_address, data + 8, 16);
-      memcpy (facts.resolver_address, data + 24, 16);
+      if (out)
+        {
+          facts.family = 6;
+          facts.packet_length = 40 + product_root_dns_admission_be16 (data + 4);
+          memcpy (facts.source_address, data + 8, 16);
+          memcpy (facts.resolver_address, data + 24, 16);
+        }
       while (protocol == 0 || protocol == 43 || protocol == 60
              || protocol == 51 || protocol == 44)
         {
@@ -116,18 +124,25 @@ product_root_dns_admission_classify (const uint8_t *data, uint32_t length,
     }
   if (product_root_dns_admission_be16 (data + at + 2) != 53)
     return PRODUCT_ROOT_DNS_ADMISSION_NON_DNS;
-  facts.source_port = product_root_dns_admission_be16 (data + at);
-  facts.resolver_port = 53; facts.protocol = protocol;
   if (protocol == 17 && length - at >= 12)
     {
-      facts.dns_header_present = 1;
-      facts.id = product_root_dns_admission_be16 (data + at + 8);
-      facts.query_flags = product_root_dns_admission_be16 (data + at + 10);
-      if (facts.query_flags & 0x8000)
+      uint16_t query_flags = product_root_dns_admission_be16 (data + at + 10);
+      if (query_flags & 0x8000)
         return PRODUCT_ROOT_DNS_ADMISSION_NON_DNS;
+      if (out)
+        {
+          facts.dns_header_present = 1;
+          facts.id = product_root_dns_admission_be16 (data + at + 8);
+          facts.query_flags = query_flags;
+        }
     }
   if (out)
-    *out = facts;
+    {
+      facts.source_port = product_root_dns_admission_be16 (data + at);
+      facts.resolver_port = 53;
+      facts.protocol = protocol;
+      *out = facts;
+    }
   return PRODUCT_ROOT_DNS_ADMISSION_QUERY;
 }
 

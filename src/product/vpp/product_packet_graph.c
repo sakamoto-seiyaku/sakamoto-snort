@@ -182,6 +182,13 @@ _Static_assert (PRODUCT_PACKET_METADATA_BYTES ==
                   sizeof (((vlib_buffer_t *) 0)->opaque2), "opaque2 capacity");
 _Static_assert (sizeof (product_buffer_platform_metadata_t) ==
                   sizeof (((vlib_buffer_t *) 0)->opaque), "opaque capacity");
+_Static_assert (offsetof (product_buffer_platform_metadata_t, obligation) == 0,
+                "obligation starts at opaque offset 0");
+_Static_assert (offsetof (product_adapter_obligation_t, token) == 0
+                && offsetof (product_adapter_obligation_t, queue_generation) == 8
+                && sizeof (((product_adapter_obligation_t *) 0)->token) == sizeof (u64)
+                && sizeof (((product_adapter_obligation_t *) 0)->queue_generation) == sizeof (u64),
+                "token and queue_generation occupy first 16 bytes of opaque");
 _Static_assert (offsetof (product_buffer_metadata_t, canonical_hash) == 16,
                 "canonical hash offset");
 _Static_assert (offsetof (product_buffer_metadata_t, transport) == 24,
@@ -953,10 +960,10 @@ product_metadata_load (const vlib_buffer_t *buffer,
                        product_buffer_metadata_t *metadata)
 {
   clib_memcpy_fast (metadata, buffer->opaque2, PRODUCT_PACKET_METADATA_BYTES);
-  product_buffer_platform_metadata_t platform;
-  clib_memcpy_fast (&platform, buffer->opaque, sizeof (platform));
-  metadata->origin_obligation_id = platform.obligation.token;
-  metadata->generation = platform.obligation.queue_generation;
+  u64 hdr[2];
+  clib_memcpy_fast (hdr, buffer->opaque, sizeof (hdr));
+  metadata->origin_obligation_id = hdr[0];
+  metadata->generation = hdr[1];
 }
 
 static void
@@ -2211,6 +2218,22 @@ enum
   PRODUCT_POLICY_N_NEXT,
 };
 
+static inline void
+product_skimg2_identity_fill (const product_skimg2_handle_t *sk,
+                              u64 graph_generation,
+                              product_flow_policy_identity_t *out)
+{
+  u64 sk_gen = product_skimg2_generation (sk);
+  u64 sk_rev = product_skimg2_revision (sk);
+  u64 sk_ep = product_skimg2_epoch (sk);
+  u64 sk_crc = product_skimg2_file_crc32 (sk);
+  u64 h = (sk_gen * 0x9e3779b97f4a7c15ULL) ^ (sk_rev * 0xbf58476d1ce4e5b9ULL)
+        ^ (sk_ep * 0x94d049bb133111ebULL) ^ sk_crc;
+  out->generation = graph_generation;
+  out->revision = sk_rev ? sk_rev : sk_ep;
+  out->snapshot_hash = h ? h : 1ULL;
+}
+
 VLIB_NODE_FN (product_packet_policy_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -2265,15 +2288,8 @@ VLIB_NODE_FN (product_packet_policy_node)
           frame_tel.frame_obs_active = product_observation_active () ? 1 : 0;
           if (frame_skimg2)
             {
-              u64 sk_gen = product_skimg2_generation (frame_skimg2);
-              u64 sk_rev = product_skimg2_revision (frame_skimg2);
-              u64 sk_ep = product_skimg2_epoch (frame_skimg2);
-              u64 sk_crc = product_skimg2_file_crc32 (frame_skimg2);
-              u64 h = (sk_gen * 0x9e3779b97f4a7c15ULL) ^ (sk_rev * 0xbf58476d1ce4e5b9ULL)
-                    ^ (sk_ep * 0x94d049bb133111ebULL) ^ sk_crc;
-              frame_tel.frame_skimg2_identity.generation = graph->generation;
-              frame_tel.frame_skimg2_identity.revision = sk_rev ? sk_rev : sk_ep;
-              frame_tel.frame_skimg2_identity.snapshot_hash = h ? h : 1ULL;
+              product_skimg2_identity_fill (frame_skimg2, graph->generation,
+                                            &frame_tel.frame_skimg2_identity);
               frame_tel.frame_skimg2_has_rules = product_skimg2_rule_count (frame_skimg2) != 0 ? 1 : 0;
             }
           graph->policy_worker_frame[skimg2_worker] = &frame_tel;
@@ -2606,17 +2622,34 @@ VLIB_NODE_FN (product_flow_consumer_node)
         }
       else
         {
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+          u8 state_bits = 0, provenance = 0;
+          clib_memcpy_fast (&state_bits,
+            (const u8 *) b->opaque2 + offsetof (product_buffer_metadata_t, state_bits), 1);
+          clib_memcpy_fast (&provenance,
+            (const u8 *) b->opaque + offsetof (product_buffer_platform_metadata_t, platform)
+              + offsetof (product_platform_packet_facts_t, provenance), 1);
+          if (PREDICT_FALSE (provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN
+                             || (state_bits & PRODUCT_META_TRACE)))
+            {
+              product_buffer_metadata_t metadata;
+              product_platform_packet_facts_t platform;
+              product_metadata_load (b, &metadata);
+              u8 intent = product_metadata_span_valid (&metadata, b)
+                ? product_metadata_terminal_intent (&metadata) : PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+              if (product_packet_graph_get_platform_facts (b, metadata.generation, &platform) &&
+                  platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
+                  intent != PRODUCT_PACKET_INTENT_DROP_RUNTIME)
+                next = PRODUCT_CONSUMER_NEXT_VPN_EGRESS;
+              if (metadata.state_bits & PRODUCT_META_TRACE)
+                fprintf (stderr, "s225 event=consumer_packet node=%u thread=%u owner=%u generation=%llu buffer=%u token=%llu next=%u is_flow_end=0\n",
+                  node->node_index, vm->thread_index, metadata.expected_owner,
+                  (unsigned long long) metadata.generation, bi,
+                  (unsigned long long) metadata.origin_obligation_id, next);
+            }
+#else
           product_buffer_metadata_t metadata;
           product_metadata_load (b, &metadata);
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-          product_platform_packet_facts_t platform;
-          u8 intent = product_metadata_span_valid (&metadata, b)
-            ? product_metadata_terminal_intent (&metadata) : PRODUCT_PACKET_INTENT_DROP_RUNTIME;
-          if (product_packet_graph_get_platform_facts (b, metadata.generation, &platform) &&
-              platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
-              intent != PRODUCT_PACKET_INTENT_DROP_RUNTIME)
-            next = PRODUCT_CONSUMER_NEXT_VPN_EGRESS;
-#else
           product_packet_lease_t lease;
           product_lease_from_metadata (&metadata, b, &lease);
           if (product_packet_graph_get_platform_facts (b, metadata.generation,
@@ -2624,12 +2657,12 @@ VLIB_NODE_FN (product_flow_consumer_node)
               lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
               lease.terminal_intent != PRODUCT_PACKET_INTENT_DROP_RUNTIME)
             next = PRODUCT_CONSUMER_NEXT_VPN_EGRESS;
-#endif
           if (metadata.state_bits & PRODUCT_META_TRACE)
             fprintf (stderr, "s225 event=consumer_packet node=%u thread=%u owner=%u generation=%llu buffer=%u token=%llu next=%u is_flow_end=0\n",
               node->node_index, vm->thread_index, metadata.expected_owner,
               (unsigned long long) metadata.generation, bi,
               (unsigned long long) metadata.origin_obligation_id, next);
+#endif
         }
       out[next][out_n[next]++] = bi;
     }
@@ -2890,6 +2923,9 @@ VLIB_NODE_FN (product_packet_terminal_node)
   u32 local_out[VLIB_FRAME_SIZE];
   u32 local_out_n = 0;
   u32 pending_local_life = 0;
+  u64 basic_pkts[3] = { 0 };
+  u64 basic_bytes[3] = { 0 };
+  int obs_active = product_observation_active ();
 #endif
 
   PRODUCT_EVIDENCE_ADD (terminal_vectors, frame->n_vectors);
@@ -2935,6 +2971,214 @@ VLIB_NODE_FN (product_packet_terminal_node)
           vlib_buffer_free (vm, &buffer_index, 1);
           continue;
         }
+#if defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+      int ordinary_fast = !metadata.fragment_bundle_count
+                          && !(metadata.state_bits & PRODUCT_META_TRACE)
+                          && !(metadata.state_bits & PRODUCT_META_SETTLED);
+      product_buffer_platform_metadata_t completion_metadata;
+      u8 term_intent, term_drop_reason, term_bypass_reason;
+      u8 term_ip_family, term_protocol, term_l3_status, term_l4_status;
+      u32 term_pkt_len;
+      if (PREDICT_TRUE (ordinary_fast))
+        {
+          clib_memcpy_fast (&completion_metadata, buffer->opaque, sizeof (completion_metadata));
+          if (PREDICT_FALSE (!product_metadata_span_valid (&metadata, buffer)))
+            {
+              term_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+              term_drop_reason = PRODUCT_PACKET_DROP_INVALID_ENVELOPE;
+              term_bypass_reason = metadata.processing_bypass_reason;
+              term_ip_family = 0;
+              term_protocol = 0;
+              term_l3_status = 0;
+              term_l4_status = 0;
+              term_pkt_len = 0;
+              clib_memset (&completion_metadata.platform, 0, sizeof (completion_metadata.platform));
+            }
+          else
+            {
+              term_intent = product_metadata_terminal_intent (&metadata);
+              if (term_intent == PRODUCT_PACKET_INTENT_NONE)
+                term_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+              term_drop_reason = metadata.runtime_drop_reason;
+              term_bypass_reason = metadata.processing_bypass_reason;
+              term_ip_family = metadata.ip_family;
+              term_protocol = metadata.protocol;
+              term_l3_status = metadata.l3_status;
+              term_l4_status = metadata.l4_status;
+              term_pkt_len = metadata.packet_length;
+              if (PREDICT_FALSE (!metadata.generation
+                                 || completion_metadata.obligation.queue_generation != metadata.generation))
+                clib_memset (&completion_metadata.platform, 0, sizeof (completion_metadata.platform));
+            }
+          if (obs_active && (term_ip_family == 4 || term_ip_family == 6))
+            {
+              int dns_admission_failure =
+                (term_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER
+                 || term_intent == PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS)
+                && completion_metadata.platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+                && completion_metadata.platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+                && (completion_metadata.platform.reserved
+                    & PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE)
+                && (term_l4_status != PRODUCT_PACKET_L4_COMPLETE
+                    || ((term_protocol == 17 || term_protocol == 6)
+                        && metadata.destination_port == 53))
+                && product_root_dns_admission_query (
+                     vlib_buffer_get_current (buffer), buffer->current_length, 0);
+              unsigned outcome = dns_admission_failure ? 2U
+                : term_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
+                    && term_drop_reason != PRODUCT_PACKET_DROP_DNS_TAKEOVER
+                  ? (term_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ? 1U : 2U)
+                  : 0U;
+              basic_pkts[outcome]++;
+              basic_bytes[outcome] += term_pkt_len;
+            }
+          product_add_trace (vm, node, buffer, PRODUCT_TRACE_TERMINAL,
+                             metadata.origin_obligation_id);
+        }
+      else
+        {
+          product_lease_from_metadata (&metadata, buffer, &lease);
+          if (lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE
+              && product_packet_set_terminal (
+                   &lease, PRODUCT_PACKET_INTENT_PASS_ADAPTER)
+                   != PRODUCT_PACKET_OK)
+            {
+              PRODUCT_EVIDENCE_ADD (duplicate_terminals, 1);
+              PRODUCT_EVIDENCE_ADD (lost_buffers, 1);
+              PRODUCT_EVIDENCE_ADD (buffer_returns, 1);
+              vlib_buffer_free (vm, &buffer_index, 1);
+              clib_atomic_fetch_sub_relax (&graph->lifecycle_buffers, 1);
+              clib_atomic_fetch_sub_relax (&graph->lifecycle_obligations, 1);
+              PRODUCT_EVIDENCE_SUB (buffer_debt, 1);
+              PRODUCT_EVIDENCE_SUB (obligation_debt, 1);
+              continue;
+            }
+          product_metadata_set_terminal_intent (&metadata,
+                                                lease.terminal_intent);
+          metadata.runtime_drop_reason = lease.runtime_drop_reason;
+          if (obs_active && (lease.facts.ip_family == 4 || lease.facts.ip_family == 6))
+            {
+              int dns_admission_failure =
+                (lease.terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER
+                 || lease.terminal_intent ==
+                      PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS)
+                && lease.platform.provenance ==
+                     PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+                && lease.platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+                && (lease.platform.reserved &
+                      PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE)
+                && (lease.facts.l4_status != PRODUCT_PACKET_L4_COMPLETE
+                    || ((lease.facts.protocol == 17 || lease.facts.protocol == 6)
+                        && metadata.destination_port == 53))
+                && product_root_dns_admission_query (
+                     vlib_buffer_get_current (buffer), buffer->current_length, 0);
+              unsigned outcome = dns_admission_failure ? 2U
+                : lease.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
+                    && lease.runtime_drop_reason != PRODUCT_PACKET_DROP_DNS_TAKEOVER
+                  ? (lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ? 1U : 2U)
+                  : 0U;
+              basic_pkts[outcome]++;
+              basic_bytes[outcome] += lease.facts.packet_length;
+            }
+          product_metadata_store (buffer, &metadata);
+          product_add_trace (vm, node, buffer, PRODUCT_TRACE_TERMINAL,
+                             metadata.origin_obligation_id);
+          if (metadata.fragment_bundle_count)
+            {
+              product_fragment_terminal (vm, node, buffer_index, &metadata, &lease);
+              continue;
+            }
+          if (PREDICT_FALSE (metadata.state_bits & PRODUCT_META_TRACE))
+            {
+              product_metadata_trace (vm, node, buffer, buffer_index, &metadata, &lease, "terminal");
+              fprintf (stderr, "s203 event=terminal source=%s node=%u thread=%u worker=%u buffer=%u obligation=%llu generation=%llu intent=%u owner=%u\n",
+                product_packet_evidence_source (&lease), node->node_index, vm->thread_index, vlib_get_worker_index(vm->thread_index),
+                buffer_index, (unsigned long long)metadata.origin_obligation_id,
+                (unsigned long long)metadata.generation, lease.terminal_intent, lease.assignment.execution_owner);
+            }
+          clib_memcpy_fast (&completion_metadata, buffer->opaque, sizeof (completion_metadata));
+          completion_metadata.platform = lease.platform;
+          term_intent = lease.terminal_intent;
+          term_drop_reason = lease.runtime_drop_reason;
+          term_bypass_reason = lease.processing_bypass_reason;
+          term_ip_family = lease.facts.ip_family;
+          term_protocol = lease.facts.protocol;
+          term_l3_status = lease.facts.l3_status;
+          term_l4_status = lease.facts.l4_status;
+        }
+      product_packet_completion_frame_t completion = {
+        .obligation = completion_metadata.obligation,
+        .producer_thread = vm->thread_index,
+        .terminal_intent = term_intent,
+        .runtime_drop_reason = term_drop_reason,
+        .processing_bypass_reason = term_bypass_reason,
+        .root_dns_redirect_owner = completion_metadata.platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
+          (completion_metadata.platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID)
+            ? (completion_metadata.platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_MASK) >>
+              PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT : 0,
+        .flags = (metadata.state_bits & PRODUCT_META_TRACE) ? PRODUCT_COMPLETION_TRACE : 0,
+      };
+#ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
+      if ((metadata.reserved_bits & 1U) &&
+          completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE &&
+          completion.processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE &&
+          (completion.terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER ||
+           (completion.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME &&
+            completion.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4)))
+        completion.flags |= PRODUCT_COMPLETION_POLICY_QUALIFIED;
+      if ((completion.flags & PRODUCT_COMPLETION_POLICY_QUALIFIED) &&
+          (metadata.reserved_bits & 2U))
+        completion.flags |= PRODUCT_COMPLETION_POLICY_QUALIFIED_MATCHED;
+#endif
+      if (completion_metadata.platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
+        completion.flags |= PRODUCT_COMPLETION_FLOW_STACK_RETURN;
+      if (completion_metadata.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
+          (term_ip_family == 4 || term_ip_family == 6) &&
+          (term_protocol == 6 || term_protocol == 17))
+        completion.flow_stack_result = metadata.flow_stack_result;
+      if (completion_metadata.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN
+          && term_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER
+          && term_l3_status == PRODUCT_PACKET_L3_COMPLETE
+          && term_l4_status == PRODUCT_PACKET_L4_OTHER_TERMINAL
+          && term_protocol != 6 && term_protocol != 17)
+        completion.flags |= PRODUCT_COMPLETION_TRANSPORT_UNSUPPORTED;
+      /* End the packet metadata lifetime. Only this 32-byte value survives
+       * into origin completion; packet bytes remain unchanged and owned. */
+      clib_memcpy_fast (buffer->opaque2, &completion, sizeof (completion));
+      int local_origin =
+        (vm->thread_index == vlib_get_worker_thread_index (completion.obligation.origin_worker)
+         || ((completion.flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
+             node->node_index == product_packet_terminal_node.index &&
+             product_vpn_tun_local_return (vm, buffer_index, &completion)))
+        && !product_vpn_tun_return_held (vm, &completion);
+      if (local_origin && PREDICT_TRUE (!(completion.flags & PRODUCT_COMPLETION_TRACE)))
+        {
+          local_out[local_out_n++] = buffer_index;
+          pending_local_life++;
+          continue;
+        }
+      if (pending_local_life)
+        {
+          clib_atomic_fetch_add_relax (&graph->lifecycle_completion_frames, pending_local_life);
+          clib_atomic_fetch_add_relax (&graph->lifecycle_terminal_intents, pending_local_life);
+          pending_local_life = 0;
+        }
+      clib_atomic_fetch_add_relax (&graph->lifecycle_completion_frames, 1);
+      clib_atomic_fetch_add_relax (&graph->lifecycle_terminal_intents, 1);
+      if (completion.flags & PRODUCT_COMPLETION_TRACE)
+        fprintf (stderr, "s204 event=completion_publish source=%s node=%u thread=%u buffer=%u token=%llu generation=%llu packet=%u lane=%u intent=%u frame_bytes=%u frames=%u\n",
+          product_packet_evidence_source (&lease), node->node_index, vm->thread_index,
+          buffer_index, (unsigned long long) completion.obligation.token,
+          (unsigned long long) completion.obligation.queue_generation,
+          completion.obligation.packet_id, completion.obligation.origin_lane,
+          completion.terminal_intent, (u32)sizeof (completion),
+          clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
+      if (local_origin)
+        local_out[local_out_n++] = buffer_index;
+      else
+        product_terminal_completion (vm, node, buffer_index, &completion);
+      continue;
+#else
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       if (!metadata.fragment_bundle_count && !(metadata.state_bits & PRODUCT_META_TRACE))
         product_batch_terminal_lease (&metadata, buffer, &lease);
@@ -3010,15 +3254,25 @@ VLIB_NODE_FN (product_packet_terminal_node)
             && lease.platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
             && (lease.platform.reserved &
                   PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE)
+            && (lease.facts.l4_status != PRODUCT_PACKET_L4_COMPLETE
+                || ((lease.facts.protocol == 17 || lease.facts.protocol == 6)
+                    && metadata.destination_port == 53))
             && product_root_dns_admission_query (
                  vlib_buffer_get_current (buffer), buffer->current_length, 0);
-          product_observation_basic (vm,
-            dns_admission_failure ? 2 :
-              lease.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME &&
-                  lease.runtime_drop_reason != PRODUCT_PACKET_DROP_DNS_TAKEOVER
-                ? (lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ? 1 : 2)
-                : 0,
-            lease.facts.packet_length);
+          unsigned outcome = dns_admission_failure ? 2U
+            : lease.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
+                && lease.runtime_drop_reason != PRODUCT_PACKET_DROP_DNS_TAKEOVER
+              ? (lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ? 1U : 2U)
+              : 0U;
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+          if (obs_active)
+            {
+              basic_pkts[outcome]++;
+              basic_bytes[outcome] += lease.facts.packet_length;
+            }
+#else
+          product_observation_basic (vm, outcome, lease.facts.packet_length);
+#endif
         }
       product_metadata_store (buffer, &metadata);
       product_add_trace (vm, node, buffer, PRODUCT_TRACE_TERMINAL,
@@ -3176,8 +3430,11 @@ VLIB_NODE_FN (product_packet_terminal_node)
       clib_atomic_fetch_add_relax (&graph->completed, 1);
         }
 #endif
+#endif
     }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  if (obs_active)
+    product_observation_basic_batch (vm, basic_pkts, basic_bytes);
   if (pending_local_life)
     {
       clib_atomic_fetch_add_relax (&graph->lifecycle_completion_frames, pending_local_life);
@@ -7268,17 +7525,7 @@ product_packet_graph_policy_on_owner (
       if (frame_ctx_valid)
         snapshot.identity = snapshot.frame_tel->frame_skimg2_identity;
       else
-        {
-          u64 sk_gen = product_skimg2_generation (frame_skimg2);
-          u64 sk_rev = product_skimg2_revision (frame_skimg2);
-          u64 sk_ep = product_skimg2_epoch (frame_skimg2);
-          u64 sk_crc = product_skimg2_file_crc32 (frame_skimg2);
-          u64 h = (sk_gen * 0x9e3779b97f4a7c15ULL) ^ (sk_rev * 0xbf58476d1ce4e5b9ULL)
-                ^ (sk_ep * 0x94d049bb133111ebULL) ^ sk_crc;
-          snapshot.identity.generation = graph->generation;
-          snapshot.identity.revision = sk_rev ? sk_rev : sk_ep;
-          snapshot.identity.snapshot_hash = h ? h : 1ULL;
-        }
+        product_skimg2_identity_fill (frame_skimg2, graph->generation, &snapshot.identity);
     }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   if (PREDICT_FALSE (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN))

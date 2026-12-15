@@ -718,8 +718,15 @@ int main(void) {
       assert(product_flow_entry_observe_verified(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, inc_a + 999ULL, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
       assert(uo.reused == 1 && uo.slot == slot_a && uo.entry->incarnation == inc_a);
       /* Cross-flow assignment mismatch (ub passed with slot_a/inc_a) MUST NOT alias slot_a */
+      up.facts = &ufb;
       assert(product_flow_entry_observe_verified(cpool, &ub, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, inc_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
       assert(uo.reused == 1 && uo.slot == slot_b);
+      /* Out-of-bounds verified_slot and verified_incarnation==0 fall back cleanly */
+      up.facts = &uf;
+      assert(product_flow_entry_observe_verified(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, 9999U, inc_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.reused == 1 && uo.slot == slot_a && uo.entry->incarnation == inc_a);
+      assert(product_flow_entry_observe_verified(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, 0ULL, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.reused == 1 && uo.slot == slot_a && uo.entry->incarnation == inc_a);
       /* Drive UDP recognition to packet-budget stop -> entry->http.identify_done flips to 1 */
       static const uint8_t payload[16] = { 0x01, 0x02, 0x03, 0x04 };
       uf.transport_length = 8U + sizeof(payload);
@@ -758,6 +765,10 @@ int main(void) {
         assert(product_flow_runtime_close(epool, eslot, 1, einc, PRODUCT_FLOW_END_REPLACED) == PRODUCT_FLOW_ENTRY_STATUS_OK);
         assert(product_flow_runtime_entry(epool, eslot)->in_use == 1 && product_flow_runtime_entry(epool, eslot)->linked == 0);
         assert(product_flow_entry_current_hinted(epool, &ua, 1, 7000200ULL, eslot, &found) == NULL && found == UINT32_MAX);
+        /* observe_verified must NOT hit unlinked/closing slot with matching incarnation */
+        ep.timestamp = 7000210ULL;
+        assert(product_flow_entry_observe_verified(epool, &ua, &ep, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, eslot, einc, &eo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        assert(eo.created == 1 && eo.slot != eslot && eo.entry->incarnation != einc);
         assert(product_flow_runtime_release_end(epool, eslot, 1, einc, PRODUCT_FLOW_END_REPLACED) == PRODUCT_FLOW_ENTRY_STATUS_OK);
         product_flow_runtime_destroy(epool);
       }

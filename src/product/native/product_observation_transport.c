@@ -187,6 +187,15 @@ void product_observation_account (product_observation_transport_t *t, unsigned o
   ADD (&s->basic_packets[outcome], 1);
   ADD (&s->basic_bytes[outcome], bytes);
 }
+void product_observation_account_batch (product_observation_transport_t *t, unsigned owner,
+                                        const uint64_t packets[3], const uint64_t bytes[3]) {
+  if (!t || owner >= t->channels / 2 || !packets || !bytes) return;
+  product_observation_channel_status_t *s = &t->shared->channels[owner * 2];
+  for (unsigned outcome = 0; outcome < 3; ++outcome) {
+    if (packets[outcome]) ADD (&s->basic_packets[outcome], packets[outcome]);
+    if (bytes[outcome]) ADD (&s->basic_bytes[outcome], bytes[outcome]);
+  }
+}
 void product_observation_allocation_lost (product_observation_transport_t *t, unsigned channel) {
   if (t && channel < t->channels)
     __atomic_add_fetch (&t->shared->channels[channel].allocation_lost, 1, __ATOMIC_RELAXED);

@@ -561,8 +561,14 @@ void product_observation_flush_due (vlib_main_t *vm, uint64_t now) {
   product_blocked_observation_flush_due (blocked[owner], now, FLUSH_BUDGET);
 }
 void product_observation_basic (vlib_main_t *vm, unsigned outcome, uint32_t bytes) {
-  if (vm->thread_index)
+  if (vm->thread_index && transport)
     product_observation_account (transport, vlib_get_worker_index (vm->thread_index), outcome, bytes);
+}
+void product_observation_basic_batch (vlib_main_t *vm, const uint64_t packets[3],
+                                      const uint64_t bytes[3]) {
+  if (vm->thread_index && transport)
+    product_observation_account_batch (transport, vlib_get_worker_index (vm->thread_index),
+                                       packets, bytes);
 }
 void product_observation_status (product_observation_status_t *status) {
   product_observation_transport_status (transport, status);

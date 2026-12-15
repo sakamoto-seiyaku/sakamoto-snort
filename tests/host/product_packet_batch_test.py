@@ -381,11 +381,12 @@ primary_helpers += adapter[adapter.index("VLIB_NODE_FN(product_vpn_tun_credit_no
 primary_helpers += r'''
 typedef int product_policy_snapshot_t;
 typedef struct { u32 stage, verdict; u64 rule_id; } product_packet_graph_policy_evaluation_t;
+typedef struct { u64 generation, revision, snapshot_hash; } product_flow_policy_identity_t;
 typedef struct {
   u8 has_frame_ctx, frame_has_scopes, frame_obs_active, frame_skimg2_has_rules;
   u8 last_policy_eval;
   const void *frame_skimg2;
-  struct { u64 generation, revision, snapshot_hash; } frame_skimg2_identity;
+  product_flow_policy_identity_t frame_skimg2_identity;
 } product_policy_frame_telemetry_t;
 static int product_observation_active(void) { return 0; }
 static u32 policy_frame_flushes;
@@ -434,6 +435,7 @@ static void product_observation_frame_end(vlib_main_t *vm) { (void)vm; obs_frame
   ((void)(skimg2), memset((evaluation),0,sizeof(*(evaluation))), PRODUCT_PACKET_OK)
 enum { PRODUCT_POLICY_NEXT_CONSUMER = 4 };
 '''
+primary_helpers += function(graph, "product_skimg2_identity_fill") + "\n"
 primary_helpers += graph[graph.index("VLIB_NODE_FN (product_packet_policy_node)"):
                          graph.index("VLIB_REGISTER_NODE (product_packet_policy_node)")]
 

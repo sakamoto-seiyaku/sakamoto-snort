@@ -8,6 +8,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OBS_C = ROOT / "src/product/vpp/product_observation.c"
+TRANSPORT_C = ROOT / "src/product/native/product_observation_transport.c"
 
 
 def extract_function(path: pathlib.Path, name: str, prefix: str) -> str:
@@ -83,7 +84,21 @@ static int fake_clock_gettime(clockid_t clk, struct timespec *ts) {
 }
 #define clock_gettime fake_clock_gettime
 
-static void *transport = NULL;
+typedef struct {
+  uint64_t basic_packets[3];
+  uint64_t basic_bytes[3];
+} product_observation_channel_status_t;
+typedef struct {
+  product_observation_channel_status_t channels[8];
+} fake_shared_t;
+typedef struct {
+  unsigned channels;
+  fake_shared_t *shared;
+} product_observation_transport_t;
+#define ADD(p, v) do { *(p) += (v); ++add_ops; } while (0)
+static unsigned add_ops = 0;
+
+static product_observation_transport_t *transport = NULL;
 static void product_observation_connected(void *t, int c) { (void)t; (void)c; }
 static void close_peer(void) {}
 static int file_main = 0;
@@ -142,16 +157,32 @@ int main(void) {
   product_observation_quiesce();
   assert(o->frame_depth == 0 && o->frame_utc_sampled == 0 && o->frame_utc_valid == 0);
 
-  /* 5. product_observation_active tracks transport binding state accurately. */
+  /* 5. product_observation_active & product_observation_basic_batch. */
   transport = NULL;
   assert(product_observation_active() == 0);
-  int dummy_transport = 1;
+  uint64_t pkts[3] = { 10, 0, 2 };
+  uint64_t bytes[3] = { 15000, 0, 256 };
+  add_ops = 0;
+  product_observation_basic_batch(&vm, pkts, bytes);
+  assert(add_ops == 0);
+  fake_shared_t shared;
+  memset(&shared, 0, sizeof(shared));
+  product_observation_transport_t dummy_transport = { .channels = 4, .shared = &shared };
   transport = &dummy_transport;
   assert(product_observation_active() == 1);
+  vlib_main_t main_vm = { .thread_index = 0, .now = 12.5 };
+  product_observation_basic_batch(&main_vm, pkts, bytes);
+  assert(add_ops == 0);
+  product_observation_basic_batch(&vm, pkts, bytes);
+  /* Outcome 1 is zero so only outcomes 0 and 2 execute ADD (4 total ADDs). */
+  assert(add_ops == 4);
+  assert(shared.channels[0].basic_packets[0] == 10 && shared.channels[0].basic_bytes[0] == 15000);
+  assert(shared.channels[0].basic_packets[1] == 0 && shared.channels[0].basic_bytes[1] == 0);
+  assert(shared.channels[0].basic_packets[2] == 2 && shared.channels[0].basic_bytes[2] == 256);
   transport = NULL;
   assert(product_observation_active() == 0);
 
-  puts("PASS product_observation_frame_test: frame nesting, lazy UTC anchor, underflow clamp, quiesce, active flag");
+  puts("PASS product_observation_frame_test: frame nesting, lazy UTC anchor, underflow clamp, quiesce, active flag, basic_batch");
   return 0;
 }
 """
@@ -159,11 +190,13 @@ int main(void) {
 
 def main() -> None:
     extracted = "\n\n".join([
+        extract_function(TRANSPORT_C, "product_observation_account_batch", "void"),
         extract_function(OBS_C, "observation_sample_utc_us", "static inline uint64_t"),
         extract_function(OBS_C, "product_observation_frame_begin", "void"),
         extract_function(OBS_C, "product_observation_frame_end", "void"),
         extract_function(OBS_C, "product_observation_frame_mono_us", "uint64_t"),
         extract_function(OBS_C, "product_observation_active", "int"),
+        extract_function(OBS_C, "product_observation_basic_batch", "void"),
         extract_function(OBS_C, "product_observation_quiesce", "void"),
     ])
     src = HARNESS.replace("__EXTRACTED__", extracted)

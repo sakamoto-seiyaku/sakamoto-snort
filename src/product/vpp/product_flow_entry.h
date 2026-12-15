@@ -345,8 +345,8 @@ product_flow_entry_observe_hinted (product_flow_runtime_t *pool,
 
 /* Variant for an owner slot/incarnation just verified by product_flow_entry_current_hinted
  * on the same owner thread with the same assignment and generation. Validates CL0
- * in_use, linked and 64-bit incarnation; falls back to find_entry_hinted on any mismatch
- * (for example, test-fault flow end between preview and observe). */
+ * in_use, linked, 64-bit incarnation, and canonical_hash; falls back to find_entry_hinted
+ * on any mismatch (for example, test-fault flow end between preview and observe). */
 product_flow_entry_status_t
 product_flow_entry_observe_verified (product_flow_runtime_t *pool,
                                      const product_owner_assignment_t *assignment,

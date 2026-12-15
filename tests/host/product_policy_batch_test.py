@@ -118,7 +118,8 @@ scope_helpers = "".join(function(GRAPH, name, ret) for name, ret in (
 ))
 dns_tcp_commit = function(GRAPH, "product_packet_graph_dns_tcp_commit", "static void")
 plan_pre_match = function(GRAPH, "product_skimg2_plan_pre_matches", "static int")
-owner = hydrate_root_orphan_uid + scope_helpers + dns_tcp_commit + plan_pre_match + function(GRAPH, "product_packet_graph_policy_on_owner", "static product_packet_result_t")
+skimg2_id_fill = function(GRAPH, "product_skimg2_identity_fill", "static inline void")
+owner = hydrate_root_orphan_uid + scope_helpers + dns_tcp_commit + plan_pre_match + skimg2_id_fill + function(GRAPH, "product_packet_graph_policy_on_owner", "static product_packet_result_t")
 flow_commit = function(GRAPH, "product_packet_graph_flow_record_decision", "static product_flow_entry_status_t")
 node_start = GRAPH.index("VLIB_NODE_FN (product_packet_policy_node)")
 node = GRAPH[node_start:closing_brace(GRAPH, GRAPH.index("{", node_start))] + "\n"
@@ -3014,6 +3015,41 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     /* Final probe_key belongs to l_unrel */
     u64 pk_88 = product_packet_graph_l4_match_policy_key(7, 88, 0x8888ULL);
     product_packet_graph_l4_match_evidence_keys(&l_unrel, pk_88, &expect_probe, &expect_subj);
+    assert(g->l4_last_evaluation_probe_key == expect_probe);
+
+    /* 16d: DROP-NO_MATCH interleaved with buffered non-DROP NO_MATCH must flush
+     * the buffered non-DROP NO_MATCH first before emitting the DROP-NO_MATCH immediately. */
+    memset(&tel_nm, 0, sizeof(tel_nm));
+    u64 nm_b3 = g->l4_no_match_records;
+    product_l4_policy_match_result_t nm_drop = nm_res;
+    nm_drop.stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
+    product_packet_lease_t l_n1 = scoped_lease(7070, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_packet_lease_t l_nd = scoped_lease(7071, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 89, 0x8989ULL, 1, &nm_res, &l_n1);
+    assert(tel_nm.has_pending_no_match == 1 && g->l4_no_match_records == nm_b3);
+    product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 89, 0x8989ULL, 1, &nm_drop, &l_nd);
+    assert(tel_nm.has_pending_no_match == 0 && g->l4_no_match_records == nm_b3 + 2);
+    u64 pk_89 = product_packet_graph_l4_match_policy_key(7, 89, 0x8989ULL);
+    product_packet_graph_l4_match_evidence_keys(&l_nd, pk_89, &expect_probe, &expect_subj);
+    assert(g->l4_last_evaluation_probe_key == expect_probe);
+
+    /* 16e: Mid-frame (gen, rev, hash) swap invalidates cached_policy_key so the new
+     * revision's policy key is computed accurately. */
+    memset(&tel_nm, 0, sizeof(tel_nm));
+    u64 nm_b4 = g->l4_no_match_records;
+    product_packet_lease_t l_sw1 = scoped_lease(6060, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_packet_lease_t l_sw2 = scoped_lease(6061, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_packet_lease_t l_sw3 = scoped_lease(6062, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 90, 0x9001ULL, 1, &nm_res, &l_sw1);
+    product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 90, 0x9001ULL, 1, &nm_res, &l_sw2);
+    u64 pk_90 = product_packet_graph_l4_match_policy_key(7, 90, 0x9001ULL);
+    assert(tel_nm.cached_pk_valid == 1 && tel_nm.cached_policy_key == pk_90 && tel_nm.cached_pk_rev == 90);
+    product_policy_frame_record_l4_no_match(g, &tel_nm, 7, 91, 0x9002ULL, 1, &nm_res, &l_sw3);
+    product_policy_frame_flush(g, &tel_nm);
+    u64 pk_91 = product_packet_graph_l4_match_policy_key(7, 91, 0x9002ULL);
+    assert(pk_91 != pk_90 && tel_nm.cached_policy_key == pk_91 && tel_nm.cached_pk_rev == 91);
+    assert(g->l4_no_match_records == nm_b4 + 3);
+    product_packet_graph_l4_match_evidence_keys(&l_sw3, pk_91, &expect_probe, &expect_subj);
     assert(g->l4_last_evaluation_probe_key == expect_probe);
 
     /* 16c: Frame-hoisted context (has_frame_ctx=1) skips live product_observation_active()
