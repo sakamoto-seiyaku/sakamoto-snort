@@ -282,6 +282,7 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
       entry->http_mode = snap->http_mode;
       entry->http.more = snap->more;
       entry->http.has_denied = snap->has_denied;
+      entry->http.identify_done = 0U;
       entry->http.prefix_length = snap->prefix_length;
       memcpy (entry->http_prefix, snap->http_prefix, sizeof (entry->http_prefix));
       entry->http_prefix_next = snap->http_prefix_next;
@@ -309,6 +310,7 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
   entry->http_mode = snap->http_mode;
   entry->http.more = snap->more;
   entry->http.has_denied = snap->has_denied;
+  entry->http.identify_done = 0U;
   entry->http.prefix_length = snap->prefix_length;
   entry->names_revision = snap->names_revision;
   entry->sni = snap->sni;

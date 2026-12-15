@@ -142,7 +142,16 @@ int main(void) {
   product_observation_quiesce();
   assert(o->frame_depth == 0 && o->frame_utc_sampled == 0 && o->frame_utc_valid == 0);
 
-  puts("PASS product_observation_frame_test: frame nesting, lazy UTC anchor, underflow clamp, quiesce");
+  /* 5. product_observation_active tracks transport binding state accurately. */
+  transport = NULL;
+  assert(product_observation_active() == 0);
+  int dummy_transport = 1;
+  transport = &dummy_transport;
+  assert(product_observation_active() == 1);
+  transport = NULL;
+  assert(product_observation_active() == 0);
+
+  puts("PASS product_observation_frame_test: frame nesting, lazy UTC anchor, underflow clamp, quiesce, active flag");
   return 0;
 }
 """
@@ -154,6 +163,7 @@ def main() -> None:
         extract_function(OBS_C, "product_observation_frame_begin", "void"),
         extract_function(OBS_C, "product_observation_frame_end", "void"),
         extract_function(OBS_C, "product_observation_frame_mono_us", "uint64_t"),
+        extract_function(OBS_C, "product_observation_active", "int"),
         extract_function(OBS_C, "product_observation_quiesce", "void"),
     ])
     src = HARNESS.replace("__EXTRACTED__", extracted)

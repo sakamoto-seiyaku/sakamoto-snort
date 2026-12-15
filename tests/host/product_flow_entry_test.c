@@ -677,6 +677,58 @@ int main(void) {
       assert(to.entry->in_use == 1 && to.entry->linked == 1);
       product_flow_runtime_destroy(spool);
     }
+    /* Cut 3c: Hinted O(1) lookup/observe, prefetch hint slot, and identify_done CL-2 fast flag */
+    {
+      product_flow_runtime_t *cpool = NULL;
+      assert(product_flow_runtime_create(&cpool, 0, 1, 1, 8) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      const product_worker_layout_t single_layout = {1, UINT64_C(0x6f776e65722d3137)};
+      product_packet_facts_t uf = facts(4, 17, 41000);
+      uf.l4_header_length = 8; uf.transport_length = 8;
+      product_packet_facts_t ufb = facts(4, 17, 41001);
+      ufb.l4_header_length = 8; ufb.transport_length = 8;
+      product_owner_assignment_t ua, ub;
+      assert(product_owner_assign(&single_layout, &uf, &ua) == PRODUCT_PACKET_OK);
+      assert(product_owner_assign(&single_layout, &ufb, &ub) == PRODUCT_PACKET_OK);
+      product_flow_entry_packet_t up = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 128, 7000000U);
+      up.facts = &uf;
+      product_flow_entry_observation_t uo;
+      assert(product_flow_entry_observe_hinted(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, UINT32_MAX, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.created == 1 && uo.entry != NULL);
+      uint32_t slot_a = uo.slot;
+      up.facts = &ufb;
+      assert(product_flow_entry_observe_hinted(cpool, &ub, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, 9999U, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.created == 1 && uo.slot != slot_a);
+      uint32_t slot_b = uo.slot;
+      /* Valid hint hits O(1); wrong-slot hint safely falls back to find_entry */
+      uint32_t found = UINT32_MAX;
+      assert(product_flow_entry_current_hinted(cpool, &ua, 1, 7000100ULL, slot_a, &found) != NULL && found == slot_a);
+      assert(product_flow_entry_current_hinted(cpool, &ua, 1, 7000100ULL, slot_b, &found) != NULL && found == slot_a);
+      assert(product_flow_entry_current_hinted(cpool, &ua, 1, 7000100ULL, 9999U, &found) != NULL && found == slot_a);
+      up.facts = &uf;
+      assert(product_flow_entry_observe_hinted(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.reused == 1 && uo.slot == slot_a);
+      assert(product_flow_entry_observe_hinted(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_b, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.reused == 1 && uo.slot == slot_a);
+      /* Drive UDP recognition to packet-budget stop -> entry->http.identify_done flips to 1 */
+      static const uint8_t payload[16] = { 0x01, 0x02, 0x03, 0x04 };
+      uf.transport_length = 8U + sizeof(payload);
+      up.facts = &uf;
+      for (unsigned k = 0; k < PRODUCT_LPI_MAX_ATTEMPTS + 2U; ++k) {
+        assert(product_flow_entry_observe_hinted(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        assert(product_flow_entry_identify(cpool, slot_a, 1, uo.entry->incarnation, &uf, payload, sizeof(payload)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      }
+      assert(uo.entry->http.identify_done == 1U);
+      assert(product_flow_entry_is_identify_done(uo.entry) == 1);
+      assert(uo.entry->sni.deadline_us == 0);
+      assert(product_flow_scheduled_deadline(uo.entry) == uo.entry->deadline_us);
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      product_flow_runtime_prefetch_bucket(cpool, ua.canonical_hash);
+      uint32_t hint_a = product_flow_runtime_prefetch_hint_slot(cpool, ua.canonical_hash);
+      if (hint_a != UINT32_MAX) product_flow_runtime_prefetch_slot_state(cpool, hint_a);
+      assert(product_flow_runtime_prefetch_hint_slot(NULL, ua.canonical_hash) == UINT32_MAX);
+#endif
+      product_flow_runtime_destroy(cpool);
+    }
     free(hsnap);
     product_flow_runtime_destroy(hpool);
   }

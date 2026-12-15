@@ -18,6 +18,7 @@
 #include "product_core_policy.h"
 #include "product_skimg2.h"
 #include "product_flow_entry.h"
+#include "product_flow_slab.h"
 #include "product_dns_assoc.h"
 #include "product_protocol_catalog.h"
 #include "product_flow_end.h"
@@ -540,6 +541,7 @@ typedef struct
   product_flow_scope_slot_t *flow_scopes[PRODUCT_GRAPH_WORKERS];
   product_flow_skimg2_plan_t *flow_plans[PRODUCT_GRAPH_WORKERS];
   product_policy_frame_telemetry_t *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
+  u32 policy_worker_hint_slot[PRODUCT_GRAPH_WORKERS];
   const product_skimg2_handle_t *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_publishes;
@@ -2201,18 +2203,23 @@ VLIB_NODE_FN (product_packet_policy_node)
     ? vlib_get_worker_index (vm->thread_index) : 0;
   const product_skimg2_handle_t *frame_skimg2 =
     product_skimg2_window_pin (&graph->skimg2_slot, skimg2_worker);
+  int frame_has_scopes = frame_skimg2 && product_skimg2_scope_count (frame_skimg2) > 0;
   if (skimg2_worker < PRODUCT_GRAPH_WORKERS)
     {
       graph->skimg2_worker_pinned[skimg2_worker] = frame_skimg2;
       graph->skimg2_worker_frame_now_ns[skimg2_worker] =
-        (frame_skimg2 && product_skimg2_scope_count (frame_skimg2))
-          ? product_skimg2_monotonic_ns () : 0;
+        frame_has_scopes ? product_skimg2_monotonic_ns () : 0;
     }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  _Static_assert (PRODUCT_POLICY_BATCH_SIZE <= SK_WAVE_MAX_PACKETS,
+                  "policy batch window must fit sk_wave_partition_hits");
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
   product_policy_snapshot_t batch_snapshot;
   u64 batch_started = 0;
+  product_buffer_metadata_t win_meta[PRODUCT_POLICY_BATCH_SIZE];
+  u32 win_slot[PRODUCT_POLICY_BATCH_SIZE];
+  int win_prepared = 0;
 #endif
 
   product_policy_frame_telemetry_t frame_tel;
@@ -2241,7 +2248,8 @@ VLIB_NODE_FN (product_packet_policy_node)
 
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       vlib_buffer_t *buffer = buffers[index];
-      if (index % PRODUCT_POLICY_BATCH_SIZE == 0)
+      u32 win_k = index % PRODUCT_POLICY_BATCH_SIZE;
+      if (win_k == 0)
         {
           if (index)
             {
@@ -2254,19 +2262,75 @@ VLIB_NODE_FN (product_packet_policy_node)
           product_policy_snapshot_acquire (graph, &batch_snapshot);
           batch_started = product_packet_event_clock_ns ();
           product_packet_batch_counters (vm)->policy_claims++;
+          u32 win_n = clib_min (PRODUCT_POLICY_BATCH_SIZE, frame->n_vectors - index);
+          product_flow_runtime_t *win_pool =
+            (vm->thread_index > 0 && skimg2_worker < PRODUCT_GRAPH_WORKERS)
+              ? graph->flow_pools[skimg2_worker] : NULL;
+          if (win_n >= 2 && win_pool)
+            {
+              u8 win_elig[PRODUCT_POLICY_BATCH_SIZE];
+              u16 hit_idx[PRODUCT_POLICY_BATCH_SIZE], miss_idx[PRODUCT_POLICY_BATCH_SIZE];
+              u16 n_hits = 0, n_misses = 0;
+              win_prepared = 1;
+              for (u32 k = 0; k < win_n; ++k)
+                {
+                  vlib_buffer_t *wb = buffers[index + k];
+                  product_batch_prefetch_buffer (buffers, index + k + 4, frame->n_vectors, 1);
+                  product_metadata_load (wb, &win_meta[k]);
+                  if (!product_buffer_is_flow_end (wb)
+                      && win_meta[k].generation == graph->generation
+                      && win_meta[k].assignment_valid
+                      && win_meta[k].l3_status == PRODUCT_PACKET_L3_COMPLETE
+                      && win_meta[k].expected_owner == skimg2_worker
+                      && product_metadata_terminal_intent (&win_meta[k]) == PRODUCT_PACKET_INTENT_NONE
+                      && product_metadata_span_valid (&win_meta[k], wb))
+                    {
+                      win_elig[k] = 1;
+                      product_flow_runtime_prefetch_bucket (win_pool, win_meta[k].canonical_hash);
+                    }
+                  else
+                    {
+                      win_elig[k] = 0;
+                      win_slot[k] = SK_FLOW_SLOT_MISS;
+                    }
+                }
+              for (u32 k = 0; k < win_n; ++k)
+                if (win_elig[k])
+                  win_slot[k] = product_flow_runtime_prefetch_hint_slot (
+                    win_pool, win_meta[k].canonical_hash);
+              if (sk_wave_partition_hits (win_slot, win_n, hit_idx, &n_hits, miss_idx, &n_misses) == 0)
+                {
+                  u32 prev_slot = SK_FLOW_SLOT_MISS;
+                  product_flow_skimg2_plan_t *plans = graph->flow_plans[skimg2_worker];
+                  product_flow_scope_slot_t *scopes = frame_has_scopes
+                    ? graph->flow_scopes[skimg2_worker] : NULL;
+                  for (u32 h = 0; h < n_hits; ++h)
+                    {
+                      u32 slot = win_slot[hit_idx[h]];
+                      if (slot == prev_slot) continue;
+                      prev_slot = slot;
+                      product_flow_runtime_prefetch_slot_state (win_pool, slot);
+                      if (plans && slot < graph->flow_capacity)
+                        CLIB_PREFETCH (&plans[slot], sizeof (plans[slot]), LOAD);
+                      if (scopes && slot < graph->flow_capacity)
+                        CLIB_PREFETCH (&scopes[slot], sizeof (scopes[slot]), LOAD);
+                    }
+                }
+            }
+          else
+            win_prepared = 0;
         }
-      product_batch_prefetch_buffer (buffers, index + 4, frame->n_vectors, 1);
-      product_batch_flow_prefetch (vm, buffers, index + 6,
-        frame->n_vectors, PRODUCT_FLOW_PREFETCH_BUCKET);
-      product_batch_flow_prefetch (vm, buffers, index + 3,
-        frame->n_vectors, PRODUCT_FLOW_PREFETCH_INDEX);
-      product_batch_flow_prefetch (vm, buffers, index + 1,
-        frame->n_vectors, PRODUCT_FLOW_PREFETCH_STATE);
+      if (win_prepared)
+        metadata = win_meta[win_k];
+      else
+        {
+          product_batch_prefetch_buffer (buffers, index + 4, frame->n_vectors, 1);
+          product_metadata_load (buffer, &metadata);
+        }
 #else
       vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
-#endif
-
       product_metadata_load (buffer, &metadata);
+#endif
       if (metadata.generation != graph->generation)
         {
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
@@ -2324,7 +2388,8 @@ VLIB_NODE_FN (product_packet_policy_node)
       else
         {
           /* The resolver owns VPN App identity; the graph writes the packet's facts back. */
-          if (lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE &&
+          if (PREDICT_FALSE (lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN) &&
+              lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE &&
               product_vpn_uid_resolver_identify (vm,
                 graph->flow_pools[vlib_get_worker_index (vm->thread_index)],
                 &lease.assignment, &lease.facts, &lease.platform, metadata.generation))
@@ -2335,6 +2400,11 @@ VLIB_NODE_FN (product_packet_policy_node)
               lease.policy_owner_ready = 1;
               metadata.state_bits |= PRODUCT_META_POLICY_READY;
             }
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+          if (win_prepared)
+            graph->policy_worker_hint_slot[skimg2_worker] =
+              win_slot[win_k] != SK_FLOW_SLOT_MISS ? (win_slot[win_k] + 1U) : 0U;
+#endif
           policy_result = product_packet_graph_policy_on_owner (
             vm, buffer_index, &lease, &evaluation,
             metadata.state_bits & PRODUCT_META_TRACE, frame_skimg2
@@ -2342,12 +2412,21 @@ VLIB_NODE_FN (product_packet_policy_node)
             , &batch_snapshot
 #endif
             );
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+          if (win_prepared)
+            graph->policy_worker_hint_slot[skimg2_worker] = 0U;
+#endif
         }
 #else
       product_lease_from_metadata (&metadata, buffer, &lease);
       if (!product_packet_graph_get_platform_facts (buffer, metadata.generation,
                                                   &lease.platform))
         product_packet_graph_platform_facts_unknown (&lease.platform);
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      if (win_prepared)
+        graph->policy_worker_hint_slot[skimg2_worker] =
+          win_slot[win_k] != SK_FLOW_SLOT_MISS ? (win_slot[win_k] + 1U) : 0U;
+#endif
       policy_result = product_packet_graph_policy_on_owner (
             vm, buffer_index, &lease, &evaluation,
             metadata.state_bits & PRODUCT_META_TRACE, frame_skimg2
@@ -2355,6 +2434,10 @@ VLIB_NODE_FN (product_packet_policy_node)
             , &batch_snapshot
 #endif
             );
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      if (win_prepared)
+        graph->policy_worker_hint_slot[skimg2_worker] = 0U;
+#endif
 #endif
       if (policy_result != PRODUCT_PACKET_OK
           && lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE)
@@ -3935,24 +4018,6 @@ product_packet_graph_flow_record_decision (
   return status;
 }
 
-static inline int
-product_flow_entry_identify_done (const product_flow_entry_t *entry)
-{
-  if (!entry || !entry->lpi.stop_reason || !entry->sni.stop)
-    return 0;
-  if (entry->sni.result)
-    {
-      uint32_t proto_id =
-        entry->key.protocol == 17U ? (entry->sni.dtls ? 1020U : 1004U) : 1003U;
-      if (!(entry->lpi.protocols & product_protocol_bit (proto_id)))
-        return 0;
-    }
-  if (entry->key.protocol != 6U)
-    return 1;
-  return entry->http_mode == PRODUCT_HTTP_NOT_HTTP
-         && entry->http.prefix_length == 0U;
-}
-
 static void
 product_packet_graph_flow_observe (
   vlib_main_t *vm, u32 buffer_index, product_packet_lease_t *lease,
@@ -4003,11 +4068,14 @@ product_packet_graph_flow_observe (
           lease->origin_obligation_id, &return_incarnation) ||
        !return_incarnation))
     return;
+  u32 hint_slot = (worker < PRODUCT_GRAPH_WORKERS
+                   && product_packet_graph_main.policy_worker_hint_slot[worker])
+    ? (product_packet_graph_main.policy_worker_hint_slot[worker] - 1U) : UINT32_MAX;
   product_flow_entry_status_t status = existing_only
     ? product_flow_entry_observe_existing (pool, &lease->assignment,
         &packet, stage_verdict, return_incarnation, &observation)
-    : product_flow_entry_observe (pool, &lease->assignment,
-        &packet, stage_verdict, &observation);
+    : product_flow_entry_observe_hinted (pool, &lease->assignment,
+        &packet, stage_verdict, hint_slot, &observation);
   if (existing_only && status == PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND)
     return;
   if (status == PRODUCT_FLOW_ENTRY_STATUS_OK || status == PRODUCT_FLOW_ENTRY_STATUS_CAPACITY_EXCEEDED)
@@ -4016,7 +4084,7 @@ product_packet_graph_flow_observe (
   if (status == PRODUCT_FLOW_ENTRY_STATUS_OK && entry
       && observation.tracker.facts.state != PRODUCT_CT_INVALID)
     {
-      if (!product_flow_entry_identify_done (entry))
+      if (!product_flow_entry_is_identify_done (entry))
         {
           vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
           u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
@@ -7032,6 +7100,9 @@ product_packet_graph_policy_on_owner (
     ? vlib_get_worker_index (vm->thread_index) : PRODUCT_GRAPH_WORKERS;
   snapshot.frame_tel = tel_worker < PRODUCT_GRAPH_WORKERS
     ? graph->policy_worker_frame[tel_worker] : NULL;
+  u32 saved_hint_slot = tel_worker < PRODUCT_GRAPH_WORKERS
+    ? graph->policy_worker_hint_slot[tel_worker] : 0U;
+  u32 owner_hint_slot = saved_hint_slot ? (saved_hint_slot - 1U) : UINT32_MAX;
   if (frame_skimg2)
     {
       u64 sk_gen = product_skimg2_generation (frame_skimg2);
@@ -7084,13 +7155,12 @@ product_packet_graph_policy_on_owner (
       u32 w_idx = vlib_get_worker_index (vm->thread_index);
       u32 tcp_payload_len = lease->facts.transport_length >= lease->facts.l4_header_length
         ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
-      int need_http_snap = tcp_payload_len > 0;
       if (graph->flow_pools[w_idx] && lease->assignment.valid)
         {
           u64 cur_us = product_observation_frame_mono_us (vm);
-          pre_ce = product_flow_entry_current (
+          pre_ce = product_flow_entry_current_hinted (
             graph->flow_pools[w_idx], &lease->assignment, snapshot.identity.generation,
-            cur_us, &pre_cslot);
+            cur_us, owner_hint_slot, &pre_cslot);
           pre_ce_checked = 1;
           if (pre_ce && pre_ce->in_use && pre_ce->linked && pre_ce->key.protocol == 6)
             {
@@ -7103,7 +7173,7 @@ product_packet_graph_policy_on_owner (
               saved_tcp_inc = pre_ce->incarnation;
               saved_tcp_slot = pre_cslot;
               saved_tcp_valid = 1;
-              if (need_http_snap)
+              if (tcp_payload_len > 0 && !product_flow_entry_is_identify_done (pre_ce))
                 {
                   saved_http = graph->http_txn_scratch[w_idx];
                   if (!saved_http)
@@ -7211,9 +7281,9 @@ product_packet_graph_policy_on_owner (
       if (!pre_ce_checked)
         {
           u64 cur_us = product_observation_frame_mono_us (vm);
-          pre_ce = product_flow_entry_current (
+          pre_ce = product_flow_entry_current_hinted (
             graph->flow_pools[tel_worker], &lease->assignment,
-            snapshot.identity.generation, cur_us, &pre_cslot);
+            snapshot.identity.generation, cur_us, owner_hint_slot, &pre_cslot);
           pre_ce_checked = 1;
         }
       if (pre_ce && pre_ce->in_use && pre_ce->linked
@@ -7223,6 +7293,7 @@ product_packet_graph_policy_on_owner (
               || (pre_ce->http_mode == PRODUCT_HTTP_NOT_HTTP
                   && pre_ce->http.prefix_length == 0)))
         {
+          graph->policy_worker_hint_slot[tel_worker] = pre_cslot + 1U;
           u8 pred_side = lease->assignment.source_is_a != pre_ce->origin_is_endpoint_a ? 1U : 0U;
           const product_skimg2_dir_plan_t *plan =
             &graph->flow_plans[tel_worker][pre_cslot].dir[pred_side];
@@ -7759,7 +7830,7 @@ product_packet_graph_policy_on_owner (
   int blocked_packet = result == PRODUCT_PACKET_OK && eligible && !post_flow
     && evaluation->matched && evaluation->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
     && lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4;
-  if (observation.entry || blocked_packet)
+  if ((observation.entry || blocked_packet) && product_observation_active ())
     {
       product_observation_attribution_t context = {
         .policy_generation = snapshot.identity.generation,
@@ -7803,15 +7874,19 @@ product_packet_graph_policy_on_owner (
           lease->platform.direction, lease->facts.packet_length, &context);
     }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
-  if (result == PRODUCT_PACKET_OK)
+  if (result == PRODUCT_PACKET_OK
+      && PREDICT_FALSE (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN))
     product_vpn_uid_resolver_query (vm,
       graph->flow_pools[vlib_get_worker_index (vm->thread_index)], &lease->assignment,
       &lease->facts, &lease->platform, graph->generation,
       observation.entry ? observation.entry->incarnation : 0);
 #endif
-  product_flow_expiry_changed (vm);
+  if (!(plan_hit && !scope_rejected && !dns_observed && !dns_response_observed
+        && !tcp.defer_commit && !tcp.dns_endpoint && observation.entry
+        && product_flow_entry_is_identify_done (observation.entry)))
+    product_flow_expiry_changed (vm);
   if (result == PRODUCT_PACKET_OK) root_dns_return_policy (vm, buffer_index, lease, evaluation);
-  u32 published_sequence = __atomic_load_n (&graph->policy_publish_sequence, __ATOMIC_SEQ_CST);
+  u32 published_sequence = __atomic_load_n (&graph->policy_publish_sequence, __ATOMIC_ACQUIRE);
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
   evaluation->policy_qualified = evaluation->policy_qualified &&
     lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
@@ -7845,6 +7920,8 @@ product_packet_graph_policy_on_owner (
       (unsigned long long) snapshot.bank->generation, (unsigned long long) snapshot.bank->revision,
       (unsigned long long) snapshot.bank->snapshot_hash, (unsigned long long) product_packet_event_clock_ns ());
 #endif
+  if (tel_worker < PRODUCT_GRAPH_WORKERS)
+    graph->policy_worker_hint_slot[tel_worker] = saved_hint_slot;
 #ifndef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_policy_snapshot_release (graph, &snapshot);
 #endif

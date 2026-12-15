@@ -299,7 +299,11 @@ product_flow_entry_status_t product_flow_entry_identify (
   if (!length && facts->protocol == 6 && !(facts->tcp_flags & 2) &&
       !entry->sni.deadline_us && !product_flow_direct_target (entry))
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
-  if (recognition_finished (entry)) return PRODUCT_FLOW_ENTRY_STATUS_OK;
+  if (recognition_finished (entry)) {
+    if (product_flow_entry_identify_complete_slow (entry))
+      entry->http.identify_done = 1U;
+    return PRODUCT_FLOW_ENTRY_STATUS_OK;
+  }
   uint64_t previous = product_flow_scheduled_deadline (entry);
   product_flow_sni_observe (entry, facts, payload, length);
   product_flow_http_observe (entry, facts, payload, length);
@@ -318,6 +322,8 @@ product_flow_entry_status_t product_flow_entry_identify (
       record_result (state, sni_id, side);
       ++entry->recognition_revision;
     }
+    if (product_flow_entry_identify_complete_slow (entry))
+      entry->http.identify_done = 1U;
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
   /* Each submit changes payload_packets even on a miss. A rejected submit
@@ -331,6 +337,8 @@ product_flow_entry_status_t product_flow_entry_identify (
   if (length > PRODUCT_LPI_MAX_BYTES - state->bytes) {
     state->stop_reason = PRODUCT_LPI_STOP_BYTE_BUDGET;
     if (new_sni) record_result (state, sni_id, side);
+    if (product_flow_entry_identify_complete_slow (entry))
+      entry->http.identify_done = 1U;
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
   state->bytes += length;
@@ -359,5 +367,7 @@ product_flow_entry_status_t product_flow_entry_identify (
     state->stop_reason = PRODUCT_LPI_STOP_PACKET_BUDGET;
   else if (state->bytes == PRODUCT_LPI_MAX_BYTES)
     state->stop_reason = PRODUCT_LPI_STOP_BYTE_BUDGET;
+  if (product_flow_entry_identify_complete_slow (entry))
+    entry->http.identify_done = 1U;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }

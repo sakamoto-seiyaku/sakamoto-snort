@@ -310,6 +310,22 @@ find_entry (const product_flow_runtime_t *pool,
   return NO_SLOT;
 }
 
+static uint32_t
+find_entry_hinted (const product_flow_runtime_t *pool,
+                   const product_owner_assignment_t *assignment,
+                   uint32_t hint_slot)
+{
+  if (hint_slot < pool->virgin_next)
+    {
+      const product_flow_entry_t *entry = &pool->slots[hint_slot].entry;
+      if (entry->linked && entry->in_use
+          && entry->canonical_hash == assignment->canonical_hash
+          && key_equal (&entry->key, &assignment->key))
+        return hint_slot;
+    }
+  return find_entry (pool, assignment);
+}
+
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 static void
 prefetch_read (const void *address)
@@ -319,6 +335,46 @@ prefetch_read (const void *address)
 #else
   (void) address;
 #endif
+}
+
+void
+product_flow_runtime_prefetch_bucket (
+  const product_flow_runtime_t *pool, uint64_t canonical_hash)
+{
+  if (!pool || !pool->buckets || !pool->bucket_count)
+    return;
+  prefetch_read (&pool->buckets[bucket_for (pool, canonical_hash)]);
+}
+
+uint32_t
+product_flow_runtime_prefetch_hint_slot (
+  const product_flow_runtime_t *pool, uint64_t canonical_hash)
+{
+  if (!pool || !pool->buckets || !pool->bucket_count)
+    return NO_SLOT;
+  uint32_t slot = pool->buckets[bucket_for (pool, canonical_hash)];
+  if (slot == NO_SLOT || slot >= pool->virgin_next)
+    return NO_SLOT;
+  if (pool->index[slot].canonical_hash != canonical_hash)
+    return NO_SLOT;
+  return slot;
+}
+
+void
+product_flow_runtime_prefetch_slot_state (
+  const product_flow_runtime_t *pool, uint32_t slot)
+{
+  if (!pool || slot >= pool->virgin_next)
+    return;
+  const product_flow_entry_t *entry = &pool->slots[slot].entry;
+  prefetch_read (&entry->incarnation);
+  prefetch_read (&entry->protocol_state);
+  prefetch_read (&entry->policy_revision);
+  if (!entry->http.identify_done)
+    {
+      prefetch_read (&entry->sni.deadline_us);
+      prefetch_read (&entry->lpi.stop_reason);
+    }
 }
 
 void
@@ -349,35 +405,36 @@ product_flow_runtime_prefetch (
        * resolution and incarnation checks to the consuming packet. */
       uint32_t slot = pool->buckets[bucket];
       if (slot != NO_SLOT && assignment->canonical_hash == pool->index[slot].canonical_hash)
-        {
-          const product_flow_entry_t *entry = &pool->slots[slot].entry;
-          prefetch_read (&entry->incarnation);
-          prefetch_read (&entry->protocol_state);
-          prefetch_read (&entry->policy_revision);
-          prefetch_read (&entry->sni.deadline_us);
-          prefetch_read (&entry->lpi.stop_reason);
-        }
+        product_flow_runtime_prefetch_slot_state (pool, slot);
     }
   /* No lookup conclusion escapes this synchronous owner-local call. The
    * consuming packet rechecks the current chain and its own deadline/time. */
 }
 #endif
 
-const product_flow_entry_t *product_flow_entry_current (product_flow_runtime_t *pool,
+const product_flow_entry_t *product_flow_entry_current_hinted (product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, uint64_t generation,
-  uint64_t timestamp_us, uint32_t *current_slot)
+  uint64_t timestamp_us, uint32_t hint_slot, uint32_t *current_slot)
 {
   if (current_slot) *current_slot = NO_SLOT;
   if (!pool || !assignment || !assignment_is_eligible(assignment)
       || !generation || pool->stats.generation != generation
       || assignment->execution_owner != pool->stats.worker_index)
     return NULL;
-  uint32_t slot = find_entry(pool, assignment);
+  uint32_t slot = find_entry_hinted(pool, assignment, hint_slot);
   if (slot == NO_SLOT) return NULL;
   const product_flow_entry_t *entry = &pool->slots[slot].entry;
   if (entry->deadline_us && entry->deadline_us <= timestamp_us) return NULL;
   if (current_slot) *current_slot = slot;
   return entry;
+}
+
+const product_flow_entry_t *product_flow_entry_current (product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, uint64_t generation,
+  uint64_t timestamp_us, uint32_t *current_slot)
+{
+  return product_flow_entry_current_hinted (pool, assignment, generation,
+                                            timestamp_us, NO_SLOT, current_slot);
 }
 
 uint64_t product_flow_entry_current_incarnation (product_flow_runtime_t *pool,
@@ -799,7 +856,8 @@ static product_flow_entry_status_t
 product_flow_entry_observe_impl (
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_flow_entry_packet_t *packet, uint8_t stage_verdict,
-  product_flow_entry_observation_t *observation, uint64_t expected_incarnation)
+  product_flow_entry_observation_t *observation, uint64_t expected_incarnation,
+  uint32_t hint_slot)
 {
   product_flow_entry_t *entry;
 
@@ -851,7 +909,7 @@ product_flow_entry_observe_impl (
           || (protocol == 2 && (!packet->facts->icmp_identity_known
               || packet->facts->icmp_identifier != assignment->key.transport.query.identifier)))
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET;
-  uint32_t slot = find_entry (pool, assignment);
+  uint32_t slot = find_entry_hinted (pool, assignment, hint_slot);
   if (expected_incarnation)
     {
       if (slot == NO_SLOT)
@@ -1054,7 +1112,18 @@ product_flow_entry_observe (
   product_flow_entry_observation_t *observation)
 {
   product_flow_entry_status_t status = product_flow_entry_observe_impl (
-    pool, assignment, packet, stage_verdict, observation, 0);
+    pool, assignment, packet, stage_verdict, observation, 0, NO_SLOT);
+  return finish_observation (observation, status);
+}
+
+product_flow_entry_status_t
+product_flow_entry_observe_hinted (
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  const product_flow_entry_packet_t *packet, uint8_t stage_verdict,
+  uint32_t hint_slot, product_flow_entry_observation_t *observation)
+{
+  product_flow_entry_status_t status = product_flow_entry_observe_impl (
+    pool, assignment, packet, stage_verdict, observation, 0, hint_slot);
   return finish_observation (observation, status);
 }
 
@@ -1066,7 +1135,7 @@ product_flow_entry_observe_existing (
 {
   product_flow_entry_status_t status = product_flow_entry_observe_impl (
     pool, assignment, packet, stage_verdict, observation,
-    expected_incarnation ? expected_incarnation : UINT64_MAX);
+    expected_incarnation ? expected_incarnation : UINT64_MAX, NO_SLOT);
   return finish_observation (observation, status);
 }
 

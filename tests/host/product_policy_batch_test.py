@@ -175,6 +175,7 @@ prefix = r'''
 #include "product_dns_route.h"
 #include "product_root_dns_admission.h"
 #include "product_flow_entry.h"
+#include "product_flow_slab.h"
 #include "product_observation.h"
 #include "product_root_receive_pool.h"
 #include "product_packet_batch.h"
@@ -188,6 +189,9 @@ prefix = r'''
 #define clib_memset memset
 #define clib_memcpy_fast memcpy
 #define clib_max(a,b) ((a) > (b) ? (a) : (b))
+#define clib_min(a,b) ((a) < (b) ? (a) : (b))
+#define CLIB_PREFETCH(p,sz,rw) do { (void)(p); (void)(sz); } while (0)
+#define LOAD 0
 #define clib_atomic_load_acq_n(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define clib_atomic_store_rel_n(p,v) __atomic_store_n((p),(v),__ATOMIC_RELEASE)
 #define clib_atomic_fetch_add_relax(p,v) __atomic_fetch_add((p),(v),__ATOMIC_RELAXED)
@@ -258,6 +262,7 @@ static u32 dns_commit_reply_calls;
 static u32 http_capture_calls;
 static u32 http_restore_calls;
 static u32 obs_observed_calls;
+static u8 controlled_identify_done;
 product_flow_entry_status_t product_flow_runtime_close(
   product_flow_runtime_t *r, uint32_t s, uint64_t g, uint64_t inc, product_flow_end_reason_t reason) {
   (void)r; (void)g; (void)reason;
@@ -486,8 +491,25 @@ static u64 product_packet_event_clock_ns(void) { static u64 clock; return ++cloc
 static void product_batch_prefetch_buffer(vlib_buffer_t **b,u32 index,u32 count,int data) {
   (void)b; (void)index; (void)count; (void)data;
 }
-static void product_batch_flow_prefetch(vlib_main_t *vm,vlib_buffer_t **b,u32 index,u32 count,int phase) {
-  (void)vm; (void)b; (void)index; (void)count; (void)phase;
+static u32 prefetch_bucket_calls, prefetch_hint_calls, prefetch_state_calls;
+static u32 stub_hint_slot_override = UINT32_MAX;
+static int product_buffer_is_flow_end(const vlib_buffer_t *b) { (void)b; return 0; }
+static product_packet_terminal_intent_t product_metadata_terminal_intent(const product_buffer_metadata_t *m) {
+  return (product_packet_terminal_intent_t)((m->state_bits >> 2) & 3U);
+}
+static int product_metadata_span_valid(const product_buffer_metadata_t *m, const vlib_buffer_t *b) {
+  return m->packet_length <= b->current_length;
+}
+void product_flow_runtime_prefetch_bucket(const product_flow_runtime_t *pool, uint64_t canonical_hash) {
+  (void)pool; (void)canonical_hash; prefetch_bucket_calls++;
+}
+uint32_t product_flow_runtime_prefetch_hint_slot(const product_flow_runtime_t *pool, uint64_t canonical_hash) {
+  (void)pool; prefetch_hint_calls++;
+  if (stub_hint_slot_override != UINT32_MAX) return stub_hint_slot_override;
+  return (canonical_hash & 1ULL) ? 0U : SK_FLOW_SLOT_MISS;
+}
+void product_flow_runtime_prefetch_slot_state(const product_flow_runtime_t *pool, uint32_t slot) {
+  (void)pool; (void)slot; prefetch_state_calls++;
 }
 #endif
 static u8 last_stage_verdict;
@@ -530,6 +552,7 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
       .timeout_class=controlled_timeout_class,.flow_origin_device_direction=controlled_origin_dev_dir,
       .http_mode=controlled_http_mode,.http_state=controlled_http_state,.cold=controlled_cold};
     controlled_entry.http.prefix_length=controlled_http_prefix_len;
+    controlled_entry.http.identify_done=controlled_identify_done;
     controlled_entry.key.protocol=controlled_proto;
     out->entry=&controlled_entry;out->slot=controlled_slot;out->created=controlled_created;
     out->tracker.facts.state=controlled_ct_state;
@@ -603,9 +626,10 @@ void product_dns_tcp_bind(product_dns_tcp_owner_t *owner,product_dns_owner_t *re
 static double vlib_time_now(vlib_main_t *vm) { (void)vm; return 0.0; }
 static const product_flow_entry_t *current_lookup_entry;
 static u32 current_lookup_slot;
-const product_flow_entry_t *product_flow_entry_current(product_flow_runtime_t *pool,
-  const product_owner_assignment_t *assignment,uint64_t generation,uint64_t timestamp_us,uint32_t *slot) {
-  (void)pool;(void)assignment;(void)generation;(void)timestamp_us;
+const product_flow_entry_t *product_flow_entry_current_hinted(product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment,uint64_t generation,uint64_t timestamp_us,
+  uint32_t hint_slot,uint32_t *slot) {
+  (void)pool;(void)assignment;(void)generation;(void)timestamp_us;(void)hint_slot;
   if(current_lookup_entry) {
     if(slot) *slot=current_lookup_slot;
     return current_lookup_entry;
@@ -613,14 +637,20 @@ const product_flow_entry_t *product_flow_entry_current(product_flow_runtime_t *p
   if(slot) *slot=UINT32_MAX;
   return NULL;
 }
-static u32 expiry_frame_begins, expiry_frame_ends;
+const product_flow_entry_t *product_flow_entry_current(product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment,uint64_t generation,uint64_t timestamp_us,uint32_t *slot) {
+  return product_flow_entry_current_hinted(pool,assignment,generation,timestamp_us,UINT32_MAX,slot);
+}
+static u32 expiry_frame_begins, expiry_frame_ends, expiry_changed_calls;
 static u32 obs_frame_begins, obs_frame_ends;
+static int obs_active_flag = 1;
 void product_flow_expiry_frame_begin(vlib_main_t *vm) { (void)vm; expiry_frame_begins++; }
 void product_flow_expiry_frame_end(vlib_main_t *vm) { (void)vm; expiry_frame_ends++; }
-void product_flow_expiry_changed(vlib_main_t *vm) {(void)vm;}
+void product_flow_expiry_changed(vlib_main_t *vm) {(void)vm; expiry_changed_calls++;}
 void product_observation_frame_begin(vlib_main_t *vm, u64 frame_mono_us) { (void)vm; (void)frame_mono_us; obs_frame_begins++; }
 void product_observation_frame_end(vlib_main_t *vm) { (void)vm; obs_frame_ends++; }
 u64 product_observation_frame_mono_us(vlib_main_t *vm) { return (u64)(vlib_time_now(vm) * 1000000.0); }
+int product_observation_active(void) { return obs_active_flag; }
 #ifndef ASSERT
 #define ASSERT(x) assert(x)
 #endif
@@ -862,6 +892,34 @@ static void bounded_node(void) {
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==6);
   assert(freed==3 && policy_calls==3 && enqueued==3 && enqueue_calls==1);
   assert(enqueued_indices[0]==100 && enqueued_indices[1]==102 && enqueued_indices[2]==104);
+  assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
+  /* Cut 3c: multi-packet window with active flow_pools[0] drives sk_wave_partition_hits,
+   * bucket/hint/state prefetch, and cleans up policy_worker_hint_slot[0] after each packet. */
+  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
+  prefetch_bucket_calls=0; prefetch_hint_calls=0; prefetch_state_calls=0;
+  stub_hint_slot_override = UINT32_MAX;
+  int dummy_pool_w = 1;
+  product_flow_skimg2_plan_t dummy_plans[4]; memset(dummy_plans, 0, sizeof(dummy_plans));
+  product_packet_graph_main.flow_pools[0] = (product_flow_runtime_t *)&dummy_pool_w;
+  product_packet_graph_main.flow_plans[0] = dummy_plans;
+  product_packet_graph_main.flow_capacity = 4;
+  frame.n_vectors = 6;
+  for(u32 i=0;i<6;++i) {
+    frame.vectors[i]=120+i; buffers[120+i].index=120+i; buffers[120+i].current_length=64;
+    metadata_storage[120+i]=(product_buffer_metadata_t){
+      .generation=7, .assignment_valid=1, .l3_status=PRODUCT_PACKET_L3_COMPLETE,
+      .expected_owner=0, .canonical_hash=(i % 2 == 0) ? 1ULL : 2ULL, .packet_length=64
+    };
+  }
+  assert(product_packet_policy_node(&vm,&node_runtime,&frame)==6);
+  assert(policy_calls==6 && enqueued==6 && enqueue_calls==1);
+  assert(prefetch_bucket_calls==6 && prefetch_hint_calls==6);
+  /* 3 hits all resolve to slot 0 and deduplicate consecutive identical slots -> 1 state prefetch */
+  assert(prefetch_state_calls==1);
+  assert(product_packet_graph_main.policy_worker_hint_slot[0]==0U);
+  product_packet_graph_main.flow_pools[0] = NULL;
+  product_packet_graph_main.flow_plans[0] = NULL;
+  product_packet_graph_main.flow_capacity = 0;
   assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
   /* Every item may take the early stale-generation continue; the final claim
    * still has to be released. The 17th item also exercises a partial window. */
@@ -2740,6 +2798,74 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     product_policy_snapshot_release(g, &snap_drop);
   }
 
+  /* Case 14 (Cut 3c): product_observation_active()==0 skips observation emission,
+   * steady-state plan_hit with identify_done==1 skips redundant expiry_changed(),
+   * and multi-packet window in product_packet_policy_node drives sk_wave_partition_hits. */
+  {
+    product_skimg2_handle_t *h_c3 = build_pre_kind_img(21, 1);
+    assert(h_c3 != NULL);
+    assert(product_skimg2_slot_publish(&g->skimg2_slot, h_c3) == 0);
+    const product_skimg2_handle_t *p_c3 = product_skimg2_window_pin(&g->skimg2_slot, 0);
+    assert(p_c3 != NULL);
+    memset(&controlled_entry, 0, sizeof(controlled_entry));
+    controlled_entry.in_use = 1; controlled_entry.linked = 1;
+    controlled_entry.incarnation = 940; controlled_inc = 940;
+    controlled_entry.origin_is_endpoint_a = 1;
+    controlled_proto = 17; controlled_entry.key.protocol = 17;
+    controlled_entry.lpi.stop_reason = 1;
+    controlled_entry.sni.stop = 1;
+    controlled_entry.http.identify_done = 1;
+    controlled_identify_done = 1;
+    controlled_slot = 5;
+    current_lookup_entry = &controlled_entry;
+    current_lookup_slot = controlled_slot;
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    memset(plan_slots, 0, sizeof(plan_slots));
+    product_packet_lease_t l_c3 = scoped_lease(443, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_c3.assignment.source_is_a = 1;
+    product_packet_graph_policy_evaluation_t ev_c3;
+    /* Pkt 1: miss populates plan, active obs emits, non-plan calls expiry_changed */
+    obs_active_flag = 1;
+    u32 obs0 = obs_observed_calls, exp0 = expiry_changed_calls;
+    memset(&ev_c3, 0, sizeof(ev_c3));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_c3, &ev_c3, 0, p_c3
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(obs_observed_calls == obs0 + 1);
+    assert(expiry_changed_calls == exp0 + 1);
+    /* Pkt 2: steady-state plan HIT with identify_done==1 & obs_active==0 skips BOTH obs and expiry_changed */
+    obs_active_flag = 0;
+    obs0 = obs_observed_calls; exp0 = expiry_changed_calls;
+    u64 ph0 = g->skimg2_plan_hits;
+    memset(&ev_c3, 0, sizeof(ev_c3));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_c3, &ev_c3, 0, p_c3
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(g->skimg2_plan_hits == ph0 + 1);
+    assert(obs_observed_calls == obs0);
+    assert(expiry_changed_calls == exp0);
+    assert(g->policy_worker_hint_slot[0] == 0U);
+    /* Pkt 3: identify_done==0 & lpi/sni incomplete still calls expiry_changed even on plan HIT */
+    controlled_identify_done = 0;
+    controlled_entry.http.identify_done = 0;
+    controlled_entry.lpi.stop_reason = 0;
+    obs_active_flag = 1;
+    obs0 = obs_observed_calls; exp0 = expiry_changed_calls;
+    memset(&ev_c3, 0, sizeof(ev_c3));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_c3, &ev_c3, 0, p_c3
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(obs_observed_calls == obs0 + 1);
+    assert(expiry_changed_calls == exp0 + 1);
+    product_skimg2_window_unpin(&g->skimg2_slot, 0);
+  }
+
   product_skimg2_slot_destroy(&g->skimg2_slot);
   product_policy_snapshot_release(g, &acq);
   current_lookup_entry = NULL; current_lookup_slot = UINT32_MAX;
@@ -2810,6 +2936,7 @@ if __name__ == "__main__":
                             str(ROOT / "src/product/vpp/product_l4_policy.c"),
                             str(ROOT / "src/product/vpp/product_skimg2.c"),
                             str(ROOT / "src/product/vpp/product_resource_scope.c"),
+                            str(ROOT / "src/product/vpp/product_flow_slab.c"),
                             str(ROOT / "src/product/vpp/product_packet.c"), "-o", str(binary)], check=True)
             result = subprocess.run([str(binary)], timeout=10)
             if result.returncode:

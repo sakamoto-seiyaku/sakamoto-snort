@@ -37,33 +37,6 @@ product_batch_terminal_lease (const product_buffer_metadata_t *metadata,
 }
 
 static void
-product_batch_flow_prefetch (vlib_main_t *vm, vlib_buffer_t **buffers,
-  u32 at, u32 count, product_flow_prefetch_stage_t stage)
-{
-  if (at >= count || product_buffer_is_flow_end (buffers[at])) return;
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_buffer_metadata_t metadata;
-  vlib_buffer_t *buffer = buffers[at];
-  product_metadata_load (buffer, &metadata);
-  u16 worker = vlib_get_worker_index (vm->thread_index);
-  if (metadata.generation != graph->generation || !metadata.assignment_valid ||
-      metadata.l3_status != PRODUCT_PACKET_L3_COMPLETE ||
-      metadata.expected_owner != worker ||
-      product_metadata_terminal_intent (&metadata) != PRODUCT_PACKET_INTENT_NONE ||
-      !product_metadata_span_valid (&metadata, buffer))
-    return;
-  product_owner_assignment_t assignment = {
-    .valid = 1, .execution_owner = worker, .canonical_hash = metadata.canonical_hash,
-    .source_is_a = !!(metadata.state_bits & PRODUCT_META_SOURCE_IS_A),
-    .key = { .kind = metadata.key_kind, .query_class = metadata.query_class,
-      .ip_family = metadata.ip_family, .protocol = metadata.protocol },
-  };
-  /* Only the typed tag and supplied hash are needed for a read hint.
-   * The consumer still constructs and verifies the entire canonical key. */
-  product_flow_runtime_prefetch (graph->flow_pools[worker], &assignment, stage);
-}
-
-static void
 product_primary_batch_reject (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
   product_buffer_metadata_t *metadata, product_packet_processing_bypass_reason_t reason)
 {

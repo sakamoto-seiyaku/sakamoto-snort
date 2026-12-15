@@ -19,6 +19,7 @@
 #include "../include/sakamoto_product_observation.h"
 #include "product_flow_tracker.h"
 #include "product_lpi.h"
+#include "product_protocol_catalog.h"
 #include "product_sni.h"
 #include "product_http_target.h"
 #include "product_socks_target.h"
@@ -146,8 +147,9 @@ typedef struct
   uint64_t winner_rule_id, first_seen;
   uint32_t uid, network_context, reason_id;
   struct {
-    uint8_t more : 1;       /* Resume the remainder of this packet after policy. */
-    uint8_t has_denied : 1; /* Re-evaluate the sticky target under the current policy. */
+    uint8_t more : 1;          /* Resume the remainder of this packet after policy. */
+    uint8_t has_denied : 1;    /* Re-evaluate the sticky target under the current policy. */
+    uint8_t identify_done : 1; /* LPI, SNI, and HTTP/SOCKS identification all finished. */
     uint8_t prefix_length;
   } http;
   uint8_t flow_origin_device_direction, syn_started;
@@ -256,6 +258,12 @@ typedef enum
 void product_flow_runtime_prefetch (
   const product_flow_runtime_t *runtime,
   const product_owner_assignment_t *assignment, product_flow_prefetch_stage_t stage);
+void product_flow_runtime_prefetch_bucket (
+  const product_flow_runtime_t *runtime, uint64_t canonical_hash);
+uint32_t product_flow_runtime_prefetch_hint_slot (
+  const product_flow_runtime_t *runtime, uint64_t canonical_hash);
+void product_flow_runtime_prefetch_slot_state (
+  const product_flow_runtime_t *runtime, uint32_t slot);
 #endif
 
 /* One composition callback, not a subscriber list. Called synchronously on
@@ -318,6 +326,17 @@ product_flow_entry_observe (product_flow_runtime_t *pool,
                             uint8_t stage_verdict,
                             product_flow_entry_observation_t *observation);
 
+/* Variant accepting an advisory slot hint (UINT32_MAX = none). The runtime
+ * verifies in_use, linked, canonical_hash and full typed key equality before
+ * accepting the hint, falling back to full hash lookup on any mismatch. */
+product_flow_entry_status_t
+product_flow_entry_observe_hinted (product_flow_runtime_t *pool,
+                                   const product_owner_assignment_t *assignment,
+                                   const product_flow_entry_packet_t *packet,
+                                   uint8_t stage_verdict,
+                                   uint32_t hint_slot,
+                                   product_flow_entry_observation_t *observation);
+
 /* Observe only the exact flow incarnation carried by its HEV return token.
  * A retired transport cannot create or mutate a replacement application flow. */
 product_flow_entry_status_t product_flow_entry_observe_existing (
@@ -336,6 +355,9 @@ uint64_t product_flow_entry_current_incarnation (product_flow_runtime_t *pool,
 const product_flow_entry_t *product_flow_entry_current (product_flow_runtime_t *,
   const product_owner_assignment_t *, uint64_t generation, uint64_t timestamp_us,
   uint32_t *slot);
+const product_flow_entry_t *product_flow_entry_current_hinted (product_flow_runtime_t *,
+  const product_owner_assignment_t *, uint64_t generation, uint64_t timestamp_us,
+  uint32_t hint_slot, uint32_t *slot);
 
 /* Owner-local enrichment of an already admitted incarnation. A policy drop
  * never allocates an entry. A different known UID retires the old flow. */
@@ -359,9 +381,41 @@ void product_flow_cold_release (product_flow_entry_t *);
 product_flow_entry_status_t product_flow_runtime_active_entry (
   product_flow_runtime_t *, uint32_t slot, uint64_t generation,
   uint64_t incarnation, product_flow_entry_t **entry);
+/* Full cold check across LPI/SNI/HTTP; cached into entry->http.identify_done
+ * (in CL 2) once permanently complete so steady-state packets avoid CL 3/4/8. */
+static inline int
+product_flow_entry_identify_complete_slow (const product_flow_entry_t *entry)
+{
+  if (!entry || !entry->lpi.stop_reason || !entry->sni.stop)
+    return 0;
+  if (entry->sni.result)
+    {
+      uint32_t proto_id =
+        entry->key.protocol == 17U ? (entry->sni.dtls ? 1020U : 1004U) : 1003U;
+      if (!(entry->lpi.protocols & product_protocol_bit (proto_id)))
+        return 0;
+    }
+  if (entry->key.protocol != 6U)
+    return 1;
+  return entry->http_mode == PRODUCT_HTTP_NOT_HTTP
+         && entry->http.prefix_length == 0U;
+}
+
+static inline int
+product_flow_entry_is_identify_done (const product_flow_entry_t *entry)
+{
+  if (!entry)
+    return 0;
+  if (entry->http.identify_done)
+    return 1;
+  return product_flow_entry_identify_complete_slow (entry);
+}
+
 /* Zero means the tracker has not installed a heap entry yet. */
 static inline uint64_t product_flow_scheduled_deadline (const product_flow_entry_t *entry)
 {
+  if (entry->http.identify_done)
+    return entry->deadline_us;
   return entry->sni.deadline_us && entry->sni.deadline_us < entry->deadline_us
     ? entry->sni.deadline_us : entry->deadline_us;
 }

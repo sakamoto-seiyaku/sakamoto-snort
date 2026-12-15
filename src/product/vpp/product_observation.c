@@ -434,6 +434,12 @@ product_observation_frame_mono_us (vlib_main_t *vm)
   return (uint64_t) (vlib_time_now (vm) * 1000000.0);
 }
 
+int
+product_observation_active (void)
+{
+  return transport != NULL;
+}
+
 void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *entry,
                                    uint32_t slot,
                                    const product_observation_attribution_t *context) {

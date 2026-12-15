@@ -149,6 +149,11 @@ typedef struct {
   const void *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
   void *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
+  u32 policy_worker_hint_slot[PRODUCT_GRAPH_WORKERS];
+  void *flow_pools[PRODUCT_GRAPH_WORKERS];
+  void *flow_plans[PRODUCT_GRAPH_WORKERS];
+  void *flow_scopes[PRODUCT_GRAPH_WORKERS];
+  u32 flow_capacity;
 } product_packet_graph_main_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
@@ -383,7 +388,17 @@ static void product_policy_frame_flush(product_packet_graph_main_t *g, product_p
 }
 #define product_policy_snapshot_acquire(g,s) (*(s)=1)
 #define product_policy_snapshot_release(g,s) assert(*(s)==1)
-#define product_batch_flow_prefetch(...) ((void)0)
+#define SK_WAVE_MAX_PACKETS 64U
+#define SK_FLOW_SLOT_MISS UINT32_MAX
+typedef void product_flow_runtime_t;
+typedef struct { u8 pad[64]; } product_flow_skimg2_plan_t;
+typedef struct { u8 pad[64]; } product_flow_scope_slot_t;
+static void product_flow_runtime_prefetch_bucket(const void *p, u64 h) { (void)p; (void)h; }
+static u32 product_flow_runtime_prefetch_hint_slot(const void *p, u64 h) { (void)p; (void)h; return SK_FLOW_SLOT_MISS; }
+static void product_flow_runtime_prefetch_slot_state(const void *p, u32 s) { (void)p; (void)s; }
+static int sk_wave_partition_hits(const u32 *slots, u32 n, u16 *hits, u16 *nh, u16 *misses, u16 *nm) {
+  (void)slots; (void)n; (void)hits; (void)misses; if(nh)*nh=0; if(nm)*nm=0; return 0;
+}
 #define product_vpn_uid_resolver_identify(...) 0
 #define product_metadata_trace(...) ((void)0)
 #define product_packet_evidence_source(lease) "capture"

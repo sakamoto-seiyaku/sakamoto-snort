@@ -10,6 +10,7 @@ void product_observation_quiesce (void);
 void product_observation_frame_begin (vlib_main_t *, uint64_t frame_mono_us);
 void product_observation_frame_end (vlib_main_t *);
 uint64_t product_observation_frame_mono_us (vlib_main_t *);
+int product_observation_active (void);
 void product_observation_observed (vlib_main_t *, const product_flow_entry_t *, uint32_t,
                                    const product_observation_attribution_t *);
 void product_observation_blocked (vlib_main_t *, const product_owner_assignment_t *,
