@@ -156,15 +156,16 @@ matches (const expiry_owner_t *owner, const product_flow_entry_t *entry)
      (entry->key.protocol == 1 || entry->key.protocol == 58));
 }
 
-static void
+static int
 refresh (expiry_owner_t *owner, const product_flow_entry_t *entry, u32 slot,
          product_ct_timeout_t timeout, u64 timestamp)
 {
   u64 deadline;
   if (!product_flow_deadline (timeout, timestamp, &deadline))
     clib_panic ("flow expiry received an unsupported timeout class");
+  u64 fast_idle_us = 0;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
-  u64 fast_idle_us = product_flow_debug_fast_idle_override_us (timeout);
+  fast_idle_us = product_flow_debug_fast_idle_override_us (timeout);
   if (fast_idle_us)
     {
       u64 fast_deadline = timestamp > UINT64_MAX - fast_idle_us
@@ -174,9 +175,26 @@ refresh (expiry_owner_t *owner, const product_flow_entry_t *entry, u32 slot,
         deadline = fast_deadline;
     }
 #endif
+  /* Steady-state timer refresh coalescing: avoid per-packet binary-heap sifts
+   * and timerfd re-arms when the timeout class is unchanged and the deadline
+   * only advances by a tiny fraction of the timeout (at most min(1s, T/8)).
+   * Timeout class changes, shortenings, new entries, and fast-idle overrides
+   * always update immediately; expiry never extends past the protocol bound. */
+  if (!fast_idle_us && entry->deadline_us != 0 && entry->heap_position != UINT32_MAX
+      && entry->timeout_class == (u8) timeout && deadline > entry->deadline_us
+      && deadline > timestamp)
+    {
+      u64 duration = deadline - timestamp;
+      u64 coalesce_us = duration >> 3;
+      if (coalesce_us > UINT64_C (1000000))
+        coalesce_us = UINT64_C (1000000);
+      if (deadline - entry->deadline_us < coalesce_us)
+        return 0;
+    }
   if (product_flow_runtime_set_deadline (owner->runtime, slot, owner->generation,
         entry->incarnation, deadline, timeout) != PRODUCT_FLOW_ENTRY_STATUS_OK)
     clib_panic ("flow expiry deadline identity rejected");
+  return 1;
 }
 
 void
@@ -199,7 +217,8 @@ product_flow_expiry_observed (vlib_main_t *vm,
   if (!owner->mode || owner->initialize || !observation ||
       !observation->tracker.refresh_deadline || !matches (owner, observation->entry))
     return;
-  refresh (owner, observation->entry, observation->slot, observation->tracker.timeout, timestamp);
+  if (!refresh (owner, observation->entry, observation->slot, observation->tracker.timeout, timestamp))
+    return;
   if (owner->in_frame)
     owner->schedule_dirty = 1;
   else

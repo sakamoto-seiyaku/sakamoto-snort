@@ -29,7 +29,9 @@ sk_recog_mount (sk_recog_pool_t *pool, uint32_t flow_idx)
     return SK_RECOG_INVALID_FLOW;
   sk_conn_warm_t *flow = &pool->warm[flow_idx];
   if (flow->parser_ref != SK_PARSER_REF_NONE)
-    return SK_RECOG_OK;
+    return (pool->slots && (flow->parser_ref - 1U) < pool->slot_count)
+             ? SK_RECOG_OK
+             : SK_RECOG_INVALID_FLOW;
   uint32_t idx;
   if (pool->free_head != UINT32_MAX)
     {
@@ -71,36 +73,41 @@ sk_recog_retire (sk_recog_pool_t *pool, uint32_t flow_idx)
   return SK_RECOG_OK;
 }
 
-void
+int
 sk_wave_partition_hits (const uint32_t *flow_idx, size_t n,
                         uint16_t *hit_pos, uint16_t *hit_count,
                         uint16_t *miss_pos, uint16_t *miss_count)
 {
+  if (n > SK_WAVE_MAX_PACKETS || (n > 0 && !flow_idx))
+    {
+      if (hit_count)
+        *hit_count = 0;
+      if (miss_count)
+        *miss_count = 0;
+      return -1;
+    }
   uint16_t hc = 0;
   uint16_t mc = 0;
-  if (flow_idx)
+  for (uint16_t i = 0; i < n; ++i)
     {
-      size_t limit = n > SK_WAVE_MAX_PACKETS ? SK_WAVE_MAX_PACKETS : n;
-      for (uint16_t i = 0; i < limit; ++i)
+      if (flow_idx[i] == SK_FLOW_SLOT_MISS)
         {
-          if (flow_idx[i] == SK_FLOW_SLOT_MISS)
-            {
-              if (miss_pos)
-                miss_pos[mc] = i;
-              ++mc;
-            }
-          else
-            {
-              if (hit_pos)
-                hit_pos[hc] = i;
-              ++hc;
-            }
+          if (miss_pos)
+            miss_pos[mc] = i;
+          ++mc;
+        }
+      else
+        {
+          if (hit_pos)
+            hit_pos[hc] = i;
+          ++hc;
         }
     }
   if (hit_count)
     *hit_count = hc;
   if (miss_count)
     *miss_count = mc;
+  return 0;
 }
 
 int

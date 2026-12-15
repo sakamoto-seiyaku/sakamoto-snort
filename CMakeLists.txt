@@ -314,7 +314,7 @@ target_include_directories(sakamoto_product_flow_entry PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/product/vpp"
 )
 target_link_libraries(sakamoto_product_flow_entry PUBLIC sakamoto_svi_ffi sakamoto_quic_crypto)
-target_compile_features(sakamoto_product_flow_entry PRIVATE c_std_11)
+target_compile_features(sakamoto_product_flow_entry PUBLIC c_std_11)
 target_compile_options(sakamoto_product_flow_entry PRIVATE -Wall -Wextra -Werror)
 if(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
   target_compile_definitions(sakamoto_product_flow_entry PUBLIC
@@ -508,9 +508,13 @@ add_executable(sakamoto-product-flow-expiry-test tests/host/product_flow_expiry_
 target_link_libraries(sakamoto-product-flow-expiry-test PRIVATE sakamoto_product_flow_entry)
 target_compile_options(sakamoto-product-flow-expiry-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-flow-expiry-test COMMAND sakamoto-product-flow-expiry-test)
+add_test(NAME sakamoto-product-flow-expiry-coalesce-test
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1
+    python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_flow_expiry_coalesce_test.py")
 
 add_executable(sakamoto-product-flow-slab-test tests/host/product_flow_slab_test.c)
 target_link_libraries(sakamoto-product-flow-slab-test PRIVATE sakamoto_product_flow_entry)
+target_compile_features(sakamoto-product-flow-slab-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-flow-slab-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-flow-slab-test COMMAND sakamoto-product-flow-slab-test)
 add_executable(sakamoto-product-root-receive-pool-test tests/host/product_root_receive_pool_test.c)

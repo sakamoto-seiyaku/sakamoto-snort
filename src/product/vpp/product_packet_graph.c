@@ -4151,24 +4151,6 @@ product_packet_graph_l4_match_evidence_suffix (
   return hash == 0 ? 1 : hash;
 }
 
-static u64
-product_packet_graph_l4_match_evidence_key (
-  const product_packet_lease_t *lease, u64 generation, u64 revision,
-  u64 snapshot_hash, int include_destination_port)
-{
-  product_l4_policy_packet_t packet;
-  u64 hash;
-
-  product_packet_graph_l4_packet_projection (lease, &packet);
-  hash = product_packet_graph_l4_match_evidence_prefix (
-    &packet, product_packet_graph_l4_match_policy_key (generation, revision,
-                                                        snapshot_hash));
-  if (include_destination_port)
-    hash = product_packet_graph_l4_evidence_hash_u16 (
-      hash, packet.destination_port);
-  return product_packet_graph_l4_match_evidence_suffix (&packet, hash);
-}
-
 static void
 product_packet_graph_l4_match_evidence_keys (
   const product_packet_lease_t *lease, u64 policy_key,
@@ -4203,24 +4185,17 @@ product_packet_graph_l4_match_association_remember (
 static int
 product_packet_graph_l4_match_association (
   const product_packet_graph_main_t *graph,
-  const product_packet_lease_t *lease, u64 generation, u64 revision,
-  u64 snapshot_hash)
+  const product_l4_policy_packet_t *packet, u64 policy_key, u64 prefix,
+  u64 probe_key)
 {
-  u64 policy_key;
-  u64 probe_key;
   u64 subject_key;
 
-  policy_key = product_packet_graph_l4_match_policy_key (generation, revision,
-                                                          snapshot_hash);
   if (clib_atomic_load_acq_n (&graph->l4_typed_match_policy_key)
       != policy_key)
     return PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_NONE;
-  probe_key = product_packet_graph_l4_match_evidence_key (
-    lease, generation, revision, snapshot_hash, 1);
-  subject_key = product_packet_graph_l4_match_evidence_key (
-    lease, generation, revision, snapshot_hash, 0);
   if (probe_key == clib_atomic_load_acq_n (&graph->l4_typed_match_probe_key))
     return PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_SAME_PROBE;
+  subject_key = product_packet_graph_l4_match_evidence_suffix (packet, prefix);
   if (subject_key
       == clib_atomic_load_acq_n (&graph->l4_typed_match_subject_key))
     return PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_SAME_SUBJECT;
@@ -4679,16 +4654,25 @@ product_packet_graph_record_l4_view_no_match (
   const product_packet_lease_t *lease)
 {
   int unrelated_no_match;
-  int drop_association;
+  product_l4_policy_packet_t packet;
+  u64 policy_key;
+  u64 prefix;
   u64 evaluation_probe_key;
 
   if (graph == 0 || match == 0 || lease == 0)
     return;
   /* Publish the observation identity before any evidence-preserving early
    * return.  The effective match fields may remain sticky, but consumers
-   * must be able to prove that the latest observed probe was different. */
-  evaluation_probe_key = product_packet_graph_l4_match_evidence_key (
-    lease, generation, revision, snapshot_hash, 1);
+   * must be able to prove that the latest observed probe was different.
+   * Project the packet and hash its common prefix once, reusing them below
+   * so no-match packets never repeat the projection/FNV-1a work three times. */
+  policy_key = product_packet_graph_l4_match_policy_key (
+    generation, revision, snapshot_hash);
+  product_packet_graph_l4_packet_projection (lease, &packet);
+  prefix = product_packet_graph_l4_match_evidence_prefix (&packet, policy_key);
+  evaluation_probe_key = product_packet_graph_l4_match_evidence_suffix (
+    &packet, product_packet_graph_l4_evidence_hash_u16 (
+      prefix, packet.destination_port));
   clib_atomic_store_rel_n (&graph->l4_last_evaluation_probe_key,
                            evaluation_probe_key);
   clib_atomic_fetch_add_relax (&graph->l4_policy_view_no_match_records, 1);
@@ -4737,8 +4721,8 @@ product_packet_graph_record_l4_view_no_match (
       return;
     }
 
-  drop_association = product_packet_graph_l4_match_association (
-    graph, lease, generation, revision, snapshot_hash);
+  int drop_association = product_packet_graph_l4_match_association (
+    graph, &packet, policy_key, prefix, evaluation_probe_key);
   if (drop_association == PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_SAME_PROBE)
     {
       /* A retransmit/no-rule observation for the same completed probe cannot
@@ -6408,6 +6392,20 @@ product_packet_graph_skimg2_enforce_scope_set (
   product_flow_scope_slot_t *fs = have_slot
     ? &graph->flow_scopes[owner][observation->slot] : NULL;
   u64 inc = have_slot ? observation->entry->incarnation : 0;
+
+  if (have_slot && fs->incarnation != inc)
+    {
+      product_packet_graph_skimg2_release_slot_binding (snapshot->skimg2, fs);
+      clib_memset (fs, 0, sizeof (*fs));
+      fs->incarnation = inc;
+    }
+
+  /* Fast-exit before touching the 512 B provisional binding arrays on the
+   * common unscoped steady-state path. */
+  if (!scopes->overflow && scopes->count == 0
+      && (!have_slot || (fs->scope_count == 0 && fs->evicted_count == 0)))
+    return 1;
+
   int is_orig = product_packet_graph_skimg2_is_orig_direction (lease, observation);
 
   u32 sc_count = product_skimg2_scope_count (snapshot->skimg2);
@@ -6421,13 +6419,6 @@ product_packet_graph_skimg2_enforce_scope_set (
   clib_memset (prov_opened, 0, sizeof (prov_opened));
   sk_scope_result_t fail_res = SK_SCOPE_INVALID;
   int fail_is_conn = 0;
-
-  if (have_slot && fs->incarnation != inc)
-    {
-      product_packet_graph_skimg2_release_slot_binding (snapshot->skimg2, fs);
-      clib_memset (fs, 0, sizeof (*fs));
-      fs->incarnation = inc;
-    }
 
   if (scopes->overflow)
     {
@@ -6815,7 +6806,10 @@ product_packet_graph_policy_on_owner (
       tcp.flow_capacity_hit = 0;
       tcp.scope_id_count = 0;
     }
-  if (!http_snap_failed)
+  if (!http_snap_failed
+      && PREDICT_FALSE (lease->facts.protocol == 17
+                        && (lease->facts.destination_port == 53
+                            || lease->facts.source_port == 53)))
     {
       (void) product_packet_graph_dns_prepare (vm, buffer_index, lease,
         &snapshot, &dns_query, &dns_observed);
@@ -7021,7 +7015,10 @@ product_packet_graph_policy_on_owner (
       int allow_for_scope = !scope_rejected
         && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
         && (lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE || flow_cap_bypass);
-      if (allow_for_scope)
+      if (allow_for_scope
+          && (active_scopes > 0 || tcp.scope_overflow || http_scopes.overflow
+              || (have_slot && (fs->incarnation != observation.entry->incarnation
+                                || fs->scope_count > 0 || fs->evicted_count > 0))))
         {
           product_skimg2_packet_scopes_t pkt_scopes = {0};
           if (tcp.complete && tcp.scope_id_count > 0)
@@ -7073,7 +7070,7 @@ product_packet_graph_policy_on_owner (
                    && owner_idx < PRODUCT_GRAPH_WORKERS && graph->flow_pools[owner_idx]
                    && graph->flow_scopes[owner_idx] && lease->assignment.valid)
             {
-              u64 cur_us = (u64) (vlib_time_now (vm) * 1000000.0);
+              u64 cur_us = product_observation_frame_mono_us (vm);
               u32 existing_slot = UINT32_MAX;
               const product_flow_entry_t *existing = product_flow_entry_current (
                 graph->flow_pools[owner_idx], &lease->assignment, snapshot.identity.generation,
@@ -7224,10 +7221,21 @@ product_packet_graph_policy_on_owner (
   if (result == PRODUCT_PACKET_OK && observation.entry
       && !evaluation->terminal_preserved && snapshot.identity.revision)
     {
-      u16 owner_worker = (u16) vlib_get_worker_index (vm->thread_index);
-      product_flow_runtime_t *pool = graph->flow_pools[owner_worker];
-      (void) product_packet_graph_flow_record_decision (
-        pool, observation.entry, evaluation, lease, owner_worker);
+      u8 want_decision = evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP
+        ? PRODUCT_FLOW_ENTRY_DECISION_DROP : PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT;
+      if (!observation.entry->linked
+          || observation.entry->decision != want_decision
+          || observation.entry->winner_rule_id != evaluation->rule_id
+          || observation.entry->reason_id != evaluation->reason_id
+          || observation.entry->policy_generation != evaluation->generation
+          || observation.entry->policy_revision != evaluation->revision
+          || observation.entry->policy_snapshot_hash != evaluation->snapshot_hash)
+        {
+          u16 owner_worker = (u16) vlib_get_worker_index (vm->thread_index);
+          product_flow_runtime_t *pool = graph->flow_pools[owner_worker];
+          (void) product_packet_graph_flow_record_decision (
+            pool, observation.entry, evaluation, lease, owner_worker);
+        }
     }
   int blocked_packet = result == PRODUCT_PACKET_OK && eligible && !post_flow
     && evaluation->matched && evaluation->actual_action == PRODUCT_L4_POLICY_ACTION_DROP

@@ -88,7 +88,6 @@ recorders = (
         ("product_packet_graph_l4_match_policy_key", "static u64"),
         ("product_packet_graph_l4_match_evidence_prefix", "static_always_inline u64"),
         ("product_packet_graph_l4_match_evidence_suffix", "static_always_inline u64"),
-        ("product_packet_graph_l4_match_evidence_key", "static u64"),
         ("product_packet_graph_l4_match_evidence_keys", "static void"),
         ("product_packet_graph_l4_match_association_remember", "static void"),
         ("product_packet_graph_l4_match_association", "static int"),

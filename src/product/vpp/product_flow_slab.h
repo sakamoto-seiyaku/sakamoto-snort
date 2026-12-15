@@ -41,12 +41,12 @@ typedef enum
 
 /* Warm flags layout (32 bits):
  *   bit  0     : origin_is_a (1 = endpoint A originated the flow)
- *   bits 1..2  : http_mode (0=undecided, 1=not_http, 2=active, 3=socks)
+ *   bits 1..2  : http_mode (0=undecided, 1=active, 2=not_http, 3=socks)
  *   bit  3     : http_more (buffered prefix / incremental parse pending)
  *   bit  4     : http_denied (sticky denied target state present in parser_ref)
  *   bit  5     : dns_tcp_root_choice
  *   bit  6     : dns_tcp_vpn_choice
- *   bit  7     : dns_tcp_active
+ *   bit  7     : dns_tcp_decided
  *   bits 8..11 : ct_state (4 bits)
  *   bits 12..15: ct_timeout_class (4 bits)
  *   bits 16..19: verdict / action summary (4 bits)
@@ -61,7 +61,7 @@ enum
   SK_WARM_FLAG_HTTP_DENIED = 1U << 4,
   SK_WARM_FLAG_DNS_TCP_ROOT = 1U << 5,
   SK_WARM_FLAG_DNS_TCP_VPN = 1U << 6,
-  SK_WARM_FLAG_DNS_TCP_ACTIVE = 1U << 7,
+  SK_WARM_FLAG_DNS_TCP_DECIDED = 1U << 7,
   SK_WARM_FLAG_CT_STATE_SHIFT = 8U,
   SK_WARM_FLAG_CT_STATE_MASK = 0xFU << 8,
   SK_WARM_FLAG_CT_TIMEOUT_SHIFT = 12U,
@@ -246,10 +246,12 @@ typedef struct
 
 /* Split a frame's lookup results into valid flow hits and cold misses
  * (SK_FLOW_SLOT_MISS / UINT32_MAX) while preserving relative order in each list.
- * Cold misses must be resolved/merged serially by the owner before wave dispatch. */
-void sk_wave_partition_hits (const uint32_t *flow_idx, size_t n,
-                             uint16_t *hit_pos, uint16_t *hit_count,
-                             uint16_t *miss_pos, uint16_t *miss_count);
+ * Cold misses must be resolved/merged serially by the owner before wave dispatch.
+ * Rejects n > SK_WAVE_MAX_PACKETS or (n > 0 && flow_idx == NULL) by returning -1
+ * and zeroing non-NULL hit_count/miss_count; returns 0 on success. */
+int sk_wave_partition_hits (const uint32_t *flow_idx, size_t n,
+                            uint16_t *hit_pos, uint16_t *hit_count,
+                            uint16_t *miss_pos, uint16_t *miss_count);
 
 /* Schedule validated flow indices into the minimum number of conflict-free waves,
  * preserving strict FIFO packet order per flow. Commit order[offset[w]..offset[w+1])
