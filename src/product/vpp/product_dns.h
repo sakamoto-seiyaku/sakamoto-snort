@@ -159,6 +159,11 @@ void product_dns_transport_bound (product_dns_owner_t *, uint64_t generation,
 void product_dns_inspect_response (const uint8_t *, size_t,
   const product_dns_context_t *, const product_dns_identity_t *,
   product_dns_owner_t *, product_dns_response_t *);
+void product_dns_inspect_response_ex (const uint8_t *, size_t,
+  const product_dns_context_t *, const product_dns_identity_t *,
+  product_dns_owner_t *, product_dns_response_t *, int commit_reply);
+void product_dns_commit_response_reply (product_dns_owner_t *,
+  uint64_t generation, uint64_t query_token, int correlated);
 /* A proxy transport already supplies one exact live request identity. The
  * complete answer still has to match its ID and full Question; this does not
  * consult or guess from the original-path correspondence table. */

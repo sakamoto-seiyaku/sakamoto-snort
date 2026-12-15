@@ -497,9 +497,9 @@ void product_dns_inspect_answer (const uint8_t *wire, size_t length,
   response_names (context, out);
 }
 
-void product_dns_inspect_response (const uint8_t *wire, size_t length,
+void product_dns_inspect_response_ex (const uint8_t *wire, size_t length,
   const product_dns_context_t *context, const product_dns_identity_t *identity,
-  product_dns_owner_t *owner, product_dns_response_t *out)
+  product_dns_owner_t *owner, product_dns_response_t *out, int commit_reply)
 {
   inspect_response_message (wire, length, context, out);
   if (!out || !context || !identity) return;
@@ -538,12 +538,43 @@ void product_dns_inspect_response (const uint8_t *wire, size_t length,
       out->question.caller = r->query.caller;
       out->transport_session = r->identity.transport_session;
       out->underlay_epoch = r->identity.underlay_epoch;
-      r->replied = 1;
-      ++owner->matched;
+      if (commit_reply)
+        {
+          r->replied = 1;
+          ++owner->matched;
+        }
       break;
     }
-  if (out->correlation != PRODUCT_DNS_CORRELATED) ++owner->unmatched;
+  if (commit_reply && out->correlation != PRODUCT_DNS_CORRELATED) ++owner->unmatched;
   response_names (context, out);
+}
+
+void product_dns_inspect_response (const uint8_t *wire, size_t length,
+  const product_dns_context_t *context, const product_dns_identity_t *identity,
+  product_dns_owner_t *owner, product_dns_response_t *out)
+{
+  product_dns_inspect_response_ex (wire, length, context, identity, owner, out, 1);
+}
+
+void product_dns_commit_response_reply (product_dns_owner_t *owner,
+  uint64_t generation, uint64_t query_token, int correlated)
+{
+  if (!owner || !owner->accepting || owner->generation != generation) return;
+  if (!correlated)
+    {
+      ++owner->unmatched;
+      return;
+    }
+  for (unsigned i = 0; i < (unsigned) (sizeof (owner->requests) / sizeof (owner->requests[0])); ++i)
+    {
+      product_dns_request_t *r = &owner->requests[i];
+      if (r->active && r->token == query_token)
+        {
+          r->replied = 1;
+          ++owner->matched;
+          return;
+        }
+    }
 }
 
 product_l4_policy_status_t product_dns_response_match (

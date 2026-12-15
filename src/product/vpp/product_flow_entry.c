@@ -1193,3 +1193,24 @@ int product_flow_entry_select_vpn_dns_tcp(product_flow_runtime_t *pool,uint32_t 
   if(entry->vpn_dns_tcp_decided)return entry->vpn_dns_tcp_taken==!!local;
   entry->vpn_dns_tcp_decided=1;entry->vpn_dns_tcp_taken=!!local;return 1;
 }
+
+product_flow_entry_status_t
+product_flow_entry_restore_tcp_state (
+  product_flow_runtime_t *pool, uint32_t slot, uint64_t generation,
+  uint64_t incarnation, const product_tcp_state_t *saved_tcp,
+  product_ct_timeout_t saved_timeout_class, uint64_t saved_deadline_us)
+{
+  if (!pool || !saved_tcp)
+    return PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT;
+  if (pool->stats.generation != generation)
+    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION;
+  if (slot >= pool->virgin_next)
+    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
+  product_flow_entry_t *entry = &pool->slots[slot].entry;
+  if (!entry->in_use || !entry->linked || entry->incarnation != incarnation
+      || entry->key.protocol != 6)
+    return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
+  entry->protocol_state.tcp = *saved_tcp;
+  return product_flow_runtime_set_deadline (
+    pool, slot, generation, incarnation, saved_deadline_us, saved_timeout_class);
+}

@@ -195,9 +195,13 @@ typedef struct {
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static int skimg2_allow_lease_last = -1;
-static void product_skimg2_slot_set_allow_lease(int *slot, int allow){
+static int skimg2_allow_lease_fail = 0;
+#define PRODUCT_SKIMG_OK 0
+static int product_skimg2_slot_set_allow_lease(int *slot, int allow){
  assert(slot == &product_packet_graph_main.skimg2_slot);
+ if (skimg2_allow_lease_fail) return 1;
  skimg2_allow_lease_last = allow;
+ return PRODUCT_SKIMG_OK;
 }
 static u64 product_packet_batch_stats[3];
 static unsigned calls,flow_end_debt,vpn_mode,policy_ready=1;
@@ -313,6 +317,9 @@ int main(void){
  assert(!product_packet_graph_start_external(&vm,45,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE) && calls==before);
  g->lifecycle_buffers=0;policy_ready=0;
  assert(!product_packet_graph_start_external(&vm,45,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE) && !g->enabled && !g->accepting);
+ policy_ready=1; skimg2_allow_lease_fail=1;
+ assert(!product_packet_graph_start_external(&vm,45,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE) && !g->enabled && !g->accepting);
+ skimg2_allow_lease_fail=0;
  puts("PASS actual startup:Root48/VPN48 credits,actual configure/off reset,32/48 overrides,reserve/exhaust/release settlement,invalid bounds/empty gates,restart resets diagnostics,live debt/invalid adapter/publication failure never report ready");
 }
 '''

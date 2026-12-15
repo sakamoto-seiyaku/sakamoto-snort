@@ -473,6 +473,7 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
     img_group = trusted_dir / "heavy-group-r3.skimg2"
     img_scoped = trusted_dir / "heavy-scoped-r4.skimg2"
     img_scoped_swap = trusted_dir / "heavy-scoped-r5.skimg2"
+    img_scoped_shrink = trusted_dir / "heavy-scoped-r6-shrink.skimg2"
     img_bad = trusted_dir / "tampered.skimg2"
     img_rw = trusted_dir / "writable.skimg2"
     img_outside = untrusted_dir / "outside.skimg2"
@@ -529,11 +530,23 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
         "--scope-burst-bytes", "262144",
         "--scope-max-conns", "2",
     )
+    command(
+        tool, "gen-heavy",
+        "--out", img_scoped_shrink,
+        "--generation", "8001", "--revision", "6",
+        "--rules", str(args.rules), "--domains", str(args.domains),
+        "--ip4", str(args.ip4), "--ip6", str(args.ip6),
+        "--uid", str(uid), "--port", str(PORT),
+        "--scope-rate-bps", "10000000",
+        "--scope-burst-bytes", "262144",
+        "--scope-max-conns", "1",
+    )
     os.chmod(img_allow, 0o444)
     os.chmod(img_deny, 0o444)
     os.chmod(img_group, 0o444)
     os.chmod(img_scoped, 0o444)
     os.chmod(img_scoped_swap, 0o444)
+    os.chmod(img_scoped_shrink, 0o444)
     scoped_hwm_kib = int(parse_kv(out_scoped)["vm_hwm_kib"])
     require(scoped_hwm_kib <= 8192, f"scoped compiler VmHWM > 8 MiB: {scoped_hwm_kib} KiB")
 
@@ -1016,80 +1029,63 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             ss1.close()
             time.sleep(0.15)
             sc4, ss4 = open_scoped_pair(b"SC4")
+
+            # 7b-1c) Cap shrink hot-swap rev=5 (max_conns=2) -> rev=6 (max_conns=1) while sc2 & sc4
+            #        are BOTH open & active: exactly 1 survivor keeps bidirectional traffic, and the
+            #        1 evicted excess flow MUST fail even unscoped reverse (server->client) traffic!
+            rc_sc6, out_sc6 = vppctl(product, "product", "skimg2", "publish", str(img_scoped_shrink))
+            require(rc_sc6 == 0 and "status=ok" in out_sc6 and "scopes=1" in out_sc6,
+                    f"scoped rev=6 shrink publish failed: rc={rc_sc6} out={out_sc6}")
+            time.sleep(0.05)
+            _, show_sc6_pre = vppctl(product, "show", "product", "skimg2")
+            kv_sc6_pre = parse_kv(show_sc6_pre)
+            require(kv_sc6_pre.get("revision") == "6" and kv_sc6_pre.get("scopes") == "1",
+                    f"scoped rev=6 show invalid: {show_sc6_pre}")
+            conn_lim_shrink_before = int(kv_sc6_pre["conn_limited"])
+
+            # Probe reverse (server->client) delivery on BOTH sc2 and sc4 under rev=6 (max_conns=1)
+            def probe_reverse_alive(c_sock: socket.socket, s_sock: socket.socket, tag: bytes) -> bool:
+                c_sock.settimeout(0.35)
+                s_sock.sendall(tag)
+                try:
+                    got = c_sock.recv(len(tag))
+                    return got == tag
+                except socket.timeout:
+                    return False
+
+            sc2_rev_ok = probe_reverse_alive(sc2, ss2, b"REV2")
+            sc4_rev_ok = probe_reverse_alive(sc4, ss4, b"REV4")
+            require((1 if sc2_rev_ok else 0) + (1 if sc4_rev_ok else 0) == 1,
+                    f"cap shrink 2->1 expected exactly 1 reverse-alive survivor, got sc2={sc2_rev_ok} sc4={sc4_rev_ok}")
+
+            # Brand-new connection under rev=6 (max_conns=1, 1 survivor occupying sole slot) MUST be blocked!
+            sc5 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sc5.bind((target_l, 0))
+            sc5.settimeout(0.4)
+            sc5_blocked = False
+            try:
+                sc5.connect((target_r, PORT))
+            except socket.timeout:
+                sc5_blocked = True
+            finally:
+                sc5.close()
+            require(sc5_blocked, "new connection bypassed rev=6 shrunk max_conns=1 cap!")
+            _, show_sc6_post = vppctl(product, "show", "product", "skimg2")
+            conn_lim_shrink_after = int(parse_kv(show_sc6_post)["conn_limited"])
+            require(conn_lim_shrink_after > conn_lim_shrink_before,
+                    f"cap shrink rejection did not increment conn_limited: {conn_lim_shrink_before} -> {conn_lim_shrink_after}")
+
             for sock_x in (sc2, ss2, sc4, ss4):
                 sock_x.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 sock_x.close()
             time.sleep(0.15)
 
-            # 7b-2a) Fixed-IP-length paced UDP byte-envelope probe (unscoped control vs scoped target):
-            #        Measures exact accepted IP bytes against burst (262,144 B) + rate (10,000,000 B/s) * elapsed.
-            def run_udp_envelope(rx: socket.socket, src_ip: str, dst_ip: str,
-                                 pkt_count: int = 5000, payload_len: int = 1200,
-                                 target_rate_bps: float = 25_000_000.0):
-                ip_len = payload_len + 28  # IPv4(20) + UDP(8)
-                rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-                rx.settimeout(0.25)
-                tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-                tx.bind((src_ip, 0))
-                rx_pkts = 0
-                stop_rx = threading.Event()
-                def rx_loop():
-                    nonlocal rx_pkts
-                    while not stop_rx.is_set():
-                        try:
-                            data, _ = rx.recvfrom(4096)
-                            if len(data) == payload_len:
-                                rx_pkts += 1
-                        except socket.timeout:
-                            if stop_rx.is_set():
-                                break
-                t_rx = threading.Thread(target=rx_loop)
-                t_rx.start()
-                payload = b"U" * payload_len
-                t0 = time.monotonic()
-                batch = 20
-                for idx in range(0, pkt_count, batch):
-                    n = min(batch, pkt_count - idx)
-                    for _ in range(n):
-                        tx.sendto(payload, (dst_ip, PORT))
-                    sent_bytes = (idx + n) * ip_len
-                    want_t = t0 + (sent_bytes / target_rate_bps)
-                    now = time.monotonic()
-                    if want_t > now:
-                        time.sleep(want_t - now)
-                elapsed = max(time.monotonic() - t0, 1e-6)
-                time.sleep(0.08)
-                stop_rx.set()
-                t_rx.join(timeout=2.0)
-                tx.close()
-                return rx_pkts, rx_pkts * ip_len, elapsed, pkt_count * ip_len
-
-            # Wait 0.06s so rev=5's empty reload bucket refills to full 262,144 B burst before probing.
+            # 7b-2a) End-to-end TCP stream smoke check (6 MiB SHA-256 integrity under 80 Mbps CAS policing)
+            #        Runs BEFORE the UDP envelope probe so TCP's SO_LINGER RST releases rev=6's max_conns=1 slot
+            #        immediately (whereas a live UDP flow legitimately holds the sole slot for its idle timeout).
             time.sleep(0.06)
-            unscoped_rx_pkts, unscoped_ip_bytes, unscoped_elapsed, unscoped_offered = run_udp_envelope(listeners[1][1], peer_l, peer_r)
-            require(unscoped_ip_bytes >= int(unscoped_offered * 0.85),
-                    f"unscoped UDP control baseline too low: {unscoped_ip_bytes}/{unscoped_offered} B in {unscoped_elapsed:.3f}s")
-
-            _, show_udp_pre = vppctl(product, "show", "product", "skimg2")
-            udp_rl_before = int(parse_kv(show_udp_pre)["rate_limited"])
-            scoped_rx_pkts, scoped_ip_bytes, scoped_elapsed, scoped_offered = run_udp_envelope(listeners[0][1], target_l, target_r)
-            _, show_udp_post = vppctl(product, "show", "product", "skimg2")
-            kv_udp_post = parse_kv(show_udp_post)
-            udp_rl_after = int(kv_udp_post["rate_limited"])
-            udp_rl_delta = udp_rl_after - udp_rl_before
-            expected_max_ip_bytes = 262_144.0 + 10_000_000.0 * scoped_elapsed
-            require(udp_rl_delta > 0,
-                    f"paced scoped UDP probe did not trigger rate_limited: {udp_rl_before} -> {udp_rl_after}")
-            require(int(0.65 * expected_max_ip_bytes) <= scoped_ip_bytes <= int(1.15 * expected_max_ip_bytes),
-                    f"scoped UDP accepted bytes outside physical burst+rate*t envelope: "
-                    f"got={scoped_ip_bytes} B expected_max={expected_max_ip_bytes:.0f} B elapsed={scoped_elapsed:.3f}s")
-            require(scoped_ip_bytes < int(unscoped_ip_bytes * 0.75),
-                    f"scoped UDP not throttled relative to unscoped control: scoped={scoped_ip_bytes} vs unscoped={unscoped_ip_bytes}")
-
-            # 7b-2b) End-to-end TCP stream smoke check (6 MiB SHA-256 integrity under 80 Mbps CAS policing)
-            time.sleep(0.06)
-            rate_lim_before = udp_rl_after
+            _, show_tcp_pre = vppctl(product, "show", "product", "skimg2")
+            rate_lim_before = int(parse_kv(show_tcp_pre)["rate_limited"])
             sr_c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sr_c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
             sr_c.bind((target_l, 0))
@@ -1128,16 +1124,131 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             sr_c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             sr_c.close()
             sr_s.close()
+            time.sleep(0.15)
 
-            _, show_sc2 = vppctl(product, "show", "product", "skimg2")
-            kv_sc2 = parse_kv(show_sc2)
-            rate_lim_after = int(kv_sc2["rate_limited"])
-            scope_errors_total = int(kv_sc2.get("scope_errors", "0"))
+            _, show_tcp_post = vppctl(product, "show", "product", "skimg2")
+            kv_tcp_post = parse_kv(show_tcp_post)
+            rate_lim_after = int(kv_tcp_post["rate_limited"])
             require(rate_lim_after > rate_lim_before,
                     f"80 Mbps scope did not trigger TCP rate_limited: {rate_lim_before} -> {rate_lim_after}")
             require(scoped_rate_mbps <= 95.0,
                     f"80 Mbps TCP smoke exceeded physical ceiling: {scoped_rate_mbps:.2f} Mbps")
+
+            # 7b-2b) Fixed-IP-length paced UDP byte-envelope probe (unscoped control vs scoped target):
+            #        Measures exact accepted IP bytes against burst (262,144 B) + rate (10,000,000 B/s) * elapsed.
+            def run_udp_envelope(rx: socket.socket, src_ip: str, dst_ip: str,
+                                 pkt_count: int = 5000, payload_len: int = 1200,
+                                 target_rate_bps: float = 25_000_000.0):
+                ip_len = payload_len + 28  # IPv4(20) + UDP(8)
+                rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                rx.settimeout(0.25)
+                tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+                tx.bind((src_ip, 0))
+                rx_pkts = 0
+                stop_rx = threading.Event()
+                def rx_loop():
+                    nonlocal rx_pkts
+                    while not stop_rx.is_set():
+                        try:
+                            data, _ = rx.recvfrom(4096)
+                            if len(data) == payload_len:
+                                rx_pkts += 1
+                        except socket.timeout:
+                            if stop_rx.is_set():
+                                break
+                t_rx = threading.Thread(target=rx_loop)
+                t_rx.start()
+                payload = b"U" * payload_len
+                t0 = time.monotonic()
+                batch = 20
+                for idx in range(0, pkt_count, batch):
+                    n = min(batch, pkt_count - idx)
+                    for _ in range(n):
+                        tx.sendto(payload, (dst_ip, PORT))
+                    sent_bytes = (idx + n) * ip_len
+                    want_t = t0 + (sent_bytes / target_rate_bps)
+                    now = time.monotonic()
+                    if want_t > now:
+                        time.sleep(want_t - now)
+                t1 = time.monotonic()
+                elapsed = max(t1 - t0, 1e-6)
+                time.sleep(0.08)
+                stop_rx.set()
+                t_rx.join(timeout=2.0)
+                tx.close()
+                return rx_pkts, rx_pkts * ip_len, elapsed, pkt_count * ip_len, t0, t1
+
+            # Wait 0.06s so rev=6's token bucket refills to full 262,144 B burst after TCP smoke.
+            time.sleep(0.06)
+            unscoped_rx_pkts, unscoped_ip_bytes, unscoped_elapsed, unscoped_offered, _, _ = run_udp_envelope(listeners[1][1], peer_l, peer_r)
+            require(unscoped_rx_pkts == 5000,
+                    f"unscoped UDP control lost datagrams: {unscoped_rx_pkts}/5000 in {unscoped_elapsed:.6f}s")
+
+            _, show_udp_pre = vppctl(product, "show", "product", "skimg2")
+            udp_rl_before = int(parse_kv(show_udp_pre)["rate_limited"])
+            scoped_rx_pkts, scoped_ip_bytes, scoped_elapsed, scoped_offered, udp_t0, udp_t1 = run_udp_envelope(listeners[0][1], target_l, target_r)
+            _, show_udp_post = vppctl(product, "show", "product", "skimg2")
+            kv_udp_post = parse_kv(show_udp_post)
+            udp_rl_after = int(kv_udp_post["rate_limited"])
+            udp_rl_delta = udp_rl_after - udp_rl_before
+            expected_max_ip_bytes = 262_144.0 + 10_000_000.0 * scoped_elapsed
+            require(udp_rl_delta > 0,
+                    f"paced scoped UDP probe did not trigger rate_limited: {udp_rl_before} -> {udp_rl_after}")
+            require(scoped_rx_pkts + udp_rl_delta == 5000,
+                    f"scoped UDP datagram conservation mismatch: rx={scoped_rx_pkts} + rate_limited={udp_rl_delta} != 5000")
+            require(int(0.85 * expected_max_ip_bytes) <= scoped_ip_bytes <= int(1.03 * expected_max_ip_bytes),
+                    f"scoped UDP accepted bytes outside tight [0.85x, 1.03x] burst+rate*t envelope: "
+                    f"got={scoped_ip_bytes} B expected_max={expected_max_ip_bytes:.1f} B elapsed={scoped_elapsed:.6f}s")
+            require(scoped_ip_bytes < int(unscoped_ip_bytes * 0.60),
+                    f"scoped UDP not throttled relative to unscoped control: scoped={scoped_ip_bytes} vs unscoped={unscoped_ip_bytes}")
+
+            # Bonus cross-protocol cap check: the active scoped UDP flow MUST hold rev=6's sole max_conns=1 slot!
+            udp_slot_conn_before = int(kv_udp_post["conn_limited"])
+            sc_udp_cap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sc_udp_cap.bind((target_l, 0))
+            sc_udp_cap.settimeout(0.4)
+            udp_slot_blocked = False
+            try:
+                sc_udp_cap.connect((target_r, PORT))
+            except socket.timeout:
+                udp_slot_blocked = True
+            finally:
+                sc_udp_cap.close()
+            require(udp_slot_blocked, "active scoped UDP flow failed to hold rev=6 max_conns=1 slot!")
+            _, show_sc2 = vppctl(product, "show", "product", "skimg2")
+            kv_sc2 = parse_kv(show_sc2)
+            udp_slot_conn_after = int(kv_sc2["conn_limited"])
+            require(udp_slot_conn_after > udp_slot_conn_before,
+                    f"UDP-occupied max_conns=1 rejection did not increment conn_limited: {udp_slot_conn_before} -> {udp_slot_conn_after}")
+            scope_errors_total = int(kv_sc2.get("scope_errors", "0"))
             require(scope_errors_total == 0, f"unexpected scope_errors during steady-state run: {scope_errors_total}")
+
+            # Save raw rev=4 / rev=5 / rev=6 scoped swap, TCP smoke, and UDP envelope snapshots for auditability
+            (out_dir / "scoped_swap_trace.json").write_text(json.dumps({
+                "run_id": run_id,
+                "git_head": git_head_full,
+                "plugin_sha256": plugin_sha256,
+                "rev4_show": show_sc0.strip(),
+                "rev4_after_cap_show": show_sc1.strip(),
+                "rev5_pre_show": show_sc5_pre.strip(),
+                "rev5_post_show": show_sc5_post.strip(),
+                "rev6_shrink_pre_show": show_sc6_pre.strip(),
+                "rev6_shrink_post_show": show_sc6_post.strip(),
+                "shrink_reverse_alive": {"sc2": sc2_rev_ok, "sc4": sc4_rev_ok},
+                "tcp_pre_show": show_tcp_pre.strip(),
+                "tcp_post_show": show_tcp_post.strip(),
+                "udp_pre_show": show_udp_pre.strip(),
+                "udp_post_show": show_udp_post.strip(),
+                "udp_slot_post_show": show_sc2.strip(),
+                "udp_t0": udp_t0,
+                "udp_t1": udp_t1,
+                "udp_elapsed_exact_s": scoped_elapsed,
+                "udp_expected_max_ip_bytes": expected_max_ip_bytes,
+                "udp_rx_pkts": scoped_rx_pkts,
+                "udp_rate_limited_delta": udp_rl_delta,
+                "udp_holds_max_conns_1_delta": udp_slot_conn_after - udp_slot_conn_before,
+            }, indent=2) + "\n")
 
             # Unscoped peer stream still works cleanly during rev=4 scoped policy
             up_c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1161,9 +1272,9 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             _, show3 = vppctl(product, "show", "product", "skimg2")
             kv3 = parse_kv(show3)
             require(kv3.get("active") == "0" and kv3.get("retired") == "0", f"clear state invalid: {show3}")
-            rc_rb, out_rb = vppctl(product, "product", "skimg2", "publish", str(img_scoped_swap))
+            rc_rb, out_rb = vppctl(product, "product", "skimg2", "publish", str(img_scoped_shrink))
             require("rc=21" in out_rb,
-                    f"post-clear rollback of rev=5 must fail with rc=21 (STALE): rc={rc_rb} out={out_rb}")
+                    f"post-clear rollback of rev=6 must fail with rc=21 (STALE): rc={rc_rb} out={out_rb}")
             # Prove ZERO leaked legacy bank readers by swapping BOTH legacy banks
             # (non-empty -> empty) after multiple SKIMG002 publishes (a leaked reader
             # deadlocks waiting for the retired bank to drain!).
@@ -1299,19 +1410,26 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             "max_conns": 2,
             "conn_limited_delta": conn_lim_after - conn_lim_before,
             "hotswap_conn_limited_delta": conn_lim_swap_after - conn_lim_swap_before,
+            "shrink_cap_2_to_1": {
+                "sc2_reverse_alive": sc2_rev_ok,
+                "sc4_reverse_alive": sc4_rev_ok,
+                "shrink_conn_limited_delta": conn_lim_shrink_after - conn_lim_shrink_before,
+            },
             "rate_bps": 10_000_000,
             "burst_bytes": 262_144,
             "udp_envelope": {
                 "unscoped_rx_pkts": unscoped_rx_pkts,
                 "unscoped_ip_bytes": unscoped_ip_bytes,
                 "unscoped_offered_ip_bytes": unscoped_offered,
-                "unscoped_elapsed_s": round(unscoped_elapsed, 4),
+                "unscoped_elapsed_s": unscoped_elapsed,
                 "scoped_rx_pkts": scoped_rx_pkts,
                 "scoped_ip_bytes": scoped_ip_bytes,
                 "scoped_offered_ip_bytes": scoped_offered,
-                "scoped_elapsed_s": round(scoped_elapsed, 4),
-                "expected_max_ip_bytes": round(expected_max_ip_bytes, 1),
+                "scoped_elapsed_s": scoped_elapsed,
+                "expected_max_ip_bytes": expected_max_ip_bytes,
                 "udp_rate_limited_delta": udp_rl_delta,
+                "datagram_conservation_exact": (scoped_rx_pkts + udp_rl_delta == 5000),
+                "udp_holds_max_conns_1_delta": udp_slot_conn_after - udp_slot_conn_before,
             },
             "tcp_smoke_mbps": round(scoped_rate_mbps, 2),
             "tcp_rate_limited_delta": rate_lim_after - rate_lim_before,
@@ -1352,7 +1470,7 @@ def main() -> int:
     if not args.inside:
         # Remove stale evidence files so a failed run never leaves old PASS artifacts behind!
         out_root = Path(args.out_dir)
-        for stale in ("summary.json", "flows_dom.txt", "swap_window.json"):
+        for stale in ("summary.json", "flows_dom.txt", "swap_window.json", "scoped_swap_trace.json"):
             (out_root / stale).unlink(missing_ok=True)
         run_id = uuid.uuid4().hex
         nonce = secrets.token_hex(16)

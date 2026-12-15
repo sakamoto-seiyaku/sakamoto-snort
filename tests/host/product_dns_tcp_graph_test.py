@@ -653,6 +653,81 @@ static void every_coalesced_malformed_frame_keeps_its_own_normal_identity(void)
     assert(context.complete==(int)mixed && flow_observations==(deny?0:1));
    }
 }
+static product_l4_policy_status_t test_scoped_custom_match(
+ void *ctx,const product_l4_policy_packet_t *packet,const product_dns_response_t *facts,
+ uint8_t stage,product_l4_policy_position_t position,product_l4_policy_match_result_t *match)
+{
+ (void)ctx;(void)packet;(void)facts;(void)stage;(void)position;
+ memset(match,0,sizeof(*match));
+ match->evaluation=PRODUCT_L4_POLICY_EVALUATION_MATCH;
+ match->rule_id=777; match->action=PRODUCT_L4_POLICY_ACTION_ALLOW;
+ match->actual_action=PRODUCT_L4_POLICY_ACTION_ALLOW;
+ match->stage_verdict=PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+ match->skimg2_scope_id=42;
+ return PRODUCT_L4_POLICY_STATUS_OK;
+}
+typedef struct {
+ unsigned calls;
+ product_dns_tcp_event_t last;
+} scope_retransmit_obs_t;
+static void scope_retransmit_observer(void *ctx,const product_dns_tcp_event_t *ev)
+{
+ scope_retransmit_obs_t *o=ctx;
+ o->calls++;
+ o->last=*ev;
+}
+static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation(void)
+{
+ reset(4);
+ flow_present=1; entry.incarnation=88;
+ product_dns_context_t dns={.domains_available=1,.domains=bank.domains,.caller=PRODUCT_DNS_CALLER_PLATFORM_APP};
+ product_packet_graph_l4_packet_projection(&lease,&dns.packet);
+ product_dns_identity_t id={.generation=77,.network_revision=5,.now_us=100,.profile=1,.incarnation=88};
+ product_dns_tcp_owner_t *tcp_owner=&product_packet_graph_main.dns_tcp[0];
+ product_dns_owner_t *req_owner=&product_packet_graph_main.dns_requests[0];
+ /* 1) SYN anchors sequence 1000 -> base=1001 */
+ product_dns_tcp_input_t syn={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
+  .sequence=1000,.flags=2,.token=101,.defer_remember=1};
+ scope_retransmit_obs_t obs={0};
+ product_dns_tcp_process(tcp_owner,req_owner,&syn,scope_retransmit_observer,&obs);
+ assert(obs.calls==0);
+ /* 2) First query frame at seq=1001 with defer_remember=1 -> observer sees scope_id=42 & needs_remember=1,
+  *    and product_dns_remember has NOT been called yet (req_owner->active == 0)! */
+ product_dns_tcp_input_t qin={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
+  .bytes=frame,.copied=sizeof(frame),.length=sizeof(frame),.sequence=1001,.flags=0x18,.token=101,
+  .custom_match=test_scoped_custom_match,.defer_remember=1};
+ product_dns_tcp_process(tcp_owner,req_owner,&qin,scope_retransmit_observer,&obs);
+ assert(obs.calls==1 && obs.last.match.skimg2_scope_id==42 && obs.last.needs_remember==1);
+ assert(obs.last.facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
+ assert(product_dns_owner_active(req_owner,100)==0);
+ /* Simulate SCOPE byte rejection: mark sequence pending instead of remembering! */
+ product_dns_tcp_mark_scope_rejected(tcp_owner,77,88,1,obs.last.sequence);
+ /* 3) Retransmission of exact same seq=1001 MUST NOT become OLD_BYTES; MUST replay scope_id=42! */
+ memset(&obs,0,sizeof(obs));
+ product_dns_tcp_process(tcp_owner,req_owner,&qin,scope_retransmit_observer,&obs);
+ assert(obs.calls==1 && obs.last.match.skimg2_scope_id==42 && obs.last.needs_remember==1);
+ assert(obs.last.facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
+ /* 4) Now SCOPE admits the retransmission: clear pending + commit remember -> response correlates! */
+ product_dns_tcp_clear_scope_rejected(tcp_owner,77,88,1,obs.last.sequence);
+ product_dns_policy_identity_t pol={77,3,123,777};
+ product_dns_correlation_t corr=product_dns_remember(req_owner,&obs.last.facts.question,&id,101,&pol);
+ assert(corr==PRODUCT_DNS_CORRELATED);
+ product_dns_tcp_record_correlation(tcp_owner,77,88,obs.last.message_sequence,corr);
+ assert(product_dns_owner_active(req_owner,100)==1);
+ /* Deferred response inspection (commit_reply=0) correlates WITHOUT mutating req_owner->matched! */
+ static const uint8_t resp_wire[]={0x12,0x34,0x81,0x80,0,1,0,1,0,0,0,0,
+  7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1,
+  0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,198,51,100,9};
+ product_dns_context_t rctx=dns;
+ rctx.packet.direction=1; rctx.packet.source_port=53; rctx.packet.destination_port=40000;
+ memcpy(rctx.packet.source_address,dns.packet.destination_address,16);
+ memcpy(rctx.packet.destination_address,dns.packet.source_address,16);
+ product_dns_response_t resp;
+ product_dns_inspect_response_ex(resp_wire,sizeof(resp_wire),&rctx,&id,req_owner,&resp,0);
+ assert(resp.correlation==PRODUCT_DNS_CORRELATED && req_owner->matched==0);
+ product_dns_commit_response_reply(req_owner,77,resp.query_token,1);
+ assert(req_owner->matched==1);
+}
 int main(void)
 {
  const char *selected=getenv("SAKAMOTO_TCP_GRAPH_CASE");
@@ -662,6 +737,7 @@ int main(void)
  if(selected && !strcmp(selected,"retained-generic")) {
   retained_query_generic_output_rule_cannot_drop_a_current_input_packet();goto cleanup;
  }
+ scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation();
  stale_direct_returns_cannot_change_current_framing_or_reopen_a_closed_flow();
  prebroker_synack_anchors_only_the_exact_selected_tcp_session();
  invalid_prebroker_handshakes_cannot_anchor_current_reverse_bytes();
@@ -704,6 +780,7 @@ with tempfile.TemporaryDirectory(prefix='sakamoto-dns-tcp-graph-') as tmp:
         + function('product_packet_graph_dns_transport_bound', 'void')
         + function('product_packet_graph_dns_record', 'static void')
         + '#define PRODUCT_DNS_TCP_MAX_PACKET_SCOPES 16U\n'
+        + '#define PRODUCT_DNS_TCP_MAX_DEFERRED 16U\n'
         + typedef('product_dns_tcp_deferred_t')
         + typedef('product_dns_tcp_graph_t')
         + function('product_packet_graph_dns_tcp_flow_facts', 'static int')

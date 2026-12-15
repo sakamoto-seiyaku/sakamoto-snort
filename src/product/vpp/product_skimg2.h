@@ -265,12 +265,17 @@ typedef struct {
 } product_skimg2_scope_binding_t;
 
 void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count);
-/* Updates Root CAS (0) vs VPN LEASE (1) mode for future publications AND
- * safely reconfigures any surviving current handle's runtime scope ledger
- * when the mode changes (caller must hold control/quiesce synchronization). */
-void product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease);
+/* Transactionally updates Root CAS (0) vs VPN LEASE (1) mode for future
+ * publications AND reconfigures any surviving current handle when mode changes.
+ * Requires exclusive writer ownership and full worker pin quiescence
+ * (returns PRODUCT_SKIMG2_BUSY if any worker holds a pin, PRODUCT_SKIMG_MEMORY
+ * on allocation failure, leaving previous mode & ledger completely unchanged).
+ * Switching VPN LEASE (1) -> Root CAS (0) resets scopes in place with ZERO
+ * fallible allocations. */
+int product_skimg2_slot_set_allow_lease(product_skimg2_slot_t *slot, int allow_lease);
 /* Resets runtime scope ledgers on any surviving current handle (clearing all
- * connection counters and worker leases under a fresh epoch) at adapter stop/restart. */
+ * connection counters and worker leases under a fresh epoch) at adapter stop/restart.
+ * Requires exclusive writer ownership and full worker pin quiescence. */
 int product_skimg2_slot_reset_scopes(product_skimg2_slot_t *slot);
 /* Monotonic nanoseconds matching the clock used by product_skimg2_slot_publish(). */
 uint64_t product_skimg2_monotonic_ns(void);
@@ -336,6 +341,7 @@ void product_skimg2_scope_release_worker_leases(const product_skimg2_handle_t *h
 #ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
 typedef void (*product_skimg2_inflight_hook_t)(const product_skimg2_handle_t *h, void *ctx);
 void product_skimg2_set_test_inflight_hook(product_skimg2_inflight_hook_t hook, void *ctx);
+void product_skimg2_set_test_retire_hook(product_skimg2_inflight_hook_t hook, void *ctx);
 #endif
 
 typedef struct {

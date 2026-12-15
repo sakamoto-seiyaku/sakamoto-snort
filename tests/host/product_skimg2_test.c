@@ -729,6 +729,7 @@ static uint8_t *build_scoped_skimg2(uint64_t gen, uint64_t rev,
 #ifdef SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS
 typedef struct {
     _Atomic int entered;
+    _Atomic int retire_reached;
     _Atomic int release;
     const product_skimg2_handle_t *target;
 } inflight_gate_t;
@@ -741,6 +742,12 @@ static void test_inflight_pause_hook(const product_skimg2_handle_t *h, void *ctx
         struct timespec ts = { 0, 200000 }; /* 0.2ms */
         nanosleep(&ts, NULL);
     }
+}
+
+static void test_retire_reached_hook(const product_skimg2_handle_t *h, void *ctx) {
+    inflight_gate_t *g = (inflight_gate_t *)ctx;
+    if (!g || h != g->target) return;
+    atomic_store_explicit(&g->retire_reached, 1, memory_order_release);
 }
 
 typedef struct {
@@ -984,13 +991,17 @@ static void test_cut1b2_scope_runtime(void) {
     /* OOB worker_index fails closed with SK_SCOPE_INVALID even in LEASE slot */
     assert(product_skimg2_scope_admit(p3, idx20, 99, T0, 100) == SK_SCOPE_INVALID);
     assert(product_skimg2_scope_handle_allow_lease(p3) == 1);
-    /* 6. Adapter mode switch (VPN LEASE -> Root CAS) on a surviving handle MUST
-     *    re-instantiate its runtime ledger in CAS mode with a fresh epoch & zeroed connections! */
+    /* 6. Adapter mode switch (VPN LEASE -> Root CAS) on a surviving handle MUST:
+     *    - Reject while any worker holds a pin (PRODUCT_SKIMG2_BUSY, preserving LEASE mode!)
+     *    - Once unpinned, reset in place with ZERO fallible allocation under a fresh epoch & zeroed connections! */
     product_skimg2_scope_binding_t lb1 = {0}, lb2 = {0};
     assert(product_skimg2_scope_open(p3, idx10, &lb1) == SK_SCOPE_ALLOW);
     assert(product_skimg2_scope_open(p3, idx10, &lb2) == SK_SCOPE_ALLOW);
+    /* Still pinned -> MUST fail with BUSY and leave mode untouched! */
+    assert(product_skimg2_slot_set_allow_lease(&lslot, 0) == PRODUCT_SKIMG2_BUSY);
+    assert(lslot.allow_scope_lease == 1 && product_skimg2_scope_handle_allow_lease(p3) == 1);
     product_skimg2_window_unpin(&lslot, 0);
-    product_skimg2_slot_set_allow_lease(&lslot, 0); /* switches surviving h3 from LEASE -> CAS! */
+    assert(product_skimg2_slot_set_allow_lease(&lslot, 0) == PRODUCT_SKIMG_OK); /* switches surviving h3 from LEASE -> CAS! */
     const product_skimg2_handle_t *p3_cas = product_skimg2_window_pin(&lslot, 0);
     assert(p3_cas == h3 && product_skimg2_scope_handle_allow_lease(p3_cas) == 0);
     assert(product_skimg2_epoch(p3_cas) == 2); /* fresh epoch invalidates old lb1/lb2 */
@@ -1030,9 +1041,11 @@ static void test_cut1b2_scope_runtime(void) {
 
         inflight_gate_t gate;
         atomic_init(&gate.entered, 0);
+        atomic_init(&gate.retire_reached, 0);
         atomic_init(&gate.release, 0);
         gate.target = pa;
         product_skimg2_set_test_inflight_hook(test_inflight_pause_hook, &gate);
+        product_skimg2_set_test_retire_hook(test_retire_reached_hook, &gate);
 
         worker_admit_args_t wargs = { &dslot, pa, idx10, T0, SK_SCOPE_INVALID };
         pthread_t wt, ct;
@@ -1046,8 +1059,13 @@ static void test_cut1b2_scope_runtime(void) {
         atomic_init(&cargs.done, 0);
         assert(pthread_create(&ct, NULL, ctrl_op_thread, &cargs) == 0);
 
-        /* Control thread MUST still be blocked waiting for the in-flight worker! */
-        struct timespec hold = { 0, 15000000 }; /* 15 ms */
+        /* Deterministically wait until the control thread has executed CLOSED retirement
+         * and entered the drain loop; THEN verify it cannot finish while worker is held! */
+        while (!atomic_load_explicit(&gate.retire_reached, memory_order_acquire)) {
+            struct timespec ts = { 0, 200000 };
+            nanosleep(&ts, NULL);
+        }
+        struct timespec hold = { 0, 10000000 }; /* 10 ms */
         nanosleep(&hold, NULL);
         assert(atomic_load_explicit(&cargs.done, memory_order_acquire) == 0);
 
@@ -1056,6 +1074,7 @@ static void test_cut1b2_scope_runtime(void) {
         assert(pthread_join(wt, NULL) == 0);
         assert(pthread_join(ct, NULL) == 0);
         product_skimg2_set_test_inflight_hook(NULL, NULL);
+        product_skimg2_set_test_retire_hook(NULL, NULL);
         assert(wargs.res == SK_SCOPE_ALLOW);
         assert(cargs.rc == PRODUCT_SKIMG_OK);
         /* Subsequent calls on retired pa MUST immediately return SK_SCOPE_RETIRED */

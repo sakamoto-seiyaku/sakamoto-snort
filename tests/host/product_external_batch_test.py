@@ -113,9 +113,11 @@ typedef struct {
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static int skimg2_allow_lease_last = -1;
-static void product_skimg2_slot_set_allow_lease(int *slot, int allow) {
+#define PRODUCT_SKIMG_OK 0
+static int product_skimg2_slot_set_allow_lease(int *slot, int allow) {
   assert(slot == &product_packet_graph_main.skimg2_slot);
   skimg2_allow_lease_last = allow;
+  return PRODUCT_SKIMG_OK;
 }
 #if TEST_BATCH
 static u8 product_window_credit_enabled(product_adapter_obligation_kind_t kind) {

@@ -423,6 +423,13 @@ int product_flow_entry_select_vpn_dns_tcp(product_flow_runtime_t *, uint32_t slo
   uint64_t generation, uint64_t incarnation, int local);
 int product_flow_entry_take_root_dns_tcp(product_flow_runtime_t *, uint32_t slot,
   uint64_t generation, uint64_t incarnation);
+/* Rolls back a TCP CT state/deadline mutation when a FIN/RST packet is dropped
+ * after observation (e.g. by SKIMG002 byte policing), keeping CT and expiry
+ * strictly consistent with admitted packets. */
+product_flow_entry_status_t product_flow_entry_restore_tcp_state (
+  product_flow_runtime_t *pool, uint32_t slot, uint64_t generation,
+  uint64_t incarnation, const product_tcp_state_t *saved_tcp,
+  product_ct_timeout_t saved_timeout_class, uint64_t saved_deadline_us);
 
 /* Cache only the decision from this packet's acquired snapshot. */
 product_flow_entry_status_t

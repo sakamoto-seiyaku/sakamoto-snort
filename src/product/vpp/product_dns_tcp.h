@@ -52,6 +52,7 @@ typedef struct {
   product_l4_policy_status_t status;
   uint64_t message_sequence;
   uint32_t sequence;
+  uint32_t frame_length;
   uint8_t stage, continuation, needs_remember;
   product_dns_identity_t remember_identity;
   const uint8_t *wire; /* this message's DNS bytes, borrowed for the observer call only */
@@ -82,4 +83,8 @@ void product_dns_tcp_process (product_dns_tcp_owner_t *, product_dns_owner_t *,
 void product_dns_tcp_record_correlation (product_dns_tcp_owner_t *,
   uint64_t generation, uint64_t incarnation, uint64_t message_sequence,
   product_dns_correlation_t correlation);
+void product_dns_tcp_mark_scope_rejected (product_dns_tcp_owner_t *,
+  uint64_t generation, uint64_t incarnation, uint8_t stage, uint32_t sequence);
+void product_dns_tcp_clear_scope_rejected (product_dns_tcp_owner_t *,
+  uint64_t generation, uint64_t incarnation, uint8_t stage, uint32_t sequence);
 #endif
