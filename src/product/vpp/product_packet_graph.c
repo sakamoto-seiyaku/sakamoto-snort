@@ -2974,7 +2974,9 @@ VLIB_NODE_FN (product_packet_terminal_node)
 #if defined(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
       int ordinary_fast = !metadata.fragment_bundle_count
                           && !(metadata.state_bits & PRODUCT_META_TRACE)
-                          && !(metadata.state_bits & PRODUCT_META_SETTLED);
+                          && !(metadata.state_bits & PRODUCT_META_SETTLED)
+                          && (product_metadata_terminal_intent (&metadata) != PRODUCT_PACKET_INTENT_NONE
+                              || (metadata.state_bits & PRODUCT_META_POLICY_READY));
       product_buffer_platform_metadata_t completion_metadata;
       u8 term_intent, term_drop_reason, term_bypass_reason;
       u8 term_ip_family, term_protocol, term_l3_status, term_l4_status;
@@ -3165,7 +3167,7 @@ VLIB_NODE_FN (product_packet_terminal_node)
         }
       clib_atomic_fetch_add_relax (&graph->lifecycle_completion_frames, 1);
       clib_atomic_fetch_add_relax (&graph->lifecycle_terminal_intents, 1);
-      if (completion.flags & PRODUCT_COMPLETION_TRACE)
+      if (!ordinary_fast && (completion.flags & PRODUCT_COMPLETION_TRACE))
         fprintf (stderr, "s204 event=completion_publish source=%s node=%u thread=%u buffer=%u token=%llu generation=%llu packet=%u lane=%u intent=%u frame_bytes=%u frames=%u\n",
           product_packet_evidence_source (&lease), node->node_index, vm->thread_index,
           buffer_index, (unsigned long long) completion.obligation.token,
@@ -3179,12 +3181,7 @@ VLIB_NODE_FN (product_packet_terminal_node)
         product_terminal_completion (vm, node, buffer_index, &completion);
       continue;
 #else
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      if (!metadata.fragment_bundle_count && !(metadata.state_bits & PRODUCT_META_TRACE))
-        product_batch_terminal_lease (&metadata, buffer, &lease);
-      else
-#endif
-        product_lease_from_metadata (&metadata, buffer, &lease);
+      product_lease_from_metadata (&metadata, buffer, &lease);
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (!product_fixture_index_from_obligation (
             metadata.origin_obligation_id, &fixture_index))
@@ -3483,15 +3480,21 @@ product_origin_reclaim_flush (vlib_main_t *vm, product_origin_reclaim_t *batch)
   product_root_nfqueue_complete_batch_from_graph (vm, batch->indices,
     batch->completion, batch->count, root_returned);
   for (u32 i = 0; i < batch->count; ++i)
-    if (batch->completion[i].obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
-      batch->free_native[i] = !root_returned[i];
-#endif
+    {
+      if (batch->completion[i].obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
+        batch->free_native[i] = !root_returned[i];
+      if (batch->free_native[i])
+        native[n_native++] = batch->indices[i];
+    }
+#else
   for (u32 i = 0; i < batch->count; ++i)
     if (batch->free_native[i]) native[n_native++] = batch->indices[i];
+#endif
   if (graph->adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN)
     product_vpn_tun_flush_approved (vm, batch->indices, batch->completion,
                                     batch->valid_tun, batch->count);
   if (n_native) vlib_buffer_free (vm, native, n_native);
+  u32 any_trace = 0;
   for (u32 i = 0; i < batch->count; ++i)
     {
       const product_packet_completion_frame_t *completion = &batch->completion[i];
@@ -3500,6 +3503,7 @@ product_origin_reclaim_flush (vlib_main_t *vm, product_origin_reclaim_t *batch)
       if (completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY)
         product_root_dns_reply_freed (vm, batch->indices[i], completion);
       settlements += !(completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE);
+      any_trace |= completion->flags & PRODUCT_COMPLETION_TRACE;
     }
   /* Root loans were returned by their identity operation; only other carriers
    * entered native[]. Debt follows actual pool/native return in either case. */
@@ -3508,20 +3512,21 @@ product_origin_reclaim_flush (vlib_main_t *vm, product_origin_reclaim_t *batch)
   clib_atomic_fetch_sub_relax (&graph->lifecycle_obligations, settlements);
   clib_atomic_fetch_add_relax (&graph->lifecycle_settlements, settlements);
   clib_atomic_fetch_add_relax (&graph->lifecycle_returns, settlements);
-  for (u32 i = 0; i < batch->count; ++i)
-    {
-      const product_packet_completion_frame_t *completion = &batch->completion[i];
-      if (completion->flags & PRODUCT_COMPLETION_TRACE)
-        fprintf (stderr, "s203 event=buffer_free source=%s thread=%u buffer=%u obligation=%llu buffer_debt=%u obligation_debt=%u completion_frames=%u\n",
-          (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE) ? "COMPLETION_REPLAY" :
-          completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_GRAPH_INJECTED ? "GRAPH_INJECTED" :
-          completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? "TUN_CAPTURED" :
-          completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY ? "ROOT_DNS_RETURN" : "NFQ_CAPTURED",
-          vm->thread_index, batch->indices[i], (unsigned long long) completion->obligation.token,
-          clib_atomic_load_acq_n (&graph->lifecycle_buffers),
-          clib_atomic_load_acq_n (&graph->lifecycle_obligations),
-          clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
-    }
+  if (PREDICT_FALSE (any_trace))
+    for (u32 i = 0; i < batch->count; ++i)
+      {
+        const product_packet_completion_frame_t *completion = &batch->completion[i];
+        if (completion->flags & PRODUCT_COMPLETION_TRACE)
+          fprintf (stderr, "s203 event=buffer_free source=%s thread=%u buffer=%u obligation=%llu buffer_debt=%u obligation_debt=%u completion_frames=%u\n",
+            (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE) ? "COMPLETION_REPLAY" :
+            completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_GRAPH_INJECTED ? "GRAPH_INJECTED" :
+            completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? "TUN_CAPTURED" :
+            completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY ? "ROOT_DNS_RETURN" : "NFQ_CAPTURED",
+            vm->thread_index, batch->indices[i], (unsigned long long) completion->obligation.token,
+            clib_atomic_load_acq_n (&graph->lifecycle_buffers),
+            clib_atomic_load_acq_n (&graph->lifecycle_obligations),
+            clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
+      }
   batch->count = batch->return_count = 0;
 }
 #endif
@@ -3541,7 +3546,6 @@ VLIB_NODE_FN (product_packet_origin_completion_node)
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
       u32 bi = from[i];
-      product_packet_completion_frame_t completion;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       u32 window_at = i % PRODUCT_PACKET_BATCH_SIZE;
       u32 window_count = clib_min (PRODUCT_PACKET_BATCH_SIZE,
@@ -3555,89 +3559,102 @@ VLIB_NODE_FN (product_packet_origin_completion_node)
           clib_memcpy_fast (&future, buffers[window_at + 2]->opaque2, sizeof (future));
           product_root_nfqueue_prefetch_completion (vm, &future);
         }
-      clib_memcpy_fast (&completion, buffers[window_at]->opaque2, sizeof (completion));
+      u32 at = reclaim.count;
+      product_packet_completion_frame_t *cp = &reclaim.completion[at];
+      clib_memcpy_fast (cp, buffers[window_at]->opaque2, sizeof (*cp));
 #else
-      clib_memcpy_fast (&completion, vlib_get_buffer (vm, bi)->opaque2, sizeof (completion));
+      product_packet_completion_frame_t completion_val;
+      product_packet_completion_frame_t *cp = &completion_val;
+      clib_memcpy_fast (cp, vlib_get_buffer (vm, bi)->opaque2, sizeof (*cp));
 #endif
-      const char *source = (completion.flags & PRODUCT_COMPLETION_REPLAY_PROBE)
-        ? "COMPLETION_REPLAY" : completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_GRAPH_INJECTED
-        ? "GRAPH_INJECTED" : completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN
-        ? "TUN_CAPTURED" : completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY
-        ? "ROOT_DNS_RETURN" : "NFQ_CAPTURED";
-      if (completion.flags & PRODUCT_COMPLETION_TRACE)
-        fprintf (stderr, "s204 event=completion_consume source=%s node=%u thread=%u buffer=%u token=%llu generation=%llu packet=%u lane=%u producer_thread=%u intent=%u mono_ns=%llu\n",
-          source, node->node_index, vm->thread_index, bi,
-          (unsigned long long) completion.obligation.token,
-          (unsigned long long) completion.obligation.queue_generation,
-          completion.obligation.packet_id, completion.obligation.origin_lane,
-          completion.producer_thread, completion.terminal_intent,
-          (unsigned long long) product_packet_event_clock_ns ());
+      if (PREDICT_FALSE (cp->flags & PRODUCT_COMPLETION_TRACE))
+        {
+          const char *source = (cp->flags & PRODUCT_COMPLETION_REPLAY_PROBE)
+            ? "COMPLETION_REPLAY" : cp->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_GRAPH_INJECTED
+            ? "GRAPH_INJECTED" : cp->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN
+            ? "TUN_CAPTURED" : cp->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY
+            ? "ROOT_DNS_RETURN" : "NFQ_CAPTURED";
+          fprintf (stderr, "s204 event=completion_consume source=%s node=%u thread=%u buffer=%u token=%llu generation=%llu packet=%u lane=%u producer_thread=%u intent=%u mono_ns=%llu\n",
+            source, node->node_index, vm->thread_index, bi,
+            (unsigned long long) cp->obligation.token,
+            (unsigned long long) cp->obligation.queue_generation,
+            cp->obligation.packet_id, cp->obligation.origin_lane,
+            cp->producer_thread, cp->terminal_intent,
+            (unsigned long long) product_packet_event_clock_ns ());
+        }
       /* Immutable AdapterObligation selects its native endpoint. No mutable
        * process-wide callback can redirect another adapter's completion. */
       int valid_tun_completion = 0;
       int root_buffer_returned = 0;
-      product_fragment_origin_check (vm, bi, &completion);
-      switch (completion.obligation.kind)
+      if (PREDICT_FALSE (cp->flags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
+        product_fragment_origin_check (vm, bi, cp);
+      switch (cp->obligation.kind)
         {
         case PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE:
 #ifdef SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT
           /* Kept in this origin window until its independent verdict completes. */
           root_buffer_returned = 1;
 #else
-          root_buffer_returned = product_root_nfqueue_complete_from_graph (vm, bi, &completion);
+          root_buffer_returned = product_root_nfqueue_complete_from_graph (vm, bi, cp);
 #endif
           break;
         case PRODUCT_ADAPTER_OBLIGATION_VPN_TUN:
-          valid_tun_completion = product_vpn_tun_complete_from_graph (vm, bi, &completion);
+          valid_tun_completion = product_vpn_tun_complete_from_graph (vm, bi, cp);
           break;
         case PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY:
-          product_root_dns_reply_complete (vm, bi, &completion);
+          product_root_dns_reply_complete (vm, bi, cp);
           break;
         default:
           break; /* GRAPH_INJECTED owns no native adapter operation. */
         }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      u32 at = reclaim.count++;
+      reclaim.count = at + 1;
       reclaim.indices[at] = bi;
-      reclaim.completion[at] = completion;
       reclaim.free_native[at] = !root_buffer_returned;
       reclaim.valid_tun[at] = valid_tun_completion;
       /* Sample every 16 returns, even with interleaved originals. Under
        * pressure free the completed prefix before doing more TUN writes. */
       enum { return_window = PRODUCT_PACKET_BATCH_SIZE / 4 };
-      int returned = valid_tun_completion && completion.obligation.packet_id;
+      int returned = valid_tun_completion && cp->obligation.packet_id;
       if (returned) ++reclaim.return_count;
       if (reclaim.count == PRODUCT_PACKET_BATCH_SIZE ||
           (returned && reclaim.return_count % return_window == 0 &&
-           product_vpn_tun_return_peek (completion.obligation.packet_id - 1,
-                                        completion.obligation.queue_generation) < return_window))
+           product_vpn_tun_return_peek (cp->obligation.packet_id - 1,
+                                        cp->obligation.queue_generation) < return_window))
         product_origin_reclaim_flush (vm, &reclaim);
 #else
       if (valid_tun_completion == PRODUCT_TUN_DEFERRED_WRITE)
         {
           u8 valid = valid_tun_completion;
-          product_vpn_tun_flush_approved (vm, &bi, &completion, &valid, 1);
+          product_vpn_tun_flush_approved (vm, &bi, cp, &valid, 1);
         }
       if (!root_buffer_returned)
         vlib_buffer_free (vm, &bi, 1);
       if (valid_tun_completion)
-        product_vpn_tun_return_freed(vm, bi, &completion);
-      if (completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY)
-        product_root_dns_reply_freed(vm, bi, &completion);
+        product_vpn_tun_return_freed(vm, bi, cp);
+      if (cp->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY)
+        product_root_dns_reply_freed(vm, bi, cp);
       clib_atomic_fetch_sub_relax (&graph->lifecycle_buffers, 1);
       clib_atomic_fetch_sub_relax (&graph->lifecycle_completion_frames, 1);
-      if (!(completion.flags & PRODUCT_COMPLETION_REPLAY_PROBE))
+      if (!(cp->flags & PRODUCT_COMPLETION_REPLAY_PROBE))
         {
           clib_atomic_fetch_sub_relax (&graph->lifecycle_obligations, 1);
           clib_atomic_fetch_add_relax (&graph->lifecycle_settlements, 1);
           clib_atomic_fetch_add_relax (&graph->lifecycle_returns, 1);
         }
-      if (completion.flags & PRODUCT_COMPLETION_TRACE)
-        fprintf (stderr, "s203 event=buffer_free source=%s thread=%u buffer=%u obligation=%llu buffer_debt=%u obligation_debt=%u completion_frames=%u\n",
-          source, vm->thread_index, bi, (unsigned long long) completion.obligation.token,
-          clib_atomic_load_acq_n (&graph->lifecycle_buffers),
-          clib_atomic_load_acq_n (&graph->lifecycle_obligations),
-          clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
+      if (PREDICT_FALSE (cp->flags & PRODUCT_COMPLETION_TRACE))
+        {
+          const char *source = (cp->flags & PRODUCT_COMPLETION_REPLAY_PROBE)
+            ? "COMPLETION_REPLAY" : cp->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_GRAPH_INJECTED
+            ? "GRAPH_INJECTED" : cp->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN
+            ? "TUN_CAPTURED" : cp->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY
+            ? "ROOT_DNS_RETURN" : "NFQ_CAPTURED";
+          fprintf (stderr, "s203 event=buffer_free source=%s thread=%u buffer=%u obligation=%llu buffer_debt=%u obligation_debt=%u completion_frames=%u\n",
+            source, vm->thread_index, bi, (unsigned long long) cp->obligation.token,
+            clib_atomic_load_acq_n (&graph->lifecycle_buffers),
+            clib_atomic_load_acq_n (&graph->lifecycle_obligations),
+            clib_atomic_load_acq_n (&graph->lifecycle_completion_frames));
+        }
 #endif
     }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT

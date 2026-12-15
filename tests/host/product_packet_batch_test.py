@@ -372,7 +372,7 @@ static product_completion_return_queue_t product_completion_returns[PRODUCT_GRAP
 primary_helpers = "\n".join(function(admit, name) for name in (
     "product_primary_batch_reject", "product_primary_batch_rollback", "product_primary_batch_publish",
     "product_primary_batch_stage", "product_primary_batch_flush", "product_primary_batch_append",
-    "product_admit_prepare_window", "product_batch_terminal_lease"))
+    "product_admit_prepare_window"))
 primary_helpers += function(graph, "product_packet_graph_retry_admit")
 primary_helpers += adapter[adapter.index("VLIB_NODE_FN(product_vpn_tun_credit_node)"):
                            adapter.index("VLIB_REGISTER_NODE(product_vpn_tun_credit_node)")]
@@ -1522,7 +1522,7 @@ static void staged_tcp_roundtrip(void) {
   assert(product_lease_from_metadata(&meta,b,&restored));
   assert(!memcmp(&restored.facts,&prepared.lease.facts,sizeof(restored.facts)));
   assert(product_packet_slice(b,&restored.platform,60,65152)[65151]==0x7d);
-  product_batch_terminal_lease(&meta,b,&restored);
+  assert(product_metadata_span_valid(&meta,b));
   assert(restored.facts.packet_length==sizeof(wire) && !restored.runtime_drop_reason);
   meta.packet_length++;
   assert(!product_lease_from_metadata(&meta,b,&restored));

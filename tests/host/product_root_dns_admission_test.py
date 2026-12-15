@@ -279,6 +279,69 @@ int main(void) {
 #if !LEGACY_SOURCE
  check_outcome(PRODUCT_VERDICT_OUTCOME_UNKNOWN,PRODUCT_DNS_DELIVERY_OUTCOME_UNKNOWN);
  check_outcome(PRODUCT_VERDICT_FAILED_DEFINITE,PRODUCT_DNS_DELIVERY_WRITE_FAILED);
+ /* Differential matrix: product_root_dns_admission_classify(buf, len, NULL) == (buf, len, &facts) */
+ {
+  product_root_dns_admission_facts_t f;
+  assert(product_root_dns_admission_classify(NULL, 0, NULL) == product_root_dns_admission_classify(NULL, 0, &f));
+  u8 non_ip[24] = {0x35};
+  assert(product_root_dns_admission_classify(non_ip, 0, NULL) == product_root_dns_admission_classify(non_ip, 0, &f));
+  assert(product_root_dns_admission_classify(non_ip, sizeof(non_ip), NULL) == product_root_dns_admission_classify(non_ip, sizeof(non_ip), &f));
+  /* IPv4: short (<20), bad IHL (<5), fragment, truncated L4, ICMP, UDP:53 query, UDP:53 QR=1, UDP:53 short (<12), UDP:443, TCP:53, TCP:443 */
+  u8 v4_udp53[48] = {0x45}; v4_udp53[3]=48; v4_udp53[9]=17; v4_udp53[16]=8; v4_udp53[19]=8;
+  v4_udp53[20]=0x9c; v4_udp53[21]=0x40; v4_udp53[23]=53; v4_udp53[25]=28; v4_udp53[28]=0xab; v4_udp53[29]=0xcd; v4_udp53[30]=0x01;
+  assert(product_root_dns_admission_classify(v4_udp53, 12, NULL) == PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE);
+  assert(product_root_dns_admission_classify(v4_udp53, 12, NULL) == product_root_dns_admission_classify(v4_udp53, 12, &f));
+  assert(product_root_dns_admission_classify(v4_udp53, 22, NULL) == PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE);
+  assert(product_root_dns_admission_classify(v4_udp53, 22, NULL) == product_root_dns_admission_classify(v4_udp53, 22, &f));
+  assert(product_root_dns_admission_classify(v4_udp53, 28, NULL) == PRODUCT_ROOT_DNS_ADMISSION_QUERY);
+  assert(product_root_dns_admission_classify(v4_udp53, 28, NULL) == product_root_dns_admission_classify(v4_udp53, 28, &f));
+  assert(product_root_dns_admission_classify(v4_udp53, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_QUERY);
+  assert(product_root_dns_admission_classify(v4_udp53, 48, NULL) == product_root_dns_admission_classify(v4_udp53, 48, &f));
+  assert(f.family == 4 && f.protocol == 17 && f.resolver_port == 53 && f.id == 0xabcd && f.dns_header_present);
+  u8 v4_qr1[48]; memcpy(v4_qr1, v4_udp53, sizeof(v4_qr1)); v4_qr1[30] |= 0x80;
+  assert(product_root_dns_admission_classify(v4_qr1, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_NON_DNS);
+  assert(product_root_dns_admission_classify(v4_qr1, 48, NULL) == product_root_dns_admission_classify(v4_qr1, 48, &f));
+  u8 v4_bad_ihl[48]; memcpy(v4_bad_ihl, v4_udp53, sizeof(v4_bad_ihl)); v4_bad_ihl[0] = 0x43;
+  assert(product_root_dns_admission_classify(v4_bad_ihl, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_NON_DNS);
+  assert(product_root_dns_admission_classify(v4_bad_ihl, 48, NULL) == product_root_dns_admission_classify(v4_bad_ihl, 48, &f));
+  u8 v4_long_ihl[48]; memcpy(v4_long_ihl, v4_udp53, sizeof(v4_long_ihl)); v4_long_ihl[0] = 0x4f;
+  assert(product_root_dns_admission_classify(v4_long_ihl, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE);
+  assert(product_root_dns_admission_classify(v4_long_ihl, 48, NULL) == product_root_dns_admission_classify(v4_long_ihl, 48, &f));
+  u8 v4_frag[48]; memcpy(v4_frag, v4_udp53, sizeof(v4_frag)); v4_frag[6] = 0x20; v4_frag[7] = 0x01;
+  assert(product_root_dns_admission_classify(v4_frag, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_NON_DNS);
+  assert(product_root_dns_admission_classify(v4_frag, 48, NULL) == product_root_dns_admission_classify(v4_frag, 48, &f));
+  u8 v4_icmp[48]; memcpy(v4_icmp, v4_udp53, sizeof(v4_icmp)); v4_icmp[9] = 1;
+  assert(product_root_dns_admission_classify(v4_icmp, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_NON_DNS);
+  assert(product_root_dns_admission_classify(v4_icmp, 48, NULL) == product_root_dns_admission_classify(v4_icmp, 48, &f));
+  u8 v4_udp443[48]; memcpy(v4_udp443, v4_udp53, sizeof(v4_udp443)); v4_udp443[22] = 0x01; v4_udp443[23] = 0xbb;
+  assert(product_root_dns_admission_classify(v4_udp443, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_NON_DNS);
+  assert(product_root_dns_admission_classify(v4_udp443, 48, NULL) == product_root_dns_admission_classify(v4_udp443, 48, &f));
+  u8 v4_tcp53[48]; memcpy(v4_tcp53, v4_udp53, sizeof(v4_tcp53)); v4_tcp53[9] = 6;
+  assert(product_root_dns_admission_classify(v4_tcp53, 48, NULL) == PRODUCT_ROOT_DNS_ADMISSION_QUERY);
+  assert(product_root_dns_admission_classify(v4_tcp53, 48, NULL) == product_root_dns_admission_classify(v4_tcp53, 48, &f));
+  assert(f.protocol == 6 && f.resolver_port == 53 && !f.dns_header_present);
+  /* IPv6: short, ext chain (HBH 0 -> Routing 43 -> DestOpt 60 -> AH 51 -> Frag 44 offset=0 -> UDP:53), Frag offset!=0, truncated ext */
+  u8 v6_chain[96]; memset(v6_chain, 0, sizeof(v6_chain));
+  v6_chain[0] = 0x60; v6_chain[6] = 0; /* HBH at 40 (8B) */
+  v6_chain[40] = 43; v6_chain[41] = 0; /* Routing at 48 (8B) */
+  v6_chain[48] = 60; v6_chain[49] = 0; /* DestOpt at 56 (8B) */
+  v6_chain[56] = 51; v6_chain[57] = 0; /* DestOpt next=AH(51), len=8B -> 64 */
+  v6_chain[64] = 44; v6_chain[65] = 1; /* AH at 64: next=Frag(44), (1+2)*4 = 12B -> 76 */
+  v6_chain[76] = 17; v6_chain[78] = 0; v6_chain[79] = 0; /* frag_off == 0 */
+  v6_chain[86] = 0; v6_chain[87] = 53; /* UDP dst 53 */
+  assert(product_root_dns_admission_classify(v6_chain, 32, NULL) == PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE);
+  assert(product_root_dns_admission_classify(v6_chain, 32, NULL) == product_root_dns_admission_classify(v6_chain, 32, &f));
+  assert(product_root_dns_admission_classify(v6_chain, 70, NULL) == PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE);
+  assert(product_root_dns_admission_classify(v6_chain, 70, NULL) == product_root_dns_admission_classify(v6_chain, 70, &f));
+  assert(product_root_dns_admission_classify(v6_chain, 80, NULL) == PRODUCT_ROOT_DNS_ADMISSION_INCOMPLETE);
+  assert(product_root_dns_admission_classify(v6_chain, 80, NULL) == product_root_dns_admission_classify(v6_chain, 80, &f));
+  assert(product_root_dns_admission_classify(v6_chain, 96, NULL) == PRODUCT_ROOT_DNS_ADMISSION_QUERY);
+  assert(product_root_dns_admission_classify(v6_chain, 96, NULL) == product_root_dns_admission_classify(v6_chain, 96, &f));
+  assert(f.family == 6 && f.protocol == 17 && f.resolver_port == 53);
+  v6_chain[78] = 0x00; v6_chain[79] = 0x08; /* non-zero fragment offset */
+  assert(product_root_dns_admission_classify(v6_chain, 96, NULL) == PRODUCT_ROOT_DNS_ADMISSION_NON_DNS);
+  assert(product_root_dns_admission_classify(v6_chain, 96, NULL) == product_root_dns_admission_classify(v6_chain, 96, &f));
+ }
 #endif
  puts("Root DNS admission: replacement prevents complete/truncated UDP53 fail-open; off/non-DNS controls PASS");
 }

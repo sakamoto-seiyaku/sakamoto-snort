@@ -9,34 +9,6 @@ typedef struct
 } product_primary_batch_t;
 
 static void
-product_batch_terminal_lease (const product_buffer_metadata_t *metadata,
-  const vlib_buffer_t *buffer, product_packet_lease_t *lease)
-{
-  clib_memset (lease, 0, sizeof (*lease));
-  lease->origin_obligation_id = metadata->origin_obligation_id;
-  lease->policy_owner_ready = !!(metadata->state_bits & PRODUCT_META_POLICY_READY);
-  lease->terminal_intent = product_metadata_terminal_intent (metadata);
-  lease->terminal_count = lease->terminal_intent != PRODUCT_PACKET_INTENT_NONE;
-  lease->runtime_drop_reason = metadata->runtime_drop_reason;
-  lease->processing_bypass_reason = metadata->processing_bypass_reason;
-  lease->settled = !!(metadata->state_bits & PRODUCT_META_SETTLED);
-  if (!product_metadata_span_valid (metadata, buffer))
-    {
-      lease->policy_owner_ready = 0;
-      lease->terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
-      lease->terminal_count = 1;
-      lease->runtime_drop_reason = PRODUCT_PACKET_DROP_INVALID_ENVELOPE;
-      return;
-    }
-  lease->facts.l3_status = metadata->l3_status;
-  lease->facts.l4_status = metadata->l4_status;
-  lease->facts.ip_family = metadata->ip_family;
-  lease->facts.protocol = metadata->protocol;
-  lease->facts.packet_length = metadata->packet_length;
-  product_packet_graph_get_platform_facts (buffer, metadata->generation, &lease->platform);
-}
-
-static void
 product_primary_batch_reject (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
   product_buffer_metadata_t *metadata, product_packet_processing_bypass_reason_t reason)
 {

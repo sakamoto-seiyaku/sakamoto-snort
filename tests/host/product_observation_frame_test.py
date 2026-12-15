@@ -179,6 +179,27 @@ int main(void) {
   assert(shared.channels[0].basic_packets[0] == 10 && shared.channels[0].basic_bytes[0] == 15000);
   assert(shared.channels[0].basic_packets[1] == 0 && shared.channels[0].basic_bytes[1] == 0);
   assert(shared.channels[0].basic_packets[2] == 2 && shared.channels[0].basic_bytes[2] == 256);
+
+  /* Second worker (thread_index == 2 -> owner == 1 -> channels[2]) and negative bounds/NULL checks. */
+  vlib_main_t vm2 = { .thread_index = 2, .now = 12.5 };
+  uint64_t pkts2[3] = { 0, 5, 1 };
+  uint64_t bytes2[3] = { 0, 4096, 0 }; /* outcome 2 has zero-byte packet */
+  add_ops = 0;
+  product_observation_basic_batch(&vm2, pkts2, bytes2);
+  assert(add_ops == 3); /* outcome 1: pkts+bytes (2), outcome 2: pkts only (1) */
+  assert(shared.channels[2].basic_packets[0] == 0 && shared.channels[2].basic_bytes[0] == 0);
+  assert(shared.channels[2].basic_packets[1] == 5 && shared.channels[2].basic_bytes[1] == 4096);
+  assert(shared.channels[2].basic_packets[2] == 1 && shared.channels[2].basic_bytes[2] == 0);
+  /* channels[0] untouched by worker 1 */
+  assert(shared.channels[0].basic_packets[0] == 10 && shared.channels[0].basic_packets[1] == 0);
+  /* Direct account_batch boundary guards: NULL transport, OOB owner, NULL arrays */
+  add_ops = 0;
+  product_observation_account_batch(NULL, 0, pkts, bytes);
+  product_observation_account_batch(&dummy_transport, 2, pkts, bytes); /* owner == channels/2 */
+  product_observation_account_batch(&dummy_transport, 99, pkts, bytes);
+  product_observation_account_batch(&dummy_transport, 0, NULL, bytes);
+  product_observation_account_batch(&dummy_transport, 0, pkts, NULL);
+  assert(add_ops == 0);
   transport = NULL;
   assert(product_observation_active() == 0);
 
