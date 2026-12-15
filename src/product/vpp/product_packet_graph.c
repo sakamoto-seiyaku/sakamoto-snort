@@ -1988,6 +1988,8 @@ VLIB_NODE_FN (product_packet_owner_guard_node)
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   u32 *from = vlib_frame_vector_args (frame);
   u32 index;
+  u32 out[PRODUCT_OWNER_GUARD_N_NEXT][VLIB_FRAME_SIZE];
+  u32 out_n[PRODUCT_OWNER_GUARD_N_NEXT] = { 0 };
 
   PRODUCT_EVIDENCE_ADD (guard_vectors, frame->n_vectors);
 
@@ -2047,9 +2049,8 @@ VLIB_NODE_FN (product_packet_owner_guard_node)
               product_mark_handoff_rejected (
                 graph, vm, buffer_index, &metadata, &lease,
                 PRODUCT_HANDOFF_CORRECTIVE);
-              vlib_buffer_enqueue_to_single_next (
-                vm, node, &buffer_index,
-                PRODUCT_OWNER_GUARD_NEXT_TERMINAL, 1);
+              out[PRODUCT_OWNER_GUARD_NEXT_TERMINAL]
+                 [out_n[PRODUCT_OWNER_GUARD_NEXT_TERMINAL]++] = buffer_index;
             }
           continue;
         }
@@ -2061,8 +2062,8 @@ VLIB_NODE_FN (product_packet_owner_guard_node)
           product_metadata_set_terminal_intent (&metadata,
                                                 lease.terminal_intent);
           product_metadata_store (buffer, &metadata);
-          vlib_buffer_enqueue_to_single_next (
-            vm, node, &buffer_index, PRODUCT_OWNER_GUARD_NEXT_TERMINAL, 1);
+          out[PRODUCT_OWNER_GUARD_NEXT_TERMINAL]
+             [out_n[PRODUCT_OWNER_GUARD_NEXT_TERMINAL]++] = buffer_index;
           continue;
         }
       if (guard_result != PRODUCT_PACKET_OK)
@@ -2080,9 +2081,13 @@ VLIB_NODE_FN (product_packet_owner_guard_node)
       product_metadata_store (buffer, &metadata);
       product_add_trace (vm, node, buffer, PRODUCT_TRACE_OWNER_GUARD,
                          metadata.origin_obligation_id);
-      vlib_buffer_enqueue_to_single_next (
-        vm, node, &buffer_index, PRODUCT_OWNER_GUARD_NEXT_POLICY, 1);
+      out[PRODUCT_OWNER_GUARD_NEXT_POLICY]
+         [out_n[PRODUCT_OWNER_GUARD_NEXT_POLICY]++] = buffer_index;
     }
+  for (u32 next = 0; next < PRODUCT_OWNER_GUARD_N_NEXT; next++)
+    if (out_n[next])
+      vlib_buffer_enqueue_to_single_next (vm, node, out[next], next,
+                                          out_n[next]);
   return frame->n_vectors;
 }
 
@@ -2113,6 +2118,8 @@ VLIB_NODE_FN (product_packet_policy_node)
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   u32 *from = vlib_frame_vector_args (frame);
   u32 index;
+  u32 out[VLIB_FRAME_SIZE];
+  u32 out_n = 0;
 
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   u16 worker = vlib_get_worker_index (vm->thread_index);
@@ -2136,6 +2143,9 @@ VLIB_NODE_FN (product_packet_policy_node)
   product_policy_snapshot_t batch_snapshot;
   u64 batch_started = 0;
 #endif
+
+  if (frame->n_vectors)
+    product_flow_expiry_frame_begin (vm);
 
   for (index = 0; index < frame->n_vectors; index++)
     {
@@ -2291,9 +2301,13 @@ VLIB_NODE_FN (product_packet_policy_node)
       product_metadata_store (buffer, &metadata);
       product_add_trace (vm, node, buffer, PRODUCT_TRACE_POLICY,
                          metadata.origin_obligation_id);
-      vlib_buffer_enqueue_to_single_next (
-        vm, node, &buffer_index, PRODUCT_POLICY_NEXT_CONSUMER, 1);
+      out[out_n++] = buffer_index;
     }
+  if (out_n)
+    vlib_buffer_enqueue_to_single_next (
+      vm, node, out, PRODUCT_POLICY_NEXT_CONSUMER, out_n);
+  if (frame->n_vectors)
+    product_flow_expiry_frame_end (vm);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   if (frame->n_vectors)
     {
@@ -2341,6 +2355,8 @@ VLIB_NODE_FN (product_flow_consumer_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   u32 *from = vlib_frame_vector_args (frame);
+  u32 out[PRODUCT_CONSUMER_N_NEXT][VLIB_FRAME_SIZE];
+  u32 out_n[PRODUCT_CONSUMER_N_NEXT] = { 0 };
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
@@ -2386,8 +2402,12 @@ VLIB_NODE_FN (product_flow_consumer_node)
               (unsigned long long) metadata.generation, bi,
               (unsigned long long) metadata.origin_obligation_id, next);
         }
-      vlib_buffer_enqueue_to_single_next (vm, node, &bi, next, 1);
+      out[next][out_n[next]++] = bi;
     }
+  for (u32 next = 0; next < PRODUCT_CONSUMER_N_NEXT; next++)
+    if (out_n[next])
+      vlib_buffer_enqueue_to_single_next (vm, node, out[next], next,
+                                          out_n[next]);
   return frame->n_vectors;
 }
 VLIB_REGISTER_NODE (product_flow_consumer_node) = {
@@ -2435,8 +2455,9 @@ VLIB_NODE_FN(product_vpn_egress_node)
           (unsigned long long)metadata.generation, from[i],
           (unsigned long long)metadata.origin_obligation_id, buffer->current_length, result);
     }
-    vlib_buffer_enqueue_to_single_next(vm, node, &from[i], 0, 1);
   }
+  if (frame->n_vectors)
+    vlib_buffer_enqueue_to_single_next(vm, node, from, 0, frame->n_vectors);
   product_packet_graph_flush_vpn_returns(vm, &returns);
   if (attempted) product_vpn_flow_stack_driver_input_done(vm, returns.flush_ns);
   return frame->n_vectors;

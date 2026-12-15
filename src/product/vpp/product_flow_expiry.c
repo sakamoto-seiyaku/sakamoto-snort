@@ -30,6 +30,7 @@ typedef struct {
   u32 mode, initialize, timer_file;
   int timer_fd;
   u16 port;
+  u8 in_frame, schedule_dirty;
 } expiry_owner_t;
 static expiry_owner_t owners[EXPIRY_WORKERS];
 static u32 active_owner_count;
@@ -199,13 +200,46 @@ product_flow_expiry_observed (vlib_main_t *vm,
       !observation->tracker.refresh_deadline || !matches (owner, observation->entry))
     return;
   refresh (owner, observation->entry, observation->slot, observation->tracker.timeout, timestamp);
-  schedule (vm, owner);
+  if (owner->in_frame)
+    owner->schedule_dirty = 1;
+  else
+    schedule (vm, owner);
+}
+
+void
+product_flow_expiry_frame_begin (vlib_main_t *vm)
+{
+  if (!vm || !vm->thread_index || vm->thread_index > active_owner_count)
+    return;
+  expiry_owner_t *owner = current_owner (vm);
+  owner->in_frame = 1;
+  owner->schedule_dirty = 0;
+}
+
+void
+product_flow_expiry_frame_end (vlib_main_t *vm)
+{
+  if (!vm || !vm->thread_index || vm->thread_index > active_owner_count)
+    return;
+  expiry_owner_t *owner = current_owner (vm);
+  owner->in_frame = 0;
+  if (owner->schedule_dirty)
+    {
+      owner->schedule_dirty = 0;
+      schedule (vm, owner);
+    }
 }
 
 void
 product_flow_expiry_changed (vlib_main_t *vm)
 {
-  schedule (vm, current_owner (vm));
+  expiry_owner_t *owner = current_owner (vm);
+  if (owner->in_frame)
+    {
+      owner->schedule_dirty = 1;
+      return;
+    }
+  schedule (vm, owner);
 }
 
 void
@@ -317,6 +351,7 @@ product_flow_expiry_quiesce (void)
           owner->timer_file = ~0U;
           owner->timer_fd = -1;
           owner->mode = owner->initialize = 0;
+          owner->in_frame = owner->schedule_dirty = 0;
           owner->scheduled_us = UINT64_MAX;
           owner->pending_stale = owner->due_backlog = 0;
         }

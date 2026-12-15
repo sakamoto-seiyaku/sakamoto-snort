@@ -387,6 +387,9 @@ typedef struct product_skimg2_handle product_skimg2_handle_t;
 #define product_skimg2_window_unpin(slot,worker) ((void)(slot),(void)(worker))
 #define product_skimg2_scope_count(h) ((void)(h), 0U)
 #define product_skimg2_monotonic_ns() (0ULL)
+static u32 expiry_frame_begins, expiry_frame_ends;
+static void product_flow_expiry_frame_begin(vlib_main_t *vm) { (void)vm; expiry_frame_begins++; }
+static void product_flow_expiry_frame_end(vlib_main_t *vm) { (void)vm; expiry_frame_ends++; }
 #define product_packet_graph_policy_on_owner(vm,bi,lease,evaluation,trace,skimg2,snapshot) \
   ((void)(skimg2), memset((evaluation),0,sizeof(*(evaluation))), PRODUCT_PACKET_OK)
 enum { PRODUCT_POLICY_NEXT_CONSUMER = 4 };
@@ -520,14 +523,16 @@ static u32 vlib_buffer_enqueue_to_thread_retained(vlib_main_t *main,
 
 static void vlib_buffer_enqueue_to_single_next(vlib_main_t *main,
   vlib_node_runtime_t *runtime, u32 *indices, u32 next, u32 count) {
-  assert(main == &vm && runtime == &node && count == 1);
+  assert(main == &vm && runtime == &node && count >= 1 && count <= VLIB_FRAME_SIZE);
   if(next == PRODUCT_POLICY_NEXT_CONSUMER) {
-    product_buffer_metadata_t m;
-    product_metadata_load(vlib_get_buffer(main,indices[0]),&m);
-    assert(!(m.state_bits & PRODUCT_META_HANDOFF_CREDIT));
+    for (u32 i = 0; i < count; ++i) {
+      product_buffer_metadata_t m;
+      product_metadata_load(vlib_get_buffer(main,indices[i]),&m);
+      assert(!(m.state_bits & PRODUCT_META_HANDOFF_CREDIT));
+    }
     return;
   }
-  assert(next == PRODUCT_ADMIT_NEXT_TERMINAL);
+  assert(count == 1 && next == PRODUCT_ADMIT_NEXT_TERMINAL);
   assert(live[indices[0]] && ++terminals[indices[0]] == 1);
   product_metadata_load(vlib_get_buffer(main, indices[0]), &terminal_metadata[indices[0]]);
 }
@@ -810,7 +815,9 @@ static void window_credit(void) {
       frame.vectors[i]=bi;
     }
     tun.lanes[0].primary_waiting=TUN_WAIT_CAPTURE;
+    u32 exp_b0=expiry_frame_begins, exp_e0=expiry_frame_ends;
     assert(product_packet_policy_node_fn(&vm,&node,&frame)==49);
+    assert(expiry_frame_begins==exp_b0+1 && expiry_frame_ends==exp_e0+1);
     assert(credit_adds==credit_cas && g->primary_received==48 && !g->lifecycle_handoffs);
     assert(g->handoff_credits[0]==48 && primary_edges==1 && !tun.lanes[0].primary_waiting);
   }

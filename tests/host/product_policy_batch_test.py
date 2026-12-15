@@ -580,6 +580,9 @@ const product_flow_entry_t *product_flow_entry_current(product_flow_runtime_t *p
   if(slot) *slot=UINT32_MAX;
   return NULL;
 }
+static u32 expiry_frame_begins, expiry_frame_ends;
+void product_flow_expiry_frame_begin(vlib_main_t *vm) { (void)vm; expiry_frame_begins++; }
+void product_flow_expiry_frame_end(vlib_main_t *vm) { (void)vm; expiry_frame_ends++; }
 void product_flow_expiry_changed(vlib_main_t *vm) {(void)vm;}
 product_flow_entry_status_t product_flow_http_resume(product_flow_runtime_t *pool,uint32_t slot,uint64_t generation,
   uint64_t incarnation,const product_packet_facts_t *facts,const uint8_t *payload,uint32_t length,int give_up) {
@@ -652,8 +655,9 @@ static void product_packet_graph_platform_facts_unknown(product_platform_packet_
 static void product_add_trace(vlib_main_t *vm,vlib_node_runtime_t *node,vlib_buffer_t *b,int stage,u64 token) {
   (void)vm; (void)node; (void)b; (void)stage; (void)token;
 }
+static u32 enqueued, enqueue_calls;
 static void vlib_buffer_enqueue_to_single_next(vlib_main_t *vm,vlib_node_runtime_t *node,u32 *indices,u32 next,u32 count) {
-  (void)vm; (void)node; (void)indices; (void)next; enqueued+=count;
+  (void)vm; (void)node; (void)indices; (void)next; enqueued+=count; ++enqueue_calls;
 }
 static void product_fragment_terminal(vlib_main_t *vm,vlib_node_runtime_t *node,u32 index,
   const product_buffer_metadata_t *m,const product_packet_lease_t *lease) {
@@ -787,8 +791,10 @@ static void bounded_node(void) {
     metadata_storage[i]=(product_buffer_metadata_t){.generation=7};
   }
   publish_inside_node=1;
+  enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0;
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==33);
-  assert(policy_calls==33 && enqueued==33 && !freed);
+  assert(policy_calls==33 && enqueued==33 && enqueue_calls==1 && !freed);
+  assert(expiry_frame_begins==1 && expiry_frame_ends==1);
   for(u32 i=0;i<33;++i) {
     assert(revisions[i]==1+i/16 && (metadata_storage[i].reserved_bits & 1U));
   }
@@ -797,14 +803,15 @@ static void bounded_node(void) {
   assert(product_packet_graph_main.policy_workers[0].released==33);
   assert(!product_packet_graph_main.l4_policy_bank_readers[0] && !product_packet_graph_main.l4_policy_bank_readers[1]);
   frame.n_vectors=0; assert(product_packet_policy_node(&vm,&node_runtime,&frame)==0);
-  assert(product_packet_batch_stats[1].policy_claims==3);
+  assert(product_packet_batch_stats[1].policy_claims==3 && expiry_frame_begins==1 && expiry_frame_ends==1 && enqueue_calls==1);
   /* Every item may take the early stale-generation continue; the final claim
    * still has to be released. The 17th item also exercises a partial window. */
-  reset_graph(); frame.n_vectors=17;
+  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; frame.n_vectors=17;
   for(u32 i=0;i<17;++i) metadata_storage[i].generation=6;
   product_packet_graph_main.lifecycle_buffers=product_packet_graph_main.lifecycle_obligations=17;
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==17);
-  assert(freed==17 && !policy_calls && !enqueued && product_packet_batch_stats[1].policy_claims==2);
+  assert(freed==17 && !policy_calls && !enqueued && !enqueue_calls && product_packet_batch_stats[1].policy_claims==2);
+  assert(expiry_frame_begins==1 && expiry_frame_ends==1);
   assert(!product_packet_graph_main.l4_policy_bank_readers[0] && !product_packet_graph_main.l4_policy_bank_readers[1]);
 }
 #endif
