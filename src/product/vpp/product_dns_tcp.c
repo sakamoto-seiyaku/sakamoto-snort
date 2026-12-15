@@ -25,12 +25,15 @@ struct product_dns_tcp_flow {
 struct product_dns_tcp_txn {
   uint64_t generation;
   uint64_t owner_messages, owner_duplicates, owner_conflicts, owner_gaps, owner_midstream, owner_capacity;
+  product_dns_context_t flow_context;
   product_dns_identity_t flow_identity;
   product_dns_policy_identity_t flow_checked;
   product_dns_tcp_event_t flow_fact[2];
   dns_tcp_side_t side;
+  dns_tcp_side_t other_side;
   uint32_t flow_slot;
-  uint8_t active, created_flow, direction, flow_blocked, flow_fact_valid[2];
+  uint32_t flow_bound_context;
+  uint8_t active, created_flow, direction, saved_other_side, flow_blocked, flow_fact_valid[2], flow_bound_context_known;
 };
 _Static_assert(sizeof(product_dns_tcp_flow_t) <= PRODUCT_DNS_TCP_FLOW_BYTES,
   "TCP observation is bounded by the bidirectional flow budget");
@@ -612,16 +615,25 @@ void product_dns_tcp_process(product_dns_tcp_owner_t *owner,product_dns_owner_t 
       txn->flow_slot=flow_slot;
       txn->created_flow=created_flow;
       txn->direction=(uint8_t)dir;
+      txn->saved_other_side=0;
       if(!created_flow)
         {
+          txn->flow_context=flow->context;
           txn->flow_identity=flow->identity;
           txn->flow_checked=flow->checked;
+          txn->flow_bound_context=flow->bound_context;
+          txn->flow_bound_context_known=flow->bound_context_known;
           txn->flow_blocked=flow->blocked;
           txn->flow_fact_valid[0]=flow->fact_valid[0];
           txn->flow_fact_valid[1]=flow->fact_valid[1];
           if(flow->fact_valid[0]) txn->flow_fact[0]=flow->fact[0];
           if(flow->fact_valid[1]) txn->flow_fact[1]=flow->fact[1];
           txn->side=flow->side[dir];
+          if(input->flags&2U)
+            {
+              txn->other_side=flow->side[1U-dir];
+              txn->saved_other_side=1;
+            }
         }
       txn->active=1;
     }
@@ -681,12 +693,16 @@ void product_dns_tcp_txn_rollback(product_dns_tcp_owner_t *owner)
     }
   product_dns_tcp_flow_t *flow=owner->flows[txn->flow_slot];
   if(!flow || flow->retired) return;
+  flow->context=txn->flow_context;
   flow->identity=txn->flow_identity;
   flow->checked=txn->flow_checked;
+  flow->bound_context=txn->flow_bound_context;
+  flow->bound_context_known=txn->flow_bound_context_known;
   flow->blocked=txn->flow_blocked;
   flow->fact_valid[0]=txn->flow_fact_valid[0];
   flow->fact_valid[1]=txn->flow_fact_valid[1];
   if(txn->flow_fact_valid[0]) flow->fact[0]=txn->flow_fact[0];
   if(txn->flow_fact_valid[1]) flow->fact[1]=txn->flow_fact[1];
   flow->side[txn->direction]=txn->side;
+  if(txn->saved_other_side) flow->side[1U-txn->direction]=txn->other_side;
 }

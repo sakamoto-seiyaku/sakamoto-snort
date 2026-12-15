@@ -801,6 +801,46 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
  assert(oom_tcp->active == 0 && oom_tcp->txn == NULL);
  product_dns_tcp_stop(oom_tcp);
  free(oom_tcp);
+
+ /* 7) Neon P2-2: Replacement client SYN+data rolled back by product_dns_tcp_txn_rollback MUST
+  *    preserve existing server-side framing anchor (side[1]) and flow->context! */
+ {
+  product_dns_tcp_input_t srv_syn = qin;
+  srv_syn.context = rctx;
+  srv_syn.identity = id;
+  srv_syn.bytes = NULL;
+  srv_syn.copied = 0;
+  srv_syn.length = 0;
+  srv_syn.sequence = 5000;
+  srv_syn.flags = 0x12; /* SYN|ACK */
+  srv_syn.defer_remember = 1;
+  memset(&obs, 0, sizeof(obs));
+  product_dns_tcp_process(tcp_owner, req_owner, &srv_syn, scope_retransmit_observer, &obs);
+  product_dns_tcp_txn_commit(tcp_owner);
+  product_dns_tcp_input_t rep_syn = qin;
+  rep_syn.identity.incarnation = 0;
+  rep_syn.sequence = 9000;
+  rep_syn.flags = 0x02; /* SYN */
+  rep_syn.context.packet.uid = 9999;
+  rep_syn.defer_remember = 1;
+  memset(&obs, 0, sizeof(obs));
+  product_dns_tcp_process(tcp_owner, req_owner, &rep_syn, scope_retransmit_observer, &obs);
+  product_dns_tcp_txn_rollback(tcp_owner);
+  uint8_t srv_frame[2 + sizeof(resp1_wire)];
+  srv_frame[0] = 0; srv_frame[1] = (uint8_t)sizeof(resp1_wire);
+  memcpy(srv_frame + 2, resp1_wire, sizeof(resp1_wire));
+  product_dns_tcp_input_t srv_data = srv_syn;
+  srv_data.sequence = 5001;
+  srv_data.flags = 0x18;
+  srv_data.bytes = srv_frame;
+  srv_data.copied = sizeof(srv_frame);
+  srv_data.length = sizeof(srv_frame);
+  memset(&obs, 0, sizeof(obs));
+  product_dns_tcp_process(tcp_owner, req_owner, &srv_data, scope_retransmit_observer, &obs);
+  product_dns_tcp_txn_commit(tcp_owner);
+  assert(obs.calls == 1 && obs.events[0].stage == 2);
+  assert(tcp_owner->midstream == 0);
+ }
 }
 int main(void)
 {

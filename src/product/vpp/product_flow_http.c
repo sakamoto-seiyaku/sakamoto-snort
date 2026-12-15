@@ -277,7 +277,7 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
   if (entry->key.protocol != 6) return PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE;
   if (!snap->had_direct_target)
     {
-      if (product_flow_direct_target (entry) && entry->cold)
+      if ((product_flow_direct_target (entry) || !snap->had_non_http_cold) && entry->cold)
         product_flow_cold_release (entry);
       entry->http_mode = snap->http_mode;
       entry->http.more = snap->more;
@@ -288,6 +288,7 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
       entry->names_revision = snap->names_revision;
       if (!snap->had_non_http_cold)
         entry->sni = snap->sni;
+      product_flow_runtime_features_changed (pool, slot);
       return PRODUCT_FLOW_ENTRY_STATUS_OK;
     }
   if (!entry->cold || !product_flow_direct_target (entry))
@@ -321,6 +322,7 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
     }
   if (snap->head_length)
     memcpy (entry->cold->head, snap->head, snap->head_length);
+  product_flow_runtime_features_changed (pool, slot);
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
 

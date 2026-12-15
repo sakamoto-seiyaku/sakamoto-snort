@@ -620,6 +620,63 @@ int main(void) {
       assert(so.entry->cold->http.pending_count == 1 && so.entry->cold->pending[0].name_length == 9
              && memcmp(so.entry->cold->pending[0].name, "a.example", 9) == 0);
     }
+
+    /* Neon P1-2: Existing established TCP flow receiving partial TLS ClientHello (triggers SNI
+     * reassembly with 5s sni.deadline_us and allocates non-HTTP entry->cold) then hitting SCOPE
+     * DROP MUST release entry->cold, restore entry->sni, reschedule pool->heap BEFORE restoring
+     * TCP state, and NOT prematurely expire 5s later in product_flow_runtime_run_due! */
+    {
+      product_packet_facts_t tf = facts(4, 6, 443);
+      tf.source_port = 43001;
+      product_owner_assignment_t ta = assign(tf), trep = reverse(tf);
+      product_flow_runtime_t *spool = NULL;
+      assert(product_flow_runtime_create(&spool, ta.execution_owner, 2, 1, 16) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      product_flow_entry_observation_t to = {0};
+      product_flow_entry_packet_t tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 60, 5000000ULL);
+      tf.tcp_flags = 0x02; tf.tcp_sequence = 500; tp.facts = &tf;
+      assert(product_flow_entry_observe(spool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      uint32_t tslot = to.slot; uint64_t tinc = to.entry->incarnation;
+      product_packet_facts_t trf = tf;
+      memcpy(trf.source_address, tf.destination_address, 16);
+      memcpy(trf.destination_address, tf.source_address, 16);
+      trf.source_port = tf.destination_port; trf.destination_port = tf.source_port;
+      trf.tcp_flags = 0x12; trf.tcp_sequence = 900; trf.tcp_acknowledgment = 501;
+      tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_INPUT, 60, 5000100ULL); tp.facts = &trf;
+      assert(product_flow_entry_observe(spool, &trep, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      tf.tcp_flags = 0x10; tf.tcp_sequence = 501; tf.tcp_acknowledgment = 901;
+      tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52, 5000200ULL); tp.facts = &tf;
+      assert(product_flow_entry_observe(spool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(product_flow_runtime_set_deadline(spool, tslot, 1, tinc, 5000200ULL + 300000000ULL, PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(to.entry->cold == NULL && to.entry->sni.deadline_us == 0);
+      /* Capture BOTH snapshots before initial TLS ClientHello fragment */
+      product_tcp_state_t saved_t_tcp = to.entry->protocol_state.tcp;
+      product_ct_timeout_t saved_t_cls = (product_ct_timeout_t)to.entry->timeout_class;
+      uint64_t saved_t_dl = to.entry->deadline_us;
+      product_flow_http_snapshot_capture(to.entry, hsnap);
+      assert(hsnap->valid == 1 && hsnap->had_direct_target == 0 && hsnap->had_non_http_cold == 0);
+      /* Feed partial TLS 1.2 ClientHello (declares 200-byte record, delivers only 16 bytes -> triggers SNI reassembly + 5s deadline + cold alloc!) */
+      static const uint8_t partial_tls[] = {
+        0x16, 0x03, 0x01, 0x00, 0xc8, 0x01, 0x00, 0x00,
+        0xc4, 0x03, 0x03, 0xaa, 0xbb, 0xcc, 0xdd, 0xee
+      };
+      uint64_t t_tls = 5001000ULL;
+      tf.tcp_flags = 0x18; tf.tcp_sequence = 501; tf.transport_length = 20U + sizeof(partial_tls);
+      tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52 + sizeof(partial_tls), t_tls); tp.facts = &tf;
+      assert(product_flow_entry_observe(spool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(product_flow_entry_identify(spool, tslot, 1, tinc, &tf, partial_tls, sizeof(partial_tls)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(to.entry->cold != NULL && to.entry->sni.deadline_us == t_tls + PRODUCT_SNI_TIMEOUT_US);
+      /* SCOPE rejects packet: restore HTTP/SNI snapshot BEFORE TCP CT/deadline */
+      assert(product_flow_http_snapshot_restore(spool, tslot, 1, tinc, hsnap) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(product_flow_entry_restore_tcp_state(spool, tslot, 1, tinc, &saved_t_tcp, saved_t_cls, saved_t_dl) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(to.entry->cold == NULL && to.entry->sni.deadline_us == 0 && to.entry->sni.bytes == 0);
+      /* Advance timer wheel past t_tls + 5s SNI timeout -> MUST NOT prematurely kill established TCP flow! */
+      uint32_t expired_cnt = 99;
+      assert(product_flow_runtime_run_due(spool, t_tls + PRODUCT_SNI_TIMEOUT_US + 1000000ULL, 16, &expired_cnt) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(expired_cnt == 0);
+      assert(product_flow_entry_pool_active_count(spool) == 1);
+      assert(to.entry->in_use == 1 && to.entry->linked == 1);
+      product_flow_runtime_destroy(spool);
+    }
     free(hsnap);
     product_flow_runtime_destroy(hpool);
   }

@@ -236,6 +236,7 @@ void product_observation_basic(vlib_main_t *vm,unsigned outcome,u32 bytes) {
   (void)vm;(void)outcome;(void)bytes;assert(0);
 }
 static void product_root_dns_adapter_changed(void) {}
+static product_flow_entry_t controlled_entry;
 static u32 flow_close_calls;
 static u32 flow_close_last_slot;
 static u64 flow_close_last_inc;
@@ -246,12 +247,15 @@ static u32 dns_txn_rollback_calls;
 static u32 dns_commit_reply_calls;
 static u32 http_capture_calls;
 static u32 http_restore_calls;
+static u32 obs_observed_calls;
 product_flow_entry_status_t product_flow_runtime_close(
   product_flow_runtime_t *r, uint32_t s, uint64_t g, uint64_t inc, product_flow_end_reason_t reason) {
   (void)r; (void)g; (void)reason;
   flow_close_calls++;
   flow_close_last_slot = s;
   flow_close_last_inc = inc;
+  if (controlled_entry.incarnation == inc)
+    controlled_entry.linked = 0;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
 product_flow_entry_status_t product_flow_entry_restore_tcp_state(
@@ -413,16 +417,17 @@ static product_buffer_metadata_t metadata_storage[VLIB_FRAME_SIZE];
 static u64 revisions[VLIB_FRAME_SIZE];
 static u32 policy_calls, enqueued, freed, fragment_calls, publish_inside_node, injected_bypass;
 static unsigned flow_interface_mode, flow_observe_calls, decision_submissions, regression_failures;
-static product_flow_entry_t controlled_entry;
 static u32 controlled_slot = 3;
 static u64 controlled_inc = 77;
 static u8 controlled_created = 0;
 static u8 controlled_proto = 6;
 static u8 controlled_timeout_class = PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED;
 static u8 controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+static u8 controlled_ct_state = PRODUCT_CT_ESTABLISHED;
 static u8 controlled_origin_dev_dir = PRODUCT_PACKET_DIRECTION_OUTPUT;
 static u8 controlled_http_mode = 0;
 static product_http_flow_t *controlled_http_state = NULL;
+static product_flow_cold_t *controlled_cold = NULL;
 static char controlled_pool;
 static product_flow_policy_identity_t submitted_identity;
 static u64 submitted_winner;
@@ -491,10 +496,10 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
     controlled_entry=(product_flow_entry_t){.in_use=1,.linked=1,.incarnation=controlled_inc,
       .policy_generation=e->generation,.policy_revision=e->revision,.policy_snapshot_hash=e->snapshot_hash,
       .timeout_class=controlled_timeout_class,.flow_origin_device_direction=controlled_origin_dev_dir,
-      .http_mode=controlled_http_mode,.http_state=controlled_http_state};
+      .http_mode=controlled_http_mode,.http_state=controlled_http_state,.cold=controlled_cold};
     controlled_entry.key.protocol=controlled_proto;
     out->entry=&controlled_entry;out->slot=controlled_slot;out->created=controlled_created;
-    out->tracker.facts.state=PRODUCT_CT_ESTABLISHED;
+    out->tracker.facts.state=controlled_ct_state;
     out->tracker.facts.direction=controlled_flow_dir;
   }
   if (injected_bypass) lease->processing_bypass_reason=PRODUCT_PACKET_BYPASS_FLOW_CAPACITY;
@@ -589,6 +594,7 @@ product_flow_entry_status_t product_flow_entry_set_decision(product_flow_runtime
   const product_flow_entry_t *entry,const product_flow_policy_identity_t *policy,
   uint8_t decision,uint64_t winner,uint32_t reason) {
   assert((flow_interface_mode==1 || flow_interface_mode==4) && entry==&controlled_entry);
+  assert(entry->linked != 0);
   assert(pool==product_packet_graph_main.flow_pools[0]);
   assert(policy->generation==entry->policy_generation && policy->revision==entry->policy_revision
          && policy->snapshot_hash==entry->policy_snapshot_hash);
@@ -605,8 +611,9 @@ void product_observation_observed(vlib_main_t *vm,const product_flow_entry_t *en
   const product_observation_attribution_t *context) {
   (void)vm;
   assert(((flow_interface_mode==1 && slot==3) || (flow_interface_mode==4 && slot==controlled_slot))
-         && entry==&controlled_entry && context->valid);
+         && entry==&controlled_entry && entry->linked != 0 && context->valid);
   assert(context->policy_generation==entry->policy_generation && context->policy_revision==entry->policy_revision);
+  ++obs_observed_calls;
   last_obs_declared = context->declared_action;
   last_obs_actual = context->actual_action;
 }
@@ -1568,13 +1575,15 @@ static void skimg2_scope_lifecycle_matrix(void) {
     product_skimg2_scope_close(p1, &probe30);
 
     /* scopes.overflow == 1 on newly created flow MUST ALSO unlink! */
+    controlled_entry.linked = 1;
     product_flow_entry_observation_t obs_ov = { .entry = &controlled_entry, .slot = 9, .created = 1,
       .tracker.facts.direction = PRODUCT_FLOW_DIRECTION_ORIG };
     product_skimg2_packet_scopes_t sc_ov = { .overflow = 1 };
     flow_close_calls = 0;
     assert(product_packet_graph_skimg2_enforce_scope_set(&vm, g, &l, &snap_p1, &ev, &obs_ov, &sc_ov, 1) == 0);
     assert(flow_close_calls == 1 && flow_close_last_slot == 9 && flow_close_last_inc == 909);
-    controlled_entry.incarnation = 202;
+    assert(obs_ov.entry == NULL && controlled_entry.linked == 0);
+    controlled_entry.incarnation = 202; controlled_entry.linked = 1;
   }
 
   /* 4) TCP FIN/RST packet that is rate-rejected (1500 B > 1000 B remaining burst):
@@ -1850,9 +1859,13 @@ static void skimg2_scope_lifecycle_matrix(void) {
   assert(dns_txn_rollback_calls == 1);
   assert(tcp_restore_calls == 1 && tcp_restore_last_timeout == PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED);
 
-  /* 9b) Sol New P1-B: Deferred-DNS overflow AFTER POST creates a new flow MUST ALSO unlink the created flow! */
+  /* 9b) Sol New P1-B / Neon P1-1: Deferred-DNS overflow AFTER POST creates a new flow MUST
+   *     unlink the created flow, zero observation.entry (so set_decision & observation_observed
+   *     never touch a closed linked==0 entry), and zero fs->incarnation! */
   controlled_slot = 10; controlled_inc = 1010; controlled_created = 1;
+  scopes_buf[10].incarnation = 1010;
   flow_close_calls = 0; dns_txn_rollback_calls = 0;
+  u32 dec_before_9b = decision_submissions, obs_before_9b = obs_observed_calls;
   l = scoped_lease(53, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
   l.facts.tcp_flags = 0x18;
   assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p3
@@ -1863,7 +1876,49 @@ static void skimg2_scope_lifecycle_matrix(void) {
   assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
   assert(dns_txn_rollback_calls == 1);
   assert(flow_close_calls == 1 && flow_close_last_slot == 10 && flow_close_last_inc == 1010);
+  assert(controlled_entry.linked == 0 && scopes_buf[10].incarnation == 0);
+  assert(decision_submissions == dec_before_9b && obs_observed_calls == obs_before_9b);
   tcp_fixture_mode = 0;
+
+  /* 9c) Neon P2-1: PRODUCT_CT_INVALID on an evicted HTTP flow with stale pending_count==1 MUST
+   *     keep orig_can_depart=0, DROP the packet, and preserve evicted_scope_ids[]! */
+  {
+    /* Release slot 5 from case 8, then explicitly hold scope 10's max_conns=1 slot! */
+    product_packet_graph_skimg2_release_slot_binding(p3, &scopes_buf[5]);
+    product_skimg2_scope_binding_t hold10 = {0};
+    assert(product_skimg2_scope_open(p3, product_skimg2_scope_find(p3, 10), &hold10) == SK_SCOPE_ALLOW);
+    static product_flow_cold_t ct_inv_cold;
+    memset(&ct_inv_cold, 0, sizeof(ct_inv_cold));
+    ct_inv_cold.http.pending_count = 1;
+    ct_inv_cold.http.completed_in_packet = 1;
+    ct_inv_cold.http.has_current = 1;
+    ct_inv_cold.pending[0].kind = PRODUCT_HTTP_TARGET_NAME;
+    memcpy(ct_inv_cold.pending[0].name, "other.example", 13);
+    ct_inv_cold.pending[0].name_length = 13;
+    memset(&scopes_buf[11], 0, sizeof(scopes_buf[11]));
+    scopes_buf[11].incarnation = 1111;
+    scopes_buf[11].evicted_scope_ids[0] = 10;
+    scopes_buf[11].evicted_count = 1;
+    controlled_slot = 11; controlled_inc = 1111; controlled_created = 0;
+    controlled_timeout_class = PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_ct_state = PRODUCT_CT_INVALID;
+    controlled_http_mode = PRODUCT_HTTP_ACTIVE;
+    controlled_http_state = &ct_inv_cold.http;
+    controlled_cold = &ct_inv_cold;
+    l = scoped_lease(80, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l.facts.tcp_flags = 0x18;
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p3
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(scopes_buf[11].evicted_count == 1 && scopes_buf[11].evicted_scope_ids[0] == 10);
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    controlled_http_mode = 0; controlled_http_state = NULL; controlled_cold = NULL;
+    product_skimg2_scope_close(p3, &hold10);
+  }
 
   product_skimg2_window_unpin(&g->skimg2_slot, 0);
   product_skimg2_slot_destroy(&g->skimg2_slot);

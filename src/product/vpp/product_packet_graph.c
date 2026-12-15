@@ -6077,13 +6077,20 @@ product_packet_graph_http_targets (
     return 0;
   product_flow_runtime_t *pool = graph->flow_pools[vlib_get_worker_index (vm->thread_index)];
   u64 generation = snapshot->identity.generation;
+  vlib_buffer_t *id_buf = vlib_get_buffer (vm, buffer_index);
+  u32 id_off = lease->facts.transport_offset + lease->facts.l4_header_length;
+  u32 id_len = lease->facts.transport_length >= lease->facts.l4_header_length
+    ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
+  int identify_ran = observation->tracker.facts.state != PRODUCT_CT_INVALID
+    && product_packet_slice (id_buf, &lease->platform, id_off, id_len) != NULL;
   int decided = 0;
   for (unsigned batch = 0;; ++batch)
     {
       int refused = 0;
       const product_http_request_t *refused_target = NULL;
       int result = product_packet_graph_http_batch (
-        lease, snapshot, entry, chosen, &refused, &refused_target, http_scopes, fresh_target);
+        lease, snapshot, entry, chosen, &refused, &refused_target, http_scopes,
+        identify_ran ? fresh_target : NULL);
       if (result < 0) return 0;
       decided |= result;
       if (refused)
@@ -6918,7 +6925,9 @@ product_packet_graph_policy_on_owner (
           u32 tcp_payload_len = lease->facts.transport_length >= lease->facts.l4_header_length
             ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
           int orig_can_depart = 1;
-          if (tcp.dns_endpoint && !tcp.complete)
+          if (observation.entry && observation.tracker.facts.state == PRODUCT_CT_INVALID)
+            orig_can_depart = 0;
+          else if (tcp.dns_endpoint && !tcp.complete)
             orig_can_depart = 0;
           else if (observation.entry && product_flow_direct_target (observation.entry)
                    && (!http_decided || !http_fresh_target))
@@ -6963,25 +6972,22 @@ product_packet_graph_policy_on_owner (
         }
 
       /* Unified flow-state rollback on ANY SCOPE / deferred-DNS / capacity rejection:
-       * unlink newly created flows even if rejection bypassed the SCOPE helper,
-       * and restore existing TCP CT/deadline & HTTP parser snapshots. */
+       * unlink newly created flows (clearing observation.entry so downstream
+       * decision/observation hooks never touch a closed slot), then restore HTTP/SNI
+       * snapshot BEFORE TCP CT/deadline so pool->heap never retains a stale SNI deadline. */
       if (scope_rejected && owner_idx < PRODUCT_GRAPH_WORKERS && graph->flow_pools[owner_idx])
         {
           if (observation.created && observation.entry && observation.entry->linked)
             {
+              if (fs && fs->incarnation == observation.entry->incarnation)
+                {
+                  product_packet_graph_skimg2_release_slot_binding (snapshot.skimg2, fs);
+                  fs->incarnation = 0;
+                }
               (void) product_flow_runtime_close (
                 graph->flow_pools[owner_idx], observation.slot, snapshot.identity.generation,
                 observation.entry->incarnation, PRODUCT_FLOW_END_CLOSED);
-              if (fs && fs->incarnation == observation.entry->incarnation)
-                product_packet_graph_skimg2_release_slot_binding (snapshot.skimg2, fs);
-            }
-          if (saved_tcp_valid && !observation.created
-              && observation.entry && observation.slot == saved_tcp_slot
-              && observation.entry->incarnation == saved_tcp_inc)
-            {
-              (void) product_flow_entry_restore_tcp_state (
-                graph->flow_pools[owner_idx], saved_tcp_slot, snapshot.identity.generation,
-                saved_tcp_inc, &saved_tcp, saved_timeout_class, saved_deadline_us);
+              observation.entry = NULL;
             }
           if (saved_http_valid && saved_http && !observation.created
               && observation.entry && observation.slot == saved_http_slot
@@ -6990,6 +6996,14 @@ product_packet_graph_policy_on_owner (
               (void) product_flow_http_snapshot_restore (
                 graph->flow_pools[owner_idx], saved_http_slot, snapshot.identity.generation,
                 saved_http_inc, saved_http);
+            }
+          if (saved_tcp_valid && !observation.created
+              && observation.entry && observation.slot == saved_tcp_slot
+              && observation.entry->incarnation == saved_tcp_inc)
+            {
+              (void) product_flow_entry_restore_tcp_state (
+                graph->flow_pools[owner_idx], saved_tcp_slot, snapshot.identity.generation,
+                saved_tcp_inc, &saved_tcp, saved_timeout_class, saved_deadline_us);
             }
         }
     }

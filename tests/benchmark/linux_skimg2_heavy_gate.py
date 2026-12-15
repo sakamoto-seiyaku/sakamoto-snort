@@ -1274,11 +1274,12 @@ def run_inside_ns(args: argparse.Namespace) -> dict:
             # Therefore (udp_rx_last - udp_t0) is a STRICT mathematical upper bound on the policer window,
             # giving a hard 1.00x upper bound (+ 1 datagram IP-length quantization) with ZERO arbitrary 3% slack!
             policer_span_max = max(udp_rx_last - udp_t0, 0.0)
-            policer_span_min = max(udp_t1 - udp_rx_first, 0.0)
+            policer_span_min = max(min(udp_t1, udp_rx_last) - udp_rx_first, 0.0)
             expected_max_ip_bytes = 262_144.0 + 10_000_000.0 * policer_span_max
             expected_min_ip_bytes = 262_144.0 + 10_000_000.0 * policer_span_min
-            require(udp_rx_first >= udp_t0 and udp_rx_last >= udp_rx_first,
-                    f"non-causal UDP monotonic timestamps: t0={udp_t0} rx_first={udp_rx_first} rx_last={udp_rx_last}")
+            require(udp_rx_first >= udp_t0 and udp_rx_last >= udp_rx_first and policer_span_min <= policer_span_max,
+                    f"non-causal UDP monotonic timestamps: t0={udp_t0} rx_first={udp_rx_first} rx_last={udp_rx_last} "
+                    f"span_min={policer_span_min:.6f}s span_max={policer_span_max:.6f}s")
             require(abs(scoped_elapsed - scoped_rx_span) < 0.03,
                     f"UDP tx_elapsed ({scoped_elapsed:.6f}s) diverged from rx_span ({scoped_rx_span:.6f}s)")
             require(udp_rl_delta > 0,

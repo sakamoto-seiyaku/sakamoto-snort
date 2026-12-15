@@ -87,7 +87,7 @@ for identity in ("policy_generation == policy->generation", "policy_revision == 
 PY
 
 cmake -S "$repo_root" -B "$fixture_root/build" -G Ninja >/dev/null
-cmake --build "$fixture_root/build" --target sakamoto_quic_crypto >/dev/null
+cmake --build "$fixture_root/build" --target sakamoto_quic_crypto sakamoto_svi_ffi_build >/dev/null
 for mode in off on; do
   experiment_flags=()
   if [[ "$mode" == on ]]; then
@@ -101,8 +101,16 @@ for mode in off on; do
   "$repo_root/src/product/vpp/product_flow_udp.c" \
   "$repo_root/src/product/vpp/product_flow_icmp.c" \
   "$repo_root/src/product/vpp/product_flow_tcp.c" \
-  "$source" "$repo_root/src/product/vpp/product_flow_sni.c" "$repo_root/src/product/vpp/product_flow_dtls.c" \
+  "$source" \
+  "$repo_root/src/product/vpp/product_svi.c" \
+  "$repo_root/src/product/vpp/product_flow_lpi.c" \
+  "$repo_root/src/product/vpp/product_flow_sni.c" \
+  "$repo_root/src/product/vpp/product_flow_http.c" \
+  "$repo_root/src/product/vpp/product_http_target.c" \
+  "$repo_root/src/product/vpp/product_socks_target.c" \
+  "$repo_root/src/product/vpp/product_flow_dtls.c" \
   "$repo_root/src/product/vpp/product_flow_quic.c" "$test_source" \
+  "$fixture_root/build/svi-ffi/libsvi_ffi.a" \
   "$fixture_root/build/third_party/mbedtls/libsakamoto_quic_crypto.a" \
   -o "$fixture_root/product-flow-entry-test-$mode"
 
