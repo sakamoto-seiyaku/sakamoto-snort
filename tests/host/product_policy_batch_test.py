@@ -887,6 +887,21 @@ static void reader_protection(void) {
   assert(current.identity.revision==3 && current.sequence==4 && current.bank_index==0);
   product_policy_snapshot_release(g,&current);
   assert(!g->l4_policy_bank_readers[0] && !g->l4_policy_bank_readers[1]);
+
+  /* Per-worker cacheline reader slot drain protection (Cut 6c INFO-1). */
+  reset_graph();
+  g->l4_policy_banks[0].domains=(product_domains_t *)&retired_domain_marker;
+  product_policy_snapshot_acquire_worker(g,0,&held); retired_bank=held.bank_index;
+  assert(g->policy_workers[0].l4_bank_readers[retired_bank]==1 && g->l4_policy_bank_readers[retired_bank]==0);
+  publish_revision(2); atomic_store(&wait_enabled,1);
+  assert(!pthread_create(&thread,NULL,writer,NULL));
+  while(!atomic_load(&wait_seen)) { assert(!atomic_load(&writer_done)); sched_yield(); }
+  assert(!atomic_load(&writer_done) && !atomic_load(&retired_destroyed));
+  product_policy_snapshot_release_worker(g,0,&held);
+  assert(!pthread_join(thread,NULL));
+  assert(atomic_load(&writer_done) && atomic_load(&retired_destroyed)==1);
+  assert(!g->policy_workers[0].l4_bank_readers[0] && !g->policy_workers[0].l4_bank_readers[1]
+         && !g->l4_policy_bank_readers[0] && !g->l4_policy_bank_readers[1]);
 }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 static void bounded_node(void) {

@@ -138,6 +138,7 @@ typedef struct
   u8 identity_fault;
   u8 verdict_fault_next; /* CLI-only one-shot, real sendto(MSG_OOB) rejection. */
   u8 verdict_id_fault_next; /* CLI-only wrong middle ID in an eligible window. */
+  u8 verdict_id_faulted; /* Sticky once a faulted ID leaves an unmatched kernel packet. */
   u8 verdict_id_probe_expired; /* Sticky until this queue generation retires. */
   u8 listener_fault_after_submit; /* CLI-only: one real admitted packet. */
   u16 withheld_count;
@@ -1332,7 +1333,7 @@ typedef struct
   product_root_nfqueue_pending_t *pending;
   u32 buffer_index, verdict, mark;
   int send_flags, capacity_bypass, dns_admission_drop, set_mark;
-  u8 origin_local, batch_nm;
+  u8 origin_local, batch_nm, suppress_batch;
 } product_root_verdict_work_t;
 
 static int
@@ -1646,10 +1647,11 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
    * mark-free window ending at lane->last_packet_id with zero queue losses.
    * Under these invariants kernel id <= max_id equals work[0..count-1] exactly. */
   if (lane->verdict_batch_enabled && count >= 2 && lane->pending_count == 0
+      && !work[0].suppress_batch && !lane->verdict_failed
       && !lane->recv_enobufs && !lane->identity_losses
       && !lane->reserve_losses && !lane->receive_overruns
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
-      && !lane->verdict_id_fault_next
+      && !lane->verdict_id_fault_next && !lane->verdict_id_faulted
 #endif
       )
     {
@@ -1751,6 +1753,7 @@ product_root_nfqueue_send_verdict_window (product_root_verdict_work_t *work, u32
         {
           /* Only the wire ID changes; settle the original obligation once. */
           lane->verdict_id_fault_next = 0;
+          lane->verdict_id_faulted = 1;
           fprintf (stderr, "s297 event=verdict_id_fault generation=%llu lane=%u original=%u wire=%u position=%u count=%u\n",
             (unsigned long long) lane->generation, lane->lane_index, packet_id,
             UINT32_MAX, i, count);
@@ -2003,6 +2006,8 @@ product_root_nfqueue_complete_batch_from_graph (vlib_main_t *vm,
       /* Preserve origin order: only a lane or syscall flag change splits a run. */
       if (n_work && (work[0].lane != next->lane || work[0].send_flags != next->send_flags))
         {
+          if (work[0].lane == next->lane)
+            work[0].suppress_batch = 1;
           if (nm_local) clib_atomic_fetch_add_relax (&nm->origin_local_completions, nm_local);
           if (nm_remote) clib_atomic_fetch_add_relax (&nm->origin_remote_completions, nm_remote);
           clib_atomic_fetch_add_relax (&nm->buffer_returns, n_work);
@@ -2378,9 +2383,11 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
               && packet.payload_length == lane->copy_range
               && packet.captured_length <= UINT16_MAX)
             {
-              int is_dns_port = 0;
+              /* Disallow bounded GSO when IPv6 carries extension headers so we
+               * never admit a truncated >4096 B IPv6+ext-hdr DNS packet. */
               if (packet.protocol == IPPROTO_UDP || packet.protocol == IPPROTO_TCP)
                 {
+                  int is_dns_port = 0;
                   u32 l3_off = packet.ip_family == 4
                     ? (u32) (packet.payload[0] & 0x0fU) * 4U : 40U;
                   if (l3_off >= (packet.ip_family == 4 ? 20U : 40U)
@@ -2393,8 +2400,12 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
                       if (sp == 53U || dp == 53U)
                         is_dns_port = 1;
                     }
+                  bounded_gso = !is_dns_port;
                 }
-              bounded_gso = !is_dns_port;
+              else if (packet.ip_family == 4)
+                {
+                  bounded_gso = 1;
+                }
             }
         }
       int complete = parsed
@@ -2468,9 +2479,11 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       if (lane->staging)
         {
           /* Copy only the 128B L3/L4 header prefix for ordinary staged traffic
-           * (full buffer prefix only for DNS/trace/IPv6-ext); all parsers read
-           * full captured bytes + wire_len through product_packet_view(). */
+           * (full buffer prefix for DNS/trace/IPv4-frag/IPv6-ext); all parsers
+           * read full captured bytes + wire_len through product_packet_view(). */
           int need_full = trace_seen
+            || (packet.ip_family == 4 && packet.payload_length >= 8U
+                && (((packet.payload[6] & 0x3fU) != 0U) || packet.payload[7] != 0U))
             || (packet.ip_family == 6 && packet.protocol != IPPROTO_TCP
                 && packet.protocol != IPPROTO_UDP);
           if (!need_full && (packet.protocol == IPPROTO_UDP || packet.protocol == IPPROTO_TCP))

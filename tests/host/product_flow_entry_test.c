@@ -851,6 +851,30 @@ int main(void) {
         assert(ho2.entry->http_mode == PRODUCT_HTTP_ACTIVE);
         assert(product_flow_lpi(ho2.entry)->stop_reason != 0 && product_flow_sni(ho2.entry)->stop != 0);
         assert(ho2.entry->http.identify_done == 0U && product_flow_entry_is_identify_done(ho2.entry) == 0);
+        /* Cut 6c-fix P1-2: bounded GSO capture (avail < wire) MUST inspect prefix and mark stream gap unavailable. */
+        {
+          uint8_t gso_prefix[4040];
+          static const char gso_hdr[] =
+            "POST /upload HTTP/1.1\r\nHost: blocked.gso.example\r\nContent-Length: 9000\r\n\r\n";
+          memcpy(gso_prefix, gso_hdr, sizeof(gso_hdr) - 1U);
+          memset(gso_prefix + (sizeof(gso_hdr) - 1U), 'B', sizeof(gso_prefix) - (sizeof(gso_hdr) - 1U));
+          hf2.is_gso = 1;
+          hf2.tcp_flags = 0x18;
+          hf2.tcp_sequence = 501U + (PRODUCT_LPI_MAX_ATTEMPTS + 2U) * (uint32_t)(sizeof(http_req) - 1U);
+          hf2.transport_length = 20U + 9080U;
+          hp2 = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 40U + 9080U, 9005000ULL);
+          hp2.facts = &hf2;
+          assert(product_flow_entry_observe(cpool, &ha2, &hp2, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &ho2) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+          assert(product_flow_entry_identify(cpool, hslot2, 1, hinc2, &hf2, gso_prefix, sizeof(gso_prefix)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+          assert(ho2.entry->http_state->pending_count == 1);
+          assert(ho2.entry->cold->pending[0].kind == PRODUCT_HTTP_TARGET_NAME);
+          assert(strcmp(ho2.entry->cold->pending[0].name, "blocked.gso.example") == 0);
+          /* Unseen tail past 4040 B marks parser unavailable so later keep-alive never reuses stale current. */
+          assert(ho2.entry->http_state->unavailable == 1);
+          /* Non-GSO truncated payload MUST still return INVALID_PACKET. */
+          hf2.is_gso = 0;
+          assert(product_flow_entry_identify(cpool, hslot2, 1, hinc2, &hf2, gso_prefix, sizeof(gso_prefix)) == PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
+        }
       }
       /* Cut 3d: product_owner_assign fast modulo parity across worker_count=1, power-of-2, non-power-of-2 */
       {

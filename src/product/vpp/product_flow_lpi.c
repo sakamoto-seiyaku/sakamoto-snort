@@ -289,10 +289,13 @@ product_flow_entry_status_t product_flow_entry_identify (
     ? entry->origin_is_endpoint_a : !entry->origin_is_endpoint_a;
   const uint8_t *source = source_is_a ? entry->key.address_a : entry->key.address_b;
   const uint8_t *destination = source_is_a ? entry->key.address_b : entry->key.address_a;
+  uint32_t expected_len = facts->transport_length >= facts->l4_header_length
+    ? (uint32_t)facts->transport_length - facts->l4_header_length : 0;
   if (facts->protocol != entry->key.protocol || facts->ip_family != entry->key.ip_family
       || facts->l4_status != PRODUCT_PACKET_L4_COMPLETE
       || facts->transport_length < facts->l4_header_length
-      || length != (uint32_t)facts->transport_length - facts->l4_header_length
+      || (facts->is_gso ? (length > expected_len || (expected_len > 0 && length == 0))
+                        : (length != expected_len))
       || memcmp (facts->source_address, source, 16)
       || memcmp (facts->destination_address, destination, 16)
       || facts->source_port != (source_is_a ? entry->key.transport.ports.a : entry->key.transport.ports.b)

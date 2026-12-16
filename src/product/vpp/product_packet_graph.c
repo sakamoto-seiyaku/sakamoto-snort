@@ -1252,7 +1252,9 @@ product_metadata_span_valid (const product_buffer_metadata_t *metadata,
       if (!product_packet_graph_get_platform_facts (buffer, metadata->generation, &platform))
         return 0;
       product_packet_view_t view = product_packet_view (buffer, &platform);
-      if (view.wire_length != metadata->packet_length)
+      if ((platform.availability & PRODUCT_PLATFORM_ROOT_GSO)
+          ? (view.wire_length != metadata->packet_length)
+          : (view.wire_length < metadata->packet_length))
         return 0;
       if (view.length > readable)
         readable = view.length;
@@ -1992,11 +1994,13 @@ VLIB_NODE_FN (product_packet_admit_node)
       product_metadata_load (buffer, &initial_metadata);
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       product_packet_graph_get_platform_facts (buffer, initial->generation, &ingress.platform);
-      if (!(ingress.platform.availability & PRODUCT_PLATFORM_ROOT_GSO) &&
-          PREDICT_FALSE (product_packet_may_be_fragment (
-            vlib_buffer_get_current (buffer), buffer->current_length)) &&
-          product_fragment_dispatch (vm, node, buffer_index, initial))
-        continue;
+      if (!(ingress.platform.availability & PRODUCT_PLATFORM_ROOT_GSO))
+        {
+          product_packet_view_t fview = product_packet_view (buffer, &ingress.platform);
+          if (PREDICT_FALSE (product_packet_may_be_fragment (fview.data, fview.length)) &&
+              product_fragment_dispatch (vm, node, buffer_index, initial))
+            continue;
+        }
 #else
       if (!clib_atomic_load_acq_n (&graph->accepting))
         {
@@ -2046,6 +2050,7 @@ VLIB_NODE_FN (product_packet_admit_node)
           product_packet_view_t view = product_packet_view (buffer, &ingress.platform);
           ingress.data = view.data;
           ingress.length = view.length;
+          ingress.wire_length = view.wire_length;
           ingress.origin_obligation_id = initial->origin_obligation_id;
           admit_result = product_packet_admit (&layout, &ingress, lease);
         }
@@ -4647,6 +4652,13 @@ product_packet_graph_flow_observe (
           u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
           u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
             ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
+          if (lease->facts.is_gso && length)
+            {
+              product_packet_view_t view = product_packet_view (buffer, &lease->platform);
+              if (view.length < view.wire_length && offset <= view.length
+                  && view.length - offset < length)
+                length = view.length - offset;
+            }
           const u8 *payload = product_packet_slice (buffer, &lease->platform, offset, length);
           if (payload)
             status = product_flow_entry_identify (pool, observation.slot,
@@ -7159,6 +7171,13 @@ product_packet_graph_http_targets (
   u32 id_off = lease->facts.transport_offset + lease->facts.l4_header_length;
   u32 id_len = lease->facts.transport_length >= lease->facts.l4_header_length
     ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
+  if (lease->facts.is_gso && id_len)
+    {
+      product_packet_view_t id_view = product_packet_view (id_buf, &lease->platform);
+      if (id_view.length < id_view.wire_length && id_off <= id_view.length
+          && id_view.length - id_off < id_len)
+        id_len = id_view.length - id_off;
+    }
   int identify_ran = observation->tracker.facts.state != PRODUCT_CT_INVALID
     && product_packet_slice (id_buf, &lease->platform, id_off, id_len) != NULL;
   int decided = 0;
@@ -7199,6 +7218,13 @@ product_packet_graph_http_targets (
       u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
       u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
         ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
+      if (lease->facts.is_gso && length)
+        {
+          product_packet_view_t view = product_packet_view (buffer, &lease->platform);
+          if (view.length < view.wire_length && offset <= view.length
+              && view.length - offset < length)
+            length = view.length - offset;
+        }
       const u8 *payload = product_packet_slice (buffer, &lease->platform, offset, length);
       int give_up = batch + 1 >= PRODUCT_HTTP_BATCHES || !payload;
       if (product_flow_http_resume (pool, observation->slot, generation, entry->incarnation, &lease->facts,

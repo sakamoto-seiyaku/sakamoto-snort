@@ -229,10 +229,23 @@ product_fragment_assemble (vlib_main_t *vm, vlib_node_runtime_t *node,
     product_fragment_piece_t *piece = &bundle->pieces[i];
     if (!piece->selected) continue;
     vlib_buffer_t *original = vlib_get_buffer(vm, piece->buffer_index);
+    product_fragment_envelope_t pe = product_fragment_load(vm, piece->buffer_index);
+    product_packet_view_t pview = product_packet_view(original, &pe.platform);
+    if (piece->header_length + piece->length > pview.length) {
+      product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+      return;
+    }
     clib_memcpy_fast(payload + piece->offset,
-      (u8 *)vlib_buffer_get_current(original) + piece->header_length, piece->length);
+      pview.data + piece->header_length, piece->length);
   }
   u8 *bytes = vlib_buffer_get_current(b);
+  product_packet_view_t fview = product_packet_view(b, &e.platform);
+  if (header > fview.length) {
+    product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+    return;
+  }
+  if (fview.data != bytes)
+    clib_memcpy_fast(bytes, fview.data, header);
   clib_memcpy_fast(bytes + header, payload, bundle->total_length);
   if (first->key.family == 4) {
     ip4_header_t *ip = (ip4_header_t *)bytes;
@@ -245,8 +258,12 @@ product_fragment_assemble (vlib_main_t *vm, vlib_node_runtime_t *node,
     bytes[4] = payload_length >> 8; bytes[5] = payload_length;
   }
   b->current_length = length;
+  /* Reassembled bytes now live in the survivor VPP buffer, not the first
+   * fragment's staged receive slot. */
+  e.platform.availability &= ~PRODUCT_PLATFORM_ROOT_STAGED;
+  product_fragment_store(vm, bi, &e);
   product_packet_ingress_t ingress = {
-    .data = bytes, .length = length,
+    .data = bytes, .length = length, .wire_length = length,
     .current_worker = vlib_get_worker_index(vm->thread_index),
     .origin_obligation_id = e.obligation.token, .platform = e.platform
   };
@@ -327,7 +344,8 @@ VLIB_NODE_FN(product_fragment_input_node)
       product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_STOP);
       continue;
     }
-    if (product_fragment_parse(vlib_buffer_get_current(b), b->current_length, &piece, &facts) != 1) {
+    product_packet_view_t view = product_packet_view(b, &e.platform);
+    if (product_fragment_parse(view.data, view.length, &piece, &facts) != 1) {
       product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
       continue;
     }
@@ -385,14 +403,14 @@ product_fragment_dispatch (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
 {
   if (metadata->fragment_bundle_count) return 0;
   vlib_buffer_t *b = vlib_get_buffer(vm, bi);
-  product_fragment_piece_t piece;
-  product_packet_facts_t facts;
-  int parsed = product_fragment_parse(vlib_buffer_get_current(b), b->current_length,
-                                      &piece, &facts);
-  if (!parsed) return 0;
   product_buffer_platform_metadata_t saved;
   clib_memcpy_fast(&saved, b->opaque, sizeof(saved));
-  u32 family = ((u8 *)vlib_buffer_get_current(b))[0] >> 4;
+  product_packet_view_t view = product_packet_view(b, &saved.platform);
+  product_fragment_piece_t piece;
+  product_packet_facts_t facts;
+  int parsed = product_fragment_parse(view.data, view.length, &piece, &facts);
+  if (!parsed) return 0;
+  u32 family = view.length ? (view.data[0] >> 4) : 0U;
   product_fragment_envelope_t e = {
     .obligation = saved.obligation, .platform = saved.platform,
     .next_range = PRODUCT_FRAGMENT_NONE,

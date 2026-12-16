@@ -15,16 +15,11 @@
 #endif
 
 static size_t
-lazy_zero_page_size (void)
+query_os_page_size (void)
 {
-  /* Only called on control/reset paths (main thread), never on packet paths. */
-  static size_t cached = 0;
-  if (cached)
-    return cached;
-  long ps = sysconf (_SC_PAGESIZE);
-  cached = (ps > 0 && (((size_t) ps) & (((size_t) ps) - 1U)) == 0U)
-           ? (size_t) ps : 4096U;
-  return cached;
+  long raw = sysconf (_SC_PAGESIZE);
+  return (raw > 0 && (((size_t) raw) & (((size_t) raw) - 1U)) == 0U)
+         ? (size_t) raw : 4096U;
 }
 
 static void *
@@ -38,11 +33,13 @@ lazy_zero_alloc (size_t bytes)
 }
 
 static int
-lazy_zero_reclaim_prefix (void *p, size_t used_bytes, size_t mapped_bytes)
+lazy_zero_reclaim_prefix (void *p, size_t used_bytes, size_t mapped_bytes,
+                          size_t page)
 {
   if (!p || !used_bytes || !mapped_bytes)
     return 0;
-  size_t page = lazy_zero_page_size ();
+  if (!page || (page & (page - 1U)) != 0U)
+    page = 4096U;
   size_t len = used_bytes > mapped_bytes ? mapped_bytes : used_bytes;
   if (len <= SIZE_MAX - (page - 1U))
     len = (len + page - 1U) & ~(page - 1U);
@@ -112,7 +109,7 @@ struct product_flow_runtime {
   product_flow_recog_t *recog_slots, *recog_free;
   product_flow_cold_t *cold_slots, *cold_free;
   flow_http_end_t *http_ends, *http_free;
-  size_t recog_bytes, cold_bytes, http_end_bytes;
+  size_t recog_bytes, cold_bytes, http_end_bytes, page_size;
   uint32_t recog_used, cold_used, http_used;
   uint32_t recog_live, cold_live, http_live;
   uint32_t *buckets;
@@ -167,7 +164,7 @@ reclaim_idle_arenas (product_flow_runtime_t *pool, int force)
       && (force || pool->cold_used >= 8U))
     {
       size_t used_bytes = (size_t) pool->cold_used * sizeof (*pool->cold_slots);
-      if (lazy_zero_reclaim_prefix (pool->cold_slots, used_bytes, pool->cold_bytes) == 0)
+      if (lazy_zero_reclaim_prefix (pool->cold_slots, used_bytes, pool->cold_bytes, pool->page_size) == 0)
         {
           pool->cold_used = 0;
           pool->cold_free = NULL;
@@ -177,7 +174,7 @@ reclaim_idle_arenas (product_flow_runtime_t *pool, int force)
       && (force || pool->recog_used >= 160U))
     {
       size_t used_bytes = (size_t) pool->recog_used * sizeof (*pool->recog_slots);
-      if (lazy_zero_reclaim_prefix (pool->recog_slots, used_bytes, pool->recog_bytes) == 0)
+      if (lazy_zero_reclaim_prefix (pool->recog_slots, used_bytes, pool->recog_bytes, pool->page_size) == 0)
         {
           pool->recog_used = 0;
           pool->recog_free = NULL;
@@ -187,7 +184,7 @@ reclaim_idle_arenas (product_flow_runtime_t *pool, int force)
       && (force || pool->http_used >= 32U))
     {
       size_t used_bytes = (size_t) pool->http_used * sizeof (*pool->http_ends);
-      if (lazy_zero_reclaim_prefix (pool->http_ends, used_bytes, pool->http_end_bytes) == 0)
+      if (lazy_zero_reclaim_prefix (pool->http_ends, used_bytes, pool->http_end_bytes, pool->page_size) == 0)
         {
           pool->http_used = 0;
           pool->http_free = NULL;
@@ -200,14 +197,14 @@ reclaim_idle_arenas (product_flow_runtime_t *pool, int force)
       size_t heap_used = (size_t) pool->virgin_next * sizeof (*pool->heap);
       size_t slots_mapped = (size_t) pool->stats.capacity * sizeof (*pool->slots);
       size_t slots_used = (size_t) pool->virgin_next * sizeof (*pool->slots);
-      (void) lazy_zero_reclaim_prefix (pool->heap, heap_used, heap_mapped);
+      (void) lazy_zero_reclaim_prefix (pool->heap, heap_used, heap_mapped, pool->page_size);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       size_t idx_used = (size_t) pool->virgin_next * sizeof (*pool->index);
-      (void) lazy_zero_reclaim_prefix (pool->index, idx_used, pool->index_bytes);
+      (void) lazy_zero_reclaim_prefix (pool->index, idx_used, pool->index_bytes, pool->page_size);
 #endif
       /* Reclaim slots last: if MADV_DONTNEED succeeds, zeroing slots also clears
        * free_head links, so reset virgin_next and free_head atomically with it. */
-      if (lazy_zero_reclaim_prefix (pool->slots, slots_used, slots_mapped) == 0)
+      if (lazy_zero_reclaim_prefix (pool->slots, slots_used, slots_mapped, pool->page_size) == 0)
         {
           pool->virgin_next = 0;
           pool->free_head = NO_SLOT;
@@ -962,6 +959,7 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
     return PRODUCT_FLOW_ENTRY_STATUS_ALLOCATION_FAILED;
   /* Destruction also unmaps partially constructed runtimes. */
   pool->stats.capacity = capacity;
+  pool->page_size = query_os_page_size ();
   pool->recog_bytes = (size_t) capacity * sizeof (*pool->recog_slots);
   pool->cold_bytes = (size_t) capacity * sizeof (*pool->cold_slots);
   pool->http_end_bytes = (size_t) capacity * sizeof (*pool->http_ends);

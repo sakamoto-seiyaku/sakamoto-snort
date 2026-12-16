@@ -841,6 +841,29 @@ static void verdict_batch_fast_path(void) {
   run(8);
   assert(batch_verdict_calls == 1 && !lane->verdict_batch_enabled);
   assert(lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1 && lane->graph_packed_sent == 8);
+  /* 7. Prior lane->verdict_failed > 0 -> MUST NOT use VERDICT_BATCH (prevents sweeping a failed NF_DROP). */
+  reset(8);
+  for (u32 i = 0; i < 8; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 7;
+  lane->verdict_failed = 1;
+  run(8);
+  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1 && lane->graph_packed_sent == 8);
+  /* 8. Same-lane send_flags split -> suppress_batch prevents sweeping the already-deactivated split item. */
+  reset(4);
+  for (u32 i = 0; i < 4; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 3;
+  /* Inject MSG_OOB fault on item 2 so [0..1] splits from [2] on the same lane after item 2 is deactivated. */
+  lane->verdict_fault_next = 1;
+  run(4);
+  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls >= 1);
 #endif
 }
 

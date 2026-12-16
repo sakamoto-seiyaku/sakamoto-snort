@@ -241,6 +241,41 @@ gso_receive(void)
       assert(send(fd[0],wire,nlh->nlmsg_len,0) == nlh->nlmsg_len);
       assert(!product_root_nfqueue_read_ready(&file));
       assert(verdict_count == 2 && last_verdict == NF_DROP && lane->ingress_envelope_rejected == 2);
+      if (family == 6) {
+        /* Truncated IPv6+extension-header GSO (even if inner L4 is DNS/53) MUST fail-closed DROP. */
+        ip[6] = 0; /* Hop-by-Hop ext hdr */
+        ip[40] = 17; ip[41] = 0; /* next=UDP, len=8B */
+        ip[48] = 0x9c; ip[49] = 0x40; ip[50] = 0; ip[51] = 53;
+        hdr.packet_id = htonl(73);
+        offset = NLMSG_LENGTH(sizeof(*nfgen));
+        offset = add_attr(wire,offset,NFQA_PACKET_HDR,&hdr,sizeof(hdr),sizeof(hdr));
+        val = htonl(NFQA_SKB_CSUMNOTREADY | NFQA_SKB_GSO);
+        offset = add_attr(wire,offset,NFQA_SKB_INFO,&val,4,4);
+        val = htonl(wire_len);
+        offset = add_attr(wire,offset,NFQA_CAP_LEN,&val,4,4);
+        offset = add_attr(wire,offset,NFQA_PAYLOAD,ip,sizeof(ip),sizeof(ip));
+        nlh->nlmsg_len = offset;
+        assert(send(fd[0],wire,nlh->nlmsg_len,0) == nlh->nlmsg_len);
+        assert(!product_root_nfqueue_read_ready(&file));
+        assert(verdict_count == 3 && last_verdict == NF_DROP && lane->ingress_envelope_rejected == 3);
+      } else {
+        /* Staged IPv4 fragment > 128 B MUST copy full fragment bytes (not truncated to 128 B). */
+        u8 frag[1480]; memset(frag, 0x33, sizeof(frag));
+        frag[0] = 0x45; frag[2] = (u8)(sizeof(frag) >> 8); frag[3] = (u8)(sizeof(frag) & 0xff);
+        frag[6] = 0x20; frag[7] = 0; /* MF=1, offset=0 */
+        frag[9] = 17;
+        hdr.packet_id = htonl(202);
+        offset = NLMSG_LENGTH(sizeof(*nfgen));
+        offset = add_attr(wire,offset,NFQA_PACKET_HDR,&hdr,sizeof(hdr),sizeof(hdr));
+        offset = add_attr(wire,offset,NFQA_PAYLOAD,frag,sizeof(frag),sizeof(frag));
+        nlh->nlmsg_len = offset;
+        assert(send(fd[0],wire,nlh->nlmsg_len,0) == nlh->nlmsg_len);
+        assert(!product_root_nfqueue_read_ready(&file));
+        assert(queued == 2);
+        vlib_buffer_t *fb = &buffers[captured[1].buffer_index];
+        assert(fb->current_length == sizeof(frag));
+        release_queued();
+      }
       assert(!munmap(lane->staging,lane->staging_arena_bytes));
     }
   close(fd[0]);close(fd[1]);

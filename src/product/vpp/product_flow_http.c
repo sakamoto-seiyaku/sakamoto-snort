@@ -167,6 +167,27 @@ void product_flow_http_observe (product_flow_entry_t *entry, const product_packe
   if (!length) return;
   unsigned previous = product_flow_request_stop (entry);
   feed_target (entry, side, sequence, payload, length);
+  /* On a bounded GSO capture (length < wire payload), after inspecting the
+   * captured prefix (and any resume batches), invalidate further stream
+   * tracking for the unseen tail so keep-alive connections never reuse a
+   * stale http->current across an uninspected segment tail. */
+  uint32_t expected_len = facts->transport_length >= facts->l4_header_length
+    ? (uint32_t) facts->transport_length - facts->l4_header_length : 0U;
+  if (facts->is_gso && length < expected_len && !entry->http.more)
+    {
+      if (entry->http_mode == PRODUCT_HTTP_ACTIVE && side == h->side
+          && h->parser.stop != PRODUCT_HTTP_STOP_TUNNEL)
+        {
+          product_http_target_lost (&h->parser);
+          h->unavailable = 1;
+        }
+      else if (entry->http_mode == PRODUCT_HTTP_SOCKS
+               && h->socks.stop != PRODUCT_SOCKS_STOP_TUNNEL)
+        {
+          product_socks_target_lost (&h->socks);
+          h->unavailable = 1;
+        }
+    }
   unsigned stop = product_flow_request_stop (entry);
   if (stop != previous)
     {
