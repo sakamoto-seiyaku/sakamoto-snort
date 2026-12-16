@@ -584,7 +584,7 @@ static int udp_direct_output_fast(owner_session_t *s, const uint8_t *payload,
   uint16_t udp_len_be = htons(udp_len);
   uint64_t psum = (uint64_t)htons(17U) + udp_len_be;
   if (v6) {
-    uint32_t ver_tc_fl = htonl(0x60000000U);
+    uint32_t ver_tc_fl = htonl(0x60000000U | ((uint32_t)pcb->tos << 20));
     memcpy(hdr, &ver_tc_fl, 4);
     memcpy(hdr + 4, &udp_len_be, 2);
     hdr[6] = 17U;

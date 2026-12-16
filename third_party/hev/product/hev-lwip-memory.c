@@ -23,11 +23,12 @@ enum {
   LWIP_SLAB_NONE = UINT16_MAX
 };
 
-/* Tight non-bloating size classes matched to exact lwIP hot objects
- * (pbuf=24B, tcp_seg=32B, udp_pcb/FIN PBUF_RAM<=96B, tcp_pcb=256..320B,
- * PBUF_POOL=8248+pbuf<=8448B). Unmatched sizes fall through to exact malloc()
+/* Tight non-bloating size classes matched to compiled Sakamoto lwIP memp
+ * sizes (lwipopts.h PBUF_POOL_BUFSIZE=2048 -> memp_PBUF=24B, memp_TCP_SEG=32B,
+ * memp_UDP_PCB=88B / FIN PBUF_RAM<=96B, memp_TCP_PCB=296B,
+ * memp_PBUF_POOL=2072B). Unmatched gap sizes fall through to exact malloc()
  * so long-lived allocations never suffer multi-kilobyte internal fragmentation. */
-static const size_t lwip_slab_sizes[LWIP_SLAB_CLASSES] = { 32U, 96U, 320U, 8448U };
+static const size_t lwip_slab_sizes[LWIP_SLAB_CLASSES] = { 32U, 96U, 320U, 2112U };
 static const uint16_t lwip_slab_caps[LWIP_SLAB_CLASSES] = { 64U, 64U, 32U, 16U };
 
 static inline uint16_t lwip_slab_class_for(size_t size)
@@ -35,7 +36,7 @@ static inline uint16_t lwip_slab_class_for(size_t size)
   if (size <= 32U) return 0U;
   if (size <= 96U) return 1U;
   if (size >= 240U && size <= 320U) return 2U;
-  if (size >= 8192U && size <= 8448U) return 3U;
+  if (size >= 2048U && size <= 2112U) return 3U;
   return LWIP_SLAB_NONE;
 }
 
@@ -79,7 +80,7 @@ void *hev_lwip_malloc(size_t size)
     header = malloc(sizeof(*header) + alloc_bytes);
     if (!header)
       return NULL;
-    if (owner->slab_cache_enabled)
+    if (owner->slab_cache_enabled && cls < LWIP_SLAB_CLASSES)
       ++owner->slab_misses;
   }
   header->allocation.owner = owner;

@@ -2,6 +2,8 @@
 #include "hev-lwip-context.h"
 #include "hev-ring-buffer.h"
 #include "lwip/init.h"
+#include "lwip/pbuf.h"
+#include "lwip/memp.h"
 #include <assert.h>
 #include <signal.h>
 #include <stdint.h>
@@ -155,8 +157,8 @@ int main(void)
   uint64_t allocs_before = a.heap_allocations;
   void *s0a = hev_lwip_malloc(32);
   void *s1a = hev_lwip_malloc(88);
-  void *s2a = hev_lwip_malloc(264);
-  void *s3a = hev_lwip_malloc(8272);
+  void *s2a = hev_lwip_malloc(296);
+  void *s3a = hev_lwip_malloc(2072);
   void *smid = hev_lwip_malloc(180);   /* unslotted gap: exact malloc, zero bloat */
   void *sbig = hev_lwip_malloc(16384); /* oversize: exact malloc */
   assert(s0a && s1a && s2a && s3a && smid && sbig);
@@ -164,7 +166,7 @@ int main(void)
   assert((uintptr_t)s1a % _Alignof(max_align_t) == 0);
   assert((uintptr_t)s2a % _Alignof(max_align_t) == 0);
   assert((uintptr_t)s3a % _Alignof(max_align_t) == 0);
-  assert(a.slab_misses == 6 && a.slab_hits == 0);
+  assert(a.slab_misses == 4 && a.slab_hits == 0);
   hev_lwip_free(s0a); hev_lwip_free(s1a); hev_lwip_free(s2a); hev_lwip_free(s3a);
   hev_lwip_free(smid); hev_lwip_free(sbig);
   assert(a.slab_count[0] == 1 && a.slab_count[1] == 1 &&
@@ -173,11 +175,11 @@ int main(void)
   void *s0b = hev_lwip_malloc(24);
   void *s1b = hev_lwip_malloc(72);
   void *s2b = hev_lwip_malloc(256);
-  void *s3b = hev_lwip_malloc(8248);
+  void *s3b = hev_lwip_malloc(2072);
   assert(s0b == s0a && s1b == s1a && s2b == s2a && s3b == s3a);
   assert(a.slab_hits == 4 && a.slab_count[0] == 0 && a.slab_count[1] == 0 &&
          a.slab_count[2] == 0 && a.slab_count[3] == 0);
-  assert(a.heap_live == 4 && a.heap_bytes == 24 + 72 + 256 + 8248);
+  assert(a.heap_live == 4 && a.heap_bytes == 24 + 72 + 256 + 2072);
   hev_lwip_free(s0b); hev_lwip_free(s1b); hev_lwip_free(s2b); hev_lwip_free(s3b);
   assert(a.slab_count[0] == 1 && a.slab_count[1] == 1 &&
          a.slab_count[2] == 1 && a.slab_count[3] == 1);
@@ -186,6 +188,28 @@ int main(void)
     assert(a.slab_count[c] == 0 && a.slab_head[c] == NULL);
   assert(a.heap_live == 0 && a.heap_bytes == 0 && a.heap_allocations == a.heap_frees);
   assert(a.heap_allocations == allocs_before + 10);
+
+  /* Verify real compiled lwIP PBUF_POOL & MEMP_TCP_PCB hit Classes 3 and 2. */
+  uint64_t hits_before = a.slab_hits, misses_before = a.slab_misses;
+  struct pbuf *pb1 = pbuf_alloc(PBUF_RAW, 1500, PBUF_POOL);
+  assert(pb1);
+  assert(a.slab_misses == misses_before + 1);
+  pbuf_free(pb1);
+  assert(a.slab_count[3] == 1);
+  struct pbuf *pb2 = pbuf_alloc(PBUF_RAW, 1500, PBUF_POOL);
+  assert(pb2 == pb1 && a.slab_hits == hits_before + 1 && a.slab_count[3] == 0);
+  pbuf_free(pb2);
+  void *pcb1 = memp_malloc(MEMP_TCP_PCB);
+  assert(pcb1);
+  memp_free(MEMP_TCP_PCB, pcb1);
+  assert(a.slab_count[2] == 1);
+  void *pcb2 = memp_malloc(MEMP_TCP_PCB);
+  assert(pcb2 == pcb1 && a.slab_hits == hits_before + 2 && a.slab_count[2] == 0);
+  memp_free(MEMP_TCP_PCB, pcb2);
+  hev_lwip_context_drain_cache(&a);
+  for (unsigned c = 0; c < 4; ++c)
+    assert(a.slab_count[c] == 0 && a.slab_head[c] == NULL);
+  assert(a.heap_live == 0 && a.heap_bytes == 0 && a.heap_allocations == a.heap_frees);
   assert(!b.heap_live && !b.heap_bytes && b.heap_allocations == b.heap_frees);
   hev_lwip_context_bind(NULL);
   hev_lwip_free(NULL);

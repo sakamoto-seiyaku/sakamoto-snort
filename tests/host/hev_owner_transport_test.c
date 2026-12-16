@@ -391,6 +391,124 @@ static hev_owner_output_result_t recvmmsg_output(void *opaque,
   return HEV_OWNER_OUTPUT_ACCEPTED;
 }
 
+static unsigned test_return_avail_budget = 64U;
+static unsigned test_return_avail_calls = 0U;
+static unsigned test_return_avail_cb(unsigned owner_index, uint64_t generation)
+{
+  (void)owner_index; (void)generation;
+  ++test_return_avail_calls;
+  return test_return_avail_budget;
+}
+
+static uint16_t recvmmsg_last_udp_csum = 0U;
+static hev_owner_output_result_t recvmmsg_edge_output(
+  void *opaque, const hev_owner_span_t *spans, unsigned count, size_t total_len,
+  const hev_owner_facts_t *facts, uint64_t generation, uint64_t serial)
+{
+  fixture_t *f = opaque;
+  (void)facts; (void)serial;
+  assert(generation == 7 && count >= 1 && count <= 2);
+  uint8_t packet[1600];
+  size_t total = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    assert(total + spans[i].length <= sizeof(packet));
+    memcpy(packet + total, spans[i].data, spans[i].length);
+    total += spans[i].length;
+  }
+  assert(total == total_len);
+  int v6 = (packet[0] >> 4) == 6;
+  size_t ip = v6 ? 40U : (size_t)(packet[0] & 0x0fU) * 4U;
+  const uint8_t *udp = packet + ip;
+  uint16_t csum = (uint16_t)(((uint16_t)udp[6] << 8) | udp[7]);
+  assert(csum != 0U);
+  recvmmsg_last_udp_csum = csum;
+  struct pbuf p = {.payload = (void *)udp, .tot_len = (u16_t)(total - ip), .len = (u16_t)(total - ip)};
+  if (v6) {
+    ip6_addr_t src, dst;
+    memcpy(src.addr, packet + 8, 16);
+    memcpy(dst.addr, packet + 24, 16);
+    assert(!ip6_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  } else {
+    ip4_addr_t src, dst;
+    memcpy(&src.addr, packet + 12, 4);
+    memcpy(&dst.addr, packet + 16, 4);
+    assert(!inet_chksum(packet, ip) && !inet_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  }
+  ++f->outputs;
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static void check_recvmmsg_edges(hev_owner_config_t config)
+{
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  assert(fd >= 0);
+  struct sockaddr_in addr4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t len = sizeof(addr4);
+  assert(!bind(fd, (struct sockaddr *)&addr4, len) && !getsockname(fd, (struct sockaddr *)&addr4, &len));
+  fixture_t f = {0};
+  config.output = recvmmsg_edge_output;
+  config.return_available = test_return_avail_cb;
+  config.opaque = &f;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner);
+  warm_udp(owner, &f, 0, fd, ntohs(addr4.sin_port));
+  assert(!getsockname(f.original_fd, (struct sockaddr *)&addr4, &len));
+
+  /* 1) return_available credit bounding: avail=3 caps batch without dropping queued datagrams. */
+  uint8_t small[32];
+  memset(small, 0x5a, sizeof(small));
+  for (int i = 0; i < 6; ++i)
+    assert(sendto(fd, small, sizeof(small), 0, (struct sockaddr *)&addr4, len) == (ssize_t)sizeof(small));
+  struct pollfd ready = {f.original_fd, POLLIN, 0};
+  assert(poll(&ready, 1, 1000) == 1);
+  test_return_avail_budget = 3U;
+  test_return_avail_calls = 0U;
+  step(owner);
+  assert(test_return_avail_calls >= 1U && f.outputs <= 6U);
+  for (int i = 0; i < 6 && f.outputs < 6U; ++i) step(owner);
+  assert(f.outputs == 6U);
+
+  /* 2) avail=0 clamps batch=1U (no zero-count recvmmsg spin). */
+  test_return_avail_budget = 0U;
+  assert(sendto(fd, small, sizeof(small), 0, (struct sockaddr *)&addr4, len) == (ssize_t)sizeof(small));
+  assert(poll(&ready, 1, 1000) == 1);
+  step(owner);
+  assert(f.outputs == 7U);
+
+  /* 3) MSG_TRUNC oversize datagram (> max_packet_bytes - 28 = 1472) rejected without killing session. */
+  test_return_avail_budget = 64U;
+  uint8_t huge[1600];
+  memset(huge, 0x7e, sizeof(huge));
+  assert(sendto(fd, huge, sizeof(huge), 0, (struct sockaddr *)&addr4, len) == (ssize_t)sizeof(huge));
+  assert(sendto(fd, small, sizeof(small), 0, (struct sockaddr *)&addr4, len) == (ssize_t)sizeof(small));
+  assert(poll(&ready, 1, 1000) == 1);
+  for (int i = 0; i < 6 && f.outputs < 8U; ++i) step(owner);
+  assert(f.outputs == 8U);
+
+  /* 4) RFC 768 zero-checksum (0x0000 -> 0xFFFF): compute 2-byte payload whose
+   *    1's-complement sum with pseudo+UDP header equals 0xFFFF. */
+  uint16_t zero_payload = 0;
+  {
+    /* Probe with 2-byte zero payload first to read the exact wire checksum csum0;
+     * raw sum was ~csum0, so adding (uint16_t)csum0 in wire order produces 0xFFFF -> ~0xFFFF=0 -> 0xFFFF. */
+    uint8_t z[2] = {0, 0};
+    assert(sendto(fd, z, 2, 0, (struct sockaddr *)&addr4, len) == 2);
+    assert(poll(&ready, 1, 1000) == 1);
+    for (int i = 0; i < 6 && f.outputs < 9U; ++i) step(owner);
+    assert(f.outputs == 9U);
+    zero_payload = htons(recvmmsg_last_udp_csum == 0xffffU ? 0U : recvmmsg_last_udp_csum);
+  }
+  assert(sendto(fd, &zero_payload, 2, 0, (struct sockaddr *)&addr4, len) == 2);
+  assert(poll(&ready, 1, 1000) == 1);
+  for (int i = 0; i < 6 && f.outputs < 10U; ++i) step(owner);
+  assert(f.outputs == 10U && recvmmsg_last_udp_csum == 0xffffU);
+
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+  close(fd);
+}
+
 static void check_recvmmsg_burst(hev_owner_config_t config, int v6)
 {
   int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -999,8 +1117,14 @@ int main(int argc, char **argv)
     assert(scalar_calls);
     assert(!setenv("SAKAMOTO_PRODUCT_VPN_UDP_GRO", "0", 1));
     check_gro(config, 0, 0, 0);
+    /* Exercise recvmmsg + udp_direct_output_fast under BOTH fast_chksum=0 and fast_chksum=1. */
     check_recvmmsg_burst(config, 0);
     check_recvmmsg_burst(config, 1);
+    check_recvmmsg_edges(config);
+    assert(!setenv("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM", "1", 1));
+    check_recvmmsg_burst(config, 0);
+    check_recvmmsg_burst(config, 1);
+    check_recvmmsg_edges(config);
     return 0;
   }
   check_udp_segment(config, endpoint, port);

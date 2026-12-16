@@ -2218,9 +2218,12 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
     return NULL;
   }
   /* Synchronous receive scratch: holds either a 64 KiB UDP GRO super-datagram
-   * or up to UDP_RECV_BATCH full-MTU datagrams for batched recvmmsg(). */
+   * or up to UDP_RECV_BATCH full-MTU datagrams for batched recvmmsg(), while
+   * always remaining at least max_packet_bytes for local_udp copies. */
   size_t per_slot = config->max_packet_bytes > 28U ? (size_t)(config->max_packet_bytes - 28U) : 1500U;
   size_t batch_scratch = per_slot <= 10240U ? (size_t)UDP_RECV_BATCH * per_slot : per_slot;
+  if (batch_scratch < config->max_packet_bytes)
+    batch_scratch = config->max_packet_bytes;
   owner->scratch_size = (owner->stats.udp_gro_enabled && batch_scratch < UINT16_MAX)
     ? (size_t)UINT16_MAX : batch_scratch;
   owner->scratch = malloc(owner->scratch_size);
