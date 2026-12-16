@@ -401,6 +401,7 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-consumer-terminal-") as tmp:
     src.write_text(prefix + types + deps + consumer_fn + terminal_fn + suffix)
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-fno-pie", "-no-pie",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
         "-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1",
         "-DSAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS=1",

@@ -3,6 +3,7 @@
 partial-init rollback, stopped capacity resize (P1-1), and worker-count shrink (P1-2)."""
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -382,16 +383,19 @@ def main() -> int:
         c_path.write_text(src)
         subprocess.run(
             [
-                "cc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                os.environ.get("CC", "cc"), "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fno-pie", "-no-pie",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                 str(c_path), "-o", str(bin_path),
             ],
             check=True,
+            timeout=30,
         )
         subprocess.run(
             [str(bin_path)],
             check=True,
-            env={"ASAN_OPTIONS": "detect_leaks=0:handle_segv=1"},
+            env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0:handle_segv=0"),
+            timeout=15,
         )
     return 0
 

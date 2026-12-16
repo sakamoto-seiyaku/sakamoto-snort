@@ -520,6 +520,7 @@ run_host() {
         sakamoto-product-rule-config-test
         sakamoto-product-l4-policy-test
         sakamoto-product-flow-entry-test
+        sakamoto-product-flow-slab-test
         sakamoto-product-flow-tcp-test
         sakamoto-product-flow-sni-test
         sakamoto-product-flow-timeout-test
@@ -536,6 +537,8 @@ run_host() {
         sakamoto-product-root-defaults-test
         sakamoto-product-packet-batch-test
         sakamoto-product-policy-batch-test
+        sakamoto-product-consumer-terminal-test
+        sakamoto-product-flow-pools-lifecycle-test
         sakamoto-android-runtime-contract
         sakamoto-android-runtime-teardown-contract
         sakamoto-control-ipc-protocol
