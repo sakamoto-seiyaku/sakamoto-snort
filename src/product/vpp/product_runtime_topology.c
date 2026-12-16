@@ -47,15 +47,51 @@ read_cpu_attribute (uint32_t cpu, const char *attribute, uint32_t *out)
   return 1;
 }
 
-/* Returns 1 when tid is pinned to a single CPU or a homogeneous cluster mask
- * whose CPUs all report the exact same attribute value. Returns 0 if affinity
- * cannot be read, spans heterogeneous clusters, or lacks the attribute. */
+static int
+read_cpu_attribute_sysfs (uint32_t cpu, const char *attribute, uint32_t *out, void *ctx)
+{
+  (void) ctx;
+  return read_cpu_attribute (cpu, attribute, out);
+}
+
+/* Three-state cluster homogeneity check over a CPU affinity set:
+ *  1: non-empty set and every CPU reports the exact same attribute value.
+ *  0: attribute is absent/unreadable on this system (safe to try next attr).
+ * -1: invalid/empty affinity or heterogeneous CPUs (must fail-closed, never
+ *     fall back to a weaker attribute like max_freq). */
+static int
+eval_cluster_attribute_mask (uint64_t cpu_mask, const char *attribute,
+                             product_runtime_cpu_attr_reader_t reader, void *ctx,
+                             uint32_t *out)
+{
+  if (!cpu_mask || !reader) return -1;
+  uint32_t uniform = 0;
+  int found = 0;
+  for (uint32_t cpu = 0; cpu < 64; ++cpu)
+    if ((cpu_mask >> cpu) & 1ULL)
+      {
+        uint32_t value = 0;
+        if (!reader (cpu, attribute, &value, ctx))
+          return 0;
+        if (!found)
+          {
+            uniform = value;
+            found = 1;
+          }
+        else if (value != uniform)
+          return -1;
+      }
+  if (!found) return -1;
+  *out = uniform;
+  return 1;
+}
+
 static int
 pinned_cluster_attribute (int32_t tid, const char *attribute, uint32_t *out)
 {
   cpu_set_t allowed;
   if (tid <= 0 || sched_getaffinity (tid, sizeof (allowed), &allowed))
-    return 0;
+    return -1;
   uint32_t uniform = 0;
   int found = 0;
   for (uint32_t cpu = 0; cpu < CPU_SETSIZE; ++cpu)
@@ -70,11 +106,44 @@ pinned_cluster_attribute (int32_t tid, const char *attribute, uint32_t *out)
             found = 1;
           }
         else if (value != uniform)
-          return 0;
+          return -1;
       }
-  if (!found) return 0;
+  if (!found) return -1;
   *out = uniform;
   return 1;
+}
+
+uint64_t
+product_runtime_topology_owner_local_return_mask_eval (
+  uint32_t count, const uint64_t *owner_cpu_masks, uint64_t io_cpu_mask,
+  product_runtime_cpu_attr_reader_t reader, void *ctx)
+{
+  if (!count || count > PRODUCT_VPP_MAX_FLOW_OWNERS || count > 64) return 0;
+  uint64_t all_mask = count == 64 ? ~0ULL : ((1ULL << count) - 1ULL);
+  if (!owner_cpu_masks || !io_cpu_mask || !reader) return all_mask;
+  static const char *const attrs[2] = {
+    "cpu_capacity",
+    "cpufreq/cpuinfo_max_freq",
+  };
+  for (uint32_t a = 0; a < 2; ++a)
+    {
+      uint32_t io_cap = 0;
+      int io_rc = eval_cluster_attribute_mask (io_cpu_mask, attrs[a], reader, ctx, &io_cap);
+      if (io_rc < 0) return all_mask;
+      if (io_rc == 0) continue;
+      uint64_t mask = 0;
+      int ok = 1;
+      for (uint32_t i = 0; i < count; ++i)
+        {
+          uint32_t cap = 0;
+          int rc = eval_cluster_attribute_mask (owner_cpu_masks[i], attrs[a], reader, ctx, &cap);
+          if (rc < 0) return all_mask;
+          if (rc == 0) { ok = 0; break; }
+          if (cap >= io_cap) mask |= (1ULL << i);
+        }
+      if (ok) return mask;
+    }
+  return all_mask;
 }
 
 uint64_t
@@ -92,13 +161,17 @@ product_runtime_topology_owner_local_return_mask (uint32_t count,
   for (uint32_t a = 0; a < 2; ++a)
     {
       uint32_t io_cap = 0;
-      if (!pinned_cluster_attribute (io_tid, attrs[a], &io_cap)) continue;
+      int io_rc = pinned_cluster_attribute (io_tid, attrs[a], &io_cap);
+      if (io_rc < 0) return all_mask;
+      if (io_rc == 0) continue;
       uint64_t mask = 0;
       int ok = 1;
       for (uint32_t i = 0; i < count; ++i)
         {
           uint32_t cap = 0;
-          if (!pinned_cluster_attribute (owner_tids[i], attrs[a], &cap))
+          int rc = pinned_cluster_attribute (owner_tids[i], attrs[a], &cap);
+          if (rc < 0) return all_mask;
+          if (rc == 0)
             {
               ok = 0;
               break;
@@ -107,6 +180,7 @@ product_runtime_topology_owner_local_return_mask (uint32_t count,
         }
       if (ok) return mask;
     }
+  (void) read_cpu_attribute_sysfs;
   return all_mask;
 }
 
@@ -118,16 +192,21 @@ owner_weights (const int32_t *tids, uint32_t count, uint32_t *weights)
     "cpu_capacity",
     "cpufreq/cpuinfo_max_freq",
   };
-  /* Never mix scheduler capacity and kHz in one map. */
+  /* Never mix scheduler capacity and kHz in one map, and never fall back to
+   * max_freq when cpu_capacity already proved a thread spans heterogeneous CPUs. */
   for (uint32_t a = 0; a < 2; ++a)
     {
       int ok = 1;
       for (uint32_t i = 0; i < count; ++i)
-        if (!pinned_cluster_attribute (tids[i], attrs[a], &weights[i]))
-          {
-            ok = 0;
-            break;
-          }
+        {
+          int rc = pinned_cluster_attribute (tids[i], attrs[a], &weights[i]);
+          if (rc < 0) return 0;
+          if (rc == 0)
+            {
+              ok = 0;
+              break;
+            }
+        }
       if (ok) return 1;
     }
   return 0;

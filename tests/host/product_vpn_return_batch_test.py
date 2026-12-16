@@ -138,11 +138,13 @@ static void product_packet_graph_stop_external(vlib_main_t *vm){assert(vm && !ac
 static product_adapter_obligation_t obligations[64];
 static product_platform_packet_facts_t saved_platform[64];
 static u32 publication_order[64];
+static u32 alloc_max_batch;
 static int vlib_buffer_alloc(vlib_main_t *vm,u32 *index,u32 count){
  assert(vm && vm->thread_index<=owners && count>=1 && count<=sizeof(returns[0].cached_buffers)/sizeof(returns[0].cached_buffers[0]));
  ++alloc_calls;
  if(alloc_fail)return 0;
  u32 n=count;
+ if(alloc_max_batch && n>alloc_max_batch)n=alloc_max_batch;
  if(allocated+n>64)n=64-allocated;
  assert(n>0);
  for(u32 i=0;i<n;++i){index[i]=allocated++;live[index[i]]=1;}
@@ -223,7 +225,7 @@ static product_packet_graph_vpn_batch_t batch={.node=&node,.next=2};
 static void reset(void){
  memset(&tun,0,sizeof(tun));tun.queues=1;memset(results,0,sizeof(results));memset(returns,0,sizeof(returns));memset(buffers,0,sizeof(buffers));
  memset(live,0,sizeof(live));memset(freed,0,sizeof(freed));
- allocated=alloc_calls=alloc_fail=next_calls=fallback_calls=scheduled=callback_active=graph_runs=graph_reject=0;
+ allocated=alloc_calls=alloc_fail=alloc_max_batch=next_calls=fallback_calls=scheduled=callback_active=graph_runs=graph_reject=0;
  credit_wakes=stops=quiesces=0;tun.vm=&owner_vm;tun.lanes[0].tun_file=~0U;
  tun.generation=7041;tun.lanes[0].capture.generation=tun.generation;tun.lanes[0].origin_worker=owners;tun.lanes[0].tun_fd=19;tun.enabled=1;accepting=1;
  for(unsigned i=0;i<owners;i++){
@@ -550,11 +552,11 @@ static void approved_window(int fail) {
   close(pipefd[0]); close(pipefd[1]);
 }
 static void return_buf_cache_test(void){
+ /* 1. Steady batch refill (16 + 16 = 32 across 2 calls; 17 submitted, 15 cached) + tun_stop drain. */
  reset();
  tun.return_buf_cache=1;
  returns[0].credit.capacity=32;
  for(unsigned i=0;i<17;i++)assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
- /* 16 + 16 = 32 buffers allocated across 2 calls; 17 submitted, 15 cached. */
  assert(alloc_calls==2 && returns[0].return_alloc_calls==2 && returns[0].return_alloc_buffers==32);
  assert(returns[0].cached_count==15 && allocated==32);
  vlib_main_t io={owners+1};
@@ -570,6 +572,70 @@ static void return_buf_cache_test(void){
  assert(tun_stop()==0 && stops==1);
  assert(returns[0].cached_count==0);
  for(u32 bi=0;bi<32;bi++)assert(!live[bi] && freed[bi]==1);
+
+ /* 2. Credit cap truncation (rem < 16): capacity=10 -> single batch allocates exactly 10, 9 cached. */
+ reset();
+ tun.return_buf_cache=1;
+ returns[0].credit.capacity=10;
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(alloc_calls==1 && returns[0].return_alloc_buffers==10 && returns[0].cached_count==9);
+ /* Pre-accept rejection (graph_reject=1) while holding cached buffers frees rejected buffer only. */
+ graph_reject=1;
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED);
+ assert(returns[0].cached_count==8 && product_vpn_return_credit_used(&returns[0].credit)==1);
+ graph_reject=0;
+ {
+  u32 idx=publication_order[0];
+  product_packet_completion_frame_t c={.obligation=obligations[idx],.producer_thread=1,
+    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
+    .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+  assert(product_vpn_tun_complete_from_graph(&io,idx,&c));
+  vlib_buffer_free(&io,&idx,1);
+  product_vpn_tun_return_freed(&io,idx,&c);
+ }
+ assert(tun_stop()==0 && returns[0].cached_count==0);
+ for(u32 bi=0;bi<10;bi++)assert(!live[bi] && freed[bi]==1);
+
+ /* 3. Partial allocation (1 <= got < want) + allocation failure (got == 0) + cache disabled (0). */
+ reset();
+ tun.return_buf_cache=1;
+ alloc_max_batch=5;
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(alloc_calls==1 && returns[0].return_alloc_buffers==5 && returns[0].cached_count==4);
+ for(unsigned i=0;i<4;i++)assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(alloc_calls==1 && returns[0].cached_count==0);
+ alloc_fail=1;
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY);
+ assert(returns[0].no_buffer==1 && returns[0].cached_count==0);
+ alloc_fail=0; alloc_max_batch=0;
+ for(unsigned i=0;i<5;i++){
+  u32 idx=publication_order[i];
+  product_packet_completion_frame_t c={.obligation=obligations[idx],.producer_thread=1,
+    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
+    .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+  assert(product_vpn_tun_complete_from_graph(&io,idx,&c));
+  vlib_buffer_free(&io,&idx,1);
+  product_vpn_tun_return_freed(&io,idx,&c);
+ }
+ assert(tun_stop()==0);
+ for(u32 bi=0;bi<5;bi++)assert(!live[bi] && freed[bi]==1);
+
+ /* 4. return_buf_cache=0 allocates strictly 1 buffer per packet and leaves cached_count=0. */
+ reset();
+ tun.return_buf_cache=0;
+ for(unsigned i=0;i<4;i++)assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(alloc_calls==4 && returns[0].return_alloc_buffers==4 && returns[0].cached_count==0);
+ for(unsigned i=0;i<4;i++){
+  u32 idx=publication_order[i];
+  product_packet_completion_frame_t c={.obligation=obligations[idx],.producer_thread=1,
+    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
+    .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+  assert(product_vpn_tun_complete_from_graph(&io,idx,&c));
+  vlib_buffer_free(&io,&idx,1);
+  product_vpn_tun_return_freed(&io,idx,&c);
+ }
+ assert(tun_stop()==0);
+ for(u32 bi=0;bi<4;bi++)assert(!live[bi] && freed[bi]==1);
 }
 int main(void){
  approved_window(0); approved_window(1);

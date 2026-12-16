@@ -52,6 +52,31 @@ protocol_maps (void)
   assert (!unsetenv (split) && !unsetenv (weights));
 }
 
+typedef struct {
+  int has_cap;
+  uint32_t cap[8];
+  uint32_t freq[8];
+} fake_soc_t;
+
+static int
+fake_soc_reader (uint32_t cpu, const char *attr, uint32_t *out, void *ctx)
+{
+  const fake_soc_t *s = (const fake_soc_t *) ctx;
+  if (cpu >= 8) return 0;
+  if (!strcmp (attr, "cpu_capacity"))
+    {
+      if (!s->has_cap) return 0;
+      *out = s->cap[cpu];
+      return 1;
+    }
+  if (!strcmp (attr, "cpufreq/cpuinfo_max_freq"))
+    {
+      *out = s->freq[cpu];
+      return 1;
+    }
+  return 0;
+}
+
 int main (void)
 {
   protocol_maps ();
@@ -171,6 +196,30 @@ int main (void)
     assert (mask == 0x3ULL);
     assert (product_runtime_topology_owner_local_return_mask (0, owners, self) == 0ULL);
     assert (product_runtime_topology_owner_local_return_mask (2, NULL, self) == 0x3ULL);
+  }
+  {
+    /* Non-tautological cluster mask tests (P2-3 + P2-4):
+     * CPUs 0..3 = LITTLE (cap 300, max_freq 2000000),
+     * CPUs 4..5 = MID    (cap 650, max_freq 2000000 — same max_freq to prove no fallback!),
+     * CPUs 6..7 = BIG    (cap 1024, max_freq 2800000). */
+    fake_soc_t soc = {
+      .has_cap = 1,
+      .cap  = { 300, 300, 300, 300, 650, 650, 1024, 1024 },
+      .freq = { 2000000, 2000000, 2000000, 2000000, 2000000, 2000000, 2800000, 2800000 },
+    };
+    uint64_t homo_owners[3] = { (1ULL<<0)|(1ULL<<1), (1ULL<<4)|(1ULL<<5), (1ULL<<6)|(1ULL<<7) };
+    uint64_t m1 = product_runtime_topology_owner_local_return_mask_eval (
+      3, homo_owners, (1ULL<<4)|(1ULL<<5), fake_soc_reader, &soc);
+    assert (m1 == 0x6ULL);
+    uint64_t hetero_owners[3] = { (1ULL<<0)|(1ULL<<4), (1ULL<<4)|(1ULL<<5), (1ULL<<6)|(1ULL<<7) };
+    uint64_t m2 = product_runtime_topology_owner_local_return_mask_eval (
+      3, hetero_owners, (1ULL<<6)|(1ULL<<7), fake_soc_reader, &soc);
+    assert (m2 == 0x7ULL);
+    soc.has_cap = 0;
+    uint64_t fb_owners[2] = { (1ULL<<0)|(1ULL<<1), (1ULL<<6)|(1ULL<<7) };
+    uint64_t m3 = product_runtime_topology_owner_local_return_mask_eval (
+      2, fb_owners, (1ULL<<6)|(1ULL<<7), fake_soc_reader, &soc);
+    assert (m3 == 0x2ULL);
   }
   return 0;
 }

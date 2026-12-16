@@ -59,6 +59,17 @@ uint64_t product_runtime_topology_owner_local_return_mask (uint32_t count,
                                                            const int32_t *owner_tids,
                                                            int32_t io_tid);
 
+/* Pure evaluator over explicit affinity CPU masks and an injectable attribute
+ * reader (returns 1 on valid attribute, 0 if missing). Exposed for unit tests
+ * to verify homogeneous-cluster success vs heterogeneous fail-closed without
+ * falling back across attributes. */
+typedef int (*product_runtime_cpu_attr_reader_t) (uint32_t cpu, const char *attribute,
+                                                  uint32_t *out, void *ctx);
+
+uint64_t product_runtime_topology_owner_local_return_mask_eval (
+  uint32_t count, const uint64_t *owner_cpu_masks, uint64_t io_cpu_mask,
+  product_runtime_cpu_attr_reader_t reader, void *ctx);
+
 /* A VPP worker position is not necessarily a FlowOwner position. VPN's TUN
  * origin lane is appended after the owners at position N. */
 typedef struct

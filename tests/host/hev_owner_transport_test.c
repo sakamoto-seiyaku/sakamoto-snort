@@ -747,6 +747,73 @@ static void check_local_switch(hev_owner_config_t config, uint16_t port, int end
   assert(!hev_owner_destroy(owner));
 }
 
+static void udp_fast_bad_chksum(hev_owner_config_t config, uint16_t port,
+                                const hev_owner_binding_t *binding)
+{
+  fixture_t f = {0};
+  config.opaque = &f;
+  config.max_sessions = 4;
+  config.max_input_packets = 16;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner);
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  /* Establish IPv4 UDP fast-path session (10.0.0.2:0x3039 -> 127.0.0.1:port). */
+  queue_payload(owner, 0, port, 1, 16);
+  step(owner);
+  assert(!hev_owner_broker_complete(owner, 7, f.session, 1, binding));
+  step(owner);
+  assert(!hev_owner_snapshot(owner).udp_fast_pending);
+  /* Bind a real IPv6 loopback UDP socket so [::1]:port6 doesn't ECONNREFUSED. */
+  int ep6 = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  assert(ep6 >= 0);
+  struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+  socklen_t len6 = sizeof(addr6);
+  assert(!bind(ep6, (struct sockaddr *)&addr6, len6));
+  assert(!getsockname(ep6, (struct sockaddr *)&addr6, &len6));
+  uint16_t port6 = ntohs(addr6.sin6_port);
+  /* Establish IPv6 UDP fast-path session (fd00::2:0x3039 -> ::1:port6). */
+  queue_payload(owner, 1, port6, 2, 16);
+  step(owner);
+  assert(!hev_owner_broker_complete(owner, 7, f.session, 1, binding));
+  step(owner);
+  assert(!hev_owner_snapshot(owner).udp_fast_pending);
+
+  /* IPv4 UDP packet with non-zero bad checksum -> rejected by fused udp_fast_chksum_copy_bad(). */
+  uint8_t v4[64] = {0};
+  v4[0] = 0x45; v4[3] = 44; v4[8] = 64; v4[9] = 17;
+  v4[12] = 10; v4[15] = 2; v4[16] = 127; v4[19] = 1;
+  uint16_t ip4_ck = inet_chksum(v4, 20);
+  memcpy(v4 + 10, &ip4_ck, 2);
+  v4[20] = 0x30; v4[21] = 0x39; v4[22] = (uint8_t)(port >> 8); v4[23] = (uint8_t)port;
+  v4[24] = 0; v4[25] = 24; v4[26] = 0x12; v4[27] = 0x34;
+  assert(hev_owner_input_copy(owner, v4, 44, &facts, 7) == HEV_OWNER_INPUT_FAILED);
+  hev_owner_snapshot_t s = hev_owner_snapshot(owner);
+  assert(s.udp_bad_checksum == 1 && !s.udp_fast_pending);
+  /* IPv4 bad IP header checksum -> rejected by udp_fast_ip4_hdr_bad(). */
+  v4[10] ^= 0xff;
+  assert(hev_owner_input_copy(owner, v4, 44, &facts, 7) == HEV_OWNER_INPUT_FAILED);
+  s = hev_owner_snapshot(owner);
+  assert(s.udp_bad_checksum == 2 && !s.udp_fast_pending);
+  /* IPv6 UDP packet with non-zero bad checksum -> rejected by fused udp_fast_chksum_copy_bad(). */
+  uint8_t v6[80] = {0};
+  v6[0] = 0x60; v6[4] = 0; v6[5] = 24; v6[6] = 17; v6[7] = 64;
+  v6[8] = 0xfd; v6[23] = 2; v6[39] = 1;
+  v6[40] = 0x30; v6[41] = 0x39; v6[42] = (uint8_t)(port6 >> 8); v6[43] = (uint8_t)port6;
+  v6[44] = 0; v6[45] = 24; v6[46] = 0x56; v6[47] = 0x78;
+  assert(hev_owner_input_copy(owner, v6, 64, &facts, 7) == HEV_OWNER_INPUT_FAILED);
+  s = hev_owner_snapshot(owner);
+  assert(s.udp_bad_checksum == 3 && !s.udp_fast_pending);
+  /* Valid IPv4 + IPv6 non-zero checksums pass fused path and enqueue into udp_fast_pending. */
+  queue_payload(owner, 0, port, 3, 16);
+  queue_payload(owner, 1, port6, 4, 16);
+  s = hev_owner_snapshot(owner);
+  assert(s.udp_bad_checksum == 3 && s.udp_fast_pending == 2);
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+  close(ep6);
+}
+
 #if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
 static uint16_t ref_chksum64(const uint8_t *p, int len)
 {
@@ -773,7 +840,7 @@ static uint16_t ref_chksum64(const uint8_t *p, int len)
 static void check_chksum(void)
 {
   static const uint16_t lengths[] = {255, 511, 1460, 9940, 9980, 65534, 65535};
-  _Alignas(8) static uint8_t input[UINT16_MAX + 8], copy[UINT16_MAX + 16];
+  _Alignas(16) static uint8_t input[UINT16_MAX + 16], copy[UINT16_MAX + 32];
   uint32_t seed = 0x579dac13U;
   for (unsigned pattern = 0; pattern < 5; ++pattern) {
     for (unsigned i = 0; i < sizeof(input); ++i) {
@@ -782,13 +849,13 @@ static void check_chksum(void)
     }
     for (unsigned n = 0; n < 130 + sizeof(lengths) / sizeof(*lengths); ++n) {
       uint16_t len = n < 130 ? n : lengths[n - 130];
-      for (unsigned offset = 0; offset < 8; ++offset) {
+      for (unsigned offset = 0; offset < 16; ++offset) {
         uint8_t *src = input + offset;
         uint16_t expected = lwip_standard_chksum(src, len);
         assert(sakamoto_lwip_chksum(src, len) == expected);
         assert((inet_chksum(src, len) ^ expected) == UINT16_MAX);
-        for (unsigned d = 0; d < 8; ++d) {
-          uint8_t *dst = copy + 8 + d;
+        for (unsigned d = 0; d < 16; d += 3) {
+          uint8_t *dst = copy + 16 + d;
           memset(dst - 1, 0xa5, (size_t)len + 2);
           assert(LWIP_CHKSUM_COPY(dst, src, len) == expected);
           assert(!memcmp(src, dst, len) && dst[-1] == 0xa5 && dst[len] == 0xa5);
@@ -999,6 +1066,7 @@ int main(int argc, char **argv)
   step(owner);
   assert(!hev_owner_snapshot(owner).sessions);
   assert(!hev_owner_destroy(owner));
+  udp_fast_bad_chksum(config, port, &binding);
   close(endpoint);
   return 0;
 }

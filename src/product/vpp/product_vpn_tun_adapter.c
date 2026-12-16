@@ -1739,9 +1739,9 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
   (void) input; (void) command;
   tun_result_t total = tun_totals();
   const tun_lane_t *lane = &tun.lanes[0];
-  vlib_cli_output(vm, "tun.options owner_local_return=%u owner_local_mask=0x%llx admit_hold=%u adaptive_alloc=%u active_writers=%u",
+  vlib_cli_output(vm, "tun.options owner_local_return=%u owner_local_mask=0x%llx admit_hold=%u adaptive_alloc=%u return_buf_cache=%u active_writers=%u",
     tun.owner_local_return, (unsigned long long)tun.owner_local_return_mask,
-    tun.admit_hold, tun.adaptive_alloc, total.active_writers);
+    tun.admit_hold, tun.adaptive_alloc, tun.return_buf_cache, total.active_writers);
   vlib_cli_output(vm, "tun.admit_hold retained=%llu retried=%llu overflowed=%llu drained_on_stop=%llu pending=%llu",
     (unsigned long long)lane->hold.retained, (unsigned long long)lane->hold.retried,
     (unsigned long long)lane->hold.overflowed, (unsigned long long)lane->hold.drained_on_stop,
@@ -1799,6 +1799,9 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
       i, owner->credit.peak, (unsigned long long)owner->credit.empty_transitions,
       (unsigned long long)__atomic_load_n(&owner->credit.recoveries, __ATOMIC_RELAXED),
       (unsigned long long)owner->sequence_exhausted);
+    vlib_cli_output(vm, "tun.return_alloc owner=%u calls=%llu buffers=%llu cached=%u",
+      i, (unsigned long long)owner->return_alloc_calls,
+      (unsigned long long)owner->return_alloc_buffers, owner->cached_count);
   }
   vlib_cli_output(vm, "tun.write_size bytes=%llu large_packets=%llu max_bytes=%llu buffer_data_bytes=%u",
     (unsigned long long)total.tun_write_bytes, (unsigned long long)total.tun_write_large,

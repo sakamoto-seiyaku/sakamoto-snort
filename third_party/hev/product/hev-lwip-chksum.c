@@ -31,14 +31,15 @@ static inline uint64_t add_block(uint64_t sum, const uint64_t w[8])
 }
 #endif
 
-/* Specialize the two loops so plain checksumming has no per-block
- * destination branch. memcpy/unaligned SIMD loads handle odd addresses. */
+/* Specialize the two loops via compile-time do_copy so neither plain
+ * checksumming nor fused copy+checksum has a per-block destination branch.
+ * memcpy/unaligned SIMD loads handle odd addresses. */
 static inline __attribute__((always_inline)) uint16_t
-checksum(uint8_t *dst, const uint8_t *src, int len)
+checksum(uint8_t *dst, const uint8_t *src, int len, int do_copy)
 {
   if (len <= 0) return 0;
   if (hev_owner_scalar_chksum && hev_owner_scalar_chksum()) {
-    if (dst) memcpy(dst, src, (size_t)len);
+    if (do_copy) memcpy(dst, src, (size_t)len);
     return lwip_standard_chksum(src, len);
   }
   uint64_t sum = 0;
@@ -54,7 +55,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
       uint8x16_t v1 = vld1q_u8(src + 16);
       uint8x16_t v2 = vld1q_u8(src + 32);
       uint8x16_t v3 = vld1q_u8(src + 48);
-      if (dst) {
+      if (do_copy) {
         vst1q_u8(dst, v0);
         vst1q_u8(dst + 16, v1);
         vst1q_u8(dst + 32, v2);
@@ -71,7 +72,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
     }
     while (chunk >= 16) {
       uint8x16_t v0 = vld1q_u8(src);
-      if (dst) {
+      if (do_copy) {
         vst1q_u8(dst, v0);
         dst += 16;
       }
@@ -86,7 +87,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
   }
 #elif defined(SAKAMOTO_CHKSUM_SSE2)
   /* Baseline x86-64 SSE2: 32-bit lane widening with 65536 B chunking
-   * (max per lane <= 2048 * 65535 < 2^28, zero overflow). */
+   * (max per lane <= 4096 * 65535 < 2^28, merged <= 8192 * 65535 < 2^29). */
   const __m128i zero = _mm_setzero_si128();
   while (len >= 16) {
     int chunk = len > 65536 ? 65536 : len;
@@ -97,7 +98,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
       __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(src + 16));
       __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(src + 32));
       __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(src + 48));
-      if (dst) {
+      if (do_copy) {
         _mm_storeu_si128((__m128i *)(void *)dst, v0);
         _mm_storeu_si128((__m128i *)(void *)(dst + 16), v1);
         _mm_storeu_si128((__m128i *)(void *)(dst + 32), v2);
@@ -118,7 +119,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
     }
     while (chunk >= 16) {
       __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)src);
-      if (dst) {
+      if (do_copy) {
         _mm_storeu_si128((__m128i *)(void *)dst, v0);
         dst += 16;
       }
@@ -138,7 +139,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
   while (len >= 64) {
     uint64_t words[8];
     memcpy(words, src, 64);
-    if (dst) { memcpy(dst, words, 64); dst += 64; }
+    if (do_copy) { memcpy(dst, words, 64); dst += 64; }
     sum = add_block(sum, words);
     src += 64;
     len -= 64;
@@ -147,7 +148,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
   while (len >= 8) {
     uint64_t word;
     memcpy(&word, src, 8);
-    if (dst) { memcpy(dst, &word, 8); dst += 8; }
+    if (do_copy) { memcpy(dst, &word, 8); dst += 8; }
     sum = add_word(sum, word);
     src += 8;
     len -= 8;
@@ -158,21 +159,21 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
   if (len & 4) {
     uint32_t word;
     memcpy(&word, src, 4);
-    if (dst) { memcpy(dst, &word, 4); dst += 4; }
+    if (do_copy) { memcpy(dst, &word, 4); dst += 4; }
     src += 4;
     sum += word;
   }
   if (len & 2) {
     uint16_t word;
     memcpy(&word, src, 2);
-    if (dst) { memcpy(dst, &word, 2); dst += 2; }
+    if (do_copy) { memcpy(dst, &word, 2); dst += 2; }
     src += 2;
     sum += word;
   }
   if (len & 1) {
     uint16_t tail = 0;
     memcpy(&tail, src, 1); /* pad on the wire, independent of CPU endian */
-    if (dst) *dst = *src;
+    if (do_copy) *dst = *src;
     sum += tail;
   }
   sum = (sum >> 16) + (uint16_t)sum;
@@ -181,8 +182,11 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
 }
 
 uint16_t sakamoto_lwip_chksum(const void *dataptr, int len)
-{ return checksum(NULL, dataptr, len); }
+{ return checksum(NULL, dataptr, len, 0); }
 
 uint16_t sakamoto_lwip_chksum_copy(void *dst, const void *src, uint16_t len)
-{ return checksum(dst, src, len); }
+{
+  if (!dst) return checksum(NULL, src, len, 0);
+  return checksum(dst, src, len, 1);
+}
 #endif
