@@ -3,6 +3,7 @@ package com.sakamoto.snort.androidruntime;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -21,9 +22,50 @@ import java.util.function.Consumer;
 final class VpnSocketBroker implements AutoCloseable {
     private static final String TAG = "SakamotoSocketBroker";
     private static final int MAGIC = 0x53323337;
+    private static final int OP_REQUEST = 1;
+    private static final int OP_REPLY = 2;
+    private static final int OP_INVALIDATE = 3;
+    private static final int OP_UNDERLAY_CONFIG = 4;
+    private static final int OP_REQUEST_BATCH = 5;
+    private static final int MAX_BATCH_FDS = 16;
+    private static final int DIRECT_BROKER_ONLY = 0;
+    private static final int DIRECT_DEFAULT = 1;
+    private static final int DIRECT_BIND_NET = 2;
     // Public OsConstants omits these Bionic sys/socket.h flags.
     private static final int MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000;
     static final int QUEUE_CAPACITY = 32;
+
+    private static volatile boolean nativeLoaded;
+    private static volatile boolean nativeAttempted;
+
+    private static boolean ensureNativeLoaded() {
+        if (nativeLoaded) return true;
+        if (nativeAttempted) return false;
+        synchronized (VpnSocketBroker.class) {
+            if (nativeLoaded) return true;
+            if (nativeAttempted) return false;
+            nativeAttempted = true;
+            try {
+                System.loadLibrary("sakamoto_runtime_control");
+                nativeLoaded = true;
+            } catch (UnsatisfiedLinkError | SecurityException ignored) {
+                nativeLoaded = false;
+            }
+            return nativeLoaded;
+        }
+    }
+
+    private static native int nativeRecvBatch(int channelFd, byte[] payloadBuf,
+                                              int[] outFds, int[] outCounts);
+    private static native int nativeBindSocket(int fd, long netHandle);
+    private static native int nativeCloseFd(int fd);
+    private static native int nativeSendControl(int channelFd, byte[] data, int length);
+
+    private static boolean isLockdownEnabled(VpnService service) {
+        if (service == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+        try { return service.isLockdownEnabled(); }
+        catch (RuntimeException ignored) { return false; }
+    }
 
     interface Startup {
         int brokerConcurrency();
@@ -51,12 +93,25 @@ final class VpnSocketBroker implements AutoCloseable {
         private final LocalSocket channel;
         private final VpnService service;
         private final InputStream input;
+        private final ParcelFileDescriptor rawChannelPfd;
 
-        AndroidEndpoint(LocalSocket channel, VpnService service) throws IOException {
+        AndroidEndpoint(LocalSocket channel, VpnService service, boolean useNative) throws IOException {
             this.channel = channel;
             this.service = service;
             input = channel.getInputStream();
+            ParcelFileDescriptor pfd = null;
+            if (useNative && ensureNativeLoaded()) {
+                try {
+                    pfd = ParcelFileDescriptor.dup(channel.getFileDescriptor());
+                } catch (IOException | RuntimeException ignored) {
+                    pfd = null;
+                }
+            }
+            this.rawChannelPfd = pfd;
         }
+
+        int rawChannelFd() { return rawChannelPfd == null ? -1 : rawChannelPfd.getFd(); }
+        VpnService vpnService() { return service; }
 
         public int read(byte[] packet) throws IOException { return input.read(packet); }
         public FileDescriptor[] received() throws IOException {
@@ -91,6 +146,11 @@ final class VpnSocketBroker implements AutoCloseable {
 
         public void send(byte[] data) throws IOException {
             // No blocking write under the commit lock. A lost invalidation is fatal.
+            if (rawChannelPfd != null) {
+                int rc = nativeSendControl(rawChannelPfd.getFd(), data, data.length);
+                if (rc != 0) throw new IOException("broker control send failed rc=" + rc);
+                return;
+            }
             try {
                 int sent = Os.sendto(channel.getFileDescriptor(), data, 0, data.length,
                         MSG_DONTWAIT | MSG_NOSIGNAL, null, 0);
@@ -105,12 +165,23 @@ final class VpnSocketBroker implements AutoCloseable {
             try { channel.shutdownInput(); } catch (IOException ignored) { }
             try { channel.shutdownOutput(); } catch (IOException ignored) { }
             try { channel.close(); } catch (IOException ignored) { }
+            if (rawChannelPfd != null) {
+                try { rawChannelPfd.close(); } catch (IOException ignored) { }
+            }
         }
     }
 
     static VpnSocketBroker start(VpnService service, String runtimePath,
-                                  long generation, int ownerIndex,
-                                  boolean unknownContext, Runnable failure) throws IOException {
+                                 long generation, int ownerIndex,
+                                 boolean unknownContext, Runnable failure) throws IOException {
+        return start(service, runtimePath, generation, ownerIndex, unknownContext, false, null, failure);
+    }
+
+    static VpnSocketBroker start(VpnService service, String runtimePath,
+                                 long generation, int ownerIndex,
+                                 boolean unknownContext, boolean selfExcluded,
+                                 UnderlayNetworkTracker tracker,
+                                 Runnable failure) throws IOException {
         if (service == null || generation <= 0 || failure == null
                 || ownerIndex < 0 || ownerIndex >= WorkerCpuPlacement.VPN_MAX_OWNER_COUNT)
             throw new IOException("socket broker configuration missing");
@@ -135,11 +206,13 @@ final class VpnSocketBroker implements AutoCloseable {
             Startup options = service instanceof Startup ? (Startup) service : null;
             boolean debug = (service.getApplicationInfo().flags
                     & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-            VpnSocketBroker broker = new VpnSocketBroker(new AndroidEndpoint(socket, service),
+            AndroidEndpoint androidEndpoint = new AndroidEndpoint(socket, service, true);
+            VpnSocketBroker broker = new VpnSocketBroker(androidEndpoint,
                     generation, ownerIndex, unknownContext, failure,
                     options == null ? 1 : options.brokerConcurrency(),
                     options != null && options.brokerTiming(), debug, Log.isLoggable(TAG, Log.DEBUG),
-                    message -> Log.i(TAG, message));
+                    message -> Log.i(TAG, message),
+                    selfExcluded, tracker, service, true);
             broker.start();
             retained = true;
             return broker;
@@ -157,11 +230,16 @@ final class VpnSocketBroker implements AutoCloseable {
 
         void reply(long generation, long session, int owner, int error,
                    long epoch, int context, int flags) throws IOException {
-            write(2, generation, session, owner, error, epoch, context, flags);
+            write(OP_REPLY, generation, session, owner, error, epoch, context, flags);
         }
 
         void invalidate(long generation, int owner, long epoch) throws IOException {
-            write(3, generation, 0, owner, 0, epoch, 0, 0);
+            write(OP_INVALIDATE, generation, 0, owner, 0, epoch, 0, 0);
+        }
+
+        void underlayConfig(long generation, int owner, int mode, long epoch,
+                            long netHandle, int context, int flags) throws IOException {
+            write(OP_UNDERLAY_CONFIG, generation, netHandle, owner, mode, epoch, context, flags);
         }
 
         private void write(int operation, long generation, long session, int owner,
@@ -211,7 +289,7 @@ final class VpnSocketBroker implements AutoCloseable {
 
     private static final class Request {
         long session, enqueued, lockDelay, closeNs;
-        int diagnostic, error, flags;
+        int diagnostic, error, flags, rawFd = -1;
         FileDescriptor[] rights;
         UnderlayNetworkTracker.Underlay binding;
 
@@ -220,6 +298,21 @@ final class VpnSocketBroker implements AutoCloseable {
             this.session = session;
             this.diagnostic = diagnostic;
             this.rights = rights;
+            this.rawFd = -1;
+            this.binding = binding;
+            this.enqueued = enqueued;
+            this.lockDelay = lockDelay;
+            closeNs = 0;
+            error = 4;
+            flags = 0;
+        }
+
+        void prepareRaw(long session, int diagnostic, int rawFd,
+                        UnderlayNetworkTracker.Underlay binding, long enqueued, long lockDelay) {
+            this.session = session;
+            this.diagnostic = diagnostic;
+            this.rights = null;
+            this.rawFd = rawFd;
             this.binding = binding;
             this.enqueued = enqueued;
             this.lockDelay = lockDelay;
@@ -234,12 +327,15 @@ final class VpnSocketBroker implements AutoCloseable {
     private final long generation;
     private final int ownerIndex, concurrency;
     private final boolean unknownContext, timing, debug, detail;
+    private final boolean selfExcluded, sendUnderlayConfig;
+    private final UnderlayNetworkTracker tracker;
+    private final VpnService androidService;
     private final Runnable failure;
     private final Consumer<String> log;
     private final Thread thread;
     private final Thread[] workers;
     private final AtomicBoolean summarized = new AtomicBoolean();
-    // Single producer, either zero (inline) or two fixed consumers. Never
+    // Single producer, either zero (inline) or fixed consumers. Never
     // hold this monitor across recv, dup, protect, bind, close or thread join.
     private final Object authorizationLock = new Object();
     // On dequeue each worker exchanges its empty slot for the queued one.
@@ -260,8 +356,16 @@ final class VpnSocketBroker implements AutoCloseable {
     VpnSocketBroker(Endpoint endpoint, long generation, int ownerIndex, boolean unknownContext,
                     Runnable failure, int concurrency, boolean timing, boolean debug, boolean detail,
                     Consumer<String> log) {
-        if (concurrency != 1 && concurrency != 2)
-            throw new IllegalArgumentException("broker concurrency must be 1 or 2");
+        this(endpoint, generation, ownerIndex, unknownContext, failure, concurrency, timing, debug,
+                detail, log, false, null, null, false);
+    }
+
+    private VpnSocketBroker(Endpoint endpoint, long generation, int ownerIndex, boolean unknownContext,
+                            Runnable failure, int concurrency, boolean timing, boolean debug, boolean detail,
+                            Consumer<String> log, boolean selfExcluded, UnderlayNetworkTracker tracker,
+                            VpnService androidService, boolean sendUnderlayConfig) {
+        if (concurrency < 1 || concurrency > 8)
+            throw new IllegalArgumentException("broker concurrency must be 1..8");
         this.endpoint = endpoint;
         exchange = new Exchange(endpoint);
         this.generation = generation;
@@ -273,6 +377,10 @@ final class VpnSocketBroker implements AutoCloseable {
         this.debug = debug;
         this.detail = detail;
         this.log = log;
+        this.selfExcluded = selfExcluded;
+        this.tracker = tracker;
+        this.androidService = androidService;
+        this.sendUnderlayConfig = sendUnderlayConfig;
         thread = new Thread(this::run, "sakamoto-vpn-socket-broker-" + ownerIndex);
         workers = new Thread[concurrency == 1 ? 0 : concurrency];
         queue = new Request[workers.length == 0 ? 0 : QUEUE_CAPACITY];
@@ -304,12 +412,110 @@ final class VpnSocketBroker implements AutoCloseable {
                     + closeFdNs.format("closeFdNs") + replySendNs.format("replySendNs") : "");
     }
 
+    private void dispatchRaw(long session, int diagnostic, int rawFd,
+                             Request inline, Descriptor descriptor) throws IOException, InterruptedException {
+        if (inline != null) {
+            inline.prepareRaw(session, diagnostic, rawFd, underlay, 0, 0);
+            execute(inline, descriptor);
+            return;
+        }
+        long lockStart = now();
+        synchronized (authorizationLock) {
+            if (stopping) {
+                nativeCloseFd(rawFd);
+                return;
+            }
+            while (!stopping && queued == QUEUE_CAPACITY) authorizationLock.wait();
+            if (stopping) {
+                nativeCloseFd(rawFd);
+                return;
+            }
+            long acquired = now();
+            Request slot = queue[(head + queued) % QUEUE_CAPACITY];
+            slot.prepareRaw(session, diagnostic, rawFd, underlay, acquired, acquired - lockStart);
+            queueHighWatermark = Math.max(queueHighWatermark, ++queued);
+            authorizationLock.notify();
+        }
+    }
+
+    private void runNative(int channelFd, Request inline, Descriptor descriptor)
+            throws IOException, InterruptedException {
+        byte[] payloadBytes = new byte[256];
+        ByteBuffer message = ByteBuffer.wrap(payloadBytes).order(ByteOrder.BIG_ENDIAN);
+        int[] fds = new int[MAX_BATCH_FDS];
+        int[] counts = new int[2];
+        while (!stopping) {
+            long start = now();
+            int rc = nativeRecvBatch(channelFd, payloadBytes, fds, counts);
+            long receivedAt = now();
+            if (rc == 0) throw new IOException("socket broker eof");
+            if (rc < 0) throw new IOException("socket broker native recv failed rc=" + rc + " err=" + counts[0]);
+            int length = counts[0];
+            int fdCount = counts[1];
+            int consumed = 0;
+            try {
+                if (length < 24 || message.getInt(0) != MAGIC)
+                    throw new IOException("invalid socket broker envelope");
+                int op = message.getInt(4);
+                if (op == OP_REQUEST) {
+                    if (length != 32 || fdCount != 1 || fds[0] < 0)
+                        throw new IOException("invalid socket broker envelope");
+                    long requested = message.getLong(8), session = message.getLong(16);
+                    int diagnostic = message.getInt(28);
+                    if (requested != generation || session == 0 || message.getInt(24) != ownerIndex
+                            || (diagnostic != 0 && (!debug || (diagnostic != 2 && diagnostic != 3))))
+                        throw new IOException("invalid socket broker identity");
+                    if (timing) {
+                        requestReceiveNs.record(session, now() - receivedAt);
+                        recvWaitNs.record(session, receivedAt - start);
+                    }
+                    int rawFd = fds[0];
+                    consumed = 1;
+                    dispatchRaw(session, diagnostic, rawFd, inline, descriptor);
+                } else if (op == OP_REQUEST_BATCH) {
+                    long requested = message.getLong(8);
+                    int owner = message.getInt(16);
+                    int batchCount = message.getInt(20);
+                    if (requested != generation || owner != ownerIndex
+                            || batchCount < 1 || batchCount > MAX_BATCH_FDS
+                            || batchCount != fdCount || length != 24 + batchCount * 8)
+                        throw new IOException("invalid socket broker batch envelope");
+                    for (int i = 0; i < batchCount; ++i) {
+                        long session = message.getLong(24 + i * 8);
+                        int rawFd = fds[i];
+                        if (session == 0 || rawFd < 0)
+                            throw new IOException("invalid socket broker batch item");
+                        if (timing && i == 0) {
+                            requestReceiveNs.record(session, now() - receivedAt);
+                            recvWaitNs.record(session, receivedAt - start);
+                        }
+                        consumed = i + 1;
+                        dispatchRaw(session, 0, rawFd, inline, descriptor);
+                    }
+                } else {
+                    throw new IOException("unsupported socket broker operation " + op);
+                }
+            } finally {
+                for (int i = consumed; i < fdCount; ++i) {
+                    if (fds[i] >= 0) nativeCloseFd(fds[i]);
+                }
+            }
+        }
+    }
+
     private void run() {
         ByteBuffer message = ByteBuffer.allocate(33).order(ByteOrder.BIG_ENDIAN);
         Request inline = workers.length == 0 ? new Request() : null;
         try {
             Descriptor descriptor = inline == null ? null : endpoint.newDescriptor();
             for (Thread worker : workers) worker.start();
+            if (endpoint instanceof AndroidEndpoint) {
+                int channelFd = ((AndroidEndpoint) endpoint).rawChannelFd();
+                if (channelFd >= 0) {
+                    runNative(channelFd, inline, descriptor);
+                    return;
+                }
+            }
             while (!stopping) {
                 long start = now();
                 int length = endpoint.read(message.array()); // Detect oversized seqpackets.
@@ -431,6 +637,49 @@ final class VpnSocketBroker implements AutoCloseable {
         }
     }
 
+    private void authorizeRaw(Request request) {
+        if (request.binding == null) {
+            request.error = 5;
+            return;
+        }
+        if (stopping) return;
+        long start = now();
+        boolean protectedSocket;
+        try {
+            protectedSocket = androidService.protect(request.diagnostic == 2 ? -1 : request.rawFd);
+        } finally {
+            if (timing) protectNs.record(request.session, now() - start);
+        }
+        if (!protectedSocket) {
+            request.error = 2;
+            return;
+        }
+        if (stopping || request.diagnostic == 2) return;
+        request.flags = 1;
+        start = now();
+        try {
+            long handle = (request.diagnostic == 3 || request.binding.network == null)
+                    ? 0L : request.binding.network.getNetworkHandle();
+            int rc = nativeBindSocket(request.rawFd, handle);
+            if (rc == -38 && request.diagnostic != 3 && request.binding.network != null) {
+                try (ParcelFileDescriptor fallback = ParcelFileDescriptor.fromFd(request.rawFd)) {
+                    request.binding.network.bindSocket(fallback.getFileDescriptor());
+                    rc = 0;
+                } catch (IOException | RuntimeException ignored) {
+                    rc = -5;
+                }
+            }
+            if (rc == 0 && request.diagnostic != 3) {
+                request.flags |= 2;
+                request.error = 0;
+            } else {
+                request.error = 3;
+            }
+        } finally {
+            if (timing) bindSocketNs.record(request.session, now() - start);
+        }
+    }
+
     private void execute(Request request, Descriptor descriptor) throws IOException {
         try {
             if (stopping) return;
@@ -438,15 +687,27 @@ final class VpnSocketBroker implements AutoCloseable {
                     workers.length == 0 ? 0 : now() - request.enqueued);
             // Skip superseded queued work. This optimistic check never replaces
             // the commit check below: invalidation may race any platform call.
-            if (request.binding == underlay) authorize(request, descriptor);
+            if (request.binding == underlay) {
+                if (request.rawFd >= 0) authorizeRaw(request);
+                else authorize(request, descriptor);
+            }
         } catch (IOException | RuntimeException authorizationFailure) {
             request.error = 4;
             request.flags = 0;
         } finally {
             long start = now();
-            try { endpoint.release(request.rights); }
-            finally {
+            try {
+                if (request.rawFd >= 0) {
+                    int fd = request.rawFd;
+                    request.rawFd = -1;
+                    int rc = nativeCloseFd(fd);
+                    if (rc != 0) throw new IOException("native close fd failed rc=" + rc);
+                } else {
+                    endpoint.release(request.rights);
+                }
+            } finally {
                 request.rights = null;
+                request.rawFd = -1;
                 if (timing) closeFdNs.record(request.session, request.closeNs + (now() - start));
             }
         }
@@ -514,6 +775,34 @@ final class VpnSocketBroker implements AutoCloseable {
                         throw error;
                     }
                 }
+                if (sendUnderlayConfig) {
+                    int mode = DIRECT_BROKER_ONLY;
+                    long epoch = 0;
+                    long netHandle = 0;
+                    int ctx = 0;
+                    int cfgFlags = 0;
+                    if (underlay != null && selfExcluded && !isLockdownEnabled(androidService)) {
+                        epoch = underlay.epoch;
+                        netHandle = underlay.network == null ? 0 : underlay.network.getNetworkHandle();
+                        if (!unknownContext && underlay.context != 0) {
+                            ctx = underlay.context;
+                            cfgFlags |= 4;
+                        }
+                        if (tracker != null && tracker.isDefaultUnderlay(underlay)) {
+                            mode = DIRECT_DEFAULT;
+                            cfgFlags |= 3;
+                        } else if (netHandle != 0) {
+                            mode = DIRECT_BIND_NET;
+                            cfgFlags |= 1;
+                        }
+                    }
+                    try {
+                        exchange.underlayConfig(generation, ownerIndex, mode, epoch, netHandle, ctx, cfgFlags);
+                    } catch (IOException | RuntimeException error) {
+                        stopLocked(error);
+                        throw error;
+                    }
+                }
             }
             log.accept("s243 underlay generation=" + generation + " owner=" + ownerIndex
                     + " invalidated=" + invalidatedEpoch
@@ -561,10 +850,19 @@ final class VpnSocketBroker implements AutoCloseable {
             while (queued != 0) {
                 Request request = dequeueLocked(null);
                 long start = now();
-                try { endpoint.release(request.rights); }
-                catch (IOException | RuntimeException error) {
+                try {
+                    if (request.rawFd >= 0) {
+                        int fd = request.rawFd;
+                        request.rawFd = -1;
+                        nativeCloseFd(fd);
+                    } else {
+                        endpoint.release(request.rights);
+                    }
+                } catch (IOException | RuntimeException error) {
                     log.accept("s237 queued fd close failed owner=" + ownerIndex + " error=" + error);
                 } finally {
+                    request.rights = null;
+                    request.rawFd = -1;
                     if (timing) closeFdNs.record(request.session, now() - start);
                 }
             }

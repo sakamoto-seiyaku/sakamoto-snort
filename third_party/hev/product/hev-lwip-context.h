@@ -106,10 +106,23 @@ typedef struct {
   uint16_t slab_count[4];
   uint8_t slab_cache_enabled;
   uint64_t slab_hits, slab_misses;
+  /* Per-owner Direct TCP ring cache: avoids per-connection mmap/munmap VMA
+   * churn and TLB shootdowns during connection bursts while returning all
+   * pages via munmap on idle/quiesce/destroy. */
+  struct {
+    void *ptr;
+    size_t map_bytes;
+  } ring_pool[32];
+  size_t ring_page_size;
+  uint16_t ring_pool_count;
+  uint64_t ring_pool_hits, ring_pool_misses;
 } hev_lwip_context_t;
 
 void hev_lwip_context_init(hev_lwip_context_t *context);
+void hev_lwip_context_drain_rings(hev_lwip_context_t *context);
 void hev_lwip_context_drain_cache(hev_lwip_context_t *context);
+void *hev_lwip_direct_ring_alloc(size_t bytes);
+void hev_lwip_direct_ring_free(void *ptr, size_t bytes);
 hev_lwip_context_t *hev_lwip_context_bind(hev_lwip_context_t *context);
 /* Pure, not const: bind/restore invalidates the lookup. */
 hev_lwip_context_t *hev_lwip_context_current(void) __attribute__((pure));

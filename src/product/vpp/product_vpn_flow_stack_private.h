@@ -26,6 +26,10 @@ static inline uint64_t product_vpn_stack_take_pending(uint64_t *pending)
  * a broker-owned duplicate. Completion arrives later on this same owner. */
 typedef int (*product_vpn_flow_stack_broker_fn)(void *opaque,
   uint64_t generation, uint64_t session, int original_fd);
+typedef int (*product_vpn_flow_stack_broker_batch_fn)(void *opaque,
+  uint64_t generation, const uint64_t *sessions, const int *fds, unsigned count);
+typedef void (*product_vpn_flow_stack_direct_bound_fn)(void *opaque,
+  uint64_t generation, uint64_t session, uint64_t epoch, uint32_t context, int context_known);
 typedef void (*product_vpn_flow_stack_trace_fn)(void *opaque, const char *event,
   uint64_t serial, uint64_t session, uintptr_t object, size_t bytes,
   int result, unsigned kind);
@@ -42,6 +46,8 @@ typedef struct {
   uint32_t (*return_available)(uint32_t owner, uint64_t generation);
   product_vpn_flow_stack_output_fn output;
   product_vpn_flow_stack_broker_fn broker;
+  product_vpn_flow_stack_broker_batch_fn broker_batch;
+  product_vpn_flow_stack_direct_bound_fn direct_bound;
   void (*local_udp)(void *, uint64_t generation, uint64_t session, const uint8_t *, size_t);
   void (*local_tcp_done)(void *, uint64_t generation, uint64_t session, uint64_t token, int success);
   int (*local_tcp_output)(void *, uint64_t generation, uint64_t session, uint64_t token, int begin);
@@ -79,6 +85,9 @@ int product_vpn_flow_stack_broker_complete(product_vpn_flow_stack_t *stack,
   uint32_t network_context, int context_known);
 int product_vpn_flow_stack_invalidate_underlay(product_vpn_flow_stack_t *stack,
   uint64_t generation, uint64_t epoch);
+int product_vpn_flow_stack_set_direct_underlay(product_vpn_flow_stack_t *stack,
+  uint64_t generation, uint32_t mode, uint64_t epoch, uint64_t net_handle,
+  uint32_t context, int context_known);
 void product_vpn_flow_stack_mark_reactor_ready(product_vpn_flow_stack_t *stack);
 
 #endif

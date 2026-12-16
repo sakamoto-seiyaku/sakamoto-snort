@@ -440,9 +440,9 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                         && intent != null && intent.hasExtra("debugVpnBrokerConcurrency")
                         && (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                     concurrency = intent.getIntExtra("debugVpnBrokerConcurrency", 0);
-                    if (concurrency != 1 && concurrency != 2) {
+                    if (concurrency < 1 || concurrency > 8) {
                         publishError("invalid_vpn_broker_concurrency",
-                                "debugVpnBrokerConcurrency requires 1 or 2", currentMayBeActive(), currentPid());
+                                "debugVpnBrokerConcurrency requires 1..8", currentMayBeActive(), currentPid());
                         return;
                     }
                     if (activeProfile == RuntimeProfile.VPN && vpnCapture.hasSocketBrokers()
@@ -808,9 +808,8 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     // Sample once per launch, including starts from the debug Activity which
     // forwards only its own typed extras. Recovery retains the failed arm.
     private int defaultBrokerConcurrency(RuntimeProfile profile) {
-        return ENABLE_TEST_FAULTS && profile == RuntimeProfile.VPN
-                && (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
-                && Log.isLoggable("SakamotoBrokerParallel", Log.DEBUG) ? 2 : 1;
+        if (profile != RuntimeProfile.VPN) return 1;
+        return 4;
     }
 
     /** Automatic recovery retries the same experiment, not a new debug setting. */

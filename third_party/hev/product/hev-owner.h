@@ -91,6 +91,12 @@ typedef hev_owner_output_result_t (*hev_owner_output_fn) (
  * Completion is delivered separately on the same owner via broker_complete. */
 typedef int (*hev_owner_broker_fn) (void *opaque, uint64_t generation,
                                    uint64_t session, int fd);
+typedef int (*hev_owner_broker_batch_fn) (void *opaque, uint64_t generation,
+                                          const uint64_t *sessions,
+                                          const int *fds, unsigned count);
+typedef void (*hev_owner_direct_bound_fn) (void *opaque, uint64_t generation,
+                                           uint64_t session, uint64_t epoch,
+                                           uint32_t context, int context_known);
 
 typedef struct {
   const char *event;
@@ -106,7 +112,7 @@ typedef void (*hev_owner_trace_fn) (void *opaque, const hev_owner_event_t *event
 /* Hint only: never reserves a credit or gates protocol/control output. */
 typedef uint32_t (*hev_owner_return_available_fn)(uint32_t owner, uint64_t generation);
 
-#define HEV_OWNER_TCP_POOL_MAX 16U
+#define HEV_OWNER_TCP_POOL_MAX 32U
 
 typedef struct {
   uint64_t generation;
@@ -135,6 +141,8 @@ typedef struct {
   uint32_t udp_idle_timeout_ms;
   hev_owner_output_fn output;
   hev_owner_broker_fn broker;
+  hev_owner_broker_batch_fn broker_batch;
+  hev_owner_direct_bound_fn direct_bound;
   /* Synchronous complete datagram borrow; callback must not reenter owner. */
   void (*local_udp)(void *, uint64_t generation, uint64_t session, const uint8_t *, size_t);
   void (*local_tcp_done)(void *, uint64_t generation, uint64_t session, uint64_t token, int success);
@@ -229,6 +237,10 @@ typedef struct {
   uint64_t tcp_pool_hits, tcp_pool_misses, tcp_pool_refills;
   uint64_t tcp_pool_expired, tcp_pool_invalidated;
   uint32_t tcp_pool_cap, tcp_pool_ready, tcp_pool_pending;
+  uint64_t direct_auth_hits, direct_auth_fallbacks;
+  uint64_t direct_underlay_epoch;
+  uint32_t direct_auth_mode, direct_auth_latched_fallback;
+  uint64_t ring_pool_hits, ring_pool_misses;
 } hev_owner_stats_t;
 typedef hev_owner_stats_t hev_owner_snapshot_t;
 
@@ -293,6 +305,10 @@ int hev_owner_broker_result (hev_owner_t *owner, uint64_t generation,
  * subsequently create a new session. Does not mutate VPP FlowEntry state. */
 int hev_owner_invalidate_underlay (hev_owner_t *owner, uint64_t generation,
                                    uint64_t epoch);
+int hev_owner_set_direct_underlay (hev_owner_t *owner, uint64_t generation,
+                                   uint32_t mode, uint64_t epoch,
+                                   uint64_t net_handle, uint32_t context,
+                                   uint8_t context_known);
 void hev_owner_quiesce (hev_owner_t *owner);
 /* Close storage only after stopped and all accepted callback work has drained. */
 int hev_owner_destroy (hev_owner_t *owner);

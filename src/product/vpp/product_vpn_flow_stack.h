@@ -139,6 +139,10 @@ typedef struct {
   uint64_t tcp_pool_hits, tcp_pool_misses, tcp_pool_refills;
   uint64_t tcp_pool_expired, tcp_pool_invalidated;
   uint32_t tcp_pool_cap, tcp_pool_ready, tcp_pool_pending;
+  uint64_t direct_auth_hits, direct_auth_fallbacks;
+  uint64_t direct_underlay_epoch;
+  uint32_t direct_auth_mode, direct_auth_latched_fallback;
+  uint64_t ring_pool_hits, ring_pool_misses;
 } product_vpn_flow_stack_snapshot_t;
 
 /* Cross-worker hint only. Never reserves capacity or gates control traffic. */

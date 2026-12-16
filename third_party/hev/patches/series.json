@@ -193,5 +193,17 @@
     "sha256": "0dec232bc5da69ef7fb4db559602ecda72813b70ef20d42ddc840f4e8a189229",
     "purpose": "Allocate Direct TCP rings with anonymous mmap and munmap on destruct so closed 131-256 KiB rings return pages immediately instead of staying in heap caches",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0037-task-stack-pool.patch",
+    "sha256": "b638f10ced51c2b609cb48dcf241e991ef55b5d9aeb65c5bc677b0ac7884e981",
+    "purpose": "Cache freed mmap coroutine stacks per HevTaskSystemContext with PROT_NONE guard page preserved across reuse and drain on idle/fini",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0038-direct-tcp-ring-pool.patch",
+    "sha256": "61b551087b68223817c4c73a3e3fb9a23955b98220f67cb083b6f42f2076dd9e",
+    "purpose": "Route Direct TCP ring mmap/munmap through the per-owner hev_lwip_context ring pool to avoid per-connection VMA churn and TLB shootdowns",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

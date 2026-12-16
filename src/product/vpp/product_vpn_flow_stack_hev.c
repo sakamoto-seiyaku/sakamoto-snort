@@ -74,6 +74,22 @@ static int broker(void *opaque, uint64_t generation, uint64_t session, int fd)
   return stack->config.broker(stack->config.opaque, generation, session, fd);
 }
 
+static int broker_batch(void *opaque, uint64_t generation,
+                        const uint64_t *sessions, const int *fds, unsigned count)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  return stack->config.broker_batch(stack->config.opaque, generation, sessions, fds, count);
+}
+
+static void direct_bound(void *opaque, uint64_t generation, uint64_t session,
+                         uint64_t epoch, uint32_t context, int context_known)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  if (stack->config.direct_bound)
+    stack->config.direct_bound(stack->config.opaque, generation, session,
+                               epoch, context, context_known);
+}
+
 static void local_udp(void *opaque, uint64_t generation, uint64_t session,
   const uint8_t *message, size_t length)
 {
@@ -119,7 +135,10 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .task_stack_bytes = config->task_stack_bytes,
     .broker_timeout_ms = config->broker_timeout_ms,
     .udp_idle_timeout_ms = config->idle_timeout_ms,
-    .output = output, .broker = broker, .trace = trace, .opaque = stack,
+    .output = output, .broker = broker,
+    .broker_batch = config->broker_batch ? broker_batch : NULL,
+    .direct_bound = config->direct_bound ? direct_bound : NULL,
+    .trace = trace, .opaque = stack,
     .local_udp = config->local_udp ? local_udp : NULL, .local_close = local_close,
     .local_tcp_done=local_tcp_done,
     .tcp_push_per_round = config->tcp_push_per_round,
@@ -250,6 +269,15 @@ int product_vpn_flow_stack_invalidate_underlay(product_vpn_flow_stack_t *stack,
   uint64_t generation, uint64_t epoch)
 { return stack ? hev_owner_invalidate_underlay(stack->owner, generation, epoch) : -1; }
 
+int product_vpn_flow_stack_set_direct_underlay(product_vpn_flow_stack_t *stack,
+  uint64_t generation, uint32_t mode, uint64_t epoch, uint64_t net_handle,
+  uint32_t context, int context_known)
+{
+  if (!stack || (context_known != 0 && context_known != 1)) return -1;
+  return hev_owner_set_direct_underlay(stack->owner, generation, mode, epoch,
+                                       net_handle, context, (uint8_t)context_known);
+}
+
 static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
   const hev_owner_snapshot_t *sp)
 {
@@ -276,6 +304,10 @@ static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
   COPY(tcp_pool_hits); COPY(tcp_pool_misses); COPY(tcp_pool_refills);
   COPY(tcp_pool_expired); COPY(tcp_pool_invalidated);
   COPY(tcp_pool_cap); COPY(tcp_pool_ready); COPY(tcp_pool_pending);
+  COPY(direct_auth_hits); COPY(direct_auth_fallbacks);
+  COPY(direct_underlay_epoch);
+  COPY(direct_auth_mode); COPY(direct_auth_latched_fallback);
+  COPY(ring_pool_hits); COPY(ring_pool_misses);
   for (unsigned i = 0; i < 9; ++i) {
     COPY(session_stage_live[i]); COPY(session_stage_highwater[i]);
   }

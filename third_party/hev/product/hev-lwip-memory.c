@@ -54,6 +54,7 @@ void hev_lwip_context_drain_cache(hev_lwip_context_t *context)
     context->slab_head[cls] = NULL;
     context->slab_count[cls] = 0;
   }
+  hev_lwip_context_drain_rings(context);
 }
 
 void *hev_lwip_malloc(size_t size)

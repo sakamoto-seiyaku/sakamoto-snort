@@ -5,6 +5,8 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static _Thread_local hev_lwip_context_t *current;
 
@@ -18,6 +20,11 @@ hev_lwip_context_init(hev_lwip_context_t *context)
   context->next_udp_port = 0xc000;
   context->max_pbufs = UINT32_MAX;
   context->max_pcbs = UINT32_MAX;
+  {
+    long ps = sysconf(_SC_PAGESIZE);
+    context->ring_page_size =
+      (ps > 0 && (ps & (ps - 1)) == 0 && ps <= (1L << 20)) ? (size_t)ps : 4096U;
+  }
 #if LWIP_TCP
   context->tcp_next_port = 0xc000;
   context->tcp_iss = 6510;
@@ -30,6 +37,71 @@ hev_lwip_context_init(hev_lwip_context_t *context)
   context->nd6_reachable = LWIP_ND6_REACHABLE_TIME;
   context->nd6_retransmit = LWIP_ND6_RETRANS_TIMER;
 #endif
+}
+
+static size_t direct_ring_map_bytes(hev_lwip_context_t *ctx, size_t bytes)
+{
+  size_t ps_cached = ctx ? ctx->ring_page_size : 0;
+  if (!ps_cached) {
+    long ps = sysconf(_SC_PAGESIZE);
+    ps_cached = (ps > 0 && (ps & (ps - 1)) == 0 && ps <= (1L << 20)) ? (size_t)ps : 4096U;
+    if (ctx) ctx->ring_page_size = ps_cached;
+  }
+  if (!bytes || bytes > SIZE_MAX - (ps_cached - 1U)) return 0;
+  return (bytes + (ps_cached - 1U)) & ~(ps_cached - 1U);
+}
+
+void hev_lwip_context_drain_rings(hev_lwip_context_t *context)
+{
+  if (!context) return;
+  while (context->ring_pool_count > 0) {
+    unsigned idx = --context->ring_pool_count;
+    if (context->ring_pool[idx].ptr && context->ring_pool[idx].map_bytes)
+      munmap(context->ring_pool[idx].ptr, context->ring_pool[idx].map_bytes);
+    context->ring_pool[idx].ptr = NULL;
+    context->ring_pool[idx].map_bytes = 0;
+  }
+}
+
+void *hev_lwip_direct_ring_alloc(size_t bytes)
+{
+  hev_lwip_context_t *ctx = current;
+  size_t map_bytes = direct_ring_map_bytes(ctx, bytes);
+  if (!map_bytes) return NULL;
+  if (ctx && ctx->slab_cache_enabled && ctx->ring_pool_count > 0) {
+    for (unsigned i = ctx->ring_pool_count; i-- > 0;) {
+      if (ctx->ring_pool[i].map_bytes == map_bytes) {
+        void *ptr = ctx->ring_pool[i].ptr;
+        unsigned last = --ctx->ring_pool_count;
+        if (i != last) ctx->ring_pool[i] = ctx->ring_pool[last];
+        ctx->ring_pool[last].ptr = NULL;
+        ctx->ring_pool[last].map_bytes = 0;
+        ++ctx->ring_pool_hits;
+        return ptr;
+      }
+    }
+    ++ctx->ring_pool_misses;
+  }
+  void *ptr = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return ptr == MAP_FAILED ? NULL : ptr;
+}
+
+void hev_lwip_direct_ring_free(void *ptr, size_t bytes)
+{
+  if (!ptr) return;
+  hev_lwip_context_t *ctx = current;
+  size_t map_bytes = direct_ring_map_bytes(ctx, bytes);
+  if (!map_bytes) return;
+  if (ctx && ctx->slab_cache_enabled &&
+      ctx->ring_pool_count < (sizeof(ctx->ring_pool) / sizeof(ctx->ring_pool[0])) &&
+      map_bytes <= 300000U) {
+    unsigned idx = ctx->ring_pool_count++;
+    ctx->ring_pool[idx].ptr = ptr;
+    ctx->ring_pool[idx].map_bytes = map_bytes;
+    return;
+  }
+  munmap(ptr, map_bytes);
 }
 
 hev_lwip_context_t *

@@ -57,7 +57,7 @@ static product_vpn_stack_owner_t owners[PRODUCT_VPN_RETURN_WORKERS];
 static u32 active_owner_count(void) { return product_packet_graph_worker_count(); }
 static product_vpn_flow_stack_config_t limits = {
   .max_sessions = 256, .max_input_packets = 1024, .max_pbufs = 8192,
-  .max_pcbs = 258, .max_sockets = 256,
+  .max_pcbs = 258, .max_sockets = 512,
   /* 200 passive closes/s for two MSLs plus the active population.
    * Tickets are not preallocated PCBs, task stacks or payload buffers. */
   .max_closing_pcbs = 24576,
@@ -194,10 +194,27 @@ static product_vpn_flow_stack_output_result_t output(void *opaque,
                                        flow_incarnation, transport_session);
 }
 
+static u8 direct_auth_enabled = 1;
+
 static int request(void *opaque, uint64_t generation, uint64_t session, int fd)
 {
   product_vpn_stack_owner_t *owner = opaque;
   return product_vpn_socket_broker_request(&owner->broker, generation, session, fd);
+}
+
+static int request_batch(void *opaque, uint64_t generation,
+                         const uint64_t *sessions, const int *fds, unsigned count)
+{
+  product_vpn_stack_owner_t *owner = opaque;
+  return product_vpn_socket_broker_request_batch(&owner->broker, generation, sessions, fds, count);
+}
+
+static void direct_bound(void *opaque, uint64_t generation, uint64_t session,
+                         uint64_t epoch, uint32_t context, int known)
+{
+  (void)opaque;
+  if (!(session & (UINT64_C(1) << 62)))
+    product_packet_graph_dns_transport_bound(vlib_get_main(), generation, session, epoch, context, known);
 }
 
 static int reply(void *opaque, uint64_t generation, uint64_t session, unsigned error,
@@ -231,6 +248,22 @@ static int invalidate(void *opaque, uint64_t generation, uint64_t epoch)
     vlib_get_main()->thread_index, vlib_get_thread_index(), owner->index,
     (unsigned long long)generation, (unsigned long long)epoch, result);
   return result;
+}
+
+static int underlay_config(void *opaque, uint64_t generation, uint32_t mode,
+                           uint64_t epoch, uint64_t net_handle,
+                           uint32_t context, int known)
+{
+  product_vpn_stack_owner_t *owner = opaque;
+  if (__atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) return -1;
+  uint32_t effective_mode = direct_auth_enabled ? mode : PRODUCT_VPN_BROKER_DIRECT_BROKER_ONLY;
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  if (owner->broker.fault_request_at) effective_mode = PRODUCT_VPN_BROKER_DIRECT_BROKER_ONLY;
+#endif
+  return product_vpn_flow_stack_set_direct_underlay(
+    owner->stack, generation, effective_mode,
+    effective_mode ? epoch : 0, effective_mode == 2U ? net_handle : 0,
+    context, known);
 }
 
 static void local_udp(void *opaque, uint64_t generation, uint64_t session,
@@ -331,7 +364,9 @@ static int start_owner(uint64_t generation, u32 index)
   config.owner_index = index;
   config.return_available = return_available;
   config.tcp_push_per_round = product_vpn_tun_vnet_enabled;
-  config.output = output; config.broker = request; config.trace = trace; config.opaque = owner;
+  config.output = output; config.broker = request;
+  config.broker_batch = request_batch; config.direct_bound = direct_bound;
+  config.trace = trace; config.opaque = owner;
   config.local_udp = local_udp; config.local_close = local_close;
   config.local_tcp_done=local_tcp_done;config.local_tcp_output=local_tcp_output;
   owner->stack = product_vpn_flow_stack_create(&config);
@@ -366,25 +401,28 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
     if (owners[i].enabled) return 0;
   const char *tiered = getenv("SAKAMOTO_PRODUCT_VPN_TCP_TIERED_RING");
   const char *direct = getenv("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT");
+  const char *direct_auth = getenv("SAKAMOTO_PRODUCT_VPN_DIRECT_AUTH");
   const char *segment = getenv("SAKAMOTO_PRODUCT_VPN_UDP_SEGMENT");
   const char *reactor_hint = getenv("SAKAMOTO_PRODUCT_VPN_REACTOR_HINT");
   const char *tcp_pool = getenv("SAKAMOTO_PRODUCT_VPN_TCP_SOCKET_POOL");
   if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
   if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
+  if (direct_auth && strcmp(direct_auth, "0") && strcmp(direct_auth, "1")) return 0;
   if (segment && strcmp(segment, "0") && strcmp(segment, "1")) return 0;
   if (reactor_hint && strcmp(reactor_hint, "0") && strcmp(reactor_hint, "1")) return 0;
-  u32 pool_cap = 8;
+  direct_auth_enabled = !direct_auth || *direct_auth == '1';
+  u32 pool_cap = 16;
   if (tcp_pool) {
     char *end = NULL;
     if (*tcp_pool < '0' || *tcp_pool > '9') return 0;
     errno = 0;
     unsigned long parsed = strtoul(tcp_pool, &end, 10);
-    if (errno || !end || *end != '\0' || parsed > 16UL) return 0;
+    if (errno || !end || *end != '\0' || parsed > 32UL) return 0;
     pool_cap = (u32)parsed;
   }
   if (pool_cap) {
     u32 owners_n = active_owner_count();
-    u32 max_total = 64U / (owners_n ? owners_n : 1U);
+    u32 max_total = 128U / (owners_n ? owners_n : 1U);
     if (pool_cap > max_total) pool_cap = max_total;
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
@@ -653,8 +691,8 @@ static unsigned drain_broker(product_vpn_stack_owner_t *owner, u64 turn_started)
   ++owner->broker_drains;
   /* Only a full receive is backlog evidence. Grow a single ordered vector
    * if doubling its observed cost still leaves half the turn for HEV. */
-  unsigned received = product_vpn_socket_broker_receive(&owner->broker, budget,
-    reply, invalidate, owner);
+  unsigned received = product_vpn_socket_broker_receive_ex(&owner->broker, budget,
+    reply, invalidate, underlay_config, owner);
   u64 finished = clock_ns();
   owner->broker_ns += finished - started;
   owner->broker_ready = received == budget && !owner->broker.disconnected;
@@ -900,9 +938,16 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
   vlib_cli_output(vm, "flow_stack.broker_connect owner=%u direct_connect=%u tcp_connect_calls=%llu tcp_connect_total_us=%llu tcp_connect_max_us=%llu",
     index, limits.direct_connect, (unsigned long long)s->tcp_connect_calls,
     (unsigned long long)s->tcp_connect_total_us, (unsigned long long)s->tcp_connect_max_us);
-  vlib_cli_output(vm, "flow_stack.rings owner=%u tiered=%u tcp_ring_bytes=%llu tcp_ring_peak_bytes=%llu tcp_tiered_allocations=%llu",
+  vlib_cli_output(vm, "flow_stack.rings owner=%u tiered=%u tcp_ring_bytes=%llu tcp_ring_peak_bytes=%llu tcp_tiered_allocations=%llu ring_pool_hits=%llu ring_pool_misses=%llu",
     index, limits.tcp_tiered_ring, (unsigned long long)s->tcp_ring_bytes,
-    (unsigned long long)s->tcp_ring_peak_bytes, (unsigned long long)s->tcp_tiered_allocations);
+    (unsigned long long)s->tcp_ring_peak_bytes, (unsigned long long)s->tcp_tiered_allocations,
+    (unsigned long long)s->ring_pool_hits, (unsigned long long)s->ring_pool_misses);
+  vlib_cli_output(vm, "flow_stack.direct_auth owner=%u enabled=%u mode=%u epoch=%llu hits=%llu fallbacks=%llu latched=%u",
+    index, direct_auth_enabled, s->direct_auth_mode,
+    (unsigned long long)s->direct_underlay_epoch,
+    (unsigned long long)s->direct_auth_hits,
+    (unsigned long long)s->direct_auth_fallbacks,
+    s->direct_auth_latched_fallback);
   vlib_cli_output(vm, "flow_stack.feedback owner=%u broker_drains=%llu credit_wakes=%llu",
     index, (unsigned long long)owner->broker_drains,
     (unsigned long long)__atomic_load_n(&owner->credit_wakes, __ATOMIC_RELAXED));

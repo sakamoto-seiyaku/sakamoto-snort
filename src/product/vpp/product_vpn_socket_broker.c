@@ -182,9 +182,67 @@ int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
   return 0;
 }
 
-unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
+int product_vpn_socket_broker_request_batch(product_vpn_socket_broker_t *broker,
+  uint64_t generation, const uint64_t *sessions, const int *fds, unsigned count)
+{
+  if (!broker || broker->fd < 0 || generation != broker->generation ||
+      !sessions || !fds || !count || count > PRODUCT_VPN_BROKER_MAX_BATCH_FDS)
+    return -1;
+  if (count == 1)
+    return product_vpn_socket_broker_request(broker, generation, sessions[0], fds[0]);
+  unsigned char data[PRODUCT_VPN_BROKER_BATCH_HEADER_BYTES +
+                     PRODUCT_VPN_BROKER_MAX_BATCH_FDS * 8U];
+  size_t data_len = PRODUCT_VPN_BROKER_BATCH_HEADER_BYTES + (size_t)count * 8U;
+  put32(data, PRODUCT_VPN_BROKER_MAGIC);
+  put32(data + 4, PRODUCT_VPN_BROKER_REQUEST_BATCH);
+  put64(data + 8, generation);
+  put32(data + 16, broker->owner);
+  put32(data + 20, count);
+  for (unsigned i = 0; i < count; ++i) {
+    if (!sessions[i] || fds[i] < 0) return -1;
+    put64(data + PRODUCT_VPN_BROKER_BATCH_HEADER_BYTES + (size_t)i * 8U, sessions[i]);
+  }
+  union {
+    struct cmsghdr align;
+    unsigned char bytes[CMSG_SPACE(sizeof(int) * PRODUCT_VPN_BROKER_MAX_BATCH_FDS)];
+  } control = {0};
+  struct iovec span = {.iov_base = data, .iov_len = data_len};
+  struct msghdr message = {
+    .msg_iov = &span, .msg_iovlen = 1,
+    .msg_control = control.bytes,
+    .msg_controllen = CMSG_SPACE(sizeof(int) * count)
+  };
+  struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+  header->cmsg_level = SOL_SOCKET;
+  header->cmsg_type = SCM_RIGHTS;
+  header->cmsg_len = CMSG_LEN(sizeof(int) * count);
+  memcpy(CMSG_DATA(header), fds, sizeof(int) * count);
+  uint64_t start = broker->stats.timing ? monotonic_ns() : 0;
+  ssize_t sent = sendmsg(broker->fd, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+  if (sent != (ssize_t)data_len) {
+    ++broker->rejected;
+    return -1;
+  }
+  broker->requests += count;
+  for (unsigned i = 0; i < count; ++i)
+    if (!(sessions[i] & (UINT64_C(1) << 62))) ++broker->non_pool_requests;
+  if (start) {
+    uint64_t end = monotonic_ns();
+    record_time(&broker->stats.enqueue_ns, sessions[0], start, end);
+    for (unsigned i = 0; i < count; ++i) {
+      unsigned slot = timing_slot(sessions[i]);
+      if (broker->pending[slot].session) ++broker->stats.timing_evictions;
+      broker->pending[slot].session = sessions[i];
+      broker->pending[slot].start_ns = start;
+    }
+  }
+  return 0;
+}
+
+unsigned product_vpn_socket_broker_receive_ex(product_vpn_socket_broker_t *broker,
   unsigned budget, product_vpn_socket_broker_reply_fn reply,
-  product_vpn_socket_broker_invalidate_fn invalidate, void *opaque)
+  product_vpn_socket_broker_invalidate_fn invalidate,
+  product_vpn_socket_broker_underlay_fn underlay, void *opaque)
 {
   if (!broker || broker->fd < 0 || !reply) return 0;
   if (!budget) return 0;
@@ -254,6 +312,22 @@ unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
       continue;
     }
     uint32_t flags = get32(data + 44), error = get32(data + 28);
+    if (get32(data + 4) == PRODUCT_VPN_BROKER_UNDERLAY_CONFIG) {
+      uint64_t net_handle = session;
+      uint32_t mode = error;
+      uint64_t epoch = get64(data + 32);
+      uint32_t context = get32(data + 40);
+      if (mode > PRODUCT_VPN_BROKER_DIRECT_BIND_NET ||
+          (mode != PRODUCT_VPN_BROKER_DIRECT_BROKER_ONLY && !epoch) ||
+          (mode == PRODUCT_VPN_BROKER_DIRECT_BIND_NET && !net_handle) ||
+          !underlay)
+        ++broker->rejected;
+      else if (underlay(opaque, generation, mode, epoch, net_handle, context,
+                        !!(flags & PRODUCT_VPN_BROKER_CONTEXT_KNOWN)))
+        ++broker->stale;
+      else ++broker->replies;
+      continue;
+    }
     if (get32(data + 4) == PRODUCT_VPN_BROKER_INVALIDATE) {
       if (session || error || flags || get32(data + 40) || !get64(data + 32) || !invalidate)
         ++broker->rejected;
@@ -287,4 +361,11 @@ unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
     else ++broker->replies;
   }
   return consumed;
+}
+
+unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
+  unsigned budget, product_vpn_socket_broker_reply_fn reply,
+  product_vpn_socket_broker_invalidate_fn invalidate, void *opaque)
+{
+  return product_vpn_socket_broker_receive_ex(broker, budget, reply, invalidate, NULL, opaque);
 }

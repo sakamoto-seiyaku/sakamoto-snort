@@ -19,13 +19,20 @@ enum {
   PRODUCT_VPN_BROKER_REQUEST = 1,
   PRODUCT_VPN_BROKER_REPLY = 2,
   PRODUCT_VPN_BROKER_INVALIDATE = 3,
+  PRODUCT_VPN_BROKER_UNDERLAY_CONFIG = 4,
+  PRODUCT_VPN_BROKER_REQUEST_BATCH = 5,
   PRODUCT_VPN_BROKER_REQUEST_BYTES = 32,
+  PRODUCT_VPN_BROKER_BATCH_HEADER_BYTES = 24,
+  PRODUCT_VPN_BROKER_MAX_BATCH_FDS = 16,
   PRODUCT_VPN_BROKER_REPLY_BYTES = 48,
   PRODUCT_VPN_BROKER_BATCH = 32,
   PRODUCT_VPN_BROKER_TIMING_SLOTS = 512,
   PRODUCT_VPN_BROKER_PROTECTED = 1,
   PRODUCT_VPN_BROKER_BOUND = 2,
   PRODUCT_VPN_BROKER_CONTEXT_KNOWN = 4,
+  PRODUCT_VPN_BROKER_DIRECT_BROKER_ONLY = 0,
+  PRODUCT_VPN_BROKER_DIRECT_DEFAULT = 1,
+  PRODUCT_VPN_BROKER_DIRECT_BIND_NET = 2,
   PRODUCT_VPN_BROKER_ERROR_PROTECT = 2,
   PRODUCT_VPN_BROKER_ERROR_BIND = 3,
   PRODUCT_VPN_BROKER_ERROR_AUTHORIZATION = 4,
@@ -66,6 +73,9 @@ typedef int (*product_vpn_socket_broker_reply_fn)(void *opaque,
   uint32_t context, int context_known);
 typedef int (*product_vpn_socket_broker_invalidate_fn)(void *opaque,
   uint64_t generation, uint64_t epoch);
+typedef int (*product_vpn_socket_broker_underlay_fn)(void *opaque,
+  uint64_t generation, uint32_t mode, uint64_t epoch, uint64_t net_handle,
+  uint32_t context, int context_known);
 
 /* Consumes fd on every path. Caller initializes storage once before use;
  * calls, counters and descriptor operations subsequently belong to its owner. */
@@ -82,9 +92,15 @@ uint64_t product_vpn_broker_percentile_ns(const product_vpn_broker_time_t *time,
  * reference, never transfers the HEV session's original reference. */
 int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
   uint64_t generation, uint64_t session, int original_fd);
+int product_vpn_socket_broker_request_batch(product_vpn_socket_broker_t *broker,
+  uint64_t generation, const uint64_t *sessions, const int *fds, unsigned count);
 /* Nonblocking, at most min(budget, 32) datagrams. Callback receives values,
  * never packet storage or descriptors. Callback rejects obsolete sessions. */
 unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker,
   unsigned budget, product_vpn_socket_broker_reply_fn reply,
   product_vpn_socket_broker_invalidate_fn invalidate, void *opaque);
+unsigned product_vpn_socket_broker_receive_ex(product_vpn_socket_broker_t *broker,
+  unsigned budget, product_vpn_socket_broker_reply_fn reply,
+  product_vpn_socket_broker_invalidate_fn invalidate,
+  product_vpn_socket_broker_underlay_fn underlay, void *opaque);
 #endif

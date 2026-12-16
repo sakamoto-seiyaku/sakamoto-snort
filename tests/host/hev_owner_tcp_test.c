@@ -1519,6 +1519,7 @@ typedef struct {
   uint64_t pool_sessions[32];
   int pool_fds[32];
   unsigned pool_count;
+  unsigned batch_calls;
   unsigned total_requests;
   unsigned nodelay_checked;
   unsigned outputs;
@@ -1547,6 +1548,17 @@ static int pool_broker(void *opaque, uint64_t generation, uint64_t session, int 
     pf->direct_fds[pf->direct_count] = fd;
     ++pf->direct_count;
   }
+  return 0;
+}
+
+static int pool_broker_batch(void *opaque, uint64_t generation,
+                             const uint64_t *sessions, const int *fds, unsigned count)
+{
+  pool_fixture_t *pf = opaque;
+  assert(count > 0 && count <= 16);
+  ++pf->batch_calls;
+  for (unsigned i = 0; i < count; ++i)
+    assert(!pool_broker(opaque, generation, sessions[i], fds[i]));
   return 0;
 }
 
@@ -1890,6 +1902,76 @@ static void tcp_socket_pool_lifecycle(int family)
     assert(!hev_owner_destroy(pf3.owner));
     close(srv4);
     close(srv6);
+
+    /* 9. Cut 8a: Path A Direct Auth Mode 1 (0 broker IPC), Mode 2 transparent
+     * fallback + latch to Path B broker_batch, and S2 ring/stack pool reuse. */
+    uint16_t port_da = 0;
+    int srv_da = endpoint(4, &port_da);
+    pool_fixture_t pf4 = {
+      .generation = 404, .epoch = 77, .context = 1, .family = 4, .port = port_da,
+    };
+    hev_owner_config_t cfg4 = {
+      .generation = pf4.generation, .owner_index = 0,
+      .max_sessions = 32, .max_sockets = 64,
+      .max_input_packets = 128, .max_pbufs = 512,
+      .max_packet_bytes = MTU, .task_stack_bytes = 32768,
+      .broker_timeout_ms = 5000, .udp_idle_timeout_ms = 10000,
+      .tcp_socket_pool_size = 4,
+      .output = pool_output, .broker = pool_broker,
+      .broker_batch = pool_broker_batch,
+      .trace = pool_trace, .opaque = &pf4,
+    };
+    pf4.owner = hev_owner_create(&cfg4);
+    assert(pf4.owner != NULL);
+    /* Enable Path A Mode 1 (DIRECT_DEFAULT) on epoch 77, context 1. */
+    assert(hev_owner_set_direct_underlay(pf4.owner, pf4.generation, 1, 77, 0, 1, 1) == 0);
+    for (uint16_t sp = 24001; sp <= 24003; ++sp) {
+      unsigned prev_syn = pf4.syn_acks;
+      pool_inject_syn(&pf4, sp, port_da);
+      (void)hev_owner_step(pf4.owner, 16, 10000);
+      assert(pf4.syn_acks == prev_syn + 1);
+      assert(pf4.direct_count == 0 && pf4.pool_count == 0 && pf4.batch_calls == 0);
+      pool_inject_tcp(&pf4, sp, port_da, 0x10, 100001U + sp, pf4.last_syn_ack_seq + 1U);
+      for (unsigned k = 0; k < 4; ++k) (void)hev_owner_step(pf4.owner, 16, 10000);
+      int accepted = accept(srv_da, NULL, NULL);
+      assert(accepted >= 0);
+      close(accepted);
+      pool_inject_tcp(&pf4, sp, port_da, 0x04, 100001U + sp, pf4.last_syn_ack_seq + 1U);
+      for (unsigned k = 0; k < 8; ++k) (void)hev_owner_step(pf4.owner, 16, 10000);
+    }
+    s = hev_owner_snapshot(pf4.owner);
+    assert(s.direct_auth_mode == 1 && s.direct_underlay_epoch == 77);
+    assert(s.direct_auth_hits == 3 && s.direct_auth_fallbacks == 0 && s.broker_requested == 0);
+    assert(s.ring_pool_hits >= 2 || s.sessions_closed == 3);
+    /* Invalidate epoch 77 -> clears direct auth cleanly. */
+    assert(hev_owner_invalidate_underlay(pf4.owner, pf4.generation, 77) == 0);
+    s = hev_owner_snapshot(pf4.owner);
+    assert(s.direct_auth_mode == 0 && s.direct_underlay_epoch == 0);
+    /* Mode 2 on Host Linux (ENOSYS) falls back transparently to Path B broker + broker_batch and latches at 3. */
+    pf4.epoch = 88;
+    pf4.context = 2;
+    assert(hev_owner_set_direct_underlay(pf4.owner, pf4.generation, 2, 88, 0x1234ULL, 2, 1) == 0);
+    for (uint16_t sp = 24010; sp <= 24012; ++sp) {
+      pool_inject_syn(&pf4, sp, port_da);
+      (void)hev_owner_step(pf4.owner, 16, 10000);
+      pool_complete_all(&pf4);
+      pool_inject_tcp(&pf4, sp, port_da, 0x04, 100001U + sp, pf4.last_syn_ack_seq + 1U);
+      for (unsigned k = 0; k < 8; ++k) (void)hev_owner_step(pf4.owner, 16, 10000);
+    }
+    s = hev_owner_snapshot(pf4.owner);
+    assert(s.direct_auth_fallbacks == 3 && s.direct_auth_latched_fallback == 1);
+    assert(s.broker_requested >= 3 && pf4.batch_calls >= 1);
+    hev_owner_quiesce(pf4.owner);
+    for (unsigned k = 0; k < 40 && !hev_owner_snapshot(pf4.owner).stopped; ++k) {
+      struct pollfd p = {hev_owner_poll_fd(pf4.owner), POLLIN, 0};
+      (void)poll(&p, 1, 5);
+      (void)hev_owner_step(pf4.owner, 32, 10000);
+    }
+    s = hev_owner_snapshot(pf4.owner);
+    assert(s.stopped && s.sockets_created == s.sockets_closed &&
+           !s.tcp_pool_ready && !s.tcp_pool_pending && !s.sessions && !s.pbufs);
+    assert(!hev_owner_destroy(pf4.owner));
+    close(srv_da);
   }
   printf("real HEV TCP%d pre-protected socket pool + TCP_NODELAY lifecycle: PASS\n", family);
 }

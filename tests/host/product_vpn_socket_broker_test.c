@@ -17,6 +17,10 @@ static void put32(unsigned char *p, uint32_t value)
 { for (unsigned i = 0; i < 4; ++i) p[i] = value >> (24 - i * 8); }
 static void put64(unsigned char *p, uint64_t value)
 { for (unsigned i = 0; i < 8; ++i) p[i] = value >> (56 - i * 8); }
+static uint32_t get32(const unsigned char *p)
+{ uint32_t v = 0; for (unsigned i = 0; i < 4; ++i) v = (v << 8) | p[i]; return v; }
+static uint64_t get64(const unsigned char *p)
+{ uint64_t v = 0; for (unsigned i = 0; i < 8; ++i) v = (v << 8) | p[i]; return v; }
 static unsigned fd_count(void)
 {
   DIR *directory = opendir("/proc/self/fd");
@@ -26,7 +30,25 @@ static unsigned fd_count(void)
   closedir(directory);
   return count;
 }
-typedef struct { unsigned calls, error, invalidations, ordered; int success, known; } fixture_t;
+typedef struct {
+  unsigned calls, error, invalidations, underlays, ordered;
+  int success, known, underlay_known;
+  uint32_t underlay_mode, underlay_context;
+  uint64_t underlay_epoch, underlay_net_handle;
+} fixture_t;
+static int underlay_cb(void *opaque, uint64_t generation, uint32_t mode,
+                       uint64_t epoch, uint64_t net_handle, uint32_t context, int known)
+{
+  fixture_t *f = opaque;
+  if (generation != 7) return -1;
+  ++f->underlays;
+  f->underlay_mode = mode;
+  f->underlay_epoch = epoch;
+  f->underlay_net_handle = net_handle;
+  f->underlay_context = context;
+  f->underlay_known = known;
+  return 0;
+}
 static int invalidate(void *opaque, uint64_t generation, uint64_t epoch)
 {
   fixture_t *f = opaque;
@@ -237,6 +259,65 @@ int main(void)
   assert(product_vpn_socket_broker_open(&broker, pair[0], 7, 1) == -1);
   assert(broker.fd == -1 && fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
   close(pair[1]);
+  assert(fd_count() == baseline);
+
+  /* Cut 8a: multi-FD SCM_RIGHTS batch request (op=5) and underlay config (op=4). */
+  assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+  assert(!product_vpn_socket_broker_open(&broker, pair[0], 9, 2));
+  int batch_fds[4];
+  uint64_t batch_sessions[4] = {
+    (UINT64_C(1) << 62) | 101,
+    (UINT64_C(1) << 62) | 102,
+    (UINT64_C(1) << 62) | 103,
+    (UINT64_C(1) << 62) | 104,
+  };
+  for (unsigned i = 0; i < 4; ++i) {
+    batch_fds[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(batch_fds[i] >= 0);
+  }
+  assert(!product_vpn_socket_broker_request_batch(&broker, 9, batch_sessions, batch_fds, 4));
+  unsigned char rbuf[256] = {0};
+  union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int) * 8)]; } rctl = {0};
+  struct iovec riov = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+  struct msghdr rmsg = {.msg_iov = &riov, .msg_iovlen = 1,
+                        .msg_control = rctl.bytes, .msg_controllen = sizeof(rctl.bytes)};
+  ssize_t rlen = recvmsg(pair[1], &rmsg, MSG_CMSG_CLOEXEC);
+  assert(rlen == (ssize_t)(24 + 4 * 8));
+  assert(get32(rbuf) == PRODUCT_VPN_BROKER_MAGIC && get32(rbuf + 4) == PRODUCT_VPN_BROKER_REQUEST_BATCH);
+  assert(get64(rbuf + 8) == 9 && get32(rbuf + 16) == 2 && get32(rbuf + 20) == 4);
+  for (unsigned i = 0; i < 4; ++i) assert(get64(rbuf + 24 + i * 8) == batch_sessions[i]);
+  struct cmsghdr *rcmsg = CMSG_FIRSTHDR(&rmsg);
+  assert(rcmsg && rcmsg->cmsg_level == SOL_SOCKET && rcmsg->cmsg_type == SCM_RIGHTS);
+  assert(rcmsg->cmsg_len == CMSG_LEN(sizeof(int) * 4));
+  int got_fds[4] = {-1, -1, -1, -1};
+  memcpy(got_fds, CMSG_DATA(rcmsg), sizeof(got_fds));
+  for (unsigned i = 0; i < 4; ++i) {
+    assert(got_fds[i] >= 0 && got_fds[i] != batch_fds[i]);
+    close(got_fds[i]);
+    close(batch_fds[i]);
+  }
+  memset(&fixture, 0, sizeof(fixture));
+  broker.generation = 7;
+  broker.owner = 1;
+  make_reply(response, 7, UINT64_C(0x123456789abcdef0), 7, 1);
+  put32(response + 4, PRODUCT_VPN_BROKER_UNDERLAY_CONFIG);
+  put64(response + 32, 42);
+  put32(response + 40, 1);
+  assert(send(pair[1], response, 48, 0) == 48);
+  make_reply(response, 7, 0, 7, 2);
+  put32(response + 4, PRODUCT_VPN_BROKER_UNDERLAY_CONFIG);
+  put64(response + 32, 42);
+  assert(send(pair[1], response, 48, 0) == 48);
+  make_reply(response, 7, 1, 7, 1);
+  put32(response + 4, PRODUCT_VPN_BROKER_UNDERLAY_CONFIG);
+  put64(response + 32, 0);
+  assert(send(pair[1], response, 48, 0) == 48);
+  assert(product_vpn_socket_broker_receive_ex(&broker, 32, reply, invalidate, underlay_cb, &fixture) == 3);
+  assert(fixture.underlays == 1 && fixture.underlay_mode == 1 && fixture.underlay_epoch == 42 &&
+         fixture.underlay_net_handle == UINT64_C(0x123456789abcdef0) &&
+         fixture.underlay_context == 1 && fixture.underlay_known == 1 && broker.rejected == 2);
+  close(pair[1]);
+  product_vpn_socket_broker_close(&broker);
   assert(fd_count() == baseline);
   return 0;
 }

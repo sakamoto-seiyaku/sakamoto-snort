@@ -13,6 +13,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#endif
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <poll.h>
@@ -158,6 +161,13 @@ struct hev_owner {
   uint64_t pool_serial;
   uint32_t tcp_pool_cap;
   tcp_pool_family_t tcp_pool[2]; /* 0=AF_INET, 1=AF_INET6 */
+  uint32_t direct_auth_mode;
+  uint32_t direct_network_context;
+  uint8_t direct_context_known;
+  uint8_t direct_auth_latched_fallback;
+  uint8_t direct_auth_consecutive_failures;
+  uint64_t direct_underlay_epoch;
+  uint64_t direct_net_handle;
   uint64_t local_token, local_order, local_cursor;
   local_tcp_output_t local_outputs[HEV_OWNER_LOCAL_TCP_PENDING];
   pthread_t thread;
@@ -384,6 +394,80 @@ static int owner_connect_protected(const hev_owner_t *owner, int fd,
   (void)owner;
 #endif
   return connect(fd, addr, len);
+}
+
+#ifdef __ANDROID__
+typedef int (*android_setsocknetwork_fn)(uint64_t network, int fd);
+static pthread_once_t android_multinet_once = PTHREAD_ONCE_INIT;
+static android_setsocknetwork_fn android_setsocknetwork_sym;
+static void init_android_multinet(void)
+{
+  void *lib = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+  if (lib) {
+    void *sym = dlsym(lib, "android_setsocknetwork");
+    memcpy(&android_setsocknetwork_sym, &sym, sizeof(sym));
+  }
+}
+static int owner_bind_network_direct(int fd, uint64_t net_handle)
+{
+  if (fd < 0 || !net_handle) return -1;
+  pthread_once(&android_multinet_once, init_android_multinet);
+  if (!android_setsocknetwork_sym) { errno = ENOSYS; return -1; }
+  return android_setsocknetwork_sym(net_handle, fd);
+}
+#else
+static int owner_bind_network_direct(int fd, uint64_t net_handle)
+{
+  (void)fd;
+  if (!net_handle) { errno = EINVAL; return -1; }
+  errno = ENOSYS;
+  return -1;
+}
+#endif
+
+static int owner_direct_auth_active(const hev_owner_t *owner)
+{
+  return owner->direct_auth_mode != 0 &&
+         owner->direct_underlay_epoch != 0 &&
+         !owner->direct_auth_latched_fallback;
+}
+
+static int owner_try_direct_authorize(hev_owner_t *owner, owner_session_t *session, int fd)
+{
+  if (!owner_direct_auth_active(owner)) return 0;
+  if (owner->direct_auth_mode == 2U) {
+    if (owner_bind_network_direct(fd, owner->direct_net_handle) != 0) {
+      ++owner->stats.direct_auth_fallbacks;
+      if (++owner->direct_auth_consecutive_failures >= 3U) {
+        owner->direct_auth_latched_fallback = 1;
+        owner->stats.direct_auth_latched_fallback = 1;
+      }
+      return 0;
+    }
+  }
+  session->broker_state = 2;
+  session->facts.underlay_epoch = owner->direct_underlay_epoch;
+  session->facts.network_context = owner->direct_context_known ? owner->direct_network_context : 0;
+  if (owner->direct_context_known)
+    session->facts.availability |= HEV_OWNER_CONTEXT_KNOWN;
+  else
+    session->facts.availability &= ~HEV_OWNER_CONTEXT_KNOWN;
+  ++owner->stats.direct_auth_hits;
+  if (owner->config.direct_bound)
+    owner->config.direct_bound(owner->config.opaque, owner->config.generation,
+                               session->id, session->facts.underlay_epoch,
+                               session->facts.network_context,
+                               owner->direct_context_known);
+  return 1;
+}
+
+static void owner_direct_auth_record_failure(hev_owner_t *owner)
+{
+  ++owner->stats.direct_auth_fallbacks;
+  if (++owner->direct_auth_consecutive_failures >= 3U) {
+    owner->direct_auth_latched_fallback = 1;
+    owner->stats.direct_auth_latched_fallback = 1;
+  }
 }
 
 static void trace(hev_owner_t *owner, const char *event, uint64_t session,
@@ -633,7 +717,9 @@ static void tcp_pool_invalidate_family_ready(hev_owner_t *owner, int family)
 
 static void tcp_pool_refill(hev_owner_t *owner, int family)
 {
-  if (!owner->tcp_pool_cap || !owner->stats.running || (family != AF_INET && family != AF_INET6))
+  if (!owner->tcp_pool_cap || !owner->stats.running ||
+      owner_direct_auth_active(owner) ||
+      (family != AF_INET && family != AF_INET6))
     return;
   unsigned fam = family == AF_INET6 ? 1U : 0U;
   tcp_pool_family_t *pool = &owner->tcp_pool[fam];
@@ -642,6 +728,57 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
     return;
   pool->last_use_ms = now;
   unsigned fair_share = (owner->tcp_pool_cap + 1U) / 2U;
+  if (owner->config.broker_batch) {
+    uint64_t batch_ids[16];
+    int batch_fds[16];
+    unsigned batch_slots[16];
+    unsigned batch_n = 0;
+    for (unsigned i = 0; i < owner->tcp_pool_cap && batch_n < 16U; ++i) {
+      tcp_pool_slot_t *slot = &pool->slots[i];
+      if (slot->state != 0) continue;
+      if (owner->stats.tcp_pool_ready + owner->stats.tcp_pool_pending + batch_n >= owner->tcp_pool_cap) {
+        if (pool->ready_count + pool->pending_count + batch_n >= fair_share ||
+            !tcp_pool_evict_family_ready(owner, 1U - fam))
+          break;
+      }
+      if (owner->stats.sockets + batch_n + 4 >= owner->config.max_sockets)
+        break;
+      int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      if (fd < 0) {
+        pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
+        break;
+      }
+      int one = 1;
+      (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      if (owner->pool_serial >= HEV_OWNER_SESSION_SERIAL_MAX) owner->pool_serial = 0;
+      batch_ids[batch_n] = HEV_OWNER_POOL_SESSION_BIT | (++owner->pool_serial);
+      batch_fds[batch_n] = fd;
+      batch_slots[batch_n] = i;
+      ++batch_n;
+    }
+    if (!batch_n) return;
+    if (owner->config.broker_batch(owner->config.opaque, owner->config.generation,
+                                   batch_ids, batch_fds, batch_n)) {
+      for (unsigned k = 0; k < batch_n; ++k) close(batch_fds[k]);
+      pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
+      return;
+    }
+    for (unsigned k = 0; k < batch_n; ++k) {
+      tcp_pool_slot_t *slot = &pool->slots[batch_slots[k]];
+      ++owner->stats.sockets_created;
+      if (++owner->stats.sockets > owner->stats.socket_peak)
+        owner->stats.socket_peak = owner->stats.sockets;
+      slot->fd = batch_fds[k];
+      slot->broker_id = batch_ids[k];
+      slot->deadline_ms = now + owner->config.broker_timeout_ms;
+      memset(&slot->binding, 0, sizeof(slot->binding));
+      slot->state = 1;
+      ++pool->pending_count;
+      ++owner->stats.tcp_pool_pending;
+      ++owner->stats.tcp_pool_refills;
+    }
+    return;
+  }
   for (unsigned i = 0; i < owner->tcp_pool_cap; ++i) {
     tcp_pool_slot_t *slot = &pool->slots[i];
     if (slot->state != 0) continue;
@@ -968,25 +1105,34 @@ static void session_task(void *opaque)
     destination_length = sizeof(*address);
   }
   if (!owner->stats.running || session->closing) goto finished;
+  int skip_direct_auth = 0;
+  int used_direct_auth = 0;
+udp_acquire_socket:
+  used_direct_auth = 0;
   transport->base.fd = create_socket(session, family, SOCK_DGRAM);
   if (transport->base.fd < 0) goto finished;
-  begin_broker(session);
-  trace(owner, "socket_created", session->id, transport, 0, transport->base.fd, 0);
-  if (owner->config.broker(owner->config.opaque, owner->config.generation,
-                           session->id, transport->base.fd)) {
-    failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
-    goto finished;
-  }
-  while (owner->stats.running && !session->closing && session->broker_state == 1) {
-    uint64_t now = now_ms();
-    if (now >= session->deadline) {
-      failure(owner, HEV_OWNER_FAULT_BROKER_TIMEOUT, session->id, ETIMEDOUT);
+  if (!skip_direct_auth && owner_try_direct_authorize(owner, session, transport->base.fd)) {
+    used_direct_auth = 1;
+    trace(owner, "socket_direct_auth", session->id, transport, 0, transport->base.fd, 17);
+  } else {
+    begin_broker(session);
+    trace(owner, "socket_created", session->id, transport, 0, transport->base.fd, 0);
+    if (owner->config.broker(owner->config.opaque, owner->config.generation,
+                             session->id, transport->base.fd)) {
+      failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
       goto finished;
     }
-    hev_task_sleep((unsigned int)(session->deadline - now));
+    while (owner->stats.running && !session->closing && session->broker_state == 1) {
+      uint64_t now = now_ms();
+      if (now >= session->deadline) {
+        failure(owner, HEV_OWNER_FAULT_BROKER_TIMEOUT, session->id, ETIMEDOUT);
+        goto finished;
+      }
+      hev_task_sleep((unsigned int)(session->deadline - now));
+    }
+    if (!owner->stats.running || session->closing || session->broker_state != 2)
+      goto finished;
   }
-  if (!owner->stats.running || session->closing || session->broker_state != 2)
-    goto finished;
   int mdns = family == AF_INET
     ? ((struct sockaddr_in *)&destination)->sin_port == htons(5353) &&
       ((struct sockaddr_in *)&destination)->sin_addr.s_addr == htonl(0xe00000fb)
@@ -1000,9 +1146,25 @@ static void session_task(void *opaque)
         (struct sockaddr *)&destination,destination_length)
       : owner_connect_protected(owner, transport->base.fd,
         (struct sockaddr *)&destination, destination_length)) {
-    connect_failure(session, errno);
+    int err = errno;
+    if (used_direct_auth &&
+        (err == EPERM || err == EACCES || err == ENETUNREACH || err == EHOSTUNREACH)) {
+      close(transport->base.fd);
+      transport->base.fd = -1;
+      ++owner->stats.sockets_closed;
+      --owner->stats.sockets;
+      owner_direct_auth_record_failure(owner);
+      session->broker_state = 0;
+      session->facts.underlay_epoch = 0;
+      session->facts.network_context = 0;
+      session->facts.availability &= ~HEV_OWNER_CONTEXT_KNOWN;
+      skip_direct_auth = 1;
+      goto udp_acquire_socket;
+    }
+    connect_failure(session, err);
     goto finished;
   }
+  if (used_direct_auth) owner->direct_auth_consecutive_failures = 0;
 #ifdef __linux__
   if (!mdns && owner->stats.udp_gro_enabled) {
     /* The first GRO setsockopt can outlast an entire scheduler turn.
@@ -1668,32 +1830,40 @@ static void tcp_session_task(void *opaque)
     destination_length = sizeof(*address);
   }
   int used_pooled_fd = (socket_owner->fd >= 0 && session->broker_state == 2);
+  int used_direct_auth = 0;
+  int skip_direct_auth = 0;
 acquire_socket:
+  used_direct_auth = 0;
   if (used_pooled_fd) {
     trace(owner, "socket_pooled", session->id, transport, 0, socket_owner->fd, 6);
     tcp_pool_refill(owner, family);
   } else {
     socket_owner->fd = create_socket(session, family, SOCK_STREAM);
     if (socket_owner->fd < 0) goto finished;
-    begin_broker(session);
-    trace(owner, "socket_created", session->id, transport, 0, socket_owner->fd, 6);
-    if (owner->config.broker(owner->config.opaque, owner->config.generation,
-                            session->id, socket_owner->fd)) {
-      failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
-      goto finished;
-    }
-    if (session->pcb && session->pcb->local_port != 53)
-      tcp_pool_refill(owner, family);
-    while (owner->stats.running && !session->closing && session->broker_state == 1) {
-      uint64_t now = now_ms();
-      if (now >= session->deadline) {
-        failure(owner, HEV_OWNER_FAULT_BROKER_TIMEOUT, session->id, ETIMEDOUT);
+    if (!skip_direct_auth && owner_try_direct_authorize(owner, session, socket_owner->fd)) {
+      used_direct_auth = 1;
+      trace(owner, "socket_direct_auth", session->id, transport, 0, socket_owner->fd, 6);
+    } else {
+      begin_broker(session);
+      trace(owner, "socket_created", session->id, transport, 0, socket_owner->fd, 6);
+      if (owner->config.broker(owner->config.opaque, owner->config.generation,
+                              session->id, socket_owner->fd)) {
+        failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
         goto finished;
       }
-      hev_task_sleep((unsigned)(session->deadline - now));
+      if (session->pcb && session->pcb->local_port != 53)
+        tcp_pool_refill(owner, family);
+      while (owner->stats.running && !session->closing && session->broker_state == 1) {
+        uint64_t now = now_ms();
+        if (now >= session->deadline) {
+          failure(owner, HEV_OWNER_FAULT_BROKER_TIMEOUT, session->id, ETIMEDOUT);
+          goto finished;
+        }
+        hev_task_sleep((unsigned)(session->deadline - now));
+      }
+      if (!owner->stats.running || session->closing || session->broker_state != 2)
+        goto finished;
     }
-    if (!owner->stats.running || session->closing || session->broker_state != 2)
-      goto finished;
   }
   /* The SYN-created session owns initial SYN-ACK/retransmission facts, but
    * kernel connect waits for the real inner handshake and successful protect. */
@@ -1716,6 +1886,25 @@ acquire_socket:
   trace(owner, "tcp_connect_attempt", session->id, transport, destination_length,
         connected, (unsigned)connect_error);
   if (connected && connect_error != EINPROGRESS) {
+    if (used_direct_auth &&
+        (connect_error == EPERM || connect_error == EACCES ||
+         connect_error == ENETUNREACH || connect_error == EHOSTUNREACH)) {
+      /* OEM ROM or runtime Lockdown blocked a self-excluded raw socket.
+       * Close this FD and retry immediately on the open Path B broker. */
+      (void)hev_task_del_fd(session->task, socket_owner->fd);
+      close(socket_owner->fd);
+      socket_owner->fd = -1;
+      ++owner->stats.sockets_closed;
+      --owner->stats.sockets;
+      owner_direct_auth_record_failure(owner);
+      session->broker_state = 0;
+      session->facts.underlay_epoch = 0;
+      session->facts.network_context = 0;
+      session->facts.availability &= ~HEV_OWNER_CONTEXT_KNOWN;
+      used_direct_auth = 0;
+      skip_direct_auth = 1;
+      goto acquire_socket;
+    }
     if (used_pooled_fd &&
         (connect_error == ECONNABORTED || connect_error == EPIPE ||
          connect_error == ENOTCONN || connect_error == EINVAL)) {
@@ -1739,6 +1928,7 @@ acquire_socket:
     connect_failure(session, connect_error);
     goto finished;
   }
+  if (used_direct_auth) owner->direct_auth_consecutive_failures = 0;
   session->deadline = now_ms() + 10000; /* Pinned HEV connect-timeout default. */
   while (connected && owner->stats.running && !session->closing) {
     struct pollfd descriptor = {socket_owner->fd, POLLOUT, 0};
@@ -2037,7 +2227,7 @@ static err_t create_tcp_session(u8_t id, struct tcp_pcb_listen *listener,
   session->facts.transport_session = session->id;
   if (session->tcp) {
     hev_socks5_session_set_task(HEV_SOCKS5_SESSION(session->tcp), task);
-    if (owner->tcp_pool_cap && pcb->local_port != 53) {
+    if (owner->tcp_pool_cap && !owner_direct_auth_active(owner) && pcb->local_port != 53) {
       int family = IP_IS_V6(&pcb->local_ip) ? AF_INET6 : AF_INET;
       hev_owner_binding_t pooled = {0};
       int pooled_fd = tcp_pool_pop(owner, family, &pooled);
@@ -2438,6 +2628,15 @@ int hev_owner_invalidate_underlay(hev_owner_t *owner, uint64_t generation,
   int result = -1;
   if (generation == owner->config.generation && owner->stats.running) {
     result = 0;
+    if (owner->direct_underlay_epoch == epoch) {
+      owner->direct_underlay_epoch = 0;
+      owner->direct_auth_mode = 0;
+      owner->direct_net_handle = 0;
+      owner->direct_network_context = 0;
+      owner->direct_context_known = 0;
+      owner->stats.direct_auth_mode = 0;
+      owner->stats.direct_underlay_epoch = 0;
+    }
     tcp_pool_invalidate_epoch(owner, epoch);
     /* The fixed owner session cap bounds this control-event scan. Pending
      * authorizations have no binding yet: the ordered broker sends every old
@@ -2462,6 +2661,37 @@ int hev_owner_invalidate_underlay(hev_owner_t *owner, uint64_t generation,
   return result;
 }
 
+int hev_owner_set_direct_underlay(hev_owner_t *owner, uint64_t generation,
+                                  uint32_t mode, uint64_t epoch,
+                                  uint64_t net_handle, uint32_t context,
+                                  uint8_t context_known)
+{
+  owner_scope_t scope;
+  if (mode > 2U || (mode && !epoch) || (mode == 2U && !net_handle) ||
+      context_known > 1U || enter(owner, &scope))
+    return -1;
+  int result = -1;
+  if (generation == owner->config.generation && owner->stats.running) {
+    result = 0;
+    if (mode != 0 && epoch != owner->direct_underlay_epoch) {
+      owner->direct_auth_consecutive_failures = 0;
+      owner->direct_auth_latched_fallback = 0;
+      owner->stats.direct_auth_latched_fallback = 0;
+    }
+    owner->direct_auth_mode = mode;
+    owner->direct_underlay_epoch = mode ? epoch : 0;
+    owner->direct_net_handle = mode == 2U ? net_handle : 0;
+    owner->direct_network_context = context_known ? context : 0;
+    owner->direct_context_known = context_known;
+    owner->stats.direct_auth_mode = mode;
+    owner->stats.direct_underlay_epoch = owner->direct_underlay_epoch;
+    if (owner_direct_auth_active(owner))
+      tcp_pool_drain_all(owner);
+  } else if (generation != owner->config.generation) ++owner->stats.stale_generation;
+  leave(owner, &scope);
+  return result;
+}
+
 void hev_owner_quiesce(hev_owner_t *owner)
 {
   owner_scope_t scope;
@@ -2469,6 +2699,10 @@ void hev_owner_quiesce(hev_owner_t *owner)
   if (owner->stats.running) {
     if (owner->stats.tcp_rx_rounds) trace_tcp_window(owner);
     owner->stats.running = 0;
+    owner->direct_auth_mode = 0;
+    owner->direct_underlay_epoch = 0;
+    owner->stats.direct_auth_mode = 0;
+    owner->stats.direct_underlay_epoch = 0;
     owner->scheduler->external_reactor_hint = 0;
     owner->scheduler->external_reactor_ready = 1;
     tcp_pool_drain_all(owner);
@@ -2591,13 +2825,17 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
           owner->sndbuf_zero || owner->ring_full || owner->lwip.tcp_flight_bytes) abort();
       owner->stats.stopped = 1;
       hev_lwip_context_drain_cache(&owner->lwip);
+      hev_task_stack_pool_drain(owner->scheduler);
     }
   } else if (owner->stats.running && !owner->stats.sessions && !owner->lwip.detached &&
              !owner->lwip.pbufs &&
              (owner->lwip.slab_count[0] || owner->lwip.slab_count[1] ||
-              owner->lwip.slab_count[2] || owner->lwip.slab_count[3])) {
-    /* Reclaim owner-local slab cache when fully idle so idle RSS stays flat. */
+              owner->lwip.slab_count[2] || owner->lwip.slab_count[3] ||
+              owner->lwip.ring_pool_count || owner->scheduler->stack_pool_count)) {
+    /* Reclaim owner-local slab, ring, and task-stack caches when fully idle
+     * so idle RSS stays completely flat. */
     hev_lwip_context_drain_cache(&owner->lwip);
+    hev_task_stack_pool_drain(owner->scheduler);
   }
   for (owner_session_t *s = owner->local_tcp; s; s = s->local_next) {
     ++owner->stats.step_local_visits;
@@ -2717,6 +2955,8 @@ static hev_owner_snapshot_t snapshot_collect(const hev_owner_t *owner)
   result.lwip_heap_live = c->heap_live;
   result.lwip_heap_bytes = c->heap_bytes;
   result.lwip_heap_peak_bytes = c->heap_peak_bytes;
+  result.ring_pool_hits = c->ring_pool_hits;
+  result.ring_pool_misses = c->ring_pool_misses;
   return result;
 }
 

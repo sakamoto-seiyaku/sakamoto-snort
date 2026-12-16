@@ -416,18 +416,21 @@ public final class VpnSocketBrokerOrderingTest {
         String distribution = histogram.format("example");
         check(distribution.contains("p50=4,p95=8,p99=15,max=15,maxSession=96,log2=2:50|3:45|4:5"),
                 distribution);
-        for (int invalid : new int[]{0, 3}) {
-            try { new Harness(invalid); throw new AssertionError("invalid concurrency"); }
-            catch (IllegalArgumentException expected) { }
+        for (int invalid : new int[]{0, 9}) {
+            try (Harness unused = new Harness(invalid)) {
+                throw new AssertionError("invalid concurrency: " + invalid);
+            } catch (IllegalArgumentException expected) { }
         }
         ordering("protect");
         ordering("bind");
         independentOwners();
         reuse(1);
         reuse(2);
+        reuse(4);
         queuedInvalidation();
         denials(1);
         denials(2);
+        denials(4);
         stop();
         malformed();
         System.out.println("VPN socket broker authorization ordering and ownership PASS");

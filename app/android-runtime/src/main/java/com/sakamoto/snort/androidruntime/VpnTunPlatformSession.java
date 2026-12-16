@@ -1,6 +1,7 @@
 package com.sakamoto.snort.androidruntime;
 
 import android.net.VpnService;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 
 import java.io.IOException;
@@ -21,10 +22,18 @@ public final class VpnTunPlatformSession implements AutoCloseable {
 
     private int rawFd;
     public final boolean ipv6Enabled;
+    public final boolean selfExcluded;
 
-    private VpnTunPlatformSession(int rawFd, boolean ipv6Enabled) {
+    private VpnTunPlatformSession(int rawFd, boolean ipv6Enabled, boolean selfExcluded) {
         this.rawFd = rawFd;
         this.ipv6Enabled = ipv6Enabled;
+        this.selfExcluded = selfExcluded;
+    }
+
+    static boolean isLockdownEnabled(VpnService service) {
+        if (service == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+        try { return service.isLockdownEnabled(); }
+        catch (RuntimeException ignored) { return false; }
     }
 
     public static EstablishResult establish(VpnService service, boolean enableIpv6) {
@@ -56,8 +65,16 @@ public final class VpnTunPlatformSession implements AutoCloseable {
                     .setMtu(mtu)
                     .addAddress(IPV4_ADDRESS, 32)
                     .addRoute("0.0.0.0", 0);
+            boolean selfExcluded = false;
             if (RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS && graphValidation) {
                 builder.addAllowedApplication(service.getPackageName());
+            } else if (!isLockdownEnabled(service)) {
+                try {
+                    builder.addDisallowedApplication(service.getPackageName());
+                    selfExcluded = true;
+                } catch (Exception ignored) {
+                    selfExcluded = false;
+                }
             }
             if (enableIpv6) {
                 builder = builder.addAddress(IPV6_ADDRESS, 128)
@@ -72,7 +89,7 @@ public final class VpnTunPlatformSession implements AutoCloseable {
             }
             int fd = descriptor.detachFd();
             descriptor = null;
-            return EstablishResult.ready(new VpnTunPlatformSession(fd, enableIpv6));
+            return EstablishResult.ready(new VpnTunPlatformSession(fd, enableIpv6, selfExcluded));
         } catch (Exception error) {
             return EstablishResult.error("vpn_establish_failed", messageOf(error));
         } finally {

@@ -1,0 +1,131 @@
+--- a/third-part/hev-task-system/src/kern/core/hev-task-system-private.h
++++ b/third-part/hev-task-system/src/kern/core/hev-task-system-private.h
+@@ -26,6 +26,7 @@
+ #define CLOCK_NONE (-1)
+ #define HEV_TASK_RUN_SCHEDULER HEV_TASK_YIELD_COUNT
+ #define PRIORITY_COUNT (HEV_TASK_PRIORITY_MAX - HEV_TASK_PRIORITY_MIN + 1)
++#define HEV_TASK_STACK_POOL_CAP 32
+ 
+ typedef struct _HevTaskSystemContext HevTaskSystemContext;
+ 
+@@ -68,6 +69,11 @@
+     uint64_t progress_until_ns;
+     uint64_t external_exit_ns;
+     uint64_t external_deadline_ns;
++
++    /* Per-owner coroutine stack pool: preserves PROT_NONE guard pages across reuse. */
++    void *stack_pool[HEV_TASK_STACK_POOL_CAP];
++    unsigned int stack_pool_count;
++    int stack_pool_size;
+ };
+ 
+ void hev_task_system_schedule (HevTaskYieldType type);
+@@ -81,5 +87,6 @@
+ HevTaskSystemContext *hev_task_system_get_context (void);
+ int hev_task_system_set_context (HevTaskSystemContext *context);
+ unsigned int hev_task_system_step (unsigned int budget, unsigned int max_us);
++void hev_task_stack_pool_drain (HevTaskSystemContext *context);
+ 
+ #endif /* __HEV_TASK_SYSTEM_PRIVATE_H__ */
+--- a/third-part/hev-task-system/src/kern/core/hev-task-system.c
++++ b/third-part/hev-task-system/src/kern/core/hev-task-system.c
+@@ -98,6 +98,7 @@
+     HevMemoryAllocator *allocator;
+     HevTaskSystemContext *context = hev_task_system_get_context ();
+ 
++    hev_task_stack_pool_drain (context);
+     if (context->dns_proxy)
+         hev_task_dns_proxy_destroy (context->dns_proxy);
+     hev_task_stack_detector_destroy (context->stack_detector);
+--- a/third-part/hev-task-system/src/kern/task/hev-task-stack-mmap.c
++++ b/third-part/hev-task-system/src/kern/task/hev-task-stack-mmap.c
+@@ -12,6 +12,7 @@
+ 
+ #include "lib/misc/hev-compiler.h"
+ #include "mem/api/hev-memory-allocator-api.h"
++#include "kern/core/hev-task-system-private.h"
+ 
+ #include "hev-task-stack.h"
+ 
+@@ -30,17 +31,33 @@
+ HevTaskStack *
+ hev_task_stack_new (int size)
+ {
++    HevTaskSystemContext *ctx;
+     HevTaskStack *self;
+     static int page_size;
++    int ps_cached = __atomic_load_n (&page_size, __ATOMIC_RELAXED);
+ 
+-    if (!page_size)
+-        page_size = getpagesize ();
++    if (!ps_cached) {
++        long ps = sysconf (_SC_PAGESIZE);
++        ps_cached = (ps > 0 && (ps & (ps - 1)) == 0 && ps <= (1 << 20)) ? (int)ps : 4096;
++        __atomic_store_n (&page_size, ps_cached, __ATOMIC_RELAXED);
++    }
+ 
+-    size = ALIGN_UP (size, page_size);
++    if (size <= 0)
++        return NULL;
++    size = ALIGN_UP (size, ps_cached);
+ #ifdef ENABLE_STACK_OVERFLOW_DETECTION
+-    size += page_size;
++    size += ps_cached;
+ #endif
+ 
++    ctx = hev_task_system_get_context ();
++    if (ctx && ctx->stack_pool_count > 0 && ctx->stack_pool_size == size) {
++        self = ctx->stack_pool[--ctx->stack_pool_count];
++        ctx->stack_pool[ctx->stack_pool_count] = NULL;
++        if (ctx->stack_pool_count == 0)
++            ctx->stack_pool_size = 0;
++        return self;
++    }
++
+     self = hev_malloc (sizeof (HevTaskStack));
+     if (!self)
+         return NULL;
+@@ -53,7 +70,7 @@
+     }
+ 
+ #ifdef ENABLE_STACK_OVERFLOW_DETECTION
+-    if (mprotect (self->stack, page_size, PROT_NONE) < 0) {
++    if (mprotect (self->stack, ps_cached, PROT_NONE) < 0) {
+         munmap (self->stack, size);
+         hev_free (self);
+         return NULL;
+@@ -68,10 +85,34 @@
+ void
+ hev_task_stack_destroy (HevTaskStack *self)
+ {
++    HevTaskSystemContext *ctx = hev_task_system_get_context ();
++    if (ctx && ctx->stack_pool_count < HEV_TASK_STACK_POOL_CAP &&
++        (ctx->stack_pool_count == 0 || ctx->stack_pool_size == self->size)) {
++        if (ctx->stack_pool_count == 0)
++            ctx->stack_pool_size = self->size;
++        ctx->stack_pool[ctx->stack_pool_count++] = self;
++        return;
++    }
+     munmap (self->stack, self->size);
+     hev_free (self);
+ }
+ 
++void
++hev_task_stack_pool_drain (HevTaskSystemContext *context)
++{
++    if (!context)
++        return;
++    while (context->stack_pool_count > 0) {
++        HevTaskStack *self = context->stack_pool[--context->stack_pool_count];
++        context->stack_pool[context->stack_pool_count] = NULL;
++        if (self) {
++            munmap (self->stack, self->size);
++            hev_free (self);
++        }
++    }
++    context->stack_pool_size = 0;
++}
++
+ void *
+ hev_task_stack_get_base (HevTaskStack *self)
+ {

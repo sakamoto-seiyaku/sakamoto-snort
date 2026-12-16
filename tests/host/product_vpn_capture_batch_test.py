@@ -313,12 +313,13 @@ static int set_timer(int fd, int flags, const struct itimerspec *timer, struct i
 #define timerfd_settime set_timer
 static product_vpn_socket_broker_reply_fn reply;
 static product_vpn_socket_broker_invalidate_fn invalidate;
-unsigned product_vpn_socket_broker_receive(product_vpn_socket_broker_t *broker, unsigned budget,
+static product_vpn_socket_broker_underlay_fn underlay_config;
+unsigned product_vpn_socket_broker_receive_ex(product_vpn_socket_broker_t *broker, unsigned budget,
     product_vpn_socket_broker_reply_fn response, product_vpn_socket_broker_invalidate_fn event,
-    void *opaque) {
+    product_vpn_socket_broker_underlay_fn underlay, void *opaque) {
   assert(opaque==&owners[1] && broker==&owners[1].broker && budget==owners[1].broker_budget);
   assert(budget==8 || budget==16 || budget==32);
-  assert(response==reply && event==invalidate);
+  assert(response==reply && event==invalidate && underlay==underlay_config);
   unsigned n=broker_messages<budget?broker_messages:budget;
   broker_messages-=n;ticks+=broker_cost;return n;
 }
