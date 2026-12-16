@@ -122,7 +122,7 @@ typedef struct {
   uint32_t max_closing_pcbs;
   uint32_t tcp_tiered_ring, direct_connect;
   uint32_t udp_segment, reactor_hint;
-  /* Lazy per-family pre-protected TCP socket pool cap (0 disables, <=16). */
+  /* Lazy per-owner shared pre-protected TCP socket pool cap across AF_INET/AF_INET6 (0 disables, <=16). */
   uint32_t tcp_socket_pool_size;
   /* Optional owner-lifetime publication slot; readers use atomic loads. */
   uint32_t *pressure_active;

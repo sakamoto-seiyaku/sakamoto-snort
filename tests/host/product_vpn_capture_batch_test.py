@@ -1007,7 +1007,8 @@ with tempfile.TemporaryDirectory(prefix="sakamoto-vpn-capture-") as temporary:
     directory = Path(temporary)
     c_source, executable = directory / "capture.c", directory / "capture"
     c_source.write_text(prefix + header[item_begin:item_end] + dependencies + pressure
-                        + function("tun_capture_cache_drain") + function("tun_exit")
+                        + function("tun_capture_cache_drain") + function("tun_return_cache_drain")
+                        + function("tun_exit")
                         + function("tun_submit_captured") + function("tun_read_ready")
                         + function("tun_capture_batch_cli") + function("product_vpn_tun_start") + suffix)
     for mode in (0, 1):

@@ -114,7 +114,7 @@ static u64 trace_monotonic_ns(void){return 0;}
 static u64 product_packet_graph_trace_limit(void){return 0;}
 static vlib_buffer_t buffers[64];
 static u8 live[64],freed[64];
-static unsigned allocated,alloc_fail,next_calls,fallback_calls,scheduled,callback_active,graph_runs;
+static unsigned allocated,alloc_calls,alloc_fail,next_calls,fallback_calls,scheduled,callback_active,graph_runs;
 static unsigned graph_reject,credit_wakes,stops,quiesces;
 static f64 return_hold_until[PRODUCT_VPN_RETURN_WORKERS];
 static void product_vpn_flow_stack_driver_return_recovered(u32 owner,u64 generation){
@@ -139,16 +139,25 @@ static product_adapter_obligation_t obligations[64];
 static product_platform_packet_facts_t saved_platform[64];
 static u32 publication_order[64];
 static int vlib_buffer_alloc(vlib_main_t *vm,u32 *index,u32 count){
- assert(vm && vm->thread_index<=owners && count==1);
+ assert(vm && vm->thread_index<=owners && count>=1 && count<=sizeof(returns[0].cached_buffers)/sizeof(returns[0].cached_buffers[0]));
+ ++alloc_calls;
  if(alloc_fail)return 0;
- assert(allocated<64);*index=allocated++;live[*index]=1;return 1;
+ u32 n=count;
+ if(allocated+n>64)n=64-allocated;
+ assert(n>0);
+ for(u32 i=0;i<n;++i){index[i]=allocated++;live[index[i]]=1;}
+ return (int)n;
 }
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index){assert(vm && index<allocated && live[index]);return buffers+index;}
 static void vlib_buffer_reset(vlib_buffer_t *buffer){buffer->current_length=0;}
 static u8 *vlib_buffer_get_current(vlib_buffer_t *buffer){return buffer->data;}
 static u32 vlib_buffer_get_default_data_size(vlib_main_t *vm){assert(vm);return sizeof(buffers[0].data);}
 static void vlib_buffer_free(vlib_main_t *vm,u32 *index,u32 count){
- assert(vm && count==1 && *index<allocated && live[*index] && !freed[*index]);live[*index]=0;freed[*index]++;
+ assert(vm && count>=1);
+ for(u32 i=0;i<count;++i){
+  assert(index[i]<allocated && live[index[i]] && !freed[index[i]]);
+  live[index[i]]=0;freed[index[i]]++;
+ }
 }
 static void tun_resume_reads(vlib_main_t *vm,tun_resume_t reason){
  assert(vm->thread_index==owners+1 && reason==TUN_RESUME_RETURN && tun.lanes[0].read_paused==TUN_PAUSE_NATIVE_BUFFER);
@@ -198,7 +207,8 @@ production = "\n".join(function(name) for name in (
     "product_vpn_tun_local_return", "product_vpn_tun_policy_revision",
     "product_vpn_tun_flush_approved",
     "product_vpn_tun_complete_from_graph", "tun_totals",
-    "product_vpn_tun_return_freed", "tun_capture_cache_drain", "tun_stop"))
+    "product_vpn_tun_return_freed", "tun_capture_cache_drain",
+    "tun_return_cache_drain", "tun_stop"))
 graph = (PRODUCT / "product_packet_graph.c").read_text()
 dispatch = graph.index("static_always_inline void\nproduct_terminal_completion")
 production += graph[dispatch:graph.index("\n}", dispatch) + 2]
@@ -213,7 +223,7 @@ static product_packet_graph_vpn_batch_t batch={.node=&node,.next=2};
 static void reset(void){
  memset(&tun,0,sizeof(tun));tun.queues=1;memset(results,0,sizeof(results));memset(returns,0,sizeof(returns));memset(buffers,0,sizeof(buffers));
  memset(live,0,sizeof(live));memset(freed,0,sizeof(freed));
- allocated=alloc_fail=next_calls=fallback_calls=scheduled=callback_active=graph_runs=graph_reject=0;
+ allocated=alloc_calls=alloc_fail=next_calls=fallback_calls=scheduled=callback_active=graph_runs=graph_reject=0;
  credit_wakes=stops=quiesces=0;tun.vm=&owner_vm;tun.lanes[0].tun_file=~0U;
  tun.generation=7041;tun.lanes[0].capture.generation=tun.generation;tun.lanes[0].origin_worker=owners;tun.lanes[0].tun_fd=19;tun.enabled=1;accepting=1;
  for(unsigned i=0;i<owners;i++){
@@ -539,10 +549,32 @@ static void approved_window(int fail) {
   assert(product_vpn_return_stamp_empty(&returns[0].stamps));
   close(pipefd[0]); close(pipefd[1]);
 }
+static void return_buf_cache_test(void){
+ reset();
+ tun.return_buf_cache=1;
+ returns[0].credit.capacity=32;
+ for(unsigned i=0;i<17;i++)assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ /* 16 + 16 = 32 buffers allocated across 2 calls; 17 submitted, 15 cached. */
+ assert(alloc_calls==2 && returns[0].return_alloc_calls==2 && returns[0].return_alloc_buffers==32);
+ assert(returns[0].cached_count==15 && allocated==32);
+ vlib_main_t io={owners+1};
+ for(unsigned i=0;i<17;i++){
+  u32 index=publication_order[i];
+  product_packet_completion_frame_t c={.obligation=obligations[index],.producer_thread=1,
+    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
+    .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+  assert(product_vpn_tun_complete_from_graph(&io,index,&c));
+  vlib_buffer_free(&io,&index,1);
+  product_vpn_tun_return_freed(&io,index,&c);
+ }
+ assert(tun_stop()==0 && stops==1);
+ assert(returns[0].cached_count==0);
+ for(u32 bi=0;bi<32;bi++)assert(!live[bi] && freed[bi]==1);
+}
 int main(void){
  approved_window(0); approved_window(1);
  for(owners=1;owners<=3;owners+=2){
-  owner_vm.thread_index=1;rejection_paths();early_recovery();
+  owner_vm.thread_index=1;rejection_paths();early_recovery();return_buf_cache_test();
   stop_with_original(0);stop_with_original(1);stop_with_returns();
   for(u32 owner=0;owner<owners;owner++){
    mixed_completion(owner);

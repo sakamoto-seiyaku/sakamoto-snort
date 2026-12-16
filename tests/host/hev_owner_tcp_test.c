@@ -1858,9 +1858,23 @@ static void tcp_socket_pool_lifecycle(int family)
     s = hev_owner_snapshot(pf3.owner);
     assert(s.tcp_pool_ready <= s.tcp_pool_cap && s.tcp_pool_ready == 4 && s.tcp_pool_pending == 0);
 
-    /* 8d. 5s idle TTL sweep automatically closes all ready FDs and disarms pool timer. */
+    /* 8d. Reset the 5 SYN_RCVD sessions so only the 4 ready pool FDs remain;
+     * verify pool arms a finite wake timer, then 5s idle TTL sweep closes all
+     * ready FDs and disarms the owner timer cleanly to -1. */
+    pf3.family = 4;
+    for (uint16_t sp = 23001; sp <= 23004; ++sp)
+      pool_inject_tcp(&pf3, sp, port4, 0x04, 100001U + sp, 0);
+    pf3.family = 6;
+    pool_inject_tcp(&pf3, 23005, port6, 0x04, 100001U + 23005U, 0);
+    for (unsigned k = 0; k < 8; ++k)
+      (void)hev_owner_step(pf3.owner, 16, 10000);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.sessions == 0 && s.tcp_pool_ready == 4 && s.tcp_pool_pending == 0);
+    hev_owner_step_result_t sr_armed = hev_owner_step(pf3.owner, 16, 10000);
+    assert(sr_armed.timeout_ms > 0 && sr_armed.timeout_ms <= 5000);
     usleep(5100000);
-    (void)hev_owner_step(pf3.owner, 16, 10000);
+    hev_owner_step_result_t sr = hev_owner_step(pf3.owner, 16, 10000);
+    assert(sr.timeout_ms == -1);
     s = hev_owner_snapshot(pf3.owner);
     assert(s.tcp_pool_ready == 0 && s.tcp_pool_pending == 0 && s.tcp_pool_expired >= 4);
 

@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 #include "lwipopts.h"
 #include <string.h>
+#if defined(__aarch64__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#include <arm_neon.h>
+#define SAKAMOTO_CHKSUM_NEON 1
+#elif defined(__x86_64__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#include <emmintrin.h>
+#define SAKAMOTO_CHKSUM_SSE2 1
+#endif
 
 #if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
 /* Standalone lwIP has no HEV owner. The owner supplies its bound runtime
@@ -13,42 +20,121 @@ static inline uint64_t add_word(uint64_t sum, uint64_t word)
   return next + (next < sum);
 }
 
+#if !defined(SAKAMOTO_CHKSUM_NEON) && !defined(SAKAMOTO_CHKSUM_SSE2)
 /* 2^64 == 1 modulo 65535. End-around carry can therefore be delayed to
  * the end of each block, with no change to either representation of zero. */
 static inline uint64_t add_block(uint64_t sum, const uint64_t w[8])
 {
-#if defined(__aarch64__)
-  __asm__("adds %0, %0, %1\n\t"
-          "adcs %0, %0, %2\n\t"
-          "adcs %0, %0, %3\n\t"
-          "adcs %0, %0, %4\n\t"
-          "adcs %0, %0, %5\n\t"
-          "adcs %0, %0, %6\n\t"
-          "adcs %0, %0, %7\n\t"
-          "adcs %0, %0, %8\n\t"
-          "adc %0, %0, xzr"
-          : "+&r"(sum)
-          : "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]),
-            "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]) : "cc");
-  return sum;
-#else
   uint64_t a = add_word(add_word(w[0], w[1]), add_word(w[2], w[3]));
   uint64_t b = add_word(add_word(w[4], w[5]), add_word(w[6], w[7]));
   return add_word(sum, add_word(a, b));
-#endif
 }
+#endif
 
 /* Specialize the two loops so plain checksumming has no per-block
- * destination branch. memcpy gives native words even at an odd address. */
+ * destination branch. memcpy/unaligned SIMD loads handle odd addresses. */
 static inline __attribute__((always_inline)) uint16_t
 checksum(uint8_t *dst, const uint8_t *src, int len)
 {
   if (len <= 0) return 0;
   if (hev_owner_scalar_chksum && hev_owner_scalar_chksum()) {
-    if (dst) memcpy(dst, src, len);
+    if (dst) memcpy(dst, src, (size_t)len);
     return lwip_standard_chksum(src, len);
   }
   uint64_t sum = 0;
+#if defined(SAKAMOTO_CHKSUM_NEON)
+  /* Process <= 65536 B per chunk so 32-bit NEON lanes cannot overflow
+   * even on multi-megabyte inputs (<= 2048 * 2 * 65535 < 2^29). */
+  while (len >= 16) {
+    int chunk = len > 65536 ? 65536 : len;
+    uint32x4_t acc0 = vdupq_n_u32(0);
+    uint32x4_t acc1 = vdupq_n_u32(0);
+    while (chunk >= 64) {
+      uint8x16_t v0 = vld1q_u8(src);
+      uint8x16_t v1 = vld1q_u8(src + 16);
+      uint8x16_t v2 = vld1q_u8(src + 32);
+      uint8x16_t v3 = vld1q_u8(src + 48);
+      if (dst) {
+        vst1q_u8(dst, v0);
+        vst1q_u8(dst + 16, v1);
+        vst1q_u8(dst + 32, v2);
+        vst1q_u8(dst + 48, v3);
+        dst += 64;
+      }
+      acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
+      acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v1));
+      acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v2));
+      acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v3));
+      src += 64;
+      chunk -= 64;
+      len -= 64;
+    }
+    while (chunk >= 16) {
+      uint8x16_t v0 = vld1q_u8(src);
+      if (dst) {
+        vst1q_u8(dst, v0);
+        dst += 16;
+      }
+      acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
+      src += 16;
+      chunk -= 16;
+      len -= 16;
+    }
+    uint64x2_t wide = vaddq_u64(vpaddlq_u32(acc0), vpaddlq_u32(acc1));
+    sum = add_word(sum, vgetq_lane_u64(wide, 0));
+    sum = add_word(sum, vgetq_lane_u64(wide, 1));
+  }
+#elif defined(SAKAMOTO_CHKSUM_SSE2)
+  /* Baseline x86-64 SSE2: 32-bit lane widening with 65536 B chunking
+   * (max per lane <= 2048 * 65535 < 2^28, zero overflow). */
+  const __m128i zero = _mm_setzero_si128();
+  while (len >= 16) {
+    int chunk = len > 65536 ? 65536 : len;
+    __m128i acc0 = zero;
+    __m128i acc1 = zero;
+    while (chunk >= 64) {
+      __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)src);
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(src + 16));
+      __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(src + 32));
+      __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(src + 48));
+      if (dst) {
+        _mm_storeu_si128((__m128i *)(void *)dst, v0);
+        _mm_storeu_si128((__m128i *)(void *)(dst + 16), v1);
+        _mm_storeu_si128((__m128i *)(void *)(dst + 32), v2);
+        _mm_storeu_si128((__m128i *)(void *)(dst + 48), v3);
+        dst += 64;
+      }
+      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v0, zero));
+      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v0, zero));
+      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v1, zero));
+      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v1, zero));
+      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v2, zero));
+      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v2, zero));
+      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v3, zero));
+      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v3, zero));
+      src += 64;
+      chunk -= 64;
+      len -= 64;
+    }
+    while (chunk >= 16) {
+      __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)src);
+      if (dst) {
+        _mm_storeu_si128((__m128i *)(void *)dst, v0);
+        dst += 16;
+      }
+      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v0, zero));
+      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v0, zero));
+      src += 16;
+      chunk -= 16;
+      len -= 16;
+    }
+    __m128i total = _mm_add_epi32(acc0, acc1);
+    uint32_t lanes[4];
+    _mm_storeu_si128((__m128i *)(void *)lanes, total);
+    uint64_t chunk_sum = (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    sum = add_word(sum, chunk_sum);
+  }
+#else
   while (len >= 64) {
     uint64_t words[8];
     memcpy(words, src, 64);
@@ -57,6 +143,7 @@ checksum(uint8_t *dst, const uint8_t *src, int len)
     src += 64;
     len -= 64;
   }
+#endif
   while (len >= 8) {
     uint64_t word;
     memcpy(&word, src, 8);

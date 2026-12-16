@@ -533,6 +533,7 @@ static void tcp_pool_sweep(hev_owner_t *owner, uint64_t now)
       tcp_pool_slot_t *slot = &pool->slots[i];
       if (slot->state == 1 && now >= slot->deadline_ms) {
         tcp_pool_close_slot(owner, pool, slot);
+        ++owner->stats.tcp_pool_expired;
         pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
       } else if (slot->state == 2 && (family_idle || now >= slot->deadline_ms)) {
         tcp_pool_close_slot(owner, pool, slot);
@@ -625,6 +626,7 @@ static void tcp_pool_invalidate_family_ready(hev_owner_t *owner, int family)
       ++owner->stats.tcp_pool_invalidated;
     }
   }
+  pool->refill_backoff_until_ms = now_ms() + HEV_OWNER_POOL_BACKOFF_MS;
 }
 
 static void tcp_pool_refill(hev_owner_t *owner, int family)
@@ -716,7 +718,7 @@ static int create_socket(owner_session_t *session, int family, int type)
     return -1;
   }
   int fd = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0 && errno == EMFILE && tcp_pool_evict_one(owner))
+  if (fd < 0 && (errno == EMFILE || errno == ENFILE) && tcp_pool_evict_one(owner))
     fd = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
     int error = errno;

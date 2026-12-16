@@ -80,7 +80,9 @@ typedef struct {
   u64 native_batches, native_packets;
   u64 no_credit, no_stamp, no_buffer, submitted_bytes, large_packets, packet_max;
   u64 sequence_exhausted;
+  u64 return_alloc_calls, return_alloc_buffers;
   u32 next_stamp_slot;
+  u32 cached_count, cached_buffers[16];
   u32 buffers[PRODUCT_VPN_RETURN_CAPACITY];
   u64 fault_allocate_at, fault_reject_at, fault_stale_at;
 } __attribute__((aligned(CLIB_CACHE_LINE_BYTES))) tun_return_owner_t;
@@ -174,7 +176,7 @@ static struct {
   u8 mq, queues;
   tun_framing_t framing;
   u32 vnet_offload_caps;
-  u8 owner_local_return, admit_hold, adaptive_alloc, capture_buf_cache;
+  u8 owner_local_return, admit_hold, adaptive_alloc, capture_buf_cache, return_buf_cache;
   u32 admit_hold_limit;
   u64 owner_local_return_mask;
   tun_lane_t lanes[PRODUCT_LINUX_TUN_MAX_QUEUES];
@@ -412,6 +414,13 @@ static void tun_capture_cache_drain(vlib_main_t *vm, tun_lane_t *lane)
   lane->cached_count = 0;
 }
 
+static void tun_return_cache_drain(vlib_main_t *vm, tun_return_owner_t *owner)
+{
+  if (!owner->cached_count) return;
+  vlib_buffer_free(vm, owner->cached_buffers, owner->cached_count);
+  owner->cached_count = 0;
+}
+
 static void tun_delete_read_file(tun_lane_t *lane)
 {
   if (lane->tun_file == ~0U) return;
@@ -612,10 +621,31 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   __atomic_store_n(&owner->next_token, sequence + 1, __ATOMIC_RELAXED);
   u64 token = return_token_make(owner_index, sequence + 1, (u32)stamp_index);
   u32 bi;
-  if (vlib_buffer_alloc(vm, &bi, 1) != 1) {
-    ++owner->no_buffer;
-    tun_release_credit(owner_index, generation);
-    return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
+  if (owner->cached_count) {
+    bi = owner->cached_buffers[--owner->cached_count];
+  } else if (tun.return_buf_cache) {
+    u32 want = (u32)(sizeof(owner->cached_buffers) / sizeof(owner->cached_buffers[0]));
+    u32 rem = product_vpn_return_credit_available(&owner->credit, generation) + 1U;
+    if (rem < want) want = rem;
+    u32 got = vlib_buffer_alloc(vm, owner->cached_buffers, want);
+    ++owner->return_alloc_calls;
+    owner->return_alloc_buffers += got;
+    if (!got) {
+      ++owner->no_buffer;
+      tun_release_credit(owner_index, generation);
+      return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
+    }
+    owner->cached_count = got - 1U;
+    bi = owner->cached_buffers[owner->cached_count];
+  } else {
+    u32 got = vlib_buffer_alloc(vm, &bi, 1);
+    ++owner->return_alloc_calls;
+    owner->return_alloc_buffers += got;
+    if (got != 1) {
+      ++owner->no_buffer;
+      tun_release_credit(owner_index, generation);
+      return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
+    }
   }
   vlib_buffer_t *buffer = vlib_get_buffer(vm, bi);
   vlib_buffer_reset(buffer);
@@ -1444,6 +1474,8 @@ static int tun_stop (void) {
     tun.graph_quiesced = 1;
     clib_memset(return_hold_until, 0, sizeof(return_hold_until));
     product_vpn_flow_stack_driver_quiesce();
+    for (u32 i = 0; i < active_owner_count(); ++i)
+      tun_return_cache_drain(tun.vm, &returns[i]);
     product_packet_graph_quiesce(tun.vm);
     fprintf(stderr, "s302 event=graph_quiesced generation=%llu pending=0 buffers=%llu obligations=%llu\n",
       (unsigned long long)tun.generation,
@@ -1634,6 +1666,7 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
   }
   tun.adaptive_alloc = tun_option("SAKAMOTO_PRODUCT_VPN_ADAPTIVE_ALLOC");
   tun.capture_buf_cache = tun_option("SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE");
+  tun.return_buf_cache = tun_option("SAKAMOTO_PRODUCT_VPN_RETURN_BUF_CACHE");
   tun.capture_batch_limit = TUN_CAPTURE_BATCH_CAPACITY;
   for (u32 i = 0; i < active_owner_count(); ++i)
     {
@@ -1644,6 +1677,9 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
       returns[i].next_stamp_slot = 0;
       returns[i].next_token = 0;
       returns[i].sequence_exhausted = 0;
+      returns[i].cached_count = 0;
+      returns[i].return_alloc_calls = 0;
+      returns[i].return_alloc_buffers = 0;
     }
   int n = snprintf (tun.path, sizeof (tun.path), "%s/tun-control.sock", runtime);
   if (n <= 0 || (size_t) n >= sizeof (tun.path)) return 0;
@@ -1966,6 +2002,8 @@ static clib_error_t *tun_exit (vlib_main_t *vm) {
     tun_capture_cache_drain(vm, &tun.lanes[i]);
     tun_delete_read_file(&tun.lanes[i]);
   }
+  for (u32 i = 0; i < active_owner_count(); ++i)
+    tun_return_cache_drain(vm, &returns[i]);
   if (tun.listener_file != ~0U) clib_file_del_by_index (&file_main, tun.listener_file);
   for (u32 i = 0; i < TUN_CONTROL_SLOTS; ++i)
     if (tun.controls[i].file != ~0U) clib_file_del_by_index (&file_main, tun.controls[i].file);

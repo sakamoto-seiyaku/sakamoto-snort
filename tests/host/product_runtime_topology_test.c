@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "product_runtime_topology.h"
 
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void
 protocol_maps (void)
@@ -163,5 +164,13 @@ int main (void)
   }
   assert (!setenv ("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE", "yes", 1));
   assert (!product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN).owner_count);
+  {
+    int32_t self = (int32_t) getpid ();
+    int32_t owners[2] = { self, self };
+    uint64_t mask = product_runtime_topology_owner_local_return_mask (2, owners, self);
+    assert (mask == 0x3ULL);
+    assert (product_runtime_topology_owner_local_return_mask (0, owners, self) == 0ULL);
+    assert (product_runtime_topology_owner_local_return_mask (2, NULL, self) == 0x3ULL);
+  }
   return 0;
 }

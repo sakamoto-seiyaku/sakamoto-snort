@@ -179,6 +179,49 @@ static void udp_fast_remove(owner_session_t *s)
 
 static unsigned udp_flush_ready(owner_session_t *s, unsigned count, uint64_t current_ms);
 
+static inline int udp_fast_ip4_hdr_bad(const uint8_t *ip)
+{
+  uint32_t w[5];
+  memcpy(w, ip, 20);
+  uint64_t sum = (uint64_t)w[0] + w[1] + w[2] + w[3] + w[4];
+  sum = (sum >> 32) + (uint32_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  return (uint16_t)~sum != 0;
+}
+
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+/* Single-pass UDP pseudo-header + 8-byte UDP header + fused payload copy/chksum.
+ * Wire bytes of src/dst IPs at ip + (v6 ? 8 : 12) match PCB addresses already
+ * verified by udp_fast_lookup(). */
+static inline int udp_fast_chksum_copy_bad(uint8_t *dst, const uint8_t *ip,
+                                           const uint8_t *udp, uint16_t datagram,
+                                           size_t payload, int v6)
+{
+  uint64_t sum = 0;
+  if (v6) {
+    uint32_t a[8];
+    memcpy(a, ip + 8, 32);
+    sum += (uint64_t)a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7];
+  } else {
+    uint32_t a[2];
+    memcpy(a, ip + 12, 8);
+    sum += (uint64_t)a[0] + a[1];
+  }
+  uint32_t uh[2];
+  memcpy(uh, udp, 8);
+  sum += (uint64_t)uh[0] + uh[1];
+  sum += (uint64_t)htons(17) + htons(datagram);
+  if (payload) sum += sakamoto_lwip_chksum_copy(dst, udp + 8, (uint16_t)payload);
+  sum = (sum >> 32) + (uint32_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  return (uint16_t)~sum != 0;
+}
+#endif
+
 /* Zero delegates to lwIP, including route changes and identity retirement.
  * Nonzero finishes the input synchronously, with no borrowed bytes retained. */
 static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
@@ -206,46 +249,70 @@ static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
       s->fast.epoch != s->facts.underlay_epoch || udp_conflict(s, facts)) return 0;
 
   if (!udp_header_valid(owner, udp, datagram, v6)) return 1;
-  /* A read-only stack view reuses lwIP's unaligned/odd-tail checksum code.
-   * The exact PCB comparison above verified both pseudo-header addresses. */
-  struct pbuf view = {.payload = (void *)udp, .len = datagram, .tot_len = datagram};
-  const struct udp_pcb *pcb = s->transport->pcb;
-  if ((!v6 && inet_chksum(ip, 20)) ||
-      (udp_u16(udp + 6) && ip_chksum_pseudo(&view, 17, datagram,
-                                            &pcb->remote_ip, &pcb->local_ip))) {
+  if (!v6 && udp_fast_ip4_hdr_bad(ip)) {
     ++owner->stats.udp_bad_checksum;
     return 1;
   }
-  udp_learn_identity(s, facts);
-  /* Reclaim before charging this packet, even if the slab is already full.
-   * Only a runnable Direct prefix is eligible; POLLOUT owns blocked queues. */
-  if (owner->stats.pressure_drain && owner->stats.pressure_active &&
-      owner->udp.ready && (owner->udp.ready_packets >= UDP_BATCH ||
-                           owner->stats.udp_fast_pending >= UDP_BLOCKS / 2)) {
-    /* Fan-out can fill the slab without *any* flow having a full batch.
-     * Spend at most one FIFO prefix on this validated input. A short
-     * request rotates to the tail; never retry a blocked fd inline. */
-    owner_session_t *head = owner->udp.ready;
-    unsigned count = head->fast.count < UDP_BATCH ? head->fast.count : UDP_BATCH;
-    udp_flush_ready(head, count, now_ms());
-    if (s->closing) return 1;
-  } else if (owner->stats.udp_fast_pending >= UDP_BLOCKS / 2 &&
-             s->fast.ready_link && s->fast.count >= UDP_BATCH) {
-    udp_flush_ready(s, UDP_BATCH, now_ms());
-    if (s->closing) return 1;
-  }
-  if (input_credits_used(owner) >= owner->config.max_input_packets ||
-      owner->stats.udp_fast_pending == UDP_BLOCKS) {
-    owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
-    failure(owner, HEV_OWNER_FAULT_PACKET_CREDIT, s->id, ENOBUFS);
-    return 1;
-  }
-
   udp_fast_t *pool = &owner->udp;
-  uint16_t slot = pool->free_slots[owner->stats.udp_fast_pending++];
+  int has_udp_csum = udp_u16(udp + 6) != 0;
+  int copied = 0;
+  uint16_t slot = 0;
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+  int pressure_reclaim = owner->stats.pressure_drain && owner->stats.pressure_active &&
+    owner->udp.ready && (owner->udp.ready_packets >= UDP_BATCH ||
+                         owner->stats.udp_fast_pending >= UDP_BLOCKS / 2);
+  if (has_udp_csum && !pressure_reclaim &&
+      owner->stats.udp_fast_pending < UDP_BLOCKS / 2 &&
+      input_credits_used(owner) < owner->config.max_input_packets) {
+    slot = pool->free_slots[owner->stats.udp_fast_pending];
+    if (udp_fast_chksum_copy_bad(pool->payload[slot], ip, udp, datagram, payload, v6)) {
+      ++owner->stats.udp_bad_checksum;
+      return 1;
+    }
+    copied = 1;
+  }
+#endif
+  if (has_udp_csum && !copied) {
+    /* A read-only stack view reuses lwIP's unaligned/odd-tail checksum code.
+     * The exact PCB comparison above verified both pseudo-header addresses. */
+    struct pbuf view = {.payload = (void *)udp, .len = datagram, .tot_len = datagram};
+    const struct udp_pcb *pcb = s->transport->pcb;
+    if (ip_chksum_pseudo(&view, 17, datagram, &pcb->remote_ip, &pcb->local_ip)) {
+      ++owner->stats.udp_bad_checksum;
+      return 1;
+    }
+  }
+  udp_learn_identity(s, facts);
+  if (!copied) {
+    /* Reclaim before charging this packet, even if the slab is already full.
+     * Only a runnable Direct prefix is eligible; POLLOUT owns blocked queues. */
+    if (owner->stats.pressure_drain && owner->stats.pressure_active &&
+        owner->udp.ready && (owner->udp.ready_packets >= UDP_BATCH ||
+                             owner->stats.udp_fast_pending >= UDP_BLOCKS / 2)) {
+      /* Fan-out can fill the slab without *any* flow having a full batch.
+       * Spend at most one FIFO prefix on this validated input. A short
+       * request rotates to the tail; never retry a blocked fd inline. */
+      owner_session_t *head = owner->udp.ready;
+      unsigned count = head->fast.count < UDP_BATCH ? head->fast.count : UDP_BATCH;
+      udp_flush_ready(head, count, now_ms());
+      if (s->closing) return 1;
+    } else if (owner->stats.udp_fast_pending >= UDP_BLOCKS / 2 &&
+               s->fast.ready_link && s->fast.count >= UDP_BATCH) {
+      udp_flush_ready(s, UDP_BATCH, now_ms());
+      if (s->closing) return 1;
+    }
+    if (input_credits_used(owner) >= owner->config.max_input_packets ||
+        owner->stats.udp_fast_pending == UDP_BLOCKS) {
+      owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
+      failure(owner, HEV_OWNER_FAULT_PACKET_CREDIT, s->id, ENOBUFS);
+      return 1;
+    }
+    slot = pool->free_slots[owner->stats.udp_fast_pending];
+  }
+  ++owner->stats.udp_fast_pending;
   pool->slots[slot].length = (uint16_t)payload;
   if (payload) {
-    memcpy(pool->payload[slot], udp + 8, payload);
+    if (!copied) memcpy(pool->payload[slot], udp + 8, payload);
     ++owner->stats.input_copy_calls;
     owner->stats.input_copy_bytes += payload;
   }

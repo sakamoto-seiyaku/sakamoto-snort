@@ -748,6 +748,28 @@ static void check_local_switch(hev_owner_config_t config, uint16_t port, int end
 }
 
 #if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+static uint16_t ref_chksum64(const uint8_t *p, int len)
+{
+  int odd = ((uintptr_t)p & 1U) != 0;
+  uint64_t sum = 0;
+  if (odd && len > 0) {
+    sum += (uint64_t)(*p++) << 8;
+    --len;
+  }
+  while (len > 1) {
+    uint16_t w;
+    memcpy(&w, p, 2);
+    sum += w;
+    p += 2;
+    len -= 2;
+  }
+  if (len > 0) sum += *p;
+  while (sum >> 16) sum = (sum & 0xffffU) + (sum >> 16);
+  uint16_t out = (uint16_t)sum;
+  if (odd) out = (uint16_t)((out << 8) | (out >> 8));
+  return out;
+}
+
 static void check_chksum(void)
 {
   static const uint16_t lengths[] = {255, 511, 1460, 9940, 9980, 65534, 65535};
@@ -774,6 +796,19 @@ static void check_chksum(void)
       }
     }
   }
+  /* Verify multi-chunk SIMD folding above 65536 B against 64-bit RFC 1071
+   * oracle (lwip_standard_chksum itself overflows u32 on >65536 B of 0xff). */
+  static uint8_t huge[131080];
+  for (unsigned i = 0; i < sizeof(huge); ++i) huge[i] = 0xff;
+  assert(sakamoto_lwip_chksum(huge, 131072) == ref_chksum64(huge, 131072));
+  assert(sakamoto_lwip_chksum(huge + 3, 131075) == ref_chksum64(huge + 3, 131075));
+  for (unsigned i = 0; i < sizeof(huge); ++i) {
+    seed = seed * 1664525U + 1013904223U;
+    huge[i] = (uint8_t)(seed >> 24);
+  }
+  uint16_t expected_rand = ref_chksum64(huge + 1, 131075);
+  assert(expected_rand == lwip_standard_chksum(huge + 1, 131075));
+  assert(sakamoto_lwip_chksum(huge + 1, 131075) == expected_rand);
 }
 #endif
 
