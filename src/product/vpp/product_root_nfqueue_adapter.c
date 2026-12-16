@@ -178,6 +178,7 @@ typedef struct
   u64 graph_packed_calls, graph_packed_requested, graph_packed_sent;
   u64 graph_packed_bytes, graph_packed_mixed_calls;
   u64 graph_verdict_batch_calls, graph_verdict_batch_messages;
+  u64 ct_fastpath_promotions;
   u32 graph_packed_max_messages;
   u8 verdict_batch_enabled;
   u64 control_replies, control_errors, control_malformed;
@@ -1404,6 +1405,10 @@ product_root_nfqueue_prepare_completion (
         >> PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT;
       int root_output = platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
         && platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT;
+      u8 dns_redirect_owner =
+        completion->root_dns_redirect_owner & PRODUCT_ROOT_DNS_REDIRECT_OWNER_MASK;
+      int ct_fastpath_promote =
+        (completion->root_dns_redirect_owner & PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE) != 0;
       if ((platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE)
           && root_output && (capacity_bypass || !selected)
           && product_root_nfqueue_dns_query_candidate (
@@ -1413,9 +1418,9 @@ product_root_nfqueue_prepare_completion (
           dns_admission_drop = 1;
           lane->ingress_dns_drop_attempts++;
         }
-      else if (completion->root_dns_redirect_owner)
+      else if (dns_redirect_owner)
         {
-          if (capacity_bypass || !selected || selected != completion->root_dns_redirect_owner
+          if (capacity_bypass || !selected || selected != dns_redirect_owner
               || selected > product_packet_graph_worker_count ()
               || completion->producer_thread != vlib_get_worker_thread_index (selected - 1)
               || !(platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID)
@@ -1429,6 +1434,19 @@ product_root_nfqueue_prepare_completion (
               u32 requested = selected << PRODUCT_ROOT_DNS_TCP_MARK_SHIFT;
               if (previous && previous != requested) verdict = NF_DROP;
               else { mark |= requested; set_mark = 1; }
+            }
+        }
+      else if (ct_fastpath_promote && !capacity_bypass
+               && platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+               && (platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+                   || platform.direction == PRODUCT_PACKET_DIRECTION_INPUT))
+        {
+          mark = product_root_dns_original_mark (buffer);
+          if (!(mark & PRODUCT_ROOT_CT_FASTPATH_MARK_BIT))
+            {
+              mark |= PRODUCT_ROOT_CT_FASTPATH_MARK_BIT;
+              set_mark = 1;
+              lane->ct_fastpath_promotions++;
             }
         }
     }
@@ -4018,7 +4036,7 @@ product_root_lanes_cli (vlib_main_t *vm, unformat_input_t *input,
         (unsigned long long) lane->origin_remote_completions,
         (unsigned long long) lane->buffer_returns,
         (unsigned long long) lane->duplicate_completion_drops);
-      vlib_cli_output (vm, "root.verdict_io lane=%u sendto_calls=%llu sendmmsg_calls=%llu sendmmsg_requested=%llu sendmmsg_sent=%llu partial_calls=%llu windows=%llu window_messages=%llu packed_calls=%llu packed_requested=%llu packed_sent=%llu packed_bytes=%llu packed_mixed_calls=%llu packed_max_messages=%u verdict_batch_calls=%llu verdict_batch_messages=%llu",
+      vlib_cli_output (vm, "root.verdict_io lane=%u sendto_calls=%llu sendmmsg_calls=%llu sendmmsg_requested=%llu sendmmsg_sent=%llu partial_calls=%llu windows=%llu window_messages=%llu packed_calls=%llu packed_requested=%llu packed_sent=%llu packed_bytes=%llu packed_mixed_calls=%llu packed_max_messages=%u verdict_batch_calls=%llu verdict_batch_messages=%llu ct_fastpath_promotions=%llu",
         index, (unsigned long long) lane->graph_sendto_calls,
         (unsigned long long) lane->graph_sendmmsg_calls,
         (unsigned long long) lane->graph_sendmmsg_requested,
@@ -4033,7 +4051,8 @@ product_root_lanes_cli (vlib_main_t *vm, unformat_input_t *input,
         (unsigned long long) lane->graph_packed_mixed_calls,
         lane->graph_packed_max_messages,
         (unsigned long long) lane->graph_verdict_batch_calls,
-        (unsigned long long) lane->graph_verdict_batch_messages);
+        (unsigned long long) lane->graph_verdict_batch_messages,
+        (unsigned long long) lane->ct_fastpath_promotions);
       vlib_cli_output (vm, "root.control lane=%u replies=%llu errors=%llu malformed=%llu first_error=%u first_sequence=%u last_error=%u last_sequence=%u",
         index, (unsigned long long) lane->control_replies,
         (unsigned long long) lane->control_errors,

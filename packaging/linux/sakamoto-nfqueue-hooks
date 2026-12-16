@@ -10,11 +10,18 @@ ACTION="${1:-}"
 NFT_TABLE="sakamoto_fw"
 IPT_IN_CHAIN="SAKAMOTO_INPUT"
 IPT_OUT_CHAIN="SAKAMOTO_OUTPUT"
+IPT_LATCH_CHAIN="SAKAMOTO_CT_LATCH"
 
 BACKEND="${SAKAMOTO_FIREWALL_BACKEND:-auto}"
 QUEUE_BASE="${SAKAMOTO_NFQUEUE_BASE:-176}"
 QUEUE_LANES="${SAKAMOTO_NFQUEUE_LANES:-4}"
 DNS_BYPASS_MARK="${SAKAMOTO_DNS_BYPASS_MARK:-0x40000000}"
+CT_FASTPATH_EPOCH="${SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH:-0}"
+CT_FASTPATH_HANDSHAKE_BIT="0x10000000"
+CT_FASTPATH_HANDSHAKE_CLEAR="0xefffffff"
+CT_FASTPATH_CT_MASK="0x1fffff"
+CT_FASTPATH_CT_KEEP="0xffe00000"
+CT_FASTPATH_ALLOW_BIT="0x00100000"
 
 fail() {
   echo "sakamoto-nfqueue-hooks: $*" >&2
@@ -29,6 +36,14 @@ validate_params() {
     fail "NFQUEUE range exceeds 65535 (base=$QUEUE_BASE lanes=$QUEUE_LANES)"
   fi
   [[ "$DNS_BYPASS_MARK" =~ ^0x[0-9a-fA-F]+$ ]] || fail "invalid SAKAMOTO_DNS_BYPASS_MARK=$DNS_BYPASS_MARK"
+  [[ "$CT_FASTPATH_EPOCH" =~ ^(0|[1-9][0-9]*)$ ]] || fail "invalid SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH=$CT_FASTPATH_EPOCH (expected 0..1048575)"
+  if (( 10#$CT_FASTPATH_EPOCH > 1048575 )); then
+    fail "SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH exceeds 20-bit max 1048575 (got $CT_FASTPATH_EPOCH)"
+  fi
+}
+
+ct_fastpath_val_hex() {
+  printf '0x%08x' $(( CT_FASTPATH_ALLOW_BIT | (10#$CT_FASTPATH_EPOCH) ))
 }
 
 nft_usable() {
@@ -104,6 +119,22 @@ EOF
 nft_apply_table() {
   local v4_expr="$1"
   local v6_expr="$2"
+  local fp_rules=""
+  local latch_chains=""
+  if (( 10#$CT_FASTPATH_EPOCH > 0 )); then
+    local ct_val
+    ct_val="$(ct_fastpath_val_hex)"
+    fp_rules="    ct state established ct mark & ${CT_FASTPATH_CT_MASK} == ${ct_val} tcp sport != 53 tcp dport != 53 tcp flags & (syn | fin | rst) == 0 return
+    ct state established ct mark & ${CT_FASTPATH_CT_MASK} == ${ct_val} udp sport != 53 udp dport != 53 return"
+    latch_chains="  chain input_ct_latch {
+    type filter hook input priority -140; policy accept;
+    meta mark & ${CT_FASTPATH_HANDSHAKE_BIT} != 0 ct mark set ct mark & ${CT_FASTPATH_CT_KEEP} | ${ct_val} meta mark set meta mark & ${CT_FASTPATH_HANDSHAKE_CLEAR}
+  }
+  chain output_ct_latch {
+    type filter hook output priority -140; policy accept;
+    meta mark & ${CT_FASTPATH_HANDSHAKE_BIT} != 0 ct mark set ct mark & ${CT_FASTPATH_CT_KEEP} | ${ct_val} meta mark set meta mark & ${CT_FASTPATH_HANDSHAKE_CLEAR}
+  }"
+  fi
   nft -f - <<EOF
 table inet ${NFT_TABLE}
 flush table inet ${NFT_TABLE}
@@ -111,6 +142,7 @@ table inet ${NFT_TABLE} {
   chain input {
     type filter hook input priority mangle; policy accept;
     iifname "lo" return
+${fp_rules}
     meta nfproto ipv4 ${v4_expr}
     meta nfproto ipv6 ${v6_expr}
   }
@@ -118,9 +150,11 @@ table inet ${NFT_TABLE} {
     type filter hook output priority mangle; policy accept;
     oifname "lo" return
     meta mark & ${DNS_BYPASS_MARK} != 0 return
+${fp_rules}
     meta nfproto ipv4 ${v4_expr}
     meta nfproto ipv6 ${v6_expr}
   }
+${latch_chains}
 }
 EOF
 }
@@ -178,6 +212,64 @@ ipt_remove_family() {
     "$tool" -w 5 -t mangle -F "${IPT_OUT_CHAIN}"
     "$tool" -w 5 -t mangle -X "${IPT_OUT_CHAIN}"
   fi
+  if "$tool" -w 5 -t filter -L INPUT >/dev/null 2>&1; then
+    while "$tool" -w 5 -t filter -C INPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; do
+      "$tool" -w 5 -t filter -D INPUT -j "${IPT_LATCH_CHAIN}"
+    done
+    while "$tool" -w 5 -t filter -C OUTPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; do
+      "$tool" -w 5 -t filter -D OUTPUT -j "${IPT_LATCH_CHAIN}"
+    done
+    if "$tool" -w 5 -t filter -L "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; then
+      "$tool" -w 5 -t filter -F "${IPT_LATCH_CHAIN}"
+      "$tool" -w 5 -t filter -X "${IPT_LATCH_CHAIN}"
+    fi
+  fi
+}
+
+ipt_revoke_ct_fp_chain() {
+  local tool="$1"
+  local chain="$2"
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" == *"-m connmark --mark "* && "$line" == *"/${CT_FASTPATH_CT_MASK} -j RETURN"* ]]; then
+      local -a parts=()
+      read -r -a parts <<<"${line#-A }"
+      "$tool" -w 5 -t mangle -D "${parts[@]}"
+    fi
+  done < <("$tool" -w 5 -t mangle -S "$chain" 2>/dev/null || true)
+}
+
+ipt_apply_epoch_family() {
+  local tool="$1"
+  command -v "$tool" >/dev/null 2>&1 || return 0
+  "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1 || return 0
+  # Phase 1 (fail-closed revoke): delete old epoch RETURN rules & flush latch
+  # while NFQUEUE rules stay intact (zero window for revoked epoch traffic).
+  if "$tool" -w 5 -t filter -L "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; then
+    "$tool" -w 5 -t filter -F "${IPT_LATCH_CHAIN}"
+  fi
+  ipt_revoke_ct_fp_chain "$tool" "${IPT_IN_CHAIN}"
+  ipt_revoke_ct_fp_chain "$tool" "${IPT_OUT_CHAIN}"
+  # Phase 2 (enable new epoch): insert RETURN rules directly in SAKAMOTO_INPUT/OUTPUT
+  # so RETURN exits back to mangle INPUT/OUTPUT (preserving any third-party rules).
+  if (( 10#$CT_FASTPATH_EPOCH > 0 )); then
+    local ct_val
+    ct_val="$(ct_fastpath_val_hex)"
+    "$tool" -w 5 -t mangle -I "${IPT_IN_CHAIN}" 2 -p udp ! --sport 53 ! --dport 53 \
+      -m conntrack --ctstate ESTABLISHED -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
+    "$tool" -w 5 -t mangle -I "${IPT_IN_CHAIN}" 2 -p tcp ! --sport 53 ! --dport 53 \
+      -m tcp --tcp-flags SYN,FIN,RST NONE -m conntrack --ctstate ESTABLISHED \
+      -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
+    "$tool" -w 5 -t mangle -I "${IPT_OUT_CHAIN}" 3 -p udp ! --sport 53 ! --dport 53 \
+      -m conntrack --ctstate ESTABLISHED -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
+    "$tool" -w 5 -t mangle -I "${IPT_OUT_CHAIN}" 3 -p tcp ! --sport 53 ! --dport 53 \
+      -m tcp --tcp-flags SYN,FIN,RST NONE -m conntrack --ctstate ESTABLISHED \
+      -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
+    "$tool" -w 5 -t filter -A "${IPT_LATCH_CHAIN}" -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
+      -j CONNMARK --set-xmark "${ct_val}/${CT_FASTPATH_CT_MASK}"
+    "$tool" -w 5 -t filter -A "${IPT_LATCH_CHAIN}" -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
+      -j MARK --set-xmark "0x0/${CT_FASTPATH_HANDSHAKE_BIT}"
+  fi
 }
 
 ipt_install_family() {
@@ -192,6 +284,8 @@ ipt_install_family() {
   fi
 
   ipt_remove_family "$tool"
+  "$tool" -w 5 -t filter -N "${IPT_LATCH_CHAIN}"
+
   "$tool" -w 5 -t mangle -N "${IPT_IN_CHAIN}"
   "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -i lo -j RETURN
   "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -j NFQUEUE "${queue_args[@]}"
@@ -201,6 +295,10 @@ ipt_install_family() {
   "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${DNS_BYPASS_MARK}/${DNS_BYPASS_MARK}" -j RETURN
   "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -j NFQUEUE "${queue_args[@]}"
 
+  ipt_apply_epoch_family "$tool"
+
+  "$tool" -w 5 -t filter -I INPUT 1 -j "${IPT_LATCH_CHAIN}"
+  "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_LATCH_CHAIN}"
   "$tool" -w 5 -t mangle -I INPUT 1 -j "${IPT_IN_CHAIN}"
   "$tool" -w 5 -t mangle -I OUTPUT 1 -j "${IPT_OUT_CHAIN}"
 }
@@ -244,6 +342,14 @@ verify_clean() {
         dirty=1
       fi
     fi
+    if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t filter -L INPUT >/dev/null 2>&1; then
+      if "$tool" -w 5 -t filter -C INPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t filter -C OUTPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t filter -L "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; then
+        echo "residue: ${tool} filter ${IPT_LATCH_CHAIN} still present" >&2
+        dirty=1
+      fi
+    fi
   done
   return "$dirty"
 }
@@ -283,6 +389,23 @@ case "$ACTION" in
       nft_remove || true
     fi
     ;;
+  set-epoch)
+    CT_FASTPATH_EPOCH="${2:-}"
+    [[ -n "$CT_FASTPATH_EPOCH" ]] || fail "usage: $0 set-epoch <0..1048575>"
+    validate_params
+    if command -v nft >/dev/null 2>&1 && nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
+      nft_install
+    else
+      local_updated=0
+      for tool in iptables ip6tables; do
+        if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1; then
+          ipt_apply_epoch_family "$tool"
+          local_updated=1
+        fi
+      done
+      [[ "$local_updated" == "1" ]] || fail "set-epoch: no active Sakamoto NFQUEUE hooks installed"
+    fi
+    ;;
   remove)
     remove_all
     ;;
@@ -293,6 +416,6 @@ case "$ACTION" in
     show_status
     ;;
   *)
-    fail "usage: $0 {install|remove|verify-clean|status}"
+    fail "usage: $0 {install|set-epoch <0..1048575>|remove|verify-clean|status}"
     ;;
 esac

@@ -238,7 +238,7 @@ private_types = (
         "product_packet_batch_stats_t", "product_dns_tcp_deferred_t",
         "product_dns_tcp_deferred_scratch_t", "product_dns_tcp_graph_t"))
 )
-private_types += anonymous_enum(GRAPH, "PRODUCT_META_ADMITTED") + graph_type
+private_types += anonymous_enum(GRAPH, "PRODUCT_META_ADMITTED") + "#define PRODUCT_META_ROOT_FASTPATH_PROMOTE ((u8)(1U << 2))\n" + graph_type
 private_types += "".join(typedef(ADAPTER, name) for name in (
     "product_root_buffer_platform_metadata_t",
     "product_root_nfqueue_fault_mode_t", "product_root_nfqueue_pending_t",
@@ -273,6 +273,16 @@ static u32 http_capture_calls;
 static u32 http_restore_calls;
 static u32 obs_observed_calls;
 static u8 controlled_identify_done;
+int product_flow_entry_mark_ct_fastpath_promoted(
+  product_flow_runtime_t *pool, uint32_t slot, uint64_t incarnation) {
+  (void)pool; (void)slot;
+  if (!incarnation || !controlled_entry.in_use || !controlled_entry.linked
+      || controlled_entry.incarnation != incarnation
+      || controlled_entry.http.ct_fastpath_promoted)
+    return 0;
+  controlled_entry.http.ct_fastpath_promoted = 1;
+  return 1;
+}
 product_flow_entry_status_t product_flow_runtime_close(
   product_flow_runtime_t *r, uint32_t s, uint64_t g, uint64_t inc, product_flow_end_reason_t reason) {
   (void)r; (void)g; (void)reason;
@@ -572,6 +582,8 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
     assert(product_packet_bypass_flow_capacity(lease)==PRODUCT_PACKET_OK);
   }
   if(flow_interface_mode==4) {
+    u8 keep_ct_fp = (controlled_entry.in_use && controlled_entry.incarnation == controlled_inc)
+      ? controlled_entry.http.ct_fastpath_promoted : 0U;
     controlled_entry=(product_flow_entry_t){.in_use=1,.linked=1,.incarnation=controlled_inc,
       .origin_is_endpoint_a=controlled_origin_a,
       .recognition_revision=controlled_recog_rev,.names_revision=controlled_names_rev,
@@ -581,6 +593,7 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
       .http_mode=controlled_http_mode,.http_state=controlled_http_state,.cold=controlled_cold};
     controlled_entry.http.prefix_length=controlled_http_prefix_len;
     controlled_entry.http.identify_done=controlled_identify_done;
+    controlled_entry.http.ct_fastpath_promoted=keep_ct_fp;
     controlled_entry.recog=&controlled_recog;
     controlled_entry.key.protocol=controlled_proto;
     out->entry=&controlled_entry;out->slot=controlled_slot;out->created=controlled_created;
@@ -3132,6 +3145,168 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     assert(obs_observed_calls == obs_c); /* Hoisted frame_obs_active=0 governed */
     controlled_identify_done = 0; controlled_proto = 0;
     product_skimg2_window_unpin(&g->skimg2_slot, 0);
+  }
+
+  /* 17: Cut 7a Root ct-mark fastpath fail-closed promotion gate (10 scenarios). */
+  {
+    product_skimg2_slot_destroy(&g->skimg2_slot);
+    product_skimg2_slot_init(&g->skimg2_slot, 2);
+    /* Publish an unscoped ALLOW SKIMG2 (0 scopes, 0 shadow hits). */
+    product_skimg2_handle_t *fp_img = pb_build_scoped_skimg2(200, 0, 0, 0, 0, 0);
+    assert(product_skimg2_slot_publish(&g->skimg2_slot, fp_img) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *fp_h = product_skimg2_window_pin(&g->skimg2_slot, 0);
+    assert(fp_h != NULL && product_skimg2_scope_count(fp_h) == 0);
+    product_flow_runtime_t *dummy_pool = (product_flow_runtime_t *)(uintptr_t)0x1234;
+    g->flow_pools[0] = dummy_pool;
+    controlled_proto = 6;
+    controlled_http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_http_prefix_len = 0;
+    controlled_entry.in_use = 1; controlled_entry.linked = 1;
+    controlled_entry.incarnation = 990; controlled_inc = 990;
+    controlled_entry.http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_entry.http.prefix_length = 0;
+    controlled_entry.http.has_denied = 0;
+    controlled_entry.http.identify_done = 1;
+    controlled_entry.http.ct_fastpath_promoted = 0;
+    controlled_identify_done = 1;
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    current_lookup_entry = &controlled_entry;
+    current_lookup_slot = 0;
+
+    product_packet_lease_t l_fp = scoped_lease(443, 100, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_fp.facts.tcp_flags = 0x10; /* ACK only, no SYN/FIN/RST */
+    product_packet_graph_policy_evaluation_t ev_fp;
+
+    /* 17a: Default disabled (root_ct_fastpath_enabled == 0) MUST NOT promote */
+    g->root_ct_fastpath_enabled = 0;
+    memset(&ev_fp, 0, sizeof(ev_fp));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+
+    /* 17b: Enabled + eligible TCP ESTABLISHED + identify_done -> 1-shot promote */
+    g->root_ct_fastpath_enabled = 1;
+    memset(&ev_fp, 0, sizeof(ev_fp));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev_fp.root_ct_fastpath_promote == 1 && controlled_entry.http.ct_fastpath_promoted == 1);
+
+    /* 17c: Second packet on same flow MUST NOT re-promote (1-shot dedup) */
+    memset(&ev_fp, 0, sizeof(ev_fp));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 1);
+
+    /* 17d: Reset ct_fastpath_promoted (simulating epoch/policy swap) -> re-promotes once */
+    controlled_entry.http.ct_fastpath_promoted = 0;
+    /* Negative gates (all MUST refuse promotion while flag remains 0): */
+    /* 17e: TCP SYN/FIN/RST */
+    for (u8 fl = 0; fl < 3; ++fl) {
+      product_packet_lease_t l_ctl = l_fp;
+      l_ctl.facts.tcp_flags = (u8)(1U << fl);
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_ctl, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+    }
+    /* 17f: Port 53 DNS (TCP sport=53 and TCP dport=53) */
+    {
+      product_packet_lease_t l_dns_s = scoped_lease(40000, 100, 6, PRODUCT_PACKET_DIRECTION_INPUT);
+      l_dns_s.facts.source_port = 53;
+      l_dns_s.facts.tcp_flags = 0x10;
+      controlled_proto = 6;
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_dns_s, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+      product_packet_lease_t l_dns_tcp = scoped_lease(53, 100, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+      l_dns_tcp.facts.tcp_flags = 0x10;
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_dns_tcp, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+    }
+    /* 17g: TRACE packet */
+    memset(&ev_fp, 0, sizeof(ev_fp));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 1, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+    /* 17h: HTTP active mode & identify_done==0 */
+    controlled_http_mode = PRODUCT_HTTP_ACTIVE;
+    controlled_entry.http_mode = PRODUCT_HTTP_ACTIVE;
+    memset(&ev_fp, 0, sizeof(ev_fp));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+    controlled_http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_entry.http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_identify_done = 0;
+    controlled_entry.http.identify_done = 0;
+    memset(&ev_fp, 0, sizeof(ev_fp));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+    controlled_identify_done = 1;
+    controlled_entry.http.identify_done = 1;
+    /* 17i: VPN provenance (non-Root) */
+    {
+      product_packet_lease_t l_vpn = l_fp;
+      l_vpn.platform.provenance = PRODUCT_PACKET_PROVENANCE_VPN_TUN;
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_vpn, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+    }
+    /* 17j: Active SKIMG2 scope MUST refuse promotion */
+    product_skimg2_window_unpin(&g->skimg2_slot, 0);
+    product_skimg2_handle_t *fp_sc = pb_build_scoped_skimg2(201, 10, 0, 0, 0, 1);
+    assert(product_skimg2_slot_publish(&g->skimg2_slot, fp_sc) == PRODUCT_SKIMG_OK);
+    fp_h = product_skimg2_window_pin(&g->skimg2_slot, 0);
+    assert(fp_h != NULL && product_skimg2_scope_count(fp_h) >= 1);
+    memset(&ev_fp, 0, sizeof(ev_fp));
+    assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_h
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &acq
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+    product_skimg2_window_unpin(&g->skimg2_slot, 0);
+
+    g->root_ct_fastpath_enabled = 0;
+    controlled_http_mode = 0;
+    controlled_identify_done = 0; controlled_proto = 0;
+    controlled_ct_state = PRODUCT_CT_NEW;
+    g->flow_pools[0] = NULL;
   }
 
   product_skimg2_slot_destroy(&g->skimg2_slot);

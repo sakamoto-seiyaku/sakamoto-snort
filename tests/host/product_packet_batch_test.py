@@ -154,6 +154,8 @@ typedef struct {
   void *flow_plans[PRODUCT_GRAPH_WORKERS];
   void *flow_scopes[PRODUCT_GRAPH_WORKERS];
   u32 flow_capacity;
+  u8 root_ct_fastpath_enabled;
+  u64 root_ct_fastpath_resets;
 } product_packet_graph_main_t;
 typedef enum { PRODUCT_HANDOFF_PRIMARY, PRODUCT_HANDOFF_CORRECTIVE } product_handoff_stage_t;
 enum { PRODUCT_ADMIT_NEXT_TERMINAL = 3 };
@@ -380,7 +382,7 @@ primary_helpers += adapter[adapter.index("VLIB_NODE_FN(product_vpn_tun_credit_no
 # Exercise the real frame loop; isolate policy decisions from credit accounting.
 primary_helpers += r'''
 typedef int product_policy_snapshot_t;
-typedef struct { u32 stage, verdict; u64 rule_id; } product_packet_graph_policy_evaluation_t;
+typedef struct { u32 stage, verdict; u64 rule_id; u8 root_ct_fastpath_promote; } product_packet_graph_policy_evaluation_t;
 typedef struct { u64 generation, revision, snapshot_hash; } product_flow_policy_identity_t;
 typedef struct {
   u8 has_frame_ctx, frame_has_scopes, frame_obs_active, frame_skimg2_has_rules;

@@ -143,6 +143,8 @@ enum
   PRODUCT_META_HANDOFF_CREDIT = 1 << 7,
 };
 
+#define PRODUCT_META_ROOT_FASTPATH_PROMOTE ((u8) (1U << 2))
+
 /* Keep ordinals for a later CLI increase, but stop contending on the
  * counter once no legal limit can select another packet. */
 #define PRODUCT_GRAPH_TRACE_LIMIT_MAX 4096U
@@ -622,6 +624,8 @@ typedef struct
   size_t flow_scopes_bytes;
   size_t flow_plans_bytes;
   u32 flow_allocated_capacity;
+  u8 root_ct_fastpath_enabled;
+  u64 root_ct_fastpath_resets;
   product_policy_frame_telemetry_t *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
   const product_skimg2_handle_t *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
@@ -2687,6 +2691,9 @@ VLIB_NODE_FN (product_packet_policy_node)
         (policy_result == PRODUCT_PACKET_OK && evaluation.policy_qualified
           ? (1U | (evaluation.matched ? 2U : 0U)) : 0U);
 #endif
+      mp->reserved_bits = (mp->reserved_bits & ~(u8) PRODUCT_META_ROOT_FASTPATH_PROMOTE) |
+        (policy_result == PRODUCT_PACKET_OK && evaluation.root_ct_fastpath_promote
+          ? PRODUCT_META_ROOT_FASTPATH_PROMOTE : 0U);
       product_metadata_store (buffer, mp);
       product_add_trace (vm, node, buffer, PRODUCT_TRACE_POLICY,
                          mp->origin_obligation_id);
@@ -3276,6 +3283,21 @@ VLIB_NODE_FN (product_packet_terminal_node)
               PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT : 0,
         .flags = (metadata.state_bits & PRODUCT_META_TRACE) ? PRODUCT_COMPLETION_TRACE : 0,
       };
+      if ((metadata.reserved_bits & PRODUCT_META_ROOT_FASTPATH_PROMOTE)
+          && completion.root_dns_redirect_owner == 0
+          && completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE
+          && completion_metadata.platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+          && (completion_metadata.platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+              || completion_metadata.platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)
+          && completion.terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER
+          && completion.processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE
+          && !(completion.flags & PRODUCT_COMPLETION_TRACE)
+          && !(completion_metadata.platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID)
+          && term_l3_status == PRODUCT_PACKET_L3_COMPLETE
+          && term_l4_status == PRODUCT_PACKET_L4_COMPLETE
+          && (term_protocol == 6 || term_protocol == 17)
+          && metadata.source_port != 53U && metadata.destination_port != 53U)
+        completion.root_dns_redirect_owner |= PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE;
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
       if ((metadata.reserved_bits & 1U) &&
           completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE &&
@@ -3499,6 +3521,21 @@ VLIB_NODE_FN (product_packet_terminal_node)
               PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT : 0,
         .flags = (metadata.state_bits & PRODUCT_META_TRACE) ? PRODUCT_COMPLETION_TRACE : 0,
       };
+      if ((metadata.reserved_bits & PRODUCT_META_ROOT_FASTPATH_PROMOTE)
+          && completion.root_dns_redirect_owner == 0
+          && completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE
+          && lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+          && (lease.platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+              || lease.platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)
+          && completion.terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER
+          && completion.processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE
+          && !(completion.flags & PRODUCT_COMPLETION_TRACE)
+          && !(lease.platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID)
+          && lease.facts.l3_status == PRODUCT_PACKET_L3_COMPLETE
+          && lease.facts.l4_status == PRODUCT_PACKET_L4_COMPLETE
+          && (lease.facts.protocol == 6 || lease.facts.protocol == 17)
+          && lease.facts.source_port != 53U && lease.facts.destination_port != 53U)
+        completion.root_dns_redirect_owner |= PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE;
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
       if ((metadata.reserved_bits & 1U) &&
           completion.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE &&
@@ -8586,6 +8623,51 @@ product_packet_graph_policy_on_owner (
     product_flow_expiry_changed (vm);
   if (result == PRODUCT_PACKET_OK) root_dns_return_policy (vm, buffer_index, lease, evaluation);
   u32 published_sequence = __atomic_load_n (&graph->policy_publish_sequence, __ATOMIC_ACQUIRE);
+  evaluation->root_ct_fastpath_promote = 0;
+  if (PREDICT_FALSE (__atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE))
+      && result == PRODUCT_PACKET_OK
+      && !trace
+      && !scope_rejected
+      && !has_scopes
+      && !is_dns_tcp && !dns_observed && !dns_response_observed
+      && !snapshot.dns_response && !tcp.dns_endpoint
+      && !(snapshot.skimg2
+           && (early.skimg2_shadow_count || deferred_l4_match.skimg2_shadow_count
+               || (plan_hit && plan_winner.skimg2_shadow_count)))
+      && published_sequence == snapshot.sequence
+      && lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+      && (lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+          || lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)
+      && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
+      && lease->processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE
+      && !evaluation->terminal_preserved
+      && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
+      && !(lease->platform.reserved & PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID)
+      && lease->facts.l3_status == PRODUCT_PACKET_L3_COMPLETE
+      && lease->facts.l4_status == PRODUCT_PACKET_L4_COMPLETE
+      && (lease->facts.protocol == PRODUCT_L4_POLICY_PROTOCOL_TCP
+          || lease->facts.protocol == PRODUCT_L4_POLICY_PROTOCOL_UDP)
+      && lease->facts.source_port != 53U
+      && lease->facts.destination_port != 53U
+      && (lease->facts.protocol == PRODUCT_L4_POLICY_PROTOCOL_UDP
+          || (lease->facts.tcp_flags & 0x07U) == 0U)
+      && observation.entry && observation.entry->linked
+      && !observation.entry->http.ct_fastpath_promoted
+      && observation.tracker.facts.state == PRODUCT_CT_ESTABLISHED
+      && product_flow_entry_is_identify_done (observation.entry)
+      && !product_flow_direct_target (observation.entry)
+      && (lease->facts.protocol == PRODUCT_L4_POLICY_PROTOCOL_UDP
+          || (observation.entry->http_mode == PRODUCT_HTTP_NOT_HTTP
+              && observation.entry->http.prefix_length == 0
+              && !observation.entry->http.has_denied))
+      && tel_worker < PRODUCT_GRAPH_WORKERS
+      && graph->flow_pools[tel_worker])
+    {
+      if (product_flow_entry_mark_ct_fastpath_promoted (
+            graph->flow_pools[tel_worker], observation.slot,
+            observation.entry->incarnation))
+        evaluation->root_ct_fastpath_promote = 1;
+    }
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
   evaluation->policy_qualified = evaluation->policy_qualified &&
     lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
@@ -9615,6 +9697,10 @@ product_packet_graph_init (vlib_main_t *vm)
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   u32 worker;
   graph->vlib_main = vm;
+  const char *ct_fp_env = getenv ("SAKAMOTO_PRODUCT_ROOT_CT_FASTPATH");
+  __atomic_store_n (&graph->root_ct_fastpath_enabled,
+                    (ct_fp_env && ct_fp_env[0] == '1' && ct_fp_env[1] == '\0') ? 1U : 0U,
+                    __ATOMIC_RELEASE);
   clib_error_t *flow_end_error = product_flow_end_init (vm);
   if (flow_end_error)
     return flow_end_error;
@@ -10121,9 +10207,10 @@ show_product_caps_cli (vlib_main_t *vm, unformat_input_t *input,
     : mode == PRODUCT_NFQ_STEERING_EXPLICIT_NFT_JHASH
       ? "explicit_nft_jhash"
       : "canonical_hash";
-  vlib_cli_output (vm, "%s crc32c=%s nfq_steering=%s root_hash_owners=%u",
+  u8 ct_fp = __atomic_load_n (&product_packet_graph_main.root_ct_fastpath_enabled, __ATOMIC_ACQUIRE);
+  vlib_cli_output (vm, "%s crc32c=%s nfq_steering=%s root_hash_owners=%u ct_fastpath=%u",
                    buf, product_crc32c_active_backend (), steering,
-                   (unsigned) root_owners);
+                   (unsigned) root_owners, (unsigned) ct_fp);
   return 0;
 }
 
@@ -10131,4 +10218,37 @@ VLIB_CLI_COMMAND (show_product_caps_command, static) = {
   .path = "show product caps",
   .short_help = "show product caps",
   .function = show_product_caps_cli,
+};
+
+static clib_error_t *
+set_product_root_ct_fastpath_cli (vlib_main_t *vm, unformat_input_t *input,
+                                  vlib_cli_command_t *cmd)
+{
+  (void) cmd;
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  int mode = -1; /* 0=disable, 1=enable, 2=reset */
+  if (unformat (input, "enable"))
+    mode = 1;
+  else if (unformat (input, "disable"))
+    mode = 0;
+  else if (unformat (input, "reset"))
+    mode = 2;
+  if (mode < 0 || unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "expected: set product root ct-fastpath enable|disable|reset");
+  if (mode == 0 || mode == 1)
+    __atomic_store_n (&graph->root_ct_fastpath_enabled, (u8) mode, __ATOMIC_RELEASE);
+  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+    if (graph->flow_pools[w])
+      product_flow_runtime_reset_ct_fastpath (graph->flow_pools[w]);
+  graph->root_ct_fastpath_resets++;
+  vlib_cli_output (vm, "root.ct_fastpath enabled=%u resets=%llu",
+                   (unsigned) __atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE),
+                   (unsigned long long) graph->root_ct_fastpath_resets);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (set_product_root_ct_fastpath_command, static) = {
+  .path = "set product root ct-fastpath",
+  .short_help = "set product root ct-fastpath enable|disable|reset",
+  .function = set_product_root_ct_fastpath_cli,
 };

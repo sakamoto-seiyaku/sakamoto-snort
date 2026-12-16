@@ -1281,6 +1281,7 @@ product_flow_entry_observe_impl (
           entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
           entry->winner_rule_id = 0U;
           entry->reason_id = 0U;
+          entry->http.ct_fastpath_promoted = 0U;
           entry->policy_generation = packet->policy.generation;
           entry->policy_revision = packet->policy.revision;
           entry->policy_snapshot_hash = packet->policy.snapshot_hash;
@@ -1400,7 +1401,34 @@ product_flow_entry_set_decision (product_flow_runtime_t *pool,
   entry->decision = decision;
   entry->winner_rule_id = winner_rule_id;
   entry->reason_id = reason_id;
+  if (decision != PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT)
+    entry->http.ct_fastpath_promoted = 0U;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
+}
+
+int
+product_flow_entry_mark_ct_fastpath_promoted (product_flow_runtime_t *pool,
+                                              uint32_t slot,
+                                              uint64_t incarnation)
+{
+  if (!pool || !incarnation || slot >= pool->virgin_next)
+    return 0;
+  product_flow_entry_t *entry = &pool->slots[slot].entry;
+  if (!entry->in_use || !entry->linked || entry->incarnation != incarnation
+      || entry->http.ct_fastpath_promoted)
+    return 0;
+  entry->http.ct_fastpath_promoted = 1U;
+  return 1;
+}
+
+void
+product_flow_runtime_reset_ct_fastpath (product_flow_runtime_t *pool)
+{
+  if (!pool)
+    return;
+  for (uint32_t slot = 0; slot < pool->virgin_next; ++slot)
+    if (pool->slots[slot].entry.in_use)
+      pool->slots[slot].entry.http.ct_fastpath_promoted = 0U;
 }
 
 product_flow_entry_status_t

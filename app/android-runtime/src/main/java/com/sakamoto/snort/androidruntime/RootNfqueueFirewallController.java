@@ -17,6 +17,11 @@ final class RootNfqueueFirewallController {
     private static final String PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN = "SAKAMOTO_PRODUCT_FORWARD";
     private static final String PRODUCT_ROOT_DNS_TCP_CHAIN = "SAKAMOTO_PRODUCT_S317_TCP";
     private static final String PRODUCT_ROOT_DNS_TCP_CT_CHAIN = "SAKAMOTO_PRODUCT_S317_CT";
+    private static final String PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN = "SAKAMOTO_PRODUCT_CT_LATCH";
+    private static final String PRODUCT_ROOT_CT_FASTPATH_MARK = "0x10000000/0x10000000";
+    private static final String PRODUCT_ROOT_CT_FASTPATH_CTMASK = "0x1fffff";
+    private static final int PRODUCT_ROOT_CT_FASTPATH_ALLOW_BIT = 0x00100000;
+    private static final int PRODUCT_ROOT_CT_FASTPATH_MAX_EPOCH = 0x000fffff;
     private static final String PRODUCT_ROOT_DNS_TCP_TABLE = "1396985427";
     private static final String PRODUCT_ROOT_DNS_TCP_MASK = "0x7e00000";
     // Bit 27 latches owner-matched TCP flows in conntrack so orphaned kernel TCP
@@ -62,6 +67,8 @@ final class RootNfqueueFirewallController {
         StringBuilder command = new StringBuilder("set +e; " + REQUIRE_ROOT);
         for (String tool : new String[] {"iptables", "ip6tables"}) {
             command.append(productRootDnsTcpCleanup(tool))
+                    .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
+                    .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
                     .append(removeChain(tool, "mangle", "OUTPUT", PRODUCT_ROOT_NFQUEUE_CHAIN))
                     .append(removeChain(tool, "mangle", "INPUT", PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN))
                     .append(removeChain(tool, "mangle", "FORWARD", PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN))
@@ -77,6 +84,8 @@ final class RootNfqueueFirewallController {
         return command.append("failed=0; ")
                 .append(verifyAbsent("iptables -w -t mangle -S", chainPattern(mangleChains)))
                 .append(verifyAbsent("iptables -w -t nat -S", chainPattern(PRODUCT_ROOT_DNS_TCP_CHAIN)))
+                .append(verifyAbsent("iptables -w -t filter -S", chainPattern(PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN)))
+                .append(verifyAbsent("ip6tables -w -t filter -S", chainPattern(PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN)))
                 .append(verifyAbsent("ip6tables -w -t mangle -S",
                         chainPattern(mangleChains + "|" + PRODUCT_ROOT_DNS_TCP_CHAIN)))
                 .append(verifyAbsent("ip -6 rule show",
@@ -148,6 +157,71 @@ final class RootNfqueueFirewallController {
         }
         log.accept("product_root_nfqueue_hook_install=failed");
         return InstallResult.FAILED;
+    }
+
+    /**
+     * Atomically updates the Root conntrack-mark fastpath epoch (0 = fail-closed disabled,
+     * 1..0xFFFFF = active epoch) using pure Netfilter iptables-legacy/ip6tables rules.
+     * Phase 1 revokes any prior epoch RETURN & latch rules before Phase 2 inserts new rules,
+     * keeping all NFQUEUE rules intact with zero bypass window and zero collision with netd
+     * skb->mark[20:0] or DNS/Orphan ct mark[27:21].
+     */
+    boolean applyProductRootCtFastpathEpoch(int epoch) {
+        if (epoch < 0 || epoch > PRODUCT_ROOT_CT_FASTPATH_MAX_EPOCH) {
+            throw new IllegalArgumentException("Invalid CT fastpath epoch: " + epoch);
+        }
+        if (!rootCommandAvailable()) {
+            log.accept("product_root_ct_fastpath_epoch=root_authorization_required");
+            return false;
+        }
+        StringBuilder command = new StringBuilder("set -e; " + REQUIRE_ROOT);
+        for (String tool : new String[] {"iptables", "ip6tables"}) {
+            command.append(productRootCtFastpathEpochCommands(tool, epoch));
+        }
+        boolean ok = runRootCommandStatus(command.toString(), 5L) == 0;
+        log.accept("product_root_ct_fastpath_epoch=" + epoch + " status=" + (ok ? "ok" : "failed"));
+        return ok;
+    }
+
+    static String productRootCtFastpathEpochCommands(String tool, int epoch) {
+        StringBuilder c = new StringBuilder();
+        String mangle = tool + " -w -t mangle ";
+        String filter = tool + " -w -t filter ";
+        String ctMask = PRODUCT_ROOT_CT_FASTPATH_CTMASK;
+        String latch = PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN;
+        // Phase 1 (fail-closed revoke): flush latch and remove prior epoch RETURN rules first.
+        c.append(filter).append("-F ").append(latch).append(" >/dev/null 2>&1 || true; ");
+        for (String chain : new String[] {PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, PRODUCT_ROOT_NFQUEUE_CHAIN}) {
+            c.append(mangle).append("-S ").append(chain).append(" 2>/dev/null | ")
+                    .append("while IFS= read -r spec; do case \"$spec\" in ")
+                    .append("*-m\\ connmark\\ --mark\\ */").append(ctMask).append("\\ -j\\ RETURN*) ")
+                    .append("set -- $spec; shift; ").append(mangle).append("-D \"$@\" || exit 1;; ")
+                    .append("esac; done; ");
+        }
+        if (epoch > 0) {
+            String ctVal = String.format("0x%x", PRODUCT_ROOT_CT_FASTPATH_ALLOW_BIT | epoch);
+            c.append(filter).append("-N ").append(latch).append(" >/dev/null 2>&1 || true; ");
+            c.append(filter).append("-C INPUT -j ").append(latch).append(" >/dev/null 2>&1 || ")
+                    .append(filter).append("-I INPUT 1 -j ").append(latch).append("; ");
+            c.append(filter).append("-C OUTPUT -j ").append(latch).append(" >/dev/null 2>&1 || ")
+                    .append(filter).append("-I OUTPUT 1 -j ").append(latch).append("; ");
+            c.append(filter).append("-A ").append(latch).append(" -m mark --mark ")
+                    .append(PRODUCT_ROOT_CT_FASTPATH_MARK).append(" -j CONNMARK --set-xmark ")
+                    .append(ctVal).append("/").append(ctMask).append("; ");
+            c.append(filter).append("-A ").append(latch).append(" -m mark --mark ")
+                    .append(PRODUCT_ROOT_CT_FASTPATH_MARK).append(" -j MARK --set-xmark 0x0/0x10000000; ");
+            // Insert after DNS rules in OUTPUT (pos 6: 1 restore + 4 DNS rules) and at pos 1 in INPUT.
+            String udpRule = " -p udp ! --sport 53 ! --dport 53 -m conntrack --ctstate ESTABLISHED"
+                    + " -m connmark --mark " + ctVal + "/" + ctMask + " -j RETURN";
+            String tcpRule = " -p tcp ! --sport 53 ! --dport 53 -m tcp --tcp-flags SYN,FIN,RST NONE"
+                    + " -m conntrack --ctstate ESTABLISHED -m connmark --mark "
+                    + ctVal + "/" + ctMask + " -j RETURN";
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 1").append(udpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 1").append(tcpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 6").append(udpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 6").append(tcpRule).append("; ");
+        }
+        return c.toString();
     }
 
     private static String productRootDnsTcpCleanup(String tool) {

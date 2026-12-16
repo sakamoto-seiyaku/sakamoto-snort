@@ -745,6 +745,29 @@ int main(void) {
       assert(product_flow_entry_is_identify_done(uo.entry) == 1);
       assert(product_flow_sni(uo.entry)->deadline_us == 0);
       assert(product_flow_scheduled_deadline(uo.entry) == uo.entry->deadline_us);
+      /* Cut 7a: one-shot ct_fastpath_promoted lifecycle, dedup, DROP reset, policy rev reset & pool reset */
+      assert(uo.entry->http.ct_fastpath_promoted == 0U);
+      assert(product_flow_entry_mark_ct_fastpath_promoted(cpool, slot_a, uo.entry->incarnation ^ 1ULL) == 0);
+      assert(product_flow_entry_mark_ct_fastpath_promoted(cpool, slot_a, uo.entry->incarnation) == 1);
+      assert(uo.entry->http.ct_fastpath_promoted == 1U);
+      assert(product_flow_entry_mark_ct_fastpath_promoted(cpool, slot_a, uo.entry->incarnation) == 0);
+      /* Advance from bootstrap rev 0 -> rev 1 resets ct_fastpath_promoted */
+      up.policy.revision = 1; up.policy.snapshot_hash = 0x1111ULL;
+      assert(product_flow_entry_observe_hinted(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.revision_invalidated == 1U && uo.entry->http.ct_fastpath_promoted == 0U);
+      assert(product_flow_entry_mark_ct_fastpath_promoted(cpool, slot_a, uo.entry->incarnation) == 1);
+      /* DROP decision clears ct_fastpath_promoted */
+      assert(product_flow_entry_set_decision(cpool, uo.entry, &up.policy, PRODUCT_FLOW_ENTRY_DECISION_DROP, 11, 22) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.entry->http.ct_fastpath_promoted == 0U);
+      assert(product_flow_entry_mark_ct_fastpath_promoted(cpool, slot_a, uo.entry->incarnation) == 1);
+      /* Pool-wide reset (CLI/barrier epoch reset) clears ct_fastpath_promoted */
+      product_flow_runtime_reset_ct_fastpath(cpool);
+      assert(uo.entry->http.ct_fastpath_promoted == 0U);
+      assert(product_flow_entry_mark_ct_fastpath_promoted(cpool, slot_a, uo.entry->incarnation) == 1);
+      /* Policy revision advance clears ct_fastpath_promoted */
+      up.policy.revision = 2; up.policy.snapshot_hash = 0x2222ULL;
+      assert(product_flow_entry_observe_hinted(cpool, &ua, &up, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, slot_a, &uo) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+      assert(uo.revision_invalidated == 1U && uo.entry->http.ct_fastpath_promoted == 0U);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       /* Verify 3-stage wave prefetch (bucket -> index -> match -> state) unconditionally hits */
       product_flow_runtime_prefetch_bucket(cpool, ua.canonical_hash);

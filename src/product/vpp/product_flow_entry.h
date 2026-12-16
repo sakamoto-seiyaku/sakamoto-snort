@@ -168,9 +168,10 @@ typedef struct
   uint64_t winner_rule_id, canonical_hash, first_seen;
   uint32_t uid, network_context, reason_id;
   struct {
-    uint8_t more : 1;          /* Resume the remainder of this packet after policy. */
-    uint8_t has_denied : 1;    /* Re-evaluate the sticky target under the current policy. */
-    uint8_t identify_done : 1; /* LPI, SNI, and HTTP/SOCKS identification all finished. */
+    uint8_t more : 1;                 /* Resume the remainder of this packet after policy. */
+    uint8_t has_denied : 1;           /* Re-evaluate the sticky target under the current policy. */
+    uint8_t identify_done : 1;        /* LPI, SNI, and HTTP/SOCKS identification all finished. */
+    uint8_t ct_fastpath_promoted : 1; /* One-shot Root ct-mark fastpath promoted for active policy. */
     uint8_t prefix_length;
   } http;
   uint8_t flow_origin_device_direction : 2;
@@ -407,7 +408,8 @@ product_flow_entry_observe_verified (product_flow_runtime_t *pool,
 
 /* Observe only the exact flow incarnation carried by its HEV return token.
  * A retired transport cannot create or mutate a replacement application flow. */
-product_flow_entry_status_t product_flow_entry_observe_existing (
+product_flow_entry_status_t
+product_flow_entry_observe_existing (
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_flow_entry_packet_t *packet, uint8_t stage_verdict,
   uint64_t expected_incarnation, product_flow_entry_observation_t *observation);
@@ -451,6 +453,13 @@ void product_flow_cold_release (product_flow_entry_t *);
 product_flow_entry_status_t product_flow_runtime_active_entry (
   product_flow_runtime_t *, uint32_t slot, uint64_t generation,
   uint64_t incarnation, product_flow_entry_t **entry);
+
+/* Mark a live owner entry as promoted to the kernel Root ct-mark fastpath
+ * once per policy epoch. Returns 1 on 0->1 transition, 0 otherwise. */
+int product_flow_entry_mark_ct_fastpath_promoted (
+  product_flow_runtime_t *pool, uint32_t slot, uint64_t incarnation);
+/* Clear ct_fastpath_promoted across all live entries (requires worker barrier). */
+void product_flow_runtime_reset_ct_fastpath (product_flow_runtime_t *pool);
 /* Full cold check across LPI/SNI/HTTP; cached into entry->http.identify_done
  * (in CL 2) once permanently complete so steady-state packets never touch recog. */
 static inline int

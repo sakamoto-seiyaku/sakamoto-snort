@@ -157,6 +157,7 @@ typedef struct
   uint8_t matched;
   uint8_t terminal_preserved;
   uint8_t declared_action, actual_action, mode;
+  uint8_t root_ct_fastpath_promote;
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
   uint8_t policy_qualified;
 

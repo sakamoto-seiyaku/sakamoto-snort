@@ -926,6 +926,36 @@ static void verdict_batch_fast_path(void) {
     run(4);
     assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1 && lane->graph_packed_sent == 4);
   }
+  /* 10. Cut 7a ct_fastpath_promote bit 7: preserves netd/orphan bits, ORs 0x10000000, skips capacity_bypass & already-marked. */
+  {
+    reset(3);
+    for (u32 i = 0; i < 3; ++i) {
+      completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+      lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+      product_root_buffer_platform_metadata_t pm = {0};
+      pm.platform.provenance = PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE;
+      pm.platform.direction = (i == 1) ? PRODUCT_PACKET_DIRECTION_INPUT : PRODUCT_PACKET_DIRECTION_OUTPUT;
+      memcpy(buffers[i].opaque, &pm, sizeof(pm));
+    }
+    /* Packet 0: netd mark 0x00010327 + orphan bit 0x08000000 -> promotes with 0x18010327 */
+    buffers[0].flow_id = 0x08010327U;
+    completions[0].root_dns_redirect_owner = PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE;
+    expected_marks[0] = 0x18010327U;
+    /* Packet 1: INPUT already has 0x10000000 -> no redundant NFQA_MARK */
+    buffers[1].flow_id = 0x10000001U;
+    completions[1].root_dns_redirect_owner = PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE;
+    /* Packet 2: capacity_bypass MUST NOT promote */
+    buffers[2].flow_id = 0x00010002U;
+    completions[2].terminal_intent = PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS;
+    completions[2].processing_bypass_reason = PRODUCT_PACKET_BYPASS_FLOW_CAPACITY;
+    completions[2].root_dns_redirect_owner = PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE;
+    lane->verdict_batch_enabled = 1;
+    lane->last_packet_id = 2;
+    run(3);
+    assert(lane->ct_fastpath_promotions == 1);
+    assert(wire_lengths[0] == 40U && wire_lengths[1] == 32U && wire_lengths[2] == 32U);
+    assert(batch_verdict_calls == 0); /* Packet 0 had set_mark=1 so packed per-ID used cleanly */
+  }
 #endif
 }
 
