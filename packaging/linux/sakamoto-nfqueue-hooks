@@ -274,11 +274,13 @@ case "$ACTION" in
   install)
     validate_params
     selected="$(select_backend)"
-    remove_all
     if [[ "$selected" == "nft" ]]; then
       nft_install
+      ipt_remove_family iptables || true
+      ipt_remove_family ip6tables || true
     else
       iptables_install
+      nft_remove || true
     fi
     ;;
   remove)
