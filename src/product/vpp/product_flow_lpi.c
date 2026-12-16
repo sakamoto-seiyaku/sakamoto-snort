@@ -35,11 +35,12 @@ product_recognition_result_t product_flow_recognition_result (product_lpi_sample
 void product_flow_recognition (const product_flow_entry_t *entry,
                                product_flow_recognition_t *out)
 {
+  const product_lpi_state_t *lpi = product_flow_lpi (entry);
   *out = (product_flow_recognition_t) { .available = 1,
-    .count = entry->lpi.result_count, .stop_reason = entry->lpi.stop_reason };
-  memcpy (out->payload_packets, entry->lpi.payload_packets, sizeof out->payload_packets);
+    .count = lpi->result_count, .stop_reason = lpi->stop_reason };
+  memcpy (out->payload_packets, lpi->payload_packets, sizeof out->payload_packets);
   for (unsigned i = 0; i < out->count; ++i)
-    out->sequence[i] = product_flow_recognition_result (entry->lpi.sequence[i]);
+    out->sequence[i] = product_flow_recognition_result (lpi->sequence[i]);
 }
 
 int product_lpi_init (void)
@@ -237,17 +238,20 @@ correlate (product_lpi_state_t *s, unsigned side, const product_packet_facts_t *
 
 static uint32_t sni_protocol (const product_flow_entry_t *entry)
 {
-  if (!entry->sni.result) return 0;
-  return entry->key.protocol == 17 ? (entry->sni.dtls ? 1020 : 1004) : 1003;
+  const product_sni_state_t *sni = product_flow_sni (entry);
+  if (!sni->result) return 0;
+  return entry->key.protocol == 17 ? (sni->dtls ? 1020 : 1004) : 1003;
 }
 
 static int recognition_finished (const product_flow_entry_t *entry)
 {
-  if (!entry->lpi.stop_reason || !entry->sni.stop) return 0;
+  if (!entry->recog) return 0;
+  const product_flow_recog_t *r = entry->recog;
+  if (!r->lpi.stop_reason || !r->sni.stop) return 0;
   /* correlate() only runs on a budgeted submit. After the last one, only
    * independent Hello completion can still add a catalog bit and its result.
    * Both are published synchronously in the same owner call. */
-  if (entry->sni.result && !(entry->lpi.protocols & product_protocol_bit (sni_protocol (entry))))
+  if (r->sni.result && !(r->lpi.protocols & product_protocol_bit (sni_protocol (entry))))
     return 0;
   if (entry->key.protocol != 6) return 1;
   /* The standard method filter can reject before a fragmented extension
@@ -273,8 +277,8 @@ product_flow_entry_status_t product_flow_entry_identify (
   product_flow_entry_status_t status = product_flow_runtime_active_entry (
     pool, slot, generation, incarnation, &entry);
   if (status) return status;
-  product_lpi_state_t *state = &entry->lpi;
   if (entry->key.protocol != 6 && entry->key.protocol != 17) {
+    product_lpi_state_t *state = &product_flow_recog_acquire (entry)->lpi;
     if (!state->stop_reason) {
       state->stop_reason = PRODUCT_LPI_STOP_UNSUPPORTED;
       ++entry->recognition_revision;
@@ -297,13 +301,16 @@ product_flow_entry_status_t product_flow_entry_identify (
   /* A pure ACK without a pending Hello or request batch has no feature
    * work. Keep the full tuple and length validation above this fast path. */
   if (!length && facts->protocol == 6 && !(facts->tcp_flags & 2) &&
-      !entry->sni.deadline_us && !product_flow_direct_target (entry))
+      (!entry->recog || !entry->recog->sni.deadline_us) && !product_flow_direct_target (entry))
+    return PRODUCT_FLOW_ENTRY_STATUS_OK;
+  if (entry->http.identify_done)
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   if (recognition_finished (entry)) {
     if (product_flow_entry_identify_complete_slow (entry))
       entry->http.identify_done = 1U;
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
+  product_lpi_state_t *state = &product_flow_recog_acquire (entry)->lpi;
   uint64_t previous = product_flow_scheduled_deadline (entry);
   product_flow_sni_observe (entry, facts, payload, length);
   product_flow_http_observe (entry, facts, payload, length);

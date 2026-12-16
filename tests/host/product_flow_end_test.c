@@ -158,7 +158,7 @@ target_storage_lifetime (void)
       const product_flow_entry_t *e = o.entry;
       assert (o.created && !o.slot && e->incarnation != previous);
       assert (!e->names_revision && !e->recognition_revision && !e->http_mode);
-      assert (!e->sni.stop && !e->lpi.stop_reason && !e->lpi.result_count);
+      assert (!product_flow_sni (e)->stop && !product_flow_lpi (e)->stop_reason && !product_flow_lpi (e)->result_count);
       assert (!e->cold && !e->http_state);
       previous = e->incarnation;
       assert (!product_flow_entry_identify (runtime, 0, 5, previous, &f, request, sizeof request - 1));
@@ -232,7 +232,7 @@ cold_capacity_and_reuse (void)
   assert (!product_flow_entry_observe (runtime, &a, &packet, 0, &o));
   assert (o.created && o.slot == 1 && !o.entry->cold);
   assert (!product_flow_entry_identify (runtime, 1, 5, o.entry->incarnation, &f, prefix, sizeof prefix));
-  assert (o.entry->cold == cold[2] && !o.entry->sni.stop);
+  assert (o.entry->cold == cold[2] && !product_flow_sni (o.entry)->stop);
   assert (product_flow_sni_retained_bytes (o.entry) == sizeof prefix);
   static const uint8_t zero[PRODUCT_TCP_CACHE_SIDE_BYTES];
   assert (!memcmp (cold[2]->tcp_bytes.bytes[0] + sizeof prefix, zero, sizeof zero - sizeof prefix));

@@ -127,13 +127,33 @@ typedef union product_flow_cold {
   };
 } product_flow_cold_t;
 
+/* Out-of-line recognition state (SNI + LPI + transient TCP/HTTP handshake
+ * anchors). Lazily demand-allocated from the worker's recog slab so hot/warm
+ * flow slots stay compact (256B entry / 320B cacheline-aligned slot) and
+ * steady-state packets never touch recognition cache lines. */
+typedef struct product_flow_recog {
+  union {
+    struct product_flow_recog *free_next;
+    product_sni_state_t sni;
+  };
+  product_lpi_state_t lpi;
+  /* Only the stopped SNI producer may hand its SYN anchors to HTTP. */
+  union {
+    uint32_t syn_sequence[2];
+    uint8_t http_prefix[PRODUCT_HTTP_METHOD_BYTES];
+  };
+  uint32_t http_prefix_next;
+} product_flow_recog_t;
+
 typedef struct
 {
-  /* Packet accounting, reverse heap link and transport update. */
+  /* CL 0 (0..63): Packet accounting, reverse heap link and core flags. */
   uint64_t incarnation, deadline_us, last_seen, packets, bytes;
   uint64_t side_packets[2];
   uint32_t heap_position;
   uint8_t in_use, linked, origin_is_endpoint_a, last_flow_direction;
+
+  /* CL 1 (64..127): Transport state, revisions and mode. */
   uint64_t side_bytes[2]; /* ORIG, REPLY */
   union {
     product_tcp_state_t tcp;
@@ -143,8 +163,9 @@ typedef struct
   uint32_t recognition_revision, names_revision;
   uint8_t last_device_direction, decision, timeout_class, http_mode;
 
+  /* CL 2 (128..191): Policy identity, canonical hash, attribution and control flags. */
   uint64_t policy_generation, policy_revision, policy_snapshot_hash;
-  uint64_t winner_rule_id, first_seen;
+  uint64_t winner_rule_id, canonical_hash, first_seen;
   uint32_t uid, network_context, reason_id;
   struct {
     uint8_t more : 1;          /* Resume the remainder of this packet after policy. */
@@ -152,33 +173,53 @@ typedef struct
     uint8_t identify_done : 1; /* LPI, SNI, and HTTP/SOCKS identification all finished. */
     uint8_t prefix_length;
   } http;
-  uint8_t flow_origin_device_direction, syn_started;
-  uint8_t end_reason;
+  uint8_t flow_origin_device_direction : 2;
+  uint8_t end_reason : 2;
+  uint8_t syn_started : 2;
   /* DNS selection belongs to this incarnation, not a cached permission. */
-  uint8_t root_dns_tcp_taken, vpn_dns_tcp_taken, vpn_dns_tcp_decided;
-  uint32_t http_prefix_next;
-  _Alignas (uint64_t) product_canonical_owner_key_t key;
-  uint64_t canonical_hash;
+  uint8_t root_dns_tcp_taken : 1;
+  uint8_t vpn_dns_tcp_taken : 1;
+  uint8_t vpn_dns_tcp_decided : 1;
+  uint8_t reserved_pad : 7;
 
-  product_sni_state_t sni;
-  product_lpi_state_t lpi;
-  /* Only the stopped SNI producer may hand its SYN anchors to HTTP. */
-  union {
-    uint32_t syn_sequence[2];
-    uint8_t http_prefix[PRODUCT_HTTP_METHOD_BYTES];
-  };
-  product_flow_cold_t *cold; /* NULL without a live producer */
-  product_http_flow_t *http_state; /* live parser facts or immutable END copy */
+  /* CL 3 (192..255): Full key and out-of-line slab pointers (untouched on steady state). */
+  _Alignas (uint64_t) product_canonical_owner_key_t key;
+  product_flow_recog_t *recog;       /* lazy SNI/LPI slab; NULL until needed */
+  product_flow_cold_t *cold;         /* NULL without a live producer */
+  product_http_flow_t *http_state;   /* live parser facts or immutable END copy */
 } product_flow_entry_t;
 
-_Static_assert (sizeof (product_flow_entry_t) <= 744, "Keep owner slots compact");
+_Static_assert (sizeof (product_flow_entry_t) == 256, "Keep owner entry at 4 cache lines");
+_Static_assert (PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT <= 3, "Device direction fits in 2 bits");
+_Static_assert (PRODUCT_FLOW_END_REPLACED <= 3, "Flow end reason fits in 2 bits");
 _Static_assert (offsetof (product_flow_entry_t, http_mode) < 128,
                 "Accounting and transport updates fit in the first 128 bytes");
+_Static_assert (offsetof (product_flow_entry_t, canonical_hash) < 192,
+                "Verified steady-state hash check must stay in CL 2");
 _Static_assert (sizeof (product_flow_cold_t) == 8344, "Bound parser reservation");
-_Static_assert (offsetof (product_flow_entry_t, key) <= 192,
-                "Flow tracker and accounting must fit in the hot prefix");
-_Static_assert (offsetof (product_flow_entry_t, sni.deadline_us) + sizeof (uint64_t) <= 256,
-                "Both timer inputs must be in the first 256 bytes");
+_Static_assert (offsetof (product_flow_entry_t, key) == 192,
+                "Flow tracker, accounting and policy must fit in the first 192 bytes");
+_Static_assert (offsetof (product_flow_recog_t, sni.deadline_us) + sizeof (uint64_t) <= 64,
+                "SNI timer input must stay in the first cache line of recog slab");
+
+static inline const product_flow_recog_t *
+product_flow_recog_ro (const product_flow_entry_t *entry)
+{
+  static const product_flow_recog_t empty;
+  return entry && entry->recog ? entry->recog : &empty;
+}
+
+static inline const product_sni_state_t *
+product_flow_sni (const product_flow_entry_t *entry)
+{
+  return &product_flow_recog_ro (entry)->sni;
+}
+
+static inline const product_lpi_state_t *
+product_flow_lpi (const product_flow_entry_t *entry)
+{
+  return &product_flow_recog_ro (entry)->lpi;
+}
 /* Flow storage holds visible HTTP or SOCKS request targets.
  * Check hot CL1 http_mode before CL3 key.protocol to avoid demand-fetching CL3
  * on steady-state UDP and non-HTTP TCP packets. */
@@ -391,7 +432,9 @@ product_flow_entry_status_t product_flow_entry_identify (
   uint64_t incarnation, const product_packet_facts_t *,
   const uint8_t *payload, uint32_t payload_length);
 
-/* Owner-local parser lifetime. Only runtime entries can acquire a slot. */
+/* Owner-local parser & recog slab lifetimes. Only runtime entries can acquire a slot. */
+product_flow_recog_t *product_flow_recog_acquire (product_flow_entry_t *);
+void product_flow_recog_release (product_flow_entry_t *);
 product_flow_cold_t *product_flow_cold_acquire (product_flow_entry_t *);
 int product_flow_http_lazy_cold (const product_flow_entry_t *);
 void product_flow_cold_release (product_flow_entry_t *);
@@ -401,17 +444,20 @@ product_flow_entry_status_t product_flow_runtime_active_entry (
   product_flow_runtime_t *, uint32_t slot, uint64_t generation,
   uint64_t incarnation, product_flow_entry_t **entry);
 /* Full cold check across LPI/SNI/HTTP; cached into entry->http.identify_done
- * (in CL 2) once permanently complete so steady-state packets avoid CL 3/4/8. */
+ * (in CL 2) once permanently complete so steady-state packets never touch recog. */
 static inline int
 product_flow_entry_identify_complete_slow (const product_flow_entry_t *entry)
 {
-  if (!entry || !entry->lpi.stop_reason || !entry->sni.stop)
+  if (!entry || !entry->recog)
     return 0;
-  if (entry->sni.result)
+  const product_flow_recog_t *r = entry->recog;
+  if (!r->lpi.stop_reason || !r->sni.stop)
+    return 0;
+  if (r->sni.result)
     {
       uint32_t proto_id =
-        entry->key.protocol == 17U ? (entry->sni.dtls ? 1020U : 1004U) : 1003U;
-      if (!(entry->lpi.protocols & product_protocol_bit (proto_id)))
+        entry->key.protocol == 17U ? (r->sni.dtls ? 1020U : 1004U) : 1003U;
+      if (!(r->lpi.protocols & product_protocol_bit (proto_id)))
         return 0;
     }
   if (entry->key.protocol != 6U)
@@ -433,10 +479,11 @@ product_flow_entry_is_identify_done (const product_flow_entry_t *entry)
 /* Zero means the tracker has not installed a heap entry yet. */
 static inline uint64_t product_flow_scheduled_deadline (const product_flow_entry_t *entry)
 {
-  if (entry->http.identify_done)
+  if (entry->http.identify_done || !entry->recog)
     return entry->deadline_us;
-  return entry->sni.deadline_us && entry->sni.deadline_us < entry->deadline_us
-    ? entry->sni.deadline_us : entry->deadline_us;
+  uint64_t sni_deadline = entry->recog->sni.deadline_us;
+  return sni_deadline && sni_deadline < entry->deadline_us
+    ? sni_deadline : entry->deadline_us;
 }
 void product_flow_runtime_features_changed (product_flow_runtime_t *, uint32_t);
 static inline int

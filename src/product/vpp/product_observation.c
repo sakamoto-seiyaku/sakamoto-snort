@@ -202,7 +202,9 @@ sync_features (observation_owner_t *o, observation_slot_t *s,
   int recognition = created || s->recognition_revision != entry->recognition_revision;
   if (!names && !recognition) return;
   const product_http_flow_t *http = entry->http_state;
-  if (!s->detail && (entry->sni.result == PRODUCT_SNI_NAME || entry->lpi.result_count > 1 ||
+  const product_sni_state_t *sni = product_flow_sni (entry);
+  const product_lpi_state_t *lpi = product_flow_lpi (entry);
+  if (!s->detail && (sni->result == PRODUCT_SNI_NAME || lpi->result_count > 1 ||
                      (http && (http->has_recent_valid || entry->http.has_denied)))) {
     if (o->details_free) {
       s->detail = o->details_free;
@@ -219,8 +221,8 @@ sync_features (observation_owner_t *o, observation_slot_t *s,
     if (recognition) product_flow_recognition (entry, &d->recognition);
   } else {
     if (names) {
-      s->sni_result = entry->sni.result;
-      s->sni_stop = entry->sni.stop;
+      s->sni_result = sni->result;
+      s->sni_stop = sni->stop;
       if (http) {
         s->request_mode = entry->http_mode;
         s->request_stop = product_flow_request_stop (entry);
@@ -228,13 +230,13 @@ sync_features (observation_owner_t *o, observation_slot_t *s,
       }
     }
     if (recognition) {
-      s->payload_packets[0] = (uint8_t) entry->lpi.payload_packets[0];
-      s->payload_packets[1] = (uint8_t) entry->lpi.payload_packets[1];
-      s->result_count = entry->lpi.result_count;
-      if (s->result_count) s->first = entry->lpi.sequence[0];
+      s->payload_packets[0] = (uint8_t) lpi->payload_packets[0];
+      s->payload_packets[1] = (uint8_t) lpi->payload_packets[1];
+      s->result_count = lpi->result_count;
+      if (s->result_count) s->first = lpi->sequence[0];
     }
   }
-  s->stop_reason = entry->lpi.stop_reason;
+  s->stop_reason = lpi->stop_reason;
   s->names_revision = entry->names_revision;
   s->recognition_revision = entry->recognition_revision;
 }
@@ -319,9 +321,10 @@ same_attribution (const observation_owner_t *o, const observation_slot_t *s, uns
                   const product_flow_entry_t *entry)
 {
   const observation_attribution_t *a = &s->attribution[side];
+  const product_lpi_state_t *lpi = product_flow_lpi (entry);
   size_t first = offsetof (observation_attribution_t, policy_generation);
-  return a->protocol_set == entry->lpi.protocols &&
-    a->protocols_available == entry->lpi.available &&
+  return a->protocol_set == lpi->protocols &&
+    a->protocols_available == lpi->available &&
     !memcmp ((const uint8_t *) a + first, (const uint8_t *) context + first,
              offsetof (observation_attribution_t, padding) - first) &&
     !memcmp (a->padding, context->padding, sizeof a->padding) &&
@@ -460,8 +463,9 @@ void product_observation_observed (vlib_main_t *vm, const product_flow_entry_t *
     if (a->segment) export_record (owner, entry, slot, 0);
     uint64_t next = a->segment == UINT64_MAX ? UINT64_MAX : a->segment + 1;
     set_attribution (o, s, side, context);
-    a->protocol_set = entry->lpi.protocols;
-    a->protocols_available = entry->lpi.available;
+    const product_lpi_state_t *lpi = product_flow_lpi (entry);
+    a->protocol_set = lpi->protocols;
+    a->protocols_available = lpi->available;
     a->segment = next;
     a->start_packets = s->packets[side]; a->start_bytes = s->bytes[side];
     if (next == UINT64_MAX) a->valid = 0; /* no identifier reuse at exhaustion */
@@ -508,7 +512,7 @@ void product_observation_end (vlib_main_t *vm, const product_flow_entry_t *entry
     if (created) sync_features (o, s, entry, 1);
     /* END retains the last packet's names; only the terminal LPI stop
      * accompanies that sample. No flush re-reads live feature state. */
-    s->stop_reason = entry->lpi.stop_reason;
+    s->stop_reason = product_flow_lpi (entry)->stop_reason;
     export_record (owner, entry, slot, PRODUCT_OBSERVATION_END |
                    (created ? PRODUCT_OBSERVATION_CREATE : 0));
     remove_pending (o, slot);

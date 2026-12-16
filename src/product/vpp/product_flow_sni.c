@@ -150,22 +150,24 @@ void product_flow_sni_stop(product_flow_entry_t *entry,unsigned reason)
 {
   /* The first stop publishes the final result and relinquishes this union.
    * A later stop (notably END) may find live HTTP/SOCKS state in its place. */
-  if(entry->sni.stop) return;
-  entry->sni.stop=(uint8_t)reason;
-  entry->sni.deadline_us=0;
+  product_flow_recog_t *recog = product_flow_recog_acquire(entry);
+  if(recog->sni.stop) return;
+  recog->sni.stop=(uint8_t)reason;
+  recog->sni.deadline_us=0;
   ++entry->names_revision;
   if(entry->cold) product_flow_cold_release(entry);
 }
 void product_flow_sni_observe(product_flow_entry_t *entry,
   const product_packet_facts_t *facts,const uint8_t *payload,uint32_t length)
 {
-  product_sni_state_t *s=&entry->sni;
+  product_flow_recog_t *recog = product_flow_recog_acquire(entry);
+  product_sni_state_t *s=&recog->sni;
   if(s->stop) return;
   if(facts->protocol==17) {
     /* The first origin datagram picks the UDP handshake producer; DTLS and QUIC never share it. */
-    if(!s->attempts && !entry->sni.dtls && length && product_flow_dtls_candidate(payload,length))
-      entry->sni.dtls=1;
-    if(entry->sni.dtls) product_flow_dtls_observe(entry,payload,length);
+    if(!s->attempts && !s->dtls && length && product_flow_dtls_candidate(payload,length))
+      s->dtls=1;
+    if(s->dtls) product_flow_dtls_observe(entry,payload,length);
     else product_flow_quic_observe(entry,payload,length);
     return;
   }
@@ -183,7 +185,7 @@ void product_flow_sni_observe(product_flow_entry_t *entry,
     }
   } else if(!(entry->syn_started & (1U<<side))) {
     entry->syn_started |= (uint8_t)(1U<<side);
-    entry->syn_sequence[side]=sequence;
+    recog->syn_sequence[side]=sequence;
   }
   if(!length) return;
   if(!s->attempts) {
@@ -194,7 +196,7 @@ void product_flow_sni_observe(product_flow_entry_t *entry,
   ++s->attempts;
   /* Unsigned subtraction handles wrap; the admitted window is far below
    * half the sequence space. Data preceding the anchored start is unsupported. */
-  uint32_t first=sequence-(cache ? cache->base_sequence[side] : entry->syn_sequence[side]);
+  uint32_t first=sequence-(cache ? cache->base_sequence[side] : recog->syn_sequence[side]);
   /* A complete Hello can precede many kilobytes of coalesced data. Charge
    * only the intersection with the existing stream window; never extend it. */
   if(facts->is_gso && first<PRODUCT_TCP_CACHE_SIDE_BYTES &&
@@ -224,7 +226,7 @@ void product_flow_sni_observe(product_flow_entry_t *entry,
     cache=&product_flow_cold_acquire(entry)->tcp_bytes;
     for(unsigned i=0;i<2;++i) {
       cache->started[i]=(uint8_t)((entry->syn_started>>i)&1U);
-      cache->base_sequence[i]=entry->syn_sequence[i];
+      cache->base_sequence[i]=recog->syn_sequence[i];
     }
     memcpy(cache->bytes[side]+first,payload,length);
     cache->ranges[side][0].first=(uint16_t)first;

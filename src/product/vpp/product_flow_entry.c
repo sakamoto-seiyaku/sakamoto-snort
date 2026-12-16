@@ -32,12 +32,13 @@ lazy_zero_free (void *p, size_t bytes)
 
 #define NO_SLOT UINT32_MAX
 typedef struct {
-  product_flow_entry_t entry;
+  _Alignas (64) product_flow_entry_t entry;
   product_flow_runtime_t *owner;
   uint32_t next;
 } flow_slot_t;
 
-_Static_assert (sizeof (flow_slot_t) <= 760, "Flow slot must be at least 12x denser");
+_Static_assert (sizeof (flow_slot_t) == 320, "Flow slot must be 5 cache lines (64B aligned)");
+_Static_assert (_Alignof (flow_slot_t) == 64, "Flow slot must be cache-line aligned");
 
 /* END can remain in flight while other flows recycle their parser slots.
  * Keep the final targets and diagnostic state, never the head or pending batch. */
@@ -80,10 +81,11 @@ _Static_assert (sizeof (flow_index_t) == 56,
 struct product_flow_runtime {
   product_flow_runtime_snapshot_t stats;
   flow_slot_t *slots;
+  product_flow_recog_t *recog_slots, *recog_free;
   product_flow_cold_t *cold_slots, *cold_free;
   flow_http_end_t *http_ends, *http_free;
-  size_t cold_bytes, http_end_bytes;
-  uint32_t cold_used, http_used;
+  size_t recog_bytes, cold_bytes, http_end_bytes;
+  uint32_t recog_used, cold_used, http_used;
   uint32_t *buckets;
   flow_timer_heap_entry_t *heap;
   uint32_t bucket_count;
@@ -104,6 +106,41 @@ int
 product_flow_http_lazy_cold (const product_flow_entry_t *entry)
 {
   return ((const flow_slot_t *) entry)->owner->stats.http_lazy_cold;
+}
+
+product_flow_recog_t *
+product_flow_recog_acquire (product_flow_entry_t *entry)
+{
+  if (entry->recog)
+    return entry->recog;
+  product_flow_runtime_t *pool = ((flow_slot_t *) entry)->owner;
+  product_flow_recog_t *recog = pool->recog_free;
+  if (recog)
+    {
+      pool->recog_free = recog->free_next;
+      recog->free_next = NULL;
+    }
+  else
+    {
+      if (pool->recog_used == pool->stats.capacity)
+        abort ();
+      recog = &pool->recog_slots[pool->recog_used++];
+    }
+  entry->recog = recog;
+  return recog;
+}
+
+void
+product_flow_recog_release (product_flow_entry_t *entry)
+{
+  product_flow_recog_t *recog = entry->recog;
+  if (!recog)
+    return;
+  product_flow_runtime_t *pool = ((flow_slot_t *) entry)->owner;
+  memset (recog, 0, sizeof (*recog));
+  entry->recog = NULL;
+  recog->free_next = pool->recog_free;
+  pool->recog_free = recog;
 }
 
 /* The initial member of a live slot is its entry. Each slot can have at
@@ -399,8 +436,8 @@ product_flow_runtime_prefetch_slot_state (
     return;
   const product_flow_entry_t *entry = &pool->slots[slot].entry;
   prefetch_read (&entry->incarnation);
-  prefetch_read (&entry->protocol_state);
-  prefetch_read (&entry->policy_revision);
+  prefetch_read (&entry->side_bytes[0]);
+  prefetch_read (&entry->policy_generation);
 }
 
 void
@@ -598,6 +635,8 @@ release_slot (product_flow_runtime_t *pool, uint32_t slot)
       end->next = pool->http_free;
       pool->http_free = end;
     }
+  if (old->entry.recog)
+    product_flow_recog_release (&old->entry);
   if (old->entry.linked)
     --pool->stats.linked_entries;
   else
@@ -678,9 +717,10 @@ product_flow_runtime_close (product_flow_runtime_t *pool, uint32_t slot,
   product_flow_sni_stop (&old->entry, PRODUCT_SNI_FLOW_END);
   if (product_flow_direct_target (&old->entry))
     retain_http_end (pool, &old->entry);
-  if (!old->entry.lpi.stop_reason)
+  product_flow_recog_t *recog = product_flow_recog_acquire (&old->entry);
+  if (!recog->lpi.stop_reason)
     {
-      old->entry.lpi.stop_reason = PRODUCT_LPI_STOP_FLOW_END;
+      recog->lpi.stop_reason = PRODUCT_LPI_STOP_FLOW_END;
       ++old->entry.recognition_revision;
     }
   --pool->stats.linked_entries;
@@ -740,7 +780,8 @@ product_flow_runtime_run_due (product_flow_runtime_t *pool, uint64_t now_us,
     {
       uint32_t slot = pool->heap[0].slot;
       product_flow_entry_t *entry = &pool->slots[slot].entry;
-      if (entry->sni.deadline_us && entry->sni.deadline_us <= now_us
+      if (entry->recog && entry->recog->sni.deadline_us
+          && entry->recog->sni.deadline_us <= now_us
           && entry->deadline_us > now_us)
         {
           product_flow_sni_stop (entry, PRODUCT_SNI_TIMEOUT);
@@ -805,6 +846,7 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
                 * FLOW_INDEX_ALIGNMENT;
 #endif
   if ((uint64_t) capacity * sizeof (product_flow_cold_t) > SIZE_MAX
+      || (uint64_t) capacity * sizeof (product_flow_recog_t) > SIZE_MAX
       || (uint64_t) capacity * sizeof (flow_slot_t) > SIZE_MAX
       || (uint64_t) capacity * sizeof (flow_timer_heap_entry_t) > SIZE_MAX
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -817,10 +859,12 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
     return PRODUCT_FLOW_ENTRY_STATUS_ALLOCATION_FAILED;
   /* Destruction also unmaps partially constructed runtimes. */
   pool->stats.capacity = capacity;
+  pool->recog_bytes = (size_t) capacity * sizeof (*pool->recog_slots);
   pool->cold_bytes = (size_t) capacity * sizeof (*pool->cold_slots);
   pool->http_end_bytes = (size_t) capacity * sizeof (*pool->http_ends);
   /* Bypass libvppinfra's calloc interposition for demand-paged arenas. */
   pool->slots = lazy_zero_alloc ((size_t) capacity * sizeof (*pool->slots));
+  pool->recog_slots = lazy_zero_alloc (pool->recog_bytes);
   pool->cold_slots = lazy_zero_alloc (pool->cold_bytes);
   pool->http_ends = lazy_zero_alloc (pool->http_end_bytes);
   pool->buckets = malloc ((size_t) buckets * sizeof (*pool->buckets));
@@ -829,7 +873,7 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   pool->index_bytes = (size_t) index_bytes;
   pool->index = lazy_zero_alloc (pool->index_bytes);
 #endif
-  if (!pool->slots || !pool->cold_slots || !pool->http_ends || !pool->buckets || !pool->heap)
+  if (!pool->slots || !pool->recog_slots || !pool->cold_slots || !pool->http_ends || !pool->buckets || !pool->heap)
     {
       product_flow_runtime_destroy (pool);
       return PRODUCT_FLOW_ENTRY_STATUS_ALLOCATION_FAILED;
@@ -848,6 +892,7 @@ product_flow_runtime_create (product_flow_runtime_t **runtime,
   pool->stats.generation = generation;
   pool->stats.allocated_bytes = sizeof (*pool)
     + (uint64_t) capacity * sizeof (*pool->slots)
+    + (uint64_t) capacity * sizeof (*pool->recog_slots)
     + (uint64_t) capacity * sizeof (*pool->cold_slots)
     + (uint64_t) capacity * sizeof (*pool->http_ends)
     + (uint64_t) capacity * sizeof (*pool->heap)
@@ -940,12 +985,7 @@ product_flow_entry_observe_impl (
       && pool->slots[hint_slot].entry.in_use
       && pool->slots[hint_slot].entry.linked
       && pool->slots[hint_slot].entry.incarnation == verified_incarnation
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      && pool->index[hint_slot].canonical_hash == assignment->canonical_hash
-#else
-      && pool->slots[hint_slot].entry.canonical_hash == assignment->canonical_hash
-#endif
-     )
+      && pool->slots[hint_slot].entry.canonical_hash == assignment->canonical_hash)
     slot = hint_slot;
   else
     slot = find_entry_hinted (pool, assignment, hint_slot);
@@ -1250,6 +1290,7 @@ product_flow_runtime_destroy (product_flow_runtime_t *pool)
     (void) product_flow_runtime_flush (pool);
   lazy_zero_free (pool->http_ends, pool->http_end_bytes);
   lazy_zero_free (pool->cold_slots, pool->cold_bytes);
+  lazy_zero_free (pool->recog_slots, pool->recog_bytes);
   lazy_zero_free (pool->slots, (size_t) pool->stats.capacity * sizeof (*pool->slots));
   free (pool->buckets);
   lazy_zero_free (pool->heap, (size_t) pool->stats.capacity * sizeof (*pool->heap));

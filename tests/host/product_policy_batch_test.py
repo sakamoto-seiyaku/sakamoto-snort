@@ -254,6 +254,7 @@ void product_observation_basic(vlib_main_t *vm,unsigned outcome,u32 bytes) {
 }
 static void product_root_dns_adapter_changed(void) {}
 static product_flow_entry_t controlled_entry;
+static product_flow_recog_t controlled_recog;
 static u32 flow_close_calls;
 static u32 flow_close_last_slot;
 static u64 flow_close_last_inc;
@@ -572,6 +573,7 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
       .http_mode=controlled_http_mode,.http_state=controlled_http_state,.cold=controlled_cold};
     controlled_entry.http.prefix_length=controlled_http_prefix_len;
     controlled_entry.http.identify_done=controlled_identify_done;
+    controlled_entry.recog=&controlled_recog;
     controlled_entry.key.protocol=controlled_proto;
     out->entry=&controlled_entry;out->slot=controlled_slot;out->created=controlled_created;
     out->tracker.facts.state=controlled_ct_state;
@@ -2836,12 +2838,14 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     const product_skimg2_handle_t *p_c3 = product_skimg2_window_pin(&g->skimg2_slot, 0);
     assert(p_c3 != NULL);
     memset(&controlled_entry, 0, sizeof(controlled_entry));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_entry.recog = &controlled_recog;
     controlled_entry.in_use = 1; controlled_entry.linked = 1;
     controlled_entry.incarnation = 940; controlled_inc = 940;
     controlled_entry.origin_is_endpoint_a = 1;
     controlled_proto = 17; controlled_entry.key.protocol = 17;
-    controlled_entry.lpi.stop_reason = 1;
-    controlled_entry.sni.stop = 1;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_recog.sni.stop = 1;
     controlled_entry.http.identify_done = 1;
     controlled_identify_done = 1;
     controlled_slot = 5;
@@ -2880,7 +2884,7 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     /* Pkt 3: identify_done==0 & lpi/sni incomplete still calls expiry_changed even on plan HIT */
     controlled_identify_done = 0;
     controlled_entry.http.identify_done = 0;
-    controlled_entry.lpi.stop_reason = 0;
+    controlled_recog.lpi.stop_reason = 0;
     obs_active_flag = 1;
     obs0 = obs_observed_calls; exp0 = expiry_changed_calls;
     memset(&ev_c3, 0, sizeof(ev_c3));
@@ -2904,6 +2908,8 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     product_flow_http_snapshot_t hsnap_buf;
     g->http_txn_scratch[0] = &hsnap_buf;
     memset(&controlled_entry, 0, sizeof(controlled_entry));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_entry.recog = &controlled_recog;
     controlled_entry.in_use = 1; controlled_entry.linked = 1;
     controlled_entry.incarnation = 950; controlled_inc = 950;
     controlled_entry.origin_is_endpoint_a = 1;
@@ -2911,8 +2917,8 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     controlled_http_mode = PRODUCT_HTTP_NOT_HTTP;
     controlled_http_prefix_len = 0;
     controlled_entry.http_mode = PRODUCT_HTTP_NOT_HTTP;
-    controlled_entry.lpi.stop_reason = 1;
-    controlled_entry.sni.stop = 1;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_recog.sni.stop = 1;
     controlled_entry.http.identify_done = 1;
     controlled_identify_done = 1;
     controlled_slot = 6;
@@ -2937,7 +2943,7 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     /* Now flip identify_done == 0 -> MUST capture HTTP snapshot */
     controlled_identify_done = 0;
     controlled_entry.http.identify_done = 0;
-    controlled_entry.lpi.stop_reason = 0;
+    controlled_recog.lpi.stop_reason = 0;
     memset(&ev_sc, 0, sizeof(ev_sc));
     assert(product_packet_graph_policy_on_owner(&vm, 0, &l_sc, &ev_sc, 0, p_sc
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT

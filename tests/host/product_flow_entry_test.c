@@ -186,6 +186,11 @@ static void record_uid_replacement(void *context,const product_flow_entry_t *ent
   (void)context;assert(reason==PRODUCT_FLOW_END_REPLACED);
   ended_slot=slot;ended_incarnation=entry->incarnation;
 }
+static void record_any_end(void *context,const product_flow_entry_t *entry,
+                           uint32_t slot,product_flow_end_reason_t reason) {
+  (void)slot;(void)reason;
+  if(context) *(uint64_t *)context = entry->incarnation;
+}
 
 static void vpn_capacity(void) {
   const uint32_t capacity=8192;
@@ -647,7 +652,7 @@ int main(void) {
       tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52, 5000200ULL); tp.facts = &tf;
       assert(product_flow_entry_observe(spool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
       assert(product_flow_runtime_set_deadline(spool, tslot, 1, tinc, 5000200ULL + 300000000ULL, PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED) == PRODUCT_FLOW_ENTRY_STATUS_OK);
-      assert(to.entry->cold == NULL && to.entry->sni.deadline_us == 0);
+      assert(to.entry->cold == NULL && product_flow_sni(to.entry)->deadline_us == 0);
       /* Capture BOTH snapshots before initial TLS ClientHello fragment */
       product_tcp_state_t saved_t_tcp = to.entry->protocol_state.tcp;
       product_ct_timeout_t saved_t_cls = (product_ct_timeout_t)to.entry->timeout_class;
@@ -664,11 +669,11 @@ int main(void) {
       tp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 52 + sizeof(partial_tls), t_tls); tp.facts = &tf;
       assert(product_flow_entry_observe(spool, &ta, &tp, PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT, &to) == PRODUCT_FLOW_ENTRY_STATUS_OK);
       assert(product_flow_entry_identify(spool, tslot, 1, tinc, &tf, partial_tls, sizeof(partial_tls)) == PRODUCT_FLOW_ENTRY_STATUS_OK);
-      assert(to.entry->cold != NULL && to.entry->sni.deadline_us == t_tls + PRODUCT_SNI_TIMEOUT_US);
+      assert(to.entry->cold != NULL && product_flow_sni(to.entry)->deadline_us == t_tls + PRODUCT_SNI_TIMEOUT_US);
       /* SCOPE rejects packet: restore HTTP/SNI snapshot BEFORE TCP CT/deadline */
       assert(product_flow_http_snapshot_restore(spool, tslot, 1, tinc, hsnap) == PRODUCT_FLOW_ENTRY_STATUS_OK);
       assert(product_flow_entry_restore_tcp_state(spool, tslot, 1, tinc, &saved_t_tcp, saved_t_cls, saved_t_dl) == PRODUCT_FLOW_ENTRY_STATUS_OK);
-      assert(to.entry->cold == NULL && to.entry->sni.deadline_us == 0 && to.entry->sni.bytes == 0);
+      assert(to.entry->cold == NULL && product_flow_sni(to.entry)->deadline_us == 0 && product_flow_sni(to.entry)->bytes == 0);
       /* Advance timer wheel past t_tls + 5s SNI timeout -> MUST NOT prematurely kill established TCP flow! */
       uint32_t expired_cnt = 99;
       assert(product_flow_runtime_run_due(spool, t_tls + PRODUCT_SNI_TIMEOUT_US + 1000000ULL, 16, &expired_cnt) == PRODUCT_FLOW_ENTRY_STATUS_OK);
@@ -737,7 +742,7 @@ int main(void) {
       }
       assert(uo.entry->http.identify_done == 1U);
       assert(product_flow_entry_is_identify_done(uo.entry) == 1);
-      assert(uo.entry->sni.deadline_us == 0);
+      assert(product_flow_sni(uo.entry)->deadline_us == 0);
       assert(product_flow_scheduled_deadline(uo.entry) == uo.entry->deadline_us);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       /* Verify 3-stage wave prefetch (bucket -> index -> match -> state) unconditionally hits */
@@ -844,7 +849,7 @@ int main(void) {
           assert(product_flow_entry_identify(cpool, hslot2, 1, hinc2, &hf2, http_req, sizeof(http_req) - 1U) == PRODUCT_FLOW_ENTRY_STATUS_OK);
         }
         assert(ho2.entry->http_mode == PRODUCT_HTTP_ACTIVE);
-        assert(ho2.entry->lpi.stop_reason != 0 && ho2.entry->sni.stop != 0);
+        assert(product_flow_lpi(ho2.entry)->stop_reason != 0 && product_flow_sni(ho2.entry)->stop != 0);
         assert(ho2.entry->http.identify_done == 0U && product_flow_entry_is_identify_done(ho2.entry) == 0);
       }
       /* Cut 3d: product_owner_assign fast modulo parity across worker_count=1, power-of-2, non-power-of-2 */
@@ -856,6 +861,50 @@ int main(void) {
           assert(product_owner_assign(&wl, &uf, &wa) == PRODUCT_PACKET_OK);
           assert(wa.execution_owner == (uint16_t)(wa.canonical_hash % wcounts[wi]));
         }
+      }
+      /* Cut 4a: lazy recog slab lifecycle (NULL until identify/close, LIFO recycle, zeroed on reuse) */
+      {
+        assert(sizeof(product_flow_entry_t) == 256);
+        assert(offsetof(product_flow_entry_t, canonical_hash) < 192);
+        assert(offsetof(product_flow_entry_t, key) == 192);
+        product_flow_runtime_t *rpool = NULL;
+        assert(product_flow_runtime_create(&rpool, 0, 1, 88, 2) == 0);
+        uint64_t r_ended = 0;
+        assert(product_flow_runtime_set_end_callback(rpool, record_any_end, &r_ended) == 0);
+        product_packet_facts_t rf = uf;
+        rf.source_port = 52001; rf.destination_port = 443;
+        rf.transport_length = 8 + 4; rf.packet_length = 20 + 8 + 4;
+        product_owner_assignment_t ra;
+        assert(product_owner_assign(&single_layout, &rf, &ra) == PRODUCT_PACKET_OK);
+        product_flow_entry_packet_t rp = {
+          .facts = &rf, .policy = { 88, 1, 9 }, .uid = 17,
+          .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+          .packet_bytes = rf.packet_length, .timestamp = 1000
+        };
+        product_flow_entry_observation_t ro;
+        assert(product_flow_entry_observe(rpool, &ra, &rp, 0, &ro) == 0 && ro.created);
+        /* Pure observe never acquires recog slab; read-only accessors return zeroed sentinel */
+        assert(ro.entry->recog == NULL);
+        assert(product_flow_sni(ro.entry)->stop == 0 && product_flow_lpi(ro.entry)->stop_reason == 0);
+        assert(product_flow_entry_is_identify_done(ro.entry) == 0);
+        static const uint8_t rpay[4] = { 0xfb, 0xfa, 0xed, 0xff };
+        assert(product_flow_entry_identify(rpool, ro.slot, 88, ro.entry->incarnation, &rf, rpay, sizeof(rpay)) == 0);
+        assert(ro.entry->recog != NULL);
+        const product_flow_recog_t *first_recog = ro.entry->recog;
+        assert(product_flow_lpi(ro.entry)->attempts == 1);
+        uint64_t rinc = ro.entry->incarnation;
+        assert(product_flow_runtime_close(rpool, ro.slot, 88, rinc, PRODUCT_FLOW_END_CLOSED) == 0);
+        assert(r_ended == rinc);
+        assert(product_flow_lpi(ro.entry)->stop_reason == PRODUCT_LPI_STOP_FLOW_END);
+        assert(product_flow_runtime_release_end(rpool, ro.slot, 88, rinc, PRODUCT_FLOW_END_CLOSED) == 0);
+        /* Next flow reuses recycled recog slab with cleanly zeroed state */
+        rp.timestamp = 2000;
+        assert(product_flow_entry_observe(rpool, &ra, &rp, 0, &ro) == 0 && ro.created);
+        assert(ro.entry->recog == NULL);
+        assert(product_flow_entry_identify(rpool, ro.slot, 88, ro.entry->incarnation, &rf, rpay, sizeof(rpay)) == 0);
+        assert(ro.entry->recog == first_recog);
+        assert(product_flow_lpi(ro.entry)->attempts == 1 && product_flow_lpi(ro.entry)->stop_reason == 0);
+        product_flow_runtime_destroy(rpool);
       }
       product_flow_runtime_destroy(cpool);
     }

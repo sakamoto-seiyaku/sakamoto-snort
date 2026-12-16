@@ -298,8 +298,9 @@ static int root_dns_policy_acquire (void *opaque, const product_dns_proxy_input_
           ? PRODUCT_FLOW_DIRECTION_REPLY : PRODUCT_FLOW_DIRECTION_ORIG;
         packet->flow_direction_known = input->context.packet.flow_direction_known;
       }
-      packet->protocol_set = entry->lpi.protocols; packet->protocol_set_known = entry->lpi.available;
-      packet->sni_result = entry->sni.result;
+      const product_lpi_state_t *lpi = product_flow_lpi (entry);
+      packet->protocol_set = lpi->protocols; packet->protocol_set_known = lpi->available;
+      packet->sni_result = product_flow_sni (entry)->result;
     }
   return 1;
 }
@@ -1149,9 +1150,10 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
   input.context.packet.flow_direction_known = flow->tracker.facts.direction != 0;
   if (flow->entry)
     {
-      input.context.packet.protocol_set = flow->entry->lpi.protocols;
-      input.context.packet.protocol_set_known = flow->entry->lpi.available;
-      input.context.packet.sni_result = flow->entry->sni.result;
+      const product_lpi_state_t *lpi = product_flow_lpi (flow->entry);
+      input.context.packet.protocol_set = lpi->protocols;
+      input.context.packet.protocol_set_known = lpi->available;
+      input.context.packet.sni_result = product_flow_sni (flow->entry)->result;
     }
   product_dns_proxy_snapshot_t current = {.context = input.context, .view = &snapshot->bank->view,
     .identity = {snapshot->identity.generation, snapshot->identity.revision, snapshot->identity.snapshot_hash, 0},
@@ -1239,8 +1241,9 @@ static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 bi,product_packet_lease_t *le
   input->capture_availability=lease->platform.availability;
   input->context.packet.ct_state=flow->tracker.facts.state;input->context.packet.ct_state_known=flow->tracker.facts.state!=0;
   input->context.packet.flow_direction=flow->tracker.facts.direction;input->context.packet.flow_direction_known=flow->tracker.facts.direction!=0;
-  input->context.packet.protocol_set=flow->entry->lpi.protocols;input->context.packet.protocol_set_known=flow->entry->lpi.available;
-  input->context.packet.sni_result=flow->entry->sni.result;input->slot=flow->slot;
+  const product_lpi_state_t *lpi = product_flow_lpi (flow->entry);
+  input->context.packet.protocol_set=lpi->protocols;input->context.packet.protocol_set_known=lpi->available;
+  input->context.packet.sni_result=product_flow_sni (flow->entry)->result;input->slot=flow->slot;
   if(!existing) {
     input->identity=(product_dns_identity_t){.generation=owner->generation,.incarnation=flow->entry->incarnation,
       .network_revision=owner->network_revision,.now_us=now,.profile=2};
@@ -1358,9 +1361,10 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
   input->context.packet.flow_direction=flow->tracker.facts.direction;
   input->context.packet.ct_state_known=flow->tracker.facts.state!=0;
   input->context.packet.flow_direction_known=flow->tracker.facts.direction!=0;
-  input->context.packet.protocol_set=flow->entry->lpi.protocols;
-  input->context.packet.protocol_set_known=flow->entry->lpi.available;
-  input->context.packet.sni_result=flow->entry->sni.result;
+  const product_lpi_state_t *lpi = product_flow_lpi (flow->entry);
+  input->context.packet.protocol_set=lpi->protocols;
+  input->context.packet.protocol_set_known=lpi->available;
+  input->context.packet.sni_result=product_flow_sni (flow->entry)->result;
   input->slot=flow->slot;input->route_revision=owner->route_revision;
   input->identity=(product_dns_identity_t){.generation=owner->generation,
     .incarnation=flow->entry->incarnation,.network_revision=owner->network_revision,.now_us=now,

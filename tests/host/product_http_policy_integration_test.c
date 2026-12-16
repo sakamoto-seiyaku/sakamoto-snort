@@ -85,8 +85,8 @@ static product_l4_policy_match_result_t packet(unsigned reply, const void *bytes
   snapshot = (product_policy_snapshot_t){.bank = &bank,
     .identity = {7, bank.revision, bank.snapshot_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
     .cache = &cache, .flow_incarnation = observation.entry->incarnation,
-    .ct = observation.tracker.facts, .protocols = observation.entry->lpi.protocols,
-    .protocols_available = observation.entry->lpi.available, .sni_result = observation.entry->sni.result};
+    .ct = observation.tracker.facts, .protocols = product_flow_lpi (observation.entry)->protocols,
+    .protocols_available = product_flow_lpi (observation.entry)->available, .sni_result = product_flow_sni (observation.entry)->result};
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_l4_policy_prepared_query_t prepared = {0};
   snapshot.prepared_query = &prepared;
@@ -282,8 +282,8 @@ static void root_orphan_retransmit(void)
   snapshot = (product_policy_snapshot_t){.bank = &bank,
     .identity = {7, bank.revision, bank.snapshot_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
     .cache = &cache, .flow_incarnation = observation.entry->incarnation,
-    .ct = observation.tracker.facts, .protocols = observation.entry->lpi.protocols,
-    .protocols_available = observation.entry->lpi.available, .sni_result = observation.entry->sni.result};
+    .ct = observation.tracker.facts, .protocols = product_flow_lpi (observation.entry)->protocols,
+    .protocols_available = product_flow_lpi (observation.entry)->available, .sni_result = product_flow_sni (observation.entry)->result};
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_l4_policy_prepared_query_t prepared = {0};
   snapshot.prepared_query = &prepared;

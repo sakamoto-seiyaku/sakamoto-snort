@@ -152,7 +152,7 @@ feature_deadline_changes (void)
   /* A terminal Initial parse removes the early deadline in the same packet. */
   const uint8_t malformed = 0xc0;
   assert (!product_flow_entry_identify (runtime, flow.slot, 226, entry->incarnation, &f, &malformed, 1));
-  assert (entry->sni.stop == PRODUCT_SNI_MALFORMED && entry->heap_position == 1);
+  assert (product_flow_sni (entry)->stop == PRODUCT_SNI_MALFORMED && entry->heap_position == 1);
   assert (product_flow_runtime_next_deadline (runtime) == 10000000);
   assert (product_flow_runtime_snapshot (runtime).timer_entries == 2);
   product_flow_runtime_destroy (runtime);

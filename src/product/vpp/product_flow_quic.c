@@ -159,7 +159,7 @@ static unsigned insert_crypto(product_quic_crypto_t *q,product_sni_state_t *s,
 static unsigned frames(const uint8_t *p,unsigned n,product_flow_entry_t *entry)
 {
   product_quic_crypto_t *q=&entry->cold->quic_crypto;
-  product_sni_state_t *state=&entry->sni;
+  product_sni_state_t *state=&product_flow_recog_acquire(entry)->sni;
   unsigned at=0,count=0,frame_count=0;
   while(at<n) {
     if(!p[at]) {++at;continue;}
@@ -278,7 +278,7 @@ static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
 void product_flow_quic_observe(product_flow_entry_t *entry,
   const uint8_t *payload,uint32_t length)
 {
-  product_sni_state_t *s=&entry->sni;
+  product_sni_state_t *s=&product_flow_recog_acquire(entry)->sni;
   if(s->attempts && entry->last_seen-s->started_us>=PRODUCT_SNI_TIMEOUT_US) {
     product_flow_sni_stop(entry,PRODUCT_SNI_TIMEOUT);return;
   }

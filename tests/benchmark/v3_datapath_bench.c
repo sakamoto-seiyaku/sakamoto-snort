@@ -238,7 +238,7 @@ establish (void)
     observe (&reverse, 1, &o);
     observe (p, 0, &o);
     CHECK (o.reused && o.tracker.facts.state == PRODUCT_CT_ESTABLISHED);
-    CHECK (o.entry->lpi.protocols == product_protocol_bit (p->sample->expected));
+    CHECK (product_flow_lpi (o.entry)->protocols == product_protocol_bit (p->sample->expected));
     product_flow_sync_features (&snapshots[o.slot], o.entry, 1);
     p->facts.tcp_sequence += p->sample->length;
     if (type == TLS) {
@@ -286,7 +286,7 @@ churn (unsigned count)
     observe (p, 0, &o);
     CHECK (o.created);
     uint64_t incarnation = o.entry->incarnation;
-    sum += o.entry->lpi.protocols;
+    sum += product_flow_lpi (o.entry)->protocols;
     CHECK (product_flow_runtime_close (pool, o.slot, 1, incarnation, PRODUCT_FLOW_END_CLOSED) == 0);
     CHECK (ended == incarnation);
     CHECK (product_flow_runtime_release_end (pool, o.slot, 1, ended, PRODUCT_FLOW_END_CLOSED) == 0);

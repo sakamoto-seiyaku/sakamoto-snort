@@ -80,7 +80,7 @@ static unsigned parse(const product_quic_crypto_t *q,product_sni_state_t *s)
 static unsigned fragments(product_flow_entry_t *entry,const uint8_t *p,unsigned n)
 {
   product_quic_crypto_t *q=&entry->cold->quic_crypto;
-  product_sni_state_t *s=&entry->sni;
+  product_sni_state_t *s=&product_flow_recog_acquire(entry)->sni;
   unsigned count=0;
   while(n) {
     if(n<DTLS_HANDSHAKE_HEADER) return PRODUCT_SNI_MALFORMED;
@@ -110,7 +110,7 @@ static unsigned fragments(product_flow_entry_t *entry,const uint8_t *p,unsigned 
 
 void product_flow_dtls_observe(product_flow_entry_t *entry,const uint8_t *payload,uint32_t length)
 {
-  product_sni_state_t *s=&entry->sni;
+  product_sni_state_t *s=&product_flow_recog_acquire(entry)->sni;
   if(s->attempts && entry->last_seen-s->started_us>=PRODUCT_SNI_TIMEOUT_US) {
     product_flow_sni_stop(entry,PRODUCT_SNI_TIMEOUT);return;
   }

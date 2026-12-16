@@ -142,7 +142,9 @@ static void product_packet_graph_flow_observe(vlib_main_t *v,u32 index,product_p
    product_dns_tcp_end(&product_packet_graph_main.dns_tcp[0],77,entry.incarnation);
    ++entry.incarnation;retire_during_flow=0;
  }
- entry.lpi.protocols=fresh_protocols;entry.lpi.available=!!fresh_protocols;
+ static product_flow_recog_t entry_recog;
+ entry.recog=&entry_recog;
+ entry_recog.lpi.protocols=fresh_protocols;entry_recog.lpi.available=!!fresh_protocols;
  out->entry=&entry;out->slot=3;
  out->tracker.facts.state=PRODUCT_CT_ESTABLISHED;
  out->tracker.facts.direction=lease->platform.direction==3?PRODUCT_FLOW_DIRECTION_ORIG:PRODUCT_FLOW_DIRECTION_REPLY;

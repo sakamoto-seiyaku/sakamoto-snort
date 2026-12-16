@@ -81,7 +81,7 @@ static void a_request_takes_the_flow_storage_from_sni (void)
   flow_t x; open_flow (&x, 80);
   send (&x, REQUEST);
   assert (x.o.entry->http_mode == PRODUCT_HTTP_ACTIVE);
-  assert (x.o.entry->sni.stop == PRODUCT_SNI_UNSUPPORTED && !x.o.entry->sni.result);
+  assert (product_flow_sni (x.o.entry)->stop == PRODUCT_SNI_UNSUPPORTED && !product_flow_sni (x.o.entry)->result);
   assert (http (&x)->pending_count == 1 && http (&x)->has_current && !x.o.entry->http.has_denied);
   assert (!strcmp (x.o.entry->cold->pending[0].name, "example.test") && x.o.entry->cold->pending[0].index == 0);
   assert (http (&x)->completed_in_packet == 1 && !http (&x)->parser.stop);
@@ -194,7 +194,7 @@ static void prefix_order (void)
 {
   flow_t x; open_flow_at (&x, 80, UINT32_MAX - 1);
   packet (&x, 0, "GE", 2, x.seq);
-  assert (x.o.entry->http_prefix_next == 0 && x.o.entry->http.prefix_length == 2);
+  assert (product_flow_recog_ro (x.o.entry)->http_prefix_next == 0 && x.o.entry->http.prefix_length == 2);
   packet (&x, 0, "GE", 2, x.seq);
   packet (&x, 1, "HTTP/1.1 200 OK\r\n", 17, x.reply_seq);
   assert (!product_flow_runtime_snapshot (x.pool).cold_acquires);
@@ -290,7 +290,7 @@ static void flows_that_are_not_http_are_never_taken (void)
   static const uint8_t hello[] = {22, 3, 1, 0, 45, 1, 0, 0, 41, 3, 3};
   flow_t x; open_flow (&x, 443);
   packet (&x, 0, hello, sizeof (hello), x.seq);
-  assert (x.o.entry->http_mode == PRODUCT_HTTP_NOT_HTTP && !x.o.entry->sni.stop);   /* SNI keeps running */
+  assert (x.o.entry->http_mode == PRODUCT_HTTP_NOT_HTTP && !product_flow_sni (x.o.entry)->stop);   /* SNI keeps running */
   close_flow (&x);
   open_flow (&x, 22);
   send (&x, "SSH-2.0-OpenSSH_9\r\n");
@@ -345,7 +345,7 @@ static void sni_deadline_never_touches_the_http_state (void)
 {
   flow_t x; open_flow (&x, 80);
   packet (&x, 0, "GE", 2, x.seq); x.seq += 2;                  /* SNI would still be waiting here */
-  assert (x.o.entry->sni.stop == PRODUCT_SNI_UNSUPPORTED && !x.o.entry->sni.deadline_us);
+  assert (product_flow_sni (x.o.entry)->stop == PRODUCT_SNI_UNSUPPORTED && !product_flow_sni (x.o.entry)->deadline_us);
   send (&x, "T /x HTTP/1.1\r\nHost: slow.test\r\n");
   assert (!http (&x)->pending_count);
   assert (!product_flow_runtime_set_deadline (x.pool, x.o.slot, 7, x.o.entry->incarnation, 60000000, PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED));
@@ -361,7 +361,7 @@ static void socks_flows_report_the_requested_target (void)
   flow_t x; open_flow (&x, 1080);
   /* SOCKS5: greeting, the server's method selection, then a domain CONNECT. */
   packet (&x, 0, "\x05\x01\x00", 3, x.seq); x.seq += 3;
-  assert (x.o.entry->http_mode == PRODUCT_HTTP_SOCKS && x.o.entry->sni.stop == PRODUCT_SNI_UNSUPPORTED);
+  assert (x.o.entry->http_mode == PRODUCT_HTTP_SOCKS && product_flow_sni (x.o.entry)->stop == PRODUCT_SNI_UNSUPPORTED);
   assert (!http (&x)->pending_count && !http (&x)->socks.confirmed);
   packet (&x, 1, "\x05\x00", 2, x.reply_seq); x.reply_seq += 2;
   assert (http (&x)->socks.confirmed && !http (&x)->pending_count);
@@ -457,7 +457,7 @@ static void direct_targets_after_lpi_stop (void)
   flow_t x; open_flow (&x, 80);
   for (unsigned i = 0; i < PRODUCT_LPI_MAX_ATTEMPTS; ++i)
     packet (&x, 1, "reply", 5, x.reply_seq);
-  assert (x.o.entry->lpi.stop_reason && x.o.entry->sni.stop);
+  assert (product_flow_lpi (x.o.entry)->stop_reason && product_flow_sni (x.o.entry)->stop);
   assert (x.o.entry->http_mode == PRODUCT_HTTP_UNDECIDED);
   uint32_t revision = x.o.entry->recognition_revision;
   send (&x, REQUEST);
@@ -473,7 +473,7 @@ static void direct_targets_after_lpi_stop (void)
   static const uint8_t s4[] = {4, 1, 0, 80, 203, 0, 113, 5, 0};
   for (unsigned i = 0; i < PRODUCT_LPI_MAX_ATTEMPTS; ++i)
     packet (&x, 0, s4, sizeof s4, x.seq);
-  assert (x.o.entry->lpi.stop_reason && http (&x)->socks.stop && !http (&x)->socks.confirmed);
+  assert (product_flow_lpi (x.o.entry)->stop_reason && http (&x)->socks.stop && !http (&x)->socks.confirmed);
   packet (&x, 1, "\x00", 1, x.reply_seq);
   packet (&x, 1, "\x5a", 1, x.reply_seq + 1);
   assert (http (&x)->socks.confirmed && !http (&x)->pending_count);

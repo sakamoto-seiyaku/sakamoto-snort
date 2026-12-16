@@ -93,9 +93,10 @@ static void feed_target (product_flow_entry_t *entry, unsigned side, uint32_t se
 static int prefix_ready (product_flow_entry_t *entry, uint32_t sequence,
                          const uint8_t **payload, uint32_t *length)
 {
+  product_flow_recog_t *recog = product_flow_recog_acquire (entry);
   unsigned saved = entry->http.prefix_length;
   uint8_t valid = saved != 0;
-  int order = in_order (&entry->http_prefix_next, &valid, sequence, payload, length);
+  int order = in_order (&recog->http_prefix_next, &valid, sequence, payload, length);
   if (!order) return 0;
   if (order < 0)
     {
@@ -108,7 +109,7 @@ static int prefix_ready (product_flow_entry_t *entry, uint32_t sequence,
   unsigned take = *length < sizeof joined - saved ? *length : sizeof joined - saved;
   if (saved)
     {
-      memcpy (joined, entry->http_prefix, saved);
+      memcpy (joined, recog->http_prefix, saved);
       memcpy (joined + saved, p, take);
       p = joined;
     }
@@ -118,9 +119,9 @@ static int prefix_ready (product_flow_entry_t *entry, uint32_t sequence,
   if (result == PRODUCT_PREFIX_INVALID) entry->http.prefix_length = 0;
   else
     {
-      memcpy (entry->http_prefix + saved, *payload, take);
+      memcpy (recog->http_prefix + saved, *payload, take);
       entry->http.prefix_length = saved + take;
-      entry->http_prefix_next += take;
+      recog->http_prefix_next += take;
     }
   return 0;
 }
@@ -137,7 +138,8 @@ void product_flow_http_observe (product_flow_entry_t *entry, const product_packe
        * HTTP method nor a SOCKS version byte can be a ClientHello. */
       unsigned saved = entry->http.prefix_length;
       if (!length || side || (entry->http_mode == PRODUCT_HTTP_NOT_HTTP && !saved)) return;
-      unsigned first = saved ? entry->http_prefix[0] : payload[0];
+      const product_flow_recog_t *recog_ro = product_flow_recog_ro (entry);
+      unsigned first = saved ? recog_ro->http_prefix[0] : payload[0];
       unsigned mode = first >= 'A' && first <= 'Z' ? PRODUCT_HTTP_ACTIVE
                     : first == 4 || first == 5 ? PRODUCT_HTTP_SOCKS : PRODUCT_HTTP_NOT_HTTP;
       if (mode == PRODUCT_HTTP_NOT_HTTP) { entry->http_mode = PRODUCT_HTTP_NOT_HTTP; return; }
@@ -146,7 +148,7 @@ void product_flow_http_observe (product_flow_entry_t *entry, const product_packe
       if (mode == PRODUCT_HTTP_ACTIVE && product_flow_http_lazy_cold (entry))
         {
           if (!prefix_ready (entry, sequence, &payload, &length)) return;
-          sequence = entry->http_prefix_next;
+          sequence = product_flow_recog_acquire (entry)->http_prefix_next;
         }
       entry->http_mode = (uint8_t) mode;
       entry->http_state = &product_flow_cold_acquire (entry)->http;
@@ -155,7 +157,7 @@ void product_flow_http_observe (product_flow_entry_t *entry, const product_packe
       entry->http_state->side = (uint8_t) side;
       if (saved)
         {
-          feed_target (entry, side, sequence - saved, entry->http_prefix, saved);
+          feed_target (entry, side, sequence - saved, product_flow_recog_ro (entry)->http_prefix, saved);
           entry->http.prefix_length = 0;
         }
       ++entry->names_revision;
@@ -236,10 +238,11 @@ void product_flow_http_snapshot_capture (const product_flow_entry_t *entry,
   out->more = entry->http.more;
   out->has_denied = entry->http.has_denied;
   out->prefix_length = entry->http.prefix_length;
-  memcpy (out->http_prefix, entry->http_prefix, sizeof (out->http_prefix));
-  out->http_prefix_next = entry->http_prefix_next;
+  const product_flow_recog_t *recog = product_flow_recog_ro (entry);
+  memcpy (out->http_prefix, recog->http_prefix, sizeof (out->http_prefix));
+  out->http_prefix_next = recog->http_prefix_next;
   out->names_revision = entry->names_revision;
-  out->sni = entry->sni;
+  out->sni = recog->sni;
   out->head_length = 0;
   if (product_flow_direct_target (entry) && entry->cold && entry->http_state == &entry->cold->http)
     {
@@ -284,11 +287,12 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
       entry->http.has_denied = snap->has_denied;
       entry->http.identify_done = 0U;
       entry->http.prefix_length = snap->prefix_length;
-      memcpy (entry->http_prefix, snap->http_prefix, sizeof (entry->http_prefix));
-      entry->http_prefix_next = snap->http_prefix_next;
+      product_flow_recog_t *recog = product_flow_recog_acquire (entry);
+      memcpy (recog->http_prefix, snap->http_prefix, sizeof (recog->http_prefix));
+      recog->http_prefix_next = snap->http_prefix_next;
       entry->names_revision = snap->names_revision;
       if (!snap->had_non_http_cold)
-        entry->sni = snap->sni;
+        recog->sni = snap->sni;
       product_flow_runtime_features_changed (pool, slot);
       return PRODUCT_FLOW_ENTRY_STATUS_OK;
     }
@@ -313,7 +317,7 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
   entry->http.identify_done = 0U;
   entry->http.prefix_length = snap->prefix_length;
   entry->names_revision = snap->names_revision;
-  entry->sni = snap->sni;
+  product_flow_recog_acquire (entry)->sni = snap->sni;
   entry->cold->http = snap->http;
   entry->http_state = &entry->cold->http;
   if (snap->http.pending_count)
@@ -332,13 +336,14 @@ void product_flow_names (const product_flow_entry_t *entry, product_flow_names_t
 {
   memset (out, 0, sizeof (*out));
   out->available = 1;
-  out->sni_result = entry->sni.result; out->sni_stop = entry->sni.stop;
-  if (entry->sni.result == PRODUCT_SNI_NAME) {
+  const product_sni_state_t *sni = product_flow_sni (entry);
+  out->sni_result = sni->result; out->sni_stop = sni->stop;
+  if (sni->result == PRODUCT_SNI_NAME) {
     out->sni.kind = PRODUCT_HTTP_TARGET_NAME;
-    out->sni.name_length = entry->sni.name_length;
-    memcpy (out->sni.name, entry->sni.name, entry->sni.name_length);
+    out->sni.name_length = sni->name_length;
+    memcpy (out->sni.name, sni->name, sni->name_length);
     out->sni.source = entry->key.protocol == 6 ? PRODUCT_TARGET_TLS_SNI
-      : entry->sni.dtls ? PRODUCT_TARGET_DTLS_SNI : PRODUCT_TARGET_QUIC_SNI;
+      : sni->dtls ? PRODUCT_TARGET_DTLS_SNI : PRODUCT_TARGET_QUIC_SNI;
   }
   if (!product_flow_direct_target (entry)) return;
   const product_http_flow_t *h = entry->http_state;

@@ -4441,13 +4441,16 @@ product_packet_graph_flow_observe (
        * call schedules once after observation and DNS consume this packet. */
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
       if (trace)
-        fprintf (stderr, "t13 event=sni token=%llu generation=%llu worker=%u slot=%u incarnation=%llu result=%u stop=%u attempts=%u bytes=%u work=%u cache_bytes=%u name=%s\n",
-          (unsigned long long)lease->origin_obligation_id,
-          (unsigned long long)packet.policy.generation, worker, observation.slot,
-          (unsigned long long)entry->incarnation, entry->sni.result, entry->sni.stop,
-          entry->sni.attempts, entry->sni.bytes, entry->sni.work,
-          product_flow_sni_retained_bytes(entry),
-          entry->sni.result==PRODUCT_SNI_NAME?entry->sni.name:"-");
+        {
+          const product_sni_state_t *sni = product_flow_sni (entry);
+          fprintf (stderr, "t13 event=sni token=%llu generation=%llu worker=%u slot=%u incarnation=%llu result=%u stop=%u attempts=%u bytes=%u work=%u cache_bytes=%u name=%s\n",
+            (unsigned long long)lease->origin_obligation_id,
+            (unsigned long long)packet.policy.generation, worker, observation.slot,
+            (unsigned long long)entry->incarnation, sni->result, sni->stop,
+            sni->attempts, sni->bytes, sni->work,
+            product_flow_sni_retained_bytes(entry),
+            sni->result==PRODUCT_SNI_NAME?sni->name:"-");
+        }
       if (trace && entry->key.protocol==6) {
         static const product_tcp_byte_cache_t empty;
         const product_tcp_byte_cache_t *cache = entry->cold && !product_flow_direct_target (entry)
@@ -4475,12 +4478,15 @@ product_packet_graph_flow_observe (
           crypto->anchored,(unsigned long long)crypto->largest_pn);
       }
       if (trace)
-        fprintf (stderr, "t12 event=lpi token=%llu generation=%llu worker=%u slot=%u incarnation=%llu available=%u protocols=%llu attempts=%u bytes=%u stop=%u outcome=%u status=%u\n",
-          (unsigned long long) lease->origin_obligation_id,
-          (unsigned long long) packet.policy.generation, worker, observation.slot,
-          (unsigned long long) entry->incarnation, entry->lpi.available,
-          (unsigned long long) entry->lpi.protocols, entry->lpi.attempts,
-          entry->lpi.bytes, entry->lpi.stop_reason, entry->lpi.last_outcome, status);
+        {
+          const product_lpi_state_t *lpi = product_flow_lpi (entry);
+          fprintf (stderr, "t12 event=lpi token=%llu generation=%llu worker=%u slot=%u incarnation=%llu available=%u protocols=%llu attempts=%u bytes=%u stop=%u outcome=%u status=%u\n",
+            (unsigned long long) lease->origin_obligation_id,
+            (unsigned long long) packet.policy.generation, worker, observation.slot,
+            (unsigned long long) entry->incarnation, lpi->available,
+            (unsigned long long) lpi->protocols, lpi->attempts,
+            lpi->bytes, lpi->stop_reason, lpi->last_outcome, status);
+        }
 #endif
     }
   const char *event = "observe";
@@ -6422,9 +6428,10 @@ product_packet_graph_dns_tcp_flow_facts (void *opaque, product_l4_policy_packet_
   packet->flow_direction = context->flow.tracker.facts.direction;
   packet->flow_direction_known = packet->flow_direction != PRODUCT_FLOW_DIRECTION_UNKNOWN;
   const product_flow_entry_t *entry = context->flow.entry;
-  packet->protocol_set = entry ? entry->lpi.protocols : 0;
-  packet->protocol_set_known = entry ? entry->lpi.available : 0;
-  packet->sni_result = entry ? entry->sni.result : 0;
+  const product_lpi_state_t *lpi = product_flow_lpi (entry);
+  packet->protocol_set = entry ? lpi->protocols : 0;
+  packet->protocol_set_known = entry ? lpi->available : 0;
+  packet->sni_result = entry ? product_flow_sni (entry)->result : 0;
   /* Return lineage comes from the exact outstanding Adapter token. Missing
    * current Flow facts cannot relabel it as a new or unknown incarnation. */
   if (context->lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN)
@@ -7810,13 +7817,15 @@ product_packet_graph_policy_on_owner (
         product_packet_graph_flow_observe (vm, buffer_index, lease, &pending, trace, &observation);
       snapshot.ct = observation.tracker.facts;
       snapshot.flow_incarnation = observation.entry ? observation.entry->incarnation : 0;
-      snapshot.protocols = observation.entry ? observation.entry->lpi.protocols : 0;
-      snapshot.protocols_available = observation.entry ? observation.entry->lpi.available : 0;
-      snapshot.sni_result = observation.entry ? observation.entry->sni.result : 0;
+      const product_lpi_state_t *post_lpi = product_flow_lpi (observation.entry);
+      const product_sni_state_t *post_sni = product_flow_sni (observation.entry);
+      snapshot.protocols = observation.entry ? post_lpi->protocols : 0;
+      snapshot.protocols_available = observation.entry ? post_lpi->available : 0;
+      snapshot.sni_result = observation.entry ? post_sni->result : 0;
       if (snapshot.domain_source == PRODUCT_POLICY_DOMAIN_SNI && snapshot.sni_result == PRODUCT_SNI_NAME)
         {
-          snapshot.domain_name = observation.entry->sni.name;
-          snapshot.domain_name_len = observation.entry->sni.name_length;
+          snapshot.domain_name = post_sni->name;
+          snapshot.domain_name_len = post_sni->name_length;
           snapshot.domain_available = snapshot.domain_name_len != 0;
           product_domain_cache_key_t key = {
             .generation = snapshot.identity.generation, .revision = snapshot.identity.revision,
@@ -7825,7 +7834,7 @@ product_packet_graph_policy_on_owner (
           };
           snapshot.domain_lists = product_domains_match_cached (
             worker ? &worker->sni_memberships : NULL, snapshot.bank->domains, key,
-            (const uint8_t *) observation.entry->sni.name, observation.entry->sni.name_length);
+            (const uint8_t *) post_sni->name, post_sni->name_length);
         }
       snapshot.position = PRODUCT_L4_POLICY_POSITION_POST;
       http_decided = product_packet_graph_http_targets (
@@ -8897,11 +8906,13 @@ product_flow_status_cli (vlib_main_t *vm, unformat_input_t *input,
             (unsigned long long)e->incarnation,
             (unsigned long long)e->side_packets[0], (unsigned long long)e->side_packets[1],
             (unsigned long long)e->side_bytes[0], (unsigned long long)e->side_bytes[1]);
+          const product_sni_state_t *esni = product_flow_sni (e);
+          const product_lpi_state_t *elpi = product_flow_lpi (e);
           vlib_cli_output (vm, "flow.sni worker=%u slot=%u incarnation=%llu result=%u stop=%u attempts=%u bytes=%u work=%u cache_bytes=%u name=%s",
-            worker, slot, (unsigned long long)e->incarnation, e->sni.result,
-            e->sni.stop, e->sni.attempts, e->sni.bytes, e->sni.work,
+            worker, slot, (unsigned long long)e->incarnation, esni->result,
+            esni->stop, esni->attempts, esni->bytes, esni->work,
             product_flow_sni_retained_bytes(e),
-            e->sni.result==PRODUCT_SNI_NAME?e->sni.name:"-");
+            esni->result==PRODUCT_SNI_NAME?esni->name:"-");
           if(product_flow_direct_target(e)) {
             const product_http_flow_t *h=e->http_state;
             int socks=e->http_mode==PRODUCT_HTTP_SOCKS;
@@ -8943,13 +8954,13 @@ product_flow_status_cli (vlib_main_t *vm, unformat_input_t *input,
               (unsigned)sizeof *crypto,PRODUCT_QUIC_CRYPTO_RANGES,PRODUCT_QUIC_CRYPTO_BYTES);
           }
           vlib_cli_output (vm, "flow.lpi worker=%u slot=%u incarnation=%llu available=%u protocols=%llu attempts=%u bytes=%u stop=%u outcome=%u stop_reason=%s",
-            worker, slot, (unsigned long long)e->incarnation, e->lpi.available,
-            (unsigned long long)e->lpi.protocols, e->lpi.attempts, e->lpi.bytes,
-            e->lpi.stop_reason, e->lpi.last_outcome, product_lpi_stop_name(e->lpi.stop_reason));
+            worker, slot, (unsigned long long)e->incarnation, elpi->available,
+            (unsigned long long)elpi->protocols, elpi->attempts, elpi->bytes,
+            elpi->stop_reason, elpi->last_outcome, product_lpi_stop_name(elpi->stop_reason));
           for (unsigned bit = 0; bit < PRODUCT_PROTOCOL_CATALOG_COUNT; ++bit)
             {
               u32 id = product_protocol_id_at (bit);
-              if (e->lpi.protocols & product_protocol_bit (id))
+              if (elpi->protocols & product_protocol_bit (id))
                 vlib_cli_output (vm, "flow.protocol_fact worker=%u slot=%u incarnation=%llu id=%u key=%s",
                   worker, slot, (unsigned long long)e->incarnation, id, product_protocol_key (id));
             }
@@ -9447,15 +9458,17 @@ int product_packet_graph_flow_query (uint64_t generation, uint32_t cursor,
       r->policy_revision = e->policy_revision;
       r->policy_hash = e->policy_snapshot_hash;
       r->winner = e->winner_rule_id;
-      r->protocols = e->lpi.protocols;
+      const product_lpi_state_t *elpi = product_flow_lpi (e);
+      const product_sni_state_t *esni = product_flow_sni (e);
+      r->protocols = elpi->protocols;
       r->worker = worker;
       r->slot = slot;
       r->uid = e->uid;
       r->network = e->network_context;
       r->query_class = e->key.query_class;
-      r->sni_result = e->sni.result;
-      r->sni_stop = e->sni.stop;
-      r->lpi_stop = e->lpi.stop_reason;
+      r->sni_result = esni->result;
+      r->sni_stop = esni->stop;
+      r->lpi_stop = elpi->stop_reason;
       r->ports[0] = e->key.kind == PRODUCT_OWNER_KEY_L4_PORTS
         ? e->key.transport.ports.a : e->key.transport.query.identifier;
       r->ports[1] = e->key.kind == PRODUCT_OWNER_KEY_L4_PORTS
@@ -9467,7 +9480,7 @@ int product_packet_graph_flow_query (uint64_t generation, uint32_t cursor,
       r->flow_origin_direction = e->flow_origin_device_direction;
       r->last_device_direction = e->last_device_direction;
       r->last_flow_direction = e->last_flow_direction;
-      r->protocols_available = e->lpi.available;
+      r->protocols_available = elpi->available;
       memcpy (r->addresses, e->key.address_a, 16);
       memcpy (r->addresses + 16, e->key.address_b, 16);
       product_observation_current (worker, slot, e->incarnation, r->attribution);
@@ -9493,12 +9506,14 @@ int product_packet_graph_sni_query (uint64_t generation, uint32_t worker,
   const product_flow_entry_t *entry=product_flow_runtime_entry(graph->flow_pools[worker],slot);
   int rv=-5;
   if(entry && entry->linked && entry->incarnation==incarnation) {
+    const product_lpi_state_t *lpi = product_flow_lpi (entry);
+    const product_sni_state_t *sni = product_flow_sni (entry);
     out->generation=generation;out->incarnation=incarnation;out->worker=worker;out->slot=slot;
-    out->protocols=entry->lpi.protocols;out->protocols_available=entry->lpi.available;
-    out->result=entry->sni.result;out->stop=entry->sni.stop;out->attempts=entry->sni.attempts;
-    out->bytes=entry->sni.bytes;out->work=entry->sni.work;
+    out->protocols=lpi->protocols;out->protocols_available=lpi->available;
+    out->result=sni->result;out->stop=sni->stop;out->attempts=sni->attempts;
+    out->bytes=sni->bytes;out->work=sni->work;
     out->cache_bytes=product_flow_sni_retained_bytes(entry);
-    out->name_length=entry->sni.name_length;memcpy(out->name,entry->sni.name,sizeof out->name);
+    out->name_length=sni->name_length;memcpy(out->name,sni->name,sizeof out->name);
     rv=0;
   }
   vlib_worker_thread_barrier_release(vm);

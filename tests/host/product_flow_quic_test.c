@@ -62,9 +62,9 @@ static void rfc_keys_and_packet_number(void)
   memcpy(bad,rfc_initial,sizeof bad);
   bad[sizeof bad-1]^=1;
   assert(initial(bad,sizeof bad,entry,&consumed)==PRODUCT_SNI_QUIC_AUTH);
-  assert(!entry->cold && !entry->sni.bytes && !entry->sni.result);
+  assert(!entry->cold && !product_flow_sni(entry)->bytes && !product_flow_sni(entry)->result);
   assert(initial(rfc_initial,sizeof rfc_initial-1,entry,&consumed)==PRODUCT_SNI_MALFORMED);
-  assert(!entry->cold && !entry->sni.work);
+  assert(!entry->cold && !product_flow_sni(entry)->work);
   assert(initial(rfc_initial,sizeof rfc_initial,entry,&consumed)==PRODUCT_SNI_COMPLETE);
   assert(consumed==sizeof rfc_initial && entry->cold->quic_crypto.anchored);
   assert(entry->cold->quic_crypto.largest_pn==2);
@@ -89,13 +89,13 @@ static void rfc_work_budget(void)
   for(unsigned shortfall=0;shortfall<=1;++shortfall) {
     product_flow_runtime_t *pool=NULL;
     product_flow_entry_t *entry=udp_entry(&pool);
-    entry->sni.work=QUIC_WORK_LIMIT-work+shortfall;
+    product_flow_recog_acquire(entry)->sni.work=QUIC_WORK_LIMIT-work+shortfall;
     product_flow_quic_observe(entry,rfc_initial,sizeof rfc_initial);
     assert(!entry->cold);
-    assert(entry->sni.bytes==hello && !product_flow_sni_retained_bytes(entry));
-    assert(entry->sni.work==(shortfall?QUIC_WORK_LIMIT-hello+1:QUIC_WORK_LIMIT));
-    assert(entry->sni.stop==(shortfall?PRODUCT_SNI_BYTE_BUDGET:PRODUCT_SNI_COMPLETE));
-    assert(entry->sni.result==(shortfall?PRODUCT_SNI_UNAVAILABLE:PRODUCT_SNI_NAME));
+    assert(product_flow_sni(entry)->bytes==hello && !product_flow_sni_retained_bytes(entry));
+    assert(product_flow_sni(entry)->work==(shortfall?QUIC_WORK_LIMIT-hello+1:QUIC_WORK_LIMIT));
+    assert(product_flow_sni(entry)->stop==(shortfall?PRODUCT_SNI_BYTE_BUDGET:PRODUCT_SNI_COMPLETE));
+    assert(product_flow_sni(entry)->result==(shortfall?PRODUCT_SNI_UNAVAILABLE:PRODUCT_SNI_NAME));
     product_flow_runtime_destroy(pool);
   }
 }
@@ -126,8 +126,8 @@ static void cache_transition(const product_flow_entry_t *entry,unsigned result)
       assert(actual.rule_id==13 && actual.reason_id==103 && actual.actual_action==1);
     }
     assert(cache.hits==1 && cache.misses==1);
-    packet.sni_result=entry->sni.result;packet.protocol_set=entry->lpi.protocols;
-    packet.protocol_set_known=entry->lpi.available;
+    packet.sni_result=product_flow_sni(entry)->result;packet.protocol_set=product_flow_lpi(entry)->protocols;
+    packet.protocol_set_known=product_flow_lpi(entry)->available;
     unsigned winner=result==PRODUCT_SNI_ABSENT?0:result==PRODUCT_SNI_NAME?1:2;
     for(unsigned i=0;i<2;++i) {
       assert(!product_l4_policy_match_cached(&cache,&view,&packet,&identity,0,&actual));
@@ -158,8 +158,8 @@ static void unfinished_budget(void)
                                        (const uint8_t *)"x",1));
     ++input.timestamp;
   }
-  assert(o.entry->sni.stop==PRODUCT_SNI_PACKET_BUDGET && !o.entry->sni.result);
-  assert(o.entry->sni.attempts==20 && o.entry->sni.bytes==0);
+  assert(product_flow_sni(o.entry)->stop==PRODUCT_SNI_PACKET_BUDGET && !product_flow_sni(o.entry)->result);
+  assert(product_flow_sni(o.entry)->attempts==20 && product_flow_sni(o.entry)->bytes==0);
   assert(!product_flow_runtime_flush(pool));
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,
@@ -168,8 +168,8 @@ static void unfinished_budget(void)
     60000000,PRODUCT_CT_TIMEOUT_OTHER_FIRST));
   uint32_t closed=99;
   assert(!product_flow_runtime_run_due(pool,input.timestamp+PRODUCT_SNI_TIMEOUT_US,1,&closed));
-  assert(!closed && o.entry->linked && o.entry->sni.stop==PRODUCT_SNI_TIMEOUT);
-  assert(!o.entry->sni.result && o.entry->deadline_us==60000000);
+  assert(!closed && o.entry->linked && product_flow_sni(o.entry)->stop==PRODUCT_SNI_TIMEOUT);
+  assert(!product_flow_sni(o.entry)->result && o.entry->deadline_us==60000000);
   product_flow_runtime_destroy(pool);
 }
 static void benchmark(void)
@@ -191,7 +191,7 @@ static void benchmark(void)
     assert(!product_flow_runtime_flush(pool));
     assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
     assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,rfc_initial,sizeof rfc_initial));
-    assert(o.entry->sni.result==PRODUCT_SNI_NAME && !strcmp(o.entry->sni.name,"example.com"));
+    assert(product_flow_sni(o.entry)->result==PRODUCT_SNI_NAME && !strcmp(product_flow_sni(o.entry)->name,"example.com"));
     ++input.timestamp;
   }
   assert(!clock_gettime(CLOCK_MONOTONIC,&end));
@@ -236,12 +236,12 @@ static void sequence(const char *path)
     if(!step) assert(!product_flow_runtime_set_deadline(pool,o.slot,7,o.entry->incarnation,
       60000000,PRODUCT_CT_TIMEOUT_OTHER_FIRST));
     memset(packet,0xa5,sizeof packet);
-    if(o.entry->sni.result!=result || o.entry->sni.stop!=stop)
+    if(product_flow_sni(o.entry)->result!=result || product_flow_sni(o.entry)->stop!=stop)
       fprintf(stderr,"%s step %u: got %u/%u wanted %u/%u\n",path,step,
-        o.entry->sni.result,o.entry->sni.stop,result,stop);
-    assert(o.entry->sni.result==result && o.entry->sni.stop==stop);
+        product_flow_sni(o.entry)->result,product_flow_sni(o.entry)->stop,result,stop);
+    assert(product_flow_sni(o.entry)->result==result && product_flow_sni(o.entry)->stop==stop);
     assert(product_flow_sni_retained_bytes(o.entry)==retained);
-    assert(!strcmp(o.entry->sni.name,result==1?"example.test":""));
+    assert(!strcmp(product_flow_sni(o.entry)->name,result==1?"example.test":""));
     cache_transition(o.entry,result);
     domain_consumer(o.entry,result,result==1?"example.test":"",17);
     /* Policy revisions retain both partial ranges and already published facts. */
@@ -257,7 +257,7 @@ static void ended(void *context,const product_flow_entry_t *entry,uint32_t slot,
                   product_flow_end_reason_t reason)
 {
   (void)slot;assert(reason==PRODUCT_FLOW_END_CLOSED);
-  assert(!entry->linked && entry->sni.stop);
+  assert(!entry->linked && product_flow_sni(entry)->stop);
   assert(!product_flow_sni_retained_bytes(entry));
   assert(!entry->cold);
   ++((ended_t *)context)->calls;
@@ -300,15 +300,15 @@ static void load(const char *path,unsigned capacity,unsigned cycles)
         f.source_port=(uint16_t)(10000+i);assert(!product_owner_assign(&layout,&f,&owner));
         product_flow_entry_observation_t o;uint64_t before=now_ns();
         assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
-        if(!part) assert(o.created && !o.entry->sni.attempts && !product_flow_sni_retained_bytes(o.entry));
+        if(!part) assert(o.created && !product_flow_sni(o.entry)->attempts && !product_flow_sni_retained_bytes(o.entry));
         else assert(!o.created && o.entry->incarnation==incarnations[i]);
         assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,v->packet,v->size));
         uint64_t elapsed=now_ns()-before;packet_ns+=elapsed;
         if(elapsed>max_packet_ns) max_packet_ns=elapsed;
-        assert(o.entry->sni.result==v->result && o.entry->sni.stop==v->stop);
+        assert(product_flow_sni(o.entry)->result==v->result && product_flow_sni(o.entry)->stop==v->stop);
         assert(product_flow_sni_retained_bytes(o.entry)==v->retained);
         total+=v->retained;slots[i]=o.slot;incarnations[i]=o.entry->incarnation;
-        if(o.entry->sni.work>peak_work) peak_work=o.entry->sni.work;
+        if(product_flow_sni(o.entry)->work>peak_work) peak_work=product_flow_sni(o.entry)->work;
         if(v->stop) assert(!o.entry->cold);
         if(o.entry->cold && o.entry->cold->quic_crypto.range_count>peak_ranges)
           peak_ranges=o.entry->cold->quic_crypto.range_count;
@@ -382,26 +382,26 @@ int main(int argc,char **argv)
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,
                                      (const uint8_t *)"x",1));
-  assert(!o.entry->sni.result && !o.entry->sni.stop && !o.entry->cold);
+  assert(!product_flow_sni(o.entry)->result && !product_flow_sni(o.entry)->stop && !o.entry->cold);
   uint64_t incarnation=o.entry->incarnation;
   f.transport_length=(uint16_t)(size+8);f.packet_length=size+28;input.timestamp=2;
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
   assert(o.entry->incarnation==incarnation);
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,
                                      wire,size));
-  if(o.entry->sni.result!=expected_result || o.entry->sni.stop!=expected_stop)
-    fprintf(stderr,"%s: result %u stop %u, wanted %u/%u\n",argc>1?argv[1]:"RFC",o.entry->sni.result,o.entry->sni.stop,expected_result,expected_stop);
-  assert(o.entry->sni.result==expected_result);
-  assert(o.entry->sni.stop==expected_stop);
-  assert(!strcmp(o.entry->sni.name,name));
-  if(expected_result) assert(o.entry->lpi.protocols & product_protocol_bit(1004));
-  assert(!(o.entry->lpi.protocols & product_protocol_bit(1003)));
+  if(product_flow_sni(o.entry)->result!=expected_result || product_flow_sni(o.entry)->stop!=expected_stop)
+    fprintf(stderr,"%s: result %u stop %u, wanted %u/%u\n",argc>1?argv[1]:"RFC",product_flow_sni(o.entry)->result,product_flow_sni(o.entry)->stop,expected_result,expected_stop);
+  assert(product_flow_sni(o.entry)->result==expected_result);
+  assert(product_flow_sni(o.entry)->stop==expected_stop);
+  assert(!strcmp(product_flow_sni(o.entry)->name,name));
+  if(expected_result) assert(product_flow_lpi(o.entry)->protocols & product_protocol_bit(1004));
+  assert(!(product_flow_lpi(o.entry)->protocols & product_protocol_bit(1003)));
   if(expected_stop) assert(!product_flow_sni_retained_bytes(o.entry));
   cache_transition(o.entry,expected_result);
   domain_consumer(o.entry,expected_result,name,17);
   /* Published parser state is stable across a policy revision and fenced
    * against stale identities; a reused slot starts an independent attempt. */
-  product_sni_state_t saved=o.entry->sni;
+  product_sni_state_t saved=*product_flow_sni(o.entry);
   assert(product_flow_entry_identify(pool,o.slot,8,incarnation,&f,wire,size)
          ==PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION);
   assert(product_flow_entry_identify(pool,o.slot,7,incarnation+1,&f,wire,size)
@@ -409,10 +409,10 @@ int main(int argc,char **argv)
   input.policy.revision=2;input.timestamp=3;
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
   assert(!product_flow_entry_identify(pool,o.slot,7,incarnation,&f,wire,size));
-  if(saved.stop) assert(!memcmp(&saved,&o.entry->sni,sizeof saved));
+  if(saved.stop) assert(!memcmp(&saved,product_flow_sni(o.entry),sizeof saved));
   assert(!product_flow_runtime_flush(pool));
   input.timestamp=4;assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
-  assert(o.entry->incarnation!=incarnation && !o.entry->sni.result && !o.entry->sni.stop);
+  assert(o.entry->incarnation!=incarnation && !product_flow_sni(o.entry)->result && !product_flow_sni(o.entry)->stop);
   product_flow_runtime_destroy(pool);
   if(argc==1) puts("RFC9001 QUIC v1 Initial through the public Flow producer: PASS");
 }
