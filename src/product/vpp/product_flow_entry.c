@@ -9,6 +9,11 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
@@ -373,13 +378,50 @@ static inline int
 key_equal (const product_canonical_owner_key_t *a,
            const product_canonical_owner_key_t *b)
 {
-  /* The assignment may only be aligned for the key's 16-bit ports. */
-  uint64_t left[5], right[5];
-  memcpy (left, a, sizeof left);
-  memcpy (right, b, sizeof right);
-  if (!((left[0] ^ right[0]) | (left[1] ^ right[1]) | (left[2] ^ right[2])
-        | (left[3] ^ right[3]) | (left[4] ^ right[4])))
-    return 1;
+  /* The assignment may only be aligned for the key's 16-bit ports.
+   * Use baseline 128-bit SIMD (ARM64 NEON / x86_64 SSE2) for the 40-byte
+   * fast-path equality check (3 loads vs 5 scalar loads). */
+#if defined(__aarch64__)
+  {
+    const uint8_t *pa = (const uint8_t *) a;
+    const uint8_t *pb = (const uint8_t *) b;
+    uint8x16_t d0 = veorq_u8 (vld1q_u8 (pa), vld1q_u8 (pb));
+    uint8x16_t d1 = veorq_u8 (vld1q_u8 (pa + 16), vld1q_u8 (pb + 16));
+    uint64_t t0, t1;
+    memcpy (&t0, pa + 32, 8);
+    memcpy (&t1, pb + 32, 8);
+    uint64x2_t acc = vreinterpretq_u64_u8 (vorrq_u8 (d0, d1));
+    if (!((vgetq_lane_u64 (acc, 0) | vgetq_lane_u64 (acc, 1) | (t0 ^ t1))))
+      return 1;
+  }
+#elif defined(__x86_64__)
+  {
+    const uint8_t *pa = (const uint8_t *) a;
+    const uint8_t *pb = (const uint8_t *) b;
+    __m128i d0 = _mm_xor_si128 (_mm_loadu_si128 ((const __m128i *) pa),
+                                _mm_loadu_si128 ((const __m128i *) pb));
+    __m128i d1 = _mm_xor_si128 (_mm_loadu_si128 ((const __m128i *) (pa + 16)),
+                                _mm_loadu_si128 ((const __m128i *) (pb + 16)));
+    uint64_t t0, t1;
+    memcpy (&t0, pa + 32, 8);
+    memcpy (&t1, pb + 32, 8);
+    __m128i acc = _mm_or_si128 (d0, d1);
+    if (_mm_movemask_epi8 (_mm_cmpeq_epi8 (acc, _mm_setzero_si128 ())) == 0xffff
+        && t0 == t1)
+      return 1;
+  }
+#else
+  {
+    uint64_t left_fast[5], right_fast[5];
+    memcpy (left_fast, a, sizeof left_fast);
+    memcpy (right_fast, b, sizeof right_fast);
+    if (!((left_fast[0] ^ right_fast[0]) | (left_fast[1] ^ right_fast[1])
+          | (left_fast[2] ^ right_fast[2]) | (left_fast[3] ^ right_fast[3])
+          | (left_fast[4] ^ right_fast[4])))
+      return 1;
+  }
+#endif
+  uint64_t left[4], right[4];
 
   /* A full-hash collision may differ only in an irrelevant query_class
    * or reserved half-word. Compare the typed fields and all address bytes. */

@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "product_skimg.h"
+#include "product_isa_crc32c.h"
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -38,31 +39,17 @@ struct product_skimg_handle {
     product_skimg_handle_t *retired_next;
 };
 
-static uint32_t crc32c(const uint8_t *bytes, size_t length, const uint32_t table[256]) {
-    uint32_t crc = UINT32_MAX;
-    for (size_t i = 0; i < length; ++i)
-        crc = (crc >> 8) ^ table[(crc ^ bytes[i]) & 255];
-    return ~crc;
-}
-
 static product_skimg_error_t validate_header(const skimg_header_t *hdr, size_t size) {
     if (memcmp(hdr->magic, "SKIMG001", 8)) return PRODUCT_SKIMG_MAGIC;
     if (hdr->format_version != 1) return PRODUCT_SKIMG_VERSION;
     if (hdr->total_bytes > UINT32_MAX || hdr->total_bytes < size) return PRODUCT_SKIMG_OVERSIZED;
     if (hdr->total_bytes > size) return PRODUCT_SKIMG_TRUNCATED;
 
-    uint32_t table[256];
-    for (unsigned i = 0; i < 256; ++i) {
-        uint32_t x = i;
-        for (unsigned j = 0; j < 8; ++j)
-            x = (x >> 1) ^ ((x & 1) ? 0x82f63b78u : 0);
-        table[i] = x;
-    }
     skimg_header_t copy = *hdr;
     copy.header_crc32c = 0;
-    if (crc32c((const uint8_t *)&copy, sizeof(copy), table) != hdr->header_crc32c)
+    if (~product_crc32c_update(UINT32_MAX, (const uint8_t *)&copy, sizeof(copy)) != hdr->header_crc32c)
         return PRODUCT_SKIMG_HEADER_CRC;
-    if (crc32c((const uint8_t *)hdr + sizeof(copy), size - sizeof(copy), table) != hdr->payload_crc32c)
+    if (~product_crc32c_update(UINT32_MAX, (const uint8_t *)hdr + sizeof(copy), size - sizeof(copy)) != hdr->payload_crc32c)
         return PRODUCT_SKIMG_PAYLOAD_CRC;
     if (memcmp(hdr->reserved, (uint8_t[12]){0}, 12)) return PRODUCT_SKIMG_RESERVED;
     return PRODUCT_SKIMG_OK;

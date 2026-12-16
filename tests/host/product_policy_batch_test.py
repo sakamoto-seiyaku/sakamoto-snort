@@ -3202,6 +3202,8 @@ if __name__ == "__main__":
                             "-I" + str(directory), "-I" + str(ROOT / "src/product/include"),
                             "-I" + str(ROOT / "src/product/vpp"), str(test),
                             str(ROOT / "src/product/vpp/product_l4_policy.c"),
+                            str(ROOT / "src/product/vpp/product_platform_caps.c"),
+                            str(ROOT / "src/product/vpp/product_isa_crc32c.c"),
                             str(ROOT / "src/product/vpp/product_skimg2.c"),
                             str(ROOT / "src/product/vpp/product_resource_scope.c"),
                             str(ROOT / "src/product/vpp/product_flow_slab.c"),

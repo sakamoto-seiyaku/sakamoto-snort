@@ -38,6 +38,7 @@
 #include "product_network_snapshot.h"
 #include "product_runtime_topology.h"
 #include "product_platform_caps.h"
+#include "product_isa_crc32c.h"
 #include "product_diagnostic_hex.h"
 
 #include <vlib/vlib.h>
@@ -10120,8 +10121,9 @@ show_product_caps_cli (vlib_main_t *vm, unformat_input_t *input,
     : mode == PRODUCT_NFQ_STEERING_EXPLICIT_NFT_JHASH
       ? "explicit_nft_jhash"
       : "canonical_hash";
-  vlib_cli_output (vm, "%s nfq_steering=%s root_hash_owners=%u",
-                   buf, steering, (unsigned) root_owners);
+  vlib_cli_output (vm, "%s crc32c=%s nfq_steering=%s root_hash_owners=%u",
+                   buf, product_crc32c_active_backend (), steering,
+                   (unsigned) root_owners);
   return 0;
 }
 

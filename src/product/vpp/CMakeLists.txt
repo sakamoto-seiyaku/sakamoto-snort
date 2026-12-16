@@ -294,6 +294,7 @@ add_vpp_plugin(product_core
   SOURCES
     product_core_plugin.c
     product_platform_caps.c
+    product_isa_crc32c.c
     product_packet.c
     product_fragment.c
     product_l4_policy.c
@@ -381,6 +382,10 @@ if(ANDROID AND SAKAMOTO_PRODUCT_ANDROID_THIN_LTO AND
    CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(product_core_plugin PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:-flto=thin>")
+  # Keep runtime-dispatched ISA-specific CRC32C kernel out of ThinLTO so
+  # target("+crc") instructions can never be hoisted into baseline callers.
+  set_source_files_properties(product_isa_crc32c.c PROPERTIES
+    COMPILE_OPTIONS "-fno-lto")
   target_link_options(product_core_plugin PRIVATE -flto=thin)
 endif()
 target_compile_definitions(product_core_plugin PRIVATE

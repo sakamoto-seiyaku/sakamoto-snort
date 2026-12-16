@@ -3,6 +3,12 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "product_skimg2.h"
+#include "product_isa_crc32c.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -313,20 +319,58 @@ static const uint32_t skimg2_strides[SKIMG2_MAX_SEC + 1] = {
     1
 };
 
-static void crc32c_init_table(uint32_t table[256]) {
-    for (unsigned i = 0; i < 256; ++i) {
-        uint32_t x = i;
-        for (unsigned j = 0; j < 8; ++j)
-            x = (x >> 1) ^ ((x & 1) ? 0x82f63b78u : 0);
-        table[i] = x;
+static inline uint64_t load_be64(const uint8_t p[8]) {
+    return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48)
+         | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32)
+         | ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16)
+         | ((uint64_t)p[6] << 8)  | (uint64_t)p[7];
+}
+
+static inline int skimg2_cidr4_match(const uint8_t addr[4],
+                                     const uint8_t net[4], uint8_t pfx) {
+    return mask_be32(load_be32(addr), pfx) == load_be32(net);
+}
+
+static inline void skimg2_cidr6_masks(uint8_t pfx, uint64_t *hi_be, uint64_t *lo_be) {
+    if (pfx == 0U) {
+        *hi_be = 0ULL;
+        *lo_be = 0ULL;
+    } else if (pfx < 64U) {
+        *hi_be = ~0ULL << (64U - pfx);
+        *lo_be = 0ULL;
+    } else if (pfx == 64U) {
+        *hi_be = ~0ULL;
+        *lo_be = 0ULL;
+    } else if (pfx < 128U) {
+        *hi_be = ~0ULL;
+        *lo_be = ~0ULL << (128U - pfx);
+    } else {
+        *hi_be = ~0ULL;
+        *lo_be = ~0ULL;
     }
 }
 
-static uint32_t crc32c_update(uint32_t crc, const uint8_t *bytes, size_t len,
-                              const uint32_t table[256]) {
-    for (size_t i = 0; i < len; ++i)
-        crc = (crc >> 8) ^ table[(crc ^ bytes[i]) & 255U];
-    return crc;
+static inline int skimg2_cidr6_match(const uint8_t addr[16],
+                                     const uint8_t net[16], uint8_t pfx) {
+    uint64_t m_hi_be, m_lo_be;
+    skimg2_cidr6_masks(pfx, &m_hi_be, &m_lo_be);
+#if defined(__aarch64__)
+    uint64_t m_words[2] = { __builtin_bswap64(m_hi_be), __builtin_bswap64(m_lo_be) };
+    uint8x16_t a = vld1q_u8(addr);
+    uint8x16_t n = vld1q_u8(net);
+    uint8x16_t m = vreinterpretq_u8_u64(vld1q_u64(m_words));
+    uint8x16_t eq = vceqq_u8(vandq_u8(a, m), n);
+    return vminvq_u8(eq) == 0xffU;
+#elif defined(__x86_64__)
+    uint64_t m_words[2] = { __builtin_bswap64(m_hi_be), __builtin_bswap64(m_lo_be) };
+    __m128i a = _mm_loadu_si128((const __m128i *)addr);
+    __m128i n = _mm_loadu_si128((const __m128i *)net);
+    __m128i m = _mm_loadu_si128((const __m128i *)m_words);
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(a, m), n)) == 0xffff;
+#else
+    return ((load_be64(addr) & m_hi_be) == load_be64(net))
+        && ((load_be64(addr + 8) & m_lo_be) == load_be64(net + 8));
+#endif
 }
 
 static int pread_all(int fd, void *buf, size_t len, uint64_t offset) {
@@ -695,20 +739,18 @@ static product_skimg_error_t verify_fd_streaming(
     if (hdr.total_bytes > size) { err = PRODUCT_SKIMG_TRUNCATED; goto out; }
     if (hdr.reserved != 0) { err = PRODUCT_SKIMG_RESERVED; goto out; }
 
-    uint32_t crc_table[256];
-    crc32c_init_table(crc_table);
     skimg2_header_t hcopy = hdr;
     hcopy.header_crc32c = 0;
-    uint32_t hcrc = ~crc32c_update(UINT32_MAX, (const uint8_t *)&hcopy, sizeof(hcopy), crc_table);
+    uint32_t hcrc = ~product_crc32c_update(UINT32_MAX, (const uint8_t *)&hcopy, sizeof(hcopy));
     if (hcrc != hdr.header_crc32c) { err = PRODUCT_SKIMG_HEADER_CRC; goto out; }
 
-    /* Pass 1: Stream payload CRC32C in 256 KiB chunks */
+    /* Pass 1: Stream payload CRC32C in 256 KiB chunks via runtime-dispatched HW/Slicing-by-8 backend */
     uint32_t pcrc = UINT32_MAX;
     uint64_t off = sizeof(hdr);
     while (off < size) {
         size_t chunk = (size - off) < SKIMG2_WINDOW_BYTES ? (size_t)(size - off) : SKIMG2_WINDOW_BYTES;
         if (!pread_all(fd, win_a, chunk, off)) { err = PRODUCT_SKIMG_IO; goto out; }
-        pcrc = crc32c_update(pcrc, win_a, chunk, crc_table);
+        pcrc = product_crc32c_update(pcrc, win_a, chunk);
         off += chunk;
     }
     if (~pcrc != hdr.payload_crc32c) { err = PRODUCT_SKIMG_PAYLOAD_CRC; goto out; }
@@ -2266,9 +2308,7 @@ static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx) {
         *pos += 5;
         if (pkt->family == 0) return TRI_UNKNOWN;
         if (pkt->family != 4) return TRI_FALSE;
-        uint8_t tmp[4]; memcpy(tmp, pkt->src_addr, 4);
-        mask_ip(tmp, 4, pfx);
-        return memcmp(tmp, net, 4) == 0 ? TRI_TRUE : TRI_FALSE;
+        return skimg2_cidr4_match(pkt->src_addr, net, pfx) ? TRI_TRUE : TRI_FALSE;
     }
     case SKIMG2_OP_DST_CIDR4: {
         const uint8_t *net = b + *pos;
@@ -2276,9 +2316,7 @@ static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx) {
         *pos += 5;
         if (pkt->family == 0) return TRI_UNKNOWN;
         if (pkt->family != 4) return TRI_FALSE;
-        uint8_t tmp[4]; memcpy(tmp, pkt->dst_addr, 4);
-        mask_ip(tmp, 4, pfx);
-        return memcmp(tmp, net, 4) == 0 ? TRI_TRUE : TRI_FALSE;
+        return skimg2_cidr4_match(pkt->dst_addr, net, pfx) ? TRI_TRUE : TRI_FALSE;
     }
     case SKIMG2_OP_SRC_CIDR6: {
         const uint8_t *net = b + *pos;
@@ -2286,9 +2324,7 @@ static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx) {
         *pos += 17;
         if (pkt->family == 0) return TRI_UNKNOWN;
         if (pkt->family != 6) return TRI_FALSE;
-        uint8_t tmp[16]; memcpy(tmp, pkt->src_addr, 16);
-        mask_ip(tmp, 16, pfx);
-        return memcmp(tmp, net, 16) == 0 ? TRI_TRUE : TRI_FALSE;
+        return skimg2_cidr6_match(pkt->src_addr, net, pfx) ? TRI_TRUE : TRI_FALSE;
     }
     case SKIMG2_OP_DST_CIDR6: {
         const uint8_t *net = b + *pos;
@@ -2296,9 +2332,7 @@ static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx) {
         *pos += 17;
         if (pkt->family == 0) return TRI_UNKNOWN;
         if (pkt->family != 6) return TRI_FALSE;
-        uint8_t tmp[16]; memcpy(tmp, pkt->dst_addr, 16);
-        mask_ip(tmp, 16, pfx);
-        return memcmp(tmp, net, 16) == 0 ? TRI_TRUE : TRI_FALSE;
+        return skimg2_cidr6_match(pkt->dst_addr, net, pfx) ? TRI_TRUE : TRI_FALSE;
     }
     case SKIMG2_OP_SRC_PORT_RANGE: {
         uint16_t lo, hi;

@@ -133,6 +133,7 @@ static u32 call_messages[64], datagram_messages[64], datagram_count;
 static u32 expected_marks[256],wire_lengths[256];
 static u32 batch_verdict_calls, batch_verdict_last_id, batch_verdict_last_verdict;
 static int batch_eopnotsupp;
+static u32 allow_fault_wire_id, fault_wire_ids;
 /* One guard element catches writes beyond the selected 64-packet window. */
 #define FIXTURE_WINDOW 64U
 static product_packet_completion_frame_t completions[FIXTURE_WINDOW + 1];
@@ -157,6 +158,10 @@ static u32 decode(int fd, const void *bytes, size_t length) {
   assert(NFA_TYPE(attr) == NFQA_VERDICT_HDR && attr->nfa_len == 12);
   const struct nfqnl_msg_verdict_hdr *hdr=NFA_DATA(attr);
   u32 id=ntohl(hdr->id);
+  if (allow_fault_wire_id && id == UINT32_MAX) {
+    fault_wire_ids++;
+    return id;
+  }
   assert(nlh->nlmsg_seq == id);
   assert(id < 256 && !returns[id] && !attempts[id]++);
   wire_lengths[id]=length;
@@ -298,6 +303,7 @@ static void reset(u32 n) {
   memset(datagram_messages,0,sizeof(datagram_messages));
   sendto_calls=sendmmsg_calls=datagram_count=0; write_fault_errno=EFAULT;
   batch_verdict_calls=batch_verdict_last_id=batch_verdict_last_verdict=0; batch_eopnotsupp=0;
+  allow_fault_wire_id=fault_wire_ids=0;
   partial_id=fail_id=unknown_write_id=wrong_length_id=-1;
   replacement_active=0;
   admission_observations=0;
@@ -852,7 +858,7 @@ static void verdict_batch_fast_path(void) {
   lane->verdict_failed = 1;
   run(8);
   assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1 && lane->graph_packed_sent == 8);
-  /* 8. Same-lane send_flags split -> suppress_batch prevents sweeping the already-deactivated split item. */
+  /* 8a. Same-lane send_flags split triggered via verdict_fault_next (item 0 fails with MSG_OOB). */
   reset(4);
   for (u32 i = 0; i < 4; ++i) {
     completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
@@ -860,10 +866,66 @@ static void verdict_batch_fast_path(void) {
   }
   lane->verdict_batch_enabled = 1;
   lane->last_packet_id = 3;
-  /* Inject MSG_OOB fault on item 2 so [0..1] splits from [2] on the same lane after item 2 is deactivated. */
   lane->verdict_fault_next = 1;
   run(4);
-  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls >= 1);
+  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->verdict_failed == 1 && lane->graph_packed_calls >= 1);
+  /* 8b. Direct suppress_batch gate: verdict_failed==0, pending_count==0, contiguous [0,1] ending at last_packet_id=1,
+   *     yet work[0].suppress_batch=1 MUST disable VERDICT_BATCH so an already-deactivated split item is never swept. */
+  reset(2);
+  {
+    product_root_verdict_work_t sw[2];
+    memset(sw, 0, sizeof(sw));
+    lane->verdict_batch_enabled = 1;
+    lane->verdict_failed = 0;
+    lane->verdict_id_faulted = 0;
+    lane->pending_count = 0;
+    lane->pending_active_slots = 0;
+    lane->last_packet_id = 1;
+    for (u32 i = 0; i < 2; ++i) {
+      lane->pending[i].active = 0;
+      sw[i].vm = &vm;
+      sw[i].lane = lane;
+      sw[i].pending = &lane->pending[i];
+      sw[i].buffer_index = i;
+      sw[i].verdict = NF_ACCEPT;
+      sw[i].send_flags = 0;
+      sw[i].origin_local = 1;
+      sw[i].batch_nm = 1;
+    }
+    sw[0].suppress_batch = 1;
+    product_root_nfqueue_send_verdict_window(sw, 2);
+    assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1 && lane->graph_packed_sent == 2);
+  }
+  /* 9. Sticky verdict_id_faulted latch: faulted ID on batch 1 permanently disables VERDICT_BATCH on clean batch 2. */
+  reset(3);
+  for (u32 i = 0; i < 3; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 2;
+  lane->verdict_id_fault_next = 1;
+  allow_fault_wire_id = 1;
+  {
+    u8 ret9[4]; memset(ret9, 0xff, sizeof(ret9));
+    product_root_nfqueue_complete_batch_from_graph(&vm, indices, completions, 3, ret9);
+    for (u32 i = 0; i < 3; ++i) assert(ret9[i] == 1 && returns[i] == 1);
+  }
+  assert(fault_wire_ids == 1 && lane->verdict_id_faulted == 1 && batch_verdict_calls == 0);
+  /* Clean batch 2 with verdict_failed==0, verdict_id_fault_next==0, pending_count==0 MUST still avoid VERDICT_BATCH. */
+  {
+    u8 sticky = lane->verdict_id_faulted;
+    reset(4);
+    lane->verdict_id_faulted = sticky;
+    for (u32 i = 0; i < 4; ++i) {
+      completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+      lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    }
+    lane->verdict_batch_enabled = 1;
+    lane->last_packet_id = 3;
+    run(4);
+    assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1 && lane->graph_packed_sent == 4);
+  }
 #endif
 }
 

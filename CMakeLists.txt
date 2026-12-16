@@ -293,6 +293,8 @@ add_test(NAME sakamoto-product-vpn-uid-dns-test
 # It has no VPP/Android/Rust dependency so its bounded semantics stay host
 # testable before graph integration.
 add_library(sakamoto_product_flow_entry STATIC
+  src/product/vpp/product_platform_caps.c
+  src/product/vpp/product_isa_crc32c.c
   src/product/vpp/product_flow_entry.c
   src/product/vpp/product_flow_slab.c
   src/product/vpp/product_resource_scope.c
@@ -313,7 +315,7 @@ add_library(sakamoto_product_flow_entry STATIC
 target_include_directories(sakamoto_product_flow_entry PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/product/vpp"
 )
-target_link_libraries(sakamoto_product_flow_entry PUBLIC sakamoto_svi_ffi sakamoto_quic_crypto)
+target_link_libraries(sakamoto_product_flow_entry PUBLIC sakamoto_svi_ffi sakamoto_quic_crypto pthread)
 target_compile_features(sakamoto_product_flow_entry PUBLIC c_std_11)
 target_compile_options(sakamoto_product_flow_entry PRIVATE -Wall -Wextra -Werror)
 if(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
@@ -390,6 +392,8 @@ target_compile_options(sakamoto-product-vpn-pending-slots-test PRIVATE -Wall -We
 add_test(NAME sakamoto-product-vpn-pending-slots-test COMMAND sakamoto-product-vpn-pending-slots-test)
 add_executable(sakamoto-product-skimg2-test
   tests/host/product_skimg2_test.c
+  src/product/vpp/product_platform_caps.c
+  src/product/vpp/product_isa_crc32c.c
   src/product/vpp/product_skimg2.c
   src/product/vpp/product_resource_scope.c)
 target_include_directories(sakamoto-product-skimg2-test PRIVATE src/product/vpp)
@@ -529,10 +533,12 @@ add_test(NAME sakamoto-product-flow-slab-test COMMAND sakamoto-product-flow-slab
 
 add_executable(sakamoto-product-platform-caps-test
   tests/host/product_platform_caps_test.c
-  src/product/vpp/product_platform_caps.c)
+  src/product/vpp/product_platform_caps.c
+  src/product/vpp/product_isa_crc32c.c)
 target_include_directories(sakamoto-product-platform-caps-test PRIVATE src/product/vpp)
 target_compile_features(sakamoto-product-platform-caps-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-platform-caps-test PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(sakamoto-product-platform-caps-test PRIVATE pthread)
 add_test(NAME sakamoto-product-platform-caps-test COMMAND sakamoto-product-platform-caps-test)
 add_executable(sakamoto-product-root-receive-pool-test tests/host/product_root_receive_pool_test.c)
 target_include_directories(sakamoto-product-root-receive-pool-test PRIVATE src/product/vpp)

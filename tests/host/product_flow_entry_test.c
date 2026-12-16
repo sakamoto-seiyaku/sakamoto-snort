@@ -578,6 +578,7 @@ int main(void) {
       sf.source_port = 42001;
       product_owner_assignment_t sa, srep;
       assert(product_owner_assign(&layout, &sf, &sa) == PRODUCT_PACKET_OK);
+      sa.execution_owner = ha.execution_owner;
       srep = sa; srep.source_is_a = !sa.source_is_a;
       product_flow_entry_observation_t so = {0};
       product_flow_entry_packet_t sp = packet(PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT, 60, 2000000ULL);

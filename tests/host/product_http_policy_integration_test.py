@@ -76,10 +76,12 @@ static double vlib_time_now(vlib_main_t *vm) {
             source = directory / "test.c"
             source.write_text(graph.prefix + '#include "product_dns_assoc.h"\n' + types + host + graph.projection + targets + fixture)
             binary = directory / "test"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-pthread",
                 "-Wno-unused-function", *defines,
                 "-I" + str(directory), "-I" + str(ROOT / "src/product/include"),
                 "-I" + str(ROOT / "src/product/vpp"), str(source),
+                str(ROOT / "src/product/vpp/product_platform_caps.c"),
+                str(ROOT / "src/product/vpp/product_isa_crc32c.c"),
                 str(ROOT / "src/product/vpp/product_packet.c"),
                 str(ROOT / "src/product/vpp/product_skimg2.c"),
                 "-Wl,--start-group", *args.libraries, "-Wl,--end-group", "-lstdc++", "-lm", "-o", str(binary)], check=True)

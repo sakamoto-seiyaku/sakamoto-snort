@@ -1508,6 +1508,204 @@ static void test_indexed_differential_fuzz(const product_skimg2_handle_t *heavy_
     }
 }
 
+static void test_simd_cidr_boundaries(void) {
+    /* Exhaustive boundary check for SIMD CIDR6 & branchless CIDR4 ops:
+     * prefix lengths 0, 1, 24, 31, 32 (v4) and 0, 1, 32, 48, 63, 64, 65, 96, 127, 128 (v6). */
+    const uint8_t v4_pfxs[] = { 0, 1, 24, 31, 32 };
+    const uint8_t v6_pfxs[] = { 0, 1, 32, 48, 63, 64, 65, 96, 127, 128 };
+    const uint8_t base_v4[4] = { 0xcb, 0x00, 0x71, 0xa5 };
+    const uint8_t base_v6[16] = {
+        0x20, 0x01, 0x0d, 0xb8, 0xca, 0xfe, 0xba, 0xbe,
+        0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 0x56, 0x79
+    };
+    const uint32_t n_v4 = (uint32_t)(sizeof(v4_pfxs) / sizeof(v4_pfxs[0]));
+    const uint32_t n_v6 = (uint32_t)(sizeof(v6_pfxs) / sizeof(v6_pfxs[0]));
+    char cpath[256];
+    snprintf(cpath, sizeof(cpath), "/tmp/skimg2-cidr-%d.bin", (int)getpid());
+
+    for (unsigned is_dst = 0; is_dst < 2; ++is_dst) {
+        for (uint32_t i = 0; i < n_v4; ++i) {
+            uint8_t pfx = v4_pfxs[i];
+            uint8_t net[4];
+            memcpy(net, base_v4, 4);
+            if (pfx < 32U) {
+                unsigned pos = pfx / 8U;
+                net[pos] &= (uint8_t)(0xffU << (8U - (pfx % 8U)));
+                if (pos + 1U < 4U) memset(net + pos + 1U, 0, 3U - pos);
+            }
+            uint8_t pred[6];
+            pred[0] = (uint8_t)(is_dst ? SKIMG2_OP_DST_CIDR4 : SKIMG2_OP_SRC_CIDR4);
+            memcpy(pred + 1, net, 4);
+            pred[5] = pfx;
+            skimg2_rule_t rule = {0};
+            rule.rule_id = 7000U + i; rule.pred_off = 0; rule.pred_len = 6;
+            rule.action_idx = 0; rule.winner_rank = 1; rule.position = SKIMG2_POS_PRE;
+            rule.mode = SKIMG2_MODE_ENFORCE; rule.reason_id = 1;
+            skimg2_action_t act = {0};
+            act.access = SKIMG2_ACCESS_ALLOW;
+            skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, 1 };
+            uint32_t rref = 0;
+            size_t off_bind = sizeof(skimg2_header_t) + 5U * sizeof(skimg_section_desc_t);
+            size_t off_rref = (off_bind + sizeof(bind) + 7U) & ~7U;
+            size_t off_rule = (off_rref + sizeof(rref) + 7U) & ~7U;
+            size_t off_act  = (off_rule + sizeof(rule) + 7U) & ~7U;
+            size_t off_pred = (off_act  + sizeof(act)  + 7U) & ~7U;
+            size_t total    = (off_pred + sizeof(pred) + 7U) & ~7U;
+            uint8_t *buf = calloc(1, total);
+            assert(buf != NULL);
+            skimg2_header_t hdr = {0};
+            memcpy(hdr.magic, SKIMG2_MAGIC, 8);
+            hdr.format_version = SKIMG2_VERSION;
+            hdr.generation = 77; hdr.revision = 1; hdr.total_bytes = total; hdr.section_count = 5;
+            skimg_section_desc_t dirs5[5] = {
+                { SKIMG2_SEC_BIND,     0, off_bind, sizeof(bind), 1, sizeof(bind) },
+                { SKIMG2_SEC_RULE_REF, 0, off_rref, sizeof(rref), 1, sizeof(rref) },
+                { SKIMG2_SEC_RULE,     0, off_rule, sizeof(rule), 1, sizeof(rule) },
+                { SKIMG2_SEC_ACTION,   0, off_act,  sizeof(act),  1, sizeof(act)  },
+                { SKIMG2_SEC_PRED_BYTES, 0, off_pred, sizeof(pred), sizeof(pred), 1 },
+            };
+            memcpy(buf, &hdr, sizeof(hdr));
+            memcpy(buf + sizeof(hdr), dirs5, sizeof(dirs5));
+            memcpy(buf + off_bind, &bind, sizeof(bind));
+            memcpy(buf + off_rref, &rref, sizeof(rref));
+            memcpy(buf + off_rule, &rule, sizeof(rule));
+            memcpy(buf + off_act,  &act,  sizeof(act));
+            memcpy(buf + off_pred, pred,  sizeof(pred));
+            reseal(buf, total);
+            write_temp(cpath, buf, total);
+            free(buf);
+
+            product_skimg2_handle_t *hc = NULL;
+            product_skimg_error_t cerr = PRODUCT_SKIMG_OK;
+            assert(product_skimg2_map_path(cpath, 0, &hc, &cerr) == 1);
+            product_skimg2_packet_t pkt = {0};
+            pkt.subject_count = 1;
+            pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+            pkt.position = SKIMG2_POS_PRE;
+            pkt.family = 4;
+            uint8_t *slot_addr = is_dst ? pkt.dst_addr : pkt.src_addr;
+            memcpy(slot_addr, base_v4, 4);
+            product_skimg2_eval_result_t r;
+            product_skimg2_eval(hc, &pkt, &r);
+            assert(r.matched == 1 && r.rule_id == 7000U + i);
+            /* Flip highest host bit (outside prefix): MUST still match! */
+            if (pfx < 32U) {
+                slot_addr[pfx / 8U] ^= (uint8_t)(0x80U >> (pfx % 8U));
+                product_skimg2_eval(hc, &pkt, &r);
+                assert(r.matched == 1);
+            }
+            /* Flip lowest prefix bit (inside prefix): MUST NOT match! */
+            if (pfx > 0U) {
+                memcpy(slot_addr, base_v4, 4);
+                unsigned bidx = pfx - 1U;
+                slot_addr[bidx / 8U] ^= (uint8_t)(0x80U >> (bidx % 8U));
+                product_skimg2_eval(hc, &pkt, &r);
+                assert(r.matched == 0 && r.deferred_to_post == 0);
+            }
+            /* Family mismatch (v6) -> FALSE; family unknown (0) -> UNKNOWN deferred! */
+            memcpy(slot_addr, base_v4, 4);
+            pkt.family = 6;
+            product_skimg2_eval(hc, &pkt, &r);
+            assert(r.matched == 0 && r.deferred_to_post == 0);
+            pkt.family = 0;
+            product_skimg2_eval(hc, &pkt, &r);
+            assert(r.matched == 0 && r.deferred_to_post == 1);
+            product_skimg2_release(hc);
+        }
+
+        for (uint32_t i = 0; i < n_v6; ++i) {
+            uint8_t pfx = v6_pfxs[i];
+            uint8_t net[16];
+            memcpy(net, base_v6, 16);
+            if (pfx < 128U) {
+                unsigned pos = pfx / 8U;
+                net[pos] &= (uint8_t)(0xffU << (8U - (pfx % 8U)));
+                if (pos + 1U < 16U) memset(net + pos + 1U, 0, 15U - pos);
+            }
+            uint8_t pred[18];
+            pred[0] = (uint8_t)(is_dst ? SKIMG2_OP_DST_CIDR6 : SKIMG2_OP_SRC_CIDR6);
+            memcpy(pred + 1, net, 16);
+            pred[17] = pfx;
+            skimg2_rule_t rule = {0};
+            rule.rule_id = 8000U + i; rule.pred_off = 0; rule.pred_len = 18;
+            rule.action_idx = 0; rule.winner_rank = 1; rule.position = SKIMG2_POS_PRE;
+            rule.mode = SKIMG2_MODE_ENFORCE; rule.reason_id = 1;
+            skimg2_action_t act = {0};
+            act.access = SKIMG2_ACCESS_ALLOW;
+            skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, 1 };
+            uint32_t rref = 0;
+            size_t off_bind = sizeof(skimg2_header_t) + 5U * sizeof(skimg_section_desc_t);
+            size_t off_rref = (off_bind + sizeof(bind) + 7U) & ~7U;
+            size_t off_rule = (off_rref + sizeof(rref) + 7U) & ~7U;
+            size_t off_act  = (off_rule + sizeof(rule) + 7U) & ~7U;
+            size_t off_pred = (off_act  + sizeof(act)  + 7U) & ~7U;
+            size_t total    = (off_pred + sizeof(pred) + 7U) & ~7U;
+            uint8_t *buf = calloc(1, total);
+            assert(buf != NULL);
+            skimg2_header_t hdr = {0};
+            memcpy(hdr.magic, SKIMG2_MAGIC, 8);
+            hdr.format_version = SKIMG2_VERSION;
+            hdr.generation = 78; hdr.revision = 1; hdr.total_bytes = total; hdr.section_count = 5;
+            skimg_section_desc_t dirs5[5] = {
+                { SKIMG2_SEC_BIND,     0, off_bind, sizeof(bind), 1, sizeof(bind) },
+                { SKIMG2_SEC_RULE_REF, 0, off_rref, sizeof(rref), 1, sizeof(rref) },
+                { SKIMG2_SEC_RULE,     0, off_rule, sizeof(rule), 1, sizeof(rule) },
+                { SKIMG2_SEC_ACTION,   0, off_act,  sizeof(act),  1, sizeof(act)  },
+                { SKIMG2_SEC_PRED_BYTES, 0, off_pred, sizeof(pred), sizeof(pred), 1 },
+            };
+            memcpy(buf, &hdr, sizeof(hdr));
+            memcpy(buf + sizeof(hdr), dirs5, sizeof(dirs5));
+            memcpy(buf + off_bind, &bind, sizeof(bind));
+            memcpy(buf + off_rref, &rref, sizeof(rref));
+            memcpy(buf + off_rule, &rule, sizeof(rule));
+            memcpy(buf + off_act,  &act,  sizeof(act));
+            memcpy(buf + off_pred, pred,  sizeof(pred));
+            reseal(buf, total);
+            write_temp(cpath, buf, total);
+            free(buf);
+
+            product_skimg2_handle_t *hc = NULL;
+            product_skimg_error_t cerr = PRODUCT_SKIMG_OK;
+            assert(product_skimg2_map_path(cpath, 0, &hc, &cerr) == 1);
+            product_skimg2_packet_t pkt = {0};
+            pkt.subject_count = 1;
+            pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_ANY, 0 };
+            pkt.position = SKIMG2_POS_PRE;
+            pkt.family = 6;
+            uint8_t *slot_addr = is_dst ? pkt.dst_addr : pkt.src_addr;
+            memcpy(slot_addr, base_v6, 16);
+            product_skimg2_eval_result_t r;
+            product_skimg2_eval(hc, &pkt, &r);
+            assert(r.matched == 1 && r.rule_id == 8000U + i);
+            /* Flip highest host bit (outside prefix): MUST still match! */
+            if (pfx < 128U) {
+                slot_addr[pfx / 8U] ^= (uint8_t)(0x80U >> (pfx % 8U));
+                product_skimg2_eval(hc, &pkt, &r);
+                assert(r.matched == 1);
+            }
+            /* Flip lowest prefix bit (inside prefix): MUST NOT match! */
+            if (pfx > 0U) {
+                memcpy(slot_addr, base_v6, 16);
+                unsigned bidx = pfx - 1U;
+                slot_addr[bidx / 8U] ^= (uint8_t)(0x80U >> (bidx % 8U));
+                product_skimg2_eval(hc, &pkt, &r);
+                assert(r.matched == 0 && r.deferred_to_post == 0);
+            }
+            /* Family mismatch (v4) -> FALSE; family unknown (0) -> UNKNOWN deferred! */
+            memcpy(slot_addr, base_v6, 16);
+            pkt.family = 4;
+            product_skimg2_eval(hc, &pkt, &r);
+            assert(r.matched == 0 && r.deferred_to_post == 0);
+            pkt.family = 0;
+            product_skimg2_eval(hc, &pkt, &r);
+            assert(r.matched == 0 && r.deferred_to_post == 1);
+            product_skimg2_release(hc);
+        }
+    }
+    unlink(cpath);
+    printf("simd_cidr_boundaries: v4(%u x 2) + v6(%u x 2) PASS\n", n_v4, n_v6);
+}
+
 int main(int argc, char **argv) {
     char synth_path[256] = {0};
     int synthetic = (argc < 3);
@@ -1555,6 +1753,7 @@ int main(int argc, char **argv) {
         check_oracle_tsv(h1, oracle_path);
     }
     test_deterministic_cut1b1_edges();
+    test_simd_cidr_boundaries();
     test_cut1b2_scope_runtime();
     test_indexed_differential_fuzz(synthetic ? NULL : h1);
 

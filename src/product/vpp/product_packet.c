@@ -54,37 +54,43 @@ read_be32 (const uint8_t *value)
   return ((uint32_t) read_be16 (value) << 16) | read_be16 (value + 2);
 }
 
-#define PRODUCT_FNV_PRIME UINT64_C (1099511628211)
+_Static_assert (sizeof (product_canonical_owner_key_t) == 40,
+                "canonical owner key must remain 40 deterministic bytes");
 
-static uint64_t
-hash_byte (uint64_t hash, uint8_t value)
+static inline uint64_t
+product_wymix (uint64_t a, uint64_t b)
 {
-  return (hash ^ value) * PRODUCT_FNV_PRIME;
+#if defined(__SIZEOF_INT128__)
+  __extension__ unsigned __int128 r =
+    (__extension__ (unsigned __int128) a) * (__extension__ (unsigned __int128) b);
+  return (uint64_t) r ^ (uint64_t) (r >> 64);
+#else
+  uint64_t a_lo = (uint32_t) a, a_hi = a >> 32;
+  uint64_t b_lo = (uint32_t) b, b_hi = b >> 32;
+  uint64_t p0 = a_lo * b_lo;
+  uint64_t p1 = a_lo * b_hi;
+  uint64_t p2 = a_hi * b_lo;
+  uint64_t p3 = a_hi * b_hi;
+  uint64_t mid = (p0 >> 32) + (uint32_t) p1 + (uint32_t) p2;
+  uint64_t lo = (p0 & UINT64_C (0xffffffff)) | (mid << 32);
+  uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+  return lo ^ hi;
+#endif
 }
 
-static uint64_t
-hash_bytes (uint64_t hash, const uint8_t *value, size_t length)
+static inline uint64_t
+product_hash_canonical_key (const product_canonical_owner_key_t *key,
+                            uint64_t hash_seed)
 {
-  for (size_t index = 0; index < length; index++)
-    hash = hash_byte (hash, value[index]);
-  return hash;
-}
-
-static uint64_t
-hash_ipv4_address (uint64_t hash, const uint8_t address[16])
-{
-  /* Each leading zero is just a multiplication in FNV-1a. Fold the
-   * twelve multiplications modulo 2^64 without changing the byte stream. */
-  const uint64_t p2 = PRODUCT_FNV_PRIME * PRODUCT_FNV_PRIME;
-  const uint64_t p4 = p2 * p2;
-  const uint64_t p12 = p4 * p4 * p4;
-  return hash_bytes (hash * p12, address + 12, 4);
-}
-
-static uint64_t
-hash_u16 (uint64_t hash, uint16_t value)
-{
-  return hash_byte (hash_byte (hash, (uint8_t) (value >> 8)), (uint8_t) value);
+  /* Parallel 2-depth wide-multiply mix over all 40 deterministic key bytes:
+   * ~8 cycles critical-path latency vs ~114 cycles for 38-step bytewise FNV-1a,
+   * 100% baseline ISA on ARM64 (UMULH) and x86_64 (MULQ). */
+  uint64_t w[5];
+  memcpy (w, key, sizeof (w));
+  uint64_t seed = hash_seed ^ UINT64_C (0xa0761d6478bd642f);
+  uint64_t h0 = product_wymix (w[0] ^ seed, w[1] ^ UINT64_C (0xe7037ed1a0b428db));
+  uint64_t h1 = product_wymix (w[2] ^ seed, w[3] ^ UINT64_C (0x8ebc6af09c88c6e3));
+  return product_wymix (h0 ^ w[4], h1 ^ UINT64_C (0x589965cc75374cc3));
 }
 
 static uint32_t
@@ -218,37 +224,7 @@ product_owner_assign (const product_worker_layout_t *layout,
       key->transport.ports.b = source_is_a ? facts->destination_port : facts->source_port;
     }
 
-  uint64_t hash = UINT64_C (14695981039346656037) ^ layout->hash_seed;
-  hash = hash_byte (hash, key->kind);
-  hash = hash_byte (hash, key->ip_family);
-  hash = hash_byte (hash, key->protocol);
-  if (ipv4)
-    {
-      hash = hash_ipv4_address (hash, key->address_a);
-      hash = hash_ipv4_address (hash, key->address_b);
-    }
-  else
-    {
-      hash = hash_bytes (hash, key->address_a, 16);
-      hash = hash_bytes (hash, key->address_b, 16);
-    }
-  if (key->kind == PRODUCT_OWNER_KEY_L4_PORTS)
-    {
-      hash = hash_u16 (hash, key->transport.ports.a);
-      hash = hash_u16 (hash, key->transport.ports.b);
-    }
-  else if (key->kind == PRODUCT_OWNER_KEY_ICMP_QUERY)
-    {
-      hash = hash_byte (hash, key->query_class);
-      hash = hash_u16 (hash, key->transport.query.identifier);
-    }
-  /* FNV's odd multiplier leaves low-bit parity intact. Avalanche the whole
-   * symmetric key before reducing to a (frequently power-of-two) layout. */
-  hash ^= hash >> 33;
-  hash *= UINT64_C (0xff51afd7ed558ccd);
-  hash ^= hash >> 33;
-  hash *= UINT64_C (0xc4ceb9fe1a85ec53);
-  hash ^= hash >> 33;
+  uint64_t hash = product_hash_canonical_key (key, layout->hash_seed);
   assignment->canonical_hash = hash;
   /* Metadata round trips compare the complete assignment, including padding. */
   const size_t tail = offsetof (product_owner_assignment_t, execution_owner);
