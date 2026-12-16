@@ -113,10 +113,10 @@ typedef struct {
   u8 data[256];
 } vlib_buffer_t;
 
-typedef struct { const u8 *data; u32 length; } product_packet_view_t;
+typedef struct { const u8 *data; u32 length; u32 wire_length; } product_packet_view_t;
 static product_packet_view_t product_packet_view(const vlib_buffer_t *b, const product_platform_packet_facts_t *p) {
   (void)p;
-  return (product_packet_view_t){ .data = b->data, .length = b->current_length };
+  return (product_packet_view_t){ .data = b->data, .length = b->current_length, .wire_length = b->current_length };
 }
 typedef struct { u32 count; } product_completion_batch_t;
 typedef struct { product_completion_batch_t *active; } product_completion_dispatch_t;

@@ -47,13 +47,6 @@ read_cpu_attribute (uint32_t cpu, const char *attribute, uint32_t *out)
   return 1;
 }
 
-static int
-read_cpu_attribute_sysfs (uint32_t cpu, const char *attribute, uint32_t *out, void *ctx)
-{
-  (void) ctx;
-  return read_cpu_attribute (cpu, attribute, out);
-}
-
 /* Three-state cluster homogeneity check over a CPU affinity set:
  *  1: non-empty set and every CPU reports the exact same attribute value.
  *  0: attribute is absent/unreadable on this system (safe to try next attr).
@@ -180,7 +173,6 @@ product_runtime_topology_owner_local_return_mask (uint32_t count,
         }
       if (ok) return mask;
     }
-  (void) read_cpu_attribute_sysfs;
   return all_mask;
 }
 

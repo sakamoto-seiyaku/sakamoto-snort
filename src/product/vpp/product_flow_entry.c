@@ -17,15 +17,14 @@
 static size_t
 lazy_zero_page_size (void)
 {
+  /* Only called on control/reset paths (main thread), never on packet paths. */
   static size_t cached = 0;
-  size_t page = __atomic_load_n (&cached, __ATOMIC_RELAXED);
-  if (page)
-    return page;
+  if (cached)
+    return cached;
   long ps = sysconf (_SC_PAGESIZE);
-  page = (ps > 0 && (((size_t) ps) & (((size_t) ps) - 1U)) == 0U)
-         ? (size_t) ps : 4096U;
-  __atomic_store_n (&cached, page, __ATOMIC_RELAXED);
-  return page;
+  cached = (ps > 0 && (((size_t) ps) & (((size_t) ps) - 1U)) == 0U)
+           ? (size_t) ps : 4096U;
+  return cached;
 }
 
 static void *

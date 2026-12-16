@@ -34,9 +34,10 @@ static int fake_close(int fd){assert(fd==27);closed++;return 0;}
 #define bind fake_bind
 #define close fake_close
 static void product_root_nfqueue_warn_errno(const char *s){assert(s);}
-static int product_nfqueue_configure(int fd,u32 queue,u32 family,u32 maxlen,u32 flags){
+static int product_nfqueue_configure(int fd,u32 queue,u32 family,u32 maxlen,u32 flags,u32 copy_range){
  assert(flags==(NFQA_CFG_F_UID_GID|NFQA_CFG_F_FAIL_OPEN|
    (product_root_nfqueue_main.lanes[0].staging?NFQA_CFG_F_GSO:0)));
+ assert(copy_range==product_root_nfqueue_main.lanes[0].copy_range);
  assert(fd==27 && queue==176 && family==4 && maxlen==4096);configured++;return 1;
 }
 static clib_error_t *product_root_nfqueue_error_ready(clib_file_t *file){(void)file;return 0;}
@@ -197,6 +198,9 @@ static product_packet_graph_main_t product_packet_graph_main;
 static int skimg2_allow_lease_last = -1;
 static int skimg2_allow_lease_fail = 0;
 #define PRODUCT_SKIMG_OK 0
+static u32 product_policy_bank_readers_total(const product_packet_graph_main_t *g, u32 bank){
+ return __atomic_load_n(&g->l4_policy_bank_readers[bank], __ATOMIC_SEQ_CST);
+}
 static int product_skimg2_slot_set_allow_lease(int *slot, int allow){
  assert(slot == &product_packet_graph_main.skimg2_slot);
  if (skimg2_allow_lease_fail) return 1;

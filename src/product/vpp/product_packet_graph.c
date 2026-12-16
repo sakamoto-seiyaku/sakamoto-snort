@@ -480,6 +480,7 @@ typedef struct
   u64 verified_incarnation;
   u32 hint_slot;
   u32 verified_slot;
+  u32 l4_bank_readers[2];
   product_policy_cache_t cache;
   product_domain_cache_t sni_memberships;
 } product_policy_worker_t;
@@ -782,6 +783,80 @@ product_packet_batch_counters (vlib_main_t *vm)
 }
 #endif
 
+static u32
+product_policy_bank_readers_total (const product_packet_graph_main_t *graph, u32 bank)
+{
+  u32 total = __atomic_load_n (&graph->l4_policy_bank_readers[bank], __ATOMIC_SEQ_CST);
+  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+    total += __atomic_load_n (&graph->policy_workers[w].l4_bank_readers[bank],
+                              __ATOMIC_SEQ_CST);
+  return total;
+}
+
+static inline void
+product_policy_snapshot_acquire_slot (product_packet_graph_main_t *graph,
+                                      u32 *reader_slots,
+                                      product_policy_snapshot_t *snapshot)
+{
+  for (;;)
+    {
+      u32 sequence = __atomic_load_n (&graph->policy_publish_sequence,
+                                      __ATOMIC_SEQ_CST);
+      if (sequence & 1U)
+        continue;
+      u32 index = __atomic_load_n (&graph->l4_policy_active_bank,
+                                   __ATOMIC_SEQ_CST);
+      ASSERT (index < 2);
+      /* SC claim/validation pairs with the publisher's SC reuse check. A
+       * delayed claim must fail validation before reading a reused bank. */
+      __atomic_fetch_add (&reader_slots[index], 1, __ATOMIC_SEQ_CST);
+      if (sequence != __atomic_load_n (&graph->policy_publish_sequence,
+                                       __ATOMIC_SEQ_CST)
+          || index != __atomic_load_n (&graph->l4_policy_active_bank,
+                                        __ATOMIC_SEQ_CST))
+        {
+          __atomic_fetch_sub (&reader_slots[index], 1, __ATOMIC_SEQ_CST);
+          continue;
+        }
+      clib_memset (snapshot, 0, sizeof (*snapshot));
+      snapshot->domain_source = PRODUCT_POLICY_DOMAIN_SNI;
+      snapshot->position = PRODUCT_L4_POLICY_POSITION_ALL;
+      snapshot->bank = &graph->l4_policy_banks[index];
+      snapshot->bank_index = index;
+      snapshot->sequence = sequence;
+      snapshot->identity = (product_flow_policy_identity_t) {
+        snapshot->bank->generation ? snapshot->bank->generation : graph->generation,
+        snapshot->bank->revision, snapshot->bank->snapshot_hash
+      };
+      return;
+    }
+}
+
+static inline void
+product_policy_snapshot_acquire_worker (product_packet_graph_main_t *graph,
+                                        u32 worker,
+                                        product_policy_snapshot_t *snapshot)
+{
+  u32 *slots = worker < PRODUCT_GRAPH_WORKERS
+    ? graph->policy_workers[worker].l4_bank_readers
+    : graph->l4_policy_bank_readers;
+  product_policy_snapshot_acquire_slot (graph, slots, snapshot);
+}
+
+static inline void
+product_policy_snapshot_release_worker (product_packet_graph_main_t *graph,
+                                        u32 worker,
+                                        const product_policy_snapshot_t *snapshot)
+{
+  u32 *slots = worker < PRODUCT_GRAPH_WORKERS
+    ? graph->policy_workers[worker].l4_bank_readers
+    : graph->l4_policy_bank_readers;
+  u32 previous = __atomic_fetch_sub (&slots[snapshot->bank_index], 1,
+                                     __ATOMIC_RELEASE);
+  ASSERT (previous != 0);
+  (void) previous;
+}
+
 static void
 product_policy_snapshot_acquire (product_packet_graph_main_t *graph,
                                   product_policy_snapshot_t *snapshot)
@@ -838,7 +913,7 @@ product_policy_domains_clear (product_packet_graph_main_t *graph)
 {
   for (u32 i = 0; i < 2; ++i)
     {
-      ASSERT (__atomic_load_n (&graph->l4_policy_bank_readers[i], __ATOMIC_SEQ_CST) == 0);
+      ASSERT (product_policy_bank_readers_total (graph, i) == 0);
       product_domains_destroy (graph->l4_policy_banks[i].domains);
       graph->l4_policy_banks[i].domains = 0;
     }
@@ -1167,15 +1242,20 @@ static_always_inline int
 product_metadata_span_valid (const product_buffer_metadata_t *metadata,
                              const vlib_buffer_t *buffer)
 {
+  u32 readable = buffer->current_length;
   if (buffer->current_data != metadata->span_current_data ||
       buffer->current_length != metadata->span_length)
     return 0;
   if (metadata->packet_length > buffer->current_length)
     {
       product_platform_packet_facts_t platform;
-      if (!product_packet_graph_get_platform_facts (buffer, metadata->generation, &platform)
-          || product_packet_view (buffer, &platform).length != metadata->packet_length)
+      if (!product_packet_graph_get_platform_facts (buffer, metadata->generation, &platform))
         return 0;
+      product_packet_view_t view = product_packet_view (buffer, &platform);
+      if (view.wire_length != metadata->packet_length)
+        return 0;
+      if (view.length > readable)
+        readable = view.length;
     }
   if (metadata->l3_status == PRODUCT_PACKET_L3_COMPLETE)
     {
@@ -1183,7 +1263,7 @@ product_metadata_span_valid (const product_buffer_metadata_t *metadata,
       u32 headers = metadata->l3_header_length + metadata->l4_header_length;
       return (metadata->ip_family == 4 || metadata->ip_family == 6)
         && addresses_end <= metadata->packet_length && addresses_end <= buffer->current_length
-        && headers <= metadata->packet_length && headers <= buffer->current_length;
+        && headers <= metadata->packet_length && headers <= readable;
     }
   return 1;
 }
@@ -2384,9 +2464,9 @@ VLIB_NODE_FN (product_packet_policy_node)
               product_packet_batch_stats_t *stats = product_packet_batch_counters (vm);
               stats->policy_hold_ns += held;
               stats->policy_hold_max_ns = clib_max (stats->policy_hold_max_ns, held);
-              product_policy_snapshot_release (graph, &batch_snapshot);
+              product_policy_snapshot_release_worker (graph, skimg2_worker, &batch_snapshot);
             }
-          product_policy_snapshot_acquire (graph, &batch_snapshot);
+          product_policy_snapshot_acquire_worker (graph, skimg2_worker, &batch_snapshot);
           batch_started = product_packet_event_clock_ns ();
           product_packet_batch_counters (vm)->policy_claims++;
           u32 win_n = clib_min (PRODUCT_POLICY_BATCH_SIZE, frame->n_vectors - index);
@@ -2629,7 +2709,7 @@ VLIB_NODE_FN (product_packet_policy_node)
       product_packet_batch_stats_t *stats = product_packet_batch_counters (vm);
       stats->policy_hold_ns += held;
       stats->policy_hold_max_ns = clib_max (stats->policy_hold_max_ns, held);
-      product_policy_snapshot_release (graph, &batch_snapshot);
+      product_policy_snapshot_release_worker (graph, skimg2_worker, &batch_snapshot);
     }
 #endif
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
@@ -3904,8 +3984,8 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
     }
   if (!product_root_dns_adapter_start (vm, generation, graph->owner_count))
     { product_packet_graph_flow_pools_abort (graph); return 0; }
-  ASSERT (__atomic_load_n (&graph->l4_policy_bank_readers[0], __ATOMIC_SEQ_CST) == 0);
-  ASSERT (__atomic_load_n (&graph->l4_policy_bank_readers[1], __ATOMIC_SEQ_CST) == 0);
+  ASSERT (product_policy_bank_readers_total (graph, 0) == 0);
+  ASSERT (product_policy_bank_readers_total (graph, 1) == 0);
   product_policy_domains_clear (graph);
   clib_memset (graph->l4_policy_banks, 0, sizeof (graph->l4_policy_banks));
   __atomic_store_n (&graph->l4_policy_active_bank, 0, __ATOMIC_SEQ_CST);
@@ -5623,6 +5703,10 @@ product_packet_graph_publish_rule_snapshot (
   while (__atomic_load_n (&graph->l4_policy_bank_readers[inactive_bank],
                           __ATOMIC_SEQ_CST) != 0)
     ;
+  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+    while (__atomic_load_n (&graph->policy_workers[w].l4_bank_readers[inactive_bank],
+                            __ATOMIC_SEQ_CST) != 0)
+      ;
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   reuse_begin_ns = product_packet_event_clock_ns ();
 #endif
@@ -8976,8 +9060,8 @@ product_flow_status_cli (vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long) snapshot.identity.generation, (unsigned long long) snapshot.identity.revision,
     (unsigned long long) snapshot.identity.snapshot_hash, snapshot.bank_index, snapshot.sequence,
     (unsigned long long) g->policy_publications, (unsigned long long) g->policy_packet_lock_acquisitions,
-    __atomic_load_n (&g->l4_policy_bank_readers[0], __ATOMIC_SEQ_CST) - (snapshot.bank_index == 0),
-    __atomic_load_n (&g->l4_policy_bank_readers[1], __ATOMIC_SEQ_CST) - (snapshot.bank_index == 1));
+    product_policy_bank_readers_total (g, 0) - (snapshot.bank_index == 0),
+    product_policy_bank_readers_total (g, 1) - (snapshot.bank_index == 1));
   product_policy_snapshot_release (g, &snapshot);
   for (u32 worker = 0; worker < product_packet_graph_worker_count (); worker++)
     {

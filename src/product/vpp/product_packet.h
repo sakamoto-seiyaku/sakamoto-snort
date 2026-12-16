@@ -234,6 +234,7 @@ typedef struct
 {
   const uint8_t *data;
   size_t length;
+  uint32_t wire_length; /* Optional full wire length for bounded GSO prefix (0 = length). */
   uint16_t current_worker;
   uint8_t io_only_worker; /* Dedicated ingress worker at worker_count. */
   uint64_t origin_obligation_id;

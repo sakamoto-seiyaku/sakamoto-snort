@@ -266,30 +266,33 @@ product_owner_assign (const product_worker_layout_t *layout,
 }
 
 static product_packet_result_t
-parse_transport (const uint8_t *packet, size_t packet_length,
-                 size_t transport_offset, product_packet_facts_t *facts)
+parse_transport (const uint8_t *packet, size_t readable_length,
+                 size_t wire_length, size_t transport_offset,
+                 product_packet_facts_t *facts)
 {
   size_t transport_length;
+  size_t readable_transport;
   uint16_t declared_length;
 
-  if (transport_offset > packet_length)
+  if (transport_offset > readable_length || transport_offset > wire_length)
     {
       facts->l4_status = PRODUCT_PACKET_L4_INVALID_OR_UNAVAILABLE;
       return PRODUCT_PACKET_OK;
     }
-  transport_length = packet_length - transport_offset;
+  readable_transport = readable_length - transport_offset;
+  transport_length = wire_length - transport_offset;
   facts->transport_offset = (uint16_t) transport_offset;
   facts->transport_length = (uint16_t) transport_length;
   if (facts->protocol == PRODUCT_IP_PROTOCOL_TCP)
     {
       uint8_t header_length;
-      if (transport_length < 20)
+      if (readable_transport < 20)
         {
           facts->l4_status = PRODUCT_PACKET_L4_INVALID_OR_UNAVAILABLE;
           return PRODUCT_PACKET_OK;
         }
       header_length = (uint8_t) ((packet[transport_offset + 12] >> 4) * 4U);
-      if (header_length < 20 || header_length > transport_length)
+      if (header_length < 20 || header_length > readable_transport)
         {
           facts->l4_status = PRODUCT_PACKET_L4_INVALID_OR_UNAVAILABLE;
           return PRODUCT_PACKET_OK;
@@ -328,7 +331,7 @@ parse_transport (const uint8_t *packet, size_t packet_length,
     }
   else if (facts->protocol == PRODUCT_IP_PROTOCOL_UDP)
     {
-      if (transport_length < 8)
+      if (readable_transport < 8)
         {
           facts->l4_status = PRODUCT_PACKET_L4_INVALID_OR_UNAVAILABLE;
           return PRODUCT_PACKET_OK;
@@ -347,7 +350,7 @@ parse_transport (const uint8_t *packet, size_t packet_length,
   else if ((facts->ip_family == 4 && facts->protocol == 1)
            || (facts->ip_family == 6 && facts->protocol == 58))
     {
-      if (transport_length < 8)
+      if (readable_transport < 8)
         return PRODUCT_PACKET_OK;
       facts->icmp_type = packet[transport_offset];
       facts->icmp_code = packet[transport_offset + 1];
@@ -387,22 +390,22 @@ parse_transport (const uint8_t *packet, size_t packet_length,
 }
 
 static product_packet_result_t
-parse_ipv4 (const uint8_t *packet, size_t length, int gso,
-            product_packet_facts_t *facts)
+parse_ipv4 (const uint8_t *packet, size_t readable_length, size_t wire_length,
+            int gso, product_packet_facts_t *facts)
 {
   size_t header_length;
   uint16_t packet_length;
   uint16_t fragment;
 
-  if (length < 20)
+  if (readable_length < 20)
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   header_length = (size_t) (packet[0] & 0x0fU) * 4U;
   packet_length = read_be16 (packet + 2);
   if (gso && !packet_length)
-    packet_length = (uint16_t) length;
+    packet_length = (uint16_t) wire_length;
   if (header_length < 20 || packet_length < header_length)
     return PRODUCT_PACKET_INVALID_L3;
-  if (header_length > length || packet_length > length)
+  if (header_length > readable_length || packet_length > wire_length)
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   fragment = read_be16 (packet + 6);
   if ((fragment & UINT16_C (0x3fff)) != 0)
@@ -417,21 +420,24 @@ parse_ipv4 (const uint8_t *packet, size_t length, int gso,
   facts->l3_header_length = (uint16_t) header_length;
   facts->packet_length = packet_length;
   facts->l3_status = PRODUCT_PACKET_L3_COMPLETE;
-  return parse_transport (packet, packet_length, header_length, facts);
+  size_t bounded_readable = readable_length < packet_length
+    ? readable_length : (size_t) packet_length;
+  return parse_transport (packet, bounded_readable, packet_length,
+                          header_length, facts);
 }
 
 static product_packet_result_t
-parse_ipv6 (const uint8_t *packet, size_t length, int gso,
-            product_packet_facts_t *facts)
+parse_ipv6 (const uint8_t *packet, size_t readable_length, size_t wire_length,
+            int gso, product_packet_facts_t *facts)
 {
   size_t packet_length;
 
-  if (length < 40)
+  if (readable_length < 40)
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   packet_length = 40U + read_be16 (packet + 4);
   if (gso && packet_length == 40)
-    packet_length = length;
-  if (packet_length > length)
+    packet_length = wire_length;
+  if (packet_length > wire_length)
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   if (packet_length > UINT32_MAX)
     return PRODUCT_PACKET_INVALID_L3;
@@ -443,6 +449,8 @@ parse_ipv6 (const uint8_t *packet, size_t length, int gso,
   facts->l3_header_length = 40;
   facts->packet_length = (uint32_t) packet_length;
   facts->l3_status = PRODUCT_PACKET_L3_COMPLETE;
+  size_t bounded_readable = readable_length < packet_length
+    ? readable_length : packet_length;
   /* Bounded shared extension walk. Addresses always remain the outer IPv6
    * endpoints; Routing/AH contents do not replace policy or owner identity. */
   size_t offset = 40, walked = 0;
@@ -453,12 +461,12 @@ parse_ipv6 (const uint8_t *packet, size_t length, int gso,
       facts->l3_header_length = (uint16_t) offset;
       facts->transport_offset = (uint16_t) offset;
       facts->transport_length = (uint16_t) (packet_length - offset);
-      if (headers == 8 || packet_length - offset < 2)
+      if (headers == 8 || bounded_readable - offset < 2)
         return PRODUCT_PACKET_OK;
       size_t bytes = facts->protocol == 51
         ? ((size_t) packet[offset + 1] + 2) * 4
         : ((size_t) packet[offset + 1] + 1) * 8;
-      if (bytes > packet_length - offset || bytes > 256 - walked)
+      if (bytes > bounded_readable - offset || bytes > 256 - walked)
         return PRODUCT_PACKET_OK;
       facts->protocol = packet[offset];
       offset += bytes;
@@ -466,7 +474,8 @@ parse_ipv6 (const uint8_t *packet, size_t length, int gso,
       headers++;
     }
   facts->l3_header_length = (uint16_t) offset;
-  return parse_transport (packet, packet_length, offset, facts);
+  return parse_transport (packet, bounded_readable, packet_length,
+                          offset, facts);
 }
 
 static product_packet_result_t
@@ -495,24 +504,29 @@ product_packet_parse_ingress (const product_worker_layout_t *layout,
   memset ((uint8_t *) lease + lifecycle, 0, sizeof (*lease) - lifecycle);
   lease->origin_obligation_id = ingress->origin_obligation_id;
   lease->platform = ingress->platform;
-  /* Only a complete Root capture can supply an offload length. Never
-   * promote an IP header's declaration to the number of readable bytes. */
+  /* Only a complete Root capture (or kernel-validated GSO bounded prefix with
+   * NFQA_CAP_LEN) can supply an offload length. Header reads always remain
+   * bounded by ingress->length; wire_length carries the full skb byte count. */
   int gso = ingress->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
     && (ingress->platform.availability & PRODUCT_PLATFORM_ROOT_GSO);
+  size_t wire_length = (gso && ingress->wire_length > ingress->length)
+    ? (size_t) ingress->wire_length : ingress->length;
   lease->facts.is_gso = gso;
-  if (ingress->length == 0 || (gso && ingress->length > UINT16_MAX))
+  if (ingress->length == 0 || (gso && wire_length > UINT16_MAX))
     result = PRODUCT_PACKET_TRUNCATED_ENVELOPE;
   else
     {
       version = ingress->data[0] >> 4;
       if (version == 4)
-        result = parse_ipv4 (ingress->data, ingress->length, gso, &lease->facts);
+        result = parse_ipv4 (ingress->data, ingress->length, wire_length,
+                             gso, &lease->facts);
       else if (version == 6)
-        result = parse_ipv6 (ingress->data, ingress->length, gso, &lease->facts);
+        result = parse_ipv6 (ingress->data, ingress->length, wire_length,
+                             gso, &lease->facts);
       else
         result = PRODUCT_PACKET_UNSUPPORTED_ENVELOPE;
       if (gso && result == PRODUCT_PACKET_OK &&
-          (lease->facts.packet_length != ingress->length ||
+          (lease->facts.packet_length != wire_length ||
            lease->facts.l4_status == PRODUCT_PACKET_L4_UNAVAILABLE))
         result = PRODUCT_PACKET_INVALID_L3;
     }

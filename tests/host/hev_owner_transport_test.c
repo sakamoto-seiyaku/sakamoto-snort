@@ -789,11 +789,25 @@ static void udp_fast_bad_chksum(hev_owner_config_t config, uint16_t port,
   assert(hev_owner_input_copy(owner, v4, 44, &facts, 7) == HEV_OWNER_INPUT_FAILED);
   hev_owner_snapshot_t s = hev_owner_snapshot(owner);
   assert(s.udp_bad_checksum == 1 && !s.udp_fast_pending);
-  /* IPv4 bad IP header checksum -> rejected by udp_fast_ip4_hdr_bad(). */
+  /* IPv4 bad IP header checksum (with UDP checksum 0 so only IPv4 header check can reject). */
+  v4[26] = 0; v4[27] = 0;
   v4[10] ^= 0xff;
   assert(hev_owner_input_copy(owner, v4, 44, &facts, 7) == HEV_OWNER_INPUT_FAILED);
   s = hev_owner_snapshot(owner);
   assert(s.udp_bad_checksum == 2 && !s.udp_fast_pending);
+  /* Restore valid IPv4 header checksum + compute valid non-zero IPv4 UDP checksum -> passes fused path. */
+  v4[10] ^= 0xff;
+  {
+    struct pbuf p = { .payload = v4 + 20, .tot_len = 24, .len = 24 };
+    ip_addr_t src4 = IPADDR4_INIT_BYTES(10, 0, 0, 2);
+    ip_addr_t dst4 = IPADDR4_INIT_BYTES(127, 0, 0, 1);
+    uint16_t u4_ck = ip_chksum_pseudo(&p, 17, 24, &src4, &dst4);
+    if (!u4_ck) u4_ck = 0xffff;
+    memcpy(v4 + 26, &u4_ck, 2);
+  }
+  assert(hev_owner_input_copy(owner, v4, 44, &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+  s = hev_owner_snapshot(owner);
+  assert(s.udp_bad_checksum == 2 && s.udp_fast_pending == 1);
   /* IPv6 UDP packet with non-zero bad checksum -> rejected by fused udp_fast_chksum_copy_bad(). */
   uint8_t v6[80] = {0};
   v6[0] = 0x60; v6[4] = 0; v6[5] = 24; v6[6] = 17; v6[7] = 64;
@@ -802,12 +816,12 @@ static void udp_fast_bad_chksum(hev_owner_config_t config, uint16_t port,
   v6[44] = 0; v6[45] = 24; v6[46] = 0x56; v6[47] = 0x78;
   assert(hev_owner_input_copy(owner, v6, 64, &facts, 7) == HEV_OWNER_INPUT_FAILED);
   s = hev_owner_snapshot(owner);
-  assert(s.udp_bad_checksum == 3 && !s.udp_fast_pending);
-  /* Valid IPv4 + IPv6 non-zero checksums pass fused path and enqueue into udp_fast_pending. */
+  assert(s.udp_bad_checksum == 3 && s.udp_fast_pending == 1);
+  /* Valid IPv4 (csum=0) + IPv6 (non-zero csum) pass and enqueue into udp_fast_pending. */
   queue_payload(owner, 0, port, 3, 16);
   queue_payload(owner, 1, port6, 4, 16);
   s = hev_owner_snapshot(owner);
-  assert(s.udp_bad_checksum == 3 && s.udp_fast_pending == 2);
+  assert(s.udp_bad_checksum == 3 && s.udp_fast_pending == 3);
   hev_owner_quiesce(owner);
   step(owner);
   assert(!hev_owner_destroy(owner));

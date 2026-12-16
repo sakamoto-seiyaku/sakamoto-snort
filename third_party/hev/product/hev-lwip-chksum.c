@@ -186,7 +186,7 @@ uint16_t sakamoto_lwip_chksum(const void *dataptr, int len)
 
 uint16_t sakamoto_lwip_chksum_copy(void *dst, const void *src, uint16_t len)
 {
-  if (!dst) return checksum(NULL, src, len, 0);
+  if (!dst) return sakamoto_lwip_chksum(src, len);
   return checksum(dst, src, len, 1);
 }
 #endif

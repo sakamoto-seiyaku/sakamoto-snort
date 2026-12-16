@@ -131,6 +131,8 @@ static int fail_id=-1, unknown_write_id=-1, wrong_length_id=-1;
 static u32 sent_order[256], sent_count;
 static u32 call_messages[64], datagram_messages[64], datagram_count;
 static u32 expected_marks[256],wire_lengths[256];
+static u32 batch_verdict_calls, batch_verdict_last_id, batch_verdict_last_verdict;
+static int batch_eopnotsupp;
 /* One guard element catches writes beyond the selected 64-packet window. */
 #define FIXTURE_WINDOW 64U
 static product_packet_completion_frame_t completions[FIXTURE_WINDOW + 1];
@@ -183,6 +185,29 @@ static ssize_t fixture_sendto(int fd,const void *bytes,size_t length,int flags,
   const struct sockaddr *address,socklen_t address_length) {
   destination(address,address_length);
   assert(length && length <= PRODUCT_PACKET_BATCH_SIZE*40 && length%NLMSG_ALIGNTO==0);
+  {
+    const struct nlmsghdr *first = bytes;
+    if (length == 32 && first->nlmsg_len == 32
+        && first->nlmsg_type == ((NFNL_SUBSYS_QUEUE<<8) | NFQNL_MSG_VERDICT_BATCH)) {
+      assert(first->nlmsg_flags == NLM_F_REQUEST && !first->nlmsg_pid);
+      const struct nfgenmsg *gen = NLMSG_DATA(first);
+      assert(gen->nfgen_family == AF_UNSPEC && gen->version == NFNETLINK_V0);
+      assert(ntohs(gen->res_id) == (u32)fd);
+      const struct nfattr *attr = (const void*)((const char*)gen + NLMSG_ALIGN(sizeof(*gen)));
+      assert(NFA_TYPE(attr) == NFQA_VERDICT_HDR && attr->nfa_len == 12);
+      const struct nfqnl_msg_verdict_hdr *hdr = NFA_DATA(attr);
+      batch_verdict_calls++;
+      batch_verdict_last_id = ntohl(hdr->id);
+      batch_verdict_last_verdict = ntohl(hdr->verdict);
+      assert(first->nlmsg_seq == batch_verdict_last_id);
+      if (batch_eopnotsupp) { errno = EOPNOTSUPP; return -1; }
+      if (flags) { errno = EOPNOTSUPP; return -1; }
+      for (u32 id = 0; id <= batch_verdict_last_id && id < 256; ++id)
+        if (!returns[id] && !attempts[id])
+          { attempts[id]++; verdicts[id] = batch_verdict_last_verdict; }
+      return (ssize_t)length;
+    }
+  }
   int remaining=(int)length, failed=0, bad_write=0, short_write=0;
   u32 count=0,decoded_bytes=0;
   for (const struct nlmsghdr *nlh=bytes; NLMSG_OK(nlh,remaining);
@@ -272,6 +297,7 @@ static void reset(u32 n) {
   memset(call_messages,0,sizeof(call_messages));
   memset(datagram_messages,0,sizeof(datagram_messages));
   sendto_calls=sendmmsg_calls=datagram_count=0; write_fault_errno=EFAULT;
+  batch_verdict_calls=batch_verdict_last_id=batch_verdict_last_verdict=0; batch_eopnotsupp=0;
   partial_id=fail_id=unknown_write_id=wrong_length_id=-1;
   replacement_active=0;
   admission_observations=0;
@@ -745,6 +771,79 @@ static void transparent_tcp_marks(void) {
   }
 }
 
+static void verdict_batch_fast_path(void) {
+#if SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE == 3
+  /* 1. Contiguous homogeneous window matching pending_count & last_packet_id -> single 32B VERDICT_BATCH. */
+  reset(8);
+  product_root_nfqueue_lane_t *lane = &product_root_nfqueue_main.lanes[0];
+  for (u32 i = 0; i < 8; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 7;
+  run(8);
+  assert(batch_verdict_calls == 1 && batch_verdict_last_id == 7 && batch_verdict_last_verdict == NF_ACCEPT);
+  assert(lane->graph_verdict_batch_calls == 1 && lane->graph_verdict_batch_messages == 8);
+  assert(lane->graph_packed_calls == 0 && !lane->pending_count);
+  /* 2. Mixed ACCEPT/DROP -> falls back to per-ID packed NFQNL_MSG_VERDICT. */
+  reset(8);
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 7;
+  run(8);
+  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1);
+  /* 3. Pending count > window count (other packets still in-flight) -> falls back to per-ID. */
+  reset(8);
+  for (u32 i = 0; i < 8; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 7;
+  lane->pending_count = 9;
+  run(8);
+  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1);
+  /* 4. Non-contiguous / out-of-order IDs -> falls back to per-ID. */
+  reset(8);
+  for (u32 i = 0; i < 8; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 7;
+  {
+    product_packet_completion_frame_t tmp = completions[6];
+    completions[6] = completions[7]; completions[7] = tmp;
+    u32 idx_tmp = indices[6]; indices[6] = indices[7]; indices[7] = idx_tmp;
+  }
+  run(8);
+  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1);
+  /* 5. Prior recv_enobufs -> falls back to per-ID. */
+  reset(8);
+  for (u32 i = 0; i < 8; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 7;
+  lane->recv_enobufs = 1;
+  run(8);
+  assert(batch_verdict_calls == 0 && lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1);
+  /* 6. Kernel EOPNOTSUPP -> disables verdict_batch_enabled and immediately falls back to packed per-ID. */
+  reset(8);
+  for (u32 i = 0; i < 8; ++i) {
+    completions[i].terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+    lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_PASS_ADAPTER;
+  }
+  lane->verdict_batch_enabled = 1;
+  lane->last_packet_id = 7;
+  batch_eopnotsupp = 1;
+  run(8);
+  assert(batch_verdict_calls == 1 && !lane->verdict_batch_enabled);
+  assert(lane->graph_verdict_batch_calls == 0 && lane->graph_packed_calls == 1 && lane->graph_packed_sent == 8);
+#endif
+}
+
 int main(void) {
   transparent_tcp_marks();
   pre_core_verdict_results();
@@ -752,6 +851,7 @@ int main(void) {
   full_window_boundaries();
   control_envelopes();
   diagnostic_guard_expiry();
+  verdict_batch_fast_path();
   printf("NFQUEUE independent verdict window mode=%u: PASS\n",SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE);
 }
 '''

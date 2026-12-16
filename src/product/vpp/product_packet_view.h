@@ -11,7 +11,8 @@
 typedef struct
 {
   const uint8_t *data;
-  uint32_t length;
+  uint32_t length;      /* Readable captured bytes at data. */
+  uint32_t wire_length; /* Full wire IP packet length (>= length for bounded GSO). */
 } product_packet_view_t;
 
 _Static_assert (sizeof (product_packet_view_t) <= sizeof (((vlib_buffer_t *) 0)->pre_data),
@@ -24,11 +25,16 @@ product_packet_view (const vlib_buffer_t *buffer,
   product_packet_view_t view;
   if (platform->provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
       && (platform->availability & PRODUCT_PLATFORM_ROOT_STAGED))
-    memcpy (&view, buffer->pre_data, sizeof (view));
+    {
+      memcpy (&view, buffer->pre_data, sizeof (view));
+      if (!view.wire_length)
+        view.wire_length = view.length;
+    }
   else
     {
       view.data = vlib_buffer_get_current ((vlib_buffer_t *) buffer);
       view.length = buffer->current_length;
+      view.wire_length = buffer->current_length;
     }
   return view;
 }

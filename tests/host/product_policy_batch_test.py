@@ -59,8 +59,14 @@ def anonymous_enum(source, member):
     return source[start:source.index(";", end) + 1] + "\n"
 
 
-snapshot_functions = "".join(function(GRAPH, name, "static void") for name in (
-    "product_policy_snapshot_acquire", "product_policy_snapshot_release"))
+snapshot_functions = (
+    "".join(function(GRAPH, name, "static inline void") for name in (
+        "product_policy_snapshot_acquire_slot",
+        "product_policy_snapshot_acquire_worker",
+        "product_policy_snapshot_release_worker"))
+    + "".join(function(GRAPH, name, "static void") for name in (
+        "product_policy_snapshot_acquire",
+        "product_policy_snapshot_release")))
 publisher = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_policy_writer_lock", "static void"),
     ("product_packet_graph_policy_writer_unlock", "static void"),

@@ -268,6 +268,7 @@ product_admit_prepare_window (vlib_main_t *vm, vlib_buffer_t **buffers,
         }
       ingress->data = view.data;
       ingress->length = view.length;
+      ingress->wire_length = view.wire_length;
       ingress->origin_obligation_id = item->metadata.origin_obligation_id;
       item->result = product_packet_admit (layout, ingress, &item->lease);
       item->ordinary = 1;

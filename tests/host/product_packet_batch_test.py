@@ -395,6 +395,8 @@ static void product_policy_frame_flush(product_packet_graph_main_t *g, product_p
 }
 #define product_policy_snapshot_acquire(g,s) (*(s)=1)
 #define product_policy_snapshot_release(g,s) assert(*(s)==1)
+#define product_policy_snapshot_acquire_worker(g,w,s) ((void)(w), product_policy_snapshot_acquire((g),(s)))
+#define product_policy_snapshot_release_worker(g,w,s) ((void)(w), product_policy_snapshot_release((g),(s)))
 #define SK_WAVE_MAX_PACKETS 64U
 #define SK_FLOW_SLOT_MISS UINT32_MAX
 typedef void product_flow_runtime_t;
@@ -1567,7 +1569,7 @@ static void staged_tcp_roundtrip(void) {
   wire[40]=0x9c;wire[41]=0x40;wire[42]=1;wire[43]=187;
   wire[52]=0x50;wire[53]=16;wire[sizeof(wire)-1]=0x7d;
   memcpy(b->data,wire,sizeof(b->data));b->current_length=sizeof(b->data);
-  product_packet_view_t view={wire,sizeof(wire)};
+  product_packet_view_t view={wire,sizeof(wire),sizeof(wire)};
   memcpy(b->pre_data,&view,sizeof(view));
   product_platform_packet_facts_t platform={
     .availability=PRODUCT_PLATFORM_ROOT_STAGED|PRODUCT_PLATFORM_ROOT_GSO|PRODUCT_PLATFORM_ROOT_CSUM_NOT_READY,

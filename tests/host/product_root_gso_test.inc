@@ -115,12 +115,13 @@ gso_receive(void)
           assert(!!(platform->availability & PRODUCT_PLATFORM_ROOT_GSO)==!!i);
           vlib_buffer_t *b=&buffers[captured[i].buffer_index];
           product_packet_view_t view=product_packet_view(b,platform);
-          assert(!b->current_data && b->current_length==(i?2048:1500));
-          assert(view.length==lengths[i] && !memcmp(b->data,view.data,b->current_length));
+          assert(!b->current_data && b->current_length==128);
+          assert(platform->availability & PRODUCT_PLATFORM_ROOT_STAGED);
+          assert(view.length==lengths[i] && view.wire_length==lengths[i] && !memcmp(b->data,view.data,b->current_length));
           const u8 *payload=product_packet_slice(b,platform,header,view.length-header);
           assert(payload && payload[view.length-header-1]==73+i);
           assert(!product_packet_slice(b,platform,header,view.length-header+1));
-          product_packet_ingress_t in={.data=view.data,.length=view.length,
+          product_packet_ingress_t in={.data=view.data,.length=view.length,.wire_length=view.wire_length,
             .platform=*platform,.origin_obligation_id=captured[i].obligation.token};
           product_worker_layout_t layout={.worker_count=1};
           product_packet_lease_t lease;
@@ -133,7 +134,7 @@ gso_receive(void)
           tcp.tcp_sequence=501;tcp.tcp_acknowledgment=seq;
           assert(product_tcp_update(&state,&tcp,2).update==PRODUCT_CT_UPDATE_VALID);
           if(i && !zero) {
-            in.data=b->data;in.length=b->current_length;
+            in.data=b->data;in.length=b->current_length;in.wire_length=b->current_length;
             assert(product_packet_admit(&layout,&in,&lease)==PRODUCT_PACKET_TRUNCATED_ENVELOPE);
           }
         }
@@ -151,6 +152,97 @@ gso_receive(void)
         assert(!product_root_nfqueue_main.graph_submit_fail_opens);
         assert(!munmap(lane->staging,PRODUCT_ROOT_NFQUEUE_ARENA_BYTES));
       }
+  /* Bounded GSO copy_range=4096 with 8 KiB L2-resident slots: full wire_length
+   * preserved via NFQA_CAP_LEN while readable bytes stay strictly <= 4096, and
+   * non-GSO or DNS port-53 truncation remains fail-closed. */
+  for (unsigned family=4;family<=6;family+=2)
+    {
+      reset(8,0,0,0);
+      lane->fd = file.file_descriptor = fd[1];
+      lane->read_budget = 4;
+      lane->copy_range = PRODUCT_ROOT_NFQUEUE_DEFAULT_COPY_RANGE;
+      lane->staging_slot_bytes = PRODUCT_ROOT_NFQUEUE_BOUNDED_SLOT_BYTES;
+      lane->staging_arena_bytes = (size_t)PRODUCT_ROOT_RECEIVE_MAX_TOTAL * lane->staging_slot_bytes;
+      lane->staging = mmap(NULL,lane->staging_arena_bytes,
+        PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      assert(lane->staging != MAP_FAILED);
+      unsigned header = family == 4 ? 40 : 60;
+      u32 wire_len = 65212;
+      /* Send bounded 4096B GSO capture with NFQA_CAP_LEN=65212, IP length=0 (GSO). */
+      static u8 wire[PRODUCT_ROOT_NFQUEUE_BOUNDED_SLOT_BYTES];
+      static u8 ip[4096];
+      memset(ip, 0, sizeof(ip));
+      unsigned at = family == 4 ? 20 : 40;
+      ip[0] = family == 4 ? 0x45 : 0x60;
+      ip[family == 4 ? 9 : 6] = 6;
+      ip[at] = 0x9c; ip[at+1] = 0x40; ip[at+2] = 1; ip[at+3] = 187;
+      ip[at+12] = 0x50; ip[at+13] = 16; ip[at+14] = ip[at+15] = 255;
+      u32 vseq = htonl(101), vack = htonl(501);
+      memcpy(ip + at + 4, &vseq, 4); memcpy(ip + at + 8, &vack, 4);
+      memset(ip + at + 20, 0x5a, sizeof(ip) - at - 20);
+      struct nlmsghdr *nlh = (void *)wire;
+      nlh->nlmsg_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET;
+      struct nfgenmsg *nfgen = NLMSG_DATA(nlh);
+      nfgen->res_id = htons(176);
+      u32 offset = NLMSG_LENGTH(sizeof(*nfgen));
+      struct nfqnl_msg_packet_hdr hdr = {.packet_id=htonl(201), .hook=NF_INET_LOCAL_OUT};
+      offset = add_attr(wire,offset,NFQA_PACKET_HDR,&hdr,sizeof(hdr),sizeof(hdr));
+      u32 val = htonl(NFQA_SKB_CSUMNOTREADY | NFQA_SKB_GSO);
+      offset = add_attr(wire,offset,NFQA_SKB_INFO,&val,4,4);
+      val = htonl(wire_len);
+      offset = add_attr(wire,offset,NFQA_CAP_LEN,&val,4,4);
+      offset = add_attr(wire,offset,NFQA_PAYLOAD,ip,sizeof(ip),sizeof(ip));
+      nlh->nlmsg_len = offset;
+      assert(send(fd[0],wire,nlh->nlmsg_len,0) == nlh->nlmsg_len);
+      assert(!product_root_nfqueue_read_ready(&file));
+      assert(queued == 1 && !verdict_count && lane->gso_packets == 1);
+      assert(lane->gso_bytes == wire_len && lane->gso_max_payload == wire_len);
+      assert(lane->gso_bounded_prefix == 1);
+      const product_platform_packet_facts_t *platform = &captured[0].platform;
+      vlib_buffer_t *b = &buffers[captured[0].buffer_index];
+      product_packet_view_t view = product_packet_view(b, platform);
+      assert(b->current_length == 128);
+      assert(view.length == 4096 && view.wire_length == wire_len);
+      assert(product_packet_slice(b, platform, header, 4096 - header) != NULL);
+      assert(product_packet_slice(b, platform, header, 4096 - header + 1) == NULL);
+      product_packet_ingress_t in = {.data=view.data,.length=view.length,.wire_length=view.wire_length,
+        .platform=*platform,.origin_obligation_id=captured[0].obligation.token};
+      product_worker_layout_t layout = {.worker_count=1};
+      product_packet_lease_t lease;
+      assert(product_packet_admit(&layout, &in, &lease) == PRODUCT_PACKET_OK);
+      assert(lease.facts.packet_length == wire_len && lease.facts.destination_port == 443);
+      assert(lease.facts.transport_length == wire_len - header + 20 && lease.facts.is_gso == 1);
+      release_queued();
+      /* GSO truncated port-53 DNS MUST be rejected fail-closed. */
+      ip[at+2] = 0; ip[at+3] = 53;
+      hdr.packet_id = htonl(73);
+      offset = NLMSG_LENGTH(sizeof(*nfgen));
+      offset = add_attr(wire,offset,NFQA_PACKET_HDR,&hdr,sizeof(hdr),sizeof(hdr));
+      val = htonl(NFQA_SKB_CSUMNOTREADY | NFQA_SKB_GSO);
+      offset = add_attr(wire,offset,NFQA_SKB_INFO,&val,4,4);
+      val = htonl(wire_len);
+      offset = add_attr(wire,offset,NFQA_CAP_LEN,&val,4,4);
+      offset = add_attr(wire,offset,NFQA_PAYLOAD,ip,sizeof(ip),sizeof(ip));
+      nlh->nlmsg_len = offset;
+      assert(send(fd[0],wire,nlh->nlmsg_len,0) == nlh->nlmsg_len);
+      assert(!product_root_nfqueue_read_ready(&file));
+      assert(verdict_count == 1 && last_verdict == NF_DROP && lane->ingress_envelope_rejected == 1);
+      /* Non-GSO truncated capture MUST still be rejected fail-closed. */
+      ip[at+2] = 1; ip[at+3] = 187;
+      hdr.packet_id = htonl(73);
+      offset = NLMSG_LENGTH(sizeof(*nfgen));
+      offset = add_attr(wire,offset,NFQA_PACKET_HDR,&hdr,sizeof(hdr),sizeof(hdr));
+      val = htonl(NFQA_SKB_CSUMNOTREADY);
+      offset = add_attr(wire,offset,NFQA_SKB_INFO,&val,4,4);
+      val = htonl(wire_len);
+      offset = add_attr(wire,offset,NFQA_CAP_LEN,&val,4,4);
+      offset = add_attr(wire,offset,NFQA_PAYLOAD,ip,sizeof(ip),sizeof(ip));
+      nlh->nlmsg_len = offset;
+      assert(send(fd[0],wire,nlh->nlmsg_len,0) == nlh->nlmsg_len);
+      assert(!product_root_nfqueue_read_ready(&file));
+      assert(verdict_count == 2 && last_verdict == NF_DROP && lane->ingress_envelope_rejected == 2);
+      assert(!munmap(lane->staging,lane->staging_arena_bytes));
+    }
   close(fd[0]);close(fd[1]);
-  puts("Root recvmmsg: GSO4/6, checksum offload, zero lengths, delayed loans, CT/FIN, truncation PASS");
+  puts("Root recvmmsg: GSO4/6, bounded copy_range=4096, checksum offload, zero lengths, delayed loans, CT/FIN, truncation PASS");
 }
