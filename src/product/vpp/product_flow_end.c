@@ -187,7 +187,13 @@ buffers_freed (vlib_main_t *vm, u8 pool_index, u32 *buffers, u32 count)
       trace_signal (vm, "free_callback", ~0, buffers[i], &metadata, entry);
       product_flow_entry_t expired_snapshot;
       int report_expiry = entry->deadline_us && entry->end_reason == PRODUCT_FLOW_END_EXPIRED;
-      if (report_expiry) expired_snapshot = *entry;
+      if (report_expiry)
+        {
+          expired_snapshot = *entry;
+          expired_snapshot.recog = NULL;
+          expired_snapshot.cold = NULL;
+          expired_snapshot.http_state = NULL;
+        }
       ((u8 *) b->opaque2)[PRODUCT_FLOW_END_DISCRIMINANT_OFFSET] &=
         ~PRODUCT_FLOW_END_DISCRIMINANT;
       if (PREDICT_FALSE (product_flow_runtime_release_end (

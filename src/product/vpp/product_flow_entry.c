@@ -37,6 +37,7 @@ typedef struct {
   uint32_t next;
 } flow_slot_t;
 
+_Static_assert (offsetof (flow_slot_t, entry) == 0, "Flow slot entry must sit at offset 0");
 _Static_assert (sizeof (flow_slot_t) == 320, "Flow slot must be 5 cache lines (64B aligned)");
 _Static_assert (_Alignof (flow_slot_t) == 64, "Flow slot must be cache-line aligned");
 

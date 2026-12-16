@@ -287,12 +287,14 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
       entry->http.has_denied = snap->has_denied;
       entry->http.identify_done = 0U;
       entry->http.prefix_length = snap->prefix_length;
-      product_flow_recog_t *recog = product_flow_recog_acquire (entry);
-      memcpy (recog->http_prefix, snap->http_prefix, sizeof (recog->http_prefix));
-      recog->http_prefix_next = snap->http_prefix_next;
       entry->names_revision = snap->names_revision;
-      if (!snap->had_non_http_cold)
-        recog->sni = snap->sni;
+      if (entry->recog)
+        {
+          memcpy (entry->recog->http_prefix, snap->http_prefix, sizeof (entry->recog->http_prefix));
+          entry->recog->http_prefix_next = snap->http_prefix_next;
+          if (!snap->had_non_http_cold)
+            entry->recog->sni = snap->sni;
+        }
       product_flow_runtime_features_changed (pool, slot);
       return PRODUCT_FLOW_ENTRY_STATUS_OK;
     }

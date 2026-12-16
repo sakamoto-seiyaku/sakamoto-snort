@@ -298,12 +298,12 @@ product_flow_entry_status_t product_flow_entry_identify (
       || facts->source_port != (source_is_a ? entry->key.transport.ports.a : entry->key.transport.ports.b)
       || facts->destination_port != (source_is_a ? entry->key.transport.ports.b : entry->key.transport.ports.a))
     return PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET;
+  if (entry->http.identify_done)
+    return PRODUCT_FLOW_ENTRY_STATUS_OK;
   /* A pure ACK without a pending Hello or request batch has no feature
    * work. Keep the full tuple and length validation above this fast path. */
   if (!length && facts->protocol == 6 && !(facts->tcp_flags & 2) &&
       (!entry->recog || !entry->recog->sni.deadline_us) && !product_flow_direct_target (entry))
-    return PRODUCT_FLOW_ENTRY_STATUS_OK;
-  if (entry->http.identify_done)
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   if (recognition_finished (entry)) {
     if (product_flow_entry_identify_complete_slow (entry))

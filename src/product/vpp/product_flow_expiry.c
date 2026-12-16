@@ -149,6 +149,8 @@ matches (const expiry_owner_t *owner, const product_flow_entry_t *entry)
       entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_UDP &&
       (entry->key.transport.ports.a == owner->port ||
        entry->key.transport.ports.b == owner->port);
+  if (entry->timeout_class != PRODUCT_CT_TIMEOUT_NONE)
+    return 1;
   return (entry->key.kind == PRODUCT_OWNER_KEY_L4_PORTS &&
           (entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_UDP ||
            entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_TCP)) ||

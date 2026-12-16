@@ -628,7 +628,7 @@ int main(void) {
 
     /* Neon P1-2: Existing established TCP flow receiving partial TLS ClientHello (triggers SNI
      * reassembly with 5s sni.deadline_us and allocates non-HTTP entry->cold) then hitting SCOPE
-     * DROP MUST release entry->cold, restore entry->sni, reschedule pool->heap BEFORE restoring
+     * DROP MUST release entry->cold, restore entry->recog->sni, reschedule pool->heap BEFORE restoring
      * TCP state, and NOT prematurely expire 5s later in product_flow_runtime_run_due! */
     {
       product_packet_facts_t tf = facts(4, 6, 443);
@@ -904,6 +904,119 @@ int main(void) {
         assert(product_flow_entry_identify(rpool, ro.slot, 88, ro.entry->incarnation, &rf, rpay, sizeof(rpay)) == 0);
         assert(ro.entry->recog == first_recog);
         assert(product_flow_lpi(ro.entry)->attempts == 1 && product_flow_lpi(ro.entry)->stop_reason == 0);
+        product_flow_runtime_destroy(rpool);
+        rpool = NULL;
+
+        /* P2-4(1..5): recog==NULL early close, pure TCP ACK, run_due expiry,
+         * HTTP snapshot capture/restore with recog==NULL & post-identify recog,
+         * and full-capacity flush + full-capacity re-acquire without abort(). */
+        assert(product_flow_runtime_create(&rpool, 0, 1, 89, 2) == 0);
+        r_ended = 0;
+        assert(product_flow_runtime_set_end_callback(rpool, record_any_end, &r_ended) == 0);
+
+        /* (1) Early close on recog == NULL publishes FLOW_END & recycles cleanly */
+        product_flow_entry_packet_t ep = {
+          .facts = &rf, .policy = { 89, 1, 9 }, .uid = 17,
+          .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+          .packet_bytes = rf.packet_length, .timestamp = 1000
+        };
+        assert(product_flow_entry_observe(rpool, &ra, &ep, 0, &ro) == 0 && ro.created);
+        assert(ro.entry->recog == NULL);
+        uint64_t einc = ro.entry->incarnation;
+        assert(product_flow_runtime_close(rpool, ro.slot, 89, einc, PRODUCT_FLOW_END_CLOSED) == 0);
+        assert(r_ended == einc);
+        assert(product_flow_sni(ro.entry)->stop == PRODUCT_SNI_FLOW_END);
+        assert(product_flow_lpi(ro.entry)->stop_reason == PRODUCT_LPI_STOP_FLOW_END);
+        assert(product_flow_runtime_release_end(rpool, ro.slot, 89, einc, PRODUCT_FLOW_END_CLOSED) == 0);
+
+        /* (2) Pure TCP ACK identify while recog == NULL keeps entry->recog == NULL
+         * (4) HTTP snapshot capture + restore while recog == NULL keeps entry->recog == NULL;
+         *     capture while recog == NULL + identify acquiring recog + restore zeroes sni/prefix */
+        product_packet_facts_t tf0 = facts(4, 6, 443);
+        tf0.source_port = 52101;
+        tf0.tcp_flags = 0x10; /* pure ACK */
+        tf0.transport_length = 20; tf0.l4_header_length = 20; tf0.packet_length = 40;
+        product_owner_assignment_t ta0;
+        assert(product_owner_assign(&single_layout, &tf0, &ta0) == PRODUCT_PACKET_OK);
+        product_flow_entry_packet_t tp0 = {
+          .facts = &tf0, .policy = { 89, 1, 9 }, .uid = 17,
+          .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+          .packet_bytes = 40, .timestamp = 2000
+        };
+        assert(product_flow_entry_observe(rpool, &ta0, &tp0, 0, &ro) == 0 && ro.created);
+        assert(ro.entry->recog == NULL);
+        assert(product_flow_entry_identify(rpool, ro.slot, 89, ro.entry->incarnation, &tf0, NULL, 0) == 0);
+        assert(ro.entry->recog == NULL);
+        product_flow_http_snapshot_t *rsnap = calloc(1, sizeof(*rsnap));
+        assert(rsnap != NULL);
+        product_flow_http_snapshot_capture(ro.entry, rsnap);
+        assert(rsnap->valid);
+        assert(product_flow_http_snapshot_restore(rpool, ro.slot, 89, ro.entry->incarnation, rsnap) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        assert(ro.entry->recog == NULL);
+        /* Now identify with TLS-like payload so recog is acquired, then rollback to pre-recog snap */
+        static const uint8_t partial_tls[16] = { 0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c, 0x03, 0x03, 1, 2, 3, 4, 5 };
+        tf0.transport_length = 20 + sizeof(partial_tls); tf0.packet_length = 20 + tf0.transport_length;
+        assert(product_flow_entry_identify(rpool, ro.slot, 89, ro.entry->incarnation, &tf0, partial_tls, sizeof(partial_tls)) == 0);
+        assert(ro.entry->recog != NULL && product_flow_sni(ro.entry)->deadline_us != 0);
+        assert(product_flow_http_snapshot_restore(rpool, ro.slot, 89, ro.entry->incarnation, rsnap) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+        assert(ro.entry->recog != NULL && product_flow_sni(ro.entry)->deadline_us == 0 && product_flow_sni(ro.entry)->stop == 0);
+        free(rsnap);
+
+        /* (3) run_due expires a flow whose entry->recog == NULL */
+        product_packet_facts_t uf2 = uf;
+        uf2.source_port = 52202; uf2.destination_port = 5353;
+        uf2.transport_length = 8 + 4; uf2.packet_length = 20 + 8 + 4;
+        product_owner_assignment_t ua2;
+        assert(product_owner_assign(&single_layout, &uf2, &ua2) == PRODUCT_PACKET_OK);
+        product_flow_entry_packet_t up2 = {
+          .facts = &uf2, .policy = { 89, 1, 9 }, .uid = 17,
+          .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+          .packet_bytes = uf2.packet_length, .timestamp = 3000
+        };
+        product_flow_entry_observation_t uo2;
+        assert(product_flow_entry_observe(rpool, &ua2, &up2, 0, &uo2) == 0 && uo2.created);
+        assert(uo2.entry->recog == NULL);
+        assert(product_flow_runtime_set_deadline(rpool, uo2.slot, 89, uo2.entry->incarnation,
+                                                 5000, uo2.tracker.timeout) == 0);
+        uint32_t closed_due = 0;
+        assert(product_flow_runtime_run_due(rpool, 6000, 4, &closed_due) == 0 && closed_due == 1);
+        assert(uo2.entry->end_reason == PRODUCT_FLOW_END_EXPIRED);
+        assert(product_flow_runtime_release_end(rpool, uo2.slot, 89, uo2.entry->incarnation,
+                                                PRODUCT_FLOW_END_EXPIRED) == 0);
+
+        /* (5) Full-capacity recog fill -> flush() -> full-capacity re-acquire without abort() */
+        assert(product_flow_runtime_flush(rpool) == 0);
+        for (uint16_t k = 0; k < 2; ++k) {
+          product_packet_facts_t kf = uf;
+          kf.source_port = (uint16_t)(53000 + k); kf.destination_port = 443;
+          kf.transport_length = 8 + 4; kf.packet_length = 20 + 8 + 4;
+          product_owner_assignment_t ka;
+          assert(product_owner_assign(&single_layout, &kf, &ka) == PRODUCT_PACKET_OK);
+          product_flow_entry_packet_t kp = {
+            .facts = &kf, .policy = { 89, 1, 9 }, .uid = 17,
+            .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+            .packet_bytes = kf.packet_length, .timestamp = 10000 + k
+          };
+          assert(product_flow_entry_observe(rpool, &ka, &kp, 0, &ro) == 0 && ro.created);
+          assert(product_flow_entry_identify(rpool, ro.slot, 89, ro.entry->incarnation, &kf, rpay, sizeof(rpay)) == 0);
+          assert(ro.entry->recog != NULL);
+        }
+        assert(product_flow_runtime_flush(rpool) == 0);
+        for (uint16_t k = 0; k < 2; ++k) {
+          product_packet_facts_t kf = uf;
+          kf.source_port = (uint16_t)(53100 + k); kf.destination_port = 443;
+          kf.transport_length = 8 + 4; kf.packet_length = 20 + 8 + 4;
+          product_owner_assignment_t ka;
+          assert(product_owner_assign(&single_layout, &kf, &ka) == PRODUCT_PACKET_OK);
+          product_flow_entry_packet_t kp = {
+            .facts = &kf, .policy = { 89, 1, 9 }, .uid = 17,
+            .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+            .packet_bytes = kf.packet_length, .timestamp = 20000 + k
+          };
+          assert(product_flow_entry_observe(rpool, &ka, &kp, 0, &ro) == 0 && ro.created);
+          assert(product_flow_entry_identify(rpool, ro.slot, 89, ro.entry->incarnation, &kf, rpay, sizeof(rpay)) == 0);
+          assert(ro.entry->recog != NULL);
+        }
         product_flow_runtime_destroy(rpool);
       }
       product_flow_runtime_destroy(cpool);
