@@ -130,6 +130,7 @@ OPTIONAL_ROWS = {
     "flow_stack.feedback": "broker_drains credit_wakes",
     "tun.capture_alloc": "calls buffers unused",
     "flow_stack.scheduler_io": "polls events",
+    "flow_stack.direct_auth": "hits fallbacks",
 }
 EXTRA = set("""
     tcp_credit_waits tcp_credit_wakes tcp_wait_sndbuf_zero_ns tcp_wait_ring_full_ns
@@ -580,9 +581,11 @@ def measure(folder, index):
         require(d["flow_stack.udp_send.datagrams"] >= row["delivered_packets"],
                 "peer UDP delivery exceeds HEV sends")
     if name.startswith("idle-burst"):
-        require(d["flow_stack.status.broker_requests"] >= 16, "missing cold authorizations")
+        cold_auths = d["flow_stack.status.broker_requests"] + d.get("flow_stack.direct_auth.hits", 0)
+        require(cold_auths >= 16, "missing cold authorizations")
     if name.startswith("warm-"):
-        require(d["flow_stack.status.broker_requests"] == 0, "warm burst opened a new socket")
+        cold_auths = d["flow_stack.status.broker_requests"] + d.get("flow_stack.direct_auth.hits", 0)
+        require(cold_auths == 0, "warm burst opened a new socket")
     row.update(matching_flows=flows, drop_rate=d["runtime_drops"] / d["captured"],
                credit_rate=d["no_credit"] / d["return_packets"] if d["return_packets"] else None,
                vpp_s_gib=cpu["vpp"] * (1 << 30) / row["delivered_bytes"])

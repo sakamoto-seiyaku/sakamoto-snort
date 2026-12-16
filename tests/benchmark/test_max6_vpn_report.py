@@ -270,6 +270,16 @@ PORT_END
         self.assertEqual(report.flow_progress("", raw, dict(client, dst_port_span=8), 27993),
                          (1, {"9/7": 2}))
 
+    def test_direct_auth_counts_as_cold_authorization(self):
+        base = cli(n=1, value=10)
+        before = base + "\nflow_stack.direct_auth owner=0 enabled=1 mode=1 epoch=1 hits=0 fallbacks=0 latched=0"
+        after_cold = base + "\nflow_stack.direct_auth owner=0 enabled=1 mode=1 epoch=1 hits=16 fallbacks=0 latched=0"
+        d_cold = report.counter_delta(before, after_cold, 1)
+        self.assertEqual(d_cold.get("flow_stack.direct_auth.hits"), 16)
+        self.assertEqual(d_cold.get("flow_stack.direct_auth.fallbacks"), 0)
+        d_warm = report.counter_delta(after_cold, after_cold, 1)
+        self.assertEqual(d_warm.get("flow_stack.direct_auth.hits"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
