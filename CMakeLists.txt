@@ -517,6 +517,9 @@ add_test(NAME sakamoto-product-observation-frame-test
 add_test(NAME sakamoto-product-consumer-terminal-test
   COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1
     python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_consumer_terminal_test.py")
+add_test(NAME sakamoto-product-flow-pools-lifecycle-test
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1
+    python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_flow_pools_lifecycle_test.py")
 
 add_executable(sakamoto-product-flow-slab-test tests/host/product_flow_slab_test.c)
 target_link_libraries(sakamoto-product-flow-slab-test PRIVATE sakamoto_product_flow_entry)
