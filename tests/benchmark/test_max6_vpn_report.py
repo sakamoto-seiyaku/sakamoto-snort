@@ -285,6 +285,11 @@ PORT_END
         self.assertEqual(m5_cold.get("flow_stack.direct_auth.fallbacks"), 0)
         m5_warm = report.old.counter_delta(after_cold, after_cold, live=True)
         self.assertEqual(m5_warm.get("flow_stack.direct_auth.hits"), 0)
+        # Pre-Cut-8 captures omit flow_stack.direct_auth entirely; both reports must stay backward-compatible.
+        d_legacy = report.counter_delta(base, base, 1)
+        self.assertNotIn("flow_stack.direct_auth.hits", d_legacy)
+        m5_legacy = report.old.counter_delta(base, base, live=True)
+        self.assertNotIn("flow_stack.direct_auth.hits", m5_legacy)
 
 
 if __name__ == "__main__":

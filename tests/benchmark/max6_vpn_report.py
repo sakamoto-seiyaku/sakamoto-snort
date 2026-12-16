@@ -93,27 +93,6 @@ def verify_direct(text):
 
 # Only monotonic fields are subtracted. Preserve both endpoint readings of
 # gauges, configuration, high-water marks and TCP states for each owner.
-FIELDS = {
-    **old.TUN, **old.LIVE, **old.OPTIONAL,
-    "tun.status": "captured submitted completed policy_drops runtime_drops errors rejected tun_writes",
-    "tun.flow_stack": old.TUN["tun.flow_stack"] + " write_attempts write_succeeded",
-    "tun.transport": "unsupported unavailable",
-    "flow_stack.copies": "calls bytes",
-    "tun.capture_io": "callbacks budget_exits callback_ns",
-    "tun.return_detail": "no_credit no_stamp no_buffer bytes large_packets",
-    "flow_stack.driver": old.LIVE["flow_stack.driver"] + " nodes timer_arms ready_samples ready_delay_ns ready_over_1ms",
-    "flow_stack.step_timing": "ns over_1ms",
-    "flow_stack.tcp_progress": old.LIVE["flow_stack.tcp_progress"] +
-                               " idle_rounds ring_full sndbuf_full window_full cwnd_full pending_rounds",
-    "flow_stack.tcp_receive": "rounds read_calls read_blocked commits bytes write_blocked output_calls eagain eintr eof",
-    "flow_stack.tcp_state": "",
-    "flow_stack.memory": "",
-    "flow_stack.pcb": "",
-    "flow.pool": "allocations capacity_drops",
-    "flow.protocol": "creates hits capacity_misses invalid_packets closed",
-}
-STATES = "tcp_detached tcp_last_ack tcp_time_wait tcp_fin_unsent tcp_fin_unacked".split()
-
 OPTIONAL_ROWS = {
     "tun.return_watermarks": "",
     "primary.admission": "published rejected_credit rejected_enqueue",
@@ -132,6 +111,27 @@ OPTIONAL_ROWS = {
     "flow_stack.scheduler_io": "polls events",
     "flow_stack.direct_auth": "hits fallbacks",
 }
+FIELDS = {
+    **old.TUN, **old.LIVE,
+    **{k: v for k, v in old.OPTIONAL.items() if k not in OPTIONAL_ROWS},
+    "tun.status": "captured submitted completed policy_drops runtime_drops errors rejected tun_writes",
+    "tun.flow_stack": old.TUN["tun.flow_stack"] + " write_attempts write_succeeded",
+    "tun.transport": "unsupported unavailable",
+    "flow_stack.copies": "calls bytes",
+    "tun.capture_io": "callbacks budget_exits callback_ns",
+    "tun.return_detail": "no_credit no_stamp no_buffer bytes large_packets",
+    "flow_stack.driver": old.LIVE["flow_stack.driver"] + " nodes timer_arms ready_samples ready_delay_ns ready_over_1ms",
+    "flow_stack.step_timing": "ns over_1ms",
+    "flow_stack.tcp_progress": old.LIVE["flow_stack.tcp_progress"] +
+                               " idle_rounds ring_full sndbuf_full window_full cwnd_full pending_rounds",
+    "flow_stack.tcp_receive": "rounds read_calls read_blocked commits bytes write_blocked output_calls eagain eintr eof",
+    "flow_stack.tcp_state": "",
+    "flow_stack.memory": "",
+    "flow_stack.pcb": "",
+    "flow.pool": "allocations capacity_drops",
+    "flow.protocol": "creates hits capacity_misses invalid_packets closed",
+}
+STATES = "tcp_detached tcp_last_ack tcp_time_wait tcp_fin_unsent tcp_fin_unacked".split()
 EXTRA = set("""
     tcp_credit_waits tcp_credit_wakes tcp_wait_sndbuf_zero_ns tcp_wait_ring_full_ns
     tcp_retransmissions inner_ack_gap_ns udp_fast_sparse_drains udp_fast_bulk_drains
