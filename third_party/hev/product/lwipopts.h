@@ -89,7 +89,7 @@ void *hev_lwip_malloc(size_t size);
 void *hev_lwip_calloc(size_t count, size_t size);
 void hev_lwip_free(void *memory);
 #define PBUF_POOL_BUFSIZE 2048
-#define LWIP_SUPPORT_CUSTOM_PBUF 0
+#define LWIP_SUPPORT_CUSTOM_PBUF 1
 #define PBUF_LINK_HLEN 0
 #define CHECKSUM_CHECK_IP 1
 #define CHECKSUM_CHECK_UDP 1

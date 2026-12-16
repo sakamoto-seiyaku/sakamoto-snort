@@ -168,6 +168,7 @@ struct hev_owner {
   uint8_t direct_auth_consecutive_failures;
   uint64_t direct_underlay_epoch;
   uint64_t direct_net_handle;
+  uint64_t step_now_ns;
   uint64_t local_token, local_order, local_cursor;
   local_tcp_output_t local_outputs[HEV_OWNER_LOCAL_TCP_PENDING];
   pthread_t thread;
@@ -210,6 +211,64 @@ static uint64_t now_ns(void)
   struct timespec t;
   if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
   return (uint64_t)t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+
+static inline uint64_t owner_now_ns(hev_owner_t *owner)
+{
+  if (owner->entered) {
+    if (!owner->step_now_ns) owner->step_now_ns = now_ns();
+    return owner->step_now_ns;
+  }
+  return now_ns();
+}
+
+static inline uint64_t owner_now_ms(hev_owner_t *owner)
+{
+  return owner_now_ns(owner) / 1000000ULL;
+}
+
+typedef struct {
+  struct pbuf_custom base;
+  int freed;
+} fast_stack_pbuf_t;
+
+static void fast_stack_pbuf_free(struct pbuf *p)
+{
+  fast_stack_pbuf_t *custom = (fast_stack_pbuf_t *)p;
+  custom->freed = 1;
+}
+
+/* Pure zero-payload TCP ACK/window-update packets (no SYN/FIN/RST, no IP
+ * fragmentation or IPv6 extension headers) have tcplen == 0 and are never
+ * queued on ooseq/recv_data by lwIP tcp_input(). Wrapping a stack copy in a
+ * custom pbuf avoids 2072-byte PBUF_POOL slab churn on every inbound ACK. */
+static inline int is_pure_tcp_ack(const uint8_t *l3, size_t length)
+{
+  if (length < 40U || length > 128U) return 0;
+  unsigned version = l3[0] >> 4;
+  if (version == 4U) {
+    if (l3[9] != 6U) return 0;
+    size_t ihl = (size_t)(l3[0] & 0x0FU) * 4U;
+    if (ihl < 20U || ihl + 20U > length) return 0;
+    uint16_t frag = (uint16_t)(((uint16_t)(l3[6] & 0x3FU) << 8) | l3[7]);
+    if (frag != 0U) return 0;
+    uint16_t tot = (uint16_t)(((uint16_t)l3[2] << 8) | l3[3]);
+    if ((size_t)tot != length) return 0;
+    size_t doff = (size_t)(l3[ihl + 12U] >> 4) * 4U;
+    if (doff < 20U || ihl + doff != length) return 0;
+    return (l3[ihl + 13U] & 0x07U) == 0U; /* no FIN|SYN|RST */
+  }
+#if LWIP_IPV6
+  if (version == 6U) {
+    if (length < 60U || l3[6] != 6U) return 0;
+    uint16_t plen = (uint16_t)(((uint16_t)l3[4] << 8) | l3[5]);
+    if (40U + (size_t)plen != length) return 0;
+    size_t doff = (size_t)(l3[40U + 12U] >> 4) * 4U;
+    if (doff < 20U || 40U + doff != length) return 0;
+    return (l3[40U + 13U] & 0x07U) == 0U; /* no FIN|SYN|RST */
+  }
+#endif
+  return 0;
 }
 
 static void unlink_credit(owner_session_t *s)
@@ -323,6 +382,7 @@ static int enter(hev_owner_t *owner, owner_scope_t *scope)
     owner->bound = 1;
   }
   owner->entered = 1;
+  owner->step_now_ns = 0;
   scope->scheduler = hev_task_system_get_context();
   scope->lwip = hev_lwip_context_bind(&owner->lwip);
   if (hev_task_system_set_context(owner->scheduler)) abort();
@@ -356,6 +416,7 @@ static void publish_input_pressure(hev_owner_t *owner)
 
 static void leave(hev_owner_t *owner, owner_scope_t *scope)
 {
+  owner->step_now_ns = 0;
   publish_input_pressure(owner);
   if (hev_task_system_set_context(scope->scheduler)) abort();
   hev_lwip_context_bind(scope->lwip);
@@ -1615,7 +1676,7 @@ static void tcp_flight(struct tcp_pcb *pcb, uint32_t bytes, int sent)
   if (!sent && bytes > r->flight) bytes = r->flight;
   if (!bytes) return;
   hev_lwip_context_t *ctx = &r->owner->lwip;
-  uint64_t now = now_ns();
+  uint64_t now = owner_now_ns(r->owner);
   ctx->tcp_flight_byte_ns = hev_lwip_flight_integral(ctx, now);
   ctx->tcp_flight_updated_ns = now;
   if (sent) {
@@ -1636,7 +1697,7 @@ static void tcp_pressure(owner_session_t *s)
   int zero = live && !s->pcb->snd_buf;
   int full = live && s->tcp->buffer->use_size == s->tcp->buffer->max_size;
   if (zero == s->sndbuf_zero && full == s->ring_full) return;
-  uint64_t now = now_ns();
+  uint64_t now = owner_now_ns(owner);
   if (zero != s->sndbuf_zero) {
     owner->stats.tcp_wait_sndbuf_zero_ns += zero ? -now : now;
     owner->sndbuf_zero += zero ? 1 : -1;
@@ -2129,7 +2190,7 @@ acquire_socket:
       !transport->direct_credit_blocked;
     unsigned reason = session->wait_reason;
     ++owner->stats.tcp_yields[reason];
-    session->yield_ns = now_ns();
+    session->yield_ns = owner_now_ns(owner);
     if (reason == TCP_RUNNABLE) {
       ++owner->ready[reason];
       owner->ready_started[reason] += session->yield_ns;
@@ -2145,7 +2206,12 @@ acquire_socket:
     uint64_t ready = session->task->diagnostic_ready_ns;
     --owner->ready[reason];
     owner->ready_started[reason] -= ready;
-    uint64_t delay = now_ns() - ready;
+    uint64_t resume_now = owner_now_ns(owner);
+    if (resume_now < ready) {
+      resume_now = now_ns();
+      owner->step_now_ns = resume_now;
+    }
+    uint64_t delay = resume_now - ready;
     owner->stats.tcp_ready_ns[reason] += delay;
     if (session->task->diagnostic_origin == HEV_TASK_WAKE_ACK)
       owner->lwip.tcp_ack_ready_to_run_ns += delay;
@@ -2530,23 +2596,46 @@ hev_owner_input_result_t hev_owner_input_copy_context(hev_owner_t *owner,
     owner->input_result = HEV_OWNER_INPUT_UNSUPPORTED;
   } else if (!udp_fast_input(owner, l3, length, facts)) {
     owner->input_facts = *facts;
-    struct pbuf *packet = pbuf_alloc(PBUF_RAW, length, PBUF_POOL);
-    if (!packet) owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
-    else {
+    if (is_pure_tcp_ack(l3, length)) {
+      _Alignas(8) uint8_t fast_buf[128];
+      fast_stack_pbuf_t fast_custom;
+      fast_custom.base.custom_free_function = fast_stack_pbuf_free;
+      fast_custom.freed = 0;
+      memcpy(fast_buf, l3, length);
+      struct pbuf *packet = pbuf_alloced_custom(PBUF_RAW, (u16_t)length, PBUF_REF,
+                                                &fast_custom.base, fast_buf, sizeof(fast_buf));
+      if (!packet) abort();
       ++owner->stats.input_copy_calls;
       owner->stats.input_copy_bytes += length;
-      if (pbuf_take(packet, l3, length) != ERR_OK) pbuf_free(packet);
+      owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
+      owner->input_active = 1;
+      if (ip_input(packet, &owner->interface) != ERR_OK)
+        owner->input_result = HEV_OWNER_INPUT_FAILED;
+      owner->input_active = 0;
+      if (!fast_custom.freed) abort();
+      if (owner->tcp_input_session) {
+        direct_input_done(owner->tcp_input_session);
+        owner->tcp_input_session = NULL;
+      }
+    } else {
+      struct pbuf *packet = pbuf_alloc(PBUF_RAW, length, PBUF_POOL);
+      if (!packet) owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
       else {
-        /* Boundary acceptance is not an assertion that lwIP delivered data.
-         * TCP pure ACK/FIN/retransmit need not invoke an application callback. */
-        owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
-        owner->input_active = 1;
-        if (ip_input(packet, &owner->interface) != ERR_OK)
-          owner->input_result = HEV_OWNER_INPUT_FAILED;
-        owner->input_active = 0;
-        if (owner->tcp_input_session) {
-          direct_input_done(owner->tcp_input_session);
-          owner->tcp_input_session = NULL;
+        ++owner->stats.input_copy_calls;
+        owner->stats.input_copy_bytes += length;
+        if (pbuf_take(packet, l3, length) != ERR_OK) pbuf_free(packet);
+        else {
+          /* Boundary acceptance is not an assertion that lwIP delivered data.
+           * TCP pure ACK/FIN/retransmit need not invoke an application callback. */
+          owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
+          owner->input_active = 1;
+          if (ip_input(packet, &owner->interface) != ERR_OK)
+            owner->input_result = HEV_OWNER_INPUT_FAILED;
+          owner->input_active = 0;
+          if (owner->tcp_input_session) {
+            direct_input_done(owner->tcp_input_session);
+            owner->tcp_input_session = NULL;
+          }
         }
       }
     }
@@ -2734,7 +2823,7 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
    * the external driver receives the next deadline through this same seam. */
   int timer_due = 0;
   if (tcp_timer_active(owner)) {
-    uint64_t now = now_ms();
+    uint64_t now = owner_now_ms(owner);
     if (!owner->next_tcp_timer) owner->next_tcp_timer = now + TCP_TMR_INTERVAL;
     if (now >= owner->next_tcp_timer) {
       timer_due = 1;
@@ -2752,14 +2841,14 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   for (owner_session_t *s = owner->local_udp, *next; s; s = next) {
     next = s->local_next;
     ++owner->stats.step_local_visits;
-    if (!s->closing && now_ms() >= s->deadline) close_session(s, "local_udp_expired");
+    if (!s->closing && owner_now_ms(owner) >= s->deadline) close_session(s, "local_udp_expired");
     if (s->closing) { udp_remove(s->local_udp); release_session(s); }
   }
   /* Never visit the passive FIN/TIME_WAIT population on a normal step.
    * During shutdown let tasks release their own PCBs first, then remove
    * list heads in bounded chunks, without RST output or quadratic unlink. */
   if (owner->stats.running && (owner->stats.tcp_pool_ready || owner->stats.tcp_pool_pending))
-    tcp_pool_sweep(owner, now_ms());
+    tcp_pool_sweep(owner, owner_now_ms(owner));
   if (owner->stats.running && owner->deferred) {
     for (unsigned i = 0; owner->deferred && i < 64; ++i) {
       ++owner->stats.step_closing_visits;
@@ -2777,6 +2866,7 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
     !owner->stats.session_stage_live[PRE_HS] && !owner->stats.session_stage_live[OUTER_CONNECTING]
       ? owner->next_tcp_timer * 1000000ULL : 0;
   result.quanta = hev_task_system_step(quanta > 1 ? quanta - udp_turn : quanta, remaining);
+  owner->step_now_ns = 0;
   owner->stats.task_quanta += result.quanta;
   /* A writable edge can make a blocked prefix executable during this
    * step. Do not wait for another driver turn just to form a batch. */
@@ -2791,13 +2881,13 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   result.runnable = owner->scheduler->running_task_count + local_runnable + owner->stats.udp_fast_ready;
   result.timeout_ms = hev_task_timer_get_timeout(owner->scheduler->timer);
   if (tcp_timer_active(owner)) {
-    uint64_t now = now_ms();
+    uint64_t now = owner_now_ms(owner);
     if (!owner->next_tcp_timer) owner->next_tcp_timer = now + TCP_TMR_INTERVAL;
     int timeout = owner->next_tcp_timer > now ? (int)(owner->next_tcp_timer - now) : 0;
     if (result.timeout_ms < 0 || timeout < result.timeout_ms) result.timeout_ms = timeout;
   }
   if (owner->stats.running && (owner->stats.tcp_pool_ready || owner->stats.tcp_pool_pending)) {
-    int pool_timeout = tcp_pool_next_timeout_ms(owner, now_ms());
+    int pool_timeout = tcp_pool_next_timeout_ms(owner, owner_now_ms(owner));
     if (pool_timeout >= 0 && (result.timeout_ms < 0 || pool_timeout < result.timeout_ms))
       result.timeout_ms = pool_timeout;
   }
@@ -2846,7 +2936,7 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
   for (owner_session_t *s = owner->local_udp; s; s = s->local_next) {
     ++owner->stats.step_local_visits;
     if (s->closing) continue;
-    uint64_t now = now_ms();
+    uint64_t now = owner_now_ms(owner);
     int timeout = s->deadline > now ? (int)(s->deadline - now) : 0;
     if (result.timeout_ms < 0 || timeout < result.timeout_ms) result.timeout_ms = timeout;
   }

@@ -210,6 +210,7 @@ LIVE = {
 }
 OPTIONAL = {
     "flow_stack.lifecycle": "sessions_created sessions_closed",
+    "flow_stack.direct_auth": "hits fallbacks",
     "flow_stack.admission": "session_reject_tcp session_reject_udp pcb_reject_tcp pcb_reject_udp",
     "flow_stack.broker_wait_histogram": "lt1_ms lt5_ms lt20_ms lt100_ms lt500_ms ge500_ms",
     "flow_stack.work": "step_session_visits step_local_visits step_closing_visits tcp_return_deferrals",
@@ -469,8 +470,8 @@ def collect(folder):
                 require(meta["generation"] == generation and meta["case_id"] == case_id,
                         "case or sequence generation mismatch")
                 metrics = measure(path, index)
-                if name not in errors:
-                    data[name] = metrics
+                errors.pop(name, None)
+                data[name] = metrics
             except (ValueError, RuntimeError, OSError, KeyError, TypeError, ArithmeticError) as error:
                 errors[name] = str(error)
     return dict(path=str(folder), index=index, data=data, errors=errors)

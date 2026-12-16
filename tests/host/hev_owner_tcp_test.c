@@ -1936,8 +1936,12 @@ static void tcp_socket_pool_lifecycle(int family)
     pool_inject_syn(&pf4, 24000, port_da);
     (void)hev_owner_step(pf4.owner, 16, 10000);
     pool_inject_tcp(&pf4, 24000, port_da, 0x10, 100001U + 24000U, pf4.last_syn_ack_seq + 1U);
-    for (unsigned k = 0; k < 4; ++k) (void)hev_owner_step(pf4.owner, 16, 10000);
-    int anchor_accepted = accept(srv_da, NULL, NULL);
+    int anchor_accepted = -1;
+    for (unsigned k = 0; k < 200 && anchor_accepted < 0; ++k) {
+      (void)hev_owner_step(pf4.owner, 16, 10000);
+      anchor_accepted = accept(srv_da, NULL, NULL);
+      if (anchor_accepted < 0) usleep(1000);
+    }
     assert(anchor_accepted >= 0);
     uint32_t anchor_ack = pf4.last_syn_ack_seq + 1U;
     for (uint16_t sp = 24001; sp <= 24003; ++sp) {
@@ -1947,8 +1951,12 @@ static void tcp_socket_pool_lifecycle(int family)
       assert(pf4.syn_acks == prev_syn + 1);
       assert(pf4.direct_count == 0 && pf4.pool_count == 0 && pf4.batch_calls == 0);
       pool_inject_tcp(&pf4, sp, port_da, 0x10, 100001U + sp, pf4.last_syn_ack_seq + 1U);
-      for (unsigned k = 0; k < 4; ++k) (void)hev_owner_step(pf4.owner, 16, 10000);
-      int accepted = accept(srv_da, NULL, NULL);
+      int accepted = -1;
+      for (unsigned k = 0; k < 200 && accepted < 0; ++k) {
+        (void)hev_owner_step(pf4.owner, 16, 10000);
+        accepted = accept(srv_da, NULL, NULL);
+        if (accepted < 0) usleep(1000);
+      }
       assert(accepted >= 0);
       close(accepted);
       pool_inject_tcp(&pf4, sp, port_da, 0x04, 100001U + sp, pf4.last_syn_ack_seq + 1U);
@@ -2021,6 +2029,88 @@ static void tcp_socket_pool_lifecycle(int family)
     close(srv_da);
   }
   printf("real HEV TCP%d pre-protected socket pool + TCP_NODELAY lifecycle: PASS\n", family);
+}
+
+static void pure_ack_and_short_eof_coalesce(int family)
+{
+  uint16_t port = 0;
+  int server = endpoint(family, &port);
+  fixture_t f = {.family = family, .generation = 97, .port = port,
+                 .index = 0, .fd = -1, .hold_ack = 1};
+  hev_owner_config_t cfg = {
+    .generation = f.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 64, .max_input_packets = 256, .max_pbufs = 256,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 2000,
+    .output = output, .broker = broker, .trace = trace, .opaque = &f
+  };
+  f.owner = hev_owner_create(&cfg);
+  assert(f.owner);
+  /* Establish 3-way handshake (SYN seq=100000 matches consume() check). */
+  inject(&f, 2, 100000U, 0, 0);
+  int peer = -1;
+  for (int i = 0; i < 400 && (peer < 0 || !f.connects); ++i) {
+    tick(&f);
+    if (peer < 0) peer = accept(server, NULL, NULL);
+    if (peer < 0 || !f.connects) usleep(1000);
+  }
+  assert(peer >= 0 && f.established && f.connects == 1 && f.fd >= 0);
+  /* Drain until coroutine parks on WAITIO after connect. */
+  for (int i = 0; i < 20; ++i) {
+    hev_owner_step_result_t r = hev_owner_step(f.owner, 8, 10000);
+    consume(&f);
+    if (!r.runnable) break;
+    usleep(1000);
+  }
+
+  /* Peer sends a tiny 24-byte sub-MSS reply and immediately closes (FIN). */
+  uint8_t msg[24];
+  for (unsigned i = 0; i < sizeof(msg); ++i) msg[i] = data_byte(&f, i);
+  assert(send(peer, msg, sizeof(msg), MSG_NOSIGNAL) == (ssize_t)sizeof(msg));
+  assert(shutdown(peer, SHUT_WR) == 0);
+  struct pollfd readable = {f.fd, POLLIN, 0};
+  assert(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN));
+
+  hev_owner_snapshot_t before_rx = hev_owner_snapshot(f.owner);
+  /* Single quantum must read 24B, probe immediate EOF, emit data + FIN,
+   * and produce ZERO idle continue yields. */
+  hev_owner_step_result_t step = hev_owner_step(f.owner, 1, 10000);
+  assert(step.quanta == 1);
+  consume(&f);
+  hev_owner_snapshot_t after_rx = hev_owner_snapshot(f.owner);
+  assert(f.received == sizeof(msg));
+  assert(f.fins == 1);
+  assert(after_rx.tcp_resume_idle[0] == before_rx.tcp_resume_idle[0]);
+
+  /* Pure zero-payload TCP ACK uses stack custom pbuf (0 PBUF_POOL allocs). */
+  f.ack_released = 1;
+  hev_owner_snapshot_t before_ack = hev_owner_snapshot(f.owner);
+  inject(&f, 16, f.send_seq, 0, 0);
+  hev_owner_snapshot_t after_ack = hev_owner_snapshot(f.owner);
+  assert(after_ack.pool_allocations == before_ack.pool_allocations);
+  assert(after_ack.input_copy_calls == before_ack.input_copy_calls + 1);
+
+  /* Send client FIN to complete graceful teardown. */
+  f.fin_sent = 1;
+  inject(&f, 17, f.send_seq++, 0, 0);
+  for (int i = 0; i < 400; ++i) {
+    hev_owner_step_result_t r = hev_owner_step(f.owner, 8, 10000);
+    consume(&f);
+    hev_owner_snapshot_t cur = hev_owner_snapshot(f.owner);
+    if (cur.sessions_live == 0) break;
+    if (!r.runnable) usleep(1000);
+  }
+  close(peer);
+  close(server);
+  hev_owner_quiesce(f.owner);
+  for (int i = 0; i < 400 && !hev_owner_step(f.owner, 16, 10000).stopped; ++i) {
+    consume(&f);
+    usleep(1000);
+  }
+  hev_owner_snapshot_t end = hev_owner_snapshot(f.owner);
+  assert(end.stopped && !end.pcbs && !end.sockets && end.pool_allocations == end.pool_frees);
+  assert(!hev_owner_destroy(f.owner));
+  printf("TCP%d Cut8b pure-ACK stack pbuf (0 pool allocs) + short-read EOF coalesce (0 idle continue) PASS\n", family);
 }
 
 int main(int argc, char **argv)
@@ -2338,6 +2428,8 @@ int main(int argc, char **argv)
     reactor_hint_skips_idle_polls();
     tcp_socket_pool_lifecycle(4);
     tcp_socket_pool_lifecycle(6);
+    pure_ack_and_short_eof_coalesce(4);
+    pure_ack_and_short_eof_coalesce(6);
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :

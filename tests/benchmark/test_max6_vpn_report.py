@@ -271,7 +271,8 @@ PORT_END
                          (1, {"9/7": 2}))
 
     def test_direct_auth_counts_as_cold_authorization(self):
-        base = cli(n=1, value=10)
+        base = "\n".join(ln for ln in cli(n=1, value=10).splitlines()
+                         if not ln.startswith("flow_stack.direct_auth "))
         before = base + "\nflow_stack.direct_auth owner=0 enabled=1 mode=1 epoch=1 hits=0 fallbacks=0 latched=0"
         after_cold = base + "\nflow_stack.direct_auth owner=0 enabled=1 mode=1 epoch=1 hits=16 fallbacks=0 latched=0"
         d_cold = report.counter_delta(before, after_cold, 1)
@@ -279,6 +280,11 @@ PORT_END
         self.assertEqual(d_cold.get("flow_stack.direct_auth.fallbacks"), 0)
         d_warm = report.counter_delta(after_cold, after_cold, 1)
         self.assertEqual(d_warm.get("flow_stack.direct_auth.hits"), 0)
+        m5_cold = report.old.counter_delta(before, after_cold, live=True)
+        self.assertEqual(m5_cold.get("flow_stack.direct_auth.hits"), 16)
+        self.assertEqual(m5_cold.get("flow_stack.direct_auth.fallbacks"), 0)
+        m5_warm = report.old.counter_delta(after_cold, after_cold, live=True)
+        self.assertEqual(m5_warm.get("flow_stack.direct_auth.hits"), 0)
 
 
 if __name__ == "__main__":

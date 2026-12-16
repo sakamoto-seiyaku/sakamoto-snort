@@ -37,18 +37,20 @@ typedef struct {
   u32 uid;
   u8 state; /* 0 empty, 1 pending, 2 known, 3 unavailable */
   u8 request_pending;
+  u8 enriched;
 } uid_cache_slot_t;
 
 typedef struct {
   u64 generation, next_request, requests, completions, known, unknown;
   u64 next_send_ns;
   u64 frame_now_ns, frame_now_us;
+  u64 frame_last_inc;
   product_flow_runtime_t *pool;
   vlib_main_t *vm;
   int fd;
   u32 file;
   u8 ready;
-  u8 frame_depth, frame_ns_sampled;
+  u8 frame_depth, frame_ns_sampled, frame_last_skip_query;
   uid_cache_slot_t cache[UID_CACHE_SLOTS];
 } uid_owner_t;
 
@@ -123,6 +125,8 @@ static void close_owner (uid_owner_t *owner)
   owner->frame_depth = 0;
   owner->frame_ns_sampled = 0;
   owner->frame_now_us = 0;
+  owner->frame_last_inc = 0;
+  owner->frame_last_skip_query = 0;
   if (owner->file != ~0U) clib_file_del_by_index(&file_main, owner->file);
   else if (owner->fd >= 0) close(owner->fd);
   owner->file = ~0U;
@@ -163,6 +167,7 @@ static clib_error_t *read_ready (clib_file_t *file)
     slot->request_pending = 0;
     slot->state = resolved_known ? 2 : 3;
     slot->uid = uid;
+    slot->enriched = 0;
     slot->expires_ns = now + (slot->state == 2 ? UID_KNOWN_NS : UID_RETRY_NS);
     if (slot->state == 2) {
       int enrichment = product_flow_entry_enrich_uid(owner->pool, &slot->assignment,
@@ -240,6 +245,8 @@ void product_vpn_uid_resolver_frame_begin (vlib_main_t *vm, u64 frame_mono_us)
     if (owner->frame_depth == 0) {
       owner->frame_now_us = frame_mono_us;
       owner->frame_ns_sampled = 0;
+      owner->frame_last_inc = 0;
+      owner->frame_last_skip_query = 0;
     }
     owner->frame_depth++;
   }
@@ -256,6 +263,8 @@ void product_vpn_uid_resolver_frame_end (vlib_main_t *vm)
   if (owner->frame_depth && --owner->frame_depth == 0) {
     owner->frame_ns_sampled = 0;
     owner->frame_now_us = 0;
+    owner->frame_last_inc = 0;
+    owner->frame_last_skip_query = 0;
   }
 }
 
@@ -300,15 +309,18 @@ static inline u64 flow_us_for (vlib_main_t *vm, const uid_owner_t *owner)
 static u64 read_identity (vlib_main_t *vm,
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
-  u64 generation, u64 *out_now_us)
+  u64 generation, u64 *out_now_us, uid_cache_slot_t **out_slot)
 {
   uid_owner_t *owner;
+  if (out_slot) *out_slot = NULL;
   if (!platform) return 0;   /* product_vpn_uid_resolver_identify checked provenance */
   /* TUN ingress alone supplies no original DNS caller. Only this owner's
    * current Android tuple result may qualify a later packet; an old flag,
    * diagnostic UID or a system resolver socket must never qualify it. */
   platform->availability &= ~PRODUCT_PLATFORM_DNS_APP_RELIABLE;
   if (!owner_for(vm, pool, assignment, facts, generation, &owner)) return 0;
+  owner->frame_last_inc = 0;
+  owner->frame_last_skip_query = 0;
   /* A fresh TCP SYN starts a new candidate even if an old tuple still exists. */
   if (facts->protocol == 6 && (facts->tcp_flags & 0x02) &&
       !(facts->tcp_flags & 0x10)) return 0;
@@ -331,6 +343,7 @@ static u64 read_identity (vlib_main_t *vm,
       slot->request_pending = 0;
       slot->state = 3;
       slot->uid = UINT32_MAX;
+      slot->enriched = 0;
       slot->expires_ns = now + UID_RETRY_NS;
     }
   }
@@ -350,6 +363,18 @@ static u64 read_identity (vlib_main_t *vm,
        * Isolated and other special UID ranges remain conservative Unknown. */
       if (slot->uid % 100000U >= 10000U && slot->uid % 100000U <= 19999U)
         platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
+      if (out_slot) *out_slot = slot;
+    }
+  }
+  if (owner->frame_depth) {
+    if (!now) now = now_ns_for(owner);
+    int skip = (now < owner->next_send_ns) ||
+      (slot->request_pending && now < slot->last_request_ns + UID_PENDING_NS) ||
+      (slot->state == 3 && now < slot->expires_ns) ||
+      (slot->state != 1 && now < slot->last_request_ns + UID_REFRESH_NS);
+    if (skip) {
+      owner->frame_last_inc = incarnation;
+      owner->frame_last_skip_query = 1;
     }
   }
   if (out_now_us) *out_now_us = now_us;
@@ -362,6 +387,12 @@ static void query_identity (vlib_main_t *vm,
 {
   uid_owner_t *owner;
   if (!owner_for(vm, pool, assignment, facts, generation, &owner)) return;
+  if (observed_incarnation && owner->frame_depth &&
+      owner->frame_last_skip_query && owner->frame_last_inc == observed_incarnation) {
+    owner->frame_last_skip_query = 0;
+    owner->frame_last_inc = 0;
+    return;
+  }
   u64 now = now_ns_for(owner);
   if (now < owner->next_send_ns) return;
   uid_tuple_t key = tuple_for(facts);
@@ -420,19 +451,24 @@ int product_vpn_uid_resolver_identify (vlib_main_t *vm,
   if (product_vpn_tun_product_mode() &&
       platform->direction != PRODUCT_PACKET_DIRECTION_OUTPUT) return 0;
   u64 now_us = 0;
-  u64 incarnation = read_identity(vm, pool, assignment, facts, platform, generation, &now_us);
+  uid_cache_slot_t *slot = NULL;
+  u64 incarnation = read_identity(vm, pool, assignment, facts, platform,
+                                  generation, &now_us, &slot);
   /* A known UID, from this owner's Android result or a controlled provider, belongs
    * to the Flow incarnation that is current for this tuple now, never to a retired
    * one. A conflicting UID is retired inside the Flow runtime itself, so this packet
    * keeps the facts it was identified with and the result needs no handling here. */
-  if ((platform->availability & PRODUCT_PLATFORM_UID_KNOWN) &&
+  if (!(slot && slot->enriched) &&
+      (platform->availability & PRODUCT_PLATFORM_UID_KNOWN) &&
       pool && assignment && assignment->valid) {
     if (!incarnation) {
       now_us = flow_us(vm);
       incarnation = product_flow_entry_current_incarnation(pool, assignment, generation, now_us);
     }
-    (void) product_flow_entry_enrich_uid(pool, assignment, generation,
+    int enrichment = product_flow_entry_enrich_uid(pool, assignment, generation,
       incarnation, platform->uid, now_us);
+    if (slot && (enrichment == 0 || enrichment == 1))
+      slot->enriched = 1;
   }
   return 1;
 }

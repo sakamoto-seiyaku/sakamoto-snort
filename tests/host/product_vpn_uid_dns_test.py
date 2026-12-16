@@ -208,22 +208,34 @@ int main(void) {
     assert(incarnation_calls==i0+1);
     assert(vlib_time_calls==t0+1);
 
-    /* Nested frame_begin/end with 8 steady-state TCP identify + rate-limited query calls. */
+    /* Nested frame_begin/end with 8 steady-state TCP identify + query calls. */
     product_vpn_uid_resolver_frame_begin(&vm, timestamp/1000ULL);
     product_vpn_uid_resolver_frame_begin(&vm, (timestamp/1000ULL)+999ULL);
     c0=clock_calls; t0=vlib_time_calls; i0=incarnation_calls;
+    unsigned e0=enrichments;
     for(unsigned k=0;k<8;++k) {
       assert(lookup(&vm,&pool,&assignment,&established).uid==10123);
       processed(&vm,&pool,&assignment,&established,incarnation);
     }
     assert(clock_calls==c0+1);     /* sampled lazily once across all 8 queries */
     assert(vlib_time_calls==t0);   /* frame_mono_us reused */
-    assert(incarnation_calls==i0+8); /* 1 per identify, 0 per rate-limited query */
+    assert(incarnation_calls==i0+8); /* 1 per identify, 0 per query via frame skip */
+    assert(enrichments==e0);       /* steady-state slot already enriched -> 0 extra enrich lookups */
     product_vpn_uid_resolver_frame_end(&vm);
     /* Still inside outer frame: frame clock remains active. */
     t0=vlib_time_calls; c0=clock_calls;
     processed(&vm,&pool,&assignment,&established,incarnation);
     assert(clock_calls==c0 && vlib_time_calls==t0);
+    product_vpn_uid_resolver_frame_end(&vm);
+    /* Advance past UID_OWNER_RATE_NS (10ms) but inside UID_REFRESH_NS (250ms):
+     * frame_last_skip_query still suppresses duplicate query incarnation lookup. */
+    timestamp+=UINT64_C(50000000);
+    product_vpn_uid_resolver_frame_begin(&vm, timestamp/1000ULL);
+    i0=incarnation_calls; e0=enrichments;
+    assert(lookup(&vm,&pool,&assignment,&established).uid==10123);
+    processed(&vm,&pool,&assignment,&established,incarnation);
+    assert(incarnation_calls==i0+1);
+    assert(enrichments==e0);
     product_vpn_uid_resolver_frame_end(&vm);
     /* Outside frame: resumes live clock_gettime. */
     c0=clock_calls;

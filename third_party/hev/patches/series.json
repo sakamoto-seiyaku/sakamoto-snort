@@ -205,5 +205,11 @@
     "sha256": "61b551087b68223817c4c73a3e3fb9a23955b98220f67cb083b6f42f2076dd9e",
     "purpose": "Route Direct TCP ring mmap/munmap through the per-owner hev_lwip_context ring pool to avoid per-connection VMA churn and TLB shootdowns",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0039-tcp-short-read-eof-coalesce.patch",
+    "sha256": "513edd9a0d4467d40055f2194816f85ee273bb3b11827ec5919641af8f0e50fd",
+    "purpose": "Probe once after a sub-MSS short Direct TCP read to coalesce immediate EOF/EAGAIN in the same coroutine round without an idle continue yield",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]
