@@ -7989,6 +7989,7 @@ product_packet_graph_policy_on_owner (
   product_flow_entry_observation_t observation = tcp.flow_observed ? tcp.flow : (product_flow_entry_observation_t) {0};
   int plan_flow_observed = 0;
   int plan_hit = 0;
+  u32 plan_shadow_count = 0;
   product_l4_policy_match_result_t plan_winner = {0};
   /* Steady-state SKIMG002 per-direction ALLOW plan fast path:
    * Only eligible non-DNS, non-SYN/FIN/RST TCP/UDP packets on existing linked
@@ -8055,6 +8056,7 @@ product_packet_graph_policy_on_owner (
                   && observation.entry->names_revision == plan->names_revision)
                 {
                   plan_hit = 1;
+                  plan_shadow_count = plan->shadow_count;
                   plan_winner = plan->match;
                   if (snapshot.frame_tel)
                     {
@@ -8633,8 +8635,10 @@ product_packet_graph_policy_on_owner (
       && !snapshot.dns_response && !tcp.dns_endpoint
       && !(snapshot.skimg2
            && (early.skimg2_shadow_count || deferred_l4_match.skimg2_shadow_count
-               || (plan_hit && plan_winner.skimg2_shadow_count)))
+               || (plan_hit
+                   && (plan_shadow_count || plan_winner.skimg2_shadow_count))))
       && published_sequence == snapshot.sequence
+      && __atomic_load_n (&graph->skimg2_slot.current, __ATOMIC_ACQUIRE) == snapshot.skimg2
       && lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
       && (lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
           || lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)

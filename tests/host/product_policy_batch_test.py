@@ -2210,7 +2210,7 @@ static product_skimg2_handle_t *build_prefinal_img(uint64_t rev, uint8_t default
 
 static product_skimg2_handle_t *build_pre_kind_img(uint64_t rev, int kind_mode) {
   uint8_t p_true[2] = { SKIMG2_OP_TRUE, SKIMG2_OP_TRUE };
-  uint32_t nrules = kind_mode == 1 ? 2U : 1U;
+  uint32_t nrules = (kind_mode == 1 || kind_mode == 3) ? 2U : 1U;
   uint32_t nsec = 5, hdr_sz = 64;
   uint32_t off = hdr_sz + nsec * 32;
   uint32_t off_bind = off; off += 24;
@@ -2239,11 +2239,23 @@ static product_skimg2_handle_t *build_pre_kind_img(uint64_t rev, int kind_mode) 
   uint32_t rrefs[2] = { 0, 1 };
   memcpy(b + off_rref, rrefs, nrules * 4U);
   skimg2_rule_t rr[2]; memset(rr, 0, sizeof(rr));
-  rr[0].rule_id = 920; rr[0].winner_rank = 0; rr[0].action_idx = 0;
-  rr[0].pred_off = 0; rr[0].pred_len = 1; rr[0].position = SKIMG2_POS_PRE;
-  rr[0].mode = kind_mode == 2 ? SKIMG2_MODE_ENFORCE : SKIMG2_MODE_SHADOW; rr[0].reason_id = 920;
-  rr[1].rule_id = 921; rr[1].winner_rank = 1; rr[1].action_idx = 1;
-  rr[1].pred_off = 1; rr[1].pred_len = 1; rr[1].position = SKIMG2_POS_PRE; rr[1].mode = SKIMG2_MODE_ENFORCE; rr[1].reason_id = 921;
+  if (kind_mode == 3) {
+    /* Rule 0: POST ENFORCE ALLOW (winner_rank 0) defers PRE and terminates POST before Rule 1.
+     * Rule 1: PRE SHADOW (winner_rank 1) matches in PRE (early.shadow_count=1) and is skipped
+     * after Rule 0 terminates POST (deferred.shadow_count=0) -> plan.shadow_count=1, match.shadow=0! */
+    rr[0].rule_id = 921; rr[0].winner_rank = 0; rr[0].action_idx = 1;
+    rr[0].pred_off = 0; rr[0].pred_len = 1; rr[0].position = SKIMG2_POS_POST;
+    rr[0].mode = SKIMG2_MODE_ENFORCE; rr[0].reason_id = 921;
+    rr[1].rule_id = 920; rr[1].winner_rank = 1; rr[1].action_idx = 0;
+    rr[1].pred_off = 1; rr[1].pred_len = 1; rr[1].position = SKIMG2_POS_PRE;
+    rr[1].mode = SKIMG2_MODE_SHADOW; rr[1].reason_id = 920;
+  } else {
+    rr[0].rule_id = 920; rr[0].winner_rank = 0; rr[0].action_idx = 0;
+    rr[0].pred_off = 0; rr[0].pred_len = 1; rr[0].position = SKIMG2_POS_PRE;
+    rr[0].mode = kind_mode == 2 ? SKIMG2_MODE_ENFORCE : SKIMG2_MODE_SHADOW; rr[0].reason_id = 920;
+    rr[1].rule_id = 921; rr[1].winner_rank = 1; rr[1].action_idx = 1;
+    rr[1].pred_off = 1; rr[1].pred_len = 1; rr[1].position = SKIMG2_POS_PRE; rr[1].mode = SKIMG2_MODE_ENFORCE; rr[1].reason_id = 921;
+  }
   memcpy(b + off_rule, rr, nrules * 40U);
   skimg2_action_t aa[2]; memset(aa, 0, sizeof(aa));
   aa[0].access = SKIMG2_ACCESS_DROP;
@@ -3301,6 +3313,81 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
       ) == PRODUCT_PACKET_OK);
     assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
     product_skimg2_window_unpin(&g->skimg2_slot, 0);
+    memset(scope_slots, 0, sizeof(scope_slots));
+    l_fp = scoped_lease(443, 100, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_fp.facts.tcp_flags = 0x10;
+    l_fp.assignment.source_is_a = 1;
+
+    /* 17k (P1-1): Lock-free unscoped SKIMG2 hot-swap supersedes pinned snapshot.skimg2 ->
+     * MUST refuse promotion even when legacy policy_publish_sequence == snapshot.sequence! */
+    {
+      product_skimg2_handle_t *fp_old = pb_build_scoped_skimg2(202, 0, 0, 0, 0, 0);
+      assert(product_skimg2_slot_publish(&g->skimg2_slot, fp_old) == PRODUCT_SKIMG_OK);
+      const product_skimg2_handle_t *fp_stale = product_skimg2_window_pin(&g->skimg2_slot, 0);
+      assert(fp_stale != NULL);
+      product_skimg2_handle_t *fp_new = pb_build_scoped_skimg2(203, 0, 0, 0, 0, 0);
+      assert(product_skimg2_slot_publish(&g->skimg2_slot, fp_new) == PRODUCT_SKIMG_OK);
+      assert(g->skimg2_slot.current != fp_stale);
+      memset(plan_slots, 0, sizeof(plan_slots));
+      controlled_entry.http.ct_fastpath_promoted = 0;
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_stale
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+      /* Also NULL snapshot.skimg2 when skimg2_slot.current is now non-NULL -> refuse promotion */
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, NULL
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+      product_skimg2_window_unpin(&g->skimg2_slot, 0);
+    }
+
+    /* 17l (P1-2): PRE shadow + POST allow (plan_source_kind == 3) populates plan->shadow_count > 0
+     * with plan->match.skimg2_shadow_count == 0 -> BOTH Packet 1 (plan miss) AND Packet 2 (plan_hit)
+     * MUST refuse promotion so shadow/audit telemetry is never silently halted! */
+    {
+      product_skimg2_handle_t *fp_sh = build_pre_kind_img(204, 3);
+      assert(product_skimg2_slot_publish(&g->skimg2_slot, fp_sh) == PRODUCT_SKIMG_OK);
+      const product_skimg2_handle_t *fp_sh_pin = product_skimg2_window_pin(&g->skimg2_slot, 0);
+      assert(fp_sh_pin != NULL);
+      memset(plan_slots, 0, sizeof(plan_slots));
+      controlled_slot = 0;
+      current_lookup_slot = 0;
+      controlled_entry.http.ct_fastpath_promoted = 0;
+      controlled_entry.incarnation = 961; controlled_inc = 961;
+      /* Packet 1: plan miss -> populates plan with shadow_count==1, match.skimg2_shadow_count==0 */
+      u64 sh0 = g->skimg2_shadows, ph0 = g->skimg2_plan_hits;
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_sh_pin
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+      assert(g->skimg2_shadows == sh0 + 1);
+      assert(plan_slots[controlled_slot].dir[0].valid == 1);
+      assert(plan_slots[controlled_slot].dir[0].shadow_count == 1);
+      assert(plan_slots[controlled_slot].dir[0].match.skimg2_shadow_count == 0);
+      /* Packet 2: plan_hit! MUST STILL refuse promotion! */
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_sh_pin
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+      assert(g->skimg2_plan_hits == ph0 + 1 && g->skimg2_shadows == sh0 + 2);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+      product_skimg2_window_unpin(&g->skimg2_slot, 0);
+    }
 
     g->root_ct_fastpath_enabled = 0;
     controlled_http_mode = 0;
