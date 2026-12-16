@@ -195,6 +195,7 @@ typedef struct
   u8 verdict_packet_id_known;
   u8 socket_ready;
   u8 listener_ready;
+  u8 pending_batch_nm;
   product_root_nfqueue_pending_t pending[2 * PRODUCT_ROOT_NFQUEUE_PENDING_CAPACITY];
 } product_root_nfqueue_lane_t;
 
@@ -527,7 +528,8 @@ product_root_nfqueue_pending_deactivate (product_root_nfqueue_main_t *nm,
   if (slot < 64) lane->pending_active_slots &= ~(UINT64_C (1) << slot);
   else lane->pending_active_slots_high &= ~(UINT64_C (1) << (slot - 64));
   lane->pending_count--;
-  clib_atomic_fetch_sub_relax (&nm->pending_count, 1);
+  if (!lane->pending_batch_nm)
+    clib_atomic_fetch_sub_relax (&nm->pending_count, 1);
   /* Retain displaced identity history until this physical record is reused. */
 }
 
@@ -597,7 +599,8 @@ product_root_nfqueue_reserve (product_root_nfqueue_main_t *nm,
     lane->pending_high_water = lane->pending_count;
   if (lane->receive_pool.outstanding > lane->loan_high_water)
     lane->loan_high_water = lane->receive_pool.outstanding;
-  clib_atomic_fetch_add_relax (&nm->pending_count, 1);
+  if (!lane->pending_batch_nm)
+    clib_atomic_fetch_add_relax (&nm->pending_count, 1);
   return pending;
 }
 
@@ -1431,7 +1434,9 @@ product_root_nfqueue_prepare_completion (
         lane->runtime_drops++;
     }
   /* Commit identity consumption before the one native operation attempt. */
+  lane->pending_batch_nm = batch_nm;
   product_root_nfqueue_pending_deactivate (nm, lane, pending);
+  lane->pending_batch_nm = 0;
   pending->completion = *completion;
   u8 origin_local = completion->producer_thread == vm->thread_index;
   if (origin_local)
@@ -1898,6 +1903,7 @@ product_root_nfqueue_complete_batch_from_graph (vlib_main_t *vm,
           clib_atomic_fetch_add_relax (&nm->buffer_returns, n_work);
           clib_atomic_fetch_add_relax (&nm->internal_settlements, n_work);
           clib_atomic_fetch_add_relax (&nm->verdict_attempts, n_work);
+          clib_atomic_fetch_sub_relax (&nm->pending_count, n_work);
           product_root_nfqueue_send_verdict_window (work, n_work);
           work[0] = *next;
           n_work = 0;
@@ -1915,6 +1921,7 @@ product_root_nfqueue_complete_batch_from_graph (vlib_main_t *vm,
       clib_atomic_fetch_add_relax (&nm->buffer_returns, n_work);
       clib_atomic_fetch_add_relax (&nm->internal_settlements, n_work);
       clib_atomic_fetch_add_relax (&nm->verdict_attempts, n_work);
+      clib_atomic_fetch_sub_relax (&nm->pending_count, n_work);
       product_root_nfqueue_send_verdict_window (work, n_work);
     }
 }
@@ -2056,6 +2063,19 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
   u32 want = target, n_prep = 0;
   u32 b_seen = 0, b_in = 0, b_out = 0, b_v4 = 0, b_v6 = 0;
   u32 b_tcp = 0, b_udp = 0, b_uid_ok = 0, b_uid_unk = 0;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  u32 b_pending_added = 0;
+#define PRODUCT_ROOT_FLUSH_PENDING_ADD()                                      \
+  do                                                                          \
+    {                                                                         \
+      if (b_pending_added)                                                    \
+        {                                                                     \
+          clib_atomic_fetch_add_relax (&nm->pending_count, b_pending_added);  \
+          b_pending_added = 0;                                                \
+        }                                                                     \
+    }                                                                         \
+  while (0)
+#endif
 #define PRODUCT_ROOT_FLUSH_READ_STATS()                                       \
   do                                                                          \
     {                                                                         \
@@ -2424,8 +2444,15 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           continue;
         }
 #endif
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      lane->pending_batch_nm = 1;
       pending = product_root_nfqueue_reserve (
         nm, lane, packet.packet_id, buffer_index, receive_slot);
+      lane->pending_batch_nm = 0;
+#else
+      pending = product_root_nfqueue_reserve (
+        nm, lane, packet.packet_id, buffer_index, receive_slot);
+#endif
       if (!pending)
         {
           product_root_nfqueue_accept_unadmitted (
@@ -2433,6 +2460,9 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
           product_root_nfqueue_return_receive (lane, receive_slot, buffer_index);
           continue;
         }
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      ++b_pending_added;
+#endif
       obligation_id = pending->completion.obligation.token;
       if (trace_seen)
         {
@@ -2484,7 +2514,10 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       /* The listener fixture admits exactly one packet before the fault. */
       submitted = 0;
       if (batch.count == PRODUCT_ROOT_INPUT_BATCH_SIZE || lane->listener_fault_after_submit)
-        submitted = product_root_input_batch_flush (vm, nm, lane, &batch) != 0;
+        {
+          PRODUCT_ROOT_FLUSH_PENDING_ADD ();
+          submitted = product_root_input_batch_flush (vm, nm, lane, &batch) != 0;
+        }
       if (submitted && lane->listener_fault_after_submit)
         {
           PRODUCT_ROOT_FLUSH_READ_STATS ();
@@ -2497,7 +2530,10 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
         }
 #else
       if (batch.count == PRODUCT_ROOT_INPUT_BATCH_SIZE)
-        product_root_input_batch_flush (vm, nm, lane, &batch);
+        {
+          PRODUCT_ROOT_FLUSH_PENDING_ADD ();
+          product_root_input_batch_flush (vm, nm, lane, &batch);
+        }
 #endif
 #else
       submitted = product_packet_graph_submit_external (
@@ -2536,6 +2572,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
     }
   PRODUCT_ROOT_FLUSH_READ_STATS ();
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  PRODUCT_ROOT_FLUSH_PENDING_ADD ();
   product_root_input_batch_flush (vm, nm, lane, &batch);
 #endif
   return 0;
@@ -2551,6 +2588,8 @@ receive_error:
       lane->receive_overruns++;
     }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  PRODUCT_ROOT_FLUSH_PENDING_ADD ();
+#undef PRODUCT_ROOT_FLUSH_PENDING_ADD
   product_root_input_batch_flush (vm, nm, lane, &batch);
 #endif
   if (product_root_nfqueue_transient_errno (saved_errno)) return 0;

@@ -437,7 +437,6 @@ typedef struct
   u32 uid;
   u32 network_context_id;
   u32 ifindex;
-  u32 recognition_revision;
   u32 names_revision;
   u32 shadow_count;
   u16 src_port;
@@ -449,6 +448,7 @@ typedef struct
   u8 device_direction;
   u8 avail_flags;
   u8 match_count;
+  u8 policy_recog_rev;
   u8 valid;
   product_l4_policy_match_result_t match;
 } product_skimg2_dir_plan_t;
@@ -1451,7 +1451,9 @@ static int
 product_window_credit_enabled (product_adapter_obligation_kind_t kind)
 {
   const char *option = getenv ("SAKAMOTO_PRODUCT_VPN_WINDOW_CREDIT");
-  return kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN && (!option || strcmp (option, "0"));
+  return (kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN
+          || kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
+         && (!option || strcmp (option, "0"));
 }
 #endif
 
@@ -3812,7 +3814,7 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
         tids[owner] = vlib_worker_threads[thread].lwp;
     }
   product_runtime_topology_owner_map (&graph->owner_map, graph->owner_count, tids, profile);
-  if (align && *align == '1')
+  if (profile == PRODUCT_TOPOLOGY_ROOT && (!align || *align == '1'))
     graph->owner_map.root_hash_owners = graph->owner_count;
 
   graph->generation = generation;
@@ -7848,7 +7850,7 @@ product_packet_graph_policy_on_owner (
                           && observation.entry->http.prefix_length == 0))
                   && observation.tracker.facts.state == plan->ct_state
                   && observation.tracker.facts.direction == plan->flow_direction
-                  && observation.entry->recognition_revision == plan->recognition_revision
+                  && observation.entry->policy_recog_rev == plan->policy_recog_rev
                   && observation.entry->names_revision == plan->names_revision)
                 {
                   plan_hit = 1;
@@ -8220,7 +8222,7 @@ product_packet_graph_policy_on_owner (
           dst->uid = lease->platform.uid;
           dst->network_context_id = (u32) lease->platform.network_context_id;
           dst->ifindex = lease->platform.linux_ifindex;
-          dst->recognition_revision = observation.entry->recognition_revision;
+          dst->policy_recog_rev = observation.entry->policy_recog_rev;
           dst->names_revision = observation.entry->names_revision;
           dst->shadow_count = scnt;
           dst->src_port = lease->facts.source_port;

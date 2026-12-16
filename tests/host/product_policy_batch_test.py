@@ -463,6 +463,7 @@ static u8 controlled_origin_dev_dir = PRODUCT_PACKET_DIRECTION_OUTPUT;
 static u8 controlled_http_mode = 0;
 static u8 controlled_http_prefix_len = 0;
 static u32 controlled_recog_rev = 0;
+static u8 controlled_policy_recog_rev = 0;
 static u32 controlled_names_rev = 0;
 static u8 controlled_origin_a = 1;
 static product_http_flow_t *controlled_http_state = NULL;
@@ -568,6 +569,7 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
     controlled_entry=(product_flow_entry_t){.in_use=1,.linked=1,.incarnation=controlled_inc,
       .origin_is_endpoint_a=controlled_origin_a,
       .recognition_revision=controlled_recog_rev,.names_revision=controlled_names_rev,
+      .policy_recog_rev=(uint8_t)(controlled_policy_recog_rev & 0x7FU),
       .policy_generation=e->generation,.policy_revision=e->revision,.policy_snapshot_hash=e->snapshot_hash,
       .timeout_class=controlled_timeout_class,.flow_origin_device_direction=controlled_origin_dev_dir,
       .http_mode=controlled_http_mode,.http_state=controlled_http_state,.cold=controlled_cold};
@@ -2468,10 +2470,24 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
   assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
   assert(g->skimg2_evals == e0 && g->skimg2_plan_hits == ph0 + 1);
 
-  /* 4. Invalidation on recognition_revision change during flow_observe (POST-observe mismatch):
-   *    must fall back cleanly with EXACTLY 1 flow_observe call (never 2!) and 2 evals. */
+  /* 4a. LPI miss bumps recognition_revision without changing policy_recog_rev:
+   *     SKIMG002 flow_plans MUST remain HIT (zero extra skimg2_evals). */
   g->skimg2_worker_frame_now_ns[0] += 20000000ULL; /* refill bucket */
-  controlled_recog_rev = 4; /* pre-lookup still sees controlled_entry.recognition_revision==3; flow_observe sets 4 */
+  controlled_recog_rev = 4; /* observation revision bumps, policy_recog_rev unchanged */
+  e0 = g->skimg2_evals; ph0 = g->skimg2_plan_hits; fo0 = flow_observe_calls;
+  l = scoped_lease(8080, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+  l.assignment.source_is_a = 1;
+  assert(product_packet_graph_policy_on_owner(&vm, 0, &l, &ev, 0, p1
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    , &acq
+#endif
+    ) == PRODUCT_PACKET_OK);
+  assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+  assert(flow_observe_calls == fo0 + 1 && g->skimg2_evals == e0 && g->skimg2_plan_hits == ph0 + 1);
+
+  /* 4b. Invalidation on policy_recog_rev change during flow_observe (POST-observe mismatch):
+   *     must fall back cleanly with EXACTLY 1 flow_observe call (never 2!) and 2 evals. */
+  controlled_policy_recog_rev = 1;
   e0 = g->skimg2_evals; ph0 = g->skimg2_plan_hits; fo0 = flow_observe_calls;
   l = scoped_lease(8080, 100, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
   l.assignment.source_is_a = 1;
@@ -2482,7 +2498,7 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     ) == PRODUCT_PACKET_OK);
   assert(ev.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
   assert(flow_observe_calls == fo0 + 1 && g->skimg2_evals == e0 + 2 && g->skimg2_plan_hits == ph0);
-  assert(plan_slots[2].dir[0].recognition_revision == 4);
+  assert(plan_slots[2].dir[0].policy_recog_rev == 1);
 
   /* 5. Invalidation on UID / net_ctx / device_direction change: must miss and re-evaluate. */
   e0 = g->skimg2_evals; ph0 = g->skimg2_plan_hits;

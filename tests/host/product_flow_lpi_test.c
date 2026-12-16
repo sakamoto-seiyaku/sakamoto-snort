@@ -137,10 +137,17 @@ static void multi_result_and_reuse (void)
           && recognition.sequence[0].payload_packet == 1
           && recognition.sequence[1].id == 1001 && recognition.sequence[1].payload_packet == 2);
   uint64_t published=product_flow_lpi(o.entry)->protocols;
+  uint8_t prev_policy_recog_rev=o.entry->policy_recog_rev;
+  uint32_t prev_recog_rev=o.entry->recognition_revision;
+  assert(prev_policy_recog_rev==2);
   uint8_t tiny=0xfe;
   f.transport_length=9;
   assert (product_flow_entry_identify(pool,o.slot,9,instance,&f,&tiny,1)==0);
   assert (product_flow_lpi(o.entry)->available && product_flow_lpi(o.entry)->protocols==published);
+  /* LPI miss still increments recognition_revision for observation payload_packets,
+   * but leaves policy_recog_rev unchanged so SKIMG002 flow_plans stay valid. */
+  assert (o.entry->recognition_revision == prev_recog_rev + 1);
+  assert (o.entry->policy_recog_rev == prev_policy_recog_rev);
   uint32_t revision = o.entry->recognition_revision;
   assert (product_flow_runtime_close(pool,o.slot,9,instance,PRODUCT_FLOW_END_CLOSED)==0);
   assert (o.entry->recognition_revision > revision);

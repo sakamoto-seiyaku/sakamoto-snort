@@ -39,13 +39,13 @@ for source in (graph, header, nfq, tun):
 assert "product_packet_graph_external_result_t" not in header
 
 origin = body(graph, "VLIB_NODE_FN (product_packet_origin_completion_node)")
-assert "switch (completion.obligation.kind)" in origin
+assert "switch (cp->obligation.kind)" in origin
 assert origin.count("vlib_buffer_free (vm, &bi, 1)") == 1
 assert "product_origin_reclaim_flush (vm, &reclaim)" in origin
 reclaim = body(graph, "product_origin_reclaim_flush (")
 assert reclaim.index("product_root_nfqueue_complete_batch_from_graph") < reclaim.index("vlib_buffer_free (vm, native, n_native)")
 for endpoint in ("product_root_nfqueue_complete_from_graph", "product_vpn_tun_complete_from_graph"):
-    assert origin.count(endpoint + " (vm, bi, &completion)") == 1
+    assert origin.count(endpoint + " (vm, bi, cp)") == 1
     assert origin.index(endpoint) < origin.index("vlib_buffer_free")
 for forbidden in ("product_packet_parse", "product_owner_assign", "product_packet_graph_policy_on_owner"):
     assert forbidden not in origin, forbidden

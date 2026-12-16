@@ -72,7 +72,9 @@ if [[ "$vpn_tcp_buffer_experiment" != ON && "$vpn_tcp_buffer_experiment" != OFF 
   echo "SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT must be ON or OFF" >&2
   exit 2
 fi
-vpn_tcp_window_bytes="${SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES-131072}"
+vpn_tcp_window_default=262144
+if [[ "$vpn_tcp_buffer_experiment" == OFF ]]; then vpn_tcp_window_default=131072; fi
+vpn_tcp_window_bytes="${SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES-$vpn_tcp_window_default}"
 case "$vpn_tcp_window_bytes" in
   131072|262144) ;;
   *) echo "SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES must be 131072|262144" >&2; exit 2 ;;

@@ -129,7 +129,11 @@ function(hev_tuning target setting default choices description)
   target_compile_definitions(${target} PUBLIC "${key}=${${key}}")
 endfunction()
 
-hev_tuning(sakamoto_hev_lwip TCP_WINDOW_BYTES 131072 "131072|262144"
+set(tcp_window_default 262144)
+if(NOT SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT)
+  set(tcp_window_default 131072)
+endif()
+hev_tuning(sakamoto_hev_lwip TCP_WINDOW_BYTES ${tcp_window_default} "131072|262144"
   "Wide TCP send buffer and Direct ring bytes")
 if(NOT SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT AND
    NOT SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES STREQUAL "131072")
@@ -193,6 +197,12 @@ target_link_libraries(sakamoto_hev_owner PUBLIC sakamoto_hev_session
   "-Wl,--start-group" sakamoto_hev_memory sakamoto_hev_lwip "-Wl,--end-group")
 target_compile_options(sakamoto_hev_owner PRIVATE -Wall -Wextra -Werror
   -fvisibility=hidden)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  foreach(hev_target IN ITEMS sakamoto_hev_task sakamoto_hev_lwip
+      sakamoto_hev_memory sakamoto_hev_session sakamoto_hev_owner)
+    target_compile_options(${hev_target} PRIVATE -moutline-atomics)
+  endforeach()
+endif()
 
 option(SAKAMOTO_HEV_TESTS "Build standalone real-dependency seam tests" OFF)
 if(SAKAMOTO_HEV_TESTS)

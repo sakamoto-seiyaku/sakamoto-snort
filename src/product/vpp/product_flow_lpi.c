@@ -311,6 +311,11 @@ product_flow_entry_status_t product_flow_entry_identify (
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
   product_lpi_state_t *state = &product_flow_recog_acquire (entry)->lpi;
+  uint64_t prev_protocols = state->protocols;
+  uint32_t prev_ext_protocols = state->extended_protocols;
+  uint8_t prev_available = state->available;
+  uint8_t prev_ech = state->ech_seen;
+  uint8_t prev_grpc = state->grpc_seen;
   uint64_t previous = product_flow_scheduled_deadline (entry);
   product_flow_sni_observe (entry, facts, payload, length);
   product_flow_http_observe (entry, facts, payload, length);
@@ -328,13 +333,15 @@ product_flow_entry_status_t product_flow_entry_identify (
     if (new_sni) {
       record_result (state, sni_id, side);
       ++entry->recognition_revision;
+      entry->policy_recog_rev = (uint8_t) ((entry->policy_recog_rev + 1U) & 0x7FU);
     }
     if (product_flow_entry_identify_complete_slow (entry))
       entry->http.identify_done = 1U;
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
   }
   /* Each submit changes payload_packets even on a miss. A rejected submit
-   * changes stop_reason. Include all results of this packet in one revision. */
+   * changes stop_reason. Include all results of this packet in one revision.
+   * policy_recog_rev bumps only when policy-visible LPI facts actually change. */
   ++entry->recognition_revision;
   /* A coalesced TCP span may exceed the entire recognition budget on the
    * first submit. Inspect the remaining stream prefix, never a partial UDP
@@ -343,7 +350,10 @@ product_flow_entry_status_t product_flow_entry_identify (
     length = PRODUCT_LPI_MAX_BYTES - state->bytes;
   if (length > PRODUCT_LPI_MAX_BYTES - state->bytes) {
     state->stop_reason = PRODUCT_LPI_STOP_BYTE_BUDGET;
-    if (new_sni) record_result (state, sni_id, side);
+    if (new_sni) {
+      record_result (state, sni_id, side);
+      entry->policy_recog_rev = (uint8_t) ((entry->policy_recog_rev + 1U) & 0x7FU);
+    }
     if (product_flow_entry_identify_complete_slow (entry))
       entry->http.identify_done = 1U;
     return PRODUCT_FLOW_ENTRY_STATUS_OK;
@@ -370,6 +380,10 @@ product_flow_entry_status_t product_flow_entry_identify (
   state->last_outcome = result ? PRODUCT_LPI_MAPPED : id ? PRODUCT_LPI_UNMAPPED : PRODUCT_LPI_MISS;
   state->protocols |= result;
   state->available = state->protocols != 0;
+  if (state->protocols != prev_protocols || state->available != prev_available
+      || state->extended_protocols != prev_ext_protocols
+      || state->ech_seen != prev_ech || state->grpc_seen != prev_grpc)
+    entry->policy_recog_rev = (uint8_t) ((entry->policy_recog_rev + 1U) & 0x7FU);
   if (state->attempts == PRODUCT_LPI_MAX_ATTEMPTS)
     state->stop_reason = PRODUCT_LPI_STOP_PACKET_BUDGET;
   else if (state->bytes == PRODUCT_LPI_MAX_BYTES)

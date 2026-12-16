@@ -252,9 +252,13 @@ int main(void){
  assert(product_packet_graph_start_external(&vm,42,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
  assert(skimg2_allow_lease_last==0);
  assert(g->primary_credit_limit==48 && g->enabled && g->accepting && g->adapter_kind==PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE);
- assert(!g->owner_map.root_hash_owners && !setenv(align,"1",1));
+ assert(g->owner_map.root_hash_owners==2 && !setenv(align,"0",1));
  unsigned before=calls;
  assert(!product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE) && calls==before);
+ g->enabled=g->accepting=0;g->primary_credit_limit=1;
+ assert(product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
+ assert(g->primary_credit_limit==48 && g->generation==43 && !g->owner_map.root_hash_owners);
+ assert(!setenv(align,"1",1));
  g->enabled=g->accepting=0;g->primary_credit_limit=1;
  assert(product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
  assert(g->primary_credit_limit==48 && g->generation==43 && g->owner_map.root_hash_owners==2);

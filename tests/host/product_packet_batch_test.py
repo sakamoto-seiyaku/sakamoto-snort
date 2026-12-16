@@ -789,7 +789,8 @@ static void window_credit(void) {
   const char *key="SAKAMOTO_PRODUCT_VPN_WINDOW_CREDIT";
   product_packet_graph_main_t *g=&product_packet_graph_main;
   assert(!unsetenv(key));
-  assert(!product_window_credit_enabled(PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
+  assert(product_window_credit_enabled(PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
+  assert(!product_window_credit_enabled(PRODUCT_ADAPTER_OBLIGATION_NONE));
   start_hold();
   g->window_credit=product_window_credit_enabled(g->adapter_kind);
   assert(g->window_credit);

@@ -180,7 +180,7 @@ typedef struct
   uint8_t root_dns_tcp_taken : 1;
   uint8_t vpn_dns_tcp_taken : 1;
   uint8_t vpn_dns_tcp_decided : 1;
-  uint8_t reserved_pad : 7;
+  uint8_t policy_recog_rev : 7; /* Incremented only when SKIMG002-visible LPI facts change. */
 
   /* CL 3 (192..255): Full key and out-of-line slab pointers (untouched on steady state). */
   _Alignas (uint64_t) product_canonical_owner_key_t key;

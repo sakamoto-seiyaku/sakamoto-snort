@@ -54,14 +54,14 @@ def check_experiments():
         parser = builder[builder.index('# Accept the same explicit'):builder.index('if [[ "$root_batch_experiment" != ON')]
         key = 'SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT'
         assert f'-D{key}=$vpn_tcp_buffer_experiment' in builder.replace('"', '')
-        for selected, size in ((None, '131072'), ('ON', '131072'), ('OFF', '32768')):
+        for selected, size in ((None, '262144'), ('ON', '262144'), ('OFF', '32768')):
             environment = {'PATH': os.environ['PATH']}
             if selected:
                 environment[key] = selected
             command = ['bash', '-ec', parser + 'echo "$vpn_tcp_buffer_experiment $vpn_tcp_buffer_bytes"', 'flags']
             assert subprocess.check_output(command, env=environment, text=True).split() == [selected or 'ON', size]
         tuning = {
-            'TCP_WINDOW_BYTES': ('131072', '262144'),
+            'TCP_WINDOW_BYTES': ('262144', '131072'),
             'TCP_COMMIT_MSS': ('4', '1', '2', '8'),
             'TCP_CREDIT_PACING': ('1', '0'),
             'REACTOR_CADENCE': ('0', '1', '4'),
@@ -78,8 +78,10 @@ def check_experiments():
         for arm, choices in tuning.items():
             key = 'SAKAMOTO_PRODUCT_VPN_' + arm
             name = 'vpn_' + arm.lower()
-            if arm in ('TCP_COMMIT_MSS', 'TCP_RCV_WND_BYTES'):
-                default = 'commit_mss_default' if arm == 'TCP_COMMIT_MSS' else 'rcv_wnd_default'
+            if arm in ('TCP_COMMIT_MSS', 'TCP_RCV_WND_BYTES', 'TCP_WINDOW_BYTES'):
+                default = ('commit_mss_default' if arm == 'TCP_COMMIT_MSS'
+                           else 'rcv_wnd_default' if arm == 'TCP_RCV_WND_BYTES'
+                           else 'tcp_window_default')
                 assert f'set({default} {choices[0]})' in cmake and f' {arm} ${{{default}}} "' in cmake
             else:
                 assert f' {arm} {choices[0]} "' in cmake

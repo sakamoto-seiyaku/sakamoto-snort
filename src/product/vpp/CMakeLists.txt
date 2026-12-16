@@ -367,6 +367,9 @@ target_include_directories(product_core_plugin PRIVATE
 target_compile_options(product_core_plugin PRIVATE "$<$<CONFIG:Release>:-O3>")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   target_compile_options(product_core_plugin PRIVATE -march=x86-64-v2)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  # Runtime-dispatched ARMv8.1 LSE atomics (ldaddal/casal) with ARMv8.0 fallback.
+  target_compile_options(product_core_plugin PRIVATE -moutline-atomics)
 endif()
 target_compile_definitions(product_core_plugin PRIVATE
   SAKAMOTO_PRODUCT_VPP_REVISION="${SAKAMOTO_PRODUCT_VPP_REVISION}"
