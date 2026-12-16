@@ -19,18 +19,23 @@ _Static_assert(sizeof(allocation_header_t) % _Alignof(max_align_t) == 0,
                "lwIP allocation header must preserve max_align_t alignment");
 
 enum {
-  LWIP_SLAB_CLASSES = 3,
+  LWIP_SLAB_CLASSES = 4,
   LWIP_SLAB_NONE = UINT16_MAX
 };
 
-static const size_t lwip_slab_sizes[LWIP_SLAB_CLASSES] = { 128U, 256U, 2176U };
-static const uint16_t lwip_slab_caps[LWIP_SLAB_CLASSES] = { 64U, 32U, 32U };
+/* Tight non-bloating size classes matched to exact lwIP hot objects
+ * (pbuf=24B, tcp_seg=32B, udp_pcb/FIN PBUF_RAM<=96B, tcp_pcb=256..320B,
+ * PBUF_POOL=8248+pbuf<=8448B). Unmatched sizes fall through to exact malloc()
+ * so long-lived allocations never suffer multi-kilobyte internal fragmentation. */
+static const size_t lwip_slab_sizes[LWIP_SLAB_CLASSES] = { 32U, 96U, 320U, 8448U };
+static const uint16_t lwip_slab_caps[LWIP_SLAB_CLASSES] = { 64U, 64U, 32U, 16U };
 
 static inline uint16_t lwip_slab_class_for(size_t size)
 {
-  if (size <= lwip_slab_sizes[0]) return 0U;
-  if (size <= lwip_slab_sizes[1]) return 1U;
-  if (size <= lwip_slab_sizes[2]) return 2U;
+  if (size <= 32U) return 0U;
+  if (size <= 96U) return 1U;
+  if (size >= 240U && size <= 320U) return 2U;
+  if (size >= 8192U && size <= 8448U) return 3U;
   return LWIP_SLAB_NONE;
 }
 

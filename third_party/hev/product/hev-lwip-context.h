@@ -100,10 +100,10 @@ typedef struct {
   size_t heap_live, heap_bytes, heap_peak_bytes;
   uint64_t heap_allocations, heap_frees;
   /* Per-owner single-threaded LIFO slab cache for hot lwIP allocations
-   * (struct pbuf, tcp_seg, PBUF_RAM headers, PBUF_POOL). Opt-in via
+   * (struct pbuf/tcp_seg, PBUF_RAM/udp_pcb, tcp_pcb, PBUF_POOL). Opt-in via
    * slab_cache_enabled and drained on idle/quiesce/destroy. */
-  void *slab_head[3];
-  uint16_t slab_count[3];
+  void *slab_head[4];
+  uint16_t slab_count[4];
   uint8_t slab_cache_enabled;
   uint64_t slab_hits, slab_misses;
 } hev_lwip_context_t;

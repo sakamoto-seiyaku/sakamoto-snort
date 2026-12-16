@@ -150,34 +150,42 @@ int main(void)
   fin_credit(&a);
   assert(!a.heap_live && !a.heap_bytes && !a.pbufs);
   assert(a.heap_allocations == a.heap_frees);
-  /* Exercise per-owner lock-free slab cache across all 3 size classes + oversize + drain. */
+  /* Exercise per-owner lock-free slab cache across all 4 tight classes + unslotted + drain. */
   a.slab_cache_enabled = 1;
   uint64_t allocs_before = a.heap_allocations;
-  void *s0a = hev_lwip_malloc(64);
-  void *s1a = hev_lwip_malloc(200);
-  void *s2a = hev_lwip_malloc(2072);
-  void *sbig = hev_lwip_malloc(4096);
-  assert(s0a && s1a && s2a && sbig);
+  void *s0a = hev_lwip_malloc(32);
+  void *s1a = hev_lwip_malloc(88);
+  void *s2a = hev_lwip_malloc(264);
+  void *s3a = hev_lwip_malloc(8272);
+  void *smid = hev_lwip_malloc(180);   /* unslotted gap: exact malloc, zero bloat */
+  void *sbig = hev_lwip_malloc(16384); /* oversize: exact malloc */
+  assert(s0a && s1a && s2a && s3a && smid && sbig);
   assert((uintptr_t)s0a % _Alignof(max_align_t) == 0);
   assert((uintptr_t)s1a % _Alignof(max_align_t) == 0);
   assert((uintptr_t)s2a % _Alignof(max_align_t) == 0);
-  assert(a.slab_misses == 4 && a.slab_hits == 0);
-  hev_lwip_free(s0a); hev_lwip_free(s1a); hev_lwip_free(s2a); hev_lwip_free(sbig);
-  assert(a.slab_count[0] == 1 && a.slab_count[1] == 1 && a.slab_count[2] == 1);
+  assert((uintptr_t)s3a % _Alignof(max_align_t) == 0);
+  assert(a.slab_misses == 6 && a.slab_hits == 0);
+  hev_lwip_free(s0a); hev_lwip_free(s1a); hev_lwip_free(s2a); hev_lwip_free(s3a);
+  hev_lwip_free(smid); hev_lwip_free(sbig);
+  assert(a.slab_count[0] == 1 && a.slab_count[1] == 1 &&
+         a.slab_count[2] == 1 && a.slab_count[3] == 1);
   assert(a.heap_live == 0 && a.heap_bytes == 0);
-  void *s0b = hev_lwip_malloc(48);
-  void *s1b = hev_lwip_malloc(180);
-  void *s2b = hev_lwip_malloc(2048);
-  assert(s0b == s0a && s1b == s1a && s2b == s2a);
-  assert(a.slab_hits == 3 && a.slab_count[0] == 0 && a.slab_count[1] == 0 && a.slab_count[2] == 0);
-  assert(a.heap_live == 3 && a.heap_bytes == 48 + 180 + 2048);
-  hev_lwip_free(s0b); hev_lwip_free(s1b); hev_lwip_free(s2b);
-  assert(a.slab_count[0] == 1 && a.slab_count[1] == 1 && a.slab_count[2] == 1);
+  void *s0b = hev_lwip_malloc(24);
+  void *s1b = hev_lwip_malloc(72);
+  void *s2b = hev_lwip_malloc(256);
+  void *s3b = hev_lwip_malloc(8248);
+  assert(s0b == s0a && s1b == s1a && s2b == s2a && s3b == s3a);
+  assert(a.slab_hits == 4 && a.slab_count[0] == 0 && a.slab_count[1] == 0 &&
+         a.slab_count[2] == 0 && a.slab_count[3] == 0);
+  assert(a.heap_live == 4 && a.heap_bytes == 24 + 72 + 256 + 8248);
+  hev_lwip_free(s0b); hev_lwip_free(s1b); hev_lwip_free(s2b); hev_lwip_free(s3b);
+  assert(a.slab_count[0] == 1 && a.slab_count[1] == 1 &&
+         a.slab_count[2] == 1 && a.slab_count[3] == 1);
   hev_lwip_context_drain_cache(&a);
-  assert(a.slab_count[0] == 0 && a.slab_count[1] == 0 && a.slab_count[2] == 0);
-  assert(a.slab_head[0] == NULL && a.slab_head[1] == NULL && a.slab_head[2] == NULL);
+  for (unsigned c = 0; c < 4; ++c)
+    assert(a.slab_count[c] == 0 && a.slab_head[c] == NULL);
   assert(a.heap_live == 0 && a.heap_bytes == 0 && a.heap_allocations == a.heap_frees);
-  assert(a.heap_allocations == allocs_before + 7);
+  assert(a.heap_allocations == allocs_before + 10);
   assert(!b.heap_live && !b.heap_bytes && b.heap_allocations == b.heap_frees);
   hev_lwip_context_bind(NULL);
   hev_lwip_free(NULL);

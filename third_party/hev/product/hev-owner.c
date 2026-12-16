@@ -2591,7 +2591,8 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
     }
   } else if (owner->stats.running && !owner->stats.sessions && !owner->lwip.detached &&
              !owner->lwip.pbufs &&
-             (owner->lwip.slab_count[0] || owner->lwip.slab_count[1] || owner->lwip.slab_count[2])) {
+             (owner->lwip.slab_count[0] || owner->lwip.slab_count[1] ||
+              owner->lwip.slab_count[2] || owner->lwip.slab_count[3])) {
     /* Reclaim owner-local slab cache when fully idle so idle RSS stays flat. */
     hev_lwip_context_drain_cache(&owner->lwip);
   }
