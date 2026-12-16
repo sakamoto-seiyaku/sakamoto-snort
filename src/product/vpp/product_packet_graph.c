@@ -53,10 +53,50 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <time.h>
-#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 #include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
 #endif
+
+static size_t
+product_graph_lazy_zero_round_bytes (size_t bytes)
+{
+  long pg = sysconf (_SC_PAGESIZE);
+  size_t page = (pg > 0) ? (size_t) pg : 4096U;
+  if (bytes == 0 || bytes > SIZE_MAX - (page - 1U))
+    return 0;
+  return (bytes + page - 1U) & ~(page - 1U);
+}
+
+static void *
+product_graph_lazy_zero_alloc (size_t mapped_bytes)
+{
+  if (!mapped_bytes)
+    return NULL;
+  /* Bypass libvppinfra's calloc interposition so large per-worker arenas stay demand-paged. */
+  void *p = mmap (NULL, mapped_bytes, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? NULL : p;
+}
+
+static void
+product_graph_lazy_zero_reset (void *p, size_t mapped_bytes)
+{
+  if (!p || !mapped_bytes)
+    return;
+  if (madvise (p, mapped_bytes, MADV_DONTNEED) != 0)
+    clib_memset (p, 0, mapped_bytes);
+}
+
+static void
+product_graph_lazy_zero_free (void *p, size_t mapped_bytes)
+{
+  if (p && mapped_bytes)
+    munmap (p, mapped_bytes);
+}
 
 #define PRODUCT_GRAPH_VECTOR_COUNT 8
 #define PRODUCT_GRAPH_WORKERS PRODUCT_VPP_MAX_FLOW_OWNERS
@@ -575,6 +615,8 @@ typedef struct
   product_skimg2_slot_t skimg2_slot;
   product_flow_scope_slot_t *flow_scopes[PRODUCT_GRAPH_WORKERS];
   product_flow_skimg2_plan_t *flow_plans[PRODUCT_GRAPH_WORKERS];
+  size_t flow_scopes_bytes;
+  size_t flow_plans_bytes;
   product_policy_frame_telemetry_t *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
   const product_skimg2_handle_t *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS];
   u64 skimg2_worker_frame_now_ns[PRODUCT_GRAPH_WORKERS];
@@ -4069,18 +4111,27 @@ product_packet_graph_flow_pools_reset (product_packet_graph_main_t *graph)
   /* Flow-query cursors and bounded per-owner tables use u32 slot positions. */
   if (graph->owner_count > UINT32_MAX / graph->flow_capacity)
     goto failed;
+  if ((size_t) graph->flow_capacity > SIZE_MAX / sizeof (product_flow_scope_slot_t)
+      || (size_t) graph->flow_capacity > SIZE_MAX / sizeof (product_flow_skimg2_plan_t))
+    goto failed;
+  size_t scopes_req = (size_t) graph->flow_capacity * sizeof (product_flow_scope_slot_t);
+  size_t plans_req = (size_t) graph->flow_capacity * sizeof (product_flow_skimg2_plan_t);
+  size_t scopes_mapped = product_graph_lazy_zero_round_bytes (scopes_req);
+  size_t plans_mapped = product_graph_lazy_zero_round_bytes (plans_req);
+  if (!scopes_mapped || !plans_mapped)
+    goto failed;
+  graph->flow_scopes_bytes = scopes_mapped;
+  graph->flow_plans_bytes = plans_mapped;
   for (worker = 0; worker < product_packet_graph_worker_count (); worker++)
     {
       if (product_flow_runtime_create (
             &graph->flow_pools[worker], (u16) worker, product_packet_graph_worker_count (),
             graph->generation, graph->flow_capacity) != PRODUCT_FLOW_ENTRY_STATUS_OK)
         goto failed;
-      graph->flow_scopes[worker] = calloc (
-        graph->flow_capacity, sizeof (product_flow_scope_slot_t));
+      graph->flow_scopes[worker] = product_graph_lazy_zero_alloc (scopes_mapped);
       if (!graph->flow_scopes[worker])
         goto failed;
-      graph->flow_plans[worker] = calloc (
-        graph->flow_capacity, sizeof (product_flow_skimg2_plan_t));
+      graph->flow_plans[worker] = product_graph_lazy_zero_alloc (plans_mapped);
       if (!graph->flow_plans[worker])
         goto failed;
       graph->http_txn_scratch[worker] = calloc (1, sizeof (product_flow_http_snapshot_t));
@@ -4138,8 +4189,7 @@ product_packet_graph_skimg2_release_all_bindings (product_packet_graph_main_t *g
                     }
                 }
             }
-          clib_memset (graph->flow_scopes[w], 0,
-                       (size_t) graph->flow_capacity * sizeof (product_flow_scope_slot_t));
+          product_graph_lazy_zero_reset (graph->flow_scopes[w], graph->flow_scopes_bytes);
         }
       if (cur)
         product_skimg2_scope_release_worker_leases (cur, w, now_ns);
@@ -4157,9 +4207,9 @@ product_packet_graph_flow_pools_abort (product_packet_graph_main_t *graph)
     {
       product_flow_runtime_destroy (graph->flow_pools[worker]);
       graph->flow_pools[worker] = 0;
-      free (graph->flow_scopes[worker]);
+      product_graph_lazy_zero_free (graph->flow_scopes[worker], graph->flow_scopes_bytes);
       graph->flow_scopes[worker] = 0;
-      free (graph->flow_plans[worker]);
+      product_graph_lazy_zero_free (graph->flow_plans[worker], graph->flow_plans_bytes);
       graph->flow_plans[worker] = 0;
       product_dns_owner_stop (&graph->dns_requests[worker]);
       product_dns_tcp_stop (&graph->dns_tcp[worker]);
@@ -4170,6 +4220,8 @@ product_packet_graph_flow_pools_abort (product_packet_graph_main_t *graph)
       product_dns_assoc_close (graph->dns_assoc[worker]);
       graph->dns_assoc[worker] = 0;
     }
+  graph->flow_scopes_bytes = 0;
+  graph->flow_plans_bytes = 0;
   clib_atomic_store_rel_n (&graph->flow_pools_initialized, 0);
 }
 
@@ -4186,8 +4238,7 @@ product_packet_graph_flow_pools_flush (product_packet_graph_main_t *graph)
   for (worker = 0; worker < product_packet_graph_worker_count (); worker++)
     {
       if (graph->flow_plans[worker])
-        clib_memset (graph->flow_plans[worker], 0,
-                     (size_t) graph->flow_capacity * sizeof (product_flow_skimg2_plan_t));
+        product_graph_lazy_zero_reset (graph->flow_plans[worker], graph->flow_plans_bytes);
       if (PREDICT_FALSE (product_flow_runtime_flush (graph->flow_pools[worker]) !=
                         PRODUCT_FLOW_ENTRY_STATUS_OK))
         clib_panic ("FlowRuntime flush attempted before END graph drain");
