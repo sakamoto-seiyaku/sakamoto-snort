@@ -68,7 +68,7 @@ void *hev_lwip_direct_ring_alloc(size_t bytes)
   hev_lwip_context_t *ctx = current;
   size_t map_bytes = direct_ring_map_bytes(ctx, bytes);
   if (!map_bytes) return NULL;
-  if (ctx && ctx->slab_cache_enabled && ctx->ring_pool_count > 0) {
+  if (ctx && ctx->slab_cache_enabled) {
     for (unsigned i = ctx->ring_pool_count; i-- > 0;) {
       if (ctx->ring_pool[i].map_bytes == map_bytes) {
         void *ptr = ctx->ring_pool[i].ptr;

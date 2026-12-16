@@ -1532,10 +1532,16 @@ static int pool_broker(void *opaque, uint64_t generation, uint64_t session, int 
 {
   pool_fixture_t *pf = opaque;
   assert(generation == pf->generation && session);
-  int nodelay = 0;
-  socklen_t optlen = sizeof(nodelay);
-  assert(!getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, &optlen) && nodelay == 1);
-  ++pf->nodelay_checked;
+  int stype = 0;
+  socklen_t sl = sizeof(stype);
+  assert(!getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &sl));
+  assert(stype == SOCK_STREAM || stype == SOCK_DGRAM);
+  if (stype == SOCK_STREAM) {
+    int nodelay = 0;
+    socklen_t optlen = sizeof(nodelay);
+    assert(!getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, &optlen) && nodelay == 1);
+    ++pf->nodelay_checked;
+  }
   ++pf->total_requests;
   if (session & (UINT64_C(1) << 62)) {
     assert(pf->pool_count < 32);
@@ -1923,8 +1929,17 @@ static void tcp_socket_pool_lifecycle(int family)
     };
     pf4.owner = hev_owner_create(&cfg4);
     assert(pf4.owner != NULL);
-    /* Enable Path A Mode 1 (DIRECT_DEFAULT) on epoch 77, context 1. */
+    /* Enable Path A Mode 1 (DIRECT_DEFAULT) on epoch 77, context 1.
+     * Keep an anchor flow live so the owner is non-idle while 3 sequential
+     * flows exercise ring_pool reuse, then close the anchor to verify idle drain. */
     assert(hev_owner_set_direct_underlay(pf4.owner, pf4.generation, 1, 77, 0, 1, 1) == 0);
+    pool_inject_syn(&pf4, 24000, port_da);
+    (void)hev_owner_step(pf4.owner, 16, 10000);
+    pool_inject_tcp(&pf4, 24000, port_da, 0x10, 100001U + 24000U, pf4.last_syn_ack_seq + 1U);
+    for (unsigned k = 0; k < 4; ++k) (void)hev_owner_step(pf4.owner, 16, 10000);
+    int anchor_accepted = accept(srv_da, NULL, NULL);
+    assert(anchor_accepted >= 0);
+    uint32_t anchor_ack = pf4.last_syn_ack_seq + 1U;
     for (uint16_t sp = 24001; sp <= 24003; ++sp) {
       unsigned prev_syn = pf4.syn_acks;
       pool_inject_syn(&pf4, sp, port_da);
@@ -1941,8 +1956,13 @@ static void tcp_socket_pool_lifecycle(int family)
     }
     s = hev_owner_snapshot(pf4.owner);
     assert(s.direct_auth_mode == 1 && s.direct_underlay_epoch == 77);
-    assert(s.direct_auth_hits == 3 && s.direct_auth_fallbacks == 0 && s.broker_requested == 0);
-    assert(s.ring_pool_hits >= 2 || s.sessions_closed == 3);
+    assert(s.direct_auth_hits == 4 && s.direct_auth_fallbacks == 0 && s.broker_requested == 0);
+    assert(s.ring_pool_hits == 2 && s.ring_pool_misses == 2 && s.sessions_closed == 3);
+    close(anchor_accepted);
+    pool_inject_tcp(&pf4, 24000, port_da, 0x04, 100001U + 24000U, anchor_ack);
+    for (unsigned k = 0; k < 8; ++k) (void)hev_owner_step(pf4.owner, 16, 10000);
+    s = hev_owner_snapshot(pf4.owner);
+    assert(s.sessions == 0 && s.sessions_closed == 4);
     /* Invalidate epoch 77 -> clears direct auth cleanly. */
     assert(hev_owner_invalidate_underlay(pf4.owner, pf4.generation, 77) == 0);
     s = hev_owner_snapshot(pf4.owner);
@@ -1961,6 +1981,33 @@ static void tcp_socket_pool_lifecycle(int family)
     s = hev_owner_snapshot(pf4.owner);
     assert(s.direct_auth_fallbacks == 3 && s.direct_auth_latched_fallback == 1);
     assert(s.broker_requested >= 3 && pf4.batch_calls >= 1);
+    /* Mode 2 UDP fallback + 3-failure latch on fresh epoch 89. */
+    pf4.epoch = 89;
+    uint64_t prev_broker_req = s.broker_requested;
+    assert(hev_owner_set_direct_underlay(pf4.owner, pf4.generation, 2, 89, 0x1234ULL, 2, 1) == 0);
+    for (uint16_t sp = 25010; sp <= 25012; ++sp) {
+      uint8_t udp[32];
+      memset(udp, 0, sizeof(udp));
+      udp[0] = 0x45; udp[2] = 0; udp[3] = 32; udp[8] = 64; udp[9] = 17;
+      udp[12] = 127; udp[15] = 1; udp[16] = 127; udp[19] = 1;
+      uint32_t sum = 0;
+      for (unsigned i = 0; i < 20; i += 2) sum += ((uint32_t)udp[i] << 8) | udp[i + 1];
+      while (sum >> 16) sum = (sum & 0xffffU) + (sum >> 16);
+      uint16_t csum = (uint16_t)~sum;
+      udp[10] = (uint8_t)(csum >> 8); udp[11] = (uint8_t)csum;
+      udp[20] = (uint8_t)(sp >> 8); udp[21] = (uint8_t)sp;
+      udp[22] = (uint8_t)(port_da >> 8); udp[23] = (uint8_t)port_da;
+      udp[24] = 0; udp[25] = 12;
+      udp[28] = 'u'; udp[29] = 'd'; udp[30] = 'p'; udp[31] = '!';
+      hev_owner_facts_t uf = {.uid = 10099, .availability = HEV_OWNER_UID_KNOWN};
+      assert(hev_owner_input_copy(pf4.owner, udp, sizeof(udp), &uf,
+                                  pf4.generation) == HEV_OWNER_INPUT_ACCEPTED);
+      (void)hev_owner_step(pf4.owner, 16, 10000);
+      pool_complete_all(&pf4);
+    }
+    s = hev_owner_snapshot(pf4.owner);
+    assert(s.direct_auth_fallbacks == 6 && s.direct_auth_latched_fallback == 1);
+    assert(s.broker_requested >= prev_broker_req + 3);
     hev_owner_quiesce(pf4.owner);
     for (unsigned k = 0; k < 40 && !hev_owner_snapshot(pf4.owner).stopped; ++k) {
       struct pollfd p = {hev_owner_poll_fd(pf4.owner), POLLIN, 0};

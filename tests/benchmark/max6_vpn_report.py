@@ -650,6 +650,7 @@ def collect(folder, plan=None):
                 require(meta["generation"] == generation and meta["case_id"] == case_id,
                         "case or sequence generation mismatch")
                 data[name] = measure(folder / name, idx)
+                errors.pop(name, None)
             except (ValueError, RuntimeError, OSError, KeyError, TypeError, ArithmeticError, IndexError) as error:
                 errors.setdefault(name, str(error))
     return dict(path=str(folder), index=idx, data=data, errors=errors)

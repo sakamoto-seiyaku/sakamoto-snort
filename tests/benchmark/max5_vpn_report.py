@@ -403,11 +403,12 @@ def measure(folder, index):
     if spec["case"].startswith("udp-"):
         require(counters["flow_stack.udp_send.datagrams"] >= result["delivered_packets"],
                 "peer UDP delivery exceeds HEV sends")
+    cold_auth = (counters["flow_stack.status.broker_requests"]
+                 + counters.get("flow_stack.direct_auth.hits", 0))
     if name.startswith("idle-burst"):
-        require(counters["flow_stack.status.broker_requests"] >= 16, "missing cold authorizations")
+        require(cold_auth >= 16, "missing cold authorizations")
     if name.startswith("warm-"):
-        require(counters["flow_stack.status.broker_requests"] == 0,
-                "warm burst opened a new socket")
+        require(cold_auth == 0, "warm burst opened a new socket")
     cpu["generator"] = client["generator_cpu_seconds"]
     cpu["peer"] = peer["peer_cpu_seconds"] - reset["peer_cpu_seconds"]
     require(all(math.isfinite(v) and v >= 0 for v in cpu.values()), "invalid CPU delta")

@@ -674,8 +674,16 @@ Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeRecvBatch(
 
     ssize_t n;
     do {
+        errno = 0;
         n = recvmsg((int)channel_fd, &message, MSG_CMSG_CLOEXEC);
     } while (n < 0 && errno == EINTR);
+
+    if (n < 0) {
+        int err = errno ? errno : EIO;
+        jint meta[2] = { err, 0 };
+        (*env)->SetIntArrayRegion(env, out_counts, 0, 2, meta);
+        return -1;
+    }
 
     int raw_fds[16];
     int fd_count = 0;
@@ -698,14 +706,6 @@ Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeRecvBatch(
         }
     }
 
-    if (n < 0) {
-        int err = errno;
-        for (int i = 0; i < fd_count; ++i)
-            if (raw_fds[i] >= 0) close(raw_fds[i]);
-        jint meta[2] = { err, 0 };
-        (*env)->SetIntArrayRegion(env, out_counts, 0, 2, meta);
-        return -1;
-    }
     if (n == 0) {
         for (int i = 0; i < fd_count; ++i)
             if (raw_fds[i] >= 0) close(raw_fds[i]);
@@ -746,6 +746,7 @@ Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeBindSocket(
     if (fd < 0 || net_handle == 0) return -EINVAL;
     pthread_once(&sakamoto_multinet_once, sakamoto_init_multinet);
     if (!sakamoto_setsocknetwork_sym) return -ENOSYS;
+    errno = 0;
     if (sakamoto_setsocknetwork_sym((uint64_t)net_handle, (int)fd) != 0)
         return errno ? -errno : -EIO;
     return 0;
@@ -758,6 +759,7 @@ Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeCloseFd(
     (void)env;
     (void)clazz;
     if (fd < 0) return -EBADF;
+    errno = 0;
     if (close((int)fd) != 0) return errno ? -errno : -EIO;
     return 0;
 }
@@ -771,8 +773,10 @@ Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeSendControl(
     unsigned char buf[64];
     (*env)->GetByteArrayRegion(env, data, 0, length, (jbyte *)buf);
     if ((*env)->ExceptionCheck(env)) return -EFAULT;
+    errno = 0;
     ssize_t sent = sendto((int)channel_fd, buf, (size_t)length,
                           MSG_DONTWAIT | MSG_NOSIGNAL, NULL, 0);
-    if (sent != (ssize_t)length) return errno ? -errno : -EIO;
+    if (sent < 0) return errno ? -errno : -EIO;
+    if (sent != (ssize_t)length) return -EIO;
     return 0;
 }
