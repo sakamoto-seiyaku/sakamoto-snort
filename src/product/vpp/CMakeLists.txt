@@ -236,6 +236,9 @@ endif()
 include("${VPP_SOURCE_DIR}/src/cmake/VPPConfig.cmake")
 include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 
+option(SAKAMOTO_PRODUCT_ANDROID_THIN_LTO
+  "Enable ThinLTO across product_core_plugin and HEV C objects on Android Release builds" ON)
+
 # Offline source-pinned HEV fork. Its public Product adapter exposes no
 # dependency types, and no experiment artifact enters this link closure.
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/hev"
@@ -373,8 +376,6 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
   target_compile_options(product_core_plugin PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:-moutline-atomics>")
 endif()
-option(SAKAMOTO_PRODUCT_ANDROID_THIN_LTO
-  "Enable ThinLTO across product_core_plugin and HEV C objects on Android Release builds" ON)
 if(ANDROID AND SAKAMOTO_PRODUCT_ANDROID_THIN_LTO AND
    CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(product_core_plugin PRIVATE
