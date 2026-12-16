@@ -150,7 +150,8 @@ int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
   put32(data, PRODUCT_VPN_BROKER_MAGIC); put32(data + 4, PRODUCT_VPN_BROKER_REQUEST);
   put64(data + 8, generation); put64(data + 16, session); put32(data + 24, broker->owner);
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
-  int inject = broker->fault_request_at == broker->requests + 1;
+  int is_pool = (session & (UINT64_C(1) << 62)) != 0;
+  int inject = !is_pool && broker->fault_request_at == broker->non_pool_requests + 1;
   if (inject) put32(data + 28, broker->fault_operation);
 #endif
   union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
@@ -167,6 +168,7 @@ int product_vpn_socket_broker_request(product_vpn_socket_broker_t *broker,
     return -1;
   }
   ++broker->requests;
+  if (!(session & (UINT64_C(1) << 62))) ++broker->non_pool_requests;
   if (start) {
     record_time(&broker->stats.enqueue_ns, session, start, monotonic_ns());
     unsigned slot = timing_slot(session);

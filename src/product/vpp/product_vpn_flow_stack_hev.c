@@ -113,6 +113,7 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .max_closing_pcbs = config->max_closing_pcbs, .return_available = config->return_available,
     .tcp_tiered_ring = config->tcp_tiered_ring, .direct_connect = config->direct_connect,
     .udp_segment = config->udp_segment, .reactor_hint = config->reactor_hint,
+    .tcp_socket_pool_size = config->tcp_socket_pool_size,
     .pressure_active = config->pressure_active,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
@@ -272,6 +273,9 @@ static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
   COPY(tcp_wait_sndbuf_zero_ns); COPY(tcp_wait_ring_full_ns);
   COPY(tcp_credit_waiters_live); COPY(tcp_credit_waiters_peak);
   COPY(tcp_fin_wait_1); COPY(tcp_fin_wait_2); COPY(tcp_close_wait);
+  COPY(tcp_pool_hits); COPY(tcp_pool_misses); COPY(tcp_pool_refills);
+  COPY(tcp_pool_expired); COPY(tcp_pool_invalidated);
+  COPY(tcp_pool_ready); COPY(tcp_pool_pending);
   for (unsigned i = 0; i < 9; ++i) {
     COPY(session_stage_live[i]); COPY(session_stage_highwater[i]);
   }

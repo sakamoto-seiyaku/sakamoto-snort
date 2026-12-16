@@ -10,6 +10,7 @@
 #include <vlib/file.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/resource.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <stdio.h>
@@ -209,7 +210,7 @@ static int reply(void *opaque, uint64_t generation, uint64_t session, unsigned e
       session & ~(UINT64_C(1) << 63), error, epoch, context, known);
   int result = product_vpn_flow_stack_broker_complete(owner->stack,
       generation, session, error, epoch, context, known);
-  if (!result && !error)
+  if (!result && !error && !(session & (UINT64_C(1) << 62)))
     product_packet_graph_dns_transport_bound(vlib_get_main(), generation, session, epoch, context, known);
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (owner->trace)
@@ -367,14 +368,35 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   const char *direct = getenv("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT");
   const char *segment = getenv("SAKAMOTO_PRODUCT_VPN_UDP_SEGMENT");
   const char *reactor_hint = getenv("SAKAMOTO_PRODUCT_VPN_REACTOR_HINT");
+  const char *tcp_pool = getenv("SAKAMOTO_PRODUCT_VPN_TCP_SOCKET_POOL");
   if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
   if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
   if (segment && strcmp(segment, "0") && strcmp(segment, "1")) return 0;
   if (reactor_hint && strcmp(reactor_hint, "0") && strcmp(reactor_hint, "1")) return 0;
+  u32 pool_cap = 8;
+  if (tcp_pool) {
+    char *end = NULL;
+    if (*tcp_pool < '0' || *tcp_pool > '9') return 0;
+    errno = 0;
+    unsigned long parsed = strtoul(tcp_pool, &end, 10);
+    if (errno || !end || *end != '\0' || parsed > 16UL) return 0;
+    pool_cap = (u32)parsed;
+  }
+  if (pool_cap) {
+    u32 owners_n = active_owner_count();
+    u32 max_total = 64U / (owners_n ? owners_n : 1U);
+    if (pool_cap > max_total) pool_cap = max_total;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+      rlim_t budget = rl.rlim_cur / (rlim_t)(16U * (owners_n ? owners_n : 1U));
+      if (pool_cap > budget) pool_cap = (u32)budget;
+    }
+  }
   limits.tcp_tiered_ring = !tiered || *tiered == '1';
   limits.direct_connect = !direct || *direct == '1';
   limits.udp_segment = !segment || *segment == '1';
   limits.reactor_hint = !reactor_hint || *reactor_hint == '1';
+  limits.tcp_socket_pool_size = pool_cap;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Validation may reduce real startup limits, never resize live storage or
    * enlarge the development baseline. Owners retain independent quotas. */
@@ -396,6 +418,7 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
     limits.max_sessions = values[0]; limits.max_pcbs = values[1];
     limits.max_sockets = values[2]; limits.max_input_packets = values[3];
     limits.max_pbufs = values[4];
+    if (limits.max_sockets < 32) limits.tcp_socket_pool_size = 0;
   }
 #endif
   for (u32 i = 0; i < active_owner_count(); ++i) {
@@ -1013,6 +1036,11 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)s->udp_fast_bulk_drains);
   vlib_cli_output(vm, "flow_stack.tcp_close owner=%u tcp_fin_wait_1=%u tcp_fin_wait_2=%u tcp_close_wait=%u",
     index, s->tcp_fin_wait_1, s->tcp_fin_wait_2, s->tcp_close_wait);
+  vlib_cli_output(vm, "flow_stack.tcp_pool owner=%u cap=%u ready=%u pending=%u hits=%llu misses=%llu refills=%llu expired=%llu invalidated=%llu",
+    index, limits.tcp_socket_pool_size, s->tcp_pool_ready, s->tcp_pool_pending,
+    (unsigned long long)s->tcp_pool_hits, (unsigned long long)s->tcp_pool_misses,
+    (unsigned long long)s->tcp_pool_refills, (unsigned long long)s->tcp_pool_expired,
+    (unsigned long long)s->tcp_pool_invalidated);
   for (unsigned i = 0; i < 9; ++i)
     vlib_cli_output(vm, "flow_stack.session_stage owner=%u stage=%u session_stage_live=%u session_stage_highwater=%u",
       index, i, s->session_stage_live[i], s->session_stage_highwater[i]);
@@ -1064,7 +1092,7 @@ static clib_error_t *broker_fault(vlib_main_t *vm, unformat_input_t *input,
   if (!after || after > 64 || broker->fault_request_at ||
       unformat_check_input(input) != UNFORMAT_END_OF_INPUT)
     return clib_error_return(0, "one bounded broker fault at a time");
-  broker->fault_request_at = broker->requests + after;
+  broker->fault_request_at = broker->non_pool_requests + after;
   broker->fault_operation = operation;
   vlib_cli_output(vm, "flow_stack.broker_fault owner=%u operation=%u request=%llu generation=%llu",
     index, operation, (unsigned long long)broker->fault_request_at,

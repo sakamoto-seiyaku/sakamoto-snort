@@ -488,6 +488,7 @@ static void approved_window(int fail) {
   int pipefd[2];
   assert(!pipe2(pipefd, O_NONBLOCK | O_CLOEXEC));
   tun.framing = LINUX_VNET_HDR;
+  tun.vnet_offload_caps = PRODUCT_VNET_CAP_ALL;
   tun.mq = 1;
   tun_lane_t *lane = &tun.lanes[0];
   lane->origin_worker = 0;

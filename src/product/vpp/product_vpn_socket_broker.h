@@ -53,7 +53,7 @@ typedef struct {
   int fd;
   uint32_t owner;
   uint64_t generation;
-  uint64_t requests, replies, rejected, stale, disconnected, invalidations;
+  uint64_t requests, non_pool_requests, replies, rejected, stale, disconnected, invalidations;
   uint64_t fault_request_at;
   uint32_t fault_operation;
   product_vpn_broker_stats_t stats;

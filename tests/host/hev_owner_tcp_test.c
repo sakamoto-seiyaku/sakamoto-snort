@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1505,6 +1506,280 @@ static void reactor_hint_skips_idle_polls(void)
   assert(!hev_owner_destroy(owner));
 }
 
+typedef struct {
+  hev_owner_t *owner;
+  uint64_t generation;
+  uint64_t epoch;
+  uint32_t context;
+  int family;
+  uint16_t port;
+  uint64_t direct_sessions[16];
+  int direct_fds[16];
+  unsigned direct_count;
+  uint64_t pool_sessions[32];
+  int pool_fds[32];
+  unsigned pool_count;
+  unsigned total_requests;
+  unsigned nodelay_checked;
+  unsigned outputs;
+  unsigned syn_acks;
+  unsigned syn_ack_with_ctx;
+  uint32_t last_syn_ack_seq;
+} pool_fixture_t;
+
+static int pool_broker(void *opaque, uint64_t generation, uint64_t session, int fd)
+{
+  pool_fixture_t *pf = opaque;
+  assert(generation == pf->generation && session);
+  int nodelay = 0;
+  socklen_t optlen = sizeof(nodelay);
+  assert(!getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, &optlen) && nodelay == 1);
+  ++pf->nodelay_checked;
+  ++pf->total_requests;
+  if (session & (UINT64_C(1) << 62)) {
+    assert(pf->pool_count < 32);
+    pf->pool_sessions[pf->pool_count] = session;
+    pf->pool_fds[pf->pool_count] = fd;
+    ++pf->pool_count;
+  } else {
+    assert(pf->direct_count < 16);
+    pf->direct_sessions[pf->direct_count] = session;
+    pf->direct_fds[pf->direct_count] = fd;
+    ++pf->direct_count;
+  }
+  return 0;
+}
+
+static hev_owner_output_result_t pool_output(void *opaque, const hev_owner_span_t *spans,
+    unsigned count, size_t total, const hev_owner_facts_t *facts,
+    uint64_t generation, uint64_t serial)
+{
+  pool_fixture_t *pf = opaque;
+  assert(generation == pf->generation && serial && total <= MTU);
+  uint8_t packet[MTU];
+  size_t length = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    assert(length + spans[i].length <= total);
+    memcpy(packet + length, spans[i].data, spans[i].length);
+    length += spans[i].length;
+  }
+  ++pf->outputs;
+  size_t ip_len = pf->family == 6 ? 40 : (packet[0] & 15) * 4;
+  if (length >= ip_len + 20 && packet[ip_len + 13] == 0x12) {
+    ++pf->syn_acks;
+    pf->last_syn_ack_seq = read32(packet + ip_len + 4);
+    if ((facts->availability & HEV_OWNER_CONTEXT_KNOWN) &&
+        facts->underlay_epoch == pf->epoch && facts->network_context == pf->context)
+      ++pf->syn_ack_with_ctx;
+  }
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static void pool_trace(void *opaque, const hev_owner_event_t *event)
+{
+  (void)opaque; (void)event;
+}
+
+static void pool_complete_all(pool_fixture_t *pf)
+{
+  hev_owner_binding_t binding = {.underlay_epoch = pf->epoch,
+                                 .network_context = pf->context,
+                                 .context_known = 1};
+  for (unsigned i = 0; i < pf->direct_count; ++i)
+    assert(!hev_owner_broker_complete(pf->owner, pf->generation, pf->direct_sessions[i],
+                                      1, &binding));
+  pf->direct_count = 0;
+  for (unsigned i = 0; i < pf->pool_count; ++i)
+    assert(!hev_owner_broker_complete(pf->owner, pf->generation, pf->pool_sessions[i],
+                                      1, &binding));
+  pf->pool_count = 0;
+}
+
+static void pool_inject_tcp(pool_fixture_t *pf, uint16_t src_port, uint16_t dst_port,
+                            uint8_t flags, uint32_t seq, uint32_t ack)
+{
+  uint8_t packet[64];
+  memset(packet, 0, sizeof(packet));
+  size_t ip_len = pf->family == 6 ? 40 : 20;
+  size_t tcp_len = 20;
+  if (pf->family == 6) {
+    packet[0] = 0x60;
+    write16(packet + 4, (uint16_t)tcp_len);
+    packet[6] = 6; packet[7] = 64;
+    assert(inet_pton(AF_INET6, "fd00::2", packet + 8) == 1);
+    assert(inet_pton(AF_INET6, "::1", packet + 24) == 1);
+  } else {
+    packet[0] = 0x45;
+    write16(packet + 2, (uint16_t)(ip_len + tcp_len));
+    packet[8] = 64; packet[9] = 6;
+    assert(inet_pton(AF_INET, "10.0.0.2", packet + 12) == 1);
+    assert(inet_pton(AF_INET, "127.0.0.1", packet + 16) == 1);
+    write16(packet + 10, checksum(sum(packet, ip_len)));
+  }
+  uint8_t *tcp = packet + ip_len;
+  write16(tcp, src_port);
+  write16(tcp + 2, dst_port);
+  write32(tcp + 4, seq);
+  write32(tcp + 8, ack);
+  tcp[12] = 0x50;
+  tcp[13] = flags;
+  write16(tcp + 14, 32768);
+  uint32_t pseudo = pf->family == 6 ? sum(packet + 8, 32) + 6 + tcp_len
+                                    : sum(packet + 12, 8) + 6 + tcp_len;
+  write16(tcp + 16, checksum(pseudo + sum(tcp, tcp_len)));
+  hev_owner_facts_t facts = {.uid = 10099, .availability = HEV_OWNER_UID_KNOWN};
+  assert(hev_owner_input_copy(pf->owner, packet, ip_len + tcp_len, &facts,
+                              pf->generation) == HEV_OWNER_INPUT_ACCEPTED);
+}
+
+static void pool_inject_syn(pool_fixture_t *pf, uint16_t src_port, uint16_t dst_port)
+{
+  pool_inject_tcp(pf, src_port, dst_port, 2, 100000U + src_port, 0);
+}
+
+static void pool_inject_ack(pool_fixture_t *pf, uint16_t src_port, uint16_t dst_port)
+{
+  pool_inject_tcp(pf, src_port, dst_port, 16, 100001U + src_port, pf->last_syn_ack_seq + 1U);
+}
+
+static void tcp_socket_pool_lifecycle(int family)
+{
+  uint16_t port = 0;
+  int server = endpoint(family, &port);
+  pool_fixture_t pf = {.generation = 26000 + (uint64_t)family, .epoch = 77,
+    .context = 5, .family = family, .port = port};
+  hev_owner_config_t config = {.generation = pf.generation, .max_sessions = 32,
+    .max_sockets = 32, .max_input_packets = 64, .max_pbufs = 256,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536, .broker_timeout_ms = 1000,
+    .udp_idle_timeout_ms = 1000, .tcp_socket_pool_size = 4,
+    .output = pool_output, .broker = pool_broker, .trace = pool_trace, .opaque = &pf};
+  pf.owner = hev_owner_create(&config);
+  assert(pf.owner);
+
+  /* 1. Lazy warmup: idle owner creates zero sockets even with pool enabled. */
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  hev_owner_snapshot_t s = hev_owner_snapshot(pf.owner);
+  assert(!s.sockets_created && !s.tcp_pool_ready && !s.tcp_pool_pending &&
+         !s.tcp_pool_hits && !s.tcp_pool_misses);
+
+  /* 2. First TCP SYN misses empty pool, requests 1 direct socket + async pool refills. */
+  pool_inject_syn(&pf, 21001, port);
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  assert(pf.direct_count == 1 && pf.pool_count == 4);
+  s = hev_owner_snapshot(pf.owner);
+  assert(s.tcp_pool_misses == 1 && s.tcp_pool_hits == 0 && s.tcp_pool_pending == 4);
+  pool_complete_all(&pf);
+  pool_inject_ack(&pf, 21001, port);
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  int peer1 = accept(server, NULL, NULL);
+  for (unsigned k = 0; k < 20 && peer1 < 0; ++k) {
+    struct pollfd p = {hev_owner_poll_fd(pf.owner), POLLIN, 0};
+    (void)poll(&p, 1, 5);
+    (void)hev_owner_step(pf.owner, 16, 10000);
+    peer1 = accept(server, NULL, NULL);
+  }
+  assert(peer1 >= 0);
+  s = hev_owner_snapshot(pf.owner);
+  assert(s.tcp_pool_ready == 4 && !s.tcp_pool_pending && s.tcp_pool_refills == 4);
+
+  /* 3. Second TCP SYN hits pool synchronously with zero direct broker wait! */
+  unsigned prev_direct_reqs = pf.total_requests;
+  pool_inject_syn(&pf, 21002, port);
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  assert(pf.direct_count == 0); /* Zero direct broker IPC! */
+  assert(pf.pool_count == 1);   /* Async background refill for the 1 consumed slot. */
+  assert(pf.total_requests == prev_direct_reqs + 1);
+  s = hev_owner_snapshot(pf.owner);
+  assert(s.tcp_pool_hits == 1 && s.tcp_pool_ready == 3 && s.tcp_pool_pending == 1);
+  assert(pf.syn_ack_with_ctx >= 1); /* Pooled fd already knew underlay_epoch + context! */
+  pool_inject_ack(&pf, 21002, port);
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  int peer2 = accept(server, NULL, NULL);
+  for (unsigned k = 0; k < 20 && peer2 < 0; ++k) {
+    struct pollfd p = {hev_owner_poll_fd(pf.owner), POLLIN, 0};
+    (void)poll(&p, 1, 5);
+    (void)hev_owner_step(pf.owner, 16, 10000);
+    peer2 = accept(server, NULL, NULL);
+  }
+  assert(peer2 >= 0);
+  pool_complete_all(&pf);
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  s = hev_owner_snapshot(pf.owner);
+  assert(s.tcp_pool_ready == 4 && !s.tcp_pool_pending);
+
+  /* 4. TCP port 53 (DNS) must NEVER consume a pooled socket. */
+  pool_inject_syn(&pf, 21053, 53);
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  assert(pf.direct_count == 1 && pf.pool_count == 0);
+  s = hev_owner_snapshot(pf.owner);
+  assert(s.tcp_pool_hits == 1 && s.tcp_pool_ready == 4);
+  pool_complete_all(&pf);
+  (void)hev_owner_step(pf.owner, 16, 10000);
+
+  /* 5. Underlay epoch invalidation flushes all idle pooled FDs immediately. */
+  assert(!hev_owner_invalidate_underlay(pf.owner, pf.generation, pf.epoch));
+  (void)hev_owner_step(pf.owner, 16, 10000);
+  s = hev_owner_snapshot(pf.owner);
+  assert(s.tcp_pool_ready == 0 && s.tcp_pool_invalidated == 4);
+
+  /* 6. Quiesce + destroy leaves zero leaked sockets, sessions, or pbufs. */
+  hev_owner_quiesce(pf.owner);
+  for (unsigned k = 0; k < 40 && !hev_owner_snapshot(pf.owner).stopped; ++k) {
+    struct pollfd p = {hev_owner_poll_fd(pf.owner), POLLIN, 0};
+    (void)poll(&p, 1, 5);
+    (void)hev_owner_step(pf.owner, 32, 10000);
+  }
+  s = hev_owner_snapshot(pf.owner);
+  assert(s.stopped && s.sockets_created == s.sockets_closed &&
+         !s.tcp_pool_ready && !s.tcp_pool_pending && !s.sessions && !s.pbufs);
+  assert(pf.nodelay_checked == s.sockets_created);
+  assert(!hev_owner_destroy(pf.owner));
+  close(peer1);
+  close(peer2);
+  close(server);
+
+  /* 7. Socket-capacity pressure evicts idle pooled FDs instead of failing live flows. */
+  uint16_t port2 = 0;
+  int server2 = endpoint(family, &port2);
+  pool_fixture_t pf2 = {.generation = 26100 + (uint64_t)family, .epoch = 88,
+    .context = 6, .family = family, .port = port2};
+  hev_owner_config_t cfg2 = {.generation = pf2.generation, .max_sessions = 16,
+    .max_sockets = 16, .max_input_packets = 64, .max_pbufs = 256,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536, .broker_timeout_ms = 1000,
+    .udp_idle_timeout_ms = 1000, .tcp_socket_pool_size = 2,
+    .output = pool_output, .broker = pool_broker, .trace = pool_trace, .opaque = &pf2};
+  pf2.owner = hev_owner_create(&cfg2);
+  assert(pf2.owner);
+  /* Prime the pool via one connection, then open enough port-53 sockets to force eviction. */
+  pool_inject_syn(&pf2, 22001, port2);
+  (void)hev_owner_step(pf2.owner, 16, 10000);
+  pool_complete_all(&pf2);
+  (void)hev_owner_step(pf2.owner, 16, 10000);
+  s = hev_owner_snapshot(pf2.owner);
+  assert(s.tcp_pool_ready == 2);
+  for (uint16_t sp = 22100; sp < 22115; ++sp) {
+    pool_inject_syn(&pf2, sp, 53);
+    (void)hev_owner_step(pf2.owner, 16, 10000);
+    pool_complete_all(&pf2);
+    (void)hev_owner_step(pf2.owner, 16, 10000);
+  }
+  s = hev_owner_snapshot(pf2.owner);
+  assert(s.tcp_pool_expired >= 2 && s.tcp_pool_ready == 0 &&
+         !s.faults[HEV_OWNER_FAULT_SOCKET_CAPACITY] && s.sockets == 16);
+  hev_owner_quiesce(pf2.owner);
+  for (unsigned k = 0; k < 40 && !hev_owner_snapshot(pf2.owner).stopped; ++k) {
+    struct pollfd p = {hev_owner_poll_fd(pf2.owner), POLLIN, 0};
+    (void)poll(&p, 1, 5);
+    (void)hev_owner_step(pf2.owner, 32, 10000);
+  }
+  s = hev_owner_snapshot(pf2.owner);
+  assert(s.stopped && s.sockets_created == s.sockets_closed &&
+         !s.tcp_pool_ready && !s.tcp_pool_pending && !s.sessions && !s.pbufs);
+  assert(!hev_owner_destroy(pf2.owner));
+  close(server2);
+  printf("real HEV TCP%d pre-protected socket pool + TCP_NODELAY lifecycle: PASS\n", family);
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1818,6 +2093,8 @@ int main(int argc, char **argv)
   if (argc == 1) {
     transport_churn();
     reactor_hint_skips_idle_polls();
+    tcp_socket_pool_lifecycle(4);
+    tcp_socket_pool_lifecycle(6);
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :

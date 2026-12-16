@@ -37,6 +37,7 @@ typedef struct {
   uint32_t max_closing_pcbs;
   uint32_t tcp_tiered_ring, direct_connect;
   uint32_t udp_segment, reactor_hint;
+  uint32_t tcp_socket_pool_size;
   uint32_t *pressure_active;
   uint32_t (*return_available)(uint32_t owner, uint64_t generation);
   product_vpn_flow_stack_output_fn output;

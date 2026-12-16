@@ -106,6 +106,8 @@ typedef void (*hev_owner_trace_fn) (void *opaque, const hev_owner_event_t *event
 /* Hint only: never reserves a credit or gates protocol/control output. */
 typedef uint32_t (*hev_owner_return_available_fn)(uint32_t owner, uint64_t generation);
 
+#define HEV_OWNER_TCP_POOL_MAX 16U
+
 typedef struct {
   uint64_t generation;
   uint32_t owner_index;
@@ -120,6 +122,8 @@ typedef struct {
   uint32_t max_closing_pcbs;
   uint32_t tcp_tiered_ring, direct_connect;
   uint32_t udp_segment, reactor_hint;
+  /* Lazy per-family pre-protected TCP socket pool cap (0 disables, <=16). */
+  uint32_t tcp_socket_pool_size;
   /* Optional owner-lifetime publication slot; readers use atomic loads. */
   uint32_t *pressure_active;
   hev_owner_return_available_fn return_available;
@@ -222,6 +226,9 @@ typedef struct {
   uint32_t session_stage_live[9]; /* 0:pre_hs 1:broker 2:connecting 3:estab 4:inner_fin 5:outer_eof 6:ring_ack 7:retiring 8:detached */
   uint32_t session_stage_highwater[9];
   uint32_t tcp_fin_wait_1, tcp_fin_wait_2, tcp_close_wait;
+  uint64_t tcp_pool_hits, tcp_pool_misses, tcp_pool_refills;
+  uint64_t tcp_pool_expired, tcp_pool_invalidated;
+  uint32_t tcp_pool_ready, tcp_pool_pending;
 } hev_owner_stats_t;
 typedef hev_owner_stats_t hev_owner_snapshot_t;
 
