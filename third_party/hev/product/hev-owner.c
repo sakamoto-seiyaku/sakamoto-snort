@@ -2865,6 +2865,7 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
     owner->ack_reactor && owner->ack_sched && !timer_due && !owner->stats.broker_pending &&
     !owner->stats.session_stage_live[PRE_HS] && !owner->stats.session_stage_live[OUTER_CONNECTING]
       ? owner->next_tcp_timer * 1000000ULL : 0;
+  owner->step_now_ns = 0;
   result.quanta = hev_task_system_step(quanta > 1 ? quanta - udp_turn : quanta, remaining);
   owner->step_now_ns = 0;
   owner->stats.task_quanta += result.quanta;
@@ -3080,6 +3081,7 @@ hev_owner_turn_summary_t hev_owner_turn_summary(const hev_owner_t *owner)
   s.pressure_drain = owner->stats.pressure_drain;
   s.tcp_credit_waiters_live = owner->stats.tcp_credit_waiters_live;
   s.local_tcp_active = owner->local_tcp != NULL;
+  s.sessions_live = owner->stats.sessions_live;
   return s;
 }
 

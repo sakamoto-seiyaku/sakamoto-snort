@@ -17,6 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if (defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ >= 26)) || defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#ifdef SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE
+extern int __llvm_profile_write_file(void) __attribute__((weak));
+#endif
 
 typedef struct {
   product_vpn_flow_stack_t *stack;
@@ -33,10 +39,11 @@ typedef struct {
   uint64_t broker_ns, local_tcp_ns, return_flush_ns, hev_step_ns;
   uint64_t udp_drain_step_ns, tcp_progress_step_ns, mixed_step_ns, other_step_ns;
   uint64_t last_turn_ns, sparse_turns, broker_budget_hits, notified_tasks;
+  uint64_t idle_since_ns, heap_purges;
   uint32_t index, credit_recovered, broker_budget, fixed_broker_budget;
   unsigned sparse;
   uint32_t pressure_active;
-  unsigned high_input, busy_turns, broker_ready;
+  unsigned high_input, busy_turns, broker_ready, had_sessions_since_purge;
   uint8_t *local_message;
   size_t local_capacity, local_length;
   uint64_t local_session;
@@ -738,6 +745,61 @@ static void record_step(product_vpn_stack_owner_t *owner,
   else owner->other_step_ns += elapsed;
 }
 
+static u64 heap_purge_last_ns;
+#define PRODUCT_VPN_HEAP_PURGE_IDLE_NS 2000000000ULL
+#define PRODUCT_VPN_HEAP_PURGE_COOLDOWN_NS 5000000000ULL
+
+static int product_vpn_heap_purge_platform(void)
+{
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ >= 26) && defined(M_PURGE)
+  return mallopt(M_PURGE, 0) == 1;
+#elif defined(__GLIBC__)
+  return malloc_trim(0) == 1;
+#else
+  return 0;
+#endif
+}
+
+static int product_vpn_heap_purge_try(product_vpn_stack_owner_t *owner, u64 now_ns, int stopping)
+{
+  u64 prev = __atomic_load_n(&heap_purge_last_ns, __ATOMIC_RELAXED);
+  for (;;) {
+    if (prev && (now_ns < prev || now_ns - prev < PRODUCT_VPN_HEAP_PURGE_COOLDOWN_NS)) {
+      if (stopping || (owner->idle_since_ns && owner->idle_since_ns <= prev)) {
+        owner->had_sessions_since_purge = 0;
+        owner->idle_since_ns = 0;
+      }
+      return 0;
+    }
+    if (__atomic_compare_exchange_n(&heap_purge_last_ns, &prev, now_ns ? now_ns : 1ULL,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      break;
+  }
+  owner->had_sessions_since_purge = 0;
+  owner->idle_since_ns = 0;
+  (void)product_vpn_heap_purge_platform();
+  ++owner->heap_purges;
+  return 1;
+}
+
+static void product_vpn_heap_purge_observe(product_vpn_stack_owner_t *owner,
+  const product_vpn_flow_stack_turn_summary_t *after, u64 now_ns)
+{
+  if (after->sessions_live || after->input_occupancy || after->local_tcp_active) {
+    owner->had_sessions_since_purge = 1;
+    owner->idle_since_ns = 0;
+    return;
+  }
+  if (!owner->had_sessions_since_purge) return;
+  if (!owner->idle_since_ns) {
+    owner->idle_since_ns = now_ns ? now_ns : 1ULL;
+    return;
+  }
+  if (now_ns >= owner->idle_since_ns &&
+      now_ns - owner->idle_since_ns >= PRODUCT_VPN_HEAP_PURGE_IDLE_NS)
+    (void)product_vpn_heap_purge_try(owner, now_ns, 0);
+}
+
 static void apply_turn_summary(product_vpn_flow_stack_snapshot_t *dst,
   const product_vpn_flow_stack_turn_summary_t *src)
 {
@@ -846,6 +908,8 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
   if (!received && !result.quanta && !result.runnable) ++owner->empty_steps;
   record_step(owner, &after, timer_base - step_started);
   apply_turn_summary(&owner->snapshot, &after);
+  if (!result.stopped)
+    product_vpn_heap_purge_observe(owner, &after, timer_base);
   if (result.stopped && !product_root_dns_adapter_pending(owner->index) && !product_packet_graph_buffer_debt() &&
       !product_packet_graph_obligation_debt() && !product_packet_graph_completion_frame_debt()) {
     owner->snapshot = product_vpn_flow_stack_snapshot(owner->stack);
@@ -857,6 +921,11 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     owner->local_tcp_scratch = NULL;
     owner->stack = NULL;
     product_vpn_socket_broker_close(&owner->broker);
+    if (owner->had_sessions_since_purge)
+      (void)product_vpn_heap_purge_try(owner, timer_base, 1);
+#ifdef SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE
+    if (__llvm_profile_write_file) (void)__llvm_profile_write_file();
+#endif
     __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&owner->stopped, 1, __ATOMIC_RELEASE);
     fprintf(stderr,"dns.vpn_tcp event=stop generation=%llu owner=%u clients=%u pending=%u outputs=%u bytes=%llu frames=%llu acknowledged=%llu failed=%llu\n",
@@ -1086,6 +1155,8 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)s->tcp_pool_hits, (unsigned long long)s->tcp_pool_misses,
     (unsigned long long)s->tcp_pool_refills, (unsigned long long)s->tcp_pool_expired,
     (unsigned long long)s->tcp_pool_invalidated);
+  vlib_cli_output(vm, "flow_stack.heap_purge owner=%u purges=%llu",
+    index, (unsigned long long)owner->heap_purges);
   for (unsigned i = 0; i < 9; ++i)
     vlib_cli_output(vm, "flow_stack.session_stage owner=%u stage=%u session_stage_live=%u session_stage_highwater=%u",
       index, i, s->session_stage_live[i], s->session_stage_highwater[i]);

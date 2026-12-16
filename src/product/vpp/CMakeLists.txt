@@ -238,6 +238,24 @@ include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 
 option(SAKAMOTO_PRODUCT_ANDROID_THIN_LTO
   "Enable ThinLTO across product_core_plugin and HEV C objects on Android Release builds" ON)
+set(SAKAMOTO_PRODUCT_ANDROID_PGO_MODE "OFF" CACHE STRING
+  "Android Clang PGO mode for product_core_plugin and HEV C objects (OFF|GENERATE|USE)")
+set(SAKAMOTO_PRODUCT_ANDROID_PGO_DIR
+  "/data/user/0/com.sakamoto.snort.androidruntime/cache/pgo" CACHE STRING
+  "On-device directory for Android PGO .profraw output when MODE=GENERATE")
+set(SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA "" CACHE FILEPATH
+  "Merged .profdata path for Android Clang PGO when MODE=USE")
+if(NOT SAKAMOTO_PRODUCT_ANDROID_PGO_MODE MATCHES "^(OFF|GENERATE|USE)$")
+  message(FATAL_ERROR
+    "SAKAMOTO_PRODUCT_ANDROID_PGO_MODE must be OFF, GENERATE, or USE (got: ${SAKAMOTO_PRODUCT_ANDROID_PGO_MODE})")
+endif()
+if(ANDROID AND SAKAMOTO_PRODUCT_ANDROID_PGO_MODE STREQUAL "USE")
+  if(NOT SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA OR
+     NOT EXISTS "${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}")
+    message(FATAL_ERROR
+      "SAKAMOTO_PRODUCT_ANDROID_PGO_MODE=USE requires an existing SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA file")
+  endif()
+endif()
 
 # Offline source-pinned HEV fork. Its public Product adapter exposes no
 # dependency types, and no experiment artifact enters this link closure.
@@ -390,6 +408,23 @@ if(ANDROID AND SAKAMOTO_PRODUCT_ANDROID_THIN_LTO AND
   set_source_files_properties(product_isa_crc32c.c PROPERTIES
     COMPILE_OPTIONS "-fno-lto")
   target_link_options(product_core_plugin PRIVATE -flto=thin)
+endif()
+if(ANDROID AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  if(SAKAMOTO_PRODUCT_ANDROID_PGO_MODE STREQUAL "GENERATE")
+    target_compile_definitions(product_core_plugin PRIVATE
+      SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE=1)
+    target_compile_options(product_core_plugin PRIVATE
+      "$<$<COMPILE_LANGUAGE:C>:-fprofile-generate=${SAKAMOTO_PRODUCT_ANDROID_PGO_DIR}>")
+    target_link_options(product_core_plugin PRIVATE
+      "-fprofile-generate=${SAKAMOTO_PRODUCT_ANDROID_PGO_DIR}")
+  elseif(SAKAMOTO_PRODUCT_ANDROID_PGO_MODE STREQUAL "USE")
+    target_compile_options(product_core_plugin PRIVATE
+      "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}>"
+      "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
+      "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>")
+    target_link_options(product_core_plugin PRIVATE
+      "-fprofile-use=${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}")
+  endif()
 endif()
 target_compile_definitions(product_core_plugin PRIVATE
   SAKAMOTO_PRODUCT_VPP_REVISION="${SAKAMOTO_PRODUCT_VPP_REVISION}"

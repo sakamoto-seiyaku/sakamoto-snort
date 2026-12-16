@@ -208,6 +208,17 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
       target_compile_options(${hev_target} PRIVATE
         "$<$<COMPILE_LANGUAGE:C>:-flto=thin>")
     endif()
+    if(ANDROID AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+      if(SAKAMOTO_PRODUCT_ANDROID_PGO_MODE STREQUAL "GENERATE")
+        target_compile_options(${hev_target} PRIVATE
+          "$<$<COMPILE_LANGUAGE:C>:-fprofile-generate=${SAKAMOTO_PRODUCT_ANDROID_PGO_DIR}>")
+      elseif(SAKAMOTO_PRODUCT_ANDROID_PGO_MODE STREQUAL "USE")
+        target_compile_options(${hev_target} PRIVATE
+          "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}>"
+          "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
+          "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>")
+      endif()
+    endif()
   endforeach()
 endif()
 

@@ -287,7 +287,11 @@ static u32 clib_file_add(void *main,clib_file_t *file) {
 
 dependencies = r'''
 static u64 ticks, timer_deadline;
-static unsigned timer_calls, broker_messages, broker_cost, notifications, reactor_marks;
+static unsigned timer_calls, broker_messages, broker_cost, notifications, reactor_marks, heap_purge_calls;
+static int product_vpn_heap_purge_platform(void) { ++heap_purge_calls; return 1; }
+static u64 heap_purge_last_ns;
+#define PRODUCT_VPN_HEAP_PURGE_IDLE_NS 2000000000ULL
+#define PRODUCT_VPN_HEAP_PURGE_COOLDOWN_NS 5000000000ULL
 void product_vpn_flow_stack_mark_reactor_ready(product_vpn_flow_stack_t *stack) {
   assert(stack == owners[1].stack);
   ++reactor_marks;
@@ -360,7 +364,8 @@ dependencies += driver[driver.index("enum { STACK_REACTOR"):driver.index("static
 dependencies += "".join(function(name, driver) for name in (
     "schedule", "configure_broker_budget", "product_vpn_flow_stack_driver_input_done",
     "product_vpn_flow_stack_driver_return_recovered", "arm_timer", "read_ready", "drain_broker",
-    "consume_return_credit", "record_step"))
+    "consume_return_credit", "record_step",
+    "product_vpn_heap_purge_try", "product_vpn_heap_purge_observe"))
 
 suffix = r'''
 static void reset(unsigned limit, unsigned count) {
@@ -656,6 +661,35 @@ static void owner_events(void) {
   after.tcp_commits=0; record_step(owner,&after,40);
   assert(owner->hev_step_ns==100 && owner->udp_drain_step_ns==10 && owner->mixed_step_ns==20);
   assert(owner->tcp_progress_step_ns==30 && owner->other_step_ns==40);
+  /* Idle heap purge state machine: pure idle never purges; active->idle>=2s purges once;
+   * sibling owner within 5s process-wide cooldown clears dirty flag without re-purging;
+   * next burst after >=5s cooldown purges again. */
+  heap_purge_calls=0; heap_purge_last_ns=0;
+  owners[0].had_sessions_since_purge=0; owners[0].idle_since_ns=0; owners[0].heap_purges=0;
+  owner->had_sessions_since_purge=0; owner->idle_since_ns=0; owner->heap_purges=0;
+  product_vpn_flow_stack_turn_summary_t idle_s={0}, active_s={.sessions_live=1};
+  product_vpn_heap_purge_observe(owner,&idle_s,1000000000ULL);
+  product_vpn_heap_purge_observe(owner,&idle_s,9000000000ULL);
+  assert(!heap_purge_calls && !owner->heap_purges && !owner->had_sessions_since_purge);
+  product_vpn_heap_purge_observe(owner,&active_s,10000000000ULL);
+  assert(owner->had_sessions_since_purge && !owner->idle_since_ns);
+  product_vpn_heap_purge_observe(owner,&idle_s,11000000000ULL);
+  product_vpn_heap_purge_observe(owner,&idle_s,12999999999ULL);
+  assert(!heap_purge_calls && owner->idle_since_ns==11000000000ULL);
+  product_vpn_heap_purge_observe(owner,&idle_s,13000000000ULL);
+  assert(heap_purge_calls==1 && owner->heap_purges==1 && !owner->had_sessions_since_purge);
+  /* Sibling owner that went idle BEFORE the 13s purge clears dirty bit without a 2nd purge. */
+  product_vpn_heap_purge_observe(&owners[0],&active_s,10500000000ULL);
+  product_vpn_heap_purge_observe(&owners[0],&idle_s,12000000000ULL);
+  product_vpn_heap_purge_observe(&owners[0],&idle_s,14500000000ULL);
+  assert(heap_purge_calls==1 && !owners[0].heap_purges && !owners[0].had_sessions_since_purge);
+  /* Sibling owner active AFTER 13s stays dirty during cooldown, then purges once >=18s. */
+  product_vpn_heap_purge_observe(&owners[0],&active_s,13500000000ULL);
+  product_vpn_heap_purge_observe(&owners[0],&idle_s,14000000000ULL);
+  product_vpn_heap_purge_observe(&owners[0],&idle_s,16500000000ULL);
+  assert(heap_purge_calls==1 && owners[0].had_sessions_since_purge);
+  product_vpn_heap_purge_observe(&owners[0],&idle_s,18000000000ULL);
+  assert(heap_purge_calls==2 && owners[0].heap_purges==1 && !owners[0].had_sessions_since_purge);
   event.private_data=STACK_BROKER;broker_messages=10;
   assert(!read_ready(&event) && interrupts==2 && owner->broker_ready && reactor_marks==1);
   assert(product_vpn_stack_take_pending(&owner->pending_since_ns)>first);

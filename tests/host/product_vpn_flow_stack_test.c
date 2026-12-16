@@ -263,7 +263,8 @@ int main(int argc, char **argv)
          ts.input_occupancy == s.input_occupancy &&
          ts.pressure_drain == s.pressure_drain &&
          ts.tcp_credit_waiters_live == s.tcp_credit_waiters_live &&
-         ts.local_tcp_active == 0);
+         ts.local_tcp_active == 0 &&
+         ts.sessions_live == s.sessions_live);
   assert(s.stopped && !s.pbufs && !s.sessions && !s.input_packets);
   assert(!s.sessions_live && s.sessions_created == s.sessions_closed && !s.broker_pending);
   assert(!s.pcbs && !s.listener_pcb_live && !s.udp_pcb_live && s.pcb_allocations == s.pcb_frees);

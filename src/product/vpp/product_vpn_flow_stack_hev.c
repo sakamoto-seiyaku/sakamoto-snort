@@ -394,5 +394,6 @@ product_vpn_flow_stack_turn_summary_t product_vpn_flow_stack_turn_summary(
   out.pressure_drain = s.pressure_drain;
   out.tcp_credit_waiters_live = s.tcp_credit_waiters_live;
   out.local_tcp_active = s.local_tcp_active;
+  out.sessions_live = s.sessions_live;
   return out;
 }

@@ -29,6 +29,10 @@ root_verdict_sender_default=sendmmsg
 if [[ "$root_verdict_batch_experiment" == ON ]]; then root_verdict_sender_default=packed; fi
 root_verdict_batch_mode="${SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE:-$root_verdict_sender_default}"
 policy_qualification_counters="${SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS:-$root_batch_experiment}"
+android_pgo_mode="${SAKAMOTO_ANDROID_PGO_MODE:-OFF}"
+android_pgo_dir="${SAKAMOTO_ANDROID_PGO_DIR:-/data/user/0/com.sakamoto.snort.androidruntime/cache/pgo}"
+android_pgo_profdata="${SAKAMOTO_ANDROID_PGO_PROFDATA:-}"
+android_pgo_profdata_sha256="none"
 # Accept the same explicit -D switches as standalone HEV. CLI wins over env.
 build_args=()
 for arg in "$@"; do
@@ -145,6 +149,16 @@ if [[ "$root_verdict_batch_experiment" != ON && "$root_verdict_batch_mode" != se
   exit 2
 fi
 if [[ "$root_batch_experiment" == ON ]]; then policy_qualification_counters=ON; fi
+case "$android_pgo_mode" in
+  OFF|GENERATE|USE) ;;
+  *) die "SAKAMOTO_ANDROID_PGO_MODE must be OFF, GENERATE, or USE (got: $android_pgo_mode)" ;;
+esac
+if [[ "$android_pgo_mode" == USE ]]; then
+  [[ -n "$android_pgo_profdata" && -f "$android_pgo_profdata" ]] || \
+    die "SAKAMOTO_ANDROID_PGO_MODE=USE requires an existing SAKAMOTO_ANDROID_PGO_PROFDATA file"
+  android_pgo_profdata="$(realpath -e -- "$android_pgo_profdata")"
+  android_pgo_profdata_sha256="$(sha256sum "$android_pgo_profdata" | awk '{print $1}')"
+fi
 expected_vpp_patch_series_count=19
 expected_vpp_patch_series_sha256=12b30fb7bda31393c8dfa1340d23d90db849e8d866169b01c4aab2ddca530f7f
 expected_vpp_core_patch_series_count="$(
@@ -695,7 +709,10 @@ build_native_stage() {
     "vpn_buffer_data_bytes=$vpn_buffer_data_bytes" \
     "root_verdict_batch=$root_verdict_batch_experiment" \
     "root_verdict_mode=$root_verdict_batch_mode" \
-    "policy_qualification=$policy_qualification_counters"
+    "policy_qualification=$policy_qualification_counters" \
+    "android_pgo_mode=$android_pgo_mode" \
+    "android_pgo_dir=$android_pgo_dir" \
+    "android_pgo_profdata_sha256=$android_pgo_profdata_sha256"
   build_root="$PRODUCT_BUILD_CACHE_DIR"
   echo "buildCache=$build_root"
 
@@ -766,6 +783,9 @@ build_native_stage() {
     "-DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT=$root_verdict_batch_experiment"
     "-DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE=$root_verdict_batch_mode"
     "-DSAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS=$policy_qualification_counters"
+    "-DSAKAMOTO_PRODUCT_ANDROID_PGO_MODE=$android_pgo_mode"
+    "-DSAKAMOTO_PRODUCT_ANDROID_PGO_DIR=$android_pgo_dir"
+    "-DSAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA=$android_pgo_profdata"
     -DCMAKE_INSTALL_LIBDIR=lib
     "-DCMAKE_INSTALL_PREFIX=$plugin_install"
   )
@@ -796,6 +816,10 @@ build_native_stage() {
       exit 2
     fi
   done
+  if ! grep -Fxq "SAKAMOTO_PRODUCT_ANDROID_PGO_MODE:STRING=$android_pgo_mode" "$plugin_build/CMakeCache.txt"; then
+    echo "Android PGO cache does not match requested SAKAMOTO_PRODUCT_ANDROID_PGO_MODE=$android_pgo_mode" >&2
+    exit 2
+  fi
   plugin_source="$plugin_build/lib/vpp_plugins/$plugin_build_name"
   [[ -f "$plugin_source" ]] || \
     die "production VPP plugin was not built: $plugin_source"
@@ -1080,6 +1104,8 @@ vpnBufferVirtualOnly=$vpn_buffer_virtual_only
 rootVerdictBatchExperiment=$root_verdict_batch_experiment
 rootVerdictBatchMode=$root_verdict_batch_mode
 policyQualificationCounters=$policy_qualification_counters
+androidPgoMode=$android_pgo_mode
+androidPgoProfdataSha256=$android_pgo_profdata_sha256
 generatedVapi=generated-vapi/vapi/product_core.api.vapi.h
 bridgeSource=src/product/native/sakamoto_product_vapi.c
 EOF
@@ -1349,8 +1375,12 @@ build_apk_only() {
   staged_verdict_mode="$(sed -n 's/^rootVerdictBatchMode=//p' "$product_manifest")"
   staged_verdict_mode="${staged_verdict_mode:-sendmmsg}"
   staged_qualification="$(sed -n 's/^policyQualificationCounters=//p' "$product_manifest")"
+  staged_pgo_mode="$(sed -n 's/^androidPgoMode=//p' "$product_manifest")"
+  staged_pgo_sha256="$(sed -n 's/^androidPgoProfdataSha256=//p' "$product_manifest")"
   staged_batch="${staged_batch:-OFF}"
   staged_qualification="${staged_qualification:-OFF}"
+  staged_pgo_mode="${staged_pgo_mode:-OFF}"
+  staged_pgo_sha256="${staged_pgo_sha256:-none}"
   [[ "$staged_batch" == "$root_batch_experiment" &&
      "$staged_vpn_udp_batch" == "$vpn_udp_batch_experiment" &&
      "$staged_vpn_tcp_batch" == "$vpn_tcp_batch_experiment" &&
@@ -1368,7 +1398,9 @@ build_apk_only() {
      "$staged_vpn_virtual" == "$vpn_buffer_virtual_only" &&
      "$staged_verdict_batch" == "$root_verdict_batch_experiment" &&
      "$staged_verdict_mode" == "$root_verdict_batch_mode" &&
-     "$staged_qualification" == "$policy_qualification_counters" ]] || \
+     "$staged_qualification" == "$policy_qualification_counters" &&
+     "$staged_pgo_mode" == "$android_pgo_mode" &&
+     "$staged_pgo_sha256" == "$android_pgo_profdata_sha256" ]] || \
     die "product stage batch/qualification flags do not match this APK request"
   product_artifact_id="$(strict_manifest_value "$product_source_manifest" artifact.id)"
   product_api_identity="$(strict_manifest_value "$product_source_manifest" product.api.identity)"
