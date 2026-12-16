@@ -3061,6 +3061,9 @@ product_root_nfqueue_adapter_start (vlib_main_t *vm, u64 generation)
       product_root_nfqueue_adapter_stop (vm);
       return 0;
     }
+  const char *cpu_fanout_env = getenv ("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_CPU_FANOUT");
+  int cpu_fanout = cpu_fanout_env && !strcmp (cpu_fanout_env, "1");
+  product_packet_graph_validate_root_lanes (nm->lane_count / 2U, cpu_fanout);
 
   /* Reserve the same VPP partition in both modes. Anonymous staging is
    * demand-paged separately, never zero-filled via interposed calloc. */

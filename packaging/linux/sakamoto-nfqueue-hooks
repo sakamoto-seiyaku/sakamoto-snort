@@ -83,36 +83,30 @@ nft_queue_expr() {
 }
 
 nft_symhash_usable() {
-  local first="$1"
-  local last="$2"
-  (( first < last )) || return 1
-  local count=$(( last - first + 1 ))
+  local v4_first="$1"
+  local v4_last="$2"
+  local v6_first="$3"
+  local v6_last="$4"
+  (( v4_first < v4_last && v6_first < v6_last )) || return 1
+  local v4_count=$(( v4_last - v4_first + 1 ))
+  local v6_count=$(( v6_last - v6_first + 1 ))
   nft -c -f - >/dev/null 2>&1 <<EOF
 table inet sakamoto_fw_probe {
   chain probe_in {
     type filter hook input priority mangle; policy accept;
-    meta nfproto ipv4 queue flags bypass to symhash mod ${count} offset ${first}
+    meta nfproto ipv4 queue flags bypass to symhash mod ${v4_count} offset ${v4_first}
+    meta nfproto ipv6 queue flags bypass to symhash mod ${v6_count} offset ${v6_first}
   }
 }
 EOF
 }
 
-nft_install() {
-  local half=$(( QUEUE_LANES / 2 ))
-  local v4_first=$QUEUE_BASE
-  local v4_last=$(( QUEUE_BASE + half - 1 ))
-  local v6_first=$(( QUEUE_BASE + half ))
-  local v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
-  local use_symhash=0
-  if nft_symhash_usable "$v4_first" "$v4_last"; then
-    use_symhash=1
-  fi
-  local v4_expr v6_expr
-  v4_expr="$(nft_queue_expr "$v4_first" "$v4_last" "$use_symhash")"
-  v6_expr="$(nft_queue_expr "$v6_first" "$v6_last" "$use_symhash")"
-
-  nft_remove
+nft_apply_table() {
+  local v4_expr="$1"
+  local v6_expr="$2"
   nft -f - <<EOF
+table inet ${NFT_TABLE}
+flush table inet ${NFT_TABLE}
 table inet ${NFT_TABLE} {
   chain input {
     type filter hook input priority mangle; policy accept;
@@ -129,6 +123,31 @@ table inet ${NFT_TABLE} {
   }
 }
 EOF
+}
+
+nft_install() {
+  local half=$(( QUEUE_LANES / 2 ))
+  local v4_first=$QUEUE_BASE
+  local v4_last=$(( QUEUE_BASE + half - 1 ))
+  local v6_first=$(( QUEUE_BASE + half ))
+  local v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
+  local use_symhash=0
+  if nft_symhash_usable "$v4_first" "$v4_last" "$v6_first" "$v6_last"; then
+    use_symhash=1
+  fi
+  local v4_expr v6_expr
+  v4_expr="$(nft_queue_expr "$v4_first" "$v4_last" "$use_symhash")"
+  v6_expr="$(nft_queue_expr "$v6_first" "$v6_last" "$use_symhash")"
+
+  if (( use_symhash == 1 )); then
+    if nft_apply_table "$v4_expr" "$v6_expr"; then
+      return 0
+    fi
+    echo "sakamoto-nfqueue-hooks: nft symhash commit failed, falling back to queue range" >&2
+    v4_expr="$(nft_queue_expr "$v4_first" "$v4_last" 0)"
+    v6_expr="$(nft_queue_expr "$v6_first" "$v6_last" 0)"
+  fi
+  nft_apply_table "$v4_expr" "$v6_expr"
 }
 
 nft_remove() {

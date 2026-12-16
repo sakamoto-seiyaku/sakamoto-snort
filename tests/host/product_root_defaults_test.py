@@ -240,7 +240,7 @@ static void product_root_dns_adapter_stop(vlib_main_t *vm){assert(vm);}
 static void product_root_dns_adapter_changed(void){}
 '''
 graph_prefix = '#define TEST_PRODUCTION_HANDOFF_CREDITS ' + re.search(r'^#define PRODUCT_GRAPH_HANDOFF_CREDITS (\d+)$', graph_source, re.M).group(1) + '\n' + graph_prefix
-graph_code=graph_prefix+''.join(graph_function(name) for name in ('product_packet_graph_default_handoff_credits','product_window_credit_enabled','product_capacity_configure_empty','product_handoff_credit_take_up_to','product_handoff_credit_reserve','product_handoff_credit_release','product_capacity_cli','product_packet_graph_handoff_credits','product_packet_graph_start_external'))+r'''
+graph_code=graph_prefix+''.join(graph_function(name) for name in ('product_packet_graph_default_handoff_credits','product_window_credit_enabled','product_capacity_configure_empty','product_handoff_credit_take_up_to','product_handoff_credit_reserve','product_handoff_credit_release','product_capacity_cli','product_packet_graph_handoff_credits','product_packet_graph_start_external','product_packet_graph_validate_root_lanes'))+r'''
 int main(void){
  vlib_main_t vm={0};product_packet_graph_main_t *g=&product_packet_graph_main;
  assert(product_packet_graph_handoff_credits()==48);
@@ -270,6 +270,15 @@ int main(void){
  g->enabled=g->accepting=0;
  assert(product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
  assert(g->owner_map.root_hash_owners==2 && g->owner_map.nfq_steering_mode==PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC);
+ product_packet_graph_validate_root_lanes(2, 0);
+ assert(g->owner_map.root_hash_owners==2 && g->owner_map.nfq_steering_mode==PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC);
+ product_packet_graph_validate_root_lanes(1, 0);
+ assert(g->owner_map.root_hash_owners==0 && g->owner_map.nfq_steering_mode==PRODUCT_NFQ_STEERING_CANONICAL_HASH);
+ g->enabled=g->accepting=0;
+ assert(product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));
+ assert(g->owner_map.nfq_steering_mode==PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC);
+ product_packet_graph_validate_root_lanes(2, 1);
+ assert(g->owner_map.root_hash_owners==0 && g->owner_map.nfq_steering_mode==PRODUCT_NFQ_STEERING_CANONICAL_HASH);
  assert(!setenv(align,"canonical",1));
  g->enabled=g->accepting=0;
  assert(product_packet_graph_start_external(&vm,43,PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE));

@@ -836,8 +836,12 @@ build_native_stage() {
   fi
   local android_rustflags="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
   if [[ "$android_rustflags" != *max-page-size=16384* ]]; then
-    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,-z,max-page-size=16384"
+    android_rustflags="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,-z,max-page-size=16384"
   fi
+  if [[ "$android_rustflags" != *common-page-size=16384* ]]; then
+    android_rustflags="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,-z,common-page-size=16384"
+  fi
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$android_rustflags"
   cargo build --locked --offline --release -p sakamoto-product-core --lib --target "$android_target" "${cargo_features[@]}"
   cargo build --locked --offline --release \
     --manifest-path "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
@@ -906,6 +910,36 @@ build_native_stage() {
   fi
   install -m 0644 "$generated_vapi_header" "$generated_dir/product_core.api.vapi.h"
 
+  verify_android_elf_16k_safety() {
+    local elf_path="$1"
+    local load_count=0
+    local line align_tok align_val
+    while IFS= read -r line; do
+      case "$line" in
+        *LOAD*)
+          # Only match program header rows starting with LOAD (leading spaces allowed).
+          read -r first_col _ <<< "$line"
+          [[ "$first_col" == "LOAD" ]] || continue
+          align_tok="${line##* }"
+          [[ "$align_tok" =~ ^0x[[:xdigit:]]+$|^[0-9]+$ ]] || \
+            die "Android ELF has unparseable PT_LOAD alignment ($align_tok): $elf_path"
+          align_val=$(( align_tok ))
+          (( align_val >= 16384 )) || \
+            die "Android ELF failed 16 KiB PT_LOAD alignment gate ($align_tok < 0x4000): $elf_path"
+          load_count=$(( load_count + 1 ))
+          ;;
+      esac
+    done < <("$llvm_readelf" -lW "$elf_path" 2>/dev/null)
+    (( load_count > 0 )) || \
+      die "Android ELF has no PT_LOAD segments: $elf_path"
+    if "$llvm_readelf" -dW "$elf_path" | grep -q "STATIC_TLS"; then
+      die "Android ELF contains forbidden STATIC_TLS (dlopen crash risk): $elf_path"
+    fi
+    if "$llvm_readelf" -rW "$elf_path" | grep -q "R_AARCH64_IRELATIVE"; then
+      die "Android ELF contains forbidden R_AARCH64_IRELATIVE (IFUNC): $elf_path"
+    fi
+  }
+
   for artifact in \
     "$native_dir/libsakamoto_product_core.so" \
     "$native_dir/libnsh.so" \
@@ -913,26 +947,19 @@ build_native_stage() {
     "$native_dir/$plugin_name"; do
     "$llvm_strip" --strip-unneeded "$artifact" || \
       die "failed to strip Android product ELF: $artifact"
-    # Android 15+/16 16 KiB page-size & Bionic dlopen safety gate:
-    # 1. Every PT_LOAD segment must have p_align >= 0x4000 (16 KiB).
-    # 2. Zero DF_STATIC_TLS / STATIC_TLS (Bionic dlopen aborts on IE TLS).
-    # 3. Zero R_AARCH64_IRELATIVE (forbid GNU IFUNC in dlopen plugins).
-    if ! "$llvm_readelf" -lW "$artifact" | awk '
-      $1 == "LOAD" {
-        seen = 1;
-        align = strtonum($NF);
-        if (align < 16384) exit 1;
-      }
-      END { if (!seen) exit 1; }
-    '; then
-      die "Android ELF failed 16 KiB PT_LOAD alignment gate: $artifact"
-    fi
-    if "$llvm_readelf" -dW "$artifact" | grep -q "STATIC_TLS"; then
-      die "Android ELF contains forbidden STATIC_TLS (dlopen crash risk): $artifact"
-    fi
-    if "$llvm_readelf" -rW "$artifact" | grep -q "R_AARCH64_IRELATIVE"; then
-      die "Android ELF contains forbidden R_AARCH64_IRELATIVE (IFUNC): $artifact"
-    fi
+    verify_android_elf_16k_safety "$artifact"
+  done
+  for runtime_elf in \
+    "$native_dir/libvpp_runtime.so" \
+    "$native_dir/libsvm.so" \
+    "$native_dir/libvapiclient.so" \
+    "$native_dir/libvlib.so" \
+    "$native_dir/libvlibapi.so" \
+    "$native_dir/libvlibmemory.so" \
+    "$native_dir/libvlibmemoryclient.so" \
+    "$native_dir/libvnet.so" \
+    "$native_dir/libvppinfra.so"; do
+    verify_android_elf_16k_safety "$runtime_elf"
   done
 
   product_vpp_runtime_closure_sha256="$(
@@ -1685,9 +1712,10 @@ build_apk_only() {
   )
 
   aligned_apk="$apk_build_dir/aligned.apk"
-  if "$zipalign" -P 16 -f "$unsigned_apk" "$aligned_apk" >/dev/null 2>&1; then
+  if "$zipalign" -P 16 -f 4 "$unsigned_apk" "$aligned_apk" >/dev/null 2>&1; then
     :
   else
+    echo "warning=zipalign_16k_unsupported_fallback_4k" >&2
     "$zipalign" -f -p 4 "$unsigned_apk" "$aligned_apk"
   fi
   signed_apk="$apk_build_dir/signed.apk"

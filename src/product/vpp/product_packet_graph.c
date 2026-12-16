@@ -735,6 +735,11 @@ product_graph_admit_owner (const product_runtime_owner_map_t *map,
       && (lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT
           || lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT)
       && lease->assignment.key.kind == PRODUCT_OWNER_KEY_L4_PORTS
+      && lease->assignment.key.transport.ports.a != 53
+      && lease->assignment.key.transport.ports.b != 53
+      && !(lease->platform.reserved
+           & (PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE
+              | PRODUCT_PLATFORM_ADMISSION_DNS_TCP_MARK_VALID))
       && worker < map->root_hash_owners)
     owner = worker;
   else
@@ -3844,9 +3849,9 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
         tids[owner] = vlib_worker_threads[thread].lwp;
     }
   product_runtime_topology_owner_map (&graph->owner_map, graph->owner_count, tids, profile);
-  graph->owner_map.nfq_steering_mode = (u8) steering;
+  __atomic_store_n (&graph->owner_map.nfq_steering_mode, (u8) steering, __ATOMIC_RELEASE);
   if (profile == PRODUCT_TOPOLOGY_ROOT && steering != PRODUCT_NFQ_STEERING_CANONICAL_HASH)
-    graph->owner_map.root_hash_owners = graph->owner_count;
+    __atomic_store_n (&graph->owner_map.root_hash_owners, graph->owner_count, __ATOMIC_RELEASE);
 
   graph->generation = generation;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -3922,6 +3927,23 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   clib_atomic_store_rel_n (&graph->accepting, 1);
   product_root_dns_adapter_changed ();
   return 1;
+}
+
+void
+product_packet_graph_validate_root_lanes (u32 family_lanes, int cpu_fanout)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  u8 mode = __atomic_load_n (&graph->owner_map.nfq_steering_mode, __ATOMIC_ACQUIRE);
+  if (mode == PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC
+      && (cpu_fanout || family_lanes != graph->owner_count))
+    {
+      clib_warning ("Root NFQUEUE lane_local_symmetric downgraded to canonical_hash "
+                    "(family_lanes=%u owner_count=%u cpu_fanout=%d)",
+                    family_lanes, graph->owner_count, cpu_fanout);
+      __atomic_store_n (&graph->owner_map.nfq_steering_mode,
+                        (u8) PRODUCT_NFQ_STEERING_CANONICAL_HASH, __ATOMIC_RELEASE);
+      __atomic_store_n (&graph->owner_map.root_hash_owners, 0U, __ATOMIC_RELEASE);
+    }
 }
 
 void
@@ -9476,6 +9498,7 @@ VLIB_CONFIG_FUNCTION (product_flow_startup_config, "product-flow-runtime");
 static clib_error_t *
 product_packet_graph_init (vlib_main_t *vm)
 {
+  product_platform_caps_init ();
   if (product_lpi_init ())
     return clib_error_return (0, "application protocol registry initialization failed");
   product_packet_graph_main_t *graph = &product_packet_graph_main;
@@ -9980,13 +10003,15 @@ show_product_caps_cli (vlib_main_t *vm, unformat_input_t *input,
   char buf[512];
   product_platform_caps_format (caps, buf, sizeof (buf));
   const product_runtime_owner_map_t *map = &product_packet_graph_main.owner_map;
-  const char *steering = map->nfq_steering_mode == PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC
+  u8 mode = __atomic_load_n (&map->nfq_steering_mode, __ATOMIC_ACQUIRE);
+  u32 root_owners = __atomic_load_n (&map->root_hash_owners, __ATOMIC_ACQUIRE);
+  const char *steering = mode == PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC
     ? "lane_local_symmetric"
-    : map->nfq_steering_mode == PRODUCT_NFQ_STEERING_EXPLICIT_NFT_JHASH
+    : mode == PRODUCT_NFQ_STEERING_EXPLICIT_NFT_JHASH
       ? "explicit_nft_jhash"
       : "canonical_hash";
   vlib_cli_output (vm, "%s nfq_steering=%s root_hash_owners=%u",
-                   buf, steering, (unsigned) map->root_hash_owners);
+                   buf, steering, (unsigned) root_owners);
   return 0;
 }
 
@@ -9994,5 +10019,4 @@ VLIB_CLI_COMMAND (show_product_caps_command, static) = {
   .path = "show product caps",
   .short_help = "show product caps",
   .function = show_product_caps_cli,
-  .is_mp_safe = 1,
 };

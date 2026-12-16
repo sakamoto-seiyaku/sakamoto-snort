@@ -12,6 +12,7 @@
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/utsname.h>
 #include <linux/netlink.h>
 #include <linux/netfilter/nfnetlink.h>
@@ -86,8 +87,9 @@ probe_isa_mask (uint8_t *arch_out)
       if (ecx & (1U << 25))
         mask |= PRODUCT_CAP_ISA_AESNI;
       int osxsave = (ecx & (1U << 27)) != 0;
+      int avx = (ecx & (1U << 28)) != 0;
       int avx_ok = 0;
-      if (osxsave)
+      if (osxsave && avx)
         {
           unsigned int xcr0_lo = 0, xcr0_hi = 0;
           __asm__ __volatile__ (".byte 0x0f, 0x01, 0xd0"
@@ -116,10 +118,12 @@ probe_nf_tables_kernel (void)
 #if defined(__linux__) || defined(__ANDROID__)
   if (access ("/sys/module/nf_tables", F_OK) == 0)
     return 1;
-  int fd = socket (AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK,
-                   NETLINK_NETFILTER);
+  int fd = socket (AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
   if (fd < 0)
     return 0;
+  struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+  (void) setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
+  (void) setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
   struct sockaddr_nl dst;
   memset (&dst, 0, sizeof (dst));
   dst.nl_family = AF_NETLINK;
@@ -137,15 +141,27 @@ probe_nf_tables_kernel (void)
   req.nfg.version = NFNETLINK_V0;
 
   int present = 0;
-  ssize_t sent = sendto (fd, &req, sizeof (req), 0,
-                         (const struct sockaddr *) &dst, sizeof (dst));
+  ssize_t sent;
+  do
+    {
+      sent = sendto (fd, &req, sizeof (req), 0,
+                     (const struct sockaddr *) &dst, sizeof (dst));
+    }
+  while (sent < 0 && errno == EINTR);
   if (sent == (ssize_t) sizeof (req))
     {
       char reply[256];
-      ssize_t n = recv (fd, reply, sizeof (reply), 0);
+      ssize_t n;
+      do
+        {
+          n = recv (fd, reply, sizeof (reply), 0);
+        }
+      while (n < 0 && errno == EINTR);
       if (n >= (ssize_t) sizeof (struct nlmsghdr))
         {
           const struct nlmsghdr *nlh = (const struct nlmsghdr *) (const void *) reply;
+          const uint16_t expected_newgen =
+            (uint16_t) ((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWGEN);
           if (nlh->nlmsg_type == NLMSG_ERROR &&
               n >= (ssize_t) (sizeof (struct nlmsghdr) + sizeof (struct nlmsgerr)))
             {
@@ -156,7 +172,7 @@ probe_nf_tables_kernel (void)
               if (code == 0 || code == EPERM || code == EACCES)
                 present = 1;
             }
-          else if (nlh->nlmsg_type != NLMSG_ERROR)
+          else if (nlh->nlmsg_type == expected_newgen)
             {
               present = 1;
             }
@@ -164,6 +180,16 @@ probe_nf_tables_kernel (void)
     }
   close (fd);
   return present;
+#else
+  return 0;
+#endif
+}
+
+static int
+probe_uclamp_kernel (void)
+{
+#if defined(__linux__) || defined(__ANDROID__)
+  return access ("/proc/sys/kernel/sched_util_clamp_min", F_OK) == 0;
 #else
   return 0;
 #endif
@@ -233,7 +259,9 @@ product_platform_caps_probe (product_platform_caps_t *out,
   out->raw_isa_mask = probe_isa_mask (&out->arch_id);
   out->isa_mask = out->raw_isa_mask;
 
-  if (force_mask_env && *force_mask_env)
+  if (force_mask_env && *force_mask_env
+      && (unsigned char) force_mask_env[0] >= '0'
+      && (unsigned char) force_mask_env[0] <= '9')
     {
       char *end = NULL;
       errno = 0;
@@ -251,11 +279,16 @@ product_platform_caps_probe (product_platform_caps_t *out,
     out->kernel_mask |= PRODUCT_CAP_KERN_NF_TABLES;
   if (probe_conntrack_acct ())
     out->kernel_mask |= PRODUCT_CAP_KERN_CONNTRACK_ACCT;
-  if (!out->is_android && kernel_at_least (out->kernel_major, out->kernel_minor, 4, 19))
-    out->kernel_mask |= PRODUCT_CAP_KERN_TUN_VNET_HDR;
-  if (!out->is_android && kernel_at_least (out->kernel_major, out->kernel_minor, 6, 2))
-    out->kernel_mask |= PRODUCT_CAP_KERN_TUN_USO;
-  if (kernel_at_least (out->kernel_major, out->kernel_minor, 5, 3))
+  /* Diagnostic pre-flight hints for Linux TUN offload; actual TX offload
+   * enablement is always governed by live ioctl(TUNSETOFFLOAD) negotiation. */
+  if (!out->is_android && access ("/dev/net/tun", F_OK) == 0)
+    {
+      if (kernel_at_least (out->kernel_major, out->kernel_minor, 4, 19))
+        out->kernel_mask |= PRODUCT_CAP_KERN_TUN_VNET_HDR;
+      if (kernel_at_least (out->kernel_major, out->kernel_minor, 6, 2))
+        out->kernel_mask |= PRODUCT_CAP_KERN_TUN_USO;
+    }
+  if (probe_uclamp_kernel ())
     out->kernel_mask |= PRODUCT_CAP_KERN_UCLAMP;
 }
 

@@ -22,7 +22,9 @@
 #define PRODUCT_CAP_ISA_ADX      (UINT64_C (1) << 21)
 #define PRODUCT_CAP_ISA_AESNI    (UINT64_C (1) << 22)
 
-/* Runtime kernel capability bits. */
+/* Runtime kernel capability bits (NF_TABLES, CONNTRACK_ACCT, UCLAMP are
+ * live-probed; TUN_VNET_HDR and TUN_USO are diagnostic pre-flight hints only —
+ * actual TUN offload enablement is governed by ioctl(TUNSETOFFLOAD)). */
 #define PRODUCT_CAP_KERN_NF_TABLES       (UINT64_C (1) << 0)
 #define PRODUCT_CAP_KERN_CONNTRACK_ACCT  (UINT64_C (1) << 1)
 #define PRODUCT_CAP_KERN_TUN_VNET_HDR    (UINT64_C (1) << 2)

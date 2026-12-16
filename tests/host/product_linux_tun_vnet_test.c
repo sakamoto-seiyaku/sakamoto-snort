@@ -283,5 +283,46 @@ int main(void)
   uint8_t out[10000];
   assert(product_vnet_next(&rx, out, sizeof(out)) == 10000);
   verify(out, sizeof(out), 40, 6);
+
+  /* Negotiated TUNSETOFFLOAD caps gate TX GSO emission: Tier 2 (no USO)
+   * keeps UDP single with a zeroed virtio header while still batching TCP;
+   * Tier 3 (CSUM only) and Tier 4 (none) keep both single and zero-header. */
+  {
+    uint8_t udp_wire[2][300], tcp_wire[2][300];
+    size_t ulen = packet(udp_wire[0], 20, 17, 64);
+    memcpy(udp_wire[1], udp_wire[0], ulen);
+    uint8_t *u0 = udp_wire[0] + PRODUCT_VNET_HEADER;
+    uint8_t *u1 = udp_wire[1] + PRODUCT_VNET_HEADER;
+    put(u0 + 2, 20 + 8 + 64); put(u1 + 2, 20 + 8 + 64);
+    put(u0 + 4, 1); put(u1 + 4, 2);
+    put(u0 + 24, 8 + 64); put(u1 + 24, 8 + 64);
+    put(u0 + 26, 0x1234); put(u1 + 26, 0x1234);
+    size_t tlen = packet(tcp_wire[0], 20, 6, 64);
+    memcpy(tcp_wire[1], tcp_wire[0], tlen);
+    uint8_t *t0 = tcp_wire[0] + PRODUCT_VNET_HEADER;
+    uint8_t *t1 = tcp_wire[1] + PRODUCT_VNET_HEADER;
+    put(t0 + 2, 20 + 20 + 64); put(t1 + 2, 20 + 20 + 64);
+    put(t0 + 4, 1); put(t1 + 4, 2);
+    put(t0 + 24, 0); put(t0 + 26, 100);
+    put(t1 + 24, 0); put(t1 + 26, 164);
+    t0[32] = 0x50; t0[33] = 0x10; t1[32] = 0x50; t1[33] = 0x10;
+    product_vnet_lineage_t lid = {1, 2, 3, 4, 5, 0};
+    unsigned tier2 = PRODUCT_VNET_CAP_CSUM | PRODUCT_VNET_CAP_TSO4 | PRODUCT_VNET_CAP_TSO6;
+    product_vnet_tx_t run = {0};
+    assert(product_vnet_append_caps(&run, u0, 20 + 8 + 64, lid, tier2));
+    assert(run.closed && !product_vnet_append_caps(&run, u1, 20 + 8 + 64, lid, tier2));
+    assert(product_vnet_iov(&run) == 2 && run.virtio[0] == 0 && run.virtio[1] == 0);
+    run.count = 0;
+    assert(product_vnet_append_caps(&run, t0, 20 + 20 + 64, lid, tier2));
+    assert(!run.closed && product_vnet_append_caps(&run, t1, 20 + 20 + 64, lid, tier2));
+    assert(product_vnet_iov(&run) == 4 && run.virtio[0] == 1 && run.virtio[1] == PRODUCT_VNET_TCP4);
+    run.count = 0;
+    assert(product_vnet_append_caps(&run, t0, 20 + 20 + 64, lid, PRODUCT_VNET_CAP_CSUM));
+    assert(run.closed && !product_vnet_append_caps(&run, t1, 20 + 20 + 64, lid, PRODUCT_VNET_CAP_CSUM));
+    assert(product_vnet_iov(&run) == 2 && run.virtio[0] == 0 && run.virtio[1] == 0);
+    run.count = 0;
+    assert(product_vnet_append_caps(&run, t0, 20 + 20 + 64, lid, 0U));
+    assert(run.closed && product_vnet_iov(&run) == 2 && run.virtio[0] == 0 && run.virtio[1] == 0);
+  }
   puts("PASS Linux VNET checksum, segmentation, fail-closed metadata and adjacent approved runs");
 }

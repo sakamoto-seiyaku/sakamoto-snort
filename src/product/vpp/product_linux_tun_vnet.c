@@ -255,14 +255,26 @@ static int compatible(const product_vnet_tx_t *run, const product_vnet_packet_t 
          !memcmp(x + 18, y + 18, p->header - p->l4 - 18);
 }
 
-int product_vnet_append(product_vnet_tx_t *run, const uint8_t *ip, size_t length,
-                        product_vnet_lineage_t lineage)
+static int caps_allow_gso(const product_vnet_packet_t *p, unsigned caps)
+{
+  if (!(caps & PRODUCT_VNET_CAP_CSUM)) return 0;
+  int v4 = (p->ip[0] >> 4) == 4;
+  if (p->protocol == 17)
+    return (caps & (v4 ? PRODUCT_VNET_CAP_USO4 : PRODUCT_VNET_CAP_USO6)) != 0;
+  if (p->protocol == 6)
+    return (caps & (v4 ? PRODUCT_VNET_CAP_TSO4 : PRODUCT_VNET_CAP_TSO6)) != 0;
+  return 0;
+}
+
+int product_vnet_append_caps(product_vnet_tx_t *run, const uint8_t *ip, size_t length,
+                             product_vnet_lineage_t lineage, unsigned caps)
 {
   if (!ip || !length || length > UINT16_MAX ||
       (run->count && (run->closed || run->count >= PRODUCT_VNET_GROUP))) return 0;
   product_vnet_packet_t p;
   int eligible = lineage.incarnation && lineage.session && lineage.revision &&
-                 parse(&p, ip, length, 1) && p.header < length;
+                 parse(&p, ip, length, 1) && p.header < length &&
+                 caps_allow_gso(&p, caps);
   unsigned bytes = eligible ? length - p.header : 0;
   unsigned flags = 0;
   if (eligible && p.protocol == 6) {
@@ -291,6 +303,12 @@ int product_vnet_append(product_vnet_tx_t *run, const uint8_t *ip, size_t length
   run->iov[run->count + 1] = (struct iovec){(void *)(ip + p.header), bytes};
   run->closed = bytes < run->size || (flags & 8);
   return 1;
+}
+
+int product_vnet_append(product_vnet_tx_t *run, const uint8_t *ip, size_t length,
+                        product_vnet_lineage_t lineage)
+{
+  return product_vnet_append_caps(run, ip, length, lineage, PRODUCT_VNET_CAP_ALL);
 }
 
 unsigned product_vnet_iov(product_vnet_tx_t *run)

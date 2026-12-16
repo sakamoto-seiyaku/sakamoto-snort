@@ -34,10 +34,14 @@ main (void)
   assert (masked.forced_mask_applied == 1);
   assert (masked.isa_mask == base.raw_isa_mask);
 
-  /* Invalid env string is ignored cleanly without corrupting capabilities. */
-  product_platform_caps_probe (&invalid, "not-a-number");
-  assert (invalid.forced_mask_applied == 0);
-  assert (invalid.isa_mask == base.raw_isa_mask);
+  /* Invalid, negative, signed, and leading-space env strings are rejected. */
+  const char *bad_envs[] = { "not-a-number", "-1", " -0x1", "+1", " 0x0" };
+  for (size_t i = 0; i < sizeof (bad_envs) / sizeof (bad_envs[0]); ++i)
+    {
+      product_platform_caps_probe (&invalid, bad_envs[i]);
+      assert (invalid.forced_mask_applied == 0);
+      assert (invalid.isa_mask == base.raw_isa_mask);
+    }
 
   /* Global singleton returns valid cached caps. */
   product_platform_caps_init ();

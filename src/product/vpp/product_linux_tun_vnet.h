@@ -14,6 +14,17 @@ enum {
   PRODUCT_VNET_TCP4 = 1, PRODUCT_VNET_TCP6 = 4, PRODUCT_VNET_UDP = 5,
 };
 
+enum {
+  PRODUCT_VNET_CAP_CSUM = 1U << 0,
+  PRODUCT_VNET_CAP_TSO4 = 1U << 1,
+  PRODUCT_VNET_CAP_TSO6 = 1U << 2,
+  PRODUCT_VNET_CAP_USO4 = 1U << 3,
+  PRODUCT_VNET_CAP_USO6 = 1U << 4,
+  PRODUCT_VNET_CAP_ALL  = PRODUCT_VNET_CAP_CSUM | PRODUCT_VNET_CAP_TSO4 |
+                          PRODUCT_VNET_CAP_TSO6 | PRODUCT_VNET_CAP_USO4 |
+                          PRODUCT_VNET_CAP_USO6,
+};
+
 typedef struct {
   const uint8_t *ip;
   unsigned length, l4, header, protocol;
@@ -49,7 +60,11 @@ typedef struct {
   unsigned count, length, size, closed;
 } product_vnet_tx_t;
 
-/* Start with count=0. False means flush and retry this packet in a new run. */
+/* Start with count=0. False means flush and retry this packet in a new run.
+ * caps restricts TX GSO/CSUM emission to the kernel-negotiated TUNSETOFFLOAD
+ * mask; packets whose protocol/family lacks offload stay single zero-hdr runs. */
+int product_vnet_append_caps(product_vnet_tx_t *run, const uint8_t *ip, size_t length,
+                             product_vnet_lineage_t lineage, unsigned caps);
 int product_vnet_append(product_vnet_tx_t *run, const uint8_t *ip, size_t length,
                         product_vnet_lineage_t lineage);
 unsigned product_vnet_iov(product_vnet_tx_t *run);

@@ -173,6 +173,7 @@ static struct {
   u8 enabled, draining, stop_started, graph_quiesced;
   u8 mq, queues;
   tun_framing_t framing;
+  u32 vnet_offload_caps;
   u8 owner_local_return, admit_hold, adaptive_alloc, capture_buf_cache;
   u32 admit_hold_limit;
   u64 owner_local_return_mask;
@@ -776,7 +777,8 @@ void product_vpn_tun_flush_approved(vlib_main_t *vm, const u32 *indices,
       if (!product_vpn_return_stamp_context(&owner->stamps, id.generation, o->token,
           &id.incarnation, &id.session, &id.epoch)) abort();
       vlib_buffer_t *b = vlib_get_buffer(vm, indices[j]);
-      if (!product_vnet_append(&run, vlib_buffer_get_current(b), b->current_length, id))
+      if (!product_vnet_append_caps(&run, vlib_buffer_get_current(b), b->current_length, id,
+                                    tun.vnet_offload_caps))
         break;
     }
     if (!run.count) abort();
@@ -1275,6 +1277,7 @@ static int tun_attach(int *fds, tun_framing_t framing
   char name[IFNAMSIZ];
   unsigned expected = IFF_TUN | IFF_NO_PI | (tun.mq ? IFF_MULTI_QUEUE : 0)
                     | (framing == LINUX_VNET_HDR ? IFF_VNET_HDR : 0);
+  u32 negotiated_offload_caps = framing == LINUX_VNET_HDR ? PRODUCT_VNET_CAP_ALL : 0U;
   for (u32 i = 0; i < tun.queues; ++i) {
     struct ifreq interface = {0};
     int fd = fds[i];
@@ -1290,16 +1293,28 @@ static int tun_attach(int *fds, tun_framing_t framing
       if (ioctl(fd, TUNGETVNETHDRSZ, &size) || size != PRODUCT_VNET_HEADER ||
           ioctl(fd, TUNSETVNETLE, &little))
         return 0;
-      const unsigned long offload_tiers[] = {
-        TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_USO4 | TUN_F_USO6,
-        TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6,
-        TUN_F_CSUM,
-        0UL
+      const struct {
+        unsigned long flags;
+        u32 caps;
+        const char *name;
+      } offload_tiers[] = {
+        { TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_USO4 | TUN_F_USO6,
+          PRODUCT_VNET_CAP_ALL, "csum+tso+uso" },
+        { TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6,
+          PRODUCT_VNET_CAP_CSUM | PRODUCT_VNET_CAP_TSO4 | PRODUCT_VNET_CAP_TSO6,
+          "csum+tso" },
+        { TUN_F_CSUM, PRODUCT_VNET_CAP_CSUM, "csum" },
+        { 0UL, 0U, "none" }
       };
       int offload_ok = 0;
+      u32 queue_caps = 0U;
       for (size_t tier = 0; tier < sizeof(offload_tiers) / sizeof(offload_tiers[0]); ++tier) {
-        if (ioctl(fd, TUNSETOFFLOAD, offload_tiers[tier]) == 0) {
+        if (ioctl(fd, TUNSETOFFLOAD, offload_tiers[tier].flags) == 0) {
           offload_ok = 1;
+          queue_caps = offload_tiers[tier].caps;
+          if (tier > 0)
+            clib_warning("TUN queue %u (%s): TUNSETOFFLOAD degraded to %s (caps=0x%x)",
+                         i, name, offload_tiers[tier].name, queue_caps);
           break;
         }
         if (errno != EINVAL && errno != EOPNOTSUPP)
@@ -1307,6 +1322,7 @@ static int tun_attach(int *fds, tun_framing_t framing
       }
       if (!offload_ok)
         return 0;
+      negotiated_offload_caps &= queue_caps;
 #else
       return 0;
 #endif
@@ -1331,6 +1347,7 @@ static int tun_attach(int *fds, tun_framing_t framing
   }
   tun.snapshot_interface = if_nametoindex(name);
   tun.framing = framing;
+  tun.vnet_offload_caps = negotiated_offload_caps;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   tun.test_uid = uid_known ? uid : 0;
   tun.test_uid_known = uid_known;
@@ -1712,8 +1729,9 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
 #define TOTAL(field) ({ unsigned long long sum = 0; \
   for (u32 q = 0; q < tun.queues; ++q) sum += tun.lanes[q].field; \
   sum; })
-  vlib_cli_output(vm, "tun.vnet enabled=%u rx_envelopes=%llu rx_gso_tcp=%llu rx_gso_udp=%llu rx_segments_out=%llu rx_csum_normalized=%llu rx_malformed=%llu tx_gso_calls=%llu tx_gso_segments=%llu tx_gso_bytes=%llu tx_single_writes=%llu",
-    tun.framing == LINUX_VNET_HDR, TOTAL(rx_envelopes), TOTAL(rx_gso_tcp), TOTAL(rx_gso_udp),
+  vlib_cli_output(vm, "tun.vnet enabled=%u offload_caps=0x%x rx_envelopes=%llu rx_gso_tcp=%llu rx_gso_udp=%llu rx_segments_out=%llu rx_csum_normalized=%llu rx_malformed=%llu tx_gso_calls=%llu tx_gso_segments=%llu tx_gso_bytes=%llu tx_single_writes=%llu",
+    tun.framing == LINUX_VNET_HDR, tun.vnet_offload_caps,
+    TOTAL(rx_envelopes), TOTAL(rx_gso_tcp), TOTAL(rx_gso_udp),
     TOTAL(rx_segments_out), TOTAL(rx_csum_normalized), TOTAL(rx_malformed),
     TOTAL(tx_gso_calls), TOTAL(tx_gso_segments), TOTAL(tx_gso_bytes), TOTAL(tx_single_writes));
   vlib_cli_output(vm, "tun.mq queues=%u local_captures=%llu remote_handoffs=%llu local_returns=%llu",

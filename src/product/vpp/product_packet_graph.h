@@ -209,6 +209,7 @@ typedef struct
 /* Adapter kind selects startup resource defaults, never packet/flow ownership. */
 int product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
                                         product_adapter_obligation_kind_t adapter_kind);
+void product_packet_graph_validate_root_lanes (u32 family_lanes, int cpu_fanout);
 void product_packet_graph_stop_external (vlib_main_t *vm);
 
 uint32_t product_packet_graph_trace_limit (void);
