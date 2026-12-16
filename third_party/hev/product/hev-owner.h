@@ -290,6 +290,16 @@ void hev_owner_quiesce (hev_owner_t *owner);
 /* Close storage only after stopped and all accepted callback work has drained. */
 int hev_owner_destroy (hev_owner_t *owner);
 hev_owner_snapshot_t hev_owner_snapshot (const hev_owner_t *owner);
+/* Narrow hot-turn counters (no wall-clock read or full struct copy). */
+typedef struct {
+  uint64_t udp_fast_sparse_drains, udp_fast_bulk_drains, udp_send_calls;
+  uint64_t tcp_rx_rounds, tcp_commits, tcp_output_calls;
+  uint32_t input_packets, input_occupancy, pressure_drain;
+  uint32_t tcp_credit_waiters_live, local_tcp_active;
+} hev_owner_turn_summary_t;
+hev_owner_turn_summary_t hev_owner_turn_summary (const hev_owner_t *owner);
+/* Full snapshot when the owning worker is stopped at a VPP worker barrier. */
+hev_owner_snapshot_t hev_owner_snapshot_barrier (const hev_owner_t *owner);
 /* Separate from the stable by-value snapshot. Counts successful spans > MSS
  * and rounds that retried a rejected span at single-MSS granularity. */
 typedef struct {

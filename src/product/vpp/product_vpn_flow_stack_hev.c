@@ -249,12 +249,11 @@ int product_vpn_flow_stack_invalidate_underlay(product_vpn_flow_stack_t *stack,
   uint64_t generation, uint64_t epoch)
 { return stack ? hev_owner_invalidate_underlay(stack->owner, generation, epoch) : -1; }
 
-product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
-  const product_vpn_flow_stack_t *stack)
+static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
+  const hev_owner_snapshot_t *sp)
 {
   product_vpn_flow_stack_snapshot_t result = {0};
-  if (!stack) return result;
-  hev_owner_snapshot_t s = hev_owner_snapshot(stack->owner);
+  const hev_owner_snapshot_t s = *sp;
 #define COPY(field) result.field = s.field
   COPY(input_accepted); COPY(input_rejected); COPY(input_copy_calls); COPY(input_copy_bytes);
   COPY(output_accepted); COPY(output_rejected);
@@ -324,4 +323,40 @@ product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
     ? faults[s.last_fault] : PRODUCT_VPN_FLOW_STACK_FAULT_NONE;
 #undef COPY
   return result;
+}
+
+product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
+  const product_vpn_flow_stack_t *stack)
+{
+  if (!stack) return (product_vpn_flow_stack_snapshot_t){0};
+  hev_owner_snapshot_t s = hev_owner_snapshot(stack->owner);
+  return snapshot_from_hev(&s);
+}
+
+product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot_barrier(
+  const product_vpn_flow_stack_t *stack)
+{
+  if (!stack) return (product_vpn_flow_stack_snapshot_t){0};
+  hev_owner_snapshot_t s = hev_owner_snapshot_barrier(stack->owner);
+  return snapshot_from_hev(&s);
+}
+
+product_vpn_flow_stack_turn_summary_t product_vpn_flow_stack_turn_summary(
+  const product_vpn_flow_stack_t *stack)
+{
+  product_vpn_flow_stack_turn_summary_t out = {0};
+  if (!stack) return out;
+  hev_owner_turn_summary_t s = hev_owner_turn_summary(stack->owner);
+  out.udp_fast_sparse_drains = s.udp_fast_sparse_drains;
+  out.udp_fast_bulk_drains = s.udp_fast_bulk_drains;
+  out.udp_send_calls = s.udp_send_calls;
+  out.tcp_rx_rounds = s.tcp_rx_rounds;
+  out.tcp_commits = s.tcp_commits;
+  out.tcp_output_calls = s.tcp_output_calls;
+  out.input_packets = s.input_packets;
+  out.input_occupancy = s.input_occupancy;
+  out.pressure_drain = s.pressure_drain;
+  out.tcp_credit_waiters_live = s.tcp_credit_waiters_live;
+  out.local_tcp_active = s.local_tcp_active;
+  return out;
 }

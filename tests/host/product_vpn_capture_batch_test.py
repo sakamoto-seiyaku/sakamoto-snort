@@ -633,6 +633,7 @@ static void owner_events(void) {
   product_vpn_flow_stack_driver_input_done(&vm,0);
   u64 first=owner->pending_since_ns;
   for(unsigned i=0;i<64;i++)product_vpn_flow_stack_driver_input_done(&vm,0);
+  assert(ticks==first);
   assert(!read_ready(&event) && !drain_broker(owner,ticks) && !owner->broker_drains && reactor_marks==1);
   assert(interrupts==1 && owner->schedule_calls==1 && first);
   assert(product_vpn_stack_take_pending(&owner->pending_since_ns)==first);
@@ -647,7 +648,7 @@ static void owner_events(void) {
   consume_return_credit(owner);
   assert(notifications==2 && owner->notified_tasks==6);
   owner->snapshot.tcp_credit_waiters_live=0;
-  product_vpn_flow_stack_snapshot_t after={.udp_fast_sparse_drains=1};
+  product_vpn_flow_stack_turn_summary_t after={.udp_fast_sparse_drains=1};
   record_step(owner,&after,10);
   after.tcp_commits=1; record_step(owner,&after,20);
   after.udp_fast_sparse_drains=0; record_step(owner,&after,30);
@@ -964,7 +965,7 @@ pressure = "".join(function(name) for name in (
 for node in ("product_vpn_tun_buffer_retry_node", "product_vpn_tun_credit_node",
              "product_vpn_tun_primary_retry_node"):
     pressure += source[source.index(f"VLIB_NODE_FN({node})"):source.index(f"VLIB_REGISTER_NODE({node})")]
-assert "product_primary_received (graph, metadata.expected_owner, 1)" in graph
+assert "product_primary_received (graph, mp->expected_owner, 1)" in graph
 assert "if (received) product_primary_received (graph, worker, received);" in graph
 owner_release = function("product_primary_credit_notify", graph)
 assert "product_vpn_tun_primary_watermark (capacity)" in owner_release
@@ -982,6 +983,9 @@ assert "product_vpn_flow_stack_step(owner->stack, quanta, budget_us)" in turn
 assert "spent_us < 200 ? 200 - (u32)spent_us : 1" in turn
 assert turn.index("product_vpn_stack_take_pending") < turn.index("drain_broker(owner, turn_started)")
 assert "result.runnable || owner->broker_ready || more_local" in turn
+assert "product_vpn_flow_stack_turn_summary(owner->stack)" in turn
+assert "if (!stop_req && after.local_tcp_active)" in turn
+assert "uint8_t message[65535]" not in driver
 assert "result.stopped ? 1 : result.timeout_ms" in turn
 assert turn.index("consume_return_credit(owner)") < turn.index("product_vpn_flow_stack_step(")
 assert "TUN_PAUSE_NEXT_SLOT_BUSY" not in source

@@ -176,15 +176,13 @@ void product_vpn_uid_resolver_start (u64 generation)
 {
   u32 count = active_owner_count();
   __atomic_store_n(&ready_mask, 0, __ATOMIC_RELEASE);
-  if (!count || count > UID_OWNERS) {
-    __atomic_store_n(&expected_mask, 0, __ATOMIC_RELEASE);
-    return;
-  }
-  u64 mask = count == 64U ? ~UINT64_C(0) : ((UINT64_C(1) << count) - UINT64_C(1));
-  __atomic_store_n(&expected_mask, mask, __ATOMIC_RELEASE);
+  __atomic_store_n(&expected_mask, 0, __ATOMIC_RELEASE);
+  if (!count || count > UID_OWNERS) return;
   for (u32 i = 0; i < count; ++i) {
     owners[i] = (uid_owner_t){.generation = generation, .fd = -1, .file = ~0U};
   }
+  u64 mask = count == 64U ? ~UINT64_C(0) : ((UINT64_C(1) << count) - UINT64_C(1));
+  __atomic_store_n(&expected_mask, mask, __ATOMIC_RELEASE);
 }
 
 int product_vpn_uid_resolver_attach (int fd, u32 index)

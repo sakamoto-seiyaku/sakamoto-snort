@@ -248,6 +248,22 @@ int main(int argc, char **argv)
   product_vpn_flow_stack_quiesce(stack);
   step(stack);
   product_vpn_flow_stack_snapshot_t s = product_vpn_flow_stack_snapshot(stack);
+  product_vpn_flow_stack_snapshot_t sb = product_vpn_flow_stack_snapshot_barrier(stack);
+  product_vpn_flow_stack_turn_summary_t ts = product_vpn_flow_stack_turn_summary(stack);
+  assert(sb.stopped == s.stopped && sb.direct_sent == s.direct_sent &&
+         sb.direct_received == s.direct_received && sb.output_accepted == s.output_accepted &&
+         sb.sessions_created == s.sessions_created && sb.sessions_closed == s.sessions_closed);
+  assert(ts.udp_fast_sparse_drains == s.udp_fast_sparse_drains &&
+         ts.udp_fast_bulk_drains == s.udp_fast_bulk_drains &&
+         ts.udp_send_calls == s.udp_send_calls &&
+         ts.tcp_rx_rounds == s.tcp_rx_rounds &&
+         ts.tcp_commits == s.tcp_commits &&
+         ts.tcp_output_calls == s.tcp_output_calls &&
+         ts.input_packets == s.input_packets &&
+         ts.input_occupancy == s.input_occupancy &&
+         ts.pressure_drain == s.pressure_drain &&
+         ts.tcp_credit_waiters_live == s.tcp_credit_waiters_live &&
+         ts.local_tcp_active == 0);
   assert(s.stopped && !s.pbufs && !s.sessions && !s.input_packets);
   assert(!s.sessions_live && s.sessions_created == s.sessions_closed && !s.broker_pending);
   assert(!s.pcbs && !s.listener_pcb_live && !s.udp_pcb_live && s.pcb_allocations == s.pcb_frees);

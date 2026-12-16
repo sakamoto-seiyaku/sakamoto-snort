@@ -173,5 +173,15 @@ int product_vpn_flow_stack_close(product_vpn_flow_stack_t *stack);
 int product_vpn_flow_stack_poll_fd(const product_vpn_flow_stack_t *stack);
 product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
   const product_vpn_flow_stack_t *stack);
+typedef struct {
+  uint64_t udp_fast_sparse_drains, udp_fast_bulk_drains, udp_send_calls;
+  uint64_t tcp_rx_rounds, tcp_commits, tcp_output_calls;
+  uint32_t input_packets, input_occupancy, pressure_drain;
+  uint32_t tcp_credit_waiters_live, local_tcp_active;
+} product_vpn_flow_stack_turn_summary_t;
+product_vpn_flow_stack_turn_summary_t product_vpn_flow_stack_turn_summary(
+  const product_vpn_flow_stack_t *stack);
+product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot_barrier(
+  const product_vpn_flow_stack_t *stack);
 
 #endif

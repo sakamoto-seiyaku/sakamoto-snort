@@ -17,11 +17,15 @@
 static size_t
 lazy_zero_page_size (void)
 {
+  static size_t cached = 0;
+  size_t page = __atomic_load_n (&cached, __ATOMIC_RELAXED);
+  if (page)
+    return page;
   long ps = sysconf (_SC_PAGESIZE);
-  if (ps <= 0)
-    return 4096U;
-  size_t page = (size_t) ps;
-  return (page & (page - 1U)) == 0U ? page : 4096U;
+  page = (ps > 0 && (((size_t) ps) & (((size_t) ps) - 1U)) == 0U)
+         ? (size_t) ps : 4096U;
+  __atomic_store_n (&cached, page, __ATOMIC_RELAXED);
+  return page;
 }
 
 static void *
@@ -325,6 +329,7 @@ retain_http_end (product_flow_runtime_t *pool, product_flow_entry_t *entry)
       if (pool->http_used == pool->stats.capacity) abort ();
       end = &pool->http_ends[pool->http_used++];
     }
+  ++pool->http_live;
   const product_http_flow_t *h = entry->http_state;
   product_http_flow_t *saved = &end->facts;
   memcpy (saved, h, offsetof (product_http_flow_t, current));
@@ -345,7 +350,6 @@ retain_http_end (product_flow_runtime_t *pool, product_flow_entry_t *entry)
     saved->parser = h->parser;
   product_flow_cold_release (entry);
   entry->http_state = saved;
-  ++pool->http_live;
 }
 
 static int

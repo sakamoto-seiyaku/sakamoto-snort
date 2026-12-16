@@ -2313,12 +2313,9 @@ int hev_owner_destroy(hev_owner_t *owner)
   return 0;
 }
 
-hev_owner_snapshot_t hev_owner_snapshot(const hev_owner_t *owner)
+static hev_owner_snapshot_t snapshot_collect(const hev_owner_t *owner)
 {
-  hev_owner_snapshot_t result = {0};
-  if (!owner || (owner->bound && !pthread_equal(owner->thread, pthread_self())))
-    return result;
-  result = owner->stats;
+  hev_owner_snapshot_t result = owner->stats;
   uint64_t now = now_ns();
   for (unsigned i = 0; i < 7; ++i) {
     result.tcp_wait_ns[i] += now * owner->waiting[i] - owner->wait_started[i];
@@ -2360,6 +2357,39 @@ hev_owner_snapshot_t hev_owner_snapshot(const hev_owner_t *owner)
   result.lwip_heap_bytes = c->heap_bytes;
   result.lwip_heap_peak_bytes = c->heap_peak_bytes;
   return result;
+}
+
+hev_owner_snapshot_t hev_owner_snapshot(const hev_owner_t *owner)
+{
+  if (!owner || (owner->bound && !pthread_equal(owner->thread, pthread_self())))
+    return (hev_owner_snapshot_t){0};
+  return snapshot_collect(owner);
+}
+
+hev_owner_snapshot_t hev_owner_snapshot_barrier(const hev_owner_t *owner)
+{
+  if (!owner)
+    return (hev_owner_snapshot_t){0};
+  return snapshot_collect(owner);
+}
+
+hev_owner_turn_summary_t hev_owner_turn_summary(const hev_owner_t *owner)
+{
+  hev_owner_turn_summary_t s = {0};
+  if (!owner || (owner->bound && !pthread_equal(owner->thread, pthread_self())))
+    return s;
+  s.udp_fast_sparse_drains = owner->stats.udp_fast_sparse_drains;
+  s.udp_fast_bulk_drains = owner->stats.udp_fast_bulk_drains;
+  s.udp_send_calls = owner->stats.udp_send_calls;
+  s.tcp_rx_rounds = owner->stats.tcp_rx_rounds;
+  s.tcp_commits = owner->stats.tcp_commits;
+  s.tcp_output_calls = owner->stats.tcp_output_calls;
+  s.input_packets = owner->stats.input_packets;
+  s.input_occupancy = owner->stats.input_occupancy;
+  s.pressure_drain = owner->stats.pressure_drain;
+  s.tcp_credit_waiters_live = owner->stats.tcp_credit_waiters_live;
+  s.local_tcp_active = owner->local_tcp != NULL;
+  return s;
 }
 
 hev_owner_tcp_writes_t hev_owner_tcp_writes(const hev_owner_t *owner)

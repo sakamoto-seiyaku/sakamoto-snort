@@ -203,6 +203,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
       sakamoto_hev_memory sakamoto_hev_session sakamoto_hev_owner)
     target_compile_options(${hev_target} PRIVATE
       "$<$<COMPILE_LANGUAGE:C>:-moutline-atomics>")
+    if(ANDROID AND SAKAMOTO_PRODUCT_ANDROID_THIN_LTO AND
+       CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+      target_compile_options(${hev_target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:C>:-flto=thin>")
+    endif()
   endforeach()
 endif()
 

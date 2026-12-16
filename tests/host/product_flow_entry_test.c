@@ -1079,6 +1079,67 @@ int main(void) {
           assert(ro.entry->packets == 1 && ro.entry->end_reason == PRODUCT_FLOW_END_NONE);
         }
         assert(product_flow_runtime_flush(mpool) == 0);
+        /* Direct-target HTTP end-retention drain reclamation (>= 32 http_ends). */
+        {
+          static const char http_req[] = "GET /drain HTTP/1.1\r\nHost: drain.example.test\r\n\r\n";
+          uint32_t h_slots[40];
+          uint64_t h_incs[40];
+          for (uint32_t k = 0; k < 40; ++k) {
+            product_packet_facts_t hf = facts(4, 6, 80);
+            hf.source_port = (uint16_t)(52000 + k);
+            hf.tcp_flags = 0x18;
+            hf.transport_length = 20 + (uint32_t)(sizeof(http_req) - 1U);
+            hf.l4_header_length = 20;
+            hf.packet_length = 20 + hf.transport_length;
+            product_owner_assignment_t ha;
+            assert(product_owner_assign(&single_layout, &hf, &ha) == PRODUCT_PACKET_OK);
+            product_flow_entry_packet_t hp = {
+              .facts = &hf, .policy = { 91, 1, 9 }, .uid = 17,
+              .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+              .packet_bytes = hf.packet_length, .timestamp = 95000 + k
+            };
+            assert(product_flow_entry_observe(mpool, &ha, &hp, 0, &ro) == 0 && ro.created);
+            assert(product_flow_entry_identify(mpool, ro.slot, 91, ro.entry->incarnation,
+                                               &hf, (const uint8_t *)http_req,
+                                               sizeof(http_req) - 1U) == 0);
+            assert(product_flow_direct_target(ro.entry) && ro.entry->http_state != NULL);
+            h_slots[k] = ro.slot;
+            h_incs[k] = ro.entry->incarnation;
+          }
+          for (uint32_t k = 0; k < 40; ++k) {
+            assert(product_flow_runtime_close(mpool, h_slots[k], 91, h_incs[k],
+                                              PRODUCT_FLOW_END_CLOSED) == 0);
+            assert(product_flow_runtime_release_end(mpool, h_slots[k], 91, h_incs[k],
+                                                    PRODUCT_FLOW_END_CLOSED) == 0);
+          }
+          assert(product_flow_entry_pool_active_count(mpool) == 0);
+          /* Re-open a direct HTTP flow after http_ends MADV_DONTNEED reclaim. */
+          {
+            product_packet_facts_t hf = facts(4, 6, 80);
+            hf.source_port = 52999;
+            hf.tcp_flags = 0x18;
+            hf.transport_length = 20 + (uint32_t)(sizeof(http_req) - 1U);
+            hf.l4_header_length = 20;
+            hf.packet_length = 20 + hf.transport_length;
+            product_owner_assignment_t ha;
+            assert(product_owner_assign(&single_layout, &hf, &ha) == PRODUCT_PACKET_OK);
+            product_flow_entry_packet_t hp = {
+              .facts = &hf, .policy = { 91, 1, 9 }, .uid = 17,
+              .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+              .packet_bytes = hf.packet_length, .timestamp = 99000
+            };
+            assert(product_flow_entry_observe(mpool, &ha, &hp, 0, &ro) == 0 && ro.created);
+            assert(product_flow_entry_identify(mpool, ro.slot, 91, ro.entry->incarnation,
+                                               &hf, (const uint8_t *)http_req,
+                                               sizeof(http_req) - 1U) == 0);
+            assert(product_flow_runtime_close(mpool, ro.slot, 91, ro.entry->incarnation,
+                                              PRODUCT_FLOW_END_CLOSED) == 0);
+            assert(ro.entry->http_state != NULL && ro.entry->http_state->has_current);
+            assert(product_flow_runtime_release_end(mpool, ro.slot, 91, ro.entry->incarnation,
+                                                    PRODUCT_FLOW_END_CLOSED) == 0);
+          }
+          assert(product_flow_runtime_flush(mpool) == 0);
+        }
         product_flow_runtime_destroy(mpool);
       }
       product_flow_runtime_destroy(cpool);

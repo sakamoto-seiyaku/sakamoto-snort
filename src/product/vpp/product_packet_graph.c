@@ -4275,8 +4275,6 @@ product_packet_graph_flow_pools_flush (product_packet_graph_main_t *graph)
     {
       if (graph->flow_plans[worker])
         product_graph_lazy_zero_reset (graph->flow_plans[worker], graph->flow_plans_bytes);
-      if (graph->flow_scopes[worker])
-        product_graph_lazy_zero_reset (graph->flow_scopes[worker], graph->flow_scopes_bytes);
       if (graph->flow_pools[worker]
           && PREDICT_FALSE (product_flow_runtime_flush (graph->flow_pools[worker]) !=
                             PRODUCT_FLOW_ENTRY_STATUS_OK))
