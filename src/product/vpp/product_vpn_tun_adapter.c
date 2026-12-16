@@ -1288,8 +1288,24 @@ static int tun_attach(int *fds, tun_framing_t framing
 #if defined(__linux__) && !defined(__ANDROID__)
       int size = 0, little = 1;
       if (ioctl(fd, TUNGETVNETHDRSZ, &size) || size != PRODUCT_VNET_HEADER ||
-          ioctl(fd, TUNSETVNETLE, &little) ||
-          ioctl(fd, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_USO4 | TUN_F_USO6))
+          ioctl(fd, TUNSETVNETLE, &little))
+        return 0;
+      const unsigned long offload_tiers[] = {
+        TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_USO4 | TUN_F_USO6,
+        TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6,
+        TUN_F_CSUM,
+        0UL
+      };
+      int offload_ok = 0;
+      for (size_t tier = 0; tier < sizeof(offload_tiers) / sizeof(offload_tiers[0]); ++tier) {
+        if (ioctl(fd, TUNSETOFFLOAD, offload_tiers[tier]) == 0) {
+          offload_ok = 1;
+          break;
+        }
+        if (errno != EINVAL && errno != EOPNOTSUPP)
+          return 0;
+      }
+      if (!offload_ok)
         return 0;
 #else
       return 0;

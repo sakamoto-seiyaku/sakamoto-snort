@@ -521,6 +521,7 @@ run_host() {
         sakamoto-product-l4-policy-test
         sakamoto-product-flow-entry-test
         sakamoto-product-flow-slab-test
+        sakamoto-product-platform-caps-test
         sakamoto-product-flow-tcp-test
         sakamoto-product-flow-sni-test
         sakamoto-product-flow-timeout-test

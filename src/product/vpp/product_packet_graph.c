@@ -37,6 +37,7 @@
 #include "product_root_dns_io.h"
 #include "product_network_snapshot.h"
 #include "product_runtime_topology.h"
+#include "product_platform_caps.h"
 #include "product_diagnostic_hex.h"
 
 #include <vlib/vlib.h>
@@ -709,8 +710,11 @@ product_graph_owner (const product_runtime_owner_map_t *map,
                      const product_owner_assignment_t *assignment)
 {
   /* The first fragment and both ordinary admission paths use this same
-   * generation-wide projection. A missteered packet must still hand off. */
-  if (map->root_hash_owners && assignment->key.kind == PRODUCT_OWNER_KEY_L4_PORTS)
+   * generation-wide projection. A missteered packet must still hand off
+   * when explicit nft_jhash alignment is active. */
+  if (map->root_hash_owners
+      && map->nfq_steering_mode != PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC
+      && assignment->key.kind == PRODUCT_OWNER_KEY_L4_PORTS)
     return product_root_queue_owner (&assignment->key, map->root_hash_owners);
   /* The equal-weight LUT begins with the identity permutation. Select the
    * index before the load, retaining full modulo even when N doesn't divide 64. */
@@ -725,7 +729,16 @@ static_always_inline void
 product_graph_admit_owner (const product_runtime_owner_map_t *map,
                            product_packet_lease_t *lease, u16 worker)
 {
-  u16 owner = product_graph_owner (map, &lease->assignment);
+  u16 owner;
+  if (map->nfq_steering_mode == PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC
+      && lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+      && (lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT
+          || lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT)
+      && lease->assignment.key.kind == PRODUCT_OWNER_KEY_L4_PORTS
+      && worker < map->root_hash_owners)
+    owner = worker;
+  else
+    owner = product_graph_owner (map, &lease->assignment);
   lease->assignment.execution_owner = owner;
   lease->primary_handoff_count = owner != worker;
   lease->distribution = owner == worker ? PRODUCT_PACKET_DISTRIBUTION_LOCAL
@@ -3796,10 +3809,21 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
 
   const char *align = profile == PRODUCT_TOPOLOGY_ROOT
     ? getenv ("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_OWNER_ALIGN") : NULL;
-  if (align && strcmp (align, "0") && strcmp (align, "1"))
+  product_nfq_steering_mode_t steering = PRODUCT_NFQ_STEERING_CANONICAL_HASH;
+  if (profile == PRODUCT_TOPOLOGY_ROOT)
     {
-      clib_warning ("Root NFQUEUE OWNER_ALIGN must be 0 or 1");
-      return 0;
+      if (!align || !*align || !strcmp (align, "auto")
+          || !strcmp (align, "lane_local") || !strcmp (align, "2"))
+        steering = PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC;
+      else if (!strcmp (align, "1") || !strcmp (align, "nft_jhash"))
+        steering = PRODUCT_NFQ_STEERING_EXPLICIT_NFT_JHASH;
+      else if (!strcmp (align, "0") || !strcmp (align, "canonical"))
+        steering = PRODUCT_NFQ_STEERING_CANONICAL_HASH;
+      else
+        {
+          clib_warning ("Root NFQUEUE OWNER_ALIGN must be 0, 1, 2, auto, canonical, nft_jhash or lane_local");
+          return 0;
+        }
     }
   graph->vlib_main = vm;
   graph->adapter_kind = adapter_kind;
@@ -3820,7 +3844,8 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
         tids[owner] = vlib_worker_threads[thread].lwp;
     }
   product_runtime_topology_owner_map (&graph->owner_map, graph->owner_count, tids, profile);
-  if (profile == PRODUCT_TOPOLOGY_ROOT && (!align || *align == '1'))
+  graph->owner_map.nfq_steering_mode = (u8) steering;
+  if (profile == PRODUCT_TOPOLOGY_ROOT && steering != PRODUCT_NFQ_STEERING_CANONICAL_HASH)
     graph->owner_map.root_hash_owners = graph->owner_count;
 
   graph->generation = generation;
@@ -9942,5 +9967,32 @@ VLIB_CLI_COMMAND (show_product_skimg2_command, static) = {
   .path = "show product skimg2",
   .short_help = "show product skimg2",
   .function = show_product_skimg2_cli,
+  .is_mp_safe = 1,
+};
+
+static clib_error_t *
+show_product_caps_cli (vlib_main_t *vm, unformat_input_t *input,
+                       vlib_cli_command_t *cmd)
+{
+  (void) input;
+  (void) cmd;
+  const product_platform_caps_t *caps = product_platform_caps_get ();
+  char buf[512];
+  product_platform_caps_format (caps, buf, sizeof (buf));
+  const product_runtime_owner_map_t *map = &product_packet_graph_main.owner_map;
+  const char *steering = map->nfq_steering_mode == PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC
+    ? "lane_local_symmetric"
+    : map->nfq_steering_mode == PRODUCT_NFQ_STEERING_EXPLICIT_NFT_JHASH
+      ? "explicit_nft_jhash"
+      : "canonical_hash";
+  vlib_cli_output (vm, "%s nfq_steering=%s root_hash_owners=%u",
+                   buf, steering, (unsigned) map->root_hash_owners);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_product_caps_command, static) = {
+  .path = "show product caps",
+  .short_help = "show product caps",
+  .function = show_product_caps_cli,
   .is_mp_safe = 1,
 };

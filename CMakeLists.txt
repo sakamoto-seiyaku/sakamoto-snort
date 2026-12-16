@@ -526,6 +526,14 @@ target_link_libraries(sakamoto-product-flow-slab-test PRIVATE sakamoto_product_f
 target_compile_features(sakamoto-product-flow-slab-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-flow-slab-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-flow-slab-test COMMAND sakamoto-product-flow-slab-test)
+
+add_executable(sakamoto-product-platform-caps-test
+  tests/host/product_platform_caps_test.c
+  src/product/vpp/product_platform_caps.c)
+target_include_directories(sakamoto-product-platform-caps-test PRIVATE src/product/vpp)
+target_compile_features(sakamoto-product-platform-caps-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-platform-caps-test PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME sakamoto-product-platform-caps-test COMMAND sakamoto-product-platform-caps-test)
 add_executable(sakamoto-product-root-receive-pool-test tests/host/product_root_receive_pool_test.c)
 target_include_directories(sakamoto-product-root-receive-pool-test PRIVATE src/product/vpp)
 target_compile_options(sakamoto-product-root-receive-pool-test PRIVATE -Wall -Wextra -Werror -pedantic)

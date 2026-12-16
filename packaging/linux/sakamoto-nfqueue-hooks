@@ -71,11 +71,30 @@ select_backend() {
 nft_queue_expr() {
   local first="$1"
   local last="$2"
+  local use_symhash="${3:-0}"
   if (( first == last )); then
     printf 'queue num %d bypass' "$first"
+  elif (( use_symhash == 1 )); then
+    local count=$(( last - first + 1 ))
+    printf 'queue flags bypass to symhash mod %d offset %d' "$count" "$first"
   else
     printf 'queue num %d-%d bypass' "$first" "$last"
   fi
+}
+
+nft_symhash_usable() {
+  local first="$1"
+  local last="$2"
+  (( first < last )) || return 1
+  local count=$(( last - first + 1 ))
+  nft -c -f - >/dev/null 2>&1 <<EOF
+table inet sakamoto_fw_probe {
+  chain probe_in {
+    type filter hook input priority mangle; policy accept;
+    meta nfproto ipv4 queue flags bypass to symhash mod ${count} offset ${first}
+  }
+}
+EOF
 }
 
 nft_install() {
@@ -84,9 +103,13 @@ nft_install() {
   local v4_last=$(( QUEUE_BASE + half - 1 ))
   local v6_first=$(( QUEUE_BASE + half ))
   local v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
+  local use_symhash=0
+  if nft_symhash_usable "$v4_first" "$v4_last"; then
+    use_symhash=1
+  fi
   local v4_expr v6_expr
-  v4_expr="$(nft_queue_expr "$v4_first" "$v4_last")"
-  v6_expr="$(nft_queue_expr "$v6_first" "$v6_last")"
+  v4_expr="$(nft_queue_expr "$v4_first" "$v4_last" "$use_symhash")"
+  v6_expr="$(nft_queue_expr "$v6_first" "$v6_last" "$use_symhash")"
 
   nft_remove
   nft -f - <<EOF

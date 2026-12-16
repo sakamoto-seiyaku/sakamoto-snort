@@ -18,6 +18,13 @@ typedef enum
   PRODUCT_TOPOLOGY_INVALID,
 } product_runtime_topology_profile_t;
 
+typedef enum
+{
+  PRODUCT_NFQ_STEERING_CANONICAL_HASH = 0,
+  PRODUCT_NFQ_STEERING_EXPLICIT_NFT_JHASH = 1,
+  PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC = 2,
+} product_nfq_steering_mode_t;
+
 /* Built once at graph startup, separately from the frequently queried
  * worker roles. Equal weights use the original full-hash modulo owner. */
 typedef struct
@@ -27,7 +34,8 @@ typedef struct
   uint32_t weight[PRODUCT_VPP_MAX_FLOW_OWNERS];
   uint8_t slots[PRODUCT_VPP_MAX_FLOW_OWNERS];
   uint8_t weighted, tcp_weighted;
-  uint8_t root_hash_owners; /* Root defaults to owner_count (nft jhash); 0 when disabled/non-Root. */
+  uint8_t root_hash_owners; /* Active Root owner count when Root steering is enabled; 0 when disabled/non-Root. */
+  uint8_t nfq_steering_mode; /* product_nfq_steering_mode_t */
 } product_runtime_owner_map_t;
 
 /* Ordered VPP owner thread IDs only, never the main or TUN lane. A complete

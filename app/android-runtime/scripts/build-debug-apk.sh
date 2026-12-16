@@ -744,6 +744,7 @@ build_native_stage() {
     "-DANDROID_STL=c++_static"
     -DANDROID_ABI=arm64-v8a
     "-DANDROID_PLATFORM=android-$android_api"
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
     "-DVPP_SOURCE_DIR=$vpp_source_dir"
     "-DVPP_INCLUDE_DIR=$stage_include_dir"
     "-DVPP_APIGEN=$vpp_apigen"
@@ -833,6 +834,10 @@ build_native_stage() {
   if [[ "$test_fault_hooks" == ON ]]; then
     cargo_features=(--features test-fault-hooks)
   fi
+  local android_rustflags="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
+  if [[ "$android_rustflags" != *max-page-size=16384* ]]; then
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,-z,max-page-size=16384"
+  fi
   cargo build --locked --offline --release -p sakamoto-product-core --lib --target "$android_target" "${cargo_features[@]}"
   cargo build --locked --offline --release \
     --manifest-path "$repo_root/crates/sakamoto-ui-android/Cargo.toml" \
@@ -883,6 +888,7 @@ build_native_stage() {
     -B "$build_root/jni-build" -G Ninja \
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain_file" \
     -DANDROID_ABI=arm64-v8a "-DANDROID_PLATFORM=android-$android_api" \
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
     "-DSAKAMOTO_PRODUCT_CORE_LIBRARY=$rust_library"
   cmake --build "$build_root/jni-build" --parallel "${SAKAMOTO_ANDROID_BUILD_JOBS:-2}"
   install -m 0755 "$build_root/jni-build/libsakamoto_runtime_control.so" "$jni_library"
@@ -907,6 +913,26 @@ build_native_stage() {
     "$native_dir/$plugin_name"; do
     "$llvm_strip" --strip-unneeded "$artifact" || \
       die "failed to strip Android product ELF: $artifact"
+    # Android 15+/16 16 KiB page-size & Bionic dlopen safety gate:
+    # 1. Every PT_LOAD segment must have p_align >= 0x4000 (16 KiB).
+    # 2. Zero DF_STATIC_TLS / STATIC_TLS (Bionic dlopen aborts on IE TLS).
+    # 3. Zero R_AARCH64_IRELATIVE (forbid GNU IFUNC in dlopen plugins).
+    if ! "$llvm_readelf" -lW "$artifact" | awk '
+      $1 == "LOAD" {
+        seen = 1;
+        align = strtonum($NF);
+        if (align < 16384) exit 1;
+      }
+      END { if (!seen) exit 1; }
+    '; then
+      die "Android ELF failed 16 KiB PT_LOAD alignment gate: $artifact"
+    fi
+    if "$llvm_readelf" -dW "$artifact" | grep -q "STATIC_TLS"; then
+      die "Android ELF contains forbidden STATIC_TLS (dlopen crash risk): $artifact"
+    fi
+    if "$llvm_readelf" -rW "$artifact" | grep -q "R_AARCH64_IRELATIVE"; then
+      die "Android ELF contains forbidden R_AARCH64_IRELATIVE (IFUNC): $artifact"
+    fi
   done
 
   product_vpp_runtime_closure_sha256="$(
@@ -1659,7 +1685,11 @@ build_apk_only() {
   )
 
   aligned_apk="$apk_build_dir/aligned.apk"
-  "$zipalign" -f -p 4 "$unsigned_apk" "$aligned_apk"
+  if "$zipalign" -P 16 -f "$unsigned_apk" "$aligned_apk" >/dev/null 2>&1; then
+    :
+  else
+    "$zipalign" -f -p 4 "$unsigned_apk" "$aligned_apk"
+  fi
   signed_apk="$apk_build_dir/signed.apk"
   "$java_bin" -jar "$apksigner_jar" sign \
     "${signing_args[@]}" --out "$signed_apk" "$aligned_apk"

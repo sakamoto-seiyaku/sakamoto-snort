@@ -15,16 +15,23 @@
 int product_quic_init(void)
 {
   /* Upstream hardware-capability probes cache their result on first use.
-   * Prime both AES and GCM on the existing serialized graph startup path,
-   * before owner workers can race their first Initial. All packet contexts
+   * Prime AES, GCM, and ARMv8 SHA-256 on the existing serialized graph startup
+   * path, before owner workers can race their first Initial. All packet contexts
    * and key schedules remain stack-local after this one-time preparation. */
   const uint8_t key[16]={0};
+  const uint8_t block[64]={0};
+  uint8_t digest[32];
   mbedtls_aes_context aes;mbedtls_aes_init(&aes);
   int rc=mbedtls_aes_setkey_enc(&aes,key,128);
   mbedtls_aes_free(&aes);
   mbedtls_gcm_context gcm;mbedtls_gcm_init(&gcm);
   if(!rc) rc=mbedtls_gcm_setkey(&gcm,MBEDTLS_CIPHER_ID_AES,key,128);
   mbedtls_gcm_free(&gcm);
+  mbedtls_sha256_context sha;mbedtls_sha256_init(&sha);
+  if(!rc) rc=mbedtls_sha256_starts(&sha,0);
+  if(!rc) rc=mbedtls_sha256_update(&sha,block,sizeof block);
+  if(!rc) rc=mbedtls_sha256_finish(&sha,digest);
+  mbedtls_sha256_free(&sha);
   return rc;
 }
 

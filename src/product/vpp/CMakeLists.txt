@@ -293,6 +293,7 @@ endif()
 add_vpp_plugin(product_core
   SOURCES
     product_core_plugin.c
+    product_platform_caps.c
     product_packet.c
     product_fragment.c
     product_l4_policy.c
@@ -369,7 +370,7 @@ target_include_directories(product_core_plugin PRIVATE
 # Keep VPP's baseline ISA. Only the runtime-selected SVI kernel targets AVX2.
 target_compile_options(product_core_plugin PRIVATE "$<$<CONFIG:Release>:-O3>")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-  target_compile_options(product_core_plugin PRIVATE -march=x86-64-v2)
+  target_compile_options(product_core_plugin PRIVATE -march=x86-64)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
        ANDROID_ABI STREQUAL "arm64-v8a")
   # Runtime-dispatched ARMv8.1 LSE atomics (ldaddal/casal) with ARMv8.0 fallback.

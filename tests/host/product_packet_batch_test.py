@@ -1491,8 +1491,42 @@ static void root_alignment(void) {
         assert(product_owner_assign(&layout,&f,&other)==PRODUCT_PACKET_OK);
         assert(product_graph_owner(map,&other)==other.execution_owner);
       }
+    /* Verify LANE_LOCAL_SYMMETRIC steering: LOCAL_IN/OUT Root NFQ L4_PORTS
+     * stay local on receiving lane (even when nft_jhash would pick another),
+     * while FORWARD (unknown direction), VPN, non-L4 and out-of-range workers
+     * fall back to canonical hash. */
+    map->nfq_steering_mode=PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC;
+    map->root_hash_owners=n;
+    product_packet_facts_t lf={.l3_status=PRODUCT_PACKET_L3_COMPLETE,
+      .l4_status=PRODUCT_PACKET_L4_COMPLETE,.ip_family=4,.protocol=6,
+      .source_port=50001,.destination_port=443};
+    lf.source_address[12]=10;lf.source_address[15]=1;
+    lf.destination_address[12]=10;lf.destination_address[15]=2;
+    for (unsigned lane=0;lane<n;lane++) {
+      product_packet_lease_t l={0};
+      l.platform.provenance=PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE;
+      l.platform.direction=(lane&1)?PRODUCT_PACKET_DIRECTION_INPUT:PRODUCT_PACKET_DIRECTION_OUTPUT;
+      assert(product_owner_assign(&layout,&lf,&l.assignment)==PRODUCT_PACKET_OK);
+      product_graph_admit_owner(map,&l,lane);
+      assert(l.assignment.execution_owner==lane && l.primary_handoff_count==0
+             && l.distribution==PRODUCT_PACKET_DISTRIBUTION_LOCAL);
+    }
+    product_packet_lease_t fwd={0};
+    fwd.platform.provenance=PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE;
+    fwd.platform.direction=PRODUCT_PACKET_DIRECTION_UNKNOWN;
+    assert(product_owner_assign(&layout,&lf,&fwd.assignment)==PRODUCT_PACKET_OK);
+    u16 canon=fwd.assignment.execution_owner;
+    product_graph_admit_owner(map,&fwd,(canon+1)%n);
+    assert(fwd.assignment.execution_owner==canon && fwd.primary_handoff_count==1);
+    product_packet_lease_t vpn={0};
+    vpn.platform.provenance=PRODUCT_PACKET_PROVENANCE_VPN_TUN;
+    vpn.platform.direction=PRODUCT_PACKET_DIRECTION_OUTPUT;
+    assert(product_owner_assign(&layout,&lf,&vpn.assignment)==PRODUCT_PACKET_OK);
+    product_graph_admit_owner(map,&vpn,(canon+1)%n);
+    assert(vpn.assignment.execution_owner==canon && vpn.primary_handoff_count==1);
+    map->nfq_steering_mode=PRODUCT_NFQ_STEERING_CANONICAL_HASH;
   }
-  puts("PASS aligned TCP/UDP v4/v6, distinct port keys, fragments, wrong lane and ICMP fallback");
+  puts("PASS aligned TCP/UDP v4/v6, distinct port keys, fragments, wrong lane, lane_local_symmetric and ICMP fallback");
 }
 
 static void staged_tcp_roundtrip(void) {

@@ -334,9 +334,20 @@ VLIB_NODE_FN(product_fragment_input_node)
     product_worker_layout_t layout = {
       .worker_count = product_packet_graph_worker_count (), .hash_seed = PRODUCT_GRAPH_HASH_SEED
     };
-    if (!piece.offset && product_owner_assign(&layout, &facts, &assignment) != PRODUCT_PACKET_OK) {
-      product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
-      continue;
+    if (!piece.offset) {
+      if (product_owner_assign(&layout, &facts, &assignment) != PRODUCT_PACKET_OK) {
+        product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+        continue;
+      }
+      if (product_packet_graph_main.owner_map.nfq_steering_mode == PRODUCT_NFQ_STEERING_LANE_LOCAL_SYMMETRIC
+          && e.platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+          && (e.platform.direction == PRODUCT_PACKET_DIRECTION_INPUT
+              || e.platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT)
+          && assignment.key.kind == PRODUCT_OWNER_KEY_L4_PORTS) {
+        u16 worker = vlib_get_worker_index(vm->thread_index);
+        if (worker < product_packet_graph_main.owner_map.root_hash_owners)
+          assignment.execution_owner = worker;
+      }
     }
     piece.buffer_index = bi;
     product_fragment_bundle_t bundle;
