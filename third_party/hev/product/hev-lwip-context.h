@@ -99,9 +99,17 @@ typedef struct {
   void *pbuf_opaque;
   size_t heap_live, heap_bytes, heap_peak_bytes;
   uint64_t heap_allocations, heap_frees;
+  /* Per-owner single-threaded LIFO slab cache for hot lwIP allocations
+   * (struct pbuf, tcp_seg, PBUF_RAM headers, PBUF_POOL). Opt-in via
+   * slab_cache_enabled and drained on idle/quiesce/destroy. */
+  void *slab_head[3];
+  uint16_t slab_count[3];
+  uint8_t slab_cache_enabled;
+  uint64_t slab_hits, slab_misses;
 } hev_lwip_context_t;
 
 void hev_lwip_context_init(hev_lwip_context_t *context);
+void hev_lwip_context_drain_cache(hev_lwip_context_t *context);
 hev_lwip_context_t *hev_lwip_context_bind(hev_lwip_context_t *context);
 /* Pure, not const: bind/restore invalidates the lookup. */
 hev_lwip_context_t *hev_lwip_context_current(void) __attribute__((pure));

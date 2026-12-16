@@ -95,11 +95,23 @@ static inline u64 now_ns_for (uid_owner_t *owner)
 
 static u32 slot_index (const uid_tuple_t *key)
 {
-  const u8 *bytes = (const u8 *)key;
-  u64 hash = UINT64_C(14695981039346656037);
-  for (size_t i = 0; i < sizeof(*key); ++i)
-    hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
-  return (u32)(hash & (UID_CACHE_SLOTS - 1));
+  _Static_assert(sizeof(*key) == 38, "uid_tuple_t compact 38-byte wire layout");
+  u64 w[4];
+  u32 tail4;
+  u16 tail2;
+  const u8 *p = (const u8 *)key;
+  memcpy(w, p, 32);
+  memcpy(&tail4, p + 32, 4);
+  memcpy(&tail2, p + 36, 2);
+  u64 h0 = (w[0] ^ UINT64_C(0xa0761d6478bd642f)) * UINT64_C(0xe7037ed1a0b428db);
+  u64 h1 = (w[1] ^ UINT64_C(0x8ebc6af09c88c6e3)) * UINT64_C(0x589965cc75374cc3);
+  u64 h2 = (w[2] ^ UINT64_C(0x1d8e4e27c47d124f)) * UINT64_C(0xeb44accab455d165);
+  u64 h3 = (w[3] ^ ((u64)tail4 | ((u64)tail2 << 32))) * UINT64_C(0xa0761d6478bd642f);
+  u64 h = (h0 ^ (h0 >> 32)) ^ (h1 ^ (h1 >> 32)) ^ (h2 ^ (h2 >> 32)) ^ (h3 ^ (h3 >> 32));
+  h ^= h >> 33;
+  h *= UINT64_C(0xff51afd7ed558ccd);
+  h ^= h >> 33;
+  return (u32)(h & (UID_CACHE_SLOTS - 1));
 }
 
 static void close_owner (uid_owner_t *owner)

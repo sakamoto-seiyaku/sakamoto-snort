@@ -374,8 +374,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   target_compile_options(product_core_plugin PRIVATE -march=x86-64)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
        ANDROID_ABI STREQUAL "arm64-v8a")
-  # Runtime-dispatched ARMv8.1 LSE atomics (ldaddal/casal) with ARMv8.0 fallback.
+  # Enforce baseline ARMv8.0 across all TUs (matching x86-64 baseline), with
+  # runtime-dispatched ARMv8.1 LSE atomics (-moutline-atomics) and isolated
+  # target("+crc") kernels.
   target_compile_options(product_core_plugin PRIVATE
+    "$<$<COMPILE_LANGUAGE:C>:-march=armv8-a>"
     "$<$<COMPILE_LANGUAGE:C>:-moutline-atomics>")
 endif()
 if(ANDROID AND SAKAMOTO_PRODUCT_ANDROID_THIN_LTO AND

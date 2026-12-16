@@ -162,8 +162,10 @@ struct hev_owner {
   local_tcp_output_t local_outputs[HEV_OWNER_LOCAL_TCP_PENDING];
   pthread_t thread;
   unsigned char *scratch;
+  size_t scratch_size;
   int bound, entered, input_active, ack_sched;
   uint8_t udp_gso_unsupported;
+  uint8_t udp_recvmmsg_unsupported;
 };
 
 typedef struct {
@@ -1067,15 +1069,12 @@ static void session_task(void *opaque)
       owner->output_session = NULL;
       if (received < 0) goto socket_error;
       if (!received && errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); continue; }
-      if (received) session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
+      if (received) session->deadline = now + owner->config.udp_idle_timeout_ms;
     }
     if (received || (transport->frames && !session->fast.count && !session->fast.waiting_write))
       hev_task_yield(HEV_TASK_YIELD);
-    else {
-      now = now_ms();
-      if (now < session->deadline)
-        hev_task_sleep((unsigned int)(session->deadline - now));
-    }
+    else if (now < session->deadline)
+      hev_task_sleep((unsigned int)(session->deadline - now));
   }
   goto finished;
 socket_error:
@@ -2218,8 +2217,13 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
     free(owner);
     return NULL;
   }
-  /* One synchronous receive at a time; no task retains the borrowed bytes. */
-  owner->scratch = malloc(owner->stats.udp_gro_enabled ? UINT16_MAX : config->max_packet_bytes - 28);
+  /* Synchronous receive scratch: holds either a 64 KiB UDP GRO super-datagram
+   * or up to UDP_RECV_BATCH full-MTU datagrams for batched recvmmsg(). */
+  size_t per_slot = config->max_packet_bytes > 28U ? (size_t)(config->max_packet_bytes - 28U) : 1500U;
+  size_t batch_scratch = per_slot <= 10240U ? (size_t)UDP_RECV_BATCH * per_slot : per_slot;
+  owner->scratch_size = (owner->stats.udp_gro_enabled && batch_scratch < UINT16_MAX)
+    ? (size_t)UINT16_MAX : batch_scratch;
+  owner->scratch = malloc(owner->scratch_size);
   if (!owner->scratch) { free(owner); return NULL; }
   if (udp_fast_init(&owner->udp)) { free(owner->scratch); free(owner); return NULL; }
   pthread_once(&classes_once, initialize_classes);
@@ -2234,6 +2238,7 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   owner->scheduler->external_reactor_hint = !!config->reactor_hint;
   owner->scheduler->external_reactor_ready = 1;
   hev_lwip_context_init(&owner->lwip);
+  owner->lwip.slab_cache_enabled = 1;
   owner->lwip.max_pbufs = config->max_pbufs;
   owner->lwip.max_pcbs = owner->config.max_pcbs;
   owner->lwip.resource_failure = resource_failure;
@@ -2300,6 +2305,7 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   hev_lwip_context_bind(previous_lwip);
   if (hev_task_system_set_context(previous)) abort();
   if (!owner->stats.running) {
+    hev_lwip_context_drain_cache(&owner->lwip);
     udp_fast_destroy(owner);
     free(owner->scratch); free(owner); return NULL;
   }
@@ -2581,7 +2587,13 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
           owner->credit_waiters || owner->stats.tcp_credit_waiters_live ||
           owner->sndbuf_zero || owner->ring_full || owner->lwip.tcp_flight_bytes) abort();
       owner->stats.stopped = 1;
+      hev_lwip_context_drain_cache(&owner->lwip);
     }
+  } else if (owner->stats.running && !owner->stats.sessions && !owner->lwip.detached &&
+             !owner->lwip.pbufs &&
+             (owner->lwip.slab_count[0] || owner->lwip.slab_count[1] || owner->lwip.slab_count[2])) {
+    /* Reclaim owner-local slab cache when fully idle so idle RSS stays flat. */
+    hev_lwip_context_drain_cache(&owner->lwip);
   }
   for (owner_session_t *s = owner->local_tcp; s; s = s->local_next) {
     ++owner->stats.step_local_visits;
@@ -2647,6 +2659,7 @@ int hev_owner_destroy(hev_owner_t *owner)
   netif_remove(&owner->interface);
   if (owner->lwip.heap_live || owner->lwip.pbufs || owner->lwip.pcbs || owner->lwip.udp ||
       tcp_bound_pcbs || tcp_listen_pcbs.pcbs || tcp_active_pcbs || tcp_tw_pcbs) abort();
+  hev_lwip_context_drain_cache(&owner->lwip);
   trace(owner, "pcbs_reclaimed", 0, owner, owner->lwip.pcbs,
         owner->lwip.pcb_allocations == owner->lwip.pcb_frees ? 0 : -1, 0);
   hev_task_system_fini();

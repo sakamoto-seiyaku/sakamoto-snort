@@ -5,7 +5,8 @@
 #include <pthread.h>
 #include <string.h>
 
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) && \
+    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #include <arm_acle.h>
 #define SAKAMOTO_HAVE_ARM64_CRC32_TARGET 1
 #endif

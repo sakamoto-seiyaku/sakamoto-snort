@@ -545,12 +545,132 @@ static void udp_received(owner_session_t *s, int result)
   trace(s->owner, "direct_receive", s->id, s->transport, 0, result, 0);
 }
 
-/* One recvmsg per task turn. All segments borrow the owner scratch area
- * synchronously and take separate pbuf, checksum and graph decisions. */
+enum { UDP_RECV_BATCH = 8 };
+
+static inline uint16_t udp_fold_csum(uint64_t sum)
+{
+  sum = (sum >> 32) + (uint32_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  sum = (sum >> 16) + (uint16_t)sum;
+  return (uint16_t)~sum;
+}
+
+/* Zero-pbuf direct UDP return output for connected Direct sessions.
+ * Builds exact RFC 791/8200 + RFC 768 IP+UDP headers on the stack and invokes
+ * owner->config.output() directly, eliminating 2 pbuf malloc/free cycles and
+ * lwIP routing/output layers per returned UDP datagram. */
+static int udp_direct_output_fast(owner_session_t *s, const uint8_t *payload,
+                                  uint16_t length)
+{
+  hev_owner_t *owner = s->owner;
+  HevSocks5SessionUDP *transport = s->transport;
+  if (!owner->stats.running || s->closing || !transport || !transport->pcb)
+    return ERR_IF;
+  const struct udp_pcb *pcb = transport->pcb;
+  int v6 = IP_IS_V6_VAL(pcb->local_ip);
+  unsigned ip_len = v6 ? 40U : 20U;
+  unsigned hdr_len = ip_len + 8U;
+  size_t total = (size_t)hdr_len + (size_t)length;
+  uint64_t id = s->facts.transport_session;
+  ++owner->stats.output_calls;
+  if (total > owner->config.max_packet_bytes) {
+    ++owner->stats.output_rejected;
+    failure(owner, HEV_OWNER_FAULT_OUTPUT_REJECTED, id, ERR_BUF);
+    return ERR_IF;
+  }
+  uint8_t hdr[48];
+  uint16_t udp_len = (uint16_t)(8U + length);
+  uint16_t udp_len_be = htons(udp_len);
+  uint64_t psum = (uint64_t)htons(17U) + udp_len_be;
+  if (v6) {
+    uint32_t ver_tc_fl = htonl(0x60000000U);
+    memcpy(hdr, &ver_tc_fl, 4);
+    memcpy(hdr + 4, &udp_len_be, 2);
+    hdr[6] = 17U;
+    hdr[7] = pcb->ttl;
+    memcpy(hdr + 8, ip_2_ip6(&pcb->local_ip)->addr, 16);
+    memcpy(hdr + 24, ip_2_ip6(&pcb->remote_ip)->addr, 16);
+    uint32_t a[8];
+    memcpy(a, hdr + 8, 32);
+    psum += (uint64_t)a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7];
+  } else {
+    uint16_t tot_be = htons((uint16_t)total);
+    uint16_t ip_id_be = htons((*hev_lwip_ip_id())++);
+    hdr[0] = 0x45U;
+    hdr[1] = pcb->tos;
+    memcpy(hdr + 2, &tot_be, 2);
+    memcpy(hdr + 4, &ip_id_be, 2);
+    hdr[6] = 0U;
+    hdr[7] = 0U;
+    hdr[8] = pcb->ttl;
+    hdr[9] = 17U;
+    hdr[10] = 0U;
+    hdr[11] = 0U;
+    memcpy(hdr + 12, &ip_2_ip4(&pcb->local_ip)->addr, 4);
+    memcpy(hdr + 16, &ip_2_ip4(&pcb->remote_ip)->addr, 4);
+    uint32_t w[5];
+    memcpy(w, hdr, 20);
+    uint64_t isum = (uint64_t)w[0] + w[1] + w[2] + w[3] + w[4];
+    uint16_t icsum = udp_fold_csum(isum);
+    memcpy(hdr + 10, &icsum, 2);
+    psum += (uint64_t)w[3] + w[4];
+  }
+  uint8_t *uh = hdr + ip_len;
+  uint16_t sport_be = htons(pcb->local_port);
+  uint16_t dport_be = htons(pcb->remote_port);
+  memcpy(uh, &sport_be, 2);
+  memcpy(uh + 2, &dport_be, 2);
+  memcpy(uh + 4, &udp_len_be, 2);
+  uh[6] = 0U;
+  uh[7] = 0U;
+  uint32_t uw[2];
+  memcpy(uw, uh, 8);
+  psum += (uint64_t)uw[0] + uw[1];
+  if (length) {
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+    psum += owner->stats.fast_chksum
+      ? sakamoto_lwip_chksum(payload, (int)length)
+      : lwip_standard_chksum(payload, (int)length);
+#else
+    psum += lwip_standard_chksum(payload, (int)length);
+#endif
+  }
+  uint16_t ucsum = udp_fold_csum(psum);
+  if (!ucsum) ucsum = 0xffffU;
+  memcpy(uh + 6, &ucsum, 2);
+
+  hev_owner_span_t spans[2];
+  unsigned count = 1U;
+  spans[0] = (hev_owner_span_t){hdr, hdr_len};
+  if (length) {
+    spans[1] = (hev_owner_span_t){payload, length};
+    count = 2U;
+  }
+  hev_owner_output_result_t result = owner->config.output(owner->config.opaque,
+      spans, count, total, &s->facts, owner->config.generation,
+      ++owner->output_serial);
+  trace(owner, "output", id, NULL, total, result, count);
+  if (result == HEV_OWNER_OUTPUT_ACCEPTED) {
+    ++owner->stats.output_accepted;
+    return ERR_OK;
+  }
+  ++owner->stats.output_rejected;
+  failure(owner, result == HEV_OWNER_OUTPUT_NO_MEMORY
+    ? HEV_OWNER_FAULT_OUTPUT_CAPACITY : HEV_OWNER_FAULT_OUTPUT_REJECTED,
+    id, result);
+  return result == HEV_OWNER_OUTPUT_NO_MEMORY ? ERR_MEM : ERR_IF;
+}
+
+/* One recvmsg (GRO) or batched recvmmsg (plain connected Direct) per task turn.
+ * All segments borrow the owner scratch area synchronously with zero retained
+ * pointers and independent policy/graph decisions per datagram. */
 static int udp_receive(owner_session_t *s, unsigned capacity)
 {
   hev_owner_t *owner = s->owner;
   HevSocks5SessionUDP *transport = s->transport;
+  int fast_out = !transport->direct_destination_length && !s->local_udp &&
+                 s->broker_state == 2 && transport->pcb != NULL;
 #ifdef __linux__
   if (s->udp_gro) {
     _Alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))];
@@ -578,13 +698,56 @@ static int udp_receive(owner_session_t *s, unsigned capacity)
     unsigned char *payload = owner->scratch;
     do {
       unsigned length = remaining < segment ? remaining : segment;
-      int result = length > capacity ? ERR_BUF :
-        hev_socks5_session_udp_direct_output(transport, payload, length, &transport->pcb->local_ip);
+      int result;
+      if (length > capacity) result = ERR_BUF;
+      else if (fast_out) result = udp_direct_output_fast(s, payload, (uint16_t)length);
+      else result = hev_socks5_session_udp_direct_output(
+          transport, payload, (uint16_t)length, &transport->pcb->local_ip);
       udp_received(s, result);
       remaining -= length;
       payload += length;
-    } while (remaining);
+    } while (remaining && owner->stats.running && !s->closing);
     return 1;
+  }
+  if (fast_out && !owner->udp_recvmmsg_unsupported && capacity > 0 &&
+      owner->scratch_size >= capacity) {
+    unsigned max_slots = (unsigned)(owner->scratch_size / capacity);
+    unsigned batch = max_slots < UDP_RECV_BATCH ? max_slots : UDP_RECV_BATCH;
+    if (owner->config.return_available) {
+      uint32_t avail = owner->config.return_available(
+          owner->config.owner_index, owner->config.generation);
+      if (avail < batch) batch = avail ? avail : 1U;
+    }
+    struct iovec spans[UDP_RECV_BATCH];
+    struct mmsghdr msgs[UDP_RECV_BATCH];
+    memset(msgs, 0, batch * sizeof(msgs[0]));
+    for (unsigned i = 0; i < batch; ++i) {
+      spans[i].iov_base = owner->scratch + (size_t)i * capacity;
+      spans[i].iov_len = capacity;
+      msgs[i].msg_hdr.msg_iov = &spans[i];
+      msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+    int n = recvmmsg(transport->base.fd, msgs, batch, MSG_DONTWAIT | MSG_TRUNC, NULL);
+    if (n < 0) {
+      int err = errno;
+      if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return 0;
+      if (err == ENOSYS || err == EOPNOTSUPP) {
+        owner->udp_recvmmsg_unsupported = 1;
+      } else {
+        return -1;
+      }
+    } else if (n > 0) {
+      for (int i = 0; i < n && owner->stats.running && !s->closing; ++i) {
+        unsigned len = msgs[i].msg_len;
+        int result = ((msgs[i].msg_hdr.msg_flags & MSG_TRUNC) || len > capacity)
+          ? ERR_BUF
+          : udp_direct_output_fast(s, spans[i].iov_base, (uint16_t)len);
+        udp_received(s, result);
+      }
+      return 1;
+    } else {
+      return 0;
+    }
   }
 #endif
   int result = ERR_OK;

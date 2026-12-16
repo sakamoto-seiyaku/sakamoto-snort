@@ -354,6 +354,77 @@ static void check_gro(hev_owner_config_t config, int v6, int error, int enabled)
   close(fd);
 }
 
+static hev_owner_output_result_t recvmmsg_output(void *opaque,
+    const hev_owner_span_t *spans, unsigned count, size_t total,
+    const hev_owner_facts_t *facts, uint64_t generation, uint64_t serial)
+{
+  fixture_t *f = opaque;
+  (void)facts; (void)generation; (void)serial;
+  uint8_t packet[2048];
+  size_t offset = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    assert(offset + spans[i].length <= sizeof(packet));
+    memcpy(packet + offset, spans[i].data, spans[i].length);
+    offset += spans[i].length;
+  }
+  unsigned ip = (packet[0] >> 4) == 6 ? 40 : 20;
+  unsigned idx = f->outputs;
+  unsigned expect_len = idx == 0 ? 0U : (idx == 9 ? 513U : 64U + idx * 17U);
+  assert(total == offset && total == ip + 8 + expect_len);
+  uint8_t *udp = packet + ip;
+  assert(udp[2] == 0x30 && udp[3] == 0x39 && (udp[6] || udp[7]));
+  assert(udp[4] * 256U + udp[5] == expect_len + 8U);
+  struct pbuf p = {.payload = udp, .len = (u16_t)(expect_len + 8U), .tot_len = (u16_t)(expect_len + 8U)};
+  if (ip == 40) {
+    ip6_addr_t src = {0}, dst = {0};
+    memcpy(src.addr, packet + 8, 16);
+    memcpy(dst.addr, packet + 24, 16);
+    assert(!ip6_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  } else {
+    ip4_addr_t src, dst;
+    memcpy(&src.addr, packet + 12, 4);
+    memcpy(&dst.addr, packet + 16, 4);
+    assert(!inet_chksum(packet, ip) && !inet_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  }
+  for (unsigned i = 0; i < expect_len; ++i) assert(udp[8 + i] == (uint8_t)(idx * 31U + i));
+  ++f->outputs;
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static void check_recvmmsg_burst(hev_owner_config_t config, int v6)
+{
+  int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  assert(fd >= 0);
+  struct sockaddr_in addr4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+  struct sockaddr *addr = v6 ? (struct sockaddr *)&addr6 : (struct sockaddr *)&addr4;
+  socklen_t len = v6 ? sizeof(addr6) : sizeof(addr4);
+  assert(!bind(fd, addr, len) && !getsockname(fd, addr, &len));
+  fixture_t f = {0};
+  config.output = recvmmsg_output;
+  config.opaque = &f;
+  hev_owner_t *owner = hev_owner_create(&config);
+  assert(owner);
+  warm_udp(owner, &f, v6, fd, ntohs(v6 ? addr6.sin6_port : addr4.sin_port));
+  assert(!getsockname(f.original_fd, addr, &len));
+  uint8_t buf[600];
+  for (unsigned idx = 0; idx < 10; ++idx) {
+    unsigned plen = idx == 0 ? 0U : (idx == 9 ? 513U : 64U + idx * 17U);
+    for (unsigned i = 0; i < plen; ++i) buf[i] = (uint8_t)(idx * 31U + i);
+    assert(sendto(fd, buf, plen, 0, addr, len) == (ssize_t)plen);
+  }
+  struct pollfd ready = {f.original_fd, POLLIN, 0};
+  assert(poll(&ready, 1, 1000) == 1);
+  for (int i = 0; i < 12 && f.outputs < 10; ++i) step(owner);
+  hev_owner_snapshot_t s = hev_owner_snapshot(owner);
+  assert(f.outputs == 10 && s.direct_received == 10 && s.output_accepted == 10);
+  assert(!s.output_rejected && !s.fault_count && !s.pbufs && s.ref_allocations == 0);
+  hev_owner_quiesce(owner);
+  step(owner);
+  assert(!hev_owner_destroy(owner));
+  close(fd);
+}
+
 static void check_burst(hev_owner_config_t config, int v6, int endpoint, uint16_t port,
                         const uint16_t *lengths, unsigned count, unsigned calls,
                         unsigned segments, unsigned bytes, unsigned max_segments)
@@ -928,6 +999,8 @@ int main(int argc, char **argv)
     assert(scalar_calls);
     assert(!setenv("SAKAMOTO_PRODUCT_VPN_UDP_GRO", "0", 1));
     check_gro(config, 0, 0, 0);
+    check_recvmmsg_burst(config, 0);
+    check_recvmmsg_burst(config, 1);
     return 0;
   }
   check_udp_segment(config, endpoint, port);

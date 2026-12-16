@@ -10,23 +10,77 @@ typedef union {
   struct {
     hev_lwip_context_t *owner;
     size_t bytes;
+    uint16_t slab_class;
+    uint16_t reserved;
   } allocation;
 } allocation_header_t;
+
+_Static_assert(sizeof(allocation_header_t) % _Alignof(max_align_t) == 0,
+               "lwIP allocation header must preserve max_align_t alignment");
+
+enum {
+  LWIP_SLAB_CLASSES = 3,
+  LWIP_SLAB_NONE = UINT16_MAX
+};
+
+static const size_t lwip_slab_sizes[LWIP_SLAB_CLASSES] = { 128U, 256U, 2176U };
+static const uint16_t lwip_slab_caps[LWIP_SLAB_CLASSES] = { 64U, 32U, 32U };
+
+static inline uint16_t lwip_slab_class_for(size_t size)
+{
+  if (size <= lwip_slab_sizes[0]) return 0U;
+  if (size <= lwip_slab_sizes[1]) return 1U;
+  if (size <= lwip_slab_sizes[2]) return 2U;
+  return LWIP_SLAB_NONE;
+}
+
+void hev_lwip_context_drain_cache(hev_lwip_context_t *context)
+{
+  if (!context) return;
+  for (unsigned cls = 0; cls < LWIP_SLAB_CLASSES; ++cls) {
+    allocation_header_t *hdr = context->slab_head[cls];
+    while (hdr) {
+      allocation_header_t *next;
+      memcpy(&next, hdr + 1, sizeof(next));
+      free(hdr);
+      hdr = next;
+    }
+    context->slab_head[cls] = NULL;
+    context->slab_count[cls] = 0;
+  }
+}
 
 void *hev_lwip_malloc(size_t size)
 {
   hev_lwip_context_t *owner = hev_lwip_context_current();
-  allocation_header_t *header;
+  allocation_header_t *header = NULL;
   if (!owner)
     abort();
   if (size > SIZE_MAX - sizeof(*header) ||
       size > SIZE_MAX - owner->heap_bytes || owner->heap_live == SIZE_MAX)
     return NULL;
-  header = malloc(sizeof(*header) + size);
-  if (!header)
-    return NULL;
+  uint16_t cls = owner->slab_cache_enabled ? lwip_slab_class_for(size) : LWIP_SLAB_NONE;
+  if (cls < LWIP_SLAB_CLASSES && owner->slab_head[cls]) {
+    header = owner->slab_head[cls];
+    allocation_header_t *next;
+    memcpy(&next, header + 1, sizeof(next));
+    owner->slab_head[cls] = next;
+    --owner->slab_count[cls];
+    ++owner->slab_hits;
+  } else {
+    size_t alloc_bytes = cls < LWIP_SLAB_CLASSES ? lwip_slab_sizes[cls] : size;
+    if (alloc_bytes > SIZE_MAX - sizeof(*header))
+      return NULL;
+    header = malloc(sizeof(*header) + alloc_bytes);
+    if (!header)
+      return NULL;
+    if (owner->slab_cache_enabled)
+      ++owner->slab_misses;
+  }
   header->allocation.owner = owner;
   header->allocation.bytes = size;
+  header->allocation.slab_class = cls;
+  header->allocation.reserved = 0;
   ++owner->heap_live;
   ++owner->heap_allocations;
   owner->heap_bytes += size;
@@ -63,5 +117,14 @@ void hev_lwip_free(void *memory)
   --owner->heap_live;
   ++owner->heap_frees;
   owner->heap_bytes -= header->allocation.bytes;
+  uint16_t cls = header->allocation.slab_class;
+  if (owner->slab_cache_enabled && cls < LWIP_SLAB_CLASSES &&
+      owner->slab_count[cls] < lwip_slab_caps[cls]) {
+    allocation_header_t *head = owner->slab_head[cls];
+    memcpy(header + 1, &head, sizeof(head));
+    owner->slab_head[cls] = header;
+    ++owner->slab_count[cls];
+    return;
+  }
   free(header);
 }

@@ -10,8 +10,8 @@ extern "C" {
 #endif
 
 /* Active multi-branch Castagnoli CRC32C (polynomial 0x82f63b78 reflected):
- * - ARM64 with PRODUCT_ISA_ARM64_CRC32: hardware __crc32cd 4x unrolled
- * - x86_64 with PRODUCT_ISA_X86_SSE42: hardware _mm_crc32_u64 4x unrolled
+ * - ARM64 with PRODUCT_CAP_ISA_CRC32: hardware __crc32cd 4x unrolled
+ * - x86_64 with PRODUCT_CAP_ISA_SSE42: hardware _mm_crc32_u64 4x unrolled
  * - Baseline fallback (ARMv8.0 / x86-64 without SSE4.2 / forced cap mask):
  *   Slicing-by-8 lookup table (8 bytes/iter).
  *
