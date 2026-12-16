@@ -2342,6 +2342,9 @@ VLIB_NODE_FN (product_packet_policy_node)
         }
       product_flow_expiry_frame_begin (vm);
       product_observation_frame_begin (vm, frame_now_us);
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+      product_vpn_uid_resolver_frame_begin (vm, frame_now_us);
+#endif
     }
 
   for (index = 0; index < frame->n_vectors; index++)
@@ -2590,6 +2593,9 @@ VLIB_NODE_FN (product_packet_policy_node)
       vm, node, out, PRODUCT_POLICY_NEXT_CONSUMER, out_n);
   if (frame->n_vectors)
     {
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+      product_vpn_uid_resolver_frame_end (vm);
+#endif
       product_observation_frame_end (vm);
       product_flow_expiry_frame_end (vm);
       if (frame_tel_active)
@@ -4269,6 +4275,8 @@ product_packet_graph_flow_pools_flush (product_packet_graph_main_t *graph)
     {
       if (graph->flow_plans[worker])
         product_graph_lazy_zero_reset (graph->flow_plans[worker], graph->flow_plans_bytes);
+      if (graph->flow_scopes[worker])
+        product_graph_lazy_zero_reset (graph->flow_scopes[worker], graph->flow_scopes_bytes);
       if (graph->flow_pools[worker]
           && PREDICT_FALSE (product_flow_runtime_flush (graph->flow_pools[worker]) !=
                             PRODUCT_FLOW_ENTRY_STATUS_OK))

@@ -187,5 +187,11 @@
     "sha256": "9ff0d35e257fdd65a8c1704133ebc78650df93ea4aee494be0711da86f78ff2c",
     "purpose": "Reopen a closed enlarged TCP receive window on the first returned byte",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_lwip_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0036-direct-tcp-ring-mmap.patch",
+    "sha256": "0dec232bc5da69ef7fb4db559602ecda72813b70ef20d42ddc840f4e8a189229",
+    "purpose": "Allocate Direct TCP rings with anonymous mmap and munmap on destruct so closed 131-256 KiB rings return pages immediately instead of staying in heap caches",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

@@ -428,6 +428,8 @@ static u32 obs_frame_begins, obs_frame_ends;
 static double vlib_time_now(vlib_main_t *vm) { (void)vm; return 1.0; }
 static void product_observation_frame_begin(vlib_main_t *vm, u64 now_us) { (void)vm; (void)now_us; obs_frame_begins++; }
 static void product_observation_frame_end(vlib_main_t *vm) { (void)vm; obs_frame_ends++; }
+static void product_vpn_uid_resolver_frame_begin(vlib_main_t *vm, u64 now_us) { (void)vm; (void)now_us; }
+static void product_vpn_uid_resolver_frame_end(vlib_main_t *vm) { (void)vm; }
 #ifndef ASSERT
 #define ASSERT(x) assert(x)
 #endif

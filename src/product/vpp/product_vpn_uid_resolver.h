@@ -11,6 +11,8 @@
 void product_vpn_uid_resolver_start (u64 generation);
 int product_vpn_uid_resolver_attach (int fd, u32 owner_index);
 int product_vpn_uid_resolver_ready (void);
+void product_vpn_uid_resolver_frame_begin (vlib_main_t *vm, u64 frame_mono_us);
+void product_vpn_uid_resolver_frame_end (vlib_main_t *vm);
 /* Before policy: this packet's App identity from the owner's current result, and
  * a known UID recorded on the current admitted Flow incarnation. Returns 1 when
  * the packet is one the resolver identifies (its platform facts may have changed

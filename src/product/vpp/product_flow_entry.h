@@ -206,7 +206,15 @@ static inline const product_flow_recog_t *
 product_flow_recog_ro (const product_flow_entry_t *entry)
 {
   static const product_flow_recog_t empty;
-  return entry && entry->recog ? entry->recog : &empty;
+  static const product_flow_recog_t ended = {
+    .sni = { .stop = PRODUCT_SNI_FLOW_END },
+    .lpi = { .stop_reason = PRODUCT_LPI_STOP_FLOW_END },
+  };
+  if (!entry)
+    return &empty;
+  if (entry->recog)
+    return entry->recog;
+  return entry->end_reason ? &ended : &empty;
 }
 
 static inline const product_sni_state_t *

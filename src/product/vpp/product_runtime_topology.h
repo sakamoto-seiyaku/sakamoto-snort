@@ -27,7 +27,7 @@ typedef struct
   uint32_t weight[PRODUCT_VPP_MAX_FLOW_OWNERS];
   uint8_t slots[PRODUCT_VPP_MAX_FLOW_OWNERS];
   uint8_t weighted, tcp_weighted;
-  uint8_t root_hash_owners; /* Zero unless Root requests nft jhash placement. */
+  uint8_t root_hash_owners; /* Root defaults to owner_count (nft jhash); 0 when disabled/non-Root. */
 } product_runtime_owner_map_t;
 
 /* Ordered VPP owner thread IDs only, never the main or TUN lane. A complete

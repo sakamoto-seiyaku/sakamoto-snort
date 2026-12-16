@@ -197,10 +197,12 @@ target_link_libraries(sakamoto_hev_owner PUBLIC sakamoto_hev_session
   "-Wl,--start-group" sakamoto_hev_memory sakamoto_hev_lwip "-Wl,--end-group")
 target_compile_options(sakamoto_hev_owner PRIVATE -Wall -Wextra -Werror
   -fvisibility=hidden)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
+   ANDROID_ABI STREQUAL "arm64-v8a")
   foreach(hev_target IN ITEMS sakamoto_hev_task sakamoto_hev_lwip
       sakamoto_hev_memory sakamoto_hev_session sakamoto_hev_owner)
-    target_compile_options(${hev_target} PRIVATE -moutline-atomics)
+    target_compile_options(${hev_target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:C>:-moutline-atomics>")
   endforeach()
 endif()
 

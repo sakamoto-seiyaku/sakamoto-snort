@@ -887,7 +887,8 @@ static void download(fixture_t *f, int peer, unsigned bytes, int closed_window)
   hev_owner_snapshot_t before = hev_owner_snapshot(f->owner);
   uint64_t target = before.tcp_commit_bytes + bytes;
   unsigned burst = COMMIT_MSS * CLIENT_MSS;
-  int first_round = closed_window && burst <= 65536 && burst <= bytes;
+  int first_round = closed_window && f->window_pcb && !f->window_pcb->snd_wnd
+                    && burst <= 65536 && burst <= bytes;
   while (closed_window ? before.tcp_commit_bytes < target : f->received < start + bytes) {
     assert(millis() < deadline);
     unsigned offer = first_round ? burst : bytes;

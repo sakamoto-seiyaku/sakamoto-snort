@@ -925,6 +925,7 @@ int main(void) {
         uint64_t einc = ro.entry->incarnation;
         assert(product_flow_runtime_close(rpool, ro.slot, 89, einc, PRODUCT_FLOW_END_CLOSED) == 0);
         assert(r_ended == einc);
+        assert(ro.entry->recog == NULL);
         assert(product_flow_sni(ro.entry)->stop == PRODUCT_SNI_FLOW_END);
         assert(product_flow_lpi(ro.entry)->stop_reason == PRODUCT_LPI_STOP_FLOW_END);
         assert(product_flow_runtime_release_end(rpool, ro.slot, 89, einc, PRODUCT_FLOW_END_CLOSED) == 0);
@@ -1018,6 +1019,67 @@ int main(void) {
           assert(ro.entry->recog != NULL);
         }
         product_flow_runtime_destroy(rpool);
+
+        /* (6) Cut 5b: >=256 flows with cold+recog drain to 0 -> MADV_DONTNEED
+         * reclaims demand-paged arenas and next allocation restarts cleanly at slot 0. */
+        product_flow_runtime_t *mpool = NULL;
+        assert(product_flow_runtime_create(&mpool, 0, 1, 91, 512) == 0);
+        uint64_t m_ended = 0;
+        assert(product_flow_runtime_set_end_callback(mpool, record_any_end, &m_ended) == 0);
+        uint32_t m_slots[300];
+        uint64_t m_incs[300];
+        static const uint8_t partial_tls2[16] = {
+          0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00,
+          0x3c, 0x03, 0x03, 1, 2, 3, 4, 5
+        };
+        for (uint32_t k = 0; k < 300; ++k) {
+          product_packet_facts_t mf = facts(4, 6, 443);
+          mf.source_port = (uint16_t)(40000 + k);
+          mf.tcp_flags = 0x18;
+          mf.transport_length = 20 + sizeof(partial_tls2);
+          mf.l4_header_length = 20;
+          mf.packet_length = 20 + mf.transport_length;
+          product_owner_assignment_t ma;
+          assert(product_owner_assign(&single_layout, &mf, &ma) == PRODUCT_PACKET_OK);
+          product_flow_entry_packet_t mp = {
+            .facts = &mf, .policy = { 91, 1, 9 }, .uid = 17,
+            .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+            .packet_bytes = mf.packet_length, .timestamp = 50000 + k
+          };
+          assert(product_flow_entry_observe(mpool, &ma, &mp, 0, &ro) == 0 && ro.created);
+          assert(ro.slot == k);
+          assert(product_flow_entry_identify(mpool, ro.slot, 91, ro.entry->incarnation,
+                                             &mf, partial_tls2, sizeof(partial_tls2)) == 0);
+          assert(ro.entry->recog != NULL && ro.entry->cold != NULL);
+          m_slots[k] = ro.slot;
+          m_incs[k] = ro.entry->incarnation;
+        }
+        for (uint32_t k = 0; k < 300; ++k) {
+          assert(product_flow_runtime_close(mpool, m_slots[k], 91, m_incs[k],
+                                            PRODUCT_FLOW_END_CLOSED) == 0);
+          assert(product_flow_runtime_release_end(mpool, m_slots[k], 91, m_incs[k],
+                                                  PRODUCT_FLOW_END_CLOSED) == 0);
+        }
+        assert(product_flow_entry_pool_active_count(mpool) == 0);
+        /* Re-observe must restart cleanly at slot 0 with fresh zeroed state. */
+        {
+          product_packet_facts_t mf = facts(4, 6, 443);
+          mf.source_port = 49999;
+          mf.tcp_flags = 0x02;
+          mf.transport_length = 20; mf.l4_header_length = 20; mf.packet_length = 40;
+          product_owner_assignment_t ma;
+          assert(product_owner_assign(&single_layout, &mf, &ma) == PRODUCT_PACKET_OK);
+          product_flow_entry_packet_t mp = {
+            .facts = &mf, .policy = { 91, 1, 9 }, .uid = 17,
+            .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+            .packet_bytes = 40, .timestamp = 90000
+          };
+          assert(product_flow_entry_observe(mpool, &ma, &mp, 0, &ro) == 0 && ro.created);
+          assert(ro.slot == 0 && ro.entry->recog == NULL && ro.entry->cold == NULL);
+          assert(ro.entry->packets == 1 && ro.entry->end_reason == PRODUCT_FLOW_END_NONE);
+        }
+        assert(product_flow_runtime_flush(mpool) == 0);
+        product_flow_runtime_destroy(mpool);
       }
       product_flow_runtime_destroy(cpool);
     }

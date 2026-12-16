@@ -672,6 +672,8 @@ void product_flow_expiry_frame_end(vlib_main_t *vm) { (void)vm; expiry_frame_end
 void product_flow_expiry_changed(vlib_main_t *vm) {(void)vm; expiry_changed_calls++;}
 void product_observation_frame_begin(vlib_main_t *vm, u64 frame_mono_us) { (void)vm; (void)frame_mono_us; obs_frame_begins++; }
 void product_observation_frame_end(vlib_main_t *vm) { (void)vm; obs_frame_ends++; }
+void product_vpn_uid_resolver_frame_begin(vlib_main_t *vm, u64 frame_mono_us) { (void)vm; (void)frame_mono_us; }
+void product_vpn_uid_resolver_frame_end(vlib_main_t *vm) { (void)vm; }
 u64 product_observation_frame_mono_us(vlib_main_t *vm) { return (u64)(vlib_time_now(vm) * 1000000.0); }
 int product_observation_active(void) { return obs_active_flag; }
 #ifndef ASSERT

@@ -8,10 +8,21 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
+
+static size_t
+lazy_zero_page_size (void)
+{
+  long ps = sysconf (_SC_PAGESIZE);
+  if (ps <= 0)
+    return 4096U;
+  size_t page = (size_t) ps;
+  return (page & (page - 1U)) == 0U ? page : 4096U;
+}
 
 static void *
 lazy_zero_alloc (size_t bytes)
@@ -21,6 +32,20 @@ lazy_zero_alloc (size_t bytes)
   void *p = mmap (NULL, bytes, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   return p == MAP_FAILED ? NULL : p;
+}
+
+static int
+lazy_zero_reclaim_prefix (void *p, size_t used_bytes, size_t mapped_bytes)
+{
+  if (!p || !used_bytes || !mapped_bytes)
+    return 0;
+  size_t page = lazy_zero_page_size ();
+  size_t len = used_bytes > mapped_bytes ? mapped_bytes : used_bytes;
+  if (len <= SIZE_MAX - (page - 1U))
+    len = (len + page - 1U) & ~(page - 1U);
+  if (len > mapped_bytes)
+    len = mapped_bytes;
+  return madvise (p, len, MADV_DONTNEED);
 }
 
 static void
@@ -86,6 +111,7 @@ struct product_flow_runtime {
   flow_http_end_t *http_ends, *http_free;
   size_t recog_bytes, cold_bytes, http_end_bytes;
   uint32_t recog_used, cold_used, http_used;
+  uint32_t recog_live, cold_live, http_live;
   uint32_t *buckets;
   flow_timer_heap_entry_t *heap;
   uint32_t bucket_count;
@@ -127,7 +153,63 @@ product_flow_recog_acquire (product_flow_entry_t *entry)
       recog = &pool->recog_slots[pool->recog_used++];
     }
   entry->recog = recog;
+  ++pool->recog_live;
   return recog;
+}
+
+static void
+reclaim_idle_arenas (product_flow_runtime_t *pool, int force)
+{
+  if (!pool->cold_live && pool->cold_used
+      && (force || pool->cold_used >= 8U))
+    {
+      size_t used_bytes = (size_t) pool->cold_used * sizeof (*pool->cold_slots);
+      if (lazy_zero_reclaim_prefix (pool->cold_slots, used_bytes, pool->cold_bytes) == 0)
+        {
+          pool->cold_used = 0;
+          pool->cold_free = NULL;
+        }
+    }
+  if (!pool->recog_live && pool->recog_used
+      && (force || pool->recog_used >= 160U))
+    {
+      size_t used_bytes = (size_t) pool->recog_used * sizeof (*pool->recog_slots);
+      if (lazy_zero_reclaim_prefix (pool->recog_slots, used_bytes, pool->recog_bytes) == 0)
+        {
+          pool->recog_used = 0;
+          pool->recog_free = NULL;
+        }
+    }
+  if (!pool->http_live && pool->http_used
+      && (force || pool->http_used >= 32U))
+    {
+      size_t used_bytes = (size_t) pool->http_used * sizeof (*pool->http_ends);
+      if (lazy_zero_reclaim_prefix (pool->http_ends, used_bytes, pool->http_end_bytes) == 0)
+        {
+          pool->http_used = 0;
+          pool->http_free = NULL;
+        }
+    }
+  if (!pool->stats.active_entries && pool->virgin_next
+      && (force || pool->virgin_next >= 256U))
+    {
+      size_t heap_mapped = (size_t) pool->stats.capacity * sizeof (*pool->heap);
+      size_t heap_used = (size_t) pool->virgin_next * sizeof (*pool->heap);
+      size_t slots_mapped = (size_t) pool->stats.capacity * sizeof (*pool->slots);
+      size_t slots_used = (size_t) pool->virgin_next * sizeof (*pool->slots);
+      (void) lazy_zero_reclaim_prefix (pool->heap, heap_used, heap_mapped);
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      size_t idx_used = (size_t) pool->virgin_next * sizeof (*pool->index);
+      (void) lazy_zero_reclaim_prefix (pool->index, idx_used, pool->index_bytes);
+#endif
+      /* Reclaim slots last: if MADV_DONTNEED succeeds, zeroing slots also clears
+       * free_head links, so reset virgin_next and free_head atomically with it. */
+      if (lazy_zero_reclaim_prefix (pool->slots, slots_used, slots_mapped) == 0)
+        {
+          pool->virgin_next = 0;
+          pool->free_head = NO_SLOT;
+        }
+    }
 }
 
 void
@@ -141,6 +223,10 @@ product_flow_recog_release (product_flow_entry_t *entry)
   entry->recog = NULL;
   recog->free_next = pool->recog_free;
   pool->recog_free = recog;
+  if (pool->recog_live)
+    --pool->recog_live;
+  if (!pool->recog_live && pool->recog_used >= 160U)
+    reclaim_idle_arenas (pool, 0);
 }
 
 /* The initial member of a live slot is its entry. Each slot can have at
@@ -164,6 +250,7 @@ product_flow_cold_acquire (product_flow_entry_t *entry)
       cold = &pool->cold_slots[pool->cold_used++];
     }
   entry->cold = cold;
+  ++pool->cold_live;
   return cold;
 }
 
@@ -221,6 +308,10 @@ product_flow_cold_release (product_flow_entry_t *entry)
   entry->cold = NULL;
   cold->next = pool->cold_free;
   pool->cold_free = cold;
+  if (pool->cold_live)
+    --pool->cold_live;
+  if (!pool->cold_live && pool->cold_used >= 8U)
+    reclaim_idle_arenas (pool, 0);
 }
 
 static void
@@ -254,6 +345,7 @@ retain_http_end (product_flow_runtime_t *pool, product_flow_entry_t *entry)
     saved->parser = h->parser;
   product_flow_cold_release (entry);
   entry->http_state = saved;
+  ++pool->http_live;
 }
 
 static int
@@ -634,6 +726,8 @@ release_slot (product_flow_runtime_t *pool, uint32_t slot)
       clear_http (&end->facts, &old->entry);
       end->next = pool->http_free;
       pool->http_free = end;
+      if (pool->http_live)
+        --pool->http_live;
     }
   if (old->entry.recog)
     product_flow_recog_release (&old->entry);
@@ -651,6 +745,8 @@ release_slot (product_flow_runtime_t *pool, uint32_t slot)
   --pool->stats.active_entries;
   --pool->stats.protocol[protocol].active;
   ++pool->stats.release_count;
+  if (!pool->stats.active_entries || (!pool->http_live && pool->http_used >= 32U))
+    reclaim_idle_arenas (pool, 0);
 }
 
 product_flow_entry_status_t
@@ -717,12 +813,16 @@ product_flow_runtime_close (product_flow_runtime_t *pool, uint32_t slot,
   product_flow_sni_stop (&old->entry, PRODUCT_SNI_FLOW_END);
   if (product_flow_direct_target (&old->entry))
     retain_http_end (pool, &old->entry);
-  product_flow_recog_t *recog = product_flow_recog_acquire (&old->entry);
-  if (!recog->lpi.stop_reason)
+  if (old->entry.recog)
     {
-      recog->lpi.stop_reason = PRODUCT_LPI_STOP_FLOW_END;
-      ++old->entry.recognition_revision;
+      if (!old->entry.recog->lpi.stop_reason)
+        {
+          old->entry.recog->lpi.stop_reason = PRODUCT_LPI_STOP_FLOW_END;
+          ++old->entry.recognition_revision;
+        }
     }
+  else
+    ++old->entry.recognition_revision;
   --pool->stats.linked_entries;
   ++pool->stats.ending_entries;
   ++pool->stats.protocol[entry_protocol (&old->entry)].closed;
@@ -1273,6 +1373,7 @@ product_flow_runtime_flush (product_flow_runtime_t *pool)
         release_slot (pool, slot);
         ++pool->stats.administrative_release_count;
       }
+  reclaim_idle_arenas (pool, 1);
   reset_links (pool);
   pool->stats.flush_count++;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;

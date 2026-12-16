@@ -42,11 +42,13 @@ typedef struct {
 typedef struct {
   u64 generation, next_request, requests, completions, known, unknown;
   u64 next_send_ns;
+  u64 frame_now_ns, frame_now_us;
   product_flow_runtime_t *pool;
   vlib_main_t *vm;
   int fd;
   u32 file;
   u8 ready;
+  u8 frame_depth, frame_ns_sampled;
   uid_cache_slot_t cache[UID_CACHE_SLOTS];
 } uid_owner_t;
 
@@ -67,7 +69,9 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(uid_request_t) == 64, "UID request wire size");
 _Static_assert(sizeof(uid_response_t) == 28, "UID response wire size");
 
+_Static_assert(UID_OWNERS <= 64U, "UID ready_mask supports up to 64 owners");
 static uid_owner_t owners[UID_OWNERS];
+static u64 expected_mask, ready_mask;
 static u32 active_owner_count(void) { return product_packet_graph_worker_count(); }
 
 static u64 now_ns (void)
@@ -75,6 +79,18 @@ static u64 now_ns (void)
   struct timespec value;
   if (clock_gettime(CLOCK_MONOTONIC, &value)) return 0;
   return (u64)value.tv_sec * UINT64_C(1000000000) + value.tv_nsec;
+}
+
+static inline u64 now_ns_for (uid_owner_t *owner)
+{
+  if (owner->frame_depth) {
+    if (!owner->frame_ns_sampled) {
+      owner->frame_now_ns = now_ns();
+      owner->frame_ns_sampled = 1;
+    }
+    return owner->frame_now_ns;
+  }
+  return now_ns();
 }
 
 static u32 slot_index (const uid_tuple_t *key)
@@ -88,7 +104,13 @@ static u32 slot_index (const uid_tuple_t *key)
 
 static void close_owner (uid_owner_t *owner)
 {
+  u32 index = (u32)(owner - owners);
   __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
+  if (index < 64U)
+    __atomic_fetch_and(&ready_mask, ~(UINT64_C(1) << index), __ATOMIC_RELEASE);
+  owner->frame_depth = 0;
+  owner->frame_ns_sampled = 0;
+  owner->frame_now_us = 0;
   if (owner->file != ~0U) clib_file_del_by_index(&file_main, owner->file);
   else if (owner->fd >= 0) close(owner->fd);
   owner->file = ~0U;
@@ -152,8 +174,15 @@ static clib_error_t *read_ready (clib_file_t *file)
 
 void product_vpn_uid_resolver_start (u64 generation)
 {
-  if (!active_owner_count() || active_owner_count() > UID_OWNERS) return;
-  for (u32 i = 0; i < active_owner_count(); ++i) {
+  u32 count = active_owner_count();
+  __atomic_store_n(&ready_mask, 0, __ATOMIC_RELEASE);
+  if (!count || count > UID_OWNERS) {
+    __atomic_store_n(&expected_mask, 0, __ATOMIC_RELEASE);
+    return;
+  }
+  u64 mask = count == 64U ? ~UINT64_C(0) : ((UINT64_C(1) << count) - UINT64_C(1));
+  __atomic_store_n(&expected_mask, mask, __ATOMIC_RELEASE);
+  for (u32 i = 0; i < count; ++i) {
     owners[i] = (uid_owner_t){.generation = generation, .fd = -1, .file = ~0U};
   }
 }
@@ -178,16 +207,46 @@ int product_vpn_uid_resolver_attach (int fd, u32 index)
   if (owners[index].file == ~0U) { close(fd); return -1; }
   owners[index].fd = fd;
   __atomic_store_n(&owners[index].ready, 1, __ATOMIC_RELEASE);
+  __atomic_fetch_or(&ready_mask, UINT64_C(1) << index, __ATOMIC_RELEASE);
   return 0;
 }
 
 int product_vpn_uid_resolver_ready (void)
 {
-  if (!product_vpn_tun_product_mode() || !active_owner_count()
-      || active_owner_count() > UID_OWNERS) return 0;
-  for (u32 i = 0; i < active_owner_count(); ++i)
-    if (!__atomic_load_n(&owners[i].ready, __ATOMIC_ACQUIRE)) return 0;
-  return 1;
+  u64 expected = __atomic_load_n(&expected_mask, __ATOMIC_ACQUIRE);
+  if (!expected) return 0;
+  return (__atomic_load_n(&ready_mask, __ATOMIC_ACQUIRE) & expected) == expected;
+}
+
+void product_vpn_uid_resolver_frame_begin (vlib_main_t *vm, u64 frame_mono_us)
+{
+  if (!vm || vm->thread_index == 0 || !__atomic_load_n(&expected_mask, __ATOMIC_RELAXED))
+    return;
+  u32 index = vlib_get_worker_index(vm->thread_index);
+  if (index >= UID_OWNERS)
+    return;
+  uid_owner_t *owner = &owners[index];
+  if (owner->frame_depth < UINT8_MAX) {
+    if (owner->frame_depth == 0) {
+      owner->frame_now_us = frame_mono_us;
+      owner->frame_ns_sampled = 0;
+    }
+    owner->frame_depth++;
+  }
+}
+
+void product_vpn_uid_resolver_frame_end (vlib_main_t *vm)
+{
+  if (!vm || vm->thread_index == 0)
+    return;
+  u32 index = vlib_get_worker_index(vm->thread_index);
+  if (index >= UID_OWNERS)
+    return;
+  uid_owner_t *owner = &owners[index];
+  if (owner->frame_depth && --owner->frame_depth == 0) {
+    owner->frame_ns_sampled = 0;
+    owner->frame_now_us = 0;
+  }
 }
 
 static int owner_for (vlib_main_t *vm, product_flow_runtime_t *pool,
@@ -221,30 +280,42 @@ static uid_tuple_t tuple_for (const product_packet_facts_t *facts)
 /* The Flow runtime's clock: VPP time in microseconds. */
 static u64 flow_us(vlib_main_t *vm) { return (u64)(vlib_time_now(vm) * 1000000.0); }
 
-static void read_identity (vlib_main_t *vm,
+static inline u64 flow_us_for (vlib_main_t *vm, const uid_owner_t *owner)
+{
+  if (owner->frame_depth && owner->frame_now_us)
+    return owner->frame_now_us;
+  return flow_us(vm);
+}
+
+static u64 read_identity (vlib_main_t *vm,
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
-  u64 generation)
+  u64 generation, u64 *out_now_us)
 {
   uid_owner_t *owner;
-  if (!platform) return;   /* product_vpn_uid_resolver_identify checked provenance */
+  if (!platform) return 0;   /* product_vpn_uid_resolver_identify checked provenance */
   /* TUN ingress alone supplies no original DNS caller. Only this owner's
    * current Android tuple result may qualify a later packet; an old flag,
    * diagnostic UID or a system resolver socket must never qualify it. */
   platform->availability &= ~PRODUCT_PLATFORM_DNS_APP_RELIABLE;
-  if (!owner_for(vm, pool, assignment, facts, generation, &owner)) return;
+  if (!owner_for(vm, pool, assignment, facts, generation, &owner)) return 0;
+  /* A fresh TCP SYN starts a new candidate even if an old tuple still exists. */
+  if (facts->protocol == 6 && (facts->tcp_flags & 0x02) &&
+      !(facts->tcp_flags & 0x10)) return 0;
   uid_tuple_t key = tuple_for(facts);
   u32 index_in_cache = slot_index(&key);
   uid_cache_slot_t *slot = &owner->cache[index_in_cache];
-  u64 now = now_ns();
+  if (!slot->state || memcmp(&slot->tuple, &key, sizeof(key)))
+    return 0;
+  u64 now_us = flow_us_for(vm, owner);
   u64 incarnation = product_flow_entry_current_incarnation(pool, assignment,
-      generation, flow_us(vm));
-  /* A fresh TCP SYN starts a new candidate even if an old tuple still exists. */
-  if (facts->protocol == 6 && (facts->tcp_flags & 0x02) &&
-      !(facts->tcp_flags & 0x10)) return;
-  if (slot->state && incarnation && slot->incarnation == incarnation &&
-      !memcmp(&slot->tuple, &key, sizeof(key))) {
-    if (slot->request_pending && now >= slot->last_request_ns + UID_PENDING_NS) {
+      generation, now_us);
+  if (!incarnation || slot->incarnation != incarnation)
+    return 0;
+  u64 now = 0;
+  if (slot->request_pending) {
+    now = now_ns_for(owner);
+    if (now >= slot->last_request_ns + UID_PENDING_NS) {
       /* A broker timeout is unknown, never a reason to keep asserting the
        * previous application's UID or to destroy the still-live FlowEntry. */
       slot->request_pending = 0;
@@ -252,8 +323,14 @@ static void read_identity (vlib_main_t *vm,
       slot->uid = UINT32_MAX;
       slot->expires_ns = now + UID_RETRY_NS;
     }
-    if (slot->state == 2 && (facts->protocol == 6 ||
-        (now < slot->expires_ns && !slot->request_pending))) {
+  }
+  if (slot->state == 2) {
+    int valid = (facts->protocol == 6);
+    if (!valid && !slot->request_pending) {
+      if (!now) now = now_ns_for(owner);
+      valid = (now < slot->expires_ns);
+    }
+    if (valid) {
       /* A live TCP incarnation survives an idle UID-cache interval. A new
        * SYN is handled above; UDP has no equivalent reuse signal. */
       platform->uid = slot->uid;
@@ -265,22 +342,31 @@ static void read_identity (vlib_main_t *vm,
         platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
     }
   }
+  if (out_now_us) *out_now_us = now_us;
+  return incarnation;
 }
 
 static void query_identity (vlib_main_t *vm,
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
-  const product_packet_facts_t *facts, u64 generation, u64 incarnation)
+  const product_packet_facts_t *facts, u64 generation, u64 observed_incarnation)
 {
   uid_owner_t *owner;
-  if (!incarnation || !owner_for(vm, pool, assignment, facts, generation, &owner) ||
-      product_flow_entry_current_incarnation(pool, assignment, generation,
-        flow_us(vm)) != incarnation) return;
+  if (!owner_for(vm, pool, assignment, facts, generation, &owner)) return;
+  u64 now = now_ns_for(owner);
+  if (now < owner->next_send_ns) return;
   uid_tuple_t key = tuple_for(facts);
   u32 index_in_cache = slot_index(&key);
   uid_cache_slot_t *slot = &owner->cache[index_in_cache];
-  u64 now = now_ns();
-  if (now < owner->next_send_ns) return;
-  if (slot->state && slot->incarnation == incarnation &&
+  if (observed_incarnation && slot->state && slot->incarnation == observed_incarnation &&
+      !memcmp(&slot->tuple, &key, sizeof(key))) {
+    if (slot->request_pending && now < slot->last_request_ns + UID_PENDING_NS) return;
+    if (slot->state == 3 && now < slot->expires_ns) return;
+    if (slot->state != 1 && now < slot->last_request_ns + UID_REFRESH_NS) return;
+  }
+  u64 incarnation = product_flow_entry_current_incarnation(pool, assignment, generation,
+      flow_us_for(vm, owner));
+  if (!incarnation || (observed_incarnation && incarnation != observed_incarnation)) return;
+  if (!observed_incarnation && slot->state && slot->incarnation == incarnation &&
       !memcmp(&slot->tuple, &key, sizeof(key))) {
     if (slot->request_pending && now < slot->last_request_ns + UID_PENDING_NS) return;
     if (slot->state == 3 && now < slot->expires_ns) return;
@@ -323,17 +409,20 @@ int product_vpn_uid_resolver_identify (vlib_main_t *vm,
    * every TUN packet with its controlled UID. */
   if (product_vpn_tun_product_mode() &&
       platform->direction != PRODUCT_PACKET_DIRECTION_OUTPUT) return 0;
-  read_identity(vm, pool, assignment, facts, platform, generation);
+  u64 now_us = 0;
+  u64 incarnation = read_identity(vm, pool, assignment, facts, platform, generation, &now_us);
   /* A known UID, from this owner's Android result or a controlled provider, belongs
    * to the Flow incarnation that is current for this tuple now, never to a retired
    * one. A conflicting UID is retired inside the Flow runtime itself, so this packet
    * keeps the facts it was identified with and the result needs no handling here. */
   if ((platform->availability & PRODUCT_PLATFORM_UID_KNOWN) &&
       pool && assignment && assignment->valid) {
-    u64 now_us = flow_us(vm);
+    if (!incarnation) {
+      now_us = flow_us(vm);
+      incarnation = product_flow_entry_current_incarnation(pool, assignment, generation, now_us);
+    }
     (void) product_flow_entry_enrich_uid(pool, assignment, generation,
-      product_flow_entry_current_incarnation(pool, assignment, generation, now_us),
-      platform->uid, now_us);
+      incarnation, platform->uid, now_us);
   }
   return 1;
 }
@@ -349,14 +438,13 @@ void product_vpn_uid_resolver_query (vlib_main_t *vm,
   /* The packet's own Flow if it was observed, otherwise the current admitted Flow
    * for the tuple. A packet dropped before any Flow exists has none, and creates no
    * query state. query_identity revalidates the incarnation against the Flow runtime. */
-  u64 incarnation = observed_incarnation ? observed_incarnation
-    : product_flow_entry_current_incarnation(pool, assignment, generation,
-        flow_us(vm));
-  query_identity(vm, pool, assignment, facts, generation, incarnation);
+  query_identity(vm, pool, assignment, facts, generation, observed_incarnation);
 }
 
 void product_vpn_uid_resolver_stop (void)
 {
+  __atomic_store_n(&expected_mask, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&ready_mask, 0, __ATOMIC_RELEASE);
   for (u32 i = 0; i < UID_OWNERS; ++i) {
     /* Graph-validation VPN has no UID broker: start() was never called.
      * Zero-initialized file index 0 is not an owned clib_file_t. */

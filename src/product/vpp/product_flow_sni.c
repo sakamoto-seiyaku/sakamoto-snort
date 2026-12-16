@@ -149,7 +149,14 @@ uint32_t product_flow_sni_retained_bytes(const product_flow_entry_t *entry)
 void product_flow_sni_stop(product_flow_entry_t *entry,unsigned reason)
 {
   /* The first stop publishes the final result and relinquishes this union.
-   * A later stop (notably END) may find live HTTP/SOCKS state in its place. */
+   * A later stop (notably END) may find live HTTP/SOCKS state in its place.
+   * Closing a flow that never needed recognition avoids faulting a 448B slot. */
+  if(!entry->recog && reason == PRODUCT_SNI_FLOW_END) {
+    ++entry->names_revision;
+    if(entry->cold && !product_flow_direct_target(entry))
+      product_flow_cold_release(entry);
+    return;
+  }
   product_flow_recog_t *recog = product_flow_recog_acquire(entry);
   if(recog->sni.stop) return;
   recog->sni.stop=(uint8_t)reason;
