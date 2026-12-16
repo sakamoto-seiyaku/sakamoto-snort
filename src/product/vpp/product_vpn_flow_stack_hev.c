@@ -275,7 +275,7 @@ static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
   COPY(tcp_fin_wait_1); COPY(tcp_fin_wait_2); COPY(tcp_close_wait);
   COPY(tcp_pool_hits); COPY(tcp_pool_misses); COPY(tcp_pool_refills);
   COPY(tcp_pool_expired); COPY(tcp_pool_invalidated);
-  COPY(tcp_pool_ready); COPY(tcp_pool_pending);
+  COPY(tcp_pool_cap); COPY(tcp_pool_ready); COPY(tcp_pool_pending);
   for (unsigned i = 0; i < 9; ++i) {
     COPY(session_stage_live[i]); COPY(session_stage_highwater[i]);
   }

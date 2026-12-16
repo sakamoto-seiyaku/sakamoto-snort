@@ -138,7 +138,7 @@ typedef struct {
   uint32_t tcp_fin_wait_1, tcp_fin_wait_2, tcp_close_wait;
   uint64_t tcp_pool_hits, tcp_pool_misses, tcp_pool_refills;
   uint64_t tcp_pool_expired, tcp_pool_invalidated;
-  uint32_t tcp_pool_ready, tcp_pool_pending;
+  uint32_t tcp_pool_cap, tcp_pool_ready, tcp_pool_pending;
 } product_vpn_flow_stack_snapshot_t;
 
 /* Cross-worker hint only. Never reserves capacity or gates control traffic. */

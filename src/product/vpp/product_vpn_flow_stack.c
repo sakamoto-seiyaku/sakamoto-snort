@@ -1037,7 +1037,7 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
   vlib_cli_output(vm, "flow_stack.tcp_close owner=%u tcp_fin_wait_1=%u tcp_fin_wait_2=%u tcp_close_wait=%u",
     index, s->tcp_fin_wait_1, s->tcp_fin_wait_2, s->tcp_close_wait);
   vlib_cli_output(vm, "flow_stack.tcp_pool owner=%u cap=%u ready=%u pending=%u hits=%llu misses=%llu refills=%llu expired=%llu invalidated=%llu",
-    index, limits.tcp_socket_pool_size, s->tcp_pool_ready, s->tcp_pool_pending,
+    index, s->tcp_pool_cap, s->tcp_pool_ready, s->tcp_pool_pending,
     (unsigned long long)s->tcp_pool_hits, (unsigned long long)s->tcp_pool_misses,
     (unsigned long long)s->tcp_pool_refills, (unsigned long long)s->tcp_pool_expired,
     (unsigned long long)s->tcp_pool_invalidated);

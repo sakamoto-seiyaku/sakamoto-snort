@@ -1648,13 +1648,14 @@ static void tcp_socket_pool_lifecycle(int family)
   int server = endpoint(family, &port);
   pool_fixture_t pf = {.generation = 26000 + (uint64_t)family, .epoch = 77,
     .context = 5, .family = family, .port = port};
-  hev_owner_config_t config = {.generation = pf.generation, .max_sessions = 32,
-    .max_sockets = 32, .max_input_packets = 64, .max_pbufs = 256,
+  hev_owner_config_t config = {.generation = pf.generation, .max_sessions = 64,
+    .max_sockets = 64, .max_input_packets = 64, .max_pbufs = 256,
     .max_packet_bytes = MTU, .task_stack_bytes = 65536, .broker_timeout_ms = 1000,
     .udp_idle_timeout_ms = 1000, .tcp_socket_pool_size = 4,
     .output = pool_output, .broker = pool_broker, .trace = pool_trace, .opaque = &pf};
   pf.owner = hev_owner_create(&config);
   assert(pf.owner);
+  assert(hev_owner_snapshot(pf.owner).tcp_pool_cap == 4);
 
   /* 1. Lazy warmup: idle owner creates zero sockets even with pool enabled. */
   (void)hev_owner_step(pf.owner, 16, 10000);
@@ -1743,13 +1744,14 @@ static void tcp_socket_pool_lifecycle(int family)
   int server2 = endpoint(family, &port2);
   pool_fixture_t pf2 = {.generation = 26100 + (uint64_t)family, .epoch = 88,
     .context = 6, .family = family, .port = port2};
-  hev_owner_config_t cfg2 = {.generation = pf2.generation, .max_sessions = 16,
-    .max_sockets = 16, .max_input_packets = 64, .max_pbufs = 256,
+  hev_owner_config_t cfg2 = {.generation = pf2.generation, .max_sessions = 32,
+    .max_sockets = 32, .max_input_packets = 64, .max_pbufs = 256,
     .max_packet_bytes = MTU, .task_stack_bytes = 65536, .broker_timeout_ms = 1000,
     .udp_idle_timeout_ms = 1000, .tcp_socket_pool_size = 2,
     .output = pool_output, .broker = pool_broker, .trace = pool_trace, .opaque = &pf2};
   pf2.owner = hev_owner_create(&cfg2);
   assert(pf2.owner);
+  assert(hev_owner_snapshot(pf2.owner).tcp_pool_cap == 2);
   /* Prime the pool via one connection, then open enough port-53 sockets to force eviction. */
   pool_inject_syn(&pf2, 22001, port2);
   (void)hev_owner_step(pf2.owner, 16, 10000);
@@ -1757,7 +1759,7 @@ static void tcp_socket_pool_lifecycle(int family)
   (void)hev_owner_step(pf2.owner, 16, 10000);
   s = hev_owner_snapshot(pf2.owner);
   assert(s.tcp_pool_ready == 2);
-  for (uint16_t sp = 22100; sp < 22115; ++sp) {
+  for (uint16_t sp = 22100; sp < 22131; ++sp) {
     pool_inject_syn(&pf2, sp, 53);
     (void)hev_owner_step(pf2.owner, 16, 10000);
     pool_complete_all(&pf2);
@@ -1765,7 +1767,7 @@ static void tcp_socket_pool_lifecycle(int family)
   }
   s = hev_owner_snapshot(pf2.owner);
   assert(s.tcp_pool_expired >= 2 && s.tcp_pool_ready == 0 &&
-         !s.faults[HEV_OWNER_FAULT_SOCKET_CAPACITY] && s.sockets == 16);
+         !s.faults[HEV_OWNER_FAULT_SOCKET_CAPACITY] && s.sockets == 32);
   hev_owner_quiesce(pf2.owner);
   for (unsigned k = 0; k < 40 && !hev_owner_snapshot(pf2.owner).stopped; ++k) {
     struct pollfd p = {hev_owner_poll_fd(pf2.owner), POLLIN, 0};
@@ -1777,6 +1779,104 @@ static void tcp_socket_pool_lifecycle(int family)
          !s.tcp_pool_ready && !s.tcp_pool_pending && !s.sessions && !s.pbufs);
   assert(!hev_owner_destroy(pf2.owner));
   close(server2);
+
+  /* 8. Pending refill invalidation, late stale reject, broker-reject backoff,
+   *    dual-family combined cap (max_sockets/16), and 5s idle TTL sweep. */
+  if (family == 4) {
+    uint16_t port4 = 0, port6 = 0;
+    int srv4 = endpoint(4, &port4);
+    int srv6 = endpoint(6, &port6);
+    pool_fixture_t pf3 = {.generation = 26200, .epoch = 99, .context = 9, .family = 4, .port = port4};
+    hev_owner_config_t cfg3 = {.generation = pf3.generation, .max_sessions = 64,
+      .max_sockets = 64, .max_input_packets = 64, .max_pbufs = 256,
+      .max_packet_bytes = MTU, .task_stack_bytes = 65536, .broker_timeout_ms = 1000,
+      .udp_idle_timeout_ms = 1000, .tcp_socket_pool_size = 16,
+      .output = pool_output, .broker = pool_broker, .trace = pool_trace, .opaque = &pf3};
+    pf3.owner = hev_owner_create(&cfg3);
+    assert(pf3.owner);
+    /* max_sockets/16 clamps effective per-owner dual-family cap from 16 -> 4. */
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_cap == 4 && s.tcp_pool_ready == 0 && s.tcp_pool_pending == 0);
+
+    /* 8a. In-flight pending refill invalidation closes pending FDs and rejects late broker reply. */
+    pool_inject_syn(&pf3, 23001, port4);
+    (void)hev_owner_step(pf3.owner, 16, 10000);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_pending == 4 && pf3.pool_count == 4);
+    uint64_t stale_pool_id = pf3.pool_sessions[0];
+    assert(!hev_owner_invalidate_underlay(pf3.owner, pf3.generation, pf3.epoch));
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_pending == 0 && s.tcp_pool_ready == 0 && s.tcp_pool_invalidated == 4);
+    hev_owner_binding_t late_b = {.underlay_epoch = pf3.epoch, .network_context = pf3.context,
+      .context_known = 1};
+    assert(hev_owner_broker_result(pf3.owner, pf3.generation, stale_pool_id, 0, &late_b) == -1);
+    for (unsigned i = 0; i < pf3.direct_count; ++i)
+      (void)hev_owner_broker_complete(pf3.owner, pf3.generation, pf3.direct_sessions[i], 1, &late_b);
+    pf3.direct_count = 0;
+    pf3.pool_count = 0;
+    (void)hev_owner_step(pf3.owner, 16, 10000);
+
+    /* 8b. Broker reject on refill closes slots, records zero owner faults, and arms 500ms backoff. */
+    pool_inject_syn(&pf3, 23002, port4);
+    (void)hev_owner_step(pf3.owner, 16, 10000);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_pending == 4 && pf3.pool_count == 4);
+    uint64_t refills_before_backoff = s.tcp_pool_refills;
+    for (unsigned i = 0; i < pf3.pool_count; ++i)
+      assert(hev_owner_broker_result(pf3.owner, pf3.generation, pf3.pool_sessions[i],
+                                     4, &late_b) == 0);
+    pf3.pool_count = 0;
+    for (unsigned i = 0; i < pf3.direct_count; ++i)
+      assert(hev_owner_broker_complete(pf3.owner, pf3.generation, pf3.direct_sessions[i],
+                                       1, &late_b) == 0);
+    pf3.direct_count = 0;
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_pending == 0 && s.tcp_pool_ready == 0 && s.fault_count == 0);
+    /* Immediate new SYN must not refill while 500ms backoff is active. */
+    pool_inject_syn(&pf3, 23003, port4);
+    (void)hev_owner_step(pf3.owner, 16, 10000);
+    pool_complete_all(&pf3);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_refills == refills_before_backoff &&
+           s.tcp_pool_pending == 0 && s.tcp_pool_ready == 0);
+
+    /* 8c. Dual-family IPv4 + IPv6 combined cap stays <= tcp_pool_cap (4) after backoff clears. */
+    usleep(550000);
+    pool_inject_syn(&pf3, 23004, port4);
+    (void)hev_owner_step(pf3.owner, 16, 10000);
+    pool_complete_all(&pf3);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_ready == 4 && s.tcp_pool_pending == 0);
+    /* Trigger IPv6 on same owner: fair share steals 2 ready v4 slots, total stays <= 4. */
+    pf3.family = 6;
+    pf3.port = port6;
+    pool_inject_syn(&pf3, 23005, port6);
+    (void)hev_owner_step(pf3.owner, 16, 10000);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_ready + s.tcp_pool_pending <= s.tcp_pool_cap);
+    pool_complete_all(&pf3);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_ready <= s.tcp_pool_cap && s.tcp_pool_ready == 4 && s.tcp_pool_pending == 0);
+
+    /* 8d. 5s idle TTL sweep automatically closes all ready FDs and disarms pool timer. */
+    usleep(5100000);
+    (void)hev_owner_step(pf3.owner, 16, 10000);
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.tcp_pool_ready == 0 && s.tcp_pool_pending == 0 && s.tcp_pool_expired >= 4);
+
+    hev_owner_quiesce(pf3.owner);
+    for (unsigned k = 0; k < 40 && !hev_owner_snapshot(pf3.owner).stopped; ++k) {
+      struct pollfd p = {hev_owner_poll_fd(pf3.owner), POLLIN, 0};
+      (void)poll(&p, 1, 5);
+      (void)hev_owner_step(pf3.owner, 32, 10000);
+    }
+    s = hev_owner_snapshot(pf3.owner);
+    assert(s.stopped && s.sockets_created == s.sockets_closed &&
+           !s.tcp_pool_ready && !s.tcp_pool_pending && !s.sessions && !s.pbufs);
+    assert(!hev_owner_destroy(pf3.owner));
+    close(srv4);
+    close(srv6);
+  }
   printf("real HEV TCP%d pre-protected socket pool + TCP_NODELAY lifecycle: PASS\n", family);
 }
 

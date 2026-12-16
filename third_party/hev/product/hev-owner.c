@@ -602,6 +602,31 @@ static int tcp_pool_pop(hev_owner_t *owner, int family, hev_owner_binding_t *bin
   return fd;
 }
 
+static int tcp_pool_evict_family_ready(hev_owner_t *owner, unsigned fam)
+{
+  tcp_pool_family_t *pool = &owner->tcp_pool[fam];
+  for (unsigned i = 0; i < owner->tcp_pool_cap; ++i) {
+    if (pool->slots[i].state == 2) {
+      tcp_pool_close_slot(owner, pool, &pool->slots[i]);
+      ++owner->stats.tcp_pool_expired;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void tcp_pool_invalidate_family_ready(hev_owner_t *owner, int family)
+{
+  if (!owner->tcp_pool_cap || (family != AF_INET && family != AF_INET6)) return;
+  tcp_pool_family_t *pool = &owner->tcp_pool[family == AF_INET6 ? 1U : 0U];
+  for (unsigned i = 0; i < owner->tcp_pool_cap; ++i) {
+    if (pool->slots[i].state == 2) {
+      tcp_pool_close_slot(owner, pool, &pool->slots[i]);
+      ++owner->stats.tcp_pool_invalidated;
+    }
+  }
+}
+
 static void tcp_pool_refill(hev_owner_t *owner, int family)
 {
   if (!owner->tcp_pool_cap || !owner->stats.running || (family != AF_INET && family != AF_INET6))
@@ -612,13 +637,17 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
   if (pool->refill_backoff_until_ms && now < pool->refill_backoff_until_ms)
     return;
   pool->last_use_ms = now;
+  unsigned fair_share = (owner->tcp_pool_cap + 1U) / 2U;
   for (unsigned i = 0; i < owner->tcp_pool_cap; ++i) {
-    if (pool->ready_count + pool->pending_count >= owner->tcp_pool_cap)
-      break;
-    if (owner->stats.sockets + 4 >= owner->config.max_sockets)
-      break;
     tcp_pool_slot_t *slot = &pool->slots[i];
     if (slot->state != 0) continue;
+    if (owner->stats.tcp_pool_ready + owner->stats.tcp_pool_pending >= owner->tcp_pool_cap) {
+      if (pool->ready_count + pool->pending_count >= fair_share ||
+          !tcp_pool_evict_family_ready(owner, 1U - fam))
+        break;
+    }
+    if (owner->stats.sockets + 4 >= owner->config.max_sockets)
+      break;
     int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
       pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
@@ -626,6 +655,7 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
     }
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (owner->pool_serial >= HEV_OWNER_SESSION_SERIAL_MAX) owner->pool_serial = 0;
     uint64_t pool_id = HEV_OWNER_POOL_SESSION_BIT | (++owner->pool_serial);
     if (owner->config.broker(owner->config.opaque, owner->config.generation, pool_id, fd)) {
       close(fd);
@@ -656,6 +686,8 @@ static int tcp_pool_broker_complete(hev_owner_t *owner, uint64_t id,
       if (slot->state != 1 || slot->broker_id != id) continue;
       uint64_t now = now_ms();
       if (error != 0 || now >= slot->deadline_ms) {
+        if (error == 0 && now >= slot->deadline_ms)
+          ++owner->stats.tcp_pool_expired;
         tcp_pool_close_slot(owner, pool, slot);
         pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
         return 0;
@@ -684,6 +716,8 @@ static int create_socket(owner_session_t *session, int family, int type)
     return -1;
   }
   int fd = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0 && errno == EMFILE && tcp_pool_evict_one(owner))
+    fd = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
     int error = errno;
     failure(owner, error == EMFILE || error == ENFILE || error == ENOBUFS || error == ENOMEM
@@ -1632,7 +1666,9 @@ static void tcp_session_task(void *opaque)
     address->sin_addr.s_addr = ip_2_ip4(&session->pcb->local_ip)->addr;
     destination_length = sizeof(*address);
   }
-  if (socket_owner->fd >= 0 && session->broker_state == 2) {
+  int used_pooled_fd = (socket_owner->fd >= 0 && session->broker_state == 2);
+acquire_socket:
+  if (used_pooled_fd) {
     trace(owner, "socket_pooled", session->id, transport, 0, socket_owner->fd, 6);
     tcp_pool_refill(owner, family);
   } else {
@@ -1679,6 +1715,25 @@ static void tcp_session_task(void *opaque)
   trace(owner, "tcp_connect_attempt", session->id, transport, destination_length,
         connected, (unsigned)connect_error);
   if (connected && connect_error != EINPROGRESS) {
+    if (used_pooled_fd &&
+        (connect_error == ECONNABORTED || connect_error == EPIPE ||
+         connect_error == ENOTCONN || connect_error == EINVAL)) {
+      /* OEM SockDiag may abort an idle unconnected socket inside the 5s TTL.
+       * Close this still-owned FD, purge same-family ready peers, and retry
+       * once on the standard fresh-socket + synchronous-broker path. */
+      (void)hev_task_del_fd(session->task, socket_owner->fd);
+      close(socket_owner->fd);
+      socket_owner->fd = -1;
+      ++owner->stats.sockets_closed;
+      --owner->stats.sockets;
+      tcp_pool_invalidate_family_ready(owner, family);
+      session->broker_state = 0;
+      session->facts.underlay_epoch = 0;
+      session->facts.network_context = 0;
+      session->facts.availability &= ~HEV_OWNER_CONTEXT_KNOWN;
+      used_pooled_fd = 0;
+      goto acquire_socket;
+    }
     trace(owner, "tcp_connect_failed", session->id, transport, 0, connect_error, 6);
     connect_failure(session, connect_error);
     goto finished;
@@ -2148,8 +2203,9 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   if (!owner->config.max_pcbs) owner->config.max_pcbs = config->max_sessions + 2;
   if (!owner->config.max_sockets) owner->config.max_sockets = config->max_sessions;
   owner->tcp_pool_cap = config->tcp_socket_pool_size;
-  if (owner->tcp_pool_cap > owner->config.max_sockets / 8U)
-    owner->tcp_pool_cap = owner->config.max_sockets / 8U;
+  if (owner->tcp_pool_cap > owner->config.max_sockets / 16U)
+    owner->tcp_pool_cap = owner->config.max_sockets / 16U;
+  owner->stats.tcp_pool_cap = owner->tcp_pool_cap;
   for (unsigned fam = 0; fam < 2; ++fam)
     for (unsigned i = 0; i < HEV_OWNER_TCP_POOL_MAX; ++i)
       owner->tcp_pool[fam].slots[i].fd = -1;
