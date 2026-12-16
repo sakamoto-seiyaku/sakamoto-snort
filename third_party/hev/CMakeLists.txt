@@ -216,7 +216,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
         target_compile_options(${hev_target} PRIVATE
           "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}>"
           "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
-          "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>")
+          "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>"
+          "$<$<COMPILE_LANGUAGE:C>:-Wno-backend-plugin>")
       endif()
     endif()
   endforeach()

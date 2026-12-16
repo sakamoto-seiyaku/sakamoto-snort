@@ -2190,7 +2190,7 @@ acquire_socket:
       !transport->direct_credit_blocked;
     unsigned reason = session->wait_reason;
     ++owner->stats.tcp_yields[reason];
-    session->yield_ns = owner_now_ns(owner);
+    session->yield_ns = now_ns();
     if (reason == TCP_RUNNABLE) {
       ++owner->ready[reason];
       owner->ready_started[reason] += session->yield_ns;
@@ -2206,11 +2206,8 @@ acquire_socket:
     uint64_t ready = session->task->diagnostic_ready_ns;
     --owner->ready[reason];
     owner->ready_started[reason] -= ready;
-    uint64_t resume_now = owner_now_ns(owner);
-    if (resume_now < ready) {
-      resume_now = now_ns();
-      owner->step_now_ns = resume_now;
-    }
+    uint64_t resume_now = now_ns();
+    if (resume_now < ready) resume_now = ready;
     uint64_t delay = resume_now - ready;
     owner->stats.tcp_ready_ns[reason] += delay;
     if (session->task->diagnostic_origin == HEV_TASK_WAKE_ACK)
@@ -3081,7 +3078,7 @@ hev_owner_turn_summary_t hev_owner_turn_summary(const hev_owner_t *owner)
   s.pressure_drain = owner->stats.pressure_drain;
   s.tcp_credit_waiters_live = owner->stats.tcp_credit_waiters_live;
   s.local_tcp_active = owner->local_tcp != NULL;
-  s.sessions_live = owner->stats.sessions_live;
+  s.sessions_live = owner->stats.sessions;
   return s;
 }
 

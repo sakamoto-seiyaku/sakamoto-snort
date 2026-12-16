@@ -151,11 +151,13 @@ fi
 if [[ "$root_batch_experiment" == ON ]]; then policy_qualification_counters=ON; fi
 case "$android_pgo_mode" in
   OFF|GENERATE|USE) ;;
-  *) die "SAKAMOTO_ANDROID_PGO_MODE must be OFF, GENERATE, or USE (got: $android_pgo_mode)" ;;
+  *) echo "SAKAMOTO_ANDROID_PGO_MODE must be OFF, GENERATE, or USE (got: $android_pgo_mode)" >&2; exit 2 ;;
 esac
 if [[ "$android_pgo_mode" == USE ]]; then
-  [[ -n "$android_pgo_profdata" && -f "$android_pgo_profdata" ]] || \
-    die "SAKAMOTO_ANDROID_PGO_MODE=USE requires an existing SAKAMOTO_ANDROID_PGO_PROFDATA file"
+  if [[ -z "$android_pgo_profdata" || ! -f "$android_pgo_profdata" ]]; then
+    echo "SAKAMOTO_ANDROID_PGO_MODE=USE requires an existing SAKAMOTO_ANDROID_PGO_PROFDATA file" >&2
+    exit 2
+  fi
   android_pgo_profdata="$(realpath -e -- "$android_pgo_profdata")"
   android_pgo_profdata_sha256="$(sha256sum "$android_pgo_profdata" | awk '{print $1}')"
 fi

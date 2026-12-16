@@ -215,6 +215,7 @@ int main(int argc, char **argv)
   product_vpn_flow_stack_snapshot_t pending = product_vpn_flow_stack_snapshot(stack);
   assert(fixture.session && !pending.direct_sent);
   assert(pending.broker_pending == 1 && pending.broker_peak == 1 && pending.sessions_live == 1);
+  assert(product_vpn_flow_stack_turn_summary(stack).sessions_live == 1);
   assert(pending.session_stage_live[1] == 1); /* BROKER_PENDING */
   unsigned sampled = 0;
   for (unsigned i = 0; i < 8; ++i) sampled += pending.session_stage_highwater[i];

@@ -22,6 +22,7 @@
 #endif
 #ifdef SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE
 extern int __llvm_profile_write_file(void) __attribute__((weak));
+static u32 pgo_stops_remaining;
 #endif
 
 typedef struct {
@@ -360,6 +361,9 @@ static int start_owner(uint64_t generation, u32 index)
   if (!configure_broker_budget(owner)) return 0;
   owner->last_turn_ns = 0;
   owner->armed_deadline_ns = UINT64_MAX;
+  owner->idle_since_ns = 0;
+  owner->had_sessions_since_purge = 0;
+  owner->heap_purges = 0;
   owner->broker.fd = -1;
   owner->timer_fd = -1;
   owner->reactor_file = owner->timer_file = owner->broker_file = ~0U;
@@ -483,6 +487,9 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
     }
     return 0;
   }
+#ifdef SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE
+  __atomic_store_n(&pgo_stops_remaining, active_owner_count(), __ATOMIC_RELEASE);
+#endif
   for (u32 i = 0; i < active_owner_count(); ++i) {
     vlib_main_t *worker = vlib_get_main_by_index(vlib_get_worker_thread_index(i));
     vlib_node_set_state(worker, product_vpn_flow_stack_input_node.index, VLIB_NODE_STATE_INTERRUPT);
@@ -924,7 +931,9 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     if (owner->had_sessions_since_purge)
       (void)product_vpn_heap_purge_try(owner, timer_base, 1);
 #ifdef SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE
-    if (__llvm_profile_write_file) (void)__llvm_profile_write_file();
+    if (__llvm_profile_write_file &&
+        __atomic_sub_fetch(&pgo_stops_remaining, 1, __ATOMIC_ACQ_REL) == 0)
+      (void)__llvm_profile_write_file();
 #endif
     __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&owner->stopped, 1, __ATOMIC_RELEASE);

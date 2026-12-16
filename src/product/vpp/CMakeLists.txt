@@ -421,7 +421,8 @@ if(ANDROID AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUA
     target_compile_options(product_core_plugin PRIVATE
       "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}>"
       "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
-      "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>")
+      "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>"
+      "$<$<COMPILE_LANGUAGE:C>:-Wno-backend-plugin>")
     target_link_options(product_core_plugin PRIVATE
       "-fprofile-use=${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}")
   endif()
