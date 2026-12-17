@@ -215,6 +215,7 @@ production = "\n".join(function(name) for name in (
     "tun_update_spillover",
     "product_vpn_tun_submit_return_zerocopy",
     "product_vpn_tun_submit_return", "tun_return_valid", "tun_owner_local_allowed",
+    "tun_owner_local_return_permitted",
     "product_vpn_tun_local_return", "product_vpn_tun_local_ingress",
     "product_vpn_tun_policy_revision",
     "product_vpn_tun_flush_approved",
@@ -770,6 +771,9 @@ static void owner_local_spillover(void){
  product_packet_completion_frame_t c1={.obligation=obligations[1],.producer_thread=owner_vm.thread_index,
    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
  assert(product_vpn_tun_local_return(&owner_vm,1,&c1));
+ /* Complete & free c1 directly on owner_vm while spillover_active==1 (must not abort!). */
+ assert(product_vpn_tun_complete_from_graph(&owner_vm,1,&c1));
+ { u32 bi=1; vlib_buffer_free(&owner_vm,&bi,1); product_vpn_tun_return_freed(&owner_vm,1,&c1); }
  /* Drop to 5 credits: hysteresis keeps spillover active without thrashing. */
  __atomic_store_n(&returns[0].credit.in_use,4,__ATOMIC_RELAXED);
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED); /* used becomes 5 */
@@ -781,9 +785,10 @@ static void owner_local_spillover(void){
  product_packet_completion_frame_t c3={.obligation=obligations[3],.producer_thread=owner_vm.thread_index,
    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
  assert(!product_vpn_tun_local_return(&owner_vm,3,&c3));
- /* Complete all 4 submitted packets via appropriate writer and verify clean stop. */
- __atomic_store_n(&returns[0].credit.in_use,4,__ATOMIC_RELAXED);
+ /* Complete remaining 3 submitted packets (0,2,3) via central io writer and verify clean stop. */
+ __atomic_store_n(&returns[0].credit.in_use,3,__ATOMIC_RELAXED);
  for(u32 i=0;i<4;++i){
+  if(i==1) continue;
   product_packet_completion_frame_t ci={.obligation=obligations[i],.producer_thread=owner_vm.thread_index,
     .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
   assert(product_vpn_tun_complete_from_graph(&io,i,&ci));

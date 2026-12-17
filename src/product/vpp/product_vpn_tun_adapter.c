@@ -1164,15 +1164,20 @@ static inline int tun_owner_local_allowed(u32 worker)
          ((tun.owner_local_return_mask & (1ULL << worker)) != 0);
 }
 
+static inline int tun_owner_local_return_permitted(u32 worker)
+{
+  if (tun_owner_local_allowed(worker)) return 1;
+  return !tun.mq && tun.framing != LINUX_VNET_HDR && tun.owner_local_return &&
+         tun.owner_local_spillover && worker < PRODUCT_VPN_RETURN_WORKERS &&
+         returns[worker].spillover_active;
+}
+
 int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi,
   const product_packet_completion_frame_t *frame)
 {
   const product_adapter_obligation_t *o = &frame->obligation;
   u32 worker = vm->thread_index ? vlib_get_worker_index(vm->thread_index) : ~0U;
-  int local_ok = tun_owner_local_allowed(worker) ||
-    (!tun.mq && tun.framing != LINUX_VNET_HDR && tun.owner_local_spillover &&
-     worker < PRODUCT_VPN_RETURN_WORKERS && returns[worker].spillover_active);
-  return local_ok && vm->thread_index && tun.lanes[0].tun_fd >= 0 &&
+  return tun_owner_local_return_permitted(worker) && vm->thread_index && tun.lanes[0].tun_fd >= 0 &&
     o->kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN &&
     o->queue_generation == tun.generation && !o->origin_lane &&
     o->origin_worker == tun.lanes[0].origin_worker &&
@@ -1496,7 +1501,7 @@ void product_vpn_tun_return_freed(vlib_main_t *vm, u32 bi,
   }
   product_root_dns_vpn_reply_freed(vm, bi, frame);
   u32 worker = vlib_get_worker_index(vm->thread_index);
-  if ((worker != lane->origin_worker && (!tun_owner_local_allowed(worker) || worker != o->packet_id - 1)) ||
+  if ((worker != lane->origin_worker && (!tun_owner_local_return_permitted(worker) || worker != o->packet_id - 1)) ||
       o->packet_id > active_owner_count() ||
       (frame->flags & PRODUCT_COMPLETION_REPLAY_PROBE) ||
       !product_vpn_return_stamp_release(&returns[o->packet_id - 1].stamps,
