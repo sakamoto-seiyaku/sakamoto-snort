@@ -1523,16 +1523,39 @@ int main(int argc, char **argv)
   udp_fast_bad_chksum(config, port, &binding);
 #if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
   {
+    /* Drain any valid-checksum probe datagram left in endpoint by udp_fast_bad_chksum. */
+    unsigned char drain[64];
+    while (recv(endpoint, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
     extern uint32_t sakamoto_hev_scalar_chksum_owners;
+    fixture_t scalar_fx = {0}, fast_fx = {0};
+    hev_owner_config_t scfg = config, fcfg = config;
+    scfg.opaque = &scalar_fx;
+    fcfg.opaque = &fast_fx;
     assert(sakamoto_hev_scalar_chksum_owners == 0);
     assert(!setenv("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM", "0", 1));
-    hev_owner_t *scalar_owner = hev_owner_create(&config);
+    hev_owner_t *scalar_owner = hev_owner_create(&scfg);
     assert(scalar_owner && !hev_owner_snapshot(scalar_owner).fast_chksum);
     assert(sakamoto_hev_scalar_chksum_owners == 1);
     assert(!unsetenv("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM"));
-    hev_owner_t *fast_owner = hev_owner_create(&config);
+    hev_owner_t *fast_owner = hev_owner_create(&fcfg);
     assert(fast_owner && hev_owner_snapshot(fast_owner).fast_chksum);
     assert(sakamoto_hev_scalar_chksum_owners == 1);
+    /* Drive live UDP traffic through both co-existing scalar and fast owners
+     * while sakamoto_hev_scalar_chksum_owners == 1 to cover both TLS branches. */
+    assert(inject_incarnation(scalar_owner, port, 10011, 1,
+                              UINT64_C(0x100000009)) == HEV_OWNER_INPUT_ACCEPTED);
+    step(scalar_owner);
+    assert(scalar_fx.requests == 1);
+    assert(!hev_owner_broker_complete(scalar_owner, 7, scalar_fx.session, 1, &binding));
+    echo(scalar_owner, endpoint, scalar_fx.original_fd);
+    assert(scalar_fx.returned.flow_incarnation == UINT64_C(0x100000009));
+    assert(inject_incarnation(fast_owner, port, 10012, 1,
+                              UINT64_C(0x10000000a)) == HEV_OWNER_INPUT_ACCEPTED);
+    step(fast_owner);
+    assert(fast_fx.requests == 1);
+    assert(!hev_owner_broker_complete(fast_owner, 7, fast_fx.session, 1, &binding));
+    echo(fast_owner, endpoint, fast_fx.original_fd);
+    assert(fast_fx.returned.flow_incarnation == UINT64_C(0x10000000a));
     hev_owner_quiesce(scalar_owner);
     step(scalar_owner);
     assert(!hev_owner_destroy(scalar_owner));

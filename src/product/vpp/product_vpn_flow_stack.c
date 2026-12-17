@@ -143,7 +143,8 @@ static void arm_timer(product_vpn_stack_owner_t *owner, int timeout_ms, u64 now_
    * 1 ms per packet) while keeping tighter deadlines and disarms immediate. */
   if (deadline && owner->armed_deadline_ns &&
       deadline > owner->armed_deadline_ns &&
-      owner->armed_deadline_ns > now_ns + UINT64_C(50000000) &&
+      owner->armed_deadline_ns > now_ns &&
+      owner->armed_deadline_ns - now_ns > UINT64_C(50000000) &&
       deadline - owner->armed_deadline_ns <= UINT64_C(1000000000))
     return;
   struct itimerspec timer = {0};
@@ -293,6 +294,7 @@ static int return_buf_busy(void *opaque, uint32_t handle)
 static u8 direct_auth_enabled = 1;
 static u8 udp_zerocopy_enabled = 1;
 static u8 tcp_zerocopy_enabled = 1;
+static u32 rx_zc_owner_cap = 0;
 static u32 tcp_zc_owner_cap = 0;
 
 static int request(void *opaque, uint64_t generation, uint64_t session, int fd)
@@ -473,7 +475,7 @@ static int start_owner(uint64_t generation, u32 index)
     config.output_zerocopy = output_zerocopy;
     config.retain_input_buf = retain_input_buf;
     config.release_input_bufs = release_input_bufs;
-    config.rx_zc_borrow_cap = 128U;
+    config.rx_zc_borrow_cap = rx_zc_owner_cap;
     if (tcp_zerocopy_enabled && tcp_zc_owner_cap) {
       config.retain_return_buf = retain_input_buf;
       config.return_buf_busy = return_buf_busy;
@@ -534,13 +536,19 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   direct_auth_enabled = !direct_auth || *direct_auth == '1';
   udp_zerocopy_enabled = !udp_zc || *udp_zc == '1';
   tcp_zerocopy_enabled = !tcp_zc || *tcp_zc == '1';
+  rx_zc_owner_cap = 0U;
   tcp_zc_owner_cap = 0U;
-  if (tcp_zerocopy_enabled && vm->buffer_main) {
+  if (udp_zerocopy_enabled && vm->buffer_main) {
     u8 bpi = vlib_buffer_pool_get_default_for_numa(vm, vm->numa_node);
     vlib_buffer_pool_t *bp = vlib_get_buffer_pool(vm, bpi);
     u32 total_bufs = bp ? bp->n_buffers : 0U;
     u32 owners_n = active_owner_count();
-    if (total_bufs >= 1024U && owners_n) {
+    if (total_bufs >= 512U && owners_n) {
+      u32 rcap = total_bufs / (4U * owners_n);
+      if (rcap > 128U) rcap = 128U;
+      rx_zc_owner_cap = rcap;
+    }
+    if (tcp_zerocopy_enabled && total_bufs >= 1024U && owners_n) {
       u32 cap = total_bufs / (2U * owners_n);
       if (cap > 256U) cap = 256U;
       tcp_zc_owner_cap = cap;
@@ -1311,7 +1319,7 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     index, (unsigned long long)owner->heap_purges);
   vlib_cli_output(vm, "flow_stack.zerocopy owner=%u enabled=%u tcp_enabled=%u rx_cap=%u rx_borrowed=%u rx_borrowed_peak=%u tx_cap=%u tx_borrowed=%u tx_borrowed_peak=%u udp_in_zc_pkts=%llu udp_in_zc_bytes=%llu udp_in_zc_fb=%llu udp_ret_zc_pkts=%llu udp_ret_zc_bytes=%llu udp_ret_zc_fb=%llu tcp_in_zc_pkts=%llu tcp_in_zc_bytes=%llu tcp_in_zc_fb=%llu tcp_ret_zc_pkts=%llu tcp_ret_zc_bytes=%llu tcp_ret_zc_fb=%llu",
     index, udp_zerocopy_enabled, (udp_zerocopy_enabled && tcp_zerocopy_enabled && tcp_zc_owner_cap) ? 1U : 0U,
-    udp_zerocopy_enabled ? 64U : 0U,
+    udp_zerocopy_enabled ? rx_zc_owner_cap : 0U,
     s->vpp_rx_borrowed, s->vpp_rx_borrowed_peak,
     udp_zerocopy_enabled ? tcp_zc_owner_cap : 0U, s->vpp_tx_borrowed, s->vpp_tx_borrowed_peak,
     (unsigned long long)s->udp_ingress_zc_packets,

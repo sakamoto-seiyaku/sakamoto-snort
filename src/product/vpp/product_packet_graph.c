@@ -2888,7 +2888,7 @@ VLIB_NODE_FN(product_vpn_egress_node)
     .node = node, .next = 1, .flush_first = frame->n_vectors <= 4,
   };
   int attempted = 0;
-  u32 worker_idx = vm->thread_index > 0 ? vlib_get_worker_index(vm->thread_index) : 0;
+  u32 worker_idx = vm->thread_index > 0 ? vlib_get_worker_index(vm->thread_index) : ~0U;
   int driver_enabled = product_vpn_flow_stack_driver_enabled();
   int tun_product_mode = driver_enabled ? product_vpn_tun_product_mode() : 0;
   product_flow_runtime_t *pool =

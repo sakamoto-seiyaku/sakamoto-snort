@@ -303,7 +303,21 @@ int main (void)
   g.flow_capacity = 16;
   product_skimg2_handle_t h = { .dummy = 1 };
   g.skimg2_slot.current = &h;
+  /* Seed per-worker counters before reset to verify rollup + clear + idempotency. */
+  g.policy_workers[0].skimg2_evals = 11;
+  g.policy_workers[1].skimg2_evals = 19;
+  g.policy_workers[0].skimg2_plan_hits = 100;
+  g.policy_workers[1].l4_match_records = 7;
+  g.policy_workers[1].l4_no_match_records = 3;
   assert(product_packet_graph_flow_pools_reset(&g) == 1);
+  assert(g.skimg2_evals == 30 && g.skimg2_plan_hits == 100 &&
+         g.l4_match_records == 7 && g.l4_no_match_records == 3);
+  assert(g.policy_workers[0].skimg2_evals == 0 && g.policy_workers[1].skimg2_evals == 0 &&
+         g.policy_workers[0].skimg2_plan_hits == 0 && g.policy_workers[1].l4_match_records == 0);
+  /* Subsequent reset with empty worker slots must be idempotent (no double count). */
+  assert(product_packet_graph_flow_pools_reset(&g) == 1);
+  assert(g.skimg2_evals == 30 && g.skimg2_plan_hits == 100 &&
+         g.l4_match_records == 7 && g.l4_no_match_records == 3);
   assert(g.flow_allocated_capacity == 16);
   assert(g.flow_scopes_bytes >= 16 * sizeof(product_flow_scope_slot_t));
   g.flow_scopes[0][15].incarnation = 42;
