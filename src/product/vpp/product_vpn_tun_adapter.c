@@ -532,7 +532,7 @@ VLIB_NODE_FN(product_vpn_tun_credit_node)
   }
   if (drained && lane->read_paused == TUN_PAUSE_PENDING_FULL)
     tun_resume_reads(vm, TUN_RESUME_ORIGINAL);
-  else if (drained && lane->read_paused == TUN_PAUSE_NATIVE_BUFFER)
+  else if (lane->read_paused == TUN_PAUSE_NATIVE_BUFFER)
     tun_resume_reads(vm, TUN_RESUME_RETURN);
   tun_resume_reads(vm, TUN_RESUME_CREDIT);
   return 0;
@@ -689,6 +689,51 @@ unsigned product_vpn_tun_acquire_return_bufs(
   return got;
 }
 
+void product_vpn_tun_trim_owner_buffer_cache(vlib_main_t *vm)
+{
+#ifdef VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ
+  if (!vm || !vm->thread_index || !vm->buffer_main) return;
+  u8 bpi = vlib_buffer_pool_get_default_for_numa(vm, vm->numa_node);
+  vlib_buffer_pool_t *bp = vlib_get_buffer_pool(vm, bpi);
+  if (!bp || !bp->buffers || !bp->threads || vm->thread_index >= vec_len(bp->threads)) return;
+  vlib_buffer_pool_thread_t *bpt = vec_elt_at_index(bp->threads, vm->thread_index);
+  u32 n_threads = vec_len(bp->threads);
+  u32 keep = bp->n_buffers / (n_threads ? 4U * n_threads : 4U);
+  if (keep > 64U) keep = 64U;
+  if (keep < 16U && bp->n_buffers >= 64U * (n_threads ? n_threads : 1U)) keep = 16U;
+  u32 hi = keep + 32U;
+  if (hi > VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ) hi = VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ;
+  int starving = !tun.mq && tun.lanes[0].tun_fd >= 0 &&
+                 __atomic_load_n(&tun.lanes[0].read_paused_atomic, __ATOMIC_RELAXED) ==
+                   TUN_PAUSE_NATIVE_BUFFER;
+  if (PREDICT_FALSE(starving)) {
+    keep = 0U;
+    hi = 1U;
+  }
+  if (PREDICT_TRUE(bpt->n_cached < hi)) return;
+  u32 n_flush = bpt->n_cached - keep;
+  int flushed = 0;
+  clib_spinlock_lock(&bp->lock);
+  if (bp->n_avail + n_flush <= bp->n_buffers) {
+    vlib_buffer_copy_indices(bp->buffers + bp->n_avail,
+                             bpt->cached_buffers + keep, n_flush);
+    bp->n_avail += n_flush;
+    bpt->n_cached = keep;
+    flushed = 1;
+  }
+  clib_spinlock_unlock(&bp->lock);
+  if (flushed && !tun.mq && tun.lanes[0].tun_fd >= 0) {
+    tun_lane_t *lane = &tun.lanes[0];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&lane->read_paused_atomic, __ATOMIC_ACQUIRE) == TUN_PAUSE_NATIVE_BUFFER &&
+        !__atomic_exchange_n(&lane->local_release_wake, 1U, __ATOMIC_ACQ_REL))
+      tun_credit_interrupt(lane);
+  }
+#else
+  (void)vm;
+#endif
+}
+
 void product_vpn_tun_release_return_bufs(
   vlib_main_t *vm, const u32 *bis, unsigned count)
 {
@@ -701,11 +746,14 @@ void product_vpn_tun_release_return_bufs(
     u32 keep = count < room ? count : room;
     for (u32 i = 0; i < keep; ++i)
       owner->cached_buffers[owner->cached_count++] = bis[i];
-    if (count > keep)
+    if (count > keep) {
       vlib_buffer_free(vm, (u32 *)(bis + keep), count - keep);
+      product_vpn_tun_trim_owner_buffer_cache(vm);
+    }
     return;
   }
   vlib_buffer_free(vm, (u32 *)bis, count);
+  product_vpn_tun_trim_owner_buffer_cache(vm);
 }
 
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
@@ -1367,6 +1415,7 @@ void product_vpn_tun_return_freed(vlib_main_t *vm, u32 bi,
   if (!o->packet_id) {
     u32 worker = vlib_get_worker_index(vm->thread_index);
     if (worker != lane->origin_worker) {
+      product_vpn_tun_trim_owner_buffer_cache(vm);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       u32 paused = __atomic_load_n(&lane->read_paused_atomic, __ATOMIC_ACQUIRE);
       if (paused == TUN_PAUSE_PENDING_FULL || paused == TUN_PAUSE_NATIVE_BUFFER) {

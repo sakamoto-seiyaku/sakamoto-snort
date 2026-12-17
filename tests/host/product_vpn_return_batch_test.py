@@ -207,6 +207,7 @@ void product_root_dns_vpn_reply_freed(vlib_main_t *vm,u32 index,
 production = "\n".join(function(name) for name in (
     "tun_origin", "tun_drain_local_releases", "return_sequence_limit", "return_token_owner", "return_token_make", "tun_return_room",
     "product_vpn_tun_return_peek", "product_vpn_tun_return_available", "tun_release_credit",
+    "product_vpn_tun_trim_owner_buffer_cache",
     "product_vpn_tun_acquire_return_bufs", "product_vpn_tun_release_return_bufs",
     "product_vpn_tun_submit_return_zerocopy",
     "product_vpn_tun_submit_return", "tun_return_valid", "tun_owner_local_allowed",

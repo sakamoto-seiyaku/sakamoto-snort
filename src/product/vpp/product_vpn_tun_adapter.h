@@ -64,6 +64,9 @@ unsigned product_vpn_tun_acquire_return_bufs(
   vlib_main_t *vm, unsigned want, product_vpn_tun_return_buf_t *out);
 void product_vpn_tun_release_return_bufs(
   vlib_main_t *vm, const u32 *bis, unsigned count);
+/* Bound owner-thread VPP buffer-pool caches when owners free ingress buffers
+ * allocated on tun_io so N * 512 per-thread caches never starve bp->n_avail. */
+void product_vpn_tun_trim_owner_buffer_cache(vlib_main_t *vm);
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
   vlib_main_t *vm, struct product_packet_graph_vpn_batch *batch,
   u32 bi, u16 data_offset, u16 total,

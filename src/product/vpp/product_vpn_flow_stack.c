@@ -254,8 +254,10 @@ static void release_input_bufs(void *opaque, const uint32_t *handles, unsigned c
 {
   (void)opaque;
   if (!count) return;
+  vlib_main_t *vm = vlib_get_main();
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  vlib_buffer_free(vlib_get_main(), (u32 *)handles, count);
+  vlib_buffer_free(vm, (u32 *)handles, count);
+  product_vpn_tun_trim_owner_buffer_cache(vm);
 }
 
 static u8 direct_auth_enabled = 1;

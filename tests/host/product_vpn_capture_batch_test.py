@@ -996,7 +996,7 @@ int main(void) {
 pressure = "".join(function(name) for name in (
     "tun_origin", "tun_option", "tun_delete_read_file", "tun_primary_hint", "tun_credit_interrupt", "product_vpn_tun_primary_recovered",
     "tun_arm_admit", "tun_resume_reads",
-    "tun_pause_reads", "tun_release_credit", "tun_owner_local_allowed", "product_vpn_tun_return_freed"))
+    "tun_pause_reads", "tun_release_credit", "tun_owner_local_allowed", "product_vpn_tun_trim_owner_buffer_cache", "product_vpn_tun_return_freed"))
 for node in ("product_vpn_tun_buffer_retry_node", "product_vpn_tun_credit_node",
              "product_vpn_tun_primary_retry_node"):
     pressure += source[source.index(f"VLIB_NODE_FN({node})"):source.index(f"VLIB_REGISTER_NODE({node})")]
