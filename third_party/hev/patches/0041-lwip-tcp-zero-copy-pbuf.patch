@@ -7,18 +7,18 @@
 +#define TF_SEG_ZERO_COPY        (u8_t)0x20U /* Payload lives in caller-owned custom pbuf, not Direct ring */
    struct tcp_hdr *tcphdr;  /* the TCP header */
  };
- 
+
 --- a/third-part/lwip/src/include/lwip/tcp.h
 +++ b/third-part/lwip/src/include/lwip/tcp.h
 @@ -473,6 +473,8 @@
- 
+
  err_t            tcp_write   (struct tcp_pcb *pcb, const void *dataptr, u16_t len,
                                u8_t apiflags);
 +err_t            tcp_write_custom_pbuf(struct tcp_pcb *pcb, struct pbuf *p,
 +                                       u16_t len, u8_t apiflags);
- 
+
  void             tcp_setprio (struct tcp_pcb *pcb, u8_t prio);
- 
+
 --- a/third-part/lwip/src/core/tcp_in.c
 +++ b/third-part/lwip/src/core/tcp_in.c
 @@ -445,6 +445,7 @@
@@ -26,7 +26,7 @@
      hev_in_recv_flags = 0;
      hev_in_recv_acked = 0;
 +    hev_ctx->tcp_in_zc_acked = 0;
- 
+
      if (hev_in_flags & TCP_PSH) {
        p->flags |= PBUF_FLAG_PUSH;
 @@ -507,6 +508,7 @@
@@ -38,14 +38,14 @@
          if (tcp_input_delayed_close(hev_ctx, pcb)) {
            goto aborted;
 @@ -1161,6 +1163,9 @@
- 
+
      pcb->snd_queuelen = (u16_t)(pcb->snd_queuelen - clen);
      hev_in_recv_acked = (tcpwnd_size_t)(hev_in_recv_acked + next->len);
 +    if (next->flags & TF_SEG_ZERO_COPY) {
 +      hev_ctx->tcp_in_zc_acked = (tcpwnd_size_t)(hev_ctx->tcp_in_zc_acked + next->len);
 +    }
      tcp_seg_free(next);
- 
+
      LWIP_DEBUGF(TCP_QLEN_DEBUG, ("%"TCPWNDSIZE_F" (after freeing %s)\n",
 --- a/third-part/lwip/src/core/tcp_out.c
 +++ b/third-part/lwip/src/core/tcp_out.c
@@ -58,11 +58,11 @@
 +        !(last_unsent->flags & TF_SEG_ZERO_COPY)) {
        u16_t seglen = LWIP_MIN(space, len - pos);
        seg = last_unsent;
- 
+
 @@ -816,6 +817,110 @@
    return ERR_MEM;
  }
- 
+
 +static int tcp_output_segment_busy(const struct tcp_seg *seg);
 +
 +err_t
@@ -173,18 +173,18 @@
 @@ -861,6 +953,10 @@
      return ERR_OK;
    }
- 
+
 +  if (tcp_output_segment_busy(useg)) {
 +    return ERR_MEM;
 +  }
 +
    LWIP_ASSERT("split <= mss", split <= pcb->mss);
    LWIP_ASSERT("useg->len > 0", useg->len > 0);
- 
+
 @@ -1014,7 +1110,8 @@
      for (last_unsent = pcb->unsent; last_unsent->next != NULL;
           last_unsent = last_unsent->next);
- 
+
 -    if ((TCPH_FLAGS(last_unsent->tcphdr) & (TCP_SYN | TCP_FIN | TCP_RST)) == 0) {
 +    if ((TCPH_FLAGS(last_unsent->tcphdr) & (TCP_SYN | TCP_FIN | TCP_RST)) == 0 &&
 +        !tcp_output_segment_busy(last_unsent)) {
@@ -194,7 +194,7 @@
 @@ -1478,6 +1575,14 @@
      ++i;
  #endif /* TCP_CWND_DEBUG */
- 
+
 +    if (tcp_output_segment_busy(seg)) {
 +      if (pcb->flags & TF_ACK_NOW) {
 +        return tcp_send_empty_ack(pcb);
@@ -212,7 +212,7 @@
  {
 +  hev_lwip_context_t *hev_ctx = hev_lwip_context_current();
    LWIP_ASSERT("tcp_output_segment_busy: invalid seg", seg != NULL);
- 
+
    /* We only need to check the first pbuf here:
 @@ -1474,6 +1580,9 @@
      /* other reference found */

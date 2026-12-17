@@ -220,13 +220,13 @@
   },
   {
     "file": "0041-lwip-tcp-zero-copy-pbuf.patch",
-    "sha256": "7c96d850b06935e38c253241a3cbd3fe8bbafd2f73fe66b5dccb00f208c44cdc",
+    "sha256": "b8f28b214c4e01c65b301f6d6e9c9faa4f0711c4b38a4a16d5657a9607d30688",
     "purpose": "Add TF_SEG_ZERO_COPY, tcp_write_custom_pbuf, external busy-buffer guard, and exact ZC ACK accounting for Direct TCP zero-copy VPP buffers",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   },
   {
     "file": "0042-hev-tcp-direct-zerocopy.patch",
-    "sha256": "3381725e99fa58057dec5fd02be65b38164a0c9c5e75d4261dbee125d946b197",
+    "sha256": "60476bcbcf907c6d257e5957233d1049ee5c511c3a84a9703eb2c59331a11da0",
     "purpose": "Route Direct TCP bulk reads through owner-provided zero-copy VPP return buffers with lossless ring fallback and skip zero-length header pbufs on sendmsg",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }

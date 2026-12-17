@@ -43,10 +43,13 @@
      /* Callback rejection is one output-submission result. lwIP retains its
       * segment for retry; later VPP Policy DROP is not even reported here. */
      if (self->pcb && res != -2 &&
-@@ -332,6 +350,12 @@
+@@ -332,11 +350,18 @@
      (void)err;
 
      if (p) {
++        if (self->queue &&
++            (u32_t)self->queue->tot_len + p->tot_len > TCP_WND_MAX (pcb))
++            return ERR_MEM;
 +        while (p->len == 0 && p->next) {
 +            struct pbuf *next = p->next;
 +            p->next = NULL;
@@ -56,7 +59,12 @@
          if (!self->queue) {
              self->queue = p;
          } else {
-@@ -355,8 +379,17 @@
+-            if ((u32_t)self->queue->tot_len + p->tot_len > TCP_WND_MAX (pcb))
+-                return ERR_MEM;
+             pbuf_cat (self->queue, p);
+         }
+     } else {
+@@ -355,12 +380,27 @@
  {
      HevSocks5SessionTCP *self = arg;
      HevTask *task = self->data.task;
@@ -64,7 +72,7 @@
 -    hev_ring_buffer_read_release (self->buffer, len);
 +    hev_lwip_context_t *ctx = hev_lwip_context_current ();
 +    int full = (self->buffer->use_size == self->buffer->max_size) ||
-+               (!self->buffer->use_size && pcb->snd_buf == len);
++               (pcb->snd_buf == len);
 +    u16_t ring_part = len;
 +    if (ctx && ctx->tcp_in_zc_acked) {
 +        u32_t zc_part = LWIP_MIN ((u32_t)len, (u32_t)ctx->tcp_in_zc_acked);
@@ -73,6 +81,24 @@
 +    }
 +    if (ring_part)
 +        hev_ring_buffer_read_release (self->buffer, ring_part);
++    int still_full = tcp_read_full (self);
 
      if (self->direct && task && task->state == HEV_TASK_WAITING &&
          !self->queue && !self->pcb_eof && !self->direct_rx_eof &&
+         !self->direct_write_blocked) {
++        /* A ZC-only ACK while the Direct ring is still full cannot unlock
++         * another upstream read; keep the task parked until ring space frees. */
++        if (still_full && !self->buffer->rda_size &&
++            !self->direct_credit_blocked && !self->direct_peeked)
++            return ERR_OK;
+         /* Do not lose FIFO position to a pure ACK that cannot buy a
+          * single segment. The existing credit notification and fallback
+          * timer stay armed; input/FIN still have their own recv wake. */
+@@ -399,7 +439,7 @@
+         task->progress_ready = !self->queue && !self->pcb_eof &&
+             !self->direct_rx_eof && !self->direct_read_drained &&
+             !self->direct_read_blocked && !self->direct_write_blocked &&
+-            !self->direct_credit_blocked && pcb->snd_buf;
++            !self->direct_credit_blocked && !still_full;
+     hev_task_diagnostic_origin (self->data.task, HEV_TASK_WAKE_ACK);
+     hev_task_wakeup (self->data.task);

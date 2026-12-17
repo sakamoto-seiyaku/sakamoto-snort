@@ -534,8 +534,8 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
     u32 total_bufs = bp ? bp->n_buffers : 0U;
     u32 owners_n = active_owner_count();
     if (total_bufs >= 1024U && owners_n) {
-      u32 cap = (total_bufs * 5U) / (8U * owners_n);
-      if (cap > 320U) cap = 320U;
+      u32 cap = total_bufs / (2U * owners_n);
+      if (cap > 256U) cap = 256U;
       tcp_zc_owner_cap = cap;
     }
   }

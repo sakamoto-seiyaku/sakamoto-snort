@@ -394,6 +394,7 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
   if (mss_local <= optlen) return 0;
   size_t max_seg = (size_t)(mss_local - optlen);
   if (max_seg > mss) max_seg = mss;
+  if (max_seg < TCP_ZC_MIN_READ) return 0;
 
   size_t ring_room = self->buffer->max_size - self->buffer->use_size;
   size_t avail = budget;
@@ -491,7 +492,12 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
   if ((size_t)s < TCP_ZC_MIN_READ) {
     /* Small interactive response: copy into Direct ring so a 10 KiB VPP
      * buffer is not pinned for a sub-512B segment, then commit immediately. */
-    tcp_zc_copy_to_ring(self->buffer, (const uint8_t *)zc_iov[0].iov_base, (size_t)s);
+    size_t rem_copy = (size_t)s;
+    for (unsigned j = 0; j < iovc && rem_copy; ++j) {
+      size_t take = rem_copy < zc_iov[j].iov_len ? rem_copy : zc_iov[j].iov_len;
+      tcp_zc_copy_to_ring(self->buffer, (const uint8_t *)zc_iov[j].iov_base, take);
+      rem_copy -= take;
+    }
     tcp_zc_release_range(owner, bufs, 0, iovc);
     ++owner->stats.tcp_return_zc_fallbacks;
     hev_task_mutex_lock(self->mutex);
@@ -567,7 +573,11 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
       self->direct_deferred_bytes = chunk;
       ++owner->stats.tcp_return_zc_fallbacks;
       hev_task_mutex_unlock(self->mutex);
-      return err == ERR_MEM ? (self->direct_commits ? 2 : 1) : -2;
+      if (err != ERR_MEM) {
+        errno = EIO;
+        return -2;
+      }
+      return self->direct_commits ? 2 : 1;
     }
     ++owner->vpp_tx_borrowed;
     owner->stats.vpp_tx_borrowed = owner->vpp_tx_borrowed;
@@ -2164,9 +2174,11 @@ static void finish_direct(owner_session_t *session, int graceful)
 static int direct_graceful(HevSocks5SessionTCP *tcp)
 {
   /* tcp_shutdown can return OK with FIN allocation still pending. Keep
-   * the task (and its drain bound) until the fast timer queues that FIN. */
+   * the task (and its drain bound) until the fast timer queues that FIN
+   * and all in-flight Direct ring and zero-copy segments are ACKed. */
   return tcp->direct_tx_eof && tcp->direct_fin_sent && !tcp->queue &&
-         (!tcp->pcb || !(tcp->pcb->flags & TF_CLOSEPEND)) &&
+         (!tcp->pcb || (!(tcp->pcb->flags & TF_CLOSEPEND) &&
+                        tcp->pcb->snd_buf == TCP_SND_BUF)) &&
          !hev_ring_buffer_get_use_size(tcp->buffer);
 }
 
@@ -2174,7 +2186,8 @@ static void direct_stage(owner_session_t *s)
 {
   HevSocks5SessionTCP *tcp = s->tcp;
   if (tcp->direct_tx_eof && tcp->direct_fin_sent && !tcp->queue)
-    set_stage(s, tcp->buffer->use_size ? RING_ACK : RETIRING);
+    set_stage(s, (tcp->buffer->use_size ||
+                  (tcp->pcb && tcp->pcb->snd_buf < TCP_SND_BUF)) ? RING_ACK : RETIRING);
   else if (tcp->direct_rx_eof) set_stage(s, OUTER_EOF);
   else if (tcp->pcb_eof) set_stage(s, INNER_FIN);
   else set_stage(s, ESTAB);
@@ -2548,7 +2561,7 @@ acquire_socket:
      * receive before considering its subscription, even with POLLIN disabled.
      * Thus queued data never depends on a new socket edge after ACK release. */
     unsigned wanted = POLLERR;
-    if (!transport->direct_rx_eof &&
+    if (!transport->direct_rx_eof && pcb->snd_buf &&
         transport->buffer->use_size < transport->buffer->max_size) wanted |= POLLIN;
     if (!transport->direct_tx_eof && transport->queue) wanted |= POLLOUT;
     if (wanted != registered_events) {
@@ -3048,12 +3061,12 @@ static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
                             owner->config.retain_input_buf && owner->config.release_input_bufs &&
                             owner->config.rx_zc_borrow_cap)
         ? tcp_payload_header_len(l3, length) : 0;
-      if (tcp_hdr_len) {
+      size_t pay_len = tcp_hdr_len ? (length - tcp_hdr_len) : 0;
+      if (tcp_hdr_len && pay_len >= TCP_ZC_MIN_READ) {
         if (owner->vpp_rx_borrowed < owner->config.rx_zc_borrow_cap) {
           struct pbuf *hdr_pb = pbuf_alloc(PBUF_RAW, (u16_t)tcp_hdr_len, PBUF_RAM);
           tcp_rx_zc_pbuf_t *rx = hdr_pb ? mem_malloc(sizeof(*rx)) : NULL;
           if (hdr_pb && rx && owner->config.retain_input_buf(owner->config.opaque, handle)) {
-            size_t pay_len = length - tcp_hdr_len;
             memcpy(hdr_pb->payload, l3, tcp_hdr_len);
             rx->base.custom_free_function = tcp_rx_zc_pbuf_free;
             rx->owner = owner;

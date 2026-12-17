@@ -2518,8 +2518,9 @@ static void tcp_zc_drain_inflight(tcp_zc_fixture_t *z)
   z->tx_inflight_count = 0;
 }
 
-static void tcp_zc_inject(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
-                          const uint8_t *payload, size_t payload_len)
+static void tcp_zc_inject_ex(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
+                             uint32_t ack, uint16_t window, uint16_t mss_opt,
+                             const uint8_t *payload, size_t payload_len)
 {
   fixture_t *f = &z->f;
   uint32_t h = 64;
@@ -2550,11 +2551,11 @@ static void tcp_zc_inject(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
   }
   uint8_t *tcp = packet + ip_length;
   write16(tcp, 12345); write16(tcp + 2, f->port);
-  write32(tcp + 4, seq); write32(tcp + 8, f->receive_seq);
+  write32(tcp + 4, seq); write32(tcp + 8, ack);
   tcp[12] = (uint8_t)((tcp_header / 4) << 4);
   tcp[13] = flags;
-  write16(tcp + 14, 32768);
-  if (flags & 2) { tcp[20] = 2; tcp[21] = 4; write16(tcp + 22, CLIENT_MSS); }
+  write16(tcp + 14, window);
+  if (flags & 2) { tcp[20] = 2; tcp[21] = 4; write16(tcp + 22, mss_opt); }
   if (payload_len) memcpy(tcp + tcp_header, payload, payload_len);
   write16(tcp + 16, checksum(pseudo + sum(tcp, tcp_length)));
   hev_owner_facts_t facts = {.uid = 10001U, .availability = HEV_OWNER_UID_KNOWN};
@@ -2563,6 +2564,12 @@ static void tcp_zc_inject(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
   /* Simulate VPP graph freeing the original ingress ref (ref_count 2->1 if retained, 1->0 if not). */
   assert(z->rx_refs[h] >= 1);
   --z->rx_refs[h];
+}
+
+static void tcp_zc_inject(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
+                          const uint8_t *payload, size_t payload_len)
+{
+  tcp_zc_inject_ex(z, flags, seq, z->f.receive_seq, 32768, CLIENT_MSS, payload, payload_len);
 }
 
 /* Cut 10b: True VPP Zero-Copy Direct TCP (Return TX + Ingress RX + ref_count busy +
@@ -2615,14 +2622,29 @@ static void tcp_zerocopy_paths(int family)
   }
   assert(peer >= 0 && z->f.established && z->f.connects == 1);
 
-  /* Phase 2: Upload 32 KiB via Ingress TCP Zero-Copy and verify byte-exact receipt at peer. */
+  /* Phase 2a (P2-3): Small 64B upload (<512B) must skip Ingress RX ZC. */
+  uint8_t small_up[64], small_rx[64];
+  for (size_t i = 0; i < sizeof(small_up); ++i) small_up[i] = (uint8_t)(0x40U + i);
+  uint32_t seq = z->f.send_seq;
+  tcp_zc_inject(z, 0x18, seq, small_up, sizeof(small_up));
+  seq += (uint32_t)sizeof(small_up);
+  size_t small_got = 0;
+  for (int guard = 0; guard < 200 && small_got < sizeof(small_up); ++guard) {
+    tick(&z->f);
+    ssize_t n = recv(peer, small_rx + small_got, sizeof(small_up) - small_got, MSG_DONTWAIT);
+    if (n > 0) small_got += (size_t)n;
+    else usleep(500);
+  }
+  assert(small_got == sizeof(small_up) && !memcmp(small_up, small_rx, sizeof(small_up)));
+  assert(hev_owner_snapshot(z->f.owner).tcp_ingress_zc_packets == 0);
+
+  /* Phase 2b: Upload 32 KiB via Ingress TCP Zero-Copy and verify byte-exact receipt at peer. */
   const size_t up_total = 32768U;
   uint8_t *up_buf = malloc(up_total);
   uint8_t *peer_rx = malloc(up_total);
   assert(up_buf && peer_rx);
   for (size_t i = 0; i < up_total; ++i) up_buf[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
   size_t up_sent = 0, peer_got = 0;
-  uint32_t seq = z->f.send_seq;
   for (int guard = 0; guard < 1200 && (up_sent < up_total || peer_got < up_total); ++guard) {
     if (up_sent < up_total) {
       size_t chunk = up_total - up_sent;
@@ -2702,8 +2724,82 @@ static void tcp_zerocopy_paths(int family)
   for (unsigned i = 0; i < z->tx_inflight_count; ++i)
     assert(z->tx_refs[z->tx_inflight[i]] == 1);
   tcp_zc_drain_inflight(z);
-
   close(peer);
+
+  /* Phase 5 (P1-2): Graceful half-close with unacked ZC segments must NOT prematurely detach. */
+  z->f.established = 0; z->f.connects = 0; z->f.received = 0;
+  z->f.fins = 0; z->f.reset = 0; z->f.hold_ack = 0; z->f.ack_released = 0; z->f.held_acks = 0;
+  z->f.handshake_session = 0;
+  z->hold_inflight = 0;
+  tcp_zc_inject_ex(z, 2, 100000U, 0, 32768, CLIENT_MSS, NULL, 0);
+  int peer2 = -1;
+  for (int i = 0; i < 400 && (peer2 < 0 || !z->f.connects); ++i) {
+    tick(&z->f);
+    if (peer2 < 0) peer2 = accept(server, NULL, NULL);
+    if (peer2 < 0 || !z->f.connects) usleep(1000);
+  }
+  assert(peer2 >= 0 && z->f.established && z->f.connects == 1);
+  /* Client sends FIN -> tick so lwIP transitions ESTABLISHED -> CLOSE_WAIT (direct_tx_eof = 1). */
+  tcp_zc_inject_ex(z, 0x11, z->f.send_seq, z->f.receive_seq, 32768, CLIENT_MSS, NULL, 0);
+  z->f.send_seq += 1;
+  for (int i = 0; i < 10; ++i) tick(&z->f);
+  /* Hold ACKs while server writes 16 KiB ZC + EOF (CLOSE_WAIT -> LAST_ACK). */
+  z->f.hold_ack = 1;
+  uint8_t hc_buf[16384];
+  for (size_t i = 0; i < sizeof(hc_buf); ++i) hc_buf[i] = data_byte(&z->f, (unsigned)i);
+  assert(send(peer2, hc_buf, sizeof(hc_buf), MSG_NOSIGNAL) == (ssize_t)sizeof(hc_buf));
+  assert(shutdown(peer2, SHUT_WR) == 0);
+  for (int guard = 0; guard < 300 && !z->f.fins; ++guard) {
+    tick(&z->f);
+    if (!z->f.fins) usleep(1000);
+  }
+  assert(z->f.received == sizeof(hc_buf) && z->f.fins == 1);
+  /* Unacked ZC payload keeps session live and prevents premature retire_tcp(). */
+  hev_owner_snapshot_t hc_unacked = hev_owner_snapshot(z->f.owner);
+  assert(hc_unacked.sessions_live == 1 && hc_unacked.vpp_tx_borrowed > 0);
+  /* Acknowledge all 16 KiB + FIN -> now graceful detach releases ZC buffers cleanly. */
+  z->f.hold_ack = 0;
+  tcp_zc_inject_ex(z, 0x10, z->f.send_seq, z->f.receive_seq, 32768, CLIENT_MSS, NULL, 0);
+  for (int guard = 0; guard < 200 && hev_owner_snapshot(z->f.owner).sessions_live; ++guard) {
+    tick(&z->f);
+    usleep(1000);
+  }
+  hev_owner_snapshot_t hc_acked = hev_owner_snapshot(z->f.owner);
+  /* Only the 2 permanent listening PCBs (IPv4 + IPv6) remain; 0 active/closing PCBs. */
+  assert(hc_acked.sessions_live == 0 && hc_acked.vpp_tx_borrowed == 0 &&
+         hc_acked.pcbs == post_rst.pcbs);
+  close(peer2);
+
+  /* Phase 6 (P0-1): Small peer MSS (384) & window (768) < 512B must never corrupt multi-iovec reads. */
+  for (unsigned i = 0; i < 32; ++i) memset(z->tx_pool[i], 0xA5, sizeof(z->tx_pool[i]));
+  z->f.established = 0; z->f.connects = 0; z->f.received = 0;
+  z->f.fins = 0; z->f.reset = 0; z->f.hold_ack = 0; z->f.ack_released = 0; z->f.held_acks = 0;
+  z->f.handshake_session = 0;
+  tcp_zc_inject_ex(z, 2, 100000U, 0, 768, 384, NULL, 0);
+  int peer3 = -1;
+  for (int i = 0; i < 400 && (peer3 < 0 || !z->f.connects); ++i) {
+    tick(&z->f);
+    if (peer3 < 0) peer3 = accept(server, NULL, NULL);
+    if (peer3 < 0 || !z->f.connects) usleep(1000);
+  }
+  assert(peer3 >= 0 && z->f.established && z->f.connects == 1);
+  uint8_t small_mss_buf[450];
+  for (size_t i = 0; i < sizeof(small_mss_buf); ++i) small_mss_buf[i] = data_byte(&z->f, (unsigned)i);
+  assert(send(peer3, small_mss_buf, sizeof(small_mss_buf), MSG_NOSIGNAL) == (ssize_t)sizeof(small_mss_buf));
+  for (int guard = 0; guard < 400 && z->f.received < sizeof(small_mss_buf); ++guard) {
+    tick(&z->f);
+    if (z->f.received < sizeof(small_mss_buf)) usleep(1000);
+  }
+  /* consume() validates every byte against data_byte() -> any 0xA5 stale leak aborts immediately! */
+  assert(z->f.received == sizeof(small_mss_buf));
+  assert(hev_owner_snapshot(z->f.owner).vpp_tx_borrowed == 0);
+  tcp_zc_inject_ex(z, 0x04, z->f.send_seq, z->f.receive_seq, 768, 384, NULL, 0);
+  for (int guard = 0; guard < 100 && hev_owner_snapshot(z->f.owner).sessions_live; ++guard) {
+    tick(&z->f);
+    usleep(1000);
+  }
+  close(peer3);
+
   close(server);
   hev_owner_quiesce(z->f.owner);
   for (int i = 0; i < 400 && !hev_owner_step(z->f.owner, 16, 10000).stopped; ++i) {
