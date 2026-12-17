@@ -227,6 +227,18 @@ static inline uint64_t owner_now_ms(hev_owner_t *owner)
   return owner_now_ns(owner) / 1000000ULL;
 }
 
+static inline uint64_t owner_refresh_now_ns(hev_owner_t *owner)
+{
+  uint64_t ns = now_ns();
+  if (owner->entered) owner->step_now_ns = ns;
+  return ns;
+}
+
+static inline uint64_t owner_refresh_now_ms(hev_owner_t *owner)
+{
+  return owner_refresh_now_ns(owner) / 1000000ULL;
+}
+
 typedef struct {
   struct pbuf_custom base;
   int freed;
@@ -717,7 +729,7 @@ static int tcp_pool_pop(hev_owner_t *owner, int family, hev_owner_binding_t *bin
     return -1;
   unsigned fam = family == AF_INET6 ? 1U : 0U;
   tcp_pool_family_t *pool = &owner->tcp_pool[fam];
-  uint64_t now = owner_now_ms(owner);
+  uint64_t now = owner_refresh_now_ms(owner);
   int best_idx = -1;
   uint64_t best_dl = UINT64_MAX;
   int family_idle = pool->last_use_ms && now >= pool->last_use_ms + HEV_OWNER_POOL_IDLE_MS;
@@ -784,7 +796,7 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
     return;
   unsigned fam = family == AF_INET6 ? 1U : 0U;
   tcp_pool_family_t *pool = &owner->tcp_pool[fam];
-  uint64_t now = owner_now_ms(owner);
+  uint64_t now = owner_refresh_now_ms(owner);
   if (pool->refill_backoff_until_ms && now < pool->refill_backoff_until_ms)
     return;
   pool->last_use_ms = now;
@@ -886,7 +898,7 @@ static int tcp_pool_broker_complete(hev_owner_t *owner, uint64_t id,
     for (unsigned i = 0; i < owner->tcp_pool_cap; ++i) {
       tcp_pool_slot_t *slot = &pool->slots[i];
       if (slot->state != 1 || slot->broker_id != id) continue;
-      uint64_t now = now_ms();
+      uint64_t now = owner_refresh_now_ms(owner);
       if (error != 0 || now >= slot->deadline_ms) {
         if (error == 0 && now >= slot->deadline_ms)
           ++owner->stats.tcp_pool_expired;
@@ -997,7 +1009,7 @@ static void begin_broker(owner_session_t *s)
   hev_owner_t *owner = s->owner;
   set_stage(s, BROKER_PENDING);
   s->broker_state = 1;
-  s->deadline = owner_now_ms(owner) + owner->config.broker_timeout_ms;
+  s->deadline = owner_refresh_now_ms(owner) + owner->config.broker_timeout_ms;
   ++owner->stats.broker_requested;
   if (++owner->stats.broker_pending > owner->stats.broker_peak)
     owner->stats.broker_peak = owner->stats.broker_pending;
@@ -1183,13 +1195,15 @@ udp_acquire_socket:
       failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
       goto finished;
     }
+    owner->step_now_ns = 0;
     while (owner->stats.running && !session->closing && session->broker_state == 1) {
-      uint64_t now = now_ms();
+      uint64_t now = owner_now_ms(owner);
       if (now >= session->deadline) {
         failure(owner, HEV_OWNER_FAULT_BROKER_TIMEOUT, session->id, ETIMEDOUT);
         goto finished;
       }
       hev_task_sleep((unsigned int)(session->deadline - now));
+      owner->step_now_ns = 0;
     }
     if (!owner->stats.running || session->closing || session->broker_state != 2)
       goto finished;
@@ -1255,7 +1269,7 @@ udp_acquire_socket:
     struct pollfd fd = {transport->base.fd, POLLIN, 0};
     if (session->fast.waiting_write) fd.events |= POLLOUT;
     if (poll(&fd, 1, 0) < 0) {
-      if (errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); continue; }
+      if (errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); owner->step_now_ns = 0; continue; }
       goto socket_error;
     }
     if (fd.revents & POLLNVAL) { errno = EBADF; goto socket_error; }
@@ -1291,13 +1305,16 @@ udp_acquire_socket:
       received = udp_receive(session, capacity);
       owner->output_session = NULL;
       if (received < 0) goto socket_error;
-      if (!received && errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); continue; }
+      if (!received && errno == EINTR) { hev_task_yield(HEV_TASK_YIELD); owner->step_now_ns = 0; continue; }
       if (received) session->deadline = now + owner->config.udp_idle_timeout_ms;
     }
-    if (received || (transport->frames && !session->fast.count && !session->fast.waiting_write))
+    if (received || (transport->frames && !session->fast.count && !session->fast.waiting_write)) {
       hev_task_yield(HEV_TASK_YIELD);
-    else if (now < session->deadline)
+      owner->step_now_ns = 0;
+    } else if (now < session->deadline) {
       hev_task_sleep((unsigned int)(session->deadline - now));
+      owner->step_now_ns = 0;
+    }
   }
   goto finished;
 socket_error:
@@ -1912,6 +1929,7 @@ acquire_socket:
         failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
         goto finished;
       }
+      owner->step_now_ns = 0;
       if (session->pcb && session->pcb->local_port != 53)
         tcp_pool_refill(owner, family);
       while (owner->stats.running && !session->closing && session->broker_state == 1) {
@@ -1921,6 +1939,7 @@ acquire_socket:
           goto finished;
         }
         hev_task_sleep((unsigned)(session->deadline - now));
+        owner->step_now_ns = 0;
       }
       if (!owner->stats.running || session->closing || session->broker_state != 2)
         goto finished;
@@ -1941,7 +1960,8 @@ acquire_socket:
                                           (struct sockaddr *)&destination,
                                           destination_length);
   int connect_error = connected ? errno : 0;
-  uint64_t elapsed_us = (now_ns() - connect_start) / 1000;
+  uint64_t connect_end = owner_refresh_now_ns(owner);
+  uint64_t elapsed_us = (connect_end - connect_start) / 1000;
   ++owner->stats.tcp_connect_calls;
   owner->stats.tcp_connect_total_us += elapsed_us;
   if (elapsed_us > owner->stats.tcp_connect_max_us) owner->stats.tcp_connect_max_us = elapsed_us;
@@ -2016,6 +2036,7 @@ acquire_socket:
         goto finished;
       }
       hev_task_sleep((unsigned)(session->deadline - now));
+      owner->step_now_ns = 0;
       if (!owner->stats.running || session->closing) goto finished;
       if (!(session->task->io_events & (POLLOUT | POLLERR | POLLHUP))) {
         /* Fallback poll only if woken without a reactor event (e.g. spurious wake). */
@@ -2023,6 +2044,10 @@ acquire_socket:
         int ready = poll(&descriptor, 1, 0);
         if (ready < 0 && errno != EINTR) {
           connect_failure(session, errno);
+          goto finished;
+        }
+        if (ready > 0 && (descriptor.revents & POLLNVAL)) {
+          connect_failure(session, EBADF);
           goto finished;
         }
         if (ready > 0 && descriptor.revents)
@@ -2685,7 +2710,7 @@ int hev_owner_broker_result(hev_owner_t *owner, uint64_t generation,
     } else {
       owner_session_t *s = find_session(owner, id);
       if (s && !s->closing && s->broker_state == 1) {
-        uint64_t now = now_ms();
+        uint64_t now = owner_refresh_now_ms(owner);
         if (now >= s->deadline) {
           failure(owner, HEV_OWNER_FAULT_BROKER_TIMEOUT, s->id, ETIMEDOUT);
           close_session(s, "broker_timeout");

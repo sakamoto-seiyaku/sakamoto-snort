@@ -14,5 +14,5 @@
 +            !self->direct_peeked && self->direct_read_drained && !task->io_events)
 +            return ERR_OK;
      }
- 
+
      if (task && task->diagnostic_enabled && task->state == HEV_TASK_WAITING) {

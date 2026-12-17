@@ -2136,6 +2136,179 @@ static void pure_ack_and_short_eof_coalesce(int family)
   printf("TCP%d Cut8b pure-ACK stack pbuf (0 pool allocs) + short-read EOF coalesce (0 idle continue) PASS\n", family);
 }
 
+typedef struct {
+  fixture_t f;
+  unsigned calls;
+  uint64_t third_id;
+} step_clock_ctx_t;
+
+static hev_owner_output_result_t step_clock_output(void *opaque,
+  const hev_owner_span_t *spans, unsigned count, size_t total,
+  const hev_owner_facts_t *facts, uint64_t generation, uint64_t session)
+{
+  step_clock_ctx_t *ctx = opaque;
+  (void)session;
+  assert(generation == ctx->f.generation && spans && count && total && facts);
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static int multi_quantum_broker(void *opaque, uint64_t generation, uint64_t session, int fd)
+{
+  step_clock_ctx_t *ctx = opaque;
+  assert(generation == ctx->f.generation && fd >= 0);
+  ++ctx->calls;
+  if (ctx->calls == 2) {
+    /* Spend 20 ms (> broker_timeout_ms=12) inside Quantum 2 so:
+     * (1) Task 1's 12 ms sleep expires before this single hev_owner_step()
+     *     returns (testing step_now_ns invalidation after hev_task_sleep()),
+     * (2) Task 3's begin_broker() runs at T0+20ms and must NOT inherit T0. */
+    usleep(20000);
+  } else if (ctx->calls == 3) {
+    ctx->third_id = session;
+  }
+  return 0;
+}
+
+/* Cut 9a-fix2 (P1-1 + P2-3): verify multi-quantum hev_task_sleep() expiry inside
+ * a single hev_owner_step() refreshes step_now_ns and keeps broker deadlines skew-free. */
+static void step_clock_refresh_on_sleep_expiry(void)
+{
+  uint16_t port = 0;
+  int server = endpoint(4, &port);
+  step_clock_ctx_t ctx = {0};
+  ctx.f.family = 4;
+  ctx.f.generation = 27100;
+  ctx.f.port = port;
+  ctx.f.fd = -1;
+  hev_owner_config_t c = {
+    .generation = ctx.f.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 16, .max_input_packets = 64, .max_pbufs = 128,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 12,
+    .opaque = &ctx, .output = step_clock_output, .broker = multi_quantum_broker, .trace = trace,
+  };
+  ctx.f.owner = hev_owner_create(&c);
+  assert(ctx.f.owner);
+  assert(inject_port(&ctx.f, 12346, 2, 100000U, 0, 0) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(inject_port(&ctx.f, 12347, 2, 200000U, 0, 0) == HEV_OWNER_INPUT_ACCEPTED);
+  assert(inject_port(&ctx.f, 12348, 2, 300000U, 0, 0) == HEV_OWNER_INPUT_ACCEPTED);
+  /* One single hev_owner_step() with generous wall budget (80 ms):
+   * Task 1 sleeps 12 ms -> Task 2 burns 20 ms -> Task 3 begins broker at T0+20 ->
+   * Task 1 wakes inside THIS SAME step and MUST fire BROKER_TIMEOUT immediately
+   * without re-sleeping, while Task 3's fresh deadline (T0+32) stays valid! */
+  (void)hev_owner_step(ctx.f.owner, 64, 80000);
+  hev_owner_snapshot_t s = hev_owner_snapshot(ctx.f.owner);
+  assert(ctx.calls == 3 && ctx.third_id != 0);
+  assert(s.broker_requested == 3);
+  assert(s.faults[HEV_OWNER_FAULT_BROKER_TIMEOUT] == 2);
+  uint64_t timeouts_before = s.faults[HEV_OWNER_FAULT_BROKER_TIMEOUT];
+  hev_owner_binding_t binding = {50, 3, 1};
+  assert(hev_owner_broker_result(ctx.f.owner, ctx.f.generation, ctx.third_id, 0, &binding) == 0);
+  hev_owner_snapshot_t s_after = hev_owner_snapshot(ctx.f.owner);
+  assert(s_after.faults[HEV_OWNER_FAULT_BROKER_TIMEOUT] == timeouts_before);
+  assert(s_after.broker_pending == 0);
+  close(server);
+  hev_owner_quiesce(ctx.f.owner);
+  for (int i = 0; i < 400 && !hev_owner_step(ctx.f.owner, 16, 10000).stopped; ++i)
+    usleep(1000);
+  hev_owner_snapshot_t end = hev_owner_snapshot(ctx.f.owner);
+  assert(end.stopped && !end.pcbs && !end.sockets && end.pool_allocations == end.pool_frees);
+  assert(!hev_owner_destroy(ctx.f.owner));
+  printf("TCP4 Cut9a-fix2 multi-quantum sleep-expiry clock refresh & skew-free broker PASS\n");
+}
+
+static int deferred_broker(void *opaque, uint64_t generation, uint64_t session, int fd)
+{
+  fixture_t *f = opaque;
+  assert(generation == f->generation && fd >= 0);
+  f->broker_session = session;
+  f->broker_pending = 1;
+  f->fd = fd;
+  return 0;
+}
+
+static void flush_deferred_broker(fixture_t *f)
+{
+  if (!f->broker_pending) return;
+  f->broker_pending = 0;
+  hev_owner_binding_t binding = {(uint64_t)(50 + f->index), (uint32_t)(3 + f->index), 1};
+  assert(hev_owner_broker_result(f->owner, f->generation, f->broker_session, 0, &binding) == 0);
+}
+
+/* Cut 9a-fix2 (P2-2 + P2-3): exercise EINPROGRESS reactor connect completion,
+ * ECONNREFUSED SO_ERROR handling, and spurious-wake fallback poll(0). */
+static void einprogress_reactor_connect_paths(void)
+{
+  /* (A) Closed port: real EINPROGRESS -> reactor POLLERR|POLLHUP -> SO_ERROR ECONNREFUSED. */
+  uint16_t closed_port = 0;
+  int tmp = endpoint(4, &closed_port);
+  close(tmp);
+  fixture_t fr = {0};
+  fr.family = 4; fr.generation = 27200; fr.port = closed_port; fr.fd = -1; fr.refusal = 1;
+  hev_owner_config_t cr = {
+    .generation = fr.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 16, .max_input_packets = 64, .max_pbufs = 128,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 5000,
+    .opaque = &fr, .output = output, .broker = deferred_broker, .trace = trace,
+  };
+  fr.owner = hev_owner_create(&cr);
+  assert(fr.owner);
+  inject(&fr, 2, 100000U, 0, 0);
+  for (int i = 0; i < 400 && !fr.connect_failed; ++i) {
+    (void)hev_owner_step(fr.owner, 16, 10000);
+    flush_deferred_broker(&fr);
+    consume(&fr);
+    if (!fr.connect_failed) usleep(1000);
+  }
+  hev_owner_snapshot_t sr = hev_owner_snapshot(fr.owner);
+  assert(fr.connect_failed == 1);
+  assert(sr.tcp_connect_calls == 1);
+  assert(sr.faults[HEV_OWNER_FAULT_CONNECT_REFUSED] == 1);
+  hev_owner_quiesce(fr.owner);
+  for (int i = 0; i < 400 && !hev_owner_step(fr.owner, 16, 10000).stopped; ++i) {
+    consume(&fr);
+    usleep(1000);
+  }
+  assert(!hev_owner_destroy(fr.owner));
+
+  /* (B) Live listener with duplicate ACK injection (spurious wake safety) + completion. */
+  uint16_t live_port = 0;
+  int server = endpoint(4, &live_port);
+  fixture_t fl = {0};
+  fl.family = 4; fl.generation = 27201; fl.port = live_port; fl.fd = -1;
+  hev_owner_config_t cl = {
+    .generation = fl.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 16, .max_input_packets = 64, .max_pbufs = 128,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 5000,
+    .opaque = &fl, .output = output, .broker = deferred_broker, .trace = trace,
+  };
+  fl.owner = hev_owner_create(&cl);
+  assert(fl.owner);
+  inject(&fl, 2, 100000U, 0, 0);
+  int peer = -1;
+  for (int i = 0; i < 400 && (peer < 0 || !fl.connects); ++i) {
+    (void)hev_owner_step(fl.owner, 16, 10000);
+    flush_deferred_broker(&fl);
+    consume(&fl);
+    if (fl.established && !fl.connects) inject(&fl, 16, fl.send_seq, 0, 0);
+    if (peer < 0) peer = accept(server, NULL, NULL);
+    if (peer < 0 || !fl.connects) usleep(1000);
+  }
+  hev_owner_snapshot_t sl = hev_owner_snapshot(fl.owner);
+  assert(peer >= 0 && fl.connects == 1 && sl.tcp_connect_calls == 1 && !sl.fault_count);
+  close(peer);
+  close(server);
+  hev_owner_quiesce(fl.owner);
+  for (int i = 0; i < 400 && !hev_owner_step(fl.owner, 16, 10000).stopped; ++i) {
+    consume(&fl);
+    usleep(1000);
+  }
+  assert(!hev_owner_destroy(fl.owner));
+  printf("TCP4 Cut9a-fix2 EINPROGRESS reactor connect (refused + live completion) PASS\n");
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2453,6 +2626,8 @@ int main(int argc, char **argv)
     tcp_socket_pool_lifecycle(6);
     pure_ack_and_short_eof_coalesce(4);
     pure_ack_and_short_eof_coalesce(6);
+    step_clock_refresh_on_sleep_expiry();
+    einprogress_reactor_connect_paths();
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :
