@@ -35,6 +35,27 @@ typedef void (*product_vpn_flow_stack_trace_fn)(void *opaque, const char *event,
   int result, unsigned kind);
 
 typedef struct {
+  uint32_t handle;
+  uint8_t *base;
+  uint16_t headroom;
+  uint16_t max_payload;
+} product_vpn_flow_stack_return_buf_t;
+
+typedef unsigned (*product_vpn_flow_stack_acquire_return_bufs_fn)(
+  void *opaque, unsigned want, product_vpn_flow_stack_return_buf_t *out);
+typedef void (*product_vpn_flow_stack_release_return_bufs_fn)(
+  void *opaque, const uint32_t *handles, unsigned count);
+typedef product_vpn_flow_stack_output_result_t (*product_vpn_flow_stack_output_zerocopy_fn)(
+  void *opaque, uint32_t handle, uint16_t data_offset, uint16_t total,
+  const product_platform_packet_facts_t *platform,
+  uint64_t generation, uint64_t serial, uint64_t underlay_epoch,
+  uint64_t flow_incarnation, uint64_t transport_session);
+typedef int (*product_vpn_flow_stack_retain_input_buf_fn)(
+  void *opaque, uint32_t handle);
+typedef void (*product_vpn_flow_stack_release_input_bufs_fn)(
+  void *opaque, const uint32_t *handles, unsigned count);
+
+typedef struct {
   uint64_t generation;
   uint32_t owner_index, max_sessions, max_pcbs, max_sockets, max_input_packets, max_pbufs;
   uint32_t max_packet_bytes, task_stack_bytes, broker_timeout_ms, idle_timeout_ms;
@@ -43,9 +64,15 @@ typedef struct {
   uint32_t udp_segment, reactor_hint;
   uint32_t tcp_socket_pool_size;
   uint32_t tcp_rcvbuf_bytes;
+  uint32_t rx_zc_borrow_cap;
   uint32_t *pressure_active;
   uint32_t (*return_available)(uint32_t owner, uint64_t generation);
   product_vpn_flow_stack_output_fn output;
+  product_vpn_flow_stack_acquire_return_bufs_fn acquire_return_bufs;
+  product_vpn_flow_stack_release_return_bufs_fn release_return_bufs;
+  product_vpn_flow_stack_output_zerocopy_fn output_zerocopy;
+  product_vpn_flow_stack_retain_input_buf_fn retain_input_buf;
+  product_vpn_flow_stack_release_input_bufs_fn release_input_bufs;
   product_vpn_flow_stack_broker_fn broker;
   product_vpn_flow_stack_broker_batch_fn broker_batch;
   product_vpn_flow_stack_direct_bound_fn direct_bound;
@@ -62,6 +89,10 @@ typedef struct {
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_local_udp(
   product_vpn_flow_stack_t *, const uint8_t *, size_t, const product_platform_packet_facts_t *,
   uint64_t generation, uint64_t incarnation, int local, product_vpn_flow_stack_transport_t *);
+product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_zerocopy_context(
+  product_vpn_flow_stack_t *, const uint8_t *, size_t, uint32_t handle, int has_handle,
+  const product_platform_packet_facts_t *, uint64_t generation,
+  uint64_t incarnation, product_vpn_flow_stack_transport_t *);
 uint64_t product_vpn_flow_stack_local_udp_reservation(const product_vpn_flow_stack_t *);
 int product_vpn_flow_stack_local_udp_reply_context(product_vpn_flow_stack_t *, uint64_t generation,
   uint64_t session, const uint8_t *, size_t, const product_vpn_flow_stack_transport_t *);

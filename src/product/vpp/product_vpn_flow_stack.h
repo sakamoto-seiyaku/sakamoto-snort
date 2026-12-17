@@ -144,6 +144,9 @@ typedef struct {
   uint64_t direct_underlay_epoch;
   uint32_t direct_auth_mode, direct_auth_latched_fallback;
   uint64_t ring_pool_hits, ring_pool_misses;
+  uint64_t udp_return_zc_packets, udp_return_zc_bytes, udp_return_zc_fallbacks;
+  uint64_t udp_ingress_zc_packets, udp_ingress_zc_bytes, udp_ingress_zc_fallbacks;
+  uint32_t vpp_rx_borrowed, vpp_rx_borrowed_peak;
 } product_vpn_flow_stack_snapshot_t;
 
 /* Cross-worker hint only. Never reserves capacity or gates control traffic. */

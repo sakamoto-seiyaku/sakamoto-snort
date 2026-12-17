@@ -334,10 +334,16 @@ dependencies += tun_header[watermark:tun_header.index("\n}", watermark)+2] + "\n
 adapter = (PRODUCT / "product_vpn_tun_adapter.c").read_text()
 dependencies += r'''
 #define TUN_PENDING PRODUCT_VPN_PENDING_CAPACITY
+#define TUN_PAUSE_PENDING_FULL 1
+#define TUN_PAUSE_NATIVE_BUFFER 2
+#define TUN_RESUME_ORIGINAL 0
+#define TUN_RESUME_RETURN 1
 #define TUN_RESUME_CREDIT 3
 typedef struct tun_lane_s {
   u64 primary_waiting;
   u32 origin_worker;
+  u32 read_paused;
+  u32 local_release_wake;
   product_vpn_admit_hold_t hold;
   product_vpn_pending_slots_t capture;
 } tun_lane_t;
@@ -347,6 +353,7 @@ static struct {
   tun_lane_t lanes[1];
 } tun;
 static tun_lane_t *tun_origin(vlib_main_t *main) { assert(main); return &tun.lanes[0]; }
+static u32 tun_drain_local_releases(tun_lane_t *lane) { assert(lane); return 0; }
 static void tun_resume_reads(vlib_main_t *main, unsigned reason) {
   assert(main && reason == TUN_RESUME_CREDIT);
 }

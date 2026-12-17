@@ -2866,7 +2866,7 @@ VLIB_NODE_FN(product_vpn_egress_node)
         product_vpn_flow_stack_driver_enabled()) {
       attempted = 1;
       product_vpn_flow_stack_input_result_t result = product_vpn_flow_stack_driver_input(
-        vm, &returns, vlib_buffer_get_current(buffer), buffer->current_length,
+        vm, &returns, from[i], vlib_buffer_get_current(buffer), buffer->current_length,
         &lease.platform, metadata.generation,
         product_vpn_tun_product_mode() ? product_flow_entry_current_incarnation(
           product_packet_graph_main.flow_pools[vlib_get_worker_index(vm->thread_index)],
@@ -3329,7 +3329,10 @@ VLIB_NODE_FN (product_packet_terminal_node)
         (vm->thread_index == vlib_get_worker_thread_index (completion.obligation.origin_worker)
          || ((completion.flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
              node->node_index == product_packet_terminal_node.index &&
-             product_vpn_tun_local_return (vm, buffer_index, &completion)))
+             product_vpn_tun_local_return (vm, buffer_index, &completion))
+         || (!(completion.flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
+             node->node_index == product_packet_terminal_node.index &&
+             product_vpn_tun_local_ingress (vm, buffer_index, &completion)))
         && !product_vpn_tun_return_held (vm, &completion);
       if (local_origin && PREDICT_TRUE (!(completion.flags & PRODUCT_COMPLETION_TRACE)))
         {
@@ -3567,7 +3570,10 @@ VLIB_NODE_FN (product_packet_terminal_node)
         (vm->thread_index == vlib_get_worker_thread_index (completion.obligation.origin_worker)
          || ((completion.flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
              node->node_index == product_packet_terminal_node.index &&
-             product_vpn_tun_local_return (vm, buffer_index, &completion)))
+             product_vpn_tun_local_return (vm, buffer_index, &completion))
+         || (!(completion.flags & PRODUCT_COMPLETION_FLOW_STACK_RETURN) &&
+             node->node_index == product_packet_terminal_node.index &&
+             product_vpn_tun_local_ingress (vm, buffer_index, &completion)))
         && !product_vpn_tun_return_held (vm, &completion);
       if (local_origin && PREDICT_TRUE (!(completion.flags & PRODUCT_COMPLETION_TRACE)))
         {

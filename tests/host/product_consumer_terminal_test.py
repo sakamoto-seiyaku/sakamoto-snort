@@ -194,6 +194,7 @@ static const char *product_packet_evidence_source(const product_packet_lease_t *
 static void product_fragment_terminal(vlib_main_t *vm, vlib_node_runtime_t *n, u32 bi,
   const void *m, const void *l) { (void)vm;(void)n;(void)bi;(void)m;(void)l; assert(!"unexpected fragment"); }
 static int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi, const void *c) { (void)vm;(void)bi;(void)c; return 0; }
+static int product_vpn_tun_local_ingress(vlib_main_t *vm, u32 bi, const void *c) { (void)vm;(void)bi;(void)c; return 0; }
 static int product_vpn_tun_return_held(vlib_main_t *vm, const void *c) { (void)vm;(void)c; return 0; }
 static u32 remote_comp_calls;
 static void product_terminal_completion(vlib_main_t *vm, vlib_node_runtime_t *n, u32 bi, const void *c) {

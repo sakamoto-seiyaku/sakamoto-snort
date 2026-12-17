@@ -123,12 +123,20 @@ typedef struct {
 } tcp_pool_family_t;
 
 typedef struct {
+  uint16_t next, length;
+  uint8_t is_zc;
+  uint8_t pad;
+  uint32_t zc_handle;
+  const uint8_t *zc_data;
+} udp_fast_slot_t;
+
+typedef struct {
   owner_session_t *index[UDP_BUCKETS], *ready, **ready_tail;
   uint8_t (*payload)[UDP_BYTES];
   unsigned ready_packets;
   int scheduler_first;
   uint16_t free_slots[UDP_BLOCKS];
-  struct { uint16_t next, length; } slots[UDP_BLOCKS];
+  udp_fast_slot_t slots[UDP_BLOCKS];
 } udp_fast_t;
 
 struct hev_owner {
@@ -160,6 +168,7 @@ struct hev_owner {
   uint64_t session_serial, event_serial, output_serial, next_tcp_timer;
   uint64_t pool_serial;
   uint32_t tcp_pool_cap;
+  uint32_t vpp_rx_borrowed;
   tcp_pool_family_t tcp_pool[2]; /* 0=AF_INET, 1=AF_INET6 */
   uint32_t direct_auth_mode;
   uint32_t direct_network_context;
@@ -2483,6 +2492,10 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
       config->tcp_socket_pool_size > HEV_OWNER_TCP_POOL_MAX ||
       (config->tcp_rcvbuf_bytes &&
        (config->tcp_rcvbuf_bytes < 16384U || config->tcp_rcvbuf_bytes > 4194304U)) ||
+      ((config->acquire_return_bufs || config->release_return_bufs || config->output_zerocopy) &&
+       (!config->acquire_return_bufs || !config->release_return_bufs || !config->output_zerocopy)) ||
+      ((config->retain_input_buf || config->release_input_bufs) &&
+       (!config->retain_input_buf || !config->release_input_bufs)) ||
       !config->udp_idle_timeout_ms || !config->output || !config->broker)
     return NULL;
   hev_owner_t *owner = calloc(1, sizeof(*owner));
@@ -2619,9 +2632,10 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   return owner;
 }
 
-hev_owner_input_result_t hev_owner_input_copy_context(hev_owner_t *owner,
-    const uint8_t *l3, size_t length, const hev_owner_facts_t *facts,
-    uint64_t generation, hev_owner_input_context_t *context)
+static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
+    const uint8_t *l3, size_t length, uint32_t handle, int has_handle,
+    const hev_owner_facts_t *facts, uint64_t generation,
+    hev_owner_input_context_t *context)
 {
   if (context) memset(context, 0, sizeof(*context));
   owner_scope_t scope;
@@ -2642,7 +2656,7 @@ hev_owner_input_result_t hev_owner_input_copy_context(hev_owner_t *owner,
 #endif
               )) {
     owner->input_result = HEV_OWNER_INPUT_UNSUPPORTED;
-  } else if (!udp_fast_input(owner, l3, length, facts)) {
+  } else if (!udp_fast_input(owner, l3, length, handle, has_handle, facts)) {
     owner->input_facts = *facts;
     if (is_pure_tcp_ack(l3, length)) {
       _Alignas(8) uint8_t fast_buf[128];
@@ -2697,11 +2711,26 @@ hev_owner_input_result_t hev_owner_input_copy_context(hev_owner_t *owner,
   return result;
 }
 
+hev_owner_input_result_t hev_owner_input_copy_context(hev_owner_t *owner,
+    const uint8_t *l3, size_t length, const hev_owner_facts_t *facts,
+    uint64_t generation, hev_owner_input_context_t *context)
+{
+  return hev_owner_input_impl(owner, l3, length, 0, 0, facts, generation, context);
+}
+
+hev_owner_input_result_t hev_owner_input_zerocopy_context(hev_owner_t *owner,
+    const uint8_t *l3, size_t length, uint32_t handle, int has_handle,
+    const hev_owner_facts_t *facts, uint64_t generation,
+    hev_owner_input_context_t *context)
+{
+  return hev_owner_input_impl(owner, l3, length, handle, has_handle, facts, generation, context);
+}
+
 hev_owner_input_result_t hev_owner_input_copy(hev_owner_t *owner,
     const uint8_t *l3, size_t length, const hev_owner_facts_t *facts,
     uint64_t generation)
 {
-  return hev_owner_input_copy_context(owner, l3, length, facts, generation, NULL);
+  return hev_owner_input_impl(owner, l3, length, 0, 0, facts, generation, NULL);
 }
 
 int hev_owner_broker_complete(hev_owner_t *owner, uint64_t generation,
@@ -2959,6 +2988,7 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
       owner->tcp_listener = NULL;
       if (owner->lwip.pcbs || owner->stats.sockets || owner->stats.broker_pending ||
           owner->stats.tcp_pool_ready || owner->stats.tcp_pool_pending ||
+          owner->vpp_rx_borrowed || owner->stats.vpp_rx_borrowed ||
           owner->deferred || owner->retry_pending || owner->lwip.fin_pbufs ||
           owner->credit_waiters || owner->stats.tcp_credit_waiters_live ||
           owner->sndbuf_zero || owner->ring_full || owner->lwip.tcp_flight_bytes) abort();

@@ -60,11 +60,12 @@ prefix = r"""
 #include "product_vpn_return_stamp.h"
 #include "product_vpn_tun_write.h"
 #include "sakamoto_product_observation.h"
-typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+typedef uint8_t u8; typedef uint16_t u16; typedef int16_t i16; typedef uint32_t u32; typedef uint64_t u64;
 typedef double f64;
 typedef struct {u32 thread_index;} vlib_main_t;
 typedef struct {u32 node_index;} vlib_node_runtime_t;
-typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;} vlib_buffer_t;
+typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;i16 current_data;} vlib_buffer_t;
+typedef struct {u32 bi; u8 *base; u16 headroom; u16 max_payload;} product_vpn_tun_return_buf_t;
 #define TUN_CONTROL_SLOTS 4
 #define CLIB_CACHE_LINE_BYTES 64
 #define clib_memset memset
@@ -78,6 +79,7 @@ typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;} vlib_
 typedef struct {u32 file;int fd;} tun_control_t;
 """
 prefix += tun_header[tun_header.index("enum {"):tun_header.index("/* The native packet graph")]
+prefix += '#define TUN_PENDING PRODUCT_VPN_TUN_CAPTURE_CAPACITY\n'
 prefix += '_Static_assert(PRODUCT_VPN_TUN_CAPTURE_CAPACITY == 256 && PRODUCT_VPN_RETURN_CAPACITY == 128, "ledger sizes");\n'
 prefix += graph_header[graph_header.index("#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE"):
                        graph_header.index("int product_packet_graph_stage_vpn_return")]
@@ -151,8 +153,8 @@ static int vlib_buffer_alloc(vlib_main_t *vm,u32 *index,u32 count){
  return (int)n;
 }
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index){assert(vm && index<allocated && live[index]);return buffers+index;}
-static void vlib_buffer_reset(vlib_buffer_t *buffer){buffer->current_length=0;}
-static u8 *vlib_buffer_get_current(vlib_buffer_t *buffer){return buffer->data;}
+static void vlib_buffer_reset(vlib_buffer_t *buffer){buffer->current_length=0;buffer->current_data=0;}
+static u8 *vlib_buffer_get_current(vlib_buffer_t *buffer){return buffer->data+buffer->current_data;}
 static u32 vlib_buffer_get_default_data_size(vlib_main_t *vm){assert(vm);return sizeof(buffers[0].data);}
 static void vlib_buffer_free(vlib_main_t *vm,u32 *index,u32 count){
  assert(vm && count>=1);
@@ -203,10 +205,13 @@ void product_root_dns_vpn_reply_freed(vlib_main_t *vm,u32 index,
 }
 """
 production = "\n".join(function(name) for name in (
-    "tun_origin", "return_sequence_limit", "return_token_owner", "return_token_make", "tun_return_room",
+    "tun_origin", "tun_drain_local_releases", "return_sequence_limit", "return_token_owner", "return_token_make", "tun_return_room",
     "product_vpn_tun_return_peek", "product_vpn_tun_return_available", "tun_release_credit",
+    "product_vpn_tun_acquire_return_bufs", "product_vpn_tun_release_return_bufs",
+    "product_vpn_tun_submit_return_zerocopy",
     "product_vpn_tun_submit_return", "tun_return_valid", "tun_owner_local_allowed",
-    "product_vpn_tun_local_return", "product_vpn_tun_policy_revision",
+    "product_vpn_tun_local_return", "product_vpn_tun_local_ingress",
+    "product_vpn_tun_policy_revision",
     "product_vpn_tun_flush_approved",
     "product_vpn_tun_complete_from_graph", "tun_totals",
     "product_vpn_tun_return_freed", "tun_capture_cache_drain",
@@ -224,9 +229,10 @@ static vlib_node_runtime_t node={19};
 static product_packet_graph_vpn_batch_t batch={.node=&node,.next=2};
 static void reset(void){
  memset(&tun,0,sizeof(tun));tun.queues=1;memset(results,0,sizeof(results));memset(returns,0,sizeof(returns));memset(buffers,0,sizeof(buffers));
+ memset(local_releases,0,sizeof(local_releases));
  memset(live,0,sizeof(live));memset(freed,0,sizeof(freed));
  allocated=alloc_calls=alloc_fail=alloc_max_batch=next_calls=fallback_calls=scheduled=callback_active=graph_runs=graph_reject=0;
- credit_wakes=stops=quiesces=0;tun.vm=&owner_vm;tun.lanes[0].tun_file=~0U;
+ credit_wakes=stops=quiesces=drain_irqs=0;tun.vm=&owner_vm;tun.lanes[0].tun_file=~0U;
  tun.generation=7041;tun.lanes[0].capture.generation=tun.generation;tun.lanes[0].origin_worker=owners;tun.lanes[0].tun_fd=19;tun.enabled=1;accepting=1;
  for(unsigned i=0;i<owners;i++){
   assert(!product_vpn_return_credit_init(&returns[i].credit,tun.generation,128));
@@ -637,10 +643,107 @@ static void return_buf_cache_test(void){
  assert(tun_stop()==0);
  for(u32 bi=0;bi<4;bi++)assert(!live[bi] && freed[bi]==1);
 }
+static void zerocopy_return_paths(void){
+ reset();
+ tun.return_buf_cache=1;
+ product_vpn_tun_return_buf_t zbufs[4];
+ assert(product_vpn_tun_acquire_return_bufs(&owner_vm,4,zbufs)==4);
+ assert(alloc_calls==1 && returns[0].cached_count==12);
+ for(unsigned i=0;i<4;i++){
+  assert(zbufs[i].headroom==64 && zbufs[i].max_payload==10240-64);
+  assert(zbufs[i].base==buffers[zbufs[i].bi].data);
+ }
+ /* Release 2 unused buffers straight back to owner cache without vlib_buffer_free. */
+ u32 unused[2]={zbufs[2].bi,zbufs[3].bi};
+ product_vpn_tun_release_return_bufs(&owner_vm,unused,2);
+ assert(returns[0].cached_count==14 && !freed[unused[0]] && !freed[unused[1]]);
+
+ /* Submit buffer 0 zero-copy at offset 36 (headroom 64 - 28B IPv4+UDP hdr). */
+ const u8 wire[36]={0x45,0,0,36,0,1,0,0,64,17,0,0,10,0,0,1,10,0,0,2,0x12,0x34,0x56,0x78,0,16,0,0,
+                    'z','c','r','e','t','u','r','n'};
+ memcpy(zbufs[0].base+36,wire,sizeof(wire));
+ product_platform_packet_facts_t platform={.provenance=PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN,
+   .direction=PRODUCT_PACKET_DIRECTION_INPUT,.uid=10456,.network_context_id=4};
+ callback_active=1;
+ assert(product_vpn_tun_submit_return_zerocopy(&owner_vm,&batch,zbufs[0].bi,36,sizeof(wire),
+   &platform,tun.generation,1,11,700,701)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ callback_active=0;
+ assert(returns[0].zerocopy_returns==1 && returns[0].zerocopy_return_bytes==sizeof(wire));
+ assert(returns[0].copy_calls==0 && returns[0].copy_bytes==0);
+ assert(buffers[zbufs[0].bi].current_data==36 && buffers[zbufs[0].bi].current_length==sizeof(wire));
+ assert(!memcmp(vlib_buffer_get_current(&buffers[zbufs[0].bi]),wire,sizeof(wire)));
+
+ /* Oversized offset+total rejects and returns buffer 1 to cache (zero leak). */
+ assert(product_vpn_tun_submit_return_zerocopy(&owner_vm,&batch,zbufs[1].bi,10200,100,
+   &platform,tun.generation,2,11,701,702)==PRODUCT_VPN_FLOW_STACK_OUTPUT_REJECTED);
+ assert(returns[0].cached_count==15);
+
+ /* Complete buffer 0 and verify clean drain & zero leaks on stop. */
+ vlib_main_t io={owners+1};
+ u32 idx=zbufs[0].bi;
+ product_packet_completion_frame_t c={.obligation=obligations[idx],.producer_thread=1,
+   .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME,
+   .runtime_drop_reason=PRODUCT_PACKET_DROP_POLICY_L4};
+ assert(product_vpn_tun_complete_from_graph(&io,idx,&c));
+ vlib_buffer_free(&io,&idx,1);
+ product_vpn_tun_return_freed(&io,idx,&c);
+ assert(tun_stop()==0 && stops==1);
+ for(u32 bi=0;bi<allocated;bi++)assert(!live[bi] && freed[bi]==1);
+}
+static void local_ingress_completion(void){
+ reset();
+ tun.local_ingress_complete=1;
+ tun.lanes[0].read_paused=TUN_PAUSE_PENDING_FULL;
+ __atomic_store_n(&tun.lanes[0].read_paused_atomic,(u32)TUN_PAUSE_PENDING_FULL,__ATOMIC_RELEASE);
+ u32 bi0=allocated++, bi1=allocated++;
+ live[bi0]=live[bi1]=1; scheduled+=2;
+ u64 tok0=product_vpn_pending_next(&tun.lanes[0].capture);
+ product_vpn_pending_commit(&tun.lanes[0].capture,tok0,bi0);
+ u64 tok1=product_vpn_pending_next(&tun.lanes[0].capture);
+ product_vpn_pending_commit(&tun.lanes[0].capture,tok1,bi1);
+ assert(tun.lanes[0].capture.count==2);
+
+ product_packet_completion_frame_t c0={
+   .obligation={.token=tok0,.queue_generation=tun.generation,
+     .kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN,.origin_worker=owners},
+   .producer_thread=1,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER,
+   .flow_stack_result=PRODUCT_VPN_FLOW_STACK_ACCEPTED+1};
+ /* Negative gates: trace, fragment, replay, return, wrong producer must reject local ingress. */
+ c0.flags=PRODUCT_COMPLETION_TRACE; assert(!product_vpn_tun_local_ingress(&owner_vm,bi0,&c0));
+ c0.flags=PRODUCT_COMPLETION_FRAGMENT_MEMBER; assert(!product_vpn_tun_local_ingress(&owner_vm,bi0,&c0));
+ c0.flags=PRODUCT_COMPLETION_REPLAY_PROBE; assert(!product_vpn_tun_local_ingress(&owner_vm,bi0,&c0));
+ c0.flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN; assert(!product_vpn_tun_local_ingress(&owner_vm,bi0,&c0));
+ c0.flags=0; c0.producer_thread=2; assert(!product_vpn_tun_local_ingress(&owner_vm,bi0,&c0));
+ c0.producer_thread=1;
+ assert(product_vpn_tun_local_ingress(&owner_vm,bi0,&c0));
+ assert(product_vpn_tun_complete_from_graph(&owner_vm,bi0,&c0));
+ vlib_buffer_free(&owner_vm,&bi0,1);
+ product_vpn_tun_return_freed(&owner_vm,bi0,&c0);
+ /* Must wake paused tun_io exactly once (coalesced). */
+ assert(drain_irqs==1);
+
+ product_packet_completion_frame_t c1={
+   .obligation={.token=tok1,.queue_generation=tun.generation,
+     .kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN,.origin_worker=owners},
+   .producer_thread=1,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER,
+   .flow_stack_result=PRODUCT_VPN_FLOW_STACK_NO_CAPACITY+1};
+ assert(product_vpn_tun_complete_from_graph(&owner_vm,bi1,&c1));
+ vlib_buffer_free(&owner_vm,&bi1,1);
+ product_vpn_tun_return_freed(&owner_vm,bi1,&c1);
+ assert(drain_irqs==1);
+
+ assert(tun_drain_local_releases(&tun.lanes[0])==2);
+ assert(tun.lanes[0].capture.count==0);
+ assert(tun.lanes[0].stack_accepted_originals==1 && tun.lanes[0].stack_rejected_originals==1);
+ assert(tun.lanes[0].stack_pressure_owners==(UINT64_C(1)<<0));
+ assert(tun_totals().completed==2 && tun_totals().local==2 && tun_totals().local_captures==2);
+ assert(tun_stop()==0 && stops==1);
+}
 int main(void){
  approved_window(0); approved_window(1);
  for(owners=1;owners<=3;owners+=2){
   owner_vm.thread_index=1;rejection_paths();early_recovery();return_buf_cache_test();
+  zerocopy_return_paths();local_ingress_completion();
   stop_with_original(0);stop_with_original(1);stop_with_returns();
   for(u32 owner=0;owner<owners;owner++){
    mixed_completion(owner);

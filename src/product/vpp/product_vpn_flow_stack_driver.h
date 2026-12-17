@@ -28,7 +28,7 @@ void product_vpn_flow_stack_driver_input_done(vlib_main_t *vm, uint64_t flush_ns
 void product_vpn_flow_stack_driver_return_recovered(uint32_t owner, uint64_t generation);
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
   vlib_main_t *vm, struct product_packet_graph_vpn_batch *batch,
-  const uint8_t *l3, size_t length,
+  uint32_t buffer_index, const uint8_t *l3, size_t length,
   const product_platform_packet_facts_t *platform, uint64_t generation,
   uint64_t flow_incarnation, uint64_t request_token);
 

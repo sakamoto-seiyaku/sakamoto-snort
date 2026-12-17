@@ -1041,7 +1041,8 @@ for field in ("pause_pending_full", "pause_next_slot_busy", "pause_native_buffer
 with tempfile.TemporaryDirectory(prefix="sakamoto-vpn-capture-") as temporary:
     directory = Path(temporary)
     c_source, executable = directory / "capture.c", directory / "capture"
-    c_source.write_text(prefix + header[item_begin:item_end] + dependencies + pressure
+    c_source.write_text(prefix + header[item_begin:item_end] + dependencies
+                        + function("tun_drain_local_releases") + pressure
                         + function("tun_capture_cache_drain") + function("tun_return_cache_drain")
                         + function("tun_exit")
                         + function("tun_submit_captured") + function("tun_read_ready")

@@ -54,6 +54,22 @@ int product_vpn_tun_return_held(vlib_main_t *vm,
 #define product_vpn_tun_return_held(vm, completion) 0
 #endif
 struct product_packet_graph_vpn_batch;
+typedef struct {
+  u32 bi;
+  u8 *base;
+  u16 headroom;
+  u16 max_payload;
+} product_vpn_tun_return_buf_t;
+unsigned product_vpn_tun_acquire_return_bufs(
+  vlib_main_t *vm, unsigned want, product_vpn_tun_return_buf_t *out);
+void product_vpn_tun_release_return_bufs(
+  vlib_main_t *vm, const u32 *bis, unsigned count);
+product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
+  vlib_main_t *vm, struct product_packet_graph_vpn_batch *batch,
+  u32 bi, u16 data_offset, u16 total,
+  const product_platform_packet_facts_t *platform,
+  uint64_t generation, uint64_t serial, uint64_t underlay_epoch,
+  uint64_t flow_incarnation, uint64_t transport_session);
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   vlib_main_t *vm, struct product_packet_graph_vpn_batch *batch,
   const product_vpn_flow_stack_span_t *spans, unsigned count,
@@ -69,6 +85,10 @@ int product_vpn_tun_return_incarnation (u64 generation, u64 token,
 /* Select the local edge only for a live producer-owned return. The
  * obligation itself always retains the dedicated TUN origin. */
 int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi,
+  const product_packet_completion_frame_t *completion);
+/* Select the local edge for an ingress VPN packet (packet_id == 0) whose
+ * capture slot release can be published via lock-free owner SPSC ring. */
+int product_vpn_tun_local_ingress(vlib_main_t *vm, u32 bi,
   const product_packet_completion_frame_t *completion);
 /* Shared completion node, on the selected endpoint. */
 int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 buffer_index,

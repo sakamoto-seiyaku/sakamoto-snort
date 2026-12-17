@@ -1082,6 +1082,247 @@ static void check_chksum(void)
 }
 #endif
 
+typedef struct {
+  fixture_t base;
+  uint8_t ret_pool[16][2048];
+  uint8_t ret_in_use[16];
+  unsigned ret_live;
+  unsigned ret_zc_accepted;
+  unsigned ret_zc_reject_next;
+  uint8_t rx_refs[64];
+  unsigned rx_live;
+  unsigned rx_retain_calls;
+  unsigned rx_release_calls;
+} zc_fixture_t;
+
+static unsigned zc_acquire_ret(void *opaque, unsigned want, hev_owner_return_buf_t *out)
+{
+  zc_fixture_t *zf = opaque;
+  unsigned got = 0;
+  for (unsigned i = 0; i < 16 && got < want; ++i) {
+    if (!zf->ret_in_use[i]) {
+      zf->ret_in_use[i] = 1;
+      ++zf->ret_live;
+      out[got++] = (hev_owner_return_buf_t){
+        .handle = i, .base = zf->ret_pool[i], .headroom = 64U, .max_payload = 2048U - 64U};
+    }
+  }
+  return got;
+}
+
+static void zc_release_ret(void *opaque, const uint32_t *handles, unsigned count)
+{
+  zc_fixture_t *zf = opaque;
+  for (unsigned i = 0; i < count; ++i) {
+    uint32_t h = handles[i];
+    assert(h < 16U && zf->ret_in_use[h] == 1);
+    zf->ret_in_use[h] = 0;
+    --zf->ret_live;
+  }
+}
+
+static hev_owner_output_result_t zc_output_ret(
+  void *opaque, uint32_t handle, uint16_t data_offset, uint16_t total,
+  const hev_owner_facts_t *facts, uint64_t generation, uint64_t serial)
+{
+  zc_fixture_t *zf = opaque;
+  (void)facts; (void)serial;
+  assert(generation == 7 && handle < 16U && zf->ret_in_use[handle] == 1);
+  assert((size_t)data_offset + (size_t)total <= sizeof(zf->ret_pool[0]));
+  if (zf->ret_zc_reject_next) {
+    --zf->ret_zc_reject_next;
+    zc_release_ret(opaque, &handle, 1U);
+    return HEV_OWNER_OUTPUT_NO_MEMORY;
+  }
+  const uint8_t *packet = zf->ret_pool[handle] + data_offset;
+  int v6 = (packet[0] >> 4) == 6;
+  size_t ip = v6 ? 40U : 20U;
+  assert(data_offset == 64U - ip - 8U);
+  const uint8_t *udp = packet + ip;
+  uint16_t csum = (uint16_t)(((uint16_t)udp[6] << 8) | udp[7]);
+  assert(csum != 0U);
+  struct pbuf p = {.payload = (void *)udp, .tot_len = (u16_t)(total - ip), .len = (u16_t)(total - ip)};
+  if (v6) {
+    ip6_addr_t src, dst;
+    memcpy(src.addr, packet + 8, 16);
+    memcpy(dst.addr, packet + 24, 16);
+    assert(!ip6_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  } else {
+    ip4_addr_t src, dst;
+    memcpy(&src.addr, packet + 12, 4);
+    memcpy(&dst.addr, packet + 16, 4);
+    assert(!inet_chksum(packet, ip) && !inet_chksum_pseudo(&p, 17, p.len, &src, &dst));
+  }
+  zc_release_ret(opaque, &handle, 1U);
+  ++zf->ret_zc_accepted;
+  ++zf->base.outputs;
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
+static int zc_retain_in(void *opaque, uint32_t handle)
+{
+  zc_fixture_t *zf = opaque;
+  assert(handle < 64U && zf->rx_refs[handle] == 1);
+  ++zf->rx_refs[handle];
+  ++zf->rx_live;
+  ++zf->rx_retain_calls;
+  return 1;
+}
+
+static void zc_release_in(void *opaque, const uint32_t *handles, unsigned count)
+{
+  zc_fixture_t *zf = opaque;
+  ++zf->rx_release_calls;
+  for (unsigned i = 0; i < count; ++i) {
+    uint32_t h = handles[i];
+    assert(h < 64U && zf->rx_refs[h] == 2);
+    --zf->rx_refs[h];
+    --zf->rx_live;
+  }
+}
+
+static size_t zc_build_udp(uint8_t *packet, int v6, uint16_t port,
+                           const uint8_t *payload, uint16_t len)
+{
+  unsigned header = v6 ? 40U : 20U;
+  uint16_t size = (uint16_t)(8U + len);
+  memset(packet, 0, header + 8U);
+  uint8_t *udp = packet + header;
+  udp[0] = 0x30; udp[1] = 0x39;
+  udp[2] = (uint8_t)(port >> 8); udp[3] = (uint8_t)port;
+  udp[4] = (uint8_t)(size >> 8); udp[5] = (uint8_t)size;
+  memcpy(udp + 8, payload, len);
+  struct pbuf p = {.payload = udp, .len = size, .tot_len = size};
+  if (v6) {
+    packet[0] = 0x60; packet[4] = (uint8_t)(size >> 8); packet[5] = (uint8_t)size;
+    packet[6] = 17; packet[7] = 64;
+    ip6_addr_t src = {0}, dst = {0};
+    assert(inet_pton(AF_INET6, "fd00::2", src.addr) == 1);
+    assert(inet_pton(AF_INET6, "::1", dst.addr) == 1);
+    memcpy(packet + 8, src.addr, 16);
+    memcpy(packet + 24, dst.addr, 16);
+    uint16_t check = ip6_chksum_pseudo(&p, 17, size, &src, &dst);
+    if (!check) check = UINT16_MAX;
+    memcpy(udp + 6, &check, 2);
+  } else {
+    packet[0] = 0x45;
+    packet[2] = (uint8_t)((header + size) >> 8); packet[3] = (uint8_t)(header + size);
+    packet[8] = 64; packet[9] = 17;
+    ip4_addr_t src, dst;
+    assert(inet_pton(AF_INET, "10.0.0.2", &src.addr) == 1);
+    assert(inet_pton(AF_INET, "127.0.0.1", &dst.addr) == 1);
+    memcpy(packet + 12, &src.addr, 4);
+    memcpy(packet + 16, &dst.addr, 4);
+    uint16_t ip_check = inet_chksum(packet, (int)header);
+    memcpy(packet + 10, &ip_check, 2);
+    uint16_t ucheck = inet_chksum_pseudo(&p, 17, size, &src, &dst);
+    if (!ucheck) ucheck = UINT16_MAX;
+    memcpy(udp + 6, &ucheck, 2);
+  }
+  return (size_t)header + (size_t)size;
+}
+
+static void check_udp_zerocopy(hev_owner_config_t base_config, int v6)
+{
+  int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  assert(fd >= 0);
+  uint16_t port = 0;
+  struct sockaddr_storage peer = {0};
+  socklen_t plen = v6 ? (socklen_t)sizeof(struct sockaddr_in6) : (socklen_t)sizeof(struct sockaddr_in);
+  if (v6) {
+    struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+    assert(!bind(fd, (struct sockaddr *)&a, sizeof(a)) && !getsockname(fd, (struct sockaddr *)&a, &plen));
+    port = ntohs(a.sin6_port);
+  } else {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(!bind(fd, (struct sockaddr *)&a, sizeof(a)) && !getsockname(fd, (struct sockaddr *)&a, &plen));
+    port = ntohs(a.sin_port);
+  }
+
+  /* Partial ZC callback configuration must fail closed. */
+  hev_owner_config_t bad = base_config;
+  bad.acquire_return_bufs = zc_acquire_ret;
+  assert(!hev_owner_create(&bad));
+  bad = base_config;
+  bad.retain_input_buf = zc_retain_in;
+  assert(!hev_owner_create(&bad));
+
+  zc_fixture_t zf = {0};
+  hev_owner_config_t cfg = base_config;
+  cfg.max_input_packets = 64;
+  cfg.rx_zc_borrow_cap = 4;
+  cfg.acquire_return_bufs = zc_acquire_ret;
+  cfg.release_return_bufs = zc_release_ret;
+  cfg.output_zerocopy = zc_output_ret;
+  cfg.retain_input_buf = zc_retain_in;
+  cfg.release_input_bufs = zc_release_in;
+  cfg.opaque = &zf;
+
+  hev_owner_t *owner = hev_owner_create(&cfg);
+  assert(owner);
+  warm_udp(owner, &zf.base, v6, fd, port);
+  assert(!getsockname(zf.base.original_fd, (struct sockaddr *)&peer, &plen));
+
+  /* 1) Ingress UDP zero-copy: send 8 datagrams with borrow cap 4 -> first 4 zero-copy,
+   * remaining 4 fall back to copy without stalling, bad checksum rejected without retain. */
+  hev_owner_snapshot_t before = hev_owner_snapshot(owner);
+  uint8_t raw_bufs[10][256];
+  size_t raw_lens[10];
+  hev_owner_facts_t facts = {.uid = 10001, .availability = HEV_OWNER_UID_KNOWN};
+  for (unsigned i = 0; i < 8; ++i) {
+    uint8_t payload[64];
+    memset(payload, (int)(0x30 + i), sizeof(payload));
+    raw_lens[i] = zc_build_udp(raw_bufs[i], v6, port, payload, sizeof(payload));
+    zf.rx_refs[i] = 1;
+    assert(hev_owner_input_zerocopy_context(owner, raw_bufs[i], raw_lens[i],
+                                            i, 1, &facts, 7, NULL) == HEV_OWNER_INPUT_ACCEPTED);
+  }
+  /* Bad checksum must NOT retain a buffer. */
+  memcpy(raw_bufs[8], raw_bufs[0], raw_lens[0]);
+  raw_bufs[8][raw_lens[0] - 1] ^= 0xffU;
+  zf.rx_refs[8] = 1;
+  assert(hev_owner_input_zerocopy_context(owner, raw_bufs[8], raw_lens[0],
+                                          8, 1, &facts, 7, NULL) == HEV_OWNER_INPUT_FAILED);
+  assert(zf.rx_refs[8] == 1);
+
+  hev_owner_snapshot_t mid = hev_owner_snapshot(owner);
+  assert(mid.udp_ingress_zc_packets == 4U && mid.udp_ingress_zc_fallbacks == 4U);
+  assert(mid.vpp_rx_borrowed == 4U && mid.vpp_rx_borrowed_peak == 4U);
+  assert(mid.input_copy_calls - before.input_copy_calls == 4U);
+  assert(zf.rx_live == 4U);
+
+  /* Drain and verify all 8 datagrams arrive intact and all 4 borrowed handles release. */
+  for (int i = 0; i < 8 && zf.rx_live > 0; ++i) step(owner);
+  assert(zf.rx_live == 0U && zf.rx_release_calls >= 1U);
+  for (unsigned i = 0; i < 8; ++i) {
+    uint8_t got[128];
+    ssize_t n = recv(fd, got, sizeof(got), 0);
+    assert(n == 64 && got[0] == (uint8_t)(0x30 + i));
+  }
+
+  /* 2) Return UDP zero-copy: send 6 datagrams back from peer; verify recvmmsg zero-copy,
+   * rejection buffer conservation, and zero leaked handles. */
+  zf.ret_zc_reject_next = 1;
+  for (unsigned i = 0; i < 6; ++i) {
+    uint8_t reply[80];
+    memset(reply, (int)(0x60 + i), sizeof(reply));
+    assert(sendto(fd, reply, sizeof(reply), 0, (struct sockaddr *)&peer, plen) == (ssize_t)sizeof(reply));
+  }
+  struct pollfd pfd = {zf.base.original_fd, POLLIN, 0};
+  assert(poll(&pfd, 1, 1000) == 1);
+  for (int i = 0; i < 8 && zf.ret_zc_accepted < 5U; ++i) step(owner);
+  hev_owner_snapshot_t after = hev_owner_snapshot(owner);
+  assert(zf.ret_zc_accepted == 5U && zf.ret_live == 0U);
+  assert(after.udp_return_zc_packets == 5U && after.udp_return_zc_bytes == 5U * 80U);
+  assert(after.vpp_rx_borrowed == 0U);
+
+  hev_owner_quiesce(owner);
+  for (int i = 0; i < 16 && !hev_owner_snapshot(owner).stopped; ++i) step(owner);
+  assert(hev_owner_snapshot(owner).stopped && zf.rx_live == 0U && zf.ret_live == 0U);
+  assert(!hev_owner_destroy(owner));
+  close(fd);
+}
+
 int main(int argc, char **argv)
 {
   alarm(5);
@@ -1125,6 +1366,8 @@ int main(int argc, char **argv)
     check_recvmmsg_burst(config, 0);
     check_recvmmsg_burst(config, 1);
     check_recvmmsg_edges(config);
+    check_udp_zerocopy(config, 0);
+    check_udp_zerocopy(config, 1);
     return 0;
   }
   check_udp_segment(config, endpoint, port);

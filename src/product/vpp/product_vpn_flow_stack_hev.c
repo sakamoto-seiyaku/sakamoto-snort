@@ -68,6 +68,63 @@ static hev_owner_output_result_t output(void *opaque,
   }
 }
 
+static unsigned acquire_return_bufs_cb(void *opaque, unsigned want,
+                                       hev_owner_return_buf_t *out)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  product_vpn_flow_stack_return_buf_t tmp[16];
+  if (want > 16U) want = 16U;
+  unsigned got = stack->config.acquire_return_bufs(stack->config.opaque, want, tmp);
+  if (got > want) got = want;
+  for (unsigned i = 0; i < got; ++i)
+    out[i] = (hev_owner_return_buf_t){
+      tmp[i].handle, tmp[i].base, tmp[i].headroom, tmp[i].max_payload};
+  return got;
+}
+
+static void release_return_bufs_cb(void *opaque, const uint32_t *handles, unsigned count)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  stack->config.release_return_bufs(stack->config.opaque, handles, count);
+}
+
+static hev_owner_output_result_t output_zerocopy_cb(void *opaque,
+  uint32_t handle, uint16_t data_offset, uint16_t total,
+  const hev_owner_facts_t *facts, uint64_t generation, uint64_t serial)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  product_platform_packet_facts_t platform = {
+    .uid = facts->uid, .network_context_id = facts->network_context,
+    .direction = PRODUCT_PACKET_DIRECTION_INPUT,
+    .provenance = PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN,
+  };
+  if (facts->availability & HEV_OWNER_UID_KNOWN)
+    platform.availability |= PRODUCT_PLATFORM_UID_KNOWN;
+  if (facts->availability & HEV_OWNER_CONTEXT_KNOWN)
+    platform.availability |= PRODUCT_PLATFORM_CONTEXT_KNOWN;
+  product_vpn_flow_stack_output_result_t sent = stack->config.output_zerocopy(
+      stack->config.opaque, handle, data_offset, total, &platform,
+      generation, serial, facts->underlay_epoch,
+      facts->flow_incarnation, facts->transport_session);
+  switch (sent) {
+  case PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED: return HEV_OWNER_OUTPUT_ACCEPTED;
+  case PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY: return HEV_OWNER_OUTPUT_NO_MEMORY;
+  default: return HEV_OWNER_OUTPUT_REJECTED;
+  }
+}
+
+static int retain_input_buf_cb(void *opaque, uint32_t handle)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  return stack->config.retain_input_buf(stack->config.opaque, handle);
+}
+
+static void release_input_bufs_cb(void *opaque, const uint32_t *handles, unsigned count)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  stack->config.release_input_bufs(stack->config.opaque, handles, count);
+}
+
 static int broker(void *opaque, uint64_t generation, uint64_t session, int fd)
 {
   product_vpn_flow_stack_t *stack = opaque;
@@ -131,12 +188,19 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .udp_segment = config->udp_segment, .reactor_hint = config->reactor_hint,
     .tcp_socket_pool_size = config->tcp_socket_pool_size,
     .tcp_rcvbuf_bytes = config->tcp_rcvbuf_bytes,
+    .rx_zc_borrow_cap = config->rx_zc_borrow_cap,
     .pressure_active = config->pressure_active,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
     .broker_timeout_ms = config->broker_timeout_ms,
     .udp_idle_timeout_ms = config->idle_timeout_ms,
-    .output = output, .broker = broker,
+    .output = output,
+    .acquire_return_bufs = config->acquire_return_bufs ? acquire_return_bufs_cb : NULL,
+    .release_return_bufs = config->release_return_bufs ? release_return_bufs_cb : NULL,
+    .output_zerocopy = config->output_zerocopy ? output_zerocopy_cb : NULL,
+    .retain_input_buf = config->retain_input_buf ? retain_input_buf_cb : NULL,
+    .release_input_bufs = config->release_input_bufs ? release_input_bufs_cb : NULL,
+    .broker = broker,
     .broker_batch = config->broker_batch ? broker_batch : NULL,
     .direct_bound = config->direct_bound ? direct_bound : NULL,
     .trace = trace, .opaque = stack,
@@ -149,8 +213,9 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
   return stack;
 }
 
-product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_local_udp(
+static product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_impl(
   product_vpn_flow_stack_t *stack, const uint8_t *l3, size_t length,
+  uint32_t handle, int has_handle,
   const product_platform_packet_facts_t *platform, uint64_t generation,
   uint64_t flow_incarnation, int local, product_vpn_flow_stack_transport_t *transport)
 {
@@ -166,8 +231,9 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_local_udp(
   if (local==1) facts.availability |= HEV_OWNER_LOCAL_UDP;
   else if(local==2)facts.availability |= HEV_OWNER_LOCAL_TCP;
   hev_owner_input_context_t selected = {0};
-  hev_owner_input_result_t result = hev_owner_input_copy_context(
-    stack->owner, l3, length, &facts, generation, &selected);
+  hev_owner_input_result_t result = has_handle
+    ? hev_owner_input_zerocopy_context(stack->owner, l3, length, handle, 1, &facts, generation, &selected)
+    : hev_owner_input_copy_context(stack->owner, l3, length, &facts, generation, &selected);
   if (transport && result == HEV_OWNER_INPUT_ACCEPTED)
     *transport = (product_vpn_flow_stack_transport_t) {
       selected.session, selected.underlay_epoch, selected.network_context, selected.context_known};
@@ -179,6 +245,25 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_local_udp(
   case HEV_OWNER_INPUT_WRONG_GENERATION: return PRODUCT_VPN_FLOW_STACK_INVALID_GENERATION;
   default: return PRODUCT_VPN_FLOW_STACK_FAILED;
   }
+}
+
+product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_local_udp(
+  product_vpn_flow_stack_t *stack, const uint8_t *l3, size_t length,
+  const product_platform_packet_facts_t *platform, uint64_t generation,
+  uint64_t flow_incarnation, int local, product_vpn_flow_stack_transport_t *transport)
+{
+  return product_vpn_flow_stack_input_impl(stack, l3, length, 0, 0, platform,
+    generation, flow_incarnation, local, transport);
+}
+
+product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_zerocopy_context(
+  product_vpn_flow_stack_t *stack, const uint8_t *l3, size_t length,
+  uint32_t handle, int has_handle,
+  const product_platform_packet_facts_t *platform, uint64_t generation,
+  uint64_t incarnation, product_vpn_flow_stack_transport_t *transport)
+{
+  return product_vpn_flow_stack_input_impl(stack, l3, length, handle, has_handle,
+    platform, generation, incarnation, 0, transport);
 }
 
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_input_copy_context(
@@ -310,6 +395,9 @@ static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
   COPY(direct_underlay_epoch);
   COPY(direct_auth_mode); COPY(direct_auth_latched_fallback);
   COPY(ring_pool_hits); COPY(ring_pool_misses);
+  COPY(udp_return_zc_packets); COPY(udp_return_zc_bytes); COPY(udp_return_zc_fallbacks);
+  COPY(udp_ingress_zc_packets); COPY(udp_ingress_zc_bytes); COPY(udp_ingress_zc_fallbacks);
+  COPY(vpp_rx_borrowed); COPY(vpp_rx_borrowed_peak);
   for (unsigned i = 0; i < 9; ++i) {
     COPY(session_stage_live[i]); COPY(session_stage_highwater[i]);
   }

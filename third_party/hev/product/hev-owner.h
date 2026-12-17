@@ -80,11 +80,33 @@ typedef enum {
   HEV_OWNER_FAULT_COUNT,
 } hev_owner_fault_t;
 
+typedef struct {
+  uint32_t handle;
+  uint8_t *base;
+  uint16_t headroom;
+  uint16_t max_payload;
+} hev_owner_return_buf_t;
+
 /* Output borrows all spans only until the callback returns. Acceptance means
  * the receiver owns an independent copy, never that delivery has completed. */
 typedef hev_owner_output_result_t (*hev_owner_output_fn) (
   void *opaque, const hev_owner_span_t *spans, unsigned count, size_t total,
   const hev_owner_facts_t *facts, uint64_t generation, uint64_t output_serial);
+
+/* Owner-thread zero-copy return buffer lifecycle. output_zerocopy always
+ * takes ownership of handle (releasing or freeing it on any rejection). */
+typedef unsigned (*hev_owner_acquire_return_bufs_fn) (
+  void *opaque, unsigned want, hev_owner_return_buf_t *out);
+typedef void (*hev_owner_release_return_bufs_fn) (
+  void *opaque, const uint32_t *handles, unsigned count);
+typedef hev_owner_output_result_t (*hev_owner_output_zerocopy_fn) (
+  void *opaque, uint32_t handle, uint16_t data_offset, uint16_t total,
+  const hev_owner_facts_t *facts, uint64_t generation, uint64_t output_serial);
+
+/* Owner-thread zero-copy ingress buffer retention (atomic refcount++ / free). */
+typedef int (*hev_owner_retain_input_buf_fn) (void *opaque, uint32_t handle);
+typedef void (*hev_owner_release_input_bufs_fn) (
+  void *opaque, const uint32_t *handles, unsigned count);
 
 /* Nonblocking request only. A zero result means a descriptor duplicate was
  * submitted; the original fd stays in its HEV session until owner teardown.
@@ -132,6 +154,8 @@ typedef struct {
   uint32_t tcp_socket_pool_size;
   /* Optional upstream Direct TCP SO_RCVBUF cap in bytes (0 leaves kernel autotuning; >=16384 applies). */
   uint32_t tcp_rcvbuf_bytes;
+  /* Hard per-owner cap on borrowed zero-copy ingress buffers (0 disables). */
+  uint32_t rx_zc_borrow_cap;
   /* Optional owner-lifetime publication slot; readers use atomic loads. */
   uint32_t *pressure_active;
   hev_owner_return_available_fn return_available;
@@ -142,6 +166,11 @@ typedef struct {
   uint32_t broker_timeout_ms;
   uint32_t udp_idle_timeout_ms;
   hev_owner_output_fn output;
+  hev_owner_acquire_return_bufs_fn acquire_return_bufs;
+  hev_owner_release_return_bufs_fn release_return_bufs;
+  hev_owner_output_zerocopy_fn output_zerocopy;
+  hev_owner_retain_input_buf_fn retain_input_buf;
+  hev_owner_release_input_bufs_fn release_input_bufs;
   hev_owner_broker_fn broker;
   hev_owner_broker_batch_fn broker_batch;
   hev_owner_direct_bound_fn direct_bound;
@@ -244,6 +273,9 @@ typedef struct {
   uint64_t direct_underlay_epoch;
   uint32_t direct_auth_mode, direct_auth_latched_fallback;
   uint64_t ring_pool_hits, ring_pool_misses;
+  uint64_t udp_return_zc_packets, udp_return_zc_bytes, udp_return_zc_fallbacks;
+  uint64_t udp_ingress_zc_packets, udp_ingress_zc_bytes, udp_ingress_zc_fallbacks;
+  uint32_t vpp_rx_borrowed, vpp_rx_borrowed_peak;
 } hev_owner_stats_t;
 typedef hev_owner_stats_t hev_owner_snapshot_t;
 
@@ -271,6 +303,12 @@ hev_owner_input_result_t hev_owner_input_copy (
 /* Synchronous result of this exact admitted UDP input, before any broker wait. */
 hev_owner_input_result_t hev_owner_input_copy_context (
   hev_owner_t *owner, const uint8_t *l3, size_t length,
+  const hev_owner_facts_t *facts, uint64_t generation, hev_owner_input_context_t *context);
+/* Same as hev_owner_input_copy_context, plus an optional immutable adapter
+ * buffer handle eligible for bounded zero-copy retention on the owner thread. */
+hev_owner_input_result_t hev_owner_input_zerocopy_context (
+  hev_owner_t *owner, const uint8_t *l3, size_t length,
+  uint32_t handle, int has_handle,
   const hev_owner_facts_t *facts, uint64_t generation, hev_owner_input_context_t *context);
 uint64_t hev_owner_local_udp_reservation(const hev_owner_t *);
 int hev_owner_local_udp_reply(hev_owner_t *, uint64_t generation, uint64_t session,
