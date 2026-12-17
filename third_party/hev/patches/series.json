@@ -211,5 +211,11 @@
     "sha256": "513edd9a0d4467d40055f2194816f85ee273bb3b11827ec5919641af8f0e50fd",
     "purpose": "Probe once after a sub-MSS short Direct TCP read to coalesce immediate EOF/EAGAIN in the same coroutine round without an idle continue yield",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0040-tcp-ack-idle-wake-skip.patch",
+    "sha256": "da717a67b45bca0d91043bc75c9ff0a0c9310ac944dd9a49e28c7fbb66efcb3c",
+    "purpose": "Skip waking a waiting Direct TCP task on pure ACK when POLLIN is still armed, ring has no uncommitted bytes, no credit/peek wait is active, and upstream already hit EAGAIN",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

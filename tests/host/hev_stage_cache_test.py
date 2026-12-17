@@ -65,7 +65,7 @@ def check_experiments():
             'TCP_COMMIT_MSS': ('4', '1', '2', '8'),
             'TCP_CREDIT_PACING': ('1', '0'),
             'REACTOR_CADENCE': ('0', '1', '4'),
-            'UDP_BATCH_SIZE': ('16', '32'),
+            'UDP_BATCH_SIZE': ('32', '16'),
         }
         if builder == host:
             tuning['TCP_COMMIT_MSS'] = ('6', '1', '2', '4', '8')

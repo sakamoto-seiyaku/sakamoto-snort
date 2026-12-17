@@ -40,6 +40,7 @@
 #endif
 
 #define TUN_PENDING PRODUCT_VPN_TUN_CAPTURE_CAPACITY
+#define TUN_PENDING_RESUME_WATERMARK (TUN_PENDING - 32U)
 #define TUN_TCP_MSS (SAKAMOTO_PRODUCT_VPN_TUN_MTU == 1500 ? 1360 : SAKAMOTO_PRODUCT_VPN_TUN_MTU - 60)
 #define TUN_CAPTURE_BUDGET PRODUCT_HANDOFF_COMPLETION_WINDOW
 #define TUN_CAPTURE_BATCH_CAPACITY PRODUCT_HANDOFF_COMPLETION_WINDOW
@@ -338,7 +339,9 @@ static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
   if (source == TUN_RESUME_CREDIT && lane->read_paused != TUN_PAUSE_PRIMARY_PRESSURE) return;
   if ((source == TUN_RESUME_RETURN || source == TUN_RESUME_BUFFER_RETRY) &&
       lane->read_paused != TUN_PAUSE_NATIVE_BUFFER) return;
-  if (lane->capture.count >= TUN_PENDING) return;
+  if (lane->read_paused == TUN_PAUSE_PENDING_FULL) {
+    if (lane->capture.count > TUN_PENDING_RESUME_WATERMARK) return;
+  } else if (lane->capture.count >= TUN_PENDING) return;
   u32 watermark = active_owner_count() == 1
     ? product_vpn_tun_primary_watermark(product_packet_graph_handoff_credits()) : 1;
   /* Both sides exchange even when the old value is zero. If the owner
@@ -649,8 +652,10 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   }
   vlib_buffer_t *buffer = vlib_get_buffer(vm, bi);
   vlib_buffer_reset(buffer);
+#ifndef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   clib_memset(buffer->opaque, 0, sizeof(buffer->opaque));
   clib_memset(buffer->opaque2, 0, sizeof(buffer->opaque2));
+#endif
   u8 *bytes = vlib_buffer_get_current(buffer);
   size_t offset = 0;
   for (unsigned i = 0; i < count; ++i) {
@@ -1143,8 +1148,10 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
     u32 bi = buffers[used];
     vlib_buffer_t *buffer = vlib_get_buffer (vm, bi);
     vlib_buffer_reset (buffer);
+#ifndef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
     clib_memset (buffer->opaque, 0, sizeof (buffer->opaque));
     clib_memset (buffer->opaque2, 0, sizeof (buffer->opaque2));
+#endif
     u32 capacity = vlib_buffer_get_default_data_size (vm);
     u8 *data = vlib_buffer_get_current (buffer);
     ssize_t length;

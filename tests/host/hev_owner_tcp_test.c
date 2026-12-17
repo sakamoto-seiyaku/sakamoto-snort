@@ -2063,12 +2063,36 @@ static void pure_ack_and_short_eof_coalesce(int family)
     usleep(1000);
   }
 
-  /* Peer sends a tiny 24-byte sub-MSS reply and immediately closes (FIN). */
+  /* Phase 1 (Cut 9a patch 0040): peer sends 24B WITHOUT FIN. Coroutine reads
+   * 24B, probes EAGAIN (direct_read_drained=1), and parks. Client pure ACK
+   * must NOT wake the drained coroutine (0 idle origin=ack rounds), yet POLLIN
+   * must remain armed so Phase 2 wakes immediately on next peer data+FIN. */
   uint8_t msg[24];
   for (unsigned i = 0; i < sizeof(msg); ++i) msg[i] = data_byte(&f, i);
   assert(send(peer, msg, sizeof(msg), MSG_NOSIGNAL) == (ssize_t)sizeof(msg));
-  assert(shutdown(peer, SHUT_WR) == 0);
   struct pollfd readable = {f.fd, POLLIN, 0};
+  assert(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN));
+  hev_owner_step_result_t step1 = hev_owner_step(f.owner, 1, 10000);
+  assert(step1.quanta == 1);
+  consume(&f);
+  assert(f.received == sizeof(msg) && f.fins == 0);
+
+  f.ack_released = 1;
+  hev_owner_snapshot_t before_idle_ack = hev_owner_snapshot(f.owner);
+  inject(&f, 16, f.send_seq, 0, 0);
+  hev_owner_step_result_t ack_step = hev_owner_step(f.owner, 4, 10000);
+  hev_owner_snapshot_t after_idle_ack = hev_owner_snapshot(f.owner);
+  assert(after_idle_ack.pool_allocations == before_idle_ack.pool_allocations);
+  assert(after_idle_ack.input_copy_calls == before_idle_ack.input_copy_calls + 1);
+  assert(ack_step.quanta == 0 && !ack_step.runnable);
+  assert(after_idle_ack.tcp_resume_rounds[2] == before_idle_ack.tcp_resume_rounds[2]);
+  assert(after_idle_ack.tcp_resume_idle[2] == before_idle_ack.tcp_resume_idle[2]);
+
+  /* Phase 2: Peer sends a second 24-byte sub-MSS reply and immediately closes (FIN). */
+  uint8_t msg2[24];
+  for (unsigned i = 0; i < sizeof(msg2); ++i) msg2[i] = data_byte(&f, sizeof(msg) + i);
+  assert(send(peer, msg2, sizeof(msg2), MSG_NOSIGNAL) == (ssize_t)sizeof(msg2));
+  assert(shutdown(peer, SHUT_WR) == 0);
   assert(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN));
 
   hev_owner_snapshot_t before_rx = hev_owner_snapshot(f.owner);
@@ -2078,12 +2102,11 @@ static void pure_ack_and_short_eof_coalesce(int family)
   assert(step.quanta == 1);
   consume(&f);
   hev_owner_snapshot_t after_rx = hev_owner_snapshot(f.owner);
-  assert(f.received == sizeof(msg));
+  assert(f.received == sizeof(msg) + sizeof(msg2));
   assert(f.fins == 1);
   assert(after_rx.tcp_resume_idle[0] == before_rx.tcp_resume_idle[0]);
 
   /* Pure zero-payload TCP ACK uses stack custom pbuf (0 PBUF_POOL allocs). */
-  f.ack_released = 1;
   hev_owner_snapshot_t before_ack = hev_owner_snapshot(f.owner);
   inject(&f, 16, f.send_seq, 0, 0);
   hev_owner_snapshot_t after_ack = hev_owner_snapshot(f.owner);

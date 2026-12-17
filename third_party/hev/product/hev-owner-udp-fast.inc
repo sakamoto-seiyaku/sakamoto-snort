@@ -294,11 +294,11 @@ static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
        * request rotates to the tail; never retry a blocked fd inline. */
       owner_session_t *head = owner->udp.ready;
       unsigned count = head->fast.count < UDP_BATCH ? head->fast.count : UDP_BATCH;
-      udp_flush_ready(head, count, now_ms());
+      udp_flush_ready(head, count, owner_now_ms(owner));
       if (s->closing) return 1;
     } else if (owner->stats.udp_fast_pending >= UDP_BLOCKS / 2 &&
                s->fast.ready_link && s->fast.count >= UDP_BATCH) {
-      udp_flush_ready(s, UDP_BATCH, now_ms());
+      udp_flush_ready(s, UDP_BATCH, owner_now_ms(owner));
       if (s->closing) return 1;
     }
     if (input_credits_used(owner) >= owner->config.max_input_packets ||

@@ -717,7 +717,7 @@ static int tcp_pool_pop(hev_owner_t *owner, int family, hev_owner_binding_t *bin
     return -1;
   unsigned fam = family == AF_INET6 ? 1U : 0U;
   tcp_pool_family_t *pool = &owner->tcp_pool[fam];
-  uint64_t now = now_ms();
+  uint64_t now = owner_now_ms(owner);
   int best_idx = -1;
   uint64_t best_dl = UINT64_MAX;
   int family_idle = pool->last_use_ms && now >= pool->last_use_ms + HEV_OWNER_POOL_IDLE_MS;
@@ -773,7 +773,7 @@ static void tcp_pool_invalidate_family_ready(hev_owner_t *owner, int family)
       ++owner->stats.tcp_pool_invalidated;
     }
   }
-  pool->refill_backoff_until_ms = now_ms() + HEV_OWNER_POOL_BACKOFF_MS;
+  pool->refill_backoff_until_ms = owner_now_ms(owner) + HEV_OWNER_POOL_BACKOFF_MS;
 }
 
 static void tcp_pool_refill(hev_owner_t *owner, int family)
@@ -784,7 +784,7 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
     return;
   unsigned fam = family == AF_INET6 ? 1U : 0U;
   tcp_pool_family_t *pool = &owner->tcp_pool[fam];
-  uint64_t now = now_ms();
+  uint64_t now = owner_now_ms(owner);
   if (pool->refill_backoff_until_ms && now < pool->refill_backoff_until_ms)
     return;
   pool->last_use_ms = now;
@@ -997,7 +997,7 @@ static void begin_broker(owner_session_t *s)
   hev_owner_t *owner = s->owner;
   set_stage(s, BROKER_PENDING);
   s->broker_state = 1;
-  s->deadline = now_ms() + owner->config.broker_timeout_ms;
+  s->deadline = owner_now_ms(owner) + owner->config.broker_timeout_ms;
   ++owner->stats.broker_requested;
   if (++owner->stats.broker_pending > owner->stats.broker_peak)
     owner->stats.broker_peak = owner->stats.broker_pending;
@@ -1245,9 +1245,9 @@ udp_acquire_socket:
     goto finished;
   }
   if (!mdns) udp_fast_index(session);
-  session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
+  session->deadline = owner_now_ms(owner) + owner->config.udp_idle_timeout_ms;
   while (owner->stats.running && !session->closing) {
-    uint64_t now = now_ms();
+    uint64_t now = owner_now_ms(owner);
     if (now >= session->deadline) break;
     /* HEV wakes a task, not a particular direction. Confirm readiness on
      * wake (including the continuation of an edge-triggered read burst).
@@ -1350,7 +1350,7 @@ static void receive_input(void *opaque, struct udp_pcb *pcb, struct pbuf *packet
     pbuf_copy_partial(packet, owner->scratch, length, 0);
     pbuf_free(packet);
     select_input_context(session);
-    session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
+    session->deadline = owner_now_ms(owner) + owner->config.udp_idle_timeout_ms;
     owner->config.local_udp(owner->config.opaque, owner->config.generation,
       session->id, owner->scratch, length);
     owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
@@ -1399,7 +1399,7 @@ static owner_session_t *new_udp_session(hev_owner_t *owner, struct udp_pcb *pcb)
     session->facts.availability &= HEV_OWNER_UID_KNOWN;
     session->id = ++owner->session_serial;
     session->facts.transport_session = session->id;
-    session->deadline = now_ms() + owner->config.udp_idle_timeout_ms;
+    session->deadline = owner_now_ms(owner) + owner->config.udp_idle_timeout_ms;
     admit_session(session);
     ++owner->stats.local_udp_sessions;
     if (owner->stats.local_udp_sessions > owner->stats.local_udp_peak)
@@ -1915,7 +1915,7 @@ acquire_socket:
       if (session->pcb && session->pcb->local_port != 53)
         tcp_pool_refill(owner, family);
       while (owner->stats.running && !session->closing && session->broker_state == 1) {
-        uint64_t now = now_ms();
+        uint64_t now = owner_now_ms(owner);
         if (now >= session->deadline) {
           failure(owner, HEV_OWNER_FAULT_BROKER_TIMEOUT, session->id, ETIMEDOUT);
           goto finished;
@@ -1935,6 +1935,7 @@ acquire_socket:
     failure(owner, HEV_OWNER_FAULT_SOCKET_IO, session->id, errno);
     goto finished;
   }
+  session->task->io_events = 0;
   uint64_t connect_start = now_ns();
   int connected = owner_connect_protected(owner, socket_owner->fd,
                                           (struct sockaddr *)&destination,
@@ -1990,34 +1991,44 @@ acquire_socket:
     goto finished;
   }
   if (used_direct_auth) owner->direct_auth_consecutive_failures = 0;
-  session->deadline = now_ms() + 10000; /* Pinned HEV connect-timeout default. */
-  while (connected && owner->stats.running && !session->closing) {
-    struct pollfd descriptor = {socket_owner->fd, POLLOUT, 0};
-    int ready = poll(&descriptor, 1, 0);
-    if (ready < 0 && errno != EINTR) {
-      connect_failure(session, errno);
-      goto finished;
-    }
-    if (ready > 0 && descriptor.revents) {
-      int error = 0;
-      socklen_t size = sizeof(error);
-      int queried = getsockopt(socket_owner->fd, SOL_SOCKET, SO_ERROR, &error, &size);
-      trace(owner, "tcp_connect_ready", session->id, transport,
-            (size_t)descriptor.revents, error, (unsigned)queried);
-      if (queried || error) {
-        trace(owner, "tcp_connect_failed", session->id, transport, 0, error, 6);
-        connect_failure(session, queried ? errno : error);
+  if (connected) {
+    session->deadline = owner_now_ms(owner) + 10000; /* Pinned HEV connect-timeout default. */
+    while (connected && owner->stats.running && !session->closing) {
+      unsigned int events = session->task->io_events & (POLLOUT | POLLERR | POLLHUP);
+      if (events) {
+        session->task->io_events &= ~POLLOUT;
+        int error = 0;
+        socklen_t size = sizeof(error);
+        int queried = getsockopt(socket_owner->fd, SOL_SOCKET, SO_ERROR, &error, &size);
+        trace(owner, "tcp_connect_ready", session->id, transport,
+              (size_t)events, error, (unsigned)queried);
+        if (queried || error) {
+          trace(owner, "tcp_connect_failed", session->id, transport, 0, error, 6);
+          connect_failure(session, queried ? errno : error);
+          goto finished;
+        }
+        connected = 0;
+        break;
+      }
+      uint64_t now = owner_now_ms(owner);
+      if (now >= session->deadline) {
+        connect_failure(session, ETIMEDOUT);
         goto finished;
       }
-      connected = 0;
-      break;
+      hev_task_sleep((unsigned)(session->deadline - now));
+      if (!owner->stats.running || session->closing) goto finished;
+      if (!(session->task->io_events & (POLLOUT | POLLERR | POLLHUP))) {
+        /* Fallback poll only if woken without a reactor event (e.g. spurious wake). */
+        struct pollfd descriptor = {socket_owner->fd, POLLOUT, 0};
+        int ready = poll(&descriptor, 1, 0);
+        if (ready < 0 && errno != EINTR) {
+          connect_failure(session, errno);
+          goto finished;
+        }
+        if (ready > 0 && descriptor.revents)
+          session->task->io_events |= (unsigned int)descriptor.revents;
+      }
     }
-    uint64_t now = now_ms();
-    if (now >= session->deadline) {
-      connect_failure(session, ETIMEDOUT);
-      goto finished;
-    }
-    hev_task_sleep((unsigned)(session->deadline - now));
   }
   if (!owner->stats.running || session->closing) goto finished;
   trace(owner, "tcp_connected", session->id, transport, 0, socket_owner->fd, 6);

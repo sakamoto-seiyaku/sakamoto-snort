@@ -794,24 +794,34 @@ static void credit_pressure(void) {
   for (unsigned j=0; j<48; ++j)
     assert(product_handoff_credit_reserve(g,0,PRODUCT_HANDOFF_PRIMARY,j+81));
   dequeue(31);
-  free_original(1); assert(!adds && tun.lanes[0].primary_waiting);
+  /* 32-slot hysteresis on TUN_PAUSE_PENDING_FULL: freeing 31 stays paused
+   * without touching credit wait; freeing the 32nd checks credit and arms it. */
+  for (unsigned k=1; k<=31; ++k) free_original(k);
+  assert(!adds && !tun.lanes[0].primary_waiting);
+  free_original(32); assert(!adds && tun.lanes[0].primary_waiting);
   free_return(); assert(!adds);
   dequeue(1); assert(interrupts==1);
   product_vpn_tun_credit_node_fn(&vm,0,0);
-  callback(); assert(reads==257 && tun.lanes[0].capture.count==256 && adds==1);
+  callback(); assert(reads==258 && tun.lanes[0].capture.count==226 && adds==1);
 }
 static void blocked_reads(void) {
   reset(64,256); callback(); callback(); callback(); callback(); audit(256,256);
   assert(tun.lanes[0].pause_pending_full==1);
-  free_original(2); free_return();
-  assert(adds==1 && tun.lanes[0].capture.count==255 && tun.lanes[0].resume_original_freed==1);
+  /* Hysteresis keeps reads paused until capture.count <= TUN_PENDING - 32. */
+  for (unsigned k=2; k<=32; ++k) free_original(k);
+  free_return();
+  assert(!adds && tun.lanes[0].capture.count==225 && !tun.lanes[0].resume_original_freed);
+  free_original(33);
+  assert(adds==1 && tun.lanes[0].capture.count==224 && tun.lanes[0].resume_original_freed==1);
   reset(64,258); callback(); free_original(2); callback(); callback(); callback();
   assert(tun.lanes[0].capture.count==255 && !pauses);
   callback(); assert(!tun.lanes[0].pause_next_slot_busy && reads==257);
   assert(tun.lanes[0].pause_pending_full==1 && tun.lanes[0].capture.slots[2].token==258);
   free_return(); assert(!adds && !tun.lanes[0].resume_return_freed);
-  free_original(3); assert(adds==1 && tun.lanes[0].resume_original_freed==1);
-  callback(); assert(reads==258 && tun.lanes[0].capture.count==256 && !tun.lanes[0].resume_without_progress);
+  for (unsigned k=3; k<=33; ++k) free_original(k);
+  assert(!adds && !tun.lanes[0].resume_original_freed);
+  free_original(34); assert(adds==1 && tun.lanes[0].resume_original_freed==1);
+  callback(); assert(reads==258 && tun.lanes[0].capture.count==225 && !tun.lanes[0].resume_without_progress);
   assert(tun.lanes[0].capture.slots[3].token==259 && tun.lanes[0].capture.slots[1].token==1);
   n1(64,3,48); tun.lanes[0].fault_capture_alloc_at=1; callback();
   assert(tun.lanes[0].pause_native_buffer==1 && scheduled && !tun.lanes[0].capture.count);

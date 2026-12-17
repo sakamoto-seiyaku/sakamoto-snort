@@ -105,7 +105,7 @@ case "$vpn_reactor_cadence" in
   0|1|4) ;;
   *) echo "SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE must be 0|1|4" >&2; exit 2 ;;
 esac
-vpn_udp_batch_size="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE-16}"
+vpn_udp_batch_size="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE-32}"
 case "$vpn_udp_batch_size" in
   16|32) ;;
   *) echo "SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE must be 16|32" >&2; exit 2 ;;
