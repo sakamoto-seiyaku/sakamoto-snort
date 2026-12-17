@@ -255,7 +255,11 @@ static void release_input_bufs(void *opaque, const uint32_t *handles, unsigned c
   (void)opaque;
   if (!count) return;
   vlib_main_t *vm = vlib_get_main();
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  /* Acquire-synchronize with any cross-thread ref_count decrement (when
+   * local_ingress_complete==0 or on trace/fragment packets freed by tun_io)
+   * before vlib_buffer_free_inline() observes ref_count==1 via SIMD fast path. */
+  for (unsigned i = 0; i < count; ++i)
+    (void)clib_atomic_load_acq_n(&vlib_get_buffer(vm, handles[i])->ref_count);
   vlib_buffer_free(vm, (u32 *)handles, count);
   product_vpn_tun_trim_owner_buffer_cache(vm);
 }

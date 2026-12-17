@@ -241,7 +241,7 @@ static u32 tun_drain_local_releases(tun_lane_t *lane)
   for (u32 owner = 0; owner < owners_n; ++owner) {
     tun_local_release_q_t *q = &local_releases[owner];
     u32 head = q->head;
-    u32 tail = __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE);
+    u32 tail = __atomic_load_n(&q->tail, __ATOMIC_SEQ_CST);
     if (head == tail) continue;
     while (head != tail) {
       tun_local_release_entry_t e = q->ring[head & (TUN_LOCAL_RELEASE_RING - 1U)];
@@ -531,7 +531,8 @@ VLIB_NODE_FN(product_vpn_tun_credit_node)
       else tun_arm_admit(lane, lane->hold.pending);
     }
   }
-  if (drained && lane->read_paused == TUN_PAUSE_PENDING_FULL)
+  if (lane->read_paused == TUN_PAUSE_PENDING_FULL &&
+      (drained || lane->capture.count < TUN_PENDING))
     tun_resume_reads(vm, TUN_RESUME_ORIGINAL);
   else if (lane->read_paused == TUN_PAUSE_NATIVE_BUFFER)
     tun_resume_reads(vm, TUN_RESUME_RETURN);
@@ -698,9 +699,9 @@ void product_vpn_tun_trim_owner_buffer_cache(vlib_main_t *vm)
   vlib_buffer_pool_t *bp = vlib_get_buffer_pool(vm, bpi);
   if (!bp || !bp->buffers || !bp->threads || vm->thread_index >= vec_len(bp->threads)) return;
   vlib_buffer_pool_thread_t *bpt = vec_elt_at_index(bp->threads, vm->thread_index);
-  if (PREDICT_TRUE(!bpt->n_cached)) return;
+  if (PREDICT_FALSE(!bpt->n_cached)) return;
   u32 keep, hi;
-  if (PREDICT_TRUE(bp->n_buffers >= 1024U && vec_len(bp->threads) <= 8U)) {
+  if (PREDICT_TRUE(bp->n_buffers >= 2048U && vec_len(bp->threads) <= 8U)) {
     keep = 64U;
     hi = 192U;
   } else {
@@ -708,7 +709,9 @@ void product_vpn_tun_trim_owner_buffer_cache(vlib_main_t *vm)
     keep = bp->n_buffers / (n_threads ? 4U * n_threads : 4U);
     if (keep > 64U) keep = 64U;
     if (keep < 16U && bp->n_buffers >= 64U * (n_threads ? n_threads : 1U)) keep = 16U;
-    hi = keep + 32U;
+    u32 headroom = keep < 32U ? keep : 32U;
+    if (!headroom) headroom = 1U;
+    hi = keep + headroom;
   }
   if (hi > VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ) hi = VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ;
   if (PREDICT_TRUE(bpt->n_cached < hi)) {
@@ -879,6 +882,7 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
   }
   if (!accepted) {
     vlib_buffer_free(vm, &bi, 1);
+    product_vpn_tun_trim_owner_buffer_cache(vm);
     if (!product_vpn_return_stamp_release(&owner->stamps, generation, token)) abort();
     tun_release_credit(owner_index, generation);
     fprintf(stderr, "s237 event=return_rejected_free generation=%llu serial=%llu buffer=%u token=%llu\n",
@@ -1049,6 +1053,7 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   }
   if (!accepted) {
     vlib_buffer_free(vm, &bi, 1);
+    product_vpn_tun_trim_owner_buffer_cache(vm);
     if (!product_vpn_return_stamp_release(&owner->stamps, generation, token)) abort();
     tun_release_credit(owner_index, generation);
     fprintf(stderr, "s237 event=return_rejected_free generation=%llu serial=%llu buffer=%u token=%llu\n",
@@ -1442,7 +1447,9 @@ void product_vpn_tun_return_freed(vlib_main_t *vm, u32 bi,
       !product_vpn_return_stamp_release(&returns[o->packet_id - 1].stamps,
                                          o->queue_generation, o->token)) abort();
   tun_release_credit(o->packet_id - 1, o->queue_generation);
-  if (worker == lane->origin_worker && lane->read_paused == TUN_PAUSE_NATIVE_BUFFER)
+  if (worker != lane->origin_worker)
+    product_vpn_tun_trim_owner_buffer_cache(vm);
+  else if (lane->read_paused == TUN_PAUSE_NATIVE_BUFFER)
     tun_resume_reads(vm, TUN_RESUME_RETURN);
   if (frame->flags & PRODUCT_COMPLETION_TRACE)
     fprintf(stderr, "s239 event=return_credit_released owner=%u thread=%u generation=%llu token=%llu buffer=%u in_use=%u capacity=%u after_native_free=1\n",
@@ -2171,7 +2178,9 @@ VLIB_CLI_COMMAND(product_tun_capture_batch_command, static) = {
 
 static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *command) {
   (void) input; (void) command;
-  (void)tun_drain_local_releases(&tun.lanes[0]);
+  if (tun_drain_local_releases(&tun.lanes[0]) &&
+      tun.lanes[0].read_paused == TUN_PAUSE_PENDING_FULL)
+    tun_credit_interrupt(&tun.lanes[0]);
   tun_result_t total = tun_totals();
   const tun_lane_t *lane = &tun.lanes[0];
   vlib_cli_output(vm, "tun.options owner_local_return=%u owner_local_mask=0x%llx local_ingress_complete=%u admit_hold=%u adaptive_alloc=%u return_buf_cache=%u active_writers=%u",

@@ -760,6 +760,9 @@ int main(void){
 for field in ("return_credit_peak", "return_credit_empty_transitions",
               "return_credit_recoveries", "return_credit_sequence_exhausted"):
     assert f"{field}=%" in function("tun_status")
+assert "tun_drain_local_releases(&tun.lanes[0]) &&" in function("tun_status")
+assert "tun_credit_interrupt(&tun.lanes[0])" in function("tun_status")
+assert "(drained || lane->capture.count < TUN_PENDING)" in function("VLIB_NODE_FN(product_vpn_tun_credit_node)")
 assert "(sequence << 7) | slot" in function("return_token_make")
 with tempfile.TemporaryDirectory(prefix="sakamoto-vpn-return-") as temporary:
     directory = Path(temporary)

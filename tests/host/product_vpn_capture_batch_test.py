@@ -823,6 +823,18 @@ static void blocked_reads(void) {
   tun.lanes[0].fault_capture_alloc_at=2; callback(); assert(tun.lanes[0].pause_native_buffer==2 && scheduled);
   scheduled=0; product_vpn_tun_buffer_retry_node_fn(&vm,0,0);
   assert(adds==2 && tun.lanes[0].resume_without_progress==1); callback(); audit(3,3);
+  /* P1-1 regression: external drain (e.g. tun_status() under CLI barrier)
+   * releases pending slots while paused in TUN_PAUSE_PENDING_FULL; credit_node
+   * running next with drained==0 must still resume TUN reads. */
+  reset(64,256); callback(); callback(); callback(); callback(); audit(256,256);
+  assert(tun.lanes[0].read_paused==TUN_PAUSE_PENDING_FULL && tun.lanes[0].capture.count==256);
+  local_releases[0].ring[0]=(tun_local_release_entry_t){
+    .token=1,.buffer=tun.lanes[0].capture.slots[1].buffer,.flags=TUN_LOCAL_REL_ADMITTED};
+  __atomic_store_n(&local_releases[0].tail,1,__ATOMIC_RELEASE);
+  assert(tun_drain_local_releases(&tun.lanes[0])==1 && tun.lanes[0].capture.count==255);
+  assert(tun.lanes[0].read_paused==TUN_PAUSE_PENDING_FULL && adds==0);
+  product_vpn_tun_credit_node_fn(&vm,0,0);
+  assert(tun.lanes[0].read_paused==TUN_READ_ACTIVE && adds==1 && tun.lanes[0].resume_original_freed==1);
 }
 static void cached_probes(void) {
   reset(64,0);
