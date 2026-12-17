@@ -748,22 +748,42 @@ void product_vpn_tun_release_return_bufs(
   vlib_main_t *vm, const u32 *bis, unsigned count)
 {
   if (!vm || !bis || !count) return;
-  if (vm->thread_index && vlib_get_worker_index(vm->thread_index) < active_owner_count() &&
-      tun.return_buf_cache && !tun.graph_quiesced) {
-    tun_return_owner_t *owner = &returns[vlib_get_worker_index(vm->thread_index)];
-    u32 cap = (u32)(sizeof(owner->cached_buffers) / sizeof(owner->cached_buffers[0]));
-    u32 room = cap - owner->cached_count;
-    u32 keep = count < room ? count : room;
-    for (u32 i = 0; i < keep; ++i)
-      owner->cached_buffers[owner->cached_count++] = bis[i];
-    if (count > keep) {
-      vlib_buffer_free(vm, (u32 *)(bis + keep), count - keep);
-      product_vpn_tun_trim_owner_buffer_cache(vm);
+  int can_cache = vm->thread_index &&
+                  vlib_get_worker_index(vm->thread_index) < active_owner_count() &&
+                  tun.return_buf_cache && !tun.graph_quiesced;
+  tun_return_owner_t *owner = can_cache ? &returns[vlib_get_worker_index(vm->thread_index)] : NULL;
+  u32 cap = owner ? (u32)(sizeof(owner->cached_buffers) / sizeof(owner->cached_buffers[0])) : 0U;
+  u32 exclusive[16];
+  u32 n_exclusive = 0;
+  int freed_any = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    u32 bi = bis[i];
+    vlib_buffer_t *b = vlib_get_buffer(vm, bi);
+    /* Acquire-synchronize with any cross-thread ref_count decrement before
+     * reusing or bulk-freeing. Shared buffers (ref_count > 1) must be freed
+     * one-by-one so vlib_buffer_free_inline takes the atomic decrement path. */
+    if (__atomic_load_n(&b->ref_count, __ATOMIC_ACQUIRE) == 1U) {
+      if (owner && owner->cached_count < cap) {
+        owner->cached_buffers[owner->cached_count++] = bi;
+      } else {
+        exclusive[n_exclusive++] = bi;
+        if (n_exclusive == 16U) {
+          vlib_buffer_free(vm, exclusive, n_exclusive);
+          n_exclusive = 0;
+          freed_any = 1;
+        }
+      }
+    } else {
+      vlib_buffer_free(vm, &bi, 1U);
+      freed_any = 1;
     }
-    return;
   }
-  vlib_buffer_free(vm, (u32 *)bis, count);
-  product_vpn_tun_trim_owner_buffer_cache(vm);
+  if (n_exclusive) {
+    vlib_buffer_free(vm, exclusive, n_exclusive);
+    freed_any = 1;
+  }
+  if (freed_any)
+    product_vpn_tun_trim_owner_buffer_cache(vm);
 }
 
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
@@ -830,6 +850,10 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
   u64 token = return_token_make(owner_index, sequence + 1, (u32)stamp_index);
   vlib_buffer_t *buffer = vlib_get_buffer(vm, bi);
   vlib_buffer_reset(buffer);
+#ifdef VLIB_BUFFER_NEXT_PRESENT
+  buffer->flags &= ~(VLIB_BUFFER_NEXT_PRESENT | VLIB_BUFFER_TOTAL_LENGTH_VALID |
+                     VLIB_BUFFER_IS_TRACED);
+#endif
 #ifndef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   clib_memset(buffer->opaque, 0, sizeof(buffer->opaque));
   clib_memset(buffer->opaque2, 0, sizeof(buffer->opaque2));
@@ -995,6 +1019,10 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
   }
   vlib_buffer_t *buffer = vlib_get_buffer(vm, bi);
   vlib_buffer_reset(buffer);
+#ifdef VLIB_BUFFER_NEXT_PRESENT
+  buffer->flags &= ~(VLIB_BUFFER_NEXT_PRESENT | VLIB_BUFFER_TOTAL_LENGTH_VALID |
+                     VLIB_BUFFER_IS_TRACED);
+#endif
 #ifndef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   clib_memset(buffer->opaque, 0, sizeof(buffer->opaque));
   clib_memset(buffer->opaque2, 0, sizeof(buffer->opaque2));

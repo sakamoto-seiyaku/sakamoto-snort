@@ -64,7 +64,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef int16_t i16; typedef uint32_t 
 typedef double f64;
 typedef struct {u32 thread_index;} vlib_main_t;
 typedef struct {u32 node_index;} vlib_node_runtime_t;
-typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;i16 current_data;} vlib_buffer_t;
+typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;i16 current_data;u8 ref_count;} vlib_buffer_t;
 typedef struct {u32 bi; u8 *base; u16 headroom; u16 max_payload;} product_vpn_tun_return_buf_t;
 #define TUN_CONTROL_SLOTS 4
 #define CLIB_CACHE_LINE_BYTES 64
@@ -149,7 +149,7 @@ static int vlib_buffer_alloc(vlib_main_t *vm,u32 *index,u32 count){
  if(alloc_max_batch && n>alloc_max_batch)n=alloc_max_batch;
  if(allocated+n>64)n=64-allocated;
  assert(n>0);
- for(u32 i=0;i<n;++i){index[i]=allocated++;live[index[i]]=1;}
+ for(u32 i=0;i<n;++i){index[i]=allocated++;live[index[i]]=1;buffers[index[i]].ref_count=1;}
  return (int)n;
 }
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index){assert(vm && index<allocated && live[index]);return buffers+index;}
@@ -159,8 +159,11 @@ static u32 vlib_buffer_get_default_data_size(vlib_main_t *vm){assert(vm);return 
 static void vlib_buffer_free(vlib_main_t *vm,u32 *index,u32 count){
  assert(vm && count>=1);
  for(u32 i=0;i<count;++i){
-  assert(index[i]<allocated && live[index[i]] && !freed[index[i]]);
-  live[index[i]]=0;freed[index[i]]++;
+  assert(index[i]<allocated && live[index[i]] && buffers[index[i]].ref_count>=1);
+  if(--buffers[index[i]].ref_count==0){
+   assert(!freed[index[i]]);
+   live[index[i]]=0;freed[index[i]]++;
+  }
  }
 }
 static void tun_resume_reads(vlib_main_t *vm,tun_resume_t reason){
@@ -347,7 +350,7 @@ static void stop_with_original(unsigned capacity_failure){
  reset();
  vlib_main_t io={owners+1};
  u32 index=allocated++;
- live[index]=1;
+ live[index]=1; buffers[index].ref_count=1;
  ++scheduled;
  tun.lanes[0].capture.last_token=254;
  u64 token=product_vpn_pending_next(&tun.lanes[0].capture);
@@ -658,6 +661,11 @@ static void zerocopy_return_paths(void){
  u32 unused[2]={zbufs[2].bi,zbufs[3].bi};
  product_vpn_tun_release_return_bufs(&owner_vm,unused,2);
  assert(returns[0].cached_count==14 && !freed[unused[0]] && !freed[unused[1]]);
+ /* Shared buffer (ref_count==2, e.g. TCP ZC aborted while in VPP graph) must NOT
+  * be cached into owner->cached_buffers[]; it must decrement ref_count 2->1 only. */
+ buffers[zbufs[1].bi].ref_count=2;
+ product_vpn_tun_release_return_bufs(&owner_vm,&zbufs[1].bi,1);
+ assert(returns[0].cached_count==14 && buffers[zbufs[1].bi].ref_count==1 && live[zbufs[1].bi] && !freed[zbufs[1].bi]);
 
  /* Submit buffer 0 zero-copy at offset 36 (headroom 64 - 28B IPv4+UDP hdr). */
  const u8 wire[36]={0x45,0,0,36,0,1,0,0,64,17,0,0,10,0,0,1,10,0,0,2,0x12,0x34,0x56,0x78,0,16,0,0,
@@ -697,7 +705,7 @@ static void local_ingress_completion(void){
  tun.lanes[0].read_paused=TUN_PAUSE_PENDING_FULL;
  __atomic_store_n(&tun.lanes[0].read_paused_atomic,(u32)TUN_PAUSE_PENDING_FULL,__ATOMIC_RELEASE);
  u32 bi0=allocated++, bi1=allocated++;
- live[bi0]=live[bi1]=1; scheduled+=2;
+ live[bi0]=live[bi1]=1; buffers[bi0].ref_count=buffers[bi1].ref_count=1; scheduled+=2;
  u64 tok0=product_vpn_pending_next(&tun.lanes[0].capture);
  product_vpn_pending_commit(&tun.lanes[0].capture,tok0,bi0);
  u64 tok1=product_vpn_pending_next(&tun.lanes[0].capture);

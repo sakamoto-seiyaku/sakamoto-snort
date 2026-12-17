@@ -1,0 +1,65 @@
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -66,9 +66,12 @@
+     if (self->direct_tx_eof)
+         return -1;
+     if (self->queue) {
+-        for (p = self->queue; p && (iovc < 64); p = p->next, iovc++) {
++        for (p = self->queue; p && (iovc < 64); p = p->next) {
++            if (!p->len)
++                continue;
+             iov[iovc].iov_base = p->payload;
+             iov[iovc].iov_len = p->len;
++            iovc++;
+         }
+     } else if (self->pcb_eof) {
+         res = -1;
+@@ -158,6 +161,20 @@
+     const size_t mss = tcp_mss (self->pcb);
+     size_t budget = segments * mss;
+     self->direct_credit_blocked = 0;
++    hev_lwip_context_t *zc_ctx = hev_lwip_context_current ();
++    if (segments && !self->direct_rx_eof && !self->direct_read_drained &&
++        !tcp_read_full (self) && !self->buffer->rda_size &&
++        zc_ctx && zc_ctx->tcp_tx_zc_read_commit) {
++        int zc_res = zc_ctx->tcp_tx_zc_read_commit (
++            zc_ctx->tcp_opaque, self, segments, mss, budget);
++        if (zc_res != 0) {
++            if (zc_res == -2)
++                return -2;
++            res = zc_res > 1 ? 1 : 0;
++            hev_task_mutex_lock (self->mutex);
++            goto commit_done;
++        }
++    }
+     if (!segments) {
+         /* A full, committed ring needs an ACK, not a FIFO slot
+          * or a 4 ms credit probe. Still run tcp_output below: a sendable
+@@ -299,6 +316,7 @@
+         budget -= length;
+         res = 1;
+     }
++commit_done:
+     /* Callback rejection is one output-submission result. lwIP retains its
+      * segment for retry; later VPP Policy DROP is not even reported here. */
+     if (self->pcb && res != -2 &&
+@@ -355,8 +373,17 @@
+ {
+     HevSocks5SessionTCP *self = arg;
+     HevTask *task = self->data.task;
+-    int full = self->buffer->use_size == self->buffer->max_size;
+-    hev_ring_buffer_read_release (self->buffer, len);
++    hev_lwip_context_t *ctx = hev_lwip_context_current ();
++    int full = (self->buffer->use_size == self->buffer->max_size) ||
++               (!self->buffer->use_size && pcb->snd_buf == len);
++    u16_t ring_part = len;
++    if (ctx && ctx->tcp_in_zc_acked) {
++        u32_t zc_part = LWIP_MIN ((u32_t)len, (u32_t)ctx->tcp_in_zc_acked);
++        ctx->tcp_in_zc_acked = (tcpwnd_size_t)(ctx->tcp_in_zc_acked - zc_part);
++        ring_part = (u16_t)(len - zc_part);
++    }
++    if (ring_part)
++        hev_ring_buffer_read_release (self->buffer, ring_part);
+ 
+     if (self->direct && task && task->state == HEV_TASK_WAITING &&
+         !self->queue && !self->pcb_eof && !self->direct_rx_eof &&

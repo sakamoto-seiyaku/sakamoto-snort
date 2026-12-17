@@ -169,6 +169,8 @@ struct hev_owner {
   uint64_t pool_serial;
   uint32_t tcp_pool_cap;
   uint32_t vpp_rx_borrowed;
+  uint32_t vpp_tcp_rx_borrowed;
+  uint32_t vpp_tx_borrowed;
   tcp_pool_family_t tcp_pool[2]; /* 0=AF_INET, 1=AF_INET6 */
   uint32_t direct_auth_mode;
   uint32_t direct_network_context;
@@ -257,6 +259,328 @@ static void fast_stack_pbuf_free(struct pbuf *p)
 {
   fast_stack_pbuf_t *custom = (fast_stack_pbuf_t *)p;
   custom->freed = 1;
+}
+
+/* Direct TCP zero-copy VPP buffer wrappers:
+ * - Return (TX) ZC places tcp_zc_pbuf_t inside the first 64B of vlib_buffer_t->data[]
+ *   with 128B headroom (offsets 64..191) for IPv6+TCP+TS headers and payload at 192.
+ * - Ingress (RX) ZC copies only the mutable <=128B L3+L4 header into a PBUF_RAM
+ *   and chains a custom PBUF_REF referencing immutable payload in vlib_buffer_t->data[]. */
+enum {
+  TCP_ZC_PAYLOAD_OFF = 192U,
+  TCP_ZC_MIN_READ = 512U,
+  TCP_ZC_MAX_BATCH = 4U,
+};
+
+typedef struct {
+  struct pbuf_custom base;
+  hev_owner_t *owner;
+  uint32_t handle;
+  uint32_t capacity;
+  uint8_t *base_ptr;
+} tcp_zc_pbuf_t;
+_Static_assert(sizeof(tcp_zc_pbuf_t) <= 64U, "tcp_zc_pbuf_t must fit within 64B prefix");
+
+typedef struct {
+  struct pbuf_custom base;
+  hev_owner_t *owner;
+  uint32_t handle;
+} tcp_rx_zc_pbuf_t;
+
+static void tcp_zc_pbuf_free(struct pbuf *p)
+{
+  tcp_zc_pbuf_t *zc = (tcp_zc_pbuf_t *)p;
+  hev_owner_t *owner = zc->owner;
+  uint32_t handle = zc->handle;
+  if (!owner || !owner->vpp_tx_borrowed) abort();
+  --owner->vpp_tx_borrowed;
+  owner->stats.vpp_tx_borrowed = owner->vpp_tx_borrowed;
+  owner->config.release_return_bufs(owner->config.opaque, &handle, 1U);
+}
+
+static int tcp_zc_pbuf_busy(const struct pbuf *p)
+{
+  if (!p || !(p->flags & PBUF_FLAG_IS_CUSTOM)) return 0;
+  const struct pbuf_custom *pc = (const struct pbuf_custom *)p;
+  if (pc->custom_free_function != tcp_zc_pbuf_free) return 0;
+  const tcp_zc_pbuf_t *zc = (const tcp_zc_pbuf_t *)p;
+  return zc->owner->config.return_buf_busy(zc->owner->config.opaque, zc->handle);
+}
+
+static void tcp_rx_zc_pbuf_free(struct pbuf *p)
+{
+  tcp_rx_zc_pbuf_t *rx = (tcp_rx_zc_pbuf_t *)p;
+  hev_owner_t *owner = rx->owner;
+  uint32_t handle = rx->handle;
+  if (!owner || !owner->vpp_rx_borrowed || !owner->vpp_tcp_rx_borrowed) abort();
+  --owner->vpp_rx_borrowed;
+  --owner->vpp_tcp_rx_borrowed;
+  owner->stats.vpp_rx_borrowed = owner->vpp_rx_borrowed;
+  owner->config.release_input_bufs(owner->config.opaque, &handle, 1U);
+  mem_free(rx);
+}
+
+static inline size_t tcp_payload_header_len(const uint8_t *l3, size_t length)
+{
+  if (length < 41U) return 0;
+  unsigned version = l3[0] >> 4;
+  if (version == 4U) {
+    if (l3[9] != 6U) return 0;
+    size_t ihl = (size_t)(l3[0] & 0x0FU) * 4U;
+    if (ihl < 20U || ihl + 20U > length) return 0;
+    uint16_t frag = (uint16_t)(((uint16_t)(l3[6] & 0x3FU) << 8) | l3[7]);
+    if (frag != 0U) return 0;
+    uint16_t tot = (uint16_t)(((uint16_t)l3[2] << 8) | l3[3]);
+    if ((size_t)tot != length) return 0;
+    size_t doff = (size_t)(l3[ihl + 12U] >> 4) * 4U;
+    if (doff < 20U || ihl + doff > 128U || ihl + doff >= length) return 0;
+    return ihl + doff;
+  }
+#if LWIP_IPV6
+  if (version == 6U) {
+    if (length < 61U || l3[6] != 6U) return 0;
+    uint16_t plen = (uint16_t)(((uint16_t)l3[4] << 8) | l3[5]);
+    if (40U + (size_t)plen != length) return 0;
+    size_t doff = (size_t)(l3[40U + 12U] >> 4) * 4U;
+    if (doff < 20U || 40U + doff > 128U || 40U + doff >= length) return 0;
+    return 40U + doff;
+  }
+#endif
+  return 0;
+}
+
+static void tcp_zc_copy_to_ring(HevRingBuffer *ring, const uint8_t *src, size_t len)
+{
+  struct iovec riov[2];
+  int riovc = hev_ring_buffer_writing(ring, riov);
+  size_t off = 0;
+  for (int r = 0; r < riovc && off < len; ++r) {
+    size_t take = len - off;
+    if (take > riov[r].iov_len) take = riov[r].iov_len;
+    memcpy(riov[r].iov_base, src + off, take);
+    off += take;
+  }
+  if (off != len) abort();
+  hev_ring_buffer_write_finish(ring, len);
+}
+
+static void tcp_zc_release_range(hev_owner_t *owner, const hev_owner_return_buf_t *bufs,
+                                 unsigned from, unsigned to)
+{
+  if (from >= to) return;
+  uint32_t handles[TCP_ZC_MAX_BATCH];
+  unsigned n = 0;
+  for (unsigned i = from; i < to; ++i)
+    handles[n++] = bufs[i].handle;
+  owner->config.release_return_bufs(owner->config.opaque, handles, n);
+}
+
+static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
+                                 unsigned int segments, size_t mss, size_t budget)
+{
+  hev_owner_t *owner = opaque;
+  HevSocks5SessionTCP *self = session_tcp;
+  struct tcp_pcb *pcb = self->pcb;
+  if (!pcb || !segments || !mss) return 0;
+  size_t optlen = 0;
+#if LWIP_TCP_TIMESTAMPS
+  if (pcb->flags & TF_TIMESTAMP) optlen = LWIP_TCP_OPT_LEN_TS_OUT;
+#endif
+  u16_t mss_local = LWIP_MIN(pcb->mss, TCPWND_MIN16(pcb->snd_wnd_max / 2));
+  if (!mss_local) mss_local = pcb->mss;
+#if LWIP_TCP_TIMESTAMPS
+  if (pcb->flags & TF_TIMESTAMP) mss_local = LWIP_MAX(mss_local, LWIP_TCP_OPT_LEN_TS + 1);
+#endif
+  if (mss_local <= optlen) return 0;
+  size_t max_seg = (size_t)(mss_local - optlen);
+  if (max_seg > mss) max_seg = mss;
+
+  size_t ring_room = self->buffer->max_size - self->buffer->use_size;
+  size_t avail = budget;
+  if (avail > pcb->snd_buf) avail = pcb->snd_buf;
+  if (avail > ring_room) avail = ring_room;
+  if (avail < TCP_ZC_MIN_READ) return 0;
+
+  if (owner->vpp_tx_borrowed >= owner->config.tx_zc_borrow_cap) {
+    ++owner->stats.tcp_return_zc_fallbacks;
+    return 0;
+  }
+  u16_t max_q = LWIP_MIN(TCP_SND_QUEUELEN, TCP_SNDQUEUELEN_OVERFLOW);
+  if (pcb->snd_queuelen >= max_q) {
+    ++owner->stats.tcp_return_zc_fallbacks;
+    return 0;
+  }
+
+  unsigned want = (unsigned)((avail + max_seg - 1U) / max_seg);
+  if (want > TCP_ZC_MAX_BATCH) want = TCP_ZC_MAX_BATCH;
+  if (want > segments) want = segments;
+  unsigned cap_left = owner->config.tx_zc_borrow_cap - owner->vpp_tx_borrowed;
+  if (want > cap_left) want = cap_left;
+  unsigned q_left = (unsigned)(max_q - pcb->snd_queuelen);
+  if (want > q_left) want = q_left;
+  if (!want) return 0;
+
+  hev_owner_return_buf_t bufs[TCP_ZC_MAX_BATCH];
+  unsigned got = owner->config.acquire_return_bufs(owner->config.opaque, want, bufs);
+  if (!got) {
+    ++owner->stats.tcp_return_zc_fallbacks;
+    return 0;
+  }
+
+  struct iovec zc_iov[TCP_ZC_MAX_BATCH];
+  size_t rem = avail, requested = 0;
+  unsigned iovc = 0;
+  for (unsigned i = 0; i < got && rem; ++i) {
+    size_t cap = (size_t)bufs[i].headroom + (size_t)bufs[i].max_payload;
+    if (!bufs[i].base || ((uintptr_t)bufs[i].base & 7U) != 0 ||
+        cap <= TCP_ZC_PAYLOAD_OFF + TCP_ZC_MIN_READ) {
+      tcp_zc_release_range(owner, bufs, 0, got);
+      ++owner->stats.tcp_return_zc_fallbacks;
+      return 0;
+    }
+    size_t seg_cap = cap - TCP_ZC_PAYLOAD_OFF;
+    size_t chunk = rem < max_seg ? rem : max_seg;
+    if (chunk > seg_cap) chunk = seg_cap;
+    if (!chunk) break;
+    zc_iov[iovc].iov_base = bufs[i].base + TCP_ZC_PAYLOAD_OFF;
+    zc_iov[iovc].iov_len = chunk;
+    requested += chunk;
+    rem -= chunk;
+    ++iovc;
+  }
+  if (!iovc) {
+    tcp_zc_release_range(owner, bufs, 0, got);
+    return 0;
+  }
+  if (iovc < got) tcp_zc_release_range(owner, bufs, iovc, got);
+
+  self->direct_peeked = 0;
+  ++self->direct_read_calls;
+  ssize_t s = readv(HEV_SOCKS5(self)->fd, zc_iov, (int)iovc);
+  if (s <= 0) {
+    tcp_zc_release_range(owner, bufs, 0, iovc);
+    if (s < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        return -2;
+      ++self->direct_read_blocked;
+      if (errno == EINTR) {
+        ++self->direct_read_eintr;
+        return 2;
+      }
+      ++self->direct_read_eagain;
+      return 1;
+    }
+    ++self->direct_read_eof;
+    self->direct_rx_eof = 1;
+    return 1;
+  }
+
+  self->direct_received_bytes += (uint64_t)s;
+  if ((size_t)s < requested && (size_t)s < mss) {
+    char peek;
+    ssize_t p = recv(HEV_SOCKS5(self)->fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (p == 0) {
+      ++self->direct_read_eof;
+      self->direct_rx_eof = 1;
+    } else if (p < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      ++self->direct_read_blocked;
+      ++self->direct_read_eagain;
+    }
+  }
+
+  if ((size_t)s < TCP_ZC_MIN_READ) {
+    /* Small interactive response: copy into Direct ring so a 10 KiB VPP
+     * buffer is not pinned for a sub-512B segment, then commit immediately. */
+    tcp_zc_copy_to_ring(self->buffer, (const uint8_t *)zc_iov[0].iov_base, (size_t)s);
+    tcp_zc_release_range(owner, bufs, 0, iovc);
+    ++owner->stats.tcp_return_zc_fallbacks;
+    hev_task_mutex_lock(self->mutex);
+    size_t rb = self->buffer->rda_size;
+    if (rb > pcb->snd_buf) rb = pcb->snd_buf;
+    while (rb) {
+      struct iovec riov[2];
+      hev_ring_buffer_reading(self->buffer, riov);
+      size_t len = riov[0].iov_len < rb ? riov[0].iov_len : rb;
+      if (len > max_seg) len = max_seg;
+      u8_t flags = (self->direct_multi_mss || self->direct_push_per_round) && len < rb
+        ? TCP_WRITE_FLAG_MORE : 0;
+      err_t err = tcp_write(pcb, riov[0].iov_base, (u16_t)len, flags);
+      if (err != ERR_OK) {
+        if ((self->direct_multi_mss || self->direct_push_per_round) && self->direct_commits) {
+          struct tcp_seg *tail = pcb->unsent;
+          if (tail) {
+            while (tail->next) tail = tail->next;
+            TCPH_SET_FLAG(tail->tcphdr, TCP_PSH);
+          }
+        }
+        if (err == ERR_MEM) ++self->direct_write_blocked;
+        self->direct_write_error = err;
+        self->direct_deferred_bytes = len;
+        hev_task_mutex_unlock(self->mutex);
+        return err == ERR_MEM ? (self->direct_commits ? 2 : 1) : -2;
+      }
+      ++self->direct_commits;
+      self->direct_commit_bytes += len;
+      hev_ring_buffer_read_finish(self->buffer, len);
+      rb -= len;
+    }
+    hev_task_mutex_unlock(self->mutex);
+    return 2;
+  }
+
+  hev_task_mutex_lock(self->mutex);
+  size_t left = (size_t)s;
+  unsigned used = 0;
+  for (unsigned i = 0; i < iovc && left; ++i) {
+    size_t chunk = left < zc_iov[i].iov_len ? left : zc_iov[i].iov_len;
+    u8_t flags = (self->direct_multi_mss || self->direct_push_per_round) && left > chunk
+      ? TCP_WRITE_FLAG_MORE : 0;
+    tcp_zc_pbuf_t *zc = (tcp_zc_pbuf_t *)bufs[i].base;
+    zc->base.custom_free_function = tcp_zc_pbuf_free;
+    zc->owner = owner;
+    zc->handle = bufs[i].handle;
+    zc->capacity = (uint32_t)((size_t)bufs[i].headroom + (size_t)bufs[i].max_payload);
+    zc->base_ptr = bufs[i].base;
+    struct pbuf *pb = pbuf_alloced_custom(PBUF_RAW, (u16_t)chunk, PBUF_RAM,
+                                          &zc->base, bufs[i].base + TCP_ZC_PAYLOAD_OFF,
+                                          (u16_t)chunk);
+    err_t err = pb ? tcp_write_custom_pbuf(pcb, pb, (u16_t)chunk, flags) : ERR_BUF;
+    if (err != ERR_OK) {
+      /* Lossless fallback: copy all uncommitted bytes into Direct ring (space
+       * was pre-verified <= ring_room) and release the remaining VPP buffers. */
+      size_t rem_copy = left;
+      for (unsigned j = i; j < iovc && rem_copy; ++j) {
+        size_t take = rem_copy < zc_iov[j].iov_len ? rem_copy : zc_iov[j].iov_len;
+        tcp_zc_copy_to_ring(self->buffer, (const uint8_t *)zc_iov[j].iov_base, take);
+        rem_copy -= take;
+      }
+      tcp_zc_release_range(owner, bufs, i, iovc);
+      if ((self->direct_multi_mss || self->direct_push_per_round) && self->direct_commits) {
+        struct tcp_seg *tail = pcb->unsent;
+        if (tail) {
+          while (tail->next) tail = tail->next;
+          TCPH_SET_FLAG(tail->tcphdr, TCP_PSH);
+        }
+      }
+      if (err == ERR_MEM) ++self->direct_write_blocked;
+      self->direct_write_error = err;
+      self->direct_deferred_bytes = chunk;
+      ++owner->stats.tcp_return_zc_fallbacks;
+      hev_task_mutex_unlock(self->mutex);
+      return err == ERR_MEM ? (self->direct_commits ? 2 : 1) : -2;
+    }
+    ++owner->vpp_tx_borrowed;
+    owner->stats.vpp_tx_borrowed = owner->vpp_tx_borrowed;
+    if (owner->vpp_tx_borrowed > owner->stats.vpp_tx_borrowed_peak)
+      owner->stats.vpp_tx_borrowed_peak = owner->vpp_tx_borrowed;
+    ++self->direct_commits;
+    self->direct_commit_bytes += chunk;
+    left -= chunk;
+    used = i + 1U;
+  }
+  hev_task_mutex_unlock(self->mutex);
+  if (used < iovc) tcp_zc_release_range(owner, bufs, used, iovc);
+  return 2;
 }
 
 /* Pure zero-payload TCP ACK/window-update packets (no SYN/FIN/RST, no IP
@@ -415,7 +739,8 @@ static int enter(hev_owner_t *owner, owner_scope_t *scope)
 static uint64_t input_credits_used(const hev_owner_t *owner)
 {
   return (uint64_t)owner->lwip.pbuf_live[HEV_LWIP_PBUF_POOL] +
-         owner->stats.udp_fast_pending;
+         owner->stats.udp_fast_pending +
+         owner->vpp_tcp_rx_borrowed;
 }
 
 /* Publish retained credits at the owner boundary, not the speculative
@@ -1121,6 +1446,35 @@ static err_t output_packet(struct netif *interface, struct pbuf *packet)
       (record && record->deferred_link) ||
       (session && session->transport && session->closing)) return ERR_IF;
   ++owner->stats.output_calls;
+  if ((packet->flags & PBUF_FLAG_IS_CUSTOM) && !packet->next &&
+      ((const struct pbuf_custom *)packet)->custom_free_function == tcp_zc_pbuf_free &&
+      owner->config.output_zerocopy && owner->config.retain_return_buf) {
+    const tcp_zc_pbuf_t *zc = (const tcp_zc_pbuf_t *)packet;
+    const uint8_t *pbytes = (const uint8_t *)packet->payload;
+    if (packet->tot_len && packet->tot_len == packet->len &&
+        packet->tot_len <= owner->config.max_packet_bytes &&
+        pbytes >= zc->base_ptr + sizeof(tcp_zc_pbuf_t) &&
+        (size_t)(pbytes - zc->base_ptr) + packet->tot_len <= zc->capacity &&
+        owner->config.retain_return_buf(owner->config.opaque, zc->handle)) {
+      uint16_t data_off = (uint16_t)(pbytes - zc->base_ptr);
+      hev_owner_output_result_t result = owner->config.output_zerocopy(
+          owner->config.opaque, zc->handle, data_off, packet->tot_len,
+          facts, owner->config.generation, ++owner->output_serial);
+      trace(owner, "output", id, packet, packet->tot_len, result, 1);
+      if (result == HEV_OWNER_OUTPUT_ACCEPTED) {
+        ++owner->stats.output_accepted;
+        ++owner->stats.tcp_return_zc_packets;
+        owner->stats.tcp_return_zc_bytes += packet->tot_len;
+        return ERR_OK;
+      }
+      ++owner->stats.output_rejected;
+      failure(owner, result == HEV_OWNER_OUTPUT_NO_MEMORY
+        ? HEV_OWNER_FAULT_OUTPUT_CAPACITY : HEV_OWNER_FAULT_OUTPUT_REJECTED,
+        id, result);
+      return result == HEV_OWNER_OUTPUT_NO_MEMORY ? ERR_MEM : ERR_IF;
+    }
+    ++owner->stats.tcp_return_zc_fallbacks;
+  }
   for (struct pbuf *p = packet; p; p = p->next) {
     if (count == 64 || p->len > owner->config.max_packet_bytes - total)
       goto rejected;
@@ -2489,11 +2843,14 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
       config->task_stack_bytes > INT_MAX || !config->broker_timeout_ms ||
       config->tcp_tiered_ring > 1 || config->direct_connect > 1 ||
       config->udp_segment > 1 || config->reactor_hint > 1 ||
+      config->tcp_zc_enabled > 1 ||
       config->tcp_socket_pool_size > HEV_OWNER_TCP_POOL_MAX ||
       (config->tcp_rcvbuf_bytes &&
        (config->tcp_rcvbuf_bytes < 16384U || config->tcp_rcvbuf_bytes > 4194304U)) ||
       ((config->acquire_return_bufs || config->release_return_bufs || config->output_zerocopy) &&
        (!config->acquire_return_bufs || !config->release_return_bufs || !config->output_zerocopy)) ||
+      ((config->retain_return_buf || config->return_buf_busy) &&
+       (!config->retain_return_buf || !config->return_buf_busy || !config->output_zerocopy)) ||
       ((config->retain_input_buf || config->release_input_bufs) &&
        (!config->retain_input_buf || !config->release_input_bufs)) ||
       !config->udp_idle_timeout_ms || !config->output || !config->broker)
@@ -2580,6 +2937,12 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   owner->retry_tail[0] = &owner->retry_head[0];
   owner->retry_tail[1] = &owner->retry_head[1];
   owner->lwip.tcp_input_guard = guard_tcp_input;
+  if (config->tcp_zc_enabled && config->tx_zc_borrow_cap &&
+      config->acquire_return_bufs && config->release_return_bufs &&
+      config->output_zerocopy && config->retain_return_buf && config->return_buf_busy) {
+    owner->lwip.tcp_pbuf_busy = tcp_zc_pbuf_busy;
+    owner->lwip.tcp_tx_zc_read_commit = tcp_tx_zc_read_commit;
+  }
   owner->lwip.tcp_opaque = owner;
   hev_lwip_context_t *previous_lwip = hev_lwip_context_bind(&owner->lwip);
   lwip_init();
@@ -2680,23 +3043,74 @@ static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
         owner->tcp_input_session = NULL;
       }
     } else {
-      struct pbuf *packet = pbuf_alloc(PBUF_RAW, length, PBUF_POOL);
-      if (!packet) owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
-      else {
-        ++owner->stats.input_copy_calls;
-        owner->stats.input_copy_bytes += length;
-        if (pbuf_take(packet, l3, length) != ERR_OK) pbuf_free(packet);
+      struct pbuf *packet = NULL;
+      size_t tcp_hdr_len = (has_handle && owner->config.tcp_zc_enabled &&
+                            owner->config.retain_input_buf && owner->config.release_input_bufs &&
+                            owner->config.rx_zc_borrow_cap)
+        ? tcp_payload_header_len(l3, length) : 0;
+      if (tcp_hdr_len) {
+        if (owner->vpp_rx_borrowed < owner->config.rx_zc_borrow_cap) {
+          struct pbuf *hdr_pb = pbuf_alloc(PBUF_RAW, (u16_t)tcp_hdr_len, PBUF_RAM);
+          tcp_rx_zc_pbuf_t *rx = hdr_pb ? mem_malloc(sizeof(*rx)) : NULL;
+          if (hdr_pb && rx && owner->config.retain_input_buf(owner->config.opaque, handle)) {
+            size_t pay_len = length - tcp_hdr_len;
+            memcpy(hdr_pb->payload, l3, tcp_hdr_len);
+            rx->base.custom_free_function = tcp_rx_zc_pbuf_free;
+            rx->owner = owner;
+            rx->handle = handle;
+            struct pbuf *pay_pb = pbuf_alloced_custom(
+                PBUF_RAW, (u16_t)pay_len, PBUF_REF, &rx->base,
+                (void *)(uintptr_t)(l3 + tcp_hdr_len), (u16_t)pay_len);
+            if (!pay_pb) abort();
+            ++owner->vpp_rx_borrowed;
+            ++owner->vpp_tcp_rx_borrowed;
+            owner->stats.vpp_rx_borrowed = owner->vpp_rx_borrowed;
+            if (owner->vpp_rx_borrowed > owner->stats.vpp_rx_borrowed_peak)
+              owner->stats.vpp_rx_borrowed_peak = owner->vpp_rx_borrowed;
+            ++owner->stats.tcp_ingress_zc_packets;
+            owner->stats.tcp_ingress_zc_bytes += pay_len;
+            ++owner->stats.input_copy_calls;
+            owner->stats.input_copy_bytes += tcp_hdr_len;
+            pbuf_cat(hdr_pb, pay_pb);
+            packet = hdr_pb;
+          } else {
+            if (rx) mem_free(rx);
+            if (hdr_pb) pbuf_free(hdr_pb);
+            ++owner->stats.tcp_ingress_zc_fallbacks;
+          }
+        } else {
+          ++owner->stats.tcp_ingress_zc_fallbacks;
+        }
+      }
+      if (packet) {
+        owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
+        owner->input_active = 1;
+        if (ip_input(packet, &owner->interface) != ERR_OK)
+          owner->input_result = HEV_OWNER_INPUT_FAILED;
+        owner->input_active = 0;
+        if (owner->tcp_input_session) {
+          direct_input_done(owner->tcp_input_session);
+          owner->tcp_input_session = NULL;
+        }
+      } else {
+        packet = pbuf_alloc(PBUF_RAW, length, PBUF_POOL);
+        if (!packet) owner->input_result = HEV_OWNER_INPUT_NO_CAPACITY;
         else {
-          /* Boundary acceptance is not an assertion that lwIP delivered data.
-           * TCP pure ACK/FIN/retransmit need not invoke an application callback. */
-          owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
-          owner->input_active = 1;
-          if (ip_input(packet, &owner->interface) != ERR_OK)
-            owner->input_result = HEV_OWNER_INPUT_FAILED;
-          owner->input_active = 0;
-          if (owner->tcp_input_session) {
-            direct_input_done(owner->tcp_input_session);
-            owner->tcp_input_session = NULL;
+          ++owner->stats.input_copy_calls;
+          owner->stats.input_copy_bytes += length;
+          if (pbuf_take(packet, l3, length) != ERR_OK) pbuf_free(packet);
+          else {
+            /* Boundary acceptance is not an assertion that lwIP delivered data.
+             * TCP pure ACK/FIN/retransmit need not invoke an application callback. */
+            owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
+            owner->input_active = 1;
+            if (ip_input(packet, &owner->interface) != ERR_OK)
+              owner->input_result = HEV_OWNER_INPUT_FAILED;
+            owner->input_active = 0;
+            if (owner->tcp_input_session) {
+              direct_input_done(owner->tcp_input_session);
+              owner->tcp_input_session = NULL;
+            }
           }
         }
       }
@@ -2989,6 +3403,8 @@ hev_owner_step_result_t hev_owner_step(hev_owner_t *owner, uint32_t quanta,
       if (owner->lwip.pcbs || owner->stats.sockets || owner->stats.broker_pending ||
           owner->stats.tcp_pool_ready || owner->stats.tcp_pool_pending ||
           owner->vpp_rx_borrowed || owner->stats.vpp_rx_borrowed ||
+          owner->vpp_tcp_rx_borrowed ||
+          owner->vpp_tx_borrowed || owner->stats.vpp_tx_borrowed ||
           owner->deferred || owner->retry_pending || owner->lwip.fin_pbufs ||
           owner->credit_waiters || owner->stats.tcp_credit_waiters_live ||
           owner->sndbuf_zero || owner->ring_full || owner->lwip.tcp_flight_bytes) abort();

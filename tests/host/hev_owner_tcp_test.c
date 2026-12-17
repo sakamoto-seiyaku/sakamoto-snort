@@ -2407,6 +2407,317 @@ static void tcp_rcvbuf_cap_applied(void)
   printf("TCP4 Cut9b SO_RCVBUF cap (direct + pooled single + pooled batch + bounds) PASS\n");
 }
 
+typedef struct {
+  fixture_t f;
+  uint8_t tx_pool[32][10240];
+  int tx_refs[32];
+  uint32_t tx_inflight[32];
+  unsigned tx_inflight_count;
+  int hold_inflight;
+  uint8_t rx_pool[64][10240];
+  int rx_refs[64];
+  unsigned rx_next;
+  unsigned zc_outputs;
+  unsigned span_outputs;
+} tcp_zc_fixture_t;
+
+static unsigned tcp_zc_acquire_ret(void *opaque, unsigned max_count, hev_owner_return_buf_t *out)
+{
+  tcp_zc_fixture_t *z = opaque;
+  unsigned got = 0;
+  for (unsigned i = 0; i < 32 && got < max_count; ++i) {
+    if (z->tx_refs[i] == 0) {
+      z->tx_refs[i] = 1;
+      out[got].handle = i;
+      out[got].base = z->tx_pool[i];
+      out[got].headroom = 64;
+      out[got].max_payload = 10240 - 64;
+      ++got;
+    }
+  }
+  return got;
+}
+
+static void tcp_zc_release_ret(void *opaque, const uint32_t *handles, unsigned count)
+{
+  tcp_zc_fixture_t *z = opaque;
+  for (unsigned i = 0; i < count; ++i) {
+    uint32_t h = handles[i];
+    assert(h < 32 && z->tx_refs[h] >= 1);
+    --z->tx_refs[h];
+  }
+}
+
+static int tcp_zc_retain_ret(void *opaque, uint32_t handle)
+{
+  tcp_zc_fixture_t *z = opaque;
+  assert(handle < 32 && z->tx_refs[handle] >= 1);
+  ++z->tx_refs[handle];
+  return 1;
+}
+
+static int tcp_zc_busy_ret(void *opaque, uint32_t handle)
+{
+  tcp_zc_fixture_t *z = opaque;
+  assert(handle < 32 && z->tx_refs[handle] >= 1);
+  return z->tx_refs[handle] > 1;
+}
+
+static int tcp_zc_retain_in(void *opaque, uint32_t handle)
+{
+  tcp_zc_fixture_t *z = opaque;
+  assert(handle < 64 && z->rx_refs[handle] >= 1);
+  ++z->rx_refs[handle];
+  return 1;
+}
+
+static void tcp_zc_release_in(void *opaque, const uint32_t *handles, unsigned count)
+{
+  tcp_zc_fixture_t *z = opaque;
+  for (unsigned i = 0; i < count; ++i) {
+    uint32_t h = handles[i];
+    assert(h < 64 && z->rx_refs[h] >= 1);
+    --z->rx_refs[h];
+  }
+}
+
+static hev_owner_output_result_t tcp_zc_output_spans(void *opaque,
+  const hev_owner_span_t *spans, unsigned count, size_t total,
+  const hev_owner_facts_t *facts, uint64_t generation, uint64_t session)
+{
+  tcp_zc_fixture_t *z = opaque;
+  ++z->span_outputs;
+  return output(&z->f, spans, count, total, facts, generation, session);
+}
+
+static hev_owner_output_result_t tcp_zc_output_zc(void *opaque,
+  uint32_t handle, uint16_t data_offset, uint16_t total,
+  const hev_owner_facts_t *facts, uint64_t generation, uint64_t session)
+{
+  tcp_zc_fixture_t *z = opaque;
+  assert(handle < 32 && z->tx_refs[handle] >= 2);
+  assert((size_t)data_offset + total <= 10240U);
+  ++z->zc_outputs;
+  hev_owner_span_t span = { z->tx_pool[handle] + data_offset, total };
+  hev_owner_output_result_t r = output(&z->f, &span, 1, total, facts, generation, session);
+  if (r == HEV_OWNER_OUTPUT_ACCEPTED && z->hold_inflight && z->tx_inflight_count < 32) {
+    z->tx_inflight[z->tx_inflight_count++] = handle;
+  } else {
+    --z->tx_refs[handle];
+  }
+  return r;
+}
+
+static void tcp_zc_drain_inflight(tcp_zc_fixture_t *z)
+{
+  for (unsigned i = 0; i < z->tx_inflight_count; ++i) {
+    uint32_t h = z->tx_inflight[i];
+    assert(h < 32 && z->tx_refs[h] >= 1);
+    --z->tx_refs[h];
+  }
+  z->tx_inflight_count = 0;
+}
+
+static void tcp_zc_inject(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
+                          const uint8_t *payload, size_t payload_len)
+{
+  fixture_t *f = &z->f;
+  uint32_t h = 64;
+  for (unsigned k = 0; k < 64; ++k) {
+    uint32_t cand = (z->rx_next + k) % 64U;
+    if (z->rx_refs[cand] == 0) { h = cand; z->rx_next = (cand + 1U) % 64U; break; }
+  }
+  assert(h < 64);
+  z->rx_refs[h] = 1;
+  uint8_t *packet = z->rx_pool[h];
+  size_t ip_length = f->family == 6 ? 40 : 20;
+  size_t tcp_header = (flags & 2) ? 24 : 20;
+  size_t tcp_length = tcp_header + payload_len;
+  size_t length = ip_length + tcp_length;
+  memset(packet, 0, ip_length + tcp_header);
+  uint32_t pseudo;
+  if (f->family == 6) {
+    packet[0] = 0x60; write16(packet + 4, tcp_length); packet[6] = 6; packet[7] = 64;
+    assert(inet_pton(AF_INET6, "fd00::2", packet + 8) == 1);
+    assert(inet_pton(AF_INET6, "::1", packet + 24) == 1);
+    pseudo = sum(packet + 8, 32) + (uint32_t)tcp_length + 6;
+  } else {
+    packet[0] = 0x45; write16(packet + 2, length); packet[8] = 64; packet[9] = 6;
+    assert(inet_pton(AF_INET, "10.0.0.2", packet + 12) == 1);
+    assert(inet_pton(AF_INET, "127.0.0.1", packet + 16) == 1);
+    write16(packet + 10, checksum(sum(packet, 20)));
+    pseudo = sum(packet + 12, 8) + (uint32_t)tcp_length + 6;
+  }
+  uint8_t *tcp = packet + ip_length;
+  write16(tcp, 12345); write16(tcp + 2, f->port);
+  write32(tcp + 4, seq); write32(tcp + 8, f->receive_seq);
+  tcp[12] = (uint8_t)((tcp_header / 4) << 4);
+  tcp[13] = flags;
+  write16(tcp + 14, 32768);
+  if (flags & 2) { tcp[20] = 2; tcp[21] = 4; write16(tcp + 22, CLIENT_MSS); }
+  if (payload_len) memcpy(tcp + tcp_header, payload, payload_len);
+  write16(tcp + 16, checksum(pseudo + sum(tcp, tcp_length)));
+  hev_owner_facts_t facts = {.uid = 10001U, .availability = HEV_OWNER_UID_KNOWN};
+  assert(hev_owner_input_zerocopy_context(f->owner, packet, length, h, 1, &facts,
+                                          f->generation, NULL) == HEV_OWNER_INPUT_ACCEPTED);
+  /* Simulate VPP graph freeing the original ingress ref (ref_count 2->1 if retained, 1->0 if not). */
+  assert(z->rx_refs[h] >= 1);
+  --z->rx_refs[h];
+}
+
+/* Cut 10b: True VPP Zero-Copy Direct TCP (Return TX + Ingress RX + ref_count busy +
+ * sub-512B ring fallback + mid-flight RST abort + config validation). */
+static void tcp_zerocopy_paths(int family)
+{
+  uint16_t port = 0;
+  int server = endpoint(family, &port);
+  tcp_zc_fixture_t *z = calloc(1, sizeof(*z));
+  assert(z);
+  z->f.family = family;
+  z->f.generation = family == 4 ? 28004U : 28006U;
+  z->f.port = port;
+  z->f.fd = -1;
+  hev_owner_config_t bad = {
+    .generation = z->f.generation, .owner_index = 0, .max_sessions = 8,
+    .max_sockets = 32, .max_input_packets = 64, .max_pbufs = 128,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 2000,
+    .opaque = z, .output = tcp_zc_output_spans, .broker = broker,
+    .retain_return_buf = tcp_zc_retain_ret,
+  };
+  assert(hev_owner_create(&bad) == NULL); /* missing return_buf_busy & output_zerocopy */
+
+  hev_owner_config_t cfg = {
+    .generation = z->f.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 64, .max_input_packets = 128, .max_pbufs = 256,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 2000,
+    .rx_zc_borrow_cap = 32, .tx_zc_borrow_cap = 16, .tcp_zc_enabled = 1,
+    .opaque = z, .output = tcp_zc_output_spans, .broker = broker, .trace = trace,
+    .acquire_return_bufs = tcp_zc_acquire_ret,
+    .release_return_bufs = tcp_zc_release_ret,
+    .output_zerocopy = tcp_zc_output_zc,
+    .retain_return_buf = tcp_zc_retain_ret,
+    .return_buf_busy = tcp_zc_busy_ret,
+    .retain_input_buf = tcp_zc_retain_in,
+    .release_input_bufs = tcp_zc_release_in,
+  };
+  z->f.owner = hev_owner_create(&cfg);
+  assert(z->f.owner);
+
+  /* Phase 1: Establish 3WHS. */
+  tcp_zc_inject(z, 2, 100000U, NULL, 0);
+  int peer = -1;
+  for (int i = 0; i < 400 && (peer < 0 || !z->f.connects); ++i) {
+    tick(&z->f);
+    if (peer < 0) peer = accept(server, NULL, NULL);
+    if (peer < 0 || !z->f.connects) usleep(1000);
+  }
+  assert(peer >= 0 && z->f.established && z->f.connects == 1);
+
+  /* Phase 2: Upload 32 KiB via Ingress TCP Zero-Copy and verify byte-exact receipt at peer. */
+  const size_t up_total = 32768U;
+  uint8_t *up_buf = malloc(up_total);
+  uint8_t *peer_rx = malloc(up_total);
+  assert(up_buf && peer_rx);
+  for (size_t i = 0; i < up_total; ++i) up_buf[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+  size_t up_sent = 0, peer_got = 0;
+  uint32_t seq = z->f.send_seq;
+  for (int guard = 0; guard < 1200 && (up_sent < up_total || peer_got < up_total); ++guard) {
+    if (up_sent < up_total) {
+      size_t chunk = up_total - up_sent;
+      if (chunk > CLIENT_MSS) chunk = CLIENT_MSS;
+      tcp_zc_inject(z, 0x18, seq, up_buf + up_sent, chunk);
+      seq += (uint32_t)chunk;
+      up_sent += chunk;
+    }
+    tick(&z->f);
+    ssize_t n = recv(peer, peer_rx + peer_got, up_total - peer_got, MSG_DONTWAIT);
+    if (n > 0) peer_got += (size_t)n;
+    else usleep(500);
+  }
+  assert(up_sent == up_total && peer_got == up_total && !memcmp(up_buf, peer_rx, up_total));
+  z->f.send_seq = seq;
+
+  /* Phase 3: Download 64 KiB via Return TCP Zero-Copy with simulated in-flight
+   * VPP graph holds (ref_count==2) + small 64B interactive ring fallback. */
+  const size_t dn_bulk = 65536U;
+  const size_t dn_small = 64U;
+  uint8_t *dn_buf = malloc(dn_bulk + dn_small);
+  assert(dn_buf);
+  for (size_t i = 0; i < dn_bulk + dn_small; ++i) dn_buf[i] = data_byte(&z->f, (unsigned)i);
+  z->hold_inflight = 1;
+  size_t dn_sent = 0;
+  for (int guard = 0; guard < 1600 && z->f.received < dn_bulk; ++guard) {
+    if (dn_sent < dn_bulk) {
+      ssize_t n = send(peer, dn_buf + dn_sent, dn_bulk - dn_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (n > 0) dn_sent += (size_t)n;
+    }
+    tick(&z->f);
+    /* Periodically drain held VPP graph refs (ref_count 2->1) so return_buf_busy transitions. */
+    if ((guard & 3) == 3) tcp_zc_drain_inflight(z);
+    if (z->f.received < dn_bulk) usleep(500);
+  }
+  tcp_zc_drain_inflight(z);
+  assert(dn_sent == dn_bulk && z->f.received == dn_bulk);
+  /* Send small 64B reply -> triggers <512B lossless ring fallback. */
+  hev_owner_snapshot_t pre_small = hev_owner_snapshot(z->f.owner);
+  z->hold_inflight = 0;
+  assert(send(peer, dn_buf + dn_bulk, dn_small, MSG_NOSIGNAL) == (ssize_t)dn_small);
+  for (int guard = 0; guard < 400 && z->f.received < dn_bulk + dn_small; ++guard) {
+    tick(&z->f);
+    if (z->f.received < dn_bulk + dn_small) usleep(1000);
+  }
+  assert(z->f.received == dn_bulk + dn_small);
+  hev_owner_snapshot_t mid = hev_owner_snapshot(z->f.owner);
+  assert(mid.tcp_ingress_zc_packets > 0 && mid.tcp_ingress_zc_bytes == up_total);
+  assert(mid.tcp_return_zc_packets > 0 && mid.tcp_return_zc_bytes >= dn_bulk);
+  assert(mid.tcp_return_zc_fallbacks > pre_small.tcp_return_zc_fallbacks);
+  assert(z->zc_outputs == mid.tcp_return_zc_packets);
+
+  /* Phase 4: Mid-flight RST abort while VPP graph still holds ref_count==2. */
+  z->hold_inflight = 1;
+  uint8_t abort_chunk[2048];
+  for (size_t i = 0; i < sizeof(abort_chunk); ++i)
+    abort_chunk[i] = data_byte(&z->f, (unsigned)(dn_bulk + dn_small + i));
+  assert(send(peer, abort_chunk, sizeof(abort_chunk), MSG_NOSIGNAL) == (ssize_t)sizeof(abort_chunk));
+  for (int guard = 0; guard < 200 && z->tx_inflight_count == 0; ++guard) {
+    tick(&z->f);
+    if (!z->tx_inflight_count) usleep(1000);
+  }
+  assert(z->tx_inflight_count > 0);
+  /* Client resets while VPP graph still holds tx_inflight[] (ref_count==2). */
+  tcp_zc_inject(z, 0x04, z->f.send_seq, NULL, 0);
+  for (int guard = 0; guard < 100 && hev_owner_snapshot(z->f.owner).sessions_live; ++guard) {
+    tick(&z->f);
+    usleep(1000);
+  }
+  /* Owner has released its refs (vpp_tx_borrowed==0), while VPP graph still holds ref_count==1! */
+  hev_owner_snapshot_t post_rst = hev_owner_snapshot(z->f.owner);
+  assert(post_rst.sessions_live == 0 && post_rst.vpp_tx_borrowed == 0 && post_rst.vpp_rx_borrowed == 0);
+  for (unsigned i = 0; i < z->tx_inflight_count; ++i)
+    assert(z->tx_refs[z->tx_inflight[i]] == 1);
+  tcp_zc_drain_inflight(z);
+
+  close(peer);
+  close(server);
+  hev_owner_quiesce(z->f.owner);
+  for (int i = 0; i < 400 && !hev_owner_step(z->f.owner, 16, 10000).stopped; ++i) {
+    consume(&z->f);
+    usleep(1000);
+  }
+  hev_owner_snapshot_t end = hev_owner_snapshot(z->f.owner);
+  assert(end.stopped && !end.pcbs && !end.sockets && !end.lwip_heap_live);
+  assert(!end.vpp_rx_borrowed && !end.vpp_tx_borrowed);
+  assert(end.pool_allocations == end.pool_frees && end.ram_allocations == end.ram_frees &&
+         end.ref_allocations == end.ref_frees);
+  for (unsigned i = 0; i < 32; ++i) assert(z->tx_refs[i] == 0);
+  for (unsigned i = 0; i < 64; ++i) assert(z->rx_refs[i] == 0);
+  assert(!hev_owner_destroy(z->f.owner));
+  free(up_buf); free(peer_rx); free(dn_buf); free(z);
+  printf("TCP%d Cut10b True VPP Zero-Copy (return TX + ingress RX + busy ref + <512B fallback + mid-flight RST) PASS\n", family);
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2727,6 +3038,8 @@ int main(int argc, char **argv)
     step_clock_refresh_on_sleep_expiry();
     einprogress_reactor_connect_paths();
     tcp_rcvbuf_cap_applied();
+    tcp_zerocopy_paths(4);
+    tcp_zerocopy_paths(6);
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :

@@ -146,7 +146,10 @@ typedef struct {
   uint64_t ring_pool_hits, ring_pool_misses;
   uint64_t udp_return_zc_packets, udp_return_zc_bytes, udp_return_zc_fallbacks;
   uint64_t udp_ingress_zc_packets, udp_ingress_zc_bytes, udp_ingress_zc_fallbacks;
+  uint64_t tcp_return_zc_packets, tcp_return_zc_bytes, tcp_return_zc_fallbacks;
+  uint64_t tcp_ingress_zc_packets, tcp_ingress_zc_bytes, tcp_ingress_zc_fallbacks;
   uint32_t vpp_rx_borrowed, vpp_rx_borrowed_peak;
+  uint32_t vpp_tx_borrowed, vpp_tx_borrowed_peak;
 } product_vpn_flow_stack_snapshot_t;
 
 /* Cross-worker hint only. Never reserves capacity or gates control traffic. */

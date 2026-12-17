@@ -125,6 +125,18 @@ static void release_input_bufs_cb(void *opaque, const uint32_t *handles, unsigne
   stack->config.release_input_bufs(stack->config.opaque, handles, count);
 }
 
+static int retain_return_buf_cb(void *opaque, uint32_t handle)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  return stack->config.retain_return_buf(stack->config.opaque, handle);
+}
+
+static int return_buf_busy_cb(void *opaque, uint32_t handle)
+{
+  product_vpn_flow_stack_t *stack = opaque;
+  return stack->config.return_buf_busy(stack->config.opaque, handle);
+}
+
 static int broker(void *opaque, uint64_t generation, uint64_t session, int fd)
 {
   product_vpn_flow_stack_t *stack = opaque;
@@ -189,6 +201,8 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .tcp_socket_pool_size = config->tcp_socket_pool_size,
     .tcp_rcvbuf_bytes = config->tcp_rcvbuf_bytes,
     .rx_zc_borrow_cap = config->rx_zc_borrow_cap,
+    .tx_zc_borrow_cap = config->tx_zc_borrow_cap,
+    .tcp_zc_enabled = config->tcp_zc_enabled,
     .pressure_active = config->pressure_active,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
@@ -198,6 +212,8 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .acquire_return_bufs = config->acquire_return_bufs ? acquire_return_bufs_cb : NULL,
     .release_return_bufs = config->release_return_bufs ? release_return_bufs_cb : NULL,
     .output_zerocopy = config->output_zerocopy ? output_zerocopy_cb : NULL,
+    .retain_return_buf = config->retain_return_buf ? retain_return_buf_cb : NULL,
+    .return_buf_busy = config->return_buf_busy ? return_buf_busy_cb : NULL,
     .retain_input_buf = config->retain_input_buf ? retain_input_buf_cb : NULL,
     .release_input_bufs = config->release_input_bufs ? release_input_bufs_cb : NULL,
     .broker = broker,
@@ -397,7 +413,10 @@ static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
   COPY(ring_pool_hits); COPY(ring_pool_misses);
   COPY(udp_return_zc_packets); COPY(udp_return_zc_bytes); COPY(udp_return_zc_fallbacks);
   COPY(udp_ingress_zc_packets); COPY(udp_ingress_zc_bytes); COPY(udp_ingress_zc_fallbacks);
+  COPY(tcp_return_zc_packets); COPY(tcp_return_zc_bytes); COPY(tcp_return_zc_fallbacks);
+  COPY(tcp_ingress_zc_packets); COPY(tcp_ingress_zc_bytes); COPY(tcp_ingress_zc_fallbacks);
   COPY(vpp_rx_borrowed); COPY(vpp_rx_borrowed_peak);
+  COPY(vpp_tx_borrowed); COPY(vpp_tx_borrowed_peak);
   for (unsigned i = 0; i < 9; ++i) {
     COPY(session_stage_live[i]); COPY(session_stage_highwater[i]);
   }

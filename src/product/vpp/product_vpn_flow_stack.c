@@ -256,16 +256,37 @@ static void release_input_bufs(void *opaque, const uint32_t *handles, unsigned c
   if (!count) return;
   vlib_main_t *vm = vlib_get_main();
   /* Acquire-synchronize with any cross-thread ref_count decrement (when
-   * local_ingress_complete==0 or on trace/fragment packets freed by tun_io)
-   * before vlib_buffer_free_inline() observes ref_count==1 via SIMD fast path. */
-  for (unsigned i = 0; i < count; ++i)
-    (void)clib_atomic_load_acq_n(&vlib_get_buffer(vm, handles[i])->ref_count);
-  vlib_buffer_free(vm, (u32 *)handles, count);
+   * local_ingress_complete==0 or on trace/fragment packets freed by tun_io).
+   * Bulk-free only when all buffers are exclusively owned (ref_count==1);
+   * fall back to one-by-one atomic decrement for any still-shared buffer. */
+  int all_exclusive = 1;
+  for (unsigned i = 0; i < count; ++i) {
+    if (clib_atomic_load_acq_n(&vlib_get_buffer(vm, handles[i])->ref_count) != 1U)
+      all_exclusive = 0;
+  }
+  if (all_exclusive) {
+    vlib_buffer_free(vm, (u32 *)handles, count);
+  } else {
+    for (unsigned i = 0; i < count; ++i) {
+      u32 bi = handles[i];
+      vlib_buffer_free(vm, &bi, 1U);
+    }
+  }
   product_vpn_tun_trim_owner_buffer_cache(vm);
+}
+
+static int return_buf_busy(void *opaque, uint32_t handle)
+{
+  (void)opaque;
+  vlib_main_t *vm = vlib_get_main();
+  vlib_buffer_t *b = vlib_get_buffer(vm, handle);
+  return clib_atomic_load_acq_n(&b->ref_count) > 1U;
 }
 
 static u8 direct_auth_enabled = 1;
 static u8 udp_zerocopy_enabled = 1;
+static u8 tcp_zerocopy_enabled = 1;
+static u32 tcp_zc_owner_cap = 0;
 
 static int request(void *opaque, uint64_t generation, uint64_t session, int fd)
 {
@@ -446,6 +467,12 @@ static int start_owner(uint64_t generation, u32 index)
     config.retain_input_buf = retain_input_buf;
     config.release_input_bufs = release_input_bufs;
     config.rx_zc_borrow_cap = 64U;
+    if (tcp_zerocopy_enabled && tcp_zc_owner_cap) {
+      config.retain_return_buf = retain_input_buf;
+      config.return_buf_busy = return_buf_busy;
+      config.tx_zc_borrow_cap = tcp_zc_owner_cap;
+      config.tcp_zc_enabled = 1U;
+    }
   }
   config.broker_batch = request_batch; config.direct_bound = direct_bound;
   config.trace = trace; config.opaque = owner;
@@ -489,14 +516,29 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   const char *tcp_pool = getenv("SAKAMOTO_PRODUCT_VPN_TCP_SOCKET_POOL");
   const char *tcp_rcvbuf = getenv("SAKAMOTO_PRODUCT_VPN_TCP_RCVBUF_BYTES");
   const char *udp_zc = getenv("SAKAMOTO_PRODUCT_VPN_UDP_ZEROCOPY");
+  const char *tcp_zc = getenv("SAKAMOTO_PRODUCT_VPN_TCP_ZEROCOPY");
   if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
   if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
   if (direct_auth && strcmp(direct_auth, "0") && strcmp(direct_auth, "1")) return 0;
   if (segment && strcmp(segment, "0") && strcmp(segment, "1")) return 0;
   if (reactor_hint && strcmp(reactor_hint, "0") && strcmp(reactor_hint, "1")) return 0;
   if (udp_zc && strcmp(udp_zc, "0") && strcmp(udp_zc, "1")) return 0;
+  if (tcp_zc && strcmp(tcp_zc, "0") && strcmp(tcp_zc, "1")) return 0;
   direct_auth_enabled = !direct_auth || *direct_auth == '1';
   udp_zerocopy_enabled = !udp_zc || *udp_zc == '1';
+  tcp_zerocopy_enabled = !tcp_zc || *tcp_zc == '1';
+  tcp_zc_owner_cap = 0U;
+  if (tcp_zerocopy_enabled && vm->buffer_main) {
+    u8 bpi = vlib_buffer_pool_get_default_for_numa(vm, vm->numa_node);
+    vlib_buffer_pool_t *bp = vlib_get_buffer_pool(vm, bpi);
+    u32 total_bufs = bp ? bp->n_buffers : 0U;
+    u32 owners_n = active_owner_count();
+    if (total_bufs >= 1024U && owners_n) {
+      u32 cap = total_bufs / (2U * owners_n);
+      if (cap > 256U) cap = 256U;
+      tcp_zc_owner_cap = cap;
+    }
+  }
   u32 pool_cap = 16;
   if (tcp_pool) {
     char *end = NULL;
@@ -1260,15 +1302,23 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)s->tcp_pool_invalidated, s->tcp_rcvbuf_bytes);
   vlib_cli_output(vm, "flow_stack.heap_purge owner=%u purges=%llu",
     index, (unsigned long long)owner->heap_purges);
-  vlib_cli_output(vm, "flow_stack.zerocopy owner=%u enabled=%u rx_cap=%u rx_borrowed=%u rx_borrowed_peak=%u udp_in_zc_pkts=%llu udp_in_zc_bytes=%llu udp_in_zc_fb=%llu udp_ret_zc_pkts=%llu udp_ret_zc_bytes=%llu udp_ret_zc_fb=%llu",
-    index, udp_zerocopy_enabled, udp_zerocopy_enabled ? 64U : 0U,
+  vlib_cli_output(vm, "flow_stack.zerocopy owner=%u enabled=%u tcp_enabled=%u rx_cap=%u rx_borrowed=%u rx_borrowed_peak=%u tx_cap=%u tx_borrowed=%u tx_borrowed_peak=%u udp_in_zc_pkts=%llu udp_in_zc_bytes=%llu udp_in_zc_fb=%llu udp_ret_zc_pkts=%llu udp_ret_zc_bytes=%llu udp_ret_zc_fb=%llu tcp_in_zc_pkts=%llu tcp_in_zc_bytes=%llu tcp_in_zc_fb=%llu tcp_ret_zc_pkts=%llu tcp_ret_zc_bytes=%llu tcp_ret_zc_fb=%llu",
+    index, udp_zerocopy_enabled, (udp_zerocopy_enabled && tcp_zerocopy_enabled && tcp_zc_owner_cap) ? 1U : 0U,
+    udp_zerocopy_enabled ? 64U : 0U,
     s->vpp_rx_borrowed, s->vpp_rx_borrowed_peak,
+    udp_zerocopy_enabled ? tcp_zc_owner_cap : 0U, s->vpp_tx_borrowed, s->vpp_tx_borrowed_peak,
     (unsigned long long)s->udp_ingress_zc_packets,
     (unsigned long long)s->udp_ingress_zc_bytes,
     (unsigned long long)s->udp_ingress_zc_fallbacks,
     (unsigned long long)s->udp_return_zc_packets,
     (unsigned long long)s->udp_return_zc_bytes,
-    (unsigned long long)s->udp_return_zc_fallbacks);
+    (unsigned long long)s->udp_return_zc_fallbacks,
+    (unsigned long long)s->tcp_ingress_zc_packets,
+    (unsigned long long)s->tcp_ingress_zc_bytes,
+    (unsigned long long)s->tcp_ingress_zc_fallbacks,
+    (unsigned long long)s->tcp_return_zc_packets,
+    (unsigned long long)s->tcp_return_zc_bytes,
+    (unsigned long long)s->tcp_return_zc_fallbacks);
   for (unsigned i = 0; i < 9; ++i)
     vlib_cli_output(vm, "flow_stack.session_stage owner=%u stage=%u session_stage_live=%u session_stage_highwater=%u",
       index, i, s->session_stage_live[i], s->session_stage_highwater[i]);

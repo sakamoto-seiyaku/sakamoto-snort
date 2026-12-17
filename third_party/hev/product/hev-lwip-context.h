@@ -38,7 +38,7 @@ typedef struct {
   u16_t tcp_in_option_length, tcp_in_option_first, tcp_in_option_index;
   u8_t *tcp_in_option_second;
   u32_t tcp_in_sequence, tcp_in_acknowledgment;
-  tcpwnd_size_t tcp_in_acked;
+  tcpwnd_size_t tcp_in_acked, tcp_in_zc_acked;
   u16_t tcp_in_length;
   u8_t tcp_in_flags, tcp_in_received_flags;
   struct pbuf *tcp_in_data;
@@ -52,6 +52,9 @@ typedef struct {
   uint32_t (*tcp_data_budget)(struct tcp_pcb *pcb);
   void (*tcp_data_deferred)(struct tcp_pcb *pcb);
   void (*tcp_flight)(struct tcp_pcb *pcb, uint32_t bytes, int sent);
+  int (*tcp_pbuf_busy)(const struct pbuf *p);
+  int (*tcp_tx_zc_read_commit)(void *opaque, void *session_tcp,
+                               unsigned int segments, size_t mss, size_t budget);
   /* Cumulative owner-local observations, independent of socket interest. */
   uint64_t tcp_flight_bytes, tcp_flight_updated_ns, tcp_flight_byte_ns;
   uint64_t tcp_ack_wakes, tcp_ack_to_ready_ns, tcp_ack_ready_to_run_ns;

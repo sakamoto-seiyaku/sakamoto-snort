@@ -103,10 +103,11 @@ typedef hev_owner_output_result_t (*hev_owner_output_zerocopy_fn) (
   void *opaque, uint32_t handle, uint16_t data_offset, uint16_t total,
   const hev_owner_facts_t *facts, uint64_t generation, uint64_t output_serial);
 
-/* Owner-thread zero-copy ingress buffer retention (atomic refcount++ / free). */
+/* Owner-thread zero-copy ingress/return buffer refcount lifecycle. */
 typedef int (*hev_owner_retain_input_buf_fn) (void *opaque, uint32_t handle);
 typedef void (*hev_owner_release_input_bufs_fn) (
   void *opaque, const uint32_t *handles, unsigned count);
+typedef int (*hev_owner_return_buf_busy_fn) (void *opaque, uint32_t handle);
 
 /* Nonblocking request only. A zero result means a descriptor duplicate was
  * submitted; the original fd stays in its HEV session until owner teardown.
@@ -154,8 +155,10 @@ typedef struct {
   uint32_t tcp_socket_pool_size;
   /* Optional upstream Direct TCP SO_RCVBUF cap in bytes (0 leaves kernel autotuning; >=16384 applies). */
   uint32_t tcp_rcvbuf_bytes;
-  /* Hard per-owner cap on borrowed zero-copy ingress buffers (0 disables). */
+  /* Hard per-owner caps on borrowed zero-copy ingress/return buffers (0 disables). */
   uint32_t rx_zc_borrow_cap;
+  uint32_t tx_zc_borrow_cap;
+  uint32_t tcp_zc_enabled;
   /* Optional owner-lifetime publication slot; readers use atomic loads. */
   uint32_t *pressure_active;
   hev_owner_return_available_fn return_available;
@@ -169,6 +172,8 @@ typedef struct {
   hev_owner_acquire_return_bufs_fn acquire_return_bufs;
   hev_owner_release_return_bufs_fn release_return_bufs;
   hev_owner_output_zerocopy_fn output_zerocopy;
+  hev_owner_retain_input_buf_fn retain_return_buf;
+  hev_owner_return_buf_busy_fn return_buf_busy;
   hev_owner_retain_input_buf_fn retain_input_buf;
   hev_owner_release_input_bufs_fn release_input_bufs;
   hev_owner_broker_fn broker;
@@ -275,7 +280,10 @@ typedef struct {
   uint64_t ring_pool_hits, ring_pool_misses;
   uint64_t udp_return_zc_packets, udp_return_zc_bytes, udp_return_zc_fallbacks;
   uint64_t udp_ingress_zc_packets, udp_ingress_zc_bytes, udp_ingress_zc_fallbacks;
+  uint64_t tcp_return_zc_packets, tcp_return_zc_bytes, tcp_return_zc_fallbacks;
+  uint64_t tcp_ingress_zc_packets, tcp_ingress_zc_bytes, tcp_ingress_zc_fallbacks;
   uint32_t vpp_rx_borrowed, vpp_rx_borrowed_peak;
+  uint32_t vpp_tx_borrowed, vpp_tx_borrowed_peak;
 } hev_owner_stats_t;
 typedef hev_owner_stats_t hev_owner_snapshot_t;
 

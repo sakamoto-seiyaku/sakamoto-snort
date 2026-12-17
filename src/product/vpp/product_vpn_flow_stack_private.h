@@ -54,6 +54,8 @@ typedef int (*product_vpn_flow_stack_retain_input_buf_fn)(
   void *opaque, uint32_t handle);
 typedef void (*product_vpn_flow_stack_release_input_bufs_fn)(
   void *opaque, const uint32_t *handles, unsigned count);
+typedef int (*product_vpn_flow_stack_return_buf_busy_fn)(
+  void *opaque, uint32_t handle);
 
 typedef struct {
   uint64_t generation;
@@ -65,12 +67,16 @@ typedef struct {
   uint32_t tcp_socket_pool_size;
   uint32_t tcp_rcvbuf_bytes;
   uint32_t rx_zc_borrow_cap;
+  uint32_t tx_zc_borrow_cap;
+  uint32_t tcp_zc_enabled;
   uint32_t *pressure_active;
   uint32_t (*return_available)(uint32_t owner, uint64_t generation);
   product_vpn_flow_stack_output_fn output;
   product_vpn_flow_stack_acquire_return_bufs_fn acquire_return_bufs;
   product_vpn_flow_stack_release_return_bufs_fn release_return_bufs;
   product_vpn_flow_stack_output_zerocopy_fn output_zerocopy;
+  product_vpn_flow_stack_retain_input_buf_fn retain_return_buf;
+  product_vpn_flow_stack_return_buf_busy_fn return_buf_busy;
   product_vpn_flow_stack_retain_input_buf_fn retain_input_buf;
   product_vpn_flow_stack_release_input_bufs_fn release_input_bufs;
   product_vpn_flow_stack_broker_fn broker;
