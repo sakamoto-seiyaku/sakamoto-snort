@@ -156,8 +156,9 @@ typedef struct {
   int tun_fd;
   u8 origin_worker, resume_pending;
   tun_pause_t read_paused;
-  u32 read_paused_atomic, local_release_wake;
-  u8 start_quantum;
+  u32 read_paused_atomic __attribute__((aligned(CLIB_CACHE_LINE_BYTES)));
+  u32 local_release_wake;
+  u8 start_quantum __attribute__((aligned(CLIB_CACHE_LINE_BYTES)));
   /* Unsubmitted indices: origin worker only, or shutdown at the barrier. */
   u32 cached_count, cached_buffers[32];
   u64 primary_waiting;
@@ -697,20 +698,26 @@ void product_vpn_tun_trim_owner_buffer_cache(vlib_main_t *vm)
   vlib_buffer_pool_t *bp = vlib_get_buffer_pool(vm, bpi);
   if (!bp || !bp->buffers || !bp->threads || vm->thread_index >= vec_len(bp->threads)) return;
   vlib_buffer_pool_thread_t *bpt = vec_elt_at_index(bp->threads, vm->thread_index);
-  u32 n_threads = vec_len(bp->threads);
-  u32 keep = bp->n_buffers / (n_threads ? 4U * n_threads : 4U);
-  if (keep > 64U) keep = 64U;
-  if (keep < 16U && bp->n_buffers >= 64U * (n_threads ? n_threads : 1U)) keep = 16U;
-  u32 hi = keep + 32U;
-  if (hi > VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ) hi = VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ;
-  int starving = !tun.mq && tun.lanes[0].tun_fd >= 0 &&
-                 __atomic_load_n(&tun.lanes[0].read_paused_atomic, __ATOMIC_RELAXED) ==
-                   TUN_PAUSE_NATIVE_BUFFER;
-  if (PREDICT_FALSE(starving)) {
-    keep = 0U;
-    hi = 1U;
+  if (PREDICT_TRUE(!bpt->n_cached)) return;
+  u32 keep, hi;
+  if (PREDICT_TRUE(bp->n_buffers >= 1024U && vec_len(bp->threads) <= 8U)) {
+    keep = 64U;
+    hi = 192U;
+  } else {
+    u32 n_threads = vec_len(bp->threads);
+    keep = bp->n_buffers / (n_threads ? 4U * n_threads : 4U);
+    if (keep > 64U) keep = 64U;
+    if (keep < 16U && bp->n_buffers >= 64U * (n_threads ? n_threads : 1U)) keep = 16U;
+    hi = keep + 32U;
   }
-  if (PREDICT_TRUE(bpt->n_cached < hi)) return;
+  if (hi > VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ) hi = VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ;
+  if (PREDICT_TRUE(bpt->n_cached < hi)) {
+    if (PREDICT_TRUE(tun.mq || tun.lanes[0].tun_fd < 0 ||
+                     __atomic_load_n(&tun.lanes[0].read_paused_atomic, __ATOMIC_RELAXED) !=
+                       TUN_PAUSE_NATIVE_BUFFER))
+      return;
+    keep = 0U;
+  }
   u32 n_flush = bpt->n_cached - keep;
   int flushed = 0;
   clib_spinlock_lock(&bp->lock);
