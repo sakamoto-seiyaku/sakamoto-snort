@@ -11,8 +11,11 @@
 
 #if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
 /* Standalone lwIP has no HEV owner. The owner supplies its bound runtime
- * choice without adding any writable state to the lwIP archive. */
+ * choice without adding any writable state to the lwIP archive: production
+ * keeps sakamoto_hev_scalar_chksum_owners == 0 so checksum() avoids TLS
+ * lookup and weak-call indirection per packet. */
 extern int hev_owner_scalar_chksum(void) __attribute__((weak));
+extern uint32_t sakamoto_hev_scalar_chksum_owners __attribute__((weak));
 
 static inline uint64_t add_word(uint64_t sum, uint64_t word)
 {
@@ -38,18 +41,24 @@ static inline __attribute__((always_inline)) uint16_t
 checksum(uint8_t *dst, const uint8_t *src, int len, int do_copy)
 {
   if (len <= 0) return 0;
-  if (hev_owner_scalar_chksum && hev_owner_scalar_chksum()) {
+  if (&sakamoto_hev_scalar_chksum_owners &&
+      __builtin_expect(__atomic_load_n(&sakamoto_hev_scalar_chksum_owners,
+                                       __ATOMIC_RELAXED) != 0, 0) &&
+      hev_owner_scalar_chksum && hev_owner_scalar_chksum()) {
     if (do_copy) memcpy(dst, src, (size_t)len);
     return lwip_standard_chksum(src, len);
   }
   uint64_t sum = 0;
 #if defined(SAKAMOTO_CHKSUM_NEON)
-  /* Process <= 65536 B per chunk so 32-bit NEON lanes cannot overflow
-   * even on multi-megabyte inputs (<= 2048 * 2 * 65535 < 2^29). */
+  /* Process <= 65536 B per chunk with 4 independent accumulators so every
+   * 64B iteration hides vpadalq_u16 latency and 32-bit lanes cannot overflow
+   * even on multi-megabyte inputs (<= 1024 * 2 * 65535 < 2^28 per lane). */
   while (len >= 16) {
     int chunk = len > 65536 ? 65536 : len;
     uint32x4_t acc0 = vdupq_n_u32(0);
     uint32x4_t acc1 = vdupq_n_u32(0);
+    uint32x4_t acc2 = vdupq_n_u32(0);
+    uint32x4_t acc3 = vdupq_n_u32(0);
     while (chunk >= 64) {
       uint8x16_t v0 = vld1q_u8(src);
       uint8x16_t v1 = vld1q_u8(src + 16);
@@ -64,8 +73,8 @@ checksum(uint8_t *dst, const uint8_t *src, int len, int do_copy)
       }
       acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
       acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v1));
-      acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v2));
-      acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v3));
+      acc2 = vpadalq_u16(acc2, vreinterpretq_u16_u8(v2));
+      acc3 = vpadalq_u16(acc3, vreinterpretq_u16_u8(v3));
       src += 64;
       chunk -= 64;
       len -= 64;
@@ -81,7 +90,9 @@ checksum(uint8_t *dst, const uint8_t *src, int len, int do_copy)
       chunk -= 16;
       len -= 16;
     }
-    uint64x2_t wide = vaddq_u64(vpaddlq_u32(acc0), vpaddlq_u32(acc1));
+    uint32x4_t sum01 = vaddq_u32(acc0, acc1);
+    uint32x4_t sum23 = vaddq_u32(acc2, acc3);
+    uint64x2_t wide = vaddq_u64(vpaddlq_u32(sum01), vpaddlq_u32(sum23));
     sum = add_word(sum, vgetq_lane_u64(wide, 0));
     sum = add_word(sum, vgetq_lane_u64(wide, 1));
   }

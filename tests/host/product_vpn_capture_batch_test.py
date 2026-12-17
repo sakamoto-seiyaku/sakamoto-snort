@@ -88,7 +88,8 @@ static vlib_main_t vm = {.thread_index = 3};
 typedef struct {
   u64 generation;
   u32 accepting, enabled, owner_count, primary_credit_limit;
-  u32 handoff_credits[PRODUCT_VPN_RETURN_WORKERS], lifecycle_handoffs;
+  struct { u32 value; } handoff_credits[PRODUCT_VPN_RETURN_WORKERS];
+  u32 lifecycle_handoffs;
   u64 credit_reject_by_owner[PRODUCT_VPN_RETURN_WORKERS];
   u64 enqueue_reject_by_owner[PRODUCT_VPN_RETURN_WORKERS];
   u64 primary_published, primary_rejected;
@@ -378,7 +379,7 @@ static void reset(unsigned limit, unsigned count) {
   vm.thread_index = 3;
   product_packet_graph_main = (product_packet_graph_main_t){
     .generation=tun.generation, .accepting=1, .enabled=1, .owner_count=2,
-    .primary_credit_limit=48, .handoff_credits={48,48}, .adapter_kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN};
+    .primary_credit_limit=48, .handoff_credits={{48},{48}}, .adapter_kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN};
   adds = scheduled = primary_scheduled = interrupts = release_on_delete = 0;
   alloc_calls=free_calls=free_last=0;
   memset(returns, 0, sizeof(returns));
@@ -448,7 +449,7 @@ static void n1(unsigned limit, unsigned count, u32 available) {
   reset(limit, count);
   tun.lanes[0].origin_worker = product_packet_graph_main.owner_count = 1;
   vm.thread_index = 2;
-  product_packet_graph_main.handoff_credits[0] = available;
+  product_packet_graph_main.handoff_credits[0].value = available;
   product_packet_graph_main.lifecycle_handoffs = 48 - available;
 }
 static void free_return(void) {
@@ -510,7 +511,7 @@ static void recovery_watermark(void) {
   product_primary_credit_returned(g,0,5);
   assert(interrupts==1 && tun.lanes[0].primary_waiting==TUN_WAIT_CAPTURE);
   product_primary_credit_returned(g,0,30);
-  assert(interrupts==2 && !tun.lanes[0].primary_waiting && g->handoff_credits[0]==35);
+  assert(interrupts==2 && !tun.lanes[0].primary_waiting && g->handoff_credits[0].value==35);
   tun.lanes[0].primary_waiting=TUN_WAIT_CAPTURE;
   product_primary_credit_returned(g,0,13);
   assert(interrupts==3 && !tun.lanes[0].primary_waiting && !g->lifecycle_handoffs);
@@ -518,14 +519,14 @@ static void recovery_watermark(void) {
   product_primary_credit_returned(g,0,48);
   assert(interrupts==1 && !tun.lanes[0].primary_waiting && !g->lifecycle_handoffs);
   /* Multi-owner reopens on the first credit of ANY shard. */
-  reset(64,4); g->handoff_credits[0]=g->handoff_credits[1]=0;
+  reset(64,4); g->handoff_credits[0].value=g->handoff_credits[1].value=0;
   g->lifecycle_handoffs=96; callback();
   assert(tun.lanes[0].primary_waiting && !allocated && pauses==1);
   product_primary_credit_returned(g,1,1);
   assert(interrupts==1 && !tun.lanes[0].primary_waiting);
   product_vpn_tun_credit_node_fn(&vm,0,0);
   callback(); audit(1,1);
-  assert(adds==1 && !g->handoff_credits[0] && g->handoff_credits[1]==1);
+  assert(adds==1 && !g->handoff_credits[0].value && g->handoff_credits[1].value==1);
   /* Root never consumes a TUN wait. */
   n1(64,0,0); tun.lanes[0].primary_waiting=1; g->adapter_kind=PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE;
   dequeue(48); assert(!interrupts && tun.lanes[0].primary_waiting);
@@ -535,7 +536,7 @@ static void multi_pressure(void) {
   product_packet_graph_main_t *g=&product_packet_graph_main;
   tun.lanes[0].origin_worker=g->owner_count=4;
   vm.thread_index=5;
-  g->handoff_credits[2]=3; g->handoff_credits[3]=48;
+  g->handoff_credits[2].value=3; g->handoff_credits[3].value=48;
   product_primary_pressure_t pressure;
   product_packet_graph_primary_pressure(tun.generation-1,&pressure);
   assert(!pressure.remaining && !pressure.congested_owner_mask);
@@ -548,16 +549,16 @@ static void multi_pressure(void) {
   reset(64,256);
   tun.lanes[0].origin_worker=g->owner_count=4;
   vm.thread_index=5;
-  g->handoff_credits[2]=3; g->handoff_credits[3]=48;
+  g->handoff_credits[2].value=3; g->handoff_credits[3].value=48;
   g->primary_rejected=1; g->credit_reject_by_owner[2]=1;
   callback(); audit(3,3);
   assert(tun.lanes[0].admission_pressure && !pauses);
-  g->handoff_credits[2]=0; g->lifecycle_handoffs=48;
+  g->handoff_credits[2].value=0; g->lifecycle_handoffs=48;
   /* Single saturated owner with healthy siblings stays paced (window=32), no global TUN freeze. */
   callback(); audit(35,35);
   assert(tun.lanes[0].admission_pressure && !tun.lanes[0].primary_waiting && !pauses);
   /* Pause TUN only when all owners have zero primary credits remaining. */
-  g->handoff_credits[0]=g->handoff_credits[1]=g->handoff_credits[2]=g->handoff_credits[3]=0;
+  g->handoff_credits[0].value=g->handoff_credits[1].value=g->handoff_credits[2].value=g->handoff_credits[3].value=0;
   g->lifecycle_handoffs=192;
   callback(); audit(35,35);
   assert(tun.lanes[0].primary_waiting && !primary_scheduled && !scheduled && pauses==1);
@@ -569,7 +570,7 @@ static void multi_pressure(void) {
   assert(adds==1 && !tun.lanes[0].primary_probe); /* late timer no-op */
 
   reset(64,256);
-  g->handoff_credits[0]=0;
+  g->handoff_credits[0].value=0;
   g->lifecycle_handoffs=48;
   g->primary_rejected=1; g->credit_reject_by_owner[0]=1;
   product_packet_graph_primary_pressure(tun.generation,&pressure);
@@ -598,13 +599,13 @@ static void multi_pressure(void) {
 
   reset(64,0);
   g->owner_count=PRODUCT_VPN_RETURN_WORKERS;
-  for(u32 i=0;i<g->owner_count;i++) g->handoff_credits[i]=48;
-  g->handoff_credits[60]=0;
+  for(u32 i=0;i<g->owner_count;i++) g->handoff_credits[i].value=48;
+  g->handoff_credits[60].value=0;
   product_packet_graph_primary_pressure(tun.generation,&pressure);
   assert(pressure.saturated_owner_mask==(UINT64_C(1)<<60));
   assert(pressure.congested_owner_mask==pressure.saturated_owner_mask);
   reset(64,5);
-  g->handoff_credits[0]=g->handoff_credits[1]=0;
+  g->handoff_credits[0].value=g->handoff_credits[1].value=0;
   g->lifecycle_handoffs=96; release_on_delete=1;
   callback(); assert(!interrupts && adds==1 && !tun.lanes[0].primary_waiting);
   callback(); audit(1,1);
@@ -728,6 +729,19 @@ static void owner_events(void) {
   assert(timer_calls==3 && timer_deadline==1003000000);
   arm_timer(owner,-1,1003000001);arm_timer(owner,-1,1003000002);
   assert(timer_calls==4 && !timer_deadline && owner->timer_arms==4);
+  /* Cut 11b: sliding long-horizon idle timers coalesce within 1s, while
+   * exceeding 1s, tightening deadlines, and disarms arm immediately. */
+  arm_timer(owner,60000,2000000000ULL);
+  assert(timer_calls==5 && timer_deadline==62000000000ULL);
+  arm_timer(owner,60000,2001000000ULL);
+  arm_timer(owner,60000,2999000000ULL);
+  assert(timer_calls==5 && timer_deadline==62000000000ULL);
+  arm_timer(owner,60000,3001000000ULL);
+  assert(timer_calls==6 && timer_deadline==63001000000ULL);
+  arm_timer(owner,10,3001000000ULL);
+  assert(timer_calls==7 && timer_deadline==3011000000ULL);
+  arm_timer(owner,-1,3001000000ULL);
+  assert(timer_calls==8 && !timer_deadline && owner->timer_arms==8);
   owner->stop_requested=1;
   product_vpn_flow_stack_driver_return_recovered(1,tun.generation);
   assert(owner->credit_wakes==1);
@@ -913,11 +927,11 @@ int main(void) {
   cached_probes();
   adaptive_chunks();
   reset(64,128); tun.admit_hold=1; tun.admit_hold_limit=64;
-  product_packet_graph_main.handoff_credits[0]=0;
+  product_packet_graph_main.handoff_credits[0].value=0;
   callback(); audit(48,48);
   tun.lanes[0].hold.pending=1; callback(); audit(56,56);
   reset(64,64); tun.admit_hold=1; tun.admit_hold_limit=16;
-  product_packet_graph_main.handoff_credits[0]=0;
+  product_packet_graph_main.handoff_credits[0].value=0;
   callback(); audit(16,16);
   tun.lanes[0].hold.pending=1; callback(); audit(24,24);
   /* Cut 11a-A2: near-limit stays at 8; at-limit throttles softly to 4 (not 2). */

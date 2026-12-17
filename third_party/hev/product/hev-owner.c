@@ -189,7 +189,12 @@ struct hev_owner {
   int bound, entered, input_active, ack_sched;
   uint8_t udp_gso_unsupported;
   uint8_t udp_recvmmsg_unsupported;
+  uint8_t scalar_chksum_counted;
 };
+
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+uint32_t sakamoto_hev_scalar_chksum_owners = 0;
+#endif
 
 typedef struct {
   HevTaskSystemContext *scheduler;
@@ -3082,6 +3087,12 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
     udp_fast_destroy(owner);
     free(owner->scratch); free(owner); return NULL;
   }
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+  if (!owner->stats.fast_chksum) {
+    __atomic_fetch_add(&sakamoto_hev_scalar_chksum_owners, 1U, __ATOMIC_RELAXED);
+    owner->scalar_chksum_counted = 1;
+  }
+#endif
   return owner;
 }
 
@@ -3588,6 +3599,12 @@ int hev_owner_destroy(hev_owner_t *owner)
   hev_task_system_fini();
   trace(owner, "owner_destroyed", 0, owner, owner->lwip.heap_live, 0, owner->lwip.pbufs);
   leave(owner, &scope);
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+  if (owner->scalar_chksum_counted) {
+    __atomic_fetch_sub(&sakamoto_hev_scalar_chksum_owners, 1U, __ATOMIC_RELAXED);
+    owner->scalar_chksum_counted = 0;
+  }
+#endif
   udp_fast_destroy(owner);
   free(owner->scratch); free(owner);
   return 0;

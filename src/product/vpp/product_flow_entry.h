@@ -418,6 +418,10 @@ product_flow_entry_observe_existing (
 uint64_t product_flow_entry_current_incarnation (product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, uint64_t generation,
   uint64_t timestamp_us);
+uint64_t product_flow_entry_current_incarnation_hinted (
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  uint64_t generation, uint64_t timestamp_us, uint32_t hint_slot,
+  uint32_t *current_slot);
 
 /* Synchronous current-owner borrow for a packet feature's read-only preview.
  * No timer or tracker mutation occurs; the pointer ends before the next owner

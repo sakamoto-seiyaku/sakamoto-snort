@@ -643,6 +643,16 @@ uint64_t product_flow_entry_current_incarnation (product_flow_runtime_t *pool,
   return entry ? entry->incarnation : 0;
 }
 
+uint64_t product_flow_entry_current_incarnation_hinted (
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  uint64_t generation, uint64_t timestamp_us, uint32_t hint_slot,
+  uint32_t *current_slot)
+{
+  const product_flow_entry_t *entry = product_flow_entry_current_hinted (
+    pool, assignment, generation, timestamp_us, hint_slot, current_slot);
+  return entry ? entry->incarnation : 0;
+}
+
 int product_flow_entry_enrich_uid (product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, uint64_t generation,
   uint64_t incarnation, uint32_t uid, uint64_t timestamp_us)

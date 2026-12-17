@@ -484,9 +484,31 @@ typedef struct
   u32 hint_slot;
   u32 verified_slot;
   u32 l4_bank_readers[2];
+  u64 skimg2_evals;
+  u64 skimg2_matches;
+  u64 skimg2_drops;
+  u64 skimg2_shadows;
+  u64 skimg2_plan_hits;
+  u64 policy_stage_evaluations;
+  u64 policy_l4_evaluations;
+  u64 policy_stage_pass_next;
+  u64 policy_stage_drops;
+  u64 l4_policy_view_match_records;
+  u64 l4_match_records;
+  u64 l4_policy_view_no_match_records;
+  u64 l4_no_match_records;
   product_policy_cache_t cache;
   product_domain_cache_t sni_memberships;
 } product_policy_worker_t;
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  u32 value;
+  u8 pad[CLIB_CACHE_LINE_BYTES - sizeof (u32)];
+} product_handoff_credit_slot_t;
+_Static_assert (sizeof (product_handoff_credit_slot_t) == CLIB_CACHE_LINE_BYTES,
+                "handoff credit slot must occupy one full cache line");
 
 typedef struct {
   u64 observed, complete, unknown_caller, allowed, dropped, unchecked;
@@ -521,7 +543,7 @@ typedef struct
   u64 owner_delivery_checks, owner_delivery_failures;
   u64 completion_returns, completion_deferred, completion_retry_attempts;
 #endif
-  u32 handoff_credits[PRODUCT_GRAPH_WORKERS];
+  product_handoff_credit_slot_t handoff_credits[PRODUCT_GRAPH_WORKERS];
   u8 lifecycle_cacheline_pad[64];
   u32 lifecycle_obligations;
   u32 lifecycle_buffers;
@@ -774,7 +796,7 @@ typedef struct
   u64 admit_frames, admit_vectors, prepare_windows, prepared_packets;
   u64 root_output_tcp_payload_bytes, root_input_tcp_payload_bytes;
   u64 primary_calls, primary_publications, primary_vectors, primary_failed;
-  u64 policy_claims, policy_packets, policy_hold_ns, policy_hold_max_ns;
+  u64 policy_claims, policy_packets, policy_hold_ticks, policy_hold_max_ticks;
   u64 completion_calls, completion_publications, completion_vectors;
   u64 retry_windows, origin_frames, origin_vectors;
 } product_packet_batch_stats_t;
@@ -950,6 +972,9 @@ static void product_packet_graph_flow_observe (
   product_flow_entry_observation_t *observed);
 static void product_policy_frame_flush (
   product_packet_graph_main_t *graph, product_policy_frame_telemetry_t *tel);
+static void product_policy_frame_flush_worker (
+  product_packet_graph_main_t *graph, u32 worker,
+  product_policy_frame_telemetry_t *tel);
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 static int product_fragment_dispatch (vlib_main_t *, vlib_node_runtime_t *,
                                       u32, const product_buffer_metadata_t *);
@@ -1474,12 +1499,12 @@ typedef enum
 static u32
 product_handoff_credit_take_up_to (product_packet_graph_main_t *graph, u16 owner, u32 count)
 {
-  u32 available = clib_atomic_load_acq_n (&graph->handoff_credits[owner]);
+  u32 available = clib_atomic_load_acq_n (&graph->handoff_credits[owner].value);
   while (available)
     {
       u32 grant = available < count ? available : count;
       if (clib_atomic_cmp_and_swap_acq_relax_n (
-            &graph->handoff_credits[owner], &available, available - grant, 0))
+            &graph->handoff_credits[owner].value, &available, available - grant, 0))
         {
           PRODUCT_EVIDENCE_ADD (handoff_credit_debt, grant);
           clib_atomic_fetch_add_relax (&graph->lifecycle_handoffs, grant);
@@ -1510,7 +1535,7 @@ product_handoff_credit_reserve (product_packet_graph_main_t *graph,
 static u32
 product_handoff_credit_release (product_packet_graph_main_t *graph, u16 owner, u32 count)
 {
-  u32 previous = clib_atomic_fetch_add_relax (&graph->handoff_credits[owner], count);
+  u32 previous = clib_atomic_fetch_add_relax (&graph->handoff_credits[owner].value, count);
   clib_atomic_fetch_sub_relax (&graph->lifecycle_handoffs, count);
   PRODUCT_EVIDENCE_SUB (handoff_credit_debt, count);
   return previous;
@@ -1744,7 +1769,7 @@ product_capacity_configure_empty (product_packet_graph_main_t *graph,
   graph->primary_ring_slots = primary;
   graph->completion_ring_slots = completion;
   for (u32 i = 0; i < product_packet_graph_worker_count (); i++)
-    clib_atomic_store_rel_n (&graph->handoff_credits[i], credits);
+    clib_atomic_store_rel_n (&graph->handoff_credits[i].value, credits);
 }
 
 /* Only the dedicated VPN capture worker may see or mutate the FIFO.
@@ -2470,14 +2495,15 @@ VLIB_NODE_FN (product_packet_policy_node)
         {
           if (index)
             {
-              u64 held = product_packet_event_clock_ns () - batch_started;
+              u64 ended_ticks = clib_cpu_time_now ();
+              u64 held = ended_ticks >= batch_started ? ended_ticks - batch_started : 0;
               product_packet_batch_stats_t *stats = product_packet_batch_counters (vm);
-              stats->policy_hold_ns += held;
-              stats->policy_hold_max_ns = clib_max (stats->policy_hold_max_ns, held);
+              stats->policy_hold_ticks += held;
+              stats->policy_hold_max_ticks = clib_max (stats->policy_hold_max_ticks, held);
               product_policy_snapshot_release_worker (graph, skimg2_worker, &batch_snapshot);
             }
           product_policy_snapshot_acquire_worker (graph, skimg2_worker, &batch_snapshot);
-          batch_started = product_packet_event_clock_ns ();
+          batch_started = clib_cpu_time_now ();
           product_packet_batch_counters (vm)->policy_claims++;
           u32 win_n = clib_min (PRODUCT_POLICY_BATCH_SIZE, frame->n_vectors - index);
           product_flow_runtime_t *win_pool =
@@ -2574,7 +2600,6 @@ VLIB_NODE_FN (product_packet_policy_node)
           else
             product_primary_received (graph, mp->expected_owner, 1);
           mp->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
-          product_metadata_store (buffer, mp);
           if (mp->state_bits & PRODUCT_META_TRACE)
             fprintf (stderr, "s205 event=primary_dequeue node=%u thread=%u buffer=%u token=%llu generation=%llu owner=%u primary=%u corrective=%u\n",
               node->node_index, vm->thread_index, buffer_index,
@@ -2612,11 +2637,17 @@ VLIB_NODE_FN (product_packet_policy_node)
       else
         {
           /* The resolver owns VPN App identity; the graph writes the packet's facts back. */
-          if (PREDICT_FALSE (lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN) &&
+          u32 uid_hint = SK_FLOW_SLOT_MISS;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+          if (win_prepared)
+            uid_hint = win_slot[win_k];
+#endif
+          if (lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
               lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE &&
-              product_vpn_uid_resolver_identify (vm,
+              product_vpn_uid_resolver_identify_hinted (vm,
                 graph->flow_pools[vlib_get_worker_index (vm->thread_index)],
-                &lease.assignment, &lease.facts, &lease.platform, mp->generation))
+                &lease.assignment, &lease.facts, &lease.platform, mp->generation,
+                uid_hint))
             product_packet_graph_set_platform_facts(buffer, &lease.platform,
                                                     mp->generation);
           if (lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE)
@@ -2712,16 +2743,21 @@ VLIB_NODE_FN (product_packet_policy_node)
       if (frame_tel_active)
         {
           graph->policy_worker_frame[skimg2_worker] = NULL;
+#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
           product_policy_frame_flush (graph, &frame_tel);
+#else
+          product_policy_frame_flush_worker (graph, skimg2_worker, &frame_tel);
+#endif
         }
     }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   if (frame->n_vectors)
     {
-      u64 held = product_packet_event_clock_ns () - batch_started;
+      u64 ended_ticks = clib_cpu_time_now ();
+      u64 held = ended_ticks >= batch_started ? ended_ticks - batch_started : 0;
       product_packet_batch_stats_t *stats = product_packet_batch_counters (vm);
-      stats->policy_hold_ns += held;
-      stats->policy_hold_max_ns = clib_max (stats->policy_hold_max_ns, held);
+      stats->policy_hold_ticks += held;
+      stats->policy_hold_max_ticks = clib_max (stats->policy_hold_max_ticks, held);
       product_policy_snapshot_release_worker (graph, skimg2_worker, &batch_snapshot);
     }
 #endif
@@ -2852,26 +2888,44 @@ VLIB_NODE_FN(product_vpn_egress_node)
     .node = node, .next = 1, .flush_first = frame->n_vectors <= 4,
   };
   int attempted = 0;
+  u32 worker_idx = vm->thread_index > 0 ? vlib_get_worker_index(vm->thread_index) : 0;
+  int driver_enabled = product_vpn_flow_stack_driver_enabled();
+  int tun_product_mode = driver_enabled ? product_vpn_tun_product_mode() : 0;
+  product_flow_runtime_t *pool =
+    (tun_product_mode && worker_idx < PRODUCT_GRAPH_WORKERS)
+      ? product_packet_graph_main.flow_pools[worker_idx] : NULL;
+  u64 frame_now_us =
+    (pool && frame->n_vectors) ? (u64)(vlib_time_now(vm) * 1000000.0) : 0;
+  u64 last_hash = 0;
+  u32 last_slot = UINT32_MAX;
   for (u32 i = 0; i < frame->n_vectors; ++i) {
+    if (i + 4 < frame->n_vectors)
+      CLIB_PREFETCH(vlib_get_buffer(vm, from[i + 4]), CLIB_CACHE_LINE_BYTES * 2, LOAD);
     vlib_buffer_t *buffer = vlib_get_buffer(vm, from[i]);
     product_buffer_metadata_t metadata;
     product_packet_lease_t lease;
     product_metadata_load(buffer, &metadata);
-    if (product_lease_from_metadata(&metadata, buffer, &lease) &&
+    if (driver_enabled &&
+        product_lease_from_metadata(&metadata, buffer, &lease) &&
         lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
         lease.terminal_intent != PRODUCT_PACKET_INTENT_DROP_RUNTIME &&
         (lease.facts.ip_family == 4 || lease.facts.ip_family == 6) &&
         (lease.facts.protocol == 6 || lease.facts.protocol == 17) &&
-        lease.facts.l4_status == PRODUCT_PACKET_L4_COMPLETE &&
-        product_vpn_flow_stack_driver_enabled()) {
+        lease.facts.l4_status == PRODUCT_PACKET_L4_COMPLETE) {
       attempted = 1;
+      u64 inc = 0;
+      if (pool) {
+        u32 hint = (metadata.canonical_hash == last_hash) ? last_slot : UINT32_MAX;
+        u32 resolved_slot = UINT32_MAX;
+        inc = product_flow_entry_current_incarnation_hinted(
+          pool, &lease.assignment, metadata.generation, frame_now_us,
+          hint, &resolved_slot);
+        last_hash = metadata.canonical_hash;
+        last_slot = resolved_slot;
+      }
       product_vpn_flow_stack_input_result_t result = product_vpn_flow_stack_driver_input(
         vm, &returns, from[i], vlib_buffer_get_current(buffer), buffer->current_length,
-        &lease.platform, metadata.generation,
-        product_vpn_tun_product_mode() ? product_flow_entry_current_incarnation(
-          product_packet_graph_main.flow_pools[vlib_get_worker_index(vm->thread_index)],
-          &lease.assignment, metadata.generation,
-          (u64)(vlib_time_now(vm) * 1000000.0)) : 0, lease.origin_obligation_id);
+        &lease.platform, metadata.generation, inc, lease.origin_obligation_id);
       metadata.flow_stack_result = 1 + result;
       product_metadata_store(buffer, &metadata);
       if (metadata.state_bits & PRODUCT_META_TRACE)
@@ -4159,7 +4213,7 @@ product_packet_graph_primary_pressure (uint64_t generation, product_primary_pres
   out->min_owner_remaining = g->primary_credit_limit;
   for (u32 owner = 0; owner < g->owner_count; ++owner)
     {
-      u32 remaining = clib_atomic_load_acq_n (&g->handoff_credits[owner]);
+      u32 remaining = clib_atomic_load_acq_n (&g->handoff_credits[owner].value);
       u32 backlog = g->primary_credit_limit - remaining;
       out->remaining += remaining;
       out->saturated_owner_mask |= (u64) (remaining == 0) << owner;
@@ -4203,7 +4257,7 @@ product_packet_graph_primary_credit_available (uint32_t owner, uint64_t generati
       !clib_atomic_load_acq_n (&graph->enabled) || graph->generation != generation ||
       owner >= graph->owner_count)
     return 0;
-  return clib_atomic_load_acq_n (&graph->handoff_credits[owner]);
+  return clib_atomic_load_acq_n (&graph->handoff_credits[owner].value);
 }
 
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
@@ -4278,6 +4332,25 @@ product_packet_graph_flow_pools_reset (product_packet_graph_main_t *graph)
   if (product_flow_end_buffer_debt ())
     return 0;
   product_packet_graph_flow_pools_abort (graph);
+  /* Preserve monotonic graph-level policy/SKIMG002 totals across restarts before
+   * clearing per-worker cacheline state under worker barrier. */
+  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+    {
+      const product_policy_worker_t *pw = &graph->policy_workers[w];
+      if (pw->skimg2_evals) clib_atomic_fetch_add_relax (&graph->skimg2_evals, pw->skimg2_evals);
+      if (pw->skimg2_matches) clib_atomic_fetch_add_relax (&graph->skimg2_matches, pw->skimg2_matches);
+      if (pw->skimg2_drops) clib_atomic_fetch_add_relax (&graph->skimg2_drops, pw->skimg2_drops);
+      if (pw->skimg2_shadows) clib_atomic_fetch_add_relax (&graph->skimg2_shadows, pw->skimg2_shadows);
+      if (pw->skimg2_plan_hits) clib_atomic_fetch_add_relax (&graph->skimg2_plan_hits, pw->skimg2_plan_hits);
+      if (pw->policy_stage_evaluations) clib_atomic_fetch_add_relax (&graph->policy_stage_evaluations, pw->policy_stage_evaluations);
+      if (pw->policy_l4_evaluations) clib_atomic_fetch_add_relax (&graph->policy_l4_evaluations, pw->policy_l4_evaluations);
+      if (pw->policy_stage_pass_next) clib_atomic_fetch_add_relax (&graph->policy_stage_pass_next, pw->policy_stage_pass_next);
+      if (pw->policy_stage_drops) clib_atomic_fetch_add_relax (&graph->policy_stage_drops, pw->policy_stage_drops);
+      if (pw->l4_policy_view_match_records) clib_atomic_fetch_add_relax (&graph->l4_policy_view_match_records, pw->l4_policy_view_match_records);
+      if (pw->l4_match_records) clib_atomic_fetch_add_relax (&graph->l4_match_records, pw->l4_match_records);
+      if (pw->l4_policy_view_no_match_records) clib_atomic_fetch_add_relax (&graph->l4_policy_view_no_match_records, pw->l4_policy_view_no_match_records);
+      if (pw->l4_no_match_records) clib_atomic_fetch_add_relax (&graph->l4_no_match_records, pw->l4_no_match_records);
+    }
   clib_memset (graph->policy_workers, 0, sizeof (graph->policy_workers));
   clib_memset (graph->dns, 0, sizeof (graph->dns));
   for (unsigned owner = 0; owner < product_packet_graph_worker_count (); ++owner)
@@ -5881,6 +5954,13 @@ product_packet_graph_l4_status (product_packet_graph_l4_status_t *status)
   status->match_records = clib_atomic_load_acq_n (&graph->l4_match_records);
   status->no_match_records =
     clib_atomic_load_acq_n (&graph->l4_no_match_records);
+  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+    {
+      status->match_records +=
+        clib_atomic_load_relax_n (&graph->policy_workers[w].l4_match_records);
+      status->no_match_records +=
+        clib_atomic_load_relax_n (&graph->policy_workers[w].l4_no_match_records);
+    }
   status->last_match_revision =
     clib_atomic_load_acq_n (&graph->l4_last_match_revision);
   status->last_match_rule_id =
@@ -6208,6 +6288,54 @@ product_policy_frame_flush (
     clib_atomic_fetch_add_relax (&graph->l4_policy_view_no_match_records, tel->l4_policy_view_no_match_records);
   if (tel->l4_no_match_records)
     clib_atomic_fetch_add_relax (&graph->l4_no_match_records, tel->l4_no_match_records);
+}
+
+static void
+product_policy_frame_flush_worker (
+  product_packet_graph_main_t *graph, u32 worker,
+  product_policy_frame_telemetry_t *tel)
+{
+  if (!graph || !tel)
+    return;
+  if (worker >= PRODUCT_GRAPH_WORKERS)
+    {
+      product_policy_frame_flush (graph, tel);
+      return;
+    }
+  product_policy_frame_flush_pending_match (graph, tel);
+  product_policy_frame_flush_pending_no_match (graph, tel);
+  if (tel->has_last_policy_eval)
+    {
+      tel->has_last_policy_eval = 0;
+      product_packet_graph_record_policy_stage (graph, &tel->last_policy_eval);
+    }
+  product_policy_worker_t *pw = &graph->policy_workers[worker];
+  if (tel->skimg2_evals)
+    clib_atomic_store_relax_n (&pw->skimg2_evals, pw->skimg2_evals + tel->skimg2_evals);
+  if (tel->skimg2_matches)
+    clib_atomic_store_relax_n (&pw->skimg2_matches, pw->skimg2_matches + tel->skimg2_matches);
+  if (tel->skimg2_drops)
+    clib_atomic_store_relax_n (&pw->skimg2_drops, pw->skimg2_drops + tel->skimg2_drops);
+  if (tel->skimg2_shadows)
+    clib_atomic_store_relax_n (&pw->skimg2_shadows, pw->skimg2_shadows + tel->skimg2_shadows);
+  if (tel->skimg2_plan_hits)
+    clib_atomic_store_relax_n (&pw->skimg2_plan_hits, pw->skimg2_plan_hits + tel->skimg2_plan_hits);
+  if (tel->policy_stage_evaluations)
+    clib_atomic_store_relax_n (&pw->policy_stage_evaluations, pw->policy_stage_evaluations + tel->policy_stage_evaluations);
+  if (tel->policy_l4_evaluations)
+    clib_atomic_store_relax_n (&pw->policy_l4_evaluations, pw->policy_l4_evaluations + tel->policy_l4_evaluations);
+  if (tel->policy_stage_pass_next)
+    clib_atomic_store_relax_n (&pw->policy_stage_pass_next, pw->policy_stage_pass_next + tel->policy_stage_pass_next);
+  if (tel->policy_stage_drops)
+    clib_atomic_store_relax_n (&pw->policy_stage_drops, pw->policy_stage_drops + tel->policy_stage_drops);
+  if (tel->l4_policy_view_match_records)
+    clib_atomic_store_relax_n (&pw->l4_policy_view_match_records, pw->l4_policy_view_match_records + tel->l4_policy_view_match_records);
+  if (tel->l4_match_records)
+    clib_atomic_store_relax_n (&pw->l4_match_records, pw->l4_match_records + tel->l4_match_records);
+  if (tel->l4_policy_view_no_match_records)
+    clib_atomic_store_relax_n (&pw->l4_policy_view_no_match_records, pw->l4_policy_view_no_match_records + tel->l4_policy_view_no_match_records);
+  if (tel->l4_no_match_records)
+    clib_atomic_store_relax_n (&pw->l4_no_match_records, pw->l4_no_match_records + tel->l4_no_match_records);
 }
 
 static product_packet_result_t
@@ -9009,12 +9137,12 @@ product_primary_status_cli (vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long) clib_atomic_load_acq_n (&g->completion_retry_attempts),
     clib_atomic_load_acq_n (&g->completion_pending_returns),
     clib_atomic_load_acq_n (&g->lifecycle_handoffs),
-    clib_atomic_load_acq_n (&g->handoff_credits[0]),
-    clib_atomic_load_acq_n (&g->handoff_credits[1]),
+    clib_atomic_load_acq_n (&g->handoff_credits[0].value),
+    clib_atomic_load_acq_n (&g->handoff_credits[1].value),
     active_flows);
   for (u32 owner = 0; owner < g->owner_count; owner++)
     vlib_cli_output (vm, "primary.owner=%u credit=%u flows=%u weight=%u slots=%u",
-      owner, clib_atomic_load_acq_n (&g->handoff_credits[owner]),
+      owner, clib_atomic_load_acq_n (&g->handoff_credits[owner].value),
       product_flow_entry_pool_active_count (g->flow_pools[owner]),
       g->owner_map.weight[owner], (u32) g->owner_map.slots[owner]);
   product_primary_pressure_t pressure;
@@ -9067,6 +9195,7 @@ product_batch_status_cli (vlib_main_t *vm, unformat_input_t *input,
   vlib_worker_thread_barrier_release (vm);
 #endif
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+  f64 ns_per_tick = vm->clib_time.seconds_per_clock * 1e9;
   for (u32 i = 0; i <= vlib_num_workers (); ++i)
     vlib_cli_output (vm, "batch.thread=%u admit_frames=%llu admit_vectors=%llu prepare_windows=%llu prepared_packets=%llu primary_calls=%llu primary_publications=%llu primary_vectors=%llu primary_failed=%llu policy_claims=%llu policy_packets=%llu policy_hold_ns=%llu policy_hold_max_ns=%llu completion_calls=%llu completion_publications=%llu completion_vectors=%llu retry_windows=%llu origin_frames=%llu origin_vectors=%llu root_output_tcp_payload_bytes=%llu root_input_tcp_payload_bytes=%llu",
       i, (unsigned long long) stats[i].admit_frames,
@@ -9079,8 +9208,8 @@ product_batch_status_cli (vlib_main_t *vm, unformat_input_t *input,
       (unsigned long long) stats[i].primary_failed,
       (unsigned long long) stats[i].policy_claims,
       (unsigned long long) stats[i].policy_packets,
-      (unsigned long long) stats[i].policy_hold_ns,
-      (unsigned long long) stats[i].policy_hold_max_ns,
+      (unsigned long long) ((f64) stats[i].policy_hold_ticks * ns_per_tick),
+      (unsigned long long) ((f64) stats[i].policy_hold_max_ticks * ns_per_tick),
       (unsigned long long) stats[i].completion_calls,
       (unsigned long long) stats[i].completion_publications,
       (unsigned long long) stats[i].completion_vectors,
@@ -9717,7 +9846,7 @@ product_packet_graph_init (vlib_main_t *vm)
   product_skimg2_slot_init (&graph->skimg2_slot, product_packet_graph_worker_count ());
   /* Storage belongs to an Adapter generation and is allocated at start. */
   for (worker = 0; worker < product_packet_graph_worker_count (); worker++)
-    clib_atomic_store_rel_n (&graph->handoff_credits[worker],
+    clib_atomic_store_rel_n (&graph->handoff_credits[worker].value,
                              PRODUCT_GRAPH_HANDOFF_CREDITS);
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   graph->ingress_frame_queue =
@@ -10169,6 +10298,20 @@ show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
   u64 clears = graph->skimg2_clears;
   product_packet_graph_policy_writer_unlock (graph);
 
+  u64 total_evals = clib_atomic_load_relax_n (&graph->skimg2_evals);
+  u64 total_matches = clib_atomic_load_relax_n (&graph->skimg2_matches);
+  u64 total_drops = clib_atomic_load_relax_n (&graph->skimg2_drops);
+  u64 total_shadows = clib_atomic_load_relax_n (&graph->skimg2_shadows);
+  u64 total_plan_hits = clib_atomic_load_relax_n (&graph->skimg2_plan_hits);
+  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+    {
+      total_evals += clib_atomic_load_relax_n (&graph->policy_workers[w].skimg2_evals);
+      total_matches += clib_atomic_load_relax_n (&graph->policy_workers[w].skimg2_matches);
+      total_drops += clib_atomic_load_relax_n (&graph->policy_workers[w].skimg2_drops);
+      total_shadows += clib_atomic_load_relax_n (&graph->policy_workers[w].skimg2_shadows);
+      total_plan_hits += clib_atomic_load_relax_n (&graph->policy_workers[w].skimg2_plan_hits);
+    }
+
   vlib_cli_output (vm,
     "skimg2 active=%u generation=%llu revision=%llu epoch=%llu snapshot_hash=%llu rules=%u domains=%u ip4=%u ip6=%u scopes=%u bytes=%llu retired=%u publishes=%llu clears=%llu evals=%llu matches=%llu drops=%llu shadows=%llu rate_limited=%llu quota_exceeded=%llu conn_limited=%llu scope_errors=%llu plan_hits=%llu",
     cur != NULL,
@@ -10181,15 +10324,15 @@ show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
     retired_present,
     (unsigned long long) pubs,
     (unsigned long long) clears,
-    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_evals),
-    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_matches),
-    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_drops),
-    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_shadows),
+    (unsigned long long) total_evals,
+    (unsigned long long) total_matches,
+    (unsigned long long) total_drops,
+    (unsigned long long) total_shadows,
     (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_rate_limited),
     (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_quota_exceeded),
     (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_conn_limited),
     (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_scope_errors),
-    (unsigned long long) clib_atomic_load_relax_n (&graph->skimg2_plan_hits));
+    (unsigned long long) total_plan_hits);
   return 0;
 }
 

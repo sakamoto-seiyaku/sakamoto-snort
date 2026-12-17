@@ -1521,6 +1521,28 @@ int main(int argc, char **argv)
   assert(!hev_owner_snapshot(owner).sessions);
   assert(!hev_owner_destroy(owner));
   udp_fast_bad_chksum(config, port, &binding);
+#if SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
+  {
+    extern uint32_t sakamoto_hev_scalar_chksum_owners;
+    assert(sakamoto_hev_scalar_chksum_owners == 0);
+    assert(!setenv("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM", "0", 1));
+    hev_owner_t *scalar_owner = hev_owner_create(&config);
+    assert(scalar_owner && !hev_owner_snapshot(scalar_owner).fast_chksum);
+    assert(sakamoto_hev_scalar_chksum_owners == 1);
+    assert(!unsetenv("SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM"));
+    hev_owner_t *fast_owner = hev_owner_create(&config);
+    assert(fast_owner && hev_owner_snapshot(fast_owner).fast_chksum);
+    assert(sakamoto_hev_scalar_chksum_owners == 1);
+    hev_owner_quiesce(scalar_owner);
+    step(scalar_owner);
+    assert(!hev_owner_destroy(scalar_owner));
+    assert(sakamoto_hev_scalar_chksum_owners == 0);
+    hev_owner_quiesce(fast_owner);
+    step(fast_owner);
+    assert(!hev_owner_destroy(fast_owner));
+    assert(sakamoto_hev_scalar_chksum_owners == 0);
+  }
+#endif
   close(endpoint);
   return 0;
 }

@@ -21,6 +21,10 @@ int product_vpn_uid_resolver_identify (vlib_main_t *vm,
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
   u64 generation);
+int product_vpn_uid_resolver_identify_hinted (vlib_main_t *vm,
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
+  u64 generation, u32 hint_slot);
 /* After Flow processing of a successfully processed packet: start or refresh the
  * Android UID query for its admitted Flow. observed_incarnation is
  * the Flow this packet was observed on, or 0. The resolver selects and validates the

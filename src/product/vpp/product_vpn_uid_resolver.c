@@ -309,7 +309,7 @@ static inline u64 flow_us_for (vlib_main_t *vm, const uid_owner_t *owner)
 static u64 read_identity (vlib_main_t *vm,
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
-  u64 generation, u64 *out_now_us, uid_cache_slot_t **out_slot)
+  u64 generation, u32 hint_slot, u64 *out_now_us, uid_cache_slot_t **out_slot)
 {
   uid_owner_t *owner;
   if (out_slot) *out_slot = NULL;
@@ -330,8 +330,8 @@ static u64 read_identity (vlib_main_t *vm,
   if (!slot->state || memcmp(&slot->tuple, &key, sizeof(key)))
     return 0;
   u64 now_us = flow_us_for(vm, owner);
-  u64 incarnation = product_flow_entry_current_incarnation(pool, assignment,
-      generation, now_us);
+  u64 incarnation = product_flow_entry_current_incarnation_hinted(pool,
+      assignment, generation, now_us, hint_slot, NULL);
   if (!incarnation || slot->incarnation != incarnation)
     return 0;
   u64 now = 0;
@@ -439,10 +439,10 @@ static void query_identity (vlib_main_t *vm,
   owner->requests++;
 }
 
-int product_vpn_uid_resolver_identify (vlib_main_t *vm,
+int product_vpn_uid_resolver_identify_hinted (vlib_main_t *vm,
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
-  u64 generation)
+  u64 generation, u32 hint_slot)
 {
   if (!vm || !platform || platform->provenance != PRODUCT_PACKET_PROVENANCE_VPN_TUN)
     return 0;
@@ -453,7 +453,7 @@ int product_vpn_uid_resolver_identify (vlib_main_t *vm,
   u64 now_us = 0;
   uid_cache_slot_t *slot = NULL;
   u64 incarnation = read_identity(vm, pool, assignment, facts, platform,
-                                  generation, &now_us, &slot);
+                                  generation, hint_slot, &now_us, &slot);
   /* A known UID, from this owner's Android result or a controlled provider, belongs
    * to the Flow incarnation that is current for this tuple now, never to a retired
    * one. A conflicting UID is retired inside the Flow runtime itself, so this packet
@@ -463,7 +463,8 @@ int product_vpn_uid_resolver_identify (vlib_main_t *vm,
       pool && assignment && assignment->valid) {
     if (!incarnation) {
       now_us = flow_us(vm);
-      incarnation = product_flow_entry_current_incarnation(pool, assignment, generation, now_us);
+      incarnation = product_flow_entry_current_incarnation_hinted(pool,
+          assignment, generation, now_us, hint_slot, NULL);
     }
     int enrichment = product_flow_entry_enrich_uid(pool, assignment, generation,
       incarnation, platform->uid, now_us);
@@ -471,6 +472,15 @@ int product_vpn_uid_resolver_identify (vlib_main_t *vm,
       slot->enriched = 1;
   }
   return 1;
+}
+
+int product_vpn_uid_resolver_identify (vlib_main_t *vm,
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
+  u64 generation)
+{
+  return product_vpn_uid_resolver_identify_hinted(vm, pool, assignment, facts,
+      platform, generation, UINT32_MAX);
 }
 
 void product_vpn_uid_resolver_query (vlib_main_t *vm,

@@ -509,6 +509,7 @@ static product_packet_batch_stats_t *product_packet_batch_counters(vlib_main_t *
   return &product_packet_batch_stats[vm->thread_index];
 }
 static u64 product_packet_event_clock_ns(void) { static u64 clock; return ++clock; }
+#define clib_cpu_time_now() product_packet_event_clock_ns()
 static void product_batch_prefetch_buffer(vlib_buffer_t **b,u32 index,u32 count,int data) {
   (void)b; (void)index; (void)count; (void)data;
 }

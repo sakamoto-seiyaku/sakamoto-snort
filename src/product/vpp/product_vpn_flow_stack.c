@@ -139,6 +139,13 @@ static void arm_timer(product_vpn_stack_owner_t *owner, int timeout_ms, u64 now_
   if (timeout_ms > 0) deadline = (now_ns / 1000000 + (u64)timeout_ms) * 1000000;
   else if (!timeout_ms) deadline = now_ns ? now_ns : 1;
   if (deadline == owner->armed_deadline_ns) return;
+  /* Coalesce sliding long-horizon idle timers (e.g. 60s UDP idle advancing
+   * 1 ms per packet) while keeping tighter deadlines and disarms immediate. */
+  if (deadline && owner->armed_deadline_ns &&
+      deadline > owner->armed_deadline_ns &&
+      owner->armed_deadline_ns > now_ns + UINT64_C(50000000) &&
+      deadline - owner->armed_deadline_ns <= UINT64_C(1000000000))
+    return;
   struct itimerspec timer = {0};
   timer.it_value.tv_sec = deadline / 1000000000;
   timer.it_value.tv_nsec = deadline % 1000000000;
@@ -466,7 +473,7 @@ static int start_owner(uint64_t generation, u32 index)
     config.output_zerocopy = output_zerocopy;
     config.retain_input_buf = retain_input_buf;
     config.release_input_bufs = release_input_bufs;
-    config.rx_zc_borrow_cap = 64U;
+    config.rx_zc_borrow_cap = 128U;
     if (tcp_zerocopy_enabled && tcp_zc_owner_cap) {
       config.retain_return_buf = retain_input_buf;
       config.return_buf_busy = return_buf_busy;

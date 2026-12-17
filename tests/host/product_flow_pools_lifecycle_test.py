@@ -138,6 +138,12 @@ typedef struct {
 } product_dns_assoc_t;
 
 typedef struct {
+  u64 skimg2_evals, skimg2_matches, skimg2_drops, skimg2_shadows, skimg2_plan_hits;
+  u64 policy_stage_evaluations, policy_l4_evaluations, policy_stage_pass_next, policy_stage_drops;
+  u64 l4_policy_view_match_records, l4_match_records, l4_policy_view_no_match_records, l4_no_match_records;
+} product_policy_worker_t;
+
+typedef struct {
   u32 generation;
   u32 owner_count;
   u32 flow_capacity;
@@ -150,7 +156,10 @@ typedef struct {
   u64 flow_flush_count;
   u64 policy_packet_lock_acquisitions;
   u64 policy_publications;
-  u64 policy_workers[PRODUCT_GRAPH_WORKERS];
+  u64 skimg2_evals, skimg2_matches, skimg2_drops, skimg2_shadows, skimg2_plan_hits;
+  u64 policy_stage_evaluations, policy_l4_evaluations, policy_stage_pass_next, policy_stage_drops;
+  u64 l4_policy_view_match_records, l4_match_records, l4_policy_view_no_match_records, l4_no_match_records;
+  product_policy_worker_t policy_workers[PRODUCT_GRAPH_WORKERS];
   u64 dns[PRODUCT_GRAPH_WORKERS];
   u64 flow_unavailable[PRODUCT_GRAPH_WORKERS];
   u64 flow_mutation_errors[PRODUCT_GRAPH_WORKERS];

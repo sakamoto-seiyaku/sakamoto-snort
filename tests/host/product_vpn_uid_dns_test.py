@@ -77,6 +77,13 @@ static u64 product_flow_entry_current_incarnation(product_flow_runtime_t *pool,
   ++incarnation_calls;
   return generation==live_generation ? incarnation : 0;
 }
+static u64 product_flow_entry_current_incarnation_hinted(product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, u64 generation, u64 now,
+  u32 hint_slot, u32 *current_slot) {
+  (void)hint_slot;
+  if (current_slot) *current_slot = UINT32_MAX;
+  return product_flow_entry_current_incarnation(pool, assignment, generation, now);
+}
 static int product_flow_entry_enrich_uid(product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, u64 generation, u64 flow,
   u32 uid, u64 now) {

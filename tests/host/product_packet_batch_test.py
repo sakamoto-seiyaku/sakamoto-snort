@@ -139,7 +139,8 @@ typedef struct {
   u64 enqueue_reject_by_owner[PRODUCT_GRAPH_WORKERS];
   u64 completion_returns, completion_deferred, completion_retry_attempts;
   u32 primary_frame_queue, completion_return_frame_queue, primary_credit_limit;
-  u32 handoff_credits[PRODUCT_GRAPH_WORKERS], lifecycle_handoffs;
+  struct { u32 value; } handoff_credits[PRODUCT_GRAPH_WORKERS];
+  u32 lifecycle_handoffs;
   u32 completion_pending_returns, lifecycle_buffers, lifecycle_obligations;
   u32 lifecycle_completion_frames, lifecycle_settlements, lifecycle_returns;
   u32 misroute_next, owner_count, accepting, enabled;
@@ -165,7 +166,7 @@ static void track_add(void *field) {
   product_packet_graph_main_t *g=&product_packet_graph_main;
   if(field==&g->lifecycle_handoffs) ++debt_adds;
   for(unsigned i=0;i<PRODUCT_GRAPH_WORKERS;i++) {
-    if(field==&g->handoff_credits[i]) ++credit_adds;
+    if(field==&g->handoff_credits[i].value) ++credit_adds;
     if(field==&g->published_by_owner[i]) ++published_adds;
   }
 }
@@ -306,6 +307,7 @@ static void product_fragment_origin_check(vlib_main_t *main, u32 index,
   check_live_pointer(item);
 }
 static u64 product_packet_event_clock_ns(void) { return 70000; }
+#define clib_cpu_time_now() product_packet_event_clock_ns()
 '''
 
 dependencies = "\n".join(function(graph, name) for name in (
@@ -402,6 +404,9 @@ static u32 policy_frame_flushes;
 static void product_policy_frame_flush(product_packet_graph_main_t *g, product_policy_frame_telemetry_t *t) {
   (void)g; (void)t; policy_frame_flushes++;
 }
+static void product_policy_frame_flush_worker(product_packet_graph_main_t *g, u32 w, product_policy_frame_telemetry_t *t) {
+  (void)w; product_policy_frame_flush(g, t);
+}
 #define product_policy_snapshot_acquire(g,s) (*(s)=1)
 #define product_policy_snapshot_release(g,s) assert(*(s)==1)
 #define product_policy_snapshot_acquire_worker(g,w,s) ((void)(w), product_policy_snapshot_acquire((g),(s)))
@@ -419,6 +424,7 @@ static int sk_wave_partition_hits(const u32 *slots, u32 n, u16 *hits, u16 *nh, u
   (void)slots; (void)n; (void)hits; (void)misses; if(nh)*nh=0; if(nm)*nm=0; return 0;
 }
 #define product_vpn_uid_resolver_identify(...) 0
+#define product_vpn_uid_resolver_identify_hinted(vm,p,a,f,pl,g,h) ((void)(h), 0)
 #define product_metadata_trace(...) ((void)0)
 #define product_packet_evidence_source(lease) "capture"
 #define product_add_trace(...) ((void)0)
@@ -613,7 +619,7 @@ static void reset(void) {
   memset(native_frees, 0, sizeof(native_frees));
   product_packet_graph_main = (product_packet_graph_main_t) {
     .generation = 741, .primary_frame_queue = 17, .completion_return_frame_queue = 18,
-    .primary_credit_limit = 32, .handoff_credits = {32,32},
+    .primary_credit_limit = 32, .handoff_credits = {{32},{32}},
   };
   credit_cas = credit_adds = debt_adds = published_adds = 0;
   bulk_reads = prefetches = native_calls = physical_publications = 0;
@@ -717,7 +723,7 @@ static void start_hold(void) {
   product_packet_graph_main_t *g=&product_packet_graph_main;
   g->owner_count=2;g->enabled=g->accepting=1;
   g->adapter_kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN;
-  g->primary_credit_limit=2;g->handoff_credits[0]=g->handoff_credits[1]=0;
+  g->primary_credit_limit=2;g->handoff_credits[0].value=g->handoff_credits[1].value=0;
   g->lifecycle_handoffs=4;
 }
 
@@ -730,7 +736,7 @@ static void admit_hold(void) {
   product_primary_credit_returned(g,1,1);
   assert(primary_edges==1 && tun.lanes[0].primary_waiting==1);
   /* A fresh arrival behind the recovered head must not take its credit. */
-  assert(admit_capture(3,1) && !native_calls && g->handoff_credits[1]==1);
+  assert(admit_capture(3,1) && !native_calls && g->handoff_credits[1].value==1);
   product_vpn_tun_credit_node_fn(&vm,&node,0);
   assert(publish_count==1 && publish_order[0]==2 && tun.lanes[0].hold.pending==3);
   assert(tun.lanes[0].primary_waiting==3 && g->lifecycle_handoffs==4);
@@ -808,7 +814,7 @@ static void window_credit(void) {
   g->window_credit=product_window_credit_enabled(g->adapter_kind);
   assert(g->window_credit);
   g->primary_credit_limit=4;
-  g->handoff_credits[0]=4; g->handoff_credits[1]=2; g->lifecycle_handoffs=2;
+  g->handoff_credits[0].value=4; g->handoff_credits[1].value=2; g->lifecycle_handoffs=2;
   rejected[0]=rejected[4]=1;
   window_capture(0,12,1);
   const u32 prefix[]={0,1,2,3,4,6};
@@ -816,7 +822,7 @@ static void window_credit(void) {
   assert(!memcmp(publish_order,prefix,sizeof(prefix)));
   assert(credit_cas==2 && debt_adds==2 && published_adds==2 && credit_adds==1);
   assert(g->published_by_owner[0]==2 && g->published_by_owner[1]==2);
-  assert(g->handoff_credits[0]==2 && !g->handoff_credits[1] && g->lifecycle_handoffs==6);
+  assert(g->handoff_credits[0].value==2 && !g->handoff_credits[1].value && g->lifecycle_handoffs==6);
   assert(g->primary_rejected_enqueue==2 && !g->primary_rejected_credit);
   assert(terminals[0] && terminals[4] && !(terminal_metadata[4].state_bits & PRODUCT_META_HANDOFF_CREDIT));
   assert(tun.lanes[0].hold.retained==6 && tun.lanes[0].hold.pending==3 && tun.lanes[0].primary_waiting==2 && primary_edges==1);
@@ -833,12 +839,12 @@ static void window_credit(void) {
   assert(publish_order[12]==12 && !tun.lanes[0].hold.pending && !tun.lanes[0].primary_waiting);
   product_primary_credit_returned(g,0,1);
   product_primary_credit_returned(g,1,4);
-  assert(!g->lifecycle_handoffs && g->handoff_credits[0]==4 && g->handoff_credits[1]==4);
+  assert(!g->lifecycle_handoffs && g->handoff_credits[0].value==4 && g->handoff_credits[1].value==4);
 
   for(unsigned hold=0;hold<=2;hold++) {
     start_hold(); g->window_credit=1; tun.admit_hold=hold!=0;
     tun.admit_hold_limit=(hold==1)?16:PRODUCT_VPN_ADMIT_HOLD_LIMIT;
-    g->primary_credit_limit=48; g->handoff_credits[0]=47; g->lifecycle_handoffs=1;
+    g->primary_credit_limit=48; g->handoff_credits[0].value=47; g->lifecycle_handoffs=1;
     window_capture(0,64,0);
     unsigned retained = hold==0 ? 0 : (hold==1 ? 16 : 17);
     unsigned overflow = hold==1 ? 1 : 0;
@@ -855,7 +861,7 @@ static void window_credit(void) {
     assert(!setenv(key,enabled?"1":"0",1));
     start_hold(); g->window_credit=product_window_credit_enabled(g->adapter_kind);
     assert(g->window_credit==enabled);
-    g->primary_credit_limit=g->handoff_credits[0]=48; g->lifecycle_handoffs=0;
+    g->primary_credit_limit=g->handoff_credits[0].value=48; g->lifecycle_handoffs=0;
     window_capture(0,48,0);
     assert(credit_cas==(enabled?1:48) && debt_adds==credit_cas && published_adds==credit_cas);
     assert(g->lifecycle_handoffs==48 && native_calls==1 && physical_publications==1);
@@ -875,7 +881,7 @@ static void window_credit(void) {
     assert(product_packet_policy_node_fn(&vm,&node,&frame)==49);
     assert(expiry_frame_begins==exp_b0+1 && expiry_frame_ends==exp_e0+1);
     assert(credit_adds==credit_cas && g->primary_received==48 && !g->lifecycle_handoffs);
-    assert(g->handoff_credits[0]==48 && primary_edges==1 && !tun.lanes[0].primary_waiting);
+    assert(g->handoff_credits[0].value==48 && primary_edges==1 && !tun.lanes[0].primary_waiting);
   }
   assert(!unsetenv(key));
   puts("PASS window grants, FIFO suffix, grouped rollback and policy frame: 48 packets use 1 vs 48 credit CAS/adds");
@@ -883,7 +889,7 @@ static void window_credit(void) {
 
 static void primary_mixed64_regression(void) {
   reset();product_packet_graph_main.primary_credit_limit=48;
-  product_packet_graph_main.handoff_credits[0]=product_packet_graph_main.handoff_credits[1]=48;
+  product_packet_graph_main.handoff_credits[0].value=product_packet_graph_main.handoff_credits[1].value=48;
   product_primary_batch_t batch={0};
   product_packet_processing_bypass_reason_t reason=PRODUCT_PACKET_BYPASS_NONE;
   for(u32 i=0;i<64;i++) {
@@ -892,7 +898,7 @@ static void primary_mixed64_regression(void) {
     assert(native_calls==(i==63));
   }
   assert(native_sizes[0]==64 && batch.count==0);
-  assert(product_packet_graph_main.handoff_credits[0]==16 && product_packet_graph_main.handoff_credits[1]==16);
+  assert(product_packet_graph_main.handoff_credits[0].value==16 && product_packet_graph_main.handoff_credits[1].value==16);
   assert(product_packet_graph_main.lifecycle_handoffs==64);
   for(unsigned i=0;i<2;++i) {
     assert(product_packet_graph_main.published_by_owner[i]==32);
@@ -919,7 +925,7 @@ static void primary_partial(void) {
   assert(product_packet_graph_main.enqueue_reject_by_owner[0] == 1);
   assert(product_packet_graph_main.enqueue_reject_by_owner[1] == 2);
   assert(product_packet_graph_main.primary_rejected_enqueue == 3 && product_packet_graph_main.primary_rejected_credit == 0);
-  assert(product_packet_graph_main.handoff_credits[0] == 29 && product_packet_graph_main.handoff_credits[1] == 30);
+  assert(product_packet_graph_main.handoff_credits[0].value == 29 && product_packet_graph_main.handoff_credits[1].value == 30);
   assert(product_packet_graph_main.lifecycle_handoffs == 5);
   const product_packet_batch_stats_t *stats = &packet_stats[vm.thread_index];
   assert(stats->primary_calls == 1 && stats->primary_vectors == 5 && stats->primary_failed == 3);
@@ -958,12 +964,12 @@ static void primary_boundaries(void) {
   assert(!product_primary_batch_append(&vm, &node, &batch, 32, &metadata, &reason));
   assert(reason == PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED && native_calls == 1);
   assert(native_sizes[0] == 32);
-  assert(product_packet_graph_main.handoff_credits[1] == 0 && product_packet_graph_main.lifecycle_handoffs == 32);
+  assert(product_packet_graph_main.handoff_credits[1].value == 0 && product_packet_graph_main.lifecycle_handoffs == 32);
   assert(product_packet_graph_main.primary_rejected == 1 && live[32] && !transfers[32]);
   assert(product_packet_graph_main.primary_rejected_credit == 1 && product_packet_graph_main.primary_rejected_enqueue == 0);
   reset();
   batch = (product_primary_batch_t){0};
-  product_packet_graph_main.handoff_credits[0] = 0;
+  product_packet_graph_main.handoff_credits[0].value = 0;
   product_packet_graph_main.lifecycle_handoffs = 32;
   metadata = primary(0, 1, PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE);
   assert(product_primary_batch_append(&vm, &node, &batch, 0, &metadata, &reason));
@@ -974,7 +980,7 @@ static void primary_boundaries(void) {
   assert(reason == PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED);
   reset();
   batch = (product_primary_batch_t){0};
-  product_packet_graph_main.handoff_credits[0] = 1;
+  product_packet_graph_main.handoff_credits[0].value = 1;
   product_packet_graph_main.lifecycle_handoffs = 31;
   metadata = primary(0, 0, PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE);
   assert(product_primary_batch_append(&vm, &node, &batch, 0, &metadata, &reason));
@@ -983,7 +989,7 @@ static void primary_boundaries(void) {
   assert(product_primary_batch_append(&vm, &node, &batch, 1, &metadata, &reason));
   assert(native_calls == 1 && terminals[0] == 1 && batch.count == 1);
   product_primary_batch_flush(&vm, &node, &batch);
-  assert(native_calls == 2 && transfers[1] == 1 && product_packet_graph_main.handoff_credits[0] == 0);
+  assert(native_calls == 2 && transfers[1] == 1 && product_packet_graph_main.handoff_credits[0].value == 0);
   reset();
   batch = (product_primary_batch_t){0};
   product_packet_graph_main.misroute_next = 1;
@@ -992,27 +998,27 @@ static void primary_boundaries(void) {
   assert(product_primary_batch_append(&vm, &node, &batch, 0, &metadata, &reason));
   assert(batch.targets[0] == vm.thread_index && batch.metadata[0].expected_owner == 1);
   product_primary_batch_flush(&vm, &node, &batch);
-  assert(product_packet_graph_main.handoff_credits[0] == 32 && product_packet_graph_main.handoff_credits[1] == 32);
+  assert(product_packet_graph_main.handoff_credits[0].value == 32 && product_packet_graph_main.handoff_credits[1].value == 32);
   assert(product_packet_graph_main.lifecycle_handoffs == 0);
   reset();
   product_packet_graph_main.adapter_kind=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN;
   product_packet_graph_main.owner_count=2;
-  product_packet_graph_main.handoff_credits[0]=0;
-  product_packet_graph_main.handoff_credits[1]=1;
+  product_packet_graph_main.handoff_credits[0].value=0;
+  product_packet_graph_main.handoff_credits[1].value=1;
   product_packet_graph_main.lifecycle_handoffs=63;
   tun.lanes[0].primary_waiting=TUN_WAIT_CAPTURE;
   metadata=primary(0,1,PRODUCT_PACKET_PROVENANCE_VPN_TUN);
   rejected[0]=1;
   assert(product_primary_batch_append(&vm,&node,&batch,0,&metadata,&reason));
   product_primary_batch_flush(&vm,&node,&batch);
-  assert(primary_edges==1 && product_packet_graph_main.handoff_credits[1]==1);
+  assert(primary_edges==1 && product_packet_graph_main.handoff_credits[1].value==1);
   assert(product_packet_graph_main.enqueue_reject_by_owner[1]==1);
   puts("PASS primary 64-window/explicit32-credit bounds: flush-before-exhaustion, retained release retry, canonical owner credit, nonblocking rejection");
 }
 
 static void primary_no_progress48(void) {
   reset();product_packet_graph_main.primary_credit_limit=48;
-  product_packet_graph_main.handoff_credits[0]=product_packet_graph_main.handoff_credits[1]=48;
+  product_packet_graph_main.handoff_credits[0].value=product_packet_graph_main.handoff_credits[1].value=48;
   product_primary_batch_t batch={0};
   product_packet_processing_bypass_reason_t reason=PRODUCT_PACKET_BYPASS_NONE;
   for(u32 i=0;i<48;i++) {
@@ -1024,14 +1030,14 @@ static void primary_no_progress48(void) {
   assert(!product_primary_batch_append(&vm,&node,&batch,48,&metadata,&reason));
   assert(reason==PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED);
   assert(native_calls==1 && native_sizes[0]==48 && !batch.count);
-  assert(!product_packet_graph_main.handoff_credits[1] && product_packet_graph_main.handoff_credits[0]==48);
+  assert(!product_packet_graph_main.handoff_credits[1].value && product_packet_graph_main.handoff_credits[0].value==48);
   assert(product_packet_graph_main.lifecycle_handoffs==48 && live[48] && !attempted[48]);
   assert(product_packet_graph_main.primary_rejected_credit==1);
   assert(product_packet_graph_main.credit_reject_by_owner[1]==1);
   assert(!product_packet_graph_main.credit_reject_by_owner[0]);
   assert(product_packet_graph_main.published_by_owner[1]==48);
   for(u32 i=0;i<48;i++)product_handoff_credit_release(&product_packet_graph_main,1,1);
-  assert(product_packet_graph_main.handoff_credits[1]==48 && !product_packet_graph_main.lifecycle_handoffs);
+  assert(product_packet_graph_main.handoff_credits[1].value==48 && !product_packet_graph_main.lifecycle_handoffs);
 }
 
 static const u32 boundary_lengths[]={15,16,17,47,48,49,63,64,65,255,256,257};
@@ -1039,7 +1045,7 @@ static void primary_window_matrix(void) {
   for(u32 mixed=0;mixed<2;mixed++)for(u32 at=0;at<sizeof(boundary_lengths)/sizeof(boundary_lengths[0]);at++) {
     u32 count=boundary_lengths[at];reset();
     product_packet_graph_main.primary_credit_limit=48;
-    product_packet_graph_main.handoff_credits[0]=product_packet_graph_main.handoff_credits[1]=48;
+    product_packet_graph_main.handoff_credits[0].value=product_packet_graph_main.handoff_credits[1].value=48;
     release_primary_on_transfer=1;
     product_primary_batch_t batch={0};
     product_packet_processing_bypass_reason_t reason=PRODUCT_PACKET_BYPASS_NONE;
@@ -1053,7 +1059,7 @@ static void primary_window_matrix(void) {
     product_primary_batch_flush(&vm,&node,&batch);
     assert(native_calls==(count+(mixed?63:47))/(mixed?64:48));
     assert(!batch.count && !product_packet_graph_main.lifecycle_handoffs);
-    assert(product_packet_graph_main.handoff_credits[0]==48 && product_packet_graph_main.handoff_credits[1]==48);
+    assert(product_packet_graph_main.handoff_credits[0].value==48 && product_packet_graph_main.handoff_credits[1].value==48);
     u32 failed=0;
     for(u32 i=0;i<count;i++) {
       assert(attempted[i]==1 && transfers[i]==!rejected[i]);

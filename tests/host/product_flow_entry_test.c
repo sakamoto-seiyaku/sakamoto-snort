@@ -347,10 +347,20 @@ static void stale_return_after_uid_replacement(void) {
   assert(product_flow_entry_observe(pool,&a,&p,PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,&o)==PRODUCT_FLOW_ENTRY_STATUS_OK);
   assert(o.created && o.entry->uid==PRODUCT_FLOW_ENTRY_UID_UNKNOWN && o.entry->incarnation!=old);
   uint64_t current=o.entry->incarnation;
+  uint32_t live_slot=o.slot;
   returned.timestamp=13;
   assert(product_flow_entry_observe_existing(pool,&r,&returned,
       PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,old,&o)==PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND);
   assert(product_flow_entry_current_incarnation(pool,&a,1,13)==current);
+  uint32_t out_slot = UINT32_MAX;
+  assert(product_flow_entry_current_incarnation_hinted(pool,&a,1,13,UINT32_MAX,&out_slot)==current);
+  assert(out_slot == live_slot);
+  uint32_t out_slot2 = UINT32_MAX;
+  assert(product_flow_entry_current_incarnation_hinted(pool,&a,1,13,out_slot,&out_slot2)==current);
+  assert(out_slot2 == live_slot);
+  uint32_t out_slot3 = UINT32_MAX;
+  assert(product_flow_entry_current_incarnation_hinted(pool,&a,1,13,out_slot ^ 1U,&out_slot3)==current);
+  assert(out_slot3 == live_slot);
   assert(product_flow_entry_enrich_uid(pool,&a,1,current,12631,12)==1);
   assert(product_flow_entry_observe_existing(pool,&r,&returned,
       PRODUCT_FLOW_ENTRY_VERDICT_PASS_NEXT,old,&o)==PRODUCT_FLOW_ENTRY_STATUS_NOT_FOUND);

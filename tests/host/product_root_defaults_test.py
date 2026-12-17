@@ -187,7 +187,8 @@ typedef struct {
  u64 completion_returns,completion_deferred,completion_retry_attempts,completion_pending_returns;
  u32 l4_policy_bank_readers[2],l4_policy_active_bank,policy_publish_sequence;
  u64 l4_policy_banks[2],l4_policy_view_active,lifecycle_terminal_intents,lifecycle_settlements,lifecycle_returns;
- u32 primary_credit_limit,primary_ring_slots,completion_ring_slots,handoff_credits[2];
+ u32 primary_credit_limit,primary_ring_slots,completion_ring_slots;
+ struct { u32 value; } handoff_credits[2];
  u32 primary_frame_queue,completion_return_frame_queue;
  u8 window_credit;
  uint8_t vpn_multi_queue;
@@ -295,7 +296,7 @@ int main(void){
  assert(!g->owner_map.root_hash_owners && g->owner_map.nfq_steering_mode==PRODUCT_NFQ_STEERING_CANONICAL_HASH);
  assert(g->primary_ring_slots==64 && g->completion_ring_slots==128);
  assert(ring_slots[0]==64 && ring_slots[1]==128);
- assert(g->handoff_credits[0]==48 && g->handoff_credits[1]==48);
+ assert(g->handoff_credits[0].value==48 && g->handoff_credits[1].value==48);
  for(u32 selected=32;selected<=48;selected+=16){
   unformat_input_t input={.mode=1,.credits=selected,.primary=64,.completion=128};
   assert(!product_capacity_cli(&vm,&input,0));
@@ -303,11 +304,11 @@ int main(void){
   for(u32 owner=0;owner<2;owner++){
    for(u32 i=0;i<selected;i++)assert(product_handoff_credit_reserve(g,owner,PRODUCT_HANDOFF_PRIMARY,100+i));
    assert(!product_handoff_credit_reserve(g,owner,PRODUCT_HANDOFF_PRIMARY,999));
-   assert(g->lifecycle_handoffs==selected && g->handoff_credits[owner]==0);
+   assert(g->lifecycle_handoffs==selected && g->handoff_credits[owner].value==0);
    /* Capacity cannot change while these exact credits remain unsettled. */
    unformat_input_t off={0};assert(product_capacity_cli(&vm,&off,0));
    for(u32 i=0;i<selected;i++)product_handoff_credit_release(g,owner,1);
-   assert(!g->lifecycle_handoffs && g->handoff_credits[owner]==selected);
+   assert(!g->lifecycle_handoffs && g->handoff_credits[owner].value==selected);
   }
  }
  for(u32 mode=0;mode<12;mode++){
@@ -338,7 +339,7 @@ int main(void){
  assert(!product_handoff_credit_reserve(g,0,PRODUCT_HANDOFF_PRIMARY,100));
  assert(!g->lifecycle_handoffs);
  unformat_input_t off={0};assert(!product_capacity_cli(&vm,&off,0));
- assert(g->primary_credit_limit==48 && g->handoff_credits[0]==48 && g->handoff_credits[1]==48);
+ assert(g->primary_credit_limit==48 && g->handoff_credits[0].value==48 && g->handoff_credits[1].value==48);
  assert(g->primary_ring_slots==64 && g->completion_ring_slots==128);
  assert(ring_slots[0]==64 && ring_slots[1]==128);
  g->enabled=g->accepting=0;before=calls;
