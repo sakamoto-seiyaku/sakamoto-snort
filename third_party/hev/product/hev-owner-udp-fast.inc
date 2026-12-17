@@ -279,7 +279,7 @@ static int udp_fast_input(hev_owner_t *owner, const uint8_t *ip, size_t length,
     return 1;
   }
   udp_fast_t *pool = &owner->udp;
-  int has_udp_csum = udp_u16(udp + 6) != 0;
+  int has_udp_csum = !owner->config.trusted_rx_checksum && udp_u16(udp + 6) != 0;
   int want_zc = has_handle && payload > 0 && owner->config.retain_input_buf &&
                 owner->config.release_input_bufs && owner->config.rx_zc_borrow_cap > 0;
   int copied = 0;

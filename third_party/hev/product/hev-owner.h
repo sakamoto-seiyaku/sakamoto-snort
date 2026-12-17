@@ -159,6 +159,9 @@ typedef struct {
   uint32_t rx_zc_borrow_cap;
   uint32_t tx_zc_borrow_cap;
   uint32_t tcp_zc_enabled;
+  /* Nonzero skips software UDP RX checksum verify for trusted local TUN input
+   * (zero preserves strict RFC 768 checksum validation for unit tests). */
+  uint32_t trusted_rx_checksum;
   /* Optional owner-lifetime publication slot; readers use atomic loads. */
   uint32_t *pressure_active;
   hev_owner_return_available_fn return_available;

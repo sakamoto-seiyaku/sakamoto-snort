@@ -22,6 +22,7 @@
 #endif
 #ifdef SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE
 extern int __llvm_profile_write_file(void) __attribute__((weak));
+extern void __llvm_profile_reset_counters(void) __attribute__((weak));
 static u32 pgo_stops_remaining;
 #endif
 
@@ -526,6 +527,7 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   const char *tcp_rcvbuf = getenv("SAKAMOTO_PRODUCT_VPN_TCP_RCVBUF_BYTES");
   const char *udp_zc = getenv("SAKAMOTO_PRODUCT_VPN_UDP_ZEROCOPY");
   const char *tcp_zc = getenv("SAKAMOTO_PRODUCT_VPN_TCP_ZEROCOPY");
+  const char *trusted_rx_csum = getenv("SAKAMOTO_PRODUCT_VPN_TRUSTED_RX_CSUM");
   if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
   if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
   if (direct_auth && strcmp(direct_auth, "0") && strcmp(direct_auth, "1")) return 0;
@@ -533,6 +535,7 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   if (reactor_hint && strcmp(reactor_hint, "0") && strcmp(reactor_hint, "1")) return 0;
   if (udp_zc && strcmp(udp_zc, "0") && strcmp(udp_zc, "1")) return 0;
   if (tcp_zc && strcmp(tcp_zc, "0") && strcmp(tcp_zc, "1")) return 0;
+  if (trusted_rx_csum && strcmp(trusted_rx_csum, "0") && strcmp(trusted_rx_csum, "1")) return 0;
   direct_auth_enabled = !direct_auth || *direct_auth == '1';
   udp_zerocopy_enabled = !udp_zc || *udp_zc == '1';
   tcp_zerocopy_enabled = !tcp_zc || *tcp_zc == '1';
@@ -595,6 +598,7 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   limits.reactor_hint = !reactor_hint || *reactor_hint == '1';
   limits.tcp_socket_pool_size = pool_cap;
   limits.tcp_rcvbuf_bytes = rcvbuf_bytes;
+  limits.trusted_rx_checksum = (!trusted_rx_csum || *trusted_rx_csum == '1') ? 1U : 0U;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Validation may reduce real startup limits, never resize live storage or
    * enlarge the development baseline. Owners retain independent quotas. */
@@ -1085,8 +1089,11 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
       (void)product_vpn_heap_purge_try(owner, timer_base, 1);
 #ifdef SAKAMOTO_PRODUCT_ANDROID_PGO_GENERATE
     if (__llvm_profile_write_file &&
-        __atomic_sub_fetch(&pgo_stops_remaining, 1, __ATOMIC_ACQ_REL) == 0)
+        __atomic_sub_fetch(&pgo_stops_remaining, 1, __ATOMIC_ACQ_REL) == 0) {
       (void)__llvm_profile_write_file();
+      if (__llvm_profile_reset_counters)
+        __llvm_profile_reset_counters();
+    }
 #endif
     __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&owner->stopped, 1, __ATOMIC_RELEASE);

@@ -32,7 +32,7 @@ prefix = r'''
 #include <unistd.h>
 typedef uint64_t u64;
 typedef unsigned clib_thread_index_t;
-typedef struct { int wakeup_fd; unsigned thread_index; uint8_t wakeup_pending; } vlib_main_t;
+typedef struct { int wakeup_fd; unsigned thread_index; uint8_t wakeup_pending; u64 wakeup_count, wakeup_request_count; } vlib_main_t;
 static vlib_main_t mains[1];
 static vlib_main_t *vlib_get_main_by_index(unsigned i) { assert(i == 0); return &mains[0]; }
 #define clib_panic(...) abort()

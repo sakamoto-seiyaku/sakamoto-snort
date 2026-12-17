@@ -1488,6 +1488,56 @@ int main(void) {
     assert(product_rule_config_activate(config, publish, &runtime) != 0);
     assert(runtime.publications == publications);
     product_rule_config_close(config);
+    /* Exercise O(1) retained-identity hash table decode with 2048 retained IDs
+     * plus duplicate-ID rejection on reload. */
+    {
+        uint32_t n_ret = 2048;
+        size_t blob_len = 24 + 8 * (size_t)n_ret + 180 + 12 + 8 + 192 + 48;
+        uint8_t *blob = calloc(1, blob_len);
+        assert(blob);
+        memcpy(blob, "SKRULE08", 8);
+        uint8_t *w = blob + 8;
+        uint64_t rev = 99;
+        for (unsigned k = 0; k < 8; ++k) *w++ = (uint8_t)(rev >> (8 * k));
+        uint32_t cnt = 1;
+        for (unsigned k = 0; k < 4; ++k) *w++ = (uint8_t)(cnt >> (8 * k));
+        for (unsigned k = 0; k < 4; ++k) *w++ = (uint8_t)(n_ret >> (8 * k));
+        for (uint32_t i = 0; i < n_ret; ++i) {
+            uint64_t v = (((uint64_t)(i + 1U)) << 16) | 1U;
+            for (unsigned k = 0; k < 8; ++k) *w++ = (uint8_t)(v >> (8 * k));
+        }
+        /* Single rule matching the last retained version (id=2048, rev=1). */
+        uint64_t rv = (((uint64_t)n_ret) << 16) | 1U;
+        for (unsigned k = 0; k < 8; ++k) *w++ = (uint8_t)(rv >> (8 * k));
+        w += 8; /* base_version = 0 */
+        /* uid=1000, netctx=0, ifindex=UINT32_MAX, prio=0, ord=0, fam=4, proto=17, dir=3, act=2 */
+        uint32_t rf[16] = {1000, 0, UINT32_MAX, 0, 0, 4, 17, 3, 2, 0, 0, 0, 65535, 0, 65535, 0};
+        for (unsigned f = 0; f < 16; ++f)
+            for (unsigned k = 0; k < 4; ++k) *w++ = (uint8_t)(rf[f] >> (8 * k));
+        w += 32 + 68; /* src/dst addr + expression_length/expression */
+        w += 12 + 8 + 192; /* graph(0,0,0) + domains(0,0) + metadata(1 rule) */
+        /* dns block: 24 + 12 = 36 zero bytes already zeroed by calloc */
+        FILE *fp = fopen(path, "wb");
+        assert(fp && fwrite(blob, 1, blob_len, fp) == blob_len && fclose(fp) == 0);
+        product_rule_config_t *big = product_rule_config_open(path);
+        assert(big);
+        product_rule_config_query(big, &status);
+        assert(status.saved_revision == 99 && status.count == 1 && !status.save_error);
+        assert(status.saved_rule_version == rv);
+        product_rule_config_close(big);
+        /* Corrupt last retained entry to duplicate entry 0's identity -> must reject. */
+        uint64_t dup = (UINT64_C(1) << 16) | 2U;
+        uint8_t *last_ret = blob + 24 + 8 * (size_t)(n_ret - 1U);
+        for (unsigned k = 0; k < 8; ++k) last_ret[k] = (uint8_t)(dup >> (8 * k));
+        fp = fopen(path, "wb");
+        assert(fp && fwrite(blob, 1, blob_len, fp) == blob_len && fclose(fp) == 0);
+        product_rule_config_t *bad_dup = product_rule_config_open(path);
+        assert(bad_dup);
+        product_rule_config_query(bad_dup, &status);
+        assert(status.saved_revision == 0 && status.save_error != 0);
+        product_rule_config_close(bad_dup);
+        free(blob);
+    }
     unlink(path);
     rmdir(directory);
     puts("rule configuration: empty, exact UDP, reload, separate saved/active failures, recovery");

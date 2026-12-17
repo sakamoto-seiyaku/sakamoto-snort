@@ -203,6 +203,7 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .rx_zc_borrow_cap = config->rx_zc_borrow_cap,
     .tx_zc_borrow_cap = config->tx_zc_borrow_cap,
     .tcp_zc_enabled = config->tcp_zc_enabled,
+    .trusted_rx_checksum = config->trusted_rx_checksum,
     .pressure_active = config->pressure_active,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,

@@ -1014,6 +1014,27 @@ static void udp_fast_bad_chksum(hev_owner_config_t config, uint16_t port,
   hev_owner_quiesce(owner);
   step(owner);
   assert(!hev_owner_destroy(owner));
+
+  /* Trusted local TUN RX skips redundant software UDP L4 checksum verify while
+   * keeping IPv4 header checksum validation active. */
+  config.trusted_rx_checksum = 1;
+  hev_owner_t *trusted = hev_owner_create(&config);
+  assert(trusted);
+  queue_payload(trusted, 0, port, 5, 16);
+  step(trusted);
+  assert(!hev_owner_broker_complete(trusted, 7, f.session, 1, binding));
+  step(trusted);
+  v4[26] = 0x12; v4[27] = 0x34;
+  assert(hev_owner_input_copy(trusted, v4, 44, &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+  s = hev_owner_snapshot(trusted);
+  assert(s.udp_bad_checksum == 0 && s.udp_fast_pending == 1);
+  v4[10] ^= 0xff;
+  assert(hev_owner_input_copy(trusted, v4, 44, &facts, 7) == HEV_OWNER_INPUT_FAILED);
+  s = hev_owner_snapshot(trusted);
+  assert(s.udp_bad_checksum == 1 && s.udp_fast_pending == 1);
+  hev_owner_quiesce(trusted);
+  step(trusted);
+  assert(!hev_owner_destroy(trusted));
   close(ep6);
 }
 

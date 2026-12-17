@@ -21,7 +21,7 @@ cmake_bin="${SAKAMOTO_S172_CMAKE:-cmake}"
 build_jobs="${SAKAMOTO_S172_BUILD_JOBS:-2}"
 stage_marker_value="sakamoto-android-vpp-stage/v1"
 expected_patch_series_count=19
-expected_patch_series_sha256=12b30fb7bda31393c8dfa1340d23d90db849e8d866169b01c4aab2ddca530f7f
+expected_patch_series_sha256=896d97c195a41c1c26cb09136f3f292eae3d16141f7f95c415f3cdc142067c98
 expected_core_patch_series_count="$(
   sed -n 's/^vpp.core.patch.count=//p' "$identity_file"
 )"

@@ -440,10 +440,27 @@ static uint32_t decode(product_rule_config_t *c, const uint8_t *bytes, size_t le
         retained > SAKAMOTO_RULE_CONFIG_MAX_IDENTITIES ||
         length < 24 + 8 * (size_t)retained + (v4 ? 180 : 112) * (size_t)count)
         return SAKAMOTO_RULE_CONFIG_INVALID;
+    /* O(1) open-addressed index over retained[0..retained-1] keyed by (version >> 16),
+     * avoiding O(N^2) scans during reload with thousands of retained identities
+     * without adding any heap allocations. */
+    enum { RETAINED_HT_CAP = 8192U, RETAINED_HT_MASK = RETAINED_HT_CAP - 1U };
+    _Static_assert(RETAINED_HT_CAP >= 2U * SAKAMOTO_RULE_CONFIG_MAX_IDENTITIES &&
+                   (RETAINED_HT_CAP & RETAINED_HT_MASK) == 0U,
+                   "retained hash table must stay power-of-two at <= 50% load");
+    uint16_t retained_ht[RETAINED_HT_CAP];
+    memset(retained_ht, 0, sizeof(retained_ht));
     for (unsigned i = 0; i < retained; ++i) {
         uint64_t version = get(&at, 8);
-        if (!valid_version(version) || retained_index(c, version) >= 0)
+        if (!valid_version(version))
             return SAKAMOTO_RULE_CONFIG_INVALID;
+        uint64_t id = version >> 16;
+        uint32_t pos = (uint32_t)((id * UINT64_C(0x9e3779b97f4a7c15)) >> 51) & RETAINED_HT_MASK;
+        while (retained_ht[pos] != 0U) {
+            if ((c->retained[retained_ht[pos] - 1U] >> 16) == id)
+                return SAKAMOTO_RULE_CONFIG_INVALID;
+            pos = (pos + 1U) & RETAINED_HT_MASK;
+        }
+        retained_ht[pos] = (uint16_t)(c->retained_count + 1U);
         c->retained[c->retained_count++] = version;
     }
     for (unsigned i = 0; i < count; ++i) {
@@ -461,7 +478,19 @@ static uint32_t decode(product_rule_config_t *c, const uint8_t *bytes, size_t le
             r->expression_length = get(&at, 4);
             memcpy(r->expression, at, 64); at += 64;
         }
-        int index = retained_index(c, r->version);
+        int index = -1;
+        if (valid_version(r->version)) {
+            uint64_t id = r->version >> 16;
+            uint32_t pos = (uint32_t)((id * UINT64_C(0x9e3779b97f4a7c15)) >> 51) & RETAINED_HT_MASK;
+            while (retained_ht[pos] != 0U) {
+                unsigned cand = retained_ht[pos] - 1U;
+                if ((c->retained[cand] >> 16) == id) {
+                    index = (int)cand;
+                    break;
+                }
+                pos = (pos + 1U) & RETAINED_HT_MASK;
+            }
+        }
         if ((!v3 && r->uid == UINT32_MAX) || !valid_rule(r) || r->base_version ||
             !valid_version(r->version) || index < 0 || c->retained[index] != r->version)
             return SAKAMOTO_RULE_CONFIG_INVALID;

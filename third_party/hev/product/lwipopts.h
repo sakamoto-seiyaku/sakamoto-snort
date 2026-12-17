@@ -91,9 +91,12 @@ void hev_lwip_free(void *memory);
 #define PBUF_POOL_BUFSIZE 2048
 #define LWIP_SUPPORT_CUSTOM_PBUF 1
 #define PBUF_LINK_HLEN 0
+/* Packets entering lwIP arrive over the trusted local TUN interface where the
+ * host kernel generated L4 checksums; skip redundant software L4 RX verify
+ * while keeping IPv4 header validation and all outbound CHECKSUM_GEN_* enabled. */
 #define CHECKSUM_CHECK_IP 1
-#define CHECKSUM_CHECK_UDP 1
-#define CHECKSUM_CHECK_TCP 1
+#define CHECKSUM_CHECK_UDP 0
+#define CHECKSUM_CHECK_TCP 0
 #define LWIP_CHECKSUM_ON_COPY 1
 #ifndef SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM
 #define SAKAMOTO_PRODUCT_HEV_FAST_CHKSUM 1

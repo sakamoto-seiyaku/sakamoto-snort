@@ -8157,9 +8157,13 @@ product_packet_graph_policy_on_owner (
   if (worker)
     {
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
-      snapshot.hold_us = __atomic_exchange_n (
-        &graph->policy_hold_next_us[vlib_get_worker_index (vm->thread_index)], 0,
-        __ATOMIC_SEQ_CST);
+      {
+        u32 hold_w = vlib_get_worker_index (vm->thread_index);
+        if (PREDICT_FALSE (__atomic_load_n (&graph->policy_hold_next_us[hold_w],
+                                            __ATOMIC_RELAXED) != 0))
+          snapshot.hold_us = __atomic_exchange_n (
+            &graph->policy_hold_next_us[hold_w], 0, __ATOMIC_SEQ_CST);
+      }
 #endif
       worker->acquired++;
       worker->generation = snapshot.identity.generation;

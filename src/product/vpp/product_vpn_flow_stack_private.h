@@ -69,6 +69,7 @@ typedef struct {
   uint32_t rx_zc_borrow_cap;
   uint32_t tx_zc_borrow_cap;
   uint32_t tcp_zc_enabled;
+  uint32_t trusted_rx_checksum;
   uint32_t *pressure_active;
   uint32_t (*return_available)(uint32_t owner, uint64_t generation);
   product_vpn_flow_stack_output_fn output;

@@ -38,7 +38,7 @@ def check_patch(root):
                    cwd=root, check=True)
 
 
-def check_core(vlib):
+def check_core(vlib, android=False):
     handoff = (vlib / 'handoff.c').read_text()
     main = (vlib / 'main.c').read_text()
     poll = (vlib / 'file.c').read_text()
@@ -48,8 +48,10 @@ def check_core(vlib):
             re.search(r'if\s*\(vm->file_poll_skip_loops\)\s*vm->file_poll_skip_loops--;\s*'
                       r'else\s*vlib_file_poll \(vm\);', main),
             'main loop must only consume skip credit')
-    require(not re.search(r'file_poll_no_sleep_epolls\s*=(?!=)', poll) and
-            poll.count('file_poll_skip_loops') == 1 and
+    if not android:
+        require(not re.search(r'file_poll_no_sleep_epolls\s*=(?!=)', poll),
+                'core file poll must not arm file_poll_no_sleep_epolls')
+    require(poll.count('file_poll_skip_loops') == 1 and
             re.search(r'skip_loops:\s*(?:/\*.*?\*/\s*)?vm->file_poll_skip_loops\s*=', poll, re.S),
             'file poll may only arm skip credit at the explicit busy path')
     ordered(main, 'vlib_worker_thread_barrier_check ();', '&vm->handoff_queue_pending_bmp',
@@ -86,6 +88,10 @@ def check_android(vlib, poll):
             'write (vm->wakeup_fd', 'vlib_worker_wake_ack (vlib_main_t *vm)',
             'read (vm->wakeup_fd', '__atomic_exchange_n (&vm->wakeup_pending, 0, __ATOMIC_SEQ_CST)',
             'eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC)', 'max_timeout_ms = 1000',
+            'vm->file_poll_no_sleep_epolls = 64;',
+            'if (!is_main && vm->file_poll_no_sleep_epolls)',
+            '__atomic_load_n (vlib_worker_threads->wait_at_barrier, __ATOMIC_ACQUIRE)',
+            'vm->file_poll_no_sleep_epolls = 0;',
             'vlib_worker_wake_ack (vm);', 'vec_len (nm->pending_frames)',
             'vec_len (nm->sched_node_pending)', '&vm->handoff_queue_pending_bmp',
             'goto epoll;', '__atomic_load_n (vlib_worker_threads->wait_at_barrier',
@@ -107,7 +113,7 @@ if __name__ == '__main__':
     require(args.source.name == 'handoff.c', 'expected patched src/vlib/handoff.c')
     vlib = args.source.resolve().parent
     check_patch(vlib.parent.parent)
-    poll = check_core(vlib)
+    poll = check_core(vlib, android=args.android)
     if args.android:
         check_android(vlib, poll)
     print('VPP handoff idle: PASS (' + ('core + Android' if args.android else 'core') + ')')
