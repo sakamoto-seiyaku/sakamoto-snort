@@ -40,7 +40,7 @@ typedef struct {
   u32_t tcp_in_sequence, tcp_in_acknowledgment;
   tcpwnd_size_t tcp_in_acked, tcp_in_zc_acked;
   u16_t tcp_in_length;
-  u8_t tcp_in_flags, tcp_in_received_flags;
+  u8_t tcp_in_flags, tcp_in_received_flags, tcp_input_active;
   struct pbuf *tcp_in_data;
   /* Borrowed PCB only while its synchronous IP output callback executes.
    * This identifies the transport, including timer-generated output; it is

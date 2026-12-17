@@ -226,7 +226,7 @@
   },
   {
     "file": "0042-hev-tcp-direct-zerocopy.patch",
-    "sha256": "60476bcbcf907c6d257e5957233d1049ee5c511c3a84a9703eb2c59331a11da0",
+    "sha256": "b3324df723d1abd10fa2c02867ca0bc0edcf45e8d2fd5cacb17b642846ac7558",
     "purpose": "Route Direct TCP bulk reads through owner-provided zero-copy VPP return buffers with lossless ring fallback and skip zero-length header pbufs on sendmsg",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }

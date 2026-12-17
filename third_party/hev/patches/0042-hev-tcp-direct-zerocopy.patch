@@ -43,7 +43,7 @@
      /* Callback rejection is one output-submission result. lwIP retains its
       * segment for retry; later VPP Policy DROP is not even reported here. */
      if (self->pcb && res != -2 &&
-@@ -332,11 +350,18 @@
+@@ -332,15 +350,32 @@
      (void)err;
 
      if (p) {
@@ -64,7 +64,21 @@
              pbuf_cat (self->queue, p);
          }
      } else {
-@@ -355,12 +380,27 @@
+         self->pcb_eof = 1;
++        if (self->direct && !self->queue && !self->direct_fin_sent &&
++            !self->direct_tx_eof && !self->direct_rx_eof &&
++            pcb && pcb->state == CLOSE_WAIT) {
++            hev_lwip_context_t *ctx = hev_lwip_context_current ();
++            if (ctx && ctx->tcp_input_active) {
++                if (self->data.task)
++                    self->data.task->progress_ready = 0;
++                return ERR_OK;
++            }
++        }
+     }
+
+     if (self->data.task)
+@@ -355,12 +390,27 @@
  {
      HevSocks5SessionTCP *self = arg;
      HevTask *task = self->data.task;
@@ -94,7 +108,7 @@
          /* Do not lose FIFO position to a pure ACK that cannot buy a
           * single segment. The existing credit notification and fallback
           * timer stay armed; input/FIN still have their own recv wake. */
-@@ -399,7 +439,7 @@
+@@ -399,7 +449,7 @@
          task->progress_ready = !self->queue && !self->pcb_eof &&
              !self->direct_rx_eof && !self->direct_read_drained &&
              !self->direct_read_blocked && !self->direct_write_blocked &&

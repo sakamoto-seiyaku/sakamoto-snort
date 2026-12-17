@@ -382,6 +382,10 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
   HevSocks5SessionTCP *self = session_tcp;
   struct tcp_pcb *pcb = self->pcb;
   if (!pcb || !segments || !mss) return 0;
+  /* Let the first read of a brand-new connection warm up through the already-
+   * mapped Direct ring so short interactive flows (e.g. 26B RPCs) avoid VPP
+   * return-buffer acquire/copy/release churn while bulk flows stay >99.9% ZC. */
+  if (self->direct_received_bytes < TCP_ZC_MIN_READ) return 0;
   size_t optlen = 0;
 #if LWIP_TCP_TIMESTAMPS
   if (pcb->flags & TF_TIMESTAMP) optlen = LWIP_TCP_OPT_LEN_TS_OUT;
@@ -523,7 +527,9 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
         self->direct_write_error = err;
         self->direct_deferred_bytes = len;
         hev_task_mutex_unlock(self->mutex);
-        return err == ERR_MEM ? (self->direct_commits ? 2 : 1) : -2;
+        if (err == ERR_MEM) return self->direct_commits ? 2 : 1;
+        errno = EIO;
+        return -2;
       }
       ++self->direct_commits;
       self->direct_commit_bytes += len;
@@ -2456,6 +2462,35 @@ acquire_socket:
    * during the handshake remains latched until the first splice. */
   transport->direct_read_drained = owner->ack_sched;
   session->task->diagnostic_enabled = 1;
+  /* When connect() completes before any upload, client FIN, or server data
+   * arrives, skip the guaranteed-idle START splice turn and park directly. */
+  if (owner->ack_sched && !transport->queue && !transport->pcb_eof &&
+      !(session->task->io_events & (POLLIN | POLLERR | POLLHUP)) &&
+      !(transport->pcb->flags & TF_ACK_NOW)) {
+    unsigned reason = TCP_UPSTREAM;
+    session->wait_reason = reason;
+    session->task->progress_ready = 0;
+    ++owner->stats.tcp_yields[reason];
+    session->yield_ns = owner_now_ns(owner);
+    ++owner->waiting[reason];
+    owner->wait_started[reason] += session->yield_ns;
+    session->task->diagnostic_wake = tcp_first_wake;
+    session->task->diagnostic_ready_ns = 0;
+    session->task->diagnostic_origin = HEV_TASK_WAKE_OTHER;
+    hev_task_yield(HEV_TASK_WAITIO);
+    uint64_t ready = session->task->diagnostic_ready_ns;
+    --owner->ready[reason];
+    owner->ready_started[reason] -= ready;
+    uint64_t resume_now = owner_refresh_now_ns(owner);
+    if (resume_now < ready) resume_now = ready;
+    uint64_t delay = resume_now - ready;
+    owner->stats.tcp_ready_ns[reason] += delay;
+    if (session->task->diagnostic_origin == HEV_TASK_WAKE_ACK)
+      owner->lwip.tcp_ack_ready_to_run_ns += delay;
+    session->yield_ns = 0;
+    resume_origin = session->task->diagnostic_origin;
+    if (!session->tcp) { free(session); return; }
+  }
   while (owner->stats.running && !session->closing && transport->pcb) {
     uint64_t sent_before = transport->direct_sent_bytes;
     uint64_t received_before = transport->direct_received_bytes;
@@ -2615,7 +2650,7 @@ acquire_socket:
       !transport->direct_credit_blocked;
     unsigned reason = session->wait_reason;
     ++owner->stats.tcp_yields[reason];
-    session->yield_ns = now_ns();
+    session->yield_ns = owner_now_ns(owner);
     if (reason == TCP_RUNNABLE) {
       ++owner->ready[reason];
       owner->ready_started[reason] += session->yield_ns;
@@ -3047,8 +3082,10 @@ static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
       owner->stats.input_copy_bytes += length;
       owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
       owner->input_active = 1;
+      owner->lwip.tcp_input_active = 1;
       if (ip_input(packet, &owner->interface) != ERR_OK)
         owner->input_result = HEV_OWNER_INPUT_FAILED;
+      owner->lwip.tcp_input_active = 0;
       owner->input_active = 0;
       if (!fast_custom.freed) abort();
       if (owner->tcp_input_session) {
@@ -3098,8 +3135,10 @@ static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
       if (packet) {
         owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
         owner->input_active = 1;
+        owner->lwip.tcp_input_active = 1;
         if (ip_input(packet, &owner->interface) != ERR_OK)
           owner->input_result = HEV_OWNER_INPUT_FAILED;
+        owner->lwip.tcp_input_active = 0;
         owner->input_active = 0;
         if (owner->tcp_input_session) {
           direct_input_done(owner->tcp_input_session);
@@ -3117,8 +3156,10 @@ static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
              * TCP pure ACK/FIN/retransmit need not invoke an application callback. */
             owner->input_result = HEV_OWNER_INPUT_ACCEPTED;
             owner->input_active = 1;
+            owner->lwip.tcp_input_active = 1;
             if (ip_input(packet, &owner->interface) != ERR_OK)
               owner->input_result = HEV_OWNER_INPUT_FAILED;
+            owner->lwip.tcp_input_active = 0;
             owner->input_active = 0;
             if (owner->tcp_input_session) {
               direct_input_done(owner->tcp_input_session);

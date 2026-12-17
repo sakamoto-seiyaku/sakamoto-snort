@@ -2667,34 +2667,59 @@ static void tcp_zerocopy_paths(int family)
 
   /* Phase 3: Download 64 KiB via Return TCP Zero-Copy with simulated in-flight
    * VPP graph holds (ref_count==2) + small 64B interactive ring fallback. */
+  /* Phase 3a (Cut 10c-2): Brand-new 26B interactive reply must bypass TX ZC
+   * completely (zero VPP return-buffer acquire/release or fallback churn). */
+  const size_t dn_init = 26U;
+  const size_t dn_warm = 512U;
   const size_t dn_bulk = 65536U;
   const size_t dn_small = 64U;
-  uint8_t *dn_buf = malloc(dn_bulk + dn_small);
+  uint8_t *dn_buf = malloc(dn_init + dn_warm + dn_bulk + dn_small);
   assert(dn_buf);
-  for (size_t i = 0; i < dn_bulk + dn_small; ++i) dn_buf[i] = data_byte(&z->f, (unsigned)i);
+  for (size_t i = 0; i < dn_init + dn_warm + dn_bulk + dn_small; ++i)
+    dn_buf[i] = data_byte(&z->f, (unsigned)i);
+  assert(send(peer, dn_buf, dn_init, MSG_NOSIGNAL) == (ssize_t)dn_init);
+  for (int guard = 0; guard < 400 && z->f.received < dn_init; ++guard) {
+    tick(&z->f);
+    if (z->f.received < dn_init) usleep(1000);
+  }
+  assert(z->f.received == dn_init);
+  {
+    hev_owner_snapshot_t after_init = hev_owner_snapshot(z->f.owner);
+    assert(after_init.tcp_return_zc_packets == 0 && after_init.tcp_return_zc_fallbacks == 0);
+  }
+  /* Warm up >= 512B through the Direct ring so bulk TX ZC activates cleanly. */
+  assert(send(peer, dn_buf + dn_init, dn_warm, MSG_NOSIGNAL) == (ssize_t)dn_warm);
+  for (int guard = 0; guard < 400 && z->f.received < dn_init + dn_warm; ++guard) {
+    tick(&z->f);
+    if (z->f.received < dn_init + dn_warm) usleep(1000);
+  }
+  assert(z->f.received == dn_init + dn_warm);
+
+  /* Phase 3b: Download 64 KiB via Return TX ZC (holding inflight refs to exercise busy ref_count). */
   z->hold_inflight = 1;
-  size_t dn_sent = 0;
-  for (int guard = 0; guard < 1600 && z->f.received < dn_bulk; ++guard) {
-    if (dn_sent < dn_bulk) {
-      ssize_t n = send(peer, dn_buf + dn_sent, dn_bulk - dn_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+  size_t dn_sent = dn_init + dn_warm;
+  size_t dn_bulk_end = dn_init + dn_warm + dn_bulk;
+  for (int guard = 0; guard < 1600 && z->f.received < dn_bulk_end; ++guard) {
+    if (dn_sent < dn_bulk_end) {
+      ssize_t n = send(peer, dn_buf + dn_sent, dn_bulk_end - dn_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
       if (n > 0) dn_sent += (size_t)n;
     }
     tick(&z->f);
     /* Periodically drain held VPP graph refs (ref_count 2->1) so return_buf_busy transitions. */
     if ((guard & 3) == 3) tcp_zc_drain_inflight(z);
-    if (z->f.received < dn_bulk) usleep(500);
+    if (z->f.received < dn_bulk_end) usleep(500);
   }
   tcp_zc_drain_inflight(z);
-  assert(dn_sent == dn_bulk && z->f.received == dn_bulk);
-  /* Send small 64B reply -> triggers <512B lossless ring fallback. */
+  assert(dn_sent == dn_bulk_end && z->f.received == dn_bulk_end);
+  /* Send small 64B reply on warm bulk flow -> triggers <512B lossless ring fallback. */
   hev_owner_snapshot_t pre_small = hev_owner_snapshot(z->f.owner);
   z->hold_inflight = 0;
-  assert(send(peer, dn_buf + dn_bulk, dn_small, MSG_NOSIGNAL) == (ssize_t)dn_small);
-  for (int guard = 0; guard < 400 && z->f.received < dn_bulk + dn_small; ++guard) {
+  assert(send(peer, dn_buf + dn_bulk_end, dn_small, MSG_NOSIGNAL) == (ssize_t)dn_small);
+  for (int guard = 0; guard < 400 && z->f.received < dn_bulk_end + dn_small; ++guard) {
     tick(&z->f);
-    if (z->f.received < dn_bulk + dn_small) usleep(1000);
+    if (z->f.received < dn_bulk_end + dn_small) usleep(1000);
   }
-  assert(z->f.received == dn_bulk + dn_small);
+  assert(z->f.received == dn_bulk_end + dn_small);
   hev_owner_snapshot_t mid = hev_owner_snapshot(z->f.owner);
   assert(mid.tcp_ingress_zc_packets > 0 && mid.tcp_ingress_zc_bytes == up_total);
   assert(mid.tcp_return_zc_packets > 0 && mid.tcp_return_zc_bytes >= dn_bulk);
@@ -2705,7 +2730,7 @@ static void tcp_zerocopy_paths(int family)
   z->hold_inflight = 1;
   uint8_t abort_chunk[2048];
   for (size_t i = 0; i < sizeof(abort_chunk); ++i)
-    abort_chunk[i] = data_byte(&z->f, (unsigned)(dn_bulk + dn_small + i));
+    abort_chunk[i] = data_byte(&z->f, (unsigned)(dn_bulk_end + dn_small + i));
   assert(send(peer, abort_chunk, sizeof(abort_chunk), MSG_NOSIGNAL) == (ssize_t)sizeof(abort_chunk));
   for (int guard = 0; guard < 200 && z->tx_inflight_count == 0; ++guard) {
     tick(&z->f);
@@ -2739,6 +2764,15 @@ static void tcp_zerocopy_paths(int family)
     if (peer2 < 0 || !z->f.connects) usleep(1000);
   }
   assert(peer2 >= 0 && z->f.established && z->f.connects == 1);
+  /* Prime >= 512B ACKed so the subsequent 16 KiB download activates Return TX ZC. */
+  uint8_t hc_warm[512];
+  for (size_t i = 0; i < sizeof(hc_warm); ++i) hc_warm[i] = data_byte(&z->f, (unsigned)i);
+  assert(send(peer2, hc_warm, sizeof(hc_warm), MSG_NOSIGNAL) == (ssize_t)sizeof(hc_warm));
+  for (int guard = 0; guard < 200 && z->f.received < sizeof(hc_warm); ++guard) {
+    tick(&z->f);
+    if (z->f.received < sizeof(hc_warm)) usleep(1000);
+  }
+  assert(z->f.received == sizeof(hc_warm));
   /* Client sends FIN -> tick so lwIP transitions ESTABLISHED -> CLOSE_WAIT (direct_tx_eof = 1). */
   tcp_zc_inject_ex(z, 0x11, z->f.send_seq, z->f.receive_seq, 32768, CLIENT_MSS, NULL, 0);
   z->f.send_seq += 1;
@@ -2746,14 +2780,14 @@ static void tcp_zerocopy_paths(int family)
   /* Hold ACKs while server writes 16 KiB ZC + EOF (CLOSE_WAIT -> LAST_ACK). */
   z->f.hold_ack = 1;
   uint8_t hc_buf[16384];
-  for (size_t i = 0; i < sizeof(hc_buf); ++i) hc_buf[i] = data_byte(&z->f, (unsigned)i);
+  for (size_t i = 0; i < sizeof(hc_buf); ++i) hc_buf[i] = data_byte(&z->f, (unsigned)(sizeof(hc_warm) + i));
   assert(send(peer2, hc_buf, sizeof(hc_buf), MSG_NOSIGNAL) == (ssize_t)sizeof(hc_buf));
   assert(shutdown(peer2, SHUT_WR) == 0);
   for (int guard = 0; guard < 300 && !z->f.fins; ++guard) {
     tick(&z->f);
     if (!z->f.fins) usleep(1000);
   }
-  assert(z->f.received == sizeof(hc_buf) && z->f.fins == 1);
+  assert(z->f.received == sizeof(hc_warm) + sizeof(hc_buf) && z->f.fins == 1);
   /* Unacked ZC payload keeps session live and prevents premature retire_tcp(). */
   hev_owner_snapshot_t hc_unacked = hev_owner_snapshot(z->f.owner);
   assert(hc_unacked.sessions_live == 1 && hc_unacked.vpp_tx_borrowed > 0);
@@ -2816,6 +2850,151 @@ static void tcp_zerocopy_paths(int family)
   assert(!hev_owner_destroy(z->f.owner));
   free(up_buf); free(peer_rx); free(dn_buf); free(z);
   printf("TCP%d Cut10b True VPP Zero-Copy (return TX + ingress RX + busy ref + <512B fallback + mid-flight RST) PASS\n", family);
+}
+
+static void short_connection_idle_wake_elimination(int family)
+{
+  /* Cut 10c: short echo flow must eliminate (1) idle START splice turn when
+   * connect() completes before client upload arrives, (2) idle RECV wake on
+   * peer FIN handled inline by direct_input_done(), and (3) TX ZC churn on
+   * sub-512B replies. Also verify FIN arriving before connect completes. */
+  uint16_t port = 0;
+  int server = endpoint(family, &port);
+  tcp_zc_fixture_t *z = calloc(1, sizeof(*z));
+  assert(z);
+  z->f.family = family;
+  z->f.generation = family == 6 ? 28116U : 28114U;
+  z->f.port = port;
+  z->f.fd = -1;
+  hev_owner_config_t cfg = {
+    .generation = z->f.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 64, .max_input_packets = 128, .max_pbufs = 256,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 2000,
+    .rx_zc_borrow_cap = 32, .tx_zc_borrow_cap = 16, .tcp_zc_enabled = 1,
+    .opaque = z, .output = tcp_zc_output_spans, .broker = broker, .trace = trace,
+    .acquire_return_bufs = tcp_zc_acquire_ret,
+    .release_return_bufs = tcp_zc_release_ret,
+    .output_zerocopy = tcp_zc_output_zc,
+    .retain_return_buf = tcp_zc_retain_ret,
+    .return_buf_busy = tcp_zc_busy_ret,
+    .retain_input_buf = tcp_zc_retain_in,
+    .release_input_bufs = tcp_zc_release_in,
+  };
+  z->f.owner = hev_owner_create(&cfg);
+  assert(z->f.owner);
+
+  /* Case A: 3WHS with delayed client upload -> zero START splice rounds. */
+  tcp_zc_inject(z, 2, 100000U, NULL, 0);
+  int peer = -1;
+  for (int i = 0; i < 400 && (peer < 0 || !z->f.connects); ++i) {
+    tick(&z->f);
+    if (peer < 0) peer = accept(server, NULL, NULL);
+    if (peer < 0 || !z->f.connects) usleep(1000);
+  }
+  assert(peer >= 0 && z->f.established && z->f.connects == 1);
+  for (int i = 0; i < 5; ++i) tick(&z->f);
+  hev_owner_snapshot_t post_conn = hev_owner_snapshot(z->f.owner);
+  assert(post_conn.tcp_resume_rounds[7] == 0 && post_conn.tcp_resume_idle[7] == 0);
+
+  /* Client uploads 26B, then sends pure FIN -> direct_input_done() sends
+   * SHUT_WR inline with zero idle RECV wakeup. */
+  uint8_t msg[26], peer_buf[26];
+  for (size_t i = 0; i < sizeof(msg); ++i) msg[i] = data_byte(&z->f, (unsigned)i);
+  tcp_zc_inject(z, 0x18, z->f.send_seq, msg, sizeof(msg));
+  z->f.send_seq += (uint32_t)sizeof(msg);
+  size_t got = 0;
+  for (int g = 0; g < 200 && got < sizeof(msg); ++g) {
+    tick(&z->f);
+    ssize_t n = recv(peer, peer_buf + got, sizeof(msg) - got, MSG_DONTWAIT);
+    if (n > 0) got += (size_t)n;
+    else usleep(500);
+  }
+  assert(got == sizeof(msg) && !memcmp(msg, peer_buf, sizeof(msg)));
+  hev_owner_snapshot_t pre_fin = hev_owner_snapshot(z->f.owner);
+  tcp_zc_inject(z, 0x11, z->f.send_seq, NULL, 0);
+  z->f.send_seq += 1;
+  int saw_eof = 0;
+  for (int g = 0; g < 200 && !saw_eof; ++g) {
+    tick(&z->f);
+    char b;
+    ssize_t n = recv(peer, &b, 1, MSG_DONTWAIT);
+    if (n == 0) saw_eof = 1;
+    else usleep(500);
+  }
+  assert(saw_eof == 1);
+  hev_owner_snapshot_t post_fin = hev_owner_snapshot(z->f.owner);
+  assert(post_fin.tcp_resume_rounds[3] == pre_fin.tcp_resume_rounds[3]);
+  assert(post_fin.tcp_resume_idle[3] == pre_fin.tcp_resume_idle[3]);
+
+  /* Server replies 26B + FIN -> zero TX ZC fallbacks, clean graceful close. */
+  assert(send(peer, msg, sizeof(msg), MSG_NOSIGNAL) == (ssize_t)sizeof(msg));
+  assert(shutdown(peer, SHUT_WR) == 0);
+  for (int g = 0; g < 200 && (!z->f.fins || z->f.received < sizeof(msg)); ++g) {
+    tick(&z->f);
+    if (!z->f.fins) usleep(500);
+  }
+  assert(z->f.received == sizeof(msg) && z->f.fins == 1);
+  tcp_zc_inject(z, 0x10, z->f.send_seq, NULL, 0);
+  for (int g = 0; g < 200 && hev_owner_snapshot(z->f.owner).sessions_live; ++g) {
+    tick(&z->f);
+    usleep(500);
+  }
+  hev_owner_snapshot_t after_a = hev_owner_snapshot(z->f.owner);
+  assert(after_a.sessions_live == 0 && after_a.tcp_return_zc_packets == 0 &&
+         after_a.tcp_return_zc_fallbacks == 0 && after_a.tcp_ingress_zc_packets == 0 &&
+         after_a.tcp_resume_idle[3] == 0 && after_a.tcp_resume_idle[7] == 0);
+  close(peer);
+
+  /* Case B: Client sends FIN immediately after 3WHS ACK before connect finishes. */
+  z->f.established = 0; z->f.connects = 0; z->f.received = 0;
+  z->f.fins = 0; z->f.reset = 0; z->f.handshake_session = 0;
+  tcp_zc_inject(z, 2, 100000U, NULL, 0);
+  /* Step until SYN-ACK arrives and auto-completes 3WHS ACK, then inject FIN
+   * before stepping the broker/connect completion. */
+  for (int g = 0; g < 100 && !z->f.established; ++g) {
+    tick(&z->f);
+    if (!z->f.established) usleep(500);
+  }
+  assert(z->f.established);
+  tcp_zc_inject(z, 0x11, z->f.send_seq, NULL, 0);
+  z->f.send_seq += 1;
+  int peer2 = -1, saw_eof2 = 0;
+  for (int g = 0; g < 400 && !saw_eof2; ++g) {
+    tick(&z->f);
+    if (peer2 < 0) peer2 = accept(server, NULL, NULL);
+    if (peer2 >= 0) {
+      char b;
+      ssize_t n = recv(peer2, &b, 1, MSG_DONTWAIT);
+      if (n == 0) saw_eof2 = 1;
+    }
+    if (!saw_eof2) usleep(1000);
+  }
+  assert(peer2 >= 0 && saw_eof2 == 1);
+  assert(shutdown(peer2, SHUT_WR) == 0);
+  for (int g = 0; g < 200 && !z->f.fins; ++g) {
+    tick(&z->f);
+    if (!z->f.fins) usleep(500);
+  }
+  assert(z->f.fins == 1);
+  tcp_zc_inject(z, 0x10, z->f.send_seq, NULL, 0);
+  for (int g = 0; g < 200 && hev_owner_snapshot(z->f.owner).sessions_live; ++g) {
+    tick(&z->f);
+    usleep(500);
+  }
+  close(peer2);
+
+  close(server);
+  hev_owner_quiesce(z->f.owner);
+  for (int i = 0; i < 400 && !hev_owner_step(z->f.owner, 16, 10000).stopped; ++i) {
+    consume(&z->f);
+    usleep(1000);
+  }
+  hev_owner_snapshot_t end = hev_owner_snapshot(z->f.owner);
+  assert(end.stopped && !end.pcbs && !end.sockets && !end.vpp_rx_borrowed && !end.vpp_tx_borrowed);
+  assert(!hev_owner_destroy(z->f.owner));
+  free(z);
+  printf("TCP%d Cut10c Short-Connection Idle-Wake Elimination PASS\n", family);
 }
 
 int main(int argc, char **argv)
@@ -3140,6 +3319,8 @@ int main(int argc, char **argv)
     tcp_rcvbuf_cap_applied();
     tcp_zerocopy_paths(4);
     tcp_zerocopy_paths(6);
+    short_connection_idle_wake_elimination(4);
+    short_connection_idle_wake_elimination(6);
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :
