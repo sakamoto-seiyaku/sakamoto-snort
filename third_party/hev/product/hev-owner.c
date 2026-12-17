@@ -792,7 +792,8 @@ static inline void configure_tcp_socket(const hev_owner_t *owner, int fd)
 {
   int one = 1;
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  if (owner->config.tcp_rcvbuf_bytes >= 16384U) {
+  if (owner->config.tcp_rcvbuf_bytes >= 16384U &&
+      owner->config.tcp_rcvbuf_bytes <= 4194304U) {
     int bytes = (int)owner->config.tcp_rcvbuf_bytes;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes));
   }
@@ -2480,6 +2481,8 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
       config->tcp_tiered_ring > 1 || config->direct_connect > 1 ||
       config->udp_segment > 1 || config->reactor_hint > 1 ||
       config->tcp_socket_pool_size > HEV_OWNER_TCP_POOL_MAX ||
+      (config->tcp_rcvbuf_bytes &&
+       (config->tcp_rcvbuf_bytes < 16384U || config->tcp_rcvbuf_bytes > 4194304U)) ||
       !config->udp_idle_timeout_ms || !config->output || !config->broker)
     return NULL;
   hev_owner_t *owner = calloc(1, sizeof(*owner));

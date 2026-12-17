@@ -155,24 +155,25 @@ public final class WorkerCpuPlacement {
         if (trimmed.isEmpty()) return new int[0];
         boolean[] seen = new boolean[1024];
         int count = 0;
-        for (String part : trimmed.split(",")) {
+        for (String part : trimmed.split(",", -1)) {
             String token = part.trim();
             if (token.isEmpty()) return new int[0];
             int dash = token.indexOf('-');
             int start;
             int end;
-            try {
-                if (dash < 0) {
-                    start = Integer.parseInt(token);
-                    end = start;
-                } else {
-                    if (token.indexOf('-', dash + 1) >= 0) return new int[0];
-                    start = Integer.parseInt(token.substring(0, dash).trim());
-                    end = Integer.parseInt(token.substring(dash + 1).trim());
-                }
-            } catch (NumberFormatException ignored) {
-                return new int[0];
+            String startStr;
+            String endStr;
+            if (dash < 0) {
+                startStr = token;
+                endStr = token;
+            } else {
+                if (token.indexOf('-', dash + 1) >= 0) return new int[0];
+                startStr = token.substring(0, dash).trim();
+                endStr = token.substring(dash + 1).trim();
             }
+            if (!startStr.matches("[0-9]{1,4}") || !endStr.matches("[0-9]{1,4}")) return new int[0];
+            start = Integer.parseInt(startStr);
+            end = Integer.parseInt(endStr);
             if (start < 0 || end < start || end >= 1024) return new int[0];
             for (int cpu = start; cpu <= end; cpu++) {
                 if (!seen[cpu]) {
@@ -207,12 +208,20 @@ public final class WorkerCpuPlacement {
         int minRequired = vpnMode ? 2 : 1;
         if (pool.size() < minRequired) return null;
 
+        boolean useCallerCaps = capacities != null;
+        if (useCallerCaps) {
+            for (int cpu : pool) {
+                if (cpu >= capacities.length || capacities[cpu] <= 0) {
+                    useCallerCaps = false;
+                    break;
+                }
+            }
+        }
         int[] cap = new int[1024];
         int minCap = Integer.MAX_VALUE;
         int maxCap = 0;
         for (int cpu : pool) {
-            int c = (capacities != null && cpu < capacities.length && capacities[cpu] > 0)
-                    ? capacities[cpu] : 1024;
+            int c = useCallerCaps ? capacities[cpu] : 1024;
             cap[cpu] = c;
             if (c < minCap) minCap = c;
             if (c > maxCap) maxCap = c;
@@ -252,7 +261,7 @@ public final class WorkerCpuPlacement {
             cls = "single_or_minimal";
         } else if (minCap == maxCap) {
             cls = "uniform";
-        } else if (maxCap >= minCap * 2) {
+        } else if ((long) maxCap >= (long) minCap * 2L) {
             cls = "big_little_multi";
         } else {
             cls = "all_big_or_dual_cluster";

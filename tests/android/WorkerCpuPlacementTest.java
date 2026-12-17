@@ -106,8 +106,28 @@ public final class WorkerCpuPlacementTest {
         require(WorkerCpuPlacement.parseCpuList("").length == 0
                 && WorkerCpuPlacement.parseCpuList("3-1").length == 0
                 && WorkerCpuPlacement.parseCpuList("0-1024").length == 0
-                && WorkerCpuPlacement.parseCpuList("1-2-3").length == 0,
-                "parseCpuList rejects invalid ranges");
+                && WorkerCpuPlacement.parseCpuList("1-2-3").length == 0
+                && WorkerCpuPlacement.parseCpuList("0-3,").length == 0
+                && WorkerCpuPlacement.parseCpuList("1,2,,,").length == 0
+                && WorkerCpuPlacement.parseCpuList("+1").length == 0
+                && WorkerCpuPlacement.parseCpuList("0-+3").length == 0,
+                "parseCpuList rejects invalid ranges, trailing commas and signs");
+
+        // Overflow-safe large capacity classification (minCap >= 2^30 must not wrap to big_little_multi).
+        WorkerCpuPlacement.Recommendation largeCaps = WorkerCpuPlacement.recommend(
+                new int[] {0, 1, 2, 3},
+                new int[] {1500000000, 1500000000, 1600000000, 1700000000}, true);
+        require(largeCaps != null && largeCaps.topologyClass.equals("all_big_or_dual_cluster"),
+                "large capacity 64-bit ratio avoids signed int overflow");
+
+        // Partial/missing capacities fall back all-or-nothing to uniform (never mix 1024 with caller units).
+        WorkerCpuPlacement.Recommendation partialCaps = WorkerCpuPlacement.recommend(
+                new int[] {0, 1, 2, 3, 4, 5},
+                new int[] {150, 150, 0, 150, 512, 512}, true);
+        require(partialCaps != null && partialCaps.owners.encode().equals("1,2,3,4")
+                && partialCaps.tunIoCpuId == 5
+                && partialCaps.topologyClass.equals("uniform"),
+                "partial capacities fall back all-or-nothing to uniform");
 
         // Pixel 6a foreground cpuset 0-5 (4x A55 + 2x A76): recommends 1,2,3,4:5.
         WorkerCpuPlacement.Recommendation pixel6a = WorkerCpuPlacement.recommend(

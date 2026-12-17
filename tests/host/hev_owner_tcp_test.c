@@ -2375,8 +2375,36 @@ static void tcp_rcvbuf_cap_applied(void)
       usleep(1000);
     assert(!hev_owner_destroy(pf.owner));
   }
+  /* Reject out-of-range tcp_rcvbuf_bytes directly in hev_owner_create(). */
+  {
+    pool_fixture_t bad_pf = { .generation = 27310U, .family = 4, .port = port };
+    hev_owner_config_t bad = {
+      .generation = bad_pf.generation, .owner_index = 0,
+      .max_sessions = 16, .max_sockets = 64,
+      .max_input_packets = 64, .max_pbufs = 128,
+      .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+      .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 5000,
+      .opaque = &bad_pf, .output = pool_output, .broker = pool_broker,
+    };
+    bad.tcp_rcvbuf_bytes = 1U;
+    assert(hev_owner_create(&bad) == NULL);
+    bad.tcp_rcvbuf_bytes = 16383U;
+    assert(hev_owner_create(&bad) == NULL);
+    bad.tcp_rcvbuf_bytes = 4194305U;
+    assert(hev_owner_create(&bad) == NULL);
+    bad.tcp_rcvbuf_bytes = UINT32_MAX;
+    assert(hev_owner_create(&bad) == NULL);
+    /* 0 disables cap and leaves snapshot tcp_rcvbuf_bytes == 0. */
+    bad.tcp_rcvbuf_bytes = 0U;
+    hev_owner_t *zero_owner = hev_owner_create(&bad);
+    assert(zero_owner != NULL);
+    assert(hev_owner_snapshot(zero_owner).tcp_rcvbuf_bytes == 0U);
+    hev_owner_quiesce(zero_owner);
+    while (!hev_owner_step(zero_owner, 16, 10000).stopped) usleep(1000);
+    assert(!hev_owner_destroy(zero_owner));
+  }
   close(server);
-  printf("TCP4 Cut9b SO_RCVBUF cap (direct + pooled single + pooled batch) PASS\n");
+  printf("TCP4 Cut9b SO_RCVBUF cap (direct + pooled single + pooled batch + bounds) PASS\n");
 }
 
 int main(int argc, char **argv)
