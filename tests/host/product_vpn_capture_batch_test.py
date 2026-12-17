@@ -148,6 +148,7 @@ static u32 vlib_get_thread_index(void) { return vm.thread_index; }
 static u32 vlib_get_worker_index(u32 thread) { assert(thread); return thread - 1; }
 static u32 vlib_get_worker_thread_index(u32 worker) { return worker + 1; }
 static u64 trace_monotonic_ns(void) { static u64 now; return ++now; }
+static u64 tun_capture_ticks(void) { return trace_monotonic_ns(); }
 static unsigned adds, scheduled, primary_scheduled, interrupts, release_on_delete;
 typedef int vlib_node_runtime_t;
 typedef int vlib_frame_t;
@@ -919,6 +920,9 @@ int main(void) {
   product_packet_graph_main.handoff_credits[0]=0;
   callback(); audit(16,16);
   tun.lanes[0].hold.pending=1; callback(); audit(24,24);
+  /* Cut 11a-A2: near-limit stays at 8; at-limit throttles softly to 4 (not 2). */
+  tun.lanes[0].hold.queues[0].count=15; callback(); audit(32,32);
+  tun.lanes[0].hold.queues[0].count=16; callback(); audit(36,36);
   assert(!pauses);
   recovery_watermark();
   multi_pressure();

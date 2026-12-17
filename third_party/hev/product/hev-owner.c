@@ -71,7 +71,8 @@ typedef struct owner_session {
   struct owner_session *credit_next, **credit_link;
   uint64_t yield_ns;
   unsigned wait_reason, stage;
-  uint8_t sndbuf_zero, ring_full, credit_probe;
+  uint32_t close_wait_tick, close_wait_ack;
+  uint8_t sndbuf_zero, ring_full, credit_probe, close_wait_armed;
   uint8_t udp_gso_disabled, udp_gro;
   int closing, broker_state, tcp_accepted, udp;
 } owner_session_t;
@@ -145,7 +146,7 @@ struct hev_owner {
   hev_owner_tcp_writes_t writes;
   uint32_t multi_mss, ack_reactor;
   owner_session_t *credit_waiters, **credit_tail, *tcp_input_session;
-  uint32_t sndbuf_zero, ring_full, wide_rings;
+  uint32_t sndbuf_zero, ring_full, wide_rings, direct_tcp_live;
   uint32_t waiting[7], ready[7];
   uint64_t wait_started[7], ready_started[7];
   hev_lwip_context_t lwip;
@@ -405,6 +406,28 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
   if (avail > pcb->snd_buf) avail = pcb->snd_buf;
   if (avail > ring_room) avail = ring_room;
   if (avail < TCP_ZC_MIN_READ) return 0;
+
+  /* Under high flow concurrency (4+ active Direct TCP flows on this owner),
+   * bound each flow's in-flight ZC segments to a fair share once owner TX ZC
+   * usage crosses 75% of cap. Keeps 6..14 MSS (~60..140 KiB, >2.5x BDP) in
+   * flight per flow, prevents a few greedy flows from exhausting tx_zc_borrow_cap
+   * and spilling siblings into ring copies, and leaves 1..3 flows (tcp1) at
+   * the full 256 KiB TCP_SND_BUF window. */
+  if (owner->direct_tcp_live >= 4U && owner->config.tx_zc_borrow_cap > 0U &&
+      owner->vpp_tx_borrowed >= (owner->config.tx_zc_borrow_cap * 3U) / 4U) {
+    unsigned fair_segs =
+      (owner->config.tx_zc_borrow_cap * 7U) / (8U * owner->direct_tcp_live);
+    if (fair_segs < 6U) fair_segs = 6U;
+    else if (fair_segs > 14U) fair_segs = 14U;
+    size_t fair_bytes = (size_t)fair_segs * max_seg;
+    size_t in_flight = (size_t)TCP_SND_BUF > (size_t)pcb->snd_buf
+      ? (size_t)TCP_SND_BUF - (size_t)pcb->snd_buf : 0U;
+    if (in_flight >= fair_bytes)
+      return 1; /* >=6 MSS already in flight; tcp_sent_handler will wake on ACK */
+    size_t fair_room = fair_bytes - in_flight;
+    if (avail > fair_room) avail = fair_room;
+    if (avail < TCP_ZC_MIN_READ) return 1;
+  }
 
   if (owner->vpp_tx_borrowed >= owner->config.tx_zc_borrow_cap) {
     ++owner->stats.tcp_return_zc_fallbacks;
@@ -2169,6 +2192,7 @@ static void finish_direct(owner_session_t *session, int graceful)
   int fd = HEV_SOCKS5(transport)->fd;
   owner->stats.tcp_ring_bytes -= transport->buffer->max_size;
   if (transport->buffer->max_size > 131072U) --owner->wide_rings;
+  if (owner->direct_tcp_live) --owner->direct_tcp_live;
   trace(owner, "session_closing", session->id, transport, 0, fd, 6);
   hev_object_unref(HEV_OBJECT(transport));
   if (fd >= 0) { ++owner->stats.sockets_closed; --owner->stats.sockets; }
@@ -2224,6 +2248,11 @@ static void direct_input_done(owner_session_t *s)
       return;
     }
   }
+  if (s->pcb->state == CLOSE_WAIT && !s->close_wait_armed) {
+    s->close_wait_armed = 1;
+    s->close_wait_tick = owner->lwip.tcp_clock;
+    s->close_wait_ack = s->pcb->lastack;
+  }
   direct_stage(s);
   if (direct_graceful(tcp)) {
     hev_owner_input_context_t selected = owner->input_context;
@@ -2251,7 +2280,14 @@ static int direct_expired(owner_session_t *s, direct_watch_t *watch, int moved)
   u32_t tick = s->owner->lwip.tcp_clock;
   if (pcb->state == CLOSE_WAIT) {
     /* A full no-copy ring cannot read EOF until an inner ACK frees space.
-     * Polls, retransmits and duplicate ACKs are not byte progress. */
+     * Polls, retransmits and duplicate ACKs are not byte progress. If
+     * direct_input_done() handled the FIN inline without waking this task,
+     * adopt the recorded CLOSE_WAIT start tick so the 60s stall timer stays exact. */
+    if (!watch->draining && s->close_wait_armed) {
+      watch->draining = 1;
+      watch->ack = s->close_wait_ack;
+      watch->progress_tick = s->close_wait_tick;
+    }
     if (!watch->draining || moved || watch->ack != pcb->lastack) {
       watch->draining = 1;
       watch->ack = pcb->lastack;
@@ -2739,6 +2775,7 @@ static err_t create_tcp_session(u8_t id, struct tcp_pcb_listen *listener,
     session->tcp->direct_push_per_round = owner->config.tcp_push_per_round &&
       owner->config.tcp_push_per_round();
     if (bytes > 131072U) ++owner->wide_rings;
+    ++owner->direct_tcp_live;
     if (bytes < TCP_SND_BUF) ++owner->stats.tcp_tiered_allocations;
     owner->stats.tcp_ring_bytes += bytes;
     if (owner->stats.tcp_ring_bytes > owner->stats.tcp_ring_peak_bytes)

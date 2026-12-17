@@ -57,6 +57,11 @@ static u64 trace_monotonic_ns(void)
   if (clock_gettime(CLOCK_MONOTONIC, &value)) return 0;
   return (u64)value.tv_sec * 1000000000 + value.tv_nsec;
 }
+
+static inline u64 tun_capture_ticks(void)
+{
+  return clib_cpu_time_now();
+}
 #define TUN_CONTROL_SLOTS 4
 #define TUN_CONTROL_MAGIC 0x53323133U
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
@@ -81,8 +86,10 @@ typedef struct {
   u64 native_batches, native_packets;
   u64 no_credit, no_stamp, no_buffer, submitted_bytes, large_packets, packet_max;
   u64 sequence_exhausted;
+  u64 spillover_entries;
   u64 return_alloc_calls, return_alloc_buffers;
   u32 next_stamp_slot;
+  u8 spillover_active;
   u32 cached_count, cached_buffers[16];
   u32 buffers[PRODUCT_VPN_RETURN_CAPACITY];
   u64 fault_allocate_at, fault_reject_at, fault_stale_at;
@@ -135,7 +142,7 @@ typedef struct {
   u64 captured, submitted;
   u64 transport_unavailable, errors, transport_unsupported;
   u64 capture_batch_calls, capture_batch_packets, capture_batch_max;
-  u64 capture_callbacks, capture_budget_exits, capture_callback_ns, capture_callback_max_ns;
+  u64 capture_callbacks, capture_budget_exits, capture_callback_ticks, capture_callback_max_ticks;
   u64 capture_alloc_attempts, capture_alloc_failures, capture_read_pauses, capture_read_resumes;
   u64 capture_alloc_calls, capture_alloc_buffers, capture_alloc_unused;
   u64 pause_pending_full, pause_next_slot_busy, pause_native_buffer, pause_primary_pressure;
@@ -179,7 +186,7 @@ static struct {
   u8 mq, queues;
   tun_framing_t framing;
   u32 vnet_offload_caps;
-  u8 owner_local_return, local_ingress_complete, admit_hold, adaptive_alloc, capture_buf_cache, return_buf_cache;
+  u8 owner_local_return, owner_local_spillover, local_ingress_complete, admit_hold, adaptive_alloc, capture_buf_cache, return_buf_cache;
   u32 admit_hold_limit;
   u64 owner_local_return_mask;
   tun_lane_t lanes[PRODUCT_LINUX_TUN_MAX_QUEUES];
@@ -241,7 +248,8 @@ static u32 tun_drain_local_releases(tun_lane_t *lane)
   for (u32 owner = 0; owner < owners_n; ++owner) {
     tun_local_release_q_t *q = &local_releases[owner];
     u32 head = q->head;
-    u32 tail = __atomic_load_n(&q->tail, __ATOMIC_SEQ_CST);
+    u32 tail = __atomic_load_n(&q->tail,
+      lane->read_paused ? __ATOMIC_SEQ_CST : __ATOMIC_ACQUIRE);
     if (head == tail) continue;
     while (head != tail) {
       tun_local_release_entry_t e = q->ring[head & (TUN_LOCAL_RELEASE_RING - 1U)];
@@ -316,7 +324,7 @@ static u32 tun_primary_hint(tun_lane_t *lane, u32 minimum)
           u32 c = lane->hold.queues[__builtin_ctzll(m)].count;
           if (c > max_hold) max_hold = c;
         }
-        bound = (max_hold + 8 >= limit) ? 2 : 8;
+        bound = (max_hold >= limit) ? 4 : 8;
       }
       if (window > bound) window = bound;
     }
@@ -786,6 +794,20 @@ void product_vpn_tun_release_return_bufs(
     product_vpn_tun_trim_owner_buffer_cache(vm);
 }
 
+static inline void tun_update_spillover(tun_return_owner_t *owner)
+{
+  if (!tun.owner_local_spillover) return;
+  u32 used = product_vpn_return_credit_used(&owner->credit);
+  if (used >= 64U) {
+    if (!owner->spillover_active) {
+      owner->spillover_active = 1;
+      ++owner->spillover_entries;
+    }
+  } else if (used <= 4U) {
+    owner->spillover_active = 0;
+  }
+}
+
 product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
   vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch,
   u32 bi, u16 data_offset, u16 total,
@@ -837,6 +859,7 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
     product_vpn_tun_release_return_bufs(vm, &bi, 1U);
     return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
   }
+  tun_update_spillover(owner);
   int stamp_index = product_vpn_return_stamp_find_free(&owner->stamps,
     owner->next_stamp_slot);
   if (stamp_index < 0) {
@@ -979,6 +1002,7 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
     ++owner->no_credit;
     return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
   }
+  tun_update_spillover(owner);
   int stamp_index = product_vpn_return_stamp_find_free(&owner->stamps,
     owner->next_stamp_slot);
   if (stamp_index < 0) {
@@ -1145,7 +1169,10 @@ int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi,
 {
   const product_adapter_obligation_t *o = &frame->obligation;
   u32 worker = vm->thread_index ? vlib_get_worker_index(vm->thread_index) : ~0U;
-  return tun_owner_local_allowed(worker) && vm->thread_index && tun.lanes[0].tun_fd >= 0 &&
+  int local_ok = tun_owner_local_allowed(worker) ||
+    (!tun.mq && tun.framing != LINUX_VNET_HDR && tun.owner_local_spillover &&
+     worker < PRODUCT_VPN_RETURN_WORKERS && returns[worker].spillover_active);
+  return local_ok && vm->thread_index && tun.lanes[0].tun_fd >= 0 &&
     o->kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN &&
     o->queue_generation == tun.generation && !o->origin_lane &&
     o->origin_worker == tun.lanes[0].origin_worker &&
@@ -1513,7 +1540,7 @@ static clib_error_t *tun_read_ready (clib_file_t *file) {
   if (vm->thread_index != vlib_get_worker_thread_index (lane->origin_worker)
       || file->file_descriptor != (u32) lane->tun_fd) return clib_error_return (0, "TUN lane mismatch");
   if (__atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE) || lane->read_paused) return 0;
-  u64 started_ns = trace_monotonic_ns();
+  u64 started_ticks = tun_capture_ticks();
   u32 captured = 0;
   u8 resumed = lane->resume_pending;
   lane->resume_pending = 0;
@@ -1731,9 +1758,10 @@ read_failed:
   }
   lane->last_read_count = captured;
   if (captured == TUN_CAPTURE_BUDGET) ++lane->capture_budget_exits;
-  u64 elapsed_ns = trace_monotonic_ns() - started_ns;
-  lane->capture_callback_ns += elapsed_ns;
-  if (elapsed_ns > lane->capture_callback_max_ns) lane->capture_callback_max_ns = elapsed_ns;
+  u64 elapsed_ticks = tun_capture_ticks() - started_ticks;
+  lane->capture_callback_ticks += elapsed_ticks;
+  if (elapsed_ticks > lane->capture_callback_max_ticks)
+    lane->capture_callback_max_ticks = elapsed_ticks;
   return 0;
 }
 
@@ -2120,6 +2148,8 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
       product_runtime_topology_owner_local_return_mask(owners, owner_tids, io_tid);
   }
   tun.owner_local_return = tun.owner_local_return_mask != 0;
+  tun.owner_local_spillover = !tun.mq && !(local_opt && strcmp(local_opt, "0") == 0) &&
+                              tun_option("SAKAMOTO_PRODUCT_VPN_OWNER_LOCAL_SPILLOVER");
   tun.local_ingress_complete = !tun.mq && tun_option("SAKAMOTO_PRODUCT_VPN_LOCAL_INGRESS_COMPLETE");
   tun.admit_hold = !tun.mq && tun_option("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD");
   tun.admit_hold_limit = PRODUCT_VPN_ADMIT_HOLD_LIMIT;
@@ -2143,6 +2173,8 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
       returns[i].stamps.generation = generation;
       returns[i].next_stamp_slot = 0;
       returns[i].next_token = 0;
+      returns[i].spillover_active = 0;
+      returns[i].spillover_entries = 0;
       returns[i].sequence_exhausted = 0;
       returns[i].cached_count = 0;
       returns[i].return_alloc_calls = 0;
@@ -2211,21 +2243,21 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
     tun_credit_interrupt(&tun.lanes[0]);
   tun_result_t total = tun_totals();
   const tun_lane_t *lane = &tun.lanes[0];
-  vlib_cli_output(vm, "tun.options owner_local_return=%u owner_local_mask=0x%llx local_ingress_complete=%u admit_hold=%u adaptive_alloc=%u return_buf_cache=%u active_writers=%u",
+  vlib_cli_output(vm, "tun.options owner_local_return=%u owner_local_mask=0x%llx owner_local_spillover=%u local_ingress_complete=%u admit_hold=%u adaptive_alloc=%u return_buf_cache=%u active_writers=%u",
     tun.owner_local_return, (unsigned long long)tun.owner_local_return_mask,
-    tun.local_ingress_complete,
+    tun.owner_local_spillover, tun.local_ingress_complete,
     tun.admit_hold, tun.adaptive_alloc, tun.return_buf_cache, total.active_writers);
   vlib_cli_output(vm, "tun.admit_hold retained=%llu retried=%llu overflowed=%llu drained_on_stop=%llu pending=%llu",
     (unsigned long long)lane->hold.retained, (unsigned long long)lane->hold.retried,
     (unsigned long long)lane->hold.overflowed, (unsigned long long)lane->hold.drained_on_stop,
     (unsigned long long)(lane->hold.retained - lane->hold.retried - lane->hold.drained_on_stop));
-  u64 capture_batch_max = 0, capture_callback_max_ns = 0;
+  u64 capture_batch_max = 0, capture_callback_max_ticks = 0;
   u32 pressure = 0, last_reads = 0, paused = 0;
   for (u32 i = 0; i < tun.queues; ++i) {
     const tun_lane_t *q = &tun.lanes[i];
     const tun_result_t *qr = &results[q->origin_worker];
     capture_batch_max = clib_max(capture_batch_max, q->capture_batch_max);
-    capture_callback_max_ns = clib_max(capture_callback_max_ns, q->capture_callback_max_ns);
+    capture_callback_max_ticks = clib_max(capture_callback_max_ticks, q->capture_callback_max_ticks);
     pressure |= q->admission_pressure;
     last_reads += q->last_read_count;
     paused |= !!q->read_paused;
@@ -2271,10 +2303,11 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
       i, (unsigned long long)owner->no_credit, (unsigned long long)owner->no_stamp,
       (unsigned long long)owner->no_buffer, (unsigned long long)owner->submitted_bytes,
       (unsigned long long)owner->large_packets, (unsigned long long)owner->packet_max);
-    vlib_cli_output(vm, "tun.return_pressure owner=%u return_credit_peak=%u return_credit_empty_transitions=%llu return_credit_recoveries=%llu return_credit_sequence_exhausted=%llu",
+    vlib_cli_output(vm, "tun.return_pressure owner=%u return_credit_peak=%u return_credit_empty_transitions=%llu return_credit_recoveries=%llu return_credit_sequence_exhausted=%llu spillover_entries=%llu spillover_active=%u",
       i, owner->credit.peak, (unsigned long long)owner->credit.empty_transitions,
       (unsigned long long)__atomic_load_n(&owner->credit.recoveries, __ATOMIC_RELAXED),
-      (unsigned long long)owner->sequence_exhausted);
+      (unsigned long long)owner->sequence_exhausted,
+      (unsigned long long)owner->spillover_entries, owner->spillover_active);
     vlib_cli_output(vm, "tun.return_alloc owner=%u calls=%llu buffers=%llu cached=%u",
       i, (unsigned long long)owner->return_alloc_calls,
       (unsigned long long)owner->return_alloc_buffers, owner->cached_count);
@@ -2301,10 +2334,14 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
     TOTAL(capture_batch_calls),
     TOTAL(capture_batch_packets),
     (unsigned long long)capture_batch_max, tun.capture_batch_limit);
+  f64 tick_to_ns = (vm && vm->clib_time.seconds_per_clock > 0.0)
+    ? (vm->clib_time.seconds_per_clock * 1e9) : 1.0;
+  u64 capture_callback_ns = (u64)((f64)TOTAL(capture_callback_ticks) * tick_to_ns);
+  u64 capture_callback_max_ns = (u64)((f64)capture_callback_max_ticks * tick_to_ns);
   vlib_cli_output(vm, "tun.capture_io budget=%u callbacks=%llu budget_exits=%llu callback_ns=%llu callback_max_ns=%llu",
     TUN_CAPTURE_BUDGET, TOTAL(capture_callbacks),
     TOTAL(capture_budget_exits),
-    TOTAL(capture_callback_ns),
+    (unsigned long long)capture_callback_ns,
     (unsigned long long)capture_callback_max_ns);
   vlib_cli_output(vm, "tun.capture_feedback admission_pressure=%u last_read_count=%u",
     pressure, last_reads);

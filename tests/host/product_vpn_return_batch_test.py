@@ -212,6 +212,7 @@ production = "\n".join(function(name) for name in (
     "product_vpn_tun_return_peek", "product_vpn_tun_return_available", "tun_release_credit",
     "product_vpn_tun_trim_owner_buffer_cache",
     "product_vpn_tun_acquire_return_bufs", "product_vpn_tun_release_return_bufs",
+    "tun_update_spillover",
     "product_vpn_tun_submit_return_zerocopy",
     "product_vpn_tun_submit_return", "tun_return_valid", "tun_owner_local_allowed",
     "product_vpn_tun_local_return", "product_vpn_tun_local_ingress",
@@ -748,8 +749,54 @@ static void local_ingress_completion(void){
  assert(tun_totals().completed==2 && tun_totals().local==2 && tun_totals().local_captures==2);
  assert(tun_stop()==0 && stops==1);
 }
+static void owner_local_spillover(void){
+ /* Cut 11a-A3: non-masked owner stays remote below 64 credits, spills over
+  * locally at >=64, holds hysteresis above 4, and exits cleanly at <=4. */
+ owners=2; owner_vm.thread_index=1; reset();
+ tun.owner_local_return=1;
+ tun.owner_local_return_mask=(1ULL<<1); /* only owner 1 statically allowed */
+ tun.owner_local_spillover=1;
+ int fd[2]; assert(!pipe2(fd,O_NONBLOCK|O_CLOEXEC)); tun.lanes[0].tun_fd=fd[1];
+ vlib_main_t io={vlib_get_worker_thread_index(owners)};
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(!returns[0].spillover_active && !returns[0].spillover_entries);
+ product_packet_completion_frame_t c0={.obligation=obligations[0],.producer_thread=owner_vm.thread_index,
+   .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
+ assert(!product_vpn_tun_local_return(&owner_vm,0,&c0));
+ /* Simulate credit pressure reaching 63 before submit -> 64 triggers spillover. */
+ __atomic_store_n(&returns[0].credit.in_use,63,__ATOMIC_RELAXED);
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(returns[0].spillover_active==1 && returns[0].spillover_entries==1);
+ product_packet_completion_frame_t c1={.obligation=obligations[1],.producer_thread=owner_vm.thread_index,
+   .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
+ assert(product_vpn_tun_local_return(&owner_vm,1,&c1));
+ /* Drop to 5 credits: hysteresis keeps spillover active without thrashing. */
+ __atomic_store_n(&returns[0].credit.in_use,4,__ATOMIC_RELAXED);
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED); /* used becomes 5 */
+ assert(returns[0].spillover_active==1 && returns[0].spillover_entries==1);
+ /* Drop to 3 credits -> next submit (used=4 <= 4) exits spillover cleanly. */
+ __atomic_store_n(&returns[0].credit.in_use,3,__ATOMIC_RELAXED);
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED); /* used becomes 4 */
+ assert(returns[0].spillover_active==0 && returns[0].spillover_entries==1);
+ product_packet_completion_frame_t c3={.obligation=obligations[3],.producer_thread=owner_vm.thread_index,
+   .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
+ assert(!product_vpn_tun_local_return(&owner_vm,3,&c3));
+ /* Complete all 4 submitted packets via appropriate writer and verify clean stop. */
+ __atomic_store_n(&returns[0].credit.in_use,4,__ATOMIC_RELAXED);
+ for(u32 i=0;i<4;++i){
+  product_packet_completion_frame_t ci={.obligation=obligations[i],.producer_thread=owner_vm.thread_index,
+    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
+  assert(product_vpn_tun_complete_from_graph(&io,i,&ci));
+  u32 bi=i; vlib_buffer_free(&io,&bi,1);
+  product_vpn_tun_return_freed(&io,i,&ci);
+ }
+ assert(tun_stop()==0 && stops==1);
+ close(fd[0]); close(fd[1]);
+ puts("PASS congestion-gated owner-local return spillover hysteresis (enter>=64, hold>4, exit<=4)");
+}
 int main(void){
  approved_window(0); approved_window(1);
+ owner_local_spillover();
  for(owners=1;owners<=3;owners+=2){
   owner_vm.thread_index=1;rejection_paths();early_recovery();return_buf_cache_test();
   zerocopy_return_paths();local_ingress_completion();

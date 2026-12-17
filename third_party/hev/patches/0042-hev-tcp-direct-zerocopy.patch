@@ -35,7 +35,20 @@
      if (!segments) {
          /* A full, committed ring needs an ACK, not a FIFO slot
           * or a 4 ms credit probe. Still run tcp_output below: a sendable
-@@ -299,6 +316,7 @@
+@@ -211,7 +228,11 @@
+         iovc = hev_ring_buffer_writing (self->buffer, iov);
+         /* Under pressure, drain previously read bytes first. Limit both
+          * spans of a wrapped read, not only the first contiguous span. */
+-        if (segments < SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS) {
++        /* When zero-copy TX is active and fell back to the ring for one round,
++         * cap the ring read to this round's commit budget so rda_size drains
++         * back to 0 immediately instead of locking out zero-copy for 5+ rounds. */
++        if (segments < SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS ||
++            (zc_ctx && zc_ctx->tcp_tx_zc_read_commit)) {
+             size_t pending = self->buffer->rda_size;
+             size_t room = pending < budget ? budget - pending : 0;
+             int n = 0;
+@@ -299,6 +320,7 @@
          budget -= length;
          res = 1;
      }
