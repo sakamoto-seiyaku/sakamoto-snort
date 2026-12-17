@@ -40,7 +40,6 @@
 #endif
 
 #define TUN_PENDING PRODUCT_VPN_TUN_CAPTURE_CAPACITY
-#define TUN_PENDING_RESUME_WATERMARK (TUN_PENDING - 32U)
 #define TUN_TCP_MSS (SAKAMOTO_PRODUCT_VPN_TUN_MTU == 1500 ? 1360 : SAKAMOTO_PRODUCT_VPN_TUN_MTU - 60)
 #define TUN_CAPTURE_BUDGET PRODUCT_HANDOFF_COMPLETION_WINDOW
 #define TUN_CAPTURE_BATCH_CAPACITY PRODUCT_HANDOFF_COMPLETION_WINDOW
@@ -339,9 +338,7 @@ static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
   if (source == TUN_RESUME_CREDIT && lane->read_paused != TUN_PAUSE_PRIMARY_PRESSURE) return;
   if ((source == TUN_RESUME_RETURN || source == TUN_RESUME_BUFFER_RETRY) &&
       lane->read_paused != TUN_PAUSE_NATIVE_BUFFER) return;
-  if (lane->read_paused == TUN_PAUSE_PENDING_FULL) {
-    if (lane->capture.count > TUN_PENDING_RESUME_WATERMARK) return;
-  } else if (lane->capture.count >= TUN_PENDING) return;
+  if (lane->capture.count >= TUN_PENDING) return;
   u32 watermark = active_owner_count() == 1
     ? product_vpn_tun_primary_watermark(product_packet_graph_handoff_credits()) : 1;
   /* Both sides exchange even when the old value is zero. If the owner

@@ -153,7 +153,7 @@ hev_tuning(sakamoto_hev_session TCP_CREDIT_PACING 1 "0|1"
   "Early return backpressure (0 selects MAX6)")
 hev_tuning(sakamoto_hev_task REACTOR_CADENCE 0 "0|1|4"
   "External poll interval in quanta (0 selects adaptive)")
-hev_tuning(sakamoto_hev_session UDP_BATCH_SIZE 32 "16|32"
+hev_tuning(sakamoto_hev_session UDP_BATCH_SIZE 16 "16|32"
   "Maximum datagrams per fast UDP syscall")
 option(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
   "Send bounded ready UDP datagrams in one owner-local syscall" ON)
