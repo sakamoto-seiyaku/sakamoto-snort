@@ -229,5 +229,10 @@
     "sha256": "b3324df723d1abd10fa2c02867ca0bc0edcf45e8d2fd5cacb17b642846ac7558",
     "purpose": "Route Direct TCP bulk reads through owner-provided zero-copy VPP return buffers with lossless ring fallback and skip zero-length header pbufs on sendmsg",
     "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0043-hev-task-io-wake-mask.patch",
+    "sha256": "45ed109a93d877197f7bedfc532e4f8220dec68aec7883fb370f1da7a3af1919",
+    "purpose": "Suppress spurious POLLOUT-only epoll wakeups on parked Direct TCP tasks with empty upload queues"
   }
 ]

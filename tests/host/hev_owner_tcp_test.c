@@ -2926,6 +2926,9 @@ static void short_connection_idle_wake_elimination(int family)
   hev_owner_snapshot_t post_fin = hev_owner_snapshot(z->f.owner);
   assert(post_fin.tcp_resume_rounds[3] == pre_fin.tcp_resume_rounds[3]);
   assert(post_fin.tcp_resume_idle[3] == pre_fin.tcp_resume_idle[3]);
+  /* Inline shutdown(SHUT_WR) must not cause a spurious POLLOUT origin=io wake. */
+  assert(post_fin.tcp_resume_rounds[1] == pre_fin.tcp_resume_rounds[1]);
+  assert(post_fin.tcp_resume_idle[1] == pre_fin.tcp_resume_idle[1]);
 
   /* Server replies 26B + FIN -> zero TX ZC fallbacks, clean graceful close. */
   assert(send(peer, msg, sizeof(msg), MSG_NOSIGNAL) == (ssize_t)sizeof(msg));

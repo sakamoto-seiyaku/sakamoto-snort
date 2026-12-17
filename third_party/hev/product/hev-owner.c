@@ -2477,7 +2477,9 @@ acquire_socket:
     session->task->diagnostic_wake = tcp_first_wake;
     session->task->diagnostic_ready_ns = 0;
     session->task->diagnostic_origin = HEV_TASK_WAKE_OTHER;
+    session->task->io_wake_mask = POLLIN | POLLERR | POLLHUP;
     hev_task_yield(HEV_TASK_WAITIO);
+    session->task->io_wake_mask = 0;
     uint64_t ready = session->task->diagnostic_ready_ns;
     --owner->ready[reason];
     owner->ready_started[reason] -= ready;
@@ -2661,8 +2663,11 @@ acquire_socket:
     }
     session->task->diagnostic_ready_ns = reason == TCP_RUNNABLE ? session->yield_ns : 0;
     session->task->diagnostic_origin = runnable && !defer ? HEV_TASK_WAKE_CONTINUE : HEV_TASK_WAKE_OTHER;
+    session->task->io_wake_mask = (!defer && !runnable && !transport->queue)
+      ? (POLLIN | POLLERR | POLLHUP) : 0;
     if (defer) hev_task_sleep(SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING ? CREDIT_TIMEOUT_MS : 1);
     else hev_task_yield(runnable ? HEV_TASK_YIELD : HEV_TASK_WAITIO);
+    session->task->io_wake_mask = 0;
     uint64_t ready = session->task->diagnostic_ready_ns;
     --owner->ready[reason];
     owner->ready_started[reason] -= ready;
