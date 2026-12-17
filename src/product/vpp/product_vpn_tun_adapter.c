@@ -794,9 +794,29 @@ void product_vpn_tun_release_return_bufs(
     product_vpn_tun_trim_owner_buffer_cache(vm);
 }
 
-static inline void tun_update_spillover(tun_return_owner_t *owner)
+static inline int tun_owner_local_allowed(u32 worker)
 {
-  if (!tun.owner_local_spillover) return;
+  if (tun.mq || tun.framing == LINUX_VNET_HDR || !tun.owner_local_return || worker >= 64) return 0;
+  return !tun.owner_local_return_mask ||
+         ((tun.owner_local_return_mask & (1ULL << worker)) != 0);
+}
+
+static inline int tun_owner_local_return_capable(u32 worker)
+{
+  if (tun_owner_local_allowed(worker)) return 1;
+  return !tun.mq && tun.framing != LINUX_VNET_HDR &&
+         tun.owner_local_spillover && worker < PRODUCT_VPN_RETURN_WORKERS;
+}
+
+static inline int tun_owner_local_return_permitted(u32 worker)
+{
+  if (tun_owner_local_allowed(worker)) return 1;
+  return tun_owner_local_return_capable(worker) && returns[worker].spillover_active;
+}
+
+static inline void tun_update_spillover(u32 worker, tun_return_owner_t *owner)
+{
+  if (!tun.owner_local_spillover || tun_owner_local_allowed(worker)) return;
   u32 used = product_vpn_return_credit_used(&owner->credit);
   if (used >= 64U) {
     if (!owner->spillover_active) {
@@ -859,7 +879,7 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return_zerocopy(
     product_vpn_tun_release_return_bufs(vm, &bi, 1U);
     return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
   }
-  tun_update_spillover(owner);
+  tun_update_spillover(owner_index, owner);
   int stamp_index = product_vpn_return_stamp_find_free(&owner->stamps,
     owner->next_stamp_slot);
   if (stamp_index < 0) {
@@ -1002,7 +1022,7 @@ product_vpn_flow_stack_output_result_t product_vpn_tun_submit_return(
     ++owner->no_credit;
     return PRODUCT_VPN_FLOW_STACK_OUTPUT_NO_MEMORY;
   }
-  tun_update_spillover(owner);
+  tun_update_spillover(owner_index, owner);
   int stamp_index = product_vpn_return_stamp_find_free(&owner->stamps,
     owner->next_stamp_slot);
   if (stamp_index < 0) {
@@ -1157,27 +1177,14 @@ static int tun_return_valid(u32 bi, const product_packet_completion_frame_t *fra
     returns[o->packet_id - 1].buffers[o->token % PRODUCT_VPN_RETURN_CAPACITY] == bi;
 }
 
-static inline int tun_owner_local_allowed(u32 worker)
-{
-  if (tun.mq || tun.framing == LINUX_VNET_HDR || !tun.owner_local_return || worker >= 64) return 0;
-  return !tun.owner_local_return_mask ||
-         ((tun.owner_local_return_mask & (1ULL << worker)) != 0);
-}
-
-static inline int tun_owner_local_return_permitted(u32 worker)
-{
-  if (tun_owner_local_allowed(worker)) return 1;
-  return !tun.mq && tun.framing != LINUX_VNET_HDR && tun.owner_local_return &&
-         tun.owner_local_spillover && worker < PRODUCT_VPN_RETURN_WORKERS &&
-         returns[worker].spillover_active;
-}
-
-int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi,
-  const product_packet_completion_frame_t *frame)
+static inline int tun_local_return_valid(vlib_main_t *vm, u32 bi,
+  const product_packet_completion_frame_t *frame, int require_active)
 {
   const product_adapter_obligation_t *o = &frame->obligation;
   u32 worker = vm->thread_index ? vlib_get_worker_index(vm->thread_index) : ~0U;
-  return tun_owner_local_return_permitted(worker) && vm->thread_index && tun.lanes[0].tun_fd >= 0 &&
+  int permitted = require_active ? tun_owner_local_return_permitted(worker)
+                                 : tun_owner_local_return_capable(worker);
+  return permitted && vm->thread_index && tun.lanes[0].tun_fd >= 0 &&
     o->kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN &&
     o->queue_generation == tun.generation && !o->origin_lane &&
     o->origin_worker == tun.lanes[0].origin_worker &&
@@ -1185,6 +1192,12 @@ int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi,
     frame->producer_thread == vm->thread_index &&
     o->packet_id == worker + 1 &&
     tun_return_valid(bi, frame);
+}
+
+int product_vpn_tun_local_return(vlib_main_t *vm, u32 bi,
+  const product_packet_completion_frame_t *frame)
+{
+  return tun_local_return_valid(vm, bi, frame, 1);
 }
 
 int product_vpn_tun_local_ingress(vlib_main_t *vm, u32 bi,
@@ -1295,7 +1308,7 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
   int local_ingress = 0;
   if (worker != lane->origin_worker) {
     if (returned) {
-      if (!product_vpn_tun_local_return(vm, bi, frame)) {
+      if (!tun_local_return_valid(vm, bi, frame, 0)) {
         ++stats->rejected;
         return 0;
       }
@@ -1501,7 +1514,7 @@ void product_vpn_tun_return_freed(vlib_main_t *vm, u32 bi,
   }
   product_root_dns_vpn_reply_freed(vm, bi, frame);
   u32 worker = vlib_get_worker_index(vm->thread_index);
-  if ((worker != lane->origin_worker && (!tun_owner_local_return_permitted(worker) || worker != o->packet_id - 1)) ||
+  if ((worker != lane->origin_worker && (!tun_owner_local_return_capable(worker) || worker != o->packet_id - 1)) ||
       o->packet_id > active_owner_count() ||
       (frame->flags & PRODUCT_COMPLETION_REPLAY_PROBE) ||
       !product_vpn_return_stamp_release(&returns[o->packet_id - 1].stamps,
@@ -1763,7 +1776,8 @@ read_failed:
   }
   lane->last_read_count = captured;
   if (captured == TUN_CAPTURE_BUDGET) ++lane->capture_budget_exits;
-  u64 elapsed_ticks = tun_capture_ticks() - started_ticks;
+  u64 ended_ticks = tun_capture_ticks();
+  u64 elapsed_ticks = ended_ticks >= started_ticks ? ended_ticks - started_ticks : 0;
   lane->capture_callback_ticks += elapsed_ticks;
   if (elapsed_ticks > lane->capture_callback_max_ticks)
     lane->capture_callback_max_ticks = elapsed_ticks;
@@ -2426,6 +2440,7 @@ static clib_error_t *tun_fault(vlib_main_t *vm, unformat_input_t *input,
   u32 writer_worker = (tun.mq || tun_owner_local_allowed(owner_index))
     ? owner_index : (u32)tun.lanes[0].origin_worker;
   tun_result_t *writer = &results[writer_worker];
+  int arm_write_fault = 0;
   u64 *target = NULL, current = 0;
   if (!product_vpn_tun_enabled() || !product_vpn_flow_stack_driver_ready())
     return clib_error_return(0, "HEV validation must be active");
@@ -2434,11 +2449,11 @@ static clib_error_t *tun_fault(vlib_main_t *vm, unformat_input_t *input,
   } else if (unformat(input, "pre-accept %u", &after)) {
     target = &owner->fault_reject_at; current = owner->packets;
   } else if (unformat(input, "write-short %u", &after)) {
-    target = &writer->fault_write_short_at; current = writer->tun_write_attempts;
+    target = &writer->fault_write_short_at; current = writer->tun_write_attempts; arm_write_fault = 1;
   } else if (unformat(input, "write-eagain %u", &after)) {
-    target = &writer->fault_write_eagain_at; current = writer->tun_write_attempts;
+    target = &writer->fault_write_eagain_at; current = writer->tun_write_attempts; arm_write_fault = 1;
   } else if (unformat(input, "write %u", &after)) {
-    target = &writer->fault_write_at; current = writer->tun_write_attempts;
+    target = &writer->fault_write_at; current = writer->tun_write_attempts; arm_write_fault = 1;
   } else if (unformat(input, "stale-output %u", &after)) {
     target = &owner->fault_stale_at; current = owner->output_calls;
   } else if (unformat(input, "input-reject %u", &after)) {
@@ -2451,6 +2466,10 @@ static clib_error_t *tun_fault(vlib_main_t *vm, unformat_input_t *input,
   if (!target || !after || after > 64 || *target ||
       unformat_check_input(input) != UNFORMAT_END_OF_INPUT)
     return clib_error_return(0, "expected output-alloc|pre-accept|write|write-short|write-eagain|input-reject|stale-output <1..64>");
+  if (arm_write_fault && writer_worker != owner_index) {
+    tun.owner_local_spillover = 0;
+    owner->spillover_active = 0;
+  }
   *target = current + after;
   vlib_cli_output(vm, "tun.fault armed=1 after=%u at=%llu", after, (unsigned long long)*target);
   return NULL;

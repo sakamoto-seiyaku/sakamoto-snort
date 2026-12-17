@@ -212,10 +212,11 @@ production = "\n".join(function(name) for name in (
     "product_vpn_tun_return_peek", "product_vpn_tun_return_available", "tun_release_credit",
     "product_vpn_tun_trim_owner_buffer_cache",
     "product_vpn_tun_acquire_return_bufs", "product_vpn_tun_release_return_bufs",
-    "tun_update_spillover",
+    "tun_owner_local_allowed", "tun_owner_local_return_capable",
+    "tun_owner_local_return_permitted", "tun_update_spillover",
     "product_vpn_tun_submit_return_zerocopy",
-    "product_vpn_tun_submit_return", "tun_return_valid", "tun_owner_local_allowed",
-    "tun_owner_local_return_permitted",
+    "product_vpn_tun_submit_return", "tun_return_valid",
+    "tun_local_return_valid",
     "product_vpn_tun_local_return", "product_vpn_tun_local_ingress",
     "product_vpn_tun_policy_revision",
     "product_vpn_tun_flush_approved",
@@ -778,17 +779,26 @@ static void owner_local_spillover(void){
  __atomic_store_n(&returns[0].credit.in_use,4,__ATOMIC_RELAXED);
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED); /* used becomes 5 */
  assert(returns[0].spillover_active==1 && returns[0].spillover_entries==1);
+ product_packet_completion_frame_t c2={.obligation=obligations[2],.producer_thread=owner_vm.thread_index,
+   .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
+ assert(product_vpn_tun_local_return(&owner_vm,2,&c2));
  /* Drop to 3 credits -> next submit (used=4 <= 4) exits spillover cleanly. */
  __atomic_store_n(&returns[0].credit.in_use,3,__ATOMIC_RELAXED);
  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED); /* used becomes 4 */
  assert(returns[0].spillover_active==0 && returns[0].spillover_entries==1);
+ /* P1-1 regression: c2 was already routed locally by terminal while spillover_active==1,
+  * then spillover_active flipped 1->0 before origin-completion ran. It must still
+  * complete and release its return credit/stamp with rejected==0! */
+ assert(product_vpn_tun_complete_from_graph(&owner_vm,2,&c2));
+ assert(results[0].rejected==0);
+ { u32 bi=2; vlib_buffer_free(&owner_vm,&bi,1); product_vpn_tun_return_freed(&owner_vm,2,&c2); }
  product_packet_completion_frame_t c3={.obligation=obligations[3],.producer_thread=owner_vm.thread_index,
    .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
  assert(!product_vpn_tun_local_return(&owner_vm,3,&c3));
- /* Complete remaining 3 submitted packets (0,2,3) via central io writer and verify clean stop. */
- __atomic_store_n(&returns[0].credit.in_use,3,__ATOMIC_RELAXED);
+ /* Complete remaining 2 submitted packets (0,3) via central io writer and verify clean stop. */
+ __atomic_store_n(&returns[0].credit.in_use,2,__ATOMIC_RELAXED);
  for(u32 i=0;i<4;++i){
-  if(i==1) continue;
+  if(i==1 || i==2) continue;
   product_packet_completion_frame_t ci={.obligation=obligations[i],.producer_thread=owner_vm.thread_index,
     .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
   assert(product_vpn_tun_complete_from_graph(&io,i,&ci));
@@ -796,8 +806,29 @@ static void owner_local_spillover(void){
   product_vpn_tun_return_freed(&io,i,&ci);
  }
  assert(tun_stop()==0 && stops==1);
+ /* INFO-2: statically allowed owner 1 never increments spillover_entries. */
+ __atomic_store_n(&returns[1].credit.in_use,80,__ATOMIC_RELAXED);
+ tun_update_spillover(1,&returns[1]);
+ assert(!returns[1].spillover_active && !returns[1].spillover_entries);
+ /* P1-2 regression: all-LITTLE topology (owner_local_return==0, mask==0, spillover==1)
+  * must still engage spillover and allow local return completion. */
+ reset();
+ tun.owner_local_return=0;
+ tun.owner_local_return_mask=0;
+ tun.owner_local_spillover=1;
+ tun.lanes[0].tun_fd=fd[1];
+ __atomic_store_n(&returns[0].credit.in_use,63,__ATOMIC_RELAXED);
+ assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+ assert(returns[0].spillover_active==1 && returns[0].spillover_entries==1);
+ product_packet_completion_frame_t cl={.obligation=obligations[0],.producer_thread=owner_vm.thread_index,
+   .flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER};
+ assert(product_vpn_tun_local_return(&owner_vm,0,&cl));
+ assert(product_vpn_tun_complete_from_graph(&owner_vm,0,&cl));
+ { u32 bi=0; vlib_buffer_free(&owner_vm,&bi,1); product_vpn_tun_return_freed(&owner_vm,0,&cl); }
+ __atomic_store_n(&returns[0].credit.in_use,0,__ATOMIC_RELAXED);
+ assert(tun_stop()==0 && stops==1);
  close(fd[0]); close(fd[1]);
- puts("PASS congestion-gated owner-local return spillover hysteresis (enter>=64, hold>4, exit<=4)");
+ puts("PASS congestion-gated owner-local return spillover hysteresis, mid-loop 1->0 completion, and all-LITTLE mask=0");
 }
 int main(void){
  approved_window(0); approved_window(1);
