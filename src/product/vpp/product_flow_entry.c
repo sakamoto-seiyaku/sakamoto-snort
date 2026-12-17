@@ -123,7 +123,7 @@ struct product_flow_runtime {
   /* Below virgin_next each slot is linked, awaiting END, or on free_head.
    * In the suffix only entry must be zero (fresh mmap or release_slot);
    * allocation overwrites owner and next before either is read. */
-  uint32_t free_head, virgin_next;
+  uint32_t free_head, virgin_next, peak_virgin_next;
   uint64_t next_incarnation;
   product_flow_end_callback_t end_callback;
   void *end_context;
@@ -211,6 +211,8 @@ reclaim_idle_arenas (product_flow_runtime_t *pool, int force)
        * free_head links, so reset virgin_next and free_head atomically with it. */
       if (lazy_zero_reclaim_prefix (pool->slots, slots_used, slots_mapped, pool->page_size) == 0)
         {
+          if (pool->virgin_next > pool->peak_virgin_next)
+            pool->peak_virgin_next = pool->virgin_next;
           pool->virgin_next = 0;
           pool->free_head = NO_SLOT;
         }
@@ -1517,6 +1519,20 @@ uint32_t
 product_flow_entry_pool_active_count (const product_flow_runtime_t *pool)
 {
   return pool == NULL ? 0U : pool->stats.active_entries;
+}
+
+uint32_t
+product_flow_runtime_reclaim_idle (product_flow_runtime_t *pool)
+{
+  if (!pool || pool->stats.active_entries)
+    return 0U;
+  uint32_t touched = pool->virgin_next > pool->peak_virgin_next
+    ? pool->virgin_next : pool->peak_virgin_next;
+  reclaim_idle_arenas (pool, 1);
+  if (pool->virgin_next > touched)
+    touched = pool->virgin_next;
+  pool->peak_virgin_next = pool->virgin_next;
+  return touched;
 }
 
 int product_flow_entry_take_root_dns_tcp(product_flow_runtime_t *pool,uint32_t slot,

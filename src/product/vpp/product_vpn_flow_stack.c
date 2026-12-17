@@ -954,8 +954,10 @@ static void product_vpn_heap_purge_observe(product_vpn_stack_owner_t *owner,
     return;
   }
   if (now_ns >= owner->idle_since_ns &&
-      now_ns - owner->idle_since_ns >= PRODUCT_VPN_HEAP_PURGE_IDLE_NS)
+      now_ns - owner->idle_since_ns >= PRODUCT_VPN_HEAP_PURGE_IDLE_NS) {
+    product_packet_graph_reclaim_idle_owner(vlib_get_main());
     (void)product_vpn_heap_purge_try(owner, now_ns, 0);
+  }
 }
 
 static void apply_turn_summary(product_vpn_flow_stack_snapshot_t *dst,

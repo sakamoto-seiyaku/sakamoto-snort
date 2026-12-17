@@ -891,7 +891,13 @@ int product_root_dns_adapter_start (vlib_main_t *vm, uint64_t generation, unsign
     {
       root_dns_owner_t *owner = &root_dns_owners[i];
       u64 socket_sequence = owner->socket_sequence;
-      memset (owner, 0, sizeof (*owner)); owner->socket_sequence = socket_sequence;
+      /* Static .bss starts zero-initialized; avoid faulting ~318 KiB/owner on
+       * first start while still clearing all fields on subsequent generations. */
+      if (owner->generation || owner->vm)
+        {
+          memset (owner, 0, sizeof (*owner));
+          owner->socket_sequence = socket_sequence;
+        }
       owner->vm = vlib_get_main_by_index (vlib_get_worker_thread_index (i));
       owner->generation = generation; owner->owner = i; owner->raw4 = owner->raw6 = -1;
       owner->profile = product_packet_graph_main.adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? 2 : 1;

@@ -361,6 +361,11 @@ static int product_packet_graph_submit_external(vlib_main_t *main, u32 index,
   product_packet_graph_external_item_t item = {.buffer_index = index, .platform = *platform, .obligation = *obligation};
   return submit_item(&item);
 }
+static unsigned idle_reclaim_calls;
+static void product_packet_graph_reclaim_idle_owner(vlib_main_t *main) {
+  (void)main;
+  ++idle_reclaim_calls;
+}
 '''
 dependencies += driver[driver.index("enum { STACK_REACTOR"):driver.index("static clib_error_t *read_ready")]
 dependencies += "".join(function(name, driver) for name in (
@@ -666,25 +671,26 @@ static void owner_events(void) {
   /* Idle heap purge state machine: pure idle never purges; active->idle>=2s purges once;
    * sibling owner within 5s process-wide cooldown clears dirty flag without re-purging;
    * next burst after >=5s cooldown purges again. */
-  heap_purge_calls=0; heap_purge_last_ns=0;
+  heap_purge_calls=0; heap_purge_last_ns=0; idle_reclaim_calls=0;
   owners[0].had_sessions_since_purge=0; owners[0].idle_since_ns=0; owners[0].heap_purges=0;
   owner->had_sessions_since_purge=0; owner->idle_since_ns=0; owner->heap_purges=0;
   product_vpn_flow_stack_turn_summary_t idle_s={0}, active_s={.sessions_live=1};
   product_vpn_heap_purge_observe(owner,&idle_s,1000000000ULL);
   product_vpn_heap_purge_observe(owner,&idle_s,9000000000ULL);
-  assert(!heap_purge_calls && !owner->heap_purges && !owner->had_sessions_since_purge);
+  assert(!heap_purge_calls && !idle_reclaim_calls && !owner->heap_purges && !owner->had_sessions_since_purge);
   product_vpn_heap_purge_observe(owner,&active_s,10000000000ULL);
   assert(owner->had_sessions_since_purge && !owner->idle_since_ns);
   product_vpn_heap_purge_observe(owner,&idle_s,11000000000ULL);
   product_vpn_heap_purge_observe(owner,&idle_s,12999999999ULL);
-  assert(!heap_purge_calls && owner->idle_since_ns==11000000000ULL);
+  assert(!heap_purge_calls && !idle_reclaim_calls && owner->idle_since_ns==11000000000ULL);
   product_vpn_heap_purge_observe(owner,&idle_s,13000000000ULL);
-  assert(heap_purge_calls==1 && owner->heap_purges==1 && !owner->had_sessions_since_purge);
-  /* Sibling owner that went idle BEFORE the 13s purge clears dirty bit without a 2nd purge. */
+  assert(heap_purge_calls==1 && idle_reclaim_calls==1 && owner->heap_purges==1 && !owner->had_sessions_since_purge);
+  /* Sibling owner that went idle BEFORE the 13s purge still reclaims its own flow arenas
+   * while clearing dirty bit without triggering a 2nd global heap purge. */
   product_vpn_heap_purge_observe(&owners[0],&active_s,10500000000ULL);
   product_vpn_heap_purge_observe(&owners[0],&idle_s,12000000000ULL);
   product_vpn_heap_purge_observe(&owners[0],&idle_s,14500000000ULL);
-  assert(heap_purge_calls==1 && !owners[0].heap_purges && !owners[0].had_sessions_since_purge);
+  assert(heap_purge_calls==1 && idle_reclaim_calls==2 && !owners[0].heap_purges && !owners[0].had_sessions_since_purge);
   /* Sibling owner active AFTER 13s stays dirty during cooldown, then purges once >=18s. */
   product_vpn_heap_purge_observe(&owners[0],&active_s,13500000000ULL);
   product_vpn_heap_purge_observe(&owners[0],&idle_s,14000000000ULL);

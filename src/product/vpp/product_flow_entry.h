@@ -616,5 +616,10 @@ const product_flow_entry_t *product_flow_runtime_entry (
 
 uint32_t product_flow_entry_pool_active_count (
   const product_flow_runtime_t *pool);
+/* Owner-local idle arena reclamation. When active_entries == 0, advises the OS
+ * to drop dirty pages in slots/index/heap/cold/recog/http_ends and returns the
+ * high-water slot prefix that auxiliary per-slot arrays (scopes/plans) should
+ * also reclaim. Returns 0 while any flow entry remains active or already clean. */
+uint32_t product_flow_runtime_reclaim_idle (product_flow_runtime_t *pool);
 
 #endif

@@ -106,6 +106,7 @@ recorders = (
         ("product_policy_frame_record_l4_match", "static void"),
         ("product_policy_frame_record_l4_no_match", "static void"),
         ("product_policy_frame_flush", "static void"),
+        ("product_policy_frame_flush_worker", "static void"),
     ))
 )
 stage = function(GRAPH, "product_packet_graph_policy_stage_snapshot_ex", "static product_packet_result_t")
@@ -203,6 +204,7 @@ prefix = r'''
 #define LOAD 0
 #define clib_atomic_load_acq_n(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define clib_atomic_store_rel_n(p,v) __atomic_store_n((p),(v),__ATOMIC_RELEASE)
+#define clib_atomic_store_relax_n(p,v) __atomic_store_n((p),(v),__ATOMIC_RELAXED)
 #define clib_atomic_fetch_add_relax(p,v) __atomic_fetch_add((p),(v),__ATOMIC_RELAXED)
 #define clib_atomic_fetch_sub_relax(p,v) __atomic_fetch_sub((p),(v),__ATOMIC_RELAXED)
 #define clib_atomic_cmp_and_swap_acq_relax_n(p,e,v,w) __atomic_compare_exchange_n((p),(e),(v),(w),__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)
@@ -3395,6 +3397,46 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     controlled_identify_done = 0; controlled_proto = 0;
     controlled_ct_state = PRODUCT_CT_NEW;
     g->flow_pools[0] = NULL;
+  }
+
+  /* Case 18: product_policy_frame_flush_worker writes per-worker cacheline counters
+   * for valid worker indices and falls back to global graph counters for out-of-range. */
+  {
+    product_policy_worker_t *pw1 = &g->policy_workers[1];
+    memset(pw1, 0, sizeof(*pw1));
+    u64 prev_g_evals = g->skimg2_evals;
+    u64 prev_g_hits = g->skimg2_plan_hits;
+    u64 prev_g_l4m = g->l4_match_records;
+    u64 prev_g_l4nm = g->l4_no_match_records;
+    product_policy_frame_telemetry_t tel_w;
+    memset(&tel_w, 0, sizeof(tel_w));
+    tel_w.skimg2_evals = 5;
+    tel_w.skimg2_matches = 3;
+    tel_w.skimg2_drops = 2;
+    tel_w.skimg2_shadows = 1;
+    tel_w.skimg2_plan_hits = 17;
+    tel_w.policy_stage_evaluations = 22;
+    tel_w.policy_l4_evaluations = 20;
+    tel_w.policy_stage_pass_next = 19;
+    tel_w.policy_stage_drops = 3;
+    tel_w.l4_policy_view_match_records = 11;
+    tel_w.l4_match_records = 11;
+    tel_w.l4_policy_view_no_match_records = 4;
+    tel_w.l4_no_match_records = 4;
+    product_policy_frame_flush_worker(g, 1U, &tel_w);
+    assert(pw1->skimg2_evals == 5 && pw1->skimg2_matches == 3 && pw1->skimg2_drops == 2 &&
+           pw1->skimg2_shadows == 1 && pw1->skimg2_plan_hits == 17 &&
+           pw1->policy_stage_evaluations == 22 && pw1->policy_l4_evaluations == 20 &&
+           pw1->policy_stage_pass_next == 19 && pw1->policy_stage_drops == 3 &&
+           pw1->l4_policy_view_match_records == 11 && pw1->l4_match_records == 11 &&
+           pw1->l4_policy_view_no_match_records == 4 && pw1->l4_no_match_records == 4);
+    assert(g->skimg2_evals == prev_g_evals && g->skimg2_plan_hits == prev_g_hits &&
+           g->l4_match_records == prev_g_l4m && g->l4_no_match_records == prev_g_l4nm);
+    /* Out-of-range worker index falls back to global graph counters. */
+    product_policy_frame_flush_worker(g, PRODUCT_GRAPH_WORKERS, &tel_w);
+    assert(g->skimg2_evals == prev_g_evals + 5 && g->skimg2_plan_hits == prev_g_hits + 17 &&
+           g->l4_match_records == prev_g_l4m + 11 && g->l4_no_match_records == prev_g_l4nm + 4);
+    memset(pw1, 0, sizeof(*pw1));
   }
 
   product_skimg2_slot_destroy(&g->skimg2_slot);

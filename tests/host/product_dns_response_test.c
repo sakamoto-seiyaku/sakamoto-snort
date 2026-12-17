@@ -614,6 +614,29 @@ static void connected_alias_uses_original_caller_and_current_policy(void)
   product_domains_destroy(domains);
 }
 
+static void start_zeroed_respects_touched_slots_high_water(void)
+{
+  static product_dns_owner_t zeroed;
+  memset(&zeroed, 0, sizeof(zeroed));
+  /* Seed sentinel in untouched tail slot 512 to prove start_zeroed/stop only clear touched prefix. */
+  zeroed.requests[512].token = UINT64_C(0xdeadbeef);
+  product_dns_owner_start_zeroed(&zeroed, 77);
+  assert(zeroed.generation == 77 && zeroed.accepting == 1 && zeroed.touched_slots == 0);
+  assert(zeroed.requests[512].token == UINT64_C(0xdeadbeef));
+  product_dns_context_t context = conversation(0);
+  product_dns_query_t q = original_query(&context);
+  product_dns_identity_t id = identity(2);
+  product_dns_policy_identity_t pol = { 77, 3, 123, 310 };
+  assert(product_dns_remember(&zeroed, &q, &id, 99, &pol) == PRODUCT_DNS_CORRELATED);
+  assert(zeroed.touched_slots == 1 && zeroed.requests[0].active == 1);
+  product_dns_owner_start_zeroed(&zeroed, 78);
+  assert(zeroed.generation == 78 && zeroed.touched_slots == 0 && zeroed.requests[0].active == 0);
+  assert(zeroed.requests[512].token == UINT64_C(0xdeadbeef));
+  zeroed.requests[512].token = 0;
+  product_dns_owner_stop(&zeroed);
+  assert(zeroed.touched_slots == 0 && !zeroed.accepting);
+}
+
 int main(void)
 {
   connected_alias_uses_original_caller_and_current_policy();
@@ -628,5 +651,6 @@ int main(void)
   class_any_question_keeps_its_actual_connected_cname();
   connected_chain_limits_cycles_duplicates_and_unrelated_data();
   malformed_truncated_and_mutated_answers_release_the_codec();
+  start_zeroed_respects_touched_slots_high_water();
   puts("UDP reply correlation and connected CNAME policy: PASS");
 }

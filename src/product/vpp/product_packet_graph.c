@@ -561,6 +561,7 @@ typedef struct
   u32 policy_writer_lock;
   u64 policy_packet_lock_acquisitions;
   u64 policy_publications;
+  u32 policy_workers_touched;
   product_policy_worker_t policy_workers[PRODUCT_GRAPH_WORKERS];
   product_dns_owner_status_t dns[PRODUCT_GRAPH_WORKERS];
   product_dns_owner_t dns_requests[PRODUCT_GRAPH_WORKERS];
@@ -4333,8 +4334,16 @@ product_packet_graph_flow_pools_reset (product_packet_graph_main_t *graph)
     return 0;
   product_packet_graph_flow_pools_abort (graph);
   /* Preserve monotonic graph-level policy/SKIMG002 totals across restarts before
-   * clearing per-worker cacheline state under worker barrier. */
-  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+   * clearing per-worker cacheline state under worker barrier. Touch only the
+   * active/previously-active worker prefix so untouched .bss pages stay unmapped. */
+  u32 active_workers = product_packet_graph_worker_count ();
+  if (active_workers > PRODUCT_GRAPH_WORKERS)
+    active_workers = PRODUCT_GRAPH_WORKERS;
+  u32 clear_workers = graph->policy_workers_touched > active_workers
+    ? graph->policy_workers_touched : active_workers;
+  if (clear_workers > PRODUCT_GRAPH_WORKERS)
+    clear_workers = PRODUCT_GRAPH_WORKERS;
+  for (u32 w = 0; w < clear_workers; ++w)
     {
       const product_policy_worker_t *pw = &graph->policy_workers[w];
       if (pw->skimg2_evals) clib_atomic_fetch_add_relax (&graph->skimg2_evals, pw->skimg2_evals);
@@ -4351,11 +4360,17 @@ product_packet_graph_flow_pools_reset (product_packet_graph_main_t *graph)
       if (pw->l4_policy_view_no_match_records) clib_atomic_fetch_add_relax (&graph->l4_policy_view_no_match_records, pw->l4_policy_view_no_match_records);
       if (pw->l4_no_match_records) clib_atomic_fetch_add_relax (&graph->l4_no_match_records, pw->l4_no_match_records);
     }
-  clib_memset (graph->policy_workers, 0, sizeof (graph->policy_workers));
-  clib_memset (graph->dns, 0, sizeof (graph->dns));
-  for (unsigned owner = 0; owner < product_packet_graph_worker_count (); ++owner)
+  if (clear_workers)
     {
-      product_dns_owner_start (&graph->dns_requests[owner], graph->generation);
+      clib_memset (graph->policy_workers, 0,
+                   (size_t) clear_workers * sizeof (graph->policy_workers[0]));
+      clib_memset (graph->dns, 0,
+                   (size_t) clear_workers * sizeof (graph->dns[0]));
+    }
+  graph->policy_workers_touched = active_workers;
+  for (unsigned owner = 0; owner < active_workers; ++owner)
+    {
+      product_dns_owner_start_zeroed (&graph->dns_requests[owner], graph->generation);
       product_dns_tcp_start (&graph->dns_tcp[owner], graph->generation);
       product_dns_assoc_close (graph->dns_assoc[owner]);
       graph->dns_assoc[owner] = product_dns_assoc_open ();   /* NULL only records no pairs */
@@ -4424,6 +4439,46 @@ product_packet_graph_flow_pools_reset (product_packet_graph_main_t *graph)
 failed:
   product_packet_graph_flow_pools_abort (graph);
   return 0;
+}
+
+void
+product_packet_graph_reclaim_idle_owner (vlib_main_t *vm)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  if (!vm || !vm->thread_index)
+    return;
+  u32 worker = vlib_get_worker_index (vm->thread_index);
+  if (worker >= graph->owner_count || worker >= PRODUCT_GRAPH_WORKERS)
+    return;
+  product_flow_runtime_t *pool = graph->flow_pools[worker];
+  if (!pool)
+    return;
+  u32 touched = product_flow_runtime_reclaim_idle (pool);
+  if (!touched)
+    return;
+  u32 cap = graph->flow_allocated_capacity;
+  if (touched > cap)
+    touched = cap;
+  if (!touched)
+    return;
+  if (graph->flow_scopes[worker] && graph->flow_scopes_bytes)
+    {
+      size_t scope_bytes =
+        product_graph_lazy_zero_round_bytes ((size_t) touched * sizeof (product_flow_scope_slot_t));
+      if (scope_bytes > graph->flow_scopes_bytes)
+        scope_bytes = graph->flow_scopes_bytes;
+      if (scope_bytes)
+        product_graph_lazy_zero_reset (graph->flow_scopes[worker], scope_bytes);
+    }
+  if (graph->flow_plans[worker] && graph->flow_plans_bytes)
+    {
+      size_t plan_bytes =
+        product_graph_lazy_zero_round_bytes ((size_t) touched * sizeof (product_flow_skimg2_plan_t));
+      if (plan_bytes > graph->flow_plans_bytes)
+        plan_bytes = graph->flow_plans_bytes;
+      if (plan_bytes)
+        product_graph_lazy_zero_reset (graph->flow_plans[worker], plan_bytes);
+    }
 }
 
 static void
@@ -5954,7 +6009,14 @@ product_packet_graph_l4_status (product_packet_graph_l4_status_t *status)
   status->match_records = clib_atomic_load_acq_n (&graph->l4_match_records);
   status->no_match_records =
     clib_atomic_load_acq_n (&graph->l4_no_match_records);
-  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+  u32 status_workers = graph->policy_workers_touched;
+  u32 active_workers = graph->owner_count
+    ? graph->owner_count : product_packet_graph_worker_count ();
+  if (active_workers > status_workers)
+    status_workers = active_workers;
+  if (status_workers > PRODUCT_GRAPH_WORKERS)
+    status_workers = PRODUCT_GRAPH_WORKERS;
+  for (u32 w = 0; w < status_workers; ++w)
     {
       status->match_records +=
         clib_atomic_load_relax_n (&graph->policy_workers[w].l4_match_records);
@@ -10303,7 +10365,14 @@ show_product_skimg2_cli (vlib_main_t *vm, unformat_input_t *input,
   u64 total_drops = clib_atomic_load_relax_n (&graph->skimg2_drops);
   u64 total_shadows = clib_atomic_load_relax_n (&graph->skimg2_shadows);
   u64 total_plan_hits = clib_atomic_load_relax_n (&graph->skimg2_plan_hits);
-  for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+  u32 cli_workers = graph->policy_workers_touched;
+  u32 active_workers = graph->owner_count
+    ? graph->owner_count : product_packet_graph_worker_count ();
+  if (active_workers > cli_workers)
+    cli_workers = active_workers;
+  if (cli_workers > PRODUCT_GRAPH_WORKERS)
+    cli_workers = PRODUCT_GRAPH_WORKERS;
+  for (u32 w = 0; w < cli_workers; ++w)
     {
       total_evals += clib_atomic_load_relax_n (&graph->policy_workers[w].skimg2_evals);
       total_matches += clib_atomic_load_relax_n (&graph->policy_workers[w].skimg2_matches);

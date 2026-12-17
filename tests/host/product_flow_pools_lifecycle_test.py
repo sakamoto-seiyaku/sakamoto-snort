@@ -120,7 +120,14 @@ typedef struct {
 typedef struct product_flow_runtime {
   u16 worker;
   u32 capacity;
+  u32 reclaim_touched;
 } product_flow_runtime_t;
+
+typedef struct {
+  u32 thread_index;
+} vlib_main_t;
+
+static u32 vlib_get_worker_index (u32 thread_index) { return thread_index - 1U; }
 
 typedef struct {
   u8 accepting;
@@ -156,6 +163,7 @@ typedef struct {
   u64 flow_flush_count;
   u64 policy_packet_lock_acquisitions;
   u64 policy_publications;
+  u32 policy_workers_touched;
   u64 skimg2_evals, skimg2_matches, skimg2_drops, skimg2_shadows, skimg2_plan_hits;
   u64 policy_stage_evaluations, policy_l4_evaluations, policy_stage_pass_next, policy_stage_drops;
   u64 l4_policy_view_match_records, l4_match_records, l4_policy_view_no_match_records, l4_no_match_records;
@@ -173,6 +181,8 @@ typedef struct {
   product_flow_http_snapshot_t *http_txn_scratch[PRODUCT_GRAPH_WORKERS];
   product_dns_assoc_t *dns_assoc[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
+
+static product_packet_graph_main_t product_packet_graph_main;
 
 static u32 g_worker_count = 2;
 static int g_fail_create_worker = -1;
@@ -243,7 +253,14 @@ static int product_flow_runtime_flush (product_flow_runtime_t *p)
   g_runtime_flushes++;
   return PRODUCT_FLOW_ENTRY_STATUS_OK;
 }
-static void product_dns_owner_start (product_dns_owner_t *o, u32 gen)
+static u32 product_flow_runtime_reclaim_idle (product_flow_runtime_t *p)
+{
+  if (!p) return 0U;
+  u32 t = p->reclaim_touched;
+  p->reclaim_touched = 0U;
+  return t;
+}
+static void product_dns_owner_start_zeroed (product_dns_owner_t *o, u32 gen)
 { (void)gen; o->accepting = 1; o->active_count = 0; }
 static void product_dns_owner_stop (product_dns_owner_t *o)
 { o->accepting = 0; o->active_count = 0; g_dns_stops++; }
@@ -303,17 +320,25 @@ int main (void)
   g.flow_capacity = 16;
   product_skimg2_handle_t h = { .dummy = 1 };
   g.skimg2_slot.current = &h;
-  /* Seed per-worker counters before reset to verify rollup + clear + idempotency. */
+  /* Seed per-worker counters before reset to verify rollup + clear + idempotency,
+   * and sentinel beyond active workers (index 4) to prove untouched tail is not dirtied. */
   g.policy_workers[0].skimg2_evals = 11;
   g.policy_workers[1].skimg2_evals = 19;
   g.policy_workers[0].skimg2_plan_hits = 100;
   g.policy_workers[1].l4_match_records = 7;
   g.policy_workers[1].l4_no_match_records = 3;
+  g.policy_workers[4].skimg2_evals = 777;
+  g.dns[4] = 888;
   assert(product_packet_graph_flow_pools_reset(&g) == 1);
+  assert(g.policy_workers_touched == 2);
   assert(g.skimg2_evals == 30 && g.skimg2_plan_hits == 100 &&
          g.l4_match_records == 7 && g.l4_no_match_records == 3);
   assert(g.policy_workers[0].skimg2_evals == 0 && g.policy_workers[1].skimg2_evals == 0 &&
          g.policy_workers[0].skimg2_plan_hits == 0 && g.policy_workers[1].l4_match_records == 0);
+  /* Untouched tail beyond active/previously-active workers must remain undisturbed. */
+  assert(g.policy_workers[4].skimg2_evals == 777 && g.dns[4] == 888);
+  g.policy_workers[4].skimg2_evals = 0;
+  g.dns[4] = 0;
   /* Subsequent reset with empty worker slots must be idempotent (no double count). */
   assert(product_packet_graph_flow_pools_reset(&g) == 1);
   assert(g.skimg2_evals == 30 && g.skimg2_plan_hits == 100 &&
@@ -373,6 +398,21 @@ int main (void)
     assert(g.http_txn_scratch[w] == NULL);
     assert(g.dns_assoc[w] == NULL);
   }
+  /* 6. Cut 11c: owner-local idle reclamation zeroes dirty flow_scopes & flow_plans prefix */
+  {
+    product_packet_graph_main = g;
+    product_packet_graph_main.flow_scopes[0][1].incarnation = 55;
+    product_packet_graph_main.flow_plans[0][1].incarnation = 55;
+    product_packet_graph_main.flow_pools[0]->reclaim_touched = 2;
+    vlib_main_t vm0 = { .thread_index = 1 };
+    vlib_main_t vm_main = { .thread_index = 0 };
+    product_packet_graph_reclaim_idle_owner(&vm_main);
+    assert(product_packet_graph_main.flow_scopes[0][1].incarnation == 55);
+    product_packet_graph_reclaim_idle_owner(&vm0);
+    assert(product_packet_graph_main.flow_scopes[0][1].incarnation == 0);
+    assert(product_packet_graph_main.flow_plans[0][1].incarnation == 0);
+    memset(&product_packet_graph_main, 0, sizeof(product_packet_graph_main));
+  }
   /* Flush and final abort clean up remaining 2 workers cleanly */
   u32 flushes_before = g_runtime_flushes;
   product_packet_graph_flow_pools_flush(&g);
@@ -393,6 +433,7 @@ def main() -> int:
         ("product_graph_lazy_zero_reset", "static void"),
         ("product_graph_lazy_zero_free", "static void"),
         ("product_packet_graph_flow_pools_reset", "static int"),
+        ("product_packet_graph_reclaim_idle_owner", "void"),
         ("product_packet_graph_skimg2_release_all_bindings", "static void"),
         ("product_packet_graph_flow_pools_abort", "static void"),
         ("product_packet_graph_flow_pools_flush", "static void"),

@@ -127,6 +127,7 @@ static inline void activate_request (product_dns_owner_t *owner, unsigned i)
   request->active = 1;
   owner->active_bitmap[i / 64U] |= UINT64_C(1) << (i % 64U);
   ++owner->active_count;
+  if (i + 1U > owner->touched_slots) owner->touched_slots = i + 1U;
   if (owner->high_water < owner->active_count) owner->high_water = owner->active_count;
   if (!owner->min_deadline_valid || request->deadline < owner->min_request_deadline)
     {
@@ -175,12 +176,41 @@ void product_dns_owner_start (product_dns_owner_t *owner, uint64_t generation)
   owner->accepting = generation != 0;
 }
 
+void product_dns_owner_start_zeroed (product_dns_owner_t *owner, uint64_t generation)
+{
+  if (!owner) return;
+  unsigned clear_n = owner->touched_slots > PRODUCT_DNS_REQUESTS
+    ? PRODUCT_DNS_REQUESTS : owner->touched_slots;
+  if (clear_n)
+    memset (owner->requests, 0, (size_t) clear_n * sizeof (owner->requests[0]));
+  owner->generation = generation;
+  owner->overflow_until = 0;
+  owner->next_request_seq = 0;
+  owner->expired = 0;
+  owner->capacity = 0;
+  owner->retransmits = 0;
+  owner->ambiguous = 0;
+  owner->matched = 0;
+  owner->unmatched = 0;
+  owner->high_water = 0;
+  owner->accepting = generation != 0;
+  owner->min_deadline_valid = 0;
+  owner->min_request_deadline = 0;
+  owner->active_count = 0;
+  owner->touched_slots = 0;
+  memset (owner->active_bitmap, 0, sizeof (owner->active_bitmap));
+}
+
 void product_dns_owner_stop (product_dns_owner_t *owner)
 {
   if (!owner) return;
-  memset (owner->requests, 0, sizeof (owner->requests));
+  unsigned clear_n = owner->touched_slots > PRODUCT_DNS_REQUESTS
+    ? PRODUCT_DNS_REQUESTS : owner->touched_slots;
+  if (clear_n)
+    memset (owner->requests, 0, (size_t) clear_n * sizeof (owner->requests[0]));
   memset (owner->active_bitmap, 0, sizeof (owner->active_bitmap));
   owner->active_count = 0;
+  owner->touched_slots = 0;
   owner->min_request_deadline = 0;
   owner->min_deadline_valid = 0;
   owner->accepting = 0;

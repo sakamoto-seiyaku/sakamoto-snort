@@ -315,5 +315,7 @@ void product_packet_graph_dns_request_transport(vlib_main_t *, uint64_t generati
   uint32_t context, int context_known);
 void product_packet_graph_dns_transport_bound(vlib_main_t *, uint64_t generation,
   uint64_t session, uint64_t epoch, uint32_t context, int context_known);
+/* Owner-local idle reclamation of per-owner flow runtime, scope, and plan pages. */
+void product_packet_graph_reclaim_idle_owner (vlib_main_t *vm);
 
 #endif

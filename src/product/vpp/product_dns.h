@@ -85,13 +85,12 @@ typedef struct {
   uint64_t generation, overflow_until, next_request_seq;
   uint64_t expired, capacity, retransmits, ambiguous, matched, unmatched;
   uint32_t high_water;
-  uint8_t accepting;
+  uint8_t accepting, min_deadline_valid;
   product_dns_request_t requests[PRODUCT_DNS_REQUESTS];
   /* Includes replied, ambiguous and generated-return tombstones. The minimum
    * is valid exactly while nonempty; overflow_until is a separate timer. */
   uint64_t min_request_deadline;
-  uint32_t active_count;
-  uint8_t min_deadline_valid;
+  uint32_t active_count, touched_slots;
   uint64_t active_bitmap[PRODUCT_DNS_REQUESTS / 64U];
 } product_dns_owner_t;
 _Static_assert(PRODUCT_DNS_REQUESTS % 64U == 0, "DNS bitmap covers whole words");
@@ -147,6 +146,9 @@ _Static_assert(sizeof(product_dns_owner_t) + sizeof(product_dns_response_t) +
  * permission survives the call; completed/ambiguous IDs remain tombstones for
  * the finite request window. Caller evidence is never enriched retrospectively. */
 void product_dns_owner_start (product_dns_owner_t *, uint64_t generation);
+/* Start an owner residing in zero-initialized storage (e.g. static .bss or a
+ * previously started owner) without faulting untouched requests[] tail pages. */
+void product_dns_owner_start_zeroed (product_dns_owner_t *, uint64_t generation);
 void product_dns_owner_stop (product_dns_owner_t *);
 /* A raw generated return loses native provenance on kernel recapture. Keep an
  * anonymous, finite UDP tombstone so exact later tuple/Question reuse cannot

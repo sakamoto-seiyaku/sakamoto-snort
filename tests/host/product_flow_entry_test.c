@@ -1187,6 +1187,8 @@ int main(void) {
               .packet_bytes = hf.packet_length, .timestamp = 99000
             };
             assert(product_flow_entry_observe(mpool, &ha, &hp, 0, &ro) == 0 && ro.created);
+            /* Active flow prevents idle arena reclaim. */
+            assert(product_flow_runtime_reclaim_idle(mpool) == 0U);
             assert(product_flow_entry_identify(mpool, ro.slot, 91, ro.entry->incarnation,
                                                &hf, (const uint8_t *)http_req,
                                                sizeof(http_req) - 1U) == 0);
@@ -1195,6 +1197,9 @@ int main(void) {
             assert(ro.entry->http_state != NULL && ro.entry->http_state->has_current);
             assert(product_flow_runtime_release_end(mpool, ro.slot, 91, ro.entry->incarnation,
                                                     PRODUCT_FLOW_END_CLOSED) == 0);
+            /* Once active_entries == 0, reclaim returns >= 40 touched slots and then resets to 0. */
+            assert(product_flow_runtime_reclaim_idle(mpool) >= 40U);
+            assert(product_flow_runtime_reclaim_idle(mpool) == 0U);
           }
           assert(product_flow_runtime_flush(mpool) == 0);
         }
