@@ -43,7 +43,20 @@
      /* Callback rejection is one output-submission result. lwIP retains its
       * segment for retry; later VPP Policy DROP is not even reported here. */
      if (self->pcb && res != -2 &&
-@@ -355,8 +373,17 @@
+@@ -332,6 +350,12 @@
+     (void)err;
+
+     if (p) {
++        while (p->len == 0 && p->next) {
++            struct pbuf *next = p->next;
++            p->next = NULL;
++            pbuf_free (p);
++            p = next;
++        }
+         if (!self->queue) {
+             self->queue = p;
+         } else {
+@@ -355,8 +379,17 @@
  {
      HevSocks5SessionTCP *self = arg;
      HevTask *task = self->data.task;
@@ -60,6 +73,6 @@
 +    }
 +    if (ring_part)
 +        hev_ring_buffer_read_release (self->buffer, ring_part);
- 
+
      if (self->direct && task && task->state == HEV_TASK_WAITING &&
          !self->queue && !self->pcb_eof && !self->direct_rx_eof &&

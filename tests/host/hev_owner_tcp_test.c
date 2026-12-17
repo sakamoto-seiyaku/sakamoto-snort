@@ -2637,6 +2637,10 @@ static void tcp_zerocopy_paths(int family)
     else usleep(500);
   }
   assert(up_sent == up_total && peer_got == up_total && !memcmp(up_buf, peer_rx, up_total));
+  {
+    hev_owner_snapshot_t post_up = hev_owner_snapshot(z->f.owner);
+    assert(post_up.ram_allocations == post_up.ram_frees && post_up.vpp_rx_borrowed == 0);
+  }
   z->f.send_seq = seq;
 
   /* Phase 3: Download 64 KiB via Return TCP Zero-Copy with simulated in-flight
