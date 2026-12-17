@@ -130,6 +130,8 @@ typedef struct {
   uint32_t udp_segment, reactor_hint;
   /* Lazy per-owner shared pre-protected TCP socket pool cap across AF_INET/AF_INET6 (0 disables, <=16). */
   uint32_t tcp_socket_pool_size;
+  /* Optional upstream Direct TCP SO_RCVBUF cap in bytes (0 leaves kernel autotuning; >=16384 applies). */
+  uint32_t tcp_rcvbuf_bytes;
   /* Optional owner-lifetime publication slot; readers use atomic loads. */
   uint32_t *pressure_active;
   hev_owner_return_available_fn return_available;
@@ -237,6 +239,7 @@ typedef struct {
   uint64_t tcp_pool_hits, tcp_pool_misses, tcp_pool_refills;
   uint64_t tcp_pool_expired, tcp_pool_invalidated;
   uint32_t tcp_pool_cap, tcp_pool_ready, tcp_pool_pending;
+  uint32_t tcp_rcvbuf_bytes;
   uint64_t direct_auth_hits, direct_auth_fallbacks;
   uint64_t direct_underlay_epoch;
   uint32_t direct_auth_mode, direct_auth_latched_fallback;

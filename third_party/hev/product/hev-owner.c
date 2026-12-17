@@ -788,6 +788,16 @@ static void tcp_pool_invalidate_family_ready(hev_owner_t *owner, int family)
   pool->refill_backoff_until_ms = owner_now_ms(owner) + HEV_OWNER_POOL_BACKOFF_MS;
 }
 
+static inline void configure_tcp_socket(const hev_owner_t *owner, int fd)
+{
+  int one = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  if (owner->config.tcp_rcvbuf_bytes >= 16384U) {
+    int bytes = (int)owner->config.tcp_rcvbuf_bytes;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes));
+  }
+}
+
 static void tcp_pool_refill(hev_owner_t *owner, int family)
 {
   if (!owner->tcp_pool_cap || !owner->stats.running ||
@@ -821,8 +831,7 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
         pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
         break;
       }
-      int one = 1;
-      (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      configure_tcp_socket(owner, fd);
       if (owner->pool_serial >= HEV_OWNER_SESSION_SERIAL_MAX) owner->pool_serial = 0;
       batch_ids[batch_n] = HEV_OWNER_POOL_SESSION_BIT | (++owner->pool_serial);
       batch_fds[batch_n] = fd;
@@ -832,10 +841,12 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
     if (!batch_n) return;
     if (owner->config.broker_batch(owner->config.opaque, owner->config.generation,
                                    batch_ids, batch_fds, batch_n)) {
+      owner->step_now_ns = 0;
       for (unsigned k = 0; k < batch_n; ++k) close(batch_fds[k]);
       pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
       return;
     }
+    owner->step_now_ns = 0;
     for (unsigned k = 0; k < batch_n; ++k) {
       tcp_pool_slot_t *slot = &pool->slots[batch_slots[k]];
       ++owner->stats.sockets_created;
@@ -867,15 +878,16 @@ static void tcp_pool_refill(hev_owner_t *owner, int family)
       pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
       break;
     }
-    int one = 1;
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    configure_tcp_socket(owner, fd);
     if (owner->pool_serial >= HEV_OWNER_SESSION_SERIAL_MAX) owner->pool_serial = 0;
     uint64_t pool_id = HEV_OWNER_POOL_SESSION_BIT | (++owner->pool_serial);
     if (owner->config.broker(owner->config.opaque, owner->config.generation, pool_id, fd)) {
+      owner->step_now_ns = 0;
       close(fd);
       pool->refill_backoff_until_ms = now + HEV_OWNER_POOL_BACKOFF_MS;
       break;
     }
+    owner->step_now_ns = 0;
     ++owner->stats.sockets_created;
     if (++owner->stats.sockets > owner->stats.socket_peak)
       owner->stats.socket_peak = owner->stats.sockets;
@@ -938,10 +950,8 @@ static int create_socket(owner_session_t *session, int family, int type)
       ? HEV_OWNER_FAULT_SOCKET_CAPACITY : HEV_OWNER_FAULT_SOCKET_CREATE, session->id, error);
     return -1;
   }
-  if (type == SOCK_STREAM) {
-    int one = 1;
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  }
+  if (type == SOCK_STREAM)
+    configure_tcp_socket(owner, fd);
   ++owner->stats.sockets_created;
   if (++owner->stats.sockets > owner->stats.socket_peak)
     owner->stats.socket_peak = owner->stats.sockets;
@@ -1192,6 +1202,7 @@ udp_acquire_socket:
     trace(owner, "socket_created", session->id, transport, 0, transport->base.fd, 0);
     if (owner->config.broker(owner->config.opaque, owner->config.generation,
                              session->id, transport->base.fd)) {
+      owner->step_now_ns = 0;
       failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
       goto finished;
     }
@@ -1926,6 +1937,7 @@ acquire_socket:
       trace(owner, "socket_created", session->id, transport, 0, socket_owner->fd, 6);
       if (owner->config.broker(owner->config.opaque, owner->config.generation,
                               session->id, socket_owner->fd)) {
+        owner->step_now_ns = 0;
         failure(owner, HEV_OWNER_FAULT_BROKER_SUBMIT, session->id, 0);
         goto finished;
       }
@@ -2242,7 +2254,7 @@ acquire_socket:
     uint64_t ready = session->task->diagnostic_ready_ns;
     --owner->ready[reason];
     owner->ready_started[reason] -= ready;
-    uint64_t resume_now = now_ns();
+    uint64_t resume_now = owner_refresh_now_ns(owner);
     if (resume_now < ready) resume_now = ready;
     uint64_t delay = resume_now - ready;
     owner->stats.tcp_ready_ns[reason] += delay;
@@ -3039,6 +3051,7 @@ int hev_owner_destroy(hev_owner_t *owner)
 static hev_owner_snapshot_t snapshot_collect(const hev_owner_t *owner)
 {
   hev_owner_snapshot_t result = owner->stats;
+  result.tcp_rcvbuf_bytes = owner->config.tcp_rcvbuf_bytes;
   uint64_t now = now_ns();
   for (unsigned i = 0; i < 7; ++i) {
     result.tcp_wait_ns[i] += now * owner->waiting[i] - owner->wait_started[i];

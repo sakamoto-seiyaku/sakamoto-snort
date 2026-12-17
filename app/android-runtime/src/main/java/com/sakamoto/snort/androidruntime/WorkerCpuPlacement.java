@@ -1,6 +1,10 @@
 package com.sakamoto.snort.androidruntime;
 
+import java.io.BufferedReader;
+import java.io.FileReader;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -124,5 +128,183 @@ public final class WorkerCpuPlacement {
 
     public int cpuId(int owner) {
         return orderedCpuIds[owner];
+    }
+
+    /**
+     * Cross-SoC deterministic startup placement recommendation derived solely
+     * from the caller's allowed CPU set and per-CPU capacity/max-frequency.
+     * Never mutates DEFAULT; callers may opt into it when no explicit override
+     * is configured.
+     */
+    public static final class Recommendation {
+        public final WorkerCpuPlacement owners;
+        public final Integer tunIoCpuId;
+        public final String topologyClass;
+
+        public Recommendation(WorkerCpuPlacement owners, Integer tunIoCpuId, String topologyClass) {
+            this.owners = owners;
+            this.tunIoCpuId = tunIoCpuId;
+            this.topologyClass = topologyClass;
+        }
+    }
+
+    /** Parse a Linux cpulist string such as "0-5" or "0-3,6-7" into sorted unique CPU IDs. */
+    public static int[] parseCpuList(String text) {
+        if (text == null) return new int[0];
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) return new int[0];
+        boolean[] seen = new boolean[1024];
+        int count = 0;
+        for (String part : trimmed.split(",")) {
+            String token = part.trim();
+            if (token.isEmpty()) return new int[0];
+            int dash = token.indexOf('-');
+            int start;
+            int end;
+            try {
+                if (dash < 0) {
+                    start = Integer.parseInt(token);
+                    end = start;
+                } else {
+                    if (token.indexOf('-', dash + 1) >= 0) return new int[0];
+                    start = Integer.parseInt(token.substring(0, dash).trim());
+                    end = Integer.parseInt(token.substring(dash + 1).trim());
+                }
+            } catch (NumberFormatException ignored) {
+                return new int[0];
+            }
+            if (start < 0 || end < start || end >= 1024) return new int[0];
+            for (int cpu = start; cpu <= end; cpu++) {
+                if (!seen[cpu]) {
+                    seen[cpu] = true;
+                    count++;
+                }
+            }
+        }
+        int[] out = new int[count];
+        int pos = 0;
+        for (int cpu = 0; cpu < 1024; cpu++) {
+            if (seen[cpu]) out[pos++] = cpu;
+        }
+        return out;
+    }
+
+    /**
+     * Recommend an ordered startup placement for the given allowed CPU set and
+     * per-CPU capacities (indexed by CPU ID; null or non-positive entries are
+     * treated as uniform). Always reserves CPU 0 for main-core 0 and never
+     * selects any CPU outside allowedCpus.
+     */
+    public static Recommendation recommend(int[] allowedCpus, int[] capacities, boolean vpnMode) {
+        if (allowedCpus == null || allowedCpus.length == 0) return null;
+        boolean[] seen = new boolean[1024];
+        List<Integer> pool = new ArrayList<>();
+        for (int cpu : allowedCpus) {
+            if (cpu <= 0 || cpu >= 1024 || seen[cpu]) continue;
+            seen[cpu] = true;
+            pool.add(cpu);
+        }
+        int minRequired = vpnMode ? 2 : 1;
+        if (pool.size() < minRequired) return null;
+
+        int[] cap = new int[1024];
+        int minCap = Integer.MAX_VALUE;
+        int maxCap = 0;
+        for (int cpu : pool) {
+            int c = (capacities != null && cpu < capacities.length && capacities[cpu] > 0)
+                    ? capacities[cpu] : 1024;
+            cap[cpu] = c;
+            if (c < minCap) minCap = c;
+            if (c > maxCap) maxCap = c;
+        }
+
+        Integer tunIo = null;
+        if (vpnMode) {
+            // Reserve the highest-capacity allowed non-zero CPU (tie-break: highest CPU ID)
+            // for the dedicated TUN I/O worker so it does not starve on a LITTLE core.
+            int bestIdx = 0;
+            for (int i = 1; i < pool.size(); i++) {
+                int c = cap[pool.get(i)];
+                int bc = cap[pool.get(bestIdx)];
+                if (c > bc || (c == bc && pool.get(i) > pool.get(bestIdx))) {
+                    bestIdx = i;
+                }
+            }
+            tunIo = pool.remove(bestIdx);
+        }
+
+        int maxOwners = vpnMode ? 4 : 2;
+        if (pool.size() > maxOwners) {
+            // Select the highest-capacity remaining CPUs (tie-break: lower CPU ID).
+            pool.sort((a, b) -> {
+                int cmp = Integer.compare(cap[b], cap[a]);
+                return cmp != 0 ? cmp : Integer.compare(a, b);
+            });
+            pool = new ArrayList<>(pool.subList(0, maxOwners));
+        }
+        // Emit selected owner CPUs in deterministic ascending CPU ID order.
+        pool.sort(Integer::compareTo);
+        int[] ordered = new int[pool.size()];
+        for (int i = 0; i < pool.size(); i++) ordered[i] = pool.get(i);
+
+        String cls;
+        if (ordered.length <= 1) {
+            cls = "single_or_minimal";
+        } else if (minCap == maxCap) {
+            cls = "uniform";
+        } else if (maxCap >= minCap * 2) {
+            cls = "big_little_multi";
+        } else {
+            cls = "all_big_or_dual_cluster";
+        }
+        return new Recommendation(new WorkerCpuPlacement(ordered), tunIo, cls);
+    }
+
+    private static int readPositiveIntFile(String path) {
+        try (BufferedReader reader = new BufferedReader(new FileReader(path))) {
+            String line = reader.readLine();
+            if (line == null) return 0;
+            int value = Integer.parseInt(line.trim());
+            return Math.max(value, 0);
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    /** Probe /proc/self/status Cpus_allowed_list and sysfs cpu_capacity/max_freq. */
+    public static Recommendation recommendForCurrentProcess(boolean vpnMode) {
+        String allowedList = null;
+        try (BufferedReader reader = new BufferedReader(new FileReader("/proc/self/status"))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("Cpus_allowed_list:")) {
+                    allowedList = line.substring("Cpus_allowed_list:".length()).trim();
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+        int[] allowed = parseCpuList(allowedList);
+        if (allowed.length == 0) return null;
+        int maxCpu = allowed[allowed.length - 1];
+        int[] caps = new int[maxCpu + 1];
+        boolean allHaveCap = true;
+        for (int cpu : allowed) {
+            int c = readPositiveIntFile("/sys/devices/system/cpu/cpu" + cpu + "/cpu_capacity");
+            if (c <= 0) allHaveCap = false;
+            caps[cpu] = c;
+        }
+        if (!allHaveCap) {
+            boolean allHaveFreq = true;
+            for (int cpu : allowed) {
+                int f = readPositiveIntFile(
+                        "/sys/devices/system/cpu/cpu" + cpu + "/cpufreq/cpuinfo_max_freq");
+                if (f <= 0) allHaveFreq = false;
+                caps[cpu] = f;
+            }
+            if (!allHaveFreq) caps = null;
+        }
+        return recommend(allowed, caps, vpnMode);
     }
 }

@@ -1522,6 +1522,8 @@ typedef struct {
   unsigned batch_calls;
   unsigned total_requests;
   unsigned nodelay_checked;
+  uint32_t expected_rcvbuf_bytes;
+  unsigned rcvbuf_checked;
   unsigned outputs;
   unsigned syn_acks;
   unsigned syn_ack_with_ctx;
@@ -1541,6 +1543,16 @@ static int pool_broker(void *opaque, uint64_t generation, uint64_t session, int 
     socklen_t optlen = sizeof(nodelay);
     assert(!getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, &optlen) && nodelay == 1);
     ++pf->nodelay_checked;
+    if (pf->expected_rcvbuf_bytes >= 16384U) {
+      int rcvbuf = 0;
+      optlen = sizeof(rcvbuf);
+      assert(!getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &optlen));
+      /* Linux doubles SO_RCVBUF internally; verify within [want, 2*want+64KiB]
+       * (also allowing kernel rmem_max clamp on restricted hosts). */
+      assert((uint32_t)rcvbuf >= 32768U &&
+             (uint32_t)rcvbuf <= pf->expected_rcvbuf_bytes * 2U + 65536U);
+      ++pf->rcvbuf_checked;
+    }
   }
   ++pf->total_requests;
   if (session & (UINT64_C(1) << 62)) {
@@ -2309,6 +2321,64 @@ static void einprogress_reactor_connect_paths(void)
   printf("TCP4 Cut9a-fix2 EINPROGRESS reactor connect (refused + live completion) PASS\n");
 }
 
+/* Verify upstream Direct TCP SO_RCVBUF cap applies cleanly to create_socket(),
+ * single-refill pooled sockets, and batch-refill pooled sockets, while 0 leaves
+ * kernel autotuning untouched. */
+static void tcp_rcvbuf_cap_applied(void)
+{
+  uint16_t port = 0;
+  int server = endpoint(4, &port);
+  for (int mode = 0; mode < 3; ++mode) {
+    /* mode 0: create_socket() (pool=0, want=256 KiB)
+     * mode 1: pooled single broker (pool=4, batch=NULL, want=128 KiB)
+     * mode 2: pooled batch broker (pool=4, batch=on, want=128 KiB) */
+    uint32_t want = mode == 0 ? 262144U : 131072U;
+    pool_fixture_t pf = {
+      .generation = 27300U + (uint64_t)mode,
+      .epoch = 10, .context = 7, .family = 4, .port = port,
+      .expected_rcvbuf_bytes = want,
+    };
+    hev_owner_config_t cfg = {
+      .generation = pf.generation, .owner_index = 0,
+      .max_sessions = 16, .max_sockets = 64,
+      .max_input_packets = 64, .max_pbufs = 128,
+      .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+      .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 5000,
+      .tcp_socket_pool_size = mode == 0 ? 0U : 4U,
+      .tcp_rcvbuf_bytes = want,
+      .opaque = &pf, .output = pool_output, .broker = pool_broker,
+      .broker_batch = mode == 2 ? pool_broker_batch : NULL,
+    };
+    pf.owner = hev_owner_create(&cfg);
+    assert(pf.owner);
+    hev_owner_binding_t binding = { pf.epoch, pf.context, 1 };
+    pool_inject_tcp(&pf, 53100U + (uint16_t)mode, port, 2, 100000U, 0);
+    for (int i = 0; i < 60 && !pf.direct_count; ++i)
+      (void)hev_owner_step(pf.owner, 16, 10000);
+    assert(pf.direct_count == 1 && pf.rcvbuf_checked >= 1);
+    assert(!hev_owner_broker_complete(pf.owner, pf.generation, pf.direct_sessions[0], 1, &binding));
+    for (int i = 0; i < 60 && (mode > 0 && !pf.pool_count); ++i)
+      (void)hev_owner_step(pf.owner, 16, 10000);
+    if (mode > 0) {
+      assert(pf.pool_count >= 1);
+      assert(pf.rcvbuf_checked == pf.total_requests);
+      if (mode == 2) assert(pf.batch_calls >= 1);
+      for (unsigned k = 0; k < pf.pool_count; ++k)
+        assert(!hev_owner_broker_complete(pf.owner, pf.generation, pf.pool_sessions[k], 1, &binding));
+      (void)hev_owner_step(pf.owner, 16, 10000);
+    }
+    hev_owner_snapshot_t s = hev_owner_snapshot(pf.owner);
+    assert(s.tcp_rcvbuf_bytes == want);
+    if (mode > 0) assert(s.tcp_pool_ready >= 1);
+    hev_owner_quiesce(pf.owner);
+    for (int i = 0; i < 200 && !hev_owner_step(pf.owner, 16, 10000).stopped; ++i)
+      usleep(1000);
+    assert(!hev_owner_destroy(pf.owner));
+  }
+  close(server);
+  printf("TCP4 Cut9b SO_RCVBUF cap (direct + pooled single + pooled batch) PASS\n");
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2628,6 +2698,7 @@ int main(int argc, char **argv)
     pure_ack_and_short_eof_coalesce(6);
     step_clock_refresh_on_sleep_expiry();
     einprogress_reactor_connect_paths();
+    tcp_rcvbuf_cap_applied();
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :

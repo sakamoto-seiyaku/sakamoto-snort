@@ -130,6 +130,7 @@ product_vpn_flow_stack_t *product_vpn_flow_stack_create(
     .tcp_tiered_ring = config->tcp_tiered_ring, .direct_connect = config->direct_connect,
     .udp_segment = config->udp_segment, .reactor_hint = config->reactor_hint,
     .tcp_socket_pool_size = config->tcp_socket_pool_size,
+    .tcp_rcvbuf_bytes = config->tcp_rcvbuf_bytes,
     .pressure_active = config->pressure_active,
     .max_pbufs = config->max_pbufs, .max_packet_bytes = config->max_packet_bytes,
     .task_stack_bytes = config->task_stack_bytes,
@@ -304,6 +305,7 @@ static product_vpn_flow_stack_snapshot_t snapshot_from_hev(
   COPY(tcp_pool_hits); COPY(tcp_pool_misses); COPY(tcp_pool_refills);
   COPY(tcp_pool_expired); COPY(tcp_pool_invalidated);
   COPY(tcp_pool_cap); COPY(tcp_pool_ready); COPY(tcp_pool_pending);
+  COPY(tcp_rcvbuf_bytes);
   COPY(direct_auth_hits); COPY(direct_auth_fallbacks);
   COPY(direct_underlay_epoch);
   COPY(direct_auth_mode); COPY(direct_auth_latched_fallback);

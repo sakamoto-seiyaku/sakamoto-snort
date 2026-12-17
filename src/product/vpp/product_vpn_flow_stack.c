@@ -416,6 +416,7 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
   const char *segment = getenv("SAKAMOTO_PRODUCT_VPN_UDP_SEGMENT");
   const char *reactor_hint = getenv("SAKAMOTO_PRODUCT_VPN_REACTOR_HINT");
   const char *tcp_pool = getenv("SAKAMOTO_PRODUCT_VPN_TCP_SOCKET_POOL");
+  const char *tcp_rcvbuf = getenv("SAKAMOTO_PRODUCT_VPN_TCP_RCVBUF_BYTES");
   if (tiered && strcmp(tiered, "0") && strcmp(tiered, "1")) return 0;
   if (direct && strcmp(direct, "0") && strcmp(direct, "1")) return 0;
   if (direct_auth && strcmp(direct_auth, "0") && strcmp(direct_auth, "1")) return 0;
@@ -441,11 +442,28 @@ int product_vpn_flow_stack_driver_start(vlib_main_t *vm, uint64_t generation)
       if (pool_cap > budget) pool_cap = (u32)budget;
     }
   }
+  /* Cap upstream Direct TCP SO_RCVBUF at 256 KiB (Linux doubles to 512 KiB
+   * sk_rcvbuf = 2x the 256 KiB Direct TCP ring). Prevents 64+ concurrent
+   * upstream sockets from autotuning to 2-8 MiB each and triggering Android
+   * tcp_mem pruning/SACK reneging storms, while keeping 3.5+ Gbps single-flow
+   * loopback & >100 Mbps 40 ms WAN headroom. 0 disables; valid [16384..4194304]. */
+  u32 rcvbuf_bytes = 262144U;
+  if (tcp_rcvbuf) {
+    char *end = NULL;
+    if (*tcp_rcvbuf < '0' || *tcp_rcvbuf > '9') return 0;
+    errno = 0;
+    unsigned long parsed = strtoul(tcp_rcvbuf, &end, 10);
+    if (errno || !end || *end != '\0' || parsed > 4194304UL ||
+        (parsed != 0UL && parsed < 16384UL))
+      return 0;
+    rcvbuf_bytes = (u32)parsed;
+  }
   limits.tcp_tiered_ring = !tiered || *tiered == '1';
   limits.direct_connect = !direct || *direct == '1';
   limits.udp_segment = !segment || *segment == '1';
   limits.reactor_hint = !reactor_hint || *reactor_hint == '1';
   limits.tcp_socket_pool_size = pool_cap;
+  limits.tcp_rcvbuf_bytes = rcvbuf_bytes;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   /* Validation may reduce real startup limits, never resize live storage or
    * enlarge the development baseline. Owners retain independent quotas. */
@@ -1159,11 +1177,11 @@ static clib_error_t *status(vlib_main_t *vm, unformat_input_t *input,
     (unsigned long long)s->udp_fast_bulk_drains);
   vlib_cli_output(vm, "flow_stack.tcp_close owner=%u tcp_fin_wait_1=%u tcp_fin_wait_2=%u tcp_close_wait=%u",
     index, s->tcp_fin_wait_1, s->tcp_fin_wait_2, s->tcp_close_wait);
-  vlib_cli_output(vm, "flow_stack.tcp_pool owner=%u cap=%u ready=%u pending=%u hits=%llu misses=%llu refills=%llu expired=%llu invalidated=%llu",
+  vlib_cli_output(vm, "flow_stack.tcp_pool owner=%u cap=%u ready=%u pending=%u hits=%llu misses=%llu refills=%llu expired=%llu invalidated=%llu tcp_rcvbuf=%u",
     index, s->tcp_pool_cap, s->tcp_pool_ready, s->tcp_pool_pending,
     (unsigned long long)s->tcp_pool_hits, (unsigned long long)s->tcp_pool_misses,
     (unsigned long long)s->tcp_pool_refills, (unsigned long long)s->tcp_pool_expired,
-    (unsigned long long)s->tcp_pool_invalidated);
+    (unsigned long long)s->tcp_pool_invalidated, s->tcp_rcvbuf_bytes);
   vlib_cli_output(vm, "flow_stack.heap_purge owner=%u purges=%llu",
     index, (unsigned long long)owner->heap_purges);
   for (unsigned i = 0; i < 9; ++i)

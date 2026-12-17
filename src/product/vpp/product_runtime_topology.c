@@ -216,6 +216,54 @@ product_runtime_topology_owner_map (product_runtime_owner_map_t *map,
   product_runtime_topology_map_capacities (map, count, discovered ? capacities : NULL, profile);
 }
 
+static void
+fill_owner_lut (uint8_t *lut, uint8_t *slots_out, uint32_t count,
+                const uint32_t *weight)
+{
+  /* Give every owner a slot, then award each remaining slot to the largest
+   * deficit against its exact quota. Ties follow launcher order. */
+  int64_t total = 0, deficit[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  uint8_t slots[PRODUCT_VPP_MAX_FLOW_OWNERS];
+  for (uint32_t i = 0; i < count; ++i)
+    {
+      total += weight[i];
+      slots[i] = 1;
+    }
+  for (uint32_t i = 0; i < count; ++i)
+    deficit[i] = (int64_t) weight[i] * PRODUCT_OWNER_LUT_SIZE - total;
+  for (uint32_t slot = count; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    {
+      uint32_t best = 0;
+      for (uint32_t i = 1; i < count; ++i)
+        if (deficit[i] > deficit[best]) best = i;
+      ++slots[best];
+      deficit[best] -= total;
+    }
+
+  /* Keep every modulo bucket that fits its quota before filling holes. */
+  uint8_t used[PRODUCT_VPP_MAX_FLOW_OWNERS] = {0};
+  for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    {
+      uint32_t owner = slot % count;
+      if (used[owner] < slots[owner])
+        {
+          lut[slot] = (uint8_t) owner;
+          ++used[owner];
+        }
+      else
+        lut[slot] = UINT8_MAX;
+    }
+  uint32_t next = 0;
+  for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+    if (lut[slot] == UINT8_MAX)
+      {
+        while (used[next] == slots[next]) ++next;
+        lut[slot] = (uint8_t) next;
+        ++used[next];
+      }
+  if (slots_out) memcpy (slots_out, slots, count * sizeof (slots[0]));
+}
+
 void
 product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
                                          uint32_t count, const uint32_t *capacities,
@@ -227,6 +275,7 @@ product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
   const char *option = getenv ("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT");
   int split = profile == PRODUCT_TOPOLOGY_VPN && (!option || strcmp (option, "0"));
   int valid = 0;
+  uint32_t minimum = 0;
   if (list && *list)
     {
       split = 0; /* Explicit weights are never capped, for either protocol. */
@@ -234,12 +283,12 @@ product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
     }
   else if (capacities)
     {
-      uint32_t minimum = capacities[0];
+      minimum = capacities[0];
       for (uint32_t i = 1; i < count; ++i)
         if (capacities[i] < minimum) minimum = capacities[i];
       /* UDP can use up to 3x capacity (2x via SAKAMOTO_PRODUCT_UDP_LUT_CAP=2)
        * to match big.LITTLE core ratios. Root and unified VPN retain the
-       * historical ceil(1.25x) cap; TCP has one Broker per owner. */
+       * historical ceil(1.25x) cap. */
       const char *udp_cap = getenv ("SAKAMOTO_PRODUCT_UDP_LUT_CAP");
       uint64_t udp_mult = (udp_cap && !strcmp (udp_cap, "2")) ? 2 : 3;
       uint64_t cap = split ? (uint64_t) minimum * udp_mult :
@@ -251,51 +300,41 @@ product_runtime_topology_map_capacities (product_runtime_owner_map_t *map,
   if (valid)
     for (uint32_t i = 1; i < count; ++i)
       map->weighted |= map->weight[i] != map->weight[0];
+  if (!map->weighted)
+    for (uint32_t i = 0; i < count; ++i) map->weight[i] = 1;
 
-  /* Give every owner a slot, then award each remaining slot to the largest
-   * deficit against its exact quota. Ties follow launcher order. */
-  int64_t total = 0, deficit[PRODUCT_VPP_MAX_FLOW_OWNERS];
-  for (uint32_t i = 0; i < count; ++i)
-    {
-      if (!map->weighted) map->weight[i] = 1;
-      total += map->weight[i];
-      map->slots[i] = 1;
-    }
-  for (uint32_t i = 0; i < count; ++i)
-    deficit[i] = (int64_t) map->weight[i] * PRODUCT_OWNER_LUT_SIZE - total;
-  for (uint32_t slot = count; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
-    {
-      uint32_t best = 0;
-      for (uint32_t i = 1; i < count; ++i)
-        if (deficit[i] > deficit[best]) best = i;
-      ++map->slots[best];
-      deficit[best] -= total;
-    }
+  fill_owner_lut (map->default_lut, map->slots, count, map->weight);
 
-  /* Keep every modulo bucket that fits its quota before filling holes. */
-  uint8_t used[PRODUCT_VPP_MAX_FLOW_OWNERS] = {0};
-  for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
+  /* Optional stateless capacity-weighted TCP LUT under split VPN mode
+   * (SAKAMOTO_PRODUCT_TCP_LUT_CAP=2 or 3). Preserves 100% per-flow determinism
+   * (ADR-0005) while shifting flow share toward higher-capacity owner cores. */
+  const char *tcp_cap_env = getenv ("SAKAMOTO_PRODUCT_TCP_LUT_CAP");
+  uint64_t tcp_mult = 0;
+  if (split && valid && capacities && tcp_cap_env)
     {
-      uint32_t owner = slot % count;
-      if (used[owner] < map->slots[owner])
+      if (!strcmp (tcp_cap_env, "2")) tcp_mult = 2;
+      else if (!strcmp (tcp_cap_env, "3")) tcp_mult = 3;
+    }
+  if (tcp_mult)
+    {
+      uint32_t tcp_weight[PRODUCT_VPP_MAX_FLOW_OWNERS];
+      uint64_t cap = (uint64_t) minimum * tcp_mult;
+      uint8_t tcp_diff = 0;
+      for (uint32_t i = 0; i < count; ++i)
         {
-          map->default_lut[slot] = owner;
-          ++used[owner];
+          tcp_weight[i] = capacities[i] > cap ? (uint32_t) cap : capacities[i];
+          if (i > 0 && tcp_weight[i] != tcp_weight[0]) tcp_diff = 1;
         }
-      else
-        map->default_lut[slot] = UINT8_MAX;
+      if (tcp_diff)
+        {
+          map->tcp_weighted = 1;
+          fill_owner_lut (map->tcp_lut, NULL, count, tcp_weight);
+          return;
+        }
     }
-  uint32_t next = 0;
-  for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
-    if (map->default_lut[slot] == UINT8_MAX)
-      {
-        while (used[next] == map->slots[next]) ++next;
-        map->default_lut[slot] = next;
-        ++used[next];
-      }
   map->tcp_weighted = !split && map->weighted;
   for (uint32_t slot = 0; slot < PRODUCT_OWNER_LUT_SIZE; ++slot)
-    map->tcp_lut[slot] = split ? slot % count : map->default_lut[slot];
+    map->tcp_lut[slot] = split ? (uint8_t) (slot % count) : map->default_lut[slot];
 }
 
 /* An invalid opt-in must not accidentally select the dedicated lane. */

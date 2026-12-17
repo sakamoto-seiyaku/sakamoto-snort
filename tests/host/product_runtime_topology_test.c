@@ -221,5 +221,39 @@ int main (void)
       2, fb_owners, (1ULL<<6)|(1ULL<<7), fake_soc_reader, &soc);
     assert (m3 == 0x2ULL);
   }
+  {
+    /* Stateless capacity-weighted TCP LUT opt-in (SAKAMOTO_PRODUCT_TCP_LUT_CAP). */
+    assert (unsetenv ("SAKAMOTO_PRODUCT_OWNER_WEIGHTS") == 0);
+    assert (unsetenv ("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT") == 0);
+    assert (unsetenv ("SAKAMOTO_PRODUCT_UDP_LUT_CAP") == 0);
+    uint32_t pixel6a_caps[4] = { 150, 150, 150, 512 };
+    product_runtime_owner_map_t map;
+
+    /* Default (unset): UDP weighted 3x, TCP uniform 16/16/16/16. */
+    assert (unsetenv ("SAKAMOTO_PRODUCT_TCP_LUT_CAP") == 0);
+    product_runtime_topology_map_capacities (&map, 4, pixel6a_caps, PRODUCT_TOPOLOGY_VPN);
+    assert (map.weighted == 1 && map.tcp_weighted == 0);
+    uint32_t tcp_counts[4] = { 0 };
+    for (uint32_t s = 0; s < PRODUCT_OWNER_LUT_SIZE; ++s) ++tcp_counts[map.tcp_lut[s]];
+    assert (tcp_counts[0] == 16 && tcp_counts[1] == 16 && tcp_counts[2] == 16 && tcp_counts[3] == 16);
+
+    /* Opt-in CAP=2: UDP stays 3x (11/11/11/31), TCP shifts deterministically to 2x (13/13/13/25). */
+    assert (setenv ("SAKAMOTO_PRODUCT_TCP_LUT_CAP", "2", 1) == 0);
+    product_runtime_topology_map_capacities (&map, 4, pixel6a_caps, PRODUCT_TOPOLOGY_VPN);
+    assert (map.weighted == 1 && map.tcp_weighted == 1);
+    uint32_t tcp2[4] = { 0 }, udp2[4] = { 0 };
+    for (uint32_t s = 0; s < PRODUCT_OWNER_LUT_SIZE; ++s) {
+      ++tcp2[map.tcp_lut[s]];
+      ++udp2[map.default_lut[s]];
+    }
+    assert (udp2[3] == 32 && tcp2[3] > 16 && tcp2[3] < udp2[3]);
+    assert (tcp2[0] + tcp2[1] + tcp2[2] + tcp2[3] == PRODUCT_OWNER_LUT_SIZE);
+
+    /* Invalid value falls back safely to uniform TCP LUT. */
+    assert (setenv ("SAKAMOTO_PRODUCT_TCP_LUT_CAP", "9", 1) == 0);
+    product_runtime_topology_map_capacities (&map, 4, pixel6a_caps, PRODUCT_TOPOLOGY_VPN);
+    assert (map.tcp_weighted == 0);
+    assert (unsetenv ("SAKAMOTO_PRODUCT_TCP_LUT_CAP") == 0);
+  }
   return 0;
 }
