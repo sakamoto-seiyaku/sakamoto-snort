@@ -196,7 +196,7 @@ if [[ "${SAKAMOTO_S175_RUN_FULL_STAGE:-0}" == 1 ]]; then
     fail "formal stage schema is invalid"
   [[ "$(property "$manifest" vpp.base.revision)" == "$pin" ]] ||
     fail "formal stage lost its base revision"
-  [[ "$(property "$manifest" vpp.core.patch.count)" == 5 ]] ||
+  [[ "$(property "$manifest" vpp.core.patch.count)" == "$(property "$identity_file" vpp.core.patch.count)" ]] ||
     fail "formal stage lost its core patch count"
   [[ "$(property "$manifest" vpp.stage.profile)" == host ]] ||
     fail "formal stage is not the Host profile"

@@ -3973,7 +3973,7 @@ product_root_lane_close_cli (vlib_main_t *vm, unformat_input_t *input,
     }
   if (lane->listener_ready && lane->clib_file_index != ~0)
     clib_file_del_by_index (&file_main, lane->clib_file_index);
-  else if (lane->socket_ready && lane->fd >= 0)
+  if (lane->socket_ready && lane->fd >= 0)
     close (lane->fd);
   lane->clib_file_index = ~0;
   lane->fd = -1;
