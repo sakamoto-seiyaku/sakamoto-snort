@@ -58,6 +58,8 @@ typedef struct {
   u32 reactor_file, timer_file, broker_file;
   /* Valid only during this owner's synchronous native node invocation. */
   product_packet_graph_vpn_batch_t *output_batch;
+  product_vpn_flow_stack_input_scope_t input_scope;
+  uint8_t input_scope_active;
 } product_vpn_stack_owner_t;
 
 /* Fixed shard registry, not shared PCB/task state. The control plane creates
@@ -707,6 +709,36 @@ int product_vpn_flow_stack_driver_reject_after(uint32_t index, uint32_t packets)
 #endif
 }
 
+void product_vpn_flow_stack_driver_input_begin(
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch)
+{
+  if (!vm || !vm->thread_index ||
+      vlib_get_worker_index(vm->thread_index) >= active_owner_count())
+    return;
+  product_vpn_stack_owner_t *owner = &owners[vlib_get_worker_index(vm->thread_index)];
+  if (!owner->stack || !__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE) ||
+      owner->input_scope_active)
+    return;
+  if (!product_vpn_flow_stack_input_scope_begin(owner->stack, &owner->input_scope)) {
+    owner->input_scope_active = 1;
+    owner->output_batch = batch;
+  }
+}
+
+void product_vpn_flow_stack_driver_input_end(vlib_main_t *vm)
+{
+  if (!vm || !vm->thread_index ||
+      vlib_get_worker_index(vm->thread_index) >= active_owner_count())
+    return;
+  product_vpn_stack_owner_t *owner = &owners[vlib_get_worker_index(vm->thread_index)];
+  if (!owner->input_scope_active)
+    return;
+  owner->output_batch = NULL;
+  owner->input_scope_active = 0;
+  product_vpn_flow_stack_input_scope_end(owner->stack, &owner->input_scope);
+}
+
 product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
   vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch,
   uint32_t buffer_index, const uint8_t *l3, size_t length,
@@ -717,8 +749,9 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
       vlib_get_worker_index(vm->thread_index) >= active_owner_count())
     return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
   product_vpn_stack_owner_t *owner = &owners[vlib_get_worker_index(vm->thread_index)];
-  if (!owner->stack || !__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE))
+  if (!owner->input_scope_active &&
+      (!owner->stack || !__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)))
     return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   if (++owner->input_calls == owner->reject_input_at) {
@@ -728,7 +761,8 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
     return PRODUCT_VPN_FLOW_STACK_NO_CAPACITY;
   }
 #endif
-  owner->output_batch = batch;
+  if (!owner->input_scope_active)
+    owner->output_batch = batch;
   product_vpn_flow_stack_transport_t transport = {0};
   product_vpn_flow_stack_input_result_t result = udp_zerocopy_enabled
     ? product_vpn_flow_stack_input_zerocopy_context(owner->stack, l3, length,
@@ -739,7 +773,8 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_input(
     product_packet_graph_dns_request_transport(vm, generation, request_token,
       flow_incarnation, transport.session, transport.underlay_epoch,
       transport.network_context, transport.context_known);
-  owner->output_batch = NULL;
+  if (!owner->input_scope_active)
+    owner->output_batch = NULL;
   return result;
 }
 
@@ -963,6 +998,7 @@ static void product_vpn_heap_purge_observe(product_vpn_stack_owner_t *owner,
   }
   if (now_ns >= owner->idle_since_ns &&
       now_ns - owner->idle_since_ns >= PRODUCT_VPN_HEAP_PURGE_IDLE_NS) {
+    product_vpn_flow_stack_reclaim_idle(owner->stack);
     product_packet_graph_reclaim_idle_owner(vlib_get_main());
     (void)product_vpn_heap_purge_try(owner, now_ns, 0);
   }
@@ -1048,7 +1084,7 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
     product_vpn_flow_stack_step(owner->stack, quanta, budget_us);
   u64 timer_base = clock_ns();
   product_vpn_flow_stack_turn_summary_t after = product_vpn_flow_stack_turn_summary(owner->stack);
-  u64 flush_ns_before = returns.flush_ns;
+  u64 flush_ticks_before = returns.flush_ticks;
   /* Publish sparse returns before local DNS work, including a partial tail.
    * Keep the original inclusive step_timing series for AB comparisons. */
   if (owner->sparse) product_packet_graph_flush_vpn_returns(vm, &returns);
@@ -1062,8 +1098,13 @@ VLIB_NODE_FN(product_vpn_flow_stack_input_node)
   }
   owner->output_batch = NULL;
   product_packet_graph_flush_vpn_returns(vm, &returns);
-  u64 tail_flush_ns = returns.flush_ns - flush_ns_before;
-  owner->return_flush_ns += returns.flush_ns;
+  u64 flush_total_ns = returns.flush_ticks
+    ? (u64)((f64)returns.flush_ticks * vm->clib_time.seconds_per_clock * 1e9) : 0;
+  u64 tail_flush_ticks = returns.flush_ticks >= flush_ticks_before
+    ? returns.flush_ticks - flush_ticks_before : 0;
+  u64 tail_flush_ns = tail_flush_ticks
+    ? (u64)((f64)tail_flush_ticks * vm->clib_time.seconds_per_clock * 1e9) : 0;
+  owner->return_flush_ns += flush_total_ns;
   owner->last_turn_ns = timer_base + local_elapsed + tail_flush_ns;
   u64 step_elapsed = owner->last_turn_ns - step_started;
   if (!result.runnable || result.quanta < quanta || step_elapsed >= 200000)

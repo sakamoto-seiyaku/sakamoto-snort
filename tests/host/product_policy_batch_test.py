@@ -222,6 +222,7 @@ prefix = r'''
 #define PRODUCT_FLOW_PREFETCH_BUCKET 0
 #define PRODUCT_FLOW_PREFETCH_INDEX 1
 #define PRODUCT_FLOW_PREFETCH_STATE 2
+#define PRODUCT_META_VPN_SLOT_HINT ((u8) (1U << 3))
 static u32 vlib_get_thread_index(void) { return 0; }
 static u32 vlib_get_worker_index(u32 thread) { assert(thread); return thread - 1; }
 static u32 vlib_get_worker_thread_index(u32 worker) { return worker + 1; }

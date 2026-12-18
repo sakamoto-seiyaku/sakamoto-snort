@@ -18,6 +18,9 @@ start = source_text.index('void\nvlib_thread_wakeup (')
 notifier = source_text[start:source_text.index('void\nvlib_file_poll_init (', start)]
 start = source_text.index('void\nvlib_file_poll (vlib_main_t *vm)')
 decision = source_text[start:source_text.index('  n_fds_ready = epoll_wait', start)]
+arm_marker = '  if (!is_main && vm->thread_index < ARRAY_LEN (vlib_busy_epoll_skip))\n    {\n      if (!slept'
+arm_start = source_text.index(arm_marker, start)
+post_arm = source_text[arm_start:source_text.index('  /* removing fd from epoll instance', arm_start)]
 handoff = args.source.with_name('handoff.c').read_text()
 start = handoff.index('CLIB_MULTIARCH_FN (vlib_handoff_queues_dequeue_fn)')
 dequeue = handoff[start:handoff.index('\n}', start) + 2]
@@ -63,10 +66,13 @@ static unsigned barrier, timer_ticks = TW_SLOTS_PER_RING;
 static struct { unsigned *wait_at_barrier; } workers = {&barrier};
 #define vlib_worker_threads (&workers)
 static int selected_timeout;
+static int mock_had_business_fd;
 #define SAKAMOTO_VPP_ANDROID_IDLE_PROFILE 1
 #define SAKAMOTO_ANDROID_WORKER_IDLE_IGNORES_RECENT_BARRIER_HOLDOFF 1
 #define PREDICT_FALSE(x) (x)
 #define PREDICT_TRUE(x) (x)
+#define CLIB_CACHE_LINE_BYTES 64
+#define ARRAY_LEN(x) (sizeof(x) / sizeof((x)[0]))
 #define clib_min(a,b) ((a)<(b)?(a):(b))
 #define clib_panic(...) abort()
 #define vec_len(v) ((v).length)
@@ -89,10 +95,13 @@ static u32 vlib_handoff_queue_dequeue_inline(vlib_main_t *vm,
 }
 '''
 suffix = r'''
-  /* Stop at epoll entry, retaining the actual sleep announcement. */
+  /* Stop at epoll entry, retaining the actual sleep announcement and real
+   * post-epoll busy-coalesce arming logic. */
   (void)e; (void)epoll_events; (void)n_fds_ready;
   assert(slept == vm->thread_sleeps);
   selected_timeout = timeout_ms;
+  int had_business_fd = mock_had_business_fd;
+''' + post_arm + r'''
 }
 
 static void check_gate(vlib_main_t *vm, int expected_ms) {
@@ -175,6 +184,44 @@ static void check_worker(unsigned index) {
     check_gate(vm, 1000);
     assert(epoll_wait(ep, &event, 1, 0) == 0);
   }
+
+  /* Busy epoll coalescing: a worker whose previous non-sleeping epoll_wait(0)
+   * saw zero business-FD events skips up to 3 consecutive busy epoll_wait(0)
+   * calls, then polls again on the 4th; barrier or work-drain clears budget
+   * immediately so idle sleep and barrier sync are never delayed. */
+  vm->node_main.pending_frames.length = 1;
+  selected_timeout = -2;
+  vlib_file_poll(vm); /* 1st busy poll: runs epoll_wait(0), arms budget = 3 */
+  assert(selected_timeout == 0 && !vm->thread_sleeps);
+  for (int skip = 0; skip < 3; ++skip) {
+    selected_timeout = -2;
+    vlib_file_poll(vm); /* coalesced: epoll_wait not invoked */
+    assert(selected_timeout == -2 && !vm->thread_sleeps);
+  }
+  selected_timeout = -2;
+  vlib_file_poll(vm); /* 4th busy poll: budget exhausted -> runs epoll_wait(0) & re-arms */
+  assert(selected_timeout == 0 && !vm->thread_sleeps);
+  /* Barrier immediately bypasses coalescing. */
+  barrier = 1;
+  selected_timeout = -2;
+  vlib_file_poll(vm);
+  assert(selected_timeout == 0 && !vm->thread_sleeps);
+  barrier = 0;
+  /* Work drained clears budget and sleeps immediately. */
+  vm->node_main.pending_frames.length = 0;
+  check_gate(vm, 1000);
+  /* Business FD activity (e.g. tun_io) never arms busy epoll skipping. */
+  vm->node_main.pending_frames.length = 1;
+  mock_had_business_fd = 1;
+  selected_timeout = -2;
+  vlib_file_poll(vm);
+  assert(selected_timeout == 0 && !vm->thread_sleeps);
+  selected_timeout = -2;
+  vlib_file_poll(vm);
+  assert(selected_timeout == 0 && !vm->thread_sleeps);
+  mock_had_business_fd = 0;
+  vm->node_main.pending_frames.length = 0;
+  check_gate(vm, 1000);
 
   /* A genuinely polling node still vetoes sleep. */
   vm->node_main.input_node_counts_by_state[VLIB_NODE_STATE_POLLING] = 1;

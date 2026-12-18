@@ -186,7 +186,7 @@ struct hev_owner {
   pthread_t thread;
   unsigned char *scratch;
   size_t scratch_size;
-  int bound, entered, input_active, ack_sched;
+  int bound, entered, input_active, input_batch_active, ack_sched;
   uint8_t udp_gso_unsupported;
   uint8_t udp_recvmmsg_unsupported;
   uint8_t scalar_chksum_counted;
@@ -2704,9 +2704,14 @@ acquire_socket:
     }
     session->wait_reason = defer ? TCP_OTHER : runnable ? TCP_RUNNABLE : tcp_wait_reason(transport);
     /* A continued productive drain can consume the next prefix immediately.
+     * Under Direct TCP zero-copy, rda_size stays 0 while VPP TX buffers hold
+     * uncommitted segments; allow progress_ready while below tx_zc_borrow_cap.
      * A waiting task needs an actual ACK to re-arm this hint. */
+    int zc_more = owner->lwip.tcp_tx_zc_read_commit &&
+                  owner->vpp_tx_borrowed < owner->config.tx_zc_borrow_cap;
     session->task->progress_ready = session->wait_reason == TCP_RUNNABLE &&
-      transport->direct_commit_bytes && transport->buffer->rda_size && pcb->snd_buf &&
+      transport->direct_commit_bytes && (transport->buffer->rda_size || zc_more) &&
+      pcb->snd_buf &&
       !transport->queue && !transport->pcb_eof &&
       !transport->direct_rx_eof && !transport->direct_read_drained &&
       !transport->direct_read_blocked && !transport->direct_write_blocked &&
@@ -3121,6 +3126,49 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   return owner;
 }
 
+int hev_owner_input_scope_begin(hev_owner_t *owner, hev_owner_input_scope_t *scope)
+{
+  if (!owner || !scope) return -1;
+  scope->scheduler = NULL;
+  scope->lwip = NULL;
+  scope->active = 0;
+  owner_scope_t inner;
+  if (enter(owner, &inner)) return -1;
+  owner->input_batch_active = 1;
+  scope->scheduler = inner.scheduler;
+  scope->lwip = inner.lwip;
+  scope->active = 1;
+  return 0;
+}
+
+void hev_owner_input_scope_end(hev_owner_t *owner, hev_owner_input_scope_t *scope)
+{
+  if (!owner || !scope || !scope->active) return;
+  owner_scope_t inner = {
+    .scheduler = (HevTaskSystemContext *)scope->scheduler,
+    .lwip = (hev_lwip_context_t *)scope->lwip,
+  };
+  owner->input_batch_active = 0;
+  scope->active = 0;
+  scope->scheduler = NULL;
+  scope->lwip = NULL;
+  leave(owner, &inner);
+}
+
+void hev_owner_reclaim_idle(hev_owner_t *owner)
+{
+  owner_scope_t scope;
+  if (!owner || enter(owner, &scope)) return;
+  if (!owner->stats.sessions && !owner->stats.sessions_live &&
+      !owner->stats.udp_fast_pending &&
+      !owner->vpp_rx_borrowed && !owner->vpp_tx_borrowed) {
+    hev_lwip_context_drain_rings(&owner->lwip);
+    hev_lwip_context_drain_cache(&owner->lwip);
+    hev_task_stack_pool_drain(owner->scheduler);
+  }
+  leave(owner, &scope);
+}
+
 static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
     const uint8_t *l3, size_t length, uint32_t handle, int has_handle,
     const hev_owner_facts_t *facts, uint64_t generation,
@@ -3128,7 +3176,14 @@ static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
 {
   if (context) memset(context, 0, sizeof(*context));
   owner_scope_t scope;
-  if (enter(owner, &scope)) return HEV_OWNER_INPUT_FAILED;
+  int batched = 0;
+  if (owner && owner->input_batch_active) {
+    if (!owner->entered || !owner->bound || !pthread_equal(owner->thread, pthread_self()))
+      return HEV_OWNER_INPUT_FAILED;
+    batched = 1;
+  } else {
+    if (enter(owner, &scope)) return HEV_OWNER_INPUT_FAILED;
+  }
   memset(&owner->input_context, 0, sizeof(owner->input_context));
   ++owner->stats.input_calls;
   owner->input_result = HEV_OWNER_INPUT_FAILED;
@@ -3253,7 +3308,7 @@ static hev_owner_input_result_t hev_owner_input_impl(hev_owner_t *owner,
   hev_owner_input_result_t result = owner->input_result;
   if (result == HEV_OWNER_INPUT_ACCEPTED) ++owner->stats.input_accepted;
   else ++owner->stats.input_rejected;
-  leave(owner, &scope);
+  if (!batched) leave(owner, &scope);
   return result;
 }
 

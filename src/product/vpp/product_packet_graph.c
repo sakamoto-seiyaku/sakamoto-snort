@@ -144,6 +144,7 @@ enum
 };
 
 #define PRODUCT_META_ROOT_FASTPATH_PROMOTE ((u8) (1U << 2))
+#define PRODUCT_META_VPN_SLOT_HINT ((u8) (1U << 3))
 
 /* Keep ordinals for a later CLI increase, but stop contending on the
  * counter once no legal limit can select another packet. */
@@ -2749,6 +2750,17 @@ VLIB_NODE_FN (product_packet_policy_node)
       mp->reserved_bits = (mp->reserved_bits & ~(u8) PRODUCT_META_ROOT_FASTPATH_PROMOTE) |
         (policy_result == PRODUCT_PACKET_OK && evaluation.root_ct_fastpath_promote
           ? PRODUCT_META_ROOT_FASTPATH_PROMOTE : 0U);
+      mp->reserved_bits &= ~(u8) PRODUCT_META_VPN_SLOT_HINT;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      if (win_prepared && !mp->fragment_bundle_count &&
+          win_slot[win_k] != SK_FLOW_SLOT_MISS &&
+          lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
+          lease.terminal_intent != PRODUCT_PACKET_INTENT_DROP_RUNTIME)
+        {
+          mp->fragment_bundle_head = win_slot[win_k];
+          mp->reserved_bits |= PRODUCT_META_VPN_SLOT_HINT;
+        }
+#endif
       product_metadata_store (buffer, mp);
       product_add_trace (vm, node, buffer, PRODUCT_TRACE_POLICY,
                          mp->origin_obligation_id);
@@ -2922,6 +2934,8 @@ VLIB_NODE_FN(product_vpn_egress_node)
     (pool && frame->n_vectors) ? (u64)(vlib_time_now(vm) * 1000000.0) : 0;
   u64 last_hash = 0;
   u32 last_slot = UINT32_MAX;
+  if (driver_enabled && frame->n_vectors)
+    product_vpn_flow_stack_driver_input_begin(vm, &returns);
   for (u32 i = 0; i < frame->n_vectors; ++i) {
     if (i + 4 < frame->n_vectors)
       CLIB_PREFETCH(vlib_get_buffer(vm, from[i + 4]), CLIB_CACHE_LINE_BYTES * 2, LOAD);
@@ -2929,6 +2943,15 @@ VLIB_NODE_FN(product_vpn_egress_node)
     product_buffer_metadata_t metadata;
     product_packet_lease_t lease;
     product_metadata_load(buffer, &metadata);
+    u32 passthrough_slot = UINT32_MAX;
+    int clear_slot_hint = 0;
+    if ((metadata.reserved_bits & PRODUCT_META_VPN_SLOT_HINT) &&
+        !metadata.fragment_bundle_count) {
+      passthrough_slot = metadata.fragment_bundle_head;
+      metadata.fragment_bundle_head = 0;
+      metadata.reserved_bits &= ~(u8) PRODUCT_META_VPN_SLOT_HINT;
+      clear_slot_hint = 1;
+    }
     if (driver_enabled &&
         product_lease_from_metadata(&metadata, buffer, &lease) &&
         lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_VPN_TUN &&
@@ -2939,7 +2962,9 @@ VLIB_NODE_FN(product_vpn_egress_node)
       attempted = 1;
       u64 inc = 0;
       if (pool) {
-        u32 hint = (metadata.canonical_hash == last_hash) ? last_slot : UINT32_MAX;
+        u32 hint = passthrough_slot != UINT32_MAX
+          ? passthrough_slot
+          : ((metadata.canonical_hash == last_hash) ? last_slot : UINT32_MAX);
         u32 resolved_slot = UINT32_MAX;
         inc = product_flow_entry_current_incarnation_hinted(
           pool, &lease.assignment, metadata.generation, frame_now_us,
@@ -2957,12 +2982,18 @@ VLIB_NODE_FN(product_vpn_egress_node)
           node->node_index, vm->thread_index, vlib_get_thread_index(), metadata.expected_owner,
           (unsigned long long)metadata.generation, from[i],
           (unsigned long long)metadata.origin_obligation_id, buffer->current_length, result);
+    } else if (clear_slot_hint) {
+      product_metadata_store(buffer, &metadata);
     }
   }
+  if (driver_enabled && frame->n_vectors)
+    product_vpn_flow_stack_driver_input_end(vm);
   if (frame->n_vectors)
     vlib_buffer_enqueue_to_single_next(vm, node, from, 0, frame->n_vectors);
   product_packet_graph_flush_vpn_returns(vm, &returns);
-  if (attempted) product_vpn_flow_stack_driver_input_done(vm, returns.flush_ns);
+  u64 flush_ns = returns.flush_ticks
+    ? (u64)((f64)returns.flush_ticks * vm->clib_time.seconds_per_clock * 1e9) : 0;
+  if (attempted) product_vpn_flow_stack_driver_input_done(vm, flush_ns);
   return frame->n_vectors;
 }
 VLIB_REGISTER_NODE(product_vpn_egress_node) = {
@@ -9008,10 +9039,11 @@ void product_packet_graph_flush_vpn_returns (
   if (!batch->count) return;
   /* The worker barrier cannot split a node invocation. Even if admission
    * closes, no fallible operation remains for an already charged buffer. */
-  u64 started = product_packet_event_clock_ns ();
+  u64 started = clib_cpu_time_now ();
   vlib_buffer_enqueue_to_single_next (vm, batch->node, batch->indices,
                                       batch->next, batch->count);
-  batch->flush_ns += product_packet_event_clock_ns () - started;
+  u64 ended = clib_cpu_time_now ();
+  batch->flush_ticks += ended >= started ? ended - started : 0;
   batch->flush_first = 0;
   batch->count = 0;
 }

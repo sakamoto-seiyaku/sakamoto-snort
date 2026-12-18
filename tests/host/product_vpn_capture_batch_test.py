@@ -289,8 +289,9 @@ static u32 clib_file_add(void *main,clib_file_t *file) {
 
 dependencies = r'''
 static u64 ticks, timer_deadline;
-static unsigned timer_calls, broker_messages, broker_cost, notifications, reactor_marks, heap_purge_calls;
+static unsigned timer_calls, broker_messages, broker_cost, notifications, reactor_marks, heap_purge_calls, stack_reclaim_calls;
 static int product_vpn_heap_purge_platform(void) { ++heap_purge_calls; return 1; }
+void product_vpn_flow_stack_reclaim_idle(product_vpn_flow_stack_t *stack) { (void)stack; ++stack_reclaim_calls; }
 static u64 heap_purge_last_ns;
 #define PRODUCT_VPN_HEAP_PURGE_IDLE_NS 2000000000ULL
 #define PRODUCT_VPN_HEAP_PURGE_COOLDOWN_NS 5000000000ULL

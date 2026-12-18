@@ -50,101 +50,139 @@ checksum(uint8_t *dst, const uint8_t *src, int len, int do_copy)
   }
   uint64_t sum = 0;
 #if defined(SAKAMOTO_CHKSUM_NEON)
-  /* Process <= 65536 B per chunk with 4 independent accumulators so every
-   * 64B iteration hides vpadalq_u16 latency and 32-bit lanes cannot overflow
-   * even on multi-megabyte inputs (<= 1024 * 2 * 65535 < 2^28 per lane). */
-  while (len >= 16) {
-    int chunk = len > 65536 ? 65536 : len;
-    uint32x4_t acc0 = vdupq_n_u32(0);
-    uint32x4_t acc1 = vdupq_n_u32(0);
-    uint32x4_t acc2 = vdupq_n_u32(0);
-    uint32x4_t acc3 = vdupq_n_u32(0);
-    while (chunk >= 64) {
-      uint8x16_t v0 = vld1q_u8(src);
-      uint8x16_t v1 = vld1q_u8(src + 16);
-      uint8x16_t v2 = vld1q_u8(src + 32);
-      uint8x16_t v3 = vld1q_u8(src + 48);
-      if (do_copy) {
-        vst1q_u8(dst, v0);
-        vst1q_u8(dst + 16, v1);
-        vst1q_u8(dst + 32, v2);
-        vst1q_u8(dst + 48, v3);
-        dst += 64;
+  /* Short headers (<= 40 B, e.g. IPv4 20 B / IPv6 40 B) bypass NEON lane
+   * setup/horizontal reduction and use the aligned-safe 64-bit memcpy path.
+   * For larger payloads, process <= 65536 B per chunk with 4 independent
+   * accumulators (128 B unrolled hot loop, <= 1024 * 2 * 65535 < 2^28/lane). */
+  if (len > 40) {
+    while (len >= 16) {
+      int chunk = len > 65536 ? 65536 : len;
+      uint32x4_t acc0 = vdupq_n_u32(0);
+      uint32x4_t acc1 = vdupq_n_u32(0);
+      uint32x4_t acc2 = vdupq_n_u32(0);
+      uint32x4_t acc3 = vdupq_n_u32(0);
+      while (chunk >= 128) {
+        uint8x16_t v0 = vld1q_u8(src);
+        uint8x16_t v1 = vld1q_u8(src + 16);
+        uint8x16_t v2 = vld1q_u8(src + 32);
+        uint8x16_t v3 = vld1q_u8(src + 48);
+        uint8x16_t v4 = vld1q_u8(src + 64);
+        uint8x16_t v5 = vld1q_u8(src + 80);
+        uint8x16_t v6 = vld1q_u8(src + 96);
+        uint8x16_t v7 = vld1q_u8(src + 112);
+        if (do_copy) {
+          vst1q_u8(dst, v0);
+          vst1q_u8(dst + 16, v1);
+          vst1q_u8(dst + 32, v2);
+          vst1q_u8(dst + 48, v3);
+          vst1q_u8(dst + 64, v4);
+          vst1q_u8(dst + 80, v5);
+          vst1q_u8(dst + 96, v6);
+          vst1q_u8(dst + 112, v7);
+          dst += 128;
+        }
+        acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
+        acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v1));
+        acc2 = vpadalq_u16(acc2, vreinterpretq_u16_u8(v2));
+        acc3 = vpadalq_u16(acc3, vreinterpretq_u16_u8(v3));
+        acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v4));
+        acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v5));
+        acc2 = vpadalq_u16(acc2, vreinterpretq_u16_u8(v6));
+        acc3 = vpadalq_u16(acc3, vreinterpretq_u16_u8(v7));
+        src += 128;
+        chunk -= 128;
+        len -= 128;
       }
-      acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
-      acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v1));
-      acc2 = vpadalq_u16(acc2, vreinterpretq_u16_u8(v2));
-      acc3 = vpadalq_u16(acc3, vreinterpretq_u16_u8(v3));
-      src += 64;
-      chunk -= 64;
-      len -= 64;
-    }
-    while (chunk >= 16) {
-      uint8x16_t v0 = vld1q_u8(src);
-      if (do_copy) {
-        vst1q_u8(dst, v0);
-        dst += 16;
+      while (chunk >= 64) {
+        uint8x16_t v0 = vld1q_u8(src);
+        uint8x16_t v1 = vld1q_u8(src + 16);
+        uint8x16_t v2 = vld1q_u8(src + 32);
+        uint8x16_t v3 = vld1q_u8(src + 48);
+        if (do_copy) {
+          vst1q_u8(dst, v0);
+          vst1q_u8(dst + 16, v1);
+          vst1q_u8(dst + 32, v2);
+          vst1q_u8(dst + 48, v3);
+          dst += 64;
+        }
+        acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
+        acc1 = vpadalq_u16(acc1, vreinterpretq_u16_u8(v1));
+        acc2 = vpadalq_u16(acc2, vreinterpretq_u16_u8(v2));
+        acc3 = vpadalq_u16(acc3, vreinterpretq_u16_u8(v3));
+        src += 64;
+        chunk -= 64;
+        len -= 64;
       }
-      acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
-      src += 16;
-      chunk -= 16;
-      len -= 16;
+      while (chunk >= 16) {
+        uint8x16_t v0 = vld1q_u8(src);
+        if (do_copy) {
+          vst1q_u8(dst, v0);
+          dst += 16;
+        }
+        acc0 = vpadalq_u16(acc0, vreinterpretq_u16_u8(v0));
+        src += 16;
+        chunk -= 16;
+        len -= 16;
+      }
+      uint32x4_t sum01 = vaddq_u32(acc0, acc1);
+      uint32x4_t sum23 = vaddq_u32(acc2, acc3);
+      uint64x2_t wide = vaddq_u64(vpaddlq_u32(sum01), vpaddlq_u32(sum23));
+      sum = add_word(sum, vgetq_lane_u64(wide, 0));
+      sum = add_word(sum, vgetq_lane_u64(wide, 1));
     }
-    uint32x4_t sum01 = vaddq_u32(acc0, acc1);
-    uint32x4_t sum23 = vaddq_u32(acc2, acc3);
-    uint64x2_t wide = vaddq_u64(vpaddlq_u32(sum01), vpaddlq_u32(sum23));
-    sum = add_word(sum, vgetq_lane_u64(wide, 0));
-    sum = add_word(sum, vgetq_lane_u64(wide, 1));
   }
 #elif defined(SAKAMOTO_CHKSUM_SSE2)
-  /* Baseline x86-64 SSE2: 32-bit lane widening with 65536 B chunking
+  /* Baseline x86-64 SSE2: skip vector setup for <= 40 B short headers.
+   * Larger payloads use 32-bit lane widening with 65536 B chunking
    * (max per lane <= 4096 * 65535 < 2^28, merged <= 8192 * 65535 < 2^29). */
-  const __m128i zero = _mm_setzero_si128();
-  while (len >= 16) {
-    int chunk = len > 65536 ? 65536 : len;
-    __m128i acc0 = zero;
-    __m128i acc1 = zero;
-    while (chunk >= 64) {
-      __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)src);
-      __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(src + 16));
-      __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(src + 32));
-      __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(src + 48));
-      if (do_copy) {
-        _mm_storeu_si128((__m128i *)(void *)dst, v0);
-        _mm_storeu_si128((__m128i *)(void *)(dst + 16), v1);
-        _mm_storeu_si128((__m128i *)(void *)(dst + 32), v2);
-        _mm_storeu_si128((__m128i *)(void *)(dst + 48), v3);
-        dst += 64;
+  if (len > 40) {
+    const __m128i zero = _mm_setzero_si128();
+    while (len >= 16) {
+      int chunk = len > 65536 ? 65536 : len;
+      __m128i acc0 = zero;
+      __m128i acc1 = zero;
+      while (chunk >= 64) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)src);
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(src + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(src + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(src + 48));
+        if (do_copy) {
+          _mm_storeu_si128((__m128i *)(void *)dst, v0);
+          _mm_storeu_si128((__m128i *)(void *)(dst + 16), v1);
+          _mm_storeu_si128((__m128i *)(void *)(dst + 32), v2);
+          _mm_storeu_si128((__m128i *)(void *)(dst + 48), v3);
+          dst += 64;
+        }
+        acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v0, zero));
+        acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v0, zero));
+        acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v1, zero));
+        acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v1, zero));
+        acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v2, zero));
+        acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v2, zero));
+        acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v3, zero));
+        acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v3, zero));
+        src += 64;
+        chunk -= 64;
+        len -= 64;
       }
-      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v0, zero));
-      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v0, zero));
-      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v1, zero));
-      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v1, zero));
-      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v2, zero));
-      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v2, zero));
-      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v3, zero));
-      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v3, zero));
-      src += 64;
-      chunk -= 64;
-      len -= 64;
-    }
-    while (chunk >= 16) {
-      __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)src);
-      if (do_copy) {
-        _mm_storeu_si128((__m128i *)(void *)dst, v0);
-        dst += 16;
+      while (chunk >= 16) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)src);
+        if (do_copy) {
+          _mm_storeu_si128((__m128i *)(void *)dst, v0);
+          dst += 16;
+        }
+        acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v0, zero));
+        acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v0, zero));
+        src += 16;
+        chunk -= 16;
+        len -= 16;
       }
-      acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v0, zero));
-      acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v0, zero));
-      src += 16;
-      chunk -= 16;
-      len -= 16;
+      __m128i total = _mm_add_epi32(acc0, acc1);
+      uint32_t lanes[4];
+      _mm_storeu_si128((__m128i *)(void *)lanes, total);
+      uint64_t chunk_sum = (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+      sum = add_word(sum, chunk_sum);
     }
-    __m128i total = _mm_add_epi32(acc0, acc1);
-    uint32_t lanes[4];
-    _mm_storeu_si128((__m128i *)(void *)lanes, total);
-    uint64_t chunk_sum = (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
-    sum = add_word(sum, chunk_sum);
   }
 #else
   while (len >= 64) {

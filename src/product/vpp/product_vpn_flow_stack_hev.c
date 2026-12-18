@@ -507,3 +507,41 @@ product_vpn_flow_stack_turn_summary_t product_vpn_flow_stack_turn_summary(
   out.sessions_live = s.sessions_live;
   return out;
 }
+
+int product_vpn_flow_stack_input_scope_begin(product_vpn_flow_stack_t *stack,
+  product_vpn_flow_stack_input_scope_t *scope)
+{
+  if (!stack || !scope) return -1;
+  hev_owner_input_scope_t inner = {0};
+  if (hev_owner_input_scope_begin(stack->owner, &inner)) {
+    scope->scheduler = NULL;
+    scope->lwip = NULL;
+    scope->active = 0;
+    return -1;
+  }
+  scope->scheduler = inner.scheduler;
+  scope->lwip = inner.lwip;
+  scope->active = inner.active;
+  return 0;
+}
+
+void product_vpn_flow_stack_input_scope_end(product_vpn_flow_stack_t *stack,
+  product_vpn_flow_stack_input_scope_t *scope)
+{
+  if (!stack || !scope || !scope->active) return;
+  hev_owner_input_scope_t inner = {
+    .scheduler = scope->scheduler,
+    .lwip = scope->lwip,
+    .active = scope->active,
+  };
+  scope->scheduler = NULL;
+  scope->lwip = NULL;
+  scope->active = 0;
+  hev_owner_input_scope_end(stack->owner, &inner);
+}
+
+void product_vpn_flow_stack_reclaim_idle(product_vpn_flow_stack_t *stack)
+{
+  if (!stack) return;
+  hev_owner_reclaim_idle(stack->owner);
+}

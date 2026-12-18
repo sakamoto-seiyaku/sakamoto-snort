@@ -355,7 +355,7 @@ retain_http_end (product_flow_runtime_t *pool, product_flow_entry_t *entry)
   entry->http_state = saved;
 }
 
-static int
+static inline int
 assignment_is_eligible (const product_owner_assignment_t *assignment)
 {
   return assignment && assignment->valid == 1 && assignment->source_is_a <= 1

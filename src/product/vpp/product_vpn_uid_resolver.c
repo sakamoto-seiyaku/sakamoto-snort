@@ -50,9 +50,9 @@ typedef struct {
   int fd;
   u32 file;
   u8 ready;
-  u8 frame_depth, frame_ns_sampled, frame_last_skip_query;
+  u8 frame_depth, frame_ready, frame_ns_sampled, frame_last_skip_query;
   uid_cache_slot_t cache[UID_CACHE_SLOTS];
-} uid_owner_t;
+} __attribute__ ((aligned (CLIB_CACHE_LINE_BYTES))) uid_owner_t;
 
 /* Fixed-size, big-endian SEQPACKET envelopes; no live packet bytes cross. */
 typedef struct __attribute__((packed)) {
@@ -123,6 +123,7 @@ static void disable_owner_poll (uid_owner_t *owner)
   if (index < 64U)
     __atomic_fetch_and(&ready_mask, ~(UINT64_C(1) << index), __ATOMIC_RELEASE);
   owner->frame_depth = 0;
+  owner->frame_ready = 0;
   owner->frame_ns_sampled = 0;
   owner->frame_now_us = 0;
   owner->frame_last_inc = 0;
@@ -251,6 +252,7 @@ void product_vpn_uid_resolver_frame_begin (vlib_main_t *vm, u64 frame_mono_us)
   uid_owner_t *owner = &owners[index];
   if (owner->frame_depth < UINT8_MAX) {
     if (owner->frame_depth == 0) {
+      owner->frame_ready = (u8)(product_vpn_uid_resolver_ready() != 0);
       owner->frame_now_us = frame_mono_us;
       owner->frame_ns_sampled = 0;
       owner->frame_last_inc = 0;
@@ -269,6 +271,7 @@ void product_vpn_uid_resolver_frame_end (vlib_main_t *vm)
     return;
   uid_owner_t *owner = &owners[index];
   if (owner->frame_depth && --owner->frame_depth == 0) {
+    owner->frame_ready = 0;
     owner->frame_ns_sampled = 0;
     owner->frame_now_us = 0;
     owner->frame_last_inc = 0;
@@ -281,14 +284,15 @@ static int owner_for (vlib_main_t *vm, product_flow_runtime_t *pool,
   const product_packet_facts_t *facts, u64 generation, uid_owner_t **result)
 {
   if (!vm || !pool || !assignment || !assignment->valid || !facts || !generation ||
-      !product_vpn_uid_resolver_ready() || vm->thread_index == 0 ||
+      vm->thread_index == 0 ||
       facts->l4_status != PRODUCT_PACKET_L4_COMPLETE ||
       (facts->protocol != 6 && facts->protocol != 17) ||
       (facts->ip_family != 4 && facts->ip_family != 6)) return 0;
   u32 index = vlib_get_worker_index(vm->thread_index);
   if (index >= active_owner_count() || assignment->execution_owner != index) return 0;
   uid_owner_t *owner = &owners[index];
-  if (owner->generation != generation) return 0;
+  int ready = owner->frame_depth ? owner->frame_ready : product_vpn_uid_resolver_ready();
+  if (!ready || owner->generation != generation) return 0;
   owner->pool = pool;
   owner->vm = vm;
   *result = owner;

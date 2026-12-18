@@ -43,6 +43,7 @@ struct clib_file_s {
   char *description;
 };
 #define PRODUCT_VPN_RETURN_WORKERS 2
+#define CLIB_CACHE_LINE_BYTES 64
 #define clib_net_to_host_u64 be64toh
 #define clib_host_to_net_u64 htobe64
 #define format(...) NULL

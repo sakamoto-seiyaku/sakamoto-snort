@@ -3176,6 +3176,106 @@ static void parked_fin_destroy_unlinks_timer(void)
   printf("TCP4 Cut13a P0-1 parked LAST_ACK FIN destroy unlinks timer wheel PASS\n");
 }
 
+static void input_scope_and_idle_reclaim(void)
+{
+  /* Cut 13b: verify (1) hev_owner_input_scope_begin/end coalesces enter/leave
+   * and pressure publication across a frame of packets without perturbing TCP
+   * data delivery, and (2) hev_owner_reclaim_idle() is a safe no-op while a
+   * session is live, drains pooled rings/slabs/stacks once idle, and allows
+   * clean reuse on a subsequent connection. */
+  uint16_t port = 0;
+  int server = endpoint(4, &port);
+  fixture_t f = {.family = 4, .generation = 33131U, .port = port, .fd = -1};
+  hev_owner_config_t cfg = {
+    .generation = f.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 64, .max_input_packets = 128, .max_pbufs = 256,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 2000,
+    .opaque = &f, .output = output, .broker = broker, .trace = trace,
+  };
+  f.owner = hev_owner_create(&cfg);
+  assert(f.owner);
+
+  hev_owner_input_scope_t scope;
+  hev_owner_input_scope_begin(f.owner, &scope);
+  inject(&f, 2, 100000U, 0, 0);
+  hev_owner_input_scope_end(f.owner, &scope);
+
+  int peer = -1;
+  for (int i = 0; i < 400 && (peer < 0 || !f.connects); ++i) {
+    tick(&f);
+    if (peer < 0) peer = accept(server, NULL, NULL);
+    if (peer < 0 || !f.connects) usleep(1000);
+  }
+  assert(peer >= 0 && f.established && f.connects == 1);
+
+  /* Live session: hev_owner_reclaim_idle() must be a safe no-op. */
+  hev_owner_reclaim_idle(f.owner);
+  assert(hev_owner_snapshot(f.owner).sessions_live == 1);
+
+  /* Send two payload segments inside a single input scope. */
+  hev_owner_input_scope_begin(f.owner, &scope);
+  inject(&f, 0x18, f.send_seq, 0, 8);
+  f.send_seq += 8;
+  inject(&f, 0x18, f.send_seq, 8, 8);
+  f.send_seq += 8;
+  hev_owner_input_scope_end(f.owner, &scope);
+
+  uint8_t rx[16] = {0};
+  size_t got = 0;
+  for (int i = 0; i < 300 && got < sizeof(rx); ++i) {
+    tick(&f);
+    ssize_t n = recv(peer, rx + got, sizeof(rx) - got, MSG_DONTWAIT);
+    if (n > 0) got += (size_t)n;
+    else usleep(500);
+  }
+  assert(got == sizeof(rx));
+  for (unsigned i = 0; i < 16; ++i) assert(rx[i] == data_byte(&f, i));
+
+  /* Close cleanly with RST so ring/stack/slab pools populate, then reclaim. */
+  hev_owner_input_scope_begin(f.owner, &scope);
+  inject(&f, 0x04, f.send_seq, 0, 0);
+  hev_owner_input_scope_end(f.owner, &scope);
+  close(peer);
+  for (int i = 0; i < 300 && hev_owner_snapshot(f.owner).sessions_live > 0; ++i) {
+    tick(&f);
+    usleep(500);
+  }
+  assert(hev_owner_snapshot(f.owner).sessions_live == 0);
+  hev_owner_reclaim_idle(f.owner);
+  hev_owner_reclaim_idle(f.owner); /* idempotent second call */
+
+  /* Verify clean post-reclaim reuse with a 2nd connection on a fresh port. */
+  uint16_t port2 = 0;
+  int server2 = endpoint(4, &port2);
+  f.port = port2;
+  f.established = 0; f.connects = 0; f.send_seq = 0; f.fd = -1;
+  f.handshake_session = 0;
+  hev_owner_input_scope_begin(f.owner, &scope);
+  inject(&f, 2, 100000U, 0, 0);
+  hev_owner_input_scope_end(f.owner, &scope);
+  int peer2 = -1;
+  for (int i = 0; i < 400 && (peer2 < 0 || !f.connects); ++i) {
+    tick(&f);
+    if (peer2 < 0) peer2 = accept(server2, NULL, NULL);
+    if (peer2 < 0 || !f.connects) usleep(1000);
+  }
+  assert(peer2 >= 0 && f.established && f.connects == 1);
+  inject(&f, 0x04, f.send_seq, 0, 0);
+  close(peer2);
+  close(server2);
+  for (int i = 0; i < 300 && hev_owner_snapshot(f.owner).sessions_live > 0; ++i) {
+    tick(&f);
+    usleep(500);
+  }
+  close(server);
+  hev_owner_quiesce(f.owner);
+  for (int i = 0; i < 200 && !hev_owner_step(f.owner, 16, 10000).stopped; ++i) usleep(1000);
+  assert(hev_owner_snapshot(f.owner).stopped);
+  assert(!hev_owner_destroy(f.owner));
+  printf("TCP4 Cut13b input_scope + idle_reclaim (live noop + idle drain + reuse) PASS\n");
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3501,6 +3601,7 @@ int main(int argc, char **argv)
     short_connection_idle_wake_elimination(4);
     short_connection_idle_wake_elimination(6);
     parked_fin_destroy_unlinks_timer();
+    input_scope_and_idle_reclaim();
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :

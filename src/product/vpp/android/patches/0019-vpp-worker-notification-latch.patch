@@ -1,5 +1,5 @@
 diff --git a/src/vlib/file.c b/src/vlib/file.c
-index 9004378..59a4340 100644
+index 55f86fc..7a37b90 100644
 --- a/src/vlib/file.c
 +++ b/src/vlib/file.c
 @@ -73,11 +73,47 @@ vlib_file_update (clib_file_t *f, clib_file_update_type_t update_type)
@@ -61,17 +61,37 @@ index 9004378..59a4340 100644
  
    if (vm->wakeup_fd < 0)
      clib_panic ("failed to initialize wakeup event for thread %u",
-@@ -119,6 +155,19 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -119,6 +155,39 @@ vlib_file_poll (vlib_main_t *vm)
  #endif
    u32 ticks;
    u8 slept = 0;
++  static struct
++  {
++    u8 budget;
++  } __attribute__ ((aligned (CLIB_CACHE_LINE_BYTES)))
++  vlib_busy_epoll_skip[64];
 +
 +  /* Fast busy path: when local work is already queued, leave wakeup_pending
-+   * latched so concurrent publishers coalesce without write(eventfd) syscalls,
-+   * and run non-blocking epoll_wait(0) with zero idle spin once work drains. */
++   * latched so concurrent publishers coalesce without write(eventfd) syscalls.
++   * On worker threads whose previous non-sleeping epoll_wait(0) saw zero
++   * non-wakeup business FD events, coalesce up to 3 consecutive busy
++   * epoll_wait(0) calls while honoring wait_at_barrier; clear budget
++   * immediately once local work drains so idle sleep is never delayed. */
 +  if (vec_len (nm->pending_frames) || vec_len (nm->sched_node_pending) ||
 +      __atomic_load_n (&vm->handoff_queue_pending_bmp, __ATOMIC_RELAXED))
-+    goto epoll;
++    {
++      if (!is_main && vm->thread_index < ARRAY_LEN (vlib_busy_epoll_skip) &&
++          vlib_busy_epoll_skip[vm->thread_index].budget &&
++          !__atomic_load_n (vlib_worker_threads->wait_at_barrier,
++                            __ATOMIC_ACQUIRE))
++        {
++          vlib_busy_epoll_skip[vm->thread_index].budget--;
++          return;
++        }
++      goto epoll;
++    }
++  if (!is_main && vm->thread_index < ARRAY_LEN (vlib_busy_epoll_skip))
++    vlib_busy_epoll_skip[vm->thread_index].budget = 0;
 +
 +  /* Acknowledge before inspecting work. A later publisher must notify again. */
 +  vlib_worker_wake_ack (vm);
@@ -81,7 +101,7 @@ index 9004378..59a4340 100644
  
    /*
     * If we've been asked for a fixed-sleep between main loop polls,
-@@ -147,7 +196,8 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -147,7 +216,8 @@ vlib_file_poll (vlib_main_t *vm)
    if (vlib_last_vectors_per_main_loop (vm) >= 2)
      goto skip_loops;
  
@@ -91,7 +111,7 @@ index 9004378..59a4340 100644
    if (nm->input_node_counts_by_state[VLIB_NODE_STATE_POLLING])
      goto skip_loops;
  
-@@ -157,8 +207,8 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -157,8 +227,8 @@ vlib_file_poll (vlib_main_t *vm)
  
    if (is_main == 0)
      {
@@ -102,7 +122,7 @@ index 9004378..59a4340 100644
  
  #ifndef SAKAMOTO_ANDROID_WORKER_IDLE_IGNORES_RECENT_BARRIER_HOLDOFF
        if (vlib_get_first_main ()->time_last_barrier_release + 0.5 >=
-@@ -213,7 +263,6 @@ epoll:
+@@ -213,13 +283,14 @@ epoll:
  			    ARRAY_LEN (epoll_events), timeout_ms);
  
    __atomic_store_n (&vm->thread_sleeps, 0, __ATOMIC_RELAXED);
@@ -110,6 +130,47 @@ index 9004378..59a4340 100644
  
    if (n_fds_ready < 0)
      {
+       if (unix_error_is_fatal (errno))
+ 	vlib_panic_with_error (vm, clib_error_return_unix (0, "epoll_wait"));
+ 
++      if (!is_main && vm->thread_index < ARRAY_LEN (vlib_busy_epoll_skip))
++        vlib_busy_epoll_skip[vm->thread_index].budget = 0;
+       /* non fatal error (e.g. EINTR). */
+       return;
+     }
+@@ -229,11 +300,14 @@ epoll:
+   if (slept && n_fds_ready > 0)
+     vm->sleep_fd_event_count++;
+ 
++  int had_business_fd = 0;
+   for (e = epoll_events; e < epoll_events + n_fds_ready; e++)
+     {
+       clib_file_t *f = e->data.ptr;
+       clib_error_t *err;
+ 
++      if (f->active && (int) f->file_descriptor != vm->wakeup_fd)
++        had_business_fd = 1;
+       if (PREDICT_FALSE (!f->active))
+ 	{
+ 	  foreach_int (flag, EPOLLIN, EPOLLOUT, EPOLLERR)
+@@ -296,6 +370,17 @@ epoll:
+       goto epoll;
+     }
+ 
++  if (!is_main && vm->thread_index < ARRAY_LEN (vlib_busy_epoll_skip))
++    {
++      if (!slept && !had_business_fd &&
++          (vec_len (nm->pending_frames) || vec_len (nm->sched_node_pending) ||
++           __atomic_load_n (&vm->handoff_queue_pending_bmp,
++                            __ATOMIC_RELAXED)))
++        vlib_busy_epoll_skip[vm->thread_index].budget = 3;
++      else
++        vlib_busy_epoll_skip[vm->thread_index].budget = 0;
++    }
++
+   /* removing fd from epoll instance doesn't remove event from epoll queue
+    * so we need to be sure epoll queue is empty before freeing */
+   clib_file_free_deleted (&file_main, vm->thread_index);
 diff --git a/src/vlib/threads.h b/src/vlib/threads.h
 index 490c99b..42b16a7 100644
 --- a/src/vlib/threads.h

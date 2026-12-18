@@ -96,6 +96,11 @@ void hev_lwip_direct_ring_free(void *ptr, size_t bytes)
   if (ctx && ctx->slab_cache_enabled &&
       ctx->ring_pool_count < (sizeof(ctx->ring_pool) / sizeof(ctx->ring_pool[0])) &&
       map_bytes <= 300000U) {
+    /* Return any fallback-dirtied ring pages beyond page 0 to the OS while
+     * preserving the hot VMA in ring_pool to avoid mmap_lock/TLBI churn. */
+    size_t ps = ctx->ring_page_size ? ctx->ring_page_size : 4096U;
+    if (map_bytes > ps)
+      (void)madvise((uint8_t *)ptr + ps, map_bytes - ps, MADV_DONTNEED);
     unsigned idx = ctx->ring_pool_count++;
     ctx->ring_pool[idx].ptr = ptr;
     ctx->ring_pool[idx].map_bytes = map_bytes;

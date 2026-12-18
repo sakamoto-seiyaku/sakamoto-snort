@@ -308,6 +308,20 @@ typedef struct {
 hev_owner_t *hev_owner_create (const hev_owner_config_t *config);
 /* Owner thread only. A recovery hint wakes FIFO tasks, never reserves output. */
 uint32_t hev_owner_notify_return_credit (hev_owner_t *owner, uint64_t generation, uint32_t available);
+/* Optional frame-scoped owner context binding: amortizes TLS context bind and
+ * publish_input_pressure across a contiguous batch of hev_owner_input_* calls
+ * on the same owner thread. Must be balanced with hev_owner_input_scope_end. */
+typedef struct {
+  void *scheduler;
+  void *lwip;
+  int active;
+} hev_owner_input_scope_t;
+int hev_owner_input_scope_begin (hev_owner_t *owner, hev_owner_input_scope_t *scope);
+void hev_owner_input_scope_end (hev_owner_t *owner, hev_owner_input_scope_t *scope);
+/* Reclaim idle ring_pool, lwIP slab cache, and coroutine stack_pool pages when
+ * the owner has zero live sessions, pending UDP batches, or borrowed buffers. */
+void hev_owner_reclaim_idle (hev_owner_t *owner);
+
 hev_owner_input_result_t hev_owner_input_copy (
   hev_owner_t *owner, const uint8_t *l3, size_t length,
   const hev_owner_facts_t *facts, uint64_t generation);

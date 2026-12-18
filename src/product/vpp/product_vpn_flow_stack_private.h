@@ -128,5 +128,15 @@ int product_vpn_flow_stack_set_direct_underlay(product_vpn_flow_stack_t *stack,
   uint64_t generation, uint32_t mode, uint64_t epoch, uint64_t net_handle,
   uint32_t context, int context_known);
 void product_vpn_flow_stack_mark_reactor_ready(product_vpn_flow_stack_t *stack);
+typedef struct {
+  void *scheduler;
+  void *lwip;
+  int active;
+} product_vpn_flow_stack_input_scope_t;
+int product_vpn_flow_stack_input_scope_begin(product_vpn_flow_stack_t *stack,
+  product_vpn_flow_stack_input_scope_t *scope);
+void product_vpn_flow_stack_input_scope_end(product_vpn_flow_stack_t *stack,
+  product_vpn_flow_stack_input_scope_t *scope);
+void product_vpn_flow_stack_reclaim_idle(product_vpn_flow_stack_t *stack);
 
 #endif

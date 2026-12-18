@@ -113,6 +113,13 @@ uint16_t sakamoto_lwip_chksum_copy(void *dst, const void *src, uint16_t len);
 #define LWIP_CHKSUM sakamoto_lwip_chksum
 #define LWIP_CHKSUM_COPY sakamoto_lwip_chksum_copy
 #endif
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && \
+    (defined(__GNUC__) || defined(__clang__))
+static inline uint16_t sakamoto_lwip_htons(uint16_t x) { return __builtin_bswap16(x); }
+static inline uint32_t sakamoto_lwip_htonl(uint32_t x) { return __builtin_bswap32(x); }
+#define lwip_htons(x) sakamoto_lwip_htons((uint16_t)(x))
+#define lwip_htonl(x) sakamoto_lwip_htonl((uint32_t)(x))
+#endif
 #define LWIP_DONT_PROVIDE_BYTEORDER_FUNCTIONS
 
 #endif

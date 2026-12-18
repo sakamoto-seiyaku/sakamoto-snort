@@ -75,6 +75,8 @@ typedef struct {
   u64 tcp_admission_failed, tcp_identity_rejected;
   const product_l4_policy_view_t *event_view;
   u64 event_revision;
+  product_policy_snapshot_t policy_snapshot;
+  u8 policy_snapshot_in_use;
   root_dns_watch_t watches[ROOT_DNS_WATCHES];
   root_dns_reply_t reply[ROOT_DNS_REPLIES];
 } root_dns_owner_t;
@@ -251,8 +253,14 @@ static int root_dns_policy_acquire (void *opaque, const product_dns_proxy_input_
 {
   root_dns_owner_t *owner = opaque;
   product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_policy_snapshot_t *snapshot = malloc (sizeof (*snapshot));
-  if (!snapshot) return 0;
+  product_policy_snapshot_t *snapshot;
+  if (!owner->policy_snapshot_in_use) {
+    owner->policy_snapshot_in_use = 1;
+    snapshot = &owner->policy_snapshot;
+  } else {
+    snapshot = malloc (sizeof (*snapshot));
+    if (!snapshot) return 0;
+  }
   product_policy_snapshot_acquire (graph, snapshot);
   owner->event_view = &snapshot->bank->view; owner->event_revision = snapshot->identity.revision;
   out->borrow = snapshot; out->view = &snapshot->bank->view;
@@ -308,7 +316,11 @@ static void root_dns_policy_release (void *opaque, product_dns_proxy_snapshot_t 
 {
   root_dns_owner_t *owner = opaque;
   product_policy_snapshot_release (&product_packet_graph_main, snapshot->borrow);
-  free (snapshot->borrow); snapshot->borrow = NULL;
+  if (snapshot->borrow == &owner->policy_snapshot)
+    owner->policy_snapshot_in_use = 0;
+  else
+    free (snapshot->borrow);
+  snapshot->borrow = NULL;
   owner->event_view = NULL; owner->event_revision = 0;
 }
 

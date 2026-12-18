@@ -234,5 +234,11 @@
     "file": "0043-hev-task-io-wake-mask.patch",
     "sha256": "45ed109a93d877197f7bedfc532e4f8220dec68aec7883fb370f1da7a3af1919",
     "purpose": "Suppress spurious POLLOUT-only epoll wakeups on parked Direct TCP tasks with empty upload queues"
+  },
+  {
+    "file": "0044-hev-task-tls-fast-context.patch",
+    "sha256": "29ddaa31db34cf70887f01abb8430750e2bc386b224d9d171283db2dabd2a744",
+    "purpose": "Replace pthread_once/pthread_getspecific in hev-task-system and hev-memory-allocator with standard _Thread_local (TLSDESC, zero DF_STATIC_TLS)",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]
