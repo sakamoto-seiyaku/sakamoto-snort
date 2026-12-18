@@ -90,7 +90,7 @@ static u32 vlib_handoff_queue_dequeue_inline(vlib_main_t *vm,
 '''
 suffix = r'''
   /* Stop at epoll entry, retaining the actual sleep announcement. */
-  (void)e; (void)epoll_events; (void)n_fds_ready; (void)had_io_ready;
+  (void)e; (void)epoll_events; (void)n_fds_ready;
   assert(slept == vm->thread_sleeps);
   selected_timeout = timeout_ms;
 }
@@ -102,19 +102,6 @@ static void check_gate(vlib_main_t *vm, int expected_ms) {
   assert(!vm->wakeup_pending && !vm->file_poll_no_sleep_epolls);
   assert(!vm->file_poll_skip_loops);
   vm->thread_sleeps = 0; /* epoll return */
-}
-
-static void drain_micro_poll_to_sleep(vlib_main_t *vm, int ep) {
-  struct epoll_event event = {0};
-  assert(vm->file_poll_no_sleep_epolls == 64);
-  for (unsigned k = 64; k > 0; --k) {
-    vlib_file_poll(vm);
-    assert(selected_timeout == 0 && !vm->thread_sleeps);
-    assert(vm->file_poll_no_sleep_epolls == k - 1);
-  }
-  /* Next poll runs vlib_worker_wake_ack, drains wakeup_fd, and sleeps. */
-  check_gate(vm, 1000);
-  assert(epoll_wait(ep, &event, 1, 0) == 0);
 }
 
 static void check_worker(unsigned index) {
@@ -145,12 +132,9 @@ static void check_worker(unsigned index) {
   check_gate(vm, 1000);
   vm->node_main.sched_node_pending.length = 1;
   vlib_file_poll(vm);
-  assert(selected_timeout == 0 && !vm->thread_sleeps && vm->file_poll_no_sleep_epolls == 64);
-  /* Barrier immediately clears micro-poll budget. */
+  assert(selected_timeout == 0 && !vm->thread_sleeps && !vm->file_poll_no_sleep_epolls);
   vm->node_main.sched_node_pending.length = 0;
   barrier = 1;
-  vlib_file_poll(vm);
-  assert(selected_timeout == 0 && !vm->thread_sleeps && vm->file_poll_no_sleep_epolls == 0);
   check_gate(vm, 0);
   barrier = 0;
   timer_ticks = 3;
@@ -159,11 +143,12 @@ static void check_worker(unsigned index) {
   vm->handoff_queue_pending_bmp = UINT64_C(1) << 63;
   vlib_thread_wakeup(index); /* publication while the consumer is still active */
   assert(vm->wakeup_pending && epoll_wait(ep, &event, 1, 0) == 1);
-  /* Busy path leaves wakeup_pending latched (coalescing further writes) and arms micro-poll. */
+  /* Busy path leaves wakeup_pending latched (coalescing further writes) with zero spin. */
   vlib_file_poll(vm);
-  assert(selected_timeout == 0 && vm->wakeup_pending == 1 && vm->file_poll_no_sleep_epolls == 64);
+  assert(selected_timeout == 0 && vm->wakeup_pending == 1 && !vm->file_poll_no_sleep_epolls);
   vm->handoff_queue_pending_bmp = 0;
-  drain_micro_poll_to_sleep(vm, ep);
+  check_gate(vm, 1000);
+  assert(epoll_wait(ep, &event, 1, 0) == 0);
 
   /* Publish after the last readiness check. The fd must be ready without
    * waiting for the idle timeout, and the next burst must rearm it. */
@@ -186,7 +171,9 @@ static void check_worker(unsigned index) {
     vlib_file_poll(vm);
     assert(selected_timeout == 0 && !vm->thread_sleeps && vm->wakeup_pending == 1);
     vm->node_main.pending_frames.length = 0;
-    drain_micro_poll_to_sleep(vm, ep);
+    /* Work drained: immediate wake_ack + sleep with zero spin. */
+    check_gate(vm, 1000);
+    assert(epoll_wait(ep, &event, 1, 0) == 0);
   }
 
   /* A genuinely polling node still vetoes sleep. */

@@ -61,31 +61,17 @@ index 9004378..59a4340 100644
  
    if (vm->wakeup_fd < 0)
      clib_panic ("failed to initialize wakeup event for thread %u",
-@@ -119,6 +155,33 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -119,6 +155,19 @@ vlib_file_poll (vlib_main_t *vm)
  #endif
    u32 ticks;
    u8 slept = 0;
-+  u8 had_io_ready = 0;
 +
 +  /* Fast busy path: when local work is already queued, leave wakeup_pending
 +   * latched so concurrent publishers coalesce without write(eventfd) syscalls,
-+   * arm bounded worker micro-poll, and run non-blocking epoll_wait(0). */
++   * and run non-blocking epoll_wait(0) with zero idle spin once work drains. */
 +  if (vec_len (nm->pending_frames) || vec_len (nm->sched_node_pending) ||
 +      __atomic_load_n (&vm->handoff_queue_pending_bmp, __ATOMIC_RELAXED))
-+    {
-+      if (!is_main)
-+	vm->file_poll_no_sleep_epolls = 64;
-+      goto epoll;
-+    }
-+
-+  if (!is_main && vm->file_poll_no_sleep_epolls)
-+    {
-+      if (__atomic_load_n (vlib_worker_threads->wait_at_barrier, __ATOMIC_ACQUIRE))
-+	vm->file_poll_no_sleep_epolls = 0;
-+      else
-+	vm->file_poll_no_sleep_epolls--;
-+      goto epoll;
-+    }
++    goto epoll;
 +
 +  /* Acknowledge before inspecting work. A later publisher must notify again. */
 +  vlib_worker_wake_ack (vm);
@@ -95,7 +81,7 @@ index 9004378..59a4340 100644
  
    /*
     * If we've been asked for a fixed-sleep between main loop polls,
-@@ -147,7 +210,8 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -147,7 +196,8 @@ vlib_file_poll (vlib_main_t *vm)
    if (vlib_last_vectors_per_main_loop (vm) >= 2)
      goto skip_loops;
  
@@ -105,7 +91,7 @@ index 9004378..59a4340 100644
    if (nm->input_node_counts_by_state[VLIB_NODE_STATE_POLLING])
      goto skip_loops;
  
-@@ -157,8 +221,8 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -157,8 +207,8 @@ vlib_file_poll (vlib_main_t *vm)
  
    if (is_main == 0)
      {
@@ -116,33 +102,13 @@ index 9004378..59a4340 100644
  
  #ifndef SAKAMOTO_ANDROID_WORKER_IDLE_IGNORES_RECENT_BARRIER_HOLDOFF
        if (vlib_get_first_main ()->time_last_barrier_release + 0.5 >=
-@@ -213,7 +277,6 @@ epoll:
+@@ -213,7 +263,6 @@ epoll:
  			    ARRAY_LEN (epoll_events), timeout_ms);
  
    __atomic_store_n (&vm->thread_sleeps, 0, __ATOMIC_RELAXED);
 -  __atomic_store_n (&vm->wakeup_pending, 0, __ATOMIC_RELAXED);
  
    if (n_fds_ready < 0)
-     {
-@@ -251,6 +314,9 @@ epoll:
- 	}
-       else if (PREDICT_TRUE (!(e->events & EPOLLERR)))
- 	{
-+	  if ((e->events & (EPOLLIN | EPOLLOUT)) &&
-+	      (int) f->file_descriptor != vm->wakeup_fd)
-+	    had_io_ready = 1;
- 	  if (e->events & EPOLLIN)
- 	    {
- 	      f->read_events++;
-@@ -289,6 +355,9 @@ epoll:
- 	}
-     }
- 
-+  if (had_io_ready && !is_main)
-+    vm->file_poll_no_sleep_epolls = 64;
-+
-   /* maximum epoll events received, there may be more ... */
-   if (n_fds_ready == ARRAY_LEN (epoll_events))
      {
 diff --git a/src/vlib/threads.h b/src/vlib/threads.h
 index 490c99b..42b16a7 100644
