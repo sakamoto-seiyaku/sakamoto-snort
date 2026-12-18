@@ -7,151 +7,101 @@
 
 #![cfg(target_os = "android")]
 
-use nsh::jni::{
-    JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JObject, JString, JValue},
-    sys::jlong,
+mod host_bridge;
+mod jni;
+
+use nsh_core::prelude::*;
+use sakamoto_ui::{
+    ControlClient, HostAction, PermissionRequirement, ProfileOption, ProfileSelector,
+    RuntimeProfile, Timeouts, UiCapabilities, UiContext, app_root,
 };
-use sakamoto_ui::{App, PlatformMode, UiConfig, configure};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
+use std::time::Duration;
 
 nsh::ui_sets!(vec![nsh_base::registry(), sakamoto_ui::registry()]);
-nsh::main!(nsh::Root::of::<App>());
+nsh::main!(android_root());
 
-struct HostBridgeState {
-    vm: JavaVM,
-    callback: GlobalRef,
+const ENSURE_SERVICE: HostAction = HostAction("ensure_runtime_service");
+
+const MODES: ProfileSelector = ProfileSelector {
+    title: "Android 运行模式 (仅移动端)",
+    description: "Root 模式使用 KernelSU + NFQUEUE；VPN 模式使用本地 VpnService，免 Root 即可运行。",
+    options: &[
+        ProfileOption {
+            profile: RuntimeProfile::Root,
+            label: "Root 模式 (NFQUEUE)",
+            prepare: Some(ENSURE_SERVICE),
+        },
+        ProfileOption {
+            profile: RuntimeProfile::Vpn,
+            label: "VPN 模式 (免 Root)",
+            prepare: Some(HostAction("prepare_vpn")),
+        },
+    ],
+};
+
+const PERMISSIONS: &[PermissionRequirement] = &[
+    PermissionRequirement {
+        code: "root_authorization_required",
+        title: "需要恢复 Root / KernelSU 授权",
+        guidance: "卸载或重装 APK 可能重置 KernelSU 超级用户授权。请打开 KernelSU 管理器重新开启本应用超级用户权限，或切换至 VPN 模式。",
+        matches_message: Some(|s| s.contains("root") && s.contains("denied")),
+        prompt: None,
+    },
+    PermissionRequirement {
+        code: "notification_required",
+        title: "需要系统通知权限",
+        guidance: "前台保活服务需要通知权限。请授予通知权限后重试启动。",
+        matches_message: None,
+        prompt: Some((
+            "申请通知权限",
+            HostAction("request_notification_permission"),
+        )),
+    },
+    PermissionRequirement {
+        code: "vpn_permission_required",
+        title: "需要系统 VPN 授权",
+        guidance: "请在系统弹窗中同意建立本地 VPN 接口后重试启动。",
+        matches_message: Some(|s| {
+            s.contains("vpn")
+                && (s.contains("permission") || s.contains("prepare") || s.contains("denied"))
+        }),
+        prompt: Some(("申请 VPN 授权", HostAction("request_vpn_permission"))),
+    },
+];
+
+#[component]
+fn ConfigurationError() -> impl IntoElement {
+    text("未收到控制端点配置，请重新打开应用。")
 }
 
-struct ActiveHostBridge {
-    token: u64,
-    state: Arc<HostBridgeState>,
-}
-
-static HOST_BRIDGE: OnceLock<RwLock<Option<ActiveHostBridge>>> = OnceLock::new();
-static NEXT_BRIDGE_TOKEN: AtomicU64 = AtomicU64::new(1);
-
-fn host_bridge_slot() -> &'static RwLock<Option<ActiveHostBridge>> {
-    HOST_BRIDGE.get_or_init(|| RwLock::new(None))
-}
-
-fn dispatch_android_host_action(action: &str) -> Result<String, String> {
-    // Clone Arc and release the RwLock BEFORE invoking JNI so UI-thread
-    // onDestroy -> nativeClearHostBridge can never deadlock on the write lock.
-    let state = {
-        let guard = host_bridge_slot()
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|active| Arc::clone(&active.state))
+fn android_root() -> nsh::Root {
+    let Some((endpoint, token)) = jni::take_launch() else {
+        return nsh::Root::of::<ConfigurationError>();
     };
-    let Some(state) = state else {
-        return Ok(String::new());
-    };
-    let mut env = state
-        .vm
-        .attach_current_thread()
-        .map_err(|e| format!("JNI attach failed: {e}"))?;
-    let jaction = env
-        .new_string(action)
-        .map_err(|e| format!("JNI string allocation failed: {e}"))?;
-    let call_res = env.call_method(
-        state.callback.as_obj(),
-        "onHostAction",
-        "(Ljava/lang/String;)Ljava/lang/String;",
-        &[JValue::Object(&JObject::from(jaction))],
-    );
-    match call_res {
-        Ok(val) => {
-            if let Ok(obj) = val.l() {
-                if !obj.is_null() {
-                    let jstr = JString::from(obj);
-                    if let Ok(err_msg) = env.get_string(&jstr) {
-                        let msg: String = err_msg.into();
-                        if !msg.is_empty() {
-                            return Err(msg);
-                        }
-                    }
-                }
-            }
-            Ok(String::new())
-        }
-        Err(err) => {
-            let _ = env.exception_clear();
-            Err(format!("Android host action failed: {err}"))
-        }
-    }
-}
-
-/// Called by `MainActivity` before `NshView.runRustApp("nsh")` to supply the
-/// canonical Unix Domain Socket path and a thin Activity permission bridge.
-/// Returns an instance token to pass back to `nativeClearHostBridge`.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_sakamoto_snort_androidruntime_MainActivity_nativeConfigure(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    socket_path: JString<'_>,
-    host_bridge: JObject<'_>,
-) -> jlong {
-    let result = catch_unwind(AssertUnwindSafe(move || {
-        let path_str: String = match env.get_string(&socket_path) {
-            Ok(s) => s.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return 0_i64;
-            }
-        };
-
-        let mut token = 0_u64;
-        if !host_bridge.is_null() {
-            if let (Ok(vm), Ok(global)) = (env.get_java_vm(), env.new_global_ref(host_bridge)) {
-                token = NEXT_BRIDGE_TOKEN.fetch_add(1, Ordering::Relaxed);
-                let active = ActiveHostBridge {
-                    token,
-                    state: Arc::new(HostBridgeState {
-                        vm,
-                        callback: global,
-                    }),
-                };
-                *host_bridge_slot()
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(active);
-            } else {
-                let _ = env.exception_clear();
-            }
-        }
-
-        configure(UiConfig {
-            socket_path: PathBuf::from(path_str),
-            platform: PlatformMode::Android,
-            refresh_interval_ms: Some(4_000),
-            ipc_timeout_ms: 8_000,
-            host_action: Some(Arc::new(dispatch_android_host_action)),
-        });
-        token as jlong
-    }));
-    result.unwrap_or(0)
-}
-
-/// Clears the `MainActivity` GlobalRef when the matching Activity instance is destroyed.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_sakamoto_snort_androidruntime_MainActivity_nativeClearHostBridge(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    token: jlong,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(move || {
-        if token <= 0 {
-            return;
-        }
-        let target = token as u64;
-        let mut guard = host_bridge_slot()
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|active| active.token == target) {
-            *guard = None;
-        }
-    }));
+    let timeout = Duration::from_secs(8);
+    app_root(UiContext {
+        client: Arc::new(ControlClient::with_timeouts(
+            endpoint.as_str(),
+            Timeouts {
+                connect: timeout,
+                read: timeout,
+                write: timeout,
+            },
+        )),
+        capabilities: UiCapabilities {
+            host_name: "Android 独立后台服务 (:runtime)",
+            description: "Android UI 与 :runtime 独立进程解耦；Root 需 KernelSU 授权，VPN 需系统 VpnService 授权。",
+            endpoint,
+            connected_label: "Unix Socket 已连接",
+            unavailable_guidance: "独立后台服务 (:runtime) 尚未就绪或已停止。请点击“重新连接 / 刷新”或启动服务。",
+            fault_guidance: "请查看诊断页日志或点击停止后重新启动后台服务。",
+            selector: Some(MODES),
+            permissions: PERMISSIONS,
+            reconnect: Some(ENSURE_SERVICE),
+            health_ping: true,
+        },
+        host_actions: Arc::new(host_bridge::AndroidHost(token)),
+        refresh_interval: Some(Duration::from_secs(4)),
+    })
 }

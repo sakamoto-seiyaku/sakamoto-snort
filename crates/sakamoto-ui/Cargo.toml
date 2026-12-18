@@ -1,7 +1,8 @@
 [package]
 name = "sakamoto-ui"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
@@ -10,8 +11,3 @@ nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-
 nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
 sakamoto-control-ipc = { path = "../control-ipc" }
 serde_json = "1.0"
-
-[dev-dependencies]
-nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
-nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
-sakamoto-product-core = { path = "../product-core" }

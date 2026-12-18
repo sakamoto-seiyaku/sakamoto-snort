@@ -1,4 +1,5 @@
 //! Call-owned import preparation. VPP owns the saved source and compilation.
+use crate::rules::DirectRuleInput;
 use crate::rule_config::{GroupEdge, RuleBinding, SourceMetadata};
 use crate::{DirectRule, DomainEntry, ProductCore, RuleConfigRequest, RuleConfigStatus};
 use sakamoto_control_ipc::{

@@ -1,0 +1,17 @@
+[package]
+name = "sakamoto-product-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+sakamoto-control-ipc = { path = "../control-ipc" }
+sakamoto-product-core = { path = "../product-core" }
+sakamoto-product-store = { path = "../product-store" }
+sakamoto-ui = { path = "../sakamoto-ui" }
+serde_json = "1.0"
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }

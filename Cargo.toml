@@ -1,10 +1,33 @@
 [workspace]
-members = ["crates/control-ipc", "crates/product-core", "crates/sakamoto-ui"]
-exclude = ["crates/sakamoto-ui-linux", "crates/sakamoto-ui-android"]
+members = [
+    "crates/control-ipc",
+    "crates/product-observation",
+    "crates/product-store",
+    "crates/product-native-sys",
+    "crates/product-core",
+    "crates/product-runtime-ffi",
+    "crates/product-host",
+    "crates/product-e2e",
+    "crates/sakamoto-ui",
+    "crates/sakamoto-ui-linux",
+    "crates/sakamoto-ui-android",
+]
+default-members = [
+    "crates/control-ipc",
+    "crates/product-observation",
+    "crates/product-store",
+    "crates/product-native-sys",
+    "crates/product-core",
+    "crates/product-runtime-ffi",
+    "crates/product-host",
+    "crates/product-e2e",
+    "crates/sakamoto-ui",
+]
 resolver = "2"
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
+rust-version = "1.97"
 license = "AGPL-3.0-only"
 version = "0.1.0"
 
@@ -18,3 +41,9 @@ debug = 0
 
 [profile.release]
 panic = "abort"
+
+[profile.host-hooks]
+inherits = "dev"
+
+[profile.host-vapi-contract]
+inherits = "dev"

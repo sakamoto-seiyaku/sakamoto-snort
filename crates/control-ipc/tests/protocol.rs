@@ -6,6 +6,7 @@ use serde_json::json;
 use std::io::{BufReader, Cursor, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
 #[test]
@@ -146,23 +147,53 @@ fn client_round_trips_and_distinguishes_remote_and_protocol_errors() {
 
 #[test]
 fn client_read_deadline_is_a_transport_error() {
-    let path = SocketPath::new("timeout");
+    check_read_deadline("timeout-partial", Duration::from_millis(120), true);
+}
+
+#[test]
+fn client_read_deadline_without_response_is_a_transport_error() {
+    check_read_deadline("timeout-silent", Duration::from_millis(40), false);
+}
+
+fn check_read_deadline(name: &str, read: Duration, partial_frame: bool) {
+    let path = SocketPath::new(name);
     let listener = UnixListener::bind(&path.0).unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (sent_tx, sent_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let _ = read_frame(&mut BufReader::new(&stream)).unwrap().unwrap();
-        stream.write_all(b"{").unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let request = read_frame(&mut BufReader::new(&stream)).unwrap().unwrap();
+        assert!(matches!(
+            decode_request(&request).unwrap(),
+            ControlRequest::Ping
+        ));
+        if partial_frame {
+            stream.write_all(b"{").unwrap();
+            stream.flush().unwrap();
+            sent_tx.send(()).unwrap();
+        }
+        // Keep the response open until the client reports its own deadline.
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     });
+    ready_rx.recv().unwrap();
     let client = ControlClient::with_timeouts(
         &path.0,
         Timeouts {
-            read: Duration::from_millis(30),
+            read,
             ..Timeouts::default()
         },
     );
     assert!(matches!(client.ping(), Err(ClientError::Transport(error))
         if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
+    if partial_frame {
+        assert!(
+            sent_rx.try_recv().is_ok(),
+            "partial frame not sent before timeout"
+        );
+    }
+    done_tx.send(()).unwrap();
     worker.join().unwrap();
 }
 

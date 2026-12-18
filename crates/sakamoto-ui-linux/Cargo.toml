@@ -1,14 +1,23 @@
 [package]
 name = "sakamoto-ui-linux"
-version = "0.1.0"
-edition = "2024"
-license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
+
+[features]
+default = []
+desktop-gtk = ["dep:nsh-platform-linux", "dep:sakamoto-ui"]
+
+[lib]
+path = "src/endpoint.rs"
 
 [[bin]]
 name = "sakamoto-ui-linux"
 path = "src/main.rs"
+required-features = ["desktop-gtk"]
 
 [dependencies]
-sakamoto-ui = { path = "../sakamoto-ui" }
-nsh-platform-linux = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+sakamoto-ui = { optional = true, path = "../sakamoto-ui" }
+nsh-platform-linux = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }

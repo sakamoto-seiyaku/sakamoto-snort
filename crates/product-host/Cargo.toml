@@ -1,0 +1,20 @@
+[package]
+name = "sakamoto-product-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "sakamoto-product-core-host"
+path = "src/main.rs"
+
+[features]
+test-fault-hooks = ["sakamoto-product-core/test-fault-hooks"]
+
+[dependencies]
+libc = "0.2.186"
+serde_json = "1.0.140"
+sakamoto-control-ipc = { path = "../control-ipc" }
+sakamoto-product-core = { path = "../product-core" }

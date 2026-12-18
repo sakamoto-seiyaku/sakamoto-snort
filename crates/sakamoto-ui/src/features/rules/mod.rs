@@ -1,0 +1,226 @@
+mod actions;
+mod form;
+mod preset;
+mod quick_rule;
+mod state;
+mod view;
+
+pub(crate) use state::Store;
+pub(crate) use view::rules_tab;
+
+pub use form::{
+    delete_rule, extract_network_gates, upsert_rule, NetworkGateSummary, RuleForm, USER_RULE_SOURCE,
+};
+pub use preset::{merge_standard_preset, standard_preset_pack, PRESET_PACK_SOURCE};
+pub(crate) use quick_rule::submit_quick_rule;
+pub use quick_rule::{merge_quick_rule_from_activity, QUICK_RULE_SOURCE};
+
+pub use sakamoto_control_ipc::{
+    describe_vpp_result, normalize_dst_cidr_pair, DirectRuleFields, DomainList, DomainListSyntax,
+    RuleDocument, RuleEntry, ACTION_ALLOW, ACTION_DROP, CONFIG_FORMAT_V1, DIRECTION_ANY,
+    DIRECTION_INPUT, DIRECTION_OUTPUT, IFINDEX_ANY, NETWORK_ANY, PROTOCOL_ANY, PROTOCOL_TCP,
+    PROTOCOL_UDP, UID_ANY,
+};
+pub use sakamoto_control_ipc::{
+    DOMAIN_MAX_ENTRIES as MAX_DOMAIN_ENTRIES, DOMAIN_MAX_LISTS as MAX_LISTS,
+    RULE_CONFIG_MAX_BINDINGS as MAX_BINDINGS, RULE_CONFIG_MAX_EDGES as MAX_EDGES,
+    RULE_CONFIG_MAX_GROUPS as MAX_GROUPS, RULE_CONFIG_MAX_RULES as MAX_RULES,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sakamoto_control_ipc::{ActivityItem, ActivityKind};
+
+    #[test]
+    fn preset_pack_safe_merge_preserves_user_rules_and_rejects_overflow() {
+        let mut user_doc = RuleDocument::empty();
+        user_doc.rules.push(RuleEntry {
+            name: "user-allow".into(),
+            source: USER_RULE_SOURCE.into(),
+            definition: format!(
+                "65537 0 10042 {NETWORK_ANY} {IFINDEX_ANY} 10 0 6 3 1 0.0.0.0/0 93.184.216.34/32 0 65535 443 443"
+            ),
+        });
+        user_doc.lists.push(DomainList {
+            name: "user-list".into(),
+            source: USER_RULE_SOURCE.into(),
+            syntax: DomainListSyntax::Native,
+            entries: vec!["exact example.org".into()],
+        });
+
+        let (merged, added_rules, added_lists) = merge_standard_preset(&user_doc).unwrap();
+        assert_eq!(added_rules, 2);
+        assert_eq!(added_lists, 2);
+        assert_eq!(merged.rules.len(), 3);
+        assert_eq!(merged.rules[0].name, "user-allow");
+        // Preset domain lists were placed at indices 1 and 2, so preset rules must point to 1101 and 1102!
+        assert_eq!(
+            DirectRuleFields::parse(&merged.rules[1].definition)
+                .unwrap()
+                .domain_list_index(),
+            Some(1)
+        );
+        assert_eq!(
+            DirectRuleFields::parse(&merged.rules[2].definition)
+                .unwrap()
+                .domain_list_index(),
+            Some(2)
+        );
+
+        // Idempotent second merge
+        let (merged2, added_rules2, added_lists2) = merge_standard_preset(&merged).unwrap();
+        assert_eq!(added_rules2, 0);
+        assert_eq!(added_lists2, 0);
+        assert_eq!(merged2.rules.len(), 3);
+
+        // Overflow rejection when existing already has 255 rules
+        let mut full = RuleDocument::empty();
+        for i in 0..255 {
+            full.rules.push(RuleEntry {
+                name: format!("r{i}"),
+                source: USER_RULE_SOURCE.into(),
+                definition: format!(
+                    "0 0 {UID_ANY} {NETWORK_ANY} {IFINDEX_ANY} 100 {i} 6 3 2 * * 0 65535 80 80"
+                ),
+            });
+        }
+        let err = merge_standard_preset(&full).unwrap_err();
+        assert!(err.contains("256"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn quick_rule_builds_valid_domain_and_ip_rules() {
+        let base = RuleDocument::empty();
+        let dns_item = ActivityItem {
+            id: "1".into(),
+            kind: ActivityKind::Dns,
+            timestamp_us: 100,
+            uid: 10088,
+            network: 1,
+            family: 2,
+            protocol: 17,
+            direction: 3,
+            src_ip: "10.0.0.2".into(),
+            src_port: 51234,
+            dst_ip: "1.1.1.1".into(),
+            dst_port: 53,
+            domain: Some("ads.example.com".into()),
+            qtype: Some(1),
+            rcode: Some(0),
+            action: "allow".into(),
+            rule_name: None,
+            packets: [1, 0],
+            bytes: [64, 0],
+        };
+        let (doc1, name1) = merge_quick_rule_from_activity(&base, &dns_item, false).unwrap();
+        assert!(name1.contains("ads.example.com"));
+        assert_eq!(doc1.rules.len(), 1);
+        assert_eq!(doc1.lists.len(), 1);
+        assert_eq!(
+            DirectRuleFields::parse(&doc1.rules[0].definition)
+                .unwrap()
+                .domain_list_index(),
+            Some(0)
+        );
+
+        let ip_item = ActivityItem {
+            domain: None,
+            qtype: None,
+            rcode: None,
+            kind: ActivityKind::Connections,
+            protocol: 6,
+            dst_ip: "93.184.216.34".into(),
+            dst_port: 443,
+            ..dns_item
+        };
+        let (doc2, _) = merge_quick_rule_from_activity(&doc1, &ip_item, true).unwrap();
+        assert_eq!(doc2.rules.len(), 2);
+        let parsed = DirectRuleFields::parse(&doc2.rules[1].definition).unwrap();
+        assert_eq!(parsed.src_cidr, "0.0.0.0/0");
+        assert_eq!(parsed.dst_cidr, "93.184.216.34/32");
+        assert_eq!(parsed.dport_first, 443);
+        assert_eq!(parsed.action, ACTION_ALLOW);
+    }
+
+    #[test]
+    fn rule_form_roundtrip_preserves_unexposed_fields() {
+        let entry = RuleEntry {
+            name: "preserve-criteria".into(),
+            source: "user".into(),
+            definition: "7 0 10042 1 5 50 3 6 3 2 10.20.0.0/16 93.184.216.34/32 1024 2048 443 443"
+                .into(),
+        };
+        let mut form = RuleForm::from_entry(&entry).expect("parse entry");
+        form.priority_text = "40".into();
+        let rebuilt = form
+            .build_entry(3, Some(7))
+            .expect("rebuild preserving fields");
+        let parsed = DirectRuleFields::parse(&rebuilt.definition).unwrap();
+        assert_eq!(parsed.ifindex, 5);
+        assert_eq!(parsed.src_cidr, "10.20.0.0/16");
+        assert_eq!(parsed.dst_cidr, "93.184.216.34/32");
+        assert_eq!(parsed.sport_first, 1024);
+        assert_eq!(parsed.sport_last, 2048);
+        assert_eq!(parsed.priority, 40);
+        assert_eq!(parsed.base_version, 7);
+    }
+
+    #[test]
+    fn upsert_after_delete_assigns_strictly_increasing_order() {
+        let mut doc = RuleDocument::empty();
+        for i in 0..3 {
+            let mut form = RuleForm::default();
+            form.name = format!("r-{i}");
+            doc = upsert_rule(&doc, None, &form).unwrap();
+        }
+        doc = delete_rule(&doc, 1).unwrap();
+        let mut form = RuleForm::default();
+        form.name = "r-new".into();
+        doc = upsert_rule(&doc, None, &form).unwrap();
+        let orders: Vec<u32> = doc
+            .rules
+            .iter()
+            .map(|r| DirectRuleFields::parse(&r.definition).unwrap().order)
+            .collect();
+        assert_eq!(orders, vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn quick_domain_rules_with_shared_40_char_prefix_do_not_collide() {
+        let prefix = "a123456789b123456789c123456789d123456789";
+        let item_a = ActivityItem {
+            id: "1".into(),
+            kind: ActivityKind::Dns,
+            uid: 10001,
+            family: 4,
+            protocol: 17,
+            direction: 3,
+            src_ip: "10.0.0.2".into(),
+            src_port: 50000,
+            dst_ip: "1.1.1.1".into(),
+            dst_port: 53,
+            domain: Some(format!("{prefix}-alpha.example.com")),
+            qtype: Some(1),
+            rcode: Some(0),
+            action: "allow".into(),
+            rule_name: None,
+            packets: [1, 1],
+            bytes: [64, 64],
+            timestamp_us: 1,
+            network: 1,
+        };
+        let item_b = ActivityItem {
+            domain: Some(format!("{prefix}-beta.example.com")),
+            ..item_a.clone()
+        };
+        let doc0 = RuleDocument::empty();
+        let (doc1, _) = merge_quick_rule_from_activity(&doc0, &item_a, false).unwrap();
+        let (doc2, _) = merge_quick_rule_from_activity(&doc1, &item_b, false).unwrap();
+        assert_eq!(doc2.lists.len(), 2);
+        assert_ne!(doc2.lists[0].name, doc2.lists[1].name);
+        // Repeating the same item_a should be idempotent (deduplicated)
+        let (doc3, _) = merge_quick_rule_from_activity(&doc2, &item_a, false).unwrap();
+        assert_eq!(doc3.rules.len(), doc2.rules.len());
+    }
+}
