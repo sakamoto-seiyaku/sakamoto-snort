@@ -537,6 +537,7 @@ run_host() {
         product_root_dns_receiver
         sakamoto-product-root-defaults-test
         sakamoto-product-packet-batch-test
+        sakamoto-product-external-batch-test
         sakamoto-product-policy-batch-test
         sakamoto-product-consumer-terminal-test
         sakamoto-product-flow-pools-lifecycle-test

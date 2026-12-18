@@ -114,6 +114,9 @@ typedef struct {
   product_dns_assoc_t *dns_assoc[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
+static u32 product_policy_bank_readers_total(const product_packet_graph_main_t *graph, u32 bank) {
+  return __atomic_load_n(&graph->l4_policy_bank_readers[bank], __ATOMIC_ACQUIRE);
+}
 static int skimg2_allow_lease_last = -1;
 #define PRODUCT_SKIMG_OK 0
 static int product_skimg2_slot_set_allow_lease(int *slot, int allow) {
@@ -128,6 +131,7 @@ static u8 product_window_credit_enabled(product_adapter_obligation_kind_t kind) 
 #endif
 static unsigned dns_stops, tcp_stops;
 static u64 product_packet_event_clock_ns(void) { static u64 tick; return ++tick; }
+#define clib_cpu_time_now() product_packet_event_clock_ns()
 static u32 product_packet_graph_worker_count(void) { return product_packet_graph_main.owner_count; }
 static void product_dns_owner_stop(product_dns_owner_t *owner) { owner->active=0; ++dns_stops; }
 static void product_dns_tcp_stop(product_dns_tcp_owner_t *owner) {
@@ -723,12 +727,12 @@ static void native_return_frames(void) {
   reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
   expect(items,1,one,0);
   pending.flush_first=1;
-  u64 before=pending.flush_ns;
+  u64 before=pending.flush_ticks;
   native_callback_active=1;
   assert(product_packet_graph_stage_vpn_return(&vm,&pending,7,&items[0].platform,&items[0].obligation));
   assert(!pending.flush_first && !pending.count && native_puts==1 && native_ordinal==1);
   product_packet_graph_flush_vpn_returns(&vm,&pending);
-  assert(pending.flush_ns==before+1 && native_puts==1);
+  assert(pending.flush_ticks==before+1 && native_puts==1);
   native_callback_active=0;
   /* The I/O worker cannot impersonate a generating FlowOwner. */
   vm.thread_index=7;
