@@ -2259,6 +2259,21 @@ VLIB_REGISTER_NODE (product_packet_admit_node) = {
   },
 };
 
+static inline void
+product_handoff_release_stale_gen (product_packet_graph_main_t *graph,
+                                   u16 expected_owner)
+{
+  if (expected_owner < PRODUCT_GRAPH_WORKERS
+      && (!graph->generation
+          || !clib_atomic_load_acq_n (&graph->accepting)))
+    product_handoff_credit_release (graph, expected_owner, 1);
+  else
+    {
+      clib_atomic_fetch_sub_relax (&graph->lifecycle_handoffs, 1);
+      PRODUCT_EVIDENCE_SUB (handoff_credit_debt, 1);
+    }
+}
+
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
 enum
 {
@@ -2293,7 +2308,10 @@ VLIB_NODE_FN (product_packet_owner_guard_node)
       if (metadata.generation != graph->generation)
         {
           if (metadata.state_bits & PRODUCT_META_HANDOFF_CREDIT)
-            product_handoff_credit_release (graph, metadata.expected_owner, 1);
+            {
+              product_handoff_release_stale_gen (graph, metadata.expected_owner);
+              metadata.state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
+            }
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
           PRODUCT_EVIDENCE_ADD (stale_events_rejected, 1);
 #endif
@@ -2586,15 +2604,7 @@ VLIB_NODE_FN (product_packet_policy_node)
         {
           if (mp->state_bits & PRODUCT_META_HANDOFF_CREDIT)
             {
-              if (mp->expected_owner < PRODUCT_GRAPH_WORKERS
-                  && (!graph->generation
-                      || !clib_atomic_load_acq_n (&graph->accepting)))
-                product_handoff_credit_release (graph, mp->expected_owner, 1);
-              else
-                {
-                  clib_atomic_fetch_sub_relax (&graph->lifecycle_handoffs, 1);
-                  PRODUCT_EVIDENCE_SUB (handoff_credit_debt, 1);
-                }
+              product_handoff_release_stale_gen (graph, mp->expected_owner);
               mp->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
             }
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE

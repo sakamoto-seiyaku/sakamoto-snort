@@ -134,7 +134,8 @@ skimg2_id_fill = function(GRAPH, "product_skimg2_identity_fill", "static inline 
 owner = hydrate_root_orphan_uid + scope_helpers + dns_tcp_commit + plan_pre_match + skimg2_id_fill + function(GRAPH, "product_packet_graph_policy_on_owner", "static product_packet_result_t")
 flow_commit = function(GRAPH, "product_packet_graph_flow_record_decision", "static product_flow_entry_status_t")
 node_start = GRAPH.index("VLIB_NODE_FN (product_packet_policy_node)")
-node = GRAPH[node_start:closing_brace(GRAPH, GRAPH.index("{", node_start))] + "\n"
+node = (function(GRAPH, "product_handoff_release_stale_gen", "static inline void")
+        + GRAPH[node_start:closing_brace(GRAPH, GRAPH.index("{", node_start))] + "\n")
 terminal_start = GRAPH.index("VLIB_NODE_FN (product_packet_terminal_node)")
 terminal = GRAPH[terminal_start:closing_brace(GRAPH, GRAPH.index("{", terminal_start))]
 fragment_at = terminal.index("if (metadata.fragment_bundle_count)")

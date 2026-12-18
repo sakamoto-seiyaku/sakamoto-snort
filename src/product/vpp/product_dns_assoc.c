@@ -16,6 +16,9 @@ typedef struct {
   uint8_t used;
 } assoc_entry_t;
 
+_Static_assert (PRODUCT_DNS_ASSOC_ENTRIES % 64U == 0,
+                "PRODUCT_DNS_ASSOC_ENTRIES must be a multiple of 64");
+
 struct product_dns_assoc {
   assoc_entry_t entries[PRODUCT_DNS_ASSOC_ENTRIES];
   uint64_t used_bitmap[PRODUCT_DNS_ASSOC_ENTRIES / 64U];

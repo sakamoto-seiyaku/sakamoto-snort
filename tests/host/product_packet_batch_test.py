@@ -318,7 +318,7 @@ dependencies = "\n".join(function(graph, name) for name in (
     "product_packet_graph_platform_facts_unknown", "product_packet_graph_set_platform_facts",
     "product_packet_graph_get_platform_facts", "product_metadata_terminal_intent",
     "product_metadata_set_terminal_intent", "product_metadata_from_lease",
-    "product_metadata_span_valid", "product_lease_from_metadata", "product_handoff_credit_take_up_to", "product_handoff_credit_reserve", "product_handoff_credit_release"))
+    "product_metadata_span_valid", "product_lease_from_metadata", "product_handoff_credit_take_up_to", "product_handoff_credit_reserve", "product_handoff_credit_release", "product_handoff_release_stale_gen"))
 tun_header = (PRODUCT / "product_vpn_tun_adapter.h").read_text()
 prefix += tun_header[tun_header.index("enum {"):tun_header.index("/* The native packet graph")]
 budget = graph.index("#define PRODUCT_COMPLETION_RETURN_CAPACITY")

@@ -162,7 +162,7 @@ if [[ "$android_pgo_mode" == USE ]]; then
   android_pgo_profdata_sha256="$(sha256sum "$android_pgo_profdata" | awk '{print $1}')"
 fi
 expected_vpp_patch_series_count=19
-expected_vpp_patch_series_sha256=71231aa4918e3eaacefa295b971badf126dc19ec02da1ac5c03129364bba64ee
+expected_vpp_patch_series_sha256=8956cac889dfb0243dd34ad69c61677dff4803b1d310962b850772cdd8c6942c
 expected_vpp_core_patch_series_count="$(
   sed -n 's/^vpp.core.patch.count=//p' "$product_source_manifest"
 )"

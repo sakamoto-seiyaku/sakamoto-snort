@@ -349,10 +349,8 @@ product_root_nfqueue_mark_lane_fault (product_root_nfqueue_main_t *nm,
   if (lane->listener_ready && lane->clib_file_index != ~0)
     {
       /* Disable a level-triggered EPOLLERR without losing the verdict FD.
-       * The bounded stop path closes it after admitted obligations settle. */
-      clib_file_t *file = clib_file_get (&file_main, lane->clib_file_index);
-      if (file)
-        file->dont_close = 1;
+       * template.dont_close = 1 was set at registration time so stop() always
+       * closes lane->fd once under the worker barrier after obligations settle. */
       clib_file_del_by_index (&file_main, lane->clib_file_index);
       lane->clib_file_index = ~0;
       lane->listener_ready = 0;
@@ -2969,6 +2967,7 @@ product_root_nfqueue_open_lane (product_root_nfqueue_main_t *nm,
   template.error_function = product_root_nfqueue_error_ready;
   template.polling_thread_index = vlib_get_worker_thread_index (lane->worker_index);
   template.file_descriptor = (u32) fd;
+  template.dont_close = 1;
   template.private_data = pointer_to_uword (lane);
   template.description =
     format (0, "sakamoto-root-nfqueue-%u%c", lane->queue_id, 0);
@@ -3380,7 +3379,7 @@ product_root_nfqueue_adapter_stop (vlib_main_t *vm)
           clib_file_del_by_index (&file_main, lane->clib_file_index);
           lane->clib_file_index = ~0;
         }
-      else if (lane->fd >= 0 && lane->socket_ready)
+      if (lane->fd >= 0 && lane->socket_ready)
         {
           close (lane->fd);
         }

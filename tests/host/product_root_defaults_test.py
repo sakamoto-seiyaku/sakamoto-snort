@@ -12,7 +12,7 @@ base = runpy.run_path(str(ROOT / 'tests/host/product_root_io_test.py'))
 prefix = base['prefix'].replace('typedef int clib_error_t;\n', '').replace(
     'typedef struct {u32 file_descriptor, polling_thread_index; uword private_data;} clib_file_t;',
     'typedef struct clib_file_s clib_file_t; typedef int clib_error_t;\n'
-    'struct clib_file_s {u32 file_descriptor,polling_thread_index;uword private_data;'
+    'struct clib_file_s {u32 file_descriptor,polling_thread_index;u16 dont_close;uword private_data;'
     'clib_error_t *(*read_function)(clib_file_t*);clib_error_t *(*error_function)(clib_file_t*);char *description;};')
 seams = r'''
 #include <sys/mman.h>
@@ -45,7 +45,7 @@ static clib_error_t *product_root_nfqueue_error_ready(clib_file_t *file){(void)f
 #define pointer_to_uword(p) ((uword)(p))
 #define PRODUCT_ROOT_NFQUEUE_FLAGS (NFQA_CFG_F_UID_GID|NFQA_CFG_F_FAIL_OPEN)
 static u32 clib_file_add(int *main,clib_file_t *file){
- assert(main==&file_main && file->file_descriptor==27 && file->polling_thread_index==1);
+ assert(main==&file_main && file->file_descriptor==27 && file->polling_thread_index==1 && file->dont_close==1);
  assert(file->read_function==product_root_nfqueue_read_ready && file->error_function==product_root_nfqueue_error_ready);
  assert(file->description);file_added++;return 17;
 }

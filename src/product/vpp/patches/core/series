@@ -3,3 +3,4 @@
 0006-vlib-ordered-worker-cpus.patch
 0007-vlib-virtual-buffer-pool.patch
 0008-vlib-bounded-handoff-idle.patch
+0009-vlib-file-pool-lock-and-epoll-fds-atomic.patch

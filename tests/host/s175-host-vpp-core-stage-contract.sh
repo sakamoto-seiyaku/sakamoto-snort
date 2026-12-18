@@ -96,8 +96,8 @@ printf '%s\n' 'sakamoto-product-vpp-stage-v1' \
 cat >"$bad_stage/host-vpp-stage.properties" <<EOF
 schema=sakamoto-product-vpp-stage/v1
 vpp.base.revision=0000000000000000000000000000000000000000
-vpp.core.patch.count=5
-vpp.core.patch.sha256=bd0582c67ba2448483c113b3e972aaa953e51f284487501128dd1f2effab3c72
+vpp.core.patch.count=6
+vpp.core.patch.sha256=a74cd77a8ec80b55407bd927d731f5a6344ca2db12496d7f076f006d96caca6b
 vpp.stage.profile=host
 vpp.runtime.closure.sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 vpp.source.closure.sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
