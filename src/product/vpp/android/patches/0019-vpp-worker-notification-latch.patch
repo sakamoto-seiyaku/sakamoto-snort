@@ -1,5 +1,5 @@
 diff --git a/src/vlib/file.c b/src/vlib/file.c
-index 55f86fc..7a37b90 100644
+index 55f86fc..e65f05f 100644
 --- a/src/vlib/file.c
 +++ b/src/vlib/file.c
 @@ -73,11 +73,47 @@ vlib_file_update (clib_file_t *f, clib_file_update_type_t update_type)
@@ -14,7 +14,7 @@ index 55f86fc..7a37b90 100644
 +  (void) f;
    return 0;
  }
- 
+
 +void
 +vlib_thread_wakeup (clib_thread_index_t thread_index)
 +{
@@ -55,16 +55,17 @@ index 55f86fc..7a37b90 100644
 @@ -86,7 +122,7 @@ vlib_file_poll_init (vlib_main_t *vm)
    if (vm->epoll_fd < 0)
      clib_panic ("failed to initialize epoll for thread %u", vm->thread_index);
- 
+
 -  vm->wakeup_fd = eventfd (0, EFD_NONBLOCK);
 +  vm->wakeup_fd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
- 
+
    if (vm->wakeup_fd < 0)
      clib_panic ("failed to initialize wakeup event for thread %u",
-@@ -119,6 +155,39 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -119,6 +155,40 @@ vlib_file_poll (vlib_main_t *vm)
  #endif
    u32 ticks;
    u8 slept = 0;
++  int had_business_fd = 0;
 +  static struct
 +  {
 +    u8 budget;
@@ -98,56 +99,50 @@ index 55f86fc..7a37b90 100644
 +  if (vec_len (nm->pending_frames) || vec_len (nm->sched_node_pending) ||
 +      __atomic_load_n (&vm->handoff_queue_pending_bmp, __ATOMIC_SEQ_CST))
 +    goto epoll;
- 
+
    /*
     * If we've been asked for a fixed-sleep between main loop polls,
-@@ -147,7 +216,8 @@ vlib_file_poll (vlib_main_t *vm)
+@@ -147,7 +217,8 @@ vlib_file_poll (vlib_main_t *vm)
    if (vlib_last_vectors_per_main_loop (vm) >= 2)
      goto skip_loops;
- 
+
 -  /* at least one node is polling */
 +  /* An actual polling node requires progress. Deadline-only product work
 +   * uses scheduled nodes instead of hiding polling work from this gate. */
    if (nm->input_node_counts_by_state[VLIB_NODE_STATE_POLLING])
      goto skip_loops;
- 
-@@ -157,8 +227,8 @@ vlib_file_poll (vlib_main_t *vm)
- 
+
+@@ -157,8 +228,8 @@ vlib_file_poll (vlib_main_t *vm)
+
    if (is_main == 0)
      {
 -      if (*vlib_worker_threads->wait_at_barrier)
 -	goto epoll;
 +      if (__atomic_load_n (vlib_worker_threads->wait_at_barrier, __ATOMIC_ACQUIRE))
 +        goto epoll;
- 
+
  #ifndef SAKAMOTO_ANDROID_WORKER_IDLE_IGNORES_RECENT_BARRIER_HOLDOFF
        if (vlib_get_first_main ()->time_last_barrier_release + 0.5 >=
-@@ -213,13 +283,14 @@ epoll:
+@@ -213,13 +284,14 @@ epoll:
  			    ARRAY_LEN (epoll_events), timeout_ms);
- 
+
    __atomic_store_n (&vm->thread_sleeps, 0, __ATOMIC_RELAXED);
 -  __atomic_store_n (&vm->wakeup_pending, 0, __ATOMIC_RELAXED);
- 
+
    if (n_fds_ready < 0)
      {
        if (unix_error_is_fatal (errno))
  	vlib_panic_with_error (vm, clib_error_return_unix (0, "epoll_wait"));
- 
+
 +      if (!is_main && vm->thread_index < ARRAY_LEN (vlib_busy_epoll_skip))
 +        vlib_busy_epoll_skip[vm->thread_index].budget = 0;
        /* non fatal error (e.g. EINTR). */
        return;
      }
-@@ -229,11 +300,14 @@ epoll:
-   if (slept && n_fds_ready > 0)
-     vm->sleep_fd_event_count++;
- 
-+  int had_business_fd = 0;
-   for (e = epoll_events; e < epoll_events + n_fds_ready; e++)
-     {
+@@ -234,6 +306,8 @@ epoll:
        clib_file_t *f = e->data.ptr;
        clib_error_t *err;
- 
+
 +      if (f->active && (int) f->file_descriptor != vm->wakeup_fd)
 +        had_business_fd = 1;
        if (PREDICT_FALSE (!f->active))
@@ -156,7 +151,7 @@ index 55f86fc..7a37b90 100644
 @@ -296,6 +370,17 @@ epoll:
        goto epoll;
      }
- 
+
 +  if (!is_main && vm->thread_index < ARRAY_LEN (vlib_busy_epoll_skip))
 +    {
 +      if (!slept && !had_business_fd &&
@@ -197,5 +192,5 @@ index 490c99b..42b16a7 100644
 -    }
 -}
 +void vlib_thread_wakeup (clib_thread_index_t thread_index);
- 
+
  #endif /* included_vlib_threads_h */

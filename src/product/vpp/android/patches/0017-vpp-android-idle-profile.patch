@@ -1,11 +1,11 @@
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c79e6110025c..f0c86ee98b6c 100644
+index c79e611..f55cab9 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -284,6 +284,15 @@ if(SAKAMOTO_VPP_NO_IPSEC)
+@@ -284,6 +284,21 @@ if(SAKAMOTO_VPP_NO_IPSEC)
    add_compile_definitions(SAKAMOTO_VPP_NO_IPSEC=1)
  endif()
- 
+
 +option(SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
 +  "Use the accepted event-driven Android VPP idle profile" OFF)
 +if(SAKAMOTO_VPP_ANDROID_IDLE_PROFILE)
@@ -15,11 +15,17 @@ index c79e6110025c..f0c86ee98b6c 100644
 +  )
 +endif()
 +
++option(SAKAMOTO_VPP_ANDROID_SLIM_VNET
++  "Exclude unused enterprise router VNET subsystems (bonding, srv6, ipfix-export, qos, teib, sfdp)" OFF)
++if(SAKAMOTO_VPP_ANDROID_SLIM_VNET)
++  add_compile_definitions(SAKAMOTO_VPP_ANDROID_SLIM_VNET=1)
++endif()
++
  include_directories (
  	${CMAKE_SOURCE_DIR}
  	${VPP_BINARY_DIR}
 diff --git a/src/vlib/file.c b/src/vlib/file.c
-index 02c63e351ff2..565434390450 100644
+index ae860aa..55f86fc 100644
 --- a/src/vlib/file.c
 +++ b/src/vlib/file.c
 @@ -112,7 +112,11 @@ vlib_file_poll (vlib_main_t *vm)
@@ -33,21 +39,21 @@ index 02c63e351ff2..565434390450 100644
 +#endif
    u32 ticks;
    u8 slept = 0;
- 
-@@ -149,9 +153,11 @@ vlib_file_poll (vlib_main_t *vm)
+
+@@ -156,9 +160,11 @@ vlib_file_poll (vlib_main_t *vm)
        if (*vlib_worker_threads->wait_at_barrier)
  	goto epoll;
- 
+
 +#ifndef SAKAMOTO_ANDROID_WORKER_IDLE_IGNORES_RECENT_BARRIER_HOLDOFF
        if (vlib_get_first_main ()->time_last_barrier_release + 0.5 >=
  	  vlib_time_now (vm))
  	goto skip_loops;
 +#endif
      }
- 
+
    /* check for pending interrupts */
 diff --git a/src/vlib/stats/collector.c b/src/vlib/stats/collector.c
-index b23f3df5713c..f480c46d7e2b 100644
+index b23f3df..f480c46 100644
 --- a/src/vlib/stats/collector.c
 +++ b/src/vlib/stats/collector.c
 @@ -174,7 +174,12 @@ stat_segment_collector_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
@@ -64,23 +70,162 @@ index b23f3df5713c..f480c46d7e2b 100644
    return 0; /* or not */
  }
 diff --git a/src/vlib/tw_funcs.h b/src/vlib/tw_funcs.h
-index c64aaa3db45f..2224312cc859 100644
+index c64aaa3..2224312 100644
 --- a/src/vlib/tw_funcs.h
 +++ b/src/vlib/tw_funcs.h
 @@ -6,7 +6,11 @@
  #define __vlib_tw_funcs_h__
- 
+
  #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
 +#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
 +#define VLIB_TW_TICKS_PER_SECOND 1e3 /* 1 ms */
 +#else
  #define VLIB_TW_TICKS_PER_SECOND 1e5 /* 10 us */
 +#endif
- 
+
  typedef enum
  {
+diff --git a/src/vlib/unix/main.c b/src/vlib/unix/main.c
+index 29af3a5..fe11039 100644
+--- a/src/vlib/unix/main.c
++++ b/src/vlib/unix/main.c
+@@ -707,7 +707,11 @@ vlib_unix_main (int argc, char *argv[], u8 *startup_config)
+   clib_time_init (&vm->clib_time);
+
+   /* Turn on the event logger at the first possible moment */
++#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
++  vgm->configured_elog_ring_size = 1024;
++#else
+   vgm->configured_elog_ring_size = 128 << 10;
++#endif
+   vgm->elog_main =
+     clib_mem_alloc_aligned (sizeof (elog_main_t), CLIB_CACHE_LINE_BYTES);
+   elog_init (vgm->elog_main, vgm->configured_elog_ring_size);
+@@ -737,7 +741,9 @@ vlib_unix_main (int argc, char *argv[], u8 *startup_config)
+   unformat_free (&input);
+
+   /* always load symbols, for signal handler and mheap memory get/put backtrace */
++#if !(defined(SAKAMOTO_VPP_ANDROID_IDLE_PROFILE) && defined(NDEBUG))
+   clib_elf_main_init (vgm->exec_path);
++#endif
+
+   vec_validate (vlib_thread_stacks, 0);
+   vlib_thread_stack_init (0);
+diff --git a/src/vnet/CMakeLists.txt b/src/vnet/CMakeLists.txt
+index 88e836f..732d582 100644
+--- a/src/vnet/CMakeLists.txt
++++ b/src/vnet/CMakeLists.txt
+@@ -289,6 +289,7 @@ list(APPEND VNET_HEADERS
+ ##############################################################################
+ # Layer 2 / Bonding
+ ##############################################################################
++if(NOT SAKAMOTO_VPP_ANDROID_SLIM_VNET)
+ list(APPEND VNET_SOURCES
+   bonding/cli.c
+   bonding/node.c
+@@ -302,6 +303,7 @@ list(APPEND VNET_HEADERS
+
+ list(APPEND VNET_MULTIARCH_SOURCES bonding/node.c bonding/device.c)
+ list(APPEND VNET_API_FILES bonding/bond.api)
++endif()
+
+ ##############################################################################
+ # Layer 2/3 "classify"
+@@ -722,6 +724,7 @@ list(APPEND VNET_API_FILES mpls/mpls.api)
+ # ipv6 segment routing
+ ##############################################################################
+
++if(NOT SAKAMOTO_VPP_ANDROID_SLIM_VNET)
+ list(APPEND VNET_SOURCES
+   srv6/sr.c
+   srv6/sr_localsid.c
+@@ -744,10 +747,12 @@ list(APPEND VNET_API_FILES
+   srv6/sr_types.api
+   srv6/sr_pt.api
+ )
++endif()
+
+ ##############################################################################
+ # IPFIX / netflow v10
+ ##############################################################################
++if(NOT SAKAMOTO_VPP_ANDROID_SLIM_VNET)
+ list(APPEND VNET_SOURCES
+   ipfix-export/flow_report.c
+   ipfix-export/flow_api.c
+@@ -760,6 +765,7 @@ list(APPEND VNET_HEADERS
+ )
+
+ list(APPEND VNET_API_FILES ipfix-export/ipfix_export.api)
++endif()
+
+ ##############################################################################
+ # HASH
+@@ -801,6 +807,7 @@ list(APPEND VNET_API_FILES
+ # IPFIX classify code
+ ##############################################################################
+
++if(NOT SAKAMOTO_VPP_ANDROID_SLIM_VNET)
+ list(APPEND VNET_SOURCES
+   ipfix-export/flow_report_classify.c
+ )
+@@ -808,6 +815,7 @@ list(APPEND VNET_SOURCES
+ list(APPEND VNET_HEADERS
+   ipfix-export/flow_report_classify.h
+ )
++endif()
+
+ ##############################################################################
+ # SPAN (port mirroring)
+@@ -1218,6 +1226,7 @@ list(APPEND VNET_HEADERS
+ # QoS
+ ##############################################################################
+
++if(NOT SAKAMOTO_VPP_ANDROID_SLIM_VNET)
+ list(APPEND VNET_SOURCES
+   qos/qos_types.c
+   qos/qos_api.c
+@@ -1236,6 +1245,7 @@ list(APPEND VNET_MULTIARCH_SOURCES
+ )
+
+ list(APPEND VNET_API_FILES qos/qos.api)
++endif()
+
+ ##############################################################################
+ # BIER
+@@ -1302,6 +1312,7 @@ list(APPEND VNET_API_FILES syslog/syslog.api)
+ # Tunnel Endpoint Information Base
+ ##############################################################################
+
++if(NOT SAKAMOTO_VPP_ANDROID_SLIM_VNET)
+ list (APPEND VNET_SOURCES
+   teib/teib_api.c
+   teib/teib_cli.c
+@@ -1313,6 +1324,7 @@ list(APPEND VNET_HEADERS
+ )
+
+ list(APPEND VNET_API_FILES teib/teib.api)
++endif()
+
+ ##############################################################################
+ # TM
+@@ -1374,6 +1386,7 @@ list(APPEND VNET_API_FILES
+ ##############################################################################
+ # SFDP - StateFul Data Plane Infra
+ ##############################################################################
++if(NOT SAKAMOTO_VPP_ANDROID_SLIM_VNET)
+ list (APPEND VNET_SOURCES
+   sfdp/lookup/node.c
+   sfdp/lookup/icmp_error_node.c
+@@ -1419,6 +1432,7 @@ list (APPEND VNET_MULTIARCH_SOURCES
+   sfdp/lookup/parser.c
+   sfdp/drop/node.c
+ )
++endif()
+
+ ##############################################################################
+ # VNET Library
 diff --git a/src/vnet/fib/fib_walk.c b/src/vnet/fib/fib_walk.c
-index a5a53d127348..b180553426ed 100644
+index a5a53d1..b180553 100644
 --- a/src/vnet/fib/fib_walk.c
 +++ b/src/vnet/fib/fib_walk.c
 @@ -552,11 +552,15 @@ fib_walk_process (vlib_main_t * vm,
@@ -91,12 +236,12 @@ index a5a53d127348..b180553426ed 100644
      f64 sleep_time;
 +#endif
      int enabled;
- 
+
      enabled = 1;
 +#ifndef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
      sleep_time = fib_walk_sleep_duration[FIB_WALK_SHORT_SLEEP];
 +#endif
- 
+
      while (1)
      {
 @@ -566,7 +570,11 @@ fib_walk_process (vlib_main_t * vm,
@@ -112,7 +257,7 @@ index a5a53d127348..b180553426ed 100644
          else
          {
 @@ -590,7 +598,11 @@ fib_walk_process (vlib_main_t * vm,
- 
+
          if (enabled)
          {
 +#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
@@ -122,9 +267,9 @@ index a5a53d127348..b180553426ed 100644
 +#endif
          }
      }
- 
+
 diff --git a/src/vnet/ip6-nd/ip6_mld.c b/src/vnet/ip6-nd/ip6_mld.c
-index ae71f45dc4dd..daa807f4c335 100644
+index ae71f45..daa807f 100644
 --- a/src/vnet/ip6-nd/ip6_mld.c
 +++ b/src/vnet/ip6-nd/ip6_mld.c
 @@ -472,7 +472,11 @@ ip6_mld_event_process (vlib_main_t * vm,
@@ -137,14 +282,14 @@ index ae71f45dc4dd..daa807f4c335 100644
        vlib_process_wait_for_event_or_clock (vm, 1. /* seconds */ );
 +#endif
        vlib_process_get_events (vm, NULL);
- 
+
        /* process interface list and send RAs as appropriate, update timer info */
 diff --git a/src/vnet/ip6-nd/ip6_ra.c b/src/vnet/ip6-nd/ip6_ra.c
-index 08c6f4304d43..d6977d66c0a4 100644
+index 08c6f43..d6977d6 100644
 --- a/src/vnet/ip6-nd/ip6_ra.c
 +++ b/src/vnet/ip6-nd/ip6_ra.c
 @@ -1537,7 +1537,11 @@ ip6_ra_event_process (vlib_main_t * vm,
- 
+
    while (1)
      {
 +#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
@@ -152,33 +297,6 @@ index 08c6f4304d43..d6977d66c0a4 100644
 +#else
        vlib_process_wait_for_event_or_clock (vm, 1. /* seconds */ );
 +#endif
- 
+
        event_type = vlib_process_get_events (vm, &event_data);
- 
-diff --git a/src/vlib/unix/main.c b/src/vlib/unix/main.c
-index 000000000000..111111111111 100644
---- a/src/vlib/unix/main.c
-+++ b/src/vlib/unix/main.c
-@@ -707,7 +707,11 @@ vlib_unix_main (int argc, char *argv[])
-   clib_time_init (&vm->clib_time);
- 
-   /* Turn on the event logger at the first possible moment */
-+#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
-+  vgm->configured_elog_ring_size = 1024;
-+#else
-   vgm->configured_elog_ring_size = 128 << 10;
-+#endif
-   vgm->elog_main =
-     clib_mem_alloc_aligned (sizeof (elog_main_t), CLIB_CACHE_LINE_BYTES);
-   elog_init (vgm->elog_main, vgm->configured_elog_ring_size);
-@@ -737,7 +741,9 @@ vlib_unix_main (int argc, char *argv[])
-   unformat_free (&input);
- 
-   /* always load symbols, for signal handler and mheap memory get/put backtrace */
-+#if !(defined(SAKAMOTO_VPP_ANDROID_IDLE_PROFILE) && defined(NDEBUG))
-   clib_elf_main_init (vgm->exec_path);
-+#endif
- 
-   vec_validate (vlib_thread_stacks, 0);
-   vlib_thread_stack_init (0);
 

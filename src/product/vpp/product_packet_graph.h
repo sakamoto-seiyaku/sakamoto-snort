@@ -293,7 +293,6 @@ u32 product_packet_graph_submit_external_batch (
 typedef struct product_packet_graph_vpn_batch {
   vlib_node_runtime_t *node;
   u32 next, count;
-  u64 flush_ns;
   u64 flush_ticks;
   u8 flush_first;
   u32 indices[PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE];

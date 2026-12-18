@@ -96,11 +96,19 @@ static u32 vlib_handoff_queue_dequeue_inline(vlib_main_t *vm,
 '''
 suffix = r'''
   /* Stop at epoll entry, retaining the actual sleep announcement and real
-   * post-epoll busy-coalesce arming logic. */
+   * post-epoll busy-coalesce arming logic. Simulate multi-round epoll drain
+   * (goto epoll when 16 events ready) verifying hoisted had_business_fd stays
+   * sticky across rounds without resetting to 0. */
   (void)e; (void)epoll_events; (void)n_fds_ready;
   assert(slept == vm->thread_sleeps);
   selected_timeout = timeout_ms;
-  int had_business_fd = mock_had_business_fd;
+  if (mock_had_business_fd)
+    had_business_fd = 1;
+  if (mock_had_business_fd == 2) {
+    /* Round 1 saw business FD; Round 2 jumps back to epoll with 0 events. */
+    mock_had_business_fd = 0;
+    goto epoll;
+  }
 ''' + post_arm + r'''
 }
 
@@ -213,6 +221,15 @@ static void check_worker(unsigned index) {
   /* Business FD activity (e.g. tun_io) never arms busy epoll skipping. */
   vm->node_main.pending_frames.length = 1;
   mock_had_business_fd = 1;
+  selected_timeout = -2;
+  vlib_file_poll(vm);
+  assert(selected_timeout == 0 && !vm->thread_sleeps);
+  selected_timeout = -2;
+  vlib_file_poll(vm);
+  assert(selected_timeout == 0 && !vm->thread_sleeps);
+  /* Multi-round burst drain (16 events -> goto epoll -> 0 events): hoisted
+   * had_business_fd must remain sticky so tun_io never arms skip budget. */
+  mock_had_business_fd = 2;
   selected_timeout = -2;
   vlib_file_poll(vm);
   assert(selected_timeout == 0 && !vm->thread_sleeps);

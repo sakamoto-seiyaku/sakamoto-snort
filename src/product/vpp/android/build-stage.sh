@@ -21,7 +21,7 @@ cmake_bin="${SAKAMOTO_S172_CMAKE:-cmake}"
 build_jobs="${SAKAMOTO_S172_BUILD_JOBS:-2}"
 stage_marker_value="sakamoto-android-vpp-stage/v1"
 expected_patch_series_count=19
-expected_patch_series_sha256=f22d821fc594a989d88d2c29a032fd5ab37424756a10acb96f6bda2439bff8ac
+expected_patch_series_sha256=605aaed83efd10376f5be25bc1be17ca2f6c66f9322173ce7a77b8a06d10e5ef
 expected_core_patch_series_count="$(
   sed -n 's/^vpp.core.patch.count=//p' "$identity_file"
 )"
@@ -272,6 +272,7 @@ configure_args=(
   -DVPP_MARCH_VARIANT_NEOVERSEV2=OFF
   -DSAKAMOTO_VPP_NO_IPSEC=ON
   -DSAKAMOTO_VPP_ANDROID_IDLE_PROFILE=ON
+  -DSAKAMOTO_VPP_ANDROID_SLIM_VNET=ON
 )
 if ! product_build_cache_cmake="$cmake_bin" \
     product_configure_cached "$build_dir" "${configure_args[@]}" \

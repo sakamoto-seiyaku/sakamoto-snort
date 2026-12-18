@@ -3162,7 +3162,6 @@ void hev_owner_reclaim_idle(hev_owner_t *owner)
   if (!owner->stats.sessions && !owner->stats.sessions_live &&
       !owner->stats.udp_fast_pending &&
       !owner->vpp_rx_borrowed && !owner->vpp_tx_borrowed) {
-    hev_lwip_context_drain_rings(&owner->lwip);
     hev_lwip_context_drain_cache(&owner->lwip);
     hev_task_stack_pool_drain(owner->scheduler);
   }

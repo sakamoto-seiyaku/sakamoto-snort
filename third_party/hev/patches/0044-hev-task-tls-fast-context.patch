@@ -1,9 +1,9 @@
 --- a/third-part/hev-task-system/src/kern/core/hev-task-system.c
 +++ b/third-part/hev-task-system/src/kern/core/hev-task-system.c
 @@ -19,26 +19,19 @@
- 
+
  #include "hev-task-system.h"
- 
+
 -static pthread_key_t key;
 -static pthread_once_t key_once = PTHREAD_ONCE_INIT;
 -
@@ -13,7 +13,7 @@
 -    pthread_key_create (&key, NULL);
 -}
 +static _Thread_local HevTaskSystemContext *tls_context;
- 
+
  HevTaskSystemContext *
  hev_task_system_get_context (void)
  {
@@ -21,7 +21,7 @@
 -    return pthread_getspecific (key);
 +    return tls_context;
  }
- 
+
  int
  hev_task_system_set_context (HevTaskSystemContext *context)
  {
@@ -29,22 +29,22 @@
 +    tls_context = context;
 +    return 0;
  }
- 
+
  EXPORT_SYMBOL int
 @@ -54,7 +47,6 @@
      if (allocator)
          hev_memory_allocator_unref (allocator);
- 
+
 -    pthread_once (&key_once, pthread_key_creator);
- 
+
      if (hev_task_system_get_context ())
          goto exit;
 --- a/third-part/hev-task-system/src/mem/base/hev-memory-allocator.c
 +++ b/third-part/hev-task-system/src/mem/base/hev-memory-allocator.c
 @@ -16,26 +16,16 @@
- 
+
  #include "hev-memory-allocator.h"
- 
+
 -static pthread_key_t key;
 -static pthread_once_t key_once = PTHREAD_ONCE_INIT;
 -
@@ -54,13 +54,13 @@
 -    pthread_key_create (&key, NULL);
 -}
 +static _Thread_local HevMemoryAllocator *tls_allocator;
- 
+
  EXPORT_SYMBOL HevMemoryAllocator *
  hev_memory_allocator_default (void)
  {
 -    HevMemoryAllocator *allocator;
 +    HevMemoryAllocator *allocator = tls_allocator;
- 
+
 -    pthread_once (&key_once, pthread_key_creator);
 -
 -    allocator = pthread_getspecific (key);
@@ -69,9 +69,9 @@
 -        pthread_setspecific (key, allocator);
 +        tls_allocator = allocator;
      }
- 
+
      return allocator;
-@@ -44,13 +34,9 @@
+@@ -44,12 +34,8 @@
  EXPORT_SYMBOL HevMemoryAllocator *
  hev_memory_allocator_set_default (HevMemoryAllocator *allocator)
  {
@@ -82,8 +82,7 @@
 -    old_allocator = pthread_getspecific (key);
 -    pthread_setspecific (key, allocator);
 +    HevMemoryAllocator *old_allocator = tls_allocator;
- 
 +    tls_allocator = allocator;
+
      return old_allocator;
  }
- 
