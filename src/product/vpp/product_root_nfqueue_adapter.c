@@ -351,7 +351,8 @@ product_root_nfqueue_mark_lane_fault (product_root_nfqueue_main_t *nm,
       /* Disable a level-triggered EPOLLERR without losing the verdict FD.
        * The bounded stop path closes it after admitted obligations settle. */
       clib_file_t *file = clib_file_get (&file_main, lane->clib_file_index);
-      file->dont_close = 1;
+      if (file)
+        file->dont_close = 1;
       clib_file_del_by_index (&file_main, lane->clib_file_index);
       lane->clib_file_index = ~0;
       lane->listener_ready = 0;

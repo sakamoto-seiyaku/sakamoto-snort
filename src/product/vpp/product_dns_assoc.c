@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "product_dns_assoc.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 
 typedef struct {
   char name[256];
@@ -40,13 +44,32 @@ static inline void assoc_mark_free (product_dns_assoc_t *table, unsigned i, uint
 size_t product_dns_assoc_bytes (void) { return sizeof (product_dns_assoc_t); }
 
 product_dns_assoc_t *product_dns_assoc_open (void)
-{ return calloc (1, sizeof (product_dns_assoc_t)); }
-void product_dns_assoc_close (product_dns_assoc_t *table) { free (table); }
+{
+  void *p = mmap (NULL, sizeof (product_dns_assoc_t), PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? NULL : (product_dns_assoc_t *) p;
+}
+void product_dns_assoc_close (product_dns_assoc_t *table)
+{
+  if (table) munmap (table, sizeof (product_dns_assoc_t));
+}
 void product_dns_assoc_clear (product_dns_assoc_t *table)
 {
   if (!table) return;
-  memset (table->entries, 0, sizeof (table->entries));
-  memset (table->used_bitmap, 0, sizeof (table->used_bitmap));
+  if (table->stats.count || table->stats.admitted)
+    {
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
+        {
+          uint64_t mask = table->used_bitmap[w];
+          while (mask)
+            {
+              unsigned bit = (unsigned) __builtin_ctzll (mask);
+              memset (&table->entries[(w << 6) + bit], 0, sizeof (table->entries[0]));
+              mask &= mask - 1;
+            }
+          table->used_bitmap[w] = 0;
+        }
+    }
   table->min_expires = 0;
   table->min_expires_valid = 0;
   table->stats.count = 0;

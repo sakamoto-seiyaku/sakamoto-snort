@@ -22,6 +22,15 @@ diff --git a/src/vlib/file.c b/src/vlib/file.c
 index 02c63e351ff2..565434390450 100644
 --- a/src/vlib/file.c
 +++ b/src/vlib/file.c
+@@ -67,7 +67,7 @@ unix_file_update (clib_file_t *f, clib_file_update_type_t update_type)
+       return;
+     }
+ 
+-  vm->n_epoll_fds += add_del;
++  __atomic_fetch_add (&vm->n_epoll_fds, add_del, __ATOMIC_RELAXED);
+ }
+ 
+ static clib_error_t *
 @@ -112,7 +112,11 @@ vlib_file_poll (vlib_main_t *vm)
    struct epoll_event *e, epoll_events[16];
    int n_fds_ready;
@@ -155,3 +164,147 @@ index 08c6f4304d43..d6977d66c0a4 100644
  
        event_type = vlib_process_get_events (vm, &event_data);
  
+diff --git a/src/vlib/unix/main.c b/src/vlib/unix/main.c
+index 000000000000..111111111111 100644
+--- a/src/vlib/unix/main.c
++++ b/src/vlib/unix/main.c
+@@ -707,7 +707,11 @@ vlib_unix_main (int argc, char *argv[])
+   clib_time_init (&vm->clib_time);
+ 
+   /* Turn on the event logger at the first possible moment */
++#ifdef SAKAMOTO_VPP_ANDROID_IDLE_PROFILE
++  vgm->configured_elog_ring_size = 1024;
++#else
+   vgm->configured_elog_ring_size = 128 << 10;
++#endif
+   vgm->elog_main =
+     clib_mem_alloc_aligned (sizeof (elog_main_t), CLIB_CACHE_LINE_BYTES);
+   elog_init (vgm->elog_main, vgm->configured_elog_ring_size);
+@@ -737,7 +741,9 @@ vlib_unix_main (int argc, char *argv[])
+   unformat_free (&input);
+ 
+   /* always load symbols, for signal handler and mheap memory get/put backtrace */
++#if !(defined(SAKAMOTO_VPP_ANDROID_IDLE_PROFILE) && defined(NDEBUG))
+   clib_elf_main_init (vgm->exec_path);
++#endif
+ 
+   vec_validate (vlib_thread_stacks, 0);
+   vlib_thread_stack_init (0);
+diff --git a/src/vppinfra/file.h b/src/vppinfra/file.h
+index 000000000000..111111111111 100644
+--- a/src/vppinfra/file.h
++++ b/src/vppinfra/file.h
+@@ -85,50 +85,70 @@ clib_file_add (clib_file_main_t *fm, clib_file_t *template)
+ 
+   f = clib_mem_alloc_aligned (sizeof (clib_file_t), CLIB_CACHE_LINE_BYTES);
+ 
+-  CLIB_SPINLOCK_LOCK (fm->lock);
+-  pool_get (fm->file_pool, fp);
+-  index = fp - fm->file_pool;
+-  fp[0] = f;
+-  CLIB_SPINLOCK_UNLOCK (fm->lock);
+-
+   f[0] = template[0];
+   f->read_events = 0;
+   f->write_events = 0;
+   f->error_events = 0;
++  f->active = 1;
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  pool_get (fm->file_pool, fp);
++  index = fp - fm->file_pool;
+   f->index = index;
++  fp[0] = f;
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
++
+   fm->file_update (f, UNIX_FILE_UPDATE_ADD);
+-  f->active = 1;
+   return index;
+ }
+ 
+ always_inline void
+ clib_file_del (clib_file_main_t *fm, clib_file_t *f)
+ {
+-  fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
+-
+   CLIB_SPINLOCK_LOCK (fm->lock);
+   /* guard against double-deletion which would add the file to pending_free
+    * twice, causing use-after-free when clib_file_free_deleted iterates */
+   if (!f->active)
+     {
+       CLIB_SPINLOCK_UNLOCK (fm->lock);
+       return;
+     }
++  f->active = 0;
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
++
++  fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
+   if (f->dont_close == 0)
+     close ((int) f->file_descriptor);
+-  f->active = 0;
+   vec_add1 (fm->pending_free, f);
+   pool_put_index (fm->file_pool, f->index);
+   CLIB_SPINLOCK_UNLOCK (fm->lock);
+ }
+ 
+ always_inline void
+ clib_file_del_by_index (clib_file_main_t *fm, uword index)
+ {
+-  clib_file_t *f = clib_file_get (fm, index);
+-  /* clib_file_get returns NULL if pool index was already freed */
+-  if (f)
+-    clib_file_del (fm, f);
++  clib_file_t *f;
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  f = clib_file_get (fm, index);
++  if (!f || !f->active)
++    {
++      CLIB_SPINLOCK_UNLOCK (fm->lock);
++      return;
++    }
++  f->active = 0;
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
++
++  fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  if (f->dont_close == 0)
++    close ((int) f->file_descriptor);
++  vec_add1 (fm->pending_free, f);
++  pool_put_index (fm->file_pool, f->index);
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
+ }
+ 
+ always_inline void
+@@ -167,12 +187,24 @@ always_inline uword
+ clib_file_set_data_available_to_write (clib_file_main_t *fm,
+ 				       u32 clib_file_index, uword is_available)
+ {
+-  clib_file_t *f = clib_file_get (fm, clib_file_index);
+-  uword was_available = (f->flags & UNIX_FILE_DATA_AVAILABLE_TO_WRITE);
++  clib_file_t *f;
++  uword was_available, changed = 0;
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  f = clib_file_get (fm, clib_file_index);
++  if (!f || !f->active)
++    {
++      CLIB_SPINLOCK_UNLOCK (fm->lock);
++      return 0;
++    }
++  was_available = (f->flags & UNIX_FILE_DATA_AVAILABLE_TO_WRITE);
+   if ((was_available != 0) != (is_available != 0))
+     {
+       f->flags ^= UNIX_FILE_DATA_AVAILABLE_TO_WRITE;
+-      fm->file_update (f, UNIX_FILE_UPDATE_MODIFY);
++      changed = 1;
+     }
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
++  if (changed)
++    fm->file_update (f, UNIX_FILE_UPDATE_MODIFY);
+   return was_available != 0;
+ }
+

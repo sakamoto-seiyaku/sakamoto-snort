@@ -710,6 +710,12 @@ int product_observation_bind (uint64_t generation, product_flow_runtime_t **runt
   consumer_uid = st.st_uid;
   struct sockaddr_un address = { .sun_family = AF_UNIX };
   snprintf (address.sun_path, sizeof (address.sun_path), "%s.obs", api);
+  struct stat stale_st;
+  if (!lstat (address.sun_path, &stale_st))
+    {
+      if (!S_ISSOCK (stale_st.st_mode) || unlink (address.sun_path))
+        goto fail;
+    }
   int fd = socket (AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) goto fail;
   if (bind (fd, (struct sockaddr *) &address, sizeof (address))) { close (fd); goto fail; }

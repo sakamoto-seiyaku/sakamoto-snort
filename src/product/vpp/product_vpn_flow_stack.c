@@ -761,7 +761,8 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_local_udp(
   if (!vm || !vm->thread_index || vlib_get_worker_index(vm->thread_index) >= active_owner_count())
     return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
   product_vpn_stack_owner_t *owner = &owners[vlib_get_worker_index(vm->thread_index)];
-  if (!owner->stack || owner->stop_requested || !owner->ready) return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
+  if (!owner->stack || __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE)) return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
   owner->local_message = message; owner->local_capacity = capacity;
   owner->local_length = 0; owner->local_session = 0;
   product_vpn_flow_stack_transport_t selected = {0};
@@ -780,7 +781,8 @@ product_vpn_flow_stack_input_result_t product_vpn_flow_stack_driver_local_tcp(vl
   *session=0;
   if(!vm || !vm->thread_index || vlib_get_worker_index(vm->thread_index)>=active_owner_count())return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
   product_vpn_stack_owner_t *owner=&owners[vlib_get_worker_index(vm->thread_index)];
-  if(!owner->stack || owner->stop_requested || !owner->ready)return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
+  if(!owner->stack || __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE) ||
+     !__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE))return PRODUCT_VPN_FLOW_STACK_NOT_RUNNING;
   product_vpn_flow_stack_transport_t selected={0};
   product_vpn_flow_stack_input_result_t result=product_vpn_flow_stack_input_local_udp(owner->stack,
     l3,length,platform,generation,incarnation,2,&selected);
@@ -804,7 +806,7 @@ int product_vpn_flow_stack_driver_tcp_reply(vlib_main_t *vm,uint64_t generation,
 {
   if(!vm || !vm->thread_index || vlib_get_worker_index(vm->thread_index)>=active_owner_count())return -1;
   product_vpn_stack_owner_t *owner=&owners[vlib_get_worker_index(vm->thread_index)];
-  if(!owner->stack || owner->stop_requested)return -1;
+  if(!owner->stack || __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE))return -1;
   int result=product_vpn_flow_stack_local_tcp_reply(owner->stack,generation,session,token,message,length,binding);
   schedule(vm);return result;
 }
@@ -821,7 +823,7 @@ int product_vpn_flow_stack_driver_local_reply_context(vlib_main_t *vm, uint64_t 
 {
   if (!vm || !vm->thread_index || vlib_get_worker_index(vm->thread_index) >= active_owner_count()) return -1;
   product_vpn_stack_owner_t *owner = &owners[vlib_get_worker_index(vm->thread_index)];
-  if (!owner->stack || owner->stop_requested) return -1;
+  if (!owner->stack || __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE)) return -1;
   return product_vpn_flow_stack_local_udp_reply_context(owner->stack, generation, session, message, length, binding);
 }
 uint64_t product_vpn_flow_stack_driver_dns_reservation(unsigned index)
@@ -832,7 +834,9 @@ int product_vpn_flow_stack_driver_dns_authorize(vlib_main_t *vm, uint64_t genera
   if (!vm || !vm->thread_index || vlib_get_worker_index(vm->thread_index) >= active_owner_count() ||
       !cookie || cookie >= (UINT64_C(1) << 42)) return -1;
   product_vpn_stack_owner_t *owner = &owners[vlib_get_worker_index(vm->thread_index)];
-  if (!owner->ready || owner->stop_requested || generation != owner->generation) return -1;
+  if (!__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&owner->stop_requested, __ATOMIC_ACQUIRE) ||
+      generation != owner->generation) return -1;
   return product_vpn_socket_broker_request(&owner->broker, generation, cookie | (UINT64_C(1) << 63), fd);
 }
 

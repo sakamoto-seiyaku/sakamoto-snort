@@ -116,7 +116,7 @@ static u32 slot_index (const uid_tuple_t *key)
   return (u32)(h & (UID_CACHE_SLOTS - 1));
 }
 
-static void close_owner (uid_owner_t *owner)
+static void disable_owner_poll (uid_owner_t *owner)
 {
   u32 index = (u32)(owner - owners);
   __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
@@ -127,10 +127,17 @@ static void close_owner (uid_owner_t *owner)
   owner->frame_now_us = 0;
   owner->frame_last_inc = 0;
   owner->frame_last_skip_query = 0;
-  if (owner->file != ~0U) clib_file_del_by_index(&file_main, owner->file);
-  else if (owner->fd >= 0) close(owner->fd);
-  owner->file = ~0U;
-  owner->fd = -1;
+  u32 file_index = __atomic_exchange_n(&owner->file, ~0U, __ATOMIC_ACQ_REL);
+  if (file_index != ~0U) clib_file_del_by_index(&file_main, file_index);
+}
+
+static void close_owner (uid_owner_t *owner)
+{
+  disable_owner_poll(owner);
+  if (owner->fd >= 0) {
+    close(owner->fd);
+    owner->fd = -1;
+  }
 }
 
 static clib_error_t *read_ready (clib_file_t *file)
@@ -148,7 +155,7 @@ static clib_error_t *read_ready (clib_file_t *file)
     if (n != sizeof(response) || ntohl(response.magic) != UID_MAGIC ||
         ntohl(response.kind) != UID_RESPONSE ||
         clib_net_to_host_u64(response.generation) != owner->generation) {
-      close_owner(owner); return 0;
+      disable_owner_poll(owner); return 0;
     }
     u64 request = clib_net_to_host_u64(response.request);
     uid_cache_slot_t *slot = &owner->cache[request & (UID_CACHE_SLOTS - 1)];
@@ -216,11 +223,12 @@ int product_vpn_uid_resolver_attach (int fd, u32 index)
   clib_file_t entry = {.file_descriptor = fd,
     .polling_thread_index = vlib_get_worker_thread_index(index),
     .private_data = index, .read_function = read_ready,
-    .error_function = read_ready,
+    .error_function = read_ready, .dont_close = 1,
     .description = format(0, "product-vpn-uid-owner-%u%c", index, 0)};
-  owners[index].file = clib_file_add(&file_main, &entry);
-  if (owners[index].file == ~0U) { close(fd); return -1; }
+  u32 file_index = clib_file_add(&file_main, &entry);
+  if (file_index == ~0U) { close(fd); return -1; }
   owners[index].fd = fd;
+  __atomic_store_n(&owners[index].file, file_index, __ATOMIC_RELEASE);
   __atomic_store_n(&owners[index].ready, 1, __ATOMIC_RELEASE);
   __atomic_fetch_or(&ready_mask, UINT64_C(1) << index, __ATOMIC_RELEASE);
   return 0;

@@ -639,6 +639,29 @@ static void custom_match_drop_retransmit_and_safe_wire_recheck(void)
   assert(last_complete_event.continuation && last_complete_event.stage == 2);
   assert(last_complete_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
   assert(last_complete_event.wire == NULL && last_complete_event.wire_length == 0);
+  /* Cut 13a P2-4: incarnation==0 or mismatched incarnation must never overwrite an active flow's correlation. */
+  reset();
+  pol.drop_stage = 1;
+  input.custom_match = custom_tcp_dns_match;
+  input.custom_is_domain_drop = custom_tcp_dns_is_domain_drop;
+  input.custom_match_context = &pol;
+  input.identity.incarnation = 8;
+  send(100, NULL, 0, 2);
+  send(101, frame, sizeof(frame), 0x18);
+  assert(owner.active == 1 && last_complete_event.message_sequence != 0);
+  uint64_t mseq = last_complete_event.message_sequence;
+  product_dns_correlation_t orig_corr = last_complete_event.facts.correlation;
+  product_dns_correlation_t alt_corr = orig_corr == PRODUCT_DNS_AMBIGUOUS
+    ? PRODUCT_DNS_CORRELATED : PRODUCT_DNS_AMBIGUOUS;
+  product_dns_tcp_record_correlation(&owner, input.identity.generation, 0, mseq, alt_corr);
+  send(101, frame, sizeof(frame), 0x18);
+  assert(last_complete_event.continuation && last_complete_event.facts.correlation == orig_corr);
+  product_dns_tcp_record_correlation(&owner, input.identity.generation, 999, mseq, alt_corr);
+  send(101, frame, sizeof(frame), 0x18);
+  assert(last_complete_event.continuation && last_complete_event.facts.correlation == orig_corr);
+  product_dns_tcp_record_correlation(&owner, input.identity.generation, 8, mseq, alt_corr);
+  send(101, frame, sizeof(frame), 0x18);
+  assert(last_complete_event.continuation && last_complete_event.facts.correlation == alt_corr);
 }
 
 int main(void)

@@ -46,7 +46,8 @@ final class VppProcessSupervisor {
                    String rootExports, Consumer<ProcessBuilder> debugEnvironment) throws IOException {
         RuntimeProfile selected = owner.profile;
         ProcessBuilder builder = buildProductCoreProcessBuilder(
-                payload.executable, payload.nativeDir, profileRoot, selected, owner, rules, uid, rootExports);
+                payload.executable, payload.nativeDir, profileRoot, selected, owner, rules, uid,
+                ownerCount, rootFaultSocket, rootNfqueueFaultMode, rootExports);
         File runtime = new File(profileRoot, "runtime");
         Map<String, String> environment = builder.environment();
         File svm = new File(profileRoot, "shm");
@@ -207,28 +208,49 @@ final class VppProcessSupervisor {
     static ProcessBuilder buildProductCoreProcessBuilder(
             File vpp, File nativeDir, File currentProfile, RuntimeProfile profile,
             ProductCoreOwner.OwnerRecord owner, File rules, int uid, String rootExports) {
+        return buildProductCoreProcessBuilder(
+                vpp, nativeDir, currentProfile, profile, owner, rules, uid, 0, "", "", rootExports);
+    }
+
+    static ProcessBuilder buildProductCoreProcessBuilder(
+            File vpp, File nativeDir, File currentProfile, RuntimeProfile profile,
+            ProductCoreOwner.OwnerRecord owner, File rules, int uid, int ownerCount,
+            String rootFaultSocket, String rootNfqueueFaultMode, String rootExports) {
         File startup = new File(currentProfile, "startup.conf");
         if (profile == RuntimeProfile.ROOT) {
             File runtime = new File(currentProfile, "runtime");
             File svm = new File(currentProfile, "shm");
-            String command = "export LD_LIBRARY_PATH=" + shellQuote(nativeDir.getPath())
-                    + "; export SAKAMOTO_PRODUCT_GENERATION="
-                    + shellQuote(Long.toString(owner.generation))
-                    + "; export SAKAMOTO_VPP_OWNER_TOKEN=" + shellQuote(owner.token)
-                    + "; export SAKAMOTO_VPP_SVM_DIR=" + shellQuote(svm.getPath())
-                    + "; export SAKAMOTO_VPP_RUNTIME_DIR=" + shellQuote(runtime.getPath())
-                    + "; export SAKAMOTO_RULE_CONFIG_PATH="
-                    + shellQuote(rules.getAbsolutePath())
-                    + "; export SAKAMOTO_RUNTIME_PROFILE=" + shellQuote(profile.wireName)
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE=\"176\""
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES="
-                    + shellQuote(PRODUCT_ROOT_NFQUEUE_LANES)
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID="
-                    + shellQuote(Integer.toString(uid))
-                    + rootExports
-                    + "; exec " + shellQuote(vpp.getPath()) + " -c "
-                    + shellQuote(startup.getPath());
-            return rootShell(command);
+            StringBuilder command = new StringBuilder();
+            command.append("export LD_LIBRARY_PATH=").append(shellQuote(nativeDir.getPath()))
+                    .append("; export SAKAMOTO_PRODUCT_GENERATION=")
+                    .append(shellQuote(Long.toString(owner.generation)))
+                    .append("; export SAKAMOTO_VPP_OWNER_TOKEN=").append(shellQuote(owner.token))
+                    .append("; export SAKAMOTO_VPP_SVM_DIR=").append(shellQuote(svm.getPath()))
+                    .append("; export SAKAMOTO_VPP_RUNTIME_DIR=").append(shellQuote(runtime.getPath()))
+                    .append("; export SAKAMOTO_RULE_CONFIG_PATH=")
+                    .append(shellQuote(rules.getAbsolutePath()))
+                    .append("; export SAKAMOTO_RUNTIME_PROFILE=").append(shellQuote(profile.wireName));
+            if (ownerCount > 0) {
+                command.append("; export SAKAMOTO_PRODUCT_OWNER_COUNT=")
+                        .append(shellQuote(Integer.toString(ownerCount)));
+            }
+            if (rootFaultSocket != null && !rootFaultSocket.isEmpty()) {
+                command.append("; export SAKAMOTO_PRODUCT_ROOT_FAULT_SOCKET=")
+                        .append(shellQuote(rootFaultSocket));
+            }
+            command.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE=\"176\"")
+                    .append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES=")
+                    .append(shellQuote(PRODUCT_ROOT_NFQUEUE_LANES))
+                    .append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID=")
+                    .append(shellQuote(Integer.toString(uid)));
+            if (ENABLE_TEST_FAULTS && rootNfqueueFaultMode != null && !rootNfqueueFaultMode.isEmpty()) {
+                command.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE=")
+                        .append(shellQuote(rootNfqueueFaultMode));
+            }
+            command.append(rootExports)
+                    .append("; exec ").append(shellQuote(vpp.getPath())).append(" -c ")
+                    .append(shellQuote(startup.getPath()));
+            return rootShell(command.toString());
         }
         return new ProcessBuilder(vpp.getPath(), "-c", startup.getPath());
     }

@@ -461,14 +461,26 @@ final class RootNfqueueFirewallController {
     }
 
     static int runRootCommandStatus(String command, long timeoutSeconds) {
+        Process process = null;
         try {
-            Process process = rootShell(command).start();
+            java.io.File devNull = new java.io.File("/dev/null");
+            process = rootShell(command)
+                    .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                    .redirectError(ProcessBuilder.Redirect.to(devNull))
+                    .start();
+            try {
+                process.getOutputStream().close();
+            } catch (java.io.IOException ignored) {
+            }
             if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 return 124;
             }
             return process.exitValue();
         } catch (Exception error) {
+            if (process != null) {
+                process.destroyForcibly();
+            }
             Log.w(TAG, "root command failed", error);
             return ROOT_COMMAND_UNAVAILABLE;
         }

@@ -1058,10 +1058,10 @@ assert "product_vpn_tun_primary_watermark (capacity)" in owner_release
 assert "previous < watermark && updated >= watermark" in owner_release
 assert "updated && updated == capacity" in owner_release
 notify = function("product_vpn_tun_primary_recovered")
-assert "__atomic_fetch_and(&lane->primary_waiting, ~mask, __ATOMIC_ACQ_REL)" in notify
+assert "__atomic_fetch_and(&lane->primary_waiting, ~mask, __ATOMIC_SEQ_CST)" in notify
 resume = function("tun_resume_reads")
 assert "product_vpn_tun_primary_watermark(product_packet_graph_handoff_credits())" in resume
-arm = resume.index("__atomic_fetch_or(&lane->primary_waiting, TUN_WAIT_CAPTURE, __ATOMIC_ACQ_REL)")
+arm = resume.index("__atomic_fetch_or(&lane->primary_waiting, TUN_WAIT_CAPTURE, __ATOMIC_SEQ_CST)")
 assert arm < resume.index("tun_primary_hint(lane, watermark)") < resume.index("UNIX_FILE_UPDATE_ADD")
 turn = driver[driver.index("VLIB_NODE_FN(product_vpn_flow_stack_input_node)"):
               driver.index("VLIB_REGISTER_NODE(product_vpn_flow_stack_input_node)")]

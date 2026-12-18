@@ -54,7 +54,8 @@ typedef struct {
   product_fragment_context_t *contexts;
   product_fragment_piece_t *storage, *detached;
   uint32_t *buckets, bucket_count;
-  uint32_t free_head, active, capacity, original_limit;
+  size_t contexts_bytes, buckets_bytes, storage_bytes;
+  uint32_t free_head, virgin_next, active, capacity, original_limit;
   uint64_t timeout_us;
 } product_fragment_table_t;
 

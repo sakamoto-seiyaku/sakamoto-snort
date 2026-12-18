@@ -786,7 +786,7 @@ static void tcp_ready (product_root_dns_io_t *io, tcp_socket_t *tcp, unsigned ev
           tcp->header_at += received;
           if (tcp->header_at < 2) continue;
           tcp->input_length = ((size_t) tcp->header[0] << 8) | tcp->header[1];
-          if (tcp->input_length < 12) { tcp_failed (io, tcp, now); return; }
+          if (tcp->input_length < 12) { tcp->input_length = 0; tcp_failed (io, tcp, now); return; }
           tcp->input = malloc (tcp->input_length);
           if (!tcp->input) { tcp->input_length = 0; tcp_failed (io, tcp, now); return; }
           allocation (io, tcp->input_length);

@@ -215,6 +215,7 @@ prefix = r'''
 #define clib_atomic_cmp_and_swap_acq_relax_n(p,e,v,w) __atomic_compare_exchange_n((p),(e),(v),(w),__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)
 #define VLIB_NODE_FN(name) uword name
 #define PRODUCT_EVIDENCE_ADD(name,value) ((void)(value))
+#define PRODUCT_EVIDENCE_SUB(name,value) ((void)(value))
 #define PRODUCT_POLICY_NEXT_CONSUMER 0
 #define PRODUCT_TRACE_POLICY 1
 #define PRODUCT_FLOW_PREFETCH_BUCKET 0
@@ -359,6 +360,11 @@ static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t 
  /* The extracted policy/completion operations explicitly keep replacement OFF. */
  assert(snapshot->bank && !snapshot->bank->dns.enabled);
  return 0;
+}
+static u32 product_handoff_credit_release(product_packet_graph_main_t *g, u16 owner, u32 count) {
+  (void)owner;
+  clib_atomic_fetch_sub_relax(&g->lifecycle_handoffs, count);
+  return 0;
 }
 static product_packet_batch_stats_t product_packet_batch_stats[PRODUCT_GRAPH_WORKERS + 1];
 static char retired_domain_marker;

@@ -1,6 +1,17 @@
 use sakamoto_product_core::observation::{FlowRecord, Overview};
 
 #[test]
+fn overview_empty_slots_are_pointer_sized() {
+    assert_eq!(
+        std::mem::size_of::<Option<Box<FlowRecord>>>(),
+        std::mem::size_of::<usize>()
+    );
+    let view = Overview::new(1, 4, 8192);
+    assert_eq!(view.records.len(), 32768);
+    assert_eq!(view.blocked_records.len(), 4096);
+}
+
+#[test]
 fn end_applies_tail_without_reviving_on_old_update() {
     let mut view = Overview::new(7, 2, 1024);
     let mut record = FlowRecord {

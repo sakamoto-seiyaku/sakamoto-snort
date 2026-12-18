@@ -39,6 +39,7 @@ struct clib_file_s {
   u64 private_data;
   clib_error_t *(*read_function)(clib_file_t *);
   clib_error_t *(*error_function)(clib_file_t *);
+  u8 dont_close;
   char *description;
 };
 #define PRODUCT_VPN_RETURN_WORKERS 2
@@ -69,7 +70,9 @@ static u32 clib_file_add(int *files, clib_file_t *file) {
 }
 static void clib_file_del_by_index(int *files, u32 index) {
   assert(files==&file_main && index<registered_count);
-  assert(close(registered[index].file_descriptor)==0); ++closed_count;
+  if (!registered[index].dont_close)
+    assert(close(registered[index].file_descriptor)==0);
+  ++closed_count;
 }
 static u64 product_flow_entry_current_incarnation(product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, u64 generation, u64 now) {

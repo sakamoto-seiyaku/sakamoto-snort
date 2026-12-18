@@ -78,11 +78,13 @@ static inline uint32_t product_vpn_return_recovery_watermark(
 static inline uint32_t product_vpn_return_credit_recheck(
   product_vpn_return_credit_t *credit, uint32_t observed, int *recovered)
 {
-  uint32_t available = credit->capacity - product_vpn_return_credit_used(credit);
+  /* SEQ_CST pairs with release_edge's SEQ_CST decrement so ARMv8.3+ LDAPR
+   * cannot hoist this load above arm's store to wake_armed. */
+  uint32_t available = credit->capacity - __atomic_load_n(&credit->in_use, __ATOMIC_SEQ_CST);
   *recovered = 0;
   if (available >= product_vpn_return_recovery_watermark(credit) ||
       (!observed && available))
-    *recovered = __atomic_exchange_n(&credit->wake_armed, 0, __ATOMIC_ACQ_REL);
+    *recovered = __atomic_exchange_n(&credit->wake_armed, 0, __ATOMIC_SEQ_CST);
   return available;
 }
 
@@ -94,7 +96,7 @@ static inline uint32_t product_vpn_return_credit_arm(
   if (!generation || generation != credit->generation) return 0;
   if (observed > PRODUCT_VPN_RETURN_LOW_WATERMARK ||
       observed == credit->capacity) return observed;
-  __atomic_exchange_n(&credit->wake_armed, 1, __ATOMIC_ACQ_REL);
+  __atomic_exchange_n(&credit->wake_armed, 1, __ATOMIC_SEQ_CST);
   return product_vpn_return_credit_recheck(credit, observed, recovered);
 }
 
@@ -104,7 +106,7 @@ static inline int product_vpn_return_credit_release_edge(
   product_vpn_return_credit_t *credit, uint64_t generation)
 {
   if (!generation || generation != credit->generation) return -1;
-  uint32_t previous = __atomic_fetch_sub(&credit->in_use, 1, __ATOMIC_RELEASE);
+  uint32_t previous = __atomic_fetch_sub(&credit->in_use, 1, __ATOMIC_SEQ_CST);
   if (!previous) abort();
   /* Either the origin or a producer rolling back admission can free. */
   if (previous == credit->capacity)
@@ -116,10 +118,10 @@ static inline int product_vpn_return_credit_release_edge(
     /* The crossing itself always exchanges, even when unarmed. Above
      * it the arm/recheck already observes that crossing, so the common
      * uncongested release need not write the owner's cache line again. */
-    if (available > watermark && !__atomic_load_n(&credit->wake_armed, __ATOMIC_ACQUIRE))
+    if (available > watermark && !__atomic_load_n(&credit->wake_armed, __ATOMIC_SEQ_CST))
       return 0;
   }
-  return __atomic_exchange_n(&credit->wake_armed, 0, __ATOMIC_ACQ_REL);
+  return __atomic_exchange_n(&credit->wake_armed, 0, __ATOMIC_SEQ_CST);
 }
 
 static inline int product_vpn_return_credit_release(

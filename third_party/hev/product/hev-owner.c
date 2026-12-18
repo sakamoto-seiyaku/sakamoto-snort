@@ -2020,13 +2020,20 @@ static int park_fin(struct tcp_pcb *pcb)
   return 1;
 }
 
-static void unlink_fin_timer(tcp_record_t *r)
+static void detach_fin_timer(tcp_record_t *r)
 {
+  if (!r->timer_link) return;
   *r->timer_link = r->timer_next;
   if (r->timer_next) r->timer_next->timer_link = r->timer_link;
   r->timer_next = NULL;
   r->timer_link = NULL;
   --r->owner->parked_fins;
+}
+
+static void unlink_fin_timer(tcp_record_t *r)
+{
+  if (!r->timer_link) return;
+  detach_fin_timer(r);
   struct tcp_pcb *pcb = r->pcb;
   if (pcb->rtime >= 0) {
     uint32_t elapsed = r->owner->lwip.tcp_clock - r->parked_at;
@@ -2168,6 +2175,7 @@ static void tcp_pcb_destroyed(u8_t id, void *opaque)
   trace(owner, "tcp_pcb_destroyed", s ? s->id : r->retired.transport_session,
         r->pcb, 0, 0, 6);
   count_tcp_state(&owner->stats, r->state, -1);
+  detach_fin_timer(r);
   cancel_fin_retry(r);
   *r->link = r->next;
   if (r->next) r->next->link = r->link;

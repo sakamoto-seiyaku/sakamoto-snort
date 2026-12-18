@@ -2584,6 +2584,19 @@ VLIB_NODE_FN (product_packet_policy_node)
 #endif
       if (mp->generation != graph->generation)
         {
+          if (mp->state_bits & PRODUCT_META_HANDOFF_CREDIT)
+            {
+              if (mp->expected_owner < PRODUCT_GRAPH_WORKERS
+                  && (!graph->generation
+                      || !clib_atomic_load_acq_n (&graph->accepting)))
+                product_handoff_credit_release (graph, mp->expected_owner, 1);
+              else
+                {
+                  clib_atomic_fetch_sub_relax (&graph->lifecycle_handoffs, 1);
+                  PRODUCT_EVIDENCE_SUB (handoff_credit_debt, 1);
+                }
+              mp->state_bits &= ~PRODUCT_META_HANDOFF_CREDIT;
+            }
 #ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
           PRODUCT_EVIDENCE_ADD (stale_events_rejected, 1);
 #endif
@@ -5903,11 +5916,23 @@ product_packet_graph_publish_rule_snapshot (
    * SC ordering closes the delayed-reader claim versus reuse race on ARM. */
   while (__atomic_load_n (&graph->l4_policy_bank_readers[inactive_bank],
                           __ATOMIC_SEQ_CST) != 0)
-    ;
+    {
+#if defined(__aarch64__)
+      __asm__ __volatile__ ("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+      __asm__ __volatile__ ("pause" ::: "memory");
+#endif
+    }
   for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
     while (__atomic_load_n (&graph->policy_workers[w].l4_bank_readers[inactive_bank],
                             __ATOMIC_SEQ_CST) != 0)
-      ;
+      {
+#if defined(__aarch64__)
+        __asm__ __volatile__ ("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__ ("pause" ::: "memory");
+#endif
+      }
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   reuse_begin_ns = product_packet_event_clock_ns ();
 #endif

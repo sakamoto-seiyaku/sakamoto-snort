@@ -653,13 +653,14 @@ void product_dns_tcp_record_correlation(product_dns_tcp_owner_t *owner,
   uint64_t generation,uint64_t incarnation,uint64_t message_sequence,
   product_dns_correlation_t correlation)
 {
-  if(!owner || owner->generation!=generation || !message_sequence) return;
+  if(!owner || owner->generation!=generation || !incarnation || !message_sequence) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       product_dns_tcp_flow_t *flow=owner->flows[n];
       if(!flow || flow->retired) continue;
-      if(incarnation && flow->identity.incarnation && flow->identity.incarnation!=incarnation)
+      if(flow->identity.incarnation && flow->identity.incarnation!=incarnation)
         continue;
+      if(!flow->identity.incarnation) continue;
       if(flow->fact_valid[0] && flow->fact[0].message_sequence==message_sequence)
         {
           flow->fact[0].facts.correlation=correlation;

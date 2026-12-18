@@ -358,14 +358,14 @@ void product_vpn_tun_primary_recovered(uint64_t generation, uint32_t owner, int 
    * the returned credit on its acquire recheck. */
   for (u32 i = 0; i < tun.queues; ++i) {
     tun_lane_t *lane = &tun.lanes[i];
-    if (__atomic_fetch_and(&lane->primary_waiting, ~mask, __ATOMIC_ACQ_REL) & mask)
+    if (__atomic_fetch_and(&lane->primary_waiting, ~mask, __ATOMIC_SEQ_CST) & mask)
       tun_credit_interrupt(lane);
   }
 }
 
 static void tun_arm_admit(tun_lane_t *lane, u64 pending)
 {
-  __atomic_fetch_or(&lane->primary_waiting, pending, __ATOMIC_ACQ_REL);
+  __atomic_fetch_or(&lane->primary_waiting, pending, __ATOMIC_SEQ_CST);
   while (pending) {
     u32 owner = __builtin_ctzll(pending);
     if (product_packet_graph_primary_credit_available(owner, tun.generation))
@@ -419,7 +419,7 @@ static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
   /* Both sides exchange even when the old value is zero. If the owner
    * crossed first, acquire sees the batch on recheck. Otherwise it
    * consumes this arm and posts the VPP interrupt. A late IRQ is harmless. */
-  __atomic_fetch_or(&lane->primary_waiting, TUN_WAIT_CAPTURE, __ATOMIC_ACQ_REL);
+  __atomic_fetch_or(&lane->primary_waiting, TUN_WAIT_CAPTURE, __ATOMIC_SEQ_CST);
   if (!tun_primary_hint(lane, watermark)) {
     /* Slot or native storage recovery alone cannot bypass credit pressure. */
     lane->read_paused = TUN_PAUSE_PRIMARY_PRESSURE;
@@ -433,7 +433,7 @@ static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
                          TUN_PRIMARY_RETRY_SECONDS);
     return;
   }
-  __atomic_fetch_and(&lane->primary_waiting, ~TUN_WAIT_CAPTURE, __ATOMIC_ACQ_REL);
+  __atomic_fetch_and(&lane->primary_waiting, ~TUN_WAIT_CAPTURE, __ATOMIC_SEQ_CST);
   clib_file_t *file = clib_file_get(&file_main, lane->tun_file);
   if (!file) return;
   file_main.file_update(file, UNIX_FILE_UPDATE_ADD);
@@ -1393,7 +1393,11 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
   else if (returned) {
     if (tun.framing == LINUX_VNET_HDR) {
       if (frame->terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER &&
-          frame->processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE)
+          (frame->processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE ||
+           frame->processing_bypass_reason == PRODUCT_PACKET_BYPASS_PRIMARY_CREDIT_EXHAUSTED ||
+           frame->processing_bypass_reason == PRODUCT_PACKET_BYPASS_PRIMARY_ENQUEUE_REJECTED ||
+           frame->processing_bypass_reason == PRODUCT_PACKET_BYPASS_REASSEMBLY_RESOURCE ||
+           frame->processing_bypass_reason == PRODUCT_PACKET_BYPASS_FLOW_CAPACITY))
         return PRODUCT_TUN_DEFERRED_WRITE;
       ++stats->runtime_drops;
       product_root_dns_vpn_reply_complete(vm, bi, frame, PRODUCT_DNS_DELIVERY_ADMISSION_FAILED);

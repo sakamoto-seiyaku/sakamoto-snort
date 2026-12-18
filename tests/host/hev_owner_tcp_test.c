@@ -3107,6 +3107,75 @@ static void short_connection_idle_wake_elimination(int family)
   printf("TCP%d Cut10c Short-Connection Idle-Wake Elimination PASS\n", family);
 }
 
+static void parked_fin_destroy_unlinks_timer(void)
+{
+  /* Cut 13a P0-1: destroying a LAST_ACK PCB while parked in owner->fin_slots[]
+   * must unlink r->timer_link before free(r), preventing due_fins() UAF. */
+  uint16_t port = 0;
+  int server = endpoint(4, &port);
+  fixture_t f = {.family = 4, .generation = 29131U, .port = port, .fd = -1, .hold_ack = 0};
+  hev_owner_config_t cfg = {
+    .generation = f.generation, .owner_index = 0, .max_sessions = 16,
+    .max_sockets = 32, .max_input_packets = 64, .max_pbufs = 128,
+    .max_packet_bytes = MTU, .task_stack_bytes = 65536,
+    .udp_idle_timeout_ms = 5000, .broker_timeout_ms = 2000,
+    .opaque = &f, .output = output, .broker = broker, .trace = trace,
+  };
+  f.owner = hev_owner_create(&cfg);
+  assert(f.owner);
+
+  /* Complete 3WHS, send client FIN, and close peer so lwIP enters LAST_ACK
+   * and parks the detached FIN PCB into owner->fin_slots[]. */
+  inject(&f, 2, 100000U, 0, 0);
+  int peer = -1;
+  for (int i = 0; i < 400 && (peer < 0 || !f.connects); ++i) {
+    tick(&f);
+    if (peer < 0) peer = accept(server, NULL, NULL);
+    if (peer < 0 || !f.connects) usleep(1000);
+  }
+  assert(peer >= 0 && f.established && f.connects == 1);
+  /* Hold back the client's final ACK so lwIP remains in LAST_ACK and parks the
+   * detached FIN PCB onto owner->fin_slots[] on the next slow timer tick. */
+  f.hold_ack = 1;
+  f.ack_release_after = UINT64_MAX;
+  inject(&f, 0x11, f.send_seq, 0, 0);
+  f.send_seq += 1;
+  close(peer);
+  for (int i = 0; i < 400; ++i) {
+    tick(&f);
+    hev_owner_snapshot_t s = hev_owner_snapshot(f.owner);
+    if (s.tcp_detached && s.tcp_last_ack && !s.sessions_live) break;
+    usleep(1000);
+  }
+  /* Advance slow timer ticks (>1.2s) so tcp_slowtmr parks the detached FIN PCB. */
+  for (int i = 0; i < 6; ++i) {
+    usleep(250000);
+    tick(&f);
+  }
+  hev_owner_snapshot_t parked = hev_owner_snapshot(f.owner);
+  assert(parked.tcp_detached == 1 && parked.tcp_last_ack == 1);
+
+  /* Destroy the parked PCB via client RST (triggers tcp_pcb_destroyed while on fin_slots). */
+  inject(&f, 0x04, f.send_seq, 0, 0);
+  for (int i = 0; i < 20; ++i) tick(&f);
+  hev_owner_snapshot_t after = hev_owner_snapshot(f.owner);
+  assert(!after.tcp_detached && !after.tcp_last_ack);
+
+  /* Advance another slow timer tick so due_fins() walks the wheel safely (no UAF). */
+  usleep(550000);
+  for (int i = 0; i < 10; ++i) tick(&f);
+  hev_owner_quiesce(f.owner);
+  for (int i = 0; i < 200 && !hev_owner_step(f.owner, 16, 10000).stopped; ++i) {
+    consume(&f);
+    usleep(1000);
+  }
+  hev_owner_snapshot_t end = hev_owner_snapshot(f.owner);
+  assert(end.stopped && !end.pcbs && !end.sockets && !end.lwip_heap_live);
+  assert(!hev_owner_destroy(f.owner));
+  close(server);
+  printf("TCP4 Cut13a P0-1 parked LAST_ACK FIN destroy unlinks timer wheel PASS\n");
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3431,6 +3500,7 @@ int main(int argc, char **argv)
     tcp_zerocopy_paths(6);
     short_connection_idle_wake_elimination(4);
     short_connection_idle_wake_elimination(6);
+    parked_fin_destroy_unlinks_timer();
   }
   printf("real HEV TCP%d Direct identical-tuple owners: %s PASS\n", family,
          refusal ? "refusal/RST" : reset ? "data/client RST" : remote_fin ? "remote FIN/TIME_WAIT" :

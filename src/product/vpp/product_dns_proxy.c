@@ -738,6 +738,13 @@ static void answer_waiter (product_dns_proxy_t *proxy, proxy_request_t *request,
                     }
                 }
             }
+          else
+            {
+              event.result = PRODUCT_DNS_PROXY_SERVFAIL;
+              event.rcode = 2;
+              release_request (proxy, request);
+              error_reply (proxy, &event);
+            }
         }
       else
         {

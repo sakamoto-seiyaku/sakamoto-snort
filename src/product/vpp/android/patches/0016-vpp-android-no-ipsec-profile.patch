@@ -229,3 +229,18 @@ index c3e18bbe6c23..feb47fb9c3d2 100644
      .runs_after = 0,
  };
  
+diff --git a/src/vnet/crypto/crypto.c b/src/vnet/crypto/crypto.c
+index 000000000000..111111111111 100644
+--- a/src/vnet/crypto/crypto.c
++++ b/src/vnet/crypto/crypto.c
+@@ -772,7 +772,9 @@ vnet_crypto_init (vlib_main_t * vm)
+     {
+       clib_spinlock_init (&ct->free_frames_lock);
+       clib_spinlock_init (&ct->completed_frames_lock);
++#ifndef SAKAMOTO_VPP_NO_IPSEC
+       pool_init_fixed (ct->frame_pool, VNET_CRYPTO_FRAME_POOL_SIZE);
++#endif
+     }
+ 
+   FOREACH_ARRAY_ELT (e, cm->algs)
+
