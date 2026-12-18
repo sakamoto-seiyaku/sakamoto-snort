@@ -936,6 +936,16 @@ static void check_local_switch(hev_owner_config_t config, uint16_t port, int end
   assert(!hev_owner_destroy(owner));
 }
 
+static hev_owner_output_result_t tcp_noop_output(
+    void *opaque, const hev_owner_span_t *spans, unsigned count,
+    uint64_t total, const hev_owner_facts_t *facts,
+    uint64_t generation, uint64_t serial)
+{
+  (void)opaque; (void)spans; (void)count; (void)total;
+  (void)facts; (void)generation; (void)serial;
+  return HEV_OWNER_OUTPUT_ACCEPTED;
+}
+
 static void udp_fast_bad_chksum(hev_owner_config_t config, uint16_t port,
                                 const hev_owner_binding_t *binding)
 {
@@ -1035,6 +1045,76 @@ static void udp_fast_bad_chksum(hev_owner_config_t config, uint16_t port,
   hev_owner_quiesce(trusted);
   step(trusted);
   assert(!hev_owner_destroy(trusted));
+  /* Verify per-netif LWIP_CHECKSUM_CTRL_PER_NETIF controls lwIP slow-path UDP
+   * and TCP L4 RX checksum checks at runtime (trusted_rx_checksum=0 drops bad
+   * L4 checksums; trusted_rx_checksum=1 skips redundant L4 checksum verify). */
+  {
+    uint8_t bad_udp[44];
+    memcpy(bad_udp, v4, 44);
+    bad_udp[10] ^= 0xff; /* restore valid IPv4 header checksum */
+    bad_udp[26] = 0x12; bad_udp[27] = 0x34; /* bad UDP checksum */
+
+    /* Slow-path UDP (broker pending -> udp_fast_input returns 0 -> lwIP udp_input): */
+    hev_owner_config_t slow_cfg = config;
+    slow_cfg.trusted_rx_checksum = 0;
+    hev_owner_t *strict_slow = hev_owner_create(&slow_cfg);
+    assert(strict_slow);
+    queue_payload(strict_slow, 0, port, 6, 16); /* creates pending session (1 pkt queued) */
+    step(strict_slow);
+    hev_owner_snapshot_t ss0 = hev_owner_snapshot(strict_slow);
+    assert(ss0.input_packets == 1);
+    assert(hev_owner_input_copy(strict_slow, bad_udp, 44, &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+    assert(hev_owner_snapshot(strict_slow).input_packets == 1); /* dropped by lwIP udp_input */
+    hev_owner_quiesce(strict_slow);
+    step(strict_slow);
+    assert(!hev_owner_destroy(strict_slow));
+
+    slow_cfg.trusted_rx_checksum = 1;
+    hev_owner_t *trusted_slow = hev_owner_create(&slow_cfg);
+    assert(trusted_slow);
+    queue_payload(trusted_slow, 0, port, 7, 16);
+    step(trusted_slow);
+    assert(hev_owner_snapshot(trusted_slow).input_packets == 1);
+    assert(hev_owner_input_copy(trusted_slow, bad_udp, 44, &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+    assert(hev_owner_snapshot(trusted_slow).input_packets == 2); /* accepted when trusted_rx_checksum=1 */
+    hev_owner_quiesce(trusted_slow);
+    step(trusted_slow);
+    assert(!hev_owner_destroy(trusted_slow));
+
+    /* lwIP TCP SYN with valid IPv4 header checksum and bad TCP checksum: */
+    uint8_t bad_syn[40] = {0};
+    bad_syn[0] = 0x45; bad_syn[3] = 40; bad_syn[8] = 64; bad_syn[9] = 6;
+    bad_syn[12] = 10; bad_syn[15] = 2; bad_syn[16] = 127; bad_syn[19] = 1;
+    uint16_t syn_ip_ck = inet_chksum(bad_syn, 20);
+    memcpy(bad_syn + 10, &syn_ip_ck, 2);
+    bad_syn[20] = 0x30; bad_syn[21] = 0x3a; bad_syn[22] = (uint8_t)(port >> 8); bad_syn[23] = (uint8_t)port;
+    bad_syn[32] = 0x50; bad_syn[33] = 0x02; /* data offset 5, SYN */
+    bad_syn[34] = 0xff; bad_syn[35] = 0xff; /* window */
+    bad_syn[36] = 0x12; bad_syn[37] = 0x34; /* bad TCP checksum */
+
+    slow_cfg.output = tcp_noop_output;
+    slow_cfg.trusted_rx_checksum = 0;
+    hev_owner_t *strict_tcp = hev_owner_create(&slow_cfg);
+    assert(strict_tcp);
+    f.requests = 0;
+    assert(hev_owner_input_copy(strict_tcp, bad_syn, 40, &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+    step(strict_tcp);
+    assert(f.requests == 0 && hev_owner_snapshot(strict_tcp).sessions == 0);
+    hev_owner_quiesce(strict_tcp);
+    step(strict_tcp);
+    assert(!hev_owner_destroy(strict_tcp));
+
+    slow_cfg.trusted_rx_checksum = 1;
+    hev_owner_t *trusted_tcp = hev_owner_create(&slow_cfg);
+    assert(trusted_tcp);
+    f.requests = 0;
+    assert(hev_owner_input_copy(trusted_tcp, bad_syn, 40, &facts, 7) == HEV_OWNER_INPUT_ACCEPTED);
+    step(trusted_tcp);
+    assert(f.requests == 1 && hev_owner_snapshot(trusted_tcp).sessions == 1);
+    hev_owner_quiesce(trusted_tcp);
+    step(trusted_tcp);
+    assert(!hev_owner_destroy(trusted_tcp));
+  }
   close(ep6);
 }
 

@@ -48,9 +48,8 @@ def check_core(vlib, android=False):
             re.search(r'if\s*\(vm->file_poll_skip_loops\)\s*vm->file_poll_skip_loops--;\s*'
                       r'else\s*vlib_file_poll \(vm\);', main),
             'main loop must only consume skip credit')
-    if not android:
-        require(not re.search(r'file_poll_no_sleep_epolls\s*=(?!=)', poll),
-                'core file poll must not arm file_poll_no_sleep_epolls')
+    require(not re.search(r'file_poll_no_sleep_epolls\s*=(?!=)', poll),
+            'file poll must not arm file_poll_no_sleep_epolls')
     require(poll.count('file_poll_skip_loops') == 1 and
             re.search(r'skip_loops:\s*(?:/\*.*?\*/\s*)?vm->file_poll_skip_loops\s*=', poll, re.S),
             'file poll may only arm skip credit at the explicit busy path')

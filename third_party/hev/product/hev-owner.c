@@ -3049,6 +3049,11 @@ hev_owner_t *hev_owner_create(const hev_owner_config_t *config)
   int added = netif_add(&owner->interface, &address, &mask, &gateway, owner,
                          initialize_interface, ip_input) != NULL;
   if (added) {
+    NETIF_SET_CHECKSUM_CTRL(&owner->interface,
+      owner->config.trusted_rx_checksum
+        ? (uint16_t)(NETIF_CHECKSUM_ENABLE_ALL &
+                     ~(NETIF_CHECKSUM_CHECK_UDP | NETIF_CHECKSUM_CHECK_TCP))
+        : (uint16_t)NETIF_CHECKSUM_ENABLE_ALL);
     netif_set_default(&owner->interface);
     owner->listener = udp_new_ip_type(IPADDR_TYPE_ANY);
   }

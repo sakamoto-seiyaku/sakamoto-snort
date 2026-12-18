@@ -86,7 +86,7 @@ typedef struct {
   u64 native_batches, native_packets;
   u64 no_credit, no_stamp, no_buffer, submitted_bytes, large_packets, packet_max;
   u64 sequence_exhausted;
-  u64 spillover_entries;
+  u64 spillover_entries, spillover_entered_ticks;
   u64 return_alloc_calls, return_alloc_buffers;
   u32 next_stamp_slot;
   u8 spillover_active;
@@ -188,7 +188,7 @@ static struct {
   u32 vnet_offload_caps;
   u8 owner_local_return, owner_local_spillover, local_ingress_complete, admit_hold, adaptive_alloc, capture_buf_cache, return_buf_cache;
   u32 admit_hold_limit;
-  u64 owner_local_return_mask;
+  u64 owner_local_return_mask, spillover_dwell_ticks;
   tun_lane_t lanes[PRODUCT_LINUX_TUN_MAX_QUEUES];
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   u32 test_uid;
@@ -319,12 +319,18 @@ static u32 tun_primary_hint(tun_lane_t *lane, u32 minimum)
       u32 limit = tun.admit_hold_limit ? tun.admit_hold_limit : PRODUCT_VPN_ADMIT_HOLD_LIMIT;
       u32 bound = pressure.min_owner_remaining + limit;
       if (lane->hold.pending) {
-        u32 max_hold = 0;
+        u32 max_hold = 0, held_owners = 0;
         for (u64 m = lane->hold.pending; m; m &= m - 1) {
           u32 c = lane->hold.queues[__builtin_ctzll(m)].count;
           if (c > max_hold) max_hold = c;
+          ++held_owners;
         }
-        bound = (max_hold >= limit) ? 4 : 8;
+        /* Scale softly with unheld sibling owners so one skewed shard never
+         * chokes three healthy siblings down to 4 packets per TUN callback,
+         * while preserving the exact 4/8 bound when <=1 free owner remains. */
+        u32 owners_n = active_owner_count();
+        u32 free_owners = owners_n > held_owners ? (owners_n - held_owners) : 1U;
+        bound = ((max_hold >= limit) ? 4U : 8U) * free_owners;
       }
       if (window > bound) window = bound;
     }
@@ -821,10 +827,18 @@ static inline void tun_update_spillover(u32 worker, tun_return_owner_t *owner)
   if (used >= 64U) {
     if (!owner->spillover_active) {
       owner->spillover_active = 1;
+      owner->spillover_entered_ticks = tun_capture_ticks();
       ++owner->spillover_entries;
     }
-  } else if (used <= 4U) {
-    owner->spillover_active = 0;
+  } else if (used <= 4U && owner->spillover_active) {
+    if (!tun.spillover_dwell_ticks) {
+      owner->spillover_active = 0;
+    } else {
+      u64 now_ticks = tun_capture_ticks();
+      if (now_ticks >= owner->spillover_entered_ticks &&
+          now_ticks - owner->spillover_entered_ticks >= tun.spillover_dwell_ticks)
+        owner->spillover_active = 0;
+    }
   }
 }
 
@@ -1532,6 +1546,62 @@ void product_vpn_tun_return_freed(vlib_main_t *vm, u32 bi,
       PRODUCT_VPN_RETURN_CAPACITY);
 }
 
+void product_vpn_tun_return_freed_batch(vlib_main_t *vm, const u32 *indices,
+                                        const product_packet_completion_frame_t *frames,
+                                        const u8 *valid, u32 count)
+{
+  if (!count) return;
+  tun_lane_t *lane = tun_origin(vm);
+  u32 worker = vlib_get_worker_index(vm->thread_index);
+  int is_origin = (worker == lane->origin_worker);
+  u8 need_trim = 0, need_local_wake = 0, need_resume_orig = 0, need_resume_ret = 0;
+  for (u32 i = 0; i < count; ++i) {
+    if (!valid[i]) continue;
+    const product_packet_completion_frame_t *frame = &frames[i];
+    const product_adapter_obligation_t *o = &frame->obligation;
+    if (!o->packet_id) {
+      if (!is_origin) {
+        need_trim = 1;
+        need_local_wake = 1;
+      } else if (lane->read_paused) {
+        need_resume_orig = 1;
+      }
+      continue;
+    }
+    product_root_dns_vpn_reply_freed(vm, indices[i], frame);
+    if ((!is_origin && (!tun_owner_local_return_capable(worker) || worker != o->packet_id - 1)) ||
+        o->packet_id > active_owner_count() ||
+        (frame->flags & PRODUCT_COMPLETION_REPLAY_PROBE) ||
+        !product_vpn_return_stamp_release(&returns[o->packet_id - 1].stamps,
+                                           o->queue_generation, o->token)) abort();
+    tun_release_credit(o->packet_id - 1, o->queue_generation);
+    if (!is_origin)
+      need_trim = 1;
+    else if (lane->read_paused == TUN_PAUSE_NATIVE_BUFFER)
+      need_resume_ret = 1;
+    if (frame->flags & PRODUCT_COMPLETION_TRACE)
+      fprintf(stderr, "s239 event=return_credit_released owner=%u thread=%u generation=%llu token=%llu buffer=%u in_use=%u capacity=%u after_native_free=1\n",
+        o->packet_id - 1, vm->thread_index, (unsigned long long)o->queue_generation,
+        (unsigned long long)o->token, indices[i],
+        product_vpn_return_credit_used(&returns[o->packet_id - 1].credit),
+        PRODUCT_VPN_RETURN_CAPACITY);
+  }
+  if (need_trim)
+    product_vpn_tun_trim_owner_buffer_cache(vm);
+  if (need_local_wake) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    u32 paused = __atomic_load_n(&lane->read_paused_atomic, __ATOMIC_ACQUIRE);
+    if (paused == TUN_PAUSE_PENDING_FULL || paused == TUN_PAUSE_NATIVE_BUFFER) {
+      if (!__atomic_exchange_n(&lane->local_release_wake, 1U, __ATOMIC_ACQ_REL))
+        tun_credit_interrupt(lane);
+    }
+  }
+  if (need_resume_orig && lane->read_paused)
+    tun_resume_reads(vm, TUN_RESUME_ORIGINAL);
+  else if (need_resume_ret && lane->read_paused == TUN_PAUSE_NATIVE_BUFFER)
+    tun_resume_reads(vm, TUN_RESUME_RETURN);
+}
+
 static void tun_submit_captured(vlib_main_t *vm,
   product_packet_graph_external_item_t *items, u32 count)
 {
@@ -2169,6 +2239,12 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
   tun.owner_local_return = tun.owner_local_return_mask != 0;
   tun.owner_local_spillover = !tun.mq && !(local_opt && strcmp(local_opt, "0") == 0) &&
                               tun_option("SAKAMOTO_PRODUCT_VPN_OWNER_LOCAL_SPILLOVER");
+#ifdef VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ
+  tun.spillover_dwell_ticks = vm->clib_time.clocks_per_second > 0.0
+    ? (u64)(vm->clib_time.clocks_per_second * 0.002) : 0;
+#else
+  tun.spillover_dwell_ticks = 0;
+#endif
   tun.local_ingress_complete = !tun.mq && tun_option("SAKAMOTO_PRODUCT_VPN_LOCAL_INGRESS_COMPLETE");
   tun.admit_hold = !tun.mq && tun_option("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD");
   tun.admit_hold_limit = PRODUCT_VPN_ADMIT_HOLD_LIMIT;
@@ -2194,6 +2270,7 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
       returns[i].next_token = 0;
       returns[i].spillover_active = 0;
       returns[i].spillover_entries = 0;
+      returns[i].spillover_entered_ticks = 0;
       returns[i].sequence_exhausted = 0;
       returns[i].cached_count = 0;
       returns[i].return_alloc_calls = 0;

@@ -943,6 +943,21 @@ int main(void) {
   /* Cut 11a-A2: near-limit stays at 8; at-limit throttles softly to 4 (not 2). */
   tun.lanes[0].hold.queues[0].count=15; callback(); audit(32,32);
   tun.lanes[0].hold.queues[0].count=16; callback(); audit(36,36);
+  /* Cut 12b: with 4 owners and 1 skewed held owner (3 free siblings), bound scales 3x to 12/24. */
+  reset(64,64); product_packet_graph_main.owner_count=4;
+  tun.lanes[0].origin_worker=4; vm.thread_index=5;
+  tun.admit_hold=1; tun.admit_hold_limit=16;
+  product_packet_graph_main.handoff_credits[0].value=0;
+  for(u32 w=1;w<4;++w) product_packet_graph_main.handoff_credits[w].value=48;
+  tun.lanes[0].hold.pending=1; tun.lanes[0].hold.queues[0].count=15;
+  callback(); audit(24,24);
+  tun.lanes[0].hold.queues[0].count=16;
+  callback(); audit(36,36);
+  /* When all 4 owners are held, bound returns to strict 4. */
+  tun.lanes[0].hold.pending=0xf;
+  callback(); audit(40,40);
+  product_packet_graph_main.owner_count=2;
+  tun.lanes[0].origin_worker=2; vm.thread_index=3;
   assert(!pauses);
   recovery_watermark();
   multi_pressure();

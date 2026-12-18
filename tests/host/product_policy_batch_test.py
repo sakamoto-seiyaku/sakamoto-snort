@@ -3447,6 +3447,47 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
   g->flow_pools[0] = NULL;
   flow_interface_mode = 0;
   puts("PASS SKIMG2 plan cache & frame telemetry coalescing: 0-eval HIT with exact shadows/scope, full invalidation (rev/UID/hot-swap/FIN/HTTP/DNS/prefix), dirty-stack acquire, and bit-exact frame telemetry flush");
+  /* Cut 12b Case 19: legacy !skimg2 with prepared_query->subject == NULL skips
+   * redundant POST l4_view_evaluate while still running flow_observe and
+   * http_targets (and honoring http_decided if an HTTP target matches). */
+  {
+    product_packet_graph_main_t *g19 = &product_packet_graph_main;
+    memset(g19, 0, sizeof(*g19));
+    g19->generation = 404;
+    product_l4_policy_init(&g19->l4_policy_banks[0].view);
+    g19->l4_policy_banks[0].generation = g19->generation;
+    g19->l4_policy_banks[0].revision = 1;
+    g19->l4_policy_banks[0].snapshot_hash = 0x404ULL;
+    g19->l4_policy_active_bank = 0;
+    g19->policy_publish_sequence = 2;
+    product_packet_lease_t l19 = scoped_lease(443, 10099, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    product_policy_snapshot_t snap19;
+    product_policy_snapshot_acquire(g19, &snap19);
+    product_policy_frame_telemetry_t tel19;
+    memset(&tel19, 0, sizeof(tel19));
+    g19->policy_worker_frame[0] = &tel19;
+#endif
+    vlib_main_t owner_vm19 = {.thread_index = 1};
+    product_packet_graph_policy_evaluation_t ev19;
+    u32 obs_before = flow_observe_calls;
+    controlled_http_mode = 0;
+    assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 0, NULL
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap19
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(flow_observe_calls == obs_before + 1);
+    assert(!ev19.matched && ev19.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    g19->policy_worker_frame[0] = NULL;
+    assert(tel19.policy_l4_evaluations == 1);
+    product_policy_frame_flush_worker(g19, 0, &tel19);
+    assert(g19->policy_workers[0].policy_l4_evaluations == 1);
+    product_policy_snapshot_release(g19, &snap19);
+#endif
+  }
+  puts("PASS Cut 12b Case 19: legacy !subject single-pass PRE evaluation + worker telemetry");
 }
 int main(void) {
   clear_replaces_l4_matrix();

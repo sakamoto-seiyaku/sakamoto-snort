@@ -59,9 +59,9 @@ static void udp_learn_identity(owner_session_t *s, const hev_owner_facts_t *fact
 static uint16_t udp_u16(const uint8_t *p)
 { return ((uint16_t)p[0] << 8) | p[1]; }
 
-/* The pinned udp_input checks nonzero checksums but does not check the
- * UDP length field or require the mandatory IPv6 checksum. Enforce both
- * even on the first packet and the legacy extension-header path. */
+/* Enforce UDP length and mandatory IPv6 nonzero checksum even on the first
+ * packet and legacy extension-header path; L4 RX checksum verification is
+ * controlled at runtime via trusted_rx_checksum / netif_set_checksum_ctrl(). */
 static int udp_header_valid(hev_owner_t *owner, const uint8_t *udp, size_t length, int v6)
 {
   if (length < 8 || udp_u16(udp + 4) != length) {

@@ -282,6 +282,8 @@ static int product_vpn_tun_complete_from_graph(vlib_main_t *, u32,
   const product_packet_completion_frame_t *);
 static void product_vpn_tun_return_freed(vlib_main_t *, u32,
   const product_packet_completion_frame_t *);
+static void product_vpn_tun_return_freed_batch(vlib_main_t *, const u32 *,
+  const product_packet_completion_frame_t *, const u8 *, u32);
 static uint32_t product_vpn_tun_return_peek(uint32_t owner, uint64_t generation) {
   assert(!owner && generation==product_packet_graph_main.generation);
   return origin_case==2 ? 0 : 128;
@@ -539,6 +541,12 @@ static void product_vpn_tun_return_freed(vlib_main_t *main, u32 index,
   assert_local_completion(index, item);
   assert(!(item->flags & PRODUCT_COMPLETION_REPLAY_PROBE));
   assert(++vpn_return_reclaims[index] == 1);
+}
+
+static void product_vpn_tun_return_freed_batch(vlib_main_t *main, const u32 *indices,
+  const product_packet_completion_frame_t *items, const u8 *valid, u32 count) {
+  for (u32 i = 0; i < count; ++i)
+    if (valid[i]) product_vpn_tun_return_freed(main, indices[i], &items[i]);
 }
 
 static u32 vlib_buffer_enqueue_to_thread_retained(vlib_main_t *main,

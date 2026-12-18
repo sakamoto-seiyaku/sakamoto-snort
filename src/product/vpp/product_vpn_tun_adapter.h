@@ -104,5 +104,8 @@ void product_vpn_tun_flush_approved(vlib_main_t *vm, const u32 *indices,
 /* Only after a valid completion and native free; never for replay probes. */
 void product_vpn_tun_return_freed(vlib_main_t *vm, u32 buffer_index,
   const product_packet_completion_frame_t *completion);
+/* Batch counterpart hoisting per-owner buffer trim and Dekker wakeup checks once per flush. */
+void product_vpn_tun_return_freed_batch(vlib_main_t *vm, const u32 *indices,
+  const product_packet_completion_frame_t *frames, const u8 *valid, u32 count);
 
 #endif

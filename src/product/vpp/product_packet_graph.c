@@ -3749,16 +3749,19 @@ product_origin_reclaim_flush (vlib_main_t *vm, product_origin_reclaim_t *batch)
                                     batch->valid_tun, batch->count);
   if (n_native) vlib_buffer_free (vm, native, n_native);
   u32 any_trace = 0;
+  u8 any_valid_tun = 0;
   for (u32 i = 0; i < batch->count; ++i)
     {
       const product_packet_completion_frame_t *completion = &batch->completion[i];
-      if (batch->valid_tun[i])
-        product_vpn_tun_return_freed (vm, batch->indices[i], completion);
+      any_valid_tun |= batch->valid_tun[i];
       if (completion->obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_DNS_REPLY)
         product_root_dns_reply_freed (vm, batch->indices[i], completion);
       settlements += !(completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE);
       any_trace |= completion->flags & PRODUCT_COMPLETION_TRACE;
     }
+  if (any_valid_tun)
+    product_vpn_tun_return_freed_batch (vm, batch->indices, batch->completion,
+                                        batch->valid_tun, batch->count);
   /* Root loans were returned by their identity operation; only other carriers
    * entered native[]. Debt follows actual pool/native return in either case. */
   clib_atomic_fetch_sub_relax (&graph->lifecycle_buffers, batch->count);
@@ -5662,8 +5665,10 @@ product_packet_graph_record_l4_view_no_match (
   evaluation_probe_key = product_packet_graph_l4_match_evidence_suffix (
     &packet, product_packet_graph_l4_evidence_hash_u16 (
       prefix, packet.destination_port));
-  clib_atomic_store_rel_n (&graph->l4_last_evaluation_probe_key,
-                           evaluation_probe_key);
+  if (__atomic_load_n (&graph->l4_last_evaluation_probe_key, __ATOMIC_RELAXED)
+      != evaluation_probe_key)
+    clib_atomic_store_rel_n (&graph->l4_last_evaluation_probe_key,
+                             evaluation_probe_key);
   clib_atomic_fetch_add_relax (&graph->l4_policy_view_no_match_records, 1);
   clib_atomic_fetch_add_relax (&graph->l4_no_match_records, 1);
   u32 eff_verdict = match->stage_verdict == PRODUCT_L4_POLICY_VERDICT_DROP
@@ -5729,21 +5734,33 @@ product_packet_graph_record_l4_view_no_match (
   /* No-match is a new evaluation, not a replacement for last-match identity.
    * Keep the winner/rule fields from the most recent successful match while
    * exposing the current no-match probe and reason evidence below. */
-  clib_atomic_store_rel_n (&graph->l4_policy_view_last_revision, revision);
-  clib_atomic_store_rel_n (&graph->l4_policy_view_last_probes, match->probes);
-  clib_atomic_store_rel_n (&graph->l4_policy_view_last_candidate_count,
-                           match->candidate_count);
-  clib_atomic_store_rel_n (&graph->l4_policy_view_last_no_match_reason,
-                           match->no_match_reason);
+  if (__atomic_load_n (&graph->l4_policy_view_last_revision, __ATOMIC_RELAXED) != revision)
+    clib_atomic_store_rel_n (&graph->l4_policy_view_last_revision, revision);
+  if (__atomic_load_n (&graph->l4_policy_view_last_probes, __ATOMIC_RELAXED) != match->probes)
+    clib_atomic_store_rel_n (&graph->l4_policy_view_last_probes, match->probes);
+  if (__atomic_load_n (&graph->l4_policy_view_last_candidate_count, __ATOMIC_RELAXED)
+      != match->candidate_count)
+    clib_atomic_store_rel_n (&graph->l4_policy_view_last_candidate_count,
+                             match->candidate_count);
+  if (__atomic_load_n (&graph->l4_policy_view_last_no_match_reason, __ATOMIC_RELAXED)
+      != match->no_match_reason)
+    clib_atomic_store_rel_n (&graph->l4_policy_view_last_no_match_reason,
+                             match->no_match_reason);
 
   if (eff_verdict != PRODUCT_POLICY_VERDICT_DROP)
     {
-      clib_atomic_store_rel_n (&graph->l4_last_evaluation_revision, revision);
-      clib_atomic_store_rel_n (&graph->l4_last_evaluation_result,
-                               PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH);
-      clib_atomic_store_rel_n (&graph->l4_last_evaluation_verdict, eff_verdict);
-      clib_atomic_store_rel_n (&graph->l4_last_evaluation_device_direction,
-                               lease->platform.direction);
+      if (__atomic_load_n (&graph->l4_last_evaluation_revision, __ATOMIC_RELAXED) != revision)
+        clib_atomic_store_rel_n (&graph->l4_last_evaluation_revision, revision);
+      if (__atomic_load_n (&graph->l4_last_evaluation_result, __ATOMIC_RELAXED)
+          != PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH)
+        clib_atomic_store_rel_n (&graph->l4_last_evaluation_result,
+                                 PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH);
+      if (__atomic_load_n (&graph->l4_last_evaluation_verdict, __ATOMIC_RELAXED) != eff_verdict)
+        clib_atomic_store_rel_n (&graph->l4_last_evaluation_verdict, eff_verdict);
+      if (__atomic_load_n (&graph->l4_last_evaluation_device_direction, __ATOMIC_RELAXED)
+          != lease->platform.direction)
+        clib_atomic_store_rel_n (&graph->l4_last_evaluation_device_direction,
+                                 lease->platform.direction);
     }
 }
 
@@ -6134,6 +6151,16 @@ product_packet_graph_record_policy_stage (
   const product_packet_graph_policy_evaluation_t *evaluation)
 {
   if (graph == 0 || evaluation == 0)
+    return;
+  if (__atomic_load_n (&graph->policy_last_stage, __ATOMIC_RELAXED) == evaluation->stage
+      && __atomic_load_n (&graph->policy_last_verdict, __ATOMIC_RELAXED) == evaluation->verdict
+      && __atomic_load_n (&graph->policy_last_matched, __ATOMIC_RELAXED) == evaluation->matched
+      && __atomic_load_n (&graph->policy_last_terminal_preserved, __ATOMIC_RELAXED)
+         == evaluation->terminal_preserved
+      && __atomic_load_n (&graph->policy_last_winner, __ATOMIC_RELAXED) == evaluation->winner
+      && __atomic_load_n (&graph->policy_last_revision, __ATOMIC_RELAXED) == evaluation->revision
+      && __atomic_load_n (&graph->policy_last_rule_id, __ATOMIC_RELAXED) == evaluation->rule_id
+      && __atomic_load_n (&graph->policy_last_reason_id, __ATOMIC_RELAXED) == evaluation->reason_id)
     return;
   clib_atomic_store_rel_n (&graph->policy_last_stage, evaluation->stage);
   clib_atomic_store_rel_n (&graph->policy_last_verdict, evaluation->verdict);
@@ -8385,6 +8412,19 @@ product_packet_graph_policy_on_owner (
         {
           plan_source_kind = 3;
         }
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      else if (post_flow && !snapshot.skimg2 && !snapshot.dns_response
+               && !snapshot.trace && snapshot.prepared_query
+               && snapshot.prepared_query->prepared
+               && !snapshot.prepared_query->subject
+               && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE)
+        {
+          /* PRE preparation already proved no legacy L4 subject bucket exists
+           * for this static (uid, family, direction) tuple; flow_observe() and
+           * http_targets() already ran above, so POST evaluation cannot match. */
+          stage_winner = &early;
+        }
+#endif
       result = product_packet_graph_policy_stage_snapshot_ex (
         lease, evaluation, &snapshot, stage_winner,
         1, &policy_scope_id, &policy_publish_pending,
