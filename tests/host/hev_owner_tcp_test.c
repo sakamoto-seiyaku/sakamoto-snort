@@ -2489,6 +2489,13 @@ static hev_owner_output_result_t tcp_zc_output_spans(void *opaque,
 {
   tcp_zc_fixture_t *z = opaque;
   ++z->span_outputs;
+  size_t ip_len = z->f.family == 6 ? 40U : 20U;
+  if (count > 0 && spans[0].length >= ip_len + 4U &&
+      read16((const uint8_t *)spans[0].data + ip_len + 2U) != 12345U) {
+    /* Bystander concurrency-guard flow (ports 12346..12348): accept without
+     * queueing onto the primary port-12345 verifier. */
+    return HEV_OWNER_OUTPUT_ACCEPTED;
+  }
   return output(&z->f, spans, count, total, facts, generation, session);
 }
 
@@ -2520,9 +2527,10 @@ static void tcp_zc_drain_inflight(tcp_zc_fixture_t *z)
   z->tx_inflight_count = 0;
 }
 
-static void tcp_zc_inject_ex(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
-                             uint32_t ack, uint16_t window, uint16_t mss_opt,
-                             const uint8_t *payload, size_t payload_len)
+static void tcp_zc_inject_port(tcp_zc_fixture_t *z, uint16_t cport, uint8_t flags,
+                               uint32_t seq, uint32_t ack, uint16_t window,
+                               uint16_t mss_opt, const uint8_t *payload,
+                               size_t payload_len)
 {
   fixture_t *f = &z->f;
   uint32_t h = 64;
@@ -2552,7 +2560,7 @@ static void tcp_zc_inject_ex(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
     pseudo = sum(packet + 12, 8) + (uint32_t)tcp_length + 6;
   }
   uint8_t *tcp = packet + ip_length;
-  write16(tcp, 12345); write16(tcp + 2, f->port);
+  write16(tcp, cport); write16(tcp + 2, f->port);
   write32(tcp + 4, seq); write32(tcp + 8, ack);
   tcp[12] = (uint8_t)((tcp_header / 4) << 4);
   tcp[13] = flags;
@@ -2566,6 +2574,13 @@ static void tcp_zc_inject_ex(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
   /* Simulate VPP graph freeing the original ingress ref (ref_count 2->1 if retained, 1->0 if not). */
   assert(z->rx_refs[h] >= 1);
   --z->rx_refs[h];
+}
+
+static void tcp_zc_inject_ex(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
+                             uint32_t ack, uint16_t window, uint16_t mss_opt,
+                             const uint8_t *payload, size_t payload_len)
+{
+  tcp_zc_inject_port(z, 12345U, flags, seq, ack, window, mss_opt, payload, payload_len);
 }
 
 static void tcp_zc_inject(tcp_zc_fixture_t *z, uint8_t flags, uint32_t seq,
@@ -2836,6 +2851,95 @@ static void tcp_zerocopy_paths(int family)
     usleep(1000);
   }
   close(peer3);
+
+  /* Phase 7 (Cut 12c P2-1): Negative guard boundaries for 8-MSS TX ZC batching.
+   * (7a) Single flow at >= 75% tx_zc_borrow_cap (12/16) must stay capped <= 4.
+   * (7b) direct_tcp_live >= 4 must stay capped <= 4 even at 0 borrowed. */
+  z->f.established = 0; z->f.connects = 0; z->f.received = 0;
+  z->f.fins = 0; z->f.reset = 0; z->f.hold_ack = 0; z->f.ack_released = 0; z->f.held_acks = 0;
+  z->f.handshake_session = 0;
+  z->hold_inflight = 0;
+  tcp_zc_inject_ex(z, 2, 100000U, 0, 32768, 1360, NULL, 0);
+  int peer4 = -1;
+  for (int i = 0; i < 400 && (peer4 < 0 || !z->f.connects); ++i) {
+    tick(&z->f);
+    if (peer4 < 0) peer4 = accept(server, NULL, NULL);
+    if (peer4 < 0 || !z->f.connects) usleep(1000);
+  }
+  assert(peer4 >= 0 && z->f.established && z->f.connects == 1);
+  /* Warm up >= 512B so bulk TX ZC is active. */
+  assert(send(peer4, dn_buf, 1024, MSG_NOSIGNAL) == 1024);
+  for (int guard = 0; guard < 400 && z->f.received < 1024; ++guard) {
+    tick(&z->f);
+    if (z->f.received < 1024) usleep(1000);
+  }
+  assert(z->f.received == 1024);
+  /* 7a: Hold ACKs so >= 12/16 (75%) TX ZC buffers remain borrowed unacked. */
+  z->f.hold_ack = 1;
+  z->f.ack_release_after = millis() + 60000;
+  size_t p7_sent = 1024;
+  size_t p7_fill = 1024 + 12U * 1360U;
+  for (int guard = 0; guard < 600 && hev_owner_snapshot(z->f.owner).vpp_tx_borrowed < 12U; ++guard) {
+    if (p7_sent < p7_fill) {
+      ssize_t n = send(peer4, dn_buf + p7_sent, p7_fill - p7_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (n > 0) p7_sent += (size_t)n;
+    }
+    tick(&z->f);
+    if (hev_owner_snapshot(z->f.owner).vpp_tx_borrowed < 12U) usleep(500);
+  }
+  assert(hev_owner_snapshot(z->f.owner).vpp_tx_borrowed >= 12U);
+  z->max_acquire_want = 0;
+  size_t p7_more = p7_sent + 6U * 1360U;
+  for (int guard = 0; guard < 400 && z->max_acquire_want == 0; ++guard) {
+    if (p7_sent < p7_more) {
+      ssize_t n = send(peer4, dn_buf + p7_sent, p7_more - p7_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (n > 0) p7_sent += (size_t)n;
+    }
+    tick(&z->f);
+    if (z->max_acquire_want == 0) usleep(500);
+  }
+  assert(z->max_acquire_want > 0U && z->max_acquire_want <= 4U);
+  /* Release held ACKs and drain all in-flight bytes before 7b. */
+  z->f.hold_ack = 0;
+  z->f.ack_released = 1;
+  tcp_zc_inject(z, 0x10, z->f.send_seq, NULL, 0);
+  for (int guard = 0; guard < 600 && (z->f.received < p7_sent || hev_owner_snapshot(z->f.owner).vpp_tx_borrowed > 0); ++guard) {
+    tick(&z->f);
+    if (z->f.received < p7_sent || hev_owner_snapshot(z->f.owner).vpp_tx_borrowed > 0) usleep(500);
+  }
+  assert(z->f.received == p7_sent && hev_owner_snapshot(z->f.owner).vpp_tx_borrowed == 0);
+  /* 7b: Open 3 bystander TCP sessions (direct_tcp_live == 4) -> want stays <= 4. */
+  uint64_t saved_broker_session = z->f.broker_session;
+  for (uint16_t bp = 12346U; bp <= 12348U; ++bp) {
+    tcp_zc_inject_port(z, bp, 2, 200000U, 0, 32768, 1360, NULL, 0);
+    tick(&z->f);
+  }
+  z->f.broker_session = saved_broker_session;
+  assert(hev_owner_snapshot(z->f.owner).sessions_live == 4U);
+  z->max_acquire_want = 0;
+  size_t p7b_end = p7_sent + 16U * 1360U;
+  assert(p7b_end <= dn_bulk_end + dn_small);
+  for (int guard = 0; guard < 800 && z->f.received < p7b_end; ++guard) {
+    if (p7_sent < p7b_end) {
+      ssize_t n = send(peer4, dn_buf + p7_sent, p7b_end - p7_sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (n > 0) p7_sent += (size_t)n;
+    }
+    tick(&z->f);
+    if (z->f.received < p7b_end) usleep(500);
+  }
+  assert(z->f.received == p7b_end);
+  assert(z->max_acquire_want > 0U && z->max_acquire_want <= 4U);
+  /* RST all 4 sessions cleanly. */
+  tcp_zc_inject_ex(z, 0x04, z->f.send_seq, z->f.receive_seq, 32768, 1360, NULL, 0);
+  for (uint16_t bp = 12346U; bp <= 12348U; ++bp)
+    tcp_zc_inject_port(z, bp, 0x04, 200001U, 0, 32768, 1360, NULL, 0);
+  for (int guard = 0; guard < 100 && hev_owner_snapshot(z->f.owner).sessions_live; ++guard) {
+    tick(&z->f);
+    usleep(1000);
+  }
+  assert(hev_owner_snapshot(z->f.owner).sessions_live == 0 &&
+         hev_owner_snapshot(z->f.owner).vpp_tx_borrowed == 0);
+  close(peer4);
 
   close(server);
   hev_owner_quiesce(z->f.owner);

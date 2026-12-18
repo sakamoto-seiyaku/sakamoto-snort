@@ -166,7 +166,7 @@ static void vlib_buffer_free(vlib_main_t *vm,u32 *index,u32 count){
   }
  }
 }
-static unsigned resume_calls;
+static unsigned resume_calls, trim_calls;
 static tun_resume_t last_resume_reason;
 static void tun_resume_reads(vlib_main_t *vm,tun_resume_t reason){
  assert(vm->thread_index==owners+1 && tun.lanes[0].read_paused!=0);
@@ -229,6 +229,13 @@ production = "\n".join(function(name) for name in (
     "product_vpn_tun_complete_from_graph", "tun_totals",
     "product_vpn_tun_return_freed", "product_vpn_tun_return_freed_batch", "tun_capture_cache_drain",
     "tun_return_cache_drain", "tun_stop"))
+production, _trim_sub = re.subn(
+    r"(product_vpn_tun_trim_owner_buffer_cache\s*\([^)]*\)\s*\{)",
+    r"\1\n ++trim_calls;",
+    production,
+    count=1,
+)
+assert _trim_sub == 1
 graph = (PRODUCT / "product_packet_graph.c").read_text()
 dispatch = graph.index("static_always_inline void\nproduct_terminal_completion")
 production += graph[dispatch:graph.index("\n}", dispatch) + 2]
@@ -865,13 +872,13 @@ static void owner_local_spillover(void){
   assert(product_vpn_tun_complete_from_graph(&io,3,&sp_f[1]));
   vlib_buffer_free(&io,&sp_bi[1],1);
   __atomic_store_n(&returns[0].credit.in_use,1,__ATOMIC_RELAXED);
-  resume_calls=0; drain_irqs=0;
+  resume_calls=0; drain_irqs=0; trim_calls=0;
   tun.lanes[0].read_paused=TUN_PAUSE_NATIVE_BUFFER;
   product_vpn_tun_return_freed_batch(&io,sp_bi,sp_f,sp_zero,3);
-  assert(product_vpn_return_credit_used(&returns[0].credit)==1 && resume_calls==0 && drain_irqs==0);
+  assert(product_vpn_return_credit_used(&returns[0].credit)==1 && resume_calls==0 && drain_irqs==0 && trim_calls==0);
   product_vpn_tun_return_freed_batch(&io,sp_bi,sp_f,sp_mid,3);
   assert(product_vpn_return_credit_used(&returns[0].credit)==0 && resume_calls==1 &&
-         last_resume_reason==TUN_RESUME_RETURN);
+         last_resume_reason==TUN_RESUME_RETURN && trim_calls==0);
   /* Cut 12c P2-3b: mixed origin (packet_id==0) + return on origin worker prioritizes
    * TUN_RESUME_ORIGINAL in a single resume call. */
   assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
@@ -889,18 +896,20 @@ static void owner_local_spillover(void){
   assert(product_vpn_return_credit_used(&returns[0].credit)==0 && resume_calls==1 &&
          last_resume_reason==TUN_RESUME_ORIGINAL);
   tun.lanes[0].read_paused=0;
-  /* Cut 12c P2-3c: non-origin worker batch with packet_id==0 triggers a single
-   * Dekker SEQ_CST local_release_wake + tun_credit_interrupt when lane is paused. */
+  /* Cut 12c P2-3c & P2-2: non-origin worker batch with 2 packet_id==0 entries
+   * triggers a single hoisted trim_owner_buffer_cache() and a single Dekker
+   * SEQ_CST local_release_wake + tun_credit_interrupt when lane is paused. */
   product_packet_completion_frame_t non_orig[2]={
     {.obligation={.origin_worker=owners,.packet_id=0}},
     {.obligation={.origin_worker=owners,.packet_id=0}},
   };
   u32 non_bi[2]={0,1}; u8 non_v[2]={1,1};
-  drain_irqs=0;
+  drain_irqs=0; trim_calls=0;
   __atomic_store_n(&tun.lanes[0].local_release_wake,0U,__ATOMIC_RELAXED);
   __atomic_store_n(&tun.lanes[0].read_paused_atomic,TUN_PAUSE_PENDING_FULL,__ATOMIC_RELEASE);
   product_vpn_tun_return_freed_batch(&owner_vm,non_bi,non_orig,non_v,2);
-  assert(drain_irqs==1 && __atomic_load_n(&tun.lanes[0].local_release_wake,__ATOMIC_ACQUIRE)==1U);
+  assert(trim_calls==1 && drain_irqs==1 &&
+         __atomic_load_n(&tun.lanes[0].local_release_wake,__ATOMIC_ACQUIRE)==1U);
   __atomic_store_n(&tun.lanes[0].local_release_wake,0U,__ATOMIC_RELAXED);
   __atomic_store_n(&tun.lanes[0].read_paused_atomic,0U,__ATOMIC_RELEASE);
  }
