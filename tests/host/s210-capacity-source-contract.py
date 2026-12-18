@@ -52,13 +52,13 @@ reset = body(graph,'product_packet_graph_start_external')
 defaults = body(graph,'product_packet_graph_default_handoff_credits')
 assert '#define PRODUCT_GRAPH_HANDOFF_CREDITS 48' in graph
 assert '#define PRODUCT_GRAPH_DIAGNOSTIC_HANDOFF_CREDITS 48' in graph
-assert 'PRODUCT_GRAPH_HANDOFF_CREDITS < FRAME_QUEUE_MAX_NELTS' in graph
-assert 'clib_atomic_store_rel_n (&graph->handoff_credits[worker],\n                             PRODUCT_GRAPH_HANDOFF_CREDITS)' in graph
+assert 'PRODUCT_GRAPH_HANDOFF_CREDITS < PRODUCT_GRAPH_PRIMARY_SLOTS' in graph
+assert 'clib_atomic_store_rel_n (&graph->handoff_credits[worker].value,\n                             PRODUCT_GRAPH_HANDOFF_CREDITS)' in graph
 assert 'credits > PRODUCT_GRAPH_DIAGNOSTIC_HANDOFF_CREDITS' in fixture
 assert 'PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE' in defaults
 assert 'PRODUCT_ROOT_DEFAULT_HANDOFF_CREDITS : PRODUCT_GRAPH_HANDOFF_CREDITS' in defaults
-assert 'product_capacity_configure_empty (graph,\n    product_packet_graph_default_handoff_credits (adapter_kind), 64, 128)' in reset
+assert 'product_capacity_configure_empty (graph,\n    product_packet_graph_default_handoff_credits (adapter_kind),\n    PRODUCT_GRAPH_PRIMARY_SLOTS, PRODUCT_GRAPH_COMPLETION_SLOTS)' in reset
 ring = body(graph,'product_capacity_set_empty_ring')
-assert 'fq->head == fq->tail' in ring and 'fq->nelts = slots' in ring
-assert 'vlib_buffer_enqueue_to_thread_retained_fn' in (ROOT/'src/product/vpp/patches/core/0001-vlib-nonblocking-retained-enqueue.patch').read_text()
+assert 'hq->head == hq->tail' in ring and 'hq->size = slots' in ring
+assert 'vlib_buffer_enqueue_to_thread_retained' in (ROOT/'src/product/vpp/patches/core/0001-vlib-nonblocking-retained-enqueue.patch').read_text()
 print('S210 real credit/ring rejection, caller-retained buffer, guarded Root bypass, reserved DROP return, default reset: PASS')

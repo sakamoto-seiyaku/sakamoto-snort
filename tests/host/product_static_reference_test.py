@@ -28,7 +28,7 @@ class Packet(C.Structure):
     _fields_ = [(n, U32) for n in ('uid', 'network_context_id', 'ifindex')] + [
         (n, U16) for n in ('source_port', 'destination_port')] + [(n, U8) for n in (
         'family', 'protocol', 'direction', 'uid_known', 'direction_known', 'network_context_known', 'ifindex_known', 'ports_available')] + [
-        ('source_address', U8*16), ('destination_address', U8*16)] + [(n, U8) for n in ('ct_state', 'flow_direction', 'ct_state_known', 'flow_direction_known')] + [('protocol_set', U64), ('protocol_set_known', U8), ('sni_result', U8), ('domain_lists', U64)]
+        ('source_address', U8*16), ('destination_address', U8*16)] + [(n, U8) for n in ('ct_state', 'flow_direction', 'ct_state_known', 'flow_direction_known')] + [('protocol_set', U64), ('protocol_set_known', U8), ('sni_result', U8), ('domain_lists', U64), ('domain_source', U8), ('domain_available', U8)]
 
 class DomainEntry(C.Structure):
     _fields_ = [('list',U32),('mode',U32),('length',U32),('name',U8*256)]
@@ -47,7 +47,9 @@ DOMAIN_BACKEND = None
 
 class Result(C.Structure):
     _fields_ = [(n, U8) for n in ('evaluation', 'stage_verdict', 'action', 'no_match_reason', 'mode', 'actual_action')] + [
-        ('rule_id', U64)] + [(n, U32) for n in ('reason_id', 'priority', 'order', 'winner_rank', 'rule_index', 'probes', 'probe_limit', 'subject_probes', 'candidate_count', 'subtable_probes', 'key_probes')]
+        ('rule_id', U64)] + [(n, U32) for n in ('reason_id', 'priority', 'order', 'winner_rank', 'rule_index', 'probes', 'probe_limit', 'subject_probes', 'candidate_count', 'subtable_probes', 'key_probes', 'skimg2_scope_id')] + [
+        (n, U8) for n in ('skimg2_deferred_to_post', 'skimg2_pre_final', 'skimg2_default_drop', 'skimg2_matched_rule')] + [
+        ('skimg2_shadow_count', U32)]
 
 class CacheIdentity(C.Structure):
     _fields_ = [(n, U64) for n in ("generation", "revision", "snapshot_hash", "flow_incarnation")]

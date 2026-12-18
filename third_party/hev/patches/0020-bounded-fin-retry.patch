@@ -1,0 +1,143 @@
+--- a/third-part/lwip/src/core/tcp.c
++++ b/third-part/lwip/src/core/tcp.c
+@@ -1204,6 +1204,49 @@
+   return ret;
+ }
+
++/* Keep the original prepare, backoff and commit together for both active
++ * PCBs and retired FINs selected at the end of the slow timer pass. */
++static void
++tcp_slowtmr_rexmit(struct tcp_pcb *pcb)
++{
++  tcpwnd_size_t eff_wnd;
++  /* Time for a retransmission. */
++  LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_slowtmr: rtime %"S16_F
++                              " pcb->rto %"S16_F"\n",
++                              pcb->rtime, pcb->rto));
++  /* If prepare phase fails but we have unsent data but no unacked data,
++     still execute the backoff calculations below, as this means we somehow
++     failed to send segment. */
++  if ((tcp_rexmit_rto_prepare(pcb) == ERR_OK) || ((pcb->unacked == NULL) && (pcb->unsent != NULL))) {
++    /* Double retransmission time-out unless we are trying to
++     * connect to somebody (i.e., we are in SYN_SENT). */
++    if (pcb->state != SYN_SENT) {
++      u8_t backoff_idx = LWIP_MIN(pcb->nrtx, sizeof(tcp_backoff) - 1);
++      int calc_rto = ((pcb->sa >> 3) + pcb->sv) << tcp_backoff[backoff_idx];
++      pcb->rto = (s16_t)LWIP_MIN(calc_rto, 0x7FFF);
++    }
++
++    /* Reset the retransmission timer. */
++    pcb->rtime = 0;
++
++    /* Reduce congestion window and ssthresh. */
++    eff_wnd = LWIP_MIN(pcb->cwnd, pcb->snd_wnd);
++    pcb->ssthresh = eff_wnd >> 1;
++    if (pcb->ssthresh < (tcpwnd_size_t)(pcb->mss << 1)) {
++      pcb->ssthresh = (tcpwnd_size_t)(pcb->mss << 1);
++    }
++    pcb->cwnd = pcb->mss;
++    LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: cwnd %"TCPWNDSIZE_F
++                                 " ssthresh %"TCPWNDSIZE_F"\n",
++                                 pcb->cwnd, pcb->ssthresh));
++    pcb->bytes_acked = 0;
++
++    /* The following needs to be called AFTER cwnd is set to one
++       mss - STJ */
++    tcp_rexmit_rto_commit(pcb);
++  }
++}
++
+ /**
+  * Called every 500 ms and implements the retransmission timer and the timer that
+  * removes PCBs that have been in TIME-WAIT for enough time. It also increments
+@@ -1215,7 +1258,8 @@
+ tcp_slowtmr(void)
+ {
+   struct tcp_pcb *pcb, *prev;
+-  tcpwnd_size_t eff_wnd;
++  hev_lwip_context_t *ctx = hev_lwip_context_current();
++  int fin_managed;
+   u8_t pcb_remove;      /* flag if a PCB should be removed */
+   u8_t pcb_reset;       /* flag if a RST should be sent when removing */
+   err_t err;
+@@ -1247,6 +1291,7 @@
+
+     pcb_remove = 0;
+     pcb_reset = 0;
++    fin_managed = 0;
+
+     if (pcb->state == SYN_SENT && pcb->nrtx >= TCP_SYNMAXRTX) {
+       ++pcb_remove;
+@@ -1295,42 +1340,12 @@
+           ++pcb->rtime;
+         }
+
+-        if (pcb->rtime >= pcb->rto) {
+-          /* Time for a retransmission. */
+-          LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_slowtmr: rtime %"S16_F
+-                                      " pcb->rto %"S16_F"\n",
+-                                      pcb->rtime, pcb->rto));
+-          /* If prepare phase fails but we have unsent data but no unacked data,
+-             still execute the backoff calculations below, as this means we somehow
+-             failed to send segment. */
+-          if ((tcp_rexmit_rto_prepare(pcb) == ERR_OK) || ((pcb->unacked == NULL) && (pcb->unsent != NULL))) {
+-            /* Double retransmission time-out unless we are trying to
+-             * connect to somebody (i.e., we are in SYN_SENT). */
+-            if (pcb->state != SYN_SENT) {
+-              u8_t backoff_idx = LWIP_MIN(pcb->nrtx, sizeof(tcp_backoff) - 1);
+-              int calc_rto = ((pcb->sa >> 3) + pcb->sv) << tcp_backoff[backoff_idx];
+-              pcb->rto = (s16_t)LWIP_MIN(calc_rto, 0x7FFF);
+-            }
+-
+-            /* Reset the retransmission timer. */
+-            pcb->rtime = 0;
+-
+-            /* Reduce congestion window and ssthresh. */
+-            eff_wnd = LWIP_MIN(pcb->cwnd, pcb->snd_wnd);
+-            pcb->ssthresh = eff_wnd >> 1;
+-            if (pcb->ssthresh < (tcpwnd_size_t)(pcb->mss << 1)) {
+-              pcb->ssthresh = (tcpwnd_size_t)(pcb->mss << 1);
+-            }
+-            pcb->cwnd = pcb->mss;
+-            LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: cwnd %"TCPWNDSIZE_F
+-                                         " ssthresh %"TCPWNDSIZE_F"\n",
+-                                         pcb->cwnd, pcb->ssthresh));
+-            pcb->bytes_acked = 0;
+-
+-            /* The following needs to be called AFTER cwnd is set to one
+-               mss - STJ */
+-            tcp_rexmit_rto_commit(pcb);
+-          }
++        /* Leave deferred FINs on their real queues. Never bypass the
++         * retry limit above or the LAST_ACK lifetime check below. */
++        fin_managed = pcb->state == LAST_ACK && ctx->tcp_fin_schedule &&
++                      ctx->tcp_fin_schedule(pcb);
++        if (!fin_managed && pcb->rtime >= pcb->rto) {
++          tcp_slowtmr_rexmit(pcb);
+         }
+       }
+     }
+@@ -1438,6 +1453,12 @@
+       prev = pcb;
+       pcb = pcb->next;
+
++      /* tcp_poll(NULL, 0) otherwise calls tcp_output every tick, even
++       * immediately after an RTO that failed to obtain return credit. */
++      if (fin_managed) {
++        continue;
++      }
++
+       /* We check if we should poll the connection. */
+       ++prev->polltmr;
+       if (prev->polltmr >= prev->pollinterval) {
+@@ -1456,6 +1477,10 @@
+     }
+   }
+
++  /* Once per tick, outside the active-list restart loop. */
++  if (ctx->tcp_fin_drain) {
++    ctx->tcp_fin_drain(ctx->tcp_opaque, tcp_slowtmr_rexmit);
++  }
+
+   /* Steps through all of the TIME-WAIT PCBs. */
+   prev = NULL;

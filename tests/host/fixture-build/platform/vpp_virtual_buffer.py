@@ -43,13 +43,15 @@ enum { CLIB_MEM_PAGE_SZ_UNKNOWN=255, CLIB_MEM_PAGE_SZ_DEFAULT=0 };
 #define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA_UNPRIV 8192
 #define ASSERT assert
 #define always_inline static inline
+#define static_always_inline static inline
 #define PREDICT_FALSE(x) __builtin_expect(!!(x),0)
 #define pointer_to_uword(p) ((uword)(p))
 #define round_pow2(n,a) (((n)+(a)-1)&~((uword)(a)-1))
 #define pow2_mask(n) (((uword)1<<(n))-1)
 #define vec_free(p) free(p)
-typedef struct { u8 buffer_pool_index, ref_count; } vlib_buffer_template_t;
-typedef struct { vlib_buffer_template_t template; u8 padding[254]; u8 data[]; } vlib_buffer_t;
+enum { VLIB_BUFFER_LAYOUT_NATURAL = 0, VLIB_BUFFER_LAYOUT_PAGE_PACKED = 1 };
+typedef struct { u8 buffer_pool_index, ref_count; u32 next_buffer; } vlib_buffer_template_t;
+typedef struct { vlib_buffer_template_t template; u8 padding[256 - sizeof(vlib_buffer_template_t)]; u8 data[]; } vlib_buffer_t;
 _Static_assert(sizeof(vlib_buffer_t)==256, "real Product header size");
 typedef struct {
   uword start, size;
@@ -66,6 +68,7 @@ typedef struct {
   u16 ext_hdr_size;
   u32 default_data_size;
   unsigned virtual_only;
+  unsigned layout;
 } vlib_buffer_main_t;
 typedef struct vlib_main_t { vlib_buffer_main_t *buffer_main; } vlib_main_t;
 typedef struct { void *base; u32 n_pages, log2_page_size, numa_node; } vlib_physmem_map_t;
@@ -225,6 +228,8 @@ def main():
             apply()
         text = (tmp / 'src/vlib/buffer.c').read_text()
         names = ['vlib_buffer_alloc_size']
+        if '\nvlib_buffer_pool_add_buffer (' in text:
+            names.append('vlib_buffer_pool_add_buffer')
         if '\nvlib_buffer_configured_count (' in text:
             names.append('vlib_buffer_configured_count')
         names.extend(('vlib_buffer_pool_create', 'vlib_buffer_main_init_numa_alloc'))

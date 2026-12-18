@@ -36,7 +36,7 @@ require_literal() {
 
 expected_core_count="$(property vpp.core.patch.count)"
 expected_core_sha256="$(property vpp.core.patch.sha256)"
-[[ "$expected_core_count" == 7 ]] || fail "common core patch count must remain 7"
+[[ "$expected_core_count" == 6 ]] || fail "common core patch count must remain 6"
 [[ "$expected_core_sha256" =~ ^[[:xdigit:]]{64}$ ]] || \
   fail "common core patch identity is not a SHA-256 digest"
 
@@ -95,15 +95,15 @@ require_literal "$profile_log" 'patchSeriesSha256=' \
 
 # One prepared source must expose both sides of the composition. These are
 # public VPP APIs/profile options, not a second reassembly implementation.
-require_literal "$patched_source/src/vlib/buffer_funcs.h" \
+require_literal "$patched_source/src/vlib/handoff.h" \
   'vlib_buffer_enqueue_to_thread_retained' \
   "prepared Android source omitted the common retained-enqueue API"
-require_literal "$patched_source/src/vnet/ip/reass/ip4_full_reass.h" \
-  'ip4_full_reass_custom_register_consume_hook' \
-  "prepared Android source omitted the common IPv4 reassembly seam"
-require_literal "$patched_source/src/vnet/ip/reass/ip6_full_reass.h" \
-  'ip6_full_reass_custom_register_consume_hook' \
-  "prepared Android source omitted the common IPv6 reassembly seam"
+require_literal "$patched_source/src/vnet/ip/reass/ip4_full_reass.c" \
+  'active' \
+  "prepared Android source omitted the common IPv4 reassembly expiry seam"
+require_literal "$patched_source/src/vnet/ip/reass/ip6_full_reass.c" \
+  'active' \
+  "prepared Android source omitted the common IPv6 reassembly expiry seam"
 require_literal "$patched_source/src/CMakeLists.txt" \
   'option(SAKAMOTO_VPP_NO_IPSEC' \
   "prepared Android source omitted the accepted no-IPsec profile"

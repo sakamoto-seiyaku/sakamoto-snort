@@ -5,6 +5,7 @@ import com.sakamoto.snort.androidruntime.support.ShellArguments;
 
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.util.Log;
 
 import org.json.JSONObject;
 
@@ -100,6 +101,62 @@ final class RuntimeDebugFaultHooks {
     }
 
     private static void applyEnvironment(RuntimeService service, ProcessBuilder builder) {
+        if (debuggable(service) && "vpn".equals(builder.environment().get("SAKAMOTO_RUNTIME_PROFILE"))) {
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_TCP_TIERED_RING",
+                    Log.isLoggable("SakamotoNoTieredRing", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_DIRECT_CONNECT",
+                    Log.isLoggable("SakamotoNoDirectConnect", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_UDP_SEGMENT",
+                    Log.isLoggable("SakamotoNoUdpSegment", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HTTP_LAZY_COLD",
+                    Log.isLoggable("SakamotoEagerHttpCold", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_TCP_ACK_SCHED",
+                    Log.isLoggable("SakamotoNoAckSched", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_OWNER_LOCAL_RETURN",
+                    Log.isLoggable("SakamotoCentralTunWrite", Log.DEBUG) ? "0"
+                            : (Log.isLoggable("SakamotoAllLocalTunWrite", Log.DEBUG) ? "all" : "1"));
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD",
+                    Log.isLoggable("SakamotoNoAdmitHold", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADAPTIVE_ALLOC",
+                    Log.isLoggable("SakamotoLegacyCaptureAlloc", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HEV_PRESSURE_DRAIN",
+                    Log.isLoggable("SakamotoNoPressureDrain", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_UDP_GRO",
+                    Log.isLoggable("SakamotoNoUdpGro", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HEV_MULTI_MSS_WRITE",
+                    Log.isLoggable("SakamotoSingleMssWrite", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_HEV_ACK_REACTOR",
+                    Log.isLoggable("SakamotoLegacyReactor", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_WINDOW_CREDIT",
+                    Log.isLoggable("SakamotoPerPktCredit", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_CAPTURE_BUF_CACHE",
+                    Log.isLoggable("SakamotoNoCaptureBufCache", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_PROTO_SPLIT_LUT",
+                    Log.isLoggable("SakamotoUnifiedLut", Log.DEBUG) ? "0" : "1");
+            builder.environment().put("SAKAMOTO_PRODUCT_VPN_REACTOR_HINT",
+                    Log.isLoggable("SakamotoNoReactorHint", Log.DEBUG) ? "0" : "1");
+            if (Log.isLoggable("SakamotoSmallAdmitHold", Log.DEBUG)) {
+                builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD_LIMIT", "16");
+            } else if (Log.isLoggable("SakamotoAdmitHold64", Log.DEBUG)) {
+                builder.environment().put("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD_LIMIT", "64");
+            }
+            if (Log.isLoggable("SakamotoUdpLutCap2", Log.DEBUG)) {
+                builder.environment().put("SAKAMOTO_PRODUCT_UDP_LUT_CAP", "2");
+            }
+            String weights = "SAKAMOTO_PRODUCT_OWNER_WEIGHTS";
+            if (!builder.environment().containsKey(weights)) {
+                // The dedicated TUN worker is not a flow owner.
+                String owners = builder.environment().get("SAKAMOTO_PRODUCT_OWNER_COUNT");
+                if (Log.isLoggable("SakamotoEqualWeights", Log.DEBUG)) {
+                    builder.environment().put(weights, String.join(",",
+                            java.util.Collections.nCopies(Integer.parseInt(owners), "1")));
+                } else if ("4".equals(owners) && Log.isLoggable("SakamotoMidWeight22", Log.DEBUG)) {
+                    builder.environment().put(weights, "14,14,14,22");
+                } else if ("4".equals(owners) && Log.isLoggable("SakamotoMidWeight25", Log.DEBUG)) {
+                    builder.environment().put(weights, "13,13,13,25");
+                }
+            }
+        }
         String directory = trustDirectory(service);
         if (directory != null) {
             builder.environment().put("SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY", directory);
@@ -115,6 +172,10 @@ final class RuntimeDebugFaultHooks {
         if (!service.rootNfqueueFaultMode.isEmpty()) {
             exports.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE=")
                     .append(ShellArguments.quote(service.rootNfqueueFaultMode));
+        }
+        if (debuggable(service)) {
+            exports.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_GSO=")
+                    .append(Log.isLoggable("SakamotoNoRootGso", Log.DEBUG) ? "0" : "1");
         }
         String directory = trustDirectory(service);
         if (directory != null) {

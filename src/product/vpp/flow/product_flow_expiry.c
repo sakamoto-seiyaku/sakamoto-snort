@@ -30,6 +30,7 @@ typedef struct {
   u32 mode, initialize, timer_file;
   int timer_fd;
   u16 port;
+  u8 in_frame, schedule_dirty;
 } expiry_owner_t;
 static expiry_owner_t owners[EXPIRY_WORKERS];
 static u32 active_owner_count;
@@ -148,6 +149,8 @@ matches (const expiry_owner_t *owner, const product_flow_entry_t *entry)
       entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_UDP &&
       (entry->key.transport.ports.a == owner->port ||
        entry->key.transport.ports.b == owner->port);
+  if (entry->timeout_class != PRODUCT_CT_TIMEOUT_NONE)
+    return 1;
   return (entry->key.kind == PRODUCT_OWNER_KEY_L4_PORTS &&
           (entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_UDP ||
            entry->key.protocol == PRODUCT_FLOW_ENTRY_PROTOCOL_TCP)) ||
@@ -155,15 +158,16 @@ matches (const expiry_owner_t *owner, const product_flow_entry_t *entry)
      (entry->key.protocol == 1 || entry->key.protocol == 58));
 }
 
-static void
+static int
 refresh (expiry_owner_t *owner, const product_flow_entry_t *entry, u32 slot,
          product_ct_timeout_t timeout, u64 timestamp)
 {
   u64 deadline;
   if (!product_flow_deadline (timeout, timestamp, &deadline))
     clib_panic ("flow expiry received an unsupported timeout class");
+  u64 fast_idle_us = 0;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
-  u64 fast_idle_us = product_flow_debug_fast_idle_override_us (timeout);
+  fast_idle_us = product_flow_debug_fast_idle_override_us (timeout);
   if (fast_idle_us)
     {
       u64 fast_deadline = timestamp > UINT64_MAX - fast_idle_us
@@ -173,9 +177,26 @@ refresh (expiry_owner_t *owner, const product_flow_entry_t *entry, u32 slot,
         deadline = fast_deadline;
     }
 #endif
+  /* Steady-state timer refresh coalescing: avoid per-packet binary-heap sifts
+   * and timerfd re-arms when the timeout class is unchanged and the deadline
+   * only advances by a tiny fraction of the timeout (at most min(1s, T/8)).
+   * Timeout class changes, shortenings, new entries, and fast-idle overrides
+   * always update immediately; expiry never extends past the protocol bound. */
+  if (!fast_idle_us && entry->deadline_us != 0 && entry->heap_position != UINT32_MAX
+      && entry->timeout_class == (u8) timeout && deadline >= entry->deadline_us
+      && deadline > timestamp)
+    {
+      u64 duration = deadline - timestamp;
+      u64 coalesce_us = duration >> 3;
+      if (coalesce_us > UINT64_C (1000000))
+        coalesce_us = UINT64_C (1000000);
+      if (deadline - entry->deadline_us < coalesce_us)
+        return 0;
+    }
   if (product_flow_runtime_set_deadline (owner->runtime, slot, owner->generation,
         entry->incarnation, deadline, timeout) != PRODUCT_FLOW_ENTRY_STATUS_OK)
     clib_panic ("flow expiry deadline identity rejected");
+  return 1;
 }
 
 void
@@ -198,14 +219,49 @@ product_flow_expiry_observed (vlib_main_t *vm,
   if (!owner->mode || owner->initialize || !observation ||
       !observation->tracker.refresh_deadline || !matches (owner, observation->entry))
     return;
-  refresh (owner, observation->entry, observation->slot, observation->tracker.timeout, timestamp);
-  schedule (vm, owner);
+  if (!refresh (owner, observation->entry, observation->slot, observation->tracker.timeout, timestamp))
+    return;
+  if (owner->in_frame)
+    owner->schedule_dirty = 1;
+  else
+    schedule (vm, owner);
+}
+
+void
+product_flow_expiry_frame_begin (vlib_main_t *vm)
+{
+  if (!vm || !vm->thread_index || vm->thread_index > active_owner_count)
+    return;
+  expiry_owner_t *owner = current_owner (vm);
+  ASSERT (owner->in_frame < UINT8_MAX);
+  owner->in_frame++;
+}
+
+void
+product_flow_expiry_frame_end (vlib_main_t *vm)
+{
+  if (!vm || !vm->thread_index || vm->thread_index > active_owner_count)
+    return;
+  expiry_owner_t *owner = current_owner (vm);
+  if (!owner->in_frame || --owner->in_frame != 0)
+    return;
+  if (owner->schedule_dirty)
+    {
+      owner->schedule_dirty = 0;
+      schedule (vm, owner);
+    }
 }
 
 void
 product_flow_expiry_changed (vlib_main_t *vm)
 {
-  schedule (vm, current_owner (vm));
+  expiry_owner_t *owner = current_owner (vm);
+  if (owner->in_frame)
+    {
+      owner->schedule_dirty = 1;
+      return;
+    }
+  schedule (vm, owner);
 }
 
 void
@@ -307,6 +363,7 @@ product_flow_expiry_quiesce (void)
   for (u32 i = 0; i < active_owner_count; i++)
     {
       expiry_owner_t *owner = &owners[i];
+      owner->in_frame = owner->schedule_dirty = 0;
       if (owner->mode)
         {
           vlib_main_t *vm = vlib_get_main_by_index (vlib_get_worker_thread_index (i));

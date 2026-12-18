@@ -152,6 +152,7 @@ _KNOWN_ZERO_ARG_EXACT = frozenset({
     "-fvisibility-inlines-hidden", "-frecord-gcc-switches",
     "-mstrict-align", "-mfix-cortex-a53-835769",
     "-moutline-atomics", "-mno-outline-atomics",
+    "-flto=thin", "-fno-lto",
     "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wformat", "-Wformat-security",
     "-Wshadow", "-Wconversion", "-Wstrict-prototypes", "-Wmissing-prototypes",
     "-Wold-style-definition", "-Wundef", "-Wcast-align", "-Wpointer-arith",
@@ -167,6 +168,7 @@ _KNOWN_ZERO_ARG_EXACT = frozenset({
 _KNOWN_SELF_CONTAINED_PREFIXES = (
     "-I", "-isystem", "-iquote", "-idirafter", "-MF", "-MT", "-MQ",
     "--include-directory=", "--include-directory-after=",
+    "-fprofile-instr-generate=", "-fprofile-instr-use=",
     "--system-header-prefix=", "--no-system-header-prefix=",
     "-std=", "--std=", "-mtune=",
     "-fvisibility=", "-fsanitize=", "-fno-sanitize-recover=", "-fdiagnostics-color=",

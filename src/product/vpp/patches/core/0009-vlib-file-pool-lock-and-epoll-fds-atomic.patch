@@ -1,0 +1,198 @@
+diff --git a/src/vlib/file.c b/src/vlib/file.c
+index 02c63e3..02b1103 100644
+--- a/src/vlib/file.c
++++ b/src/vlib/file.c
+@@ -67,7 +67,7 @@ vlib_file_update (clib_file_t *f, clib_file_update_type_t update_type)
+       return;
+     }
+ 
+-  vm->n_epoll_fds += add_del;
++  __atomic_fetch_add (&vm->n_epoll_fds, add_del, __ATOMIC_RELAXED);
+ }
+ 
+ static clib_error_t *
+diff --git a/src/vppinfra/file.h b/src/vppinfra/file.h
+index 6c8c027..d4b6d23 100644
+--- a/src/vppinfra/file.h
++++ b/src/vppinfra/file.h
+@@ -63,6 +63,7 @@ typedef struct
+   clib_file_t **pending_free;
+ 
+   u8 lock;
++  u32 pending_free_count;
+ 
+   void (*file_update) (clib_file_t * file,
+ 		       clib_file_update_type_t update_type);
+@@ -70,13 +71,24 @@ typedef struct
+ } clib_file_main_t;
+ 
+ always_inline clib_file_t *
+-clib_file_get (clib_file_main_t *fm, u32 file_index)
++clib_file_get_unlocked (clib_file_main_t *fm, u32 file_index)
+ {
+   if (pool_is_free_index (fm->file_pool, file_index))
+     return 0;
+   return *pool_elt_at_index (fm->file_pool, file_index);
+ }
+ 
++always_inline clib_file_t *
++clib_file_get (clib_file_main_t *fm, u32 file_index)
++{
++  clib_file_t *f;
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  f = clib_file_get_unlocked (fm, file_index);
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
++  return f;
++}
++
+ always_inline uword
+ clib_file_add (clib_file_main_t *fm, clib_file_t *template)
+ {
+@@ -85,27 +97,26 @@ clib_file_add (clib_file_main_t *fm, clib_file_t *template)
+ 
+   f = clib_mem_alloc_aligned (sizeof (clib_file_t), CLIB_CACHE_LINE_BYTES);
+ 
++  f[0] = template[0];
++  f->read_events = 0;
++  f->write_events = 0;
++  f->error_events = 0;
++  f->active = 1;
++
+   CLIB_SPINLOCK_LOCK (fm->lock);
+   pool_get (fm->file_pool, fp);
+   index = fp - fm->file_pool;
++  f->index = index;
+   fp[0] = f;
+   CLIB_SPINLOCK_UNLOCK (fm->lock);
+ 
+-  f[0] = template[0];
+-  f->read_events = 0;
+-  f->write_events = 0;
+-  f->error_events = 0;
+-  f->index = index;
+   fm->file_update (f, UNIX_FILE_UPDATE_ADD);
+-  f->active = 1;
+   return index;
+ }
+ 
+ always_inline void
+ clib_file_del (clib_file_main_t *fm, clib_file_t *f)
+ {
+-  fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
+-
+   CLIB_SPINLOCK_LOCK (fm->lock);
+   /* guard against double-deletion which would add the file to pending_free
+    * twice, causing use-after-free when clib_file_free_deleted iterates */
+@@ -114,10 +125,17 @@ clib_file_del (clib_file_main_t *fm, clib_file_t *f)
+       CLIB_SPINLOCK_UNLOCK (fm->lock);
+       return;
+     }
++  f->active = 0;
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
++
++  fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
+   if (f->dont_close == 0)
+     close ((int) f->file_descriptor);
+-  f->active = 0;
+   vec_add1 (fm->pending_free, f);
++  __atomic_store_n (&fm->pending_free_count, vec_len (fm->pending_free),
++		    __ATOMIC_RELEASE);
+   pool_put_index (fm->file_pool, f->index);
+   CLIB_SPINLOCK_UNLOCK (fm->lock);
+ }
+@@ -125,10 +143,28 @@ clib_file_del (clib_file_main_t *fm, clib_file_t *f)
+ always_inline void
+ clib_file_del_by_index (clib_file_main_t *fm, uword index)
+ {
+-  clib_file_t *f = clib_file_get (fm, index);
+-  /* clib_file_get returns NULL if pool index was already freed */
+-  if (f)
+-    clib_file_del (fm, f);
++  clib_file_t *f;
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  f = clib_file_get_unlocked (fm, index);
++  if (!f || !f->active)
++    {
++      CLIB_SPINLOCK_UNLOCK (fm->lock);
++      return;
++    }
++  f->active = 0;
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
++
++  fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  if (f->dont_close == 0)
++    close ((int) f->file_descriptor);
++  vec_add1 (fm->pending_free, f);
++  __atomic_store_n (&fm->pending_free_count, vec_len (fm->pending_free),
++		    __ATOMIC_RELEASE);
++  pool_put_index (fm->file_pool, f->index);
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
+ }
+ 
+ always_inline void
+@@ -136,21 +172,25 @@ clib_file_free_deleted (clib_file_main_t *fm, clib_thread_index_t thread_index)
+ {
+   u32 n_keep = 0;
+ 
+-  if (vec_len (fm->pending_free) == 0)
++  if (__atomic_load_n (&fm->pending_free_count, __ATOMIC_ACQUIRE) == 0)
+     return;
+ 
+   CLIB_SPINLOCK_LOCK (fm->lock);
+-  vec_foreach_pointer (f, fm->pending_free)
++  if (vec_len (fm->pending_free) != 0)
+     {
+-      if (f->polling_thread_index == thread_index)
++      vec_foreach_pointer (f, fm->pending_free)
+ 	{
+-	  vec_free (f->description);
+-	  clib_mem_free (f);
++	  if (f->polling_thread_index == thread_index)
++	    {
++	      vec_free (f->description);
++	      clib_mem_free (f);
++	    }
++	  else
++	    fm->pending_free[n_keep++] = f;
+ 	}
+-      else
+-	fm->pending_free[n_keep++] = f;
++      vec_set_len (fm->pending_free, n_keep);
+     }
+-  vec_set_len (fm->pending_free, n_keep);
++  __atomic_store_n (&fm->pending_free_count, n_keep, __ATOMIC_RELEASE);
+   CLIB_SPINLOCK_UNLOCK (fm->lock);
+ }
+ 
+@@ -168,13 +208,23 @@ always_inline uword
+ clib_file_set_data_available_to_write (clib_file_main_t *fm,
+ 				       u32 clib_file_index, uword is_available)
+ {
+-  clib_file_t *f = clib_file_get (fm, clib_file_index);
+-  uword was_available = (f->flags & UNIX_FILE_DATA_AVAILABLE_TO_WRITE);
++  clib_file_t *f;
++  uword was_available;
++
++  CLIB_SPINLOCK_LOCK (fm->lock);
++  f = clib_file_get_unlocked (fm, clib_file_index);
++  if (!f || !f->active)
++    {
++      CLIB_SPINLOCK_UNLOCK (fm->lock);
++      return 0;
++    }
++  was_available = (f->flags & UNIX_FILE_DATA_AVAILABLE_TO_WRITE);
+   if ((was_available != 0) != (is_available != 0))
+     {
+       f->flags ^= UNIX_FILE_DATA_AVAILABLE_TO_WRITE;
+       fm->file_update (f, UNIX_FILE_UPDATE_MODIFY);
+     }
++  CLIB_SPINLOCK_UNLOCK (fm->lock);
+   return was_available != 0;
+ }
+ 

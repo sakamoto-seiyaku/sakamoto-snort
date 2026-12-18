@@ -5,9 +5,24 @@
 #include "sakamoto_product_abi.h"
 #include "sakamoto_product_core_ffi.h"
 
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0x40000000
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0x4000
+#endif
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x40
+#endif
 
 static void
 status_reset (sakamoto_product_status_t *status, uint64_t generation)
@@ -608,4 +623,160 @@ cleanup:
         return NULL;
     }
     return reply.output;
+}
+
+typedef int (*sakamoto_android_setsocknetwork_fn)(uint64_t network, int fd);
+static pthread_once_t sakamoto_multinet_once = PTHREAD_ONCE_INIT;
+static sakamoto_android_setsocknetwork_fn sakamoto_setsocknetwork_sym;
+
+static void sakamoto_init_multinet(void)
+{
+    void *lib = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+    if (lib) {
+        void *sym = dlsym(lib, "android_setsocknetwork");
+        memcpy(&sakamoto_setsocknetwork_sym, &sym, sizeof(sym));
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeRecvBatch(
+    JNIEnv *env, jclass clazz, jint channel_fd, jbyteArray payload_buf,
+    jintArray out_fds, jintArray out_counts)
+{
+    (void)clazz;
+    if (channel_fd < 0 || !payload_buf || !out_fds || !out_counts) {
+        return -1;
+    }
+    jsize payload_cap = (*env)->GetArrayLength(env, payload_buf);
+    jsize fd_cap = (*env)->GetArrayLength(env, out_fds);
+    jsize count_len = (*env)->GetArrayLength(env, out_counts);
+    if (payload_cap <= 0 || payload_cap > 512 || fd_cap <= 0 || fd_cap > 16 || count_len < 2) {
+        return -1;
+    }
+
+    unsigned char data[512];
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int) * 16)];
+    } control;
+    memset(&control, 0, sizeof(control));
+
+    struct iovec span = {
+        .iov_base = data,
+        .iov_len = (size_t)payload_cap,
+    };
+    struct msghdr message;
+    memset(&message, 0, sizeof(message));
+    message.msg_iov = &span;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)fd_cap);
+
+    ssize_t n;
+    do {
+        errno = 0;
+        n = recvmsg((int)channel_fd, &message, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+
+    if (n < 0) {
+        int err = errno ? errno : EIO;
+        jint meta[2] = { err, 0 };
+        (*env)->SetIntArrayRegion(env, out_counts, 0, 2, meta);
+        return -1;
+    }
+
+    int raw_fds[16];
+    int fd_count = 0;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message); cmsg != NULL;
+         cmsg = CMSG_NXTHDR(&message, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            size_t payload_bytes = cmsg->cmsg_len >= CMSG_LEN(0)
+                ? (size_t)(cmsg->cmsg_len - CMSG_LEN(0)) : 0U;
+            size_t num = payload_bytes / sizeof(int);
+            for (size_t i = 0; i < num; ++i) {
+                int fd = -1;
+                memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+                if (fd_count < (int)fd_cap) {
+                    raw_fds[fd_count++] = fd;
+                } else if (fd >= 0) {
+                    close(fd);
+                    message.msg_flags |= MSG_CTRUNC;
+                }
+            }
+        }
+    }
+
+    if (n == 0) {
+        for (int i = 0; i < fd_count; ++i)
+            if (raw_fds[i] >= 0) close(raw_fds[i]);
+        jint meta[2] = { 0, 0 };
+        (*env)->SetIntArrayRegion(env, out_counts, 0, 2, meta);
+        return 0;
+    }
+    if (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+        for (int i = 0; i < fd_count; ++i)
+            if (raw_fds[i] >= 0) close(raw_fds[i]);
+        jint meta[2] = { (jint)n, fd_count };
+        (*env)->SetIntArrayRegion(env, out_counts, 0, 2, meta);
+        return -2;
+    }
+
+    (*env)->SetByteArrayRegion(env, payload_buf, 0, (jsize)n, (const jbyte *)data);
+    if (fd_count > 0) {
+        jint jf[16];
+        for (int i = 0; i < fd_count; ++i) jf[i] = (jint)raw_fds[i];
+        (*env)->SetIntArrayRegion(env, out_fds, 0, (jsize)fd_count, jf);
+    }
+    jint meta[2] = { (jint)n, (jint)fd_count };
+    (*env)->SetIntArrayRegion(env, out_counts, 0, 2, meta);
+    if ((*env)->ExceptionCheck(env)) {
+        for (int i = 0; i < fd_count; ++i)
+            if (raw_fds[i] >= 0) close(raw_fds[i]);
+        return -1;
+    }
+    return 1;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeBindSocket(
+    JNIEnv *env, jclass clazz, jint fd, jlong net_handle)
+{
+    (void)env;
+    (void)clazz;
+    if (fd < 0 || net_handle == 0) return -EINVAL;
+    pthread_once(&sakamoto_multinet_once, sakamoto_init_multinet);
+    if (!sakamoto_setsocknetwork_sym) return -ENOSYS;
+    errno = 0;
+    if (sakamoto_setsocknetwork_sym((uint64_t)net_handle, (int)fd) != 0)
+        return errno ? -errno : -EIO;
+    return 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeCloseFd(
+    JNIEnv *env, jclass clazz, jint fd)
+{
+    (void)env;
+    (void)clazz;
+    if (fd < 0) return -EBADF;
+    errno = 0;
+    if (close((int)fd) != 0) return errno ? -errno : -EIO;
+    return 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_VpnSocketBroker_nativeSendControl(
+    JNIEnv *env, jclass clazz, jint channel_fd, jbyteArray data, jint length)
+{
+    (void)clazz;
+    if (channel_fd < 0 || !data || length <= 0 || length > 64) return -EINVAL;
+    unsigned char buf[64];
+    (*env)->GetByteArrayRegion(env, data, 0, length, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) return -EFAULT;
+    errno = 0;
+    ssize_t sent = sendto((int)channel_fd, buf, (size_t)length,
+                          MSG_DONTWAIT | MSG_NOSIGNAL, NULL, 0);
+    if (sent < 0) return errno ? -errno : -EIO;
+    if (sent != (ssize_t)length) return -EIO;
+    return 0;
 }

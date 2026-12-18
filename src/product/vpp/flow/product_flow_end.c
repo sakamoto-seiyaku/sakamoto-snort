@@ -187,7 +187,13 @@ buffers_freed (vlib_main_t *vm, u8 pool_index, u32 *buffers, u32 count)
       trace_signal (vm, "free_callback", ~0, buffers[i], &metadata, entry);
       product_flow_entry_t expired_snapshot;
       int report_expiry = entry->deadline_us && entry->end_reason == PRODUCT_FLOW_END_EXPIRED;
-      if (report_expiry) expired_snapshot = *entry;
+      if (report_expiry)
+        {
+          expired_snapshot = *entry;
+          expired_snapshot.recog = NULL;
+          expired_snapshot.cold = NULL;
+          expired_snapshot.http_state = NULL;
+        }
       ((u8 *) b->opaque2)[PRODUCT_FLOW_END_DISCRIMINANT_OFFSET] &=
         ~PRODUCT_FLOW_END_DISCRIMINANT;
       if (PREDICT_FALSE (product_flow_runtime_release_end (
@@ -213,6 +219,7 @@ deliver_end (void *context, const product_flow_entry_t *entry, u32 slot,
   if (PREDICT_FALSE (context != owner || entry->linked))
     clib_panic ("FlowEnd delivery before owner unlink");
   product_packet_graph_dns_flow_end (vm, owner->generation, entry->incarnation);
+  product_packet_graph_skimg2_flow_end (vm, slot, entry->incarnation);
   u32 bi;
   if (PREDICT_FALSE (vlib_buffer_alloc (vm, &bi, 1) != 1))
     {

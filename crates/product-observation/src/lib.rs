@@ -586,8 +586,8 @@ pub struct Overview {
     pub accepted: u64,
     pub rejected: u64,
     pub incomplete: bool,
-    pub records: Vec<Option<FlowRecord>>,
-    pub blocked_records: Vec<Option<FlowRecord>>,
+    pub records: Vec<Option<Box<FlowRecord>>>,
+    pub blocked_records: Vec<Option<Box<FlowRecord>>>,
     pub blocked_packets: [u64; 2],
     pub blocked_bytes: [u64; 2],
     pub blocked_active: u64,
@@ -695,7 +695,7 @@ impl Overview {
                 self.blocked_ended += 1;
             }
         }
-        records[index] = Some(record);
+        records[index] = Some(Box::new(record));
         self.accepted += 1;
         true
     }

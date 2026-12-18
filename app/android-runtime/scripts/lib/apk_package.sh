@@ -133,9 +133,10 @@ stage_apk_assets() {
   install -m 0644 "$repo_root/src/product/NOTICE.tcp" "$payload_assets/product-tcp-notices.txt"
   cat "$repo_root/third_party/rax/README.md" "$repo_root/third_party/rax/LICENSE" > "$payload_assets/product-domain-notices.txt"
   install -m 0644 "$repo_root/third_party/rust-import/NOTICE.txt" "$payload_assets/product-import-notices.txt"
-  cat "$repo_root/third_party/libprotoident/README.md" \
-      "$repo_root/third_party/libprotoident/COPYING.LESSER" \
-      "$repo_root/third_party/libprotoident/COPYING" > "$payload_assets/product-lpi-notices.txt"
+  printf '%s\n' \
+    "Sakamoto Vector Identify Engine (SVI) — native clean-room Rust/C protocol verifier (AGPL-3.0-only)." \
+    "third_party/libprotoident is no longer linked into the VPP datapath plugin." \
+    > "$payload_assets/product-lpi-notices.txt"
   cat "$repo_root/third_party/mbedtls/README.md" \
       "$repo_root/third_party/mbedtls/LICENSE" > "$payload_assets/product-quic-crypto-notices.txt"
   cat "$repo_root/third_party/cares/README.md" \
@@ -188,7 +189,12 @@ sign_apk() {
   )
 
   aligned_apk="$apk_build_dir/aligned.apk"
-  "$zipalign" -f -p 4 "$unsigned_apk" "$aligned_apk"
+  if "$zipalign" -P 16 -f 4 "$unsigned_apk" "$aligned_apk" >/dev/null 2>&1; then
+    :
+  else
+    echo "warning=zipalign_16k_unsupported_fallback_4k" >&2
+    "$zipalign" -f -p 4 "$unsigned_apk" "$aligned_apk"
+  fi
   signed_apk="$apk_build_dir/signed.apk"
   "$java_bin" -jar "$apksigner_jar" sign \
     "${signing_args[@]}" --out "$signed_apk" "$aligned_apk"

@@ -60,8 +60,8 @@ def _active_cache_root(rule_prefix="B07"):
 
 CACHE = _DEFAULT_CACHE
 PROD_HOST_DIR = ROOT / "build-output/product-vpp-host"
-PIN = "9258530f3804a152578ce11cc7c8a1e9eab88ed0"
-PATCH = "ebeb71ace719113198d100ae262ac87a8c8380b2d22a043e2a00bc1cb49c4415"
+PIN = "4acb320269bc4f3533e35c80afedac38853b2f60"
+PATCH = "c4194c20a165d927cca63cca27a39c478f10ec244bb8c606c8f80586ca837468"
 EDGES = {
     "control-ipc": set(),
     "product-observation": set(),
@@ -74,7 +74,11 @@ EDGES = {
     "ui": {"control-ipc"},
     "ui-linux": {"ui", "control-ipc"},
     "ui-android": {"ui", "control-ipc"},
+    "svi-core": set(),
+    "svi-ffi": {"svi-core"},
+    "skimg": set(),
 }
+_V3_ENGINE_CRATES = frozenset({"svi-core", "svi-ffi", "skimg"})
 
 
 def cargo_rules(packages):
@@ -85,9 +89,10 @@ def cargo_rules(packages):
         yield "B01 missing " + missing
     for p in packages:
         name = p["name"].removeprefix("sakamoto-")
-        if name not in EDGES or not p["name"].startswith("sakamoto-"):
+        if name not in EDGES or (name not in _V3_ENGINE_CRATES and not p["name"].startswith("sakamoto-")):
             yield "B01 unknown " + p["name"]
-        if p["edition"] != "2024":
+        expected_editions = {"2021", "2024"} if name in _V3_ENGINE_CRATES else {"2024"}
+        if p["edition"] not in expected_editions:
             yield f"B01 {name} edition {p['edition']}"
         for dep in p["dependencies"]:
             target = dep["name"].removeprefix("sakamoto-")
@@ -1747,6 +1752,10 @@ def graph():
                             is_trusted_ext = (
                                 any(arc_res.startswith(pfx) for pfx in trusted_ext_prefixes)
                                 or _is_trusted_ndk_path(arc_res)
+                                or (
+                                    Path(arc_res).name == "libsvi_ffi.a"
+                                    and Path(arc_res).is_relative_to(ROOT / "build-output")
+                                )
                             )
                             if not is_trusted_ext:
                                 yield f"B07 untrusted external archive linked into plugin in {_rel(file)}: {raw_arc}"
@@ -1879,7 +1888,7 @@ def release_freshness(so, source):
 def abi():
     fixed = {"vpp.revision": PIN, "product.abi.version": "8", "product.api.version": "1",
              "product.api.crc": "234ae7f6", "product.api.identity": "product_core.api/1.0.0@234ae7f6",
-             "product.plugin": "product_core_plugin.so", "vpp.core.patch.count": "7",
+             "product.plugin": "product_core_plugin.so", "vpp.core.patch.count": "6",
              "vpp.core.patch.sha256": PATCH}
     manifest = parse_properties(VPP/"product-vpp-artifact.properties")
     for key, value in fixed.items():
@@ -1893,7 +1902,7 @@ def abi():
     patches = series.read_text().splitlines()
     data = "".join(f"{n} {hashlib.sha256((series.parent/n).read_bytes()).hexdigest()}\n"
                    for n in ["series", *patches])
-    if len(patches) != 7 or hashlib.sha256(data.encode()).hexdigest() != PATCH:
+    if len(patches) != 6 or hashlib.sha256(data.encode()).hexdigest() != PATCH:
         yield "B08 patch series"
     for name in "sakamoto_product_vapi.c product_observation_transport.c product_client_heap.h".split():
         if not (PRODUCT/"native"/name).is_file():

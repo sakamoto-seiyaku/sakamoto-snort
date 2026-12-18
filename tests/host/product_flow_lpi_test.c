@@ -12,13 +12,13 @@
  * (or DTLS) labels into a definite SNI result. Exercise the consumer seam too. */
 static void unavailable_sni_rules(const product_flow_entry_t *entry)
 {
-  assert(entry->sni.result==PRODUCT_SNI_UNAVAILABLE);
+  assert(product_flow_sni(entry)->result==PRODUCT_SNI_UNAVAILABLE);
   product_l4_policy_rule_t rule={.rule_id=90,.reason_id=91,.uid=17,.action=2,
     .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
     .source_port_last=65535,.destination_port_last=65535};
   product_l4_policy_packet_t packet={.uid=17,.uid_known=1,.family=4,.protocol=entry->key.protocol,
-    .protocol_set=entry->lpi.protocols,.protocol_set_known=entry->lpi.available,
-    .sni_result=entry->sni.result};
+    .protocol_set=product_flow_lpi(entry)->protocols,.protocol_set_known=product_flow_lpi(entry)->available,
+    .sni_result=product_flow_sni(entry)->result};
   product_l4_policy_view_t view;
   for(unsigned shape=0;shape<3;++shape) {
     const uint8_t expressions[3][5]={{16,1},{16,1,3},{16,1,4,4,2}};
@@ -28,7 +28,7 @@ static void unavailable_sni_rules(const product_flow_entry_t *entry)
     product_l4_policy_match_result_t result;
     assert(!product_l4_policy_match(&view,&packet,&result));
     /* TLS, QUIC and (since S327, per UNIFIED_RULE_ENGINE_SPEC) DTLS facts make SNI rules applicable. */
-    int applicable=!!(entry->lpi.protocols & (UINT64_C(4)|UINT64_C(8)|(UINT64_C(1)<<19)));
+    int applicable=!!(product_flow_lpi(entry)->protocols & (UINT64_C(4)|UINT64_C(8)|(UINT64_C(1)<<19)));
     assert(result.rule_id==(shape==2 && applicable?90:0));
   }
 }
@@ -47,11 +47,11 @@ static void dns_budget (void)
   product_flow_entry_packet_t p={.facts=&f,.policy={7,1,1},.uid=17,.timestamp=1};
   product_flow_entry_observation_t o;
   assert (product_flow_entry_observe (pool,&assignment,&p,0,&o) == 0);
-  assert (!o.entry->lpi.available && !o.entry->lpi.protocols);
+  assert (!product_flow_lpi(o.entry)->available && !product_flow_lpi(o.entry)->protocols);
   const uint8_t dns[]={0x12,0x34,0x01,0x00,0,1,0,0,0,0,0,0,7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1};
   assert (product_flow_entry_identify (pool,o.slot,7,o.entry->incarnation,&f,dns,sizeof dns) == 0);
-  assert (o.entry->lpi.available && o.entry->lpi.protocols==product_protocol_bit(1001));
-  assert (o.entry->lpi.attempts==1 && !o.entry->lpi.stop_reason);
+  assert (product_flow_lpi(o.entry)->available && product_flow_lpi(o.entry)->protocols==product_protocol_bit(1001));
+  assert (product_flow_lpi(o.entry)->attempts==1 && !product_flow_lpi(o.entry)->stop_reason);
   product_flow_recognition_t recognition;
   product_flow_recognition (o.entry, &recognition);
   assert (recognition.available && recognition.count == 1);
@@ -64,16 +64,32 @@ static void dns_budget (void)
           == PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
   assert (product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,dns,sizeof dns-1)
           == PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
-  assert (o.entry->lpi.attempts==1);
+  assert (product_flow_lpi(o.entry)->attempts==1);
 
   p.policy.revision=2; p.policy.snapshot_hash=2; ++p.timestamp;
   assert (product_flow_entry_observe (pool,&assignment,&p,0,&o) == 0);
-  assert (o.entry->lpi.protocols==product_protocol_bit(1001) && o.entry->lpi.attempts==1);
+  assert (product_flow_lpi(o.entry)->protocols==product_protocol_bit(1001) && product_flow_lpi(o.entry)->attempts==1);
   for(unsigned i=1;i<20;++i)
     assert (product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,dns,sizeof dns)==0);
-  assert (o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==PRODUCT_LPI_STOP_PACKET_BUDGET);
+  assert (product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->stop_reason==PRODUCT_LPI_STOP_PACKET_BUDGET);
+  assert (product_flow_sni(o.entry)->stop == PRODUCT_SNI_PACKET_BUDGET);
+  product_flow_entry_t stable;
+  product_flow_recog_t stable_recog;
+  assert (o.entry->recog != NULL);
+  memcpy (&stable, o.entry, sizeof stable);
+  memcpy (&stable_recog, o.entry->recog, sizeof stable_recog);
   assert (product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,dns,sizeof dns)==0);
-  assert (o.entry->lpi.attempts==20 && o.entry->lpi.protocols==product_protocol_bit(1001));
+  /* Packet validation still rejects mismatched tuples even after both budgets
+   * have stopped, without mutating flow state. */
+  assert (product_flow_entry_identify (pool, o.slot, 7, o.entry->incarnation, &wrong, dns, sizeof dns)
+          == PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
+  assert (!memcmp (&stable, o.entry, sizeof stable));
+  assert (!memcmp (&stable_recog, o.entry->recog, sizeof stable_recog));
+  assert (product_flow_entry_identify (pool, UINT32_MAX, 7, o.entry->incarnation, &f, dns, sizeof dns)
+          == PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
+  assert (product_flow_entry_identify (pool, o.slot, 7, o.entry->incarnation, &f, NULL, sizeof dns)
+          == PRODUCT_FLOW_ENTRY_STATUS_INVALID_ARGUMENT);
+  assert (product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->protocols==product_protocol_bit(1001));
   product_flow_recognition (o.entry, &recognition);
   assert (recognition.count == 1 && recognition.payload_packets[0] == 20
           && recognition.stop_reason == PRODUCT_LPI_STOP_PACKET_BUDGET);
@@ -87,9 +103,9 @@ static void ended (void *context, const product_flow_entry_t *entry,
                    uint32_t slot, product_flow_end_reason_t reason)
 {
   (void) context; (void) slot; (void) reason;
-  assert (entry->lpi.stop_reason == PRODUCT_LPI_STOP_FLOW_END
-          || entry->lpi.stop_reason == PRODUCT_LPI_STOP_PACKET_BUDGET
-          || entry->lpi.stop_reason == PRODUCT_LPI_STOP_BYTE_BUDGET);
+  assert (product_flow_lpi(entry)->stop_reason == PRODUCT_LPI_STOP_FLOW_END
+          || product_flow_lpi(entry)->stop_reason == PRODUCT_LPI_STOP_PACKET_BUDGET
+          || product_flow_lpi(entry)->stop_reason == PRODUCT_LPI_STOP_BYTE_BUDGET);
 }
 static void multi_result_and_reuse (void)
 {
@@ -106,7 +122,7 @@ static void multi_result_and_reuse (void)
   assert (product_flow_entry_observe(pool,&assignment,&p,0,&o)==0);
   uint64_t instance=o.entry->incarnation;
   assert (product_flow_entry_identify(pool,o.slot,9,instance,&f,NULL,0)==0);
-  assert (!o.entry->lpi.attempts && !o.entry->lpi.available);
+  assert (!product_flow_lpi(o.entry)->attempts && !product_flow_lpi(o.entry)->available);
   const uint8_t dns[]={0x12,0x34,1,0,0,1,0,0,0,0,0,0,0,0,1,0,1};
   /* Header-only RFC 9000 fixture: deliberately no cryptographic claim. */
   uint8_t initial[1200]={0xc0,0,0,0,1,8,1,2,3,4,5,6,7,8,0,0,0x44,0x9e};
@@ -114,18 +130,27 @@ static void multi_result_and_reuse (void)
   assert (product_flow_entry_identify(pool,o.slot,9,instance,&f,initial,sizeof initial)==0);
   f.transport_length=8+sizeof dns;
   assert (product_flow_entry_identify(pool,o.slot,9,instance,&f,dns,sizeof dns)==0);
-  assert (o.entry->lpi.protocols==(product_protocol_bit(1001)|product_protocol_bit(1004)));
+  assert (product_flow_lpi(o.entry)->protocols==(product_protocol_bit(1001)|product_protocol_bit(1004)));
   product_flow_recognition_t recognition;
   product_flow_recognition (o.entry, &recognition);
   assert (recognition.count == 2 && recognition.sequence[0].id == 1004
           && recognition.sequence[0].payload_packet == 1
           && recognition.sequence[1].id == 1001 && recognition.sequence[1].payload_packet == 2);
-  uint64_t published=o.entry->lpi.protocols;
+  uint64_t published=product_flow_lpi(o.entry)->protocols;
+  uint8_t prev_policy_recog_rev=o.entry->policy_recog_rev;
+  uint32_t prev_recog_rev=o.entry->recognition_revision;
+  assert(prev_policy_recog_rev==2);
   uint8_t tiny=0xfe;
   f.transport_length=9;
   assert (product_flow_entry_identify(pool,o.slot,9,instance,&f,&tiny,1)==0);
-  assert (o.entry->lpi.available && o.entry->lpi.protocols==published);
+  assert (product_flow_lpi(o.entry)->available && product_flow_lpi(o.entry)->protocols==published);
+  /* LPI miss still increments recognition_revision for observation payload_packets,
+   * but leaves policy_recog_rev unchanged so SKIMG002 flow_plans stay valid. */
+  assert (o.entry->recognition_revision == prev_recog_rev + 1);
+  assert (o.entry->policy_recog_rev == prev_policy_recog_rev);
+  uint32_t revision = o.entry->recognition_revision;
   assert (product_flow_runtime_close(pool,o.slot,9,instance,PRODUCT_FLOW_END_CLOSED)==0);
+  assert (o.entry->recognition_revision > revision);
   product_flow_recognition (o.entry, &recognition);
   assert (recognition.count == 2 && recognition.payload_packets[0] == 3
           && recognition.stop_reason == PRODUCT_LPI_STOP_FLOW_END);
@@ -133,7 +158,7 @@ static void multi_result_and_reuse (void)
   assert (product_flow_runtime_release_end(pool,o.slot,9,instance,PRODUCT_FLOW_END_CLOSED)==0);
   ++p.timestamp;
   assert (product_flow_entry_observe(pool,&assignment,&p,0,&o)==0);
-  assert (o.entry->incarnation!=instance && !o.entry->lpi.available && !o.entry->lpi.attempts);
+  assert (o.entry->incarnation!=instance && !product_flow_lpi(o.entry)->available && !product_flow_lpi(o.entry)->attempts);
   product_flow_recognition (o.entry, &recognition);
   assert (recognition.count == 0 && !recognition.payload_packets[0] && !recognition.payload_packets[1]);
   assert (product_flow_entry_identify(pool,o.slot,9,instance,&f,&tiny,1)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
@@ -142,12 +167,12 @@ static void multi_result_and_reuse (void)
   f.destination_port=53; /* A new same-tuple DNS heuristic is separate evidence. */
   initial[2]=0xff; initial[3]=0xff;
   assert (product_flow_entry_identify(pool,o.slot,9,o.entry->incarnation,&f,initial,sizeof initial)==0);
-  assert (!o.entry->lpi.available && !o.entry->lpi.protocols);
+  assert (!product_flow_lpi(o.entry)->available && !product_flow_lpi(o.entry)->protocols);
   /* Exhaust byte credit before another attempt, preserving unavailable. */
   uint8_t large[32768]={0xff};
   f.transport_length=8+sizeof large;
   assert (product_flow_entry_identify(pool,o.slot,9,o.entry->incarnation,&f,large,sizeof large)==0);
-  assert (o.entry->lpi.stop_reason==PRODUCT_LPI_STOP_BYTE_BUDGET && o.entry->lpi.attempts==1);
+  assert (product_flow_lpi(o.entry)->stop_reason==PRODUCT_LPI_STOP_BYTE_BUDGET && product_flow_lpi(o.entry)->attempts==1);
   product_flow_runtime_destroy(pool);
 }
 
@@ -207,10 +232,10 @@ static void tls_upgrade (void)
               && recognition.sequence[1].flow_direction == PRODUCT_FLOW_DIRECTION_REPLY);
     uint64_t expected=product_protocol_bit(1002);
     if (step==3) expected|=product_protocol_bit(1003);
-    assert (observation.entry->lpi.available && observation.entry->lpi.protocols==expected);
+    assert (product_flow_lpi(observation.entry)->available && product_flow_lpi(observation.entry)->protocols==expected);
     unavailable_sni_rules(observation.entry);
     product_l4_policy_packet_t packet={.uid=17,.uid_known=1,.family=4,.protocol=6,
-      .protocol_set=observation.entry->lpi.protocols,.protocol_set_known=1};
+      .protocol_set=product_flow_lpi(observation.entry)->protocols,.protocol_set_known=1};
     product_policy_cache_identity_t identity={11,1,10,observation.entry->incarnation};
     product_l4_policy_match_result_t result;
     for (unsigned repeat=0;repeat<2;++repeat) {
@@ -250,8 +275,8 @@ static void quic_header_failures (void)
     facts.transport_length=8+length;
     assert (product_flow_entry_identify(pool,observation.slot,13,observation.entry->incarnation,
                                       &facts,initial,length)==0);
-    assert (observation.entry->lpi.available==(scenario<2));
-    assert (observation.entry->lpi.protocols==(scenario<2?product_protocol_bit(1004):0));
+    assert (product_flow_lpi(observation.entry)->available==(scenario<2));
+    assert (product_flow_lpi(observation.entry)->protocols==(scenario<2?product_protocol_bit(1004):0));
     product_flow_runtime_destroy(pool);
   }
 }
@@ -274,18 +299,18 @@ static void mdns_query (void)
   product_flow_entry_observation_t o;
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
   assert(product_flow_entry_identify(pool,o.slot,17,o.entry->incarnation,&f,query,sizeof query)==0);
-  assert(o.entry->lpi.available && o.entry->lpi.protocols==UINT64_C(32));
+  assert(product_flow_lpi(o.entry)->available && product_flow_lpi(o.entry)->protocols==UINT64_C(32));
   uint64_t incarnation=o.entry->incarnation;
   p.policy.revision=2;p.policy.snapshot_hash=2;
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-  assert(o.entry->incarnation==incarnation && o.entry->lpi.attempts==1);
+  assert(o.entry->incarnation==incarnation && product_flow_lpi(o.entry)->attempts==1);
   for(unsigned i=1;i<21;++i)
     assert(product_flow_entry_identify(pool,o.slot,17,incarnation,&f,query,sizeof query)==0);
-  assert(o.entry->lpi.protocols==32 && o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==1);
+  assert(product_flow_lpi(o.entry)->protocols==32 && product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->stop_reason==1);
   assert(product_flow_runtime_close(pool,o.slot,17,incarnation,PRODUCT_FLOW_END_CLOSED)==0);
   assert(product_flow_runtime_release_end(pool,o.slot,17,incarnation,PRODUCT_FLOW_END_CLOSED)==0);
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-  assert(o.entry->incarnation!=incarnation && !o.entry->lpi.protocols && !o.entry->lpi.attempts);
+  assert(o.entry->incarnation!=incarnation && !product_flow_lpi(o.entry)->protocols && !product_flow_lpi(o.entry)->attempts);
   product_flow_runtime_destroy(pool);
 }
 
@@ -306,7 +331,7 @@ static uint64_t sample (const uint8_t *bytes, unsigned length, unsigned transpor
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
   assert(product_flow_entry_identify(pool,o.slot,19,o.entry->incarnation,&f,bytes,length)==0);
   unavailable_sni_rules(o.entry);
-  uint64_t result=o.entry->lpi.protocols;
+  uint64_t result=product_flow_lpi(o.entry)->protocols;
   product_flow_runtime_destroy(pool);
   return result;
 }
@@ -334,10 +359,10 @@ static void tunnel_transcript (const tunnel_step_t *steps, unsigned count,
     product_flow_entry_observation_t o;assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
     assert(product_flow_entry_identify(pool,o.slot,43,o.entry->incarnation,&f,
                                       steps[step].bytes,steps[step].length)==0);
-    if(o.entry->lpi.protocols!=steps[step].expected)
+    if(product_flow_lpi(o.entry)->protocols!=steps[step].expected)
       fprintf(stderr,"tunnel step %u transport %u port %u got %llu expected %llu\n",
-        step,transport,port,(unsigned long long)o.entry->lpi.protocols,(unsigned long long)steps[step].expected);
-    assert(o.entry->lpi.protocols==steps[step].expected);
+        step,transport,port,(unsigned long long)product_flow_lpi(o.entry)->protocols,(unsigned long long)steps[step].expected);
+    assert(product_flow_lpi(o.entry)->protocols==steps[step].expected);
     unavailable_sni_rules(o.entry);
   }
   product_flow_runtime_destroy(pool);
@@ -617,40 +642,40 @@ static void realtime_lifecycle (void)
         uint8_t large[32768]={0xfe};f.transport_length=8+sizeof large;
         assert(product_flow_entry_identify(pool,o.slot,59,incarnation,&f,large,sizeof large)==0);
       }
-      assert(!o.entry->lpi.available && !o.entry->lpi.protocols);
+      assert(!product_flow_lpi(o.entry)->available && !product_flow_lpi(o.entry)->protocols);
     }
     for(unsigned attempt=0;attempt<fixture->threshold;++attempt) {
       uint8_t message[256];memcpy(message,fixture->bytes,fixture->length);
       if(fixture->sequence) message[3]=(uint8_t)(attempt+1);
       f.transport_length=8+fixture->length;
-      product_lpi_state_t before=o.entry->lpi;
+      product_lpi_state_t before=*product_flow_lpi(o.entry);
       assert(product_flow_entry_identify(pool,o.slot,60,incarnation,&f,message,fixture->length)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION);
       assert(product_flow_entry_identify(pool,o.slot,59,incarnation+1,&f,message,fixture->length)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
       product_packet_facts_t wrong=f;wrong.destination_port++;
       assert(product_flow_entry_identify(pool,o.slot,59,incarnation,&wrong,message,fixture->length)==PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
-      assert(!memcmp(&before,&o.entry->lpi,sizeof before));
+      assert(!memcmp(&before,product_flow_lpi(o.entry),sizeof before));
       ++p.policy.revision;++p.policy.snapshot_hash;++p.timestamp;
       assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-      assert(!memcmp(&before,&o.entry->lpi,sizeof before));
+      assert(!memcmp(&before,product_flow_lpi(o.entry),sizeof before));
       assert(product_flow_entry_identify(pool,o.slot,59,incarnation,&f,message,fixture->length)==0);
-      assert(o.entry->lpi.protocols==(!exhausted && attempt+1==fixture->threshold?fixture->expected:0));
+      assert(product_flow_lpi(o.entry)->protocols==(!exhausted && attempt+1==fixture->threshold?fixture->expected:0));
     }
-    if(exhausted) assert(o.entry->lpi.stop_reason==(exhausted==1?1:2));
+    if(exhausted) assert(product_flow_lpi(o.entry)->stop_reason==(exhausted==1?1:2));
     else {
       uint8_t noise=0xfe;f.transport_length=9;
-      for(unsigned attempt=o.entry->lpi.attempts;attempt<21;++attempt)
+      for(unsigned attempt=product_flow_lpi(o.entry)->attempts;attempt<21;++attempt)
         assert(product_flow_entry_identify(pool,o.slot,59,incarnation,&f,&noise,1)==0);
-      assert(o.entry->lpi.protocols==fixture->expected && o.entry->lpi.available);
-      assert(o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==1);
+      assert(product_flow_lpi(o.entry)->protocols==fixture->expected && product_flow_lpi(o.entry)->available);
+      assert(product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->stop_reason==1);
     }
     assert(product_flow_runtime_close(pool,o.slot,59,incarnation,PRODUCT_FLOW_END_CLOSED)==0);
     assert(product_flow_runtime_release_end(pool,o.slot,59,incarnation,PRODUCT_FLOW_END_CLOSED)==0);
     ++p.timestamp;assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-    assert(o.entry->incarnation!=incarnation && !o.entry->lpi.protocols && !o.entry->lpi.attempts);
+    assert(o.entry->incarnation!=incarnation && !product_flow_lpi(o.entry)->protocols && !product_flow_lpi(o.entry)->attempts);
     f.transport_length=8+fixture->length;
     assert(product_flow_entry_identify(pool,o.slot,59,incarnation,&f,fixture->bytes,fixture->length)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
     assert(product_flow_entry_identify(pool,o.slot,59,o.entry->incarnation,&f,fixture->bytes,fixture->length)==0);
-    assert(o.entry->lpi.protocols==(fixture->threshold==1?fixture->expected:0));
+    assert(product_flow_lpi(o.entry)->protocols==(fixture->threshold==1?fixture->expected:0));
     product_flow_runtime_destroy(pool);
   }
   puts("R4 every detector: policy retention, stale identity, budgets, history and Flow slot reuse: PASS");
@@ -713,7 +738,7 @@ static void realtime_winners (void)
       product_flow_entry_observation_t o;assert(product_flow_entry_observe(pool,&a,&in,0,&o)==0);
       assert(product_flow_entry_identify(pool,o.slot,63,o.entry->incarnation,&f,payload,length)==0);
       uint64_t mask=step==0?0:step<4?32768:98304;
-      assert(o.entry->lpi.protocols==mask);
+      assert(product_flow_lpi(o.entry)->protocols==mask);
       product_l4_policy_packet_t packet={.uid=17,.uid_known=1,.family=4,.protocol=17,
         .protocol_set=mask,.protocol_set_known=mask!=0};
       product_policy_cache_identity_t identity={63,1,71,o.entry->incarnation};
@@ -1018,15 +1043,15 @@ static void tunnel_lifecycle (void)
     product_flow_entry_observation_t o;assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
     uint64_t incarnation=o.entry->incarnation;
     assert(product_flow_entry_identify(pool,o.slot,47,incarnation,&f,fixture->request,fixture->request_length)==0);
-    product_lpi_state_t saved=o.entry->lpi;
+    product_lpi_state_t saved=*product_flow_lpi(o.entry);
     assert(product_flow_entry_identify(pool,o.slot,48,incarnation,&f,fixture->request,fixture->request_length)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION);
     assert(product_flow_entry_identify(pool,o.slot,47,incarnation+1,&f,fixture->request,fixture->request_length)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
     product_packet_facts_t wrong=f;wrong.source_port++;
     assert(product_flow_entry_identify(pool,o.slot,47,incarnation,&wrong,fixture->request,fixture->request_length)==PRODUCT_FLOW_ENTRY_STATUS_INVALID_PACKET);
-    assert(!memcmp(&saved,&o.entry->lpi,sizeof saved));
+    assert(!memcmp(&saved,product_flow_lpi(o.entry),sizeof saved));
     p.policy.revision=2;p.policy.snapshot_hash=2;p.timestamp=2;
     assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-    assert(!memcmp(&saved,&o.entry->lpi,sizeof saved));
+    assert(!memcmp(&saved,product_flow_lpi(o.entry),sizeof saved));
     if(exhaustion==1) {
       for(unsigned attempt=1;attempt<20;++attempt)
         assert(product_flow_entry_identify(pool,o.slot,47,incarnation,&f,fixture->request,fixture->request_length)==0);
@@ -1038,16 +1063,16 @@ static void tunnel_lifecycle (void)
     f.transport_length=header+fixture->reply_length;assert(product_owner_assign(&layout,&f,&a)==0);
     assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
     assert(product_flow_entry_identify(pool,o.slot,47,incarnation,&f,fixture->reply,fixture->reply_length)==0);
-    assert(o.entry->lpi.protocols==(exhaustion?0:fixture->expected));
-    assert(o.entry->lpi.available==!exhaustion);
-    if(exhaustion) assert(o.entry->lpi.stop_reason==(exhaustion==1?1:2));
+    assert(product_flow_lpi(o.entry)->protocols==(exhaustion?0:fixture->expected));
+    assert(product_flow_lpi(o.entry)->available==!exhaustion);
+    if(exhaustion) assert(product_flow_lpi(o.entry)->stop_reason==(exhaustion==1?1:2));
     assert(product_flow_runtime_close(pool,o.slot,47,incarnation,PRODUCT_FLOW_END_CLOSED)==0);
     assert(product_flow_runtime_release_end(pool,o.slot,47,incarnation,PRODUCT_FLOW_END_CLOSED)==0);
     ++p.timestamp;assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-    assert(o.entry->incarnation!=incarnation && !o.entry->lpi.protocols && !o.entry->lpi.attempts);
+    assert(o.entry->incarnation!=incarnation && !product_flow_lpi(o.entry)->protocols && !product_flow_lpi(o.entry)->attempts);
     assert(product_flow_entry_identify(pool,o.slot,47,incarnation,&f,fixture->reply,fixture->reply_length)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
     assert(product_flow_entry_identify(pool,o.slot,47,o.entry->incarnation,&f,fixture->reply,fixture->reply_length)==0);
-    assert(!o.entry->lpi.protocols);
+    assert(!product_flow_lpi(o.entry)->protocols);
     product_flow_runtime_destroy(pool);
   }
   puts("R3 proxy/VPN/RDP directions, framing, indices, policy retention, identity, budgets and same-slot reuse: PASS");
@@ -1103,7 +1128,7 @@ static void proxy_sequence (void)
     product_flow_entry_observation_t o;assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
     assert(product_flow_entry_identify(pool,o.slot,41,o.entry->incarnation,&f,
                                       side?selection:greeting,side?2:3)==0);
-    assert(o.entry->lpi.protocols==(side?UINT64_C(8192):0));
+    assert(product_flow_lpi(o.entry)->protocols==(side?UINT64_C(8192):0));
   }
   product_flow_runtime_destroy(pool);
 }
@@ -1144,7 +1169,7 @@ static void mail_sequence (void)
     product_flow_entry_packet_t p={.facts=&f,.policy={27,1,1},.uid=17,.timestamp=step+1};
     assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
     assert(product_flow_entry_identify(pool,o.slot,27,o.entry->incarnation,&f,payloads[step],sizes[step])==0);
-    assert(o.entry->lpi.protocols==(step==3?644:128));
+    assert(product_flow_lpi(o.entry)->protocols==(step==3?644:128));
   }
   product_flow_runtime_destroy(pool);
 }
@@ -1179,12 +1204,12 @@ static void transcript (const mail_step_t *steps, unsigned count, unsigned port)
     if(step) assert(o.entry->incarnation==incarnation);
     incarnation=o.entry->incarnation;
     assert(product_flow_entry_identify(pool,o.slot,29,incarnation,&f,payload,n)==0);
-    if(o.entry->lpi.protocols!=steps[step].expected)
+    if(product_flow_lpi(o.entry)->protocols!=steps[step].expected)
       fprintf(stderr,"port=%u step=%u input=%s actual=%llu expected=%llu\n",port,step,
-        steps[step].text,(unsigned long long)o.entry->lpi.protocols,
+        steps[step].text,(unsigned long long)product_flow_lpi(o.entry)->protocols,
         (unsigned long long)steps[step].expected);
-    assert(o.entry->lpi.protocols==steps[step].expected);
-    assert(o.entry->lpi.available==(steps[step].expected!=0));
+    assert(product_flow_lpi(o.entry)->protocols==steps[step].expected);
+    assert(product_flow_lpi(o.entry)->available==(steps[step].expected!=0));
   }
   product_flow_runtime_destroy(pool);
 }
@@ -1285,21 +1310,21 @@ static void mail_lifecycle (void)
   const uint8_t auth[]="AUTH TLS\r\n",opaque[]={0xfe};
   f.transport_length=20+sizeof auth-1;
   assert(product_flow_entry_identify(pool,o.slot,31,old,&f,auth,sizeof auth-1)==0);
-  assert(!o.entry->lpi.protocols && o.entry->lpi.attempts==1);
+  assert(!product_flow_lpi(o.entry)->protocols && product_flow_lpi(o.entry)->attempts==1);
   for(unsigned i=1;i<20;++i) {
     f.transport_length=21;
     assert(product_flow_entry_identify(pool,o.slot,31,old,&f,opaque,sizeof opaque)==0);
   }
-  assert(o.entry->lpi.stop_reason==1 && !o.entry->lpi.available);
+  assert(product_flow_lpi(o.entry)->stop_reason==1 && !product_flow_lpi(o.entry)->available);
   const uint8_t banner[]="220 FTPd ready\r\n";
   f.transport_length=20+sizeof banner-1;
   assert(product_flow_entry_identify(pool,o.slot,31,old,&f,banner,sizeof banner-1)==0);
-  assert(!o.entry->lpi.protocols && o.entry->lpi.attempts==20);
+  assert(!product_flow_lpi(o.entry)->protocols && product_flow_lpi(o.entry)->attempts==20);
   assert(product_flow_runtime_close(pool,o.slot,31,old,PRODUCT_FLOW_END_CLOSED)==0);
   assert(product_flow_runtime_release_end(pool,o.slot,31,old,PRODUCT_FLOW_END_CLOSED)==0);
   ++p.timestamp;
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-  assert(o.entry->incarnation!=old && !o.entry->lpi.attempts && !o.entry->lpi.available);
+  assert(o.entry->incarnation!=old && !product_flow_lpi(o.entry)->attempts && !product_flow_lpi(o.entry)->available);
   uint64_t fresh=o.entry->incarnation;
   f.transport_length=20+sizeof auth-1;
   assert(product_flow_entry_identify(pool,o.slot,31,old,&f,auth,sizeof auth-1)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
@@ -1310,24 +1335,24 @@ static void mail_lifecycle (void)
   assert(product_owner_assign(&layout,&f,&a)==0);
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
   assert(product_flow_entry_identify(pool,o.slot,31,fresh,&f,reply,sizeof reply-1)==0);
-  assert(!o.entry->lpi.protocols);
+  assert(!product_flow_lpi(o.entry)->protocols);
   f.source_port=42009;f.destination_port=21;f.source_address[0]=10;f.destination_address[0]=11;
   const uint8_t tls[]={22,3,1,0,4,1,0,0,0};
   f.transport_length=20+sizeof tls;
   assert(product_owner_assign(&layout,&f,&a)==0);
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
   assert(product_flow_entry_identify(pool,o.slot,31,fresh,&f,tls,sizeof tls)==0);
-  assert(!(o.entry->lpi.protocols&512));
+  assert(!(product_flow_lpi(o.entry)->protocols&512));
   /* A new published fact survives both a rule publication and byte exhaustion. */
   f.transport_length=20+sizeof banner-1;
   assert(product_flow_entry_identify(pool,o.slot,31,fresh,&f,banner,sizeof banner-1)==0);
-  uint64_t published=o.entry->lpi.protocols;assert(published&128);
+  uint64_t published=product_flow_lpi(o.entry)->protocols;assert(published&128);
   p.policy.revision=p.policy.snapshot_hash=2;
   assert(product_flow_entry_observe(pool,&a,&p,0,&o)==0);
-  assert(o.entry->incarnation==fresh && o.entry->lpi.protocols==published);
+  assert(o.entry->incarnation==fresh && product_flow_lpi(o.entry)->protocols==published);
   uint8_t large[32768]={0xfe};f.transport_length=20+sizeof large;
   assert(product_flow_entry_identify(pool,o.slot,31,fresh,&f,large,sizeof large)==0);
-  assert(o.entry->lpi.stop_reason==2 && o.entry->lpi.available && o.entry->lpi.protocols==published);
+  assert(product_flow_lpi(o.entry)->stop_reason==2 && product_flow_lpi(o.entry)->available && product_flow_lpi(o.entry)->protocols==published);
   product_flow_runtime_destroy(pool);
 }
 
@@ -1429,8 +1454,8 @@ static void representative_cost (void)
       for(unsigned attempt=0;attempt<20;++attempt)
         assert(product_flow_entry_identify(pool,o.slot,23,o.entry->incarnation,&f,payload,sizeof query)==0);
       elapsed+=nanos()-start;
-      assert(o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==1);
-      assert(o.entry->lpi.protocols==(shape==0?32:0));
+      assert(product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->stop_reason==1);
+      assert(product_flow_lpi(o.entry)->protocols==(shape==0?32:0));
       product_flow_runtime_destroy(pool);
     }
     printf("{\"shape\":%u,\"calls\":40000,\"elapsed_ns\":%llu,\"lpi_bytes\":%zu,\"entry_bytes\":%zu}\n",
@@ -1466,8 +1491,8 @@ static void mail_cost (void)
       for(unsigned attempt=0;attempt<20;++attempt)
         assert(product_flow_entry_identify(pool,o.slot,33,o.entry->incarnation,&f,payload,length)==0);
       elapsed+=nanos()-start;
-      assert(o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==1);
-      assert(o.entry->lpi.protocols==(shape==0?64:shape==1?0:516));
+      assert(product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->stop_reason==1);
+      assert(product_flow_lpi(o.entry)->protocols==(shape==0?64:shape==1?0:516));
       product_flow_runtime_destroy(pool);
     }
     printf("{\"shape\":%u,\"calls\":40000,\"elapsed_ns\":%llu,\"lpi_bytes\":%zu,\"entry_bytes\":%zu}\n",
@@ -1505,8 +1530,8 @@ static void tunnel_cost (void)
         assert(product_flow_entry_identify(pool,o.slot,53,o.entry->incarnation,&f,payload,n)==0);
         elapsed+=nanos()-start;
       }
-      assert(o.entry->lpi.protocols==fixture->expected);
-      assert(o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==1);
+      assert(product_flow_lpi(o.entry)->protocols==fixture->expected);
+      assert(product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->stop_reason==1);
       product_flow_runtime_destroy(pool);
     }
     printf("{\"shape\":%u,\"calls\":40000,\"elapsed_ns\":%llu,\"lpi_bytes\":%zu,\"entry_bytes\":%zu}\n",
@@ -1541,8 +1566,8 @@ static void realtime_cost (void)
         assert(product_flow_entry_identify(pool,o.slot,61,o.entry->incarnation,&f,message,fixture->length)==0);
         elapsed+=nanos()-start;
       }
-      assert(o.entry->lpi.protocols==fixture->expected);
-      assert(o.entry->lpi.attempts==20 && o.entry->lpi.stop_reason==1);
+      assert(product_flow_lpi(o.entry)->protocols==fixture->expected);
+      assert(product_flow_lpi(o.entry)->attempts==20 && product_flow_lpi(o.entry)->stop_reason==1);
       product_flow_runtime_destroy(pool);
     }
     printf("{\"shape\":%u,\"calls\":40000,\"elapsed_ns\":%llu,\"lpi_bytes\":%zu,\"entry_bytes\":%zu}\n",

@@ -79,7 +79,7 @@ static void resize_and_128(void){
  for(u32 i=128;i>0;i--)finish(items[i-1],i%5?PRODUCT_VERDICT_SUCCEEDED:PRODUCT_VERDICT_OUTCOME_UNKNOWN);
  assert(!lane->pending_count && !lane->receive_pool.outstanding && lane->receive_pool.normal_free==128);
  assert(!lane->pending_active_slots && !lane->pending_active_slots_high);
- product_root_verdict_work_t work;assert(!product_root_nfqueue_prepare_completion(&vm,carrier,&replay,&work));
+ product_root_verdict_work_t work;assert(!product_root_nfqueue_prepare_completion(&vm,carrier,&replay,&work,0));
  assert(lane->duplicate_completion_drops==1);
  product_root_nfqueue_pending_t *held=borrow(1),*next=borrow(129);
  assert(held!=next && product_root_nfqueue_pending_find(lane,1,held->completion.obligation.token,42)==held);

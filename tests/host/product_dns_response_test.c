@@ -188,6 +188,74 @@ static void whole_rules_keep_each_name_and_one_rank(void)
   product_dns_owner_stop(&owner);product_domains_destroy(domains);
 }
 
+/* Check the index against the original per-slot state, independently of the
+ * production iterator. Overflow is not itself a live request. */
+static void check_request_clock(unsigned count,uint64_t minimum,uint64_t due)
+{
+  unsigned active=0;
+  uint64_t earliest=UINT64_MAX;
+  for(unsigned i=0;i<PRODUCT_DNS_REQUESTS;++i)
+    {
+      const product_dns_request_t *r=&owner.requests[i];
+      assert(r->active==((owner.active_bitmap[i/64U]>>(i%64U))&1U));
+      if(!r->active) continue;
+      ++active;
+      if(r->deadline<earliest) earliest=r->deadline;
+    }
+  assert(active==count && owner.active_count==count);
+  assert(owner.min_deadline_valid==(count!=0));
+  assert((active?earliest:0)==minimum && owner.min_request_deadline==minimum);
+  assert(product_dns_owner_deadline(&owner)==due);
+}
+
+static void sparse_requests_keep_their_own_deadlines_and_bindings(void)
+{
+  product_dns_owner_start(&owner,77);
+  check_request_clock(0,0,UINT64_MAX);
+  product_dns_context_t context=conversation(0);
+  product_dns_query_t query=original_query(&context);
+  product_dns_identity_t id=identity(2);
+  product_dns_policy_identity_t policy={77,3,123,310};
+  const uint64_t first=id.now_us+PRODUCT_DNS_REQUEST_US;
+  assert(product_dns_remember(&owner,&query,&id,1,&policy)==PRODUCT_DNS_CORRELATED);
+  check_request_clock(1,first,first);
+  ++id.now_us;
+  for(unsigned i=1;i<64;++i)
+    {
+      product_dns_query_t other=query;
+      other.id=i;
+      assert(product_dns_remember(&owner,&other,&id,i+1,&policy)==PRODUCT_DNS_CORRELATED);
+    }
+  ++id.now_us;
+  product_dns_query_t last=query;
+  last.id=64;
+  assert(product_dns_remember(&owner,&last,&id,65,&policy)==PRODUCT_DNS_CORRELATED);
+  check_request_clock(65,first,first);
+  assert(owner.active_bitmap[0]==UINT64_MAX && owner.active_bitmap[1]==1);
+
+  /* Replacing the earliest slot moves its timer, not the other 64. */
+  product_dns_generated_return(&owner,&query,++id.now_us);
+  check_request_clock(65,first+1,first+1);
+  assert(owner.high_water==65 && !owner.expired && owner.requests[0].generated_return);
+  assert(product_dns_remember(&owner,&query,&id,66,&policy)==PRODUCT_DNS_AMBIGUOUS);
+  assert(product_dns_owner_active(&owner,first)==65);
+  assert(product_dns_owner_active(&owner,first+1)==2 && owner.expired==63);
+  check_request_clock(2,first+2,first+2);
+  assert(owner.active_bitmap[0]==1 && owner.active_bitmap[1]==1);
+
+  id.now_us=first+1;
+  assert(product_dns_remember(&owner,&last,&id,67,&policy)==PRODUCT_DNS_CORRELATED);
+  product_dns_request_transport(&owner,77,67,8,55,0,0,0);
+  product_dns_transport_bound(&owner,77,55,7,9,1);
+  assert(owner.requests[64].identity.transport_session==55 && owner.requests[64].identity.underlay_epoch==7);
+  assert(owner.requests[64].bound_context_known && owner.requests[64].bound_context==9);
+  check_request_clock(2,first+2,first+2); /* a retransmit does not extend the window */
+  assert(product_dns_owner_active(&owner,first+2)==1);
+  check_request_clock(1,first+3,first+3);
+  product_dns_owner_stop(&owner);
+  check_request_clock(0,0,UINT64_MAX);
+}
+
 static void request_capacity_expiry_stop_and_generation_are_bounded(void)
 {
   product_dns_owner_start(&owner,77);
@@ -201,21 +269,33 @@ static void request_capacity_expiry_stop_and_generation_are_bounded(void)
       assert(product_dns_remember(&owner,&query,&id,i+1,&policy)==PRODUCT_DNS_CORRELATED);
     }
   assert(product_dns_owner_active(&owner,id.now_us)==PRODUCT_DNS_REQUESTS);
+  const uint64_t first=id.now_us+PRODUCT_DNS_REQUEST_US;
+  id.now_us+=10;
   query.id=UINT16_MAX;
   assert(product_dns_remember(&owner,&query,&id,9999,&policy)==PRODUCT_DNS_REQUEST_CAPACITY);
+  assert(owner.overflow_until==first+10);
+  check_request_clock(PRODUCT_DNS_REQUESTS,first,first);
   context=conversation(1);
   uint8_t wire[sizeof(answer)];memcpy(wire,answer,sizeof(wire));wire[0]=wire[1]=0;
   product_dns_response_t response;
   product_dns_inspect_response(wire,sizeof(wire),&context,&id,&owner,&response);
   assert(response.correlation==PRODUCT_DNS_REQUEST_CAPACITY && !response.query_token);
-  id.now_us+=PRODUCT_DNS_REQUEST_US;
-  assert(!product_dns_owner_active(&owner,id.now_us));
+  id.now_us=first;
+  assert(!product_dns_owner_active(&owner,id.now_us) && owner.expired==PRODUCT_DNS_REQUESTS);
+  check_request_clock(0,0,first+10);
   product_dns_inspect_response(wire,sizeof(wire),&context,&id,&owner,&response);
-  assert(response.correlation==PRODUCT_DNS_UNMATCHED);
+  assert(response.correlation==PRODUCT_DNS_REQUEST_CAPACITY);
+  assert(product_dns_remember(&owner,&query,&id,10000,&policy)==PRODUCT_DNS_CORRELATED);
+  check_request_clock(1,first+PRODUCT_DNS_REQUEST_US,first+10);
+  id.now_us=first+10;
+  product_dns_inspect_response(wire,sizeof(wire),&context,&id,&owner,&response);
+  assert(response.correlation==PRODUCT_DNS_UNMATCHED && !owner.overflow_until);
+  check_request_clock(1,first+PRODUCT_DNS_REQUEST_US,first+PRODUCT_DNS_REQUEST_US);
   product_dns_owner_stop(&owner);
   context=conversation(0);query=original_query(&context);
   assert(product_dns_remember(&owner,&query,&id,17,&policy)==PRODUCT_DNS_UNMATCHED);
   product_dns_owner_start(&owner,78);
+  check_request_clock(0,0,UINT64_MAX);
   product_dns_transport_bound(&owner,77,55,7,1,1);
   assert(product_dns_remember(&owner,&query,&id,17,&policy)==PRODUCT_DNS_UNMATCHED);
   assert(!product_dns_owner_active(&owner,id.now_us));
@@ -534,6 +614,29 @@ static void connected_alias_uses_original_caller_and_current_policy(void)
   product_domains_destroy(domains);
 }
 
+static void start_zeroed_respects_touched_slots_high_water(void)
+{
+  static product_dns_owner_t zeroed;
+  memset(&zeroed, 0, sizeof(zeroed));
+  /* Seed sentinel in untouched tail slot 512 to prove start_zeroed/stop only clear touched prefix. */
+  zeroed.requests[512].token = UINT64_C(0xdeadbeef);
+  product_dns_owner_start_zeroed(&zeroed, 77);
+  assert(zeroed.generation == 77 && zeroed.accepting == 1 && zeroed.touched_slots == 0);
+  assert(zeroed.requests[512].token == UINT64_C(0xdeadbeef));
+  product_dns_context_t context = conversation(0);
+  product_dns_query_t q = original_query(&context);
+  product_dns_identity_t id = identity(2);
+  product_dns_policy_identity_t pol = { 77, 3, 123, 310 };
+  assert(product_dns_remember(&zeroed, &q, &id, 99, &pol) == PRODUCT_DNS_CORRELATED);
+  assert(zeroed.touched_slots == 1 && zeroed.requests[0].active == 1);
+  product_dns_owner_start_zeroed(&zeroed, 78);
+  assert(zeroed.generation == 78 && zeroed.touched_slots == 0 && zeroed.requests[0].active == 0);
+  assert(zeroed.requests[512].token == UINT64_C(0xdeadbeef));
+  zeroed.requests[512].token = 0;
+  product_dns_owner_stop(&zeroed);
+  assert(zeroed.touched_slots == 0 && !zeroed.accepting);
+}
+
 int main(void)
 {
   connected_alias_uses_original_caller_and_current_policy();
@@ -543,9 +646,11 @@ int main(void)
   transport_and_question_context_are_required();
   whole_rules_keep_each_name_and_one_rank();
   response_not_requires_one_available_candidate();
+  sparse_requests_keep_their_own_deadlines_and_bindings();
   request_capacity_expiry_stop_and_generation_are_bounded();
   class_any_question_keeps_its_actual_connected_cname();
   connected_chain_limits_cycles_duplicates_and_unrelated_data();
   malformed_truncated_and_mutated_answers_release_the_codec();
+  start_zeroed_respects_touched_slots_high_water();
   puts("UDP reply correlation and connected CNAME policy: PASS");
 }

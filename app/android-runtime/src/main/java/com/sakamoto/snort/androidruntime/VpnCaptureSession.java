@@ -2,6 +2,7 @@ package com.sakamoto.snort.androidruntime;
 
 import com.sakamoto.snort.androidruntime.support.ErrorMessages;
 
+import android.net.Network;
 import android.net.VpnService;
 import java.io.File;
 import java.io.IOException;
@@ -73,9 +74,13 @@ final class VpnCaptureSession {
                 service, ipv6, ENABLE_TEST_FAULTS && graphValidation, dnsServers, mtu);
         if (!result.ok) return new StartResult(null, true, result.errorCode, result.errorMessage);
         try {
+            if (underlay != null && underlay.network != null) {
+                applyUnderlyingNetworks(underlay);
+            }
             if ((ENABLE_TEST_FAULTS && hevValidation) || productFlowStack) {
                 startBrokers(tracker, runtime, generation, ownerCount, productFlowStack,
-                        ENABLE_TEST_FAULTS && unknownContext, brokerFailure);
+                        ENABLE_TEST_FAULTS && unknownContext, result.session.selfExcluded,
+                        brokerFailure);
             }
             if (ENABLE_TEST_FAULTS && !unknownIdentity && !productFlowStack) {
                 RuntimeDebugFaultHooks.attach(runtime.getPath(), generation,
@@ -99,17 +104,31 @@ final class VpnCaptureSession {
         return new StartResult(status, false, "", "");
     }
 
+    private void applyUnderlyingNetworks(UnderlayNetworkTracker.Underlay selected) {
+        try {
+            if (selected != null && selected.network != null) {
+                service.setUnderlyingNetworks(new Network[]{selected.network});
+            } else {
+                service.setUnderlyingNetworks(new Network[0]);
+            }
+        } catch (RuntimeException ignored) {
+            // Non-fatal: socket protection and explicit binding remain authoritative.
+        }
+    }
+
     private void startBrokers(UnderlayNetworkTracker tracker, File runtime, long generation,
                               int ownerCount, boolean productFlowStack, boolean unknownContext,
-                              BrokerFailure failure) throws IOException {
+                              boolean selfExcluded, BrokerFailure failure) throws IOException {
         if (tracker == null || tracker.currentUnderlay() == null)
             throw new IOException("No subscribed underlay is available for Direct VPN handoff");
         for (int owner = 0; owner < ownerCount; ++owner) {
             socketBrokers[owner] = VpnSocketBroker.start(service, runtime.getPath(), generation,
-                    owner, unknownContext, () -> failure.report(generation, false));
+                    owner, unknownContext, selfExcluded, tracker,
+                    () -> failure.report(generation, false));
         }
         final VpnSocketBroker[] generationBrokers = socketBrokers.clone();
         tracker.setUnderlayListener((selected, invalidatedEpoch) -> {
+            applyUnderlyingNetworks(selected);
             for (VpnSocketBroker broker : generationBrokers)
                 if (broker != null) broker.updateUnderlay(selected, invalidatedEpoch);
         });

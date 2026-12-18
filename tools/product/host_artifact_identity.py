@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = "product-vpp-artifact.properties"
-STAGE = ROOT / "build-output/product-vpp-host-stage-s296"
+STAGE = ROOT / "build-output/v3-vpp2610-host-stage"
 STALE = "BLOCKED: host artifact productSourceFingerprint mismatch (stale pre-change artifact)"
 DEFAULTS = {
     "rust.core.profile": "release",
@@ -16,11 +16,16 @@ DEFAULTS = {
     "vpp.stage.profile": "host",
     "product.host.evidence": "OFF",
     "experiment.root.batch": "ON",
-    "experiment.vpn.udp.batch": "OFF",
+    "experiment.vpn.udp.batch": "ON",
     "experiment.vpn.tcp.batch": "OFF",
     "experiment.vpn.tcp.progress": "OFF",
+    "experiment.vpn.tcp.rcv.wnd.bytes": "59640",
+    "experiment.vpn.tcp.commit.mss": "6",
+    "experiment.vpn.tcp.credit.pacing": "1",
+    "experiment.vpn.reactor.cadence": "0",
+    "experiment.vpn.udp.batch.size": "16",
     "experiment.vpn.tcp.buffer": "ON",
-    "experiment.vpn.tcp.buffer.bytes": "65528",
+    "experiment.vpn.tcp.buffer.bytes": "262144",
     "experiment.vpn.large.segment": "ON",
     "experiment.vpn.tun.mtu": "10000",
     "experiment.vpn.tcp.mss": "9940",
@@ -43,7 +48,7 @@ def product_sources(root=ROOT):
                                     "generated/rust/application_protocol_catalog.rs")]
     directories = []
     for name in ("control-ipc", "product-observation", "product-store", "product-native-sys",
-                 "product-core", "product-runtime-ffi", "product-host"):
+                 "product-core", "product-runtime-ffi", "product-host", "svi-ffi"):
         crate = root/"crates"/name
         paths.append(crate/"Cargo.toml")
         if (crate/"build.rs").exists():

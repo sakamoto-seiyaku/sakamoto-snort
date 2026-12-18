@@ -1,0 +1,66 @@
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -145,10 +145,12 @@
+     for (int i = 0; i < iovc; ++i) {
+         size_t length = iov[i].iov_len;
+ #endif
+-        if (length > tcp_sndbuf (self->pcb))
+-            length = tcp_sndbuf (self->pcb);
++        if (length > self->pcb->snd_buf)
++            length = self->pcb->snd_buf;
+         if (length > tcp_mss (self->pcb))
+             length = tcp_mss (self->pcb);
++        if (length > UINT16_MAX)
++            length = UINT16_MAX;
+         if (!length)
+             break;
+ #ifdef SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT
+@@ -198,6 +200,7 @@
+ tcp_recv_handler (void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+ {
+     HevSocks5SessionTCP *self = arg;
++    (void)err;
+
+     if (p) {
+         if (!self->queue) {
+@@ -220,6 +223,7 @@
+ tcp_sent_handler (void *arg, struct tcp_pcb *pcb, u16_t len)
+ {
+     HevSocks5SessionTCP *self = arg;
++    (void)pcb;
+
+     hev_ring_buffer_read_release (self->buffer, len);
+     hev_task_diagnostic_origin (self->data.task, HEV_TASK_WAKE_ACK);
+@@ -232,6 +236,7 @@
+ tcp_err_handler (void *arg, err_t err)
+ {
+     HevSocks5SessionTCP *self = arg;
++    (void)err;
+
+     self->pcb = NULL;
+     hev_socks5_session_terminate (HEV_SOCKS5_SESSION (self));
+@@ -252,7 +257,7 @@
+ hev_socks5_session_tcp_direct_new (struct tcp_pcb *pcb, HevTaskMutex *mutex,
+                                   unsigned int buffer_bytes)
+ {
+-    if (!pcb || !mutex || !buffer_bytes || buffer_bytes > 65535)
++    if (!pcb || !mutex || !buffer_bytes || buffer_bytes > 262144U)
+         return NULL;
+     HevSocks5SessionTCP *self = hev_malloc0 (sizeof (*self));
+     if (!self)
+@@ -263,12 +268,13 @@
+         hev_free (self);
+         return NULL;
+     }
+-    self->buffer = hev_malloc0 (sizeof (*self->buffer) + buffer_bytes);
++    self->buffer = hev_malloc (sizeof (*self->buffer) + buffer_bytes);
+     if (!self->buffer) {
+         hev_free (self);
+         return NULL;
+     }
+-    self->buffer->max_size = buffer_bytes;
++    /* Only write_finish publishes payload. Do not fault in unused ring pages. */
++    *self->buffer = (HevRingBuffer){ .max_size = buffer_bytes };
+     self->direct = 1;
+     HEV_OBJECT (self)->klass = HEV_SOCKS5_SESSION_TCP_TYPE;
+     self->pcb = pcb;

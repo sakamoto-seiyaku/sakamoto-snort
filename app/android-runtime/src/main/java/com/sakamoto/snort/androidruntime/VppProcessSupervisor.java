@@ -24,6 +24,8 @@ final class VppProcessSupervisor {
 
     static final String VPP_BINARY = "libvpp_runtime.so";
     private static final String PRODUCT_PLUGIN_BINARY = "libproduct_core_plugin.so";
+    private static final int ROOT_BUFFERS_PER_NUMA = 8192;
+    private static final int VPN_FLOW_ENTRIES = 8192;
     static final long STOP_TERM_MILLIS = 1500L;
     static final long STOP_KILL_MILLIS = 1500L;
     private final Consumer<String> log;
@@ -40,11 +42,12 @@ final class VppProcessSupervisor {
     Process launch(Payload payload, File profileRoot, ProductCoreOwner.OwnerRecord owner,
                    File rules, int uid, int ownerCount, Integer activeTunIoCpuId,
                    boolean vpnProductFlowStack, boolean vpnGraphValidation, boolean vpnHevValidation,
-                   String hevLimits, String rootFaultSocket, String rootNfqueueFaultMode,
+                   String hevLimits, boolean brokerTiming, String rootFaultSocket, String rootNfqueueFaultMode,
                    String rootExports, Consumer<ProcessBuilder> debugEnvironment) throws IOException {
         RuntimeProfile selected = owner.profile;
         ProcessBuilder builder = buildProductCoreProcessBuilder(
-                payload.executable, payload.nativeDir, profileRoot, selected, owner, rules, uid, rootExports);
+                payload.executable, payload.nativeDir, profileRoot, selected, owner, rules, uid,
+                ownerCount, rootFaultSocket, rootNfqueueFaultMode, rootExports);
         File runtime = new File(profileRoot, "runtime");
         Map<String, String> environment = builder.environment();
         File svm = new File(profileRoot, "shm");
@@ -61,8 +64,7 @@ final class VppProcessSupervisor {
                 Integer.toString(ownerCount));
         if (ENABLE_TEST_FAULTS && debugEnvironment != null) debugEnvironment.accept(builder);
         if (selected == RuntimeProfile.VPN)
-            environment.put("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID",
-                    Integer.toString(activeTunIoCpuId));
+            configureVpnStartup(environment, activeTunIoCpuId, brokerTiming, vpnHevValidation, hevLimits);
         if (ENABLE_TEST_FAULTS && vpnGraphValidation) {
             environment.put("SAKAMOTO_PRODUCT_VPN_GRAPH_VALIDATION", "1");
         }
@@ -73,8 +75,6 @@ final class VppProcessSupervisor {
             environment.put("SAKAMOTO_PRODUCT_VPN_HEV", "1");
             if (ENABLE_TEST_FAULTS && vpnHevValidation)
                 environment.put("SAKAMOTO_PRODUCT_VPN_HEV_TRACE", "1");
-            if (ENABLE_TEST_FAULTS && hevLimits != null && !hevLimits.isEmpty())
-                environment.put("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS", hevLimits);
         }
         if (selected == RuntimeProfile.ROOT) {
             environment.put("SAKAMOTO_PRODUCT_ROOT_FAULT_SOCKET", rootFaultSocket);
@@ -85,6 +85,34 @@ final class VppProcessSupervisor {
                 environment.put("SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE", rootNfqueueFaultMode);
         }
         return launch(builder, profileRoot);
+    }
+
+    static void configureVpnStartup(Map<String, String> environment, int tunIoCpuId,
+                                    boolean brokerTiming, boolean hevValidation, String hevLimits)
+            throws IOException {
+        environment.put("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", Integer.toString(tunIoCpuId));
+        environment.put("SAKAMOTO_PRODUCT_VPN_BROKER_TIMING", brokerTiming ? "1" : "0");
+        if (ENABLE_TEST_FAULTS) {
+            environment.remove("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS");
+            if (hevValidation && hevLimits != null && !hevLimits.isEmpty()) {
+                validateHevLimits(hevLimits);
+                environment.put("SAKAMOTO_PRODUCT_VPN_HEV_LIMITS", hevLimits);
+            }
+        }
+    }
+
+    // Same startup-only limits as product_vpn_flow_stack_driver_start:
+    // sessions, PCBs, sockets, input packets and pbufs (not FlowTable entries).
+    private static void validateHevLimits(String limits) throws IOException {
+        if (!limits.matches("[0-9]{1,5}(,[0-9]{1,5}){4}"))
+            throw new IOException("invalid HEV validation limits");
+        String[] values = limits.split(",");
+        int[] maximum = {256, 258, 256, 1024, 8192};
+        for (int i = 0; i < values.length; ++i) {
+            int value = Integer.parseInt(values[i]);
+            if (value < (i == 1 ? 3 : 1) || value > maximum[i])
+                throw new IOException("HEV validation limit outside reduction range");
+        }
     }
 
     private Process launch(ProcessBuilder builder, File profile) throws IOException {
@@ -173,37 +201,69 @@ final class VppProcessSupervisor {
     }
 
     /**
-     * Keep the executable and startup config identical across profiles. Only
+     * Use the same executable and startup file convention across profiles. Only
      * Root crosses the privilege boundary; VPN/core-only remains a direct
      * app-UID VPP child with no Root NFQUEUE capability.
     */
     static ProcessBuilder buildProductCoreProcessBuilder(
             File vpp, File nativeDir, File currentProfile, RuntimeProfile profile,
             ProductCoreOwner.OwnerRecord owner, File rules, int uid, String rootExports) {
+        return buildProductCoreProcessBuilder(
+                vpp, nativeDir, currentProfile, profile, owner, rules, uid, 0, "", "", rootExports);
+    }
+
+    static ProcessBuilder buildProductCoreProcessBuilder(
+            File vpp, File nativeDir, File currentProfile, RuntimeProfile profile,
+            ProductCoreOwner.OwnerRecord owner, File rules, int uid, int ownerCount,
+            String rootFaultSocket, String rootNfqueueFaultMode, String rootExports) {
         File startup = new File(currentProfile, "startup.conf");
         if (profile == RuntimeProfile.ROOT) {
             File runtime = new File(currentProfile, "runtime");
             File svm = new File(currentProfile, "shm");
-            String command = "export LD_LIBRARY_PATH=" + quote(nativeDir.getPath())
-                    + "; export SAKAMOTO_PRODUCT_GENERATION="
-                    + quote(Long.toString(owner.generation))
-                    + "; export SAKAMOTO_VPP_OWNER_TOKEN=" + quote(owner.token)
-                    + "; export SAKAMOTO_VPP_SVM_DIR=" + quote(svm.getPath())
-                    + "; export SAKAMOTO_VPP_RUNTIME_DIR=" + quote(runtime.getPath())
-                    + "; export SAKAMOTO_RULE_CONFIG_PATH="
-                    + quote(rules.getAbsolutePath())
-                    + "; export SAKAMOTO_RUNTIME_PROFILE=" + quote(profile.wireName)
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE=\"176\""
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES="
-                    + quote(PRODUCT_ROOT_NFQUEUE_LANES)
-                    + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID="
-                    + quote(Integer.toString(uid))
-                    + rootExports
-                    + "; exec " + quote(vpp.getPath()) + " -c "
-                    + quote(startup.getPath());
-            return rootShell(command);
+            StringBuilder command = new StringBuilder();
+            command.append("export LD_LIBRARY_PATH=").append(quote(nativeDir.getPath()))
+                    .append("; export SAKAMOTO_PRODUCT_GENERATION=")
+                    .append(quote(Long.toString(owner.generation)))
+                    .append("; export SAKAMOTO_VPP_OWNER_TOKEN=").append(quote(owner.token))
+                    .append("; export SAKAMOTO_VPP_SVM_DIR=").append(quote(svm.getPath()))
+                    .append("; export SAKAMOTO_VPP_RUNTIME_DIR=").append(quote(runtime.getPath()))
+                    .append("; export SAKAMOTO_RULE_CONFIG_PATH=")
+                    .append(quote(rules.getAbsolutePath()))
+                    .append("; export SAKAMOTO_RUNTIME_PROFILE=").append(quote(profile.wireName));
+            if (ownerCount > 0) {
+                command.append("; export SAKAMOTO_PRODUCT_OWNER_COUNT=")
+                        .append(quote(Integer.toString(ownerCount)));
+            }
+            if (rootFaultSocket != null && !rootFaultSocket.isEmpty()) {
+                command.append("; export SAKAMOTO_PRODUCT_ROOT_FAULT_SOCKET=")
+                        .append(quote(rootFaultSocket));
+            }
+            command.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE=\"176\"")
+                    .append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES=")
+                    .append(quote(PRODUCT_ROOT_NFQUEUE_LANES))
+                    .append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID=")
+                    .append(quote(Integer.toString(uid)));
+            if (ENABLE_TEST_FAULTS && rootNfqueueFaultMode != null && !rootNfqueueFaultMode.isEmpty()) {
+                command.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE=")
+                        .append(quote(rootNfqueueFaultMode));
+            }
+            command.append(rootExports)
+                    .append("; exec ").append(quote(vpp.getPath())).append(" -c ")
+                    .append(quote(startup.getPath()));
+            return rootShell(command.toString());
         }
         return new ProcessBuilder(vpp.getPath(), "-c", startup.getPath());
+    }
+
+    private static String rootBufferConfig(int validationBuffers) throws IOException {
+        // Debug can request the ordinary-page control at full capacity. Never
+        // shrink Root's pool: FlowEnd allocations share it with receive loans.
+        if (validationBuffers != 0 && validationBuffers != ROOT_BUFFERS_PER_NUMA)
+            throw new IOException("Root buffer validation requires " + ROOT_BUFFERS_PER_NUMA);
+        return "buffers {\n"
+                + (validationBuffers == 0 ? "  virtual-only\n" : "  page-size default\n")
+                + "  buffers-per-numa " + ROOT_BUFFERS_PER_NUMA + "\n"
+                + "  default data-size 2048\n}\n";
     }
 
     static void prepareProductCoreProfile(File profile, File nativeDir,
@@ -243,29 +303,22 @@ final class VppProcessSupervisor {
                 + "plugins {\n  path " + nativeLibraryPath
                 + "\n  plugin default { disable }\n  plugin "
                 + PRODUCT_PLUGIN_BINARY + " { enable }\n}\n";
-        // Real startup pool reduction for allocator-pressure validation.
-        // It is neither a runtime fault result override nor a release default.
-        config += (owner.profile == RuntimeProfile.VPN ? vpnPacketProfile
-                : VpnPacketProfile.standard()).bufferConfig(ENABLE_TEST_FAULTS ? nativeBuffers : 0);
-        if (ENABLE_TEST_FAULTS && vpnHevValidation) {
+        int validationBuffers = ENABLE_TEST_FAULTS ? nativeBuffers : 0;
+        config += owner.profile == RuntimeProfile.ROOT
+                ? rootBufferConfig(validationBuffers)
+                : vpnPacketProfile.bufferConfig(validationBuffers);
+        int flowEntries = VPN_FLOW_ENTRIES;
+        if (ENABLE_TEST_FAULTS && owner.profile == RuntimeProfile.VPN && vpnHevValidation) {
             // Test-only reductions of actual startup capacity, not runtime
             // resizing, production defaults, or manufactured fault counters.
-            if (hevLimits != null && !hevLimits.isEmpty()) {
-                if (!hevLimits.matches("[0-9]{1,5}(,[0-9]{1,5}){4}"))
-                    throw new IOException("invalid HEV validation limits");
-                String[] values = hevLimits.split(",");
-                int[] maximum = {256, 258, 256, 1024, 8192};
-                for (int i = 0; i < values.length; ++i) {
-                    int value = Integer.parseInt(values[i]);
-                    if (value < (i == 1 ? 3 : 1) || value > maximum[i])
-                        throw new IOException("HEV validation limit outside reduction range");
-                }
-            }
+            if (hevLimits != null && !hevLimits.isEmpty()) validateHevLimits(hevLimits);
             if (hevFlowEntries < 0 || hevFlowEntries > 1024)
                 throw new IOException("invalid FlowRuntime validation capacity");
             if (hevFlowEntries != 0)
-                config += "product-flow-runtime { entries " + hevFlowEntries + " }\n";
+                flowEntries = hevFlowEntries;
         }
+        if (owner.profile == RuntimeProfile.VPN)
+            config += "product-flow-runtime { entries " + flowEntries + " }\n";
         ProductCoreOwner.writeAtomic(new File(profile, "startup.conf"),
                 config.getBytes(StandardCharsets.UTF_8));
     }

@@ -32,7 +32,10 @@ def function(name):
     return source[start:end] + "\n"
 
 
-end = source.index("static product_l4_policy_status_t\nproduct_packet_graph_l4_view_evaluate")
+if "product_packet_graph_skimg2_evaluate" in source:
+    end = source.index("static product_l4_policy_status_t\nproduct_packet_graph_skimg2_evaluate")
+else:
+    end = source.index("static product_l4_policy_status_t\nproduct_packet_graph_l4_view_evaluate")
 if legacy:
     functions = "".join(function(n) for n in (
         "product_packet_graph_l4_direction_from_platform",
@@ -56,8 +59,7 @@ uint64_t test_zero_suffix(const product_l4_policy_packet_t *packet, uint64_t has
 }
 """)
     start = source.index("static void\nproduct_packet_graph_l4_match_association_remember")
-    functions = ('#include "product_match_evidence.h"\n'
-                 'uint64_t test_zero_suffix(const product_l4_policy_packet_t *, uint64_t);\n'
+    functions = ('uint64_t test_zero_suffix(const product_l4_policy_packet_t *, uint64_t);\n'
                  + source[start:end])
 functions += "".join(function(n) for n in (
     "product_packet_graph_record_l4_view_match",
@@ -77,6 +79,7 @@ prefix = r'''
 #include <string.h>
 #include "core/packet/product_packet.h"
 #include "core/policy/product_l4_policy.h"
+#include "core/graph/product_match_evidence.h"
 typedef uint8_t u8; typedef uint16_t u16;
 typedef uint32_t u32; typedef uint64_t u64;
 u64 work[3];
@@ -92,6 +95,7 @@ static const void *stores[128]; static unsigned store_count;
 #define PRODUCT_POLICY_VERDICT_PASS_NEXT 1
 #define PRODUCT_POLICY_VERDICT_ALLOW 1
 #define PRODUCT_POLICY_VERDICT_DROP 2
+#define PRODUCT_PACKET_GRAPH_L4_WINNER_NONE 0
 #define PRODUCT_PACKET_GRAPH_L4_WINNER_RULE 2
 #define PRODUCT_PACKET_GRAPH_L4_EVALUATION_MATCH 1
 #define PRODUCT_PACKET_GRAPH_L4_EVALUATION_NO_MATCH 2
@@ -101,6 +105,38 @@ enum { PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_NONE,
        PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_UNRELATED };
 '''
 prefix += "typedef struct {\n" + "\n".join(storage) + "\n} product_packet_graph_main_t;\n"
+association_by_packet = (
+    not legacy
+    and re.search(
+        r"product_packet_graph_l4_match_association\s*\([^;]*const product_l4_policy_packet_t \*",
+        functions,
+    ) is not None
+)
+association_helper = ""
+if association_by_packet:
+    if "product_packet_graph_l4_match_evidence_prefix" not in (ROOT / "src/product/core/graph/product_match_evidence.h").read_text():
+        association_helper += r'''
+static inline u64 product_packet_graph_l4_evidence_hash_u16(u64 hash, u16 value) {
+  hash = (hash ^ (value >> 8)) * UINT64_C(1099511628211);
+  return (hash ^ (u8)value) * UINT64_C(1099511628211);
+}
+'''
+    association_helper += r'''
+static int test_l4_match_association(const product_packet_graph_main_t *graph,
+                                     const product_packet_lease_t *lease,
+                                     u64 generation, u64 revision, u64 snapshot_hash) {
+  product_l4_policy_packet_t packet;
+  u64 policy_key = product_packet_graph_l4_match_policy_key(generation, revision, snapshot_hash);
+  product_packet_graph_l4_packet_projection(lease, &packet);
+  u64 prefix = product_packet_graph_l4_match_evidence_prefix(&packet, policy_key);
+  u64 probe_key = product_packet_graph_l4_match_evidence_suffix(
+      &packet, product_packet_graph_l4_evidence_hash_u16(prefix, packet.destination_port));
+  return product_packet_graph_l4_match_association(graph, &packet, policy_key, prefix, probe_key);
+}
+'''
+functions += association_helper
+assoc_call = "test_l4_match_association" if association_by_packet else "product_packet_graph_l4_match_association"
+no_match_work_assert = "assert(work[0] == 1 && work[1] == 1);" if association_by_packet else ""
 suffix = r'''
 int main(int argc, char **argv) {
   assert(argc == 2); FILE *file = fopen(argv[1], "rb"); assert(file);
@@ -144,24 +180,27 @@ int main(int argc, char **argv) {
     assert(stores[store_count-3] == &graph.l4_typed_match_probe_key);
     assert(stores[store_count-2] == &graph.l4_typed_match_subject_key);
     assert(stores[store_count-1] == &graph.l4_typed_match_policy_key);
-    assert(product_packet_graph_l4_match_association(&graph, &lease, v[0], v[1], v[2]) == 1);
+    assert(__ASSOC_CALL__(&graph, &lease, v[0], v[1], v[2]) == 1);
     product_packet_lease_t changed = lease; changed.facts.source_port ^= 1;
-    assert(product_packet_graph_l4_match_association(&graph, &changed, v[0], v[1], v[2]) == 1);
+    assert(__ASSOC_CALL__(&graph, &changed, v[0], v[1], v[2]) == 1);
     changed = lease; changed.facts.destination_port ^= 1;
-    assert(product_packet_graph_l4_match_association(&graph, &changed, v[0], v[1], v[2]) == 2);
-    assert(product_packet_graph_l4_match_association(&graph, &lease, v[0]^1, v[1], v[2]) == 0);
+    assert(__ASSOC_CALL__(&graph, &changed, v[0], v[1], v[2]) == 2);
+    assert(__ASSOC_CALL__(&graph, &lease, v[0]^1, v[1], v[2]) == 0);
     changed = lease; changed.platform.uid ^= 1;
-    assert(product_packet_graph_l4_match_association(&graph, &changed, v[0], v[1], v[2]) == 3);
+    assert(__ASSOC_CALL__(&graph, &changed, v[0], v[1], v[2]) == 3);
     match.no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NO_RULE;
-    match.candidate_count = 1; store_count = 0;
+    match.candidate_count = 1; memset(work, 0, sizeof(work)); store_count = 0;
     product_packet_graph_record_l4_view_no_match(&graph, v[0], v[1], v[2], 1, &match, &changed);
+    __NO_MATCH_WORK__
     assert(graph.l4_last_evaluation_result == 1 && graph.l4_no_match_records == 1);
     assert(graph.l4_typed_match_probe_key == v[22] && graph.l4_last_match_rule_id == v[15]);
-    store_count = 0;
+    memset(work, 0, sizeof(work)); store_count = 0;
     product_packet_graph_record_l4_view_no_match(&graph, v[0], v[1], v[2], 1, &match, &lease);
+    __NO_MATCH_WORK__
     assert(graph.l4_last_evaluation_result == 1 && graph.l4_no_match_records == 2);
-    changed = lease; changed.facts.destination_port ^= 1; store_count = 0;
+    changed = lease; changed.facts.destination_port ^= 1; memset(work, 0, sizeof(work)); store_count = 0;
     product_packet_graph_record_l4_view_no_match(&graph, v[0], v[1], v[2], 1, &match, &changed);
+    __NO_MATCH_WORK__
     assert(graph.l4_last_evaluation_result == ((v[11]&1) ? 2 : 1));
     assert(graph.l4_last_match_rule_id == v[15] && graph.l4_typed_match_probe_key == v[22]);
     memset(work, 0, sizeof(work)); store_count = 0;
@@ -187,5 +226,6 @@ if not legacy or "product_packet_graph_l4_match_evidence_suffix" in source:
     if not legacy:
         suffix = suffix.replace("product_packet_graph_l4_match_evidence_suffix", "test_zero_suffix")
 
+suffix = suffix.replace("__ASSOC_CALL__", assoc_call).replace("__NO_MATCH_WORK__", no_match_work_assert)
 write(args.directory / "test.c", prefix + functions + suffix)
 write(args.directory / "source.path", str(args.source.resolve()) + "\n")

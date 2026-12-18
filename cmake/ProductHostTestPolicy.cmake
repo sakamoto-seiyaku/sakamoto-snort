@@ -40,6 +40,10 @@ set(semantic_fixtures
   sakamoto-product-policy-batch-test
   sakamoto-product-stop-before-start-test
   sakamoto-product-http-policy-integration-test
+  sakamoto-product-flow-expiry-coalesce-test
+  sakamoto-product-observation-frame-test
+  sakamoto-product-consumer-terminal-test
+  sakamoto-product-flow-pools-lifecycle-test
   sakamoto-product-flow-entry-contract
   sakamoto-s210-capacity-bypass-contract
   sakamoto-product-l4-policy-contract

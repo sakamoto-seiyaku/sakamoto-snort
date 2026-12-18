@@ -44,6 +44,8 @@ metadata_end = source.index("_Static_assert (sizeof (product_packet_completion_f
 item_end = header.index("} product_packet_graph_external_item_t;")
 item_begin = header.rfind("typedef struct", 0, item_end)
 types = source[metadata_begin:metadata_end] + header[item_begin:item_end + len("} product_packet_graph_external_item_t;")]
+types += "\n" + header[header.index("#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE"):
+                       header.index("int product_packet_graph_stage_vpn_return")]
 
 prefix = r'''
 #include <assert.h>
@@ -65,6 +67,8 @@ typedef uint64_t u64;
 #define SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT 1
 #endif
 #define PRODUCT_GRAPH_WORKERS 3
+static struct { int32_t lwp; } vlib_worker_threads[10];
+#define vec_len(a) (sizeof(a)/sizeof((a)[0]))
 #define PRODUCT_VPN_RETURN_WORKERS 3
 #define SAKAMOTO_PRODUCT_HOST_EVIDENCE 1
 #define VLIB_FRAME_SIZE 256
@@ -89,18 +93,41 @@ typedef struct { unsigned pairs; } product_dns_assoc_t;
 typedef struct {
   vlib_main_t *vlib_main;
   u64 generation, trace_packets, trace_limit;
+  u8 vpn_multi_queue;
+  u8 window_credit;
   u32 enabled, accepting, lifecycle_buffers, lifecycle_obligations, owner_count;
+  product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
+  int skimg2_slot;
   u32 lifecycle_handoffs, lifecycle_completion_frames, flow_capacity;
   u32 policy_hold_next_us[4], l4_policy_bank_readers[2], l4_policy_banks[2];
   u32 l4_policy_active_bank, policy_publish_sequence, l4_policy_view_active;
   u32 lifecycle_terminal_intents, lifecycle_settlements, lifecycle_returns;
   product_dns_owner_t dns_requests[PRODUCT_GRAPH_WORKERS];
   product_dns_tcp_owner_t dns_tcp[PRODUCT_GRAPH_WORKERS];
+  void *dns_tcp_deferred[PRODUCT_GRAPH_WORKERS];
+  void *http_txn_scratch[PRODUCT_GRAPH_WORKERS];
   product_dns_assoc_t *dns_assoc[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
+static u32 product_policy_bank_readers_total(const product_packet_graph_main_t *graph, u32 bank) {
+  return __atomic_load_n(&graph->l4_policy_bank_readers[bank], __ATOMIC_ACQUIRE);
+}
+static int skimg2_allow_lease_last = -1;
+#define PRODUCT_SKIMG_OK 0
+static int product_skimg2_slot_set_allow_lease(int *slot, int allow) {
+  assert(slot == &product_packet_graph_main.skimg2_slot);
+  skimg2_allow_lease_last = allow;
+  return PRODUCT_SKIMG_OK;
+}
+#if TEST_BATCH
+static u8 product_window_credit_enabled(product_adapter_obligation_kind_t kind) {
+  return kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? 1U : 0U;
+}
+#endif
 static unsigned dns_stops, tcp_stops;
+static u64 product_packet_event_clock_ns(void) { static u64 tick; return ++tick; }
+#define clib_cpu_time_now() product_packet_event_clock_ns()
 static u32 product_packet_graph_worker_count(void) { return product_packet_graph_main.owner_count; }
 static void product_dns_owner_stop(product_dns_owner_t *owner) { owner->active=0; ++dns_stops; }
 static void product_dns_tcp_stop(product_dns_tcp_owner_t *owner) {
@@ -222,9 +249,10 @@ dependencies = "\n".join(function(source, name) for name in (
     "product_packet_graph_origin_valid", "product_packet_graph_root_dns_return_valid", "product_packet_graph_start_external",
     "product_packet_graph_stop_external"))
 production = "\n".join(function(source, name) for name in (
+    "product_packet_graph_flush_vpn_returns",
     "product_packet_graph_submit_external_batch_internal",
     "product_packet_graph_submit_external_batch", "product_packet_graph_submit_external",
-    "product_packet_graph_submit_vpn_return_next"))
+    "product_packet_graph_stage_vpn_return"))
 
 
 def native_enqueue_source(native_source):
@@ -238,7 +266,7 @@ def native_enqueue_source(native_source):
     # Only the single-next function is pinned: the Host stage also patches
     # a different enqueue path in this file.
     revision = (ROOT / "src/product/vpp/pinned-vpp-revision.txt").read_text().strip()
-    if revision != "9258530f3804a152578ce11cc7c8a1e9eab88ed0":
+    if revision != "4acb320269bc4f3533e35c80afedac38853b2f60":
         raise ValueError(f"Revalidate the single-next enqueue digest for VPP {revision}")
     native = native_source[begin:end]
     if hashlib.sha256(native.encode()).hexdigest() != (
@@ -310,7 +338,8 @@ static void reset_kind(product_adapter_obligation_kind_t kind) {
   snprintf(owners, sizeof(owners), "%u", configured_owners);
   assert(setenv("SAKAMOTO_PRODUCT_OWNER_COUNT", owners, 1) == 0);
   assert(setenv("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", "3", 1) == 0);
-  actual_workers = configured_owners + (kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  actual_workers = configured_owners + (kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN &&
+      !getenv("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE"));
   unsigned initial_topology_reads = topology_reads;
   product_packet_graph_main = (product_packet_graph_main_t){0};
   static vlib_main_t startup_vm = {0};
@@ -612,6 +641,31 @@ static void startup_and_restart(void) {
   configured_owners = 2;
 }
 
+static void vpn_multi_queue(void) {
+  assert(!setenv("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE", "1", 1));
+  reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  assert(product_packet_graph_main.vpn_multi_queue && actual_workers == 2);
+  assert(!unsetenv("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE"));
+  /* Admission must retain the committed shape even after an env change. */
+  vlib_main_t vm = {.thread_index = vlib_get_worker_thread_index(1)};
+  product_packet_graph_external_item_t items[5];
+  for (unsigned i = 0; i < 5; ++i) {
+    items[i] = root_item(11+i, 1);
+    items[i].obligation.kind = PRODUCT_ADAPTER_OBLIGATION_VPN_TUN;
+    items[i].obligation.origin_lane = 0;
+    items[i].obligation.packet_id = i < 2 ? 0 : 2;
+    items[i].platform.provenance = i < 2 ? PRODUCT_PACKET_PROVENANCE_VPN_TUN
+                                         : PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN;
+    items[i].platform.direction = i < 2 ? PRODUCT_PACKET_DIRECTION_OUTPUT
+                                        : PRODUCT_PACKET_DIRECTION_INPUT;
+  }
+  items[1].obligation.origin_worker = 0; /* wrong capture worker */
+  items[3].obligation.origin_worker = 0; /* wrong return queue */
+  items[4].obligation.origin_worker = 2; /* no dedicated lane */
+  const u8 mask[] = {1,0,1,0,0};
+  batch(&vm, items, 5, mask);
+}
+
 #if TEST_NATIVE_ENQUEUE != 1
 #error "The pinned native enqueue implementation is required"
 #endif
@@ -619,6 +673,7 @@ static void native_return_frames(void) {
   reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
   vlib_main_t vm={.thread_index=3};
   vlib_node_runtime_t node={.node_index=19};
+  product_packet_graph_vpn_batch_t pending={.node=&node,.next=2};
   product_packet_graph_external_item_t items[8];
   for(u32 i=0;i<8;i++) {
     items[i]=root_item(20+i,2);
@@ -635,29 +690,53 @@ static void native_return_frames(void) {
   u8 accepted[8];expect(items,8,mask,accepted);
   native_frames[0].n_vectors=VLIB_FRAME_SIZE-2;
   native_callback_active=1;
-  assert(product_packet_graph_submit_external_batch_internal(&vm,items,8,accepted,&node,2)==4);
+  assert(product_packet_graph_submit_external_batch_internal(&vm,items,8,accepted,&pending)==4);
+  assert(!memcmp(mask,accepted,8) && !native_puts && pending.count==4);
+  product_packet_graph_flush_vpn_returns(&vm,&pending);
   native_callback_active=0;
-  assert(!memcmp(mask,accepted,8) && native_frames[0].n_vectors==VLIB_FRAME_SIZE);
+  assert(native_ordinal==4 && !pending.count);
+#if TEST_NATIVE_ENQUEUE
+  assert(native_frames[0].n_vectors==VLIB_FRAME_SIZE);
   assert(native_frames[1].n_vectors==2 && native_gets==2 && native_puts==2);
+#endif
   assert(!publications && !frame_allocations && gets==4);
   /* A producing callback appends successive single returns to the same native
    * next frame. A NULL source never falls through from return-next. */
   reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
   items[0]=items[1];items[0].buffer_index=7;
   const u8 one[]={1};expect(items,1,one,0);
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,0,2,7,&items[0].platform,&items[0].obligation));
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,&node,2,7,0,&items[0].obligation));
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,&node,2,7,&items[0].platform,0));
+  assert(!product_packet_graph_stage_vpn_return(&vm,0,7,&items[0].platform,&items[0].obligation));
+  assert(!product_packet_graph_stage_vpn_return(&vm,&pending,7,0,&items[0].obligation));
+  assert(!product_packet_graph_stage_vpn_return(&vm,&pending,7,&items[0].platform,0));
   assert(!native_puts && !publications && !gets);
   native_callback_active=1;
-  assert(product_packet_graph_submit_vpn_return_next(&vm,&node,2,7,&items[0].platform,&items[0].obligation));
+  assert(product_packet_graph_stage_vpn_return(&vm,&pending,7,&items[0].platform,&items[0].obligation));
+  assert(pending.count==1 && !native_puts);
+  product_packet_graph_flush_vpn_returns(&vm,&pending);
   native_callback_active=0;
-  assert(native_frames[0].n_vectors==1 && native_puts==1 && !publications);
+  assert(native_ordinal==1 && native_puts==1 && !publications);
+#if TEST_NATIVE_ENQUEUE
+  assert(native_frames[0].n_vectors==1);
+#endif
+  /* The first sparse return is published immediately, even before the
+   * callback exits. Debt and producer validation still precede enqueue. */
+  reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);
+  expect(items,1,one,0);
+  pending.flush_first=1;
+  u64 before=pending.flush_ticks;
+  native_callback_active=1;
+  assert(product_packet_graph_stage_vpn_return(&vm,&pending,7,&items[0].platform,&items[0].obligation));
+  assert(!pending.flush_first && !pending.count && native_puts==1 && native_ordinal==1);
+  product_packet_graph_flush_vpn_returns(&vm,&pending);
+  assert(pending.flush_ticks==before+1 && native_puts==1);
+  native_callback_active=0;
   /* The I/O worker cannot impersonate a generating FlowOwner. */
   vm.thread_index=7;
-  assert(!product_packet_graph_submit_vpn_return_next(&vm,&node,2,UINT32_MAX,&items[0].platform,&items[0].obligation));
+  assert(!product_packet_graph_stage_vpn_return(&vm,&pending,UINT32_MAX,&items[0].platform,&items[0].obligation));
   assert(native_puts==1 && gets==1);
-  for(u32 count=VLIB_FRAME_SIZE-1;count<=VLIB_FRAME_SIZE+1;count++) {
+  const u32 sizes[]={32,63,64,65,96,128,VLIB_FRAME_SIZE-1,VLIB_FRAME_SIZE,VLIB_FRAME_SIZE+1};
+  for(u32 n=0;n<sizeof(sizes)/sizeof(sizes[0]);n++) {
+    u32 count=sizes[n];
     reset_kind(PRODUCT_ADAPTER_OBLIGATION_VPN_TUN);vm.thread_index=3;
     product_packet_graph_external_item_t returns[VLIB_FRAME_SIZE+1];
     u8 ready[VLIB_FRAME_SIZE+1];memset(ready,1,sizeof(ready));
@@ -665,21 +744,38 @@ static void native_return_frames(void) {
       returns[i]=items[1];returns[i].buffer_index=i;
     }
     expect(returns,count,ready,0);native_incremental=1;
+    native_callback_active=1;
     for(u32 i=0;i<count;i++) {
-      native_callback_active=1;
-      assert(product_packet_graph_submit_vpn_return_next(&vm,&node,2,i,&returns[i].platform,&returns[i].obligation));
-      native_callback_active=0;
-      assert(native_ordinal==i+1 && !publications && !frame_allocations);
+      if(i==2)
+        assert(!product_packet_graph_stage_vpn_return(&vm,&pending,UINT32_MAX,
+                 &items[2].platform,&items[2].obligation));
+      assert(product_packet_graph_stage_vpn_return(&vm,&pending,i,&returns[i].platform,&returns[i].obligation));
+      assert(pending.count==(i+1)%64 && native_ordinal+pending.count==i+1);
+      assert(product_packet_graph_main.lifecycle_buffers==initial_buffers+i+1);
+      assert(product_packet_graph_main.lifecycle_obligations==initial_obligations+i+1);
+      assert(!publications && !frame_allocations);
     }
+    product_packet_graph_main.accepting=0;
+    assert(!product_packet_graph_stage_vpn_return(&vm,&pending,UINT32_MAX,
+             &items[1].platform,&items[1].obligation));
+    product_packet_graph_flush_vpn_returns(&vm,&pending);
+    product_packet_graph_flush_vpn_returns(&vm,&pending);
+    native_callback_active=0;
+    assert(!pending.count && native_ordinal==count);
+#if TEST_NATIVE_ENQUEUE
     assert(native_frames[0].n_vectors==(count<VLIB_FRAME_SIZE?count:VLIB_FRAME_SIZE));
     assert(native_frame_index==(count>VLIB_FRAME_SIZE));
     if(count>VLIB_FRAME_SIZE)assert(native_frames[1].n_vectors==1);
     for(u32 i=0;i<count;i++)assert(native_frames[i/VLIB_FRAME_SIZE].vectors[i%VLIB_FRAME_SIZE]==i);
-    assert(gets==count && native_puts==count);
+#endif
+    assert(gets==count && native_puts==(count+63)/64);
     assert(product_packet_graph_main.lifecycle_buffers==initial_buffers+count);
     assert(product_packet_graph_main.lifecycle_obligations==initial_obligations+count);
   }
-  puts("PASS actual pinned VPP native enqueue: partial/full/multiple frames at255/256/257, nonprefix rejection, original index order, debt-before-put, callback scheduling without graph execution");
+  puts("PASS VPN graph staging: partial/full/stop flush, nonprefix rejection, original index order, debt-before-put");
+#if TEST_NATIVE_ENQUEUE
+  puts("PASS actual pinned VPP native enqueue: partial/full/multiple frames at255/256/257");
+#endif
 }
 
 static void root_dns_return_identity(void) {
@@ -738,6 +834,7 @@ static void single_wrapper(void) {
 }
 
 int main(void) {
+  (void)product_metadata_store;
   /* Keep the unexpected-operation guard linked even when no forbidden seam
    * occurs in the extracted functions. */
   if (forbidden_calls) forbidden_call("preexisting operation");
@@ -745,6 +842,7 @@ int main(void) {
   startup_and_restart();
   invalid_snapshot_and_inactive();
   topology_matrix();
+  vpn_multi_queue();
   mixed_root();
   rejected_and_empty();
   frame_bound();

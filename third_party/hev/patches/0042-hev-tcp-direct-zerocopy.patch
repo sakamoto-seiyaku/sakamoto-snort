@@ -1,0 +1,131 @@
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -66,9 +66,12 @@
+     if (self->direct_tx_eof)
+         return -1;
+     if (self->queue) {
+-        for (p = self->queue; p && (iovc < 64); p = p->next, iovc++) {
++        for (p = self->queue; p && (iovc < 64); p = p->next) {
++            if (!p->len)
++                continue;
+             iov[iovc].iov_base = p->payload;
+             iov[iovc].iov_len = p->len;
++            iovc++;
+         }
+     } else if (self->pcb_eof) {
+         res = -1;
+@@ -158,6 +161,20 @@
+     const size_t mss = tcp_mss (self->pcb);
+     size_t budget = segments * mss;
+     self->direct_credit_blocked = 0;
++    hev_lwip_context_t *zc_ctx = hev_lwip_context_current ();
++    if (segments && !self->direct_rx_eof && !self->direct_read_drained &&
++        !tcp_read_full (self) && !self->buffer->rda_size &&
++        zc_ctx && zc_ctx->tcp_tx_zc_read_commit) {
++        int zc_res = zc_ctx->tcp_tx_zc_read_commit (
++            zc_ctx->tcp_opaque, self, segments, mss, budget);
++        if (zc_res != 0) {
++            if (zc_res == -2)
++                return -2;
++            res = zc_res > 1 ? 1 : 0;
++            hev_task_mutex_lock (self->mutex);
++            goto commit_done;
++        }
++    }
+     if (!segments) {
+         /* A full, committed ring needs an ACK, not a FIFO slot
+          * or a 4 ms credit probe. Still run tcp_output below: a sendable
+@@ -211,7 +228,11 @@
+         iovc = hev_ring_buffer_writing (self->buffer, iov);
+         /* Under pressure, drain previously read bytes first. Limit both
+          * spans of a wrapped read, not only the first contiguous span. */
+-        if (segments < SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS) {
++        /* When zero-copy TX is active and fell back to the ring for one round,
++         * cap the ring read to this round's commit budget so rda_size drains
++         * back to 0 immediately instead of locking out zero-copy for 5+ rounds. */
++        if (segments < SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS ||
++            (zc_ctx && zc_ctx->tcp_tx_zc_read_commit)) {
+             size_t pending = self->buffer->rda_size;
+             size_t room = pending < budget ? budget - pending : 0;
+             int n = 0;
+@@ -299,6 +320,7 @@
+         budget -= length;
+         res = 1;
+     }
++commit_done:
+     /* Callback rejection is one output-submission result. lwIP retains its
+      * segment for retry; later VPP Policy DROP is not even reported here. */
+     if (self->pcb && res != -2 &&
+@@ -332,15 +350,32 @@
+     (void)err;
+
+     if (p) {
++        if (self->queue &&
++            (u32_t)self->queue->tot_len + p->tot_len > TCP_WND_MAX (pcb))
++            return ERR_MEM;
++        while (p->len == 0 && p->next) {
++            struct pbuf *next = p->next;
++            p->next = NULL;
++            pbuf_free (p);
++            p = next;
++        }
+         if (!self->queue) {
+             self->queue = p;
+         } else {
+-            if ((u32_t)self->queue->tot_len + p->tot_len > TCP_WND_MAX (pcb))
+-                return ERR_MEM;
+             pbuf_cat (self->queue, p);
+         }
+     } else {
+         self->pcb_eof = 1;
++        if (self->direct && !self->queue && !self->direct_fin_sent &&
++            !self->direct_tx_eof && !self->direct_rx_eof &&
++            pcb && pcb->state == CLOSE_WAIT) {
++            hev_lwip_context_t *ctx = hev_lwip_context_current ();
++            if (ctx && ctx->tcp_input_active) {
++                if (self->data.task)
++                    self->data.task->progress_ready = 0;
++                return ERR_OK;
++            }
++        }
+     }
+
+     if (self->data.task)
+@@ -355,12 +390,27 @@
+ {
+     HevSocks5SessionTCP *self = arg;
+     HevTask *task = self->data.task;
+-    int full = self->buffer->use_size == self->buffer->max_size;
+-    hev_ring_buffer_read_release (self->buffer, len);
++    hev_lwip_context_t *ctx = hev_lwip_context_current ();
++    int full = (self->buffer->use_size == self->buffer->max_size) ||
++               (pcb->snd_buf == len);
++    u16_t ring_part = len;
++    if (ctx && ctx->tcp_in_zc_acked) {
++        u32_t zc_part = LWIP_MIN ((u32_t)len, (u32_t)ctx->tcp_in_zc_acked);
++        ctx->tcp_in_zc_acked = (tcpwnd_size_t)(ctx->tcp_in_zc_acked - zc_part);
++        ring_part = (u16_t)(len - zc_part);
++    }
++    if (ring_part)
++        hev_ring_buffer_read_release (self->buffer, ring_part);
++    int still_full = tcp_read_full (self);
+
+     if (self->direct && task && task->state == HEV_TASK_WAITING &&
+         !self->queue && !self->pcb_eof && !self->direct_rx_eof &&
+         !self->direct_write_blocked) {
++        /* A ZC-only ACK while the Direct ring is still full cannot unlock
++         * another upstream read; keep the task parked until ring space frees. */
++        if (still_full && !self->buffer->rda_size &&
++            !self->direct_credit_blocked && !self->direct_peeked)
++            return ERR_OK;
+         /* Do not lose FIFO position to a pure ACK that cannot buy a
+          * single segment. The existing credit notification and fallback
+          * timer stay armed; input/FIN still have their own recv wake. */
+@@ -399,7 +449,7 @@
+         task->progress_ready = !self->queue && !self->pcb_eof &&
+             !self->direct_rx_eof && !self->direct_read_drained &&
+             !self->direct_read_blocked && !self->direct_write_blocked &&
+-            !self->direct_credit_blocked && pcb->snd_buf;
++            !self->direct_credit_blocked && !still_full;
+     hev_task_diagnostic_origin (self->data.task, HEV_TASK_WAKE_ACK);
+     hev_task_wakeup (self->data.task);

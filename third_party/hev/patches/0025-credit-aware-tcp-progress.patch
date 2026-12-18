@@ -1,0 +1,267 @@
+--- a/src/hev-socks5-session-tcp.h
++++ b/src/hev-socks5-session-tcp.h
+@@ -37,9 +37,9 @@
+     HevRingBuffer *buffer;
+     int pcb_eof;
+     int direct, direct_tx_eof, direct_rx_eof, direct_fin_sent;
+-    int direct_write_error;
++    int direct_write_error, direct_credit_blocked;
+     unsigned int direct_deferred_bytes;
+-    uint64_t direct_sent_bytes, direct_received_bytes;
++    uint64_t direct_sent_bytes, direct_received_bytes, direct_ack_ns;
+     /* Last Direct receive round, consumed by the owner before the next call. */
+     unsigned int direct_read_calls, direct_read_blocked, direct_commits;
+     unsigned int direct_read_eagain, direct_read_eintr, direct_read_eof;
+@@ -69,6 +69,8 @@
+     struct tcp_pcb *pcb, HevTaskMutex *mutex, unsigned int buffer_bytes);
+ int hev_socks5_session_tcp_direct_send (HevSocks5SessionTCP *self);
+ int hev_socks5_session_tcp_direct_receive (HevSocks5SessionTCP *self);
++int hev_socks5_session_tcp_direct_receive_credit (HevSocks5SessionTCP *self,
++                                                   unsigned int segments);
+ void hev_socks5_session_tcp_direct_detach (HevSocks5SessionTCP *self);
+
+ #endif /* __HEV_SOCKS5_SESSION_TCP_H__ */
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -8,6 +8,7 @@
+  */
+
+ #include <errno.h>
++#include <time.h>
+ #include <string.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+@@ -29,6 +30,10 @@
+
+ #include "hev-socks5-session-tcp.h"
+ #include "kern/task/hev-task-private.h"
++
++#ifndef SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS
++#define SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS 4
++#endif
+
+ #ifndef SAKAMOTO_HEV_DIRECT_ONLY
+ static int
+@@ -87,7 +92,9 @@
+             hev_task_mutex_unlock (self->mutex);
+             res = 1;
+         }
+-    } else if (res < 0) {
++    }
++    /* A final successful write can also finish the upload. */
++    if (res != -2 && !self->queue && self->pcb_eof) {
+         if (shutdown (HEV_SOCKS5 (self)->fd, SHUT_WR) < 0)
+             return -2;
+         self->direct_tx_eof = 1;
+@@ -97,7 +104,7 @@
+ }
+
+ static int
+-tcp_splice_b (HevSocks5SessionTCP *self)
++tcp_splice_b (HevSocks5SessionTCP *self, unsigned int segments)
+ {
+     /* Keep HEV's receive ring and lwIP no-copy tcp_write lifetime: ring bytes
+      * become writable only when tcp_sent releases their acknowledged range.
+@@ -110,8 +117,50 @@
+     self->direct_write_blocked = self->direct_output_calls = 0;
+     if (!self->pcb)
+         return -2;
+-    if (!self->direct_rx_eof) {
++    const size_t mss = tcp_mss (self->pcb);
++    size_t budget = segments * mss;
++    self->direct_credit_blocked = 0;
++    if (!segments) {
++        /* Do not consume payload without return headroom. A FIN-only edge
++         * must still drive shutdown, and an empty socket needs no timer. */
++        if (self->buffer->rda_size) {
++            self->direct_credit_blocked = 1;
++        } else if (!self->direct_rx_eof) {
++            unsigned char byte;
++            ssize_t n = recv (HEV_SOCKS5 (self)->fd, &byte, 1,
++                              MSG_PEEK | MSG_DONTWAIT);
++            ++self->direct_read_calls;
++            if (n > 0) {
++                self->direct_credit_blocked = 1;
++            } else if (!n) {
++                ++self->direct_read_eof;
++                self->direct_rx_eof = 1;
++            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
++                ++self->direct_read_blocked;
++                ++self->direct_read_eagain;
++            } else if (errno == EINTR) {
++                ++self->direct_read_blocked;
++                ++self->direct_read_eintr;
++                res = 1;
++            } else {
++                return -2;
++            }
++        }
++    } else if (!self->direct_rx_eof) {
+         iovc = hev_ring_buffer_writing (self->buffer, iov);
++        /* Under pressure, drain previously read bytes first. Limit both
++         * spans of a wrapped read, not only the first contiguous span. */
++        if (segments < SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS) {
++            size_t pending = self->buffer->rda_size;
++            size_t room = pending < budget ? budget - pending : 0;
++            int n = 0;
++            while (n < iovc && room) {
++                if (iov[n].iov_len > room)
++                    iov[n].iov_len = room;
++                room -= iov[n++].iov_len;
++            }
++            iovc = n;
++        }
+         if (iovc) {
+             ++self->direct_read_calls;
+             ssize_t s = readv (HEV_SOCKS5 (self)->fd, iov, iovc);
+@@ -119,7 +168,10 @@
+                 if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                     return -2;
+                 ++self->direct_read_blocked;
+-                if (errno == EINTR) ++self->direct_read_eintr;
++                if (errno == EINTR) {
++                    ++self->direct_read_eintr;
++                    res = 1; /* retry without waiting for another socket edge */
++                }
+                 else ++self->direct_read_eagain;
+             } else if (s == 0) {
+                 ++self->direct_read_eof;
+@@ -134,8 +186,6 @@
+     hev_task_mutex_lock (self->mutex);
+     /* Bound work by the negotiated MSS, including across ring wrap. Only
+      * the individual write is narrow; tcp_sndbuf would saturate at 64K-1. */
+-    const size_t mss = tcp_mss (self->pcb);
+-    size_t budget = 4U * mss;
+     if (budget > self->buffer->rda_size)
+         budget = self->buffer->rda_size;
+     if (budget > self->pcb->snd_buf)
+@@ -216,6 +266,12 @@
+     HevSocks5SessionTCP *self = arg;
+     (void)pcb;
+
++    HevTask *task = self->data.task;
++    if (task && task->diagnostic_enabled && task->state == HEV_TASK_WAITING) {
++        struct timespec now;
++        clock_gettime (CLOCK_MONOTONIC, &now);
++        self->direct_ack_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
++    }
+     hev_ring_buffer_read_release (self->buffer, len);
+     hev_task_diagnostic_origin (self->data.task, HEV_TASK_WAKE_ACK);
+     hev_task_wakeup (self->data.task);
+@@ -282,7 +338,11 @@
+ int hev_socks5_session_tcp_direct_send (HevSocks5SessionTCP *self)
+ { return tcp_splice_f (self); }
+ int hev_socks5_session_tcp_direct_receive (HevSocks5SessionTCP *self)
+-{ return tcp_splice_b (self); }
++{ return tcp_splice_b (self, SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS); }
++
++int hev_socks5_session_tcp_direct_receive_credit (HevSocks5SessionTCP *self,
++                                                   unsigned int segments)
++{ return tcp_splice_b (self, segments); }
+
+ void hev_socks5_session_tcp_direct_detach (HevSocks5SessionTCP *self)
+ {
+@@ -345,7 +405,7 @@
+         if (res_f >= 0)
+             res_f = tcp_splice_f (self);
+         if (res_b >= 0)
+-            res_b = tcp_splice_b (self);
++            res_b = tcp_splice_b (self, SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS);
+
+         if (res_f > 0 || res_b > 0)
+             type = HEV_TASK_YIELD;
+--- a/third-part/lwip/src/core/tcp.c
++++ b/third-part/lwip/src/core/tcp.c
+@@ -1538,6 +1538,7 @@
+       pcb->last_timer = hev_ctx->tcp_timer_count;
+       /* send delayed ACKs */
+       if (pcb->flags & TF_ACK_DELAY) {
++        ++hev_ctx->tcp_delayed_ack_expiries;
+         LWIP_DEBUGF(TCP_DEBUG, ("tcp_fasttmr: delayed ACK\n"));
+         tcp_ack_now(pcb);
+         hev_lwip_tcp_output(hev_ctx, pcb);
+--- a/third-part/lwip/src/core/tcp_in.c
++++ b/third-part/lwip/src/core/tcp_in.c
+@@ -1202,6 +1202,7 @@
+     if (TCP_SEQ_LT(pcb->snd_wl1, hev_in_seqno) ||
+         (pcb->snd_wl1 == hev_in_seqno && TCP_SEQ_LT(pcb->snd_wl2, hev_in_ackno)) ||
+         (pcb->snd_wl2 == hev_in_ackno && (u32_t)SND_WND_SCALE(pcb, hev_in_tcphdr->wnd) > pcb->snd_wnd)) {
++      if (pcb->snd_wnd && !hev_in_tcphdr->wnd) ++hev_ctx->tcp_zero_windows;
+       pcb->snd_wnd = SND_WND_SCALE(pcb, hev_in_tcphdr->wnd);
+       /* keep track of the biggest window announced by the remote host to calculate
+          the maximum segment size */
+@@ -1288,6 +1289,7 @@
+
+       /* Record how much data this ACK acks */
+       acked = (tcpwnd_size_t)(hev_in_ackno - pcb->lastack);
++      if (hev_ctx->tcp_flight) hev_ctx->tcp_flight(pcb, acked, 0);
+
+       /* Reset the fast retransmit variables. */
+       pcb->dupacks = 0;
+--- a/third-part/lwip/src/core/tcp_out.c
++++ b/third-part/lwip/src/core/tcp_out.c
+@@ -1252,6 +1252,7 @@
+ {
+   struct tcp_seg *seg, *useg;
+   u32_t wnd, snd_nxt;
++  u32_t fresh_budget = UINT32_MAX;
+   err_t err;
+   struct netif *netif;
+ #if TCP_CWND_DEBUG
+@@ -1371,6 +1372,21 @@
+       TCPH_SET_FLAG(seg->tcphdr, TCP_ACK);
+     }
+
++    /* An ACK/window update can flush old unsent data outside Direct.
++     * Pace new payload only. Leave retries and pure control segments to
++     * lwIP; never withhold an immediate ACK behind a gated data prefix. */
++    if (hev_ctx->tcp_data_budget && seg->len &&
++        !TCP_SEQ_LT(lwip_ntohl(seg->tcphdr->seqno), pcb->snd_nxt)) {
++      if (fresh_budget == UINT32_MAX)
++        fresh_budget = hev_ctx->tcp_data_budget(pcb);
++      if (!fresh_budget) {
++        hev_ctx->tcp_data_deferred(pcb);
++        if (pcb->flags & TF_ACK_NOW)
++          return tcp_send_empty_ack(pcb);
++        break;
++      }
++      --fresh_budget;
++    }
+     err = tcp_output_segment(hev_ctx, seg, pcb, netif);
+     if (err != ERR_OK) {
+       /* segment could not be sent, for whatever reason */
+@@ -1387,6 +1403,9 @@
+     }
+     snd_nxt = lwip_ntohl(seg->tcphdr->seqno) + TCP_TCPLEN(seg);
+     if (TCP_SEQ_LT(pcb->snd_nxt, snd_nxt)) {
++      u32_t payload_end = snd_nxt - !!(TCPH_FLAGS(seg->tcphdr) & TCP_FIN);
++      if (seg->len && TCP_SEQ_LT(pcb->snd_nxt, payload_end) && hev_ctx->tcp_flight)
++        hev_ctx->tcp_flight(pcb, payload_end - pcb->snd_nxt, 1);
+       pcb->snd_nxt = snd_nxt;
+     }
+     /* put segment on unacknowledged list if length > 0 */
+@@ -1711,6 +1730,7 @@
+   if (pcb->nrtx < 0xFF) {
+     ++pcb->nrtx;
+   }
++  ++hev_lwip_context_current()->tcp_rto_commits;
+   /* Do the actual retransmission */
+   tcp_output(pcb);
+ }
+@@ -1787,6 +1807,7 @@
+   /* Don't take any rtt measurements after retransmitting. */
+   pcb->rttest = 0;
+
++  ++hev_lwip_context_current()->tcp_rexmit_requeues;
+   /* Do the actual retransmission. */
+   MIB2_STATS_INC(mib2.tcpretranssegs);
+   /* No need to call tcp_output: we are always called from tcp_input()
+@@ -2267,6 +2288,8 @@
+   /* The byte may be acknowledged without the window being opened. */
+   snd_nxt = lwip_ntohl(seg->tcphdr->seqno) + 1;
+   if (TCP_SEQ_LT(pcb->snd_nxt, snd_nxt)) {
++    hev_lwip_context_t *ctx = hev_lwip_context_current();
++    if (!is_fin && ctx->tcp_flight) ctx->tcp_flight(pcb, 1, 1);
+     pcb->snd_nxt = snd_nxt;
+   }
+   tcp_output_fill_options(pcb, p, 0, 0);

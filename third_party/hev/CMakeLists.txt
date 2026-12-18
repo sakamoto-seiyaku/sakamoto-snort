@@ -54,6 +54,7 @@ target_link_libraries(sakamoto_hev_task PUBLIC Threads::Threads)
 set(HEV_LWIP "${HEV_SOURCE}/third-part/lwip/src")
 add_library(sakamoto_hev_lwip STATIC
   "${HEV_SOURCE}/sakamoto/hev-lwip-context.c"
+  "${HEV_SOURCE}/sakamoto/hev-lwip-chksum.c"
   "${HEV_LWIP}/core/init.c" "${HEV_LWIP}/core/def.c"
   "${HEV_LWIP}/core/inet_chksum.c" "${HEV_LWIP}/core/ip.c"
   "${HEV_LWIP}/core/mem.c" "${HEV_LWIP}/core/memp.c"
@@ -91,7 +92,7 @@ if(SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT)
     SAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT=1)
 endif()
 option(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT
-  "Use 65528-byte owner-local TCP sndbuf/ring with unchanged receive window" ON)
+  "Use wide owner-local TCP sndbuf/ring independently of receive credit" ON)
 if(SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT)
   target_compile_definitions(sakamoto_hev_lwip PUBLIC
     SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=1)
@@ -123,8 +124,43 @@ add_library(sakamoto_hev_session STATIC
 set_target_properties(sakamoto_hev_session PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(sakamoto_hev_session PRIVATE c_std_11)
 target_compile_definitions(sakamoto_hev_session PRIVATE SAKAMOTO_HEV_DIRECT_ONLY=1 _GNU_SOURCE)
+function(hev_tuning target setting default choices description)
+  set(key "SAKAMOTO_PRODUCT_VPN_${setting}")
+  set(${key} "${default}" CACHE STRING "${description}")
+  if(NOT "${${key}}" MATCHES "^(${choices})$")
+    message(FATAL_ERROR "${key} must match ${choices}")
+  endif()
+  target_compile_definitions(${target} PUBLIC "${key}=${${key}}")
+endfunction()
+
+set(tcp_window_default 262144)
+if(NOT SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT)
+  set(tcp_window_default 131072)
+endif()
+hev_tuning(sakamoto_hev_lwip TCP_WINDOW_BYTES ${tcp_window_default} "131072|262144"
+  "Wide TCP send buffer and Direct ring bytes")
+if(NOT SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT AND
+   NOT SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES STREQUAL "131072")
+  message(FATAL_ERROR "256 KiB requires SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=ON")
+endif()
+set(rcv_wnd_default 32768)
+set(commit_mss_default 4)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SAKAMOTO_PRODUCT_VPN_TUN_MTU STREQUAL "10000")
+  set(rcv_wnd_default 59640)
+  set(commit_mss_default 6)
+endif()
+hev_tuning(sakamoto_hev_lwip TCP_RCV_WND_BYTES ${rcv_wnd_default} "32768|59640|61440"
+  "Unscaled TCP receive credit, bounded by the Direct pbuf chain")
+hev_tuning(sakamoto_hev_session TCP_COMMIT_MSS ${commit_mss_default} "1|2|4|6|8"
+  "Maximum negotiated MSS per Direct receive round")
+hev_tuning(sakamoto_hev_session TCP_CREDIT_PACING 1 "0|1"
+  "Early return backpressure (0 selects MAX6)")
+hev_tuning(sakamoto_hev_task REACTOR_CADENCE 0 "0|1|4"
+  "External poll interval in quanta (0 selects adaptive)")
+hev_tuning(sakamoto_hev_session UDP_BATCH_SIZE 16 "16|32"
+  "Maximum datagrams per fast UDP syscall")
 option(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT
-  "Send bounded ready UDP datagrams in one owner-local syscall" OFF)
+  "Send bounded ready UDP datagrams in one owner-local syscall" ON)
 if(SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT)
   target_compile_definitions(sakamoto_hev_session PUBLIC
     SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=1)
@@ -138,11 +174,17 @@ endif()
 option(SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
   "Gate socket readiness by the owner-local TCP ring and pending writes" OFF)
 if(SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT)
-  target_compile_definitions(sakamoto_hev_task PUBLIC
-    SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=1)
   target_compile_definitions(sakamoto_hev_session PUBLIC
     SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=1)
 endif()
+# Match the artifact builders' wire values. Never publish a misspelled
+# -D value as a silently disabled arm of a comparison.
+foreach(experiment IN ITEMS UDP_BATCH TCP_PROGRESS TCP_BATCH TCP_BUFFER)
+  set(flag "SAKAMOTO_PRODUCT_VPN_${experiment}_EXPERIMENT")
+  if(NOT "${${flag}}" MATCHES "^(ON|OFF)$")
+    message(FATAL_ERROR "${flag} must be ON or OFF")
+  endif()
+endforeach()
 target_include_directories(sakamoto_hev_session PUBLIC
   "${HEV_SOURCE}/src" "${HEV_SOURCE}/src/core/src"
   "${HEV_SOURCE}/src/misc")
@@ -159,6 +201,31 @@ target_link_libraries(sakamoto_hev_owner PUBLIC sakamoto_hev_session
   "-Wl,--start-group" sakamoto_hev_memory sakamoto_hev_lwip "-Wl,--end-group")
 target_compile_options(sakamoto_hev_owner PRIVATE -Wall -Wextra -Werror
   -fvisibility=hidden)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR
+   ANDROID_ABI STREQUAL "arm64-v8a")
+  foreach(hev_target IN ITEMS sakamoto_hev_task sakamoto_hev_lwip
+      sakamoto_hev_memory sakamoto_hev_session sakamoto_hev_owner)
+    target_compile_options(${hev_target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:C>:-moutline-atomics>")
+    if(ANDROID AND SAKAMOTO_PRODUCT_ANDROID_THIN_LTO AND
+       CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+      target_compile_options(${hev_target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:C>:-flto=thin>")
+    endif()
+    if(ANDROID AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+      if(SAKAMOTO_PRODUCT_ANDROID_PGO_MODE STREQUAL "GENERATE")
+        target_compile_options(${hev_target} PRIVATE
+          "$<$<COMPILE_LANGUAGE:C>:-fprofile-generate=${SAKAMOTO_PRODUCT_ANDROID_PGO_DIR}>")
+      elseif(SAKAMOTO_PRODUCT_ANDROID_PGO_MODE STREQUAL "USE")
+        target_compile_options(${hev_target} PRIVATE
+          "$<$<COMPILE_LANGUAGE:C>:-fprofile-use=${SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA}>"
+          "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>"
+          "$<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>"
+          "$<$<COMPILE_LANGUAGE:C>:-Wno-backend-plugin>")
+      endif()
+    endif()
+  endforeach()
+endif()
 
 option(SAKAMOTO_HEV_TESTS "Build standalone real-dependency seam tests" OFF)
 if(SAKAMOTO_HEV_TESTS)
@@ -181,6 +248,8 @@ if(SAKAMOTO_HEV_TESTS)
     add_test(NAME sakamoto-hev-owner-${family}-udp-capacity-test COMMAND sh
       "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-capacity-test> ${family})
     set_tests_properties(sakamoto-hev-owner-${family}-udp-capacity-test PROPERTIES TIMEOUT 20)
+    add_test(NAME sakamoto-hev-owner-${family}-pressure-drain-test COMMAND sh
+      "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-capacity-test> ${family} pressure)
   endforeach()
   add_executable(sakamoto-hev-owner-local-tcp-progress-test "${SAKAMOTO_ROOT}/tests/host/hev_owner_local_tcp_progress_test.c")
   target_link_libraries(sakamoto-hev-owner-local-tcp-progress-test PRIVATE sakamoto_hev_owner)
@@ -210,12 +279,18 @@ if(SAKAMOTO_HEV_TESTS)
   target_link_libraries(sakamoto-hev-owner-tcp-test PRIVATE sakamoto_hev_owner)
   target_compile_definitions(sakamoto-hev-owner-tcp-test PRIVATE _GNU_SOURCE)
   target_compile_options(sakamoto-hev-owner-tcp-test PRIVATE -Wall -Wextra -Werror)
-  target_link_options(sakamoto-hev-owner-tcp-test PRIVATE -Wl,--gc-sections)
+  target_link_options(sakamoto-hev-owner-tcp-test PRIVATE -Wl,--gc-sections -Wl,--wrap=tcp_write)
   set(HEV_TCP_TEST_COMMAND sh "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-tcp-test>)
   add_test(NAME sakamoto-hev-owner-tcp4-test COMMAND ${HEV_TCP_TEST_COMMAND})
   add_test(NAME sakamoto-hev-owner-tcp6-test COMMAND ${HEV_TCP_TEST_COMMAND} ipv6)
   set_tests_properties(sakamoto-hev-owner-tcp4-test sakamoto-hev-owner-tcp6-test PROPERTIES TIMEOUT 30)
+  add_test(NAME sakamoto-hev-owner-tcp-progress-test COMMAND ${HEV_TCP_TEST_COMMAND} ipv4 progress)
+  set_tests_properties(sakamoto-hev-owner-tcp-progress-test PROPERTIES TIMEOUT 15)
   foreach(family IN ITEMS ipv4 ipv6)
+    if(SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING)
+      add_test(NAME sakamoto-hev-owner-${family}-credit-test COMMAND ${HEV_TCP_TEST_COMMAND} ${family} credit)
+      set_tests_properties(sakamoto-hev-owner-${family}-credit-test PROPERTIES TIMEOUT 10)
+    endif()
     foreach(mode IN ITEMS refusal unreachable reset remote-fin underlay hold-ack session-capacity pcb-capacity
                            socket-capacity packet-credit pbuf-capacity)
       add_test(NAME sakamoto-hev-owner-${family}-${mode}-test COMMAND ${HEV_TCP_TEST_COMMAND} ${family} ${mode})
@@ -254,10 +329,14 @@ if(SAKAMOTO_HEV_TESTS)
   add_executable(sakamoto-hev-owner-transport-test
     "${SAKAMOTO_ROOT}/tests/host/hev_owner_transport_test.c")
   target_link_libraries(sakamoto-hev-owner-transport-test PRIVATE sakamoto_hev_owner)
-  target_link_options(sakamoto-hev-owner-transport-test PRIVATE -Wl,--gc-sections)
+  target_link_options(sakamoto-hev-owner-transport-test PRIVATE -Wl,--gc-sections -Wl,--wrap=lwip_standard_chksum)
   target_compile_options(sakamoto-hev-owner-transport-test PRIVATE -Wall -Wextra -Werror)
-  add_test(NAME sakamoto-hev-owner-transport-test COMMAND sakamoto-hev-owner-transport-test)
+  add_test(NAME sakamoto-hev-owner-transport-test COMMAND sh
+    "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-transport-test>)
   set_tests_properties(sakamoto-hev-owner-transport-test PROPERTIES TIMEOUT 5)
+  add_test(NAME sakamoto-hev-owner-udp-gro-test COMMAND sh
+    "${SAKAMOTO_ROOT}/tests/host/run-hev-tcp-test.sh" $<TARGET_FILE:sakamoto-hev-owner-transport-test> gro)
+  add_test(NAME sakamoto-hev-lwip-chksum-test COMMAND sakamoto-hev-owner-transport-test chksum)
   add_executable(sakamoto-hev-owner-mdns-test
     "${SAKAMOTO_ROOT}/tests/host/hev_owner_mdns_test.c")
   target_link_libraries(sakamoto-hev-owner-mdns-test PRIVATE sakamoto_hev_owner)
@@ -286,7 +365,7 @@ if(SAKAMOTO_HEV_TESTS)
   set_tests_properties(sakamoto-hev-lwip-test PROPERTIES TIMEOUT 5)
   add_executable(sakamoto-hev-memory-test
     "${SAKAMOTO_ROOT}/tests/host/hev_owner_memory_test.c")
-  target_link_libraries(sakamoto-hev-memory-test PRIVATE sakamoto_hev_memory)
+  target_link_libraries(sakamoto-hev-memory-test PRIVATE sakamoto_hev_memory sakamoto_hev_session)
   target_compile_options(sakamoto-hev-memory-test PRIVATE -Wall -Wextra -Werror)
   add_test(NAME sakamoto-hev-memory-test COMMAND sakamoto-hev-memory-test)
   set_tests_properties(sakamoto-hev-memory-test PROPERTIES TIMEOUT 5)

@@ -117,8 +117,11 @@ function(product_register_platform_fixtures)
   endforeach()
 
   # Accept either a configured checkout or the standard local staging paths.
-  set(platform_stage "${CMAKE_SOURCE_DIR}/build-output/product-vpp-host-stage-s296/source")
-  set(platform_buffers "${CMAKE_SOURCE_DIR}/build-output/pinned-vpp-clean")
+  set(platform_stage "${CMAKE_SOURCE_DIR}/build-output/v3-vpp2610-host-stage/source")
+  if(NOT EXISTS "${platform_stage}/src/vlib/buffer.c")
+    set(platform_stage "${CMAKE_SOURCE_DIR}/build-output/product-vpp-host-stage-s296/source")
+  endif()
+  set(platform_buffers "${CMAKE_SOURCE_DIR}/build-output/pinned-vpp-2610-clean")
   if(NOT EXISTS "${platform_buffers}/src/vlib/buffer.c"
       OR NOT EXISTS "${platform_buffers}/src/vlib/buffer.h"
       OR NOT EXISTS "${platform_buffers}/src/vlib/buffer_funcs.h")
@@ -171,7 +174,10 @@ function(product_register_platform_fixtures)
 
   set(platform_android "$ENV{ANDROID_VPP_SOURCE_DIR}")
   if(NOT platform_android)
-    set(platform_android "${CMAKE_SOURCE_DIR}/build-output/android-vpp-runtime/source-git/vpp")
+    set(platform_android "${CMAKE_SOURCE_DIR}/build-output/v3-vpp2610-android-stage/source")
+    if(NOT EXISTS "${platform_android}/src/vlib/file.c")
+      set(platform_android "${CMAKE_SOURCE_DIR}/build-output/android-vpp-runtime/source-git/vpp")
+    endif()
   endif()
   platform_path(SAKAMOTO_ANDROID_VPP_SOURCE_DIR "${platform_android}" "Android-patched VPP source")
   set(android_vlib "${SAKAMOTO_ANDROID_VPP_SOURCE_DIR}/src/vlib")
@@ -179,15 +185,17 @@ function(product_register_platform_fixtures)
     file(STRINGS "${android_vlib}/file.c" android_notify REGEX "^vlib_worker_wake_ack " LIMIT_COUNT 1)
   endif()
   if(android_notify)
-    foreach(variant IN ITEMS worker-notify worker-sleep-gate)
-      string(REPLACE "-" "_" script "${variant}")
-      platform_generate(vpp-${variant} vpp_${script} "${android_vlib}/file.c")
-      file(GENERATE OUTPUT "${platform_gen}/vpp-${variant}.inputs" CONTENT "${android_vlib}/file.c\n")
-    endforeach()
+    platform_generate(vpp-worker-notify vpp_worker_notify "${android_vlib}/file.c")
+    file(GENERATE OUTPUT "${platform_gen}/vpp-worker-notify.inputs" CONTENT "${android_vlib}/file.c\n")
     platform_fixture(vpp-worker-notify QUALIFICATION SOURCES "${platform_gen}/vpp-worker-notify.c"
       COMPILE_OPTIONS ${platform_gnu11} -pthread LINK_OPTIONS -pthread)
-    platform_fixture(vpp-worker-sleep-gate QUALIFICATION SOURCES "${platform_gen}/vpp-worker-sleep-gate.c"
-      COMPILE_OPTIONS ${platform_gnu11})
+    if(EXISTS "${android_vlib}/handoff.c")
+      platform_generate(vpp-worker-sleep-gate vpp_worker_sleep_gate "${android_vlib}/file.c"
+        DEPENDS "${android_vlib}/handoff.c")
+      file(GENERATE OUTPUT "${platform_gen}/vpp-worker-sleep-gate.inputs" CONTENT "${android_vlib}/file.c\n")
+      platform_fixture(vpp-worker-sleep-gate QUALIFICATION SOURCES "${platform_gen}/vpp-worker-sleep-gate.c"
+        COMPILE_OPTIONS ${platform_gnu11})
+    endif()
     if(EXISTS "${android_vlib}/threads.c")
       platform_generate(vpp-initial-barrier vpp_initial_barrier "${android_vlib}/threads.c"
         DEPENDS "${android_vlib}/file.c")

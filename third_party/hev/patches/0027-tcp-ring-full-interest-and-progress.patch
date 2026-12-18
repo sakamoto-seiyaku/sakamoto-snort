@@ -1,0 +1,183 @@
+--- a/src/hev-socks5-session-tcp.h
++++ b/src/hev-socks5-session-tcp.h
+@@ -37,8 +37,10 @@
+     HevRingBuffer *buffer;
+     int pcb_eof;
+     int direct, direct_tx_eof, direct_rx_eof, direct_fin_sent;
+     int direct_write_error, direct_credit_blocked;
++    unsigned int direct_events;
++    int direct_peeked;
+     unsigned int direct_deferred_bytes;
+     uint64_t direct_sent_bytes, direct_received_bytes, direct_ack_ns;
+     /* Last Direct receive round, consumed by the owner before the next call. */
+     unsigned int direct_read_calls, direct_read_blocked, direct_commits;
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -7,8 +7,9 @@
+  ============================================================================
+  */
+
+ #include <errno.h>
++#include <poll.h>
+ #include <time.h>
+ #include <string.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+@@ -29,8 +30,9 @@
+ #include "hev-socks5-tunnel.h"
+
+ #include "hev-socks5-session-tcp.h"
+ #include "kern/task/hev-task-private.h"
++#include "hev-lwip-context.h"
+
+ #ifndef SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS
+ #define SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS 4
+ #endif
+@@ -103,8 +105,42 @@
+     return res;
+ }
+
+ static int
++tcp_read_full (const HevSocks5SessionTCP *self)
++{
++    return !self->pcb->snd_buf ||
++           self->buffer->use_size == self->buffer->max_size;
++}
++
++#ifndef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
++/* The experiment has its own mask cache in the owner. In the default arm
++ * only suspend a blocked reader. Drain queued data on ACK/credit directly;
++ * don't toggle epoll on every refill of a busy stream. A MOD with POLLOUT
++ * on an idle writable socket would itself generate a spurious wake. */
++static int
++tcp_read_interest (HevSocks5SessionTCP *self, int progress)
++{
++    unsigned int events = POLLERR | (self->queue ? POLLOUT : 0);
++    int blocked = tcp_read_full (self) ||
++                  (self->direct_credit_blocked &&
++                   (self->direct_peeked || self->buffer->rda_size));
++    /* Zero means the initial owner registration has never been changed. */
++    if (!blocked && !self->direct_events)
++        return 0;
++    if (!blocked && ((self->direct_events & POLLIN) || !progress ||
++                     self->direct_read_eagain))
++        events |= POLLIN;
++    if (events == self->direct_events)
++        return 0;
++    if (hev_task_mod_fd (self->data.task, HEV_SOCKS5 (self)->fd, events))
++        return -1;
++    self->direct_events = events;
++    return 0;
++}
++#endif
++
++static int
+ tcp_splice_b (HevSocks5SessionTCP *self, unsigned int segments)
+ {
+     /* Keep HEV's receive ring and lwIP no-copy tcp_write lifetime: ring bytes
+      * become writable only when tcp_sent releases their acknowledged range.
+@@ -120,18 +156,23 @@
+     const size_t mss = tcp_mss (self->pcb);
+     size_t budget = segments * mss;
+     self->direct_credit_blocked = 0;
+     if (!segments) {
+-        /* Do not consume payload without return headroom. A FIN-only edge
+-         * must still drive shutdown, and an empty socket needs no timer. */
+-        if (self->buffer->rda_size) {
+-            self->direct_credit_blocked = 1;
+-        } else if (!self->direct_rx_eof) {
++        /* A full, committed ring needs an ACK, not a FIFO slot
++         * or a 4 ms credit probe. Still run tcp_output below: a sendable
++         * unsent prefix can independently report real credit pressure. */
++        if (self->buffer->rda_size || self->direct_peeked) {
++            self->direct_credit_blocked = self->pcb->snd_buf != 0;
++        } else if (!self->direct_rx_eof && !tcp_read_full (self)) {
++            /* Distinguish payload from FIN/empty without consuming it. */
+             unsigned char byte;
+             ssize_t n = recv (HEV_SOCKS5 (self)->fd, &byte, 1,
+                               MSG_PEEK | MSG_DONTWAIT);
+             ++self->direct_read_calls;
+             if (n > 0) {
++                /* Direct is the sole reader. Retain the peek across upload
++                 * wakes and stale hints until the next real read. */
++                self->direct_peeked = 1;
+                 self->direct_credit_blocked = 1;
+             } else if (!n) {
+                 ++self->direct_read_eof;
+                 self->direct_rx_eof = 1;
+@@ -145,9 +186,9 @@
+             } else {
+                 return -2;
+             }
+         }
+-    } else if (!self->direct_rx_eof) {
++    } else if (!self->direct_rx_eof && !tcp_read_full (self)) {
+         iovc = hev_ring_buffer_writing (self->buffer, iov);
+         /* Under pressure, drain previously read bytes first. Limit both
+          * spans of a wrapped read, not only the first contiguous span. */
+         if (segments < SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS) {
+@@ -161,8 +202,9 @@
+             }
+             iovc = n;
+         }
+         if (iovc) {
++            self->direct_peeked = 0;
+             ++self->direct_read_calls;
+             ssize_t s = readv (HEV_SOCKS5 (self)->fd, iov, iovc);
+             if (s < 0) {
+                 if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+@@ -233,8 +275,12 @@
+     }
+     hev_task_mutex_unlock (self->mutex);
+     if (res == -2)
+         return res;
++#ifndef SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT
++    if (self->direct && self->data.task && tcp_read_interest (self, res > 0))
++        return -2;
++#endif
+     return self->direct_fin_sent ? -1 : res;
+ }
+
+ static err_t
+@@ -263,17 +309,38 @@
+ static err_t
+ tcp_sent_handler (void *arg, struct tcp_pcb *pcb, u16_t len)
+ {
+     HevSocks5SessionTCP *self = arg;
+-    (void)pcb;
+-
+     HevTask *task = self->data.task;
++    int full = self->buffer->use_size == self->buffer->max_size;
++    hev_ring_buffer_read_release (self->buffer, len);
++
++    if (self->direct && task && task->state == HEV_TASK_WAITING &&
++        !self->queue && !self->pcb_eof && !self->direct_rx_eof &&
++        !self->direct_write_blocked) {
++        /* Do not lose FIFO position to a pure ACK that cannot buy a
++         * single segment. The existing credit notification and fallback
++         * timer stay armed; input/FIN still have their own recv wake. */
++        if (self->direct_credit_blocked &&
++            (self->direct_peeked || self->buffer->rda_size)) {
++            hev_lwip_context_t *ctx = hev_lwip_context_current ();
++            if (ctx->tcp_data_budget && !ctx->tcp_data_budget (pcb))
++                return ERR_OK;
++        }
++        /* Coalesce at most the first small release of a saturated ring.
++         * Never wait for another ACK on a short tail, pending work or a
++         * restricted flight. The next ACK sees a non-full ring. */
++        size_t refill = LWIP_MIN (2U * tcp_mss (pcb), self->buffer->max_size / 4);
++        if (full && len < refill && !self->buffer->rda_size &&
++            !pcb->unsent && pcb->unacked && pcb->snd_nxt - pcb->lastack >= refill)
++            return ERR_OK;
++    }
++
+     if (task && task->diagnostic_enabled && task->state == HEV_TASK_WAITING) {
+         struct timespec now;
+         clock_gettime (CLOCK_MONOTONIC, &now);
+         self->direct_ack_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
+     }
+-    hev_ring_buffer_read_release (self->buffer, len);
+     hev_task_diagnostic_origin (self->data.task, HEV_TASK_WAKE_ACK);
+     hev_task_wakeup (self->data.task);
+
+     return ERR_OK;

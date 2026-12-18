@@ -1,0 +1,42 @@
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -11,6 +11,7 @@
+ #include <poll.h>
+ #include <time.h>
+ #include <string.h>
++#include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+ 
+@@ -382,11 +383,16 @@
+         hev_free (self);
+         return NULL;
+     }
+-    self->buffer = hev_malloc (sizeof (*self->buffer) + buffer_bytes);
+-    if (!self->buffer) {
++    /* Map Direct rings directly so closing a connection returns pages to the
++     * OS immediately instead of retaining 131-256 KiB buffers in heap caches. */
++    void *ring_mem = mmap (NULL, sizeof (*self->buffer) + buffer_bytes,
++                           PROT_READ | PROT_WRITE,
++                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (ring_mem == MAP_FAILED) {
+         hev_free (self);
+         return NULL;
+     }
++    self->buffer = ring_mem;
+     /* Only write_finish publishes payload. Do not fault in unused ring pages. */
+     *self->buffer = (HevRingBuffer){ .max_size = buffer_bytes };
+     self->direct = 1;
+@@ -574,8 +580,10 @@
+         pbuf_free (self->queue);
+     hev_task_mutex_unlock (self->mutex);
+ 
+-    if (self->direct)
+-        hev_free (self->buffer);
++    if (self->direct && self->buffer) {
++        munmap (self->buffer, sizeof (*self->buffer) + self->buffer->max_size);
++        self->buffer = NULL;
++    }
+     HEV_SOCKS5_CLIENT_TCP_TYPE->destruct (base);
+ }
+ 

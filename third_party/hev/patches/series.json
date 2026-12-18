@@ -87,5 +87,158 @@
     "file": "0018-direct-mdns-datagrams.patch",
     "purpose": "Keep mDNS on the authorized original multicast network using the existing bounded Direct UDP queue/session, preserving actual peer source and ordinary packet policy",
     "regression": "tests/host/hev_owner_mdns_test.c; tests/device/s321-dns-routing-semantics.py"
+  },
+  {
+    "file": "0019-owner-transport-lifecycle.patch",
+    "purpose": "Owner-indexed TCP demultiplexing through the existing guard, inner state transitions and FIN-only credit accounting; aggregate first-wake attribution and reuse synchronous input context",
+    "regression": "tests/host/hev_owner_tcp_test.c"
+  },
+  {
+    "file": "0020-bounded-fin-retry.patch",
+    "purpose": "Schedule detached LAST_ACK standalone FIN retries before RTO prepare, bypass null polling and drain a fair owner budget after active timers without delaying protocol expiry",
+    "regression": "tests/host/hev_owner_tcp_test.c"
+  },
+  {
+    "file": "0021-wide-tcp-send-window.patch",
+    "sha256": "aac691cdcbbd48174078a1b6fca8d422bbf0f3466d40ade5d727707fd4fd20a3",
+    "purpose": "Allow bounded wide Direct rings without zeroing payload, using full sender credit and u16 writes",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0022-bounded-tcp-drain.patch",
+    "sha256": "ac989295a75f8fe720b7a2c416460536cbf9104a5d51508f0c8bdaa512e83283",
+    "purpose": "Drain up to four negotiated MSS per Direct turn with no-copy ACK ownership and pending-output retries",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c"
+  },
+  {
+    "file": "0023-owner-context-hotpath.patch",
+    "sha256": "3c89c471c70b3d9161bead796974fc94219155e8c939a649167026baf779bb7d",
+    "purpose": "Pass the bound lwIP owner through TCP input and output and reuse it across PCB timer scans",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_lwip_state_audit.py"
+  },
+  {
+    "file": "0024-external-reactor-budget.patch",
+    "sha256": "201061b3129d39ca5bc0b8794a83435ed0de4f690e288257236e3b05e60816f5",
+    "purpose": "Poll external I/O every four runnable quanta with immediate full-batch, timer and exit checks",
+    "regression": "tests/host/hev_owner_scheduler_test.c"
+  },
+  {
+    "file": "0025-credit-aware-tcp-progress.patch",
+    "sha256": "8a9e98732518a7e6904acc02f266c2d7d45a86fa76fad465b2057711e9e1a9ed",
+    "purpose": "Bound Direct reads and commits by return headroom, pace window-reopened payload without gating control, and observe TCP flight, ACK and retransmission progress",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_lwip_state_audit.py"
+  },
+  {
+    "file": "0026-sparse-reactor-cadence.patch",
+    "sha256": "eca89d9142aaf96382aaaf5d162965516f82dd8732a580a0a2a7319be5204214",
+    "purpose": "Observe first wakes independently of socket interest and amortize external reactor polls only with sustained runnable backlog",
+    "regression": "tests/host/hev_owner_scheduler_test.c; tests/host/hev_owner_transport_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0027-tcp-ring-full-interest-and-progress.patch",
+    "sha256": "f7ab4b5fd3252623d4f89a21e74cde767c3fe91e59018914d632a908faa98500",
+    "purpose": "Suppress saturated ring/sndbuf socket read interest by default, coalesce tiny initial ACK refill on saturated ring, and keep credit waiters in FIFO order",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0028-direct-tcp-readiness.patch",
+    "sha256": "2924984a4320297bc409e6f5c9f73bc3fbc242daae3c91dafc088ab08ef43102",
+    "purpose": "Latch reactor edges even on runnable tasks and skip drained Direct reads without suppressing lwIP commits, credit or FIN",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0029-direct-udp-output.patch",
+    "sha256": "594cbc8d82505639f27611b630c7d38b3cdd63c124c50d37dcf7079885477fba",
+    "purpose": "Share the exact Direct per-datagram lwIP return path between scalar receive and connected UDP GRO",
+    "regression": "tests/host/hev_owner_transport_test.c; tests/host/hev_direct_receive_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0030-direct-multi-mss.patch",
+    "sha256": "d55e671f606de2e113e10e4fb8c5eddf50af0436067a3509a36b3bfdabb488b7",
+    "purpose": "Submit contiguous no-copy Direct spans within the current credit budget, retrying at one MSS on memory pressure",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0031-ack-reactor.patch",
+    "sha256": "d5daadc1979df4e4e54919389ad48a41207e40f2c794fb1a342c60ccc82ede3e",
+    "purpose": "Allow bounded single-runnable Direct progress between mandatory idle, timer and edge-drain polls",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0032-detached-fin-timers.patch",
+    "sha256": "7640cbe668d2cd4cec9867ba9afef3021c73226a5e66500e8ed717fd08fec32e",
+    "purpose": "Return only due standalone LAST_ACK PCBs to the normal lwIP slow timer and unlink dormant FINs during its existing pass",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0033-reactor-ready-hint.patch",
+    "sha256": "c9272db7c08fa290647e176d3a471f155ddfa405752a00c78b02491a6a4c6342",
+    "purpose": "Skip redundant zero-timeout reactor epoll_wait calls when the external VPP reactor poll reported no ready socket events",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0034-direct-push-boundary.patch",
+    "sha256": "38a119729589edeaaa891bb258185140c67abbafc47b197d66a993d1132016b1",
+    "purpose": "Offer a final TCP push per ready Direct drain for negotiated Linux VNET sessions",
+    "regression": "tests/benchmark/linux_tun_vnet_gate.py; tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0035-reopen-receive-window.patch",
+    "sha256": "9ff0d35e257fdd65a8c1704133ebc78650df93ea4aee494be0711da86f78ff2c",
+    "purpose": "Reopen a closed enlarged TCP receive window on the first returned byte",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_lwip_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0036-direct-tcp-ring-mmap.patch",
+    "sha256": "0dec232bc5da69ef7fb4db559602ecda72813b70ef20d42ddc840f4e8a189229",
+    "purpose": "Allocate Direct TCP rings with anonymous mmap and munmap on destruct so closed 131-256 KiB rings return pages immediately instead of staying in heap caches",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0037-task-stack-pool.patch",
+    "sha256": "b638f10ced51c2b609cb48dcf241e991ef55b5d9aeb65c5bc677b0ac7884e981",
+    "purpose": "Cache freed mmap coroutine stacks per HevTaskSystemContext with PROT_NONE guard page preserved across reuse and drain on idle/fini",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0038-direct-tcp-ring-pool.patch",
+    "sha256": "61b551087b68223817c4c73a3e3fb9a23955b98220f67cb083b6f42f2076dd9e",
+    "purpose": "Route Direct TCP ring mmap/munmap through the per-owner hev_lwip_context ring pool to avoid per-connection VMA churn and TLB shootdowns",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_owner_memory_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0039-tcp-short-read-eof-coalesce.patch",
+    "sha256": "513edd9a0d4467d40055f2194816f85ee273bb3b11827ec5919641af8f0e50fd",
+    "purpose": "Probe once after a sub-MSS short Direct TCP read to coalesce immediate EOF/EAGAIN in the same coroutine round without an idle continue yield",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0040-tcp-ack-idle-wake-skip.patch",
+    "sha256": "9ed9d6f985bb515c557f37196ef71256c45ddeb7a27eac89c7ad75f0a609d529",
+    "purpose": "Skip waking a waiting Direct TCP task on pure ACK when POLLIN is still armed, ring has no uncommitted bytes, no credit/peek wait is active, and upstream already hit EAGAIN",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0041-lwip-tcp-zero-copy-pbuf.patch",
+    "sha256": "b8f28b214c4e01c65b301f6d6e9c9faa4f0711c4b38a4a16d5657a9607d30688",
+    "purpose": "Add TF_SEG_ZERO_COPY, tcp_write_custom_pbuf, external busy-buffer guard, and exact ZC ACK accounting for Direct TCP zero-copy VPP buffers",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0042-hev-tcp-direct-zerocopy.patch",
+    "sha256": "a5be28185cde49528007473c75c0efba443ddefc90d3fbfe0f0d21f66c821370",
+    "purpose": "Route Direct TCP bulk reads through owner-provided zero-copy VPP return buffers with budget-bounded lossless ring fallback and skip zero-length header pbufs on sendmsg",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
+  },
+  {
+    "file": "0043-hev-task-io-wake-mask.patch",
+    "sha256": "45ed109a93d877197f7bedfc532e4f8220dec68aec7883fb370f1da7a3af1919",
+    "purpose": "Suppress spurious POLLOUT-only epoll wakeups on parked Direct TCP tasks with empty upload queues"
+  },
+  {
+    "file": "0044-hev-task-tls-fast-context.patch",
+    "sha256": "d2d928bcd3aa3412ce2690a1395d77d780fb49378047bd977cc956b24a7c21ac",
+    "purpose": "Replace pthread_once/pthread_getspecific in hev-task-system and hev-memory-allocator with standard _Thread_local (TLSDESC, zero DF_STATIC_TLS)",
+    "regression": "tests/host/hev_owner_tcp_test.c; tests/host/hev_stage_cache_test.py"
   }
 ]

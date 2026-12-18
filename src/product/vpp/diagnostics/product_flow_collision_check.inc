@@ -195,7 +195,7 @@ product_flow_check_cli (vlib_main_t *vm, unformat_input_t *input,
     }
   if (!product_flow_check.initialized)
     {
-      product_flow_check.queue = vlib_frame_queue_main_init (product_flow_collision_check_node.index, 8);
+      product_flow_check.queue = product_handoff_alloc (product_flow_collision_check_node.index, 8);
       product_flow_check.initialized = 1;
     }
   for (u32 i = 0; i < PRODUCT_FLOW_CHECK_WORKERS; i++)

@@ -41,10 +41,11 @@ prefix = r"""
 #include "runtime/flow/product_flow_entry.h"
 #include "sakamoto_product_observation.h"
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct {unsigned thread_index;} vlib_main_t;
-typedef struct {u32 current_length;u8 bytes[4096];} vlib_buffer_t;
+typedef struct {u32 current_length;u8 pre_data[128], bytes[4096];} vlib_buffer_t;
 static vlib_buffer_t buffer;
 static u64 clock_us=100;
 static unsigned flow_present, flow_observations, retire_during_flow;
@@ -63,6 +64,7 @@ typedef struct {
  product_dns_owner_status_t dns[2];
  product_dns_owner_t dns_requests[2];
  product_dns_tcp_owner_t dns_tcp[2];
+ product_dns_tcp_deferred_scratch_t *dns_tcp_deferred[2];
  product_flow_runtime_t *flow_pools[2];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
@@ -74,8 +76,24 @@ typedef struct {
  bank_t *bank;
  struct {u64 generation,revision,snapshot_hash;} identity;
  unsigned trace;
+ const void *skimg2;
  product_dns_assoc_admission_t assoc;
 } product_policy_snapshot_t;
+static uint32_t product_skimg2_scope_count(const void *h) { (void)h; return 0; }
+static int product_skimg2_rule_name(const void *h, uint32_t idx, const char **name, uint16_t *len) {
+ (void)h; (void)idx; (void)name; (void)len; return 0;
+}
+static product_l4_policy_status_t product_packet_graph_dns_tcp_skimg2_match(
+ void *opaque, const product_l4_policy_packet_t *packet,
+ const product_dns_response_t *facts, uint8_t stage,
+ product_l4_policy_position_t position, product_l4_policy_match_result_t *match) {
+ (void)opaque;(void)packet;(void)facts;(void)stage;(void)position;(void)match;assert(0);
+ return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
+}
+static int product_packet_graph_dns_tcp_skimg2_is_domain_drop(
+ void *opaque, const product_l4_policy_match_result_t *match) {
+ (void)opaque;(void)match;assert(0);return 0;
+}
 typedef struct {
  u64 generation,revision,snapshot_hash,rule_id;
  u32 rule_index,reason_id;
@@ -97,6 +115,7 @@ static void product_packet_graph_dns_associate(vlib_main_t *vm,const product_pac
 static double vlib_time_now(vlib_main_t *v) {assert(v==&vm);return (double)clock_us/1000000.0;}
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *v,u32 index) {assert(v==&vm && index==3);return &buffer;}
 static void *vlib_buffer_get_current(vlib_buffer_t *b) {return b->bytes;}
+#include "vpp/product_packet_view.h"
 static struct {u64 revision;} network={5};
 static __typeof__(network) *product_network_snapshot_current(void) {return &network;}
 /* Original TCP fixture has no proxy owner; full Root work accounting is
@@ -120,7 +139,10 @@ static void product_packet_graph_flow_observe(vlib_main_t *v,u32 index,product_p
    product_dns_tcp_end(&product_packet_graph_main.dns_tcp[0],77,entry.incarnation);
    ++entry.incarnation;retire_during_flow=0;
  }
- entry.lpi.protocols=fresh_protocols;entry.lpi.available=!!fresh_protocols;
+ entry.recog = NULL;
+ static product_flow_recog_t entry_recog;
+ entry.recog = &entry_recog;
+ entry_recog.lpi.protocols=fresh_protocols;entry_recog.lpi.available=!!fresh_protocols;
  out->entry=&entry;out->slot=3;
  out->tracker.facts.state=PRODUCT_CT_ESTABLISHED;
  out->tracker.facts.direction=lease->platform.direction==3?PRODUCT_FLOW_DIRECTION_ORIG:PRODUCT_FLOW_DIRECTION_REPLY;
@@ -632,6 +654,194 @@ static void every_coalesced_malformed_frame_keeps_its_own_normal_identity(void)
     assert(context.complete==(int)mixed && flow_observations==(deny?0:1));
    }
 }
+static product_l4_policy_status_t test_scoped_custom_match(
+ void *ctx,const product_l4_policy_packet_t *packet,const product_dns_response_t *facts,
+ uint8_t stage,product_l4_policy_position_t position,product_l4_policy_match_result_t *match)
+{
+ (void)ctx;(void)packet;(void)facts;(void)stage;(void)position;
+ memset(match,0,sizeof(*match));
+ match->evaluation=PRODUCT_L4_POLICY_EVALUATION_MATCH;
+ match->rule_id=777; match->action=PRODUCT_L4_POLICY_ACTION_ALLOW;
+ match->actual_action=PRODUCT_L4_POLICY_ACTION_ALLOW;
+ match->stage_verdict=PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+ match->skimg2_scope_id=42;
+ return PRODUCT_L4_POLICY_STATUS_OK;
+}
+typedef struct {
+ unsigned calls;
+ product_dns_tcp_event_t events[8];
+ product_dns_tcp_event_t last;
+} scope_retransmit_obs_t;
+static void scope_retransmit_observer(void *ctx,const product_dns_tcp_event_t *ev)
+{
+ scope_retransmit_obs_t *o=ctx;
+ if (o->calls < 8) o->events[o->calls]=*ev;
+ o->calls++;
+ o->last=*ev;
+}
+static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation(void)
+{
+ reset(4);
+ flow_present=1; entry.incarnation=88;
+ product_dns_context_t dns={.domains_available=1,.domains=bank.domains,.caller=PRODUCT_DNS_CALLER_PLATFORM_APP};
+ product_packet_graph_l4_packet_projection(&lease,&dns.packet);
+ product_dns_identity_t id={.generation=77,.network_revision=5,.now_us=100,.profile=1,.incarnation=88};
+ product_dns_tcp_owner_t *tcp_owner=&product_packet_graph_main.dns_tcp[0];
+ product_dns_owner_t *req_owner=&product_packet_graph_main.dns_requests[0];
+ /* 1) SYN anchors sequence 1000 -> base=1001 */
+ product_dns_tcp_input_t syn={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
+  .sequence=1000,.flags=2,.token=101,.defer_remember=1};
+ scope_retransmit_obs_t obs={0};
+ product_dns_tcp_process(tcp_owner,req_owner,&syn,scope_retransmit_observer,&obs);
+ product_dns_tcp_txn_commit(tcp_owner);
+ assert(obs.calls==0);
+ /* 2) Sol P1-1: Coalesced TWO frames (frame1 + frame2) in ONE TCP segment with defer_remember=1:
+  *    - Both frames emit scope_id=42 & needs_remember=1, req_owner->active == 0!
+  *    - Owner budget tracks lazy txn allocation cleanly (< PRODUCT_DNS_WORK_BYTES).
+  *    - Simulate SCOPE rejection via product_dns_tcp_txn_rollback() -> rolls back BOTH frames & counters! */
+ static const uint8_t frame2[]={0,28,0x56,0x78,1,0,0,1,0,0,0,0,0,0,
+  6,'s','e','c','o','n','d',3,'c','o','m',0,0,1,0,1};
+ uint8_t two_frames[sizeof(frame)+sizeof(frame2)];
+ memcpy(two_frames, frame, sizeof(frame));
+ memcpy(two_frames + sizeof(frame), frame2, sizeof(frame2));
+ product_dns_tcp_input_t qin={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
+  .bytes=two_frames,.copied=sizeof(two_frames),.length=sizeof(two_frames),.sequence=1001,.flags=0x18,.token=101,
+  .custom_match=test_scoped_custom_match,.defer_remember=1};
+ product_dns_tcp_process(tcp_owner,req_owner,&qin,scope_retransmit_observer,&obs);
+ assert(obs.calls==2 && obs.events[0].match.skimg2_scope_id==42 && obs.events[1].match.skimg2_scope_id==42);
+ assert(obs.events[0].needs_remember==1 && obs.events[1].needs_remember==1);
+ assert(product_dns_owner_active(req_owner,100)==0);
+ assert(tcp_owner->allocated_bytes > 0 && tcp_owner->allocated_bytes <= PRODUCT_DNS_WORK_BYTES);
+ /* Roll back the rejected coalesced segment! */
+ product_dns_tcp_txn_rollback(tcp_owner);
+ assert(tcp_owner->messages == 0);
+ /* 3) Split/partial retransmission of frame 1 first (half bytes, then rest of frame 1) + frame 2:
+  *    MUST NOT drop frame 1 or frame 2 to OLD_BYTES; BOTH MUST replay scope_id=42! */
+ size_t split_pt = sizeof(frame) / 2;
+ memset(&obs,0,sizeof(obs));
+ product_dns_tcp_input_t part1 = qin;
+ part1.bytes = two_frames; part1.copied = split_pt; part1.length = split_pt; part1.sequence = 1001;
+ product_dns_tcp_process(tcp_owner,req_owner,&part1,scope_retransmit_observer,&obs);
+ assert(obs.calls==1 && obs.events[0].facts.question.coverage==PRODUCT_DNS_TCP_PENDING); /* incomplete frame 1 buffered cleanly */
+ product_dns_tcp_txn_commit(tcp_owner);
+
+ memset(&obs,0,sizeof(obs));
+ product_dns_tcp_input_t part2 = qin;
+ part2.bytes = two_frames + split_pt;
+ part2.copied = sizeof(two_frames) - split_pt;
+ part2.length = sizeof(two_frames) - split_pt;
+ part2.sequence = 1001 + (uint32_t)split_pt;
+ product_dns_tcp_process(tcp_owner,req_owner,&part2,scope_retransmit_observer,&obs);
+ assert(obs.calls==2 && obs.events[0].match.skimg2_scope_id==42 && obs.events[1].match.skimg2_scope_id==42);
+ assert(obs.events[0].facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
+ assert(obs.events[1].facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE);
+ /* 4) Now SCOPE admits the split retransmission: commit txn + commit remember -> responses correlate! */
+ product_dns_tcp_txn_commit(tcp_owner);
+ product_dns_policy_identity_t pol={77,3,123,777};
+ for (unsigned k = 0; k < 2; ++k) {
+  product_dns_correlation_t corr=product_dns_remember(req_owner,&obs.events[k].facts.question,&id,101,&pol);
+  assert(corr==PRODUCT_DNS_CORRELATED);
+  product_dns_tcp_record_correlation(tcp_owner,77,88,obs.events[k].message_sequence,corr);
+ }
+ assert(product_dns_owner_active(req_owner,100)==2);
+ /* 5) Sol New P1-A + P2-1: Reverse-order replies for coalesced queries sharing token=101!
+  *    Reply for Q2 (second.com, id=0x5678) arrives FIRST -> committing it MUST mark ONLY Q2
+  *    as replied and MUST leave Q1 (example.com, id=0x1234) unreplied so Q1's later reply matches! */
+ static const uint8_t resp2_wire[]={0x56,0x78,0x81,0x80,0,1,0,1,0,0,0,0,
+  6,'s','e','c','o','n','d',3,'c','o','m',0,0,1,0,1,
+  0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,198,51,100,10};
+ static const uint8_t resp1_wire[]={0x12,0x34,0x81,0x80,0,1,0,1,0,0,0,0,
+  7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1,
+  0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,198,51,100,9};
+ product_dns_context_t rctx=dns;
+ rctx.packet.direction=1; rctx.packet.source_port=53; rctx.packet.destination_port=40000;
+ memcpy(rctx.packet.source_address,dns.packet.destination_address,16);
+ memcpy(rctx.packet.destination_address,dns.packet.source_address,16);
+ product_dns_response_t resp2, resp1;
+ product_dns_inspect_response_ex(resp2_wire,sizeof(resp2_wire),&rctx,&id,req_owner,&resp2,0);
+ assert(resp2.correlation==PRODUCT_DNS_CORRELATED && resp2.reply_commit==PRODUCT_DNS_REPLY_COMMIT_MATCHED);
+ assert(resp2.matched_request_seq!=0 && resp2.matched_request_slot<PRODUCT_DNS_REQUESTS);
+ assert(req_owner->matched==0 && req_owner->unmatched==0);
+ product_dns_commit_response_reply(req_owner,77,&resp2);
+ assert(req_owner->matched==1 && req_owner->unmatched==0 && resp2.reply_commit==PRODUCT_DNS_REPLY_COMMIT_NONE);
+ /* Verify EXACT slot: Q2 replied==1, Q1 still replied==0! */
+ assert(req_owner->requests[resp2.matched_request_slot].replied==1);
+ unsigned q1_replied = 99, q2_replied = 99;
+ for (unsigned ri = 0; ri < PRODUCT_DNS_REQUESTS; ++ri) {
+  if (!req_owner->requests[ri].active) continue;
+  if (req_owner->requests[ri].query.id == 0x1234) q1_replied = req_owner->requests[ri].replied;
+  if (req_owner->requests[ri].query.id == 0x5678) q2_replied = req_owner->requests[ri].replied;
+ }
+ assert(q1_replied == 0 && q2_replied == 1);
+ /* Second commit (e.g. continuation) is a strict no-op! */
+ product_dns_commit_response_reply(req_owner,77,&resp2);
+ assert(req_owner->matched==1 && req_owner->unmatched==0);
+ /* Now Q1 reply arrives -> MUST correlate and commit exact Q1 slot! */
+ product_dns_inspect_response_ex(resp1_wire,sizeof(resp1_wire),&rctx,&id,req_owner,&resp1,0);
+ assert(resp1.correlation==PRODUCT_DNS_CORRELATED && resp1.reply_commit==PRODUCT_DNS_REPLY_COMMIT_MATCHED);
+ assert(resp1.matched_request_slot != resp2.matched_request_slot);
+ product_dns_commit_response_reply(req_owner,77,&resp1);
+ assert(req_owner->matched==2 && req_owner->unmatched==0);
+ assert(req_owner->requests[resp1.matched_request_slot].replied==1);
+ /* Wrong generation or NONE commit MUST NOT increment unmatched! */
+ product_dns_response_t skipped_resp = {0};
+ skipped_resp.correlation = PRODUCT_DNS_AMBIGUOUS;
+ skipped_resp.reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
+ product_dns_commit_response_reply(req_owner,77,&skipped_resp);
+ assert(req_owner->unmatched==0);
+
+ /* 6) Sol New P1-D: DNS transaction storage unavailable under budget pressure emits txn_unavailable=1! */
+ product_dns_tcp_owner_t *oom_tcp = calloc(1, sizeof(*oom_tcp));
+ assert(oom_tcp != NULL);
+ product_dns_tcp_start(oom_tcp, 77);
+ oom_tcp->external_bytes = PRODUCT_DNS_WORK_BYTES;
+ memset(&obs, 0, sizeof(obs));
+ product_dns_tcp_process(oom_tcp, req_owner, &qin, scope_retransmit_observer, &obs);
+ assert(obs.calls == 1 && obs.events[0].txn_unavailable == 1);
+ assert(oom_tcp->active == 0 && oom_tcp->txn == NULL);
+ product_dns_tcp_stop(oom_tcp);
+ free(oom_tcp);
+
+ /* 7) Neon P2-2: Replacement client SYN+data rolled back by product_dns_tcp_txn_rollback MUST
+  *    preserve existing server-side framing anchor (side[1]) and flow->context! */
+ {
+  product_dns_tcp_input_t srv_syn = qin;
+  srv_syn.context = rctx;
+  srv_syn.identity = id;
+  srv_syn.bytes = NULL;
+  srv_syn.copied = 0;
+  srv_syn.length = 0;
+  srv_syn.sequence = 5000;
+  srv_syn.flags = 0x12; /* SYN|ACK */
+  srv_syn.defer_remember = 1;
+  memset(&obs, 0, sizeof(obs));
+  product_dns_tcp_process(tcp_owner, req_owner, &srv_syn, scope_retransmit_observer, &obs);
+  product_dns_tcp_txn_commit(tcp_owner);
+  product_dns_tcp_input_t rep_syn = qin;
+  rep_syn.identity.incarnation = 0;
+  rep_syn.sequence = 9000;
+  rep_syn.flags = 0x02; /* SYN */
+  rep_syn.context.packet.uid = 9999;
+  rep_syn.defer_remember = 1;
+  memset(&obs, 0, sizeof(obs));
+  product_dns_tcp_process(tcp_owner, req_owner, &rep_syn, scope_retransmit_observer, &obs);
+  product_dns_tcp_txn_rollback(tcp_owner);
+  uint8_t srv_frame[2 + sizeof(resp1_wire)];
+  srv_frame[0] = 0; srv_frame[1] = (uint8_t)sizeof(resp1_wire);
+  memcpy(srv_frame + 2, resp1_wire, sizeof(resp1_wire));
+  product_dns_tcp_input_t srv_data = srv_syn;
+  srv_data.sequence = 5001;
+  srv_data.flags = 0x18;
+  srv_data.bytes = srv_frame;
+  srv_data.copied = sizeof(srv_frame);
+  srv_data.length = sizeof(srv_frame);
+  memset(&obs, 0, sizeof(obs));
+  product_dns_tcp_process(tcp_owner, req_owner, &srv_data, scope_retransmit_observer, &obs);
+  product_dns_tcp_txn_commit(tcp_owner);
+  assert(obs.calls == 1 && obs.events[0].stage == 2);
+  assert(tcp_owner->midstream == 0);
+ }
+}
 int main(void)
 {
  const char *selected=getenv("SAKAMOTO_TCP_GRAPH_CASE");
@@ -641,6 +851,7 @@ int main(void)
  if(selected && !strcmp(selected,"retained-generic")) {
   retained_query_generic_output_rule_cannot_drop_a_current_input_packet();goto cleanup;
  }
+ scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation();
  stale_direct_returns_cannot_change_current_framing_or_reopen_a_closed_flow();
  prebroker_synack_anchors_only_the_exact_selected_tcp_session();
  invalid_prebroker_handshakes_cannot_anchor_current_reverse_bytes();
@@ -664,7 +875,17 @@ cleanup:
 }
 """
 
-write(Path(sys.argv[1]), prefix + tcp_selected_fixture()
+prefix_fixed = prefix.replace(
+        'typedef struct {\n u64 generation;',
+        '#define PRODUCT_DNS_TCP_MAX_PACKET_SCOPES 16U\n'
+        '#define PRODUCT_DNS_TCP_MAX_DEFERRED 16U\n'
+        + typedef('product_dns_tcp_deferred_t')
+        + typedef('product_dns_tcp_deferred_scratch_t')
+        + 'typedef struct {\n u64 generation;',
+        1,
+    )
+
+write(Path(sys.argv[1]), prefix_fixed + tcp_selected_fixture()
         + '\n#include "core/graph/product_dns_context.h"\n'
         + function('product_packet_graph_dns_identity', 'static product_dns_identity_t')
         + function('product_packet_graph_dns_request_transport', 'void')
@@ -672,5 +893,6 @@ write(Path(sys.argv[1]), prefix + tcp_selected_fixture()
         + function('product_packet_graph_dns_record', 'static void')
         + typedef('product_dns_tcp_graph_t')
         + function('product_packet_graph_dns_tcp_flow_facts', 'static int')
+        + function('product_packet_graph_dns_tcp_add_scope', 'static void')
         + function('product_packet_graph_dns_tcp_record', 'static void')
         + function('product_packet_graph_dns_tcp_prepare', 'static void') + suffix)

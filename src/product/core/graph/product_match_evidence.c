@@ -11,7 +11,7 @@ product_packet_graph_l4_evidence_hash_byte (uint64_t hash, uint8_t value)
   return (hash ^ value) * PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_PRIME;
 }
 
-static uint64_t
+uint64_t
 product_packet_graph_l4_evidence_hash_u16 (uint64_t hash, uint16_t value)
 {
   hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 8);
@@ -64,7 +64,7 @@ product_packet_graph_l4_match_policy_key (uint64_t generation, uint64_t revision
   return hash == 0 ? 1 : hash;
 }
 
-static inline uint64_t
+uint64_t
 product_packet_graph_l4_match_evidence_prefix (
   const product_l4_policy_packet_t *packet, uint64_t policy_key)
 {
@@ -80,7 +80,7 @@ product_packet_graph_l4_match_evidence_prefix (
   return hash;
 }
 
-static inline uint64_t
+uint64_t
 product_packet_graph_l4_match_evidence_suffix (
   const product_l4_policy_packet_t *packet, uint64_t hash)
 {

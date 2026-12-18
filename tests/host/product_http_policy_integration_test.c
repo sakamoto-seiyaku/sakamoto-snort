@@ -85,14 +85,17 @@ static product_l4_policy_match_result_t packet(unsigned reply, const void *bytes
   snapshot = (product_policy_snapshot_t){.bank = &bank,
     .identity = {7, bank.revision, bank.snapshot_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
     .cache = &cache, .flow_incarnation = observation.entry->incarnation,
-    .ct = observation.tracker.facts, .protocols = observation.entry->lpi.protocols,
-    .protocols_available = observation.entry->lpi.available, .sni_result = observation.entry->sni.result};
+    .ct = observation.tracker.facts, .protocols = product_flow_lpi (observation.entry)->protocols,
+    .protocols_available = product_flow_lpi (observation.entry)->available, .sni_result = product_flow_sni (observation.entry)->result};
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_l4_policy_prepared_query_t prepared = {0};
   snapshot.prepared_query = &prepared;
 #endif
   product_l4_policy_match_result_t result = {0};
-  if (!product_packet_graph_http_targets(&vm, 0, &current, &snapshot, &observation, &result))
+  product_skimg2_packet_scopes_t http_scopes = {0};
+  int fresh_target = 0;
+  if (!product_packet_graph_http_targets(&vm, 0, &current, &snapshot, &observation, &result,
+        &http_scopes, &fresh_target))
     assert(!product_packet_graph_l4_view_evaluate(&product_packet_graph_main, &current, &snapshot, &result));
   return result;
 }
@@ -145,6 +148,18 @@ static void fragmented_request(void)
   product_flow_names_t repeated = names();
   assert(repeated.request.index == first.request.index && repeated.denied.index == first.denied.index);
   close_flow();
+
+  /* Neither split fast tokens nor extension methods may bypass Host policy
+   * when the classifier runs out of packet attempts before the target. */
+  const char *requests[] = {"PATCH / HTTP/1.1\r\nHost: blocked.test\r\n\r\n",
+                            "PROPFIND / HTTP/1.1\r\nHost: blocked.test\r\n\r\n"};
+  for (unsigned i = 0; i < sizeof requests / sizeof requests[0]; ++i) {
+    open_flow(80, 0);
+    for (const char *p = requests[i]; *p; ++p) r = packet(0, p, 1);
+    assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP && r.rule_id == 71);
+    assert(names().denied_rule.winner == 71);
+    close_flow();
+  }
 }
 
 static void stopped(void)
@@ -267,14 +282,17 @@ static void root_orphan_retransmit(void)
   snapshot = (product_policy_snapshot_t){.bank = &bank,
     .identity = {7, bank.revision, bank.snapshot_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
     .cache = &cache, .flow_incarnation = observation.entry->incarnation,
-    .ct = observation.tracker.facts, .protocols = observation.entry->lpi.protocols,
-    .protocols_available = observation.entry->lpi.available, .sni_result = observation.entry->sni.result};
+    .ct = observation.tracker.facts, .protocols = product_flow_lpi (observation.entry)->protocols,
+    .protocols_available = product_flow_lpi (observation.entry)->available, .sni_result = product_flow_sni (observation.entry)->result};
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   product_l4_policy_prepared_query_t prepared = {0};
   snapshot.prepared_query = &prepared;
 #endif
   memset(&r, 0, sizeof(r));
-  if (!product_packet_graph_http_targets(&vm, 0, &orphan, &snapshot, &observation, &r))
+  product_skimg2_packet_scopes_t http_scopes = {0};
+  int fresh_target = 0;
+  if (!product_packet_graph_http_targets(&vm, 0, &orphan, &snapshot, &observation, &r,
+        &http_scopes, &fresh_target))
     assert(!product_packet_graph_l4_view_evaluate(&product_packet_graph_main, &orphan, &snapshot, &r));
   assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP && r.rule_id == 71);
   assert((orphan.platform.availability & PRODUCT_PLATFORM_UID_KNOWN) && orphan.platform.uid == 17);

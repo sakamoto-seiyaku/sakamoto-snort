@@ -27,6 +27,7 @@
 #include "sakamoto_product_abi.h"
 #include "sakamoto_product_dns_config_copy.h"
 #include "product_core_identity.h"
+#include "product_flow_fast_aging_hook.h"
 #include "product_l4_policy.h"
 #include "product_packet_graph.h"
 #include "product_root_nfqueue_adapter.h"
@@ -119,6 +120,9 @@ product_core_policy_start (uint64_t generation)
 {
   if (!product_source_config || generation != product_core_main.generation)
     return 0;
+  const char *defer = getenv ("SAKAMOTO_PRODUCT_DEFER_LEGACY_BOOT_POLICY");
+  if (defer && strcmp (defer, "1") == 0)
+    return 1;
   return product_rule_config_activate (product_source_config,
                                        product_core_publish_source,
                                        &product_core_main) == 0;
@@ -267,7 +271,8 @@ product_core_topology_status_cli (vlib_main_t *vm, unformat_input_t *input,
     vlib_num_workers (), clib_atomic_load_acq_n (&product_core_worker_ready_count),
     product_vpn_tun_enabled (),
     product_core_graph_worker_layout_ready ());
-  if (profile == PRODUCT_TOPOLOGY_VPN)
+  if (profile == PRODUCT_TOPOLOGY_VPN &&
+      (topology.tun_io_worker != UINT32_MAX || topology.owner_count == 0))
     vlib_cli_output (vm,
       "topology.tun_io_lane=0 worker=%u thread_index=%u actual_core=%u is_flow_owner=%u",
       topology.tun_io_worker,
@@ -1025,6 +1030,10 @@ vl_api_product_core_root_stop_t_handler (vl_api_product_core_root_stop_t *mp)
 static clib_error_t *
 product_core_init (vlib_main_t *vm)
 {
+#ifndef SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  if (product_flow_fast_aging_latch_env)
+#endif
+    product_flow_fast_aging_latch_env ();
   product_vpn_tun_mode_init ();
   product_core_main_t *pcm = &product_core_main;
   pcm->vlib_main = vm;
@@ -1115,6 +1124,7 @@ product_core_start_adapters (vlib_main_t *vm, vlib_node_runtime_t *node,
       vlib_process_wait_for_event_or_clock (vm, 0.001);
     }
   if (!product_core_profile_is_root () &&
+      product_core_topology ().tun_io_worker != UINT32_MAX &&
       !product_core_tun_io_cpu_ready (product_core_topology ()))
     {
       clib_warning ("Product VPN tunIoCpuId rejected before adapter capture: missing or conflicts with actual affinity");

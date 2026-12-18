@@ -27,6 +27,7 @@ apk_pipeline_inputs() {
     --file-hash "apk-bytecode-cache.py=$tools/apk-bytecode-cache.py"
     --file-hash "output_storage.py=$tools/output_storage.py"
     --file-hash "hev-notices.py=$tools/hev-notices.py"
+    --file-hash "build-svi-ffi.sh=$tools/build-svi-ffi.sh"
   )
   # Include new modules even before they are promoted to the required list.
   local module spec
@@ -163,6 +164,10 @@ validate_product_manifest() {
   require_unique_product_manifest_value vpnUdpBatchExperiment "$vpn_udp_batch_experiment"
   require_unique_product_manifest_value vpnTcpBatchExperiment "$vpn_tcp_batch_experiment"
   require_unique_product_manifest_value vpnTcpProgressExperiment "$vpn_tcp_progress_experiment"
+  require_unique_product_manifest_value vpnTcpCommitMss "$vpn_tcp_commit_mss"
+  require_unique_product_manifest_value vpnTcpCreditPacing "$vpn_tcp_credit_pacing"
+  require_unique_product_manifest_value vpnReactorCadence "$vpn_reactor_cadence"
+  require_unique_product_manifest_value vpnUdpBatchSize "$vpn_udp_batch_size"
   require_unique_product_manifest_value vpnTcpBufferExperiment "$vpn_tcp_buffer_experiment"
   require_unique_product_manifest_value vpnTcpBufferBytes "$vpn_tcp_buffer_bytes"
   require_unique_product_manifest_value vpnLargeSegmentExperiment "$vpn_large_segment_experiment"
@@ -173,6 +178,8 @@ validate_product_manifest() {
   require_unique_product_manifest_value rootVerdictBatchExperiment "$root_verdict_batch_experiment"
   require_unique_product_manifest_value rootVerdictBatchMode "$root_verdict_batch_mode"
   require_unique_product_manifest_value policyQualificationCounters "$policy_qualification_counters"
+  require_unique_product_manifest_value androidPgoMode "$android_pgo_mode"
+  require_unique_product_manifest_value androidPgoProfdataSha256 "$android_pgo_profdata_sha256"
   product_artifact_id="$(strict_manifest_value "$product_source_manifest" artifact.id)"
   product_api_identity="$(strict_manifest_value "$product_source_manifest" product.api.identity)"
   product_abi_version="$(strict_manifest_value "$product_source_manifest" product.abi.version)"

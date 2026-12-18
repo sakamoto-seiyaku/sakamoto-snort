@@ -31,8 +31,9 @@ typedef enum {
 } product_vpn_flow_stack_output_result_t;
 
 /* Spans and facts are borrowed only until callback return. ACCEPTED means
- * an independent copy was submitted, not that policy or TUN delivery passed.
- * The callback must schedule, not recursively execute, the shared graph. */
+ * the graph owns an independent copy, not that policy or TUN delivery passed.
+ * Only infallible index publication may be deferred to the producing node's
+ * return boundary. Never execute the shared graph recursively. */
 typedef product_vpn_flow_stack_output_result_t (*product_vpn_flow_stack_output_fn)(
   void *opaque, const product_vpn_flow_stack_span_t *spans, unsigned count,
   size_t total, const product_platform_packet_facts_t *platform,
@@ -72,9 +73,30 @@ typedef struct {
   uint64_t input_accepted, input_rejected, input_copy_calls, input_copy_bytes;
   uint64_t output_accepted, output_rejected;
   uint64_t sessions_created, sessions_closed, sockets_created, sockets_closed;
+  /* Active transport slots exclude retired TCP records. PCB states are
+   * inner TCP states; detached overlaps LAST_ACK/CLOSING/TIME_WAIT. */
+  uint32_t sessions_live, sessions_peak, udp_live, broker_pending, broker_peak;
+  uint32_t tcp_connecting, tcp_established, tcp_half_closed, tcp_detached;
+  uint32_t tcp_last_ack, tcp_time_wait, tcp_closing;
+  uint32_t tcp_pcb_live, udp_pcb_live, listener_pcb_live;
+  uint32_t tcp_fin_unsent, tcp_fin_unacked, closing_sessions;
+  uint64_t session_reject_tcp, session_reject_udp, pcb_reject_tcp, pcb_reject_udp;
+  uint64_t step_session_visits, step_local_visits, step_closing_visits;
+  uint64_t tcp_connect_calls, tcp_connect_total_us, tcp_connect_max_us;
+  uint64_t tcp_ring_bytes, tcp_ring_peak_bytes, tcp_tiered_allocations;
+  uint64_t broker_wait_ms[6]; /* completed: <1, <5, <20, <100, <500, >=500 */
+  uint64_t tcp_return_deferrals;
   uint64_t direct_sent, direct_received, broker_requested, broker_completed;
   uint64_t udp_send_calls, udp_send_requested, udp_send_datagrams;
   uint64_t udp_send_partial, udp_send_blocked, udp_send_max;
+  /* Credits count retained POOL buffers plus fast datagrams, not flows. */
+  uint32_t input_occupancy, input_highwater, pressure_active, pressure_drain;
+  uint64_t pressure_enters, pressure_drains;
+  uint32_t udp_gro_enabled, fast_chksum;
+  uint64_t udp_gro_calls, udp_gro_segments, udp_gro_bytes;
+  uint64_t udp_gro_unsupported, udp_gro_max_segments;
+  uint64_t udp_gso_calls, udp_gso_segments, udp_gso_bytes;
+  uint64_t udp_gso_fallback, udp_gso_unsupported, udp_gso_max_segments;
   uint64_t tcp_rx_rounds, tcp_read_calls, tcp_read_blocked;
   uint64_t tcp_read_eagain, tcp_read_eintr, tcp_read_eof;
   uint64_t tcp_commits, tcp_commit_bytes, tcp_write_blocked, tcp_output_calls;
@@ -91,6 +113,8 @@ typedef struct {
   uint64_t tcp_resume_rounds[8], tcp_resume_idle[8];
   uint64_t scheduler_io_polls, scheduler_io_events;
   uint32_t sessions, input_packets, pbufs, pbuf_peak;
+  uint32_t pool_live, ram_live, ref_live;
+  size_t lwip_heap_live, lwip_heap_bytes, lwip_heap_peak_bytes;
   uint32_t local_udp_sessions, local_udp_peak;
   uint32_t local_tcp_sessions, local_tcp_peak, local_tcp_pending, local_tcp_outputs;
   uint32_t local_tcp_pending_peak, local_tcp_output_peak;
@@ -102,7 +126,34 @@ typedef struct {
   product_vpn_flow_stack_fault_t last_fault;
   int last_fault_error;
   uint8_t running, stopped;
+  uint64_t udp_fast_enqueued, udp_fast_discarded, udp_bad_length, udp_bad_checksum;
+  uint32_t udp_fast_pending, udp_fast_ready;
+  uint64_t tcp_credit_waits, tcp_credit_wakes, tcp_credit_wake_timeouts;
+  uint64_t tcp_wait_sndbuf_zero_ns, tcp_wait_ring_full_ns;
+  uint64_t udp_fast_sparse_drains, udp_fast_bulk_drains;
+  uint32_t tcp_credit_waiters_live, tcp_credit_waiters_peak;
+  /* 0..7 partition active slots; 8 is detached. Highwater is a coherent
+   * occupancy sample, not the sum of independent per-stage maxima. */
+  uint32_t session_stage_live[9], session_stage_highwater[9];
+  uint32_t tcp_fin_wait_1, tcp_fin_wait_2, tcp_close_wait;
+  uint64_t tcp_pool_hits, tcp_pool_misses, tcp_pool_refills;
+  uint64_t tcp_pool_expired, tcp_pool_invalidated;
+  uint32_t tcp_pool_cap, tcp_pool_ready, tcp_pool_pending;
+  uint32_t tcp_rcvbuf_bytes;
+  uint64_t direct_auth_hits, direct_auth_fallbacks;
+  uint64_t direct_underlay_epoch;
+  uint32_t direct_auth_mode, direct_auth_latched_fallback;
+  uint64_t ring_pool_hits, ring_pool_misses;
+  uint64_t udp_return_zc_packets, udp_return_zc_bytes, udp_return_zc_fallbacks;
+  uint64_t udp_ingress_zc_packets, udp_ingress_zc_bytes, udp_ingress_zc_fallbacks;
+  uint64_t tcp_return_zc_packets, tcp_return_zc_bytes, tcp_return_zc_fallbacks;
+  uint64_t tcp_ingress_zc_packets, tcp_ingress_zc_bytes, tcp_ingress_zc_fallbacks;
+  uint32_t vpp_rx_borrowed, vpp_rx_borrowed_peak;
+  uint32_t vpp_tx_borrowed, vpp_tx_borrowed_peak;
 } product_vpn_flow_stack_snapshot_t;
+
+/* Cross-worker hint only. Never reserves capacity or gates control traffic. */
+uint32_t product_vpn_flow_stack_pressure_active(uint32_t owner, uint64_t generation);
 
 const char *product_vpn_flow_stack_fault_name(product_vpn_flow_stack_fault_t fault);
 
@@ -135,6 +186,16 @@ void product_vpn_flow_stack_quiesce(product_vpn_flow_stack_t *stack);
 int product_vpn_flow_stack_close(product_vpn_flow_stack_t *stack);
 int product_vpn_flow_stack_poll_fd(const product_vpn_flow_stack_t *stack);
 product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot(
+  const product_vpn_flow_stack_t *stack);
+typedef struct {
+  uint64_t udp_fast_sparse_drains, udp_fast_bulk_drains, udp_send_calls;
+  uint64_t tcp_rx_rounds, tcp_commits, tcp_output_calls;
+  uint32_t input_packets, input_occupancy, pressure_drain;
+  uint32_t tcp_credit_waiters_live, local_tcp_active, sessions_live;
+} product_vpn_flow_stack_turn_summary_t;
+product_vpn_flow_stack_turn_summary_t product_vpn_flow_stack_turn_summary(
+  const product_vpn_flow_stack_t *stack);
+product_vpn_flow_stack_snapshot_t product_vpn_flow_stack_snapshot_barrier(
   const product_vpn_flow_stack_t *stack);
 
 #endif

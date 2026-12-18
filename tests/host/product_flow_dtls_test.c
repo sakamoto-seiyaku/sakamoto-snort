@@ -52,6 +52,7 @@ static void send (flow_t *x, int reply, const uint8_t *bytes, unsigned size)
   product_flow_entry_packet_t input = {.facts = &f, .policy = {7, 1, 1}, .uid = 17, .timestamp = x->clock++};
   assert (!product_flow_entry_observe (x->pool, &owner, &input, 0, &x->o) && x->o.entry);
   assert (!product_flow_entry_identify (x->pool, x->o.slot, 7, x->o.entry->incarnation, &f, bytes, size));
+  if (product_flow_sni (x->o.entry)->stop) assert (!x->o.entry->cold);
 }
 
 static const product_flow_entry_t *e (flow_t *x) { return x->o.entry; }
@@ -63,23 +64,23 @@ static void real_hello_publishes_the_name_and_dtls (void)
       capture_t c = load ("dtls12_named");
       flow_t x; open_flow (&x, family);
       send (&x, 0, c.bytes[0], c.length[0]);
-      assert (e (&x)->sni.dtls && e (&x)->sni.result == PRODUCT_SNI_NAME && !strcmp (e (&x)->sni.name, "blocked.http.test"));
-      assert (e (&x)->sni.stop == PRODUCT_SNI_COMPLETE);
-      assert (e (&x)->lpi.protocols & product_protocol_bit (1020));
-      assert (!(e (&x)->lpi.protocols & product_protocol_bit (1004)));        /* never a QUIC fact */
+      assert (product_flow_sni (e (&x))->dtls && product_flow_sni (e (&x))->result == PRODUCT_SNI_NAME && !strcmp (product_flow_sni (e (&x))->name, "blocked.http.test"));
+      assert (product_flow_sni (e (&x))->stop == PRODUCT_SNI_COMPLETE);
+      assert (product_flow_lpi (e (&x))->protocols & product_protocol_bit (1020));
+      assert (!(product_flow_lpi (e (&x))->protocols & product_protocol_bit (1004)));        /* never a QUIC fact */
       send (&x, 0, c.bytes[1], c.length[1]);                                  /* OpenSSL's own retransmission */
-      assert (e (&x)->sni.result == PRODUCT_SNI_NAME && !strcmp (e (&x)->sni.name, "blocked.http.test"));
+      assert (product_flow_sni (e (&x))->result == PRODUCT_SNI_NAME && !strcmp (product_flow_sni (e (&x))->name, "blocked.http.test"));
       product_flow_runtime_destroy (x.pool);
     }
   capture_t c = load ("dtls10_named");
   flow_t x; open_flow (&x, 4);
   send (&x, 0, c.bytes[0], c.length[0]);
-  assert (e (&x)->sni.result == PRODUCT_SNI_NAME && !strcmp (e (&x)->sni.name, "blocked.http.test"));
+  assert (product_flow_sni (e (&x))->result == PRODUCT_SNI_NAME && !strcmp (product_flow_sni (e (&x))->name, "blocked.http.test"));
   product_flow_runtime_destroy (x.pool);
   c = load ("dtls12_noname");
   open_flow (&x, 4);
   send (&x, 0, c.bytes[0], c.length[0]);
-  assert (e (&x)->sni.result == PRODUCT_SNI_ABSENT && e (&x)->sni.stop == PRODUCT_SNI_COMPLETE);
+  assert (product_flow_sni (e (&x))->result == PRODUCT_SNI_ABSENT && product_flow_sni (e (&x))->stop == PRODUCT_SNI_COMPLETE);
   product_flow_runtime_destroy (x.pool);
 }
 
@@ -89,15 +90,15 @@ static void fragments_in_any_order_and_retransmitted (void)
   assert (c.count >= 2);
   flow_t x; open_flow (&x, 4);
   send (&x, 0, c.bytes[1], c.length[1]);               /* second fragment first */
-  assert (e (&x)->sni.dtls && !e (&x)->sni.result && !e (&x)->sni.stop);
+  assert (product_flow_sni (e (&x))->dtls && !product_flow_sni (e (&x))->result && !product_flow_sni (e (&x))->stop);
   send (&x, 0, c.bytes[1], c.length[1]);               /* duplicate */
-  assert (!e (&x)->sni.result && !e (&x)->sni.stop);
+  assert (!product_flow_sni (e (&x))->result && !product_flow_sni (e (&x))->stop);
   send (&x, 0, c.bytes[0], c.length[0]);
-  assert (e (&x)->sni.result == PRODUCT_SNI_NAME && !strcmp (e (&x)->sni.name, "blocked.http.test"));
+  assert (product_flow_sni (e (&x))->result == PRODUCT_SNI_NAME && !strcmp (product_flow_sni (e (&x))->name, "blocked.http.test"));
   product_flow_runtime_destroy (x.pool);
   open_flow (&x, 4);
   for (unsigned i = 0; i < c.count; ++i) send (&x, 0, c.bytes[i], c.length[i]);
-  assert (e (&x)->sni.result == PRODUCT_SNI_NAME);
+  assert (product_flow_sni (e (&x))->result == PRODUCT_SNI_NAME);
   product_flow_runtime_destroy (x.pool);
 }
 
@@ -105,7 +106,7 @@ static unsigned stop_after (const uint8_t *bytes, unsigned size)
 {
   flow_t x; open_flow (&x, 4);
   send (&x, 0, bytes, size);
-  unsigned stop = e (&x)->sni.stop, result = e (&x)->sni.result;
+  unsigned stop = product_flow_sni (e (&x))->stop, result = product_flow_sni (e (&x))->result;
   assert (!result);
   product_flow_runtime_destroy (x.pool);
   return stop;
@@ -121,7 +122,7 @@ static void malformed_conflicting_and_budgets (void)
   send (&x, 0, f.bytes[0], f.length[0]);
   memcpy (b, f.bytes[0], f.length[0]); b[f.length[0] - 1] ^= 1;
   send (&x, 0, b, f.length[0]);
-  assert (e (&x)->sni.stop == PRODUCT_SNI_MALFORMED && !e (&x)->sni.result);
+  assert (product_flow_sni (e (&x))->stop == PRODUCT_SNI_MALFORMED && !product_flow_sni (e (&x))->result);
   product_flow_runtime_destroy (x.pool);
   /* Record length beyond the datagram. */
   memcpy (b, c.bytes[0], c.length[0]); b[11] = 0xff;
@@ -135,11 +136,11 @@ static void malformed_conflicting_and_budgets (void)
   /* A non-handshake record before the ClientHello finished. */
   memcpy (b, c.bytes[0], c.length[0]); b[0] = 23;
   flow_t y; open_flow (&y, 4); send (&y, 0, b, c.length[0]);
-  assert (!e (&y)->sni.dtls);                           /* never a DTLS candidate: not a handshake start */
+  assert (!product_flow_sni (e (&y))->dtls);                           /* never a DTLS candidate: not a handshake start */
   product_flow_runtime_destroy (y.pool);
   open_flow (&y, 4); send (&y, 0, f.bytes[1], f.length[1]);
   send (&y, 0, b, c.length[0]);
-  assert (e (&y)->sni.stop == PRODUCT_SNI_UNSUPPORTED);
+  assert (product_flow_sni (e (&y))->stop == PRODUCT_SNI_UNSUPPORTED);
   product_flow_runtime_destroy (y.pool);
   /* The ClientHello's own declared length above the reserved storage. */
   memcpy (b, c.bytes[0], c.length[0]); b[13 + 1] = 0x01;   /* length 0x01xxxx */
@@ -147,13 +148,13 @@ static void malformed_conflicting_and_budgets (void)
   /* Packet budget: endless fragments of nothing new. */
   open_flow (&y, 4);
   for (unsigned i = 0; i < PRODUCT_SNI_MAX_PACKETS; ++i) send (&y, 0, f.bytes[1], f.length[1]);
-  assert (e (&y)->sni.stop == PRODUCT_SNI_PACKET_BUDGET && !e (&y)->sni.result);
+  assert (product_flow_sni (e (&y))->stop == PRODUCT_SNI_PACKET_BUDGET && !product_flow_sni (e (&y))->result);
   product_flow_runtime_destroy (y.pool);
   /* Reply-direction datagrams (HelloVerifyRequest, ServerHello) never feed the client's hello. */
   open_flow (&y, 4);
   send (&y, 0, f.bytes[1], f.length[1]);
   send (&y, 1, f.bytes[0], f.length[0]);
-  assert (!e (&y)->sni.result && !e (&y)->sni.stop);
+  assert (!product_flow_sni (e (&y))->result && !product_flow_sni (e (&y))->stop);
   product_flow_runtime_destroy (y.pool);
 }
 
@@ -162,7 +163,7 @@ static void quic_and_other_udp_are_unchanged (void)
   flow_t x; open_flow (&x, 4);
   static const uint8_t opaque[] = "not a handshake";
   send (&x, 0, opaque, sizeof (opaque));
-  assert (!e (&x)->sni.dtls);
+  assert (!product_flow_sni (e (&x))->dtls);
   product_flow_runtime_destroy (x.pool);
 }
 

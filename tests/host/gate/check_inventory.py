@@ -351,6 +351,7 @@ def _fixture_graph():
             elif op in {"platform_generate", "product_batch_generate"}:
                 module = args[1] if op == "platform_generate" else name
                 generator(name, file.parent/(module+".py"))
+                generated[name].update(Path(x) for x in args if x.endswith((".inc", ".c")) and x.startswith(str(HOST)))
             elif op in {"add_executable", "add_library", "product_graph_fixture", "product_batch_fixture",
                         "platform_fixture", "platform_vapi", "product_add_host_fixture", "target_sources"}:
                 if op == "product_add_host_fixture":

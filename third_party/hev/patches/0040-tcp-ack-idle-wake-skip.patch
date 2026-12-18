@@ -1,0 +1,18 @@
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -377,6 +377,15 @@
+         if (full && len < refill && !self->buffer->rda_size &&
+             !pcb->unsent && pcb->unacked && pcb->snd_nxt - pcb->lastack >= refill)
+             return ERR_OK;
++        /* Skip waking a waiting Direct task when this ACK cannot unlock any
++         * work: POLLIN is still armed (ring was not full and direct_events
++         * retains POLLIN), no ring bytes await commit, no credit/peek wait is
++         * active, the upstream socket already returned EAGAIN, and no reactor
++         * edge is pending. */
++        if (!full && (!self->direct_events || (self->direct_events & POLLIN)) &&
++            !self->buffer->rda_size && !self->direct_credit_blocked &&
++            !self->direct_peeked && self->direct_read_drained && !task->io_events)
++            return ERR_OK;
+     }
+
+     if (task && task->diagnostic_enabled && task->state == HEV_TASK_WAITING) {

@@ -86,8 +86,7 @@ product_fragment_load (vlib_main_t *vm, u32 bi)
       || envelope.obligation.queue_generation != product_packet_graph_main.generation
       || !envelope.obligation.token || !b->ref_count
       || (envelope.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN
-            ? envelope.obligation.origin_worker !=
-              product_runtime_topology_current (PRODUCT_TOPOLOGY_VPN).tun_io_worker
+            ? !product_packet_graph_origin_valid (&product_packet_graph_main, &envelope.obligation)
             : envelope.obligation.origin_worker >= product_packet_graph_worker_count ())
       || (envelope.obligation.kind != PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE
           && envelope.obligation.kind != PRODUCT_ADAPTER_OBLIGATION_GRAPH_INJECTED
@@ -230,10 +229,23 @@ product_fragment_assemble (vlib_main_t *vm, vlib_node_runtime_t *node,
     product_fragment_piece_t *piece = &bundle->pieces[i];
     if (!piece->selected) continue;
     vlib_buffer_t *original = vlib_get_buffer(vm, piece->buffer_index);
+    product_fragment_envelope_t pe = product_fragment_load(vm, piece->buffer_index);
+    product_packet_view_t pview = product_packet_view(original, &pe.platform);
+    if (piece->header_length + piece->length > pview.length) {
+      product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+      return;
+    }
     clib_memcpy_fast(payload + piece->offset,
-      (u8 *)vlib_buffer_get_current(original) + piece->header_length, piece->length);
+      pview.data + piece->header_length, piece->length);
   }
   u8 *bytes = vlib_buffer_get_current(b);
+  product_packet_view_t fview = product_packet_view(b, &e.platform);
+  if (header > fview.length) {
+    product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+    return;
+  }
+  if (fview.data != bytes)
+    clib_memcpy_fast(bytes, fview.data, header);
   clib_memcpy_fast(bytes + header, payload, bundle->total_length);
   if (first->key.family == 4) {
     ip4_header_t *ip = (ip4_header_t *)bytes;
@@ -246,8 +258,12 @@ product_fragment_assemble (vlib_main_t *vm, vlib_node_runtime_t *node,
     bytes[4] = payload_length >> 8; bytes[5] = payload_length;
   }
   b->current_length = length;
+  /* Reassembled bytes now live in the survivor VPP buffer, not the first
+   * fragment's staged receive slot. */
+  e.platform.availability &= ~PRODUCT_PLATFORM_ROOT_STAGED;
+  product_fragment_store(vm, bi, &e);
   product_packet_ingress_t ingress = {
-    .data = bytes, .length = length,
+    .data = bytes, .length = length, .wire_length = length,
     .current_worker = vlib_get_worker_index(vm->thread_index),
     .origin_obligation_id = e.obligation.token, .platform = e.platform
   };
@@ -328,16 +344,19 @@ VLIB_NODE_FN(product_fragment_input_node)
       product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_STOP);
       continue;
     }
-    if (product_fragment_parse(vlib_buffer_get_current(b), b->current_length, &piece, &facts) != 1) {
+    product_packet_view_t view = product_packet_view(b, &e.platform);
+    if (product_fragment_parse(view.data, view.length, &piece, &facts) != 1) {
       product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
       continue;
     }
     product_worker_layout_t layout = {
       .worker_count = product_packet_graph_worker_count (), .hash_seed = PRODUCT_GRAPH_HASH_SEED
     };
-    if (!piece.offset && product_owner_assign(&layout, &facts, &assignment) != PRODUCT_PACKET_OK) {
-      product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
-      continue;
+    if (!piece.offset) {
+      if (product_owner_assign(&layout, &facts, &assignment) != PRODUCT_PACKET_OK) {
+        product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+        continue;
+      }
     }
     piece.buffer_index = bi;
     product_fragment_bundle_t bundle;
@@ -384,14 +403,14 @@ product_fragment_dispatch (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
 {
   if (metadata->fragment_bundle_count) return 0;
   vlib_buffer_t *b = vlib_get_buffer(vm, bi);
-  product_fragment_piece_t piece;
-  product_packet_facts_t facts;
-  int parsed = product_fragment_parse(vlib_buffer_get_current(b), b->current_length,
-                                      &piece, &facts);
-  if (!parsed) return 0;
   product_buffer_platform_metadata_t saved;
   clib_memcpy_fast(&saved, b->opaque, sizeof(saved));
-  u32 family = ((u8 *)vlib_buffer_get_current(b))[0] >> 4;
+  product_packet_view_t view = product_packet_view(b, &saved.platform);
+  product_fragment_piece_t piece;
+  product_packet_facts_t facts;
+  int parsed = product_fragment_parse(view.data, view.length, &piece, &facts);
+  if (!parsed) return 0;
+  u32 family = view.length ? (view.data[0] >> 4) : 0U;
   product_fragment_envelope_t e = {
     .obligation = saved.obligation, .platform = saved.platform,
     .next_range = PRODUCT_FRAGMENT_NONE,
@@ -427,12 +446,12 @@ product_fragment_dispatch (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi,
       if (vlib_buffer_enqueue_to_thread_retained(vm, node, queue, &bi, &target, 1, &failed) != 1) {
         ASSERT(failed == bi);
         if (e.flags & PRODUCT_FRAGMENT_TRACE) {
-          vlib_frame_queue_main_t *fqm = vec_elt_at_index(vlib_get_thread_main()->frame_queue_mains, queue);
-          vlib_frame_queue_t *fq = fqm->vlib_frame_queues[target];
+          vlib_handoff_queue_main_t *hqm = vec_elt_at_index(vlib_get_main()->handoff_queue_mains, queue);
+          vlib_handoff_queue_t *hq = hqm->vlib_handoff_queues[target];
           fprintf(stderr, "s229 event=product_handoff_rejected thread=%u buffer=%u token=%llu generation=%llu family=%u reason=8 prepared=0 refs=1 queue=%u target_thread=%u slots=%u occupancy=%llu\n",
             vm->thread_index, bi, (unsigned long long)e.obligation.token,
             (unsigned long long)e.obligation.queue_generation, family, queue, target,
-            fq->nelts, (unsigned long long)(fq->tail-fq->head));
+            hq->size, (unsigned long long)(hq->tail-hq->head));
         }
         product_fragment_error_emit(vm, node, bi, e, PRODUCT_REASSEMBLY_ERROR_HANDOFF);
       }
@@ -528,15 +547,15 @@ product_fragment_start (vlib_main_t *vm)
   if (!product_fragment_main.initialized) {
     for (u32 i = 0; i < 2; i++)
       product_fragment_main.handoff_queues[i] =
-        vlib_frame_queue_main_init(product_fragment_input_node.index, 64);
+        product_handoff_alloc(product_fragment_input_node.index, 64);
     product_fragment_main.initialized = 1;
   }
   if (product_fragment_contexts()) clib_panic("fragment contexts survived retirement");
   for (u32 i = 0; i < 2; i++) {
     u32 index = product_fragment_main.handoff_queues[i];
-    vlib_frame_queue_main_t *queue = vec_elt_at_index(vlib_get_thread_main()->frame_queue_mains, index);
+    vlib_handoff_queue_main_t *queue = vec_elt_at_index(vlib_get_main()->handoff_queue_mains, index);
     if (!product_capacity_ring_empty(index)) clib_panic("fragment queue survived retirement");
-    product_capacity_set_empty_ring(index, queue->frame_queue_nelts);
+    product_capacity_set_empty_ring(index, queue->size);
   }
   for (u32 i = 1; i <= product_packet_graph_worker_count (); i++) {
     product_fragment_table_destroy(&product_fragment_main.tables[i]);
@@ -596,13 +615,13 @@ product_fragment_status_cli (vlib_main_t *vm, unformat_input_t *input,
   for (u32 i = 0; product_fragment_main.initialized && i < 2; i++)
     {
       u32 index = product_fragment_main.handoff_queues[i];
-      vlib_frame_queue_main_t *fqm = vec_elt_at_index (vlib_get_thread_main ()->frame_queue_mains, index);
+      vlib_handoff_queue_main_t *hqm = vec_elt_at_index (vlib_get_main ()->handoff_queue_mains, index);
       u64 pending = 0; u32 slots = 0;
-      for (u32 t = 0; t < vec_len (fqm->vlib_frame_queues); t++)
-        if (fqm->vlib_frame_queues[t])
-          { pending += fqm->vlib_frame_queues[t]->tail - fqm->vlib_frame_queues[t]->head; slots = fqm->vlib_frame_queues[t]->nelts; }
+      for (u32 t = 0; t < vec_len (hqm->vlib_handoff_queues); t++)
+        if (hqm->vlib_handoff_queues[t])
+          { pending += hqm->vlib_handoff_queues[t]->tail - hqm->vlib_handoff_queues[t]->head; slots = hqm->vlib_handoff_queues[t]->size; }
       vlib_cli_output (vm, "reassembly.handoff family=%u queue=%u slots=%u default_slots=%u pending=%llu",
-        i ? 6 : 4, index, slots, fqm->frame_queue_nelts, (unsigned long long) pending);
+        i ? 6 : 4, index, slots, hqm->size, (unsigned long long) pending);
     }
   vlib_cli_output (vm, "reassembly.status generation=%llu accepting=%u contexts=%u originals=%llu retained=%llu completed=%llu timeout_ms=%u max_originals=%u",
     (unsigned long long) product_packet_graph_main.generation,
@@ -680,8 +699,8 @@ product_fragment_handoff_capacity_cli (vlib_main_t *vm, unformat_input_t *input,
   for (u32 i = 0; i < 2; i++)
     {
       u32 index = product_fragment_main.handoff_queues[i];
-      vlib_frame_queue_main_t *fqm = vec_elt_at_index (vlib_get_thread_main ()->frame_queue_mains, index);
-      product_capacity_set_empty_ring (index, slots ? slots : fqm->frame_queue_nelts);
+      vlib_handoff_queue_main_t *hqm = vec_elt_at_index (vlib_get_main ()->handoff_queue_mains, index);
+      product_capacity_set_empty_ring (index, slots ? slots : hqm->size);
     }
   vlib_cli_output (vm, "reassembly.handoff_capacity generation=%llu mode=%s ip4_queue=%u ip6_queue=%u",
     (unsigned long long) g->generation, slots ? "two-slots" : "default",

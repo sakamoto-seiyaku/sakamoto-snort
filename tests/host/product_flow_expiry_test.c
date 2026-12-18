@@ -120,6 +120,45 @@ prepared_expiry_reuse (void)
 }
 
 static void
+feature_deadline_changes (void)
+{
+  product_flow_runtime_t *runtime = NULL;
+  assert (!product_flow_runtime_create (&runtime, 0, 1, 226, 2));
+  product_flow_entry_observation_t other = observe (runtime, 2, 1);
+  product_flow_entry_observation_t flow = observe (runtime, 0, 1);
+  const product_flow_entry_t *entry = flow.entry;
+  assert (!product_flow_runtime_set_deadline (runtime, other.slot, 226,
+    other.entry->incarnation, 10000000, PRODUCT_CT_TIMEOUT_OTHER_FIRST));
+  assert (!product_flow_runtime_set_deadline (runtime, flow.slot, 226,
+    entry->incarnation, 20000000, PRODUCT_CT_TIMEOUT_OTHER_FIRST));
+  assert (entry->heap_position == 1);
+  product_packet_facts_t f = {
+    .l3_status = PRODUCT_PACKET_L3_COMPLETE, .l4_status = PRODUCT_PACKET_L4_COMPLETE,
+    .ip_family = 4, .protocol = 17, .source_port = 10000, .destination_port = 40626,
+    .transport_length = 9, .l4_header_length = 8,
+  };
+  f.source_address[15] = 1; f.destination_address[15] = 2;
+  const uint8_t byte = 0;
+  assert (!product_flow_entry_identify (runtime, flow.slot, 226, entry->incarnation, &f, &byte, 1));
+  uint64_t first = product_flow_scheduled_deadline (entry);
+  assert (first == 1 + PRODUCT_SNI_TIMEOUT_US && !entry->heap_position);
+  /* Neither a masked tracker refresh nor another payload moves the heap key. */
+  assert (!product_flow_runtime_set_deadline (runtime, flow.slot, 226,
+    entry->incarnation, 30000000, PRODUCT_CT_TIMEOUT_OTHER_BIDIR));
+  assert (entry->deadline_us == 30000000 && entry->timeout_class == PRODUCT_CT_TIMEOUT_OTHER_BIDIR);
+  assert (!product_flow_entry_identify (runtime, flow.slot, 226, entry->incarnation, &f, &byte, 1));
+  assert (!product_flow_reschedule_if_changed (runtime, flow.slot, entry, first));
+  assert (product_flow_runtime_next_deadline (runtime) == first && !entry->heap_position);
+  /* A terminal Initial parse removes the early deadline in the same packet. */
+  const uint8_t malformed = 0xc0;
+  assert (!product_flow_entry_identify (runtime, flow.slot, 226, entry->incarnation, &f, &malformed, 1));
+  assert (product_flow_sni (entry)->stop == PRODUCT_SNI_MALFORMED && entry->heap_position == 1);
+  assert (product_flow_runtime_next_deadline (runtime) == 10000000);
+  assert (product_flow_runtime_snapshot (runtime).timer_entries == 2);
+  product_flow_runtime_destroy (runtime);
+}
+
+static void
 indexed_order (unsigned capacity)
 {
   product_flow_runtime_t *runtime = NULL;
@@ -382,6 +421,8 @@ mixed_owner_deadlines (void)
 
 int main (void)
 {
+  assert (!product_lpi_init ());
+  feature_deadline_changes ();
   prepared_expiry_reuse ();
   icmp_tracker_deadlines ();
   mixed_owner_deadlines ();

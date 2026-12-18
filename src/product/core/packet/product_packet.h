@@ -86,8 +86,33 @@ typedef enum
 {
   PRODUCT_PACKET_DIRECTION_UNKNOWN = 0,
   PRODUCT_PACKET_DIRECTION_INPUT = 1,
+  PRODUCT_PACKET_DIRECTION_FORWARD = 2,
   PRODUCT_PACKET_DIRECTION_OUTPUT = 3,
 } product_packet_direction_t;
+
+typedef enum
+{
+  PRODUCT_DEPLOYMENT_ENDPOINT = 0,
+  PRODUCT_DEPLOYMENT_HOTSPOT,
+  PRODUCT_DEPLOYMENT_GATEWAY,
+} product_deployment_mode_t;
+
+typedef enum
+{
+  PRODUCT_SUBJECT_UNKNOWN = 0,
+  PRODUCT_SUBJECT_APPLICATION,
+  PRODUCT_SUBJECT_LOCAL_SERVICE,
+  PRODUCT_SUBJECT_CLIENT_DEVICE,
+  PRODUCT_SUBJECT_UNRESOLVED,
+} product_subject_kind_t;
+
+typedef enum
+{
+  PRODUCT_PATH_UNKNOWN = 0,
+  PRODUCT_PATH_LOCAL_IN = PRODUCT_PACKET_DIRECTION_INPUT,
+  PRODUCT_PATH_TRANSIT_FORWARD = PRODUCT_PACKET_DIRECTION_FORWARD,
+  PRODUCT_PATH_LOCAL_OUT = PRODUCT_PACKET_DIRECTION_OUTPUT,
+} product_path_kind_t;
 
 typedef enum
 {
@@ -106,6 +131,14 @@ enum
   PRODUCT_PLATFORM_CONTEXT_KNOWN = 1 << 2,
   /* Explicit original DNS App evidence, distinct from a known socket UID. */
   PRODUCT_PLATFORM_DNS_APP_RELIABLE = 1 << 3,
+  /* FORWARD has two interfaces, not a single endpoint network context.
+   * This tag and CONTEXT_KNOWN are mutually exclusive in the inline ABI. */
+  PRODUCT_PLATFORM_EGRESS_IFINDEX_KNOWN = 1 << 4,
+  /* Root capture details, never policy or owner keys. STAGED denotes a
+   * complete linear borrow larger than the native carrier's prefix. */
+  PRODUCT_PLATFORM_ROOT_GSO = 1 << 5,
+  PRODUCT_PLATFORM_ROOT_CSUM_NOT_READY = 1 << 6,
+  PRODUCT_PLATFORM_ROOT_STAGED = 1 << 7,
 };
 
 enum
@@ -125,12 +158,46 @@ typedef struct
 {
   uint32_t uid;
   uint32_t linux_ifindex;
-  uint32_t network_context_id;
+  uint32_t network_context_id; /* tagged egress ifindex on FORWARD only */
   uint8_t availability;
   uint8_t direction; /* product_packet_direction_t */
   uint8_t provenance; /* product_packet_provenance_t */
   uint8_t reserved;
 } product_platform_packet_facts_t;
+
+/* Deployment and the stable routing domain come from the binding, not the
+ * IP parser, interface order, Android network type or owner hash. */
+typedef struct
+{
+  uint64_t netns_domain_id;
+  uint32_t egress_ifindex;
+  uint8_t deployment;   /* product_deployment_mode_t */
+  uint8_t subject_kind; /* product_subject_kind_t */
+  uint8_t path;         /* product_path_kind_t */
+} product_packet_identity_t;
+
+static inline uint32_t
+product_packet_egress_ifindex (const product_platform_packet_facts_t *platform)
+{
+  if (platform->direction == PRODUCT_PACKET_DIRECTION_FORWARD
+      && (platform->availability & PRODUCT_PLATFORM_EGRESS_IFINDEX_KNOWN))
+    return platform->network_context_id;
+  if (platform->direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+      && (platform->availability & PRODUCT_PLATFORM_IFINDEX_KNOWN))
+    return platform->linux_ifindex;
+  return 0;
+}
+
+static inline uint64_t
+product_packet_netns_domain_id (const product_packet_identity_t *identity)
+{
+  return identity->netns_domain_id;
+}
+
+product_packet_identity_t
+product_packet_identity (const product_platform_packet_facts_t *platform,
+                         product_deployment_mode_t deployment,
+                         uint64_t netns_domain_id);
 
 typedef enum
 {
@@ -167,11 +234,30 @@ typedef struct
 {
   const uint8_t *data;
   size_t length;
+  uint32_t wire_length; /* Optional full wire length for bounded GSO prefix (0 = length). */
   uint16_t current_worker;
   uint8_t io_only_worker; /* Dedicated ingress worker at worker_count. */
   uint64_t origin_obligation_id;
   product_platform_packet_facts_t platform;
 } product_packet_ingress_t;
+
+/* Only rule out packets for which product_fragment_parse returns zero.
+ * IPv6 AH can precede Fragment, and a truncated payload is a reassembly
+ * error even when the first next-header is a terminal protocol. */
+static inline int
+product_packet_may_be_fragment (const uint8_t *data, size_t length)
+{
+  if (length >= 20 && (data[0] >> 4) == 4)
+    return ((((uint16_t) data[6] << 8) | data[7]) & 0x3fffU) != 0;
+  if (length >= 40 && (data[0] >> 4) == 6)
+    {
+      uint16_t payload = (uint16_t) (((uint16_t) data[4] << 8) | data[5]);
+      uint8_t next = data[6];
+      return payload > length - 40 || next == 44 || next == 0 || next == 43
+             || next == 60 || next == 51;
+    }
+  return 1;
+}
 
 typedef struct
 {
@@ -200,6 +286,7 @@ typedef struct
   uint8_t icmp_type;
   uint8_t icmp_code;
   uint8_t icmp_identity_known;
+  uint8_t is_gso;
 } product_packet_facts_t;
 
 typedef struct
@@ -243,6 +330,10 @@ typedef struct
 } product_owner_assignment_t;
 
 _Static_assert (sizeof (product_canonical_owner_key_t) == 40, "typed owner key");
+
+/* Placement only: the canonical key and flow-table hash stay intact. */
+uint16_t product_root_queue_owner (const product_canonical_owner_key_t *key,
+                                   uint16_t owners);
 
 /* The sole assignment interface consumes already parsed facts, never bytes or
  * platform/completion identity. A successful result is immutable downstream. */

@@ -255,8 +255,27 @@ int main (int argc,char **argv)
   status=product_root_dns_io_status(active_io);
   assert(status.sockets==6 && status.high_water_sockets==6 && status.capacity==1 && watched_count()==6);
   for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_SOCKETS;++i)
+    {
+      assert(poll(&peer_ready,1,1000)==1 && (peer_ready.revents&POLLIN));
+      int cap_peer=accept4(tcp,NULL,NULL,SOCK_NONBLOCK|SOCK_CLOEXEC);
+      assert(cap_peer>=0);
+      close(cap_peer);
+    }
+  for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_SOCKETS;++i)
     {key.attempt=10+i;product_root_dns_io_cancel(active_io,&key);}
   assert(product_root_dns_io_status(active_io).allocated_bytes==baseline && watched_count()==1);
+  /* Cut 13a P1-2: plaintext TCP DNS length < 12 must not underflow allocated_bytes. */
+  key.attempt=102;
+  assert(product_root_dns_io_send(active_io,&key,PRODUCT_DNS_PROXY_TCP,question,sizeof(question),100000,1095)==1);
+  assert(poll(&peer_ready,1,1000)==1 && (peer_ready.revents&POLLIN));
+  int short_peer=accept4(tcp,NULL,NULL,SOCK_NONBLOCK|SOCK_CLOEXEC);assert(short_peer>=0);
+  peer_read(short_peer,received,sizeof(question)+2,1096);
+  uint8_t short_len[2]={0,5};
+  assert(send(short_peer,short_len,2,MSG_NOSIGNAL)==2);
+  for(unsigned g=0;g<50 && !failures;++g){drive(90,1097+g);usleep(1000);}
+  assert(failures==1 && product_root_dns_io_status(active_io).allocated_bytes==baseline && watched_count()==1);
+  failures=0;
+  close(short_peer);
   uint64_t idle=product_root_dns_io_deadline(active_io);
   assert(idle==1030+PRODUCT_ROOT_DNS_IDLE_US);
   product_root_dns_io_expire(active_io,idle);

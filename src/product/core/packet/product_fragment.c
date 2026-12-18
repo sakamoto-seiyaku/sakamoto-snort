@@ -6,6 +6,15 @@
 #include <string.h>
 #include <stdlib.h>
 
+static void *frag_calloc_zero(size_t bytes) {
+  if (!bytes) return NULL;
+  return calloc(1, bytes);
+}
+static void frag_free_zero(void *p, size_t bytes) {
+  (void)bytes;
+  free(p);
+}
+
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static uint32_t be32(const uint8_t *p) { return ((uint32_t)be16(p) << 16) | be16(p+2); }
 static uint64_t mix(uint64_t h, uint8_t b) { return (h ^ b) * UINT64_C(1099511628211); }
@@ -114,34 +123,37 @@ int product_fragment_table_init(product_fragment_table_t *t,uint32_t capacity,
   if (!t || !capacity || capacity==UINT32_MAX || !limit ||
       limit==UINT32_MAX || !timeout_us) return 0;
   memset(t,0,sizeof(*t)); t->capacity=capacity; t->original_limit=limit; t->timeout_us=timeout_us;
+  t->free_head=PRODUCT_FRAGMENT_INDEX_NONE; t->virgin_next=0;
   size_t rows=(size_t)capacity+1, columns=(size_t)limit+1;
   if (rows>SIZE_MAX/columns || rows*columns>SIZE_MAX/sizeof(*t->storage)) return 0;
   t->bucket_count=capacity;
-  t->contexts=calloc(capacity,sizeof(*t->contexts));
-  t->buckets=calloc(t->bucket_count,sizeof(*t->buckets));
-  t->storage=calloc(rows*columns,sizeof(*t->storage));
+  t->contexts_bytes=(size_t)capacity*sizeof(*t->contexts);
+  t->buckets_bytes=(size_t)t->bucket_count*sizeof(*t->buckets);
+  t->storage_bytes=rows*columns*sizeof(*t->storage);
+  t->contexts=frag_calloc_zero(t->contexts_bytes);
+  t->buckets=frag_calloc_zero(t->buckets_bytes);
+  t->storage=frag_calloc_zero(t->storage_bytes);
   if (!t->contexts || !t->buckets || !t->storage) {
     product_fragment_table_destroy(t); return 0;
   }
   t->detached=t->storage+(size_t)capacity*columns;
-  for (unsigned i=0;i<t->bucket_count;i++) t->buckets[i]=PRODUCT_FRAGMENT_INDEX_NONE;
-  for (unsigned i=0;i<capacity;i++) {
-    t->contexts[i].free_next=i+1<capacity?i+1:PRODUCT_FRAGMENT_INDEX_NONE;
-    t->contexts[i].bundle.pieces=t->storage+(size_t)i*columns;
-  }
   return 1;
 }
 void product_fragment_table_destroy(product_fragment_table_t *t) {
   if (!t) return;
-  free(t->storage); free(t->buckets); free(t->contexts);
+  frag_free_zero(t->storage,t->storage_bytes);
+  frag_free_zero(t->buckets,t->buckets_bytes);
+  frag_free_zero(t->contexts,t->contexts_bytes);
   memset(t,0,sizeof(*t));
 }
 static void detach(product_fragment_table_t *t,uint32_t index,product_fragment_bundle_t *out) {
   product_fragment_context_t *c=&t->contexts[index];
   unsigned bucket=key_hash(&c->key)%t->bucket_count;
+  uint32_t target=index+1;
   uint32_t *link=&t->buckets[bucket];
-  while (*link!=index) link=&t->contexts[*link].next;
-  *link=c->next; *out=c->bundle; c->active=0; t->active--;
+  while (*link && *link!=target) link=&t->contexts[*link-1].next;
+  if (*link==target) *link=c->next;
+  *out=c->bundle; c->active=0; t->active--;
   c->bundle.pieces=t->detached; t->detached=out->pieces;
   c->free_next=t->free_head; t->free_head=index;
 }
@@ -151,19 +163,31 @@ product_fragment_result_t product_fragment_push(product_fragment_table_t *t,
   memset(out,0,sizeof(*out));
   out->pieces=t->detached;
   unsigned bucket=key_hash(&p->key)%t->bucket_count;
-  uint32_t index=t->buckets[bucket];
-  while (index!=PRODUCT_FRAGMENT_INDEX_NONE && !key_equal(&t->contexts[index].key,&p->key))
-    index=t->contexts[index].next;
+  uint32_t cur=t->buckets[bucket];
+  uint32_t index=PRODUCT_FRAGMENT_INDEX_NONE;
+  while (cur) {
+    uint32_t slot=cur-1;
+    if (key_equal(&t->contexts[slot].key,&p->key)) { index=slot; break; }
+    cur=t->contexts[slot].next;
+  }
   if (index==PRODUCT_FRAGMENT_INDEX_NONE) {
-    if (t->free_head==PRODUCT_FRAGMENT_INDEX_NONE) {
+    product_fragment_piece_t *pieces=NULL;
+    if (t->free_head!=PRODUCT_FRAGMENT_INDEX_NONE) {
+      index=t->free_head;
+      product_fragment_context_t *c=&t->contexts[index];
+      pieces=c->bundle.pieces;
+      t->free_head=c->free_next;
+    } else if (t->virgin_next<t->capacity) {
+      index=t->virgin_next++;
+      pieces=t->storage+(size_t)index*((size_t)t->original_limit+1);
+    } else {
       out->pieces[0]=*p; out->count=1; return PRODUCT_FRAGMENT_CONTEXT_FULL;
     }
-    index=t->free_head; product_fragment_context_t *c=&t->contexts[index];
-    product_fragment_piece_t *pieces=c->bundle.pieces;
-    t->free_head=c->free_next; memset(c,0,sizeof(*c));
+    product_fragment_context_t *c=&t->contexts[index];
+    memset(c,0,sizeof(*c));
     c->bundle.pieces=pieces;
     c->key=p->key; c->active=1; c->started_us=now; c->bundle.first=PRODUCT_FRAGMENT_INDEX_NONE;
-    c->next=t->buckets[bucket]; t->buckets[bucket]=index; t->active++;
+    c->next=t->buckets[bucket]; t->buckets[bucket]=index+1; t->active++;
   }
   product_fragment_context_t *c=&t->contexts[index];
   uint32_t end=(uint32_t)p->offset+p->length;
@@ -211,7 +235,7 @@ product_fragment_result_t product_fragment_push(product_fragment_table_t *t,
 }
 int product_fragment_take_expired(product_fragment_table_t *t,uint64_t now,int flush,
                                   product_fragment_bundle_t *out) {
-  for (unsigned i=0;i<t->capacity;i++) {
+  for (unsigned i=0;i<t->virgin_next;i++) {
     product_fragment_context_t *c=&t->contexts[i];
     if (c->active && (flush || (now>=c->started_us && now-c->started_us>=t->timeout_us))) {
       detach(t,i,out); return 1;

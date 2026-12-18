@@ -66,8 +66,26 @@ static void step(product_vpn_flow_stack_t *stack)
 {
   assert(product_vpn_flow_stack_step(stack, 4, 10000).quanta <= 4);
 }
+
+static void pending_edges(void)
+{
+  uint64_t pending = 0;
+  assert(product_vpn_stack_publish(&pending, 100));
+  /* The close caused by a rejected input and a broker event can land
+   * before the clear. Both must preserve the first ready timestamp. */
+  assert(!product_vpn_stack_publish(&pending, 101));
+  assert(!product_vpn_stack_publish(&pending, 102));
+  assert(product_vpn_stack_take_pending(&pending) == 100);
+  /* A credit recovery during step must post a new interrupt even if the
+   * current step returns idle and there is no timer or subsequent input. */
+  assert(product_vpn_stack_publish(&pending, 103));
+  assert(product_vpn_stack_take_pending(&pending) == 103);
+  assert(!product_vpn_stack_take_pending(&pending));
+}
+
 int main(int argc, char **argv)
 {
+  pending_edges();
   int bound = argc==2 && (!strcmp(argv[1],"local-bound") || !strcmp(argv[1],"local-bound6"));
   int to_direct = argc==2 && (!strcmp(argv[1],"local-to-direct") || !strcmp(argv[1],"local-to-direct6"));
   int to_local = argc==2 && (!strcmp(argv[1],"direct-to-local") || !strcmp(argv[1],"direct-to-local6"));
@@ -128,6 +146,9 @@ int main(int argc, char **argv)
     .output = output, .broker = broker, .local_udp = local_udp, .opaque = &fixture};
   product_vpn_flow_stack_t *stack = product_vpn_flow_stack_create(&config);
   assert(stack);
+  assert(!product_vpn_flow_stack_notify_return_credit(stack, 8, 16));
+  assert(!product_vpn_flow_stack_notify_return_credit(stack, 9, 0));
+  assert(!product_vpn_flow_stack_notify_return_credit(stack, 9, 16));
   product_platform_packet_facts_t platform = {.uid = 0,
     .availability = PRODUCT_PLATFORM_UID_KNOWN,
     .direction = PRODUCT_PACKET_DIRECTION_INPUT,
@@ -160,6 +181,8 @@ int main(int argc, char **argv)
     assert(fixture.session == transport.session && fixture.fd == 0);
     product_vpn_flow_stack_snapshot_t before = product_vpn_flow_stack_snapshot(stack);
     assert(!before.sockets_created && !before.broker_requested && !before.direct_sent);
+    assert(before.udp_live == 1 && before.udp_pcb_live == 1 && before.sessions_peak == 1);
+    assert(before.listener_pcb_live == 2 && !before.tcp_pcb_live);
     uint8_t reply = 42;
     assert(product_vpn_flow_stack_local_udp_reply(stack, 8, fixture.session, &reply, 1) < 0);
     assert(!product_vpn_flow_stack_local_udp_reply(stack, 9, fixture.session, &reply, 1));
@@ -189,7 +212,17 @@ int main(int argc, char **argv)
   memset(input, 0, input_length); /* Borrow ended; copied packet must survive. */
   step(stack);
   assert(transport.session==fixture.session); /* Actual selected, pending session. */
-  assert(fixture.session && !product_vpn_flow_stack_snapshot(stack).direct_sent);
+  product_vpn_flow_stack_snapshot_t pending = product_vpn_flow_stack_snapshot(stack);
+  assert(fixture.session && !pending.direct_sent);
+  assert(pending.broker_pending == 1 && pending.broker_peak == 1 && pending.sessions_live == 1);
+  assert(product_vpn_flow_stack_turn_summary(stack).sessions_live == 1);
+  assert(pending.session_stage_live[1] == 1); /* BROKER_PENDING */
+  unsigned sampled = 0;
+  for (unsigned i = 0; i < 8; ++i) sampled += pending.session_stage_highwater[i];
+  /* A local-to-Direct replacement briefly owns both session slots. */
+  assert(sampled == pending.sessions_peak && sampled == 1U + to_direct);
+  assert(pending.udp_live == 1 && pending.listener_pcb_live == 2 && pending.udp_pcb_live == 1);
+  assert(!pending.step_session_visits && !pending.step_local_visits && !pending.step_closing_visits);
   assert(!product_vpn_flow_stack_broker_complete(stack, 9, fixture.session, 0, 13, 0, 1));
   step(stack);
   struct pollfd ready = {.fd = endpoint, .events = POLLIN};
@@ -216,7 +249,33 @@ int main(int argc, char **argv)
   product_vpn_flow_stack_quiesce(stack);
   step(stack);
   product_vpn_flow_stack_snapshot_t s = product_vpn_flow_stack_snapshot(stack);
+  product_vpn_flow_stack_snapshot_t sb = product_vpn_flow_stack_snapshot_barrier(stack);
+  product_vpn_flow_stack_turn_summary_t ts = product_vpn_flow_stack_turn_summary(stack);
+  assert(sb.stopped == s.stopped && sb.direct_sent == s.direct_sent &&
+         sb.direct_received == s.direct_received && sb.output_accepted == s.output_accepted &&
+         sb.sessions_created == s.sessions_created && sb.sessions_closed == s.sessions_closed);
+  assert(ts.udp_fast_sparse_drains == s.udp_fast_sparse_drains &&
+         ts.udp_fast_bulk_drains == s.udp_fast_bulk_drains &&
+         ts.udp_send_calls == s.udp_send_calls &&
+         ts.tcp_rx_rounds == s.tcp_rx_rounds &&
+         ts.tcp_commits == s.tcp_commits &&
+         ts.tcp_output_calls == s.tcp_output_calls &&
+         ts.input_packets == s.input_packets &&
+         ts.input_occupancy == s.input_occupancy &&
+         ts.pressure_drain == s.pressure_drain &&
+         ts.tcp_credit_waiters_live == s.tcp_credit_waiters_live &&
+         ts.local_tcp_active == 0 &&
+         ts.sessions_live == s.sessions_live);
   assert(s.stopped && !s.pbufs && !s.sessions && !s.input_packets);
+  assert(!s.sessions_live && s.sessions_created == s.sessions_closed && !s.broker_pending);
+  assert(!s.pcbs && !s.listener_pcb_live && !s.udp_pcb_live && s.pcb_allocations == s.pcb_frees);
+  assert(!s.udp_live && !s.tcp_detached && !s.closing_sessions);
+  assert(!s.tcp_credit_waits && !s.tcp_credit_wakes && !s.tcp_credit_wake_timeouts);
+  assert(!s.tcp_credit_waiters_live && !s.tcp_credit_waiters_peak);
+  assert(!s.tcp_fin_wait_1 && !s.tcp_fin_wait_2 && !s.tcp_close_wait);
+  assert(!s.udp_fast_pending && !s.udp_fast_ready && !s.udp_fast_discarded);
+  for (unsigned i = 0; i < 9; ++i) assert(!s.session_stage_live[i]);
+  if (!to_local) assert(!s.step_session_visits);
   assert(s.direct_sent == 1 && s.direct_received == 1 && s.output_accepted == 1U+to_direct+to_local);
   assert(!product_vpn_flow_stack_close(stack));
   close(endpoint);

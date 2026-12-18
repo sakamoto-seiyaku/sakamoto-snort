@@ -67,22 +67,61 @@ typedef enum {
   PRODUCT_DNS_REQUEST_CAPACITY,
   PRODUCT_DNS_BINDING_UNAVAILABLE,
 } product_dns_correlation_t;
+typedef enum {
+  PRODUCT_DNS_REPLY_COMMIT_NONE = 0,
+  PRODUCT_DNS_REPLY_COMMIT_MATCHED = 1,
+  PRODUCT_DNS_REPLY_COMMIT_UNMATCHED = 2,
+} product_dns_reply_commit_t;
 typedef struct {
   product_dns_query_t query;
   product_dns_identity_t identity;
   product_dns_policy_identity_t policy;
-  uint64_t token, transport_token, deadline;
+  uint64_t token, transport_token, deadline, request_seq;
   uint32_t bound_context;
   uint16_t retransmits, requests;
   uint8_t active, replied, ambiguous, bound_context_known, generated_return;
 } product_dns_request_t;
 typedef struct {
-  uint64_t generation, overflow_until;
+  uint64_t generation, overflow_until, next_request_seq;
   uint64_t expired, capacity, retransmits, ambiguous, matched, unmatched;
   uint32_t high_water;
-  uint8_t accepting;
+  uint8_t accepting, min_deadline_valid;
   product_dns_request_t requests[PRODUCT_DNS_REQUESTS];
+  /* Includes replied, ambiguous and generated-return tombstones. The minimum
+   * is valid exactly while nonempty; overflow_until is a separate timer. */
+  uint64_t min_request_deadline;
+  uint32_t active_count, touched_slots;
+  uint64_t active_bitmap[PRODUCT_DNS_REQUESTS / 64U];
 } product_dns_owner_t;
+_Static_assert(PRODUCT_DNS_REQUESTS % 64U == 0, "DNS bitmap covers whole words");
+
+/* Preserve slot order. The caller may remove the current slot, but must not
+ * insert or remove other slots during iteration. */
+typedef struct {
+  const product_dns_owner_t *owner;
+  uint64_t bits;
+  unsigned word, remaining;
+} product_dns_request_iter_t;
+
+static inline product_dns_request_iter_t product_dns_active_requests (const product_dns_owner_t *owner)
+{
+  return (product_dns_request_iter_t) {.owner = owner, .remaining = owner->active_count};
+}
+
+static inline int product_dns_request_next (product_dns_request_iter_t *it, unsigned *index)
+{
+  if (!it->remaining) return 0;
+  while (!it->bits)
+    {
+      if (it->word == PRODUCT_DNS_REQUESTS / 64U) return 0;
+      it->bits = it->owner->active_bitmap[it->word++];
+    }
+  *index = (it->word - 1U) * 64U + (unsigned) __builtin_ctzll (it->bits);
+  it->bits &= it->bits - 1U;
+  --it->remaining;
+  return 1;
+}
+
 typedef struct {
   uint64_t lists;
   uint16_t length;
@@ -93,9 +132,10 @@ typedef struct {
   product_dns_query_t question;
   product_dns_policy_identity_t query_policy;
   uint64_t query_token, query_incarnation, transport_session, underlay_epoch;
-  uint32_t query_uid;
+  uint64_t matched_request_seq;
+  uint32_t query_uid, matched_request_slot;
   uint16_t matched_requests, retransmits, rcode;
-  uint8_t correlation, name_count, chain_status, query_uid_known;
+  uint8_t correlation, name_count, chain_status, query_uid_known, reply_commit;
   product_dns_name_t names[PRODUCT_DNS_NAMES];
 } product_dns_response_t;
 _Static_assert(sizeof(product_dns_owner_t) + sizeof(product_dns_response_t) +
@@ -106,6 +146,9 @@ _Static_assert(sizeof(product_dns_owner_t) + sizeof(product_dns_response_t) +
  * permission survives the call; completed/ambiguous IDs remain tombstones for
  * the finite request window. Caller evidence is never enriched retrospectively. */
 void product_dns_owner_start (product_dns_owner_t *, uint64_t generation);
+/* Start an owner residing in zero-initialized storage (e.g. static .bss or a
+ * previously started owner) without faulting untouched requests[] tail pages. */
+void product_dns_owner_start_zeroed (product_dns_owner_t *, uint64_t generation);
 void product_dns_owner_stop (product_dns_owner_t *);
 /* A raw generated return loses native provenance on kernel recapture. Keep an
  * anonymous, finite UDP tombstone so exact later tuple/Question reuse cannot
@@ -124,6 +167,11 @@ void product_dns_transport_bound (product_dns_owner_t *, uint64_t generation,
 void product_dns_inspect_response (const uint8_t *, size_t,
   const product_dns_context_t *, const product_dns_identity_t *,
   product_dns_owner_t *, product_dns_response_t *);
+void product_dns_inspect_response_ex (const uint8_t *, size_t,
+  const product_dns_context_t *, const product_dns_identity_t *,
+  product_dns_owner_t *, product_dns_response_t *, int commit_reply);
+void product_dns_commit_response_reply (product_dns_owner_t *,
+  uint64_t generation, product_dns_response_t *response);
 /* A proxy transport already supplies one exact live request identity. The
  * complete answer still has to match its ID and full Question; this does not
  * consult or guess from the original-path correspondence table. */

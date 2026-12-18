@@ -179,7 +179,7 @@ static void finish_failure (product_dns_proxy_t *proxy, proxy_request_t *request
 uint64_t product_dns_proxy_deadline (const product_dns_proxy_t *proxy)
 {
   uint64_t next = UINT64_MAX;
-  if (!proxy) return next;
+  if (!proxy || (!proxy->resources.active && !proxy->resources.exchanges)) return next;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_WAITERS; ++i)
     if (proxy->requests[i].exchange && proxy->requests[i].deadline < next)
       next = proxy->requests[i].deadline;
@@ -203,7 +203,7 @@ void product_dns_proxy_cancel (product_dns_proxy_t *proxy, const product_dns_pro
 void product_dns_proxy_session_end (product_dns_proxy_t *proxy, uint64_t generation,
   uint64_t session, uint64_t now)
 {
-  if (!proxy || !session || generation != proxy->generation) return;
+  if (!proxy || !proxy->resources.active || !session || generation != proxy->generation) return;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_WAITERS; ++i)
     if (proxy->requests[i].exchange && proxy->requests[i].event.input.identity.transport_session == session)
       finish_failure (proxy, &proxy->requests[i], now, PRODUCT_DNS_PROXY_CANCELLED, 0);
@@ -211,7 +211,7 @@ void product_dns_proxy_session_end (product_dns_proxy_t *proxy, uint64_t generat
 
 void product_dns_proxy_end (product_dns_proxy_t *proxy, uint64_t generation, uint64_t incarnation, uint64_t now)
 {
-  if (!proxy || !incarnation || generation != proxy->generation) return;
+  if (!proxy || !proxy->resources.active || !incarnation || generation != proxy->generation) return;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_WAITERS; ++i)
     if (proxy->requests[i].exchange && proxy->requests[i].event.key.incarnation == incarnation)
       finish_failure (proxy, &proxy->requests[i], now, PRODUCT_DNS_PROXY_CANCELLED, 0);
@@ -391,8 +391,11 @@ void product_dns_proxy_advance (product_dns_proxy_t *proxy, uint64_t now, uint64
   if (proxy->view_known && (proxy->network_revision != network || proxy->route_revision != route))
     memset (proxy->resources.health, 0, sizeof (proxy->resources.health));
   proxy->network_revision = network; proxy->route_revision = route; proxy->view_known = 1;
-  product_dns_cache_prune (&proxy->cache, now, network, route);
-  product_dns_assoc_advance (proxy->assoc, now, network, route);
+  /* Cached answers and association facts can outlive the last waiter. */
+  if (proxy->cache.count) product_dns_cache_prune (&proxy->cache, now, network, route);
+  if (proxy->assoc && product_dns_assoc_stats (proxy->assoc).count)
+    product_dns_assoc_advance (proxy->assoc, now, network, route);
+  if (!proxy->resources.active && !proxy->resources.exchanges) return;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_WAITERS; ++i)
     {
       proxy_request_t *request = &proxy->requests[i];
@@ -424,7 +427,8 @@ void product_dns_proxy_stop (product_dns_proxy_t *proxy, uint64_t now)
 {
   if (!proxy) return;
   proxy->resources.accepting = 0;
-  product_dns_cache_clear (&proxy->cache);
+  if (proxy->cache.count) product_dns_cache_clear (&proxy->cache);
+  if (!proxy->resources.active) return;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_WAITERS; ++i)
     if (proxy->requests[i].exchange)
       finish_failure (proxy, &proxy->requests[i], now, PRODUCT_DNS_PROXY_STOPPED, 0);
@@ -587,6 +591,13 @@ static void answer_waiter (product_dns_proxy_t *proxy, proxy_request_t *request,
                       error_reply (proxy, &event);
                     }
                 }
+            }
+          else
+            {
+              event.result = PRODUCT_DNS_PROXY_SERVFAIL;
+              event.rcode = 2;
+              release_request (proxy, request);
+              error_reply (proxy, &event);
             }
         }
       else

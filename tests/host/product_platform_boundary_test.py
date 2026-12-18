@@ -185,7 +185,7 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
                      "product_vpn_tun_product_ready ()")
         ready = body(source("src/product/adapters/vpn/product_vpn_tun_adapter.c"),
                      "product_vpn_tun_product_ready")
-        self.require(ready, "product_vpn_tun_product_mode ()", "tun.tun_fd >= 0",
+        self.require(ready, "product_vpn_tun_product_mode ()", "tun.lanes[0].tun_fd >= 0",
                      "product_vpn_uid_resolver_ready ()",
                      "product_vpn_flow_stack_driver_ready ()",
                      "product_packet_graph_accepting ()")

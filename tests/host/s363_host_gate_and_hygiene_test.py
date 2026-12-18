@@ -1301,7 +1301,7 @@ add_test(real "a\"b\\c" [==[one
         # targets, and rejects wrong event kind (exec cannot satisfy shared .so).
         audit_name, expected_gate, _ = ci.load_fixture_manifest()
         self.assertEqual(audit_name, "libruntime_exec_audit.so")
-        self.assertEqual(len(expected_gate), 68)
+        self.assertEqual(len(expected_gate), 72)
         self.assertEqual(expected_gate.get("libpolicy_reference_base.so"), "shared")
         self.assertEqual(expected_gate.get("libpolicy_reference_prepared.so"), "shared")
         expected_typed = {
@@ -1341,7 +1341,7 @@ add_test(real "a\"b\\c" [==[one
             with patch.object(sys, "stdout", buf2):
                 pool.check_coverage(data, manifest_path=mf)
             self.assertEqual(pool.results["coverage"], "PASS")
-            self.assertIn("fixtures_executed=68/68", buf2.getvalue())
+            self.assertIn("fixtures_executed=72/72", buf2.getvalue())
 
     def test_b10_wrapper_and_ctest_command_position_checks(self):
         # Minor 1 / R13-N04 / R14-N03: unified command-position check across Shell, Python, and CTest.

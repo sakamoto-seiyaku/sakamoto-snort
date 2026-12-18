@@ -99,8 +99,9 @@ patch_series_sha256="$({
   die "core patch bytes/order do not match the Product allowlist"
 
 mkdir -p "$(dirname -- "$work_dir")"
-git clone --no-local --no-checkout "$source_dir" "$work_dir" >/dev/null
-git -C "$work_dir" checkout --detach "$pinned_revision" >/dev/null
+git -c advice.detachedHead=false clone --no-local "$source_dir" "$work_dir" >/dev/null
+[[ "$(git -C "$work_dir" rev-parse HEAD)" == "$pinned_revision" ]] || \
+  die "cloned source is not at the pinned revision"
 
 while IFS= read -r patch_name || [[ -n "$patch_name" ]]; do
   [[ -n "$patch_name" ]] || continue
@@ -111,7 +112,7 @@ while IFS= read -r patch_name || [[ -n "$patch_name" ]]; do
   git -C "$work_dir" apply --whitespace=error "$patch_file"
 done < "$series"
 
-expected_paths=$'src/vlib/buffer.c\nsrc/vlib/buffer.h\nsrc/vlib/buffer_funcs.c\nsrc/vlib/buffer_funcs.h\nsrc/vlib/buffer_node.h\nsrc/vlib/threads.c\nsrc/vnet/ip/reass/ip4_full_reass.c\nsrc/vnet/ip/reass/ip4_full_reass.h\nsrc/vnet/ip/reass/ip4_sv_reass.c\nsrc/vnet/ip/reass/ip6_full_reass.c\nsrc/vnet/ip/reass/ip6_full_reass.h\nsrc/vnet/ip/reass/ip6_sv_reass.c'
+expected_paths=$'src/vlib/buffer.c\nsrc/vlib/buffer.h\nsrc/vlib/buffer_funcs.h\nsrc/vlib/file.c\nsrc/vlib/handoff.c\nsrc/vlib/handoff.h\nsrc/vlib/threads.c\nsrc/vnet/ip/reass/ip4_full_reass.c\nsrc/vnet/ip/reass/ip4_sv_reass.c\nsrc/vnet/ip/reass/ip6_full_reass.c\nsrc/vnet/ip/reass/ip6_sv_reass.c\nsrc/vppinfra/file.h'
 changed_paths="$({
   git -C "$work_dir" diff --name-only
   git -C "$work_dir" ls-files --others --exclude-standard

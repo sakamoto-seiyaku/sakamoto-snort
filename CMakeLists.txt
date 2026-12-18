@@ -1,11 +1,46 @@
 cmake_minimum_required(VERSION 3.18)
 
-project(sakamoto_snort_workspace LANGUAGES C CXX)
+project(sakamoto_snort_workspace LANGUAGES C)
 option(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   "Build the Root whole-path batch implementation" ON)
 option(SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
   "Record policy completion coupled to successful Root verdicts" OFF)
-add_subdirectory(third_party/libprotoident)
+set(SAKAMOTO_SVI_FFI_LIB "" CACHE FILEPATH
+  "Prebuilt #![no_std] SVI FFI static archive (libsvi_ffi.a)")
+if(SAKAMOTO_SVI_FFI_LIB)
+  set(_sakamoto_svi_ffi_archive "${SAKAMOTO_SVI_FFI_LIB}")
+else()
+  set(_sakamoto_svi_ffi_dir "${CMAKE_CURRENT_BINARY_DIR}/svi-ffi")
+  set(_sakamoto_svi_ffi_archive "${_sakamoto_svi_ffi_dir}/libsvi_ffi.a")
+  set(_sakamoto_svi_rust_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/Cargo.toml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/lib.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/catalog.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/extended.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/secure.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-core/src/tests.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-ffi/Cargo.toml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crates/svi-ffi/src/lib.rs")
+  add_custom_command(
+    OUTPUT "${_sakamoto_svi_ffi_archive}"
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/product/build-svi-ffi.sh"
+      --target host
+      --out-dir "${_sakamoto_svi_ffi_dir}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/product/build-svi-ffi.sh"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock"
+      ${_sakamoto_svi_rust_sources}
+    COMMENT "Building verifier-only #![no_std] SVI FFI static archive"
+    VERBATIM)
+  add_custom_target(sakamoto_svi_ffi_build DEPENDS "${_sakamoto_svi_ffi_archive}")
+endif()
+add_library(sakamoto_svi_ffi STATIC IMPORTED GLOBAL)
+set_target_properties(sakamoto_svi_ffi PROPERTIES
+  IMPORTED_LOCATION "${_sakamoto_svi_ffi_archive}")
+if(TARGET sakamoto_svi_ffi_build)
+  add_dependencies(sakamoto_svi_ffi sakamoto_svi_ffi_build)
+endif()
 add_subdirectory(third_party/mbedtls)
 add_subdirectory(third_party/cares)
 
@@ -237,19 +272,33 @@ add_test(NAME sakamoto-product-vpn-uid-dns-test
 # It has no VPP/Android/Rust dependency so its bounded semantics stay host
 # testable before graph integration.
 add_library(sakamoto_product_flow_entry STATIC
-  ${PRODUCT_FLOW_RUNTIME_SOURCES} ${PRODUCT_CT_SOURCES}
+  ${PRODUCT_VPP_SVI_SOURCES}
+  ${PRODUCT_FLOW_RUNTIME_SOURCES} ${PRODUCT_FLOW_VMEM_SOURCE} ${PRODUCT_CT_SOURCES}
   ${PRODUCT_FLOW_RECOGNITION_UNITS} ${PRODUCT_CRYPTO_SOURCES} ${PRODUCT_LPI_SOURCES})
 target_include_directories(sakamoto_product_flow_entry
-  PUBLIC ${PRODUCT_PUBLIC_INCLUDE_DIRS} "${PRODUCT_ROOT}/runtime/flow"
+  PUBLIC ${PRODUCT_PUBLIC_INCLUDE_DIRS} "${PRODUCT_ROOT}/runtime/flow" "${PRODUCT_ROOT}/core/ct" "${PRODUCT_VPP_DIR}"
   PRIVATE "${PRODUCT_ROOT}/core/recognition")
 target_link_libraries(sakamoto_product_flow_entry
-  PUBLIC sakamoto_lpi sakamoto_quic_crypto
+  PUBLIC sakamoto_svi_ffi sakamoto_quic_crypto pthread
   PRIVATE sakamoto_product_http_target sakamoto_product_socks_target)
-target_compile_features(sakamoto_product_flow_entry PRIVATE c_std_11)
+target_compile_features(sakamoto_product_flow_entry PUBLIC c_std_11)
 target_compile_options(sakamoto_product_flow_entry PRIVATE -Wall -Wextra -Werror)
 if(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
   target_compile_definitions(sakamoto_product_flow_entry PUBLIC
     SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1)
+
+  # The prepared policy query is only available with the batch implementation.
+  # Build explicitly in a Release host tree; never run as part of CTest.
+  add_executable(sakamoto-v3-datapath-bench EXCLUDE_FROM_ALL
+    tests/benchmark/v3_datapath_bench.c
+    ${PRODUCT_PACKET_SOURCE})
+  target_include_directories(sakamoto-v3-datapath-bench PRIVATE ${PRODUCT_INCLUDE_DIRS})
+  set_target_properties(sakamoto-v3-datapath-bench PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  target_compile_options(sakamoto-v3-datapath-bench PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(sakamoto-v3-datapath-bench PRIVATE
+    sakamoto_product_flow_entry sakamoto_product_dns
+    sakamoto_product_l4_policy sakamoto_product_domains)
 endif()
 
 add_executable(sakamoto-product-flow-entry-test
@@ -297,6 +346,31 @@ target_include_directories(sakamoto-product-vpn-return-credit-test PRIVATE ${PRO
 target_compile_options(sakamoto-product-vpn-return-credit-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(sakamoto-product-vpn-return-credit-test PRIVATE pthread)
 add_test(NAME sakamoto-product-vpn-return-credit-test COMMAND sakamoto-product-vpn-return-credit-test)
+add_executable(sakamoto-product-vpn-pending-slots-test
+  tests/host/product_vpn_pending_slots_test.c)
+target_include_directories(sakamoto-product-vpn-pending-slots-test PRIVATE src/product/vpp)
+target_compile_features(sakamoto-product-vpn-pending-slots-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-vpn-pending-slots-test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME sakamoto-product-vpn-pending-slots-test COMMAND sakamoto-product-vpn-pending-slots-test)
+add_executable(sakamoto-product-skimg2-test
+  tests/host/product_skimg2_test.c
+  src/product/vpp/product_platform_caps.c
+  src/product/vpp/product_isa_crc32c.c
+  src/product/vpp/product_skimg2.c
+  src/product/vpp/product_resource_scope.c)
+target_include_directories(sakamoto-product-skimg2-test PRIVATE src/product/vpp)
+target_compile_definitions(sakamoto-product-skimg2-test PRIVATE SAKAMOTO_PRODUCT_SKIMG2_TEST_HOOKS=1)
+target_compile_features(sakamoto-product-skimg2-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-skimg2-test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(sakamoto-product-skimg2-test PRIVATE pthread)
+add_test(NAME sakamoto-product-skimg2-test COMMAND sakamoto-product-skimg2-test)
+add_executable(sakamoto-product-linux-tun-vnet-test
+  tests/host/product_linux_tun_vnet_test.c
+  "${PRODUCT_VPP_DIR}/product_linux_tun_vnet.c")
+target_include_directories(sakamoto-product-linux-tun-vnet-test PRIVATE "${PRODUCT_VPP_DIR}")
+target_compile_features(sakamoto-product-linux-tun-vnet-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-linux-tun-vnet-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME sakamoto-product-linux-tun-vnet-test COMMAND sakamoto-product-linux-tun-vnet-test)
 add_executable(sakamoto-product-vpn-tun-write-test
   tests/host/product_vpn_tun_write_test.c)
 target_include_directories(sakamoto-product-vpn-tun-write-test PRIVATE ${PRODUCT_INCLUDE_DIRS})
@@ -403,6 +477,34 @@ target_link_libraries(sakamoto-product-flow-expiry-test PRIVATE
   sakamoto_product_packet sakamoto_product_flow_entry)
 target_compile_options(sakamoto-product-flow-expiry-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-flow-expiry-test COMMAND sakamoto-product-flow-expiry-test)
+add_test(NAME sakamoto-product-flow-expiry-coalesce-test
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1
+    python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_flow_expiry_coalesce_test.py")
+add_test(NAME sakamoto-product-observation-frame-test
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1
+    python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_observation_frame_test.py")
+add_test(NAME sakamoto-product-consumer-terminal-test
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1
+    python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_consumer_terminal_test.py")
+add_test(NAME sakamoto-product-flow-pools-lifecycle-test
+  COMMAND "${CMAKE_COMMAND}" -E env PYTHONDONTWRITEBYTECODE=1
+    python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_flow_pools_lifecycle_test.py")
+
+add_executable(sakamoto-product-flow-slab-test tests/host/product_flow_slab_test.c)
+target_link_libraries(sakamoto-product-flow-slab-test PRIVATE sakamoto_product_flow_entry)
+target_compile_features(sakamoto-product-flow-slab-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-flow-slab-test PRIVATE -Wall -Wextra -Werror -pedantic)
+add_test(NAME sakamoto-product-flow-slab-test COMMAND sakamoto-product-flow-slab-test)
+
+add_executable(sakamoto-product-platform-caps-test
+  tests/host/product_platform_caps_test.c
+  src/product/vpp/product_platform_caps.c
+  src/product/vpp/product_isa_crc32c.c)
+target_include_directories(sakamoto-product-platform-caps-test PRIVATE src/product/vpp)
+target_compile_features(sakamoto-product-platform-caps-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-platform-caps-test PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(sakamoto-product-platform-caps-test PRIVATE pthread)
+add_test(NAME sakamoto-product-platform-caps-test COMMAND sakamoto-product-platform-caps-test)
 add_executable(sakamoto-product-root-receive-pool-test tests/host/product_root_receive_pool_test.c)
 target_include_directories(sakamoto-product-root-receive-pool-test PRIVATE ${PRODUCT_INCLUDE_DIRS})
 target_compile_options(sakamoto-product-root-receive-pool-test PRIVATE -Wall -Wextra -Werror -pedantic)
@@ -605,7 +707,7 @@ add_test(NAME sakamoto-product-http-policy-integration-test
     $<TARGET_FILE:sakamoto_product_domains>
     $<TARGET_FILE:sakamoto_product_dns>
     $<TARGET_FILE:sakamoto_dns_wire>
-    $<TARGET_FILE:sakamoto_lpi>
+    $<TARGET_FILE:sakamoto_svi_ffi>
     $<TARGET_FILE:sakamoto_quic_crypto>)
 
 add_executable(sakamoto-product-flow-dtls-test tests/host/product_flow_dtls_test.c)

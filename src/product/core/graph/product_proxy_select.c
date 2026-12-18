@@ -3,12 +3,14 @@
 
 /* NULL denotes an unavailable target, distinct from no request. */
 unsigned
-product_proxy_targets (const product_http_flow_t *http,
+product_proxy_targets (const product_http_flow_t *http, int has_denied,
+                       const product_http_request_t *pending,
                        const product_http_request_t *targets[PRODUCT_HTTP_PENDING + 1])
 {
   unsigned count = 0;
-  if (http->has_denied) targets[count++] = &http->denied;
-  for (unsigned i = 0; i < http->pending_count; ++i) targets[count++] = &http->pending[i];
+  if (has_denied) targets[count++] = &http->denied;
+  if (pending)
+    for (unsigned i = 0; i < http->pending_count; ++i) targets[count++] = &pending[i];
   if (!count)
     {
       if (http->unavailable) targets[count++] = NULL;

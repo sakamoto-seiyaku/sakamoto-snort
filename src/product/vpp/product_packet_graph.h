@@ -49,6 +49,7 @@ void product_packet_graph_quiesce (vlib_main_t *vm);
 /* Current owner, synchronous FlowEnd composition; releases only the exact
  * generation/incarnation's bounded DNS observation copies. */
 void product_packet_graph_dns_flow_end (vlib_main_t *, uint64_t generation, uint64_t incarnation);
+void product_packet_graph_skimg2_flow_end (vlib_main_t *, uint32_t slot, uint64_t incarnation);
 uint64_t product_packet_graph_dns_deadline (unsigned owner);
 void product_packet_graph_dns_expire (vlib_main_t *, uint64_t now_us);
 
@@ -156,6 +157,7 @@ typedef struct
   uint8_t matched;
   uint8_t terminal_preserved;
   uint8_t declared_action, actual_action, mode;
+  uint8_t root_ct_fastpath_promote;
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
   uint8_t policy_qualified;
 
@@ -208,12 +210,31 @@ typedef struct
 /* Adapter kind selects startup resource defaults, never packet/flow ownership. */
 int product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
                                         product_adapter_obligation_kind_t adapter_kind);
+void product_packet_graph_validate_root_lanes (u32 family_lanes, int cpu_fanout);
 void product_packet_graph_stop_external (vlib_main_t *vm);
 
 uint32_t product_packet_graph_trace_limit (void);
 uint32_t product_packet_graph_worker_count (void);
 uint64_t product_packet_graph_hash_seed (void);
 uint32_t product_packet_graph_handoff_credits (void);
+/* The TUN credit input and admit node share the terminal edge. */
+#define PRODUCT_ADMIT_TERMINAL_EDGE 0
+struct product_vpn_admit_hold;
+void product_packet_graph_retry_admit (vlib_main_t *vm, vlib_node_runtime_t *node,
+  struct product_vpn_admit_hold *hold, int stopping);
+/* Snapshot only. Admission still reserves the canonical owner's credit. */
+typedef struct {
+  uint64_t published, rejected;
+  uint64_t saturated_owner_mask, congested_owner_mask;
+  uint32_t remaining, min_owner_remaining, min_backlog, max_backlog;
+} product_primary_pressure_t;
+void product_packet_graph_primary_pressure(uint64_t generation, product_primary_pressure_t *out);
+/* Capture-only cursor, sampled on a change in the aggregate reject count. */
+uint64_t product_packet_graph_primary_reject_mask (uint64_t generation, uint64_t *previous);
+uint32_t product_packet_graph_primary_credit_available (uint32_t owner, uint64_t generation);
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+int product_packet_graph_primary_zero_configured (uint64_t generation);
+#endif
 uint32_t product_packet_graph_enabled (void);
 uint32_t product_packet_graph_accepting (void);
 uint64_t product_packet_graph_obligation_debt (void);
@@ -265,13 +286,23 @@ typedef struct
 u32 product_packet_graph_submit_external_batch (
   vlib_main_t *vm, const product_packet_graph_external_item_t *items,
   u32 count, u8 *accepted);
-/* Same ownership acceptance as submit_external; append a VPN return to the
- * producing node's native next frame. The registered next must be admit.
- * No private pending packet storage and no recursive graph execution. */
-int product_packet_graph_submit_vpn_return_next (
-  vlib_main_t *vm, vlib_node_runtime_t *node, u32 next, u32 buffer_index,
+/* Lifetime: one producing node invocation, with its registered admit next.
+ * Stage accepts ownership and charges graph debt synchronously. Flush only
+ * publishes already-owned indices and must precede return from the node. */
+#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE 64U
+typedef struct product_packet_graph_vpn_batch {
+  vlib_node_runtime_t *node;
+  u32 next, count;
+  u64 flush_ticks;
+  u8 flush_first;
+  u32 indices[PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE];
+} product_packet_graph_vpn_batch_t;
+int product_packet_graph_stage_vpn_return (
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch, u32 buffer_index,
   const product_platform_packet_facts_t *platform,
   const product_adapter_obligation_t *obligation);
+void product_packet_graph_flush_vpn_returns (
+  vlib_main_t *vm, product_packet_graph_vpn_batch_t *batch);
 
 int product_packet_graph_sni_query (uint64_t generation, uint32_t worker,
   uint32_t slot, uint64_t incarnation, sakamoto_product_sni_status_t *);
@@ -284,5 +315,7 @@ void product_packet_graph_dns_request_transport(vlib_main_t *, uint64_t generati
   uint32_t context, int context_known);
 void product_packet_graph_dns_transport_bound(vlib_main_t *, uint64_t generation,
   uint64_t session, uint64_t epoch, uint32_t context, int context_known);
+/* Owner-local idle reclamation of per-owner flow runtime, scope, and plan pages. */
+void product_packet_graph_reclaim_idle_owner (vlib_main_t *vm);
 
 #endif

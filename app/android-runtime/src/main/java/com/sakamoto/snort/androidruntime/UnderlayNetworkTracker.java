@@ -181,6 +181,16 @@ final class UnderlayNetworkTracker implements AutoCloseable {
         return servers.toArray(new InetAddress[0]);
     }
 
+    boolean isDefaultUnderlay(Underlay underlay) {
+        if (manager == null || underlay == null || underlay.network == null) return false;
+        try {
+            Network active = manager.getActiveNetwork();
+            return active != null && underlay.network.equals(active);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     synchronized void setUnderlayListener(UnderlayListener listener) {
         if (!active || !registered || underlayListener != null || listener == null)
             throw new IllegalStateException("underlay subscription unavailable or already attached");

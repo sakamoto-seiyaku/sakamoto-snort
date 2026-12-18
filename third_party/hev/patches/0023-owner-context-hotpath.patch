@@ -1,0 +1,853 @@
+--- a/third-part/lwip/src/core/tcp_in.c
++++ b/third-part/lwip/src/core/tcp_in.c
+@@ -68,33 +68,47 @@
+ /** Initial CWND calculation as defined RFC 2581 */
+ #define LWIP_TCP_CALC_INITIAL_CWND(mss) ((tcpwnd_size_t)LWIP_MIN((4U * (mss)), LWIP_MAX((2U * (mss)), 4380U)))
+
+-/* These variables are global to all functions involved in the input
+-   processing of TCP segments. They are set by the tcp_input()
+-   function. */
++/* The owner binding is stable for one synchronous input. Pass its address
++ * through the private call chain, including option parsing and ACK release.
++ * Keep lvalue semantics for the IP and PCB-list macros in this file. */
+ #include "hev-lwip-context.h"
+-#define hev_in_inseg (hev_lwip_context_current()->tcp_in_segment)
+-#define hev_in_tcphdr (hev_lwip_context_current()->tcp_in_header)
+-#define hev_in_tcphdr_optlen (hev_lwip_context_current()->tcp_in_option_length)
+-#define hev_in_tcphdr_opt1len (hev_lwip_context_current()->tcp_in_option_first)
+-#define hev_in_tcphdr_opt2 (hev_lwip_context_current()->tcp_in_option_second)
+-#define hev_in_tcp_optidx (hev_lwip_context_current()->tcp_in_option_index)
+-#define hev_in_seqno (hev_lwip_context_current()->tcp_in_sequence)
+-#define hev_in_ackno (hev_lwip_context_current()->tcp_in_acknowledgment)
+-#define hev_in_recv_acked (hev_lwip_context_current()->tcp_in_acked)
+-#define hev_in_tcplen (hev_lwip_context_current()->tcp_in_length)
+-#define hev_in_flags (hev_lwip_context_current()->tcp_in_flags)
+-#define hev_in_recv_flags (hev_lwip_context_current()->tcp_in_received_flags)
+-#define hev_in_recv_data (hev_lwip_context_current()->tcp_in_data)
++#undef ip_data
++#undef tcp_input_pcb
++#undef tcp_ticks
++#undef tcp_active_pcbs
++#undef tcp_active_pcbs_changed
++#undef tcp_tw_pcbs
++#undef tcp_listen_pcbs
++#define ip_data (hev_ctx->ip)
++#define tcp_input_pcb (hev_ctx->tcp_in_pcb)
++#define tcp_ticks (hev_ctx->tcp_clock)
++#define tcp_active_pcbs (hev_ctx->tcp_active)
++#define tcp_active_pcbs_changed (hev_ctx->tcp_changed)
++#define tcp_tw_pcbs (hev_ctx->tcp_timewait)
++#define tcp_listen_pcbs (hev_ctx->tcp_listeners)
++#define hev_in_inseg (hev_ctx->tcp_in_segment)
++#define hev_in_tcphdr (hev_ctx->tcp_in_header)
++#define hev_in_tcphdr_optlen (hev_ctx->tcp_in_option_length)
++#define hev_in_tcphdr_opt1len (hev_ctx->tcp_in_option_first)
++#define hev_in_tcphdr_opt2 (hev_ctx->tcp_in_option_second)
++#define hev_in_tcp_optidx (hev_ctx->tcp_in_option_index)
++#define hev_in_seqno (hev_ctx->tcp_in_sequence)
++#define hev_in_ackno (hev_ctx->tcp_in_acknowledgment)
++#define hev_in_recv_acked (hev_ctx->tcp_in_acked)
++#define hev_in_tcplen (hev_ctx->tcp_in_length)
++#define hev_in_flags (hev_ctx->tcp_in_flags)
++#define hev_in_recv_flags (hev_ctx->tcp_in_received_flags)
++#define hev_in_recv_data (hev_ctx->tcp_in_data)
+
+ /* Forward declarations. */
+-static err_t tcp_process(struct tcp_pcb *pcb);
+-static void tcp_receive(struct tcp_pcb *pcb);
+-static void tcp_parseopt(struct tcp_pcb *pcb);
+-
+-static void tcp_listen_input(struct tcp_pcb_listen *pcb);
+-static void tcp_timewait_input(struct tcp_pcb *pcb);
+-
+-static int tcp_input_delayed_close(struct tcp_pcb *pcb);
++static err_t tcp_process(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb);
++static void tcp_receive(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb);
++static void tcp_parseopt(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb);
++
++static void tcp_listen_input(hev_lwip_context_t * const hev_ctx, struct tcp_pcb_listen *pcb);
++static void tcp_timewait_input(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb);
++
++static int tcp_input_delayed_close(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb);
+
+ #if LWIP_TCP_SACK_OUT
+ static void tcp_add_sack(struct tcp_pcb *pcb, u32_t left, u32_t right);
+@@ -116,6 +130,7 @@
+ void
+ tcp_input(struct pbuf *p, struct netif *inp)
+ {
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
+   struct tcp_pcb *pcb, *prev;
+   struct tcp_pcb_listen *lpcb;
+ #if SO_REUSE
+@@ -244,9 +259,8 @@
+
+   /* The owner indexes every passive-open PCB until ext-arg destruction.
+    * Rejoin the normal guard and protocol paths, including TIME_WAIT. */
+-  hev_lwip_context_t *ctx = hev_lwip_context_current();
+-  if (ctx->tcp_lookup) {
+-    pcb = ctx->tcp_lookup(ctx->tcp_opaque, ctx->tcp_in_header->src, ctx->tcp_in_header->dest);
++  if (hev_ctx->tcp_lookup) {
++    pcb = hev_ctx->tcp_lookup(hev_ctx->tcp_opaque, hev_ctx->tcp_in_header->src, hev_ctx->tcp_in_header->dest);
+     if (!pcb) goto lookup_listener;
+     if (pcb->state == TIME_WAIT) goto matched_timewait;
+     goto matched_active;
+@@ -315,7 +329,7 @@
+                                        hev_in_tcphdr_opt2, p) == ERR_OK)
+ #endif
+         {
+-          tcp_timewait_input(pcb);
++          tcp_timewait_input(hev_ctx, pcb);
+         }
+         pbuf_free(p);
+         return;
+@@ -394,7 +408,7 @@
+                                      hev_in_tcphdr_opt1len, hev_in_tcphdr_opt2, p) == ERR_OK)
+ #endif
+       {
+-        tcp_listen_input(lpcb);
++        tcp_listen_input(hev_ctx, lpcb);
+       }
+       pbuf_free(p);
+       return;
+@@ -454,9 +468,9 @@
+     }
+     tcp_input_pcb = pcb;
+     enum tcp_state before = pcb->state;
+-    err = tcp_process(pcb);
+-    if (err != ERR_ABRT && before != pcb->state && ctx->tcp_transition) {
+-      ctx->tcp_transition(pcb);
++    err = tcp_process(hev_ctx, pcb);
++    if (err != ERR_ABRT && before != pcb->state && hev_ctx->tcp_transition) {
++      hev_ctx->tcp_transition(pcb);
+     }
+     /* A return value of ERR_ABRT means that tcp_abort() was called
+        and that the pcb has been freed. If so, we don't do anything. */
+@@ -494,7 +508,7 @@
+           }
+           hev_in_recv_acked = 0;
+         }
+-        if (tcp_input_delayed_close(pcb)) {
++        if (tcp_input_delayed_close(hev_ctx, pcb)) {
+           goto aborted;
+         }
+ #if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+@@ -568,11 +582,11 @@
+         }
+
+         tcp_input_pcb = NULL;
+-        if (tcp_input_delayed_close(pcb)) {
++        if (tcp_input_delayed_close(hev_ctx, pcb)) {
+           goto aborted;
+         }
+         /* Try to send something out. */
+-        tcp_output(pcb);
++        hev_lwip_tcp_output(hev_ctx, pcb);
+ #if TCP_INPUT_DEBUG
+ #if TCP_DEBUG
+         tcp_debug_print_state(pcb->state);
+@@ -619,7 +633,7 @@
+  * @returns 1 if the pcb has been closed and deallocated, 0 otherwise
+  */
+ static int
+-tcp_input_delayed_close(struct tcp_pcb *pcb)
++tcp_input_delayed_close(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb)
+ {
+   LWIP_ASSERT("tcp_input_delayed_close: invalid pcb", pcb != NULL);
+
+@@ -649,7 +663,7 @@
+  *       involved is passed as a parameter to this function
+  */
+ static void
+-tcp_listen_input(struct tcp_pcb_listen *pcb)
++tcp_listen_input(hev_lwip_context_t * const hev_ctx, struct tcp_pcb_listen *pcb)
+ {
+   struct tcp_pcb *npcb;
+   u32_t iss;
+@@ -723,7 +737,7 @@
+     TCP_REG_ACTIVE(npcb);
+
+     /* Parse any options in the SYN. */
+-    tcp_parseopt(npcb);
++    tcp_parseopt(hev_ctx, npcb);
+     npcb->snd_wnd = hev_in_tcphdr->wnd;
+     npcb->snd_wnd_max = npcb->snd_wnd;
+
+@@ -746,7 +760,7 @@
+       tcp_abandon(npcb, 0);
+       return;
+     }
+-    tcp_output(npcb);
++    hev_lwip_tcp_output(hev_ctx, npcb);
+   }
+   return;
+ }
+@@ -761,7 +775,7 @@
+  *       involved is passed as a parameter to this function
+  */
+ static void
+-tcp_timewait_input(struct tcp_pcb *pcb)
++tcp_timewait_input(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb)
+ {
+   /* RFC 1337: in TIME_WAIT, ignore RST and ACK FINs + any 'acceptable' segments */
+   /* RFC 793 3.9 Event Processing - Segment Arrives:
+@@ -793,7 +807,7 @@
+   if ((hev_in_tcplen > 0)) {
+     /* Acknowledge data, FIN or out-of-window SYN */
+     tcp_ack_now(pcb);
+-    tcp_output(pcb);
++    hev_lwip_tcp_output(hev_ctx, pcb);
+   }
+   return;
+ }
+@@ -810,7 +824,7 @@
+  *       involved is passed as a parameter to this function
+  */
+ static err_t
+-tcp_process(struct tcp_pcb *pcb)
++tcp_process(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb)
+ {
+   struct tcp_seg *rseg;
+   u8_t acceptable = 0;
+@@ -872,7 +886,7 @@
+   pcb->keep_cnt_sent = 0;
+   pcb->persist_probe = 0;
+
+-  tcp_parseopt(pcb);
++  tcp_parseopt(hev_ctx, pcb);
+
+   if (hev_in_flags & TCP_SYN) {
+     /* accept SYN only in 2 states: */
+@@ -988,7 +1002,7 @@
+           }
+           /* If there was any data contained within this ACK,
+            * we'd better pass it on to the application as well. */
+-          tcp_receive(pcb);
++          tcp_receive(hev_ctx, pcb);
+
+           /* Prevent ACK for SYN to generate a sent event */
+           if (hev_in_recv_acked != 0) {
+@@ -1014,14 +1028,14 @@
+     case CLOSE_WAIT:
+     /* FALLTHROUGH */
+     case ESTABLISHED:
+-      tcp_receive(pcb);
++      tcp_receive(hev_ctx, pcb);
+       if (hev_in_recv_flags & TF_GOT_FIN) { /* passive close */
+         tcp_ack_now(pcb);
+         pcb->state = CLOSE_WAIT;
+       }
+       break;
+     case FIN_WAIT_1:
+-      tcp_receive(pcb);
++      tcp_receive(hev_ctx, pcb);
+       if (hev_in_recv_flags & TF_GOT_FIN) {
+         if ((hev_in_flags & TCP_ACK) && (hev_in_ackno == pcb->snd_nxt) &&
+             pcb->unsent == NULL) {
+@@ -1042,7 +1056,7 @@
+       }
+       break;
+     case FIN_WAIT_2:
+-      tcp_receive(pcb);
++      tcp_receive(hev_ctx, pcb);
+       if (hev_in_recv_flags & TF_GOT_FIN) {
+         LWIP_DEBUGF(TCP_DEBUG, ("TCP connection closed: FIN_WAIT_2 %"U16_F" -> %"U16_F".\n", hev_in_inseg.tcphdr->src, hev_in_inseg.tcphdr->dest));
+         tcp_ack_now(pcb);
+@@ -1053,7 +1067,7 @@
+       }
+       break;
+     case CLOSING:
+-      tcp_receive(pcb);
++      tcp_receive(hev_ctx, pcb);
+       if ((hev_in_flags & TCP_ACK) && hev_in_ackno == pcb->snd_nxt && pcb->unsent == NULL) {
+         LWIP_DEBUGF(TCP_DEBUG, ("TCP connection closed: CLOSING %"U16_F" -> %"U16_F".\n", hev_in_inseg.tcphdr->src, hev_in_inseg.tcphdr->dest));
+         tcp_pcb_purge(pcb);
+@@ -1063,7 +1077,7 @@
+       }
+       break;
+     case LAST_ACK:
+-      tcp_receive(pcb);
++      tcp_receive(hev_ctx, pcb);
+       if ((hev_in_flags & TCP_ACK) && hev_in_ackno == pcb->snd_nxt && pcb->unsent == NULL) {
+         LWIP_DEBUGF(TCP_DEBUG, ("TCP connection closed: LAST_ACK %"U16_F" -> %"U16_F".\n", hev_in_inseg.tcphdr->src, hev_in_inseg.tcphdr->dest));
+         /* bugfix #21699: don't set pcb->state to CLOSED here or we risk leaking segments */
+@@ -1083,7 +1097,7 @@
+  * Called from tcp_receive()
+  */
+ static void
+-tcp_oos_insert_segment(struct tcp_seg *cseg, struct tcp_seg *next)
++tcp_oos_insert_segment(hev_lwip_context_t * const hev_ctx, struct tcp_seg *cseg, struct tcp_seg *next)
+ {
+   struct tcp_seg *old_seg;
+
+@@ -1120,7 +1134,7 @@
+
+ /** Remove segments from a list if the incoming ACK acknowledges them */
+ static struct tcp_seg *
+-tcp_free_acked_segments(struct tcp_pcb *pcb, struct tcp_seg *seg_list, const char *dbg_list_name,
++tcp_free_acked_segments(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb, struct tcp_seg *seg_list, const char *dbg_list_name,
+                         struct tcp_seg *dbg_other_seg_list)
+ {
+   struct tcp_seg *next;
+@@ -1173,7 +1187,7 @@
+  * Called from tcp_process().
+  */
+ static void
+-tcp_receive(struct tcp_pcb *pcb)
++tcp_receive(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb)
+ {
+   s16_t m;
+   u32_t right_wnd_edge;
+@@ -1309,14 +1323,14 @@
+
+       /* Remove segment from the unacknowledged list if the incoming
+          ACK acknowledges them. */
+-      pcb->unacked = tcp_free_acked_segments(pcb, pcb->unacked, "unacked", pcb->unsent);
++      pcb->unacked = tcp_free_acked_segments(hev_ctx, pcb, pcb->unacked, "unacked", pcb->unsent);
+       /* We go through the ->unsent list to see if any of the segments
+          on the list are acknowledged by the ACK. This may seem
+          strange since an "unsent" segment shouldn't be acked. The
+          rationale is that lwIP puts all outstanding segments on the
+          ->unsent list after a retransmission, so these segments may
+          in fact have been sent once. */
+-      pcb->unsent = tcp_free_acked_segments(pcb, pcb->unsent, "unsent", pcb->unacked);
++      pcb->unsent = tcp_free_acked_segments(hev_ctx, pcb, pcb->unsent, "unsent", pcb->unacked);
+
+       /* If there's nothing left to acknowledge, stop the retransmit
+          timer, otherwise reset it to start again */
+@@ -1729,7 +1743,7 @@
+                   } else {
+                     pcb->ooseq = cseg;
+                   }
+-                  tcp_oos_insert_segment(cseg, next);
++                  tcp_oos_insert_segment(hev_ctx, cseg, next);
+                 }
+                 break;
+               } else {
+@@ -1748,7 +1762,7 @@
+                   struct tcp_seg *cseg = tcp_seg_copy(&hev_in_inseg);
+                   if (cseg != NULL) {
+                     pcb->ooseq = cseg;
+-                    tcp_oos_insert_segment(cseg, next);
++                    tcp_oos_insert_segment(hev_ctx, cseg, next);
+                   }
+                   break;
+                 }
+@@ -1769,7 +1783,7 @@
+                       pbuf_realloc(prev->p, prev->len);
+                     }
+                     prev->next = cseg;
+-                    tcp_oos_insert_segment(cseg, next);
++                    tcp_oos_insert_segment(hev_ctx, cseg, next);
+                   }
+                   break;
+                 }
+@@ -1923,7 +1937,7 @@
+ }
+
+ static u8_t
+-tcp_get_next_optbyte(void)
++tcp_get_next_optbyte(hev_lwip_context_t * const hev_ctx)
+ {
+   u16_t optidx = hev_in_tcp_optidx++;
+   if ((hev_in_tcphdr_opt2 == NULL) || (optidx < hev_in_tcphdr_opt1len)) {
+@@ -1944,7 +1958,7 @@
+  * @param pcb the tcp_pcb for which a segment arrived
+  */
+ static void
+-tcp_parseopt(struct tcp_pcb *pcb)
++tcp_parseopt(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb)
+ {
+   u8_t data;
+   u16_t mss;
+@@ -1957,7 +1971,7 @@
+   /* Parse the TCP MSS option, if present. */
+   if (hev_in_tcphdr_optlen != 0) {
+     for (hev_in_tcp_optidx = 0; hev_in_tcp_optidx < hev_in_tcphdr_optlen; ) {
+-      u8_t opt = tcp_get_next_optbyte();
++      u8_t opt = tcp_get_next_optbyte(hev_ctx);
+       switch (opt) {
+         case LWIP_TCP_OPT_EOL:
+           /* End of options. */
+@@ -1969,27 +1983,27 @@
+           break;
+         case LWIP_TCP_OPT_MSS:
+           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: MSS\n"));
+-          if (tcp_get_next_optbyte() != LWIP_TCP_OPT_LEN_MSS || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_MSS) > hev_in_tcphdr_optlen) {
++          if (tcp_get_next_optbyte(hev_ctx) != LWIP_TCP_OPT_LEN_MSS || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_MSS) > hev_in_tcphdr_optlen) {
+             /* Bad length */
+             LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad length\n"));
+             return;
+           }
+           /* An MSS option with the right option length. */
+-          mss = (u16_t)(tcp_get_next_optbyte() << 8);
+-          mss |= tcp_get_next_optbyte();
++          mss = (u16_t)(tcp_get_next_optbyte(hev_ctx) << 8);
++          mss |= tcp_get_next_optbyte(hev_ctx);
+           /* Limit the mss to the configured TCP_MSS and prevent division by zero */
+           pcb->mss = ((mss > TCP_MSS) || (mss == 0)) ? TCP_MSS : mss;
+           break;
+ #if LWIP_WND_SCALE
+         case LWIP_TCP_OPT_WS:
+           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: WND_SCALE\n"));
+-          if (tcp_get_next_optbyte() != LWIP_TCP_OPT_LEN_WS || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_WS) > hev_in_tcphdr_optlen) {
++          if (tcp_get_next_optbyte(hev_ctx) != LWIP_TCP_OPT_LEN_WS || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_WS) > hev_in_tcphdr_optlen) {
+             /* Bad length */
+             LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad length\n"));
+             return;
+           }
+           /* An WND_SCALE option with the right option length. */
+-          data = tcp_get_next_optbyte();
++          data = tcp_get_next_optbyte(hev_ctx);
+           /* If syn was received with wnd scale option,
+              activate wnd scale opt, but only if this is not a retransmission */
+           if ((hev_in_flags & TCP_SYN) && !(pcb->flags & TF_WND_SCALE)) {
+@@ -2009,16 +2023,16 @@
+ #if LWIP_TCP_TIMESTAMPS
+         case LWIP_TCP_OPT_TS:
+           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: TS\n"));
+-          if (tcp_get_next_optbyte() != LWIP_TCP_OPT_LEN_TS || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_TS) > hev_in_tcphdr_optlen) {
++          if (tcp_get_next_optbyte(hev_ctx) != LWIP_TCP_OPT_LEN_TS || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_TS) > hev_in_tcphdr_optlen) {
+             /* Bad length */
+             LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad length\n"));
+             return;
+           }
+           /* TCP timestamp option with valid length */
+-          tsval = tcp_get_next_optbyte();
+-          tsval |= (tcp_get_next_optbyte() << 8);
+-          tsval |= (tcp_get_next_optbyte() << 16);
+-          tsval |= (tcp_get_next_optbyte() << 24);
++          tsval = tcp_get_next_optbyte(hev_ctx);
++          tsval |= (tcp_get_next_optbyte(hev_ctx) << 8);
++          tsval |= (tcp_get_next_optbyte(hev_ctx) << 16);
++          tsval |= (tcp_get_next_optbyte(hev_ctx) << 24);
+           if (hev_in_flags & TCP_SYN) {
+             pcb->ts_recent = lwip_ntohl(tsval);
+             /* Enable sending timestamps in every segment now that we know
+@@ -2034,7 +2048,7 @@
+ #if LWIP_TCP_SACK_OUT
+         case LWIP_TCP_OPT_SACK_PERM:
+           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: SACK_PERM\n"));
+-          if (tcp_get_next_optbyte() != LWIP_TCP_OPT_LEN_SACK_PERM || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_SACK_PERM) > hev_in_tcphdr_optlen) {
++          if (tcp_get_next_optbyte(hev_ctx) != LWIP_TCP_OPT_LEN_SACK_PERM || (hev_in_tcp_optidx - 2 + LWIP_TCP_OPT_LEN_SACK_PERM) > hev_in_tcphdr_optlen) {
+             /* Bad length */
+             LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad length\n"));
+             return;
+@@ -2048,7 +2062,7 @@
+ #endif /* LWIP_TCP_SACK_OUT */
+         default:
+           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: other\n"));
+-          data = tcp_get_next_optbyte();
++          data = tcp_get_next_optbyte(hev_ctx);
+           if (data < 2) {
+             LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad length\n"));
+             /* If the length field is zero, the options are malformed
+@@ -2066,6 +2080,7 @@
+ void
+ tcp_trigger_input_pcb_close(void)
+ {
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
+   hev_in_recv_flags |= TF_CLOSED;
+ }
+
+--- a/third-part/lwip/src/core/tcp_out.c
++++ b/third-part/lwip/src/core/tcp_out.c
+@@ -126,7 +126,8 @@
+ #endif
+
+ /* Forward declarations.*/
+-static err_t tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif);
++static err_t tcp_output_segment(hev_lwip_context_t * const hev_ctx, struct tcp_seg *seg,
++                   struct tcp_pcb *pcb, struct netif *netif);
+ static err_t tcp_output_control_segment_netif(const struct tcp_pcb *pcb, struct pbuf *p,
+                                               const ip_addr_t *src, const ip_addr_t *dst,
+                                               struct netif *netif);
+@@ -1243,6 +1244,12 @@
+ err_t
+ tcp_output(struct tcp_pcb *pcb)
+ {
++  return hev_lwip_tcp_output(hev_lwip_context_current(), pcb);
++}
++
++err_t
++hev_lwip_tcp_output(hev_lwip_context_t * const hev_ctx, struct tcp_pcb *pcb)
++{
+   struct tcp_seg *seg, *useg;
+   u32_t wnd, snd_nxt;
+   err_t err;
+@@ -1262,7 +1269,7 @@
+      code. If so, we do not output anything. Instead, we rely on the
+      input processing code to call us when input processing is done
+      with. */
+-  if (tcp_input_pcb == pcb) {
++  if (hev_ctx->tcp_in_pcb == pcb) {
+     return ERR_OK;
+   }
+
+@@ -1364,7 +1371,7 @@
+       TCPH_SET_FLAG(seg->tcphdr, TCP_ACK);
+     }
+
+-    err = tcp_output_segment(seg, pcb, netif);
++    err = tcp_output_segment(hev_ctx, seg, pcb, netif);
+     if (err != ERR_OK) {
+       /* segment could not be sent, for whatever reason */
+       tcp_set_flags(pcb, TF_NAGLEMEMERR);
+@@ -1460,7 +1467,8 @@
+  * @param netif the netif used to send the segment
+  */
+ static err_t
+-tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif)
++tcp_output_segment(hev_lwip_context_t * const hev_ctx, struct tcp_seg *seg,
++                   struct tcp_pcb *pcb, struct netif *netif)
+ {
+   err_t err;
+   u16_t len;
+@@ -1544,7 +1552,7 @@
+   }
+
+   if (pcb->rttest == 0) {
+-    pcb->rttest = tcp_ticks;
++    pcb->rttest = hev_ctx->tcp_clock;
+     pcb->rtseq = lwip_ntohl(seg->tcphdr->seqno);
+
+     LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_output_segment: rtseq %"U32_F"\n", pcb->rtseq));
+@@ -1612,11 +1620,11 @@
+   TCP_STATS_INC(tcp.xmit);
+
+   NETIF_SET_HINTS(netif, &(pcb->netif_hints));
+-  const struct tcp_pcb *previous_output = hev_lwip_context_current()->tcp_output_pcb;
+-  hev_lwip_context_current()->tcp_output_pcb = pcb;
++  const struct tcp_pcb *previous_output = hev_ctx->tcp_output_pcb;
++  hev_ctx->tcp_output_pcb = pcb;
+   err = ip_output_if(seg->p, &pcb->local_ip, &pcb->remote_ip, pcb->ttl,
+                      pcb->tos, IP_PROTO_TCP, netif);
+-  hev_lwip_context_current()->tcp_output_pcb = previous_output;
++  hev_ctx->tcp_output_pcb = previous_output;
+   NETIF_RESET_HINTS(netif);
+
+ #if TCP_CHECKSUM_ON_COPY
+@@ -1958,6 +1966,7 @@
+ {
+   err_t err;
+   u8_t ttl, tos;
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
+
+   LWIP_ASSERT("tcp_output_control_segment_netif: no netif given", netif != NULL);
+
+@@ -1978,10 +1987,10 @@
+     tos = 0;
+   }
+   TCP_STATS_INC(tcp.xmit);
+-  const struct tcp_pcb *previous_output = hev_lwip_context_current()->tcp_output_pcb;
+-  hev_lwip_context_current()->tcp_output_pcb = pcb;
++  const struct tcp_pcb *previous_output = hev_ctx->tcp_output_pcb;
++  hev_ctx->tcp_output_pcb = pcb;
+   err = ip_output_if(p, src, dst, ttl, tos, IP_PROTO_TCP, netif);
+-  hev_lwip_context_current()->tcp_output_pcb = previous_output;
++  hev_ctx->tcp_output_pcb = previous_output;
+   NETIF_RESET_HINTS(netif);
+
+   pbuf_free(p);
+--- a/third-part/lwip/src/core/tcp.c
++++ b/third-part/lwip/src/core/tcp.c
+@@ -183,9 +183,6 @@
+
+ /* tcp_active_pcbs_changed: owner storage. */
+
+-/** Timer counter to handle calling slow-timer from tcp_tmr() */
+-#define tcp_timer (hev_lwip_context_current()->tcp_timer_phase)
+-#define tcp_timer_ctr (hev_lwip_context_current()->tcp_timer_count)
+ static u16_t tcp_new_port(void);
+
+ static err_t tcp_close_shutdown_fin(struct tcp_pcb *pcb);
+@@ -232,10 +229,11 @@
+ void
+ tcp_tmr(void)
+ {
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
+   /* Call tcp_fasttmr() every 250 ms */
+   tcp_fasttmr();
+
+-  if (++tcp_timer & 1) {
++  if (++hev_ctx->tcp_timer_phase & 1) {
+     /* Call tcp_slowtmr() every 500 ms, i.e., every other timer
+        tcp_tmr() is called. */
+     tcp_slowtmr();
+@@ -1258,7 +1256,7 @@
+ tcp_slowtmr(void)
+ {
+   struct tcp_pcb *pcb, *prev;
+-  hev_lwip_context_t *ctx = hev_lwip_context_current();
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
+   int fin_managed;
+   u8_t pcb_remove;      /* flag if a PCB should be removed */
+   u8_t pcb_reset;       /* flag if a RST should be sent when removing */
+@@ -1266,13 +1264,13 @@
+
+   err = ERR_OK;
+
+-  ++tcp_ticks;
+-  ++tcp_timer_ctr;
++  ++hev_ctx->tcp_clock;
++  ++hev_ctx->tcp_timer_count;
+
+ tcp_slowtmr_start:
+   /* Steps through all of the active PCBs. */
+   prev = NULL;
+-  pcb = tcp_active_pcbs;
++  pcb = hev_ctx->tcp_active;
+   if (pcb == NULL) {
+     LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: no active pcbs\n"));
+   }
+@@ -1281,13 +1279,13 @@
+     LWIP_ASSERT("tcp_slowtmr: active pcb->state != CLOSED", pcb->state != CLOSED);
+     LWIP_ASSERT("tcp_slowtmr: active pcb->state != LISTEN", pcb->state != LISTEN);
+     LWIP_ASSERT("tcp_slowtmr: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
+-    if (pcb->last_timer == tcp_timer_ctr) {
++    if (pcb->last_timer == hev_ctx->tcp_timer_count) {
+       /* skip this pcb, we have already processed it */
+       prev = pcb;
+       pcb = pcb->next;
+       continue;
+     }
+-    pcb->last_timer = tcp_timer_ctr;
++    pcb->last_timer = hev_ctx->tcp_timer_count;
+
+     pcb_remove = 0;
+     pcb_reset = 0;
+@@ -1320,7 +1318,7 @@
+               /* snd_wnd not fully closed, split unsent head and fill window */
+             } else {
+               if (tcp_split_unsent_seg(pcb, (u16_t)pcb->snd_wnd) == ERR_OK) {
+-                if (tcp_output(pcb) == ERR_OK) {
++                if (hev_lwip_tcp_output(hev_ctx, pcb) == ERR_OK) {
+                   /* sending will cancel persist timer, else retry with current slot */
+                   next_slot = 0;
+                 }
+@@ -1342,8 +1340,8 @@
+
+         /* Leave deferred FINs on their real queues. Never bypass the
+          * retry limit above or the LAST_ACK lifetime check below. */
+-        fin_managed = pcb->state == LAST_ACK && ctx->tcp_fin_schedule &&
+-                      ctx->tcp_fin_schedule(pcb);
++        fin_managed = pcb->state == LAST_ACK && hev_ctx->tcp_fin_schedule &&
++                      hev_ctx->tcp_fin_schedule(pcb);
+         if (!fin_managed && pcb->rtime >= pcb->rto) {
+           tcp_slowtmr_rexmit(pcb);
+         }
+@@ -1355,7 +1353,7 @@
+       if (pcb->flags & TF_RXCLOSED) {
+         /* PCB was fully closed (either through close() or SHUT_RDWR):
+            normal FIN-WAIT timeout handling. */
+-        if ((u32_t)(tcp_ticks - pcb->tmr) >
++        if ((u32_t)(hev_ctx->tcp_clock - pcb->tmr) >
+             TCP_FIN_WAIT_TIMEOUT / TCP_SLOW_INTERVAL) {
+           ++pcb_remove;
+           LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: removing pcb stuck in FIN-WAIT-2\n"));
+@@ -1367,7 +1365,7 @@
+     if (ip_get_option(pcb, SOF_KEEPALIVE) &&
+         ((pcb->state == ESTABLISHED) ||
+          (pcb->state == CLOSE_WAIT))) {
+-      if ((u32_t)(tcp_ticks - pcb->tmr) >
++      if ((u32_t)(hev_ctx->tcp_clock - pcb->tmr) >
+           (pcb->keep_idle + TCP_KEEP_DUR(pcb)) / TCP_SLOW_INTERVAL) {
+         LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: KEEPALIVE timeout. Aborting connection to "));
+         ip_addr_debug_print_val(TCP_DEBUG, pcb->remote_ip);
+@@ -1375,7 +1373,7 @@
+
+         ++pcb_remove;
+         ++pcb_reset;
+-      } else if ((u32_t)(tcp_ticks - pcb->tmr) >
++      } else if ((u32_t)(hev_ctx->tcp_clock - pcb->tmr) >
+                  (pcb->keep_idle + pcb->keep_cnt_sent * TCP_KEEP_INTVL(pcb))
+                  / TCP_SLOW_INTERVAL) {
+         err = tcp_keepalive(pcb);
+@@ -1390,7 +1388,7 @@
+        be retransmitted). */
+ #if TCP_QUEUE_OOSEQ
+     if (pcb->ooseq != NULL &&
+-        (tcp_ticks - pcb->tmr >= (u32_t)pcb->rto * TCP_OOSEQ_TIMEOUT)) {
++        (hev_ctx->tcp_clock - pcb->tmr >= (u32_t)pcb->rto * TCP_OOSEQ_TIMEOUT)) {
+       LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: dropping OOSEQ queued data\n"));
+       tcp_free_ooseq(pcb);
+     }
+@@ -1398,7 +1396,7 @@
+
+     /* Check if this PCB has stayed too long in SYN-RCVD */
+     if (pcb->state == SYN_RCVD) {
+-      if ((u32_t)(tcp_ticks - pcb->tmr) >
++      if ((u32_t)(hev_ctx->tcp_clock - pcb->tmr) >
+           TCP_SYN_RCVD_TIMEOUT / TCP_SLOW_INTERVAL) {
+         ++pcb_remove;
+         LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: removing pcb stuck in SYN-RCVD\n"));
+@@ -1407,7 +1405,7 @@
+
+     /* Check if this PCB has stayed too long in LAST-ACK */
+     if (pcb->state == LAST_ACK) {
+-      if ((u32_t)(tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
++      if ((u32_t)(hev_ctx->tcp_clock - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
+         ++pcb_remove;
+         LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: removing pcb stuck in LAST-ACK\n"));
+       }
+@@ -1424,12 +1422,12 @@
+       tcp_pcb_purge(pcb);
+       /* Remove PCB from tcp_active_pcbs list. */
+       if (prev != NULL) {
+-        LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs", pcb != tcp_active_pcbs);
++        LWIP_ASSERT("tcp_slowtmr: middle tcp != hev_ctx->tcp_active", pcb != hev_ctx->tcp_active);
+         prev->next = pcb->next;
+       } else {
+         /* This PCB was the first. */
+-        LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_active_pcbs", tcp_active_pcbs == pcb);
+-        tcp_active_pcbs = pcb->next;
++        LWIP_ASSERT("tcp_slowtmr: first pcb == hev_ctx->tcp_active", hev_ctx->tcp_active == pcb);
++        hev_ctx->tcp_active = pcb->next;
+       }
+
+       if (pcb_reset) {
+@@ -1443,9 +1441,9 @@
+       pcb = pcb->next;
+       tcp_free(pcb2);
+
+-      tcp_active_pcbs_changed = 0;
++      hev_ctx->tcp_changed = 0;
+       TCP_EVENT_ERR(last_state, err_fn, err_arg, ERR_ABRT);
+-      if (tcp_active_pcbs_changed) {
++      if (hev_ctx->tcp_changed) {
+         goto tcp_slowtmr_start;
+       }
+     } else {
+@@ -1464,33 +1462,33 @@
+       if (prev->polltmr >= prev->pollinterval) {
+         prev->polltmr = 0;
+         LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: polling application\n"));
+-        tcp_active_pcbs_changed = 0;
++        hev_ctx->tcp_changed = 0;
+         TCP_EVENT_POLL(prev, err);
+-        if (tcp_active_pcbs_changed) {
++        if (hev_ctx->tcp_changed) {
+           goto tcp_slowtmr_start;
+         }
+         /* if err == ERR_ABRT, 'prev' is already deallocated */
+         if (err == ERR_OK) {
+-          tcp_output(prev);
++          hev_lwip_tcp_output(hev_ctx, prev);
+         }
+       }
+     }
+   }
+
+   /* Once per tick, outside the active-list restart loop. */
+-  if (ctx->tcp_fin_drain) {
+-    ctx->tcp_fin_drain(ctx->tcp_opaque, tcp_slowtmr_rexmit);
++  if (hev_ctx->tcp_fin_drain) {
++    hev_ctx->tcp_fin_drain(hev_ctx->tcp_opaque, tcp_slowtmr_rexmit);
+   }
+
+   /* Steps through all of the TIME-WAIT PCBs. */
+   prev = NULL;
+-  pcb = tcp_tw_pcbs;
++  pcb = hev_ctx->tcp_timewait;
+   while (pcb != NULL) {
+     LWIP_ASSERT("tcp_slowtmr: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
+     pcb_remove = 0;
+
+     /* Check if this PCB has stayed long enough in TIME-WAIT */
+-    if ((u32_t)(tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
++    if ((u32_t)(hev_ctx->tcp_clock - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
+       ++pcb_remove;
+     }
+
+@@ -1500,12 +1498,12 @@
+       tcp_pcb_purge(pcb);
+       /* Remove PCB from tcp_tw_pcbs list. */
+       if (prev != NULL) {
+-        LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_tw_pcbs", pcb != tcp_tw_pcbs);
++        LWIP_ASSERT("tcp_slowtmr: middle tcp != hev_ctx->tcp_timewait", pcb != hev_ctx->tcp_timewait);
+         prev->next = pcb->next;
+       } else {
+         /* This PCB was the first. */
+-        LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_tw_pcbs", tcp_tw_pcbs == pcb);
+-        tcp_tw_pcbs = pcb->next;
++        LWIP_ASSERT("tcp_slowtmr: first pcb == hev_ctx->tcp_timewait", hev_ctx->tcp_timewait == pcb);
++        hev_ctx->tcp_timewait = pcb->next;
+       }
+       pcb2 = pcb;
+       pcb = pcb->next;
+@@ -1526,22 +1524,23 @@
+ void
+ tcp_fasttmr(void)
+ {
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
+   struct tcp_pcb *pcb;
+
+-  ++tcp_timer_ctr;
++  ++hev_ctx->tcp_timer_count;
+
+ tcp_fasttmr_start:
+-  pcb = tcp_active_pcbs;
++  pcb = hev_ctx->tcp_active;
+
+   while (pcb != NULL) {
+-    if (pcb->last_timer != tcp_timer_ctr) {
++    if (pcb->last_timer != hev_ctx->tcp_timer_count) {
+       struct tcp_pcb *next;
+-      pcb->last_timer = tcp_timer_ctr;
++      pcb->last_timer = hev_ctx->tcp_timer_count;
+       /* send delayed ACKs */
+       if (pcb->flags & TF_ACK_DELAY) {
+         LWIP_DEBUGF(TCP_DEBUG, ("tcp_fasttmr: delayed ACK\n"));
+         tcp_ack_now(pcb);
+-        tcp_output(pcb);
++        hev_lwip_tcp_output(hev_ctx, pcb);
+         tcp_clear_flags(pcb, TF_ACK_DELAY | TF_ACK_NOW);
+       }
+       /* send pending FIN */
+@@ -1555,9 +1554,9 @@
+
+       /* If there is data which was previously "refused" by upper layer */
+       if (pcb->refused_data != NULL) {
+-        tcp_active_pcbs_changed = 0;
++        hev_ctx->tcp_changed = 0;
+         tcp_process_refused_data(pcb);
+-        if (tcp_active_pcbs_changed) {
++        if (hev_ctx->tcp_changed) {
+           /* application callback has changed the pcb list: restart the loop */
+           goto tcp_fasttmr_start;
+         }
+@@ -1754,6 +1753,7 @@
+ struct tcp_pcb *
+ tcp_alloc(u8_t prio)
+ {
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
+   struct tcp_pcb *pcb;
+
+   LWIP_ASSERT_CORE_LOCKED();
+@@ -1778,8 +1778,8 @@
+     pcb->sv = LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL;
+     pcb->rtime = -1;
+     pcb->cwnd = 1;
+-    pcb->tmr = tcp_ticks;
+-    pcb->last_timer = tcp_timer_ctr;
++    pcb->tmr = hev_ctx->tcp_clock;
++    pcb->last_timer = hev_ctx->tcp_timer_count;
+
+     /* RFC 5681 recommends setting ssthresh arbitrarily high and gives an example
+     of using the largest advertised receive window.  We've seen complications with
+@@ -2099,12 +2099,13 @@
+   LWIP_ASSERT("tcp_next_iss: invalid pcb", pcb != NULL);
+   return LWIP_HOOK_TCP_ISN(&pcb->local_ip, pcb->local_port, &pcb->remote_ip, pcb->remote_port);
+ #else /* LWIP_HOOK_TCP_ISN */
+-  u32_t *iss = &hev_lwip_context_current()->tcp_iss;
++  hev_lwip_context_t * const hev_ctx = hev_lwip_context_current();
++  u32_t *iss = &hev_ctx->tcp_iss;
+
+   LWIP_ASSERT("tcp_next_iss: invalid pcb", pcb != NULL);
+   LWIP_UNUSED_ARG(pcb);
+
+-  *iss += tcp_ticks;       /* Pinned lwIP sequence selection, owner-local. */
++  *iss += hev_ctx->tcp_clock;       /* Pinned lwIP sequence selection, owner-local. */
+   return *iss;
+ #endif /* LWIP_HOOK_TCP_ISN */
+ }

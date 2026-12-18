@@ -895,7 +895,7 @@ verify_cmake_android_toolchain() {
 }
 
 build_vpp_plugin() {
-  local plugin_install
+  local plugin_install svi_ffi_lib setting expected
   local -a cmake_args
   plugin_build="$build_root/product-plugin-build"
   plugin_install="$build_root/product-plugin-install"
@@ -903,17 +903,27 @@ build_vpp_plugin() {
   if [[ -n "$python_path" ]]; then
     export PYTHONPATH="$python_path${PYTHONPATH:+:$PYTHONPATH}"
   fi
+  export CC_aarch64_linux_android="$android_clang"
+  export AR_aarch64_linux_android="$llvm_ar"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$android_clang"
+  svi_ffi_lib="$(bash "$repo_root/tools/product/build-svi-ffi.sh" \
+    --target "$android_target" \
+    --out-dir "$build_root/svi-ffi" \
+    --ar "$llvm_ar" \
+    --cargo-target-dir "$cargo_target_dir")"
   cmake_args=(
     -S "$repo_root/src/product/vpp"
     -B "$plugin_build"
     -G Ninja
     "-DPython3_EXECUTABLE=$python_bin"
+    "-DSAKAMOTO_SVI_FFI_LIB=$svi_ffi_lib"
     -DCMAKE_BUILD_TYPE=Release
     "-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=$test_fault_hooks"
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain_file"
     "-DANDROID_STL=c++_static"
     -DANDROID_ABI=arm64-v8a
     "-DANDROID_PLATFORM=android-$android_api"
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
     "-DVPP_SOURCE_DIR=$vpp_source_dir"
     "-DVPP_INCLUDE_DIR=$stage_include_dir"
     "-DVPP_APIGEN=$vpp_apigen"
@@ -924,12 +934,20 @@ build_vpp_plugin() {
     "-DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=$vpn_udp_batch_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT=$vpn_tcp_batch_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=$vpn_tcp_progress_experiment"
+    "-DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES=$vpn_tcp_window_bytes"
+    "-DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS=$vpn_tcp_commit_mss"
+    "-DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING=$vpn_tcp_credit_pacing"
+    "-DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE=$vpn_reactor_cadence"
+    "-DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE=$vpn_udp_batch_size"
     "-DSAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=$vpn_tcp_buffer_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_LARGE_SEGMENT_EXPERIMENT=$vpn_large_segment_experiment"
     "-DSAKAMOTO_PRODUCT_VPN_TUN_MTU=$vpn_tun_mtu"
     "-DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_EXPERIMENT=$root_verdict_batch_experiment"
     "-DSAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE=$root_verdict_batch_mode"
     "-DSAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS=$policy_qualification_counters"
+    "-DSAKAMOTO_PRODUCT_ANDROID_PGO_MODE=$android_pgo_mode"
+    "-DSAKAMOTO_PRODUCT_ANDROID_PGO_DIR=$android_pgo_dir"
+    "-DSAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA=$android_pgo_profdata"
     -DCMAKE_INSTALL_LIBDIR=lib
     "-DCMAKE_INSTALL_PREFIX=$plugin_install"
   )
@@ -941,6 +959,30 @@ build_vpp_plugin() {
   # clean input stage is never mutated by an install rule.
   cmake --build "$plugin_build" --target product_core_plugin \
     --parallel "${SAKAMOTO_ANDROID_BUILD_JOBS:-2}"
+  # Check the effective HEV and PGO options after Ninja's possible auto-reconfigure.
+  for setting in "UDP_BATCH=$vpn_udp_batch_experiment" "TCP_BATCH=$vpn_tcp_batch_experiment" \
+                 "TCP_PROGRESS=$vpn_tcp_progress_experiment" "TCP_BUFFER=$vpn_tcp_buffer_experiment"; do
+    expected="SAKAMOTO_PRODUCT_VPN_${setting%=*}_EXPERIMENT:BOOL=${setting#*=}"
+    if ! grep -Fxq "$expected" "$plugin_build/CMakeCache.txt"; then
+      echo "HEV cache does not match requested $expected" >&2
+      return 2
+    fi
+  done
+  for setting in "TCP_WINDOW_BYTES=$vpn_tcp_window_bytes" \
+                 "TCP_COMMIT_MSS=$vpn_tcp_commit_mss" \
+                 "TCP_CREDIT_PACING=$vpn_tcp_credit_pacing" \
+                 "REACTOR_CADENCE=$vpn_reactor_cadence" \
+                 "UDP_BATCH_SIZE=$vpn_udp_batch_size"; do
+    expected="SAKAMOTO_PRODUCT_VPN_${setting%=*}:STRING=${setting#*=}"
+    if ! grep -Fxq "$expected" "$plugin_build/CMakeCache.txt"; then
+      echo "HEV cache does not match requested $expected" >&2
+      return 2
+    fi
+  done
+  if ! grep -Fxq "SAKAMOTO_PRODUCT_ANDROID_PGO_MODE:STRING=$android_pgo_mode" "$plugin_build/CMakeCache.txt"; then
+    echo "Android PGO cache does not match requested SAKAMOTO_PRODUCT_ANDROID_PGO_MODE=$android_pgo_mode" >&2
+    return 2
+  fi
   plugin_source="$plugin_build/lib/vpp_plugins/$plugin_build_name"
   [[ -f "$plugin_source" ]] || \
     die "production VPP plugin was not built: $plugin_source"

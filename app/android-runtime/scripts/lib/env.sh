@@ -35,7 +35,11 @@ configure_android_build() {
   if [[ "$root_verdict_batch_experiment" == ON ]]; then root_verdict_sender_default=packed; fi
   root_verdict_batch_mode="${SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE:-$root_verdict_sender_default}"
   policy_qualification_counters="${SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS:-$root_batch_experiment}"
-  vpn_udp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT:-OFF}"
+  android_pgo_mode="${SAKAMOTO_ANDROID_PGO_MODE:-OFF}"
+  android_pgo_dir="${SAKAMOTO_ANDROID_PGO_DIR:-/data/user/0/com.sakamoto.snort.androidruntime/cache/pgo}"
+  android_pgo_profdata="${SAKAMOTO_ANDROID_PGO_PROFDATA:-}"
+  android_pgo_profdata_sha256="none"
+  vpn_udp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT-ON}"
   if [[ "$vpn_udp_batch_experiment" != ON && "$vpn_udp_batch_experiment" != OFF ]]; then
     echo "SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT must be ON or OFF" >&2
     return 2
@@ -67,14 +71,45 @@ configure_android_build() {
     echo "SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT must be ON or OFF" >&2
     return 2
   fi
+  vpn_tcp_window_default=262144
+  if [[ "$vpn_tcp_buffer_experiment" == OFF ]]; then vpn_tcp_window_default=131072; fi
+  vpn_tcp_window_bytes="${SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES-$vpn_tcp_window_default}"
+  case "$vpn_tcp_window_bytes" in
+    131072|262144) ;;
+    *) echo "SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES must be 131072|262144" >&2; return 2 ;;
+  esac
+  vpn_tcp_commit_mss="${SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS-4}"
+  case "$vpn_tcp_commit_mss" in
+    1|2|4|8) ;;
+    *) echo "SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS must be 1|2|4|8" >&2; return 2 ;;
+  esac
+  vpn_tcp_credit_pacing="${SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING-1}"
+  case "$vpn_tcp_credit_pacing" in
+    0|1) ;;
+    *) echo "SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING must be 0|1" >&2; return 2 ;;
+  esac
+  vpn_reactor_cadence="${SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE-0}"
+  case "$vpn_reactor_cadence" in
+    0|1|4) ;;
+    *) echo "SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE must be 0|1|4" >&2; return 2 ;;
+  esac
+  vpn_udp_batch_size="${SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE-16}"
+  case "$vpn_udp_batch_size" in
+    16|32) ;;
+    *) echo "SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE must be 16|32" >&2; return 2 ;;
+  esac
+  if [[ "$vpn_tcp_buffer_experiment" == OFF && "$vpn_tcp_window_bytes" != 131072 ]]; then
+    echo "256 KiB requires SAKAMOTO_PRODUCT_VPN_TCP_BUFFER_EXPERIMENT=ON" >&2
+    return 2
+  fi
   vpn_tcp_buffer_bytes=32768
-  if [[ "$vpn_tcp_buffer_experiment" == ON ]]; then vpn_tcp_buffer_bytes=65528; fi
-  vpn_tcp_progress_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT:-OFF}"
+  if [[ "$vpn_tcp_buffer_experiment" == ON ]]; then vpn_tcp_buffer_bytes=$vpn_tcp_window_bytes; fi
+  vpn_tcp_progress_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT-OFF}"
   if [[ "$vpn_tcp_progress_experiment" != ON && "$vpn_tcp_progress_experiment" != OFF ]]; then
     echo "SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT must be ON or OFF" >&2
     return 2
   fi
-  vpn_tcp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT:-OFF}"
+  vpn_tcp_batch_experiment="${SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT-OFF}"
   if [[ "$vpn_tcp_batch_experiment" != ON && "$vpn_tcp_batch_experiment" != OFF ]]; then
     echo "SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT must be ON or OFF" >&2
     return 2
@@ -104,8 +139,20 @@ configure_android_build() {
     return 2
   fi
   if [[ "$root_batch_experiment" == ON ]]; then policy_qualification_counters=ON; fi
+  case "$android_pgo_mode" in
+    OFF|GENERATE|USE) ;;
+    *) echo "SAKAMOTO_ANDROID_PGO_MODE must be OFF, GENERATE, or USE (got: $android_pgo_mode)" >&2; return 2 ;;
+  esac
+  if [[ "$android_pgo_mode" == USE ]]; then
+    if [[ -z "$android_pgo_profdata" || ! -f "$android_pgo_profdata" ]]; then
+      echo "SAKAMOTO_ANDROID_PGO_MODE=USE requires an existing SAKAMOTO_ANDROID_PGO_PROFDATA file" >&2
+      return 2
+    fi
+    android_pgo_profdata="$(realpath -e -- "$android_pgo_profdata")"
+    android_pgo_profdata_sha256="$(sha256sum "$android_pgo_profdata" | awk '{print $1}')"
+  fi
   expected_vpp_patch_series_count=19
-  expected_vpp_patch_series_sha256=884aa3aac9457d8b34482f0d0c0faeb933831653f37e0f856fd8a6756a4ea400
+  expected_vpp_patch_series_sha256=605aaed83efd10376f5be25bc1be17ca2f6c66f9322173ce7a77b8a06d10e5ef
   expected_vpp_core_patch_series_count="$(
     sed -n 's/^vpp.core.patch.count=//p' "$product_source_manifest"
   )"

@@ -38,24 +38,28 @@ struct clib_file_s {
   u64 private_data;
   clib_error_t *(*read_function)(clib_file_t *);
   clib_error_t *(*error_function)(clib_file_t *);
+  u8 dont_close;
   char *description;
 };
 #define PRODUCT_VPN_RETURN_WORKERS 2
+#define CLIB_CACHE_LINE_BYTES 64
 #define clib_net_to_host_u64 be64toh
 #define clib_host_to_net_u64 htobe64
 #define format(...) NULL
 static int file_main;
 static clib_file_t registered[2];
 static unsigned registered_count, closed_count, enrichments;
+static unsigned clock_calls, vlib_time_calls, incarnation_calls;
 static u64 timestamp=UINT64_C(10000000000), incarnation=1;
 static u64 live_generation=77;
 static int fixture_clock_gettime(clockid_t which, struct timespec *value) {
   assert(which==CLOCK_MONOTONIC);
+  ++clock_calls;
   value->tv_sec=timestamp/UINT64_C(1000000000);
   value->tv_nsec=timestamp%UINT64_C(1000000000); return 0;
 }
 #define clock_gettime fixture_clock_gettime
-static double vlib_time_now(vlib_main_t *vm) { assert(vm->thread_index==1); return timestamp/1e9; }
+static double vlib_time_now(vlib_main_t *vm) { assert(vm->thread_index==1); ++vlib_time_calls; return timestamp/1e9; }
 static u32 vlib_get_worker_index(u32 thread) { assert(thread); return thread-1; }
 static u32 vlib_get_worker_thread_index(u32 owner) { return owner+1; }
 static u32 product_packet_graph_worker_count(void) { return 2; }
@@ -66,12 +70,22 @@ static u32 clib_file_add(int *files, clib_file_t *file) {
 }
 static void clib_file_del_by_index(int *files, u32 index) {
   assert(files==&file_main && index<registered_count);
-  assert(close(registered[index].file_descriptor)==0); ++closed_count;
+  if (!registered[index].dont_close)
+    assert(close(registered[index].file_descriptor)==0);
+  ++closed_count;
 }
 static u64 product_flow_entry_current_incarnation(product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, u64 generation, u64 now) {
   assert(pool && assignment->valid && now);
+  ++incarnation_calls;
   return generation==live_generation ? incarnation : 0;
+}
+static u64 product_flow_entry_current_incarnation_hinted(product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, u64 generation, u64 now,
+  u32 hint_slot, u32 *current_slot) {
+  (void)hint_slot;
+  if (current_slot) *current_slot = UINT32_MAX;
+  return product_flow_entry_current_incarnation(pool, assignment, generation, now);
 }
 static int product_flow_entry_enrich_uid(product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, u64 generation, u64 flow,
@@ -194,6 +208,50 @@ int main(void) {
   respond(channels[0][1],request,10123);
   assert(lookup(&vm,&pool,&assignment,&established).uid==10123);
   assert(!lookup(&vm,&pool,&assignment,&tcp).availability);
+  /* Cut 5b: steady-state TCP identify uses 0 clock_gettime and 1 incarnation lookup;
+   * frame_begin/end caches clock_gettime & avoids vlib_time_now across a burst,
+   * and rate-limited query avoids current_incarnation completely. */
+  {
+    unsigned c0=clock_calls, t0=vlib_time_calls, i0=incarnation_calls;
+    assert(lookup(&vm,&pool,&assignment,&established).uid==10123);
+    assert(clock_calls==c0);
+    assert(incarnation_calls==i0+1);
+    assert(vlib_time_calls==t0+1);
+
+    /* Nested frame_begin/end with 8 steady-state TCP identify + query calls. */
+    product_vpn_uid_resolver_frame_begin(&vm, timestamp/1000ULL);
+    product_vpn_uid_resolver_frame_begin(&vm, (timestamp/1000ULL)+999ULL);
+    c0=clock_calls; t0=vlib_time_calls; i0=incarnation_calls;
+    unsigned e0=enrichments;
+    for(unsigned k=0;k<8;++k) {
+      assert(lookup(&vm,&pool,&assignment,&established).uid==10123);
+      processed(&vm,&pool,&assignment,&established,incarnation);
+    }
+    assert(clock_calls==c0+1);     /* sampled lazily once across all 8 queries */
+    assert(vlib_time_calls==t0);   /* frame_mono_us reused */
+    assert(incarnation_calls==i0+8); /* 1 per identify, 0 per query via frame skip */
+    assert(enrichments==e0);       /* steady-state slot already enriched -> 0 extra enrich lookups */
+    product_vpn_uid_resolver_frame_end(&vm);
+    /* Still inside outer frame: frame clock remains active. */
+    t0=vlib_time_calls; c0=clock_calls;
+    processed(&vm,&pool,&assignment,&established,incarnation);
+    assert(clock_calls==c0 && vlib_time_calls==t0);
+    product_vpn_uid_resolver_frame_end(&vm);
+    /* Advance past UID_OWNER_RATE_NS (10ms) but inside UID_REFRESH_NS (250ms):
+     * frame_last_skip_query still suppresses duplicate query incarnation lookup. */
+    timestamp+=UINT64_C(50000000);
+    product_vpn_uid_resolver_frame_begin(&vm, timestamp/1000ULL);
+    i0=incarnation_calls; e0=enrichments;
+    assert(lookup(&vm,&pool,&assignment,&established).uid==10123);
+    processed(&vm,&pool,&assignment,&established,incarnation);
+    assert(incarnation_calls==i0+1);
+    assert(enrichments==e0);
+    product_vpn_uid_resolver_frame_end(&vm);
+    /* Outside frame: resumes live clock_gettime. */
+    c0=clock_calls;
+    processed(&vm,&pool,&assignment,&established,incarnation);
+    assert(clock_calls==c0+1);
+  }
   /* Accepted UDP limit: a live UDP tuple reused by another App keeps the cached identity until
    * the next query answers; the resolver does not claim strict App isolation for it. */
   product_packet_facts_t udp=facts; udp.protocol=17;

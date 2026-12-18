@@ -14,7 +14,7 @@ def body(name):
   level+=(graph[i]=='{')-(graph[i]=='}')
   if level==0:return graph[start:i]
  raise AssertionError('unclosed function '+name)
-for name in ['product_packet_graph_policy_stage_snapshot','product_packet_graph_flow_observe','product_packet_graph_l4_view_evaluate']:
+for name in ['product_packet_graph_policy_stage_snapshot','product_packet_graph_policy_stage_snapshot_ex','product_packet_graph_flow_observe','product_packet_graph_l4_view_evaluate']:
  f=body(name);assert 'policy_writer_lock' not in f,name
 f=body('product_packet_graph_flow_observe')
 assert 'vlib_get_worker_index (vm->thread_index)' in f and 'flow_pools[worker]' in f
@@ -39,10 +39,13 @@ assert 'early.evaluation == PRODUCT_L4_POLICY_EVALUATION_NO_MATCH' in owner
 assert 'result == PRODUCT_PACKET_OK && !post_flow' in owner
 assert 'PRODUCT_L4_POLICY_POSITION_PRE' in owner and 'PRODUCT_L4_POLICY_POSITION_POST' in owner
 assert 'lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE' in owner
-assert 'early_winner) matched_view = *early_winner' in body('product_packet_graph_policy_stage_snapshot')
 stage=body('product_packet_graph_policy_stage_snapshot')
+stage_ex=body('product_packet_graph_policy_stage_snapshot_ex')
+assert 'product_packet_graph_policy_stage_snapshot_ex' in stage
+assert 'early_winner) matched_view = *early_winner' in stage_ex
 assert 'product_packet_graph_policy_gate_drop' not in graph
 assert 'product_policy_snapshot_acquire' not in stage and 'policy_publish_sequence' not in stage
+assert 'product_policy_snapshot_acquire' not in stage_ex and 'policy_publish_sequence' not in stage_ex
 assert 'gate_table;' not in graph
 assert re.search(r'VL_API_PRODUCT_CORE_RULE_CONFIG, 1',plugin)
 assert 'policy_packet_lock_acquisitions' in body('product_packet_graph_policy_writer_lock')

@@ -44,10 +44,11 @@ prefix = r'''
 #include "core/dns/product_dns.h"
 #include "core/dns/product_dns_tcp.h"
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct { unsigned thread_index; } vlib_main_t;
-typedef struct { u32 current_length; u8 data[256]; } vlib_buffer_t;
+typedef struct { u32 current_length; u8 pre_data[128], data[256]; } vlib_buffer_t;
 static vlib_buffer_t buffer;
 typedef struct {
   u64 observed, complete, unknown_caller, allowed, dropped, unchecked;
@@ -66,17 +67,25 @@ static product_packet_graph_main_t product_packet_graph_main = {.generation=77};
 typedef struct { u64 generation; product_domains_t *domains; } bank_t;
 typedef struct {
   bank_t *bank;
+  const void *skimg2;
   struct {u64 revision, snapshot_hash;} identity;
   u8 domain_source, domain_available;
   u64 domain_lists;
+  const char *domain_name;
+  u16 domain_name_len;
   const product_dns_response_t *dns_response;
 } product_policy_snapshot_t;
+static u32 stub_skimg2_scope_count;
+static u32 product_skimg2_scope_count(const void *handle) {
+  return handle ? stub_skimg2_scope_count : 0;
+}
 #define clib_memset memset
 #define clib_memcpy_fast memcpy
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm, u32 index) {
   assert(vm->thread_index == 1 && index == 3); return &buffer;
 }
 static void *vlib_buffer_get_current(vlib_buffer_t *b) { return b->data; }
+#include "vpp/product_packet_view.h"
 typedef char clib_error_t;
 typedef int unformat_input_t;
 typedef int vlib_cli_command_t;
@@ -126,15 +135,22 @@ void product_dns_inspect_query(const uint8_t *wire, size_t size,
   query->packet.domain_lists = query->packet.domain_available ? 4 : 0;
 }
 static unsigned response_inspected;
+static int last_commit_reply;
 static product_dns_identity_t response_identity;
-void product_dns_inspect_response(const uint8_t *wire, size_t size,
+void product_dns_inspect_response_ex(const uint8_t *wire, size_t size,
   const product_dns_context_t *context, const product_dns_identity_t *identity,
-  product_dns_owner_t *owner, product_dns_response_t *response) {
-  ++response_inspected; response_identity=*identity;last_context=*context;
+  product_dns_owner_t *owner, product_dns_response_t *response, int commit_reply) {
+  ++response_inspected; last_commit_reply=commit_reply;
+  response_identity=*identity;last_context=*context;
   assert(owner==&product_packet_graph_main.dns_requests[0]);
   assert((!wire && !size) || (wire==buffer.data+48 && size==19));
   memset(response,0,sizeof(*response));response->question.packet=context->packet;
   response->question.coverage=PRODUCT_DNS_QUERY_COMPLETE;
+}
+void product_dns_inspect_response(const uint8_t *wire, size_t size,
+  const product_dns_context_t *context, const product_dns_identity_t *identity,
+  product_dns_owner_t *owner, product_dns_response_t *response) {
+  product_dns_inspect_response_ex(wire, size, context, identity, owner, response, 1);
 }
 '''
 
@@ -200,6 +216,7 @@ int main(void) {
         provenance==PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN) && direction==PRODUCT_PACKET_DIRECTION_INPUT;
       assert(reply_observed==eligible && response_inspected==before_response+(unsigned)eligible);
       if(eligible) {
+        assert(last_commit_reply==1);
         assert(current.dns_response==&response && current.domain_source==PRODUCT_POLICY_DOMAIN_DNS_QNAME);
         assert(response_identity.generation==77 && response_identity.incarnation==8 && response_identity.network_revision==5);
         assert(response_identity.profile==(provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE ? 1 : 2));
@@ -213,7 +230,16 @@ int main(void) {
   lease.platform.direction=PRODUCT_PACKET_DIRECTION_INPUT;buffer.current_length=60;
   product_dns_response_t response;
   product_packet_graph_dns_response_prepare(&vm,3,&lease,&snapshot,&response,&observed);
-  assert(observed && response.question.coverage==PRODUCT_DNS_COPY_GAP);
+  assert(observed && last_commit_reply==1 && response.question.coverage==PRODUCT_DNS_COPY_GAP);
+  /* When SKIMG002 carries active scopes, DNS response preparation must defer
+   * reply commit until scope enforcement completes. */
+  buffer.current_length=70;
+  int dummy_skimg2=1;
+  stub_skimg2_scope_count=2;
+  product_policy_snapshot_t scoped_snap={.bank=&bank, .skimg2=&dummy_skimg2};
+  product_packet_graph_dns_response_prepare(&vm,3,&lease,&scoped_snap,&response,&observed);
+  assert(observed && last_commit_reply==0);
+  stub_skimg2_scope_count=0;
   for(unsigned kind=PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE;
       kind<=PRODUCT_ADAPTER_OBLIGATION_VPN_TUN;++kind) {
     product_packet_graph_main.adapter_kind=kind;

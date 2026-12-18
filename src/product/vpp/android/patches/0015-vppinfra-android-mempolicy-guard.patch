@@ -1,37 +1,42 @@
 diff --git a/src/vppinfra/linux/mem.c b/src/vppinfra/linux/mem.c
+index ce2334288193..08f884b6cf4e 100644
 --- a/src/vppinfra/linux/mem.c
 +++ b/src/vppinfra/linux/mem.c
-@@ -93,9 +93,12 @@ clib_mem_main_init (void)
+@@ -91,14 +91,17 @@ legacy_get_log2_default_hugepage_size (void)
+ void
+ clib_mem_main_init (void)
  {
--  unsigned long nodemask = 0, maxnode = CLIB_MAX_NUMAS;
--  unsigned long flags = MPOL_F_MEMS_ALLOWED;
++#ifndef __ANDROID__
+   unsigned long nodemask[1024 / (sizeof (unsigned long) * 8)] = {};
+   unsigned long maxnode = sizeof (nodemask) * 8;
+   unsigned long flags = MPOL_F_MEMS_ALLOWED;
++  void *va = 0;
++  int mode;
++#endif
    clib_mem_main_t *mm = &clib_mem_main;
    long sysconf_page_size;
    uword page_size;
 -  void *va = 0;
 -  int fd, mode;
 +  int fd;
-+#if !defined(__ANDROID__)
-+  unsigned long nodemask = 0, maxnode = CLIB_MAX_NUMAS;
-+  unsigned long flags = MPOL_F_MEMS_ALLOWED;
-+  void *va = 0;
-+  int mode;
-+#endif
  
-@@ -123,7 +126,12 @@ clib_mem_main_init (void)
+   if (mm->log2_page_sz != CLIB_MEM_PAGE_SZ_UNKNOWN)
+     return;
+@@ -124,8 +127,12 @@ clib_mem_main_init (void)
    mm->log2_sys_default_hugepage_sz = mm->log2_default_hugepage_sz;
  
    /* numa nodes */
-+#if defined(__ANDROID__)
-+  /* Android app sandboxes expose one logical memory node. */
++#ifdef __ANDROID__
 +  mm->numa_node_bitmap = 1;
 +#else
-   if (syscall (__NR_get_mempolicy, &mode, &nodemask, maxnode, va, flags) == 0)
-     mm->numa_node_bitmap = nodemask;
+   if (syscall (__NR_get_mempolicy, &mode, nodemask, maxnode, va, flags) == 0)
+     mm->numa_node_bitmap = (u64) nodemask[0];
 +#endif
  }
  
-@@ -456,6 +464,16 @@ clib_mem_get_page_stats (void *start, clib_mem_page_sz_t log2_page_size,
+ __clib_export u64
+@@ -458,6 +465,16 @@ __clib_export void
+ clib_mem_get_page_stats (void *start, clib_mem_page_sz_t log2_page_size,
  			 uword n_pages, clib_mem_page_stats_t * stats)
  {
 +#if defined(__ANDROID__)
@@ -47,14 +52,15 @@ diff --git a/src/vppinfra/linux/mem.c b/src/vppinfra/linux/mem.c
    int *status = 0;
    uword i;
    void **ptr = 0;
-   unsigned char incore;
-@@ -508,4 +526,5 @@
+@@ -510,4 +527,5 @@ clib_mem_get_page_stats (void *start, clib_mem_page_sz_t log2_page_size,
  done:
    vec_free (status);
    vec_free (ptr);
 +#endif
  }
-@@ -558,4 +577,10 @@ clib_mem_set_numa_affinity (u8 numa_node, int force)
+@@ -558,6 +576,12 @@ done:
+ __clib_export int
+ clib_mem_set_numa_affinity (u8 numa_node, int force)
  {
 +#if defined(__ANDROID__)
 +  /* Android has no app-visible NUMA policy syscall; ordinary mmap is enough. */
@@ -65,12 +71,13 @@ diff --git a/src/vppinfra/linux/mem.c b/src/vppinfra/linux/mem.c
    clib_mem_main_t *mm = &clib_mem_main;
    clib_bitmap_t *bmp = 0;
    int rv;
-@@ -590,3 +615,4 @@ clib_mem_set_numa_affinity (u8 numa_node, int force)
+@@ -591,4 +615,5 @@ clib_mem_set_numa_affinity (u8 numa_node, int force)
+     }
  
    return 0;
 +#endif
  }
-@@ -594,13 +620,18 @@ clib_mem_set_default_numa_affinity ()
+@@ -596,6 +621,10 @@ clib_mem_set_numa_affinity (u8 numa_node, int force)
  __clib_export int
  clib_mem_set_default_numa_affinity ()
  {
@@ -81,9 +88,7 @@ diff --git a/src/vppinfra/linux/mem.c b/src/vppinfra/linux/mem.c
    clib_mem_main_t *mm = &clib_mem_main;
  
    if (syscall (__NR_set_mempolicy, MPOL_DEFAULT, 0, 0))
-     {
-       vec_reset_length (mm->error);
-       mm->error = clib_error_return_unix (mm->error, (char *) __func__);
+@@ -605,4 +634,5 @@ clib_mem_set_default_numa_affinity ()
        return CLIB_MEM_ERROR;
      }
    return 0;

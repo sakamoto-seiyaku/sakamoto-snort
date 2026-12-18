@@ -8,7 +8,7 @@
  * The 64-slot diagnostic configuration and capacity qualification are separate. */
 #define PRODUCT_ROOT_COMPLETION_CAPACITY 64
 #define PRODUCT_ROOT_COMPLETION_MAX_CAPACITY 128
-#define PRODUCT_ROOT_COMPLETION_MAX_LANES 4
+#define PRODUCT_ROOT_COMPLETION_MAX_LANES 8
 #define PRODUCT_GRAPH_INJECTION_CAPACITY 32
 
 /* After terminal, this value replaces PacketFacts in opaque2. The native
@@ -24,10 +24,19 @@ typedef struct
   uint8_t processing_bypass_reason;
   /* Zero = no admission; otherwise Product Flow Stack input result + 1. */
   uint8_t flow_stack_result;
-  /* Zero, or the canonical owner+1 for an already-qualified Root TCP packet.
-   * The origin lane combines its original mark in the one ACCEPT operation. */
+  /* Lower 7 bits: zero or canonical owner+1 for an already-qualified Root TCP
+   * DNS redirect packet. Bit 7 (PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE):
+   * one-shot Root conntrack mark fastpath promotion signal (mutually exclusive
+   * with DNS redirect). The origin lane ORs its handshake bit onto the packet's
+   * original skb->mark in the one ACCEPT operation. */
   uint8_t root_dns_redirect_owner;
 } product_packet_completion_frame_t;
+
+#define PRODUCT_ROOT_DNS_REDIRECT_OWNER_MASK UINT8_C (0x7f)
+#define PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE UINT8_C (0x80)
+/* Disjoint from Android netd [20:0], Root DNS TCP [26:21], Orphan TCP [27],
+ * and DNS bypass [30]. Cleared immediately by the kernel CT latch chain. */
+#define PRODUCT_ROOT_CT_FASTPATH_MARK_BIT UINT32_C (0x10000000)
 
 enum
 {

@@ -136,7 +136,7 @@ typedef struct {
 } product_dns_proxy_health_t;
 typedef struct {
   uint64_t owned_bytes, high_water_bytes, stale, completed, cancelled, capacity;
-  uint32_t active, high_water, exchanges, exchange_high_water;
+  uint32_t active, high_water, exchanges, exchange_high_water; /* waiters and shared attempts, respectively */
   uint64_t coalesced;
   uint8_t accepting;
   uint64_t cache_bytes, cache_high_water_bytes, cache_hits, cache_misses, cache_evictions, cache_skipped;

@@ -11,7 +11,7 @@
  * Literal names decide expected memberships; the actual projection uses rax. */
 static void domain_consumer(const product_flow_entry_t *entry, unsigned expected_result,
                             const char *expected_name, unsigned protocol) {
-    assert(entry->sni.result==expected_result && !strcmp(entry->sni.name,expected_name));
+    assert(product_flow_sni(entry)->result==expected_result && !strcmp(product_flow_sni(entry)->name,expected_name));
     sakamoto_product_domains_t source={.list_count=2,.entry_count=6,
         .entries={{.list=0,.length=11,.name="example.com"},
                   {.list=0,.length=12,.name="example.test"},
@@ -48,11 +48,13 @@ static void domain_consumer(const product_flow_entry_t *entry, unsigned expected
             assert(!product_l4_policy_match_cached(&cache,&view,&packet,&identity,0,&actual));
             assert(actual.rule_id==104 && actual.actual_action==1);
         }
-        packet.sni_result=entry->sni.result;packet.protocol_set=entry->lpi.protocols;
-        packet.protocol_set_known=entry->lpi.available;
-        packet.domain_lists=product_domains_match(domains,(const uint8_t *)entry->sni.name,entry->sni.name_length);
+        const product_sni_state_t *dsni=product_flow_sni(entry);
+        const product_lpi_state_t *dlpi=product_flow_lpi(entry);
+        packet.sni_result=dsni->result;packet.protocol_set=dlpi->protocols;
+        packet.protocol_set_known=dlpi->available;
+        packet.domain_lists=product_domains_match(domains,(const uint8_t *)dsni->name,dsni->name_length);
         assert(packet.domain_lists==(expected_result==PRODUCT_SNI_NAME ? (unsigned)exact+2U*(unsigned)descendant : 0));
-        int applicable=entry->lpi.available && (entry->lpi.protocols &
+        int applicable=dlpi->available && (dlpi->protocols &
             (product_protocol_bit(1003)|product_protocol_bit(1004)));
         unsigned winner=!expected_result || !applicable ? 3 : exact ? 0 : descendant ? 1 : 2;
         for(unsigned i=0;i<2;++i) {

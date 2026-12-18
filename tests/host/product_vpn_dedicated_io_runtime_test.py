@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tools/product'))
 from host_artifact_identity import MANIFEST, parse_properties
 from vpp_runtime_test_lib import parse_labeled_topology, require, stop_process
 
-
 def parse_topology(text: str):
     """Parse `show product topology` output strictly by leading record tag."""
     return parse_labeled_topology(text)
@@ -104,16 +103,16 @@ def check_stop(mode, vppctl, case, runtime, env, configured):
     require(result == 0, str((result, (case/'vpp.log').read_text())))
 
 
-def run_case(mode, artifact, vppctl, cpus, case, owner_count, configured):
+def run_case(mode, artifact, vppctl, cpus, case, owner_indices, io_index, configured):
     case.mkdir()
     runtime = case/'runtime'
     runtime.mkdir()
     require(len(os.fsencode(runtime/'tun-control.sock')) < 108,
             'output path is too long for the Product TUN Unix socket')
     config = case/'startup.conf'
-    owners = [cpus[1], cpus[2], cpus[1], cpus[2]][:owner_count] \
-        if owner_count >= 3 else cpus[1:1+owner_count]
-    io_cpu = cpus[3] if owner_count >= 3 else cpus[1+owner_count]
+    owners = [cpus[index] for index in owner_indices]
+    owner_count = len(owners)
+    io_cpu = cpus[io_index]
     config.write_text(f'''cpu {{ main-core {cpus[0]} workers {owner_count+1} ordered-workers {','.join(map(str, owners))},{io_cpu} }}
 unix {{ nodaemon cli-no-pager runtime-dir {runtime} cli-listen {runtime}/cli.sock }}
 socksvr {{ socket-name {runtime}/api.sock }}
@@ -208,10 +207,20 @@ def main():
 
     # A missing CPU prevents TUN startup altogether. Prove rejection first, then
     # restart with the setting restored to exercise STOP on the recovered instance.
-    run_case(mode, artifact, vppctl, cpus, output/'missing', 2, False)
-    run_case(mode, artifact, vppctl, cpus, output/'missing'/'retry', 2, True)
-    for label, count in [('dedicated', 2), ('single-owner', 1), ('shared-three', 3), ('shared-four', 4)]:
-        run_case(mode, artifact, vppctl, cpus, output/label, count, True)
+    run_case(mode, artifact, vppctl, cpus, output/'missing', [1, 2], 3, False)
+    run_case(mode, artifact, vppctl, cpus, output/'missing'/'retry', [1, 2], 3, True)
+    cases = [('dedicated', [1, 2], 3),
+             ('single-owner', [1], 2),
+             ('shared-three', [1, 2, 1], 3),
+             ('shared-four', [1, 2, 1, 2], 3)]
+    # Indices into this process's allowed CPU set, not device-specific CPU IDs.
+    if len(cpus) >= 5:
+        cases.append(('three-io4', [1, 2, 3], 4))
+    if len(cpus) >= 6:
+        cases.extend([('three-io5', [1, 2, 3], 5),
+                      ('four-io5', [1, 2, 3, 4], 5)])
+    for label, owner_indices, io_index in cases:
+        run_case(mode, artifact, vppctl, cpus, output/label, owner_indices, io_index, True)
     print(f'Product VPN {mode} N=1/2/3/4 dedicated I/O, shared CPU, missing-setting rejection and STOP: PASS')
 
 

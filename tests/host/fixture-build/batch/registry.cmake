@@ -64,7 +64,10 @@ function(product_register_batch_fixtures)
     set(native "$ENV{SAKAMOTO_TEST_VPP_BUFFER_FUNCS}")
   endif()
   if(NOT native)
-    set(native "${CMAKE_SOURCE_DIR}/build-output/product-vpp-host-stage-s296/source/src/vlib/buffer_funcs.c")
+    set(native "${CMAKE_SOURCE_DIR}/build-output/v3-vpp2610-host-stage/source/src/vlib/buffer_funcs.c")
+    if(NOT EXISTS "${native}")
+      set(native "${CMAKE_SOURCE_DIR}/build-output/pinned-vpp-2610-clean/src/vlib/buffer_funcs.c")
+    endif()
   endif()
   get_filename_component(native "${native}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
   product_batch_generate(external_batch INPUT "${native}"
@@ -84,15 +87,18 @@ function(product_register_batch_fixtures)
   # but leaves the mode selection to the production preprocessor block.
   product_batch_generate(packet_batch DEPENDS ${PRODUCT_PACKET_GRAPH_SOURCE}
     "${PRODUCT_VPP_DIR}/graph/product_packet_batch_admit.inc"
-    "${PRODUCT_VPP_DIR}/graph/product_packet_batch_completion.inc" ${PRODUCT_PACKET_SOURCE})
+    "${PRODUCT_VPP_DIR}/graph/product_packet_batch_completion.inc" ${PRODUCT_PACKET_SOURCE}
+    ${tun} "${PRODUCT_ROOT}/adapters/vpn/product_vpn_tun_adapter.h")
   product_batch_generate(nfqueue_verdict DEPENDS ${root})
-  product_batch_fixture(packet-batch-off gnu11 packet_batch ${PRODUCT_PACKET_SOURCE} ${validate}
+  product_batch_fixture(packet-batch-off gnu11 packet_batch
+    ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${validate}
     COMPILE_OPTIONS ${ubsan} LINK_OPTIONS ${ubsan})
   product_batch_fixture(nfqueue-verdict-default gnu11 nfqueue_verdict
     DEFINITIONS ${verdict} ${faults} COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
   foreach(mode IN ITEMS 1 2 3)
     set(selection ${verdict} SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE=${mode})
-    product_batch_fixture(packet-batch-${mode} gnu11 packet_batch ${PRODUCT_PACKET_SOURCE} ${validate}
+    product_batch_fixture(packet-batch-${mode} gnu11 packet_batch
+      ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${validate}
       DEFINITIONS ${selection} COMPILE_OPTIONS ${ubsan} LINK_OPTIONS ${ubsan})
     product_batch_fixture(nfqueue-verdict-${mode} gnu11 nfqueue_verdict
       DEFINITIONS ${selection} ${faults} COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
@@ -122,9 +128,11 @@ function(product_register_batch_fixtures)
     "${PRODUCT_VPP_DIR}/graph/product_packet_reassembly_graph.inc")
   product_batch_fixture(root-dns-reassembly-ub gnu11 root_dns_reassembly
     COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
-  product_batch_generate(root_dns_receiver DEPENDS ${root})
+  product_batch_generate(root_dns_receiver DEPENDS ${root} "${host}/product_root_gso_test.inc")
   product_batch_fixture(root-dns-receiver-as gnu11 root_dns_receiver
+    ${PRODUCT_PACKET_SOURCE} "${PRODUCT_ROOT}/core/ct/product_flow_tcp.c"
     COMPILE_OPTIONS ${asan} LINK_OPTIONS ${asan_link})
+  target_include_directories(sakamoto-fixture-root-dns-receiver-as PRIVATE "${host}")
   product_batch_generate(root_io DEPENDS ${root})
   product_batch_fixture(root-io-as c11 root_io DEFINITIONS ${faults}
     COMPILE_OPTIONS ${asan} -Wno-unused-parameter LINK_OPTIONS ${asan_link})
@@ -132,12 +140,20 @@ function(product_register_batch_fixtures)
   product_batch_fixture(root-pending-as gnu11 root_pending
     COMPILE_OPTIONS ${asan} LINK_OPTIONS ${asan_link})
 
-  product_batch_generate(vpn_capture DEPENDS ${tun} "${graph_header}")
-  product_batch_generate(vpn_return DEPENDS ${tun} "${PRODUCT_ROOT}/bridge/product_dns_bridge.h")
+  product_batch_generate(vpn_capture DEPENDS ${tun}
+    "${PRODUCT_ROOT}/adapters/vpn/product_vpn_tun_adapter.h"
+    "${PRODUCT_ROOT}/adapters/vpn/product_vpn_flow_stack.c"
+    "${graph_header}" ${PRODUCT_PACKET_GRAPH_SOURCE})
+  product_batch_generate(vpn_return DEPENDS ${tun}
+    "${PRODUCT_ROOT}/adapters/vpn/product_vpn_tun_adapter.h"
+    "${PRODUCT_ROOT}/bridge/product_dns_bridge.h"
+    "${graph_header}" ${PRODUCT_PACKET_GRAPH_SOURCE})
   foreach(tcp IN ITEMS 0 1)
-    product_batch_fixture(vpn-capture-${tcp} gnu11 vpn_capture ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES}
-      DEFINITIONS ${faults} TEST_TCP_BATCH=${tcp})
+    product_batch_fixture(vpn-capture-${tcp} gnu11 vpn_capture
+      ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} "${PRODUCT_VPP_DIR}/product_linux_tun_vnet.c"
+      DEFINITIONS ${faults} TEST_TCP_BATCH=${tcp} SAKAMOTO_PRODUCT_VPN_TUN_MTU=1500)
     product_batch_fixture(vpn-return-${tcp} gnu11 vpn_return
+      "${PRODUCT_VPP_DIR}/product_linux_tun_vnet.c"
       DEFINITIONS ${faults} TEST_TCP_BATCH=${tcp})
   endforeach()
   product_batch_generate(root_error_progress DEPENDS ${PRODUCT_ROOT_NFQUEUE_SOURCE})

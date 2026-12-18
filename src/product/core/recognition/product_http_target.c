@@ -4,7 +4,6 @@
 
 enum { S_HEAD, S_BODY, S_CHUNK_SIZE, S_CHUNK_DATA, S_CHUNK_CRLF, S_TRAILERS, S_STOPPED };
 #define CHUNK_LINE_BYTES 256U
-#define METHOD_BYTES 16U
 
 void product_http_target_init (product_http_target_t *t)
 { memset (t, 0, sizeof (*t)); t->state = S_HEAD; }
@@ -21,8 +20,53 @@ void product_http_target_lost (product_http_target_t *t)
 
 static int tchar (unsigned c)
 {
-  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-    (c && strchr ("!#$%&'*+-.^_`|~", (int) c));
+  /* RFC 9110 tchar: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+   * "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA. O(1) lookup replaces strchr(). */
+  static const uint8_t lut[256] = {
+    ['!'] = 1, ['#'] = 1, ['$'] = 1, ['%'] = 1, ['&'] = 1, ['\''] = 1, ['*'] = 1,
+    ['+'] = 1, ['-'] = 1, ['.'] = 1, ['^'] = 1, ['_'] = 1, ['`'] = 1, ['|'] = 1, ['~'] = 1,
+    ['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1, ['4'] = 1,
+    ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1,
+    ['A'] = 1, ['B'] = 1, ['C'] = 1, ['D'] = 1, ['E'] = 1, ['F'] = 1, ['G'] = 1,
+    ['H'] = 1, ['I'] = 1, ['J'] = 1, ['K'] = 1, ['L'] = 1, ['M'] = 1, ['N'] = 1,
+    ['O'] = 1, ['P'] = 1, ['Q'] = 1, ['R'] = 1, ['S'] = 1, ['T'] = 1, ['U'] = 1,
+    ['V'] = 1, ['W'] = 1, ['X'] = 1, ['Y'] = 1, ['Z'] = 1,
+    ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1,
+    ['h'] = 1, ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1, ['n'] = 1,
+    ['o'] = 1, ['p'] = 1, ['q'] = 1, ['r'] = 1, ['s'] = 1, ['t'] = 1, ['u'] = 1,
+    ['v'] = 1, ['w'] = 1, ['x'] = 1, ['y'] = 1, ['z'] = 1,
+  };
+  return c < 256U ? lut[c] : 0;
+}
+
+int product_http_target_prefix (const uint8_t *p, size_t n)
+{
+  static const char tokens[][9] = {
+    "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ",
+    "CONNECT ", "TRACE ", "HTTP/"
+  };
+  for (unsigned i = 0; i < sizeof tokens / sizeof tokens[0]; ++i)
+    {
+      if (p[0] != (uint8_t) tokens[i][0]) continue;
+      size_t size = strlen (tokens[i]);
+      if (!memcmp (p, tokens[i], n < size ? n : size))
+        return n < size ? PRODUCT_PREFIX_MORE : PRODUCT_PREFIX_MATCH;
+    }
+
+  /* Do not turn the fast token list into a policy allowlist. For an
+   * extension, require a token, SP and request-target syntax before
+   * promoting. Invalid bytes cannot be rescued by a later request. */
+  size_t at = 0;
+  while (at < n && at < PRODUCT_HTTP_METHOD_BYTES && tchar (p[at])) ++at;
+  if (at == n) return PRODUCT_PREFIX_EXTENSION;
+  if (p[at++] != ' ') return PRODUCT_PREFIX_INVALID;
+  size_t target = at;
+  while (at < n && p[at] > ' ' && p[at] < 0x7f) ++at;
+  if (at == n) return n > PRODUCT_HTTP_METHOD_BYTES ? PRODUCT_PREFIX_MATCH : PRODUCT_PREFIX_EXTENSION;
+  if (at == target || p[at] != ' ') return PRODUCT_PREFIX_INVALID;
+  size_t left = n - at;
+  if (memcmp (p + at, " HTTP/", left < 6 ? left : 6)) return PRODUCT_PREFIX_INVALID;
+  return left >= 6 || n > PRODUCT_HTTP_METHOD_BYTES ? PRODUCT_PREFIX_MATCH : PRODUCT_PREFIX_EXTENSION;
 }
 
 /* host [":" port], or "[" IPv6 "]" [":" port]. The bytes are not NUL terminated. */
@@ -128,7 +172,7 @@ static int parse_head (product_http_target_t *t, const uint8_t *h, size_t n, pro
   size_t at = 0;
   while (at < line_end && tchar (h[at])) ++at;
   size_t method_length = at;
-  if (!method_length || method_length > METHOD_BYTES || at >= line_end || h[at] != ' ')
+  if (!method_length || method_length > PRODUCT_HTTP_METHOD_BYTES || at >= line_end || h[at] != ' ')
     return stop (t, t->requests ? PRODUCT_HTTP_STOP_MALFORMED : PRODUCT_HTTP_STOP_NOT_HTTP);
   const uint8_t *method = h;
   ++at;
@@ -258,10 +302,22 @@ int product_http_target_feed (product_http_target_t *t, uint8_t head[PRODUCT_HTT
             }
           if (t->head_length == PRODUCT_HTTP_HEAD_BYTES)
             { result = stop (t, PRODUCT_HTTP_STOP_HEAD_LIMIT); break; }
-          head[t->head_length++] = (uint8_t) c; ++at;
-          if (c == '\n' && t->head_length >= 4 && !memcmp (head + t->head_length - 4, "\r\n\r\n", 4))
+          {
+            size_t take = length - at;
+            size_t room = PRODUCT_HTTP_HEAD_BYTES - t->head_length;
+            if (take > room) take = room;
+            const uint8_t *start = bytes + at;
+            const uint8_t *lf = memchr (start, '\n', take);
+            if (lf) take = (size_t) (lf - start) + 1;
+            memcpy (head + t->head_length, start, take);
+            t->head_length += take;
+            at += take;
+            if (!lf) break;
+          }
+          /* Check the accumulated head: the delimiter may span calls. */
+          if (t->head_length >= 4 && !memcmp (head + t->head_length - 4, "\r\n\r\n", 4))
             result = parse_head (t, head, t->head_length, request);
-          else if (c == '\n' && !t->line_length)
+          else if (!t->line_length)
             {
               /* First line complete: refuse a non-HTTP stream before buffering any more of it. */
               t->line_length = t->head_length;

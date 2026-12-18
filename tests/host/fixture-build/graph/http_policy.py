@@ -7,12 +7,22 @@ import policy_batch as graph
 
 
 def generate(directory, fault):
-    types = "".join(graph.typedef(graph.GRAPH, name) for name in (
-        "product_packet_graph_l4_policy_bank_t", "product_policy_snapshot_t"))
+    types = (
+        "#define SKIMG2_PACKET_MAX_SCOPES 16U\n"
+        + "".join(graph.typedef(graph.GRAPH, name) for name in (
+            "product_packet_graph_l4_policy_bank_t",
+            "product_policy_frame_telemetry_t",
+            "product_policy_snapshot_t",
+            "product_skimg2_packet_scopes_t"))
+    )
     host = r"""
 typedef struct {
   u64 generation;
   product_flow_runtime_t *flow_pools[PRODUCT_GRAPH_WORKERS];
+  u64 skimg2_evals;
+  u64 skimg2_shadows;
+  u64 skimg2_matches;
+  u64 skimg2_drops;
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
 static vlib_buffer_t packet_buffer;
@@ -24,6 +34,7 @@ static double vlib_time_now(vlib_main_t *vm) {
   assert(vm->thread_index == 1); return (double)clock_us / 1000000.0;
 }
 #define vlib_buffer_get_current(b) ((b)->data)
+#include "vpp/product_packet_view.h"
 """
     fixture = (ROOT / "tests/host/product_http_policy_integration_test.c").read_text()
     mutations = {
@@ -46,7 +57,9 @@ static double vlib_time_now(vlib_main_t *vm) {
         else:
             assert old in targets
             targets = targets.replace(old, new)
-    write(directory / "vlib/vlib.h", graph.vlib_stub.replace("u8 data[64]", "u8 data[8192]"))
+    vlib_hdr = graph.vlib_stub.replace("data[64]", "data[8192]")
+    assert "data[8192]" in vlib_hdr
+    write(directory / "vlib/vlib.h", vlib_hdr)
     write(directory / "test.c", graph.prefix + '#include "core/dns/product_dns_assoc.h"\n'
           + types + host + graph.projection + targets + fixture)
 

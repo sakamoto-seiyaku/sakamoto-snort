@@ -20,6 +20,7 @@ HELPERS = [
     TOOLS / "toolchain-env.sh", TOOLS / "build-cache.sh", TOOLS / "build-cache.py",
     TOOLS / "ninja_cmd_audit.py", TOOLS / "apk-bytecode-cache.py",
     TOOLS / "output_storage.py", TOOLS / "hev-notices.py",
+    TOOLS / "build-svi-ffi.sh",
 ]
 
 

@@ -11,6 +11,9 @@ members = [
     "crates/sakamoto-ui",
     "crates/sakamoto-ui-linux",
     "crates/sakamoto-ui-android",
+    "crates/svi-core",
+    "crates/svi-ffi",
+    "crates/skimg",
 ]
 default-members = [
     "crates/control-ipc",
@@ -22,6 +25,9 @@ default-members = [
     "crates/product-host",
     "crates/product-e2e",
     "crates/sakamoto-ui",
+    "crates/svi-core",
+    "crates/svi-ffi",
+    "crates/skimg",
 ]
 resolver = "2"
 

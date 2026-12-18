@@ -27,6 +27,25 @@ source "$scripts_dir/lib/java_compile.sh"
 # shellcheck source=app/android-runtime/scripts/lib/apk_package.sh
 source "$scripts_dir/lib/apk_package.sh"
 
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  # Accept the same explicit -D switches as standalone HEV. CLI wins over env.
+  build_args=()
+  for arg in "$@"; do
+    case "$arg" in
+      -DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES=*) SAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES="${arg#*=}" ;;
+      -DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS=*) SAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS="${arg#*=}" ;;
+      -DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING=*) SAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING="${arg#*=}" ;;
+      -DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE=*) SAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE="${arg#*=}" ;;
+      -DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE=*) SAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE="${arg#*=}" ;;
+      -DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_UDP_BATCH_EXPERIMENT="${arg#*=}" ;;
+      -DSAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_TCP_PROGRESS_EXPERIMENT="${arg#*=}" ;;
+      -DSAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT=*) SAKAMOTO_PRODUCT_VPN_TCP_BATCH_EXPERIMENT="${arg#*=}" ;;
+      *) build_args+=("$arg") ;;
+    esac
+  done
+  set -- "${build_args[@]}"
+fi
+
 configure_android_build "$repo_root"
 product_stage_cleanup_dir=""
 apk_cleanup_dir=""
@@ -35,6 +54,14 @@ check_java_cleanup_dir=""
 usage() {
   cat >&2 <<'EOF'
 usage: build-debug-apk.sh [--dry-run|--stage-only|--apk-only|--check-java]
+
+  [-DSAKAMOTO_PRODUCT_VPN_{UDP_BATCH,TCP_PROGRESS,TCP_BATCH}_EXPERIMENT=ON|OFF]
+
+  [-DSAKAMOTO_PRODUCT_VPN_TCP_WINDOW_BYTES=131072|262144]
+  [-DSAKAMOTO_PRODUCT_VPN_TCP_COMMIT_MSS=1|2|4|8]
+  [-DSAKAMOTO_PRODUCT_VPN_TCP_CREDIT_PACING=0|1]
+  [-DSAKAMOTO_PRODUCT_VPN_REACTOR_CADENCE=0|1|4]
+  [-DSAKAMOTO_PRODUCT_VPN_UDP_BATCH_SIZE=16|32]
 
 Required production VAPI inputs:
   SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR
@@ -112,6 +139,10 @@ rootBatchExperiment=$root_batch_experiment
 vpnUdpBatchExperiment=$vpn_udp_batch_experiment
 vpnTcpBatchExperiment=$vpn_tcp_batch_experiment
 vpnTcpProgressExperiment=$vpn_tcp_progress_experiment
+vpnTcpCommitMss=$vpn_tcp_commit_mss
+vpnTcpCreditPacing=$vpn_tcp_credit_pacing
+vpnReactorCadence=$vpn_reactor_cadence
+vpnUdpBatchSize=$vpn_udp_batch_size
 vpnTcpBufferExperiment=$vpn_tcp_buffer_experiment
 vpnTcpBufferBytes=$vpn_tcp_buffer_bytes
 vpnLargeSegmentExperiment=$vpn_large_segment_experiment
@@ -122,6 +153,8 @@ vpnBufferVirtualOnly=$vpn_buffer_virtual_only
 rootVerdictBatchExperiment=$root_verdict_batch_experiment
 rootVerdictBatchMode=$root_verdict_batch_mode
 policyQualificationCounters=$policy_qualification_counters
+androidPgoMode=$android_pgo_mode
+androidPgoProfdataSha256=$android_pgo_profdata_sha256
 generatedVapi=generated-vapi/vapi/product_core.api.vapi.h
 bridgeSource=src/product/native/sakamoto_product_vapi.c
 EOF
@@ -286,13 +319,21 @@ build_native_stage() {
     "vpn_udp_batch=$vpn_udp_batch_experiment" \
     "vpn_tcp_batch=$vpn_tcp_batch_experiment" \
     "vpn_tcp_progress=$vpn_tcp_progress_experiment" \
+    "vpn_tcp_window_bytes=$vpn_tcp_window_bytes" \
+    "vpn_tcp_commit_mss=$vpn_tcp_commit_mss" \
+    "vpn_tcp_credit_pacing=$vpn_tcp_credit_pacing" \
+    "vpn_reactor_cadence=$vpn_reactor_cadence" \
+    "vpn_udp_batch_size=$vpn_udp_batch_size" \
     "vpn_tcp_buffer=$vpn_tcp_buffer_experiment" \
     "vpn_large_segment=$vpn_large_segment_experiment" \
     "vpn_tun_mtu=$vpn_tun_mtu" \
     "vpn_buffer_data_bytes=$vpn_buffer_data_bytes" \
     "root_verdict_batch=$root_verdict_batch_experiment" \
     "root_verdict_mode=$root_verdict_batch_mode" \
-    "policy_qualification=$policy_qualification_counters"
+    "policy_qualification=$policy_qualification_counters" \
+    "android_pgo_mode=$android_pgo_mode" \
+    "android_pgo_dir=$android_pgo_dir" \
+    "android_pgo_profdata_sha256=$android_pgo_profdata_sha256"
   build_root="$PRODUCT_BUILD_CACHE_DIR"
   echo "buildCache=$build_root"
 
@@ -433,6 +474,10 @@ PY
   echo "vpnUdpBatchExperiment=$vpn_udp_batch_experiment"
   echo "vpnTcpBatchExperiment=$vpn_tcp_batch_experiment"
   echo "vpnTcpProgressExperiment=$vpn_tcp_progress_experiment"
+  echo "vpnTcpCommitMss=$vpn_tcp_commit_mss"
+  echo "vpnTcpCreditPacing=$vpn_tcp_credit_pacing"
+  echo "vpnReactorCadence=$vpn_reactor_cadence"
+  echo "vpnUdpBatchSize=$vpn_udp_batch_size"
   echo "vpnTcpBufferExperiment=$vpn_tcp_buffer_experiment"
   echo "vpnTcpBufferBytes=$vpn_tcp_buffer_bytes"
   echo "vpnLargeSegmentExperiment=$vpn_large_segment_experiment"

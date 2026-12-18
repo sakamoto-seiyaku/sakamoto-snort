@@ -33,12 +33,12 @@ static void named_split(void)
     assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));assert(o.entry);
     assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,hello+at,size));
     at+=size;f.tcp_sequence+=size;
-    if(at<n) assert(o.entry->sni.result==PRODUCT_SNI_UNAVAILABLE);
+    if(at<n) assert(product_flow_sni(o.entry)->result==PRODUCT_SNI_UNAVAILABLE);
   }
-  assert(o.entry->sni.result==PRODUCT_SNI_NAME);
-  assert(!strcmp(o.entry->sni.name,"example.tests"));
+  assert(product_flow_sni(o.entry)->result==PRODUCT_SNI_NAME);
+  assert(!strcmp(product_flow_sni(o.entry)->name,"example.tests"));
   domain_consumer(o.entry,PRODUCT_SNI_NAME,"example.tests",6);
-  assert(!o.entry->tcp_bytes.length[0] && !o.entry->tcp_bytes.length[1]);
+  assert(!o.entry->cold);
   product_flow_runtime_destroy(pool);
 }
 static void absence_rule(void)
@@ -70,17 +70,24 @@ static void parser_deadline(void)
     60000000,PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED));
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,absent,10));
   assert(product_flow_runtime_next_deadline(pool)==100+PRODUCT_SNI_TIMEOUT_US);
+  product_flow_feature_snapshot_t snapshot;
+  product_flow_sync_features (&snapshot, o.entry, 1);
+  assert (!snapshot.names.sni_stop);
   uint32_t closed=99;
   assert(!product_flow_runtime_run_due(pool,100+PRODUCT_SNI_TIMEOUT_US,1,&closed));
   assert(!closed && o.entry->linked && o.entry->deadline_us==60000000);
-  assert(o.entry->sni.stop==PRODUCT_SNI_TIMEOUT && !o.entry->sni.result);
-  assert(!o.entry->tcp_bytes.length[0]);
+  assert(product_flow_sni(o.entry)->stop==PRODUCT_SNI_TIMEOUT && !product_flow_sni(o.entry)->result);
+  assert (snapshot.copied_names_revision != o.entry->names_revision);
+  assert (snapshot.copied_recognition_revision == o.entry->recognition_revision);
+  product_flow_sync_features (&snapshot, o.entry, 0);
+  assert (snapshot.names.sni_stop == PRODUCT_SNI_TIMEOUT);
+  assert(!o.entry->cold);
   assert(product_flow_runtime_next_deadline(pool)==60000000);
   product_flow_runtime_destroy(pool);
 }
 
-static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned split,
-                                  int sequence_gap,int publish)
+static product_sni_state_t sample_capture(const uint8_t *bytes,unsigned length,unsigned split,
+                                          int sequence_gap,int publish,int is_gso)
 {
   product_flow_runtime_t *pool=NULL;assert(!product_flow_runtime_create(&pool,0,1,7,1));
   product_packet_facts_t f={.l3_status=1,.l4_status=1,.ip_family=4,.protocol=6,
@@ -94,6 +101,7 @@ static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned 
   do {
     unsigned count=length-at;
     if(!at && split && count>split) count=split;
+    f.is_gso=is_gso;
     f.transport_length=20+count;f.packet_length=20+f.transport_length;
     product_flow_entry_packet_t input={.facts=&f,.policy={7,publish && at?2:1,1},.uid=17,.timestamp=at+1};
     assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));assert(o.entry);
@@ -101,13 +109,22 @@ static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned 
     at+=count;f.tcp_sequence+=count;
     if(at<length) f.tcp_sequence+=(uint32_t)sequence_gap;
   } while(at<length);
-  product_sni_state_t result=o.entry->sni;
+  if(is_gso) {
+    assert(product_flow_lpi(o.entry)->attempts==1 && product_flow_lpi(o.entry)->bytes==PRODUCT_LPI_MAX_BYTES);
+    assert(product_flow_lpi(o.entry)->stop_reason==PRODUCT_LPI_STOP_BYTE_BUDGET);
+  }
+  product_sni_state_t result=*product_flow_sni(o.entry);
   if (result.result==PRODUCT_SNI_ABSENT) domain_consumer(o.entry,PRODUCT_SNI_ABSENT,"",6);
-  if(result.stop) assert(!o.entry->tcp_bytes.length[0] && !o.entry->tcp_bytes.length[1]);
-  if(result.result) assert(o.entry->lpi.protocols&4);
+  if(result.stop) assert(!o.entry->cold);
+  if(result.result) assert(product_flow_lpi(o.entry)->protocols&4);
   assert(o.entry->linked);
   product_flow_runtime_destroy(pool);
   return result;
+}
+static product_sni_state_t sample(const uint8_t *bytes,unsigned length,unsigned split,
+                                  int sequence_gap,int publish)
+{
+  return sample_capture(bytes,length,split,sequence_gap,publish,0);
 }
 static void boundaries(void)
 {
@@ -123,6 +140,14 @@ static void boundaries(void)
     product_sni_state_t s=sample(absent,n,0,0,0);
     assert(!s.result && !s.stop);
   }
+  /* A >2 KiB ClientHello with a padding extension followed by bulk data.
+   * The full record (including the extension) must be present to confirm. */
+  static uint8_t aggregate[65212-40]={0};
+  memcpy(aggregate,absent,sizeof absent);
+  memcpy(aggregate+sizeof absent,(uint8_t[]){8,4,0,21,8,0},6);
+  aggregate[3]=aggregate[7]=8; aggregate[4]+=6; aggregate[8]+=6;
+  product_sni_state_t coalesced=sample_capture(aggregate,sizeof aggregate,0,0,0,1);
+  assert(coalesced.result==PRODUCT_SNI_ABSENT && coalesced.stop==PRODUCT_SNI_COMPLETE);
   /* Every possible TLS-record split, including across handshake/vector headers. */
   for(unsigned cut=1;cut<sizeof absent-5;++cut) {
     uint8_t wire[sizeof absent+5];
@@ -169,19 +194,19 @@ static void budgets_and_reuse(void)
     assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,absent+i,1));
     ++f.tcp_sequence;
   }
-  assert(o.entry->sni.stop==PRODUCT_SNI_PACKET_BUDGET && !o.entry->sni.result);
-  assert(o.entry->sni.attempts==20 && !o.entry->tcp_bytes.length[0]);
+  assert(product_flow_sni(o.entry)->stop==PRODUCT_SNI_PACKET_BUDGET && !product_flow_sni(o.entry)->result);
+  assert(product_flow_sni(o.entry)->attempts==20 && !o.entry->cold);
   uint64_t old=o.entry->incarnation;
-  product_sni_state_t before=o.entry->sni;
+  product_sni_state_t before=*product_flow_sni(o.entry);
   assert(!product_flow_entry_identify(pool,o.slot,7,old,&f,absent,1));
-  assert(!memcmp(&before,&o.entry->sni,sizeof before));
+  assert(!memcmp(&before,product_flow_sni(o.entry),sizeof before));
   assert(product_flow_entry_identify(pool,o.slot,8,old,&f,absent,1)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_GENERATION);
   assert(product_flow_entry_identify(pool,o.slot,7,old+1,&f,absent,1)==PRODUCT_FLOW_ENTRY_STATUS_WRONG_STATE);
   assert(!product_flow_runtime_flush(pool));
   product_flow_entry_packet_t input={.facts=&f,.policy={7,2,1},.uid=17,.timestamp=30};
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
-  assert(o.entry->incarnation!=old && !o.entry->sni.stop && !o.entry->sni.result);
-  assert(!o.entry->tcp_bytes.length[0] && !o.entry->tcp_bytes.length[1]);
+  assert(o.entry->incarnation!=old && !product_flow_sni(o.entry)->stop && !product_flow_sni(o.entry)->result);
+  assert(!o.entry->cold);
   product_flow_runtime_destroy(pool);
   puts("TLS independent packet budget, policy retention and same-slot generation fence: PASS");
 }
@@ -220,7 +245,7 @@ static void syn_gap(void)
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,NULL,0));
   f.tcp_sequence=102;f.tcp_flags=16;f.transport_length=20+sizeof absent;
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,absent,sizeof absent));
-  assert(!o.entry->sni.result && !o.entry->sni.stop);
+  assert(!product_flow_sni(o.entry)->result && !product_flow_sni(o.entry)->stop);
   product_flow_runtime_destroy(pool);
 }
 static void reordered_hello(void)
@@ -243,10 +268,10 @@ static void reordered_hello(void)
     f.transport_length=20+sizes[i];f.packet_length=40+sizes[i];input.timestamp++;
     assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
     assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,absent+offsets[i],sizes[i]));
-    if(i<2) assert(!o.entry->sni.result && !o.entry->sni.stop && o.entry->sni.bytes==25);
+    if(i<2) assert(!product_flow_sni(o.entry)->result && !product_flow_sni(o.entry)->stop && product_flow_sni(o.entry)->bytes==25);
   }
-  assert(o.entry->sni.result==PRODUCT_SNI_ABSENT && o.entry->sni.bytes==50);
-  assert(!o.entry->tcp_bytes.length[0] && !o.entry->tcp_bytes.length[1]);
+  assert(product_flow_sni(o.entry)->result==PRODUCT_SNI_ABSENT && product_flow_sni(o.entry)->bytes==50);
+  assert(!o.entry->cold);
   product_flow_runtime_destroy(pool);
 }
 /* Owner API transcript: independent literal wire offsets, never parser-derived. */
@@ -281,7 +306,9 @@ static stream_case_t stream_case(void)
   c.facts.source_address[0]=10;c.facts.destination_address[0]=11;
   product_worker_layout_t layout={1,1};assert(!product_owner_assign(&layout,&c.facts,&c.owner));
   assert(!product_flow_runtime_create(&c.pool,0,1,7,1));
-  stream_send(&c,0,99,NULL,0,2);return c;
+  stream_send(&c,0,99,NULL,0,2);
+  assert (!c.observation.entry->cold);
+  return c;
 }
 static void reorder_matrix(void)
 {
@@ -293,12 +320,12 @@ static void reorder_matrix(void)
       for(unsigned i=0;i<4;++i) {
         unsigned offset=order[i]*12,size=order[i]==3?14:12;
         stream_send(&c,0,100+offset,absent+offset,size,16);
-        uint32_t credited=c.observation.entry->sni.bytes;
+        uint32_t credited=product_flow_sni(c.observation.entry)->bytes;
         stream_send(&c,0,100+offset,absent+offset,size,16);
-        assert(c.observation.entry->sni.bytes==credited);
+        assert(product_flow_sni(c.observation.entry)->bytes==credited);
       }
-      assert(c.observation.entry->sni.result==PRODUCT_SNI_ABSENT);
-      assert(c.observation.entry->sni.bytes==50);
+      assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT);
+      assert(product_flow_sni(c.observation.entry)->bytes==50);
       domain_consumer(c.observation.entry,PRODUCT_SNI_ABSENT,"",6);
       product_flow_runtime_destroy(c.pool);++cases;
     }
@@ -308,13 +335,13 @@ static void reorder_matrix(void)
   stream_case_t c=stream_case();
   stream_send(&c,0,100,absent,30,16);
   stream_send(&c,0,120,absent+20,30,16);
-  assert(c.observation.entry->sni.result==PRODUCT_SNI_ABSENT && c.observation.entry->sni.bytes==50);
+  assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT && product_flow_sni(c.observation.entry)->bytes==50);
   product_flow_runtime_destroy(c.pool);
   c=stream_case();stream_send(&c,0,100,absent,30,16);
   uint8_t bad[30];memcpy(bad,absent+20,30);bad[0]^=1;
   stream_send(&c,0,120,bad,30,16);
-  assert(c.observation.entry->sni.stop==PRODUCT_SNI_SEQUENCE && !c.observation.entry->sni.result);
-  assert(c.observation.entry->linked && !c.observation.entry->tcp_bytes.length[0]);
+  assert(product_flow_sni(c.observation.entry)->stop==PRODUCT_SNI_SEQUENCE && !product_flow_sni(c.observation.entry)->result);
+  assert(c.observation.entry->linked && !c.observation.entry->cold);
   product_flow_runtime_destroy(c.pool);
   puts("24 TCP orderings, exact duplicates, equal/conflicting overlap: PASS");
 }
@@ -322,22 +349,22 @@ static void sparse_and_duplex(void)
 {
   stream_case_t c=stream_case();
   for(unsigned i=0;i<17;++i) stream_send(&c,0,101+2*i,absent,1,16);
-  assert(c.observation.entry->sni.stop==PRODUCT_SNI_BYTE_BUDGET);
-  assert(!c.observation.entry->sni.result && !c.observation.entry->tcp_bytes.length[0]);
-  assert(c.observation.entry->sni.bytes==16 && c.observation.entry->linked);
+  assert(product_flow_sni(c.observation.entry)->stop==PRODUCT_SNI_BYTE_BUDGET);
+  assert(!product_flow_sni(c.observation.entry)->result && !c.observation.entry->cold);
+  assert(product_flow_sni(c.observation.entry)->bytes==16 && c.observation.entry->linked);
   product_flow_runtime_destroy(c.pool);
   c=stream_case();stream_send(&c,0,4195,absent,1,16);
-  assert(!c.observation.entry->sni.stop && c.observation.entry->sni.bytes==1);
+  assert(!product_flow_sni(c.observation.entry)->stop && product_flow_sni(c.observation.entry)->bytes==1);
   stream_send(&c,0,4196,absent,1,16);
-  assert(c.observation.entry->sni.stop==PRODUCT_SNI_BYTE_BUDGET && !c.observation.entry->sni.result);
+  assert(product_flow_sni(c.observation.entry)->stop==PRODUCT_SNI_BYTE_BUDGET && !product_flow_sni(c.observation.entry)->result);
   product_flow_runtime_destroy(c.pool);
   c=stream_case();stream_send(&c,1,999,NULL,0,18);
   stream_send(&c,0,125,absent+25,25,16);
   stream_send(&c,1,1020,absent+20,30,16);
-  assert(c.observation.entry->sni.bytes==55 && !c.observation.entry->sni.result);
+  assert(product_flow_sni(c.observation.entry)->bytes==55 && !product_flow_sni(c.observation.entry)->result);
   stream_send(&c,1,1000,absent,20,16);
-  assert(c.observation.entry->sni.result==PRODUCT_SNI_ABSENT && c.observation.entry->sni.bytes==75);
-  assert(!c.observation.entry->tcp_bytes.length[0] && !c.observation.entry->tcp_bytes.length[1]);
+  assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT && product_flow_sni(c.observation.entry)->bytes==75);
+  assert(!c.observation.entry->cold);
   product_flow_runtime_destroy(c.pool);
   puts("Independent direction spaces, 16 sparse ranges and 4096-byte span bound: PASS");
 }
@@ -350,11 +377,28 @@ static void recognition_stopped_before_reassembly(void)
   wire[52]=0;wire[53]=42;wire[54]=13;wire[55]=172; /* padding 3500 */
   stream_case_t c=stream_case();
   for(unsigned i=0;i<10;++i) stream_send(&c,0,156,wire+56,3500,16);
-  assert(c.observation.entry->lpi.stop_reason);
-  assert(!c.observation.entry->sni.result && c.observation.entry->sni.bytes==3500);
+  assert(product_flow_lpi(c.observation.entry)->stop_reason);
+  assert(!product_flow_sni(c.observation.entry)->result && product_flow_sni(c.observation.entry)->bytes==3500);
+  product_flow_feature_snapshot_t snapshot;
+  product_flow_sync_features (&snapshot, c.observation.entry, 1);
+  uint32_t attempts = snapshot.recognition.payload_packets[0];
+  unsigned prior_results = snapshot.recognition.count;
+  const product_flow_cold_t *cold = c.observation.entry->cold;
+  assert (cold && cold->tcp_bytes.length[0] == 3500);
   stream_send(&c,0,100,wire,56,16);
-  assert(c.observation.entry->sni.result==PRODUCT_SNI_ABSENT);
-  assert(c.observation.entry->lpi.available && (c.observation.entry->lpi.protocols&4));
+  assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT);
+  assert(product_flow_lpi(c.observation.entry)->available && (product_flow_lpi(c.observation.entry)->protocols&4));
+  assert (snapshot.copied_names_revision != c.observation.entry->names_revision);
+  assert (snapshot.copied_recognition_revision != c.observation.entry->recognition_revision);
+  product_flow_sync_features (&snapshot, c.observation.entry, 0);
+  assert (snapshot.names.sni_result == PRODUCT_SNI_ABSENT);
+  assert (snapshot.recognition.payload_packets[0] == attempts);
+  assert (snapshot.recognition.count == prior_results + 1);
+  assert (snapshot.recognition.sequence[prior_results].id == 1003);
+  assert (snapshot.recognition.sequence[prior_results].payload_packet == attempts);
+  static const unsigned char zero[sizeof (product_tcp_byte_cache_t)];
+  assert (!c.observation.entry->cold);
+  assert (!memcmp (&cold->tcp_bytes, zero, sizeof zero));
   product_flow_runtime_destroy(c.pool);
 }
 static void record_split_and_pre_flow_drop(void)
@@ -365,7 +409,7 @@ static void record_split_and_pre_flow_drop(void)
   stream_case_t c=stream_case();
   stream_send(&c,0,122,wire+22,33,16);
   stream_send(&c,0,100,wire,22,16);
-  assert(c.observation.entry->sni.result==PRODUCT_SNI_ABSENT && c.observation.entry->sni.bytes==55);
+  assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT && product_flow_sni(c.observation.entry)->bytes==55);
   product_flow_runtime_destroy(c.pool);
   c=stream_case();stream_send(&c,0,100,absent,20,16);
   const product_flow_entry_t *entry=c.observation.entry;
@@ -376,9 +420,9 @@ static void record_split_and_pre_flow_drop(void)
   product_flow_entry_observation_t dropped;
   assert(product_flow_entry_observe(c.pool,&c.owner,&packet,PRODUCT_FLOW_ENTRY_VERDICT_DROP,&dropped)
          ==PRODUCT_FLOW_ENTRY_STATUS_EARLY_DROP);
-  assert(!dropped.entry && entry->packets==packets && entry->sni.bytes==20 && !entry->sni.result);
+  assert(!dropped.entry && entry->packets==packets && product_flow_sni(entry)->bytes==20 && !product_flow_sni(entry)->result);
   stream_send(&c,0,120,absent+20,30,16);
-  assert(c.observation.entry->sni.result==PRODUCT_SNI_ABSENT && entry->packets==packets+1);
+  assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT && entry->packets==packets+1);
   product_flow_runtime_destroy(c.pool);
 }
 static void overlap_work_budget(void)
@@ -391,12 +435,12 @@ static void overlap_work_budget(void)
   wire[50]=15;wire[51]=204;wire[52]=0;wire[53]=21;wire[54]=15;wire[55]=200;
   stream_case_t c=stream_case();
   stream_send(&c,0,100,wire,4000,16);
-  uint64_t published=c.observation.entry->lpi.protocols;
+  uint64_t published=product_flow_lpi(c.observation.entry)->protocols;
   for(unsigned offset=1;offset<=16;++offset) stream_send(&c,0,100+offset,wire+offset,4000,16);
-  assert(c.observation.entry->sni.stop==PRODUCT_SNI_BYTE_BUDGET && !c.observation.entry->sni.result);
-  assert(c.observation.entry->sni.attempts==17 && c.observation.entry->sni.bytes==4015);
-  assert(c.observation.entry->sni.work==128120 && c.observation.entry->linked);
-  assert(c.observation.entry->lpi.protocols==published && !c.observation.entry->tcp_bytes.length[0]);
+  assert(product_flow_sni(c.observation.entry)->stop==PRODUCT_SNI_BYTE_BUDGET && !product_flow_sni(c.observation.entry)->result);
+  assert(product_flow_sni(c.observation.entry)->attempts==17 && product_flow_sni(c.observation.entry)->bytes==4015);
+  assert(product_flow_sni(c.observation.entry)->work==128120 && c.observation.entry->linked);
+  assert(product_flow_lpi(c.observation.entry)->protocols==published && !c.observation.entry->cold);
   product_flow_runtime_destroy(c.pool);
   puts("Long equal overlaps exhaust work before packet/byte/span/metadata/time limits: PASS");
 }
@@ -430,7 +474,7 @@ int main(void)
   assert(!product_flow_entry_observe(pool,&owner,&input,0,&o));
   assert(o.entry);
   assert(!product_flow_entry_identify(pool,o.slot,7,o.entry->incarnation,&f,absent,sizeof absent));
-  assert(o.entry->sni.result==PRODUCT_SNI_ABSENT);
+  assert(product_flow_sni(o.entry)->result==PRODUCT_SNI_ABSENT);
   product_flow_runtime_destroy(pool);
   puts("TLS complete ClientHello confirms absence: PASS");
 }

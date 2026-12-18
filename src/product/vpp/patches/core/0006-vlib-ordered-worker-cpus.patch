@@ -1,11 +1,11 @@
 diff --git a/src/vlib/threads.c b/src/vlib/threads.c
+index c7ed41bd6808..b430943aa1e5 100644
 --- a/src/vlib/threads.c
 +++ b/src/vlib/threads.c
-@@ -29,6 +29,40 @@
- 
- vlib_worker_thread_t *vlib_worker_threads;
+@@ -31,6 +31,40 @@ vlib_worker_thread_t *vlib_worker_threads;
  vlib_thread_main_t vlib_thread_main;
-+
+ static f64 barrier_sync_timeout = BARRIER_SYNC_TIMEOUT;
+ 
 +/* Explicit startup placement is a sequence, not a CPU bitmap. It never
 + * participates in packet ownership and is immutable once workers launch. */
 +static u32 *ordered_worker_cpus;
@@ -30,7 +30,7 @@ diff --git a/src/vlib/threads.c b/src/vlib/threads.c
 +          cpu = cpu * 10 + digit;
 +        }
 +      while (*p >= '0' && *p <= '9');
-+      if (vec_len (ordered_worker_cpus) >= FRAME_QUEUE_MAX_NELTS - 2)
++      if (vec_len (ordered_worker_cpus) >= 62 /* product placement limit, independent of ring depth */)
 +        return clib_error_return (0, "ordered-workers: too many CPUs");
 +      vec_add1 (ordered_worker_cpus, cpu);
 +      if (!*p)
@@ -39,10 +39,11 @@ diff --git a/src/vlib/threads.c b/src/vlib/threads.c
 +        return clib_error_return (0, "ordered-workers: expected comma and CPU");
 +    }
 +}
- 
- /*
-  * Barrier tracing can be enabled on a normal build to collect information
-@@ -820,14 +854,27 @@
++
+ void
+ vlib_worker_thread_register_one_time_release_fn (vlib_worker_thread_one_time_release_fn_t *fn,
+ 						 uword arg)
+@@ -838,14 +872,27 @@ start_workers (vlib_main_t * vm)
        else
  	{
  	  uword c;
@@ -78,7 +79,7 @@ diff --git a/src/vlib/threads.c b/src/vlib/threads.c
  	}
      }
    vlib_worker_thread_barrier_sync (vm);
-@@ -1117,6 +1164,15 @@
+@@ -1137,6 +1184,15 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
        else if (unformat (input, "numa-heap-size %U",
  			 unformat_memory_size, &tm->numa_heap_size))
  	;
@@ -94,7 +95,7 @@ diff --git a/src/vlib/threads.c b/src/vlib/threads.c
        else if (unformat (input, "coremask-%s %U", &name,
  			 unformat_bitmap_mask, &bitmap) ||
  	       unformat (input, "corelist-%s %U", &name,
-@@ -1166,12 +1222,56 @@
+@@ -1186,13 +1242,57 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
  	  tr->count = count;
  	}
        else
@@ -106,7 +107,7 @@ diff --git a/src/vlib/threads.c b/src/vlib/threads.c
    if (use_corelist && tm->main_lcore == ~0)
      return clib_error_return (0, "main-core must be specified when using "
  				 "corelist-* or coremask-* attribute");
-+
+ 
 +  if (vec_len (ordered_worker_cpus))
 +    {
 +      p = hash_get_mem (tm->thread_registrations_by_name, "workers");
@@ -149,6 +150,7 @@ diff --git a/src/vlib/threads.c b/src/vlib/threads.c
 +        tr->coremask = clib_bitmap_set (tr->coremask, ordered_worker_cpus[i], 1);
 +      ordered_worker_registration = tr;
 +    }
++
+   if (barrier_sync_timeout <= 0)
+     return clib_error_return (0, "barrier-timeout must be greater than zero");
  
-   if (tm->skip_cores != 0 && tm->main_lcore == ~0)
-     return clib_error_return (

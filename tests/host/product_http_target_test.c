@@ -28,6 +28,17 @@ static void feed (run_t *run, const char *text, size_t length, size_t step)
 }
 static run_t *fresh (void) { run_t *run = calloc (1, sizeof (*run)); product_http_target_init (&run->t); return run; }
 
+static void expect_feed (run_t *run, const char *text, size_t length, int expected, size_t used)
+{
+  size_t consumed = SIZE_MAX;
+  assert (run->n < 16);
+  int result = product_http_target_feed (&run->t, run->head, (const uint8_t *) text, length,
+                                         &consumed, &run->r[run->n]);
+  assert (result == expected && consumed == used);
+  if (result == PRODUCT_HTTP_FEED_REQUEST) ++run->n;
+  assert (run->t.requests == run->n);
+}
+
 static void expect_names (const char *text, size_t step, unsigned count, const char *const names[], unsigned stop)
 {
   run_t *run = fresh ();
@@ -126,6 +137,73 @@ static void each_request_has_its_own_target (void)
   every_split (text, 2, (const char *[]){"one.test", "two.test"}, 0);
 }
 
+static void head_splits (void)
+{
+  const char *text =
+    "GET /a HTTP/1.1\r\nHost: one.test\r\nConnection: keep-alive\r\n\r\n"
+    "\r\nGET /b HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n"
+    "GET http://three.test/ HTTP/1.1\r\nHost: ignored.test\r\n\r\n";
+  const char *second = strstr (text, "\r\n\r\n") + 4;
+  const char *third = strstr (second, "\r\n\r\n") + 4;
+  size_t first_length = (size_t) (second - text);
+  size_t line_length = (size_t) (strchr (text, '\n') - text) + 1;
+  for (size_t split = 0; split < first_length; ++split)
+    {
+      run_t *run = fresh ();
+      expect_feed (run, text, split, PRODUCT_HTTP_FEED_MORE, split);
+      assert (run->t.head_length == split && !memcmp (run->head, text, split));
+      assert (run->t.line_length == (split < line_length ? 0 : line_length));
+      expect_feed (run, text + split, strlen (text) - split, PRODUCT_HTTP_FEED_REQUEST, first_length - split);
+      assert (!run->t.head_length && !run->t.line_length && !run->t.stop);
+      assert (run->r[0].index == 0 && run->r[0].via_host_field && !strcmp (run->r[0].name, "one.test"));
+      expect_feed (run, second, strlen (second), PRODUCT_HTTP_FEED_REQUEST, (size_t) (third - second));
+      assert (run->r[1].index == 1 && run->r[1].kind == PRODUCT_HTTP_TARGET_NONE);
+      assert (run->r[1].reason == PRODUCT_HTTP_TARGET_DUPLICATE_HOST);
+      expect_feed (run, third, strlen (third), PRODUCT_HTTP_FEED_REQUEST, strlen (third));
+      assert (run->r[2].index == 2 && !run->r[2].via_host_field && !strcmp (run->r[2].name, "three.test"));
+      assert (!run->t.head_length && !run->t.line_length && !run->t.stray && !run->t.stop);
+      free (run);
+    }
+}
+
+static void malformed_heads (void)
+{
+  const char *bad = "GET / HTTP/1.1\n\nHost: ignored.test\r\n\r\n";
+  size_t line = (size_t) (strchr (bad, '\n') - bad) + 1;
+  for (size_t split = 0; split < line; ++split)
+    {
+      run_t *run = fresh ();
+      expect_feed (run, bad, split, PRODUCT_HTTP_FEED_MORE, split);
+      expect_feed (run, bad + split, strlen (bad) - split, PRODUCT_HTTP_FEED_STOPPED, line - split);
+      assert (run->t.stop == PRODUCT_HTTP_STOP_NOT_HTTP && run->t.head_length == line && run->t.line_length == line);
+      free (run);
+    }
+
+  /* Bare LFs inside a field do not end a head. parse_head rejects them at the CRLF boundary. */
+  run_t *run = fresh ();
+  const char *partial = "GET / HTTP/1.1\r\nHost: a.test\n";
+  expect_feed (run, partial, strlen (partial), PRODUCT_HTTP_FEED_MORE, strlen (partial));
+  expect_feed (run, "\n", 1, PRODUCT_HTTP_FEED_MORE, 1);
+  expect_feed (run, "\r\n\r\nGET", 7, PRODUCT_HTTP_FEED_STOPPED, 4);
+  assert (run->t.stop == PRODUCT_HTTP_STOP_MALFORMED && run->t.head_length == strlen (partial) + 5);
+  free (run);
+
+  run = fresh ();
+  const char *valid = "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
+  expect_feed (run, valid, strlen (valid), PRODUCT_HTTP_FEED_REQUEST, strlen (valid));
+  expect_feed (run, "\r\n", 2, PRODUCT_HTTP_FEED_MORE, 2);
+  expect_feed (run, bad, strlen (bad), PRODUCT_HTTP_FEED_STOPPED, line);
+  assert (run->t.stop == PRODUCT_HTTP_STOP_MALFORMED && run->t.stray == 2 && run->t.head_length == line);
+  free (run);
+
+  run = fresh ();
+  expect_feed (run, valid, strlen (valid), PRODUCT_HTTP_FEED_REQUEST, strlen (valid));
+  const char *stray = "\r\n\r\n\r\n\r\n\r\nGET";
+  expect_feed (run, stray, strlen (stray), PRODUCT_HTTP_FEED_STOPPED, PRODUCT_HTTP_STRAY_LINE_BYTES);
+  assert (run->t.stop == PRODUCT_HTTP_STOP_MALFORMED && !run->t.head_length);
+  free (run);
+}
+
 static void stops (const char *text, unsigned count, unsigned stop)
 {
   run_t *run = fresh ();
@@ -173,17 +251,47 @@ static void bounds (void)
 {
   char *text = malloc (PRODUCT_HTTP_HEAD_BYTES * 2);
   size_t at = (size_t) snprintf (text, PRODUCT_HTTP_HEAD_BYTES * 2, "GET /x HTTP/1.1\r\nHost: a.test\r\nX-Pad: ");
+  size_t limit = PRODUCT_HTTP_HEAD_BYTES;
+  memset (text + at, 'a', limit - at - 4);
+  memcpy (text + limit - 4, "\r\n\r\nGET", 7);
+  for (size_t split = limit - 4; split < limit; ++split)
+    {
+      run_t *run = fresh ();
+      expect_feed (run, text, split, PRODUCT_HTTP_FEED_MORE, split);
+      expect_feed (run, text + split, limit + 3 - split, PRODUCT_HTTP_FEED_REQUEST, limit - split);
+      assert (!run->t.stop && !run->t.head_length && !strcmp (run->r[0].name, "a.test"));
+      free (run);
+    }
+
+  /* Filling the buffer is allowed; the first excess byte is not consumed. */
+  memcpy (text + limit - 4, "a\r\n\r\n", 5);
+  run_t *run = fresh ();
+  expect_feed (run, text, limit, PRODUCT_HTTP_FEED_MORE, limit);
+  assert (run->t.head_length == limit && !run->t.stop);
+  expect_feed (run, text + limit, 1, PRODUCT_HTTP_FEED_STOPPED, 0);
+  assert (run->t.stop == PRODUCT_HTTP_STOP_HEAD_LIMIT);
+  free (run);
+  run = fresh ();
+  expect_feed (run, text, limit + 1, PRODUCT_HTTP_FEED_STOPPED, limit);
+  assert (run->t.stop == PRODUCT_HTTP_STOP_HEAD_LIMIT && run->t.head_length == limit);
+  free (run);
+
   memset (text + at, 'a', PRODUCT_HTTP_HEAD_BYTES); at += PRODUCT_HTTP_HEAD_BYTES;
   memcpy (text + at, "\r\n\r\n", 4); at += 4;
-  run_t *run = fresh ();
+  run = fresh ();
   feed (run, text, at, 97);
   assert (run->n == 0 && run->t.stop == PRODUCT_HTTP_STOP_HEAD_LIMIT);
   free (run);
   at = (size_t) snprintf (text, PRODUCT_HTTP_HEAD_BYTES * 2, "GET /x HTTP/1.1\r\nHost: a.test\r\n");
-  for (unsigned i = 0; i < PRODUCT_HTTP_FIELDS + 1; ++i) at += (size_t) snprintf (text + at, PRODUCT_HTTP_HEAD_BYTES * 2 - at, "X-%u: v\r\n", i);
-  memcpy (text + at, "\r\n", 2); at += 2;
+  for (unsigned i = 1; i < PRODUCT_HTTP_FIELDS; ++i) at += (size_t) snprintf (text + at, PRODUCT_HTTP_HEAD_BYTES * 2 - at, "X-%u: v\r\n", i);
+  memcpy (text + at, "\r\n", 2);
   run = fresh ();
-  feed (run, text, at, at);
+  expect_feed (run, text, at + 2, PRODUCT_HTTP_FEED_REQUEST, at + 2);
+  assert (!run->t.stop && !strcmp (run->r[0].name, "a.test"));
+  free (run);
+  memcpy (text + at, "X: v\r\n\r\n", 8); at += 8;
+  run = fresh ();
+  expect_feed (run, text, at, PRODUCT_HTTP_FEED_STOPPED, at);
   assert (run->n == 0 && run->t.stop == PRODUCT_HTTP_STOP_HEAD_LIMIT);
   free (run);
   /* A long body costs no memory: the parser only counts it. */
@@ -206,6 +314,8 @@ int main (void)
   ip_targets ();
   targets_that_are_not_usable ();
   each_request_has_its_own_target ();
+  head_splits ();
+  malformed_heads ();
   connection_level_stops ();
   bounds ();
   puts ("HTTP request target parser PASS");

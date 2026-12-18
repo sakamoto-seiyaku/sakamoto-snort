@@ -131,9 +131,12 @@ function(product_register_graph_fixtures)
   # qualification macros. Only availability changes the proxy implementation.
   set(policy_inputs ${common} "${gen}/policy_batch.py" ${graph} ${PRODUCT_ROOT_NFQUEUE_SOURCE}
     ${mark} "${PRODUCT_ROOT}/adapters/root/product_root_dns_tcp_mark.h" ${proxy}
+    "${PRODUCT_ROOT}/core/graph/product_match_evidence.c"
     "${host}/fixtures/product_packet_graph_host_fixtures.inc"
     "${host}/fixtures/product_packet_graph_host_evidence.c")
   set(policy_units $<TARGET_OBJECTS:sakamoto_graph_policy_units_obj>)
+  set(svi_c ${PRODUCT_VPP_SVI_SOURCES})
+  list(FILTER svi_c INCLUDE REGEX "/product_(platform_caps|isa_crc32c|skimg2|resource_scope|flow_slab)\\.c$")
   foreach(variant IN ITEMS current batch availability denial root-orphan-retransmit)
     set(dir "${out}/http-policy-${variant}")
     set(target "sakamoto-fixture-http-policy-${variant}")
@@ -152,8 +155,8 @@ function(product_register_graph_fixtures)
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -Wno-unused-function
       LIBRARIES -Wl,--start-group sakamoto_product_flow_entry sakamoto_product_l4_policy
-        sakamoto_product_domains sakamoto_product_dns sakamoto_dns_wire sakamoto_lpi
-        sakamoto_quic_crypto -Wl,--end-group stdc++ m)
+        sakamoto_product_domains sakamoto_product_dns sakamoto_dns_wire
+        sakamoto_svi_ffi sakamoto_quic_crypto -Wl,--end-group pthread m)
     target_include_directories(${target} BEFORE PRIVATE "${dir}")
   endforeach()
 
@@ -165,7 +168,7 @@ function(product_register_graph_fixtures)
       DEPENDS ${policy_inputs} VERBATIM)
     product_graph_fixture(${target} ON
       SOURCES "${dir}/test.c" $<TARGET_OBJECTS:sakamoto_graph_proxy_obj>
-        ${policy_units} ${PRODUCT_POLICY_SOURCES}
+        ${policy_units} ${PRODUCT_POLICY_SOURCES} ${svi_c}
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -pthread LINK_OPTIONS -pthread)
     target_include_directories(${target} BEFORE PRIVATE "${dir}")
@@ -180,12 +183,15 @@ function(product_register_graph_fixtures)
 
   # S01/S02: compile both sides of each ABI with the same definition.
   # The crypto target publishes the pinned include paths and MBEDTLS_CONFIG_FILE.
-  set(flow ${PRODUCT_CT_SOURCES} ${PRODUCT_FLOW_RUNTIME_SOURCES} ${PRODUCT_FLOW_RECOGNITION_UNITS})
-  list(FILTER flow INCLUDE REGEX "/product_(flow_(udp|icmp|tcp|entry|sni|dtls)|quic_assembly)\\.c$")
+  set(flow ${PRODUCT_VPP_SVI_SOURCES} ${PRODUCT_CT_SOURCES} ${PRODUCT_FLOW_RUNTIME_SOURCES}
+    ${PRODUCT_FLOW_VMEM_SOURCE} ${PRODUCT_FLOW_RECOGNITION_UNITS} ${PRODUCT_LPI_SOURCES})
+  set_source_files_properties("${host}/product_flow_entry_test.c" PROPERTIES
+    COMPILE_OPTIONS "-pedantic")
   foreach(variant IN ITEMS off on)
     product_graph_fixture(sakamoto-fixture-flow-entry-${variant} OFF
       SOURCES "${host}/product_flow_entry_test.c" ${PRODUCT_PACKET_SOURCE} ${flow} ${PRODUCT_CRYPTO_SOURCES}
-      COMPILE_OPTIONS -pedantic LIBRARIES sakamoto_quic_crypto)
+      LIBRARIES sakamoto_product_http_target sakamoto_product_socks_target
+        sakamoto_svi_ffi sakamoto_quic_crypto pthread)
   endforeach()
   foreach(variant IN ITEMS baseline root-batch)
     product_graph_fixture(sakamoto-fixture-l4-policy-${variant} OFF
@@ -207,6 +213,41 @@ function(product_register_graph_fixtures)
       ${platform} ${PRODUCT_TOPOLOGY_SOURCES}
     LIBRARIES m)
   target_include_directories(sakamoto-fixture-plugin-init BEFORE PRIVATE "${stubs}")
+
+  # V3 Cut 2-4 prebuilt host fixtures (zero runtime compilation under B10).
+  add_custom_command(OUTPUT "${out}/consumer-terminal.c"
+    COMMAND python3 -B "${gen}/consumer_terminal.py" "${out}/consumer-terminal.c"
+    DEPENDS ${common} "${gen}/consumer_terminal.py" ${graph}
+      "${PRODUCT_VPP_DIR}/graph/product_packet_batch_admit.inc" VERBATIM)
+  product_graph_fixture(sakamoto-fixture-consumer-terminal ON
+    SOURCES "${out}/consumer-terminal.c" ${PRODUCT_PACKET_SOURCE}
+    DEFINITIONS SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1 SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS=1
+    COMPILE_OPTIONS -O1 -g -fno-pie -fsanitize=address,undefined -fno-omit-frame-pointer
+    LINK_OPTIONS -no-pie -fsanitize=address,undefined)
+
+  add_custom_command(OUTPUT "${out}/flow-expiry-coalesce.c"
+    COMMAND python3 -B "${gen}/flow_expiry_coalesce.py" "${out}/flow-expiry-coalesce.c"
+    DEPENDS ${common} "${gen}/flow_expiry_coalesce.py"
+      "${PRODUCT_VPP_DIR}/flow/product_flow_expiry.c" VERBATIM)
+  product_graph_fixture(sakamoto-fixture-flow-expiry-coalesce ON
+    SOURCES "${out}/flow-expiry-coalesce.c"
+    DEFINITIONS SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1)
+
+  add_custom_command(OUTPUT "${out}/flow-pools-lifecycle.c"
+    COMMAND python3 -B "${gen}/flow_pools_lifecycle.py" "${out}/flow-pools-lifecycle.c"
+    DEPENDS ${common} "${gen}/flow_pools_lifecycle.py" ${graph} VERBATIM)
+  product_graph_fixture(sakamoto-fixture-flow-pools-lifecycle OFF
+    SOURCES "${out}/flow-pools-lifecycle.c"
+    COMPILE_OPTIONS -O1 -g -fno-pie -fsanitize=address,undefined -fno-omit-frame-pointer
+    LINK_OPTIONS -no-pie -fsanitize=address,undefined)
+
+  add_custom_command(OUTPUT "${out}/observation-frame.c"
+    COMMAND python3 -B "${gen}/observation_frame.py" "${out}/observation-frame.c"
+    DEPENDS ${common} "${gen}/observation_frame.py"
+      "${PRODUCT_VPP_DIR}/observation/product_observation.c"
+      "${PRODUCT_TRANSPORT_SOURCE}" VERBATIM)
+  product_graph_fixture(sakamoto-fixture-observation-frame ON
+    SOURCES "${out}/observation-frame.c")
 
   set(SAKAMOTO_HOST_FIXTURE_TARGETS "${SAKAMOTO_HOST_FIXTURE_TARGETS}" PARENT_SCOPE)
 endfunction()

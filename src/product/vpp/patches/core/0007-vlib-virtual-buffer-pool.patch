@@ -1,18 +1,8 @@
---- a/src/vlib/buffer.h
-+++ b/src/vlib/buffer.h
-@@ -491,6 +491,9 @@
- 
-   /* logging */
-   vlib_log_class_t log_default;
-+
-+  /* Software-only pools may span ordinary physical pages. No buffer DMA. */
-+  u8 virtual_only;
- } vlib_buffer_main_t;
- 
- clib_error_t *vlib_buffer_main_init (struct vlib_main_t *vm);
+diff --git a/src/vlib/buffer.c b/src/vlib/buffer.c
+index ea118e648350..bc7cba0a8f20 100644
 --- a/src/vlib/buffer.c
 +++ b/src/vlib/buffer.c
-@@ -449,6 +449,23 @@
+@@ -455,6 +455,23 @@ vlib_buffer_alloc_size (uword ext_hdr_size, uword data_size)
    return alloc_size;
  }
  
@@ -33,24 +23,29 @@
 +  return count;
 +}
 +
- u8
- vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
- 			 char *fmt, ...)
-@@ -538,8 +555,10 @@
-       vlib_buffer_t *b;
-       u32 bi;
+ static_always_inline void
+ vlib_buffer_pool_add_buffer (vlib_main_t *vm, vlib_buffer_main_t *bm, vlib_buffer_pool_t *bp, u8 *p)
+ {
+@@ -542,7 +559,7 @@ vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
  
--      /* skip if buffer spans across page boundary */
--      if (((uword) p & page_mask) != ((uword) (p + alloc_size) & page_mask))
-+      /* DMA pools need physical contiguity. Software-only pools use the
-+       * entire virtually contiguous map, with its real page table intact. */
-+      if (!bm->virtual_only &&
-+          ((uword) p & page_mask) != ((uword) (p + alloc_size) & page_mask))
- 	continue;
+   clib_spinlock_init (&bp->lock);
  
-       b = (vlib_buffer_t *) (p + bm->ext_hdr_size);
-@@ -549,6 +568,14 @@
-       vlib_get_buffer (vm, bi);
+-  if (bm->layout == VLIB_BUFFER_LAYOUT_NATURAL)
++  if (bm->virtual_only || bm->layout == VLIB_BUFFER_LAYOUT_NATURAL)
+     {
+       /*
+        * Keep a single stride across the whole memory map.  Aligning the first
+@@ -566,7 +583,7 @@ vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
+       for (; p < (u8 *) m->base + size - alloc_size; p += alloc_size)
+ 	{
+ 	  /* skip if buffer spans across page boundary */
+-	  if (((uword) p & page_mask) != ((uword) (p + alloc_size) & page_mask))
++	  if (!bm->virtual_only && ((uword) p & page_mask) != ((uword) (p + alloc_size) & page_mask))
+ 	    continue;
+ 
+ 	  vlib_buffer_pool_add_buffer (vm, bm, bp, p);
+@@ -599,6 +616,14 @@ vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
+ 	}
      }
  
 +  if (bm->virtual_only)
@@ -64,7 +59,7 @@
    bp->n_buffers = bp->n_avail;
  
    return bp->index;
-@@ -655,8 +682,8 @@
+@@ -705,8 +730,8 @@ vlib_buffer_main_init_numa_alloc (struct vlib_main_t *vm, u32 numa_node,
  				  u8 unpriv)
  {
    vlib_buffer_main_t *bm = vm->buffer_main;
@@ -75,7 +70,7 @@
    clib_error_t *error;
    u32 buffer_size;
    uword n_pages, pagesize;
-@@ -671,20 +698,21 @@
+@@ -721,20 +746,21 @@ vlib_buffer_main_init_numa_alloc (struct vlib_main_t *vm, u32 numa_node,
    buffer_size = vlib_buffer_alloc_size (bm->ext_hdr_size,
  					vlib_buffer_get_default_data_size
  					(vm));
@@ -107,7 +102,7 @@
    error = vlib_physmem_shared_map_create (vm, (char *) name,
  					  n_pages * pagesize,
  					  min_log2 (pagesize), numa_node,
-@@ -701,7 +729,12 @@
+@@ -751,7 +777,12 @@ vlib_buffer_main_init_numa_node (struct vlib_main_t *vm, u32 numa_node,
    u32 physmem_map_index;
    clib_error_t *error;
  
@@ -121,7 +116,7 @@
      {
        error = vlib_buffer_main_init_numa_alloc (vm, numa_node,
  						&physmem_map_index,
-@@ -954,6 +987,8 @@
+@@ -1006,6 +1037,8 @@ vlib_buffers_configure (vlib_main_t * vm, unformat_input_t * input)
        if (unformat (input, "buffers-per-numa %u",
  		    &bm->default_buffers_per_numa))
  	;
@@ -130,7 +125,7 @@
        else if (unformat (input, "page-size %U", unformat_log2_page_size,
  			 &bm->log2_page_size))
  	;
-@@ -974,6 +1009,9 @@
+@@ -1030,6 +1063,9 @@ vlib_buffers_configure (vlib_main_t * vm, unformat_input_t * input)
      }
  
    unformat_free (input);
@@ -140,9 +135,25 @@
    return 0;
  }
  
+diff --git a/src/vlib/buffer.h b/src/vlib/buffer.h
+index f8407a69b808..65e7d07e5442 100644
+--- a/src/vlib/buffer.h
++++ b/src/vlib/buffer.h
+@@ -510,6 +510,9 @@ typedef struct
+ 
+   /* logging */
+   vlib_log_class_t log_default;
++
++  /* Software-only pools may span ordinary physical pages. No buffer DMA. */
++  u8 virtual_only;
+ } vlib_buffer_main_t;
+ 
+ clib_error_t *vlib_buffer_main_init (struct vlib_main_t *vm);
+diff --git a/src/vlib/buffer_funcs.h b/src/vlib/buffer_funcs.h
+index 85e3c86244b4..1a8508e93439 100644
 --- a/src/vlib/buffer_funcs.h
 +++ b/src/vlib/buffer_funcs.h
-@@ -405,6 +405,8 @@
+@@ -449,6 +449,8 @@ vlib_buffer_contents (vlib_main_t * vm, u32 buffer_index, u8 * contents)
  always_inline uword
  vlib_buffer_get_pa (vlib_main_t * vm, vlib_buffer_t * b)
  {

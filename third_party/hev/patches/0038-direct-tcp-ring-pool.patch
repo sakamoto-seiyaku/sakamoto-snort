@@ -1,0 +1,42 @@
+--- a/src/hev-socks5-session-tcp.c
++++ b/src/hev-socks5-session-tcp.c
+@@ -11,7 +11,6 @@
+ #include <poll.h>
+ #include <time.h>
+ #include <string.h>
+-#include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+ 
+@@ -26,6 +25,7 @@
+ 
+ #include "hev-utils.h"
+ #include "hev-config.h"
++#include "hev-lwip-context.h"
+ #include "hev-logger.h"
+ #include "hev-config-const.h"
+ #include "hev-socks5-tunnel.h"
+@@ -420,10 +420,9 @@
+     }
+     /* Map Direct rings directly so closing a connection returns pages to the
+      * OS immediately instead of retaining 131-256 KiB buffers in heap caches. */
+-    void *ring_mem = mmap (NULL, sizeof (*self->buffer) + buffer_bytes,
+-                           PROT_READ | PROT_WRITE,
+-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (ring_mem == MAP_FAILED) {
++    void *ring_mem =
++        hev_lwip_direct_ring_alloc (sizeof (*self->buffer) + buffer_bytes);
++    if (!ring_mem) {
+         hev_free (self);
+         return NULL;
+     }
+@@ -616,7 +615,8 @@
+     hev_task_mutex_unlock (self->mutex);
+ 
+     if (self->direct && self->buffer) {
+-        munmap (self->buffer, sizeof (*self->buffer) + self->buffer->max_size);
++        hev_lwip_direct_ring_free (self->buffer,
++                                   sizeof (*self->buffer) + self->buffer->max_size);
+         self->buffer = NULL;
+     }
+     HEV_SOCKS5_CLIENT_TCP_TYPE->destruct (base);

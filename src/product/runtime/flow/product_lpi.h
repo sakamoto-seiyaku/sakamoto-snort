@@ -19,15 +19,19 @@ typedef enum {
   PRODUCT_LPI_UNMAPPED,
   PRODUCT_LPI_MAPPED
 } product_lpi_outcome_t;
+/* Internal catalog bit and (payload ordinal << 1 | reply). */
+typedef struct { uint8_t bit, packet_side; } product_lpi_sample_t;
+
 /* Owner-local values only, embedded in FlowEntry. No heap/packet ownership. */
 typedef struct {
   uint64_t protocols;
-  uint32_t payload[2], lengths[2], observed[2], ips[2];
+  /* Extensions are owner-local; never serialized as catalog bits. */
+  uint32_t extended_protocols; /* 2001 + bit */
+  uint8_t last_evidence_tier, ech_seen, grpc_seen, tls_record_sides;
   uint32_t bytes;
-  uint16_t client_port, server_port;
   uint8_t attempts, available, stop_reason, last_outcome;
   uint32_t payload_packets[2];
-  product_recognition_result_t sequence[PRODUCT_RECOGNITION_RESULTS];
+  product_lpi_sample_t sequence[PRODUCT_RECOGNITION_RESULTS];
   uint8_t result_count;
   /* Direction is the existing ORIG/REPLY observation, never inferred from port. */
   uint8_t mail_pending, mail_side, ftps_stage, ftps_side;

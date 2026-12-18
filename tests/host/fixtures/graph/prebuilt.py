@@ -11,7 +11,7 @@ DNS_LIBRARIES = (
 )
 HTTP_LIBRARIES = (
     "libsakamoto_product_flow_entry.a", *DNS_LIBRARIES[1:3], DNS_LIBRARIES[0],
-    DNS_LIBRARIES[3], "third_party/libprotoident/libsakamoto_lpi.a",
+    DNS_LIBRARIES[3], "svi-ffi/libsvi_ffi.a",
     "third_party/mbedtls/libsakamoto_quic_crypto.a",
 )
 

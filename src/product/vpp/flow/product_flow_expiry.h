@@ -9,6 +9,8 @@
  * The old comparison is available only with an explicit experiment startup. */
 int product_flow_expiry_bind (uint64_t generation, product_flow_runtime_t **runtimes);
 void product_flow_expiry_quiesce (void); /* lifecycle worker barrier held */
+void product_flow_expiry_frame_begin (vlib_main_t *vm);
+void product_flow_expiry_frame_end (vlib_main_t *vm);
 void product_flow_expiry_changed (vlib_main_t *vm); /* owner END cleanup */
 void product_flow_expiry_observed (vlib_main_t *vm,
   const product_flow_entry_observation_t *observation, uint64_t now_us);

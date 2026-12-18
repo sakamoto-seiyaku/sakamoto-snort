@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Execute the real pinned VPP pre-epoll decision with controlled readiness.
+"""Exercise the Android 26.10 dequeue, notification and pre-epoll decisions.
 
-The extracted source ends at epoll_wait: this checks the chosen timeout, not
-kernel wake behavior. It supplements, never replaces, Pixel integration tests.
+Use --source <composed-tree>/src/vlib/file.c. Substitute queue payloads and
+the timer wheel, not the two dequeue paths or the eventfd latch. Readiness
+at the wait boundary is deterministic; scheduler latency needs a device.
 """
 import argparse
 from pathlib import Path

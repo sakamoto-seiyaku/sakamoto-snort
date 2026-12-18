@@ -12,8 +12,11 @@
 #include "../../adapters/root/product_root_dns_tcp_mark.h"
 #include "../../adapters/resolver/product_dns_tls.h"
 #include "../../adapters/resolver/product_dns_bootstrap.h"
+#include "../../adapters/vpn/product_vpn_return_stamp.h"
 
 #define ROOT_DNS_REPLIES 128U
+#define ROOT_DNS_REPLY_WORDS (ROOT_DNS_REPLIES / 64U)
+_Static_assert (ROOT_DNS_REPLIES % 64U == 0, "VPN DNS index must cover every reply");
 #define ROOT_DNS_WATCHES (PRODUCT_DNS_PROXY_SOCKETS + PRODUCT_ROOT_DNS_TCP_CLIENTS + 2U)
 #define ROOT_DNS_TCP_BINDINGS 128U
 typedef struct {
@@ -56,6 +59,9 @@ typedef struct {
   u32 owner, replies, high_water_replies, last_error;
   u8 ready, stopping, profile;
   root_dns_reply_t *vpn_reply;
+  /* One bucket per TUN stamp, one bit per independent DNS reply slot.
+   * A stamp can be reused while earlier native frees await owner export. */
+  u64 vpn_token_slot_to_reply[PRODUCT_VPN_RETURN_STAMP_SLOTS][ROOT_DNS_REPLY_WORDS];
   vpn_dns_tcp_delivery_t vpn_tcp[128];
   u8 vpn_message[SAKAMOTO_PRODUCT_VPN_TUN_MTU];
   root_dns_binding_t vpn_bindings[PRODUCT_DNS_PROXY_SOCKETS], current_binding;
@@ -64,10 +70,13 @@ typedef struct {
   product_dns_proxy_t *proxy;
   product_root_dns_io_t *io;
   product_root_dns_tcp_io_t *tcp_io;
+  u32 tcp_binding_active_count;
   root_dns_tcp_binding_t tcp_bindings[ROOT_DNS_TCP_BINDINGS];
   u64 tcp_admission_failed, tcp_identity_rejected;
   const product_l4_policy_view_t *event_view;
   u64 event_revision;
+  product_policy_snapshot_t policy_snapshot;
+  u8 policy_snapshot_in_use;
   root_dns_watch_t watches[ROOT_DNS_WATCHES];
   root_dns_reply_t reply[ROOT_DNS_REPLIES];
 } root_dns_owner_t;
@@ -129,8 +138,11 @@ static int root_dns_owner_current (const root_dns_owner_t *owner, u64 revision, 
 
 static u64 root_dns_other_bytes (root_dns_owner_t *owner)
 {
+  u64 deferred_bytes = product_packet_graph_main.dns_tcp_deferred[owner->owner]
+    ? sizeof (product_dns_tcp_deferred_scratch_t) : 0;
   return sizeof (*owner) + sizeof (product_dns_owner_t) + sizeof (product_dns_tcp_owner_t) +
-    product_packet_graph_main.dns_tcp[owner->owner].allocated_bytes + product_root_dns_io_config_reservation (&owner->route) +
+    product_packet_graph_main.dns_tcp[owner->owner].allocated_bytes + deferred_bytes +
+    product_root_dns_io_config_reservation (&owner->route) +
     (owner->profile == 2 ? product_vpn_flow_stack_driver_dns_reservation (owner->owner) : 0) +
     (owner->profile==1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES : 0) +
     ROOT_DNS_REPLIES * (sizeof (vlib_buffer_t) + vlib_buffer_get_default_data_size (owner->vm));
@@ -138,8 +150,10 @@ static u64 root_dns_other_bytes (root_dns_owner_t *owner)
 
 static u64 root_dns_tcp_other_bytes (unsigned owner)
 {
-  if (owner >= root_dns_owner_count) return 0;
-  return sizeof (root_dns_owner_t) +
+  u64 deferred_bytes = (owner < PRODUCT_GRAPH_WORKERS && product_packet_graph_main.dns_tcp_deferred[owner])
+    ? sizeof (product_dns_tcp_deferred_scratch_t) : 0;
+  if (owner >= root_dns_owner_count) return deferred_bytes;
+  return deferred_bytes + sizeof (root_dns_owner_t) +
     (root_dns_owners[owner].profile==1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES : 0) +
     (root_dns_owners[owner].profile == 2 ? product_vpn_flow_stack_driver_dns_reservation (owner) : 0) +
     ROOT_DNS_REPLIES *
@@ -239,8 +253,14 @@ static int root_dns_policy_acquire (void *opaque, const product_dns_proxy_input_
 {
   root_dns_owner_t *owner = opaque;
   product_packet_graph_main_t *graph = &product_packet_graph_main;
-  product_policy_snapshot_t *snapshot = malloc (sizeof (*snapshot));
-  if (!snapshot) return 0;
+  product_policy_snapshot_t *snapshot;
+  if (!owner->policy_snapshot_in_use) {
+    owner->policy_snapshot_in_use = 1;
+    snapshot = &owner->policy_snapshot;
+  } else {
+    snapshot = malloc (sizeof (*snapshot));
+    if (!snapshot) return 0;
+  }
   product_policy_snapshot_acquire (graph, snapshot);
   owner->event_view = &snapshot->bank->view; owner->event_revision = snapshot->identity.revision;
   out->borrow = snapshot; out->view = &snapshot->bank->view;
@@ -286,8 +306,9 @@ static int root_dns_policy_acquire (void *opaque, const product_dns_proxy_input_
           ? PRODUCT_FLOW_DIRECTION_REPLY : PRODUCT_FLOW_DIRECTION_ORIG;
         packet->flow_direction_known = input->context.packet.flow_direction_known;
       }
-      packet->protocol_set = entry->lpi.protocols; packet->protocol_set_known = entry->lpi.available;
-      packet->sni_result = entry->sni.result;
+      const product_lpi_state_t *lpi = product_flow_lpi (entry);
+      packet->protocol_set = lpi->protocols; packet->protocol_set_known = lpi->available;
+      packet->sni_result = product_flow_sni (entry)->result;
     }
   return 1;
 }
@@ -295,7 +316,11 @@ static void root_dns_policy_release (void *opaque, product_dns_proxy_snapshot_t 
 {
   root_dns_owner_t *owner = opaque;
   product_policy_snapshot_release (&product_packet_graph_main, snapshot->borrow);
-  free (snapshot->borrow); snapshot->borrow = NULL;
+  if (snapshot->borrow == &owner->policy_snapshot)
+    owner->policy_snapshot_in_use = 0;
+  else
+    free (snapshot->borrow);
+  snapshot->borrow = NULL;
   owner->event_view = NULL; owner->event_revision = 0;
 }
 
@@ -472,6 +497,23 @@ static void root_dns_return_fence (root_dns_owner_t *owner, const product_dns_ob
   product_dns_generated_return (&product_packet_graph_main.dns_requests[owner->owner], &query, root_dns_now (owner->vm));
 }
 
+static inline u64 *root_dns_vpn_bucket (root_dns_owner_t *owner, u64 token)
+{
+  return owner->vpn_token_slot_to_reply[token & (PRODUCT_VPN_RETURN_STAMP_SLOTS - 1)];
+}
+
+/* Only the FlowOwner writes membership. Retire exactly this slot, never
+ * another version of the same stamp. Pending reaches zero last, including
+ * on synchronous graph rejection (no completion/free will follow). */
+static void root_dns_vpn_retire (root_dns_owner_t *owner, root_dns_reply_t *reply)
+{
+  unsigned slot = reply - owner->reply;
+  u64 *bucket = root_dns_vpn_bucket (owner, reply->obligation.token);
+  __atomic_store_n (&reply->state, 0, __ATOMIC_RELEASE);
+  __atomic_fetch_and (&bucket[slot / 64], ~(UINT64_C (1) << (slot % 64)), __ATOMIC_RELEASE);
+  __atomic_fetch_sub (&owner->replies, 1, __ATOMIC_RELEASE);
+}
+
 static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
   const uint8_t *message, size_t length)
 {
@@ -538,7 +580,7 @@ static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
       __atomic_load_n (&owner->reply[slot].state, __ATOMIC_ACQUIRE); ++slot) ;
     if (slot == ROOT_DNS_REPLIES) { ++owner->reply_rejected; return 0; }
     root_dns_reply_t *reply = &owner->reply[slot];
-    memset (reply, 0, sizeof (*reply));
+    reply->tcp_message = 0;
     reply->record = root_dns_record (owner, event);
     reply->record.output_bytes = length;
     reply->record.query_token = event->input.token;
@@ -550,8 +592,6 @@ static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
     reply->record.return_provenance = PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN;
     reply->record.return_packet_uid = event->input.context.packet.uid_known
       ? event->input.context.packet.uid : UINT32_MAX;
-    __atomic_add_fetch (&owner->replies, 1, __ATOMIC_RELAXED);
-    if (owner->replies > owner->high_water_replies) owner->high_water_replies = owner->replies;
     owner->vpn_reply = reply;
     product_vpn_flow_stack_transport_t binding = {
       .underlay_epoch = owner->current_binding.epoch, .network_context = owner->current_binding.context,
@@ -559,9 +599,9 @@ static int root_dns_reply (void *opaque, const product_dns_proxy_event_t *event,
     int result = product_vpn_flow_stack_driver_local_reply_context (owner->vm, owner->generation,
       event->input.identity.transport_session, message, length, &binding);
     owner->vpn_reply = NULL;
-    if (result || !reply->state) {
-      __atomic_store_n (&reply->state, 0, __ATOMIC_RELEASE);
-      __atomic_fetch_sub (&owner->replies, 1, __ATOMIC_RELAXED);
+    u8 state = __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE);
+    if (result || !state) {
+      if (state == 1) root_dns_vpn_retire (owner, reply);
       owner->last_reply_token = 0; ++owner->reply_rejected; return 0;
     }
     ++owner->reply_admitted; return 1;
@@ -710,12 +750,26 @@ static void root_dns_tcp_delivered(void *opaque,u64 token,int success)
     return;
   }
 }
+/* Root and VPN share this owner-local pool. Refreshing a live binding does
+ * not acquire another slot; only release of an active slot decrements it. */
+static void root_dns_tcp_activate(root_dns_owner_t *owner, root_dns_tcp_binding_t *binding)
+{
+  if (!binding->active) {
+    binding->active = 1;
+    ++owner->tcp_binding_active_count;
+  }
+}
+static void root_dns_tcp_release(root_dns_owner_t *owner, root_dns_tcp_binding_t *binding)
+{
+  memset(binding, 0, sizeof(*binding));
+  --owner->tcp_binding_active_count;
+}
 static void root_dns_tcp_ended(void *opaque,u64 session,u64 now)
 {
   root_dns_owner_t *owner=opaque;
   for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
     if(owner->tcp_bindings[i].active && owner->tcp_bindings[i].session==session)
-      memset(&owner->tcp_bindings[i],0,sizeof(owner->tcp_bindings[i]));
+      root_dns_tcp_release(owner, &owner->tcp_bindings[i]);
   product_dns_proxy_session_end(owner->proxy,owner->generation,session,now);
 }
 static const product_root_dns_tcp_callbacks_t root_dns_tcp_callbacks={
@@ -849,7 +903,13 @@ int product_root_dns_adapter_start (vlib_main_t *vm, uint64_t generation, unsign
     {
       root_dns_owner_t *owner = &root_dns_owners[i];
       u64 socket_sequence = owner->socket_sequence;
-      memset (owner, 0, sizeof (*owner)); owner->socket_sequence = socket_sequence;
+      /* Static .bss starts zero-initialized; avoid faulting ~318 KiB/owner on
+       * first start while still clearing all fields on subsequent generations. */
+      if (owner->generation || owner->vm)
+        {
+          memset (owner, 0, sizeof (*owner));
+          owner->socket_sequence = socket_sequence;
+        }
       owner->vm = vlib_get_main_by_index (vlib_get_worker_thread_index (i));
       owner->generation = generation; owner->owner = i; owner->raw4 = owner->raw6 = -1;
       owner->profile = product_packet_graph_main.adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? 2 : 1;
@@ -955,6 +1015,7 @@ void product_root_dns_adapter_quiesce (vlib_main_t *vm)
         (unsigned long long) (owner->proxy ? owner->cache_baseline_bytes : 0));
       product_root_dns_tcp_io_close(owner->tcp_io,root_dns_now(owner->vm)); owner->tcp_io=NULL;
       memset(owner->tcp_bindings,0,sizeof(owner->tcp_bindings));
+      owner->tcp_binding_active_count = 0;
       product_root_dns_io_close (owner->io); owner->io = NULL;
       root_dns_close_raw (owner);
     }
@@ -983,12 +1044,13 @@ uint64_t product_root_dns_adapter_deadline (unsigned index)
   root_dns_owner_t *owner = &root_dns_owners[index];
   u64 next = product_dns_proxy_deadline (owner->proxy), io = product_root_dns_io_deadline (owner->io);
   u64 tcp=product_root_dns_tcp_io_deadline(owner->tcp_io); if(tcp<next)next=tcp;
-  for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
-    if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<next)
-      next=owner->tcp_bindings[i].deadline;
   if (io < next) next = io;
   if (owner->retry_at && owner->retry_at < next) next = owner->retry_at;
   if (!owner->replies && owner->raw_idle && owner->raw_idle < next) next = owner->raw_idle;
+  if (!owner->tcp_binding_active_count) return next;
+  for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
+    if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<next)
+      next=owner->tcp_bindings[i].deadline;
   return next;
 }
 uint32_t product_dns_bridge_pending (unsigned index)
@@ -1009,7 +1071,7 @@ static void vpn_dns_tcp_finish(root_dns_owner_t *owner,vpn_dns_tcp_delivery_t *m
 }
 static void root_dns_vpn_reclaim (root_dns_owner_t *owner)
 {
-  if (owner->profile != 2) return;
+  if (owner->profile != 2 || !__atomic_load_n (&owner->replies, __ATOMIC_ACQUIRE)) return;
   for (unsigned i = 0; i < ROOT_DNS_REPLIES; ++i) {
     root_dns_reply_t *reply = &owner->reply[i];
     if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 3) continue;
@@ -1035,8 +1097,7 @@ static void root_dns_vpn_reclaim (root_dns_owner_t *owner)
         vpn_dns_tcp_finish(owner,message);
       }
     } else { product_observation_dns(owner->vm,&reply->record);++owner->returned; }
-    __atomic_fetch_sub (&owner->replies, 1, __ATOMIC_RELAXED);
-    __atomic_store_n (&reply->state, 0, __ATOMIC_RELEASE);
+    root_dns_vpn_retire (owner, reply);
   }
 }
 void product_root_dns_adapter_expire (vlib_main_t *vm, uint64_t now)
@@ -1056,9 +1117,10 @@ void product_root_dns_adapter_expire (vlib_main_t *vm, uint64_t now)
   if(owner->tcp_io && !tcp_status.accepting && !tcp_status.clients) {
     product_root_dns_tcp_io_close(owner->tcp_io,now);owner->tcp_io=NULL;
   }
-  for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
-    if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<=now)
-      memset(&owner->tcp_bindings[i],0,sizeof(owner->tcp_bindings[i]));
+  if (owner->tcp_binding_active_count)
+    for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
+      if(owner->tcp_bindings[i].active && !owner->tcp_bindings[i].session && owner->tcp_bindings[i].deadline<=now)
+        root_dns_tcp_release(owner, &owner->tcp_bindings[i]);
   if (owner->raw_idle && owner->raw_idle <= now) root_dns_close_raw (owner);
   root_dns_publish_ready (owner);
 }
@@ -1091,7 +1153,7 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
   if (index >= root_dns_owner_count) return 0;
   root_dns_owner_t *owner = &root_dns_owners[index]; u64 now = root_dns_now (vm);
   root_dns_sync (owner, now);
-  if (!snapshot->bank->dns.enabled) return 0;
+  if (!snapshot->bank->dns.enabled || snapshot->skimg2) return 0;
   product_dns_proxy_input_t input = {.identity = {.generation = owner->generation,
       .incarnation = flow->entry ? flow->entry->incarnation : 0,
       .network_revision = product_network_snapshot_current ()->revision, .now_us = now, .profile = owner->profile},
@@ -1106,9 +1168,10 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
   input.context.packet.flow_direction_known = flow->tracker.facts.direction != 0;
   if (flow->entry)
     {
-      input.context.packet.protocol_set = flow->entry->lpi.protocols;
-      input.context.packet.protocol_set_known = flow->entry->lpi.available;
-      input.context.packet.sni_result = flow->entry->sni.result;
+      const product_lpi_state_t *lpi = product_flow_lpi (flow->entry);
+      input.context.packet.protocol_set = lpi->protocols;
+      input.context.packet.protocol_set_known = lpi->available;
+      input.context.packet.sni_result = product_flow_sni (flow->entry)->result;
     }
   product_dns_proxy_snapshot_t current = {.context = input.context, .view = &snapshot->bank->view,
     .identity = {snapshot->identity.generation, snapshot->identity.revision, snapshot->identity.snapshot_hash, 0},
@@ -1117,8 +1180,7 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
   vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
   u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
   u32 length = lease->facts.transport_length - lease->facts.l4_header_length;
-  const u8 *wire = offset <= buffer->current_length && length <= buffer->current_length - offset
-    ? (const u8 *) vlib_buffer_get_current (buffer) + offset : NULL;
+  const u8 *wire = product_packet_slice (buffer, &lease->platform, offset, length);
   if (wire && length >= 4 && (wire[2] & 0x80)) return 0;
   if (owner->profile == 2) {
     size_t complete = 0; u64 session = 0;
@@ -1197,8 +1259,9 @@ static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 bi,product_packet_lease_t *le
   input->capture_availability=lease->platform.availability;
   input->context.packet.ct_state=flow->tracker.facts.state;input->context.packet.ct_state_known=flow->tracker.facts.state!=0;
   input->context.packet.flow_direction=flow->tracker.facts.direction;input->context.packet.flow_direction_known=flow->tracker.facts.direction!=0;
-  input->context.packet.protocol_set=flow->entry->lpi.protocols;input->context.packet.protocol_set_known=flow->entry->lpi.available;
-  input->context.packet.sni_result=flow->entry->sni.result;input->slot=flow->slot;
+  const product_lpi_state_t *lpi = product_flow_lpi (flow->entry);
+  input->context.packet.protocol_set=lpi->protocols;input->context.packet.protocol_set_known=lpi->available;
+  input->context.packet.sni_result=product_flow_sni (flow->entry)->result;input->slot=flow->slot;
   if(!existing) {
     input->identity=(product_dns_identity_t){.generation=owner->generation,.incarnation=flow->entry->incarnation,
       .network_revision=owner->network_revision,.now_us=now,.profile=2};
@@ -1206,7 +1269,7 @@ static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 bi,product_packet_lease_t *le
   }
   if(!taken && !product_flow_entry_select_vpn_dns_tcp(product_packet_graph_main.flow_pools[index],flow->slot,
       owner->generation,flow->entry->incarnation,1))goto failed;
-  binding->active=1;
+  root_dns_tcp_activate(owner, binding);
   vlib_buffer_t *buffer=vlib_get_buffer(vm,bi);u64 session=0;
   product_vpn_flow_stack_input_result_t result=product_vpn_flow_stack_driver_local_tcp(vm,
     vlib_buffer_get_current(buffer),buffer->current_length,&lease->platform,
@@ -1235,7 +1298,8 @@ failed:
 static int root_dns_tcp_selected(const product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot)
 {
-  return lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
+  return !snapshot->skimg2 &&
+    lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
     snapshot->bank->dns.enabled && lease->facts.protocol==6 &&
     ((lease->platform.direction==PRODUCT_PACKET_DIRECTION_OUTPUT && lease->facts.destination_port==53) ||
      (lease->platform.direction==PRODUCT_PACKET_DIRECTION_INPUT && lease->facts.source_port==53));
@@ -1281,7 +1345,7 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
   for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i) {
     root_dns_tcp_binding_t *candidate=&owner->tcp_bindings[i];
     if(candidate->active && !candidate->session && candidate->deadline<=now)
-      memset(candidate,0,sizeof(*candidate));
+      root_dns_tcp_release(owner, candidate);
     if(!candidate->active && !free_binding)free_binding=candidate;
     if(root_dns_tcp_same_tuple(candidate,lease) &&
         candidate->input.identity.generation==owner->generation &&
@@ -1315,9 +1379,10 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
   input->context.packet.flow_direction=flow->tracker.facts.direction;
   input->context.packet.ct_state_known=flow->tracker.facts.state!=0;
   input->context.packet.flow_direction_known=flow->tracker.facts.direction!=0;
-  input->context.packet.protocol_set=flow->entry->lpi.protocols;
-  input->context.packet.protocol_set_known=flow->entry->lpi.available;
-  input->context.packet.sni_result=flow->entry->sni.result;
+  const product_lpi_state_t *lpi = product_flow_lpi (flow->entry);
+  input->context.packet.protocol_set=lpi->protocols;
+  input->context.packet.protocol_set_known=lpi->available;
+  input->context.packet.sni_result=product_flow_sni (flow->entry)->result;
   input->slot=flow->slot;input->route_revision=owner->route_revision;
   input->identity=(product_dns_identity_t){.generation=owner->generation,
     .incarnation=flow->entry->incarnation,.network_revision=owner->network_revision,.now_us=now,
@@ -1325,7 +1390,7 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
   input->token=lease->origin_obligation_id;
   if(syn && !taken && !product_flow_entry_take_root_dns_tcp(product_packet_graph_main.flow_pools[index],
        flow->slot,owner->generation,flow->entry->incarnation))goto unavailable;
-  binding->active=1;
+  root_dns_tcp_activate(owner, binding);
   if(syn) { binding->syn_sequence=lease->facts.tcp_sequence;
     if(!binding->session)binding->deadline=now+PRODUCT_DNS_REQUEST_US; }
   lease->platform.reserved|=(index+1)<<PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT;
@@ -1345,16 +1410,34 @@ unavailable:
   return 1;
 }
 
+static inline int root_dns_vpn_identity (const root_dns_owner_t *owner,
+  const product_adapter_obligation_t *obligation)
+{
+  return obligation->kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN &&
+    obligation->queue_generation == owner->generation &&
+    obligation->packet_id == owner->owner + 1 && obligation->token;
+}
+
 static root_dns_reply_t *root_dns_return (root_dns_owner_t *owner, u32 buffer,
   const product_adapter_obligation_t *obligation)
 {
   if (!product_dns_bridge_return_eligible (obligation, owner->generation, owner->owner,
                                            ROOT_DNS_REPLIES, owner->profile == 2)) return NULL;
   if (owner->profile == 2) {
-    for (unsigned i = 0; i < ROOT_DNS_REPLIES; ++i) {
-      root_dns_reply_t *reply = &owner->reply[i];
-      if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) &&
-          reply->buffer == buffer && reply->obligation.token == obligation->token) return reply;
+    if (!root_dns_vpn_identity (owner, obligation) ||
+        !__atomic_load_n (&owner->replies, __ATOMIC_ACQUIRE)) return NULL;
+    const u64 *bucket = root_dns_vpn_bucket (owner, obligation->token);
+    for (unsigned word = 0; word < ROOT_DNS_REPLY_WORDS; ++word) {
+      u64 candidates = __atomic_load_n (&bucket[word], __ATOMIC_ACQUIRE);
+      for (; candidates; candidates &= candidates - 1) {
+        root_dns_reply_t *reply = &owner->reply[word * 64 + __builtin_ctzll (candidates)];
+        /* An unrelated return can sample a retiring bit during slot reuse.
+         * Only a live full-token match owns access to the observation. */
+        if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n (&reply->buffer, __ATOMIC_RELAXED) == buffer &&
+            __atomic_load_n (&reply->obligation.token, __ATOMIC_RELAXED) == obligation->token)
+          return reply;
+      }
     }
     return NULL;
   }
@@ -1370,7 +1453,7 @@ static void root_dns_return_policy (vlib_main_t *vm, u32 buffer, const product_p
   product_buffer_platform_metadata_t saved;
   memcpy (&saved, vlib_get_buffer (vm, buffer)->opaque, sizeof (saved));
   root_dns_reply_t *reply = root_dns_return (owner, buffer, &saved.obligation);
-  if (!reply || reply->state != 1) return;
+  if (!reply || __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 1) return;
   reply->record.return_policy_generation = evaluation->generation;
   reply->record.return_policy_revision = evaluation->revision;
   reply->record.return_policy_hash = evaluation->snapshot_hash;
@@ -1387,16 +1470,27 @@ void product_dns_bridge_vpn_return_admit (void *execution, uint32_t buffer,
   if (index >= root_dns_owner_count) return;
   root_dns_owner_t *owner = &root_dns_owners[index];
   root_dns_reply_t *reply = owner->vpn_reply;
-  if (!reply || owner->profile != 2) return;
-  reply->buffer = buffer; reply->obligation = *obligation;
-  if(reply->tcp_message) {
-    ++owner->vpn_tcp[reply->tcp_message-1].packets;
-    __atomic_add_fetch(&owner->replies,1,__ATOMIC_RELAXED);
-    if(owner->replies>owner->high_water_replies)owner->high_water_replies=owner->replies;
-  }
+  if (!reply || owner->profile != 2 || !root_dns_vpn_identity (owner, obligation) ||
+      __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE)) return;
+  __atomic_store_n (&reply->buffer, buffer, __ATOMIC_RELAXED);
+  __atomic_store_n (&reply->obligation.token, obligation->token, __ATOMIC_RELAXED);
+  reply->obligation.queue_generation = obligation->queue_generation;
+  reply->obligation.packet_id = obligation->packet_id;
+  reply->obligation.kind = obligation->kind;
+  reply->obligation.origin_worker = obligation->origin_worker;
+  reply->obligation.origin_lane = obligation->origin_lane;
+  if (reply->tcp_message) ++owner->vpn_tcp[reply->tcp_message - 1].packets;
   reply->record.return_token = obligation->token;
   reply->record.return_packet_uid = product_dns_bridge_return_uid (platform);
   owner->last_reply_token = obligation->token;
+  /* Both UDP and TCP publish here, before graph submission. The graph
+   * handoff orders these stores before the I/O worker's first count load;
+   * state=1 commits the initialized reply, membership and pending count. */
+  unsigned slot = reply - owner->reply;
+  u64 *bucket = root_dns_vpn_bucket (owner, obligation->token);
+  __atomic_fetch_or (&bucket[slot / 64], UINT64_C (1) << (slot % 64), __ATOMIC_RELEASE);
+  u32 pending = __atomic_add_fetch (&owner->replies, 1, __ATOMIC_RELEASE);
+  if (pending > owner->high_water_replies) owner->high_water_replies = pending;
   __atomic_store_n (&reply->state, 1, __ATOMIC_RELEASE);
 }
 int product_dns_bridge_vpn_return_known (void *execution, uint32_t buffer)
@@ -1408,16 +1502,27 @@ int product_dns_bridge_vpn_return_known (void *execution, uint32_t buffer)
   memcpy (&saved, vlib_get_buffer (vm, buffer)->opaque, sizeof (saved));
   return root_dns_return (&root_dns_owners[index], buffer, &saved.obligation) != NULL;
 }
+static inline root_dns_reply_t *root_dns_vpn_completion_reply (u32 buffer,
+  const product_packet_completion_frame_t *completion, u8 expected)
+{
+  unsigned index = completion->obligation.packet_id - 1;
+  if (index >= root_dns_owner_count || root_dns_owners[index].profile != 2 ||
+      (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE)) return NULL;
+  root_dns_reply_t *reply = root_dns_return (&root_dns_owners[index], buffer, &completion->obligation);
+  /* A late callback could have matched state 3 just before owner reuse.
+   * Recheck the token after acquiring the phase we intend to advance. */
+  if (!reply || __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != expected ||
+      __atomic_load_n (&reply->obligation.token, __ATOMIC_RELAXED) != completion->obligation.token)
+    return NULL;
+  return reply;
+}
 void product_dns_bridge_vpn_reply_complete (void *execution, uint32_t buffer,
   const product_packet_completion_frame_t *completion, uint8_t delivery)
 {
   vlib_main_t *vm = execution;
-  unsigned index = completion->obligation.packet_id - 1;
-  if (index >= root_dns_owner_count || root_dns_owners[index].profile != 2) return;
-  root_dns_reply_t *reply = root_dns_return (&root_dns_owners[index], buffer, &completion->obligation);
-  if (!reply || __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 1 ||
-      (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE)) return;
   (void) vm;
+  root_dns_reply_t *reply = root_dns_vpn_completion_reply (buffer, completion, 1);
+  if (!reply) return;
   reply->record.stage = 4;
   reply->record.direction = reply->record.packet_direction = PRODUCT_PACKET_DIRECTION_INPUT;
   reply->record.delivery = delivery;
@@ -1428,12 +1533,9 @@ void product_dns_bridge_vpn_reply_freed (void *execution, uint32_t buffer,
 {
   vlib_main_t *vm = execution;
   (void) vm;
-  unsigned index = completion->obligation.packet_id - 1;
-  if (index >= root_dns_owner_count || root_dns_owners[index].profile != 2) return;
-  root_dns_owner_t *owner = &root_dns_owners[index];
-  root_dns_reply_t *reply = root_dns_return (owner, buffer, &completion->obligation);
-  if (!reply || (completion->flags & PRODUCT_COMPLETION_REPLAY_PROBE)) return;
-  if (__atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) != 2) return;
+  root_dns_reply_t *reply = root_dns_vpn_completion_reply (buffer, completion, 2);
+  if (!reply) return;
+  root_dns_owner_t *owner = &root_dns_owners[completion->obligation.packet_id - 1];
   __atomic_store_n (&reply->state, 3, __ATOMIC_RELEASE);
   vlib_node_set_interrupt_pending (owner->vm, product_root_dns_node.index);
 }
@@ -1505,7 +1607,19 @@ int product_dns_bridge_vpn_tcp_output(void *execution,uint64_t generation,uint64
   if(owner->generation!=generation || owner->profile!=2)return 0;
   if(!begin) {
     root_dns_reply_t *reply=owner->vpn_reply;owner->vpn_reply=NULL;
-    if(reply && !reply->state)memset(reply,0,sizeof(*reply));
+    /* HEV's end callback has no submit result. A graph rejection releases
+     * the stamp synchronously; a successful native free publishes state 3
+     * BEFORE releasing it. Read state after the stamp's acquire, not before. */
+    u64 incarnation;
+    if (reply && reply->tcp_message && __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) == 1 &&
+        !product_vpn_tun_return_incarnation (generation, reply->obligation.token, &incarnation) &&
+        __atomic_load_n (&reply->state, __ATOMIC_ACQUIRE) == 1) {
+      vpn_dns_tcp_delivery_t *message = &owner->vpn_tcp[reply->tcp_message - 1];
+      --message->packets;
+      root_dns_vpn_retire (owner, reply);
+      owner->last_reply_token = 0;
+      vpn_dns_tcp_finish (owner, message);
+    }
     return 1;
   }
   if(owner->stopping || owner->vpn_reply)return 0;
@@ -1513,9 +1627,10 @@ int product_dns_bridge_vpn_tcp_output(void *execution,uint64_t generation,uint64
   for(message=0;message<128;++message)
     if(owner->vpn_tcp[message].active && owner->vpn_tcp[message].session==session && owner->vpn_tcp[message].token==token)break;
   if(message==128)return 0;
-  for(slot=0;slot<ROOT_DNS_REPLIES && owner->reply[slot].state;++slot) ;
+  for (slot = 0; slot < ROOT_DNS_REPLIES &&
+       __atomic_load_n (&owner->reply[slot].state, __ATOMIC_ACQUIRE); ++slot) ;
   if(slot==ROOT_DNS_REPLIES)return 0;
-  root_dns_reply_t *reply=&owner->reply[slot];memset(reply,0,sizeof(*reply));
+  root_dns_reply_t *reply=&owner->reply[slot];
   reply->record=owner->vpn_tcp[message].record;reply->tcp_message=message+1;
   owner->vpn_reply=reply;return 1;
 }
@@ -1560,7 +1675,7 @@ void product_dns_bridge_vpn_session_end (void *execution, uint64_t generation, u
     if(owner->profile==2 && generation==owner->generation)
       for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i)
         if(owner->tcp_bindings[i].active && owner->tcp_bindings[i].session==session)
-          memset(&owner->tcp_bindings[i],0,sizeof(owner->tcp_bindings[i]));
+          root_dns_tcp_release(owner, &owner->tcp_bindings[i]);
   }
 }
 

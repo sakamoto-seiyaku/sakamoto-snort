@@ -16,6 +16,14 @@ build_android_rust() {
   if [[ "$test_fault_hooks" == ON ]]; then
     cargo_features=(--features test-fault-hooks)
   fi
+  local android_rustflags="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
+  if [[ "$android_rustflags" != *max-page-size=16384* ]]; then
+    android_rustflags="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,-z,max-page-size=16384"
+  fi
+  if [[ "$android_rustflags" != *common-page-size=16384* ]]; then
+    android_rustflags="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,-z,common-page-size=16384"
+  fi
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$android_rustflags"
   cargo build "${cargo_options[@]}" --manifest-path "$repo_root/Cargo.toml" \
     -p sakamoto-product-runtime-ffi --lib --target "$android_target" "${cargo_features[@]}"
   cargo build "${cargo_options[@]}" \
@@ -38,6 +46,7 @@ stage_product_libraries() {
     -B "$build_root/jni-build" -G Ninja \
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain_file" \
     -DANDROID_ABI=arm64-v8a "-DANDROID_PLATFORM=android-$android_api" \
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
     "-DSAKAMOTO_PRODUCT_CORE_LIBRARY=$rust_library"
   verify_cmake_android_toolchain "$build_root/jni-build"
   cmake --build "$build_root/jni-build" --parallel "${SAKAMOTO_ANDROID_BUILD_JOBS:-2}"
@@ -56,9 +65,43 @@ stage_product_libraries() {
   fi
   install -m 0644 "$generated_vapi_header" "$generated_dir/product_core.api.vapi.h"
 
+  verify_android_elf_16k_safety() {
+    local elf_path="$1"
+    local load_count=0
+    local line first_col align_tok align_val
+    while IFS= read -r line; do
+      case "$line" in
+        *LOAD*)
+          # Only match program header rows starting with LOAD (leading spaces allowed).
+          read -r first_col _ <<< "$line"
+          [[ "$first_col" == "LOAD" ]] || continue
+          align_tok="${line##* }"
+          [[ "$align_tok" =~ ^0x[[:xdigit:]]+$|^[0-9]+$ ]] || \
+            die "Android ELF has unparseable PT_LOAD alignment ($align_tok): $elf_path"
+          align_val=$(( align_tok ))
+          (( align_val >= 16384 )) || \
+            die "Android ELF failed 16 KiB PT_LOAD alignment gate ($align_tok < 0x4000): $elf_path"
+          load_count=$(( load_count + 1 ))
+          ;;
+      esac
+    done < <("$llvm_readelf" -lW "$elf_path" 2>/dev/null)
+    (( load_count > 0 )) || \
+      die "Android ELF has no PT_LOAD segments: $elf_path"
+    if "$llvm_readelf" -dW "$elf_path" | grep -q "STATIC_TLS"; then
+      die "Android ELF contains forbidden STATIC_TLS (dlopen crash risk): $elf_path"
+    fi
+    if "$llvm_readelf" -rW "$elf_path" | grep -q "R_AARCH64_IRELATIVE"; then
+      die "Android ELF contains forbidden R_AARCH64_IRELATIVE (IFUNC): $elf_path"
+    fi
+  }
+
   for artifact in libsakamoto_product_core.so libnsh.so libsakamoto_runtime_control.so "$plugin_name"; do
     "$llvm_strip" --strip-unneeded "$native_dir/$artifact" || \
       die "failed to strip Android product ELF: $artifact"
+    verify_android_elf_16k_safety "$native_dir/$artifact"
+  done
+  for artifact in libvpp_runtime.so "${vpp_runtime_libraries[@]}"; do
+    verify_android_elf_16k_safety "$native_dir/$artifact"
   done
 }
 

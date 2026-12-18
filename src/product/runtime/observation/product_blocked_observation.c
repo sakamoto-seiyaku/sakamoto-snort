@@ -5,6 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void *calloc_zero (size_t bytes) {
+  if (!bytes) return NULL;
+  return calloc (1, bytes);
+}
+
+static void free_zero (void *p, size_t bytes) {
+  (void) bytes;
+  free (p);
+}
+
 #define NO_SLOT UINT32_MAX
 #define IDLE_US UINT64_C (30000000)
 #define FLUSH_US UINT64_C (1000000)
@@ -31,7 +41,8 @@ typedef struct {
 struct product_blocked_observation {
   blocked_slot_t *slots;
   uint32_t *buckets;
-  uint32_t capacity, bucket_count, free_head, active;
+  size_t slots_bytes, buckets_bytes;
+  uint32_t capacity, bucket_count, free_head, virgin_next, active;
   uint64_t generation, next_incarnation, next_deadline, misses, retired;
   uint16_t owner;
   product_blocked_emit_t emit;
@@ -109,27 +120,30 @@ product_blocked_observation_t *product_blocked_observation_create (
   if (!o) return NULL;
   o->capacity = capacity; o->generation = generation; o->owner = owner;
   o->emit = emit; o->context = context; o->next_deadline = UINT64_MAX;
+  o->free_head = NO_SLOT; o->virgin_next = 0;
   o->bucket_count = 1;
   while (o->bucket_count < capacity * 2) o->bucket_count <<= 1;
-  o->slots = calloc (capacity, sizeof (*o->slots));
-  o->buckets = malloc (o->bucket_count * sizeof (*o->buckets));
+  o->slots_bytes = (size_t) capacity * sizeof (*o->slots);
+  o->buckets_bytes = (size_t) o->bucket_count * sizeof (*o->buckets);
+  o->slots = calloc_zero (o->slots_bytes);
+  o->buckets = calloc_zero (o->buckets_bytes);
   if (!o->slots || !o->buckets) { product_blocked_observation_destroy (o); return NULL; }
-  for (uint32_t i = 0; i < o->bucket_count; i++) o->buckets[i] = NO_SLOT;
-  for (uint32_t i = 0; i < capacity; i++) o->slots[i].next = i + 1;
-  o->slots[capacity - 1].next = NO_SLOT;
   return o;
 }
 
 void product_blocked_observation_destroy (product_blocked_observation_t *o) {
   if (!o) return;
-  free (o->slots); free (o->buckets); free (o);
+  free_zero (o->slots, o->slots_bytes);
+  free_zero (o->buckets, o->buckets_bytes);
+  free (o);
 }
 
 static void unlink_slot (product_blocked_observation_t *o, uint32_t index) {
   blocked_slot_t *s = &o->slots[index];
+  uint32_t target = index + 1;
   uint32_t *link = &o->buckets[bucket (o, s->hash, s->uid, s->network)];
-  while (*link != NO_SLOT && *link != index) link = &o->slots[*link].next;
-  if (*link == index) *link = s->next;
+  while (*link && *link != target) link = &o->slots[*link - 1].next;
+  if (*link == target) *link = s->next;
   s->used = 0; s->next = o->free_head; o->free_head = index;
   __atomic_sub_fetch (&o->active, 1, __ATOMIC_RELAXED);
   __atomic_add_fetch (&o->retired, 1, __ATOMIC_RELAXED);
@@ -145,12 +159,14 @@ void product_blocked_observation_observe (
       || (assignment->key.kind != PRODUCT_OWNER_KEY_L4_PORTS
           && assignment->key.kind != PRODUCT_OWNER_KEY_ICMP_QUERY)) return;
   uint32_t b = bucket (o, assignment->canonical_hash, uid, network);
-  uint32_t index = o->buckets[b];
-  while (index != NO_SLOT) {
-    blocked_slot_t *s = &o->slots[index];
+  uint32_t cur = o->buckets[b];
+  uint32_t index = NO_SLOT;
+  while (cur) {
+    uint32_t slot = cur - 1;
+    blocked_slot_t *s = &o->slots[slot];
     if (s->hash == assignment->canonical_hash && s->uid == uid && s->network == network
-        && key_equal (&s->key, &assignment->key)) break;
-    index = s->next;
+        && key_equal (&s->key, &assignment->key)) { index = slot; break; }
+    cur = s->next;
   }
   uint64_t idle_us = blocked_idle_us ();
   if (index != NO_SLOT && mono_us >= o->slots[index].last_seen + idle_us) {
@@ -160,11 +176,16 @@ void product_blocked_observation_observe (
   }
   int created = index == NO_SLOT;
   if (created) {
-    if (o->free_head == NO_SLOT || o->next_incarnation == UINT64_MAX) {
+    if ((o->free_head == NO_SLOT && o->virgin_next >= o->capacity)
+        || o->next_incarnation == UINT64_MAX) {
       __atomic_add_fetch (&o->misses, 1, __ATOMIC_RELAXED); return;
     }
-    index = o->free_head;
-    o->free_head = o->slots[index].next;
+    if (o->free_head != NO_SLOT) {
+      index = o->free_head;
+      o->free_head = o->slots[index].next;
+    } else {
+      index = o->virgin_next++;
+    }
     blocked_slot_t *s = &o->slots[index];
     *s = (blocked_slot_t) {
       .key = assignment->key, .hash = assignment->canonical_hash,
@@ -174,7 +195,7 @@ void product_blocked_observation_observe (
       .origin_direction = device_direction,
       .next = o->buckets[b],
     };
-    o->buckets[b] = index; __atomic_add_fetch (&o->active, 1, __ATOMIC_RELAXED);
+    o->buckets[b] = index + 1; __atomic_add_fetch (&o->active, 1, __ATOMIC_RELAXED);
   }
   blocked_slot_t *s = &o->slots[index];
   unsigned side = assignment->source_is_a != s->origin_is_a;
@@ -223,7 +244,7 @@ void product_blocked_observation_flush_due (product_blocked_observation_t *o,
   uint32_t emitted = 0;
   uint64_t next = UINT64_MAX;
   uint64_t idle_us = blocked_idle_us ();
-  for (uint32_t i = 0; i < o->capacity; i++) {
+  for (uint32_t i = 0; i < o->virgin_next; i++) {
     blocked_slot_t *s = &o->slots[i];
     if (!s->used) continue;
     uint64_t idle = s->last_seen + idle_us;

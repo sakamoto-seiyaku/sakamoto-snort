@@ -79,6 +79,14 @@ set(PRODUCT_GRAPH_SOURCES
   "${PRODUCT_ROOT}/core/graph/product_flow_identity.c"
   "${PRODUCT_ROOT}/core/graph/product_batch_validate.c")
 
+set(PRODUCT_VPP_SVI_SOURCES
+  "${PRODUCT_ROOT}/vpp/product_platform_caps.c"
+  "${PRODUCT_ROOT}/vpp/product_isa_crc32c.c"
+  "${PRODUCT_ROOT}/vpp/product_flow_slab.c"
+  "${PRODUCT_ROOT}/vpp/product_resource_scope.c"
+  "${PRODUCT_ROOT}/vpp/product_skimg.c"
+  "${PRODUCT_ROOT}/vpp/product_skimg2.c"
+  "${PRODUCT_ROOT}/vpp/product_svi.c")
 set(PRODUCT_FLOW_RUNTIME_SOURCES
   "${PRODUCT_ROOT}/runtime/flow/product_flow_entry.c"
   "${PRODUCT_ROOT}/runtime/flow/product_flow_sni.c"
@@ -124,9 +132,11 @@ set(PRODUCT_RESOLVER_SOURCES
   "${PRODUCT_ROOT}/adapters/resolver/product_dns_wire.c"
   "${PRODUCT_ROOT}/adapters/resolver/product_dns_tls.c"
   "${PRODUCT_ROOT}/adapters/resolver/product_dns_bootstrap.c")
+set(PRODUCT_FLOW_VMEM_SOURCE "${PRODUCT_ROOT}/adapters/memory/product_flow_vmem.c")
 set(PRODUCT_MEMORY_SOURCES
   "${PRODUCT_ROOT}/adapters/memory/product_domains_memory.c"
-  "${PRODUCT_ROOT}/adapters/memory/product_rax_backend.c")
+  "${PRODUCT_ROOT}/adapters/memory/product_rax_backend.c"
+  ${PRODUCT_FLOW_VMEM_SOURCE})
 set(PRODUCT_STORAGE_SOURCES "${PRODUCT_ROOT}/adapters/storage/product_config_storage.c")
 set(PRODUCT_BRIDGE_SOURCES "${PRODUCT_ROOT}/bridge/product_dns_bridge.c")
 
@@ -143,6 +153,7 @@ set(PRODUCT_VPP_SOURCES
   ${PRODUCT_VPP_FAULT_UNITS}
   "${PRODUCT_ROOT}/vpp/product_core_plugin.c"
   "${PRODUCT_ROOT}/vpp/observation/product_observation.c"
+  "${PRODUCT_ROOT}/vpp/product_linux_tun_vnet.c"
   "${PRODUCT_ROOT}/vpp/product_network_snapshot.c")
 
 # Source-level overlay, not another owner.

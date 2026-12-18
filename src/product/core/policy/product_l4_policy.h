@@ -267,6 +267,19 @@ typedef struct
   uint32_t candidate_count;
   uint32_t subtable_probes;
   uint32_t key_probes;
+  /* SKIMG002 scope_id bound to the winning ALLOW/default action (0 = unscoped). */
+  uint32_t skimg2_scope_id;
+  /* 1 when SKIMG002 PRE evaluation deferred a higher-priority flow-dependent rule to POST. */
+  uint8_t skimg2_deferred_to_post;
+  /* 1 when SKIMG002 PRE exhausted all bound rules with zero POST/UNKNOWN deferrals
+   * (enforce or shadow), making the POST outcome equal to the image default action. */
+  uint8_t skimg2_pre_final;
+  /* 1 when skimg2_pre_final is set and the image default action is DROP/REJECT. */
+  uint8_t skimg2_default_drop;
+  /* 1 when SKIMG002 evaluation produced an explicit rule match (for plan cache replay). */
+  uint8_t skimg2_matched_rule;
+  /* Shadow rule hit count observed during SKIMG002 evaluation (for plan cache replay). */
+  uint32_t skimg2_shadow_count;
 } product_l4_policy_match_result_t;
 
 product_l4_policy_status_t product_static_expression_validate (const uint8_t *, uint32_t);

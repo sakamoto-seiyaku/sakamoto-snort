@@ -22,12 +22,25 @@ struct product_dns_tcp_flow {
   uint32_t bound_context;
   uint8_t fact_valid[2], blocked, processing, retired, bound_context_known;
 };
+struct product_dns_tcp_txn {
+  uint64_t generation;
+  uint64_t owner_messages, owner_duplicates, owner_conflicts, owner_gaps, owner_midstream, owner_capacity;
+  product_dns_context_t flow_context;
+  product_dns_identity_t flow_identity;
+  product_dns_policy_identity_t flow_checked;
+  product_dns_tcp_event_t flow_fact[2];
+  dns_tcp_side_t side;
+  dns_tcp_side_t other_side;
+  uint32_t flow_slot;
+  uint32_t flow_bound_context;
+  uint8_t active, created_flow, direction, saved_other_side, flow_blocked, flow_fact_valid[2], flow_bound_context_known;
+};
 _Static_assert(sizeof(product_dns_tcp_flow_t) <= PRODUCT_DNS_TCP_FLOW_BYTES,
   "TCP observation is bounded by the bidirectional flow budget");
 _Static_assert(sizeof(product_dns_owner_t) + sizeof(product_dns_tcp_owner_t) +
-  PRODUCT_DNS_TCP_FLOWS * sizeof(product_dns_tcp_flow_t) + PRODUCT_DNS_CODEC_BYTES +
-  PRODUCT_DNS_MESSAGE_MAX + 2U * sizeof(product_dns_tcp_event_t) < PRODUCT_DNS_WORK_BYTES,
-  "requests, TCP byte copies and synchronous codec/events fit the owner work budget");
+  PRODUCT_DNS_TCP_FLOWS * sizeof(product_dns_tcp_flow_t) + sizeof(product_dns_tcp_txn_t) +
+  PRODUCT_DNS_CODEC_BYTES + PRODUCT_DNS_MESSAGE_MAX + 2U * sizeof(product_dns_tcp_event_t) < PRODUCT_DNS_WORK_BYTES,
+  "requests, TCP byte copies, txn snapshot and synchronous codec/events fit the owner work budget");
 
 static int tuple(const product_l4_policy_packet_t *a,const product_l4_policy_packet_t *b,int reverse)
 {
@@ -82,11 +95,19 @@ void product_dns_tcp_stop(product_dns_tcp_owner_t *owner)
 {
   if(!owner) return;
   owner->accepting=0;
+  if(owner->txn)
+    {
+      free(owner->txn);owner->txn=NULL;
+      if(owner->allocated_bytes>=sizeof(product_dns_tcp_txn_t))
+        owner->allocated_bytes-=sizeof(product_dns_tcp_txn_t);
+      else owner->allocated_bytes=0;
+    }
+  if(!owner->active) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n) release_flow(owner,n);
 }
 void product_dns_tcp_end(product_dns_tcp_owner_t *owner,uint64_t generation,uint64_t incarnation)
 {
-  if(!owner || owner->generation!=generation || !incarnation) return;
+  if(!owner || !owner->active || owner->generation!=generation || !incarnation) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     if(owner->flows[n] && owner->flows[n]->identity.incarnation==incarnation)
       {
@@ -97,7 +118,7 @@ void product_dns_tcp_end(product_dns_tcp_owner_t *owner,uint64_t generation,uint
 void product_dns_tcp_bind(product_dns_tcp_owner_t *owner,product_dns_owner_t *requests,const product_dns_context_t *context,
   const product_dns_identity_t *identity)
 {
-  if(!owner || !context || !identity || !owner->accepting ||
+  if(!owner || !owner->active || !context || !identity || !owner->accepting ||
     owner->generation!=identity->generation || !identity->incarnation) return;
   product_dns_tcp_input_t input={.context=*context,.identity=*identity};
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
@@ -106,23 +127,25 @@ void product_dns_tcp_bind(product_dns_tcp_owner_t *owner,product_dns_owner_t *re
         owner->flows[n]->identity.incarnation=identity->incarnation;
         /* An allowed SYN with DNS data can decide before FlowRuntime creates
          * its incarnation. Bind only that pending tuple after actual admission. */
-        if(requests && requests->accepting && requests->generation==identity->generation)
-          for(unsigned r=0;r<PRODUCT_DNS_REQUESTS;++r)
-            {
-              product_dns_request_t *request=&requests->requests[r];
-              if(request->active && !request->identity.incarnation &&
-                request->query.packet.protocol==6 &&
-                request->identity.generation==identity->generation &&
-                request->identity.network_revision==identity->network_revision &&
-                tuple(&request->query.packet,&context->packet,0))
-                request->identity.incarnation=identity->incarnation;
-            }
+        if(!requests || !requests->active_count || !requests->accepting ||
+           requests->generation!=identity->generation) continue;
+        product_dns_request_iter_t it=product_dns_active_requests(requests);
+        unsigned r;
+        while(product_dns_request_next(&it,&r))
+          {
+            product_dns_request_t *request=&requests->requests[r];
+            if(!request->identity.incarnation && request->query.packet.protocol==6 &&
+              request->identity.generation==identity->generation &&
+              request->identity.network_revision==identity->network_revision &&
+              tuple(&request->query.packet,&context->packet,0))
+              request->identity.incarnation=identity->incarnation;
+          }
       }
 }
 void product_dns_tcp_transport(product_dns_tcp_owner_t *owner,uint64_t generation,
   uint64_t incarnation,uint64_t session,uint64_t epoch,uint32_t context,int known)
 {
-  if(!owner || !owner->accepting || owner->generation!=generation || !incarnation || !session) return;
+  if(!owner || !owner->active || !owner->accepting || owner->generation!=generation || !incarnation || !session) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       product_dns_tcp_flow_t *f=owner->flows[n];
@@ -136,7 +159,7 @@ void product_dns_tcp_transport(product_dns_tcp_owner_t *owner,uint64_t generatio
 void product_dns_tcp_transport_bound(product_dns_tcp_owner_t *owner,uint64_t generation,
   uint64_t session,uint64_t epoch,uint32_t context,int known)
 {
-  if(!owner || !owner->accepting || owner->generation!=generation || !session || !epoch) return;
+  if(!owner || !owner->active || !owner->accepting || owner->generation!=generation || !session || !epoch) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       product_dns_tcp_flow_t *f=owner->flows[n];
@@ -148,7 +171,7 @@ void product_dns_tcp_transport_bound(product_dns_tcp_owner_t *owner,uint64_t gen
 }
 void product_dns_tcp_expire(product_dns_tcp_owner_t *owner,uint64_t now)
 {
-  if(!owner) return;
+  if(!owner || !owner->active) return;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       product_dns_tcp_flow_t *flow=owner->flows[n];
@@ -172,7 +195,7 @@ void product_dns_tcp_expire(product_dns_tcp_owner_t *owner,uint64_t now)
 uint64_t product_dns_tcp_deadline(const product_dns_tcp_owner_t *owner)
 {
   uint64_t next=UINT64_MAX;
-  if(!owner || !owner->accepting) return next;
+  if(!owner || !owner->active || !owner->accepting) return next;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       const product_dns_tcp_flow_t *flow=owner->flows[n];if(!flow) continue;
@@ -211,15 +234,21 @@ static void coverage(const product_dns_tcp_input_t *input,unsigned reason,
   product_dns_inspect_query(NULL,0,&input->context,&event.facts.question);
   event.facts.question.coverage=reason;
   event.facts.question.tcp_sequence=input->sequence;
-  event.status=product_l4_policy_match_position(input->view,&event.facts.question.packet,
-    PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
+  if(input->custom_match)
+    event.status=input->custom_match(input->custom_match_context,&event.facts.question.packet,
+      &event.facts,event.stage,PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
+  else
+    event.status=product_l4_policy_match_position(input->view,&event.facts.question.packet,
+      PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
   if(event.stage==2) event.facts.correlation=PRODUCT_DNS_UNMATCHED;
   observer(context,&event);
 }
 static int policy_rejection(const product_dns_tcp_input_t *input,const product_dns_tcp_event_t *event)
 {
-  return !event->status && event->match.actual_action==PRODUCT_L4_POLICY_ACTION_DROP &&
-    event->match.rule_index<input->view->rule_count &&
+  if(event->status || event->match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP) return 0;
+  if(input->custom_is_domain_drop)
+    return input->custom_is_domain_drop(input->custom_match_context,&event->match);
+  return event->match.rule_index<input->view->rule_count &&
     product_static_expression_domain_references(input->view->rules[event->match.rule_index].source.expression,
       input->view->rules[event->match.rule_index].source.expression_length)!=0;
 }
@@ -253,7 +282,10 @@ static void match_position(const product_dns_tcp_input_t *input,product_dns_tcp_
    * qualifying the original DNS caller or rewriting the retained question. */
   if(event->facts.question.caller==PRODUCT_DNS_CALLER_UNKNOWN)
     {packet.uid=input->context.packet.uid;packet.uid_known=input->context.packet.uid_known;}
-  if(event->stage==1)
+  if(input->custom_match)
+    event->status=input->custom_match(input->custom_match_context,&packet,&event->facts,
+      event->stage,position,&event->match);
+  else if(event->stage==1)
     event->status=product_l4_policy_match_position(input->view,&packet,
       position,&event->match);
   else
@@ -304,6 +336,7 @@ static int recheck(product_dns_tcp_flow_t *flow,product_dns_owner_t *requests,co
       if(!flow->fact_valid[n] || (flow->blocked && flow->blocked!=n+1)) continue;
       product_dns_tcp_event_t event=flow->fact[n];event.continuation=1;
       event.facts.question.tcp_continuation=1;
+      event.facts.reply_commit=PRODUCT_DNS_REPLY_COMMIT_NONE;
       product_dns_identity_t identity=input->identity;
       current_names(input,&event);match_event(input,flow,&event,&identity);
       int restriction=policy_rejection(input,&event);
@@ -319,14 +352,22 @@ static int recheck(product_dns_tcp_flow_t *flow,product_dns_owner_t *requests,co
           event.match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP &&
           event.facts.correlation==PRODUCT_DNS_CORRELATION_NONE)
         {
-          /* A once-rejected TCP frame can now progress via kernel retransmit.
-           * Record its new allowed control point without rewriting the old
-           * rejection. Previously admitted requests retain their own history. */
-          product_dns_policy_identity_t policy=input->policy;
-          policy.winner=event.match.evaluation?event.match.rule_id:0;
-          event.facts.correlation=product_dns_remember(requests,&event.facts.question,
-            &identity,input->token,&policy);
-          flow->fact[n].facts.correlation=event.facts.correlation;
+          if(input->defer_remember)
+            {
+              event.needs_remember=1;
+              event.remember_identity=identity;
+            }
+          else
+            {
+              /* A once-rejected TCP frame can now progress via kernel retransmit.
+               * Record its new allowed control point without rewriting the old
+               * rejection. Previously admitted requests retain their own history. */
+              product_dns_policy_identity_t policy=input->policy;
+              policy.winner=event.match.evaluation?event.match.rule_id:0;
+              event.facts.correlation=product_dns_remember(requests,&event.facts.question,
+                &identity,input->token,&policy);
+              flow->fact[n].facts.correlation=event.facts.correlation;
+            }
         }
       observer(context,&event);
       if(flow->retired || event.status) return 1;
@@ -353,7 +394,7 @@ static void complete_message(product_dns_tcp_owner_t *owner,product_dns_owner_t 
   current.packet.sni_result=input->context.packet.sni_result;
   product_dns_identity_t identity=input->identity;
   product_dns_tcp_event_t event={.stage=current.packet.direction==3?1:2,
-    .sequence=side->base,.message_sequence=++side->messages};
+    .sequence=side->base,.frame_length=size+2U,.message_sequence=++side->messages};
   if(event.stage==1)
     {
       product_dns_inspect_query(wire,size,&current,&event.facts.question);
@@ -365,15 +406,24 @@ static void complete_message(product_dns_tcp_owner_t *owner,product_dns_owner_t 
       current_names(input,&event);match_event(input,flow,&event,&identity);
       if(!event.status && event.match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP)
         {
-          product_dns_policy_identity_t policy=input->policy;
-          policy.winner=event.match.evaluation?event.match.rule_id:0;
-          event.facts.correlation=product_dns_remember(requests,&event.facts.question,
-            &identity,input->token,&policy);
+          if(input->defer_remember)
+            {
+              event.needs_remember=1;
+              event.remember_identity=identity;
+            }
+          else
+            {
+              product_dns_policy_identity_t policy=input->policy;
+              policy.winner=event.match.evaluation?event.match.rule_id:0;
+              event.facts.correlation=product_dns_remember(requests,&event.facts.question,
+                &identity,input->token,&policy);
+            }
         }
     }
   else
     {
-      product_dns_inspect_response(wire,size,&current,&input->identity,requests,&event.facts);
+      product_dns_inspect_response_ex(wire,size,&current,&input->identity,requests,&event.facts,
+        !input->defer_remember);
       current_names(input,&event);match_event(input,flow,&event,&identity);
       event.wire=wire;event.wire_length=size;
     }
@@ -385,7 +435,10 @@ static void complete_message(product_dns_tcp_owner_t *owner,product_dns_owner_t 
       if(!flow->retired && event.facts.question.coverage==PRODUCT_DNS_QUERY_COMPLETE)
         {
           unsigned n=event.stage==2;
-          flow->fact[n]=event;flow->fact_valid[n]=1;flow->checked=input->policy;
+          flow->fact[n]=event;
+          /* Never retain a pointer to the stack-local wire[] buffer across packets. */
+          flow->fact[n].wire=NULL;flow->fact[n].wire_length=0;
+          flow->fact_valid[n]=1;flow->checked=input->policy;
           if(policy_rejection(input,&event)) flow->blocked=n+1;
         }
       observer(context,&event);
@@ -496,21 +549,46 @@ void product_dns_tcp_process(product_dns_tcp_owner_t *owner,product_dns_owner_t 
   if(!owner || !requests || !input || !input->view || !observer || !owner->accepting ||
     owner->generation!=input->identity.generation || input->context.packet.protocol!=6 ||
     (input->context.packet.direction!=1 && input->context.packet.direction!=3)) return;
+  if(owner->txn) owner->txn->active=0;
   product_dns_tcp_expire(owner,input->identity.now_us);
+  uint64_t scratch=sizeof(product_dns_owner_t)+sizeof(product_dns_tcp_owner_t)+
+    PRODUCT_DNS_CODEC_BYTES+PRODUCT_DNS_MESSAGE_MAX+2U*sizeof(product_dns_tcp_event_t);
+  if(input->defer_remember && !owner->txn)
+    {
+      if(owner->external_bytes>PRODUCT_DNS_WORK_BYTES-scratch ||
+          owner->allocated_bytes>PRODUCT_DNS_WORK_BYTES-scratch-owner->external_bytes ||
+          sizeof(product_dns_tcp_txn_t)>PRODUCT_DNS_WORK_BYTES-scratch-owner->external_bytes-owner->allocated_bytes ||
+          !(owner->txn=calloc(1,sizeof(product_dns_tcp_txn_t))))
+        {
+          ++owner->capacity;
+          product_dns_tcp_event_t ev={0};
+          ev.facts.question.packet=input->context.packet;
+          ev.facts.question.caller=input->context.caller;
+          ev.facts.question.coverage=PRODUCT_DNS_CAPACITY;
+          ev.facts.correlation=PRODUCT_DNS_CORRELATION_NONE;
+          ev.stage=input->context.packet.direction==1 ? 2 : 1;
+          ev.sequence=input->sequence;
+          ev.txn_unavailable=1;
+          observer(context,&ev);
+          return;
+        }
+      owner->allocated_bytes+=sizeof(product_dns_tcp_txn_t);
+      if(owner->high_water_bytes<owner->allocated_bytes) owner->high_water_bytes=owner->allocated_bytes;
+    }
   product_dns_tcp_flow_t *flow=NULL;unsigned empty=PRODUCT_DNS_TCP_FLOWS;
+  unsigned flow_slot=PRODUCT_DNS_TCP_FLOWS;
   for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
     {
       if(!owner->flows[n]) {if(empty==PRODUCT_DNS_TCP_FLOWS) empty=n;continue;}
-      if(context_matches(owner->flows[n],input)) {flow=owner->flows[n];break;}
+      if(context_matches(owner->flows[n],input)) {flow=owner->flows[n];flow_slot=n;break;}
     }
+  uint8_t created_flow=0;
   if(!flow)
     {
       /* An old or unstamped Direct return still follows ordinary packet
        * completion, but cannot establish or mutate a framing incarnation. */
       if(input->identity.profile==2 && input->context.packet.direction==1)
         {if(input->length) coverage(input,PRODUCT_DNS_TCP_MIDSTREAM,observer,context);return;}
-      uint64_t scratch=sizeof(product_dns_owner_t)+sizeof(product_dns_tcp_owner_t)+
-        PRODUCT_DNS_CODEC_BYTES+PRODUCT_DNS_MESSAGE_MAX+2U*sizeof(product_dns_tcp_event_t);
       if(empty==PRODUCT_DNS_TCP_FLOWS || owner->external_bytes>PRODUCT_DNS_WORK_BYTES-scratch ||
           owner->allocated_bytes>PRODUCT_DNS_WORK_BYTES-scratch-owner->external_bytes ||
           sizeof(*flow)>PRODUCT_DNS_WORK_BYTES-scratch-owner->external_bytes-owner->allocated_bytes ||
@@ -518,14 +596,114 @@ void product_dns_tcp_process(product_dns_tcp_owner_t *owner,product_dns_owner_t 
         {++owner->capacity;if(input->length) coverage(input,PRODUCT_DNS_CAPACITY,observer,context);return;}
       flow->context=input->context;flow->context.domains=NULL;
       flow->identity=input->identity;owner->flows[empty]=flow;
+      flow_slot=empty;created_flow=1;
       ++owner->active;owner->allocated_bytes+=sizeof(*flow);
       if(owner->high_water<owner->active) owner->high_water=owner->active;
       if(owner->high_water_bytes<owner->allocated_bytes) owner->high_water_bytes=owner->allocated_bytes;
+    }
+  if(input->defer_remember && owner->txn)
+    {
+      product_dns_tcp_txn_t *txn=owner->txn;
+      unsigned dir=input->context.packet.direction==1;
+      txn->generation=owner->generation;
+      txn->owner_messages=owner->messages;
+      txn->owner_duplicates=owner->duplicates;
+      txn->owner_conflicts=owner->conflicts;
+      txn->owner_gaps=owner->gaps;
+      txn->owner_midstream=owner->midstream;
+      txn->owner_capacity=owner->capacity;
+      txn->flow_slot=flow_slot;
+      txn->created_flow=created_flow;
+      txn->direction=(uint8_t)dir;
+      txn->saved_other_side=0;
+      if(!created_flow)
+        {
+          txn->flow_context=flow->context;
+          txn->flow_identity=flow->identity;
+          txn->flow_checked=flow->checked;
+          txn->flow_bound_context=flow->bound_context;
+          txn->flow_bound_context_known=flow->bound_context_known;
+          txn->flow_blocked=flow->blocked;
+          txn->flow_fact_valid[0]=flow->fact_valid[0];
+          txn->flow_fact_valid[1]=flow->fact_valid[1];
+          if(flow->fact_valid[0]) txn->flow_fact[0]=flow->fact[0];
+          if(flow->fact_valid[1]) txn->flow_fact[1]=flow->fact[1];
+          txn->side=flow->side[dir];
+          if(input->flags&2U)
+            {
+              txn->other_side=flow->side[1U-dir];
+              txn->saved_other_side=1;
+            }
+        }
+      txn->active=1;
     }
   flow->processing=1;
   process_flow(owner,requests,input,flow,observer,context);
   flow->processing=0;
   if(flow->retired)
-    for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
-      if(owner->flows[n]==flow) {release_flow(owner,n);break;}
+    {
+      if(owner->txn && owner->txn->active && owner->txn->flow_slot==flow_slot)
+        owner->txn->active=0;
+      for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
+        if(owner->flows[n]==flow) {release_flow(owner,n);break;}
+    }
+}
+
+void product_dns_tcp_record_correlation(product_dns_tcp_owner_t *owner,
+  uint64_t generation,uint64_t incarnation,uint64_t message_sequence,
+  product_dns_correlation_t correlation)
+{
+  if(!owner || owner->generation!=generation || !incarnation || !message_sequence) return;
+  for(unsigned n=0;n<PRODUCT_DNS_TCP_FLOWS;++n)
+    {
+      product_dns_tcp_flow_t *flow=owner->flows[n];
+      if(!flow || flow->retired) continue;
+      if(flow->identity.incarnation && flow->identity.incarnation!=incarnation)
+        continue;
+      if(!flow->identity.incarnation) continue;
+      if(flow->fact_valid[0] && flow->fact[0].message_sequence==message_sequence)
+        {
+          flow->fact[0].facts.correlation=correlation;
+          return;
+        }
+    }
+}
+
+void product_dns_tcp_txn_commit(product_dns_tcp_owner_t *owner)
+{
+  if(!owner || !owner->txn) return;
+  owner->txn->active=0;
+}
+
+void product_dns_tcp_txn_rollback(product_dns_tcp_owner_t *owner)
+{
+  if(!owner || !owner->txn || !owner->txn->active) return;
+  product_dns_tcp_txn_t *txn=owner->txn;
+  txn->active=0;
+  if(txn->generation!=owner->generation || txn->flow_slot>=PRODUCT_DNS_TCP_FLOWS) return;
+  owner->messages=txn->owner_messages;
+  owner->duplicates=txn->owner_duplicates;
+  owner->conflicts=txn->owner_conflicts;
+  owner->gaps=txn->owner_gaps;
+  owner->midstream=txn->owner_midstream;
+  owner->capacity=txn->owner_capacity;
+  if(txn->created_flow)
+    {
+      release_flow(owner,txn->flow_slot);
+      return;
+    }
+  product_dns_tcp_flow_t *flow=owner->flows[txn->flow_slot];
+  if(!flow || flow->retired) return;
+  flow->context=txn->flow_context;
+  flow->identity=txn->flow_identity;
+  flow->checked=txn->flow_checked;
+  flow->bound_context=txn->flow_bound_context;
+  flow->bound_context_known=txn->flow_bound_context_known;
+  flow->blocked=txn->flow_blocked;
+  flow->fact_valid[0]=txn->flow_fact_valid[0];
+  flow->fact_valid[1]=txn->flow_fact_valid[1];
+  if(txn->flow_fact_valid[0]) flow->fact[0]=txn->flow_fact[0];
+  if(txn->flow_fact_valid[1]) flow->fact[1]=txn->flow_fact[1];
+  flow->side[txn->direction]=txn->side;
+  if(txn->saved_other_side) flow->side[1U-txn->direction]=txn->other_side;
 }

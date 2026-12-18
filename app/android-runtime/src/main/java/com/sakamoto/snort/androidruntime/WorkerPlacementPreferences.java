@@ -30,21 +30,21 @@ final class WorkerPlacementPreferences {
         this.preferences = preferences;
     }
 
+    WorkerCpuPlacement savedWorkers() {
+        return WorkerCpuPlacement.parse(preferences.getString(
+                "workerCpuIds", WorkerCpuPlacement.DEFAULT.encode()));
+    }
+
     Selection select(RuntimeProfile profile, String explicitIds, String explicitTunIoCpuId,
                      boolean runtimeLive, RuntimeProfile activeProfile,
                      WorkerCpuPlacement activeWorkerPlacement, Integer activeTunIoCpuId) {
         try {
-            String ids = explicitIds == null ? preferences.getString("workerCpuIds", "1,2") : explicitIds;
-            WorkerCpuPlacement selection = WorkerCpuPlacement.parse(ids);
-            if (profile == RuntimeProfile.VPN
-                    && selection.ownerCount > WorkerCpuPlacement.VPN_MAX_OWNER_COUNT) {
-                throw new InvalidPlacement("invalid_worker_cpu_ids", "VPN requires a pinned VPP worker slot for TUN I/O");
-            }
+            WorkerCpuPlacement selection = explicitIds == null
+                    ? savedWorkers() : WorkerCpuPlacement.parse(explicitIds);
             Integer ioCpu = null;
             if (profile == RuntimeProfile.VPN) {
-                String saved = preferences.getString("tunIoCpuId", null);
-                ioCpu = selection.parseTunIoCpuId(
-                        explicitTunIoCpuId == null ? saved : explicitTunIoCpuId);
+                ioCpu = selection.parseTunIoCpuId(explicitTunIoCpuId == null
+                        ? preferences.getString("tunIoCpuId", null) : explicitTunIoCpuId);
             }
             // The profile-switch barrier stops the old owner before launching
             // the target profile. Root has no VPN TUN I/O placement to retain.
