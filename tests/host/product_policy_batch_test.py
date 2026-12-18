@@ -78,6 +78,11 @@ projection = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
     ("product_packet_graph_skimg2_dns_response_evaluate", "static product_l4_policy_status_t"),
     ("product_packet_graph_l4_view_evaluate", "static product_l4_policy_status_t")))
+projection = projection.replace(
+    "product_l4_policy_packet_t packet;\n",
+    "product_l4_policy_packet_t packet;\n  l4_view_evaluate_calls++;\n",
+    1,
+)
 recorders = (
     anonymous_enum(GRAPH, "PRODUCT_POLICY_VERDICT_PASS_NEXT")
     + "#define PRODUCT_POLICY_VERDICT_ALLOW PRODUCT_POLICY_VERDICT_PASS_NEXT\n"
@@ -468,7 +473,7 @@ static void product_packet_graph_dns_record(vlib_main_t *vm,const product_packet
 static vlib_buffer_t buffers[VLIB_FRAME_SIZE];
 static product_buffer_metadata_t metadata_storage[VLIB_FRAME_SIZE];
 static u64 revisions[VLIB_FRAME_SIZE];
-static u32 policy_calls, enqueued, freed, fragment_calls, publish_inside_node, injected_bypass;
+static u32 policy_calls, enqueued, freed, fragment_calls, publish_inside_node, injected_bypass, l4_view_evaluate_calls;
 static unsigned flow_interface_mode, flow_observe_calls, decision_submissions, regression_failures;
 static u32 controlled_slot = 3;
 static u64 controlled_inc = 77;
@@ -3447,20 +3452,20 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
   g->flow_pools[0] = NULL;
   flow_interface_mode = 0;
   puts("PASS SKIMG2 plan cache & frame telemetry coalescing: 0-eval HIT with exact shadows/scope, full invalidation (rev/UID/hot-swap/FIN/HTTP/DNS/prefix), dirty-stack acquire, and bit-exact frame telemetry flush");
-  /* Cut 12b Case 19: legacy !skimg2 with prepared_query->subject == NULL skips
+  /* Cut 12b/12c Case 19: legacy !skimg2 with prepared_query->subject == NULL skips
    * redundant POST l4_view_evaluate while still running flow_observe and
-   * http_targets (and honoring http_decided if an HTTP target matches). */
+   * http_targets; negative guards (trace, subject, http_decided, skimg2) still run POST. */
   {
+    reset_graph();
     product_packet_graph_main_t *g19 = &product_packet_graph_main;
-    memset(g19, 0, sizeof(*g19));
     g19->generation = 404;
-    product_l4_policy_init(&g19->l4_policy_banks[0].view);
     g19->l4_policy_banks[0].generation = g19->generation;
     g19->l4_policy_banks[0].revision = 1;
     g19->l4_policy_banks[0].snapshot_hash = 0x404ULL;
     g19->l4_policy_active_bank = 0;
     g19->policy_publish_sequence = 2;
-    product_packet_lease_t l19 = scoped_lease(443, 10099, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    product_packet_lease_t l19 = scoped_lease(443, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l19.platform.uid = 10099;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
     product_policy_snapshot_t snap19;
     product_policy_snapshot_acquire(g19, &snap19);
@@ -3471,6 +3476,7 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     vlib_main_t owner_vm19 = {.thread_index = 1};
     product_packet_graph_policy_evaluation_t ev19;
     u32 obs_before = flow_observe_calls;
+    u32 eval_before = l4_view_evaluate_calls;
     controlled_http_mode = 0;
     assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 0, NULL
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -3480,14 +3486,81 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
     assert(flow_observe_calls == obs_before + 1);
     assert(!ev19.matched && ev19.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-    g19->policy_worker_frame[0] = NULL;
+    assert(l4_view_evaluate_calls == eval_before + 1);
     assert(tel19.policy_l4_evaluations == 1);
+    /* Negative guard 19b: trace=1 must run POST (2 l4_view_evaluate calls). */
+    eval_before = l4_view_evaluate_calls;
+    assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 1, NULL, &snap19)
+           == PRODUCT_PACKET_OK);
+    assert(l4_view_evaluate_calls == eval_before + 2);
+    /* Negative guard 19c: subject-bearing legacy view (UID 17 has a rule)
+     * must NOT skip POST (runs 2 l4_view_evaluate calls when PRE returns NO_MATCH). */
+    {
+      product_policy_snapshot_release(g19, &snap19);
+      product_l4_policy_rule_t r19 = source_rule(PRODUCT_L4_POLICY_ACTION_ALLOW);
+      r19.destination_port_first = 9999;
+      r19.destination_port_last = 9999;
+      product_packet_graph_rule_snapshot_t rs19 = {
+        .generation = g19->generation, .revision = 2, .snapshot_hash = 0x405ULL,
+        .l4_rule_count = 1, .l4_rules = &r19,
+      };
+      assert(product_packet_graph_publish_rule_snapshot(&rs19) == PRODUCT_PACKET_OK);
+      product_packet_lease_t l19_subj = scoped_lease(443, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+      l19_subj.platform.uid = 17;
+      product_policy_snapshot_acquire(g19, &snap19);
+      eval_before = l4_view_evaluate_calls;
+      assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19_subj, &ev19, 0, NULL, &snap19)
+             == PRODUCT_PACKET_OK);
+      assert(l4_view_evaluate_calls == eval_before + 2);
+      assert(!ev19.matched);
+    }
+    /* Negative guard 19d: active HTTP target (http_decided=1) on !subject TCP
+     * runs product_packet_graph_http_targets -> l4_view_evaluate (2 calls total). */
+    {
+      product_packet_lease_t l19_tcp = scoped_lease(80, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+      l19_tcp.platform.uid = 10099;
+      product_http_flow_t hs19;
+      memset(&hs19, 0, sizeof(hs19));
+      hs19.has_current = 1;
+      hs19.current.kind = PRODUCT_HTTP_TARGET_IPV4;
+      hs19.current.port = 80;
+      hs19.current.address[0] = 10; hs19.current.address[3] = 2;
+      flow_interface_mode = 4;
+      controlled_proto = 6;
+      controlled_http_mode = 1;
+      controlled_http_state = &hs19;
+      eval_before = l4_view_evaluate_calls;
+      assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19_tcp, &ev19, 0, NULL, &snap19)
+             == PRODUCT_PACKET_OK);
+      assert(l4_view_evaluate_calls == eval_before + 2);
+      flow_interface_mode = 0;
+      controlled_http_mode = 0;
+      controlled_http_state = NULL;
+    }
+    /* Negative guard 19e: active skimg2 image with POST rule must run POST (2 calls). */
+    {
+      product_skimg2_handle_t *sk19 = build_pre_kind_img(405, 3);
+      assert(sk19 != NULL);
+      product_skimg2_slot_init(&g19->skimg2_slot, 1);
+      assert(product_skimg2_slot_publish(&g19->skimg2_slot, sk19) == PRODUCT_SKIMG_OK);
+      const product_skimg2_handle_t *p19 = product_skimg2_window_pin(&g19->skimg2_slot, 0);
+      assert(p19 != NULL);
+      eval_before = l4_view_evaluate_calls;
+      assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 0, p19, &snap19)
+             == PRODUCT_PACKET_OK);
+      assert(l4_view_evaluate_calls == eval_before + 2);
+      product_skimg2_window_unpin(&g19->skimg2_slot, 0);
+      product_policy_snapshot_release(g19, &snap19);
+      product_skimg2_slot_destroy(&g19->skimg2_slot);
+    }
+    g19->policy_worker_frame[0] = NULL;
     product_policy_frame_flush_worker(g19, 0, &tel19);
-    assert(g19->policy_workers[0].policy_l4_evaluations == 1);
-    product_policy_snapshot_release(g19, &snap19);
+    assert(g19->policy_workers[0].policy_l4_evaluations >= 1);
+#else
+    assert(l4_view_evaluate_calls == eval_before + 2);
 #endif
   }
-  puts("PASS Cut 12b Case 19: legacy !subject single-pass PRE evaluation + worker telemetry");
+  puts("PASS Cut 12b/12c Case 19: legacy !subject single-pass PRE skip + all negative guards");
 }
 int main(void) {
   clear_replaces_l4_matrix();

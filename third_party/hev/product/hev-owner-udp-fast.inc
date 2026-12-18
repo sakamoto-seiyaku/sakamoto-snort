@@ -61,7 +61,7 @@ static uint16_t udp_u16(const uint8_t *p)
 
 /* Enforce UDP length and mandatory IPv6 nonzero checksum even on the first
  * packet and legacy extension-header path; L4 RX checksum verification is
- * controlled at runtime via trusted_rx_checksum / netif_set_checksum_ctrl(). */
+ * controlled at runtime via trusted_rx_checksum / NETIF_SET_CHECKSUM_CTRL(). */
 static int udp_header_valid(hev_owner_t *owner, const uint8_t *udp, size_t length, int v6)
 {
   if (length < 8 || udp_u16(udp + 4) != length) {

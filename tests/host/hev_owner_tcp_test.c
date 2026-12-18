@@ -2419,11 +2419,13 @@ typedef struct {
   unsigned rx_next;
   unsigned zc_outputs;
   unsigned span_outputs;
+  unsigned max_acquire_want;
 } tcp_zc_fixture_t;
 
 static unsigned tcp_zc_acquire_ret(void *opaque, unsigned max_count, hev_owner_return_buf_t *out)
 {
   tcp_zc_fixture_t *z = opaque;
+  if (max_count > z->max_acquire_want) z->max_acquire_want = max_count;
   unsigned got = 0;
   for (unsigned i = 0; i < 32 && got < max_count; ++i) {
     if (z->tx_refs[i] == 0) {
@@ -2725,6 +2727,7 @@ static void tcp_zerocopy_paths(int family)
   assert(mid.tcp_return_zc_packets > 0 && mid.tcp_return_zc_bytes >= dn_bulk);
   assert(mid.tcp_return_zc_fallbacks > pre_small.tcp_return_zc_fallbacks);
   assert(z->zc_outputs == mid.tcp_return_zc_packets);
+  assert(z->max_acquire_want == 8U);
 
   /* Phase 4: Mid-flight RST abort while VPP graph still holds ref_count==2. */
   z->hold_inflight = 1;

@@ -9301,7 +9301,15 @@ product_batch_status_cli (vlib_main_t *vm, unformat_input_t *input,
   vlib_worker_thread_barrier_release (vm);
 #endif
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  f64 ns_per_tick = vm->clib_time.seconds_per_clock * 1e9;
+  /* Pin the clock-to-ns factor once per process so periodic VPP clib_time
+   * frequency re-calibration cannot cause a 1-ns backward drift when
+   * policy_hold_ticks is unchanged across idle windows. */
+  static f64 product_batch_ns_per_tick = 0.0;
+  if (product_batch_ns_per_tick <= 0.0 && vm->clib_time.seconds_per_clock > 0.0)
+    product_batch_ns_per_tick = vm->clib_time.seconds_per_clock * 1e9;
+  f64 ns_per_tick = product_batch_ns_per_tick > 0.0
+                      ? product_batch_ns_per_tick
+                      : (vm->clib_time.seconds_per_clock * 1e9);
   for (u32 i = 0; i <= vlib_num_workers (); ++i)
     vlib_cli_output (vm, "batch.thread=%u admit_frames=%llu admit_vectors=%llu prepare_windows=%llu prepared_packets=%llu primary_calls=%llu primary_publications=%llu primary_vectors=%llu primary_failed=%llu policy_claims=%llu policy_packets=%llu policy_hold_ns=%llu policy_hold_max_ns=%llu completion_calls=%llu completion_publications=%llu completion_vectors=%llu retry_windows=%llu origin_frames=%llu origin_vectors=%llu root_output_tcp_payload_bytes=%llu root_input_tcp_payload_bytes=%llu",
       i, (unsigned long long) stats[i].admit_frames,

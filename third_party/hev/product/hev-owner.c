@@ -275,7 +275,7 @@ static void fast_stack_pbuf_free(struct pbuf *p)
 enum {
   TCP_ZC_PAYLOAD_OFF = 192U,
   TCP_ZC_MIN_READ = 512U,
-  TCP_ZC_MAX_BATCH = 4U,
+  TCP_ZC_MAX_BATCH = 8U,
 };
 
 typedef struct {
@@ -407,7 +407,19 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
   if (max_seg < TCP_ZC_MIN_READ) return 0;
 
   size_t ring_room = self->buffer->max_size - self->buffer->use_size;
+  /* For low-concurrency bulk flows (1..3 active Direct TCP flows on this
+   * owner) when return credit is unpressured and TX ZC usage is below 75%,
+   * expand the per-round zero-copy readv batch up to TCP_ZC_MAX_BATCH (8 MSS)
+   * to halve readv/tcp_output overhead without perturbing >=4-flow fairness. */
+  unsigned zc_segments = segments;
   size_t avail = budget;
+  if (owner->direct_tcp_live < 4U && segments >= COMMIT_MSS &&
+      owner->config.tx_zc_borrow_cap > 0U &&
+      owner->vpp_tx_borrowed < (owner->config.tx_zc_borrow_cap * 3U) / 4U) {
+    if (zc_segments < TCP_ZC_MAX_BATCH) zc_segments = TCP_ZC_MAX_BATCH;
+    size_t wide_budget = (size_t)zc_segments * mss;
+    if (wide_budget > avail) avail = wide_budget;
+  }
   if (avail > pcb->snd_buf) avail = pcb->snd_buf;
   if (avail > ring_room) avail = ring_room;
   if (avail < TCP_ZC_MIN_READ) return 0;
@@ -446,7 +458,7 @@ static int tcp_tx_zc_read_commit(void *opaque, void *session_tcp,
 
   unsigned want = (unsigned)((avail + max_seg - 1U) / max_seg);
   if (want > TCP_ZC_MAX_BATCH) want = TCP_ZC_MAX_BATCH;
-  if (want > segments) want = segments;
+  if (want > zc_segments) want = zc_segments;
   unsigned cap_left = owner->config.tx_zc_borrow_cap - owner->vpp_tx_borrowed;
   if (want > cap_left) want = cap_left;
   unsigned q_left = (unsigned)(max_q - pcb->snd_queuelen);

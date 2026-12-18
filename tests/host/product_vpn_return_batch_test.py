@@ -166,8 +166,14 @@ static void vlib_buffer_free(vlib_main_t *vm,u32 *index,u32 count){
   }
  }
 }
+static unsigned resume_calls;
+static tun_resume_t last_resume_reason;
 static void tun_resume_reads(vlib_main_t *vm,tun_resume_t reason){
- assert(vm->thread_index==owners+1 && reason==TUN_RESUME_RETURN && tun.lanes[0].read_paused==TUN_PAUSE_NATIVE_BUFFER);
+ assert(vm->thread_index==owners+1 && tun.lanes[0].read_paused!=0);
+ if(reason==TUN_RESUME_RETURN) assert(tun.lanes[0].read_paused==TUN_PAUSE_NATIVE_BUFFER);
+ else assert(reason==TUN_RESUME_ORIGINAL);
+ ++resume_calls;
+ last_resume_reason=reason;
 }
 static int schedule_return(vlib_main_t *vm,u32 index,const product_platform_packet_facts_t *platform,
  const product_adapter_obligation_t *obligation){
@@ -848,6 +854,55 @@ static void owner_local_spillover(void){
   __atomic_store_n(&returns[0].credit.in_use,3,__ATOMIC_RELAXED);
   product_vpn_tun_return_freed_batch(&io,bi,bf,valid,3);
   assert(product_vpn_return_credit_used(&returns[0].credit)==0);
+  /* Cut 12c P2-3a: sparse valid mask & all-zero valid mask release only valid entries. */
+  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+  product_packet_completion_frame_t sp_f[3]={
+    {.obligation={.origin_worker=owners,.packet_id=0}},
+    {.obligation=obligations[3],.producer_thread=owner_vm.thread_index,.flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER},
+    {.obligation={.origin_worker=owners,.packet_id=0}},
+  };
+  u32 sp_bi[3]={0,3,0}; u8 sp_zero[3]={0,0,0}; u8 sp_mid[3]={0,1,0};
+  assert(product_vpn_tun_complete_from_graph(&io,3,&sp_f[1]));
+  vlib_buffer_free(&io,&sp_bi[1],1);
+  __atomic_store_n(&returns[0].credit.in_use,1,__ATOMIC_RELAXED);
+  resume_calls=0; drain_irqs=0;
+  tun.lanes[0].read_paused=TUN_PAUSE_NATIVE_BUFFER;
+  product_vpn_tun_return_freed_batch(&io,sp_bi,sp_f,sp_zero,3);
+  assert(product_vpn_return_credit_used(&returns[0].credit)==1 && resume_calls==0 && drain_irqs==0);
+  product_vpn_tun_return_freed_batch(&io,sp_bi,sp_f,sp_mid,3);
+  assert(product_vpn_return_credit_used(&returns[0].credit)==0 && resume_calls==1 &&
+         last_resume_reason==TUN_RESUME_RETURN);
+  /* Cut 12c P2-3b: mixed origin (packet_id==0) + return on origin worker prioritizes
+   * TUN_RESUME_ORIGINAL in a single resume call. */
+  assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
+  product_packet_completion_frame_t mix_f[2]={
+    {.obligation=obligations[4],.producer_thread=owner_vm.thread_index,.flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER},
+    {.obligation={.origin_worker=owners,.packet_id=0}},
+  };
+  u32 mix_bi[2]={4,0}; u8 mix_v[2]={1,1};
+  assert(product_vpn_tun_complete_from_graph(&io,4,&mix_f[0]));
+  vlib_buffer_free(&io,&mix_bi[0],1);
+  __atomic_store_n(&returns[0].credit.in_use,1,__ATOMIC_RELAXED);
+  resume_calls=0;
+  tun.lanes[0].read_paused=TUN_PAUSE_NATIVE_BUFFER;
+  product_vpn_tun_return_freed_batch(&io,mix_bi,mix_f,mix_v,2);
+  assert(product_vpn_return_credit_used(&returns[0].credit)==0 && resume_calls==1 &&
+         last_resume_reason==TUN_RESUME_ORIGINAL);
+  tun.lanes[0].read_paused=0;
+  /* Cut 12c P2-3c: non-origin worker batch with packet_id==0 triggers a single
+   * Dekker SEQ_CST local_release_wake + tun_credit_interrupt when lane is paused. */
+  product_packet_completion_frame_t non_orig[2]={
+    {.obligation={.origin_worker=owners,.packet_id=0}},
+    {.obligation={.origin_worker=owners,.packet_id=0}},
+  };
+  u32 non_bi[2]={0,1}; u8 non_v[2]={1,1};
+  drain_irqs=0;
+  __atomic_store_n(&tun.lanes[0].local_release_wake,0U,__ATOMIC_RELAXED);
+  __atomic_store_n(&tun.lanes[0].read_paused_atomic,TUN_PAUSE_PENDING_FULL,__ATOMIC_RELEASE);
+  product_vpn_tun_return_freed_batch(&owner_vm,non_bi,non_orig,non_v,2);
+  assert(drain_irqs==1 && __atomic_load_n(&tun.lanes[0].local_release_wake,__ATOMIC_ACQUIRE)==1U);
+  __atomic_store_n(&tun.lanes[0].local_release_wake,0U,__ATOMIC_RELAXED);
+  __atomic_store_n(&tun.lanes[0].read_paused_atomic,0U,__ATOMIC_RELEASE);
  }
  assert(tun_stop()==0 && stops==1);
  close(fd[0]); close(fd[1]);

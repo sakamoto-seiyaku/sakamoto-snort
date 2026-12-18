@@ -38,7 +38,7 @@ def check_patch(root):
                    cwd=root, check=True)
 
 
-def check_core(vlib, android=False):
+def check_core(vlib):
     handoff = (vlib / 'handoff.c').read_text()
     main = (vlib / 'main.c').read_text()
     poll = (vlib / 'file.c').read_text()
@@ -109,7 +109,7 @@ if __name__ == '__main__':
     require(args.source.name == 'handoff.c', 'expected patched src/vlib/handoff.c')
     vlib = args.source.resolve().parent
     check_patch(vlib.parent.parent)
-    poll = check_core(vlib, android=args.android)
+    poll = check_core(vlib)
     if args.android:
         check_android(vlib, poll)
     print('VPP handoff idle: PASS (' + ('core + Android' if args.android else 'core') + ')')
