@@ -239,7 +239,38 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/cares"
 
 option(SAKAMOTO_PRODUCT_HOST_EVIDENCE
   "Build the Host-only installed Product graph evidence seam" OFF)
-set(SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE product_packet_graph.c)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ProductSources.cmake")
+
+# Keep the audit and add_vpp_plugin on the same platform-specific source list.
+set(product_plugin_units
+    ${PRODUCT_PACKET_SOURCES}
+    ${PRODUCT_CT_SOURCES}
+    ${PRODUCT_POLICY_SOURCES}
+    ${PRODUCT_DOMAIN_SOURCES}
+    ${PRODUCT_RECOGNITION_SOURCES}
+    ${PRODUCT_DNS_CORE_SOURCES}
+    ${PRODUCT_GRAPH_SOURCES}
+    ${PRODUCT_FLOW_RUNTIME_SOURCES}
+    ${PRODUCT_CONFIG_RUNTIME_SOURCES}
+    ${PRODUCT_DNS_RUNTIME_SOURCES}
+    ${PRODUCT_OBSERVATION_RUNTIME_SOURCES}
+    ${PRODUCT_TOPOLOGY_SOURCES}
+    ${PRODUCT_ROOT_ADAPTER_SOURCES}
+    ${PRODUCT_VPN_ADAPTER_SOURCES}
+    ${PRODUCT_LINUX_ADAPTER_SOURCES}
+    ${PRODUCT_CRYPTO_SOURCES}
+    ${PRODUCT_LPI_SOURCES}
+    ${PRODUCT_RESOLVER_SOURCES}
+    ${PRODUCT_MEMORY_SOURCES}
+    ${PRODUCT_STORAGE_SOURCES}
+    ${PRODUCT_BRIDGE_SOURCES}
+    ${PRODUCT_TRANSPORT_SOURCE}
+    ${PRODUCT_VPP_SOURCES})
+# Linux network discovery is host-only. Android shares the other kernel bindings.
+if(ANDROID)
+  list(REMOVE_ITEM product_plugin_units "${PRODUCT_LINUX_NETWORK_SOURCE}")
+endif()
+
 if(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
   if(ANDROID)
     message(FATAL_ERROR
@@ -249,72 +280,32 @@ if(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
     "Legacy Host-only evidence is unavailable on the current VPP pin (removed reassembly interfaces). "
     "Use SAKAMOTO_PRODUCT_HOST_EVIDENCE=OFF for the Product mainline.")
 else()
-  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/product_packet_graph.c"
-    SAKAMOTO_PRODUCT_PACKET_GRAPH_TEXT)
-  foreach(host_evidence_token IN ITEMS
-      "s174-valid-dual-stack-v1"
-      "product packet-graph run-fixture")
-    string(FIND "${SAKAMOTO_PRODUCT_PACKET_GRAPH_TEXT}"
-      "${host_evidence_token}" host_evidence_offset)
-    if(NOT host_evidence_offset EQUAL -1)
-      message(FATAL_ERROR
-        "Android/default Product source closure contains Host evidence: ${host_evidence_token}")
-    endif()
+  # Textual inputs are audited, never promoted to translation units.
+  file(GLOB_RECURSE product_plugin_includes CONFIGURE_DEPENDS "${PRODUCT_ROOT}/*.inc")
+  list(APPEND product_plugin_includes "${PRODUCT_ROOT}/../../third_party/rax/rax.c")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${product_plugin_units} ${product_plugin_includes})
+  foreach(source IN LISTS product_plugin_units product_plugin_includes)
+    file(READ "${source}" product_source_text)
+    foreach(host_evidence_token IN ITEMS
+        "s174-valid-dual-stack-v1"
+        "product packet-graph run-fixture"
+        "product_ipv4_fixture ("
+        "product_packet_graph_policy_fixture_cli ("
+        "product_packet_graph_disable_cli (")
+      string(FIND "${product_source_text}" "${host_evidence_token}" host_evidence_offset)
+      if(NOT host_evidence_offset EQUAL -1)
+        message(FATAL_ERROR
+          "Android/default Product source closure contains Host evidence: ${source}: ${host_evidence_token}")
+      endif()
+    endforeach()
   endforeach()
-endif()
-
-set(SAKAMOTO_PRODUCT_LINUX_NETWORK_SOURCE)
-if(NOT ANDROID)
-  set(SAKAMOTO_PRODUCT_LINUX_NETWORK_SOURCE product_linux_network.c)
+  unset(product_source_text)
 endif()
 
 add_vpp_plugin(product_core
   SOURCES
-    product_core_plugin.c
-    product_packet.c
-    product_fragment.c
-    product_l4_policy.c
-    product_dns.c
-    product_dns_tcp.c
-    product_dns_proxy.c
-    product_dns_tls.c
-    product_dns_bootstrap.c
-    product_dns_http.c
-    product_dns_assoc.c
-    product_root_dns_io.c
-    product_root_dns_tcp_io.c
-    product_rule_config.c
-    product_domains.c
-    product_domains_memory.c
-    product_domains_rax.c
-    product_flow_entry.c
-    product_flow_lpi.c
-    product_flow_sni.c
-    product_flow_http.c
-    product_http_target.c
-    product_socks_target.c
-    product_flow_quic.c
-    product_flow_dtls.c
-    product_flow_end.c
-    product_runtime_topology.c
-    product_flow_expiry.c
-    product_flow_fast_aging_hook.c
-    product_observation.c
-    product_blocked_observation.c
-    ../native/product_observation_transport.c
-    product_flow_udp.c
-    product_flow_icmp.c
-    product_flow_tcp.c
-    product_root_nfqueue_adapter.c
-    product_vpn_tun_mode.c
-    product_vpn_tun_adapter.c
-    product_vpn_uid_resolver.c
-    product_vpn_flow_stack_hev.c
-    product_vpn_flow_stack.c
-    product_vpn_socket_broker.c
-    product_network_snapshot.c
-    ${SAKAMOTO_PRODUCT_LINUX_NETWORK_SOURCE}
-    ${SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE}
+    ${product_plugin_units}
   API_FILES
     product_core.api
   VAT_AUTO_TEST
@@ -322,22 +313,11 @@ add_vpp_plugin(product_core
   COMPONENT
     vpp-plugin-core
 )
-set_property(SOURCE
-  "${SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE}"
-  product_flow_end.c
-  product_flow_expiry.c
-  product_flow_fast_aging_hook.c
-  product_blocked_observation.c
-  product_root_nfqueue_adapter.c
-  product_vpn_tun_mode.c
-  product_vpn_tun_adapter.c
-  product_vpn_flow_stack.c
-  product_vpn_socket_broker.c
+set_property(SOURCE ${PRODUCT_FAULT_CONTROLLED_SOURCES}
   APPEND PROPERTY COMPILE_DEFINITIONS
     SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=$<BOOL:${SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS}>)
 target_include_directories(product_core_plugin PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+  ${PRODUCT_INCLUDE_DIRS})
 target_compile_definitions(product_core_plugin PRIVATE
   SAKAMOTO_PRODUCT_VPP_REVISION="${SAKAMOTO_PRODUCT_VPP_REVISION}"
   PRODUCT_DOMAINS_VPP_HEAP=1

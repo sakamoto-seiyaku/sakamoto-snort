@@ -3,10 +3,10 @@
 #ifndef SAKAMOTO_PRODUCT_PACKET_GRAPH_H
 #define SAKAMOTO_PRODUCT_PACKET_GRAPH_H
 
-#include "product_packet.h"
-#include "product_packet_completion.h"
-#include "product_l4_policy.h"
-#include "product_domains.h"
+#include "../core/packet/product_packet.h"
+#include "../bridge/product_packet_completion.h"
+#include "../core/policy/product_l4_policy.h"
+#include "../core/domain/product_domains.h"
 #include "sakamoto_product_rule_config.h"
 
 #include <stdint.h>

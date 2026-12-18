@@ -8,6 +8,15 @@
  */
 
 #include "product_packet.h"
+#include "product_packet_projection.h"
+#include "product_match_evidence.h"
+#include "product_batch_validate.h"
+#include "product_dns_context.h"
+#include "product_dns_bridge.h"
+#include "product_proxy_select.h"
+#include "product_flow_identity.h"
+#include "product_ct_policy.h"
+
 #include "product_packet_graph.h"
 #include "product_packet_batch.h"
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -2787,7 +2796,7 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
     }
   clib_atomic_store_rel_n (&graph->enabled, 1);
   clib_atomic_store_rel_n (&graph->accepting, 1);
-  product_root_dns_adapter_changed ();
+  product_dns_bridge_changed ();
   return 1;
 }
 
@@ -3053,68 +3062,6 @@ product_packet_graph_flow_status (product_packet_graph_flow_status_t *status)
   product_packet_graph_policy_writer_unlock (graph);
 }
 
-static void
-product_packet_graph_l4_direction_from_platform (
-  const product_platform_packet_facts_t *platform, u8 *direction, u8 *direction_known)
-{
-  if (direction == 0 || direction_known == 0)
-    return;
-
-  *direction = PRODUCT_L4_POLICY_DIRECTION_ANY;
-  *direction_known = 0;
-  if (platform == 0)
-    return;
-
-  /* Direction and provenance are distinct typed platform facts. */
-  if (platform->direction == PRODUCT_L4_POLICY_DIRECTION_INPUT
-      || platform->direction == PRODUCT_L4_POLICY_DIRECTION_OUTPUT)
-    {
-      *direction = (u8) platform->direction;
-      *direction_known = 1;
-    }
-}
-
-static_always_inline void
-product_packet_graph_l4_packet_projection (
-  const product_packet_lease_t *lease, product_l4_policy_packet_t *packet)
-{
-  const product_packet_facts_t *facts = &lease->facts;
-  u64 network_context = lease->platform.network_context_id;
-
-  clib_memset (packet, 0, sizeof (*packet));
-  packet->uid = lease->platform.uid;
-  packet->uid_known = !!(lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN);
-  packet->network_context_known = !!(lease->platform.availability & PRODUCT_PLATFORM_CONTEXT_KNOWN);
-  packet->network_context_id = (u32) network_context;
-  /* Linux ifindex is independent of direction and provenance. */
-  packet->ifindex = lease->platform.linux_ifindex;
-  packet->ifindex_known = !!(lease->platform.availability & PRODUCT_PLATFORM_IFINDEX_KNOWN);
-  packet->family = facts->ip_family;
-  packet->protocol = facts->protocol;
-  product_packet_graph_l4_direction_from_platform (
-    &lease->platform, &packet->direction, &packet->direction_known);
-  packet->source_port = facts->source_port;
-  packet->destination_port = facts->destination_port;
-  /* L4 availability controls only port predicates in the matcher. */
-  packet->ports_available = facts->l4_status == PRODUCT_PACKET_L4_COMPLETE
-    && (facts->protocol == PRODUCT_L4_POLICY_PROTOCOL_TCP
-        || facts->protocol == PRODUCT_L4_POLICY_PROTOCOL_UDP);
-
-  if (facts->ip_family == PRODUCT_L4_POLICY_FAMILY_IPV4)
-    {
-      /* PacketFacts stores IPv4 at [12..15]; the matcher is [0..3]. */
-      clib_memcpy_fast (packet->source_address, facts->source_address + 12, 4);
-      clib_memcpy_fast (packet->destination_address,
-                        facts->destination_address + 12, 4);
-    }
-  else if (facts->ip_family == PRODUCT_L4_POLICY_FAMILY_IPV6)
-    {
-      clib_memcpy_fast (packet->source_address, facts->source_address, 16);
-      clib_memcpy_fast (packet->destination_address,
-                        facts->destination_address, 16);
-    }
-}
-
 static const char *
 product_packet_graph_flow_failure (product_packet_lease_t *lease, u16 worker,
                                    product_flow_entry_status_t status)
@@ -3374,141 +3321,6 @@ enum
   PRODUCT_PACKET_GRAPH_L4_MATCH_ASSOCIATION_UNRELATED,
 };
 
-#define PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_OFFSET \
-  UINT64_C (14695981039346656037)
-#define PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_PRIME UINT64_C (1099511628211)
-
-static u64
-product_packet_graph_l4_evidence_hash_byte (u64 hash, u8 value)
-{
-  return (hash ^ value) * PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_PRIME;
-}
-
-static u64
-product_packet_graph_l4_evidence_hash_u16 (u64 hash, u16 value)
-{
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 8);
-  return product_packet_graph_l4_evidence_hash_byte (hash, (u8) value);
-}
-
-static u64
-product_packet_graph_l4_evidence_hash_u32 (u64 hash, u32 value)
-{
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 24);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 16);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 8);
-  return product_packet_graph_l4_evidence_hash_byte (hash, (u8) value);
-}
-
-static u64
-product_packet_graph_l4_evidence_hash_u64 (u64 hash, u64 value)
-{
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 56);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 48);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 40);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 32);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 24);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 16);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, value >> 8);
-  return product_packet_graph_l4_evidence_hash_byte (hash, (u8) value);
-}
-
-static u64
-product_packet_graph_l4_evidence_hash_bytes (u64 hash, const u8 *value,
-                                             u32 length)
-{
-  u32 index;
-
-  for (index = 0; index < length; index++)
-    hash = product_packet_graph_l4_evidence_hash_byte (hash, value[index]);
-  return hash;
-}
-
-static u64
-product_packet_graph_l4_match_policy_key (u64 generation, u64 revision,
-                                          u64 snapshot_hash)
-{
-  u64 hash = PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_OFFSET;
-
-  hash = product_packet_graph_l4_evidence_hash_u64 (hash, generation);
-  hash = product_packet_graph_l4_evidence_hash_u64 (hash, revision);
-  hash = product_packet_graph_l4_evidence_hash_u64 (hash, snapshot_hash);
-  /* Zero is the invalid/empty commit marker. */
-  return hash == 0 ? 1 : hash;
-}
-
-static_always_inline u64
-product_packet_graph_l4_match_evidence_prefix (
-  const product_l4_policy_packet_t *packet, u64 policy_key)
-{
-  u64 hash = PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_OFFSET;
-
-  hash = product_packet_graph_l4_evidence_hash_u64 (hash, policy_key);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, packet->family);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, packet->protocol);
-  hash = product_packet_graph_l4_evidence_hash_bytes (
-    hash, packet->source_address, sizeof (packet->source_address));
-  hash = product_packet_graph_l4_evidence_hash_bytes (
-    hash, packet->destination_address, sizeof (packet->destination_address));
-  return hash;
-}
-
-static_always_inline u64
-product_packet_graph_l4_match_evidence_suffix (
-  const product_l4_policy_packet_t *packet, u64 hash)
-{
-  hash = product_packet_graph_l4_evidence_hash_u32 (hash, packet->uid);
-  hash = product_packet_graph_l4_evidence_hash_u32 (
-    hash, packet->network_context_id);
-  hash = product_packet_graph_l4_evidence_hash_u32 (hash, packet->ifindex);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, packet->direction);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash,
-                                                     packet->uid_known);
-  hash = product_packet_graph_l4_evidence_hash_byte (
-    hash, packet->network_context_known);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash, packet->ifindex_known);
-  hash = product_packet_graph_l4_evidence_hash_byte (hash,
-                                                     packet->direction_known);
-  return hash == 0 ? 1 : hash;
-}
-
-static u64
-product_packet_graph_l4_match_evidence_key (
-  const product_packet_lease_t *lease, u64 generation, u64 revision,
-  u64 snapshot_hash, int include_destination_port)
-{
-  product_l4_policy_packet_t packet;
-  u64 hash;
-
-  product_packet_graph_l4_packet_projection (lease, &packet);
-  hash = product_packet_graph_l4_match_evidence_prefix (
-    &packet, product_packet_graph_l4_match_policy_key (generation, revision,
-                                                        snapshot_hash));
-  if (include_destination_port)
-    hash = product_packet_graph_l4_evidence_hash_u16 (
-      hash, packet.destination_port);
-  return product_packet_graph_l4_match_evidence_suffix (&packet, hash);
-}
-
-static void
-product_packet_graph_l4_match_evidence_keys (
-  const product_packet_lease_t *lease, u64 policy_key,
-  u64 *probe_key, u64 *subject_key)
-{
-  product_l4_policy_packet_t packet;
-  u64 prefix;
-
-  /* The two identities differ only by destination-port bytes before the
-   * subject suffix. Reuse this record's projection and uncommitted prefix;
-   * retain the exact byte order and final zero-marker normalization. */
-  product_packet_graph_l4_packet_projection (lease, &packet);
-  prefix = product_packet_graph_l4_match_evidence_prefix (&packet, policy_key);
-  *probe_key = product_packet_graph_l4_match_evidence_suffix (
-    &packet, product_packet_graph_l4_evidence_hash_u16 (
-      prefix, packet.destination_port));
-  *subject_key = product_packet_graph_l4_match_evidence_suffix (&packet, prefix);
-}
-
 static void
 product_packet_graph_l4_match_association_remember (
   product_packet_graph_main_t *graph, u64 policy_key,
@@ -3572,10 +3384,7 @@ product_packet_graph_l4_view_evaluate (
   packet.domain_lists = snapshot->domain_lists;
   packet.domain_source = snapshot->domain_source;
   packet.domain_available = snapshot->domain_available;
-  packet.ct_state = snapshot->ct.state;
-  packet.ct_state_known = snapshot->ct.state != PRODUCT_CT_UNKNOWN;
-  packet.flow_direction = snapshot->ct.direction;
-  packet.flow_direction_known = snapshot->ct.direction != PRODUCT_FLOW_DIRECTION_UNKNOWN;
+  product_ct_policy_project (&packet, snapshot->ct);
   if (snapshot->bank->generation != graph->generation)
     {
       product_l4_policy_init (&empty_view);
@@ -3637,7 +3446,7 @@ product_packet_graph_record_l4_view_match (
   u64 generation, u64 revision, u64 snapshot_hash,
   const product_l4_policy_match_result_t *match)
 {
-  u64 policy_key, probe_key, subject_key;
+  uint64_t policy_key, probe_key, subject_key;
   u32 verdict;
 
   if (graph == 0 || lease == 0 || match == 0)
@@ -4011,7 +3820,7 @@ product_packet_graph_publish_rule_snapshot (
       (unsigned long long) publish_begin_ns, (unsigned long long) product_packet_event_clock_ns ());
 #endif
   product_packet_graph_policy_writer_unlock (graph);
-  product_root_dns_adapter_changed ();
+  product_dns_bridge_changed ();
   return PRODUCT_PACKET_OK;
 }
 
@@ -4292,38 +4101,22 @@ product_packet_graph_dns_prepare (
   *observed = 0;
   /* Only original outbound packets enter query policy. Flow-stack responses
    * keep their return lineage; neither Adapter replaces the resolver. */
-  if ((lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
-       lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_VPN_TUN) ||
-      lease->platform.direction != PRODUCT_PACKET_DIRECTION_OUTPUT ||
-      lease->facts.protocol != 17 || lease->facts.destination_port != 53 ||
-      lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE)
-    return PRODUCT_PACKET_OK;
-  product_dns_context_t context = {
-    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
-    .domains = snapshot->bank->generation == product_packet_graph_main.generation
-      ? snapshot->bank->domains : NULL,
-    .caller = (lease->platform.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE)
-      ? PRODUCT_DNS_CALLER_PLATFORM_APP : PRODUCT_DNS_CALLER_UNKNOWN,
-  };
-  product_packet_graph_l4_packet_projection (lease, &context.packet);
+  if (!product_dns_query_eligible (lease)) return PRODUCT_PACKET_OK;
+  product_dns_context_t context;
+  product_dns_project_context (&context, lease, snapshot->bank->domains,
+    snapshot->bank->generation == product_packet_graph_main.generation, 1);
   vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
-  u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
-  u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
-    ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
-  if (offset <= buffer->current_length && length <= buffer->current_length - offset)
-    product_dns_inspect_query ((const u8 *) vlib_buffer_get_current (buffer) + offset,
-      length, &context, query);
-  else
+  product_dns_payload_t payload = product_dns_payload_span (
+    &lease->facts, vlib_buffer_get_current (buffer), buffer->current_length);
+  product_dns_inspect_query (payload.wire, payload.length, &context, query);
+  product_dns_snapshot_t fields;
+  *observed = product_dns_query_snapshot (payload, query, &fields);
+  if (*observed)
     {
-      product_dns_inspect_query (NULL, 0, &context, query);
-      query->coverage = PRODUCT_DNS_COPY_GAP;
-      query->packet.domain_source = PRODUCT_POLICY_DOMAIN_DNS_QNAME;
+      snapshot->domain_source = fields.domain_source;
+      snapshot->domain_available = fields.domain_available;
+      snapshot->domain_lists = fields.domain_lists;
     }
-  if (query->coverage == PRODUCT_DNS_NOT_QUERY) return PRODUCT_PACKET_OK;
-  *observed = 1;
-  snapshot->domain_source = query->packet.domain_source;
-  snapshot->domain_available = query->packet.domain_available;
-  snapshot->domain_lists = query->packet.domain_lists;
   return PRODUCT_PACKET_OK;
 }
 
@@ -4353,38 +4146,26 @@ product_packet_graph_dns_response_prepare (
   product_policy_snapshot_t *snapshot, product_dns_response_t *response, int *observed)
 {
   *observed = 0;
-  if (product_root_dns_vpn_return_known (vm, buffer_index)) return;
-  if ((lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
-       lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN) ||
-      lease->platform.direction != PRODUCT_PACKET_DIRECTION_INPUT ||
-      lease->facts.protocol != 17 || lease->facts.source_port != 53 ||
-      lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE) return;
-  product_dns_context_t context = {
-    .domains_available = snapshot->bank->generation == product_packet_graph_main.generation,
-    .domains = snapshot->bank->generation == product_packet_graph_main.generation
-      ? snapshot->bank->domains : NULL,
-  };
-  product_packet_graph_l4_packet_projection (lease, &context.packet);
+  if (product_dns_bridge_vpn_return_known (vm, buffer_index)) return;
+  if (!product_dns_response_eligible (lease)) return;
+  product_dns_context_t context;
+  product_dns_project_context (&context, lease, snapshot->bank->domains,
+    snapshot->bank->generation == product_packet_graph_main.generation, 0);
   product_dns_identity_t identity = product_packet_graph_dns_identity (vm, lease);
   vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
-  u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
-  u32 length = lease->facts.transport_length >= lease->facts.l4_header_length
-    ? lease->facts.transport_length - lease->facts.l4_header_length : 0;
+  product_dns_payload_t payload = product_dns_payload_span (
+    &lease->facts, vlib_buffer_get_current (buffer), buffer->current_length);
   product_dns_owner_t *owner = &product_packet_graph_main.dns_requests[vlib_get_worker_index (vm->thread_index)];
-  if (offset <= buffer->current_length && length <= buffer->current_length - offset)
-    product_dns_inspect_response ((const u8 *) vlib_buffer_get_current (buffer) + offset,
-      length, &context, &identity, owner, response);
-  else
+  product_dns_inspect_response (payload.wire, payload.length, &context, &identity, owner, response);
+  product_dns_snapshot_t fields;
+  *observed = product_dns_response_snapshot (payload, response, &fields);
+  if (*observed)
     {
-      product_dns_inspect_response (NULL, 0, &context, &identity, owner, response);
-      response->question.coverage = PRODUCT_DNS_COPY_GAP;
+      snapshot->domain_source = fields.domain_source;
+      snapshot->domain_available = fields.domain_available;
+      snapshot->domain_lists = fields.domain_lists;
+      snapshot->dns_response = fields.dns_response;
     }
-  if (response->question.coverage == PRODUCT_DNS_NOT_QUERY) return;
-  *observed = 1;
-  snapshot->domain_source = PRODUCT_POLICY_DOMAIN_DNS_QNAME;
-  snapshot->domain_available = 0;
-  snapshot->domain_lists = 0;
-  snapshot->dns_response = response;
 }
 
 void product_packet_graph_dns_request_transport (vlib_main_t *vm, uint64_t generation,
@@ -4544,7 +4325,7 @@ typedef struct {
   int complete, flow_observed, pending_valid;
 } product_dns_tcp_graph_t;
 
-#include "product_root_dns_adapter.inc"
+#include "product_dns_owner.inc"
 
 static int
 product_packet_graph_dns_tcp_flow_facts (void *opaque, product_l4_policy_packet_t *packet,
@@ -4773,26 +4554,17 @@ product_packet_graph_http_batch (
   const product_flow_entry_t *entry, product_l4_policy_match_result_t *chosen, int *refused,
   const product_http_request_t **refused_target)
 {
-  static const product_http_request_t unknown;   /* no target: domain unavailable */
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   const product_http_flow_t *http = &entry->http;
   const product_http_request_t *targets[PRODUCT_HTTP_PENDING + 1];
-  unsigned count = 0;
-  if (http->has_denied) targets[count++] = &http->denied;
-  for (unsigned i = 0; i < http->pending_count; ++i) targets[count++] = &http->pending[i];
-  if (!count)
-    {
-      if (http->unavailable) targets[count++] = &unknown;
-      else if (http->has_current) targets[count++] = &http->current;
-    }
+  unsigned count = product_proxy_targets (http, targets);
   if (!count) return 0;
   for (unsigned i = 0; i < count; ++i)
     {
       const product_http_request_t *target = targets[i];
       product_l4_policy_match_result_t result;
-      int named = target->kind == PRODUCT_HTTP_TARGET_NAME;
-      snapshot->domain_source = entry->http_mode == PRODUCT_HTTP_SOCKS
-        ? PRODUCT_POLICY_DOMAIN_SOCKS_TARGET : PRODUCT_POLICY_DOMAIN_HTTP_TARGET;
+      int named = target && target->kind == PRODUCT_HTTP_TARGET_NAME;
+      snapshot->domain_source = product_proxy_domain_source (entry->http_mode);
       snapshot->domain_available = named;
       snapshot->domain_lists = named ? product_domains_match (snapshot->bank->domains,
         (const uint8_t *) target->name, target->name_length) : 0;
@@ -4801,7 +4573,7 @@ product_packet_graph_http_batch (
       *chosen = result;
       if (result.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH
           && result.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
-        { *refused = 1; *refused_target = target == &unknown ? NULL : target; return 1; }
+        { *refused = 1; *refused_target = target; return 1; }
     }
   return 1;
 }
@@ -4865,13 +4637,7 @@ static int
 product_packet_graph_hydrate_root_orphan_tcp_uid (
   vlib_main_t *vm, product_packet_lease_t *lease, u64 generation)
 {
-  if (lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
-      || lease->platform.direction != PRODUCT_PACKET_DIRECTION_OUTPUT
-      || lease->facts.protocol != PRODUCT_L4_POLICY_PROTOCOL_TCP
-      || (lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
-      || (lease->facts.tcp_flags & 2)
-      || !lease->policy_owner_ready
-      || lease->terminal_intent != PRODUCT_PACKET_INTENT_NONE
+  if (!product_flow_identity_candidate (lease)
       || vm->thread_index == 0
       || vm->thread_index > product_packet_graph_worker_count ())
     return 0;
@@ -4882,10 +4648,8 @@ product_packet_graph_hydrate_root_orphan_tcp_uid (
   u64 now_us = (u64) (vlib_time_now (vm) * 1000000.0);
   const product_flow_entry_t *entry = product_flow_entry_current (
     pool, &lease->assignment, generation, now_us, NULL);
-  if (!entry || !entry->in_use || !entry->linked
-      || entry->uid == PRODUCT_FLOW_ENTRY_UID_UNKNOWN
-      || entry->policy_generation != generation
-      || lease->assignment.source_is_a != entry->origin_is_endpoint_a)
+  if (!entry || !product_flow_identity_valid (lease, generation, entry->in_use, entry->linked,
+        entry->uid, entry->policy_generation, entry->origin_is_endpoint_a))
     return 0;
   lease->platform.uid = entry->uid;
   lease->platform.availability |= PRODUCT_PLATFORM_UID_KNOWN;

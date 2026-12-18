@@ -8,14 +8,18 @@ get_filename_component(SAKAMOTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUT
 # Frozen source identities remain immutable. The compiler uses stable owned
 # paths, updating only changed files so glue edits reuse upstream objects.
 file(GLOB_RECURSE HEV_FORK_INPUTS CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/upstream/*"
   "${CMAKE_CURRENT_SOURCE_DIR}/product/*"
   "${CMAKE_CURRENT_SOURCE_DIR}/patches/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   ${HEV_FORK_INPUTS} "${CMAKE_CURRENT_SOURCE_DIR}/upstream-manifest.json"
+  "${CMAKE_CURRENT_SOURCE_DIR}/stage-hev.py"
+  "${CMAKE_CURRENT_BINARY_DIR}/compile-inputs/compile-source.json"
+  "${SAKAMOTO_ROOT}/tools/product/hev-notices.py"
   "${SAKAMOTO_ROOT}/tools/product/stage-hev.py"
   "${SAKAMOTO_ROOT}/tools/product/vendor-hev.py")
 execute_process(
-  COMMAND "${Python3_EXECUTABLE}" "${SAKAMOTO_ROOT}/tools/product/stage-hev.py"
+  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/stage-hev.py"
           --output-root "${CMAKE_CURRENT_BINARY_DIR}/staged"
           --compile-root "${CMAKE_CURRENT_BINARY_DIR}/compile-inputs"
   OUTPUT_VARIABLE HEV_SOURCE OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -23,7 +27,7 @@ execute_process(
 if(NOT HEV_STAGE_RESULT EQUAL 0)
   message(FATAL_ERROR "The offline HEV source/patch manifest failed verification")
 endif()
-execute_process(COMMAND "${Python3_EXECUTABLE}" "${SAKAMOTO_ROOT}/tools/product/hev-notices.py"
+execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${SAKAMOTO_ROOT}/tools/product/hev-notices.py"
   --output "${CMAKE_CURRENT_BINARY_DIR}/hev-notices.txt" RESULT_VARIABLE HEV_NOTICE_RESULT)
 if(NOT HEV_NOTICE_RESULT EQUAL 0)
   message(FATAL_ERROR "Pinned HEV dependency notice packaging failed")
@@ -158,6 +162,7 @@ target_compile_options(sakamoto_hev_owner PRIVATE -Wall -Wextra -Werror
 
 option(SAKAMOTO_HEV_TESTS "Build standalone real-dependency seam tests" OFF)
 if(SAKAMOTO_HEV_TESTS)
+  include("${SAKAMOTO_ROOT}/src/product/cmake/ProductSources.cmake")
   enable_testing()
   add_executable(sakamoto-hev-owner-underlay-test "${SAKAMOTO_ROOT}/tests/host/hev_owner_underlay_test.c")
   target_link_libraries(sakamoto-hev-owner-underlay-test PRIVATE sakamoto_hev_owner)
@@ -218,18 +223,18 @@ if(SAKAMOTO_HEV_TESTS)
     endforeach()
   endforeach()
   add_executable(sakamoto-product-socket-broker-test
-    "${SAKAMOTO_ROOT}/src/product/vpp/product_vpn_socket_broker.c"
+    ${PRODUCT_SOCKET_BROKER_SOURCE}
     "${SAKAMOTO_ROOT}/tests/host/product_vpn_socket_broker_test.c")
   target_include_directories(sakamoto-product-socket-broker-test PRIVATE
-    "${SAKAMOTO_ROOT}/src/product/vpp")
+    ${PRODUCT_INCLUDE_DIRS})
   target_compile_options(sakamoto-product-socket-broker-test PRIVATE -Wall -Wextra -Werror)
   add_test(NAME sakamoto-product-socket-broker-test COMMAND sakamoto-product-socket-broker-test)
   set_tests_properties(sakamoto-product-socket-broker-test PROPERTIES TIMEOUT 5)
   add_executable(sakamoto-product-flow-stack-test
-    "${SAKAMOTO_ROOT}/src/product/vpp/product_vpn_flow_stack_hev.c"
+    ${PRODUCT_HEV_FLOW_SOURCE}
     "${SAKAMOTO_ROOT}/tests/host/product_vpn_flow_stack_test.c")
   target_include_directories(sakamoto-product-flow-stack-test PRIVATE
-    "${SAKAMOTO_ROOT}/src/product/vpp")
+    ${PRODUCT_INCLUDE_DIRS})
   target_link_libraries(sakamoto-product-flow-stack-test PRIVATE sakamoto_hev_owner)
   target_link_options(sakamoto-product-flow-stack-test PRIVATE -Wl,--gc-sections)
   target_compile_options(sakamoto-product-flow-stack-test PRIVATE -Wall -Wextra -Werror)
