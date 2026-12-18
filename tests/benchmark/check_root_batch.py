@@ -185,8 +185,10 @@ with tempfile.TemporaryDirectory() as directory:
     reject(lambda: collector.rule_source(SourceDevice(), {**source_manifest, "rules_revision": 10}, output, "revision"), "count/revision")
     reject(lambda: collector.rule_source(SourceDevice(), {**source_manifest, "applicable_rule_versions": [65538]}, output, "wrong"), "absent")
     # Check the current C wire layout, including the second row's identity.
-    encoder = (collector.quick.ROOT / "src/product/vpp/product_rule_config.c").read_text()
-    fields = re.findall(r"F\((\w+)\)", encoder.split("#define RULE_FIELDS(F)", 1)[1].split("static size_t encode", 1)[0])
+    encoder = (collector.quick.ROOT / "src/product/runtime/config/product_rule_config.c").read_text()
+    macro, boundary, _ = encoder.split("#define RULE_FIELDS(F)", 1)[1].partition("size_t product_config_encode(")
+    assert boundary, "missing product_config_encode after RULE_FIELDS"
+    fields = re.findall(r"F\((\w+)\)", macro)
     assert len(fields) == 16
     stride = 2 * 8 + len(fields) * 4 + 2 * 16 + 4 + 64
     assert stride == 180

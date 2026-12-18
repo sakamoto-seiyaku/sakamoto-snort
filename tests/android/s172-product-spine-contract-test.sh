@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 build_script="$repo_root/app/android-runtime/scripts/build-debug-apk.sh"
+build_scripts=("$build_script" "$repo_root/app/android-runtime/scripts/lib/"*.sh)
 product_stage="${SAKAMOTO_S172_PRODUCT_STAGE_DIR:-/tmp/sakamoto-172-product-stage}"
 android_jar="${SAKAMOTO_S172_ANDROID_JAR:-/home/js/android/lineage/prebuilts/sdk/36/public/android.jar}"
 aapt2="${SAKAMOTO_S172_AAPT2:-/home/js/android/lineage/prebuilts/sdk/tools/linux/bin/aapt2}"
@@ -25,25 +26,32 @@ test -f "$apksigner_jar"
 test -f "$debug_key"
 test -f "$debug_cert"
 test -x "$llvm_readelf"
-grep -Fq -- '--apk-only' "$build_script"
-grep -Fq 'SAKAMOTO_ANDROID_APK_OUTPUT_DIR' "$build_script"
-grep -Fq 'debug) apk_variant=debug; test_fault_hooks=ON ;;' "$build_script"
-grep -Fq 'apk_output_path="$apk_output_dir/sakamoto-runtime-$apk_variant.apk"' "$build_script"
-grep -Fq 'mv -fT -- "$signed_apk" "$apk_output_path"' "$build_script"
-if grep -Fq 'mv -f -- "$signed_apk" "$apk_output_path"' "$build_script"; then
+grep -Fq -- '--apk-only' "${build_scripts[@]}"
+grep -Fq 'SAKAMOTO_ANDROID_APK_OUTPUT_DIR' "${build_scripts[@]}"
+grep -Fq 'debug) apk_variant=debug; test_fault_hooks=ON ;;' "${build_scripts[@]}"
+# Match literal builder source, not variables from this test.
+# shellcheck disable=SC2016
+grep -Fq 'apk_output_path="$apk_output_dir/sakamoto-runtime-$apk_variant.apk"' "${build_scripts[@]}"
+# shellcheck disable=SC2016
+grep -Fq 'mv -fT -- "$signed_apk" "$apk_output_path"' "${build_scripts[@]}"
+# shellcheck disable=SC2016
+if grep -Fq 'mv -f -- "$signed_apk" "$apk_output_path"' "${build_scripts[@]}"; then
   echo "APK publication permits target-directory nesting" >&2
   exit 1
 fi
-grep -Fq 'zipalign' "$build_script"
-grep -Fq 'apksigner_jar' "$build_script"
-grep -Fq 'libproduct_core_plugin.so' "$build_script"
-grep -Fq 'payload_lib' "$build_script"
-grep -Fq '"$plugin_name"; do' "$build_script"
-if grep -Fq 'payload_assets/$plugin_name' "$build_script"; then
+grep -Fq 'zipalign' "${build_scripts[@]}"
+grep -Fq 'apksigner_jar' "${build_scripts[@]}"
+grep -Fq 'libproduct_core_plugin.so' "${build_scripts[@]}"
+grep -Fq 'payload_lib' "${build_scripts[@]}"
+# shellcheck disable=SC2016
+grep -Fq '"$plugin_name"; do' "${build_scripts[@]}"
+# shellcheck disable=SC2016
+if grep -Fq 'payload_assets/$plugin_name' "${build_scripts[@]}"; then
   echo "APK builder still packages the product plugin as an asset" >&2
   exit 1
 fi
-if grep -Fq 'rm -rf -- "$apk_output_dir"' "$build_script"; then
+# shellcheck disable=SC2016
+if grep -Fq 'rm -rf -- "$apk_output_dir"' "${build_scripts[@]}"; then
   echo "apk-only removes the caller's APK output directory" >&2
   exit 1
 fi
@@ -134,9 +142,10 @@ unzip -p "$apk" lib/arm64-v8a/libproduct_core_plugin.so >"$work_dir/plugin.so"
 unzip -p "$apk" assets/product-stage.properties >"$work_dir/product-stage.properties"
 cmp "$product_stage/lib/arm64-v8a/libproduct_core_plugin.so" "$work_dir/plugin.so"
 cmp "$product_stage/product-stage.properties" "$work_dir/product-stage.properties"
-plugin_header="$($llvm_readelf -h "$work_dir/plugin.so")"
+plugin_header="$("$llvm_readelf" -h "$work_dir/plugin.so")"
 grep -Fq 'AArch64' <<<"$plugin_header"
 for library in \
+  libnsh.so \
   libvpp_runtime.so \
   libsakamoto_product_core.so \
   libsakamoto_runtime_control.so \
@@ -162,7 +171,7 @@ while IFS= read -r entry; do
     lib/arm64-v8a/*.so) native_entry_count=$((native_entry_count + 1)) ;;
   esac
 done <<<"$apk_entries"
-test "$native_entry_count" -eq 12
+test "$native_entry_count" -eq 13
 
 tampered_stage="$work_dir/tampered-product-stage"
 cp -a -- "$product_stage" "$tampered_stage"
@@ -193,7 +202,7 @@ unpacked_dir="$work_dir/unpacked"
 mkdir -p "$unpacked_dir"
 unzip -q "$apk" 'lib/arm64-v8a/*.so' -d "$unpacked_dir"
 while IFS= read -r artifact; do
-  elf_header="$($llvm_readelf -h "$artifact")"
+  elf_header="$("$llvm_readelf" -h "$artifact")"
   grep -Fq 'AArch64' <<<"$elf_header"
 done < <(find "$unpacked_dir/lib/arm64-v8a" -type f -name '*.so' -print | sort)
 

@@ -1,0 +1,3 @@
+#ifndef SAKAMOTO_TEST_VNET_H
+#define SAKAMOTO_TEST_VNET_H
+#endif

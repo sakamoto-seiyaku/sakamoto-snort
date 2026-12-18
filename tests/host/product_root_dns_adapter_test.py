@@ -1,92 +1,138 @@
 #!/usr/bin/env python3
-"""Execute the full Product Root DNS Adapter with controlled VPP/I/O calls.
-
-No dependency build is created here. The caller supplies persistent Host
-libraries; the temporary files are only the one source-linked test executable.
-Real POSIX socket coverage lives in product_root_dns_io_test.c, and actual App
-receipt requires the Android acceptance run.
-"""
-from pathlib import Path
+"""Exercise the prebuilt Root DNS adapter with controlled VPP/I/O and optional record export."""
 import argparse
 import hashlib
 import json
-import os
-import re
+from pathlib import Path
 import shutil
 import subprocess
-import tempfile
+import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-GRAPH = (ROOT / 'src/product/vpp/product_packet_graph.c').read_text()
+sys.dont_write_bytecode = True
+from fixtures.graph.prebuilt import ROOT, linked_fixture, require_current
+
+CASES = (
+    "all", "routing", "coalescing", "cache", "cache-resource", "generation",
+    "crossover", "reverse-crossover", "vpn-return", "vpn-authority", "idle-health",
+    "tcp-proxy", "tcp-unknown", "vpn-tcp-off", "vpn-tcp-view", "shutdown-prefix", "tls-view",
+)
+
+# Keep the generator and compile edges separate: a relink cannot repair a
+# stale projection, and a regenerated projection still needs to be compiled.
+PROJECTION_INPUTS = (
+    "tests/host/fixture-build/safe_io.py",
+    "tests/host/fixture-build/graph/common.py", "tests/host/fixture-build/graph/registry.cmake",
+    "tests/host/fixture-build/graph/root_dns.py", "src/product/vpp/product_packet_graph.c",
+    "src/product/bridge/product_dns_bridge.h", "src/product/vpp/dns/product_dns_owner.inc",
+    "tests/host/product_root_dns_tls_view_test.inc",
+)
+ADAPTER_INPUTS = (
+    "tests/host/product_root_dns_adapter_test.c", "src/product/vpp/dns/product_dns_owner.inc",
+    "src/product/adapters/root/product_root_dns_admission.h", "src/product/bridge/product_dns_bridge.h",
+    "src/product/core/graph/product_packet_projection.c", "src/product/core/graph/product_packet_projection.h",
+    "src/product/core/graph/product_dns_context.c", "src/product/core/graph/product_dns_context.h",
+    "src/product/core/packet/product_packet.c", "src/product/core/packet/product_packet.h",
+    "src/product/core/ct/product_flow_udp.c", "src/product/core/ct/product_flow_tracker.h",
+)
+TLS_INPUTS = ("tests/host/product_root_dns_tls_view_test.inc", "src/product/adapters/root/product_root_dns_io.c")
 
 
-def function(name, result):
-    match = re.search(r'\n' + name + r'\s*\([^;]*?\n\{', GRAPH, re.S)
-    assert match, name
-    depth = 0
-    for token in re.finditer(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|[{}]', GRAPH[match.end()-1:], re.S):
-        if token.group() == '{':
-            depth += 1
-        elif token.group() == '}':
-            depth -= 1
-            if not depth:
-                return result + '\n' + GRAPH[match.start()+1:match.end()-1+token.end()] + '\n'
-    raise AssertionError(name)
+def adapter_inputs(case):
+    return ADAPTER_INPUTS + (TLS_INPUTS if case == "tls-view" else ())
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument('libraries', nargs='+')
-parser.add_argument('--records')
-parser.add_argument('--evidence',type=Path)
-parser.add_argument('--case', choices=('all', 'routing', 'coalescing', 'cache', 'cache-resource', 'generation', 'crossover', 'reverse-crossover', 'vpn-return', 'vpn-authority', 'idle-health', 'tcp-proxy', 'tcp-unknown', 'vpn-tcp-off', 'vpn-tcp-view', 'shutdown-prefix', 'tls-view'), default='all')
-args = parser.parse_args()
-cache = Path(args.libraries[1]).resolve().parent / 'CMakeCache.txt'
-batch = re.search(r'^SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT:BOOL=(ON|OFF)$', cache.read_text(), re.M)
-assert batch
-defines = ['-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1'] if batch[1] == 'ON' else []
-with tempfile.TemporaryDirectory(prefix='sakamoto-root-dns-adapter-') as tmp:
-    directory = Path(tmp)
-    (directory / 'vlib').mkdir()
-    (directory / 'vlib/vlib.h').write_text('/* Controlled VPP buffer dependency. */\n')
-    (directory / 'vlib/file.h').write_text('/* Controlled VPP file dependency. */\n')
-    (directory / 'root_dns_projection.inc').write_text(
-        function('product_packet_graph_l4_direction_from_platform', 'static void')
-        + function('product_packet_graph_l4_packet_projection', 'static void')
-        + function('product_packet_graph_dns_identity', 'static product_dns_identity_t')
-        + function('product_packet_graph_dns_response_prepare', 'static void'))
-    binary = directory / 'test'
-    real_io = args.case == 'tls-view'
-    extra_sources = [str(ROOT/'src/product/vpp/product_root_dns_io.c')] if real_io else []
-    extra_options = ['-DPRODUCT_ROOT_DNS_REAL_IO=1', '-DSAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1',
-                     '-Wl,--wrap=setsockopt'] if real_io else []
-    extra_libraries = [str(cache.parent/'third_party/mbedtls/libsakamoto_quic_crypto.a')] if real_io else []
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-        '-Wno-unused-function', '-Wno-unused-variable', *defines, *extra_options,
-        '-I'+str(directory), '-I'+str(ROOT/'src/product/vpp'), '-I'+str(ROOT/'src/product/include'),
-        str(ROOT/'tests/host/product_root_dns_adapter_test.c'),
-        str(ROOT/'src/product/vpp/product_packet.c'), str(ROOT/'src/product/vpp/product_flow_udp.c'),
-        *extra_sources, *args.libraries, *extra_libraries, '-Wl,--wrap=malloc', '-lm', '-o', str(binary)], check=True)
+def check_product_archives(archives):
+    dns, policy, domains, *_ = archives
+    product = ROOT / "src/product"
+
+    def units(*directories):
+        return [p for d in directories for p in (product / d).glob("*.c")]
+
+    require_current(dns, [product / "bridge/product_dns_bridge.c", product / "bridge/product_dns_bridge.h",
+                          product / "adapters/linux/product_dns_random.c",
+                          *units("core/dns", "runtime/dns", "adapters/resolver")])
+    require_current(policy, units("core/policy"))
+    require_current(domains, units("core/domain", "adapters/memory"))
+
+
+def _validated_fixture(binary, peer_name, variant, archives, batch, case):
+    peer = binary.with_name(peer_name)
+    build = binary.parent.parent
+    if peer.exists() and binary.samefile(peer):
+        raise SystemExit("Root DNS adapter and TLS fixtures must be distinct")
+    generated = build / "generated/graph" / f"root-dns-{variant}"
+    projection = generated / "root_dns_projection.inc"
+    require_current(projection, (ROOT / p for p in PROJECTION_INPUTS), generated_in=build)
+    require_current(binary, [projection, generated / "vlib/vlib.h", generated / "vlib/file.h",
+                             *(ROOT / p for p in adapter_inputs(case))])
+    check_product_archives(archives)
+    return binary, archives, batch, projection
+
+
+def standard_adapter_fixture(libraries, case="all"):
+    extra = ("third_party/mbedtls/libsakamoto_quic_crypto.a",)
+    binary, archives, batch = linked_fixture("sakamoto-root-dns-adapter-fixture", libraries, extra=extra)
+    return _validated_fixture(binary, "sakamoto-root-dns-tls-fixture", "adapter", archives, batch, case)
+
+
+def tls_adapter_fixture(libraries):
+    extra = ("third_party/mbedtls/libsakamoto_quic_crypto.a",)
+    binary, archives, batch = linked_fixture("sakamoto-root-dns-tls-fixture", libraries, extra=extra)
+    return _validated_fixture(binary, "sakamoto-root-dns-adapter-fixture", "tls", archives, batch, "tls-view")
+
+
+def adapter_fixture(libraries, case):
+    if case == "tls-view":
+        return tls_adapter_fixture(libraries)
+    return standard_adapter_fixture(libraries, case)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_adapter_case(binary, archives, batch, projection, case, *,
+                     records=None, evidence_dir=None, env=None, capture_output=False, timeout=20):
     command = [str(binary)]
-    if args.case != 'all':
-        command.append(args.case)
-        if args.records: command.append(str(Path(args.records).resolve()))
-    elif args.records:
-        command.append(str(Path(args.records).resolve()))
-    evidence=None
-    if args.evidence:
-        args.evidence.mkdir(parents=True,exist_ok=False)
-        shutil.copy2(binary,args.evidence/'test')
-        shutil.copy2(directory/'root_dns_projection.inc',args.evidence/'root_dns_projection.inc')
-        evidence=dict(command=command,binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-            source_sha256={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest()for name in(
-                'tests/host/product_root_dns_adapter_test.c','tests/host/product_root_dns_adapter_test.py',
-                'src/product/vpp/product_root_dns_adapter.inc','src/product/vpp/product_packet_graph.c')},
-            libraries={str(Path(name).resolve()):hashlib.sha256(Path(name).read_bytes()).hexdigest()for name in args.libraries})
+    if case != "all":
+        command.append(case)
+    if records:
+        command.append(str(records.resolve()))
+
+    if evidence_dir:
+        sources = sorted({*PROJECTION_INPUTS, *adapter_inputs(case),
+                          "tests/host/product_root_dns_adapter_test.py", "tests/host/fixtures/graph/prebuilt.py",
+                          "src/product/bridge/product_dns_bridge.c"})
+        evidence = dict(command=command, binary_sha256=digest(binary), batch=batch,
+                        source_sha256={name: digest(ROOT / name) for name in sources},
+                        libraries={str(path): digest(path) for path in archives},
+                        projection_sha256=digest(projection))
+        evidence_dir.mkdir(parents=True, exist_ok=False)
+        shutil.copy2(binary, evidence_dir / "test")
+        shutil.copy2(projection, evidence_dir / projection.name)
     try:
-        result=subprocess.run(command,check=True,timeout=20,env=os.environ.copy())
-        if evidence is not None:evidence['code']=result.returncode
-    except subprocess.CalledProcessError as error:
-        if evidence is not None:evidence['code']=error.returncode
-        raise
+        result = subprocess.run(command, timeout=timeout, env=env,
+                                capture_output=capture_output, text=capture_output)
+        if evidence_dir:
+            evidence["code"] = result.returncode
+        return command, result
     finally:
-        if evidence is not None:(args.evidence/'execution.json').write_text(json.dumps(evidence,indent=2)+'\n')
+        if evidence_dir:
+            (evidence_dir / "execution.json").write_text(json.dumps(evidence, indent=2) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("libraries", nargs="*")
+    parser.add_argument("--records", type=Path)
+    parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--case", choices=CASES, default="all")
+    args = parser.parse_args()
+    binary, archives, batch, projection = adapter_fixture(args.libraries, args.case)
+    _, result = run_adapter_case(binary, archives, batch, projection, args.case,
+                                 records=args.records, evidence_dir=args.evidence)
+    result.check_returncode()
+
+
+if __name__ == "__main__":
+    main()

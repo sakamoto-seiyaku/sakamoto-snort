@@ -42,7 +42,7 @@ def restore(state, manifest):
 
 def overlay(probe_source=None, startup_config=True):
     files = {}
-    path = 'src/product/vpp/product_observation.c'
+    path = 'src/product/vpp/observation/product_observation.c'
     s = (ROOT/path).read_text()
     s = once(s, '#define FLUSH_US UINT64_C (1000000)', '''/* E01 EXPERIMENT ONLY: identical binary, barrier-controlled fresh-run arms. */
 static u32 e01_export = 1, e01_growth = 32;
@@ -50,8 +50,8 @@ static u64 e01_flush_us = 1000000;
 #define FLUSH_US e01_flush_us''')
     s = once(s, '  if (!transport || !entry || slot >= o->capacity) return;',
              '  if (!e01_export || !transport || !entry || slot >= o->capacity) return;')
-    s = once(s, '  if (owner >= PRODUCT_OBSERVATION_OWNERS || !entry || !transport) return;',
-             '  if (!e01_export || owner >= PRODUCT_OBSERVATION_OWNERS || !entry || !transport) return;')
+    s = once(s, '  if (owner >= PRODUCT_OBSERVATION_OWNERS || !entry || !transport || !context) return;',
+             '  if (!e01_export || owner >= PRODUCT_OBSERVATION_OWNERS || !entry || !transport || !context) return;')
     s = once(s, 'entry->packets - s->exported_packets >= 32', 'entry->packets - s->exported_packets >= e01_growth')
     s += '''
 /* Changes are allowed only before any measured packets: callers verify basic=0. */
@@ -116,7 +116,7 @@ int product_observation_bind (uint64_t generation, product_flow_runtime_t **runt
   }
   if (!unformat''')
     files[path] = s.encode()
-    path = 'crates/product-core/src/observation_service.rs'
+    path = 'crates/product-core/src/runtime/observation_service.rs'
     s = (ROOT/path).read_text()
     s = once(s, '        store_error: Option<String>,', '''        store_error: Option<String>,
         e01: E01Metrics,''')
@@ -126,7 +126,7 @@ int product_observation_bind (uint64_t generation, product_flow_runtime_t **runt
         max_consume_ns: u64, samples: Vec<(u64, u64, u64)>,
     }
     #[derive(serde::Deserialize)]
-    struct E01Config { store: bool, drain: usize, name: String }
+    struct E01Config { store: bool, drain: u32, name: String }
     #[derive(Default)]
     struct Command''')
     s = once(s, '            let store_path = store_path.to_owned();', '''            // E01 experiment input is not a Product API. Original history untouched.
@@ -140,17 +140,19 @@ int product_observation_bind (uint64_t generation, product_flow_runtime_t **runt
             }
             let store_path = store_path.with_file_name(format!("e01-{}.json", config.name));''')
     s = once(s, '                store_error: None,', '                store_error: None,\n                e01: E01Metrics::default(),')
-    s = once(s, 'let mut store = match ObservationStore::open(&store_path) {',
-             'let mut store = if !config.store { None } else { match ObservationStore::open(&store_path) {')
-    s = once(s, '                    };\n                    {\n                        let mut s = worker_state', '                    }};\n                    {\n                        let mut s = worker_state')
-    s = once(s, 'for _ in 0..128 {', 'for _ in 0..config.drain {')
-    s = once(s, '                                let result = store.consume(&records, now);', '''                                let started = std::time::Instant::now();
-                                let result = store.consume(&records, now);
+    s = once(s, 'let mut store = match ObservationStore::open_with_boot_count',
+             'let mut store = if !config.store { None } else { match ObservationStore::open_with_boot_count')
+    s = once(s, '                    };\n                    {\n                        let s = &mut worker_state;',
+             '                    }};\n                    {\n                        let s = &mut worker_state;')
+    s = once(s, '.map_or(128, |n| n[channel as usize].min(128))',
+             '.map_or(config.drain, |n| n[channel as usize].min(config.drain))')
+    s = once(s, '                                let result = store.consume_real(&records, now);', '''                                let started = std::time::Instant::now();
+                                let result = store.consume_real(&records, now);
                                 let elapsed = started.elapsed().as_nanos() as u64;
                                 let query_started = std::time::Instant::now();
-                                let query = store.query();
-                                let query_elapsed = query_started.elapsed().as_nanos() as u64;''')
-    s = once(s, '                                s.persistent = store.query();', '''                                s.persistent = query;
+                                let _query = store.query();
+                                let query_elapsed = query_started.elapsed().as_nanos() as u64;
+                                let s = &mut worker_state;
                                 s.e01.batches += 1;
                                 s.e01.records += records.len() as u64;
                                 s.e01.consume_ns += elapsed;

@@ -3,14 +3,14 @@
 import argparse
 import json
 from pathlib import Path
+import select
 import socket
 import ssl
 import struct
 import subprocess
 import tempfile
-import threading
 import time
-from product_dns_dot_io_test import bootstrap_reply, certificates, read_exact
+from product_dns_dot_io_test import bootstrap_reply, certificates, run_client
 
 QUESTION = bytes([0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7]) + b"example" + b"\x03com\x00\x00\x01\x00\x01"
 HTTP_OK = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
@@ -78,7 +78,7 @@ def pieces(stream, data, size):
         stream.sendall(data[at:at + size]); time.sleep(0.002)
 
 
-def respond(name, stream, message):
+def respond(name, stream, message, finished):
     reply = dns_reply(message)
     length = b"Content-Length: " + str(len(reply)).encode() + b"\r\n"
     if name in ("plain", "ipv6-ip-identity", "ipv4-ip-identity", "no-alpn", "bootstrap"):
@@ -116,7 +116,8 @@ def respond(name, stream, message):
     elif name == "http2-bytes":
         stream.sendall(b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
     elif name == "cancel":
-        time.sleep(1.5)   # hold the response; the client cancels first
+        # Withhold the response until the client has cancelled and exited.
+        select.select([finished], [], [])
 
 
 def main():
@@ -135,27 +136,27 @@ def main():
         context.maximum_version = ssl.TLSVersion.TLSv1_2
         if alpn and alpn != "alert": context.set_alpn_protocols([alpn])
         listener = socket.socket(socket.AF_INET if family == 4 else socket.AF_INET6)
-        listener.bind(("127.0.0.1" if family == 4 else "::1", 0)); listener.listen(8); listener.settimeout(4)
+        listener.bind(("127.0.0.1" if family == 4 else "::1", 0)); listener.listen(8)
         port = listener.getsockname()[1]
 
-        def peer():
+        def peer(raw, finished):
             try:
-                raw, _ = listener.accept(); raw.settimeout(3)
-                rows.append(dict(kind="connected"))
                 if alpn == "alert":
                     # No mutual ALPN protocol: the server's plaintext no_application_protocol alert.
                     rows.append(dict(kind="hello-bytes", size=len(raw.recv(4096))))
-                    raw.sendall(b"\x15\x03\x03\x00\x02\x02\x78"); raw.close(); return
+                    raw.sendall(b"\x15\x03\x03\x00\x02\x02\x78"); return
                 with context.wrap_socket(raw, server_side=True) as stream:
                     rows.append(dict(kind="authenticated", version=stream.version(),
                                      alpn=stream.selected_alpn_protocol()))
                     line, fields, body = read_request(stream)
                     rows.append(dict(kind="request", line=line, fields=fields, body=body.hex()))
-                    respond(name, stream, body)
-            except (OSError, ssl.SSLError, EOFError) as error_: rows.append(dict(kind="closed", error=str(error_)))
-            finally: listener.close()
+                    respond(name, stream, body, finished)
+            except (ConnectionError, ssl.SSLError, EOFError) as error_:
+                # Identity rejection and close_notify without a reciprocal shutdown.
+                if name not in ("wrong-identity", "close-delimited", "truncated"):
+                    raise
+                rows.append(dict(kind="closed", error=str(error_)))
 
-        worker = threading.Thread(target=peer); worker.start()
         resolver = None
         if name == "bootstrap":
             # Original-network resolver: the service name is discovered here, never by the proxy.
@@ -164,27 +165,25 @@ def main():
             queries = []
 
             def discover():
-                try:
+                with resolver:
                     query, client = resolver.recvfrom(512); queries.append(query.hex())
                     resolver.sendto(bootstrap_reply(query, 0), client)
-                except OSError as error_: queries.append("error: " + str(error_))
-            discovery = threading.Thread(target=discover); discovery.start()
         command = ["rtk", "proxy", str(args.binary.resolve()), str(family), str(port), identity,
                    str(trust), expect if expect != "cancel" else "cancel", str(error), str(status),
                    str(client_alpn), str(age)]
         if expect == "cancel": command.append("cancel")
         if resolver: command += ["bootstrap", str(resolver.getsockname()[1])]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=8)
-        worker.join(6)
+        result, terminal = run_client(command, 8, listener, rows, peer, discover if resolver else None)
         if resolver:
-            discovery.join(5); resolver.close()
             assert len(queries) == 1 and not queries[0].startswith("error"), queries
             assert b"\x03dot\x04test\x00" in bytes.fromhex(queries[0]), queries
         case = dict(name=name, exit=result.returncode, stdout=result.stdout, stderr=result.stderr,
-                    peer=rows, peer_terminal=not worker.is_alive())
+                    peer=rows, **terminal)
         cases.append(case); (output / "result.json").write_text(json.dumps(cases, indent=2) + "\n")
         print(json.dumps(case), flush=True)
-        assert result.returncode == 0 and not worker.is_alive(), case
+        assert result.returncode == 0 and all(terminal.values()), case
+        if expect == "cancel":
+            assert "cancelled" in result.stdout.splitlines(), case
         requests = [row for row in rows if row["kind"] == "request"]
         if name in ("alpn-alert", "wrong-identity"):
             assert not requests, case          # nothing is sent before authentication

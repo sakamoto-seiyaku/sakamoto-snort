@@ -9,16 +9,11 @@ import statistics
 import subprocess
 import time
 
+import policy_sources
+
 ROOT=Path(__file__).resolve().parents[2]
-SOURCES=('tests/device/helpers/t30_compile_cost.c',
-         'src/product/vpp/product_rule_config.c',
-         'src/product/vpp/product_l4_policy.c',
-         'src/product/vpp/product_domains.c',
-         'src/product/vpp/product_domains_memory.c',
-         'src/product/vpp/product_domains_rax.c')
-INPUTS=SOURCES+tuple(str(x.relative_to(ROOT)) for base in
-    ('src/product/vpp','src/product/include','third_party/rax')
-    for x in sorted((ROOT/base).glob('*.h')))+('third_party/rax/rax.c',)
+HELPER = 'tests/device/helpers/t30_compile_cost.c'
+INPUTS = (HELPER,) + policy_sources.CONFIG_INPUTS
 CONFIGS=('linux-baseline-c','linux-scaled-c','linux-supplement-f')
 def digest(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def write(path,value):Path(path).write_text(json.dumps(value,indent=2)+'\n')
@@ -36,8 +31,8 @@ def build(args):
             assert copied[name]==product['files'][name],name
     source=out/'source';compiler=args.compiler
     command=[compiler,'-std=c11','-O2','-Wall','-Wextra','-Werror',
-        '-I'+str(source/'src/product/vpp'),'-I'+str(source/'src/product/include'),
-        *[str(source/name) for name in SOURCES],'-lm','-o',str(out/'cost')]
+        *policy_sources.includes(source), str(source/HELPER),
+        *[str(source/name) for name in policy_sources.CONFIG], '-lm','-o',str(out/'cost')]
     with (out/'build.log').open('w') as log:
         subprocess.run(command,check=True,stdout=log,stderr=subprocess.STDOUT)
     result=dict(platform=args.platform,compiler=compiler,
@@ -78,7 +73,7 @@ def run(args):
         # Pixel's final closure differs by Java only. Every native compiler
         # input must match both the saved-source producer and this executable.
         assert all(parent_build['files'].get(path)==sha for path,sha in
-                   build['source_hashes'].items() if path!=SOURCES[0])
+                   build['source_hashes'].items() if path!=HELPER)
         target=out/(name+'.conf');shutil.copyfile(source,target)
         configs[name]=dict(path=target,sha256=digest(target),source=str(source))
     adb=None;remote=None

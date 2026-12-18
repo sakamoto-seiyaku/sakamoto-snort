@@ -1,29 +1,42 @@
 # Host tests
 
-Root [CMakeLists.txt](../../CMakeLists.txt) is the executable registration authority.
-The [tooling guide](../../docs/tooling/README.md) gives configure/build/CTest commands.
+Run `tests/run-core-regression.sh --host` at the repository root for the default gate.
+The [scheduler](gate/scheduler.py) checks the [inventory](gate/inventory.toml)
+against root and HEV CTest registrations. It also schedules Rust, Python, Shell,
+architecture and Android Debug/RC Java checks. Use the [tooling guide](../../docs/tooling/README.md)
+for individual build commands.
 
-- C tests exercise the real standalone policy, flow/protocol/expiry, receive-pool,
-  network and diagnostic seams. The packet-free ABI fixture is Host-only.
-- Shell/Python contracts check wiring, generated-VAPI boundaries, source ownership
-  and build safety. Source-shape checks do not prove real packet delivery.
-- Android-specific Host checks live in [tests/android](../android/); Rust tests in
-  [crates/product-core](../../crates/product-core/). Unix-socket tests require a
-  host environment that permits socket creation.
-- The full Product acceptance gate lives in [tests/evidence](../evidence/) and is
-  described in the [testing map](../../docs/testing/README.md).
+- The [11-crate workspace](../../Cargo.toml) shares the root [Cargo.lock](../../Cargo.lock).
+  Rust tests follow their owning crates: `product-host` for `control_socket`,
+  `product-store` for `observation_retention`, and `product-e2e` for headless integration.
+  Unix-socket tests require a host environment that permits socket creation.
+- [ProductSources.cmake](../../src/product/cmake/ProductSources.cmake) maps production
+  code across `core`, `runtime`, `adapters`, `bridge`, `native`, `vpp` and `include`.
+  The packet-free ABI fixture is Host-only.
+- The root `sakamoto-host-gate` target depends on `sakamoto-host-fixtures`.
+  [Build-time generators](fixture-build/) prepare the native variants before
+  [test helpers](fixtures/) select them from `build-output/host-tests/fixtures`.
+  Rebuild the affected target after changing a source or generator; ordinary
+  Python tests do not compile replacements.
+- [Android contracts](../android/) check platform boundaries. Product qualification
+  uses [evidence verifiers](../evidence/) and the [testing map](../../docs/testing/README.md).
 
 Keep dated failures intact when updating an obsolete contract. New results must
 state the current test set and must not relabel the foundation report's 35/40
 Host observation as a pass.
 
-
-`product_l4_match_evidence_test.py` compiles the actual C match-evidence projection,
-hashing, recording and association functions against an independent byte oracle.
+`product_l4_match_evidence_test.py` compares the prebuilt
+`sakamoto-fixture-l4-match-evidence-as` projection, hashing, recording and
+association functions against an independent byte oracle.
 It checks key compatibility, sticky Match/NoMatch behavior, final publication
-order and duplicate-work bounds under ASan/UBSan. Run it directly with
-`rtk proxy python3 tests/host/product_l4_match_evidence_test.py` or use the registered
-CTest `sakamoto-product-l4-match-evidence-test`. Host timing and Android native
+order and duplicate-work bounds under ASan/UBSan. For a targeted run:
+
+```sh
+cmake --build build-output/host-tests --target sakamoto-fixture-l4-match-evidence-as
+ctest --test-dir build-output/host-tests -R '^sakamoto-product-l4-match-evidence-test$' --output-on-failure
+```
+
+Host timing and Android native
 compilation have their own scoped [evidence](../../docs/testing/2026-10-11_ROOT_WHOLE_PATH_BATCH_EXPERIMENT.md#匹配证据计算复用--2026-10-13);
 they do not establish whole-device CPU savings.
 
@@ -50,7 +63,8 @@ CTest `sakamoto-product-http-policy-integration-test` in the existing Host tree;
 it uses that tree's batch compile mode and persistent libraries. Cases cover a
 sixth-head denial, split/retransmitted HTTP heads, unavailable targets after a
 framing stop, retained denial and policy-revision release/rejection, and SOCKS4a/5
-targets. Three temporary negative variants must fail their specific verdict
-assertions (missing batch continuation, stale target, missing denial retention)
+targets. Four prebuilt negative variants must fail their specific verdict
+assertions (missing batch continuation, stale target, missing denial retention
+and Root orphan retransmission)
 before the unchanged production path passes. These are Host cooperation checks,
 not native graph scheduling, Root/VPN I/O or Android qualification.

@@ -219,7 +219,7 @@ class CleanupLifecycleTest(unittest.TestCase):
     def test_identity_capture_failure_keeps_pending_wire_obligation(self):
         with tempfile.TemporaryDirectory() as temporary:
             device=s315.Device.__new__(s315.Device); device.out=Path(temporary)
-            device.args=types.SimpleNamespace(cc='cc',endpoint4='192.168.4.5',endpoint6='fd76:d462:c4e3::1',stale6='fd76:d462:c4e3::dead:beef')
+            device.args=types.SimpleNamespace(cc='mock-toolchain',endpoint4='192.168.4.5',endpoint6='fd76:d462:c4e3::1',stale6='fd76:d462:c4e3::dead:beef')
             device.witnesses={}
             def save(name,value):
                 (device.out/name).write_text(value)
@@ -242,7 +242,7 @@ class CleanupLifecycleTest(unittest.TestCase):
     def test_lost_wire_launch_ack_keeps_pre_pid_obligation(self):
         with tempfile.TemporaryDirectory() as temporary:
             device=s315.Device.__new__(s315.Device); device.out=Path(temporary)
-            device.args=types.SimpleNamespace(cc='cc',endpoint4='192.168.4.5',endpoint6='fd76:d462:c4e3::1',stale6='fd76:d462:c4e3::dead:beef')
+            device.args=types.SimpleNamespace(cc='mock-toolchain',endpoint4='192.168.4.5',endpoint6='fd76:d462:c4e3::1',stale6='fd76:d462:c4e3::dead:beef')
             device.witnesses={}
             device.save=lambda name,value: ((device.out/name).write_text(value),value)[1]
             device.adb=lambda *args,**_: 'hash' if 'sha256sum' in args else ''

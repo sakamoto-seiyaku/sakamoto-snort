@@ -1,0 +1,4 @@
+#ifndef SAKAMOTO_TEST_VPP_VERSION_H
+#define SAKAMOTO_TEST_VPP_VERSION_H
+#define VPP_BUILD_VER "test-vpp"
+#endif

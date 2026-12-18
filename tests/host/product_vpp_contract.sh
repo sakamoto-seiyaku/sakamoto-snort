@@ -4,10 +4,11 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # ADR-0009 retires the Rust-owned bundle store; T01 behavioral tests cover its replacement.
+sources="$repo_root/src/product/cmake/ProductSources.cmake"
 plugin_cmake="$repo_root/src/product/vpp/CMakeLists.txt"
 plugin_source="$repo_root/src/product/vpp/product_core_plugin.c"
-packet_source="$repo_root/src/product/vpp/product_packet.c"
-packet_header="$repo_root/src/product/vpp/product_packet.h"
+packet_source="$repo_root/src/product/core/packet/product_packet.c"
+packet_header="$repo_root/src/product/core/packet/product_packet.h"
 graph_source="$repo_root/src/product/vpp/product_packet_graph.c"
 host_graph_source="$repo_root/tests/host/fixtures/product_packet_graph_host_evidence.c"
 host_fixtures="$repo_root/tests/host/fixtures/product_packet_graph_host_fixtures.inc"
@@ -23,10 +24,13 @@ evidence="$repo_root/docs/testing/SAKAMOTO_171_HOST_EVIDENCE.md"
 testing_docs="$repo_root/docs/testing/README.md"
 
 grep -q '^add_vpp_plugin(product_core$' "$plugin_cmake"
-grep -Eq '^[[:space:]]+product_packet\.c$' "$plugin_cmake"
+grep -Fq 'include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ProductSources.cmake")' "$plugin_cmake"
+grep -Fq 'set(PRODUCT_PACKET_SOURCE "${PRODUCT_ROOT}/core/packet/product_packet.c")' "$sources"
+grep -Fq '${PRODUCT_PACKET_SOURCES}' "$plugin_cmake"
 grep -q 'SAKAMOTO_PRODUCT_HOST_EVIDENCE' "$plugin_cmake"
-grep -Fq 'set(SAKAMOTO_PRODUCT_PACKET_GRAPH_SOURCE product_packet_graph.c)' "$plugin_cmake"
-if grep -Eq 'product_packet_graph_host_evidence\.c|host_fixtures_dir|SAKAMOTO_PRODUCT_HOST_EVIDENCE=1' "$plugin_cmake"; then
+grep -Fq 'set(PRODUCT_PACKET_GRAPH_SOURCE "${PRODUCT_ROOT}/vpp/product_packet_graph.c")' "$sources"
+grep -Fq '${PRODUCT_VPP_SOURCES}' "$plugin_cmake"
+if grep -Eq 'product_packet_graph_host_evidence\.c|host_fixtures_dir|SAKAMOTO_PRODUCT_HOST_EVIDENCE=1' "$plugin_cmake" "$sources"; then
   echo "plugin CMakeLists.txt must not wire removed Host-evidence sources or compile definitions" >&2
   exit 1
 fi
@@ -113,12 +117,13 @@ test ! -e "$(dirname -- "$graph_source")/product_packet_fragment_graph.inc"
 # They must not become an unconditional include or a separate compiled source,
 # and plugin CMake must reject SAKAMOTO_PRODUCT_HOST_EVIDENCE=ON without any
 # unreachable source/include/compile-definition wiring after FATAL_ERROR.
-python3 - "$graph_source" "$host_graph_source" "$host_fixtures" "$host_fragment" "$plugin_cmake" <<'PY'
+python3 - "$graph_source" "$host_graph_source" "$host_fixtures" "$host_fragment" "$plugin_cmake" "$sources" <<'PY'
 from pathlib import Path
 import re
+import shlex
 import sys
 
-graph, wrapper, fixtures, fragment, cmake = (Path(p).read_text() for p in sys.argv[1:])
+graph, wrapper, fixtures, fragment, cmake, sources = (Path(p).read_text() for p in sys.argv[1:])
 include = '#include "product_packet_graph_host_fixtures.inc"'
 assert graph.count(include) == 1, 'Host fixture include must occur exactly once'
 assert '#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n' + include + '\n#endif' in graph
@@ -131,7 +136,7 @@ for forbidden in (
     'host_fixtures_dir',
     'SAKAMOTO_PRODUCT_HOST_EVIDENCE=1',
 ):
-    assert forbidden not in cmake, 'forbidden Host-evidence wiring in CMake: ' + forbidden
+    assert forbidden not in cmake and forbidden not in sources, 'forbidden Host-evidence wiring in CMake: ' + forbidden
 host_ev_block = re.search(
     r'if\(SAKAMOTO_PRODUCT_HOST_EVIDENCE\)(.*?)else\(\)', cmake, flags=re.S
 )
@@ -157,16 +162,33 @@ assert ('#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n'
         'extern vlib_node_registration_t product_packet_test_ingress_node;\n'
         + fragment_include + '\n#endif') in graph
 assert 'VLIB_INIT_FUNCTION (product_packet_fragment_graph_init)' in fragment
-for definition in ('product_ipv4_fixture (', 'product_packet_graph_policy_fixture_cli (',
-                   'product_packet_graph_disable_cli ('):
+definitions = ('product_ipv4_fixture (', 'product_packet_graph_policy_fixture_cli (',
+               'product_packet_graph_disable_cli (')
+for definition in definitions:
     assert '\n' + definition in fixtures, 'missing Host definition: ' + definition
-    assert '\n' + definition not in graph, 'Host definition still in main graph: ' + definition
+
+# Expand the path-only manifest without invoking CMake. The Host list is the
+# union of both builds: Android only removes Linux network discovery.
+product = Path(sys.argv[6]).parents[1]
+groups = {'${PRODUCT_ROOT}': [product]}
+for key, body in re.findall(r'\bset\((PRODUCT_\w+)\s+([^)]*)\)', sources):
+    paths = []
+    for token in shlex.split(body, comments=True):
+        base, _, relative = token.partition('/')
+        paths.extend(path / relative for path in groups[base])
+    groups['${' + key + '}'] = paths
+assert re.search(r'add_vpp_plugin\(product_core\s+SOURCES\s+\$\{product_plugin_units\}\s+API_FILES', cmake)
+units = re.search(r'\bset\(product_plugin_units\s+([^)]*)\)', cmake).group(1)
+closure = {path for group in shlex.split(units, comments=True) for path in groups[group]}
+assert Path(sys.argv[1]) in closure and all(path.suffix == '.c' for path in closure)
+closure.update(product.rglob('*.inc'))
+closure.add(product.parents[1] / 'third_party/rax/rax.c')
+for path in sorted(closure):
+    text = path.read_text()
+    for marker in ('s174-valid-dual-stack-v1', 'product packet-graph run-fixture', *definitions):
+        if marker in text:
+            raise SystemExit(f'Host evidence in Product plugin input {path}: {marker}')
 PY
-if grep -Eq 's174-valid-dual-stack-v1|product packet-graph run-fixture' \
-    "$graph_source"; then
-  echo "Android-default Product graph source contains the Host evidence seam" >&2
-  exit 1
-fi
 grep -q 's174-valid-dual-stack-v1' "$host_graph_source"
 grep -q 'run-fixture' "$host_graph_source"
 grep -q 'product_packet_admit' "$packet_source"
@@ -175,7 +197,7 @@ grep -q 'sakamoto_product_host_fixture_abi' "$repo_root/CMakeLists.txt"
 grep -q 'sakamoto-product-host-fixture-abi-test' "$repo_root/CMakeLists.txt"
 grep -q 'sakamoto-s174-product-packet-kernel-contract' \
   "$repo_root/CMakeLists.txt"
-grep -q 'sakamoto_product_host_fixture_abi' "$repo_root/crates/product-core/build.rs"
+grep -q 'sakamoto_product_host_fixture_abi' "$repo_root/crates/product-native-sys/build.rs"
 grep -q 'sakamoto_product_status.h' "$repo_root/tests/host/fixtures/sakamoto_product_host_fixture_abi.c"
 grep -q 'sakamoto_product_status.h' "$repo_root/src/product/native/sakamoto_product_vapi.c"
 grep -q 'SAKAMOTO_PRODUCT_VPP_REVISION' "$plugin_cmake"
@@ -196,13 +218,15 @@ grep -q 'sakamoto-vpp-runtime-mode-test' "$repo_root/CMakeLists.txt"
 grep -q 'sakamoto-product-path-contract' "$repo_root/CMakeLists.txt"
 grep -q 'mismatched API identity' "$repo_root/tests/host/product_query_identity_contract.sh"
 grep -q 'generation_marker=present' "$repo_root/tests/host/product_residue_contract.sh"
-grep -q 'callback was not invoked' "$repo_root/tests/host/product_vapi_callback_contract.sh"
+grep -q 'callback was not invoked' "$repo_root/tests/host/fixtures/platform/harness.c"
+grep -q 'sakamoto_test_omit_callback' "$repo_root/tests/host/fixtures/platform/vapi_stub.c"
+grep -q 'sakamoto-fixture-vapi-callback-plain' "$repo_root/tests/host/product_vapi_callback_contract.sh"
 grep -q 'message-id setup failure was not fail-closed' \
   "$repo_root/tests/host/product_plugin_init_contract.sh"
 grep -q 'one_connection_is_reused_for_two_serialized_queries' \
-  "$repo_root/crates/product-core/tests/session_lifecycle.rs"
+  "$repo_root/crates/product-runtime-ffi/tests/session_lifecycle.rs"
 if [[ "$(grep -c 'assert_eq!(request(&mut stream), (OP_QUERY' \
-        "$repo_root/crates/product-core/tests/session_lifecycle.rs")" -lt 2 ]]; then
+        "$repo_root/crates/product-runtime-ffi/tests/session_lifecycle.rs")" -lt 2 ]]; then
   echo "lifecycle test must observe two query requests" >&2
   exit 1
 fi

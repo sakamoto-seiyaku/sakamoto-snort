@@ -4,11 +4,11 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 python3 - "$repo_root" <<'CHECK'
 from pathlib import Path
 import sys
-root = Path(sys.argv[1]) / "src/product/vpp"
-graph = (root / "product_packet_graph.c").read_text()
-header = (root / "product_packet_graph.h").read_text()
-nfq = (root / "product_root_nfqueue_adapter.c").read_text()
-tun = (root / "product_vpn_tun_adapter.c").read_text()
+root = Path(sys.argv[1]) / "src/product"
+graph = (root / "vpp/product_packet_graph.c").read_text()
+header = (root / "vpp/product_packet_graph.h").read_text()
+nfq = (root / "adapters/root/product_root_nfqueue_adapter.c").read_text()
+tun = (root / "adapters/vpn/product_vpn_tun_adapter.c").read_text()
 
 def body(source, signature):
     start = source.index(signature)

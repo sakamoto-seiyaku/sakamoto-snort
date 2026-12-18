@@ -1,0 +1,226 @@
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "vlib/vlib.h"
+#include "vlib/threads.h"
+#include "product_packet_graph.h"
+#include "product_network_snapshot.h"
+
+clib_error_t sakamoto_test_error;
+u16 sakamoto_test_message_id_base;
+vlib_worker_thread_t sakamoto_test_workers[3] = {
+  {.cpu_id=0, .lwp=0}, {.cpu_id=1, .lwp=0}, {.cpu_id=2, .lwp=0}
+};
+vlib_worker_thread_t *vlib_worker_threads = sakamoto_test_workers;
+vlib_thread_main_t vlib_thread_main = {
+  .n_vlib_mains = 3U,
+  .main_lcore = 0U,
+};
+unsigned long sakamoto_test_worker_thread_count = 3U;
+
+#define SAKAMOTO_PRODUCT_VPP_REVISION "test-revision"
+int
+product_root_nfqueue_adapter_available (void)
+{
+  return 0;
+}
+
+uint32_t
+product_root_nfqueue_adapter_queue_id (void)
+{
+  return 176U;
+}
+
+uint32_t
+product_root_nfqueue_adapter_queue_last (void)
+{
+  return 177U;
+}
+
+uint32_t
+product_root_nfqueue_adapter_lane_count (void)
+{
+  return 2U;
+}
+
+uint32_t
+product_root_nfqueue_adapter_ready_lane_mask (void)
+{
+  return 3U;
+}
+
+uint64_t
+product_root_nfqueue_adapter_generation (void)
+{
+  return 0U;
+}
+
+uint64_t
+product_root_nfqueue_adapter_verdict_attempts (void)
+{
+  return 0U;
+}
+
+uint64_t product_root_nfqueue_adapter_verdict_succeeded (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_verdict_failed_definite (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_verdict_outcome_unknown (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_ingress_identity_missing (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_graph_submit_fail_opens (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_non_owner_bypasses (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_duplicate_completion_drops (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_stale_completion_drops (void) { return 0U; }
+
+uint64_t
+product_root_nfqueue_adapter_internal_settlements (void)
+{
+  return 0U;
+}
+
+uint64_t
+product_root_nfqueue_adapter_buffer_returns (void)
+{
+  return 0U;
+}
+
+uint64_t
+product_root_nfqueue_adapter_origin_local_completions (void)
+{
+  return 0U;
+}
+
+uint64_t
+product_root_nfqueue_adapter_origin_remote_completions (void)
+{
+  return 0U;
+}
+
+uint64_t
+product_root_nfqueue_adapter_lane_verdict_attempts (uint32_t lane_index)
+{
+  (void) lane_index;
+  return 0U;
+}
+
+uint64_t product_root_nfqueue_adapter_input_packets (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_output_packets (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_ipv4_packets (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_ipv6_packets (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_tcp_packets (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_udp_packets (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_uid_known_packets (void) { return 0U; }
+uint64_t product_root_nfqueue_adapter_uid_unknown_packets (void) { return 0U; }
+uint32_t product_root_nfqueue_adapter_last_ip_family (void) { return 0U; }
+uint32_t product_root_nfqueue_adapter_last_protocol (void) { return 0U; }
+uint32_t product_root_nfqueue_adapter_last_hook (void) { return 0U; }
+uint32_t product_root_nfqueue_adapter_last_uid_known (void) { return 0U; }
+uint32_t product_root_nfqueue_adapter_last_uid (void) { return UINT32_MAX; }
+uint32_t product_root_nfqueue_adapter_last_queue_id (void) { return 0U; }
+uint32_t product_root_nfqueue_adapter_last_packet_id (void) { return 0U; }
+
+int
+product_root_nfqueue_adapter_start (vlib_main_t *vm, u64 generation)
+{
+  (void) vm;
+  (void) generation;
+  return 0;
+}
+
+int product_vpn_udp4_adapter_available (void) { return 0; }
+int product_vpn_tun_product_ready (void) { return 0; }
+int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
+  (void) vm; (void) generation; return 0;
+}
+u64 product_vpn_tun_attached (void) { return 0; }
+u64 product_vpn_tun_captured (void) { return 0; }
+int product_root_nfqueue_adapter_stop_step (vlib_main_t *vm, u64 generation) {
+  (void) vm; (void) generation; return 0;
+}
+int product_network_snapshot_publish (vlib_main_t *vm, u64 generation,
+  const sakamoto_product_network_snapshot_t *snapshot) {
+  (void) vm; (void) generation; (void) snapshot; return 0;
+}
+int product_vpn_udp4_adapter_protection_running (void) { return 0; }
+uint64_t product_vpn_udp4_adapter_tun_fd_attached (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_direct_socket_attached (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_direct_protect_succeeded (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_direct_bind_succeeded (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_tun_ingress_packets (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_udp4_tun_origin_packets (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_flow_stack_admissions (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_direct_send_succeeded (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_direct_transport_failed (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_flow_stack_return_packets (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_flow_stack_return_provenance_packets (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_tun_write_completions (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_infrastructure_faults (void) { return 0U; }
+uint64_t product_vpn_udp4_adapter_duplicate_or_stale_drops (void) { return 0U; }
+int product_vpn_udp4_adapter_start (vlib_main_t *vm, uint64_t generation)
+{
+  (void) vm;
+  (void) generation;
+  return 0;
+}
+int product_packet_graph_sni_query(uint64_t generation,uint32_t worker,uint32_t slot,
+  uint64_t incarnation,sakamoto_product_sni_status_t *out)
+{(void)generation;(void)worker;(void)slot;(void)incarnation;memset(out,0,sizeof *out);return -5;}
+int product_packet_graph_flow_query(uint64_t generation,uint32_t cursor,
+  sakamoto_product_flow_page_t *out)
+{(void)generation;(void)cursor;memset(out,0,sizeof *out);return -5;}
+#include "sakamoto_product_observation.h"
+void product_observation_status (product_observation_status_t *out) { memset(out,0,sizeof *out); }
+uint32_t product_packet_graph_worker_count (void) { return 2U; }
+uint64_t product_packet_graph_hash_seed (void) { return 0x6f776e65722d3137ULL; }
+uint32_t product_packet_graph_handoff_credits (void) { return 32U; }
+uint32_t product_packet_graph_enabled (void) { return 1U; }
+uint32_t product_packet_graph_accepting (void) { return 1U; }
+uint64_t product_packet_graph_obligation_debt (void) { return 0U; }
+uint64_t product_packet_graph_buffer_debt (void) { return 0U; }
+uint64_t product_packet_graph_handoff_debt (void) { return 0U; }
+void product_packet_graph_gate_status (product_packet_graph_gate_status_t *status)
+{
+  if (status != NULL)
+    memset (status, 0, sizeof (*status));
+}
+void product_packet_graph_l4_status (product_packet_graph_l4_status_t *status)
+{
+  if (status != NULL)
+    memset (status, 0, sizeof (*status));
+}
+product_packet_result_t product_packet_graph_publish_rule_snapshot (
+  const product_packet_graph_rule_snapshot_t *snapshot)
+{
+  (void) snapshot;
+  return PRODUCT_PACKET_OK;
+}
+
+#include "product_core_plugin.c"
+
+int
+main (void)
+{
+  vlib_main_t vm = {0};
+  sakamoto_test_message_id_base = UINT16_MAX;
+  sakamoto_test_error.message = NULL;
+  clib_error_t *error = sakamoto_test_init (&vm);
+  if (error == NULL || product_core_main.core_ready != 0U
+      || product_core_main.msg_id_base != UINT16_MAX
+      || strstr (error->message, "unavailable") == NULL)
+    {
+      fprintf (stderr, "message-id setup failure was not fail-closed\n");
+      return 1;
+    }
+
+  sakamoto_test_message_id_base = 42U;
+  sakamoto_test_error.message = NULL;
+  error = sakamoto_test_init (&vm);
+  if (error != NULL || product_core_main.core_ready == 0U
+      || product_core_main.msg_id_base != 42U
+      || sakamoto_test_thread_safe[42U + VL_API_PRODUCT_CORE_ROOT_STOP] != 0
+      || product_core_start_adapters_node.process_log2_n_stack_bytes < 18)
+    {
+      fprintf (stderr, "available message-id setup did not reach ready\n");
+      return 1;
+    }
+  return 0;
+}

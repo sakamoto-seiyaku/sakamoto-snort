@@ -8,16 +8,21 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
+
+sys.dont_write_bytecode = True
+from product_root_dns_adapter_test import run_adapter_case, tls_adapter_fixture
 from product_dns_dot_io_test import certificates, read_exact
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('libraries', nargs='+')
+    parser.add_argument('libraries', nargs='*')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
+    binary, archives, batch, projection = tls_adapter_fixture(args.libraries)
     output = (args.output or Path(tempfile.mkdtemp(prefix='s322-adapter-tls-view-'))).resolve()
     output.mkdir(parents=True, exist_ok=True)
     trust = certificates(output)
@@ -48,9 +53,9 @@ def main():
     env = os.environ.copy()
     env['SAKAMOTO_TEST_DOT_PORT'] = str(port)
     env['SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY'] = str(trust)
-    command = ['rtk', 'proxy', 'python3', str(Path(__file__).with_name('product_root_dns_adapter_test.py')),
-               *args.libraries, '--case', 'tls-view', '--evidence', str(output/'execution')]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=30, env=env)
+    command, result = run_adapter_case(binary, archives, batch, projection, "tls-view",
+                                       evidence_dir=output/'execution', env=env,
+                                       capture_output=True, timeout=30)
     worker.join(6)
     evidence = dict(command=command, exit=result.returncode, stdout=result.stdout, stderr=result.stderr,
                     peer=rows, peer_terminal=not worker.is_alive(),

@@ -11,15 +11,15 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-#include "product_dns_proxy.h"
-#include "product_dns_assoc.h"
-#include "product_vpn_flow_stack.h"
+#include "core/dns/product_dns_proxy.h"
+#include "core/dns/product_dns_assoc.h"
+#include "adapters/vpn/product_vpn_flow_stack.h"
 #define SAKAMOTO_PRODUCT_VPN_TUN_MTU 10000
-#include "product_root_dns_io.h"
-#include "product_root_dns_tcp_io.h"
-#include "product_dns_tcp.h"
-#include "product_flow_entry.h"
-#include "product_packet_completion.h"
+#include "adapters/root/product_root_dns_io.h"
+#include "adapters/root/product_root_dns_tcp_io.h"
+#include "core/dns/product_dns_tcp.h"
+#include "runtime/flow/product_flow_entry.h"
+#include "bridge/product_packet_completion.h"
 #include "sakamoto_product_observation.h"
 #include "sakamoto_product_network.h"
 
@@ -341,12 +341,12 @@ static void product_packet_graph_set_platform_facts(vlib_buffer_t *buffer,const 
 }
 void product_root_dns_adapter_expire(vlib_main_t *,uint64_t);
 #include "root_dns_projection.inc"
-#include "product_root_dns_admission.h"
+#include "adapters/root/product_root_dns_admission.h"
 #define socket fixture_socket
 #define setsockopt fixture_setsockopt
 #define close fixture_close
 #define sendto fixture_sendto
-#include "product_root_dns_adapter.inc"
+#include "vpp/dns/product_dns_owner.inc"
 #undef socket
 #undef setsockopt
 #undef close

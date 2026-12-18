@@ -9,6 +9,10 @@ import subprocess
 import time
 import threading
 import selectors
+import sys
+
+sys.dont_write_bytecode = True
+from fixtures.platform.prebuilt import check_inputs, fixture, require_distinct
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -20,23 +24,20 @@ def main():
     parser.add_argument("--positive-only", action="store_true")
     args = parser.parse_args()
     artifact, prefix, output = (x.resolve() for x in (args.artifact, args.vpp_prefix, args.output))
+    configure = "SAKAMOTO_CORE_HOST_ARTIFACT and SAKAMOTO_VPP_PREFIX"
+    executable = fixture("client-heap-consumer", configure=configure)
+    producer_binary = fixture("client-heap-producer", configure=configure)
+    require_distinct([executable, producer_binary])
+    check_inputs("client-heap", artifact, prefix)
     output.mkdir(parents=True, exist_ok=True)
     runtime = REPO / "build-output" / ("product-vpp-runtime-client-heap-" + str(os.getpid()))
     config = output / "config"
     config.mkdir(exist_ok=True)
     library = artifact / "lib"
-    executable = output / "client-heap-test"
-    command = ["cc", "-std=gnu11", "-O0", "-g", "-I" + str(REPO / "src/product/include"),
-               "-I" + str(prefix / "include"), "-I" + str(artifact / "include"),
-               str(REPO / "tests/host/product_client_heap_test.c"),
-               str(REPO / "src/product/native/product_observation_transport.c"),
-               str(REPO / "src/product/native/sakamoto_product_vapi.c"),
-               "-L" + str(library), "-Wl,-rpath," + str(library),
-               "-Wl,-rpath-link," + str(library), "-lvapiclient", "-lvlibmemoryclient",
-               "-lvlibapi", "-lsvm", "-lvppinfra", "-lpthread", "-lm", "-lrt", "-o", str(executable)]
-    (output / "compile-command.json").write_text(json.dumps(command, indent=2))
-    with (output / "compile.log").open("w") as log:
-        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+    (output / "fixtures.json").write_text(json.dumps({
+        "consumer": str(executable), "producer": str(producer_binary),
+        "artifact": str(artifact), "vpp_prefix": str(prefix),
+    }, indent=2) + "\n")
     sources = [REPO / name for name in [
         "src/product/native/product_observation_transport.c",
         "src/product/native/sakamoto_product_vapi.c",
@@ -50,17 +51,6 @@ def main():
         destination = output / "source" / source.relative_to(REPO)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(source.read_bytes())
-    producer_binary = output / "observation-producer"
-    if args.positive_only:
-        producer_command = ["cc", "-std=gnu11", "-O0", "-g",
-            "-I" + str(REPO / "src/product/include"), "-I" + str(prefix / "include"),
-            str(REPO / "tests/host/product_observation_producer.c"),
-            str(REPO / "src/product/native/product_observation_transport.c"),
-            "-L" + str(library), "-lsvm", "-lvppinfra", "-lpthread", "-ldl", "-lm",
-            "-o", str(producer_binary)]
-        (output / "producer-command.json").write_text(json.dumps(producer_command, indent=2))
-        with (output / "producer-build.log").open("w") as log:
-            subprocess.run(producer_command, stdout=log, stderr=subprocess.STDOUT, check=True)
     env = dict(os.environ, PRODUCT_ARTIFACT_DIR=str(artifact), PRODUCT_RUNTIME_DIR=str(runtime),
                PRODUCT_RULE_CONFIG_DIR=str(config), PRODUCT_GENERATION="314001",
                PRODUCT_WORKER_COUNT="1", LD_LIBRARY_PATH=str(library))

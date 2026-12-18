@@ -23,6 +23,7 @@ S344_SCRIPT = ROOT / "tests/device/s344-control-ipc.py"
 BUILD_DEBUG_APK = ROOT / "app/android-runtime/scripts/build-debug-apk.sh"
 BUILD_RC_APK = ROOT / "app/android-runtime/scripts/build-release-candidate-apk.sh"
 UI_SRC_DIR = ROOT / "crates/sakamoto-ui/src"
+UI_ANDROID_SRC_DIR = ROOT / "crates/sakamoto-ui-android/src"
 ANDROID_SRC_DIR = ROOT / "app/android-runtime/src"
 DEBUG_ACTIVITY = (
     ANDROID_SRC_DIR
@@ -209,7 +210,7 @@ def _extract_s332_debug_ui_and_intents(
 
 class DeviceScriptSurfaceContractTest(unittest.TestCase):
     def test_s59_nsh_ui_buttons_tabs_hints_and_status_exist_in_sakamoto_ui(self):
-        ui_src = _read_tree(UI_SRC_DIR, "*.rs")
+        ui_src = _read_tree(UI_SRC_DIR, "*.rs") + "\n" + _read_tree(UI_ANDROID_SRC_DIR, "*.rs")
         exact_labels, awaited_strings = _extract_s59_ui_surfaces(S59_SCRIPT)
 
         # Sanity floors ensure AST extraction cannot silently go empty, including
@@ -250,7 +251,8 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
                     )
 
     def test_s332_and_s344_debug_ui_runtime_control_and_uds_surfaces_exist(self):
-        debug_activity_src = DEBUG_ACTIVITY.read_text(encoding="utf-8")
+        self.assertIn("class DebugControlActivity", DEBUG_ACTIVITY.read_text(encoding="utf-8"))
+        debug_activity_src = _read_tree(ANDROID_SRC_DIR / "debug/java", "*.java")
         android_src = _read_tree(ANDROID_SRC_DIR, "*.java")
         protocol_src = RUNTIME_PROTOCOL.read_text(encoding="utf-8")
         cli_src = CONTROL_IPC_CLI.read_text(encoding="utf-8")
@@ -269,7 +271,7 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
                 self.assertIn(label, debug_activity_src)
 
         # Verify section headings asserted by s332 ui_history() / dashboard checks
-        # exist in BOTH s332-debug-query.py and DebugControlActivity.java.
+        # exist in BOTH s332-debug-query.py and the debug Java source set.
         s332_src = S332_SCRIPT.read_text(encoding="utf-8")
         for heading in (
             "Recent Flow / independent Blocked",

@@ -127,7 +127,7 @@ def verify(directory,overrides=None,pcaps=None):
         probe=java[probe_start:probe_end]
         probe_digest=hashlib.sha256(probe.encode()).hexdigest()
         assert probe_digest in {'9a9292dd7241e8b311d35506759d90c0024ce755303475ce60e6a2598185a778',digest(ROOT/'tests/device/helpers/e01_probe.java')},'documented workload fixture revision'
-        expected_overlay=overlay.overlay(probe_source=probe,startup_config='e01_startup_config' in (bp.parent/'source/src/product/vpp/product_observation.c').read_text())
+        expected_overlay=overlay.overlay(probe_source=probe,startup_config='e01_startup_config' in (bp.parent/'source/src/product/vpp/observation/product_observation.c').read_text())
         for name,wanted in b['files'].items():
             current=hashlib.sha256(expected_overlay[name]).hexdigest() if name in expected_overlay else (digest(ROOT/name) if (ROOT/name).is_file() else None)
             assert wanted==current,'only documented experiment overlay differs: '+name

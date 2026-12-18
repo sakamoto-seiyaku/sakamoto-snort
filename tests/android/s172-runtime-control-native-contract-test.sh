@@ -3,14 +3,15 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 abi_header="$repo_root/src/product/include/sakamoto_product_abi.h"
-rust_source="$repo_root/crates/product-core/src/ffi.rs"
+rust_sources=("$repo_root/crates/product-runtime-ffi/src/"*.rs)
+build_lib_dir="$repo_root/app/android-runtime/scripts/lib"
 ffi_header="$repo_root/src/product/include/sakamoto_product_core_ffi.h"
 jni_source="$repo_root/app/android-runtime/src/main/native/sakamoto_product_core_jni.c"
 java_source="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlNative.java"
 build_script="$repo_root/app/android-runtime/scripts/build-debug-apk.sh"
 
 test -f "$abi_header"
-test -f "$rust_source"
+test -f "$repo_root/crates/product-runtime-ffi/src/lib.rs"
 test -f "$ffi_header"
 test -f "$jni_source"
 test -f "$java_source"
@@ -29,11 +30,11 @@ for symbol in \
   sakamoto_product_control_server_detach_session \
   sakamoto_product_control_status; do
   grep -Fq "$symbol" "$ffi_header"
-  grep -Fq "$symbol" "$rust_source"
+  grep -Fq "$symbol" "${rust_sources[@]}"
 done
-grep -Fq 'catch_unwind' "$rust_source"
-grep -Fq 'ProductCore::connect' "$rust_source"
-grep -Fq 'core.query' "$rust_source"
+grep -Fq 'catch_unwind' "${rust_sources[@]}"
+grep -Fq 'ProductCore::connect' "${rust_sources[@]}"
+grep -Fq 'core.query' "${rust_sources[@]}"
 if grep -Fq 'sakamoto_product_session_' "$jni_source"; then
   echo "JNI bridge bypasses the Rust Product Core facade" >&2
   exit 1
@@ -112,10 +113,10 @@ fi
 
 # The bridge is a packaged JNI shared object whose direct dependency is the
 # Rust Product Core library.  The APK must carry it beside its dependency.
-grep -Fq 'sakamoto_product_core_jni.c' "$build_script"
-grep -Fq 'libsakamoto_runtime_control.so' "$build_script"
-grep -Fq 'libsakamoto_product_core.so' "$build_script"
-grep -Fq 'NEEDED' "$build_script"
-grep -Fq 'sakamoto_runtime_control.so' "$build_script"
+grep -Fq 'sakamoto_product_core_jni.c' "$build_script" "$build_lib_dir"/*.sh
+grep -Fq 'libsakamoto_runtime_control.so' "$build_script" "$build_lib_dir"/*.sh
+grep -Fq 'libsakamoto_product_core.so' "$build_script" "$build_lib_dir"/*.sh
+grep -Fq 'NEEDED' "$build_script" "$build_lib_dir"/*.sh
+grep -Fq 'sakamoto_runtime_control.so' "$build_script" "$build_lib_dir"/*.sh
 
 echo "sakamoto-172 Rust Product Core JNI contract: PASS"

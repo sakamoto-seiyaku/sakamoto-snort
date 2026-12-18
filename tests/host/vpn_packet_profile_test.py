@@ -4,14 +4,14 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
+TOOLCHAIN = ROOT / 'tools/product/toolchain-env.sh'
 SOURCE_SETS = ROOT / 'app/android-runtime/src'
 MAIN_JAVA = SOURCE_SETS / 'main/java'
 DEBUG_JAVA = SOURCE_SETS / 'debug/java'
 SOURCE = MAIN_JAVA / 'com/sakamoto/snort/androidruntime/VpnPacketProfile.java'
-ANDROID_JAR = os.environ.get(
-    'SAKAMOTO_ANDROID_ANDROID_JAR', '/home/js/android/lineage/prebuilts/sdk/36/public/android.jar')
 TEST = r'''
 package com.sakamoto.snort.androidruntime;
 import java.io.IOException;
@@ -57,14 +57,32 @@ public final class ProfileTest {
   }
 }
 '''
+
+
+def resolve_android_java():
+    result = subprocess.run(['bash', str(TOOLCHAIN), '--print-android-java'],
+                            text=True, capture_output=True)
+    if result.returncode:
+        raise SystemExit(f'Android Java environment error: {result.stderr.strip()}')
+    tools = dict(line.split('=', 1) for line in result.stdout.splitlines())
+    jar = tools['ANDROID_JAR']
+    try:
+        with ZipFile(jar) as platform:
+            platform.getinfo('android/content/Intent.class')
+    except (OSError, BadZipFile, KeyError) as error:
+        raise SystemExit(f'Android Java environment error: invalid android.jar {jar}: {error}')
+    return tools
+
+
+tools = resolve_android_java()
 with tempfile.TemporaryDirectory(prefix='vpn-packet-profile-') as folder:
     tmp = Path(folder)
     harness = tmp / 'ProfileTest.java'
     harness.write_text(TEST)
     # Capacity overrides exercise Debug. javac resolves the real variant's
     # constant but emits only the profile and harness for the host JVM.
-    subprocess.run(['javac', '-implicit:none', '-classpath', ANDROID_JAR,
+    subprocess.run([tools['JAVAC'], '-implicit:none', '-classpath', tools['ANDROID_JAR'],
                     '-sourcepath', os.pathsep.join(map(str, (MAIN_JAVA, DEBUG_JAVA))),
                     '-d', str(tmp), str(SOURCE), str(harness)], check=True)
-    subprocess.run(['java', '-ea', '-cp', str(tmp),
+    subprocess.run([tools['JAVA'], '-ea', '-cp', str(tmp),
                     'com.sakamoto.snort.androidruntime.ProfileTest'], check=True)

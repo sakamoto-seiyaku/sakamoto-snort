@@ -119,13 +119,18 @@ public final class AndroidRuntimeContractTest {
                         && destroy.contains("((ProductProfileRequest) task).cancel();")
                         && !destroy.contains("getQueue().clear()"),
                 "destruction drains the queue and completes discarded preference work");
+        String controlMessages = new String(
+                Files.readAllBytes(sources.resolve("control/ControlMessages.java")),
+                StandardCharsets.UTF_8);
         String request = sourceSection(service, "private final class ProductProfileRequest",
                 "private void handleProductProfile(");
         check(request.contains("replyProductProfile(reply, null, productProfileFailureCode(profile))")
                         && request.contains("if (destroying)")
-                        && request.contains("\"product_profile_read_failed\"")
-                        && request.contains("\"product_state_persistence_failed\"")
-                        && service.contains("Activity.RESULT_OK : Activity.RESULT_CANCELED"),
+                        && service.contains("ControlMessages.productProfileFailureCode;")
+                        && service.contains("ControlMessages.replyProductProfile(")
+                        && controlMessages.contains("\"product_profile_read_failed\"")
+                        && controlMessages.contains("\"product_state_persistence_failed\"")
+                        && controlMessages.contains("Activity.RESULT_OK : Activity.RESULT_CANCELED"),
                 "queued operations report read or persistence failure without running after destruction");
     }
 

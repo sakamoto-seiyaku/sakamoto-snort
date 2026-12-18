@@ -38,14 +38,14 @@ grep -q 'initialization plan never grants permissions, starts, or switches runti
 
 grep -q 'initializationPlanText' "$debug_activity"
 grep -q 'RuntimeProfileInitializationPlan.from' "$debug_activity"
-grep -q 'RuntimeService.notificationsReady' "$debug_activity"
+grep -q 'NotificationPermission.notificationsReady' "$debug_activity"
 grep -q 'VpnService.prepare(this) == null' "$debug_activity"
 grep -q 'Initialization: ' "$debug_activity"
 grep -q 'Recommended: ' "$debug_activity"
 grep -q 'Recovery: ' "$debug_activity"
 
 grep -q 'StartResult.NOTIFICATION_REQUIRED' "$backend"
-grep -q 'RuntimeService.notificationsReady(context)' "$backend"
+grep -q 'NotificationPermission.notificationsReady(context)' "$backend"
 grep -q 'context.startForegroundService(intent)' "$backend"
 grep -q 'notification_permission_required' "$service"
 grep -q 'stopForeground(true)' "$service"

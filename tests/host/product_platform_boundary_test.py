@@ -96,7 +96,7 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
                      " -w -t mangle -I OUTPUT -j ", " -w -t mangle -I INPUT -j ")
 
     def test_root_completion_consumes_exact_origin_once(self):
-        adapter = source(VPP + "product_root_nfqueue_adapter.c")
+        adapter = source("src/product/adapters/root/product_root_nfqueue_adapter.c")
         prepare = body(adapter, "product_root_nfqueue_prepare_completion")
         complete = body(adapter, "product_root_nfqueue_complete_from_graph")
         finish = body(adapter, "product_root_nfqueue_finish_completion")
@@ -121,7 +121,7 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
         self.assertEqual(complete.count("product_nfqueue_send_verdict ("), 1)
 
     def test_root_facts_do_not_invent_uid_or_wifi(self):
-        receive = body(source(VPP + "product_root_nfqueue_adapter.c"),
+        receive = body(source("src/product/adapters/root/product_root_nfqueue_adapter.c"),
                        "product_root_nfqueue_read_dispatch")
         self.require(
             receive, "product_network_snapshot_current ()",
@@ -183,7 +183,7 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
                      "product_vpn_tun_product_ready ()")
         self.require(body(plugin, "product_core_protection_running"),
                      "product_vpn_tun_product_ready ()")
-        ready = body(source(VPP + "product_vpn_tun_adapter.c"),
+        ready = body(source("src/product/adapters/vpn/product_vpn_tun_adapter.c"),
                      "product_vpn_tun_product_ready")
         self.require(ready, "product_vpn_tun_product_mode ()", "tun.tun_fd >= 0",
                      "product_vpn_uid_resolver_ready ()",
@@ -192,13 +192,14 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
         platform = source(JAVA + "VpnTunPlatformSession.java")
         self.assertRegex(platform, r"if \(RuntimeDebugFaultHooks\.ENABLE_TEST_FAULTS && graphValidation\)\s*\{\s*builder\.addAllowedApplication\(service\.getPackageName\(\)\);")
         self.assertIn("builder.addDnsServer(server)", platform)
-        tun = body(source(VPP + "product_vpn_tun_adapter.c"), "tun_read_ready")
+        tun = body(source("src/product/adapters/vpn/product_vpn_tun_adapter.c"), "tun_read_ready")
         self.require(tun, ".availability = tun.test_uid_known ? PRODUCT_PLATFORM_UID_KNOWN : 0",
                      ".direction = PRODUCT_PACKET_DIRECTION_OUTPUT",
                      ".provenance = PRODUCT_PACKET_PROVENANCE_VPN_TUN",
                      "product_network_snapshot_context (tun.snapshot_interface)")
         self.assertNotIn("PRODUCT_PLATFORM_IFINDEX_KNOWN", tun)
         self.assertFalse((ROOT / VPP / "product_vpn_udp4_adapter.c").exists())
+        self.assertFalse((ROOT / "src/product/adapters/vpn/product_vpn_udp4_adapter.c").exists())
 
     def test_definition_reader_ignores_prototypes_and_quoted_braces(self):
         self.assertEqual(body('void sample(int);\nif (!sample(1)) { fail(); }\n'

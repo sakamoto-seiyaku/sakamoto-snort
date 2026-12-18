@@ -5,7 +5,7 @@
 #include <sys/ioctl.h>
 static int test_ioctl (int, unsigned long, ...);
 #define ioctl test_ioctl
-#include "../../src/product/vpp/product_linux_network.c"
+#include "../../src/product/adapters/linux/product_linux_network.c"
 #undef ioctl
 
 static int wireless_ok, link_ok, current_ifindex = 7, change_index;

@@ -11,8 +11,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Fixture headers/wrappers remain isolated, but immutable Rust dependencies
-# must not be rebuilt into a fresh /tmp target directory for every check.
+# This check takes its own cargo/host lock, both standalone and after the
+# regression runner releases its Rust-stage lock.
+# shellcheck source=tools/product/build-cache.sh
 source "$repo_root/tools/product/build-cache.sh"
 product_open_build_cache "$repo_root" cargo/host "$fixture_root" \
   "purpose=vapi-build-contract" \
@@ -20,93 +21,72 @@ product_open_build_cache "$repo_root" cargo/host "$fixture_root" \
   "cargo=$(cargo --version)" \
   "compiler=$(cc --version | head -n 1)"
 
-mkdir -p "$fixture_root/include" "$fixture_root/generated/vapi" "$fixture_root/bin"
+wrappers="$repo_root/tests/host/fixtures/vapi-build"
+logs="$fixture_root/logs"
+mkdir -p "$fixture_root/include" "$fixture_root/generated/vapi" "$fixture_root/lib" "$logs"
 touch "$fixture_root/vapi-source.c"
-# This contract inspects the build invocation; the real patch application is
-# covered by the built Host and Android artifacts.
-cat >"$fixture_root/bin/patch" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-[[ "$#" == 7 && "$1" == --batch && "$2" == --forward && "$3" == --fuzz=0 &&
-   "$4" == -o && "$6" == "$SAKAMOTO_PRODUCT_VAPI_SOURCE" &&
-   "$7" == */src/product/vpp/product-vapi-uds.patch && -s "$7" ]]
-cp "$6" "$5"
-EOF
-chmod +x "$fixture_root/bin/patch"
 
-# Exercise the Cargo build-script seam without needing an external VPP tree.
-# The compiler wrapper requires Host endian compatibility but rejects warning
-# suppressions applied to the whole project-owned translation unit.
-cc_wrapper="$fixture_root/cc"
-cat >"$cc_wrapper" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-args=" $* "
-# Dependencies such as bundled SQLite have their own compiler contract. Keep
-# this fixture's fake-header checks scoped to the Product-owned C boundary.
-if [[ "$args" == *"/vapi.c "* ]]; then
-  # The private upstream object must not export dynamic VAPI entry points.
-  required_flags=(-fvisibility=hidden)
-elif [[ "$args" != *"/src/product/native/"* ]]; then
-  exec "$SAKAMOTO_TEST_REAL_CC" "$@"
-else
-  required_flags=(-Werror)
-  # The observation transport deliberately uses GNU C11; generated VAPI is
-  # strict C11 and needs the explicit glibc endian feature switch.
-  if [[ "$args" != *"product_observation_transport.c "* ]]; then
-    required_flags+=(-D_DEFAULT_SOURCE=1)
-  fi
-fi
-for required in "${required_flags[@]}"; do
-  if [[ "$args" != *" $required "* ]]; then
-    echo "missing Host generated-VAPI compiler flag: $required" >&2
-    exit 1
-  fi
-done
-for forbidden in -Wno-unused-parameter -Wno-sign-compare; do
-  if [[ "$args" == *" $forbidden "* ]]; then
-    echo "translation-unit-wide generated-VAPI suppression: $forbidden" >&2
-    exit 1
-  fi
-done
-output=""
-while [[ "$#" -gt 0 ]]; do
-  if [[ "$1" == -o && "$#" -ge 2 ]]; then
-    output="$2"
-    break
-  fi
-  shift
-done
-[[ -n "$output" ]] || exit 1
-: >"$output"
-EOF
-chmod +x "$cc_wrapper"
-
-ar_wrapper="$fixture_root/ar"
-cat >"$ar_wrapper" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ " $* " != *"libsakamoto_product_"* ]]; then
-  exec "$SAKAMOTO_TEST_REAL_AR" "$@"
-fi
-[[ "$#" -ge 2 ]] || exit 1
-: >"$2"
-EOF
-chmod +x "$ar_wrapper"
-
+# Fresh input paths invalidate only Product's build script. Dependencies see
+# the same toolchain and the same profile on every run.
 CARGO_TARGET_DIR="$PRODUCT_BUILD_CACHE_DIR" \
-PATH="$fixture_root/bin:$PATH" \
-SAKAMOTO_TEST_REAL_CC="$(command -v cc)" \
-SAKAMOTO_TEST_REAL_AR="$(command -v ar)" \
-CC="$cc_wrapper" \
-AR="$ar_wrapper" \
+SAKAMOTO_PRODUCT_VAPI_CC_WRAPPER="$wrappers/cc-wrapper.sh" \
+SAKAMOTO_PRODUCT_VAPI_AR_WRAPPER="$wrappers/ar-wrapper.sh" \
+SAKAMOTO_PRODUCT_VAPI_PATCH_WRAPPER="$wrappers/patch-wrapper.sh" \
+SAKAMOTO_VAPI_CONTRACT_LOG_DIR="$logs" \
 SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR="$fixture_root/include" \
 SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$fixture_root/generated/vapi" \
 SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$fixture_root/lib" \
 SAKAMOTO_PRODUCT_VAPI_SOURCE="$fixture_root/vapi-source.c" \
 SAKAMOTO_PRODUCT_VAPI_REQUIRED=1 \
-  cargo check --locked --offline --quiet --manifest-path "$repo_root/Cargo.toml" \
-    -p sakamoto-product-core --lib
+  cargo check --locked --offline --quiet --profile host-vapi-contract \
+    --manifest-path "$repo_root/Cargo.toml" --message-format=json-render-diagnostics \
+    -p sakamoto-product-native-sys -p sakamoto-product-core \
+    -p sakamoto-product-host -p sakamoto-product-runtime-ffi >"$logs/cargo.jsonl"
+
+# Use this invocation's Cargo events, not build outputs from an older slot.
+python3 -B - "$logs/cargo.jsonl" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+required = {"sakamoto_product_native_sys", "sakamoto_product_core_lib",
+            "sakamoto_product_core", "sakamoto-product-core-host"}
+targets = {}
+scripts = {}
+for line in Path(sys.argv[1]).read_text().splitlines():
+    event = json.loads(line)
+    if event["reason"] == "compiler-artifact":
+        targets[event["target"]["name"]] = event["package_id"]
+    elif event["reason"] == "build-script-executed":
+        scripts[event["package_id"]] = event
+if missing := required - targets.keys():
+    raise SystemExit(f"missing VAPI targets: {sorted(missing)}")
+for name in ("sakamoto_product_native_sys", "sakamoto_product_core_lib"):
+    script = scripts[targets[name]]
+    if "product_vapi" not in script["cfgs"]:
+        raise SystemExit(f"{name} did not select VAPI")
+    if name == "sakamoto_product_native_sys":
+        output = Path(script["out_dir"]).parent / "output"
+        if "cargo:mode=vapi" not in output.read_text().splitlines():
+            raise SystemExit("Native Sys did not publish VAPI metadata")
+PYTHON
+product_close_build_cache
+
+# A cached Cargo success without this run's wrapper calls is a failure.
+require_call() {
+  local tool="$1" fragment="$2"
+  if ! grep -Fq -- "$fragment" "$logs/$tool.log"; then
+    echo "missing Product VAPI $tool invocation: $fragment" >&2
+    exit 1
+  fi
+}
+require_call cc "/src/product/native/sakamoto_product_vapi.c "
+require_call cc "/src/product/native/product_observation_transport.c "
+require_call patch "$fixture_root/vapi-source.c "
+require_call cc "/vapi.c "
+require_call ar "/sakamoto_product_vapi_abi.o"
+require_call ar "/product_observation_transport.o "
+require_call ar "/product_vapi_client.o"
 
 # Project-owned C must retain -Werror for the same two warning classes emitted
 # by generated headers, as well as unrelated compiler diagnostics.

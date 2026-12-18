@@ -8,7 +8,8 @@ lifecycle="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/andro
 jni="$repo_root/app/android-runtime/src/main/native/sakamoto_product_core_jni.c"
 java_native="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeControlNative.java"
 abi="$repo_root/src/product/include/sakamoto_product_abi.h"
-rust="$repo_root/crates/product-core/src/lib.rs"
+rust="$repo_root/crates/product-core/src/error.rs"
+rust_lib="$repo_root/crates/product-core/src/lib.rs"
 
 test -f "$service"
 test -f "$lifecycle"
@@ -16,6 +17,9 @@ test -f "$jni"
 test -f "$java_native"
 test -f "$abi"
 test -f "$rust"
+test -f "$rust_lib"
+grep -Fxq 'mod error;' "$rust_lib"
+grep -Fxq 'pub use error::{ErrorCode, ProductError};' "$rust_lib"
 
 # A non-zero native status is already a typed result. The supervisor must
 # expose that result at the visible Product Core failure seam instead of
@@ -31,6 +35,8 @@ grep -Fq 'product_core_api_unavailable' "$lifecycle"
 grep -Fq 'product_core_query_failed' "$lifecycle"
 grep -Fq 'SAKAMOTO_PRODUCT_DISCONNECT_FAILED UINT32_C(11)' "$abi"
 grep -Fq 'DisconnectFailed' "$rust"
+grep -Fq '11 => Self::DisconnectFailed,' "$rust"
+grep -Fq 'Self::DisconnectFailed => 11,' "$rust"
 
 # Readiness must compare against the installed artifact identity supplied by
 # RuntimeService; the old self-expected overload could accept a reply's own

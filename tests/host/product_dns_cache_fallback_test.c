@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Fault retained bytes after a valid public insertion. No production mutation
  * API is added. Both eligibility and mature-codec failures must use upstream. */
-#include "../../src/product/vpp/product_dns_proxy.c"
+#include "../../src/product/core/dns/product_dns_proxy.c"
 #define main dns_cache_behavior_suite
 #include "product_dns_cache_test.c"
 #undef main

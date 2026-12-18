@@ -4,8 +4,8 @@ from pathlib import Path
 import re
 ROOT=Path(__file__).resolve().parents[2]
 graph=(ROOT/'src/product/vpp/product_packet_graph.c').read_text()
-entry=(ROOT/'src/product/vpp/product_flow_entry.c').read_text()
-header=(ROOT/'src/product/vpp/product_flow_entry.h').read_text()
+entry=(ROOT/'src/product/runtime/flow/product_flow_entry.c').read_text()
+header=(ROOT/'src/product/runtime/flow/product_flow_entry.h').read_text()
 plugin=(ROOT/'src/product/vpp/product_core_plugin.c').read_text()
 def body(name):
  m=re.search(r'\n'+name+r' \([^;]*?\n\{',graph,re.S);assert m,name

@@ -5,8 +5,8 @@ import re
 
 ROOT = Path(__file__).resolve().parents[2]
 graph = (ROOT/'src/product/vpp/product_packet_graph.c').read_text()
-packet = (ROOT/'src/product/vpp/product_packet.c').read_text()
-adapter = (ROOT/'src/product/vpp/product_root_nfqueue_adapter.c').read_text()
+packet = (ROOT/'src/product/core/packet/product_packet.c').read_text()
+adapter = (ROOT/'src/product/adapters/root/product_root_nfqueue_adapter.c').read_text()
 
 
 def body(source, name):

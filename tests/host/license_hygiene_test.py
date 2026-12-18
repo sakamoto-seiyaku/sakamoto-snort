@@ -41,7 +41,7 @@ APACHE_HEADER_RE = re.compile(
 # Exact repo-relative paths inside OWN_CODE_ROOTS that intentionally retain an
 # upstream third-party license and must NOT be overwritten to AGPL-3.0-only.
 THIRD_PARTY_ALLOWLIST: dict[str, dict[str, tuple[str, ...]]] = {
-    "src/product/vpp/product_flow_tcp.c": {
+    "src/product/core/ct/product_flow_tcp.c": {
         "required": (
             f"/* {SPDX_TAG}: BSD-2-Clause */",
             "Copyright (c) 2015, 2016 Nicira, Inc.",
@@ -476,7 +476,7 @@ class LicenseGuardNegativeTest(unittest.TestCase):
         self.assertTrue(any("synthetic_boilerplate.py" in e for e in errors), errors)
 
     def test_rejects_overwritten_third_party_allowlist_file(self) -> None:
-        tcp_file = self.tmp / "src" / "product" / "vpp" / "product_flow_tcp.c"
+        tcp_file = self.tmp / "src" / "product" / "core" / "ct" / "product_flow_tcp.c"
         tcp_file.parent.mkdir(parents=True)
         tcp_file.write_text(
             f"/* {SPDX_TAG}: AGPL-3.0-only */\n",

@@ -7,15 +7,18 @@ tests/run-core-regression.sh --host
 tests/run-core-regression.sh --pixel6a
 ```
 
-`--host` reuses `build-output/host-tests` and its Cargo target cache under an
-exclusive lock. Configure the tree with assertions enabled (use `Debug` and
-leave `-DNDEBUG` out of the C flags). The runner covers
-the `sakamoto-product-core` Cargo tests with `test-fault-hooks` enabled, six native tests (Host ABI,
-rule configuration, L4 policy, Flow entry, DNS query and DNS response), five
-CTest contracts (repository navigation, reference naming, VPP build, Android
-runtime and teardown), and the S54 Root permission, S54 upgrade/rollback and
-S57 runtime profile initialization contracts. The latter two inspect the
-matrix sources; they do not upgrade or reconfigure a device.
+`tests/run-core-regression.sh --host` is the default Host gate. It locks and reuses
+`build-output/host-tests` and `build-output/host-hev-tests` with assertions enabled.
+It runs offline tests and doctests for the [11-crate workspace](../Cargo.toml)
+with the root [Cargo.lock](../Cargo.lock), separate fault-hook and Release checks,
+root and HEV CTest cases, Shell/Python contracts, Android Debug and Release Candidate
+Java compilation, and architecture checks.
+
+The [seven C areas](../docs/current/README.md#code-responsibilities) are
+`core`, `runtime`, `adapters`, `bridge`, `native`, `vpp` and `include`.
+CMake prebuilds the native fixtures. Ordinary [Host tests](host/README.md)
+run those binaries; see the [inventory](host/gate/inventory.toml) for test ownership
+and the distinction between daily checks and separate qualification runs.
 
 `--pixel6a` targets `28201JEGR0XPAJ`; use `--device SERIAL` for another
 prepared Android test device. The [S332 smoke](device/s332-debug-query.py)
@@ -33,8 +36,10 @@ the installed APK; set `SAKAMOTO_CORE_APK` only for an intentional in-place
 update with an existing build. It uses the retained S61 Host artifact in
 `build-output/s61-recognition-20261102/product-vpp-host` by default; set
 `SAKAMOTO_CORE_HOST_ARTIFACT` to use another compatible Product Host build.
-Find the result and restoration details in the printed evidence directory's
-`device-result.json`. Both the runner and direct S332 invocations use the same
+The runner then checks [S344 control IPC](device/s344-control-ipc.py) in the same
+session. Set `SAKAMOTO_CORE_CONTROL_CLIENT` to select an existing arm64
+`sakamoto-control` binary. The printed evidence directory contains
+`s332/device-result.json` and `s344/`. The runner and direct S332 invocations use the same
 per-device lock; a second invocation for that serial exits before touching it.
 
 If WSL's Windows ADB bridge times out and a local SDK ADB server already sees
@@ -68,8 +73,21 @@ The [S319 observation shutdown regression](evidence/s319_shutdown_prefix.py)
 generates actual Adapter QUERY/STOPPED records and exercises the real C transport,
 consumer close and SQLite reopen with explicit existing Host dependencies and a
 persistent Product Cargo cache. Its five native shutdown methods are ignored by
-ordinary `cargo test`; use the dependency-qualified invocation in the
-[S319 evidence record](../docs/testing/2026-10-27_S319_DNS_ANSWER_CACHE.md#reproduction-and-retained-evidence).
+ordinary `cargo test`. From the repository root, with the Host artifact,
+pinned VPP stage and configured `build-output/host-tests` tree in place, run:
+
+```sh
+rtk proxy python3 -B tests/evidence/s319_shutdown_prefix.py \
+  --host-artifact build-output/product-vpp-host \
+  --vpp-include build-output/product-vpp-host-stage-s296/source/build-root/install-vpp-native/vpp/include \
+  --target-dir build-output/.cache-v2/cargo/host \
+  --output "build-output/s319-shutdown-prefix-$(date +%Y%m%d-%H%M%S)"
+```
+
+Use a fresh output directory for each run. The
+[S319 evidence record](../docs/testing/2026-10-27_S319_DNS_ANSWER_CACHE.md#reproduction-and-retained-evidence)
+preserves the historical pre-v2 baseline commands; use the Build Cache v2
+target above for current runs.
 
 The [S319 allocation-history regression](evidence/s319_cache_resource.py) uses
 the same explicit Host dependency arguments. It injects actual Adapter `malloc`

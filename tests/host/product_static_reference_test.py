@@ -4,12 +4,15 @@
 Logical AST + packet facts produce expectations. The separate encoder supplies
 source bytes to the real compiler, and only the public match result is compared.
 """
+from collections import namedtuple
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import ctypes as C
+from functools import lru_cache
 import ipaddress
+import multiprocessing
+import os
 from pathlib import Path
 import random
-import subprocess
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 U8, U16, U32, U64 = C.c_uint8, C.c_uint16, C.c_uint32, C.c_uint64
@@ -56,6 +59,13 @@ class Plan(C.Structure):
     _fields_ = [(n, U32) for n in ('direct_rules', 'factorized_rules', 'residual_rules', 'condition_items',
                                   'query_state_bytes', 'compile_scratch_bytes', 'publication_peak_bytes')]
 
+# Only immutable address values are shared between scenarios.
+_address = lru_cache(maxsize=256)(ipaddress.ip_address)
+
+@lru_cache(maxsize=256)
+def _network(prefix):
+    return ipaddress.ip_network(prefix, strict=False)
+
 # No production opcodes, compiled entries, indexes, masks or caches here.
 def logical_truth(expr, facts):
     op, *args = expr
@@ -84,7 +94,7 @@ def logical_truth(expr, facts):
     if fact is None: return None
     if op == 'lpi': return args[0] in fact
     if op in ('src', 'dst'):
-        return ipaddress.ip_address(fact) in ipaddress.ip_network(args[0], strict=False)
+        return _address(fact) in _network(args[0])
     if op in ('sport', 'dport'):
         return args[0] <= fact <= args[1]
     return fact == args[0]
@@ -126,7 +136,7 @@ def encode(expr):
         return bytes([7 if op == 'network' else 8])+args[0].to_bytes(4, 'little')
     if op in ('sport', 'dport'):
         return bytes([11 if op == 'sport' else 12])+b''.join(n.to_bytes(2, 'little') for n in args)
-    net = ipaddress.ip_network(args[0], strict=False)
+    net = _network(args[0])
     return bytes([9 if op == 'src' else 10, net.version, net.prefixlen])+net.network_address.packed.ljust(16, b'\0')
 
 def packet(facts):
@@ -137,8 +147,8 @@ def packet(facts):
         setattr(p, 'network_context_id' if key == 'network' else field, facts[key] or 0)
     p.ports_available = facts['sport'] is not None and facts['dport'] is not None
     p.source_port, p.destination_port = facts['sport'] or 0, facts['dport'] or 0
-    p.source_address[:] = ipaddress.ip_address(facts['src']).packed.ljust(16, b'\0')
-    p.destination_address[:] = ipaddress.ip_address(facts['dst']).packed.ljust(16, b'\0')
+    p.source_address[:] = _address(facts['src']).packed.ljust(16, b'\0')
+    p.destination_address[:] = _address(facts['dst']).packed.ljust(16, b'\0')
     p.ct_state, p.flow_direction = facts.get("ct") or 0, facts.get("flowdir") or 0
     p.ct_state_known, p.flow_direction_known = facts.get("ct") is not None, facts.get("flowdir") is not None
     p.protocol_set_known = facts.get("lpi") is not None
@@ -163,118 +173,21 @@ def logical(expr, identity=10, priority=1, order=0, action=2, mode=0, uid=17):
 BASE = dict(uid=17, family=4, protocol=17, direction=3, network=1, interface=9,
             src='192.0.2.1', dst='198.51.100.255', sport=0, dport=65535, ct=None, flowdir=None, lpi=None)
 
-def run(lib, prepared=False):
-    global DOMAIN_BACKEND
-    lib.product_domains_build.argtypes = [C.POINTER(DomainSource),C.POINTER(C.c_void_p)]
-    lib.product_domains_match.argtypes = [C.c_void_p,C.c_char_p,C.c_size_t]
-    lib.product_domains_match.restype = U64
-    lib.product_domains_destroy.argtypes = [C.c_void_p]
-    domains = DomainSource(list_count=64)
-    for number, entries in DOMAIN_LISTS.items():
-        for mode, name in entries:
-            raw_name=name.encode('ascii')
-            entry=domains.entries[domains.entry_count]
-            entry.list=number;entry.mode=int(mode=='descendants');entry.length=len(raw_name)
-            entry.name[:len(raw_name)]=raw_name;domains.entry_count+=1
-    index=C.c_void_p()
-    assert lib.product_domains_build(C.byref(domains),C.byref(index)) == 0
-    DOMAIN_BACKEND=lambda name: lib.product_domains_match(index,name.encode('ascii'),len(name))
-    count = 0
-    lib.product_l4_policy_default_budget.restype = Budget
-    lib.product_l4_policy_compile_with_budget.argtypes = [C.c_void_p, C.POINTER(Rule), C.c_size_t, C.POINTER(Budget)]
-    def compare(rules, facts, hand_winner=None):
-        nonlocal count
-        expected = ordered_reference(rules, facts)
-        if hand_winner is not None: assert expected['rule_id'] == hand_winner, (rules, facts, expected, hand_winner)
-        raw = (Rule*len(rules))(*(source(r) for r in rules))
-        for path in ('direct', 'factorized', 'residual'):
-            # Public compiler owns its opaque output; the test never inspects it.
-            view = C.create_string_buffer(128*1024)
-            budget = lib.product_l4_policy_default_budget()
-            if path != 'direct': budget.direct_entries = 0
-            if path == 'residual': budget.factor_rules = 0
-            assert lib.product_l4_policy_compile_with_budget(view, raw, len(rules), C.byref(budget)) == 0
-            result = Result()
-            assert lib.product_l4_policy_match(view, C.byref(packet(facts)), C.byref(result)) == 0
-            actual = {key: getattr(result, key) for key in expected}
-            assert actual == expected, (rules, facts, expected, actual)
-            # Compare actual split execution with identical inputs. A pre-flow
-            # whole winner is final; only NoMatch runs the post-flow program.
-            early = Result()
-            early_facts = facts | dict(ct=None, flowdir=None, lpi=None, sni=None)
-            assert lib.product_l4_policy_match_position(view, C.byref(packet(early_facts)), 1, C.byref(early)) == 0
-            optimized = early
-            if not early.evaluation:
-                optimized = Result()
-                assert lib.product_l4_policy_match_position(view, C.byref(packet(facts)), 2, C.byref(optimized)) == 0
-            assert {key: getattr(optimized, key) for key in expected} == expected, (rules, facts, expected, optimized.rule_id)
-            if expected['rule_id']:
-                assert result.evaluation == 1 and result.stage_verdict == (expected['actual_action'] == 2)
-            else: assert result.evaluation == 0
-            # T11: same complete result through cold and hot worker-private
-            # queries, then availability/value changes against this same cache.
-            cache = C.create_string_buffer(64*1024)
-            identity = CacheIdentity(1, count+1, 123, 1)
-            for changed in (facts, facts | dict(ct=None, flowdir=None, network=None,
-                                               interface=None, direction=None, lpi=None), facts | dict(lpi={1002}), facts | dict(lpi={1002,1003}), facts | dict(lpi={1006}), facts | dict(lpi={1004,1006}), facts | dict(lpi={1008}), facts | dict(lpi={1003,1008,1010}), facts | dict(lpi={1007,1009}), facts | dict(lpi={1011}), facts | dict(lpi={1012,1014}), facts | dict(lpi={1013,1015}), facts | dict(lpi={1003,1008,1010,1014}), facts | dict(lpi={1016}), facts | dict(lpi={1016,1017}), facts | dict(lpi={1017,1018}), facts | dict(lpi={1019}), facts | dict(lpi={1020}), facts | dict(lpi={1016,1017,1018,1019,1020}), facts | dict(lpi={1003},sni=None), facts | dict(lpi={1003},sni="name"), facts | dict(lpi={1003},sni="absent"), facts | dict(lpi={1020},sni="absent"), facts | dict(lpi={1004},sni=None), facts | dict(lpi={1004},sni="name"), facts | dict(lpi={1004},sni="absent"), facts | dict(lpi={1004,1006},sni="absent"), facts | dict(lpi={1004,1011,1020},sni="name"), facts | dict(lpi={1003},sni="name",name="other.test"), facts | dict(lpi={1004},sni="name",name="foo.example.com"), facts | dict(lpi={1003},sni="name",name="badexample.com"), facts):
-                wanted = ordered_reference(rules, changed)
-                for repeat in range(2):
-                    cached = Result()
-                    assert lib.product_l4_policy_match_cached(cache, view, C.byref(packet(changed)),
-                        C.byref(identity), 0, C.byref(cached)) == 0
-                    assert {key:getattr(cached,key) for key in wanted} == wanted, (path,rules,changed,wanted,cached.rule_id)
-                    if repeat: assert cached.probes == cached.key_probes == cached.subtable_probes == 0
-            # Split queries share storage, never partial evidence or results.
-            for repeat in range(2):
-                pre = Result()
-                assert lib.product_l4_policy_match_cached(cache,view,C.byref(packet(early_facts)),
-                    C.byref(identity),1,C.byref(pre)) == 0
-                final = pre
-                if not pre.evaluation:
-                    final = Result()
-                    assert lib.product_l4_policy_match_cached(cache,view,C.byref(packet(facts)),
-                        C.byref(identity),2,C.byref(final)) == 0
-                assert {key:getattr(final,key) for key in expected} == expected
-            if prepared:
-                # The opaque query is borrowed from this protected immutable
-                # view. Static facts stay fixed; POST receives current dynamic
-                # producers, rather than the PRE packet's unknown facts.
-                for repeat in range(2):
-                    query = C.create_string_buffer(256)
-                    before, after = packet(early_facts), packet(facts)
-                    assert lib.product_l4_policy_prepare(view,C.byref(before),query) == 0
-                    pre = Result()
-                    assert lib.product_l4_policy_match_prepared_cached(cache,query,C.byref(before),
-                        C.byref(identity),1,C.byref(pre)) == 0
-                    final = pre
-                    if not pre.evaluation:
-                        final = Result()
-                        assert lib.product_l4_policy_match_prepared_cached(cache,query,C.byref(after),
-                            C.byref(identity),2,C.byref(final)) == 0
-                        assert final.subject_probes == 0
-                    assert {key:getattr(final,key) for key in expected} == expected
-            count += 1
+SCENARIO_COUNT = 18_490
+SHARD_COUNT = 30
+PLANS = ('direct', 'factorized', 'residual')
+Scenario = namedtuple('Scenario', 'rules facts hand_winner positions', defaults=(None, None))
 
+
+def collision_rules():
+    return [logical(('dport', p, p), identity=1000+p, priority=p%3, order=127-p)
+            for p in range(128)]
+
+
+def scenarios():
+    """Generate once in serial order; yielded cases must not be mutated later."""
     def placed(rules, facts, pre_id, post_id):
-        raw = (Rule*len(rules))(*(source(r) for r in rules))
-        view = C.create_string_buffer(128*1024)
-        assert lib.product_l4_policy_compile(view, raw, len(rules)) == 0
-        for position, identity in [(1, pre_id), (2, post_id)]:
-            result = Result()
-            assert lib.product_l4_policy_match_position(view, C.byref(packet(facts)), position, C.byref(result)) == 0
-            assert result.rule_id == identity, (position, identity, result.rule_id)
-        compare(rules, facts)
-
-    # Prove the LPI combinations below actually exercise the advertised plans.
-    for bounds, forced, expected_plan in [((1,6),False,(1,0,0)),
-                                          ((1,65534),False,(0,1,0)),
-                                          ((1,65534),True,(0,0,1))]:
-        r=source(logical(('and',('and',('sport',*bounds),('dport',*bounds)),('lpi',1003))))
-        view=C.create_string_buffer(128*1024);budget=lib.product_l4_policy_default_budget()
-        if forced:budget.direct_entries=budget.factor_rules=0
-        assert lib.product_l4_policy_compile_with_budget(view,C.byref(r),1,C.byref(budget))==0
-        plan=Plan();lib.product_l4_policy_plan_resources(view,C.byref(plan))
-        assert (plan.direct_rules,plan.factorized_rules,plan.residual_rules)==expected_plan
+        return Scenario(rules, facts, positions=(pre_id, post_id))
 
     # R1: each published identity includes NOT and full-set cache transitions.
     for target in tuple(range(1001,1021)):
@@ -288,10 +201,10 @@ def run(lib, prepared=False):
                            logical(('lpi',1002),identity=30,priority=3,action=1),
                            logical(('family',4),identity=40,priority=4,action=1)]
                     for port in (0,1,6,7,65534,65535):
-                        compare(rules, BASE | dict(lpi=published,sport=port,dport=port))
+                        yield Scenario(rules, BASE | dict(lpi=published,sport=port,dport=port))
             for expr, truth in [(('lpi',target), None if published is None else target in published),
                                 (('not',('lpi',target)), None if published is None else target not in published)]:
-                compare([logical(expr)], BASE | dict(lpi=published),10 if truth is True else 0)
+                yield Scenario([logical(expr)], BASE | dict(lpi=published),10 if truth is True else 0)
 
     # T10: 16 / 32 / 900 exact-mask products and every range edge, with
     # same-action competitors, observe mode and dynamic whole-rule placement.
@@ -307,7 +220,7 @@ def run(lib, prepared=False):
             for sport in (0,1,3,6,7,30,31,65534,65535,None):
                 for dport in (0,1,6,7,30,31,65534,65535,None):
                     for ct in (None,1,2):
-                        compare(list(reversed(rules)), BASE | dict(sport=sport,dport=dport,ct=ct,
+                        yield Scenario(list(reversed(rules)), BASE | dict(sport=sport,dport=dport,ct=ct,
                             network=None,interface=9))
 
     # T09: equal masks across priority, same action/different winners, residual
@@ -321,32 +234,21 @@ def run(lib, prepared=False):
         for port in (0, 99, 100, 127, 128, 150, 199, 200, 255, 65535):
             for network in (None, 1, 7):
                 for ct in (None,1,2):
-                    compare(rules, BASE | dict(dport=port, network=network, ct=ct))
+                    yield Scenario(rules, BASE | dict(dport=port, network=network, ct=ct))
     # 128 distinct exact keys share one mask; pigeonhole forces hash collisions.
     # Every winner and NoMatch is checked; rejected high Rank keys cannot hide a
     # later matching key. Every candidate remains one whole source identity.
-    rules = [logical(('dport',p,p), identity=1000+p, priority=p%3, order=127-p)
-             for p in range(128)]
+    rules = collision_rules()
     for port in range(130):
-        compare(list(reversed(rules)), BASE | dict(dport=port))
-    raw = (Rule*len(rules))(*(source(r) for r in rules))
-    view = C.create_string_buffer(128*1024)
-    assert lib.product_l4_policy_compile(view, raw, len(rules)) == 0
-    resources = (U32*4)()
-    lib.product_l4_policy_index_resources(view, resources)
-    assert resources[0] == 1 and resources[1] == 128
-    result = Result()
-    assert lib.product_l4_policy_match(view, C.byref(packet(BASE | dict(dport=129))), C.byref(result)) == 0
-    assert result.probes == 0 and result.key_probes <= 128
-    assert result.subtable_probes + result.key_probes + result.probes + result.subject_probes <= resources[3]
+        yield Scenario(list(reversed(rules)), BASE | dict(dport=port))
 
     # A -> B -> C: C is disjoint from dynamic A but overlaps propagated B.
     # All priorities tie: explicit order then identity must drive propagation.
     chain = [logical(('and',('ct',2),('dport',100,100)),identity=10,order=0),
              logical(('dport',100,200),identity=20,order=1,action=1),
              logical(('dport',200,300),identity=30,order=1)]
-    placed(list(reversed(chain)), BASE | dict(dport=250,ct=2), 0, 30)
-    placed(chain, BASE | dict(dport=150,ct=2), 0, 20)
+    yield placed(list(reversed(chain)), BASE | dict(dport=250,ct=2), 0, 30)
+    yield placed(chain, BASE | dict(dport=150,ct=2), 0, 20)
     # SNI applicability belongs to the whole rule, before Boolean evaluation.
     for published in (None,set(),{1003},{1004},{1020},{1003,1008,1010},{1014}):
         for sni in (None,'name','absent'):
@@ -356,14 +258,14 @@ def run(lib, prepared=False):
                          ('not',('and',('family',6),('no_sni',)))):
                 for mode in (0,1):
                     rules=[logical(expr,mode=mode),logical(('family',4),identity=20,priority=2,action=1)]
-                    compare(rules,BASE | dict(lpi=published,sni=sni))
+                    yield Scenario(rules,BASE | dict(lpi=published,sni=sni))
     # Cross index range splits, losing predicates, placement and cache guards.
     for limits in ((1,65534),(0,65535),(100,60000)):
         for sni in (None,'name','absent'):
             expr=('and',('and',('sport',*limits),('dport',*limits)),('no_sni',))
             rules=[logical(expr,mode=1),logical(('not',('no_sni',)),identity=20,priority=2),
                    logical(('family',4),identity=30,priority=3,action=1)]
-            compare(rules,BASE | dict(lpi={1003},sni=sni,sport=123,dport=443))
+            yield Scenario(rules,BASE | dict(lpi={1003},sni=sni,sport=123,dport=443))
 
     # T18: independent label-list semantics -> real rax -> complete rule result.
     # A shorter parent can beat a longer name, and same-action losers still
@@ -383,8 +285,8 @@ def run(lib, prepared=False):
                            logical(('and',('domain',4),('lpi',1003)),identity=20,priority=2),
                            logical(('domain',2),identity=30,priority=3),
                            logical(('family',4),identity=40,priority=4,action=1)]
-                    compare(rules,BASE | dict(lpi=published,sni=state,name=name,dport=443))
-    compare([logical(('domain',2),identity=10,priority=1),
+                    yield Scenario(rules,BASE | dict(lpi=published,sni=state,name=name,dport=443))
+    yield Scenario([logical(('domain',2),identity=10,priority=1),
              logical(('domain',4),identity=20,priority=2)],
             BASE | dict(lpi={1003},sni='name',name='foo.example.com'),10)
 
@@ -395,21 +297,21 @@ def run(lib, prepared=False):
              (('dst','203.0.113.0/24'),('dst','198.51.100.0/24')),
              (('sport',10,20),('sport',0,0)), (('dport',10,20),('dport',65535,65535))]
     for dynamic,static in pairs:
-        placed([logical(('and',('ct',2),dynamic)),logical(static,identity=20,priority=2,mode=1)],
+        yield placed([logical(('and',('ct',2),dynamic)),logical(static,identity=20,priority=2,mode=1)],
                BASE | dict(ct=2),20,0)
-    placed([logical(('family',4),mode=1),logical(('ct',2),identity=20,priority=2)],
+    yield placed([logical(('family',4),mode=1),logical(('ct',2),identity=20,priority=2)],
            BASE | dict(ct=2),10,20)
     # OR hull includes both arms; NOT of a false dynamic conjunction must widen.
-    placed([logical(('and',('ct',2),('or',('dport',100,100),('dport',300,300)))),
+    yield placed([logical(('and',('ct',2),('or',('dport',100,100),('dport',300,300)))),
             logical(('dport',300,300),identity=20,priority=2)], BASE | dict(dport=300,ct=1),0,20)
-    placed([logical(('not',('and',('ct',2),('dport',100,100)))),
+    yield placed([logical(('not',('and',('ct',2),('dport',100,100)))),
             logical(('dport',300,300),identity=20,priority=2)], BASE | dict(dport=300,ct=2),0,10)
     # Exhaust bounded proof through a long indirectly propagated chain. A final
     # disjoint rule conservatively defers; matching remains complete.
     long_chain=[logical(('and',('ct',2),('dport',0,1)),identity=100)]
     long_chain += [logical(('dport',i,i+1),identity=100+i,priority=i+1) for i in range(1,91)]
     long_chain += [logical(('dport',500,500),identity=1000,priority=1000)]
-    placed(long_chain, BASE | dict(dport=500,ct=1),0,1000)
+    yield placed(long_chain, BASE | dict(dport=500,ct=1),0,1000)
 
     # Calibrate every new leaf before generated comparisons. Literal outcomes
     # include both current endpoints, family mismatch, /0, /32, /128, and edges.
@@ -432,8 +334,8 @@ def run(lib, prepared=False):
     for expr, changes, truth in cases:
         facts = BASE | changes
         assert logical_truth(expr, facts) is truth
-        compare([logical(expr)], facts, 10 if truth is True else 0)
-        compare([logical(('not', expr))], facts, 10 if truth is False else 0)
+        yield Scenario([logical(expr)], facts, 10 if truth is True else 0)
+        yield Scenario([logical(('not', expr))], facts, 10 if truth is False else 0)
     # Hand-calibrated CT leaves, independent availability, and mixed Rank.
     for state in (None, 1, 2, 3):
         for direction in (None, 1, 2):
@@ -441,14 +343,14 @@ def run(lib, prepared=False):
             for expr, hit in [(('ct',2),state==2), (('flowdir',2),direction==2),
                               (('not',('ct',2)),state in (1,3)),
                               (('or',('ct',2),('family',4)),True)]:
-                compare([logical(expr)],facts,10 if hit else 0)
+                yield Scenario([logical(expr)],facts,10 if hit else 0)
             dynamic=logical(('and',('ct',2),('flowdir',2)),priority=1)
             static=logical(('family',4),identity=11,priority=2,action=1)
-            compare([static,dynamic],facts,10 if state==2 and direction==2 else 11)
-            dynamic['mode']=1
-            compare([static,dynamic],facts,10 if state==2 and direction==2 else 11)
-            static['priority']=0
-            compare([dynamic,static],facts,11)
+            yield Scenario([static,dynamic],facts,10 if state==2 and direction==2 else 11)
+            dynamic = dynamic | dict(mode=1)
+            yield Scenario([static,dynamic],facts,10 if state==2 and direction==2 else 11)
+            static = static | dict(priority=0)
+            yield Scenario([dynamic,static],facts,11)
     # Full three-valued truth tables, including false AND unknown then NOT.
     truths = [False, True, None]
     and_expected = [[False,False,False],[False,True,None],[False,None,None]]
@@ -459,17 +361,17 @@ def run(lib, prepared=False):
             for op, table in [('and',and_expected), ('or',or_expected)]:
                 expr = (op, ('network',1), ('interface',9))
                 assert logical_truth(expr, facts) is table[a][b]
-                compare([logical(expr)], facts, 10 if table[a][b] is True else 0)
-                compare([logical(('not',expr))], facts, 10 if table[a][b] is False else 0)
+                yield Scenario([logical(expr)], facts, 10 if table[a][b] is True else 0)
+                yield Scenario([logical(('not',expr))], facts, 10 if table[a][b] is False else 0)
     # Same-action competitors ensure action equality cannot hide wrong winners.
     expressions = [('or',('network',1),('dport',65535,65535)),
                    ('not',('interface',9)), ('and',('family',4),('sport',0,0))]
     rules = [logical(e, identity=i+20, priority=1, order=0, mode=i%2) for i,e in enumerate(expressions)]
-    compare(list(reversed(rules)), BASE, 20)
-    compare(rules, BASE | dict(network=None,dport=5), 22)
-    compare(rules, BASE | dict(network=None,dport=5,interface=8), 21)
-    compare(rules, BASE | dict(uid=None), 0)
-    compare(rules, BASE | dict(uid=19), 0)
+    yield Scenario(list(reversed(rules)), BASE, 20)
+    yield Scenario(rules, BASE | dict(network=None,dport=5), 22)
+    yield Scenario(rules, BASE | dict(network=None,dport=5,interface=8), 21)
+    yield Scenario(rules, BASE | dict(uid=None), 0)
+    yield Scenario(rules, BASE | dict(uid=19), 0)
     # Deterministic AST generation, independent ordered evaluation, both endpoint
     # orientations and availability values; no compiled plan feeds expectations.
     rng = random.Random(257)
@@ -492,26 +394,282 @@ def run(lib, prepared=False):
         if i%3==0: facts.update(family=6,src='2001:db8::1',dst='2001:db8:1::2')
         if i%5==0: facts['src'],facts['dst']=facts['dst'],facts['src']
         if i%7==0: facts.update(sport=None,dport=None)
-        compare(rules, facts)
-    lib.product_domains_destroy(index)
-    DOMAIN_BACKEND = None
+        yield Scenario(rules, facts)
+
+
+def build_domains(lib):
+    lib.product_domains_build.argtypes = [C.POINTER(DomainSource),C.POINTER(C.c_void_p)]
+    lib.product_domains_match.argtypes = [C.c_void_p,C.c_char_p,C.c_size_t]
+    lib.product_domains_match.restype = U64
+    lib.product_domains_destroy.restype = None
+    lib.product_domains_destroy.argtypes = [C.c_void_p]
+    domains = DomainSource(list_count=64)
+    for number, entries in DOMAIN_LISTS.items():
+        for mode, name in entries:
+            raw_name=name.encode('ascii')
+            entry=domains.entries[domains.entry_count]
+            entry.list=number;entry.mode=int(mode=='descendants');entry.length=len(raw_name)
+            entry.name[:len(raw_name)]=raw_name;domains.entry_count+=1
+    index=C.c_void_p()
+    assert lib.product_domains_build(C.byref(domains),C.byref(index)) == 0
+    return index
+
+
+def bind_policy(lib, prepared):
+    lib.product_l4_policy_default_budget.restype = Budget
+    lib.product_l4_policy_compile_with_budget.argtypes = [C.c_void_p, C.POINTER(Rule), C.c_size_t, C.POINTER(Budget)]
+    lib.product_l4_policy_compile.argtypes = [C.c_void_p, C.POINTER(Rule), C.c_size_t]
+    lib.product_l4_policy_match.argtypes = [C.c_void_p, C.POINTER(Packet), C.POINTER(Result)]
+    if prepared:
+        lib.product_l4_policy_prepare.argtypes = [C.c_void_p,C.POINTER(Packet),C.c_void_p]
+        lib.product_l4_policy_match_prepared_cached.argtypes = [C.c_void_p,C.c_void_p,
+            C.POINTER(Packet),C.POINTER(CacheIdentity),C.c_int,C.POINTER(Result)]
+
+
+def check_resources(lib):
+    # Prove the LPI combinations actually exercise the advertised plans.
+    for bounds, forced, expected_plan in [((1,6),False,(1,0,0)),
+                                          ((1,65534),False,(0,1,0)),
+                                          ((1,65534),True,(0,0,1))]:
+        r=source(logical(('and',('and',('sport',*bounds),('dport',*bounds)),('lpi',1003))))
+        view=C.create_string_buffer(128*1024);budget=lib.product_l4_policy_default_budget()
+        if forced:budget.direct_entries=budget.factor_rules=0
+        assert lib.product_l4_policy_compile_with_budget(view,C.byref(r),1,C.byref(budget))==0
+        plan=Plan();lib.product_l4_policy_plan_resources(view,C.byref(plan))
+        assert (plan.direct_rules,plan.factorized_rules,plan.residual_rules)==expected_plan
+
+    rules = collision_rules()
+    raw = (Rule*len(rules))(*(source(r) for r in rules))
+    view = C.create_string_buffer(128*1024)
+    assert lib.product_l4_policy_compile(view, raw, len(rules)) == 0
+    resources = (U32*4)()
+    lib.product_l4_policy_index_resources(view, resources)
+    assert resources[0] == 1 and resources[1] == 128
+    result = Result()
+    assert lib.product_l4_policy_match(view, C.byref(packet(BASE | dict(dport=129))), C.byref(result)) == 0
+    assert result.probes == 0 and result.key_probes <= 128
+    assert result.subtable_probes + result.key_probes + result.probes + result.subject_probes <= resources[3]
+
+
+def changed_facts(facts):
+    return (
+        facts,
+        facts | dict(ct=None, flowdir=None, network=None, interface=None, direction=None, lpi=None),
+        facts | dict(lpi={1002}),
+        facts | dict(lpi={1002,1003}),
+        facts | dict(lpi={1006}),
+        facts | dict(lpi={1004,1006}),
+        facts | dict(lpi={1008}),
+        facts | dict(lpi={1003,1008,1010}),
+        facts | dict(lpi={1007,1009}),
+        facts | dict(lpi={1011}),
+        facts | dict(lpi={1012,1014}),
+        facts | dict(lpi={1013,1015}),
+        facts | dict(lpi={1003,1008,1010,1014}),
+        facts | dict(lpi={1016}),
+        facts | dict(lpi={1016,1017}),
+        facts | dict(lpi={1017,1018}),
+        facts | dict(lpi={1019}),
+        facts | dict(lpi={1020}),
+        facts | dict(lpi={1016,1017,1018,1019,1020}),
+        facts | dict(lpi={1003},sni=None),
+        facts | dict(lpi={1003},sni="name"),
+        facts | dict(lpi={1003},sni="absent"),
+        facts | dict(lpi={1020},sni="absent"),
+        facts | dict(lpi={1004},sni=None),
+        facts | dict(lpi={1004},sni="name"),
+        facts | dict(lpi={1004},sni="absent"),
+        facts | dict(lpi={1004,1006},sni="absent"),
+        facts | dict(lpi={1004,1011,1020},sni="name"),
+        facts | dict(lpi={1003},sni="name",name="other.test"),
+        facts | dict(lpi={1004},sni="name",name="foo.example.com"),
+        facts | dict(lpi={1003},sni="name",name="badexample.com"),
+        facts,
+    )
+
+
+def compare(lib, prepared, scenario_id, scenario):
+    rules, facts, hand_winner, positions = scenario
+    expected = ordered_reference(rules, facts)
+    if hand_winner is not None:
+        assert expected['rule_id'] == hand_winner, (rules, facts, expected, hand_winner)
+    raw = (Rule*len(rules))(*(source(r) for r in rules))
+    current = packet(facts)
+    early_packet = packet(facts | dict(ct=None, flowdir=None, lpi=None, sni=None))
+    if positions is not None:
+        view = C.create_string_buffer(128*1024)
+        assert lib.product_l4_policy_compile(view, raw, len(rules)) == 0
+        for position, identity in enumerate(positions, 1):
+            result = Result()
+            assert lib.product_l4_policy_match_position(view, C.byref(current), position, C.byref(result)) == 0
+            assert result.rule_id == identity, (position, identity, result.rule_id)
+
+    # All three plans borrow the same const inputs. Each gets a new view and cache.
+    changes = [(changed, current if changed is facts else packet(changed),
+                expected if changed is facts else ordered_reference(rules, changed))
+               for changed in changed_facts(facts)]
+    comparisons = queries = 0
+    for plan_id, path in enumerate(PLANS):
+        # Public compiler owns its opaque output; the test never inspects it.
+        view = C.create_string_buffer(128*1024)
+        budget = lib.product_l4_policy_default_budget()
+        if path != 'direct': budget.direct_entries = 0
+        if path == 'residual': budget.factor_rules = 0
+        assert lib.product_l4_policy_compile_with_budget(view, raw, len(rules), C.byref(budget)) == 0
+        result = Result()
+        assert lib.product_l4_policy_match(view, C.byref(current), C.byref(result)) == 0
+        actual = {key: getattr(result, key) for key in expected}
+        assert actual == expected, (rules, facts, expected, actual)
+        # Compare actual split execution with identical inputs. A pre-flow
+        # whole winner is final; only NoMatch runs the post-flow program.
+        early = Result()
+        assert lib.product_l4_policy_match_position(view, C.byref(early_packet), 1, C.byref(early)) == 0
+        optimized = early
+        if not early.evaluation:
+            optimized = Result()
+            assert lib.product_l4_policy_match_position(view, C.byref(current), 2, C.byref(optimized)) == 0
+        assert {key: getattr(optimized, key) for key in expected} == expected, (rules, facts, expected, optimized.rule_id)
+        if expected['rule_id']:
+            assert result.evaluation == 1 and result.stage_verdict == (expected['actual_action'] == 2)
+        else: assert result.evaluation == 0
+        # T11: same complete result through cold and hot worker-private
+        # queries, then availability/value changes against this same cache.
+        cache = C.create_string_buffer(64*1024)
+        # Keep the original serial revision even when shards run out of order.
+        identity = CacheIdentity(1, scenario_id * len(PLANS) + plan_id + 1, 123, 1)
+        for changed, changed_packet, wanted in changes:
+            for repeat in range(2):
+                cached = Result()
+                assert lib.product_l4_policy_match_cached(cache, view, C.byref(changed_packet),
+                    C.byref(identity), 0, C.byref(cached)) == 0
+                assert {key:getattr(cached,key) for key in wanted} == wanted, (path,rules,changed,wanted,cached.rule_id)
+                queries += 1
+                if repeat: assert cached.probes == cached.key_probes == cached.subtable_probes == 0
+        # Split queries share storage, never partial evidence or results.
+        for repeat in range(2):
+            pre = Result()
+            assert lib.product_l4_policy_match_cached(cache,view,C.byref(early_packet),
+                C.byref(identity),1,C.byref(pre)) == 0
+            final = pre
+            if not pre.evaluation:
+                final = Result()
+                assert lib.product_l4_policy_match_cached(cache,view,C.byref(current),
+                    C.byref(identity),2,C.byref(final)) == 0
+            assert {key:getattr(final,key) for key in expected} == expected
+        if prepared:
+            # The opaque query is borrowed from this protected immutable
+            # view. Static facts stay fixed; POST receives current dynamic
+            # producers, rather than the PRE packet's unknown facts.
+            for repeat in range(2):
+                query = C.create_string_buffer(256)
+                assert lib.product_l4_policy_prepare(view,C.byref(early_packet),query) == 0
+                pre = Result()
+                assert lib.product_l4_policy_match_prepared_cached(cache,query,C.byref(early_packet),
+                    C.byref(identity),1,C.byref(pre)) == 0
+                final = pre
+                if not pre.evaluation:
+                    final = Result()
+                    assert lib.product_l4_policy_match_prepared_cached(cache,query,C.byref(current),
+                        C.byref(identity),2,C.byref(final)) == 0
+                    assert final.subject_probes == 0
+                assert {key:getattr(final,key) for key in expected} == expected
+        comparisons += 1
+    return comparisons, queries
+
+
+def evaluate(lib, prepared, shard):
+    global DOMAIN_BACKEND
+    bind_policy(lib, prepared)
+    index = build_domains(lib)
+    DOMAIN_BACKEND = lambda name: lib.product_domains_match(index, name.encode('ascii'), len(name))
+    completed = []
+    comparisons = queries = 0
+    try:
+        if shard[0][0] == 0:
+            check_resources(lib)
+        for scenario_id, scenario in shard:
+            try:
+                winners, cached = compare(lib, prepared, scenario_id, scenario)
+                assert winners == 3 and cached == 64 * winners, (winners, cached)
+            except Exception as error:
+                raise RuntimeError(f'{prepared=} scenario={scenario_id}') from error
+            comparisons += winners
+            queries += cached
+            completed.append(scenario_id)
+        return completed, comparisons, queries
+    finally:
+        DOMAIN_BACKEND = None
+        lib.product_domains_destroy(index)
+
+
+def verify(prepared, results):
+    ids = []
+    comparisons = queries = 0
+    for completed, winners, cached in results:
+        ids.extend(completed)
+        comparisons += winners
+        queries += cached
+    assert sorted(ids) == list(range(SCENARIO_COUNT)), (prepared, len(ids), len(set(ids)))
+    assert comparisons == 55_470 and queries == 3_550_080, (prepared, comparisons, queries)
     variant = 'root-batch prepared' if prepared else 'baseline'
-    print(f'T06–T18 {variant} independent ordered, split, cold/hot and fact-change reference (three plans): {count} complete winner comparisons PASS')
+    print(f'T06–T18 {variant} independent ordered, split, cold/hot and fact-change reference (three plans): {comparisons} complete winner comparisons PASS')
+    return comparisons, queries
+
+
+def run(lib, prepared=False):
+    """Single-library entry point for callers supplying an existing CDLL."""
+    verify(prepared, [evaluate(lib, prepared, list(enumerate(scenarios())))])
+
+
+def libraries():
+    fixtures = Path(os.environ.get('SAKAMOTO_HOST_FIXTURES_DIR', ROOT / 'build-output/host-tests/fixtures'))
+    paths = (
+        Path(os.environ.get('SAKAMOTO_POLICY_REF_BASE_SO', fixtures / 'libpolicy_reference_base.so')),
+        Path(os.environ.get('SAKAMOTO_POLICY_REF_PREPARED_SO', fixtures / 'libpolicy_reference_prepared.so')),
+    )
+    if not all(path.is_file() for path in paths):
+        raise FileNotFoundError(f'Both policy reference libraries are required: {paths}')
+    if paths[0].samefile(paths[1]):
+        raise ValueError('baseline and prepared must be distinct libraries')
+    return tuple(path.resolve() for path in paths)
+
+
+def load_worker(paths):
+    global worker_libraries
+    worker_libraries = [C.CDLL(str(paths[0])), C.CDLL(str(paths[1]))]
+    if [hasattr(lib, 'product_l4_policy_prepare') for lib in worker_libraries] != [False, True]:
+        raise RuntimeError(f'Expected baseline and prepared builds, in that order: {paths}')
+
+
+def run_shard(shard):
+    results = [evaluate(lib, bool(i), shard) for i, lib in enumerate(worker_libraries)]
+    print(f'worker={os.getpid()} scenarios={shard[0][0]}..{shard[-1][0]} baseline+prepared PASS', flush=True)
+    return results
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError('static reference requires Python assertions')
+    workers = int(os.environ.get('SAKAMOTO_STATIC_REF_WORKERS', min(6, os.cpu_count() or 1)))
+    numbered = list(enumerate(scenarios()))
+    assert len(numbered) == SCENARIO_COUNT, len(numbered)
+    paths = libraries()
+    print(f'static reference: {workers} workers, {SHARD_COUNT} shards, {paths}', flush=True)
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context('spawn'),
+                             initializer=load_worker, initargs=(paths,)) as pool:
+        jobs = []
+        for i in range(SHARD_COUNT):
+            start = i * SCENARIO_COUNT // SHARD_COUNT
+            stop = (i + 1) * SCENARIO_COUNT // SHARD_COUNT
+            jobs.append(pool.submit(run_shard, numbered[start:stop]))
+        results = [job.result() for job in as_completed(jobs)]
+    baseline = verify(False, (pair[0] for pair in results))
+    prepared = verify(True, (pair[1] for pair in results))
+    winners = baseline[0] + prepared[0]
+    queries = baseline[1] + prepared[1]
+    assert winners == 110_940 and queries == 7_100_160, (winners, queries)
+    print(f'{winners} complete winner comparisons, {queries} changed-facts cached queries PASS')
+
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory(prefix='sakamoto-t06-') as temporary:
-        for prepared in (False, True):
-            library = Path(temporary)/('policy-batch.so' if prepared else 'policy.so')
-            experiment = ['-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1'] if prepared else []
-            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-shared','-fPIC',*experiment,
-                            str(ROOT/'src/product/vpp/product_l4_policy.c'),
-                            str(ROOT/'src/product/vpp/product_domains.c'),str(ROOT/'src/product/vpp/product_domains_memory.c'),
-                            str(ROOT/'src/product/vpp/product_domains_rax.c'),'-I'+str(ROOT/'src/product/include'),'-I'+str(ROOT/'src/product/vpp'),'-lm','-o',str(library)],check=True)
-            lib = C.CDLL(str(library))
-            lib.product_l4_policy_compile.argtypes = [C.c_void_p, C.POINTER(Rule), C.c_size_t]
-            lib.product_l4_policy_match.argtypes = [C.c_void_p, C.POINTER(Packet), C.POINTER(Result)]
-            if prepared:
-                lib.product_l4_policy_prepare.argtypes = [C.c_void_p,C.POINTER(Packet),C.c_void_p]
-                lib.product_l4_policy_match_prepared_cached.argtypes = [C.c_void_p,C.c_void_p,
-                    C.POINTER(Packet),C.POINTER(CacheIdentity),C.c_int,C.POINTER(Result)]
-            run(lib, prepared)
+    main()

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """SAKAMOTO-359 contract tests: portable toolchain, two-tier cache v2,
 incremental build.rs, deterministic APK bytecode cache, and atomic publish.
+
+Run without arguments for the full suite. The host gate runs --group parallel
+alongside builds and --group exclusive only after releasing cargo/host.
 """
+import argparse
 import fcntl
 import hashlib
 import json
@@ -10,6 +14,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -985,9 +990,11 @@ class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
                 if val:
                     env[key] = val
 
-            # First compile using offline + locked.
+            native = ROOT / "crates/product-native-sys/build.rs"
+            self.assertTrue(native.is_file())
+            check = ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-native-sys"]
             first = subprocess.run(
-                ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core"],
+                [*check, "--message-format=json-render-diagnostics"],
                 cwd=str(ROOT),
                 env=env,
                 text=True,
@@ -995,10 +1002,18 @@ class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
             )
             self.assertEqual(first.returncode, 0, first.stderr)
 
-            # Verify build.rs actually emitted rerun-if-changed for C sources & private headers.
-            outputs = list(target_dir.glob("debug/build/sakamoto-product-core-*/output"))
-            self.assertTrue(outputs, "expected cargo build-script output file")
-            emitted = "\n".join(p.read_text(encoding="utf-8") for p in outputs)
+            # A warm slot can contain stale outputs from other profiles or toolchains.
+            events = [json.loads(line) for line in first.stdout.splitlines()]
+            package, = (
+                event["package_id"] for event in events
+                if event["reason"] == "compiler-artifact"
+                and Path(event["target"]["src_path"]) == native
+            )
+            output, = (
+                Path(event["out_dir"]).parent / "output" for event in events
+                if event["reason"] == "build-script-executed" and event["package_id"] == package
+            )
+            emitted = output.read_text(encoding="utf-8")
             for required_rel in (
                 "src/product/native/product_observation_transport.c",
                 "src/product/native/sakamoto_product_vapi.c",
@@ -1020,7 +1035,7 @@ class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
 
             # Second check with nothing touched must be Fresh (no rebuild).
             second = subprocess.run(
-                ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core", "-vv"],
+                [*check, "-vv"],
                 cwd=str(ROOT),
                 env=env,
                 text=True,
@@ -1036,7 +1051,7 @@ class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
                 future_ns = max(orig_stat.st_mtime_ns, time.time_ns()) + 3_000_000_000
                 os.utime(private_header, ns=(orig_stat.st_atime_ns, future_ns))
                 third = subprocess.run(
-                    ["cargo", "check", "--offline", "--locked", "-p", "sakamoto-product-core", "-vv"],
+                    [*check, "-vv"],
                     cwd=str(ROOT),
                     env=env,
                     text=True,
@@ -1044,9 +1059,9 @@ class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
                 )
                 self.assertEqual(third.returncode, 0, third.stderr)
                 self.assertIn(
-                    "Compiling sakamoto-product-core",
+                    "Compiling sakamoto-product-native-sys",
                     third.stderr,
-                    "touching private header did not trigger sakamoto-product-core rebuild",
+                    "touching private header did not trigger sakamoto-product-native-sys rebuild",
                 )
             finally:
                 os.utime(private_header, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
@@ -1362,5 +1377,25 @@ done < <(find . -type f -o -type l | LC_ALL=C sort) | sha256sum | awk '{{print $
         self.assertIn("--locked", stage_nsh)
 
 
+def group_tests(group):
+    exclusive = (
+        IncrementalBuildAndAtomicPublishTest
+        .test_build_rs_rerun_if_changed_triggers_rebuild_on_private_header_touch
+    )
+    cases = (ToolchainResolverTest, TwoTierBuildCacheV2Test, IncrementalBuildAndAtomicPublishTest)
+    for case in cases:
+        for name in unittest.defaultTestLoader.getTestCaseNames(case):
+            test_group = "exclusive" if getattr(case, name) is exclusive else "parallel"
+            if test_group == group:
+                yield f"{case.__name__}.{name}"
+
+
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--group", choices=("parallel", "exclusive"))
+    args, remaining = parser.parse_known_args()
+    if args.group:
+        if any(not arg.startswith("-") for arg in remaining):
+            parser.error("--group cannot be combined with individual test names")
+        remaining.extend(group_tests(args.group))
+    unittest.main(argv=[sys.argv[0], *remaining])

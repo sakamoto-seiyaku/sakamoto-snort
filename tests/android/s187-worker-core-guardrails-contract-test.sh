@@ -10,8 +10,9 @@ native_status="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/a
 abi_header="$repo_root/src/product/include/sakamoto_product_abi.h"
 rust_core="$repo_root/crates/product-core/src/lib.rs"
 rust_sources=(
-  "$repo_root/crates/product-core/src/lib.rs"
-  "$repo_root/crates/product-core/src/ffi.rs"
+  "$repo_root/crates/product-core/src/"*.rs
+  "$repo_root/crates/product-native-sys/src/"*.rs
+  "$repo_root/crates/product-runtime-ffi/src/"*.rs
 )
 device_runner="$repo_root/tests/archive/device-legacy-202612/s187-worker-core-guardrails-product.sh"
 
@@ -127,6 +128,8 @@ for token in \
   grep -Fq -- "$token" "${rust_sources[@]}"
 done
 
+# Match the device runner's literal source, including its variable references.
+# shellcheck disable=SC2016
 for token in \
   'SAKAMOTO-187-worker-core-guardrails' \
   'dev/adb' \

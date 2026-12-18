@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Independent OpenSSL peers verify the real nonblocking Adapter IO boundary."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import select
 import socket
 import ssl
 import struct
 import subprocess
 import tempfile
-import threading
 import time
 
 
@@ -67,6 +68,41 @@ def read_exact(stream, size):
     return result
 
 
+def run_client(command, timeout, listener, rows, peer, bootstrap=None):
+    """Keep accepting through client exit, including connections queued at exit."""
+    def serve():
+        listener.setblocking(False)
+        while True:
+            ready, _, _ = select.select([listener, finished], [], [])
+            # Always check the queue, even when only the finish signal woke us.
+            try:
+                raw, _ = listener.accept()
+            except BlockingIOError:
+                if finished in ready:
+                    return
+                continue
+            with raw:
+                rows.append(dict(kind="connected", accepted_us=time.monotonic_ns() // 1000))
+                raw.settimeout(3)
+                peer(raw, finished)
+
+    finished, signal = socket.socketpair()
+    with listener, finished, signal, ThreadPoolExecutor(max_workers=2) as workers:
+        resolving = workers.submit(bootstrap) if bootstrap else None
+        serving = workers.submit(serve)
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        finally:
+            signal.shutdown(socket.SHUT_WR)
+        serving.result()
+        if resolving:
+            resolving.result()
+    terminal = dict(peer_terminal=serving.done())
+    if resolving:
+        terminal["bootstrap_terminal"] = resolving.done()
+    return result, terminal
+
+
 def bootstrap_reply(query, mode):
     assert query[12:-4] == b"\x03dot\x04test\x00" and query[-2:] == b"\x00\x01", query.hex()
     qtype = int.from_bytes(query[-4:-2], "big")
@@ -92,7 +128,7 @@ def main():
     parser.add_argument("--case", choices=("all", "addresses"), default="all")
     args = parser.parse_args()
     output = (args.output or Path(tempfile.mkdtemp(prefix="s322-dot-io-"))).resolve()
-    output.mkdir(exist_ok=True); trust = certificates(output)
+    output.mkdir(exist_ok=True); certificates(output)
     cases = []
     scenarios = [(4,"dot.test",0,"leaf","trust"),(6,"dot.test",0,"leaf","trust"),
         (4,"wrong.test",1,"leaf","trust"),(6,"::1",0,"leaf","trust"),(4,"127.0.0.1",0,"leaf","trust"),
@@ -107,24 +143,23 @@ def main():
         (4,"dot.test",15,"leaf","trust"),(4,"dot.test",16,"leaf","trust"),
         (4,"dot.test",17,"leaf","trust"),(4,"dot.test",10,"leaf","trust")]
     if args.case == "addresses": scenarios = [scenarios[-1]]
-    for family, identity, mode, certificate, anchors in scenarios:
+
+    def run_case(scenario):
+        family, identity, mode, certificate, anchors = scenario
         rows, original_rows = [], []
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(output / (certificate + ".crt"), output / "leaf.key")
         context.maximum_version = ssl.TLSVersion.TLSv1_2
         listener = socket.socket(socket.AF_INET if family == 4 else socket.AF_INET6)
-        listener.bind(("127.0.0.1" if family == 4 else "::1", 0)); listener.listen(8); listener.settimeout(4)
+        listener.bind(("127.0.0.1" if family == 4 else "::1", 0)); listener.listen(8)
 
-        def peer():
+        def peer(raw, finished):
             try:
-                raw, _ = listener.accept(); raw.settimeout(3)
-                rows.append(dict(kind="connected",accepted_us=time.monotonic_ns()//1000))
                 if mode == 8:
-                    with raw:
-                        data = raw.recv(4096)
-                        assert b"\x07example\x03com" not in data
-                        rows.append(dict(kind="handshake-held", bytes=len(data)))
-                        while raw.recv(4096): pass
+                    data = raw.recv(4096)
+                    assert b"\x07example\x03com" not in data
+                    rows.append(dict(kind="handshake-held", bytes=len(data)))
+                    while raw.recv(4096): pass
                     return
                 with context.wrap_socket(raw, server_side=True) as stream:
                     rows.append(dict(kind="authenticated", version=stream.version()))
@@ -133,10 +168,12 @@ def main():
                     rows.append(dict(kind="dns", wire=message.hex()))
                     message[2:4] = b"\x81\x80"; framed = struct.pack("!H", len(message)) + message
                     for offset in range(0, len(framed), 3): stream.sendall(framed[offset:offset+3])
-            except (OSError, ssl.SSLError, EOFError) as error: rows.append(dict(kind="closed", error=str(error)))
-            finally: listener.close()
+            except (ConnectionError, ssl.SSLError, EOFError) as error:
+                # Certificate rejection, cancellation and RNG failure can close TLS early.
+                if mode not in (1, 8, 11, 12):
+                    raise
+                rows.append(dict(kind="closed", error=str(error)))
 
-        worker = threading.Thread(target=peer); worker.start()
         # The UDP ephemeral port number must also be free for TCP; retry the pair
         # instead of failing when another process or TIME_WAIT holds the TCP side.
         for _ in range(50):
@@ -185,31 +222,50 @@ def main():
                         original_rows.append(dict(transport="udp", wire=query.hex(),received_us=time.monotonic_ns()//1000))
                         assert query[-4:-2] == b"\x00\x1c"
                         original.sendto(bootstrap_reply(query, mode), client)
-            except (OSError, EOFError) as error: original_rows.append(dict(error=str(error)))
             finally: original.close(); tcp.close()
 
         bootstrap_mode = mode in (4,5,6,7,9,10,13,14,15,16)
-        bootstrap = threading.Thread(target=original_dns) if bootstrap_mode else None
-        if bootstrap: bootstrap.start()
-        else: original.close(); tcp.close()
+        if not bootstrap_mode: original.close(); tcp.close()
         command = ["rtk", "proxy", str(args.binary.resolve()), str(family), str(listener.getsockname()[1]),
                    identity, str(output / anchors), str(mode)]
         if bootstrap_mode: command.append(str(original_port))
-        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
-        worker.join(5)
-        if bootstrap: bootstrap.join(5)
+        result, terminal = run_client(command, 5, listener, rows, peer, original_dns if bootstrap_mode else None)
+        accepted = sum(row["kind"] == "connected" for row in rows)
         case = dict(family=family,identity=identity,mode=mode,certificate=certificate,anchors=anchors,
-            exit=result.returncode,stdout=result.stdout,stderr=result.stderr,peer=rows,peer_terminal=not worker.is_alive())
-        if bootstrap: case.update(original_dns=original_rows,bootstrap_terminal=not bootstrap.is_alive())
-        cases.append(case); (output / "result.json").write_text(json.dumps(cases,indent=2)+"\n"); print(json.dumps(case),flush=True)
-        assert result.returncode == 0 and not worker.is_alive() and (not bootstrap or not bootstrap.is_alive()), case
-        assert sum(row["kind"] == "dns" for row in rows) == (0 if mode in (1,3,8,11,12,14,15,16,17) else 1), case
-        if bootstrap: assert not any("error" in row for row in original_rows), case
-        grants=[int(line.partition("=")[2])for line in result.stdout.splitlines()if line.startswith("authorization_grant_us=")]
-        if mode in(2,9):
-            assert len(grants)==(2 if mode==9 else 1)
-            assert next(row["accepted_us"]for row in rows if row["kind"]=="connected")>=grants[-1],case
-            if mode==9:assert original_rows[0]["received_us"]>=grants[0],case
+            exit=result.returncode,stdout=result.stdout,stderr=result.stderr,peer=rows,accepted=accepted,**terminal)
+        if bootstrap_mode: case.update(original_dns=original_rows)
+        return case
+
+    # Mode 16 must wait out the real client deadline after the retry. Overlap
+    # only that wait, using its own sockets; publish results in the original order.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retry = {s: pool.submit(run_case, s) for s in scenarios if s[2] == 16}
+        for scenario in scenarios:
+            case = retry[scenario].result() if scenario in retry else run_case(scenario)
+            cases.append(case)
+            (output / "result.json").write_text(json.dumps(cases, indent=2) + "\n")
+            print(json.dumps(case), flush=True)
+            verify_case(case)
+
+
+def verify_case(case):
+    mode, rows, accepted = case["mode"], case["peer"], case["accepted"]
+    assert case["exit"] == 0 and case["peer_terminal"], case
+    # Two invalid trust stores, bad bootstrap question/alias, retry expiry,
+    # and authorization expiry must not even reach the TLS listener.
+    if mode in (3, 14, 15, 16, 17):
+        assert accepted == 0 and not rows, case
+    expected_dns = 0 if mode in (1, 3, 8, 11, 12, 14, 15, 16, 17) else 1
+    assert sum(row["kind"] == "dns" for row in rows) == expected_dns, case
+    if "original_dns" in case:
+        assert case["bootstrap_terminal"] and not any("error" in row for row in case["original_dns"]), case
+    if mode in (2, 9):
+        grants = [int(line.partition("=")[2]) for line in case["stdout"].splitlines()
+                  if line.startswith("authorization_grant_us=")]
+        assert len(grants) == (2 if mode == 9 else 1), case
+        assert next(row["accepted_us"] for row in rows if row["kind"] == "connected") >= grants[-1], case
+        if mode == 9:
+            assert case["original_dns"][0]["received_us"] >= grants[0], case
 
 
 if __name__ == "__main__": main()

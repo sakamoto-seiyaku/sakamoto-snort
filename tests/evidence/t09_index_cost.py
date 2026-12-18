@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import statistics
 
+import policy_sources
+
 ROOT=Path(__file__).resolve().parents[2]
 BASELINE='0473988ad13a998cf45ce580381566c290d127df'
 
@@ -20,17 +22,24 @@ def build(output,compiler):
     (output/helper.name).write_bytes(helper.read_bytes())
     for variant in ('ordered','indexed'):
         source=output/variant;source.mkdir()
-        for name in ('product_l4_policy.c','product_l4_policy.h'):
-            path='src/product/vpp/'+name
-            data=(subprocess.check_output(['git','show',BASELINE+':'+path],cwd=ROOT)
-                  if variant=='ordered' else (ROOT/path).read_bytes())
-            (source/name).write_bytes(data)
+        if variant == 'ordered':
+            # Only the pinned T08 tree has this layout.
+            for name in ('product_l4_policy.c', 'product_l4_policy.h'):
+                revision = BASELINE + ':src/product/vpp/' + name
+                (source/name).write_bytes(subprocess.check_output(['git', 'show', revision], cwd=ROOT))
+            inputs = ['-I'+str(source), str(source/'product_l4_policy.c')]
+        else:
+            for name in policy_sources.POLICY_INPUTS:
+                destination = source/name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes((ROOT/name).read_bytes())
+            inputs = [*policy_sources.includes(source), *(str(source/name) for name in policy_sources.POLICY)]
         binary=output/('cost-'+variant)
-        command=[compiler,'-std=c11','-O2','-Wall','-Wextra','-Werror','-I'+str(source),
-                 str(output/helper.name),str(source/'product_l4_policy.c'),'-o',str(binary)]
+        command=[compiler,'-std=c11','-O2','-Wall','-Wextra','-Werror',
+                 str(output/helper.name), *inputs, '-o',str(binary)]
         subprocess.run(command,check=True)
         manifest['variants'][variant]=dict(command=command,binary_sha256=digest(binary),
-            files={p.name:digest(p) for p in source.iterdir()})
+            files={str(p.relative_to(source)):digest(p) for p in source.rglob('*') if p.is_file()})
     (output/'build.json').write_text(json.dumps(manifest,indent=2)+'\n')
 
 def compare(before,after):

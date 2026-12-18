@@ -151,9 +151,14 @@ static unsigned protocol_gap_fixture (product_observation_transport_t *t) {
   n += product_observation_publish (t, 0, &r, r.length) == 1;
   return n;
 }
+static unsigned publish_dns_record (product_observation_transport_t *t, product_dns_observation_record_t *r) {
+  r->length = product_dns_observation_wire_bytes(r);
+  r->version = product_dns_observation_wire_version(r);
+  return product_observation_publish(t, 0, r, r->length) == 1;
+}
 static unsigned dns_reply_fixture (product_observation_transport_t *t, unsigned tcp, unsigned profile) {
   product_dns_observation_record_t r = {
-    .length=sizeof(r), .version=PRODUCT_OBSERVATION_VERSION, .flags=PRODUCT_OBSERVATION_DNS,
+    .length=PRODUCT_DNS_OBSERVATION_LEGACY_BYTES, .version=PRODUCT_OBSERVATION_VERSION, .flags=PRODUCT_OBSERVATION_DNS,
     .generation=77, .token=17, .incarnation=8, .mono_us=100, .activity_utc_us=(activity_base + 1000000),
     .policy_generation=77, .policy_revision=3, .policy_hash=123, .winner=310,
     .uid=10123, .network=UINT32_MAX, .slot=3, .id=0x1234, .query_flags=0x0100,
@@ -167,10 +172,10 @@ static unsigned dns_reply_fixture (product_observation_transport_t *t, unsigned 
   if (tcp) {
     r.protocol=6; r.packet_direction=3; r.message_sequence=1; r.tcp_sequence=101;
   }
-  unsigned n = product_observation_publish(t,0,&r,sizeof(r)) == 1;
+  unsigned n = publish_dns_record(t, &r);
   if (tcp) {
     r.message_sequence=2; r.tcp_sequence=132;
-    n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+    n += publish_dns_record(t, &r);
     r.message_sequence=1; r.tcp_sequence=501; r.packet_direction=1;
   }
   r.token=18; r.stage=2; r.direction=1; r.query_flags=0x8180; r.packet_availability=1;
@@ -181,55 +186,86 @@ static unsigned dns_reply_fixture (product_observation_transport_t *t, unsigned 
   if (profile==2) { r.transport_session=71; r.underlay_epoch=9; }
   r.declared_action=r.actual_action=2;
   memset(r.rule_name,0,sizeof(r.rule_name)); memcpy(r.rule_name,"reply deny",10);
-  n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+  n += publish_dns_record(t, &r);
   product_dns_observation_record_t continuation = r;
   r.name_index=r.name_source=1; r.name_length=10;
   memset(r.name,0,sizeof(r.name)); memcpy(r.name,"alias.test",10);
-  n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+  n += publish_dns_record(t, &r);
   r.token=19; r.query_token=r.query_policy_generation=r.query_policy_revision=0;
   r.query_policy_hash=r.query_winner=r.query_incarnation=0;
   r.correlation=3; r.matched_requests=2; r.caller=0; r.availability=1;
   r.domain_available=0; r.declared_action=r.actual_action=1; r.winner=0;
   memset(r.rule_name,0,sizeof(r.rule_name));
-  n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+  n += publish_dns_record(t, &r);
   r.name_index=r.name_source=0; r.name_length=11;
   memset(r.name,0,sizeof(r.name)); memcpy(r.name,"example.com",11);
-  n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+  n += publish_dns_record(t, &r);
   /* Actual graph observations when a UDP53 return has no readable header,
    * followed by a chained-buffer copy gap. Do not invent a QR bit. */
   r.token=20; r.query_flags=r.qtype=r.qclass=r.id=0;
   r.name_length=r.candidate_count=r.matched_requests=0;
   r.correlation=2; r.coverage=2;
   memset(r.name,0,sizeof(r.name));
-  n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+  n += publish_dns_record(t, &r);
   r.token=21; r.coverage=5;
-  n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+  n += publish_dns_record(t, &r);
   if (tcp) {
     continuation.token=22; continuation.tcp_continuation=1; continuation.packet_direction=3;
-    n += product_observation_publish(t,0,&continuation,sizeof(continuation)) == 1;
+    n += publish_dns_record(t, &continuation);
     /* Two complete malformed frames from one original packet retain separate
      * message identities, just as the actual Root graph producer does. */
     r.token=23; r.coverage=2; r.message_sequence=1; r.tcp_sequence=601;
-    n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+    n += publish_dns_record(t, &r);
     r.message_sequence=2; r.tcp_sequence=606;
-    n += product_observation_publish(t,0,&r,sizeof(r)) == 1;
+    n += publish_dns_record(t, &r);
   }
   return n;
 }
 
 /* Frames emitted by the source-linked actual Root Adapter, not reconstructed
  * by this transport fixture. Preserve every identity byte through the channel. */
-static unsigned dns_proxy_records (product_observation_transport_t *t, const char *path) {
-  FILE *input = fopen(path, "rb"); assert(input);
-  product_dns_observation_record_t record;
-  unsigned count = 0;
-  while (fread(&record, sizeof(record), 1, input) == 1) {
-    assert(record.length == sizeof(record) && record.version == PRODUCT_OBSERVATION_VERSION
-      && record.flags == PRODUCT_OBSERVATION_DNS && record.generation == 77);
-    count += product_observation_publish(t, 0, &record, sizeof(record)) == 1;
+static int dns_proxy_records (product_observation_transport_t *t, const char *path, unsigned *count) {
+  FILE *input = fopen(path, "rb");
+  if (!input) {
+    perror(path);
+    return 1;
   }
-  assert(feof(input) && !ferror(input)); assert(!fclose(input));
-  return count;
+  *count = 0;
+  for (;;) {
+    product_dns_observation_record_t record = {0};
+    size_t header = fread(&record.length, 1, sizeof(record.length), input);
+    if (!header && feof(input) && !ferror(input)) break;
+    const uint16_t wire_len = record.length;
+    if (header != sizeof(record.length)
+        || (wire_len != PRODUCT_DNS_OBSERVATION_LEGACY_BYTES && wire_len != 720U
+            && wire_len != sizeof(record))) {
+      fprintf(stderr, "%s: invalid DNS record length (%u bytes)\n", path, wire_len);
+      fclose(input);
+      return 1;
+    }
+    if (fread((unsigned char *)&record + header, 1, wire_len - header, input) != wire_len - header) {
+      fprintf(stderr, "%s: incomplete DNS record (%u bytes expected)\n", path, wire_len);
+      fclose(input);
+      return 1;
+    }
+    const uint32_t content_wire_len = product_dns_observation_wire_bytes(&record);
+    const uint16_t content_wire_ver = product_dns_observation_wire_version(&record);
+    if (wire_len != content_wire_len || record.length != content_wire_len
+        || record.version != content_wire_ver
+        || record.flags != PRODUCT_OBSERVATION_DNS || record.generation != 77) {
+      fprintf(stderr, "%s: invalid DNS record (length %u/%u, version %u/%u, flags %u, generation %llu)\n",
+              path, wire_len, content_wire_len, record.version, content_wire_ver,
+              record.flags, (unsigned long long) record.generation);
+      fclose(input);
+      return 1;
+    }
+    *count += product_observation_publish(t, 0, &record, wire_len) == 1;
+  }
+  if (fclose(input)) {
+    perror(path);
+    return 1;
+  }
+  return 0;
 }
 
 int main (int argc, char **argv) {
@@ -258,7 +294,9 @@ int main (int argc, char **argv) {
     unsigned long long base, incarnation;
     if (!strncmp(command, "dns-proxy ", 10)) {
       command[strcspn(command, "\r\n")] = 0;
-      printf("DNS-PROXY %u\n", dns_proxy_records(t, command + 10));
+      result = dns_proxy_records(t, command + 10, &count);
+      if (result) break;
+      printf("DNS-PROXY %u\n", count);
     } else if (sscanf (command, "emit %u %u %u %llu %llu %u", &channel, &count, &length,
                 &base, &incarnation, &end) == 6) {
       unsigned admitted = 0;
@@ -307,5 +345,5 @@ int main (int argc, char **argv) {
   product_observation_connected (t, 0);
   close (peer); close (listener); unlink (argv[1]);
   product_observation_transport_destroy (t);
-  return 0;
+  return result;
 }

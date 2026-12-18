@@ -87,27 +87,16 @@ rust_hash="$(sha256sum "$artifact_root/bin/sakamoto-product-core-host" | awk '{p
 printf '%s  %s\n' "$library_hash" libfixture.so > "$artifact_root/vpp-libraries.sha256"
 printf '%s\n' 77 > "$runtime_dir/generation"
 
-if python3 - "$runtime_dir/api.sock" <<'PY'
+python3 - "$runtime_dir/api.sock" <<'SOCKET'
 import socket
 import sys
 
-server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
-    server.bind(sys.argv[1])
-except PermissionError:
-    sys.exit(77)
-server.close()
-PY
-then
-  :
-else
-  socket_status=$?
-  if [[ "$socket_status" -eq 77 ]]; then
-    echo "sakamoto product query identity contract: SKIP (AF_UNIX unavailable)"
-    exit 0
-  fi
-  exit "$socket_status"
-fi
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(sys.argv[1])
+except (AttributeError, OSError) as error:
+    sys.exit(f"query identity contract requires AF_UNIX: {error}")
+SOCKET
 
 positive_output="$(
   PRODUCT_ARTIFACT_DIR="$artifact_root" \
@@ -115,9 +104,9 @@ positive_output="$(
   FAKE_PRODUCT_STATUS_FILE="$status_file" \
   "$query_script"
 )"
-printf '%s\n' "$positive_output" | grep -Fqx "query.artifact_id=$artifact_id"
-printf '%s\n' "$positive_output" | grep -Fqx "query.api_identity=$api_identity"
-printf '%s\n' "$positive_output" | grep -Fqx "query.vpp_revision=$revision"
+grep -Fqx "query.artifact_id=$artifact_id" <<<"$positive_output"
+grep -Fqx "query.api_identity=$api_identity" <<<"$positive_output"
+grep -Fqx "query.vpp_revision=$revision" <<<"$positive_output"
 
 bad_status="$runtime_dir/status-bad.txt"
 sed 's/^query.api_identity=.*/query.api_identity=wrong-identity/' \

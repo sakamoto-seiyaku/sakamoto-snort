@@ -8,10 +8,11 @@ import statistics
 import subprocess
 import time
 
+import policy_sources
+
 ROOT = Path(__file__).resolve().parents[2]
-FILES = ['src/product/vpp/product_l4_policy.c', 'src/product/vpp/product_l4_policy.h',
-         'src/product/vpp/product_rule_config.c', 'src/product/vpp/product_rule_config.h',
-         'src/product/include/sakamoto_product_rule_config.h', 'tests/device/helpers/t10_policy_cost.c']
+HELPER = 'tests/device/helpers/t10_policy_cost.c'
+FILES = (HELPER,) + policy_sources.CONFIG_INPUTS
 
 
 def digest(path):
@@ -38,10 +39,9 @@ def build(directory, compiler):
         manifest['files'][name] = digest(path)
     source = directory/'source'
     command = [compiler,'-std=c11','-O2','-Wall','-Wextra','-Werror','-fstack-usage',
-               '-I'+str(source/'src/product/vpp'),'-I'+str(source/'src/product/include'),
-               str(source/'tests/device/helpers/t10_policy_cost.c'),
-               str(source/'src/product/vpp/product_l4_policy.c'),
-               str(source/'src/product/vpp/product_rule_config.c'),'-o',str(directory/'cost')]
+               *policy_sources.includes(source),
+               str(source/HELPER), *[str(source/name) for name in policy_sources.CONFIG],
+               '-lm','-o',str(directory/'cost')]
     subprocess.run(command,check=True)
     manifest.update(command=command,binary_sha256=digest(directory/'cost'),completed_ns=time.time_ns())
     (directory/'build.json').write_text(json.dumps(manifest,indent=2)+'\n')

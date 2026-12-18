@@ -19,7 +19,7 @@ vpn=load('s318_vpn','tests/device/s316-vpn-dns-proxy.py')
 shared,fixtures,props,digest=root.shared,root.fixtures,root.props,root.digest
 PKG,SERIAL=root.PKG,root.SERIAL
 DNS_APP_RELIABLE=1 << int(re.search(r'PRODUCT_PLATFORM_DNS_APP_RELIABLE\s*=\s*1\s*<<\s*(\d+)',
- (ROOT/'src/product/vpp/product_packet.h').read_text())[1])
+ (ROOT/'src/product/core/packet/product_packet.h').read_text())[1])
 # The ordinary App already supports bounded split writes. Keep UI preparation
 # before the complete message that starts the unchanged Product deadline.
 UI_TCP_WRITE_OPTIONS=dict(dnsTcpWriteSizes=[1,1,1],dnsTcpWriteDelayMs=1000)

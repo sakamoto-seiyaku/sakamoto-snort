@@ -2,14 +2,15 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-work_dir="$(mktemp -d /tmp/sakamoto-s174-packet-kernel.XXXXXX)"
-trap 'rm -rf -- "$work_dir"' EXIT
-
-cc -std=c11 -Wall -Wextra -Werror -pedantic \
-  -DSAKAMOTO_PRODUCT_HOST_EVIDENCE=1 \
-  -I"$repo_root/src/product/vpp" \
-  "$repo_root/src/product/vpp/product_packet.c" \
-  "$repo_root/tests/host/s174_product_packet_kernel_test.c" \
-  -o "$work_dir/s174-product-packet-kernel-test"
-
-"$work_dir/s174-product-packet-kernel-test"
+fixtures="${SAKAMOTO_HOST_FIXTURES_DIR:-$repo_root/build-output/host-tests/fixtures}"
+binary="$fixtures/sakamoto-fixture-s174-packet-kernel"
+if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+  echo "Missing executable fixture: $binary" >&2
+  exit 1
+fi
+output=$("$binary")
+printf '%s\n' "$output"
+if [ "$output" != "s174 product packet kernel semantic vectors: PASS" ]; then
+  echo "Unexpected fixture output: $binary" >&2
+  exit 1
+fi

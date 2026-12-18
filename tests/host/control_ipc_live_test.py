@@ -11,6 +11,7 @@ import socket as unix
 import sqlite3
 import struct
 import subprocess
+import sys
 import time
 
 REPO = Path(__file__).resolve().parents[2]
@@ -85,16 +86,20 @@ def main():
     if args.ctest:
         artifact = os.environ.get("SAKAMOTO_CORE_HOST_ARTIFACT")
         output = os.environ.get("SAKAMOTO_CONTROL_LIVE_OUTPUT")
-        if not artifact and not output:
-            print("Set SAKAMOTO_CORE_HOST_ARTIFACT and SAKAMOTO_CONTROL_LIVE_OUTPUT for the live test")
-            return 77
-        if artifact and output:
-            args.artifact, args.output = Path(artifact), Path(output)
+        if not artifact or not output:
+            parser.error("set SAKAMOTO_CORE_HOST_ARTIFACT and SAKAMOTO_CONTROL_LIVE_OUTPUT for the live test")
+        args.artifact, args.output = Path(artifact), Path(output)
     if args.artifact is None or args.output is None:
         parser.error("the built Host artifact and a fresh output directory are required")
+    sys.path.insert(0, str(REPO / "tests/host/gate"))
+    from artifact import verified_artifact
+    try:
+        artifact = verified_artifact(args.artifact)
+    except (ValueError, KeyError, OSError) as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(77) from exc
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    artifact = args.artifact.resolve()
     binary = artifact / "bin/sakamoto-product-core-host"
     vpp_dir = output / "r"
     vpp_dir.mkdir(mode=0o700)

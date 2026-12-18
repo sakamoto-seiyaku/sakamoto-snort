@@ -13,6 +13,8 @@ import subprocess
 import time
 import zipfile
 
+import host_cargo
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -20,24 +22,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host-artifact', type=Path, required=True)
     parser.add_argument('--vpp-include', type=Path, required=True)
-    parser.add_argument('--cargo-target-dir', type=Path, required=True)
+    host_cargo.add_target_argument(parser)
     parser.add_argument('--host-tests', type=Path, default=ROOT / 'build-output/host-tests')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    artifact, include, target, host, out = (p.resolve() for p in (
-        args.host_artifact, args.vpp_include, args.cargo_target_dir, args.host_tests, args.output))
-    assert target.is_relative_to(ROOT / 'build-output/product-build-cache')
-    assert target.name == 'cargo-target' and target.is_dir()
+    target = host_cargo.host_target(args.target_dir)
+    artifact, include, host, out = (p.resolve() for p in (
+        args.host_artifact, args.vpp_include, args.host_tests, args.output))
     assert (include / 'vppinfra/mem.h').is_file()
     assert (artifact / 'include/vapi/product_core.api.vapi.h').is_file()
     out.mkdir(parents=True, exist_ok=False)
     digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    names = set()
-    for directory in ('src/product', 'crates/product-core'):
-        names.update(p for p in (ROOT / directory).rglob('*')
-                     if p.is_file() and p.suffix in ('.c', '.h', '.inc', '.rs', '.toml'))
+    names = {ROOT / name for name in host_cargo.rust_sources()}
+    names.update(p for p in (ROOT / 'src/product').rglob('*')
+                 if p.is_file() and p.suffix in ('.c', '.h', '.inc'))
     names.update(ROOT / name for name in (
-        'tests/host/product_root_dns_adapter_test.c',
+        'tests/host/fixture-build/graph/common.py', 'tests/host/fixture-build/graph/root_dns.py',
+        'tests/host/fixture-build/graph/registry.cmake', 'tests/host/fixtures/graph/prebuilt.py',
+        'tests/host/product_root_dns_tls_view_test.inc', 'tests/host/product_root_dns_adapter_test.c',
         'tests/host/product_root_dns_adapter_test.py', 'tests/evidence/s319_cache_resource.py'))
     sources = {str(p.relative_to(ROOT)): digest(p) for p in sorted(names)}
     with zipfile.ZipFile(out / 'source.zip', 'x', compression=zipfile.ZIP_DEFLATED) as archive:
@@ -61,9 +63,9 @@ def main():
 
     environment = dict(os.environ, LD_LIBRARY_PATH=str(artifact / 'lib'))
     try:
-        run('host-libraries', ['cmake', '--build', host, '--target',
-            'sakamoto_product_dns', 'sakamoto_product_l4_policy',
-            'sakamoto_product_domains', 'sakamoto_dns_wire', '-j', '8'], environment)
+        environment['SAKAMOTO_HOST_FIXTURES_DIR'] = str(host / 'fixtures')
+        run('host-adapter', ['cmake', '--build', host, '--target',
+            'sakamoto-root-dns-adapter-fixture', '-j', '8'], environment)
         libraries = [host / name for name in (
             'libsakamoto_product_dns.a', 'libsakamoto_product_l4_policy.a',
             'libsakamoto_product_domains.a', 'third_party/cares/libsakamoto_dns_wire.a')]
@@ -73,7 +75,7 @@ def main():
             '--evidence', out / 'adapter-execution'], environment)
         assert (out / 'records.bin').stat().st_size == 120 * 704
         report['records_sha256'] = digest(out / 'records.bin')
-        environment.update(CARGO_TARGET_DIR=str(target),
+        environment.update(
             SAKAMOTO_PRODUCT_VAPI_INCLUDE_DIR=str(include),
             SAKAMOTO_PRODUCT_VAPI_SOURCE=str(artifact / 'include/vapi-client-source.c'),
             SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR=str(artifact / 'lib'),
@@ -81,12 +83,12 @@ def main():
             SAKAMOTO_PRODUCT_VAPI_REQUIRED='1',
             SAKAMOTO_DNS_CACHE_RESOURCE_RECORDS=str(out / 'records.bin'),
             SAKAMOTO_DNS_CODEC_EVIDENCE_DIR=str(out / 'normal-store'))
-        # The normal test profile is unwind, while Product release is abort.
-        # Cargo's release integration-test graph can collide on the crate's
-        # un-hashed rlib/cdylib outputs for those two panic strategies.
-        run('decode-normal-store-reopen', ['cargo', 'test', '-p', 'sakamoto-product-core',
-            '--test', 'dns_observation', 'source_linked_cache_resource_failures_', '--', '--ignored',
-            '--nocapture', '--test-threads=1'], environment)
+        with host_cargo.locked_cargo(target, out, environment):
+            run('decode-normal-store-reopen', [
+                'cargo', 'test', '--offline', '--locked', '-p', 'sakamoto-product-store',
+                '--test', 'dns_observation', 'source_linked_cache_resource_failures_', '--',
+                '--ignored', '--nocapture', '--test-threads=1'], environment)
+            host_cargo.require_rust_tests(out / 'decode-normal-store-reopen.log')
         report['status'] = 'PASS_ACTUAL_ALLOCATOR_DNS_HISTORY'
     except BaseException as error:
         report.update(status='HOLD', error=repr(error))

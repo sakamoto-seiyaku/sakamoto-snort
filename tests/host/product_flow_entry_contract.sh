@@ -2,14 +2,10 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/sakamoto-product-flow-entry.XXXXXX")"
-cleanup() {
-  rm -rf -- "$fixture_root"
-}
-trap cleanup EXIT
+fixtures="${SAKAMOTO_HOST_FIXTURES_DIR:-$repo_root/build-output/host-tests/fixtures}"
 
-header="$repo_root/src/product/vpp/product_flow_entry.h"
-source="$repo_root/src/product/vpp/product_flow_entry.c"
+header="$repo_root/src/product/runtime/flow/product_flow_entry.h"
+source="$repo_root/src/product/runtime/flow/product_flow_entry.c"
 test_source="$repo_root/tests/host/product_flow_entry_test.c"
 root_cmake="$repo_root/CMakeLists.txt"
 vpp_cmake="$repo_root/src/product/vpp/CMakeLists.txt"
@@ -86,41 +82,34 @@ for identity in ("policy_generation == policy->generation", "policy_revision == 
 
 PY
 
-cmake -S "$repo_root" -B "$fixture_root/build" -G Ninja >/dev/null
-cmake --build "$fixture_root/build" --target sakamoto_quic_crypto >/dev/null
-for mode in off on; do
-  experiment_flags=()
-  if [[ "$mode" == on ]]; then
-    experiment_flags=(-DSAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1)
-  fi
-  cc -std=c11 -Wall -Wextra -Werror -pedantic "${experiment_flags[@]}" \
-  -I"$repo_root/src/product/vpp" \
-  -I"$repo_root/third_party/mbedtls/include" \
-  -I"$repo_root/third_party/mbedtls" -DMBEDTLS_CONFIG_FILE='"product_config.h"' \
-  "$repo_root/src/product/vpp/product_packet.c" \
-  "$repo_root/src/product/vpp/product_flow_udp.c" \
-  "$repo_root/src/product/vpp/product_flow_icmp.c" \
-  "$repo_root/src/product/vpp/product_flow_tcp.c" \
-  "$source" "$repo_root/src/product/vpp/product_flow_sni.c" "$repo_root/src/product/vpp/product_flow_dtls.c" \
-  "$repo_root/src/product/vpp/product_flow_quic.c" "$test_source" \
-  "$fixture_root/build/third_party/mbedtls/libsakamoto_quic_crypto.a" \
-  -o "$fixture_root/product-flow-entry-test-$mode"
-
-  "$fixture_root/product-flow-entry-test-$mode"
+baseline="$fixtures/sakamoto-fixture-flow-entry-off"
+batch="$fixtures/sakamoto-fixture-flow-entry-on"
+for binary in "$baseline" "$batch"; do
+  [[ -f "$binary" && -x "$binary" ]] || {
+    echo "Missing executable fixture: $binary" >&2
+    exit 1
+  }
 done
+if [[ "$baseline" -ef "$batch" ]]; then
+  echo "Expected distinct variants: $baseline and $batch" >&2
+  exit 1
+fi
+"$baseline"
+"$batch"
 
 grep -Fq 'sakamoto_product_flow_entry STATIC' "$root_cmake"
 grep -Fq 'tests/host/product_flow_entry_test.c' "$root_cmake"
 grep -Fq 'sakamoto-product-flow-entry-test' "$root_cmake"
 grep -Fq 'sakamoto-product-flow-entry-contract' "$root_cmake"
-grep -Fq 'product_flow_entry.c' "$vpp_cmake"
+grep -Fq 'PRODUCT_FLOW_RUNTIME_SOURCES' "$vpp_cmake"
+grep -Fq 'runtime/flow/product_flow_entry.c' "$repo_root/src/product/cmake/ProductSources.cmake"
 
 echo "sakamoto S221 owner-local FlowRuntime contract: PASS"
 
 python3 - "$repo_root" <<'PY_OWNER'
 import re,sys
 from pathlib import Path
-root=Path(sys.argv[1]);source=(root/'src/product/vpp/product_flow_entry.c').read_text()
+root=Path(sys.argv[1]);source=(root/'src/product/runtime/flow/product_flow_entry.c').read_text()
 assert not re.search(r'product_flow_entry_owner_for_packet|observe_on_owner|endpoint_compare|hash_bytes',source)
 assert 'key_equal (&entry->key, &assignment->key)' in source
 for field in ('a->kind != b->kind', 'a->ip_family != b->ip_family', 'a->protocol != b->protocol', 'a->query_class == b->query_class', 'a->transport.query.identifier == b->transport.query.identifier', 'a->transport.ports.a == b->transport.ports.a', 'a->transport.ports.b == b->transport.ports.b'):

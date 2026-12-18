@@ -38,8 +38,8 @@ def verify(directory, overrides=None):
             if wanted:
                 assert digest(build_path.parent/'source'/name) == wanted
         assert digest(build_path.parent/'dirty.diff') == build['dirty_diff_sha256']
-        assert 'e01_startup_config' not in (build_path.parent/'source/src/product/vpp/product_observation.c').read_text()
-        assert 'struct E01Metrics' not in (build_path.parent/'source/crates/product-core/src/observation_service.rs').read_text()
+        assert 'e01_startup_config' not in (build_path.parent/'source/src/product/vpp/observation/product_observation.c').read_text()
+        assert 'struct E01Metrics' not in (build_path.parent/'source/crates/product-core/src/runtime/observation_service.rs').read_text()
         assert digest(build['apk']) == build['apk_sha256'] == result['apk_sha256']
         assert raw('installed-apk.txt').decode().split()[0] == build['apk_sha256']
         installed = {Path(line.split()[1]).name: line.split()[0]
