@@ -63,6 +63,7 @@ prefix = r"""
 typedef uint8_t u8; typedef uint16_t u16; typedef int16_t i16; typedef uint32_t u32; typedef uint64_t u64;
 typedef double f64;
 typedef struct {u32 thread_index;} vlib_main_t;
+typedef struct clib_file_s clib_file_t;
 typedef struct {u32 node_index;} vlib_node_runtime_t;
 typedef struct {u8 opaque[40],opaque2[56],data[10240];u16 current_length;i16 current_data;u8 ref_count;} vlib_buffer_t;
 typedef struct {u32 bi; u8 *base; u16 headroom; u16 max_payload;} product_vpn_tun_return_buf_t;

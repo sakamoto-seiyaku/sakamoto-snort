@@ -42,7 +42,7 @@ actual_series="$(sed -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d' "$series_file
 
 expected_count="$(property vpp.core.patch.count)"
 expected_sha256="$(property vpp.core.patch.sha256)"
-fixed_sha256=a74cd77a8ec80b55407bd927d731f5a6344ca2db12496d7f076f006d96caca6b
+fixed_sha256=c4194c20a165d927cca63cca27a39c478f10ec244bb8c606c8f80586ca837468
 [[ "$expected_count" == "6" ]] || fail "core patch count allowlist must remain 6"
 [[ "$expected_sha256" =~ ^[[:xdigit:]]{64}$ ]] || \
   fail "core patch hash allowlist is not a SHA-256 digest"

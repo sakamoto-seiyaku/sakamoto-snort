@@ -153,6 +153,7 @@ typedef struct {
   u64 pregraph_returns;
   u64 rx_envelopes, rx_gso_tcp, rx_gso_udp, rx_segments_out, rx_csum_normalized;
   u64 rx_malformed, tx_gso_calls, tx_gso_segments, tx_gso_bytes, tx_single_writes;
+  clib_file_t *tun_clib_file;
   u32 tun_file, last_read_count;
   u32 last_submit_loop, submitted_this_loop;
   u64 last_rejected, pressure_published;
@@ -403,6 +404,13 @@ int product_vpn_tun_admit_retain(uint32_t owner, uint32_t bi, uint64_t generatio
 
 /* Only the origin worker can ADD. A return can replenish native storage,
  * but cannot retire an original or make a capture slot reusable. */
+static clib_file_t *tun_lane_file(tun_lane_t *lane)
+{
+  if (lane->tun_clib_file) return lane->tun_clib_file;
+  if (lane->tun_file == ~0U) return 0;
+  return clib_file_get(&file_main, lane->tun_file);
+}
+
 static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
 {
   tun_lane_t *lane = tun_origin(vm);
@@ -434,7 +442,7 @@ static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
     return;
   }
   __atomic_fetch_and(&lane->primary_waiting, ~TUN_WAIT_CAPTURE, __ATOMIC_SEQ_CST);
-  clib_file_t *file = clib_file_get(&file_main, lane->tun_file);
+  clib_file_t *file = tun_lane_file(lane);
   if (!file) return;
   file_main.file_update(file, UNIX_FILE_UPDATE_ADD);
   lane->read_paused = TUN_READ_ACTIVE;
@@ -458,7 +466,7 @@ static void tun_resume_reads(vlib_main_t *vm, tun_resume_t source)
 static void tun_pause_reads(vlib_main_t *vm, tun_lane_t *lane, tun_pause_t reason)
 {
   if (lane->read_paused || lane->tun_file == ~0U) return;
-  clib_file_t *file = clib_file_get(&file_main, lane->tun_file);
+  clib_file_t *file = tun_lane_file(lane);
   if (!file) return;
   file_main.file_update(file, UNIX_FILE_UPDATE_DELETE);
   lane->read_paused = reason;
@@ -509,11 +517,12 @@ static void tun_delete_read_file(tun_lane_t *lane)
   /* clib_file_del issues EPOLL_CTL_DEL. Restore the subscription first if
    * exhaustion already removed it, so deletion remains well formed. */
   if (lane->read_paused) {
-    clib_file_t *file = clib_file_get(&file_main, lane->tun_file);
+    clib_file_t *file = tun_lane_file(lane);
     if (file) file_main.file_update(file, UNIX_FILE_UPDATE_ADD);
     lane->read_paused = TUN_READ_ACTIVE;
     __atomic_store_n(&lane->read_paused_atomic, (u32)TUN_READ_ACTIVE, __ATOMIC_RELEASE);
   }
+  lane->tun_clib_file = 0;
   clib_file_del_by_index(&file_main, lane->tun_file);
   lane->tun_file = ~0U;
 }
@@ -1858,7 +1867,7 @@ VLIB_NODE_FN(product_vpn_tun_tail_node)
   (void)node; (void)frame;
   tun_lane_t *lane = tun_origin(vm);
   if (lane->rx.remaining && lane->tun_file != ~0U) {
-    clib_file_t *file = clib_file_get(&file_main, lane->tun_file);
+    clib_file_t *file = tun_lane_file(lane);
     if (file) {
       clib_error_t *error = tun_read_ready(file);
       if (error) clib_error_report(error);
@@ -1967,6 +1976,7 @@ static int tun_attach(int *fds, tun_framing_t framing
     file.file_descriptor = lane->tun_fd;
     file.description = format(0, "sakamoto-product-tun-%u%c", i, 0);
     lane->tun_file = clib_file_add(&file_main, &file);
+    lane->tun_clib_file = clib_file_get(&file_main, lane->tun_file);
     lane->read_paused = TUN_READ_ACTIVE;
     fprintf(stderr, "s213 event=attach generation=%llu fd=%d interface=%s origin_thread=%u "
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS

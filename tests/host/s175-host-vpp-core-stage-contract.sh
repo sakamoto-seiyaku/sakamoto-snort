@@ -97,7 +97,7 @@ cat >"$bad_stage/host-vpp-stage.properties" <<EOF
 schema=sakamoto-product-vpp-stage/v1
 vpp.base.revision=0000000000000000000000000000000000000000
 vpp.core.patch.count=6
-vpp.core.patch.sha256=a74cd77a8ec80b55407bd927d731f5a6344ca2db12496d7f076f006d96caca6b
+vpp.core.patch.sha256=c4194c20a165d927cca63cca27a39c478f10ec244bb8c606c8f80586ca837468
 vpp.stage.profile=host
 vpp.runtime.closure.sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 vpp.source.closure.sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

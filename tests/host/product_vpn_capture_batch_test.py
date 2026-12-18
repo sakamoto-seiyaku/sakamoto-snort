@@ -18,7 +18,7 @@ graph = (PRODUCT / "product_packet_graph.c").read_text()
 
 
 def function(name, source=source):
-    match = re.search(r"(?:static )?(?:inline )?(?:void|int|unsigned|u32|uint32_t|uint64_t|tun_lane_t \*|clib_error_t \*)\s*" + name + r"\s*\(", source)
+    match = re.search(r"(?:static )?(?:inline )?(?:void|int|unsigned|u32|uint32_t|uint64_t|tun_lane_t \*|clib_file_t \*|clib_error_t \*)\s*" + name + r"\s*\(", source)
     assert match, name
     opening = source.index("{", match.end())
     depth, end = 1, opening + 1
@@ -197,8 +197,10 @@ static void file_update(clib_file_t *file, int action) {
     assert(action == UNIX_FILE_UPDATE_ADD && pauses == adds + 1); ++adds;
   }
 }
+static unsigned clib_file_get_calls;
 static struct { void (*file_update)(clib_file_t *, int); } file_main = {file_update};
 static clib_file_t *clib_file_get(void *main, u32 index) {
+  ++clib_file_get_calls;
   assert(main == &file_main && index == tun.lanes[0].tun_file); return &subscription;
 }
 static void product_root_dns_vpn_reply_freed(vlib_main_t *main, u32 bi,
@@ -857,6 +859,19 @@ static void blocked_reads(void) {
   assert(tun.lanes[0].read_paused==TUN_PAUSE_PENDING_FULL && adds==0);
   product_vpn_tun_credit_node_fn(&vm,0,0);
   assert(tun.lanes[0].read_paused==TUN_READ_ACTIVE && adds==1 && tun.lanes[0].resume_original_freed==1);
+  /* P1-1 regression: cached lane->tun_clib_file must bypass clib_file_get()
+   * across tun_pause_reads(), tun_resume_reads(), and tun_delete_read_file(). */
+  reset(64,256);
+  tun.lanes[0].tun_clib_file = &subscription;
+  clib_file_get_calls = 0;
+  callback(); callback(); callback(); callback(); audit(256,256);
+  assert(tun.lanes[0].read_paused==TUN_PAUSE_PENDING_FULL && pauses==1 && clib_file_get_calls==0);
+  free_original(1);
+  assert(tun.lanes[0].read_paused==TUN_READ_ACTIVE && adds==1 && clib_file_get_calls==0);
+  tun_pause_reads(&vm, &tun.lanes[0], TUN_PAUSE_STOP);
+  assert(tun.lanes[0].read_paused==TUN_PAUSE_STOP && pauses==2 && clib_file_get_calls==0);
+  tun_delete_read_file(&tun.lanes[0]);
+  assert(tun.lanes[0].tun_clib_file==0 && tun.lanes[0].tun_file==~0U && adds==2 && clib_file_get_calls==0);
 }
 static void cached_probes(void) {
   reset(64,0);
@@ -1046,7 +1061,7 @@ int main(void) {
 '''
 
 pressure = "".join(function(name) for name in (
-    "tun_origin", "tun_option", "tun_delete_read_file", "tun_primary_hint", "tun_credit_interrupt", "product_vpn_tun_primary_recovered",
+    "tun_origin", "tun_option", "tun_lane_file", "tun_delete_read_file", "tun_primary_hint", "tun_credit_interrupt", "product_vpn_tun_primary_recovered",
     "tun_arm_admit", "tun_resume_reads",
     "tun_pause_reads", "tun_release_credit", "tun_owner_local_allowed", "tun_owner_local_return_capable", "tun_owner_local_return_permitted", "product_vpn_tun_trim_owner_buffer_cache", "product_vpn_tun_return_freed"))
 for node in ("product_vpn_tun_buffer_retry_node", "product_vpn_tun_credit_node",
