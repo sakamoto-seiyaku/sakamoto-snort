@@ -86,7 +86,7 @@ typedef struct {
   u64 native_batches, native_packets;
   u64 no_credit, no_stamp, no_buffer, submitted_bytes, large_packets, packet_max;
   u64 sequence_exhausted;
-  u64 spillover_entries, spillover_entered_ticks;
+  u64 spillover_entries;
   u64 return_alloc_calls, return_alloc_buffers;
   u32 next_stamp_slot;
   u8 spillover_active;
@@ -188,7 +188,7 @@ static struct {
   u32 vnet_offload_caps;
   u8 owner_local_return, owner_local_spillover, local_ingress_complete, admit_hold, adaptive_alloc, capture_buf_cache, return_buf_cache;
   u32 admit_hold_limit;
-  u64 owner_local_return_mask, spillover_dwell_ticks;
+  u64 owner_local_return_mask;
   tun_lane_t lanes[PRODUCT_LINUX_TUN_MAX_QUEUES];
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   u32 test_uid;
@@ -827,18 +827,10 @@ static inline void tun_update_spillover(u32 worker, tun_return_owner_t *owner)
   if (used >= 64U) {
     if (!owner->spillover_active) {
       owner->spillover_active = 1;
-      owner->spillover_entered_ticks = tun_capture_ticks();
       ++owner->spillover_entries;
     }
-  } else if (used <= 4U && owner->spillover_active) {
-    if (!tun.spillover_dwell_ticks) {
-      owner->spillover_active = 0;
-    } else {
-      u64 now_ticks = tun_capture_ticks();
-      if (now_ticks >= owner->spillover_entered_ticks &&
-          now_ticks - owner->spillover_entered_ticks >= tun.spillover_dwell_ticks)
-        owner->spillover_active = 0;
-    }
+  } else if (used <= 4U) {
+    owner->spillover_active = 0;
   }
 }
 
@@ -2239,12 +2231,6 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
   tun.owner_local_return = tun.owner_local_return_mask != 0;
   tun.owner_local_spillover = !tun.mq && !(local_opt && strcmp(local_opt, "0") == 0) &&
                               tun_option("SAKAMOTO_PRODUCT_VPN_OWNER_LOCAL_SPILLOVER");
-#ifdef VLIB_BUFFER_POOL_PER_THREAD_CACHE_SZ
-  tun.spillover_dwell_ticks = vm->clib_time.clocks_per_second > 0.0
-    ? (u64)(vm->clib_time.clocks_per_second * 0.002) : 0;
-#else
-  tun.spillover_dwell_ticks = 0;
-#endif
   tun.local_ingress_complete = !tun.mq && tun_option("SAKAMOTO_PRODUCT_VPN_LOCAL_INGRESS_COMPLETE");
   tun.admit_hold = !tun.mq && tun_option("SAKAMOTO_PRODUCT_VPN_ADMIT_HOLD");
   tun.admit_hold_limit = PRODUCT_VPN_ADMIT_HOLD_LIMIT;
@@ -2270,7 +2256,6 @@ int product_vpn_tun_start (vlib_main_t *vm, u64 generation) {
       returns[i].next_token = 0;
       returns[i].spillover_active = 0;
       returns[i].spillover_entries = 0;
-      returns[i].spillover_entered_ticks = 0;
       returns[i].sequence_exhausted = 0;
       returns[i].cached_count = 0;
       returns[i].return_alloc_calls = 0;

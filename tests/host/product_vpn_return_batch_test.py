@@ -87,8 +87,6 @@ prefix += "\n".join(adapter_declaration(name) for name in (
     "product_root_dns_vpn_return_admit", "product_root_dns_vpn_reply_complete",
     "product_root_dns_vpn_reply_freed")) + "\n"
 deps = r"""
-static u64 fake_ticks = 0;
-static inline u64 tun_capture_ticks(void) { return fake_ticks; }
 static tun_result_t tun_totals(void);
 static unsigned handoffs,drain_irqs;
 static void tun_credit_interrupt(tun_lane_t *lane){assert(lane);++drain_irqs;}
@@ -828,25 +826,14 @@ static void owner_local_spillover(void){
  assert(product_vpn_tun_complete_from_graph(&owner_vm,0,&cl));
  { u32 bi=0; vlib_buffer_free(&owner_vm,&bi,1); product_vpn_tun_return_freed(&owner_vm,0,&cl); }
  __atomic_store_n(&returns[0].credit.in_use,0,__ATOMIC_RELAXED);
- /* Cut 12b: 2ms dwell hysteresis holds spillover steady across transient credit dips. */
+ /* Cut 12b: batch return_freed releases multiple credits in one pass. */
  reset();
  tun.owner_local_return=1;
  tun.owner_local_return_mask=2ULL;
  tun.owner_local_spillover=1;
- tun.spillover_dwell_ticks=1000;
  tun.lanes[0].tun_fd=fd[1];
- fake_ticks=5000;
- __atomic_store_n(&returns[0].credit.in_use,63,__ATOMIC_RELAXED);
- assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
- assert(returns[0].spillover_active==1 && returns[0].spillover_entries==1 && returns[0].spillover_entered_ticks==5000);
- fake_ticks=5500;
- __atomic_store_n(&returns[0].credit.in_use,3,__ATOMIC_RELAXED);
- assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
- assert(returns[0].spillover_active==1 && returns[0].spillover_entries==1);
- fake_ticks=6000;
- __atomic_store_n(&returns[0].credit.in_use,3,__ATOMIC_RELAXED);
- assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
- assert(returns[0].spillover_active==0 && returns[0].spillover_entries==1);
+ for(u32 k=0;k<3;++k)
+   assert(output(&node)==PRODUCT_VPN_FLOW_STACK_OUTPUT_ACCEPTED);
  {
   product_packet_completion_frame_t bf[3]={
     {.obligation=obligations[0],.producer_thread=owner_vm.thread_index,.flags=PRODUCT_COMPLETION_FLOW_STACK_RETURN,.terminal_intent=PRODUCT_PACKET_INTENT_PASS_ADAPTER},
@@ -864,7 +851,7 @@ static void owner_local_spillover(void){
  }
  assert(tun_stop()==0 && stops==1);
  close(fd[0]); close(fd[1]);
- puts("PASS congestion-gated owner-local return spillover hysteresis, dwell, batch return_freed, mid-loop 1->0 completion, and all-LITTLE mask=0");
+ puts("PASS congestion-gated owner-local return spillover hysteresis, batch return_freed, mid-loop 1->0 completion, and all-LITTLE mask=0");
 }
 int main(void){
  approved_window(0); approved_window(1);
