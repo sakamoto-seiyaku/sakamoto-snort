@@ -1,7 +1,7 @@
 package com.sakamoto.snort.androidruntime;
 
 /** Pure runtime/query evidence formatting; callers own capture, limits and I/O. */
-final class RuntimeEvidenceFormatter {
+public final class RuntimeEvidenceFormatter {
     private RuntimeEvidenceFormatter() {}
 
     /** Android JSON otherwise rounds u64 facts beyond signed long to Double.
@@ -9,7 +9,7 @@ final class RuntimeEvidenceFormatter {
      * itself remains untouched. Quoted JSON content and ordinary numbers retain
      * their original representation.
      */
-    static String queryDisplayDocument(String document) {
+    public static String queryDisplayDocument(String document) {
         StringBuilder text = new StringBuilder(document.length());
         boolean quoted = false, escaped = false;
         for (int i = 0; i < document.length();) {

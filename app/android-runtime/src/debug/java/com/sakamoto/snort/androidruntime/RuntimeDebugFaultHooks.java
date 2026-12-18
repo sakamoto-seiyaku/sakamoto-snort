@@ -1,5 +1,8 @@
 package com.sakamoto.snort.androidruntime;
 
+import com.sakamoto.snort.androidruntime.support.ErrorMessages;
+import com.sakamoto.snort.androidruntime.support.ShellArguments;
+
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 
@@ -111,17 +114,17 @@ final class RuntimeDebugFaultHooks {
         StringBuilder exports = new StringBuilder();
         if (!service.rootNfqueueFaultMode.isEmpty()) {
             exports.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE=")
-                    .append(RuntimeService.shellQuote(service.rootNfqueueFaultMode));
+                    .append(ShellArguments.quote(service.rootNfqueueFaultMode));
         }
         String directory = trustDirectory(service);
         if (directory != null) {
             exports.append("; export SAKAMOTO_PRODUCT_DNS_TEST_TRUST_DIRECTORY=")
-                    .append(RuntimeService.shellQuote(directory));
+                    .append(ShellArguments.quote(directory));
         }
         String fastIdleMs = debugFastIdleMs(service);
         if (fastIdleMs != null) {
             exports.append("; export SAKAMOTO_PRODUCT_DEBUG_FAST_IDLE_MS=")
-                    .append(RuntimeService.shellQuote(fastIdleMs));
+                    .append(ShellArguments.quote(fastIdleMs));
         }
         return exports.toString();
     }
@@ -320,7 +323,7 @@ final class RuntimeDebugFaultHooks {
             service.ownership.runPlatformCommandStatus(owner.profile, "kill -KILL " + pid, 2L);
             return service.ownership.waitProductCoreOwnerGone(owner, vpp, VppProcessSupervisor.STOP_KILL_MILLIS);
         } catch (Exception error) {
-            service.appendLog("debug vpn native crash owner_kill_failed=" + RuntimeService.messageOf(error));
+            service.appendLog("debug vpn native crash owner_kill_failed=" + ErrorMessages.messageOf(error));
             return false;
         }
     }

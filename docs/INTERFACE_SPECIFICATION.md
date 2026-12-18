@@ -19,9 +19,9 @@ Current contracts are owned at their respective boundaries:
 | VPP generated API | [`product_core.api`](../src/product/vpp/product_core.api) |
 | Native Product ABI and status | [`sakamoto_product_abi.h`](../src/product/include/sakamoto_product_abi.h) |
 | Rust/native control calls | [`sakamoto_product_core_ffi.h`](../src/product/include/sakamoto_product_core_ffi.h), [Rust Product Core](../crates/product-core/src/lib.rs) |
-| Online rules and DNS configuration | [`sakamoto_product_rule_config.h`](../src/product/include/sakamoto_product_rule_config.h), [`product_dns_proxy.h`](../src/product/vpp/product_dns_proxy.h), [T01 rule config contract](interfaces/T01_RULE_CONFIGURATION.md) |
-| DNS messages, upstreams and association qualification | [`product_dns.h`](../src/product/vpp/product_dns.h), [`product_dns_proxy.h`](../src/product/vpp/product_dns_proxy.h), [`product_dns_assoc.h`](../src/product/vpp/product_dns_assoc.h); association enforcement remains disabled |
-| Flow/DNS observation records and storage | [`sakamoto_product_observation.h`](../src/product/include/sakamoto_product_observation.h), [Rust decoding](../crates/product-core/src/dns_observation.rs), [E02 SQLite contract](interfaces/E02_SQLITE_OBSERVATION.md) |
+| Online rules and DNS configuration | [`sakamoto_product_rule_config.h`](../src/product/include/sakamoto_product_rule_config.h), [`product_dns_proxy.h`](../src/product/core/dns/product_dns_proxy.h), [T01 rule config contract](interfaces/T01_RULE_CONFIGURATION.md) |
+| DNS messages, upstreams and association qualification | [`product_dns.h`](../src/product/core/dns/product_dns.h), [`product_dns_proxy.h`](../src/product/core/dns/product_dns_proxy.h), [`product_dns_assoc.h`](../src/product/core/dns/product_dns_assoc.h); association enforcement remains disabled |
+| Flow/DNS observation records and storage | [`sakamoto_product_observation.h`](../src/product/include/sakamoto_product_observation.h), [Rust decoding](../crates/product-observation/src/dns_observation.rs), [E02 SQLite contract](interfaces/E02_SQLITE_OBSERVATION.md) |
 | Current-flow and observation queries | [`sakamoto_product_flow_query.h`](../src/product/include/sakamoto_product_flow_query.h), [`sakamoto_product_core_ffi.h`](../src/product/include/sakamoto_product_core_ffi.h) |
 | Packet ownership, completion, and quiesce invariants | [Runtime packet ownership contract](interfaces/RUNTIME_PACKET_OWNERSHIP_CONTRACT.md) |
 | Platform network facts | [`sakamoto_product_network.h`](../src/product/include/sakamoto_product_network.h) |

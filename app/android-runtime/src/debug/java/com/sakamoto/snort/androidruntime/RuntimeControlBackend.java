@@ -1,5 +1,7 @@
 package com.sakamoto.snort.androidruntime;
 
+import com.sakamoto.snort.androidruntime.support.NotificationPermission;
+
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
@@ -18,7 +20,7 @@ public class RuntimeControlBackend {
     }
 
     public StartResult start(Context context, RuntimeProfile profile) {
-        if (!RuntimeService.notificationsReady(context)) {
+        if (!NotificationPermission.notificationsReady(context)) {
             return StartResult.NOTIFICATION_REQUIRED;
         }
         return startForeground(context, requestIntent(context, RuntimeControlRequest.start(profile)));
@@ -49,7 +51,7 @@ public class RuntimeControlBackend {
     }
 
     public StartResult resumeProtection(Context context) {
-        if (!RuntimeService.notificationsReady(context)) {
+        if (!NotificationPermission.notificationsReady(context)) {
             return StartResult.NOTIFICATION_REQUIRED;
         }
         Intent intent = requestIntent(context, RuntimeControlRequest.resumeProtection());

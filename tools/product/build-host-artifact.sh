@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 # Build the one official VPP-native product plugin against a verified Product
 # Host VPP stage, then build the Rust Product Core with the generated VAPI C
@@ -238,7 +239,7 @@ fi
 sakamoto_resolve_python_with_ply || exit 2
 
 source "$repo_root/tools/product/build-cache.sh"
-product_configure_ccache
+product_configure_ccache "$repo_root"
 product_open_build_cache "$repo_root" host/vpp-native "$artifact_root" \
   "target=$(rustc -vV | head -n 1)" \
   "cargo=$(cargo --version)" \
@@ -281,7 +282,8 @@ assert_owned_artifact_root() {
 artifact_parent="$(dirname -- "$artifact_root")"
 artifact_name="$(basename -- "$artifact_root")"
 mkdir -p -- "$artifact_parent"
-artifact_lock="$artifact_parent/.${artifact_name}.lock"
+fingerprint_tool="$repo_root/tools/product/host_artifact_identity.py"
+artifact_lock="$(python3 -B "$fingerprint_tool" --lock-path "$artifact_root")"
 if [[ -L "$artifact_lock" ]]; then
   echo "refusing symlink artifact lock: $artifact_lock" >&2
   exit 2
@@ -310,7 +312,7 @@ mkdir -p "$staging_root/bin" "$staging_root/lib"
 install -m 0755 "$vpp_bin" "$staging_root/bin/vpp"
 mapfile -t vpp_library_names < <(
   find "$vpp_lib" -mindepth 1 -maxdepth 1 \
-    \( -type f -o -type l \) -name 'lib*.so*' -printf '%f\n' | sort)
+    \( -type f -o -type l \) -name 'lib*.so*' -printf '%f\n' | LC_ALL=C sort)
 if [[ "${#vpp_library_names[@]}" -eq 0 ]]; then
   echo "the pinned VPP install contains no shared runtime libraries" >&2
   exit 2
@@ -329,7 +331,14 @@ for library_name in "${vpp_library_names[@]}"; do
   printf '%s  %s\n' "$(sha256sum -- "$core_library" | awk '{print $1}')" \
     "$library_name" >> "$libraries_manifest"
 done
+# Publication identity only: never key the incremental build slots by source.
+product_fingerprint="$(python3 -B "$fingerprint_tool" --fingerprint)"
 plugin_build="$native_cache_dir/product-plugin-build"
+# A warm configure can be skipped even when input bytes changed (restored mtimes).
+# Verify the same fork and stable compiler paths under the native slot lock.
+"$SAKAMOTO_PYTHON" -B "$repo_root/third_party/hev/stage-hev.py" \
+  --output-root "$plugin_build/hev/staged" \
+  --compile-root "$plugin_build/hev/compile-inputs" >/dev/null
 product_configure_cached "$plugin_build" \
   -S "$repo_root/src/product/vpp" -B "$plugin_build" -G Ninja \
   -DPython3_EXECUTABLE="$SAKAMOTO_PYTHON" \
@@ -362,7 +371,7 @@ if [[ -L "$plugin_dir" || -L "$plugin" || ! -f "$plugin" ]]; then
   echo "product VPP plugin was not produced at $plugin" >&2
   exit 1
 fi
-mapfile -t plugin_entries < <(find "$plugin_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+mapfile -t plugin_entries < <(find "$plugin_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
 if [[ "${#plugin_entries[@]}" -ne 1 ||
       "${plugin_entries[0]:-}" != product_core_plugin.so ||
       ! -f "$plugin_dir/product_core_plugin.so" ]]; then
@@ -401,15 +410,19 @@ export SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$vpp_lib"
 export SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$generated_vapi_dir"
 export SAKAMOTO_PRODUCT_VAPI_REQUIRED=1
 export CARGO_TARGET_DIR="$host_cargo_target_dir"
-cargo build --locked --offline --release -p sakamoto-product-core
+cargo build --locked --offline --release -p sakamoto-product-host --bin sakamoto-product-core-host
 install -m 0755 "$CARGO_TARGET_DIR/release/sakamoto-product-core-host" \
   "$staging_root/bin/sakamoto-product-core-host"
 
 install -Dm0644 "$SAKAMOTO_PRODUCT_VAPI_SOURCE" "$staging_root/include/vapi-client-source.c"
+library_manifest="$(python3 -B "$fingerprint_tool" --library-manifest "$staging_root")"
 cp "$repo_root/src/product/vpp/product-vpp-artifact.properties" \
   "$staging_root/product-vpp-artifact.properties"
 {
   echo "source.revision=$actual_revision"
+  echo "productLibManifestSha256=$library_manifest"
+  echo "productSourceFingerprint=$product_fingerprint"
+  echo "product.test.fault.hooks=$test_fault_hooks"
   echo "vpp.stage.profile=host"
   echo "product.host.evidence=$host_evidence"
   echo "experiment.root.batch=$root_batch_experiment"
@@ -439,7 +452,7 @@ cp "$repo_root/src/product/vpp/product-vpp-artifact.properties" \
   echo "vpp.libraries.sha256=vpp-libraries.sha256"
   echo "rust.core.sha256=$(sha256sum "$staging_root/bin/sakamoto-product-core-host" | awk '{print $1}')"
   echo "rust.core.profile=release"
-  echo "rust.core.artifact=target/release/sakamoto-product-core-host"
+  echo "rust.core.artifact=$CARGO_TARGET_DIR/release/sakamoto-product-core-host"
 } >> "$staging_root/product-vpp-artifact.properties"
 
 PYTHONDONTWRITEBYTECODE=1 "$SAKAMOTO_PYTHON" -B \
@@ -483,6 +496,12 @@ if renameat2(AT_FDCWD, candidate_path, AT_FDCWD, target_path, flags_by_op[op]) !
     raise OSError(err, os.strerror(err))
 PY
 }
+
+if [[ ! "$product_fingerprint" =~ ^[0-9a-f]{64}$ ||
+      "$product_fingerprint" != "$(python3 -B "$fingerprint_tool" --fingerprint)" ]]; then
+  echo "Product sources changed during Host build; refusing publication" >&2
+  exit 1
+fi
 
 if [[ -e "$artifact_root" || -L "$artifact_root" ]]; then
   assert_owned_artifact_root

@@ -1,10 +1,12 @@
 package com.sakamoto.snort.androidruntime;
 
+import com.sakamoto.snort.androidruntime.support.NotificationPermission;
+
 import android.content.Context;
 import android.content.Intent;
 
 /** Debug Activity commands that are not available in the Release backend. */
-final class DebugRuntimeControlBackend extends RuntimeControlBackend {
+public final class DebugRuntimeControlBackend extends RuntimeControlBackend {
     public StartResult start(Context context, RuntimeProfile profile,
                              String rootNfqueueFaultMode) {
         return start(context, profile, rootNfqueueFaultMode, null);
@@ -31,7 +33,7 @@ final class DebugRuntimeControlBackend extends RuntimeControlBackend {
     public StartResult start(Context context, RuntimeProfile profile,
                              String rootNfqueueFaultMode, String vpnFaultMode,
                              String workerCpuIds, String tunIoCpuId, boolean dnsTestTrust) {
-        if (!RuntimeService.notificationsReady(context)) {
+        if (!NotificationPermission.notificationsReady(context)) {
             return StartResult.NOTIFICATION_REQUIRED;
         }
         Intent intent = requestIntent(context, RuntimeControlRequest.start(profile));
@@ -50,7 +52,7 @@ final class DebugRuntimeControlBackend extends RuntimeControlBackend {
     /** Debug-only native allocator pressure; the service validates the request. */
     public StartResult startBufferPressureValidation(Context context, RuntimeProfile profile,
                                                        int buffers) {
-        if (!RuntimeService.notificationsReady(context)) return StartResult.NOTIFICATION_REQUIRED;
+        if (!NotificationPermission.notificationsReady(context)) return StartResult.NOTIFICATION_REQUIRED;
         Intent intent = requestIntent(context, RuntimeControlRequest.start(profile));
         intent.putExtra("debugNativeBuffers", buffers);
         if (profile == RuntimeProfile.VPN) {
@@ -117,7 +119,7 @@ final class DebugRuntimeControlBackend extends RuntimeControlBackend {
     private StartResult startVpnGraphValidation(Context context, boolean hev, boolean unknownIdentity,
                                                  boolean unknownContext, String limits, int flowEntries,
                                                  String workerCpuIds, String tunIoCpuId) {
-        if (!RuntimeService.notificationsReady(context)) return StartResult.NOTIFICATION_REQUIRED;
+        if (!NotificationPermission.notificationsReady(context)) return StartResult.NOTIFICATION_REQUIRED;
         Intent intent = requestIntent(context, RuntimeControlRequest.start(RuntimeProfile.VPN));
         intent.putExtra("debugVpnGraphValidation", true);
         intent.putExtra("debugVpnHevValidation", hev);

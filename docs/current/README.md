@@ -1,6 +1,6 @@
 # Current mainline
 
-Checked: 2026-12-05, binary qualification commit `6a901f7205ee143b9efbaee67523a0b9a3a86d98` (aligned with `SAKAMOTO-339` joint acceptance and `SAKAMOTO-340` preview release docs at `a5f4c2bd282f4fc4da9c81690ffbffc4dba6613e`).
+Code map: 2026-12-12. Earlier binary qualification (2026-12-05): commit `6a901f7205ee143b9efbaee67523a0b9a3a86d98` (aligned with `SAKAMOTO-339` joint acceptance and `SAKAMOTO-340` preview release docs at `a5f4c2bd282f4fc4da9c81690ffbffc4dba6613e`).
 This is an implementation map. Dated reports retain their own source/artifact identities;
 Plane owns active work state.
 
@@ -26,24 +26,36 @@ S290's subsequent refactor and fixes have their own narrower qualification above
 
 ## Code responsibilities
 
-All filenames below are in [`src/product/vpp/`](../../src/product/vpp/) unless a directory is given.
 Root/VPN ingress enters the shared packet graph and canonical FlowOwner, then policy/Flow processing
 and Adapter completion; VPN ALLOW uses the owner-local transport stack and the shared return path.
+The seven C areas under [`src/product/`](../../src/product/) share one
+[production source list](../../src/product/cmake/ProductSources.cmake).
 
-| Responsibility | Source entry |
+| Area | Responsibility |
 | --- | --- |
-| Graph, ownership, completion, reassembly | `product_packet_graph.c`, `product_packet*.h`, `product_fragment.*` and private graph includes |
-| Rule management and matching | `product_rule_config.*`, `product_l4_policy.*`, `product_domains*` |
-| Flow lifetime and protocol/domain facts | `product_flow_entry.*`, `product_flow_expiry.*`, `product_flow_{tcp,udp,icmp,lpi,sni,quic,dtls,http}.c`, `product_{http,socks}_target.*` |
-| Shared DNS semantics and proxy state | `product_dns.*`, `product_dns_tcp.*`, `product_dns_proxy.*`, `product_dns_cache.inc`, `product_dns_route.h`, `product_dns_assoc.*` |
-| Encrypted upstream transport | `product_dns_tls.*`, `product_dns_bootstrap.*`, `product_dns_http.*`; pinned Mbed TLS in [`third_party/`](../../third_party/) |
-| Root capture and DNS I/O | `product_root_nfqueue_adapter.*`, `product_root_dns_adapter.inc`, `product_root_dns_{io,tcp_io}.*` |
-| VPN capture, forwarding and App identity | `product_vpn_tun_adapter.*`, `product_vpn_flow_stack*`, `product_vpn_socket_broker.*`, `product_vpn_uid_resolver.*`; [`third_party/hev/`](../../third_party/hev/) |
-| Typed ABI and native control/observation transport | [`src/product/include/`](../../src/product/include/), [`src/product/native/`](../../src/product/native/), [interface map](../INTERFACE_SPECIFICATION.md) |
-| Rust control, IPC, `NSH` UI & storage | [`crates/product-core/src/`](../../crates/product-core/src/) (`control_server.rs`, `session.rs`, `rule_config.rs`, `rule_import.rs`, `observation_store.rs`, `ffi.rs`), [`crates/control-ipc/`](../../crates/control-ipc/), [`crates/sakamoto-ui/`](../../crates/sakamoto-ui/), [`crates/sakamoto-ui-linux/`](../../crates/sakamoto-ui-linux/), [`crates/sakamoto-ui-android/`](../../crates/sakamoto-ui-android/) |
+| [core](../../src/product/core/) | Packet parsing and fragments, CT, policy, domain and protocol matching, DNS semantics and stateless graph projections |
+| [runtime](../../src/product/runtime/) | Configuration encoding and compilation, Flow state, DNS, observation and topology |
+| [adapters](../../src/product/adapters/) | Root NFQUEUE and DNS I/O, VPN TUN, [HEV](../../third_party/hev/) and UID lookup, Linux networking, resolver, crypto, recognition, memory and storage backends |
+| [bridge](../../src/product/bridge/) | Shared packet contracts and DNS handoff between adapters and the owner |
+| [native](../../src/product/native/) | Generated-VAPI client and observation transport |
+| [vpp](../../src/product/vpp/) | Product plugin, packet graph, Flow expiry, DNS owner, observation and diagnostics |
+| [include](../../src/product/include/) | Public typed ABI and headers ([interface map](../INTERFACE_SPECIFICATION.md)) |
+
+The [11-crate Rust workspace](../../Cargo.toml) uses one root [Cargo.lock](../../Cargo.lock).
+Under [`crates/`](../../crates/):
+
+- `control-ipc` owns the protocol, client and transport. `product-core` dispatches requests and
+  manages sessions and rules; `product-native-sys` binds the native transport.
+- `product-observation` defines observation data and `product-store` owns SQLite persistence.
+- `product-host` builds `sakamoto-product-core-host`; `product-runtime-ffi` exports the runtime ABI.
+- `sakamoto-ui` shares NSH features across `sakamoto-ui-linux` and `sakamoto-ui-android`.
+  `product-e2e` exercises the integrated UI and service.
+
+| Platform and verification | Entry |
+| --- | --- |
 | Linux service & DEB packaging | [`packaging/systemd/`](../../packaging/systemd/) (`sakamoto-control.service`), [`packaging/linux/`](../../packaging/linux/) (`sakamoto-nfqueue-hooks`, `sakamoto-control-launch`), [`packaging/deb/docker-build-and-verify.sh`](../../packaging/deb/docker-build-and-verify.sh) |
 | Android supervision & release gate | [`app/android-runtime/`](../../app/android-runtime/): production `RuntimeService`/`VpnService` and `NSH` Activity in `src/main`; `DebugControlActivity` in [`src/debug`](../../app/android-runtime/src/debug/) ships only in Debug APKs ([release gate](../product/ANDROID_V1_RELEASE_GATE.md)) |
-| Host fixtures | [`tests/host/fixtures/`](../../tests/host/fixtures/): packet-free ABI fixture and retained historical packet-graph evidence sources |
+| Host gate | [`tests/run-core-regression.sh --host`](../../tests/run-core-regression.sh) builds [fixtures](../../tests/host/fixture-build/) before [Host tests](../../tests/host/README.md) run them. |
 | Builds and verification | [`tools/product/`](../../tools/product/), [APK builder](../../app/android-runtime/scripts/build-debug-apk.sh), [test layout](../../tests/README.md), [tooling](../tooling/README.md) |
 
 The observation path is VPP producer → native transport → Rust observation service/SQLite → shared query API (exposed in `DebugControlActivity` per [S332](../testing/2026-11-02_S332_DEBUG_QUERY.md); the historical channel-gap note is in [reviews](../reviews/2026-11-01_ACTIVITY_CHANNEL_GAP.md)).

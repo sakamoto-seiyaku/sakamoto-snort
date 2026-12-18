@@ -1,5 +1,7 @@
 package com.sakamoto.snort.androidruntime;
 
+import com.sakamoto.snort.androidruntime.support.ErrorMessages;
+
 import android.net.VpnService;
 import java.io.File;
 import java.io.IOException;
@@ -86,7 +88,7 @@ final class VpnCaptureSession {
             try {
                 result.session.close();
             } catch (IOException error) {
-                log.accept("vpn_tun_cleanup_failed=" + RuntimeService.messageOf(error));
+                log.accept("vpn_tun_cleanup_failed=" + ErrorMessages.messageOf(error));
             }
         }
         RuntimeControlNative.Status status = session.query();

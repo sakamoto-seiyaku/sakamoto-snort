@@ -13,7 +13,8 @@ CARGO_TARGET_DIR=build-output/.cache-v2/cargo/host cargo test --offline --locked
 
 # 2. 仅涉及 test-fault-hooks 测试时显式启用特性（严禁进入默认/Release 构建）
 CARGO_TARGET_DIR=build-output/.cache-v2/cargo/host cargo test --offline --locked \
-  -p sakamoto-product-core --features test-fault-hooks --test observation_retention -- --exact <test_name>
+  -p sakamoto-product-store --features test-fault-hooks --test observation_retention -- \
+  --exact real_clock_reconciliation_preserves_fresh_details_across_close_and_generations_fast
 
 # 3. 原生 C 测试与 CTest 契约
 cmake --build build-output/host-tests --parallel --target <target>
@@ -30,10 +31,11 @@ bash tests/android/<contract>.sh
 
 - **仅 Java 改动**（`--check-java` 仅验证 Java 编译，零 native stage、零 NDK/Rust/VPP 构建、零 `d8`/签名与版本号改动；若涉及 `AndroidManifest.xml` 或资源改动，需在 `--check-java` 通过后再执行 `--apk-only` 验证 `merge-debug-manifest.py` + `aapt2`）：
   ```sh
+  # NSH Java 直接读取根 Cargo.lock 锁定的本机 Git 对象（${CARGO_HOME:-$HOME/.cargo}/git/db），无需启动 Cargo。
   # Debug 与 Release-Candidate 双变体 javac 快验（约 3–5s，拦截语法错误与 Debug-only 类泄漏）
   bash app/android-runtime/scripts/build-debug-apk.sh --check-java
   ANDROID_RUNTIME_BUILD_VARIANT=release-candidate bash app/android-runtime/scripts/build-debug-apk.sh --check-java
-  # 准备打包时再复用已有 product stage 打包，避免重编 native
+  # 仅复用同一原生变体、NSH revision 和完整 ELF 摘要匹配的 stage；旧清单需重新 --stage-only
   SAKAMOTO_ANDROID_PRODUCT_STAGE_DIR=<stage> bash app/android-runtime/scripts/build-debug-apk.sh --apk-only
   ```
 - **仅 Python 真机脚本改动**（1 秒静检 + 复用已安装 APK 定向单模式联调）：
@@ -54,12 +56,12 @@ bash tests/android/<contract>.sh
 bash tests/run-core-regression.sh --host
 ```
 
-- 覆盖全部离线 Rust workspace 测试、`sakamoto-product-core` 全部非忽略 `test-fault-hooks` 集成测试（含 200ms 真实时钟快速对账测试）、9 个原生 C 测试、8 个 CTest 契约、4 个 Android 静态 shell 契约与 11 个宿主机 Python 契约套件。
+- 在独占锁内复用 Host 与 HEV 构建树，预构建原生 fixture，再运行 CTest 和 Shell/Python 契约。覆盖根 `Cargo.lock` 锁定的 11-crate workspace、文档测试、显式 `test-fault-hooks` 测试（含 Store 的 200ms 快速对账）、Release 配置、Android Debug/RC Java 编译及架构边界。测试归属见 [Host 清单](../../tests/host/gate/inventory.toml)。
 - 60 秒真实墙钟对账长跑保留为显式 `--ignored` 浸泡测试，不阻塞日常 `--host` 门禁，发版或修改时钟对账逻辑时可单独复验：
 
 ```sh
 CARGO_TARGET_DIR=build-output/.cache-v2/cargo/host cargo test --offline --locked \
-  -p sakamoto-product-core --test observation_retention -- \
+  -p sakamoto-product-store --test observation_retention -- \
   --ignored --exact real_clock_reconciliation_preserves_fresh_details_across_close_and_generations
 ```
 

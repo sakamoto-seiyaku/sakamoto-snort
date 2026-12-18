@@ -179,36 +179,75 @@ sakamoto_resolve_apksigner_jar() {
 }
 
 sakamoto_resolve_android_jar() {
-  if [[ -n "${SAKAMOTO_ANDROID_JAR:-}" ]]; then
-    if [[ -f "$SAKAMOTO_ANDROID_JAR" ]]; then
-      printf '%s\n' "$SAKAMOTO_ANDROID_JAR"
+  local jar="${SAKAMOTO_ANDROID_ANDROID_JAR:-${SAKAMOTO_ANDROID_JAR:-}}"
+  if [[ -n "$jar" ]]; then
+    if [[ -f "$jar" && -r "$jar" && -s "$jar" ]]; then
+      printf '%s\n' "$jar"
       return 0
     fi
-    echo "SAKAMOTO_ANDROID_JAR does not exist: $SAKAMOTO_ANDROID_JAR" >&2
+    echo "Configured android.jar is missing, unreadable or empty: $jar (SAKAMOTO_ANDROID_ANDROID_JAR or SAKAMOTO_ANDROID_JAR)" >&2
     return 1
   fi
-  sakamoto_resolve_android_sdk_root || return 1
-  if [[ -f "$ANDROID_SDK_ROOT/platforms/android-36/android.jar" ]]; then
-    printf '%s\n' "$ANDROID_SDK_ROOT/platforms/android-36/android.jar"
-    return 0
+
+  # A platform-tools-only SDK (or no SDK at all) must not hide a public stub.
+  sakamoto_resolve_android_sdk_root 2>/dev/null || true
+  # A host gate may use a temporary HOME. Keep the user's installed tools visible.
+  local sdk home account_home
+  account_home="$(getent passwd "$EUID" 2>/dev/null | cut -d: -f6)" || account_home=""
+  local -a candidates=() platforms lineage=()
+  local -a sdks=("${ANDROID_SDK_ROOT:-}")
+  for home in "${HOME:-}" "$account_home"; do
+    [[ -n "$home" ]] || continue
+    [[ "$home/Android/Sdk" == "${ANDROID_SDK_ROOT:-}" ]] || sdks+=("$home/Android/Sdk")
+    lineage+=("$home/android/lineage/prebuilts/sdk/36/public/android.jar")
+    [[ "$home" != "$account_home" ]] || break
+  done
+  for sdk in "${sdks[@]}"; do
+    [[ -n "$sdk" && -d "$sdk/platforms" ]] || continue
+    # Prefer the APK platform, then the newest installed Android platform.
+    mapfile -t platforms < <(printf '%s\n' "$sdk"/platforms/android-*/android.jar | sort -Vr)
+    candidates+=("$sdk/platforms/android-36/android.jar" "${platforms[@]}")
+  done
+  if [[ -n "${ANDROID_BUILD_TOP:-}" ]]; then
+    candidates+=("$ANDROID_BUILD_TOP/prebuilts/sdk/36/public/android.jar")
   fi
-  local found=""
-  if found="$(_sakamoto_pick_highest_dir "$ANDROID_SDK_ROOT/platforms" "android.jar")"; then
-    printf '%s\n' "$found/android.jar"
-    return 0
-  fi
-  local jar_cand
-  for jar_cand in \
-    "${ANDROID_BUILD_TOP:-}/prebuilts/sdk/36/public/android.jar" \
-    "${HOME:-}/android/lineage/prebuilts/sdk/36/public/android.jar"; do
-    if [[ -n "$jar_cand" && -f "$jar_cand" ]]; then
-      printf '%s\n' "$jar_cand"
+  for jar in "${candidates[@]}" "${lineage[@]}"; do
+    if [[ -f "$jar" && -r "$jar" && -s "$jar" ]]; then
+      printf '%s\n' "$jar"
       return 0
     fi
   done
-  echo "android.jar not found under ${ANDROID_SDK_ROOT:-unset}/platforms; set SAKAMOTO_ANDROID_JAR or ANDROID_SDK_ROOT." >&2
+  echo "android.jar not found in SDK platforms or Lineage prebuilts; set SAKAMOTO_ANDROID_ANDROID_JAR or ANDROID_SDK_ROOT." >&2
   return 1
 }
+
+sakamoto_resolve_jdk() {
+  # Match the APK builder: never pair the selected JVM with a different PATH javac.
+  local launcher java_home
+  launcher="$(command -v java)" || {
+    echo "Java runtime not found: put a JDK bin directory on PATH." >&2
+    return 1
+  }
+  if ! java_home="$("$launcher" -XshowSettings:properties -version 2>&1 \
+      | sed -n 's/^[[:space:]]*java.home = //p')" \
+      || [[ -z "$java_home" || ! "$launcher" -ef "$java_home/bin/java" ]]; then
+    echo "Cannot determine a matching java.home for $launcher." >&2
+    return 1
+  fi
+  java_home="$(realpath -e -- "$java_home")" || return 1
+  if [[ ! -f "$java_home/bin/javac" || ! -x "$java_home/bin/javac" ]]; then
+    echo "javac not found in $java_home/bin: select a full JDK on PATH." >&2
+    return 1
+  fi
+  JDK_JAVA_HOME="$java_home"
+  JDK_JAVA_BIN="$JDK_JAVA_HOME/bin/java"
+  JDK_JAVAC_BIN="$JDK_JAVA_HOME/bin/javac"
+}
+
+sakamoto_resolve_javac() (
+  sakamoto_resolve_jdk || return 1
+  printf '%s\n' "$JDK_JAVAC_BIN"
+)
 
 sakamoto_resolve_android_debug_signing_file() {
   local filename="$1"
@@ -405,6 +444,11 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       sakamoto_resolve_python_with_ply
       printf '%s\n' "$SAKAMOTO_PYTHON"
       ;;
+    --print-android-java)
+      android_jar="$(sakamoto_resolve_android_jar)"
+      sakamoto_resolve_jdk
+      printf 'ANDROID_JAR=%s\nJAVAC=%s\nJAVA=%s\n' "$android_jar" "$JDK_JAVAC_BIN" "$JDK_JAVA_BIN"
+      ;;
     --print-android-tools)
       sakamoto_resolve_android_sdk_root
       sakamoto_resolve_android_ndk_root
@@ -425,7 +469,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=%s\n' "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"
       ;;
     *)
-      echo "usage: $0 [--print-python|--print-android-tools|--print-rust-env [host|cross]]" >&2
+      echo "usage: $0 [--print-python|--print-android-java|--print-android-tools|--print-rust-env [host|cross]]" >&2
       exit 2
       ;;
   esac

@@ -116,7 +116,7 @@ while IFS= read -r library_line; do
 done < "$libraries_manifest"
 mapfile -t actual_library_names < <(
   find "$artifact_root/lib" -mindepth 1 -maxdepth 1 \
-    \( -type f -o -type l \) -name 'lib*.so*' -printf '%f\n' | sort)
+    \( -type f -o -type l \) -name 'lib*.so*' -printf '%f\n' | LC_ALL=C sort)
 if [[ "${#expected_library_names[@]}" -eq 0 ||
       "${expected_library_names[*]:-}" != "${actual_library_names[*]:-}" ]]; then
   echo "artifact VPP library set differs from its provenance manifest" >&2

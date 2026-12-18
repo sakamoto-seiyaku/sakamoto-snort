@@ -1,24 +1,28 @@
 package com.sakamoto.snort.androidruntime;
 
+import com.sakamoto.snort.androidruntime.control.ControlMessages;
+import com.sakamoto.snort.androidruntime.support.ErrorMessages;
+import com.sakamoto.snort.androidruntime.support.NotificationPermission;
+import com.sakamoto.snort.androidruntime.support.RuntimeMetadata;
+import com.sakamoto.snort.androidruntime.support.RuntimeNotification;
+import com.sakamoto.snort.androidruntime.support.RuntimePaths;
+import com.sakamoto.snort.androidruntime.support.ShellArguments;
+
+import static com.sakamoto.snort.androidruntime.control.ControlMessages.productProfileFailureCode;
 import static com.sakamoto.snort.androidruntime.RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS;
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.rootCommandAvailable;
 import static com.sakamoto.snort.androidruntime.VppProcessSupervisor.VPP_BINARY;
 import static com.sakamoto.snort.androidruntime.VppProcessSupervisor.processAlive;
 
-import android.Manifest;
-import android.app.Activity;
-import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.content.pm.ApplicationInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.VpnService;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ResultReceiver;
 import android.os.SystemClock;
@@ -26,14 +30,12 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import org.json.JSONObject;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -221,8 +223,7 @@ public final class RuntimeService extends VpnService {
         try {
             // Android may expose the app data directory via /data/user/0.
             // Resolve the platform alias, not any child socket path.
-            String path = new File(getFilesDir().getCanonicalFile(),
-                    "product-control/control.sock").getPath();
+            String path = RuntimePaths.controlSocket(getFilesDir().getCanonicalFile()).getPath();
             String store = observationStorePath().getAbsolutePath();
             controlServer = RuntimeControlNative.startControl(path, store, this::dispatchControl);
         } catch (java.io.IOException error) {
@@ -281,7 +282,7 @@ public final class RuntimeService extends VpnService {
             File testStore = RuntimeDebugFaultHooks.t27ObservationStore(this);
             if (testStore != null) return testStore;
         }
-        return new File(getFilesDir(), "observation/overall.json");
+        return RuntimePaths.observationStore(getFilesDir());
     }
 
     @Override
@@ -450,14 +451,7 @@ public final class RuntimeService extends VpnService {
     }
 
     private static boolean isSupportedAction(String action) {
-        return ACTION_START.equals(action)
-                || ACTION_QUERY.equals(action)
-                || RuntimeControlProtocol.ACTION_CONTROL_LISTEN.equals(action)
-                || ACTION_STOP.equals(action)
-                || ACTION_PROTECTION_PAUSE.equals(action)
-                || ACTION_PROTECTION_RESUME.equals(action)
-                || RuntimeControlProtocol.ACTION_PRODUCT_PROFILE_QUERY.equals(action)
-                || ACTION_PRODUCT_PROFILE_SELECT.equals(action);
+        return ControlMessages.isSupportedAction(action);
     }
 
     private void queueHealthQuery(int requestStartId) {
@@ -574,13 +568,7 @@ public final class RuntimeService extends VpnService {
     }
 
     public static boolean notificationsReady(Context context) {
-        if (Build.VERSION.SDK_INT >= 33
-                && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            return false;
-        }
-        NotificationManager manager = context.getSystemService(NotificationManager.class);
-        return manager != null && manager.areNotificationsEnabled();
+        return NotificationPermission.notificationsReady(context);
     }
 
     private void createNotificationChannel() {
@@ -603,7 +591,7 @@ public final class RuntimeService extends VpnService {
         RuntimeSnapshot pending = RuntimeSnapshot.starting(profile, ProductCoreLifecycle.PROTOCOL,
                 "", "", generation);
         try {
-            startForeground(NOTIFICATION_ID, buildNotification(pending),
+            startForeground(NOTIFICATION_ID, RuntimeNotification.build(this, CHANNEL_ID, pending),
                     Build.VERSION.SDK_INT >= 29 ?
                             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0);
             foregroundStarted = true;
@@ -764,8 +752,7 @@ public final class RuntimeService extends VpnService {
     }
 
     private static byte[] controlError(String code, String message) {
-        return ("{\"outcome\":\"error\",\"error\":{\"code\":" + JSONObject.quote(code)
-                + ",\"message\":" + JSONObject.quote(message) + "}}").getBytes(StandardCharsets.UTF_8);
+        return ControlMessages.controlError(code, message);
     }
 
     private boolean selectWorkerPlacement(RuntimeProfile profile, String explicitIds,
@@ -896,7 +883,7 @@ public final class RuntimeService extends VpnService {
             VppProcessSupervisor.Payload payload;
             try {
                 payload = VppProcessSupervisor.Payload.fromStage(
-                        ownership.readProductManifest(), getApplicationInfo().nativeLibraryDir, deviceAbi());
+                        ownership.readProductManifest(), getApplicationInfo().nativeLibraryDir, RuntimeMetadata.deviceAbi());
             } catch (VppProcessSupervisor.PayloadMismatch error) {
                 failWithoutRuntime(error.code, error.getMessage());
                 return;
@@ -1161,7 +1148,7 @@ public final class RuntimeService extends VpnService {
                                           RuntimeControlNative.PolicyStartupState config) {
         String code = config.activeRevision == 0 ? "rule_configuration_not_active" : "capture_not_started";
         publish(new RuntimeSnapshot(RuntimeSnapshot.STATE_ERROR, activeProfile,
-                ProductCoreLifecycle.PROTOCOL, status.vppRevision, status.artifactId, deviceAbi(),
+                ProductCoreLifecycle.PROTOCOL, status.vppRevision, status.artifactId, RuntimeMetadata.deviceAbi(),
                 "ok", status.adapterAvailable
                         ? ProductPacketAdapterContract.forProfile(activeProfile).adapterName
                         : RuntimeSnapshot.ADAPTER_UNAVAILABLE,
@@ -1238,7 +1225,7 @@ public final class RuntimeService extends VpnService {
         String adapterReadiness = status.adapterAvailable ? adapter.adapterName : RuntimeSnapshot.ADAPTER_UNAVAILABLE;
         boolean published = publish(RuntimeSnapshot.runningProduct(activeProfile,
                 ProductCoreLifecycle.PROTOCOL, status.vppRevision, status.artifactId,
-                deviceAbi(), adapterReadiness, status.protectionRunning, pid, generation));
+                RuntimeMetadata.deviceAbi(), adapterReadiness, status.protectionRunning, pid, generation));
         if (published) {
             if (activeProfile == RuntimeProfile.ROOT && rootRecoveryActive
                     && rootHealthyGeneration != generation) {
@@ -1476,7 +1463,7 @@ public final class RuntimeService extends VpnService {
                 || persistenceGate.isPersistenceUnavailable()
                 || "root_authorization_required".equals(code)
                 || "cleanup_failed".equals(code)
-                || !rootRecoverableFailure(code)) return false;
+                || !ErrorMessages.rootRecoverableFailure(code)) return false;
         RuntimeRecoveryPolicy.Decision decision = recoveryPolicy.afterFailure(
                 rootRecoveryFailureCount, code + ": " + message);
         rootRecoveryFailureCount = decision.nextFailureCount;
@@ -1520,21 +1507,6 @@ public final class RuntimeService extends VpnService {
                     ProductCoreLifecycle.UNKNOWN_PID);
         }
         return posted;
-    }
-
-    private static boolean rootRecoverableFailure(String code) {
-        return "root_nfqueue_lane_failed".equals(code)
-                || "root_nfqueue_fault_channel_failed".equals(code)
-                || "unexpected_exit".equals(code)
-                || "product_adapter_readiness_mismatch".equals(code)
-                || "runtime_start_failed".equals(code)
-                || "product_core_not_ready".equals(code)
-                || "product_core_connect_failed".equals(code)
-                || "product_core_session_missing".equals(code)
-                || "product_core_query_failed".equals(code)
-                || "health_process_exited".equals(code)
-                || "health_handshake_failed".equals(code)
-                || "root_nfqueue_hook_install_failed".equals(code);
     }
 
     private void resetHealthyRootRecovery(long healthyGeneration) {
@@ -1867,7 +1839,7 @@ public final class RuntimeService extends VpnService {
             if (foregroundStarted) {
                 NotificationManager manager = getSystemService(NotificationManager.class);
                 if (manager != null) {
-                    manager.notify(NOTIFICATION_ID, buildNotification(next));
+                    manager.notify(NOTIFICATION_ID, RuntimeNotification.build(this, CHANNEL_ID, next));
                 }
             }
         }
@@ -1904,8 +1876,9 @@ public final class RuntimeService extends VpnService {
         }
     }
 
-    private static String productProfileFailureCode(RuntimeProfile profile) {
-        return profile == null ? "product_profile_read_failed" : "product_state_persistence_failed";
+    private static void replyProductProfile(ResultReceiver reply, RuntimeProfile profile,
+                                            String error) {
+        ControlMessages.replyProductProfile(reply, profile, error, RuntimeControlProtocol.EXTRA_PROFILE_ERROR);
     }
 
     private void handleProductProfile(RuntimeProfile profile, ResultReceiver reply,
@@ -1929,18 +1902,6 @@ public final class RuntimeService extends VpnService {
         }
     }
 
-    private static void replyProductProfile(ResultReceiver reply, RuntimeProfile profile,
-                                            String error) {
-        if (reply == null) return;
-        Bundle values = new Bundle();
-        if (error == null) {
-            values.putString(RuntimeControlProtocol.EXTRA_PROFILE, profile.wireName);
-        } else {
-            values.putString(RuntimeControlProtocol.EXTRA_PROFILE_ERROR, error);
-        }
-        reply.send(error == null ? Activity.RESULT_OK : Activity.RESULT_CANCELED, values);
-    }
-
     /**
      * Keep a bounded local error projection when the durable write itself is
      * unavailable. This deliberately does not call publish again: doing so
@@ -1961,25 +1922,13 @@ public final class RuntimeService extends VpnService {
             if (foregroundStarted) {
                 NotificationManager manager = getSystemService(NotificationManager.class);
                 if (manager != null) {
-                    manager.notify(NOTIFICATION_ID, buildNotification(local));
+                    manager.notify(NOTIFICATION_ID, RuntimeNotification.build(this, CHANNEL_ID, local));
                 }
             }
             appendLog("runtime_state_persistence=unavailable phase=" + phase
                     + " state=" + local.state + " mayBeActive=" + local.mayBeActive
                     + (local.pid > 0L ? " pid=" + local.pid : ""));
         }
-    }
-
-    private Notification buildNotification(RuntimeSnapshot value) {
-        String text = "Protection " + value.state;
-        if (!value.errorCode.isEmpty()) {
-            text += ": " + value.errorCode;
-        }
-        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? new Notification.Builder(this, CHANNEL_ID) : new Notification.Builder(this);
-        return builder.setContentTitle("Sakamoto protection").setContentText(text)
-                .setSmallIcon(android.R.drawable.stat_sys_warning)
-                .setOngoing(value.isActive()).setCategory(Notification.CATEGORY_SERVICE).build();
     }
 
     private void stopIfInactive() {
@@ -2024,12 +1973,12 @@ public final class RuntimeService extends VpnService {
         if (profile == null) {
             profile = RuntimeProfile.ROOT;
         }
-        File expectedRoot = new File(getFilesDir(), "profiles/" + profile.wireName + "/vpp");
+        File expectedRoot = RuntimePaths.profileRoot(getFilesDir(), profile.wireName);
         if (activeProfile != profile || profileRoot == null
                 || !expectedRoot.equals(profileRoot)) {
             activeProfile = profile;
             profileRoot = expectedRoot;
-            pidFile = new File(profileRoot, "runtime/vpp.pid");
+            pidFile = RuntimePaths.pidFile(profileRoot);
         }
     }
 
@@ -2043,28 +1992,22 @@ public final class RuntimeService extends VpnService {
     }
 
     private long currentPid() {
-        if (snapshot != null && snapshot.pid > 0L) {
-            return snapshot.pid;
-        }
-        initializeProfilePaths(activeProfile);
-        return VppProcessSupervisor.readPid(pidFile);
+        return RuntimeMetadata.currentPid(snapshot, () -> {
+            initializeProfilePaths(activeProfile);
+            return VppProcessSupervisor.readPid(pidFile);
+        });
     }
 
     boolean currentMayBeActive() {
         return snapshot != null && snapshot.mayBeActive;
     }
 
-    private static String deviceAbi() {
-        return Build.SUPPORTED_ABIS.length == 0 ? "" : Build.SUPPORTED_ABIS[0];
-    }
-
     static String shellQuote(String value) {
-        return "'" + value.replace("'", "'\\''") + "'";
+        return ShellArguments.quote(value);
     }
 
     static String messageOf(Exception error) {
-        String message = error.getMessage();
-        return error.getClass().getSimpleName() + (message == null ? "" : ": " + message);
+        return ErrorMessages.messageOf(error);
     }
 
     @Override

@@ -22,7 +22,7 @@ terms are preserved in this document.
 -------------------------------------------------------------------------------
 Component : Open vSwitch v3.1.0 (`lib/conntrack-tcp.c`)
 Revision  : commit 3c2bea086ef8912d57331173af266f21d36740a0
-Repo File : src/product/vpp/product_flow_tcp.c (and src/product/NOTICE.tcp)
+Repo File : src/product/core/ct/product_flow_tcp.c (and src/product/NOTICE.tcp)
 License   : BSD-2-Clause
 
 Sakamoto's TCP tracker adapts the sequence-check protocol core from Open vSwitch
@@ -272,11 +272,10 @@ complete Apache-2.0 text is located at `/usr/share/common-licenses/Apache-2.0`.
 9. Bundled Rust Crates and SQLite Notice Policy
 -------------------------------------------------------------------------------
 Binaries  : /usr/bin/sakamoto-product-core-host, /usr/bin/sakamoto-ui-linux
-Lockfiles : Cargo.lock, crates/sakamoto-ui-linux/Cargo.lock
+Lockfile  : Cargo.lock (workspace root)
 
-All direct and transitive Rust crate dependencies are version- and checksum-
-pinned in `Cargo.lock` and `crates/sakamoto-ui-linux/Cargo.lock` and built
-offline with `--locked`:
+Both binaries use the workspace root `Cargo.lock` and are built offline with
+`--locked`. The lockfile pins registry versions and checksums and Git revisions:
 
   - `rusqlite` 0.38.0 / `libsqlite3-sys` 0.36.0 (MIT) bundling SQLite
     (Public Domain / SQLite Blessing) for local rule & observation persistence.

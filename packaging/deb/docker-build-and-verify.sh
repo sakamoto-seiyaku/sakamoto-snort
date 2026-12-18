@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 
 # Host orchestrator: builds sakamoto-ui-linux natively inside Debian 13 (trixie)
@@ -244,7 +245,7 @@ build_and_verify_one() {
 
       cd /src
       rustc --version
-      cargo build --release --locked --offline --manifest-path crates/sakamoto-ui-linux/Cargo.toml
+      cargo build --release --locked --offline -p sakamoto-ui-linux --features desktop-gtk
       if [[ -n "${RUSTC_WRAPPER:-}" ]]; then
         "${RUSTC_WRAPPER}" --show-stats || true
         "${RUSTC_WRAPPER}" --stop-server >/dev/null 2>&1 || true

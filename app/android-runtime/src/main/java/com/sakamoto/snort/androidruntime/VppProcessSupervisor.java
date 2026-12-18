@@ -13,11 +13,11 @@ import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+import static com.sakamoto.snort.androidruntime.support.ErrorMessages.messageOf;
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.PRODUCT_ROOT_NFQUEUE_LANES;
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.rootShell;
 import static com.sakamoto.snort.androidruntime.RuntimeDebugFaultHooks.ENABLE_TEST_FAULTS;
-import static com.sakamoto.snort.androidruntime.RuntimeService.messageOf;
-import static com.sakamoto.snort.androidruntime.RuntimeService.shellQuote;
+import static com.sakamoto.snort.androidruntime.support.ShellArguments.quote;
 
 /** Renders and supervises the generation-owned native VPP child. */
 final class VppProcessSupervisor {
@@ -184,23 +184,23 @@ final class VppProcessSupervisor {
         if (profile == RuntimeProfile.ROOT) {
             File runtime = new File(currentProfile, "runtime");
             File svm = new File(currentProfile, "shm");
-            String command = "export LD_LIBRARY_PATH=" + shellQuote(nativeDir.getPath())
+            String command = "export LD_LIBRARY_PATH=" + quote(nativeDir.getPath())
                     + "; export SAKAMOTO_PRODUCT_GENERATION="
-                    + shellQuote(Long.toString(owner.generation))
-                    + "; export SAKAMOTO_VPP_OWNER_TOKEN=" + shellQuote(owner.token)
-                    + "; export SAKAMOTO_VPP_SVM_DIR=" + shellQuote(svm.getPath())
-                    + "; export SAKAMOTO_VPP_RUNTIME_DIR=" + shellQuote(runtime.getPath())
+                    + quote(Long.toString(owner.generation))
+                    + "; export SAKAMOTO_VPP_OWNER_TOKEN=" + quote(owner.token)
+                    + "; export SAKAMOTO_VPP_SVM_DIR=" + quote(svm.getPath())
+                    + "; export SAKAMOTO_VPP_RUNTIME_DIR=" + quote(runtime.getPath())
                     + "; export SAKAMOTO_RULE_CONFIG_PATH="
-                    + shellQuote(rules.getAbsolutePath())
-                    + "; export SAKAMOTO_RUNTIME_PROFILE=" + shellQuote(profile.wireName)
+                    + quote(rules.getAbsolutePath())
+                    + "; export SAKAMOTO_RUNTIME_PROFILE=" + quote(profile.wireName)
                     + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_QUEUE=\"176\""
                     + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES="
-                    + shellQuote(PRODUCT_ROOT_NFQUEUE_LANES)
+                    + quote(PRODUCT_ROOT_NFQUEUE_LANES)
                     + "; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID="
-                    + shellQuote(Integer.toString(uid))
+                    + quote(Integer.toString(uid))
                     + rootExports
-                    + "; exec " + shellQuote(vpp.getPath()) + " -c "
-                    + shellQuote(startup.getPath());
+                    + "; exec " + quote(vpp.getPath()) + " -c "
+                    + quote(startup.getPath());
             return rootShell(command);
         }
         return new ProcessBuilder(vpp.getPath(), "-c", startup.getPath());

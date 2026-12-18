@@ -149,7 +149,7 @@ while IFS= read -r library_line; do
 done < "$libraries_manifest"
 mapfile -t actual_library_names < <(
   find "$artifact_root/lib" -mindepth 1 -maxdepth 1 \
-    \( -type f -o -type l \) -name 'lib*.so*' -printf '%f\n' | sort)
+    \( -type f -o -type l \) -name 'lib*.so*' -printf '%f\n' | LC_ALL=C sort)
 if [[ "${expected_library_names[*]:-}" != "${actual_library_names[*]:-}" ||
       "${#expected_library_names[@]}" -eq 0 ]]; then
   echo "artifact VPP library set differs from its provenance manifest" >&2
@@ -227,6 +227,7 @@ fi
 # may select another explicit persistent directory for isolated acceptance.
 rule_config_dir="${PRODUCT_RULE_CONFIG_DIR:-$repo_root/build-output/product-rule-config}"
 mkdir -p "$rule_config_dir"
-export SAKAMOTO_RULE_CONFIG_PATH="$(realpath -e -- "$rule_config_dir")/rules.conf"
+SAKAMOTO_RULE_CONFIG_PATH="$(realpath -e -- "$rule_config_dir")/rules.conf"
+export SAKAMOTO_RULE_CONFIG_PATH
 export LD_LIBRARY_PATH="$artifact_root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$vpp_bin" -c "$config"

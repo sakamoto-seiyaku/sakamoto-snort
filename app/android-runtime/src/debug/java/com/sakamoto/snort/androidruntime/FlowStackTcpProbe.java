@@ -20,7 +20,7 @@ import org.json.JSONObject;
 
 /** Debug-only real application TCP sockets. No packet construction, forwarding,
  * owner selection, protection or underlay socket access belongs to this probe. */
-final class FlowStackTcpProbe {
+public final class FlowStackTcpProbe {
     private static final AtomicBoolean RUNNING = new AtomicBoolean();
 
     private static void write(Context app, String name, JSONObject value) throws Exception {
@@ -39,7 +39,7 @@ final class FlowStackTcpProbe {
         write(app, "s240-" + nonce + "-" + index, result);
     }
 
-    static void start(Context context, String nonce, String planText) {
+    public static void start(Context context, String nonce, String planText) {
         if (nonce == null || !nonce.matches("[a-zA-Z0-9_-]{1,80}") || planText == null) return;
         final JSONArray plan;
         try {

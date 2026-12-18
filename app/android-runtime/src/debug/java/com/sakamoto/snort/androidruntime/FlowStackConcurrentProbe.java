@@ -19,7 +19,7 @@ import org.json.JSONObject;
 
 /** Debug-only app traffic. No flow ownership, socket protection or packet
  * forwarding logic: ordinary UDP sockets exercise the actual VPN path. */
-final class FlowStackConcurrentProbe {
+public final class FlowStackConcurrentProbe {
     private static final AtomicBoolean RUNNING = new AtomicBoolean();
 
     private static void writePhase(Context app, String nonce, int index, JSONObject value) throws Exception {
@@ -32,7 +32,7 @@ final class FlowStackConcurrentProbe {
         if (!pending.renameTo(destination)) throw new java.io.IOException("UDP phase rename failed");
     }
 
-    static void start(Context context, String nonce, String planText) {
+    public static void start(Context context, String nonce, String planText) {
         if (nonce == null || !nonce.matches("[a-zA-Z0-9_-]{1,80}") || planText == null) return;
         final JSONArray plan;
         try {

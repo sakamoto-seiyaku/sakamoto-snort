@@ -1,5 +1,7 @@
 package com.sakamoto.snort.androidruntime;
 
+import com.sakamoto.snort.androidruntime.support.RuntimePaths;
+
 import android.content.Context;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
@@ -13,11 +15,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
+import static com.sakamoto.snort.androidruntime.support.ErrorMessages.messageOf;
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.ROOT_COMMAND_UNAVAILABLE;
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.rootCommandAvailable;
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.rootShell;
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.runRootCommandStatus;
-import static com.sakamoto.snort.androidruntime.RuntimeService.messageOf;
 import static com.sakamoto.snort.androidruntime.VppProcessSupervisor.STOP_KILL_MILLIS;
 import static com.sakamoto.snort.androidruntime.VppProcessSupervisor.STOP_TERM_MILLIS;
 import static com.sakamoto.snort.androidruntime.VppProcessSupervisor.VPP_BINARY;
@@ -483,7 +485,7 @@ final class ProductRuntimeOwnership {
 
     File profileDirectory(RuntimeProfile profile) {
         RuntimeProfile selected = profile == null ? RuntimeProfile.ROOT : profile;
-        return new File(context.getFilesDir(), "profiles/" + selected.wireName + "/vpp");
+        return RuntimePaths.profileRoot(context.getFilesDir(), selected.wireName);
     }
 
     int runPlatformCommandStatus(RuntimeProfile selected, String command,

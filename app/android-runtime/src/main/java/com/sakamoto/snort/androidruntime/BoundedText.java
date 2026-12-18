@@ -1,12 +1,12 @@
 package com.sakamoto.snort.androidruntime;
 
 /** Shared low-cardinality text bound for durable status and diagnostics. */
-final class BoundedText {
+public final class BoundedText {
     static final int MAX_LENGTH = 512;
 
     private BoundedText() {}
 
-    static String value(String input, int limit) {
+    public static String value(String input, int limit) {
         if (input == null) {
             return "";
         }

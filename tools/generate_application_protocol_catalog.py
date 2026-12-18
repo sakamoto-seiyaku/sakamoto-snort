@@ -239,7 +239,7 @@ def write_c(entries: list[Entry], out_root: Path) -> None:
     values = list(active(entries))
     if len(values) > 64:
         raise ValueError("protocol fact bitset requires an explicit capacity revision")
-    path = out_root / "src/product/vpp/product_protocol_catalog.h"
+    path = out_root / "src/product/core/recognition/product_protocol_catalog.h"
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["/* Generated from resources/application-protocol-catalog/catalog.tsv. */",
              "#ifndef PRODUCT_PROTOCOL_CATALOG_H", "#define PRODUCT_PROTOCOL_CATALOG_H",

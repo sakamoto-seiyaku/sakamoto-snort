@@ -11,7 +11,7 @@ Files: *
 Copyright: 2026 Sakamoto Project Contributors
 License: AGPL-3.0-only
 
-Files: src/product/vpp/product_flow_tcp.c src/product/NOTICE.tcp
+Files: src/product/core/ct/product_flow_tcp.c src/product/NOTICE.tcp
 Copyright:
  2001 Daniel Hartmeier
  2002-2008 Henning Brauer
@@ -98,7 +98,7 @@ Comment:
  Sakamoto Rust crates are licensed under AGPL-3.0-only. Compiled binaries
  statically link Longbridge NSH (`v0.6.1`, `Apache-2.0`), `rusqlite` /
  `libsqlite3-sys` (`MIT`, bundled SQLite Public Domain), and pinned Rust crates
- recorded in `Cargo.lock` and `crates/sakamoto-ui-linux/Cargo.lock`. See
+ recorded in the workspace root `Cargo.lock`. See
  `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES' for the complete notice
  policy.
 

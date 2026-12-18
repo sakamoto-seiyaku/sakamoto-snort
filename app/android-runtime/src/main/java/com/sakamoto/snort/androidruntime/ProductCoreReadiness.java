@@ -1,12 +1,13 @@
 package com.sakamoto.snort.androidruntime;
 
+import com.sakamoto.snort.androidruntime.support.ShellArguments;
+
 import java.io.File;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static com.sakamoto.snort.androidruntime.RootNfqueueFirewallController.runRootCommand;
-import static com.sakamoto.snort.androidruntime.RuntimeService.shellQuote;
 
 /** Attests an Android generation against its staged VPP identity and waits for committed policy. */
 final class ProductCoreReadiness {
@@ -82,7 +83,7 @@ final class ProductCoreReadiness {
                     // The Root Product VPP owns socksvr creation. This is a
                     // bounded control-plane permission handoff only; packet
                     // ownership remains in the VPP-native Adapter.
-                    runRootCommand("chmod 0666 " + shellQuote(socket.getPath()), 2L);
+                    runRootCommand("chmod 0666 " + ShellArguments.quote(socket.getPath()), 2L);
                 }
                 session = RuntimeControlNative.connect(socket.getPath(), generation);
                 RuntimeControlNative.Status status = session.lastStatus();

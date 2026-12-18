@@ -32,6 +32,7 @@ ALLOWED_SLOTS = frozenset({
     "android/vpp-stage",
     "apk/bytecode",
     "cargo/host",
+    "cargo/host-release-cfg",
     "cargo/android-arm64",
     "cargo/deb-debian13",
     "cargo/deb-ubuntu2604",

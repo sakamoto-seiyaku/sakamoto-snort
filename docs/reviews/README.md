@@ -6,6 +6,7 @@ Reviews are evidence, not standing authority. Accepted findings must be promoted
 
 Use reviews to recover reasoning, reproduce a past audit, or inspect risk categories. Do not use review TODOs as an issue tracker.
 
+- [2026-12-07 Windows VPP porting research](2026-12-07_WINDOWS_VPP_PORTING_RESEARCH.md): dual-pass primary-source feasibility and risk audit for keeping FD.io VPP `v26.02` as the Windows 10/11 datapath core; covers LLP64 and handle widths, Win32 Fiber process stacks, static single-DLL PE linking with an in-process C ABI bridge, software packet buffer pools, WinDivert-to-WFP adapter evolution, and a persistent monotonic `u32` identity dictionary.
 - [2026-11-01 Activity channel gap](2026-11-01_ACTIVITY_CHANNEL_GAP.md): the old Java Activity/AppDetail input has no Product producer; current observations exist through Rust history/current-flow queries. S61 tracks recognition-to-Activity integration; the report does not choose a complete UI redesign.
 
 - [2026-10-08 CCP / Coralflow rule-matching source research](2026-10-08_CCP_CORALFLOW_RULE_MATCHING_SOURCE_RESEARCH.md): pinned remote tengine/cross/classifier/RUPS source, current C-mainline comparison, bounded local probes and adoption limits.
