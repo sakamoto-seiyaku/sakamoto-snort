@@ -48,7 +48,7 @@ def product_sources(root=ROOT):
                                     "generated/rust/application_protocol_catalog.rs")]
     directories = []
     for name in ("control-ipc", "product-observation", "product-store", "product-native-sys",
-                 "product-core", "product-runtime-ffi", "product-host", "svi-ffi"):
+                 "product-core", "product-runtime-ffi", "product-host", "svi-core", "svi-ffi"):
         crate = root/"crates"/name
         paths.append(crate/"Cargo.toml")
         if (crate/"build.rs").exists():
@@ -65,10 +65,10 @@ def product_sources(root=ROOT):
         directories.append(directory)
     if not any((root/"third_party"/d).is_dir() for d in ("cares", "c-ares")):
         raise ValueError("missing c-ares sources")
-    for name in ("build-host-artifact.sh", "host_artifact_identity.py", "path-helpers.sh",
-                 "toolchain-env.sh", "build-cache.sh", "build-cache.py", "output_storage.py",
-                 "stage-hev.py", "vendor-hev.py", "hev-notices.py", "vendor-cares.py",
-                 "vpp-apigen-cache.py"):
+    for name in ("build-host-artifact.sh", "build-svi-ffi.sh", "host_artifact_identity.py",
+                 "path-helpers.sh", "toolchain-env.sh", "build-cache.sh", "build-cache.py",
+                 "output_storage.py", "stage-hev.py", "vendor-hev.py", "hev-notices.py",
+                 "vendor-cares.py", "vpp-apigen-cache.py"):
         paths.append(root/"tools/product"/name)
     for directory in directories:
         if not directory.is_dir():

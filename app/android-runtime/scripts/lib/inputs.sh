@@ -43,6 +43,7 @@ native_pipeline_digest() {
   (cd "$repo_root" && sha256sum \
     app/android-runtime/scripts/build-debug-apk.sh \
     app/android-runtime/scripts/lib/*.sh \
+    tools/product/build-svi-ffi.sh \
     tools/product/ninja_cmd_audit.py) | sha256sum | awk '{print $1}'
 }
 

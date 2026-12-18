@@ -2879,6 +2879,16 @@ add_test(real "a\"b\\c" [==[one
             self.assertEqual(sum(1 for k, _ in sim_nest_entries if k == "arc"), 1)
             st_cd = nca_local.split_shell_stages_with_meta(f"cd sub && {cc_tok_local} -c a.c -o a.o")
             self.assertEqual(nca_local.compute_stage_cwd(st_cd, 1, Path("/b")), Path("/b/sub"))
+            for pgo_flag in (
+                "-flto=thin",
+                "-fno-lto",
+                "-fprofile-generate=/data/pgo",
+                "-fprofile-use=/tmp/a.profdata",
+                "-fprofile-instr-generate=/data/pgo",
+                "-fprofile-instr-use=/tmp/a.profdata",
+            ):
+                norm_pgo = nca_local.normalize_driver_args([cc_tok_local, pgo_flag, "-c", "a.c", "-o", "a.o"])
+                self.assertEqual(norm_pgo.unknown_flags, [], (pgo_flag, norm_pgo))
             # 5) R24-M03: forced `-include` on non-Product HEV archive member must fail (while cares `namespace.h` passes).
             mut_hev_inc = re.sub(
                 r"(build hev/CMakeFiles/sakamoto_hev_[^\n]+\.c\.o:[^\n]+\n(?:[ \t]+[^\n]+\n)*?[ \t]+FLAGS =[^\n]*)",
@@ -3673,8 +3683,9 @@ add_test(real "a\"b\\c" [==[one
         self.assertTrue({ROOT/"Cargo.lock", ROOT/"Cargo.toml", ROOT/"crates/product-core/build.rs",
                          ROOT/"crates/product-native-sys/build.rs"} <= sources)
         for directory in ("control-ipc", "product-observation", "product-store", "product-native-sys",
-                          "product-core", "product-runtime-ffi", "product-host"):
+                          "product-core", "product-runtime-ffi", "product-host", "svi-core", "svi-ffi"):
             self.assertTrue(any(p.is_relative_to(ROOT/"crates"/directory/"src") for p in sources))
+        self.assertIn(ROOT/"tools/product/build-svi-ffi.sh", sources)
         for layer in ("include", "core", "runtime", "adapters", "bridge", "native", "vpp", "cmake"):
             self.assertTrue(any(p.is_relative_to(ROOT/"src/product"/layer) for p in sources))
         for name in ("rax/rax_malloc.h", "hev/CMakeLists.txt", "cares/sources.cmake",

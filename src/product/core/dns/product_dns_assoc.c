@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns_assoc.h"
-#include <stdlib.h>
+#include "../memory/product_vmem.h"
 #include "../recognition/product_text.h"
 #include <string.h>
 
@@ -44,11 +44,11 @@ size_t product_dns_assoc_bytes (void) { return sizeof (product_dns_assoc_t); }
 
 product_dns_assoc_t *product_dns_assoc_open (void)
 {
-  return (product_dns_assoc_t *) calloc (1, sizeof (product_dns_assoc_t));
+  return (product_dns_assoc_t *) product_flow_vmem_alloc (sizeof (product_dns_assoc_t));
 }
 void product_dns_assoc_close (product_dns_assoc_t *table)
 {
-  free (table);
+  product_flow_vmem_free (table, sizeof (*table));
 }
 void product_dns_assoc_clear (product_dns_assoc_t *table)
 {

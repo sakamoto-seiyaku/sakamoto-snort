@@ -168,6 +168,7 @@ _KNOWN_ZERO_ARG_EXACT = frozenset({
 _KNOWN_SELF_CONTAINED_PREFIXES = (
     "-I", "-isystem", "-iquote", "-idirafter", "-MF", "-MT", "-MQ",
     "--include-directory=", "--include-directory-after=",
+    "-fprofile-generate=", "-fprofile-use=",
     "-fprofile-instr-generate=", "-fprofile-instr-use=",
     "--system-header-prefix=", "--no-system-header-prefix=",
     "-std=", "--std=", "-mtune=",

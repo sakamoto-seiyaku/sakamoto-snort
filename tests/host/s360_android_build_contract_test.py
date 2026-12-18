@@ -219,7 +219,7 @@ class AndroidBuildContract(unittest.TestCase):
                         check(1)
                         key = f"file:{path.name}"
                         self.assertNotEqual(record()[key], baseline[key])
-                        if path in scripts or path == TOOLS / "ninja_cmd_audit.py":
+                        if path in scripts or path in (TOOLS / "ninja_cmd_audit.py", TOOLS / "build-svi-ffi.sh"):
                             self.assertNotEqual(native_digest(), native)
                     finally:
                         target.write_bytes(original)

@@ -2,18 +2,9 @@
 #include "product_blocked_observation.h"
 #include "../flow/product_flow_fast_aging_hook.h"
 #include "../../core/ct/product_flow_tracker.h"
+#include "../../core/memory/product_vmem.h"
 #include <stdlib.h>
 #include <string.h>
-
-static void *calloc_zero (size_t bytes) {
-  if (!bytes) return NULL;
-  return calloc (1, bytes);
-}
-
-static void free_zero (void *p, size_t bytes) {
-  (void) bytes;
-  free (p);
-}
 
 #define NO_SLOT UINT32_MAX
 #define IDLE_US UINT64_C (30000000)
@@ -125,16 +116,16 @@ product_blocked_observation_t *product_blocked_observation_create (
   while (o->bucket_count < capacity * 2) o->bucket_count <<= 1;
   o->slots_bytes = (size_t) capacity * sizeof (*o->slots);
   o->buckets_bytes = (size_t) o->bucket_count * sizeof (*o->buckets);
-  o->slots = calloc_zero (o->slots_bytes);
-  o->buckets = calloc_zero (o->buckets_bytes);
+  o->slots = product_flow_vmem_alloc (o->slots_bytes);
+  o->buckets = product_flow_vmem_alloc (o->buckets_bytes);
   if (!o->slots || !o->buckets) { product_blocked_observation_destroy (o); return NULL; }
   return o;
 }
 
 void product_blocked_observation_destroy (product_blocked_observation_t *o) {
   if (!o) return;
-  free_zero (o->slots, o->slots_bytes);
-  free_zero (o->buckets, o->buckets_bytes);
+  product_flow_vmem_free (o->slots, o->slots_bytes);
+  product_flow_vmem_free (o->buckets, o->buckets_bytes);
   free (o);
 }
 

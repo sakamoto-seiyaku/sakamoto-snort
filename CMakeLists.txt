@@ -314,7 +314,8 @@ target_link_libraries(sakamoto-product-flow-entry-test PRIVATE
 
 add_executable(sakamoto-product-blocked-observation-test
   tests/host/product_blocked_observation_test.c
-  ${PRODUCT_OBSERVATION_RUNTIME_SOURCES})
+  ${PRODUCT_OBSERVATION_RUNTIME_SOURCES}
+  ${PRODUCT_FLOW_VMEM_SOURCE})
 target_include_directories(sakamoto-product-blocked-observation-test PRIVATE
   ${PRODUCT_INCLUDE_DIRS})
 target_compile_features(sakamoto-product-blocked-observation-test PRIVATE c_std_11)
@@ -440,7 +441,8 @@ add_test(NAME sakamoto-product-flow-timeout-test COMMAND sakamoto-product-flow-t
 add_executable(sakamoto-product-flow-fast-aging-prod-test
   tests/host/product_flow_fast_aging_test.c
   ${PRODUCT_FAST_AGING_SOURCE}
-  ${PRODUCT_OBSERVATION_RUNTIME_SOURCES})
+  ${PRODUCT_OBSERVATION_RUNTIME_SOURCES}
+  ${PRODUCT_FLOW_VMEM_SOURCE})
 target_include_directories(sakamoto-product-flow-fast-aging-prod-test PRIVATE
   ${PRODUCT_INCLUDE_DIRS})
 target_compile_features(sakamoto-product-flow-fast-aging-prod-test PRIVATE c_std_11)
@@ -452,7 +454,8 @@ add_test(NAME sakamoto-product-flow-fast-aging-prod-test COMMAND sakamoto-produc
 add_executable(sakamoto-product-flow-fast-aging-debug-test
   tests/host/product_flow_fast_aging_test.c
   ${PRODUCT_FAST_AGING_SOURCE}
-  ${PRODUCT_OBSERVATION_RUNTIME_SOURCES})
+  ${PRODUCT_OBSERVATION_RUNTIME_SOURCES}
+  ${PRODUCT_FLOW_VMEM_SOURCE})
 target_include_directories(sakamoto-product-flow-fast-aging-debug-test PRIVATE
   ${PRODUCT_INCLUDE_DIRS})
 target_compile_features(sakamoto-product-flow-fast-aging-debug-test PRIVATE c_std_11)

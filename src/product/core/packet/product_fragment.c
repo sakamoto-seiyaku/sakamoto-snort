@@ -3,17 +3,8 @@
  * first-fragment identity and detached completion stages.
  * This implementation stores only bounded native-buffer descriptors. */
 #include "product_fragment.h"
+#include "../memory/product_vmem.h"
 #include <string.h>
-#include <stdlib.h>
-
-static void *frag_calloc_zero(size_t bytes) {
-  if (!bytes) return NULL;
-  return calloc(1, bytes);
-}
-static void frag_free_zero(void *p, size_t bytes) {
-  (void)bytes;
-  free(p);
-}
 
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static uint32_t be32(const uint8_t *p) { return ((uint32_t)be16(p) << 16) | be16(p+2); }
@@ -130,9 +121,9 @@ int product_fragment_table_init(product_fragment_table_t *t,uint32_t capacity,
   t->contexts_bytes=(size_t)capacity*sizeof(*t->contexts);
   t->buckets_bytes=(size_t)t->bucket_count*sizeof(*t->buckets);
   t->storage_bytes=rows*columns*sizeof(*t->storage);
-  t->contexts=frag_calloc_zero(t->contexts_bytes);
-  t->buckets=frag_calloc_zero(t->buckets_bytes);
-  t->storage=frag_calloc_zero(t->storage_bytes);
+  t->contexts=product_flow_vmem_alloc(t->contexts_bytes);
+  t->buckets=product_flow_vmem_alloc(t->buckets_bytes);
+  t->storage=product_flow_vmem_alloc(t->storage_bytes);
   if (!t->contexts || !t->buckets || !t->storage) {
     product_fragment_table_destroy(t); return 0;
   }
@@ -141,9 +132,9 @@ int product_fragment_table_init(product_fragment_table_t *t,uint32_t capacity,
 }
 void product_fragment_table_destroy(product_fragment_table_t *t) {
   if (!t) return;
-  frag_free_zero(t->storage,t->storage_bytes);
-  frag_free_zero(t->buckets,t->buckets_bytes);
-  frag_free_zero(t->contexts,t->contexts_bytes);
+  product_flow_vmem_free(t->storage,t->storage_bytes);
+  product_flow_vmem_free(t->buckets,t->buckets_bytes);
+  product_flow_vmem_free(t->contexts,t->contexts_bytes);
   memset(t,0,sizeof(*t));
 }
 static void detach(product_fragment_table_t *t,uint32_t index,product_fragment_bundle_t *out) {

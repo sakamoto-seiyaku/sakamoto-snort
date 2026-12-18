@@ -91,14 +91,14 @@ function(product_register_batch_fixtures)
     ${tun} "${PRODUCT_ROOT}/adapters/vpn/product_vpn_tun_adapter.h")
   product_batch_generate(nfqueue_verdict DEPENDS ${root})
   product_batch_fixture(packet-batch-off gnu11 packet_batch
-    ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${validate}
+    ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${PRODUCT_FLOW_VMEM_SOURCE} ${validate}
     COMPILE_OPTIONS ${ubsan} LINK_OPTIONS ${ubsan})
   product_batch_fixture(nfqueue-verdict-default gnu11 nfqueue_verdict
     DEFINITIONS ${verdict} ${faults} COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
   foreach(mode IN ITEMS 1 2 3)
     set(selection ${verdict} SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE=${mode})
     product_batch_fixture(packet-batch-${mode} gnu11 packet_batch
-      ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${validate}
+      ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${PRODUCT_FLOW_VMEM_SOURCE} ${validate}
       DEFINITIONS ${selection} COMPILE_OPTIONS ${ubsan} LINK_OPTIONS ${ubsan})
     product_batch_fixture(nfqueue-verdict-${mode} gnu11 nfqueue_verdict
       DEFINITIONS ${selection} ${faults} COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
@@ -176,7 +176,7 @@ function(product_register_batch_fixtures)
   product_batch_fixture(s207-owner-assignment c11 "" "${host}/s207_owner_assignment_test.c"
     LIBRARIES sakamoto-fixture-packet-plain COMPILE_OPTIONS -pedantic)
   product_batch_fixture(fragment c11 "" "${host}/product_fragment_contract.c"
-    ${PRODUCT_FRAGMENT_SOURCE} LIBRARIES sakamoto-fixture-packet-plain COMPILE_OPTIONS -pedantic)
+    ${PRODUCT_FRAGMENT_SOURCE} ${PRODUCT_FLOW_VMEM_SOURCE} LIBRARIES sakamoto-fixture-packet-plain COMPILE_OPTIONS -pedantic)
   set(SAKAMOTO_HOST_FIXTURE_TARGETS "${SAKAMOTO_HOST_FIXTURE_TARGETS}" PARENT_SCOPE)
 endfunction()
 

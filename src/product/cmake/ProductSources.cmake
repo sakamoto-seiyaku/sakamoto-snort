@@ -22,6 +22,7 @@ set(PRODUCT_INCLUDE_DIRS
   "${PRODUCT_ROOT}/core/dns"
   "${PRODUCT_ROOT}/core/domain"
   "${PRODUCT_ROOT}/core/graph"
+  "${PRODUCT_ROOT}/core/memory"
   "${PRODUCT_ROOT}/core/packet"
   "${PRODUCT_ROOT}/core/policy"
   "${PRODUCT_ROOT}/core/recognition"
