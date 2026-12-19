@@ -13,6 +13,7 @@ uint64_t product_observation_frame_mono_us (vlib_main_t *);
 int product_observation_active (void);
 void product_observation_observed (vlib_main_t *, const product_flow_entry_t *, uint32_t,
                                    const product_observation_attribution_t *);
+void product_observation_ct_fastpath_promoted (vlib_main_t *, const product_flow_entry_t *, uint32_t);
 void product_observation_blocked (vlib_main_t *, const product_owner_assignment_t *,
                                   uint32_t, uint32_t, uint8_t, uint32_t,
                                   const product_observation_attribution_t *);

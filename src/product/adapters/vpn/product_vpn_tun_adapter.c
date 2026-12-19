@@ -16,6 +16,7 @@
 #include "product_vpn_return_credit.h"
 #include "product_vpn_return_stamp.h"
 #include "product_vpn_tun_write.h"
+#include "product_reject_packet.h"
 #include "product_runtime_topology.h"
 #include <vlib/file.h>
 #include <vlib/threads.h>
@@ -128,6 +129,7 @@ typedef struct {
   u64 tun_write_attempts, tun_writes, tun_write_failed;
   u64 tun_write_short, tun_write_eagain, tun_write_error;
   u64 tun_write_bytes, tun_write_large, tun_write_max;
+  u64 reject_replies_sent;
   u32 active_writers;
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
   u64 fault_write_at, fault_write_short_at, fault_write_eagain_at;
@@ -1310,6 +1312,41 @@ void product_vpn_tun_flush_approved(vlib_main_t *vm, const u32 *indices,
   }
 }
 
+static void tun_emit_local_reject_reply(tun_lane_t *lane, tun_result_t *stats,
+                                        vlib_main_t *vm, u32 bi)
+{
+  if (!lane || lane->tun_fd < 0 || !vm) return;
+  vlib_buffer_t *buffer = vlib_get_buffer(vm, bi);
+  const u8 *orig_ip = vlib_buffer_get_current(buffer);
+  size_t orig_len = buffer->current_length;
+  u8 frame_buf[PRODUCT_VNET_HEADER + PRODUCT_REJECT_MAX_PACKET_BYTES];
+  size_t prefix = (tun.framing == LINUX_VNET_HDR) ? PRODUCT_VNET_HEADER : 0U;
+  if (prefix) memset(frame_buf, 0, prefix);
+  size_t synth_len = product_reject_synthesize_ip_packet(
+    orig_ip, orig_len, frame_buf + prefix, PRODUCT_REJECT_MAX_PACKET_BYTES);
+  if (synth_len == 0U) return;
+  size_t total_len = prefix + synth_len;
+  __atomic_fetch_add(&stats->active_writers, 1U, __ATOMIC_ACQ_REL);
+  stats->tun_write_attempts++;
+  ssize_t written;
+  do {
+    written = write(lane->tun_fd, frame_buf, total_len);
+  } while (written < 0 && errno == EINTR);
+  __atomic_fetch_sub(&stats->active_writers, 1U, __ATOMIC_ACQ_REL);
+  if (written == (ssize_t)total_len) {
+    stats->reject_replies_sent++;
+    stats->tun_writes++;
+    stats->tun_write_bytes += (u64)synth_len;
+    if ((u64)synth_len > stats->tun_write_max) stats->tun_write_max = (u64)synth_len;
+  } else {
+    stats->errors++;
+    stats->tun_write_failed++;
+    if (written >= 0) stats->tun_write_short++;
+    else if (errno == EAGAIN || errno == EWOULDBLOCK) stats->tun_write_eagain++;
+    else stats->tun_write_error++;
+  }
+}
+
 int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
                           const product_packet_completion_frame_t *frame) {
   if (!vm->thread_index) return 0;
@@ -1349,9 +1386,12 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
     }
   }
   if (local_ingress) {
+    int policy_reject = frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
+      && frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT;
     int policy_drop = frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
       && (frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_GATE
-          || frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4);
+          || frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+          || frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT);
     int unsupported = frame->terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER
       && (frame->flags & PRODUCT_COMPLETION_TRANSPORT_UNSUPPORTED);
     int admitted = frame->flow_stack_result == PRODUCT_VPN_FLOW_STACK_ACCEPTED + 1;
@@ -1359,7 +1399,11 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
     stats->completed++;
     ++stats->local;
     ++stats->local_captures;
-    if (policy_drop) stats->policy_drops++;
+    if (policy_drop) {
+      stats->policy_drops++;
+      if (policy_reject)
+        tun_emit_local_reject_reply(lane, stats, vm, bi);
+    }
     else if (frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME) stats->runtime_drops++;
     else if (admitted) rel_flags = TUN_LOCAL_REL_ADMITTED;
     else if (frame->flow_stack_result) {
@@ -1388,16 +1432,23 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
     ++stats->remote;
     if (!returned) ++stats->remote_handoffs;
   }
+  int policy_reject = frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
+    && frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT;
   int policy_drop = frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
     && (frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_GATE
-        || frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4);
+        || frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+        || frame->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT);
   int unsupported = frame->terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER
     && (frame->flags & PRODUCT_COMPLETION_TRANSPORT_UNSUPPORTED);
   int admitted = frame->flow_stack_result == PRODUCT_VPN_FLOW_STACK_ACCEPTED + 1;
   const char *outcome = "NOT_ATTEMPTED";
   ssize_t write_result = -2;
   int write_error = 0;
-  if (policy_drop) stats->policy_drops++;
+  if (policy_drop) {
+    stats->policy_drops++;
+    if (policy_reject && !returned)
+      tun_emit_local_reject_reply(lane, stats, vm, bi);
+  }
   else if (frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME) stats->runtime_drops++;
   else if (returned) {
     if (tun.framing == LINUX_VNET_HDR) {
@@ -2021,6 +2072,7 @@ static tun_result_t tun_totals(void)
     total.tun_write_error += r->tun_write_error;
     total.tun_write_bytes += r->tun_write_bytes;
     total.tun_write_large += r->tun_write_large;
+    total.reject_replies_sent += r->reject_replies_sent;
     if (r->tun_write_max > total.tun_write_max) total.tun_write_max = r->tun_write_max;
   }
   return total;
@@ -2455,7 +2507,7 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
     TOTAL(resume_original_freed), TOTAL(resume_return_freed),
     TOTAL(resume_buffer_retry), TOTAL(resume_credit_available),
     TOTAL(resume_without_progress));
-  vlib_cli_output (vm, "tun.status generation=%llu enabled=%u attached=%u fd=%d origin_worker=%u origin_thread=%u draining=%u captured=%llu submitted=%llu completed=%llu pending=%u policy_drops=%llu runtime_drops=%llu transport_unavailable=%llu pregraph_returns=%llu errors=%llu rejected=%llu local=%llu remote=%llu frames=%llu buffers=%llu obligations=%llu tun_writes=%llu nfq_verdicts=0 direct_egress_ready=0",
+  vlib_cli_output (vm, "tun.status generation=%llu enabled=%u attached=%u fd=%d origin_worker=%u origin_thread=%u draining=%u captured=%llu submitted=%llu completed=%llu pending=%u policy_drops=%llu runtime_drops=%llu transport_unavailable=%llu pregraph_returns=%llu errors=%llu rejected=%llu local=%llu remote=%llu frames=%llu buffers=%llu obligations=%llu tun_writes=%llu reject_replies_sent=%llu nfq_verdicts=0 direct_egress_ready=0",
     (unsigned long long) tun.generation, tun.enabled, lane->tun_fd >= 0, lane->tun_fd,
     lane->origin_worker, vlib_get_worker_thread_index (lane->origin_worker),
     __atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE),
@@ -2468,7 +2520,8 @@ static clib_error_t *tun_status (vlib_main_t *vm, unformat_input_t *input, vlib_
     (unsigned long long) product_packet_graph_completion_frame_debt (),
     (unsigned long long) product_packet_graph_buffer_debt (),
     (unsigned long long) product_packet_graph_obligation_debt (),
-    (unsigned long long) total.tun_writes);
+    (unsigned long long) total.tun_writes,
+    (unsigned long long) total.reject_replies_sent);
 #undef TOTAL
   return 0;
 }

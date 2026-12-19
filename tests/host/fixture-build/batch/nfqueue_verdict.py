@@ -58,6 +58,7 @@ prefix = r'''
 #include "core/dns/product_dns.h"
 #include "sakamoto_product_observation.h"
 #include "adapters/root/product_root_dns_admission.h"
+#include "core/reject/product_reject_packet.h"
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
 typedef uint64_t u64; typedef unsigned long uword;
 typedef struct { u32 thread_index; } vlib_main_t;

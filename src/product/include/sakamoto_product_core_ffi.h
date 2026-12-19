@@ -79,8 +79,10 @@ uint32_t sakamoto_product_core_destroy(
 
 
 /* The caller owns context through shutdown, which joins all workers.
- * Callbacks may run concurrently and handle only lifecycle/status requests:
- * 1 status, 2 start, 3 stop, 4 pause, 5 resume. Profile: 0 default, 1 Root, 2 VPN.
+ * Callbacks may run concurrently and handle lifecycle/status requests plus
+ * Root CT fastpath kernel epoch updates:
+ * 1 status, 2 start, 3 stop, 4 pause, 5 resume, 6 set_ct_fastpath_epoch (profile=epoch).
+ * Profile: 0 default, 1 Root, 2 VPN.
  * Management requests (rules.*, observations.*, health.ping) run directly on
  * the Rust control-server worker thread via the lock-protected active session slot.
  * Byte spans and the reply sink are valid only for the synchronous call. */
@@ -107,6 +109,18 @@ uint32_t sakamoto_product_control_server_attach_session(
  * management/status calls before returning. */
 void sakamoto_product_control_server_detach_session(
     sakamoto_product_control_server_t *server);
+/* Configure (or clear when configured==0) the active Root CT fastpath slot
+ * metadata for the control server's policy hot-swap coordinator. */
+uint32_t sakamoto_product_control_server_set_ct_fastpath(
+    sakamoto_product_control_server_t *server,
+    uint8_t configured,
+    uint8_t enabled,
+    uint32_t slot_mask,
+    uint8_t shift,
+    uint8_t width,
+    uint32_t epoch,
+    uint32_t max_epoch,
+    sakamoto_product_bytes_t degraded_reason);
 /* Query the trusted SKIMG002 directory and current precompiled boot filename
  * held by the Rust canonical policy authority for passing to VPP at startup. */
 uint32_t sakamoto_product_control_policy_boot_paths(

@@ -193,6 +193,26 @@ fn runtime_health_card(store: Store, app: Coordinator) -> impl IntoElement {
                     .unwrap_or_else(|| "-".to_string())
             })
         }))
+        .child(info_row("Root CT Fastpath", move || {
+            store.status.with(|s| {
+                s.as_ref()
+                    .and_then(|snap| snap.runtime.as_ref())
+                    .and_then(|rt| rt.ct_fastpath.as_ref())
+                    .map(|cf| {
+                        if cf.enabled {
+                            format!(
+                                "active · slot=0x{:08x} · epoch={}/{}",
+                                cf.slot_mask, cf.epoch, cf.max_epoch
+                            )
+                        } else if let Some(reason) = cf.degraded_reason.as_deref() {
+                            format!("disabled ({reason})")
+                        } else {
+                            "disabled".to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "-".to_string())
+            })
+        }))
 }
 
 fn lifecycle_controls_card(store: Store, app: Coordinator) -> impl IntoElement {

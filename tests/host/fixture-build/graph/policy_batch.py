@@ -190,6 +190,7 @@ prefix = r'''
 #include "vpp/observation/product_observation.h"
 #include "adapters/root/product_root_receive_pool.h"
 #include "bridge/product_packet_batch.h"
+#include "core/reject/product_reject_packet.h"
 #define PRODUCT_GRAPH_WORKERS 2
 #define PRODUCT_ROOT_NFQUEUE_MAX_LANES PRODUCT_ROOT_COMPLETION_MAX_LANES
 #define PRODUCT_ROOT_NFQUEUE_PENDING_CAPACITY PRODUCT_ROOT_COMPLETION_CAPACITY
@@ -698,6 +699,7 @@ void product_flow_expiry_frame_end(vlib_main_t *vm) { (void)vm; expiry_frame_end
 void product_flow_expiry_changed(vlib_main_t *vm) {(void)vm; expiry_changed_calls++;}
 void product_observation_frame_begin(vlib_main_t *vm, u64 frame_mono_us) { (void)vm; (void)frame_mono_us; obs_frame_begins++; }
 void product_observation_frame_end(vlib_main_t *vm) { (void)vm; obs_frame_ends++; }
+void product_observation_ct_fastpath_promoted(vlib_main_t *vm, const product_flow_entry_t *entry, uint32_t slot) { (void)vm; (void)entry; (void)slot; }
 void product_vpn_uid_resolver_frame_begin(vlib_main_t *vm, u64 frame_mono_us) { (void)vm; (void)frame_mono_us; }
 void product_vpn_uid_resolver_frame_end(vlib_main_t *vm) { (void)vm; }
 u64 product_observation_frame_mono_us(vlib_main_t *vm) { return (u64)(vlib_time_now(vm) * 1000000.0); }

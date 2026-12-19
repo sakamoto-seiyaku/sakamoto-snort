@@ -147,7 +147,7 @@ function(product_register_graph_fixtures)
       DEPENDS ${policy_inputs} "${gen}/http_policy.py"
         "${host}/product_http_policy_integration_test.c" VERBATIM)
     product_graph_fixture(${target} ON
-      SOURCES "${dir}/test.c" ${proxy_unit} ${policy_units}
+      SOURCES "${dir}/test.c" ${proxy_unit} ${policy_units} ${PRODUCT_REJECT_PACKET_SOURCE}
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -Wno-unused-function
       LIBRARIES -Wl,--start-group sakamoto_product_flow_entry sakamoto_product_policy_types
@@ -164,7 +164,7 @@ function(product_register_graph_fixtures)
       DEPENDS ${policy_inputs} VERBATIM)
     product_graph_fixture(${target} ON
       SOURCES "${dir}/test.c" $<TARGET_OBJECTS:sakamoto_graph_proxy_obj>
-        ${policy_units} ${svi_c}
+        ${policy_units} ${svi_c} ${PRODUCT_REJECT_PACKET_SOURCE}
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -pthread LINK_OPTIONS -pthread)
     target_include_directories(${target} BEFORE PRIVATE "${dir}")

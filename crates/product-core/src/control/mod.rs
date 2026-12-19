@@ -1,5 +1,6 @@
 //! Session lifecycle and management requests. Transport lives in control-ipc.
 pub(crate) mod activity;
+pub mod ct_fastpath;
 pub use crate::dispatcher::ControlResult;
 use crate::{
     PolicyAuthority, ProductCore, Status, observation::saved_observation_page_value,
@@ -178,6 +179,19 @@ pub fn dispatch_management(
     policy: &mut PolicyAuthority,
     store: &Path,
 ) -> ControlResult {
+    dispatch_management_with_ct_fastpath(request, core, policy, store, None)
+}
+
+pub fn dispatch_management_with_ct_fastpath(
+    request: ControlRequest,
+    mut core: Option<&mut ProductCore>,
+    policy: &mut PolicyAuthority,
+    store: &Path,
+    mut ct_fastpath: Option<(
+        &mut ct_fastpath::CtFastpathCoordinator,
+        &mut dyn FnMut(u32) -> Result<(), String>,
+    )>,
+) -> ControlResult {
     use ControlRequest::*;
     if let Observations(params) = request {
         let cursor = params.cursor;
@@ -209,9 +223,34 @@ pub fn dispatch_management(
     // ADR-0011: All policy queries and edits are owned by the privileged Rust
     // `PolicyAuthority` and work both offline (stopped/paused, active_revision=0)
     // and online (atomic save -> SKIMG002 compile -> live VPP publish).
+    // ADR-0012: Live SKIMG002 policy mutations run inside the three-phase
+    // zero-escape `ct-fastpath` protocol (freeze/epoch -> publish -> resume).
+    let mutating_skimg2 = matches!(
+        request,
+        RulesImport { .. } | RulesClear { .. } | RulesSetNetworkGate { .. }
+    );
+    if mutating_skimg2 {
+        if let (Some(live_core), Some((coord, apply_epoch))) =
+            (core.as_deref_mut(), ct_fastpath.as_mut())
+        {
+            // Phase C always runs, even if the mutation itself returns an error.
+            return coord.with_policy_swap(live_core, *apply_epoch, |live_core| {
+                dispatch_policy_request(request, Some(live_core), policy)
+            });
+        }
+    }
+    dispatch_policy_request(request, core, policy)
+}
+
+fn dispatch_policy_request(
+    request: ControlRequest,
+    mut core: Option<&mut ProductCore>,
+    policy: &mut PolicyAuthority,
+) -> ControlResult {
+    use ControlRequest::*;
     match request {
         RulesExport => {
-            let reply = policy.export_document(core);
+            let reply = policy.export_document(core.as_deref_mut());
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
@@ -219,14 +258,18 @@ pub fn dispatch_management(
             expected_saved_revision,
             document,
         } => {
-            let reply = policy.import_document(&document.to_string(), expected_saved_revision, core);
+            let reply = policy.import_document(
+                &document.to_string(),
+                expected_saved_revision,
+                core.as_deref_mut(),
+            );
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
         RulesClear {
             expected_saved_revision,
         } => {
-            let reply = policy.clear_rules(expected_saved_revision, core);
+            let reply = policy.clear_rules(expected_saved_revision, core.as_deref_mut());
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
@@ -242,7 +285,7 @@ pub fn dispatch_management(
                     enabled,
                     address.as_deref(),
                     port,
-                    core,
+                    core.as_deref_mut(),
                 )
                 .map_err(|msg| ControlError::new("invalid_argument", msg))?;
             serde_json::to_value(reply)
@@ -253,7 +296,7 @@ pub fn dispatch_management(
             spec,
         } => {
             let reply = policy
-                .set_dns_spec(expected_saved_revision, spec, core)
+                .set_dns_spec(expected_saved_revision, spec, core.as_deref_mut())
                 .map_err(|msg| ControlError::new("invalid_argument", msg))?;
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
@@ -264,8 +307,13 @@ pub fn dispatch_management(
             network_context,
             blocked,
         } => {
-            let reply =
-                policy.set_network_gate(expected_saved_revision, uid, network_context, blocked, core);
+            let reply = policy.set_network_gate(
+                expected_saved_revision,
+                uid,
+                network_context,
+                blocked,
+                core.as_deref_mut(),
+            );
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }

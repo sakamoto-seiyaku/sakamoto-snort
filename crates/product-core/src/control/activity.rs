@@ -60,6 +60,7 @@ pub(crate) fn response(page: history::ActivityPageResponse) -> ipc::ActivityPage
                 rule_name: item.rule_name,
                 packets: item.packets,
                 bytes: item.bytes,
+                ct_fastpath: item.ct_fastpath,
             })
             .collect(),
     }

@@ -472,6 +472,8 @@ impl TargetNames {
 pub struct FlowRecord {
     #[serde(default)]
     pub blocked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ct_fastpath: bool,
     pub generation: u64,
     pub owner: u16,
     pub slot: u32,
@@ -511,7 +513,7 @@ impl FlowRecord {
                 && self
                     .attribution
                     .iter()
-                    .all(|a| !a.valid || (a.actual_action == 2 && a.winner != 0)))
+                    .all(|a| !a.valid || (matches!(a.actual_action, 2 | 3) && a.winner != 0)))
     }
 
     pub fn decode(data: &[u8]) -> Option<Self> {
@@ -530,7 +532,7 @@ impl FlowRecord {
         if length != (match data[2] { 13 => 1688, 12 => 1512, _ => 448 + address_bytes })
             || data.len() < length
             || !matches!(data[2], 5 | 6 | 7 | 8 | 12 | 13)
-            || data[3] & !15 != 0
+            || data[3] & !(15 | 32) != 0
             || data[6..8] != [0, 0]
             || data[118..120] != [0, 0]
         {
@@ -538,6 +540,7 @@ impl FlowRecord {
         }
         let record = Self {
             blocked: data[3] & 8 != 0,
+            ct_fastpath: data[3] & 32 != 0,
             generation: u64_at(16),
             owner: u16_at(4),
             slot: u32_at(8),

@@ -231,6 +231,16 @@ void product_packet_graph_dns_config_snapshot (
   if (out_revision) *out_revision = 0;
   if (out_config) memset (out_config, 0, sizeof (*out_config));
 }
+int product_packet_graph_ct_fastpath_config (
+  vlib_main_t *vm, uint8_t enable, uint32_t flush_slot_mask,
+  uint64_t expected_generation, uint8_t *active_enabled_out,
+  uint32_t *flushed_entries_out)
+{
+  (void) vm; (void) flush_slot_mask; (void) expected_generation;
+  if (active_enabled_out) *active_enabled_out = enable ? 1U : 0U;
+  if (flushed_entries_out) *flushed_entries_out = 0U;
+  return 0;
+}
 
 #include "product_core_plugin.c"
 

@@ -377,3 +377,20 @@ define product_core_flow_query_reply {
   u32 owner_count; u32 cursor; u32 next_cursor; u32 scanned; u32 count; u32 done;
   vl_api_product_flow_query_entry_t entries[16];
 };
+
+/* Freeze/resume Root ct-fastpath promotion and optionally clear slot_mask in
+ * kernel conntrack via native NETLINK_NETFILTER during epoch wrap. */
+define product_core_ct_fastpath_config {
+  u32 client_index;
+  u32 context;
+  u64 expected_generation;
+  u32 flush_slot_mask;
+  u8 enable;
+};
+
+define product_core_ct_fastpath_config_reply {
+  u32 context;
+  i32 retval;
+  u32 flushed_conntrack_entries;
+  u8 active_enabled;
+};

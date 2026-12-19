@@ -369,6 +369,10 @@ impl DirectRuleFields {
     }
 
     pub fn summary(&self) -> String {
+        self.summary_with_reject(false)
+    }
+
+    pub fn summary_with_reject(&self, reject_action: bool) -> String {
         let uid = if self.uid == UID_ANY {
             "全部UID".to_string()
         } else {
@@ -385,9 +389,14 @@ impl DirectRuleFields {
             .domain_list_index()
             .map(|idx| format!(" [域名列表#{idx}]"))
             .unwrap_or_default();
+        let action_label = if self.action == ACTION_DROP && reject_action {
+            "REJECT"
+        } else {
+            self.action_label()
+        };
         format!(
             "{} | {} | {} | {} | {} -> {}:{} (prio {}){}",
-            self.action_label(),
+            action_label,
             uid,
             self.network_label(),
             self.protocol_label(),

@@ -182,4 +182,16 @@ typedef struct {
 typedef struct { int32_t retval; } vl_api_product_core_network_publish_reply_t;
 typedef struct { u64 generation; } vl_api_product_core_root_stop_t;
 typedef struct { int32_t retval; u64 generation; u32 stopped; } vl_api_product_core_root_stop_reply_t;
+typedef struct {
+  u8 enable;
+  u8 reserved[3];
+  u32 flush_slot_mask;
+  u64 expected_generation;
+} vl_api_product_core_ct_fastpath_config_t;
+typedef struct {
+  int32_t retval;
+  u8 active_enabled;
+  u8 reserved[3];
+  u32 flushed_conntrack_entries;
+} vl_api_product_core_ct_fastpath_config_reply_t;
 #endif

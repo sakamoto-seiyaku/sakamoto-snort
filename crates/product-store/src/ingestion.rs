@@ -158,11 +158,10 @@ impl ObservationStore {
                 && a.start_bytes <= bytes
                 && a.name.len() <= 63
                 && !a.name.as_bytes().contains(&0)
-                && (1..=2).contains(&a.declared_action)
+                && (1..=3).contains(&a.declared_action)
                 && (1..=3).contains(&a.actual_action)
                 && a.mode <= 1
-                && (a.actual_action == 3
-                    || a.actual_action == if a.mode == 1 { 1 } else { a.declared_action })
+                && a.actual_action == if a.mode == 1 { 1 } else { a.declared_action }
                 && (a.winner != 0 || (a.name.is_empty() && a.mode == 0 && a.declared_action == 1)))
     }
 
@@ -629,8 +628,12 @@ impl ObservationStore {
                 self.state.rule_names.insert(version, name);
             }
         }
+        let mut stored_record = record.clone();
+        if let Some(prev) = old.filter(|b| b.record.incarnation == record.incarnation) {
+            stored_record.ct_fastpath |= prev.record.ct_fastpath;
+        }
         let baseline = Baseline {
-            record: record.clone(),
+            record: stored_record,
             first_end_us: record.ended.then_some(received_us),
             first_end_clock: record.ended.then(|| self.receipt_now.clone()).flatten(),
         };

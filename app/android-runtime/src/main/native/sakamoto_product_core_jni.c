@@ -526,6 +526,36 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDetachS
     sakamoto_product_control_server_detach_session(owner->server);
 }
 
+JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlSetCtFastpath(
+    JNIEnv *env, jclass type, jlong server, jboolean configured, jboolean enabled,
+    jint slot_mask, jint shift, jint width, jint epoch, jint max_epoch,
+    jstring degraded_reason) {
+    (void)type;
+    product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
+    if (!owner || !owner->server) return (jint)SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+    const char *reason_chars = NULL;
+    sakamoto_product_bytes_t reason = {NULL, 0U};
+    if (degraded_reason) {
+        reason_chars = (*env)->GetStringUTFChars(env, degraded_reason, NULL);
+        if (!reason_chars) return (jint)SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+        reason.data = (const uint8_t *)reason_chars;
+        reason.length = (uint32_t)strlen(reason_chars);
+    }
+    uint32_t code = sakamoto_product_control_server_set_ct_fastpath(
+        owner->server,
+        configured ? 1U : 0U,
+        enabled ? 1U : 0U,
+        (uint32_t)slot_mask,
+        (uint8_t)shift,
+        (uint8_t)width,
+        (uint32_t)epoch,
+        (uint32_t)max_epoch,
+        reason);
+    if (reason_chars) (*env)->ReleaseStringUTFChars(env, degraded_reason, reason_chars);
+    return (jint)code;
+}
+
 JNIEXPORT jobjectArray JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlPolicyBootPaths(
     JNIEnv *env, jclass type, jlong server) {

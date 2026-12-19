@@ -3,7 +3,11 @@ set -euo pipefail
 
 # Idempotent NFQUEUE firewall hook manager for Sakamoto Firewall on Linux.
 # Prefers native nftables (isolated table `inet sakamoto_fw`) and falls back to
-# iptables/ip6tables (`mangle` table chains `SAKAMOTO_INPUT` / `SAKAMOTO_OUTPUT`).
+# iptables/ip6tables (`mangle` table chains `SAKAMOTO_INPUT` / `SAKAMOTO_OUTPUT`
+# and `filter` table chain `SAKAMOTO_CT_LATCH`).
+# Dynamically selects a clean 2..4 bit conntrack mark slot (preferring 0xf0000000)
+# by scanning active external nft/iptables rules, fails closed if no safe slot is
+# available, and installs kernel REJECT handling for SAKAMOTO_REJECT_MARK (0x20000000).
 # Teardown always cleans both backends so zero residue chains ever remain.
 
 ACTION="${1:-}"
@@ -11,24 +15,63 @@ NFT_TABLE="sakamoto_fw"
 IPT_IN_CHAIN="SAKAMOTO_INPUT"
 IPT_OUT_CHAIN="SAKAMOTO_OUTPUT"
 IPT_LATCH_CHAIN="SAKAMOTO_CT_LATCH"
+IPT_REJECT_CHAIN="SAKAMOTO_REJECT_LATCH"
 
 BACKEND="${SAKAMOTO_FIREWALL_BACKEND:-auto}"
 QUEUE_BASE="${SAKAMOTO_NFQUEUE_BASE:-176}"
 QUEUE_LANES="${SAKAMOTO_NFQUEUE_LANES:-4}"
 DNS_BYPASS_MARK="${SAKAMOTO_DNS_BYPASS_MARK:-0x40000000}"
-CT_FASTPATH_EPOCH="${SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH:-0}"
+REJECT_MARK="0x20000000"
 CT_FASTPATH_HANDSHAKE_BIT="0x10000000"
 CT_FASTPATH_HANDSHAKE_CLEAR="0xefffffff"
-CT_FASTPATH_CT_MASK="0x1fffff"
-CT_FASTPATH_CT_KEEP="0xffe00000"
-CT_FASTPATH_ALLOW_BIT="0x00100000"
+
+CT_FASTPATH_ENABLED="${SAKAMOTO_CT_FASTPATH_ENABLED:-1}"
+CT_FASTPATH_STATE_FILE="${SAKAMOTO_CT_FASTPATH_STATE_FILE:-${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}/ct-fastpath.state}"
+CT_FASTPATH_FORCE_SLOT_MASK="${SAKAMOTO_CT_FASTPATH_SLOT_MASK:-}"
+CT_FASTPATH_EPOCH_EXPLICIT="${SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH+set}"
+CT_FASTPATH_EPOCH="${SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH:-}"
+
+# Populated by dynamic slot selection or loaded from state file.
+CT_SLOT_MASK_NUM=0
+CT_SLOT_SHIFT=0
+CT_SLOT_WIDTH=0
+CT_MAX_EPOCH=0
+EXTERNAL_CT_MASK_NUM=0
+EXTERNAL_SKB_MASK_NUM=0
+DEGRADED_REASON=""
+
+CLEANUP_TMPFILES=()
+cleanup_tmpfiles() {
+  if (( ${#CLEANUP_TMPFILES[@]} > 0 )); then
+    rm -f -- "${CLEANUP_TMPFILES[@]}"
+  fi
+}
+trap cleanup_tmpfiles EXIT
+trap 'cleanup_tmpfiles; trap - INT; kill -INT $$' INT
+trap 'cleanup_tmpfiles; trap - TERM; kill -TERM $$' TERM
 
 fail() {
   echo "sakamoto-nfqueue-hooks: $*" >&2
   exit 1
 }
 
-validate_params() {
+hex32() {
+  printf '0x%08x' $(( ($1) & 0xffffffff ))
+}
+
+parse_u32() {
+  local raw="$1"
+  if [[ "$raw" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+    echo $(( raw & 0xffffffff ))
+    return 0
+  elif [[ "$raw" =~ ^[0-9]+$ ]]; then
+    echo $(( 10#$raw & 0xffffffff ))
+    return 0
+  fi
+  return 1
+}
+
+validate_base_params() {
   # Reject zero or leading-zero values (avoids bash octal parsing and matches VPP strtoul(..., 10)).
   [[ "$QUEUE_BASE" =~ ^[1-9][0-9]*$ ]] || fail "invalid SAKAMOTO_NFQUEUE_BASE=$QUEUE_BASE (expected decimal integer >= 1)"
   [[ "$QUEUE_LANES" == "4" ]] || fail "SAKAMOTO_NFQUEUE_LANES must be 4 (matching VPP root NFQUEUE adapter, got $QUEUE_LANES)"
@@ -36,14 +79,483 @@ validate_params() {
     fail "NFQUEUE range exceeds 65535 (base=$QUEUE_BASE lanes=$QUEUE_LANES)"
   fi
   [[ "$DNS_BYPASS_MARK" =~ ^0x[0-9a-fA-F]+$ ]] || fail "invalid SAKAMOTO_DNS_BYPASS_MARK=$DNS_BYPASS_MARK"
-  [[ "$CT_FASTPATH_EPOCH" =~ ^(0|[1-9][0-9]*)$ ]] || fail "invalid SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH=$CT_FASTPATH_EPOCH (expected 0..1048575)"
-  if (( 10#$CT_FASTPATH_EPOCH > 1048575 )); then
-    fail "SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH exceeds 20-bit max 1048575 (got $CT_FASTPATH_EPOCH)"
+  if [[ -n "$CT_FASTPATH_EPOCH" ]]; then
+    [[ "$CT_FASTPATH_EPOCH" =~ ^(0|[1-9][0-9]*)$ ]] || fail "invalid CT_FASTPATH_EPOCH=$CT_FASTPATH_EPOCH"
   fi
 }
 
 ct_fastpath_val_hex() {
-  printf '0x%08x' $(( CT_FASTPATH_ALLOW_BIT | (10#$CT_FASTPATH_EPOCH) ))
+  hex32 $(( (10#$CT_FASTPATH_EPOCH) << CT_SLOT_SHIFT ))
+}
+
+ct_fastpath_mask_hex() {
+  hex32 "$CT_SLOT_MASK_NUM"
+}
+
+ct_fastpath_keep_hex() {
+  hex32 $(( (~CT_SLOT_MASK_NUM) & 0xffffffff ))
+}
+
+# Parse every `ct mark` / `meta mark` occurrence on a single nft ruleset line so compound
+# lines (e.g. `ct mark & 0x0f000000 == 0x01000000 ct mark set ct mark | 0x1`) accumulate
+# both match and mutation masks.
+scan_nft_mark_tokens() {
+  local kind="$1"
+  local line="$2"
+  line="${line//&/ & }"
+  line="${line//|/ | }"
+  line="${line//^/ ^ }"
+  local -a toks=()
+  read -r -a toks <<< "$line"
+  local n=${#toks[@]}
+  local i=0
+  local acc=0
+  while (( i + 1 < n )); do
+    if [[ "${toks[$i]}" == "$kind" && "${toks[$(( i + 1 ))]}" == "mark" ]]; then
+      local j=$(( i + 2 ))
+      if (( j >= n )); then
+        acc=$(( 0xffffffff ))
+        break
+      fi
+      local next="${toks[$j]}"
+      if [[ "$next" == "set" ]]; then
+        local k=$(( j + 1 ))
+        # Only same-register masked RMW (`ct mark set ct mark ...` or `meta mark set meta mark ...`)
+        # preserves untouched bits. Cross-register copies (e.g. `meta mark set ct mark | 0x1`)
+        # clobber the full LHS register and must leave the RHS register tokens for scanning.
+        if (( k + 1 >= n )) || [[ "${toks[$k]}" != "$kind" || "${toks[$(( k + 1 ))]}" != "mark" ]]; then
+          acc=$(( 0xffffffff ))
+          i=$(( j + 1 ))
+          continue
+        fi
+        k=$(( k + 2 ))
+        local set_m=0
+        local set_found=0
+        while (( k + 1 < n )); do
+          local op="${toks[$k]}"
+          [[ "$op" == "&" || "$op" == "|" || "$op" == "^" ]] || break
+          local val
+          val="$(parse_u32 "${toks[$(( k + 1 ))]}")" || { set_m=$(( 0xffffffff )); set_found=1; break; }
+          if [[ "$op" == "&" ]]; then
+            set_m=$(( set_m | ((~val) & 0xffffffff) ))
+          else
+            set_m=$(( set_m | val ))
+          fi
+          set_found=1
+          k=$(( k + 2 ))
+        done
+        if (( set_found == 0 )); then
+          acc=$(( 0xffffffff ))
+          i=$(( j + 1 ))
+        else
+          acc=$(( acc | set_m ))
+          i=$k
+        fi
+        continue
+      elif [[ "$next" == "&" ]] && (( j + 1 < n )); then
+        local mv
+        mv="$(parse_u32 "${toks[$(( j + 1 ))]}")" || mv=$(( 0xffffffff ))
+        acc=$(( acc | mv ))
+        i=$(( j + 2 ))
+        continue
+      elif [[ "$next" == */* ]]; then
+        local rhs="${next#*/}"
+        if [[ "$rhs" == 0x* || "$rhs" == 0X* ]]; then
+          local mv
+          mv="$(parse_u32 "$rhs")" || mv=$(( 0xffffffff ))
+          acc=$(( acc | mv ))
+        elif [[ "$rhs" =~ ^[0-9]+$ ]]; then
+          local plen=$(( 10#$rhs ))
+          if (( plen == 0 )); then
+            :
+          elif (( plen >= 32 )); then
+            acc=$(( 0xffffffff ))
+          else
+            acc=$(( acc | ((0xffffffff << (32 - plen)) & 0xffffffff) ))
+          fi
+        else
+          acc=$(( 0xffffffff ))
+        fi
+        i=$(( j + 1 ))
+        continue
+      else
+        acc=$(( 0xffffffff ))
+        i=$(( j + 1 ))
+        continue
+      fi
+    fi
+    i=$(( i + 1 ))
+  done
+  echo "$acc"
+}
+
+scan_nft_external_masks() {
+  command -v nft >/dev/null 2>&1 || return 0
+  local ruleset
+  if ! ruleset="$(nft list ruleset 2>/dev/null)"; then
+    EXTERNAL_SCAN_FAILED=1
+    return 0
+  fi
+  [[ -n "$ruleset" ]] || return 0
+
+  local in_sakamoto=0
+  local brace_depth=0
+  local line
+  while IFS= read -r line; do
+    if (( in_sakamoto == 0 )) && [[ "$line" =~ ^[[:space:]]*table[[:space:]]+[^[:space:]]+[[:space:]]+sakamoto(_[[:alnum:]_-]*)?([[:space:]]|\{|$) ]]; then
+      in_sakamoto=1
+      brace_depth=0
+    fi
+    if (( in_sakamoto == 1 )); then
+      local opens="${line//[^\{]/}"
+      local closes="${line//[^\}]/}"
+      brace_depth=$(( brace_depth + ${#opens} - ${#closes} ))
+      if (( brace_depth <= 0 )) && [[ "$line" == *"}"* ]]; then
+        in_sakamoto=0
+      fi
+      continue
+    fi
+
+    if [[ "$line" == *"ct mark"* ]]; then
+      local line_ct
+      line_ct="$(scan_nft_mark_tokens ct "$line")"
+      EXTERNAL_CT_MASK_NUM=$(( EXTERNAL_CT_MASK_NUM | line_ct ))
+    fi
+
+    if [[ "$line" == *"meta mark"* ]]; then
+      local line_skb
+      line_skb="$(scan_nft_mark_tokens meta "$line")"
+      EXTERNAL_SKB_MASK_NUM=$(( EXTERNAL_SKB_MASK_NUM | line_skb ))
+    fi
+  done <<< "$ruleset"
+}
+
+scan_ipt_line_masks() {
+  local line="$1"
+  [[ -z "$line" ]] && return 0
+  case "$line" in
+    \#*|\**|:*) return 0 ;;
+    COMMIT*) return 0 ;;
+  esac
+  local -a toks=()
+  read -r -a toks <<< "$line"
+  local n=${#toks[@]}
+  (( n >= 2 )) || return 0
+  if [[ ( "${toks[0]}" == "-A" || "${toks[0]}" == "-I" || "${toks[0]}" == "-N" ) && "${toks[1]}" == SAKAMOTO_* ]]; then
+    return 0
+  fi
+  local k=0
+  while (( k + 1 < n )); do
+    if [[ ( "${toks[$k]}" == "-j" || "${toks[$k]}" == "-g" ) && "${toks[$(( k + 1 ))]}" == SAKAMOTO_* ]]; then
+      return 0
+    fi
+    k=$(( k + 1 ))
+  done
+  local i=0
+  local mode="none"
+  while (( i < n )); do
+    local t="${toks[$i]}"
+    if [[ "$t" == "-m" && $(( i + 1 )) -lt n ]]; then
+      local mod="${toks[$(( i + 1 ))]}"
+      if [[ "$mod" == "connmark" ]]; then
+        mode="ct"
+      elif [[ "$mod" == "mark" ]]; then
+        mode="skb"
+      else
+        mode="none"
+      fi
+      i=$(( i + 2 ))
+      continue
+    elif [[ "$t" == "-j" && $(( i + 1 )) -lt n ]]; then
+      local tgt="${toks[$(( i + 1 ))]}"
+      if [[ "$tgt" == "CONNMARK" ]]; then
+        mode="ct"
+      elif [[ "$tgt" == "MARK" ]]; then
+        mode="skb"
+      else
+        mode="none"
+      fi
+      i=$(( i + 2 ))
+      continue
+    fi
+
+    if [[ "$mode" != "none" ]]; then
+      local add_mask=0
+      local matched=0
+      case "$t" in
+        --mark|--set-xmark|--set-mark)
+          matched=1
+          if (( i + 1 < n )); then
+            local arg="${toks[$(( i + 1 ))]}"
+            if [[ "$arg" == */* ]]; then
+              local vpart="${arg%%/*}"
+              local mpart="${arg#*/}"
+              local vnum mnum
+              if vnum="$(parse_u32 "$vpart")" && mnum="$(parse_u32 "$mpart")"; then
+                add_mask=$(( (vnum | mnum) & 0xffffffff ))
+              else
+                add_mask=$(( 0xffffffff ))
+              fi
+            else
+              add_mask=$(( 0xffffffff ))
+            fi
+            i=$(( i + 2 ))
+          else
+            add_mask=$(( 0xffffffff ))
+            i=$(( i + 1 ))
+          fi
+          ;;
+        --and-mark)
+          matched=1
+          if (( i + 1 < n )); then
+            local keep
+            keep="$(parse_u32 "${toks[$(( i + 1 ))]}" || echo 0)"
+            add_mask=$(( (~keep) & 0xffffffff ))
+            i=$(( i + 2 ))
+          else
+            add_mask=$(( 0xffffffff ))
+            i=$(( i + 1 ))
+          fi
+          ;;
+        --or-mark|--xor-mark)
+          matched=1
+          if (( i + 1 < n )); then
+            add_mask="$(parse_u32 "${toks[$(( i + 1 ))]}" || echo $(( 0xffffffff )))"
+            i=$(( i + 2 ))
+          else
+            add_mask=$(( 0xffffffff ))
+            i=$(( i + 1 ))
+          fi
+          ;;
+        --save-mark|--restore-mark)
+          local ct_m=$(( 0xffffffff ))
+          local nf_m=$(( 0xffffffff ))
+          local j=$(( i + 1 ))
+          while (( j < n )); do
+            if [[ "${toks[$j]}" == "--mask" && $(( j + 1 )) -lt n ]]; then
+              local both_m
+              both_m="$(parse_u32 "${toks[$(( j + 1 ))]}" || echo $(( 0xffffffff )))"
+              ct_m=$both_m
+              nf_m=$both_m
+              j=$(( j + 2 ))
+            elif [[ "${toks[$j]}" == "--ctmask" && $(( j + 1 )) -lt n ]]; then
+              ct_m="$(parse_u32 "${toks[$(( j + 1 ))]}" || echo $(( 0xffffffff )))"
+              j=$(( j + 2 ))
+            elif [[ "${toks[$j]}" == "--nfmask" && $(( j + 1 )) -lt n ]]; then
+              nf_m="$(parse_u32 "${toks[$(( j + 1 ))]}" || echo $(( 0xffffffff )))"
+              j=$(( j + 2 ))
+            elif [[ "${toks[$j]}" == -* ]]; then
+              break
+            else
+              j=$(( j + 1 ))
+            fi
+          done
+          if [[ "$mode" == "ct" ]]; then
+            EXTERNAL_CT_MASK_NUM=$(( EXTERNAL_CT_MASK_NUM | ct_m ))
+            EXTERNAL_SKB_MASK_NUM=$(( EXTERNAL_SKB_MASK_NUM | nf_m ))
+          fi
+          i=$(( i + 1 ))
+          continue
+          ;;
+      esac
+
+      if (( matched == 1 )); then
+        if [[ "$mode" == "ct" ]]; then
+          EXTERNAL_CT_MASK_NUM=$(( EXTERNAL_CT_MASK_NUM | add_mask ))
+        else
+          EXTERNAL_SKB_MASK_NUM=$(( EXTERNAL_SKB_MASK_NUM | add_mask ))
+        fi
+        continue
+      fi
+    fi
+
+    i=$(( i + 1 ))
+  done
+}
+
+scan_iptables_external_masks() {
+  local tool
+  for tool in iptables-save ip6tables-save; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      local dump="" err="" err_file=""
+      err_file="$(mktemp)"
+      CLEANUP_TMPFILES+=("$err_file")
+      if dump="$("$tool" 2>"$err_file")"; then
+        rm -f -- "$err_file"
+      else
+        err="$(cat "$err_file" 2>/dev/null || true)"
+        rm -f -- "$err_file"
+        if [[ "$tool" == "ip6tables-save" && (
+          "$err" == *"does not exist"*
+          || "$err" == *"can't initialize"*
+          || "$err" == *"Address family not supported"*
+          || "$err" == *"Protocol not supported"*
+          || "$err" == *"No such file"*
+        ) ]]; then
+          continue
+        fi
+        EXTERNAL_SCAN_FAILED=1
+        return 0
+      fi
+      if [[ -n "$dump" ]]; then
+        local line
+        while IFS= read -r line; do
+          scan_ipt_line_masks "$line"
+        done <<< "$dump"
+      fi
+    fi
+  done
+}
+
+select_ct_fastpath_slot() {
+  CT_SLOT_MASK_NUM=0
+  CT_SLOT_SHIFT=0
+  CT_SLOT_WIDTH=0
+  CT_MAX_EPOCH=0
+  EXTERNAL_CT_MASK_NUM=0
+  EXTERNAL_SKB_MASK_NUM=0
+  EXTERNAL_SCAN_FAILED=0
+  DEGRADED_REASON=""
+
+  if [[ "$CT_FASTPATH_ENABLED" == "0" ]]; then
+    DEGRADED_REASON="disabled_by_config"
+    CT_FASTPATH_EPOCH=0
+    return 0
+  fi
+
+  scan_nft_external_masks
+  scan_iptables_external_masks
+  if (( EXTERNAL_SCAN_FAILED != 0 )); then
+    DEGRADED_REASON="external_rule_scan_failed"
+    CT_FASTPATH_EPOCH=0
+    return 0
+  fi
+
+  # Both Sakamoto transient skb->mark bits (ct-fastpath handshake latch 0x10000000
+  # and local REJECT handoff 0x20000000) must be untouched by external rules.
+  local transient_num=$(( 0x10000000 | 0x20000000 ))
+  if (( (EXTERNAL_SKB_MASK_NUM & transient_num) != 0 )); then
+    DEGRADED_REASON="external_skb_mark_conflict"
+    CT_FASTPATH_EPOCH=0
+    return 0
+  fi
+
+  local available=$(( (~EXTERNAL_CT_MASK_NUM) & 0xffffffff ))
+
+  if [[ -n "$CT_FASTPATH_FORCE_SLOT_MASK" ]]; then
+    local forced
+    forced="$(parse_u32 "$CT_FASTPATH_FORCE_SLOT_MASK")" || fail "invalid SAKAMOTO_CT_FASTPATH_SLOT_MASK=$CT_FASTPATH_FORCE_SLOT_MASK"
+    if (( forced == 0 || (available & forced) != forced )); then
+      DEGRADED_REASON="forced_slot_conflict"
+      CT_FASTPATH_EPOCH=0
+      return 0
+    fi
+    local shift=0
+    local tmp=$forced
+    while (( (tmp & 1) == 0 )); do
+      tmp=$(( tmp >> 1 ))
+      shift=$(( shift + 1 ))
+    done
+    local width=0
+    while (( (tmp & 1) == 1 )); do
+      tmp=$(( tmp >> 1 ))
+      width=$(( width + 1 ))
+    done
+    if (( tmp != 0 || width < 2 || width > 4 )); then
+      fail "SAKAMOTO_CT_FASTPATH_SLOT_MASK=$CT_FASTPATH_FORCE_SLOT_MASK must be 2..4 contiguous bits"
+    fi
+    CT_SLOT_MASK_NUM=$forced
+    CT_SLOT_SHIFT=$shift
+    CT_SLOT_WIDTH=$width
+    CT_MAX_EPOCH=$(( (1 << width) - 1 ))
+  elif (( (available & 0xf0000000) == 0xf0000000 )); then
+    CT_SLOT_MASK_NUM=$(( 0xf0000000 ))
+    CT_SLOT_SHIFT=28
+    CT_SLOT_WIDTH=4
+    CT_MAX_EPOCH=15
+  else
+    local best_width=0
+    local best_shift=0
+    local bit=31
+    local run_len=0
+    while (( bit >= 0 )); do
+      if (( ((available >> bit) & 1) == 1 )); then
+        run_len=$(( run_len + 1 ))
+        local capped=$run_len
+        if (( capped > 4 )); then
+          capped=4
+        fi
+        if (( capped > best_width )); then
+          best_width=$capped
+          best_shift=$bit
+        fi
+      else
+        run_len=0
+      fi
+      bit=$(( bit - 1 ))
+    done
+    if (( best_width < 2 )); then
+      DEGRADED_REASON="insufficient_ct_mark_bits"
+      CT_FASTPATH_EPOCH=0
+      return 0
+    fi
+    CT_SLOT_WIDTH=$best_width
+    CT_SLOT_SHIFT=$best_shift
+    CT_SLOT_MASK_NUM=$(( (((1 << best_width) - 1) << best_shift) & 0xffffffff ))
+    CT_MAX_EPOCH=$(( (1 << best_width) - 1 ))
+  fi
+
+  if [[ -z "$CT_FASTPATH_EPOCH_EXPLICIT" ]]; then
+    # Fail-Closed start: install with epoch 0 (no CT RETURN rule at all). The control
+    # service arms epoch 1 only after clearing stale conntrack slot bits and syncing VPP.
+    CT_FASTPATH_EPOCH=0
+  elif (( 10#$CT_FASTPATH_EPOCH > CT_MAX_EPOCH )); then
+    fail "SAKAMOTO_NFQUEUE_CT_FASTPATH_EPOCH=$CT_FASTPATH_EPOCH exceeds selected slot max_epoch=$CT_MAX_EPOCH"
+  fi
+}
+
+write_ct_fastpath_state() {
+  [[ -n "$CT_FASTPATH_STATE_FILE" ]] || return 0
+  local parent
+  parent="$(dirname "$CT_FASTPATH_STATE_FILE")"
+  mkdir -p "$parent" 2>/dev/null || return 0
+  local enabled_val=0
+  # enabled = slot selected and not degraded (epoch 0 = installed, awaiting activation).
+  if (( CT_SLOT_MASK_NUM != 0 )) && [[ -z "$DEGRADED_REASON" ]]; then
+    enabled_val=1
+  fi
+  local tmp="${CT_FASTPATH_STATE_FILE}.tmp.$$"
+  cat > "$tmp" <<EOF
+enabled=${enabled_val}
+slot_mask=$(hex32 "$CT_SLOT_MASK_NUM")
+slot_shift=${CT_SLOT_SHIFT}
+slot_width=${CT_SLOT_WIDTH}
+epoch=$(( 10#${CT_FASTPATH_EPOCH:-0} ))
+max_epoch=${CT_MAX_EPOCH}
+external_ct_mask=$(hex32 "$EXTERNAL_CT_MASK_NUM")
+external_skb_mask=$(hex32 "$EXTERNAL_SKB_MASK_NUM")
+degraded_reason=${DEGRADED_REASON}
+EOF
+  mv -f "$tmp" "$CT_FASTPATH_STATE_FILE"
+}
+
+load_ct_fastpath_state() {
+  if [[ -f "$CT_FASTPATH_STATE_FILE" ]]; then
+    local line key val
+    while IFS='=' read -r key val; do
+      case "$key" in
+        slot_mask) CT_SLOT_MASK_NUM="$(parse_u32 "$val" || echo 0)" ;;
+        slot_shift) [[ "$val" =~ ^[0-9]+$ ]] && CT_SLOT_SHIFT=$(( 10#$val )) ;;
+        slot_width) [[ "$val" =~ ^[0-9]+$ ]] && CT_SLOT_WIDTH=$(( 10#$val )) ;;
+        max_epoch) [[ "$val" =~ ^[0-9]+$ ]] && CT_MAX_EPOCH=$(( 10#$val )) ;;
+        external_ct_mask) EXTERNAL_CT_MASK_NUM="$(parse_u32 "$val" || echo 0)" ;;
+        external_skb_mask) EXTERNAL_SKB_MASK_NUM="$(parse_u32 "$val" || echo 0)" ;;
+        degraded_reason) DEGRADED_REASON="$val" ;;
+      esac
+    done < "$CT_FASTPATH_STATE_FILE"
+  elif [[ -n "$CT_FASTPATH_FORCE_SLOT_MASK" ]]; then
+    select_ct_fastpath_slot
+  fi
 }
 
 nft_usable() {
@@ -116,25 +628,51 @@ table inet sakamoto_fw_probe {
 EOF
 }
 
+nft_reject_usable() {
+  nft -c -f - >/dev/null 2>&1 <<EOF
+table inet sakamoto_fw_reject_probe {
+  chain probe_out {
+    type filter hook output priority -140; policy accept;
+    meta mark & ${REJECT_MARK} != 0 meta l4proto tcp counter reject with tcp reset
+    meta mark & ${REJECT_MARK} != 0 counter reject with icmpx type admin-prohibited
+  }
+}
+EOF
+}
+
 nft_apply_table() {
   local v4_expr="$1"
   local v6_expr="$2"
+  local use_reject="$3"
   local fp_rules=""
-  local latch_chains=""
-  if (( 10#$CT_FASTPATH_EPOCH > 0 )); then
-    local ct_val
-    ct_val="$(ct_fastpath_val_hex)"
-    fp_rules="    ct state established ct mark & ${CT_FASTPATH_CT_MASK} == ${ct_val} tcp sport != 53 tcp dport != 53 tcp flags & (syn | fin | rst) == 0 return
-    ct state established ct mark & ${CT_FASTPATH_CT_MASK} == ${ct_val} udp sport != 53 udp dport != 53 return"
-    latch_chains="  chain input_ct_latch {
-    type filter hook input priority -140; policy accept;
-    meta mark & ${CT_FASTPATH_HANDSHAKE_BIT} != 0 ct mark set ct mark & ${CT_FASTPATH_CT_KEEP} | ${ct_val} meta mark set meta mark & ${CT_FASTPATH_HANDSHAKE_CLEAR}
-  }
-  chain output_ct_latch {
-    type filter hook output priority -140; policy accept;
-    meta mark & ${CT_FASTPATH_HANDSHAKE_BIT} != 0 ct mark set ct mark & ${CT_FASTPATH_CT_KEEP} | ${ct_val} meta mark set meta mark & ${CT_FASTPATH_HANDSHAKE_CLEAR}
-  }"
+  local latch_rule=""
+  local reject_rules=""
+
+  if (( use_reject == 1 )); then
+    # fwmark_reflect=1 makes the generated RST / ICMP error inherit REJECT_MARK and re-enter
+    # this chain; nft reject never answers those, so let the generated replies through first.
+    reject_rules="    meta mark & ${REJECT_MARK} != 0 tcp flags & rst == rst accept
+    meta mark & ${REJECT_MARK} != 0 icmp type destination-unreachable accept
+    meta mark & ${REJECT_MARK} != 0 icmpv6 type destination-unreachable accept
+    meta mark & ${REJECT_MARK} != 0 meta l4proto tcp counter reject with tcp reset
+    meta mark & ${REJECT_MARK} != 0 counter reject with icmpx type admin-prohibited
+    meta mark & ${REJECT_MARK} != 0 counter drop"
+  else
+    reject_rules="    meta mark & ${REJECT_MARK} != 0 counter drop"
   fi
+
+  if (( CT_SLOT_MASK_NUM != 0 && 10#${CT_FASTPATH_EPOCH:-0} > 0 )); then
+    local ct_mask ct_val ct_keep
+    ct_mask="$(ct_fastpath_mask_hex)"
+    ct_val="$(ct_fastpath_val_hex)"
+    ct_keep="$(ct_fastpath_keep_hex)"
+    fp_rules="    ct state established ct mark & ${ct_mask} == ${ct_val} tcp sport != 53 tcp dport != 53 tcp flags & (syn | fin | rst) == 0 counter return
+    ct state established ct mark & ${ct_mask} == ${ct_val} udp sport != 53 udp dport != 53 counter return"
+    latch_rule="    meta mark & ${CT_FASTPATH_HANDSHAKE_BIT} != 0 ct mark set ct mark & ${ct_keep} | ${ct_val} meta mark set meta mark & ${CT_FASTPATH_HANDSHAKE_CLEAR}"
+  else
+    latch_rule="    meta mark & ${CT_FASTPATH_HANDSHAKE_BIT} != 0 meta mark set meta mark & ${CT_FASTPATH_HANDSHAKE_CLEAR}"
+  fi
+
   nft -f - <<EOF
 table inet ${NFT_TABLE}
 flush table inet ${NFT_TABLE}
@@ -142,6 +680,7 @@ table inet ${NFT_TABLE} {
   chain input {
     type filter hook input priority mangle; policy accept;
     iifname "lo" return
+    meta mark & ${REJECT_MARK} != 0 accept
 ${fp_rules}
     meta nfproto ipv4 ${v4_expr}
     meta nfproto ipv6 ${v6_expr}
@@ -149,12 +688,22 @@ ${fp_rules}
   chain output {
     type filter hook output priority mangle; policy accept;
     oifname "lo" return
+    meta mark & ${REJECT_MARK} != 0 accept
     meta mark & ${DNS_BYPASS_MARK} != 0 return
 ${fp_rules}
     meta nfproto ipv4 ${v4_expr}
     meta nfproto ipv6 ${v6_expr}
   }
-${latch_chains}
+  chain input_ct_latch {
+    type filter hook input priority -140; policy accept;
+${reject_rules}
+${latch_rule}
+  }
+  chain output_ct_latch {
+    type filter hook output priority -140; policy accept;
+${reject_rules}
+${latch_rule}
+  }
 }
 EOF
 }
@@ -166,22 +715,44 @@ nft_install() {
   local v6_first=$(( QUEUE_BASE + half ))
   local v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
   local use_symhash=0
+  local use_reject=0
   if nft_symhash_usable "$v4_first" "$v4_last" "$v6_first" "$v6_last"; then
     use_symhash=1
+  fi
+  if nft_reject_usable; then
+    use_reject=1
   fi
   local v4_expr v6_expr
   v4_expr="$(nft_queue_expr "$v4_first" "$v4_last" "$use_symhash")"
   v6_expr="$(nft_queue_expr "$v6_first" "$v6_last" "$use_symhash")"
 
   if (( use_symhash == 1 )); then
-    if nft_apply_table "$v4_expr" "$v6_expr"; then
+    if nft_apply_table "$v4_expr" "$v6_expr" "$use_reject"; then
       return 0
     fi
     echo "sakamoto-nfqueue-hooks: nft symhash commit failed, falling back to queue range" >&2
     v4_expr="$(nft_queue_expr "$v4_first" "$v4_last" 0)"
     v6_expr="$(nft_queue_expr "$v6_first" "$v6_last" 0)"
   fi
-  nft_apply_table "$v4_expr" "$v6_expr"
+
+  if nft_apply_table "$v4_expr" "$v6_expr" "$use_reject"; then
+    return 0
+  fi
+
+  # Fail-Closed degradation: if ct mark / conntrack is unsupported by kernel, retry without ct-fastpath.
+  if (( CT_SLOT_MASK_NUM != 0 && 10#${CT_FASTPATH_EPOCH:-0} > 0 )); then
+    echo "sakamoto-nfqueue-hooks: nft ct-fastpath commit failed, degrading fail-closed without ct-fastpath" >&2
+    CT_SLOT_MASK_NUM=0
+    CT_SLOT_SHIFT=0
+    CT_SLOT_WIDTH=0
+    CT_MAX_EPOCH=0
+    CT_FASTPATH_EPOCH=0
+    DEGRADED_REASON="kernel_ct_mark_unsupported"
+    nft_apply_table "$v4_expr" "$v6_expr" "$use_reject"
+    return 0
+  fi
+
+  return 1
 }
 
 nft_remove() {
@@ -213,62 +784,162 @@ ipt_remove_family() {
     "$tool" -w 5 -t mangle -X "${IPT_OUT_CHAIN}"
   fi
   if "$tool" -w 5 -t filter -L INPUT >/dev/null 2>&1; then
-    while "$tool" -w 5 -t filter -C INPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; do
-      "$tool" -w 5 -t filter -D INPUT -j "${IPT_LATCH_CHAIN}"
+    local latch_chain
+    for latch_chain in "${IPT_REJECT_CHAIN}" "${IPT_LATCH_CHAIN}"; do
+      while "$tool" -w 5 -t filter -C INPUT -j "${latch_chain}" >/dev/null 2>&1; do
+        "$tool" -w 5 -t filter -D INPUT -j "${latch_chain}"
+      done
+      while "$tool" -w 5 -t filter -C OUTPUT -j "${latch_chain}" >/dev/null 2>&1; do
+        "$tool" -w 5 -t filter -D OUTPUT -j "${latch_chain}"
+      done
+      if "$tool" -w 5 -t filter -L "${latch_chain}" >/dev/null 2>&1; then
+        "$tool" -w 5 -t filter -F "${latch_chain}"
+        "$tool" -w 5 -t filter -X "${latch_chain}"
+      fi
     done
-    while "$tool" -w 5 -t filter -C OUTPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; do
-      "$tool" -w 5 -t filter -D OUTPUT -j "${IPT_LATCH_CHAIN}"
-    done
-    if "$tool" -w 5 -t filter -L "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; then
-      "$tool" -w 5 -t filter -F "${IPT_LATCH_CHAIN}"
-      "$tool" -w 5 -t filter -X "${IPT_LATCH_CHAIN}"
-    fi
   fi
 }
 
 ipt_revoke_ct_fp_chain() {
   local tool="$1"
   local chain="$2"
-  local line
+  local specs line
+  local rc=0
+  specs="$("$tool" -w 5 -t mangle -S "$chain")" || return 1
   while IFS= read -r line; do
-    if [[ "$line" == *"-m connmark --mark "* && "$line" == *"/${CT_FASTPATH_CT_MASK} -j RETURN"* ]]; then
+    if [[ "$line" == *"-m connmark --mark "* && "$line" == *" -j RETURN"* ]]; then
       local -a parts=()
       read -r -a parts <<<"${line#-A }"
-      "$tool" -w 5 -t mangle -D "${parts[@]}"
+      "$tool" -w 5 -t mangle -D "${parts[@]}" || rc=1
     fi
-  done < <("$tool" -w 5 -t mangle -S "$chain" 2>/dev/null || true)
+  done <<< "$specs"
+  return "$rc"
 }
 
+# Persistent REJECT/DROP chain: installed exactly once by `install` and NEVER flushed or
+# rewritten by `set-epoch`, so REJECT_MARK packets cannot escape during an epoch switch.
+ipt_install_latch_reject_rules() {
+  local tool="$1"
+  local icmp_reject="icmp-admin-prohibited"
+  if [[ "$tool" == "ip6tables" ]]; then
+    icmp_reject="icmp6-adm-prohibited"
+  fi
+  # With net.ipv4.fwmark_reflect=1 the RST / ICMP error generated by xt_REJECT inherits
+  # REJECT_MARK and re-traverses this chain; xt_REJECT never answers an RST or ICMP error and
+  # returns NF_DROP, swallowing the reply. Accept generated replies ahead of the REJECT rule and
+  # remove the accept again if the matching REJECT target is unavailable.
+  local -a rst_accept=(-p tcp --tcp-flags RST RST -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT)
+  local -a icmp_accept=(-p icmp -m icmp --icmp-type 3 -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT)
+  if [[ "$tool" == "ip6tables" ]]; then
+    icmp_accept=(-p ipv6-icmp -m icmp6 --icmpv6-type 1 -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT)
+  fi
+  if "$tool" -w 5 -t filter -A "${IPT_REJECT_CHAIN}" "${rst_accept[@]}" 2>/dev/null &&
+    ! "$tool" -w 5 -t filter -A "${IPT_REJECT_CHAIN}" \
+      -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null; then
+    "$tool" -w 5 -t filter -D "${IPT_REJECT_CHAIN}" "${rst_accept[@]}" 2>/dev/null || true
+  fi
+  if "$tool" -w 5 -t filter -A "${IPT_REJECT_CHAIN}" "${icmp_accept[@]}" 2>/dev/null &&
+    ! "$tool" -w 5 -t filter -A "${IPT_REJECT_CHAIN}" \
+      -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j REJECT --reject-with "$icmp_reject" 2>/dev/null; then
+    "$tool" -w 5 -t filter -D "${IPT_REJECT_CHAIN}" "${icmp_accept[@]}" 2>/dev/null || true
+  fi
+  "$tool" -w 5 -t filter -A "${IPT_REJECT_CHAIN}" \
+    -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j DROP
+}
+
+# Delete every CONNMARK latch rule from the (CT-only) latch chain; the persistent final
+# "clear handshake bit" rule is kept so the transient mark never leaks downstream.
+ipt_revoke_ct_latch_rules() {
+  local tool="$1"
+  local specs line
+  local rc=0
+  specs="$("$tool" -w 5 -t filter -S "${IPT_LATCH_CHAIN}")" || return 1
+  while IFS= read -r line; do
+    if [[ "$line" == "-A ${IPT_LATCH_CHAIN} "* && "$line" == *" -j CONNMARK "* ]]; then
+      local -a parts=()
+      read -r -a parts <<<"${line#-A }"
+      "$tool" -w 5 -t filter -D "${parts[@]}" || rc=1
+    fi
+  done <<< "$specs"
+  return "$rc"
+}
+
+# Return 0 if chain exists, 1 if absent ("No chain/target/match"), 2 on real error (lock/perm).
+ipt_chain_status() {
+  local tool="$1"
+  local err=""
+  if err="$("$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  if [[ "$err" == *"No chain/target/match"* || "$err" == *"does not exist"* ]]; then
+    return 1
+  fi
+  echo "sakamoto-nfqueue-hooks: ${tool} chain probe failed: ${err}" >&2
+  return 2
+}
+
+# Epoch switch touches ONLY the CT RETURN / CONNMARK rules. The REJECT/DROP chain
+# (${IPT_REJECT_CHAIN}) is never modified here. While rules are revoked/inserted, flows
+# merely fall back to NFQUEUE (safe); no REJECT_MARK packet can escape.
 ipt_apply_epoch_family() {
   local tool="$1"
   command -v "$tool" >/dev/null 2>&1 || return 0
-  "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1 || return 0
-  # Phase 1 (fail-closed revoke): delete old epoch RETURN rules & flush latch
-  # while NFQUEUE rules stay intact (zero window for revoked epoch traffic).
-  if "$tool" -w 5 -t filter -L "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; then
-    "$tool" -w 5 -t filter -F "${IPT_LATCH_CHAIN}"
+  local probe_rc=0
+  ipt_chain_status "$tool" || probe_rc=$?
+  if (( probe_rc == 1 )); then
+    return 0
+  elif (( probe_rc != 0 )); then
+    return 1
   fi
-  ipt_revoke_ct_fp_chain "$tool" "${IPT_IN_CHAIN}"
-  ipt_revoke_ct_fp_chain "$tool" "${IPT_OUT_CHAIN}"
+  # Phase 1 (fail-closed revoke): best-effort revoke across filter latch AND both mangle
+  # chains without letting a single failure abort remaining revocations.
+  local revoke_rc=0
+  ipt_revoke_ct_latch_rules "$tool" || revoke_rc=1
+  ipt_revoke_ct_fp_chain "$tool" "${IPT_IN_CHAIN}" || revoke_rc=1
+  ipt_revoke_ct_fp_chain "$tool" "${IPT_OUT_CHAIN}" || revoke_rc=1
+  if (( revoke_rc != 0 )); then
+    return 1
+  fi
+
   # Phase 2 (enable new epoch): insert RETURN rules directly in SAKAMOTO_INPUT/OUTPUT
-  # so RETURN exits back to mangle INPUT/OUTPUT (preserving any third-party rules).
-  if (( 10#$CT_FASTPATH_EPOCH > 0 )); then
-    local ct_val
+  # after lo + REJECT_MARK (and DNS_BYPASS_MARK on OUTPUT) so RETURN exits cleanly.
+  # epoch 0 installs no CT rule at all.
+  if (( CT_SLOT_MASK_NUM != 0 && 10#${CT_FASTPATH_EPOCH:-0} > 0 )); then
+    local ct_mask ct_val
+    ct_mask="$(ct_fastpath_mask_hex)"
     ct_val="$(ct_fastpath_val_hex)"
-    "$tool" -w 5 -t mangle -I "${IPT_IN_CHAIN}" 2 -p udp ! --sport 53 ! --dport 53 \
-      -m conntrack --ctstate ESTABLISHED -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
-    "$tool" -w 5 -t mangle -I "${IPT_IN_CHAIN}" 2 -p tcp ! --sport 53 ! --dport 53 \
-      -m tcp --tcp-flags SYN,FIN,RST NONE -m conntrack --ctstate ESTABLISHED \
-      -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
-    "$tool" -w 5 -t mangle -I "${IPT_OUT_CHAIN}" 3 -p udp ! --sport 53 ! --dport 53 \
-      -m conntrack --ctstate ESTABLISHED -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
-    "$tool" -w 5 -t mangle -I "${IPT_OUT_CHAIN}" 3 -p tcp ! --sport 53 ! --dport 53 \
-      -m tcp --tcp-flags SYN,FIN,RST NONE -m conntrack --ctstate ESTABLISHED \
-      -m connmark --mark "${ct_val}/${CT_FASTPATH_CT_MASK}" -j RETURN
-    "$tool" -w 5 -t filter -A "${IPT_LATCH_CHAIN}" -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
-      -j CONNMARK --set-xmark "${ct_val}/${CT_FASTPATH_CT_MASK}"
-    "$tool" -w 5 -t filter -A "${IPT_LATCH_CHAIN}" -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
-      -j MARK --set-xmark "0x0/${CT_FASTPATH_HANDSHAKE_BIT}"
+    if "$tool" -w 5 -t filter -I "${IPT_LATCH_CHAIN}" 1 \
+        -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
+        -j CONNMARK --set-xmark "${ct_val}/${ct_mask}" \
+      && "$tool" -w 5 -t mangle -I "${IPT_IN_CHAIN}" 3 -p udp ! --sport 53 ! --dport 53 \
+        -m conntrack --ctstate ESTABLISHED -m connmark --mark "${ct_val}/${ct_mask}" -j RETURN \
+      && "$tool" -w 5 -t mangle -I "${IPT_IN_CHAIN}" 3 -p tcp ! --sport 53 ! --dport 53 \
+        -m tcp --tcp-flags SYN,FIN,RST NONE -m conntrack --ctstate ESTABLISHED \
+        -m connmark --mark "${ct_val}/${ct_mask}" -j RETURN \
+      && "$tool" -w 5 -t mangle -I "${IPT_OUT_CHAIN}" 4 -p udp ! --sport 53 ! --dport 53 \
+        -m conntrack --ctstate ESTABLISHED -m connmark --mark "${ct_val}/${ct_mask}" -j RETURN \
+      && "$tool" -w 5 -t mangle -I "${IPT_OUT_CHAIN}" 4 -p tcp ! --sport 53 ! --dport 53 \
+        -m tcp --tcp-flags SYN,FIN,RST NONE -m conntrack --ctstate ESTABLISHED \
+        -m connmark --mark "${ct_val}/${ct_mask}" -j RETURN; then
+      :
+    else
+      echo "sakamoto-nfqueue-hooks: ${tool} connmark/conntrack unsupported, degrading fail-closed" >&2
+      local rollback_tool
+      for rollback_tool in iptables ip6tables; do
+        if command -v "$rollback_tool" >/dev/null 2>&1 \
+          && "$rollback_tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1; then
+          ipt_revoke_ct_latch_rules "$rollback_tool" || true
+          ipt_revoke_ct_fp_chain "$rollback_tool" "${IPT_IN_CHAIN}" || true
+          ipt_revoke_ct_fp_chain "$rollback_tool" "${IPT_OUT_CHAIN}" || true
+        fi
+      done
+      CT_SLOT_MASK_NUM=0
+      CT_SLOT_SHIFT=0
+      CT_SLOT_WIDTH=0
+      CT_MAX_EPOCH=0
+      CT_FASTPATH_EPOCH=0
+      DEGRADED_REASON="kernel_ct_mark_unsupported"
+    fi
   fi
 }
 
@@ -284,21 +955,33 @@ ipt_install_family() {
   fi
 
   ipt_remove_family "$tool"
+  "$tool" -w 5 -t filter -N "${IPT_REJECT_CHAIN}"
   "$tool" -w 5 -t filter -N "${IPT_LATCH_CHAIN}"
+  ipt_install_latch_reject_rules "$tool"
+  # Persistent final rule: always clear the transient handshake skb->mark bit before the
+  # packet leaves the filter hook (CONNMARK latch rules are inserted ahead of it per epoch).
+  "$tool" -w 5 -t filter -A "${IPT_LATCH_CHAIN}" \
+    -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
+    -j MARK --set-xmark "0x0/${CT_FASTPATH_HANDSHAKE_BIT}"
 
   "$tool" -w 5 -t mangle -N "${IPT_IN_CHAIN}"
   "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -i lo -j RETURN
+  "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT
   "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -j NFQUEUE "${queue_args[@]}"
 
   "$tool" -w 5 -t mangle -N "${IPT_OUT_CHAIN}"
   "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -o lo -j RETURN
+  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT
   "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${DNS_BYPASS_MARK}/${DNS_BYPASS_MARK}" -j RETURN
   "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -j NFQUEUE "${queue_args[@]}"
 
   ipt_apply_epoch_family "$tool"
 
+  # REJECT chain first (terminal for REJECT_MARK packets), CT latch chain second.
   "$tool" -w 5 -t filter -I INPUT 1 -j "${IPT_LATCH_CHAIN}"
   "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_LATCH_CHAIN}"
+  "$tool" -w 5 -t filter -I INPUT 1 -j "${IPT_REJECT_CHAIN}"
+  "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_REJECT_CHAIN}"
   "$tool" -w 5 -t mangle -I INPUT 1 -j "${IPT_IN_CHAIN}"
   "$tool" -w 5 -t mangle -I OUTPUT 1 -j "${IPT_OUT_CHAIN}"
 }
@@ -321,6 +1004,9 @@ remove_all() {
   nft_remove || rc=1
   ipt_remove_family iptables || rc=1
   ipt_remove_family ip6tables || rc=1
+  if [[ -n "$CT_FASTPATH_STATE_FILE" && -f "$CT_FASTPATH_STATE_FILE" ]]; then
+    rm -f "$CT_FASTPATH_STATE_FILE" || true
+  fi
   return "$rc"
 }
 
@@ -343,12 +1029,15 @@ verify_clean() {
       fi
     fi
     if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t filter -L INPUT >/dev/null 2>&1; then
-      if "$tool" -w 5 -t filter -C INPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t filter -C OUTPUT -j "${IPT_LATCH_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t filter -L "${IPT_LATCH_CHAIN}" >/dev/null 2>&1; then
-        echo "residue: ${tool} filter ${IPT_LATCH_CHAIN} still present" >&2
-        dirty=1
-      fi
+      local latch_chain
+      for latch_chain in "${IPT_REJECT_CHAIN}" "${IPT_LATCH_CHAIN}"; do
+        if "$tool" -w 5 -t filter -C INPUT -j "${latch_chain}" >/dev/null 2>&1 \
+          || "$tool" -w 5 -t filter -C OUTPUT -j "${latch_chain}" >/dev/null 2>&1 \
+          || "$tool" -w 5 -t filter -L "${latch_chain}" >/dev/null 2>&1; then
+          echo "residue: ${tool} filter ${latch_chain} still present" >&2
+          dirty=1
+        fi
+      done
     fi
   done
   return "$dirty"
@@ -368,9 +1057,15 @@ show_status() {
       echo "backend=${tool} active=1"
       "$tool" -w 5 -t mangle -S "${IPT_IN_CHAIN}" 2>/dev/null || true
       "$tool" -w 5 -t mangle -S "${IPT_OUT_CHAIN}" 2>/dev/null || true
+      "$tool" -w 5 -t filter -S "${IPT_REJECT_CHAIN}" 2>/dev/null || true
+      "$tool" -w 5 -t filter -S "${IPT_LATCH_CHAIN}" 2>/dev/null || true
       active=1
     fi
   done
+  if [[ -f "$CT_FASTPATH_STATE_FILE" ]]; then
+    echo "# ct-fastpath-state (${CT_FASTPATH_STATE_FILE})"
+    cat "$CT_FASTPATH_STATE_FILE"
+  fi
   if [[ "$active" == "0" ]]; then
     echo "active=0"
   fi
@@ -378,7 +1073,8 @@ show_status() {
 
 case "$ACTION" in
   install)
-    validate_params
+    validate_base_params
+    select_ct_fastpath_slot
     selected="$(select_backend)"
     if [[ "$selected" == "nft" ]]; then
       nft_install
@@ -388,22 +1084,61 @@ case "$ACTION" in
       iptables_install
       nft_remove || true
     fi
+    write_ct_fastpath_state
     ;;
   set-epoch)
     CT_FASTPATH_EPOCH="${2:-}"
-    [[ -n "$CT_FASTPATH_EPOCH" ]] || fail "usage: $0 set-epoch <0..1048575>"
-    validate_params
+    [[ -n "$CT_FASTPATH_EPOCH" ]] || fail "usage: $0 set-epoch <0..max_epoch>"
+    validate_base_params
+    load_ct_fastpath_state
+    requested_epoch=$(( 10#$CT_FASTPATH_EPOCH ))
+    if (( 10#$CT_FASTPATH_EPOCH > 0 )); then
+      if (( CT_SLOT_MASK_NUM == 0 || CT_MAX_EPOCH == 0 )); then
+        fail "set-epoch: ct-fastpath has no active slot (degraded_reason=${DEGRADED_REASON:-none})"
+      fi
+      if (( 10#$CT_FASTPATH_EPOCH > CT_MAX_EPOCH )); then
+        fail "set-epoch: epoch=${CT_FASTPATH_EPOCH} exceeds max_epoch=${CT_MAX_EPOCH}"
+      fi
+    fi
     if command -v nft >/dev/null 2>&1 && nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
       nft_install
     else
       local_updated=0
+      local_failed=0
       for tool in iptables ip6tables; do
-        if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1; then
-          ipt_apply_epoch_family "$tool"
-          local_updated=1
+        if command -v "$tool" >/dev/null 2>&1; then
+          probe_rc=0
+          ipt_chain_status "$tool" || probe_rc=$?
+          if (( probe_rc == 0 )); then
+            if ipt_apply_epoch_family "$tool"; then
+              local_updated=1
+            else
+              local_failed=1
+            fi
+          elif (( probe_rc != 1 )); then
+            local_failed=1
+          fi
         fi
       done
+      if (( local_failed != 0 )); then
+        if (( requested_epoch > 0 && local_updated == 1 )); then
+          for rollback_tool in iptables ip6tables; do
+            if command -v "$rollback_tool" >/dev/null 2>&1 \
+              && ipt_chain_status "$rollback_tool" >/dev/null 2>&1; then
+              ipt_revoke_ct_latch_rules "$rollback_tool" || true
+              ipt_revoke_ct_fp_chain "$rollback_tool" "${IPT_IN_CHAIN}" || true
+              ipt_revoke_ct_fp_chain "$rollback_tool" "${IPT_OUT_CHAIN}" || true
+            fi
+          done
+        fi
+        fail "set-epoch: iptables/ip6tables epoch update failed"
+      fi
       [[ "$local_updated" == "1" ]] || fail "set-epoch: no active Sakamoto NFQUEUE hooks installed"
+    fi
+    write_ct_fastpath_state
+    # A kernel-side Fail-Closed degradation must be visible to the caller, not exit 0.
+    if (( requested_epoch > 0 && 10#${CT_FASTPATH_EPOCH:-0} == 0 )); then
+      fail "set-epoch: kernel degraded fail-closed (degraded_reason=${DEGRADED_REASON:-unknown})"
     fi
     ;;
   remove)
@@ -416,6 +1151,6 @@ case "$ACTION" in
     show_status
     ;;
   *)
-    fail "usage: $0 {install|set-epoch <0..1048575>|remove|verify-clean|status}"
+    fail "usage: $0 {install|set-epoch <0..max_epoch>|remove|verify-clean|status}"
     ;;
 esac

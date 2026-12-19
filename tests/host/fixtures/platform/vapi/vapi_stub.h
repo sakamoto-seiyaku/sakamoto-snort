@@ -268,6 +268,28 @@ vapi_msg_product_core_dns_config *vapi_alloc_product_core_dns_config(vapi_ctx_t)
 vapi_error_e vapi_product_core_dns_config(vapi_ctx_t, vapi_msg_product_core_dns_config *,
   vapi_product_core_dns_config_callback_t, void *);
 
+typedef struct {
+  struct {
+    uint8_t enable;
+    uint8_t reserved[3];
+    uint32_t flush_slot_mask;
+    uint64_t expected_generation;
+  } payload;
+} vapi_msg_product_core_ct_fastpath_config;
+typedef struct {
+  int32_t retval;
+  uint8_t active_enabled;
+  uint8_t reserved[3];
+  uint32_t flushed_conntrack_entries;
+} vapi_payload_product_core_ct_fastpath_config_reply;
+typedef vapi_error_e (*vapi_product_core_ct_fastpath_config_callback_t)(vapi_ctx_t, void *,
+  vapi_error_e, bool, vapi_payload_product_core_ct_fastpath_config_reply *);
+extern vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config;
+extern vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config_reply;
+vapi_msg_product_core_ct_fastpath_config *vapi_alloc_product_core_ct_fastpath_config(vapi_ctx_t);
+vapi_error_e vapi_product_core_ct_fastpath_config(vapi_ctx_t, vapi_msg_product_core_ct_fastpath_config *,
+  vapi_product_core_ct_fastpath_config_callback_t, void *);
+
 typedef struct __attribute__((__packed__)) {
   uint16_t _vl_msg_id;
   uint32_t context;
@@ -312,6 +334,10 @@ typedef struct __attribute__((__packed__)) {
   vapi_type_msg_header1_t header;
   vapi_payload_product_core_root_stop_reply payload;
 } vapi_msg_product_core_root_stop_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_ct_fastpath_config_reply payload;
+} vapi_msg_product_core_ct_fastpath_config_reply;
 
 #define VAPI_OK 0
 #define VAPI_EINVAL 22
@@ -340,7 +366,9 @@ typedef struct __attribute__((__packed__)) {
   vapi_msg_id_t vapi_msg_id_product_core_network_publish; \
   vapi_msg_id_t vapi_msg_id_product_core_network_publish_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_root_stop; \
-  vapi_msg_id_t vapi_msg_id_product_core_root_stop_reply;
+  vapi_msg_id_t vapi_msg_id_product_core_root_stop_reply; \
+  vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config; \
+  vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config_reply;
 
 extern vapi_msg_id_t vapi_msg_id_product_core_status;
 extern vapi_msg_id_t vapi_msg_id_product_core_status_reply;

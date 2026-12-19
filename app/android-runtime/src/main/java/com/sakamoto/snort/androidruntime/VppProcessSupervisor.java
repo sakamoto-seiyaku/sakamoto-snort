@@ -262,7 +262,8 @@ final class VppProcessSupervisor {
                     .append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_LANES=")
                     .append(quote(PRODUCT_ROOT_NFQUEUE_LANES))
                     .append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_UID=")
-                    .append(quote(Integer.toString(uid)));
+                    .append(quote(Integer.toString(uid)))
+                    .append("; export SAKAMOTO_PRODUCT_ROOT_CT_FASTPATH=\"0\"");
             if (ENABLE_TEST_FAULTS && rootNfqueueFaultMode != null && !rootNfqueueFaultMode.isEmpty()) {
                 command.append("; export SAKAMOTO_PRODUCT_ROOT_NFQUEUE_FAULT_MODE=")
                         .append(quote(rootNfqueueFaultMode));

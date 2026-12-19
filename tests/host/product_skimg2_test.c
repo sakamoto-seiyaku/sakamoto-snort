@@ -2206,6 +2206,95 @@ int main(int argc, char **argv) {
         free(sb);
     }
 
+    /* ADR-0012: Subject-scoped Resource Scope gating (`product_skimg2_packet_may_touch_scope`) */
+    {
+        const uint32_t hdr_sz = 64, dir_sz = 6 * 32;
+        uint32_t off = hdr_sz + dir_sz;
+        uint32_t off_bind  = off; off += 48; /* 2 bindings: UID 1001 (scoped), UID 1002 (unscoped) */
+        uint32_t off_rref  = off; off += 8;  /* 2 rule refs */
+        uint32_t off_rule  = off; off += 80; /* 2 rules */
+        uint32_t off_act   = off; off += 48; /* 2 actions: ALLOW(scope=0), ALLOW(scope=1) */
+        uint32_t off_pred  = off; off += 8;  /* OP_TRUE x2 */
+        uint32_t off_scope = off; off += (uint32_t)sizeof(skimg_scope_entry_t);
+        uint8_t *gb = calloc(1, off); assert(gb);
+        skimg2_header_t gh; memset(&gh, 0, sizeof(gh));
+        memcpy(gh.magic, "SKIMG002", 8);
+        gh.format_version = SKIMG2_VERSION;
+        gh.section_count = 6;
+        gh.generation = 1; gh.revision = 95; gh.total_bytes = off;
+        gh.default_action_idx = 0; gh.default_visibility_mask = 0x7;
+        memcpy(gb, &gh, sizeof(gh));
+        skimg_section_desc_t gd[6] = {
+            { SKIMG2_SEC_BIND,       0, off_bind,  48, 2, 24 },
+            { SKIMG2_SEC_RULE_REF,   0, off_rref,   8, 2,  4 },
+            { SKIMG2_SEC_RULE,       0, off_rule,  80, 2, 40 },
+            { SKIMG2_SEC_ACTION,     0, off_act,   48, 2, 24 },
+            { SKIMG2_SEC_PRED_BYTES, 0, off_pred,   2, 2,  1 },
+            { SKIMG2_SEC_SCOPE,      0, off_scope, (uint32_t)sizeof(skimg_scope_entry_t), 1, (uint32_t)sizeof(skimg_scope_entry_t) },
+        };
+        memcpy(gb + hdr_sz, gd, sizeof(gd));
+        skimg2_bind_t gbinds[2] = {
+            { SKIMG2_SUBJECT_UID, 0, 1001, 0, 1 },
+            { SKIMG2_SUBJECT_UID, 0, 1002, 1, 1 },
+        };
+        memcpy(gb + off_bind, gbinds, sizeof(gbinds));
+        uint32_t grrefs[2] = { 0, 1 };
+        memcpy(gb + off_rref, grrefs, sizeof(grrefs));
+        skimg2_rule_t grs[2]; memset(grs, 0, sizeof(grs));
+        grs[0].rule_id = 1001; grs[0].winner_rank = 0; grs[0].action_idx = 1; /* scope_id = 1 */
+        grs[0].pred_off = 0; grs[0].pred_len = 1; grs[0].position = SKIMG2_POS_PRE; grs[0].mode = SKIMG2_MODE_ENFORCE;
+        grs[1].rule_id = 1002; grs[1].winner_rank = 1; grs[1].action_idx = 0; /* scope_id = 0 */
+        grs[1].pred_off = 1; grs[1].pred_len = 1; grs[1].position = SKIMG2_POS_PRE; grs[1].mode = SKIMG2_MODE_ENFORCE;
+        memcpy(gb + off_rule, grs, sizeof(grs));
+        skimg2_action_t gacts[2]; memset(gacts, 0, sizeof(gacts));
+        gacts[0].access = SKIMG2_ACCESS_ALLOW; gacts[0].scope_id = 0;
+        gacts[1].access = SKIMG2_ACCESS_ALLOW; gacts[1].scope_id = 1;
+        memcpy(gb + off_act, gacts, sizeof(gacts));
+        gb[off_pred] = SKIMG2_OP_TRUE; gb[off_pred + 1] = SKIMG2_OP_TRUE;
+        skimg_scope_entry_t gsc; memset(&gsc, 0, sizeof(gsc));
+        gsc.scope_id = 1; gsc.rate_bps = 1000000; gsc.burst_bytes = 65536;
+        memcpy(gb + off_scope, &gsc, sizeof(gsc));
+        reseal(gb, off);
+        char gpath[128];
+        snprintf(gpath, sizeof(gpath), "/tmp/skimg2-scope-gate-%d.skimg", (int)getpid());
+        write_temp(gpath, gb, off);
+        product_skimg2_handle_t *hg = NULL;
+        assert(product_skimg2_map_path(gpath, 0, &hg, &err) == 1 && hg != NULL);
+        assert(product_skimg2_scope_count(hg) == 1);
+        /* UID 1001 has scope -> MUST NOT promote */
+        assert(product_skimg2_packet_may_touch_scope(hg, 1, 1001, 0, 0, 0, 0) == 1);
+        /* Unknown UID -> Fail-Closed MUST NOT promote */
+        assert(product_skimg2_packet_may_touch_scope(hg, 0, 0, 0, 0, 0, 0) == 1);
+        /* UID 1002 has no scope -> eligible for ct-fastpath */
+        assert(product_skimg2_packet_may_touch_scope(hg, 1, 1002, 0, 0, 0, 0) == 0);
+        /* Unmentioned UID 1003 -> eligible for ct-fastpath */
+        assert(product_skimg2_packet_may_touch_scope(hg, 1, 1003, 0, 0, 0, 0) == 0);
+        product_skimg2_release(hg);
+
+        /* When default action carries scope_id != 0, ALL subjects must report may_touch_scope == 1 */
+        gh.default_action_idx = 1;
+        memcpy(gb, &gh, sizeof(gh));
+        reseal(gb, off);
+        write_temp(gpath, gb, off);
+        assert(product_skimg2_map_path(gpath, 0, &hg, &err) == 1 && hg != NULL);
+        assert(product_skimg2_packet_may_touch_scope(hg, 1, 1002, 0, 0, 0, 0) == 1);
+        product_skimg2_release(hg);
+
+        /* When SUBJECT_ANY carries a scoped rule, ALL subjects must report may_touch_scope == 1 */
+        gh.default_action_idx = 0;
+        memcpy(gb, &gh, sizeof(gh));
+        gbinds[0].subject_kind = SKIMG2_SUBJECT_ANY;
+        gbinds[0].subject_id = 0;
+        memcpy(gb + off_bind, gbinds, sizeof(gbinds));
+        reseal(gb, off);
+        write_temp(gpath, gb, off);
+        assert(product_skimg2_map_path(gpath, 0, &hg, &err) == 1 && hg != NULL);
+        assert(product_skimg2_packet_may_touch_scope(hg, 1, 1002, 0, 0, 0, 0) == 1);
+        product_skimg2_release(hg);
+        unlink(gpath);
+        free(gb);
+    }
+
     product_skimg2_slot_destroy(&slot);
     unlink(tmp_path);
     if (synth_path[0]) unlink(synth_path);

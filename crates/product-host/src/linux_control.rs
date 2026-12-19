@@ -4,7 +4,9 @@ use sakamoto_control_ipc::{
     ControlError, ControlRequest, ControlRuntimeStatus, Platform, RuntimeProfile, RuntimeState,
 };
 use sakamoto_product_core_lib::control::{
-    dispatch_management, query_saved_observations, update_core_status, ControlBackend, ControlResult,
+    ct_fastpath::CtFastpathCoordinator, dispatch_management,
+    dispatch_management_with_ct_fastpath, query_saved_observations, update_core_status,
+    ControlBackend, ControlResult,
 };
 use sakamoto_product_core_lib::{PolicyAuthority, ProductCore};
 use std::ffi::c_int;
@@ -115,6 +117,112 @@ struct LinuxBackend {
     stop_command: Option<String>,
     managed_start: bool,
     pending_hooks: PendingHooks,
+    ct_fastpath: Option<CtFastpathCoordinator>,
+    ct_fastpath_state_path: PathBuf,
+    nfqueue_hooks_bin: PathBuf,
+}
+
+/// Apply a kernel `ct-fastpath` epoch through `sakamoto-nfqueue-hooks set-epoch N`
+/// inside an isolated process group with a bounded deadline so a stuck netfilter
+/// lock cannot wedge the control server or leave an orphan grandchild writing a
+/// stale epoch after a Fail-Closed revoke.
+fn hooks_set_epoch(
+    hooks_bin: &Path,
+    state_path: &Path,
+    epoch: u32,
+    pending: &mut PendingHooks,
+) -> Result<(), String> {
+    pending.reap();
+    let mut cmd = Command::new(hooks_bin);
+    cmd.arg("set-epoch")
+        .arg(epoch.to_string())
+        .env("SAKAMOTO_CT_FASTPATH_STATE_FILE", state_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", hooks_bin.display()))?;
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut limited = io::Read::take(pipe, 64 * 1024);
+            let mut buf = String::new();
+            let _ = io::Read::read_to_string(&mut limited, &mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + START_LIMIT;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("wait set-epoch {epoch}: {e}"))?
+        {
+            break status;
+        }
+        // Never abort an epoch=0 Fail-Closed revoke on daemon shutdown; only
+        // interrupt non-zero arming or a deadline overrun.
+        let timed_out = Instant::now() >= deadline;
+        if timed_out || (epoch > 0 && TERMINATE.load(Ordering::Relaxed)) {
+            let reason = if timed_out {
+                format!("set-epoch {epoch} timed out after 8s")
+            } else {
+                format!("control daemon began shutdown during set-epoch {epoch}")
+            };
+            // Kill the entire process group created for this invocation so no
+            // grandchild (e.g., `iptables -w` or `nft`) can outlive the timeout
+            // and later install a stale fastpath rule.
+            let signal_error = if unsafe { kill(-(child.id() as c_int), SIGKILL) } == 0 {
+                None
+            } else {
+                Some(io::Error::last_os_error())
+            };
+            let reap_deadline = Instant::now() + Duration::from_millis(500);
+            let detail = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        break match &signal_error {
+                            Some(error) => format!(
+                                "hook exited with {status} before its group could be signaled: {error}"
+                            ),
+                            None => format!("hook group sent SIGKILL; child reaped with {status}"),
+                        };
+                    }
+                    Ok(None) if Instant::now() >= reap_deadline => {
+                        pending.0.push(child);
+                        break match &signal_error {
+                            Some(error) => format!(
+                                "could not signal hook group: {error}; child still running"
+                            ),
+                            None => {
+                                "hook group sent SIGKILL; child not reaped within 500 ms".into()
+                            }
+                        };
+                    }
+                    Err(error) => {
+                        pending.0.push(child);
+                        break format!("reap failed after SIGKILL: {error}");
+                    }
+                    Ok(None) => std::thread::sleep(WAKE),
+                }
+            };
+            drop(stderr_handle);
+            return Err(format!("{reason}; {detail}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "set-epoch {epoch} exited {:?}: {}",
+            status.code(),
+            stderr.trim()
+        ))
+    }
 }
 
 impl LinuxBackend {
@@ -141,6 +249,29 @@ impl LinuxBackend {
             .unwrap_or(default_skimg2);
         let policy = PolicyAuthority::open(policy_path, skimg2_dir)
             .map_err(|err| err.to_string())?;
+        let ct_fastpath_state_path = std::env::var_os("SAKAMOTO_CT_FASTPATH_STATE_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("SAKAMOTO_VPP_RUNTIME_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(|dir| PathBuf::from(dir).join("ct-fastpath.state"))
+            })
+            .or_else(|| {
+                options
+                    .vpp
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|dir| dir.join("ct-fastpath.state"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/run/sakamoto/vpp/ct-fastpath.state"));
+        let nfqueue_hooks_bin = std::env::var_os("SAKAMOTO_NFQUEUE_HOOKS_HELPER")
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                std::env::var_os("SAKAMOTO_NFQUEUE_HOOKS_BIN").filter(|v| !v.is_empty())
+            })
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/libexec/sakamoto/sakamoto-nfqueue-hooks"));
         Ok(Self {
             vpp: options.vpp.clone(),
             store: options.store.clone(),
@@ -152,6 +283,9 @@ impl LinuxBackend {
             stop_command: options.stop.clone(),
             managed_start: false,
             pending_hooks: PendingHooks::default(),
+            ct_fastpath: None,
+            ct_fastpath_state_path,
+            nfqueue_hooks_bin,
         })
     }
 
@@ -167,6 +301,7 @@ impl LinuxBackend {
         // Dropping stops the observation consumer and releases its SQLite
         // writer before any read of committed history.
         self.core.take();
+        self.ct_fastpath = None;
         self.state = ControlRuntimeStatus::stopped(
             Platform::Linux, RuntimeProfile::LinuxHost, self.state.generation,
         );
@@ -229,7 +364,29 @@ impl LinuxBackend {
                     self.policy
                         .sync_to_live(&mut core)
                         .map_err(|error| ControlError::new("policy_sync_failed", error))?;
-                    let live_status = core.query().unwrap_or(status);
+                    let mut ct_fastpath = fs::read_to_string(&self.ct_fastpath_state_path)
+                        .ok()
+                        .map(|text| CtFastpathCoordinator::from_state_text(&text));
+                    if let Some(coord) = ct_fastpath.as_mut() {
+                        // The hook installs at epoch 0 (no CT RETURN rule); only after
+                        // the native conntrack slot clear + VPP readiness does the kernel
+                        // epoch rise to 1. Any failure leaves/returns the kernel at 0.
+                        let hooks_bin = self.nfqueue_hooks_bin.clone();
+                        let state_path = self.ct_fastpath_state_path.clone();
+                        let pending_hooks = &mut self.pending_hooks;
+                        let mut apply_epoch = |epoch: u32| {
+                            hooks_set_epoch(&hooks_bin, &state_path, epoch, pending_hooks)
+                        };
+                        coord.activate_after_sync(&mut core, &mut apply_epoch);
+                    } else {
+                        let _ = core.ct_fastpath_config(false, 0);
+                    }
+                    // A failed re-query means the VPP session was retired during
+                    // activation; surface it instead of masking it with the stale
+                    // pre-sync status.
+                    let live_status = core
+                        .query()
+                        .map_err(|error| ControlError::new("vpp_status_failed", format!("{error:?}")))?;
                     // A control-only Host VPP instance has no adapter graph
                     // and deliberately does not publish an observation socket.
                     if live_status.product_graph_enabled != 0 {
@@ -237,10 +394,12 @@ impl LinuxBackend {
                             .map_err(|error| ControlError::new("observation_start_failed", error))?;
                     }
                     self.core = Some(core);
+                    self.ct_fastpath = ct_fastpath;
                     self.state.state = RuntimeState::Running;
                     self.state.health = "ok".into();
                     self.state.error_code = None;
                     self.state.error_message = None;
+                    self.state.ct_fastpath = self.ct_fastpath.as_ref().map(|c| c.status());
                     update_core_status(&mut self.state, &live_status);
                     return Ok(());
                 }
@@ -283,6 +442,7 @@ impl LinuxBackend {
         )?;
         self.managed_start = false;
         self.core.take();
+        self.ct_fastpath = None;
         self.state = ControlRuntimeStatus::stopped(
             Platform::Linux,
             RuntimeProfile::LinuxHost,
@@ -391,8 +551,24 @@ impl ControlBackend for LinuxBackend {
             return dispatch_management(request, self.core.as_mut(), &mut self.policy, &self.store);
         }
         let observation = matches!(request, ControlRequest::Observations(_));
-        let result =
-            dispatch_management(request, self.core.as_mut(), &mut self.policy, &self.store);
+        let hooks_bin = self.nfqueue_hooks_bin.clone();
+        let state_path = self.ct_fastpath_state_path.clone();
+        let pending_hooks = &mut self.pending_hooks;
+        let mut apply_epoch =
+            |epoch: u32| hooks_set_epoch(&hooks_bin, &state_path, epoch, pending_hooks);
+        let result = dispatch_management_with_ct_fastpath(
+            request,
+            self.core.as_mut(),
+            &mut self.policy,
+            &self.store,
+            self.ct_fastpath.as_mut().map(|c| {
+                (
+                    c,
+                    &mut apply_epoch as &mut dyn FnMut(u32) -> Result<(), String>,
+                )
+            }),
+        );
+        self.state.ct_fastpath = self.ct_fastpath.as_ref().map(|c| c.status());
         let probe = match &result {
             Ok(value) if observation => value["vpp"].get("error").is_some()
                 || value["current_flows"].get("error").is_some()

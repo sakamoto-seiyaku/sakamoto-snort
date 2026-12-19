@@ -59,7 +59,7 @@ _Avoid_: transport port number, recognizer enum, vendor-private protocol ID
 ### Unified Policy & Configuration
 
 **Policy Rule**:
-A versioned boolean condition with explicit precedence and a declared action (`ALLOW` or `DROP`) in a per-application total order.
+A versioned boolean condition with explicit precedence and a declared action (`ALLOW`, `DROP`, or `REJECT`) in a per-application total order.
 _Avoid_: IPRULES, Basic/Stateful IPRULES, DomainPolicy, DomainRules, stage-owned priority
 
 **Network Gate**:

@@ -534,7 +534,7 @@ static void answer_waiter (product_dns_proxy_t *proxy, proxy_request_t *request,
                 PRODUCT_L4_POLICY_POSITION_ALL, &event.match))
             {
               event.policy.winner = event.match.rule_id;
-              if (event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
+              if (product_policy_action_is_deny (event.match.actual_action))
                 {
                   event.result = PRODUCT_DNS_PROXY_REFUSED; event.rcode = 5;
                   release_request (proxy, request);
@@ -694,7 +694,7 @@ static int prepare_request (const product_dns_proxy_input_t *input, const uint8_
     { event.stage = 3; event.result = PRODUCT_DNS_PROXY_SERVFAIL; event.rcode = 2; *out = event; return 1; }
   product_policy_apply_shadow_attribution (&event.match);
   event.policy.winner = event.query_policy.winner = event.match.rule_id;
-  if (event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
+  if (product_policy_action_is_deny (event.match.actual_action))
     { event.result = PRODUCT_DNS_PROXY_REFUSED; event.rcode = 5; *out = event; return 1; }
   *out = event; return 2;
 }

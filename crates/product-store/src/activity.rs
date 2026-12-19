@@ -178,6 +178,7 @@ impl ObservationStore {
             rule_name,
             packets: rec.packets,
             bytes: rec.bytes,
+            ct_fastpath: rec.ct_fastpath,
         }
     }
 }
@@ -228,7 +229,10 @@ fn flow_target_name(rec: &FlowRecord) -> Option<&str> {
 
 fn flow_action_code(rec: &FlowRecord) -> u8 {
     if rec.blocked {
-        2
+        flow_primary_attribution(rec)
+            .map(|a| a.actual_action)
+            .filter(|&a| matches!(a, 2 | 3))
+            .unwrap_or(2)
     } else {
         flow_primary_attribution(rec).map_or(0, |a| a.actual_action)
     }
@@ -346,6 +350,7 @@ fn action_label_lower(action: u8) -> &'static str {
     match action {
         1 => "allow",
         2 => "drop",
+        3 => "reject",
         _ => "observe",
     }
 }
@@ -405,6 +410,7 @@ fn action_label(action: u8) -> &'static str {
     match action {
         1 => "ALLOW",
         2 => "DROP",
+        3 => "REJECT",
         _ => "OBSERVE",
     }
 }
@@ -438,6 +444,7 @@ pub(super) fn dns_activity_item(key: &str, stored: &DnsStored) -> sakamoto_produ
         rule_name: (!rec.rule_name.is_empty()).then(|| rec.rule_name.clone()),
         packets: [0, 0],
         bytes: [0, 0],
+        ct_fastpath: false,
     }
 }
 

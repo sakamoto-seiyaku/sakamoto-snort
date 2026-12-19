@@ -26,11 +26,15 @@
 #include "product_root_dns_admission.h"
 #include "product_root_dns_tcp_mark.h"
 #include "product_observation.h"
+#include "product_reject_packet.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/netfilter.h>
+#ifndef NF_REPEAT
+#define NF_REPEAT 4
+#endif
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_queue.h>
 #include <linux/netlink.h>
@@ -179,6 +183,7 @@ typedef struct
   u64 graph_packed_bytes, graph_packed_mixed_calls;
   u64 graph_verdict_batch_calls, graph_verdict_batch_messages;
   u64 ct_fastpath_promotions;
+  u64 reject_repeat_verdicts;
   u32 graph_packed_max_messages;
   u8 verdict_batch_enabled;
   u64 control_replies, control_errors, control_malformed;
@@ -1450,10 +1455,37 @@ product_root_nfqueue_prepare_completion (
         }
     }
 
-  if (capacity_bypass) lane->capacity_bypasses++;
-  if (verdict == NF_DROP)
+  if (verdict == NF_DROP
+      && completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT
+      && !capacity_bypass)
     {
-      if (completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4)
+      vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
+      product_platform_packet_facts_t platform;
+      clib_memcpy_fast (
+        &platform,
+        (const u8 *) buffer->opaque
+          + offsetof (product_root_buffer_platform_metadata_t, platform),
+        sizeof (platform));
+      u32 orig_mark = product_root_dns_original_mark (buffer);
+      if (platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
+          && (platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+              || platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)
+          && !(orig_mark & PRODUCT_ROOT_REJECT_MARK_BIT)
+          && product_reject_should_emit_for_root (
+               vlib_buffer_get_current (buffer), buffer->current_length))
+        {
+          verdict = NF_REPEAT;
+          mark = orig_mark | PRODUCT_ROOT_REJECT_MARK_BIT;
+          set_mark = 1;
+          lane->reject_repeat_verdicts++;
+        }
+    }
+
+  if (capacity_bypass) lane->capacity_bypasses++;
+  if (verdict == NF_DROP || verdict == NF_REPEAT)
+    {
+      if (completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+          || completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT)
         lane->policy_drops++;
       else
         lane->runtime_drops++;
@@ -4036,7 +4068,7 @@ product_root_lanes_cli (vlib_main_t *vm, unformat_input_t *input,
         (unsigned long long) lane->origin_remote_completions,
         (unsigned long long) lane->buffer_returns,
         (unsigned long long) lane->duplicate_completion_drops);
-      vlib_cli_output (vm, "root.verdict_io lane=%u sendto_calls=%llu sendmmsg_calls=%llu sendmmsg_requested=%llu sendmmsg_sent=%llu partial_calls=%llu windows=%llu window_messages=%llu packed_calls=%llu packed_requested=%llu packed_sent=%llu packed_bytes=%llu packed_mixed_calls=%llu packed_max_messages=%u verdict_batch_calls=%llu verdict_batch_messages=%llu ct_fastpath_promotions=%llu",
+      vlib_cli_output (vm, "root.verdict_io lane=%u sendto_calls=%llu sendmmsg_calls=%llu sendmmsg_requested=%llu sendmmsg_sent=%llu partial_calls=%llu windows=%llu window_messages=%llu packed_calls=%llu packed_requested=%llu packed_sent=%llu packed_bytes=%llu packed_mixed_calls=%llu packed_max_messages=%u verdict_batch_calls=%llu verdict_batch_messages=%llu ct_fastpath_promotions=%llu reject_repeat_verdicts=%llu",
         index, (unsigned long long) lane->graph_sendto_calls,
         (unsigned long long) lane->graph_sendmmsg_calls,
         (unsigned long long) lane->graph_sendmmsg_requested,
@@ -4052,7 +4084,8 @@ product_root_lanes_cli (vlib_main_t *vm, unformat_input_t *input,
         lane->graph_packed_max_messages,
         (unsigned long long) lane->graph_verdict_batch_calls,
         (unsigned long long) lane->graph_verdict_batch_messages,
-        (unsigned long long) lane->ct_fastpath_promotions);
+        (unsigned long long) lane->ct_fastpath_promotions,
+        (unsigned long long) lane->reject_repeat_verdicts);
       vlib_cli_output (vm, "root.control lane=%u replies=%llu errors=%llu malformed=%llu first_error=%u first_sequence=%u last_error=%u last_sequence=%u",
         index, (unsigned long long) lane->control_replies,
         (unsigned long long) lane->control_errors,

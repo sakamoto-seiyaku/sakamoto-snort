@@ -184,13 +184,33 @@ fn rule_editor_card(store: Store, app: Coordinator) -> impl IntoElement {
                 .gap_2()
                 .child(chip_button(
                     "拦截 (DROP)",
-                    move || store.form.with(|f| f.action == ACTION_DROP),
-                    move || store.form.update(|f| f.action = ACTION_DROP),
+                    move || store.form.with(|f| f.action == ACTION_DROP && !f.reject_action),
+                    move || {
+                        store.form.update(|f| {
+                            f.action = ACTION_DROP;
+                            f.reject_action = false;
+                        });
+                    },
+                ))
+                .child(chip_button(
+                    "拒绝 (REJECT)",
+                    move || store.form.with(|f| f.action == ACTION_DROP && f.reject_action),
+                    move || {
+                        store.form.update(|f| {
+                            f.action = ACTION_DROP;
+                            f.reject_action = true;
+                        });
+                    },
                 ))
                 .child(chip_button(
                     "允许 (ALLOW)",
                     move || store.form.with(|f| f.action == ACTION_ALLOW),
-                    move || store.form.update(|f| f.action = ACTION_ALLOW),
+                    move || {
+                        store.form.update(|f| {
+                            f.action = ACTION_ALLOW;
+                            f.reject_action = false;
+                        });
+                    },
                 ))
                 .child(chip_button(
                     "TCP",
@@ -315,10 +335,13 @@ fn rule_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                 .enumerate()
                 .map(|(idx, entry)| {
                     let summary = DirectRuleFields::parse(&entry.definition)
-                        .map(|f| f.summary())
+                        .map(|f| f.summary_with_reject(entry.reject_action == Some(true)))
                         .unwrap_or_else(|_| entry.definition.clone());
                     (
-                        format!("{idx}:{}:{}", entry.name, entry.definition),
+                        format!(
+                            "{idx}:{}:{}:{}:{:?}",
+                            entry.name, entry.source, entry.definition, entry.reject_action
+                        ),
                         idx,
                         entry.name.clone(),
                         entry.source.clone(),

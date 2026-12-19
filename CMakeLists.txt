@@ -338,6 +338,14 @@ target_include_directories(sakamoto_product_skimg2 PUBLIC src/product/vpp)
 target_compile_features(sakamoto_product_skimg2 PUBLIC c_std_11)
 target_compile_options(sakamoto_product_skimg2 PRIVATE -Wall -Wextra -Werror)
 
+add_executable(sakamoto-product-reject-packet-test
+  tests/host/product_reject_packet_test.c)
+target_include_directories(sakamoto-product-reject-packet-test PRIVATE ${PRODUCT_INCLUDE_DIRS})
+target_compile_features(sakamoto-product-reject-packet-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-reject-packet-test PRIVATE -Wall -Wextra -Werror -pedantic)
+target_link_libraries(sakamoto-product-reject-packet-test PRIVATE sakamoto_product_reject)
+add_test(NAME sakamoto-product-reject-packet-test COMMAND sakamoto-product-reject-packet-test)
+
 add_executable(sakamoto-product-skimg2-test
   tests/host/product_skimg2_test.c
   src/product/vpp/product_platform_caps.c

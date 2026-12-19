@@ -57,6 +57,7 @@ prefix = r"""
 #include "adapters/vpn/product_vpn_return_credit.h"
 #include "adapters/vpn/product_vpn_return_stamp.h"
 #include "adapters/vpn/product_vpn_tun_write.h"
+#include "core/reject/product_reject_packet.h"
 #include "sakamoto_product_observation.h"
 typedef uint8_t u8; typedef uint16_t u16; typedef int16_t i16; typedef uint32_t u32; typedef uint64_t u64;
 typedef double f64;
@@ -224,6 +225,7 @@ production = "\n".join(function(name) for name in (
     "tun_local_return_valid",
     "product_vpn_tun_local_return", "product_vpn_tun_local_ingress",
     "product_vpn_tun_policy_revision",
+    "tun_emit_local_reject_reply",
     "product_vpn_tun_flush_approved",
     "product_vpn_tun_complete_from_graph", "tun_totals",
     "product_vpn_tun_return_freed", "product_vpn_tun_return_freed_batch", "tun_capture_cache_drain",

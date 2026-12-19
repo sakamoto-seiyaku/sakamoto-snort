@@ -182,7 +182,7 @@ impl RuleForm {
             definition,
             scope_id: self.scope_id,
             reject_action: if self.action == ACTION_DROP {
-                self.reject_action.then_some(true)
+                Some(self.reject_action)
             } else {
                 None
             },
@@ -352,6 +352,12 @@ mod tests {
         assert_eq!(rebuilt.src_ip_lists, vec![1]);
         assert_eq!(rebuilt.dst_ip_lists, vec![2]);
         assert_eq!(rebuilt.structured_pred, entry.structured_pred);
+
+        // Switching Reject -> Drop must emit `Some(false)` so PolicyAuthority
+        // explicitly clears the previous Reject action instead of preserving it.
+        form.reject_action = false;
+        let rebuilt_drop = form.build_entry(0, Some(65537)).unwrap();
+        assert_eq!(rebuilt_drop.reject_action, Some(false));
 
         // Switching action from Drop/Reject -> Allow clears reject_action.
         form.action = ACTION_ALLOW;

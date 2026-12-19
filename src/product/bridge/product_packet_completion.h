@@ -35,8 +35,12 @@ typedef struct
 #define PRODUCT_ROOT_DNS_REDIRECT_OWNER_MASK UINT8_C (0x7f)
 #define PRODUCT_ROOT_COMPLETION_FASTPATH_PROMOTE UINT8_C (0x80)
 /* Disjoint from Android netd [20:0], Root DNS TCP [26:21], Orphan TCP [27],
- * and DNS bypass [30]. Cleared immediately by the kernel CT latch chain. */
+ * local REJECT repeat [29], and DNS bypass [30]. Cleared immediately by the
+ * kernel CT latch chain. */
 #define PRODUCT_ROOT_CT_FASTPATH_MARK_BIT UINT32_C (0x10000000)
+/* Transient skb->mark bit set with NF_REPEAT so kernel filter rejects locally
+ * with TCP RST / ICMP Admin Prohibited (and mangle skips NFQUEUE re-entry). */
+#define PRODUCT_ROOT_REJECT_MARK_BIT UINT32_C (0x20000000)
 
 enum
 {

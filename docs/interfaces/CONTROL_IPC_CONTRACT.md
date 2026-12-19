@@ -47,6 +47,7 @@ These fields are always present in successful `status` and lifecycle replies:
 | `policy_active_revision` | u64 or null, active policy revision |
 | `policy_effective_rules` | u32 or null, effective L4 rules |
 | `logical_hits`, `actual_drops` | u64 or null, native L4 match and drop record counts |
+| `ct_fastpath` | Optional object (`enabled`, `slot_mask`, `epoch`, `max_epoch`, `degraded_reason`) reporting Root `ct-fastpath` dynamic slot and epoch state ([ADR-0012](../adr/0012-datapath-root-ct-fastpath-and-local-reject.md)) |
 
 Android refreshes lifecycle state as needed and projects compact lifecycle metadata from `RuntimeService`, while the Rust control server enriches live `Running` status once through its active session slot (avoiding double VAPI queries). A Linux VPP transport failure retires the session; status clears readiness and policy counters and reports `product_core_query_failed` in `error_code` when an attached session fails its query.
 

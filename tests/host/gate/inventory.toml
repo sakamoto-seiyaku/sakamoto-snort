@@ -209,6 +209,7 @@ files = [
   { path = "tests/host/product_linux_tun_vnet_test.c", kind = "executable", entrypoint = "sakamoto-product-linux-tun-vnet-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_observation_frame_test.py", kind = "executable", entrypoint = "sakamoto-product-observation-frame-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_platform_caps_test.c", kind = "executable", entrypoint = "sakamoto-product-platform-caps-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
+  { path = "tests/host/product_reject_packet_test.c", kind = "executable", entrypoint = "sakamoto-product-reject-packet-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_root_gso_test.inc", kind = "fixture", entrypoint = "tests/host/product_root_dns_receiver_test.py", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
   { path = "tests/host/product_skimg2_test.c", kind = "executable", entrypoint = "sakamoto-product-skimg2-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_vpn_pending_slots_test.c", kind = "executable", entrypoint = "sakamoto-product-vpn-pending-slots-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
@@ -460,6 +461,7 @@ sakamoto-product-flow-slab-test = "tests/host/product_flow_slab_test.c"
 sakamoto-product-linux-tun-vnet-test = "tests/host/product_linux_tun_vnet_test.c"
 sakamoto-product-observation-frame-test = "tests/host/product_observation_frame_test.py"
 sakamoto-product-platform-caps-test = "tests/host/product_platform_caps_test.c"
+sakamoto-product-reject-packet-test = "tests/host/product_reject_packet_test.c"
 sakamoto-product-skimg2-test = "tests/host/product_skimg2_test.c"
 sakamoto-product-vpn-pending-slots-test = "tests/host/product_vpn_pending_slots_test.c"
 

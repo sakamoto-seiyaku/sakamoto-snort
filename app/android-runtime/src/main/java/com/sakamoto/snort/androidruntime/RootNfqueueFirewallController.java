@@ -18,10 +18,19 @@ final class RootNfqueueFirewallController {
     private static final String PRODUCT_ROOT_DNS_TCP_CHAIN = "SAKAMOTO_PRODUCT_S317_TCP";
     private static final String PRODUCT_ROOT_DNS_TCP_CT_CHAIN = "SAKAMOTO_PRODUCT_S317_CT";
     private static final String PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN = "SAKAMOTO_PRODUCT_CT_LATCH";
+    // Persistent REJECT/DROP chain: installed once with the hook and never flushed or rewritten
+    // by an epoch switch, so REJECT_MARK packets cannot escape while the CT chain is re-armed.
+    private static final String PRODUCT_ROOT_REJECT_LATCH_CHAIN = "SAKAMOTO_PRODUCT_REJECT";
+    private static final String PRODUCT_ROOT_REJECT_MARK = "0x20000000/0x20000000";
     private static final String PRODUCT_ROOT_CT_FASTPATH_MARK = "0x10000000/0x10000000";
-    private static final String PRODUCT_ROOT_CT_FASTPATH_CTMASK = "0x1fffff";
-    private static final int PRODUCT_ROOT_CT_FASTPATH_ALLOW_BIT = 0x00100000;
-    private static final int PRODUCT_ROOT_CT_FASTPATH_MAX_EPOCH = 0x000fffff;
+    private static final int PRODUCT_ROOT_CT_FASTPATH_HANDSHAKE_BIT = 0x10000000;
+    private static final int PRODUCT_ROOT_REJECT_SKB_BIT = 0x20000000;
+    // Android hard forbidden ct->mark bits:
+    //   0x000fffff = netd/vendor low 20 bits (never touch)
+    //   0x07e00000 = PRODUCT_ROOT_DNS_TCP_MASK
+    //   0x08000000 = PRODUCT_ROOT_ORPHAN_TCP_MARK
+    // Only the high 4 bits (0xf0000000) are eligible for dynamic ct-fastpath slot selection.
+    private static final int ANDROID_FORBIDDEN_CT_MASK = 0x0fffffff;
     private static final String PRODUCT_ROOT_DNS_TCP_TABLE = "1396985427";
     private static final String PRODUCT_ROOT_DNS_TCP_MASK = "0x7e00000";
     // Bit 27 latches owner-matched TCP flows in conntrack so orphaned kernel TCP
@@ -41,6 +50,45 @@ final class RootNfqueueFirewallController {
     private final int uid;
     private final Consumer<String> log;
     private final boolean enableForwardHook;
+    private final Object ctFastpathLock = new Object();
+    private volatile boolean ctFastpathRequested = true;
+    private volatile CtFastpathSlot activeCtFastpathSlot =
+            CtFastpathSlot.disabled(0, 0, "not_initialized");
+
+    static final class CtFastpathSlot {
+        final boolean enabled;
+        final int slotMask;
+        final int shift;
+        final int width;
+        final int epoch;
+        final int maxEpoch;
+        final int externalCtMask;
+        final int externalSkbMask;
+        final String degradedReason;
+
+        CtFastpathSlot(boolean enabled, int slotMask, int shift, int width, int epoch,
+                int maxEpoch, int externalCtMask, int externalSkbMask, String degradedReason) {
+            this.enabled = enabled;
+            this.slotMask = slotMask;
+            this.shift = shift;
+            this.width = width;
+            this.epoch = epoch;
+            this.maxEpoch = maxEpoch;
+            this.externalCtMask = externalCtMask;
+            this.externalSkbMask = externalSkbMask;
+            this.degradedReason = degradedReason == null ? "" : degradedReason;
+        }
+
+        static CtFastpathSlot disabled(int externalCtMask, int externalSkbMask, String reason) {
+            return new CtFastpathSlot(false, 0, 0, 0, 0, 0,
+                    externalCtMask, externalSkbMask, reason);
+        }
+
+        CtFastpathSlot withEpoch(int nextEpoch) {
+            return new CtFastpathSlot(enabled, slotMask, shift, width, nextEpoch, maxEpoch,
+                    externalCtMask, externalSkbMask, degradedReason);
+        }
+    }
 
     RootNfqueueFirewallController(int uid, Consumer<String> log) {
         this(uid, log, false);
@@ -50,6 +98,14 @@ final class RootNfqueueFirewallController {
         this.uid = uid;
         this.log = log;
         this.enableForwardHook = enableForwardHook;
+    }
+
+    void setCtFastpathRequested(boolean enabled) {
+        this.ctFastpathRequested = enabled;
+    }
+
+    CtFastpathSlot activeCtFastpathSlot() {
+        return activeCtFastpathSlot;
     }
 
     /** The caller must establish that cross-generation cleanup is authorized. */
@@ -67,6 +123,8 @@ final class RootNfqueueFirewallController {
         StringBuilder command = new StringBuilder("set +e; " + REQUIRE_ROOT);
         for (String tool : new String[] {"iptables", "ip6tables"}) {
             command.append(productRootDnsTcpCleanup(tool))
+                    .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
+                    .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
                     .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
                     .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
                     .append(removeChain(tool, "mangle", "OUTPUT", PRODUCT_ROOT_NFQUEUE_CHAIN))
@@ -81,11 +139,13 @@ final class RootNfqueueFirewallController {
                 + "|" + PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN
                 + "|" + LEGACY_OUTPUT_CHAIN + "|" + LEGACY_INPUT_CHAIN
                 + "|" + PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
+        String filterChains = PRODUCT_ROOT_REJECT_LATCH_CHAIN + "|"
+                + PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN;
         return command.append("failed=0; ")
                 .append(verifyAbsent("iptables -w -t mangle -S", chainPattern(mangleChains)))
                 .append(verifyAbsent("iptables -w -t nat -S", chainPattern(PRODUCT_ROOT_DNS_TCP_CHAIN)))
-                .append(verifyAbsent("iptables -w -t filter -S", chainPattern(PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN)))
-                .append(verifyAbsent("ip6tables -w -t filter -S", chainPattern(PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN)))
+                .append(verifyAbsent("iptables -w -t filter -S", chainPattern(filterChains)))
+                .append(verifyAbsent("ip6tables -w -t filter -S", chainPattern(filterChains)))
                 .append(verifyAbsent("ip6tables -w -t mangle -S",
                         chainPattern(mangleChains + "|" + PRODUCT_ROOT_DNS_TCP_CHAIN)))
                 .append(verifyAbsent("ip -6 rule show",
@@ -137,6 +197,15 @@ final class RootNfqueueFirewallController {
             log.accept("product_root_nfqueue_hook_result attempt=" + attempt + " code=" + hookResult
                     + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
             if (hookResult == 0) {
+                if (!installRejectAndCtFastpathLatch()) {
+                    log.accept("product_root_nfqueue_hook_install=latch_failed attempt=" + attempt);
+                    if (!rootCommandAvailable()) return InstallResult.AUTHORIZATION_REQUIRED;
+                    if (!productRootNfqueueResidueClean()) {
+                        return rootCommandAvailable()
+                                ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
+                    }
+                    continue;
+                }
                 log.accept("product_root_nfqueue_hook_install=installed generation=" + generation
                         + " attempt=" + attempt);
                 return InstallResult.INSTALLED;
@@ -160,68 +229,560 @@ final class RootNfqueueFirewallController {
     }
 
     /**
-     * Atomically updates the Root conntrack-mark fastpath epoch (0 = fail-closed disabled,
-     * 1..0xFFFFF = active epoch) using pure Netfilter iptables-legacy/ip6tables rules.
-     * Phase 1 revokes any prior epoch RETURN & latch rules before Phase 2 inserts new rules,
-     * keeping all NFQUEUE rules intact with zero bypass window and zero collision with netd
-     * skb->mark[20:0] or DNS/Orphan ct mark[27:21].
+     * Scans active external rules, dynamically selects a clean 2..4-bit slot in 0xf0000000
+     * (strictly avoiding Android netd 0x000fffff, DNS TCP 0x07e00000, orphan 0x08000000, and
+     * external connmark/skb-mark conflicts incl. 0x10000000/0x20000000). Installs the persistent
+     * filter SAKAMOTO_PRODUCT_REJECT (REJECT_MARK 0x20000000 REJECT/DROP, never flushed)
+     * and the epoch-switched filter SAKAMOTO_PRODUCT_CT_LATCH (ct-fastpath latch + clear). The
+     * slot starts at epoch 0 (no CT RETURN rule); the control server arms epoch 1 only after
+     * clearing stale conntrack slot bits and syncing VPP.
      */
-    boolean applyProductRootCtFastpathEpoch(int epoch) {
-        if (epoch < 0 || epoch > PRODUCT_ROOT_CT_FASTPATH_MAX_EPOCH) {
-            throw new IllegalArgumentException("Invalid CT fastpath epoch: " + epoch);
+    private boolean installRejectAndCtFastpathLatch() {
+        synchronized (ctFastpathLock) {
+            if (runRootCommandStatus(productRootLatchChainInstallCommands(), 5L) != 0) {
+                log.accept("product_root_latch_chains=failed");
+                return false;
+            }
+            CtFastpathSlot selected;
+            if (!ctFastpathRequested) {
+                selected = CtFastpathSlot.disabled(0, 0, "disabled_by_config");
+            } else {
+                String scanCmd = "set +e; " + REQUIRE_ROOT
+                        + "rc=0; "
+                        + "for t in raw mangle nat filter; do "
+                        + "iptables -w -t \"$t\" -S 2>/dev/null || rc=1; "
+                        + "done; "
+                        + "for t in raw mangle filter; do "
+                        + "ip6tables -w -t \"$t\" -S 2>/dev/null || rc=1; "
+                        + "done; "
+                        + "nat6_err=$(ip6tables -w -t nat -S 2>&1); nat6_rc=$?; "
+                        + "if [ $nat6_rc -eq 0 ]; then printf '%s\\n' \"$nat6_err\"; "
+                        + "else case \"$nat6_err\" in *'does not exist'*|*'can'\"'\"'t initialize'*|*'Table does not exist'*) ;; *) rc=1 ;; esac; fi; "
+                        + "exit $rc";
+                String iptRules = runRootCommandOutput(scanCmd, 5L);
+                String nftRules = runRootCommandOutput(
+                        "set +e; " + REQUIRE_ROOT
+                                + "if command -v nft >/dev/null 2>&1; then nft list ruleset 2>/dev/null; else exit 0; fi",
+                        3L);
+                if (iptRules == null || nftRules == null) {
+                    selected = CtFastpathSlot.disabled(0, 0, "external_rule_scan_failed");
+                } else {
+                    int[] iptMasks = parseExternalIptablesMasks(iptRules);
+                    int[] nftMasks = parseExternalNftMasks(nftRules);
+                    selected = selectAndroidCtFastpathSlot(
+                            iptMasks[0] | nftMasks[0], iptMasks[1] | nftMasks[1]);
+                }
+            }
+
+            if (selected.enabled) {
+                if (applyEpochCommandsLocked(selected.slotMask, selected.shift, selected.epoch)) {
+                    activeCtFastpathSlot = selected;
+                    log.accept(String.format(
+                            "product_root_ct_fastpath_slot=enabled slot_mask=0x%08x shift=%d width=%d epoch=%d max_epoch=%d ext_ct=0x%08x ext_skb=0x%08x",
+                            selected.slotMask, selected.shift, selected.width,
+                            selected.epoch, selected.maxEpoch,
+                            selected.externalCtMask, selected.externalSkbMask));
+                    return true;
+                }
+                selected = CtFastpathSlot.disabled(
+                        selected.externalCtMask, selected.externalSkbMask,
+                        "kernel_ct_mark_unsupported");
+            }
+
+            // Fail-closed: ct-fastpath disabled, but filter latch MUST still host REJECT +
+            // defensive 0x10000000 clear so local REJECT works even when ct-fastpath degrades.
+            boolean latchOk = applyEpochCommandsLocked(0, 0, 0);
+            activeCtFastpathSlot = selected;
+            log.accept(String.format(
+                    "product_root_ct_fastpath_slot=disabled reason=%s ext_ct=0x%08x ext_skb=0x%08x latch=%s",
+                    selected.degradedReason, selected.externalCtMask, selected.externalSkbMask,
+                    latchOk ? "ok" : "failed"));
+            return latchOk;
         }
-        if (!rootCommandAvailable()) {
-            log.accept("product_root_ct_fastpath_epoch=root_authorization_required");
-            return false;
-        }
-        StringBuilder command = new StringBuilder("set -e; " + REQUIRE_ROOT);
-        for (String tool : new String[] {"iptables", "ip6tables"}) {
-            command.append(productRootCtFastpathEpochCommands(tool, epoch));
-        }
-        boolean ok = runRootCommandStatus(command.toString(), 5L) == 0;
-        log.accept("product_root_ct_fastpath_epoch=" + epoch + " status=" + (ok ? "ok" : "failed"));
-        return ok;
     }
 
-    static String productRootCtFastpathEpochCommands(String tool, int epoch) {
+    /**
+     * Atomically updates the Root conntrack-mark fastpath epoch (0 = fail-closed suspended,
+     * 1..maxEpoch = active epoch) using the dynamically selected slot mask.
+     * Phase 1 revokes any prior epoch RETURN & CONNMARK latch rules; Phase 2 inserts the new
+     * ones. The persistent REJECT chain is never touched, and NFQUEUE rules stay intact, so a
+     * switch can only fall back to NFQUEUE (never leak a REJECT_MARK packet or an old epoch).
+     */
+    boolean applyProductRootCtFastpathEpoch(int epoch) {
+        synchronized (ctFastpathLock) {
+            CtFastpathSlot slot = activeCtFastpathSlot;
+            if (epoch < 0 || (epoch > 0 && (!slot.enabled || epoch > slot.maxEpoch))) {
+                log.accept("product_root_ct_fastpath_epoch=invalid epoch=" + epoch
+                        + " enabled=" + slot.enabled + " max_epoch=" + slot.maxEpoch);
+                return false;
+            }
+            if (!rootCommandAvailable()) {
+                log.accept("product_root_ct_fastpath_epoch=root_authorization_required");
+                return false;
+            }
+            boolean ok = applyEpochCommandsLocked(slot.slotMask, slot.shift, epoch);
+            if (ok && slot.enabled) {
+                activeCtFastpathSlot = slot.withEpoch(epoch);
+            }
+            log.accept(String.format(
+                    "product_root_ct_fastpath_epoch=%d slot_mask=0x%08x status=%s",
+                    epoch, slot.slotMask, ok ? "ok" : "failed"));
+            return ok;
+        }
+    }
+
+    private boolean applyEpochCommandsLocked(int slotMask, int shift, int epoch) {
+        String v4Cmd = "set -e; " + REQUIRE_ROOT
+                + productRootCtFastpathEpochCommands("iptables", slotMask, shift, epoch);
+        String v6Cmd = "set -e; " + REQUIRE_ROOT
+                + productRootCtFastpathEpochCommands("ip6tables", slotMask, shift, epoch);
+        if (epoch <= 0) {
+            // Best-effort full dual-stack revoke: never let an IPv4 failure skip IPv6 revoke.
+            boolean v4Ok = runRootCommandStatus(v4Cmd, 5L) == 0;
+            boolean v6Ok = runRootCommandStatus(v6Cmd, 5L) == 0;
+            return v4Ok && v6Ok;
+        }
+        if (runRootCommandStatus(v4Cmd, 5L) != 0) {
+            return false;
+        }
+        if (runRootCommandStatus(v6Cmd, 5L) != 0) {
+            // Roll back IPv4 so half-armed fastpath rules cannot remain active.
+            String v4Rollback = "set -e; " + REQUIRE_ROOT
+                    + productRootCtFastpathEpochCommands("iptables", slotMask, shift, 0);
+            runRootCommandStatus(v4Rollback, 5L);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * One-shot (per hook install) creation of the persistent filter chains and their jumps:
+     * {@code INPUT/OUTPUT -> REJECT_LATCH -> CT_LATCH}. REJECT_LATCH holds only
+     * REJECT_MARK rules; CT_LATCH holds the per-epoch CONNMARK rule plus a permanent final
+     * rule clearing the transient 0x10000000 handshake bit.
+     */
+    private static String productRootLatchChainInstallCommands() {
+        StringBuilder command = new StringBuilder("set -e; " + REQUIRE_ROOT);
+        for (String tool : new String[] {"iptables", "ip6tables"}) {
+            command.append(productRootLatchChainInstallCommands(tool));
+        }
+        return command.toString();
+    }
+
+    static String productRootLatchChainInstallCommands(String tool) {
+        StringBuilder c = new StringBuilder();
+        String filter = tool + " -w -t filter ";
+        String reject = PRODUCT_ROOT_REJECT_LATCH_CHAIN;
+        String latch = PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN;
+        String icmpReject = "ip6tables".equals(tool)
+                ? "icmp6-adm-prohibited" : "icmp-admin-prohibited";
+        c.append(filter).append("-N ").append(reject).append(" >/dev/null 2>&1 || true; ");
+        c.append(filter).append("-N ").append(latch).append(" >/dev/null 2>&1 || true; ");
+        c.append(filter).append("-F ").append(reject).append("; ");
+        c.append(filter).append("-F ").append(latch).append("; ");
+        // Local REJECT rules (persistent): clear orphan bit on the rejected flow, emit TCP RST or
+        // ICMP Admin Prohibited if xt_REJECT is available, and ALWAYS fall back to DROP.
+        c.append(filter).append("-A ").append(reject)
+                .append(" -m mark --mark ").append(PRODUCT_ROOT_REJECT_MARK)
+                .append(" -m connmark --mark ").append(PRODUCT_ROOT_ORPHAN_TCP_MARK)
+                .append(" -j CONNMARK --set-xmark 0x0/0x8000000; ");
+        // Android enables net.ipv4.fwmark_reflect, so the RST / ICMP error that xt_REJECT
+        // generates inherits 0x20000000 and re-traverses this chain. xt_REJECT never replies to
+        // an RST or ICMP error and returns NF_DROP, which would swallow the reply: accept the
+        // generated replies first, and drop the accept again if the matching REJECT is missing.
+        String rstAccept = " -p tcp --tcp-flags RST RST -m mark --mark "
+                + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT";
+        String icmpAccept = "ip6tables".equals(tool)
+                ? " -p ipv6-icmp -m icmp6 --icmpv6-type 1 -m mark --mark "
+                        + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT"
+                : " -p icmp -m icmp --icmp-type 3 -m mark --mark "
+                        + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT";
+        c.append("(").append(filter).append("-A ").append(reject).append(rstAccept)
+                .append(" >/dev/null 2>&1 && ").append(filter).append("-A ").append(reject)
+                .append(" -m mark --mark ").append(PRODUCT_ROOT_REJECT_MARK)
+                .append(" -p tcp -j REJECT --reject-with tcp-reset >/dev/null 2>&1")
+                .append(" || ").append(filter).append("-D ").append(reject).append(rstAccept)
+                .append(" >/dev/null 2>&1 || true); ");
+        c.append("(").append(filter).append("-A ").append(reject).append(icmpAccept)
+                .append(" >/dev/null 2>&1 && ").append(filter).append("-A ").append(reject)
+                .append(" -m mark --mark ").append(PRODUCT_ROOT_REJECT_MARK)
+                .append(" -j REJECT --reject-with ").append(icmpReject)
+                .append(" >/dev/null 2>&1")
+                .append(" || ").append(filter).append("-D ").append(reject).append(icmpAccept)
+                .append(" >/dev/null 2>&1 || true); ");
+        c.append(filter).append("-A ").append(reject)
+                .append(" -m mark --mark ").append(PRODUCT_ROOT_REJECT_MARK)
+                .append(" -j DROP; ");
+        // Permanent final rule of the CT chain: always clear transient handshake bit 0x10000000
+        // before the packet leaves the filter hook.
+        c.append(filter).append("-A ").append(latch).append(" -m mark --mark ")
+                .append(PRODUCT_ROOT_CT_FASTPATH_MARK)
+                .append(" -j MARK --set-xmark 0x0/0x10000000; ");
+        // Jumps: REJECT chain first (terminal for REJECT_MARK packets), CT chain second.
+        for (String hook : new String[] {"INPUT", "OUTPUT"}) {
+            c.append(filter).append("-C ").append(hook).append(" -j ").append(latch)
+                    .append(" >/dev/null 2>&1 || ")
+                    .append(filter).append("-I ").append(hook).append(" 1 -j ").append(latch)
+                    .append("; ");
+            c.append(filter).append("-C ").append(hook).append(" -j ").append(reject)
+                    .append(" >/dev/null 2>&1 || ")
+                    .append(filter).append("-I ").append(hook).append(" 1 -j ").append(reject)
+                    .append("; ");
+        }
+        return c.toString();
+    }
+
+    /**
+     * Epoch switch commands: touch ONLY the CT chain CONNMARK latch rule and the mangle RETURN
+     * rules. Never modifies {@code SAKAMOTO_PRODUCT_REJECT}. {@code epoch == 0} installs
+     * no CT rule at all (revoke only).
+     */
+    static String productRootCtFastpathEpochCommands(String tool, int slotMask, int shift, int epoch) {
         StringBuilder c = new StringBuilder();
         String mangle = tool + " -w -t mangle ";
         String filter = tool + " -w -t filter ";
-        String ctMask = PRODUCT_ROOT_CT_FASTPATH_CTMASK;
         String latch = PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN;
-        // Phase 1 (fail-closed revoke): flush latch and remove prior epoch RETURN rules first.
-        c.append(filter).append("-F ").append(latch).append(" >/dev/null 2>&1 || true; ");
+        // Phase 1 (fail-closed revoke): best-effort revoke across all 3 chains (filter latch,
+        // mangle INPUT, mangle OUTPUT) so a failure on one chain never skips revoking the
+        // remaining RETURN bypass rules; propagate any `-S` or `-D` failure before epoch>0 arming.
+        c.append("set -f; rc=0; ")
+                .append("if specs=$(").append(filter).append("-S ").append(latch).append("); then ")
+                .append("printf '%s\\n' \"$specs\" | { drc=0; while IFS= read -r spec; do case \"$spec\" in ")
+                .append("*\\ -j\\ CONNMARK\\ *) ")
+                .append("set -- $spec; shift; ").append(filter).append("-D \"$@\" || drc=1;; ")
+                .append("esac; done; exit \"$drc\"; } || rc=1; else rc=1; fi; ");
         for (String chain : new String[] {PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, PRODUCT_ROOT_NFQUEUE_CHAIN}) {
-            c.append(mangle).append("-S ").append(chain).append(" 2>/dev/null | ")
-                    .append("while IFS= read -r spec; do case \"$spec\" in ")
-                    .append("*-m\\ connmark\\ --mark\\ */").append(ctMask).append("\\ -j\\ RETURN*) ")
-                    .append("set -- $spec; shift; ").append(mangle).append("-D \"$@\" || exit 1;; ")
-                    .append("esac; done; ");
+            c.append("if specs=$(").append(mangle).append("-S ").append(chain).append("); then ")
+                    .append("printf '%s\\n' \"$specs\" | { drc=0; while IFS= read -r spec; do case \"$spec\" in ")
+                    .append("*-m\\ connmark\\ --mark\\ *\\ -j\\ RETURN*) ")
+                    .append("set -- $spec; shift; ").append(mangle).append("-D \"$@\" || drc=1;; ")
+                    .append("esac; done; exit \"$drc\"; } || rc=1; else rc=1; fi; ");
         }
-        if (epoch > 0) {
-            String ctVal = String.format("0x%x", PRODUCT_ROOT_CT_FASTPATH_ALLOW_BIT | epoch);
-            c.append(filter).append("-N ").append(latch).append(" >/dev/null 2>&1 || true; ");
-            c.append(filter).append("-C INPUT -j ").append(latch).append(" >/dev/null 2>&1 || ")
-                    .append(filter).append("-I INPUT 1 -j ").append(latch).append("; ");
-            c.append(filter).append("-C OUTPUT -j ").append(latch).append(" >/dev/null 2>&1 || ")
-                    .append(filter).append("-I OUTPUT 1 -j ").append(latch).append("; ");
-            c.append(filter).append("-A ").append(latch).append(" -m mark --mark ")
+        c.append("[ \"$rc\" -eq 0 ] || exit \"$rc\"; ");
+        if (slotMask != 0 && epoch > 0) {
+            String ctMask = String.format("0x%08x", slotMask);
+            String ctVal = String.format("0x%08x", epoch << shift);
+            // CONNMARK latch inserted ahead of the permanent handshake-clear rule.
+            c.append(filter).append("-I ").append(latch).append(" 1 -m mark --mark ")
                     .append(PRODUCT_ROOT_CT_FASTPATH_MARK).append(" -j CONNMARK --set-xmark ")
                     .append(ctVal).append("/").append(ctMask).append("; ");
-            c.append(filter).append("-A ").append(latch).append(" -m mark --mark ")
-                    .append(PRODUCT_ROOT_CT_FASTPATH_MARK).append(" -j MARK --set-xmark 0x0/0x10000000; ");
-            // Insert after DNS rules in OUTPUT (pos 6: 1 restore + 4 DNS rules) and at pos 1 in INPUT.
+            // Insert after pos 1..2 in INPUT (REJECT ACCEPT + lo RST RETURN) and after pos 1..6
+            // in OUTPUT (REJECT ACCEPT + DNS restore + 4 DNS rules).
             String udpRule = " -p udp ! --sport 53 ! --dport 53 -m conntrack --ctstate ESTABLISHED"
                     + " -m connmark --mark " + ctVal + "/" + ctMask + " -j RETURN";
             String tcpRule = " -p tcp ! --sport 53 ! --dport 53 -m tcp --tcp-flags SYN,FIN,RST NONE"
                     + " -m conntrack --ctstate ESTABLISHED -m connmark --mark "
                     + ctVal + "/" + ctMask + " -j RETURN";
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 1").append(udpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 1").append(tcpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 6").append(udpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 6").append(tcpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 3").append(udpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 3").append(tcpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 7").append(udpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 7").append(tcpRule).append("; ");
         }
         return c.toString();
+    }
+
+    static CtFastpathSlot selectAndroidCtFastpathSlot(int externalCtMask, int externalSkbMask) {
+        // Both transient skb->mark bits owned by Sakamoto (handshake latch 0x10000000 and local
+        // REJECT handoff 0x20000000) must be untouched by external rules.
+        if ((externalSkbMask
+                & (PRODUCT_ROOT_CT_FASTPATH_HANDSHAKE_BIT | PRODUCT_ROOT_REJECT_SKB_BIT)) != 0) {
+            return CtFastpathSlot.disabled(
+                    externalCtMask, externalSkbMask, "external_skb_mark_conflict");
+        }
+        int available = ~(ANDROID_FORBIDDEN_CT_MASK | externalCtMask);
+        if ((available & 0xf0000000) == 0xf0000000) {
+            return new CtFastpathSlot(true, 0xf0000000, 28, 4, 0, 15,
+                    externalCtMask, externalSkbMask, "");
+        }
+        int bestWidth = 0;
+        int bestShift = 0;
+        int runLen = 0;
+        for (int bit = 31; bit >= 28; bit--) {
+            if (((available >>> bit) & 1) == 1) {
+                runLen++;
+                int capped = Math.min(runLen, 4);
+                if (capped > bestWidth) {
+                    bestWidth = capped;
+                    bestShift = bit;
+                }
+            } else {
+                runLen = 0;
+            }
+        }
+        if (bestWidth < 2) {
+            return CtFastpathSlot.disabled(
+                    externalCtMask, externalSkbMask, "insufficient_ct_mark_bits");
+        }
+        int mask = ((1 << bestWidth) - 1) << bestShift;
+        int maxEpoch = (1 << bestWidth) - 1;
+        return new CtFastpathSlot(true, mask, bestShift, bestWidth, 0, maxEpoch,
+                externalCtMask, externalSkbMask, "");
+    }
+
+    private static Integer parseU32Nullable(String token) {
+        if (token == null || token.isEmpty()) return null;
+        try {
+            if (token.startsWith("0x") || token.startsWith("0X")) {
+                return (int) (Long.parseLong(token.substring(2), 16) & 0xffffffffL);
+            }
+            return (int) (Long.parseLong(token, 10) & 0xffffffffL);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static int parseU32OrAll(String token) {
+        Integer parsed = parseU32Nullable(token);
+        return parsed != null ? parsed : 0xffffffff;
+    }
+
+    static int[] parseExternalIptablesMasks(String text) {
+        int ctMask = 0;
+        int skbMask = 0;
+        if (text == null || text.isEmpty()) {
+            return new int[] {0, 0};
+        }
+        for (String rawLine : text.split("\n")) {
+            String line = rawLine.trim();
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("*")
+                    || line.startsWith(":") || line.startsWith("COMMIT")) {
+                continue;
+            }
+            String[] toks = line.split("\\s+");
+            if (toks.length < 2) {
+                continue;
+            }
+            if (("-A".equals(toks[0]) || "-I".equals(toks[0]) || "-N".equals(toks[0]))
+                    && toks[1].startsWith("SAKAMOTO_")) {
+                continue;
+            }
+            boolean jumpsToSakamoto = false;
+            for (int k = 0; k + 1 < toks.length; k++) {
+                if (("-j".equals(toks[k]) || "-g".equals(toks[k]))
+                        && toks[k + 1].startsWith("SAKAMOTO_")) {
+                    jumpsToSakamoto = true;
+                    break;
+                }
+            }
+            if (jumpsToSakamoto) {
+                continue;
+            }
+            // Narrow AOSP netd exemptions (documented in ADR-0012):
+            // 1. routectrl_mangle_INPUT executes strictly after SAKAMOTO_PRODUCT_NFQ_IN.
+            // 2. Exact read-only AOSP dead-socket sentinel `-A bw_raw_PREROUTING -m mark --mark 0xdeadc1a7 -j DROP`.
+            String chain = "-A".equals(toks[0]) ? toks[1] : "";
+            boolean isAospBwDeadDrop = "bw_raw_PREROUTING".equals(chain)
+                    && toks.length == 8
+                    && "-m".equals(toks[2]) && "mark".equals(toks[3])
+                    && "--mark".equals(toks[4]) && "0xdeadc1a7".equalsIgnoreCase(toks[5])
+                    && "-j".equals(toks[6]) && "DROP".equals(toks[7]);
+            if (isAospBwDeadDrop) {
+                continue;
+            }
+            boolean skipSkbOnChain = "routectrl_mangle_INPUT".equals(chain);
+            int mode = 0; // 0=none, 1=ct, 2=skb
+            int i = 0;
+            while (i < toks.length) {
+                String t = toks[i];
+                if ("-m".equals(t) && i + 1 < toks.length) {
+                    String mod = toks[i + 1];
+                    mode = "connmark".equals(mod) ? 1 : ("mark".equals(mod) ? 2 : 0);
+                    i += 2;
+                    continue;
+                }
+                if ("-j".equals(t) && i + 1 < toks.length) {
+                    String tgt = toks[i + 1];
+                    mode = "CONNMARK".equals(tgt) ? 1 : ("MARK".equals(tgt) ? 2 : 0);
+                    i += 2;
+                    continue;
+                }
+                if (mode != 0) {
+                    int addMask = 0;
+                    boolean matched = false;
+                    if ("--mark".equals(t) || "--set-xmark".equals(t) || "--set-mark".equals(t)) {
+                        matched = true;
+                        if (i + 1 < toks.length) {
+                            String arg = toks[i + 1];
+                            int slash = arg.indexOf('/');
+                            if (slash >= 0) {
+                                Integer v = parseU32Nullable(arg.substring(0, slash));
+                                Integer m = parseU32Nullable(arg.substring(slash + 1));
+                                addMask = (v != null && m != null) ? (v | m) : 0xffffffff;
+                            } else {
+                                addMask = 0xffffffff;
+                            }
+                            i += 2;
+                        } else {
+                            addMask = 0xffffffff;
+                            i++;
+                        }
+                    } else if ("--and-mark".equals(t)) {
+                        matched = true;
+                        Integer parsed = (i + 1 < toks.length) ? parseU32Nullable(toks[i + 1]) : null;
+                        addMask = parsed != null ? ~parsed : 0xffffffff;
+                        i += (i + 1 < toks.length) ? 2 : 1;
+                    } else if ("--or-mark".equals(t) || "--xor-mark".equals(t)) {
+                        matched = true;
+                        addMask = (i + 1 < toks.length) ? parseU32OrAll(toks[i + 1]) : 0xffffffff;
+                        i += (i + 1 < toks.length) ? 2 : 1;
+                    } else if ("--save-mark".equals(t) || "--restore-mark".equals(t)) {
+                        int ctM = 0xffffffff;
+                        int nfM = 0xffffffff;
+                        int j = i + 1;
+                        while (j < toks.length) {
+                            if ("--mask".equals(toks[j]) && j + 1 < toks.length) {
+                                int both = parseU32OrAll(toks[j + 1]);
+                                ctM = both;
+                                nfM = both;
+                                j += 2;
+                            } else if ("--ctmask".equals(toks[j]) && j + 1 < toks.length) {
+                                ctM = parseU32OrAll(toks[j + 1]);
+                                j += 2;
+                            } else if ("--nfmask".equals(toks[j]) && j + 1 < toks.length) {
+                                nfM = parseU32OrAll(toks[j + 1]);
+                                j += 2;
+                            } else if (toks[j].startsWith("-")) {
+                                break;
+                            } else {
+                                j++;
+                            }
+                        }
+                        if (mode == 1) {
+                            ctMask |= ctM;
+                            if (!skipSkbOnChain) {
+                                skbMask |= nfM;
+                            }
+                        }
+                        i++;
+                        continue;
+                    }
+                    if (matched) {
+                        if (mode == 1) {
+                            ctMask |= addMask;
+                        } else if (!skipSkbOnChain) {
+                            skbMask |= addMask;
+                        }
+                        continue;
+                    }
+                }
+                i++;
+            }
+        }
+        return new int[] {ctMask, skbMask};
+    }
+
+    static int[] parseExternalNftMasks(String text) {
+        int ctMask = 0;
+        int skbMask = 0;
+        if (text == null || text.isEmpty()) {
+            return new int[] {0, 0};
+        }
+        int depth = 0;
+        int skipDepth = -1;
+        for (String rawLine : text.split("\n")) {
+            String line = rawLine.trim();
+            int opens = 0;
+            int closes = 0;
+            for (int k = 0; k < line.length(); k++) {
+                char ch = line.charAt(k);
+                if (ch == '{') opens++;
+                else if (ch == '}') closes++;
+            }
+            if (skipDepth < 0 && line.startsWith("table ")) {
+                String[] parts = line.split("\\s+");
+                if (parts.length >= 3 && (parts[2].equals("sakamoto") || parts[2].startsWith("sakamoto_"))) {
+                    skipDepth = depth;
+                }
+            }
+            if (skipDepth < 0 && !line.isEmpty() && !line.startsWith("#")) {
+                String[] toks = line.split("\\s+");
+                int i = 0;
+                while (i + 1 < toks.length) {
+                    if ("ct".equals(toks[i]) && "mark".equals(toks[i + 1])) {
+                        int[] res = extractNftMask("ct", toks, i + 2);
+                        ctMask |= res[0];
+                        i += 2 + res[1];
+                        continue;
+                    } else if ("meta".equals(toks[i]) && "mark".equals(toks[i + 1])) {
+                        int[] res = extractNftMask("meta", toks, i + 2);
+                        skbMask |= res[0];
+                        i += 2 + res[1];
+                        continue;
+                    }
+                    i++;
+                }
+            }
+            depth += opens - closes;
+            if (skipDepth >= 0 && depth <= skipDepth && closes > 0) {
+                skipDepth = -1;
+            }
+        }
+        return new int[] {ctMask, skbMask};
+    }
+
+    private static int[] extractNftMask(String lhsKind, String[] toks, int start) {
+        if (start >= toks.length) return new int[] {0xffffffff, 0};
+        if ("&".equals(toks[start]) && start + 1 < toks.length) {
+            return new int[] {parseU32OrAll(toks[start + 1]), 2};
+        }
+        int slash = toks[start].indexOf('/');
+        if (slash > 0 && slash + 1 < toks[start].length()) {
+            String rhs = toks[start].substring(slash + 1);
+            int mask;
+            if (rhs.startsWith("0x") || rhs.startsWith("0X")) {
+                mask = parseU32OrAll(rhs);
+            } else {
+                try {
+                    int plen = Integer.parseInt(rhs);
+                    if (plen <= 0) mask = 0;
+                    else if (plen >= 32) mask = 0xffffffff;
+                    else mask = 0xffffffff << (32 - plen);
+                } catch (NumberFormatException ignored) {
+                    mask = 0xffffffff;
+                }
+            }
+            return new int[] {mask, 1};
+        }
+        if ("set".equals(toks[start])) {
+            // Only same-register masked RMW preserves untouched bits; cross-register
+            // assignments clobber the full LHS register and must leave the RHS tokens
+            // unconsumed so the outer loop also scans the RHS register.
+            if (!(start + 2 < toks.length
+                    && lhsKind.equals(toks[start + 1])
+                    && "mark".equals(toks[start + 2]))) {
+                return new int[] {0xffffffff, 1};
+            }
+            int idx = start + 3;
+            int mask = 0;
+            boolean foundMasked = false;
+            while (idx < toks.length) {
+                if ("&".equals(toks[idx]) && idx + 1 < toks.length) {
+                    Integer parsed = parseU32Nullable(toks[idx + 1]);
+                    if (parsed == null) {
+                        return new int[] {0xffffffff, idx + 1 - start};
+                    }
+                    mask |= ~parsed;
+                    foundMasked = true;
+                    idx += 2;
+                } else if (("|".equals(toks[idx]) || "^".equals(toks[idx]))
+                        && idx + 1 < toks.length) {
+                    Integer parsed = parseU32Nullable(toks[idx + 1]);
+                    if (parsed == null) {
+                        return new int[] {0xffffffff, idx + 1 - start};
+                    }
+                    mask |= parsed;
+                    foundMasked = true;
+                    idx += 2;
+                } else {
+                    break;
+                }
+            }
+            if (foundMasked) {
+                return new int[] {mask, idx - start};
+            }
+            return new int[] {0xffffffff, 1};
+        }
+        return new int[] {0xffffffff, 0};
     }
 
     private static String productRootDnsTcpCleanup(String tool) {
@@ -261,6 +822,9 @@ final class RootNfqueueFirewallController {
                     .append("'^local (default|::/0) dev lo .*metric 15353' >/dev/null; ");
         }
         commands.append(tool).append(" -w -t ").append(table).append(" -N ").append(chain).append("; ");
+        String rejectReturn = " -m mark --mark " + PRODUCT_ROOT_REJECT_MARK + " -j RETURN";
+        commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(chain).append(rejectReturn).append("; ");
+        commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(chain).append(rejectReturn).append("; ");
         String bypass = " -m mark --mark 0x40000000/0x40000000 -j RETURN";
         commands.append(tool).append(" -w -t ").append(table).append(" -A ").append(chain).append(bypass).append("; ");
         commands.append(tool).append(" -w -t ").append(table).append(" -C ").append(chain).append(bypass).append("; ");
@@ -318,6 +882,17 @@ final class RootNfqueueFirewallController {
             String inputChain, String uid, String range, int ownerCount) {
         StringBuilder commands = new StringBuilder(tool + " -w -t mangle -N "
                 + outputChain + "; " + tool + " -w -t mangle -N " + inputChain + "; ");
+        // Top of mangle INPUT & OUTPUT: accept REJECT-marked packets directly out of mangle
+        // so NF_REPEAT never loops into NFQUEUE and Android routectrl_mangle_INPUT cannot wipe
+        // bit 29 before filter pos 1 (SAKAMOTO_PRODUCT_REJECT) executes REJECT/DROP.
+        String rejectAccept = " -m mark --mark " + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT";
+        commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(rejectAccept).append("; ");
+        commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(rejectAccept).append("; ");
+        commands.append(tool).append(" -w -t mangle -A ").append(inputChain).append(rejectAccept).append("; ");
+        commands.append(tool).append(" -w -t mangle -C ").append(inputChain).append(rejectAccept).append("; ");
+        String loRstReturn = " -i lo -p tcp --tcp-flags RST RST -j RETURN";
+        commands.append(tool).append(" -w -t mangle -A ").append(inputChain).append(loRstReturn).append("; ");
+        commands.append(tool).append(" -w -t mangle -C ").append(inputChain).append(loRstReturn).append("; ");
         // These inert owner maps are installed and ACKed with the existing
         // generation-scoped NFQ hook. Only VPP's effective DNS configuration
         // and a prepared owner listener may issue a SYN redirect operation.
@@ -483,6 +1058,74 @@ final class RootNfqueueFirewallController {
             }
             Log.w(TAG, "root command failed", error);
             return ROOT_COMMAND_UNAVAILABLE;
+        }
+    }
+
+    static String runRootCommandOutput(String command, long timeoutSeconds) {
+        final int maxBytes = 262144;
+        Process process = null;
+        Thread reader = null;
+        try {
+            java.io.File devNull = new java.io.File("/dev/null");
+            process = rootShell(command)
+                    .redirectError(ProcessBuilder.Redirect.to(devNull))
+                    .start();
+            try {
+                process.getOutputStream().close();
+            } catch (java.io.IOException ignored) {
+            }
+            final InputStream input = process.getInputStream();
+            final ByteArrayOutputStream output = new ByteArrayOutputStream();
+            final java.util.concurrent.atomic.AtomicBoolean truncated =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicBoolean readFailed =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            reader = new Thread(() -> {
+                byte[] buffer = new byte[4096];
+                try (InputStream stream = input) {
+                    int count;
+                    while ((count = stream.read(buffer)) >= 0) {
+                        if (count == 0) continue;
+                        if (output.size() + count > maxBytes) {
+                            truncated.set(true);
+                            // Keep draining until process ends or is destroyed so it never blocks.
+                            continue;
+                        }
+                        output.write(buffer, 0, count);
+                    }
+                } catch (java.io.IOException ignored) {
+                    readFailed.set(true);
+                }
+            }, "sakamoto-root-stdout");
+            reader.setDaemon(true);
+            reader.start();
+            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                reader.join(500L);
+                return null;
+            }
+            reader.join(1000L);
+            if (reader.isAlive() || truncated.get() || readFailed.get()) {
+                return null;
+            }
+            return process.exitValue() == 0
+                    ? output.toString(StandardCharsets.UTF_8.name()) : null;
+        } catch (Exception error) {
+            if (error instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (process != null) {
+                process.destroyForcibly();
+            }
+            if (reader != null) {
+                try {
+                    reader.join(500L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            Log.w(TAG, "root command output failed", error);
+            return null;
         }
     }
 

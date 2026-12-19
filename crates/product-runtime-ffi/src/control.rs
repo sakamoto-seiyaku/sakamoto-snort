@@ -1,5 +1,6 @@
 use super::active_session::ActiveSessionSlot;
 use super::handle::{ProductCoreHandle, socket_path};
+use product_core::control::ct_fastpath::CtFastpathCoordinator;
 use product_core::{
     ErrorCode, PolicyAuthority, ProductBytes, ProductCore, RequestDispatcher, Status, ipc,
 };
@@ -25,9 +26,12 @@ type ControlCall = unsafe extern "C" fn(
 );
 
 pub struct ProductControlServer {
+    owner: *mut std::ffi::c_void,
+    call: ControlCall,
     server: ipc::transport::unix::ControlServer,
     slot: Arc<ActiveSessionSlot<ProductCore>>,
     policy: Arc<Mutex<PolicyAuthority>>,
+    ct_fastpath: Arc<Mutex<Option<CtFastpathCoordinator>>>,
 }
 
 struct ForeignControl {
@@ -35,6 +39,7 @@ struct ForeignControl {
     call: ControlCall,
     slot: Arc<ActiveSessionSlot<ProductCore>>,
     policy: Arc<Mutex<PolicyAuthority>>,
+    ct_fastpath: Arc<Mutex<Option<CtFastpathCoordinator>>>,
 }
 
 // The host guarantees concurrent callback safety. The host owns the context
@@ -90,11 +95,23 @@ fn clear_android_status_core_fields(status: &mut ipc::ControlRuntimeStatus) {
 fn enrich_android_status_with_slot(
     status: &mut ipc::ControlRuntimeStatus,
     slot: &Arc<ActiveSessionSlot<ProductCore>>,
+    ct_fastpath: &Arc<Mutex<Option<CtFastpathCoordinator>>>,
 ) {
     use ipc::RuntimeState;
     use product_core::control::update_core_status;
     if status.state != RuntimeState::Running || status.generation == 0 {
         return;
+    }
+    match ct_fastpath.lock() {
+        Ok(guard) => {
+            status.ct_fastpath = guard.as_ref().map(CtFastpathCoordinator::status);
+        }
+        Err(_) => {
+            status.ct_fastpath = None;
+            status.error_code = Some("internal_error".into());
+            status.error_message = Some("ct-fastpath coordinator lock poisoned".into());
+            return;
+        }
     }
     let lease = slot.acquire();
     if lease.generation() != Some(status.generation) {
@@ -124,10 +141,50 @@ fn enrich_android_status_with_slot(
     drop(lease);
 }
 
+/// Kernel `ct-fastpath` epoch callback into the Android host (`IPC_SET_CT_FASTPATH_EPOCH`),
+/// handled directly by `RuntimeService.dispatchControl` without the lifecycle queue.
+fn android_epoch_callback(
+    owner: *mut std::ffi::c_void,
+    call: ControlCall,
+) -> impl FnMut(u32) -> Result<(), String> {
+    move |epoch: u32| -> Result<(), String> {
+        use ipc::ControlResponse;
+        unsafe extern "C" fn receive_epoch(out: *mut std::ffi::c_void, bytes: ProductBytes) {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let out =
+                    unsafe { &mut *out.cast::<Option<ipc::ControlResponse>>() };
+                *out = unsafe { control_bytes(bytes) }
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok());
+            }));
+        }
+        let mut reply: Option<ControlResponse> = None;
+        unsafe {
+            call(
+                owner,
+                6u32,
+                epoch,
+                ProductBytes {
+                    data: std::ptr::null(),
+                    length: 0,
+                },
+                receive_epoch,
+                (&mut reply as *mut Option<ControlResponse>).cast(),
+            );
+        }
+        match reply {
+            Some(ControlResponse::Ok { .. }) => Ok(()),
+            Some(ControlResponse::Error { error }) => {
+                Err(format!("{}: {}", error.code, error.message))
+            }
+            None => Err("android ct-fastpath epoch callback failed".into()),
+        }
+    }
+}
+
 impl RequestDispatcher for &ForeignControl {
     fn dispatch(&mut self, request: ipc::ControlRequest) -> product_core::control::ControlResult {
         use ipc::{ControlError, ControlRequest, ControlResponse, RuntimeProfile};
-        use product_core::control::dispatch_management;
+        use product_core::control::{dispatch_management, dispatch_management_with_ct_fastpath};
         let (action, profile) = match &request {
             ControlRequest::Status => (1u32, 0u32),
             ControlRequest::Start(params) => {
@@ -156,6 +213,9 @@ impl RequestDispatcher for &ForeignControl {
                 let mut policy = self.policy.lock().map_err(|_| {
                     ControlError::new("internal_error", "Policy authority lock poisoned")
                 })?;
+                let mut ct_guard = self.ct_fastpath.lock().map_err(|_| {
+                    ControlError::new("internal_error", "CT fastpath coordinator lock poisoned")
+                })?;
                 return match lease.core() {
                     Some(core) => {
                         let mut guard = core.lock().map_err(|_| {
@@ -164,7 +224,16 @@ impl RequestDispatcher for &ForeignControl {
                                 "Product Core session lock poisoned",
                             )
                         })?;
-                        dispatch_management(request, Some(&mut guard), &mut policy, &store)
+                        let mut apply_android_epoch = android_epoch_callback(self.owner, self.call);
+                        let apply_android_epoch_dyn: &mut dyn FnMut(u32) -> Result<(), String> =
+                            &mut apply_android_epoch;
+                        dispatch_management_with_ct_fastpath(
+                            request,
+                            Some(&mut guard),
+                            &mut policy,
+                            &store,
+                            ct_guard.as_mut().map(|coord| (coord, apply_android_epoch_dyn)),
+                        )
                     }
                     None => dispatch_management(request, None, &mut policy, &store),
                 };
@@ -216,7 +285,7 @@ impl RequestDispatcher for &ForeignControl {
             }
             return match reply {
                 Some(DecodedAndroidReply::Status(mut status)) => {
-                    enrich_android_status_with_slot(&mut status, &self.slot);
+                    enrich_android_status_with_slot(&mut status, &self.slot, &self.ct_fastpath);
                     product_core::control::status_value(status)
                 }
                 Some(DecodedAndroidReply::Raw(result)) => Ok(result),
@@ -280,11 +349,13 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
             }
         };
         let slot = ActiveSessionSlot::new(store_path);
+        let ct_fastpath = Arc::new(Mutex::new(None));
         let foreign = ForeignControl {
             owner,
             call,
             slot: Arc::clone(&slot),
             policy: Arc::clone(&policy),
+            ct_fastpath: Arc::clone(&ct_fastpath),
         };
         match ipc::transport::unix::ControlServer::bind(
             Path::new(&path),
@@ -293,9 +364,12 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
             move |request| (&foreign).dispatch(request),
         ) {
             Ok(server) => Some(Box::into_raw(Box::new(ProductControlServer {
+                owner,
+                call,
                 server,
                 slot,
                 policy,
+                ct_fastpath,
             }))),
             Err(error) => {
                 eprintln!("control IPC: cannot listen at {path}: {error}");
@@ -335,7 +409,12 @@ pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
         // Synchronize canonical SKIMG002 and DNS route config to the live VPP
         // generation before exposing the session to UDS callers.
         {
+            // Lock order matches `dispatch`: policy -> ct_fastpath -> core.
             let mut policy = match server.policy.lock() {
+                Ok(guard) => guard,
+                Err(_) => return ErrorCode::InternalError.raw(),
+            };
+            let mut ct_guard = match server.ct_fastpath.lock() {
                 Ok(guard) => guard,
                 Err(_) => return ErrorCode::InternalError.raw(),
             };
@@ -346,6 +425,14 @@ pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
             if let Err(err) = policy.sync_to_live(&mut core) {
                 eprintln!("control IPC: policy sync on attach failed: {err}");
                 return ErrorCode::InternalError.raw();
+            }
+            if let Some(coord) = ct_guard.as_mut() {
+                // Hook installed at epoch 0 (no CT RETURN rule); clear stale slot
+                // bits + ready VPP first, then open kernel epoch 1 via the host.
+                let mut apply_epoch = android_epoch_callback(server.owner, server.call);
+                coord.activate_after_sync(&mut *core, &mut apply_epoch);
+            } else {
+                let _ = core.ct_fastpath_config(false, 0);
             }
         }
         server
@@ -368,7 +455,72 @@ pub unsafe extern "C" fn sakamoto_product_control_server_detach_session(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let server = unsafe { &*server };
         server.slot.detach();
+        match server.ct_fastpath.lock() {
+            Ok(mut ct_guard) => *ct_guard = None,
+            Err(poisoned) => {
+                eprintln!("control IPC: ct_fastpath lock poisoned during detach; clearing");
+                *poisoned.into_inner() = None;
+            }
+        }
     }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sakamoto_product_control_server_set_ct_fastpath(
+    server: *mut ProductControlServer,
+    configured: u8,
+    enabled: u8,
+    slot_mask: u32,
+    shift: u8,
+    width: u8,
+    epoch: u32,
+    max_epoch: u32,
+    degraded_reason: ProductBytes,
+) -> c_uint {
+    if server.is_null() {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let server = unsafe { &*server };
+        let reason = match parse_control_optional_utf8(degraded_reason, "degraded_reason") {
+            Ok(value) => value,
+            Err(_) => return ErrorCode::InvalidArgument.raw(),
+        };
+        let mut ct_guard = match server.ct_fastpath.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ErrorCode::InternalError.raw(),
+        };
+        if configured == 0 {
+            *ct_guard = None;
+        } else if enabled != 0 && slot_mask != 0 && width >= 2 && max_epoch >= 3 {
+            *ct_guard = Some(CtFastpathCoordinator {
+                enabled: true,
+                slot_mask,
+                shift,
+                width,
+                // `epoch = 0` is the freshly installed hook awaiting activation.
+                epoch: epoch.min(max_epoch),
+                max_epoch,
+                degraded_reason: None,
+                kernel_suspend_pending: false,
+            });
+        } else {
+            *ct_guard = Some(CtFastpathCoordinator {
+                enabled: false,
+                slot_mask: 0,
+                shift: 0,
+                width: 0,
+                epoch: 0,
+                max_epoch: 0,
+                degraded_reason: reason.or_else(|| Some("disabled_by_android_hook".to_owned())),
+                kernel_suspend_pending: false,
+            });
+        }
+        ErrorCode::Ok.raw()
+    })) {
+        Ok(code) => code,
+        Err(_) => ErrorCode::InternalError.raw(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -503,6 +655,7 @@ fn project_android_status(
         policy_effective_rules: None,
         logical_hits: None,
         actual_drops: None,
+        ct_fastpath: None,
     };
     if let Some(live) = core_status {
         product_core::control::update_core_status(&mut target, live);
@@ -1087,15 +1240,17 @@ mod control_status_tests {
             policy_effective_rules: Some(8),
             logical_hits: Some(10),
             actual_drops: Some(2),
+            ct_fastpath: None,
             error_code: None,
             error_message: None,
         };
 
         let slot = ActiveSessionSlot::<ProductCore>::new(PathBuf::from("/tmp/unused.json"));
+        let ct_fastpath = Arc::new(Mutex::new(None));
 
         // 1. Detached slot leaves running status untouched.
         let mut s = base_running(7);
-        enrich_android_status_with_slot(&mut s, &slot);
+        enrich_android_status_with_slot(&mut s, &slot, &ct_fastpath);
         assert_eq!(s, base_running(7));
 
         // 2. Non-running state or generation == 0 skips slot lookup.
@@ -1105,22 +1260,22 @@ mod control_status_tests {
         let mut stopped = base_running(7);
         stopped.state = RuntimeState::Stopped;
         let expected_stopped = stopped.clone();
-        enrich_android_status_with_slot(&mut stopped, &slot);
+        enrich_android_status_with_slot(&mut stopped, &slot, &ct_fastpath);
         assert_eq!(stopped, expected_stopped);
 
         let mut zero_gen = base_running(0);
         let expected_zero = zero_gen.clone();
-        enrich_android_status_with_slot(&mut zero_gen, &slot);
+        enrich_android_status_with_slot(&mut zero_gen, &slot, &ct_fastpath);
         assert_eq!(zero_gen, expected_zero);
 
         // 3. Cross-generation mismatch leaves status untouched.
         let mut stale = base_running(8);
-        enrich_android_status_with_slot(&mut stale, &slot);
+        enrich_android_status_with_slot(&mut stale, &slot, &ct_fastpath);
         assert_eq!(stale, base_running(8));
 
         // 4. Matching generation with failing live query clears core fields & sets product_core_query_failed.
         let mut live_err = base_running(7);
-        enrich_android_status_with_slot(&mut live_err, &slot);
+        enrich_android_status_with_slot(&mut live_err, &slot, &ct_fastpath);
         assert!(!live_err.core_ready);
         assert!(!live_err.adapter_available);
         assert!(!live_err.protection_running);
@@ -1144,7 +1299,7 @@ mod control_status_tests {
         slot.attach(poisoned, 9, None);
 
         let mut poisoned_status = base_running(9);
-        enrich_android_status_with_slot(&mut poisoned_status, &slot);
+        enrich_android_status_with_slot(&mut poisoned_status, &slot, &ct_fastpath);
         assert!(!poisoned_status.core_ready);
         assert!(!poisoned_status.protection_running);
         assert_eq!(poisoned_status.policy_active_revision, None);
@@ -1231,6 +1386,7 @@ mod control_status_tests {
             policy_effective_rules: Some(4),
             logical_hits: Some(5),
             actual_drops: Some(1),
+            ct_fastpath: None,
             error_code: None,
             error_message: None,
         };
@@ -1256,6 +1412,7 @@ mod control_status_tests {
             call: mock_cb,
             slot: Arc::clone(&slot),
             policy: Arc::clone(&policy),
+            ct_fastpath: Arc::new(Mutex::new(None)),
         };
         let enriched = (&foreign)
             .dispatch(ipc::ControlRequest::Status)
@@ -1274,6 +1431,7 @@ mod control_status_tests {
             call: mock_cb,
             slot: Arc::clone(&slot),
             policy: Arc::clone(&policy),
+            ct_fastpath: Arc::new(Mutex::new(None)),
         };
         let passthrough = (&foreign_raw)
             .dispatch(ipc::ControlRequest::Status)

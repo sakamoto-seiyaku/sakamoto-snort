@@ -20,4 +20,32 @@ impl ProductCore {
         };
         unsafe { sakamoto_product_session_stop_root(session.as_ptr(), self.generation, stopped) }
     }
+
+    pub fn ct_fastpath_config(
+        &mut self,
+        enable: bool,
+        flush_slot_mask: u32,
+    ) -> Result<(bool, u32), ErrorCode> {
+        let Some(session) = self.session else {
+            return Err(ErrorCode::StaleHandle);
+        };
+        let mut active_enabled: u8 = 0;
+        let mut flushed_entries: u32 = 0;
+        let code = unsafe {
+            sakamoto_product_session_ct_fastpath_config(
+                session.as_ptr(),
+                self.generation,
+                u8::from(enable),
+                flush_slot_mask,
+                &mut active_enabled,
+                &mut flushed_entries,
+            )
+        };
+        let err = ErrorCode::from_raw(code);
+        if err == ErrorCode::Ok {
+            Ok((active_enabled != 0, flushed_entries))
+        } else {
+            Err(err)
+        }
+    }
 }

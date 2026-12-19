@@ -296,6 +296,14 @@ unsafe extern "C" {
         expected_generation: u64,
         out_stopped: *mut u32,
     ) -> c_uint;
+    pub fn sakamoto_product_session_ct_fastpath_config(
+        session: *mut ProductSession,
+        expected_generation: u64,
+        enable: u8,
+        flush_slot_mask: u32,
+        out_active_enabled: *mut u8,
+        out_flushed_entries: *mut u32,
+    ) -> c_uint;
     pub fn sakamoto_product_session_publish_network(
         session: *mut ProductSession,
         expected_generation: u64,

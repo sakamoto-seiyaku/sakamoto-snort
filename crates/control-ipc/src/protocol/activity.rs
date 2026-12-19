@@ -66,6 +66,8 @@ pub struct ActivityItem {
     pub packets: [u64; 2],
     #[serde(default)]
     pub bytes: [u64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ct_fastpath: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

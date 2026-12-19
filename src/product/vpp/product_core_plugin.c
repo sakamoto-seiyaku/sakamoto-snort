@@ -1023,6 +1023,32 @@ vl_api_product_core_root_stop_t_handler (vl_api_product_core_root_stop_t *mp)
        rmp->stopped = htonl (stopped == 1); }));
 }
 
+static void
+vl_api_product_core_ct_fastpath_config_t_handler (
+  vl_api_product_core_ct_fastpath_config_t *mp)
+{
+  product_core_main_t *pcm = &product_core_main;
+  vl_api_product_core_ct_fastpath_config_reply_t *rmp;
+  u64 expected_generation = clib_net_to_host_u64 (mp->expected_generation);
+  u32 flush_slot_mask = clib_net_to_host_u32 (mp->flush_slot_mask);
+  u8 enable = mp->enable ? 1U : 0U;
+  uint8_t active_enabled = 0U;
+  uint32_t flushed_entries = 0U;
+  int rv = 0;
+  if (!product_core_profile_is_root ())
+    rv = -EOPNOTSUPP;
+  else if (expected_generation != 0 && expected_generation != pcm->generation)
+    rv = -ESTALE;
+  else
+    rv = product_packet_graph_ct_fastpath_config (
+      pcm->vlib_main, enable, flush_slot_mask, 0U,
+      &active_enabled, &flushed_entries);
+  REPLY_MACRO2 (VL_API_PRODUCT_CORE_CT_FASTPATH_CONFIG_REPLY,
+    ({ rmp->retval = htonl (rv);
+       rmp->flushed_conntrack_entries = htonl (flushed_entries);
+       rmp->active_enabled = active_enabled; }));
+}
+
 #include "product_core.api.c"
 
 static clib_error_t *
@@ -1051,6 +1077,8 @@ product_core_init (vlib_main_t *vm)
     pcm->msg_id_base + VL_API_PRODUCT_CORE_SKIMG2_CLEAR, 1);
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
     pcm->msg_id_base + VL_API_PRODUCT_CORE_DNS_CONFIG, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+    pcm->msg_id_base + VL_API_PRODUCT_CORE_CT_FASTPATH_CONFIG, 1);
   if (product_packet_graph_skimg2_boot_load (vm) == 0)
     {
       product_packet_graph_skimg2_info_t boot_info;

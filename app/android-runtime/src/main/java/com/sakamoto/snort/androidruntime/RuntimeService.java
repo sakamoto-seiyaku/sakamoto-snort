@@ -157,6 +157,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     private static final int IPC_STOP = 3;
     private static final int IPC_PAUSE = 4;
     private static final int IPC_RESUME = 5;
+    private static final int IPC_SET_CT_FASTPATH_EPOCH = 6;
     final VppProcessSupervisor vpp = new VppProcessSupervisor(this::appendLog);
     private RootNfqueueFirewallController firewall;
     ProductRuntimeOwnership ownership;
@@ -255,6 +256,14 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         if (server == 0L || session == null || !session.isConnected()) {
             appendLog("control_ipc=attach_session_unavailable server=" + server);
             return false;
+        }
+        if (activeProfile == RuntimeProfile.ROOT && firewall != null) {
+            RootNfqueueFirewallController.CtFastpathSlot slot = firewall.activeCtFastpathSlot();
+            RuntimeControlNative.setControlCtFastpath(
+                    server, true, slot.enabled, slot.slotMask, slot.shift, slot.width,
+                    slot.epoch, slot.maxEpoch, slot.degradedReason);
+        } else {
+            RuntimeControlNative.setControlCtFastpath(server, false, false, 0, 0, 0, 0, 0, "");
         }
         int code = session.attachToControlServer(server, observationStorePath().getAbsolutePath());
         if (code != 0) {
@@ -644,12 +653,25 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         }
     }
 
-    /** Called by owned Rust control-server workers for status and runtime.* only.
-     * Rules, observations, activity pages, and health.ping run directly in Rust. */
+    /** Called by owned Rust control-server workers for status, runtime.*, and
+     * Root CT fastpath kernel epoch updates (action 6). Rules, observations,
+     * activity pages, and health.ping run directly in Rust. */
     @SuppressWarnings("unused")
     private byte[] dispatchControl(int action, int profile) {
         if (destroying || !isCurrentServiceInstance()) {
             return controlError("server_stopping", "RuntimeService is stopping");
+        }
+        if (action == IPC_SET_CT_FASTPATH_EPOCH) {
+            if (activeProfile != RuntimeProfile.ROOT || firewall == null) {
+                return controlError("unsupported", "CT fastpath epoch applies only to Root profile");
+            }
+            boolean ok = firewall.applyProductRootCtFastpathEpoch(profile);
+            if (!ok) {
+                return controlError("ct_fastpath_epoch_failed",
+                        "Failed to update Root CT fastpath kernel epoch " + profile);
+            }
+            return ("{\"outcome\":\"ok\",\"result\":{\"epoch\":" + profile + "}}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
         }
         final CompletableFuture<byte[]> reply = new CompletableFuture<>();
         pendingControlCalls.add(reply);

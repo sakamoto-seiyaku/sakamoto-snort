@@ -139,6 +139,13 @@ public final class RuntimeControlNative {
         if (LOADED && server != 0L) nativeControlDetachSession(server);
     }
 
+    static int setControlCtFastpath(long server, boolean configured, boolean enabled,
+            int slotMask, int shift, int width, int epoch, int maxEpoch, String degradedReason) {
+        if (!LOADED || server == 0L) return -1;
+        return nativeControlSetCtFastpath(server, configured, enabled, slotMask, shift, width,
+                epoch, maxEpoch, degradedReason == null ? "" : degradedReason);
+    }
+
     static String[] controlPolicyBootPaths(long server) {
         return LOADED && server != 0L ? nativeControlPolicyBootPaths(server) : null;
     }
@@ -158,6 +165,9 @@ public final class RuntimeControlNative {
     private static native int nativeControlAttachSession(long server, long handle, long generation,
             String observationStore);
     private static native void nativeControlDetachSession(long server);
+    private static native int nativeControlSetCtFastpath(long server, boolean configured,
+            boolean enabled, int slotMask, int shift, int width, int epoch, int maxEpoch,
+            String degradedReason);
     private static native String[] nativeControlPolicyBootPaths(long server);
     private static native void nativeControlShutdown(long server);
     private static native byte[] nativeControlStatus(long handle, long generation,

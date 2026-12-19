@@ -197,7 +197,7 @@ impl DnsRecord {
                         && self.query_policy_revision == 0 && self.query_policy_hash == 0
                         && self.query_winner == 0 && self.query_incarnation == 0
                 })))
-            && self.declared_action <= 2 && self.actual_action <= 2 && self.mode <= 1
+            && self.declared_action <= 3 && self.actual_action <= 3 && self.mode <= 1
             && (if self.winner == 0 {
                 self.mode == 0 && self.actual_action == self.declared_action
             } else {
@@ -327,14 +327,14 @@ impl DnsRecord {
                     && self.return_policy_hash == 0 && self.return_winner == 0 && self.return_declared_action == 0
                     && self.return_actual_action == 0 && self.return_mode == 0 && self.return_provenance == 0
                     && self.return_packet_uid == 0 })
-            && self.declared_action <= 2 && self.actual_action <= 2 && self.mode <= 1
+            && self.declared_action <= 3 && self.actual_action <= 3 && self.mode <= 1
             && (self.winner == 0 || (self.policy_generation == self.generation && self.policy_revision != 0
                 && self.actual_action == if self.mode == 1 {1} else {self.declared_action}))
             && (self.proxy_flags & 16 == 0 || (self.proxy_flags & 12 == 0 && self.upstream_session == 0 && self.upstream_attempt == 0
                 && ((matches!(self.stage, 2 | 4) && matches!(self.proxy_result, 2 | 11))
                     || cached_output_resource)))
             && (self.proxy_result != 11 || self.proxy_flags & 16 != 0)
-            && self.return_declared_action <= 2 && self.return_actual_action <= 2 && self.return_mode <= 1
+            && self.return_declared_action <= 3 && self.return_actual_action <= 3 && self.return_mode <= 1
             && (self.return_winner == 0 || (self.return_policy_generation == self.generation && self.return_policy_revision != 0))
             && (self.return_provenance == 0 || self.return_provenance == if self.adapter_profile == 1 {5} else {3});
         common && if admission_resource {

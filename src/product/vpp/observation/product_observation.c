@@ -279,7 +279,8 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
   *r = (product_observation_record_t) {
     .length = sizeof (named),
     .version = PRODUCT_FLOW_RECOGNITION_VERSION,
-    .flags = flags | (s->clock_changed ? PRODUCT_OBSERVATION_CLOCK_CHANGED : 0),
+    .flags = flags | (s->clock_changed ? PRODUCT_OBSERVATION_CLOCK_CHANGED : 0)
+             | (entry->http.ct_fastpath_ever_promoted ? PRODUCT_OBSERVATION_CT_FASTPATH : 0),
     .owner = owner, .slot = slot, .uid = last->uid,
     .generation = o->generation, .incarnation = entry->incarnation,
     .sequence = ++s->sequence, .first_seen = entry->first_seen, .last_seen = s->activity_mono_us,
@@ -311,6 +312,22 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
   s->exported_packets = s->packets[0] + s->packets[1];
   s->exported_bytes = s->bytes[0] + s->bytes[1];
   remove_pending (o, slot);
+}
+
+void
+product_observation_ct_fastpath_promoted (vlib_main_t *vm,
+                                          const product_flow_entry_t *entry,
+                                          uint32_t slot)
+{
+  if (!transport || !vm || !vm->thread_index || !entry)
+    return;
+  unsigned owner = vlib_get_worker_index (vm->thread_index);
+  if (owner >= PRODUCT_OBSERVATION_OWNERS)
+    return;
+  observation_owner_t *o = &owners[owner];
+  if (slot >= o->capacity || o->slots[slot].incarnation != entry->incarnation)
+    return;
+  export_record (owner, entry, slot, 0);
 }
 
 /* Protocol bits always come from the flow, not the policy context. Compare

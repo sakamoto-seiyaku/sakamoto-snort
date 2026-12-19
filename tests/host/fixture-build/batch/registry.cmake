@@ -94,6 +94,7 @@ function(product_register_batch_fixtures)
     ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${PRODUCT_FLOW_VMEM_SOURCE} ${validate}
     COMPILE_OPTIONS ${ubsan} LINK_OPTIONS ${ubsan})
   product_batch_fixture(nfqueue-verdict-default gnu11 nfqueue_verdict
+    ${PRODUCT_REJECT_PACKET_SOURCE}
     DEFINITIONS ${verdict} ${faults} COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
   foreach(mode IN ITEMS 1 2 3)
     set(selection ${verdict} SAKAMOTO_PRODUCT_ROOT_VERDICT_BATCH_MODE=${mode})
@@ -101,12 +102,14 @@ function(product_register_batch_fixtures)
       ${PRODUCT_PACKET_SOURCE} ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_FRAGMENT_SOURCE} ${PRODUCT_FLOW_VMEM_SOURCE} ${validate}
       DEFINITIONS ${selection} COMPILE_OPTIONS ${ubsan} LINK_OPTIONS ${ubsan})
     product_batch_fixture(nfqueue-verdict-${mode} gnu11 nfqueue_verdict
+      ${PRODUCT_REJECT_PACKET_SOURCE}
       DEFINITIONS ${selection} ${faults} COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
   endforeach()
 
   # P12/P18 and P13/P17 share projection helpers, not executable tests.
   product_batch_generate(root_capacity DEPENDS ${root} "${scripts}/root_pending.py")
   product_batch_fixture(root-capacity-as gnu11 root_capacity
+    ${PRODUCT_REJECT_PACKET_SOURCE}
     COMPILE_OPTIONS ${asan} -Wno-unused-function LINK_OPTIONS ${asan_link})
   product_batch_generate(root_defaults_startup DEPENDS ${root} "${scripts}/root_io.py")
   product_batch_fixture(root-defaults-startup-as gnu11 root_defaults_startup
@@ -127,6 +130,7 @@ function(product_register_batch_fixtures)
   product_batch_generate(root_dns_reassembly DEPENDS ${root}
     "${PRODUCT_VPP_DIR}/graph/product_packet_reassembly_graph.inc")
   product_batch_fixture(root-dns-reassembly-ub gnu11 root_dns_reassembly
+    ${PRODUCT_REJECT_PACKET_SOURCE}
     COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
   product_batch_generate(root_dns_receiver DEPENDS ${root} "${host}/product_root_gso_test.inc")
   product_batch_fixture(root-dns-receiver-as gnu11 root_dns_receiver
@@ -138,6 +142,7 @@ function(product_register_batch_fixtures)
     COMPILE_OPTIONS ${asan} -Wno-unused-parameter LINK_OPTIONS ${asan_link})
   product_batch_generate(root_pending DEPENDS ${root})
   product_batch_fixture(root-pending-as gnu11 root_pending
+    ${PRODUCT_REJECT_PACKET_SOURCE}
     COMPILE_OPTIONS ${asan} LINK_OPTIONS ${asan_link})
 
   product_batch_generate(vpn_capture DEPENDS ${tun}
@@ -153,7 +158,7 @@ function(product_register_batch_fixtures)
       ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} "${PRODUCT_VPP_DIR}/product_linux_tun_vnet.c"
       DEFINITIONS ${faults} TEST_TCP_BATCH=${tcp} SAKAMOTO_PRODUCT_VPN_TUN_MTU=1500)
     product_batch_fixture(vpn-return-${tcp} gnu11 vpn_return
-      "${PRODUCT_VPP_DIR}/product_linux_tun_vnet.c"
+      "${PRODUCT_VPP_DIR}/product_linux_tun_vnet.c" ${PRODUCT_REJECT_PACKET_SOURCE}
       DEFINITIONS ${faults} TEST_TCP_BATCH=${tcp})
   endforeach()
   product_batch_generate(root_error_progress DEPENDS ${PRODUCT_ROOT_NFQUEUE_SOURCE})

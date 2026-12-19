@@ -112,6 +112,7 @@ mod tests {
             rule_name: None,
             packets: [1, 0],
             bytes: [64, 0],
+            ct_fastpath: false,
         };
         let (doc1, name1) = merge_quick_rule_from_activity(&base, &dns_item, false).unwrap();
         assert!(name1.contains("ads.example.com"));
@@ -235,6 +236,7 @@ mod tests {
             bytes: [64, 64],
             timestamp_us: 1,
             network: 1,
+            ct_fastpath: false,
         };
         let item_b = ActivityItem {
             domain: Some(format!("{prefix}-beta.example.com")),

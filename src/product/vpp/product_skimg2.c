@@ -99,6 +99,11 @@ typedef struct {
     uint8_t has_domain_service_id;
     uint8_t has_ip4_geo_tag;
     uint8_t has_ip6_geo_tag;
+    uint8_t default_has_scope;
+    uint8_t any_subject_has_scope;
+    uint8_t any_uid_bind_has_scope;
+    uint8_t any_other_subject_has_scope;
+    uint8_t *bind_has_scope;
 } skimg2_aux_index_t;
 
 struct product_skimg2_handle {
@@ -299,6 +304,7 @@ static inline uint32_t dom_bucket_id(const uint8_t *k, size_t len) {
 
 static void aux_index_free(skimg2_aux_index_t *aux) {
     free(aux->rule_fast);
+    free(aux->bind_has_scope);
     bloom_free(&aux->dom_bloom);
     bloom_free(&aux->ip4_bloom);
     bloom_free(&aux->ip6_bloom);
@@ -734,6 +740,8 @@ static product_skimg_error_t verify_fd_streaming(
     }
 
     product_skimg_error_t err = PRODUCT_SKIMG_OK;
+    uint8_t *action_has_scope = NULL;
+    uint8_t *rule_has_scope = NULL;
     skimg2_header_t hdr;
     if (!pread_all(fd, &hdr, sizeof(hdr), 0)) { err = PRODUCT_SKIMG_IO; goto out; }
     if (memcmp(hdr.magic, SKIMG2_MAGIC, 8) != 0) { err = PRODUCT_SKIMG_MAGIC; goto out; }
@@ -806,6 +814,11 @@ static product_skimg_error_t verify_fd_streaming(
     /* 1. ACTION (single 256 KiB sequential window) */
     seq_win_t wa, wb;
     int any_action_scope = 0;
+    uint32_t scope_sec_count = dir_out[SKIMG2_SEC_SCOPE].entry_count;
+    if (scope_sec_count > 0 && action_count > 0) {
+        action_has_scope = calloc(action_count, 1);
+        if (!action_has_scope) { err = PRODUCT_SKIMG_MEMORY; goto out; }
+    }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_ACTION].offset, dir_out[SKIMG2_SEC_ACTION].length);
     for (uint32_t i = 0; i < action_count; ++i) {
@@ -814,7 +827,11 @@ static product_skimg_error_t verify_fd_streaming(
         if (a.access > SKIMG2_ACCESS_REJECT || a.inspect_tier > 3 || a.reserved != 0) {
             err = PRODUCT_SKIMG_RESERVED; goto out;
         }
-        if (a.scope_id != 0) any_action_scope = 1;
+        if (a.scope_id != 0) {
+            any_action_scope = 1;
+            if (action_has_scope) action_has_scope[i] = 1;
+            if (i == hdr.default_action_idx) aux_out->default_has_scope = 1;
+        }
     }
 
     /* 2. RULE + monotonic PRED_BYTES + monotonic RULE_NAMES (dual 256 KiB windows) */
@@ -822,6 +839,10 @@ static product_skimg_error_t verify_fd_streaming(
         aux_out->rule_fast = calloc(rule_count, sizeof(skimg2_rule_fast_t));
         if (!aux_out->rule_fast) { err = PRODUCT_SKIMG_MEMORY; goto out; }
         aux_out->rule_fast_count = rule_count;
+    }
+    if (any_action_scope && rule_count > 0) {
+        rule_has_scope = calloc(rule_count, 1);
+        if (!rule_has_scope) { err = PRODUCT_SKIMG_MEMORY; goto out; }
     }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_RULE].offset, dir_out[SKIMG2_SEC_RULE].length);
@@ -852,6 +873,8 @@ static product_skimg_error_t verify_fd_streaming(
         }
         if (aux_out->rule_fast)
             build_rule_fast(&r, pred_buf, &aux_out->rule_fast[i]);
+        if (rule_has_scope && action_has_scope && action_has_scope[r.action_idx])
+            rule_has_scope[i] = 1;
         pred_cursor += r.pred_len;
         if (r.name_off != name_cursor ||
             r.name_len > dir_out[SKIMG2_SEC_RULE_NAMES].length - name_cursor) {
@@ -865,6 +888,11 @@ static product_skimg_error_t verify_fd_streaming(
     }
 
     /* 3. BIND + monotonic RULE_REF (dual 256 KiB windows) */
+    uint32_t bind_count = dir_out[SKIMG2_SEC_BIND].entry_count;
+    if (any_action_scope && bind_count > 0) {
+        aux_out->bind_has_scope = calloc(bind_count, 1);
+        if (!aux_out->bind_has_scope) { err = PRODUCT_SKIMG_MEMORY; goto out; }
+    }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_BIND].offset, dir_out[SKIMG2_SEC_BIND].length);
     seq_win_init(&wb, fd, win_b, SKIMG2_WINDOW_BYTES,
@@ -872,7 +900,7 @@ static product_skimg_error_t verify_fd_streaming(
     uint32_t prev_skind = 0;
     uint64_t prev_sid = 0;
     uint64_t ref_cursor = 0;
-    for (uint32_t i = 0; i < dir_out[SKIMG2_SEC_BIND].entry_count; ++i) {
+    for (uint32_t i = 0; i < bind_count; ++i) {
         skimg2_bind_t b;
         if (!seq_win_read(&wa, &b, sizeof(b))) { err = PRODUCT_SKIMG_IO; goto out; }
         if (b.subject_kind > SKIMG2_SUBJECT_SUBNET) { err = PRODUCT_SKIMG_KIND; goto out; }
@@ -886,12 +914,24 @@ static product_skimg_error_t verify_fd_streaming(
             err = PRODUCT_SKIMG_BOUNDS; goto out;
         }
         uint32_t prev_ridx = 0;
+        uint8_t this_bind_has_scope = 0;
         for (uint32_t j = 0; j < b.ref_count; ++j) {
             uint32_t ridx;
             if (!seq_win_read(&wb, &ridx, sizeof(ridx))) { err = PRODUCT_SKIMG_IO; goto out; }
             if (ridx >= rule_count) { err = PRODUCT_SKIMG_BOUNDS; goto out; }
             if (j && prev_ridx >= ridx) { err = PRODUCT_SKIMG_ORDER; goto out; }
             prev_ridx = ridx;
+            if (rule_has_scope && rule_has_scope[ridx])
+                this_bind_has_scope = 1;
+        }
+        if (this_bind_has_scope) {
+            if (aux_out->bind_has_scope) aux_out->bind_has_scope[i] = 1;
+            if (b.subject_kind == SKIMG2_SUBJECT_ANY)
+                aux_out->any_subject_has_scope = 1;
+            else if (b.subject_kind == SKIMG2_SUBJECT_UID)
+                aux_out->any_uid_bind_has_scope = 1;
+            else
+                aux_out->any_other_subject_has_scope = 1;
         }
         ref_cursor += b.ref_count;
     }
@@ -1072,6 +1112,8 @@ static product_skimg_error_t verify_fd_streaming(
     *hdr_out = hdr;
 
 out:
+    free(action_has_scope);
+    free(rule_has_scope);
     free(win_a);
     free(win_b);
     if (err != PRODUCT_SKIMG_OK)
@@ -2546,6 +2588,50 @@ static skimg2_action_t default_action(const product_skimg2_handle_t *h) {
         a.visibility_mask = h->header->default_visibility_mask;
     }
     return a;
+}
+
+static int find_bind_index(const product_skimg2_handle_t *h, uint32_t kind, uint64_t id,
+                           uint32_t *idx_out) {
+    const skimg2_bind_t *rows = (const skimg2_bind_t *)h->secs[SKIMG2_SEC_BIND].base;
+    uint32_t lo = 0, hi = h->secs[SKIMG2_SEC_BIND].count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        const skimg2_bind_t *b = &rows[mid];
+        if (b->subject_kind < kind || (b->subject_kind == kind && b->subject_id < id))
+            lo = mid + 1;
+        else if (b->subject_kind > kind || b->subject_id > id)
+            hi = mid;
+        else {
+            if (idx_out) *idx_out = mid;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int product_skimg2_packet_may_touch_scope(const product_skimg2_handle_t *h,
+                                          int uid_known, uint32_t uid,
+                                          int net_ctx_known, uint32_t net_ctx,
+                                          int ifindex_known, uint32_t ifindex) {
+    /* Current SKIMG2_SUPPORTED_SUBJECT_MASK only allows SUBJECT_ANY and SUBJECT_UID;
+     * net_ctx / ifindex bindings are rejected at image load time, and any future
+     * non-ANY/non-UID subject kind sets any_other_subject_has_scope to fail closed. */
+    (void)net_ctx_known;
+    (void)net_ctx;
+    (void)ifindex_known;
+    (void)ifindex;
+    if (!h || h->secs[SKIMG2_SEC_SCOPE].count == 0) return 0;
+    if (h->aux.default_has_scope || h->aux.any_subject_has_scope ||
+        h->aux.any_other_subject_has_scope)
+        return 1;
+    if (h->aux.any_uid_bind_has_scope) {
+        if (!uid_known) return 1;
+        uint32_t bidx = 0;
+        if (find_bind_index(h, SKIMG2_SUBJECT_UID, (uint64_t)uid, &bidx) &&
+            h->aux.bind_has_scope && h->aux.bind_has_scope[bidx])
+            return 1;
+    }
+    return 0;
 }
 
 static int find_bind(const product_skimg2_handle_t *h, uint32_t kind, uint64_t id,

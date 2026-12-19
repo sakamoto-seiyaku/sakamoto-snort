@@ -208,15 +208,21 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                             };
                             let total_packets = item.packets[0].saturating_add(item.packets[1]);
                             let total_bytes = item.bytes[0].saturating_add(item.bytes[1]);
+                            let fastpath_tag = if item.ct_fastpath {
+                                " | CT Fastpath (晋升前采样)"
+                            } else {
+                                ""
+                            };
                             format!(
-                                "{} | {} | {} | 动作:{} | 规则:{} | {} pkts / {} B",
+                                "{} | {} | {} | 动作:{} | 规则:{} | {} pkts / {} B{}",
                                 proto_label,
                                 uid_text,
                                 dir_label,
                                 action_upper,
                                 rule_text,
                                 total_packets,
-                                total_bytes
+                                total_bytes,
+                                fastpath_tag
                             )
                         })
                         .text_xs()

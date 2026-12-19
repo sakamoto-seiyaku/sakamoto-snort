@@ -28,6 +28,14 @@
 #define PRODUCT_L4_POLICY_ACTION_NONE UINT8_C (0)
 #define PRODUCT_L4_POLICY_ACTION_ALLOW UINT8_C (1)
 #define PRODUCT_L4_POLICY_ACTION_DROP UINT8_C (2)
+#define PRODUCT_L4_POLICY_ACTION_REJECT UINT8_C (3)
+
+static inline int
+product_policy_action_is_deny (uint8_t action)
+{
+  return action == PRODUCT_L4_POLICY_ACTION_DROP
+         || action == PRODUCT_L4_POLICY_ACTION_REJECT;
+}
 
 /* Rule execution modes matching SKIMG2_MODE_ENFORCE / SKIMG2_MODE_SHADOW. */
 #define PRODUCT_L4_POLICY_MODE_ENFORCE UINT8_C (0)
@@ -163,7 +171,7 @@ product_policy_apply_shadow_attribution (product_l4_policy_match_result_t *match
     return;
   if (match->evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH)
     {
-      if (match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
+      if (product_policy_action_is_deny (match->actual_action)
           || match->skimg2_shadow_winner_rank >= match->winner_rank)
         return;
     }
@@ -227,8 +235,8 @@ product_policy_merge_stream_match (int *have_acc,
 
   int acc_matched = (acc->evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
   int cand_matched = (cand->evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
-  int acc_drop = (acc_matched && acc->actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
-  int cand_drop = (cand_matched && cand->actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  int acc_drop = (acc_matched && product_policy_action_is_deny (acc->actual_action));
+  int cand_drop = (cand_matched && product_policy_action_is_deny (cand->actual_action));
 
   if (!acc_drop)
     {

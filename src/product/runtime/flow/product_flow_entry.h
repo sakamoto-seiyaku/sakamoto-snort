@@ -157,7 +157,8 @@ typedef struct
     uint8_t more : 1;                 /* Resume the remainder of this packet after policy. */
     uint8_t has_denied : 1;           /* Re-evaluate the sticky target under the current policy. */
     uint8_t identify_done : 1;        /* LPI, SNI, and HTTP/SOCKS identification all finished. */
-    uint8_t ct_fastpath_promoted : 1; /* One-shot Root ct-mark fastpath promoted for active policy. */
+    uint8_t ct_fastpath_promoted : 1;      /* One-shot Root ct-mark fastpath promoted for active policy. */
+    uint8_t ct_fastpath_ever_promoted : 1; /* Sticky per-flow history: ever promoted to kernel ct-fastpath. */
     uint8_t prefix_length;
   } http;
   uint8_t flow_origin_device_direction : 2;

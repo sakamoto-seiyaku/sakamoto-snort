@@ -26,6 +26,11 @@ target_compile_options(sakamoto_product_root_dns_io PRIVATE -Wall -Wextra -Werro
 add_library(sakamoto_product_packet OBJECT ${PRODUCT_PACKET_SOURCE})
 target_include_directories(sakamoto_product_packet PUBLIC "${PRODUCT_ROOT}/core/packet")
 
+add_library(sakamoto_product_reject OBJECT ${PRODUCT_REJECT_PACKET_SOURCE})
+target_include_directories(sakamoto_product_reject PUBLIC "${PRODUCT_ROOT}/core/reject")
+target_compile_features(sakamoto_product_reject PRIVATE c_std_11)
+target_compile_options(sakamoto_product_reject PRIVATE -Wall -Wextra -Werror -pedantic)
+
 # Compile every extracted kernel on the ordinary Host path, without VPP.
 add_library(sakamoto_product_graph STATIC ${PRODUCT_GRAPH_SOURCES})
 target_include_directories(sakamoto_product_graph PRIVATE "${PRODUCT_ROOT}/core/graph")

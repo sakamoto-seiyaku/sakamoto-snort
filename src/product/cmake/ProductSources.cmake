@@ -25,6 +25,7 @@ set(PRODUCT_INCLUDE_DIRS
   "${PRODUCT_ROOT}/core/packet"
   "${PRODUCT_ROOT}/core/policy"
   "${PRODUCT_ROOT}/core/recognition"
+  "${PRODUCT_ROOT}/core/reject"
   "${PRODUCT_ROOT}/native"
   "${PRODUCT_ROOT}/runtime/flow"
   "${PRODUCT_ROOT}/runtime/observation"
@@ -39,7 +40,8 @@ set(PRODUCT_INCLUDE_DIRS
 
 set(PRODUCT_PACKET_SOURCE "${PRODUCT_ROOT}/core/packet/product_packet.c")
 set(PRODUCT_FRAGMENT_SOURCE "${PRODUCT_ROOT}/core/packet/product_fragment.c")
-set(PRODUCT_PACKET_SOURCES ${PRODUCT_PACKET_SOURCE} ${PRODUCT_FRAGMENT_SOURCE})
+set(PRODUCT_REJECT_PACKET_SOURCE "${PRODUCT_ROOT}/core/reject/product_reject_packet.c")
+set(PRODUCT_PACKET_SOURCES ${PRODUCT_PACKET_SOURCE} ${PRODUCT_FRAGMENT_SOURCE} ${PRODUCT_REJECT_PACKET_SOURCE})
 set(PRODUCT_CT_SOURCES
   "${PRODUCT_ROOT}/core/ct/product_ct_policy.c"
   "${PRODUCT_ROOT}/core/ct/product_flow_udp.c"
@@ -90,10 +92,12 @@ set(PRODUCT_TOPOLOGY_SOURCES "${PRODUCT_ROOT}/runtime/topology/product_runtime_t
 
 set(PRODUCT_ROOT_DNS_IO_SOURCE "${PRODUCT_ROOT}/adapters/root/product_root_dns_io.c")
 set(PRODUCT_ROOT_DNS_TCP_IO_SOURCE "${PRODUCT_ROOT}/adapters/root/product_root_dns_tcp_io.c")
+set(PRODUCT_ROOT_CT_NETLINK_SOURCE "${PRODUCT_ROOT}/adapters/root/product_root_ct_netlink.c")
 set(PRODUCT_ROOT_NFQUEUE_SOURCE "${PRODUCT_ROOT}/adapters/root/product_root_nfqueue_adapter.c")
 set(PRODUCT_ROOT_ADAPTER_SOURCES
   ${PRODUCT_ROOT_DNS_IO_SOURCE}
   ${PRODUCT_ROOT_DNS_TCP_IO_SOURCE}
+  ${PRODUCT_ROOT_CT_NETLINK_SOURCE}
   ${PRODUCT_ROOT_NFQUEUE_SOURCE})
 
 set(PRODUCT_SOCKET_BROKER_SOURCE "${PRODUCT_ROOT}/adapters/vpn/product_vpn_socket_broker.c")

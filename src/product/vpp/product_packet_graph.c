@@ -33,6 +33,7 @@
 #include "product_flow_expiry.h"
 #include "product_observation.h"
 #include "product_root_nfqueue_adapter.h"
+#include "product_root_ct_netlink.h"
 #include "product_root_defaults.h"
 #include "product_vpn_tun_adapter.h"
 #include "product_vpn_flow_stack_driver.h"
@@ -3332,7 +3333,9 @@ VLIB_NODE_FN (product_packet_terminal_node)
               unsigned outcome = dns_admission_failure ? 2U
                 : term_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
                     && term_drop_reason != PRODUCT_PACKET_DROP_DNS_TAKEOVER
-                  ? (term_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ? 1U : 2U)
+                  ? ((term_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+                      || term_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT)
+                     ? 1U : 2U)
                   : 0U;
               basic_pkts[outcome]++;
               basic_bytes[outcome] += term_pkt_len;
@@ -3380,7 +3383,9 @@ VLIB_NODE_FN (product_packet_terminal_node)
               unsigned outcome = dns_admission_failure ? 2U
                 : lease.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
                     && lease.runtime_drop_reason != PRODUCT_PACKET_DROP_DNS_TAKEOVER
-                  ? (lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ? 1U : 2U)
+                  ? ((lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+                      || lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT)
+                     ? 1U : 2U)
                   : 0U;
               basic_pkts[outcome]++;
               basic_bytes[outcome] += lease.facts.packet_length;
@@ -3444,7 +3449,8 @@ VLIB_NODE_FN (product_packet_terminal_node)
           completion.processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE &&
           (completion.terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER ||
            (completion.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME &&
-            completion.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4)))
+            (completion.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ||
+             completion.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT))))
         completion.flags |= PRODUCT_COMPLETION_POLICY_QUALIFIED;
       if ((completion.flags & PRODUCT_COMPLETION_POLICY_QUALIFIED) &&
           (metadata.reserved_bits & 2U))
@@ -3580,7 +3586,9 @@ VLIB_NODE_FN (product_packet_terminal_node)
           unsigned outcome = dns_admission_failure ? 2U
             : lease.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
                 && lease.runtime_drop_reason != PRODUCT_PACKET_DROP_DNS_TAKEOVER
-              ? (lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ? 1U : 2U)
+              ? ((lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+                  || lease.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT)
+                 ? 1U : 2U)
               : 0U;
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
           if (obs_active)
@@ -3685,7 +3693,8 @@ VLIB_NODE_FN (product_packet_terminal_node)
           completion.processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE &&
           (completion.terminal_intent == PRODUCT_PACKET_INTENT_PASS_ADAPTER ||
            (completion.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME &&
-            completion.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4)))
+            (completion.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ||
+             completion.runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT))))
         completion.flags |= PRODUCT_COMPLETION_POLICY_QUALIFIED;
       if ((completion.flags & PRODUCT_COMPLETION_POLICY_QUALIFIED) &&
           (metadata.reserved_bits & 2U))
@@ -5081,8 +5090,11 @@ product_packet_graph_l4_match_association (
 static inline u8
 product_skimg2_access_to_policy_action (u8 access)
 {
-  return (access == SKIMG2_ACCESS_DROP || access == SKIMG2_ACCESS_REJECT)
-    ? PRODUCT_L4_POLICY_ACTION_DROP : PRODUCT_L4_POLICY_ACTION_ALLOW;
+  if (access == SKIMG2_ACCESS_DROP)
+    return PRODUCT_L4_POLICY_ACTION_DROP;
+  if (access == SKIMG2_ACCESS_REJECT)
+    return PRODUCT_L4_POLICY_ACTION_REJECT;
+  return PRODUCT_L4_POLICY_ACTION_ALLOW;
 }
 
 static inline void
@@ -5221,7 +5233,8 @@ product_packet_graph_skimg2_evaluate_raw (
   if (sk_res.matched && !sk_res.deferred_to_post)
     {
       u8 act = product_skimg2_access_to_policy_action (sk_res.action.access);
-      if (act != PRODUCT_L4_POLICY_ACTION_DROP
+      int is_deny = product_policy_action_is_deny (act);
+      if (!is_deny
           && snapshot->position == PRODUCT_L4_POLICY_POSITION_PRE
           && sk_res.shadow_deferred)
         {
@@ -5238,34 +5251,35 @@ product_packet_graph_skimg2_evaluate_raw (
       match->mode = SKIMG2_MODE_ENFORCE;
       match->action = act;
       match->actual_action = act;
-      match->stage_verdict = act == PRODUCT_L4_POLICY_ACTION_DROP
+      match->stage_verdict = is_deny
         ? PRODUCT_L4_POLICY_VERDICT_DROP : PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
       match->skimg2_matched_rule = 1;
       if (snapshot->frame_tel)
         {
           snapshot->frame_tel->skimg2_matches++;
-          if (act == PRODUCT_L4_POLICY_ACTION_DROP)
+          if (is_deny)
             snapshot->frame_tel->skimg2_drops++;
         }
       else
         {
           clib_atomic_fetch_add_relax (&graph->skimg2_matches, 1);
-          if (act == PRODUCT_L4_POLICY_ACTION_DROP)
+          if (is_deny)
             clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
         }
-      if (act != PRODUCT_L4_POLICY_ACTION_DROP && sk_res.action.scope_id != 0)
+      if (!is_deny && sk_res.action.scope_id != 0)
         match->skimg2_scope_id = sk_res.action.scope_id;
     }
   else if (!sk_res.deferred_to_post
            && snapshot->position != PRODUCT_L4_POLICY_POSITION_PRE
-           && product_skimg2_access_to_policy_action (sk_res.action.access)
-                == PRODUCT_L4_POLICY_ACTION_DROP)
+           && product_policy_action_is_deny (
+                product_skimg2_access_to_policy_action (sk_res.action.access)))
     {
+      u8 def_act = product_skimg2_access_to_policy_action (sk_res.action.access);
       match->evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
       match->rule_index = UINT32_MAX;
       match->mode = SKIMG2_MODE_ENFORCE;
-      match->action = PRODUCT_L4_POLICY_ACTION_DROP;
-      match->actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+      match->action = def_act;
+      match->actual_action = def_act;
       match->stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
       if (snapshot->frame_tel)
         snapshot->frame_tel->skimg2_drops++;
@@ -5283,8 +5297,8 @@ product_packet_graph_skimg2_evaluate_raw (
               if (!sk_res.shadow_deferred)
                 {
                   match->skimg2_pre_final = 1;
-                  if (product_skimg2_access_to_policy_action (sk_res.action.access)
-                      == PRODUCT_L4_POLICY_ACTION_DROP)
+                  if (product_policy_action_is_deny (
+                        product_skimg2_access_to_policy_action (sk_res.action.access)))
                     match->skimg2_default_drop = 1;
                   else if (sk_res.action.scope_id != 0)
                     match->skimg2_scope_id = sk_res.action.scope_id;
@@ -5464,7 +5478,8 @@ product_packet_graph_skimg2_dns_response_evaluate (
   if (have_explicit)
     {
       u8 act = product_skimg2_access_to_policy_action (best_explicit.action.access);
-      if (act != PRODUCT_L4_POLICY_ACTION_DROP
+      int is_deny = product_policy_action_is_deny (act);
+      if (!is_deny
           && snapshot->position == PRODUCT_L4_POLICY_POSITION_PRE
           && any_shadow_deferred)
         {
@@ -5481,33 +5496,34 @@ product_packet_graph_skimg2_dns_response_evaluate (
       result->mode = SKIMG2_MODE_ENFORCE;
       result->action = act;
       result->actual_action = act;
-      result->stage_verdict = act == PRODUCT_L4_POLICY_ACTION_DROP
+      result->stage_verdict = is_deny
         ? PRODUCT_L4_POLICY_VERDICT_DROP : PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
       if (snapshot->frame_tel)
         {
           snapshot->frame_tel->skimg2_matches++;
-          if (act == PRODUCT_L4_POLICY_ACTION_DROP)
+          if (is_deny)
             snapshot->frame_tel->skimg2_drops++;
         }
       else
         {
           clib_atomic_fetch_add_relax (&graph->skimg2_matches, 1);
-          if (act == PRODUCT_L4_POLICY_ACTION_DROP)
+          if (is_deny)
             clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
         }
-      if (act != PRODUCT_L4_POLICY_ACTION_DROP && best_explicit.action.scope_id != 0)
+      if (!is_deny && best_explicit.action.scope_id != 0)
         result->skimg2_scope_id = best_explicit.action.scope_id;
     }
   else if (!any_deferred
            && snapshot->position != PRODUCT_L4_POLICY_POSITION_PRE
-           && product_skimg2_access_to_policy_action (last_res.action.access)
-                == PRODUCT_L4_POLICY_ACTION_DROP)
+           && product_policy_action_is_deny (
+                product_skimg2_access_to_policy_action (last_res.action.access)))
     {
+      u8 def_act = product_skimg2_access_to_policy_action (last_res.action.access);
       result->evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
       result->rule_index = UINT32_MAX;
       result->mode = SKIMG2_MODE_ENFORCE;
-      result->action = PRODUCT_L4_POLICY_ACTION_DROP;
-      result->actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+      result->action = def_act;
+      result->actual_action = def_act;
       result->stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
       if (snapshot->frame_tel)
         snapshot->frame_tel->skimg2_drops++;
@@ -5564,7 +5580,7 @@ product_packet_graph_record_l4_view_match (
 
   if (graph == 0 || lease == 0 || match == 0)
     return;
-  verdict = match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
+  verdict = product_policy_action_is_deny (match->actual_action)
               ? PRODUCT_POLICY_VERDICT_DROP
               : PRODUCT_POLICY_VERDICT_ALLOW;
   clib_atomic_fetch_add_relax (&graph->l4_policy_view_match_records, 1);
@@ -5607,7 +5623,7 @@ product_packet_graph_record_l4_view_match (
   clib_atomic_store_rel_n (&graph->l4_last_match_device_direction,
                            lease->platform.direction);
   clib_atomic_store_rel_n (&graph->l4_last_match_action, match->action);
-  if (match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
+  if (product_policy_action_is_deny (match->actual_action))
     {
       clib_atomic_fetch_add_relax (&graph->policy_drop_records, 1);
       clib_atomic_store_rel_n (&graph->policy_last_drop_revision, revision);
@@ -6190,7 +6206,7 @@ product_policy_frame_record_l4_match (
     return;
   if (tel && tel->has_pending_no_match)
     product_policy_frame_flush_pending_no_match (graph, tel);
-  if (tel && match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP)
+  if (tel && !product_policy_action_is_deny (match->actual_action))
     {
       tel->l4_policy_view_match_records++;
       tel->l4_match_records++;
@@ -6455,12 +6471,15 @@ product_packet_graph_policy_stage_snapshot_ex (
       evaluation->reason_id = matched_view.reason_id;
       evaluation->verdict = matched_view.stage_verdict == PRODUCT_L4_POLICY_VERDICT_DROP
         ? PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP : PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT;
-      if (matched_view.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
+      if (product_policy_action_is_deny (matched_view.actual_action))
         {
           result = product_packet_set_terminal (lease, PRODUCT_PACKET_INTENT_DROP_RUNTIME);
           if (result == PRODUCT_PACKET_OK)
             {
-              lease->runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4;
+              lease->runtime_drop_reason =
+                matched_view.actual_action == PRODUCT_L4_POLICY_ACTION_REJECT
+                  ? PRODUCT_PACKET_DROP_POLICY_L4_REJECT
+                  : PRODUCT_PACKET_DROP_POLICY_L4;
               product_policy_frame_record_l4_match (
                 graph, snapshot->frame_tel, lease, evaluation->generation,
                 evaluation->revision, evaluation->snapshot_hash, &matched_view);
@@ -6671,7 +6690,7 @@ product_packet_graph_dns_record (
     !evaluation->terminal_preserved && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
       ? PRODUCT_L4_POLICY_ACTION_ALLOW : PRODUCT_L4_POLICY_ACTION_NONE;
   status->allowed += actual == PRODUCT_L4_POLICY_ACTION_ALLOW;
-  status->dropped += actual == PRODUCT_L4_POLICY_ACTION_DROP;
+  status->dropped += product_policy_action_is_deny (actual);
   status->unchecked += actual == PRODUCT_L4_POLICY_ACTION_NONE;
   product_dns_observation_record_t record = {
     .generation = product_packet_graph_main.generation,
@@ -6914,7 +6933,7 @@ product_packet_graph_dns_tcp_skimg2_is_domain_drop (
 {
   const product_dns_tcp_match_ctx_t *mctx = opaque;
   const product_policy_snapshot_t *base = mctx ? mctx->base : NULL;
-  if (!base || !base->skimg2 || !match || match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP)
+  if (!base || !base->skimg2 || !match || !product_policy_action_is_deny (match->actual_action))
     return 0;
   if (match->rule_index == UINT32_MAX)
     return 1;
@@ -6989,7 +7008,7 @@ product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t
         .generation = snapshot->identity.generation,
         .revision = snapshot->identity.revision, .snapshot_hash = snapshot->identity.snapshot_hash,
         .stage = PRODUCT_PACKET_GRAPH_POLICY_STAGE_L4,
-        .verdict = match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
+        .verdict = product_policy_action_is_deny (match->actual_action)
           ? PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP : PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT,
         .matched = match->evaluation, .rule_id = match->rule_id, .rule_index = match->rule_index,
         .declared_action = match->action, .actual_action = match->actual_action,
@@ -7010,10 +7029,10 @@ product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t
    * Every complete frame has its own whole-rule winner; the first rejecting
    * frame controls the entire original packet. */
   if ((!event->continuation && event->facts.question.coverage == PRODUCT_DNS_QUERY_COMPLETE)
-      || (event->continuation && match->actual_action == PRODUCT_L4_POLICY_ACTION_DROP))
+      || (event->continuation && product_policy_action_is_deny (match->actual_action)))
     {
       if (!event->continuation && status == PRODUCT_L4_POLICY_STATUS_OK
-          && match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP
+          && !product_policy_action_is_deny (match->actual_action)
           && match->skimg2_scope_id != 0)
         product_packet_graph_dns_tcp_add_scope (context, match->skimg2_scope_id);
       if (!context->complete)
@@ -7035,7 +7054,7 @@ product_packet_graph_dns_tcp_record (void *opaque, const product_dns_tcp_event_t
       else if (status != PRODUCT_L4_POLICY_STATUS_OK
                && context->status == PRODUCT_L4_POLICY_STATUS_OK
                && !(context->match.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH
-                    && context->match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP))
+                    && product_policy_action_is_deny (context->match.actual_action)))
         {
           context->status = status;
           context->match = *match;
@@ -7070,7 +7089,7 @@ product_packet_graph_dns_tcp_commit (
       product_dns_tcp_event_t *ev = &d->event;
       const product_l4_policy_match_result_t *match = &ev->match;
       int frame_policy_ok = ev->status == PRODUCT_L4_POLICY_STATUS_OK
-        && match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP;
+        && !product_policy_action_is_deny (match->actual_action);
       int frame_allowed = packet_allowed && frame_policy_ok;
       if (frame_allowed)
         {
@@ -7113,7 +7132,8 @@ product_packet_graph_dns_tcp_commit (
         .declared_action = match->evaluation ? match->action : PRODUCT_L4_POLICY_ACTION_ALLOW,
         .actual_action = frame_allowed
           ? (match->evaluation ? match->actual_action : PRODUCT_L4_POLICY_ACTION_ALLOW)
-          : PRODUCT_L4_POLICY_ACTION_DROP,
+          : (product_policy_action_is_deny (match->actual_action)
+             ? match->actual_action : PRODUCT_L4_POLICY_ACTION_DROP),
         .mode = match->mode,
         .reason_id = match->reason_id,
         .terminal_preserved = ev->status != PRODUCT_L4_POLICY_STATUS_OK,
@@ -7356,7 +7376,7 @@ product_packet_graph_http_batch (
         return -1;     /* the staging evaluation reports the matcher error itself */
       product_policy_merge_stream_match (have_chosen, chosen, &result);
       if (result.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH
-          && result.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
+          && product_policy_action_is_deny (result.actual_action))
         { *refused = 1; *refused_target = target; return 1; }
       if (http_scopes && result.skimg2_scope_id != 0)
         product_packet_graph_skimg2_scopes_add (http_scopes, result.skimg2_scope_id);
@@ -8316,11 +8336,15 @@ product_packet_graph_policy_on_owner (
           pre_final_post = early;
           if (early.skimg2_default_drop)
             {
+              u8 def_act = product_skimg2_access_to_policy_action (
+                product_skimg2_default_action (snapshot.skimg2));
+              if (!product_policy_action_is_deny (def_act))
+                def_act = PRODUCT_L4_POLICY_ACTION_DROP;
               pre_final_post.evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
               pre_final_post.rule_index = UINT32_MAX;
               pre_final_post.mode = SKIMG2_MODE_ENFORCE;
-              pre_final_post.action = PRODUCT_L4_POLICY_ACTION_DROP;
-              pre_final_post.actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+              pre_final_post.action = def_act;
+              pre_final_post.actual_action = def_act;
               pre_final_post.stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
               if (snapshot.frame_tel)
                 snapshot.frame_tel->skimg2_drops++;
@@ -8410,7 +8434,7 @@ product_packet_graph_policy_on_owner (
               snapshot.position = PRODUCT_L4_POLICY_POSITION_POST;
               if (product_packet_graph_l4_view_evaluate (graph, lease, &snapshot, &fallback)
                   != PRODUCT_L4_POLICY_STATUS_OK
-                  || fallback.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
+                  || product_policy_action_is_deny (fallback.actual_action))
                 {
                   product_packet_graph_skimg2_record_scope_drop (
                     graph, lease, evaluation, SK_SCOPE_INVALID, 0);
@@ -8615,7 +8639,8 @@ product_packet_graph_policy_on_owner (
         {
           if (evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP)
             {
-              deferred_l4_match.actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+              if (!product_policy_action_is_deny (deferred_l4_match.actual_action))
+                deferred_l4_match.actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
               deferred_l4_match.stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
             }
           product_policy_frame_record_l4_match (
@@ -8626,7 +8651,8 @@ product_packet_graph_policy_on_owner (
         {
           if (evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP)
             {
-              deferred_l4_match.actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+              if (!product_policy_action_is_deny (deferred_l4_match.actual_action))
+                deferred_l4_match.actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
               deferred_l4_match.stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
             }
           product_policy_frame_record_l4_no_match (
@@ -8731,8 +8757,9 @@ product_packet_graph_policy_on_owner (
         }
     }
   int blocked_packet = result == PRODUCT_PACKET_OK && eligible && !post_flow
-    && evaluation->matched && evaluation->actual_action == PRODUCT_L4_POLICY_ACTION_DROP
-    && lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4;
+    && evaluation->matched && product_policy_action_is_deny (evaluation->actual_action)
+    && (lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+        || lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT);
   int obs_active = frame_ctx_valid
     ? snapshot.frame_tel->frame_obs_active : product_observation_active ();
   if ((observation.entry || blocked_packet) && obs_active)
@@ -8784,11 +8811,41 @@ product_packet_graph_policy_on_owner (
   if (result == PRODUCT_PACKET_OK) root_dns_return_policy (vm, buffer_index, lease, evaluation);
   u32 published_sequence = __atomic_load_n (&graph->policy_publish_sequence, __ATOMIC_ACQUIRE);
   evaluation->root_ct_fastpath_promote = 0;
+  int flow_may_touch_scope = 0;
+  if (has_scopes && snapshot.skimg2)
+    {
+      flow_may_touch_scope = product_skimg2_packet_may_touch_scope (
+        snapshot.skimg2,
+        (lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN) != 0,
+        lease->platform.uid,
+        (lease->platform.availability & PRODUCT_PLATFORM_CONTEXT_KNOWN) != 0,
+        lease->platform.network_context_id,
+        (lease->platform.availability & PRODUCT_PLATFORM_IFINDEX_KNOWN) != 0,
+        lease->platform.linux_ifindex);
+      if (!flow_may_touch_scope && policy_scope_id != 0)
+        flow_may_touch_scope = 1;
+      if (!flow_may_touch_scope && observation.entry && tel_worker < PRODUCT_GRAPH_WORKERS
+          && graph->flow_scopes[tel_worker] && observation.slot < graph->flow_capacity)
+        {
+          const product_flow_scope_slot_t *fs_chk =
+            &graph->flow_scopes[tel_worker][observation.slot];
+          for (u32 sb = 0; sb < SKIMG2_FLOW_MAX_BINDINGS; ++sb)
+            {
+              if (fs_chk->scope_ids[sb] != 0 || fs_chk->evicted_scope_ids[sb] != 0
+                  || fs_chk->bindings[sb].active)
+                {
+                  flow_may_touch_scope = 1;
+                  break;
+                }
+            }
+        }
+    }
   if (PREDICT_FALSE (__atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE))
       && result == PRODUCT_PACKET_OK
       && !trace
       && !scope_rejected
-      && !has_scopes
+      && !flow_may_touch_scope
+      && policy_scope_id == 0
       && !is_dns_tcp && !dns_observed && !dns_response_observed
       && !snapshot.dns_response && !tcp.dns_endpoint
       && !(snapshot.skimg2
@@ -8828,7 +8885,11 @@ product_packet_graph_policy_on_owner (
       if (product_flow_entry_mark_ct_fastpath_promoted (
             graph->flow_pools[tel_worker], observation.slot,
             observation.entry->incarnation))
-        evaluation->root_ct_fastpath_promote = 1;
+        {
+          evaluation->root_ct_fastpath_promote = 1;
+          if (obs_active)
+            product_observation_ct_fastpath_promoted (vm, observation.entry, observation.slot);
+        }
     }
 #ifdef SAKAMOTO_PRODUCT_POLICY_QUALIFICATION_COUNTERS
   evaluation->policy_qualified = evaluation->policy_qualified &&
@@ -8842,7 +8903,8 @@ product_packet_graph_policy_on_owner (
     lease->processing_bypass_reason == PRODUCT_PACKET_BYPASS_NONE &&
     (lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE ||
      (lease->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME &&
-      lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4));
+      (lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4 ||
+       lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT)));
 #endif
   if (worker)
     {
@@ -10718,3 +10780,67 @@ VLIB_CLI_COMMAND (set_product_root_ct_fastpath_command, static) = {
   .short_help = "set product root ct-fastpath enable|disable|reset",
   .function = set_product_root_ct_fastpath_cli,
 };
+
+int
+product_packet_graph_ct_fastpath_config (vlib_main_t *vm, uint8_t enable,
+                                         uint32_t flush_slot_mask,
+                                         uint64_t expected_generation,
+                                         uint8_t *active_enabled_out,
+                                         uint32_t *flushed_entries_out)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  if (flushed_entries_out)
+    *flushed_entries_out = 0U;
+  if (active_enabled_out)
+    *active_enabled_out =
+      __atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE);
+  if (!vm)
+    return -EINVAL;
+  if (expected_generation != 0U && graph->generation != expected_generation)
+    return -ESTALE;
+
+  if (!enable || flush_slot_mask != 0U)
+    {
+      vlib_worker_thread_barrier_sync (vm);
+      __atomic_store_n (&graph->root_ct_fastpath_enabled, 0U, __ATOMIC_RELEASE);
+      for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
+        if (graph->flow_pools[w])
+          product_flow_runtime_reset_ct_fastpath (graph->flow_pools[w]);
+      graph->root_ct_fastpath_resets++;
+      vlib_worker_thread_barrier_release (vm);
+    }
+
+  uint32_t flushed = 0U;
+  if (flush_slot_mask != 0U)
+    {
+#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+      if (active_enabled_out)
+        *active_enabled_out = 0U;
+      return -EOPNOTSUPP;
+#else
+      int rc = product_root_ct_netlink_clear_slot_mask (flush_slot_mask, &flushed);
+      if (flushed_entries_out)
+        *flushed_entries_out = flushed;
+      if (rc < 0)
+        {
+          if (active_enabled_out)
+            *active_enabled_out = 0U;
+          return rc;
+        }
+#endif
+    }
+
+  if (enable)
+    {
+      vlib_worker_thread_barrier_sync (vm);
+      __atomic_store_n (&graph->root_ct_fastpath_enabled, 1U, __ATOMIC_RELEASE);
+      vlib_worker_thread_barrier_release (vm);
+    }
+
+  if (active_enabled_out)
+    *active_enabled_out =
+      __atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE);
+  if (flushed_entries_out)
+    *flushed_entries_out = flushed;
+  return 0;
+}

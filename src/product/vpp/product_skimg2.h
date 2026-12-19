@@ -233,6 +233,13 @@ int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx
                              const char **name_out, uint16_t *len_out);
 /* Returns 1 iff rule `rule_idx` references SKIMG2_OP_DOMAIN_SET in its predicate. */
 int product_skimg2_rule_uses_domain(const product_skimg2_handle_t *h, uint32_t rule_idx);
+/* Subject-scoped fastpath gate: returns 1 if a packet with the given identity
+ * could match any scoped rule or scoped default action (Fail-Closed when a
+ * relevant subject kind has scoped rules and the packet's identity is unknown). */
+int product_skimg2_packet_may_touch_scope(const product_skimg2_handle_t *h,
+                                          int uid_known, uint32_t uid,
+                                          int net_ctx_known, uint32_t net_ctx,
+                                          int ifindex_known, uint32_t ifindex);
 
 /* Window-pinned epoch reclamation slot: at most 2 resident images (active +
  * at most 1 retired).

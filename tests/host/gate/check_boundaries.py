@@ -1815,7 +1815,7 @@ def graph():
                             else:
                                 yield f"B07 unexpected plugin link object in {_rel(file)}: {extra_obj} -> {src}"
         api = file.parent/"product_core.api.json"
-        if not api.is_file() or json.loads(api.read_text()).get("vl_api_version") != "0x970602b9":
+        if not api.is_file() or json.loads(api.read_text()).get("vl_api_version") != "0x8311a495":
             yield f"B08 generated API identity: {api}"
         for name in FAULT ^ controlled:
             yield f"B07 {_rel(file)} macro mismatch {name}"
@@ -1843,10 +1843,10 @@ observation_start observation_start_at observation_start_at_boot observation_que
 observation_saved_query observation_page_query policy_startup_state
 publish_network stop_root connect query query_diagnostics disconnect destroy sni_query""".split()}
 EXPORTS.update("sakamoto_product_control_" + n for n in
-               "start server_attach_session server_detach_session policy_boot_paths shutdown status".split())
+               "start server_attach_session server_detach_session server_set_ct_fastpath policy_boot_paths shutdown status".split())
 JNI = {"RuntimeControlNative": """Connect ObservationStart Query PolicyStartupState StopRoot
 PublishNetwork Disconnect Destroy ControlStart ControlAttachSession ControlDetachSession
-ControlPolicyBootPaths ControlShutdown ControlStatus""".split(), "MainActivity": ["Configure", "ClearHostBridge"]}
+ControlSetCtFastpath ControlPolicyBootPaths ControlShutdown ControlStatus""".split(), "MainActivity": ["Configure", "ClearHostBridge"]}
 PACKAGE = "com.sakamoto.snort.androidruntime"
 
 
@@ -1887,7 +1887,7 @@ def release_freshness(so, source):
 
 def abi():
     fixed = {"vpp.revision": PIN, "product.abi.version": "8", "product.api.version": "1",
-             "product.api.crc": "970602b9", "product.api.identity": "product_core.api/1.0.0@970602b9",
+             "product.api.crc": "8311a495", "product.api.identity": "product_core.api/1.0.0@8311a495",
              "product.plugin": "product_core_plugin.so", "vpp.core.patch.count": "6",
              "vpp.core.patch.sha256": PATCH}
     manifest = parse_properties(VPP/"product-vpp-artifact.properties")

@@ -1185,7 +1185,9 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
       lease->facts.destination_port != 53 || lease->facts.l4_status != PRODUCT_PACKET_L4_COMPLETE ||
       !lease->assignment.valid || !lease->policy_owner_ready ||
       (lease->terminal_intent != PRODUCT_PACKET_INTENT_NONE &&
-       !(lease->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME && lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4)))
+       !(lease->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME
+         && (lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+             || lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT))))
     return 0;
   unsigned index = vlib_get_worker_index (vm->thread_index);
   if (index >= root_dns_owner_count) return 0;
@@ -1732,7 +1734,9 @@ void product_root_dns_reply_complete (vlib_main_t *vm, uint32_t buffer,
   record->stage = 4; record->direction = PRODUCT_PACKET_DIRECTION_INPUT; record->packet_direction = 1;
   if (completion->terminal_intent != PRODUCT_PACKET_INTENT_PASS_ADAPTER)
     {
-      record->delivery = completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+      record->delivery =
+        (completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4
+         || completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT)
         ? PRODUCT_DNS_DELIVERY_POLICY_DROP : PRODUCT_DNS_DELIVERY_ADMISSION_FAILED;
       owner->return_policy_drop += record->delivery == PRODUCT_DNS_DELIVERY_POLICY_DROP;
     }

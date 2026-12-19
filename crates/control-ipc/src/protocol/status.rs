@@ -60,6 +60,16 @@ impl NetworkContext {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CtFastpathStatus {
+    pub enabled: bool,
+    pub slot_mask: u32,
+    pub epoch: u32,
+    pub max_epoch: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ControlRuntimeStatus {
     pub platform: Platform,
@@ -76,6 +86,8 @@ pub struct ControlRuntimeStatus {
     pub policy_effective_rules: Option<u32>,
     pub logical_hits: Option<u64>,
     pub actual_drops: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_fastpath: Option<CtFastpathStatus>,
 }
 
 impl ControlRuntimeStatus {
@@ -95,6 +107,7 @@ impl ControlRuntimeStatus {
             policy_effective_rules: None,
             logical_hits: None,
             actual_drops: None,
+            ct_fastpath: None,
         }
     }
 }

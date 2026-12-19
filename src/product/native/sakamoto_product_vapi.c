@@ -16,6 +16,7 @@
 #include "sakamoto_product_dns_config_copy.h"
 #include "../core/dns/product_dns_route.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -64,6 +65,8 @@ sakamoto_product_vapi_reply_size (vapi_msg_id_t id)
     return sizeof (vapi_msg_product_core_network_publish_reply);
   if (id == vapi_msg_id_product_core_root_stop_reply)
     return sizeof (vapi_msg_product_core_root_stop_reply);
+  if (id == vapi_msg_id_product_core_ct_fastpath_config_reply)
+    return sizeof (vapi_msg_product_core_ct_fastpath_config_reply);
   return 0;
 }
 
@@ -736,6 +739,86 @@ sakamoto_product_session_stop_root (sakamoto_product_session_t *session,
   if (rv != VAPI_OK || !call.called) session->connected = 0;
   code = rv == VAPI_OK && call.called ? call.code : SAKAMOTO_PRODUCT_INTERNAL_ERROR;
   if (code == SAKAMOTO_PRODUCT_OK) *out_stopped = call.stopped;
+done:
+  (void) session_unlock (session);
+  return code;
+}
+
+typedef struct {
+  bool called;
+  uint8_t active_enabled;
+  uint32_t flushed_entries;
+  uint32_t code;
+} ct_fastpath_config_call_t;
+
+static vapi_error_e
+ct_fastpath_config_reply (
+  vapi_ctx_t context, void *opaque, vapi_error_e rv, bool is_last,
+  vapi_payload_product_core_ct_fastpath_config_reply *reply)
+{
+  (void) context;
+  (void) is_last;
+  ct_fastpath_config_call_t *call = opaque;
+  call->called = true;
+  if (rv != VAPI_OK || !reply)
+    call->code = SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  else if (reply->retval != 0)
+    {
+      call->active_enabled = reply->active_enabled;
+      call->flushed_entries = reply->flushed_conntrack_entries;
+      call->code = reply->retval == -ESTALE
+        ? SAKAMOTO_PRODUCT_STALE_HANDLE
+        : SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+    }
+  else
+    {
+      call->active_enabled = reply->active_enabled;
+      call->flushed_entries = reply->flushed_conntrack_entries;
+      call->code = SAKAMOTO_PRODUCT_OK;
+    }
+  return VAPI_OK;
+}
+
+uint32_t
+sakamoto_product_session_ct_fastpath_config (
+  sakamoto_product_session_t *session, uint64_t expected_generation,
+  uint8_t enable, uint32_t flush_slot_mask,
+  uint8_t *out_active_enabled, uint32_t *out_flushed_entries)
+{
+  if (out_active_enabled) *out_active_enabled = 0U;
+  if (out_flushed_entries) *out_flushed_entries = 0U;
+  if (!session)
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (session_lock (session) != 0)
+    return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  uint32_t code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+  if (!session->connected
+      || (expected_generation != 0 && expected_generation != session->generation))
+    goto done;
+  code = SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+  if (!vapi_is_msg_available (session->context,
+                              vapi_msg_id_product_core_ct_fastpath_config)
+      || !vapi_is_msg_available (
+           session->context,
+           vapi_msg_id_product_core_ct_fastpath_config_reply))
+    goto done;
+  vapi_msg_product_core_ct_fastpath_config *message =
+    vapi_alloc_product_core_ct_fastpath_config (session->context);
+  code = SAKAMOTO_PRODUCT_ALLOCATION_FAILED;
+  if (!message) goto done;
+  message->payload.expected_generation = expected_generation;
+  message->payload.flush_slot_mask = flush_slot_mask;
+  message->payload.enable = enable ? 1U : 0U;
+  ct_fastpath_config_call_t call = {
+    .code = SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+  };
+  vapi_error_e rv = vapi_product_core_ct_fastpath_config (
+    session->context, message, ct_fastpath_config_reply, &call);
+  release_unsent_request (session, rv, call.called, message);
+  if (rv != VAPI_OK || !call.called) session->connected = 0;
+  code = rv == VAPI_OK && call.called ? call.code : SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  if (out_active_enabled) *out_active_enabled = call.active_enabled;
+  if (out_flushed_entries) *out_flushed_entries = call.flushed_entries;
 done:
   (void) session_unlock (session);
   return code;

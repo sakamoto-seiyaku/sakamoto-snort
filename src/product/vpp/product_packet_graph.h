@@ -333,4 +333,11 @@ void product_packet_graph_dns_transport_bound(vlib_main_t *, uint64_t generation
 /* Owner-local idle reclamation of per-owner flow runtime, scope, and plan pages. */
 void product_packet_graph_reclaim_idle_owner (vlib_main_t *vm);
 
+/* Dynamic Root ct-fastpath gate and native ctnetlink slot flush (main thread). */
+int product_packet_graph_ct_fastpath_config (vlib_main_t *vm, uint8_t enable,
+                                             uint32_t flush_slot_mask,
+                                             uint64_t expected_generation,
+                                             uint8_t *active_enabled_out,
+                                             uint32_t *flushed_entries_out);
+
 #endif

@@ -1404,6 +1404,7 @@ product_flow_entry_mark_ct_fastpath_promoted (product_flow_runtime_t *pool,
       || entry->http.ct_fastpath_promoted)
     return 0;
   entry->http.ct_fastpath_promoted = 1U;
+  entry->http.ct_fastpath_ever_promoted = 1U;
   return 1;
 }
 

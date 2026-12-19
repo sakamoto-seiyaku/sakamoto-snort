@@ -2238,7 +2238,7 @@ add_test(real "a\"b\\c" [==[one
             fake_cache = Path(tmp) / "cache"
             fake_plugin = fake_cache / "host/vpp-native/product-plugin-build"
             fake_plugin.mkdir(parents=True)
-            (fake_plugin / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x970602b9"}))
+            (fake_plugin / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x8311a495"}))
             graph_c = ci.ROOT / "src/product/vpp/product_packet_graph.c"
             (fake_plugin / "build.ninja").write_text(
                 f"# build CMakeFiles/product_core_plugin.dir/product_packet_graph.c.o: C_COMPILER__p {graph_c}\n"
@@ -2259,7 +2259,7 @@ add_test(real "a\"b\\c" [==[one
             # Duplicated plugin object + debug fault-hooks macro=0 drift must both be rejected.
             fake_dbg = fake_cache / "android/arm64-debug-fault-hooks/product-plugin-build"
             (fake_dbg / "CMakeFiles").mkdir(parents=True)
-            (fake_dbg / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x970602b9"}))
+            (fake_dbg / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x8311a495"}))
             (fake_dbg / "CMakeCache.txt").write_text("SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS:BOOL=ON\nANDROID:BOOL=ON\n")
             (fake_dbg / "CMakeFiles/rules.ninja").write_text(
                 f"rule C_COMPILER__p\n  command = /usr/bin/{cc_tok} $DEFINES $INCLUDES $FLAGS -c $in -o $out\n"
@@ -3965,6 +3965,26 @@ with open('pid', 'w') as stream:
             with open(lock_file, "r+", encoding="utf-8") as fh:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+class ProductVapiReplySizeTableTest(unittest.TestCase):
+    """The product-private VAPI dispatcher silently drops any reply whose id has
+    no `sakamoto_product_vapi_reply_size` entry (callback never runs, the call
+    times out with VAPI_EAGAIN and the session is retired).  Every
+    `define product_core_*_reply` in the API file must therefore be listed."""
+
+    def test_every_api_reply_has_a_reply_size_entry(self):
+        api = (ci.ROOT / "src/product/vpp/product_core.api").read_text(encoding="utf-8")
+        replies = set(re.findall(r"^define\s+(product_core_\w+_reply)\b", api, flags=re.M))
+        self.assertGreaterEqual(len(replies), 11, replies)
+        source = (ci.ROOT / "src/product/native/sakamoto_product_vapi.c").read_text(encoding="utf-8")
+        start = source.index("sakamoto_product_vapi_reply_size (vapi_msg_id_t id)")
+        body = source[start:source.index("\n}\n", start)]
+        sized = set(re.findall(r"vapi_msg_id_(product_core_\w+_reply)\)\s*return sizeof \(vapi_msg_(\w+)\)", body))
+        for ident, struct in sized:
+            self.assertEqual(ident, struct, f"reply size entry mismatch {ident} vs {struct}")
+        missing = replies - {ident for ident, _ in sized}
+        self.assertFalse(missing, f"replies without sakamoto_product_vapi_reply_size entry: {sorted(missing)}")
 
 
 if __name__ == "__main__":

@@ -314,6 +314,13 @@ uint32_t sakamoto_product_session_stop_root(
     sakamoto_product_session_t *session, uint64_t expected_generation,
     uint32_t *out_stopped);
 
+/* Configure Root ct-fastpath promotion and optionally clear slot_mask bits
+ * in kernel conntrack via native NETLINK_NETFILTER (for epoch wrap). */
+uint32_t sakamoto_product_session_ct_fastpath_config(
+    sakamoto_product_session_t *session, uint64_t expected_generation,
+    uint8_t enable, uint32_t flush_slot_mask,
+    uint8_t *out_active_enabled, uint32_t *out_flushed_entries);
+
 /* Retires transport state but keeps a tombstone so stale use is explicit. */
 uint32_t sakamoto_product_session_disconnect(
     sakamoto_product_session_t *session);

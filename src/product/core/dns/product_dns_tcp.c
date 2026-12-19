@@ -242,7 +242,7 @@ static void coverage(const product_dns_tcp_input_t *input,unsigned reason,
 }
 static int policy_rejection(const product_dns_tcp_input_t *input,const product_dns_tcp_event_t *event)
 {
-  if(event->status || event->match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP) return 0;
+  if(event->status || !product_policy_action_is_deny(event->match.actual_action)) return 0;
   if(input->custom_is_domain_drop)
     return input->custom_is_domain_drop(input->custom_match_context,&event->match);
   return 0;
@@ -333,7 +333,7 @@ static int recheck(product_dns_tcp_flow_t *flow,product_dns_owner_t *requests,co
       current_names(input,&event);match_event(input,flow,&event,&identity);
       int restriction=policy_rejection(input,&event);
       if(!flow->retired && !event.status &&
-          event.match.actual_action==PRODUCT_L4_POLICY_ACTION_DROP && !restriction)
+          product_policy_action_is_deny(event.match.actual_action) && !restriction)
         {
           /* A retained question/answer is not this packet's generic tuple or
            * direction. Do not publish its pure-generic winner as a new DNS
@@ -341,7 +341,7 @@ static int recheck(product_dns_tcp_flow_t *flow,product_dns_owner_t *requests,co
           flow->blocked=0;continue;
         }
       if(event.stage==1 && !event.status && !flow->retired &&
-          event.match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP &&
+          !product_policy_action_is_deny(event.match.actual_action) &&
           event.facts.correlation==PRODUCT_DNS_CORRELATION_NONE)
         {
           if(input->defer_remember)
@@ -396,7 +396,7 @@ static void complete_message(product_dns_tcp_owner_t *owner,product_dns_owner_t 
       name->length=event.facts.question.name_length;
       memcpy(name->name,event.facts.question.name,sizeof(name->name));
       current_names(input,&event);match_event(input,flow,&event,&identity);
-      if(!event.status && event.match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP)
+      if(!event.status && !product_policy_action_is_deny(event.match.actual_action))
         {
           if(input->defer_remember)
             {
