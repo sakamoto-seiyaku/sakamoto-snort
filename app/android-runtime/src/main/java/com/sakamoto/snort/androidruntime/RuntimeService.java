@@ -238,18 +238,31 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             appendLog("control_ipc=listen_failed");
         } else if (productCoreSession != null && productCaptureStarted
                 && snapshot != null && RuntimeSnapshot.STATE_RUNNING.equals(snapshot.state)) {
-            attachControlSession(productCoreSession);
+            if (!attachControlSession(productCoreSession)) {
+                appendLog("control_ipc=reattach_failed");
+            }
         }
     }
 
-    private void attachControlSession(RuntimeControlNative.Session session) {
+    private boolean ensureControlServerReady() {
+        if (controlServer != 0L) return true;
+        openControlListener(null);
+        return controlServer != 0L;
+    }
+
+    private boolean attachControlSession(RuntimeControlNative.Session session) {
         long server = controlServer;
-        if (server == 0L || session == null || !session.isConnected()) return;
+        if (server == 0L || session == null || !session.isConnected()) {
+            appendLog("control_ipc=attach_session_unavailable server=" + server);
+            return false;
+        }
         int code = session.attachToControlServer(server, observationStorePath().getAbsolutePath());
         if (code != 0) {
             appendLog("control_ipc=attach_session_failed code=" + code
                     + " generation=" + session.generation());
+            return false;
         }
+        return true;
     }
 
     private void detachControlSession() {
@@ -980,16 +993,34 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                     activeWorkerPlacement, activeTunIoCpuId, vpnPacketProfile,
                     nativeBuffers, vpnHevValidation, hevLimits, hevFlowEntries);
             productCoreOwnerWritten = true;
-            File ruleDirectory = new File(getFilesDir(), "rule-configuration");
-            if (!ruleDirectory.isDirectory() && !ruleDirectory.mkdirs())
-                throw new IOException("cannot create VPP rule configuration directory");
+            if (!ensureControlServerReady()) {
+                failProductCoreGeneration("control_ipc_unavailable",
+                        "Local control server must be ready before launching Product Core");
+                return;
+            }
+            String[] bootPolicy = RuntimeControlNative.controlPolicyBootPaths(controlServer);
+            File skimg2Dir;
+            String skimg2BootPath;
+            if (bootPolicy != null && bootPolicy.length == 2
+                    && bootPolicy[0] != null && !bootPolicy[0].isEmpty()) {
+                skimg2Dir = new File(bootPolicy[0]).getCanonicalFile();
+                skimg2BootPath = bootPolicy[1] == null ? "" : bootPolicy[1];
+            } else {
+                File storeParent = observationStorePath().getParentFile();
+                if (storeParent == null) storeParent = getFilesDir();
+                skimg2Dir = new File(new File(storeParent, "rule-configuration"), "skimg2");
+                if (!skimg2Dir.isDirectory() && !skimg2Dir.mkdirs())
+                    throw new IOException("cannot create SKIMG002 policy directory");
+                skimg2Dir = skimg2Dir.getCanonicalFile();
+                skimg2BootPath = "";
+            }
 
             File runtime = new File(profileRoot, "runtime");
             if (selected == RuntimeProfile.ROOT) {
                 rootFaultChannel = RootFaultChannel.bind(runtime);
                 appendLog("product_root_prelaunch_cleanup=clean generation=" + generation);
             }
-            Process process = vpp.launch(payload, profileRoot, owner, new File(ruleDirectory, "rules.conf"),
+            Process process = vpp.launch(payload, profileRoot, owner, skimg2Dir, skimg2BootPath,
                     getApplicationInfo().uid, activeWorkerPlacement.ownerCount, activeTunIoCpuId,
                     vpnProductFlowStack, vpnGraphValidation, vpnHevValidation, hevLimits, activeBrokerTiming,
                     rootFaultChannel == null ? null : rootFaultChannel.path(), rootNfqueueFaultMode,
@@ -1153,7 +1184,11 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 return;
             }
             productCaptureStarted = true;
-            attachControlSession(session);
+            if (!attachControlSession(session)) {
+                failProductCoreGeneration("control_ipc_attach_failed",
+                        "Product Core session could not attach to the local control server");
+                return;
+            }
             if (!publishProductCoreRunning(status, ProductCoreLifecycle.UNKNOWN_PID)) {
                 failProductCoreGeneration("runtime_state_persistence_unavailable",
                         "Product Core identity could not be published");

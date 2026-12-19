@@ -536,7 +536,6 @@ class ActiveDocsAlignmentTest(unittest.TestCase):
                              {f"{tree}:{name}" for name in data[tree].keys()-delegated})
             jobs.update({j.name: j for j in planned})
         self.assertEqual(jobs["root:"+ci.VAPI].after, planner.RUST)
-        self.assertEqual(jobs["root:"+planner.STATIC].tokens, 6)
         fixtures = str(ci.TREES["root"] / "fixtures")
         for job in jobs.values():
             self.assertEqual(job.env["SAKAMOTO_HOST_FIXTURES_DIR"], fixtures)
@@ -1264,9 +1263,8 @@ add_test(real "a\"b\\c" [==[one
         import io
         fixtures_dir = ci.TREES["root"] / "fixtures"
         audit_lib = fixtures_dir / "libruntime_exec_audit.so"
-        ref_so = fixtures_dir / "libpolicy_reference_base.so"
         exe_fix = fixtures_dir / "sakamoto-fixture-vpn-return-0"
-        self.assertTrue(audit_lib.is_file() and ref_so.is_file() and exe_fix.is_file())
+        self.assertTrue(audit_lib.is_file() and exe_fix.is_file())
         with tempfile.TemporaryDirectory() as tmp:
             out_exec = Path(tmp) / "exec.txt"
             code, report = runtime.audit([str(exe_fix)], fixtures_out=out_exec)
@@ -1285,10 +1283,10 @@ add_test(real "a\"b\\c" [==[one
 
             out_dlopen = Path(tmp) / "dlopen.txt"
             code, report = runtime.audit(
-                [sys.executable, "-B", "-c", f"import ctypes; ctypes.CDLL({str(ref_so)!r})"],
+                [sys.executable, "-B", "-c", f"import ctypes; ctypes.CDLL({str(audit_lib)!r})"],
                 fixtures_out=out_dlopen)
             self.assertEqual((code, report), (0, ""))
-            self.assertIn(f"dlopen\t{ref_so.name}", out_dlopen.read_text().splitlines())
+            self.assertIn(f"dlopen\t{audit_lib.name}", out_dlopen.read_text().splitlines())
 
             out_noop = Path(tmp) / "noop.txt"
             code, report = runtime.audit(
@@ -1301,12 +1299,11 @@ add_test(real "a\"b\\c" [==[one
         # targets, and rejects wrong event kind (exec cannot satisfy shared .so).
         audit_name, expected_gate, _ = ci.load_fixture_manifest()
         self.assertEqual(audit_name, "libruntime_exec_audit.so")
-        self.assertEqual(len(expected_gate), 72)
-        self.assertEqual(expected_gate.get("libpolicy_reference_base.so"), "shared")
-        self.assertEqual(expected_gate.get("libpolicy_reference_prepared.so"), "shared")
+        self.assertEqual(len(expected_gate), 68)
+        synthetic_gate = {**expected_gate, "libsynthetic_shared_fixture.so": "shared"}
         expected_typed = {
             ("dlopen" if kind == "shared" else "exec", name)
-            for name, kind in expected_gate.items()
+            for name, kind in synthetic_gate.items()
         }
         data = ci.inventory()
         req = ci.required_results(data).union(planner.RUST)
@@ -1314,7 +1311,7 @@ add_test(real "a\"b\\c" [==[one
             mf = Path(tmp) / "manifest.json"
             mf.write_text(json.dumps({
                 "audit": "libruntime_exec_audit.so",
-                "gate": expected_gate,
+                "gate": synthetic_gate,
                 "qualification": {
                     "sakamoto-fixture-flow-tcp-ovs-oracle": "shared",
                     "sakamoto-fixture-flow-tcp-ovs-diff": "executable",
@@ -1328,20 +1325,20 @@ add_test(real "a\"b\\c" [==[one
             pool.results = {name: "PASS" for name in req}
             pool.executed = set(req)
             pool.audited_pass_jobs = 1
-            pool.observed_fixtures = (set(expected_typed) - {("dlopen", "libpolicy_reference_base.so")}) | {
-                ("exec", "libpolicy_reference_base.so")
+            pool.observed_fixtures = (set(expected_typed) - {("dlopen", "libsynthetic_shared_fixture.so")}) | {
+                ("exec", "libsynthetic_shared_fixture.so")
             }
             buf = io.StringIO()
             with patch.object(sys, "stdout", buf):
                 pool.check_coverage(data, manifest_path=mf)
             self.assertEqual(pool.results["coverage"], "FAIL")
-            self.assertIn("libpolicy_reference_base.so(dlopen)", buf.getvalue())
+            self.assertIn("libsynthetic_shared_fixture.so(dlopen)", buf.getvalue())
             pool.observed_fixtures = set(expected_typed)
             buf2 = io.StringIO()
             with patch.object(sys, "stdout", buf2):
                 pool.check_coverage(data, manifest_path=mf)
             self.assertEqual(pool.results["coverage"], "PASS")
-            self.assertIn("fixtures_executed=72/72", buf2.getvalue())
+            self.assertIn("fixtures_executed=69/69", buf2.getvalue())
 
     def test_b10_wrapper_and_ctest_command_position_checks(self):
         # Minor 1 / R13-N04 / R14-N03: unified command-position check across Shell, Python, and CTest.
@@ -2241,7 +2238,7 @@ add_test(real "a\"b\\c" [==[one
             fake_cache = Path(tmp) / "cache"
             fake_plugin = fake_cache / "host/vpp-native/product-plugin-build"
             fake_plugin.mkdir(parents=True)
-            (fake_plugin / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x234ae7f6"}))
+            (fake_plugin / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x970602b9"}))
             graph_c = ci.ROOT / "src/product/vpp/product_packet_graph.c"
             (fake_plugin / "build.ninja").write_text(
                 f"# build CMakeFiles/product_core_plugin.dir/product_packet_graph.c.o: C_COMPILER__p {graph_c}\n"
@@ -2262,7 +2259,7 @@ add_test(real "a\"b\\c" [==[one
             # Duplicated plugin object + debug fault-hooks macro=0 drift must both be rejected.
             fake_dbg = fake_cache / "android/arm64-debug-fault-hooks/product-plugin-build"
             (fake_dbg / "CMakeFiles").mkdir(parents=True)
-            (fake_dbg / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x234ae7f6"}))
+            (fake_dbg / "product_core.api.json").write_text(json.dumps({"vl_api_version": "0x970602b9"}))
             (fake_dbg / "CMakeCache.txt").write_text("SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS:BOOL=ON\nANDROID:BOOL=ON\n")
             (fake_dbg / "CMakeFiles/rules.ninja").write_text(
                 f"rule C_COMPILER__p\n  command = /usr/bin/{cc_tok} $DEFINES $INCLUDES $FLAGS -c $in -o $out\n"
@@ -3682,7 +3679,7 @@ add_test(real "a\"b\\c" [==[one
         sources = set(artifact.product_sources(ROOT))
         self.assertTrue({ROOT/"Cargo.lock", ROOT/"Cargo.toml", ROOT/"crates/product-core/build.rs",
                          ROOT/"crates/product-native-sys/build.rs"} <= sources)
-        for directory in ("control-ipc", "product-observation", "product-store", "product-native-sys",
+        for directory in ("control-ipc", "skimg", "product-observation", "product-store", "product-native-sys",
                           "product-core", "product-runtime-ffi", "product-host", "svi-core", "svi-ffi"):
             self.assertTrue(any(p.is_relative_to(ROOT/"crates"/directory/"src") for p in sources))
         self.assertIn(ROOT/"crates/svi-core/src/lib.rs", sources)
@@ -3690,7 +3687,7 @@ add_test(real "a\"b\\c" [==[one
         self.assertIn(ROOT/"tools/product/build-svi-ffi.sh", sources)
         for layer in ("include", "core", "runtime", "adapters", "bridge", "native", "vpp", "cmake"):
             self.assertTrue(any(p.is_relative_to(ROOT/"src/product"/layer) for p in sources))
-        for name in ("rax/rax_malloc.h", "hev/CMakeLists.txt", "cares/sources.cmake",
+        for name in ("hev/CMakeLists.txt", "cares/sources.cmake",
                      "mbedtls/CMakeLists.txt"):
             self.assertIn(ROOT/"third_party"/name, sources)
         self.assertEqual(identity.product_sources(), sorted(sources, key=os.fsencode))

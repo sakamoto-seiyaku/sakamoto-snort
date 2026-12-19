@@ -296,6 +296,7 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                     address: Some("1.1.1.1".into()),
                     port: 53,
                 }),
+                dns_spec: None,
                 active_dns: Some(DnsEndpointState {
                     enabled: false,
                     address: None,
@@ -330,6 +331,7 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                 compiler_status: 0,
                 active_versions: vec![],
                 dns: None,
+                dns_spec: None,
                 active_dns: None,
                 configuration: Some(RuleDocument::empty()),
                 export_error: None,

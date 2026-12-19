@@ -24,7 +24,7 @@ int
 product_dns_response_eligible (const product_packet_lease_t *lease);
 void
 product_dns_project_context (product_dns_context_t *context, const product_packet_lease_t *lease,
-                             const product_domains_t *domains, int current, int query);
+                             int current, int query);
 product_dns_payload_t
 product_dns_payload_span (const product_packet_facts_t *facts, const uint8_t *data,
                           uint32_t available);

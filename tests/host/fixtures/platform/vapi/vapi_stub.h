@@ -223,21 +223,50 @@ typedef vapi_error_e (*vapi_product_core_sni_query_callback_t)(vapi_ctx_t,void *
 extern vapi_msg_id_t vapi_msg_id_product_core_sni_query, vapi_msg_id_product_core_sni_query_reply;
 vapi_msg_product_core_sni_query *vapi_alloc_product_core_sni_query(vapi_ctx_t);
 vapi_error_e vapi_product_core_sni_query(vapi_ctx_t,vapi_msg_product_core_sni_query *,vapi_product_core_sni_query_callback_t,void *);
-#include "sakamoto_product_rule_config.h"
+#include "sakamoto_product_dns_config.h"
 typedef struct {
-  struct { uint64_t generation; uint32_t schema, operation; uint64_t expected_saved_revision;
-    sakamoto_product_config_rule_t rule; uint32_t count, reserved; sakamoto_product_direct_rule_t rules[256]; sakamoto_product_rule_graph_t graph; sakamoto_product_domains_t domains; sakamoto_product_config_metadata_t metadata; sakamoto_product_dns_config_t dns; } payload;
-} vapi_msg_product_core_rule_config;
-typedef struct { int32_t retval; uint64_t generation, saved_revision, active_revision,
-  saved_rule_version, active_rule_version; uint32_t result, save_error, compile_error;
-  sakamoto_product_config_rule_t rule; uint32_t count, active_count, error_index, compiler_status; sakamoto_product_direct_rule_t rules[256]; uint64_t active_versions[256]; sakamoto_product_rule_graph_t graph; sakamoto_product_domains_t domains; sakamoto_product_config_metadata_t metadata; sakamoto_product_dns_config_t dns, active_dns; } vapi_payload_product_core_rule_config_reply;
-typedef vapi_error_e (*vapi_product_core_rule_config_callback_t)(vapi_ctx_t, void *,
-  vapi_error_e, bool, vapi_payload_product_core_rule_config_reply *);
-extern vapi_msg_id_t vapi_msg_id_product_core_rule_config;
-extern vapi_msg_id_t vapi_msg_id_product_core_rule_config_reply;
-vapi_msg_product_core_rule_config *vapi_alloc_product_core_rule_config(vapi_ctx_t);
-vapi_error_e vapi_product_core_rule_config(vapi_ctx_t, vapi_msg_product_core_rule_config *,
-  vapi_product_core_rule_config_callback_t, void *);
+  struct { uint64_t generation, max_bytes; char path[256]; } payload;
+} vapi_msg_product_core_skimg2_publish;
+typedef struct {
+  int32_t retval; uint32_t error_code; uint64_t generation, active_revision, epoch, snapshot_hash;
+  uint32_t rule_count, domain_count, scope_count;
+} vapi_payload_product_core_skimg2_publish_reply;
+typedef vapi_error_e (*vapi_product_core_skimg2_publish_callback_t)(vapi_ctx_t, void *,
+  vapi_error_e, bool, vapi_payload_product_core_skimg2_publish_reply *);
+extern vapi_msg_id_t vapi_msg_id_product_core_skimg2_publish;
+extern vapi_msg_id_t vapi_msg_id_product_core_skimg2_publish_reply;
+vapi_msg_product_core_skimg2_publish *vapi_alloc_product_core_skimg2_publish(vapi_ctx_t);
+vapi_error_e vapi_product_core_skimg2_publish(vapi_ctx_t, vapi_msg_product_core_skimg2_publish *,
+  vapi_product_core_skimg2_publish_callback_t, void *);
+
+typedef struct {
+  struct { uint64_t generation; } payload;
+} vapi_msg_product_core_skimg2_clear;
+typedef struct {
+  int32_t retval; uint64_t generation, epoch;
+} vapi_payload_product_core_skimg2_clear_reply;
+typedef vapi_error_e (*vapi_product_core_skimg2_clear_callback_t)(vapi_ctx_t, void *,
+  vapi_error_e, bool, vapi_payload_product_core_skimg2_clear_reply *);
+extern vapi_msg_id_t vapi_msg_id_product_core_skimg2_clear;
+extern vapi_msg_id_t vapi_msg_id_product_core_skimg2_clear_reply;
+vapi_msg_product_core_skimg2_clear *vapi_alloc_product_core_skimg2_clear(vapi_ctx_t);
+vapi_error_e vapi_product_core_skimg2_clear(vapi_ctx_t, vapi_msg_product_core_skimg2_clear *,
+  vapi_product_core_skimg2_clear_callback_t, void *);
+
+typedef struct {
+  struct { uint64_t generation, revision; uint32_t op; sakamoto_product_dns_config_t dns; } payload;
+} vapi_msg_product_core_dns_config;
+typedef struct {
+  int32_t retval; uint32_t error_code; uint64_t generation, active_revision;
+  sakamoto_product_dns_config_t dns;
+} vapi_payload_product_core_dns_config_reply;
+typedef vapi_error_e (*vapi_product_core_dns_config_callback_t)(vapi_ctx_t, void *,
+  vapi_error_e, bool, vapi_payload_product_core_dns_config_reply *);
+extern vapi_msg_id_t vapi_msg_id_product_core_dns_config;
+extern vapi_msg_id_t vapi_msg_id_product_core_dns_config_reply;
+vapi_msg_product_core_dns_config *vapi_alloc_product_core_dns_config(vapi_ctx_t);
+vapi_error_e vapi_product_core_dns_config(vapi_ctx_t, vapi_msg_product_core_dns_config *,
+  vapi_product_core_dns_config_callback_t, void *);
 
 typedef struct __attribute__((__packed__)) {
   uint16_t _vl_msg_id;
@@ -265,8 +294,16 @@ typedef struct __attribute__((__packed__)) {
 } vapi_msg_product_core_sni_query_reply;
 typedef struct __attribute__((__packed__)) {
   vapi_type_msg_header1_t header;
-  vapi_payload_product_core_rule_config_reply payload;
-} vapi_msg_product_core_rule_config_reply;
+  vapi_payload_product_core_skimg2_publish_reply payload;
+} vapi_msg_product_core_skimg2_publish_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_skimg2_clear_reply payload;
+} vapi_msg_product_core_skimg2_clear_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_dns_config_reply payload;
+} vapi_msg_product_core_dns_config_reply;
 typedef struct __attribute__((__packed__)) {
   vapi_type_msg_header1_t header;
   vapi_payload_product_core_network_publish_reply payload;
@@ -290,8 +327,12 @@ typedef struct __attribute__((__packed__)) {
   vapi_msg_id_t vapi_msg_id_product_core_flow_query_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_sni_query; \
   vapi_msg_id_t vapi_msg_id_product_core_sni_query_reply; \
-  vapi_msg_id_t vapi_msg_id_product_core_rule_config; \
-  vapi_msg_id_t vapi_msg_id_product_core_rule_config_reply; \
+  vapi_msg_id_t vapi_msg_id_product_core_skimg2_publish; \
+  vapi_msg_id_t vapi_msg_id_product_core_skimg2_publish_reply; \
+  vapi_msg_id_t vapi_msg_id_product_core_skimg2_clear; \
+  vapi_msg_id_t vapi_msg_id_product_core_skimg2_clear_reply; \
+  vapi_msg_id_t vapi_msg_id_product_core_dns_config; \
+  vapi_msg_id_t vapi_msg_id_product_core_dns_config_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_status; \
   vapi_msg_id_t vapi_msg_id_product_core_status_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_diagnostics; \

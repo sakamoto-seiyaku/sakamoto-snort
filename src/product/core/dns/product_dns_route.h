@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef SAKAMOTO_PRODUCT_DNS_ROUTE_H
 #define SAKAMOTO_PRODUCT_DNS_ROUTE_H
-#include "../../include/sakamoto_product_rule_config.h"
+#include "../../include/sakamoto_product_dns_config.h"
 #include "../recognition/product_text.h"
 
 /* Scoped link-local IPv6 needs an interface contract, absent from this profile. */

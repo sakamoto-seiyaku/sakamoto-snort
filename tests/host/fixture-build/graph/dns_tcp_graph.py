@@ -66,33 +66,183 @@ typedef struct {
  product_dns_tcp_owner_t dns_tcp[2];
  product_dns_tcp_deferred_scratch_t *dns_tcp_deferred[2];
  product_flow_runtime_t *flow_pools[2];
+ u64 skimg2_shadows;
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
+typedef struct { u64 skimg2_shadows; } product_policy_frame_telemetry_t;
 typedef struct {
- u64 generation;product_domains_t *domains;product_l4_policy_view_t view;product_dns_proxy_route_t dns;
+ u64 generation;product_dns_proxy_route_t dns;
 } bank_t;
 static bank_t bank;
+static product_dns_test_policy_t test_policy;
 typedef struct {
- bank_t *bank;
+ bank_t *dns_bank;
  struct {u64 generation,revision,snapshot_hash;} identity;
  unsigned trace;
  const void *skimg2;
+ product_policy_frame_telemetry_t *frame_tel;
  product_dns_assoc_admission_t assoc;
 } product_policy_snapshot_t;
+typedef struct {
+ const product_policy_snapshot_t *base;
+ u32 pending_pre_shadows;
+} product_dns_tcp_match_ctx_t;
+static inline void product_packet_graph_sub_skimg2_shadows(
+ product_packet_graph_main_t *graph, product_policy_frame_telemetry_t *frame_tel, u32 overlap) {
+ if (!overlap) return;
+ if (frame_tel) {
+  frame_tel->skimg2_shadows = frame_tel->skimg2_shadows >= overlap ? frame_tel->skimg2_shadows - overlap : 0;
+ } else {
+  graph->skimg2_shadows = graph->skimg2_shadows >= overlap ? graph->skimg2_shadows - overlap : 0;
+ }
+}
 static uint32_t product_skimg2_scope_count(const void *h) { (void)h; return 0; }
 static int product_skimg2_rule_name(const void *h, uint32_t idx, const char **name, uint16_t *len) {
  (void)h; (void)idx; (void)name; (void)len; return 0;
+}
+static product_l4_policy_status_t eval_test_policy(
+ const product_dns_test_policy_t *p, const product_l4_policy_packet_t *packet,
+ const char *domain, uint16_t domain_len, product_l4_policy_position_t position,
+ product_l4_policy_match_result_t *out) {
+ if (!packet || !out) return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
+ (void)product_dns_test_policy_eval;
+ memset(out, 0, sizeof(*out));
+ out->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+ out->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
+ out->stage_verdict = PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+ if (!p || p->count == 0) return PRODUCT_L4_POLICY_STATUS_OK;
+ int used[16] = {0};
+ for (uint32_t step = 0; step < p->count && step < 16; ++step) {
+  uint32_t best = UINT32_MAX;
+  for (uint32_t i = 0; i < p->count && i < 16; ++i) {
+   if (used[i]) continue;
+   if (best == UINT32_MAX || p->rules[i].priority < p->rules[best].priority ||
+       (p->rules[i].priority == p->rules[best].priority && p->rules[i].order < p->rules[best].order))
+    best = i;
+  }
+  if (best == UINT32_MAX) break;
+  used[best] = 1;
+  const product_dns_test_rule_t *r = &p->rules[best];
+  if (position == PRODUCT_L4_POLICY_POSITION_PRE &&
+      (r->require_app_proto_known || (r->match_mode != 0 && r->domain != NULL))) {
+   out->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+   out->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
+   out->skimg2_deferred_to_post = 1;
+   product_packet_graph_main.skimg2_shadows += out->skimg2_shadow_count;
+   return PRODUCT_L4_POLICY_STATUS_OK;
+  }
+  if (r->or_protocol == 0xFEu) {
+   if (r->uid != UINT32_MAX && (!packet->uid_known || packet->uid != r->uid)) continue;
+   int dm = (packet->domain_available && domain && domain_len > 0 && r->domain &&
+             product_dns_test_domain_matches(domain, domain_len, r->domain, r->match_mode));
+   int dir_m = (packet->direction == r->direction);
+   if (!dm && !dir_m) continue;
+  } else if (!product_dns_test_rule_matches(packet, domain, domain_len, r)) {
+   continue;
+  }
+  if (r->mode == 1) {
+   if (out->skimg2_shadow_count == 0) {
+    out->skimg2_shadow_rule_id = r->rule_id;
+    out->skimg2_shadow_rule_index = best;
+    out->skimg2_shadow_winner_rank = step;
+    out->skimg2_shadow_reason_id = r->reason_id;
+    out->skimg2_shadow_declared_action = r->action;
+   }
+   out->skimg2_shadow_count++;
+   continue;
+  }
+  out->evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
+  out->rule_id = r->rule_id;
+  out->rule_index = best;
+  out->winner_rank = step;
+  out->reason_id = r->reason_id;
+  out->action = r->action;
+  out->actual_action = r->action;
+  out->mode = r->mode;
+  out->stage_verdict = (r->action == PRODUCT_L4_POLICY_ACTION_DROP)
+   ? PRODUCT_L4_POLICY_VERDICT_DROP : PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+  product_packet_graph_main.skimg2_shadows += out->skimg2_shadow_count;
+  return PRODUCT_L4_POLICY_STATUS_OK;
+ }
+ product_packet_graph_main.skimg2_shadows += out->skimg2_shadow_count;
+ return PRODUCT_L4_POLICY_STATUS_OK;
 }
 static product_l4_policy_status_t product_packet_graph_dns_tcp_skimg2_match(
  void *opaque, const product_l4_policy_packet_t *packet,
  const product_dns_response_t *facts, uint8_t stage,
  product_l4_policy_position_t position, product_l4_policy_match_result_t *match) {
- (void)opaque;(void)packet;(void)facts;(void)stage;(void)position;(void)match;assert(0);
- return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
+ product_dns_tcp_match_ctx_t *mctx = (product_dns_tcp_match_ctx_t *)opaque;
+ const product_policy_snapshot_t *snap = mctx ? mctx->base : NULL;
+ const product_dns_test_policy_t *p = snap ? (const product_dns_test_policy_t *)snap->skimg2 : NULL;
+ product_l4_policy_status_t st;
+ if (stage == 2 && facts && facts->name_count > 0) {
+  product_l4_policy_match_result_t best;
+  product_l4_policy_match_result_t best_shadow;
+  memset(&best, 0, sizeof(best));
+  memset(&best_shadow, 0, sizeof(best_shadow));
+  best.evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+  best.stage_verdict = PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+  int have_best = 0, have_shadow = 0;
+  u32 total_shadows = 0;
+  for (uint8_t i = 0; i < facts->name_count; ++i) {
+   product_l4_policy_match_result_t cand;
+   st = eval_test_policy(p, packet, facts->names[i].name, facts->names[i].length, position, &cand);
+   if (st != PRODUCT_L4_POLICY_STATUS_OK) return st;
+   if (cand.skimg2_shadow_count > 0) {
+    total_shadows = product_policy_sat_add_u32(total_shadows, cand.skimg2_shadow_count);
+    if (!have_shadow || cand.skimg2_shadow_winner_rank < best_shadow.skimg2_shadow_winner_rank) {
+     best_shadow = cand; have_shadow = 1;
+    }
+   }
+   if (cand.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH &&
+       (!have_best || cand.winner_rank < best.winner_rank)) {
+    best = cand; have_best = 1;
+   } else if (!have_best && cand.skimg2_deferred_to_post) {
+    best = cand;
+   }
+  }
+  if (have_shadow) {
+   best.skimg2_shadow_count = total_shadows;
+   best.skimg2_shadow_rule_id = best_shadow.skimg2_shadow_rule_id;
+   best.skimg2_shadow_rule_index = best_shadow.skimg2_shadow_rule_index;
+   best.skimg2_shadow_winner_rank = best_shadow.skimg2_shadow_winner_rank;
+   best.skimg2_shadow_reason_id = best_shadow.skimg2_shadow_reason_id;
+   best.skimg2_shadow_declared_action = best_shadow.skimg2_shadow_declared_action;
+  }
+  *match = best;
+  st = PRODUCT_L4_POLICY_STATUS_OK;
+ } else {
+  const char *name = (facts && facts->question.name_length > 0) ? facts->question.name : NULL;
+  uint16_t nlen = (facts && facts->question.name_length > 0) ? facts->question.name_length : 0;
+  st = eval_test_policy(p, packet, name, nlen, position, match);
+ }
+ if (mctx) {
+  if (position == PRODUCT_L4_POLICY_POSITION_PRE) {
+   mctx->pending_pre_shadows =
+    (st == PRODUCT_L4_POLICY_STATUS_OK && match->evaluation == PRODUCT_L4_POLICY_EVALUATION_NO_MATCH)
+     ? match->skimg2_shadow_count : 0;
+  } else if (position == PRODUCT_L4_POLICY_POSITION_POST) {
+   if (mctx->pending_pre_shadows > 0 && st == PRODUCT_L4_POLICY_STATUS_OK) {
+    u32 overlap = mctx->pending_pre_shadows < match->skimg2_shadow_count
+     ? mctx->pending_pre_shadows : match->skimg2_shadow_count;
+    product_packet_graph_sub_skimg2_shadows(&product_packet_graph_main, snap ? snap->frame_tel : NULL, overlap);
+   }
+   mctx->pending_pre_shadows = 0;
+  } else {
+   mctx->pending_pre_shadows = 0;
+  }
+ }
+ return st;
 }
 static int product_packet_graph_dns_tcp_skimg2_is_domain_drop(
  void *opaque, const product_l4_policy_match_result_t *match) {
- (void)opaque;(void)match;assert(0);return 0;
+ const product_dns_tcp_match_ctx_t *mctx = (const product_dns_tcp_match_ctx_t *)opaque;
+ const product_policy_snapshot_t *snap = mctx ? mctx->base : NULL;
+ const product_dns_test_policy_t *p = snap ? (const product_dns_test_policy_t *)snap->skimg2 : NULL;
+ if (!p || !match || match->evaluation != PRODUCT_L4_POLICY_EVALUATION_MATCH ||
+     match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP || match->rule_index >= p->count)
+  return 0;
+ return p->rules[match->rule_index].domain != NULL;
 }
 typedef struct {
  u64 generation,revision,snapshot_hash,rule_id;
@@ -162,12 +312,11 @@ static product_packet_lease_t lease;
 static product_policy_snapshot_t snapshot;
 static const uint8_t frame[]={0,29,0x12,0x34,1,0,0,1,0,0,0,0,0,0,
  7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1};
-static product_l4_policy_rule_t rule(unsigned id,unsigned action,unsigned list)
+static product_dns_test_rule_t rule(unsigned id,unsigned action,unsigned list)
 {
- return (product_l4_policy_rule_t){.uid=10123,.rule_id=id,.reason_id=id,
- .action=action,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
- .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
- .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,list}};
+ return (product_dns_test_rule_t){.uid=10123,.rule_id=id,.reason_id=id,
+ .action=(uint8_t)action,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,
+ .domain=(list==0?"example.com":"alias.test")};
 }
 static void reset(unsigned family)
 {
@@ -179,11 +328,10 @@ static void reset(unsigned family)
  }
  product_packet_graph_main.generation=77;
  product_packet_graph_main.flow_pools[0]=(void*)&pool_marker;
- product_domains_destroy(bank.domains);memset(&bank,0,sizeof(bank));bank.generation=77;
- sakamoto_product_domains_t source={.list_count=2,.entry_count=2,
-  .entries={{.length=11,.name="example.com"},{.list=1,.length=10,.name="alias.test"}}};
- assert(!product_domains_build(&source,&bank.domains));
- snapshot=(product_policy_snapshot_t){.bank=&bank,.identity={77,3,123}};
+ product_packet_graph_main.skimg2_shadows=0;
+ memset(&bank,0,sizeof(bank));bank.generation=77;
+ memset(&test_policy,0,sizeof(test_policy));
+ snapshot=(product_policy_snapshot_t){.dns_bank=&bank,.skimg2=&test_policy,.identity={77,3,123}};
  lease=(product_packet_lease_t){.policy_owner_ready=1,.origin_obligation_id=10};
  lease.platform=(product_platform_packet_facts_t){.uid=10123,.availability=9,
   .direction=PRODUCT_PACKET_DIRECTION_OUTPUT,.provenance=PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE};
@@ -234,10 +382,10 @@ static void fresh_post_facts_and_rank_advance_flow_once_for_coalesced_frames(voi
 {
  for(unsigned family=4;family<=6;family+=2) {
   reset(family);anchor();
-  product_l4_policy_rule_t rules[]={rule(313,2,0),rule(314,1,0)};
-  const uint8_t expression[]={17,0,15,0xed,3,0,0,1}; // Domain0 AND new SSH fact.
-  memcpy(rules[0].expression,expression,sizeof(expression));rules[0].expression_length=sizeof(expression);
-  rules[1].priority=1;assert(!product_l4_policy_compile(&bank.view,rules,2));
+  product_dns_test_rule_t rules[]={rule(313,2,0),rule(314,1,0)};
+  rules[0].require_app_proto_known=1; rules[0].require_app_proto_mask=UINT64_C(1)<<4;
+  rules[1].priority=1;
+  test_policy.rules[0]=rules[0]; test_policy.rules[1]=rules[1]; test_policy.count=2;
   fresh_protocols=UINT64_C(1)<<4;
   product_dns_tcp_graph_t context=packet(101,frame,sizeof(frame),0x18);
   assert(context.complete && context.flow_observed && context.match.rule_id==313);
@@ -247,8 +395,8 @@ static void fresh_post_facts_and_rank_advance_flow_once_for_coalesced_frames(voi
   assert(records[0].family==family && records[0].caller==1 && records[0].domain_available);
   assert(records[0].length==704 && records[0].version==8);
  }
- reset(4);anchor();product_l4_policy_rule_t allow=rule(314,1,0);
- assert(!product_l4_policy_compile(&bank.view,&allow,1));
+ reset(4);anchor();product_dns_test_rule_t allow=rule(314,1,0);
+ test_policy.rules[0]=allow; test_policy.count=1;
  uint8_t combined[sizeof(frame)*3];for(unsigned n=0;n<3;++n) memcpy(combined+n*sizeof(frame),frame,sizeof(frame));
  product_dns_tcp_graph_t context=packet(101,combined,sizeof(combined),0x18);
  assert(context.complete && context.match.rule_id==314 && flow_observations==1 && record_count==3);
@@ -259,8 +407,8 @@ static void fresh_post_facts_and_rank_advance_flow_once_for_coalesced_frames(voi
 }
 static void pre_drop_skips_flow_and_incomplete_bytes_keep_the_normal_final_decision(void)
 {
- reset(4);anchor();product_l4_policy_rule_t deny=rule(315,2,0);deny.expression_length=0;
- assert(!product_l4_policy_compile(&bank.view,&deny,1));
+ reset(4);anchor();product_dns_test_rule_t deny=rule(315,2,0);deny.domain=NULL;
+ test_policy.rules[0]=deny; test_policy.count=1;
  product_dns_tcp_graph_t context=packet(101,frame,sizeof(frame),0x18);
  assert(context.complete && context.match.rule_id==315 && !context.flow_observed && !flow_observations);
  reset(4);anchor();context=packet(101,frame,1,0x18);
@@ -274,8 +422,8 @@ static void pre_drop_skips_flow_and_incomplete_bytes_keep_the_normal_final_decis
 }
 static void current_flow_retirement_cannot_reuse_or_free_an_active_byte_borrow(void)
 {
- reset(4);anchor();product_l4_policy_rule_t deny=rule(316,2,0);
- assert(!product_l4_policy_compile(&bank.view,&deny,1));retire_during_flow=1;
+ reset(4);anchor();product_dns_test_rule_t deny=rule(316,2,0);
+ test_policy.rules[0]=deny; test_policy.count=1;retire_during_flow=1;
  product_dns_tcp_graph_t context=packet(101,frame,sizeof(frame),0x18);
  assert(context.flow_observed && !context.complete && context.pending_valid && flow_observations==1);
  assert(context.pending.facts.question.coverage==PRODUCT_DNS_TCP_MIDSTREAM);
@@ -304,8 +452,8 @@ static void insufficient_coverage_keeps_actual_root_records_and_generic_verdict(
      product_dns_tcp_expire(&product_packet_graph_main.dns_tcp[0],clock_us);
      context=packet(102,frame+1,sizeof(frame)-1,0x18);expected=PRODUCT_DNS_TCP_EXPIRED;
     } else {
-     product_l4_policy_rule_t generic=rule(999,2,0);generic.expression_length=0;
-     assert(!product_l4_policy_compile(&bank.view,&generic,1));
+     product_dns_test_rule_t generic=rule(999,2,0);generic.domain=NULL;
+     test_policy.rules[0]=generic; test_policy.count=1;
      uint8_t malformed[13]={0,11};context=packet(101,malformed,sizeof(malformed),0x18);
      expected=PRODUCT_DNS_MALFORMED;
     }
@@ -343,8 +491,8 @@ static void vpn_direct_queries_share_framing_and_per_message_policy(void)
  for(unsigned family=4;family<=6;family+=2) {
   reset(family);lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_VPN_TUN;
   anchor();
-  product_l4_policy_rule_t deny=rule(314,2,0);
-  assert(!product_l4_policy_compile(&bank.view,&deny,1));
+  product_dns_test_rule_t deny=rule(314,2,0);
+  test_policy.rules[0]=deny; test_policy.count=1;
   product_dns_tcp_graph_t context=packet(101,frame,1,0x18);
   assert(!context.complete && context.pending_valid);
   context=packet(102,frame+1,sizeof(frame)-1,0x18);
@@ -363,14 +511,13 @@ static void vpn_split_unknown_caller_keeps_current_packet_uid_for_generic_policy
   lease.platform.uid=current_known?UINT32_MAX:2000;
   lease.platform.availability=current_known?0:PRODUCT_PLATFORM_UID_KNOWN;
   anchor();
-  product_l4_policy_rule_t rules[]={rule(314,2,0),rule(315,2,0)};
-  rules[0].uid=rules[1].uid=2000;rules[1].priority=1;rules[1].expression_length=0;
+  product_dns_test_rule_t rules[]={rule(314,2,0),rule(315,2,0)};
+  rules[0].uid=rules[1].uid=2000;rules[1].priority=1;rules[1].domain=NULL;
   if(post) {
-   const uint8_t expression[]={PRODUCT_EXPRESSION_APPLICATION_PROTOCOL,0xed,3,0,0};
-   memcpy(rules[1].expression,expression,sizeof(expression));rules[1].expression_length=sizeof(expression);
+   rules[1].require_app_proto_known=1; rules[1].require_app_proto_mask=UINT64_C(1)<<4;
    fresh_protocols=UINT64_C(1)<<4;
   }
-  assert(!product_l4_policy_compile(&bank.view,rules,2));
+  test_policy.rules[0]=rules[0]; test_policy.rules[1]=rules[1]; test_policy.count=2;
   product_dns_tcp_graph_t context=packet(101,frame,1,0x18);
   assert(!context.complete && context.pending_valid);
   lease.platform.uid=current_known?2000:UINT32_MAX;
@@ -392,8 +539,8 @@ static void retained_unknown_question_rechecks_current_uid_without_rewriting_adm
 {
  reset(4);lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_VPN_TUN;
  lease.platform.uid=UINT32_MAX;lease.platform.availability=0;anchor();
- product_l4_policy_rule_t generic=rule(315,2,0);generic.uid=2000;generic.expression_length=0;
- assert(!product_l4_policy_compile(&bank.view,&generic,1));
+ product_dns_test_rule_t generic=rule(315,2,0);generic.uid=2000;generic.domain=NULL;
+ test_policy.rules[0]=generic; test_policy.count=1;
  product_dns_tcp_graph_t context=packet(101,frame,sizeof(frame),0x18);
  assert(context.complete && record_count==1 && records[0].actual_action==1);
  lease.platform.uid=2000;lease.platform.availability=PRODUCT_PLATFORM_UID_KNOWN;
@@ -402,7 +549,7 @@ static void retained_unknown_question_rechecks_current_uid_without_rewriting_adm
  assert(!context.complete && context.pending_valid && record_count==1);
  product_l4_policy_packet_t current;product_packet_graph_l4_packet_projection(&lease,&current);
  product_l4_policy_match_result_t actual;
- assert(!product_l4_policy_match_position(&bank.view,&current,PRODUCT_L4_POLICY_POSITION_ALL,&actual));
+ assert(!eval_test_policy(&test_policy,&current,NULL,0,PRODUCT_L4_POLICY_POSITION_ALL,&actual));
  assert(actual.rule_id==315 && actual.actual_action==2);
  lease.platform.uid=UINT32_MAX;lease.platform.availability=0;++snapshot.identity.revision;
  context=packet(132,frame,1,0x18);
@@ -415,9 +562,9 @@ static void retained_query_generic_output_rule_cannot_drop_a_current_input_packe
  reset(4);anchor();
  product_dns_tcp_graph_t context=packet(101,frame,sizeof(frame),0x18);
  assert(context.complete && record_count==1 && records[0].actual_action==1);
- product_l4_policy_rule_t generic=rule(315,2,0);
- generic.expression_length=0;generic.direction=PRODUCT_L4_POLICY_DIRECTION_OUTPUT;
- assert(!product_l4_policy_compile(&bank.view,&generic,1));++snapshot.identity.revision;
+ product_dns_test_rule_t generic=rule(315,2,0);
+ generic.domain=NULL;generic.direction=PRODUCT_L4_POLICY_DIRECTION_OUTPUT;
+ test_policy.rules[0]=generic; test_policy.count=1;++snapshot.identity.revision;
  lease.platform.direction=PRODUCT_PACKET_DIRECTION_INPUT;
  lease.facts.source_port=53;lease.facts.destination_port=40000;
  uint8_t address[16];memcpy(address,lease.facts.source_address,16);
@@ -427,7 +574,7 @@ static void retained_query_generic_output_rule_cannot_drop_a_current_input_packe
  context=packet(501,frame,1,0x18);
  product_l4_policy_packet_t current;product_packet_graph_l4_packet_projection(&lease,&current);
  product_l4_policy_match_result_t actual;
- assert(!product_l4_policy_match_position(&bank.view,&current,PRODUCT_L4_POLICY_POSITION_ALL,&actual));
+ assert(!eval_test_policy(&test_policy,&current,NULL,0,PRODUCT_L4_POLICY_POSITION_ALL,&actual));
  assert(!actual.evaluation && !context.complete && context.pending_valid);
  if(record_count!=1 || records[0].actual_action!=1 || records[0].policy_revision!=3) for(unsigned n=0;n<record_count;++n)
   fprintf(stderr,"retained generic normal n=%u action=%u winner=%llu continuation=%u revision=%llu\n",
@@ -437,10 +584,9 @@ static void retained_query_generic_output_rule_cannot_drop_a_current_input_packe
 static void retained_mixed_dns_or_packet_rule_keeps_its_whole_rule_restriction(void)
 {
  reset(4);lease.platform.uid=2000;lease.platform.availability=PRODUCT_PLATFORM_UID_KNOWN;anchor();
- product_l4_policy_rule_t mixed=rule(316,2,0);mixed.uid=2000;
- const uint8_t expression[]={PRODUCT_EXPRESSION_DOMAIN_LIST,0,PRODUCT_STATIC_DIRECTION,3,PRODUCT_STATIC_OR};
- memcpy(mixed.expression,expression,sizeof(expression));mixed.expression_length=sizeof(expression);
- assert(!product_l4_policy_compile(&bank.view,&mixed,1));
+ product_dns_test_rule_t mixed=rule(316,2,0);mixed.uid=2000;
+ mixed.or_protocol=0xFEu; mixed.direction=3;
+ test_policy.rules[0]=mixed; test_policy.count=1;
  product_dns_tcp_graph_t context=packet(101,frame,sizeof(frame),0x18);
  assert(context.complete && context.match.rule_id==316 && context.match.actual_action==2);
  assert(records[0].caller==PRODUCT_DNS_CALLER_UNKNOWN && !records[0].domain_available);
@@ -623,8 +769,8 @@ static void every_coalesced_malformed_frame_keeps_its_own_normal_identity(void)
      packet(500,NULL,0,0x12);
     }
     if(deny) {
-     product_l4_policy_rule_t generic=rule(999,2,0);generic.expression_length=0;
-     assert(!product_l4_policy_compile(&bank.view,&generic,1));
+     product_dns_test_rule_t generic=rule(999,2,0);generic.domain=NULL;
+     test_policy.rules[0]=generic; test_policy.count=1;
     }
     const uint8_t malformed[]={0,3,0x12,0x34,0x81,0,3,0x56,0x78,0x81};
     uint8_t wire[sizeof(malformed)+sizeof(frame)];size_t size=sizeof(malformed);
@@ -683,14 +829,14 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
 {
  reset(4);
  flow_present=1; entry.incarnation=88;
- product_dns_context_t dns={.domains_available=1,.domains=bank.domains,.caller=PRODUCT_DNS_CALLER_PLATFORM_APP};
+ product_dns_context_t dns={.domains_available=1,.caller=PRODUCT_DNS_CALLER_PLATFORM_APP};
  product_packet_graph_l4_packet_projection(&lease,&dns.packet);
  product_dns_identity_t id={.generation=77,.network_revision=5,.now_us=100,.profile=1,.incarnation=88};
  product_dns_tcp_owner_t *tcp_owner=&product_packet_graph_main.dns_tcp[0];
  product_dns_owner_t *req_owner=&product_packet_graph_main.dns_requests[0];
  /* 1) SYN anchors sequence 1000 -> base=1001 */
- product_dns_tcp_input_t syn={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
-  .sequence=1000,.flags=2,.token=101,.defer_remember=1};
+ product_dns_tcp_input_t syn={.context=dns,.identity=id,.policy={77,3,123,0},
+  .sequence=1000,.flags=2,.token=101,.custom_match=test_scoped_custom_match,.defer_remember=1};
  scope_retransmit_obs_t obs={0};
  product_dns_tcp_process(tcp_owner,req_owner,&syn,scope_retransmit_observer,&obs);
  product_dns_tcp_txn_commit(tcp_owner);
@@ -704,7 +850,7 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
  uint8_t two_frames[sizeof(frame)+sizeof(frame2)];
  memcpy(two_frames, frame, sizeof(frame));
  memcpy(two_frames + sizeof(frame), frame2, sizeof(frame2));
- product_dns_tcp_input_t qin={.context=dns,.identity=id,.policy={77,3,123,0},.view=&bank.view,
+ product_dns_tcp_input_t qin={.context=dns,.identity=id,.policy={77,3,123,0},
   .bytes=two_frames,.copied=sizeof(two_frames),.length=sizeof(two_frames),.sequence=1001,.flags=0x18,.token=101,
   .custom_match=test_scoped_custom_match,.defer_remember=1};
  product_dns_tcp_process(tcp_owner,req_owner,&qin,scope_retransmit_observer,&obs);
@@ -842,6 +988,98 @@ static void scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation
   assert(tcp_owner->midstream == 0);
  }
 }
+static void coalesced_frames_preserve_shadow_and_priority_and_drop_veto(void)
+{
+ static const uint8_t alias_frame[]={0,28,0x12,0x35,1,0,0,1,0,0,0,0,0,0,
+  5,'a','l','i','a','s',4,'t','e','s','t',0,0,1,0,1};
+ uint8_t both[sizeof(frame)+sizeof(alias_frame)];
+ memcpy(both,frame,sizeof(frame));
+ memcpy(both+sizeof(frame),alias_frame,sizeof(alias_frame));
+
+ /* Case A: Frame 1 SHADOW DROP (example.com, id=410) + Frame 2 NO_MATCH (alias.test)
+  * -> coalesced packet match MUST preserve Frame 1 SHADOW attribution! */
+ reset(4);anchor();
+ product_dns_test_rule_t sh=rule(410,PRODUCT_L4_POLICY_ACTION_DROP,0); sh.mode=1; sh.priority=0;
+ test_policy.rules[0]=sh; test_policy.count=1;
+ product_dns_tcp_graph_t ctx=packet(101,both,sizeof(both),0x18);
+ assert(ctx.complete && ctx.status==PRODUCT_L4_POLICY_STATUS_OK);
+ assert(ctx.match.evaluation==PRODUCT_L4_POLICY_EVALUATION_MATCH);
+ assert(ctx.match.rule_id==410 && ctx.match.mode==1);
+ assert(ctx.match.action==PRODUCT_L4_POLICY_ACTION_DROP && ctx.match.actual_action==PRODUCT_L4_POLICY_ACTION_ALLOW);
+ assert(ctx.match.skimg2_shadow_count==1 && ctx.match.skimg2_shadow_rule_id==410);
+
+ /* Case B: Frame 1 high-priority ENFORCE ALLOW (example.com, id=411, prio=0)
+  *       + Frame 2 low-priority SHADOW DROP (alias.test, id=410, prio=1)
+  * -> MUST preserve Frame 1 ENFORCE ALLOW without priority inversion AND keep shadow_count==1! */
+ reset(4);anchor();
+ product_dns_test_rule_t enf_allow=rule(411,PRODUCT_L4_POLICY_ACTION_ALLOW,0); enf_allow.priority=0;
+ product_dns_test_rule_t sh_low=rule(410,PRODUCT_L4_POLICY_ACTION_DROP,1); sh_low.mode=1; sh_low.priority=1;
+ test_policy.rules[0]=enf_allow; test_policy.rules[1]=sh_low; test_policy.count=2;
+ ctx=packet(101,both,sizeof(both),0x18);
+ assert(ctx.complete && ctx.status==PRODUCT_L4_POLICY_STATUS_OK);
+ assert(ctx.match.evaluation==PRODUCT_L4_POLICY_EVALUATION_MATCH);
+ assert(ctx.match.rule_id==411 && ctx.match.mode==0 && ctx.match.actual_action==PRODUCT_L4_POLICY_ACTION_ALLOW);
+ assert(ctx.match.skimg2_shadow_count==1 && ctx.match.skimg2_shadow_rule_id==410);
+
+ /* Case C: Frame 1 high-priority SHADOW DROP (example.com, id=410, prio=0)
+  *       + Frame 2 low-priority ENFORCE DROP (alias.test, id=412, prio=1)
+  * -> MUST veto as ENFORCE DROP attributed to Frame 2 while keeping shadow_count==1! */
+ reset(4);anchor();
+ product_dns_test_rule_t sh_hi=rule(410,PRODUCT_L4_POLICY_ACTION_DROP,0); sh_hi.mode=1; sh_hi.priority=0;
+ product_dns_test_rule_t enf_drop=rule(412,PRODUCT_L4_POLICY_ACTION_DROP,1); enf_drop.priority=1;
+ test_policy.rules[0]=sh_hi; test_policy.rules[1]=enf_drop; test_policy.count=2;
+ ctx=packet(101,both,sizeof(both),0x18);
+ assert(ctx.complete && ctx.status==PRODUCT_L4_POLICY_STATUS_OK);
+ assert(ctx.match.evaluation==PRODUCT_L4_POLICY_EVALUATION_MATCH);
+ assert(ctx.match.rule_id==412 && ctx.match.mode==0 && ctx.match.actual_action==PRODUCT_L4_POLICY_ACTION_DROP);
+ assert(ctx.match.skimg2_shadow_count==1 && ctx.match.skimg2_shadow_rule_id==410);
+ assert(product_packet_graph_main.skimg2_shadows==1);
+
+ /* Case D: Single TCP DNS frame with PRE non-domain SHADOW (id=420) falling through PRE->POST
+  * -> skimg2_shadows MUST be deduplicated to 1 (never double-counted as 2)! */
+ reset(4);anchor();
+ product_dns_test_rule_t pre_sh=rule(420,PRODUCT_L4_POLICY_ACTION_DROP,0);
+ pre_sh.domain=NULL; pre_sh.match_mode=0; pre_sh.mode=1; pre_sh.priority=0;
+ test_policy.rules[0]=pre_sh; test_policy.count=1;
+ ctx=packet(101,frame,sizeof(frame),0x18);
+ assert(ctx.complete && ctx.match.rule_id==420 && ctx.match.mode==1);
+ assert(ctx.match.actual_action==PRODUCT_L4_POLICY_ACTION_ALLOW && ctx.match.skimg2_shadow_count==1);
+ assert(product_packet_graph_main.skimg2_shadows==1);
+
+ /* Case E: K=2 coalesced TCP DNS frames with PRE non-domain SHADOW -> skimg2_shadows == 2 (never 4)! */
+ reset(4);anchor();
+ test_policy.rules[0]=pre_sh; test_policy.count=1;
+ ctx=packet(101,both,sizeof(both),0x18);
+ assert(ctx.complete && ctx.match.rule_id==420 && ctx.match.mode==1);
+ assert(ctx.match.actual_action==PRODUCT_L4_POLICY_ACTION_ALLOW);
+ assert(product_packet_graph_main.skimg2_shadows==2);
+
+ /* Case F1: Higher-priority PRE SHADOW (prio=0, id=420) + lower-priority POST ENFORCE ALLOW (prio=1, id=421)
+  * -> PRE increments 1 + POST(ALL) increments 1 -> deduplicated to exact 1, and shadow attribution wins! */
+ reset(4);anchor();
+ product_dns_test_rule_t post_allow=rule(421,PRODUCT_L4_POLICY_ACTION_ALLOW,0);
+ post_allow.domain=NULL; post_allow.match_mode=0; post_allow.priority=1;
+ post_allow.require_app_proto_known=1; post_allow.require_app_proto_mask=UINT64_C(1)<<4;
+ test_policy.rules[0]=pre_sh; test_policy.rules[1]=post_allow; test_policy.count=2;
+ fresh_protocols=UINT64_C(1)<<4;
+ ctx=packet(101,frame,sizeof(frame),0x18);
+ assert(ctx.complete && ctx.match.rule_id==420 && ctx.match.mode==1);
+ assert(ctx.match.action==PRODUCT_L4_POLICY_ACTION_DROP && ctx.match.actual_action==PRODUCT_L4_POLICY_ACTION_ALLOW);
+ assert(ctx.match.skimg2_shadow_count==1 && ctx.match.skimg2_shadow_rule_id==420);
+ assert(product_packet_graph_main.skimg2_shadows==1);
+
+ /* Case F2: Higher-priority POST ENFORCE ALLOW (prio=0, id=421) short-circuits lower-priority PRE SHADOW (prio=1, id=420)
+  * -> PRE defers at prio=0 before reaching prio=1; POST(ALL) matches prio=0 ENFORCE ALLOW immediately -> exact 0 shadows! */
+ reset(4);anchor();
+ post_allow.priority=0;
+ product_dns_test_rule_t pre_sh_lo=pre_sh; pre_sh_lo.priority=1;
+ test_policy.rules[0]=post_allow; test_policy.rules[1]=pre_sh_lo; test_policy.count=2;
+ fresh_protocols=UINT64_C(1)<<4;
+ ctx=packet(101,frame,sizeof(frame),0x18);
+ assert(ctx.complete && ctx.match.rule_id==421 && ctx.match.mode==0 && ctx.match.actual_action==PRODUCT_L4_POLICY_ACTION_ALLOW);
+ assert(ctx.match.skimg2_shadow_count==0);
+ assert(product_packet_graph_main.skimg2_shadows==0);
+}
 int main(void)
 {
  const char *selected=getenv("SAKAMOTO_TCP_GRAPH_CASE");
@@ -851,6 +1089,7 @@ int main(void)
  if(selected && !strcmp(selected,"retained-generic")) {
   retained_query_generic_output_rule_cannot_drop_a_current_input_packet();goto cleanup;
  }
+ coalesced_frames_preserve_shadow_and_priority_and_drop_veto();
  scoped_tcp_dns_retransmission_preserves_scope_and_defers_correlation();
  stale_direct_returns_cannot_change_current_framing_or_reopen_a_closed_flow();
  prebroker_synack_anchors_only_the_exact_selected_tcp_session();
@@ -870,7 +1109,6 @@ int main(void)
  injected_packets_do_not_acquire_original_path_framing();
 cleanup:
  for(unsigned n=0;n<2;++n) {product_dns_tcp_stop(&product_packet_graph_main.dns_tcp[n]);product_dns_owner_stop(&product_packet_graph_main.dns_requests[n]);}
- product_domains_destroy(bank.domains);
  puts("Root/VPN TCP graph PRE/Flow/POST, Direct lineage, coalesced identity, coverage and retirement: PASS");
 }
 """
@@ -879,6 +1117,7 @@ prefix_fixed = prefix.replace(
         'typedef struct {\n u64 generation;',
         '#define PRODUCT_DNS_TCP_MAX_PACKET_SCOPES 16U\n'
         '#define PRODUCT_DNS_TCP_MAX_DEFERRED 16U\n'
+        + (ROOT / 'tests/host/product_dns_test_policy.h').read_text() + '\n'
         + typedef('product_dns_tcp_deferred_t')
         + typedef('product_dns_tcp_deferred_scratch_t')
         + 'typedef struct {\n u64 generation;',

@@ -118,10 +118,14 @@ def main():
         f"socksvr {{ socket-name {vpp_socket} }}\n"
         f"plugins {{ path {artifact}/lib/vpp_plugins plugin default {{ disable }} "
         "plugin product_core_plugin.so { enable } }\n")
+    policy_dir = output / "policy"
+    skimg2_dir = policy_dir / "skimg2"
+    skimg2_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
     env = dict(os.environ, SAKAMOTO_PRODUCT_GENERATION="344", SAKAMOTO_RUNTIME_PROFILE="vpn",
                SAKAMOTO_PRODUCT_VPN_PRODUCT="1", SAKAMOTO_PRODUCT_OWNER_COUNT="1",
                SAKAMOTO_PRODUCT_TUN_IO_CPU_ID=str(io_cpu), SAKAMOTO_VPP_RUNTIME_DIR=str(vpp_dir),
-               SAKAMOTO_RULE_CONFIG_PATH=str(output / "rules.conf"))
+               SAKAMOTO_POLICY_CONFIG_PATH=str(policy_dir / "canonical-policy.json"),
+               SAKAMOTO_PRODUCT_SKIMG2_DIR=str(skimg2_dir))
 
     loader = os.environ.get("LD_LIBRARY_PATH")
     env["LD_LIBRARY_PATH"] = str(artifact / "lib") + (":" + loader if loader else "")

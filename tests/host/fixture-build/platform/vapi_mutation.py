@@ -11,7 +11,7 @@ targets = [
     ('network', 'sakamoto_product_session_publish_network', 'called', ''),
     ('root_stop', 'sakamoto_product_session_stop_root', 'called', ''),
     ('status', 'query_status', 'callback_called', ''),
-    ('rule_configuration', 'sakamoto_product_session_rule_config', 'called',
+    ('rule_configuration', 'sakamoto_product_session_skimg2_publish', 'called',
      ' || call.invalid_reply\n      || call.code == SAKAMOTO_PRODUCT_STALE_HANDLE'),
 ]
 

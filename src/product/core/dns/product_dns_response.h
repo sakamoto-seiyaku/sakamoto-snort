@@ -11,7 +11,8 @@ void product_dns_inspect_answer (const uint8_t *wire, size_t length,
   const product_dns_context_t *context, const product_dns_query_t *query,
   product_dns_response_t *out);
 product_l4_policy_status_t product_dns_response_match (
-  const product_l4_policy_view_t *view, const product_l4_policy_packet_t *packet,
+  const void *policy_ctx, product_dns_policy_eval_fn eval,
+  const product_l4_policy_packet_t *packet,
   const product_dns_response_t *response, product_l4_policy_position_t position,
   product_l4_policy_match_result_t *result);
 #endif

@@ -48,7 +48,7 @@ def product_sources(root=ROOT):
                                     "generated/rust/application_protocol_catalog.rs")]
     directories = []
     for name in ("control-ipc", "product-observation", "product-store", "product-native-sys",
-                 "product-core", "product-runtime-ffi", "product-host", "svi-core", "svi-ffi"):
+                 "skimg", "product-core", "product-runtime-ffi", "product-host", "svi-core", "svi-ffi"):
         crate = root/"crates"/name
         paths.append(crate/"Cargo.toml")
         if (crate/"build.rs").exists():
@@ -56,9 +56,9 @@ def product_sources(root=ROOT):
         directories.append(crate/"src")
     for layer in ("include", "core", "runtime", "adapters", "bridge", "native", "vpp", "cmake"):
         directories.append(root/"src/product"/layer)
-    # Include the pinned forks in full: HEV patches/assembly, Mbed TLS, Valkey
-    # Rax, and c-ares' ares_build.h.dist are all build inputs, not just C headers.
-    for name in ("rax", "hev", "mbedtls", "cares", "c-ares"):
+    # Include the pinned forks in full: HEV patches/assembly, Mbed TLS,
+    # and c-ares' ares_build.h.dist are all build inputs, not just C headers.
+    for name in ("hev", "mbedtls", "cares", "c-ares"):
         directory = root/"third_party"/name
         if name in {"cares", "c-ares"} and not directory.exists():
             continue

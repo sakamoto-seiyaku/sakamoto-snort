@@ -1,10 +1,66 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_flow_entry.h"
-#include "product_l4_policy.h"
-#include "product_domain_consumer.h"
+#include "product_policy_types.h"
+#include "product_skimg2.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static product_skimg2_handle_t *sni_absent_skimg2(void)
+{
+  static product_skimg2_handle_t *cached = NULL;
+  if (cached) return cached;
+  uint8_t pred[8] = { SKIMG2_OP_SNI_ABSENT };
+  const uint32_t hdr_sz = 64, dir_sz = 5 * 32;
+  uint32_t off = hdr_sz + dir_sz;
+  uint32_t off_bind = off; off += 24;
+  uint32_t off_rref = off; off += 8;
+  uint32_t off_rule = off; off += 40;
+  uint32_t off_act  = off; off += 48;
+  uint32_t off_pred = off; off += 8;
+  uint8_t *b = calloc(1, off); assert(b);
+  skimg2_header_t h; memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION; h.section_count = 5;
+  h.generation = 7; h.revision = 1; h.total_bytes = off;
+  h.default_action_idx = 0; h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+  skimg_section_desc_t d[5] = {
+    { SKIMG2_SEC_BIND,       0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF,   0, off_rref,  4, 1,  4 },
+    { SKIMG2_SEC_RULE,       0, off_rule, 40, 1, 40 },
+    { SKIMG2_SEC_ACTION,     0, off_act,  48, 2, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred,  1, 1,  1 },
+  };
+  memcpy(b + hdr_sz, d, sizeof(d));
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_UID, 0, 17, 0, 1 };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rref = 0; memcpy(b + off_rref, &rref, 4);
+  skimg2_rule_t rule; memset(&rule, 0, sizeof(rule));
+  rule.rule_id = 501; rule.winner_rank = 0; rule.action_idx = 1;
+  rule.pred_off = 0; rule.pred_len = 1;
+  rule.position = SKIMG2_POS_POST; rule.mode = SKIMG2_MODE_ENFORCE; rule.reason_id = 501;
+  memcpy(b + off_rule, &rule, sizeof(rule));
+  skimg2_action_t acts[2]; memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_ALLOW; acts[1].access = SKIMG2_ACCESS_DROP;
+  memcpy(b + off_act, acts, sizeof(acts));
+  memcpy(b + off_pred, pred, 1);
+  uint32_t pcrc = product_skimg2_crc32c_bytes(b + 64, off - 64); memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = product_skimg2_crc32c_bytes(b, 64); memcpy(b + 44, &hcrc, 4);
+  char tmpl[] = "/tmp/skimg2-sni-XXXXXX";
+  int fd = mkstemp(tmpl); assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd); free(b);
+  product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &cached, &err) == 1 && cached != NULL);
+  unlink(tmpl);
+  return cached;
+}
 /* RFC8446 ClientHello with TLS1.2 legacy version, one suite and null
  * compression, no extensions. Literal independent expected absence. */
 static const uint8_t absent[]={22,3,1,0,45,1,0,0,41,3,3,
@@ -37,22 +93,8 @@ static void named_split(void)
   }
   assert(product_flow_sni(o.entry)->result==PRODUCT_SNI_NAME);
   assert(!strcmp(product_flow_sni(o.entry)->name,"example.tests"));
-  domain_consumer(o.entry,PRODUCT_SNI_NAME,"example.tests",6);
   assert(!o.entry->cold);
   product_flow_runtime_destroy(pool);
-}
-static void absence_rule(void)
-{
-  product_l4_policy_rule_t rule={.rule_id=7,.reason_id=9,.uid=17,.action=2,
-    .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=65535,.destination_port_last=65535,
-    .expression={16,1},.expression_length=2};
-  product_l4_policy_view_t view;
-  assert(!product_l4_policy_compile(&view,&rule,1));
-  product_l4_policy_packet_t p={.uid=17,.uid_known=1,.family=4,.protocol=6,
-    .protocol_set=4,.protocol_set_known=1,.sni_result=PRODUCT_SNI_ABSENT};
-  product_l4_policy_match_result_t result;
-  assert(!product_l4_policy_match(&view,&p,&result));assert(result.rule_id==7);
 }
 static void parser_deadline(void)
 {
@@ -114,7 +156,24 @@ static product_sni_state_t sample_capture(const uint8_t *bytes,unsigned length,u
     assert(product_flow_lpi(o.entry)->stop_reason==PRODUCT_LPI_STOP_BYTE_BUDGET);
   }
   product_sni_state_t result=*product_flow_sni(o.entry);
-  if (result.result==PRODUCT_SNI_ABSENT) domain_consumer(o.entry,PRODUCT_SNI_ABSENT,"",6);
+  {
+    product_skimg2_handle_t *img = sni_absent_skimg2();
+    product_skimg2_packet_t pkt; memset(&pkt, 0, sizeof(pkt));
+    pkt.subjects[0] = (product_skimg2_subject_t){ SKIMG2_SUBJECT_UID, 17 };
+    pkt.subject_count = 1;
+    pkt.family = 4; pkt.protocol = 6; pkt.position = SKIMG2_POS_ALL;
+    pkt.sni_result = result.result;
+    if (result.result == PRODUCT_SNI_NAME) {
+      pkt.domain = result.name; pkt.domain_len = strlen (result.name); pkt.domain_available = 1;
+    }
+    product_skimg2_eval_result_t eval;
+    product_skimg2_eval(img, &pkt, &eval);
+    if (result.result == PRODUCT_SNI_ABSENT) {
+      assert(eval.matched && eval.rule_id == 501 && eval.action.access == SKIMG2_ACCESS_DROP);
+    } else {
+      assert(!eval.matched && eval.action.access == SKIMG2_ACCESS_ALLOW);
+    }
+  }
   if(result.stop) assert(!o.entry->cold);
   if(result.result) assert(product_flow_lpi(o.entry)->protocols&4);
   assert(o.entry->linked);
@@ -326,7 +385,7 @@ static void reorder_matrix(void)
       }
       assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT);
       assert(product_flow_sni(c.observation.entry)->bytes==50);
-      domain_consumer(c.observation.entry,PRODUCT_SNI_ABSENT,"",6);
+      assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT);
       product_flow_runtime_destroy(c.pool);++cases;
     }
   assert(cases==24);
@@ -454,7 +513,6 @@ int main(void)
   record_split_and_pre_flow_drop();
   overlap_work_budget();
   named_split();
-  absence_rule();
   parser_deadline();
   boundaries();
   budgets_and_reuse();

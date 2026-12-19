@@ -5,7 +5,10 @@ pub mod rules;
 #[cfg(product_vapi)]
 pub mod transport;
 
-use rules::{RuleConfigRequest, RuleConfigStatus};
+pub use rules::{
+    DnsConfig, DnsConfigRequest, DnsConfigStatus, DnsEndpoint, DnsException, DnsRoute,
+    Skimg2PublishResult,
+};
 use std::os::raw::c_uint;
 
 pub const VAPI_ENABLED: bool = cfg!(product_vapi);
@@ -269,12 +272,25 @@ unsafe extern "C" {
         incarnation: u64,
         out: *mut crate::SniStatus,
     ) -> c_uint;
-    pub fn sakamoto_product_session_rule_config(
+    pub fn sakamoto_product_session_skimg2_publish(
         session: *mut ProductSession,
         expected_generation: u64,
-        request: *const crate::RuleConfigRequest,
-        out_status: *mut crate::RuleConfigStatus,
+        path: *const std::os::raw::c_char,
+        max_bytes: u64,
+        out_result: *mut crate::Skimg2PublishResult,
     ) -> c_uint;
+    pub fn sakamoto_product_session_skimg2_clear(
+        session: *mut ProductSession,
+        expected_generation: u64,
+        out_epoch: *mut u64,
+    ) -> c_uint;
+    pub fn sakamoto_product_session_dns_config(
+        session: *mut ProductSession,
+        expected_generation: u64,
+        request: *const crate::DnsConfigRequest,
+        out_status: *mut crate::DnsConfigStatus,
+    ) -> c_uint;
+    pub fn sakamoto_product_dns_config_valid(config: *const crate::DnsConfig) -> c_uint;
     pub fn sakamoto_product_session_stop_root(
         session: *mut ProductSession,
         expected_generation: u64,
@@ -305,6 +321,10 @@ unsafe extern "C" {
     ) -> c_uint;
     pub fn sakamoto_product_session_disconnect(session: *mut ProductSession) -> c_uint;
     pub fn sakamoto_product_session_destroy(session: *mut ProductSession) -> c_uint;
+}
+
+pub fn dns_config_valid(config: &DnsConfig) -> bool {
+    unsafe { sakamoto_product_dns_config_valid(config) != 0 }
 }
 
 pub fn abi_version() -> u32 {

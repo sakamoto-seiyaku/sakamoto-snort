@@ -40,7 +40,7 @@ use crate::{crc32c, Error, ResourceScope, DESC, HEADER};
 
 pub const MAGIC_V2: &[u8; 8] = b"SKIMG002";
 pub const VERSION_V2: u32 = 2;
-pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_PRED_DEPTH: usize = 8;
 pub const MAX_PRED_BYTES: usize = 512;
 pub const MAX_SUBJECTS: usize = 8;
@@ -75,7 +75,7 @@ pub const STRIDES_V2: [usize; MAX_SEC_V2 + 1] = [
     24, // IP6
     8,  // SET_VEC
     4,  // SET_IDS
-    32, // SCOPE
+    40, // SCOPE
     1,  // RULE_NAMES
 ];
 
@@ -444,6 +444,9 @@ fn validate_scope_spec(scope: &ResourceScope) -> Result<(), Error> {
     if (scope.rate_bps == 0) != (scope.burst_bytes == 0) {
         return Err(Error::Stride);
     }
+    if scope.rate_bps == 0 && scope.burst_bytes == 0 && scope.quota_bytes == 0 && scope.max_conns == 0 {
+        return Err(Error::Stride);
+    }
     if scope.burst_bytes > u32::MAX as u64 {
         return Err(Error::Oversized);
     }
@@ -521,7 +524,7 @@ pub struct Skimg2Builder {
     pub default_visibility_mask: u32,
     actions: Vec<ActionSpec>,
     rules: BTreeMap<u32, RuleSpec>,
-    domains: BTreeMap<String, (u16, u32, Vec<u32>)>,
+    domains: BTreeMap<(String, u16), (u16, u32, Vec<u32>)>,
     v4: BTreeMap<(u8, [u8; 4]), (u8, u16, Vec<u32>)>,
     v6: BTreeMap<(u8, [u8; 16]), (u8, u16, Vec<u32>)>,
     scopes: BTreeMap<u32, ResourceScope>,
@@ -571,12 +574,13 @@ impl Skimg2Builder {
     }
 
     pub fn add_domain(&mut self, name: &str, entry: DomainEntrySpec) -> Result<(), Error> {
+        if (entry.flags & !DOMAIN_FLAG_EXACT) != 0 {
+            return Err(Error::Reserved);
+        }
         let key = domain_key_v2(name)?;
-        match self.domains.get_mut(&key) {
+        let exact_flag = entry.flags & DOMAIN_FLAG_EXACT;
+        match self.domains.get_mut(&(key.clone(), exact_flag)) {
             Some((flags, svc, sets)) => {
-                if (*flags & DOMAIN_FLAG_EXACT) != (entry.flags & DOMAIN_FLAG_EXACT) {
-                    return Err(Error::Conflict);
-                }
                 *flags |= entry.flags;
                 if *svc == 0 {
                     *svc = entry.service_id;
@@ -587,7 +591,8 @@ impl Skimg2Builder {
             None => {
                 let mut sets = entry.set_ids;
                 canonicalize_sets(&mut sets);
-                self.domains.insert(key, (entry.flags, entry.service_id, sets));
+                self.domains
+                    .insert((key, exact_flag), (entry.flags, entry.service_id, sets));
             }
         }
         Ok(())
@@ -730,7 +735,7 @@ impl Skimg2Builder {
 
         let mut domain_rows = Vec::with_capacity(self.domains.len() * STRIDES_V2[SEC_DOMAIN]);
         let mut string_bytes = Vec::new();
-        for (key, (flags, svc, sets)) in &self.domains {
+        for ((key, _exact), (flags, svc, sets)) in &self.domains {
             let off = string_bytes.len() as u32;
             let len = key.len() as u16;
             string_bytes.extend_from_slice(key.as_bytes());
@@ -780,6 +785,7 @@ impl Skimg2Builder {
             scope_rows.extend_from_slice(&[s.mode, 0, 0, 0]);
             scope_rows.extend_from_slice(&s.rate_bps.to_le_bytes());
             scope_rows.extend_from_slice(&s.burst_bytes.to_le_bytes());
+            scope_rows.extend_from_slice(&s.quota_bytes.to_le_bytes());
             scope_rows.extend_from_slice(&s.max_conns.to_le_bytes());
             scope_rows.extend_from_slice(&s.flags.to_le_bytes());
         }
@@ -884,7 +890,8 @@ struct DomainRec {
 
 impl Ord for DomainRec {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.key.as_bytes().cmp(other.key.as_bytes())
+        (self.key.as_bytes(), self.flags & DOMAIN_FLAG_EXACT)
+            .cmp(&(other.key.as_bytes(), other.flags & DOMAIN_FLAG_EXACT))
     }
 }
 impl PartialOrd for DomainRec {
@@ -1044,6 +1051,9 @@ impl Skimg2ExternalCompiler {
     }
 
     pub fn add_domain(&mut self, name: &str, entry: DomainEntrySpec) -> io::Result<()> {
+        if (entry.flags & !DOMAIN_FLAG_EXACT) != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Reserved));
+        }
         let key = domain_key_v2(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let set_vec_idx = self.set_pool.intern(entry.set_ids);
         self.dom_buf_bytes += key.len() + 40;
@@ -1110,10 +1120,10 @@ impl Skimg2ExternalCompiler {
         let mut pending: Option<DomainRec> = None;
         for rec in self.dom_buf.drain(..) {
             match &mut pending {
-                Some(p) if p.key == rec.key => {
-                    if (p.flags & DOMAIN_FLAG_EXACT) != (rec.flags & DOMAIN_FLAG_EXACT) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Conflict));
-                    }
+                Some(p)
+                    if p.key == rec.key
+                        && (p.flags & DOMAIN_FLAG_EXACT) == (rec.flags & DOMAIN_FLAG_EXACT) =>
+                {
                     p.flags |= rec.flags;
                     if p.service_id == 0 {
                         p.service_id = rec.service_id;
@@ -1375,12 +1385,13 @@ impl Skimg2ExternalCompiler {
         for &id in &self.set_pool.ids {
             set_id_rows.extend_from_slice(&id.to_le_bytes());
         }
-        let mut scope_rows = Vec::with_capacity(self.scopes.len() * 32);
+        let mut scope_rows = Vec::with_capacity(self.scopes.len() * STRIDES_V2[SEC_SCOPE]);
         for s in self.scopes.values() {
             scope_rows.extend_from_slice(&s.scope_id.to_le_bytes());
             scope_rows.extend_from_slice(&[s.mode, 0, 0, 0]);
             scope_rows.extend_from_slice(&s.rate_bps.to_le_bytes());
             scope_rows.extend_from_slice(&s.burst_bytes.to_le_bytes());
+            scope_rows.extend_from_slice(&s.quota_bytes.to_le_bytes());
             scope_rows.extend_from_slice(&s.max_conns.to_le_bytes());
             scope_rows.extend_from_slice(&s.flags.to_le_bytes());
         }
@@ -1422,10 +1433,15 @@ impl Skimg2ExternalCompiler {
         }
 
         let dest = dest_path.as_ref();
-        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
+        static SKIMG2_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let tmp_seq = SKIMG2_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = parent.join(format!(
-            ".skimg2-out-{}-{}.tmp",
+            ".skimg2-out-{}-{}-{tmp_seq}.tmp",
             std::process::id(),
             self.next_run_id
         ));
@@ -1531,9 +1547,7 @@ impl Skimg2ExternalCompiler {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if let Ok(dir_fd) = File::open(parent) {
-            let _ = dir_fd.sync_all();
-        }
+        File::open(parent)?.sync_all()?;
         Ok(size as u64)
     }
 }
@@ -1593,10 +1607,10 @@ fn reduce_domain_runs(
                     heap.push(Reverse((next, idx)));
                 }
                 match &mut pending {
-                    Some(p) if p.key == rec.key => {
-                        if (p.flags & DOMAIN_FLAG_EXACT) != (rec.flags & DOMAIN_FLAG_EXACT) {
-                            return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Conflict));
-                        }
+                    Some(p)
+                        if p.key == rec.key
+                            && (p.flags & DOMAIN_FLAG_EXACT) == (rec.flags & DOMAIN_FLAG_EXACT) =>
+                    {
                         p.flags |= rec.flags;
                         if p.service_id == 0 {
                             p.service_id = rec.service_id;
@@ -1661,10 +1675,10 @@ fn merge_domain_runs_final(
         }
         let rec_ids = src_pool.get(rec.set_vec_idx);
         match &mut pending {
-            Some((pkey, pflags, psvc, psets)) if *pkey == rec.key => {
-                if (*pflags & DOMAIN_FLAG_EXACT) != (rec.flags & DOMAIN_FLAG_EXACT) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, Error::Conflict));
-                }
+            Some((pkey, pflags, psvc, psets))
+                if *pkey == rec.key
+                    && (*pflags & DOMAIN_FLAG_EXACT) == (rec.flags & DOMAIN_FLAG_EXACT) =>
+            {
                 *pflags |= rec.flags;
                 if *psvc == 0 {
                     *psvc = rec.service_id;
@@ -1903,7 +1917,11 @@ pub struct EvalResult {
     pub action: ActionSpec,
     pub shadow_count: u32,
     pub shadow_rule_id: u64,
+    pub shadow_rule_idx: u32,
+    pub shadow_winner_rank: u32,
+    pub shadow_reason_id: u32,
     pub shadow_observe_tags: u32,
+    pub shadow_declared_action: u8,
     pub service_id: u32,
     pub src_geo_or_tag: u16,
     pub dst_geo_or_tag: u16,
@@ -2231,13 +2249,17 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
         return Err(Error::Bounds);
     }
 
-    // Validate DOMAIN + monotonic STRINGS
+    // Validate DOMAIN + monotonic STRINGS (ordered by (key, flags & DOMAIN_FLAG_EXACT))
     let mut str_cursor = 0usize;
-    let mut prev_dom: Option<&[u8]> = None;
+    let mut prev_dom: Option<(&[u8], u16)> = None;
     for row in secs[SEC_DOMAIN].chunks_exact(STRIDES_V2[SEC_DOMAIN]) {
         let off = u32_at(row, 0) as usize;
         let len = u16_at(row, 4) as usize;
+        let flags = u16_at(row, 6);
         let vec_idx = u32_at(row, 8);
+        if (flags & !DOMAIN_FLAG_EXACT) != 0 {
+            return Err(Error::Reserved);
+        }
         if off != str_cursor || len == 0 || len > secs[SEC_STRINGS].len() - str_cursor {
             return Err(Error::Domain);
         }
@@ -2245,13 +2267,14 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
         if !valid_domain_v2(key) {
             return Err(Error::Domain);
         }
-        if prev_dom.is_some_and(|p| p >= key) {
+        let cur_exact = flags & DOMAIN_FLAG_EXACT;
+        if prev_dom.is_some_and(|(p, pe)| (p, pe) >= (key, cur_exact)) {
             return Err(Error::Order);
         }
         if vec_idx != NO_SET_VEC && (vec_idx as usize) >= set_vec_count {
             return Err(Error::Bounds);
         }
-        prev_dom = Some(key);
+        prev_dom = Some((key, cur_exact));
         str_cursor += len;
     }
     if str_cursor != secs[SEC_STRINGS].len() {
@@ -2278,8 +2301,9 @@ pub fn verify_skimg2_with_limit(bytes: &[u8], max_bytes: u64) -> Result<Skimg2<'
             mode: row[4],
             rate_bps: u64_at(row, 8),
             burst_bytes: u64_at(row, 16),
-            max_conns: u32_at(row, 24),
-            flags: u32_at(row, 28),
+            quota_bytes: u64_at(row, 24),
+            max_conns: u32_at(row, 32),
+            flags: u32_at(row, 36),
         };
         validate_scope_spec(&scope)?;
         if prev_scope.is_some_and(|p| p >= scope.scope_id) {
@@ -2421,11 +2445,30 @@ impl Skimg2<'_> {
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                     Ordering::Equal => {
-                        let flags = u16_at(r, 6);
-                        if (flags & DOMAIN_FLAG_EXACT) == 0 || suffix.len() == full_len {
-                            self.append_set_vec(u32_at(r, 8), &mut sets, &mut overflow);
-                            if service_id == 0 {
-                                service_id = u32_at(r, 12);
+                        let mut start = mid;
+                        if start > 0 {
+                            let pr = &dom[(start - 1) * 16..start * 16];
+                            let poff = u32_at(pr, 0) as usize;
+                            let plen = u16_at(pr, 4) as usize;
+                            if &strs[poff..poff + plen] == suffix {
+                                start -= 1;
+                            }
+                        }
+                        for j in start..(start + 2).min(n_rows) {
+                            let jr = &dom[j * 16..(j + 1) * 16];
+                            if j != mid {
+                                let joff = u32_at(jr, 0) as usize;
+                                let jlen = u16_at(jr, 4) as usize;
+                                if &strs[joff..joff + jlen] != suffix {
+                                    break;
+                                }
+                            }
+                            let flags = u16_at(jr, 6);
+                            if (flags & DOMAIN_FLAG_EXACT) == 0 || suffix.len() == full_len {
+                                self.append_set_vec(u32_at(jr, 8), &mut sets, &mut overflow);
+                                if service_id == 0 {
+                                    service_id = u32_at(jr, 12);
+                                }
                             }
                         }
                         break;
@@ -2771,7 +2814,11 @@ impl Skimg2<'_> {
 
         let mut shadow_count = 0u32;
         let mut shadow_rule_id = 0u64;
+        let mut shadow_rule_idx = 0u32;
+        let mut shadow_winner_rank = 0u32;
+        let mut shadow_reason_id = 0u32;
         let mut shadow_observe_tags = 0u32;
+        let mut shadow_declared_action = 0u8;
         let mut saw_higher_post = false;
 
         loop {
@@ -2834,7 +2881,11 @@ impl Skimg2<'_> {
             if mode == MODE_SHADOW {
                 if shadow_count == 0 {
                     shadow_rule_id = rule_id;
+                    shadow_rule_idx = min_ridx;
+                    shadow_winner_rank = winner_rank;
+                    shadow_reason_id = reason_id;
                     shadow_observe_tags = action.observe_tags;
+                    shadow_declared_action = action.access;
                 }
                 shadow_count = shadow_count.saturating_add(1);
                 continue;
@@ -2852,7 +2903,11 @@ impl Skimg2<'_> {
                     action: self.default_action(),
                     shadow_count,
                     shadow_rule_id,
+                    shadow_rule_idx,
+                    shadow_winner_rank,
+                    shadow_reason_id,
                     shadow_observe_tags,
+                    shadow_declared_action,
                     service_id,
                     src_geo_or_tag: src_geo,
                     dst_geo_or_tag: dst_geo,
@@ -2869,7 +2924,11 @@ impl Skimg2<'_> {
                 action,
                 shadow_count,
                 shadow_rule_id,
+                shadow_rule_idx,
+                shadow_winner_rank,
+                shadow_reason_id,
                 shadow_observe_tags,
+                shadow_declared_action,
                 service_id,
                 src_geo_or_tag: src_geo,
                 dst_geo_or_tag: dst_geo,
@@ -2886,7 +2945,11 @@ impl Skimg2<'_> {
             action: self.default_action(),
             shadow_count,
             shadow_rule_id,
+            shadow_rule_idx,
+            shadow_winner_rank,
+            shadow_reason_id,
             shadow_observe_tags,
+            shadow_declared_action,
             service_id,
             src_geo_or_tag: src_geo,
             dst_geo_or_tag: dst_geo,
@@ -3134,13 +3197,30 @@ mod tests {
 
     #[test]
     fn v2_kleene_unknown_family_and_shadow_no_defer_and_exact_conflict() {
-        // 1. Exact vs Suffix conflict on same domain rejected
+        // 1. Exact and Suffix entries on the same domain coexist cleanly across sets
         let mut bc = Skimg2Builder::new(4, 1);
+        let _a0 = bc.add_action(ActionSpec { access: ACCESS_ALLOW, ..Default::default() }).unwrap();
         bc.add_domain("dup.test", DomainEntrySpec { flags: 0, service_id: 1, set_ids: vec![1] }).unwrap();
-        assert_eq!(
-            bc.add_domain("dup.test", DomainEntrySpec { flags: DOMAIN_FLAG_EXACT, service_id: 2, set_ids: vec![2] }),
-            Err(Error::Conflict)
-        );
+        bc.add_domain("dup.test", DomainEntrySpec { flags: DOMAIN_FLAG_EXACT, service_id: 2, set_ids: vec![2] }).unwrap();
+        let bytes_c = bc.build().unwrap();
+        let img_c = verify_skimg2(&bytes_c).unwrap();
+        let (mut sets_apex, _) = img_c.collect_domain_sets("dup.test");
+        sets_apex.sort_unstable();
+        assert_eq!(sets_apex, vec![1, 2]);
+        let (sets_sub, _) = img_c.collect_domain_sets("sub.dup.test");
+        assert_eq!(sets_sub, vec![1]);
+
+        let scratch_co = std::env::temp_dir().join(format!("skimg2-coexist-scratch-{}", std::process::id()));
+        let _ = fs::create_dir_all(&scratch_co);
+        let tmp_co = scratch_co.join("out.skimg");
+        let mut ec = Skimg2ExternalCompiler::new(&scratch_co, 4, 1, 1024).unwrap();
+        let _ea0 = ec.add_action(ActionSpec { access: ACCESS_ALLOW, ..Default::default() }).unwrap();
+        ec.add_domain("dup.test", DomainEntrySpec { flags: DOMAIN_FLAG_EXACT, service_id: 2, set_ids: vec![2] }).unwrap();
+        ec.add_domain("dup.test", DomainEntrySpec { flags: 0, service_id: 1, set_ids: vec![1] }).unwrap();
+        ec.finish_to_path(&tmp_co).unwrap();
+        let bytes_ext = fs::read(&tmp_co).unwrap();
+        let _ = fs::remove_dir_all(&scratch_co);
+        assert_eq!(bytes_ext, bytes_c);
 
         // 2. family==0 makes NOT(SrcCidr4) Unknown (never falsely True); POST Shadow does NOT defer PRE
         let mut b = Skimg2Builder::new(4, 2);
@@ -3341,25 +3421,31 @@ mod tests {
         let mut b = Skimg2Builder::new(9, 1);
         assert_eq!(
             b.add_scope(ResourceScope {
-                scope_id: 0, mode: 0, rate_bps: 1000, burst_bytes: 1000, max_conns: 0, flags: 0,
+                scope_id: 0, mode: 0, rate_bps: 1000, burst_bytes: 1000, quota_bytes: 0, max_conns: 0, flags: 0,
             }),
             Err(Error::Bounds)
         );
         assert_eq!(
             b.add_scope(ResourceScope {
-                scope_id: 1, mode: 2, rate_bps: 1000, burst_bytes: 1000, max_conns: 0, flags: 0,
+                scope_id: 1, mode: 2, rate_bps: 1000, burst_bytes: 1000, quota_bytes: 0, max_conns: 0, flags: 0,
             }),
             Err(Error::Stride)
         );
         assert_eq!(
             b.add_scope(ResourceScope {
-                scope_id: 1, mode: 0, rate_bps: 1000, burst_bytes: 0, max_conns: 0, flags: 0,
+                scope_id: 1, mode: 0, rate_bps: 1000, burst_bytes: 0, quota_bytes: 0, max_conns: 0, flags: 0,
             }),
             Err(Error::Stride)
         );
         assert_eq!(
             b.add_scope(ResourceScope {
-                scope_id: 1, mode: 0, rate_bps: 1000, burst_bytes: u32::MAX as u64 + 1, max_conns: 0, flags: 0,
+                scope_id: 1, mode: 0, rate_bps: 0, burst_bytes: 0, quota_bytes: 0, max_conns: 0, flags: 0,
+            }),
+            Err(Error::Stride)
+        );
+        assert_eq!(
+            b.add_scope(ResourceScope {
+                scope_id: 1, mode: 0, rate_bps: 1000, burst_bytes: u32::MAX as u64 + 1, quota_bytes: 0, max_conns: 0, flags: 0,
             }),
             Err(Error::Oversized)
         );
@@ -3370,13 +3456,17 @@ mod tests {
         b.default_action_idx = a_bad;
         assert_eq!(b.build().unwrap_err(), Error::Bounds);
 
-        // Adding scope 77 makes build() + verify_skimg2() succeed!
+        // Adding scope 77 (with quota_bytes) + pure-quota scope 78 makes build() + verify_skimg2() succeed!
         b.add_scope(ResourceScope {
-            scope_id: 77, mode: 1, rate_bps: 5_000_000, burst_bytes: u32::MAX as u64, max_conns: 8, flags: 0,
+            scope_id: 77, mode: 1, rate_bps: 5_000_000, burst_bytes: u32::MAX as u64, quota_bytes: 1_000_000_000, max_conns: 8, flags: 0,
+        }).unwrap();
+        b.add_scope(ResourceScope {
+            scope_id: 78, mode: 0, rate_bps: 0, burst_bytes: 0, quota_bytes: 64 * 1024, max_conns: 0, flags: 0,
         }).unwrap();
         let bytes = b.build().unwrap();
         let img = verify_skimg2(&bytes).unwrap();
         assert_eq!(img.generation, 9);
+        assert_eq!(DEFAULT_MAX_BYTES, 20 * 1024 * 1024);
 
         // Raw wire corruption tests directly against verify_skimg2():
         // Helper to reseal header+payload CRC32C after mutating raw wire bytes
@@ -3421,15 +3511,15 @@ mod tests {
         // 4) Two-scope image: out-of-order / duplicate scope_id on wire -> Error::Order
         let mut b2 = Skimg2Builder::new(10, 1);
         b2.add_scope(ResourceScope {
-            scope_id: 10, mode: 0, rate_bps: 1000, burst_bytes: 1000, max_conns: 1, flags: 0,
+            scope_id: 10, mode: 0, rate_bps: 1000, burst_bytes: 1000, quota_bytes: 0, max_conns: 1, flags: 0,
         }).unwrap();
         b2.add_scope(ResourceScope {
-            scope_id: 20, mode: 1, rate_bps: 2000, burst_bytes: 2000, max_conns: 2, flags: 0,
+            scope_id: 20, mode: 1, rate_bps: 2000, burst_bytes: 2000, quota_bytes: 0, max_conns: 2, flags: 0,
         }).unwrap();
         let mut b2_bytes = b2.build().unwrap();
         let s2_off = find_sec_off(&b2_bytes, SEC_SCOPE as u32);
         // Duplicate scope_id (10, 10)
-        b2_bytes[s2_off + 32..s2_off + 36].copy_from_slice(&10u32.to_le_bytes());
+        b2_bytes[s2_off + 40..s2_off + 44].copy_from_slice(&10u32.to_le_bytes());
         reseal(&mut b2_bytes);
         assert_eq!(verify_skimg2(&b2_bytes).unwrap_err(), Error::Order);
         // Reversed scope_id (20, 10)
@@ -3441,12 +3531,12 @@ mod tests {
         let mut bmax = Skimg2Builder::new(11, 1);
         for id in 1..=(MAX_SCOPES as u32) {
             bmax.add_scope(ResourceScope {
-                scope_id: id, mode: 0, rate_bps: 0, burst_bytes: 0, max_conns: 1, flags: 0,
+                scope_id: id, mode: 0, rate_bps: 0, burst_bytes: 0, quota_bytes: 0, max_conns: 1, flags: 0,
             }).unwrap();
         }
         assert_eq!(
             bmax.add_scope(ResourceScope {
-                scope_id: (MAX_SCOPES as u32) + 1, mode: 0, rate_bps: 0, burst_bytes: 0, max_conns: 1, flags: 0,
+                scope_id: (MAX_SCOPES as u32) + 1, mode: 0, rate_bps: 0, burst_bytes: 0, quota_bytes: 0, max_conns: 1, flags: 0,
             }),
             Err(Error::Oversized)
         );
@@ -3455,9 +3545,10 @@ mod tests {
 
         // 6) Raw wire 1025-scope image directly rejected by verify_skimg2() as Error::Oversized
         let mut wire_1025 = max_bytes.clone();
-        let mut extra_row = Vec::with_capacity(32);
+        let mut extra_row = Vec::with_capacity(40);
         extra_row.extend_from_slice(&((MAX_SCOPES as u32) + 1).to_le_bytes());
         extra_row.extend_from_slice(&[0u8; 4]);
+        extra_row.extend_from_slice(&0u64.to_le_bytes());
         extra_row.extend_from_slice(&0u64.to_le_bytes());
         extra_row.extend_from_slice(&0u64.to_le_bytes());
         extra_row.extend_from_slice(&1u32.to_le_bytes());
@@ -3470,7 +3561,7 @@ mod tests {
             let off = 64 + i * 32;
             if u32_at(&wire_1025, off) == SEC_SCOPE as u32 {
                 let new_cnt = (MAX_SCOPES as u32) + 1;
-                let new_len = (new_cnt as u64) * 32;
+                let new_len = (new_cnt as u64) * 40;
                 wire_1025[off + 16..off + 24].copy_from_slice(&new_len.to_le_bytes());
                 wire_1025[off + 24..off + 28].copy_from_slice(&new_cnt.to_le_bytes());
             }

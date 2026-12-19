@@ -197,47 +197,7 @@ Original notice (`third_party/cares/upstream/LICENSE.md`):
   SOFTWARE.
 
 -------------------------------------------------------------------------------
-6. Valkey / Redis Rax (Domain Matcher Radix Tree)
--------------------------------------------------------------------------------
-Component : Rax (`src/rax.c`, `rax.h`, `rax_malloc.h`, `serverassert.h`)
-Source    : Valkey commit 05a9c29c62538519d870d6512978f80ac58a758f
-Repo Dir  : third_party/rax/
-License   : BSD-3-Clause
-
-Original notice (`third_party/rax/LICENSE`):
-
-  Rax -- A radix tree implementation.
-  Version 1.2 -- 7 February 2019
-
-  Copyright (c) 2017-2019, Redis Ltd.
-  All rights reserved.
-
-  Redistribution and use in source and binary forms, with or without
-  modification, are permitted provided that the following conditions are met:
-
-    * Redistributions of source code must retain the above copyright notice,
-      this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in the
-      documentation and/or other materials provided with the distribution.
-    * Neither the name of Redis nor the names of its contributors may be used
-      to endorse or promote products derived from this software without
-      specific prior written permission.
-
-  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-  POSSIBILITY OF SUCH DAMAGE.
-
--------------------------------------------------------------------------------
-7. Sakamoto Vector Identify Engine (Application Protocol Identification)
+6. Sakamoto Vector Identify Engine (Application Protocol Identification)
 -------------------------------------------------------------------------------
 Component : Sakamoto Vector Identify Engine (`svi-core` / `svi-ffi`)
 Repo Dirs : crates/svi-core/, crates/svi-ffi/
@@ -252,7 +212,7 @@ detector, introducing zero LGPL-3.0 or C++ runtime (`libstdc++`) dependencies.
 The full text of AGPL-3.0 is installed at `/usr/share/doc/sakamoto-firewall/LICENSE`.
 
 -------------------------------------------------------------------------------
-8. Longbridge NSH (Native Shell UI Framework)
+7. Longbridge NSH (Native Shell UI Framework)
 -------------------------------------------------------------------------------
 Component : Longbridge NSH (`nsh-base`, `nsh-core`, `nsh-engine`, `nsh-macros`,
             `nsh-platform-linux`, `nsh-updater`)
@@ -265,7 +225,7 @@ Licensed under the Apache License, Version 2.0. On Debian/Ubuntu systems, the
 complete Apache-2.0 text is located at `/usr/share/common-licenses/Apache-2.0`.
 
 -------------------------------------------------------------------------------
-9. Bundled Rust Crates and SQLite Notice Policy
+8. Bundled Rust Crates and SQLite Notice Policy
 -------------------------------------------------------------------------------
 Binaries  : /usr/bin/sakamoto-product-core-host, /usr/bin/sakamoto-ui-linux
 Lockfile  : Cargo.lock (workspace root)

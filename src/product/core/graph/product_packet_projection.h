@@ -2,7 +2,7 @@
 #ifndef SAKAMOTO_PRODUCT_PACKET_PROJECTION_H
 #define SAKAMOTO_PRODUCT_PACKET_PROJECTION_H
 #include "../packet/product_packet.h"
-#include "../policy/product_l4_policy.h"
+#include "../policy/product_policy_types.h"
 
 void
 product_packet_graph_l4_packet_projection (

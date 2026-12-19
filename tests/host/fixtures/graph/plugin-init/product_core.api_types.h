@@ -1,6 +1,6 @@
 #ifndef SAKAMOTO_TEST_PRODUCT_CORE_TYPES_H
 #define SAKAMOTO_TEST_PRODUCT_CORE_TYPES_H
-#include "sakamoto_product_rule_config.h"
+#include "sakamoto_product_dns_config.h"
 #include "sakamoto_product_observation.h"
 #include "sakamoto_product_flow_query.h"
 typedef struct { uint64_t generation; } vl_api_product_core_observation_query_t;
@@ -11,9 +11,12 @@ typedef sakamoto_product_flow_entry_t vl_api_product_flow_query_entry_t;
 typedef struct { int32_t retval; uint64_t generation; uint64_t allocated_bytes[62], capacity_misses[62]; uint32_t capacity[62], active[62], high_watermark[62]; uint32_t owner_count,cursor,next_cursor,scanned,count,done; vl_api_product_flow_query_entry_t entries[16]; } vl_api_product_core_flow_query_reply_t;
 typedef struct { uint64_t generation, incarnation; uint32_t worker, slot; } vl_api_product_core_sni_query_t;
 typedef struct { int32_t retval; uint64_t generation, incarnation, protocols; uint32_t worker, slot, result, stop, attempts, bytes, work, cache_bytes, name_length, protocols_available; char name[254]; } vl_api_product_core_sni_query_reply_t;
-typedef sakamoto_product_config_rule_t vl_api_product_config_rule_t;
-typedef struct { uint32_t client_index; uint64_t generation; uint32_t schema, operation; uint64_t expected_saved_revision; vl_api_product_config_rule_t rule; uint32_t count, reserved; sakamoto_product_direct_rule_t rules[256]; sakamoto_product_rule_graph_t graph; sakamoto_product_domains_t domains; sakamoto_product_config_metadata_t metadata; sakamoto_product_dns_config_t dns; } vl_api_product_core_rule_config_t;
-typedef struct { int32_t retval; uint64_t generation, saved_revision, active_revision, saved_rule_version, active_rule_version; uint32_t result, save_error, compile_error; vl_api_product_config_rule_t rule; uint32_t count, active_count, error_index, compiler_status; sakamoto_product_direct_rule_t rules[256]; uint64_t active_versions[256]; sakamoto_product_rule_graph_t graph; sakamoto_product_domains_t domains; sakamoto_product_config_metadata_t metadata; sakamoto_product_dns_config_t dns, active_dns; } vl_api_product_core_rule_config_reply_t;
+typedef struct { uint32_t client_index; uint64_t generation, max_bytes; char path[256]; } vl_api_product_core_skimg2_publish_t;
+typedef struct { int32_t retval; uint32_t error_code; uint64_t generation, active_revision, epoch, snapshot_hash; uint32_t rule_count, domain_count, scope_count, reserved; } vl_api_product_core_skimg2_publish_reply_t;
+typedef struct { uint32_t client_index; uint64_t generation; } vl_api_product_core_skimg2_clear_t;
+typedef struct { int32_t retval; uint64_t generation, epoch; } vl_api_product_core_skimg2_clear_reply_t;
+typedef struct { uint32_t client_index; uint64_t generation, revision; uint32_t op, reserved; sakamoto_product_dns_config_t dns; } vl_api_product_core_dns_config_t;
+typedef struct { int32_t retval; uint32_t error_code; uint64_t generation, active_revision; sakamoto_product_dns_config_t dns; } vl_api_product_core_dns_config_reply_t;
 typedef struct {
   int32_t retval;
   uint32_t abi_version;

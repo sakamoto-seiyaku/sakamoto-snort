@@ -37,6 +37,11 @@ pub enum ControlRequest {
         address: Option<String>,
         port: Option<u32>,
     },
+    #[serde(rename = "rules.set_dns_spec")]
+    RulesSetDnsSpec {
+        expected_saved_revision: u64,
+        spec: crate::DnsConfigSpec,
+    },
     #[serde(rename = "rules.set_network_gate")]
     RulesSetNetworkGate {
         expected_saved_revision: u64,

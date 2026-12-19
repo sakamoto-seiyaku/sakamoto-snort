@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns_tcp.h"
+#include "../policy/product_policy_types.h"
 #include "../recognition/product_protocol_catalog.h"
 #include <stdlib.h>
 #include <string.h>
@@ -234,12 +235,8 @@ static void coverage(const product_dns_tcp_input_t *input,unsigned reason,
   product_dns_inspect_query(NULL,0,&input->context,&event.facts.question);
   event.facts.question.coverage=reason;
   event.facts.question.tcp_sequence=input->sequence;
-  if(input->custom_match)
-    event.status=input->custom_match(input->custom_match_context,&event.facts.question.packet,
-      &event.facts,event.stage,PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
-  else
-    event.status=product_l4_policy_match_position(input->view,&event.facts.question.packet,
-      PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
+  event.status=input->custom_match(input->custom_match_context,&event.facts.question.packet,
+    &event.facts,event.stage,PRODUCT_L4_POLICY_POSITION_ALL,&event.match);
   if(event.stage==2) event.facts.correlation=PRODUCT_DNS_UNMATCHED;
   observer(context,&event);
 }
@@ -248,9 +245,7 @@ static int policy_rejection(const product_dns_tcp_input_t *input,const product_d
   if(event->status || event->match.actual_action!=PRODUCT_L4_POLICY_ACTION_DROP) return 0;
   if(input->custom_is_domain_drop)
     return input->custom_is_domain_drop(input->custom_match_context,&event->match);
-  return event->match.rule_index<input->view->rule_count &&
-    product_static_expression_domain_references(input->view->rules[event->match.rule_index].source.expression,
-      input->view->rules[event->match.rule_index].source.expression_length)!=0;
+  return 0;
 }
 static void current_names(const product_dns_tcp_input_t *input,product_dns_tcp_event_t *event)
 {
@@ -261,8 +256,7 @@ static void current_names(const product_dns_tcp_input_t *input,product_dns_tcp_e
   for(unsigned n=0;n<event->facts.name_count;++n)
     {
       product_dns_name_t *name=&event->facts.names[n];name->lists=0;name->available=0;
-      if(available) name->available=!product_domains_lookup_dns(input->context.domains,
-        (const uint8_t *)name->name,name->length,&name->lists);
+      if(available) { name->available=1; name->lists=0; }
     }
   question->packet.domain_available=available && event->facts.name_count && event->facts.names[0].available;
   question->packet.domain_lists=question->packet.domain_available?event->facts.names[0].lists:0;
@@ -282,21 +276,18 @@ static void match_position(const product_dns_tcp_input_t *input,product_dns_tcp_
    * qualifying the original DNS caller or rewriting the retained question. */
   if(event->facts.question.caller==PRODUCT_DNS_CALLER_UNKNOWN)
     {packet.uid=input->context.packet.uid;packet.uid_known=input->context.packet.uid_known;}
-  if(input->custom_match)
-    event->status=input->custom_match(input->custom_match_context,&packet,&event->facts,
-      event->stage,position,&event->match);
-  else if(event->stage==1)
-    event->status=product_l4_policy_match_position(input->view,&packet,
-      position,&event->match);
-  else
-    event->status=product_dns_response_match(input->view,&packet,&event->facts,
-      position,&event->match);
+  event->status=input->custom_match(input->custom_match_context,&packet,&event->facts,
+    event->stage,position,&event->match);
 }
 static void match_event(const product_dns_tcp_input_t *input,product_dns_tcp_flow_t *flow,
   product_dns_tcp_event_t *event,product_dns_identity_t *identity)
 {
   match_position(input,event,input->flow_facts?PRODUCT_L4_POLICY_POSITION_PRE:PRODUCT_L4_POLICY_POSITION_ALL);
-  if(event->status || event->match.evaluation || !input->flow_facts) return;
+  if(event->status || event->match.evaluation || !input->flow_facts)
+    {
+      if(!event->status) product_policy_apply_shadow_attribution(&event->match);
+      return;
+    }
   product_l4_policy_packet_t current=input->context.packet;
   if(input->flow_facts(input->flow_context,&current,identity))
     {event->status=PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;return;}
@@ -322,6 +313,7 @@ static void match_event(const product_dns_tcp_input_t *input,product_dns_tcp_flo
   packet->sni_result=current.sni_result;
   current_names(input,event);
   match_position(input,event,PRODUCT_L4_POLICY_POSITION_POST);
+  if(!event->status) product_policy_apply_shadow_attribution(&event->match);
   if(!flow->identity.incarnation && identity->incarnation) flow->identity.incarnation=identity->incarnation;
 }
 
@@ -382,7 +374,7 @@ static void complete_message(product_dns_tcp_owner_t *owner,product_dns_owner_t 
   product_dns_tcp_observer_t observer,void *context)
 {
   product_dns_context_t current=side->context;
-  current.domains=input->context.domains;current.domains_available=input->context.domains_available;
+  current.domains_available=input->context.domains_available;
   /* Attribution belongs to this frame's first observed bytes; current dynamic
    * flow facts are borrowed only for this complete-message control point. */
   current.packet.ct_state=input->context.packet.ct_state;
@@ -454,7 +446,7 @@ static void process_flow(product_dns_tcp_owner_t *owner,product_dns_owner_t *req
     {
       uint8_t processing=flow->processing;
       memset(flow,0,sizeof(*flow));flow->processing=processing;
-      flow->context=input->context;flow->context.domains=NULL;flow->identity=input->identity;
+      flow->context=input->context;flow->identity=input->identity;
     }
   if(!flow->identity.incarnation && input->identity.incarnation)
     flow->identity.incarnation=input->identity.incarnation;
@@ -467,7 +459,7 @@ static void process_flow(product_dns_tcp_owner_t *owner,product_dns_owner_t *req
         {
           uint8_t processing=flow->processing;
           memset(flow,0,sizeof(*flow));flow->processing=processing;flow->context=input->context;
-          flow->context.domains=NULL;flow->identity=input->identity;side=&flow->side[direction];
+          flow->identity=input->identity;side=&flow->side[direction];
         }
       else
         {
@@ -511,7 +503,7 @@ static void process_flow(product_dns_tcp_owner_t *owner,product_dns_owner_t *req
         }
       if(!side->context_valid)
         {
-          side->context=input->context;side->context.domains=NULL;side->context_valid=1;
+          side->context=input->context;side->context_valid=1;
           side->deadline=input->identity.now_us+PRODUCT_DNS_REQUEST_US;
         }
       side->bytes[at]=input->bytes[n];side->present[at/8]|=1U<<(at%8);
@@ -546,7 +538,7 @@ static void process_flow(product_dns_tcp_owner_t *owner,product_dns_owner_t *req
 void product_dns_tcp_process(product_dns_tcp_owner_t *owner,product_dns_owner_t *requests,
   const product_dns_tcp_input_t *input,product_dns_tcp_observer_t observer,void *context)
 {
-  if(!owner || !requests || !input || !input->view || !observer || !owner->accepting ||
+  if(!owner || !requests || !input || !input->custom_match || !observer || !owner->accepting ||
     owner->generation!=input->identity.generation || input->context.packet.protocol!=6 ||
     (input->context.packet.direction!=1 && input->context.packet.direction!=3)) return;
   if(owner->txn) owner->txn->active=0;
@@ -594,7 +586,7 @@ void product_dns_tcp_process(product_dns_tcp_owner_t *owner,product_dns_owner_t 
           sizeof(*flow)>PRODUCT_DNS_WORK_BYTES-scratch-owner->external_bytes-owner->allocated_bytes ||
           !(flow=calloc(1,sizeof(*flow))))
         {++owner->capacity;if(input->length) coverage(input,PRODUCT_DNS_CAPACITY,observer,context);return;}
-      flow->context=input->context;flow->context.domains=NULL;
+      flow->context=input->context;
       flow->identity=input->identity;owner->flows[empty]=flow;
       flow_slot=empty;created_flow=1;
       ++owner->active;owner->allocated_bytes+=sizeof(*flow);

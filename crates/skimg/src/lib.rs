@@ -27,7 +27,7 @@ const IPV6: usize = 3;
 const PROTOCOL: usize = 4;
 const SCOPE: usize = 5;
 const PLAN: usize = 6;
-const STRIDES: [usize; PLAN] = [0, 16, 16, 24, 8, 32];
+const STRIDES: [usize; PLAN] = [0, 16, 16, 24, 8, 40];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -86,6 +86,7 @@ pub struct ResourceScope {
     pub mode: u8,
     pub rate_bps: u64,
     pub burst_bytes: u64,
+    pub quota_bytes: u64,
     pub max_conns: u32,
     pub flags: u32,
 }
@@ -273,6 +274,7 @@ impl SkimgBuilder {
                         bytes.extend([row.mode, 0, 0, 0]);
                         bytes.extend(row.rate_bps.to_le_bytes());
                         bytes.extend(row.burst_bytes.to_le_bytes());
+                        bytes.extend(row.quota_bytes.to_le_bytes());
                         bytes.extend(row.max_conns.to_le_bytes());
                         bytes.extend(row.flags.to_le_bytes());
                     }

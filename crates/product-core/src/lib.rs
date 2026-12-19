@@ -6,9 +6,8 @@ pub mod dispatcher;
 mod error;
 mod history;
 pub mod observation;
+pub mod policy;
 mod rule_config;
-mod rule_import;
-mod rules;
 mod runtime;
 mod session;
 mod status;
@@ -16,14 +15,16 @@ mod vapi;
 
 pub use dispatcher::{ControlResult, RequestDispatcher};
 pub use error::{ErrorCode, ProductError};
+pub use policy::{
+    CanonicalCidr, CanonicalDnsConfig, CanonicalDomainList, CanonicalIpList, CanonicalNetworkGate,
+    CanonicalPolicyConfig, CanonicalPortRange, CanonicalPredExpr, CanonicalResourceScope,
+    CanonicalRule, CanonicalRuleAction, CanonicalRuleSpec, CompileFailure, CompileSummary,
+    PolicyAuthority, PolicyAuthorityError, PolicySyncResult,
+};
 pub use rule_config::{
-    ConfigRule, DirectRule, DnsConfig, DomainEntry, Domains, MAX_CONFIG_RULES, RuleConfigRequest,
-    RuleConfigStatus,
+    DnsConfig, DnsConfigRequest, DnsConfigStatus, DnsEndpoint, DnsException, DnsRoute,
+    Skimg2PublishResult,
 };
-pub use rule_import::{
-    MAX_IMPORT_BYTES, MAX_IMPORT_REPLY_BYTES, export_rule_config, prepare_rule_import,
-};
-pub use rules::RuleConfigInput;
 use runtime::observation_service;
 pub use sakamoto_control_ipc as ipc;
 pub use sakamoto_product_native_sys::{

@@ -4,8 +4,7 @@
 #include "product_flow_entry.h"
 #include "product_hello.h"
 #include "product_protocol_catalog.h"
-#include "product_l4_policy.h"
-#include "product_domain_consumer.h"
+#include "product_policy_types.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,45 +99,9 @@ static void rfc_work_budget(void)
   }
 }
 
-/* Literal complete winners for unavailable/name/absence. The first query
- * warms an ALLOW before the public producer updates facts on the same Flow. */
 static void cache_transition(const product_flow_entry_t *entry,unsigned result)
 {
-  product_l4_policy_rule_t rules[3];
-  for(unsigned i=0;i<3;++i) rules[i]=(product_l4_policy_rule_t){
-    .rule_id=11+i,.reason_id=101+i,.priority=1+i,.order=2+i,.uid=17,
-    .action=i==2?1:2,.mode=i==0?1:0,.network_context_id=UINT32_MAX,
-    .ifindex=UINT32_MAX,.source_port_last=65535,.destination_port_last=65535};
-  rules[0].expression_length=2;rules[0].expression[0]=16;rules[0].expression[1]=1;
-  rules[1].expression_length=3;memcpy(rules[1].expression,(uint8_t[]){16,1,3},3);
-  for(unsigned plan=0;plan<3;++plan) {
-    product_l4_policy_compile_budget_t budget=product_l4_policy_default_budget();
-    if(plan) budget.direct_entries=0;
-    if(plan==2) budget.factor_rules=0;
-    product_l4_policy_view_t view;
-    assert(!product_l4_policy_compile_with_budget(&view,rules,3,&budget));
-    product_policy_cache_t cache={0};
-    product_policy_cache_identity_t identity={7,1,33,entry->incarnation};
-    product_l4_policy_packet_t packet={.uid=17,.uid_known=1,.family=4,.protocol=17};
-    product_l4_policy_match_result_t actual;
-    for(unsigned i=0;i<2;++i) {
-      assert(!product_l4_policy_match_cached(&cache,&view,&packet,&identity,0,&actual));
-      assert(actual.rule_id==13 && actual.reason_id==103 && actual.actual_action==1);
-    }
-    assert(cache.hits==1 && cache.misses==1);
-    packet.sni_result=product_flow_sni(entry)->result;packet.protocol_set=product_flow_lpi(entry)->protocols;
-    packet.protocol_set_known=product_flow_lpi(entry)->available;
-    unsigned winner=result==PRODUCT_SNI_ABSENT?0:result==PRODUCT_SNI_NAME?1:2;
-    for(unsigned i=0;i<2;++i) {
-      assert(!product_l4_policy_match_cached(&cache,&view,&packet,&identity,0,&actual));
-      assert(actual.rule_id==11+winner && actual.reason_id==101+winner);
-      assert(actual.priority==1+winner && actual.order==2+winner);
-      assert(actual.winner_rank==1+winner && actual.mode==rules[winner].mode);
-      assert(actual.action==rules[winner].action);
-      assert(actual.actual_action==(winner==1?2:1));
-    }
-    if(result) assert(cache.misses==2 && cache.hits==2);
-  }
+  assert(product_flow_sni(entry)->result==result);
 }
 static void unfinished_budget(void)
 {
@@ -243,7 +206,8 @@ static void sequence(const char *path)
     assert(product_flow_sni_retained_bytes(o.entry)==retained);
     assert(!strcmp(product_flow_sni(o.entry)->name,result==1?"example.test":""));
     cache_transition(o.entry,result);
-    domain_consumer(o.entry,result,result==1?"example.test":"",17);
+    assert(product_flow_sni(o.entry)->result==result);
+    if(result==1) assert(!strcmp(product_flow_sni(o.entry)->name,"example.test"));
     /* Policy revisions retain both partial ranges and already published facts. */
     ++input.policy.revision;
     ++step;++input.timestamp;
@@ -398,7 +362,8 @@ int main(int argc,char **argv)
   assert(!(product_flow_lpi(o.entry)->protocols & product_protocol_bit(1003)));
   if(expected_stop) assert(!product_flow_sni_retained_bytes(o.entry));
   cache_transition(o.entry,expected_result);
-  domain_consumer(o.entry,expected_result,name,17);
+  assert(product_flow_sni(o.entry)->result==expected_result);
+  if(expected_result==PRODUCT_SNI_NAME) assert(!strcmp(product_flow_sni(o.entry)->name,name));
   /* Published parser state is stable across a policy revision and fenced
    * against stale identities; a reused slot starts an independent attempt. */
   product_sni_state_t saved=*product_flow_sni(o.entry);

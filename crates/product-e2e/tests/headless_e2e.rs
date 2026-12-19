@@ -9,17 +9,12 @@ use sakamoto_product_core_lib::control::{ControlBackend, ControlResult};
 use sakamoto_product_core_lib::dns_observation::DnsRecord;
 use sakamoto_product_core_lib::observation::{Attribution, FlowRecord, TargetNames};
 use sakamoto_product_store::ObservationStore;
-use sakamoto_product_core_lib::{
-    export_rule_config, prepare_rule_import, DirectRule, DnsConfig, Domains, RuleConfigStatus,
-    MAX_CONFIG_RULES,
-};
+use sakamoto_product_core_lib::{DnsConfig, PolicyAuthority};
 use sakamoto_ui::{
     app_root, ControlClient, HostAction, HostActionError, HostActionResult, HostActions,
     PermissionRequirement, ProfileOption, ProfileSelector, Timeouts, UiCapabilities, UiContext,
 };
-use serde_json::{json, Value};
 use std::fs;
-use std::net::IpAddr;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,34 +74,34 @@ struct SharedBackendState {
 
 struct BackendData {
     status: ControlRuntimeStatus,
-    saved_revision: u64,
-    active_revision: u64,
-    rules: Vec<DirectRule>,
-    rule_names: Vec<(String, String)>,
-    domains: Domains,
-    list_names: Vec<(String, String)>,
-    dns: DnsConfig,
-    next_rule_version: u64,
+    policy: PolicyAuthority,
+    policy_root: PathBuf,
     start_profiles: Vec<Option<RuntimeProfile>>,
+}
+
+impl Drop for BackendData {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.policy_root);
+    }
 }
 
 impl SharedBackendState {
     fn new(platform: Platform, profile: RuntimeProfile) -> Self {
+        let policy_root = make_trusted_test_dir();
+        let policy = PolicyAuthority::open(
+            policy_root.join("canonical-policy.json"),
+            policy_root.join("skimg2"),
+        )
+        .expect("init test PolicyAuthority");
         let mut status = ControlRuntimeStatus::stopped(platform, profile, 0);
         status.health = "stopped".to_string();
-        status.policy_active_revision = Some(0);
+        status.policy_active_revision = Some(policy.saved_revision());
         status.policy_effective_rules = Some(0);
         Self {
             inner: Arc::new(Mutex::new(BackendData {
                 status,
-                saved_revision: 0,
-                active_revision: 0,
-                rules: Vec::new(),
-                rule_names: Vec::new(),
-                domains: Domains::default(),
-                list_names: Vec::new(),
-                dns: DnsConfig::default(),
-                next_rule_version: 1,
+                policy,
+                policy_root,
                 start_profiles: Vec::new(),
             })),
         }
@@ -122,17 +117,23 @@ impl SharedBackendState {
 
     fn bump_external_revision(&self) {
         let mut g = self.inner.lock().unwrap();
-        g.saved_revision += 1;
-        g.active_revision = g.saved_revision;
-        g.status.policy_active_revision = Some(g.active_revision);
+        let rev = g.policy.saved_revision();
+        let _ = g.policy.set_dns_simple(rev, false, None, None, None);
+        g.status.policy_active_revision = Some(g.policy.saved_revision());
     }
 
     fn rule_count(&self) -> usize {
-        self.inner.lock().unwrap().rules.len()
+        let g = self.inner.lock().unwrap();
+        g.policy.config().saved_rule_count()
     }
 
     fn dns_config(&self) -> DnsConfig {
-        self.inner.lock().unwrap().dns
+        let g = self.inner.lock().unwrap();
+        g.policy
+            .config()
+            .dns
+            .to_c_dns_config()
+            .unwrap_or_default()
     }
 
     fn start_profiles(&self) -> Vec<Option<RuntimeProfile>> {
@@ -143,104 +144,30 @@ impl SharedBackendState {
 struct MockBackend {
     state: SharedBackendState,
     db_path: PathBuf,
+    fallback_policy: PolicyAuthority,
+    fallback_root: PathBuf,
+}
+
+impl Drop for MockBackend {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.fallback_root);
+    }
 }
 
 impl MockBackend {
     fn new(state: SharedBackendState, db_path: PathBuf) -> Self {
-        Self { state, db_path }
-    }
-
-    fn dns_json(cfg: DnsConfig) -> Value {
-        let address = match cfg.family {
-            4 => Some(
-                std::net::Ipv4Addr::new(
-                    cfg.address[0],
-                    cfg.address[1],
-                    cfg.address[2],
-                    cfg.address[3],
-                )
-                .to_string(),
-            ),
-            6 => Some(std::net::Ipv6Addr::from(cfg.address).to_string()),
-            _ => None,
-        };
-        json!({"enabled": cfg.enabled != 0, "address": address, "port": cfg.port})
-    }
-
-    fn build_rule_config_status(data: &BackendData, result: u32) -> Box<RuleConfigStatus> {
-        let mut st = Box::new(RuleConfigStatus::default());
-        st.generation = data.status.generation;
-        st.saved_revision = data.saved_revision;
-        st.active_revision = data.active_revision;
-        st.result = result;
-        st.error_index = u32::MAX;
-        st.count = data.rules.len() as u32;
-        st.active_count = data.rules.len() as u32;
-        for (i, rule) in data.rules.iter().enumerate() {
-            st.rules[i] = *rule;
-            st.active_versions[i] = rule.version;
-            if let Some((name, source)) = data.rule_names.get(i) {
-                let nb = name.as_bytes();
-                let sb = source.as_bytes();
-                st.metadata.rules[i].name[..nb.len().min(63)]
-                    .copy_from_slice(&nb[..nb.len().min(63)]);
-                st.metadata.rules[i].source[..sb.len().min(127)]
-                    .copy_from_slice(&sb[..sb.len().min(127)]);
-            }
+        let fallback_root = make_trusted_test_dir();
+        let fallback_policy = PolicyAuthority::open(
+            fallback_root.join("canonical-policy.json"),
+            fallback_root.join("skimg2"),
+        )
+        .expect("init fallback PolicyAuthority");
+        Self {
+            state,
+            db_path,
+            fallback_policy,
+            fallback_root,
         }
-        st.domains = data.domains;
-        for (i, (name, source)) in data.list_names.iter().enumerate() {
-            let nb = name.as_bytes();
-            let sb = source.as_bytes();
-            st.metadata.lists[i].name[..nb.len().min(63)].copy_from_slice(&nb[..nb.len().min(63)]);
-            st.metadata.lists[i].source[..sb.len().min(127)]
-                .copy_from_slice(&sb[..sb.len().min(127)]);
-        }
-        st.dns = data.dns;
-        st.active_dns = data.dns;
-        st
-    }
-
-    fn export_reply(data: &BackendData, result: u32) -> Value {
-        let st = Self::build_rule_config_status(data, result);
-        let (configuration, export_error) = match export_rule_config(&st)
-            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
-        {
-            Ok(doc) => (doc, Value::Null),
-            Err(err) => (Value::Null, Value::String(err)),
-        };
-        json!({
-            "stage": "vpp",
-            "generation": st.generation,
-            "saved_revision": st.saved_revision,
-            "active_revision": st.active_revision,
-            "result": st.result,
-            "save_error": 0,
-            "compile_error": 0,
-            "error_index": u32::MAX,
-            "compiler_status": 0,
-            "dns": Self::dns_json(st.dns),
-            "active_dns": Self::dns_json(st.active_dns),
-            "configuration": configuration,
-            "export_error": export_error,
-        })
-    }
-
-    fn mutation_reply(data: &BackendData, result: u32) -> Value {
-        json!({
-            "generation": data.status.generation,
-            "saved_revision": data.saved_revision,
-            "active_revision": data.active_revision,
-            "result": result,
-            "save_error": 0,
-            "compile_error": 0,
-            "error_index": u32::MAX,
-            "compiler_status": 0,
-            "saved_rule_count": data.rules.len(),
-            "active_rule_count": data.rules.len(),
-            "dns": Self::dns_json(data.dns),
-            "active_dns": Self::dns_json(data.dns),
-        })
     }
 }
 
@@ -297,168 +224,32 @@ impl ControlBackend for MockBackend {
         None
     }
 
+    fn policy_authority_and_core(
+        &mut self,
+    ) -> (
+        &mut PolicyAuthority,
+        Option<&mut sakamoto_product_core_lib::ProductCore>,
+    ) {
+        (&mut self.fallback_policy, None)
+    }
+
     fn observation_store(&self) -> &Path {
         &self.db_path
     }
 
     fn management(&mut self, request: ControlRequest) -> ControlResult {
-        match request {
-            ControlRequest::RulesExport => {
-                let g = self.state.inner.lock().unwrap();
-                Ok(Self::export_reply(&g, 0))
-            }
-            ControlRequest::RulesImport {
-                expected_saved_revision,
-                document,
-            } => {
-                let mut g = self.state.inner.lock().unwrap();
-                if expected_saved_revision != g.saved_revision {
-                    return Ok(Self::export_reply(&g, 2)); // CONFLICT
-                }
-                let text = document.to_string();
-                let req = match prepare_rule_import(&text, expected_saved_revision) {
-                    Ok(r) => r,
-                    Err(error) => return Ok(json!({"stage": "prepare", "error": error})),
-                };
-                let count = req.count as usize;
-                if count > MAX_CONFIG_RULES {
-                    return Ok(Self::export_reply(&g, 7)); // EXHAUSTED
-                }
-                let mut rules = Vec::with_capacity(count);
-                let mut rule_names = Vec::with_capacity(count);
-                for i in 0..count {
-                    let mut rule = req.rules[i];
-                    if rule.version == 0 {
-                        rule.version = g.next_rule_version;
-                        g.next_rule_version += 1;
-                    }
-                    let name = cstr_prefix(&req.metadata.rules[i].name);
-                    let source = cstr_prefix(&req.metadata.rules[i].source);
-                    rules.push(rule);
-                    rule_names.push((name, source));
-                }
-                let mut list_names = Vec::with_capacity(req.domains.list_count as usize);
-                for i in 0..req.domains.list_count as usize {
-                    list_names.push((
-                        cstr_prefix(&req.metadata.lists[i].name),
-                        cstr_prefix(&req.metadata.lists[i].source),
-                    ));
-                }
-                g.rules = rules;
-                g.rule_names = rule_names;
-                g.domains = req.domains;
-                g.list_names = list_names;
-                g.saved_revision += 1;
-                g.active_revision = g.saved_revision;
-                g.status.policy_active_revision = Some(g.active_revision);
-                g.status.policy_effective_rules = Some(g.rules.len() as u32);
-                Ok(Self::export_reply(&g, 0))
-            }
-            ControlRequest::RulesClear {
-                expected_saved_revision,
-            } => {
-                let mut g = self.state.inner.lock().unwrap();
-                if expected_saved_revision != g.saved_revision {
-                    return Ok(Self::mutation_reply(&g, 2));
-                }
-                g.rules.clear();
-                g.rule_names.clear();
-                g.domains = Domains::default();
-                g.list_names.clear();
-                g.saved_revision += 1;
-                g.active_revision = g.saved_revision;
-                g.status.policy_active_revision = Some(g.active_revision);
-                g.status.policy_effective_rules = Some(0);
-                Ok(Self::mutation_reply(&g, 0))
-            }
-            ControlRequest::RulesSetDns {
-                expected_saved_revision,
-                enabled,
-                address,
-                port,
-            } => {
-                let mut g = self.state.inner.lock().unwrap();
-                if expected_saved_revision != g.saved_revision {
-                    return Ok(Self::mutation_reply(&g, 2));
-                }
-                let mut dns = DnsConfig::default();
-                if enabled {
-                    let ip: IpAddr = address
-                        .as_deref()
-                        .unwrap_or("")
-                        .parse()
-                        .map_err(|_| ControlError::new("invalid_argument", "bad dns ip"))?;
-                    dns.enabled = 1;
-                    dns.port = port.unwrap_or(53);
-                    match ip {
-                        IpAddr::V4(v4) => {
-                            dns.family = 4;
-                            dns.address[..4].copy_from_slice(&v4.octets());
-                        }
-                        IpAddr::V6(v6) => {
-                            dns.family = 6;
-                            dns.address = v6.octets();
-                        }
-                    }
-                }
-                g.dns = dns;
-                g.saved_revision += 1;
-                g.active_revision = g.saved_revision;
-                g.status.policy_active_revision = Some(g.active_revision);
-                Ok(Self::mutation_reply(&g, 0))
-            }
-            ControlRequest::RulesSetNetworkGate {
-                expected_saved_revision,
-                uid,
-                network_context,
-                blocked,
-            } => {
-                let mut g = self.state.inner.lock().unwrap();
-                if expected_saved_revision != g.saved_revision {
-                    return Ok(Self::mutation_reply(&g, 2));
-                }
-                let mut rule = DirectRule {
-                    version: g.next_rule_version,
-                    uid,
-                    network_context: network_context.platform_id(),
-                    ifindex: u32::MAX,
-                    action: if blocked { 2 } else { 1 },
-                    source_port_last: 65535,
-                    destination_port_last: 65535,
-                    ..Default::default()
-                };
-                g.next_rule_version += 1;
-                let mut kept_rules = Vec::new();
-                let mut kept_names = Vec::new();
-                let data = &mut *g;
-                for (r, n) in data.rules.drain(..).zip(data.rule_names.drain(..)) {
-                    if !(r.uid == uid && r.network_context == network_context.platform_id()) {
-                        kept_rules.push(r);
-                        kept_names.push(n);
-                    }
-                }
-                rule.priority = 100;
-                kept_rules.push(rule);
-                kept_names.push((format!("gate_{uid}"), "network-gate".into()));
-                g.rules = kept_rules;
-                g.rule_names = kept_names;
-                g.saved_revision += 1;
-                g.active_revision = g.saved_revision;
-                g.status.policy_active_revision = Some(g.active_revision);
-                g.status.policy_effective_rules = Some(g.rules.len() as u32);
-                Ok(Self::mutation_reply(&g, 0))
-            }
-            other => {
-                let store = self.observation_store().to_owned();
-                sakamoto_product_core_lib::control::dispatch_management(other, None, &store)
-            }
-        }
+        let store = self.observation_store().to_owned();
+        let mut g = self.state.inner.lock().unwrap();
+        let res = sakamoto_product_core_lib::control::dispatch_management(
+            request,
+            None,
+            &mut g.policy,
+            &store,
+        );
+        g.status.policy_active_revision = Some(g.policy.saved_revision());
+        g.status.policy_effective_rules = Some(g.policy.config().saved_rule_count() as u32);
+        res
     }
-}
-
-fn cstr_prefix(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 fn populate_sample_sqlite(db_path: &Path) {
@@ -821,7 +612,7 @@ fn slice2_rules_crud_gate_preset_conflict_and_clear_confirmation() {
     app.wait_for_within("text:/修订号冲突|CONFLICT/", Duration::from_secs(5))
         .expect("conflict banner shown");
     app.press("重新加载规则").expect("reload latest rules");
-    app.wait_for_within("text:/saved_revision=4/", Duration::from_secs(5))
+    app.wait_for_within("text:/saved_revision=5/", Duration::from_secs(5))
         .expect("reloaded latest bumped revision");
     assert!(
         !app.shows("修订号冲突"),

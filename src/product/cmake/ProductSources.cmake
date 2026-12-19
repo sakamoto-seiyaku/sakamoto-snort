@@ -20,14 +20,12 @@ set(PRODUCT_INCLUDE_DIRS
   "${PRODUCT_ROOT}/bridge"
   "${PRODUCT_ROOT}/core/ct"
   "${PRODUCT_ROOT}/core/dns"
-  "${PRODUCT_ROOT}/core/domain"
   "${PRODUCT_ROOT}/core/graph"
   "${PRODUCT_ROOT}/core/memory"
   "${PRODUCT_ROOT}/core/packet"
   "${PRODUCT_ROOT}/core/policy"
   "${PRODUCT_ROOT}/core/recognition"
   "${PRODUCT_ROOT}/native"
-  "${PRODUCT_ROOT}/runtime/config"
   "${PRODUCT_ROOT}/runtime/flow"
   "${PRODUCT_ROOT}/runtime/observation"
   "${PRODUCT_ROOT}/runtime/topology"
@@ -47,12 +45,6 @@ set(PRODUCT_CT_SOURCES
   "${PRODUCT_ROOT}/core/ct/product_flow_udp.c"
   "${PRODUCT_ROOT}/core/ct/product_flow_tcp.c"
   "${PRODUCT_ROOT}/core/ct/product_flow_icmp.c")
-set(PRODUCT_POLICY_SOURCES
-  "${PRODUCT_ROOT}/core/policy/product_l4_policy.c"
-  "${PRODUCT_ROOT}/core/policy/product_policy_cache.c")
-set(PRODUCT_DOMAIN_SOURCES
-  "${PRODUCT_ROOT}/core/domain/product_domains.c"
-  "${PRODUCT_ROOT}/core/domain/product_domains_rax.c")
 set(PRODUCT_HTTP_TARGET_SOURCE "${PRODUCT_ROOT}/core/recognition/product_http_target.c")
 set(PRODUCT_SOCKS_TARGET_SOURCE "${PRODUCT_ROOT}/core/recognition/product_socks_target.c")
 set(PRODUCT_FLOW_RECOGNITION_UNITS
@@ -85,7 +77,6 @@ set(PRODUCT_VPP_SVI_SOURCES
   "${PRODUCT_ROOT}/vpp/product_isa_crc32c.c"
   "${PRODUCT_ROOT}/vpp/product_flow_slab.c"
   "${PRODUCT_ROOT}/vpp/product_resource_scope.c"
-  "${PRODUCT_ROOT}/vpp/product_skimg.c"
   "${PRODUCT_ROOT}/vpp/product_skimg2.c"
   "${PRODUCT_ROOT}/vpp/product_svi.c")
 set(PRODUCT_FLOW_RUNTIME_SOURCES
@@ -93,7 +84,6 @@ set(PRODUCT_FLOW_RUNTIME_SOURCES
   "${PRODUCT_ROOT}/runtime/flow/product_flow_sni.c"
   "${PRODUCT_ROOT}/runtime/flow/product_flow_http.c"
   "${PRODUCT_ROOT}/runtime/flow/product_flow_dtls.c")
-set(PRODUCT_CONFIG_RUNTIME_SOURCES "${PRODUCT_ROOT}/runtime/config/product_rule_config.c")
 set(PRODUCT_DNS_RUNTIME_SOURCES "${PRODUCT_ROOT}/runtime/dns/product_dns.c")
 set(PRODUCT_OBSERVATION_RUNTIME_SOURCES "${PRODUCT_ROOT}/runtime/observation/product_blocked_observation.c")
 set(PRODUCT_TOPOLOGY_SOURCES "${PRODUCT_ROOT}/runtime/topology/product_runtime_topology.c")
@@ -135,10 +125,7 @@ set(PRODUCT_RESOLVER_SOURCES
   "${PRODUCT_ROOT}/adapters/resolver/product_dns_bootstrap.c")
 set(PRODUCT_FLOW_VMEM_SOURCE "${PRODUCT_ROOT}/adapters/memory/product_flow_vmem.c")
 set(PRODUCT_MEMORY_SOURCES
-  "${PRODUCT_ROOT}/adapters/memory/product_domains_memory.c"
-  "${PRODUCT_ROOT}/adapters/memory/product_rax_backend.c"
   ${PRODUCT_FLOW_VMEM_SOURCE})
-set(PRODUCT_STORAGE_SOURCES "${PRODUCT_ROOT}/adapters/storage/product_config_storage.c")
 set(PRODUCT_BRIDGE_SOURCES "${PRODUCT_ROOT}/bridge/product_dns_bridge.c")
 
 set(PRODUCT_TRANSPORT_SOURCE "${PRODUCT_ROOT}/native/product_observation_transport.c")

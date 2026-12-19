@@ -217,7 +217,7 @@ validate_product_manifest() {
   require_unique_product_manifest_value runtimeControl "lib/arm64-v8a/libsakamoto_runtime_control.so"
   require_unique_product_manifest_value productPlugin "lib/arm64-v8a/$plugin_name"
   require_unique_product_manifest_value quicCrypto "mbedtls-3.6.7-aes-gcm-sha256-static-c"
-  require_unique_product_manifest_value domainMatcher "valkey-rax-05a9c29c62538519d870d6512978f80ac58a758f-vpp-fallible"
+  require_unique_product_manifest_value domainMatcher "skimg2-native-immutable"
   require_unique_product_manifest_value quicVersion "1"
   require_unique_product_manifest_value generatedVapi "generated-vapi/vapi/product_core.api.vapi.h"
   require_unique_product_manifest_value bridgeSource "src/product/native/sakamoto_product_vapi.c"

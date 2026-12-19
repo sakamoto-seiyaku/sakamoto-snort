@@ -23,11 +23,10 @@ product_dns_response_eligible (const product_packet_lease_t *lease)
 
 void
 product_dns_project_context (product_dns_context_t *context, const product_packet_lease_t *lease,
-                             const product_domains_t *domains, int current, int query)
+                             int current, int query)
 {
   *context = (product_dns_context_t) {
     .domains_available = current,
-    .domains = current ? domains : NULL,
     .caller = query && (lease->platform.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE)
       ? PRODUCT_DNS_CALLER_PLATFORM_APP : PRODUCT_DNS_CALLER_UNKNOWN,
   };

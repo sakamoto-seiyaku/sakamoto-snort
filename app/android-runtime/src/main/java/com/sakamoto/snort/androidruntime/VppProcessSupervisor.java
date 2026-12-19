@@ -40,13 +40,14 @@ final class VppProcessSupervisor {
     void clearExitedProcess() { process = null; }
 
     Process launch(Payload payload, File profileRoot, ProductCoreOwner.OwnerRecord owner,
-                   File rules, int uid, int ownerCount, Integer activeTunIoCpuId,
+                   File skimg2Dir, String skimg2BootPath, int uid, int ownerCount, Integer activeTunIoCpuId,
                    boolean vpnProductFlowStack, boolean vpnGraphValidation, boolean vpnHevValidation,
                    String hevLimits, boolean brokerTiming, String rootFaultSocket, String rootNfqueueFaultMode,
                    String rootExports, Consumer<ProcessBuilder> debugEnvironment) throws IOException {
         RuntimeProfile selected = owner.profile;
         ProcessBuilder builder = buildProductCoreProcessBuilder(
-                payload.executable, payload.nativeDir, profileRoot, selected, owner, rules, uid,
+                payload.executable, payload.nativeDir, profileRoot, selected, owner,
+                skimg2Dir, skimg2BootPath, uid,
                 ownerCount, rootFaultSocket, rootNfqueueFaultMode, rootExports);
         File runtime = new File(profileRoot, "runtime");
         Map<String, String> environment = builder.environment();
@@ -57,8 +58,15 @@ final class VppProcessSupervisor {
         environment.put("SAKAMOTO_VPP_OWNER_TOKEN", owner.token);
         environment.put("SAKAMOTO_VPP_SVM_DIR", svm.getPath());
         environment.put("SAKAMOTO_VPP_RUNTIME_DIR", runtime.getPath());
-        environment.put("SAKAMOTO_RULE_CONFIG_PATH",
-                rules.getAbsolutePath());
+        environment.put("SAKAMOTO_PRODUCT_SKIMG2_DIR",
+                skimg2Dir.getAbsolutePath());
+        if (skimg2BootPath != null && !skimg2BootPath.isEmpty()) {
+            environment.put("SAKAMOTO_PRODUCT_SKIMG2_BOOT_PATH", skimg2BootPath);
+        }
+        if (new File(skimg2Dir, "current.dns").isFile()) {
+            environment.put("SAKAMOTO_PRODUCT_DNS_BOOT_PATH", "current.dns");
+        }
+        environment.put("SAKAMOTO_PRODUCT_SKIMG2_OWNER_UID", Integer.toString(uid));
         environment.put("SAKAMOTO_RUNTIME_PROFILE", selected.wireName);
         environment.put("SAKAMOTO_PRODUCT_OWNER_COUNT",
                 Integer.toString(ownerCount));
@@ -207,14 +215,17 @@ final class VppProcessSupervisor {
     */
     static ProcessBuilder buildProductCoreProcessBuilder(
             File vpp, File nativeDir, File currentProfile, RuntimeProfile profile,
-            ProductCoreOwner.OwnerRecord owner, File rules, int uid, String rootExports) {
+            ProductCoreOwner.OwnerRecord owner, File skimg2Dir, String skimg2BootPath,
+            int uid, String rootExports) {
         return buildProductCoreProcessBuilder(
-                vpp, nativeDir, currentProfile, profile, owner, rules, uid, 0, "", "", rootExports);
+                vpp, nativeDir, currentProfile, profile, owner, skimg2Dir, skimg2BootPath,
+                uid, 0, "", "", rootExports);
     }
 
     static ProcessBuilder buildProductCoreProcessBuilder(
             File vpp, File nativeDir, File currentProfile, RuntimeProfile profile,
-            ProductCoreOwner.OwnerRecord owner, File rules, int uid, int ownerCount,
+            ProductCoreOwner.OwnerRecord owner, File skimg2Dir, String skimg2BootPath,
+            int uid, int ownerCount,
             String rootFaultSocket, String rootNfqueueFaultMode, String rootExports) {
         File startup = new File(currentProfile, "startup.conf");
         if (profile == RuntimeProfile.ROOT) {
@@ -227,9 +238,18 @@ final class VppProcessSupervisor {
                     .append("; export SAKAMOTO_VPP_OWNER_TOKEN=").append(quote(owner.token))
                     .append("; export SAKAMOTO_VPP_SVM_DIR=").append(quote(svm.getPath()))
                     .append("; export SAKAMOTO_VPP_RUNTIME_DIR=").append(quote(runtime.getPath()))
-                    .append("; export SAKAMOTO_RULE_CONFIG_PATH=")
-                    .append(quote(rules.getAbsolutePath()))
+                    .append("; export SAKAMOTO_PRODUCT_SKIMG2_DIR=")
+                    .append(quote(skimg2Dir.getAbsolutePath()))
+                    .append("; export SAKAMOTO_PRODUCT_SKIMG2_OWNER_UID=")
+                    .append(quote(Integer.toString(uid)))
                     .append("; export SAKAMOTO_RUNTIME_PROFILE=").append(quote(profile.wireName));
+            if (skimg2BootPath != null && !skimg2BootPath.isEmpty()) {
+                command.append("; export SAKAMOTO_PRODUCT_SKIMG2_BOOT_PATH=")
+                        .append(quote(skimg2BootPath));
+            }
+            if (new File(skimg2Dir, "current.dns").isFile()) {
+                command.append("; export SAKAMOTO_PRODUCT_DNS_BOOT_PATH=\"current.dns\"");
+            }
             if (ownerCount > 0) {
                 command.append("; export SAKAMOTO_PRODUCT_OWNER_COUNT=")
                         .append(quote(Integer.toString(ownerCount)));

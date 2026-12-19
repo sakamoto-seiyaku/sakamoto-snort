@@ -23,6 +23,7 @@ const CONFIG: ResourceScope = ResourceScope {
     mode: 1,
     rate_bps: 1 << 40,
     burst_bytes: 1 << 33,
+    quota_bytes: 1 << 34,
     max_conns: 12,
     flags: 17,
 };

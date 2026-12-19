@@ -1,8 +1,8 @@
 use super::{
-    parse_domain_list_entry, validate_metadata_field, DirectRuleFields, RuleValidationError,
-    CONFIG_FORMAT_V1, DOMAIN_MATCH_DESCENDANTS, DOMAIN_MATCH_EXACT, DOMAIN_MAX_ENTRIES,
-    DOMAIN_MAX_LISTS, MAX_RULE_IMPORT_BYTES, RULE_CONFIG_MAX_BINDINGS, RULE_CONFIG_MAX_EDGES,
-    RULE_CONFIG_MAX_GROUPS, RULE_CONFIG_MAX_RULES,
+    parse_domain_list_entry, validate_metadata_field, DirectRuleFields, IpCidr,
+    RuleValidationError, CONFIG_FORMAT_V1, DOMAIN_MATCH_DESCENDANTS, DOMAIN_MATCH_EXACT,
+    DOMAIN_MAX_ENTRIES, DOMAIN_MAX_LISTS, MAX_RULE_IMPORT_BYTES, RULE_CONFIG_MAX_BINDINGS,
+    RULE_CONFIG_MAX_EDGES, RULE_CONFIG_MAX_GROUPS, RULE_CONFIG_MAX_RULES,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -39,7 +39,8 @@ impl fmt::Display for DomainListSyntax {
 }
 
 /// Domain entry match mode (`exact` vs `descendants`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DomainMatchMode {
     Exact,
     Descendants,
@@ -89,6 +90,10 @@ pub struct RuleDocument {
     pub edges: Vec<[u32; 3]>,
     pub bindings: Vec<[u32; 5]>,
     pub lists: Vec<DomainList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_lists: Option<Vec<IpList>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<ScopeEntry>>,
 }
 
 impl Default for RuleDocument {
@@ -106,6 +111,8 @@ impl RuleDocument {
             edges: Vec::new(),
             bindings: Vec::new(),
             lists: Vec::new(),
+            ip_lists: None,
+            scopes: None,
         }
     }
 
@@ -116,7 +123,13 @@ impl RuleDocument {
     /// Parse and validate a `sakamoto-config-v1` JSON document with bounded size.
     pub fn parse_json(text: &str) -> Result<Self, RuleValidationError> {
         if text.len() > MAX_RULE_IMPORT_BYTES {
-            return Err(RuleValidationError::new("input exceeds 1 MiB", None));
+            return Err(RuleValidationError::new(
+                format!(
+                    "input exceeds {} MiB",
+                    MAX_RULE_IMPORT_BYTES / (1024 * 1024)
+                ),
+                None,
+            ));
         }
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -205,8 +218,110 @@ impl RuleDocument {
                 }
             }
         }
+        if let Some(ip_lists) = &self.ip_lists {
+            if ip_lists.len() > DOMAIN_MAX_LISTS {
+                return Err(RuleValidationError::new(
+                    format!("IP 列表数量 {} 超过上限 {DOMAIN_MAX_LISTS}", ip_lists.len()),
+                    None,
+                ));
+            }
+            let mut total_ip_entries = 0usize;
+            for (list_idx, list) in ip_lists.iter().enumerate() {
+                if let Err(err) = validate_metadata_field(&list.name, &list.source) {
+                    return Err(RuleValidationError::new(
+                        format!("第 #{list_idx} 个 IP 列表元数据无效: {err}"),
+                        None,
+                    ));
+                }
+                total_ip_entries = total_ip_entries.saturating_add(list.entries.len());
+                if total_ip_entries > DOMAIN_MAX_ENTRIES {
+                    return Err(RuleValidationError::new(
+                        format!(
+                            "IP 列表条目总数 {total_ip_entries} 超过上限 {DOMAIN_MAX_ENTRIES}"
+                        ),
+                        None,
+                    ));
+                }
+                for (entry_idx, entry) in list.entries.iter().enumerate() {
+                    let parsed = IpCidr::parse(entry).map_err(|err| {
+                        RuleValidationError::new(
+                            format!("ip_list[{list_idx}].entry[{entry_idx}]: {err}"),
+                            None,
+                        )
+                    })?;
+                    if parsed.family == super::IpFamily::Any {
+                        return Err(RuleValidationError::new(
+                            format!(
+                                "ip_list[{list_idx}].entry[{entry_idx}]: wildcard '*' is not a CIDR"
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(scopes) = &self.scopes {
+            if scopes.len() > super::RULE_CONFIG_MAX_SCOPES {
+                return Err(RuleValidationError::new(
+                    format!(
+                        "资源作用域数量 {} 超过上限 {}",
+                        scopes.len(),
+                        super::RULE_CONFIG_MAX_SCOPES
+                    ),
+                    None,
+                ));
+            }
+            let mut seen_ids = std::collections::HashSet::with_capacity(scopes.len());
+            for (scope_idx, scope) in scopes.iter().enumerate() {
+                if scope.scope_id == 0 || !seen_ids.insert(scope.scope_id) {
+                    return Err(RuleValidationError::new(
+                        format!(
+                            "scopes[{scope_idx}]: invalid or duplicate scope_id {}",
+                            scope.scope_id
+                        ),
+                        None,
+                    ));
+                }
+                if scope.mode > 1
+                    || scope.flags != 0
+                    || (scope.rate_bps == 0) != (scope.burst_bytes == 0)
+                    || scope.burst_bytes > u64::from(u32::MAX)
+                    || (scope.rate_bps == 0 && scope.quota_bytes == 0 && scope.max_conns == 0)
+                {
+                    return Err(RuleValidationError::new(
+                        format!(
+                            "scopes[{scope_idx}]: invalid resource scope parameters for scope_id {}",
+                            scope.scope_id
+                        ),
+                        None,
+                    ));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeEntry {
+    pub scope_id: u32,
+    #[serde(default)]
+    pub mode: u8,
+    #[serde(default)]
+    pub rate_bps: u64,
+    #[serde(default)]
+    pub burst_bytes: u64,
+    #[serde(default)]
+    pub quota_bytes: u64,
+    #[serde(default)]
+    pub max_conns: u32,
+    #[serde(default)]
+    pub flags: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +330,38 @@ pub struct RuleEntry {
     pub name: String,
     pub source: String,
     pub definition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_action: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network_gate: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub src_ip_lists: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_ip_lists: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_pred: Option<serde_json::Value>,
+}
+
+impl RuleEntry {
+    pub fn new(
+        name: impl Into<String>,
+        source: impl Into<String>,
+        definition: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source: source.into(),
+            definition: definition.into(),
+            scope_id: None,
+            reject_action: None,
+            network_gate: false,
+            src_ip_lists: Vec::new(),
+            dst_ip_lists: Vec::new(),
+            structured_pred: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,5 +370,13 @@ pub struct DomainList {
     pub name: String,
     pub source: String,
     pub syntax: DomainListSyntax,
+    pub entries: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpList {
+    pub name: String,
+    pub source: String,
     pub entries: Vec<String>,
 }

@@ -5,7 +5,7 @@
 #include "product_dns.h"
 #include "product_dns_assoc.h"
 #include "product_dns_alpn.h"
-#include "../../include/sakamoto_product_rule_config.h"
+#include "../../include/sakamoto_product_dns_config.h"
 
 #define PRODUCT_DNS_PROXY_TRANSACTIONS 64U
 #define PRODUCT_DNS_PROXY_WAITERS 128U
@@ -83,7 +83,8 @@ typedef struct {
  * upstream address replaces the original DNS packet's address facts. */
 typedef struct {
   product_dns_context_t context;
-  const product_l4_policy_view_t *view;
+  const void *policy_ctx;
+  product_dns_policy_eval_fn eval;
   product_dns_policy_identity_t identity;
   uint64_t network_revision, route_revision;
   void *borrow;

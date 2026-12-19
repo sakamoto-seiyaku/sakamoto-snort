@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
 #endif
@@ -932,17 +935,25 @@ static product_skimg_error_t verify_fd_streaming(
     uint8_t prev_dom[SKIMG2_MAX_NAME + 1];
     uint8_t cur_dom[SKIMG2_MAX_NAME + 1];
     size_t prev_dom_len = 0;
+    uint16_t prev_dom_exact = 0;
     for (uint32_t i = 0; i < dir_out[SKIMG2_SEC_DOMAIN].entry_count; ++i) {
         skimg2_domain_t d;
         if (!seq_win_read(&wa, &d, sizeof(d))) { err = PRODUCT_SKIMG_IO; goto out; }
+        if (d.flags & ~SKIMG2_DOMAIN_FLAG_EXACT) {
+            err = PRODUCT_SKIMG_RESERVED; goto out;
+        }
         if (d.name_off != str_cursor || d.name_len == 0 || d.name_len > SKIMG2_MAX_NAME ||
             d.name_len > dir_out[SKIMG2_SEC_STRINGS].length - str_cursor) {
             err = PRODUCT_SKIMG_DOMAIN; goto out;
         }
         if (!seq_win_read(&wb, cur_dom, d.name_len)) { err = PRODUCT_SKIMG_IO; goto out; }
         if (!valid_domain_v2(cur_dom, d.name_len)) { err = PRODUCT_SKIMG_DOMAIN; goto out; }
-        if (i && key_cmp(prev_dom, prev_dom_len, cur_dom, d.name_len) >= 0) {
-            err = PRODUCT_SKIMG_ORDER; goto out;
+        uint16_t cur_exact = (uint16_t)(d.flags & SKIMG2_DOMAIN_FLAG_EXACT);
+        if (i) {
+            int cmp = key_cmp(prev_dom, prev_dom_len, cur_dom, d.name_len);
+            if (cmp > 0 || (cmp == 0 && prev_dom_exact >= cur_exact)) {
+                err = PRODUCT_SKIMG_ORDER; goto out;
+            }
         }
         if (d.set_vec_idx != SKIMG2_NO_SET_VEC && d.set_vec_idx >= set_vec_count) {
             err = PRODUCT_SKIMG_BOUNDS; goto out;
@@ -952,6 +963,7 @@ static product_skimg_error_t verify_fd_streaming(
         if (d.service_id != 0) aux_out->has_domain_service_id = 1;
         memcpy(prev_dom, cur_dom, d.name_len);
         prev_dom_len = d.name_len;
+        prev_dom_exact = cur_exact;
         str_cursor += d.name_len;
     }
     if (str_cursor != dir_out[SKIMG2_SEC_STRINGS].length) {
@@ -1030,6 +1042,9 @@ static product_skimg_error_t verify_fd_streaming(
         if (s.scope_id == 0) { err = PRODUCT_SKIMG_BOUNDS; goto out; }
         if (s.mode > SK_SCOPE_MODE_LEASE) { err = PRODUCT_SKIMG_STRIDE; goto out; }
         if ((s.rate_bps == 0) != (s.burst_bytes == 0)) { err = PRODUCT_SKIMG_STRIDE; goto out; }
+        if (s.rate_bps == 0 && s.burst_bytes == 0 && s.quota_bytes == 0 && s.max_conns == 0) {
+            err = PRODUCT_SKIMG_STRIDE; goto out;
+        }
         if (s.burst_bytes > UINT32_MAX) { err = PRODUCT_SKIMG_OVERSIZED; goto out; }
         if (i && prev_scope >= s.scope_id) { err = PRODUCT_SKIMG_ORDER; goto out; }
         prev_scope = s.scope_id;
@@ -1080,6 +1095,31 @@ static int fd_is_fully_sealed(int fd) {
 #endif
 }
 
+static int skimg2_uid_trusted(uid_t owner_uid) {
+    uid_t euid = geteuid();
+    if (owner_uid == euid || owner_uid == 0) return 1;
+    if (euid == 0) {
+        const char *env = getenv("SAKAMOTO_PRODUCT_SKIMG2_OWNER_UID");
+        if (env && env[0]) {
+            for (const char *p = env; *p; ++p) {
+                if (*p < '0' || *p > '9') return 0;
+            }
+            errno = 0;
+            char *end = NULL;
+            unsigned long long v = strtoull(env, &end, 10);
+            if (errno == 0 && end && *end == '\0' && v > 0 &&
+                v <= (unsigned long long)UINT32_MAX &&
+                owner_uid == (uid_t)v)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t product_skimg2_crc32c_bytes(const uint8_t *data, size_t len) {
+    return ~product_crc32c_update(UINT32_MAX, data, len);
+}
+
 int product_skimg2_map_fd(int fd, uint64_t max_bytes,
                           product_skimg2_handle_t **out,
                           product_skimg_error_t *err) {
@@ -1093,13 +1133,13 @@ int product_skimg2_map_fd(int fd, uint64_t max_bytes,
     if (fl < 0) return skimg2_ret(err, PRODUCT_SKIMG_IO);
     if ((fl & O_ACCMODE) != O_RDONLY) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
     /* Require either kernel-enforced memfd seals or an immutable single-link
-     * read-only file owned by euid/root so non-privileged writers cannot mutate
-     * or truncate the backing inode after verification. */
+     * read-only file owned by euid/root (or the configured Android control UID
+     * when running as root) so untrusted writers cannot mutate or truncate
+     * the backing inode after verification. */
     if (!fd_is_fully_sealed(fd)) {
-        uid_t euid = geteuid();
         if ((st_before.st_mode & 0222) != 0) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
         if (st_before.st_nlink != 1) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
-        if (st_before.st_uid != euid && st_before.st_uid != 0)
+        if (!skimg2_uid_trusted(st_before.st_uid))
             return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
     }
     if (st_before.st_size < (off_t)sizeof(skimg2_header_t))
@@ -1174,7 +1214,12 @@ int product_skimg2_map_path(const char *path, uint64_t max_bytes,
 
 static int open_dir_nofollow(const char *abs_dir) {
     if (!abs_dir || abs_dir[0] != '/') return -1;
-    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#ifdef O_PATH
+    const int dir_flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+    const int dir_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+    int fd = open("/", dir_flags);
     if (fd < 0) return -1;
     const char *p = abs_dir;
     while (*p == '/') p++;
@@ -1190,14 +1235,85 @@ static int open_dir_nofollow(const char *abs_dir) {
         char comp[NAME_MAX + 1];
         memcpy(comp, p, len);
         comp[len] = '\0';
-        int next = openat(fd, comp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int next = openat(fd, comp, dir_flags | O_NOFOLLOW);
+        int saved_errno = errno;
         close(fd);
-        if (next < 0) return -1;
+        if (next < 0) {
+            errno = saved_errno;
+            return -1;
+        }
         fd = next;
         p = slash ? slash + 1 : p + len;
         while (*p == '/') p++;
     }
     return fd;
+}
+
+int product_skimg2_open_trusted_ro_file(const char *trusted_dir,
+                                        const char *filename,
+                                        uint64_t max_bytes,
+                                        int *fd_out,
+                                        uint64_t *size_out,
+                                        product_skimg_error_t *err) {
+    if (!fd_out) return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    *fd_out = -1;
+    if (size_out) *size_out = 0;
+    if (!trusted_dir || trusted_dir[0] != '/' || !filename || !filename[0] ||
+        strchr(filename, '/') != NULL ||
+        strcmp(filename, ".") == 0 || strcmp(filename, "..") == 0)
+        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+
+    size_t tlen = strlen(trusted_dir);
+    while (tlen > 1 && trusted_dir[tlen - 1] == '/') tlen--;
+    char tdir_clean[PATH_MAX];
+    if (tlen >= sizeof(tdir_clean))
+        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
+    memcpy(tdir_clean, trusted_dir, tlen);
+    tdir_clean[tlen] = '\0';
+
+    int dirfd = open_dir_nofollow(tdir_clean);
+    if (dirfd < 0) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+    struct stat dst;
+    if (fstat(dirfd, &dst) || !S_ISDIR(dst.st_mode) ||
+        !skimg2_uid_trusted(dst.st_uid) ||
+        (dst.st_mode & 0022) != 0) {
+        int saved_errno = errno;
+        close(dirfd);
+        errno = saved_errno;
+        return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+    }
+    int fd = openat(dirfd, filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int open_errno = errno;
+    close(dirfd);
+    if (fd < 0) {
+        errno = open_errno;
+        return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    }
+    struct stat st;
+    if (fstat(fd, &st)) {
+        int stat_errno = errno;
+        close(fd);
+        errno = stat_errno;
+        return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = EINVAL;
+        return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    }
+    if (!fd_is_fully_sealed(fd)) {
+        if ((st.st_mode & 0222) != 0 || st.st_nlink != 1 || !skimg2_uid_trusted(st.st_uid)) {
+            close(fd);
+            return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
+        }
+    }
+    if (st.st_size < 0 || (max_bytes && (uint64_t)st.st_size > max_bytes)) {
+        close(fd);
+        return skimg2_ret(err, PRODUCT_SKIMG_OVERSIZED);
+    }
+    *fd_out = fd;
+    if (size_out) *size_out = (uint64_t)st.st_size;
+    return skimg2_ret(err, PRODUCT_SKIMG_OK);
 }
 
 int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
@@ -1213,29 +1329,15 @@ int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
     if (strncmp(path, trusted_dir, tlen) != 0 || path[tlen] != '/')
         return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
     const char *base = path + tlen + 1;
+    while (*base == '/') base++;
     if (!base[0] || strchr(base, '/') != NULL ||
         strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
         return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
 
-    char tdir_clean[PATH_MAX];
-    if (tlen >= sizeof(tdir_clean))
-        return skimg2_ret(err, PRODUCT_SKIMG_ARGUMENT);
-    memcpy(tdir_clean, trusted_dir, tlen);
-    tdir_clean[tlen] = '\0';
-
-    int dirfd = open_dir_nofollow(tdir_clean);
-    if (dirfd < 0) return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
-    struct stat dst;
-    uid_t euid = geteuid();
-    if (fstat(dirfd, &dst) || !S_ISDIR(dst.st_mode) ||
-        (dst.st_uid != euid && dst.st_uid != 0) ||
-        (dst.st_mode & 0022) != 0) {
-        close(dirfd);
-        return skimg2_ret(err, PRODUCT_SKIMG_NOT_READ_ONLY);
-    }
-    int fd = openat(dirfd, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    close(dirfd);
-    if (fd < 0) return skimg2_ret(err, PRODUCT_SKIMG_IO);
+    int fd = -1;
+    if (!product_skimg2_open_trusted_ro_file(trusted_dir, base, max_bytes ? max_bytes : SKIMG2_DEFAULT_MAX_BYTES,
+                                             &fd, NULL, err))
+        return 0;
     int ok = product_skimg2_map_fd(fd, max_bytes, out, err);
     close(fd);
     return ok;
@@ -1300,6 +1402,14 @@ uint32_t product_skimg2_ip6_count(const product_skimg2_handle_t *h) {
 }
 uint32_t product_skimg2_default_visibility_mask(const product_skimg2_handle_t *h) {
     return h ? h->header->default_visibility_mask : 0;
+}
+uint8_t product_skimg2_default_action(const product_skimg2_handle_t *h) {
+    if (!h) return SKIMG2_ACCESS_ALLOW;
+    if (h->header->default_action_idx != SKIMG2_NO_DEFAULT_ACTION) {
+        const skimg2_action_t *acts = (const skimg2_action_t *)h->secs[SKIMG2_SEC_ACTION].base;
+        return acts[h->header->default_action_idx].access;
+    }
+    return SKIMG2_ACCESS_ALLOW;
 }
 
 int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx,
@@ -1660,7 +1770,7 @@ static int skimg2_init_allocated_scopes(product_skimg2_handle_t *next,
             ? SK_SCOPE_MODE_LEASE : SK_SCOPE_MODE_CAS;
         sk_scope_profile_t prof;
         prof.bytes_per_second = e->rate_bps;
-        prof.quota_bytes = 0;
+        prof.quota_bytes = e->quota_bytes;
         prof.burst_bytes = (uint32_t)e->burst_bytes;
         prof.max_connections = e->max_conns;
         prof.worker_count = worker_count;
@@ -1719,6 +1829,8 @@ static int skimg2_slot_publish_internal(product_skimg2_slot_t *slot,
             (const skimg_scope_entry_t *)next->secs[SKIMG2_SEC_SCOPE].base;
         for (uint32_t i = 0; i < next_sc; ++i) {
             if ((entries[i].rate_bps == 0) != (entries[i].burst_bytes == 0) ||
+                (entries[i].rate_bps == 0 && entries[i].burst_bytes == 0 &&
+                 entries[i].quota_bytes == 0 && entries[i].max_conns == 0) ||
                 entries[i].mode > SK_SCOPE_MODE_LEASE ||
                 entries[i].burst_bytes > UINT32_MAX) {
                 free(lease_slot);
@@ -1870,6 +1982,24 @@ uint32_t product_skimg2_scope_max_conns(const product_skimg2_handle_t *h, uint32
     const skimg_scope_entry_t *entries =
         (const skimg_scope_entry_t *)h->secs[SKIMG2_SEC_SCOPE].base;
     return entries[scope_idx].max_conns;
+}
+
+uint64_t product_skimg2_scope_quota_bytes(const product_skimg2_handle_t *h, uint32_t scope_idx) {
+    if (!h || scope_idx >= h->secs[SKIMG2_SEC_SCOPE].count) return 0;
+    const skimg_scope_entry_t *entries =
+        (const skimg_scope_entry_t *)h->secs[SKIMG2_SEC_SCOPE].base;
+    return entries[scope_idx].quota_bytes;
+}
+
+uint64_t product_skimg2_snapshot_hash(const product_skimg2_handle_t *h) {
+    if (!h) return 0;
+    uint64_t gen = product_skimg2_generation(h);
+    uint64_t rev = product_skimg2_revision(h);
+    uint64_t ep = product_skimg2_epoch(h);
+    uint64_t crc = product_skimg2_file_crc32(h);
+    uint64_t shash = (gen * 0x9e3779b97f4a7c15ULL) ^ (rev * 0xbf58476d1ce4e5b9ULL)
+                   ^ (ep * 0x94d049bb133111ebULL) ^ crc;
+    return shash ? shash : 1ULL;
 }
 
 int product_skimg2_scope_handle_allow_lease(const product_skimg2_handle_t *h) {
@@ -2051,14 +2181,28 @@ static uint32_t collect_domain_sets_ex(const product_skimg2_handle_t *h,
                 continue;
             }
         }
+        uint32_t b_lo = lo, b_hi = hi;
         while (lo < hi) {
             uint32_t mid = (lo + hi) >> 1;
             const skimg2_domain_t *r = &rows[mid];
             int cmp = key_cmp(strs + r->name_off, r->name_len, key, n);
             if (cmp == 0) {
-                if ((r->flags & SKIMG2_DOMAIN_FLAG_EXACT) == 0 || n == full_len) {
-                    append_set_vec(h, r->set_vec_idx, sets, &out_count, overflow_out);
-                    if (svc == 0) svc = r->service_id;
+                /* Up to 2 adjacent rows may share the same reversed domain key:
+                 * SUFFIX (flags=0) followed by EXACT (flags=SKIMG2_DOMAIN_FLAG_EXACT). */
+                uint32_t start = mid;
+                if (start > b_lo) {
+                    const skimg2_domain_t *prev = &rows[start - 1];
+                    if (key_cmp(strs + prev->name_off, prev->name_len, key, n) == 0)
+                        start--;
+                }
+                for (uint32_t j = start; j < b_hi && j <= start + 1; ++j) {
+                    const skimg2_domain_t *row = &rows[j];
+                    if (j != mid && key_cmp(strs + row->name_off, row->name_len, key, n) != 0)
+                        break;
+                    if ((row->flags & SKIMG2_DOMAIN_FLAG_EXACT) == 0 || n == full_len) {
+                        append_set_vec(h, row->set_vec_idx, sets, &out_count, overflow_out);
+                        if (svc == 0) svc = row->service_id;
+                    }
                 }
                 break;
             }
@@ -2588,7 +2732,11 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
         if (r_mode == SKIMG2_MODE_SHADOW) {
             if (out->shadow_count == 0) {
                 out->shadow_rule_id = rw->rule_id;
+                out->shadow_rule_idx = min_ridx;
+                out->shadow_winner_rank = rw->winner_rank;
+                out->shadow_reason_id = rw->reason_id;
                 out->shadow_observe_tags = act.observe_tags;
+                out->shadow_declared_action = act.access;
             }
             if (out->shadow_count < UINT32_MAX) out->shadow_count++;
             continue;

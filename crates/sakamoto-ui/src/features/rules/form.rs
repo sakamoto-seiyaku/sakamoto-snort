@@ -29,6 +29,12 @@ pub struct RuleForm {
     pub dport_text: String,
     pub priority_text: String,
     pub expression_hex: Option<String>,
+    pub scope_id: Option<u32>,
+    pub reject_action: bool,
+    pub network_gate: bool,
+    pub src_ip_lists: Vec<u32>,
+    pub dst_ip_lists: Vec<u32>,
+    pub structured_pred: Option<serde_json::Value>,
 }
 
 impl Default for RuleForm {
@@ -49,6 +55,12 @@ impl Default for RuleForm {
             dport_text: String::new(),
             priority_text: "100".to_string(),
             expression_hex: None,
+            scope_id: None,
+            reject_action: false,
+            network_gate: false,
+            src_ip_lists: Vec::new(),
+            dst_ip_lists: Vec::new(),
+            structured_pred: None,
         }
     }
 }
@@ -87,6 +99,12 @@ impl RuleForm {
             dport_text,
             priority_text: parsed.priority.to_string(),
             expression_hex: parsed.expression_hex,
+            scope_id: entry.scope_id,
+            reject_action: entry.reject_action.unwrap_or(false),
+            network_gate: entry.network_gate,
+            src_ip_lists: entry.src_ip_lists.clone(),
+            dst_ip_lists: entry.dst_ip_lists.clone(),
+            structured_pred: entry.structured_pred.clone(),
         })
     }
 
@@ -162,6 +180,16 @@ impl RuleForm {
             name: name.to_string(),
             source: source.to_string(),
             definition,
+            scope_id: self.scope_id,
+            reject_action: if self.action == ACTION_DROP {
+                self.reject_action.then_some(true)
+            } else {
+                None
+            },
+            network_gate: self.network_gate,
+            src_ip_lists: self.src_ip_lists.clone(),
+            dst_ip_lists: self.dst_ip_lists.clone(),
+            structured_pred: self.structured_pred.clone(),
         })
     }
 }
@@ -200,7 +228,7 @@ fn normalize_cidr_pair_preserving_src(
 }
 
 /// Apply create or edit on a cloned [`RuleDocument`], preserving all other rules
-/// and honoring the 256-rule capacity limit.
+/// and honoring the canonical rule capacity limit (`MAX_RULES`).
 pub fn upsert_rule(
     doc: &RuleDocument,
     edit_index: Option<usize>,
@@ -296,4 +324,40 @@ pub fn extract_network_gates(doc: &RuleDocument) -> Vec<NetworkGateSummary> {
             },
         )
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::rules::ACTION_ALLOW;
+
+    #[test]
+    fn edit_rule_form_preserves_extended_entry_attributes() {
+        let mut entry = RuleEntry::new(
+            "reject-corp",
+            "sakamoto-ui",
+            "65537 0 10050 4294967295 4294967295 10 0 6 3 2 * * 0 65535 443 443",
+        );
+        entry.scope_id = Some(7);
+        entry.reject_action = Some(true);
+        entry.src_ip_lists = vec![1];
+        entry.dst_ip_lists = vec![2];
+        entry.structured_pred = Some(serde_json::json!({"sni_absent": true}));
+
+        let mut form = RuleForm::from_entry(&entry).unwrap();
+        form.priority_text = "20".to_string();
+        let rebuilt = form.build_entry(0, Some(65537)).unwrap();
+        assert_eq!(rebuilt.scope_id, Some(7));
+        assert_eq!(rebuilt.reject_action, Some(true));
+        assert_eq!(rebuilt.src_ip_lists, vec![1]);
+        assert_eq!(rebuilt.dst_ip_lists, vec![2]);
+        assert_eq!(rebuilt.structured_pred, entry.structured_pred);
+
+        // Switching action from Drop/Reject -> Allow clears reject_action.
+        form.action = ACTION_ALLOW;
+        let rebuilt_allow = form.build_entry(0, Some(65537)).unwrap();
+        assert_eq!(rebuilt_allow.reject_action, None);
+        assert_eq!(rebuilt_allow.scope_id, Some(7));
+        assert_eq!(rebuilt_allow.dst_ip_lists, vec![2]);
+    }
 }

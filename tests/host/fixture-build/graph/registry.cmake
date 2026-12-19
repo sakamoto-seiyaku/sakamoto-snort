@@ -20,7 +20,7 @@ function(product_register_graph_fixtures)
   set(bridge "${PRODUCT_ROOT}/bridge/product_dns_bridge.h")
   set(mark "${host}/product_root_dns_mark_fixture.py")
   set(owner "${PRODUCT_VPP_DIR}/dns/product_dns_owner.inc")
-  set(dns sakamoto_product_dns sakamoto_product_l4_policy sakamoto_product_domains sakamoto_dns_wire)
+  set(dns sakamoto_product_dns sakamoto_product_policy_types sakamoto_dns_wire)
 
   set(projection ${PRODUCT_GRAPH_SOURCES})
   list(FILTER projection INCLUDE REGEX "/product_packet_projection\\.c$")
@@ -34,10 +34,6 @@ function(product_register_graph_fixtures)
   list(FILTER tcp INCLUDE REGEX "/product_flow_tcp\\.c$")
   set(udp ${PRODUCT_CT_SOURCES})
   list(FILTER udp INCLUDE REGEX "/product_flow_udp\\.c$")
-
-  # P01: these shared libraries are already defined by ProductHostLibraries.
-  list(APPEND SAKAMOTO_HOST_FIXTURE_TARGETS
-    sakamoto-policy-reference-base sakamoto-policy-reference-prepared)
 
   # Reuse compiled plain C objects across graph fixtures that share identical flags.
   add_library(sakamoto_graph_dns_units_obj OBJECT ${projection} ${context})
@@ -154,8 +150,8 @@ function(product_register_graph_fixtures)
       SOURCES "${dir}/test.c" ${proxy_unit} ${policy_units}
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -Wno-unused-function
-      LIBRARIES -Wl,--start-group sakamoto_product_flow_entry sakamoto_product_l4_policy
-        sakamoto_product_domains sakamoto_product_dns sakamoto_dns_wire
+      LIBRARIES -Wl,--start-group sakamoto_product_flow_entry sakamoto_product_policy_types
+        sakamoto_product_dns sakamoto_dns_wire
         sakamoto_svi_ffi sakamoto_quic_crypto -Wl,--end-group pthread m)
     target_include_directories(${target} BEFORE PRIVATE "${dir}")
   endforeach()
@@ -168,7 +164,7 @@ function(product_register_graph_fixtures)
       DEPENDS ${policy_inputs} VERBATIM)
     product_graph_fixture(${target} ON
       SOURCES "${dir}/test.c" $<TARGET_OBJECTS:sakamoto_graph_proxy_obj>
-        ${policy_units} ${PRODUCT_POLICY_SOURCES} ${svi_c}
+        ${policy_units} ${svi_c}
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -pthread LINK_OPTIONS -pthread)
     target_include_directories(${target} BEFORE PRIVATE "${dir}")
@@ -193,13 +189,7 @@ function(product_register_graph_fixtures)
       LIBRARIES sakamoto_product_http_target sakamoto_product_socks_target
         sakamoto_svi_ffi sakamoto_quic_crypto pthread)
   endforeach()
-  foreach(variant IN ITEMS baseline root-batch)
-    product_graph_fixture(sakamoto-fixture-l4-policy-${variant} OFF
-      SOURCES "${host}/product_l4_policy_test.c" ${PRODUCT_POLICY_SOURCES}
-      COMPILE_OPTIONS -pedantic)
-  endforeach()
-  foreach(target IN ITEMS sakamoto-fixture-flow-entry-on sakamoto-fixture-l4-policy-root-batch
-                          sakamoto-fixture-policy-batch-on)
+  foreach(target IN ITEMS sakamoto-fixture-flow-entry-on sakamoto-fixture-policy-batch-on)
     target_compile_definitions(${target} PRIVATE SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT=1)
   endforeach()
 
@@ -208,9 +198,7 @@ function(product_register_graph_fixtures)
   set(platform ${PRODUCT_VPN_ADAPTER_SOURCES} ${PRODUCT_LINUX_ADAPTER_SOURCES})
   list(FILTER platform INCLUDE REGEX "/product_(vpn_tun_mode|topology_env)\\.c$")
   product_graph_fixture(sakamoto-fixture-plugin-init OFF
-    SOURCES "${stubs}/harness.c" ${PRODUCT_CONFIG_RUNTIME_SOURCES} ${PRODUCT_STORAGE_SOURCES}
-      ${PRODUCT_POLICY_SOURCES} ${PRODUCT_DOMAIN_SOURCES} ${PRODUCT_MEMORY_SOURCES}
-      ${platform} ${PRODUCT_TOPOLOGY_SOURCES}
+    SOURCES "${stubs}/harness.c" ${platform} ${PRODUCT_TOPOLOGY_SOURCES}
     LIBRARIES m)
   target_include_directories(sakamoto-fixture-plugin-init BEFORE PRIVATE "${stubs}")
 

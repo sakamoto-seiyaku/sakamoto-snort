@@ -2,8 +2,7 @@
 #ifndef SAKAMOTO_PRODUCT_DNS_H
 #define SAKAMOTO_PRODUCT_DNS_H
 
-#include "../policy/product_l4_policy.h"
-#include "../domain/product_domains.h"
+#include "../policy/product_policy_types.h"
 
 #define PRODUCT_DNS_MESSAGE_MAX 65535U
 #define PRODUCT_DNS_CODEC_BYTES (512U * 1024U)
@@ -36,9 +35,8 @@ typedef enum {
 
 typedef struct {
   product_l4_policy_packet_t packet;
-  const product_domains_t *domains; /* synchronous protected-snapshot borrow */
   product_dns_caller_t caller;
-  uint8_t domains_available; /* a valid empty snapshot may have no trie */
+  uint8_t domains_available; /* 1 when current policy snapshot can evaluate domains */
 } product_dns_context_t;
 
 typedef struct {
@@ -178,7 +176,7 @@ void product_dns_commit_response_reply (product_dns_owner_t *,
 void product_dns_inspect_answer (const uint8_t *, size_t,
   const product_dns_context_t *, const product_dns_query_t *, product_dns_response_t *);
 product_l4_policy_status_t product_dns_response_match (
-  const product_l4_policy_view_t *, const product_l4_policy_packet_t *,
+  const void *, product_dns_policy_eval_fn, const product_l4_policy_packet_t *,
   const product_dns_response_t *, product_l4_policy_position_t,
   product_l4_policy_match_result_t *);
 

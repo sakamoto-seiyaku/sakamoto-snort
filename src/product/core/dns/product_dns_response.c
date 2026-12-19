@@ -33,8 +33,10 @@ void product_dns_response_names (const product_dns_context_t *context, product_d
       out->question.caller == PRODUCT_DNS_CALLER_PLATFORM_APP &&
       out->question.coverage == PRODUCT_DNS_QUERY_COMPLETE && context->domains_available)
     for (unsigned i = 0; i < out->name_count; ++i)
-      out->names[i].available = !product_domains_lookup_dns (context->domains,
-        (const uint8_t *) out->names[i].name, out->names[i].length, &out->names[i].lists);
+      {
+        out->names[i].available = 1;
+        out->names[i].lists = 0;
+      }
 }
 
 void product_dns_inspect_answer (const uint8_t *wire, size_t length,
@@ -52,26 +54,101 @@ void product_dns_inspect_answer (const uint8_t *wire, size_t length,
 }
 
 product_l4_policy_status_t product_dns_response_match (
-  const product_l4_policy_view_t *view, const product_l4_policy_packet_t *packet,
+  const void *policy_ctx, product_dns_policy_eval_fn eval,
+  const product_l4_policy_packet_t *packet,
   const product_dns_response_t *response, product_l4_policy_position_t position,
   product_l4_policy_match_result_t *result)
 {
-  if (!view || !packet || !response || !result) return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
+  if (!eval || !packet || !response || !result) return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
   product_l4_policy_packet_t candidate = *packet;
   candidate.domain_source = PRODUCT_POLICY_DOMAIN_DNS_QNAME;
   if (response->correlation == PRODUCT_DNS_CORRELATED &&
       response->question.caller == PRODUCT_DNS_CALLER_PLATFORM_APP)
     { candidate.uid = response->query_uid; candidate.uid_known = 1; }
   unsigned count = response->name_count ? response->name_count : 1;
+  int have_enforce = 0;
+  int have_shadow = 0;
+  uint32_t total_shadows = 0;
+  product_l4_policy_match_result_t best_enforce;
+  product_l4_policy_match_result_t best_shadow;
+  product_l4_policy_match_result_t last_match;
+  memset (&best_enforce, 0, sizeof (best_enforce));
+  memset (&best_shadow, 0, sizeof (best_shadow));
+  memset (&last_match, 0, sizeof (last_match));
   for (unsigned i = 0; i < count; ++i)
     {
-      candidate.domain_available = response->names[i].available;
-      candidate.domain_lists = response->names[i].lists;
+      const char *domain_name = response->name_count ? response->names[i].name : NULL;
+      size_t domain_len = response->name_count ? response->names[i].length : 0;
+      candidate.domain_available = response->name_count ? response->names[i].available : 0;
+      candidate.domain_lists = response->name_count ? response->names[i].lists : 0;
       product_l4_policy_match_result_t match;
-      product_l4_policy_status_t status = product_l4_policy_match_position (view, &candidate, position, &match);
+      product_l4_policy_status_t status = eval (policy_ctx, &candidate, domain_name, domain_len, position, &match);
       if (status != PRODUCT_L4_POLICY_STATUS_OK) return status;
-      if (!i || (match.evaluation && (!result->evaluation || match.winner_rank < result->winner_rank)))
-        *result = match;
+      last_match = match;
+      if (match.skimg2_shadow_count)
+        {
+          total_shadows = product_policy_sat_add_u32 (total_shadows, match.skimg2_shadow_count);
+          if (!have_shadow || match.skimg2_shadow_winner_rank < best_shadow.skimg2_shadow_winner_rank)
+            {
+              best_shadow = match;
+              have_shadow = 1;
+            }
+        }
+      if (match.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH && match.mode == 0)
+        {
+          if (!have_enforce || match.winner_rank < best_enforce.winner_rank)
+            {
+              best_enforce = match;
+              have_enforce = 1;
+            }
+        }
+      else if (match.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH && match.mode != 0)
+        {
+          /* Defensive: if a caller returned a promoted SHADOW match, never let it mask ENFORCE. */
+          uint32_t srank = match.skimg2_shadow_count ? match.skimg2_shadow_winner_rank : match.winner_rank;
+          total_shadows = product_policy_sat_add_u32 (total_shadows, match.skimg2_shadow_count ? 0U : 1U);
+          if (!have_shadow || srank < best_shadow.skimg2_shadow_winner_rank)
+            {
+              best_shadow = match;
+              if (!best_shadow.skimg2_shadow_count)
+                {
+                  best_shadow.skimg2_shadow_count = 1;
+                  best_shadow.skimg2_shadow_rule_id = match.rule_id;
+                  best_shadow.skimg2_shadow_rule_index = match.rule_index;
+                  best_shadow.skimg2_shadow_winner_rank = match.winner_rank;
+                  best_shadow.skimg2_shadow_reason_id = match.reason_id;
+                  best_shadow.skimg2_shadow_declared_action = match.action;
+                }
+              have_shadow = 1;
+            }
+        }
+    }
+  if (have_enforce)
+    {
+      *result = best_enforce;
+      if (have_shadow)
+        {
+          result->skimg2_shadow_count = total_shadows;
+          result->skimg2_shadow_rule_id = best_shadow.skimg2_shadow_rule_id;
+          result->skimg2_shadow_rule_index = best_shadow.skimg2_shadow_rule_index;
+          result->skimg2_shadow_winner_rank = best_shadow.skimg2_shadow_winner_rank;
+          result->skimg2_shadow_reason_id = best_shadow.skimg2_shadow_reason_id;
+          result->skimg2_shadow_declared_action = best_shadow.skimg2_shadow_declared_action;
+        }
+      if (position != PRODUCT_L4_POLICY_POSITION_PRE)
+        product_policy_apply_shadow_attribution (result);
+    }
+  else if (have_shadow)
+    {
+      *result = best_shadow;
+      result->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+      result->skimg2_shadow_count = total_shadows;
+      if (position != PRODUCT_L4_POLICY_POSITION_PRE)
+        product_policy_apply_shadow_attribution (result);
+    }
+  else
+    {
+      *result = last_match;
     }
   return PRODUCT_L4_POLICY_STATUS_OK;
 }

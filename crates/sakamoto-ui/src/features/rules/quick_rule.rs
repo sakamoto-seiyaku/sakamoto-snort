@@ -90,7 +90,10 @@ pub fn merge_quick_rule_from_activity(
             };
 
             let rule_name = truncate_utf8(&format!("快捷{action_tag}: {normalized_domain}"), 62);
-            let expr_hex = Some(format!("11{list_idx:02x}"));
+            let expr_hex = Some(
+                DirectRuleFields::encode_domain_list_expr(list_idx)
+                    .ok_or_else(|| format!("域名列表索引 {list_idx} 超出编码上限"))?,
+            );
             if next.rules.iter().any(|r| {
                 r.source == QUICK_RULE_SOURCE
                     && DirectRuleFields::parse(&r.definition)
@@ -122,11 +125,11 @@ pub fn merge_quick_rule_from_activity(
             };
             let def = fields.format();
             DirectRuleFields::parse(&def)?;
-            next.rules.push(RuleEntry {
-                name: rule_name.clone(),
-                source: QUICK_RULE_SOURCE.to_string(),
-                definition: def,
-            });
+            next.rules.push(RuleEntry::new(
+                rule_name.clone(),
+                QUICK_RULE_SOURCE,
+                def,
+            ));
             return Ok((next, rule_name));
         }
     }
@@ -192,11 +195,11 @@ pub fn merge_quick_rule_from_activity(
     };
     let def = fields.format();
     DirectRuleFields::parse(&def)?;
-    next.rules.push(RuleEntry {
-        name: rule_name.clone(),
-        source: QUICK_RULE_SOURCE.to_string(),
-        definition: def,
-    });
+    next.rules.push(RuleEntry::new(
+        rule_name.clone(),
+        QUICK_RULE_SOURCE,
+        def,
+    ));
     Ok((next, rule_name))
 }
 

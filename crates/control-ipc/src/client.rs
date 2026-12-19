@@ -134,6 +134,16 @@ impl ControlClient {
             port,
         })
     }
+    pub fn rules_set_dns_spec_reply(
+        &self,
+        expected_saved_revision: u64,
+        spec: crate::DnsConfigSpec,
+    ) -> Result<RulesSetDnsReply, ClientError> {
+        self.call(ControlRequest::RulesSetDnsSpec {
+            expected_saved_revision,
+            spec,
+        })
+    }
     pub fn rules_set_network_gate_reply(
         &self,
         expected_saved_revision: u64,

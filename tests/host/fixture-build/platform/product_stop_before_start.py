@@ -56,7 +56,6 @@ static int product_packet_graph_buffer_debt(void) { ++calls; return debt; }
 static void clib_panic(const char *s) { (void)s; assert(!"live carrier stop"); }
 static void product_packet_graph_policy_writer_lock(product_packet_graph_main_t *g) { (void)g; ++calls; }
 static void product_packet_graph_flow_pools_flush(product_packet_graph_main_t *g) { (void)g; ++calls; }
-static void product_policy_domains_clear(product_packet_graph_main_t *g) { (void)g; ++calls; }
 static void product_packet_graph_policy_writer_unlock(product_packet_graph_main_t *g) { (void)g; ++calls; }
 ''' + callback + r'''
 int main(void) {
@@ -81,7 +80,7 @@ int main(void) {
     product_packet_graph_main.http_txn_scratch[n]=malloc(16);
   }
   product_packet_graph_stop_external(&vm);
-  assert(calls==8 && !product_packet_graph_main.accepting && !product_packet_graph_main.enabled);
+  assert(calls==7 && !product_packet_graph_main.accepting && !product_packet_graph_main.enabled);
   assert(dns_adapter_stops==1);
   assert(assoc_clears==2 && !tables[0].pairs && !tables[1].pairs);
   assert(dns_stops==2 && !product_packet_graph_main.dns_requests[0].active

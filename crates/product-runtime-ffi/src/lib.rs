@@ -14,7 +14,7 @@ pub use handle::ProductCoreHandle;
 pub use observation::*;
 pub use product_core::{
     ErrorCode, ProductBytes, ProductCore, ProductDiagnostics, ProductError, ProductNetworkSnapshot,
-    ProductStatus, RuleConfigRequest, RuleConfigStatus, SniStatus,
+    ProductStatus, SniStatus,
 };
 pub use rules::*;
 pub use session::*;

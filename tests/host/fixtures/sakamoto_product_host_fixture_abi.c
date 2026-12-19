@@ -2,12 +2,28 @@
 
 #include "sakamoto_product_abi.h"
 
-/* Online source management exists only in the real VPP runtime. A host
- * transport fixture must not turn local storage into a second authority. */
-uint32_t sakamoto_product_session_rule_config (
+/* Live VPP skimg2/DNS publication exists only in the real VPP runtime. */
+uint32_t sakamoto_product_session_skimg2_publish (
   sakamoto_product_session_t *session, uint64_t generation,
-  const sakamoto_product_rule_config_request_t *request,
-  sakamoto_product_rule_config_status_t *status)
+  const char *path, uint64_t max_bytes,
+  sakamoto_product_skimg2_publish_result_t *result)
+{
+  (void) session; (void) generation; (void) path; (void) max_bytes; (void) result;
+  return SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+}
+
+uint32_t sakamoto_product_session_skimg2_clear (
+  sakamoto_product_session_t *session, uint64_t generation,
+  uint64_t *out_epoch)
+{
+  (void) session; (void) generation; (void) out_epoch;
+  return SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+}
+
+uint32_t sakamoto_product_session_dns_config (
+  sakamoto_product_session_t *session, uint64_t generation,
+  const sakamoto_product_dns_config_request_t *request,
+  sakamoto_product_dns_config_status_t *status)
 {
   (void) session; (void) generation; (void) request; (void) status;
   return SAKAMOTO_PRODUCT_API_UNAVAILABLE;
@@ -426,6 +442,13 @@ sakamoto_product_session_destroy (sakamoto_product_session_t *session)
 }
 
 #include "sakamoto_product_observation.h"
+#include "../../../src/product/core/dns/product_dns_route.h"
+uint32_t
+sakamoto_product_dns_config_valid (
+  const sakamoto_product_dns_config_t *config)
+{
+  return (config != NULL && product_dns_route_valid (config)) ? 1U : 0U;
+}
 uint32_t sakamoto_product_session_flow_query (sakamoto_product_session_t *session,
   uint64_t generation, uint32_t cursor, sakamoto_product_flow_page_t *out)
 {

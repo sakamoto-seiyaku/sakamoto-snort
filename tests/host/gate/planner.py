@@ -162,7 +162,7 @@ def supplements(data, cases, artifact, live_reason, tmp):
         if "root-dns-libraries" in row["required_inputs"]:
             adapter = next((c for c in cases if c["name"] == "sakamoto-product-root-dns-adapter-test"), {})
             libs = [arg for arg in adapter.get("command", []) if arg.endswith(".a")]
-            if len(libs) != 4:
+            if len(libs) != 2:
                 job.blocked = "root DNS adapter libraries unavailable"
             cmd.extend(libs)
         if row["gate"] == "host-live":

@@ -2,9 +2,9 @@
 //! constants, 16-field Policy Rule parser/formatter, CIDR/domain/DNS validation
 //! helpers, and strongly typed Local Control Endpoint rule IPC reply structures.
 //!
-//! Per ADR-0003, VPP Packet Runtime remains the sole authoritative persistent
-//! rule store and compiler. Every type here is transient wire/request/response
-//! state owned by the caller for the duration of a control-plane exchange.
+//! Per ADR-0011, the privileged Rust control plane owns the canonical persistent
+//! policy source and offline/online `SKIMG002` compiler; VPP executes only the
+//! immutable read-only `.skimg` snapshot and independent DNS route snapshot.
 
 mod direct;
 mod dns;
@@ -26,27 +26,26 @@ pub const CONFIG_FORMAT_V1: &str = "sakamoto-config-v1";
 /// Schema version mirrored from `SAKAMOTO_RULE_CONFIG_SCHEMA`.
 pub const RULE_CONFIG_SCHEMA: u32 = 1;
 
-// Authoritative capacity limits mirrored from
-// `src/product/include/sakamoto_product_rule_config.h` (verified by host parity guard).
-pub const RULE_CONFIG_MAX_RULES: usize = 256;
-pub const RULE_CONFIG_MAX_IDENTITIES: usize = 4096;
-pub const RULE_CONFIG_MAX_GROUPS: usize = 64;
-pub const RULE_CONFIG_MAX_EDGES: usize = 512;
-pub const RULE_CONFIG_MAX_BINDINGS: usize = 128;
+// Canonical Rust control-plane capacity bounds (ADR-0011; SKIMG002 <= 20 MiB).
+pub const RULE_CONFIG_MAX_RULES: usize = 65_536;
+pub const RULE_CONFIG_MAX_IDENTITIES: usize = 65_536;
+pub const RULE_CONFIG_MAX_GROUPS: usize = 4_096;
+pub const RULE_CONFIG_MAX_EDGES: usize = 16_384;
+pub const RULE_CONFIG_MAX_BINDINGS: usize = 4_096;
 pub const RULE_CONFIG_MAX_DEPTH: usize = 8;
-pub const RULE_CONFIG_MAX_EXPANSION: usize = 4096;
+pub const RULE_CONFIG_MAX_EXPANSION: usize = 65_536;
+pub const RULE_CONFIG_MAX_SCOPES: usize = 1_024;
 
-// Domain list capacity limits mirrored from
-// `src/product/include/sakamoto_product_domains.h`.
-pub const DOMAIN_MAX_LISTS: usize = 64;
-pub const DOMAIN_MAX_ENTRIES: usize = 256;
+// Domain list capacity limits (supports >= 10,000 domains compiled into SKIMG002).
+pub const DOMAIN_MAX_LISTS: usize = 1_024;
+pub const DOMAIN_MAX_ENTRIES: usize = 262_144;
 pub const DOMAIN_NAME_BYTES: usize = 256;
 pub const DOMAIN_NAME_MAX_LEN: usize = 253;
 pub const DOMAIN_MATCH_EXACT: u32 = 0;
 pub const DOMAIN_MATCH_DESCENDANTS: u32 = 1;
 
 // DNS capacity limits mirrored from
-// `src/product/include/sakamoto_product_rule_config.h`.
+// `src/product/include/sakamoto/product/sakamoto_product_dns_config.h`.
 pub const DNS_MAX_ENDPOINTS: usize = 8;
 pub const DNS_MAX_ROUTES: usize = 8;
 pub const DNS_MAX_EXCEPTIONS: usize = 32;
@@ -54,12 +53,12 @@ pub const DNS_DEFAULT_PORT: u16 = 53;
 pub const DNS_DOT_DEFAULT_PORT: u16 = 853;
 pub const DNS_DOH_DEFAULT_PORT: u16 = 443;
 
-// Fixed-width metadata & expression limits mirrored from C structs.
+// Metadata, static expression, and rule import/export frame bounds.
 pub const RULE_EXPRESSION_MAX_BYTES: usize = 64;
 pub const RULE_METADATA_NAME_BYTES: usize = 64;
 pub const RULE_METADATA_SOURCE_BYTES: usize = 128;
-pub const MAX_RULE_IMPORT_BYTES: usize = 1024 * 1024;
-pub const MAX_RULE_IMPORT_REPLY_BYTES: usize = 1024 * 1024;
+pub const MAX_RULE_IMPORT_BYTES: usize = 6_291_456;
+pub const MAX_RULE_IMPORT_REPLY_BYTES: usize = 6_291_456;
 
 // Rule configuration operations mirrored from `SAKAMOTO_RULE_CONFIG_OP_*`.
 pub const RULE_CONFIG_OP_QUERY: u32 = 0;

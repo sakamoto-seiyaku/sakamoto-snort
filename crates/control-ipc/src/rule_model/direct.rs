@@ -399,7 +399,8 @@ impl DirectRuleFields {
         )
     }
 
-    /// If the expression is a single `PRODUCT_EXPRESSION_DOMAIN_LIST` (`0x11 <idx>`), return `Some(idx)`.
+    /// If the expression is a single domain list reference (`0x11 <u8>` or
+    /// `0x12 <u16-le>`), return `Some(idx)`.
     pub fn domain_list_index(&self) -> Option<usize> {
         let hex = self.expression_hex.as_deref()?;
         if hex.len() == 4
@@ -407,6 +408,25 @@ impl DirectRuleFields {
             && hex.as_bytes()[2..4].iter().all(u8::is_ascii_hexdigit)
         {
             u8::from_str_radix(&hex[2..4], 16).ok().map(usize::from)
+        } else if hex.len() == 6
+            && hex.starts_with("12")
+            && hex.as_bytes()[2..6].iter().all(u8::is_ascii_hexdigit)
+        {
+            let lo = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let hi = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(usize::from(u16::from_le_bytes([lo, hi])))
+        } else {
+            None
+        }
+    }
+
+    /// Encode a single domain list expression for `0..DOMAIN_MAX_LISTS`.
+    pub fn encode_domain_list_expr(index: usize) -> Option<String> {
+        if index <= usize::from(u8::MAX) {
+            Some(format!("11{index:02x}"))
+        } else if index < super::DOMAIN_MAX_LISTS {
+            let [lo, hi] = (index as u16).to_le_bytes();
+            Some(format!("12{lo:02x}{hi:02x}"))
         } else {
             None
         }

@@ -1,7 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Included after the source-linked production owner target policy functions. */
-static product_packet_graph_l4_policy_bank_t bank;
-static product_policy_cache_t cache;
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static product_packet_graph_dns_bank_t dns_bank;
+static product_skimg2_handle_t *skimg2_handle;
+static uint64_t current_revision;
+static uint64_t current_hash;
 static product_policy_snapshot_t snapshot;
 static vlib_main_t vm = {.thread_index = 1};
 static product_flow_runtime_t *pool;
@@ -9,33 +14,135 @@ static product_packet_lease_t lease;
 static product_flow_entry_observation_t observation;
 static uint32_t sequences[2];
 
+static uint32_t http_crc32c(const uint8_t *d, size_t n)
+{
+  uint32_t c = UINT32_MAX;
+  for (size_t i = 0; i < n; ++i) {
+    c ^= d[i];
+    for (unsigned b = 0; b < 8; ++b)
+      c = (c >> 1) ^ ((c & 1u) ? 0x82f63b78u : 0u);
+  }
+  return ~c;
+}
+
 static void rules(unsigned action, int allowlist)
 {
-  const uint8_t domain[] = {PRODUCT_EXPRESSION_DOMAIN_LIST, 0};
-  const uint8_t http[] = {PRODUCT_EXPRESSION_APPLICATION_PROTOCOL, 0xea, 0x03, 0, 0};
-  product_l4_policy_rule_t r[2] = {{.rule_id = 71, .reason_id = 9, .uid = 17, .action = action,
-    .network_context_id = UINT32_MAX, .ifindex = UINT32_MAX,
-    .source_port_last = 65535, .destination_port_last = 65535,
-    .expression_length = sizeof(domain)}};
-  memcpy(r[0].expression, domain, sizeof(domain));
-  memcpy(r[0].name, "target rule", 12);
-  r[1] = r[0]; r[1].rule_id = 72; r[1].action = PRODUCT_L4_POLICY_ACTION_DROP;
-  r[1].priority = 1000; r[1].expression_length = sizeof(http);
-  memcpy(r[1].expression, http, sizeof(http));
-  assert(!product_l4_policy_compile(&bank.view, r, allowlist ? 2 : 1));
-  ++bank.revision; bank.snapshot_hash = bank.revision + 100;
+  if (skimg2_handle) {
+    product_skimg2_release(skimg2_handle);
+    skimg2_handle = NULL;
+  }
+  ++current_revision;
+  const char *rev_dom = allowlist ? "test.allowed" : "test.blocked";
+  size_t dom_len = strlen(rev_dom);
+  uint8_t pred[32];
+  memset(pred, 0, sizeof(pred));
+  uint32_t set0 = 0;
+  /* Rule 0: DOMAIN_SET(0) (5 bytes) */
+  pred[0] = SKIMG2_OP_DOMAIN_SET;
+  memcpy(pred + 1, &set0, 4);
+  /* Rule 1 (when allowlist): APP_PROTO(bit 1 = HTTP, 2-byte u16 operand) (3 bytes) */
+  uint16_t http_bit = 1;
+  pred[5] = SKIMG2_OP_APP_PROTOCOL;
+  memcpy(pred + 6, &http_bit, 2);
+  uint32_t rule_count = allowlist ? 2U : 1U;
+  uint32_t pred_len = allowlist ? 8U : 5U;
+  uint32_t pred_pad = (pred_len + 7U) & ~7U;
+  uint32_t str_pad = ((uint32_t)dom_len + 7U) & ~7U;
+
+  const uint32_t hdr_sz = 64, dir_sz = 9 * 32;
+  uint32_t off = hdr_sz + dir_sz;
+  uint32_t off_bind = off; off += 24;
+  uint32_t off_rref = off; off += 8;
+  uint32_t off_rule = off; off += rule_count * 40U;
+  uint32_t off_act  = off; off += 48;
+  uint32_t off_pred = off; off += pred_pad;
+  uint32_t off_dom  = off; off += 16;
+  uint32_t off_str  = off; off += str_pad;
+  uint32_t off_svec = off; off += 8;
+  uint32_t off_sids = off; off += 8;
+
+  uint8_t *b = calloc(1, off);
+  assert(b != NULL);
+  skimg2_header_t h;
+  memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION;
+  h.section_count = 9;
+  h.generation = 7;
+  h.revision = current_revision;
+  h.total_bytes = off;
+  h.default_action_idx = 1; /* ALLOW */
+  h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+
+  skimg_section_desc_t d[9] = {
+    { SKIMG2_SEC_BIND,       0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF,   0, off_rref, rule_count * 4U, rule_count, 4 },
+    { SKIMG2_SEC_RULE,       0, off_rule, rule_count * 40U, rule_count, 40 },
+    { SKIMG2_SEC_ACTION,     0, off_act,  48, 2, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred, pred_len, pred_len, 1 },
+    { SKIMG2_SEC_DOMAIN,     0, off_dom,  16, 1, 16 },
+    { SKIMG2_SEC_STRINGS,    0, off_str,  (uint32_t)dom_len, (uint32_t)dom_len, 1 },
+    { SKIMG2_SEC_SET_VEC,    0, off_svec,  8, 1,  8 },
+    { SKIMG2_SEC_SET_IDS,    0, off_sids,  4, 1,  4 },
+  };
+  memcpy(b + hdr_sz, d, sizeof(d));
+
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_UID, 0, 17, 0, rule_count };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rrefs[2] = { 0, 1 };
+  memcpy(b + off_rref, rrefs, rule_count * 4U);
+
+  skimg2_rule_t rs[2];
+  memset(rs, 0, sizeof(rs));
+  rs[0].rule_id = 71; rs[0].winner_rank = 0;
+  rs[0].action_idx = (action == PRODUCT_L4_POLICY_ACTION_DROP) ? 0 : 1;
+  rs[0].pred_off = 0; rs[0].pred_len = 5;
+  rs[0].position = SKIMG2_POS_POST; rs[0].mode = SKIMG2_MODE_ENFORCE; rs[0].reason_id = 9;
+  rs[1].rule_id = 72; rs[1].winner_rank = 1;
+  rs[1].action_idx = 0; /* DROP */
+  rs[1].pred_off = 5; rs[1].pred_len = 3;
+  rs[1].position = SKIMG2_POS_POST; rs[1].mode = SKIMG2_MODE_ENFORCE; rs[1].reason_id = 9;
+  memcpy(b + off_rule, rs, rule_count * sizeof(skimg2_rule_t));
+
+  skimg2_action_t acts[2];
+  memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = SKIMG2_ACCESS_ALLOW;
+  memcpy(b + off_act, acts, sizeof(acts));
+  memcpy(b + off_pred, pred, pred_len);
+
+  skimg2_domain_t dom = { 0, (uint16_t)dom_len, SKIMG2_DOMAIN_FLAG_EXACT, 0, 0 };
+  memcpy(b + off_dom, &dom, sizeof(dom));
+  memcpy(b + off_str, rev_dom, dom_len);
+  skimg2_set_vec_t svec = { 0, 1 };
+  memcpy(b + off_svec, &svec, sizeof(svec));
+  uint32_t sid = 0;
+  memcpy(b + off_sids, &sid, sizeof(sid));
+
+  uint32_t pcrc = http_crc32c(b + 64, off - 64);
+  memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = http_crc32c(b, 64);
+  memcpy(b + 44, &hcrc, 4);
+
+  char tmpl[] = "/tmp/skimg2-http-XXXXXX";
+  int fd = mkstemp(tmpl);
+  assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd);
+  free(b);
+  product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &skimg2_handle, &err) == 1
+         && skimg2_handle != NULL);
+  unlink(tmpl);
+  current_hash = product_skimg2_snapshot_hash(skimg2_handle);
 }
 
 static void open_flow(unsigned port, int allowlist)
 {
-  memset(&bank, 0, sizeof(bank)); memset(&snapshot, 0, sizeof(snapshot));
-  memset(&cache, 0, sizeof(cache));
-  sakamoto_product_domains_t domains = {.list_count = 1, .entry_count = 1};
-  const char *name = allowlist ? "allowed.test" : "blocked.test";
-  domains.entries[0].length = strlen(name);
-  memcpy(domains.entries[0].name, name, strlen(name));
-  assert(!product_domains_build(&domains, &bank.domains));
-  bank.generation = 7;
+  memset(&dns_bank, 0, sizeof(dns_bank)); memset(&snapshot, 0, sizeof(snapshot));
+  dns_bank.generation = 7;
   rules(allowlist ? PRODUCT_L4_POLICY_ACTION_ALLOW : PRODUCT_L4_POLICY_ACTION_DROP, allowlist);
   assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
   product_packet_graph_main.generation = 7;
@@ -52,7 +159,7 @@ static void open_flow(unsigned port, int allowlist)
   product_worker_layout_t layout = {1, 1};
   assert(!product_owner_assign(&layout, &lease.facts, &lease.assignment));
   product_flow_entry_packet_t input = {.facts = &lease.facts,
-    .policy = {7, bank.revision, bank.snapshot_hash}, .uid = 17, .timestamp = 1};
+    .policy = {7, current_revision, current_hash}, .uid = 17, .timestamp = 1};
   assert(!product_flow_entry_observe(pool, &lease.assignment, &input, 0, &observation));
   assert(observation.entry);
   sequences[0] = 1000; sequences[1] = 5000; clock_us = 2;
@@ -72,7 +179,7 @@ static product_l4_policy_match_result_t packet(unsigned reply, const void *bytes
   f->transport_length = 20 + length; f->packet_length = 40 + length;
   product_worker_layout_t layout = {1, 1};
   assert(!product_owner_assign(&layout, f, &current.assignment));
-  product_flow_entry_packet_t input = {.facts = f, .policy = {7, bank.revision, bank.snapshot_hash},
+  product_flow_entry_packet_t input = {.facts = f, .policy = {7, current_revision, current_hash},
     .uid = 17, .timestamp = clock_us++};
   assert(!product_flow_entry_observe(pool, &current.assignment, &input, 0, &observation));
   assert(observation.entry);
@@ -82,15 +189,11 @@ static product_l4_policy_match_result_t packet(unsigned reply, const void *bytes
   assert(20 + length <= sizeof(packet_buffer.data));
   if (length) memcpy(packet_buffer.data + 20, bytes, length);
   packet_buffer.current_length = 20 + length;
-  snapshot = (product_policy_snapshot_t){.bank = &bank,
-    .identity = {7, bank.revision, bank.snapshot_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
-    .cache = &cache, .flow_incarnation = observation.entry->incarnation,
+  snapshot = (product_policy_snapshot_t){.dns_bank = &dns_bank, .skimg2 = skimg2_handle,
+    .identity = {7, current_revision, current_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
+    .flow_incarnation = observation.entry->incarnation,
     .ct = observation.tracker.facts, .protocols = product_flow_lpi (observation.entry)->protocols,
     .protocols_available = product_flow_lpi (observation.entry)->available, .sni_result = product_flow_sni (observation.entry)->result};
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  product_l4_policy_prepared_query_t prepared = {0};
-  snapshot.prepared_query = &prepared;
-#endif
   product_l4_policy_match_result_t result = {0};
   product_skimg2_packet_scopes_t http_scopes = {0};
   int fresh_target = 0;
@@ -111,7 +214,10 @@ static product_flow_names_t names(void)
 static void close_flow(void)
 {
   product_flow_runtime_destroy(pool); pool = NULL;
-  product_domains_destroy(bank.domains);
+  if (skimg2_handle) {
+    product_skimg2_release(skimg2_handle);
+    skimg2_handle = NULL;
+  }
 }
 
 static void pipeline(void)
@@ -127,7 +233,7 @@ static void pipeline(void)
   assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP && r.rule_id == 71);
   product_flow_names_t n = names();
   assert(!strcmp(n.denied.name, "blocked.test") && n.denied_rule.winner == 71);
-  assert(n.denied.index == 6 && n.denied_rule.policy_revision == bank.revision);
+  assert(n.denied.index == 6 && n.denied_rule.policy_revision == current_revision);
   close_flow();
 }
 
@@ -267,7 +373,7 @@ static void root_orphan_retransmit(void)
   (void) product_packet_graph_hydrate_root_orphan_tcp_uid(&vm, &orphan, 7);
   product_flow_entry_packet_t input = {
     .facts = &orphan.facts,
-    .policy = {7, bank.revision, bank.snapshot_hash},
+    .policy = {7, current_revision, current_hash},
     .uid = (orphan.platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
       ? orphan.platform.uid : PRODUCT_FLOW_ENTRY_UID_UNKNOWN,
     .timestamp = clock_us++,
@@ -279,15 +385,11 @@ static void root_orphan_retransmit(void)
   memset(&packet_buffer, 0, sizeof(packet_buffer));
   memcpy(packet_buffer.data + 20, head, strlen(head));
   packet_buffer.current_length = 20 + strlen(head);
-  snapshot = (product_policy_snapshot_t){.bank = &bank,
-    .identity = {7, bank.revision, bank.snapshot_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
-    .cache = &cache, .flow_incarnation = observation.entry->incarnation,
+  snapshot = (product_policy_snapshot_t){.dns_bank = &dns_bank, .skimg2 = skimg2_handle,
+    .identity = {7, current_revision, current_hash}, .position = PRODUCT_L4_POLICY_POSITION_POST,
+    .flow_incarnation = observation.entry->incarnation,
     .ct = observation.tracker.facts, .protocols = product_flow_lpi (observation.entry)->protocols,
     .protocols_available = product_flow_lpi (observation.entry)->available, .sni_result = product_flow_sni (observation.entry)->result};
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-  product_l4_policy_prepared_query_t prepared = {0};
-  snapshot.prepared_query = &prepared;
-#endif
   memset(&r, 0, sizeof(r));
   product_skimg2_packet_scopes_t http_scopes = {0};
   int fresh_target = 0;
@@ -313,11 +415,226 @@ static void root_orphan_retransmit(void)
   close_flow();
 }
 
+static void build_multi_target_skimg2(int case_mode)
+{
+  /* case_mode:
+   *  0 (Case A): rank 0 SHADOW DROP on shadow.test (id=81, name="http-shadow-watch")
+   *  1 (Case B): rank 0 ENFORCE ALLOW on allow.test (id=82), rank 1 SHADOW DROP on shadow.test (id=81)
+   *  2 (Case C): rank 0 SHADOW DROP on shadow.test (id=81), rank 1 ENFORCE DROP on blocked.test (id=83) */
+  if (skimg2_handle) {
+    product_skimg2_release(skimg2_handle);
+    skimg2_handle = NULL;
+  }
+  ++current_revision;
+  /* Reversed labels sorted lexicographically:
+   *  "test.allow" (set 0), "test.blocked" (set 1), "test.shadow" (set 2) */
+  const char *d0 = "test.allow";
+  const char *d1 = "test.blocked";
+  const char *d2 = "test.shadow";
+  uint32_t l0 = (uint32_t)strlen(d0), l1 = (uint32_t)strlen(d1), l2 = (uint32_t)strlen(d2);
+  uint32_t str_len = l0 + l1 + l2;
+  uint32_t str_pad = (str_len + 7U) & ~7U;
+
+  const char *rname = "http-shadow-watch";
+  uint32_t rn_len = (uint32_t)strlen(rname);
+  uint32_t rn_pad = (rn_len + 7U) & ~7U;
+
+  uint8_t pred[16];
+  memset(pred, 0, sizeof(pred));
+  uint32_t s0 = 0, s1 = 1, s2 = 2;
+  uint32_t rule_count = (case_mode == 0) ? 1U : 2U;
+  uint32_t pred_len = rule_count * 5U;
+  uint32_t pred_pad = (pred_len + 7U) & ~7U;
+
+  skimg2_rule_t rs[2];
+  memset(rs, 0, sizeof(rs));
+  if (case_mode == 0) {
+    pred[0] = SKIMG2_OP_DOMAIN_SET; memcpy(pred + 1, &s2, 4);
+    rs[0].rule_id = 81; rs[0].winner_rank = 0; rs[0].action_idx = 0;
+    rs[0].pred_off = 0; rs[0].pred_len = 5;
+    rs[0].position = SKIMG2_POS_POST; rs[0].mode = SKIMG2_MODE_SHADOW; rs[0].reason_id = 81;
+    rs[0].name_off = 0; rs[0].name_len = (uint16_t)rn_len;
+  } else if (case_mode == 1) {
+    pred[0] = SKIMG2_OP_DOMAIN_SET; memcpy(pred + 1, &s0, 4);
+    pred[5] = SKIMG2_OP_DOMAIN_SET; memcpy(pred + 6, &s2, 4);
+    rs[0].rule_id = 82; rs[0].winner_rank = 0; rs[0].action_idx = 1;
+    rs[0].pred_off = 0; rs[0].pred_len = 5;
+    rs[0].position = SKIMG2_POS_POST; rs[0].mode = SKIMG2_MODE_ENFORCE; rs[0].reason_id = 82;
+    rs[1].rule_id = 81; rs[1].winner_rank = 1; rs[1].action_idx = 0;
+    rs[1].pred_off = 5; rs[1].pred_len = 5;
+    rs[1].position = SKIMG2_POS_POST; rs[1].mode = SKIMG2_MODE_SHADOW; rs[1].reason_id = 81;
+    rs[1].name_off = 0; rs[1].name_len = (uint16_t)rn_len;
+  } else {
+    pred[0] = SKIMG2_OP_DOMAIN_SET; memcpy(pred + 1, &s2, 4);
+    pred[5] = SKIMG2_OP_DOMAIN_SET; memcpy(pred + 6, &s1, 4);
+    rs[0].rule_id = 81; rs[0].winner_rank = 0; rs[0].action_idx = 0;
+    rs[0].pred_off = 0; rs[0].pred_len = 5;
+    rs[0].position = SKIMG2_POS_POST; rs[0].mode = SKIMG2_MODE_SHADOW; rs[0].reason_id = 81;
+    rs[0].name_off = 0; rs[0].name_len = (uint16_t)rn_len;
+    rs[1].rule_id = 83; rs[1].winner_rank = 1; rs[1].action_idx = 0;
+    rs[1].pred_off = 5; rs[1].pred_len = 5;
+    rs[1].position = SKIMG2_POS_POST; rs[1].mode = SKIMG2_MODE_ENFORCE; rs[1].reason_id = 83;
+    rs[1].name_off = rn_len; rs[1].name_len = 0;
+  }
+
+  const uint32_t hdr_sz = 64, dir_sz = 10 * 32;
+  uint32_t off = hdr_sz + dir_sz;
+  uint32_t off_bind = off; off += 24;
+  uint32_t off_rref = off; off += 8;
+  uint32_t off_rule = off; off += rule_count * 40U;
+  uint32_t off_act  = off; off += 48;
+  uint32_t off_pred = off; off += pred_pad;
+  uint32_t off_dom  = off; off += 3 * 16;
+  uint32_t off_str  = off; off += str_pad;
+  uint32_t off_svec = off; off += 3 * 8;
+  uint32_t off_sids = off; off += 16;
+  uint32_t off_rnam = off; off += rn_pad;
+
+  uint8_t *b = calloc(1, off);
+  assert(b != NULL);
+  skimg2_header_t h;
+  memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION;
+  h.section_count = 10;
+  h.generation = 7;
+  h.revision = current_revision;
+  h.total_bytes = off;
+  h.default_action_idx = 1;
+  h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+
+  skimg_section_desc_t d[10] = {
+    { SKIMG2_SEC_BIND,       0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF,   0, off_rref, rule_count * 4U, rule_count, 4 },
+    { SKIMG2_SEC_RULE,       0, off_rule, rule_count * 40U, rule_count, 40 },
+    { SKIMG2_SEC_ACTION,     0, off_act,  48, 2, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred, pred_len, pred_len, 1 },
+    { SKIMG2_SEC_DOMAIN,     0, off_dom,  3 * 16, 3, 16 },
+    { SKIMG2_SEC_STRINGS,    0, off_str,  str_len, str_len, 1 },
+    { SKIMG2_SEC_SET_VEC,    0, off_svec, 3 * 8, 3, 8 },
+    { SKIMG2_SEC_SET_IDS,    0, off_sids, 3 * 4, 3, 4 },
+    { SKIMG2_SEC_RULE_NAMES, 0, off_rnam, rn_len, rn_len, 1 },
+  };
+  memcpy(b + hdr_sz, d, sizeof(d));
+
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_UID, 0, 17, 0, rule_count };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rrefs[2] = { 0, 1 };
+  memcpy(b + off_rref, rrefs, rule_count * 4U);
+  memcpy(b + off_rule, rs, rule_count * sizeof(skimg2_rule_t));
+
+  skimg2_action_t acts[2];
+  memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = SKIMG2_ACCESS_ALLOW;
+  memcpy(b + off_act, acts, sizeof(acts));
+  memcpy(b + off_pred, pred, pred_len);
+
+  skimg2_domain_t doms[3] = {
+    { 0,       (uint16_t)l0, SKIMG2_DOMAIN_FLAG_EXACT, 0, 0 },
+    { l0,      (uint16_t)l1, SKIMG2_DOMAIN_FLAG_EXACT, 1, 0 },
+    { l0 + l1, (uint16_t)l2, SKIMG2_DOMAIN_FLAG_EXACT, 2, 0 },
+  };
+  memcpy(b + off_dom, doms, sizeof(doms));
+  memcpy(b + off_str, d0, l0);
+  memcpy(b + off_str + l0, d1, l1);
+  memcpy(b + off_str + l0 + l1, d2, l2);
+  skimg2_set_vec_t svecs[3] = { { 0, 1 }, { 1, 1 }, { 2, 1 } };
+  memcpy(b + off_svec, svecs, sizeof(svecs));
+  uint32_t sids[3] = { 0, 1, 2 };
+  memcpy(b + off_sids, sids, sizeof(sids));
+  memcpy(b + off_rnam, rname, rn_len);
+
+  uint32_t pcrc = http_crc32c(b + 64, off - 64);
+  memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = http_crc32c(b, 64);
+  memcpy(b + 44, &hcrc, 4);
+
+  char tmpl[] = "/tmp/skimg2-http-sh-XXXXXX";
+  int fd = mkstemp(tmpl);
+  assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd);
+  free(b);
+  product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &skimg2_handle, &err) == 1
+         && skimg2_handle != NULL);
+  unlink(tmpl);
+  current_hash = product_skimg2_snapshot_hash(skimg2_handle);
+}
+
+static void pipelined_shadow_merge(void)
+{
+  /* Case A: Target 1 SHADOW DROP (id=81, name="http-shadow-watch") + Target 2 NO_MATCH
+   * -> stream merge MUST preserve Target 1's SHADOW attribution and rule name! */
+  open_flow(8080, 0);
+  build_multi_target_skimg2(0);
+  product_l4_policy_match_result_t r = send_text(
+    "GET /a HTTP/1.1\r\nHost: shadow.test\r\n\r\n"
+    "GET /b HTTP/1.1\r\nHost: other.test\r\n\r\n");
+  assert(r.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(r.rule_id == 81 && r.mode == SKIMG2_MODE_SHADOW);
+  assert(r.action == PRODUCT_L4_POLICY_ACTION_DROP && r.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+  assert(r.skimg2_shadow_count == 1);
+  const char *rname = NULL;
+  uint16_t rlen = 0;
+  assert(product_skimg2_rule_name(skimg2_handle, r.rule_index, &rname, &rlen) == 1);
+  assert(rlen == strlen("http-shadow-watch") && memcmp(rname, "http-shadow-watch", rlen) == 0);
+  close_flow();
+
+  /* Case B: Target 1 high-priority ENFORCE ALLOW (rank 0, id=82) + Target 2 low-priority SHADOW (rank 1, id=81)
+   * -> stream merge MUST keep Target 1's ENFORCE ALLOW (no priority inversion) while keeping shadow_count > 0! */
+  open_flow(8080, 0);
+  build_multi_target_skimg2(1);
+  r = send_text(
+    "GET /a HTTP/1.1\r\nHost: allow.test\r\n\r\n"
+    "GET /b HTTP/1.1\r\nHost: shadow.test\r\n\r\n");
+  assert(r.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(r.rule_id == 82 && r.mode == SKIMG2_MODE_ENFORCE);
+  assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+  assert(r.skimg2_shadow_count == 1 && r.skimg2_shadow_rule_id == 81);
+  close_flow();
+
+  /* Case C: Target 1 high-priority SHADOW (rank 0, id=81) + Target 2 low-priority ENFORCE DROP (rank 1, id=83)
+   * -> stream merge MUST DROP immediately and attribute to Target 2 (id=83)! */
+  open_flow(8080, 0);
+  build_multi_target_skimg2(2);
+  r = send_text(
+    "GET /a HTTP/1.1\r\nHost: shadow.test\r\n\r\n"
+    "GET /b HTTP/1.1\r\nHost: blocked.test\r\n\r\n");
+  assert(r.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(r.rule_id == 83 && r.mode == SKIMG2_MODE_ENFORCE);
+  assert(r.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+  assert(r.skimg2_shadow_count == 1 && r.skimg2_shadow_rule_id == 81);
+  close_flow();
+
+  /* Case D: 6 pipelined HTTP requests crossing PRODUCT_HTTP_PENDING multi-batch
+   * (triggers product_flow_http_resume): Target 1 SHADOW DROP (id=81, name="http-shadow-watch")
+   * followed by 5 NO_MATCH targets -> cross-batch merge MUST preserve Target 1 SHADOW! */
+  open_flow(8080, 0);
+  build_multi_target_skimg2(0);
+  char multi_batch[1024] = "GET /0 HTTP/1.1\r\nHost: shadow.test\r\n\r\n";
+  for (unsigned i = 1; i < 6; ++i)
+    strcat(multi_batch, "GET /x HTTP/1.1\r\nHost: other.test\r\n\r\n");
+  r = send_text(multi_batch);
+  assert(r.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(r.rule_id == 81 && r.mode == SKIMG2_MODE_SHADOW);
+  assert(r.action == PRODUCT_L4_POLICY_ACTION_DROP && r.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+  assert(r.skimg2_shadow_count == 1 && r.skimg2_shadow_rule_id == 81);
+  rname = NULL;
+  rlen = 0;
+  assert(product_skimg2_rule_name(skimg2_handle, r.rule_index, &rname, &rlen) == 1);
+  assert(rlen == strlen("http-shadow-watch") && memcmp(rname, "http-shadow-watch", rlen) == 0);
+  close_flow();
+}
+
 int main(int argc, char **argv)
 {
   assert(argc == 2);
   assert(!product_lpi_init());
-  if (!strcmp(argv[1], "pipeline") || !strcmp(argv[1], "all")) pipeline();
+  if (!strcmp(argv[1], "pipeline") || !strcmp(argv[1], "all")) { pipeline(); pipelined_shadow_merge(); }
   if (!strcmp(argv[1], "stopped") || !strcmp(argv[1], "all")) stopped();
   if (!strcmp(argv[1], "denial") || !strcmp(argv[1], "all")) denial();
   if (!strcmp(argv[1], "root_orphan") || !strcmp(argv[1], "all")) root_orphan_retransmit();

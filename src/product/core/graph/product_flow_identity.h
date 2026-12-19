@@ -2,7 +2,7 @@
 #ifndef SAKAMOTO_PRODUCT_FLOW_IDENTITY_H
 #define SAKAMOTO_PRODUCT_FLOW_IDENTITY_H
 #include "../packet/product_packet.h"
-#include "../policy/product_l4_policy.h"
+#include "../policy/product_policy_types.h"
 
 int
 product_flow_identity_candidate (const product_packet_lease_t *lease);

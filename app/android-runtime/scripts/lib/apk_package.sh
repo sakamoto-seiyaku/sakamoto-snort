@@ -131,7 +131,10 @@ stage_apk_assets() {
   install -m 0644 "$product_manifest" "$payload_assets/product-stage.properties"
   stage_hev_notices "$repo_root" "$payload_assets"
   install -m 0644 "$repo_root/src/product/NOTICE.tcp" "$payload_assets/product-tcp-notices.txt"
-  cat "$repo_root/third_party/rax/README.md" "$repo_root/third_party/rax/LICENSE" > "$payload_assets/product-domain-notices.txt"
+  printf '%s\n' \
+    "Sakamoto SKIMG002 Policy Engine — native clean-room Rust/C immutable domain matcher (AGPL-3.0-only)." \
+    "third_party/rax is no longer compiled or linked into the VPP datapath plugin." \
+    > "$payload_assets/product-domain-notices.txt"
   install -m 0644 "$repo_root/third_party/rust-import/NOTICE.txt" "$payload_assets/product-import-notices.txt"
   printf '%s\n' \
     "Sakamoto Vector Identify Engine (SVI) — native clean-room Rust/C protocol verifier (AGPL-3.0-only)." \

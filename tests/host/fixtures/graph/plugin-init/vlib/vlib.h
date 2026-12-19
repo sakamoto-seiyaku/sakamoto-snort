@@ -60,6 +60,9 @@ sakamoto_test_error_return (int ignored, const char *format, ...)
 #define clib_host_to_net_u64 value_identity_u64
 #define clib_net_to_host_u64 value_identity_u64
 static inline u64 value_identity_u64 (u64 value) { return value; }
+typedef struct { const char **runs_after; } vlib_init_function_config_t;
+#define VLIB_INITS(...) ((const char *[]){ __VA_ARGS__, NULL })
 #define VLIB_INIT_FUNCTION(fn) \
-  clib_error_t *(*sakamoto_test_init)(vlib_main_t *) = fn
+  clib_error_t *(*sakamoto_test_init)(vlib_main_t *) = fn; \
+  static const vlib_init_function_config_t sakamoto_test_init_cfg_##fn
 #endif

@@ -5,9 +5,9 @@
 
 #include "../core/packet/product_packet.h"
 #include "../bridge/product_packet_completion.h"
-#include "../core/policy/product_l4_policy.h"
-#include "../core/domain/product_domains.h"
-#include "sakamoto_product_rule_config.h"
+#include "../core/policy/product_policy_types.h"
+#include "sakamoto_product_dns_config.h"
+#include "product_skimg.h"
 
 #include <stdint.h>
 #include "sakamoto_product_sni.h"
@@ -123,7 +123,6 @@ typedef struct
   uint32_t index_entries;
   uint32_t index_storage_bytes;
   uint32_t index_max_query_work;
-  product_l4_policy_plan_resources_t plan_resources;
   uint32_t last_match_winner_rank;
   uint32_t last_match_probes;
   uint32_t last_match_candidate_count;
@@ -193,19 +192,21 @@ typedef struct
   uint64_t flush_count;
 } product_packet_graph_flow_status_t;
 
-/* The graph compiles the projected rules into its inactive immutable bank.
- * The caller owns the rule array for the duration of publication. */
 typedef struct
 {
   uint64_t generation;
-  uint64_t revision;
+  uint64_t active_revision;
+  uint64_t epoch;
   uint64_t snapshot_hash;
-  const product_l4_policy_rule_t *l4_rules;
-  /* Ownership transfers only on successful complete publication. */
-  product_domains_t *domains;
-  uint32_t l4_rule_count;
-  sakamoto_product_dns_config_t dns;
-} product_packet_graph_rule_snapshot_t;
+  uint64_t mapped_bytes;
+  uint32_t rule_count;
+  uint32_t domain_count;
+  uint32_t ip4_count;
+  uint32_t ip6_count;
+  uint32_t scope_count;
+  uint8_t active;
+  uint8_t default_pass;
+} product_packet_graph_skimg2_info_t;
 
 /* Adapter kind selects startup resource defaults, never packet/flow ownership. */
 int product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
@@ -248,8 +249,22 @@ void product_packet_graph_l4_status (product_packet_graph_l4_status_t *status);
 void product_packet_graph_flow_status (
   product_packet_graph_flow_status_t *status);
 
-product_packet_result_t product_packet_graph_publish_rule_snapshot (
-  const product_packet_graph_rule_snapshot_t *snapshot);
+int product_packet_graph_skimg2_publish_path (
+  vlib_main_t *vm, uint64_t expected_generation, const char *path,
+  uint64_t max_bytes, product_packet_graph_skimg2_info_t *info_out,
+  product_skimg_error_t *err_out);
+int product_packet_graph_skimg2_clear (vlib_main_t *vm);
+void product_packet_graph_skimg2_status (
+  product_packet_graph_skimg2_info_t *info_out);
+int product_packet_graph_skimg2_boot_load (vlib_main_t *vm);
+int product_packet_graph_dns_boot_load (vlib_main_t *vm);
+
+product_packet_result_t product_packet_graph_publish_dns_config (
+  uint64_t generation, uint64_t revision,
+  const sakamoto_product_dns_config_t *dns, uint64_t *active_revision_out);
+void product_packet_graph_dns_config_snapshot (
+  sakamoto_product_dns_config_t *dns_out, uint64_t *revision_out,
+  uint64_t *generation_out);
 
 product_packet_result_t product_packet_graph_policy_stage (
   product_packet_lease_t *lease,

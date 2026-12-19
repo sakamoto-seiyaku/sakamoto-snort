@@ -78,7 +78,6 @@ files = [
   { path = "tests/host/product_dns_routing_test.c", kind = "executable", entrypoint = "sakamoto-product-dns-routing-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_dns_tcp_graph_test.py", kind = "executable", entrypoint = "sakamoto-product-dns-tcp-graph-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_dns_tcp_test.c", kind = "executable", entrypoint = "sakamoto-product-dns-tcp-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
-  { path = "tests/host/product_domains_test.c", kind = "executable", entrypoint = "sakamoto-product-domains-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_external_batch_test.py", kind = "executable", entrypoint = "sakamoto-product-external-batch-test", owner = "G", required_inputs = ["vpp-buffer-funcs"], gate = "root" },
   { path = "tests/host/product_external_graph_ownership_contract.sh", kind = "executable", entrypoint = "sakamoto-product-external-graph-ownership-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_flow_dtls_test.c", kind = "executable", entrypoint = "sakamoto-product-flow-dtls-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
@@ -104,8 +103,6 @@ files = [
   { path = "tests/host/product_http_policy_integration_test.py", kind = "executable", entrypoint = "sakamoto-product-http-policy-integration-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_http_target_test.c", kind = "executable", entrypoint = "sakamoto-product-http-target-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_l4_match_evidence_test.py", kind = "executable", entrypoint = "sakamoto-product-l4-match-evidence-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
-  { path = "tests/host/product_l4_policy_contract.sh", kind = "executable", entrypoint = "sakamoto-product-l4-policy-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
-  { path = "tests/host/product_l4_policy_test.c", kind = "executable", entrypoint = "sakamoto-product-l4-policy-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_linux_network_test.c", kind = "executable", entrypoint = "sakamoto-product-linux-network-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_nfqueue_verdict_batch_test.py", kind = "executable", entrypoint = "sakamoto-product-nfqueue-verdict-batch-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_observation_handshake_test.c", kind = "evidence", entrypoint = "tests/evidence/t22_native.py", owner = "F", required_inputs = ["T22"], gate = "qualification" },
@@ -119,8 +116,6 @@ files = [
   { path = "tests/host/product_platform_boundary_test.py", kind = "executable", entrypoint = "sakamoto-product-platform-boundary-contract", owner = "H", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_plugin_init_contract.sh", kind = "executable", entrypoint = "sakamoto-product-plugin-init-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_policy_batch_test.py", kind = "executable", entrypoint = "sakamoto-product-policy-batch-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
-  { path = "tests/host/product_policy_cache_test.c", kind = "executable", entrypoint = "sakamoto-product-policy-cache-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
-  { path = "tests/host/product_policy_http_target_test.c", kind = "executable", entrypoint = "sakamoto-product-policy-http-target-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_query_identity_contract.sh", kind = "executable", entrypoint = "sakamoto-product-host-query-identity-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_residue_contract.sh", kind = "executable", entrypoint = "sakamoto-product-host-residue-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_root_capacity_test.py", kind = "executable", entrypoint = "product_root_capacity", owner = "G", required_inputs = ["root-build"], gate = "root" },
@@ -138,11 +133,9 @@ files = [
   { path = "tests/host/product_root_io_test.py", kind = "executable", entrypoint = "product_root_io", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_root_pending_test.py", kind = "executable", entrypoint = "sakamoto-product-root-pending-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_root_receive_pool_test.c", kind = "executable", entrypoint = "sakamoto-product-root-receive-pool-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
-  { path = "tests/host/product_rule_config_test.c", kind = "executable", entrypoint = "sakamoto-product-rule-config-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_runtime_topology_test.c", kind = "executable", entrypoint = "sakamoto-product-runtime-topology-test", owner = "G", required_inputs = ["root-build"], gate = "ctest" },
   { path = "tests/host/product_s301_startup_faults.py", kind = "live", entrypoint = "tests/host/product_s301_startup_faults.py", owner = "G", required_inputs = ["host-artifact", "vpp-stage", "fresh-output", "fault-enabled plugin"], gate = "qualification" },
   { path = "tests/host/product_socks_target_test.c", kind = "executable", entrypoint = "sakamoto-product-socks-target-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
-  { path = "tests/host/product_static_reference_test.py", kind = "differential", entrypoint = "sakamoto-product-static-reference-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_stop_before_start_test.py", kind = "executable", entrypoint = "sakamoto-product-stop-before-start-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_unified_rule_runtime_contract.sh", kind = "live", entrypoint = "sakamoto-product-unified-rule-runtime-contract", owner = "G", required_inputs = ["host-artifact", "fresh-output"], gate = "root" },
   { path = "tests/host/product_vapi_callback_contract.sh", kind = "executable", entrypoint = "sakamoto-product-vapi-callback-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
@@ -283,7 +276,7 @@ files = [
   { path = "tests/host/fixtures/product_packet_graph_host_fixtures.inc", kind = "fixture", entrypoint = "tests/host/product_vpp_contract.sh", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
   { path = "tests/host/fixtures/product_wire.h", kind = "fixture", entrypoint = "tests/host/product_host_fixture_abi_test.c", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
   { path = "tests/host/fixtures/quic-v1-rfc9001.h", kind = "fixture", entrypoint = "tests/host/quic_initial_vectors.py", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
-  { path = "tests/host/product_domain_consumer.h", kind = "fixture", entrypoint = "tests/host/product_flow_sni_test.c", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
+  { path = "tests/host/product_dns_test_policy.h", kind = "fixture", entrypoint = "tests/host/product_dns_proxy_test.c", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
   { path = "tests/host/product_root_dns_tls_view_test.inc", kind = "fixture", entrypoint = "tests/host/product_root_dns_tls_view_test.py", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
   { path = "tests/host/fixtures/dtls10_named.hex", kind = "fixture", entrypoint = "tests/host/product_flow_dtls_test.c", owner = "G", required_inputs = [], gate = "indirect" },
   { path = "tests/host/fixtures/dtls10_named.json", kind = "fixture", entrypoint = "tests/host/gate/check_inventory.py", owner = "G", required_inputs = [], gate = "indirect" },
@@ -390,15 +383,11 @@ sakamoto-product-vpn-uid-dns-test = "tests/host/product_vpn_uid_dns_test.py"
 sakamoto-product-blocked-observation-test = "tests/host/product_blocked_observation_test.c"
 sakamoto-product-vpn-return-credit-test = "tests/host/product_vpn_return_credit_test.c"
 sakamoto-product-vpn-tun-write-test = "tests/host/product_vpn_tun_write_test.c"
-sakamoto-product-domains-test = "tests/host/product_domains_test.c"
 sakamoto-product-flow-quic-test = "tests/host/quic_initial_vectors.py"
 sakamoto-product-quic-assembly-test = "tests/host/quic_crypto_sequences.py"
-sakamoto-product-policy-cache-test = "tests/host/product_policy_cache_test.c"
 sakamoto-product-ct-policy-test = "tests/host/product_ct_policy_test.c"
-sakamoto-product-static-reference-test = "tests/host/product_static_reference_test.py"
 sakamoto-vpn-packet-profile-test = "tests/host/vpn_packet_profile_test.py"
 sakamoto-vpp-virtual-buffer-test = "tests/host/vpp_virtual_buffer_test.py"
-sakamoto-product-rule-config-test = "tests/host/product_rule_config_test.c"
 sakamoto-product-linux-network-test = "tests/host/product_linux_network_test.c"
 sakamoto-product-flow-icmp-test = "tests/host/product_flow_icmp_test.c"
 sakamoto-product-flow-timeout-test = "tests/host/product_flow_timeout_test.c"
@@ -411,12 +400,10 @@ sakamoto-product-root-receive-pool-test = "tests/host/product_root_receive_pool_
 sakamoto-product-flow-tcp-test = "tests/host/product_flow_tcp_test.c"
 sakamoto-product-flow-udp-test = "tests/host/product_flow_udp_test.c"
 sakamoto-product-host-fixture-abi-test = "tests/host/product_host_fixture_abi_test.c"
-sakamoto-product-l4-policy-test = "tests/host/product_l4_policy_test.c"
 sakamoto-product-flow-entry-test = "tests/host/product_flow_entry_test.c"
 sakamoto-product-flow-entry-contract = "tests/host/product_flow_entry_contract.sh"
 sakamoto-s209-policy-snapshot-contract = "tests/host/s209-policy-snapshot-contract.py"
 sakamoto-s210-capacity-bypass-contract = "tests/host/s210-capacity-bypass-contract.sh"
-sakamoto-product-l4-policy-contract = "tests/host/product_l4_policy_contract.sh"
 sakamoto-product-vpp-contract = "tests/host/product_vpp_contract.sh"
 sakamoto-product-external-graph-ownership-contract = "tests/host/product_external_graph_ownership_contract.sh"
 sakamoto-product-external-batch-test = "tests/host/product_external_batch_test.py"
@@ -466,7 +453,6 @@ sakamoto-product-flow-sni-test = "tests/host/product_flow_sni_test.c"
 sakamoto-product-flow-http-test = "tests/host/product_flow_http_test.c"
 sakamoto-product-http-policy-integration-test = "tests/host/product_http_policy_integration_test.py"
 sakamoto-product-flow-dtls-test = "tests/host/product_flow_dtls_test.c"
-sakamoto-product-policy-http-target-test = "tests/host/product_policy_http_target_test.c"
 sakamoto-product-consumer-terminal-test = "tests/host/product_consumer_terminal_test.py"
 sakamoto-product-flow-expiry-coalesce-test = "tests/host/product_flow_expiry_coalesce_test.py"
 sakamoto-product-flow-pools-lifecycle-test = "tests/host/product_flow_pools_lifecycle_test.py"

@@ -1021,7 +1021,7 @@ class IncrementalBuildAndAtomicPublishTest(unittest.TestCase):
                 "src/product/native/sakamoto_product_status.h",
                 "src/product/include/sakamoto_product_limits.h",
                 "src/product/include/sakamoto_product_abi.h",
-                "src/product/include/sakamoto_product_rule_config.h",
+                "src/product/include/sakamoto_product_dns_config.h",
             ):
                 self.assertIn(
                     f"cargo:rerun-if-changed=",

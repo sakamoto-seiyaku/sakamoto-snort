@@ -32,7 +32,9 @@ def function(name):
     return source[start:end] + "\n"
 
 
-if "product_packet_graph_skimg2_evaluate" in source:
+if "product_skimg2_access_to_policy_action" in source:
+    end = source.index("static inline u8\nproduct_skimg2_access_to_policy_action")
+elif "product_packet_graph_skimg2_evaluate" in source:
     end = source.index("static product_l4_policy_status_t\nproduct_packet_graph_skimg2_evaluate")
 else:
     end = source.index("static product_l4_policy_status_t\nproduct_packet_graph_l4_view_evaluate")
@@ -78,7 +80,7 @@ prefix = r'''
 #include <stdio.h>
 #include <string.h>
 #include "core/packet/product_packet.h"
-#include "core/policy/product_l4_policy.h"
+#include "core/policy/product_policy_types.h"
 #include "core/graph/product_match_evidence.h"
 typedef uint8_t u8; typedef uint16_t u16;
 typedef uint32_t u32; typedef uint64_t u64;

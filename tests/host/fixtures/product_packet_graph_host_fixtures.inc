@@ -130,173 +130,7 @@ VLIB_CLI_COMMAND (product_packet_graph_configure_command, static) = {
   .function = product_packet_graph_configure_cli,
 };
 
-static clib_error_t *
-product_packet_graph_policy_fixture_cli (vlib_main_t *vm,
-                                         unformat_input_t *input,
-                                         vlib_cli_command_t *command)
-{
-  static const u8 matrix_ip6_a[16] = {
-    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
-  };
-  static const u8 matrix_ip6_b[16] = {
-    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
-  };
-  u8 *fixture = 0;
-  product_l4_policy_rule_t matrix_rules[5];
-  product_l4_policy_rule_t l4_rule = {
-    .rule_id = UINT64_C (192002),
-    .uid = PRODUCT_GRAPH_POLICY_FIXTURE_UID,
-    .network_context_id = PRODUCT_GRAPH_POLICY_FIXTURE_CONTEXT,
-    .ifindex = PRODUCT_L4_POLICY_IFINDEX_ANY,
-    .priority = 100,
-    .order = 1,
-    .reason_id = UINT32_C (19202),
-    .source_port_first = 12345,
-    .source_port_last = 12345,
-    .destination_port_first = 443,
-    .destination_port_last = 443,
-    .family = PRODUCT_L4_POLICY_FAMILY_IPV4,
-    .protocol = PRODUCT_L4_POLICY_PROTOCOL_TCP,
-    .direction = PRODUCT_L4_POLICY_DIRECTION_OUTPUT,
-    .source_prefix_length = 32,
-    .destination_prefix_length = 32,
-    .action = PRODUCT_L4_POLICY_ACTION_DROP,
-    .source_address = { 0x0a, 0, 0, 1 },
-    .destination_address = { 0x0a, 0, 0, 2 },
-  };
-  product_packet_graph_rule_snapshot_t snapshot = { 0 };
-  product_packet_graph_main_t *graph = &product_packet_graph_main;
-  (void) command;
-
-  /* Keep the matrix in the same normalized native rule shape as production. */
-  matrix_rules[0] = l4_rule;
-  matrix_rules[0].rule_id = UINT64_C (192201);
-  matrix_rules[0].reason_id = UINT32_C (19221);
-  matrix_rules[0].priority = 10;
-  matrix_rules[1] = l4_rule;
-  matrix_rules[1].rule_id = UINT64_C (192202);
-  matrix_rules[1].reason_id = UINT32_C (19222);
-  matrix_rules[1].priority = 20;
-  matrix_rules[1].protocol = PRODUCT_L4_POLICY_PROTOCOL_UDP;
-  matrix_rules[1].source_address[0] = 0xc0;
-  matrix_rules[1].source_address[1] = 0x00;
-  matrix_rules[1].source_address[2] = 0x02;
-  matrix_rules[1].source_address[3] = 0x01;
-  matrix_rules[1].destination_address[0] = 0xc6;
-  matrix_rules[1].destination_address[1] = 0x33;
-  matrix_rules[1].destination_address[2] = 0x64;
-  matrix_rules[1].destination_address[3] = 0x02;
-  matrix_rules[1].source_port_first = 5353;
-  matrix_rules[1].source_port_last = 5353;
-  matrix_rules[1].destination_port_first = 53;
-  matrix_rules[1].destination_port_last = 53;
-  matrix_rules[1].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-  matrix_rules[2] = l4_rule;
-  matrix_rules[2].rule_id = UINT64_C (192203);
-  matrix_rules[2].reason_id = UINT32_C (19223);
-  matrix_rules[2].priority = 30;
-  matrix_rules[2].family = PRODUCT_L4_POLICY_FAMILY_IPV6;
-  clib_memcpy_fast (matrix_rules[2].source_address, matrix_ip6_a, 16);
-  clib_memcpy_fast (matrix_rules[2].destination_address, matrix_ip6_b, 16);
-  matrix_rules[2].source_port_first = 2222;
-  matrix_rules[2].source_port_last = 2222;
-  matrix_rules[2].destination_port_first = 8443;
-  matrix_rules[2].destination_port_last = 8443;
-  matrix_rules[2].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-  matrix_rules[3] = l4_rule;
-  matrix_rules[3].rule_id = UINT64_C (192204);
-  matrix_rules[3].reason_id = UINT32_C (19224);
-  matrix_rules[3].priority = 40;
-  matrix_rules[3].family = PRODUCT_L4_POLICY_FAMILY_IPV6;
-  matrix_rules[3].protocol = PRODUCT_L4_POLICY_PROTOCOL_UDP;
-  clib_memcpy_fast (matrix_rules[3].source_address, matrix_ip6_a, 16);
-  clib_memcpy_fast (matrix_rules[3].destination_address, matrix_ip6_b, 16);
-  matrix_rules[3].source_port_first = 60000;
-  matrix_rules[3].source_port_last = 60000;
-  matrix_rules[3].destination_port_first = 443;
-  matrix_rules[3].destination_port_last = 443;
-  matrix_rules[3].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-  matrix_rules[4] = l4_rule;
-  matrix_rules[4].rule_id = UINT64_C (192205);
-  matrix_rules[4].reason_id = UINT32_C (19225);
-  matrix_rules[4].priority = 100;
-  matrix_rules[4].source_prefix_length = 0;
-  matrix_rules[4].destination_prefix_length = 0;
-  matrix_rules[4].source_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY;
-  matrix_rules[4].source_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY;
-  matrix_rules[4].destination_port_first = PRODUCT_L4_POLICY_PORT_FIRST_ANY;
-  matrix_rules[4].destination_port_last = PRODUCT_L4_POLICY_PORT_LAST_ANY;
-  matrix_rules[4].action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-  clib_memset (matrix_rules[4].source_address, 0, 16);
-  clib_memset (matrix_rules[4].destination_address, 0, 16);
-
-  if (!unformat (input, "%s", &fixture)
-      || unformat_check_input (input) != UNFORMAT_END_OF_INPUT
-      || !clib_atomic_load_acq_n (&graph->enabled))
-    {
-      vec_free (fixture);
-      return clib_error_return (0, "policy fixture setup rejected");
-    }
-
-  snapshot.generation = graph->generation;
-  if (strcmp ((char *) fixture, "l4-drop") == 0
-           || strcmp ((char *) fixture, "l4-allow") == 0
-           || strcmp ((char *) fixture, "l4-no-match") == 0)
-    {
-      if (strcmp ((char *) fixture, "l4-allow") == 0)
-        l4_rule.action = PRODUCT_L4_POLICY_ACTION_ALLOW;
-      if (strcmp ((char *) fixture, "l4-no-match") == 0)
-        l4_rule.source_address[3] = 0x99;
-      snapshot.revision = UINT64_C (19202);
-      snapshot.snapshot_hash = UINT64_C (0x19202);
-      snapshot.l4_rules = &l4_rule;
-      snapshot.l4_rule_count = 1;
-    }
-  else if (strcmp ((char *) fixture, "empty") == 0)
-    {
-      /* A valid empty typed view is default-pass, not an invalid envelope. */
-      snapshot.revision = UINT64_C (19204);
-      snapshot.snapshot_hash = UINT64_C (0x19204);
-    }
-  else if (strcmp ((char *) fixture, "l4-matrix") == 0)
-    {
-      snapshot.revision = UINT64_C (19205);
-      snapshot.snapshot_hash = UINT64_C (0x19205);
-      snapshot.l4_rules = matrix_rules;
-      snapshot.l4_rule_count = 5;
-    }
-  else if (strcmp ((char *) fixture, "clear") == 0)
-    {
-      product_policy_snapshot_t active;
-      product_policy_snapshot_acquire (graph, &active);
-      snapshot.revision = active.identity.revision + 1;
-      product_policy_snapshot_release (graph, &active);
-      snapshot.snapshot_hash = UINT64_C (0x19206);
-    }
-  else
-    {
-      vec_free (fixture);
-      return clib_error_return (
-        0, "expected l4-drop, l4-allow, l4-no-match, empty, "
-           "l4-matrix, or clear");
-    }
-  if (product_packet_graph_publish_rule_snapshot (&snapshot) != PRODUCT_PACKET_OK)
-    {
-      vec_free (fixture);
-      return clib_error_return (0, "rule snapshot publication rejected");
-    }
-  vlib_cli_output (vm, "policy.fixture=%s", fixture);
-  vec_free (fixture);
-  return 0;
-}
-
-VLIB_CLI_COMMAND (product_packet_graph_policy_fixture_command, static) = {
-  .path = PRODUCT_GRAPH_RUN_POLICY_FIXTURE_COMMAND,
-  .short_help = PRODUCT_GRAPH_RUN_POLICY_FIXTURE_COMMAND " "
-                "l4-drop|l4-allow|l4-no-match|empty|l4-matrix|clear",
-  .function = product_packet_graph_policy_fixture_cli,
-  .is_mp_safe = 1,
-};
+/* Legacy policy fixture CLI removed after SKIMG002 cutover. */
 
 static clib_error_t *
 product_packet_graph_enable_cli (vlib_main_t *vm, unformat_input_t *input,
@@ -323,12 +157,12 @@ product_packet_graph_enable_cli (vlib_main_t *vm, unformat_input_t *input,
   if (!product_packet_graph_flow_pools_reset (graph))
     return clib_error_return (0, "failed to initialize graph FlowEntry pools");
   /* Enabling starts a new generation; no reader may inherit an older bank. */
-  clib_memset (graph->l4_policy_banks, 0, sizeof (graph->l4_policy_banks));
-  clib_atomic_store_rel_n (&graph->l4_policy_active_bank, 0);
-  clib_atomic_store_rel_n (&graph->l4_policy_bank_readers[0], 0);
-  clib_atomic_store_rel_n (&graph->l4_policy_bank_readers[1], 0);
+  clib_memset (graph->dns_banks, 0, sizeof (graph->dns_banks));
+  clib_atomic_store_rel_n (&graph->dns_active_bank, 0);
+  clib_atomic_store_rel_n (&graph->dns_bank_readers[0], 0);
+  clib_atomic_store_rel_n (&graph->dns_bank_readers[1], 0);
+  clib_atomic_store_rel_n (&graph->dns_publish_sequence, 0);
   clib_atomic_store_rel_n (&graph->policy_publish_sequence, 0);
-  clib_atomic_store_rel_n (&graph->l4_policy_view_active, 0);
   clib_memset (graph->results, 0, sizeof (graph->results));
   clib_memset (graph->ingress, 0, sizeof (graph->ingress));
   clib_memset (graph->result_ready, 0, sizeof (graph->result_ready));

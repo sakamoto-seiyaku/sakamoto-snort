@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #define _GNU_SOURCE
 #include "product_dns_proxy.h"
+#include "product_dns_test_policy.h"
 #include "product_root_dns_io.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -17,7 +18,7 @@ typedef struct {
  product_dns_proxy_t *proxy;product_root_dns_io_t *io;product_dns_proxy_snapshot_t snapshot;
  watch_t watches[8];uint64_t now,sequence,deadline;unsigned replies,ids[2],uids[2],codes[2],sent,cancelled;
 } fixture_t;
-static product_l4_policy_view_t view;
+static product_dns_test_policy_t test_policy;
 static const uint8_t question[]={0x12,0x34,1,0,0,1,0,0,0,0,0,0,
  7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1};
 static int watch(void *opaque,int fd,unsigned events,uint64_t cookie)
@@ -66,7 +67,7 @@ static void receive_stream(fixture_t *f,int fd,uint8_t *wire,size_t length)
 }
 static void run(unsigned profile,unsigned family,unsigned protocol,unsigned continuation,unsigned deny_first)
 {
- fixture_t f={.now=1000000};assert(!product_l4_policy_compile(&view,NULL,0));
+ fixture_t f={.now=1000000};memset(&test_policy,0,sizeof(test_policy));
  int af=family==4?AF_INET:AF_INET6;
  int udp=socket(af,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0),tcp=socket(af,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);assert(udp>=0&&tcp>=0);
  struct sockaddr_storage resolver={0};socklen_t bytes;
@@ -81,7 +82,7 @@ static void run(unsigned profile,unsigned family,unsigned protocol,unsigned cont
  product_dns_proxy_input_t input={.identity={.generation=77,.incarnation=11,.network_revision=5,.now_us=f.now,.profile=profile,.transport_session=21},
   .token=1,.route_revision=3,.slot=UINT32_MAX,.context={.caller=PRODUCT_DNS_CALLER_PLATFORM_APP,
   .packet={.uid=10123,.uid_known=1,.family=family,.protocol=protocol,.direction=3,.direction_known=1,.ports_available=1,.source_port=40000,.destination_port=53}}};
- f.snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.view=&view,.identity={77,3,123,0},.network_revision=5,.route_revision=3};
+ f.snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.policy_ctx=&test_policy,.eval=product_dns_test_policy_eval,.identity={77,3,123,0},.network_revision=5,.route_revision=3};
  product_dns_proxy_callbacks_t callbacks={.send=send_query,.cancel=cancel,.reply=reply,.acquire=acquire};
  f.proxy=product_dns_proxy_open(77,&route,&callbacks,&f);assert(f.proxy);
  assert(product_dns_proxy_submit(f.proxy,&input,question,sizeof(question),&f.snapshot));
@@ -107,9 +108,8 @@ static void run(unsigned profile,unsigned family,unsigned protocol,unsigned cont
   assert(framed[0]==0&&framed[1]==sizeof(question)&&!memcmp(framed+4,question+2,sizeof(question)-2));
   memcpy(wire,framed+2,sizeof(question));assert(product_dns_proxy_deadline(f.proxy)==4000000);
  }
- if(deny_first){product_l4_policy_rule_t rule={.uid=10123,.rule_id=320,.reason_id=320,.action=2,
-  .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX};
-  assert(!product_l4_policy_compile(&view,&rule,1));++f.snapshot.identity.revision;}
+ if(deny_first){test_policy.count=1;test_policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=320,.reason_id=320,.priority=1,.action=2};
+  ++f.snapshot.identity.revision;}
  wire[2]=0x81;wire[3]=0x80;wire[7]=1;
  memcpy(wire+sizeof(question),(uint8_t[]){0xc0,12,0,1,0,1,0,0,0,30,0,4,192,0,2,9},16);
  f.now=3500000;

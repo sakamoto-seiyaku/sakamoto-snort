@@ -14,7 +14,7 @@
 
 #define SKIMG2_MAGIC "SKIMG002"
 #define SKIMG2_VERSION 2U
-#define SKIMG2_DEFAULT_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
+#define SKIMG2_DEFAULT_MAX_BYTES (20ULL * 1024ULL * 1024ULL)
 #define SKIMG2_MAX_PRED_DEPTH 8U
 #define SKIMG2_MAX_PRED_BYTES 512U
 #define SKIMG2_MAX_SUBJECTS 8U
@@ -202,6 +202,13 @@ int product_skimg2_map_trusted_path(const char *trusted_dir, const char *path,
                                     uint64_t max_bytes,
                                     product_skimg2_handle_t **out,
                                     product_skimg_error_t *err);
+int product_skimg2_open_trusted_ro_file(const char *trusted_dir,
+                                        const char *filename,
+                                        uint64_t max_bytes,
+                                        int *fd_out,
+                                        uint64_t *size_out,
+                                        product_skimg_error_t *err);
+uint32_t product_skimg2_crc32c_bytes(const uint8_t *data, size_t len);
 void product_skimg2_release(product_skimg2_handle_t *h);
 
 #define PRODUCT_SKIMG2_DEFAULT_MAX_BYTES (20ULL * 1024ULL * 1024ULL)
@@ -212,6 +219,7 @@ uint64_t product_skimg2_generation(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_revision(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_epoch(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_file_crc32(const product_skimg2_handle_t *h);
+uint64_t product_skimg2_snapshot_hash(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_subject_kind_mask(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h);
@@ -220,6 +228,7 @@ uint32_t product_skimg2_domain_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_ip4_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_ip6_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_default_visibility_mask(const product_skimg2_handle_t *h);
+uint8_t product_skimg2_default_action(const product_skimg2_handle_t *h);
 int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t rule_idx,
                              const char **name_out, uint16_t *len_out);
 /* Returns 1 iff rule `rule_idx` references SKIMG2_OP_DOMAIN_SET in its predicate. */
@@ -324,6 +333,7 @@ uint32_t product_skimg2_scope_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_scope_find(const product_skimg2_handle_t *h, uint32_t scope_id);
 uint32_t product_skimg2_scope_id_at(const product_skimg2_handle_t *h, uint32_t scope_idx);
 uint32_t product_skimg2_scope_max_conns(const product_skimg2_handle_t *h, uint32_t scope_idx);
+uint64_t product_skimg2_scope_quota_bytes(const product_skimg2_handle_t *h, uint32_t scope_idx);
 int product_skimg2_scope_handle_allow_lease(const product_skimg2_handle_t *h);
 sk_scope_result_t product_skimg2_scope_admit(const product_skimg2_handle_t *h,
                                              uint32_t scope_idx,
@@ -389,7 +399,11 @@ typedef struct {
     skimg2_action_t action;
     uint32_t shadow_count;
     uint64_t shadow_rule_id;
+    uint32_t shadow_rule_idx;
+    uint32_t shadow_winner_rank;
+    uint32_t shadow_reason_id;
     uint32_t shadow_observe_tags;
+    uint8_t shadow_declared_action;
     uint32_t service_id;
     uint16_t src_geo_or_tag;
     uint16_t dst_geo_or_tag;

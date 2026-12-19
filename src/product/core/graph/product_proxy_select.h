@@ -2,7 +2,7 @@
 #ifndef SAKAMOTO_PRODUCT_PROXY_SELECT_H
 #define SAKAMOTO_PRODUCT_PROXY_SELECT_H
 #include "../recognition/product_socks_target.h"
-#include "../policy/product_l4_policy.h"
+#include "../policy/product_policy_types.h"
 #include "../../include/sakamoto_product_observation.h"
 
 /* The owner keeps the request/denial facts available to the asynchronous END

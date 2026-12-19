@@ -280,6 +280,8 @@ pub struct RulesVppDocumentReply {
     pub dns: Option<DnsEndpointState>,
     #[serde(default)]
     pub active_dns: Option<DnsEndpointState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_spec: Option<super::DnsConfigSpec>,
     #[serde(default)]
     pub configuration: Option<RuleDocument>,
     #[serde(default)]
@@ -427,7 +429,8 @@ impl Serialize for RulesDocumentReply {
                 map.end()
             }
             Self::Vpp(vpp) => {
-                let mut map = serializer.serialize_map(Some(14))?;
+                let len = 14 + usize::from(vpp.dns_spec.is_some());
+                let mut map = serializer.serialize_map(Some(len))?;
                 map.serialize_entry("stage", "vpp")?;
                 map.serialize_entry("generation", &vpp.generation)?;
                 map.serialize_entry("saved_revision", &vpp.saved_revision)?;
@@ -440,6 +443,9 @@ impl Serialize for RulesDocumentReply {
                 map.serialize_entry("active_versions", &vpp.active_versions)?;
                 map.serialize_entry("dns", &vpp.dns)?;
                 map.serialize_entry("active_dns", &vpp.active_dns)?;
+                if let Some(spec) = &vpp.dns_spec {
+                    map.serialize_entry("dns_spec", spec)?;
+                }
                 map.serialize_entry("configuration", &vpp.configuration)?;
                 map.serialize_entry("export_error", &vpp.export_error)?;
                 map.end()

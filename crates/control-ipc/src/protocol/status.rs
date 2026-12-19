@@ -41,6 +41,23 @@ impl NetworkContext {
             Self::Vpn => 4,
         }
     }
+
+    pub fn from_platform_id(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Wifi),
+            2 => Some(Self::Mobile),
+            4 => Some(Self::Vpn),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wifi => "wifi",
+            Self::Mobile => "mobile",
+            Self::Vpn => "vpn",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

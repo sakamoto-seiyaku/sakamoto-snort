@@ -50,22 +50,6 @@ uint32_t sakamoto_product_core_policy_startup_state(
     sakamoto_product_core_handle_t *handle, uint64_t generation,
     sakamoto_product_policy_startup_t *out_state);
 
-uint32_t sakamoto_product_core_rule_config(
-    sakamoto_product_core_handle_t *, uint64_t generation,
-    const sakamoto_product_rule_config_request_t *,
-    sakamoto_product_rule_config_status_t *);
-
-#define SAKAMOTO_RULE_IMPORT_MAX_BYTES (1024U * 1024U)
-#define SAKAMOTO_RULE_IMPORT_REPLY_BYTES (1024U * 1024U)
-/* operation=0 queries/exports, operation=1 imports one complete UTF-8 JSON
- * source. All byte buffers are borrowed only for this call. A reply buffer of
- * REPLY_BYTES is required before any mutation. out_length excludes a NUL.
- * JSON distinguishes preparation, transport and VPP saved/applied outcomes. */
-uint32_t sakamoto_product_core_rule_import(
-    sakamoto_product_core_handle_t *, uint64_t generation, uint32_t operation,
-    uint64_t expected_saved_revision, sakamoto_product_bytes_t input,
-    uint8_t *reply, uint32_t reply_capacity, uint32_t *out_length);
-
 uint32_t sakamoto_product_core_connect(
     sakamoto_product_bytes_t api_socket, uint64_t generation,
     sakamoto_product_core_handle_t **out_handle,
@@ -100,7 +84,7 @@ uint32_t sakamoto_product_core_destroy(
  * Management requests (rules.*, observations.*, health.ping) run directly on
  * the Rust control-server worker thread via the lock-protected active session slot.
  * Byte spans and the reply sink are valid only for the synchronous call. */
-#define SAKAMOTO_CONTROL_MAX_BYTES (2U * 1024U * 1024U)
+#define SAKAMOTO_CONTROL_MAX_BYTES (8U * 1024U * 1024U)
 typedef struct sakamoto_product_control_server sakamoto_product_control_server_t;
 typedef void (*sakamoto_control_reply_fn)(void *, sakamoto_product_bytes_t);
 typedef void (*sakamoto_control_call_fn)(void *, uint32_t, uint32_t,
@@ -123,6 +107,12 @@ uint32_t sakamoto_product_control_server_attach_session(
  * management/status calls before returning. */
 void sakamoto_product_control_server_detach_session(
     sakamoto_product_control_server_t *server);
+/* Query the trusted SKIMG002 directory and current precompiled boot filename
+ * held by the Rust canonical policy authority for passing to VPP at startup. */
+uint32_t sakamoto_product_control_policy_boot_paths(
+    sakamoto_product_control_server_t *server,
+    uint8_t *out_dir, uint32_t dir_capacity, uint32_t *out_dir_length,
+    uint8_t *out_boot, uint32_t boot_capacity, uint32_t *out_boot_length);
 typedef struct {
   sakamoto_product_bytes_t profile;
   sakamoto_product_bytes_t state;

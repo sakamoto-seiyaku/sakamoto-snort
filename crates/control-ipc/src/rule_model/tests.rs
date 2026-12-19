@@ -490,6 +490,7 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
             address: Some("1.1.1.1".into()),
             port: 5353,
         }),
+        dns_spec: None,
         active_dns: Some(DnsEndpointState {
             enabled: false,
             address: None,
@@ -616,6 +617,65 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
     .unwrap();
     assert_eq!(no_stage.stage(), RuleReplyStage::Vpp);
     assert!(no_stage.check_ok().is_ok());
+
+    // RulesDocumentReply::Vpp JSON wire round-trip with and without dns_spec
+    let wire_spec = parse_dns_config_spec(
+        "upstream 0 doh https://dns.test/dns-query 1.1.1.1\nroute 0 0",
+    )
+    .unwrap();
+    let vpp_with_spec = RulesDocumentReply::Vpp(RulesVppDocumentReply {
+        generation: 9,
+        saved_revision: 3,
+        active_revision: 3,
+        result: 0,
+        save_error: 0,
+        compile_error: 0,
+        error_index: u32::MAX,
+        compiler_status: 0,
+        active_versions: Vec::new(),
+        dns: Some(DnsEndpointState {
+            enabled: true,
+            address: Some("1.1.1.1".into()),
+            port: 443,
+        }),
+        active_dns: Some(DnsEndpointState {
+            enabled: true,
+            address: Some("1.1.1.1".into()),
+            port: 443,
+        }),
+        dns_spec: Some(wire_spec.clone()),
+        configuration: None,
+        export_error: None,
+    });
+    let wire_json = serde_json::to_string(&vpp_with_spec).unwrap();
+    let wire_val: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
+    assert!(wire_val.get("dns_spec").is_some());
+    let wire_back: RulesDocumentReply = serde_json::from_str(&wire_json).unwrap();
+    assert_eq!(wire_back, vpp_with_spec);
+
+    let vpp_without_spec = RulesDocumentReply::Vpp(RulesVppDocumentReply {
+        generation: 9,
+        saved_revision: 3,
+        active_revision: 3,
+        result: 0,
+        save_error: 0,
+        compile_error: 0,
+        error_index: u32::MAX,
+        compiler_status: 0,
+        active_versions: Vec::new(),
+        dns: None,
+        active_dns: None,
+        dns_spec: None,
+        configuration: None,
+        export_error: None,
+    });
+    let wire_no_spec_val = serde_json::to_value(&vpp_without_spec).unwrap();
+    assert!(wire_no_spec_val.get("dns_spec").is_none());
+    assert_eq!(wire_no_spec_val.as_object().unwrap().len(), 14);
+    assert_eq!(
+        serde_json::from_value::<RulesDocumentReply>(wire_no_spec_val).unwrap(),
+        vpp_without_spec
+    );
 
     // Unknown VPP status code round-trips cleanly without panicking
     let unknown = RuleConfigResultCode::from_raw(14);

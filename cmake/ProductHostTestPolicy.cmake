@@ -46,7 +46,6 @@ set(semantic_fixtures
   sakamoto-product-flow-pools-lifecycle-test
   sakamoto-product-flow-entry-contract
   sakamoto-s210-capacity-bypass-contract
-  sakamoto-product-l4-policy-contract
   sakamoto-s174-product-packet-kernel-contract
   sakamoto-s175-product-packet-kernel-contract
   sakamoto-s242-packet-identity-contract
@@ -72,12 +71,7 @@ foreach(test IN LISTS host_tests)
   set(cost 2)
   set(processors 1)
 
-  if(test STREQUAL "sakamoto-product-static-reference-test")
-    set(labels semantic fixture slow)
-    set(timeout 90)
-    set(cost 100)
-    set(processors 6)
-  elseif(test IN_LIST live_tests)
+  if(test IN_LIST live_tests)
     set(labels contract platform host-live slow)
     set(timeout 60)
     set(cost 25)
@@ -155,10 +149,6 @@ foreach(test IN LISTS host_tests)
     LABELS "${labels}" TIMEOUT "${timeout}" COST "${cost}" PROCESSORS "${processors}")
 endforeach()
 
-# The gate must use the current build, never the standalone compiler fallback.
-set_tests_properties(sakamoto-product-static-reference-test PROPERTIES
-  REQUIRED_FILES "$<TARGET_FILE:sakamoto-policy-reference-base>;$<TARGET_FILE:sakamoto-policy-reference-prepared>"
-  ENVIRONMENT "SAKAMOTO_POLICY_REF_BASE_SO=$<TARGET_FILE:sakamoto-policy-reference-base>;SAKAMOTO_POLICY_REF_PREPARED_SO=$<TARGET_FILE:sakamoto-policy-reference-prepared>")
 set_tests_properties(${rust_tests} sakamoto-product-host-vapi-build-contract PROPERTIES
   RESOURCE_LOCK cargo-host)
 

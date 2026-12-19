@@ -23,20 +23,22 @@
 #include <vpp/app/version.h>
 
 #include "product_core.api_enum.h"
+#include "product_skimg2.h"
 #include "product_core.api_types.h"
 #include "sakamoto_product_abi.h"
+#include "sakamoto_product_dns_config.h"
 #include "sakamoto_product_dns_config_copy.h"
 #include "product_core_identity.h"
 #include "product_flow_fast_aging_hook.h"
-#include "product_l4_policy.h"
+#include "product_policy_types.h"
 #include "product_packet_graph.h"
 #include "product_root_nfqueue_adapter.h"
 #include "product_network_snapshot.h"
 #include "product_vpn_tun_adapter.h"
-#include "product_rule_config.h"
 #include "product_core_policy.h"
 #include "product_observation.h"
 #include "product_runtime_topology.h"
+#include "product_skimg.h"
 
 #ifndef SAKAMOTO_PRODUCT_VPP_REVISION
 #error "the product plugin must be compiled with the pinned VPP revision"
@@ -83,49 +85,79 @@ typedef struct
 
 product_core_main_t product_core_main;
 static u32 product_core_worker_ready_count;
-static product_rule_config_t *product_source_config;
 static int product_core_waiting_for_policy;
+static int product_core_boot_skimg2_failed;
+static int product_core_boot_dns_failed;
 extern vlib_node_registration_t product_core_start_adapters_node;
 
-static uint32_t
-product_core_publish_source (void *opaque, uint64_t revision, uint64_t hash,
-                             const product_l4_policy_rule_t *rule, uint32_t count, product_domains_t *domains,
-                             const sakamoto_product_dns_config_t *dns)
+static void
+product_core_sync_skimg2_status_cache (product_core_main_t *pcm,
+                                       const product_packet_graph_skimg2_info_t *info)
 {
-  product_core_main_t *pcm = opaque;
-  product_packet_graph_rule_snapshot_t snapshot = {
-    .generation = pcm->generation, .revision = revision, .snapshot_hash = hash,
-    .l4_rules = rule, .l4_rule_count = count, .domains = domains, .dns = *dns
-  };
-  if (product_packet_graph_publish_rule_snapshot (&snapshot) != PRODUCT_PACKET_OK)
-    return SAKAMOTO_RULE_CONFIG_PUBLISH;
-  pcm->policy_requested_revision = pcm->policy_active_revision = revision;
-  pcm->policy_generation = pcm->generation;
-  pcm->policy_snapshot_hash = hash;
-  pcm->policy_worker0_revision = pcm->policy_worker1_revision = revision;
-  pcm->policy_snapshot_empty = count == 0;
-  pcm->policy_default_pass = 1;
+  if (!pcm || !info)
+    return;
+  pcm->policy_active_revision = info->active_revision;
+  if (info->active_revision)
+    pcm->policy_requested_revision = info->active_revision;
+  u64 effective_gen = info->active
+    ? (info->generation ? info->generation : pcm->generation)
+    : pcm->generation;
+  pcm->policy_generation = effective_gen;
+  pcm->policy_snapshot_hash = info->snapshot_hash;
+  pcm->policy_worker0_revision = info->active_revision;
+  pcm->policy_worker1_revision = info->active_revision;
+  pcm->policy_snapshot_empty = info->rule_count == 0 ? 1 : 0;
+  pcm->policy_default_pass = info->default_pass;
   pcm->policy_gate_claim_count = 0;
-  pcm->policy_l4_rule_count = count;
-  pcm->policy_last_apply_status_code = 0;
-  pcm->policy_artifact_match = pcm->policy_generation_match = 1;
-  snprintf ((char *) pcm->policy_snapshot_identity,
-            sizeof (pcm->policy_snapshot_identity), "rule-config/1/%llu/%llu",
-            (unsigned long long) revision, (unsigned long long) hash);
-  return 0;
+  pcm->policy_l4_rule_count = info->rule_count;
+  pcm->policy_artifact_match = info->active ? 1 : 0;
+  pcm->policy_generation_match =
+    (info->active && effective_gen != 0
+     && (pcm->generation == 0 || effective_gen == pcm->generation)) ? 1 : 0;
+  if (info->active)
+    snprintf ((char *) pcm->policy_snapshot_identity,
+              sizeof (pcm->policy_snapshot_identity), "skimg2/1/%llu/%llu",
+              (unsigned long long) info->active_revision,
+              (unsigned long long) info->snapshot_hash);
+  else
+    pcm->policy_snapshot_identity[0] = '\0';
 }
 
 int
 product_core_policy_start (uint64_t generation)
 {
-  if (!product_source_config || generation != product_core_main.generation)
+  product_core_main_t *pcm = &product_core_main;
+  if (generation != pcm->generation)
     return 0;
-  const char *defer = getenv ("SAKAMOTO_PRODUCT_DEFER_LEGACY_BOOT_POLICY");
-  if (defer && strcmp (defer, "1") == 0)
-    return 1;
-  return product_rule_config_activate (product_source_config,
-                                       product_core_publish_source,
-                                       &product_core_main) == 0;
+  if (product_core_boot_dns_failed)
+    return 0;
+  product_packet_graph_skimg2_info_t info;
+  product_packet_graph_skimg2_status (&info);
+  if (info.active)
+    {
+      product_core_boot_skimg2_failed = 0;
+      product_core_sync_skimg2_status_cache (pcm, &info);
+      return 1;
+    }
+  const char *boot_path = getenv ("SAKAMOTO_PRODUCT_SKIMG2_BOOT_PATH");
+  if (!boot_path || !boot_path[0])
+    {
+      product_core_boot_skimg2_failed = 0;
+      product_core_sync_skimg2_status_cache (pcm, &info);
+      return 1;
+    }
+  int rc = product_packet_graph_skimg2_boot_load (pcm->vlib_main);
+  if (rc != 0)
+    {
+      product_core_boot_skimg2_failed = 1;
+      pcm->policy_last_apply_status_code = (u32) (-rc);
+      return 0;
+    }
+  product_core_boot_skimg2_failed = 0;
+  pcm->policy_last_apply_status_code = 0;
+  product_packet_graph_skimg2_status (&info);
+  product_core_sync_skimg2_status_cache (pcm, &info);
+  return 1;
 }
 
 #define REPLY_MSG_ID_BASE product_core_main.msg_id_base
@@ -303,29 +335,34 @@ product_core_set_policy_status_fields (vl_api_product_core_status_reply_t *rmp)
   product_core_main_t *pcm = &product_core_main;
   product_packet_graph_gate_status_t gate_status;
   product_packet_graph_l4_status_t l4_status;
+  product_packet_graph_skimg2_info_t skinfo;
   product_packet_graph_gate_status (&gate_status);
   product_packet_graph_l4_status (&l4_status);
+  product_packet_graph_skimg2_status (&skinfo);
+  product_core_sync_skimg2_status_cache (pcm, &skinfo);
 
-  rmp->policy_requested_revision =
-    clib_host_to_net_u64 (pcm->policy_requested_revision);
-  rmp->policy_active_revision =
-    clib_host_to_net_u64 (pcm->policy_active_revision);
-  rmp->policy_generation = clib_host_to_net_u64 (pcm->policy_generation);
-  rmp->policy_snapshot_hash =
-    clib_host_to_net_u64 (pcm->policy_snapshot_hash);
-  rmp->policy_worker0_revision =
-    clib_host_to_net_u64 (pcm->policy_worker0_revision);
-  rmp->policy_worker1_revision =
-    clib_host_to_net_u64 (pcm->policy_worker1_revision);
-  rmp->policy_snapshot_empty = htonl (pcm->policy_snapshot_empty);
-  rmp->policy_default_pass = htonl (pcm->policy_default_pass);
-  rmp->policy_gate_claim_count = htonl (pcm->policy_gate_claim_count);
-  rmp->policy_l4_rule_count = htonl (pcm->policy_l4_rule_count);
+  u64 requested_rev = pcm->policy_requested_revision
+    ? pcm->policy_requested_revision : skinfo.active_revision;
+  rmp->policy_requested_revision = clib_host_to_net_u64 (requested_rev);
+  rmp->policy_active_revision = clib_host_to_net_u64 (skinfo.active_revision);
+  u64 effective_gen = skinfo.active
+    ? (skinfo.generation ? skinfo.generation : pcm->generation)
+    : pcm->generation;
+  rmp->policy_generation = clib_host_to_net_u64 (effective_gen);
+  rmp->policy_snapshot_hash = clib_host_to_net_u64 (skinfo.snapshot_hash);
+  rmp->policy_worker0_revision = clib_host_to_net_u64 (skinfo.active_revision);
+  rmp->policy_worker1_revision = clib_host_to_net_u64 (skinfo.active_revision);
+  rmp->policy_snapshot_empty = htonl (skinfo.rule_count == 0 ? 1U : 0U);
+  rmp->policy_default_pass = htonl (skinfo.default_pass);
+  rmp->policy_gate_claim_count = htonl (0U);
+  rmp->policy_l4_rule_count = htonl (skinfo.rule_count);
   rmp->policy_last_apply_status_code =
     htonl (pcm->policy_last_apply_status_code);
-  rmp->policy_mixed_revision = htonl (pcm->policy_mixed_revision);
-  rmp->policy_artifact_match = htonl (pcm->policy_artifact_match);
-  rmp->policy_generation_match = htonl (pcm->policy_generation_match);
+  rmp->policy_mixed_revision = htonl (0U);
+  rmp->policy_artifact_match = htonl (skinfo.active ? 1U : 0U);
+  rmp->policy_generation_match = htonl (
+    (skinfo.active && effective_gen != 0
+     && (pcm->generation == 0 || effective_gen == pcm->generation)) ? 1U : 0U);
   clib_memset (rmp->policy_snapshot_identity, 0,
                sizeof (rmp->policy_snapshot_identity));
   clib_memcpy (rmp->policy_snapshot_identity, pcm->policy_snapshot_identity,
@@ -784,197 +821,158 @@ vl_api_product_core_sni_query_t_handler (vl_api_product_core_sni_query_t *mp)
 }
 
 static void
-vl_api_product_core_rule_config_t_handler (vl_api_product_core_rule_config_t *mp)
+vl_api_product_core_skimg2_publish_t_handler (
+  vl_api_product_core_skimg2_publish_t *mp)
 {
   product_core_main_t *pcm = &product_core_main;
-  vl_api_product_core_rule_config_reply_t *rmp;
-  int rv = 0;
+  vl_api_product_core_skimg2_publish_reply_t *rmp;
   if (!vl_api_client_index_to_registration (mp->client_index))
     return;
-  /* The complete request and status together exceed the VPP API process
-   * stack. Keep this scratch state off-stack and release it after the reply. */
-  struct {
-    sakamoto_product_rule_config_request_t request;
-    sakamoto_product_rule_config_status_t status;
-  } *scratch = calloc (1, sizeof (*scratch));
-  if (!scratch)
+
+  u64 generation = clib_net_to_host_u64 (mp->generation);
+  u64 max_bytes = clib_net_to_host_u64 (mp->max_bytes);
+  char path[256];
+  memcpy (path, mp->path, sizeof (path));
+  path[sizeof (path) - 1] = '\0';
+
+  int rv = 0;
+  product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  product_packet_graph_skimg2_info_t info;
+  clib_memset (&info, 0, sizeof (info));
+  if (generation != pcm->generation)
     {
-      REPLY_MACRO2_ZERO (VL_API_PRODUCT_CORE_RULE_CONFIG_REPLY, ({
-        rmp->retval = 0;
-        rmp->generation = clib_host_to_net_u64 (pcm->generation);
-        rmp->result = htonl (SAKAMOTO_RULE_CONFIG_NOT_READY);
-        rmp->error_index = htonl (UINT32_MAX);
-      }));
-      return;
+      rv = -5;
+      err = PRODUCT_SKIMG_ARGUMENT;
     }
-  sakamoto_product_rule_config_request_t *request = &scratch->request;
-  sakamoto_product_rule_config_status_t *status = &scratch->status;
-  request->schema = ntohl (mp->schema);
-  SAKAMOTO_DNS_CONFIG_COPY(request->dns, mp->dns, ntohl);
-  request->operation = ntohl (mp->operation);
-  request->expected_saved_revision = clib_net_to_host_u64 (mp->expected_saved_revision);
-#define FROM_RULE(field) request->rule.field = ntohl (mp->rule.field)
-  FROM_RULE (present); FROM_RULE (uid); FROM_RULE (protocol);
-  FROM_RULE (direction); FROM_RULE (action); FROM_RULE (source_port);
-  FROM_RULE (destination_port); FROM_RULE (reserved);
-#undef FROM_RULE
-  memcpy (request->rule.source_address, mp->rule.source_address, 4);
-  memcpy (request->rule.destination_address, mp->rule.destination_address, 4);
-  request->count = ntohl (mp->count); request->reserved = ntohl (mp->reserved);
-  for (unsigned i = 0; i < request->count && i < SAKAMOTO_RULE_CONFIG_MAX_RULES; ++i)
+  else
     {
-      request->rules[i].version = clib_net_to_host_u64 (mp->rules[i].version);
-      request->rules[i].base_version = clib_net_to_host_u64 (mp->rules[i].base_version);
-      request->rules[i].uid = ntohl (mp->rules[i].uid);
-      request->rules[i].network_context = ntohl (mp->rules[i].network_context);
-      request->rules[i].ifindex = ntohl (mp->rules[i].ifindex);
-      request->rules[i].priority = ntohl (mp->rules[i].priority);
-      request->rules[i].order = ntohl (mp->rules[i].order);
-      request->rules[i].family = ntohl (mp->rules[i].family);
-      request->rules[i].protocol = ntohl (mp->rules[i].protocol);
-      request->rules[i].direction = ntohl (mp->rules[i].direction);
-      request->rules[i].action = ntohl (mp->rules[i].action);
-      request->rules[i].source_prefix = ntohl (mp->rules[i].source_prefix);
-      request->rules[i].destination_prefix = ntohl (mp->rules[i].destination_prefix);
-      request->rules[i].source_port_first = ntohl (mp->rules[i].source_port_first);
-      request->rules[i].source_port_last = ntohl (mp->rules[i].source_port_last);
-      request->rules[i].destination_port_first = ntohl (mp->rules[i].destination_port_first);
-      request->rules[i].destination_port_last = ntohl (mp->rules[i].destination_port_last);
-      request->rules[i].reserved = ntohl (mp->rules[i].reserved);
-      request->rules[i].expression_length = ntohl(mp->rules[i].expression_length);
-      memcpy(request->rules[i].expression, mp->rules[i].expression, 64);
-      memcpy (request->rules[i].source_address, mp->rules[i].source_address, 16);
-      memcpy (request->rules[i].destination_address, mp->rules[i].destination_address, 16);
+      rv = product_packet_graph_skimg2_publish_path (
+        pcm->vlib_main, generation, path, max_bytes, &info, &err);
+      if (rv == 0)
+        {
+          product_core_boot_skimg2_failed = 0;
+          pcm->policy_last_apply_status_code = 0;
+          product_core_sync_skimg2_status_cache (pcm, &info);
+          if (product_core_waiting_for_policy && !product_core_boot_dns_failed)
+            vlib_process_signal_event (
+              pcm->vlib_main, product_core_start_adapters_node.index, 1, 0);
+        }
+      else
+        {
+          pcm->policy_last_apply_status_code = (u32) err;
+          product_packet_graph_skimg2_status (&info);
+        }
     }
-  request->graph.group_count = ntohl (mp->graph.group_count);
-  request->graph.edge_count = ntohl (mp->graph.edge_count);
-  request->graph.binding_count = ntohl (mp->graph.binding_count);
-  for (unsigned i = 0; i < request->graph.group_count && i < SAKAMOTO_RULE_CONFIG_MAX_GROUPS; ++i) {
-    request->graph.groups[i] = ntohl (mp->graph.groups[i]);
-  }
-  for (unsigned i = 0; i < request->graph.edge_count && i < SAKAMOTO_RULE_CONFIG_MAX_EDGES; ++i) {
-    request->graph.edges[i].group = ntohl (mp->graph.edges[i].group);
-    request->graph.edges[i].kind = ntohl (mp->graph.edges[i].kind);
-    request->graph.edges[i].target = ntohl (mp->graph.edges[i].target);
-  }
-  for (unsigned i = 0; i < request->graph.binding_count && i < SAKAMOTO_RULE_CONFIG_MAX_BINDINGS; ++i) {
-    request->graph.bindings[i].id = ntohl (mp->graph.bindings[i].id);
-    request->graph.bindings[i].uid = ntohl (mp->graph.bindings[i].uid);
-    request->graph.bindings[i].kind = ntohl (mp->graph.bindings[i].kind);
-    request->graph.bindings[i].target = ntohl (mp->graph.bindings[i].target);
-    request->graph.bindings[i].mode = ntohl (mp->graph.bindings[i].mode);
-  }
-  request->domains.list_count = ntohl (mp->domains.list_count);
-  /* Metadata consists only of byte arrays, with no endian conversion/padding. */
-  _Static_assert(sizeof request->metadata == sizeof mp->metadata, "metadata wire layout");
-  memcpy (&request->metadata, &mp->metadata, sizeof request->metadata);
-  request->domains.entry_count = ntohl (mp->domains.entry_count);
-  for (unsigned i = 0; i < request->domains.entry_count && i < SAKAMOTO_DOMAIN_MAX_ENTRIES; ++i) {
-    request->domains.entries[i].list = ntohl (mp->domains.entries[i].list);
-    request->domains.entries[i].mode = ntohl (mp->domains.entries[i].mode);
-    request->domains.entries[i].length = ntohl (mp->domains.entries[i].length);
-    memcpy (request->domains.entries[i].name, mp->domains.entries[i].name, SAKAMOTO_DOMAIN_NAME_BYTES);
-  }
-  uint32_t result = SAKAMOTO_RULE_CONFIG_NOT_READY;
-  if (clib_net_to_host_u64 (mp->generation) != pcm->generation) rv = -5;
-  else if (request->schema != SAKAMOTO_RULE_CONFIG_SCHEMA) result = SAKAMOTO_RULE_CONFIG_INVALID;
-  else if (product_source_config)
+
+  REPLY_MACRO2_ZERO (VL_API_PRODUCT_CORE_SKIMG2_PUBLISH_REPLY, ({
+    rmp->retval = htonl (rv);
+    rmp->error_code = htonl ((u32) err);
+    rmp->generation = clib_host_to_net_u64 (pcm->generation);
+    rmp->active_revision = clib_host_to_net_u64 (info.active_revision);
+    rmp->epoch = clib_host_to_net_u64 (info.epoch);
+    rmp->snapshot_hash = clib_host_to_net_u64 (info.snapshot_hash);
+    rmp->rule_count = htonl (info.rule_count);
+    rmp->domain_count = htonl (info.domain_count);
+    rmp->scope_count = htonl (info.scope_count);
+    rmp->reserved = htonl (0U);
+  }));
+}
+
+static void
+vl_api_product_core_skimg2_clear_t_handler (
+  vl_api_product_core_skimg2_clear_t *mp)
+{
+  product_core_main_t *pcm = &product_core_main;
+  vl_api_product_core_skimg2_clear_reply_t *rmp;
+  if (!vl_api_client_index_to_registration (mp->client_index))
+    return;
+
+  u64 generation = clib_net_to_host_u64 (mp->generation);
+  int rv = 0;
+  u64 epoch = 0;
+  if (generation != pcm->generation)
+    rv = -5;
+  else
     {
-      if (request->operation == SAKAMOTO_RULE_CONFIG_QUERY) result = 0;
-      else if (request->operation == SAKAMOTO_RULE_CONFIG_REPLACE || request->operation == SAKAMOTO_RULE_CONFIG_REPLACE_ALL || request->operation == SAKAMOTO_RULE_CONFIG_NETWORK_DISABLE || request->operation == SAKAMOTO_RULE_CONFIG_DNS_UPSTREAM)
-        result = product_rule_config_replace (product_source_config, request,
-                                              product_core_publish_source, pcm);
-      else result = SAKAMOTO_RULE_CONFIG_INVALID;
+      int rc = product_packet_graph_skimg2_clear (pcm->vlib_main);
+      rv = (rc == PRODUCT_SKIMG_OK) ? 0 : -1;
+      if (rv == 0)
+        {
+          product_packet_graph_skimg2_info_t info;
+          product_packet_graph_skimg2_status (&info);
+          epoch = info.epoch;
+          product_core_sync_skimg2_status_cache (pcm, &info);
+        }
     }
-  if (product_source_config) product_rule_config_query (product_source_config, status);
-  if (!rv && !result && request->operation != SAKAMOTO_RULE_CONFIG_QUERY
-      && status->active_revision && product_core_waiting_for_policy)
-    vlib_process_signal_event (pcm->vlib_main,
-                               product_core_start_adapters_node.index, 1, 0);
-  REPLY_MACRO2_ZERO (VL_API_PRODUCT_CORE_RULE_CONFIG_REPLY, ({
-    SAKAMOTO_DNS_CONFIG_COPY(rmp->dns, status->dns, htonl);
-    SAKAMOTO_DNS_CONFIG_COPY(rmp->active_dns, status->active_dns, htonl);
+
+  REPLY_MACRO2_ZERO (VL_API_PRODUCT_CORE_SKIMG2_CLEAR_REPLY, ({
     rmp->retval = htonl (rv);
     rmp->generation = clib_host_to_net_u64 (pcm->generation);
-    rmp->saved_revision = clib_host_to_net_u64 (status->saved_revision);
-    rmp->active_revision = clib_host_to_net_u64 (status->active_revision);
-    rmp->saved_rule_version = clib_host_to_net_u64 (status->saved_rule_version);
-    rmp->active_rule_version = clib_host_to_net_u64 (status->active_rule_version);
-    rmp->result = htonl (result);
-    rmp->save_error = htonl (status->save_error);
-    rmp->compile_error = htonl (status->compile_error);
-    rmp->rule.present = htonl (status->rule.present);
-    rmp->rule.uid = htonl (status->rule.uid);
-    rmp->rule.protocol = htonl (status->rule.protocol);
-    rmp->rule.direction = htonl (status->rule.direction);
-    rmp->rule.action = htonl (status->rule.action);
-    rmp->rule.source_port = htonl (status->rule.source_port);
-    rmp->rule.destination_port = htonl (status->rule.destination_port);
-    rmp->rule.reserved = htonl (status->rule.reserved);
-
-    memcpy (rmp->rule.source_address, status->rule.source_address, 4);
-    memcpy (rmp->rule.destination_address, status->rule.destination_address, 4);
-    rmp->count = htonl (status->count);
-    rmp->active_count = htonl (status->active_count);
-    rmp->error_index = htonl (status->error_index);
-    rmp->compiler_status = htonl (status->compiler_status);
-    for (unsigned i = 0; i < status->count; ++i)
-      {
-        rmp->rules[i].version = clib_host_to_net_u64 (status->rules[i].version);
-        rmp->rules[i].base_version = clib_host_to_net_u64 (status->rules[i].base_version);
-        rmp->rules[i].uid = htonl (status->rules[i].uid);
-        rmp->rules[i].network_context = htonl (status->rules[i].network_context);
-        rmp->rules[i].ifindex = htonl (status->rules[i].ifindex);
-        rmp->rules[i].priority = htonl (status->rules[i].priority);
-        rmp->rules[i].order = htonl (status->rules[i].order);
-        rmp->rules[i].family = htonl (status->rules[i].family);
-        rmp->rules[i].protocol = htonl (status->rules[i].protocol);
-        rmp->rules[i].direction = htonl (status->rules[i].direction);
-        rmp->rules[i].action = htonl (status->rules[i].action);
-        rmp->rules[i].source_prefix = htonl (status->rules[i].source_prefix);
-        rmp->rules[i].destination_prefix = htonl (status->rules[i].destination_prefix);
-        rmp->rules[i].source_port_first = htonl (status->rules[i].source_port_first);
-        rmp->rules[i].source_port_last = htonl (status->rules[i].source_port_last);
-        rmp->rules[i].destination_port_first = htonl (status->rules[i].destination_port_first);
-        rmp->rules[i].destination_port_last = htonl (status->rules[i].destination_port_last);
-        rmp->rules[i].reserved = htonl (status->rules[i].reserved);
-        rmp->rules[i].expression_length = htonl(status->rules[i].expression_length);
-        memcpy(rmp->rules[i].expression, status->rules[i].expression, 64);
-        memcpy (rmp->rules[i].source_address, status->rules[i].source_address, 16);
-        memcpy (rmp->rules[i].destination_address, status->rules[i].destination_address, 16);
-      }
-    rmp->graph.group_count = htonl (status->graph.group_count);
-    rmp->graph.edge_count = htonl (status->graph.edge_count);
-    rmp->graph.binding_count = htonl (status->graph.binding_count);
-    for (unsigned i = 0; i < status->graph.group_count && i < SAKAMOTO_RULE_CONFIG_MAX_GROUPS; ++i) {
-      rmp->graph.groups[i] = htonl (status->graph.groups[i]);
-    }
-    for (unsigned i = 0; i < status->graph.edge_count && i < SAKAMOTO_RULE_CONFIG_MAX_EDGES; ++i) {
-      rmp->graph.edges[i].group = htonl (status->graph.edges[i].group);
-      rmp->graph.edges[i].kind = htonl (status->graph.edges[i].kind);
-      rmp->graph.edges[i].target = htonl (status->graph.edges[i].target);
-    }
-    for (unsigned i = 0; i < status->graph.binding_count && i < SAKAMOTO_RULE_CONFIG_MAX_BINDINGS; ++i) {
-      rmp->graph.bindings[i].id = htonl (status->graph.bindings[i].id);
-      rmp->graph.bindings[i].uid = htonl (status->graph.bindings[i].uid);
-      rmp->graph.bindings[i].kind = htonl (status->graph.bindings[i].kind);
-      rmp->graph.bindings[i].target = htonl (status->graph.bindings[i].target);
-      rmp->graph.bindings[i].mode = htonl (status->graph.bindings[i].mode);
-    }
-    rmp->domains.list_count = htonl (status->domains.list_count);
-    memcpy (&rmp->metadata, &status->metadata, sizeof status->metadata);
-    rmp->domains.entry_count = htonl (status->domains.entry_count);
-    for (unsigned i = 0; i < status->domains.entry_count; ++i) {
-      rmp->domains.entries[i].list = htonl (status->domains.entries[i].list);
-      rmp->domains.entries[i].mode = htonl (status->domains.entries[i].mode);
-      rmp->domains.entries[i].length = htonl (status->domains.entries[i].length);
-      memcpy (rmp->domains.entries[i].name, status->domains.entries[i].name, SAKAMOTO_DOMAIN_NAME_BYTES);
-    }
-    for (unsigned i = 0; i < status->active_count; ++i)
-      rmp->active_versions[i] = clib_host_to_net_u64 (status->active_versions[i]);
-
+    rmp->epoch = clib_host_to_net_u64 (epoch);
   }));
-  free (scratch);
+}
+
+static void
+vl_api_product_core_dns_config_t_handler (
+  vl_api_product_core_dns_config_t *mp)
+{
+  product_core_main_t *pcm = &product_core_main;
+  vl_api_product_core_dns_config_reply_t *rmp;
+  if (!vl_api_client_index_to_registration (mp->client_index))
+    return;
+
+  u64 generation = clib_net_to_host_u64 (mp->generation);
+  u64 revision = clib_net_to_host_u64 (mp->revision);
+  u32 op = ntohl (mp->op);
+  sakamoto_product_dns_config_t req_dns;
+  clib_memset (&req_dns, 0, sizeof (req_dns));
+  SAKAMOTO_DNS_CONFIG_COPY (req_dns, mp->dns, ntohl);
+
+  int rv = 0;
+  u32 error_code = 0;
+  if (generation != pcm->generation)
+    {
+      rv = -5;
+      error_code = 1;
+    }
+  else if (op == SAKAMOTO_DNS_CONFIG_OP_QUERY)
+    error_code = 0;
+  else if (op == SAKAMOTO_DNS_CONFIG_OP_APPLY)
+    {
+      u64 active_rev = 0;
+      product_packet_result_t pr = product_packet_graph_publish_dns_config (
+        generation, revision, &req_dns, &active_rev);
+      if (pr != PRODUCT_PACKET_OK)
+        {
+          rv = -1;
+          error_code = (u32) pr;
+        }
+      else
+        {
+          product_core_boot_dns_failed = 0;
+          if (product_core_waiting_for_policy && !product_core_boot_skimg2_failed)
+            vlib_process_signal_event (
+              pcm->vlib_main, product_core_start_adapters_node.index, 1, 0);
+        }
+    }
+  else
+    {
+      rv = -1;
+      error_code = 2;
+    }
+
+  sakamoto_product_dns_config_t active_dns;
+  u64 active_revision = 0;
+  clib_memset (&active_dns, 0, sizeof (active_dns));
+  product_packet_graph_dns_config_snapshot (&active_dns, &active_revision, NULL);
+
+  REPLY_MACRO2_ZERO (VL_API_PRODUCT_CORE_DNS_CONFIG_REPLY, ({
+    rmp->retval = htonl (rv);
+    rmp->error_code = htonl (error_code);
+    rmp->generation = clib_host_to_net_u64 (pcm->generation);
+    rmp->active_revision = clib_host_to_net_u64 (active_revision);
+    SAKAMOTO_DNS_CONFIG_COPY (rmp->dns, active_dns, htonl);
+  }));
 }
 
 static void
@@ -1038,7 +1036,6 @@ product_core_init (vlib_main_t *vm)
   product_core_main_t *pcm = &product_core_main;
   pcm->vlib_main = vm;
   pcm->generation = product_core_generation ();
-  product_source_config = product_rule_config_open (getenv ("SAKAMOTO_RULE_CONFIG_PATH"));
   pcm->msg_id_base = setup_message_id_table ();
   if (pcm->msg_id_base == UINT16_MAX)
     {
@@ -1046,15 +1043,34 @@ product_core_init (vlib_main_t *vm)
       return clib_error_return (0,
                                 "product core API message ID table unavailable");
     }
-  /* RuleConfiguration publishes immutable banks without accessing worker
-   * FlowEntry pools. Other handlers retain their existing barriers. */
+  /* SKIMG2 publish/clear and DNS config manage their own worker barrier only
+   * when resource scope reconciliation requires it. */
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
-    pcm->msg_id_base + VL_API_PRODUCT_CORE_RULE_CONFIG, 1);
+    pcm->msg_id_base + VL_API_PRODUCT_CORE_SKIMG2_PUBLISH, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+    pcm->msg_id_base + VL_API_PRODUCT_CORE_SKIMG2_CLEAR, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+    pcm->msg_id_base + VL_API_PRODUCT_CORE_DNS_CONFIG, 1);
+  if (product_packet_graph_skimg2_boot_load (vm) == 0)
+    {
+      product_packet_graph_skimg2_info_t boot_info;
+      product_packet_graph_skimg2_status (&boot_info);
+      if (boot_info.active)
+        product_core_sync_skimg2_status_cache (pcm, &boot_info);
+    }
+  else
+    {
+      product_core_boot_skimg2_failed = 1;
+    }
+  if (product_packet_graph_dns_boot_load (vm) != 0)
+    product_core_boot_dns_failed = 1;
   pcm->core_ready = 1;
   return 0;
 }
 
-VLIB_INIT_FUNCTION (product_core_init);
+VLIB_INIT_FUNCTION (product_core_init) = {
+  .runs_after = VLIB_INITS ("product_packet_graph_init"),
+};
 
 /* Worker clones initially contain the main epoll fd. Wait until worker init
  * has created each worker's own file-poll state before assigning an fd. */
@@ -1075,13 +1091,14 @@ product_rule_budget_cli (vlib_main_t *vm, unformat_input_t *input,
                          vlib_cli_command_t *command)
 {
   (void) input; (void) command;
-  sakamoto_product_rule_config_status_t status = {0};
-  if (product_source_config) product_rule_config_query (product_source_config, &status);
-  vlib_cli_output (vm, "rule.budget saved=%llu active=%llu compile_error=%u compiler_status=%u peak_bytes=%u limit_bytes=%u source_rules_limit=%u effective_rules_limit=%u expression_bytes_limit=%u expression_depth_limit=%u",
-    (unsigned long long) status.saved_revision, (unsigned long long) status.active_revision,
-    status.compile_error, status.compiler_status, product_rule_config_compile_peak_bytes (),
-    PRODUCT_RULE_CONFIG_COMPILE_MEMORY_LIMIT, SAKAMOTO_RULE_CONFIG_MAX_RULES,
-    PRODUCT_L4_POLICY_MAX_RULES, PRODUCT_STATIC_EXPRESSION_BYTES, PRODUCT_STATIC_EXPRESSION_DEPTH);
+  product_packet_graph_skimg2_info_t info;
+  product_packet_graph_skimg2_status (&info);
+  vlib_cli_output (vm,
+    "rule.budget engine=skimg2 active=%llu mapped_bytes=%llu limit_bytes=%llu rules=%u domains=%u scopes=%u",
+    (unsigned long long) info.active_revision,
+    (unsigned long long) info.mapped_bytes,
+    (unsigned long long) PRODUCT_SKIMG2_DEFAULT_MAX_BYTES,
+    info.rule_count, info.domain_count, info.scope_count);
   return 0;
 }
 VLIB_CLI_COMMAND (product_rule_budget_command, static) = {
@@ -1137,13 +1154,7 @@ product_core_start_adapters (vlib_main_t *vm, vlib_node_runtime_t *node,
         ? product_root_nfqueue_adapter_start (vm, pcm->generation)
         : product_vpn_tun_start (vm, pcm->generation);
       vlib_worker_thread_barrier_release (vm);
-      sakamoto_product_rule_config_status_t config = {0};
-      if (product_source_config)
-        product_rule_config_query (product_source_config, &config);
-      /* Only a source failure is an online repair wait. Adapter/control
-       * failures keep their existing bounded supervisor recovery. */
-      if (started || config.active_revision
-          || (!config.compile_error && !config.save_error))
+      if (started || (!product_core_boot_skimg2_failed && !product_core_boot_dns_failed))
         break;
       product_core_waiting_for_policy = 1;
       vlib_process_wait_for_event (vm);

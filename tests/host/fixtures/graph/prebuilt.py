@@ -6,12 +6,11 @@ import re
 
 ROOT = Path(__file__).resolve().parents[4]
 DNS_LIBRARIES = (
-    "libsakamoto_product_dns.a", "libsakamoto_product_l4_policy.a",
-    "libsakamoto_product_domains.a", "third_party/cares/libsakamoto_dns_wire.a",
+    "libsakamoto_product_dns.a", "third_party/cares/libsakamoto_dns_wire.a",
 )
 HTTP_LIBRARIES = (
-    "libsakamoto_product_flow_entry.a", *DNS_LIBRARIES[1:3], DNS_LIBRARIES[0],
-    DNS_LIBRARIES[3], "svi-ffi/libsvi_ffi.a",
+    "libsakamoto_product_flow_entry.a", DNS_LIBRARIES[0],
+    DNS_LIBRARIES[1], "svi-ffi/libsvi_ffi.a",
     "third_party/mbedtls/libsakamoto_quic_crypto.a",
 )
 
@@ -98,8 +97,8 @@ def require_current(output, inputs, *, generated_in=None):
 def linked_fixture(name, libraries, expected=DNS_LIBRARIES, extra=()):
     if libraries and len(libraries) != len(expected):
         raise SystemExit(f"Expected {len(expected)} Host libraries in link order")
-    # S319 can select a non-default Host tree through the policy archive.
-    build = Path(libraries[1]).resolve().parent if libraries else ROOT / "build-output/host-tests"
+    # S319 can select a non-default Host tree through the primary archive.
+    build = Path(libraries[0]).resolve().parent if libraries else ROOT / "build-output/host-tests"
     directory = fixtures_dir(build)
     binary = executable(name, directory)
     build = directory.parent

@@ -55,7 +55,7 @@
 | 布局与操作 | 产品对象、文案语义、设计语言、规则和诊断结果 | 触控、窄屏、逐级详情和适合手机的操作密度 | 可变窗口、鼠标键盘、列表与详情并排、规则或诊断结果比较；具体布局待原型验证 |
 | 地图、预演和 debug | 用户目标、输入/结果语义与产品数据接口 | 在小屏下组织地图与列表、预演条件和结果 | 利用较宽空间并排关联地图/列表、规则/结果，不能仅放大手机画面 |
 
-Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_NETWORK_SNAPSHOT.md)、[Root NFQUEUE UID 读取](../../src/product/vpp/product_root_nfqueue_adapter.c)、[当前 Flow 查询字段](../../src/product/include/sakamoto_product_flow_query.h)、[规则身份字段](../../src/product/include/sakamoto_product_rule_config.h)。Linux 程序身份的具体方案尚未选择，本记录不据此新增第二套规则模型。
+Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_NETWORK_SNAPSHOT.md)、[Root NFQUEUE UID 读取](../../src/product/vpp/product_root_nfqueue_adapter.c)、[当前 Flow 查询字段](../../src/product/include/sakamoto_product_flow_query.h)、[SKIMG002 与控制面权威策略](../adr/0011-control-rust-canonical-policy-authority-and-skimg2-cutover.md)。Linux 程序身份的具体方案尚未选择，本记录不据此新增第二套规则模型。
 
 ## 2. 产品功能总图
 
@@ -107,7 +107,7 @@ Linux 平台事实依据：[S235 网络快照](../testing/2026-09-13_S235_LINUX_
 
 ### C. 规则与复用
 
-主要依据：[当前配置 ABI](../../src/product/include/sakamoto_product_rule_config.h)、[T02](../interfaces/T02_RULE_CONFIGURATION.md)、[T04](../interfaces/T04_RULE_GROUPS.md)、[T06](../interfaces/T06_STATIC_EXPRESSIONS.md)、[T07](../interfaces/T07_CT_EXPRESSIONS.md)、[统一规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)。
+主要依据：[ADR-0011 控制面权威策略与 SKIMG002](../adr/0011-control-rust-canonical-policy-authority-and-skimg2-cutover.md)、[T02](../interfaces/T02_RULE_CONFIGURATION.md)、[T04](../interfaces/T04_RULE_GROUPS.md)、[T06](../interfaces/T06_STATIC_EXPRESSIONS.md)、[T07](../interfaces/T07_CT_EXPRESSIONS.md)、[统一规则规格](../archived/specs/UNIFIED_RULE_ENGINE_SPEC.md)。
 
 | 编号 | 用户功能 | 当前能力与界面接入 | 旧原型对应 | 设计所需处理 |
 | --- | --- | --- | --- | --- |

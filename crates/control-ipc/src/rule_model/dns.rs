@@ -47,24 +47,25 @@ impl DnsTransport {
 }
 
 /// Parsed DNS upstream endpoint specification (UDP / TCP / DoT / DoH).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DnsEndpointSpec {
     pub transport: DnsTransport,
     pub family: IpFamily,
     pub port: u16,
     pub address: [u8; 16],
     /// Wire identity payload (for DoH: `<host>\0<path>`, <= 255 bytes).
+    #[serde(default)]
     pub identity: Vec<u8>,
 }
 
 /// Parsed DNS route candidate ordering (`1..=DNS_MAX_ENDPOINTS`).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DnsRouteSpec {
     pub candidates: Vec<u32>,
 }
 
 /// Parsed DNS domain routing exception (`match_mode`, `target`, `route`, `name`).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DnsExceptionSpec {
     pub mode: DomainMatchMode,
     pub target: u32,
@@ -74,7 +75,8 @@ pub struct DnsExceptionSpec {
 
 /// Parsed DNS upstream/routing specification (`off`, simple `udp <ip> [port]`,
 /// or multi-upstream `upstream`/`route`/`exception` program).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DnsConfigSpec {
     Off,
     SimpleUdp {

@@ -2,7 +2,6 @@
 
 cmake_minimum_required(VERSION 3.18)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE.tcp" DESTINATION share/licenses/sakamoto)
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/rax/LICENSE" DESTINATION share/licenses/sakamoto RENAME rax-LICENSE)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/cares/upstream/LICENSE.md"
   DESTINATION share/licenses/sakamoto RENAME c-ares-LICENSE)
 project(sakamoto_product_core_plugin LANGUAGES C)
@@ -285,14 +284,11 @@ include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ProductSources.cmake")
 set(product_plugin_units
     ${PRODUCT_PACKET_SOURCES}
     ${PRODUCT_CT_SOURCES}
-    ${PRODUCT_POLICY_SOURCES}
-    ${PRODUCT_DOMAIN_SOURCES}
     ${PRODUCT_RECOGNITION_SOURCES}
     ${PRODUCT_DNS_CORE_SOURCES}
     ${PRODUCT_GRAPH_SOURCES}
     ${PRODUCT_VPP_SVI_SOURCES}
     ${PRODUCT_FLOW_RUNTIME_SOURCES}
-    ${PRODUCT_CONFIG_RUNTIME_SOURCES}
     ${PRODUCT_DNS_RUNTIME_SOURCES}
     ${PRODUCT_OBSERVATION_RUNTIME_SOURCES}
     ${PRODUCT_TOPOLOGY_SOURCES}
@@ -303,7 +299,6 @@ set(product_plugin_units
     ${PRODUCT_LPI_SOURCES}
     ${PRODUCT_RESOLVER_SOURCES}
     ${PRODUCT_MEMORY_SOURCES}
-    ${PRODUCT_STORAGE_SOURCES}
     ${PRODUCT_BRIDGE_SOURCES}
     ${PRODUCT_TRANSPORT_SOURCE}
     ${PRODUCT_VPP_SOURCES})
@@ -323,7 +318,6 @@ if(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
 else()
   # Textual inputs are audited, never promoted to translation units.
   file(GLOB_RECURSE product_plugin_includes CONFIGURE_DEPENDS "${PRODUCT_ROOT}/*.inc")
-  list(APPEND product_plugin_includes "${PRODUCT_ROOT}/../../third_party/rax/rax.c")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${product_plugin_units} ${product_plugin_includes})
   foreach(source IN LISTS product_plugin_units product_plugin_includes)
@@ -402,7 +396,6 @@ if(ANDROID AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_BUILD_TYPE STREQUA
 endif()
 target_compile_definitions(product_core_plugin PRIVATE
   SAKAMOTO_PRODUCT_VPP_REVISION="${SAKAMOTO_PRODUCT_VPP_REVISION}"
-  PRODUCT_DOMAINS_VPP_HEAP=1
 )
 if(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
   target_compile_definitions(product_core_plugin PRIVATE

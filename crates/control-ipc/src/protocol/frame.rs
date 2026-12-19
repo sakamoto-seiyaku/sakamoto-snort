@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 
 /// Bytes before the terminating LF, on both requests and responses.
-pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Sized to carry >= 10,000-domain rule documents cleanly over UDS.
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RequestFrame {

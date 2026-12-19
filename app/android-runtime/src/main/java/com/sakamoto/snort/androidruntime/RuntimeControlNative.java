@@ -139,6 +139,10 @@ public final class RuntimeControlNative {
         if (LOADED && server != 0L) nativeControlDetachSession(server);
     }
 
+    static String[] controlPolicyBootPaths(long server) {
+        return LOADED && server != 0L ? nativeControlPolicyBootPaths(server) : null;
+    }
+
     static void stopControl(long server) {
         if (server != 0L) nativeControlShutdown(server);
     }
@@ -154,6 +158,7 @@ public final class RuntimeControlNative {
     private static native int nativeControlAttachSession(long server, long handle, long generation,
             String observationStore);
     private static native void nativeControlDetachSession(long server);
+    private static native String[] nativeControlPolicyBootPaths(long server);
     private static native void nativeControlShutdown(long server);
     private static native byte[] nativeControlStatus(long handle, long generation,
             String profile, String state, long statusGeneration,

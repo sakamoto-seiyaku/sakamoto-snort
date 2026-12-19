@@ -66,18 +66,6 @@ target_compile_definitions(sakamoto_product_host_fixture_abi PRIVATE SAKAMOTO_PR
 set_target_properties(sakamoto_product_host_fixture_abi PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(sakamoto_product_host_fixture_abi PUBLIC pthread)
 
-add_executable(sakamoto-product-l4-policy-test
-  tests/host/product_l4_policy_test.c
-)
-target_include_directories(sakamoto-product-l4-policy-test PRIVATE
-  ${PRODUCT_INCLUDE_DIRS}
-)
-target_compile_features(sakamoto-product-l4-policy-test PRIVATE c_std_11)
-target_compile_options(sakamoto-product-l4-policy-test PRIVATE
-  -Wall -Wextra -Werror -pedantic)
-target_link_libraries(sakamoto-product-l4-policy-test PRIVATE
-  sakamoto_product_l4_policy)
-
 add_executable(sakamoto-product-runtime-topology-test
   tests/host/product_runtime_topology_test.c
   ${PRODUCT_TOPOLOGY_SOURCES} ${PRODUCT_TOPOLOGY_ENV_SOURCE})
@@ -217,52 +205,41 @@ add_test(NAME sakamoto-product-dns-dispatch-qualification-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_dns_dispatch_qualification_test.py")
 add_test(NAME sakamoto-product-root-dns-adapter-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire>)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire>)
 add_test(NAME sakamoto-product-dns-cache-adapter-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case cache)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case cache)
 add_test(NAME sakamoto-product-root-dns-tcp-adapter-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case tcp-proxy)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case tcp-proxy)
 add_test(NAME sakamoto-product-root-dns-tcp-unknown-caller-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case tcp-unknown)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case tcp-unknown)
 add_test(NAME sakamoto-product-vpn-dns-authority-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case vpn-authority)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case vpn-authority)
 foreach(vpn_tcp_case off view)
   add_test(NAME "sakamoto-product-vpn-dns-tcp-${vpn_tcp_case}-test"
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-      $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-      $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case "vpn-tcp-${vpn_tcp_case}")
+      $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case "vpn-tcp-${vpn_tcp_case}")
 endforeach()
 add_test(NAME sakamoto-product-dns-idle-readiness-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case idle-health)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case idle-health)
 add_test(NAME sakamoto-product-vpn-dns-return-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case vpn-return)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case vpn-return)
 add_test(NAME sakamoto-product-root-dns-generation-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case generation)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case generation)
 foreach(dns_transition_case crossover reverse-crossover)
   add_test(NAME "sakamoto-product-root-dns-${dns_transition_case}-test"
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_root_dns_adapter_test.py"
-      $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-      $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire> --case "${dns_transition_case}")
+      $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire> --case "${dns_transition_case}")
 endforeach()
 add_test(NAME sakamoto-product-dns-tcp-graph-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_dns_tcp_graph_test.py"
-    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains> $<TARGET_FILE:sakamoto_dns_wire>)
+    $<TARGET_FILE:sakamoto_product_dns> $<TARGET_FILE:sakamoto_dns_wire>)
 add_test(NAME sakamoto-product-dns-graph-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_dns_graph_test.py")
 add_test(NAME sakamoto-product-vpn-uid-dns-test
@@ -297,8 +274,7 @@ if(SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT)
     C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   target_compile_options(sakamoto-v3-datapath-bench PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(sakamoto-v3-datapath-bench PRIVATE
-    sakamoto_product_flow_entry sakamoto_product_dns
-    sakamoto_product_l4_policy sakamoto_product_domains)
+    sakamoto_product_flow_entry sakamoto_product_dns sakamoto_product_policy_types)
 endif()
 
 add_executable(sakamoto-product-flow-entry-test
@@ -353,6 +329,15 @@ target_include_directories(sakamoto-product-vpn-pending-slots-test PRIVATE src/p
 target_compile_features(sakamoto-product-vpn-pending-slots-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-vpn-pending-slots-test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME sakamoto-product-vpn-pending-slots-test COMMAND sakamoto-product-vpn-pending-slots-test)
+add_library(sakamoto_product_skimg2 STATIC
+  src/product/vpp/product_platform_caps.c
+  src/product/vpp/product_isa_crc32c.c
+  src/product/vpp/product_skimg2.c
+  src/product/vpp/product_resource_scope.c)
+target_include_directories(sakamoto_product_skimg2 PUBLIC src/product/vpp)
+target_compile_features(sakamoto_product_skimg2 PUBLIC c_std_11)
+target_compile_options(sakamoto_product_skimg2 PRIVATE -Wall -Wextra -Werror)
+
 add_executable(sakamoto-product-skimg2-test
   tests/host/product_skimg2_test.c
   src/product/vpp/product_platform_caps.c
@@ -378,48 +363,24 @@ target_include_directories(sakamoto-product-vpn-tun-write-test PRIVATE ${PRODUCT
 target_compile_features(sakamoto-product-vpn-tun-write-test PRIVATE c_std_11)
 target_compile_options(sakamoto-product-vpn-tun-write-test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME sakamoto-product-vpn-tun-write-test COMMAND sakamoto-product-vpn-tun-write-test)
-add_executable(sakamoto-product-domains-test tests/host/product_domains_test.c)
-target_link_libraries(sakamoto-product-domains-test PRIVATE sakamoto_product_domains)
-target_link_options(sakamoto-product-domains-test PRIVATE -Wl,--wrap=product_domains_memory_alloc -Wl,--wrap=product_domains_memory_free)
-target_compile_options(sakamoto-product-domains-test PRIVATE -Wall -Wextra -Werror -pedantic)
-add_test(NAME sakamoto-product-domains-test COMMAND sakamoto-product-domains-test)
 add_executable(sakamoto-product-flow-quic-test tests/host/product_flow_quic_test.c)
 target_link_libraries(sakamoto-product-flow-quic-test PRIVATE
-  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_l4_policy sakamoto_product_domains)
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types)
 target_compile_options(sakamoto-product-flow-quic-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-flow-quic-test COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/quic_initial_vectors.py" $<TARGET_FILE:sakamoto-product-flow-quic-test>)
 add_test(NAME sakamoto-product-quic-assembly-test COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/quic_crypto_sequences.py" $<TARGET_FILE:sakamoto-product-flow-quic-test>)
-add_executable(sakamoto-product-policy-cache-test tests/host/product_policy_cache_test.c)
-target_link_libraries(sakamoto-product-policy-cache-test PRIVATE
-  sakamoto_product_packet sakamoto_product_l4_policy sakamoto_product_flow_entry)
-target_compile_options(sakamoto-product-policy-cache-test PRIVATE -Wall -Wextra -Werror -pedantic)
-add_test(NAME sakamoto-product-policy-cache-test COMMAND sakamoto-product-policy-cache-test)
 add_executable(sakamoto-product-ct-policy-test
   tests/host/product_ct_policy_test.c)
 target_link_libraries(sakamoto-product-ct-policy-test PRIVATE
-  sakamoto_product_packet sakamoto_product_l4_policy sakamoto_product_flow_entry)
+  sakamoto_product_packet sakamoto_product_policy_types sakamoto_product_flow_entry)
 target_compile_options(sakamoto-product-ct-policy-test PRIVATE -Wall -Wextra -Werror -pedantic)
 add_test(NAME sakamoto-product-ct-policy-test COMMAND sakamoto-product-ct-policy-test)
-add_test(NAME sakamoto-product-static-reference-test
-  COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_static_reference_test.py")
 add_test(NAME sakamoto-vpn-packet-profile-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/vpn_packet_profile_test.py")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build-output/pinned-vpp-clean/src/vlib/buffer.c")
   add_test(NAME sakamoto-vpp-virtual-buffer-test
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/vpp_virtual_buffer_test.py")
 endif()
-add_executable(sakamoto-product-rule-config-test
-  tests/host/product_rule_config_test.c
-  ${PRODUCT_CONFIG_RUNTIME_SOURCES} ${PRODUCT_STORAGE_SOURCES}
-  ${PRODUCT_POLICY_SOURCES})
-target_include_directories(sakamoto-product-rule-config-test PRIVATE
-  ${PRODUCT_INCLUDE_DIRS})
-target_compile_features(sakamoto-product-rule-config-test PRIVATE c_std_11)
-target_compile_options(sakamoto-product-rule-config-test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(sakamoto-product-rule-config-test PRIVATE sakamoto_product_domains)
-target_link_options(sakamoto-product-rule-config-test PRIVATE -Wl,--wrap=getrandom -Wl,--wrap=fsync -Wl,--wrap=malloc -Wl,--wrap=calloc
-  -Wl,--wrap=product_domains_memory_alloc -Wl,--wrap=product_domains_memory_free)
-add_test(NAME sakamoto-product-rule-config-test COMMAND sakamoto-product-rule-config-test)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(sakamoto-product-linux-network-test tests/host/product_linux_network_test.c)
   target_include_directories(sakamoto-product-linux-network-test PRIVATE "${PRODUCT_PUBLIC_INCLUDE_DIR}")
@@ -520,8 +481,6 @@ add_test(NAME sakamoto-product-flow-tcp-test COMMAND sakamoto-product-flow-tcp-t
 add_test(NAME sakamoto-product-flow-udp-test COMMAND sakamoto-product-flow-udp-test)
 add_test(NAME sakamoto-product-host-fixture-abi-test
   COMMAND sakamoto-product-host-fixture-abi-test)
-add_test(NAME sakamoto-product-l4-policy-test
-  COMMAND sakamoto-product-l4-policy-test)
 add_test(NAME sakamoto-product-flow-entry-test
   COMMAND sakamoto-product-flow-entry-test)
 add_test(NAME sakamoto-product-flow-entry-contract
@@ -532,9 +491,6 @@ add_test(NAME sakamoto-s209-policy-snapshot-contract
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/s209-policy-snapshot-contract.py")
 add_test(NAME sakamoto-s210-capacity-bypass-contract
   COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/s210-capacity-bypass-contract.sh")
-add_test(NAME sakamoto-product-l4-policy-contract
-  COMMAND bash
-          "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_l4_policy_contract.sh")
 add_test(NAME sakamoto-product-vpp-contract
   COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_vpp_contract.sh")
 add_test(NAME sakamoto-product-external-graph-ownership-contract
@@ -687,27 +643,25 @@ message(STATUS "VPP-native C Product: standalone Host tests here; see docs/curre
 add_executable(sakamoto-product-flow-lpi-test tests/host/product_flow_lpi_test.c)
 target_compile_options(sakamoto-product-flow-lpi-test PRIVATE -Wall -Wextra -Werror -pedantic)
 target_link_libraries(sakamoto-product-flow-lpi-test PRIVATE
-  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_l4_policy)
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types)
 add_test(NAME sakamoto-product-flow-lpi-test COMMAND sakamoto-product-flow-lpi-test)
 add_test(NAME sakamoto-product-protocol-catalog-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/catalog/application_protocol_catalog_contract_test.py")
 
 add_executable(sakamoto-product-flow-sni-test tests/host/product_flow_sni_test.c)
-target_compile_options(sakamoto-product-flow-sni-test PRIVATE -Wall -Wextra -Werror -pedantic)
+target_compile_options(sakamoto-product-flow-sni-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(sakamoto-product-flow-sni-test PRIVATE
-  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_l4_policy sakamoto_product_domains)
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types sakamoto_product_skimg2)
 add_test(NAME sakamoto-product-flow-sni-test COMMAND sakamoto-product-flow-sni-test)
 add_executable(sakamoto-product-flow-http-test tests/host/product_flow_http_test.c)
 target_compile_options(sakamoto-product-flow-http-test PRIVATE -Wall -Wextra -Werror -pedantic)
 target_link_libraries(sakamoto-product-flow-http-test PRIVATE
-  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_l4_policy sakamoto_product_domains)
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types)
 add_test(NAME sakamoto-product-flow-http-test COMMAND sakamoto-product-flow-http-test)
 add_test(NAME sakamoto-product-http-policy-integration-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_http_policy_integration_test.py"
     --batch=$<BOOL:${SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT}>
     $<TARGET_FILE:sakamoto_product_flow_entry>
-    $<TARGET_FILE:sakamoto_product_l4_policy>
-    $<TARGET_FILE:sakamoto_product_domains>
     $<TARGET_FILE:sakamoto_product_dns>
     $<TARGET_FILE:sakamoto_dns_wire>
     $<TARGET_FILE:sakamoto_svi_ffi>
@@ -716,17 +670,13 @@ add_test(NAME sakamoto-product-http-policy-integration-test
 add_executable(sakamoto-product-flow-dtls-test tests/host/product_flow_dtls_test.c)
 target_compile_options(sakamoto-product-flow-dtls-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(sakamoto-product-flow-dtls-test PRIVATE
-  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_l4_policy sakamoto_product_domains)
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types sakamoto_product_skimg2)
 add_test(NAME sakamoto-product-flow-dtls-test COMMAND sakamoto-product-flow-dtls-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixtures")
-add_executable(sakamoto-product-policy-http-target-test tests/host/product_policy_http_target_test.c)
-target_compile_options(sakamoto-product-policy-http-target-test PRIVATE -Wall -Wextra -Werror -pedantic)
-target_link_libraries(sakamoto-product-policy-http-target-test PRIVATE sakamoto_product_l4_policy)
-add_test(NAME sakamoto-product-policy-http-target-test COMMAND sakamoto-product-policy-http-target-test)
 
 foreach(case IN ITEMS flow-tcp flow-udp flow-expiry)
   target_include_directories(sakamoto-product-${case}-test PRIVATE "${PRODUCT_ROOT}/core/ct")
 endforeach()
-foreach(case IN ITEMS flow-dtls flow-lpi flow-quic flow-sni policy-http-target)
+foreach(case IN ITEMS flow-dtls flow-lpi flow-quic flow-sni)
   target_include_directories(sakamoto-product-${case}-test PRIVATE "${PRODUCT_ROOT}/core/recognition")
 endforeach()
 

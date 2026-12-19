@@ -16,7 +16,7 @@ static void tls_view_tick(void)
 static void tls_view_replacement(void)
 {
  const char *port=getenv("SAKAMOTO_TEST_DOT_PORT");assert(port);
- assert(!product_l4_policy_compile(&bank.view,NULL,0));
+ fixture_skimg2.policy.count=0;
  tls_view_tick();initialize(322,4);
  for(unsigned cycle=0;cycle<12;++cycle) {
   bank.dns=(product_dns_proxy_route_t){.enabled=1,.family=4,.port=atoi(port),

@@ -162,7 +162,7 @@ assert ('#ifdef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n'
         'extern vlib_node_registration_t product_packet_test_ingress_node;\n'
         + fragment_include + '\n#endif') in graph
 assert 'VLIB_INIT_FUNCTION (product_packet_fragment_graph_init)' in fragment
-definitions = ('product_ipv4_fixture (', 'product_packet_graph_policy_fixture_cli (',
+definitions = ('product_ipv4_fixture (',
                'product_packet_graph_disable_cli (')
 for definition in definitions:
     assert '\n' + definition in fixtures, 'missing Host definition: ' + definition
@@ -182,7 +182,6 @@ units = re.search(r'\bset\(product_plugin_units\s+([^)]*)\)', cmake).group(1)
 closure = {path for group in shlex.split(units, comments=True) for path in groups[group]}
 assert Path(sys.argv[1]) in closure and all(path.suffix == '.c' for path in closure)
 closure.update(product.rglob('*.inc'))
-closure.add(product.parents[1] / 'third_party/rax/rax.c')
 for path in sorted(closure):
     text = path.read_text()
     for marker in ('s174-valid-dual-stack-v1', 'product packet-graph run-fixture', *definitions):

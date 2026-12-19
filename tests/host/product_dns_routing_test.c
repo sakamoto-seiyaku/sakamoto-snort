@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns_proxy.h"
+#include "product_dns_test_policy.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,8 +52,8 @@ static void observe(void *opaque,const product_dns_proxy_event_t *event)
 
 static void primary_timeout_selects_backup(void)
 {
-  static product_l4_policy_view_t policy;
-  assert(!product_l4_policy_compile(&policy,NULL,0));
+  static product_dns_test_policy_t policy;
+  memset(&policy,0,sizeof(policy));
   product_dns_proxy_route_t route={.enabled=1,.family=4,.port=15353,.address={192,0,2,53},
     .endpoint_count=2,.route_count=1,
     .endpoints={{.transport=1,.family=4,.port=15353,.address={192,0,2,53},.identity="primary.test"},
@@ -62,7 +63,8 @@ static void primary_timeout_selects_backup(void)
     .context={.packet={.family=4,.protocol=17,.ports_available=1,.direction=3,.direction_known=1,
       .source_port=40001,.destination_port=53,.destination_address={1,1,1,1}}},
     .identity={.generation=321,.network_revision=5,.now_us=100,.profile=1}};
-  snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.view=&policy,
+  snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.policy_ctx=&policy,
+    .eval=product_dns_test_policy_eval,
     .identity={321,1,1,0},.network_revision=5,.route_revision=7};
   product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply,.acquire=acquire};
   product_dns_proxy_t *proxy=product_dns_proxy_open(321,&route,&callbacks,NULL);
@@ -81,8 +83,8 @@ static void primary_timeout_selects_backup(void)
 
 static product_dns_proxy_t *configured_proxy(unsigned candidates)
 {
-  static product_l4_policy_view_t policy;
-  assert(!product_l4_policy_compile(&policy,NULL,0));
+  static product_dns_test_policy_t policy;
+  memset(&policy,0,sizeof(policy));
   sends=replies=observation_count=0;memset(&final,0,sizeof(final));
   product_dns_proxy_route_t route={.enabled=1,.family=4,.port=15353,.address={192,0,2,53},
     .endpoint_count=candidates,.route_count=1,.routes={{.count=candidates}}};
@@ -96,7 +98,8 @@ static product_dns_proxy_t *configured_proxy(unsigned candidates)
     .context={.packet={.family=4,.protocol=17,.ports_available=1,.direction=3,.direction_known=1,
       .source_port=40001,.destination_port=53,.destination_address={1,1,1,1}}},
     .identity={.generation=321,.network_revision=5,.now_us=100,.profile=1}};
-  snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.view=&policy,
+  snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.policy_ctx=&policy,
+    .eval=product_dns_test_policy_eval,
     .identity={321,1,1,0},.network_revision=5,.route_revision=7};
   product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply,.acquire=acquire,.observe=observe};
   product_dns_proxy_t *proxy=product_dns_proxy_open(321,&route,&callbacks,NULL);

@@ -7,7 +7,7 @@ use super::{
 pub const PRESET_PACK_SOURCE: &str = "sakamoto-standard-v1";
 
 /// Curated low-false-positive standard privacy/ad/telemetry preset pack (`sakamoto-standard-v1`).
-/// Strictly bounded well within VPP's 256-rule and 256-domain-entry caps.
+/// Strictly bounded well within canonical `MAX_RULES` and `MAX_DOMAIN_ENTRIES` limits.
 pub fn standard_preset_pack() -> RuleDocument {
     let ad_domains = vec![
         "descendants doubleclick.net",
@@ -36,20 +36,20 @@ pub fn standard_preset_pack() -> RuleDocument {
     RuleDocument {
         format: CONFIG_FORMAT_V1.to_string(),
         rules: vec![
-            RuleEntry {
-                name: "标准拦截：常见广告域名".to_string(),
-                source: PRESET_PACK_SOURCE.to_string(),
-                definition: format!(
+            RuleEntry::new(
+                "标准拦截：常见广告域名",
+                PRESET_PACK_SOURCE,
+                format!(
                     "0 0 {UID_ANY} {NETWORK_ANY} {IFINDEX_ANY} 50 0 {PROTOCOL_ANY} {DIRECTION_OUTPUT} {ACTION_DROP} * * 0 65535 0 65535 1100"
                 ),
-            },
-            RuleEntry {
-                name: "标准拦截：遥测与追踪域名".to_string(),
-                source: PRESET_PACK_SOURCE.to_string(),
-                definition: format!(
+            ),
+            RuleEntry::new(
+                "标准拦截：遥测与追踪域名",
+                PRESET_PACK_SOURCE,
+                format!(
                     "0 0 {UID_ANY} {NETWORK_ANY} {IFINDEX_ANY} 51 1 {PROTOCOL_ANY} {DIRECTION_OUTPUT} {ACTION_DROP} * * 0 65535 0 65535 1101"
                 ),
-            },
+            ),
         ],
         groups: Vec::new(),
         edges: Vec::new(),
@@ -68,14 +68,16 @@ pub fn standard_preset_pack() -> RuleDocument {
                 entries: tracker_domains.into_iter().map(String::from).collect(),
             },
         ],
+        ip_lists: None,
+        scopes: None,
     }
 }
 
 /// Safely merge `sakamoto-standard-v1` into an existing VPP configuration:
 /// - Preserves ALL existing user rules and domain lists.
 /// - Updates/deduplicates existing `sakamoto-standard-v1` lists and rules cleanly.
-/// - Re-indexes preset rule domain-list references (`11XX`) to match their final list indices.
-/// - Rejects with an explicit reason if the merged result exceeds VPP's 256-rule / 64-list / 256-domain-entry limits.
+/// - Re-indexes preset rule domain-list references (`11XX` / `12XXXX`) to match their final list indices.
+/// - Rejects with an explicit reason if the merged result exceeds `MAX_RULES` / `MAX_LISTS` / `MAX_DOMAIN_ENTRIES`.
 pub fn merge_standard_preset(
     existing: &RuleDocument,
 ) -> Result<(RuleDocument, usize, usize), String> {
@@ -123,7 +125,10 @@ pub fn merge_standard_preset(
             let mapped = *list_index_map
                 .get(orig_list_idx)
                 .ok_or_else(|| "标准规则包域名列表索引映射失败".to_string())?;
-            fields.expression_hex = Some(format!("11{mapped:02x}"));
+            fields.expression_hex = Some(
+                DirectRuleFields::encode_domain_list_expr(mapped)
+                    .ok_or_else(|| format!("标准规则包域名列表索引 {mapped} 超出编码上限"))?,
+            );
         }
 
         if let Some(pos) = next
@@ -146,18 +151,18 @@ pub fn merge_standard_preset(
                     fields.base_version = existing_fields.version;
                 }
             }
-            next.rules[pos] = RuleEntry {
-                name: prule.name.clone(),
-                source: PRESET_PACK_SOURCE.to_string(),
-                definition: fields.format(),
-            };
+            next.rules[pos] = RuleEntry::new(
+                prule.name.clone(),
+                PRESET_PACK_SOURCE,
+                fields.format(),
+            );
         } else {
             fields.order = next_rule_order(&next.rules);
-            next.rules.push(RuleEntry {
-                name: prule.name.clone(),
-                source: PRESET_PACK_SOURCE.to_string(),
-                definition: fields.format(),
-            });
+            next.rules.push(RuleEntry::new(
+                prule.name.clone(),
+                PRESET_PACK_SOURCE,
+                fields.format(),
+            ));
             added_rules += 1;
         }
     }

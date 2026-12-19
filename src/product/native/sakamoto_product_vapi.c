@@ -14,6 +14,7 @@
 #include "sakamoto_product_observation.h"
 #include "product_client_heap.h"
 #include "sakamoto_product_dns_config_copy.h"
+#include "../core/dns/product_dns_route.h"
 
 #include <stdbool.h>
 #include <pthread.h>
@@ -53,8 +54,12 @@ sakamoto_product_vapi_reply_size (vapi_msg_id_t id)
     return sizeof (vapi_msg_product_core_flow_query_reply);
   if (id == vapi_msg_id_product_core_sni_query_reply)
     return sizeof (vapi_msg_product_core_sni_query_reply);
-  if (id == vapi_msg_id_product_core_rule_config_reply)
-    return sizeof (vapi_msg_product_core_rule_config_reply);
+  if (id == vapi_msg_id_product_core_skimg2_publish_reply)
+    return sizeof (vapi_msg_product_core_skimg2_publish_reply);
+  if (id == vapi_msg_id_product_core_skimg2_clear_reply)
+    return sizeof (vapi_msg_product_core_skimg2_clear_reply);
+  if (id == vapi_msg_id_product_core_dns_config_reply)
+    return sizeof (vapi_msg_product_core_dns_config_reply);
   if (id == vapi_msg_id_product_core_network_publish_reply)
     return sizeof (vapi_msg_product_core_network_publish_reply);
   if (id == vapi_msg_id_product_core_root_stop_reply)
@@ -377,206 +382,218 @@ typedef struct {
   bool invalid_reply;
   uint32_t code;
   uint64_t generation;
-  sakamoto_product_rule_config_status_t *status;
-} rule_config_call_t;
+  sakamoto_product_skimg2_publish_result_t *result;
+} skimg2_publish_call_t;
 
 static vapi_error_e
-rule_config_reply (vapi_ctx_t context, void *opaque, vapi_error_e rv,
-                   bool is_last, vapi_payload_product_core_rule_config_reply *reply)
+skimg2_publish_reply (vapi_ctx_t context, void *opaque, vapi_error_e rv,
+                      bool is_last,
+                      vapi_payload_product_core_skimg2_publish_reply *reply)
 {
   (void) context; (void) is_last;
-  rule_config_call_t *call = opaque;
+  skimg2_publish_call_t *call = opaque;
   call->called = true;
   if (rv != VAPI_OK || !reply)
     { call->invalid_reply = true; call->code = SAKAMOTO_PRODUCT_INTERNAL_ERROR; }
   else if (reply->generation != call->generation || reply->retval == -5)
     call->code = SAKAMOTO_PRODUCT_STALE_HANDLE;
-  else if (reply->retval) call->code = SAKAMOTO_PRODUCT_PROTOCOL_MISMATCH;
   else
     {
-      sakamoto_product_rule_config_status_t *s = call->status;
-      SAKAMOTO_DNS_CONFIG_COPY(s->dns, reply->dns, SAKAMOTO_DNS_HOST_VALUE);
-      SAKAMOTO_DNS_CONFIG_COPY(s->active_dns, reply->active_dns, SAKAMOTO_DNS_HOST_VALUE);
-      s->generation = reply->generation;
-      s->saved_revision = reply->saved_revision;
-      s->active_revision = reply->active_revision;
-      s->saved_rule_version = reply->saved_rule_version;
-      s->active_rule_version = reply->active_rule_version;
-      s->result = reply->result;
-      s->save_error = reply->save_error;
-      s->compile_error = reply->compile_error;
-#define COPY_RULE(field) s->rule.field = reply->rule.field
-      COPY_RULE (present); COPY_RULE (uid); COPY_RULE (protocol); COPY_RULE (direction);
-      COPY_RULE (action); COPY_RULE (source_port); COPY_RULE (destination_port); COPY_RULE (reserved);
-#undef COPY_RULE
-      memcpy (s->rule.source_address, reply->rule.source_address, 4);
-      memcpy (s->rule.destination_address, reply->rule.destination_address, 4);
-      if (reply->count > SAKAMOTO_RULE_CONFIG_MAX_RULES || reply->active_count > SAKAMOTO_RULE_CONFIG_MAX_RULES ||
-          reply->graph.group_count > SAKAMOTO_RULE_CONFIG_MAX_GROUPS || reply->graph.edge_count > SAKAMOTO_RULE_CONFIG_MAX_EDGES || reply->graph.binding_count > SAKAMOTO_RULE_CONFIG_MAX_BINDINGS ||
-          reply->domains.list_count > SAKAMOTO_DOMAIN_MAX_LISTS || reply->domains.entry_count > SAKAMOTO_DOMAIN_MAX_ENTRIES)
-        { call->invalid_reply = true; call->code = SAKAMOTO_PRODUCT_PROTOCOL_MISMATCH; return VAPI_OK; }
-      s->count = reply->count; s->active_count = reply->active_count;
-      s->error_index = reply->error_index; s->compiler_status = reply->compiler_status;
-      for (unsigned i = 0; i < s->count; ++i)
-        {
-          s->rules[i].version = reply->rules[i].version;
-          s->rules[i].base_version = reply->rules[i].base_version;
-          s->rules[i].uid = reply->rules[i].uid;
-          s->rules[i].network_context = reply->rules[i].network_context;
-          s->rules[i].ifindex = reply->rules[i].ifindex;
-          s->rules[i].priority = reply->rules[i].priority;
-          s->rules[i].order = reply->rules[i].order;
-          s->rules[i].family = reply->rules[i].family;
-          s->rules[i].protocol = reply->rules[i].protocol;
-          s->rules[i].direction = reply->rules[i].direction;
-          s->rules[i].action = reply->rules[i].action;
-          s->rules[i].source_prefix = reply->rules[i].source_prefix;
-          s->rules[i].destination_prefix = reply->rules[i].destination_prefix;
-          s->rules[i].source_port_first = reply->rules[i].source_port_first;
-          s->rules[i].source_port_last = reply->rules[i].source_port_last;
-          s->rules[i].destination_port_first = reply->rules[i].destination_port_first;
-          s->rules[i].destination_port_last = reply->rules[i].destination_port_last;
-          s->rules[i].reserved = reply->rules[i].reserved;
-          s->rules[i].expression_length = reply->rules[i].expression_length;
-          memcpy(s->rules[i].expression, reply->rules[i].expression, 64);
-          memcpy (s->rules[i].source_address, reply->rules[i].source_address, 16);
-          memcpy (s->rules[i].destination_address, reply->rules[i].destination_address, 16);
-        }
-      s->graph.group_count = reply->graph.group_count;
-      s->graph.edge_count = reply->graph.edge_count;
-      s->graph.binding_count = reply->graph.binding_count;
-      for (unsigned i = 0; i < s->graph.group_count && i < SAKAMOTO_RULE_CONFIG_MAX_GROUPS; ++i) {
-      s->graph.groups[i] = reply->graph.groups[i];
-      }
-      for (unsigned i = 0; i < s->graph.edge_count && i < SAKAMOTO_RULE_CONFIG_MAX_EDGES; ++i) {
-      s->graph.edges[i].group = reply->graph.edges[i].group;
-      s->graph.edges[i].kind = reply->graph.edges[i].kind;
-      s->graph.edges[i].target = reply->graph.edges[i].target;
-      }
-      for (unsigned i = 0; i < s->graph.binding_count && i < SAKAMOTO_RULE_CONFIG_MAX_BINDINGS; ++i) {
-      s->graph.bindings[i].id = reply->graph.bindings[i].id;
-      s->graph.bindings[i].uid = reply->graph.bindings[i].uid;
-      s->graph.bindings[i].kind = reply->graph.bindings[i].kind;
-      s->graph.bindings[i].target = reply->graph.bindings[i].target;
-      s->graph.bindings[i].mode = reply->graph.bindings[i].mode;
-      }
-      s->domains.list_count = reply->domains.list_count;
-      _Static_assert(sizeof s->metadata == sizeof reply->metadata, "metadata wire layout");
-      memcpy (&s->metadata, &reply->metadata, sizeof s->metadata);
-      s->domains.entry_count = reply->domains.entry_count;
-      for (unsigned i = 0; i < s->domains.entry_count; ++i) {
-        if (reply->domains.entries[i].list >= s->domains.list_count ||
-            reply->domains.entries[i].mode > 1 || reply->domains.entries[i].length > 253) {
-          call->invalid_reply = true; call->code = SAKAMOTO_PRODUCT_PROTOCOL_MISMATCH; return VAPI_OK;
-        }
-        s->domains.entries[i].list = reply->domains.entries[i].list;
-        s->domains.entries[i].mode = reply->domains.entries[i].mode;
-        s->domains.entries[i].length = reply->domains.entries[i].length;
-        memcpy(s->domains.entries[i].name, reply->domains.entries[i].name, SAKAMOTO_DOMAIN_NAME_BYTES);
-      }
-      for (unsigned i = 0; i < s->active_count; ++i) s->active_versions[i] = reply->active_versions[i];
+      sakamoto_product_skimg2_publish_result_t *r = call->result;
+      r->generation = reply->generation;
+      r->active_revision = reply->active_revision;
+      r->epoch = reply->epoch;
+      r->snapshot_hash = reply->snapshot_hash;
+      r->error_code = reply->error_code;
+      r->rule_count = reply->rule_count;
+      r->domain_count = reply->domain_count;
+      r->scope_count = reply->scope_count;
+      call->code = reply->retval == 0 ? SAKAMOTO_PRODUCT_OK : SAKAMOTO_PRODUCT_PROTOCOL_MISMATCH;
+    }
+  return VAPI_OK;
+}
+
+uint32_t
+sakamoto_product_session_skimg2_publish (
+  sakamoto_product_session_t *session, uint64_t generation,
+  const char *relative_path, uint64_t max_bytes,
+  sakamoto_product_skimg2_publish_result_t *out_result)
+{
+  if (out_result) memset (out_result, 0, sizeof (*out_result));
+  if (!session || !generation || !relative_path || !*relative_path || !out_result)
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  size_t path_len = strlen (relative_path);
+  if (path_len >= 256U) return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (session_lock (session) != 0) return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  uint32_t code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+  if (!session->connected || session->generation != generation) goto done;
+  code = SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+  if (!vapi_is_msg_available (session->context, vapi_msg_id_product_core_skimg2_publish)
+      || !vapi_is_msg_available (session->context, vapi_msg_id_product_core_skimg2_publish_reply))
+    goto done;
+  vapi_msg_product_core_skimg2_publish *message =
+    vapi_alloc_product_core_skimg2_publish (session->context);
+  code = SAKAMOTO_PRODUCT_ALLOCATION_FAILED;
+  if (!message) goto done;
+  memset (&message->payload, 0, sizeof (message->payload));
+  message->payload.generation = generation;
+  message->payload.max_bytes = max_bytes;
+  memcpy (message->payload.path, relative_path, path_len);
+  skimg2_publish_call_t call = {
+    .generation = generation,
+    .result = out_result,
+    .code = SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+  };
+  vapi_error_e rv = vapi_product_core_skimg2_publish (
+    session->context, message, skimg2_publish_reply, &call);
+  release_unsent_request (session, rv, call.called, message);
+  if (rv != VAPI_OK || !call.called || call.invalid_reply
+      || call.code == SAKAMOTO_PRODUCT_STALE_HANDLE) session->connected = 0;
+  code = (rv == VAPI_OK && call.called && !call.invalid_reply)
+    ? call.code : SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN;
+done:
+  (void) session_unlock (session);
+  return code;
+}
+
+typedef struct {
+  bool called;
+  bool invalid_reply;
+  uint32_t code;
+  uint64_t generation;
+  uint64_t *epoch;
+} skimg2_clear_call_t;
+
+static vapi_error_e
+skimg2_clear_reply (vapi_ctx_t context, void *opaque, vapi_error_e rv,
+                    bool is_last,
+                    vapi_payload_product_core_skimg2_clear_reply *reply)
+{
+  (void) context; (void) is_last;
+  skimg2_clear_call_t *call = opaque;
+  call->called = true;
+  if (rv != VAPI_OK || !reply)
+    { call->invalid_reply = true; call->code = SAKAMOTO_PRODUCT_INTERNAL_ERROR; }
+  else if (reply->generation != call->generation || reply->retval == -5)
+    call->code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+  else if (reply->retval)
+    call->code = SAKAMOTO_PRODUCT_PROTOCOL_MISMATCH;
+  else
+    {
+      if (call->epoch) *call->epoch = reply->epoch;
       call->code = SAKAMOTO_PRODUCT_OK;
     }
   return VAPI_OK;
 }
 
 uint32_t
-sakamoto_product_session_rule_config (
+sakamoto_product_session_skimg2_clear (
   sakamoto_product_session_t *session, uint64_t generation,
-  const sakamoto_product_rule_config_request_t *request,
-  sakamoto_product_rule_config_status_t *status)
+  uint64_t *out_epoch)
+{
+  if (out_epoch) *out_epoch = 0;
+  if (!session || !generation) return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (session_lock (session) != 0) return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  uint32_t code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+  if (!session->connected || session->generation != generation) goto done;
+  code = SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+  if (!vapi_is_msg_available (session->context, vapi_msg_id_product_core_skimg2_clear)
+      || !vapi_is_msg_available (session->context, vapi_msg_id_product_core_skimg2_clear_reply))
+    goto done;
+  vapi_msg_product_core_skimg2_clear *message =
+    vapi_alloc_product_core_skimg2_clear (session->context);
+  code = SAKAMOTO_PRODUCT_ALLOCATION_FAILED;
+  if (!message) goto done;
+  memset (&message->payload, 0, sizeof (message->payload));
+  message->payload.generation = generation;
+  skimg2_clear_call_t call = {
+    .generation = generation,
+    .epoch = out_epoch,
+    .code = SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+  };
+  vapi_error_e rv = vapi_product_core_skimg2_clear (
+    session->context, message, skimg2_clear_reply, &call);
+  release_unsent_request (session, rv, call.called, message);
+  if (rv != VAPI_OK || !call.called || call.invalid_reply
+      || call.code == SAKAMOTO_PRODUCT_STALE_HANDLE) session->connected = 0;
+  code = (rv == VAPI_OK && call.called && !call.invalid_reply)
+    ? call.code : SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN;
+done:
+  (void) session_unlock (session);
+  return code;
+}
+
+typedef struct {
+  bool called;
+  bool invalid_reply;
+  uint32_t code;
+  uint64_t generation;
+  sakamoto_product_dns_config_status_t *status;
+} dns_config_call_t;
+
+static vapi_error_e
+dns_config_reply (vapi_ctx_t context, void *opaque, vapi_error_e rv,
+                  bool is_last,
+                  vapi_payload_product_core_dns_config_reply *reply)
+{
+  (void) context; (void) is_last;
+  dns_config_call_t *call = opaque;
+  call->called = true;
+  if (rv != VAPI_OK || !reply)
+    { call->invalid_reply = true; call->code = SAKAMOTO_PRODUCT_INTERNAL_ERROR; }
+  else if (reply->generation != call->generation || reply->retval == -5)
+    call->code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+  else
+    {
+      sakamoto_product_dns_config_status_t *s = call->status;
+      s->generation = reply->generation;
+      s->active_revision = reply->active_revision;
+      s->error_code = reply->error_code;
+      SAKAMOTO_DNS_CONFIG_COPY (s->dns, reply->dns, SAKAMOTO_DNS_HOST_VALUE);
+      call->code = reply->retval == 0 ? SAKAMOTO_PRODUCT_OK : SAKAMOTO_PRODUCT_PROTOCOL_MISMATCH;
+    }
+  return VAPI_OK;
+}
+
+uint32_t
+sakamoto_product_session_dns_config (
+  sakamoto_product_session_t *session, uint64_t generation,
+  const sakamoto_product_dns_config_request_t *request,
+  sakamoto_product_dns_config_status_t *status)
 {
   if (status) memset (status, 0, sizeof (*status));
-  if (!session || !generation || !request || !status || request->count > SAKAMOTO_RULE_CONFIG_MAX_RULES ||
-      request->graph.group_count > SAKAMOTO_RULE_CONFIG_MAX_GROUPS || request->graph.edge_count > SAKAMOTO_RULE_CONFIG_MAX_EDGES || request->graph.binding_count > SAKAMOTO_RULE_CONFIG_MAX_BINDINGS ||
-      request->domains.list_count > SAKAMOTO_DOMAIN_MAX_LISTS || request->domains.entry_count > SAKAMOTO_DOMAIN_MAX_ENTRIES)
+  if (!session || !generation || !request || !status)
     return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
   if (session_lock (session) != 0) return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
   uint32_t code = SAKAMOTO_PRODUCT_STALE_HANDLE;
   if (!session->connected || session->generation != generation) goto done;
   code = SAKAMOTO_PRODUCT_API_UNAVAILABLE;
-  if (!vapi_is_msg_available (session->context, vapi_msg_id_product_core_rule_config)
-      || !vapi_is_msg_available (session->context, vapi_msg_id_product_core_rule_config_reply))
+  if (!vapi_is_msg_available (session->context, vapi_msg_id_product_core_dns_config)
+      || !vapi_is_msg_available (session->context, vapi_msg_id_product_core_dns_config_reply))
     goto done;
-  vapi_msg_product_core_rule_config *message = vapi_alloc_product_core_rule_config (session->context);
+  vapi_msg_product_core_dns_config *message =
+    vapi_alloc_product_core_dns_config (session->context);
   code = SAKAMOTO_PRODUCT_ALLOCATION_FAILED;
   if (!message) goto done;
+  memset (&message->payload, 0, sizeof (message->payload));
   message->payload.generation = generation;
-  message->payload.schema = request->schema;
-  message->payload.operation = request->operation;
-  message->payload.expected_saved_revision = request->expected_saved_revision;
-#define COPY_RULE(field) message->payload.rule.field = request->rule.field
-  COPY_RULE (present); COPY_RULE (uid); COPY_RULE (protocol); COPY_RULE (direction);
-  COPY_RULE (action); COPY_RULE (source_port); COPY_RULE (destination_port); COPY_RULE (reserved);
-#undef COPY_RULE
-  memcpy (message->payload.rule.source_address, request->rule.source_address, 4);
-  memcpy (message->payload.rule.destination_address, request->rule.destination_address, 4);
-  message->payload.count = request->count; message->payload.reserved = request->reserved;
-  for (unsigned i = 0; i < request->count; ++i)
-    {
-      message->payload.rules[i].version = request->rules[i].version;
-      message->payload.rules[i].base_version = request->rules[i].base_version;
-      message->payload.rules[i].uid = request->rules[i].uid;
-      message->payload.rules[i].network_context = request->rules[i].network_context;
-      message->payload.rules[i].ifindex = request->rules[i].ifindex;
-      message->payload.rules[i].priority = request->rules[i].priority;
-      message->payload.rules[i].order = request->rules[i].order;
-      message->payload.rules[i].family = request->rules[i].family;
-      message->payload.rules[i].protocol = request->rules[i].protocol;
-      message->payload.rules[i].direction = request->rules[i].direction;
-      message->payload.rules[i].action = request->rules[i].action;
-      message->payload.rules[i].source_prefix = request->rules[i].source_prefix;
-      message->payload.rules[i].destination_prefix = request->rules[i].destination_prefix;
-      message->payload.rules[i].source_port_first = request->rules[i].source_port_first;
-      message->payload.rules[i].source_port_last = request->rules[i].source_port_last;
-      message->payload.rules[i].destination_port_first = request->rules[i].destination_port_first;
-      message->payload.rules[i].destination_port_last = request->rules[i].destination_port_last;
-      message->payload.rules[i].reserved = request->rules[i].reserved;
-      message->payload.rules[i].expression_length = request->rules[i].expression_length;
-      memcpy(message->payload.rules[i].expression, request->rules[i].expression, 64);
-      memcpy (message->payload.rules[i].source_address, request->rules[i].source_address, 16);
-      memcpy (message->payload.rules[i].destination_address, request->rules[i].destination_address, 16);
-    }
-  message->payload.graph.group_count = request->graph.group_count;
-  message->payload.graph.edge_count = request->graph.edge_count;
-  message->payload.graph.binding_count = request->graph.binding_count;
-  for (unsigned i = 0; i < message->payload.graph.group_count && i < SAKAMOTO_RULE_CONFIG_MAX_GROUPS; ++i) {
-    message->payload.graph.groups[i] = request->graph.groups[i];
-  }
-  for (unsigned i = 0; i < message->payload.graph.edge_count && i < SAKAMOTO_RULE_CONFIG_MAX_EDGES; ++i) {
-    message->payload.graph.edges[i].group = request->graph.edges[i].group;
-    message->payload.graph.edges[i].kind = request->graph.edges[i].kind;
-    message->payload.graph.edges[i].target = request->graph.edges[i].target;
-  }
-  for (unsigned i = 0; i < message->payload.graph.binding_count && i < SAKAMOTO_RULE_CONFIG_MAX_BINDINGS; ++i) {
-    message->payload.graph.bindings[i].id = request->graph.bindings[i].id;
-    message->payload.graph.bindings[i].uid = request->graph.bindings[i].uid;
-    message->payload.graph.bindings[i].kind = request->graph.bindings[i].kind;
-    message->payload.graph.bindings[i].target = request->graph.bindings[i].target;
-    message->payload.graph.bindings[i].mode = request->graph.bindings[i].mode;
-  }
-  message->payload.domains.list_count = request->domains.list_count;
-  SAKAMOTO_DNS_CONFIG_COPY(message->payload.dns, request->dns, SAKAMOTO_DNS_HOST_VALUE);
-  _Static_assert(sizeof request->metadata == sizeof message->payload.metadata, "metadata wire layout");
-  memcpy (&message->payload.metadata, &request->metadata, sizeof request->metadata);
-  message->payload.domains.entry_count = request->domains.entry_count;
-  for (unsigned i = 0; i < request->domains.entry_count; ++i) {
-    message->payload.domains.entries[i].list = request->domains.entries[i].list;
-    message->payload.domains.entries[i].mode = request->domains.entries[i].mode;
-    message->payload.domains.entries[i].length = request->domains.entries[i].length;
-    memcpy(message->payload.domains.entries[i].name, request->domains.entries[i].name, SAKAMOTO_DOMAIN_NAME_BYTES);
-  }
-  rule_config_call_t call = { .generation = generation, .status = status,
-                             .code = SAKAMOTO_PRODUCT_INTERNAL_ERROR };
-  vapi_error_e rv = vapi_product_core_rule_config (session->context, message, rule_config_reply, &call);
+  message->payload.revision = request->revision;
+  message->payload.op = request->op;
+  SAKAMOTO_DNS_CONFIG_COPY (message->payload.dns, request->dns, SAKAMOTO_DNS_HOST_VALUE);
+  dns_config_call_t call = {
+    .generation = generation,
+    .status = status,
+    .code = SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+  };
+  vapi_error_e rv = vapi_product_core_dns_config (
+    session->context, message, dns_config_reply, &call);
   release_unsent_request (session, rv, call.called, message);
-  /* Never let a stack callback survive a failed dispatch; never replay a
-   * mutation. The next generation/session queries VPP's saved/active state. */
   if (rv != VAPI_OK || !call.called || call.invalid_reply
       || call.code == SAKAMOTO_PRODUCT_STALE_HANDLE) session->connected = 0;
-  code = rv == VAPI_OK && call.called && !call.invalid_reply ? call.code
-    : request->operation != SAKAMOTO_RULE_CONFIG_QUERY
-      ? SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN : SAKAMOTO_PRODUCT_QUERY_FAILED;
+  code = (rv == VAPI_OK && call.called && !call.invalid_reply)
+    ? call.code
+    : (request->op == SAKAMOTO_DNS_CONFIG_OP_APPLY
+        ? SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN : SAKAMOTO_PRODUCT_QUERY_FAILED);
 done:
   (void) session_unlock (session);
   return code;
@@ -594,6 +611,13 @@ network_publish_reply (vapi_ctx_t context, void *opaque, vapi_error_e rv,
   call->code = rv == VAPI_OK && reply && reply->retval == 0
     ? SAKAMOTO_PRODUCT_OK : SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
   return VAPI_OK;
+}
+
+uint32_t
+sakamoto_product_dns_config_valid (
+  const sakamoto_product_dns_config_t *config)
+{
+  return (config != NULL && product_dns_route_valid (config)) ? 1U : 0U;
 }
 
 uint32_t

@@ -105,6 +105,20 @@ fn main() {
     if obs_transport_c.exists() {
         println!("cargo:rerun-if-changed={}", obs_transport_c.display());
     }
+    let dns_route_h = include_dir
+        .with_file_name("core")
+        .join("dns")
+        .join("product_dns_route.h");
+    if dns_route_h.exists() {
+        println!("cargo:rerun-if-changed={}", dns_route_h.display());
+    }
+    let product_text_h = include_dir
+        .with_file_name("core")
+        .join("recognition")
+        .join("product_text.h");
+    if product_text_h.exists() {
+        println!("cargo:rerun-if-changed={}", product_text_h.display());
+    }
     if let Some(directory) = &vapi_include {
         let vapi_inc_path = PathBuf::from(directory);
         println!("cargo:rerun-if-changed={}", vapi_inc_path.display());

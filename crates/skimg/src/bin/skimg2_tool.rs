@@ -41,6 +41,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut include_group_subject = false;
     let mut scope_rate_bps = 0u64;
     let mut scope_burst_bytes = 0u64;
+    let mut scope_quota_bytes = 0u64;
     let mut scope_max_conns = 0u32;
     let mut run_budget = 1024 * 1024usize; // 1 MiB run chunks -> <8 MiB total RAM
 
@@ -61,6 +62,7 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--include-group-subject" => { include_group_subject = true; }
             "--scope-rate-bps" => { i += 1; scope_rate_bps = args[i].parse()?; }
             "--scope-burst-bytes" => { i += 1; scope_burst_bytes = args[i].parse()?; }
+            "--scope-quota-bytes" => { i += 1; scope_quota_bytes = args[i].parse()?; }
             "--scope-max-conns" => { i += 1; scope_max_conns = args[i].parse()?; }
             "--run-budget" => { i += 1; run_budget = args[i].parse()?; }
             other => return Err(format!("unknown arg: {other}").into()),
@@ -96,13 +98,14 @@ fn gen_heavy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         visibility_mask: 0x0f,
         ..Default::default()
     })?;
-    let has_scope = scope_rate_bps != 0 || scope_max_conns != 0;
+    let has_scope = scope_rate_bps != 0 || scope_quota_bytes != 0 || scope_max_conns != 0;
     let a_allow_scoped = if has_scope {
         comp.add_scope(ResourceScope {
             scope_id: 1,
             mode: 0, /* CAS exact policing */
             rate_bps: scope_rate_bps,
             burst_bytes: scope_burst_bytes,
+            quota_bytes: scope_quota_bytes,
             max_conns: scope_max_conns,
             flags: 0,
         })?;

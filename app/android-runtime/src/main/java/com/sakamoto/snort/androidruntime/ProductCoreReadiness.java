@@ -128,24 +128,28 @@ final class ProductCoreReadiness {
     }
 
     /** Maximum active L4 rules permitted by VPP policy snapshot validation. */
-    private static final int MAX_ACTIVE_RULES = 256;
+    private static final int MAX_ACTIVE_RULES = 65536;
 
     /** A policy error is repairable; timeout/control/Adapter faults are not policy errors. */
     RuntimeControlNative.Status awaitInitialPolicy(RuntimeControlNative.Session session, Process process,
             RuntimeProfile profile, long generation, BiConsumer<String, String> failure,
             BiConsumer<RuntimeControlNative.Status, RuntimeControlNative.PolicyStartupState> repair) throws InterruptedException {
+        RuntimeControlNative.Status lastStatus = null;
+        RuntimeControlNative.PolicyStartupState lastConfig = null;
         for (int attempt = 0; attempt < HEALTH_ATTEMPTS; ++attempt) {
             if (process == null || !process.isAlive() || session == null || !session.isConnected()) {
                 failure.accept("product_core_session_missing", "Management runtime is unavailable");
                 return null;
             }
             RuntimeControlNative.Status status = session.query();
+            lastStatus = status;
             String validation = validateManagement(generation, status);
             if (!validation.isEmpty()) {
                 failure.accept(validation, "Management status validation failed");
                 return null;
             }
             RuntimeControlNative.PolicyStartupState config = session.queryPolicyStartupState();
+            lastConfig = config;
             if (config.transportCode != 0 || config.generation != generation) {
                 failure.accept("product_core_query_failed", "Rule configuration query failed");
                 return null;
@@ -159,6 +163,16 @@ final class ProductCoreReadiness {
                     && status.adapterAvailable == adapter.adapterReadyOnStart
                     && status.productGraphEnabled != 0) return status;
             Thread.sleep(HEALTH_RETRY_MILLIS);
+        }
+        if (lastStatus != null && lastConfig != null) {
+            ProductPacketAdapterContract adapter = ProductPacketAdapterContract.forProfile(profile);
+            log.accept("product_initial_policy_timeout generation=" + generation
+                    + " configActiveRev=" + lastConfig.activeRevision
+                    + " statusActiveRev=" + lastStatus.policyActiveRevision
+                    + " adapterAvailable=" + lastStatus.adapterAvailable
+                    + " expectedAdapter=" + adapter.adapterReadyOnStart
+                    + " graphEnabled=" + lastStatus.productGraphEnabled
+                    + " snapshotId=" + lastStatus.policySnapshotIdentity);
         }
         failure.accept("product_adapter_readiness_mismatch",
                 "Policy or Adapter startup did not become ready");
@@ -180,7 +194,7 @@ final class ProductCoreReadiness {
             return "product_policy_revision_mismatch";
         if (!status.policyArtifactMatch || status.policySnapshotHash == 0L
                 || status.policySnapshotIdentity == null
-                || !status.policySnapshotIdentity.startsWith("rule-config/1/"))
+                || !status.policySnapshotIdentity.startsWith("skimg2/1/"))
             return "product_policy_snapshot_identity_mismatch";
         if (!status.policyDefaultPass || status.policyGateClaimCount != 0
                 || status.policyL4RuleCount < 0 || status.policyL4RuleCount > MAX_ACTIVE_RULES

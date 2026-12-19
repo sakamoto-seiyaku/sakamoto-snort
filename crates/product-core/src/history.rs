@@ -1,6 +1,7 @@
-//! Query-time interpretation of persisted rule facts against one VPP source.
-//! The source is never copied into the observation database.
-use crate::{rule_import::export_rule_config, ProductCore, RuleConfigRequest};
+//! Query-time interpretation of persisted rule facts against the canonical
+//! Rust policy authority (`ADR-0011`). The source is never copied into the
+//! observation database.
+use crate::{PolicyAuthority, ProductCore};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -12,7 +13,10 @@ pub(crate) struct RuleSource {
 }
 
 fn identity(text: &str) -> Option<(u64, u64)> {
-    let (revision, hash) = text.strip_prefix("rule-config/1/")?.split_once('/')?;
+    let rest = text
+        .strip_prefix("skimg2/1/")
+        .or_else(|| text.strip_prefix("rule-config/1/"))?;
+    let (revision, hash) = rest.split_once('/')?;
     let revision = revision.parse::<u64>().ok()?;
     let hash = hash.parse::<u64>().ok()?;
     (revision != 0 && hash != 0).then_some((revision, hash))
@@ -37,13 +41,16 @@ pub(crate) fn needs_source(snapshot: &Value) -> bool {
 }
 
 /// A successful association requires two equal active-snapshot reads around
-/// the VPP-owned saved-source query. A changed or failed read proves nothing.
-pub(crate) fn live_source(core: &mut ProductCore) -> Result<RuleSource, &'static str> {
+/// reading the canonical policy authority. A changed or failed read proves nothing.
+pub(crate) fn live_source(
+    core: &mut ProductCore,
+    policy: Option<&PolicyAuthority>,
+) -> Result<RuleSource, &'static str> {
+    let policy = policy.ok_or("matching_saved_source_unavailable")?;
     let before = core.query().map_err(|_| "source_query_failed")?;
-    let request = RuleConfigRequest::boxed();
-    let saved = core
-        .rule_config_boxed(&request)
-        .map_err(|_| "source_query_failed")?;
+    let cfg = policy.config();
+    let doc = cfg.to_rule_document();
+    let configuration = serde_json::to_value(&doc).map_err(|_| "saved_source_invalid")?;
     let after = core.query().map_err(|_| "source_query_failed")?;
     if before.policy_snapshot_identity != after.policy_snapshot_identity
         || before.policy_active_revision != after.policy_active_revision
@@ -54,36 +61,50 @@ pub(crate) fn live_source(core: &mut ProductCore) -> Result<RuleSource, &'static
     let (revision, hash) =
         identity(&before.policy_snapshot_identity).ok_or("snapshot_identity_unavailable")?;
     if before.policy_generation != core.generation()
-        || saved.generation != core.generation()
         || before.policy_active_revision != revision
-        || saved.active_revision != revision
-        || saved.saved_revision != revision
-        || saved.compile_error != 0
+        || cfg.saved_revision != revision
+        || policy.last_compile_error() != 0
     {
         return Err("matching_saved_source_unavailable");
     }
-    let text = export_rule_config(&saved).map_err(|_| "saved_source_invalid")?;
-    let configuration: Value = serde_json::from_str(&text).map_err(|_| "saved_source_invalid")?;
+    build_rule_source(revision, hash, cfg, configuration)
+}
+
+fn build_rule_source(
+    revision: u64,
+    hash: u64,
+    cfg: &crate::policy::CanonicalPolicyConfig,
+    configuration: Value,
+) -> Result<RuleSource, &'static str> {
     let rules = configuration["rules"]
         .as_array()
         .ok_or("saved_source_invalid")?;
-    if rules.len() != saved.count as usize {
+    let active_gate_count = cfg.network_gates.iter().filter(|g| g.blocked).count();
+    if rules.len() != cfg.rules.len() + active_gate_count {
         return Err("saved_source_invalid");
     }
-    let active: std::collections::BTreeSet<u64> = saved
-        .active_versions
-        .iter()
-        .take(saved.active_count as usize)
-        .copied()
-        .collect();
     let mut indexes = BTreeMap::new();
-    for index in 0..rules.len() {
-        // export_rule_config emits these typed saved rules in the same order.
-        let version = saved.rules[index].version;
+    for (index, rule) in cfg.rules.iter().enumerate() {
+        let version = rule.version;
         if version >> 16 == 0 || version & 65535 == 0 {
             return Err("saved_source_invalid");
         }
-        if active.contains(&version) && indexes.insert(version, index).is_some() {
+        if indexes.insert(version, index).is_some() {
+            return Err("saved_source_invalid");
+        }
+    }
+    for (offset, gate) in cfg
+        .network_gates
+        .iter()
+        .filter(|g| g.blocked)
+        .enumerate()
+    {
+        let version = gate.version;
+        if version >> 16 == 0 || version & 65535 == 0 {
+            return Err("saved_source_invalid");
+        }
+        let index = cfg.rules.len() + offset;
+        if indexes.insert(version, index).is_some() {
             return Err("saved_source_invalid");
         }
     }
@@ -290,5 +311,68 @@ mod tests {
             assert_eq!(snapshot["persistent"][tier]["rule_windows"].as_object().unwrap()
                 .values().next().unwrap()["interpretation"]["conditions"]["status"], "available");
         }
+    }
+
+    #[test]
+    fn skimg2_identity_and_network_gate_versions_attribute_cleanly() {
+        assert_eq!(identity("skimg2/1/7/987654321"), Some((7, 987_654_321)));
+        assert_eq!(identity("rule-config/1/7/987654321"), Some((7, 987_654_321)));
+        assert_eq!(identity("skimg2/2/7/987654321"), None);
+
+        let mut cfg = crate::policy::CanonicalPolicyConfig::initial();
+        let r_ver = cfg.allocate_new_version().unwrap();
+        let fields = sakamoto_control_ipc::DirectRuleFields::parse(&format!(
+            "{r_ver} 0 10001 4294967295 4294967295 1 0 6 3 2 * * 0 65535 443 443"
+        ))
+        .unwrap();
+        cfg.rules.push(crate::policy::CanonicalRule {
+            version: r_ver,
+            name: "normal".into(),
+            source: "user".into(),
+            spec: crate::policy::CanonicalRuleSpec::from_direct_fields(&fields, false).unwrap(),
+            scope_id: None,
+        });
+        cfg.set_network_gate(10001, sakamoto_control_ipc::NetworkContext::Wifi, true)
+            .unwrap();
+        let g_ver = cfg.network_gates[0].version;
+
+        let mut indexes = BTreeMap::new();
+        let doc = cfg.to_rule_document();
+        for (idx, rule) in cfg.rules.iter().enumerate() {
+            indexes.insert(rule.version, idx);
+        }
+        let mut gate_slot = cfg.rules.len();
+        for gate in &cfg.network_gates {
+            if gate.blocked {
+                indexes.insert(gate.version, gate_slot);
+                gate_slot += 1;
+            }
+        }
+        assert_eq!(doc.rules.len(), cfg.rules.len() + 1);
+        assert_eq!(indexes.get(&r_ver), Some(&0));
+        assert_eq!(indexes.get(&g_ver), Some(&1));
+
+        let source = RuleSource {
+            revision: 7,
+            hash: 987_654_321,
+            configuration: serde_json::to_value(&doc).unwrap(),
+            indexes,
+        };
+        let mut snapshot = json!({
+            "persistent": {
+                "rule_windows": {
+                    "gate": {
+                        "attribution": {"valid": true, "winner": g_ver, "policy_revision": 7, "policy_hash": 987_654_321},
+                        "interpretation": {"version": g_ver.to_string(), "name": null, "name_status": "missing"}
+                    }
+                },
+                "recent": {}
+            }
+        });
+        annotate(&mut snapshot, Ok(source));
+        assert_eq!(
+            snapshot["persistent"]["rule_windows"]["gate"]["interpretation"]["conditions"]["status"],
+            "available"
+        );
     }
 }

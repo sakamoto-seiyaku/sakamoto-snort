@@ -2,35 +2,15 @@
 #define _POSIX_C_SOURCE 200809L
 #include "product_flow_entry.h"
 #include "product_protocol_catalog.h"
-#include "product_l4_policy.h"
+#include "product_policy_types.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-/* Representative supplemental transcripts must never turn heuristic TLS/QUIC
- * (or DTLS) labels into a definite SNI result. Exercise the consumer seam too. */
 static void unavailable_sni_rules(const product_flow_entry_t *entry)
 {
   assert(product_flow_sni(entry)->result==PRODUCT_SNI_UNAVAILABLE);
-  product_l4_policy_rule_t rule={.rule_id=90,.reason_id=91,.uid=17,.action=2,
-    .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=65535,.destination_port_last=65535};
-  product_l4_policy_packet_t packet={.uid=17,.uid_known=1,.family=4,.protocol=entry->key.protocol,
-    .protocol_set=product_flow_lpi(entry)->protocols,.protocol_set_known=product_flow_lpi(entry)->available,
-    .sni_result=product_flow_sni(entry)->result};
-  product_l4_policy_view_t view;
-  for(unsigned shape=0;shape<3;++shape) {
-    const uint8_t expressions[3][5]={{16,1},{16,1,3},{16,1,4,4,2}};
-    rule.expression_length=shape==0?2:shape==1?3:5;
-    memcpy(rule.expression,expressions[shape],rule.expression_length);
-    assert(!product_l4_policy_compile(&view,&rule,1));
-    product_l4_policy_match_result_t result;
-    assert(!product_l4_policy_match(&view,&packet,&result));
-    /* TLS, QUIC and (since S327, per UNIFIED_RULE_ENGINE_SPEC) DTLS facts make SNI rules applicable. */
-    int applicable=!!(product_flow_lpi(entry)->protocols & (UINT64_C(4)|UINT64_C(8)|(UINT64_C(1)<<19)));
-    assert(result.rule_id==(shape==2 && applicable?90:0));
-  }
 }
 static void dns_budget (void)
 {
@@ -183,21 +163,6 @@ static void tls_upgrade (void)
   product_packet_facts_t facts={.l3_status=1,.l4_status=1,.ip_family=4,.protocol=6,
     .l4_header_length=20,.tcp_flags=16,.tcp_window=65535};
   product_worker_layout_t layout={1,7};
-  product_l4_policy_rule_t rules[3]={0};
-  for (unsigned i=0;i<3;++i) {
-    rules[i].rule_id=10+i*10; rules[i].reason_id=100+i;
-    rules[i].uid=17; rules[i].priority=i+1;
-    rules[i].action=i==2?1:2; rules[i].mode=i==1;
-    rules[i].network_context_id=rules[i].ifindex=UINT32_MAX;
-    rules[i].source_port_last=rules[i].destination_port_last=65535;
-  }
-  memcpy (rules[0].expression,(uint8_t[]){15,0xeb,3,0,0},5);
-  rules[0].expression_length=5;
-  memcpy (rules[1].expression,(uint8_t[]){15,0xeb,3,0,0,3},6);
-  rules[1].expression_length=6;
-  product_l4_policy_view_t view;
-  assert (product_l4_policy_compile (&view,rules,3)==0);
-  product_policy_cache_t cache={.capacity=1};
   uint8_t hello[69]={0x16,3,1,0,64};
   const uint8_t request[]="GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
   const uint8_t response[]="HTTP/1.1 101 Switching Protocols\r\n\r\n";
@@ -234,17 +199,7 @@ static void tls_upgrade (void)
     if (step==3) expected|=product_protocol_bit(1003);
     assert (product_flow_lpi(observation.entry)->available && product_flow_lpi(observation.entry)->protocols==expected);
     unavailable_sni_rules(observation.entry);
-    product_l4_policy_packet_t packet={.uid=17,.uid_known=1,.family=4,.protocol=6,
-      .protocol_set=product_flow_lpi(observation.entry)->protocols,.protocol_set_known=1};
-    product_policy_cache_identity_t identity={11,1,10,observation.entry->incarnation};
-    product_l4_policy_match_result_t result;
-    for (unsigned repeat=0;repeat<2;++repeat) {
-      assert (product_l4_policy_match_cached(&cache,&view,&packet,&identity,2,&result)==0);
-      assert (result.rule_id==(step==3?10:20));
-      assert (result.actual_action==(step==3?2:1));
-    }
   }
-  assert (cache.misses==2 && cache.hits==6);
   product_flow_runtime_destroy(pool);
 }
 
@@ -704,61 +659,28 @@ static void realtime_multiplex (void)
 }
 static void realtime_winners (void)
 {
-  /* Literal highest-priority winner table: missing facts keep NOT unavailable;
-   * known STUN makes NOT RTP true; the third RTP sample enables RTP DROP. */
-  for(unsigned plan=0;plan<3;++plan) for(unsigned observe=0;observe<2;++observe) {
-    product_flow_runtime_t *pool=NULL;assert(product_flow_runtime_create(&pool,0,1,63,1)==0);
-    product_l4_policy_rule_t rules[3]={0};
-    for(unsigned i=0;i<3;++i) {
-      rules[i].rule_id=10+i*10;rules[i].reason_id=100+i;rules[i].uid=17;rules[i].priority=i+1;
-      rules[i].action=i==2?1:2;rules[i].mode=i==0?observe:i==1;
-      rules[i].network_context_id=rules[i].ifindex=UINT32_MAX;
-      rules[i].source_port_last=rules[i].destination_port_last=65535;
-    }
-    memcpy(rules[0].expression,(uint8_t[]){15,0xf9,3,0,0},5);rules[0].expression_length=5;
-    memcpy(rules[1].expression,(uint8_t[]){15,0xf9,3,0,0,3},6);rules[1].expression_length=6;
-    product_l4_policy_view_t view;product_l4_policy_compile_budget_t budget=product_l4_policy_default_budget();
-    if(plan) budget.direct_entries=0;
-    if(plan==2) budget.factor_rules=0;
-    assert(product_l4_policy_compile_with_budget(&view,rules,3,&budget)==0);
-    product_policy_cache_t cache={.capacity=8};
-    product_packet_facts_t f={.l3_status=1,.l4_status=1,.ip_family=4,.protocol=17,
-      .source_port=42108,.destination_port=5004,.l4_header_length=8};
-    f.source_address[0]=10;f.destination_address[0]=11;
-    product_worker_layout_t layout={1,1};product_owner_assignment_t a;
-    assert(product_owner_assign(&layout,&f,&a)==0);
-    uint64_t bytes=0;
-    for(unsigned step=0;step<7;++step) {
-      uint8_t rtp[13];memcpy(rtp,realtime_rtp_fixture,13);rtp[3]=(uint8_t)(step>1?step-1:1);
-      const uint8_t noise=0xfe;
-      const uint8_t *payload=step==0?&noise:step==1?realtime_stun_fixture:rtp;
-      unsigned length=step==0?1:step==1?sizeof realtime_stun_fixture:13;
-      f.transport_length=8+length;f.packet_length=28+length;bytes+=f.packet_length;
-      product_flow_entry_packet_t in={.facts=&f,.policy={63,1,71},.uid=17,.packet_bytes=f.packet_length,.timestamp=step+1};
-      product_flow_entry_observation_t o;assert(product_flow_entry_observe(pool,&a,&in,0,&o)==0);
-      assert(product_flow_entry_identify(pool,o.slot,63,o.entry->incarnation,&f,payload,length)==0);
-      uint64_t mask=step==0?0:step<4?32768:98304;
-      assert(product_flow_lpi(o.entry)->protocols==mask);
-      product_l4_policy_packet_t packet={.uid=17,.uid_known=1,.family=4,.protocol=17,
-        .protocol_set=mask,.protocol_set_known=mask!=0};
-      product_policy_cache_identity_t identity={63,1,71,o.entry->incarnation};
-      product_l4_policy_match_result_t result;
-      for(unsigned repeat=0;repeat<2;++repeat) {
-        product_l4_policy_packet_t pre=packet;pre.protocol_set_known=0;pre.protocol_set=0;
-        assert(product_l4_policy_match_cached(&cache,&view,&pre,&identity,1,&result)==0);
-        assert(!result.evaluation);
-        assert(product_l4_policy_match_cached(&cache,&view,&packet,&identity,2,&result)==0);
-        unsigned winner=step==0?30:step<4?20:10;
-        assert(result.rule_id==winner && result.reason_id==100+(winner-10)/10);
-        assert(result.mode==(winner==30?0:winner==20?1:observe));
-        assert(result.action==(winner==30?1:2));
-        assert(result.actual_action==(winner==10 && !observe?2:1));
-      }
-      assert(o.entry->packets==step+1 && o.entry->bytes==bytes);
-    }
-    product_flow_runtime_destroy(pool);
+  product_flow_runtime_t *pool=NULL;assert(product_flow_runtime_create(&pool,0,1,63,1)==0);
+  product_packet_facts_t f={.l3_status=1,.l4_status=1,.ip_family=4,.protocol=17,
+    .source_port=42108,.destination_port=5004,.l4_header_length=8};
+  f.source_address[0]=10;f.destination_address[0]=11;
+  product_worker_layout_t layout={1,1};product_owner_assignment_t a;
+  assert(product_owner_assign(&layout,&f,&a)==0);
+  uint64_t bytes=0;
+  for(unsigned step=0;step<7;++step) {
+    uint8_t rtp[13];memcpy(rtp,realtime_rtp_fixture,13);rtp[3]=(uint8_t)(step>1?step-1:1);
+    const uint8_t noise=0xfe;
+    const uint8_t *payload=step==0?&noise:step==1?realtime_stun_fixture:rtp;
+    unsigned length=step==0?1:step==1?sizeof realtime_stun_fixture:13;
+    f.transport_length=8+length;f.packet_length=28+length;bytes+=f.packet_length;
+    product_flow_entry_packet_t in={.facts=&f,.policy={63,1,71},.uid=17,.packet_bytes=f.packet_length,.timestamp=step+1};
+    product_flow_entry_observation_t o;assert(product_flow_entry_observe(pool,&a,&in,0,&o)==0);
+    assert(product_flow_entry_identify(pool,o.slot,63,o.entry->incarnation,&f,payload,length)==0);
+    uint64_t mask=step==0?0:step<4?32768:98304;
+    assert(product_flow_lpi(o.entry)->protocols==mask);
+    assert(o.entry->packets==step+1 && o.entry->bytes==bytes);
   }
-  puts("R4 three-plan PRE/POST cold/hot/set-change full winners and exactly-once owner packets/IP bytes: PASS");
+  product_flow_runtime_destroy(pool);
+  puts("R4 realtime STUN/RTP protocol recognition and exactly-once owner packets/IP bytes: PASS");
 }
 
 static void proxy_boundaries (void)
@@ -1612,11 +1534,5 @@ int main (void)
   mail_sequence ();
   mail_boundaries ();
   mail_lifecycle ();
-  assert (product_static_expression_validate((uint8_t[]){15,0xe8,3,0,0},5)
-          == PRODUCT_L4_POLICY_STATUS_INVALID_RULE); /* reserved catalog ID */
-  assert (product_static_expression_validate((uint8_t[]){15,0xff,3,0,0},5)
-          == PRODUCT_L4_POLICY_STATUS_INVALID_RULE); /* absent catalog ID */
-  assert (product_static_expression_validate((uint8_t[]){15,0xeb,3,0},4)
-          == PRODUCT_L4_POLICY_STATUS_INVALID_RULE); /* truncated operand */
   puts ("published protocol union, no-result retention, bounded lifecycle and stale identity: PASS");
 }

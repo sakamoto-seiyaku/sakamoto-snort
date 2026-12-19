@@ -35,13 +35,13 @@ mod tests {
     #[test]
     fn preset_pack_safe_merge_preserves_user_rules_and_rejects_overflow() {
         let mut user_doc = RuleDocument::empty();
-        user_doc.rules.push(RuleEntry {
-            name: "user-allow".into(),
-            source: USER_RULE_SOURCE.into(),
-            definition: format!(
+        user_doc.rules.push(RuleEntry::new(
+            "user-allow",
+            USER_RULE_SOURCE,
+            format!(
                 "65537 0 10042 {NETWORK_ANY} {IFINDEX_ANY} 10 0 6 3 1 0.0.0.0/0 93.184.216.34/32 0 65535 443 443"
             ),
-        });
+        ));
         user_doc.lists.push(DomainList {
             name: "user-list".into(),
             source: USER_RULE_SOURCE.into(),
@@ -74,19 +74,19 @@ mod tests {
         assert_eq!(added_lists2, 0);
         assert_eq!(merged2.rules.len(), 3);
 
-        // Overflow rejection when existing already has 255 rules
+        // Overflow rejection when existing already has MAX_RULES - 1 rules
         let mut full = RuleDocument::empty();
-        for i in 0..255 {
-            full.rules.push(RuleEntry {
-                name: format!("r{i}"),
-                source: USER_RULE_SOURCE.into(),
-                definition: format!(
+        for i in 0..(MAX_RULES - 1) {
+            full.rules.push(RuleEntry::new(
+                format!("r{i}"),
+                USER_RULE_SOURCE,
+                format!(
                     "0 0 {UID_ANY} {NETWORK_ANY} {IFINDEX_ANY} 100 {i} 6 3 2 * * 0 65535 80 80"
                 ),
-            });
+            ));
         }
         let err = merge_standard_preset(&full).unwrap_err();
-        assert!(err.contains("256"), "unexpected error: {err}");
+        assert!(err.contains(&MAX_RULES.to_string()), "unexpected error: {err}");
     }
 
     #[test]
@@ -124,6 +124,33 @@ mod tests {
             Some(0)
         );
 
+        // list_idx >= 256 (e.g., 300) MUST encode via `12<u16-le>` in both quick_rule & preset
+        // and pass `RuleDocument::validate()`.
+        let mut many_lists = RuleDocument::empty();
+        for idx in 0..300usize {
+            many_lists.lists.push(DomainList {
+                name: format!("existing-{idx}"),
+                source: USER_RULE_SOURCE.into(),
+                syntax: DomainListSyntax::Native,
+                entries: vec![format!("exact d{idx}.example")],
+            });
+        }
+        let (doc_quick_300, _) =
+            merge_quick_rule_from_activity(&many_lists, &dns_item, false).unwrap();
+        doc_quick_300.validate().unwrap();
+        let qf = DirectRuleFields::parse(&doc_quick_300.rules[0].definition).unwrap();
+        assert_eq!(qf.domain_list_index(), Some(300));
+        assert_eq!(qf.expression_hex.as_deref(), Some("122c01"));
+
+        let (doc_preset_300, _, _) = merge_standard_preset(&many_lists).unwrap();
+        doc_preset_300.validate().unwrap();
+        let pf0 = DirectRuleFields::parse(&doc_preset_300.rules[0].definition).unwrap();
+        let pf1 = DirectRuleFields::parse(&doc_preset_300.rules[1].definition).unwrap();
+        assert_eq!(pf0.domain_list_index(), Some(300));
+        assert_eq!(pf0.expression_hex.as_deref(), Some("122c01"));
+        assert_eq!(pf1.domain_list_index(), Some(301));
+        assert_eq!(pf1.expression_hex.as_deref(), Some("122d01"));
+
         let ip_item = ActivityItem {
             domain: None,
             qtype: None,
@@ -145,12 +172,11 @@ mod tests {
 
     #[test]
     fn rule_form_roundtrip_preserves_unexposed_fields() {
-        let entry = RuleEntry {
-            name: "preserve-criteria".into(),
-            source: "user".into(),
-            definition: "7 0 10042 1 5 50 3 6 3 2 10.20.0.0/16 93.184.216.34/32 1024 2048 443 443"
-                .into(),
-        };
+        let entry = RuleEntry::new(
+            "preserve-criteria",
+            "user",
+            "7 0 10042 1 5 50 3 6 3 2 10.20.0.0/16 93.184.216.34/32 1024 2048 443 443",
+        );
         let mut form = RuleForm::from_entry(&entry).expect("parse entry");
         form.priority_text = "40".into();
         let rebuilt = form

@@ -1,5 +1,5 @@
 use sakamoto_control_ipc::{
-    read_frame, ClientError, ControlClient, ControlError, ControlRequest, RuntimeState,
+    read_frame, ControlClient, ControlError, ControlRequest, RuntimeState,
     MAX_FRAME_BYTES,
 };
 use sakamoto_control_ipc::transport::unix::ControlServer;
@@ -244,9 +244,11 @@ fn real_cli_daemon_reads_committed_sqlite_offline_and_cleans_up_on_both_signals(
         );
         assert_eq!(client.ping().unwrap().server_pid, daemon.0.id());
         assert_eq!(client.status().unwrap().state, RuntimeState::Stopped);
-        assert!(
-            matches!(client.rules_export(), Err(ClientError::Remote { code, .. }) if code == "management_unavailable")
-        );
+        let exported = client.rules_export().expect("offline rules.export succeeds");
+        assert_eq!(exported["stage"], "vpp");
+        assert_eq!(exported["result"], 0);
+        assert!(exported["saved_revision"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(exported["active_revision"], 0);
         let observation = client.observations(7).unwrap();
         assert_eq!(observation["capture_state"], "stopped");
         assert_eq!(

@@ -44,8 +44,7 @@ Comment:
  incorporating `product_flow_tcp.c` (BSD-2-Clause) and statically linking
  Sakamoto's Safe Rust protocol verifier (`crates/svi-core`, `crates/svi-ffi`,
  `AGPL-3.0-only`) together with pinned third-party C dependencies
- (`third_party/hev`, `third_party/mbedtls`, `third_party/cares`, and
- `third_party/rax`).
+ (`third_party/hev`, `third_party/mbedtls`, and `third_party/cares`).
 
 Files: third_party/hev/*
 Copyright:
@@ -74,13 +73,6 @@ License: MIT
 Comment:
  Statically linked c-ares wire-only DNS codec (`v1.34.8`, commit
  c7a3138dcfe3bb0eaaf10c0c24c36dc66dc790ab).
-
-Files: third_party/rax/*
-Copyright: 2017-2019 Redis Ltd.
-License: BSD-3-Clause
-Comment:
- Statically compiled Valkey/Redis Rax radix tree (Valkey commit
- 05a9c29c62538519d870d6512978f80ac58a758f).
 
 Files: crates/svi-core/* crates/svi-ffi/* crates/skimg/*
 Copyright: 2026 Sakamoto Project Contributors

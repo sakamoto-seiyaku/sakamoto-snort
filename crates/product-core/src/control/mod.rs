@@ -1,16 +1,14 @@
 //! Session lifecycle and management requests. Transport lives in control-ipc.
 pub(crate) mod activity;
 pub use crate::dispatcher::ControlResult;
-use crate::rules::DirectRuleInput;
 use crate::{
-    DirectRule, ProductCore, RuleConfigRequest, Status, observation::saved_observation_page_value,
+    PolicyAuthority, ProductCore, Status, observation::saved_observation_page_value,
 };
 use sakamoto_control_ipc::{
     ControlError, ControlRequest, ControlRuntimeStatus, MAX_FRAME_BYTES, RuntimeProfile,
 };
 use serde_json::{Value, json};
 use std::io;
-use std::net::IpAddr;
 use std::path::Path;
 
 /// Runs on the session owner, never inside a transport read or write.
@@ -24,11 +22,13 @@ pub trait ControlBackend {
     fn pause(&mut self) -> Result<ControlRuntimeStatus, ControlError>;
     fn resume(&mut self) -> Result<ControlRuntimeStatus, ControlError>;
     fn active_core(&mut self) -> Option<&mut ProductCore>;
+    fn policy_authority_and_core(&mut self) -> (&mut PolicyAuthority, Option<&mut ProductCore>);
     fn observation_store(&self) -> &Path;
 
     fn management(&mut self, request: ControlRequest) -> ControlResult {
         let store = self.observation_store().to_owned();
-        dispatch_management(request, self.active_core(), &store)
+        let (policy, core) = self.policy_authority_and_core();
+        dispatch_management(request, core, policy, &store)
     }
 }
 
@@ -175,13 +175,10 @@ pub fn query_saved_activity_page(
 pub fn dispatch_management(
     request: ControlRequest,
     core: Option<&mut ProductCore>,
+    policy: &mut PolicyAuthority,
     store: &Path,
 ) -> ControlResult {
     use ControlRequest::*;
-    let parse_json = |text: String| {
-        serde_json::from_str(&text)
-            .map_err(|error| ControlError::new("internal_error", error.to_string()))
-    };
     if let Observations(params) = request {
         let cursor = params.cursor;
         return match core {
@@ -194,7 +191,9 @@ pub fn dispatch_management(
                         format!("VPP flow query failed (native code {})", error.code().raw()),
                     )
                 }),
-            Some(core) => Ok(bound_observations(core.observation_page_value(cursor))),
+            Some(core) => Ok(bound_observations(
+                core.observation_page_value_with_policy(cursor, Some(policy)),
+            )),
             None => query_saved_observations(store),
         };
     }
@@ -207,28 +206,29 @@ pub fn dispatch_management(
         }
         return query_saved_activity_page(store, &params);
     }
-    let core = core.ok_or_else(|| {
-        ControlError::new(
-            "management_unavailable",
-            "rules require an active Product Core session",
-        )
-    })?;
-    let mut config = RuleConfigRequest::boxed();
+    // ADR-0011: All policy queries and edits are owned by the privileged Rust
+    // `PolicyAuthority` and work both offline (stopped/paused, active_revision=0)
+    // and online (atomic save -> SKIMG002 compile -> live VPP publish).
     match request {
-        RulesExport => return parse_json(core.rule_import_json(None, 0)),
+        RulesExport => {
+            let reply = policy.export_document(core);
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
+        }
         RulesImport {
             expected_saved_revision,
             document,
         } => {
-            return parse_json(
-                core.rule_import_json(Some(&document.to_string()), expected_saved_revision),
-            );
+            let reply = policy.import_document(&document.to_string(), expected_saved_revision, core);
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
         RulesClear {
             expected_saved_revision,
         } => {
-            config.operation = sakamoto_control_ipc::RULE_CONFIG_OP_REPLACE_ALL;
-            config.expected_saved_revision = expected_saved_revision;
+            let reply = policy.clear_rules(expected_saved_revision, core);
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
         RulesSetDns {
             expected_saved_revision,
@@ -236,34 +236,27 @@ pub fn dispatch_management(
             address,
             port,
         } => {
-            config.operation = sakamoto_control_ipc::RULE_CONFIG_OP_DNS_UPSTREAM;
-            config.expected_saved_revision = expected_saved_revision;
-            let validated = sakamoto_control_ipc::validate_dns_upstream_params(
-                enabled,
-                address.as_deref(),
-                port,
-            )
-            .map_err(|msg| ControlError::new("invalid_argument", msg))?;
-            if let Some(ip_str) = validated.address.as_deref().filter(|_| validated.enabled) {
-                let ip: IpAddr = ip_str.parse().map_err(|_| {
-                    ControlError::new(
-                        "invalid_argument",
-                        "enabled DNS requires an IPv4 or IPv6 address",
-                    )
-                })?;
-                config.dns.enabled = 1;
-                config.dns.port = u32::from(validated.port);
-                match ip {
-                    IpAddr::V4(v4) => {
-                        config.dns.family = sakamoto_control_ipc::IpFamily::V4.raw();
-                        config.dns.address[..4].copy_from_slice(&v4.octets());
-                    }
-                    IpAddr::V6(v6) => {
-                        config.dns.family = sakamoto_control_ipc::IpFamily::V6.raw();
-                        config.dns.address = v6.octets();
-                    }
-                }
-            }
+            let reply = policy
+                .set_dns_simple(
+                    expected_saved_revision,
+                    enabled,
+                    address.as_deref(),
+                    port,
+                    core,
+                )
+                .map_err(|msg| ControlError::new("invalid_argument", msg))?;
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
+        }
+        RulesSetDnsSpec {
+            expected_saved_revision,
+            spec,
+        } => {
+            let reply = policy
+                .set_dns_spec(expected_saved_revision, spec, core)
+                .map_err(|msg| ControlError::new("invalid_argument", msg))?;
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
         RulesSetNetworkGate {
             expected_saved_revision,
@@ -271,62 +264,16 @@ pub fn dispatch_management(
             network_context,
             blocked,
         } => {
-            let gate =
-                sakamoto_control_ipc::DirectRuleFields::network_gate(uid, network_context, blocked)
-                    .map_err(|msg| ControlError::new("invalid_argument", msg))?;
-            let binary = gate
-                .to_binary()
-                .map_err(|msg| ControlError::new("invalid_argument", msg))?;
-            config.operation = sakamoto_control_ipc::RULE_CONFIG_OP_NETWORK_DISABLE;
-            config.expected_saved_revision = expected_saved_revision;
-            config.count = 1;
-            config.rules[0] = DirectRule::from_binary(binary);
+            let reply =
+                policy.set_network_gate(expected_saved_revision, uid, network_context, blocked, core);
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
-        _ => {
-            return Err(ControlError::new(
-                "unknown_method",
-                "not a management request",
-            ));
-        }
+        _ => Err(ControlError::new(
+            "unknown_method",
+            "not a management request",
+        )),
     }
-    let status = core.rule_config_boxed(&config).map_err(|error| {
-        ControlError::new(
-            "rule_request_failed",
-            format!(
-                "VPP request failed (native code {}); query saved state before retrying",
-                error.code().raw()
-            ),
-        )
-    })?;
-    let reply = sakamoto_control_ipc::RulesMutationReply {
-        stage: None,
-        code: None,
-        error: None,
-        generation: status.generation,
-        saved_revision: status.saved_revision,
-        active_revision: status.active_revision,
-        result: status.result,
-        save_error: status.save_error,
-        compile_error: status.compile_error,
-        error_index: status.error_index,
-        compiler_status: status.compiler_status,
-        saved_rule_count: status.count,
-        active_rule_count: status.active_count,
-        dns: Some(sakamoto_control_ipc::DnsEndpointState::from_vpp_raw(
-            status.dns.enabled,
-            status.dns.family,
-            status.dns.address,
-            status.dns.port,
-        )),
-        active_dns: Some(sakamoto_control_ipc::DnsEndpointState::from_vpp_raw(
-            status.active_dns.enabled,
-            status.active_dns.family,
-            status.active_dns.address,
-            status.active_dns.port,
-        )),
-    };
-    serde_json::to_value(reply)
-        .map_err(|error| ControlError::new("internal_error", error.to_string()))
 }
 
 #[cfg(test)]
@@ -456,10 +403,13 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_management_observations_handles_live_nonzero_cursor_and_offline_corrupt_store() {
+    fn dispatch_management_observations_and_offline_rules_work_without_live_core() {
         let root = std::env::temp_dir().join(format!("sakamoto-ctrl-obs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        let mut policy =
+            PolicyAuthority::open(root.join("canonical-policy.json"), root.join("skimg2"))
+                .unwrap();
 
         // Offline missing store
         let missing = root.join("missing.json");
@@ -468,6 +418,7 @@ mod tests {
                 cursor: 0,
             }),
             None,
+            &mut policy,
             &missing,
         )
         .expect("offline missing observations");
@@ -475,6 +426,29 @@ mod tests {
             serde_json::from_str(&crate::observation::saved_observation_page_json(&missing))
                 .unwrap();
         assert_eq!(res, bound_observations(expected));
+
+        // Offline rules export + DNS edit succeed while stopped (active_revision == 0)
+        let exported =
+            dispatch_management(ControlRequest::RulesExport, None, &mut policy, &missing)
+                .expect("offline rules export");
+        assert_eq!(exported["saved_revision"], 1);
+        assert_eq!(exported["active_revision"], 0);
+
+        let dns_set = dispatch_management(
+            ControlRequest::RulesSetDns {
+                expected_saved_revision: 1,
+                enabled: true,
+                address: Some("1.1.1.1".into()),
+                port: Some(53),
+            },
+            None,
+            &mut policy,
+            &missing,
+        )
+        .expect("offline dns update");
+        assert_eq!(dns_set["result"], 0);
+        assert_eq!(dns_set["saved_revision"], 2);
+        assert_eq!(dns_set["active_revision"], 0);
 
         // Offline corrupt store
         let corrupt = root.join("corrupt.json");
@@ -484,23 +458,25 @@ mod tests {
                 cursor: 0,
             }),
             None,
+            &mut policy,
             &corrupt,
         )
         .expect("offline corrupt observations");
         assert_eq!(res["error"], "history_query_failed");
         assert_eq!(res["consumer"]["query_fresh"], false);
 
-        // Live path with cursor = 0 matches observation_page_json(0)
+        // Live path with cursor = 0 matches observation_page_value_with_policy(0, Some(&policy))
         let mut core = ProductCore::disconnected_for_test(4);
         let live_page0 = dispatch_management(
             ControlRequest::Observations(sakamoto_control_ipc::ObservationsQueryParams {
                 cursor: 0,
             }),
             Some(&mut core),
+            &mut policy,
             &missing,
         )
         .expect("live page 0");
-        let expected_page0: Value = serde_json::from_str(&core.observation_page_json(0)).unwrap();
+        let expected_page0 = core.observation_page_value_with_policy(0, Some(&policy));
         assert_eq!(live_page0, bound_observations(expected_page0));
 
         // Live path with non-zero cursor returns observation_query_failed when disconnected
@@ -509,6 +485,7 @@ mod tests {
                 cursor: 32,
             }),
             Some(&mut core),
+            &mut policy,
             &missing,
         )
         .unwrap_err();

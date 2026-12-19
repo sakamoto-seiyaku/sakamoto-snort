@@ -1,13 +1,14 @@
 //! Shared command-line client; the Android binary links no Product Core or VPP code.
 use crate::{
-    ClientError, ControlClient, NetworkContext, RuntimeProfile, Timeouts, MAX_FRAME_BYTES,
+    ActivityKind, ActivityPageParams, ClientError, ControlClient, NetworkContext, RuntimeProfile,
+    Timeouts, MAX_FRAME_BYTES,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{self, Read};
 use std::time::Duration;
 
-pub const USAGE: &str = "control --socket PATH [--timeout-ms N] METHOD [ARGUMENTS]\n    ping | status | start [root|vpn|linux_host] | stop | pause | resume\n    rules-export | rules-import REVISION JSON_FILE | rules-clear REVISION\n    rules-set-dns REVISION (off|IP [PORT])\n    rules-set-network-gate REVISION UID (wifi|mobile|vpn) (block|allow)\n    observations [CURSOR]";
+pub const USAGE: &str = "control --socket PATH [--timeout-ms N] METHOD [ARGUMENTS]\n    ping | status | start [root|vpn|linux_host] | stop | pause | resume\n    rules-export | rules-import REVISION JSON_FILE | rules-clear REVISION\n    rules-set-dns REVISION (off|IP [PORT]) | rules-set-dns-spec REVISION JSON_FILE\n    rules-set-network-gate REVISION UID (wifi|mobile|vpn) (block|allow)\n    observations [CURSOR] | activity-page [connections|dns] [LIMIT]";
 
 pub fn run(args: impl IntoIterator<Item = String>) -> i32 {
     match run_command(args.into_iter().collect()) {
@@ -143,6 +144,23 @@ fn run_command(args: Vec<String>) -> Result<(Value, bool), CliError> {
             let rejected = reply.is_rejected();
             reply_value(reply, rejected)
         }
+        ["rules-set-dns-spec", revision, file] => {
+            let mut input = Vec::new();
+            let load = |error: io::Error| ClientError::Transport(error);
+            std::fs::File::open(file)
+                .map_err(load)?
+                .take(MAX_FRAME_BYTES as u64 + 1)
+                .read_to_end(&mut input)
+                .map_err(load)?;
+            if input.len() > MAX_FRAME_BYTES {
+                return Err(CliError::Arguments);
+            }
+            let spec: crate::DnsConfigSpec =
+                serde_json::from_slice(&input).map_err(|e| ClientError::Protocol(e.to_string()))?;
+            let reply = client.rules_set_dns_spec_reply(number(revision)?, spec)?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
+        }
         ["rules-set-network-gate", revision, uid, context, action] => {
             let context = match *context {
                 "wifi" => NetworkContext::Wifi,
@@ -166,6 +184,36 @@ fn run_command(args: Vec<String>) -> Result<(Value, bool), CliError> {
         }
         ["observations"] => Ok((client.observations(0)?, false)),
         ["observations", cursor] => Ok((client.observations(number(cursor)?)?, false)),
+        ["activity-page"] => value(client.activity_page(ActivityPageParams::default())?),
+        ["activity-page", arg] => {
+            let params = match *arg {
+                "connections" => ActivityPageParams {
+                    kind: ActivityKind::Connections,
+                    ..ActivityPageParams::default()
+                },
+                "dns" => ActivityPageParams {
+                    kind: ActivityKind::Dns,
+                    ..ActivityPageParams::default()
+                },
+                limit => ActivityPageParams {
+                    limit: number(limit)?,
+                    ..ActivityPageParams::default()
+                },
+            };
+            value(client.activity_page(params)?)
+        }
+        ["activity-page", kind, limit] => {
+            let kind = match *kind {
+                "connections" => ActivityKind::Connections,
+                "dns" => ActivityKind::Dns,
+                _ => return Err(CliError::Arguments),
+            };
+            value(client.activity_page(ActivityPageParams {
+                kind,
+                limit: number(limit)?,
+                ..ActivityPageParams::default()
+            })?)
+        }
         _ => Err(CliError::Arguments),
     }
 }

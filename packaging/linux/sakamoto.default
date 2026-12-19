@@ -13,7 +13,8 @@ SAKAMOTO_VPP_MODE=auto
 # Control IPC socket and persistent state paths.
 SAKAMOTO_CONTROL_SOCKET=/run/sakamoto/control.sock
 SAKAMOTO_OBSERVATION_STORE=/var/lib/sakamoto/observation/overall.json
-SAKAMOTO_RULE_CONFIG_PATH=/var/lib/sakamoto/rules.conf
+SAKAMOTO_POLICY_CONFIG_PATH=/var/lib/sakamoto/policy/canonical-policy.json
+SAKAMOTO_PRODUCT_SKIMG2_DIR=/var/lib/sakamoto/policy/skimg2
 
 # Non-root desktop UID allowlist for per-UID sockets (<socket>.uid-<UID>):
 #   auto        - root (0) plus local human login accounts (UID 1000..59999).

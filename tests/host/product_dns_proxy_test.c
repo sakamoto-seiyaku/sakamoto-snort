@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns_proxy.h"
+#include "product_dns_test_policy.h"
 #include "product_cares.h"
 #include <assert.h>
 #include <stdio.h>
@@ -69,18 +70,11 @@ static int acquire (void *context, const product_dns_proxy_input_t *input,
 
 static void denied_query_replies_refused_without_dispatch (void)
 {
-  static product_l4_policy_view_t view;
-  sakamoto_product_domains_t lists = {.list_count=1,.entry_count=1,
-    .entries={{.length=11,.name="example.com"}}};
-  product_domains_t *domains = NULL;
-  assert (!product_domains_build (&lists, &domains));
-  product_l4_policy_rule_t rule = {.uid=10123,.rule_id=315,.reason_id=315,.action=2,
-    .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-    .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  product_l4_policy_status_t compiled = product_l4_policy_compile (&view, &rule, 1);
-  if (compiled) fprintf (stderr, "proxy fixture rule compile status=%u reason=%u\n", compiled, rule.reason_id);
-  assert (!compiled);
+  static product_dns_test_policy_t policy;
+  memset (&policy, 0, sizeof (policy));
+  policy.count = 1;
+  policy.rules[0] = (product_dns_test_rule_t){.uid=10123,.rule_id=315,.reason_id=315,.priority=1,.action=2,
+    .match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
   product_dns_proxy_input_t input = {
     .context={.caller=PRODUCT_DNS_CALLER_PLATFORM_APP,
       .packet={.uid=10123,.uid_known=1,.family=4,.protocol=17,
@@ -90,9 +84,10 @@ static void denied_query_replies_refused_without_dispatch (void)
     .identity={.generation=77,.network_revision=5,.now_us=100,.profile=1},
     .token=17,.route_revision=3,.slot=UINT32_MAX,
   };
-  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.view=&view,
+  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.policy_ctx=&policy,
+    .eval=product_dns_test_policy_eval,
     .identity={77,3,123,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
-  snapshot.context.domains=domains; snapshot.context.domains_available=1;
+  snapshot.context.domains_available=1;
   product_dns_proxy_route_t route = {.enabled=1,.family=4,.port=53,
     .address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks = {.send=send_query,.reply=reply,.acquire=acquire};
@@ -131,31 +126,30 @@ static void denied_query_replies_refused_without_dispatch (void)
   assert (!memcmp (received + 2, answer + 2, sizeof (answer) - 2));
   assert (completed.result == PRODUCT_DNS_PROXY_UPSTREAM && completed.query.caller == 0);
   /* A completed query permission cannot freeze policy while transport waits. */
-  rule.action=1; assert (!product_l4_policy_compile (&view, &rule, 1));
+  policy.rules[0].action=1;
   input.token=19; input.context.caller=PRODUCT_DNS_CALLER_PLATFORM_APP;
   snapshot.context.caller=PRODUCT_DNS_CALLER_PLATFORM_APP; snapshot.identity.revision=4;
   assert (product_dns_proxy_submit (proxy, &input, question, sizeof (question), &snapshot));
   assert (sends == 2 && replies == 2);
   memcpy (answer, sent, sizeof (question)); answer[2]=0x81; answer[3]=0x80; answer[7]=1;
-  rule.action=2; rule.rule_id=316; rule.reason_id=316;
-  assert (!product_l4_policy_compile (&view, &rule, 1));
+  policy.rules[0].action=2; policy.rules[0].rule_id=316; policy.rules[0].reason_id=316;
   current_snapshot=snapshot; current_snapshot.identity.revision=5;
   product_dns_proxy_answer (proxy, &sent_key, PRODUCT_DNS_PROXY_UDP, answer, sizeof (answer), 201);
   assert (replies == 3 && sends == 2 && (received[3] & 15) == 5);
   assert (completed.result == PRODUCT_DNS_PROXY_REFUSED && completed.match.rule_id == 316);
   assert (completed.query_policy.revision == 4 && completed.policy.revision == 5);
-  product_dns_proxy_close (proxy); product_domains_destroy (domains);
+  product_dns_proxy_close (proxy);
 }
 
 static void malformed_and_opcode_errors_keep_their_source (void)
 {
-  static product_l4_policy_view_t view;
-  assert (!product_l4_policy_compile (&view, NULL, 0));
+  static product_dns_test_policy_t policy;
+  memset (&policy, 0, sizeof (policy));
   product_dns_proxy_input_t input = {.identity={.generation=78,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .ports_available=1,.source_port=40001,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.view=&view,
+  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,
     .identity={78,1,456,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
   product_dns_proxy_route_t route = {.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks = {.send=send_query,.reply=reply};
@@ -183,13 +177,13 @@ static void malformed_and_opcode_errors_keep_their_source (void)
 
 static void udp_tc_continues_same_request_and_respects_client_capacity (void)
 {
-  static product_l4_policy_view_t view;
-  assert (!product_l4_policy_compile (&view, NULL, 0));
+  static product_dns_test_policy_t policy;
+  memset (&policy, 0, sizeof (policy));
   product_dns_proxy_input_t input = {.identity={.generation=79,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .ports_available=1,.source_port=40002,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.view=&view,
+  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,
     .identity={79,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
   product_dns_proxy_route_t route = {.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks = {.send=send_query,.reply=reply,.acquire=acquire};
@@ -251,13 +245,13 @@ static void udp_tc_continues_same_request_and_respects_client_capacity (void)
 
 static void request_lifetime_is_bounded_and_late_events_are_inert (void)
 {
-  static product_l4_policy_view_t view;
-  assert (!product_l4_policy_compile (&view,NULL,0));
+  static product_dns_test_policy_t policy;
+  memset (&policy, 0, sizeof (policy));
   product_dns_proxy_input_t input = {.identity={.generation=80,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .ports_available=1,.source_port=40003,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.view=&view,
+  product_dns_proxy_snapshot_t snapshot = {.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,
     .identity={80,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
   product_dns_proxy_route_t route = {.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks = {.send=send_query,.reply=reply,.cancel=cancel,.acquire=acquire};
@@ -305,13 +299,13 @@ static void request_lifetime_is_bounded_and_late_events_are_inert (void)
 
 static void capacity_returns_failure_and_never_relabels_policy (void)
 {
-  static product_l4_policy_view_t view;
-  assert (!product_l4_policy_compile (&view,NULL,0));
+  static product_dns_test_policy_t policy;
+  memset (&policy, 0, sizeof (policy));
   product_dns_proxy_input_t input={.identity={.generation=81,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .uid=10123,.uid_known=1,.ports_available=1,.source_port=40004,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot={.context=input.context,.view=&view,.identity={81,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
+  product_dns_proxy_snapshot_t snapshot={.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,.identity={81,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
   product_dns_proxy_route_t route={.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply,.cancel=cancel,.acquire=acquire};
   product_dns_proxy_t *proxy=product_dns_proxy_open (81,&route,&callbacks,NULL);
@@ -332,16 +326,14 @@ static void capacity_returns_failure_and_never_relabels_policy (void)
   assert ((received[3]&15)==2 && completed.result==PRODUCT_DNS_PROXY_CAPACITY && !completed.match.rule_id);
   product_dns_proxy_resources_t resources=product_dns_proxy_resources (proxy);
   assert (resources.active==64 && resources.high_water==64 && resources.capacity==1);
-  product_l4_policy_rule_t deny={.uid=10123,.rule_id=315,.reason_id=315,.action=2,
-    .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX};
-  assert (!product_l4_policy_compile (&view,&deny,1));
+  policy.count=1;
+  policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=315,.reason_id=315,.priority=1,.action=2};
   ++input.token;
   assert (product_dns_proxy_submit (proxy,&input,distinct,sizeof (distinct),&snapshot));
   assert (replies==before_replies+2 && completed.result==PRODUCT_DNS_PROXY_REFUSED && (received[3]&15)==5);
   assert (sends==before_sends+64 && product_dns_proxy_resources (proxy).capacity==1);
   product_dns_proxy_stop (proxy,200); product_dns_proxy_close (proxy);
-  assert (!product_l4_policy_compile (&view,NULL,0));
+  policy.count=0;
   proxy=product_dns_proxy_open (81,&route,&callbacks,NULL);
   product_dns_proxy_other_bytes (proxy,PRODUCT_DNS_WORK_BYTES);
   assert (product_dns_proxy_submit (proxy,&input,distinct,sizeof (distinct),&snapshot));
@@ -352,12 +344,12 @@ static void capacity_returns_failure_and_never_relabels_policy (void)
 
 static void completed_response_wins_same_round_cancel (void)
 {
-  static product_l4_policy_view_t view;assert(!product_l4_policy_compile(&view,NULL,0));
+  static product_dns_test_policy_t policy;memset(&policy,0,sizeof(policy));
   product_dns_proxy_input_t input={.identity={.generation=82,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .ports_available=1,.source_port=40005,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot={.context=input.context,.view=&view,.identity={82,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
+  product_dns_proxy_snapshot_t snapshot={.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,.identity={82,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
   product_dns_proxy_route_t route={.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply,.cancel=cancel,.acquire=acquire};
   product_dns_proxy_t *proxy=product_dns_proxy_open(82,&route,&callbacks,NULL);assert(proxy);
@@ -374,12 +366,12 @@ static void completed_response_wins_same_round_cancel (void)
 
 static void upstream_ids_are_retired_for_the_whole_request_window (void)
 {
-  static product_l4_policy_view_t view;assert(!product_l4_policy_compile(&view,NULL,0));
+  static product_dns_test_policy_t policy;memset(&policy,0,sizeof(policy));
   product_dns_proxy_input_t input={.identity={.generation=83,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .ports_available=1,.source_port=40006,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot={.context=input.context,.view=&view,.identity={83,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
+  product_dns_proxy_snapshot_t snapshot={.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,.identity={83,1,789,0},.network_revision=input.identity.network_revision,.route_revision=input.route_revision};
   product_dns_proxy_route_t route={.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply,.cancel=cancel,.acquire=acquire};
   product_dns_proxy_t *proxy=product_dns_proxy_open(83,&route,&callbacks,NULL);assert(proxy);
@@ -404,13 +396,13 @@ static void upstream_ids_are_retired_for_the_whole_request_window (void)
 
 static void valid_query_codec_capacity_returns_servfail (void)
 {
-  static product_l4_policy_view_t view;
-  assert(!product_l4_policy_compile(&view,NULL,0));
+  static product_dns_test_policy_t policy;
+  memset(&policy,0,sizeof(policy));
   product_dns_proxy_input_t input={.identity={.generation=84,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .ports_available=1,.source_port=40007,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot={.context=input.context,.view=&view,
+  product_dns_proxy_snapshot_t snapshot={.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,
     .identity={84,1,789,0},.route_revision=1};
   product_dns_proxy_route_t route={.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply};
@@ -469,13 +461,13 @@ static void observe_completed (void *context, const product_dns_proxy_event_t *e
 
 static void edns_local_errors_and_truncation_remain_deliverable (void)
 {
-  static product_l4_policy_view_t view;
-  assert(!product_l4_policy_compile(&view,NULL,0));
+  static product_dns_test_policy_t policy;
+  memset(&policy,0,sizeof(policy));
   product_dns_proxy_input_t input={.identity={.generation=85,.profile=1,.now_us=100},
     .token=1,.route_revision=1,.slot=UINT32_MAX,
     .context={.packet={.family=4,.protocol=17,.direction=3,.direction_known=1,
       .ports_available=1,.source_port=40008,.destination_port=53}}};
-  product_dns_proxy_snapshot_t snapshot={.context=input.context,.view=&view,
+  product_dns_proxy_snapshot_t snapshot={.context=input.context,.policy_ctx=&policy,.eval=product_dns_test_policy_eval,
     .identity={85,1,789,0},.route_revision=1};
   product_dns_proxy_route_t route={.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
   product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply,.acquire=acquire,

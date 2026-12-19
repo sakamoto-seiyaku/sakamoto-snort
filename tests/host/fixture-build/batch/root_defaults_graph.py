@@ -54,8 +54,9 @@ typedef struct {
  u64 primary_published,primary_received,primary_rejected,primary_rejected_credit,primary_rejected_enqueue,owner_delivery_checks,owner_delivery_failures;
  u64 published_by_owner[2],credit_reject_by_owner[2],enqueue_reject_by_owner[2];
  u64 completion_returns,completion_deferred,completion_retry_attempts,completion_pending_returns;
- u32 l4_policy_bank_readers[2],l4_policy_active_bank,policy_publish_sequence;
- u64 l4_policy_banks[2],l4_policy_view_active,lifecycle_terminal_intents,lifecycle_settlements,lifecycle_returns;
+ u32 dns_bank_readers[2],dns_active_bank,dns_publish_sequence,policy_publish_sequence;
+ struct { u64 generation, dns_revision; } dns_banks[2];
+ u64 l4_policy_view_active,lifecycle_terminal_intents,lifecycle_settlements,lifecycle_returns;
  u32 primary_credit_limit,primary_ring_slots,completion_ring_slots;
  struct { u32 value; } handoff_credits[2];
  u32 primary_frame_queue,completion_return_frame_queue;
@@ -68,8 +69,14 @@ static product_packet_graph_main_t product_packet_graph_main;
 static int skimg2_allow_lease_last = -1;
 static int skimg2_allow_lease_fail = 0;
 #define PRODUCT_SKIMG_OK 0
-static u32 product_policy_bank_readers_total(const product_packet_graph_main_t *g, u32 bank){
- return __atomic_load_n(&g->l4_policy_bank_readers[bank], __ATOMIC_SEQ_CST);
+static void product_packet_graph_policy_writer_lock(product_packet_graph_main_t *g){(void)g;}
+static void product_packet_graph_policy_writer_unlock(product_packet_graph_main_t *g){(void)g;}
+static u32 product_dns_bank_readers_total(const product_packet_graph_main_t *g, u32 bank){
+ return __atomic_load_n(&g->dns_bank_readers[bank], __ATOMIC_SEQ_CST);
+}
+static int product_skimg2_slot_is_active(const int *slot){
+ (void)slot;
+ return 0;
 }
 static int product_skimg2_slot_set_allow_lease(int *slot, int allow){
  assert(slot == &product_packet_graph_main.skimg2_slot);
@@ -104,7 +111,6 @@ static int unformat(unformat_input_t *input,const char *pattern,...){
 typedef enum {PRODUCT_HANDOFF_PRIMARY,PRODUCT_HANDOFF_CORRECTIVE} product_handoff_stage_t;
 static int product_packet_graph_flow_pools_reset(product_packet_graph_main_t *g){assert(g);calls++;return 1;}
 static void product_packet_graph_flow_pools_abort(product_packet_graph_main_t *g){assert(g);calls++;}
-static void product_policy_domains_clear(product_packet_graph_main_t *g){assert(g);calls++;}
 static int product_core_policy_start(u64 gen){assert(gen);calls++;return policy_ready;}
 /* Root DNS lifetime is a controlled dependency of this startup/default seam. */
 static int product_root_dns_adapter_start(vlib_main_t *vm,u64 gen,unsigned owners){

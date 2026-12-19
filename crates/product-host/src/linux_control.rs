@@ -6,7 +6,7 @@ use sakamoto_control_ipc::{
 use sakamoto_product_core_lib::control::{
     dispatch_management, query_saved_observations, update_core_status, ControlBackend, ControlResult,
 };
-use sakamoto_product_core_lib::ProductCore;
+use sakamoto_product_core_lib::{PolicyAuthority, ProductCore};
 use std::ffi::c_int;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -19,6 +19,7 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "serve-control --socket PATH --observation-store SQLITE \
+[--policy-config PATH] [--skimg2-dir PATH] \
 [--vpp-socket PATH] [--generation N] [--start-command SHELL] [--stop-command SHELL] \
 [--allowed-uid UID]... [--ready-file PATH]";
 
@@ -42,6 +43,8 @@ extern "C" fn request_shutdown(_: c_int) {
 struct Options {
     socket: PathBuf,
     store: PathBuf,
+    policy_config: Option<PathBuf>,
+    skimg2_dir: Option<PathBuf>,
     vpp: Option<PathBuf>,
     generation: Option<u64>,
     start: Option<String>,
@@ -64,6 +67,12 @@ impl Options {
                 }
                 "--observation-store" if options.store.as_os_str().is_empty() => {
                     options.store = value.into()
+                }
+                "--policy-config" if options.policy_config.is_none() => {
+                    options.policy_config = Some(value.into())
+                }
+                "--skimg2-dir" if options.skimg2_dir.is_none() => {
+                    options.skimg2_dir = Some(value.into())
                 }
                 "--vpp-socket" if options.vpp.is_none() => options.vpp = Some(value.into()),
                 "--generation" if options.generation.is_none() => {
@@ -98,6 +107,7 @@ impl Options {
 struct LinuxBackend {
     vpp: Option<PathBuf>,
     store: PathBuf,
+    policy: PolicyAuthority,
     core: Option<ProductCore>,
     state: ControlRuntimeStatus,
     next_generation: Option<u64>,
@@ -108,10 +118,33 @@ struct LinuxBackend {
 }
 
 impl LinuxBackend {
-    fn new(options: &Options) -> Self {
-        Self {
+    fn new(options: &Options) -> Result<Self, String> {
+        let (default_policy, default_skimg2) =
+            PolicyAuthority::default_paths_near_store(&options.store);
+        let policy_path = options
+            .policy_config
+            .clone()
+            .or_else(|| {
+                std::env::var_os("SAKAMOTO_POLICY_CONFIG_PATH")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or(default_policy);
+        let skimg2_dir = options
+            .skimg2_dir
+            .clone()
+            .or_else(|| {
+                std::env::var_os("SAKAMOTO_PRODUCT_SKIMG2_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or(default_skimg2);
+        let policy = PolicyAuthority::open(policy_path, skimg2_dir)
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
             vpp: options.vpp.clone(),
             store: options.store.clone(),
+            policy,
             core: None,
             state: ControlRuntimeStatus::stopped(Platform::Linux, RuntimeProfile::LinuxHost, 0),
             next_generation: options.generation.or(options.start.as_ref().map(|_| 1)),
@@ -119,7 +152,7 @@ impl LinuxBackend {
             stop_command: options.stop.clone(),
             managed_start: false,
             pending_hooks: PendingHooks::default(),
-        }
+        })
     }
 
     fn fail(&mut self, error: ControlError) -> ControlError {
@@ -160,7 +193,17 @@ impl LinuxBackend {
             self.state.generation = generation;
             self.managed_start = true;
             if let Some(command) = &self.start_command {
-                run_hook(command, vpp, generation, false, &mut self.pending_hooks)?;
+                run_hook(
+                    command,
+                    vpp,
+                    generation,
+                    false,
+                    Some((
+                        self.policy.skimg2_dir(),
+                        self.policy.current_skimg_filename(),
+                    )),
+                    &mut self.pending_hooks,
+                )?;
             }
         }
         let deadline = Instant::now() + START_LIMIT;
@@ -181,9 +224,15 @@ impl LinuxBackend {
                             "VPP did not report core readiness",
                         ));
                     }
+                    // Synchronize canonical SKIMG002 and DNS route config immediately
+                    // on connect so offline edits take effect at generation start.
+                    self.policy
+                        .sync_to_live(&mut core)
+                        .map_err(|error| ControlError::new("policy_sync_failed", error))?;
+                    let live_status = core.query().unwrap_or(status);
                     // A control-only Host VPP instance has no adapter graph
                     // and deliberately does not publish an observation socket.
-                    if status.product_graph_enabled != 0 {
+                    if live_status.product_graph_enabled != 0 {
                         core.start_observation_at(&self.store)
                             .map_err(|error| ControlError::new("observation_start_failed", error))?;
                     }
@@ -192,7 +241,7 @@ impl LinuxBackend {
                     self.state.health = "ok".into();
                     self.state.error_code = None;
                     self.state.error_message = None;
-                    update_core_status(&mut self.state, &status);
+                    update_core_status(&mut self.state, &live_status);
                     return Ok(());
                 }
                 Err(error)
@@ -224,7 +273,14 @@ impl LinuxBackend {
         let Some(vpp) = self.vpp.as_deref() else {
             return Err(ControlError::new("unsupported", "no VPP socket configured"));
         };
-        run_hook(command, vpp, self.state.generation, shutdown, &mut self.pending_hooks)?;
+        run_hook(
+            command,
+            vpp,
+            self.state.generation,
+            shutdown,
+            None,
+            &mut self.pending_hooks,
+        )?;
         self.managed_start = false;
         self.core.take();
         self.state = ControlRuntimeStatus::stopped(
@@ -332,10 +388,11 @@ impl ControlBackend for LinuxBackend {
 
     fn management(&mut self, request: ControlRequest) -> ControlResult {
         if matches!(request, ControlRequest::ActivityPage(_)) {
-            return dispatch_management(request, self.core.as_mut(), &self.store);
+            return dispatch_management(request, self.core.as_mut(), &mut self.policy, &self.store);
         }
         let observation = matches!(request, ControlRequest::Observations(_));
-        let result = dispatch_management(request, self.core.as_mut(), &self.store);
+        let result =
+            dispatch_management(request, self.core.as_mut(), &mut self.policy, &self.store);
         let probe = match &result {
             Ok(value) if observation => value["vpp"].get("error").is_some()
                 || value["current_flows"].get("error").is_some()
@@ -359,6 +416,10 @@ impl ControlBackend for LinuxBackend {
 
     fn active_core(&mut self) -> Option<&mut ProductCore> {
         self.core.as_mut()
+    }
+
+    fn policy_authority_and_core(&mut self) -> (&mut PolicyAuthority, Option<&mut ProductCore>) {
+        (&mut self.policy, self.core.as_mut())
     }
 
     fn observation_store(&self) -> &Path {
@@ -392,17 +453,24 @@ fn run_hook(
     path: &Path,
     generation: u64,
     shutdown: bool,
+    boot_policy: Option<(&Path, &str)>,
     pending: &mut PendingHooks,
 ) -> Result<(), ControlError> {
     let report = |e: io::Error| ControlError::new("vpp_hook_failed", e.to_string());
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
         .arg(command)
         .env("SAKAMOTO_VPP_SOCKET", path)
-        .env("SAKAMOTO_GENERATION", generation.to_string())
-        .process_group(0)
-        .spawn()
-        .map_err(report)?;
+        .env("SAKAMOTO_GENERATION", generation.to_string());
+    if let Some((skimg2_dir, boot_name)) = boot_policy {
+        cmd.env("SAKAMOTO_PRODUCT_SKIMG2_DIR", skimg2_dir)
+            .env("SAKAMOTO_PRODUCT_SKIMG2_BOOT_PATH", boot_name)
+            .env(
+                "SAKAMOTO_PRODUCT_DNS_BOOT_PATH",
+                sakamoto_product_core_lib::policy::DNS_BOOT_FILENAME,
+            );
+    }
+    let mut child = cmd.process_group(0).spawn().map_err(report)?;
     let deadline = Instant::now() + START_LIMIT;
     loop {
         if let Some(status) = child.try_wait().map_err(report)? {
@@ -485,7 +553,7 @@ fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             return Err(io::Error::last_os_error().into());
         }
     }
-    let mut backend = LinuxBackend::new(&options);
+    let mut backend = LinuxBackend::new(&options).map_err(io::Error::other)?;
     if options.vpp.as_ref().is_some_and(|path| path.exists()) && options.generation.is_some() {
         if let Err(error) = backend.connect(false) {
             eprintln!("serve-control: initial VPP attachment failed: {error}");
@@ -563,6 +631,8 @@ mod tests {
     fn test_options(store: PathBuf) -> Options {
         Options {
             socket: store.with_extension("sock"),
+            policy_config: None,
+            skimg2_dir: None,
             vpp: None,
             generation: Some(1),
             store,
@@ -606,7 +676,7 @@ mod tests {
         let store = root.join("overall.json");
         seed_saved_store(&store);
 
-        let mut backend = LinuxBackend::new(&test_options(store));
+        let mut backend = LinuxBackend::new(&test_options(store)).expect("init backend");
         let reply = backend
             .management(ControlRequest::Observations(
                 sakamoto_control_ipc::ObservationsQueryParams { cursor: 0 },
@@ -631,7 +701,7 @@ mod tests {
         seed_saved_store(&store);
 
         for cursor in [0u32, 64u32] {
-            let mut backend = LinuxBackend::new(&test_options(store.clone()));
+            let mut backend = LinuxBackend::new(&test_options(store.clone())).expect("init backend");
             backend.state.state = RuntimeState::Running;
             backend.core = Some(ProductCore::disconnected_for_test(11));
 

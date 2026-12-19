@@ -1,12 +1,14 @@
 use super::active_session::ActiveSessionSlot;
 use super::handle::{ProductCoreHandle, socket_path};
-use product_core::{ErrorCode, ProductBytes, ProductCore, RequestDispatcher, Status, ipc};
+use product_core::{
+    ErrorCode, PolicyAuthority, ProductBytes, ProductCore, RequestDispatcher, Status, ipc,
+};
 use std::os::raw::c_uint;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(test)]
-use std::sync::{Condvar, Mutex};
+use std::sync::Condvar;
 
 // Control IPC keeps this callback owner for lifecycle/status calls only
 // (`status`, `runtime.start`, `runtime.stop`, `runtime.pause`, `runtime.resume`).
@@ -25,12 +27,14 @@ type ControlCall = unsafe extern "C" fn(
 pub struct ProductControlServer {
     server: ipc::transport::unix::ControlServer,
     slot: Arc<ActiveSessionSlot<ProductCore>>,
+    policy: Arc<Mutex<PolicyAuthority>>,
 }
 
 struct ForeignControl {
     owner: *mut std::ffi::c_void,
     call: ControlCall,
     slot: Arc<ActiveSessionSlot<ProductCore>>,
+    policy: Arc<Mutex<PolicyAuthority>>,
 }
 
 // The host guarantees concurrent callback safety. The host owns the context
@@ -149,6 +153,9 @@ impl RequestDispatcher for &ForeignControl {
             _ => {
                 let lease = self.slot.acquire();
                 let store = lease.observation_store().to_path_buf();
+                let mut policy = self.policy.lock().map_err(|_| {
+                    ControlError::new("internal_error", "Policy authority lock poisoned")
+                })?;
                 return match lease.core() {
                     Some(core) => {
                         let mut guard = core.lock().map_err(|_| {
@@ -157,9 +164,9 @@ impl RequestDispatcher for &ForeignControl {
                                 "Product Core session lock poisoned",
                             )
                         })?;
-                        dispatch_management(request, Some(&mut guard), &store)
+                        dispatch_management(request, Some(&mut guard), &mut policy, &store)
                     }
-                    None => dispatch_management(request, None, &store),
+                    None => dispatch_management(request, None, &mut policy, &store),
                 };
             }
         };
@@ -263,11 +270,21 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
     match catch_unwind(AssertUnwindSafe(move || {
         let path = socket_path(path).ok()?;
         let store = socket_path(observation_store).ok()?;
-        let slot = ActiveSessionSlot::new(PathBuf::from(store));
+        let store_path = PathBuf::from(&store);
+        let (policy_path, skimg2_dir) = PolicyAuthority::default_paths_near_store(&store_path);
+        let policy = match PolicyAuthority::open(policy_path, skimg2_dir) {
+            Ok(authority) => Arc::new(Mutex::new(authority)),
+            Err(error) => {
+                eprintln!("control IPC: failed to initialize canonical policy authority: {error}");
+                return None;
+            }
+        };
+        let slot = ActiveSessionSlot::new(store_path);
         let foreign = ForeignControl {
             owner,
             call,
             slot: Arc::clone(&slot),
+            policy: Arc::clone(&policy),
         };
         match ipc::transport::unix::ControlServer::bind(
             Path::new(&path),
@@ -278,6 +295,7 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
             Ok(server) => Some(Box::into_raw(Box::new(ProductControlServer {
                 server,
                 slot,
+                policy,
             }))),
             Err(error) => {
                 eprintln!("control IPC: cannot listen at {path}: {error}");
@@ -314,6 +332,22 @@ pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
                 Err(_) => return ErrorCode::InvalidArgument.raw(),
             }
         };
+        // Synchronize canonical SKIMG002 and DNS route config to the live VPP
+        // generation before exposing the session to UDS callers.
+        {
+            let mut policy = match server.policy.lock() {
+                Ok(guard) => guard,
+                Err(_) => return ErrorCode::InternalError.raw(),
+            };
+            let mut core = match handle.lock_for_generation(generation) {
+                Ok(guard) => guard,
+                Err(code) => return code.raw(),
+            };
+            if let Err(err) = policy.sync_to_live(&mut core) {
+                eprintln!("control IPC: policy sync on attach failed: {err}");
+                return ErrorCode::InternalError.raw();
+            }
+        }
         server
             .slot
             .attach(Arc::clone(&handle.core), generation, store);
@@ -335,6 +369,55 @@ pub unsafe extern "C" fn sakamoto_product_control_server_detach_session(
         let server = unsafe { &*server };
         server.slot.detach();
     }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sakamoto_product_control_policy_boot_paths(
+    server: *mut ProductControlServer,
+    out_dir: *mut u8,
+    dir_capacity: u32,
+    out_dir_length: *mut u32,
+    out_boot: *mut u8,
+    boot_capacity: u32,
+    out_boot_length: *mut u32,
+) -> c_uint {
+    if server.is_null()
+        || out_dir.is_null()
+        || out_dir_length.is_null()
+        || out_boot.is_null()
+        || out_boot_length.is_null()
+    {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    unsafe {
+        *out_dir_length = 0;
+        *out_boot_length = 0;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let server = unsafe { &*server };
+        let policy = match server.policy.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ErrorCode::InternalError.raw(),
+        };
+        let dir_str = match policy.skimg2_dir().to_str() {
+            Some(s) => s,
+            None => return ErrorCode::InternalError.raw(),
+        };
+        let boot_str = policy.current_skimg_filename();
+        if dir_str.len() > dir_capacity as usize || boot_str.len() > boot_capacity as usize {
+            return ErrorCode::InvalidArgument.raw();
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(dir_str.as_ptr(), out_dir, dir_str.len());
+            *out_dir_length = dir_str.len() as u32;
+            std::ptr::copy_nonoverlapping(boot_str.as_ptr(), out_boot, boot_str.len());
+            *out_boot_length = boot_str.len() as u32;
+        }
+        ErrorCode::Ok.raw()
+    })) {
+        Ok(code) => code,
+        Err(_) => ErrorCode::InternalError.raw(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -810,7 +893,7 @@ mod control_status_tests {
 
     #[test]
     fn android_control_server_dispatches_management_directly_in_rust_when_detached() {
-        use ipc::{ActivityPageParams, ClientError, ControlClient};
+        use ipc::{ActivityPageParams, ControlClient};
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -941,12 +1024,38 @@ mod control_status_tests {
         assert!(!page.items.is_empty());
         assert_eq!(unsafe { (*calls).load(Ordering::SeqCst) }, 0);
 
-        // 3. rules.export fails cleanly with management_unavailable directly in Rust (0 Java calls!).
-        let err = client.rules_export().unwrap_err();
-        assert!(
-            matches!(err, ClientError::Remote { ref code, .. } if code == "management_unavailable"),
-            "unexpected detached rules.export error: {err:?}"
-        );
+        // 3. Offline rules.export & rules.import succeed directly in Rust (0 Java calls!)
+        // and precompile a bootable .skimg image.
+        let exported_raw = client.rules_export().expect("offline rules.export succeeds");
+        let exported: ipc::RulesDocumentReply =
+            serde_json::from_value(exported_raw).expect("decode rules.export reply");
+        match exported {
+            ipc::RulesDocumentReply::Vpp(vpp) => {
+                assert_eq!(vpp.saved_revision, 1);
+                assert_eq!(vpp.active_revision, 0);
+                assert_eq!(vpp.result, 0);
+            }
+            other => panic!("unexpected offline rules.export reply: {other:?}"),
+        }
+        let mut dir_buf = [0u8; 512];
+        let mut boot_buf = [0u8; 256];
+        let mut dir_len = 0u32;
+        let mut boot_len = 0u32;
+        let rc = unsafe {
+            sakamoto_product_control_policy_boot_paths(
+                server,
+                dir_buf.as_mut_ptr(),
+                dir_buf.len() as u32,
+                &mut dir_len,
+                boot_buf.as_mut_ptr(),
+                boot_buf.len() as u32,
+                &mut boot_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        let skimg_dir = std::str::from_utf8(&dir_buf[..dir_len as usize]).unwrap();
+        let boot_file = std::str::from_utf8(&boot_buf[..boot_len as usize]).unwrap();
+        assert!(Path::new(skimg_dir).join(boot_file).is_file());
         assert_eq!(unsafe { (*calls).load(Ordering::SeqCst) }, 0);
 
         // 4. status crosses into the lifecycle callback exactly once.
@@ -1132,10 +1241,21 @@ mod control_status_tests {
             })
             .unwrap(),
         });
+        let policy_root =
+            std::env::temp_dir().join(format!("s374-foreign-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&policy_root);
+        let policy = Arc::new(Mutex::new(
+            PolicyAuthority::open(
+                policy_root.join("canonical-policy.json"),
+                policy_root.join("skimg2"),
+            )
+            .expect("open test policy authority"),
+        ));
         let foreign = ForeignControl {
             owner: (&*typed_state as *const MockState as *mut MockState).cast(),
             call: mock_cb,
             slot: Arc::clone(&slot),
+            policy: Arc::clone(&policy),
         };
         let enriched = (&foreign)
             .dispatch(ipc::ControlRequest::Status)
@@ -1153,6 +1273,7 @@ mod control_status_tests {
             owner: (&*raw_state as *const MockState as *mut MockState).cast(),
             call: mock_cb,
             slot: Arc::clone(&slot),
+            policy: Arc::clone(&policy),
         };
         let passthrough = (&foreign_raw)
             .dispatch(ipc::ControlRequest::Status)
@@ -1161,5 +1282,6 @@ mod control_status_tests {
         assert_eq!(passthrough, serde_json::json!({"custom": "passthrough"}));
 
         slot.detach();
+        let _ = std::fs::remove_dir_all(&policy_root);
     }
 }

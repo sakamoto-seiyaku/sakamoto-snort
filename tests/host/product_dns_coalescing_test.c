@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns_proxy.h"
+#include "product_dns_test_policy.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-static product_l4_policy_view_t view;
+static product_dns_test_policy_t test_policy;
 static product_dns_proxy_snapshot_t snapshot;
 static product_dns_proxy_key_t upstream;
 static unsigned sends, replies, cancellations;
@@ -74,12 +75,12 @@ static product_dns_proxy_t *open_proxy(void)
  sends=replies=cancellations=queries=terminals=reentrant_action=resource_uid=resource_attempts=0;
  fallback_rejected=stale_uid=abandoned=0;abandoned_token=0;send_result=1;
  fail_encoding=failed_allocations=0;
- assert(!product_l4_policy_compile(&view,NULL,0));
+ memset(&test_policy,0,sizeof(test_policy));
  input=(product_dns_proxy_input_t){.identity={.generation=77,.network_revision=5,.now_us=1000000,.profile=1,
  .incarnation=11,.transport_session=21},.token=1,.route_revision=3,.slot=UINT32_MAX,
  .context={.caller=PRODUCT_DNS_CALLER_PLATFORM_APP,.packet={.uid=10123,.uid_known=1,.family=4,
  .protocol=17,.direction=3,.direction_known=1,.ports_available=1,.source_port=40000,.destination_port=53}}};
- snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.view=&view,.identity={77,3,123,0},
+ snapshot=(product_dns_proxy_snapshot_t){.context=input.context,.policy_ctx=&test_policy,.eval=product_dns_test_policy_eval,.identity={77,3,123,0},
  .network_revision=5,.route_revision=3};
  product_dns_proxy_route_t route={.enabled=1,.family=4,.port=53,.address={192,0,2,53}};
  product_dns_proxy_callbacks_t callbacks={.send=send_query,.reply=reply,.cancel=cancel,.acquire=acquire,.observe=observe,.abandon=abandon};
@@ -201,15 +202,14 @@ static void current_policy_is_independent_before_join_and_before_delivery(void)
  for(unsigned when=0;when<2;++when){
   product_dns_proxy_t *proxy=open_proxy();
   assert(product_dns_proxy_submit(proxy,&input,question,sizeof(question),&snapshot));
-  product_l4_policy_rule_t deny={.uid=when?10123:10124,.rule_id=320,.reason_id=320,.action=2,
-   .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX};
-  if(!when){assert(!product_l4_policy_compile(&view,&deny,1));++snapshot.identity.revision;}
+  product_dns_test_rule_t deny={.uid=when?10123U:10124U,.rule_id=320,.reason_id=320,.priority=1,.action=2};
+  if(!when){test_policy.count=1;test_policy.rules[0]=deny;++snapshot.identity.revision;}
   ++input.token;++input.identity.incarnation;++input.identity.transport_session;input.context.packet.uid=10124;input.context.packet.source_port=40001;
   product_dns_proxy_snapshot_t latest=snapshot;latest.context.packet=input.context.packet;
   assert(product_dns_proxy_submit(proxy,&input,question,sizeof(question),&latest));
   if(!when){assert(replies==1&&received_uids[0]==10124&&received_codes[0]==5);
    assert(product_dns_proxy_resources(proxy).active==1&&product_dns_proxy_resources(proxy).coalesced==0);}
-  else{assert(!product_l4_policy_compile(&view,&deny,1));++snapshot.identity.revision;
+  else{test_policy.count=1;test_policy.rules[0]=deny;++snapshot.identity.revision;
    assert(!replies&&product_dns_proxy_resources(proxy).active==2);}
   answer_pair(proxy,2000000);
   assert(sends==1&&replies==2&&product_dns_proxy_resources(proxy).cache_entries==1);
@@ -294,10 +294,7 @@ static void connected_alias_policy_is_per_app_and_unknown_never_inherits_a_calle
 {
  for(unsigned unknown=0;unknown<2;++unknown){
   product_dns_proxy_t *proxy=open_proxy();
-  sakamoto_product_domains_t lists={.list_count=1,.entry_count=1,
-   .entries={{.list=0,.length=10,.name="alias.test"}}};
-  product_domains_t *domains=NULL;assert(!product_domains_build(&lists,&domains));
-  snapshot.context.domains=domains;snapshot.context.domains_available=1;input.context.domains_available=1;
+  snapshot.context.domains_available=1;input.context.domains_available=1;
   if(unknown)input.context.caller=PRODUCT_DNS_CALLER_UNKNOWN;
   product_dns_proxy_snapshot_t initial=snapshot;initial.context.caller=input.context.caller;
   assert(product_dns_proxy_submit(proxy,&input,question,sizeof(question),&initial));
@@ -305,10 +302,10 @@ static void connected_alias_policy_is_per_app_and_unknown_never_inherits_a_calle
   input.context.caller=PRODUCT_DNS_CALLER_PLATFORM_APP;input.context.packet.uid=10124;input.context.packet.source_port=40001;
   product_dns_proxy_snapshot_t second=snapshot;second.context.packet=input.context.packet;
   assert(product_dns_proxy_submit(proxy,&input,question,sizeof(question),&second));assert(sends==1&&!replies);
-  product_l4_policy_rule_t deny={.uid=10123,.rule_id=320,.reason_id=320,.action=2,
-   .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-   .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&view,&deny,1));++snapshot.identity.revision;
+  test_policy.count=1;
+  test_policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=320,.reason_id=320,.priority=1,.action=2,
+   .match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="alias.test"};
+  ++snapshot.identity.revision;
   uint8_t wire[256];memcpy(wire,sent,sent_length);wire[2]=0x81;wire[3]=0x80;wire[7]=2;
   size_t at=sent_length;
   memcpy(wire+at,(uint8_t[]){0xc0,12,0,5,0,1,0,0,0,30,0,12,5,'a','l','i','a','s',4,'t','e','s','t',0},24);at+=24;
@@ -319,7 +316,7 @@ static void connected_alias_policy_is_per_app_and_unknown_never_inherits_a_calle
   assert(reply_events[0].query.caller==(unknown?PRODUCT_DNS_CALLER_UNKNOWN:PRODUCT_DNS_CALLER_PLATFORM_APP));
   assert(reply_events[0].match.rule_id==(unknown?0U:320U)&&reply_events[1].match.rule_id==0);
   assert(product_dns_proxy_resources(proxy).cache_entries==1&&cancellations==1);
-  product_dns_proxy_close(proxy);product_domains_destroy(domains);
+  product_dns_proxy_close(proxy);
  }
 }
 static void one_tcp_output_capacity_failure_gets_own_servfail(void)

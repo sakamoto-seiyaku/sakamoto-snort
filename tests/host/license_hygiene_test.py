@@ -319,7 +319,6 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
             "lwIP",
             "Mbed TLS",
             "c-ares",
-            "Rax",
             "crates/svi-core",
             "crates/svi-ffi",
             "crates/skimg",
@@ -332,6 +331,7 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
         for forbidden in (
             "9258530f3804a152578ce11cc7c8a1e9eab88ed0",
             "third_party/libprotoident",
+            "third_party/rax",
             "97a8efecd257ec09f652374399f27b3a65db7d0a",
             "LGPL-3.0-or-later",
         ):
@@ -363,8 +363,6 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
             "c-ares",
             "v1.34.8",
             "Daniel Stenberg",
-            "Valkey",
-            "Redis Ltd.",
             "svi-core",
             "svi-ffi",
             "Longbridge NSH",
@@ -379,6 +377,7 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
         for forbidden in (
             "9258530f3804a152578ce11cc7c8a1e9eab88ed0",
             "third_party/libprotoident",
+            "third_party/rax",
             "97a8efecd257ec09f652374399f27b3a65db7d0a",
             "LGPL-3.0-or-later",
         ):

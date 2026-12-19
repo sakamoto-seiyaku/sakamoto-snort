@@ -64,9 +64,9 @@ typedef struct {
   void *flow_pools[2];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main = {.generation=77};
-typedef struct { u64 generation; product_domains_t *domains; } bank_t;
+typedef struct { u64 generation; } bank_t;
 typedef struct {
-  bank_t *bank;
+  bank_t *dns_bank;
   const void *skimg2;
   struct {u64 revision, snapshot_hash;} identity;
   u8 domain_source, domain_available;
@@ -157,7 +157,7 @@ void product_dns_inspect_response(const uint8_t *wire, size_t size,
 suffix = r'''
 int main(void) {
   vlib_main_t vm = {1};
-  bank_t bank = {77, NULL};
+  bank_t bank = {77};
   product_packet_lease_t lease = {0};
   lease.facts = (product_packet_facts_t){.protocol=17, .ip_family=6,
     .destination_port=53, .source_port=40000,
@@ -173,7 +173,7 @@ int main(void) {
     for(unsigned direction=PRODUCT_PACKET_DIRECTION_INPUT;
         direction<=PRODUCT_PACKET_DIRECTION_OUTPUT; ++direction) {
       lease.platform.direction=direction;
-      product_policy_snapshot_t snapshot={.bank=&bank};
+      product_policy_snapshot_t snapshot={.dns_bank=&bank};
       product_dns_query_t query;
       int observed=99; unsigned before=inspected;
       assert(product_packet_graph_dns_prepare(&vm,3,&lease,&snapshot,&query,&observed)==PRODUCT_PACKET_OK);
@@ -190,7 +190,7 @@ int main(void) {
   lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_VPN_TUN;
   lease.platform.direction=PRODUCT_PACKET_DIRECTION_OUTPUT;
   lease.platform.availability=PRODUCT_PLATFORM_UID_KNOWN;
-  product_policy_snapshot_t snapshot={.bank=&bank}; product_dns_query_t query; int observed;
+  product_policy_snapshot_t snapshot={.dns_bank=&bank}; product_dns_query_t query; int observed;
   product_packet_graph_dns_prepare(&vm,3,&lease,&snapshot,&query,&observed);
   assert(observed && last_context.caller==PRODUCT_DNS_CALLER_UNKNOWN);
   assert(!snapshot.domain_available && !snapshot.domain_lists);
@@ -209,7 +209,7 @@ int main(void) {
     for(unsigned direction=PRODUCT_PACKET_DIRECTION_INPUT;
         direction<=PRODUCT_PACKET_DIRECTION_OUTPUT;++direction) {
       lease.platform.direction=direction;
-      product_policy_snapshot_t current={.bank=&bank};product_dns_response_t response;
+      product_policy_snapshot_t current={.dns_bank=&bank};product_dns_response_t response;
       int reply_observed=99;unsigned before_response=response_inspected;
       product_packet_graph_dns_response_prepare(&vm,3,&lease,&current,&response,&reply_observed);
       int eligible=(provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE ||
@@ -236,7 +236,7 @@ int main(void) {
   buffer.current_length=70;
   int dummy_skimg2=1;
   stub_skimg2_scope_count=2;
-  product_policy_snapshot_t scoped_snap={.bank=&bank, .skimg2=&dummy_skimg2};
+  product_policy_snapshot_t scoped_snap={.dns_bank=&bank, .skimg2=&dummy_skimg2};
   product_packet_graph_dns_response_prepare(&vm,3,&lease,&scoped_snap,&response,&observed);
   assert(observed && last_commit_reply==0);
   stub_skimg2_scope_count=0;

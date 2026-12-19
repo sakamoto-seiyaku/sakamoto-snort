@@ -428,11 +428,15 @@ static int sk_wave_partition_hits(const u32 *slots, u32 n, u16 *hits, u16 *nh, u
 typedef struct product_skimg2_handle product_skimg2_handle_t;
 #define product_skimg2_window_pin(slot,worker) ((void)(slot),(void)(worker),(const product_skimg2_handle_t *)0)
 #define product_skimg2_window_unpin(slot,worker) ((void)(slot),(void)(worker))
+#define product_skimg2_main_slot(g) ((void)(g), (u32)PRODUCT_GRAPH_WORKERS)
+#define product_skimg2_pin_slot(g,w) ((void)(g),(void)(w),(const product_skimg2_handle_t *)0)
+#define product_skimg2_unpin_slot(g,w) ((void)(g),(void)(w))
 #define product_skimg2_scope_count(h) ((void)(h), 0U)
 #define product_skimg2_generation(h) ((void)(h), 0ULL)
 #define product_skimg2_revision(h) ((void)(h), 0ULL)
 #define product_skimg2_epoch(h) ((void)(h), 0ULL)
 #define product_skimg2_file_crc32(h) ((void)(h), 0U)
+#define product_skimg2_snapshot_hash(h) ((void)(h), 0ULL)
 #define product_skimg2_rule_count(h) ((void)(h), 0U)
 #define product_skimg2_monotonic_ns() (0ULL)
 static u32 expiry_frame_begins, expiry_frame_ends;

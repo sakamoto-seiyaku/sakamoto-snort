@@ -67,7 +67,7 @@ EDGES = {
     "product-observation": set(),
     "product-store": {"product-observation", "control-ipc"},
     "product-native-sys": {"product-observation"},
-    "product-core": {"control-ipc", "product-observation", "product-store", "product-native-sys"},
+    "product-core": {"control-ipc", "product-observation", "product-store", "product-native-sys", "skimg"},
     "product-runtime-ffi": {"product-core"},
     "product-host": {"product-core", "control-ipc"},
     "product-e2e": {"ui", "product-core", "product-store", "control-ipc"},
@@ -1815,7 +1815,7 @@ def graph():
                             else:
                                 yield f"B07 unexpected plugin link object in {_rel(file)}: {extra_obj} -> {src}"
         api = file.parent/"product_core.api.json"
-        if not api.is_file() or json.loads(api.read_text()).get("vl_api_version") != "0x234ae7f6":
+        if not api.is_file() or json.loads(api.read_text()).get("vl_api_version") != "0x970602b9":
             yield f"B08 generated API identity: {api}"
         for name in FAULT ^ controlled:
             yield f"B07 {_rel(file)} macro mismatch {name}"
@@ -1840,13 +1840,13 @@ def graph():
 
 EXPORTS = {"sakamoto_product_core_" + n for n in """
 observation_start observation_start_at observation_start_at_boot observation_query
-observation_saved_query observation_page_query rule_import policy_startup_state rule_config
+observation_saved_query observation_page_query policy_startup_state
 publish_network stop_root connect query query_diagnostics disconnect destroy sni_query""".split()}
 EXPORTS.update("sakamoto_product_control_" + n for n in
-               "start server_attach_session server_detach_session shutdown status".split())
+               "start server_attach_session server_detach_session policy_boot_paths shutdown status".split())
 JNI = {"RuntimeControlNative": """Connect ObservationStart Query PolicyStartupState StopRoot
 PublishNetwork Disconnect Destroy ControlStart ControlAttachSession ControlDetachSession
-ControlShutdown ControlStatus""".split(), "MainActivity": ["Configure", "ClearHostBridge"]}
+ControlPolicyBootPaths ControlShutdown ControlStatus""".split(), "MainActivity": ["Configure", "ClearHostBridge"]}
 PACKAGE = "com.sakamoto.snort.androidruntime"
 
 
@@ -1887,7 +1887,7 @@ def release_freshness(so, source):
 
 def abi():
     fixed = {"vpp.revision": PIN, "product.abi.version": "8", "product.api.version": "1",
-             "product.api.crc": "234ae7f6", "product.api.identity": "product_core.api/1.0.0@234ae7f6",
+             "product.api.crc": "970602b9", "product.api.identity": "product_core.api/1.0.0@970602b9",
              "product.plugin": "product_core_plugin.so", "vpp.core.patch.count": "6",
              "vpp.core.patch.sha256": PATCH}
     manifest = parse_properties(VPP/"product-vpp-artifact.properties")
@@ -1909,7 +1909,7 @@ def abi():
             yield f"B08 native/{name}"
     for public in (PRODUCT/"include").rglob("*.h"):
         yield from matches("B08", public.name, public.read_text(), r'#\s*include.*(?:vpp/|vlib/|packet_graph)')
-    for name in "abi core_ffi dns_config_copy domains flow_query limits network observation rule_config sni target".split():
+    for name in "abi core_ffi dns_config dns_config_copy flow_query limits network observation sni target".split():
         if not (PRODUCT/"include"/f"sakamoto_product_{name}.h").is_file():
             yield f"B08 public include {name}"
     header = (PRODUCT/"include/sakamoto_product_abi.h").read_text()

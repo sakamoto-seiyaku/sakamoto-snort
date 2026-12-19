@@ -100,8 +100,9 @@ typedef struct {
   product_adapter_obligation_kind_t adapter_kind;
   int skimg2_slot;
   u32 lifecycle_handoffs, lifecycle_completion_frames, flow_capacity;
-  u32 policy_hold_next_us[4], l4_policy_bank_readers[2], l4_policy_banks[2];
-  u32 l4_policy_active_bank, policy_publish_sequence, l4_policy_view_active;
+  u32 policy_hold_next_us[4], dns_bank_readers[2];
+  struct { u64 generation, dns_revision; } dns_banks[2];
+  u32 dns_active_bank, dns_publish_sequence, policy_publish_sequence, l4_policy_view_active;
   u32 lifecycle_terminal_intents, lifecycle_settlements, lifecycle_returns;
   product_dns_owner_t dns_requests[PRODUCT_GRAPH_WORKERS];
   product_dns_tcp_owner_t dns_tcp[PRODUCT_GRAPH_WORKERS];
@@ -110,8 +111,12 @@ typedef struct {
   product_dns_assoc_t *dns_assoc[PRODUCT_GRAPH_WORKERS];
 } product_packet_graph_main_t;
 static product_packet_graph_main_t product_packet_graph_main;
-static u32 product_policy_bank_readers_total(const product_packet_graph_main_t *graph, u32 bank) {
-  return __atomic_load_n(&graph->l4_policy_bank_readers[bank], __ATOMIC_ACQUIRE);
+static u32 product_dns_bank_readers_total(const product_packet_graph_main_t *graph, u32 bank) {
+  return __atomic_load_n(&graph->dns_bank_readers[bank], __ATOMIC_ACQUIRE);
+}
+static int product_skimg2_slot_is_active(const int *slot) {
+  (void)slot;
+  return 0;
 }
 static int skimg2_allow_lease_last = -1;
 #define PRODUCT_SKIMG_OK 0
@@ -153,7 +158,6 @@ static u32 vlib_num_workers(void) { return actual_workers; }
 static u64 product_flow_end_buffer_debt(void) { return 0; }
 static int product_vpn_tun_product_mode(void) { return 0; }
 static int product_packet_graph_flow_pools_reset(product_packet_graph_main_t *g) { (void)g; return 1; }
-static void product_policy_domains_clear(product_packet_graph_main_t *g) { (void)g; }
 static void product_packet_graph_flow_pools_abort(product_packet_graph_main_t *g) { (void)g; }
 static int product_core_policy_start(u64 generation) { assert(generation); return 1; }
 /* This scheduling fixture supplies no DNS socket implementation. */

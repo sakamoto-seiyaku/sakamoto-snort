@@ -223,11 +223,15 @@ export SAKAMOTO_PRODUCT_GENERATION="$generation"
 if [[ -n "$worker_count" && -z "${SAKAMOTO_PRODUCT_OWNER_COUNT:-}" ]]; then
   export SAKAMOTO_PRODUCT_OWNER_COUNT="$worker_count"
 fi
-# Source survives runtime-directory cleanup and profile generations. Callers
-# may select another explicit persistent directory for isolated acceptance.
+# Policy images survive runtime-directory cleanup and profile generations.
+# Callers may select another explicit persistent directory for isolated acceptance.
 rule_config_dir="${PRODUCT_RULE_CONFIG_DIR:-$repo_root/build-output/product-rule-config}"
-mkdir -p "$rule_config_dir"
-SAKAMOTO_RULE_CONFIG_PATH="$(realpath -e -- "$rule_config_dir")/rules.conf"
-export SAKAMOTO_RULE_CONFIG_PATH
+mkdir -p "$rule_config_dir/skimg2"
+chmod 750 "$rule_config_dir/skimg2"
+SAKAMOTO_PRODUCT_SKIMG2_DIR="${SAKAMOTO_PRODUCT_SKIMG2_DIR:-$(realpath -e -- "$rule_config_dir/skimg2")}"
+export SAKAMOTO_PRODUCT_SKIMG2_DIR
+if [[ -n "${SAKAMOTO_PRODUCT_SKIMG2_BOOT_PATH:-}" ]]; then
+  export SAKAMOTO_PRODUCT_SKIMG2_BOOT_PATH
+fi
 export LD_LIBRARY_PATH="$artifact_root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$vpp_bin" -c "$config"

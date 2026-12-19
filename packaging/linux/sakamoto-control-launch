@@ -14,7 +14,8 @@ HOST_BIN="${SAKAMOTO_HOST_BIN:-/usr/bin/sakamoto-product-core-host}"
 HELPER_DIR="${SAKAMOTO_HELPER_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 CONTROL_SOCKET="${SAKAMOTO_CONTROL_SOCKET:-/run/sakamoto/control.sock}"
 OBSERVATION_STORE="${SAKAMOTO_OBSERVATION_STORE:-/var/lib/sakamoto/observation/overall.json}"
-RULE_CONFIG_PATH="${SAKAMOTO_RULE_CONFIG_PATH:-/var/lib/sakamoto/rules.conf}"
+POLICY_CONFIG_PATH="${SAKAMOTO_POLICY_CONFIG_PATH:-/var/lib/sakamoto/policy/canonical-policy.json}"
+SKIMG2_DIR="${SAKAMOTO_PRODUCT_SKIMG2_DIR:-/var/lib/sakamoto/policy/skimg2}"
 VPP_MODE="${SAKAMOTO_VPP_MODE:-auto}"
 VPP_ARTIFACT_DIR="${SAKAMOTO_VPP_ARTIFACT_DIR:-/usr/lib/sakamoto/vpp}"
 VPP_RUNTIME_DIR="${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}"
@@ -37,7 +38,8 @@ shell_quote() {
 export SAKAMOTO_VPP_ARTIFACT_DIR="$VPP_ARTIFACT_DIR"
 export SAKAMOTO_VPP_RUNTIME_DIR="$VPP_RUNTIME_DIR"
 export SAKAMOTO_VPP_SOCKET="$VPP_SOCKET"
-export SAKAMOTO_RULE_CONFIG_PATH="$RULE_CONFIG_PATH"
+export SAKAMOTO_POLICY_CONFIG_PATH="$POLICY_CONFIG_PATH"
+export SAKAMOTO_PRODUCT_SKIMG2_DIR="$SKIMG2_DIR"
 export SAKAMOTO_HELPER_DIR="$HELPER_DIR"
 export SAKAMOTO_NFQUEUE_ENABLED="${SAKAMOTO_NFQUEUE_ENABLED:-1}"
 export SAKAMOTO_FIREWALL_BACKEND="${SAKAMOTO_FIREWALL_BACKEND:-auto}"
@@ -115,15 +117,15 @@ fi
 
 SOCKET_DIR="$(dirname "$CONTROL_SOCKET")"
 OBS_DIR="$(dirname "$OBSERVATION_STORE")"
-RULE_DIR="$(dirname "$RULE_CONFIG_PATH")"
+POLICY_DIR="$(dirname "$POLICY_CONFIG_PATH")"
 
-mkdir -p "$SOCKET_DIR" "$OBS_DIR" "$RULE_DIR"
+mkdir -p "$SOCKET_DIR" "$OBS_DIR" "$POLICY_DIR" "$SKIMG2_DIR"
 if [[ "$has_extra_uid" == "1" ]]; then
   chmod 0711 "$SOCKET_DIR"
 else
   chmod 0750 "$SOCKET_DIR"
 fi
-chmod 0750 "$OBS_DIR" "$RULE_DIR"
+chmod 0750 "$OBS_DIR" "$POLICY_DIR" "$SKIMG2_DIR"
 
 resolved_mode="$VPP_MODE"
 if [[ "$resolved_mode" == "auto" ]]; then
@@ -139,6 +141,8 @@ declare -a CMD=(
   serve-control
   --socket "$CONTROL_SOCKET"
   --observation-store "$OBSERVATION_STORE"
+  --policy-config "$POLICY_CONFIG_PATH"
+  --skimg2-dir "$SKIMG2_DIR"
 )
 
 for uid in "${ALLOWED_UID_LIST[@]}"; do

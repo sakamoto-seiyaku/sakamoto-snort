@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "core/dns/product_dns_proxy.h"
+#include "product_dns_test_policy.h"
 #include "core/dns/product_dns_assoc.h"
 #include "adapters/vpn/product_vpn_flow_stack.h"
 #include "adapters/vpn/product_vpn_return_stamp.h"
@@ -104,20 +105,28 @@ static void channel_reply(u64 session,u64 token,const uint8_t *wire,size_t lengt
 }
 typedef struct {
  u64 generation, dns_revision;
- product_domains_t *domains;
- product_l4_policy_view_t view;
  product_dns_proxy_route_t dns;
 } fixture_bank_t;
 static fixture_bank_t bank;
 typedef struct {
- fixture_bank_t *bank;
+ product_dns_test_policy_t policy;
+} product_skimg2_handle_t;
+static product_skimg2_handle_t fixture_skimg2;
+typedef struct {
+ fixture_bank_t *dns_bank;
  struct {u64 generation,revision,snapshot_hash;} identity;
- u64 domain_lists;
  u8 domain_source,domain_available;
+ u64 domain_lists;
+ const char *domain_name;
+ u16 domain_name_len;
+ product_l4_policy_position_t position;
  product_dns_response_t *dns_response;
- const void *skimg2;
+ const product_skimg2_handle_t *skimg2;
 } product_policy_snapshot_t;
 static unsigned product_skimg2_scope_count(const void *s) { (void)s; return 0; }
+static int product_skimg2_rule_name(const product_skimg2_handle_t *h, uint32_t idx, const char **out, uint16_t *len) {
+ (void)h; (void)idx; if (out) *out = NULL; if (len) *len = 0; return 0;
+}
 typedef struct { u8 dummy; } product_dns_tcp_deferred_scratch_t;
 static product_policy_snapshot_t snapshot;
 typedef struct {
@@ -176,8 +185,18 @@ static product_vpn_return_stamp_t tcp_stamps;
 static int product_vpn_tun_return_incarnation(u64 generation,u64 token,u64 *inc) {
  return product_vpn_return_stamp_lookup(&tcp_stamps,generation,token,inc);
 }
-static void product_policy_snapshot_acquire(product_packet_graph_main_t *graph,product_policy_snapshot_t *out) {assert(graph==&product_packet_graph_main);*out=snapshot;}
-static void product_policy_snapshot_release(product_packet_graph_main_t *graph,product_policy_snapshot_t *out) {assert(graph==&product_packet_graph_main&&out->bank==&bank);}
+static void product_policy_snapshot_acquire_dns_only(product_packet_graph_main_t *graph,product_policy_snapshot_t *out) {assert(graph==&product_packet_graph_main);*out=snapshot;}
+static void product_policy_snapshot_acquire_for_owner(product_packet_graph_main_t *graph,unsigned owner,product_policy_snapshot_t *out) {(void)owner;assert(graph==&product_packet_graph_main);*out=snapshot;}
+static void product_policy_snapshot_release(product_packet_graph_main_t *graph,product_policy_snapshot_t *out) {assert(graph==&product_packet_graph_main&&out->dns_bank==&bank);}
+static product_l4_policy_status_t product_packet_graph_skimg2_evaluate_raw(
+ product_packet_graph_main_t *graph,const product_policy_snapshot_t *snap,
+ const product_l4_policy_packet_t *packet,product_l4_policy_match_result_t *match) {
+ (void)graph;
+ return product_dns_test_policy_eval(snap && snap->skimg2 ? &snap->skimg2->policy : NULL,
+  packet, snap && snap->domain_available ? snap->domain_name : NULL,
+  snap && snap->domain_available ? snap->domain_name_len : 0,
+  snap ? snap->position : PRODUCT_L4_POLICY_POSITION_ALL, match);
+}
 const product_flow_entry_t *product_flow_runtime_entry(const product_flow_runtime_t *pool,uint32_t slot) {
  (void)pool;if(dual_channels&&slot==4)return &second_entry;assert(slot==3);return &entry;
 }
@@ -396,7 +415,7 @@ static void initialize(uint64_t generation,unsigned family) {
  product_packet_graph_main.adapter_kind=start_profile==2?PRODUCT_ADAPTER_OBLIGATION_VPN_TUN:PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE;
  product_packet_graph_main.generation=generation;bank.generation=generation;bank.dns_revision=3;
  bank.dns=(product_dns_proxy_route_t){.enabled=1,.family=4,.port=53,.address={198,51,100,53}};
- snapshot=(product_policy_snapshot_t){.bank=&bank,.identity={generation,3,123}};
+ snapshot=(product_policy_snapshot_t){.dns_bank=&bank,.identity={generation,3,123},.skimg2=&fixture_skimg2};
  assert(product_root_dns_adapter_start(&worker,generation,1));
  product_root_dns_adapter_expire(&worker,now_us);if(start_profile==1)assert(product_root_dns_adapter_ready());
  entry=(product_flow_entry_t){.linked=1,.policy_generation=generation,.incarnation=8};flow=(product_flow_entry_observation_t){.entry=&entry,.slot=3};
@@ -482,11 +501,9 @@ static void crossover(void) {
   returning.packet.source_port=53;returning.packet.destination_port=40000;
   product_dns_response_t response;
   if(replied){product_dns_inspect_response(ordinary,sizeof(ordinary),&returning,&identity,requests,&response);assert(response.correlation==PRODUCT_DNS_CORRELATED);}
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,.entries={{.length=11,.name="example.com"}}};
-  assert(!product_domains_build(&source,&bank.domains));
-  product_l4_policy_rule_t deny={.uid=10123,.rule_id=315,.reason_id=315,.action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-   .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,.expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&bank.view,&deny,1));
+  memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+  fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=315,.reason_id=315,.action=PRODUCT_L4_POLICY_ACTION_DROP,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
+  fixture_skimg2.policy.count=1;
   bank.dns.enabled=1;++bank.dns_revision;consume();assert(pending());finish(0,0);
   unsigned ip=family==4?20:40;assert((emitted_wire[ip+11]&15)==5);
   /* Recapture the actual Adapter-produced error after native metadata is lost. */
@@ -497,7 +514,7 @@ static void crossover(void) {
   assert(observed);
   product_l4_policy_match_result_t match;product_l4_policy_packet_t packet;
   product_packet_graph_l4_packet_projection(&lease,&packet);
-  assert(!product_dns_response_match(&bank.view,&packet,&response,PRODUCT_L4_POLICY_POSITION_ALL,&match));
+  assert(!product_dns_response_match(&fixture_skimg2.policy,product_dns_test_policy_eval,&packet,&response,PRODUCT_L4_POLICY_POSITION_ALL,&match));
   fprintf(stderr,"recaptured REFUSED family=%u old_replied=%u correlation=%u caller=%u query_uid=%u matched=%u winner=%llu action=%u\n",
    family,replied,response.correlation,response.question.caller,response.query_uid,!!match.evaluation,
    (unsigned long long)match.rule_id,match.actual_action);
@@ -506,13 +523,13 @@ static void crossover(void) {
   returning.packet.protocol=6;product_dns_inspect_response(ordinary,sizeof(ordinary),&returning,&identity,requests,&response);
   assert(response.correlation==PRODUCT_DNS_CORRELATED&&response.query_uid==10123);
   /* Independent generic INPUT policy remains applicable to generated returns. */
-  deny.uid=0;deny.direction=1;deny.expression_length=0;
-  assert(!product_l4_policy_compile(&bank.view,&deny,1));
+  fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=0,.rule_id=315,.reason_id=315,.action=PRODUCT_L4_POLICY_ACTION_DROP,.direction=1};
+  fixture_skimg2.policy.count=1;
   product_packet_graph_dns_response_prepare(&worker,0,&lease,&snapshot,&response,&observed);
-  assert(!product_dns_response_match(&bank.view,&packet,&response,PRODUCT_L4_POLICY_POSITION_ALL,&match)&&match.evaluation);
+  assert(!product_dns_response_match(&fixture_skimg2.policy,product_dns_test_policy_eval,&packet,&response,PRODUCT_L4_POLICY_POSITION_ALL,&match)&&match.evaluation);
   /* Exact UDP reuse remains ambiguous while generated wire can still arrive.
    * A fresh identity after disabling is correlated normally. */
-  assert(!product_l4_policy_compile(&bank.view,NULL,0));
+  fixture_skimg2.policy.count=0;
   lease.platform.direction=PRODUCT_PACKET_DIRECTION_OUTPUT;lease.platform.uid=10123;lease.platform.availability=15;
   lease.facts.source_port=40000;lease.facts.destination_port=53;
   memcpy(buffers[0].data+ip+8,question,sizeof(question));buffers[0].current_length=ip+8+sizeof(question);
@@ -524,8 +541,7 @@ static void crossover(void) {
   product_root_dns_adapter_expire(&worker,++now_us);identity.now_us=now_us;returning.packet.protocol=17;
   product_dns_inspect_response(ordinary,sizeof(ordinary),&returning,&identity,requests,&response);
   assert(response.correlation==PRODUCT_DNS_CORRELATED&&response.query_uid==10123);
-  close_owner();product_domains_destroy(bank.domains);bank.domains=NULL;
-  assert(!product_l4_policy_compile(&bank.view,NULL,0));
+  close_owner();fixture_skimg2.policy.count=0;
  }
  puts("Original UDP pending/tombstone to proxy REFUSED recapture, TCP preservation and generic INPUT policy: PASS");
 }
@@ -536,12 +552,9 @@ static void reverse_crossover(void) {
   if(family==4)memcpy(lease.facts.source_address+12,(uint8_t[]){127,0,0,1},4);else lease.facts.source_address[15]=1;
   memcpy(lease.facts.destination_address,lease.facts.source_address,16);
   lease.platform.availability=15;lease.platform.linux_ifindex=1;lease.platform.network_context_id=9;
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,.entries={{.length=11,.name="example.com"}}};
-  assert(!product_domains_build(&source,&bank.domains));
-  product_l4_policy_rule_t deny={.uid=10123,.rule_id=315,.reason_id=315,.action=2,.direction=1,
-   .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-   .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&bank.view,&deny,1));consume();assert(!pending());
+  memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+  fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=315,.reason_id=315,.action=PRODUCT_L4_POLICY_ACTION_DROP,.direction=1,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
+  fixture_skimg2.policy.count=1;consume();assert(!pending());
   if(queued){answer(0);assert(pending());}
   reset_terminal();bank.dns.enabled=0;++bank.dns_revision;
   assert(!root_dns_intercept(&worker,0,&lease,&snapshot,&flow)&&pending());
@@ -557,11 +570,11 @@ static void reverse_crossover(void) {
   lease.facts.source_port=53;lease.facts.destination_port=40000;lease.facts.transport_length=emitted_length-ip;
   product_dns_response_t response;int observed;product_packet_graph_dns_response_prepare(&worker,0,&lease,&snapshot,&response,&observed);
   product_l4_policy_packet_t packet;product_packet_graph_l4_packet_projection(&lease,&packet);
-  product_l4_policy_match_result_t match;assert(!product_dns_response_match(&bank.view,&packet,&response,PRODUCT_L4_POLICY_POSITION_ALL,&match));
+  product_l4_policy_match_result_t match;assert(!product_dns_response_match(&fixture_skimg2.policy,product_dns_test_policy_eval,&packet,&response,PRODUCT_L4_POLICY_POSITION_ALL,&match));
   fprintf(stderr,"reverse recaptured family=%u already_queued=%u delayed_new_view=%u correlation=%u caller=%u matched=%u winner=%llu action=%u\n",
    family,queued,delayed,response.correlation,response.question.caller,match.evaluation,(unsigned long long)match.rule_id,match.actual_action);
   assert(observed&&response.correlation!=PRODUCT_DNS_CORRELATED&&!match.evaluation);
-  close_owner();product_domains_destroy(bank.domains);bank.domains=NULL;assert(!product_l4_policy_compile(&bank.view,NULL,0));
+  close_owner();fixture_skimg2.policy.count=0;
  }
  /* Exhausting the shared table must qualify correspondence as unavailable,
   * including TCP, rather than silently losing a generated-return guard. */
@@ -918,18 +931,16 @@ static void tcp_proxy_identity(void) {
   assert(root_dns_tcp_capture(&worker,0,&lease,&snapshot,&flow)&&!lease.terminal_intent);
   assert(binding->input.context.packet.uid==10123 && binding->input.context.packet.uid_known && binding->input.context.caller==1);
   assert(binding->input.capture_uid==UINT32_MAX && binding->input.capture_availability==0);
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,.entries={{.length=11,.name="example.com"}}};
-  assert(!product_domains_build(&source,&bank.domains));
-  product_l4_policy_rule_t deny={.uid=10123,.rule_id=317,.reason_id=317,.action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,.expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&bank.view,&deny,1));
+  memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+  fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=317,.reason_id=317,.action=PRODUCT_L4_POLICY_ACTION_DROP,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
+  fixture_skimg2.policy.count=1;
   unsigned before=sends;u64 token=(UINT64_C(1)<<63)|(family*100U+1U);
   root_dns_tcp_query(owner,901,token,question,sizeof(question),++now_us);
   assert(sends==before && tcp_reply_token==token && (tcp_reply_wire[3]&15)==5);
   root_dns_tcp_delivered(owner,token,1);
   assert(records[record_count-1].uid==10123 && records[record_count-1].caller==1 && records[record_count-1].packet_uid==UINT32_MAX);
   assert(records[record_count-1].protocol==6 && records[record_count-1].message_sequence==token && records[record_count-1].winner==317);
-  assert(!product_l4_policy_compile(&bank.view,NULL,0));
+  fixture_skimg2.policy.count=0;
   root_dns_tcp_query(owner,901,++token,question,sizeof(question),++now_us);assert(sends==before+1);answer(0);
   assert(tcp_reply_length==sizeof(question)+16 && (tcp_reply_wire[3]&15)==0);root_dns_tcp_delivered(owner,token,1);
   root_dns_tcp_query(owner,901,++token,question,sizeof(question),++now_us);product_dns_proxy_key_t old=last_key;
@@ -954,7 +965,7 @@ static void tcp_proxy_identity(void) {
   bank.dns.enabled=1;++bank.dns_revision;product_root_dns_adapter_expire(&worker,++now_us);
   assert(owner->tcp_io && product_root_dns_tcp_io_status(owner->tcp_io).accepting && product_root_dns_adapter_ready());
   fixture_tcp_clients=0;
-  root_dns_tcp_ended(owner,901,now_us);product_domains_destroy(bank.domains);bank.domains=NULL;
+  root_dns_tcp_ended(owner,901,now_us);fixture_skimg2.policy.count=0;
   close_owner();
  }
  tcp_reply_accept=0;
@@ -988,12 +999,9 @@ static void tcp_unknown_caller(void) {
   assert(binding->input.context.caller==PRODUCT_DNS_CALLER_UNKNOWN);
   assert(binding->input.context.packet.uid_known==known_uid);
   assert(binding->input.capture_uid==10123 && binding->input.capture_availability==9);
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,.entries={{.length=11,.name="example.com"}}};
-  assert(!product_domains_build(&source,&bank.domains));
-  product_l4_policy_rule_t deny={.uid=10123,.rule_id=317,.reason_id=317,.action=2,
-   .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,
-   .destination_port_last=UINT16_MAX,.expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&bank.view,&deny,1));
+  memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+  fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=317,.reason_id=317,.action=PRODUCT_L4_POLICY_ACTION_DROP,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
+  fixture_skimg2.policy.count=1;
   unsigned before=sends;u64 token=(UINT64_C(1)<<63)|(family*100U+20U+known_uid);
   root_dns_tcp_query(owner,903,token,question,sizeof(question),++now_us);
   assert(sends==before+1);answer(0);
@@ -1003,7 +1011,7 @@ static void tcp_unknown_caller(void) {
   assert(!(record->availability&PRODUCT_PLATFORM_DNS_APP_RELIABLE) && !record->domain_available && !record->winner);
   assert(record->packet_uid==10123 && record->packet_availability==9);
   assert(record->protocol==6 && record->message_sequence==token && record->reply_capacity==65535);
-  root_dns_tcp_ended(owner,903,now_us);product_domains_destroy(bank.domains);bank.domains=NULL;close_owner();
+  root_dns_tcp_ended(owner,903,now_us);fixture_skimg2.policy.count=0;close_owner();
  }
  tcp_reply_accept=0;
  puts("Root TCP source-linked Unknown SYN caller stays Unknown after reliable capture and bypasses App DNS refusal: PASS");
@@ -1050,16 +1058,13 @@ static void vpn_tcp_off_records(int current_view) {
    assert(!memcmp(records[i].upstream_address,(uint8_t[16]){0},16));
    assert(records[i].transport_session==71&&records[i].incarnation==8&&records[i].caller==1&&records[i].uid==10123);
   }
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,.entries={{.length=11,.name="example.com"}}};
-  assert(!product_domains_build(&source,&bank.domains));
-  product_l4_policy_rule_t deny={.uid=10123,.rule_id=318,.reason_id=318,.action=2,
-   .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-   .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&bank.view,&deny,1));
+  memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+  fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=318,.reason_id=318,.action=PRODUCT_L4_POLICY_ACTION_DROP,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
+  fixture_skimg2.policy.count=1;
   product_root_dns_vpn_tcp_query(&worker,77,71,14,question,sizeof(question));
   assert(sends==before&&vpn_tcp_reply_token==14&&(vpn_tcp_reply_wire[3]&15)==5);
   product_root_dns_vpn_tcp_done(&worker,77,71,14,1);
-  assert(!product_l4_policy_compile(&bank.view,NULL,0));
+  fixture_skimg2.policy.count=0;
   uint8_t malformed[12]={0x12,0x34,1,0};
   product_root_dns_vpn_tcp_query(&worker,77,71,15,malformed,sizeof(malformed));
   assert(sends==before&&vpn_tcp_reply_token==15&&(vpn_tcp_reply_wire[3]&15)==1);
@@ -1072,7 +1077,7 @@ static void vpn_tcp_off_records(int current_view) {
   product_root_dns_vpn_tcp_query(&worker,77,71,17,(uint8_t[]){0x12},1);
   assert(sends==before&&vpn_tcp_reply_count==before_reply&&records[record_count-1].proxy_result==PRODUCT_DNS_PROXY_NO_REPLY_IDENTITY);
   assert(record_count==first_record+16);
-  product_domains_destroy(bank.domains);bank.domains=NULL;
+  fixture_skimg2.policy.count=0;
   if(current_view) {
    u64 captured_route=owner->tcp_bindings[0].input.route_revision;
    u64 captured_network=owner->tcp_bindings[0].input.identity.network_revision;
@@ -1288,7 +1293,7 @@ static void coalescing_independent_app_channels(void) {
   for(unsigned family=4;family<=6;family+=2)
    for(int protocol=17;protocol>=6;protocol-=11) {
     dual_channels=1;memset(channel_replies,0,sizeof(channel_replies));
-    assert(!product_l4_policy_compile(&bank.view,NULL,0));coalescing_setup(family,protocol);
+    fixture_skimg2.policy.count=0;coalescing_setup(family,protocol);
     second_entry=entry;second_entry.incarnation=9;second_entry.root_dns_tcp_taken=0;
     second_entry.vpn_dns_tcp_decided=second_entry.vpn_dns_tcp_taken=0;
     product_flow_entry_observation_t second_flow=flow;second_flow.entry=&second_entry;second_flow.slot=4;
@@ -1327,9 +1332,9 @@ static void coalescing_independent_app_channels(void) {
     if(protocol==6){assert(records[first].transport_session==(start_profile==1?901:71));
      assert(records[first+1].transport_session==(start_profile==1?902:72));}
     else if(start_profile==2)assert(records[first].transport_session==71&&records[first+1].transport_session==72);
-    product_l4_policy_rule_t deny={.uid=10123,.rule_id=320,.reason_id=320,.action=2,
-     .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX};
-    assert(!product_l4_policy_compile(&bank.view,&deny,1));++snapshot.identity.revision;
+    memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+    fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=320,.reason_id=320,.action=PRODUCT_L4_POLICY_ACTION_DROP};
+    fixture_skimg2.policy.count=1;++snapshot.identity.revision;
     answer_ttl(0,30);assert(cancelled==before_cancel+1&&sends==before+1);
     if(protocol==6||start_profile==2){
      for(unsigned i=0;i<2;++i){assert(channel_replies[i].calls==1);
@@ -1376,7 +1381,7 @@ static void coalescing_records(void) {
   for(unsigned family=4;family<=6;family+=2)
    for(int protocol=17;protocol>=6;protocol-=11)
     for(unsigned scenario=0;scenario<8;++scenario) {
-     assert(!product_l4_policy_compile(&bank.view,NULL,0));coalescing_setup(family,protocol);
+     fixture_skimg2.policy.count=0;coalescing_setup(family,protocol);
      root_dns_owner_t *owner=&root_dns_owners[0];product_dns_proxy_t *proxy=owner->proxy;
      uint64_t baseline_bytes=product_dns_proxy_resources(proxy).owned_bytes;
      unsigned first=record_count,before=sends,before_cancel=cancelled;
@@ -1401,9 +1406,9 @@ static void coalescing_records(void) {
      else if(scenario==3){product_root_dns_adapter_quiesce(&worker);cancelled_waiters=2;outputs=0;}
      else if(scenario==4){product_dns_proxy_advance(proxy,++now_us,5,4);}
      else if(scenario==5){now_us=original_deadline;product_dns_proxy_advance(proxy,now_us,5,3);}
-     else if(scenario==6){product_l4_policy_rule_t deny={.uid=10123,.rule_id=320,.reason_id=320,.action=2,
-       .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,.source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX};
-      assert(!product_l4_policy_compile(&bank.view,&deny,1));++snapshot.identity.revision;}
+     else if(scenario==6){memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+      fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=320,.reason_id=320,.action=PRODUCT_L4_POLICY_ACTION_DROP};
+      fixture_skimg2.policy.count=1;++snapshot.identity.revision;}
      else if(scenario==7){uint8_t tc[sizeof(question)];memcpy(tc,last_wire,sizeof(tc));tc[2]=0x83;tc[3]=0x80;
       product_dns_proxy_answer(proxy,&last_key,1,tc,sizeof(tc),++now_us);
       assert(sends==before+2&&last_transport==2&&last_deadline==original_deadline);}
@@ -1498,7 +1503,7 @@ int main(int argc,char **argv) {
 #ifdef PRODUCT_ROOT_DNS_REAL_IO
  if(argc>1&&!strcmp(argv[1],"tls-view")) {tls_view_replacement();return 0;}
 #endif
- assert(!product_l4_policy_compile(&bank.view,NULL,0));
+ fixture_skimg2.policy.count=0;
  if(argc>1&&!strcmp(argv[1],"routing")) {
   ordered_routing_records();
   if(argc>2){
@@ -1582,15 +1587,14 @@ int main(int argc,char **argv) {
  assert(!admission_record->request_attempt&&!admission_record->upstream_transport&&!admission_record->reply_capacity);
  close_owner();
  initialize(77,4);lease.platform.availability=9;
- sakamoto_product_domains_t source={.list_count=1,.entry_count=1,.entries={{.length=11,.name="example.com"}}};assert(!product_domains_build(&source,&bank.domains));
- product_l4_policy_rule_t deny={.uid=10123,.rule_id=315,.reason_id=315,.action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-  .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,.expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
- assert(!product_l4_policy_compile(&bank.view,&deny,1));unsigned before=sends;consume();assert(sends==before&&pending());finish(0,0);
+ memset(&fixture_skimg2,0,sizeof(fixture_skimg2));
+ fixture_skimg2.policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=315,.reason_id=315,.action=PRODUCT_L4_POLICY_ACTION_DROP,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
+ fixture_skimg2.policy.count=1;unsigned before=sends;consume();assert(sends==before&&pending());finish(0,0);
  assert((emitted_wire[31]&15)==5&&records[record_count-1].reply_rcode==5&&records[record_count-1].winner==315);
- assert(!product_l4_policy_compile(&bank.view,NULL,0));
- reset_terminal();consume();deny.rule_id=316;assert(!product_l4_policy_compile(&bank.view,&deny,1));snapshot.identity.revision=5;answer(0);finish(0,0);
+ fixture_skimg2.policy.count=0;
+ reset_terminal();consume();fixture_skimg2.policy.rules[0].rule_id=316;fixture_skimg2.policy.rules[0].reason_id=316;fixture_skimg2.policy.count=1;snapshot.identity.revision=5;answer(0);finish(0,0);
  assert(records[record_count-1].query_policy_revision==3&&records[record_count-1].policy_revision==5&&records[record_count-1].winner==316);
- assert(!product_l4_policy_compile(&bank.view,NULL,0));
+ fixture_skimg2.policy.count=0;
  reset_terminal();bank.dns.enabled=0;assert(!root_dns_intercept(&worker,0,&lease,&snapshot,&flow)&&!lease.terminal_intent);bank.dns.enabled=1;
  clib_file_t stale_file=watched;reset_terminal();++bank.dns_revision;product_root_dns_adapter_expire(&worker,++now_us);
  before=ready_calls;root_dns_file_read(&stale_file);assert(ready_calls==before);
@@ -1599,7 +1603,6 @@ int main(int argc,char **argv) {
  assert(root_dns_owners[0].replies==ROOT_DNS_REPLIES&&root_dns_owners[0].reply_rejected>=1);
  product_root_dns_adapter_quiesce(&worker);while(pending())finish(0,0);product_root_dns_adapter_stop(&worker);
  assert(raw_created==raw_closed&&!root_dns_owners[0].replies);
- product_domains_destroy(bank.domains);
  if(argc>1){FILE *out=fopen(argv[1],"wb");assert(out);for(unsigned i=0;i<semantic_records;++i)assert(fwrite(&records[i],1,records[i].length,out)==records[i].length);assert(!fclose(out));}
  printf("Root DNS actual Adapter wire/verdict/return/policy/capacity/cancel/stop/stale fixture: PASS records=%u semantic_export=%u\n",record_count,semantic_records);
 }

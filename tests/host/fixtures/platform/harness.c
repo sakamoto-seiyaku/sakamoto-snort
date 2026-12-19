@@ -24,8 +24,10 @@ extern int sakamoto_test_network_omit_callback;
 extern int sakamoto_test_network_send_error;
 extern int sakamoto_test_context_count;
 extern int sakamoto_test_live_messages;
-extern int sakamoto_test_rule_config_mode;
-extern int sakamoto_test_rule_config_calls;
+extern int sakamoto_test_skimg2_mode;
+extern int sakamoto_test_skimg2_calls;
+extern int sakamoto_test_dns_config_mode;
+extern int sakamoto_test_dns_config_calls;
 extern int sakamoto_test_root_stop_mode;
 extern int sakamoto_test_root_stop_calls;
 extern int sakamoto_test_diagnostics_mode;
@@ -48,7 +50,8 @@ reset_faults (void)
   sakamoto_test_network_omit_callback = 0;
   sakamoto_test_network_send_error = 0;
   sakamoto_test_root_stop_mode = 0;
-  sakamoto_test_rule_config_mode = 0;
+  sakamoto_test_skimg2_mode = 0;
+  sakamoto_test_dns_config_mode = 0;
   sakamoto_test_diagnostics_mode = 0;
   // Transport dispatch failures now retire the session. Each independent
   // fault case starts with a new handle instead of reusing retired callbacks.
@@ -131,20 +134,22 @@ static int expect_retired(sakamoto_product_session_t *session)
   sakamoto_product_network_snapshot_t network = {.revision = 2};
   sakamoto_product_status_t status;
   sakamoto_product_diagnostics_t diagnostics;
-  sakamoto_product_rule_config_request_t request = {.schema = 1, .operation = 1};
-  sakamoto_product_rule_config_status_t config;
+  sakamoto_product_skimg2_publish_result_t pub_res;
+  sakamoto_product_dns_config_request_t dns_req = {.op = SAKAMOTO_DNS_CONFIG_OP_QUERY};
+  sakamoto_product_dns_config_status_t dns_st;
   int sends = sakamoto_test_network_send_calls + sakamoto_test_send_calls
-    + sakamoto_test_rule_config_calls
+    + sakamoto_test_skimg2_calls + sakamoto_test_dns_config_calls
     + sakamoto_test_root_stop_calls
     + sakamoto_test_diagnostics_calls;
   if (sakamoto_product_session_publish_network(session, 77, &network) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || sakamoto_product_session_query(session, 77, &status) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || sakamoto_product_session_query_diagnostics(session, 77, &diagnostics) != SAKAMOTO_PRODUCT_STALE_HANDLE
-      || sakamoto_product_session_rule_config(session, 77, &request, &config) != SAKAMOTO_PRODUCT_STALE_HANDLE
+      || sakamoto_product_session_skimg2_publish(session, 77, "policy-r9.skimg", 0, &pub_res) != SAKAMOTO_PRODUCT_STALE_HANDLE
+      || sakamoto_product_session_dns_config(session, 77, &dns_req, &dns_st) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || sakamoto_product_session_stop_root(session, 77, &stopped) != SAKAMOTO_PRODUCT_STALE_HANDLE
       || stopped != 0
       || sends != sakamoto_test_network_send_calls + sakamoto_test_send_calls
-        + sakamoto_test_rule_config_calls
+        + sakamoto_test_skimg2_calls + sakamoto_test_dns_config_calls
         + sakamoto_test_root_stop_calls
         + sakamoto_test_diagnostics_calls) {
     fprintf(stderr, "retired VAPI context admitted a subsequent generated request\n");
@@ -249,58 +254,48 @@ main (void)
     }
 
   current_session = &session;
-  const uint32_t config_codes[] = {0, 14, 14, 14, 0, 5, 14, 2, 14, 14, 14, 14};
-  for (unsigned operation = 1; operation <= 2; ++operation)
-  for (unsigned mode = 0; mode < sizeof(config_codes)/sizeof(config_codes[0]); ++mode) {
+  const uint32_t skimg2_codes[] = {
+    SAKAMOTO_PRODUCT_OK,
+    SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN,
+    SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN,
+    SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN,
+    SAKAMOTO_PRODUCT_PROTOCOL_MISMATCH,
+    SAKAMOTO_PRODUCT_STALE_HANDLE,
+    SAKAMOTO_PRODUCT_POLICY_OUTCOME_UNKNOWN,
+    SAKAMOTO_PRODUCT_ALLOCATION_FAILED,
+  };
+  for (unsigned mode = 0; mode < sizeof(skimg2_codes)/sizeof(skimg2_codes[0]); ++mode) {
     reset_faults();
-    sakamoto_test_rule_config_mode = mode;
-    sakamoto_product_rule_config_request_t request = {
-      .schema = 1, .operation = operation, .expected_saved_revision = 8,
-      .rule = {.present = 1, .uid = 12345, .protocol = 17, .direction = 3, .action = 2,
-        .source_port = 32000, .destination_port = 40608, .source_address = {127,0,0,1},
-        .destination_address = {127,0,0,2}},
-      .dns = {.enabled=1,.family=6,.port=53053,.address={0x20,1,0xd,0xb8,0,0,0,0,0,0,0,0,0,0,0,53}}
+    sakamoto_test_skimg2_mode = (int)mode;
+    sakamoto_product_skimg2_publish_result_t pub = {0};
+    int before = sakamoto_test_skimg2_calls;
+    code = sakamoto_product_session_skimg2_publish(session, 77, "policy-r9.skimg", 20 * 1024 * 1024, &pub);
+    if (code != skimg2_codes[mode] || sakamoto_test_skimg2_calls - before != (mode != 7)) {
+      fprintf(stderr, "skimg2 publish mode=%u code=%u calls=%d\n", mode, code, sakamoto_test_skimg2_calls - before);
+      return 1;
+    }
+    if (!code && (pub.active_revision != 9 || pub.epoch != 3 || pub.domain_count != 10000 || pub.scope_count != 1)) return 1;
+    if ((mode == 1 || mode == 2 || mode == 3 || mode == 5 || mode == 6) && expect_retired(session)) return 1;
+  }
+  reset_faults();
+  uint64_t cleared_epoch = 0;
+  if (sakamoto_product_session_skimg2_clear(session, 77, &cleared_epoch) != SAKAMOTO_PRODUCT_OK || cleared_epoch != 4) return 1;
+  for (unsigned mode = 0; mode < sizeof(skimg2_codes)/sizeof(skimg2_codes[0]); ++mode) {
+    reset_faults();
+    sakamoto_test_dns_config_mode = (int)mode;
+    sakamoto_product_dns_config_request_t dns_req = {
+      .revision = 9, .op = SAKAMOTO_DNS_CONFIG_OP_APPLY,
+      .dns = {.enabled = 1, .family = 6, .port = 53053, .address = {0x20,1,0xd,0xb8,0,0,0,0,0,0,0,0,0,0,0,53}},
     };
-    if (operation == 2) {
-      request.graph = (sakamoto_product_rule_graph_t){.group_count=1,.groups={10},.edge_count=1,.edges={{10,1,1}},.binding_count=1,.bindings={{7,12345,2,10,1}}};
-      request.domains = (sakamoto_product_domains_t){.list_count=64,.entry_count=1,
-        .entries={{.list=63,.mode=1,.length=11,.name="example.com"}}};
-      strcpy((char *)request.metadata.rules[1].name,"Imported rule");
-      strcpy((char *)request.metadata.rules[1].source,"policy.json");
-      strcpy((char *)request.metadata.lists[63].name,"Imported list");
-      strcpy((char *)request.metadata.lists[63].source,"domains.txt");
-      request.count = 2;
-      request.rules[1] = (sakamoto_product_direct_rule_t) {
-        .version = UINT64_C(0xfedcba9876540002), .uid = 12345, .network_context = 3, .ifindex = 7,
-        .family = 6, .protocol = 6, .direction = 1, .action = 2,
-        .source_port_first = 100, .source_port_last = 65000,
-        .source_address = {0x20,1,0xd,0xb8,0,0,0,0,0,0,0,0,0,0,0,1}
-      };
+    sakamoto_product_dns_config_status_t dns_st = {0};
+    int before = sakamoto_test_dns_config_calls;
+    code = sakamoto_product_session_dns_config(session, 77, &dns_req, &dns_st);
+    if (code != skimg2_codes[mode] || sakamoto_test_dns_config_calls - before != (mode != 7)) {
+      fprintf(stderr, "dns config mode=%u code=%u calls=%d\n", mode, code, sakamoto_test_dns_config_calls - before);
+      return 1;
     }
-    sakamoto_product_rule_config_status_t config;
-    int before = sakamoto_test_rule_config_calls;
-    code = sakamoto_product_session_rule_config(session, 77, &request, &config);
-    if (code != config_codes[mode] || sakamoto_test_rule_config_calls-before != (mode != 7)) {
-      fprintf(stderr, "rule config mode=%u code=%u calls=%d\n", mode, code, sakamoto_test_rule_config_calls-before); return 1;
-    }
-    if (!code && (config.saved_revision != 9 || config.active_revision != (mode == 4 ? 8U : 9U)
-        || config.saved_rule_version != UINT64_C(0xfedcba9876540002)
-        || config.result != (mode == 4 ? 4U : 0U) || config.rule.uid != 12345)) return 1;
-    if (!code && (memcmp(&config.dns,&request.dns,sizeof config.dns)
-        || config.active_dns.enabled != (mode == 4 ? 0U : 1U)
-        || (mode != 4 && memcmp(&config.active_dns,&request.dns,sizeof config.active_dns)))) return 1;
-    if (!code && operation == 2 && (config.count != 2 || config.active_count != 2
-        || config.rules[1].version != UINT64_C(0xfedcba9876540002)
-        || config.rules[1].network_context != 3 || config.rules[1].ifindex != 7
-        || config.rules[1].source_port_last != 65000 || config.rules[1].source_address[15] != 1
-        || config.active_versions[1] != UINT64_C(0xfedcba9876540001)
-        || config.graph.group_count != 1 || config.graph.groups[0] != 10
-        || config.graph.edge_count != 1 || config.graph.edges[0].target != 1
-        || config.graph.binding_count != 1 || config.graph.bindings[0].uid != 12345 || config.graph.bindings[0].mode != 1
-        || memcmp(&config.domains,&request.domains,sizeof config.domains)
-        || memcmp(&config.metadata,&request.metadata,sizeof config.metadata))) return 1;
-    if ((mode == 1 || mode == 2 || mode == 3 || mode == 5 || mode == 6 || mode >= 8)
-        && expect_retired(session)) return 1;
+    if (!code && (dns_st.active_revision != 9 || memcmp(&dns_st.dns, &dns_req.dns, sizeof dns_req.dns))) return 1;
+    if ((mode == 1 || mode == 2 || mode == 3 || mode == 5 || mode == 6) && expect_retired(session)) return 1;
   }
   reset_faults();
   const uint32_t stop_codes[] = {
@@ -343,18 +338,17 @@ main (void)
       != SAKAMOTO_PRODUCT_INTERNAL_ERROR) return 1;
   int network_sends = sakamoto_test_network_send_calls;
   int old_status_sends = sakamoto_test_send_calls;
-  int old_rule_sends = sakamoto_test_rule_config_calls;
-  sakamoto_product_rule_config_request_t request = {.schema = 1, .operation = 1};
-  sakamoto_product_rule_config_status_t config;
+  int old_skimg2_sends = sakamoto_test_skimg2_calls;
+  sakamoto_product_skimg2_publish_result_t pub_res;
   if (sakamoto_product_session_publish_network(session, 77, &network)
         != SAKAMOTO_PRODUCT_STALE_HANDLE
       || sakamoto_product_session_query(session, 77, &status)
         != SAKAMOTO_PRODUCT_STALE_HANDLE
-      || sakamoto_product_session_rule_config(session, 77, &request, &config)
+      || sakamoto_product_session_skimg2_publish(session, 77, "policy-r9.skimg", 0, &pub_res)
         != SAKAMOTO_PRODUCT_STALE_HANDLE
       || network_sends != sakamoto_test_network_send_calls
       || old_status_sends != sakamoto_test_send_calls
-      || old_rule_sends != sakamoto_test_rule_config_calls) {
+      || old_skimg2_sends != sakamoto_test_skimg2_calls) {
     fprintf(stderr, "failed dispatch allowed another request on a retired callback context\n");
     return 1;
   }

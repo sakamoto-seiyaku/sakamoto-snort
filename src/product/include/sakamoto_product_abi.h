@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include "sakamoto_product_network.h"
 #include "sakamoto_product_sni.h"
-#include "sakamoto_product_rule_config.h"
+#include "sakamoto_product_dns_config.h"
 #include "sakamoto_product_flow_query.h"
 
 #ifdef __cplusplus
@@ -259,10 +259,33 @@ uint32_t sakamoto_product_session_flow_query (
   sakamoto_product_session_t *, uint64_t generation, uint32_t cursor,
   sakamoto_product_flow_page_t *);
 
-uint32_t sakamoto_product_session_rule_config(
+typedef struct {
+  uint64_t generation;
+  uint64_t active_revision;
+  uint64_t epoch;
+  uint64_t snapshot_hash;
+  uint32_t error_code;
+  uint32_t rule_count;
+  uint32_t domain_count;
+  uint32_t scope_count;
+} sakamoto_product_skimg2_publish_result_t;
+
+uint32_t sakamoto_product_session_skimg2_publish (
   sakamoto_product_session_t *, uint64_t generation,
-  const sakamoto_product_rule_config_request_t *,
-  sakamoto_product_rule_config_status_t *);
+  const char *relative_path, uint64_t max_bytes,
+  sakamoto_product_skimg2_publish_result_t *out_result);
+
+uint32_t sakamoto_product_session_skimg2_clear (
+  sakamoto_product_session_t *, uint64_t generation,
+  uint64_t *out_epoch);
+
+uint32_t sakamoto_product_session_dns_config (
+  sakamoto_product_session_t *, uint64_t generation,
+  const sakamoto_product_dns_config_request_t *,
+  sakamoto_product_dns_config_status_t *);
+
+uint32_t sakamoto_product_dns_config_valid (
+  const sakamoto_product_dns_config_t *);
 
 uint32_t sakamoto_product_abi_version(void);
 uint32_t sakamoto_product_api_version(void);

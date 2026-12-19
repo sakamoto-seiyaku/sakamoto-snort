@@ -109,7 +109,8 @@ pub fn validate_dns_name(raw: &str) -> Result<String, &'static str> {
 }
 
 /// Address family encoded in VPP direct-rule and DNS structs.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IpFamily {
     #[default]
     Any,

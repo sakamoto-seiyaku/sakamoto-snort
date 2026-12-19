@@ -187,11 +187,49 @@ void product_packet_graph_l4_status (product_packet_graph_l4_status_t *status)
   if (status != NULL)
     memset (status, 0, sizeof (*status));
 }
-product_packet_result_t product_packet_graph_publish_rule_snapshot (
-  const product_packet_graph_rule_snapshot_t *snapshot)
+int product_packet_graph_skimg2_publish_path (
+  vlib_main_t *vm, uint64_t expected_generation, const char *path,
+  uint64_t max_bytes, product_packet_graph_skimg2_info_t *info_out,
+  product_skimg_error_t *err_out)
 {
-  (void) snapshot;
+  (void) vm; (void) expected_generation; (void) path; (void) max_bytes;
+  if (info_out) memset (info_out, 0, sizeof (*info_out));
+  if (err_out) *err_out = PRODUCT_SKIMG_OK;
+  return 1;
+}
+int product_packet_graph_skimg2_clear (vlib_main_t *vm)
+{
+  (void) vm;
+  return 1;
+}
+void product_packet_graph_skimg2_status (product_packet_graph_skimg2_info_t *out_info)
+{
+  if (out_info) memset (out_info, 0, sizeof (*out_info));
+}
+int product_packet_graph_skimg2_boot_load (vlib_main_t *vm)
+{
+  (void) vm;
+  return 0;
+}
+int product_packet_graph_dns_boot_load (vlib_main_t *vm)
+{
+  (void) vm;
+  return 0;
+}
+product_packet_result_t product_packet_graph_publish_dns_config (
+  uint64_t generation, uint64_t revision, const sakamoto_product_dns_config_t *config,
+  uint64_t *active_revision_out)
+{
+  (void) generation; (void) config;
+  if (active_revision_out) *active_revision_out = revision;
   return PRODUCT_PACKET_OK;
+}
+void product_packet_graph_dns_config_snapshot (
+  sakamoto_product_dns_config_t *out_config, uint64_t *out_revision, uint64_t *out_generation)
+{
+  if (out_generation) *out_generation = 0;
+  if (out_revision) *out_revision = 0;
+  if (out_config) memset (out_config, 0, sizeof (*out_config));
 }
 
 #include "product_core_plugin.c"

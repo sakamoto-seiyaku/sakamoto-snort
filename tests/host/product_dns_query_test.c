@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns.h"
+#include "product_dns_test_policy.h"
 #include "product_packet.h"
 #include <assert.h>
 #include <stdio.h>
@@ -9,28 +10,23 @@ static const uint8_t query_wire[] = {
   0x12,0x34,1,0,0,1,0,0,0,0,0,0,
   7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1
 };
-static product_l4_policy_view_t fixture_view;
-static product_domains_t *fixture_domains;
+static product_dns_test_policy_t fixture_policy;
 static product_dns_context_t fixture_context;
 
-static product_l4_policy_rule_t rule (unsigned id, unsigned priority, unsigned action)
+static product_dns_test_rule_t rule (unsigned id, unsigned priority, unsigned action)
 {
-  return (product_l4_policy_rule_t) {
+  return (product_dns_test_rule_t) {
     .uid = 10123, .rule_id = id, .reason_id = id, .priority = priority,
-    .action = action, .network_context_id = UINT32_MAX, .ifindex = UINT32_MAX,
-    .source_port_last = UINT16_MAX, .destination_port_last = UINT16_MAX,
-    .expression_length = 2, .expression = { PRODUCT_EXPRESSION_DOMAIN_LIST, 0 }
+    .action = action, .match_mode = PRODUCT_DNS_TEST_MATCH_SUFFIX,
+    .domain = "example.com"
   };
 }
 
 static void fixture (void)
 {
-  sakamoto_product_domains_t source = { .list_count = 2, .entry_count = 2,
-    .entries = {{ .length = 11, .name = "example.com", .mode = 1 },
-                { .length = 12, .name = "else.example", .list = 1 }} };
-  assert (!product_domains_build (&source, &fixture_domains));
+  memset (&fixture_policy, 0, sizeof (fixture_policy));
   fixture_context = (product_dns_context_t) {
-    .domains = fixture_domains, .caller = PRODUCT_DNS_CALLER_PLATFORM_APP, .domains_available = 1,
+    .caller = PRODUCT_DNS_CALLER_PLATFORM_APP, .domains_available = 1,
     .packet = { .uid = 10123, .uid_known = 1, .family = 4, .protocol = 17,
       .direction = 3, .direction_known = 1, .ports_available = 1,
       .source_port = 40000, .destination_port = 53,
@@ -39,17 +35,20 @@ static void fixture (void)
 }
 
 static product_l4_policy_match_result_t evaluate (const uint8_t *wire, size_t length,
-                                                const product_l4_policy_rule_t *rules,
+                                                const product_dns_test_rule_t *rules,
                                                 unsigned count,
                                                 product_dns_query_t *query)
 {
-  assert (!product_l4_policy_compile (&fixture_view, rules, count));
+  fixture_policy.count = count;
+  for (unsigned i = 0; i < count; ++i) fixture_policy.rules[i] = rules[i];
   product_dns_inspect_query (wire, length, &fixture_context, query);
   assert (query->codec_peak_bytes <= PRODUCT_DNS_CODEC_BYTES);
   product_dns_resources_t resources = product_dns_resources ();
   assert (!resources.codec_live_bytes && !resources.active_operations);
   product_l4_policy_match_result_t result;
-  assert (!product_l4_policy_match (&fixture_view, &query->packet, &result));
+  assert (!product_dns_test_policy_eval (&fixture_policy, &query->packet,
+    query->name, query->name_length, PRODUCT_L4_POLICY_POSITION_ALL, &result));
+  product_policy_apply_shadow_attribution (&result);
   return result;
 }
 
@@ -59,24 +58,16 @@ static void reliable_query_is_denied_before_original_forwarding (void)
     0x12,0x34,1,0,0,1,0,0,0,0,0,0,
     7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1
   };
-  sakamoto_product_domains_t source = { .list_count = 1, .entry_count = 1,
-    .entries = {{ .length = 11, .name = "example.com" }} };
-  product_domains_t *domains = NULL;
-  assert (!product_domains_build (&source, &domains));
   product_dns_context_t context = {
-    .domains = domains, .caller = PRODUCT_DNS_CALLER_PLATFORM_APP, .domains_available = 1,
+    .caller = PRODUCT_DNS_CALLER_PLATFORM_APP, .domains_available = 1,
     .packet = { .uid = 10123, .uid_known = 1, .family = 4, .protocol = 17,
       .direction = 3, .direction_known = 1, .ports_available = 1,
       .source_port = 40000, .destination_port = 53 }
   };
-  product_l4_policy_rule_t rule = {
+  product_dns_test_policy_t pol = { .count = 1, .rules = {{
     .rule_id = 310, .reason_id = 310, .uid = 10123, .action = 2,
-    .network_context_id = UINT32_MAX, .ifindex = UINT32_MAX,
-    .source_port_last = UINT16_MAX, .destination_port_last = UINT16_MAX,
-    .expression_length = 2, .expression = { PRODUCT_EXPRESSION_DOMAIN_LIST, 0 }
-  };
-  static product_l4_policy_view_t view;
-  assert (!product_l4_policy_compile (&view, &rule, 1));
+    .match_mode = PRODUCT_DNS_TEST_MATCH_EXACT, .domain = "example.com"
+  }}};
   product_dns_query_t query;
   product_dns_inspect_query (wire, sizeof (wire), &context, &query);
   assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE);
@@ -84,62 +75,54 @@ static void reliable_query_is_denied_before_original_forwarding (void)
   assert (!strcmp (query.name, "example.com"));
   assert (query.packet.sni_result == 0);
   product_l4_policy_match_result_t result;
-  assert (!product_l4_policy_match (&view, &query.packet, &result));
+  assert (!product_dns_test_policy_eval (&pol, &query.packet,
+    query.name, query.name_length, PRODUCT_L4_POLICY_POSITION_ALL, &result));
   assert (result.rule_id == 310 && result.actual_action == 2);
-  product_domains_destroy (domains);
 }
 
 static void caller_availability_boolean_and_real_transport (void)
 {
   fixture ();
   product_dns_query_t query;
-  product_l4_policy_rule_t r = rule (310, 1, 2);
+  product_dns_test_rule_t r = rule (310, 1, 2);
   fixture_context.caller = PRODUCT_DNS_CALLER_UNKNOWN;
   product_l4_policy_match_result_t result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE && !query.packet.domain_available);
   assert (!result.evaluation); /* Known system socket UID is insufficient. */
-  r.expression[2] = PRODUCT_STATIC_NOT; r.expression_length = 3;
+  r.negate_domain = 1;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (!result.evaluation); /* NOT unavailable never manufactures a hit. */
-  memcpy (r.expression, (uint8_t[]) { PRODUCT_EXPRESSION_DOMAIN_LIST, 0,
-    PRODUCT_STATIC_PROTOCOL, 17, PRODUCT_STATIC_OR }, 5);
-  r.expression_length = 5;
+  r.negate_domain = 0; r.or_protocol = 17;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (result.rule_id == 310); /* Independent available generic branch. */
-  r.expression[4] = PRODUCT_STATIC_AND;
+  r.or_protocol = 0; r.protocol = 17;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (!result.evaluation);
   fixture_context.caller = PRODUCT_DNS_CALLER_PLATFORM_APP;
-  memcpy (r.expression, (uint8_t[]) { PRODUCT_EXPRESSION_DOMAIN_LIST, 0,
-    PRODUCT_STATIC_DESTINATION_PORT, 0xbb, 1, 0xbb, 1, PRODUCT_STATIC_AND }, 8);
-  r.expression_length = 8;
+  r = rule (310, 1, 2); r.require_dst_port = 443;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (!result.evaluation); /* Business443 must not replace actual DNS53. */
   assert (!memcmp (query.packet.destination_address, (uint8_t[]) {192,168,1,53}, 4));
   r = rule (311, 1, 2);
-  memcpy (r.expression, (uint8_t[]) { PRODUCT_EXPRESSION_DOMAIN_LIST, 1,
-    PRODUCT_EXPRESSION_DOMAIN_LIST, 0, PRODUCT_STATIC_OR }, 5);
-  r.expression_length = 5;
+  r.domain = "else.example"; r.match_mode = PRODUCT_DNS_TEST_MATCH_EXACT;
+  r.domain2 = "example.com"; r.domain2_mode = PRODUCT_DNS_TEST_MATCH_SUFFIX;
+  r.domain_combine = 1;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (result.rule_id == 311); /* Selected-list any-match. */
-  r.expression[4] = PRODUCT_STATIC_AND;
+  r.domain_combine = 2;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (!result.evaluation); /* An explicit AND remains AND. */
-  r = rule (312, 1, 2);
-  memcpy (r.expression, (uint8_t[]) { PRODUCT_EXPRESSION_SNI_ABSENT, 1,
-    PRODUCT_EXPRESSION_DOMAIN_LIST, 0, PRODUCT_STATIC_OR }, 5);
-  r.expression_length = 5;
+  r = rule (312, 1, 2); r.require_sni_absent = 1;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (!result.evaluation && !query.packet.sni_result);
-  product_domains_destroy (fixture_domains);
 }
 
 static void rank_observe_rr_types_and_cache (void)
 {
   fixture ();
   product_dns_query_t query;
-  product_l4_policy_rule_t rules[2] = { rule (310, 2, 2), rule (311, 1, 1) };
-  rules[1].expression_length = 0;
+  product_dns_test_rule_t rules[2] = { rule (310, 2, 2), rule (311, 1, 1) };
+  rules[1].match_mode = 0; rules[1].domain = NULL;
   product_l4_policy_match_result_t result = evaluate (query_wire, sizeof (query_wire), rules, 2, &query);
   assert (result.rule_id == 311 && result.actual_action == 1);
   rules[0].priority = 0;
@@ -162,26 +145,15 @@ static void rank_observe_rr_types_and_cache (void)
         assert (result.rule_id == 310 && query.packet.domain_available);
         assert (!memcmp (wire, query_wire, sizeof (wire) - 4));
       }
-  product_policy_cache_t cache = { .capacity = 2 };
-  product_policy_cache_identity_t identity = { 1, 2, 3, 4 };
-  assert (!product_l4_policy_match_cached (&cache, &fixture_view, &query.packet,
-    &identity, PRODUCT_L4_POLICY_POSITION_ALL, &result));
-  assert (result.rule_id == 310);
-  assert (!product_l4_policy_match_cached (&cache, &fixture_view, &query.packet,
-    &identity, PRODUCT_L4_POLICY_POSITION_ALL, &result));
-  assert (cache.hits == 1);
   fixture_context.caller = PRODUCT_DNS_CALLER_UNKNOWN;
-  product_dns_inspect_query (query_wire, sizeof (query_wire), &fixture_context, &query);
-  assert (!product_l4_policy_match_cached (&cache, &fixture_view, &query.packet,
-    &identity, PRODUCT_L4_POLICY_POSITION_ALL, &result));
-  assert (result.rule_id == 311 && cache.misses == 2);
-  product_domains_destroy (fixture_domains);
+  result = evaluate (query_wire, sizeof (query_wire), rules, 2, &query);
+  assert (result.rule_id == 311);
 }
 
 static void malformed_messages_are_not_successful_no_match (void)
 {
   fixture ();
-  product_l4_policy_rule_t r = rule (310, 1, 2);
+  product_dns_test_rule_t r = rule (310, 1, 2);
   product_dns_query_t query;
   uint8_t wire[sizeof (query_wire)];
   for (size_t length = 0; length < sizeof (query_wire); ++length)
@@ -216,13 +188,12 @@ static void malformed_messages_are_not_successful_no_match (void)
   assert (query.codec_peak_bytes && query.codec_peak_bytes <= PRODUCT_DNS_CODEC_BYTES);
   product_l4_policy_match_result_t result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE && result.rule_id == 310);
-  product_domains_destroy (fixture_domains);
 }
 
 static void canonical_and_unrepresentable_names (void)
 {
   fixture ();
-  product_l4_policy_rule_t r = rule (310, 1, 2);
+  product_dns_test_rule_t r = rule (310, 1, 2);
   product_dns_query_t query;
   uint8_t wire[sizeof (query_wire) + 64];
   memcpy (wire, query_wire, sizeof (query_wire));
@@ -247,14 +218,13 @@ static void canonical_and_unrepresentable_names (void)
    * the syntactically different domain "example.com" or a confident NOT hit. */
   memcpy (wire, query_wire, 12);
   memcpy (wire + 12, (uint8_t[]) {11,'e','x','a','m','p','l','e','.','c','o','m',0,0,1,0,1}, 17);
-  r.expression[2] = PRODUCT_STATIC_NOT; r.expression_length = 3;
+  r.negate_domain = 1;
   result = evaluate (wire, 29, &r, 1, &query);
   assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE && !query.packet.domain_available);
   assert (!result.evaluation);
   memcpy (wire, query_wire, sizeof (query_wire)); wire[sizeof (query_wire)] = 0xff;
   (void) evaluate (wire, sizeof (query_wire) + 1, &r, 1, &query);
   assert (query.coverage == PRODUCT_DNS_MALFORMED && !query.packet.domain_available);
-  product_domains_destroy (fixture_domains);
 }
 
 static void bounded_wire_mutations_release_every_operation (void)
@@ -281,19 +251,13 @@ static void bounded_wire_mutations_release_every_operation (void)
     }
   product_dns_inspect_query (query_wire, sizeof (query_wire), &fixture_context, &query);
   assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE && query.packet.domain_available);
-  product_domains_destroy (fixture_domains);
 }
 
 static void an_empty_declared_list_is_available_false (void)
 {
   fixture ();
-  product_domains_destroy (fixture_domains);
-  sakamoto_product_domains_t empty = { .list_count = 1 };
-  assert (!product_domains_build (&empty, &fixture_domains));
-  fixture_context.domains = fixture_domains;
-  product_l4_policy_rule_t r = rule (310, 1, 2);
-  r.expression[2] = PRODUCT_STATIC_NOT;
-  r.expression_length = 3;
+  product_dns_test_rule_t r = rule (310, 1, 2);
+  r.domain = ""; r.negate_domain = 1;
   product_dns_query_t query;
   product_l4_policy_match_result_t result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE && query.packet.domain_available);
@@ -301,31 +265,27 @@ static void an_empty_declared_list_is_available_false (void)
   fixture_context.domains_available = 0;
   result = evaluate (query_wire, sizeof (query_wire), &r, 1, &query);
   assert (!query.packet.domain_available && !result.evaluation);
-  product_domains_destroy (fixture_domains);
 }
 
 static void the_dns_root_name_is_known_without_memberships (void)
 {
   fixture ();
   static const uint8_t wire[] = {0x12,0x34,1,0,0,1,0,0,0,0,0,0,0,0,1,0,1};
-  product_l4_policy_rule_t r = rule (310, 1, 2);
+  product_dns_test_rule_t r = rule (310, 1, 2);
   product_dns_query_t query;
   product_l4_policy_match_result_t result = evaluate (wire, sizeof (wire), &r, 1, &query);
   assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE && query.packet.domain_available);
   assert (!strcmp (query.name, ".") && !query.packet.domain_lists && !result.evaluation);
-  r.expression[2] = PRODUCT_STATIC_NOT; r.expression_length = 3;
+  r.negate_domain = 1;
   result = evaluate (wire, sizeof (wire), &r, 1, &query);
   assert (result.rule_id == 310 && result.actual_action == 2);
-  product_domains_destroy (fixture_domains);
 }
 
 static void every_malformed_message_keeps_available_generic_branches (void)
 {
   fixture ();
-  product_l4_policy_rule_t r = rule (310, 1, 2);
-  memcpy (r.expression, (uint8_t[]) { PRODUCT_EXPRESSION_DOMAIN_LIST, 0,
-    PRODUCT_STATIC_PROTOCOL, 17, PRODUCT_STATIC_OR }, 5);
-  r.expression_length = 5;
+  product_dns_test_rule_t r = rule (310, 1, 2);
+  r.or_protocol = 17;
   for (size_t length = 0; length < 4; ++length)
     {
       product_dns_query_t query;
@@ -333,13 +293,12 @@ static void every_malformed_message_keeps_available_generic_branches (void)
       assert (query.coverage == PRODUCT_DNS_MALFORMED && !query.packet.domain_available);
       assert (result.rule_id == 310 && result.actual_action == 2);
     }
-  product_domains_destroy (fixture_domains);
 }
 
 static void ip_padding_cannot_change_the_udp_query (void)
 {
   fixture ();
-  product_l4_policy_rule_t r = rule (310, 1, 2);
+  product_dns_test_rule_t r = rule (310, 1, 2);
   for (unsigned family = 4; family <= 6; family += 2)
     {
       uint8_t packet[128] = {0}, original[128];
@@ -381,7 +340,6 @@ static void ip_padding_cannot_change_the_udp_query (void)
       assert (query.coverage == PRODUCT_DNS_QUERY_COMPLETE && result.rule_id == 310);
       assert (!memcmp (packet, original, sizeof (packet)));
     }
-  product_domains_destroy (fixture_domains);
 }
 
 int main (void)

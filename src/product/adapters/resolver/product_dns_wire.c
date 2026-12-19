@@ -11,6 +11,35 @@ product_dns_resources_t product_dns_resources (void)
   return (product_dns_resources_t) { bytes, operations };
 }
 
+static int product_dns_name_representable (const char *name, size_t len)
+{
+  if (!name || !len)
+    return 0;
+  if (len == 1 && name[0] == '.')
+    return 1;
+  if (len > 253)
+    return 0;
+  size_t label_len = 0;
+  for (size_t i = 0; i < len; ++i)
+    {
+      unsigned char c = (unsigned char) name[i];
+      if (c == '.')
+        {
+          if (label_len == 0)
+            return 0;
+          label_len = 0;
+          continue;
+        }
+      /* Reject c-ares backslash escapes (e.g. embedded dot in wire label),
+       * whitespace, control chars, and non-ASCII bytes. */
+      if (c == '\\' || c <= 0x20U || c >= 0x7fU)
+        return 0;
+      if (++label_len > 63)
+        return 0;
+    }
+  return label_len > 0;
+}
+
 void product_dns_decode_query (const uint8_t *wire, size_t length,
   const product_dns_context_t *context, product_dns_query_t *out)
 {
@@ -48,11 +77,11 @@ void product_dns_decode_query (const uint8_t *wire, size_t length,
               out->edns_flags = ares_dns_rr_get_u16 (rr, ARES_RR_OPT_FLAGS);
             }
           if (out->coverage == PRODUCT_DNS_QUERY_COMPLETE &&
-              out->caller == PRODUCT_DNS_CALLER_PLATFORM_APP && context->domains_available)
+              out->caller == PRODUCT_DNS_CALLER_PLATFORM_APP && context->domains_available &&
+              product_dns_name_representable (out->name, out->name_length))
             {
-              out->packet.domain_available = !product_domains_lookup_dns (
-                context->domains, (const uint8_t *) out->name, out->name_length,
-                &out->packet.domain_lists);
+              out->packet.domain_available = 1;
+              out->packet.domain_lists = 0;
             }
         }
       else if (status == ARES_SUCCESS) out->coverage = PRODUCT_DNS_UNSUPPORTED;

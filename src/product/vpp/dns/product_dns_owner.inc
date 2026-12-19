@@ -73,7 +73,7 @@ typedef struct {
   u32 tcp_binding_active_count;
   root_dns_tcp_binding_t tcp_bindings[ROOT_DNS_TCP_BINDINGS];
   u64 tcp_admission_failed, tcp_identity_rejected;
-  const product_l4_policy_view_t *event_view;
+  const product_skimg2_handle_t *event_skimg2;
   u64 event_revision;
   product_policy_snapshot_t policy_snapshot;
   u8 policy_snapshot_in_use;
@@ -119,9 +119,9 @@ static int root_dns_configuration (product_dns_proxy_route_t *route, u64 *revisi
 {
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   product_policy_snapshot_t snapshot;
-  product_policy_snapshot_acquire (graph, &snapshot);
-  int valid = snapshot.bank->generation == graph->generation && snapshot.bank->dns_revision;
-  if (valid) { *route = snapshot.bank->dns; *revision = snapshot.bank->dns_revision; }
+  product_policy_snapshot_acquire_dns_only (graph, &snapshot);
+  int valid = snapshot.dns_bank->generation == graph->generation && snapshot.dns_bank->dns_revision;
+  if (valid) { *route = snapshot.dns_bank->dns; *revision = snapshot.dns_bank->dns_revision; }
   product_policy_snapshot_release (graph, &snapshot);
   return valid;
 }
@@ -144,8 +144,8 @@ static u64 root_dns_other_bytes (root_dns_owner_t *owner)
     product_packet_graph_main.dns_tcp[owner->owner].allocated_bytes + deferred_bytes +
     product_root_dns_io_config_reservation (&owner->route) +
     (owner->profile == 2 ? product_vpn_flow_stack_driver_dns_reservation (owner->owner) : 0) +
-    (owner->profile==1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES : 0) +
-    ROOT_DNS_REPLIES * (sizeof (vlib_buffer_t) + vlib_buffer_get_default_data_size (owner->vm));
+    (owner->profile == 1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES +
+      ROOT_DNS_REPLIES * (sizeof (vlib_buffer_t) + vlib_buffer_get_default_data_size (owner->vm)) : 0);
 }
 
 static u64 root_dns_tcp_other_bytes (unsigned owner)
@@ -154,10 +154,10 @@ static u64 root_dns_tcp_other_bytes (unsigned owner)
     ? sizeof (product_dns_tcp_deferred_scratch_t) : 0;
   if (owner >= root_dns_owner_count) return deferred_bytes;
   return deferred_bytes + sizeof (root_dns_owner_t) +
-    (root_dns_owners[owner].profile==1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES : 0) +
+    (root_dns_owners[owner].profile == 1 ? PRODUCT_ROOT_DNS_TCP_WORK_BYTES +
+      ROOT_DNS_REPLIES *
+        (sizeof (vlib_buffer_t) + vlib_buffer_get_default_data_size (root_dns_owners[owner].vm)) : 0) +
     (root_dns_owners[owner].profile == 2 ? product_vpn_flow_stack_driver_dns_reservation (owner) : 0) +
-    ROOT_DNS_REPLIES *
-    (sizeof (vlib_buffer_t) + vlib_buffer_get_default_data_size (root_dns_owners[owner].vm)) +
     (root_dns_owners[owner].proxy ? product_dns_proxy_resources (root_dns_owners[owner].proxy).owned_bytes +
       product_root_dns_io_config_reservation (&root_dns_owners[owner].route) : 0);
 }
@@ -248,6 +248,36 @@ static int root_dns_send (void *opaque, const product_dns_proxy_key_t *key, unsi
 static void root_dns_cancel (void *opaque, const product_dns_proxy_key_t *key)
 { root_dns_owner_t *owner = opaque; product_root_dns_io_cancel (owner->io, key); }
 
+static product_l4_policy_status_t
+root_dns_skimg2_eval (const void *policy_ctx,
+                      const product_l4_policy_packet_t *packet,
+                      const char *domain_name,
+                      size_t domain_name_len,
+                      product_l4_policy_position_t position,
+                      product_l4_policy_match_result_t *match)
+{
+  const product_policy_snapshot_t *base = policy_ctx;
+  if (!match || !packet)
+    return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
+  clib_memset (match, 0, sizeof (*match));
+  if (!base || !base->skimg2)
+    {
+      match->evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+      match->no_match_reason = PRODUCT_L4_POLICY_NO_MATCH_NONE;
+      return PRODUCT_L4_POLICY_STATUS_OK;
+    }
+  product_policy_snapshot_t eval_snap = *base;
+  eval_snap.position = position;
+  eval_snap.domain_source = PRODUCT_POLICY_DOMAIN_DNS_QNAME;
+  eval_snap.domain_available = domain_name && domain_name_len ? 1 : 0;
+  eval_snap.domain_name = eval_snap.domain_available ? domain_name : NULL;
+  eval_snap.domain_name_len = eval_snap.domain_available ? (u16) domain_name_len : 0;
+  /* Return raw ENFORCE result + shadow_* fields without promoting SHADOW to MATCH
+   * so CNAME-chain aggregation in product_dns_response_match never lets SHADOW mask ENFORCE. */
+  return product_packet_graph_skimg2_evaluate_raw (
+    &product_packet_graph_main, &eval_snap, packet, match);
+}
+
 static int root_dns_policy_acquire (void *opaque, const product_dns_proxy_input_t *input,
   product_dns_proxy_snapshot_t *out)
 {
@@ -261,16 +291,17 @@ static int root_dns_policy_acquire (void *opaque, const product_dns_proxy_input_
     snapshot = malloc (sizeof (*snapshot));
     if (!snapshot) return 0;
   }
-  product_policy_snapshot_acquire (graph, snapshot);
-  owner->event_view = &snapshot->bank->view; owner->event_revision = snapshot->identity.revision;
-  out->borrow = snapshot; out->view = &snapshot->bank->view;
+  product_policy_snapshot_acquire_for_owner (graph, owner->owner, snapshot);
+  owner->event_skimg2 = snapshot->skimg2; owner->event_revision = snapshot->identity.revision;
+  out->borrow = snapshot;
+  out->policy_ctx = snapshot;
+  out->eval = root_dns_skimg2_eval;
   out->identity = (product_dns_policy_identity_t) {snapshot->identity.generation,
     snapshot->identity.revision, snapshot->identity.snapshot_hash, 0};
   out->network_revision = product_network_snapshot_current ()->revision;
-  out->route_revision = snapshot->bank->dns_revision;
+  out->route_revision = snapshot->dns_bank->dns_revision;
   out->context = input->context;
-  out->context.domains = snapshot->bank->domains;
-  out->context.domains_available = snapshot->bank->generation == graph->generation;
+  out->context.domains_available = snapshot->skimg2 != NULL;
   product_l4_policy_packet_t *packet = &out->context.packet;
   memcpy (packet->source_address, input->context.packet.destination_address, 16);
   memcpy (packet->destination_address, input->context.packet.source_address, 16);
@@ -321,7 +352,7 @@ static void root_dns_policy_release (void *opaque, product_dns_proxy_snapshot_t 
   else
     free (snapshot->borrow);
   snapshot->borrow = NULL;
-  owner->event_view = NULL; owner->event_revision = 0;
+  owner->event_skimg2 = NULL; owner->event_revision = 0;
 }
 
 static product_dns_observation_record_t root_dns_record (root_dns_owner_t *owner,
@@ -403,10 +434,17 @@ static product_dns_observation_record_t root_dns_record (root_dns_owner_t *owner
   memcpy (record.resolver_address, packet->destination_address, 16);
   memcpy (record.upstream_address, event->route.address, 16);
   memcpy (record.name, query->name, sizeof (record.name));
-  if (matched && owner->event_view && owner->event_revision == event->policy.revision &&
-      event->match.rule_index < owner->event_view->rule_count &&
-      owner->event_view->rules[event->match.rule_index].source.rule_id == event->match.rule_id)
-    memcpy (record.rule_name, owner->event_view->rules[event->match.rule_index].source.name, sizeof (record.rule_name));
+  if (matched && owner->event_skimg2 && owner->event_revision == event->policy.revision)
+    {
+      const char *rname = NULL;
+      u16 rlen = 0;
+      if (product_skimg2_rule_name (owner->event_skimg2, event->match.rule_index, &rname, &rlen) && rlen)
+        {
+          size_t cp = rlen < sizeof (record.rule_name) - 1 ? rlen : sizeof (record.rule_name) - 1;
+          memcpy (record.rule_name, rname, cp);
+          record.rule_name[cp] = 0;
+        }
+    }
   if (event->response)
     {
       record.query_flags = event->response->question.flags;
@@ -722,18 +760,18 @@ static void root_dns_tcp_query(void *opaque,u64 session,u64 token,const u8 *wire
   input.token=token; input.identity.now_us=now;
   input.identity.network_revision=owner->network_revision;input.route_revision=owner->route_revision;
   product_policy_snapshot_t snapshot;
-  product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
-  product_dns_proxy_snapshot_t current={.context=input.context,.view=&snapshot.bank->view,
+  product_policy_snapshot_acquire_for_owner(&product_packet_graph_main,owner->owner,&snapshot);
+  product_dns_proxy_snapshot_t current={.context=input.context,.policy_ctx=&snapshot,
+    .eval=root_dns_skimg2_eval,
     .identity={snapshot.identity.generation,snapshot.identity.revision,snapshot.identity.snapshot_hash,0},
-    .network_revision=product_network_snapshot_current()->revision,.route_revision=snapshot.bank->dns_revision};
-  current.context.domains=snapshot.bank->domains;
-  current.context.domains_available=snapshot.bank->generation==owner->generation;
-  owner->event_view=current.view; owner->event_revision=current.identity.revision;
-  if(current.network_revision==input.identity.network_revision && current.route_revision==input.route_revision && snapshot.bank->dns.enabled)
+    .network_revision=product_network_snapshot_current()->revision,.route_revision=snapshot.dns_bank->dns_revision};
+  current.context.domains_available=snapshot.skimg2!=NULL;
+  owner->event_skimg2=snapshot.skimg2; owner->event_revision=current.identity.revision;
+  if(current.network_revision==input.identity.network_revision && current.route_revision==input.route_revision && snapshot.dns_bank->dns.enabled)
     product_dns_proxy_submit(owner->proxy,&input,wire,length,&current);
   else product_dns_proxy_unavailable(&input,wire,length,&current,&owner->route,
     &root_dns_proxy_callbacks,owner,PRODUCT_DNS_PROXY_VIEW_CHANGED);
-  owner->event_view=NULL; owner->event_revision=0;
+  owner->event_skimg2=NULL; owner->event_revision=0;
   product_policy_snapshot_release(&product_packet_graph_main,&snapshot);
 }
 static void root_dns_tcp_delivered(void *opaque,u64 token,int success)
@@ -1153,11 +1191,11 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
   if (index >= root_dns_owner_count) return 0;
   root_dns_owner_t *owner = &root_dns_owners[index]; u64 now = root_dns_now (vm);
   root_dns_sync (owner, now);
-  if (!snapshot->bank->dns.enabled || snapshot->skimg2) return 0;
+  if (!snapshot->dns_bank->dns.enabled) return 0;
   product_dns_proxy_input_t input = {.identity = {.generation = owner->generation,
       .incarnation = flow->entry ? flow->entry->incarnation : 0,
       .network_revision = product_network_snapshot_current ()->revision, .now_us = now, .profile = owner->profile},
-    .token = lease->origin_obligation_id, .route_revision = snapshot->bank->dns_revision,
+    .token = lease->origin_obligation_id, .route_revision = snapshot->dns_bank->dns_revision,
     .slot = flow->entry ? flow->slot : UINT32_MAX};
   product_packet_graph_l4_packet_projection (lease, &input.context.packet);
   input.context.caller = (lease->platform.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE)
@@ -1173,10 +1211,11 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
       input.context.packet.protocol_set_known = lpi->available;
       input.context.packet.sni_result = product_flow_sni (flow->entry)->result;
     }
-  product_dns_proxy_snapshot_t current = {.context = input.context, .view = &snapshot->bank->view,
+  product_dns_proxy_snapshot_t current = {.context = input.context, .policy_ctx = snapshot,
+    .eval = root_dns_skimg2_eval,
     .identity = {snapshot->identity.generation, snapshot->identity.revision, snapshot->identity.snapshot_hash, 0},
     .network_revision = input.identity.network_revision, .route_revision = input.route_revision};
-  current.context.domains = snapshot->bank->domains; current.context.domains_available = 1;
+  current.context.domains_available = snapshot->skimg2 != NULL;
   vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
   u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
   u32 length = lease->facts.transport_length - lease->facts.l4_header_length;
@@ -1192,14 +1231,14 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
     wire = admitted == PRODUCT_VPN_FLOW_STACK_ACCEPTED ? owner->vpn_message : NULL;
     length = wire ? complete : 0;
   }
-  owner->event_view = &snapshot->bank->view; owner->event_revision = snapshot->identity.revision;
+  owner->event_skimg2 = snapshot->skimg2; owner->event_revision = snapshot->identity.revision;
   int same_view = owner->route_revision == input.route_revision && owner->network_revision == input.identity.network_revision;
   int intercepted = owner->proxy && same_view && !owner->stopping
     ? product_dns_proxy_submit (owner->proxy, &input, wire, wire ? length : 0, &current)
-    : product_dns_proxy_unavailable (&input, wire, wire ? length : 0, &current, &snapshot->bank->dns,
+    : product_dns_proxy_unavailable (&input, wire, wire ? length : 0, &current, &snapshot->dns_bank->dns,
         &root_dns_proxy_callbacks, owner, owner->stopping ? PRODUCT_DNS_PROXY_STOPPED :
           same_view ? PRODUCT_DNS_PROXY_SERVFAIL : PRODUCT_DNS_PROXY_VIEW_CHANGED);
-  owner->event_view = NULL; owner->event_revision = 0;
+  owner->event_skimg2 = NULL; owner->event_revision = 0;
   if (intercepted)
     {
       ++owner->intercepted;
@@ -1223,12 +1262,12 @@ static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 bi,product_packet_lease_t *le
       lease->platform.direction!=PRODUCT_PACKET_DIRECTION_OUTPUT || lease->facts.protocol!=6 || lease->facts.destination_port!=53)return 0;
   int syn=(lease->facts.tcp_flags&0x17)==2;
   int taken=flow->entry && flow->entry->vpn_dns_tcp_taken;
-  if(!taken && syn && flow->entry && !flow->entry->vpn_dns_tcp_decided && !snapshot->bank->dns.enabled) {
+  if(!taken && syn && flow->entry && !flow->entry->vpn_dns_tcp_decided && !snapshot->dns_bank->dns.enabled) {
     product_flow_entry_select_vpn_dns_tcp(product_packet_graph_main.flow_pools[vlib_get_worker_index(vm->thread_index)],
       flow->slot,product_packet_graph_main.generation,flow->entry->incarnation,0);
     return 0;
   }
-  if(!taken && (!(syn && snapshot->bank->dns.enabled) ||
+  if(!taken && (!(syn && snapshot->dns_bank->dns.enabled) ||
       (flow->entry && flow->entry->vpn_dns_tcp_decided)))return 0;
   if(lease->terminal_intent!=PRODUCT_PACKET_INTENT_NONE)return 1;
   unsigned index=vlib_get_worker_index(vm->thread_index);
@@ -1298,9 +1337,8 @@ failed:
 static int root_dns_tcp_selected(const product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot)
 {
-  return !snapshot->skimg2 &&
-    lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
-    snapshot->bank->dns.enabled && lease->facts.protocol==6 &&
+  return lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
+    snapshot->dns_bank->dns.enabled && lease->facts.protocol==6 &&
     ((lease->platform.direction==PRODUCT_PACKET_DIRECTION_OUTPUT && lease->facts.destination_port==53) ||
      (lease->platform.direction==PRODUCT_PACKET_DIRECTION_INPUT && lease->facts.source_port==53));
 }
@@ -1319,7 +1357,7 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
   if(lease->platform.provenance!=PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE ||
       lease->platform.direction!=PRODUCT_PACKET_DIRECTION_OUTPUT || lease->facts.protocol!=6 || lease->facts.destination_port!=53)return 0;
   int taken=flow->entry && flow->entry->root_dns_tcp_taken;
-  if(!snapshot->bank->dns.enabled && !taken &&
+  if(!snapshot->dns_bank->dns.enabled && !taken &&
       !(lease->platform.reserved&PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE))return 0;
   if(lease->terminal_intent!=PRODUCT_PACKET_INTENT_NONE)return 1;
   unsigned index=vlib_get_worker_index(vm->thread_index);
@@ -1333,14 +1371,14 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 buffer_index,product_packet_
       !product_root_dns_tcp_packet_bytes(vlib_buffer_get_current(buffer),buffer->current_length))goto unavailable;
   u32 original_mark=product_root_dns_original_mark(buffer)&PRODUCT_ROOT_DNS_TCP_MARK_MASK;
   if(original_mark && (!taken || original_mark!=((index+1)<<PRODUCT_ROOT_DNS_TCP_MARK_SHIFT)))goto unavailable;
-  if(taken && !snapshot->bank->dns.enabled) {
+  if(taken && !snapshot->dns_bank->dns.enabled) {
     lease->platform.reserved|=(index+1)<<PRODUCT_PLATFORM_ADMISSION_DNS_TCP_OWNER_SHIFT;
     product_packet_graph_set_platform_facts(buffer,&lease->platform,owner->generation);return 1;
   }
   if(lease->facts.l4_status!=PRODUCT_PACKET_L4_COMPLETE || !lease->assignment.valid ||
       !lease->policy_owner_ready || owner->stopping || !owner->tcp_io ||
       !product_root_dns_tcp_io_status(owner->tcp_io).accepting || !owner->proxy ||
-      !flow->entry || owner->route_revision!=snapshot->bank->dns_revision ||
+      !flow->entry || owner->route_revision!=snapshot->dns_bank->dns_revision ||
       owner->network_revision!=product_network_snapshot_current()->revision)goto unavailable;
   for(unsigned i=0;i<ROOT_DNS_TCP_BINDINGS;++i) {
     root_dns_tcp_binding_t *candidate=&owner->tcp_bindings[i];
@@ -1653,16 +1691,18 @@ void product_dns_bridge_vpn_tcp_query(void *execution,uint64_t generation,uint64
    * caller/incarnation and already-submitted requests remain unchanged. */
   input.identity.network_revision=owner->network_revision;
   input.route_revision=owner->route_revision;
-  product_policy_snapshot_t snapshot;product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
-  product_dns_proxy_snapshot_t current={.context=input.context,.view=&snapshot.bank->view,
+  product_policy_snapshot_t snapshot;
+  product_policy_snapshot_acquire_for_owner(&product_packet_graph_main,owner->owner,&snapshot);
+  product_dns_proxy_snapshot_t current={.context=input.context,.policy_ctx=&snapshot,
+    .eval=root_dns_skimg2_eval,
     .identity={snapshot.identity.generation,snapshot.identity.revision,snapshot.identity.snapshot_hash,0},
-    .network_revision=product_network_snapshot_current()->revision,.route_revision=snapshot.bank->dns_revision};
-  current.context.domains=snapshot.bank->domains;current.context.domains_available=1;
-  owner->event_view=&snapshot.bank->view;owner->event_revision=snapshot.identity.revision;
+    .network_revision=product_network_snapshot_current()->revision,.route_revision=snapshot.dns_bank->dns_revision};
+  current.context.domains_available=snapshot.skimg2!=NULL;
+  owner->event_skimg2=snapshot.skimg2;owner->event_revision=snapshot.identity.revision;
   if(owner->proxy && owner->route_revision==input.route_revision && owner->network_revision==input.identity.network_revision)
     product_dns_proxy_submit(owner->proxy,&input,wire,length,&current);
   else product_dns_proxy_unavailable(&input,wire,length,&current,&owner->route,&root_dns_proxy_callbacks,owner,PRODUCT_DNS_PROXY_VIEW_CHANGED);
-  owner->event_view=NULL;owner->event_revision=0;
+  owner->event_skimg2=NULL;owner->event_revision=0;
   product_policy_snapshot_release(&product_packet_graph_main,&snapshot);
 }
 void product_dns_bridge_vpn_session_end (void *execution, uint64_t generation, uint64_t session)

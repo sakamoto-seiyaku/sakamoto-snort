@@ -526,6 +526,47 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDetachS
     sakamoto_product_control_server_detach_session(owner->server);
 }
 
+JNIEXPORT jobjectArray JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlPolicyBootPaths(
+    JNIEnv *env, jclass type, jlong server) {
+    (void)type;
+    product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
+    if (!owner || !owner->server) return NULL;
+    uint8_t dir_buf[1024];
+    uint8_t boot_buf[512];
+    uint32_t dir_len = 0;
+    uint32_t boot_len = 0;
+    uint32_t code = sakamoto_product_control_policy_boot_paths(
+        owner->server,
+        dir_buf, (uint32_t)(sizeof(dir_buf) - 1U), &dir_len,
+        boot_buf, (uint32_t)(sizeof(boot_buf) - 1U), &boot_len);
+    if (code != SAKAMOTO_PRODUCT_OK) return NULL;
+    dir_buf[dir_len] = '\0';
+    boot_buf[boot_len] = '\0';
+    jclass string_class = (*env)->FindClass(env, "java/lang/String");
+    if (!string_class) return NULL;
+    jobjectArray result = (*env)->NewObjectArray(env, 2, string_class, NULL);
+    (*env)->DeleteLocalRef(env, string_class);
+    if (!result) return NULL;
+    jstring dir_str = (*env)->NewStringUTF(env, (const char *)dir_buf);
+    jstring boot_str = (*env)->NewStringUTF(env, (const char *)boot_buf);
+    if (!dir_str || !boot_str) {
+        if (dir_str) (*env)->DeleteLocalRef(env, dir_str);
+        if (boot_str) (*env)->DeleteLocalRef(env, boot_str);
+        (*env)->DeleteLocalRef(env, result);
+        return NULL;
+    }
+    (*env)->SetObjectArrayElement(env, result, 0, dir_str);
+    (*env)->SetObjectArrayElement(env, result, 1, boot_str);
+    (*env)->DeleteLocalRef(env, dir_str);
+    (*env)->DeleteLocalRef(env, boot_str);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, result);
+        return NULL;
+    }
+    return result;
+}
+
 JNIEXPORT void JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlShutdown(
     JNIEnv *env, jclass type, jlong server) {

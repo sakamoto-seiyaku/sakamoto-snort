@@ -26,8 +26,10 @@ int sakamoto_test_network_send_error = 0;
 int sakamoto_test_context_count = 0;
 int sakamoto_test_live_messages = 0;
 static size_t pending_requests;
-int sakamoto_test_rule_config_mode;
-int sakamoto_test_rule_config_calls;
+int sakamoto_test_skimg2_mode;
+int sakamoto_test_skimg2_calls;
+int sakamoto_test_dns_config_mode;
+int sakamoto_test_dns_config_calls;
 int sakamoto_test_root_stop_mode;
 int sakamoto_test_root_stop_calls;
 int sakamoto_test_diagnostics_mode;
@@ -73,8 +75,12 @@ vapi_ctx_alloc (vapi_ctx_t *context)
   vapi_msg_id_product_core_sni_query_reply = 113U;
   vapi_msg_id_product_core_flow_query = 114U;
   vapi_msg_id_product_core_flow_query_reply = 115U;
-  vapi_msg_id_product_core_rule_config = 110U;
-  vapi_msg_id_product_core_rule_config_reply = 111U;
+  vapi_msg_id_product_core_skimg2_publish = 110U;
+  vapi_msg_id_product_core_skimg2_publish_reply = 111U;
+  vapi_msg_id_product_core_skimg2_clear = 116U;
+  vapi_msg_id_product_core_skimg2_clear_reply = 117U;
+  vapi_msg_id_product_core_dns_config = 118U;
+  vapi_msg_id_product_core_dns_config_reply = 119U;
   return VAPI_OK;
 }
 
@@ -91,7 +97,9 @@ vapi_is_msg_available (vapi_ctx_t context, vapi_msg_id_t type)
   (void) context;
   if (type == vapi_msg_id_product_core_sni_query || type == vapi_msg_id_product_core_sni_query_reply) return true;
   if (type == vapi_msg_id_product_core_flow_query || type == vapi_msg_id_product_core_flow_query_reply) return true;
-  if (type == vapi_msg_id_product_core_rule_config || type == vapi_msg_id_product_core_rule_config_reply) return true;
+  if (type == vapi_msg_id_product_core_skimg2_publish || type == vapi_msg_id_product_core_skimg2_publish_reply) return true;
+  if (type == vapi_msg_id_product_core_skimg2_clear || type == vapi_msg_id_product_core_skimg2_clear_reply) return true;
+  if (type == vapi_msg_id_product_core_dns_config || type == vapi_msg_id_product_core_dns_config_reply) return true;
   if (type == vapi_msg_id_product_core_root_stop
       || type == vapi_msg_id_product_core_root_stop_reply)
     return sakamoto_test_root_stop_mode != 8;
@@ -134,56 +142,71 @@ vapi_disconnect (vapi_ctx_t context)
   return sakamoto_test_disconnect_error;
 }
 
-vapi_msg_product_core_rule_config *vapi_alloc_product_core_rule_config(vapi_ctx_t context)
+vapi_msg_product_core_skimg2_publish *vapi_alloc_product_core_skimg2_publish(vapi_ctx_t context)
 {
   (void) context;
-  return sakamoto_test_rule_config_mode == 7 ? NULL : test_message_alloc(sizeof(vapi_msg_product_core_rule_config));
+  return sakamoto_test_skimg2_mode == 7 ? NULL : test_message_alloc(sizeof(vapi_msg_product_core_skimg2_publish));
 }
-vapi_error_e vapi_product_core_rule_config(vapi_ctx_t context, vapi_msg_product_core_rule_config *message,
-  vapi_product_core_rule_config_callback_t callback, void *opaque)
+vapi_error_e vapi_product_core_skimg2_publish(vapi_ctx_t context, vapi_msg_product_core_skimg2_publish *message,
+  vapi_product_core_skimg2_publish_callback_t callback, void *opaque)
 {
-  ++sakamoto_test_rule_config_calls;
-  int mode = sakamoto_test_rule_config_mode;
+  ++sakamoto_test_skimg2_calls;
+  int mode = sakamoto_test_skimg2_mode;
   if (mode == 6) return VAPI_EINVAL;
-  if (message->payload.schema != 1 || (message->payload.operation != 1 && message->payload.operation != 2)
-      || message->payload.expected_saved_revision != 8 || message->payload.rule.uid != 12345
-      || message->payload.rule.source_address[0] != 127 || message->payload.dns.enabled != 1
-      || message->payload.dns.family != 6 || message->payload.dns.port != 53053
-      || message->payload.dns.address[0] != 0x20 || message->payload.dns.address[15] != 53) abort();
-  if (message->payload.operation == 2 && (message->payload.count != 2
-      || message->payload.rules[1].version != UINT64_C(0xfedcba9876540002)
-      || message->payload.rules[1].network_context != 3 || message->payload.rules[1].ifindex != 7
-      || message->payload.rules[1].source_port_last != 65000
-      || message->payload.rules[1].source_address[15] != 1
-      || message->payload.domains.list_count != 64 || message->payload.domains.entry_count != 1
-      || message->payload.domains.entries[0].list != 63 || message->payload.domains.entries[0].mode != 1
-      || message->payload.domains.entries[0].length != 11
-      || memcmp(message->payload.domains.entries[0].name,"example.com",12)
-      || strcmp((char *)message->payload.metadata.rules[1].name,"Imported rule")
-      || strcmp((char *)message->payload.metadata.rules[1].source,"policy.json")
-      || strcmp((char *)message->payload.metadata.lists[63].name,"Imported list")
-      || strcmp((char *)message->payload.metadata.lists[63].source,"domains.txt"))) abort();
-  vapi_payload_product_core_rule_config_reply reply = {
+  if (strcmp(message->payload.path, "policy-r9.skimg") != 0) abort();
+  vapi_payload_product_core_skimg2_publish_reply reply = {
+    .retval = mode == 4 ? -1 : 0,
+    .error_code = mode == 4 ? 4 : 0,
     .generation = message->payload.generation + (mode == 5),
-    .saved_revision = 9, .active_revision = mode == 4 ? 8 : 9,
-    .saved_rule_version = UINT64_C(0xfedcba9876540002),
-    .active_rule_version = mode == 4 ? UINT64_C(0xfedcba9876540001) : UINT64_C(0xfedcba9876540002),
-    .result = mode == 4 ? 4 : 0, .compile_error = mode == 4 ? 4 : 0,
-    .rule = message->payload.rule,
+    .active_revision = 9,
+    .epoch = 3,
+    .snapshot_hash = UINT64_C(0x1122334455667788),
+    .rule_count = 2,
+    .domain_count = 10000,
+    .scope_count = 1,
   };
-  reply.graph = message->payload.graph;
-  reply.domains = message->payload.domains;
-  reply.metadata = message->payload.metadata;
-  reply.dns = message->payload.dns;
-  if (mode != 4) reply.active_dns = message->payload.dns;
-  reply.count = message->payload.count;
-  reply.active_count = message->payload.count;
-  memcpy (reply.rules, message->payload.rules, sizeof (reply.rules));
-  reply.active_versions[1] = UINT64_C(0xfedcba9876540001);
-  if (mode == 8) reply.count = 257;
-  if (mode == 9) reply.domains.list_count = 65;
-  if (mode == 10) reply.domains.entry_count = 257;
-  if (mode == 11) { reply.domains.entry_count = 1; reply.domains.entries[0].length = 254; }
+  vapi_msg_free(context, message);
+  pending_requests = mode == 1;
+  if (mode == 1) return VAPI_OK;
+  return callback(context, opaque, mode == 2 ? VAPI_EINVAL : VAPI_OK, true, mode == 3 ? NULL : &reply);
+}
+
+vapi_msg_product_core_skimg2_clear *vapi_alloc_product_core_skimg2_clear(vapi_ctx_t context)
+{
+  (void) context;
+  return test_message_alloc(sizeof(vapi_msg_product_core_skimg2_clear));
+}
+vapi_error_e vapi_product_core_skimg2_clear(vapi_ctx_t context, vapi_msg_product_core_skimg2_clear *message,
+  vapi_product_core_skimg2_clear_callback_t callback, void *opaque)
+{
+  ++sakamoto_test_skimg2_calls;
+  vapi_payload_product_core_skimg2_clear_reply reply = {
+    .retval = 0,
+    .generation = message->payload.generation,
+    .epoch = 4,
+  };
+  vapi_msg_free(context, message);
+  return callback(context, opaque, VAPI_OK, true, &reply);
+}
+
+vapi_msg_product_core_dns_config *vapi_alloc_product_core_dns_config(vapi_ctx_t context)
+{
+  (void) context;
+  return sakamoto_test_dns_config_mode == 7 ? NULL : test_message_alloc(sizeof(vapi_msg_product_core_dns_config));
+}
+vapi_error_e vapi_product_core_dns_config(vapi_ctx_t context, vapi_msg_product_core_dns_config *message,
+  vapi_product_core_dns_config_callback_t callback, void *opaque)
+{
+  ++sakamoto_test_dns_config_calls;
+  int mode = sakamoto_test_dns_config_mode;
+  if (mode == 6) return VAPI_EINVAL;
+  vapi_payload_product_core_dns_config_reply reply = {
+    .retval = mode == 4 ? -1 : 0,
+    .error_code = mode == 4 ? 2 : 0,
+    .generation = message->payload.generation + (mode == 5),
+    .active_revision = message->payload.revision ? message->payload.revision : 9,
+    .dns = message->payload.dns,
+  };
   vapi_msg_free(context, message);
   pending_requests = mode == 1;
   if (mode == 1) return VAPI_OK;

@@ -28,7 +28,6 @@ typedef struct {
   product_dns_context_t context;
   product_dns_identity_t identity;
   product_dns_policy_identity_t policy;
-  const product_l4_policy_view_t *view; /* protected synchronous borrow */
   const uint8_t *bytes; /* copied prefix of this original segment, never retained */
   size_t copied, length;
   uint64_t token;
@@ -36,8 +35,8 @@ typedef struct {
   uint8_t flags; /* TCP wire flags; SYN anchors each direction's first byte */
   product_dns_tcp_flow_facts_t flow_facts;
   void *flow_context;
-  /* Optional authoritative policy matcher (e.g. SKIMG002) used in place of
-   * legacy `view` before recording requests or blocking retransmissions. */
+  /* Authoritative policy matcher (SKIMG002 in VPP, or test callback).
+   * Required for all TCP DNS processing. */
   product_l4_policy_status_t (*custom_match) (
     void *ctx, const product_l4_policy_packet_t *packet,
     const product_dns_response_t *facts, uint8_t stage,

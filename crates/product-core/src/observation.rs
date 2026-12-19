@@ -61,7 +61,15 @@ impl ProductCore {
     }
 
     pub fn observation_page_value(&mut self, cursor: u32) -> serde_json::Value {
-        let mut reply = self.observation_value();
+        self.observation_page_value_with_policy(cursor, None)
+    }
+
+    pub fn observation_page_value_with_policy(
+        &mut self,
+        cursor: u32,
+        policy: Option<&crate::PolicyAuthority>,
+    ) -> serde_json::Value {
+        let mut reply = self.observation_value_with_policy(policy);
         reply["fact_availability"] = unavailable_activity_facts();
         reply["current_flows"] = match self.query_live_flows(cursor) {
             Ok(page) => page.json(),
@@ -78,6 +86,9 @@ impl ProductCore {
             Ok(_) => "not_running",
             Err(_) => "unavailable",
         }.into();
+        let live_active_rev = runtime.as_ref().map_or(0, |s| s.policy_active_revision);
+        let live_active_count = runtime.as_ref().map_or(0, |s| s.policy_l4_rule_count);
+        let live_gen = runtime.as_ref().map_or(self.generation, |s| s.generation);
         reply["vpp"] = match runtime {
             Ok(status) => {
                 let d = diagnostics.as_ref();
@@ -110,19 +121,42 @@ impl ProductCore {
             }
             Err(error) => serde_json::json!({"source":"vpp","error":format!("{error:?}")}),
         };
-        let source = crate::RuleConfigRequest { schema: 1, ..Default::default() };
-        reply["policy_source"] = match self.rule_config_boxed(&source) {
-            Ok(status) => serde_json::json!({
-                "source":"vpp","generation":status.generation,
-                "saved_revision":status.saved_revision.to_string(),"active_revision":status.active_revision.to_string(),
-                "saved_rule_version":status.saved_rule_version.to_string(),
-                "active_rule_version":status.active_rule_version.to_string(),
-                "result":status.result,"save_error":status.save_error,
-                "compile_error":status.compile_error,"compiler_status":status.compiler_status,
-                "error_index":status.error_index,"saved_rule_count":status.count,
-                "active_rule_count":status.active_count,
-            }),
-            Err(error) => serde_json::json!({"source":"vpp","error":format!("{error:?}")}),
+        reply["policy_source"] = if let Some(auth) = policy {
+            serde_json::json!({
+                "source":"rust_canonical",
+                "generation":live_gen,
+                "saved_revision":auth.saved_revision().to_string(),
+                "active_revision":live_active_rev.to_string(),
+                "saved_rule_version":auth.config().saved_rule_version().to_string(),
+                "active_rule_version":if live_active_rev == auth.saved_revision() {
+                    auth.config().saved_rule_version().to_string()
+                } else {
+                    "0".to_string()
+                },
+                "result":0,
+                "save_error":0,
+                "compile_error":auth.last_compile_error(),
+                "compiler_status":auth.last_compile_error(),
+                "error_index":u32::MAX,
+                "saved_rule_count":auth.config().saved_rule_count(),
+                "active_rule_count":live_active_count,
+            })
+        } else {
+            serde_json::json!({
+                "source":"vpp",
+                "generation":live_gen,
+                "saved_revision":live_active_rev.to_string(),
+                "active_revision":live_active_rev.to_string(),
+                "saved_rule_version":"0",
+                "active_rule_version":"0",
+                "result":0,
+                "save_error":0,
+                "compile_error":0,
+                "compiler_status":0,
+                "error_index":u32::MAX,
+                "saved_rule_count":live_active_count,
+                "active_rule_count":live_active_count,
+            })
         };
         reply
     }
@@ -179,11 +213,18 @@ impl ProductCore {
     }
 
     pub fn observation_value(&mut self) -> serde_json::Value {
+        self.observation_value_with_policy(None)
+    }
+
+    pub fn observation_value_with_policy(
+        &mut self,
+        policy: Option<&crate::PolicyAuthority>,
+    ) -> serde_json::Value {
         let health = self.query_observation_health();
         let mut overview = self.observation.as_ref().map(|s| s.snapshot());
         if let Some(ref mut snapshot) = overview {
             let source = if crate::history::needs_source(snapshot) {
-                crate::history::live_source(self)
+                crate::history::live_source(self, policy)
             } else {
                 Err("no_historical_rule_reference")
             };

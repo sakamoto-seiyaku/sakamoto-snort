@@ -33,14 +33,12 @@ product_client (void *argument)
     }
   }
   result->heap = clib_mem_get_heap();
-  sakamoto_product_rule_config_request_t *request = calloc(1, sizeof(*request));
-  sakamoto_product_rule_config_status_t *config = calloc(1, sizeof(*config));
+  sakamoto_product_dns_config_request_t *request = calloc(1, sizeof(*request));
+  sakamoto_product_dns_config_status_t *config = calloc(1, sizeof(*config));
   if (!request || !config) exit(2);
-  request->schema = 1;
-  request->operation = SAKAMOTO_RULE_CONFIG_QUERY;
+  request->op = SAKAMOTO_DNS_CONFIG_OP_QUERY;
   for (unsigned i = 0; i < 32; ++i)
-    if (sakamoto_product_session_rule_config(session, 314001, request, config)
-        || config->count != 0) ++result->failures;
+    if (sakamoto_product_session_dns_config(session, 314001, request, config)) ++result->failures;
   free(request);
   free(config);
   if (lifecycle++) {

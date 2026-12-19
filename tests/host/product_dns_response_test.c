@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns.h"
+#include "product_dns_test_policy.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -128,12 +129,11 @@ static void transport_and_question_context_are_required(void)
   product_dns_owner_stop(&owner);
 }
 
-static product_l4_policy_rule_t domain_rule(unsigned id,unsigned priority,unsigned list,unsigned action)
+static product_dns_test_rule_t domain_rule(unsigned id,unsigned priority,unsigned list,unsigned action)
 {
-  return (product_l4_policy_rule_t){.uid=10123,.rule_id=id,.reason_id=id,
-    .priority=priority,.action=action,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-    .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,list}};
+  return (product_dns_test_rule_t){.uid=10123,.rule_id=id,.reason_id=id,
+    .priority=priority,.action=action,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,
+    .domain=list==0?"example.com":"alias.test"};
 }
 
 static void whole_rules_keep_each_name_and_one_rank(void)
@@ -141,51 +141,36 @@ static void whole_rules_keep_each_name_and_one_rank(void)
   product_dns_owner_start(&owner,77);
   product_dns_context_t context=conversation(0);
   product_dns_identity_t id=identity(1);remember(&context,&id);
-  sakamoto_product_domains_t source={.list_count=2,.entry_count=2,
-    .entries={{.length=11,.name="example.com"},{.length=10,.name="alias.test",.list=1}}};
-  product_domains_t *domains=NULL;assert(!product_domains_build(&source,&domains));
-  context=conversation(1);context.domains=domains;context.domains_available=1;
+  context=conversation(1);context.domains_available=1;
   product_dns_response_t response;
   product_dns_inspect_response(answer,sizeof(answer),&context,&id,&owner,&response);
   assert(response.names[0].available && response.names[1].available);
-  static product_l4_policy_view_t view;
-  product_l4_policy_rule_t rules[]={domain_rule(1,2,0,2),domain_rule(2,1,1,1)};
+  product_dns_test_policy_t pol={.count=2,.rules={domain_rule(1,2,0,2),domain_rule(2,1,1,1)}};
   product_l4_policy_match_result_t result;
-  assert(!product_l4_policy_compile(&view,rules,2));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==2 && result.actual_action==1); // Alias ALLOW has ordinary Rank.
-  rules[0].priority=0;
-  assert(!product_l4_policy_compile(&view,rules,2));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  pol.rules[0].priority=0;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==1 && result.actual_action==2);
-  rules[0]=domain_rule(3,0,0,2);
-  memcpy(rules[0].expression,(uint8_t[]){17,0,17,1,PRODUCT_STATIC_AND},5);
-  rules[0].expression_length=5;
-  assert(!product_l4_policy_compile(&view,rules,1));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  pol.count=1;
+  pol.rules[0]=domain_rule(3,0,0,2);
+  pol.rules[0].domain2="alias.test";pol.rules[0].domain2_mode=PRODUCT_DNS_TEST_MATCH_EXACT;pol.rules[0].domain_combine=2;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(!result.evaluation); // QName in A and CNAME in B never form A AND B.
-  rules[0].expression[4]=PRODUCT_STATIC_OR;
-  assert(!product_l4_policy_compile(&view,rules,1));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  pol.rules[0].domain_combine=1;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==3);
-  rules[0]=domain_rule(4,0,1,2);rules[0].mode=1;
-  assert(!product_l4_policy_compile(&view,rules,1));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  pol.rules[0]=domain_rule(4,0,1,2);pol.rules[0].mode=1;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.action==2 && result.actual_action==1); // Observe retains declared DROP.
-  rules[0]=domain_rule(5,0,1,2);
-  memcpy(rules[0].expression,(uint8_t[]){PRODUCT_EXPRESSION_SNI_ABSENT,1,17,1,PRODUCT_STATIC_OR},5);
-  rules[0].expression_length=5;
-  assert(!product_l4_policy_compile(&view,rules,1));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  pol.rules[0]=domain_rule(5,0,1,2);pol.rules[0].require_sni_absent=1;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(!result.evaluation && !context.packet.sni_result);
   /* The response's actual destination is the client's ephemeral port. */
-  rules[0]=domain_rule(6,0,1,2);
-  memcpy(rules[0].expression,(uint8_t[]){17,1,PRODUCT_STATIC_DESTINATION_PORT,0xbb,1,0xbb,1,PRODUCT_STATIC_AND},8);
-  rules[0].expression_length=8;
-  assert(!product_l4_policy_compile(&view,rules,1));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  pol.rules[0]=domain_rule(6,0,1,2);pol.rules[0].require_dst_port=443;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(!result.evaluation && context.packet.destination_address[3]==2);
-  product_dns_owner_stop(&owner);product_domains_destroy(domains);
+  product_dns_owner_stop(&owner);
 }
 
 /* Check the index against the original per-slot state, independently of the
@@ -469,28 +454,22 @@ static void response_not_requires_one_available_candidate(void)
   product_dns_owner_start(&owner,77);
   product_dns_context_t context=conversation(0);
   product_dns_identity_t id=identity(1);remember(&context,&id);
-  sakamoto_product_domains_t source={.list_count=2,.entry_count=2,
-    .entries={{.length=11,.name="example.com"},{.length=10,.name="alias.test",.list=1}}};
-  product_domains_t *domains=NULL;assert(!product_domains_build(&source,&domains));
-  context=conversation(1);context.domains=domains;context.domains_available=1;
+  context=conversation(1);context.domains_available=1;
   product_dns_response_t response;
   product_dns_inspect_response(answer,sizeof(answer),&context,&id,&owner,&response);
-  product_l4_policy_rule_t rules[]={domain_rule(7,0,1,2),domain_rule(8,1,1,1),domain_rule(9,10,0,1)};
-  rules[0].expression[2]=PRODUCT_STATIC_NOT;rules[0].expression_length=3;
-  rules[2].expression_length=0; // Independent generic fallback.
-  static product_l4_policy_view_t view;
+  product_dns_test_policy_t pol={.count=3,.rules={domain_rule(7,0,1,2),domain_rule(8,1,1,1),domain_rule(9,10,0,1)}};
+  pol.rules[0].negate_domain=1;
+  pol.rules[2].match_mode=0;pol.rules[2].domain=NULL; // Independent generic fallback.
   product_l4_policy_match_result_t result;
-  assert(!product_l4_policy_compile(&view,rules,3));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==7 && result.actual_action==2); // Only QName satisfies NOT alias-list.
-  rules[0].priority=2;
-  assert(!product_l4_policy_compile(&view,rules,3));
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  pol.rules[0].priority=2;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==8 && result.actual_action==1); // Alias ALLOW still uses Rank.
-  rules[0].priority=0;assert(!product_l4_policy_compile(&view,rules,3));
+  pol.rules[0].priority=0;
   product_dns_inspect_response(answer,sizeof(answer)-1,&context,&id,&owner,&response);
   assert(response.question.coverage==PRODUCT_DNS_MALFORMED);
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==9 && result.actual_action==1);
   uint8_t wire[8192];memcpy(wire,answer,29);put16(wire+6,33);
   size_t length=29;
@@ -503,16 +482,16 @@ static void response_not_requires_one_available_candidate(void)
     }
   product_dns_inspect_response(wire,length,&context,&id,&owner,&response);
   assert(response.question.coverage==PRODUCT_DNS_CAPACITY && response.name_count==33);
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==9 && result.actual_action==1); // No NOT hit from an incomplete chain.
   product_dns_owner_start(&owner,77);
   product_dns_context_t cold=conversation(0);cold.caller=PRODUCT_DNS_CALLER_UNKNOWN;
   remember(&cold,&id);
   product_dns_inspect_response(answer,sizeof(answer),&context,&id,&owner,&response);
   assert(response.correlation==PRODUCT_DNS_CORRELATED && !response.question.caller);
-  assert(!product_dns_response_match(&view,&context.packet,&response,0,&result));
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
   assert(result.rule_id==9 && result.actual_action==1); // Known current socket does not upgrade original caller.
-  product_dns_owner_stop(&owner);product_domains_destroy(domains);
+  product_dns_owner_stop(&owner);
 }
 
 static void a_different_interface_does_not_borrow_the_original_caller(void)
@@ -558,12 +537,7 @@ static void retransmits_with_different_decisions_do_not_choose_one_history(void)
 
 static void connected_alias_uses_original_caller_and_current_policy(void)
 {
-  sakamoto_product_domains_t source = {.list_count=2,.entry_count=2,
-    .entries={{.length=11,.name="example.com"},
-              {.length=10,.name="alias.test",.list=1}}};
-  product_domains_t *domains=NULL;
-  assert(!product_domains_build(&source,&domains));
-  product_dns_context_t context={.domains=domains,.domains_available=1,
+  product_dns_context_t context={.domains_available=1,
     .caller=PRODUCT_DNS_CALLER_PLATFORM_APP,
     .packet={.uid=10123,.uid_known=1,.family=4,.protocol=17,
       .direction=3,.direction_known=1,.ports_available=1,
@@ -591,27 +565,20 @@ static void connected_alias_uses_original_caller_and_current_policy(void)
   assert(response.query_token==17 && response.query_policy.revision==3);
   assert(response.question.caller==PRODUCT_DNS_CALLER_PLATFORM_APP);
   assert(response.name_count==2 && !strcmp(response.names[1].name,"alias.test"));
-  assert(response.names[0].lists==1 && response.names[1].lists==2);
-  static product_l4_policy_view_t view;
-  product_l4_policy_rule_t rule={.uid=10123,.rule_id=312,.reason_id=312,
-    .action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-    .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,1}};
-  assert(!product_l4_policy_compile(&view,&rule,1));
+  assert(response.names[0].available && response.names[1].available);
+  product_dns_test_policy_t pol={.count=1,.rules={domain_rule(312,0,1,2)}};
   product_l4_policy_match_result_t result;
-  assert(!product_dns_response_match(&view,&context.packet,&response,
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,
     PRODUCT_L4_POLICY_POSITION_ALL,&result));
   assert(result.rule_id==312 && result.actual_action==2);
   /* Replacing the current snapshot changes the response's own winner. */
-  rule.action=1;rule.rule_id=313;
-  assert(!product_l4_policy_compile(&view,&rule,1));
-  assert(!product_dns_response_match(&view,&context.packet,&response,
+  pol.rules[0].action=1;pol.rules[0].rule_id=313;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,
     PRODUCT_L4_POLICY_POSITION_ALL,&result));
   assert(result.rule_id==313 && result.actual_action==1);
   assert(response.query_policy.revision==3); /* Historical decision survives. */
   product_dns_owner_stop(&owner);
   assert(!product_dns_owner_active(&owner,102));
-  product_domains_destroy(domains);
 }
 
 static void start_zeroed_respects_touched_slots_high_water(void)
@@ -637,6 +604,49 @@ static void start_zeroed_respects_touched_slots_high_water(void)
   assert(zeroed.touched_slots == 0 && !zeroed.accepting);
 }
 
+static void shadow_never_masks_lower_rank_enforce_drop_on_cname_chain(void)
+{
+  product_dns_owner_start(&owner,77);
+  product_dns_context_t context=conversation(0);
+  product_dns_identity_t id=identity(1);remember(&context,&id);
+  context=conversation(1);context.domains_available=1;
+  product_dns_response_t response;
+  product_dns_inspect_response(answer,sizeof(answer),&context,&id,&owner,&response);
+  assert(response.correlation==PRODUCT_DNS_CORRELATED && response.name_count==2);
+  assert(response.names[0].available && response.names[1].available);
+
+  /* Case A: QName (example.com) hits rank-0 SHADOW DROP, CNAME target (alias.test)
+   * hits rank-1 ENFORCE DROP -> MUST DROP with winner = ENFORCE rule 20! */
+  product_dns_test_policy_t pol={.count=2,.rules={domain_rule(10,0,0,2),domain_rule(20,1,1,2)}};
+  pol.rules[0].mode=1; /* SHADOW on QName */
+  pol.rules[1].mode=0; /* ENFORCE DROP on CNAME target */
+  product_l4_policy_match_result_t result;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
+  assert(result.evaluation==PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(result.rule_id==20 && result.mode==0 && result.action==2 && result.actual_action==2);
+  assert(result.stage_verdict==PRODUCT_L4_POLICY_VERDICT_DROP);
+
+  /* Case B: QName hits rank-1 SHADOW DROP, CNAME target hits rank-0 SHADOW ALLOW,
+   * NO ENFORCE rules -> ALLOW with highest-priority SHADOW rule 12 observed! */
+  pol.rules[0]=domain_rule(11,1,0,2); pol.rules[0].mode=1;
+  pol.rules[1]=domain_rule(12,0,1,1); pol.rules[1].mode=1;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
+  assert(result.evaluation==PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(result.rule_id==12 && result.mode==1 && result.action==1 && result.actual_action==1);
+  assert(result.stage_verdict==PRODUCT_L4_POLICY_VERDICT_PASS_NEXT);
+
+  /* Case C: QName hits rank-0 SHADOW DROP, CNAME target hits rank-1 ENFORCE ALLOW ->
+   * actual_action is ALLOW, and higher-priority SHADOW rule 10 is attributed! */
+  pol.rules[0]=domain_rule(10,0,0,2); pol.rules[0].mode=1;
+  pol.rules[1]=domain_rule(21,1,1,1); pol.rules[1].mode=0;
+  assert(!product_dns_response_match(&pol,product_dns_test_policy_eval,&context.packet,&response,0,&result));
+  assert(result.evaluation==PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(result.rule_id==10 && result.mode==1 && result.action==2 && result.actual_action==1);
+  assert(result.stage_verdict==PRODUCT_L4_POLICY_VERDICT_PASS_NEXT);
+
+  product_dns_owner_stop(&owner);
+}
+
 int main(void)
 {
   connected_alias_uses_original_caller_and_current_policy();
@@ -645,6 +655,7 @@ int main(void)
   vpn_binding_never_enriches_a_completed_cold_caller();
   transport_and_question_context_are_required();
   whole_rules_keep_each_name_and_one_rank();
+  shadow_never_masks_lower_rank_enforce_drop_on_cname_chain();
   response_not_requires_one_available_candidate();
   sparse_requests_keep_their_own_deadlines_and_bindings();
   request_capacity_expiry_stop_and_generation_are_bounded();

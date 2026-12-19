@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #ifndef SAKAMOTO_PRODUCT_DNS_CONFIG_COPY_H
 #define SAKAMOTO_PRODUCT_DNS_CONFIG_COPY_H
-#include "sakamoto_product_rule_config.h"
+#include "sakamoto_product_dns_config.h"
 #include <string.h>
 
 /* The generated VAPI and VPP structs have distinct C types. Keep their one

@@ -1,10 +1,10 @@
 mod linux_control;
 
 use sakamoto_product_core_lib::{
-    ConfigRule, Diagnostics, ErrorCode, ProductCore, ProductError, RuleConfigInput, RuleConfigRequest, Status,
+    CanonicalDnsConfig, Diagnostics, ErrorCode, PolicyAuthority, ProductCore, ProductError, Status,
 };
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn print_status(label: &str, status: &Status) {
     println!("{label}.code={:?}", status.code);
@@ -81,10 +81,36 @@ fn print_diagnostics(label: &str, diag: &Diagnostics) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: sakamoto-product-core-host <query|diagnostics|dashboard-query|rule-query|rule-clear|rule-export> <api-socket> <generation> [cursor]\n       sakamoto-product-core-host saved-history <observation-store-path>\n       sakamoto-product-core-host rule-import <api-socket> <generation> <expected-saved> <json-file>\n       sakamoto-product-core-host rule-replace <api-socket> <generation> <expected-saved> <uid> <src-ipv4> <dst-ipv4> <src-port> <dst-port> <allow|drop>");
+    eprintln!(
+        "usage: sakamoto-product-core-host <query|diagnostics|dashboard-query|rule-query|rule-clear|rule-export|skimg2-clear|dns-query> <api-socket> <generation> [cursor]\n       sakamoto-product-core-host saved-history <observation-store-path>\n       sakamoto-product-core-host rule-import <api-socket> <generation> <expected-saved> <json-file>\n       sakamoto-product-core-host rule-dns <api-socket> <generation> <expected-saved> (off|<ip> [port])\n       sakamoto-product-core-host rule-dns-spec <api-socket> <generation> <expected-saved> <json-file>\n       sakamoto-product-core-host skimg2-publish <api-socket> <generation> <filename> [max-bytes]\n       sakamoto-product-core-host dns-set <api-socket> <generation> <revision> (off|<ip> [port])\n       sakamoto-product-core-host dns-set-spec <api-socket> <generation> <revision> <json-file>"
+    );
     eprintln!("       sakamoto-product-core-host {}", linux_control::USAGE);
     eprintln!("       sakamoto-product-core-host {}", sakamoto_control_ipc::cli::USAGE);
     std::process::exit(2);
+}
+
+fn cli_policy_paths(socket: &str) -> (PathBuf, PathBuf) {
+    let base_dir = Path::new(socket)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let policy_path = env::var_os("SAKAMOTO_POLICY_CONFIG_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| base_dir.join("canonical-policy.json"));
+    let skimg2_dir = env::var_os("SAKAMOTO_PRODUCT_SKIMG2_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| base_dir.join("skimg2"));
+    (policy_path, skimg2_dir)
+}
+
+fn open_policy_authority_from_env(socket: &str) -> Option<PolicyAuthority> {
+    let (policy_path, _skimg2_dir) = cli_policy_paths(socket);
+    if std::fs::symlink_metadata(&policy_path).is_err() {
+        return None;
+    }
+    PolicyAuthority::open_read_only(policy_path).ok()
 }
 
 fn main() {
@@ -134,13 +160,21 @@ fn main() {
         }
     }
     if command == "observation-query" {
-        println!("observation.response={}", core.observation_json());
+        let policy = open_policy_authority_from_env(&socket);
+        println!(
+            "observation.response={}",
+            core.observation_value_with_policy(policy.as_ref())
+        );
         return;
     }
     if command == "dashboard-query" {
         if remaining.len() > 1 { usage(); }
         let cursor = remaining.first().map(|s| s.parse().unwrap_or_else(|_| usage())).unwrap_or(0);
-        println!("dashboard.response={}", core.observation_page_json(cursor));
+        let policy = open_policy_authority_from_env(&socket);
+        println!(
+            "dashboard.response={}",
+            core.observation_page_value_with_policy(cursor, policy.as_ref())
+        );
         return;
     }
     if command == "observation-serve" {
@@ -168,12 +202,30 @@ fn main() {
                     core.pause_observation(false).unwrap();
                     println!("observation.paused=false");
                 }
-                "query" => println!("observation.response={}", core.observation_json()),
-                "dashboard" => println!("dashboard.response={}", core.observation_page_json(0)),
+                "query" => {
+                    let policy = open_policy_authority_from_env(&socket);
+                    println!(
+                        "observation.response={}",
+                        core.observation_value_with_policy(policy.as_ref())
+                    );
+                }
+                "dashboard" => {
+                    let policy = open_policy_authority_from_env(&socket);
+                    println!(
+                        "dashboard.response={}",
+                        core.observation_page_value_with_policy(0, policy.as_ref())
+                    );
+                }
                 "quit" => break,
                 _ if command.starts_with("dashboard ") => {
                     match command[10..].parse::<u32>() {
-                        Ok(cursor) => println!("dashboard.response={}", core.observation_page_json(cursor)),
+                        Ok(cursor) => {
+                            let policy = open_policy_authority_from_env(&socket);
+                            println!(
+                                "dashboard.response={}",
+                                core.observation_page_value_with_policy(cursor, policy.as_ref())
+                            );
+                        }
                         Err(_) => println!("dashboard.error=invalid_cursor"),
                     }
                 }
@@ -183,22 +235,137 @@ fn main() {
         }
         return;
     }
+    if command == "skimg2-publish" {
+        if remaining.is_empty() || remaining.len() > 2 {
+            usage();
+        }
+        let max_bytes = if remaining.len() == 2 {
+            remaining[1].parse::<u64>().unwrap_or_else(|_| usage())
+        } else {
+            20 * 1024 * 1024
+        };
+        match core.skimg2_publish(&remaining[0], max_bytes) {
+            Ok(res) => {
+                println!(
+                    "skimg2.generation={}\nskimg2.active_revision={}\nskimg2.epoch={}\nskimg2.snapshot_hash={}\nskimg2.rule_count={}\nskimg2.domain_count={}\nskimg2.scope_count={}",
+                    res.generation,
+                    res.active_revision,
+                    res.epoch,
+                    res.snapshot_hash,
+                    res.rule_count,
+                    res.domain_count,
+                    res.scope_count
+                );
+            }
+            Err(e) => {
+                print_error(e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if command == "skimg2-clear" {
+        if !remaining.is_empty() {
+            usage();
+        }
+        match core.skimg2_clear() {
+            Ok(()) => println!("skimg2.cleared=1"),
+            Err(e) => {
+                print_error(e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if command == "dns-query" || command == "dns-set" || command == "dns-set-spec" {
+        let status = if command == "dns-query" {
+            if !remaining.is_empty() {
+                usage();
+            }
+            core.query_dns_config()
+        } else if command == "dns-set-spec" {
+            if remaining.len() != 2 {
+                usage();
+            }
+            let rev = remaining[0].parse::<u64>().unwrap_or_else(|_| usage());
+            let text = std::fs::read_to_string(&remaining[1]).unwrap_or_else(|_| usage());
+            let spec: sakamoto_control_ipc::DnsConfigSpec =
+                serde_json::from_str(&text).unwrap_or_else(|_| usage());
+            let dns = CanonicalDnsConfig::from_spec(spec);
+            let c_dns = dns.to_c_dns_config().unwrap_or_else(|_| usage());
+            core.apply_dns_config(rev, &c_dns)
+        } else {
+            if remaining.len() < 2 || remaining.len() > 3 {
+                usage();
+            }
+            let rev = remaining[0].parse::<u64>().unwrap_or_else(|_| usage());
+            let dns = if remaining[1] == "off" {
+                CanonicalDnsConfig::Off
+            } else {
+                let port = remaining
+                    .get(2)
+                    .map(|p| p.parse::<u32>().unwrap_or_else(|_| usage()));
+                CanonicalDnsConfig::from_simple_ip(true, Some(&remaining[1]), port)
+                    .unwrap_or_else(|_| usage())
+            };
+            let c_dns = dns.to_c_dns_config().unwrap_or_else(|_| usage());
+            core.apply_dns_config(rev, &c_dns)
+        };
+        match status {
+            Ok(st) => {
+                let state = CanonicalDnsConfig::endpoint_state_from_c(&st.dns);
+                println!(
+                    "dns.generation={}\ndns.revision={}\ndns.result={}\ndns.enabled={}\ndns.address={}\ndns.port={}",
+                    st.generation,
+                    st.active_revision,
+                    st.error_code,
+                    state.enabled,
+                    state.address.as_deref().unwrap_or("unselected"),
+                    state.port
+                );
+                if st.error_code != 0 {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                print_error(e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let open_cli_policy_rw = || -> PolicyAuthority {
+        let (policy_path, skimg2_dir) = cli_policy_paths(&socket);
+        PolicyAuthority::open(policy_path, skimg2_dir).unwrap_or_else(|err| {
+            eprintln!("policy authority init failed: {err}");
+            std::process::exit(1);
+        })
+    };
+    let open_cli_policy_ro = || -> PolicyAuthority {
+        let (policy_path, _skimg2_dir) = cli_policy_paths(&socket);
+        PolicyAuthority::open_read_only(policy_path).unwrap_or_else(|err| {
+            eprintln!("policy authority read-only init failed: {err}");
+            std::process::exit(1);
+        })
+    };
     if command == "rule-import" || command == "rule-export" {
         use std::io::Read;
-        let (expected_revision, text) = if command == "rule-import" && remaining.len() == 2 {
+        let reply = if command == "rule-import" && remaining.len() == 2 {
+            let mut policy = open_cli_policy_rw();
             let revision = remaining[0].parse::<u64>().unwrap_or_else(|_| usage());
             let file = std::fs::File::open(&remaining[1]).unwrap_or_else(|_| usage());
             let mut text = String::new();
-            file.take(1024 * 1024 + 1)
+            file.take(sakamoto_control_ipc::MAX_RULE_IMPORT_BYTES as u64 + 1)
                 .read_to_string(&mut text)
                 .unwrap_or_else(|_| usage());
-            (revision, Some(text))
+            policy.import_document(&text, revision, Some(&mut core))
         } else if command == "rule-export" && remaining.is_empty() {
-            (0, None)
+            let policy = open_cli_policy_ro();
+            policy.export_document(Some(&mut core))
         } else {
             usage()
         };
-        let response = core.rule_import_json(text.as_deref(), expected_revision);
+        let response = serde_json::to_string(&reply).expect("serialize import reply");
         println!("import.response={response}");
         let value: serde_json::Value =
             serde_json::from_str(&response).expect("structured import reply");
@@ -229,10 +396,6 @@ fn main() {
         return;
     }
     if command.starts_with("rule-") {
-        let mut request = RuleConfigRequest {
-            schema: 1,
-            ..Default::default()
-        };
         let number = |index: usize| -> u64 {
             remaining
                 .get(index)
@@ -240,154 +403,65 @@ fn main() {
                 .unwrap_or_else(|| usage())
         };
         match command.as_str() {
-            "rule-query" if remaining.is_empty() => {}
-            "rule-dns" if remaining.len() == 2 || remaining.len() == 3 => {
-                request.operation = 4;
-                request.expected_saved_revision = number(0);
-                if remaining[1] != "off" {
-                    let address: std::net::IpAddr = remaining[1].parse().unwrap_or_else(|_| usage());
-                    request.dns.enabled = 1;
-                    request.dns.port = if remaining.len() == 3 {
-                        u32::try_from(number(2)).unwrap_or_else(|_| usage())
-                    } else { 53 };
-                    match address {
-                        std::net::IpAddr::V4(ip) => {
-                            request.dns.family = 4;
-                            request.dns.address[..4].copy_from_slice(&ip.octets());
-                        }
-                        std::net::IpAddr::V6(ip) => {
-                            request.dns.family = 6;
-                            request.dns.address = ip.octets();
-                        }
-                    }
-                } else if remaining.len() != 2 { usage() }
-            }
-            "rule-replace-all" | "rule-network-disable" if remaining.len() == 2 => {
-                request.operation = if command == "rule-network-disable" {
-                    3
-                } else {
-                    2
-                };
-                request.expected_saved_revision = number(0);
-                let text = std::fs::read_to_string(&remaining[1]).unwrap_or_else(|_| usage());
-                for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                    request.push_line(line).unwrap_or_else(|error| {
-                        eprintln!("configuration: {error}");
-                        usage()
-                    });
-                }
+            "rule-query" if remaining.is_empty() => {
+                let policy = open_cli_policy_ro();
+                let doc = policy.export_document(Some(&mut core));
+                println!("{}", serde_json::to_string(&doc).expect("serialize"));
             }
             "rule-clear" if remaining.len() == 1 => {
-                request.operation = 1;
-                request.expected_saved_revision = number(0);
-            }
-            "rule-replace" if remaining.len() == 7 => {
-                request.operation = 1;
-                request.expected_saved_revision = number(0);
-                request.rule = ConfigRule {
-                    present: 1,
-                    uid: u32::try_from(number(1)).unwrap_or_else(|_| usage()),
-                    protocol: 17,
-                    direction: 3,
-                    action: match remaining[6].as_str() {
-                        "allow" => 1,
-                        "drop" => 2,
-                        _ => usage(),
-                    },
-                    source_port: u32::try_from(number(4)).unwrap_or_else(|_| usage()),
-                    destination_port: u32::try_from(number(5)).unwrap_or_else(|_| usage()),
-                    source_address: remaining[2]
-                        .parse::<std::net::Ipv4Addr>()
-                        .unwrap_or_else(|_| usage())
-                        .octets(),
-                    destination_address: remaining[3]
-                        .parse::<std::net::Ipv4Addr>()
-                        .unwrap_or_else(|_| usage())
-                        .octets(),
-                    ..Default::default()
-                };
-            }
-            _ => usage(),
-        }
-        match core.rule_config(&request) {
-            Ok(s) => {
-                println!("config.generation={}\nconfig.saved_revision={}\nconfig.active_revision={}\nconfig.saved_rule_version={}\nconfig.active_rule_version={}\nconfig.result={}\nconfig.save_error={}\nconfig.compile_error={}\nconfig.present={}\nconfig.uid={}\nconfig.action={}",
-                    s.generation, s.saved_revision, s.active_revision, s.saved_rule_version,
-                    s.active_rule_version, s.result, s.save_error, s.compile_error,
-                    s.rule.present, s.rule.uid, s.rule.action);
-                println!("config.count={}\nconfig.active_count={}\nconfig.error_index={}\nconfig.compiler_status={}",
-                    s.count, s.active_count, s.error_index, s.compiler_status);
-                println!(
-                    "config.domain_list_count={}\nconfig.domain_entry_count={}",
-                    s.domains.list_count, s.domains.entry_count
-                );
-                for (name, dns) in [("dns", s.dns), ("dns.active", s.active_dns)] {
-                    let address = if dns.family == 4 {
-                        std::net::Ipv4Addr::new(dns.address[0], dns.address[1], dns.address[2], dns.address[3]).to_string()
-                    } else if dns.family == 6 {
-                        std::net::Ipv6Addr::from(dns.address).to_string()
-                    } else { "unselected".into() };
-                    println!("config.{name}.enabled={}\nconfig.{name}.family={}\nconfig.{name}.port={}\nconfig.{name}.address={address}",
-                        dns.enabled, dns.family, dns.port);
-                }
-                for (i, entry) in s.domains.entries[..s.domains.entry_count as usize]
-                    .iter()
-                    .enumerate()
-                {
-                    println!("config.domain.{i}.list={}\nconfig.domain.{i}.mode={}\nconfig.domain.{i}.name={}",
-                        entry.list, entry.mode, String::from_utf8_lossy(&entry.name[..entry.length as usize]));
-                }
-                for (i, r) in s.rules[..s.count as usize].iter().enumerate() {
-                    println!("config.rule.{i}.version={}\nconfig.rule.{i}.uid={}\nconfig.rule.{i}.family={}\nconfig.rule.{i}.protocol={}\nconfig.rule.{i}.action={}", r.version, r.uid, r.family, r.protocol, r.action);
-                    println!("config.rule.{i}.expression_length={}", r.expression_length);
-                    println!(
-                        "config.rule.{i}.expression={}",
-                        r.expression
-                            .iter()
-                            .take(r.expression_length.min(64) as usize)
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>()
-                    );
-                }
-                for (i, version) in s.active_versions[..s.active_count as usize]
-                    .iter()
-                    .enumerate()
-                {
-                    println!("config.active_version.{i}={version}");
-                }
-                println!(
-                    "config.group_count={}\nconfig.edge_count={}\nconfig.binding_count={}",
-                    s.graph.group_count, s.graph.edge_count, s.graph.binding_count
-                );
-                for (i, id) in s.graph.groups[..s.graph.group_count as usize]
-                    .iter()
-                    .enumerate()
-                {
-                    println!("config.group.{i}={id}");
-                }
-                for (i, e) in s.graph.edges[..s.graph.edge_count as usize]
-                    .iter()
-                    .enumerate()
-                {
-                    println!("config.edge.{i}={},{},{}", e.group, e.kind, e.target);
-                }
-                for (i, b) in s.graph.bindings[..s.graph.binding_count as usize]
-                    .iter()
-                    .enumerate()
-                {
-                    println!(
-                        "config.binding.{i}={},{},{},{},{}",
-                        b.id, b.uid, b.kind, b.target, b.mode
-                    );
-                }
-                if s.result != 0 {
+                let mut policy = open_cli_policy_rw();
+                let reply = policy.clear_rules(number(0), Some(&mut core));
+                println!("{}", serde_json::to_string(&reply).expect("serialize"));
+                if reply.result != 0 {
                     std::process::exit(1);
                 }
             }
-            Err(error) => {
-                print_error(error);
-                std::process::exit(1);
+            "rule-dns" if remaining.len() == 2 || remaining.len() == 3 => {
+                let mut policy = open_cli_policy_rw();
+                let rev = number(0);
+                let enabled = remaining[1] != "off";
+                let addr = if enabled {
+                    Some(remaining[1].as_str())
+                } else {
+                    None
+                };
+                let port = if remaining.len() == 3 {
+                    Some(u32::try_from(number(2)).unwrap_or_else(|_| usage()))
+                } else {
+                    None
+                };
+                let reply = policy
+                    .set_dns_simple(rev, enabled, addr, port, Some(&mut core))
+                    .unwrap_or_else(|err| {
+                        eprintln!("dns: {err}");
+                        usage()
+                    });
+                println!("{}", serde_json::to_string(&reply).expect("serialize"));
+                if reply.result != 0 {
+                    std::process::exit(1);
+                }
             }
+            "rule-dns-spec" if remaining.len() == 2 => {
+                let mut policy = open_cli_policy_rw();
+                let rev = number(0);
+                let text = std::fs::read_to_string(&remaining[1]).unwrap_or_else(|_| usage());
+                let spec: sakamoto_control_ipc::DnsConfigSpec =
+                    serde_json::from_str(&text).unwrap_or_else(|err| {
+                        eprintln!("dns spec json: {err}");
+                        usage()
+                    });
+                let reply = policy
+                    .set_dns_spec(rev, spec, Some(&mut core))
+                    .unwrap_or_else(|err| {
+                        eprintln!("dns spec: {err}");
+                        usage()
+                    });
+                println!("{}", serde_json::to_string(&reply).expect("serialize"));
+                if reply.result != 0 {
+                    std::process::exit(1);
+                }
+            }
+            _ => usage(),
         }
     } else if command != "query" || !remaining.is_empty() {
         usage();

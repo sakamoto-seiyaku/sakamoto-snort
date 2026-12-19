@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns_tcp.h"
+#include "product_dns_test_policy.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,7 +8,31 @@
 
 static product_dns_owner_t requests;
 static product_dns_tcp_owner_t owner;
-static product_l4_policy_view_t view;
+static product_dns_test_policy_t test_policy;
+
+static product_l4_policy_status_t default_tcp_dns_match(
+  void *ctx, const product_l4_policy_packet_t *packet,
+  const product_dns_response_t *facts, uint8_t stage,
+  product_l4_policy_position_t position, product_l4_policy_match_result_t *result)
+{
+  const product_dns_test_policy_t *pol = (const product_dns_test_policy_t *)ctx;
+  if (stage == 2)
+    return product_dns_response_match(pol, product_dns_test_policy_eval, packet, facts, position, result);
+  const char *name = (facts && facts->question.name_length) ? facts->question.name : NULL;
+  size_t len = name ? facts->question.name_length : 0;
+  return product_dns_test_policy_eval(pol, packet, name, len, position, result);
+}
+
+static int default_tcp_dns_is_domain_drop(void *ctx, const product_l4_policy_match_result_t *match)
+{
+  const product_dns_test_policy_t *pol = (const product_dns_test_policy_t *)ctx;
+  if (!pol || !match || match->evaluation != PRODUCT_L4_POLICY_EVALUATION_MATCH ||
+      match->actual_action != PRODUCT_L4_POLICY_ACTION_DROP)
+    return 0;
+  if (match->rule_index < pol->count)
+    return pol->rules[match->rule_index].match_mode != 0;
+  return 0;
+}
 static const uint8_t frame[]={0,29,0x12,0x34,1,0,0,1,0,0,0,0,0,0,
   7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1};
 static product_dns_tcp_input_t input;
@@ -40,14 +65,16 @@ static void reset(void)
 {
   product_dns_tcp_stop(&owner);product_dns_owner_stop(&requests);
   product_dns_tcp_start(&owner,77);product_dns_owner_start(&requests,77);
-  product_l4_policy_init(&view);
+  memset(&test_policy,0,sizeof(test_policy));
   input=(product_dns_tcp_input_t){.context={.domains_available=1,
     .caller=PRODUCT_DNS_CALLER_PLATFORM_APP,
     .packet={.uid=10123,.uid_known=1,.family=4,.protocol=6,.direction=3,
       .direction_known=1,.ports_available=1,.source_port=40000,.destination_port=53,
       .source_address={192,0,2,2},.destination_address={192,0,2,53}}},
     .identity={.generation=77,.incarnation=8,.network_revision=5,.profile=1,.now_us=100},
-    .policy={77,3,123,0},.view=&view,.token=10};
+    .policy={77,3,123,0},.custom_match=default_tcp_dns_match,
+    .custom_is_domain_drop=default_tcp_dns_is_domain_drop,
+    .custom_match_context=&test_policy,.token=10};
   complete=rejected=0;memset(last_sequence,0,sizeof(last_sequence));memset(coverage_count,0,sizeof(coverage_count));
 }
 static void split_coalesced_and_continuous_frames_move_the_window(void)
@@ -81,15 +108,9 @@ static void out_of_order_pipeline_completes_every_ready_frame_once(void)
 static void rejection_covers_later_data_and_rechecks_current_policy(void)
 {
   reset();
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,
-    .entries={{.length=11,.name="example.com"}}};
-  product_domains_t *domains=NULL;assert(!product_domains_build(&source,&domains));
-  input.context.domains=domains;
-  product_l4_policy_rule_t rule={.uid=10123,.rule_id=313,.reason_id=313,
-    .action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-    .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&view,&rule,1));
+  test_policy.count=1;
+  test_policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=313,.reason_id=313,
+    .action=2,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
   send(100,NULL,0,2);
   send(101,frame,17,0x18);assert(!rejected);
   send(118,frame+17,sizeof(frame)-17,0x18);assert(rejected==1);
@@ -98,17 +119,14 @@ static void rejection_covers_later_data_and_rechecks_current_policy(void)
   assert(rejected==2 && last_event.continuation && last_event.message_sequence==1);
   send(999,frame,1,2); // Conflicting observation must not bypass a known rejection.
   assert(rejected==3 && last_event.continuation && last_event.match.actual_action==2);
-  rule.action=1;rule.rule_id=314;input.policy.revision=4;input.policy.hash=456;
-  assert(!product_l4_policy_compile(&view,&rule,1));
+  test_policy.rules[0].action=1;test_policy.rules[0].rule_id=314;input.policy.revision=4;input.policy.hash=456;
   send(132,frame,sizeof(frame),0x18);
   assert(last_event.match.rule_id==314 && last_event.match.actual_action==1);
   assert(!last_event.continuation && last_event.message_sequence==2);
   // A newly rejecting policy uses the latest real name before a new frame completes.
-  rule.action=2;rule.rule_id=315;input.policy.revision=5;input.policy.hash=789;
-  assert(!product_l4_policy_compile(&view,&rule,1));
+  test_policy.rules[0].action=2;test_policy.rules[0].rule_id=315;input.policy.revision=5;input.policy.hash=789;
   send(163,frame,1,0x18);
   assert(last_event.continuation && last_event.match.rule_id==315 && rejected==4);
-  product_domains_destroy(domains);
 }
 static void reverse_direction(void)
 {
@@ -135,17 +153,11 @@ static void answers_use_original_caller_and_current_connected_alias_rules(void)
   for(unsigned known=0;known<2;++known)
     {
       reset();input.context.caller=known?PRODUCT_DNS_CALLER_PLATFORM_APP:PRODUCT_DNS_CALLER_UNKNOWN;
-      sakamoto_product_domains_t source={.list_count=2,.entry_count=2,
-        .entries={{.length=11,.name="example.com"},{.list=1,.length=10,.name="alias.test"}}};
-      product_domains_t *domains=NULL;assert(!product_domains_build(&source,&domains));
-      input.context.domains=domains;
       send(100,NULL,0,2);send(101,frame,sizeof(frame),0x18);
       assert(complete==1 && last_event.facts.correlation==PRODUCT_DNS_CORRELATED);
-      product_l4_policy_rule_t rule={.uid=10123,.rule_id=313,.reason_id=313,
-        .action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-        .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-        .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,1}};
-      assert(!product_l4_policy_compile(&view,&rule,1));
+      test_policy.count=1;
+      test_policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=313,.reason_id=313,
+        .action=2,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="alias.test"};
       ++input.policy.revision;input.policy.hash=456;
       reverse_direction();input.context.packet.uid=999;input.context.caller=PRODUCT_DNS_CALLER_UNKNOWN;
       send(500,NULL,0,0x12);
@@ -164,7 +176,6 @@ static void answers_use_original_caller_and_current_connected_alias_rules(void)
           reverse_direction();send(132,frame,1,0x18);
           assert(last_event.continuation && last_event.stage==2 && rejected==2);
         }
-      product_domains_destroy(domains);
     }
 }
 static void tcp_id_reuse_after_an_answer_is_a_new_request(void)
@@ -253,23 +264,16 @@ static int fresh_flow_facts(void *context,product_l4_policy_packet_t *packet,pro
 static void complete_frames_use_this_packets_post_facts_and_whole_rule_rank(void)
 {
   reset();
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,
-    .entries={{.length=11,.name="example.com"}}};
-  product_domains_t *domains=NULL;assert(!product_domains_build(&source,&domains));
-  input.context.domains=domains;
-  product_l4_policy_rule_t rules[2];
-  rules[0]=(product_l4_policy_rule_t){.uid=10123,.rule_id=313,.reason_id=313,
-    .action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-    .expression_length=8,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0,
-      PRODUCT_EXPRESSION_APPLICATION_PROTOCOL,0xed,3,0,0,PRODUCT_STATIC_AND}};
-  rules[1]=rules[0];rules[1].rule_id=314;rules[1].priority=1;rules[1].action=1;rules[1].expression_length=2;
-  assert(!product_l4_policy_compile(&view,rules,2));
+  test_policy.count=2;
+  test_policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=313,.reason_id=313,
+    .action=2,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com",
+    .require_app_proto_known=1,.require_app_proto_mask=UINT64_C(1)<<4};
+  test_policy.rules[1]=(product_dns_test_rule_t){.uid=10123,.rule_id=314,.reason_id=313,
+    .priority=1,.action=1,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
   input.flow_facts=fresh_flow_facts;input.flow_context=&flow_advances;flow_advances=0;
   send(100,NULL,0,2);send(101,frame,sizeof(frame),0x18);
   assert(flow_advances==1 && last_event.match.rule_id==313 && rejected==1);
   assert(last_event.facts.question.packet.ct_state==2);
-  product_domains_destroy(domains);
 }
 static void unknown_caller_split_queries_and_answers_use_current_generic_uid(void)
 {
@@ -278,13 +282,11 @@ static void unknown_caller_split_queries_and_answers_use_current_generic_uid(voi
       {
         reset();input.context.caller=PRODUCT_DNS_CALLER_UNKNOWN;
         input.context.packet.uid=UINT32_MAX;input.context.packet.uid_known=0;
-        product_l4_policy_rule_t rules[2]={
-          {.uid=2000,.rule_id=313,.reason_id=313,.action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-           .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-           .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}},
-          {.uid=2000,.rule_id=314,.reason_id=314,.priority=1,.action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-           .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX}};
-        assert(!product_l4_policy_compile(&view,rules,2));
+        test_policy.count=2;
+        test_policy.rules[0]=(product_dns_test_rule_t){.uid=2000,.rule_id=313,.reason_id=313,
+          .action=2,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
+        test_policy.rules[1]=(product_dns_test_rule_t){.uid=2000,.rule_id=314,.reason_id=314,
+          .priority=1,.action=2};
         send(100,NULL,0,2);
         uint8_t wire[128];const uint8_t *bytes=frame;size_t size=sizeof(frame);unsigned sequence=101;
         if(response)
@@ -315,21 +317,15 @@ static void unknown_caller_split_queries_and_answers_use_current_generic_uid(voi
 static void a_released_rejected_query_correlates_its_later_alias_answer(void)
 {
   reset();
-  sakamoto_product_domains_t source={.list_count=2,.entry_count=2,
-    .entries={{.length=11,.name="example.com"},{.list=1,.length=10,.name="alias.test"}}};
-  product_domains_t *domains=NULL;assert(!product_domains_build(&source,&domains));
-  input.context.domains=domains;
-  product_l4_policy_rule_t rules[2];
-  rules[0]=(product_l4_policy_rule_t){.uid=10123,.rule_id=313,.reason_id=313,
-    .action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-    .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&view,rules,1));
+  test_policy.count=1;
+  test_policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=313,.reason_id=313,
+    .action=2,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
   send(100,NULL,0,2);send(101,frame,sizeof(frame),0x18);assert(rejected==1);
-  rules[1]=rules[0];rules[1].action=1;rules[1].priority=1;rules[1].rule_id=314;
-  rules[0].expression[1]=1;rules[0].rule_id=315;
+  test_policy.count=2;
+  test_policy.rules[1]=test_policy.rules[0];
+  test_policy.rules[1].action=1;test_policy.rules[1].priority=1;test_policy.rules[1].rule_id=314;
+  test_policy.rules[0].domain="alias.test";test_policy.rules[0].rule_id=315;
   ++input.policy.revision;input.policy.hash=456;
-  assert(!product_l4_policy_compile(&view,rules,2));
   send(101,frame,sizeof(frame),0x18);
   assert(last_complete_event.continuation && last_complete_event.match.actual_action==1);
   uint64_t allowed_token=input.token;
@@ -337,7 +333,6 @@ static void a_released_rejected_query_correlates_its_later_alias_answer(void)
   uint8_t wire[128];size_t length=reply_wire(wire);send(501,wire,length,0x18);
   assert(last_event.facts.correlation==PRODUCT_DNS_CORRELATED && last_event.facts.query_token==allowed_token);
   assert(last_event.facts.query_policy.revision==4 && last_event.match.rule_id==315 && rejected==2);
-  product_domains_destroy(domains);
 }
 static void every_split_boundary_preserves_bidirectional_framing(void)
 {
@@ -436,27 +431,20 @@ static void a_short_dns_message_does_not_hide_the_next_known_frame(void)
 static void malformed_frames_preserve_rejection_current_policy_and_deadlines(void)
 {
   reset();
-  sakamoto_product_domains_t source={.list_count=1,.entry_count=1,
-    .entries={{.length=11,.name="example.com"}}};
-  product_domains_t *domains=NULL;assert(!product_domains_build(&source,&domains));
-  input.context.domains=domains;
-  product_l4_policy_rule_t rule={.uid=10123,.rule_id=313,.reason_id=313,
-    .action=2,.network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=UINT16_MAX,.destination_port_last=UINT16_MAX,
-    .expression_length=2,.expression={PRODUCT_EXPRESSION_DOMAIN_LIST,0}};
-  assert(!product_l4_policy_compile(&view,&rule,1));
+  test_policy.count=1;
+  test_policy.rules[0]=(product_dns_test_rule_t){.uid=10123,.rule_id=313,.reason_id=313,
+    .action=2,.match_mode=PRODUCT_DNS_TEST_MATCH_EXACT,.domain="example.com"};
   send(100,NULL,0,2);send(101,frame,sizeof(frame),0x18);assert(rejected==1);
   uint8_t stream[5+sizeof(frame)]={0,3,0x12,0x34,0};memcpy(stream+5,frame,sizeof(frame));
   send(132,stream,sizeof(stream),0x18);
   assert(rejected==2 && last_event.continuation && owner.messages==1);
-  rule.action=1;rule.rule_id=314;input.policy.revision=4;input.policy.hash=456;
-  assert(!product_l4_policy_compile(&view,&rule,1));send(132,stream,sizeof(stream),0x18);
+  test_policy.rules[0].action=1;test_policy.rules[0].rule_id=314;input.policy.revision=4;input.policy.hash=456;
+  send(132,stream,sizeof(stream),0x18);
   assert(last_event.match.actual_action==1 && last_event.match.rule_id==314);
   assert(last_event.message_sequence==3 && coverage_count[PRODUCT_DNS_MALFORMED]==1);
   assert(owner.messages==3 && rejected==2);
   // Releasing an earlier denied request does not merge a later same-ID frame.
   assert(last_event.facts.correlation==PRODUCT_DNS_AMBIGUOUS);
-  product_domains_destroy(domains);
 
   reset();send(100,NULL,0,2);const uint8_t short_frame[13]={0,11};
   send(101,short_frame,sizeof(short_frame),0x18);
@@ -664,6 +652,85 @@ static void custom_match_drop_retransmit_and_safe_wire_recheck(void)
   assert(last_complete_event.continuation && last_complete_event.facts.correlation == alt_corr);
 }
 
+typedef struct {
+  int enforce_drop;
+  unsigned flow_facts_calls;
+} pre_shadow_ctx_t;
+
+static product_l4_policy_status_t pre_shadow_match(
+  void *opaque, const product_l4_policy_packet_t *packet,
+  const product_dns_response_t *facts, uint8_t stage,
+  product_l4_policy_position_t position, product_l4_policy_match_result_t *match)
+{
+  (void)packet; (void)facts; (void)stage;
+  pre_shadow_ctx_t *ctx = (pre_shadow_ctx_t *)opaque;
+  memset(match, 0, sizeof(*match));
+  assert(position == PRODUCT_L4_POLICY_POSITION_PRE);
+  match->evaluation = PRODUCT_L4_POLICY_EVALUATION_MATCH;
+  match->mode = 0; /* ENFORCE */
+  match->winner_rank = 1;
+  match->rule_id = ctx->enforce_drop ? 703 : 702;
+  match->rule_index = 1;
+  match->reason_id = 12;
+  match->action = ctx->enforce_drop ? PRODUCT_L4_POLICY_ACTION_DROP : PRODUCT_L4_POLICY_ACTION_ALLOW;
+  match->actual_action = match->action;
+  match->stage_verdict = ctx->enforce_drop ? PRODUCT_L4_POLICY_VERDICT_DROP : PRODUCT_L4_POLICY_VERDICT_PASS_NEXT;
+  match->skimg2_shadow_count = 1;
+  match->skimg2_shadow_rule_id = 701;
+  match->skimg2_shadow_rule_index = 0;
+  match->skimg2_shadow_winner_rank = 0;
+  match->skimg2_shadow_reason_id = 11;
+  match->skimg2_shadow_declared_action = ctx->enforce_drop ? PRODUCT_L4_POLICY_ACTION_ALLOW : PRODUCT_L4_POLICY_ACTION_DROP;
+  return PRODUCT_L4_POLICY_STATUS_OK;
+}
+
+static int pre_shadow_flow_facts(
+  void *opaque, product_l4_policy_packet_t *packet, product_dns_identity_t *identity)
+{
+  (void)packet; (void)identity;
+  pre_shadow_ctx_t *ctx = (pre_shadow_ctx_t *)opaque;
+  ctx->flow_facts_calls++;
+  return 0;
+}
+
+static void pre_early_exit_applies_shadow_attribution_without_masking_enforce_drop(void)
+{
+  /* Positive: PRE hits higher-priority SHADOW DROP (rank 0) + lower-priority ENFORCE ALLOW (rank 1)
+   * and returns early without entering POST -> must promote SHADOW winner for observation! */
+  reset();
+  pre_shadow_ctx_t ctx = {.enforce_drop = 0, .flow_facts_calls = 0};
+  input.flow_facts = pre_shadow_flow_facts;
+  input.flow_context = &ctx;
+  input.custom_match = pre_shadow_match;
+  input.custom_match_context = &ctx;
+  send(100, NULL, 0, 2);
+  send(101, frame, sizeof(frame), 0x18);
+  assert(complete == 1 && ctx.flow_facts_calls == 0);
+  assert(last_complete_event.match.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(last_complete_event.match.rule_id == 701);
+  assert(last_complete_event.match.mode == 1);
+  assert(last_complete_event.match.action == PRODUCT_L4_POLICY_ACTION_DROP);
+  assert(last_complete_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_ALLOW);
+
+  /* Negative: PRE hits higher-priority SHADOW ALLOW (rank 0) + lower-priority ENFORCE DROP (rank 1)
+   * -> must keep ENFORCE DROP attribution and never downgrade to SHADOW! */
+  reset();
+  ctx.enforce_drop = 1;
+  ctx.flow_facts_calls = 0;
+  input.flow_facts = pre_shadow_flow_facts;
+  input.flow_context = &ctx;
+  input.custom_match = pre_shadow_match;
+  input.custom_match_context = &ctx;
+  send(100, NULL, 0, 2);
+  send(101, frame, sizeof(frame), 0x18);
+  assert(complete == 1 && ctx.flow_facts_calls == 0);
+  assert(last_complete_event.match.evaluation == PRODUCT_L4_POLICY_EVALUATION_MATCH);
+  assert(last_complete_event.match.rule_id == 703);
+  assert(last_complete_event.match.mode == 0);
+  assert(last_complete_event.match.action == PRODUCT_L4_POLICY_ACTION_DROP);
+  assert(last_complete_event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP);
+}
+
 int main(void)
 {
   split_coalesced_and_continuous_frames_move_the_window();
@@ -684,6 +751,7 @@ int main(void)
   pipelined_request_capacity_and_owner_isolation_remain_bounded();
   malformed_lengths_truncation_and_seeded_mutations_release_owned_work();
   custom_match_drop_retransmit_and_safe_wire_recheck();
+  pre_early_exit_applies_shadow_attribution_without_masking_enforce_drop();
   product_dns_owner_stop(&requests);
   puts("continuous original-path TCP DNS: PASS");
 }

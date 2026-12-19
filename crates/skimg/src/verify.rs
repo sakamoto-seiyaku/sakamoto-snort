@@ -120,8 +120,9 @@ impl Skimg<'_> {
             mode: row[4],
             rate_bps: u64_at(row, 8),
             burst_bytes: u64_at(row, 16),
-            max_conns: u32_at(row, 24),
-            flags: u32_at(row, 28),
+            quota_bytes: u64_at(row, 24),
+            max_conns: u32_at(row, 32),
+            flags: u32_at(row, 36),
         })
     }
 }

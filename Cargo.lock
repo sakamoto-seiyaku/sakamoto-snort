@@ -2633,12 +2633,14 @@ name = "sakamoto-product-core"
 version = "0.1.0"
 dependencies = [
  "idna",
+ "libc",
  "sakamoto-control-ipc",
  "sakamoto-product-native-sys",
  "sakamoto-product-observation",
  "sakamoto-product-store",
  "serde",
  "serde_json",
+ "skimg",
 ]
 
 [[package]]

@@ -530,7 +530,7 @@ static void answer_waiter (product_dns_proxy_t *proxy, proxy_request_t *request,
                 transport, now_us, &request->exchange->view, &response, age_seconds);
             }
           event.rcode = response.rcode; event.response = &response; event.transport = transport;
-          if (!product_dns_response_match (snapshot.view, &snapshot.context.packet, &response,
+          if (!product_dns_response_match (snapshot.policy_ctx, snapshot.eval, &snapshot.context.packet, &response,
                 PRODUCT_L4_POLICY_POSITION_ALL, &event.match))
             {
               event.policy.winner = event.match.rule_id;
@@ -661,7 +661,6 @@ static int prepare_request (const product_dns_proxy_input_t *input, const uint8_
   };
   event.route = product_dns_first_endpoint (route, input, 0, &event.resolver_id);
   event.transport = event.route.transport;
-  event.input.context.domains = NULL;
   product_dns_inspect_query (wire, length, &snapshot->context, &event.query);
   event.client_capacity = event.query.udp_capacity < PRODUCT_DNS_PROXY_REPLY_BYTES
     ? event.query.udp_capacity : PRODUCT_DNS_PROXY_REPLY_BYTES;
@@ -689,8 +688,11 @@ static int prepare_request (const product_dns_proxy_input_t *input, const uint8_
   event.resolution_route = product_dns_resolution_route (route, input, &event.query);
   event.route = product_dns_first_endpoint (route, input, event.resolution_route, &event.resolver_id);
   event.transport = event.route.transport;
-  if (product_l4_policy_match (snapshot->view, &event.query.packet, &event.match))
+  if (snapshot->eval (snapshot->policy_ctx, &event.query.packet,
+        event.query.name, event.query.name_length,
+        PRODUCT_L4_POLICY_POSITION_ALL, &event.match))
     { event.stage = 3; event.result = PRODUCT_DNS_PROXY_SERVFAIL; event.rcode = 2; *out = event; return 1; }
+  product_policy_apply_shadow_attribution (&event.match);
   event.policy.winner = event.query_policy.winner = event.match.rule_id;
   if (event.match.actual_action == PRODUCT_L4_POLICY_ACTION_DROP)
     { event.result = PRODUCT_DNS_PROXY_REFUSED; event.rcode = 5; *out = event; return 1; }
@@ -701,7 +703,7 @@ int product_dns_proxy_unavailable (const product_dns_proxy_input_t *input, const
   const product_dns_proxy_snapshot_t *snapshot, const product_dns_proxy_route_t *route,
   const product_dns_proxy_callbacks_t *callbacks, void *context, product_dns_proxy_result_t result)
 {
-  if (!input || !snapshot || !snapshot->view || !route || !callbacks || !callbacks->reply) return 0;
+  if (!input || !snapshot || !snapshot->eval || !route || !callbacks || !callbacks->reply) return 0;
   product_dns_proxy_event_t event;
   int prepared = prepare_request (input, wire, length, snapshot, route, input->token, &event);
   if (!prepared) return 0;
@@ -717,7 +719,7 @@ int product_dns_proxy_unavailable (const product_dns_proxy_input_t *input, const
 int product_dns_proxy_submit (product_dns_proxy_t *proxy, const product_dns_proxy_input_t *input,
   const uint8_t *wire, size_t length, const product_dns_proxy_snapshot_t *snapshot)
 {
-  if (!proxy || !input || !snapshot || !snapshot->view || !proxy->resources.accepting || !proxy->route.enabled ||
+  if (!proxy || !input || !snapshot || !snapshot->eval || !proxy->resources.accepting || !proxy->route.enabled ||
       !input->token || input->identity.generation != proxy->generation) return 0;
   if (snapshot->identity.generation != proxy->generation ||
       snapshot->network_revision != input->identity.network_revision || snapshot->route_revision != input->route_revision)

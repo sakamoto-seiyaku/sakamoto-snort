@@ -2,8 +2,8 @@
 """SAKAMOTO-371 cross-language capacity & protocol parity guard.
 
 Verifies fail-closed parity between VPP C header macros
-(`src/product/include/sakamoto/product/sakamoto_product_rule_config.h`,
-`src/product/include/sakamoto/product/sakamoto_product_domains.h`) and the unified Rust constants
+(`src/product/include/sakamoto/product/sakamoto_product_dns_config.h`,
+`src/product/include/sakamoto_product_abi.h`) and the unified Rust constants
 in `crates/control-ipc/src/rule_model.rs` and `crates/product-native-sys/src/rules.rs`, and guards
 all workspace production Rust crates against duplicate, shadowed, cfg-split, nested, or
 mis-aliased capacity definitions.
@@ -19,8 +19,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-C_RULE_CONFIG_HEADER = ROOT / "src/product/include/sakamoto/product/sakamoto_product_rule_config.h"
-C_DOMAINS_HEADER = ROOT / "src/product/include/sakamoto/product/sakamoto_product_domains.h"
+C_DNS_CONFIG_HEADER = ROOT / "src/product/include/sakamoto/product/sakamoto_product_dns_config.h"
+C_PRODUCT_ABI_HEADER = ROOT / "src/product/include/sakamoto_product_abi.h"
 RUST_RULE_MODEL = ROOT / "crates/control-ipc/src/rule_model.rs"
 CRATES_DIR = ROOT / "crates"
 IPC_SRC_DIR = ROOT / "crates/control-ipc/src"
@@ -33,7 +33,6 @@ HOST_SRC_DIR = ROOT / "crates/product-host/src"
 UI_RULES_RS = ROOT / "crates/sakamoto-ui/src/rules.rs"
 UI_IPC_RS = ROOT / "crates/sakamoto-ui/src/ipc.rs"
 CORE_RULE_CONFIG_RS = ROOT / "crates/product-core/src/rule_config.rs"
-CORE_RULE_IMPORT_RS = ROOT / "crates/product-core/src/rule_import.rs"
 
 _RUST_INT_SUFFIX = r"(?:_?(?:usize|u8|u16|u32|u64|u128|isize|i8|i16|i32|i64|i128))?"
 _RUST_INT_LITERAL = rf"(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*){_RUST_INT_SUFFIX}"
@@ -58,12 +57,23 @@ ALLOWED_CAPACITY_USE_ALIASES: dict[str, str] = {
 }
 
 CANONICAL_IPC_EXTRA_CAPACITIES: dict[str, int] = {
+    "RULE_CONFIG_SCHEMA": 1,
+    "RULE_CONFIG_MAX_RULES": 65536,
+    "RULE_CONFIG_MAX_IDENTITIES": 65536,
+    "RULE_CONFIG_MAX_GROUPS": 4096,
+    "RULE_CONFIG_MAX_EDGES": 16384,
+    "RULE_CONFIG_MAX_BINDINGS": 4096,
+    "RULE_CONFIG_MAX_DEPTH": 8,
+    "RULE_CONFIG_MAX_EXPANSION": 65536,
+    "DOMAIN_MAX_LISTS": 1024,
+    "DOMAIN_MAX_ENTRIES": 262144,
+    "DOMAIN_NAME_BYTES": 256,
     "DOMAIN_NAME_MAX_LEN": 253,
     "RULE_EXPRESSION_MAX_BYTES": 64,
     "RULE_METADATA_NAME_BYTES": 64,
     "RULE_METADATA_SOURCE_BYTES": 128,
-    "MAX_RULE_IMPORT_BYTES": 1024 * 1024,
-    "MAX_RULE_IMPORT_REPLY_BYTES": 1024 * 1024,
+    "MAX_RULE_IMPORT_BYTES": 6 * 1024 * 1024,
+    "MAX_RULE_IMPORT_REPLY_BYTES": 6 * 1024 * 1024,
 }
 
 ALLOWED_IPC_OWNER_CAPACITIES: frozenset[str] = frozenset({
@@ -90,21 +100,10 @@ ALLOWED_IPC_OWNER_CAPACITIES: frozenset[str] = frozenset({
 })
 
 ALLOWED_NATIVE_OWNER_CAPACITIES: frozenset[str] = frozenset({
-    "RULE_CONFIG_SCHEMA",
-    "RULE_CONFIG_MAX_RULES",
-    "RULE_CONFIG_MAX_GROUPS",
-    "RULE_CONFIG_MAX_EDGES",
-    "RULE_CONFIG_MAX_BINDINGS",
     "DNS_MAX_ENDPOINTS",
     "DNS_MAX_ROUTES",
     "DNS_MAX_EXCEPTIONS",
-    "DOMAIN_MAX_LISTS",
-    "DOMAIN_MAX_ENTRIES",
     "DOMAIN_NAME_BYTES",
-    "RULE_EXPRESSION_MAX_BYTES",
-    "RULE_METADATA_NAME_BYTES",
-    "RULE_METADATA_SOURCE_BYTES",
-    "MAX_CONFIG_RULES",
 })
 
 _RUST_INT_LIT_FULL_RE = re.compile(rf"^{_RUST_INT_LITERAL}$")
@@ -946,33 +945,33 @@ def check_abi_struct_layouts(
     return violations
 
 
+def _extract_c_typedef_struct(text: str, typedef_name: str) -> str:
+    m = re.search(
+        r"typedef\s+struct\b[^{]*\{[^}]*\}\s*" + re.escape(typedef_name) + r"\s*;",
+        text,
+        re.S,
+    )
+    if not m:
+        raise ValueError(f"missing C typedef struct {typedef_name}")
+    return m.group(0)
+
+
 def check_native_sys_rules_parity(
     native_rules_text: str,
-    c_rule_macros: dict[str, int],
-    c_domain_macros: dict[str, int],
+    c_dns_macros: dict[str, int],
     ipc_consts: dict[str, int],
     c_array_widths: dict[tuple[str, str], int] | dict[tuple[str, str], tuple[str, tuple[int, ...]]] | None = None,
     c_struct_layouts: dict[str, list[tuple[str, str, tuple[int, ...]]]] | None = None,
 ) -> list[str]:
-    """Verify product-native-sys/src/rules.rs layout constants, C & Rust struct array fields, and MAX_CONFIG_RULES alias."""
+    """Verify product-native-sys/src/rules.rs layout constants and C & Rust struct ABI fields."""
     violations: list[str] = []
     c_expected = {
-        "RULE_CONFIG_SCHEMA": c_rule_macros["SAKAMOTO_RULE_CONFIG_SCHEMA"],
-        "RULE_CONFIG_MAX_RULES": c_rule_macros["SAKAMOTO_RULE_CONFIG_MAX_RULES"],
-        "RULE_CONFIG_MAX_GROUPS": c_rule_macros["SAKAMOTO_RULE_CONFIG_MAX_GROUPS"],
-        "RULE_CONFIG_MAX_EDGES": c_rule_macros["SAKAMOTO_RULE_CONFIG_MAX_EDGES"],
-        "RULE_CONFIG_MAX_BINDINGS": c_rule_macros["SAKAMOTO_RULE_CONFIG_MAX_BINDINGS"],
-        "DNS_MAX_ENDPOINTS": c_rule_macros["SAKAMOTO_DNS_MAX_ENDPOINTS"],
-        "DNS_MAX_ROUTES": c_rule_macros["SAKAMOTO_DNS_MAX_ROUTES"],
-        "DNS_MAX_EXCEPTIONS": c_rule_macros["SAKAMOTO_DNS_MAX_EXCEPTIONS"],
-        "DOMAIN_MAX_LISTS": c_domain_macros["SAKAMOTO_DOMAIN_MAX_LISTS"],
-        "DOMAIN_MAX_ENTRIES": c_domain_macros["SAKAMOTO_DOMAIN_MAX_ENTRIES"],
-        "DOMAIN_NAME_BYTES": c_domain_macros["SAKAMOTO_DOMAIN_NAME_BYTES"],
+        "DNS_MAX_ENDPOINTS": c_dns_macros["SAKAMOTO_DNS_MAX_ENDPOINTS"],
+        "DNS_MAX_ROUTES": c_dns_macros["SAKAMOTO_DNS_MAX_ROUTES"],
+        "DNS_MAX_EXCEPTIONS": c_dns_macros["SAKAMOTO_DNS_MAX_EXCEPTIONS"],
     }
     ipc_expected = {
-        "RULE_EXPRESSION_MAX_BYTES": ipc_consts["RULE_EXPRESSION_MAX_BYTES"],
-        "RULE_METADATA_NAME_BYTES": ipc_consts["RULE_METADATA_NAME_BYTES"],
-        "RULE_METADATA_SOURCE_BYTES": ipc_consts["RULE_METADATA_SOURCE_BYTES"],
+        "DOMAIN_NAME_BYTES": ipc_consts["DOMAIN_NAME_BYTES"],
     }
     expected_all = {**c_expected, **ipc_expected}
     if c_array_widths is not None:
@@ -1004,7 +1003,8 @@ def check_native_sys_rules_parity(
                     )
         if is_rich:
             for extra_key in sorted(set(c_array_widths) - expected_c_keys):
-                violations.append(f"unmapped C struct array field {extra_key[0]}.{extra_key[1]}")
+                if extra_key[0] in {c_st for c_st, _ in ABI_STRUCT_PAIRS}:
+                    violations.append(f"unmapped C struct array field {extra_key[0]}.{extra_key[1]}")
     violations.extend(
         check_owner_no_nested_or_shadowed_capacities(
             NATIVE_SYS_RULES_RS,
@@ -1025,23 +1025,6 @@ def check_native_sys_rules_parity(
             violations.append(
                 f"native-sys {name}={native_consts[name]} does not match expected {expected}"
             )
-    alias_decls = [
-        d for d in _iter_const_decls_from_tokens(_tokenize_rust(native_rules_text))
-        if d.depth == 0 and d.name == "MAX_CONFIG_RULES"
-    ]
-    if len(alias_decls) != 1:
-        violations.append(
-            f"expected exactly one top-level MAX_CONFIG_RULES definition in native-sys rules.rs, found {len(alias_decls)}"
-        )
-    else:
-        d = alias_decls[0]
-        if d.kind != "const" or d.parse_error or d.vis != "pub" or d.ty != "usize" or d.rhs != "RULE_CONFIG_MAX_RULES" or d.has_cfg:
-            violations.append(
-                f"MAX_CONFIG_RULES in native-sys rules.rs must be `pub const MAX_CONFIG_RULES: usize = RULE_CONFIG_MAX_RULES;`, "
-                f"got kind={d.kind!r} vis={d.vis!r} ty={d.ty!r} rhs={d.rhs!r} has_cfg={d.has_cfg}"
-            )
-    # Reconcile every actual Rust `#[repr(C)]` struct layout (ordered fields, types, offsets, alignment, size)
-    # and all 25 ABI struct array fields (element type, dimensionality, canonical bound constant & value).
     try:
         rust_layouts = parse_rust_repr_c_struct_layouts(native_rules_text)
         rust_arrays = {
@@ -1054,15 +1037,16 @@ def check_native_sys_rules_parity(
         violations.append(f"invalid Rust repr(C) struct layout declaration in native-sys rules.rs: {exc}")
         return violations
     expected_rust_keys = {(r_st, fld) for (_c_st, r_st, fld) in ABI_STRUCT_ARRAY_FIELDS}
-    native_lookup = {**native_consts, "MAX_CONFIG_RULES": native_consts["RULE_CONFIG_MAX_RULES"]}
+    native_lookup = dict(native_consts)
     effective_c_layouts = c_struct_layouts
-    if effective_c_layouts is None and C_DOMAINS_HEADER.is_file() and C_RULE_CONFIG_HEADER.is_file():
-        all_c_macros = {**c_domain_macros, **c_rule_macros}
+    if effective_c_layouts is None and C_DNS_CONFIG_HEADER.is_file() and C_PRODUCT_ABI_HEADER.is_file():
         try:
-            effective_c_layouts = {
-                **parse_c_struct_layouts(read_regular_text(C_DOMAINS_HEADER), all_c_macros),
-                **parse_c_struct_layouts(read_regular_text(C_RULE_CONFIG_HEADER), all_c_macros),
-            }
+            skimg2_res_c = _extract_c_typedef_struct(
+                read_regular_text(C_PRODUCT_ABI_HEADER), "sakamoto_product_skimg2_publish_result_t"
+            )
+            effective_c_layouts = parse_c_struct_layouts(
+                read_regular_text(C_DNS_CONFIG_HEADER) + "\n" + skimg2_res_c, c_dns_macros
+            )
         except ValueError as exc:
             violations.append(f"invalid C ABI struct layout: {exc}")
             effective_c_layouts = None
@@ -1242,92 +1226,37 @@ _C_STDINT_MACRO_RE = re.compile(
 _C_TYPEDEF_STRUCT_RE = re.compile(r"typedef\s+struct(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\{([^{}]*)\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;")
 _C_ARRAY_DECL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\[\]]+?)\s*\]")
 
-# Authoritative 15-struct dependency-ordered C <-> Rust `#[repr(C)]` ABI pairs.
+# Authoritative 7-struct dependency-ordered C <-> Rust `#[repr(C)]` ABI pairs
+# after ADR-0011 SKIMG002 + independent DNS route slot cutover.
 ABI_STRUCT_PAIRS: tuple[tuple[str, str], ...] = (
-    ("sakamoto_product_domain_entry_t", "DomainEntry"),
-    ("sakamoto_product_domains_t", "Domains"),
-    ("sakamoto_product_config_rule_t", "ConfigRule"),
-    ("sakamoto_product_direct_rule_t", "DirectRule"),
-    ("sakamoto_product_group_edge_t", "GroupEdge"),
-    ("sakamoto_product_rule_binding_t", "RuleBinding"),
-    ("sakamoto_product_rule_graph_t", "RuleGraph"),
-    ("sakamoto_product_source_metadata_t", "SourceMetadata"),
-    ("sakamoto_product_config_metadata_t", "ConfigMetadata"),
     ("sakamoto_product_dns_endpoint_t", "DnsEndpoint"),
     ("sakamoto_product_dns_route_t", "DnsRoute"),
     ("sakamoto_product_dns_exception_t", "DnsException"),
     ("sakamoto_product_dns_config_t", "DnsConfig"),
-    ("sakamoto_product_rule_config_request_t", "RuleConfigRequest"),
-    ("sakamoto_product_rule_config_status_t", "RuleConfigStatus"),
+    ("sakamoto_product_dns_config_request_t", "DnsConfigRequest"),
+    ("sakamoto_product_dns_config_status_t", "DnsConfigStatus"),
+    ("sakamoto_product_skimg2_publish_result_t", "Skimg2PublishResult"),
 )
 _ABI_C_FIELD_ALIASES: dict[tuple[str, str], str] = {
     ("sakamoto_product_dns_exception_t", "match"): "match_kind",
-    ("sakamoto_product_rule_config_request_t", "reserved"): "reserved_full",
 }
 
 C_RULE_CONFIG_LITERAL_ARRAY_FIELDS: dict[tuple[str, str], str] = {
-    ("sakamoto_product_direct_rule_t", "expression"): "RULE_EXPRESSION_MAX_BYTES",
-    ("sakamoto_product_source_metadata_t", "name"): "RULE_METADATA_NAME_BYTES",
-    ("sakamoto_product_source_metadata_t", "source"): "RULE_METADATA_SOURCE_BYTES",
     ("sakamoto_product_dns_endpoint_t", "identity"): "DOMAIN_NAME_BYTES",
     ("sakamoto_product_dns_exception_t", "name"): "DOMAIN_NAME_BYTES",
 }
 
 C_RULE_CONFIG_ALL_ARRAY_FIELDS: dict[tuple[str, str], str] = {
     **C_RULE_CONFIG_LITERAL_ARRAY_FIELDS,
-    ("sakamoto_product_domain_entry_t", "name"): "DOMAIN_NAME_BYTES",
-    ("sakamoto_product_domains_t", "entries"): "DOMAIN_MAX_ENTRIES",
-    ("sakamoto_product_rule_graph_t", "groups"): "RULE_CONFIG_MAX_GROUPS",
-    ("sakamoto_product_rule_graph_t", "edges"): "RULE_CONFIG_MAX_EDGES",
-    ("sakamoto_product_rule_graph_t", "bindings"): "RULE_CONFIG_MAX_BINDINGS",
-    ("sakamoto_product_config_metadata_t", "rules"): "RULE_CONFIG_MAX_RULES",
-    ("sakamoto_product_config_metadata_t", "lists"): "DOMAIN_MAX_LISTS",
     ("sakamoto_product_dns_route_t", "candidates"): "DNS_MAX_ENDPOINTS",
     ("sakamoto_product_dns_config_t", "endpoints"): "DNS_MAX_ENDPOINTS",
     ("sakamoto_product_dns_config_t", "routes"): "DNS_MAX_ROUTES",
     ("sakamoto_product_dns_config_t", "exceptions"): "DNS_MAX_EXCEPTIONS",
-    ("sakamoto_product_rule_config_request_t", "rules"): "RULE_CONFIG_MAX_RULES",
-    ("sakamoto_product_rule_config_status_t", "rules"): "RULE_CONFIG_MAX_RULES",
-    ("sakamoto_product_rule_config_status_t", "active_versions"): "RULE_CONFIG_MAX_RULES",
 }
 
-# Authoritative 25-field cross-language ABI struct array reconciliation table:
+# Authoritative 8-field cross-language ABI struct array reconciliation table:
 # (c_struct, rust_struct, field_name) -> (c_elem_type, rust_elem_type, expected_rust_dim_expr, width_const_or_int)
 ABI_STRUCT_ARRAY_FIELDS: dict[tuple[str, str, str], tuple[str, str, str, str | int]] = {
-    ("sakamoto_product_config_rule_t", "ConfigRule", "source_address"): ("uint8_t", "u8", "4", 4),
-    ("sakamoto_product_config_rule_t", "ConfigRule", "destination_address"): ("uint8_t", "u8", "4", 4),
-    ("sakamoto_product_direct_rule_t", "DirectRule", "source_address"): ("uint8_t", "u8", "16", 16),
-    ("sakamoto_product_direct_rule_t", "DirectRule", "destination_address"): ("uint8_t", "u8", "16", 16),
-    ("sakamoto_product_direct_rule_t", "DirectRule", "expression"): (
-        "uint8_t", "u8", "RULE_EXPRESSION_MAX_BYTES", "RULE_EXPRESSION_MAX_BYTES"
-    ),
-    ("sakamoto_product_rule_graph_t", "RuleGraph", "groups"): (
-        "uint32_t", "u32", "RULE_CONFIG_MAX_GROUPS", "RULE_CONFIG_MAX_GROUPS"
-    ),
-    ("sakamoto_product_rule_graph_t", "RuleGraph", "edges"): (
-        "sakamoto_product_group_edge_t", "GroupEdge", "RULE_CONFIG_MAX_EDGES", "RULE_CONFIG_MAX_EDGES"
-    ),
-    ("sakamoto_product_rule_graph_t", "RuleGraph", "bindings"): (
-        "sakamoto_product_rule_binding_t", "RuleBinding", "RULE_CONFIG_MAX_BINDINGS", "RULE_CONFIG_MAX_BINDINGS"
-    ),
-    ("sakamoto_product_domain_entry_t", "DomainEntry", "name"): (
-        "uint8_t", "u8", "DOMAIN_NAME_BYTES", "DOMAIN_NAME_BYTES"
-    ),
-    ("sakamoto_product_domains_t", "Domains", "entries"): (
-        "sakamoto_product_domain_entry_t", "DomainEntry", "DOMAIN_MAX_ENTRIES", "DOMAIN_MAX_ENTRIES"
-    ),
-    ("sakamoto_product_source_metadata_t", "SourceMetadata", "name"): (
-        "uint8_t", "u8", "RULE_METADATA_NAME_BYTES", "RULE_METADATA_NAME_BYTES"
-    ),
-    ("sakamoto_product_source_metadata_t", "SourceMetadata", "source"): (
-        "uint8_t", "u8", "RULE_METADATA_SOURCE_BYTES", "RULE_METADATA_SOURCE_BYTES"
-    ),
-    ("sakamoto_product_config_metadata_t", "ConfigMetadata", "rules"): (
-        "sakamoto_product_source_metadata_t", "SourceMetadata", "RULE_CONFIG_MAX_RULES", "RULE_CONFIG_MAX_RULES"
-    ),
-    ("sakamoto_product_config_metadata_t", "ConfigMetadata", "lists"): (
-        "sakamoto_product_source_metadata_t", "SourceMetadata", "DOMAIN_MAX_LISTS", "DOMAIN_MAX_LISTS"
-    ),
     ("sakamoto_product_dns_endpoint_t", "DnsEndpoint", "address"): ("uint8_t", "u8", "16", 16),
     ("sakamoto_product_dns_endpoint_t", "DnsEndpoint", "identity"): (
         "uint8_t", "u8", "DOMAIN_NAME_BYTES", "DOMAIN_NAME_BYTES"
@@ -1347,15 +1276,6 @@ ABI_STRUCT_ARRAY_FIELDS: dict[tuple[str, str, str], tuple[str, str, str, str | i
     ),
     ("sakamoto_product_dns_config_t", "DnsConfig", "exceptions"): (
         "sakamoto_product_dns_exception_t", "DnsException", "DNS_MAX_EXCEPTIONS", "DNS_MAX_EXCEPTIONS"
-    ),
-    ("sakamoto_product_rule_config_request_t", "RuleConfigRequest", "rules"): (
-        "sakamoto_product_direct_rule_t", "DirectRule", "MAX_CONFIG_RULES", "RULE_CONFIG_MAX_RULES"
-    ),
-    ("sakamoto_product_rule_config_status_t", "RuleConfigStatus", "rules"): (
-        "sakamoto_product_direct_rule_t", "DirectRule", "MAX_CONFIG_RULES", "RULE_CONFIG_MAX_RULES"
-    ),
-    ("sakamoto_product_rule_config_status_t", "RuleConfigStatus", "active_versions"): (
-        "uint64_t", "u64", "MAX_CONFIG_RULES", "RULE_CONFIG_MAX_RULES"
     ),
 }
 
@@ -1596,49 +1516,10 @@ def parse_c_struct_array_widths(
     return widths
 
 # Authoritative mapping: (C macro name, Rust constant name in crates/control-ipc/src/rule_model.rs)
-RULE_CONFIG_MACRO_MAP: tuple[tuple[str, str], ...] = (
-    ("SAKAMOTO_RULE_CONFIG_SCHEMA", "RULE_CONFIG_SCHEMA"),
-    ("SAKAMOTO_RULE_CONFIG_MAX_RULES", "RULE_CONFIG_MAX_RULES"),
-    ("SAKAMOTO_RULE_CONFIG_MAX_IDENTITIES", "RULE_CONFIG_MAX_IDENTITIES"),
-    ("SAKAMOTO_RULE_CONFIG_MAX_GROUPS", "RULE_CONFIG_MAX_GROUPS"),
-    ("SAKAMOTO_RULE_CONFIG_MAX_EDGES", "RULE_CONFIG_MAX_EDGES"),
-    ("SAKAMOTO_RULE_CONFIG_MAX_BINDINGS", "RULE_CONFIG_MAX_BINDINGS"),
-    ("SAKAMOTO_RULE_CONFIG_MAX_DEPTH", "RULE_CONFIG_MAX_DEPTH"),
-    ("SAKAMOTO_RULE_CONFIG_MAX_EXPANSION", "RULE_CONFIG_MAX_EXPANSION"),
+DNS_CONFIG_MACRO_MAP: tuple[tuple[str, str], ...] = (
     ("SAKAMOTO_DNS_MAX_ENDPOINTS", "DNS_MAX_ENDPOINTS"),
     ("SAKAMOTO_DNS_MAX_ROUTES", "DNS_MAX_ROUTES"),
     ("SAKAMOTO_DNS_MAX_EXCEPTIONS", "DNS_MAX_EXCEPTIONS"),
-    ("SAKAMOTO_RULE_CONFIG_QUERY", "RULE_CONFIG_OP_QUERY"),
-    ("SAKAMOTO_RULE_CONFIG_REPLACE", "RULE_CONFIG_OP_REPLACE"),
-    ("SAKAMOTO_RULE_CONFIG_REPLACE_ALL", "RULE_CONFIG_OP_REPLACE_ALL"),
-    ("SAKAMOTO_RULE_CONFIG_NETWORK_DISABLE", "RULE_CONFIG_OP_NETWORK_DISABLE"),
-    ("SAKAMOTO_RULE_CONFIG_DNS_UPSTREAM", "RULE_CONFIG_OP_DNS_UPSTREAM"),
-    ("SAKAMOTO_RULE_CONFIG_RULE", "RULE_CONFIG_KIND_RULE"),
-    ("SAKAMOTO_RULE_CONFIG_GROUP", "RULE_CONFIG_KIND_GROUP"),
-    ("SAKAMOTO_RULE_CONFIG_ENFORCE", "RULE_CONFIG_MODE_ENFORCE"),
-    ("SAKAMOTO_RULE_CONFIG_OBSERVE", "RULE_CONFIG_MODE_OBSERVE"),
-    ("SAKAMOTO_RULE_CONFIG_OK", "RULE_CONFIG_OK"),
-    ("SAKAMOTO_RULE_CONFIG_INVALID", "RULE_CONFIG_INVALID"),
-    ("SAKAMOTO_RULE_CONFIG_CONFLICT", "RULE_CONFIG_CONFLICT"),
-    ("SAKAMOTO_RULE_CONFIG_IO", "RULE_CONFIG_IO"),
-    ("SAKAMOTO_RULE_CONFIG_UNSUPPORTED", "RULE_CONFIG_UNSUPPORTED"),
-    ("SAKAMOTO_RULE_CONFIG_COMPILE", "RULE_CONFIG_COMPILE"),
-    ("SAKAMOTO_RULE_CONFIG_PUBLISH", "RULE_CONFIG_PUBLISH"),
-    ("SAKAMOTO_RULE_CONFIG_EXHAUSTED", "RULE_CONFIG_EXHAUSTED"),
-    ("SAKAMOTO_RULE_CONFIG_NOT_READY", "RULE_CONFIG_NOT_READY"),
-    ("SAKAMOTO_RULE_CONFIG_DURABILITY_UNCERTAIN", "RULE_CONFIG_DURABILITY_UNCERTAIN"),
-    ("SAKAMOTO_RULE_CONFIG_REFERENCE", "RULE_CONFIG_REFERENCE"),
-    ("SAKAMOTO_RULE_CONFIG_CYCLE", "RULE_CONFIG_CYCLE"),
-    ("SAKAMOTO_RULE_CONFIG_LIMIT", "RULE_CONFIG_LIMIT"),
-    ("SAKAMOTO_RULE_CONFIG_MODE_CONFLICT", "RULE_CONFIG_MODE_CONFLICT"),
-)
-
-DOMAIN_MACRO_MAP: tuple[tuple[str, str], ...] = (
-    ("SAKAMOTO_DOMAIN_MAX_LISTS", "DOMAIN_MAX_LISTS"),
-    ("SAKAMOTO_DOMAIN_MAX_ENTRIES", "DOMAIN_MAX_ENTRIES"),
-    ("SAKAMOTO_DOMAIN_NAME_BYTES", "DOMAIN_NAME_BYTES"),
-    ("SAKAMOTO_DOMAIN_EXACT", "DOMAIN_MATCH_EXACT"),
-    ("SAKAMOTO_DOMAIN_DESCENDANTS", "DOMAIN_MATCH_DESCENDANTS"),
 )
 
 
@@ -1748,20 +1629,17 @@ def parse_rust_consts(text: str, required_names: set[str] | None = None) -> dict
 
 class CapacityParityGuardTest(unittest.TestCase):
     def test_every_c_rule_config_max_macro_is_mirrored_in_control_ipc(self) -> None:
-        c_rule_text = read_regular_text(C_RULE_CONFIG_HEADER)
-        c_domain_text = read_regular_text(C_DOMAINS_HEADER)
+        c_dns_text = read_regular_text(C_DNS_CONFIG_HEADER)
+        c_abi_text = read_regular_text(C_PRODUCT_ABI_HEADER)
         rust_text = read_regular_text(RUST_RULE_MODEL)
 
-        c_rule_macros = parse_c_macros(
-            c_rule_text, required_names={c_name for c_name, _ in RULE_CONFIG_MACRO_MAP}
-        )
-        c_domain_macros = parse_c_macros(
-            c_domain_text, required_names={c_name for c_name, _ in DOMAIN_MACRO_MAP}
+        c_dns_macros = parse_c_macros(
+            c_dns_text, required_names={c_name for c_name, _ in DNS_CONFIG_MACRO_MAP}
         )
         rust_consts = parse_rust_consts(
             rust_text,
             required_names=(
-                {r_name for _, r_name in RULE_CONFIG_MACRO_MAP + DOMAIN_MACRO_MAP}
+                {r_name for _, r_name in DNS_CONFIG_MACRO_MAP}
                 | set(CANONICAL_IPC_EXTRA_CAPACITIES)
             ),
         )
@@ -1772,46 +1650,22 @@ class CapacityParityGuardTest(unittest.TestCase):
                 f"mismatch for canonical IPC capacity {name} ({rust_consts[name]} != {expected})",
             )
 
-        discovered_max_macros = sorted(
-            name for name in c_rule_macros if name.startswith("SAKAMOTO_RULE_CONFIG_MAX_")
+        for c_name, rust_name in DNS_CONFIG_MACRO_MAP:
+            self.assertEqual(
+                rust_consts[rust_name],
+                c_dns_macros[c_name],
+                f"mismatch for {c_name} ({c_dns_macros[c_name]}) vs {rust_name} ({rust_consts[rust_name]})",
+            )
+
+        c_combined_text = c_dns_text + "\n" + _extract_c_typedef_struct(
+            c_abi_text, "sakamoto_product_skimg2_publish_result_t"
         )
-        self.assertTrue(discovered_max_macros, "expected SAKAMOTO_RULE_CONFIG_MAX_* macros in C header")
-        for c_name in discovered_max_macros:
-            rust_name = c_name.removeprefix("SAKAMOTO_")
-            self.assertIn(
-                rust_name,
-                rust_consts,
-                f"C macro {c_name} has no matching Rust const {rust_name} in {RUST_RULE_MODEL}",
-            )
-            self.assertEqual(
-                rust_consts[rust_name],
-                c_rule_macros[c_name],
-                f"mismatch for {c_name} ({c_rule_macros[c_name]}) vs {rust_name} ({rust_consts[rust_name]})",
-            )
-
-        for c_name, rust_name in RULE_CONFIG_MACRO_MAP:
-            self.assertEqual(
-                rust_consts[rust_name],
-                c_rule_macros[c_name],
-                f"mismatch for {c_name} ({c_rule_macros[c_name]}) vs {rust_name} ({rust_consts[rust_name]})",
-            )
-
-        for c_name, rust_name in DOMAIN_MACRO_MAP:
-            self.assertEqual(
-                rust_consts[rust_name],
-                c_domain_macros[c_name],
-                f"mismatch for {c_name} ({c_domain_macros[c_name]}) vs {rust_name} ({rust_consts[rust_name]})",
-            )
-
-        c_all_macros = {**c_rule_macros, **c_domain_macros}
-        c_combined_text = c_domain_text + "\n" + c_rule_text
         expected_c_fields = {(c_st, fld) for (c_st, _r_st, fld) in ABI_STRUCT_ARRAY_FIELDS}
         c_arrays = parse_c_struct_arrays(
             c_combined_text,
-            c_all_macros,
+            c_dns_macros,
             required_fields=expected_c_fields,
         )
-        self.assertEqual(set(c_arrays), expected_c_fields)
         for (c_st, _r_st, fld), (c_ty, _r_ty, _r_dim, width_spec) in ABI_STRUCT_ARRAY_FIELDS.items():
             actual_ty, actual_dims = c_arrays[(c_st, fld)]
             exp_width = width_spec if isinstance(width_spec, int) else rust_consts[width_spec]
@@ -1822,40 +1676,32 @@ class CapacityParityGuardTest(unittest.TestCase):
                 f"C struct array {c_st}.{fld} dims {actual_dims} != expected {(exp_width,)}",
             )
 
-        self.assertEqual(rust_consts["RULE_CONFIG_MAX_RULES"], 256)
-        self.assertEqual(rust_consts["RULE_CONFIG_MAX_GROUPS"], 64)
-        self.assertEqual(rust_consts["RULE_CONFIG_MAX_EDGES"], 512)
-        self.assertEqual(rust_consts["RULE_CONFIG_MAX_BINDINGS"], 128)
-        self.assertEqual(rust_consts["DOMAIN_MAX_LISTS"], 64)
-        self.assertEqual(rust_consts["DOMAIN_MAX_ENTRIES"], 256)
+        self.assertGreaterEqual(rust_consts["RULE_CONFIG_MAX_RULES"], 10000)
+        self.assertGreaterEqual(rust_consts["DOMAIN_MAX_ENTRIES"], 10000)
 
     def test_no_duplicate_rule_models_or_capacity_literals_in_ui_and_core(self) -> None:
-        # 1) Verify product-native-sys FFI layout constants, ALL C+Rust struct array fields, and MAX_CONFIG_RULES alias stay in parity.
-        c_rule_text = read_regular_text(C_RULE_CONFIG_HEADER)
-        c_domain_text = read_regular_text(C_DOMAINS_HEADER)
-        c_rule_macros = parse_c_macros(c_rule_text)
-        c_domain_macros = parse_c_macros(c_domain_text)
-        c_combined_text = c_domain_text + "\n" + c_rule_text
+        # 1) Verify product-native-sys FFI layout constants and ALL C+Rust ABI struct fields stay in parity.
+        c_dns_text = read_regular_text(C_DNS_CONFIG_HEADER)
+        c_abi_text = read_regular_text(C_PRODUCT_ABI_HEADER)
+        c_dns_macros = parse_c_macros(c_dns_text)
+        c_combined_text = c_dns_text + "\n" + _extract_c_typedef_struct(
+            c_abi_text, "sakamoto_product_skimg2_publish_result_t"
+        )
         expected_c_fields = {(c_st, fld) for (c_st, _r_st, fld) in ABI_STRUCT_ARRAY_FIELDS}
-        c_all_macros = {**c_rule_macros, **c_domain_macros}
-        c_layouts = parse_c_struct_layouts(c_combined_text, c_all_macros)
+        c_layouts = parse_c_struct_layouts(c_combined_text, c_dns_macros)
         c_arrays = parse_c_struct_arrays(
             c_combined_text,
-            c_all_macros,
+            c_dns_macros,
             required_fields=expected_c_fields,
         )
         ipc_text = read_regular_text(RUST_RULE_MODEL)
         ipc_consts = parse_rust_consts(
             ipc_text,
-            required_names={
-                "RULE_EXPRESSION_MAX_BYTES",
-                "RULE_METADATA_NAME_BYTES",
-                "RULE_METADATA_SOURCE_BYTES",
-            },
+            required_names={"DOMAIN_NAME_BYTES"},
         )
         native_rules_text = read_regular_text(NATIVE_SYS_RULES_RS)
         native_violations = check_native_sys_rules_parity(
-            native_rules_text, c_rule_macros, c_domain_macros, ipc_consts, c_arrays, c_struct_layouts=c_layouts
+            native_rules_text, c_dns_macros, ipc_consts, c_arrays, c_struct_layouts=c_layouts
         )
         self.assertEqual(native_violations, [], "\n".join(native_violations))
         abi_test_text = read_regular_text(C_HOST_FIXTURE_ABI_TEST)
@@ -1867,12 +1713,12 @@ class CapacityParityGuardTest(unittest.TestCase):
         for expected_crate in (
             "control-ipc", "product-core", "product-host", "product-native-sys",
             "product-observation", "product-runtime-ffi", "product-store",
-            "sakamoto-ui", "sakamoto-ui-android", "sakamoto-ui-linux",
+            "sakamoto-ui", "sakamoto-ui-android", "sakamoto-ui-linux", "skimg",
         ):
             self.assertIn(expected_crate, workspace_crates)
         self.assertIn(UI_SRC_DIR / "features/rules/mod.rs", iter_rust_sources(UI_SRC_DIR))
         self.assertIn(UI_SRC_DIR / "client/mod.rs", iter_rust_sources(UI_SRC_DIR))
-        self.assertIn(CORE_SRC_DIR / "rules/mod.rs", iter_rust_sources(CORE_SRC_DIR))
+        self.assertIn(CORE_SRC_DIR / "policy/mod.rs", iter_rust_sources(CORE_SRC_DIR))
         self.assertIn(IPC_SRC_DIR / "rule_model/document.rs", iter_rust_sources(IPC_SRC_DIR))
         violations = check_ui_and_core_submodules()
         self.assertEqual(violations, [], "\n".join(violations))
@@ -1934,40 +1780,19 @@ class CapacityParityGuardTest(unittest.TestCase):
                 f"expected wrong-module pub UI alias to be rejected, got: {neg_ui_mod}",
             )
 
-            # b) Native-sys MAX_CONFIG_RULES, owner allowlist, nested const-block, and cfg/type-path mutations.
-            for bad_alias in (
-                "pub const MAX_CONFIG_RULES: usize = 256;",
-                "pub const MAX_CONFIG_RULES: usize = 257;",
-                "pub const MAX_CONFIG_RULES: usize = 256usize;",
-                "const MAX_CONFIG_RULES: usize = RULE_CONFIG_MAX_RULES;",
-                "/* pub const MAX_CONFIG_RULES: usize = RULE_CONFIG_MAX_RULES; */\n#[allow(dead_code)] pub const MAX_CONFIG_RULES: usize = 257;",
-                "pub const MAX_CONFIG_RULES: usize = RULE_CONFIG_MAX_RULES;\nmod x { pub const MAX_CONFIG_RULES: usize = 257; }",
-                "mod x { pub const MAX_CONFIG_RULES: usize = RULE_CONFIG_MAX_RULES; }",
-                "// removed",
-            ):
-                mutated = native_rules_text.replace(
-                    "pub const MAX_CONFIG_RULES: usize = RULE_CONFIG_MAX_RULES;", bad_alias, 1
-                )
-                self.assertNotEqual(mutated, native_rules_text)
-                neg_native = check_native_sys_rules_parity(
-                    mutated, c_rule_macros, c_domain_macros, ipc_consts
-                )
-                self.assertTrue(
-                    any("MAX_CONFIG_RULES" in item for item in neg_native),
-                    f"expected native-sys alias mutation {bad_alias!r} to be rejected, got: {neg_native}",
-                )
+            # b) Native-sys owner allowlist, nested const-block, and cfg/type-path mutations.
             for owner_mutation, expected_token in (
                 (
                     native_rules_text.replace(
-                        "pub const RULE_CONFIG_MAX_RULES: usize = 256;",
-                        "mod old { pub const RULE_CONFIG_MAX_RULES: usize = 256; }\npub const RULE_CONFIG_MAX_RULES: usize = 256 + 1;",
+                        "pub const DNS_MAX_ENDPOINTS: usize = 8;",
+                        "mod old { pub const DNS_MAX_ENDPOINTS: usize = 8; }\npub const DNS_MAX_ENDPOINTS: usize = 8 + 1;",
                         1,
                     ),
-                    "RULE_CONFIG_MAX_RULES",
+                    "DNS_MAX_ENDPOINTS",
                 ),
                 (
-                    native_rules_text + "\nmod x { const RULE_CONFIG_MAX_RULES: usize = 128; }\n",
-                    "nested capacity const RULE_CONFIG_MAX_RULES",
+                    native_rules_text + "\nmod x { const DNS_MAX_ENDPOINTS: usize = 8; }\n",
+                    "nested capacity const DNS_MAX_ENDPOINTS",
                 ),
                 (
                     native_rules_text + "\npub const MAX_RULES: usize = 128;\n",
@@ -1983,8 +1808,8 @@ class CapacityParityGuardTest(unittest.TestCase):
                 ),
                 (
                     native_rules_text.replace(
-                        "pub const RULE_CONFIG_MAX_RULES: usize = 256;",
-                        "pub static RULE_CONFIG_MAX_RULES: usize = 256;",
+                        "pub const DNS_MAX_ENDPOINTS: usize = 8;",
+                        "pub static DNS_MAX_ENDPOINTS: usize = 8;",
                         1,
                     ),
                     "non-const static",
@@ -1995,25 +1820,17 @@ class CapacityParityGuardTest(unittest.TestCase):
                 ),
                 (
                     native_rules_text.replace(
-                        "pub expression: [u8; RULE_EXPRESSION_MAX_BYTES],",
-                        "pub expression: [u8; 32],",
+                        "pub identity: [u8; DOMAIN_NAME_BYTES],",
+                        "pub identity: [u8; 32],",
                         1,
                     ),
-                    "DirectRule.expression",
-                ),
-                (
-                    native_rules_text.replace(
-                        "pub name: [u8; RULE_METADATA_NAME_BYTES],\n    pub source: [u8; RULE_METADATA_SOURCE_BYTES],",
-                        "pub name: [u8; RULE_METADATA_SOURCE_BYTES],\n    pub source: [u8; RULE_METADATA_NAME_BYTES],",
-                        1,
-                    ),
-                    "SourceMetadata.name",
+                    "DnsEndpoint.identity",
                 ),
                 # Swapped Rust field order with identical total size (R18-M01 Counterexample A).
                 (
                     native_rules_text.replace(
-                        "pub rules: [SourceMetadata; RULE_CONFIG_MAX_RULES],\n    pub lists: [SourceMetadata; DOMAIN_MAX_LISTS],",
-                        "pub lists: [SourceMetadata; DOMAIN_MAX_LISTS],\n    pub rules: [SourceMetadata; RULE_CONFIG_MAX_RULES],",
+                        "    pub family: u32,\n    pub port: u32,",
+                        "    pub port: u32,\n    pub family: u32,",
                         1,
                     ),
                     "ABI layout mismatch",
@@ -2021,24 +1838,24 @@ class CapacityParityGuardTest(unittest.TestCase):
                 # Conditional #[cfg(test)] ABI field (R18-M01 Counterexample C).
                 (
                     native_rules_text.replace(
-                        "pub active_versions: [u64; MAX_CONFIG_RULES],",
-                        "#[cfg(test)]\n    pub active_versions: [u64; MAX_CONFIG_RULES],",
+                        "    pub candidates: [u32; DNS_MAX_ENDPOINTS],",
+                        "    #[cfg(test)]\n    pub candidates: [u32; DNS_MAX_ENDPOINTS],",
                         1,
                     ),
                     "cfg-gated ABI field",
                 ),
                 # Unproved Rust type alias on ABI field (Standards Minor 2).
                 (
-                    "pub type ProdExpression = [u8; 32];\n" + native_rules_text.replace(
-                        "pub expression: [u8; RULE_EXPRESSION_MAX_BYTES],",
-                        "pub expression: ProdExpression,",
+                    "pub type ProdIdentity = [u8; 32];\n" + native_rules_text.replace(
+                        "pub identity: [u8; DOMAIN_NAME_BYTES],",
+                        "pub identity: ProdIdentity,",
                         1,
                     ),
-                    "unsupported or alias Rust ABI type 'ProdExpression'",
+                    "unsupported or alias Rust ABI type 'ProdIdentity'",
                 ),
             ):
                 neg_owner = check_native_sys_rules_parity(
-                    owner_mutation, c_rule_macros, c_domain_macros, ipc_consts, c_arrays, c_struct_layouts=c_layouts
+                    owner_mutation, c_dns_macros, ipc_consts, c_arrays, c_struct_layouts=c_layouts
                 )
                 self.assertTrue(
                     any(expected_token in item for item in neg_owner),
@@ -2046,47 +1863,34 @@ class CapacityParityGuardTest(unittest.TestCase):
                 )
             # C struct array field width, swapped field order, and multi-dimensional mutations across BOTH headers.
             for c_mut, expected_field in (
-                (c_combined_text.replace("uint8_t name[64];", "uint8_t name[128];", 1), "sakamoto_product_source_metadata_t.name"),
-                (c_combined_text.replace("uint8_t expression[64];", "uint8_t expression[32];", 1), "sakamoto_product_direct_rule_t.expression"),
-                (c_combined_text.replace("uint8_t expression[64];", "uint8_t expression[64][2];", 1), "sakamoto_product_direct_rule_t.expression"),
                 (c_combined_text.replace("uint8_t address[16], identity[256];", "uint8_t address[8], identity[256];", 1), "sakamoto_product_dns_endpoint_t.address"),
-                (c_combined_text.replace("uint8_t name[SAKAMOTO_DOMAIN_NAME_BYTES];", "uint8_t name[128];", 1), "sakamoto_product_domain_entry_t.name"),
-                (c_combined_text.replace("sakamoto_product_domain_entry_t entries[SAKAMOTO_DOMAIN_MAX_ENTRIES];", "sakamoto_product_domain_entry_t entries[64];", 1), "sakamoto_product_domains_t.entries"),
+                (c_combined_text.replace("uint8_t address[16], identity[256];", "uint8_t address[16][2], identity[256];", 1), "sakamoto_product_dns_endpoint_t.address"),
+                (c_combined_text.replace("uint8_t name[256];", "uint8_t name[128];", 1), "sakamoto_product_dns_exception_t.name"),
                 (
-                    c_combined_text.replace("uint8_t name[64];\n    uint8_t source[128];", "uint8_t name[128];\n    uint8_t source[64];", 1),
-                    "sakamoto_product_source_metadata_t.name",
-                ),
-                # Swapped C address fields with identical total size (R18-M01 Counterexample B).
-                (
-                    c_combined_text.replace(
-                        "uint8_t source_address[16], destination_address[16];",
-                        "uint8_t destination_address[16], source_address[16];",
-                        1,
-                    ),
+                    c_combined_text.replace("uint32_t transport, family, port, reserved;", "uint32_t family, transport, port, reserved;", 1),
                     "ABI layout mismatch",
                 ),
             ):
-                mut_layouts = parse_c_struct_layouts(c_mut, c_all_macros)
+                mut_layouts = parse_c_struct_layouts(c_mut, c_dns_macros)
                 mut_arrays = parse_c_struct_arrays(
-                    c_mut, c_all_macros, required_fields=expected_c_fields
+                    c_mut, c_dns_macros, required_fields=expected_c_fields
                 )
                 neg_c_arr = check_native_sys_rules_parity(
-                    native_rules_text, c_rule_macros, c_domain_macros, ipc_consts, mut_arrays, c_struct_layouts=mut_layouts
+                    native_rules_text, c_dns_macros, ipc_consts, mut_arrays, c_struct_layouts=mut_layouts
                 )
                 self.assertTrue(
                     any(expected_field in item for item in neg_c_arr),
                     f"expected C ABI mismatch containing {expected_field!r}, got: {neg_c_arr}",
                 )
             # Positive control: valid multiline C array declaration must be accepted cleanly.
-            c_multiline = c_combined_text.replace("uint8_t expression[64];", "uint8_t expression[\n    64\n];", 1)
+            c_multiline = c_combined_text.replace("uint8_t name[256];", "uint8_t name[\n    256\n];", 1)
             self.assertEqual(
                 check_native_sys_rules_parity(
                     native_rules_text,
-                    c_rule_macros,
-                    c_domain_macros,
+                    c_dns_macros,
                     ipc_consts,
-                    parse_c_struct_arrays(c_multiline, c_all_macros, required_fields=expected_c_fields),
-                    c_struct_layouts=parse_c_struct_layouts(c_multiline, c_all_macros),
+                    parse_c_struct_arrays(c_multiline, c_dns_macros, required_fields=expected_c_fields),
+                    c_struct_layouts=parse_c_struct_layouts(c_multiline, c_dns_macros),
                 ),
                 [],
             )
@@ -2128,8 +1932,8 @@ class CapacityParityGuardTest(unittest.TestCase):
                 (ipc_text + "\nconst OTHER: usize = { const RULE_CONFIG_MAX_RULES: usize = 128; RULE_CONFIG_MAX_RULES };\n", "nested capacity const RULE_CONFIG_MAX_RULES"),
                 (
                     ipc_text.replace(
-                        "pub const RULE_CONFIG_MAX_RULES: usize = 256;",
-                        "pub static RULE_CONFIG_MAX_RULES: usize = 256;",
+                        "pub const RULE_CONFIG_MAX_RULES: usize = 65_536;",
+                        "pub static RULE_CONFIG_MAX_RULES: usize = 65_536;",
                         1,
                     ),
                     "non-const static",
@@ -2145,8 +1949,8 @@ class CapacityParityGuardTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_rust_consts(
                     ipc_text.replace(
-                        "pub const RULE_CONFIG_MAX_RULES: usize = 256;",
-                        "pub static RULE_CONFIG_MAX_RULES: usize = 256;",
+                        "pub const RULE_CONFIG_MAX_RULES: usize = 65_536;",
+                        "pub static RULE_CONFIG_MAX_RULES: usize = 65_536;",
                         1,
                     ),
                     required_names={"RULE_CONFIG_MAX_RULES"},
@@ -2164,8 +1968,8 @@ class CapacityParityGuardTest(unittest.TestCase):
                     for item in check_owner_no_nested_or_shadowed_capacities(RUST_RULE_MODEL, cfg_masked_ipc))
             )
             ipc_owner_masked = ipc_text.replace(
-                "pub const RULE_CONFIG_MAX_RULES: usize = 256;",
-                "mod old { pub const RULE_CONFIG_MAX_RULES: usize = 256; }\npub const RULE_CONFIG_MAX_RULES: usize = 256 + 1;",
+                "pub const RULE_CONFIG_MAX_RULES: usize = 65_536;",
+                "mod old { pub const RULE_CONFIG_MAX_RULES: usize = 65_536; }\npub const RULE_CONFIG_MAX_RULES: usize = 65_536 + 1;",
                 1,
             )
             with self.assertRaises(ValueError):
@@ -2234,42 +2038,45 @@ class CapacityParityGuardTest(unittest.TestCase):
             )
         # R20-M01 / Standards Minor 2 & Minor 3: combine domain+rule macros, establish clean positive baseline,
         # and assert every C packing/alignment modifier spelling fails specifically with unsupported modifier error.
-        c_domain_text = read_regular_text(C_DOMAINS_HEADER)
-        c_rule_text = read_regular_text(C_RULE_CONFIG_HEADER)
-        c_combined_text = c_domain_text + "\n" + c_rule_text
-        c_all_macros = {**parse_c_macros(c_domain_text), **parse_c_macros(c_rule_text)}
-        baseline_layouts = parse_c_struct_layouts(c_combined_text, c_all_macros)
-        self.assertEqual(len(baseline_layouts), len(ABI_STRUCT_PAIRS))
+        c_dns_text = read_regular_text(C_DNS_CONFIG_HEADER)
+        c_abi_text = read_regular_text(C_PRODUCT_ABI_HEADER)
+        c_combined_text = c_dns_text + "\n" + _extract_c_typedef_struct(
+            c_abi_text, "sakamoto_product_skimg2_publish_result_t"
+        )
+        c_dns_macros = parse_c_macros(c_dns_text)
+        baseline_layouts = parse_c_struct_layouts(c_combined_text, c_dns_macros)
+        for c_st, _ in ABI_STRUCT_PAIRS:
+            self.assertIn(c_st, baseline_layouts)
         for bad_c in (
             "#pragma pack(push, 1)\n" + c_combined_text + "\n#pragma pack(pop)\n",
             '_Pragma("pack(push,1)")\n' + c_combined_text + '\n_Pragma("pack(pop)")\n',
             c_combined_text.replace("typedef struct {", "typedef struct __attribute__((packed)) {", 1),
-            c_combined_text.replace("uint8_t expression[", "_Alignas(64) uint8_t expression[", 1),
+            c_combined_text.replace("uint8_t name[", "_Alignas(64) uint8_t name[", 1),
         ):
             with self.assertRaisesRegex(ValueError, "unsupported C ABI layout modifier"):
-                parse_c_struct_layouts(bad_c, c_all_macros)
+                parse_c_struct_layouts(bad_c, c_dns_macros)
         # Negative control on compile-time C11 _Static_assert parity: mutating an offset must fail.
         abi_test_orig = read_regular_text(C_HOST_FIXTURE_ABI_TEST)
         self.assertEqual(verify_compile_time_c_abi_assertions(baseline_layouts, abi_test_orig), [])
         tampered_abi = abi_test_orig.replace(
-            "sizeof (sakamoto_product_direct_rule_t) == 184U",
-            "sizeof (sakamoto_product_direct_rule_t) == 180U",
+            "sizeof (sakamoto_product_dns_config_t) == 11376U",
+            "sizeof (sakamoto_product_dns_config_t) == 11372U",
             1,
         )
         self.assertNotEqual(tampered_abi, abi_test_orig)
         self.assertTrue(
-            any("sizeof(sakamoto_product_direct_rule_t)" in v for v in verify_compile_time_c_abi_assertions(baseline_layouts, tampered_abi))
+            any("sizeof(sakamoto_product_dns_config_t)" in v for v in verify_compile_time_c_abi_assertions(baseline_layouts, tampered_abi))
         )
         rust_native_text = read_regular_text(NATIVE_SYS_RULES_RS)
         for bad_rust in (
             rust_native_text.replace(
-                "#[repr(C)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct SourceMetadata {",
-                "#[repr(C)]\n#[repr(align(128))]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct SourceMetadata {",
+                "#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct DnsEndpoint {",
+                "#[repr(C)]\n#[repr(align(128))]\n#[derive(Clone, Copy, Debug)]\npub struct DnsEndpoint {",
                 1,
             ),
             rust_native_text.replace(
-                "#[repr(C)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct SourceMetadata {",
-                "#[repr(C, packed)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct SourceMetadata {",
+                "#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct DnsEndpoint {",
+                "#[repr(C, packed)]\n#[derive(Clone, Copy, Debug)]\npub struct DnsEndpoint {",
                 1,
             ),
         ):

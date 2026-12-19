@@ -60,23 +60,32 @@ def anonymous_enum(source, member):
 
 
 snapshot_functions = (
-    "".join(function(GRAPH, name, "static inline void") for name in (
-        "product_policy_snapshot_acquire_slot",
+    function(GRAPH, "product_skimg2_main_slot", "static inline u32")
+    + function(GRAPH, "product_skimg2_pin_slot", "static inline const product_skimg2_handle_t *")
+    + function(GRAPH, "product_skimg2_unpin_slot", "static inline void")
+    + function(GRAPH, "product_dns_bank_readers_total", "static u32")
+    + "".join(function(GRAPH, name, "static inline void") for name in (
+        "product_policy_snapshot_acquire_dns_slot",
+        "product_policy_snapshot_acquire_dns_only",
         "product_policy_snapshot_acquire_worker",
-        "product_policy_snapshot_release_worker"))
-    + "".join(function(GRAPH, name, "static void") for name in (
+        "product_policy_snapshot_acquire_for_owner",
         "product_policy_snapshot_acquire",
+        "product_policy_snapshot_release_worker",
         "product_policy_snapshot_release"))
 )
 publisher = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_policy_writer_lock", "static void"),
     ("product_packet_graph_policy_writer_unlock", "static void"),
-    ("product_packet_graph_publish_rule_snapshot", "product_packet_result_t")))
-fixture_cli = function(FIXTURES, "product_packet_graph_policy_fixture_cli", "static clib_error_t *")
-projection = "".join(function(GRAPH, name, result) for name, result in (
-    ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
-    ("product_packet_graph_skimg2_dns_response_evaluate", "static product_l4_policy_status_t"),
-    ("product_packet_graph_l4_view_evaluate", "static product_l4_policy_status_t")))
+    ("product_packet_graph_publish_dns_config", "product_packet_result_t")))
+projection = (
+    function(GRAPH, "product_skimg2_access_to_policy_action", "static inline u8")
+    + "".join(function(GRAPH, name, result) for name, result in (
+        ("product_packet_graph_sub_skimg2_shadows", "static inline void"),
+        ("product_packet_graph_skimg2_evaluate_raw", "static product_l4_policy_status_t"),
+        ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
+        ("product_packet_graph_skimg2_dns_response_evaluate", "static product_l4_policy_status_t"),
+        ("product_packet_graph_l4_view_evaluate", "static product_l4_policy_status_t")))
+)
 recorders = (
     MATCH_EVIDENCE.replace('#include "product_match_evidence.h"',
                            '#include "core/graph/product_match_evidence.h"')
@@ -141,7 +150,7 @@ completion = "".join(function(ADAPTER, name, result) for name, result in (
 # graph storage is irrelevant to these seams and is not synthesized as a model.
 main_type = typedef(GRAPH, "product_packet_graph_main_t")
 plain_main = re.sub(r'/\*.*?\*/', '', main_type, flags=re.S)
-required = sorted(set(re.findall(r'graph->(\w+)', snapshot_functions + publisher + projection + recorders + stage + scope_helpers + owner + node + fixture_cli)))
+required = sorted(set(re.findall(r'graph->(\w+)', snapshot_functions + publisher + projection + recorders + stage + scope_helpers + owner + node)))
 members = []
 for member in required:
     match = re.search(r'(?m)^\s*([^\n;]*\b' + re.escape(member) + r'\b[^\n;]*;)', plain_main)
@@ -225,7 +234,7 @@ private_types = (
     "(PRODUCT_PLATFORM_UID_KNOWN | PRODUCT_PLATFORM_CONTEXT_KNOWN "
     "| PRODUCT_PLATFORM_IFINDEX_KNOWN)\n"
     + "".join(typedef(GRAPH, name) for name in (
-        "product_packet_graph_l4_policy_bank_t", "product_policy_frame_telemetry_t",
+        "product_packet_graph_dns_bank_t", "product_policy_frame_telemetry_t",
         "product_policy_snapshot_t", "product_skimg2_packet_scopes_t",
         "product_flow_scope_slot_t", "product_skimg2_dir_plan_t",
         "product_flow_skimg2_plan_t", "product_policy_worker_t",
@@ -345,7 +354,7 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t
  (void)vm;(void)index;(void)snapshot;(void)flow;
  if(lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
     lease->platform.direction==PRODUCT_PACKET_DIRECTION_OUTPUT && lease->facts.protocol==6 && lease->facts.destination_port==53) {
-   assert(!snapshot->bank->dns.enabled && !(lease->platform.reserved&PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE));
+   assert(!snapshot->dns_bank->dns.enabled && !(lease->platform.reserved&PRODUCT_PLATFORM_ADMISSION_DNS_REPLACEMENT_ACTIVE));
    assert(!flow->entry || !flow->entry->root_dns_tcp_taken);
  }
  return 0;
@@ -354,7 +363,7 @@ static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t 
  const product_policy_snapshot_t *snapshot,const product_flow_entry_observation_t *flow) {
  (void)vm;(void)index;(void)lease;(void)flow;
  /* The extracted policy/completion operations explicitly keep replacement OFF. */
- assert(snapshot->bank && !snapshot->bank->dns.enabled);
+ assert(snapshot->dns_bank && !snapshot->dns_bank->dns.enabled);
  return 0;
 }
 static u32 product_handoff_credit_release(product_packet_graph_main_t *g, u16 owner, u32 count) {
@@ -363,20 +372,12 @@ static u32 product_handoff_credit_release(product_packet_graph_main_t *g, u16 ow
   return 0;
 }
 static product_packet_batch_stats_t product_packet_batch_stats[PRODUCT_GRAPH_WORKERS + 1];
-static char retired_domain_marker;
-static atomic_uint retired_destroyed, wait_seen, writer_done, wait_enabled;
+static atomic_uint wait_seen, writer_done, wait_enabled;
 static atomic_uint delayed_claim, claim_seen, claim_resume;
 static u32 retired_bank;
-void product_domains_destroy(product_domains_t *domains) {
-  if (domains == (product_domains_t *)&retired_domain_marker)
-    atomic_fetch_add(&retired_destroyed, 1);
-}
-uint64_t product_domains_match(const product_domains_t *domains, const uint8_t *name, size_t length) {
-  (void)domains; (void)name; (void)length; return 0;
-}
 static u32 tracked_load(const u32 *p, int order) {
   u32 value = __atomic_load_n(p, order);
-  if (atomic_load(&wait_enabled) && p == &product_packet_graph_main.l4_policy_bank_readers[retired_bank])
+  if (atomic_load(&wait_enabled) && p == &product_packet_graph_main.dns_bank_readers[retired_bank])
     atomic_store(&wait_seen, 1);
   return value;
 }
@@ -400,7 +401,7 @@ static unsigned tcp_fixture_mode;
 static unsigned dns_prepare_test_mode;
 static int root_dns_intercept(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot,const product_flow_entry_observation_t *flow) {
-  (void)vm;(void)index;(void)flow;assert(!snapshot->bank->dns.enabled);
+  (void)vm;(void)index;(void)flow;assert(!snapshot->dns_bank->dns.enabled);
   if (!dns_prepare_test_mode)
     assert(lease->facts.protocol!=17 || lease->facts.destination_port!=53);
   return 0;
@@ -458,10 +459,11 @@ product_dns_correlation_t product_dns_remember(product_dns_owner_t *owner,
   dns_remember_calls++;
   return PRODUCT_DNS_CORRELATED;
 }
-product_l4_policy_status_t product_dns_response_match(const product_l4_policy_view_t *view,
+product_l4_policy_status_t product_dns_response_match(
+  const void *policy_ctx,product_dns_policy_eval_fn eval,
   const product_l4_policy_packet_t *packet,const product_dns_response_t *response,
   product_l4_policy_position_t position,product_l4_policy_match_result_t *result) {
-  (void)view;(void)packet;(void)response;(void)position;(void)result;assert(0);return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
+  (void)policy_ctx;(void)eval;(void)packet;(void)response;(void)position;(void)result;assert(0);return PRODUCT_L4_POLICY_STATUS_INVALID_ARGUMENT;
 }
 static void product_packet_graph_dns_record(vlib_main_t *vm,const product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot,const product_dns_query_t *query,
@@ -503,16 +505,12 @@ static int native_send_success = 1;
 static u32 native_send_calls, native_verdict;
 static __thread int product_root_nfqueue_last_errno;
 static __thread ssize_t product_root_nfqueue_last_send_result;
-static product_l4_policy_rule_t source_rule(u8 action) {
-  return (product_l4_policy_rule_t){.uid=17,.rule_id=91,.reason_id=191,.action=action,
-    .network_context_id=UINT32_MAX,.ifindex=UINT32_MAX,
-    .source_port_last=65535,.destination_port_last=65535};
-}
-static void publish_revision(u64 revision) {
-  product_l4_policy_rule_t rule=source_rule(PRODUCT_L4_POLICY_ACTION_ALLOW);
-  product_packet_graph_rule_snapshot_t snapshot={.generation=7,.revision=revision,
-    .snapshot_hash=revision+100,.l4_rule_count=1,.l4_rules=&rule};
-  assert(product_packet_graph_publish_rule_snapshot(&snapshot)==PRODUCT_PACKET_OK);
+static void publish_dns_revision(u64 revision) {
+  sakamoto_product_dns_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  u64 active_rev = 0;
+  assert(product_packet_graph_publish_dns_config(7, revision, &cfg, &active_rev) == PRODUCT_PACKET_OK);
+  assert(active_rev == revision);
 }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 static product_packet_batch_stats_t *product_packet_batch_counters(vlib_main_t *vm) {
@@ -612,9 +610,12 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
     out->tracker.facts.direction=controlled_flow_dir;
   }
   if (injected_bypass) lease->processing_bypass_reason=PRODUCT_PACKET_BYPASS_FLOW_CAPACITY;
-  if (publish_inside_node && (index==0 || index==PRODUCT_POLICY_BATCH_SIZE)) publish_revision(index?3:2);
+  if (publish_inside_node && (index==0 || index==PRODUCT_POLICY_BATCH_SIZE)) publish_dns_revision(index?3:2);
 }
 static product_dns_tcp_deferred_scratch_t test_dns_scratch;
+static product_l4_policy_status_t product_packet_graph_l4_view_evaluate(
+  product_packet_graph_main_t *,const product_packet_lease_t *,
+  const product_policy_snapshot_t *,product_l4_policy_match_result_t *);
 static void product_packet_graph_dns_tcp_prepare(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot,product_dns_tcp_graph_t *context) {
   memset(context,0,sizeof(*context));
@@ -662,9 +663,9 @@ static void product_packet_graph_dns_tcp_prepare(vlib_main_t *vm,u32 index,produ
     context->deferred_oom=1;
     return;
   }
-  product_l4_policy_packet_t packet;product_packet_graph_l4_packet_projection(lease,&packet);
-  packet.ct_state=PRODUCT_CT_ESTABLISHED;packet.ct_state_known=1;
-  context->status=product_l4_policy_match_position(&snapshot->bank->view,&packet,0,&context->match);
+  product_policy_snapshot_t post_snap = *snapshot;
+  post_snap.ct = context->flow.tracker.facts;
+  context->status=product_packet_graph_l4_view_evaluate(&product_packet_graph_main,lease,&post_snap,&context->match);
   context->complete=1;
 }
 void product_dns_tcp_bind(product_dns_tcp_owner_t *owner,product_dns_owner_t *requests,
@@ -734,7 +735,8 @@ void product_observation_observed(vlib_main_t *vm,const product_flow_entry_t *en
   const product_observation_attribution_t *context) {
   (void)vm;
   assert(((flow_interface_mode==1 && slot==3) || (flow_interface_mode==4 && slot==controlled_slot))
-         && entry==&controlled_entry && entry->linked != 0 && context->valid);
+         && entry==&controlled_entry && entry->linked != 0
+         && context->valid == (context->policy_revision != 0));
   assert(context->policy_generation==entry->policy_generation && context->policy_revision==entry->policy_revision);
   ++obs_observed_calls;
   last_obs_declared = context->declared_action;
@@ -840,89 +842,195 @@ static void vlib_cli_output(vlib_main_t *vm, const char *format, const u8 *fixtu
                          EVIDENCE, re.MULTILINE)) + "\n"
 
 suffix = r'''
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static uint32_t pb_crc32c(const uint8_t *d, size_t n) {
+  uint32_t c = UINT32_MAX;
+  for (size_t i = 0; i < n; ++i) {
+    c ^= d[i];
+    for (unsigned b = 0; b < 8; ++b)
+      c = (c >> 1) ^ ((c & 1u) ? 0x82f63b78u : 0u);
+  }
+  return ~c;
+}
+static product_skimg2_handle_t *pb_build_rule_img(
+  u64 gen, u64 rev, u32 uid, u8 proto, u16 dport, u8 ct_state, u8 action,
+  u8 mode, int empty_rules) {
+  uint8_t pred[32];
+  memset(pred, 0, sizeof(pred));
+  uint32_t ppos = 0;
+  uint32_t nterms = (proto ? 1U : 0U) + (dport ? 1U : 0U) + (ct_state ? 1U : 0U);
+  if (nterms == 0) {
+    pred[ppos++] = SKIMG2_OP_TRUE;
+  } else {
+    if (nterms > 1) {
+      pred[ppos++] = SKIMG2_OP_AND;
+      pred[ppos++] = (uint8_t)nterms;
+    }
+    if (proto) {
+      pred[ppos++] = SKIMG2_OP_PROTOCOL;
+      pred[ppos++] = proto;
+    }
+    if (dport) {
+      pred[ppos++] = SKIMG2_OP_DST_PORT_RANGE;
+      memcpy(pred + ppos, &dport, 2); ppos += 2;
+      memcpy(pred + ppos, &dport, 2); ppos += 2;
+    }
+    if (ct_state) {
+      pred[ppos++] = SKIMG2_OP_CT_STATE;
+      pred[ppos++] = ct_state;
+    }
+  }
+  uint32_t pred_pad = (ppos + 7U) & ~7U;
+  uint32_t has_rules = empty_rules ? 0U : 1U;
+  uint32_t nsec = has_rules ? 5U : 1U;
+  const uint32_t hdr_sz = 64, dir_sz = nsec * 32U;
+  uint32_t off = hdr_sz + dir_sz;
+  uint32_t off_bind = off; if (has_rules) off += 24;
+  uint32_t off_rref = off; if (has_rules) off += 8;
+  uint32_t off_rule = off; if (has_rules) off += 40;
+  uint32_t off_act  = off; off += 48;
+  uint32_t off_pred = off; if (has_rules) off += pred_pad;
+
+  uint8_t *b = calloc(1, off); assert(b != NULL);
+  skimg2_header_t h; memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION;
+  h.section_count = (uint16_t)nsec;
+  h.generation = gen;
+  h.revision = rev;
+  h.total_bytes = off;
+  h.default_action_idx = 1; /* ALLOW */
+  h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+
+  skimg_section_desc_t d[5];
+  if (has_rules) {
+    d[0] = (skimg_section_desc_t){ SKIMG2_SEC_BIND,       0, off_bind, 24, 1, 24 };
+    d[1] = (skimg_section_desc_t){ SKIMG2_SEC_RULE_REF,   0, off_rref,  4, 1,  4 };
+    d[2] = (skimg_section_desc_t){ SKIMG2_SEC_RULE,       0, off_rule, 40, 1, 40 };
+    d[3] = (skimg_section_desc_t){ SKIMG2_SEC_ACTION,     0, off_act,  48, 2, 24 };
+    d[4] = (skimg_section_desc_t){ SKIMG2_SEC_PRED_BYTES, 0, off_pred, ppos, ppos, 1 };
+  } else {
+    d[0] = (skimg_section_desc_t){ SKIMG2_SEC_ACTION,     0, off_act,  48, 2, 24 };
+  }
+  memcpy(b + hdr_sz, d, nsec * sizeof(skimg_section_desc_t));
+
+  if (has_rules) {
+    skimg2_bind_t bind = {
+      uid == UINT32_MAX ? SKIMG2_SUBJECT_ANY : SKIMG2_SUBJECT_UID,
+      0, uid == UINT32_MAX ? 0 : uid, 0, 1
+    };
+    memcpy(b + off_bind, &bind, sizeof(bind));
+    uint32_t rref = 0;
+    memcpy(b + off_rref, &rref, 4);
+    skimg2_rule_t rule; memset(&rule, 0, sizeof(rule));
+    rule.rule_id = 91; rule.winner_rank = 0;
+    rule.action_idx = (action == PRODUCT_L4_POLICY_ACTION_DROP) ? 0 : 1;
+    rule.pred_off = 0; rule.pred_len = ppos;
+    rule.position = ct_state ? SKIMG2_POS_POST : SKIMG2_POS_PRE;
+    rule.mode = mode; rule.reason_id = 191;
+    memcpy(b + off_rule, &rule, sizeof(rule));
+    memcpy(b + off_pred, pred, ppos);
+  }
+  skimg2_action_t acts[2]; memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = SKIMG2_ACCESS_ALLOW;
+  memcpy(b + off_act, acts, sizeof(acts));
+
+  uint32_t pcrc = pb_crc32c(b + 64, off - 64);
+  memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = pb_crc32c(b, 64);
+  memcpy(b + 44, &hcrc, 4);
+
+  char tmpl[] = "/tmp/skimg2-pb-rule-XXXXXX";
+  int fd = mkstemp(tmpl); assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd);
+  free(b);
+  product_skimg2_handle_t *out = NULL; product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &out, &err) == 1 && out != NULL);
+  unlink(tmpl);
+  return out;
+}
+static u64 pb_active_hash;
+static void pb_publish_rule_img(
+  u64 gen, u64 rev, u32 uid, u8 proto, u16 dport, u8 ct_state, u8 action,
+  u8 mode, int empty_rules) {
+  product_packet_graph_main_t *g = &product_packet_graph_main;
+  if (!g->skimg2_slot.worker_count)
+    product_skimg2_slot_init(&g->skimg2_slot, PRODUCT_GRAPH_WORKERS + 1);
+  product_skimg2_handle_t *h = pb_build_rule_img(gen, rev, uid, proto, dport, ct_state, action, mode, empty_rules);
+  assert(product_skimg2_slot_publish(&g->skimg2_slot, h) == PRODUCT_SKIMG_OK);
+  pb_active_hash = product_skimg2_snapshot_hash(h);
+  __atomic_fetch_add(&g->policy_publish_sequence, 2, __ATOMIC_SEQ_CST);
+}
 static void reset_graph(void) {
   product_packet_graph_main_t *g=&product_packet_graph_main;
+  (void)product_dns_bank_readers_total;
+  if (g->skimg2_slot.worker_count) product_skimg2_slot_destroy(&g->skimg2_slot);
   memset(g,0,sizeof(*g)); memset(product_packet_batch_stats,0,sizeof(product_packet_batch_stats));
-  g->generation=7; g->flow_pools_initialized=1;
-  product_l4_policy_rule_t rule=source_rule(PRODUCT_L4_POLICY_ACTION_ALLOW);
-  assert(product_l4_policy_compile(&g->l4_policy_banks[0].view,&rule,1)==0);
-  g->l4_policy_banks[0].generation=7;g->l4_policy_banks[0].revision=1;g->l4_policy_banks[0].snapshot_hash=101;
+  g->generation=7;
+  g->dns_banks[0].generation=7; g->dns_banks[0].dns_revision=1;
+  pb_active_hash = 0;
   atomic_store(&wait_enabled,0); atomic_store(&wait_seen,0); atomic_store(&writer_done,0);
   atomic_store(&delayed_claim,0); atomic_store(&claim_seen,0); atomic_store(&claim_resume,0);
-  atomic_store(&retired_destroyed,0); policy_calls=enqueued=freed=fragment_calls=publish_inside_node=injected_bypass=0;
+  policy_calls=enqueued=freed=fragment_calls=publish_inside_node=injected_bypass=0;
   flow_interface_mode=flow_observe_calls=decision_submissions=tcp_fixture_mode=0;
   memset(&controlled_entry,0,sizeof(controlled_entry));memset(&submitted_identity,0,sizeof(submitted_identity));
   submitted_winner=submitted_reason=submitted_decision=0;
 }
-static void clear_replaces_l4_matrix(void) {
-  reset_graph();
-  product_packet_graph_main.enabled=1;
-  vlib_main_t vm={0};
-  unformat_input_t input="l4-matrix";
-  product_policy_snapshot_t snapshot;
-  assert(product_packet_graph_policy_fixture_cli(&vm,&input,NULL)==NULL);
-  product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
-  u64 matrix_revision=snapshot.identity.revision;
-  assert(matrix_revision==19205 && snapshot.bank->view.rule_count==5);
-  product_policy_snapshot_release(&product_packet_graph_main,&snapshot);
-
-  input="clear";
-  assert(product_packet_graph_policy_fixture_cli(&vm,&input,NULL)==NULL);
-  product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
-  assert(snapshot.identity.revision>matrix_revision && snapshot.bank->view.rule_count==0);
-  product_policy_snapshot_release(&product_packet_graph_main,&snapshot);
-  puts("PASS Host l4-matrix -> clear: newer snapshot, zero active rules");
-}
-static void *writer(void *unused) { (void)unused; publish_revision(3); atomic_store(&writer_done,1); return NULL; }
-static void *reader(void *argument) { product_policy_snapshot_acquire(&product_packet_graph_main,argument); return NULL; }
+static void *writer(void *unused) { (void)unused; publish_dns_revision(3); atomic_store(&writer_done,1); return NULL; }
+static void *reader(void *argument) { product_policy_snapshot_acquire_dns_only(&product_packet_graph_main,argument); return NULL; }
 static void reader_protection(void) {
   reset_graph(); product_packet_graph_main_t *g=&product_packet_graph_main;
   product_policy_snapshot_t held, current;
-  g->l4_policy_banks[0].domains=(product_domains_t *)&retired_domain_marker;
-  product_policy_snapshot_acquire(g,&held); retired_bank=held.bank_index;
-  publish_revision(2); atomic_store(&wait_enabled,1);
+  product_policy_snapshot_acquire_dns_only(g,&held); retired_bank=held.dns_bank_index;
+  publish_dns_revision(2); atomic_store(&wait_enabled,1);
   pthread_t thread; assert(!pthread_create(&thread,NULL,writer,NULL));
   while(!atomic_load(&wait_seen)) { assert(!atomic_load(&writer_done)); sched_yield(); }
-  assert(!atomic_load(&writer_done) && !atomic_load(&retired_destroyed));
-  assert(held.bank->revision==1 && held.identity.revision==1 && g->l4_policy_bank_readers[retired_bank]==1);
-  product_policy_snapshot_acquire(g,&current);
-  assert(current.identity.revision==2); product_policy_snapshot_release(g,&current);
+  assert(!atomic_load(&writer_done));
+  assert(held.dns_bank->dns_revision==1 && g->dns_bank_readers[retired_bank]==1);
+  product_policy_snapshot_acquire_dns_only(g,&current);
+  assert(current.dns_bank->dns_revision==2); product_policy_snapshot_release(g,&current);
   product_policy_snapshot_release(g,&held); assert(!pthread_join(thread,NULL));
-  assert(atomic_load(&writer_done) && atomic_load(&retired_destroyed)==1);
-  product_policy_snapshot_acquire(g,&current);
-  assert(current.identity.revision==3 && current.bank->revision==3);
+  assert(atomic_load(&writer_done));
+  product_policy_snapshot_acquire_dns_only(g,&current);
+  assert(current.dns_bank->dns_revision==3);
   product_policy_snapshot_release(g,&current);
-  assert(!g->l4_policy_bank_readers[0] && !g->l4_policy_bank_readers[1] && !g->policy_writer_lock);
+  assert(!g->dns_bank_readers[0] && !g->dns_bank_readers[1] && !g->policy_writer_lock);
 
   /* The actual SC validation must reject a claim delayed across two switches,
    * even when the bank index returns to the same value. */
   reset_graph(); atomic_store(&delayed_claim,1);
   assert(!pthread_create(&thread,NULL,reader,&current));
   while(!atomic_load(&claim_seen)) sched_yield();
-  publish_revision(2); publish_revision(3); atomic_store(&claim_resume,1);
+  publish_dns_revision(2); publish_dns_revision(3); atomic_store(&claim_resume,1);
   assert(!pthread_join(thread,NULL));
-  assert(current.identity.revision==3 && current.sequence==4 && current.bank_index==0);
+  assert(current.dns_bank->dns_revision==3 && current.dns_bank_index==0);
   product_policy_snapshot_release(g,&current);
-  assert(!g->l4_policy_bank_readers[0] && !g->l4_policy_bank_readers[1]);
+  assert(!g->dns_bank_readers[0] && !g->dns_bank_readers[1]);
 
   /* Per-worker cacheline reader slot drain protection (Cut 6c INFO-1). */
   reset_graph();
-  g->l4_policy_banks[0].domains=(product_domains_t *)&retired_domain_marker;
-  product_policy_snapshot_acquire_worker(g,0,&held); retired_bank=held.bank_index;
-  assert(g->policy_workers[0].l4_bank_readers[retired_bank]==1 && g->l4_policy_bank_readers[retired_bank]==0);
-  publish_revision(2); atomic_store(&wait_enabled,1);
+  product_policy_snapshot_acquire_worker(g,0,&held); retired_bank=held.dns_bank_index;
+  assert(g->policy_workers[0].dns_bank_readers[retired_bank]==1 && g->dns_bank_readers[retired_bank]==0);
+  publish_dns_revision(2); atomic_store(&wait_enabled,1);
   assert(!pthread_create(&thread,NULL,writer,NULL));
   while(!atomic_load(&wait_seen)) { assert(!atomic_load(&writer_done)); sched_yield(); }
-  assert(!atomic_load(&writer_done) && !atomic_load(&retired_destroyed));
+  assert(!atomic_load(&writer_done));
   product_policy_snapshot_release_worker(g,0,&held);
   assert(!pthread_join(thread,NULL));
-  assert(atomic_load(&writer_done) && atomic_load(&retired_destroyed)==1);
-  assert(!g->policy_workers[0].l4_bank_readers[0] && !g->policy_workers[0].l4_bank_readers[1]
-         && !g->l4_policy_bank_readers[0] && !g->l4_policy_bank_readers[1]);
+  assert(atomic_load(&writer_done));
+  assert(!g->policy_workers[0].dns_bank_readers[0] && !g->policy_workers[0].dns_bank_readers[1]
+         && !g->dns_bank_readers[0] && !g->dns_bank_readers[1]);
 }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
 static void bounded_node(void) {
   reset_graph(); assert(PRODUCT_POLICY_BATCH_SIZE==16);
+  pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
   vlib_main_t vm={.thread_index=1};vlib_node_runtime_t node_runtime={0};vlib_frame_t frame={.n_vectors=33};
   for(u32 i=0;i<frame.n_vectors;++i) {
     frame.vectors[i]=i; buffers[i].index=i;
@@ -935,17 +1043,18 @@ static void bounded_node(void) {
   assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
   for(u32 i=0;i<33;++i) {
     assert(enqueued_indices[i]==i);
-    assert(revisions[i]==1+i/16 && (metadata_storage[i].reserved_bits & 1U));
+    assert(revisions[i]==1 && (metadata_storage[i].reserved_bits & 1U));
   }
   assert(product_packet_batch_stats[1].policy_claims==3);
   assert(product_packet_graph_main.policy_workers[0].acquired==33);
   assert(product_packet_graph_main.policy_workers[0].released==33);
-  assert(!product_packet_graph_main.l4_policy_bank_readers[0] && !product_packet_graph_main.l4_policy_bank_readers[1]);
+  assert(!product_packet_graph_main.dns_bank_readers[0] && !product_packet_graph_main.dns_bank_readers[1]);
   frame.n_vectors=0; assert(product_packet_policy_node(&vm,&node_runtime,&frame)==0);
   assert(product_packet_batch_stats[1].policy_claims==3 && expiry_frame_begins==1 && expiry_frame_ends==1
          && obs_frame_begins==1 && obs_frame_ends==1 && enqueue_calls==1);
   /* Mixed live + stale frame must preserve FIFO order of surviving indices. */
-  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
+  reset_graph(); pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
+  enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
   frame.n_vectors=6;
   for(u32 i=0;i<6;++i) {
     frame.vectors[i]=100+i; buffers[100+i].index=100+i;
@@ -956,10 +1065,9 @@ static void bounded_node(void) {
   assert(freed==3 && policy_calls==3 && enqueued==3 && enqueue_calls==1);
   assert(enqueued_indices[0]==100 && enqueued_indices[1]==102 && enqueued_indices[2]==104);
   assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
-  /* Cut 3c/3d: multi-packet window with active flow_pools[0] drives 3-stage wave prefetch
-   * (bucket -> index -> match -> sk_wave_partition_hits -> state), propagates in-flight
-   * policy_workers[0].hint_slot (slot+1 on hit, 0 on miss), and clears it after each packet. */
-  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
+  /* Cut 3c/3d: multi-packet window with active flow_pools[0] drives 3-stage wave prefetch */
+  reset_graph(); pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
+  enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0;
   prefetch_bucket_calls=0; prefetch_index_calls=0; match_index_calls=0; prefetch_hint_calls=0; prefetch_state_calls=0;
   inflight_hint_count=0; memset(inflight_hint_slots, 0, sizeof(inflight_hint_slots));
   stub_hint_slot_override = UINT32_MAX;
@@ -982,9 +1090,7 @@ static void bounded_node(void) {
   for(u32 i=0;i<6;++i)
     assert(metadata_storage[120+i].generation==7 && metadata_storage[120+i].origin_obligation_id==9000+i);
   assert(prefetch_bucket_calls==6 && prefetch_index_calls==6 && match_index_calls==3);
-  /* 3 hits all resolve to slot 0 and deduplicate consecutive identical slots -> 1 state prefetch */
   assert(prefetch_state_calls==1);
-  /* Verify in-flight hint_slot propagation: even indices hit slot 0 (-> 1U), odd indices miss (-> 0U) */
   assert(inflight_hint_count==6);
   for(u32 i=0;i<6;++i) assert(inflight_hint_slots[i] == ((i % 2 == 0) ? 1U : 0U));
   assert(product_packet_graph_main.policy_workers[0].hint_slot==0U);
@@ -994,13 +1100,14 @@ static void bounded_node(void) {
   assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
   /* Every item may take the early stale-generation continue; the final claim
    * still has to be released. The 17th item also exercises a partial window. */
-  reset_graph(); enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0; frame.n_vectors=17;
+  reset_graph(); pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
+  enqueue_calls=0; expiry_frame_begins=0; expiry_frame_ends=0; obs_frame_begins=0; obs_frame_ends=0; frame.n_vectors=17;
   for(u32 i=0;i<17;++i) { frame.vectors[i]=i; buffers[i].index=i; metadata_storage[i].generation=6; }
   product_packet_graph_main.lifecycle_buffers=product_packet_graph_main.lifecycle_obligations=17;
   assert(product_packet_policy_node(&vm,&node_runtime,&frame)==17);
   assert(freed==17 && !policy_calls && !enqueued && !enqueue_calls && product_packet_batch_stats[1].policy_claims==2);
   assert(expiry_frame_begins==1 && expiry_frame_ends==1 && obs_frame_begins==1 && obs_frame_ends==1);
-  assert(!product_packet_graph_main.l4_policy_bank_readers[0] && !product_packet_graph_main.l4_policy_bank_readers[1]);
+  assert(!product_packet_graph_main.dns_bank_readers[0] && !product_packet_graph_main.dns_bank_readers[1]);
 }
 #endif
 static void complete_fixture(product_packet_graph_policy_evaluation_t evaluation,product_packet_result_t result,
@@ -1060,27 +1167,28 @@ static void qualification(void) {
   for(unsigned scenario=0;scenario<13;++scenario) {
     reset_graph(); product_packet_graph_main_t *g=&product_packet_graph_main;
     product_packet_lease_t lease=packet_fixture(); product_packet_graph_policy_evaluation_t evaluation;
-    product_l4_policy_rule_t rule=source_rule(scenario==1?PRODUCT_L4_POLICY_ACTION_DROP:PRODUCT_L4_POLICY_ACTION_ALLOW);
-    if(scenario==2) rule.protocol=6; /* Subject exists, but this packet has NoRule. */
-    assert(product_l4_policy_compile(&g->l4_policy_banks[0].view,&rule,1)==0);
+    u8 act = (scenario==1) ? PRODUCT_L4_POLICY_ACTION_DROP : PRODUCT_L4_POLICY_ACTION_ALLOW;
+    u8 proto = (scenario==2) ? 6 : 0; /* Subject exists, but this packet has NoRule. */
+    u64 img_gen = (scenario==11) ? 8 : 7;
+    u64 img_rev = (scenario==12) ? 0 : 1;
+    int empty_img = (scenario==5) ? 1 : 0;
+    if (scenario != 12)
+      pb_publish_rule_img(img_gen, img_rev, 17, proto, 0, 0, act, SKIMG2_MODE_ENFORCE, empty_img);
     if(scenario==3) lease.platform.uid=18;
     if(scenario==4) lease.platform.availability=0;
-    if(scenario==5) assert(product_l4_policy_compile(&g->l4_policy_banks[0].view,NULL,0)==0);
     if(scenario==6) lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_VPN_TUN;
     if(scenario==7) lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN;
     if(scenario==8) lease.platform.provenance=PRODUCT_PACKET_PROVENANCE_GRAPH_INJECTED;
     if(scenario==9) injected_bypass=1;
     if(scenario==10) {lease.terminal_intent=PRODUCT_PACKET_INTENT_DROP_RUNTIME;lease.runtime_drop_reason=PRODUCT_PACKET_DROP_INVALID_ENVELOPE;}
-    if(scenario==11) g->l4_policy_banks[0].generation=8;
-    if(scenario==12) g->l4_policy_banks[0].revision=0;
-    product_policy_snapshot_t snapshot;product_policy_snapshot_acquire(g,&snapshot);
-    product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,0,&lease,&evaluation,0,NULL
+    product_policy_snapshot_t snapshot;product_policy_snapshot_acquire_for_owner(g,0,&snapshot);
+    product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,0,&lease,&evaluation,0,snapshot.skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
       ,&snapshot
 #endif
       );
     assert(result==PRODUCT_PACKET_OK);
-    assert(evaluation.policy_qualified==(scenario<3));
+    assert(evaluation.policy_qualified == (scenario < 3));
     if(scenario==1) assert(lease.terminal_intent==PRODUCT_PACKET_INTENT_DROP_RUNTIME && lease.runtime_drop_reason==PRODUCT_PACKET_DROP_POLICY_L4);
     if(scenario==2) assert(!evaluation.matched && !lease.terminal_intent);
     if(scenario>=3 && scenario<=5) assert(policy_calls==1); /* Early NoMatch still maintains Flow. */
@@ -1096,8 +1204,8 @@ static void qualification(void) {
 static product_packet_result_t invoke_owner(u32 buffer_index,product_packet_lease_t *lease,
   product_packet_graph_policy_evaluation_t *evaluation) {
   vlib_main_t vm={.thread_index=1};product_policy_snapshot_t snapshot;
-  product_policy_snapshot_acquire(&product_packet_graph_main,&snapshot);
-  product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,buffer_index,lease,evaluation,0,NULL
+  product_policy_snapshot_acquire_for_owner(&product_packet_graph_main,0,&snapshot);
+  product_packet_result_t result=product_packet_graph_policy_on_owner(&vm,buffer_index,lease,evaluation,0,snapshot.skimg2
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
     ,&snapshot
 #endif
@@ -1107,9 +1215,7 @@ static product_packet_result_t invoke_owner(u32 buffer_index,product_packet_leas
 static void tcp_drop_equivalence(void) {
   for(unsigned gso=0;gso<=1;++gso) {
     reset_graph();
-    product_l4_policy_rule_t rule=source_rule(PRODUCT_L4_POLICY_ACTION_DROP);
-    rule.protocol=6;rule.destination_port_first=rule.destination_port_last=443;
-    assert(!product_l4_policy_compile(&product_packet_graph_main.l4_policy_banks[0].view,&rule,1));
+    pb_publish_rule_img(7, 1, 17, 6, 443, 0, PRODUCT_L4_POLICY_ACTION_DROP, SKIMG2_MODE_ENFORCE, 0);
     static u8 bytes[65212]={0x45};
     unsigned length=gso?sizeof(bytes):1500;
     bytes[2]=length>>8;bytes[3]=length;bytes[9]=6;
@@ -1137,55 +1243,59 @@ static void expect_flow_commit(unsigned count,u64 winner,const char *scenario) {
   }
   if(count) {
     assert(submitted_winner==winner && submitted_reason==191 && submitted_decision==PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT);
-    assert(submitted_identity.generation==7 && submitted_identity.revision==1 && submitted_identity.snapshot_hash==101);
+    assert(submitted_identity.generation==7 && submitted_identity.revision==1 && submitted_identity.snapshot_hash==pb_active_hash);
   }
 }
 static void flow_winner_commit(void) {
   reset_graph();flow_interface_mode=1;
+  pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
   product_packet_graph_main.flow_pools[0]=(product_flow_runtime_t *)&controlled_pool;
   product_packet_lease_t lease=packet_fixture();product_packet_graph_policy_evaluation_t evaluation;
   assert(invoke_owner(0,&lease,&evaluation)==PRODUCT_PACKET_OK);
   assert(evaluation.matched && evaluation.rule_id==91 && evaluation.revision==1 && !lease.terminal_intent);
   assert(flow_observe_calls==1);expect_flow_commit(1,91,"PRE complete ALLOW on new observation");
-  uint64_t hits=product_packet_graph_main.policy_workers[0].cache.hits;
   lease=packet_fixture();
   assert(invoke_owner(1,&lease,&evaluation)==PRODUCT_PACKET_OK);
-  assert(product_packet_graph_main.policy_workers[0].cache.hits==hits+1);
   assert(evaluation.matched && evaluation.rule_id==91 && !lease.terminal_intent && flow_observe_calls==2);
-  expect_flow_commit(2,91,"PRE complete ALLOW cache hit on a new packet");
+  expect_flow_commit(2,91,"PRE complete ALLOW on a second packet");
 
   reset_graph();flow_interface_mode=1;
   product_packet_graph_main.flow_pools[0]=(product_flow_runtime_t *)&controlled_pool;
-  product_l4_policy_rule_t dynamic=source_rule(PRODUCT_L4_POLICY_ACTION_ALLOW);
-  dynamic.expression_length=2;dynamic.expression[0]=PRODUCT_EXPRESSION_CT_STATE;
-  dynamic.expression[1]=PRODUCT_CT_ESTABLISHED;
-  assert(product_l4_policy_compile(&product_packet_graph_main.l4_policy_banks[0].view,&dynamic,1)==0);
+  pb_publish_rule_img(7, 1, 17, 0, 0, PRODUCT_CT_ESTABLISHED, PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
   lease=packet_fixture();assert(invoke_owner(0,&lease,&evaluation)==PRODUCT_PACKET_OK);
   assert(evaluation.matched && evaluation.rule_id==91 && flow_observe_calls==1);
   expect_flow_commit(1,91,"POST winner commits once after Flow facts");
 
   reset_graph();flow_interface_mode=2;
+  pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
   product_packet_graph_main.flow_pools[0]=(product_flow_runtime_t *)&controlled_pool;
   lease=packet_fixture();assert(invoke_owner(0,&lease,&evaluation)==PRODUCT_PACKET_OK);
   assert(flow_observe_calls==1 && lease.terminal_intent==PRODUCT_PACKET_INTENT_DROP_RUNTIME);
   expect_flow_commit(0,0,"failed Flow observation has no borrowed entry");
 
   reset_graph();flow_interface_mode=1;
-  product_l4_policy_rule_t drop=source_rule(PRODUCT_L4_POLICY_ACTION_DROP);
-  assert(product_l4_policy_compile(&product_packet_graph_main.l4_policy_banks[0].view,&drop,1)==0);
+  pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_DROP, SKIMG2_MODE_ENFORCE, 0);
   lease=packet_fixture();assert(invoke_owner(0,&lease,&evaluation)==PRODUCT_PACKET_OK);
   assert(evaluation.matched && evaluation.rule_id==91 && lease.runtime_drop_reason==PRODUCT_PACKET_DROP_POLICY_L4);
   assert(!flow_observe_calls);expect_flow_commit(0,0,"complete PRE DROP does not create a Flow");
+
+  /* SKIMG2_MODE_SHADOW (observe) attribution: must NOT block packet, and must attribute shadow rule! */
+  reset_graph();flow_interface_mode=1;
+  pb_publish_rule_img(7, 1, 17, 0, 0, 0, PRODUCT_L4_POLICY_ACTION_DROP, SKIMG2_MODE_SHADOW, 0);
+  product_packet_graph_main.flow_pools[0]=(product_flow_runtime_t *)&controlled_pool;
+  obs_observed_calls=0; last_obs_declared=0; last_obs_actual=0;
+  lease=packet_fixture();assert(invoke_owner(0,&lease,&evaluation)==PRODUCT_PACKET_OK);
+  assert(!lease.terminal_intent);
+  assert(evaluation.matched && evaluation.rule_id==91 && evaluation.actual_action==PRODUCT_L4_POLICY_ACTION_ALLOW);
+  assert(obs_observed_calls==1 && last_obs_declared==PRODUCT_L4_POLICY_ACTION_DROP && last_obs_actual==PRODUCT_L4_POLICY_ACTION_ALLOW);
   assert(!regression_failures);
 }
 static void dns_dependency_advances_do_not_duplicate_flow_or_verdict(void) {
   for(unsigned scenario=1;scenario<=3;++scenario) {
     reset_graph();flow_interface_mode=1;tcp_fixture_mode=scenario;
     product_packet_graph_main.flow_pools[0]=(product_flow_runtime_t *)&controlled_pool;
-    product_l4_policy_rule_t dynamic=source_rule(scenario==3?PRODUCT_L4_POLICY_ACTION_DROP:PRODUCT_L4_POLICY_ACTION_ALLOW);
-    dynamic.expression_length=2;dynamic.expression[0]=PRODUCT_EXPRESSION_CT_STATE;
-    dynamic.expression[1]=PRODUCT_CT_ESTABLISHED;
-    assert(!product_l4_policy_compile(&product_packet_graph_main.l4_policy_banks[0].view,&dynamic,1));
+    pb_publish_rule_img(7, 1, 17, 0, 0, PRODUCT_CT_ESTABLISHED,
+      scenario==3?PRODUCT_L4_POLICY_ACTION_DROP:PRODUCT_L4_POLICY_ACTION_ALLOW, SKIMG2_MODE_ENFORCE, 0);
     product_packet_lease_t lease=packet_fixture();lease.facts.protocol=6;
     lease.facts.destination_port=53;lease.facts.tcp_flags=16;
     product_packet_graph_policy_evaluation_t evaluation;
@@ -1196,18 +1306,6 @@ static void dns_dependency_advances_do_not_duplicate_flow_or_verdict(void) {
     assert(evaluation.actual_action==(scenario==3?PRODUCT_L4_POLICY_ACTION_DROP:PRODUCT_L4_POLICY_ACTION_ALLOW));
     complete_fixture(evaluation,result,lease,0,1,0); // Actual Root completion, including duplicate rejection.
   }
-}
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-static uint32_t pb_crc32c(const uint8_t *d, size_t n) {
-  uint32_t c = UINT32_MAX;
-  for (size_t i = 0; i < n; ++i) {
-    c ^= d[i];
-    for (unsigned b = 0; b < 8; ++b)
-      c = (c >> 1) ^ ((c & 1u) ? 0x82f63b78u : 0u);
-  }
-  return ~c;
 }
 /* Builds a valid SKIMG002 file with:
  * - Action 0: DROP (default if default_drop!=0), Action 1: ALLOW (default if default_drop==0)
@@ -1247,7 +1345,7 @@ static product_skimg2_handle_t *pb_build_skimg2(int default_drop) {
   memcpy(h.magic, "SKIMG002", 8);
   h.format_version = SKIMG2_VERSION;
   h.section_count = 10;
-  h.generation = 8001;
+  h.generation = 7;
   h.revision = default_drop ? 2 : 1;
   h.total_bytes = off;
   h.default_action_idx = default_drop ? 0 : 1;
@@ -1319,10 +1417,7 @@ static product_skimg2_handle_t *pb_build_skimg2(int default_drop) {
 static void skimg2_standalone_zero_legacy_and_dns_response_precedence(void) {
   reset_graph();
   product_packet_graph_main.generation = 7;
-  memset(product_packet_graph_main.l4_policy_banks, 0, sizeof(product_packet_graph_main.l4_policy_banks));
-  product_packet_graph_main.l4_policy_active_bank = 0;
   product_packet_graph_main.policy_publish_sequence = 0;
-  product_packet_graph_main.l4_policy_view_active = 0;
   product_skimg2_handle_t *h_allow = pb_build_skimg2(0);
   product_skimg2_handle_t *h_drop = pb_build_skimg2(1);
 
@@ -1435,7 +1530,7 @@ static product_skimg2_handle_t *pb_build_scoped_skimg2(
   memcpy(h.magic, "SKIMG002", 8);
   h.format_version = SKIMG2_VERSION;
   h.section_count = nsec;
-  h.generation = 9001;
+  h.generation = 7;
   h.revision = rev;
   h.total_bytes = off;
   h.default_action_idx = 2;
@@ -2064,7 +2159,7 @@ static product_skimg2_handle_t *build_prefinal_img(uint64_t rev, uint8_t default
   memcpy(h.magic, "SKIMG002", 8);
   h.format_version = SKIMG2_VERSION;
   h.section_count = nsec;
-  h.generation = 9002;
+  h.generation = 7;
   h.revision = rev;
   h.total_bytes = off;
   h.default_action_idx = 1;
@@ -2128,7 +2223,7 @@ static product_skimg2_handle_t *build_pre_kind_img(uint64_t rev, int kind_mode) 
   skimg2_header_t hh; memset(&hh, 0, sizeof(hh));
   memcpy(hh.magic, "SKIMG002", 8);
   hh.format_version = SKIMG2_VERSION; hh.section_count = nsec;
-  hh.generation = 9002; hh.revision = rev; hh.total_bytes = off;
+  hh.generation = 7; hh.revision = rev; hh.total_bytes = off;
   hh.default_action_idx = kind_mode == 0 ? 1U : 0U;
   hh.default_visibility_mask = 0x7;
   memcpy(b, &hh, sizeof(hh));
@@ -3336,119 +3431,44 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
   g->flow_pools[0] = NULL;
   flow_interface_mode = 0;
   puts("PASS SKIMG2 plan cache & frame telemetry coalescing: 0-eval HIT with exact shadows/scope, full invalidation (rev/UID/hot-swap/FIN/HTTP/DNS/prefix), dirty-stack acquire, and bit-exact frame telemetry flush");
-  /* Cut 12b/12c Case 19: legacy !skimg2 with prepared_query->subject == NULL skips
-   * redundant POST l4_view_evaluate while still running flow_observe and
-   * http_targets; negative guards (trace, subject, http_decided, skimg2) still run POST. */
+  /* Case 19: active skimg2 image with POST rule must run both PRE and POST. */
   {
     reset_graph();
     product_packet_graph_main_t *g19 = &product_packet_graph_main;
     g19->generation = 404;
-    g19->l4_policy_banks[0].generation = g19->generation;
-    g19->l4_policy_banks[0].revision = 1;
-    g19->l4_policy_banks[0].snapshot_hash = 0x404ULL;
-    g19->l4_policy_active_bank = 0;
-    g19->policy_publish_sequence = 2;
     product_packet_lease_t l19 = scoped_lease(443, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
     l19.platform.uid = 10099;
+    (void)l19;
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
     product_policy_snapshot_t snap19;
-    product_policy_snapshot_acquire(g19, &snap19);
+    product_policy_snapshot_acquire_dns_only(g19, &snap19);
     product_policy_frame_telemetry_t tel19;
     memset(&tel19, 0, sizeof(tel19));
     g19->policy_worker_frame[0] = &tel19;
-#endif
     vlib_main_t owner_vm19 = {.thread_index = 1};
     product_packet_graph_policy_evaluation_t ev19;
-    u32 obs_before = flow_observe_calls;
+    product_skimg2_handle_t *sk19 = build_pre_kind_img(405, 3);
+    assert(sk19 != NULL);
+    product_skimg2_slot_init(&g19->skimg2_slot, 1);
+    assert(product_skimg2_slot_publish(&g19->skimg2_slot, sk19) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p19 = product_skimg2_window_pin(&g19->skimg2_slot, 0);
+    assert(p19 != NULL);
     u32 eval_before = l4_view_evaluate_calls;
-    controlled_http_mode = 0;
-    assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 0, NULL
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-      , &snap19
-#endif
-      ) == PRODUCT_PACKET_OK);
-    assert(flow_observe_calls == obs_before + 1);
-    assert(!ev19.matched && ev19.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
-#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
-    assert(l4_view_evaluate_calls == eval_before + 1);
-    assert(tel19.policy_l4_evaluations == 1);
-    /* Negative guard 19b: trace=1 must run POST (2 l4_view_evaluate calls). */
-    eval_before = l4_view_evaluate_calls;
-    assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 1, NULL, &snap19)
+    assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 0, p19, &snap19)
            == PRODUCT_PACKET_OK);
     assert(l4_view_evaluate_calls == eval_before + 2);
-    /* Negative guard 19c: subject-bearing legacy view (UID 17 has a rule)
-     * must NOT skip POST (runs 2 l4_view_evaluate calls when PRE returns NO_MATCH). */
-    {
-      product_policy_snapshot_release(g19, &snap19);
-      product_l4_policy_rule_t r19 = source_rule(PRODUCT_L4_POLICY_ACTION_ALLOW);
-      r19.destination_port_first = 9999;
-      r19.destination_port_last = 9999;
-      product_packet_graph_rule_snapshot_t rs19 = {
-        .generation = g19->generation, .revision = 2, .snapshot_hash = 0x405ULL,
-        .l4_rule_count = 1, .l4_rules = &r19,
-      };
-      assert(product_packet_graph_publish_rule_snapshot(&rs19) == PRODUCT_PACKET_OK);
-      product_packet_lease_t l19_subj = scoped_lease(443, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
-      l19_subj.platform.uid = 17;
-      product_policy_snapshot_acquire(g19, &snap19);
-      eval_before = l4_view_evaluate_calls;
-      assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19_subj, &ev19, 0, NULL, &snap19)
-             == PRODUCT_PACKET_OK);
-      assert(l4_view_evaluate_calls == eval_before + 2);
-      assert(!ev19.matched);
-    }
-    /* Negative guard 19d: active HTTP target (http_decided=1) on !subject TCP
-     * runs product_packet_graph_http_targets -> l4_view_evaluate (2 calls total). */
-    {
-      product_packet_lease_t l19_tcp = scoped_lease(80, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
-      l19_tcp.platform.uid = 10099;
-      product_http_flow_t hs19;
-      memset(&hs19, 0, sizeof(hs19));
-      hs19.has_current = 1;
-      hs19.current.kind = PRODUCT_HTTP_TARGET_IPV4;
-      hs19.current.port = 80;
-      hs19.current.address[0] = 10; hs19.current.address[3] = 2;
-      flow_interface_mode = 4;
-      controlled_proto = 6;
-      controlled_http_mode = 1;
-      controlled_http_state = &hs19;
-      eval_before = l4_view_evaluate_calls;
-      assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19_tcp, &ev19, 0, NULL, &snap19)
-             == PRODUCT_PACKET_OK);
-      assert(l4_view_evaluate_calls == eval_before + 2);
-      flow_interface_mode = 0;
-      controlled_http_mode = 0;
-      controlled_http_state = NULL;
-    }
-    /* Negative guard 19e: active skimg2 image with POST rule must run POST (2 calls). */
-    {
-      product_skimg2_handle_t *sk19 = build_pre_kind_img(405, 3);
-      assert(sk19 != NULL);
-      product_skimg2_slot_init(&g19->skimg2_slot, 1);
-      assert(product_skimg2_slot_publish(&g19->skimg2_slot, sk19) == PRODUCT_SKIMG_OK);
-      const product_skimg2_handle_t *p19 = product_skimg2_window_pin(&g19->skimg2_slot, 0);
-      assert(p19 != NULL);
-      eval_before = l4_view_evaluate_calls;
-      assert(product_packet_graph_policy_on_owner(&owner_vm19, 0, &l19, &ev19, 0, p19, &snap19)
-             == PRODUCT_PACKET_OK);
-      assert(l4_view_evaluate_calls == eval_before + 2);
-      product_skimg2_window_unpin(&g19->skimg2_slot, 0);
-      product_policy_snapshot_release(g19, &snap19);
-      product_skimg2_slot_destroy(&g19->skimg2_slot);
-    }
+    product_skimg2_window_unpin(&g19->skimg2_slot, 0);
+    product_policy_snapshot_release(g19, &snap19);
+    product_skimg2_slot_destroy(&g19->skimg2_slot);
     g19->policy_worker_frame[0] = NULL;
     product_policy_frame_flush_worker(g19, 0, &tel19);
     assert(g19->policy_workers[0].policy_l4_evaluations >= 1);
-#else
-    assert(l4_view_evaluate_calls == eval_before + 2);
 #endif
   }
-  puts("PASS Cut 12b/12c Case 19: legacy !subject single-pass PRE skip + all negative guards");
+  puts("PASS Case 19: SKIMG2 POST rule runs both PRE and POST");
 }
 
 int main(void) {
-  clear_replaces_l4_matrix();
   reader_protection();
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   bounded_node();
@@ -3496,9 +3516,9 @@ if __name__ == "__main__":
         "product_l4_policy_packet_t packet;\n  l4_view_evaluate_calls++;\n",
         1,
     )
-    code = (prefix + mark_fixture() + private_types + hooks + snapshot_code + publisher
+    code = (prefix + mark_fixture() + private_types + hooks + skimg2_id_fill + snapshot_code + publisher
             + "\n#undef __atomic_load_n\n"
             + stubs + counted_projection + recorders + flow_commit + stage + http_targets
-            + scope_helpers + dns_tcp_commit + plan_pre_match + skimg2_id_fill + owner)
+            + scope_helpers + dns_tcp_commit + plan_pre_match + owner)
     code += function(GRAPH, "product_metadata_set_terminal_intent", "static void")
-    write(directory / "test.c", code + fixture_cli_seams + fixture_cli + node + flag_wrappers + completion + suffix)
+    write(directory / "test.c", code + node + flag_wrappers + completion + suffix)
