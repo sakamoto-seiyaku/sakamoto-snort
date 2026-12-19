@@ -24,6 +24,8 @@ class ReferenceNamingTest(unittest.TestCase):
             "docs/adr/0006-datapath-vpn-lwip-direct-egress.md",
             "docs/adr/0007-dns-application-filtering-and-proxy.md",
             "docs/adr/0008-platform-android-vpn-async-uid.md",
+            "docs/adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md",
+            "docs/adr/0010-control-immutable-skimg-mmap-and-resource-scope.md",
         )
         for name in mainline_docs:
             text = (ROOT / name).read_text()

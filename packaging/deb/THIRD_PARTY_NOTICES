@@ -68,15 +68,15 @@ Original notice:
 -------------------------------------------------------------------------------
 2. FD.io VPP (Vector Packet Processing Runtime)
 -------------------------------------------------------------------------------
-Component : FD.io VPP
+Component : FD.io VPP (`v26.10`)
 Source    : https://github.com/FDio/vpp.git
-Revision  : commit 9258530f3804a152578ce11cc7c8a1e9eab88ed0
+Revision  : commit 4acb320269bc4f3533e35c80afedac38853b2f60
 Installed : /usr/lib/sakamoto/vpp/bin/vpp, /usr/lib/sakamoto/vpp/lib/*.so*
 License   : Apache-2.0
 
 The packaged VPP runtime and shared libraries are built from the pinned official
-FD.io VPP revision above with 7 audited Sakamoto core patches recorded under
-`src/product/vpp/patches/core/` (series hash recorded in
+FD.io VPP `v26.10` revision above with 6 audited Sakamoto core patches recorded
+under `src/product/vpp/patches/core/` (series hash recorded in
 `/usr/lib/sakamoto/vpp/product-vpp-artifact.properties`).
 
 Licensed under the Apache License, Version 2.0. On Debian/Ubuntu systems, the
@@ -237,23 +237,19 @@ Original notice (`third_party/rax/LICENSE`):
   POSSIBILITY OF SUCH DAMAGE.
 
 -------------------------------------------------------------------------------
-7. libprotoident (Application Protocol Identification)
+7. Sakamoto Vector Identify Engine (Application Protocol Identification)
 -------------------------------------------------------------------------------
-Component : libprotoident
-Source    : https://github.com/LibtraceTeam/libprotoident
-Revision  : commit 97a8efecd257ec09f652374399f27b3a65db7d0a
-Repo Dir  : third_party/libprotoident/
-Copyright : University of Waikato WAND Group and contributors
-License   : LGPL-3.0-or-later
+Component : Sakamoto Vector Identify Engine (`svi-core` / `svi-ffi`)
+Repo Dirs : crates/svi-core/, crates/svi-ffi/
+Copyright : 2026 Sakamoto Project Contributors
+License   : AGPL-3.0-only
 
-`libprotoident` is statically linked into `product_core_plugin.so` with only
-the minimal `SAKAMOTO_LPI_FEATURES_ONLY` adaptation (omitting the libtrace
-packet adapter while keeping upstream protocol detectors intact). Because
-Sakamoto Firewall is distributed as complete AGPL-3.0-only source code along
-with the pinned `third_party/libprotoident/` tree and CMake build scripts,
-recipients may modify and rebuild/relink `libprotoident` in full compliance
-with LGPL-3.0-or-later. On Debian/Ubuntu systems, the complete LGPL-3.0 text is
-located at `/usr/share/common-licenses/LGPL-3`.
+Sakamoto's application protocol identification engine is own-authored Safe Rust
+(`#![no_std]`, `#![forbid(unsafe_code)]` in `svi-core` with the minimal batch
+verification boundary in `svi-ffi`) statically linked into
+`product_core_plugin.so`. It completely replaces the retired C++ protocol
+detector, introducing zero LGPL-3.0 or C++ runtime (`libstdc++`) dependencies.
+The full text of AGPL-3.0 is installed at `/usr/share/doc/sakamoto-firewall/LICENSE`.
 
 -------------------------------------------------------------------------------
 8. Longbridge NSH (Native Shell UI Framework)

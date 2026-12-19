@@ -56,9 +56,9 @@ def product_sources(root=ROOT):
         directories.append(crate/"src")
     for layer in ("include", "core", "runtime", "adapters", "bridge", "native", "vpp", "cmake"):
         directories.append(root/"src/product"/layer)
-    # Include the pinned forks in full: HEV patches/assembly, LPI .cc units
-    # and c-ares' ares_build.h.dist are all build inputs, not just C headers.
-    for name in ("rax", "hev", "libprotoident", "mbedtls", "cares", "c-ares"):
+    # Include the pinned forks in full: HEV patches/assembly, Mbed TLS, Valkey
+    # Rax, and c-ares' ares_build.h.dist are all build inputs, not just C headers.
+    for name in ("rax", "hev", "mbedtls", "cares", "c-ares"):
         directory = root/"third_party"/name
         if name in {"cares", "c-ares"} and not directory.exists():
             continue

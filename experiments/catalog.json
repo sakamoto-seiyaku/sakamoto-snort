@@ -45,12 +45,14 @@
     {
       "id": "retired_reference_gates",
       "files": [
+        "tools/protocol_identification/libprotoident_android_build_probe.sh",
+        "tools/protocol_identification/stellar_lpi_wrapper_android_build_probe.sh",
         "tools/protocol_identification/stellar_lpi_wrapper_host_payload_probe.sh",
         "tools/protocol_identification/stellar_lpi_wrapper_host_pcap_probe.sh",
         "tools/protocol_identification/run_s61_reference_probes.sh"
       ],
       "classification": "retired_fail_closed",
-      "purpose": "Historical names reject before side effects; removed C++ model is not archived or restored."
+      "purpose": "Historical names reject before side effects; removed C++ model and libprotoident build probes are not archived or restored."
     },
     {
       "id": "campaign_original_entries",
@@ -195,7 +197,7 @@
         "tools/protocol_identification"
       ],
       "classification": "reference_only_opt_in",
-      "purpose": "Retained source/corpus inventories, intake gate, external Android library probes and output helpers; no Product provider enablement."
+      "purpose": "Retained source/corpus inventories, intake gate and provenance helpers; no Product provider enablement."
     },
     {
       "id": "t17_domain_matcher_selection",
@@ -231,6 +233,8 @@
     }
   ],
   "retired_entrypoints": [
+    "tools/protocol_identification/libprotoident_android_build_probe.sh",
+    "tools/protocol_identification/stellar_lpi_wrapper_android_build_probe.sh",
     "tools/protocol_identification/stellar_lpi_wrapper_host_payload_probe.sh",
     "tools/protocol_identification/stellar_lpi_wrapper_host_pcap_probe.sh",
     "tools/protocol_identification/run_s61_reference_probes.sh"

@@ -3685,11 +3685,13 @@ add_test(real "a\"b\\c" [==[one
         for directory in ("control-ipc", "product-observation", "product-store", "product-native-sys",
                           "product-core", "product-runtime-ffi", "product-host", "svi-core", "svi-ffi"):
             self.assertTrue(any(p.is_relative_to(ROOT/"crates"/directory/"src") for p in sources))
+        self.assertIn(ROOT/"crates/svi-core/src/lib.rs", sources)
+        self.assertIn(ROOT/"crates/svi-ffi/src/lib.rs", sources)
         self.assertIn(ROOT/"tools/product/build-svi-ffi.sh", sources)
         for layer in ("include", "core", "runtime", "adapters", "bridge", "native", "vpp", "cmake"):
             self.assertTrue(any(p.is_relative_to(ROOT/"src/product"/layer) for p in sources))
         for name in ("rax/rax_malloc.h", "hev/CMakeLists.txt", "cares/sources.cmake",
-                     "libprotoident/adapter.cc", "mbedtls/CMakeLists.txt"):
+                     "mbedtls/CMakeLists.txt"):
             self.assertIn(ROOT/"third_party"/name, sources)
         self.assertEqual(identity.product_sources(), sorted(sources, key=os.fsencode))
 

@@ -303,25 +303,42 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
             errors.append(
                 f"packaging/deb/copyright: missing standalone 'License: {tok}' paragraph"
             )
+        for tok in sorted(standalone_licenses - referenced_without_body):
+            errors.append(
+                f"packaging/deb/copyright: orphan standalone 'License: {tok}' paragraph not referenced by any Files stanza"
+            )
 
         for marker in (
             "product_flow_tcp.c",
             "product_core_plugin.so",
             "BSD-2-Clause",
             "FD.io VPP",
+            "4acb320269bc4f3533e35c80afedac38853b2f60",
             "Apache-2.0",
             "hev-socks5-tunnel",
             "lwIP",
             "Mbed TLS",
             "c-ares",
             "Rax",
-            "libprotoident",
-            "LGPL-3.0-or-later",
+            "crates/svi-core",
+            "crates/svi-ffi",
+            "crates/skimg",
             "Longbridge NSH",
             "THIRD_PARTY_NOTICES",
         ):
             if marker not in copyright_text:
                 errors.append(f"packaging/deb/copyright: missing required entry {marker!r}")
+
+        for forbidden in (
+            "9258530f3804a152578ce11cc7c8a1e9eab88ed0",
+            "third_party/libprotoident",
+            "97a8efecd257ec09f652374399f27b3a65db7d0a",
+            "LGPL-3.0-or-later",
+        ):
+            if forbidden in copyright_text:
+                errors.append(
+                    f"packaging/deb/copyright: forbidden retired entry {forbidden!r}"
+                )
 
     if not notices_path.is_file():
         errors.append("packaging/deb/THIRD_PARTY_NOTICES: missing file")
@@ -335,7 +352,7 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
             "BSD-2-Clause",
             "Nicira, Inc.",
             "FD.io VPP",
-            "9258530f3804a152578ce11cc7c8a1e9eab88ed0",
+            "4acb320269bc4f3533e35c80afedac38853b2f60",
             "Apache-2.0",
             "hev-socks5-tunnel",
             "3911f79434d9a27c3ae4e6e07df5cefe2c3d5c70",
@@ -348,9 +365,8 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
             "Daniel Stenberg",
             "Valkey",
             "Redis Ltd.",
-            "libprotoident",
-            "97a8efecd257ec09f652374399f27b3a65db7d0a",
-            "LGPL-3.0-or-later",
+            "svi-core",
+            "svi-ffi",
             "Longbridge NSH",
             "v0.6.1",
             "Cargo.lock",
@@ -358,6 +374,17 @@ def check_deb_third_party_notices(repo_root: Path) -> list[str]:
             if marker not in notices_text:
                 errors.append(
                     f"packaging/deb/THIRD_PARTY_NOTICES: missing required notice marker {marker!r}"
+                )
+
+        for forbidden in (
+            "9258530f3804a152578ce11cc7c8a1e9eab88ed0",
+            "third_party/libprotoident",
+            "97a8efecd257ec09f652374399f27b3a65db7d0a",
+            "LGPL-3.0-or-later",
+        ):
+            if forbidden in notices_text:
+                errors.append(
+                    f"packaging/deb/THIRD_PARTY_NOTICES: forbidden retired entry {forbidden!r}"
                 )
 
     if not build_deb_path.is_file():
@@ -561,6 +588,36 @@ class LicenseGuardNegativeTest(unittest.TestCase):
         )
         self.assertTrue(
             any("verify-deb-in-container.sh: missing file" in e for e in errors),
+            errors,
+        )
+
+    def test_rejects_orphan_standalone_license_and_retired_deb_markers(self) -> None:
+        deb_dir = self.tmp / "packaging" / "deb"
+        deb_dir.mkdir(parents=True)
+        (deb_dir / "copyright").write_text(
+            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\n"
+            "Files: *\n"
+            "Copyright: 2026 Sakamoto\n"
+            "License: AGPL-3.0-only\n\n"
+            "License: AGPL-3.0-only\n"
+            " GNU Affero General Public License, version 3 only.\n\n"
+            "License: BSD-3-Clause\n"
+            " Unused standalone license paragraph.\n\n"
+            "License: LGPL-3.0-or-later\n"
+            " Retired LGPL paragraph.\n",
+            encoding="utf-8",
+        )
+        (deb_dir / "THIRD_PARTY_NOTICES").write_text("placeholder\n", encoding="utf-8")
+        (deb_dir / "build-deb.sh").write_text("", encoding="utf-8")
+        (deb_dir / "verify-deb-in-container.sh").write_text("", encoding="utf-8")
+
+        errors = check_deb_third_party_notices(self.tmp)
+        self.assertTrue(
+            any("orphan standalone 'License: BSD-3-Clause' paragraph" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("copyright: forbidden retired entry 'LGPL-3.0-or-later'" in e for e in errors),
             errors,
         )
 

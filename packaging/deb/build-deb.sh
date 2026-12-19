@@ -60,7 +60,7 @@ normalize_and_validate_version() {
 
 normalize_and_validate_version "$BASE_VERSION"
 
-COMMON_DEPENDS="libstdc++6, libgcc-s1, libunwind8, liblzma5, libgtk-4-1 (>= 4.14), libglib2.0-0t64 | libglib2.0-0, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, nftables | iptables, bash, coreutils"
+COMMON_DEPENDS="libgcc-s1, libunwind8, liblzma5, libgtk-4-1 (>= 4.14), libglib2.0-0t64 | libglib2.0-0, libpango-1.0-0, libcairo2, libgdk-pixbuf-2.0-0, nftables | iptables, bash, coreutils"
 
 case "$DISTRO" in
   debian13)
@@ -177,8 +177,39 @@ install -m 0644 "${DEB_SRC_DIR}/copyright" \
 install -m 0644 "${DEB_SRC_DIR}/THIRD_PARTY_NOTICES" \
   "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES"
 
+# Reject any packaged ELF carrying a libstdc++.so DT_NEEDED entry (ADR-0001 / ADR-0009).
+LC_ALL=C PYTHONDONTWRITEBYTECODE=1 python3 -B - "${PKG_ROOT}" <<'PY'
+import os, pathlib, re, subprocess, sys
+
+pkg_root = pathlib.Path(sys.argv[1])
+needed_re = re.compile(r"\(NEEDED\)[^\[\n]*\[([^\]]+)\]")
+env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+offenders = []
+for path in sorted(pkg_root.rglob("*")):
+    if path.is_symlink() or not path.is_file():
+        continue
+    with path.open("rb") as fh:
+        if fh.read(4) != b"\x7fELF":
+            continue
+    try:
+        out = subprocess.check_output(
+            ["readelf", "-Wd", "--", str(path)], env=env, text=True
+        )
+    except subprocess.CalledProcessError as exc:
+        sys.exit(
+            f"build-deb.sh: failed to inspect ELF dynamic section of "
+            f"{path.relative_to(pkg_root)} (exit {exc.returncode})"
+        )
+    for match in needed_re.finditer(out):
+        lib = match.group(1)
+        if lib.startswith("libstdc++.so"):
+            offenders.append(f"{path.relative_to(pkg_root)}: NEEDED [{lib}]")
+if offenders:
+    sys.exit("build-deb.sh: forbidden C++ runtime dependency detected:\n" + "\n".join(offenders))
+PY
+
 # Compute exact minimum libc6 version from all packaged ELFs (never below LIBC_MIN_FLOOR).
-LIBC_MIN="$(python3 - "${LIBC_MIN_FLOOR}" \
+LIBC_MIN="$(LC_ALL=C PYTHONDONTWRITEBYTECODE=1 python3 -B - "${LIBC_MIN_FLOOR}" \
   "${PKG_ROOT}/usr/bin/sakamoto-product-core-host" \
   "${PKG_ROOT}/usr/bin/sakamoto-ui-linux" \
   "${PKG_ROOT}/usr/lib/sakamoto/vpp/bin/vpp" \
@@ -206,7 +237,7 @@ DEPENDS="libc6 (>= ${LIBC_MIN}), ${COMMON_DEPENDS}"
 
 # 4. DEBIAN control metadata & maintainer scripts.
 INSTALLED_SIZE="$(du -sk "${PKG_ROOT}" | awk '{print $1}')"
-python3 - "${DEB_SRC_DIR}/control.in" "${PKG_ROOT}/DEBIAN/control" "${PKG_VERSION}" "${DEPENDS}" "${INSTALLED_SIZE}" <<'PY'
+PYTHONDONTWRITEBYTECODE=1 python3 -B - "${DEB_SRC_DIR}/control.in" "${PKG_ROOT}/DEBIAN/control" "${PKG_VERSION}" "${DEPENDS}" "${INSTALLED_SIZE}" <<'PY'
 import pathlib, sys
 src, dst, version, depends, installed_size = sys.argv[1:6]
 text = pathlib.Path(src).read_text(encoding="utf-8")

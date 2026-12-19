@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -671,8 +673,16 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
                     ["dpkg-deb", "-f", str(expected_deb), "Version"], text=True
                 ).strip()
                 self.assertEqual(actual_ver, expected_pkg_ver)
+                actual_depends = subprocess.check_output(
+                    ["dpkg-deb", "-f", str(expected_deb), "Depends"], text=True
+                ).strip()
+                self.assertNotIn("libstdc++6", actual_depends)
                 if distro == "debian13":
                     debian13_versions.append(actual_ver)
+
+        build_deb_source = BUILD_DEB_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("libstdc++6", build_deb_source)
+        self.assertIn("libstdc++.so", build_deb_source)
 
         for earlier, later in zip(debian13_versions, debian13_versions[1:]):
             self._assert_dpkg_version_lt(earlier, later)
@@ -701,6 +711,211 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, f"invalid version {bad_ver!r} must be rejected")
                 self.assertIn("invalid --version", res.stderr)
+
+    @staticmethod
+    def _build_minimal_elf64_with_needed(lib_name: str) -> bytes:
+        """Build a valid minimal 64-bit little-endian ELF ET_DYN with DT_NEEDED."""
+        ehdr_size = 64
+        phdr_size = 56
+        phnum = 2
+        shdr_size = 64
+        shnum = 3
+
+        dyn_off = ehdr_size + phdr_size * phnum  # 176 (8-byte aligned)
+        dyn_entries = [
+            (1, 1),  # DT_NEEDED -> offset 1 in .dynstr
+            (5, 0),  # DT_STRTAB -> filled below
+            (10, 0),  # DT_STRSZ -> filled below
+            (0, 0),  # DT_NULL
+        ]
+        dyn_size = len(dyn_entries) * 16
+        str_off = dyn_off + dyn_size
+        lib_bytes = lib_name.encode("ascii")
+        dyn_name_off = 1 + len(lib_bytes) + 1
+        str_name_off = dyn_name_off + len(b".dynamic\x00")
+        dynstr = b"\x00" + lib_bytes + b"\x00.dynamic\x00.dynstr\x00"
+        pad_len = (8 - (len(dynstr) % 8)) % 8
+        shoff = str_off + len(dynstr) + pad_len
+        total_size = shoff + shdr_size * shnum
+
+        dyn_entries[1] = (5, str_off)
+        dyn_entries[2] = (10, len(dynstr))
+
+        e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        ehdr = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            e_ident,
+            3,  # ET_DYN
+            62,  # EM_X86_64
+            1,  # EV_CURRENT
+            0,  # e_entry
+            ehdr_size,  # e_phoff
+            shoff,  # e_shoff
+            0,  # e_flags
+            ehdr_size,
+            phdr_size,
+            phnum,
+            shdr_size,
+            shnum,
+            2,  # e_shstrndx -> .dynstr
+        )
+        ph_load = struct.pack(
+            "<IIQQQQQQ",
+            1,  # PT_LOAD
+            5,  # PF_R | PF_X
+            0,
+            0,
+            0,
+            total_size,
+            total_size,
+            0x1000,
+        )
+        ph_dyn = struct.pack(
+            "<IIQQQQQQ",
+            2,  # PT_DYNAMIC
+            6,  # PF_R | PF_W
+            dyn_off,
+            dyn_off,
+            dyn_off,
+            dyn_size,
+            dyn_size,
+            8,
+        )
+        dyn_bytes = b"".join(struct.pack("<QQ", tag, val) for tag, val in dyn_entries)
+        sh_null = b"\x00" * shdr_size
+        sh_dyn = struct.pack(
+            "<IIQQQQIIQQ",
+            dyn_name_off,  # sh_name -> ".dynamic"
+            6,  # SHT_DYNAMIC
+            3,  # SHF_WRITE | SHF_ALLOC
+            dyn_off,
+            dyn_off,
+            dyn_size,
+            2,  # sh_link -> .dynstr
+            0,
+            8,
+            16,
+        )
+        sh_str = struct.pack(
+            "<IIQQQQIIQQ",
+            str_name_off,  # sh_name -> ".dynstr"
+            3,  # SHT_STRTAB
+            2,  # SHF_ALLOC
+            str_off,
+            str_off,
+            len(dynstr),
+            0,
+            0,
+            1,
+            0,
+        )
+        return ehdr + ph_load + ph_dyn + dyn_bytes + dynstr + (b"\x00" * pad_len) + sh_null + sh_dyn + sh_str
+
+    def test_build_deb_rejects_libstdc_needed_even_under_non_english_locale(self) -> None:
+        true_bin = Path(shutil.which("true") or "/usr/bin/true")
+
+        host_art = self.tmp / "cpp-guard-host-artifact"
+        (host_art / "bin").mkdir(parents=True)
+        (host_art / "lib" / "vpp_plugins").mkdir(parents=True)
+        (host_art / "share" / "vpp" / "api" / "plugins").mkdir(parents=True)
+        (host_art / ".sakamoto-product-artifact").write_text("synthetic\n", encoding="utf-8")
+        (host_art / "product-vpp-artifact.properties").write_text("vpp=synthetic\n", encoding="utf-8")
+        (host_art / "share" / "vpp" / "api" / "plugins" / "product_core.api.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+        shutil.copy2(true_bin, host_art / "bin" / "sakamoto-product-core-host")
+        shutil.copy2(true_bin, host_art / "bin" / "vpp")
+        dummy_lib = host_art / "lib" / "libdummy.so.0"
+        dummy_lib.write_bytes(b"synthetic-shared-lib\n")
+        lib_sha = subprocess.check_output(
+            ["sha256sum", "libdummy.so.0"], cwd=host_art / "lib", text=True
+        )
+        (host_art / "vpp-libraries.sha256").write_text(lib_sha, encoding="utf-8")
+        ui_bin = self.tmp / "cpp-guard-ui-linux"
+        shutil.copy2(true_bin, ui_bin)
+
+        # Synthesize a real minimal ELF64 shared object carrying DT_NEEDED [libstdc++.so.6]
+        # in pure Python (zero compiler invocation, compliant with B10).
+        bad_plugin = host_art / "lib" / "vpp_plugins" / "product_core_plugin.so"
+        bad_plugin.write_bytes(self._build_minimal_elf64_with_needed("libstdc++.so.6"))
+        bad_plugin.chmod(0o755)
+
+        # Confirm the synthesized ELF really carries DT_NEEDED [libstdc++.so.6].
+        readelf_out = subprocess.check_output(
+            ["readelf", "-Wd", "--", str(bad_plugin)],
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+            text=True,
+        )
+        self.assertIn("[libstdc++.so.6]", readelf_out)
+
+        deb_out = self.tmp / "cpp-guard-out"
+        base_cmd = [
+            "bash",
+            str(BUILD_DEB_SCRIPT),
+            "--distro",
+            "debian13",
+            "--host-artifact",
+            str(host_art),
+            "--ui-binary",
+            str(ui_bin),
+            "--output-dir",
+            str(deb_out),
+        ]
+
+        # 1. Negative check under both default and non-English (zh_CN.UTF-8) locale.
+        for label, extra_env in (
+            ("default", {}),
+            ("zh_CN.UTF-8", {"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"}),
+        ):
+            with self.subTest(negative_locale=label):
+                env = {**os.environ, **extra_env}
+                res = subprocess.run(base_cmd, cwd=ROOT, env=env, text=True, capture_output=True, check=False)
+                self.assertNotEqual(res.returncode, 0, f"expected libstdc++ guard failure under {label}")
+                combined = res.stdout + res.stderr
+                self.assertIn("forbidden C++ runtime dependency", combined)
+                self.assertIn("libstdc++.so.6", combined)
+
+        # 2. Defense-in-depth: even if readelf emits localized labels, the regex rejects it,
+        # and verify build-deb.sh actually pins LC_ALL=C when invoking readelf.
+        fake_bin = self.tmp / "fake-readelf-bin"
+        fake_bin.mkdir()
+        real_readelf = shutil.which("readelf") or "/usr/bin/readelf"
+        locale_log = self.tmp / "readelf-locale.log"
+        fake_readelf = fake_bin / "readelf"
+        fake_readelf.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "LC_ALL=%s LANG=%s ARGS=%s\\n" "${{LC_ALL:-}}" "${{LANG:-}}" "$*" >> "{locale_log}"\n'
+            'if [[ "$1" == "-Wd" ]]; then\n'
+            '  printf " 0x0000000000000001 (NEEDED)             共享库：[libstdc++.so.6]\\n"\n'
+            "  exit 0\n"
+            "fi\n"
+            f'exec "{real_readelf}" "$@"\n',
+            encoding="utf-8",
+        )
+        fake_readelf.chmod(0o755)
+        env_localized = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "LC_ALL": "zh_CN.UTF-8",
+            "LANG": "zh_CN.UTF-8",
+        }
+        res_loc = subprocess.run(base_cmd, cwd=ROOT, env=env_localized, text=True, capture_output=True, check=False)
+        self.assertNotEqual(res_loc.returncode, 0)
+        self.assertIn("forbidden C++ runtime dependency", res_loc.stdout + res_loc.stderr)
+        log_text = locale_log.read_text(encoding="utf-8")
+        self.assertIn("LC_ALL=C LANG=C ARGS=-Wd", log_text)
+
+        # 3. Positive check: clean ELF without libstdc++ passes under zh_CN.UTF-8 and emits zero libstdc++6 Depends.
+        shutil.copy2(true_bin, bad_plugin)
+        env_clean = {**os.environ, "LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"}
+        res_ok = subprocess.run(base_cmd, cwd=ROOT, env=env_clean, text=True, capture_output=True, check=False)
+        self.assertEqual(res_ok.returncode, 0, f"clean ELF should pass: {res_ok.stderr}")
+        built_deb = deb_out / "sakamoto-firewall_0.1.0~preview+debian13_amd64.deb"
+        self.assertTrue(built_deb.is_file())
+        actual_depends = subprocess.check_output(
+            ["dpkg-deb", "-f", str(built_deb), "Depends"], text=True
+        ).strip()
+        self.assertNotIn("libstdc++6", actual_depends)
 
     def test_ownership_marker_written_and_handled_by_verify_only(self) -> None:
         fresh_dir = self.tmp / "bundle-owned-fresh"

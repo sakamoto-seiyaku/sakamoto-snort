@@ -1,6 +1,6 @@
 # Current mainline
 
-Code map: 2026-12-12. Earlier binary qualification (2026-12-05): commit `6a901f7205ee143b9efbaee67523a0b9a3a86d98` (aligned with `SAKAMOTO-339` joint acceptance and `SAKAMOTO-340` preview release docs at `a5f4c2bd282f4fc4da9c81690ffbffc4dba6613e`).
+Code map: 2026-12-19. Earlier V1 binary qualification (2026-12-05): commit `6a901f7205ee143b9efbaee67523a0b9a3a86d98` (aligned with `SAKAMOTO-339` joint acceptance and `SAKAMOTO-340` preview release docs at `a5f4c2bd282f4fc4da9c81690ffbffc4dba6613e`); V3 datapath & control foundations ([ADR-0009](../adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md), [ADR-0010](../adr/0010-control-immutable-skimg-mmap-and-resource-scope.md)) are now landed on `master`.
 This is an implementation map. Dated reports retain their own source/artifact identities;
 Plane owns active work state.
 
@@ -8,8 +8,8 @@ Plane owns active work state.
 
 | Area | Current implementation and qualification |
 | --- | --- |
-| Shared packet runtime | VPP-native C `VPP Packet Runtime`, Root NFQUEUE and VPN TUN with owner-local HEV/lwIP Direct Egress; configurable FlowOwners and dedicated VPN TUN I/O ([ADR-0005](../adr/0005-datapath-per-worker-flow-and-conntrack.md), [ADR-0006](../adr/0006-datapath-vpn-lwip-direct-egress.md), [ownership contract](../interfaces/RUNTIME_PACKET_OWNERSHIP_CONTRACT.md)). Controlled Pixel Root/VPN N1/N3: [S303](../testing/2026-10-22_S303_ANDROID_CONFIGURABLE_TOPOLOGY.md). V1 cross-platform joint acceptance (Debian 13 & Ubuntu 26.04 `.deb` + `sakamoto-control.service` + Pixel 6a `root`/`vpn`): [S339](../testing/2026-12-05_S339_V1_JOINT_ACCEPTANCE.md). |
-| Rules and configuration | VPP-owned persistent configuration, unified whole-rule priority, groups/bindings, Boolean/static/CT/protocol/domain conditions, bounded compilation and result caches ([ADR-0003](../adr/0003-control-unified-rule-priority-and-ownership.md), [T01](../interfaces/T01_RULE_CONFIGURATION.md)). T01–T19/R1–R4 records are indexed in [testing](../testing/README.md); durable product boundaries live in [product constraints](../product/PRODUCT_CONSTRAINTS.md). |
+| Shared packet runtime | VPP `v26.10` (`4acb320269bc4f3533e35c80afedac38853b2f60`) C `VPP Packet Runtime`, 4-Slab 64B flow layout, Safe Rust `no_std` SVI (`svi-core`/`svi-ffi`, zero C++), Root NFQUEUE and VPN TUN with owner-local HEV/lwIP Direct Egress; configurable FlowOwners and dedicated VPN TUN I/O ([ADR-0005](../adr/0005-datapath-per-worker-flow-and-conntrack.md), [ADR-0006](../adr/0006-datapath-vpn-lwip-direct-egress.md), [ADR-0009](../adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md), [ownership contract](../interfaces/RUNTIME_PACKET_OWNERSHIP_CONTRACT.md)). Controlled Pixel Root/VPN N1/N3: [S303](../testing/2026-10-22_S303_ANDROID_CONFIGURABLE_TOPOLOGY.md). V1 cross-platform joint acceptance: [S339](../testing/2026-12-05_S339_V1_JOINT_ACCEPTANCE.md). |
+| Rules and configuration | VPP-owned persistent configuration, unified whole-rule priority, groups/bindings, Boolean/static/CT/protocol/domain conditions, bounded compilation/result caches, and immutable `.skimg` `mmap` / `Resource Scope` foundation ([ADR-0003](../adr/0003-control-unified-rule-priority-and-ownership.md), [ADR-0010](../adr/0010-control-immutable-skimg-mmap-and-resource-scope.md), [T01](../interfaces/T01_RULE_CONFIGURATION.md)). T01–T19/R1–R4 records are indexed in [testing](../testing/README.md); durable product boundaries live in [product constraints](../product/PRODUCT_CONSTRAINTS.md). |
 | Original-path DNS | Root/VPN UDP/TCP, IPv4/IPv6, QName/CNAME policy and normal query/reply observations ([ADR-0007](../adr/0007-dns-application-filtering-and-proxy.md)). [S314](../testing/2026-10-23_S314_VPN_TCP_DNS.md) composes the first-stage qualification; S310–S313 retain individual scopes. |
 | Optional DNS proxy | Root/VPN client UDP/TCP replacement, current policy, ordinary upstreams and bounded cancellation/return paths. S315–S318 records in [testing](../testing/README.md) retain each Adapter's qualification. Original-path denial is DROP; complete-message proxy denial is REFUSED, resolution failure SERVFAIL. |
 | DNS data and routing | Owner-local answer cache, independent policy for coalesced queries, ordered primary/backup resolvers, resolution views and local exceptions: [S319](../testing/2026-10-27_S319_DNS_ANSWER_CACHE.md), [S320](../testing/2026-10-27_S320_DNS_COALESCING.md), [S321](../testing/2026-10-29_S321_ORDERED_DNS_ROUTING.md). |
@@ -41,14 +41,17 @@ The seven C areas under [`src/product/`](../../src/product/) share one
 | [vpp](../../src/product/vpp/) | Product plugin, packet graph, Flow expiry, DNS owner, observation and diagnostics |
 | [include](../../src/product/include/) | Public typed ABI and headers ([interface map](../INTERFACE_SPECIFICATION.md)) |
 
-The [11-crate Rust workspace](../../Cargo.toml) uses one root [Cargo.lock](../../Cargo.lock).
+The [14-crate Rust workspace](../../Cargo.toml) uses one root [Cargo.lock](../../Cargo.lock).
 Under [`crates/`](../../crates/):
 
-- `control-ipc` owns the protocol, client and transport. `product-core` dispatches requests and
-  manages sessions and rules; `product-native-sys` binds the native transport.
-- `product-observation` defines observation data and `product-store` owns SQLite persistence.
-- `product-host` builds `sakamoto-product-core-host`; `product-runtime-ffi` exports the runtime ABI.
-- `sakamoto-ui` shares NSH features across `sakamoto-ui-linux` and `sakamoto-ui-android`.
+- `control-ipc` owns the protocol, client and transport; `product-core` dispatches requests and
+  manages sessions/rules; `product-native-sys` binds the native transport; `skimg` owns the
+  immutable `.skimg` binary policy image format ([ADR-0010](../adr/0010-control-immutable-skimg-mmap-and-resource-scope.md)).
+- `svi-core` (`#![no_std]`, `#![forbid(unsafe_code)]`) and `svi-ffi` implement SVI batch protocol
+  verification statically linked into `product_core_plugin.so` ([ADR-0009](../adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md)).
+- `product-observation` defines observation data and `product-store` owns SQLite persistence;
+  `product-host` builds `sakamoto-product-core-host`; `product-runtime-ffi` exports the runtime ABI.
+- `sakamoto-ui` shares NSH features across `sakamoto-ui-linux` and `sakamoto-ui-android`;
   `product-e2e` exercises the integrated UI and service.
 
 | Platform and verification | Entry |

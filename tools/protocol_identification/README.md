@@ -14,9 +14,8 @@ portable reference use; see [naming/provenance rules](../../docs/reference/NAMIN
 | --- | --- |
 | `vpp_lpi_source_shape_inventory.sh`, `vpp_stellar_lpi_wrapper_inventory.sh` | Read external source shape, API and provenance; no source import |
 | `vpp_lpi_corpus_inventory.sh`, `vpp_lpi_expected_alias_inventory.py` | Read external corpus metadata/expected aliases; no sample import or accuracy/release claim |
-| `libprotoident_android_build_probe.sh`, `stellar_lpi_wrapper_android_build_probe.sh` | Standalone external-library compile/link probes; require explicit source/NDK prerequisites and write only generated output |
 | `lpi_provider_source_intake_gate.sh` | Inspect supplied source-package evidence; not a legal/vendor approval |
-| `probe_build_root.sh`, `probe_generation.sh` | Shared bounded output/provenance helpers, not standalone Product runners |
+| `probe_generation.sh` | Shared source-tree hashing/counting helpers, not a standalone Product runner |
 
 No probe was rerun as part of repository organization. Historical PASS observations
 remain in [reference documents](../../docs/reference/README.md) with their original dates.
@@ -24,10 +23,13 @@ remain in [reference documents](../../docs/reference/README.md) with their origi
 ## Retired C++-dependent entrypoints
 
 `stellar_lpi_wrapper_host_payload_probe.sh` and
-`stellar_lpi_wrapper_host_pcap_probe.sh` compiled the removed C++ recognition model.
+`stellar_lpi_wrapper_host_pcap_probe.sh` compiled the removed C++ recognition model,
+and `libprotoident_android_build_probe.sh` and
+`stellar_lpi_wrapper_android_build_probe.sh` compiled the retired C++ `libprotoident`
+stack removed by ADR-0009 (their unused `probe_build_root.sh` helper has been removed).
 The old `run_s61_reference_probes.sh` aggregate and
 `tests/android/s61-vpp-reference-inventory-contract-test.sh` depended on that same
-removed seam. The Android contract stub has been deleted. The three tool
+removed seam. The Android contract stub has been deleted. All five retired tool
 entrypoints fail immediately with `RETIRED` and exit code 2, before builds,
 writes, external source reads or device operations.
 

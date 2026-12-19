@@ -27,11 +27,12 @@ Files: usr/lib/sakamoto/vpp/bin/vpp usr/lib/sakamoto/vpp/lib/lib*.so*
 Copyright: FD.io VPP Contributors
 License: Apache-2.0
 Comment:
- Bundled FD.io VPP runtime and shared libraries built from pinned official
- revision 9258530f3804a152578ce11cc7c8a1e9eab88ed0 with the 7 audited Sakamoto
- core patches (`src/product/vpp/patches/core/`). Full Apache-2.0 license text
- on Debian systems is available at `/usr/share/common-licenses/Apache-2.0' and
- summarized in `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES'.
+ Bundled FD.io VPP `v26.10` runtime and shared libraries built from pinned
+ official revision 4acb320269bc4f3533e35c80afedac38853b2f60 with the 6 audited
+ Sakamoto core patches (`src/product/vpp/patches/core/`). Full Apache-2.0
+ license text on Debian systems is available at
+ `/usr/share/common-licenses/Apache-2.0' and summarized in
+ `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES'.
 
 Files:
  usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so
@@ -41,8 +42,10 @@ License: AGPL-3.0-only
 Comment:
  Sakamoto-authored VPP plugin and API schema compiled under AGPL-3.0-only,
  incorporating `product_flow_tcp.c` (BSD-2-Clause) and statically linking
- pinned third-party dependencies (`third_party/hev`, `third_party/mbedtls`,
- `third_party/cares`, `third_party/rax`, and `third_party/libprotoident`).
+ Sakamoto's Safe Rust protocol verifier (`crates/svi-core`, `crates/svi-ffi`,
+ `AGPL-3.0-only`) together with pinned third-party C dependencies
+ (`third_party/hev`, `third_party/mbedtls`, `third_party/cares`, and
+ `third_party/rax`).
 
 Files: third_party/hev/*
 Copyright:
@@ -79,14 +82,13 @@ Comment:
  Statically compiled Valkey/Redis Rax radix tree (Valkey commit
  05a9c29c62538519d870d6512978f80ac58a758f).
 
-Files: third_party/libprotoident/*
-Copyright: University of Waikato WAND Group and contributors
-License: LGPL-3.0-or-later
+Files: crates/svi-core/* crates/svi-ffi/* crates/skimg/*
+Copyright: 2026 Sakamoto Project Contributors
+License: AGPL-3.0-only
 Comment:
- Statically linked libprotoident (`97a8efecd257ec09f652374399f27b3a65db7d0a`).
- Full LGPL-3.0 license text is available on Debian systems at
- `/usr/share/common-licenses/LGPL-3' and source/relinking details are provided
- in `/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES'.
+ Own-authored Sakamoto Rust crates (`svi-core` / `svi-ffi` Safe Rust `#![no_std]`
+ protocol verifier and `skimg` immutable `.skimg` policy image format) with zero
+ third-party runtime dependencies, licensed solely under AGPL-3.0-only.
 
 Files: crates/sakamoto-ui/* crates/sakamoto-ui-linux/* crates/product-core/*
 Copyright:
@@ -183,15 +185,6 @@ License: Apache-2.0
  .
  On Debian and Ubuntu systems, the complete text of the Apache License,
  Version 2.0, can be found in `/usr/share/common-licenses/Apache-2.0'.
-
-License: LGPL-3.0-or-later
- This library is free software: you can redistribute it and/or modify it under
- the terms of the GNU Lesser General Public License as published by the Free
- Software Foundation, either version 3 of the License, or (at your option) any
- later version.
- .
- On Debian and Ubuntu systems, the complete text of the GNU Lesser General
- Public License, Version 3, can be found in `/usr/share/common-licenses/LGPL-3'.
 
 License: Unicode-3.0
  Applies to ICU4X and Unicode data crates (Copyright Unicode, Inc.) used in

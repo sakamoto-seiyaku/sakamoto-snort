@@ -22,6 +22,8 @@ ENTRIES = (
     "docs/adr/0006-datapath-vpn-lwip-direct-egress.md",
     "docs/adr/0007-dns-application-filtering-and-proxy.md",
     "docs/adr/0008-platform-android-vpn-async-uid.md",
+    "docs/adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md",
+    "docs/adr/0010-control-immutable-skimg-mmap-and-resource-scope.md",
     "docs/product/README.md",
     "docs/product/PRODUCT_CONSTRAINTS.md",
     "docs/reference/README.md",
