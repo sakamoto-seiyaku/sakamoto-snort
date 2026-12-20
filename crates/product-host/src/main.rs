@@ -1,3 +1,4 @@
+mod app_catalog;
 mod linux_control;
 
 use sakamoto_product_core_lib::{

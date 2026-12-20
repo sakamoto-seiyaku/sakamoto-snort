@@ -214,6 +214,7 @@ files = [
   { path = "tests/host/product_skimg2_test.c", kind = "executable", entrypoint = "sakamoto-product-skimg2-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_vpn_pending_slots_test.c", kind = "executable", entrypoint = "sakamoto-product-vpn-pending-slots-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/root_buffer_geometry_test.py", kind = "executable", entrypoint = "tests/host/root_buffer_geometry_test.py", owner = "H", required_inputs = [], gate = "supplement" },
+  { path = "tests/host/standard_rules_contract_test.py", kind = "executable", entrypoint = "tests/host/standard_rules_contract_test.py", owner = "C", required_inputs = [], gate = "supplement" },
   { path = "tests/host/vpp_handoff_idle_test.py", kind = "differential", entrypoint = "tests/host/vpp_handoff_idle_test.py", owner = "G", required_inputs = ["patched Android VPP handoff.c"], gate = "qualification" },
   { path = "tests/host/fixture-build/batch/batch_common.py", kind = "fixture", entrypoint = "tests/host/product_external_batch_test.py", owner = "G", required_inputs = ["root-build"], gate = "indirect" },
   { path = "tests/host/fixture-build/batch/external_batch.py", kind = "fixture", entrypoint = "tests/host/product_external_batch_test.py", owner = "G", required_inputs = ["root-build"], gate = "indirect" },

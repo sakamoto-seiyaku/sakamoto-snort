@@ -6,10 +6,13 @@ use super::Store;
 use crate::app::Coordinator;
 use crate::client::DnsUpstreamState;
 use crate::shared::widgets::{
-    card, diag_block, info_row, primary_button, secondary_button, styled_input,
+    card, chip_button, diag_block, info_row, primary_button, secondary_button, styled_input,
 };
 use nsh_base::{switch, theme};
 use nsh_core::prelude::*;
+use sakamoto_control_ipc::{
+    summarize_dns_config_spec, DnsPresetMode, BUILTIN_DNS_PRESETS,
+};
 
 pub fn settings_tab(store: Store, app: Coordinator) -> impl IntoElement {
     scroll().flex_1().child(
@@ -33,24 +36,90 @@ fn format_dns_state(state: &DnsUpstreamState) -> String {
 }
 
 fn dns_settings_card(store: Store, app: Coordinator) -> impl IntoElement {
+    let mut preset_chips = view().flex_row().flex_wrap().gap_2();
+    for preset in BUILTIN_DNS_PRESETS {
+        let pid = preset.id;
+        let label = preset.label;
+        preset_chips = preset_chips.child(chip_button(
+            label,
+            move || store.dns_preset_id.with(|id| id == pid),
+            move || store.dns_preset_id.set(pid.to_string()),
+        ));
+    }
+
     card()
         .child(
-            text("DNS 策略配置 (ADR-0007)")
+            text("加密 DNS 与解析策略 (DoT / DoH / ADR-0007)")
                 .text_base()
                 .font_weight(FontWeight::BOLD)
                 .text_color(move || theme().foreground),
         )
         .child(
-            text("默认遵循系统解析器（直连放行）；仅在显式开启时将 DNS 查询代理至指定的上游 IP:端口。")
+            text("默认遵循系统解析器；支持一键切换 Cloudflare / Google / Quad9 / AdGuard 的 DoT、DoH 与 DoH+DoT 回退，并核验运行态摘要。")
                 .text_xs()
                 .text_color(move || theme().muted_foreground),
         )
-        .child(info_row("已保存 DNS", move || {
-            store.dns_saved.with(format_dns_state)
+        .child(info_row("已保存 DNS 策略", move || {
+            store.dns_saved_spec.with(|spec| match spec {
+                Some(s) => summarize_dns_config_spec(s),
+                None => store.dns_saved.with(format_dns_state),
+            })
         }))
-        .child(info_row("已生效 DNS", move || {
-            store.dns_active.with(format_dns_state)
+        .child(info_row("运行态核验", move || {
+            let applied = store.dns_spec_applied.get();
+            let digest = store.dns_spec_digest.get();
+            let active_fallback = store.dns_active.with(format_dns_state);
+            match (applied, digest) {
+                (true, Some(d)) => format!("已生效 · digest={d}"),
+                (true, None) => format!("已生效 ({active_fallback})"),
+                (false, Some(d)) => format!("已保存待同步 · digest={d}"),
+                (false, None) => format!("未激活 ({active_fallback})"),
+            }
         }))
+        .child(
+            text("一键加密 DNS 预设")
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(preset_chips)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(chip_button(
+                    "DoT (853)",
+                    move || store.dns_preset_mode.get() == DnsPresetMode::Dot,
+                    move || store.dns_preset_mode.set(DnsPresetMode::Dot),
+                ))
+                .child(chip_button(
+                    "DoH (443)",
+                    move || store.dns_preset_mode.get() == DnsPresetMode::Doh,
+                    move || store.dns_preset_mode.set(DnsPresetMode::Doh),
+                ))
+                .child(chip_button(
+                    "DoH + DoT 回退",
+                    move || store.dns_preset_mode.get() == DnsPresetMode::DohWithDotFallback,
+                    move || store.dns_preset_mode.set(DnsPresetMode::DohWithDotFallback),
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(primary_button(
+                    "应用所选加密 DNS 预设",
+                    move || app.rules_busy(),
+                    move || store.apply_dns_preset(app),
+                ))
+                .child(secondary_button(
+                    "恢复系统默认解析器",
+                    move || app.rules_busy(),
+                    move || store.reset_dns_to_system_default(app),
+                )),
+        )
         .child(
             view()
                 .flex_row()
@@ -59,9 +128,9 @@ fn dns_settings_card(store: Store, app: Coordinator) -> impl IntoElement {
                 .child(
                     text(move || {
                         if store.dns_enabled.get() {
-                            "编辑模式：可选自定义 DNS 代理（已启用）"
+                            "自定义 UDP 代理（已启用）"
                         } else {
-                            "编辑模式：系统默认解析器（默认）"
+                            "自定义 UDP 代理（关闭）"
                         }
                     })
                     .text_sm()
@@ -106,13 +175,39 @@ fn dns_settings_card(store: Store, app: Coordinator) -> impl IntoElement {
                     ))
             },
         ))
+        .child(when(
+            move || store.dns_enabled.get() || store.dns_dirty.get(),
+            move || {
+                view().flex_row().gap_2().child(secondary_button(
+                    "保存 DNS 配置",
+                    move || app.rules_busy(),
+                    move || store.save_dns_settings(app),
+                ))
+            },
+        ))
         .child(
-            view().flex_row().gap_2().child(primary_button(
-                "保存 DNS 配置",
-                move || app.rules_busy(),
-                move || store.save_dns_settings(app),
-            )),
+            text("高级 DNS 策略表达式 (config_spec)")
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
         )
+        .child(
+            styled_input(
+                move || store.dns_spec_text.get(),
+                "例如 off 或\nupstream 0 dot cloudflare-dns.com 1.1.1.1 853\nroute 0 0",
+                move |v: &str| {
+                    store.dns_spec_dirty.set(true);
+                    store.dns_spec_text.set(v.to_owned());
+                },
+            )
+            .multiline(true)
+            .min_h(px(64.0)),
+        )
+        .child(view().flex_row().gap_2().child(secondary_button(
+            "校验并保存高级 DNS 策略",
+            move || app.rules_busy(),
+            move || store.save_dns_spec_text(app),
+        )))
         .child(crate::shared::feedback::feedback(store.dns_feedback))
 }
 

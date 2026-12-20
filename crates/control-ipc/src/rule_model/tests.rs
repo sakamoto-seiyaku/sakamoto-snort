@@ -491,6 +491,8 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
             port: 5353,
         }),
         dns_spec: None,
+        dns_spec_applied: false,
+        dns_spec_digest: None,
         active_dns: Some(DnsEndpointState {
             enabled: false,
             address: None,
@@ -644,6 +646,8 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
             port: 443,
         }),
         dns_spec: Some(wire_spec.clone()),
+        dns_spec_applied: true,
+        dns_spec_digest: Some("0123456789abcdef".into()),
         configuration: None,
         export_error: None,
     });
@@ -666,12 +670,14 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
         dns: None,
         active_dns: None,
         dns_spec: None,
+        dns_spec_applied: false,
+        dns_spec_digest: None,
         configuration: None,
         export_error: None,
     });
     let wire_no_spec_val = serde_json::to_value(&vpp_without_spec).unwrap();
     assert!(wire_no_spec_val.get("dns_spec").is_none());
-    assert_eq!(wire_no_spec_val.as_object().unwrap().len(), 14);
+    assert_eq!(wire_no_spec_val.as_object().unwrap().len(), 15);
     assert_eq!(
         serde_json::from_value::<RulesDocumentReply>(wire_no_spec_val).unwrap(),
         vpp_without_spec

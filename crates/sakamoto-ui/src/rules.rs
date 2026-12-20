@@ -1,8 +1,10 @@
 //! Public editor helpers and protocol limits retained for Wave 0 consumers.
 pub use crate::features::rules::{
-    delete_rule, extract_network_gates, merge_quick_rule_from_activity, merge_standard_preset,
-    standard_preset_pack, upsert_rule, NetworkGateSummary, RuleForm, PRESET_PACK_SOURCE,
-    QUICK_RULE_SOURCE, USER_RULE_SOURCE,
+    delete_rule, disable_standard_pack, extract_network_gates, inspect_standard_mode,
+    merge_quick_rule_from_activity, merge_quick_rule_from_activity_action, merge_standard_pack,
+    merge_standard_preset, standard_preset_pack, upsert_rule, NetworkGateSummary, QuickRuleAction,
+    RuleForm, StandardRuleAction, PRESET_PACK_SOURCE, QUICK_RULE_SOURCE, STANDARD_PACK_VERSION,
+    USER_RULE_SOURCE,
 };
 pub use crate::features::rules::{
     describe_vpp_result, normalize_dst_cidr_pair, DirectRuleFields, DomainList, DomainListSyntax,

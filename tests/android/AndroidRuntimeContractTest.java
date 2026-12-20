@@ -67,6 +67,7 @@ public final class AndroidRuntimeContractTest {
         applicationProtocolCatalogOwnsStablePolicyIdentity();
         releaseDiagnosticsExportIsDesensitizedAndFeedbackReady();
         runtimeHealthAndCatalogExposeStableUserFacingSeams();
+        vpnUidBrokerV2AndAppsCatalogDirectDispatchContracts(java.nio.file.Paths.get(args[1]));
         System.out.println("android runtime contract: PASS");
     }
 
@@ -1648,6 +1649,35 @@ public final class AndroidRuntimeContractTest {
                         && ReleaseDiagnosticsExport.feedbackSummary().contains(
                         "Compatibility report"),
                 "feedback summary is user-findable from the UI action");
+    }
+
+    private static void vpnUidBrokerV2AndAppsCatalogDirectDispatchContracts(Path sources)
+            throws IOException {
+        String broker = new String(Files.readAllBytes(sources.resolve("VpnUidBroker.java")),
+                StandardCharsets.UTF_8);
+        check(broker.contains("MAGIC = 0x53323930")
+                        && broker.contains("REQ_BATCH_KIND = 3")
+                        && broker.contains("RESP_BATCH_KIND = 4")
+                        && broker.contains("MAX_BATCH = 16")
+                        && broker.contains("MAX_REQ_BYTES + 1")
+                        && broker.contains("static int handleBatch("),
+                "VpnUidBroker hard-cuts to Wire Protocol v2 micro-batch SEQPACKET with oversize probe");
+        String service = new String(Files.readAllBytes(sources.resolve("RuntimeService.java")),
+                StandardCharsets.UTF_8);
+        check(service.contains("IPC_APPS_CATALOG = 7")
+                        && service.contains("ApplicationCatalogSnapshot"),
+                "RuntimeService handles IPC_APPS_CATALOG directly via ApplicationCatalogSnapshot");
+        String catalog = new String(
+                Files.readAllBytes(sources.resolve("ApplicationCatalogSnapshot.java")),
+                StandardCharsets.UTF_8);
+        check(catalog.contains("DEFAULT_TTL_MS = 60_000L")
+                        && catalog.contains("DEFAULT_TIMEOUT_MS = 3_000L")
+                        && catalog.contains("MAX_ITEMS = 4_096")
+                        && catalog.contains("invalidationSeq")
+                        && catalog.contains("loadAndStore")
+                        && catalog.contains("RejectedExecutionException")
+                        && catalog.contains("isHighSurrogate"),
+                "ApplicationCatalogSnapshot enforces bounded TTL, timeout, entry cap, seq-safe writeback, and surrogate-safe truncation");
     }
 
     private static void check(boolean condition, String message) {

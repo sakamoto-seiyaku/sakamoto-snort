@@ -6,18 +6,22 @@ use super::{
     PROTOCOL_UDP, UID_ANY,
 };
 use crate::{client::RulesSnapshot, UiContext};
-use sakamoto_control_ipc::{ActivityItem, ActivityKind};
+use sakamoto_control_ipc::{
+    rule_observe_uid, set_rule_observe_binding, ActivityItem, ActivityKind,
+};
 
-pub(crate) async fn submit_quick_rule(
+pub use crate::app::QuickRuleAction;
+
+pub(crate) async fn submit_quick_rule_action(
     ctx: &UiContext,
     item: ActivityItem,
-    allow: bool,
+    action: QuickRuleAction,
 ) -> Result<(RulesSnapshot, String), String> {
     let snap = ctx
         .export_rules()
         .await
         .map_err(|e| format!("读取当前规则失败: {}", e.display_text()))?;
-    let (merged, name) = merge_quick_rule_from_activity(&snap.document, &item, allow)
+    let (merged, name) = merge_quick_rule_from_activity_action(&snap.document, &item, action)
         .map_err(|e| format!("生成快捷规则失败: {e}"))?;
     let updated = ctx
         .import_rules(snap.saved_revision, merged)
@@ -28,12 +32,29 @@ pub(crate) async fn submit_quick_rule(
 
 pub const QUICK_RULE_SOURCE: &str = "sakamoto-ui-quick";
 
-/// Build and merge a one-click ALLOW or DROP unified VPP rule from an Activity item
-/// (Connection or DNS) into the existing authoritative document.
+/// Backward-compatible 2-action wrapper (ALLOW / DROP).
 pub fn merge_quick_rule_from_activity(
     existing: &RuleDocument,
     item: &ActivityItem,
     allow: bool,
+) -> Result<(RuleDocument, String), String> {
+    merge_quick_rule_from_activity_action(
+        existing,
+        item,
+        if allow {
+            QuickRuleAction::Allow
+        } else {
+            QuickRuleAction::Drop
+        },
+    )
+}
+
+/// Build and merge a one-click ALLOW / REJECT / DROP / SHADOW unified VPP rule from
+/// an Activity item (Connection or DNS) into the existing authoritative document.
+pub fn merge_quick_rule_from_activity_action(
+    existing: &RuleDocument,
+    item: &ActivityItem,
+    quick_action: QuickRuleAction,
 ) -> Result<(RuleDocument, String), String> {
     let mut next = existing.clone();
     next.format = CONFIG_FORMAT_V1.to_string();
@@ -41,12 +62,23 @@ pub fn merge_quick_rule_from_activity(
         return Err(format!("规则数量已达上限 {MAX_RULES} 条，无法创建快捷规则"));
     }
 
-    let action = if allow { ACTION_ALLOW } else { ACTION_DROP };
-    let action_tag = if allow { "允许" } else { "拦截" };
-    let uid = if item.uid == UID_ANY {
+    let action = match quick_action {
+        QuickRuleAction::Allow => ACTION_ALLOW,
+        QuickRuleAction::Reject | QuickRuleAction::Drop | QuickRuleAction::Shadow => ACTION_DROP,
+    };
+    let want_reject = matches!(quick_action, QuickRuleAction::Reject);
+    let want_shadow = matches!(quick_action, QuickRuleAction::Shadow);
+    let action_tag = quick_action.tag();
+    let target_uid = if item.uid == UID_ANY {
         UID_ANY
     } else {
         item.uid
+    };
+    let rule_uid = if want_shadow { UID_ANY } else { target_uid };
+    let priority = if matches!(quick_action, QuickRuleAction::Allow) {
+        10
+    } else {
+        20
     };
 
     // Prefer domain-list rule for DNS records (or connections with an observed domain)
@@ -58,7 +90,7 @@ pub fn merge_quick_rule_from_activity(
     {
         let normalized_domain = domain.trim_end_matches('.').to_ascii_lowercase();
         if !normalized_domain.is_empty() && normalized_domain.is_ascii() {
-            let list_name = quick_domain_list_name(allow, &normalized_domain);
+            let list_name = quick_domain_list_name(quick_action, &normalized_domain);
             let entry_text = format!("descendants {normalized_domain}");
             let list_idx = if let Some(pos) = next
                 .lists
@@ -94,12 +126,16 @@ pub fn merge_quick_rule_from_activity(
                 DirectRuleFields::encode_domain_list_expr(list_idx)
                     .ok_or_else(|| format!("域名列表索引 {list_idx} 超出编码上限"))?,
             );
-            if next.rules.iter().any(|r| {
+            if next.rules.iter().enumerate().any(|(idx, r)| {
                 r.source == QUICK_RULE_SOURCE
+                    && r.reject_action.unwrap_or(false) == want_reject
+                    && rule_observe_uid(&next, idx) == want_shadow.then_some(target_uid)
                     && DirectRuleFields::parse(&r.definition)
                         .ok()
                         .is_some_and(|f| {
-                            f.uid == uid && f.action == action && f.expression_hex == expr_hex
+                            f.uid == rule_uid
+                                && f.action == action
+                                && f.expression_hex == expr_hex
                         })
             }) {
                 return Ok((next, rule_name));
@@ -107,10 +143,10 @@ pub fn merge_quick_rule_from_activity(
             let fields = DirectRuleFields {
                 version: 0,
                 base_version: 0,
-                uid,
+                uid: rule_uid,
                 network_context: NETWORK_ANY,
                 ifindex: IFINDEX_ANY,
-                priority: if allow { 10 } else { 20 },
+                priority,
                 order: next_rule_order(&next.rules),
                 protocol: PROTOCOL_ANY,
                 direction: DIRECTION_OUTPUT,
@@ -125,11 +161,15 @@ pub fn merge_quick_rule_from_activity(
             };
             let def = fields.format();
             DirectRuleFields::parse(&def)?;
-            next.rules.push(RuleEntry::new(
-                rule_name.clone(),
-                QUICK_RULE_SOURCE,
-                def,
-            ));
+            let mut entry = RuleEntry::new(rule_name.clone(), QUICK_RULE_SOURCE, def);
+            if action == ACTION_DROP {
+                entry.reject_action = Some(want_reject);
+            }
+            let pos = next.rules.len();
+            next.rules.push(entry);
+            if want_shadow {
+                set_rule_observe_binding(&mut next, pos, Some(target_uid))?;
+            }
             return Ok((next, rule_name));
         }
     }
@@ -158,12 +198,14 @@ pub fn merge_quick_rule_from_activity(
         item.dst_ip.clone()
     };
     let rule_name = truncate_utf8(&format!("快捷{action_tag}: {label_target}"), 62);
-    if next.rules.iter().any(|r| {
+    if next.rules.iter().enumerate().any(|(idx, r)| {
         r.source == QUICK_RULE_SOURCE
+            && r.reject_action.unwrap_or(false) == want_reject
+            && rule_observe_uid(&next, idx) == want_shadow.then_some(target_uid)
             && DirectRuleFields::parse(&r.definition)
                 .ok()
                 .is_some_and(|f| {
-                    f.uid == uid
+                    f.uid == rule_uid
                         && f.action == action
                         && f.protocol == protocol
                         && f.dst_cidr == dst_cidr
@@ -177,10 +219,10 @@ pub fn merge_quick_rule_from_activity(
     let fields = DirectRuleFields {
         version: 0,
         base_version: 0,
-        uid,
+        uid: rule_uid,
         network_context: NETWORK_ANY,
         ifindex: IFINDEX_ANY,
-        priority: if allow { 10 } else { 20 },
+        priority,
         order: next_rule_order(&next.rules),
         protocol,
         direction: DIRECTION_OUTPUT,
@@ -195,11 +237,15 @@ pub fn merge_quick_rule_from_activity(
     };
     let def = fields.format();
     DirectRuleFields::parse(&def)?;
-    next.rules.push(RuleEntry::new(
-        rule_name.clone(),
-        QUICK_RULE_SOURCE,
-        def,
-    ));
+    let mut entry = RuleEntry::new(rule_name.clone(), QUICK_RULE_SOURCE, def);
+    if action == ACTION_DROP {
+        entry.reject_action = Some(want_reject);
+    }
+    let pos = next.rules.len();
+    next.rules.push(entry);
+    if want_shadow {
+        set_rule_observe_binding(&mut next, pos, Some(target_uid))?;
+    }
     Ok((next, rule_name))
 }
 
@@ -222,9 +268,9 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     out
 }
 
-fn quick_domain_list_name(allow: bool, normalized_domain: &str) -> String {
-    let tag = if allow { "allow" } else { "drop" };
-    let sanitized = sanitize_short_name(normalized_domain, 30);
+fn quick_domain_list_name(action: QuickRuleAction, normalized_domain: &str) -> String {
+    let tag = action.slug();
+    let sanitized = sanitize_short_name(normalized_domain, 28);
     // FNV-1a 64-bit hash prevents collisions when two long domains share a prefix.
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in normalized_domain.as_bytes() {

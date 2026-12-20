@@ -5,7 +5,10 @@ use crate::shared::widgets::{
 use crate::{app::Coordinator, ProfileSelector};
 use nsh_base::{switch, theme};
 use nsh_core::prelude::*;
-use sakamoto_control_ipc::RuntimeState;
+use sakamoto_control_ipc::{
+    inspect_standard_mode, summarize_dns_config_spec, DnsConfigSpec, RuleDocument, RuntimeState,
+    StandardRuleAction, STANDARD_PACK_VERSION,
+};
 
 pub fn status_tab(store: Store, app: Coordinator) -> impl IntoElement {
     let mut body = view()
@@ -13,7 +16,8 @@ pub fn status_tab(store: Store, app: Coordinator) -> impl IntoElement {
         .gap_3()
         .child(fault_alert_banner(store, app))
         .child(runtime_health_card(store, app))
-        .child(lifecycle_controls_card(store, app));
+        .child(lifecycle_controls_card(store, app))
+        .child(standard_mode_quick_card(app));
     if let Some(selector) = app.context().capabilities.selector {
         body = body.child(profile_card(store, selector));
     }
@@ -213,6 +217,126 @@ fn runtime_health_card(store: Store, app: Coordinator) -> impl IntoElement {
                     .unwrap_or_else(|| "-".to_string())
             })
         }))
+        .child(info_row("加密 DNS 状态", move || {
+            match app.rules_snapshot() {
+                Some(snap) => {
+                    let summary = snap
+                        .dns_spec
+                        .as_ref()
+                        .map(summarize_dns_config_spec)
+                        .unwrap_or_else(|| summarize_dns_config_spec(&DnsConfigSpec::Off));
+                    let applied = if snap.dns_spec_applied {
+                        "已生效"
+                    } else {
+                        "已保存/待启动"
+                    };
+                    format!("{summary} ({applied})")
+                }
+                None => "-".to_string(),
+            }
+        }))
+}
+
+fn standard_mode_quick_card(app: Coordinator) -> impl IntoElement {
+    let summary = computed(move || match app.rules_snapshot() {
+        Some(snap) => inspect_standard_mode(&snap.document),
+        None => inspect_standard_mode(&RuleDocument::empty()),
+    });
+
+    card()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(format!("标准规则模式 (v{STANDARD_PACK_VERSION})"))
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(move || {
+                        let s = summary.get();
+                        if s.enabled {
+                            format!(
+                                "已启用 · {} · {} 域名",
+                                s.installed_action
+                                    .map(StandardRuleAction::label)
+                                    .unwrap_or("已启用"),
+                                s.installed_domains
+                            )
+                        } else {
+                            format!("未启用 ({} 条内置低误报域名)", s.catalog_total_domains)
+                        }
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().primary),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(chip_button(
+                    "拒绝 REJECT",
+                    move || app.standard_action() == StandardRuleAction::Reject,
+                    move || app.set_standard_action(StandardRuleAction::Reject),
+                ))
+                .child(chip_button(
+                    "丢弃 DROP",
+                    move || app.standard_action() == StandardRuleAction::Drop,
+                    move || app.set_standard_action(StandardRuleAction::Drop),
+                ))
+                .child(chip_button(
+                    "仅观察 SHADOW",
+                    move || app.standard_action() == StandardRuleAction::Shadow,
+                    move || app.set_standard_action(StandardRuleAction::Shadow),
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(primary_button(
+                    "一键启用 / 更新标准规则",
+                    move || app.rules_busy(),
+                    move || app.apply_standard_mode(app.standard_action()),
+                ))
+                .child(when(
+                    move || summary.get().enabled,
+                    move || {
+                        secondary_button(
+                            "关闭标准规则",
+                            move || app.rules_busy(),
+                            move || app.disable_standard_mode(),
+                        )
+                    },
+                )),
+        )
+        .child(when(
+            move || app.rules_feedback().is_some(),
+            move || {
+                text(move || app.rules_feedback().unwrap_or_default())
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            move || app.rules_error().is_some(),
+            move || {
+                text(move || {
+                    app.rules_error()
+                        .map(|e| e.display_text())
+                        .unwrap_or_default()
+                })
+                .text_xs()
+                .text_color(move || theme().destructive)
+            },
+        ))
 }
 
 fn lifecycle_controls_card(store: Store, app: Coordinator) -> impl IntoElement {

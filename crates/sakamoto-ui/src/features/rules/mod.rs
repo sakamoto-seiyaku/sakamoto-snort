@@ -11,9 +11,15 @@ pub(crate) use view::rules_tab;
 pub use form::{
     delete_rule, extract_network_gates, upsert_rule, NetworkGateSummary, RuleForm, USER_RULE_SOURCE,
 };
-pub use preset::{merge_standard_preset, standard_preset_pack, PRESET_PACK_SOURCE};
-pub(crate) use quick_rule::submit_quick_rule;
-pub use quick_rule::{merge_quick_rule_from_activity, QUICK_RULE_SOURCE};
+pub use preset::{
+    disable_standard_pack, inspect_standard_mode, merge_standard_pack, merge_standard_preset,
+    standard_preset_pack, StandardRuleAction, PRESET_PACK_SOURCE, STANDARD_PACK_VERSION,
+};
+pub(crate) use quick_rule::submit_quick_rule_action;
+pub use quick_rule::{
+    merge_quick_rule_from_activity, merge_quick_rule_from_activity_action, QuickRuleAction,
+    QUICK_RULE_SOURCE,
+};
 
 pub use sakamoto_control_ipc::{
     describe_vpp_result, normalize_dst_cidr_pair, DirectRuleFields, DomainList, DomainListSyntax,
@@ -50,11 +56,11 @@ mod tests {
         });
 
         let (merged, added_rules, added_lists) = merge_standard_preset(&user_doc).unwrap();
-        assert_eq!(added_rules, 2);
-        assert_eq!(added_lists, 2);
-        assert_eq!(merged.rules.len(), 3);
+        assert_eq!(added_rules, 3);
+        assert_eq!(added_lists, 3);
+        assert_eq!(merged.rules.len(), 4);
         assert_eq!(merged.rules[0].name, "user-allow");
-        // Preset domain lists were placed at indices 1 and 2, so preset rules must point to 1101 and 1102!
+        // Preset domain lists were placed at indices 1, 2, 3!
         assert_eq!(
             DirectRuleFields::parse(&merged.rules[1].definition)
                 .unwrap()
@@ -67,16 +73,22 @@ mod tests {
                 .domain_list_index(),
             Some(2)
         );
+        assert_eq!(
+            DirectRuleFields::parse(&merged.rules[3].definition)
+                .unwrap()
+                .domain_list_index(),
+            Some(3)
+        );
 
         // Idempotent second merge
         let (merged2, added_rules2, added_lists2) = merge_standard_preset(&merged).unwrap();
         assert_eq!(added_rules2, 0);
         assert_eq!(added_lists2, 0);
-        assert_eq!(merged2.rules.len(), 3);
+        assert_eq!(merged2.rules.len(), 4);
 
-        // Overflow rejection when existing already has MAX_RULES - 1 rules
+        // Overflow rejection when existing already has MAX_RULES - 2 rules
         let mut full = RuleDocument::empty();
-        for i in 0..(MAX_RULES - 1) {
+        for i in 0..(MAX_RULES - 2) {
             full.rules.push(RuleEntry::new(
                 format!("r{i}"),
                 USER_RULE_SOURCE,
@@ -250,5 +262,78 @@ mod tests {
         // Repeating the same item_a should be idempotent (deduplicated)
         let (doc3, _) = merge_quick_rule_from_activity(&doc2, &item_a, false).unwrap();
         assert_eq!(doc3.rules.len(), doc2.rules.len());
+    }
+
+    #[test]
+    fn rule_form_shadow_mode_roundtrip_and_quick_rule_four_actions() {
+        let mut form = RuleForm::default();
+        form.name = "shadow-app-443".into();
+        form.shadow_mode = true;
+        form.uid_text = "10088".into();
+        form.dport_text = "443".into();
+
+        let doc = upsert_rule(&RuleDocument::empty(), None, &form).unwrap();
+        assert_eq!(doc.rules.len(), 1);
+        assert_eq!(
+            sakamoto_control_ipc::rule_observe_uid(&doc, 0),
+            Some(10088)
+        );
+        let parsed_fields = DirectRuleFields::parse(&doc.rules[0].definition).unwrap();
+        // Direct rule UID must be UID_ANY when app-scoped SHADOW binding carries target UID.
+        assert_eq!(parsed_fields.uid, UID_ANY);
+
+        let roundtrip = RuleForm::from_entry_in_doc(&doc, 0).unwrap();
+        assert!(roundtrip.shadow_mode);
+        assert_eq!(roundtrip.uid_text, "10088");
+
+        // Switching SHADOW -> REJECT clears the observe binding and restores direct UID.
+        let mut edited = roundtrip;
+        edited.shadow_mode = false;
+        edited.reject_action = true;
+        let doc2 = upsert_rule(&doc, Some(0), &edited).unwrap();
+        assert_eq!(sakamoto_control_ipc::rule_observe_uid(&doc2, 0), None);
+        assert_eq!(doc2.rules[0].reject_action, Some(true));
+        assert_eq!(
+            DirectRuleFields::parse(&doc2.rules[0].definition)
+                .unwrap()
+                .uid,
+            10088
+        );
+
+        // 4-action quick rule from activity: Reject & Shadow
+        let item = ActivityItem {
+            id: "q1".into(),
+            kind: ActivityKind::Connections,
+            uid: 10099,
+            family: 4,
+            protocol: 6,
+            direction: 3,
+            src_ip: "10.0.0.2".into(),
+            src_port: 50001,
+            dst_ip: "93.184.216.34".into(),
+            dst_port: 443,
+            domain: None,
+            qtype: None,
+            rcode: None,
+            action: "allow".into(),
+            rule_name: None,
+            packets: [1, 1],
+            bytes: [64, 64],
+            timestamp_us: 1,
+            network: 1,
+            ct_fastpath: false,
+        };
+        let (doc_rej, _) =
+            merge_quick_rule_from_activity_action(&RuleDocument::empty(), &item, QuickRuleAction::Reject)
+                .unwrap();
+        assert_eq!(doc_rej.rules[0].reject_action, Some(true));
+
+        let (doc_shd, _) =
+            merge_quick_rule_from_activity_action(&RuleDocument::empty(), &item, QuickRuleAction::Shadow)
+                .unwrap();
+        assert_eq!(
+            sakamoto_control_ipc::rule_observe_uid(&doc_shd, 0),
+            Some(10099)
+        );
     }
 }

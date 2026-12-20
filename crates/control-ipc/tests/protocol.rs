@@ -297,6 +297,8 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                     port: 53,
                 }),
                 dns_spec: None,
+                dns_spec_applied: false,
+                dns_spec_digest: None,
                 active_dns: Some(DnsEndpointState {
                     enabled: false,
                     address: None,
@@ -332,6 +334,8 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                 active_versions: vec![],
                 dns: None,
                 dns_spec: None,
+                dns_spec_applied: false,
+                dns_spec_digest: None,
                 active_dns: None,
                 configuration: Some(RuleDocument::empty()),
                 export_error: None,

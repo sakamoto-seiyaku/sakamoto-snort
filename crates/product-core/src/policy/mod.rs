@@ -586,11 +586,54 @@ impl PolicyAuthority {
         self.gc_old_images();
     }
 
+    fn dns_config_digest(dns: &crate::rule_config::DnsConfig) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&dns.enabled.to_le_bytes());
+        mix(&dns.family.to_le_bytes());
+        mix(&dns.port.to_le_bytes());
+        mix(&dns.address);
+        let ep_count = (dns.endpoint_count as usize).min(crate::rule_config::DNS_MAX_ENDPOINTS);
+        let rt_count = (dns.route_count as usize).min(crate::rule_config::DNS_MAX_ROUTES);
+        let ex_count = (dns.exception_count as usize).min(crate::rule_config::DNS_MAX_EXCEPTIONS);
+        mix(&(ep_count as u32).to_le_bytes());
+        mix(&(rt_count as u32).to_le_bytes());
+        mix(&(ex_count as u32).to_le_bytes());
+        for ep in &dns.endpoints[..ep_count] {
+            mix(&ep.transport.to_le_bytes());
+            mix(&ep.family.to_le_bytes());
+            mix(&ep.port.to_le_bytes());
+            mix(&ep.address);
+            mix(&ep.identity);
+        }
+        for rt in &dns.routes[..rt_count] {
+            let c_count = (rt.count as usize).min(crate::rule_config::DNS_MAX_ENDPOINTS);
+            mix(&(c_count as u32).to_le_bytes());
+            for cand in &rt.candidates[..c_count] {
+                mix(&cand.to_le_bytes());
+            }
+        }
+        for ex in &dns.exceptions[..ex_count] {
+            mix(&ex.match_kind.to_le_bytes());
+            mix(&ex.target.to_le_bytes());
+            mix(&ex.route.to_le_bytes());
+            let name_len = (ex.length as usize).min(crate::rule_config::DOMAIN_NAME_BYTES);
+            mix(&(name_len as u32).to_le_bytes());
+            mix(&ex.name[..name_len]);
+        }
+        hash
+    }
+
     fn query_live_state(
         core: Option<&mut ProductCore>,
-    ) -> (u64, u64, u32, Option<DnsEndpointState>) {
+    ) -> (u64, u64, u32, Option<DnsEndpointState>, Option<u64>) {
         let Some(core) = core else {
-            return (0, 0, 0, None);
+            return (0, 0, 0, None, None);
         };
         let (generation, active_rev, active_rules) = match core.query() {
             Ok(st) => (
@@ -600,11 +643,14 @@ impl PolicyAuthority {
             ),
             Err(_) => (core.generation(), 0, 0),
         };
-        let active_dns = match core.query_dns_config() {
-            Ok(st) => Some(CanonicalDnsConfig::endpoint_state_from_c(&st.dns)),
-            Err(_) => None,
+        let (active_dns, live_dns_digest) = match core.query_dns_config() {
+            Ok(st) => (
+                Some(CanonicalDnsConfig::endpoint_state_from_c(&st.dns)),
+                Some(Self::dns_config_digest(&st.dns)),
+            ),
+            Err(_) => (None, None),
         };
-        (generation, active_rev, active_rules, active_dns)
+        (generation, active_rev, active_rules, active_dns, live_dns_digest)
     }
 
     /// Synchronize the latest compiled `.skimg` and canonical `dns_config` to a
@@ -658,7 +704,8 @@ impl PolicyAuthority {
     /// Export canonical saved configuration (works both offline when VPP is
     /// stopped and online when VPP is running).
     pub fn export_document(&self, core: Option<&mut ProductCore>) -> RulesDocumentReply {
-        let (generation, active_revision, _active_count, active_dns) = Self::query_live_state(core);
+        let (generation, active_revision, _active_count, active_dns, live_dns_digest) =
+            Self::query_live_state(core);
         let doc = self.config.to_rule_document();
         let active_versions = if active_revision == self.config.saved_revision {
             self.config
@@ -679,6 +726,7 @@ impl PolicyAuthority {
             0,
             active_versions,
             active_dns,
+            live_dns_digest,
             Some(doc),
         )
     }
@@ -695,8 +743,19 @@ impl PolicyAuthority {
         compiler_status: u32,
         active_versions: Vec<String>,
         active_dns: Option<DnsEndpointState>,
+        live_dns_digest: Option<u64>,
         configuration: Option<RuleDocument>,
     ) -> RulesDocumentReply {
+        let saved_digest = self
+            .config
+            .dns
+            .to_c_dns_config()
+            .ok()
+            .map(|c| Self::dns_config_digest(&c));
+        let dns_spec_applied = match (saved_digest, live_dns_digest) {
+            (Some(s), Some(l)) => s == l,
+            _ => false,
+        };
         RulesDocumentReply::Vpp(RulesVppDocumentReply {
             generation,
             saved_revision: self.config.saved_revision,
@@ -710,6 +769,8 @@ impl PolicyAuthority {
             dns: Some(self.config.dns.to_endpoint_state()),
             active_dns: active_dns.or_else(|| Some(DnsEndpointState::default())),
             dns_spec: Some(self.config.dns.to_spec()),
+            dns_spec_applied,
+            dns_spec_digest: saved_digest.map(|d| format!("{d:016x}")),
             configuration,
             export_error: None,
         })
@@ -752,7 +813,7 @@ impl PolicyAuthority {
             }
         };
 
-        let (live_gen, live_active_rev, _live_active_count, live_active_dns) =
+        let (live_gen, live_active_rev, _live_active_count, live_active_dns, live_dns_digest) =
             Self::query_live_state(core.as_deref_mut());
 
         if expected_saved_revision != self.config.saved_revision {
@@ -766,6 +827,7 @@ impl PolicyAuthority {
                 0,
                 Vec::new(),
                 live_active_dns,
+                live_dns_digest,
                 Some(self.config.to_rule_document()),
             );
         }
@@ -782,6 +844,7 @@ impl PolicyAuthority {
                 0,
                 Vec::new(),
                 live_active_dns,
+                live_dns_digest,
                 None,
             );
         }
@@ -801,6 +864,7 @@ impl PolicyAuthority {
                 0,
                 Vec::new(),
                 live_active_dns,
+                live_dns_digest,
                 None,
             );
         }
@@ -817,6 +881,7 @@ impl PolicyAuthority {
                     failure.code,
                     Vec::new(),
                     live_active_dns,
+                    live_dns_digest,
                     None,
                 );
             }
@@ -836,6 +901,7 @@ impl PolicyAuthority {
                 0,
                 Vec::new(),
                 live_active_dns,
+                live_dns_digest,
                 None,
             );
         }
@@ -856,6 +922,7 @@ impl PolicyAuthority {
                 0,
                 Vec::new(),
                 live_active_dns,
+                live_dns_digest,
                 None,
             );
         }
@@ -896,6 +963,7 @@ impl PolicyAuthority {
             0,
             active_versions,
             live_active_dns,
+            live_dns_digest,
             Some(self.config.to_rule_document()),
         )
     }
@@ -917,7 +985,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        let (live_gen, live_active_rev, live_active_count, live_active_dns) =
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
             Self::query_live_state(core.as_deref_mut());
         if expected_saved_revision != self.config.saved_revision {
             return self.mutation_error_reply(
@@ -965,7 +1033,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        let (live_gen, live_active_rev, live_active_count, live_active_dns) =
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
             Self::query_live_state(core.as_deref_mut());
         if expected_saved_revision != self.config.saved_revision {
             return self.mutation_error_reply(
@@ -1036,7 +1104,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        let (live_gen, live_active_rev, live_active_count, live_active_dns) =
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
             Self::query_live_state(core.as_deref_mut());
         if expected_saved_revision != self.config.saved_revision {
             return self.mutation_error_reply(
@@ -2673,6 +2741,125 @@ mod tests {
             let _ = fs::remove_dir_all(&r8_dir);
             let _ = fs::remove_dir_all(&fresh_dir);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standard_pack_compiles_to_skimg2_in_reject_and_shadow_modes_with_user_allow_override() {
+        use sakamoto_control_ipc::{
+            disable_standard_pack, inspect_standard_mode, merge_standard_pack, RuleDocument,
+            StandardRuleAction,
+        };
+
+        let root = temp_dir("standard-pack-skimg2");
+        let mut auth = PolicyAuthority::open(
+            root.join("canonical-policy.json"),
+            root.join("skimg2"),
+        )
+        .unwrap();
+
+        // 1. Merge 18k+ standard pack in REJECT mode and verify SKIMG002 binary & evaluation.
+        let merged = merge_standard_pack(&RuleDocument::empty(), StandardRuleAction::Reject).unwrap();
+        assert!(merged.total_standard_domains >= 10_000);
+        let json = serde_json::to_string(&merged.document).unwrap();
+        let RulesDocumentReply::Vpp(rep) = auth.import_document(&json, 1, None) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(rep.result, RULE_CONFIG_OK, "standard pack import failed: {rep:?}");
+        let bytes = fs::read(auth.current_skimg_path().unwrap()).unwrap();
+        assert!(
+            bytes.len() < 4 * 1024 * 1024,
+            "18k standard pack SKIMG002 unexpectedly huge: {} bytes",
+            bytes.len()
+        );
+        let img = skimg::v2::verify_skimg2(&bytes).unwrap();
+
+        let mut pkt = skimg::v2::EvalPacket::default();
+        pkt.subjects = vec![skimg::v2::SubjectKey {
+            kind: skimg::v2::SUBJECT_ANY,
+            id: 0,
+        }];
+        pkt.protocol = 6;
+        pkt.direction = 3;
+        pkt.dst_port = 443;
+        pkt.ports_available = true;
+        pkt.position = skimg::v2::POS_ALL;
+
+        pkt.domain = Some("stats.g.doubleclick.net");
+        let res = img.eval(&pkt);
+        assert!(res.matched && res.action.access == skimg::v2::ACCESS_REJECT);
+
+        pkt.domain = Some("www.google.com");
+        assert!(!img.eval(&pkt).matched);
+
+        // 1b. User ALLOW rule (priority 10) overrides standard REJECT rule (priority 50)!
+        let mut with_allow = rep.configuration.clone().expect("exported config");
+        let allow_list_idx = with_allow.lists.len();
+        with_allow.lists.push(sakamoto_control_ipc::DomainList {
+            name: "user-allow".into(),
+            source: "sakamoto-ui".into(),
+            syntax: sakamoto_control_ipc::DomainListSyntax::Native,
+            entries: vec!["exact stats.g.doubleclick.net".into()],
+        });
+        let allow_expr = sakamoto_control_ipc::DirectRuleFields::encode_domain_list_expr(allow_list_idx).unwrap();
+        with_allow.rules.push(sakamoto_control_ipc::RuleEntry::new(
+            "放行 stats.g.doubleclick.net",
+            "sakamoto-ui-quick",
+            format!(
+                "0 0 {} {} {} 10 99 {} {} {} * * 0 65535 0 65535 {allow_expr}",
+                sakamoto_control_ipc::UID_ANY,
+                sakamoto_control_ipc::NETWORK_ANY,
+                sakamoto_control_ipc::IFINDEX_ANY,
+                sakamoto_control_ipc::PROTOCOL_ANY,
+                sakamoto_control_ipc::DIRECTION_OUTPUT,
+                sakamoto_control_ipc::ACTION_ALLOW,
+            ),
+        ));
+        let RulesDocumentReply::Vpp(rep_allow) = auth.import_document(
+            &serde_json::to_string(&with_allow).unwrap(),
+            rep.saved_revision,
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(rep_allow.result, RULE_CONFIG_OK, "user allow override import failed: {rep_allow:?}");
+        let allow_bytes = fs::read(auth.current_skimg_path().unwrap()).unwrap();
+        let allow_img = skimg::v2::verify_skimg2(&allow_bytes).unwrap();
+        pkt.domain = Some("stats.g.doubleclick.net");
+        let ares = allow_img.eval(&pkt);
+        assert!(ares.matched && ares.action.access == skimg::v2::ACCESS_ALLOW);
+
+        // 2. Switch to SHADOW mode and verify SKIMG002 produces shadow match without blocking.
+        let exported = rep_allow.configuration.expect("exported config");
+        assert!(inspect_standard_mode(&exported).enabled);
+        let shadow = merge_standard_pack(&exported, StandardRuleAction::Shadow).unwrap();
+        let RulesDocumentReply::Vpp(rep_shadow) = auth.import_document(
+            &serde_json::to_string(&shadow.document).unwrap(),
+            rep_allow.saved_revision,
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(rep_shadow.result, RULE_CONFIG_OK, "shadow switch failed: {rep_shadow:?}");
+        let shadow_bytes = fs::read(auth.current_skimg_path().unwrap()).unwrap();
+        let shadow_img = skimg::v2::verify_skimg2(&shadow_bytes).unwrap();
+        pkt.domain = Some("ad.doubleclick.net");
+        let sres = shadow_img.eval(&pkt);
+        assert!(!sres.matched, "shadow rule must not enforce block");
+        assert!(sres.shadow_count > 0 && sres.shadow_rule_id != 0, "shadow rule must record shadow hit");
+
+        // 3. Disable standard mode cleanly.
+        let disabled = disable_standard_pack(&rep_shadow.configuration.unwrap()).unwrap();
+        let RulesDocumentReply::Vpp(rep_off) = auth.import_document(
+            &serde_json::to_string(&disabled).unwrap(),
+            rep_shadow.saved_revision,
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(rep_off.result, RULE_CONFIG_OK);
+        assert!(!inspect_standard_mode(&rep_off.configuration.unwrap()).enabled);
 
         let _ = fs::remove_dir_all(&root);
     }

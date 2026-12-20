@@ -17,6 +17,8 @@ impl<T: ControlBackend> RequestDispatcher for T {
             ControlRequest::Stop => status_value(self.stop()?),
             ControlRequest::Pause => status_value(self.pause()?),
             ControlRequest::Resume => status_value(self.resume()?),
+            ControlRequest::AppsCatalog(params) => serde_json::to_value(self.app_catalog(&params)?)
+                .map_err(|error| ControlError::new("internal_error", error.to_string())),
             request => self.management(request),
         }
     }

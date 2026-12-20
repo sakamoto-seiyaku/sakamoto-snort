@@ -1,14 +1,14 @@
 //! Shared command-line client; the Android binary links no Product Core or VPP code.
 use crate::{
-    ActivityKind, ActivityPageParams, ClientError, ControlClient, NetworkContext, RuntimeProfile,
-    Timeouts, MAX_FRAME_BYTES,
+    ActivityKind, ActivityPageParams, AppsCatalogParams, ClientError, ControlClient,
+    NetworkContext, RuntimeProfile, Timeouts, MAX_FRAME_BYTES,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{self, Read};
 use std::time::Duration;
 
-pub const USAGE: &str = "control --socket PATH [--timeout-ms N] METHOD [ARGUMENTS]\n    ping | status | start [root|vpn|linux_host] | stop | pause | resume\n    rules-export | rules-import REVISION JSON_FILE | rules-clear REVISION\n    rules-set-dns REVISION (off|IP [PORT]) | rules-set-dns-spec REVISION JSON_FILE\n    rules-set-network-gate REVISION UID (wifi|mobile|vpn) (block|allow)\n    observations [CURSOR] | activity-page [connections|dns] [LIMIT]";
+pub const USAGE: &str = "control --socket PATH [--timeout-ms N] METHOD [ARGUMENTS]\n    ping | status | start [root|vpn|linux_host] | stop | pause | resume\n    rules-export | rules-import REVISION JSON_FILE | rules-clear REVISION\n    rules-set-dns REVISION (off|IP [PORT]) | rules-set-dns-spec REVISION JSON_FILE\n    rules-set-network-gate REVISION UID (wifi|mobile|vpn) (block|allow)\n    observations [CURSOR] | activity-page [connections|dns] [LIMIT]\n    apps [refresh] [KEYWORD]";
 
 pub fn run(args: impl IntoIterator<Item = String>) -> i32 {
     match run_command(args.into_iter().collect()) {
@@ -214,6 +214,20 @@ fn run_command(args: Vec<String>) -> Result<(Value, bool), CliError> {
                 ..ActivityPageParams::default()
             })?)
         }
+        ["apps"] => value(client.apps_catalog(AppsCatalogParams::default())?),
+        ["apps", "refresh"] => value(client.apps_catalog(AppsCatalogParams {
+            refresh: true,
+            ..AppsCatalogParams::default()
+        })?),
+        ["apps", "refresh", keyword] => value(client.apps_catalog(AppsCatalogParams {
+            refresh: true,
+            keyword: Some((*keyword).into()),
+            ..AppsCatalogParams::default()
+        })?),
+        ["apps", keyword] => value(client.apps_catalog(AppsCatalogParams {
+            keyword: Some((*keyword).into()),
+            ..AppsCatalogParams::default()
+        })?),
         _ => Err(CliError::Arguments),
     }
 }

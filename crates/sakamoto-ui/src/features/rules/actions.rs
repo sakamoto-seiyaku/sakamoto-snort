@@ -1,5 +1,8 @@
 use super::Store;
-use super::{delete_rule, merge_standard_preset, upsert_rule, RuleForm};
+use super::{
+    delete_rule, disable_standard_pack, merge_standard_pack, upsert_rule, RuleForm,
+    StandardRuleAction, STANDARD_PACK_VERSION,
+};
 use crate::app::Coordinator;
 use crate::client::{IpcError, IpcErrorKind};
 use sakamoto_control_ipc::NetworkContext;
@@ -11,7 +14,7 @@ impl Store {
         }
     }
 
-    pub(super) fn refresh_rules(self, app: Coordinator) {
+    pub(crate) fn refresh_rules(self, app: Coordinator) {
         if self.rules_busy.get_untracked() {
             return;
         }
@@ -24,6 +27,7 @@ impl Store {
                     self.rules_error.set(None);
                 }
                 Err(err) => {
+                    self.rules_feedback.set(None);
                     self.rules_error.set(Some(err));
                 }
             }
@@ -42,10 +46,7 @@ impl Store {
         let Some(snap) = self.rules.get_untracked() else {
             return;
         };
-        let Some(entry) = snap.document.rules.get(index) else {
-            return;
-        };
-        match RuleForm::from_entry(entry) {
+        match RuleForm::from_entry_in_doc(&snap.document, index) {
             Ok(form) => {
                 self.editor_index.set(Some(index));
                 self.form.set(form);
@@ -137,12 +138,14 @@ impl Store {
             match app.context().import_rules(expected_rev, next_doc).await {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
+                    self.close_rule_editor();
                     app.apply_rules_snapshot(updated, false);
                     self.rules_feedback
                         .set(Some(format!("已删除规则 (saved_revision={rev})")));
                     app.refresh_status();
                 }
                 Err(err) => {
+                    self.rules_feedback.set(None);
                     self.rules_error.set(Some(err));
                 }
             }
@@ -170,6 +173,7 @@ impl Store {
         app.spawn_task(async move {
             match app.context().clear_rules(expected_rev).await {
                 Ok(outcome) => {
+                    self.close_rule_editor();
                     self.rules_feedback.set(Some(format!(
                         "已清空全部规则 (saved_revision={})",
                         outcome.saved_revision
@@ -192,43 +196,121 @@ impl Store {
         });
     }
 
-    pub(super) fn apply_standard_preset(self, app: Coordinator) {
+    pub(crate) fn apply_standard_mode(self, app: Coordinator, action: StandardRuleAction) {
         if self.rules_busy.get_untracked() {
             return;
         }
-        let Some(snap) = self.rules.get_untracked() else {
-            self.rules_error.set(Some(IpcError {
-                kind: IpcErrorKind::Unavailable,
-                code: "rules_not_loaded".into(),
-                message: "权威规则快照尚未加载，请先刷新规则后再应用标准规则包".into(),
-                error_index: None,
-            }));
-            return;
-        };
-        let (expected_rev, current_doc) = (snap.saved_revision, snap.document);
-        let (merged, added_rules, added_lists) = match merge_standard_preset(&current_doc) {
-            Ok(v) => v,
-            Err(reason) => {
-                self.rules_error.set(Some(IpcError {
-                    kind: IpcErrorKind::InvalidInput,
-                    code: "preset_capacity_exceeded".into(),
-                    message: reason,
-                    error_index: None,
-                }));
-                return;
+        self.standard_action.set(action);
+        self.rules_busy.set(true);
+        self.rules_error.set(None);
+        self.rules_feedback.set(Some(format!(
+            "正在安全合并标准规则包 sakamoto-standard v{STANDARD_PACK_VERSION}（{}）…",
+            action.label()
+        )));
+        app.spawn_task(async move {
+            let snap = match self.rules.get_untracked() {
+                Some(s) => s,
+                None => match app.context().export_rules().await {
+                    Ok(s) => {
+                        app.apply_rules_snapshot(s.clone(), false);
+                        s
+                    }
+                    Err(err) => {
+                        self.rules_error.set(Some(err));
+                        self.rules_feedback.set(None);
+                        self.rules_busy.set(false);
+                        return;
+                    }
+                },
+            };
+            let outcome = match merge_standard_pack(&snap.document, action) {
+                Ok(v) => v,
+                Err(reason) => {
+                    self.rules_error.set(Some(IpcError {
+                        kind: IpcErrorKind::InvalidInput,
+                        code: "preset_capacity_exceeded".into(),
+                        message: reason,
+                        error_index: None,
+                    }));
+                    self.rules_feedback.set(None);
+                    self.rules_busy.set(false);
+                    return;
+                }
+            };
+            match app
+                .context()
+                .import_rules(snap.saved_revision, outcome.document)
+                .await
+            {
+                Ok(updated) => {
+                    let rev = updated.saved_revision;
+                    self.close_rule_editor();
+                    app.apply_rules_snapshot(updated, false);
+                    self.rules_feedback.set(Some(format!(
+                        "标准规则模式已启用（v{STANDARD_PACK_VERSION} · {} · {} 条域名，saved_revision={rev}）",
+                        action.label(),
+                        outcome.total_standard_domains
+                    )));
+                    app.refresh_status();
+                }
+                Err(err) => {
+                    self.rules_error.set(Some(err));
+                    self.rules_feedback.set(None);
+                }
             }
-        };
+            self.rules_busy.set(false);
+        });
+    }
+
+    pub(crate) fn disable_standard_mode(self, app: Coordinator) {
+        if self.rules_busy.get_untracked() {
+            return;
+        }
         self.rules_busy.set(true);
         self.rules_error.set(None);
         self.rules_feedback
-            .set(Some("正在安全合并 sakamoto-standard-v1 标准规则包…".into()));
+            .set(Some("正在关闭标准规则模式（保留全部自定义规则）…".into()));
         app.spawn_task(async move {
-            match app.context().import_rules(expected_rev, merged).await {
+            let snap = match self.rules.get_untracked() {
+                Some(s) => s,
+                None => match app.context().export_rules().await {
+                    Ok(s) => {
+                        app.apply_rules_snapshot(s.clone(), false);
+                        s
+                    }
+                    Err(err) => {
+                        self.rules_error.set(Some(err));
+                        self.rules_feedback.set(None);
+                        self.rules_busy.set(false);
+                        return;
+                    }
+                },
+            };
+            let next_doc = match disable_standard_pack(&snap.document) {
+                Ok(d) => d,
+                Err(reason) => {
+                    self.rules_error.set(Some(IpcError {
+                        kind: IpcErrorKind::InvalidInput,
+                        code: "standard_disable_failed".into(),
+                        message: reason,
+                        error_index: None,
+                    }));
+                    self.rules_feedback.set(None);
+                    self.rules_busy.set(false);
+                    return;
+                }
+            };
+            match app
+                .context()
+                .import_rules(snap.saved_revision, next_doc)
+                .await
+            {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
+                    self.close_rule_editor();
                     app.apply_rules_snapshot(updated, false);
                     self.rules_feedback.set(Some(format!(
-                        "已合并标准规则包 sakamoto-standard-v1（新增 {added_rules} 条规则、{added_lists} 个域名列表，saved_revision={rev}）"
+                        "已关闭标准规则模式，自定义规则与域名列表完整保留 (saved_revision={rev})"
                     )));
                     app.refresh_status();
                 }

@@ -1,4 +1,5 @@
 use super::form::RuleForm;
+use super::StandardRuleAction;
 use crate::client::{IpcError, RulesSnapshot};
 use nsh_core::prelude::*;
 
@@ -11,6 +12,9 @@ pub(crate) struct Store {
     pub(super) editor_open: Signal<bool>,
     pub(super) editor_index: Signal<Option<usize>>,
     pub(super) form: Signal<RuleForm>,
+    pub(super) standard_action: Signal<StandardRuleAction>,
+    pub(super) editor_app_filter: Signal<String>,
+    pub(super) gate_app_filter: Signal<String>,
     pub(super) gate_uid: Signal<String>,
     pub(super) gate_feedback: Signal<Option<String>>,
 }
@@ -25,6 +29,9 @@ impl Store {
             editor_open: signal(false),
             editor_index: signal(None),
             form: signal(RuleForm::default()),
+            standard_action: signal(StandardRuleAction::Reject),
+            editor_app_filter: signal(String::new()),
+            gate_app_filter: signal(String::new()),
             gate_uid: signal(String::new()),
             gate_feedback: signal(None),
         }
@@ -32,6 +39,21 @@ impl Store {
 
     pub(crate) fn busy(self) -> bool {
         self.rules_busy.get()
+    }
+    pub(crate) fn snapshot(self) -> Option<RulesSnapshot> {
+        self.rules.get()
+    }
+    pub(crate) fn feedback(self) -> Option<String> {
+        self.rules_feedback.get()
+    }
+    pub(crate) fn error(self) -> Option<IpcError> {
+        self.rules_error.get()
+    }
+    pub(crate) fn standard_action(self) -> StandardRuleAction {
+        self.standard_action.get()
+    }
+    pub(crate) fn set_standard_action(self, action: StandardRuleAction) {
+        self.standard_action.set(action);
     }
     pub(crate) fn begin(self) -> bool {
         if self.rules_busy.get_untracked() {
@@ -48,6 +70,10 @@ impl Store {
             .with_untracked(|s| s.as_ref().map(|snap| snap.saved_revision))
     }
     pub(crate) fn replace(self, snapshot: RulesSnapshot) {
+        let summary = super::inspect_standard_mode(&snapshot.document);
+        if let Some(action) = summary.installed_action {
+            self.standard_action.set(action);
+        }
         self.rules.set(Some(snapshot));
     }
     pub(crate) fn report(self, message: String) {

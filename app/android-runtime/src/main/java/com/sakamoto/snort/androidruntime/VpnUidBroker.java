@@ -13,14 +13,112 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Resolves only TCP/UDP tuple metadata for one native FlowOwner. Packet
- * buffers, decisions and the bounded UID cache stay in VPP. */
+/**
+ * Resolves TCP/UDP tuple metadata micro-batches (Wire Protocol v2) for one native FlowOwner.
+ * Packet buffers, decisions, and the 1024-slot 4-way UID cache stay in VPP.
+ *
+ * <p>Wire buffers and {@link InetAddress} instances (single local TUN address + 64-entry remote
+ * address cache) are reused to minimize GC pressure; two {@link InetSocketAddress} wrappers per
+ * entry remain unavoidable due to {@link ConnectivityManager#getConnectionOwnerUid}'s signature.
+ */
 final class VpnUidBroker implements AutoCloseable {
     private static final String TAG = "SakamotoVpnUid";
     private static final int CONTROL_MAGIC = 0x53323133;
-    private static final int MAGIC = 0x53323839;
+    static final int MAGIC = 0x53323930;
+    static final int REQ_BATCH_KIND = 3;
+    static final int RESP_BATCH_KIND = 4;
+    static final int MAX_BATCH = 16;
+    static final int HEADER_BYTES = 16;
+    static final int REQ_ITEM_BYTES = 48;
+    static final int RESP_ITEM_BYTES = 12;
+    static final int MAX_REQ_BYTES = HEADER_BYTES + MAX_BATCH * REQ_ITEM_BYTES;
+    static final int MAX_RESP_BYTES = HEADER_BYTES + MAX_BATCH * RESP_ITEM_BYTES;
+
+    @FunctionalInterface
+    interface UidLookup {
+        int resolve(int protocol, InetSocketAddress local, InetSocketAddress remote);
+    }
+
+    /** Bounded zero-allocation-on-hit InetAddress cache (single local + 64-entry remote). */
+    static final class AddressCache {
+        private static final int REMOTE_SLOTS = 64;
+        private int localFamily;
+        private final byte[] localBytes = new byte[16];
+        private InetAddress localAddr;
+
+        private final int[] remoteFamily = new int[REMOTE_SLOTS];
+        private final byte[][] remoteBytes = new byte[REMOTE_SLOTS][16];
+        private final InetAddress[] remoteAddr = new InetAddress[REMOTE_SLOTS];
+        private final byte[] scratch4 = new byte[4];
+        private final byte[] scratch16 = new byte[16];
+
+        InetAddress resolveLocal(ByteBuffer buf, int itemBase, int family) throws IOException {
+            int addrOff = itemBase + 16;
+            if (localAddr != null && localFamily == family && matches(buf, addrOff, localBytes, family)) {
+                return localAddr;
+            }
+            InetAddress addr = readInetAddress(buf, addrOff, family);
+            localFamily = family;
+            copyWireAddr(buf, addrOff, localBytes, family);
+            localAddr = addr;
+            return addr;
+        }
+
+        InetAddress resolveRemote(ByteBuffer buf, int itemBase, int family) throws IOException {
+            int addrOff = itemBase + 32;
+            int slot = hashSlot(buf, addrOff, family);
+            if (remoteAddr[slot] != null && remoteFamily[slot] == family
+                    && matches(buf, addrOff, remoteBytes[slot], family)) {
+                return remoteAddr[slot];
+            }
+            InetAddress addr = readInetAddress(buf, addrOff, family);
+            remoteFamily[slot] = family;
+            copyWireAddr(buf, addrOff, remoteBytes[slot], family);
+            remoteAddr[slot] = addr;
+            return addr;
+        }
+
+        private InetAddress readInetAddress(ByteBuffer buf, int addrOff, int family) throws IOException {
+            byte[] dst = family == 4 ? scratch4 : scratch16;
+            int start = addrOff + (16 - dst.length);
+            for (int i = 0; i < dst.length; i++) {
+                dst[i] = buf.get(start + i);
+            }
+            return InetAddress.getByAddress(dst);
+        }
+
+        private static boolean matches(ByteBuffer buf, int addrOff, byte[] cached, int family) {
+            int len = family == 4 ? 4 : 16;
+            int start = 16 - len;
+            for (int i = start; i < 16; i++) {
+                if (buf.get(addrOff + i) != cached[i]) return false;
+            }
+            return true;
+        }
+
+        private static void copyWireAddr(ByteBuffer buf, int addrOff, byte[] cached, int family) {
+            if (family == 4) {
+                Arrays.fill(cached, 0, 12, (byte) 0);
+                for (int i = 12; i < 16; i++) cached[i] = buf.get(addrOff + i);
+            } else {
+                for (int i = 0; i < 16; i++) cached[i] = buf.get(addrOff + i);
+            }
+        }
+
+        private static int hashSlot(ByteBuffer buf, int addrOff, int family) {
+            int h = family * 31;
+            int start = family == 4 ? 12 : 0;
+            for (int i = start; i < 16; i++) {
+                h = h * 31 + (buf.get(addrOff + i) & 0xff);
+            }
+            h ^= (h >>> 16);
+            return h & (REMOTE_SLOTS - 1);
+        }
+    }
+
     private final LocalSocket channel;
     private final ConnectivityManager connectivity;
     private final long generation;
@@ -78,54 +176,82 @@ final class VpnUidBroker implements AutoCloseable {
         }
     }
 
+    /**
+     * Validates a v2 SEQPACKET request batch, resolves every tuple via {@code lookup}, and
+     * encodes the corresponding v2 response batch into {@code replyBuf}. Returns exact response
+     * byte length; throws {@link IOException} on any framing or identity violation.
+     */
+    static int handleBatch(byte[] reqBuf, int length, long expectedGeneration,
+                           byte[] replyBuf, UidLookup lookup, AddressCache addrCache)
+            throws IOException {
+        if (length < HEADER_BYTES + REQ_ITEM_BYTES || length > MAX_REQ_BYTES) {
+            throw new IOException("invalid VPN UID batch length: " + length);
+        }
+        ByteBuffer request = ByteBuffer.wrap(reqBuf, 0, length).order(ByteOrder.BIG_ENDIAN);
+        int magic = request.getInt(0);
+        int kind = Short.toUnsignedInt(request.getShort(4));
+        int count = Short.toUnsignedInt(request.getShort(6));
+        long requestedGeneration = request.getLong(8);
+        if (magic != MAGIC || kind != REQ_BATCH_KIND || count < 1 || count > MAX_BATCH
+                || requestedGeneration != expectedGeneration
+                || length != HEADER_BYTES + count * REQ_ITEM_BYTES) {
+            throw new IOException("invalid VPN UID batch header");
+        }
+        ByteBuffer reply = ByteBuffer.wrap(replyBuf).order(ByteOrder.BIG_ENDIAN);
+        reply.putInt(0, MAGIC);
+        reply.putShort(4, (short) RESP_BATCH_KIND);
+        reply.putShort(6, (short) count);
+        reply.putLong(8, expectedGeneration);
+
+        for (int i = 0; i < count; i++) {
+            int base = HEADER_BYTES + i * REQ_ITEM_BYTES;
+            long requestId = request.getLong(base);
+            int family = Byte.toUnsignedInt(request.get(base + 8));
+            int protocol = Byte.toUnsignedInt(request.get(base + 9));
+            int localPort = Short.toUnsignedInt(request.getShort(base + 10));
+            int remotePort = Short.toUnsignedInt(request.getShort(base + 12));
+            int reserved = Short.toUnsignedInt(request.getShort(base + 14));
+            if (requestId == 0 || (family != 4 && family != 6)
+                    || (protocol != 6 && protocol != 17) || reserved != 0) {
+                throw new IOException("invalid VPN UID batch item at index " + i);
+            }
+            InetAddress local = addrCache.resolveLocal(request, base, family);
+            InetAddress remote = addrCache.resolveRemote(request, base, family);
+            int uid;
+            try {
+                uid = lookup.resolve(protocol,
+                        new InetSocketAddress(local, localPort),
+                        new InetSocketAddress(remote, remotePort));
+            } catch (SecurityException | IllegalArgumentException unavailable) {
+                // A lookup miss never invents the VPN app's UID or blocks a packet.
+                uid = -1; // android.os.Process.INVALID_UID
+            }
+            int outOff = HEADER_BYTES + i * RESP_ITEM_BYTES;
+            reply.putLong(outOff, requestId);
+            reply.putInt(outOff + 8, uid);
+        }
+        return HEADER_BYTES + count * RESP_ITEM_BYTES;
+    }
+
     private void run() {
         boolean failed = false;
         try {
             InputStream input = channel.getInputStream();
             OutputStream output = channel.getOutputStream();
-            ByteBuffer request = ByteBuffer.allocate(65).order(ByteOrder.BIG_ENDIAN);
-            ByteBuffer reply = ByteBuffer.allocate(28).order(ByteOrder.BIG_ENDIAN);
-            reply.putInt(MAGIC).putInt(2).putLong(generation);
-            byte[] v4 = new byte[4], v6 = new byte[16];
+            byte[] reqBuf = new byte[MAX_REQ_BYTES + 1]; // +1 byte rejects oversize SEQPACKET.
+            byte[] replyBuf = new byte[MAX_RESP_BYTES];
+            AddressCache addrCache = new AddressCache();
+            UidLookup lookup = connectivity::getConnectionOwnerUid;
             while (!stopping) {
-                int length = input.read(request.array()); // 65th byte rejects oversize.
+                int length = input.read(reqBuf);
                 FileDescriptor[] unexpected = channel.getAncillaryFileDescriptors();
                 closeUnexpected(unexpected);
-                if (length != 64 || (unexpected != null && unexpected.length != 0))
+                if (length < 0 || (unexpected != null && unexpected.length != 0)) {
                     throw new IOException("invalid VPN UID request envelope");
-                request.clear();
-                int magic = request.getInt(), kind = request.getInt();
-                long requestedGeneration = request.getLong(), requestId = request.getLong();
-                int family = Byte.toUnsignedInt(request.get());
-                int protocol = Byte.toUnsignedInt(request.get());
-                int localPort = Short.toUnsignedInt(request.getShort());
-                int remotePort = Short.toUnsignedInt(request.getShort());
-                int reserved = Short.toUnsignedInt(request.getShort(62));
-                if (magic != MAGIC || kind != 1 || requestedGeneration != generation
-                        || requestId == 0 || (family != 4 && family != 6)
-                        || (protocol != 6 && protocol != 17) || reserved != 0)
-                    throw new IOException("invalid VPN UID request identity");
-                // Each address is right-aligned in a 16-byte slot. getByAddress
-                // takes its own copy; only wire scratch is reused, never a UID.
-                byte[] address = family == 4 ? v4 : v6;
-                request.position(46 - address.length);
-                request.get(address);
-                InetAddress local = InetAddress.getByAddress(address);
-                request.position(62 - address.length);
-                request.get(address);
-                InetAddress remote = InetAddress.getByAddress(address);
-                int uid;
-                try {
-                    uid = connectivity.getConnectionOwnerUid(protocol,
-                            new InetSocketAddress(local, localPort),
-                            new InetSocketAddress(remote, remotePort));
-                } catch (SecurityException | IllegalArgumentException unavailable) {
-                    // A lookup miss never invents the VPN app's UID or blocks a packet.
-                    uid = android.os.Process.INVALID_UID;
                 }
+                int replyLen = handleBatch(reqBuf, length, generation, replyBuf, lookup, addrCache);
                 if (stopping) return;
-                reply.putLong(16, requestId).putInt(24, uid);
-                output.write(reply.array());
+                output.write(replyBuf, 0, replyLen);
             }
         } catch (IOException | RuntimeException error) {
             failed = !stopping;

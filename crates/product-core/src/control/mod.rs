@@ -6,7 +6,8 @@ use crate::{
     PolicyAuthority, ProductCore, Status, observation::saved_observation_page_value,
 };
 use sakamoto_control_ipc::{
-    ControlError, ControlRequest, ControlRuntimeStatus, MAX_FRAME_BYTES, RuntimeProfile,
+    AppsCatalogParams, AppsCatalogReply, ControlError, ControlRequest, ControlRuntimeStatus,
+    MAX_FRAME_BYTES, RuntimeProfile,
 };
 use serde_json::{Value, json};
 use std::io;
@@ -26,7 +27,22 @@ pub trait ControlBackend {
     fn policy_authority_and_core(&mut self) -> (&mut PolicyAuthority, Option<&mut ProductCore>);
     fn observation_store(&self) -> &Path;
 
+    fn app_catalog(
+        &mut self,
+        _params: &AppsCatalogParams,
+    ) -> Result<AppsCatalogReply, ControlError> {
+        Err(ControlError::new(
+            "unsupported",
+            "apps.catalog is not supported by this backend",
+        ))
+    }
+
     fn management(&mut self, request: ControlRequest) -> ControlResult {
+        if let ControlRequest::AppsCatalog(params) = request {
+            let reply = self.app_catalog(&params)?;
+            return serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()));
+        }
         let store = self.observation_store().to_owned();
         let (policy, core) = self.policy_authority_and_core();
         dispatch_management(request, core, policy, &store)

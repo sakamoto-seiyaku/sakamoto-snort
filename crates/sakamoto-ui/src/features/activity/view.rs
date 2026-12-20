@@ -3,7 +3,7 @@
 //! and one-click ALLOW / DROP quick rule creation.
 
 use super::Store;
-use crate::app::Coordinator;
+use crate::app::{Coordinator, QuickRuleAction};
 use crate::shared::widgets::{
     card, chip_button, danger_button, primary_button, secondary_button, styled_input,
 };
@@ -182,11 +182,7 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                     .child(
                         text(move || {
                             let item = item_sig.get();
-                            let uid_text = if item.uid == u32::MAX {
-                                "UID *".to_string()
-                            } else {
-                                format!("UID {}", item.uid)
-                            };
+                            let uid_text = app.uid_display_label(item.uid);
                             let rule_text = item
                                 .rule_name
                                 .as_deref()
@@ -231,16 +227,47 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                     .child(
                         view()
                             .flex_row()
+                            .flex_wrap()
                             .gap_2()
                             .child(secondary_button(
-                                "快捷允许 (ALLOW)",
+                                "允许 (ALLOW)",
                                 move || app.rules_busy(),
-                                move || app.create_quick_rule(item_sig.get_untracked(), true),
+                                move || {
+                                    app.create_quick_rule_action(
+                                        item_sig.get_untracked(),
+                                        QuickRuleAction::Allow,
+                                    )
+                                },
                             ))
                             .child(danger_button(
-                                "快捷拦截 (DROP)",
+                                "拒绝 (REJECT)",
                                 move || app.rules_busy(),
-                                move || app.create_quick_rule(item_sig.get_untracked(), false),
+                                move || {
+                                    app.create_quick_rule_action(
+                                        item_sig.get_untracked(),
+                                        QuickRuleAction::Reject,
+                                    )
+                                },
+                            ))
+                            .child(danger_button(
+                                "丢弃 (DROP)",
+                                move || app.rules_busy(),
+                                move || {
+                                    app.create_quick_rule_action(
+                                        item_sig.get_untracked(),
+                                        QuickRuleAction::Drop,
+                                    )
+                                },
+                            ))
+                            .child(secondary_button(
+                                "观察 (SHADOW)",
+                                move || app.rules_busy(),
+                                move || {
+                                    app.create_quick_rule_action(
+                                        item_sig.get_untracked(),
+                                        QuickRuleAction::Shadow,
+                                    )
+                                },
                             )),
                     )
             },

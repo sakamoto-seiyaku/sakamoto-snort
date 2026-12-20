@@ -1,8 +1,8 @@
 //! Typed control operations over an injected frame transport.
 use crate::protocol::{
-    ActivityPageParams, ActivityPageResponse, ControlError, ControlRequest, ControlResponse,
-    ControlRuntimeStatus, Health, NetworkContext, ObservationsQueryParams, RequestFrame,
-    RuntimeProfile, StartParams, PROTOCOL_VERSION,
+    ActivityPageParams, ActivityPageResponse, AppsCatalogParams, AppsCatalogReply, ControlError,
+    ControlRequest, ControlResponse, ControlRuntimeStatus, Health, NetworkContext,
+    ObservationsQueryParams, RequestFrame, RuntimeProfile, StartParams, PROTOCOL_VERSION,
 };
 use crate::rule_model::{
     RuleDocument, RulesClearReply, RulesExportReply, RulesImportReply, RulesSetDnsReply,
@@ -168,5 +168,11 @@ impl ControlClient {
         params: ActivityPageParams,
     ) -> Result<ActivityPageResponse, ClientError> {
         self.call(ControlRequest::ActivityPage(params))
+    }
+    pub fn apps_catalog(
+        &self,
+        params: AppsCatalogParams,
+    ) -> Result<AppsCatalogReply, ClientError> {
+        self.call(ControlRequest::AppsCatalog(params))
     }
 }

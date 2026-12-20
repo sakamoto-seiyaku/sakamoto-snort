@@ -113,39 +113,45 @@ class Brokers:
                 del self.clients[key]
 
     def identify(self, msg):
-        magic, op, gen, req, family, proto, sport, dport, src, dst, pad = struct.unpack(
-            "!IIQQBBHH16s16sH", msg)
-        require((magic, op, gen, pad) == (0x53323839, 1, GENERATION, 0), "UID protocol")
-        require(family in ADDRESSES and proto in (6, 17), "UID tuple")
-        af = socket.AF_INET if family == 4 else socket.AF_INET6
-        kind = socket.SOCK_STREAM if proto == 6 else socket.SOCK_DGRAM
-        width = 4 if family == 4 else 16
-        key = (af, kind, socket.inet_ntop(af, src[-width:]), sport)
-        uid = 0xffffffff
-        with self.lock:
-            sock = self.clients.get(key)
-            if sock is not None:
-                # SYN queries can precede connect completion. Wait on this
-                # exact socket rather than guessing identity from the port.
-                select.select([], [sock], [], .25)
-                try:
-                    peer = sock.getpeername()[:2]
-                except OSError:
-                    peer = None
-                if peer == (socket.inet_ntop(af, dst[-width:]), dport):
-                    # Only namespace uid 0 is mapped; return its host UID.
-                    require(os.fstat(sock.fileno()).st_uid == 0, "unmapped socket owner")
-                    uid = self.uid
-            self.known += uid != 0xffffffff
-            self.unknown += uid == 0xffffffff
-        return struct.pack("!IIQQI", magic, 2, gen, req, uid)
+        require(len(msg) >= 16 + 48 and len(msg) <= 16 + 16 * 48, "UID v2 batch length")
+        magic, kind, count, gen = struct.unpack_from("!IHHQ", msg, 0)
+        require((magic, kind, gen) == (0x53323930, 3, GENERATION), "UID v2 protocol")
+        require(1 <= count <= 16 and len(msg) == 16 + count * 48, "UID v2 batch count")
+        out = bytearray(struct.pack("!IHHQ", magic, 4, count, gen))
+        for i in range(count):
+            req, family, proto, sport, dport, pad, src, dst = struct.unpack_from(
+                "!QBBHHH16s16s", msg, 16 + i * 48)
+            require(pad == 0 and family in ADDRESSES and proto in (6, 17), "UID v2 tuple")
+            af = socket.AF_INET if family == 4 else socket.AF_INET6
+            skind = socket.SOCK_STREAM if proto == 6 else socket.SOCK_DGRAM
+            width = 4 if family == 4 else 16
+            key = (af, skind, socket.inet_ntop(af, src[-width:]), sport)
+            uid = 0xffffffff
+            with self.lock:
+                sock = self.clients.get(key)
+                if sock is not None:
+                    # SYN queries can precede connect completion. Wait on this
+                    # exact socket rather than guessing identity from the port.
+                    select.select([], [sock], [], .25)
+                    try:
+                        peer = sock.getpeername()[:2]
+                    except OSError:
+                        peer = None
+                    if peer == (socket.inet_ntop(af, dst[-width:]), dport):
+                        # Only namespace uid 0 is mapped; return its host UID.
+                        require(os.fstat(sock.fileno()).st_uid == 0, "unmapped socket owner")
+                        uid = self.uid
+                self.known += uid != 0xffffffff
+                self.unknown += uid == 0xffffffff
+            out.extend(struct.pack("!QI", req, uid))
+        return bytes(out)
 
     def serve(self, channel, op, owner):
         while not self.closed.is_set():
             if not select.select([channel], [], [], .1)[0]:
                 continue
             if op == 5:
-                msg = channel.recv(65)
+                msg = channel.recv(16 + 16 * 48 + 1)
                 if not msg:
                     return
                 reply = self.identify(msg)

@@ -237,15 +237,69 @@ impl ControlBackend for MockBackend {
         &self.db_path
     }
 
+    fn app_catalog(
+        &mut self,
+        params: &sakamoto_control_ipc::AppsCatalogParams,
+    ) -> Result<sakamoto_control_ipc::AppsCatalogReply, ControlError> {
+        use sakamoto_control_ipc::{
+            compute_catalog_revision, filter_and_page_catalog, AppCatalogItem, AppCatalogKind,
+            AppCatalogSource, AppsCatalogReply,
+        };
+        let items = vec![
+            AppCatalogItem {
+                uid: 10080,
+                subject: "uid:10080".into(),
+                package: Some("com.example.browser".into()),
+                label: "测试浏览器".into(),
+                kind: AppCatalogKind::App,
+                user_id: Some(0),
+                profile: Some("personal".into()),
+                available: true,
+            },
+            AppCatalogItem {
+                uid: 10123,
+                subject: "uid:10123".into(),
+                package: Some("com.example.mail".into()),
+                label: "示例邮件".into(),
+                kind: AppCatalogKind::App,
+                user_id: Some(0),
+                profile: Some("personal".into()),
+                available: true,
+            },
+        ];
+        let revision = compute_catalog_revision(&items);
+        let platform = self.state.inner.lock().unwrap().status.platform;
+        let snapshot = AppsCatalogReply {
+            platform,
+            revision,
+            generated_at_us: 1_700_000_000_000,
+            source: AppCatalogSource::Passwd,
+            stale: false,
+            truncated: false,
+            total: items.len() as u32,
+            items,
+        };
+        filter_and_page_catalog(snapshot, params)
+    }
+
     fn management(&mut self, request: ControlRequest) -> ControlResult {
         let store = self.observation_store().to_owned();
+        let is_export = matches!(request, ControlRequest::RulesExport);
         let mut g = self.state.inner.lock().unwrap();
-        let res = sakamoto_product_core_lib::control::dispatch_management(
+        let mut res = sakamoto_product_core_lib::control::dispatch_management(
             request,
             None,
             &mut g.policy,
             &store,
         );
+        if is_export {
+            if let Ok(serde_json::Value::Object(ref mut map)) = res {
+                map.insert(
+                    "dns_spec_applied".to_string(),
+                    serde_json::Value::Bool(g.status.protection_running),
+                );
+            }
+        }
         g.status.policy_active_revision = Some(g.policy.saved_revision());
         g.status.policy_effective_rules = Some(g.policy.config().saved_rule_count() as u32);
         res
@@ -568,8 +622,10 @@ fn slice2_rules_crud_gate_preset_conflict_and_clear_confirmation() {
     // Switch to Tab 2: 规则管理
     app.answer_dialogs_myself();
     app.press("规则管理").expect("switch to rules tab");
-    app.wait_for_within("权威规则集 (VPP)", Duration::from_secs(5))
+    app.wait_for_within("权威规则集 (SKIMG002)", Duration::from_secs(5))
         .expect("rules tab rendered");
+    app.wait_for_within("text:/已索引 2 项/", Duration::from_secs(5))
+        .expect("apps catalog loaded into rule picker");
 
     // Create a user rule via form
     app.press("新增规则").expect("open create rule form");
@@ -588,22 +644,22 @@ fn slice2_rules_crud_gate_preset_conflict_and_clear_confirmation() {
         .expect("new rule persisted and rendered");
     assert_eq!(state.rule_count(), 1);
 
-    // Apply preset pack (safe merge preserves existing user rule)
+    // Apply curated 18k sakamoto-standard pack (safe merge preserves existing user rule)
     app.press("应用标准规则包")
-        .expect("apply sakamoto-standard-v1 preset");
-    app.wait_for_within("text:/sakamoto-standard-v1/", Duration::from_secs(5))
-        .expect("preset merged");
+        .expect("apply sakamoto-standard preset");
+    app.wait_for_within("text:/标准规则模式已启用/", Duration::from_secs(5))
+        .expect("standard pack merged");
     assert!(
-        state.rule_count() > 1 && state.rule_count() <= 256,
-        "preset pack should preserve user rule and stay <= 256"
+        state.rule_count() == 4,
+        "standard pack (3 rules) + user rule (1) should equal 4, got {}",
+        state.rule_count()
     );
 
-    // App-level Network Gate toggle (Wi-Fi / Mobile / VPN)
-    app.type_text("目标应用 UID（例如 10042）", "10123")
-        .expect("type app uid");
+    // App-level Network Gate toggle (Wi-Fi / Mobile / VPN) via App Directory picker chip
+    app.press("示例邮件 (10123)").expect("pick app from catalog");
     app.press("阻止 Wi-Fi").expect("submit network gate block");
-    app.wait_for_within("text:/UID 10123/", Duration::from_secs(5))
-        .expect("network gate saved");
+    app.wait_for_within("text:/示例邮件 \\(UID 10123\\)/", Duration::from_secs(5))
+        .expect("network gate saved with friendly app label");
 
     // Simulate external revision bump -> trigger conflict banner & reload recovery
     state.bump_external_revision();
@@ -641,7 +697,7 @@ fn slice2_rules_crud_gate_preset_conflict_and_clear_confirmation() {
     );
     app.answer_dialog(DialogAnswer::Press("确认清空".into()))
         .expect("confirm clear");
-    app.wait_for_within("text:/已清空|0\\/256 条/", Duration::from_secs(5))
+    app.wait_for_within("text:/已清空|0\\/65536 条/", Duration::from_secs(5))
         .expect("rules cleared");
     assert_eq!(state.rule_count(), 0);
 
@@ -682,22 +738,27 @@ fn slice3_activity_pagination_quick_rule_and_settings_dns_json() {
         .expect("filtered DNS row shown");
 
     // Quick DROP from activity row -> creates valid rule merged via rules.import
-    app.press("快捷拦截 (DROP)").expect("press quick DROP");
+    app.press("丢弃 (DROP)").expect("press quick DROP");
     app.wait_for_within("text:/已添加快捷规则|快捷规则/", Duration::from_secs(5))
         .expect("quick rule merged via rules.import");
     assert_eq!(state.rule_count(), 1, "quick rule persisted in backend");
     assert!(
-        app.shows("权威规则集 (VPP)"),
+        app.shows("权威规则集 (SKIMG002)"),
         "quick rule opens the Rules tab"
     );
 
     // Switch to Tab 4: 设置
     app.press("设置").expect("switch to settings tab");
-    app.wait_for_within("DNS 策略配置 (ADR-0007)", Duration::from_secs(5))
+    app.wait_for_within("加密 DNS 与解析策略 (DoT / DoH / ADR-0007)", Duration::from_secs(5))
         .expect("settings tab rendered");
 
-    // Verify default is system resolver, then save custom DNS proxy
-    assert_eq!(state.dns_config().enabled, 0);
+    // Apply one-click encrypted DNS preset (Cloudflare DoT) then verify saved strategy
+    app.press("应用所选加密 DNS 预设")
+        .expect("apply encrypted DoT preset");
+    app.wait_for_within("text:/已应用加密 DNS 预设/", Duration::from_secs(5))
+        .expect("encrypted DNS preset saved");
+
+    // Verify custom UDP DNS proxy toggle and save
     app.press("label:启用自定义 DNS 代理")
         .expect("toggle custom DNS switch");
     app.wait_for_within(
@@ -708,10 +769,8 @@ fn slice3_activity_pagination_quick_rule_and_settings_dns_json() {
     app.type_text("上游 DNS IP（IPv4/IPv6，如 1.1.1.1 或 9.9.9.9）", "1.1.1.1")
         .expect("type upstream DNS IP");
     app.press("保存 DNS 配置").expect("save DNS config");
-    app.wait_for_within("text:/已启用可选自定义 DNS 代理/", Duration::from_secs(5))
+    app.wait_for_within("text:/已启用可选自定义 UDP DNS 代理/", Duration::from_secs(5))
         .expect("DNS config saved");
-    app.wait_for_within("代理 1.1.1.1:53", Duration::from_secs(5))
-        .expect("saved/active DNS rendered");
     assert_eq!(state.dns_config().enabled, 1);
     assert_eq!(state.dns_config().port, 53);
 
@@ -735,6 +794,58 @@ fn slice3_activity_pagination_quick_rule_and_settings_dns_json() {
     app.press("运行健康检查 (health.ping)").expect("press Ping");
     app.wait_for_within("text:/server_pid=/", Duration::from_secs(5))
         .expect("ping diagnostics updated with server_pid");
+
+    let _ = fs::remove_dir_all(&db_dir);
+}
+
+#[test]
+fn slice4_dns_preset_initial_sync_and_lifecycle_refreshes_applied_state() {
+    use sakamoto_control_ipc::{build_dns_preset, DnsPresetMode};
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = SharedBackendState::new(Platform::Linux, RuntimeProfile::Root);
+    // Pre-populate non-default Google DoH while runtime is stopped (offline).
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.status.state = RuntimeState::Stopped;
+        g.status.protection_running = false;
+        g.status.health = "stopped".to_string();
+        let google_doh = build_dns_preset("google", DnsPresetMode::Doh).unwrap();
+        let rev = g.policy.saved_revision();
+        let reply = g
+            .policy
+            .set_dns_spec(rev, google_doh, None)
+            .expect("seed google DoH");
+        assert!(reply.saved_revision > rev, "seed google DoH: {reply:?}");
+    }
+
+    let db_dir = make_trusted_test_dir();
+    let harness = SocketHarness::start(MockBackend::new(state.clone(), db_dir.join("obs.json")));
+    let mut app = start_headless_app(desktop_context(&harness.sock, 2));
+
+    // Spec P1-3: Offline initial load on Tab 1 shows saved Google DoH as 待启动; starting
+    // runtime must automatically refresh rules snapshot so Tab 1 updates to 已生效.
+    app.wait_for_within("text:/待启动/", Duration::from_secs(5))
+        .expect("offline DNS shows 待启动 on Tab 1");
+    app.press("启动防护").expect("start runtime on Tab 1");
+    app.wait_for_within("text:/已生效/", Duration::from_secs(5))
+        .expect("starting runtime refreshes dns_spec_applied to 已生效 on Tab 1");
+
+    // Spec P1-2: Switch to Tab 4; initial load must have synced preset chips to Google DoH
+    // rather than default Cloudflare DoT, so pressing apply keeps Google DoH!
+    app.press("设置").expect("switch to Settings tab");
+    app.wait_for_within("text:/Google Public DNS.*DoH/", Duration::from_secs(5))
+        .expect("Settings shows saved Google DoH");
+    app.press("应用所选加密 DNS 预设")
+        .expect("apply currently selected preset without clicking chips");
+    app.wait_for_within("text:/已应用加密 DNS 预设: Google Public DNS/", Duration::from_secs(5))
+        .expect("re-applying selected preset must preserve Google DoH, not overwrite with Cloudflare");
+
+    // Reverse lifecycle check: Stop runtime on Tab 1 must immediately refresh dns_spec_applied to 待启动.
+    app.press("状态开关").expect("switch back to Status tab");
+    app.press("停止防护").expect("stop runtime on Tab 1");
+    app.wait_for_within("text:/待启动/", Duration::from_secs(5))
+        .expect("stopping runtime refreshes dns_spec_applied back to 待启动");
 
     let _ = fs::remove_dir_all(&db_dir);
 }

@@ -283,6 +283,10 @@ pub struct RulesVppDocumentReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_spec: Option<super::DnsConfigSpec>,
     #[serde(default)]
+    pub dns_spec_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_spec_digest: Option<String>,
+    #[serde(default)]
     pub configuration: Option<RuleDocument>,
     #[serde(default)]
     pub export_error: Option<String>,
@@ -429,7 +433,9 @@ impl Serialize for RulesDocumentReply {
                 map.end()
             }
             Self::Vpp(vpp) => {
-                let len = 14 + usize::from(vpp.dns_spec.is_some());
+                let len = 15
+                    + usize::from(vpp.dns_spec.is_some())
+                    + usize::from(vpp.dns_spec_digest.is_some());
                 let mut map = serializer.serialize_map(Some(len))?;
                 map.serialize_entry("stage", "vpp")?;
                 map.serialize_entry("generation", &vpp.generation)?;
@@ -445,6 +451,10 @@ impl Serialize for RulesDocumentReply {
                 map.serialize_entry("active_dns", &vpp.active_dns)?;
                 if let Some(spec) = &vpp.dns_spec {
                     map.serialize_entry("dns_spec", spec)?;
+                }
+                map.serialize_entry("dns_spec_applied", &vpp.dns_spec_applied)?;
+                if let Some(digest) = &vpp.dns_spec_digest {
+                    map.serialize_entry("dns_spec_digest", digest)?;
                 }
                 map.serialize_entry("configuration", &vpp.configuration)?;
                 map.serialize_entry("export_error", &vpp.export_error)?;

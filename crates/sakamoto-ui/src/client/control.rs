@@ -5,8 +5,8 @@ use super::{DiagnosticsSnapshot, IpcError, RuleMutationOutcome, RulesSnapshot, S
 use crate::UiContext;
 use nsh_core::prelude::blocking;
 use sakamoto_control_ipc::{
-    ActivityPageParams, ActivityPageResponse, ControlRuntimeStatus, NetworkContext, RuleDocument,
-    RuntimeProfile,
+    ActivityPageParams, ActivityPageResponse, AppsCatalogParams, AppsCatalogReply,
+    ControlRuntimeStatus, DnsConfigSpec, NetworkContext, RuleDocument, RuntimeProfile,
 };
 
 impl UiContext {
@@ -130,6 +130,31 @@ impl UiContext {
         .map_err(join_err)?
         .map_err(IpcError::from)?;
         outcome_from_mutation_reply(reply)
+    }
+
+    pub(crate) async fn set_dns_config_spec(
+        &self,
+        expected_saved_revision: u64,
+        spec: DnsConfigSpec,
+    ) -> Result<RuleMutationOutcome, IpcError> {
+        let client = self.client.clone();
+        let reply =
+            blocking(move || client.rules_set_dns_spec_reply(expected_saved_revision, spec))
+                .await
+                .map_err(join_err)?
+                .map_err(IpcError::from)?;
+        outcome_from_mutation_reply(reply)
+    }
+
+    pub(crate) async fn fetch_apps_catalog(
+        &self,
+        params: AppsCatalogParams,
+    ) -> Result<AppsCatalogReply, IpcError> {
+        let client = self.client.clone();
+        blocking(move || client.apps_catalog(params))
+            .await
+            .map_err(join_err)?
+            .map_err(IpcError::from)
     }
 
     pub(crate) async fn fetch_activity_page(

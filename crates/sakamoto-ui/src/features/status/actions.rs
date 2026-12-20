@@ -97,6 +97,7 @@ impl Store {
                     self.status
                         .set(Some(StatusSnapshot::from_runtime(rt, &ctx.capabilities)));
                     self.report(ok.into());
+                    app.refresh_rules_snapshot();
                 }
                 Err(err) => {
                     let previous = self.status.get_untracked().and_then(|s| s.runtime);

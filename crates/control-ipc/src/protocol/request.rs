@@ -1,6 +1,6 @@
 use super::{
-    ActivityPageParams, ControlError, NetworkContext, RequestFrame, RuntimeProfile,
-    PROTOCOL_VERSION,
+    ActivityPageParams, AppsCatalogParams, ControlError, NetworkContext, RequestFrame,
+    RuntimeProfile, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +53,8 @@ pub enum ControlRequest {
     Observations(#[serde(default)] ObservationsQueryParams),
     #[serde(rename = "observations.activity_page")]
     ActivityPage(#[serde(default)] ActivityPageParams),
+    #[serde(rename = "apps.catalog")]
+    AppsCatalog(#[serde(default)] AppsCatalogParams),
     #[serde(other)]
     Unknown,
 }
@@ -108,6 +110,9 @@ pub fn decode_request(bytes: &[u8]) -> Result<ControlRequest, ControlError> {
     }
     if header.method == "observations.activity_page" && header.params.is_none() {
         return Ok(ControlRequest::ActivityPage(ActivityPageParams::default()));
+    }
+    if header.method == "apps.catalog" && header.params.is_none() {
+        return Ok(ControlRequest::AppsCatalog(AppsCatalogParams::default()));
     }
     let frame: RequestFrame = serde_json::from_slice(bytes).map_err(invalid)?;
     Ok(frame.request)

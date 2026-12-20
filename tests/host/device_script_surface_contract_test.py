@@ -24,6 +24,7 @@ BUILD_DEBUG_APK = ROOT / "app/android-runtime/scripts/build-debug-apk.sh"
 BUILD_RC_APK = ROOT / "app/android-runtime/scripts/build-release-candidate-apk.sh"
 UI_SRC_DIR = ROOT / "crates/sakamoto-ui/src"
 UI_ANDROID_SRC_DIR = ROOT / "crates/sakamoto-ui-android/src"
+CONTROL_IPC_RULE_MODEL_DIR = ROOT / "crates/control-ipc/src/rule_model"
 ANDROID_SRC_DIR = ROOT / "app/android-runtime/src"
 DEBUG_ACTIVITY = (
     ANDROID_SRC_DIR
@@ -210,7 +211,13 @@ def _extract_s332_debug_ui_and_intents(
 
 class DeviceScriptSurfaceContractTest(unittest.TestCase):
     def test_s59_nsh_ui_buttons_tabs_hints_and_status_exist_in_sakamoto_ui(self):
-        ui_src = _read_tree(UI_SRC_DIR, "*.rs") + "\n" + _read_tree(UI_ANDROID_SRC_DIR, "*.rs")
+        ui_src = (
+            _read_tree(UI_SRC_DIR, "*.rs")
+            + "\n"
+            + _read_tree(UI_ANDROID_SRC_DIR, "*.rs")
+            + "\n"
+            + _read_tree(CONTROL_IPC_RULE_MODEL_DIR, "*.rs")
+        )
         exact_labels, awaited_strings = _extract_s59_ui_surfaces(S59_SCRIPT)
 
         # Sanity floors ensure AST extraction cannot silently go empty, including

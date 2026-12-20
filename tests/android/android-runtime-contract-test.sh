@@ -25,6 +25,7 @@ javac -source 8 -target 8 -d "$out_dir" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ApplicationProtocolCatalog.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ApplicationCatalogEntry.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ApplicationCatalogProvider.java" \
+  "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ApplicationCatalogSnapshot.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/CapabilitySet.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/HealthIssue.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeSummary.java" \
@@ -35,6 +36,7 @@ javac -source 8 -target 8 -d "$out_dir" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductCoreLifecycle.java" \
   "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/ProductCoreOwner.java" \
   "$repo_root/tests/android/RuntimeProfilePreferenceTest.java" \
+  "$repo_root/tests/android/ApplicationCatalogSnapshotTest.java" \
   "$repo_root/tests/android/AndroidRuntimeContractTest.java" \
   "$repo_root/tests/android/WorkerCpuPlacementTest.java" \
   "$repo_root/tests/android/RuntimeEvidenceFormatterTest.java" \
@@ -48,6 +50,7 @@ java -cp "$out_dir" WorkerCpuPlacementTest
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.RuntimeEvidenceFormatterTest
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.RootFaultEventContractTest
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.RootFaultDeliveryContractTest
+java -cp "$out_dir" com.sakamoto.snort.androidruntime.ApplicationCatalogSnapshotTest
 python3 "$repo_root/tests/android/s332_runner_ownership_test.py"
 
 echo "android runtime contract seam: PASS"

@@ -1,7 +1,8 @@
 use sakamoto_control_ipc::transport::unix::ControlServer;
 use sakamoto_product_core_lib::RequestDispatcher;
 use sakamoto_control_ipc::{
-    ControlError, ControlRequest, ControlRuntimeStatus, Platform, RuntimeProfile, RuntimeState,
+    AppsCatalogParams, AppsCatalogReply, ControlError, ControlRequest, ControlRuntimeStatus,
+    Platform, RuntimeProfile, RuntimeState,
 };
 use sakamoto_product_core_lib::control::{
     ct_fastpath::CtFastpathCoordinator, dispatch_management,
@@ -120,6 +121,7 @@ struct LinuxBackend {
     ct_fastpath: Option<CtFastpathCoordinator>,
     ct_fastpath_state_path: PathBuf,
     nfqueue_hooks_bin: PathBuf,
+    app_catalog: crate::app_catalog::LinuxAppCatalog,
 }
 
 /// Apply a kernel `ct-fastpath` epoch through `sakamoto-nfqueue-hooks set-epoch N`
@@ -286,6 +288,7 @@ impl LinuxBackend {
             ct_fastpath: None,
             ct_fastpath_state_path,
             nfqueue_hooks_bin,
+            app_catalog: crate::app_catalog::LinuxAppCatalog::default(),
         })
     }
 
@@ -546,7 +549,19 @@ impl ControlBackend for LinuxBackend {
         self.start(None)
     }
 
+    fn app_catalog(
+        &mut self,
+        params: &AppsCatalogParams,
+    ) -> Result<AppsCatalogReply, ControlError> {
+        self.app_catalog.query(params)
+    }
+
     fn management(&mut self, request: ControlRequest) -> ControlResult {
+        if let ControlRequest::AppsCatalog(params) = request {
+            let reply = self.app_catalog(&params)?;
+            return serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()));
+        }
         if matches!(request, ControlRequest::ActivityPage(_)) {
             return dispatch_management(request, self.core.as_mut(), &mut self.policy, &self.store);
         }

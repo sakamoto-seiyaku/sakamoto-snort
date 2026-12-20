@@ -3,8 +3,8 @@ use super::{
     CONFIG_FORMAT_V1, DIRECTION_OUTPUT, IFINDEX_ANY, MAX_RULES, NETWORK_ANY, PROTOCOL_TCP, UID_ANY,
 };
 use sakamoto_control_ipc::{
-    parse_port_spec, validate_metadata_field, NetworkContext, RULE_CONFIG_KIND_RULE,
-    RULE_METADATA_NAME_BYTES, RULE_METADATA_SOURCE_BYTES,
+    parse_port_spec, remove_rule_and_remap_indices, rule_observe_uid, set_rule_observe_binding,
+    validate_metadata_field, NetworkContext, RULE_METADATA_NAME_BYTES, RULE_METADATA_SOURCE_BYTES,
 };
 
 pub const USER_RULE_SOURCE: &str = "sakamoto-ui";
@@ -31,6 +31,7 @@ pub struct RuleForm {
     pub expression_hex: Option<String>,
     pub scope_id: Option<u32>,
     pub reject_action: bool,
+    pub shadow_mode: bool,
     pub network_gate: bool,
     pub src_ip_lists: Vec<u32>,
     pub dst_ip_lists: Vec<u32>,
@@ -57,6 +58,7 @@ impl Default for RuleForm {
             expression_hex: None,
             scope_id: None,
             reject_action: false,
+            shadow_mode: false,
             network_gate: false,
             src_ip_lists: Vec::new(),
             dst_ip_lists: Vec::new(),
@@ -67,6 +69,22 @@ impl Default for RuleForm {
 
 impl RuleForm {
     pub fn from_entry(entry: &RuleEntry) -> Result<Self, String> {
+        Self::from_entry_with_observe(entry, None)
+    }
+
+    pub fn from_entry_in_doc(doc: &RuleDocument, index: usize) -> Result<Self, String> {
+        let entry = doc
+            .rules
+            .get(index)
+            .ok_or_else(|| format!("规则索引 #{index} 不存在"))?;
+        let observe_uid = rule_observe_uid(doc, index);
+        Self::from_entry_with_observe(entry, observe_uid)
+    }
+
+    fn from_entry_with_observe(
+        entry: &RuleEntry,
+        observe_uid: Option<u32>,
+    ) -> Result<Self, String> {
         let parsed = DirectRuleFields::parse(&entry.definition)?;
         let dport_text = if parsed.dport_first == 0 && parsed.dport_last == 65535 {
             String::new()
@@ -75,6 +93,7 @@ impl RuleForm {
         } else {
             format!("{}-{}", parsed.dport_first, parsed.dport_last)
         };
+        let effective_uid = observe_uid.unwrap_or(parsed.uid);
         Ok(Self {
             name: entry.name.clone(),
             source: if entry.source.is_empty() {
@@ -82,10 +101,10 @@ impl RuleForm {
             } else {
                 entry.source.clone()
             },
-            uid_text: if parsed.uid == UID_ANY {
+            uid_text: if effective_uid == UID_ANY {
                 String::new()
             } else {
-                parsed.uid.to_string()
+                effective_uid.to_string()
             },
             action: parsed.action,
             protocol: parsed.protocol,
@@ -100,12 +119,28 @@ impl RuleForm {
             priority_text: parsed.priority.to_string(),
             expression_hex: parsed.expression_hex,
             scope_id: entry.scope_id,
-            reject_action: entry.reject_action.unwrap_or(false),
+            reject_action: if observe_uid.is_some() {
+                false
+            } else {
+                entry.reject_action.unwrap_or(false)
+            },
+            shadow_mode: observe_uid.is_some(),
             network_gate: entry.network_gate,
             src_ip_lists: entry.src_ip_lists.clone(),
             dst_ip_lists: entry.dst_ip_lists.clone(),
             structured_pred: entry.structured_pred.clone(),
         })
+    }
+
+    pub fn parsed_uid(&self) -> Result<u32, String> {
+        if self.uid_text.trim().is_empty() || self.uid_text.trim() == "*" {
+            Ok(UID_ANY)
+        } else {
+            self.uid_text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "UID 必须为非负整数或留空表示全部".to_string())
+        }
     }
 
     /// Build a VPP-valid `RuleEntry`. When editing an existing rule, pass its
@@ -135,13 +170,15 @@ impl RuleForm {
                 RULE_METADATA_SOURCE_BYTES - 1
             ));
         }
-        let uid = if self.uid_text.trim().is_empty() || self.uid_text.trim() == "*" {
-            UID_ANY
+        let target_uid = self.parsed_uid()?;
+        // In SHADOW/OBSERVE mode, `compile.rs` requires direct rule uid == UID_ANY
+        // with the target UID carried on the `RULE_CONFIG_MODE_OBSERVE` binding to
+        // avoid `RULE_CONFIG_MODE_CONFLICT`.
+        let uid = if self.shadow_mode { UID_ANY } else { target_uid };
+        let effective_action = if self.shadow_mode {
+            ACTION_DROP
         } else {
-            self.uid_text
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| "UID 必须为非负整数或留空表示全部".to_string())?
+            self.action
         };
         let priority = if self.priority_text.trim().is_empty() {
             100
@@ -164,7 +201,7 @@ impl RuleForm {
             order,
             protocol: self.protocol,
             direction: self.direction,
-            action: self.action,
+            action: effective_action,
             src_cidr,
             dst_cidr,
             sport_first: self.sport_first,
@@ -181,7 +218,9 @@ impl RuleForm {
             source: source.to_string(),
             definition,
             scope_id: self.scope_id,
-            reject_action: if self.action == ACTION_DROP {
+            reject_action: if self.shadow_mode {
+                Some(false)
+            } else if effective_action == ACTION_DROP {
                 Some(self.reject_action)
             } else {
                 None
@@ -236,7 +275,8 @@ pub fn upsert_rule(
 ) -> Result<RuleDocument, String> {
     let mut next = doc.clone();
     next.format = CONFIG_FORMAT_V1.to_string();
-    match edit_index {
+    let target_uid = form.parsed_uid()?;
+    let rule_idx = match edit_index {
         Some(idx) => {
             let existing = next
                 .rules
@@ -246,6 +286,7 @@ pub fn upsert_rule(
             let updated =
                 form.build_entry(prev.order, (prev.version != 0).then_some(prev.version))?;
             next.rules[idx] = updated;
+            idx
         }
         None => {
             if next.rules.len() >= MAX_RULES {
@@ -255,9 +296,20 @@ pub fn upsert_rule(
             }
             let next_order = next_rule_order(&next.rules);
             let added = form.build_entry(next_order, None)?;
+            let idx = next.rules.len();
             next.rules.push(added);
+            idx
         }
-    }
+    };
+    set_rule_observe_binding(
+        &mut next,
+        rule_idx,
+        if form.shadow_mode {
+            Some(target_uid)
+        } else {
+            None
+        },
+    )?;
     Ok(next)
 }
 
@@ -267,23 +319,7 @@ pub fn delete_rule(doc: &RuleDocument, index: usize) -> Result<RuleDocument, Str
         return Err(format!("规则索引 #{index} 不存在"));
     }
     let mut next = doc.clone();
-    next.rules.remove(index);
-    // Clean up any edge/binding targeting the removed rule and shift higher indices.
-    let idx_u32 = index as u32;
-    next.edges
-        .retain(|e| !(e[1] == RULE_CONFIG_KIND_RULE && e[2] == idx_u32));
-    for e in &mut next.edges {
-        if e[1] == RULE_CONFIG_KIND_RULE && e[2] > idx_u32 {
-            e[2] -= 1;
-        }
-    }
-    next.bindings
-        .retain(|b| !(b[2] == RULE_CONFIG_KIND_RULE && b[3] == idx_u32));
-    for b in &mut next.bindings {
-        if b[2] == RULE_CONFIG_KIND_RULE && b[3] > idx_u32 {
-            b[3] -= 1;
-        }
-    }
+    remove_rule_and_remap_indices(&mut next, index);
     Ok(next)
 }
 

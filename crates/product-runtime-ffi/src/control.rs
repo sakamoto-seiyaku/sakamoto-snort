@@ -204,6 +204,57 @@ impl RequestDispatcher for &ForeignControl {
             ControlRequest::Stop => (3u32, 0u32),
             ControlRequest::Pause => (4u32, 0u32),
             ControlRequest::Resume => (5u32, 0u32),
+            ControlRequest::AppsCatalog(params) => {
+                if let Some(kw) = params.keyword.as_deref() {
+                    if kw.trim().len() > ipc::MAX_APPS_CATALOG_KEYWORD_BYTES {
+                        return Err(ControlError::new(
+                            "invalid_request",
+                            format!(
+                                "apps.catalog keyword exceeds {} bytes",
+                                ipc::MAX_APPS_CATALOG_KEYWORD_BYTES
+                            ),
+                        ));
+                    }
+                }
+                unsafe extern "C" fn receive_catalog(
+                    out: *mut std::ffi::c_void,
+                    bytes: ProductBytes,
+                ) {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let out = unsafe { &mut *out.cast::<Option<ipc::ControlResponse>>() };
+                        *out = unsafe { control_bytes(bytes) }
+                            .and_then(|bytes| serde_json::from_slice(bytes).ok());
+                    }));
+                }
+                let mut reply: Option<ControlResponse> = None;
+                unsafe {
+                    (self.call)(
+                        self.owner,
+                        7u32,
+                        u32::from(params.refresh),
+                        ProductBytes {
+                            data: std::ptr::null(),
+                            length: 0,
+                        },
+                        receive_catalog,
+                        (&mut reply as *mut Option<ControlResponse>).cast(),
+                    );
+                }
+                return match reply {
+                    Some(ControlResponse::Ok { result }) => {
+                        let snapshot: ipc::AppsCatalogReply = serde_json::from_value(result)
+                            .map_err(|err| ControlError::new("internal_error", err.to_string()))?;
+                        let filtered = ipc::filter_and_page_catalog(snapshot, &params)?;
+                        serde_json::to_value(filtered)
+                            .map_err(|err| ControlError::new("internal_error", err.to_string()))
+                    }
+                    Some(ControlResponse::Error { error }) => Err(error),
+                    None => Err(ControlError::new(
+                        "catalog_unavailable",
+                        "Android application catalog callback returned no response",
+                    )),
+                };
+            }
             // All management methods execute directly on the Rust control-server
             // worker thread via the lock-protected active session slot (never crossing
             // into Java or the Android lifecycle queue).

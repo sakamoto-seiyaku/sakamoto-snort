@@ -5,9 +5,40 @@ use crate::{HostAction, UiContext};
 use nsh_base::theme;
 use nsh_core::element::{AnyValue, PropError, PropSpec, Root, TsTypes};
 use nsh_core::prelude::*;
-use sakamoto_control_ipc::ActivityItem;
+use sakamoto_control_ipc::{
+    ActivityItem, AppCatalogItem, AppsCatalogParams, AppsCatalogReply, StandardRuleAction,
+};
 use std::future::Future;
 use std::sync::Arc;
+
+/// Action chosen when creating a one-tap quick rule from Activity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuickRuleAction {
+    Allow,
+    Reject,
+    Drop,
+    Shadow,
+}
+
+impl QuickRuleAction {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Allow => "允许",
+            Self::Reject => "拒绝",
+            Self::Drop => "丢弃",
+            Self::Shadow => "观察",
+        }
+    }
+
+    pub(crate) const fn slug(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Reject => "reject",
+            Self::Drop => "drop",
+            Self::Shadow => "shadow",
+        }
+    }
+}
 
 /// Bind the context to this root, not to the thread that happens to mount it.
 pub fn app_root(context: UiContext) -> Root {
@@ -74,8 +105,12 @@ pub fn App() -> impl IntoElement {
         active_tab: signal(AppTab::Status),
         context: stored(Arc::new(context)),
         stores: stored(stores),
+        apps_catalog: signal(None),
+        apps_busy: signal(false),
+        apps_error: signal(None),
     };
     stores.status.start_refresh(app);
+    stores.rules.ensure_loaded(app);
     app.run_diagnostics();
     root_shell(app)
 }
@@ -95,6 +130,9 @@ pub(crate) struct Coordinator {
     active_tab: Signal<AppTab>,
     context: Stored<Arc<UiContext>>,
     stores: Stored<Stores>,
+    apps_catalog: Signal<Option<AppsCatalogReply>>,
+    apps_busy: Signal<bool>,
+    apps_error: Signal<Option<String>>,
 }
 
 impl Coordinator {
@@ -117,9 +155,18 @@ impl Coordinator {
         self.active_tab.set(tab);
         let stores = self.stores.get();
         match tab {
-            AppTab::Status => self.refresh_status(),
-            AppTab::Rules => stores.rules.ensure_loaded(self),
-            AppTab::Activity => stores.activity.ensure_loaded(self),
+            AppTab::Status => {
+                self.refresh_status();
+                stores.rules.ensure_loaded(self);
+            }
+            AppTab::Rules => {
+                stores.rules.ensure_loaded(self);
+                self.ensure_apps_loaded();
+            }
+            AppTab::Activity => {
+                stores.activity.ensure_loaded(self);
+                self.ensure_apps_loaded();
+            }
             AppTab::Settings => {
                 self.run_diagnostics();
                 stores.rules.ensure_loaded(self);
@@ -138,6 +185,9 @@ impl Coordinator {
     }
     pub(crate) fn run_diagnostics(self) {
         self.stores.get().settings.run_diagnostics(self);
+    }
+    pub(crate) fn refresh_rules_snapshot(self) {
+        self.stores.get().rules.refresh_rules(self);
     }
 
     pub(crate) async fn host_action(self, action: HostAction) -> Result<(), String> {
@@ -158,11 +208,33 @@ impl Coordinator {
             }
             self.refresh_status();
             self.run_diagnostics();
+            self.refresh_rules_snapshot();
         });
     }
 
     pub(crate) fn rules_busy(self) -> bool {
         self.stores.get().rules.busy()
+    }
+    pub(crate) fn rules_snapshot(self) -> Option<RulesSnapshot> {
+        self.stores.get().rules.snapshot()
+    }
+    pub(crate) fn rules_feedback(self) -> Option<String> {
+        self.stores.get().rules.feedback()
+    }
+    pub(crate) fn rules_error(self) -> Option<crate::client::IpcError> {
+        self.stores.get().rules.error()
+    }
+    pub(crate) fn standard_action(self) -> StandardRuleAction {
+        self.stores.get().rules.standard_action()
+    }
+    pub(crate) fn set_standard_action(self, action: StandardRuleAction) {
+        self.stores.get().rules.set_standard_action(action);
+    }
+    pub(crate) fn apply_standard_mode(self, action: StandardRuleAction) {
+        self.stores.get().rules.apply_standard_mode(self, action);
+    }
+    pub(crate) fn disable_standard_mode(self) {
+        self.stores.get().rules.disable_standard_mode(self);
     }
     pub(crate) fn saved_revision(self) -> Option<u64> {
         self.stores.get().rules.saved_revision()
@@ -180,14 +252,163 @@ impl Coordinator {
         stores.rules.replace(snapshot);
     }
 
-    pub(crate) fn create_quick_rule(self, item: ActivityItem, allow: bool) {
+    pub(crate) fn ensure_apps_loaded(self) {
+        if self.apps_catalog.with_untracked(Option::is_none) && !self.apps_busy.get_untracked() {
+            self.refresh_apps_catalog(false);
+        }
+    }
+
+    pub(crate) fn refresh_apps_catalog(self, force_refresh: bool) {
+        if self.apps_busy.get_untracked() {
+            return;
+        }
+        self.apps_busy.set(true);
+        self.apps_error.set(None);
+        self.spawn_task(async move {
+            const PAGE_LIMIT: u32 = 2048;
+            const MAX_FETCH_ITEMS: usize = 4096;
+            const MAX_ATTEMPTS: usize = 2;
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let first_params = AppsCatalogParams {
+                    keyword: None,
+                    refresh: force_refresh && attempt == 1,
+                    offset: 0,
+                    limit: PAGE_LIMIT,
+                };
+                match self.context().fetch_apps_catalog(first_params).await {
+                    Ok(mut combined) => {
+                        let target_total = (combined.total as usize).min(MAX_FETCH_ITEMS);
+                        let mut last_page_truncated = combined.truncated;
+                        let mut partial_err: Option<String> = None;
+                        let mut revision_drifted = false;
+                        while combined.items.len() < target_total {
+                            let next_offset = combined.items.len() as u32;
+                            let next_params = AppsCatalogParams {
+                                keyword: None,
+                                refresh: false,
+                                offset: next_offset,
+                                limit: PAGE_LIMIT,
+                            };
+                            match self.context().fetch_apps_catalog(next_params).await {
+                                Ok(page) if page.revision != combined.revision => {
+                                    revision_drifted = true;
+                                    break;
+                                }
+                                Ok(page) if !page.items.is_empty() => {
+                                    combined.stale |= page.stale;
+                                    last_page_truncated = page.truncated;
+                                    combined.items.extend(page.items);
+                                }
+                                Ok(page) => {
+                                    last_page_truncated = page.truncated;
+                                    break;
+                                }
+                                Err(err) => {
+                                    partial_err = Some(err.display_text());
+                                    break;
+                                }
+                            }
+                        }
+                        if revision_drifted && attempt < MAX_ATTEMPTS {
+                            continue;
+                        }
+                        combined.truncated = last_page_truncated
+                            || revision_drifted
+                            || combined.items.len() < combined.total as usize;
+                        self.apps_catalog.set(Some(combined));
+                        self.apps_error.set(partial_err);
+                        break;
+                    }
+                    Err(err) => {
+                        self.apps_error.set(Some(err.display_text()));
+                        break;
+                    }
+                }
+            }
+            self.apps_busy.set(false);
+        });
+    }
+
+    pub(crate) fn apps_busy(self) -> bool {
+        self.apps_busy.get()
+    }
+
+    pub(crate) fn apps_error(self) -> Option<String> {
+        self.apps_error.get()
+    }
+
+    pub(crate) fn matching_apps(self, query: &str, max_items: usize) -> Vec<AppCatalogItem> {
+        let needle = query.trim().to_ascii_lowercase();
+        self.apps_catalog.with(|opt| {
+            let Some(reply) = opt else {
+                return Vec::new();
+            };
+            reply
+                .items
+                .iter()
+                .filter(|item| {
+                    if needle.is_empty() {
+                        return true;
+                    }
+                    item.label.to_ascii_lowercase().contains(&needle)
+                        || item
+                            .package
+                            .as_deref()
+                            .is_some_and(|pkg| pkg.to_ascii_lowercase().contains(&needle))
+                        || item.subject.to_ascii_lowercase().contains(&needle)
+                        || item.uid.to_string().contains(&needle)
+                })
+                .take(max_items)
+                .cloned()
+                .collect()
+        })
+    }
+
+    pub(crate) fn apps_total_count(self) -> u32 {
+        self.apps_catalog
+            .with(|opt| opt.as_ref().map_or(0, |reply| reply.total))
+    }
+
+    pub(crate) fn uid_display_label(self, uid: u32) -> String {
+        if uid == u32::MAX {
+            return "UID *".to_string();
+        }
+        let found = self.apps_catalog.with(|opt| {
+            opt.as_ref().and_then(|reply| {
+                reply
+                    .items
+                    .iter()
+                    .find(|item| item.uid == uid)
+                    .map(|item| {
+                        let name = item.label.trim();
+                        let pkg = item.package.as_deref().unwrap_or("");
+                        if !name.is_empty() && name != pkg {
+                            format!("{name} (UID {uid})")
+                        } else if !pkg.is_empty() {
+                            format!("{pkg} (UID {uid})")
+                        } else {
+                            format!("UID {uid}")
+                        }
+                    })
+            })
+        });
+        found.unwrap_or_else(|| format!("UID {uid}"))
+    }
+
+    pub(crate) fn create_quick_rule_action(
+        self,
+        item: ActivityItem,
+        action: QuickRuleAction,
+    ) {
         let stores = self.stores.get();
         if stores.activity.busy() || !self.begin_rules() {
             return;
         }
         stores.activity.report("正在读取权威规则版本并提交…".into());
         self.spawn_task(async move {
-            match rules::submit_quick_rule(&self.context(), item, allow).await {
+            match rules::submit_quick_rule_action(&self.context(), item, action).await {
                 Ok((snapshot, name)) => {
                     let message = format!(
                         "已创建快捷规则「{name}」(saved_revision={})",

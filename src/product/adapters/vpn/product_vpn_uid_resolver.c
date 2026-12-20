@@ -14,15 +14,32 @@
 #include <unistd.h>
 
 #define UID_OWNERS PRODUCT_VPN_RETURN_WORKERS
-#define UID_CACHE_SLOTS 256U
-#define UID_MAGIC 0x53323839U
-#define UID_REQUEST 1U
-#define UID_RESPONSE 2U
+#define UID_CACHE_SETS 256U
+#define UID_CACHE_WAYS 4U
+#define UID_CACHE_SLOTS (UID_CACHE_SETS * UID_CACHE_WAYS)
+#define UID_SLOT_BITS 10U
+#define UID_SLOT_MASK (UID_CACHE_SLOTS - 1U)
+
+/* Wire Protocol v2 (big-endian SEQPACKET micro-batch; no v1 fallback). */
+#define UID_MAGIC 0x53323930U
+#define UID_REQ_BATCH 3U
+#define UID_RESP_BATCH 4U
+#define UID_BATCH_MAX 16U
+
+/* Bounded per-owner token bucket (burst 32, sustained 1000 queries/s). */
+#define UID_BUCKET_BURST 32U
+#define UID_BUCKET_REFILL_NS UINT64_C(1000000)
+
+/* Slot lifecycle TTLs. */
 #define UID_PENDING_NS UINT64_C(2500000000)
 #define UID_RETRY_NS UINT64_C(100000000)
 #define UID_KNOWN_NS UINT64_C(2000000000)
 #define UID_REFRESH_NS UINT64_C(250000000)
-#define UID_OWNER_RATE_NS UINT64_C(10000000)
+
+_Static_assert(UID_CACHE_SLOTS == 1024U && (1U << UID_SLOT_BITS) == UID_CACHE_SLOTS,
+  "UID cache slot count must match 10-bit request slot encoding");
+_Static_assert((UID_CACHE_SETS & (UID_CACHE_SETS - 1U)) == 0U,
+  "UID_CACHE_SETS must be a power of two");
 
 typedef struct {
   u8 family, protocol;
@@ -33,16 +50,74 @@ typedef struct {
 typedef struct {
   uid_tuple_t tuple;
   product_owner_assignment_t assignment;
-  u64 request, expires_ns, last_request_ns, incarnation;
+  u64 request, expires_ns, last_request_ns, last_use_ns, incarnation;
   u32 uid;
   u8 state; /* 0 empty, 1 pending, 2 known, 3 unavailable */
   u8 request_pending;
   u8 enriched;
 } uid_cache_slot_t;
+_Static_assert(sizeof(uid_cache_slot_t) <= 192,
+  "UID cache slot footprint stays bounded (<= 192 KiB per owner)");
+
+/* Fixed-size, big-endian SEQPACKET v2 envelopes; no live packet bytes cross. */
+typedef struct __attribute__((packed)) {
+  u32 magic;
+  u16 kind;
+  u16 count;
+  u64 generation;
+} uid_batch_header_t;
+
+typedef struct __attribute__((packed)) {
+  u64 request;
+  u8 family;
+  u8 protocol;
+  u16 local_port;
+  u16 remote_port;
+  u16 reserved;
+  u8 local[16];
+  u8 remote[16];
+} uid_batch_req_item_t;
+
+typedef struct __attribute__((packed)) {
+  u64 request;
+  u32 uid;
+} uid_batch_resp_item_t;
+
+typedef struct __attribute__((packed)) {
+  uid_batch_header_t hdr;
+  uid_batch_req_item_t items[UID_BATCH_MAX];
+} uid_batch_request_pkt_t;
+
+typedef struct __attribute__((packed)) {
+  uid_batch_header_t hdr;
+  uid_batch_resp_item_t items[UID_BATCH_MAX];
+} uid_batch_response_pkt_t;
+
+_Static_assert(sizeof(uid_batch_header_t) == 16, "UID v2 header wire size");
+_Static_assert(sizeof(uid_batch_req_item_t) == 48, "UID v2 request item wire size");
+_Static_assert(sizeof(uid_batch_resp_item_t) == 12, "UID v2 response item wire size");
+_Static_assert(sizeof(uid_batch_request_pkt_t) == 784, "UID v2 request packet max wire size");
+_Static_assert(sizeof(uid_batch_response_pkt_t) == 208, "UID v2 response packet max wire size");
+
+typedef struct {
+  u16 slot_idx;
+  u8 was_existing;
+  u8 prev_enriched;
+  u64 prev_request;
+  u64 prev_last_request_ns;
+} uid_batch_rollback_t;
 
 typedef struct {
   u64 generation, next_request, requests, completions, known, unknown;
-  u64 next_send_ns;
+  u64 cache_full, send_fail, flow_fallbacks;
+  u64 last_refill_ns;
+  /* Recently broker-timed-out or unavailable incarnations (64 sets x 4 ways =
+   * 256 entries) that must not resurrect via FlowEntry->uid fallback if their
+   * UID cache slot is evicted. */
+  u64 timed_out_inc[64][4];
+  u8 timed_out_rr[64];
+  u32 tokens;
+  u32 batch_count;
   u64 frame_now_ns, frame_now_us;
   u64 frame_last_inc;
   product_flow_runtime_t *pool;
@@ -51,30 +126,55 @@ typedef struct {
   u32 file;
   u8 ready;
   u8 frame_depth, frame_ready, frame_ns_sampled, frame_last_skip_query;
+  uid_batch_request_pkt_t batch_pkt;
+  uid_batch_rollback_t batch_undo[UID_BATCH_MAX];
   uid_cache_slot_t cache[UID_CACHE_SLOTS];
 } __attribute__ ((aligned (CLIB_CACHE_LINE_BYTES))) uid_owner_t;
-
-/* Fixed-size, big-endian SEQPACKET envelopes; no live packet bytes cross. */
-typedef struct __attribute__((packed)) {
-  u32 magic, kind;
-  u64 generation, request;
-  u8 family, protocol;
-  u16 local_port, remote_port;
-  u8 local[16], remote[16];
-  u16 reserved;
-} uid_request_t;
-typedef struct __attribute__((packed)) {
-  u32 magic, kind;
-  u64 generation, request;
-  u32 uid;
-} uid_response_t;
-_Static_assert(sizeof(uid_request_t) == 64, "UID request wire size");
-_Static_assert(sizeof(uid_response_t) == 28, "UID response wire size");
 
 _Static_assert(UID_OWNERS <= 64U, "UID ready_mask supports up to 64 owners");
 static uid_owner_t owners[UID_OWNERS];
 static u64 expected_mask, ready_mask;
 static u32 active_owner_count(void) { return product_packet_graph_worker_count(); }
+
+static void mark_incarnation_timed_out (uid_owner_t *owner, u64 incarnation)
+{
+  if (!incarnation) return;
+  u32 set = (u32)(incarnation & 63U);
+  for (u32 w = 0; w < 4U; ++w) {
+    if (owner->timed_out_inc[set][w] == incarnation)
+      return;
+  }
+  for (u32 w = 0; w < 4U; ++w) {
+    if (owner->timed_out_inc[set][w] == 0) {
+      owner->timed_out_inc[set][w] = incarnation;
+      return;
+    }
+  }
+  u32 victim = owner->timed_out_rr[set] & 3U;
+  owner->timed_out_rr[set] = (u8)((victim + 1U) & 3U);
+  owner->timed_out_inc[set][victim] = incarnation;
+}
+
+static void clear_incarnation_timed_out (uid_owner_t *owner, u64 incarnation)
+{
+  if (!incarnation) return;
+  u32 set = (u32)(incarnation & 63U);
+  for (u32 w = 0; w < 4U; ++w) {
+    if (owner->timed_out_inc[set][w] == incarnation)
+      owner->timed_out_inc[set][w] = 0;
+  }
+}
+
+static int is_incarnation_timed_out (const uid_owner_t *owner, u64 incarnation)
+{
+  if (!incarnation) return 0;
+  u32 set = (u32)(incarnation & 63U);
+  for (u32 w = 0; w < 4U; ++w) {
+    if (owner->timed_out_inc[set][w] == incarnation)
+      return 1;
+  }
+  return 0;
+}
 
 static u64 now_ns (void)
 {
@@ -113,7 +213,52 @@ static u32 slot_index (const uid_tuple_t *key)
   h ^= h >> 33;
   h *= UINT64_C(0xff51afd7ed558ccd);
   h ^= h >> 33;
-  return (u32)(h & (UID_CACHE_SLOTS - 1));
+  return (u32)(h & (UID_CACHE_SETS - 1U));
+}
+
+static inline int is_reliable_app_uid (u32 uid)
+{
+  u32 app_id = uid % 100000U;
+  return app_id >= 10000U && app_id <= 19999U;
+}
+
+static inline void refill_tokens (uid_owner_t *owner, u64 now)
+{
+  if (!owner->last_refill_ns) {
+    owner->last_refill_ns = now;
+    owner->tokens = UID_BUCKET_BURST;
+    return;
+  }
+  if (now <= owner->last_refill_ns)
+    return;
+  u64 elapsed = now - owner->last_refill_ns;
+  u64 add = elapsed / UID_BUCKET_REFILL_NS;
+  if (!add)
+    return;
+  if (add >= UID_BUCKET_BURST || owner->tokens + (u32)add >= UID_BUCKET_BURST) {
+    owner->tokens = UID_BUCKET_BURST;
+    owner->last_refill_ns = now;
+  } else {
+    owner->tokens += (u32)add;
+    owner->last_refill_ns += add * UID_BUCKET_REFILL_NS;
+  }
+}
+
+static void rollback_batch (uid_owner_t *owner)
+{
+  for (u32 i = 0; i < owner->batch_count; ++i) {
+    const uid_batch_rollback_t *u = &owner->batch_undo[i];
+    uid_cache_slot_t *slot = &owner->cache[u->slot_idx];
+    if (u->was_existing) {
+      slot->request = u->prev_request;
+      slot->last_request_ns = u->prev_last_request_ns;
+      slot->enriched = u->prev_enriched;
+      slot->request_pending = 0;
+    } else {
+      memset(slot, 0, sizeof(*slot));
+    }
+  }
+  owner->batch_count = 0;
 }
 
 static void disable_owner_poll (uid_owner_t *owner)
@@ -122,6 +267,7 @@ static void disable_owner_poll (uid_owner_t *owner)
   __atomic_store_n(&owner->ready, 0, __ATOMIC_RELEASE);
   if (index < 64U)
     __atomic_fetch_and(&ready_mask, ~(UINT64_C(1) << index), __ATOMIC_RELEASE);
+  rollback_batch(owner);
   owner->frame_depth = 0;
   owner->frame_ready = 0;
   owner->frame_ns_sampled = 0;
@@ -141,6 +287,98 @@ static void close_owner (uid_owner_t *owner)
   }
 }
 
+static void flush_batch (uid_owner_t *owner)
+{
+  u32 count = owner->batch_count;
+  if (!count)
+    return;
+  if (owner->fd < 0 || !__atomic_load_n(&owner->ready, __ATOMIC_ACQUIRE)) {
+    rollback_batch(owner);
+    return;
+  }
+  owner->batch_pkt.hdr.magic = htonl(UID_MAGIC);
+  owner->batch_pkt.hdr.kind = htons(UID_REQ_BATCH);
+  owner->batch_pkt.hdr.count = htons((u16)count);
+  owner->batch_pkt.hdr.generation = clib_host_to_net_u64(owner->generation);
+  size_t wire_len = sizeof(uid_batch_header_t) + (size_t)count * sizeof(uid_batch_req_item_t);
+  ssize_t sent = send(owner->fd, &owner->batch_pkt, wire_len, MSG_DONTWAIT | MSG_NOSIGNAL);
+  if (sent != (ssize_t)wire_len) {
+    int err = (sent < 0) ? errno : EIO;
+    owner->send_fail++;
+    rollback_batch(owner);
+    if (err == EPIPE || err == ECONNRESET || err == ENOTCONN)
+      disable_owner_poll(owner);
+    return;
+  }
+  owner->requests += count;
+  owner->batch_count = 0;
+}
+
+static uid_cache_slot_t *find_slot_in_set (uid_owner_t *owner, u32 set,
+  const uid_tuple_t *key, u32 *out_slot_idx)
+{
+  u32 base = set * UID_CACHE_WAYS;
+  for (u32 w = 0; w < UID_CACHE_WAYS; ++w) {
+    u32 idx = base + w;
+    uid_cache_slot_t *slot = &owner->cache[idx];
+    if (slot->state && !memcmp(&slot->tuple, key, sizeof(*key))) {
+      if (out_slot_idx) *out_slot_idx = idx;
+      return slot;
+    }
+  }
+  return NULL;
+}
+
+/* 4-way set-associative replacement priority:
+ * 1) Empty (state == 0)
+ * 2) Expired unavailable (state == 3 && !pending && now >= expires_ns)
+ * 3) Expired known (state == 2 && !pending && now >= expires_ns)
+ * 4) Timed-out pending (pending && now >= last_request_ns + UID_PENDING_NS)
+ * 5) LRU non-pending slot (oldest last_use_ns; FlowEntry->uid preserves live TCP)
+ * 6) All 4 ways actively pending -> return NULL (never evict active in-flight query). */
+static uid_cache_slot_t *alloc_slot_in_set (uid_owner_t *owner, u32 set,
+  u64 now, u32 *out_slot_idx)
+{
+  u32 base = set * UID_CACHE_WAYS;
+  u32 best_idx = UINT32_MAX;
+  u32 best_tier = UINT32_MAX;
+  u64 best_lru = UINT64_MAX;
+  for (u32 w = 0; w < UID_CACHE_WAYS; ++w) {
+    u32 idx = base + w;
+    uid_cache_slot_t *slot = &owner->cache[idx];
+    if (slot->state == 0) {
+      *out_slot_idx = idx;
+      return slot;
+    }
+    if (slot->request_pending) {
+      if (now >= slot->last_request_ns + UID_PENDING_NS) {
+        if (best_tier > 4U || (best_tier == 4U && slot->last_use_ns < best_lru)) {
+          best_tier = 4U;
+          best_idx = idx;
+          best_lru = slot->last_use_ns;
+        }
+      }
+      continue;
+    }
+    u32 tier;
+    if (slot->state == 3 && now >= slot->expires_ns)
+      tier = 2U;
+    else if (slot->state == 2 && now >= slot->expires_ns)
+      tier = 3U;
+    else
+      tier = 5U;
+    if (tier < best_tier || (tier == best_tier && slot->last_use_ns < best_lru)) {
+      best_tier = tier;
+      best_idx = idx;
+      best_lru = slot->last_use_ns;
+    }
+  }
+  if (best_idx == UINT32_MAX)
+    return NULL;
+  *out_slot_idx = best_idx;
+  return &owner->cache[best_idx];
+}
+
 static clib_error_t *read_ready (clib_file_t *file)
 {
   u32 index = (u32)file->private_data;
@@ -148,51 +386,72 @@ static clib_error_t *read_ready (clib_file_t *file)
   uid_owner_t *owner = &owners[index];
   if (owner->fd != file->file_descriptor) return 0;
   for (u32 budget = 0; budget < 32; ++budget) {
-    u8 bytes[sizeof(uid_response_t) + 1];
+    u8 bytes[sizeof(uid_batch_response_pkt_t) + 1];
     ssize_t n = recv(owner->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
-    uid_response_t response;
-    if (n == sizeof(response)) memcpy(&response, bytes, sizeof(response));
-    if (n != sizeof(response) || ntohl(response.magic) != UID_MAGIC ||
-        ntohl(response.kind) != UID_RESPONSE ||
-        clib_net_to_host_u64(response.generation) != owner->generation) {
-      disable_owner_poll(owner); return 0;
+    if (n < (ssize_t)sizeof(uid_batch_header_t) ||
+        (size_t)n > sizeof(uid_batch_response_pkt_t)) {
+      disable_owner_poll(owner);
+      return 0;
     }
-    u64 request = clib_net_to_host_u64(response.request);
-    uid_cache_slot_t *slot = &owner->cache[request & (UID_CACHE_SLOTS - 1)];
-    if (!slot->request_pending || slot->request != request) continue;
+    uid_batch_header_t hdr;
+    memcpy(&hdr, bytes, sizeof(hdr));
+    u32 magic = ntohl(hdr.magic);
+    u16 kind = ntohs(hdr.kind);
+    u16 count = ntohs(hdr.count);
+    u64 gen = clib_net_to_host_u64(hdr.generation);
+    size_t expected_len = sizeof(uid_batch_header_t) + (size_t)count * sizeof(uid_batch_resp_item_t);
+    if (magic != UID_MAGIC || kind != UID_RESP_BATCH ||
+        count < 1U || count > UID_BATCH_MAX ||
+        (size_t)n != expected_len || gen != owner->generation) {
+      disable_owner_poll(owner);
+      return 0;
+    }
     u64 timestamp_us = owner->vm ? (u64)(vlib_time_now(owner->vm) * 1000000.0) : 0;
-    if (!timestamp_us || product_flow_entry_current_incarnation(owner->pool,
-        &slot->assignment, owner->generation, timestamp_us) != slot->incarnation) {
-      memset(slot, 0, sizeof(*slot));
-      continue;
-    }
-    u32 uid = ntohl(response.uid);
     u64 now = now_ns();
-    int resolved_known = uid != UINT32_MAX;
-    int retired = 0;
-    u32 tuple_hash = slot_index(&slot->tuple);
-    slot->request_pending = 0;
-    slot->state = resolved_known ? 2 : 3;
-    slot->uid = uid;
-    slot->enriched = 0;
-    slot->expires_ns = now + (slot->state == 2 ? UID_KNOWN_NS : UID_RETRY_NS);
-    if (slot->state == 2) {
-      int enrichment = product_flow_entry_enrich_uid(owner->pool, &slot->assignment,
-          owner->generation, slot->incarnation, uid, timestamp_us);
-      if (enrichment == 2 || enrichment < 0) {
-        /* This tuple now belongs to a different app. The old admitted flow
-         * and its cached verdict end before any future packet can use it. */
+    for (u16 i = 0; i < count; ++i) {
+      uid_batch_resp_item_t item;
+      memcpy(&item, bytes + sizeof(uid_batch_header_t) + (size_t)i * sizeof(item), sizeof(item));
+      u64 request = clib_net_to_host_u64(item.request);
+      uid_cache_slot_t *slot = &owner->cache[request & UID_SLOT_MASK];
+      if (!slot->request_pending || slot->request != request) continue;
+      if (!timestamp_us || product_flow_entry_current_incarnation(owner->pool,
+          &slot->assignment, owner->generation, timestamp_us) != slot->incarnation) {
         memset(slot, 0, sizeof(*slot));
-        retired = 1;
+        continue;
       }
+      u32 uid = ntohl(item.uid);
+      int resolved_known = uid != UINT32_MAX;
+      int retired = 0;
+      u32 tuple_hash = slot_index(&slot->tuple);
+      if (resolved_known) {
+        clear_incarnation_timed_out(owner, slot->incarnation);
+      } else {
+        mark_incarnation_timed_out(owner, slot->incarnation);
+      }
+      slot->request_pending = 0;
+      slot->state = resolved_known ? 2 : 3;
+      slot->uid = uid;
+      slot->enriched = 0;
+      slot->last_use_ns = now;
+      slot->expires_ns = now + (slot->state == 2 ? UID_KNOWN_NS : UID_RETRY_NS);
+      if (slot->state == 2) {
+        int enrichment = product_flow_entry_enrich_uid(owner->pool, &slot->assignment,
+            owner->generation, slot->incarnation, uid, timestamp_us);
+        if (enrichment == 2 || enrichment < 0) {
+          /* This tuple now belongs to a different app. The old admitted flow
+           * and its cached verdict end before any future packet can use it. */
+          memset(slot, 0, sizeof(*slot));
+          retired = 1;
+        }
+      }
+      owner->completions++;
+      if (resolved_known) owner->known++; else owner->unknown++;
+      if (owner->completions <= 64)
+        fprintf(stderr, "s289 event=uid_result owner=%u generation=%llu request=%llu tuple_hash=%u known=%u uid=%u retired=%u\n",
+          index, (unsigned long long)owner->generation, (unsigned long long)request,
+          tuple_hash, resolved_known, resolved_known ? uid : 0, retired);
     }
-    owner->completions++;
-    if (resolved_known) owner->known++; else owner->unknown++;
-    if (owner->completions <= 64)
-      fprintf(stderr, "s289 event=uid_result owner=%u generation=%llu request=%llu tuple_hash=%u known=%u uid=%u retired=%u\n",
-        index, (unsigned long long)owner->generation, (unsigned long long)request,
-        tuple_hash, resolved_known, resolved_known ? uid : 0, retired);
   }
   return 0;
 }
@@ -204,7 +463,12 @@ void product_vpn_uid_resolver_start (u64 generation)
   __atomic_store_n(&expected_mask, 0, __ATOMIC_RELEASE);
   if (!count || count > UID_OWNERS) return;
   for (u32 i = 0; i < count; ++i) {
-    owners[i] = (uid_owner_t){.generation = generation, .fd = -1, .file = ~0U};
+    owners[i] = (uid_owner_t){
+      .generation = generation,
+      .tokens = UID_BUCKET_BURST,
+      .fd = -1,
+      .file = ~0U,
+    };
   }
   u64 mask = count == 64U ? ~UINT64_C(0) : ((UINT64_C(1) << count) - UINT64_C(1));
   __atomic_store_n(&expected_mask, mask, __ATOMIC_RELEASE);
@@ -271,6 +535,8 @@ void product_vpn_uid_resolver_frame_end (vlib_main_t *vm)
     return;
   uid_owner_t *owner = &owners[index];
   if (owner->frame_depth && --owner->frame_depth == 0) {
+    if (owner->batch_count)
+      flush_batch(owner);
     owner->frame_ready = 0;
     owner->frame_ns_sampled = 0;
     owner->frame_now_us = 0;
@@ -318,13 +584,43 @@ static inline u64 flow_us_for (vlib_main_t *vm, const uid_owner_t *owner)
   return flow_us(vm);
 }
 
+/* Cache miss / collision fallback (TCP only): recover the already-enriched UID
+ * from the live, same-generation, origin-direction FlowEntry so LRU cache
+ * eviction under concurrency never downgrades an established TCP flow back to
+ * Unknown UID. UDP has no SYN reuse signal and strictly enforces its 2s cache
+ * TTL without FlowEntry fallback; broker-timed-out or unavailable incarnations
+ * are suppressed so stale identities never resurrect after slot eviction. */
+static u64 uid_fallback_from_flow (uid_owner_t *owner,
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  product_platform_packet_facts_t *platform, u64 generation, u64 now_us,
+  u32 hint_slot)
+{
+  const product_flow_entry_t *entry = product_flow_entry_current_hinted(pool,
+      assignment, generation, now_us, hint_slot, NULL);
+  if (!entry || !entry->in_use || !entry->linked ||
+      !entry->incarnation ||
+      entry->policy_generation != generation ||
+      entry->uid == PRODUCT_FLOW_ENTRY_UID_UNKNOWN ||
+      entry->origin_is_endpoint_a != assignment->source_is_a ||
+      is_incarnation_timed_out(owner, entry->incarnation))
+    return 0;
+  platform->uid = entry->uid;
+  platform->availability |= PRODUCT_PLATFORM_UID_KNOWN;
+  if (is_reliable_app_uid(entry->uid))
+    platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
+  owner->flow_fallbacks++;
+  return entry->incarnation;
+}
+
 static u64 read_identity (vlib_main_t *vm,
   product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
   const product_packet_facts_t *facts, product_platform_packet_facts_t *platform,
-  u64 generation, u32 hint_slot, u64 *out_now_us, uid_cache_slot_t **out_slot)
+  u64 generation, u32 hint_slot, u64 *out_now_us, uid_cache_slot_t **out_slot,
+  int *out_from_flow)
 {
   uid_owner_t *owner;
   if (out_slot) *out_slot = NULL;
+  if (out_from_flow) *out_from_flow = 0;
   if (!platform) return 0;   /* product_vpn_uid_resolver_identify checked provenance */
   /* TUN ingress alone supplies no original DNS caller. Only this owner's
    * current Android tuple result may qualify a later packet; an old flag,
@@ -337,11 +633,31 @@ static u64 read_identity (vlib_main_t *vm,
   if (facts->protocol == 6 && (facts->tcp_flags & 0x02) &&
       !(facts->tcp_flags & 0x10)) return 0;
   uid_tuple_t key = tuple_for(facts);
-  u32 index_in_cache = slot_index(&key);
-  uid_cache_slot_t *slot = &owner->cache[index_in_cache];
-  if (!slot->state || memcmp(&slot->tuple, &key, sizeof(key)))
-    return 0;
+  u32 set = slot_index(&key);
   u64 now_us = flow_us_for(vm, owner);
+  uid_cache_slot_t *slot = find_slot_in_set(owner, set, &key, NULL);
+  if (!slot) {
+    /* Only established non-SYN TCP flows may recover UID from FlowEntry on
+     * cache eviction; UDP enforces strict 2s cache TTL (Fail-Closed on miss).
+     * Once a live TCP socket's UID is enriched onto its FlowEntry incarnation,
+     * a Linux/Android TCP socket cannot change owning UID mid-connection, while
+     * tuple reuse starts with a fresh TCP SYN (handled above). Skipping broker
+     * re-query in-frame avoids 4-way cache thrashing above 1024 active flows. */
+    if (facts->protocol == 6) {
+      u64 fallback_inc = uid_fallback_from_flow(owner, pool, assignment,
+          platform, generation, now_us, hint_slot);
+      if (fallback_inc) {
+        if (out_now_us) *out_now_us = now_us;
+        if (out_from_flow) *out_from_flow = 1;
+        if (owner->frame_depth) {
+          owner->frame_last_inc = fallback_inc;
+          owner->frame_last_skip_query = 1;
+        }
+        return fallback_inc;
+      }
+    }
+    return 0;
+  }
   u64 incarnation = product_flow_entry_current_incarnation_hinted(pool,
       assignment, generation, now_us, hint_slot, NULL);
   if (!incarnation || slot->incarnation != incarnation)
@@ -352,6 +668,7 @@ static u64 read_identity (vlib_main_t *vm,
     if (now >= slot->last_request_ns + UID_PENDING_NS) {
       /* A broker timeout is unknown, never a reason to keep asserting the
        * previous application's UID or to destroy the still-live FlowEntry. */
+      mark_incarnation_timed_out(owner, incarnation);
       slot->request_pending = 0;
       slot->state = 3;
       slot->uid = UINT32_MAX;
@@ -368,19 +685,22 @@ static u64 read_identity (vlib_main_t *vm,
     if (valid) {
       /* A live TCP incarnation survives an idle UID-cache interval. A new
        * SYN is handled above; UDP has no equivalent reuse signal. */
+      if (!now && owner->frame_depth) now = now_ns_for(owner);
+      if (now) slot->last_use_ns = now;
       platform->uid = slot->uid;
       platform->availability |= PRODUCT_PLATFORM_UID_KNOWN;
       /* Android's normal per-user App range identifies an app-owned socket.
        * System/netd UIDs identify only the delegate, not its IPC caller.
        * Isolated and other special UID ranges remain conservative Unknown. */
-      if (slot->uid % 100000U >= 10000U && slot->uid % 100000U <= 19999U)
+      if (is_reliable_app_uid(slot->uid))
         platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
       if (out_slot) *out_slot = slot;
     }
   }
   if (owner->frame_depth) {
     if (!now) now = now_ns_for(owner);
-    int skip = (now < owner->next_send_ns) ||
+    refill_tokens(owner, now);
+    int skip = (owner->tokens == 0) ||
       (slot->request_pending && now < slot->last_request_ns + UID_PENDING_NS) ||
       (slot->state == 3 && now < slot->expires_ns) ||
       (slot->state != 1 && now < slot->last_request_ns + UID_REFRESH_NS);
@@ -406,12 +726,15 @@ static void query_identity (vlib_main_t *vm,
     return;
   }
   u64 now = now_ns_for(owner);
-  if (now < owner->next_send_ns) return;
+  refill_tokens(owner, now);
+  if (owner->tokens == 0) return;
+  /* Respect per-frame micro-batch cap (16 queries per SEQPACKET burst). */
+  if (owner->frame_depth && owner->batch_count >= UID_BATCH_MAX) return;
   uid_tuple_t key = tuple_for(facts);
-  u32 index_in_cache = slot_index(&key);
-  uid_cache_slot_t *slot = &owner->cache[index_in_cache];
-  if (observed_incarnation && slot->state && slot->incarnation == observed_incarnation &&
-      !memcmp(&slot->tuple, &key, sizeof(key))) {
+  u32 set = slot_index(&key);
+  u32 slot_idx = UINT32_MAX;
+  uid_cache_slot_t *slot = find_slot_in_set(owner, set, &key, &slot_idx);
+  if (observed_incarnation && slot && slot->incarnation == observed_incarnation) {
     if (slot->request_pending && now < slot->last_request_ns + UID_PENDING_NS) return;
     if (slot->state == 3 && now < slot->expires_ns) return;
     if (slot->state != 1 && now < slot->last_request_ns + UID_REFRESH_NS) return;
@@ -419,36 +742,77 @@ static void query_identity (vlib_main_t *vm,
   u64 incarnation = product_flow_entry_current_incarnation(pool, assignment, generation,
       flow_us_for(vm, owner));
   if (!incarnation || (observed_incarnation && incarnation != observed_incarnation)) return;
-  if (!observed_incarnation && slot->state && slot->incarnation == incarnation &&
-      !memcmp(&slot->tuple, &key, sizeof(key))) {
+  if (!observed_incarnation && slot && slot->incarnation == incarnation) {
     if (slot->request_pending && now < slot->last_request_ns + UID_PENDING_NS) return;
     if (slot->state == 3 && now < slot->expires_ns) return;
     if (slot->state != 1 && now < slot->last_request_ns + UID_REFRESH_NS) return;
   }
-  if (owner->next_request >= (UINT64_MAX >> 8)) return;
-  u64 request = (++owner->next_request << 8) | index_in_cache;
-  uid_request_t message = {.magic = htonl(UID_MAGIC), .kind = htonl(UID_REQUEST),
-    .generation = clib_host_to_net_u64(generation),
-    .request = clib_host_to_net_u64(request), .family = key.family,
-    .protocol = key.protocol, .local_port = htons(key.local_port),
-    .remote_port = htons(key.remote_port)};
-  memcpy(message.local, key.local, 16);
-  memcpy(message.remote, key.remote, 16);
-  if (send(owner->fd, &message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL)
-      != sizeof(message)) return;
-  owner->next_send_ns = now + UID_OWNER_RATE_NS;
-  if (slot->state && slot->incarnation == incarnation &&
-      !memcmp(&slot->tuple, &key, sizeof(key)) && slot->state == 2) {
+  if (owner->next_request >= (UINT64_MAX >> UID_SLOT_BITS)) return;
+  if (!slot) {
+    slot = alloc_slot_in_set(owner, set, now, &slot_idx);
+    if (!slot) {
+      owner->cache_full++;
+      return;
+    }
+  } else if (slot->request_pending && now < slot->last_request_ns + UID_PENDING_NS) {
+    /* Same tuple with an active in-flight query for an earlier incarnation:
+     * do not overwrite an active pending slot until it resolves or times out. */
+    owner->cache_full++;
+    return;
+  }
+  u64 request = (++owner->next_request << UID_SLOT_BITS) | (u64)slot_idx;
+  u32 bi = owner->batch_count;
+  uid_batch_req_item_t *item = &owner->batch_pkt.items[bi];
+  item->request = clib_host_to_net_u64(request);
+  item->family = key.family;
+  item->protocol = key.protocol;
+  item->local_port = htons(key.local_port);
+  item->remote_port = htons(key.remote_port);
+  item->reserved = 0;
+  memcpy(item->local, key.local, 16);
+  memcpy(item->remote, key.remote, 16);
+
+  uid_batch_rollback_t *undo = &owner->batch_undo[bi];
+  undo->slot_idx = (u16)slot_idx;
+  if (slot->state == 2 && !slot->request_pending &&
+      slot->incarnation == incarnation &&
+      !memcmp(&slot->tuple, &key, sizeof(key))) {
+    undo->was_existing = 1;
+    undo->prev_request = slot->request;
+    undo->prev_last_request_ns = slot->last_request_ns;
+    undo->prev_enriched = slot->enriched;
     slot->request = request;
     slot->last_request_ns = now;
+    slot->last_use_ns = now;
     slot->request_pending = 1;
   } else {
-    *slot = (uid_cache_slot_t){.tuple = key, .assignment = *assignment,
-      .request = request, .expires_ns = now + UID_PENDING_NS,
-      .last_request_ns = now, .incarnation = incarnation, .state = 1,
-      .request_pending = 1};
+    /* Fail-Closed: if Tier-4 eviction, same-tuple reuse, or a timed-out
+     * refresh (state==2 && request_pending==1) reaches query_identity() before
+     * read_identity() observed its timeout, suppress FlowEntry->uid
+     * resurrection and reset the slot to pending (was_existing=0). */
+    if (slot->request_pending && now >= slot->last_request_ns + UID_PENDING_NS &&
+        slot->incarnation)
+      mark_incarnation_timed_out(owner, slot->incarnation);
+    undo->was_existing = 0;
+    undo->prev_request = 0;
+    undo->prev_last_request_ns = 0;
+    undo->prev_enriched = 0;
+    *slot = (uid_cache_slot_t){
+      .tuple = key,
+      .assignment = *assignment,
+      .request = request,
+      .expires_ns = now + UID_PENDING_NS,
+      .last_request_ns = now,
+      .last_use_ns = now,
+      .incarnation = incarnation,
+      .state = 1,
+      .request_pending = 1,
+    };
   }
-  owner->requests++;
+  owner->tokens--;
+  owner->batch_count = bi + 1U;
+  if (!owner->frame_depth)
+    flush_batch(owner);
 }
 
 int product_vpn_uid_resolver_identify_hinted (vlib_main_t *vm,
@@ -464,13 +828,14 @@ int product_vpn_uid_resolver_identify_hinted (vlib_main_t *vm,
       platform->direction != PRODUCT_PACKET_DIRECTION_OUTPUT) return 0;
   u64 now_us = 0;
   uid_cache_slot_t *slot = NULL;
+  int from_flow = 0;
   u64 incarnation = read_identity(vm, pool, assignment, facts, platform,
-                                  generation, hint_slot, &now_us, &slot);
+                                  generation, hint_slot, &now_us, &slot, &from_flow);
   /* A known UID, from this owner's Android result or a controlled provider, belongs
    * to the Flow incarnation that is current for this tuple now, never to a retired
    * one. A conflicting UID is retired inside the Flow runtime itself, so this packet
    * keeps the facts it was identified with and the result needs no handling here. */
-  if (!(slot && slot->enriched) &&
+  if (!from_flow && !(slot && slot->enriched) &&
       (platform->availability & PRODUCT_PLATFORM_UID_KNOWN) &&
       pool && assignment && assignment->valid) {
     if (!incarnation) {
@@ -521,6 +886,7 @@ void product_vpn_uid_resolver_stop (void)
     owners[i].generation = 0;
     owners[i].pool = 0;
     owners[i].vm = 0;
+    owners[i].batch_count = 0;
     memset(owners[i].cache, 0, sizeof(owners[i].cache));
   }
 }

@@ -1146,7 +1146,7 @@ class Acceptance:
             and rec.get("name") == "ads.doubleclick.net"
             and rec.get("actual_action") == 2
             and rec.get("reply_rcode") == 5
-            and rec.get("rule_name") == "标准拦截：常见广告域名"
+            and rec.get("rule_name") == "标准规则：广告网络"
         ]
         assert app_dns_allow, (
             f"overall.sqlite3 DNS records in gen={generation} missing allowed.s59.test "
@@ -1353,15 +1353,15 @@ class Acceptance:
             on_port_rule_ready()
 
         self.tap_text("应用标准规则包")
-        self.transport.wait_text_on_device(text_contains="标准拦截：常见广告域名", timeout=15.0)
+        self.transport.wait_text_on_device(text_contains="标准规则：广告网络", timeout=15.0)
         _, _, preset_texts = self.wait_ui(
-            lambda _r, ts: any("标准拦截：常见广告域名" in t for t in ts),
+            lambda _r, ts: any("标准规则：广告网络" in t for t in ts),
             timeout=20,
             save_as=f"{label}-tab2-preset",
         )
         ad_idx = None
         for t in preset_texts:
-            m = re.match(r"^#(\d+)\s+标准拦截：常见广告域名$", t.strip())
+            m = re.match(r"^#(\d+)\s+标准规则：广告网络$", t.strip())
             if m:
                 ad_idx = m.group(1)
                 break
@@ -2037,9 +2037,9 @@ class Acceptance:
                 if not self.transport.click_text_on_device("刷新规则", min_y=335, max_y=2165):
                     self.scroll_top()
                     self.tap_text("刷新规则")
-                self.transport.wait_text_on_device(text_contains="标准拦截：常见广告域名", timeout=15.0)
+                self.transport.wait_text_on_device(text_contains="标准规则：广告网络", timeout=15.0)
                 _, _, top_rules_texts = self.wait_ui(
-                    lambda _r, ts: any("标准拦截：常见广告域名" in t for t in ts),
+                    lambda _r, ts: any("标准规则：广告网络" in t for t in ts),
                     timeout=15,
                     save_as="vpn-rules-preserved-top",
                 )

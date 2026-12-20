@@ -8,16 +8,20 @@
 
 mod direct;
 mod dns;
+mod dns_presets;
 mod document;
 mod receipt;
+mod standard;
 #[cfg(test)]
 mod tests;
 mod validation;
 
 pub use direct::*;
 pub use dns::*;
+pub use dns_presets::*;
 pub use document::*;
 pub use receipt::*;
+pub use standard::*;
 pub use validation::*;
 
 /// Canonical `sakamoto-config-v1` document format tag.

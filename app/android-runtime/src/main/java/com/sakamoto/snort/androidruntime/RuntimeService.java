@@ -158,6 +158,9 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     private static final int IPC_PAUSE = 4;
     private static final int IPC_RESUME = 5;
     private static final int IPC_SET_CT_FASTPATH_EPOCH = 6;
+    private static final int IPC_APPS_CATALOG = 7;
+    private volatile ApplicationCatalogSnapshot appCatalogSnapshot;
+    private android.content.BroadcastReceiver packageCatalogReceiver;
     final VppProcessSupervisor vpp = new VppProcessSupervisor(this::appendLog);
     private RootNfqueueFirewallController firewall;
     ProductRuntimeOwnership ownership;
@@ -175,6 +178,9 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         firewall = new RootNfqueueFirewallController(getApplicationInfo().uid, this::appendLog);
         ownership = new ProductRuntimeOwnership(this, firewall, this::appendLog);
         vpnCapture = new VpnCaptureSession(this, this::appendLog);
+        appCatalogSnapshot = new ApplicationCatalogSnapshot(
+                new PackageManagerApplicationCatalogProvider(this));
+        registerPackageCatalogInvalidation();
         placementPreferences = new WorkerPlacementPreferences(
                 getSharedPreferences("worker-placement", MODE_PRIVATE));
         try {
@@ -672,6 +678,14 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             }
             return ("{\"outcome\":\"ok\",\"result\":{\"epoch\":" + profile + "}}")
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+        if (action == IPC_APPS_CATALOG) {
+            ApplicationCatalogSnapshot snapshot = appCatalogSnapshot;
+            if (snapshot == null) {
+                return controlError("catalog_unavailable",
+                        "Android application catalog is not initialized");
+            }
+            return snapshot.queryControlResponse(profile != 0);
         }
         final CompletableFuture<byte[]> reply = new CompletableFuture<>();
         pendingControlCalls.add(reply);
@@ -2158,10 +2172,58 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 ProductCoreLifecycle.UNKNOWN_PID);
     }
 
+    private void registerPackageCatalogInvalidation() {
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        filter.addDataScheme("package");
+        android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                ApplicationCatalogSnapshot snap = appCatalogSnapshot;
+                if (snap != null) {
+                    snap.invalidate();
+                }
+            }
+        };
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(receiver, filter);
+            }
+            packageCatalogReceiver = receiver;
+        } catch (RuntimeException error) {
+            appendLog("app_catalog_receiver=register_failed " + messageOf(error));
+        }
+    }
+
+    private void unregisterPackageCatalogReceiver() {
+        android.content.BroadcastReceiver receiver = packageCatalogReceiver;
+        packageCatalogReceiver = null;
+        if (receiver != null) {
+            try {
+                unregisterReceiver(receiver);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void closeAppCatalogSnapshot() {
+        ApplicationCatalogSnapshot snap = appCatalogSnapshot;
+        appCatalogSnapshot = null;
+        if (snap != null) {
+            snap.close();
+        }
+    }
+
     @Override
     public void onDestroy() {
         final boolean ownsServiceInstance = isCurrentServiceInstance();
         destroying = true;
+        unregisterPackageCatalogReceiver();
         explicitLifecycle.invalidate();
         stopRequested = true;
         cancelPendingControlCalls();
@@ -2191,6 +2253,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 // Close after the last in-flight session borrow. The worker
                 // still holds the handoff lock; a new instance cannot bind yet.
                 closeControlListener();
+                closeAppCatalogSnapshot();
                 if (activeServiceInstance == this) {
                     activeServiceInstance = null;
                 }
@@ -2210,6 +2273,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         }
         if (!enqueueLifecycle(teardown)) {
             appendLog("lifecycle_teardown_rejected");
+            closeAppCatalogSnapshot();
         }
         super.onDestroy();
     }

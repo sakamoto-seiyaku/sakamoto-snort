@@ -1,8 +1,8 @@
 use super::{DnsUpstreamState, IpcError, IpcErrorKind};
 use crate::UiCapabilities;
 use sakamoto_control_ipc::{
-    ControlRuntimeStatus, Health, RuleDocument, RulesDocumentReply, RulesMutationReply,
-    RuntimeState,
+    ControlRuntimeStatus, DnsConfigSpec, Health, RuleDocument, RulesDocumentReply,
+    RulesMutationReply, RuntimeState,
 };
 
 /// High-visibility fault alert rendered in Tab 1 when runtime or permissions degrade.
@@ -162,6 +162,9 @@ pub struct RulesSnapshot {
     pub raw_json: String,
     pub export_error: Option<String>,
     pub dns: Option<DnsUpstreamState>,
+    pub dns_spec: Option<DnsConfigSpec>,
+    pub dns_spec_applied: bool,
+    pub dns_spec_digest: Option<String>,
     pub active_dns: Option<DnsUpstreamState>,
 }
 
@@ -196,6 +199,9 @@ pub(super) fn snapshot_from_document_reply(
         raw_json,
         export_error: vpp.export_error.clone(),
         dns: vpp.dns.clone(),
+        dns_spec: vpp.dns_spec.clone(),
+        dns_spec_applied: vpp.dns_spec_applied,
+        dns_spec_digest: vpp.dns_spec_digest.clone(),
         active_dns: vpp.active_dns.clone(),
     })
 }
