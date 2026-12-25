@@ -12,3 +12,5 @@ status: accepted
 2. **R02 单一权威 `Resource Scope` 与数据面实时限速**：
    - 跨连接限速、并发配额与动态保护在数据面维护单一权威 `Resource Scope`（固定 128 B 共享作用域 + 64 B 本地状态，零堆分配，热更新按代次隔离零旧配额复用），严禁经有损异步 `Observation` 通道回流执行执法。
    - Phase 1 NFQUEUE 路径采用共享原子 CAS 令牌桶保证硬上限与过载确定性，保留批量租约（adaptive lease）供缓冲型 VPN/网关路径按需启用。
+
+> **跨平台演进修订（2026-12-25）**：在 Windows 平台上，`.skimg` 只读文件映射采用按修订版本号独立命名的镜像文件执行只读映射，待旧版本全线程完成代次切换并解除映射后再清理旧文件（规避 Windows 文件映射期间同名路径覆盖锁），并以受控目录 ACL 替代 Unix `0400`/`0444` 权限（见 [ADR-0013](0013-platform-windows-wintun-baseline-and-windivert-extension.md)）。

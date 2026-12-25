@@ -1,6 +1,6 @@
 # Sakamoto Snort
 
-Sakamoto Snort is a local-endpoint personal firewall for Linux and Android providing application-first packet and protocol policy, DNS control, and bounded observability.
+Sakamoto Snort is a local-endpoint personal firewall for Linux, Android, and Windows providing application-first packet and protocol policy, DNS control, and bounded observability.
 
 ## Language
 
@@ -11,7 +11,7 @@ The user-selected protection tier—Standard, Enhanced, or Custom—governing pr
 _Avoid_: privilege mode, Runtime Profile, Policy Binding Mode
 
 **Runtime Profile**:
-The mutually exclusive Android capture choice (`root` or `vpn`) over the shared packet runtime.
+The mutually exclusive platform capture choice (Android `root` or `vpn`; Windows `wintun` or `windivert`) over the shared packet runtime.
 _Avoid_: VPN/root mode, Network Context VPN, parallel dataplanes
 
 **Linux Host Firewall**:
@@ -27,7 +27,7 @@ A platform-specific ingress and completion module feeding packets into the share
 _Avoid_: policy engine, cross-language packet bridge
 
 **VPN Flow Stack**:
-The flow-owner-local userspace transport in Android VPN that forwards allowed traffic directly over protected underlay sockets without an external proxy.
+The flow-owner-local userspace transport in tunnel-based profiles (Android `vpn` and Windows `wintun`) that forwards allowed traffic directly over protected or interface-bound underlay sockets without an external proxy.
 _Avoid_: second dataplane, direct tunnel writer, built-in SOCKS5 proxy
 
 **Local Product Backend**:
@@ -35,11 +35,11 @@ The local control and observation-query layer mediating between the Product UI a
 _Avoid_: editable rule database, per-packet bridge, UI-owned lifecycle
 
 **Local Control Endpoint**:
-A per-UID authenticated local IPC socket granting an authorized local user access to the shared single-host firewall control plane and Activity Store, not a per-user isolated tenant.
+An OS-authenticated local IPC channel (per-UID Unix socket or SDDL-protected Named Pipe) granting an authorized local user access to the shared single-host firewall control plane and Activity Store, not a per-user isolated tenant.
 _Avoid_: per-user tenant isolation, multi-user control plane
 
 **Product UI**:
-The user-facing native interface for Linux and Android, strictly decoupled from background protection service lifecycle.
+The user-facing native interface for Linux, Android, and Windows, strictly decoupled from background protection service lifecycle.
 _Avoid_: WebView shell, Product Activity, Android Runtime Supervisor
 
 ### Subjects & Network Contexts

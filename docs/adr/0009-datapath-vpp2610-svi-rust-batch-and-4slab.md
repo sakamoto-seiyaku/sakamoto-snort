@@ -15,3 +15,5 @@ supersedes: 0001-arch-vpp-c-datapath-no-cpp.md
 3. **4-Slab 64B 连接表、64B 按需识别槽与统一主体/路径模型**：
    - 将原 9.2 KiB 单体流槽拆分为按冷热分离的 4 组 64 B Slab（Hot / Warm / Identity / Cold，合计 256 B/连接）加有界 64 B 按需识别槽池；连接定型后立即归还识别槽（稳态大象流额外识别内存为 `0 B`），遇满池执行显式有界降级而不驱逐存量活跃流或伪造 `DROP`。
    - 修复多 Worker 归属哈希低位偏斜（改用完整雪崩终结混合函数），并在连接身份与包视图中显式解耦 `Deployment`（Endpoint / Hotspot / Gateway）× `Subject`（Application / ClientDevice / Unresolved）× `Path`（LocalIn / LocalOut / Transit `FORWARD`），不再对 `FORWARD` 链路做人工硬拒绝，同时完整保留 Android Root/VPN 既有行为与 64-bit 流实例印记（[ADR-0008](0008-platform-android-vpn-async-uid.md)）。
+
+> **跨平台演进修订（2026-12-25）**：本 VPP `v26.10` 核心包图与数据面主线由 Linux、Android 扩展为全平台统一主线（涵盖 Windows 及后续扩展的 macOS、iOS 等平台，见 [ADR-0013](0013-platform-windows-wintun-baseline-and-windivert-extension.md)）；允许非 Linux 平台维护受控的最小 OS 宿主适配补丁层，同时保持与 Linux/Android 一致的多 Worker（`N >= 1` 等权 `FlowOwner` 与 `vlib_handoff_*` 跨线程交接）并发模型，不退化为单 Worker。

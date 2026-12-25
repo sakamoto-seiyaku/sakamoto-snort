@@ -17,3 +17,5 @@ status: accepted
 3. **独立 `dns_route_slot` 与内置 DNS Proxy 解耦**：
    - 新增独立 VAPI `product_core_dns_config` 与原子双缓冲 `dns_route_slot`，将内置 DNS 路由配置（Plain/DoT/DoH 多端点、路由与域名例外）与策略镜像 `skimg2_slot` 彻底解耦。
    - `src/product/core/dns/` 保持纯 ISO C11 无平台/VPP 依赖，通过纯 C11 策略求值回调接入 `skimg2`，移除此前 DNS Proxy 与 `skimg2` 的互斥门控，支持在开启内置 DNS Proxy 的同时无缝热切万级域名 `.skimg` 并完整保留 [ADR-0007](0007-dns-application-filtering-and-proxy.md) 的 QName/CNAME 链策略检查。
+
+> **跨平台演进修订（2026-12-25）**：Windows 端对标 Android 单服务内嵌部署模型，将特权 Rust 控制面与 VPP 运行时合并在同一 Windows 系统服务（SCM）进程内直接调用（无需移植 Linux `/dev/shm` 共享内存版 VAPI）；`.skimg` 按版本号使用独立文件名只读映射、待 VPP 全线程解绑旧版后再清理磁盘文件（`current.dns` 读取后不长期占用文件句柄），并以受控目录 ACL 与本地 SDDL Named Pipe 替代 Unix `0400`/`0444` 文件权限与 UDS 控制通道；同时将 Canonical 策略源配置、控制协议、VPP 流表/观测、`Activity Store` 与 `Product UI` 的主体键由单一整数 `u32 uid` 一步到位泛化为跨平台可读 `Application Subject` 字符串与 64-bit 主体标识（见 [ADR-0013](0013-platform-windows-wintun-baseline-and-windivert-extension.md)）。
