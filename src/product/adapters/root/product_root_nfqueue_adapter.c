@@ -1469,7 +1469,8 @@ product_root_nfqueue_prepare_completion (
       u32 orig_mark = product_root_dns_original_mark (buffer);
       if (platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
           && (platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
-              || platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)
+              || platform.direction == PRODUCT_PACKET_DIRECTION_INPUT
+              || platform.direction == PRODUCT_PACKET_DIRECTION_FORWARD)
           && !(orig_mark & PRODUCT_ROOT_REJECT_MARK_BIT)
           && product_reject_should_emit_for_root (
                vlib_buffer_get_current (buffer), buffer->current_length))

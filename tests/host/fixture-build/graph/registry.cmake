@@ -156,6 +156,7 @@ function(product_register_graph_fixtures)
         "${host}/product_http_policy_integration_test.c" VERBATIM)
     product_graph_fixture(${target} ON
       SOURCES "${dir}/test.c" ${proxy_unit} ${policy_units} ${PRODUCT_REJECT_PACKET_SOURCE}
+        ${PRODUCT_LINUX_SOCK_DIAG_SOURCE}
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -Wno-unused-function
       LIBRARIES -Wl,--start-group sakamoto_product_flow_entry sakamoto_product_policy_types
@@ -173,6 +174,7 @@ function(product_register_graph_fixtures)
     product_graph_fixture(${target} ON
       SOURCES "${dir}/test.c" $<TARGET_OBJECTS:sakamoto_graph_proxy_obj>
         ${policy_units} ${svi_c} ${PRODUCT_REJECT_PACKET_SOURCE}
+        ${PRODUCT_LINUX_SOCK_DIAG_SOURCE}
       GENERATED_INPUTS "${dir}/vlib/vlib.h"
       COMPILE_OPTIONS -pthread LINK_OPTIONS -pthread)
     target_include_directories(${target} BEFORE PRIVATE "${dir}")
@@ -233,7 +235,7 @@ function(product_register_graph_fixtures)
     COMMAND python3 -B "${gen}/flow_pools_lifecycle.py" "${out}/flow-pools-lifecycle.c"
     DEPENDS ${common} "${gen}/flow_pools_lifecycle.py" ${graph_all} VERBATIM)
   product_graph_fixture(sakamoto-fixture-flow-pools-lifecycle OFF
-    SOURCES "${out}/flow-pools-lifecycle.c"
+    SOURCES "${out}/flow-pools-lifecycle.c" ${PRODUCT_LINUX_SOCK_DIAG_SOURCE}
     COMPILE_OPTIONS -O1 -g -fno-pie -fsanitize=address,undefined -fno-omit-frame-pointer
     LINK_OPTIONS -no-pie -fsanitize=address,undefined)
 

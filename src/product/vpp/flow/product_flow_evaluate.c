@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_packet_graph_internal.h"
 
-static inline void
-product_packet_graph_resolve_lease_subjects (
+static inline product_linux_sock_diag_state_t
+product_packet_graph_resolve_lease_subjects_ex (
   product_packet_graph_main_t *graph, const product_packet_lease_t *lease,
-  int flow_dir_known, uint8_t flow_dir,
+  int flow_dir_known, uint8_t flow_dir, int enqueue_on_miss, uint64_t now_us,
+  uint64_t override_sd_sid, int skip_sd_lookup,
   product_resolved_subjects_t *out)
 {
   const product_subject_map_t *map = &graph->subject_map;
@@ -22,6 +23,32 @@ product_packet_graph_resolve_lease_subjects (
   product_subject_resolve_packet (
     map, dir, uid_known, lease->platform.uid,
     family, src_ip, dst_ip, flow_dir_known ? 1U : 0U, flow_dir, out);
+  if (override_sd_sid != 0ULL)
+    {
+      product_resolved_subjects_merge_app_subject (out, override_sd_sid);
+      return PRODUCT_LINUX_SOCK_DIAG_RESOLVED;
+    }
+  if (skip_sd_lookup)
+    return PRODUCT_LINUX_SOCK_DIAG_MISS;
+  uint64_t sd_sid = 0ULL;
+  product_linux_sock_diag_state_t sd_st =
+    product_packet_graph_linux_sock_diag_query_raw (
+      dir, family, lease->facts.protocol,
+      src_ip, lease->facts.source_port, dst_ip, lease->facts.destination_port,
+      uid_known, lease->platform.uid, enqueue_on_miss, now_us, &sd_sid);
+  if (sd_st == PRODUCT_LINUX_SOCK_DIAG_RESOLVED && sd_sid != 0ULL)
+    product_resolved_subjects_merge_app_subject (out, sd_sid);
+  return sd_st;
+}
+
+static inline void
+product_packet_graph_resolve_lease_subjects (
+  product_packet_graph_main_t *graph, const product_packet_lease_t *lease,
+  int flow_dir_known, uint8_t flow_dir,
+  product_resolved_subjects_t *out)
+{
+  (void) product_packet_graph_resolve_lease_subjects_ex (
+    graph, lease, flow_dir_known, flow_dir, 0, 0ULL, 0ULL, 0, out);
 }
 
 const char *
@@ -85,21 +112,43 @@ product_packet_graph_flow_observe (
       product_packet_graph_main.flow_unavailable[worker]++;
       return;
     }
+  u64 obs_now_us = product_observation_frame_mono_us (vm);
   product_resolved_subjects_t flow_subjects;
-  product_packet_graph_resolve_lease_subjects (
-    &product_packet_graph_main, lease, 0, 0, &flow_subjects);
+  const product_policy_worker_t *pw_sd = worker < PRODUCT_GRAPH_WORKERS
+    ? &product_packet_graph_main.policy_workers[worker] : NULL;
+  product_linux_sock_diag_state_t sd_st =
+    product_packet_graph_resolve_lease_subjects_ex (
+      &product_packet_graph_main, lease, 0, 0, 0, 0ULL,
+      pw_sd && pw_sd->pkt_sd_queried ? pw_sd->pkt_sd_subject_id : 0ULL,
+      pw_sd && pw_sd->pkt_sd_queried ? 1 : 0,
+      &flow_subjects);
+  u32 pkt_uid = (lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
+    ? lease->platform.uid : PRODUCT_FLOW_ENTRY_UID_UNKNOWN;
+  u8 subj_flags = 0U;
+  if (flow_subjects.primary_kind == SKIMG2_SUBJECT_APP
+      && flow_subjects.primary_id != 0ULL)
+    {
+      uint64_t uid_fallback = pkt_uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN
+        ? sakamoto_subject_id_uid (
+            product_subject_map_platform (&product_packet_graph_main.subject_map),
+            pkt_uid)
+        : 0ULL;
+      if (sd_st == PRODUCT_LINUX_SOCK_DIAG_RESOLVED
+          || (uid_fallback != 0ULL && flow_subjects.primary_id != uid_fallback))
+        subj_flags |= PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+    }
   product_flow_entry_packet_t packet = {
     .facts = &lease->facts,
     .policy = { evaluation->generation, evaluation->revision, evaluation->snapshot_hash },
-    .uid = (lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
-      ? lease->platform.uid : PRODUCT_FLOW_ENTRY_UID_UNKNOWN,
+    .uid = pkt_uid,
     .network_context = (lease->platform.availability & PRODUCT_PLATFORM_CONTEXT_KNOWN)
       ? lease->platform.network_context_id : PRODUCT_FLOW_ENTRY_NETWORK_CONTEXT_UNKNOWN,
     .packet_bytes = lease->facts.packet_length,
     .device_direction = lease->platform.direction,
     .subject_kind = flow_subjects.primary_kind,
+    .subject_flags = subj_flags,
     .subject_id = flow_subjects.primary_id,
-    .timestamp = product_observation_frame_mono_us (vm),
+    .timestamp = obs_now_us,
   };
   product_flow_entry_observation_t observation = { 0 };
   u8 stage_verdict = evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP
@@ -149,6 +198,13 @@ product_packet_graph_flow_observe (
     return;
   if (status == PRODUCT_FLOW_ENTRY_STATUS_OK || status == PRODUCT_FLOW_ENTRY_STATUS_CAPACITY_EXCEEDED)
     product_flow_expiry_observed (vm, &observation, packet.timestamp);
+  if (observation.subject_upgraded && worker < PRODUCT_GRAPH_WORKERS
+      && product_packet_graph_main.flow_plans[worker]
+      && observation.slot < product_packet_graph_main.flow_capacity)
+    {
+      product_packet_graph_main.flow_plans[worker][observation.slot].dir[0].valid = 0;
+      product_packet_graph_main.flow_plans[worker][observation.slot].dir[1].valid = 0;
+    }
   const product_flow_entry_t *entry = observation.entry;
   if (status == PRODUCT_FLOW_ENTRY_STATUS_OK && entry
       && observation.tracker.facts.state != PRODUCT_CT_INVALID)
@@ -403,6 +459,34 @@ product_packet_graph_sub_skimg2_shadows (
     }
 }
 
+static inline void
+product_skimg2_resolve_snapshot_subjects (
+  const product_packet_graph_main_t *graph, const product_policy_snapshot_t *snapshot,
+  uint8_t direction, uint8_t family, uint8_t protocol,
+  const uint8_t *src_addr, uint16_t src_port, const uint8_t *dst_addr, uint16_t dst_port,
+  uint8_t ports_available, uint8_t uid_known, uint32_t uid,
+  uint8_t flow_dir_known, uint8_t flow_dir, int enqueue_on_miss,
+  product_skimg2_packet_t *sk_pkt)
+{
+  product_resolved_subjects_t resolved;
+  product_subject_resolve_packet (
+    &graph->subject_map, direction, uid_known, uid,
+    family, src_addr, dst_addr, flow_dir_known, flow_dir, &resolved);
+  if (snapshot->locked_app_subject_id != 0ULL)
+    product_resolved_subjects_merge_app_subject (&resolved, snapshot->locked_app_subject_id);
+  else if (!snapshot->linux_sd_queried && ports_available)
+    {
+      uint64_t sd_sid = 0ULL;
+      if (product_packet_graph_linux_sock_diag_query_raw (
+            direction, family, protocol, src_addr, src_port, dst_addr, dst_port,
+            uid_known, uid, enqueue_on_miss, 0ULL, &sd_sid) == PRODUCT_LINUX_SOCK_DIAG_RESOLVED
+          && sd_sid != 0ULL)
+        product_resolved_subjects_merge_app_subject (&resolved, sd_sid);
+    }
+  clib_memcpy_fast (sk_pkt->subjects, resolved.subjects, sizeof (resolved.subjects));
+  sk_pkt->subject_count = resolved.subject_count;
+}
+
 product_l4_policy_status_t
 product_packet_graph_skimg2_evaluate_raw (
   product_packet_graph_main_t *graph, const product_policy_snapshot_t *snapshot,
@@ -450,18 +534,14 @@ product_packet_graph_skimg2_evaluate_raw (
       match->skimg2_deferred_to_post = 1;
       return PRODUCT_L4_POLICY_STATUS_OK;
     }
-  {
-    const product_subject_map_t *smap = &graph->subject_map;
-    product_resolved_subjects_t resolved;
-    uint8_t uid_known = packet->uid_known && packet->uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN ? 1U : 0U;
-    product_subject_resolve_packet (
-      smap, sk_pkt.direction, uid_known, packet->uid,
-      sk_pkt.family, packet->source_address, packet->destination_address,
-      packet->flow_direction_known ? 1U : 0U, packet->flow_direction, &resolved);
-    clib_memcpy_fast (sk_pkt.subjects, resolved.subjects,
-                      sizeof (resolved.subjects));
-    sk_pkt.subject_count = resolved.subject_count;
-  }
+  product_skimg2_resolve_snapshot_subjects (
+    graph, snapshot, sk_pkt.direction, sk_pkt.family, sk_pkt.protocol,
+    packet->source_address, packet->source_port,
+    packet->destination_address, packet->destination_port,
+    packet->ports_available ? 1U : 0U,
+    packet->uid_known && packet->uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN ? 1U : 0U,
+    packet->uid, packet->flow_direction_known ? 1U : 0U, packet->flow_direction,
+    1, &sk_pkt);
   sk_pkt.position = snapshot->position == PRODUCT_L4_POLICY_POSITION_PRE
     ? SKIMG2_POS_PRE : SKIMG2_POS_ALL;
   if (sk_pkt.family == 4)
@@ -656,19 +736,15 @@ product_packet_graph_skimg2_dns_response_evaluate (
   clib_memset (&sk_pkt, 0, sizeof (sk_pkt));
   sk_pkt.family = candidate.family == PRODUCT_L4_POLICY_FAMILY_IPV4 ? 4
     : (candidate.family == PRODUCT_L4_POLICY_FAMILY_IPV6 ? 6 : 0);
-  {
-    const product_subject_map_t *smap = &graph->subject_map;
-    product_resolved_subjects_t resolved;
-    uint8_t dir = candidate.direction_known ? candidate.direction : 0U;
-    uint8_t uid_known = candidate.uid_known && candidate.uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN ? 1U : 0U;
-    product_subject_resolve_packet (
-      smap, dir, uid_known, candidate.uid,
-      sk_pkt.family, candidate.source_address, candidate.destination_address,
-      candidate.flow_direction_known ? 1U : 0U, candidate.flow_direction, &resolved);
-    clib_memcpy_fast (sk_pkt.subjects, resolved.subjects,
-                      sizeof (resolved.subjects));
-    sk_pkt.subject_count = resolved.subject_count;
-  }
+  product_skimg2_resolve_snapshot_subjects (
+    graph, snapshot, candidate.direction_known ? candidate.direction : 0U,
+    sk_pkt.family, candidate.protocol,
+    candidate.source_address, candidate.source_port,
+    candidate.destination_address, candidate.destination_port,
+    candidate.ports_available ? 1U : 0U,
+    candidate.uid_known && candidate.uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN ? 1U : 0U,
+    candidate.uid, candidate.flow_direction_known ? 1U : 0U, candidate.flow_direction,
+    0, &sk_pkt);
   sk_pkt.protocol = candidate.protocol;
   sk_pkt.direction = candidate.direction_known ? candidate.direction : 0;
   sk_pkt.position = snapshot->position == PRODUCT_L4_POLICY_POSITION_PRE
@@ -1713,7 +1789,7 @@ static int
 product_skimg2_plan_pre_matches (
   const product_skimg2_dir_plan_t *plan, const product_skimg2_handle_t *skimg2,
   u64 incarnation, const product_flow_policy_identity_t *identity,
-  const product_packet_lease_t *lease)
+  const product_packet_lease_t *lease, u64 primary_subject_id)
 {
   if (!plan->valid || plan->skimg2 != skimg2 || plan->incarnation != incarnation
       || plan->generation != identity->generation
@@ -1721,6 +1797,7 @@ product_skimg2_plan_pre_matches (
       || plan->snapshot_hash != identity->snapshot_hash
       || plan->subject_map_version != product_subject_map_version (
            &product_packet_graph_main.subject_map)
+      || plan->primary_subject_id != primary_subject_id
       || plan->ip_family != lease->facts.ip_family
       || plan->protocol != lease->facts.protocol
       || plan->src_port != lease->facts.source_port
@@ -1761,6 +1838,8 @@ product_packet_graph_policy_on_owner (
 #endif
   snapshot.skimg2 = frame_skimg2;
   snapshot.pinned_skimg2 = 0;
+  snapshot.locked_app_subject_id = 0ULL;
+  snapshot.linux_sd_queried = 0U;
   snapshot.domain_name = NULL;
   snapshot.domain_name_len = 0;
   u32 tel_worker = vm->thread_index > 0
@@ -1863,6 +1942,55 @@ product_packet_graph_policy_on_owner (
             }
         }
     }
+  product_linux_sock_diag_state_t linux_sd_state = PRODUCT_LINUX_SOCK_DIAG_MISS;
+  u64 linux_sd_subject_id = 0ULL;
+  if (!http_snap_failed && snapshot.skimg2
+      && lease->facts.l4_status == PRODUCT_PACKET_L4_COMPLETE
+      && (lease->facts.protocol == 6 || lease->facts.protocol == 17)
+      && (lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+          || lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT))
+    {
+      if (!pre_ce_checked && tel_worker < PRODUCT_GRAPH_WORKERS
+          && graph->flow_pools[tel_worker] && lease->assignment.valid)
+        {
+          u64 cur_us = product_observation_frame_mono_us (vm);
+          pre_ce = product_flow_entry_current_hinted (
+            graph->flow_pools[tel_worker], &lease->assignment,
+            snapshot.identity.generation, cur_us, owner_hint_slot, &pre_cslot);
+          pre_ce_checked = 1;
+        }
+      if (pre_ce && pre_ce->in_use && pre_ce->linked
+          && (pre_ce->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U
+          && pre_ce->subject_id != 0ULL)
+        {
+          snapshot.locked_app_subject_id = pre_ce->subject_id;
+          snapshot.linux_sd_queried = 1U;
+          linux_sd_subject_id = pre_ce->subject_id;
+          linux_sd_state = PRODUCT_LINUX_SOCK_DIAG_RESOLVED;
+        }
+      else if (lease->policy_owner_ready && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE)
+        {
+          u8 sd_dir = lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT
+            ? PRODUCT_L4_POLICY_DIRECTION_INPUT : PRODUCT_L4_POLICY_DIRECTION_OUTPUT;
+          u8 sd_fam = lease->facts.ip_family == 4 ? 4U : (lease->facts.ip_family == 6 ? 6U : 0U);
+          const u8 *sd_src = sd_fam == 4 ? lease->facts.source_address + 12 : lease->facts.source_address;
+          const u8 *sd_dst = sd_fam == 4 ? lease->facts.destination_address + 12 : lease->facts.destination_address;
+          u8 sd_uid_known = (lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN) != 0
+            && lease->platform.uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN ? 1U : 0U;
+          linux_sd_state = product_packet_graph_linux_sock_diag_query_raw (
+            sd_dir, sd_fam, lease->facts.protocol,
+            sd_src, lease->facts.source_port, sd_dst, lease->facts.destination_port,
+            sd_uid_known, lease->platform.uid, 1, 0ULL, &linux_sd_subject_id);
+          snapshot.linux_sd_queried = 1U;
+          if (linux_sd_state == PRODUCT_LINUX_SOCK_DIAG_RESOLVED && linux_sd_subject_id != 0ULL)
+            snapshot.locked_app_subject_id = linux_sd_subject_id;
+        }
+      if (worker && snapshot.linux_sd_queried)
+        {
+          worker->pkt_sd_subject_id = snapshot.locked_app_subject_id;
+          worker->pkt_sd_queried = 1U;
+        }
+    }
   product_dns_query_t dns_query;
   product_dns_response_t dns_response;
   int dns_observed = 0, dns_response_observed = 0;
@@ -1948,6 +2076,7 @@ product_packet_graph_policy_on_owner (
    * both PRE and POST product_skimg2_eval when POST-observe invariants match. */
   if (eligible && snapshot.skimg2 && !trace && !is_dns_tcp && !dns_observed
       && !dns_response_observed && !assoc_enforced
+      && linux_sd_state != PRODUCT_LINUX_SOCK_DIAG_PENDING
       && lease->facts.l4_status == PRODUCT_PACKET_L4_COMPLETE
       && (lease->facts.protocol == 6 || lease->facts.protocol == 17)
       && !(lease->facts.protocol == 6 && (lease->facts.tcp_flags & 0x07U))
@@ -1977,8 +2106,10 @@ product_packet_graph_policy_on_owner (
           u8 pred_side = lease->assignment.source_is_a != pre_ce->origin_is_endpoint_a ? 1U : 0U;
           const product_skimg2_dir_plan_t *plan =
             &graph->flow_plans[tel_worker][pre_cslot].dir[pred_side];
+          u64 cur_plan_subject = linux_sd_subject_id ? linux_sd_subject_id : pre_ce->subject_id;
           if (product_skimg2_plan_pre_matches (
-                plan, snapshot.skimg2, pre_ce->incarnation, &snapshot.identity, lease))
+                plan, snapshot.skimg2, pre_ce->incarnation, &snapshot.identity,
+                lease, cur_plan_subject))
             {
               product_packet_graph_policy_evaluation_t pending = {
                 .generation = snapshot.identity.generation,
@@ -2053,6 +2184,10 @@ product_packet_graph_policy_on_owner (
       };
       if (!tcp.flow_observed && !plan_flow_observed)
         product_packet_graph_flow_observe (vm, buffer_index, lease, &pending, trace, &observation);
+      if (observation.entry
+          && (observation.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U
+          && observation.entry->subject_id != 0ULL)
+        snapshot.locked_app_subject_id = observation.entry->subject_id;
       snapshot.ct = observation.tracker.facts;
       snapshot.flow_incarnation = observation.entry ? observation.entry->incarnation : 0;
       const product_lpi_state_t *post_lpi = product_flow_lpi (observation.entry);
@@ -2354,6 +2489,7 @@ product_packet_graph_policy_on_owner (
       /* Populate per-direction steady-state SKIMG002 ALLOW plan on miss. */
       if (!plan_hit && !scope_rejected && snapshot.skimg2 && plan_source_kind != 0
           && !assoc_enforced
+          && linux_sd_state != PRODUCT_LINUX_SOCK_DIAG_PENDING
           && !is_dns_tcp && !dns_observed && !dns_response_observed
           && !snapshot.dns_response && !tcp.dns_endpoint && !http_decided
           && snapshot.domain_source != PRODUCT_POLICY_DOMAIN_DNS_QNAME
@@ -2408,6 +2544,7 @@ product_packet_graph_policy_on_owner (
           dst->revision = snapshot.identity.revision;
           dst->snapshot_hash = snapshot.identity.snapshot_hash;
           dst->subject_map_version = eval_subject_map_version;
+          dst->primary_subject_id = linux_sd_subject_id ? linux_sd_subject_id : observation.entry->subject_id;
           dst->uid = lease->platform.uid;
           dst->network_context_id = (u32) lease->platform.network_context_id;
           dst->ifindex = lease->platform.linux_ifindex;
@@ -2574,8 +2711,9 @@ product_packet_graph_policy_on_owner (
             ? snapshot.ct.direction : observation.tracker.facts.direction;
           int fdir_known = fdir != PRODUCT_FLOW_DIRECTION_UNKNOWN;
           product_resolved_subjects_t blk_subjects;
-          product_packet_graph_resolve_lease_subjects (
-            graph, lease, fdir_known, fdir, &blk_subjects);
+          (void) product_packet_graph_resolve_lease_subjects_ex (
+            graph, lease, fdir_known, fdir, 0, 0ULL,
+            snapshot.locked_app_subject_id, snapshot.linux_sd_queried, &blk_subjects);
           obs_subject_id = blk_subjects.primary_id;
           obs_subject_kind = blk_subjects.primary_kind;
         }
@@ -2639,6 +2777,11 @@ product_packet_graph_policy_on_owner (
         observation.entry != NULL,
         observation.entry ? (uint8_t) observation.tracker.facts.direction : 0U,
         &scope_subjects);
+      if (observation.entry
+          && (observation.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U
+          && observation.entry->subject_id != 0ULL)
+        product_resolved_subjects_merge_app_subject (
+          &scope_subjects, observation.entry->subject_id);
       uint32_t s_kinds[SKIMG2_MAX_SUBJECTS];
       uint64_t s_ids[SKIMG2_MAX_SUBJECTS];
       for (uint32_t si = 0; si < scope_subjects.subject_count; ++si)
@@ -2671,7 +2814,21 @@ product_packet_graph_policy_on_owner (
             }
         }
     }
+  int linux_sock_diag_defer_ct = 0;
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (product_linux_sock_diag_active ()
+      && snapshot.skimg2
+      && (product_skimg2_subject_kind_mask (snapshot.skimg2) & (1U << SKIMG2_SUBJECT_APP)) != 0U
+      && (lease->platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
+          || lease->platform.direction == PRODUCT_PACKET_DIRECTION_INPUT)
+      && observation.entry
+      && (observation.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) == 0U
+      && (linux_sd_state == PRODUCT_LINUX_SOCK_DIAG_MISS
+          || linux_sd_state == PRODUCT_LINUX_SOCK_DIAG_PENDING))
+    linux_sock_diag_defer_ct = 1;
+#endif
   if (PREDICT_FALSE (__atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE))
+      && !linux_sock_diag_defer_ct
       && result == PRODUCT_PACKET_OK
       && !trace
       && !assoc_enforced
@@ -2740,6 +2897,8 @@ product_packet_graph_policy_on_owner (
 #endif
   if (worker)
     {
+      worker->pkt_sd_subject_id = 0ULL;
+      worker->pkt_sd_queried = 0U;
       worker->released++;
       worker->retired += published_sequence != snapshot.sequence;
     }

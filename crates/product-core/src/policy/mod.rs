@@ -1180,6 +1180,58 @@ impl PolicyAuthority {
         self.set_network_gate_subject(expected_saved_revision, &subject, network_context, blocked, core)
     }
 
+    /// Return the authoritative persisted hotspot/gateway `FORWARD` protection flag.
+    pub fn forward_protection_enabled(&self) -> bool {
+        self.config.forward_protection_enabled
+    }
+
+    /// Toggle opt-in hotspot/gateway `FORWARD` protection (`default = false`)
+    /// offline or online, atomically persisting `canonical-policy.json` and
+    /// recompiling/publishing the live snapshot when online.
+    pub fn set_forward_protection(
+        &mut self,
+        expected_saved_revision: u64,
+        enabled: bool,
+        mut core: Option<&mut ProductCore>,
+    ) -> RulesMutationReply {
+        if self.read_only {
+            return self.mutation_error_reply(
+                0,
+                0,
+                0,
+                None,
+                RULE_CONFIG_IO,
+                RULE_CONFIG_IO,
+                self.last_compile_error,
+            );
+        }
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
+            Self::query_live_state(core.as_deref_mut());
+        if expected_saved_revision != self.config.saved_revision {
+            return self.mutation_error_reply(
+                live_gen,
+                live_active_rev,
+                live_active_count,
+                live_active_dns,
+                RULE_CONFIG_CONFLICT,
+                RULE_CONFIG_CONFLICT,
+                self.last_compile_error,
+            );
+        }
+        let mut candidate = self.config.clone();
+        candidate.forward_protection_enabled = enabled;
+        candidate.saved_revision = candidate.saved_revision.saturating_add(1).max(1);
+        self.persist_compile_and_publish_mutation(
+            candidate,
+            core,
+            live_gen,
+            live_active_rev,
+            live_active_count,
+            live_active_dns,
+            false,
+        )
+    }
+
     /// Update simple DNS upstream (`off` or UDP `<ip> [port]`) offline or online.
     pub fn set_dns_simple(
         &mut self,

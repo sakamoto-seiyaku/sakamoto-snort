@@ -14,6 +14,7 @@ ACTION="${1:-}"
 NFT_TABLE="sakamoto_fw"
 IPT_IN_CHAIN="SAKAMOTO_INPUT"
 IPT_OUT_CHAIN="SAKAMOTO_OUTPUT"
+IPT_FWD_CHAIN="SAKAMOTO_PRODUCT_FORWARD"
 IPT_LATCH_CHAIN="SAKAMOTO_CT_LATCH"
 IPT_REJECT_CHAIN="SAKAMOTO_REJECT_LATCH"
 
@@ -24,6 +25,9 @@ DNS_BYPASS_MARK="${SAKAMOTO_DNS_BYPASS_MARK:-0x40000000}"
 REJECT_MARK="0x20000000"
 CT_FASTPATH_HANDSHAKE_BIT="0x10000000"
 CT_FASTPATH_HANDSHAKE_CLEAR="0xefffffff"
+
+FORWARD_PROTECTION_EXPLICIT="${SAKAMOTO_FORWARD_PROTECTION+set}"
+FORWARD_PROTECTION="${SAKAMOTO_FORWARD_PROTECTION:-0}"
 
 CT_FASTPATH_ENABLED="${SAKAMOTO_CT_FASTPATH_ENABLED:-1}"
 CT_FASTPATH_STATE_FILE="${SAKAMOTO_CT_FASTPATH_STATE_FILE:-${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}/ct-fastpath.state}"
@@ -71,6 +75,15 @@ parse_u32() {
   return 1
 }
 
+parse_bool_flag() {
+  local raw="$1"
+  case "${raw,,}" in
+    1|on|true|yes) echo 1 ;;
+    0|off|false|no|"") echo 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 validate_base_params() {
   # Reject zero or leading-zero values (avoids bash octal parsing and matches VPP strtoul(..., 10)).
   [[ "$QUEUE_BASE" =~ ^[1-9][0-9]*$ ]] || fail "invalid SAKAMOTO_NFQUEUE_BASE=$QUEUE_BASE (expected decimal integer >= 1)"
@@ -82,6 +95,8 @@ validate_base_params() {
   if [[ -n "$CT_FASTPATH_EPOCH" ]]; then
     [[ "$CT_FASTPATH_EPOCH" =~ ^(0|[1-9][0-9]*)$ ]] || fail "invalid CT_FASTPATH_EPOCH=$CT_FASTPATH_EPOCH"
   fi
+  FORWARD_PROTECTION="$(parse_bool_flag "$FORWARD_PROTECTION")" \
+    || fail "invalid SAKAMOTO_FORWARD_PROTECTION=$FORWARD_PROTECTION (expected on|off|1|0)"
 }
 
 ct_fastpath_val_hex() {
@@ -524,7 +539,9 @@ write_ct_fastpath_state() {
   if (( CT_SLOT_MASK_NUM != 0 )) && [[ -z "$DEGRADED_REASON" ]]; then
     enabled_val=1
   fi
-  local tmp="${CT_FASTPATH_STATE_FILE}.tmp.$$"
+  local tmp
+  tmp="$(umask 0077 && mktemp "${CT_FASTPATH_STATE_FILE}.tmp.XXXXXX")" || return 1
+  CLEANUP_TMPFILES+=("$tmp")
   cat > "$tmp" <<EOF
 enabled=${enabled_val}
 slot_mask=$(hex32 "$CT_SLOT_MASK_NUM")
@@ -535,22 +552,69 @@ max_epoch=${CT_MAX_EPOCH}
 external_ct_mask=$(hex32 "$EXTERNAL_CT_MASK_NUM")
 external_skb_mask=$(hex32 "$EXTERNAL_SKB_MASK_NUM")
 degraded_reason=${DEGRADED_REASON}
+forward_protection=${FORWARD_PROTECTION}
 EOF
   mv -f "$tmp" "$CT_FASTPATH_STATE_FILE"
 }
 
+probe_nft_active_ct_fastpath() {
+  (( CT_SLOT_MASK_NUM == 0 )) || return 0
+  command -v nft >/dev/null 2>&1 || return 0
+  local rules line mask_raw val_raw mask_num val_num shift width bit
+  rules="$(nft list table inet "${NFT_TABLE}" 2>/dev/null)" || return 0
+  while IFS= read -r line; do
+    if [[ "$line" =~ ct[[:space:]]+mark[[:space:]]+\&[[:space:]]+(0x[0-9a-fA-F]+|[0-9]+)[[:space:]]+==[[:space:]]+(0x[0-9a-fA-F]+|[0-9]+) ]]; then
+      mask_raw="${BASH_REMATCH[1]}"
+      val_raw="${BASH_REMATCH[2]}"
+      mask_num="$(parse_u32 "$mask_raw" || echo 0)"
+      val_num="$(parse_u32 "$val_raw" || echo 0)"
+      if (( mask_num != 0 )); then
+        shift=0
+        while (( shift < 32 && ((mask_num >> shift) & 1) == 0 )); do
+          shift=$(( shift + 1 ))
+        done
+        width=0
+        bit=$shift
+        while (( bit < 32 && ((mask_num >> bit) & 1) == 1 )); do
+          width=$(( width + 1 ))
+          bit=$(( bit + 1 ))
+        done
+        if (( width >= 2 && width <= 4 )); then
+          CT_SLOT_MASK_NUM=$mask_num
+          CT_SLOT_SHIFT=$shift
+          CT_SLOT_WIDTH=$width
+          CT_MAX_EPOCH=$(( (1 << width) - 1 ))
+          CT_FASTPATH_EPOCH=$(( (val_num & mask_num) >> shift ))
+          DEGRADED_REASON=""
+          return 0
+        fi
+      fi
+    fi
+  done <<< "$rules"
+}
+
 load_ct_fastpath_state() {
   if [[ -f "$CT_FASTPATH_STATE_FILE" ]]; then
-    local line key val
+    local key val
     while IFS='=' read -r key val; do
       case "$key" in
         slot_mask) CT_SLOT_MASK_NUM="$(parse_u32 "$val" || echo 0)" ;;
         slot_shift) [[ "$val" =~ ^[0-9]+$ ]] && CT_SLOT_SHIFT=$(( 10#$val )) ;;
         slot_width) [[ "$val" =~ ^[0-9]+$ ]] && CT_SLOT_WIDTH=$(( 10#$val )) ;;
         max_epoch) [[ "$val" =~ ^[0-9]+$ ]] && CT_MAX_EPOCH=$(( 10#$val )) ;;
+        epoch)
+          if [[ -z "$CT_FASTPATH_EPOCH" && "$val" =~ ^[0-9]+$ ]]; then
+            CT_FASTPATH_EPOCH=$(( 10#$val ))
+          fi
+          ;;
         external_ct_mask) EXTERNAL_CT_MASK_NUM="$(parse_u32 "$val" || echo 0)" ;;
         external_skb_mask) EXTERNAL_SKB_MASK_NUM="$(parse_u32 "$val" || echo 0)" ;;
         degraded_reason) DEGRADED_REASON="$val" ;;
+        forward_protection)
+          if [[ -z "$FORWARD_PROTECTION_EXPLICIT" ]]; then
+            FORWARD_PROTECTION="$(parse_bool_flag "$val" || echo 0)"
+          fi
+          ;;
       esac
     done < "$CT_FASTPATH_STATE_FILE"
   elif [[ -n "$CT_FASTPATH_FORCE_SLOT_MASK" ]]; then
@@ -673,6 +737,22 @@ nft_apply_table() {
     latch_rule="    meta mark & ${CT_FASTPATH_HANDSHAKE_BIT} != 0 meta mark set meta mark & ${CT_FASTPATH_HANDSHAKE_CLEAR}"
   fi
 
+  local forward_chains=""
+  if (( FORWARD_PROTECTION == 1 )); then
+    forward_chains="  chain forward {
+    type filter hook forward priority mangle; policy accept;
+    iifname \"lo\" return
+    oifname \"lo\" return
+    meta mark & ${REJECT_MARK} != 0 accept
+    meta nfproto ipv4 ${v4_expr}
+    meta nfproto ipv6 ${v6_expr}
+  }
+  chain forward_reject {
+    type filter hook forward priority -140; policy accept;
+${reject_rules}
+  }"
+  fi
+
   nft -f - <<EOF
 table inet ${NFT_TABLE}
 flush table inet ${NFT_TABLE}
@@ -704,6 +784,7 @@ ${latch_rule}
 ${reject_rules}
 ${latch_rule}
   }
+${forward_chains}
 }
 EOF
 }
@@ -763,10 +844,59 @@ nft_remove() {
   fi
 }
 
+ipt_remove_forward_family() {
+  local tool="$1"
+  command -v "$tool" >/dev/null 2>&1 || return 0
+  if "$tool" -w 5 -t mangle -L FORWARD >/dev/null 2>&1; then
+    while "$tool" -w 5 -t mangle -C FORWARD -j "${IPT_FWD_CHAIN}" >/dev/null 2>&1; do
+      "$tool" -w 5 -t mangle -D FORWARD -j "${IPT_FWD_CHAIN}" || return 1
+    done
+    if "$tool" -w 5 -t mangle -L "${IPT_FWD_CHAIN}" >/dev/null 2>&1; then
+      "$tool" -w 5 -t mangle -F "${IPT_FWD_CHAIN}" || return 1
+      "$tool" -w 5 -t mangle -X "${IPT_FWD_CHAIN}" || return 1
+    fi
+  fi
+  if "$tool" -w 5 -t filter -L FORWARD >/dev/null 2>&1; then
+    while "$tool" -w 5 -t filter -C FORWARD -j "${IPT_REJECT_CHAIN}" >/dev/null 2>&1; do
+      "$tool" -w 5 -t filter -D FORWARD -j "${IPT_REJECT_CHAIN}" || return 1
+    done
+  fi
+  return 0
+}
+
+ipt_install_forward_family() {
+  local tool="$1"
+  local first="$2"
+  local last="$3"
+  local queue_args=()
+  if (( first == last )); then
+    queue_args=(--queue-num "$first" --queue-bypass)
+  else
+    queue_args=(--queue-balance "${first}:${last}" --queue-bypass)
+  fi
+  # Explicit || rollback/return 1 on every required step because callers may
+  # invoke this function inside an `if` condition where POSIX disables `set -e`.
+  ipt_remove_forward_family "$tool" || return 1
+  if ! "$tool" -w 5 -t mangle -N "${IPT_FWD_CHAIN}" \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -i lo -j RETURN \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -o lo -j RETURN \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -j NFQUEUE "${queue_args[@]}" \
+    || ! "$tool" -w 5 -t mangle -I FORWARD 1 -j "${IPT_FWD_CHAIN}" \
+    || ! "$tool" -w 5 -t filter -L "${IPT_REJECT_CHAIN}" >/dev/null 2>&1 \
+    || ! "$tool" -w 5 -t filter -I FORWARD 1 -j "${IPT_REJECT_CHAIN}"; then
+    ipt_remove_forward_family "$tool" || true
+    return 1
+  fi
+  return 0
+}
+
 ipt_remove_family() {
   local tool="$1"
   command -v "$tool" >/dev/null 2>&1 || return 0
   "$tool" -w 5 -t mangle -L INPUT >/dev/null 2>&1 || return 0
+
+  ipt_remove_forward_family "$tool"
 
   while "$tool" -w 5 -t mangle -C INPUT -j "${IPT_IN_CHAIN}" >/dev/null 2>&1; do
     "$tool" -w 5 -t mangle -D INPUT -j "${IPT_IN_CHAIN}"
@@ -984,6 +1114,9 @@ ipt_install_family() {
   "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_REJECT_CHAIN}"
   "$tool" -w 5 -t mangle -I INPUT 1 -j "${IPT_IN_CHAIN}"
   "$tool" -w 5 -t mangle -I OUTPUT 1 -j "${IPT_OUT_CHAIN}"
+  if (( FORWARD_PROTECTION == 1 )); then
+    ipt_install_forward_family "$tool" "$first" "$last"
+  fi
 }
 
 iptables_install() {
@@ -1022,9 +1155,11 @@ verify_clean() {
     if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t mangle -L INPUT >/dev/null 2>&1; then
       if "$tool" -w 5 -t mangle -C INPUT -j "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
         || "$tool" -w 5 -t mangle -C OUTPUT -j "${IPT_OUT_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t mangle -C FORWARD -j "${IPT_FWD_CHAIN}" >/dev/null 2>&1 \
         || "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1; then
-        echo "residue: ${tool} mangle ${IPT_IN_CHAIN}/${IPT_OUT_CHAIN} still present" >&2
+        || "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t mangle -L "${IPT_FWD_CHAIN}" >/dev/null 2>&1; then
+        echo "residue: ${tool} mangle ${IPT_IN_CHAIN}/${IPT_OUT_CHAIN}/${IPT_FWD_CHAIN} still present" >&2
         dirty=1
       fi
     fi
@@ -1033,6 +1168,7 @@ verify_clean() {
       for latch_chain in "${IPT_REJECT_CHAIN}" "${IPT_LATCH_CHAIN}"; do
         if "$tool" -w 5 -t filter -C INPUT -j "${latch_chain}" >/dev/null 2>&1 \
           || "$tool" -w 5 -t filter -C OUTPUT -j "${latch_chain}" >/dev/null 2>&1 \
+          || "$tool" -w 5 -t filter -C FORWARD -j "${latch_chain}" >/dev/null 2>&1 \
           || "$tool" -w 5 -t filter -L "${latch_chain}" >/dev/null 2>&1; then
           echo "residue: ${tool} filter ${latch_chain} still present" >&2
           dirty=1
@@ -1053,10 +1189,12 @@ show_status() {
   for tool in iptables ip6tables; do
     if command -v "$tool" >/dev/null 2>&1 \
       && { "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1; }; then
+        || "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1 \
+        || "$tool" -w 5 -t mangle -L "${IPT_FWD_CHAIN}" >/dev/null 2>&1; }; then
       echo "backend=${tool} active=1"
       "$tool" -w 5 -t mangle -S "${IPT_IN_CHAIN}" 2>/dev/null || true
       "$tool" -w 5 -t mangle -S "${IPT_OUT_CHAIN}" 2>/dev/null || true
+      "$tool" -w 5 -t mangle -S "${IPT_FWD_CHAIN}" 2>/dev/null || true
       "$tool" -w 5 -t filter -S "${IPT_REJECT_CHAIN}" 2>/dev/null || true
       "$tool" -w 5 -t filter -S "${IPT_LATCH_CHAIN}" 2>/dev/null || true
       active=1
@@ -1073,6 +1211,25 @@ show_status() {
 
 case "$ACTION" in
   install)
+    shift || true
+    while (( $# > 0 )); do
+      case "$1" in
+        --forward-protection)
+          [[ $# -ge 2 ]] || fail "missing argument to --forward-protection (expected on|off)"
+          FORWARD_PROTECTION="$2"
+          FORWARD_PROTECTION_EXPLICIT="set"
+          shift 2
+          ;;
+        --forward-protection=*)
+          FORWARD_PROTECTION="${1#*=}"
+          FORWARD_PROTECTION_EXPLICIT="set"
+          shift
+          ;;
+        *)
+          fail "unknown install option: $1"
+          ;;
+      esac
+    done
     validate_base_params
     select_ct_fastpath_slot
     selected="$(select_backend)"
@@ -1083,6 +1240,78 @@ case "$ACTION" in
     else
       iptables_install
       nft_remove || true
+    fi
+    write_ct_fastpath_state
+    ;;
+  set-forward)
+    req_forward="${2:-}"
+    [[ -n "$req_forward" ]] || fail "usage: $0 set-forward <on|off|1|0>"
+    FORWARD_PROTECTION="$(parse_bool_flag "$req_forward")" \
+      || fail "invalid set-forward value: $req_forward (expected on|off|1|0)"
+    FORWARD_PROTECTION_EXPLICIT="set"
+    validate_base_params
+    load_ct_fastpath_state
+    if command -v nft >/dev/null 2>&1 && nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
+      if [[ ! -f "$CT_FASTPATH_STATE_FILE" ]]; then
+        probe_nft_active_ct_fastpath
+      fi
+      nft_install
+    else
+      half=$(( QUEUE_LANES / 2 ))
+      v4_first=$QUEUE_BASE
+      v4_last=$(( QUEUE_BASE + half - 1 ))
+      v6_first=$(( QUEUE_BASE + half ))
+      v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
+      local_updated=0
+      local_failed=0
+      for tool in iptables ip6tables; do
+        if command -v "$tool" >/dev/null 2>&1; then
+          probe_rc=0
+          ipt_chain_status "$tool" || probe_rc=$?
+          if (( probe_rc == 0 )); then
+            if (( FORWARD_PROTECTION == 1 )); then
+              if [[ "$tool" == "iptables" ]]; then
+                if ipt_install_forward_family "$tool" "$v4_first" "$v4_last"; then
+                  local_updated=1
+                else
+                  local_failed=1
+                  break
+                fi
+              else
+                if ipt_install_forward_family "$tool" "$v6_first" "$v6_last"; then
+                  local_updated=1
+                else
+                  local_failed=1
+                  break
+                fi
+              fi
+            else
+              if ipt_remove_forward_family "$tool"; then
+                local_updated=1
+              else
+                local_failed=1
+              fi
+            fi
+          elif (( probe_rc != 1 )); then
+            local_failed=1
+            if (( FORWARD_PROTECTION == 1 )); then
+              break
+            fi
+          fi
+        fi
+      done
+      if (( local_failed != 0 )); then
+        if (( FORWARD_PROTECTION == 1 )); then
+          # Roll back both families symmetrically so neither IPv4 nor IPv6 FORWARD residue remains.
+          for rollback_tool in iptables ip6tables; do
+            if command -v "$rollback_tool" >/dev/null 2>&1; then
+              ipt_remove_forward_family "$rollback_tool" || true
+            fi
+          done
+        fi
+        fail "set-forward: iptables/ip6tables FORWARD hook update failed"
+      fi
+      [[ "$local_updated" == "1" ]] || fail "set-forward: no active Sakamoto NFQUEUE hooks installed"
     fi
     write_ct_fastpath_state
     ;;
@@ -1151,6 +1380,6 @@ case "$ACTION" in
     show_status
     ;;
   *)
-    fail "usage: $0 {install|set-epoch <0..max_epoch>|remove|verify-clean|status}"
+    fail "usage: $0 {install [--forward-protection on|off]|set-epoch <0..max_epoch>|set-forward <on|off|1|0>|remove|verify-clean|status}"
     ;;
 esac

@@ -81,7 +81,11 @@ publisher = "".join(function(GRAPH, name, result) for name, result in (
 projection = (
     function(GRAPH, "product_skimg2_access_to_policy_action", "static inline u8")
     + "".join(function(GRAPH, name, result) for name, result in (
+        ("product_resolved_subjects_merge_app_subject", "static inline void"),
+        ("product_packet_graph_linux_sock_diag_query_raw", "static inline product_linux_sock_diag_state_t"),
+        ("product_packet_graph_resolve_lease_subjects_ex", "static inline product_linux_sock_diag_state_t"),
         ("product_packet_graph_resolve_lease_subjects", "static inline void"),
+        ("product_skimg2_resolve_snapshot_subjects", "static inline void"),
         ("product_packet_graph_sub_skimg2_shadows", "static inline void"),
         ("product_packet_graph_skimg2_evaluate_raw", "static product_l4_policy_status_t"),
         ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
@@ -178,6 +182,7 @@ prefix = r'''
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "vpp/product_packet_graph.h"
+#include "adapters/linux/product_linux_sock_diag.h"
 #include "vpp/product_skimg2.h"
 #include "vpp/product_subject_map.h"
 #include "core/graph/product_packet_projection.h"

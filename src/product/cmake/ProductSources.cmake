@@ -114,6 +114,7 @@ set(PRODUCT_VPN_ADAPTER_SOURCES
   ${PRODUCT_HEV_FLOW_SOURCE})
 
 set(PRODUCT_LINUX_NETWORK_SOURCE "${PRODUCT_ROOT}/adapters/linux/product_linux_network.c")
+set(PRODUCT_LINUX_SOCK_DIAG_SOURCE "${PRODUCT_ROOT}/adapters/linux/product_linux_sock_diag.c")
 set(PRODUCT_DNS_RANDOM_SOURCE "${PRODUCT_ROOT}/adapters/linux/product_dns_random.c")
 set(PRODUCT_FAST_AGING_SOURCE "${PRODUCT_ROOT}/adapters/linux/product_flow_fast_aging_hook.c")
 set(PRODUCT_TOPOLOGY_ENV_SOURCE "${PRODUCT_ROOT}/adapters/linux/product_topology_env.c")
@@ -121,7 +122,8 @@ set(PRODUCT_LINUX_ADAPTER_SOURCES
   ${PRODUCT_TOPOLOGY_ENV_SOURCE}
   ${PRODUCT_FAST_AGING_SOURCE}
   ${PRODUCT_DNS_RANDOM_SOURCE}
-  ${PRODUCT_LINUX_NETWORK_SOURCE})
+  ${PRODUCT_LINUX_NETWORK_SOURCE}
+  ${PRODUCT_LINUX_SOCK_DIAG_SOURCE})
 set(PRODUCT_CRYPTO_SOURCES "${PRODUCT_ROOT}/adapters/crypto/product_flow_quic.c")
 set(PRODUCT_LPI_SOURCES "${PRODUCT_ROOT}/adapters/recognition/product_flow_lpi.c")
 set(PRODUCT_RESOLVER_SOURCES

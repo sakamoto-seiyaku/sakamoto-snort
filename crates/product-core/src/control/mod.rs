@@ -246,6 +246,7 @@ pub fn dispatch_management_with_ct_fastpath(
         RulesImport { .. }
             | RulesClear { .. }
             | RulesSetNetworkGate { .. }
+            | RulesSetForwardProtection { .. }
             | RulesSetDns { .. }
             | RulesSetDnsSpec { .. }
     );
@@ -363,6 +364,18 @@ fn dispatch_policy_request(
                     Vec::new(),
                 );
             }
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
+        }
+        RulesSetForwardProtection {
+            expected_saved_revision,
+            enabled,
+        } => {
+            let reply = policy.set_forward_protection(
+                expected_saved_revision,
+                enabled,
+                core.as_deref_mut(),
+            );
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }

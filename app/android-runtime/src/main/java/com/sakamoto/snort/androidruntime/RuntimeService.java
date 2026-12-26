@@ -159,6 +159,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     private static final int IPC_RESUME = 5;
     private static final int IPC_SET_CT_FASTPATH_EPOCH = 6;
     private static final int IPC_APPS_CATALOG = 7;
+    private static final int IPC_SET_FORWARD_PROTECTION = 8;
     private volatile ApplicationCatalogSnapshot appCatalogSnapshot;
     private android.content.BroadcastReceiver packageCatalogReceiver;
     final VppProcessSupervisor vpp = new VppProcessSupervisor(this::appendLog);
@@ -701,6 +702,28 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                         "Android application catalog is not initialized");
             }
             return snapshot.queryControlResponse(profile != 0);
+        }
+        if (action == IPC_SET_FORWARD_PROTECTION) {
+            boolean enabled = profile != 0;
+            if (activeProfile == RuntimeProfile.VPN) {
+                return ("{\"outcome\":\"ok\",\"result\":{\"forward_hook_state\":\"not_applicable_in_vpn_mode\"}}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+            RootNfqueueFirewallController fw = firewall;
+            if (fw == null) {
+                return ("{\"outcome\":\"ok\",\"result\":{\"forward_hook_state\":\"inactive\"}}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+            boolean ok = fw.applyProductRootForwardProtection(enabled);
+            if (!ok) {
+                return controlError("forward_hook_update_failed",
+                        "Failed to update Android Root FORWARD NFQUEUE hook");
+            }
+            String state = !fw.isHooksInstalled()
+                    ? "inactive"
+                    : (enabled ? "active" : "disabled");
+            return ("{\"outcome\":\"ok\",\"result\":{\"forward_hook_state\":\"" + state + "\"}}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
         }
         final CompletableFuture<byte[]> reply = new CompletableFuture<>();
         pendingControlCalls.add(reply);
@@ -1681,6 +1704,11 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         if (!status.adapterAvailable || !status.protectionRunning) {
             failProductCoreGeneration("product_adapter_readiness_mismatch",
                     "Root capture coverage failed during recovery health confirmation");
+            return;
+        }
+        if (firewall != null && !firewall.verifyInstalledRules()) {
+            failProductCoreGeneration("product_root_hooks_mismatch",
+                    "Root NFQUEUE hooks failed health verification");
             return;
         }
         rootRecoveryFailureCount = 0;

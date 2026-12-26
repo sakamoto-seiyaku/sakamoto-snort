@@ -274,6 +274,7 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
     }
   ASSERT (product_dns_bank_readers_total (graph, 0) == 0);
   ASSERT (product_dns_bank_readers_total (graph, 1) == 0);
+  product_linux_sock_diag_start (generation);
   product_packet_graph_policy_writer_lock (graph);
   {
     u32 active_dns = __atomic_load_n (&graph->dns_active_bank, __ATOMIC_SEQ_CST);
@@ -301,6 +302,7 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   clib_atomic_store_rel_n (&graph->lifecycle_returns, 0);
   if (!product_core_policy_start (generation))
     {
+      product_linux_sock_diag_stop ();
       product_packet_graph_flow_pools_abort (graph);
       product_root_dns_adapter_stop (vm);
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
@@ -338,6 +340,7 @@ product_packet_graph_stop_external (vlib_main_t *vm)
   if (!vm) return;
   product_packet_graph_main_t *graph = &product_packet_graph_main;
   product_flow_end_quiesce (vm);
+  product_linux_sock_diag_stop ();
   product_root_dns_adapter_stop (vm);
   product_observation_quiesce ();
   if (PREDICT_FALSE (product_packet_graph_buffer_debt ()))

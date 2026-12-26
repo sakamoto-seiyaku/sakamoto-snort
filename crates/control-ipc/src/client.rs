@@ -6,7 +6,7 @@ use crate::protocol::{
 };
 use crate::rule_model::{
     RulesClearReply, RulesExportReply, RulesImportReply, RulesSetDnsReply,
-    RulesSetNetworkGateReply,
+    RulesSetForwardProtectionReply, RulesSetNetworkGateReply,
 };
 use crate::transport::{ClientError, ControlTransport, Timeouts};
 use serde::de::DeserializeOwned;
@@ -166,6 +166,16 @@ impl ControlClient {
             uid: None,
             network_context,
             blocked,
+        })
+    }
+    pub fn rules_set_forward_protection_reply(
+        &self,
+        expected_saved_revision: u64,
+        enabled: bool,
+    ) -> Result<RulesSetForwardProtectionReply, ClientError> {
+        self.call(ControlRequest::RulesSetForwardProtection {
+            expected_saved_revision,
+            enabled,
         })
     }
     pub fn observations(&self, cursor: u32) -> Result<Value, ClientError> {

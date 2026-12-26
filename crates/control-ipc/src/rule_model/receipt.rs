@@ -636,3 +636,4 @@ pub type RulesImportReply = RulesDocumentReply;
 pub type RulesClearReply = RulesMutationReply;
 pub type RulesSetDnsReply = RulesMutationReply;
 pub type RulesSetNetworkGateReply = RulesMutationReply;
+pub type RulesSetForwardProtectionReply = RulesMutationReply;

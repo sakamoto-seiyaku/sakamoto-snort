@@ -62,6 +62,7 @@ static void product_flow_end_quiesce(vlib_main_t *vm) {
 static void product_root_dns_adapter_stop(vlib_main_t *vm) {
   assert(vm && workers_ready); ++dns_adapter_stops;
 }
+static void product_linux_sock_diag_stop(void) {}
 static void product_observation_quiesce(void) { ++calls; }
 static void product_packet_graph_fragment_abort(void) { ++calls; }
 static int product_packet_graph_buffer_debt(void) { ++calls; return debt; }

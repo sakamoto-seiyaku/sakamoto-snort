@@ -254,6 +254,8 @@ static void test_native_put(vlib_main_t *vm, vlib_node_runtime_t *node,
 #define vlib_put_next_frame(vm,node,next,left) test_native_put((vm),(node),(next),(left))
 static void vlib_buffer_enqueue_to_single_next(vlib_main_t *,
   vlib_node_runtime_t *, u32 *, u16, u32);
+static void product_linux_sock_diag_start(u64 generation) { (void)generation; }
+static void product_linux_sock_diag_stop(void) {}
 '''
 
 dependencies = "\n".join(function(source, name) for name in (

@@ -107,6 +107,8 @@ stop_verified_vpp() {
 stop_verified_vpp
 
 # Step 3: Remove runtime sockets and ephemeral state files.
+# Keep pre-written sock_diag exe_map intact during --cleanup-only (invoked by
+# sakamoto-vpp-start right before VPP launches); remove both TSVs on full stop.
 rm -f \
   "$API_SOCKET" \
   "${API_SOCKET}.obs" \
@@ -116,6 +118,11 @@ rm -f \
   "${RUNTIME_DIR}/owner.pid" \
   "${RUNTIME_DIR}/generation" \
   "${RUNTIME_DIR}/startup.conf"
+if [[ "$CLEANUP_ONLY" != "1" ]]; then
+  rm -f \
+    "${SAKAMOTO_LINUX_SOCK_DIAG_EXE_MAP:-${RUNTIME_DIR}/sock-diag-exe-map.tsv}" \
+    "${SAKAMOTO_LINUX_SOCK_DIAG_DISCOVERED:-${RUNTIME_DIR}/sock-diag-discovered.tsv}"
+fi
 
 # Step 4: Verify zero NFQUEUE residue when netfilter is accessible.
 if [[ -x "$HOOKS_HELPER" && "$NFQUEUE_ENABLED" == "1" ]]; then

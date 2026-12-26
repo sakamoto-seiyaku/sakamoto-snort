@@ -85,6 +85,9 @@ typedef struct
   uint64_t snapshot_hash;
 } product_flow_policy_identity_t;
 
+/* Subject flags stored in flow entry CL1 (and passed via packet_t). */
+#define PRODUCT_FLOW_SUBJECT_FLAG_LOCKED UINT8_C (0x01)
+
 /* Attribution and counters accompany the already assigned typed identity. */
 typedef struct
 {
@@ -95,7 +98,8 @@ typedef struct
   uint32_t packet_bytes;
   uint8_t device_direction;
   uint8_t subject_kind;
-  uint8_t reserved[2];
+  uint8_t subject_flags;
+  uint8_t reserved;
   uint64_t subject_id;
   uint64_t timestamp;
 } product_flow_entry_packet_t;
@@ -159,7 +163,7 @@ typedef struct
   } protocol_state;
   uint16_t names_revision;
   uint8_t http_mode;
-  uint8_t cl1_reserved;
+  uint8_t subject_flags; /* PRODUCT_FLOW_SUBJECT_FLAG_* (locked app attribution) */
 
   /* CL 2 (128..191): Policy identity, canonical hash, attribution and control flags. */
   uint64_t policy_generation, policy_revision, policy_snapshot_hash;
@@ -251,6 +255,7 @@ typedef struct
   uint8_t created;
   uint8_t reused;
   uint8_t revision_invalidated;
+  uint8_t subject_upgraded;
   uint8_t expired_before_observe;
   uint32_t previous_slot;
   uint64_t previous_deadline_us;

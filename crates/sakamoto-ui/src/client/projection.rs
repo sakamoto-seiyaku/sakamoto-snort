@@ -269,6 +269,8 @@ mod tests {
             logical_hits: None,
             actual_drops: None,
             ct_fastpath: None,
+            forward_protection_enabled: None,
+            forward_hook_state: None,
         };
         assert!(is_runtime_paused(&paused));
         assert_eq!(runtime_state_label(&paused), "paused");
@@ -299,6 +301,8 @@ mod tests {
             logical_hits: None,
             actual_drops: None,
             ct_fastpath: None,
+            forward_protection_enabled: None,
+            forward_hook_state: None,
         };
         let err = IpcError::from(ClientError::Remote {
             code: "vpn_permission_required".into(),

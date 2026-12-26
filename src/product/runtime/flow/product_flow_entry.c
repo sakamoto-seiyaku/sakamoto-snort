@@ -1231,6 +1231,7 @@ product_flow_entry_observe_impl (
       entry->uid = packet->uid;
       entry->subject_id = packet->subject_id;
       entry->subject_kind = packet->subject_kind & 0x7U;
+      entry->subject_flags = packet->subject_flags;
       entry->network_context = packet->network_context;
       entry->flow_origin_device_direction = packet->device_direction;
       entry->first_seen = packet->timestamp;
@@ -1266,6 +1267,31 @@ product_flow_entry_observe_impl (
         {
           entry->subject_id = packet->subject_id;
           entry->subject_kind = packet->subject_kind & 0x7U;
+          entry->subject_flags = packet->subject_flags;
+          if ((packet->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U)
+            {
+              entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
+              entry->winner_rule_id = 0U;
+              entry->reason_id = 0U;
+              entry->http.ct_fastpath_promoted = 0U;
+              observation->subject_upgraded = 1U;
+            }
+        }
+      else if ((entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) == 0U
+               && (packet->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U
+               && packet->subject_id != 0U
+               && packet->subject_id != entry->subject_id)
+        {
+          /* Monotonic one-way upgrade from fallback UID attribution to a locked
+           * application/service subject; invalidate cached flow policy decision. */
+          entry->subject_id = packet->subject_id;
+          entry->subject_kind = packet->subject_kind & 0x7U;
+          entry->subject_flags |= PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+          entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
+          entry->winner_rule_id = 0U;
+          entry->reason_id = 0U;
+          entry->http.ct_fastpath_promoted = 0U;
+          observation->subject_upgraded = 1U;
         }
       pool->stats.reuse_count++;
       pool->stats.protocol[protocol].hits++;

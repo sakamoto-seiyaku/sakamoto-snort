@@ -28,6 +28,7 @@
 #include "product_core_policy.h"
 #include "product_skimg2.h"
 #include "product_subject_map.h"
+#include "product_linux_sock_diag.h"
 #include "product_flow_entry.h"
 #include "product_flow_slab.h"
 #include "product_dns_assoc.h"
@@ -343,6 +344,8 @@ typedef struct
   product_ct_facts_t ct; /* Packet-local result; not stored in the immutable bank. */
   product_l4_policy_position_t position;
   u64 flow_incarnation;
+  u64 locked_app_subject_id;
+  u8 linux_sd_queried;
   u64 protocols;
   u8 protocols_available;
   u8 sni_result;
@@ -398,6 +401,7 @@ typedef struct
   u64 revision;
   u64 snapshot_hash;
   u64 subject_map_version;
+  u64 primary_subject_id;
   u32 uid;
   u32 network_context_id;
   u32 ifindex;
@@ -457,6 +461,8 @@ typedef struct
   u64 l4_match_records;
   u64 l4_policy_view_no_match_records;
   u64 l4_no_match_records;
+  u64 pkt_sd_subject_id;
+  u8 pkt_sd_queried;
 } product_policy_worker_t;
 
 typedef struct
@@ -1785,5 +1791,86 @@ product_mark_handoff_rejected (product_packet_graph_main_t *graph,
 }
 
 #endif
+
+static inline void
+product_resolved_subjects_merge_app_subject (
+  product_resolved_subjects_t *out, uint64_t app_subject_id)
+{
+  if (!out || app_subject_id == 0ULL)
+    return;
+  int present = 0;
+  for (uint32_t i = 0U; i < out->subject_count; ++i)
+    {
+      if (out->subjects[i].kind == SKIMG2_SUBJECT_APP
+          && out->subjects[i].id == app_subject_id)
+        {
+          present = 1;
+          break;
+        }
+    }
+  if (!present && out->subject_count < SKIMG2_MAX_SUBJECTS)
+    {
+      out->subjects[out->subject_count].kind = SKIMG2_SUBJECT_APP;
+      out->subjects[out->subject_count].id = app_subject_id;
+      out->subject_count++;
+    }
+  out->primary_kind = SKIMG2_SUBJECT_APP;
+  out->primary_id = app_subject_id;
+}
+
+static inline product_linux_sock_diag_state_t
+product_packet_graph_linux_sock_diag_query_raw (
+  uint8_t direction, uint8_t family, uint8_t protocol,
+  const uint8_t *src_ip, uint16_t src_port,
+  const uint8_t *dst_ip, uint16_t dst_port,
+  uint8_t uid_known, uint32_t uid,
+  int enqueue_on_miss, uint64_t now_us, uint64_t *out_subject_id)
+{
+  if (out_subject_id)
+    *out_subject_id = 0ULL;
+#if defined(__linux__) && !defined(__ANDROID__)
+  if ((direction != PRODUCT_L4_POLICY_DIRECTION_OUTPUT
+       && direction != PRODUCT_L4_POLICY_DIRECTION_INPUT)
+      || (family != 4U && family != 6U)
+      || (protocol != 6U && protocol != 17U)
+      || !src_ip || !dst_ip)
+    return PRODUCT_LINUX_SOCK_DIAG_MISS;
+  product_linux_sock_diag_key_t key;
+  clib_memset (&key, 0, sizeof (key));
+  key.ip_family = family;
+  key.protocol = protocol;
+  key.uid = uid_known ? uid : UINT32_MAX;
+  if (direction == PRODUCT_L4_POLICY_DIRECTION_OUTPUT)
+    {
+      key.local_port = src_port;
+      key.remote_port = dst_port;
+      clib_memcpy_fast (key.local_ip, src_ip, family == 4U ? 4U : 16U);
+      clib_memcpy_fast (key.remote_ip, dst_ip, family == 4U ? 4U : 16U);
+    }
+  else
+    {
+      key.local_port = dst_port;
+      key.remote_port = src_port;
+      clib_memcpy_fast (key.local_ip, dst_ip, family == 4U ? 4U : 16U);
+      clib_memcpy_fast (key.remote_ip, src_ip, family == 4U ? 4U : 16U);
+    }
+  if (key.local_port == 0U)
+    return PRODUCT_LINUX_SOCK_DIAG_MISS;
+  product_linux_sock_diag_state_t st =
+    product_linux_sock_diag_lookup (&key, now_us, out_subject_id);
+  if (st == PRODUCT_LINUX_SOCK_DIAG_MISS && enqueue_on_miss
+      && product_linux_sock_diag_active ())
+    {
+      product_linux_sock_diag_enqueue (&key, now_us);
+      return PRODUCT_LINUX_SOCK_DIAG_PENDING;
+    }
+  return st;
+#else
+  (void) direction; (void) family; (void) protocol;
+  (void) src_ip; (void) src_port; (void) dst_ip; (void) dst_port;
+  (void) uid_known; (void) uid; (void) enqueue_on_miss; (void) now_us;
+  return PRODUCT_LINUX_SOCK_DIAG_MISS;
+#endif
+}
 
 #endif /* SAKAMOTO_PRODUCT_PACKET_GRAPH_INTERNAL_H */

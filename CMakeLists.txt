@@ -722,6 +722,25 @@ target_include_directories(sakamoto-product-subject-datapath-test PRIVATE
 target_link_libraries(sakamoto-product-subject-datapath-test PRIVATE
   sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types sakamoto_product_skimg2 pthread)
 add_test(NAME sakamoto-product-subject-datapath-test COMMAND sakamoto-product-subject-datapath-test)
+add_executable(sakamoto-product-linux-sock-diag-test
+  tests/host/product_linux_sock_diag_test.c
+  src/product/adapters/linux/product_linux_sock_diag.c
+  src/product/vpp/product_subject_map.c
+  "${PHASE_A_SCOPE_VPP_INC}")
+target_compile_features(sakamoto-product-linux-sock-diag-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-linux-sock-diag-test PRIVATE -Wall -Wextra -Werror)
+target_compile_definitions(sakamoto-product-linux-sock-diag-test PRIVATE
+  SAKAMOTO_PRODUCT_HOST_EVIDENCE=1)
+target_include_directories(sakamoto-product-linux-sock-diag-test PRIVATE
+  ${PRODUCT_INCLUDE_DIRS}
+  src/product/vpp
+  "${PRODUCT_ROOT}/core/recognition"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/graph")
+target_link_libraries(sakamoto-product-linux-sock-diag-test PRIVATE
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types sakamoto_product_skimg2 pthread)
+add_test(NAME sakamoto-product-linux-sock-diag-test COMMAND sakamoto-product-linux-sock-diag-test)
+add_test(NAME sakamoto-linux-forward-hooks-test
+  COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/linux_forward_hooks_test.py")
 add_test(NAME sakamoto-product-protocol-catalog-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/catalog/application_protocol_catalog_contract_test.py")
 

@@ -75,10 +75,10 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
                      "config.activeRevision != 0 && status.policyActiveRevision == config.activeRevision",
                      "status.productGraphEnabled != 0) return status")
         install = body(firewall, "installProductRootNfqueueHook")
-        self.ordered(install, "!rootCommandAvailable()", "productRootFamilyHooks(",
-                     "runRootCommandStatus(command,", "productRootNfqueueResidueClean()")
+        self.ordered(install, "!runner.isRootAvailable()", "productRootFamilyHooks(",
+                     "runner.runStatus(command,", "productRootNfqueueResidueClean()")
         self.ordered(body(firewall, "productRootNfqueueResidueClean"),
-                     "!rootCommandAvailable()", "cleanupRules()")
+                     "!runner.isRootAvailable()", "cleanupRules()")
         self.require(body(firewall, "cleanupRules"),
                      '"iptables -w -t mangle -S"', '"ip6tables -w -t mangle -S"',
                      "LEGACY_OUTPUT_CHAIN", "LEGACY_INPUT_CHAIN")

@@ -39,6 +39,7 @@ files = [
   { path = "tests/host/hev_owner_underlay_test.c", kind = "executable", entrypoint = "sakamoto-hev-owner-ipv4-udp-underlay-test", owner = "F", required_inputs = ["hev-build"], gate = "hev" },
   { path = "tests/host/hev_stage_cache_test.py", kind = "executable", entrypoint = "sakamoto-hev-stage-cache-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/license_hygiene_test.py", kind = "executable", entrypoint = "tests/host/license_hygiene_test.py", owner = "G", required_inputs = [], gate = "supplement" },
+  { path = "tests/host/linux_forward_hooks_test.py", kind = "executable", entrypoint = "sakamoto-linux-forward-hooks-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/linux_systemd_service_test.py", kind = "live", entrypoint = "tests/host/linux_systemd_service_test.py", owner = "G", required_inputs = ["isolated systemd host", "host-artifact"], gate = "qualification" },
   { path = "tests/host/product_blocked_observation_test.c", kind = "executable", entrypoint = "sakamoto-product-blocked-observation-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_build_cache_test.py", kind = "executable", entrypoint = "sakamoto-product-build-cache-test", owner = "G", required_inputs = ["root-build"], gate = "build-contract" },
@@ -120,6 +121,7 @@ files = [
   { path = "tests/host/product_plugin_init_contract.sh", kind = "executable", entrypoint = "sakamoto-product-plugin-init-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_policy_batch_test.py", kind = "executable", entrypoint = "sakamoto-product-policy-batch-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_protocol_catalog_46bit_test.c", kind = "executable", entrypoint = "sakamoto-product-protocol-catalog-46bit-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
+  { path = "tests/host/product_linux_sock_diag_test.c", kind = "executable", entrypoint = "sakamoto-product-linux-sock-diag-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_subject_datapath_test.c", kind = "executable", entrypoint = "sakamoto-product-subject-datapath-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_query_identity_contract.sh", kind = "executable", entrypoint = "sakamoto-product-host-query-identity-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_residue_contract.sh", kind = "executable", entrypoint = "sakamoto-product-host-residue-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
@@ -460,6 +462,8 @@ sakamoto-product-control-live = "tests/host/control_ipc_live_test.py"
 sakamoto-product-flow-lpi-test = "tests/host/product_flow_lpi_test.c"
 sakamoto-product-protocol-catalog-46bit-test = "tests/host/product_protocol_catalog_46bit_test.c"
 sakamoto-product-subject-datapath-test = "tests/host/product_subject_datapath_test.c"
+sakamoto-product-linux-sock-diag-test = "tests/host/product_linux_sock_diag_test.c"
+sakamoto-linux-forward-hooks-test = "tests/host/linux_forward_hooks_test.py"
 sakamoto-product-protocol-catalog-test = "tests/catalog/application_protocol_catalog_contract_test.py"
 sakamoto-product-flow-sni-test = "tests/host/product_flow_sni_test.c"
 sakamoto-product-flow-http-test = "tests/host/product_flow_http_test.c"

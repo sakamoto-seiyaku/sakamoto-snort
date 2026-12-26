@@ -54,6 +54,11 @@ pub enum ControlRequest {
         network_context: NetworkContext,
         blocked: bool,
     },
+    #[serde(rename = "rules.set_forward_protection")]
+    RulesSetForwardProtection {
+        expected_saved_revision: u64,
+        enabled: bool,
+    },
     #[serde(rename = "observations.query")]
     Observations(#[serde(default)] ObservationsQueryParams),
     #[serde(rename = "observations.activity_page")]

@@ -33,6 +33,8 @@ pub struct ProductControlServer {
     policy: Arc<Mutex<PolicyAuthority>>,
     ct_fastpath: Arc<Mutex<Option<CtFastpathCoordinator>>>,
     cached_catalog: Arc<Mutex<Vec<ipc::AppCatalogItem>>>,
+    forward_hook_state: Arc<Mutex<String>>,
+    forward_hook_lock: Arc<Mutex<()>>,
 }
 
 struct ForeignControl {
@@ -42,6 +44,8 @@ struct ForeignControl {
     policy: Arc<Mutex<PolicyAuthority>>,
     ct_fastpath: Arc<Mutex<Option<CtFastpathCoordinator>>>,
     cached_catalog: Arc<Mutex<Vec<ipc::AppCatalogItem>>>,
+    forward_hook_state: Arc<Mutex<String>>,
+    forward_hook_lock: Arc<Mutex<()>>,
 }
 
 // The host guarantees concurrent callback safety. The host owns the context
@@ -141,6 +145,72 @@ fn enrich_android_status_with_slot(
     }
     drop(guard);
     drop(lease);
+}
+
+fn enrich_android_status_forward(
+    status: &mut ipc::ControlRuntimeStatus,
+    policy: &Arc<Mutex<PolicyAuthority>>,
+    forward_hook_state: &Arc<Mutex<String>>,
+) {
+    use ipc::{RuntimeProfile, RuntimeState};
+    let enabled = policy
+        .lock()
+        .ok()
+        .map(|guard| guard.forward_protection_enabled());
+    status.forward_protection_enabled = enabled;
+    if status.profile == RuntimeProfile::Vpn {
+        status.forward_hook_state = Some("not_applicable_in_vpn_mode".into());
+    } else if status.state != RuntimeState::Running || status.generation == 0 {
+        status.forward_hook_state = Some("inactive".into());
+    } else if let Ok(guard) = forward_hook_state.lock() {
+        status.forward_hook_state = Some(guard.clone());
+    }
+}
+
+/// Sync Android Root `FORWARD` hook state (`IPC_SET_FORWARD_PROTECTION = 8`)
+/// directly through `RuntimeService.dispatchControl`. Callers MUST drop all
+/// Rust locks (`policy`, `ct_fastpath`, `core`, `ActiveSessionSlot`) before
+/// acquiring `forward_hook_lock` and invoking this callback to prevent
+/// re-entrant lock ordering deadlocks while serializing concurrent toggles.
+fn android_forward_protection_callback(
+    owner: *mut std::ffi::c_void,
+    call: ControlCall,
+    enabled: bool,
+) -> Result<String, (String, String)> {
+    use ipc::ControlResponse;
+    unsafe extern "C" fn receive_forward(out: *mut std::ffi::c_void, bytes: ProductBytes) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let out = unsafe { &mut *out.cast::<Option<ControlResponse>>() };
+            *out = unsafe { control_bytes(bytes) }
+                .and_then(|bytes| serde_json::from_slice(bytes).ok());
+        }));
+    }
+    let mut reply: Option<ControlResponse> = None;
+    unsafe {
+        call(
+            owner,
+            8u32,
+            u32::from(enabled),
+            ProductBytes {
+                data: std::ptr::null(),
+                length: 0,
+            },
+            receive_forward,
+            (&mut reply as *mut Option<ControlResponse>).cast(),
+        );
+    }
+    match reply {
+        Some(ControlResponse::Ok { result }) => Ok(result
+            .get("forward_hook_state")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| if enabled { "active" } else { "disabled" }.into())),
+        Some(ControlResponse::Error { error }) => Err((error.code, error.message)),
+        None => Err((
+            "forward_hook_update_failed".into(),
+            "Android FORWARD hook callback returned no response".into(),
+        )),
+    }
 }
 
 /// Kernel `ct-fastpath` epoch callback into the Android host (`IPC_SET_CT_FASTPATH_EPOCH`),
@@ -327,7 +397,9 @@ impl RequestDispatcher for &ForeignControl {
             _ => {
                 let policy_mutating = matches!(
                     request,
-                    ControlRequest::RulesImport { .. } | ControlRequest::RulesSetNetworkGate { .. }
+                    ControlRequest::RulesImport { .. }
+                        | ControlRequest::RulesSetNetworkGate { .. }
+                        | ControlRequest::RulesSetForwardProtection { .. }
                 );
                 let cached_items = if policy_mutating {
                     self.cached_catalog
@@ -337,66 +409,208 @@ impl RequestDispatcher for &ForeignControl {
                 } else {
                     Vec::new()
                 };
-                let lease = self.slot.acquire();
-                let store = lease.observation_store().to_path_buf();
-                let mut policy = self.policy.lock().map_err(|_| {
-                    ControlError::new("internal_error", "Policy authority lock poisoned")
-                })?;
-                let mut ct_guard = self.ct_fastpath.lock().map_err(|_| {
-                    ControlError::new("internal_error", "CT fastpath coordinator lock poisoned")
-                })?;
-                return match lease.core() {
-                    Some(core) => {
-                        let mut guard = core.lock().map_err(|_| {
-                            ControlError::new(
-                                "internal_error",
-                                "Product Core session lock poisoned",
-                            )
-                        })?;
-                        let mut apply_android_epoch = android_epoch_callback(self.owner, self.call);
-                        let res = {
-                            let apply_android_epoch_dyn: &mut dyn FnMut(u32) -> Result<(), String> =
-                                &mut apply_android_epoch;
-                            dispatch_management_with_ct_fastpath(
-                                request,
-                                Some(&mut guard),
-                                &mut policy,
-                                &store,
-                                ct_guard.as_mut().map(|coord| (coord, apply_android_epoch_dyn)),
-                            )
-                        };
-                        if policy_mutating && res.is_ok() {
-                            let policy_known = policy.known_subject_map();
-                            let prioritized: std::collections::HashSet<u64> =
-                                policy_known.keys().copied().collect();
-                            let (entries, mut subjects, uid_subjects, digest) =
-                                product_core::vapi::build_subject_map_entries(
-                                    &cached_items,
-                                    &prioritized,
-                                );
-                            subjects.extend(policy_known);
-                            guard.register_observation_subjects(subjects, uid_subjects);
-                            if !cached_items.is_empty() && guard.subject_map_digest_changed(digest) {
-                                let pub_res = if let Some(coord) = ct_guard.as_mut() {
-                                    coord.with_policy_swap(
-                                        &mut *guard,
-                                        &mut apply_android_epoch,
-                                        |vpp| vpp.publish_subject_map_entries(&entries, digest),
-                                    )
-                                } else {
-                                    guard.publish_subject_map_entries(&entries, digest)
-                                };
-                                if let Err(err) = pub_res {
-                                    eprintln!(
-                                        "control IPC: policy-mutation subject_map republish failed: {err:?}"
+                let is_explicit_forward_toggle =
+                    matches!(request, ControlRequest::RulesSetForwardProtection { .. });
+                let (res, forward_sync) = {
+                    let lease = self.slot.acquire();
+                    let store = lease.observation_store().to_path_buf();
+                    let mut policy = self.policy.lock().map_err(|_| {
+                        ControlError::new("internal_error", "Policy authority lock poisoned")
+                    })?;
+                    let prev_forward = policy.forward_protection_enabled();
+                    let mut ct_guard = self.ct_fastpath.lock().map_err(|_| {
+                        ControlError::new(
+                            "internal_error",
+                            "CT fastpath coordinator lock poisoned",
+                        )
+                    })?;
+                    let res = match lease.core() {
+                        Some(core) => {
+                            let mut guard = core.lock().map_err(|_| {
+                                ControlError::new(
+                                    "internal_error",
+                                    "Product Core session lock poisoned",
+                                )
+                            })?;
+                            let mut apply_android_epoch =
+                                android_epoch_callback(self.owner, self.call);
+                            let res = {
+                                let apply_android_epoch_dyn: &mut dyn FnMut(u32) -> Result<(), String> =
+                                    &mut apply_android_epoch;
+                                dispatch_management_with_ct_fastpath(
+                                    request,
+                                    Some(&mut guard),
+                                    &mut policy,
+                                    &store,
+                                    ct_guard
+                                        .as_mut()
+                                        .map(|coord| (coord, apply_android_epoch_dyn)),
+                                )
+                            };
+                            let mutation_committed = res.as_ref().ok().is_some_and(|v| {
+                                !matches!(
+                                    v.get("stage").and_then(|s| s.as_str()),
+                                    Some("prepare" | "transport")
+                                ) && v.get("result").and_then(|r| r.as_i64()) == Some(0)
+                            });
+                            if policy_mutating && mutation_committed {
+                                let policy_known = policy.known_subject_map();
+                                let prioritized: std::collections::HashSet<u64> =
+                                    policy_known.keys().copied().collect();
+                                let (entries, mut subjects, uid_subjects, digest) =
+                                    product_core::vapi::build_subject_map_entries(
+                                        &cached_items,
+                                        &prioritized,
                                     );
+                                subjects.extend(policy_known);
+                                guard.register_observation_subjects(subjects, uid_subjects);
+                                if !cached_items.is_empty()
+                                    && guard.subject_map_digest_changed(digest)
+                                {
+                                    let pub_res = if let Some(coord) = ct_guard.as_mut() {
+                                        coord.with_policy_swap(
+                                            &mut *guard,
+                                            &mut apply_android_epoch,
+                                            |vpp| {
+                                                vpp.publish_subject_map_entries(&entries, digest)
+                                            },
+                                        )
+                                    } else {
+                                        guard.publish_subject_map_entries(&entries, digest)
+                                    };
+                                    if let Err(err) = pub_res {
+                                        eprintln!(
+                                            "control IPC: policy-mutation subject_map republish failed: {err:?}"
+                                        );
+                                    }
+                                }
+                            }
+                            res
+                        }
+                        None => dispatch_management(request, None, &mut policy, &store),
+                    };
+                    let mutation_committed = res.as_ref().ok().is_some_and(|v| {
+                        !matches!(
+                            v.get("stage").and_then(|s| s.as_str()),
+                            Some("prepare" | "transport")
+                        ) && v.get("result").and_then(|r| r.as_i64()) == Some(0)
+                    });
+                    let new_forward = policy.forward_protection_enabled();
+                    let committed_rev = policy.saved_revision();
+                    let cur_hook_state = self
+                        .forward_hook_state
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let expected_state = if new_forward { "active" } else { "disabled" };
+                    let needs_sync = mutation_committed
+                        && (new_forward != prev_forward
+                            || is_explicit_forward_toggle
+                            || (policy_mutating
+                                && cur_hook_state != expected_state
+                                && cur_hook_state != "not_applicable_in_vpn_mode"));
+                    let sync_target = if needs_sync {
+                        Some((prev_forward, new_forward, committed_rev))
+                    } else {
+                        None
+                    };
+                    (res, sync_target)
+                };
+                // All Rust locks (`policy`, `ct_fastpath`, `core`, `ActiveSessionSlot`) are
+                // released before acquiring `forward_hook_lock` and calling into Java
+                // `RuntimeService.dispatchControl`. Inside `forward_hook_lock`, always drive
+                // the hook toward the latest persisted `forward_protection_enabled` so an
+                // older thread can never revert a newer concurrent commit.
+                if let Some((prev_forward, enabled, committed_rev)) = forward_sync {
+                    let callback_res = {
+                        let _hook_guard = self.forward_hook_lock.lock().map_err(|_| {
+                            ControlError::new("internal_error", "FORWARD hook lock poisoned")
+                        })?;
+                        let target_forward = self
+                            .policy
+                            .lock()
+                            .map(|p| p.forward_protection_enabled())
+                            .unwrap_or(enabled);
+                        let attached_before = self.slot.acquire().core().is_some();
+                        let outcome = android_forward_protection_callback(
+                            self.owner,
+                            self.call,
+                            target_forward,
+                        );
+                        let still_attached = self.slot.acquire().core().is_some();
+                        if !attached_before || still_attached {
+                            match &outcome {
+                                Ok(state) => {
+                                    if let Ok(mut guard) = self.forward_hook_state.lock() {
+                                        *guard = state.clone();
+                                    }
+                                }
+                                Err((code, msg)) => {
+                                    if let Ok(mut guard) = self.forward_hook_state.lock() {
+                                        *guard = format!("degraded:{code}:{msg}");
+                                    }
                                 }
                             }
                         }
-                        res
+                        outcome
+                    };
+                    if let Err((code, msg)) = callback_res {
+                        if is_explicit_forward_toggle {
+                            if enabled != prev_forward {
+                                let lease = self.slot.acquire();
+                                if let Ok(mut policy) = self.policy.lock() {
+                                    if policy.saved_revision() == committed_rev {
+                                        let mut ct_guard = self.ct_fastpath.lock().ok();
+                                        let mut apply_android_epoch =
+                                            android_epoch_callback(self.owner, self.call);
+                                        match lease.core() {
+                                            Some(core) => {
+                                                if let Ok(mut guard) = core.lock() {
+                                                    if let Some(coord) =
+                                                        ct_guard.as_mut().and_then(|g| g.as_mut())
+                                                    {
+                                                        let _ = coord.with_policy_swap(
+                                                            &mut *guard,
+                                                            &mut apply_android_epoch,
+                                                            |vpp| {
+                                                                policy.set_forward_protection(
+                                                                    committed_rev,
+                                                                    prev_forward,
+                                                                    Some(vpp),
+                                                                )
+                                                            },
+                                                        );
+                                                    } else {
+                                                        let _ = policy.set_forward_protection(
+                                                            committed_rev,
+                                                            prev_forward,
+                                                            Some(&mut guard),
+                                                        );
+                                                    }
+                                                } else {
+                                                    let _ = policy.set_forward_protection(
+                                                        committed_rev,
+                                                        prev_forward,
+                                                        None,
+                                                    );
+                                                }
+                                            }
+                                            None => {
+                                                let _ = policy.set_forward_protection(
+                                                    committed_rev,
+                                                    prev_forward,
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return Err(ControlError::new(code, msg));
+                        }
                     }
-                    None => dispatch_management(request, None, &mut policy, &store),
-                };
+                }
+                return res;
             }
         };
 
@@ -446,6 +660,11 @@ impl RequestDispatcher for &ForeignControl {
             return match reply {
                 Some(DecodedAndroidReply::Status(mut status)) => {
                     enrich_android_status_with_slot(&mut status, &self.slot, &self.ct_fastpath);
+                    enrich_android_status_forward(
+                        &mut status,
+                        &self.policy,
+                        &self.forward_hook_state,
+                    );
                     product_core::control::status_value(status)
                 }
                 Some(DecodedAndroidReply::Raw(result)) => Ok(result),
@@ -511,6 +730,8 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
         let slot = ActiveSessionSlot::new(store_path);
         let ct_fastpath = Arc::new(Mutex::new(None));
         let cached_catalog = Arc::new(Mutex::new(Vec::new()));
+        let forward_hook_state = Arc::new(Mutex::new("inactive".to_string()));
+        let forward_hook_lock = Arc::new(Mutex::new(()));
         let foreign = ForeignControl {
             owner,
             call,
@@ -518,6 +739,8 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
             policy: Arc::clone(&policy),
             ct_fastpath: Arc::clone(&ct_fastpath),
             cached_catalog: Arc::clone(&cached_catalog),
+            forward_hook_state: Arc::clone(&forward_hook_state),
+            forward_hook_lock: Arc::clone(&forward_hook_lock),
         };
         match ipc::transport::unix::ControlServer::bind(
             Path::new(&path),
@@ -533,6 +756,8 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
                 policy,
                 ct_fastpath,
                 cached_catalog,
+                forward_hook_state,
+                forward_hook_lock,
             }))),
             Err(error) => {
                 eprintln!("control IPC: cannot listen at {path}: {error}");
@@ -578,31 +803,54 @@ pub unsafe extern "C" fn sakamoto_product_control_server_prepare_session(
                 None
             }
         };
-        // Lock order matches `dispatch`: policy -> core.
-        let mut policy = match server.policy.lock() {
-            Ok(guard) => guard,
-            Err(_) => return ErrorCode::InternalError.raw(),
+        let forward_enabled = {
+            // Lock order matches `dispatch`: policy -> core.
+            let mut policy = match server.policy.lock() {
+                Ok(guard) => guard,
+                Err(_) => return ErrorCode::InternalError.raw(),
+            };
+            let mut core = match handle.lock_for_generation(generation) {
+                Ok(guard) => guard,
+                Err(code) => return code.raw(),
+            };
+            if let Err(err) = policy.sync_to_live(&mut core) {
+                eprintln!("control IPC: policy sync on prepare failed: {err}");
+                return ErrorCode::InternalError.raw();
+            }
+            let policy_known = policy.known_subject_map();
+            let prioritized: std::collections::HashSet<u64> =
+                policy_known.keys().copied().collect();
+            core.register_observation_subjects(policy_known.into_iter().collect(), Vec::new());
+            if let Some(snapshot) = initial_catalog.as_ref() {
+                if let Err(err) = core.publish_subject_map_from_catalog_with_priority(
+                    &snapshot.items,
+                    &prioritized,
+                ) {
+                    eprintln!(
+                        "control IPC: pre-capture subject_map publish failed: {err:?}"
+                    );
+                }
+            }
+            policy.forward_protection_enabled()
         };
-        let mut core = match handle.lock_for_generation(generation) {
-            Ok(guard) => guard,
-            Err(code) => return code.raw(),
-        };
-        if let Err(err) = policy.sync_to_live(&mut core) {
-            eprintln!("control IPC: policy sync on prepare failed: {err}");
-            return ErrorCode::InternalError.raw();
-        }
-        let policy_known = policy.known_subject_map();
-        let prioritized: std::collections::HashSet<u64> =
-            policy_known.keys().copied().collect();
-        core.register_observation_subjects(policy_known.into_iter().collect(), Vec::new());
-        if let Some(snapshot) = initial_catalog.as_ref() {
-            if let Err(err) = core.publish_subject_map_from_catalog_with_priority(
-                &snapshot.items,
-                &prioritized,
+        // Propagate persisted `forward_protection_enabled` to Android firewall
+        // controller BEFORE Root NFQUEUE hooks are installed (all locks dropped).
+        if let Ok(_hook_guard) = server.forward_hook_lock.lock() {
+            let latest_forward = server
+                .policy
+                .lock()
+                .map(|p| p.forward_protection_enabled())
+                .unwrap_or(forward_enabled);
+            let hook_state = match android_forward_protection_callback(
+                server.owner,
+                server.call,
+                latest_forward,
             ) {
-                eprintln!(
-                    "control IPC: pre-capture subject_map publish failed: {err:?}"
-                );
+                Ok(state) => state,
+                Err((code, msg)) => format!("degraded:{code}:{msg}"),
+            };
+            if let Ok(mut guard) = server.forward_hook_state.lock() {
+                *guard = hook_state;
             }
         }
         ErrorCode::Ok.raw()
@@ -655,7 +903,7 @@ pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
         };
         // Synchronize canonical SKIMG002, subject_map, and DNS route config to
         // the live VPP generation before exposing the session to UDS callers.
-        {
+        let forward_enabled = {
             // Lock order matches `dispatch`: policy -> ct_fastpath -> core.
             let mut policy = match server.policy.lock() {
                 Ok(guard) => guard,
@@ -697,10 +945,37 @@ pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
             } else {
                 let _ = core.ct_fastpath_config(false, 0);
             }
-        }
+            policy.forward_protection_enabled()
+        };
         server
             .slot
             .attach(Arc::clone(&handle.core), generation, store);
+        // Hooks are now installed in RuntimeService; reconcile live forward_hook_state
+        // under forward_hook_lock (transitions from pre-install "inactive" to true
+        // "active"/"disabled"/"not_applicable_in_vpn_mode"), re-checking attachment so a
+        // concurrent detach_session can never be overwritten.
+        if let Ok(_hook_guard) = server.forward_hook_lock.lock() {
+            if server.slot.acquire().core().is_some() {
+                let latest_forward = server
+                    .policy
+                    .lock()
+                    .map(|p| p.forward_protection_enabled())
+                    .unwrap_or(forward_enabled);
+                let hook_state = match android_forward_protection_callback(
+                    server.owner,
+                    server.call,
+                    latest_forward,
+                ) {
+                    Ok(state) => state,
+                    Err((code, msg)) => format!("degraded:{code}:{msg}"),
+                };
+                if server.slot.acquire().core().is_some() {
+                    if let Ok(mut guard) = server.forward_hook_state.lock() {
+                        *guard = hook_state;
+                    }
+                }
+            }
+        }
         ErrorCode::Ok.raw()
     })) {
         Ok(code) => code,
@@ -723,6 +998,16 @@ pub unsafe extern "C" fn sakamoto_product_control_server_detach_session(
             Err(poisoned) => {
                 eprintln!("control IPC: ct_fastpath lock poisoned during detach; clearing");
                 *poisoned.into_inner() = None;
+            }
+        }
+        let _hook_guard = server
+            .forward_hook_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match server.forward_hook_state.lock() {
+            Ok(mut state) => *state = "inactive".to_string(),
+            Err(poisoned) => {
+                *poisoned.into_inner() = "inactive".to_string();
             }
         }
     }));
@@ -919,6 +1204,8 @@ fn project_android_status(
         logical_hits: None,
         actual_drops: None,
         ct_fastpath: None,
+        forward_protection_enabled: None,
+        forward_hook_state: None,
     };
     if let Some(live) = core_status {
         product_core::control::update_core_status(&mut target, live);
@@ -1504,6 +1791,8 @@ mod control_status_tests {
             logical_hits: Some(10),
             actual_drops: Some(2),
             ct_fastpath: None,
+            forward_protection_enabled: None,
+            forward_hook_state: None,
             error_code: None,
             error_message: None,
         };
@@ -1650,6 +1939,8 @@ mod control_status_tests {
             logical_hits: Some(5),
             actual_drops: Some(1),
             ct_fastpath: None,
+            forward_protection_enabled: None,
+            forward_hook_state: None,
             error_code: None,
             error_message: None,
         };
@@ -1677,6 +1968,8 @@ mod control_status_tests {
             policy: Arc::clone(&policy),
             ct_fastpath: Arc::new(Mutex::new(None)),
             cached_catalog: Arc::new(Mutex::new(Vec::new())),
+            forward_hook_state: Arc::new(Mutex::new("inactive".into())),
+            forward_hook_lock: Arc::new(Mutex::new(())),
         };
         let enriched = (&foreign)
             .dispatch(ipc::ControlRequest::Status)
@@ -1697,6 +1990,8 @@ mod control_status_tests {
             policy: Arc::clone(&policy),
             ct_fastpath: Arc::new(Mutex::new(None)),
             cached_catalog: Arc::new(Mutex::new(Vec::new())),
+            forward_hook_state: Arc::new(Mutex::new("inactive".into())),
+            forward_hook_lock: Arc::new(Mutex::new(())),
         };
         let passthrough = (&foreign_raw)
             .dispatch(ipc::ControlRequest::Status)
@@ -1706,6 +2001,185 @@ mod control_status_tests {
 
         slot.detach();
         let _ = std::fs::remove_dir_all(&policy_root);
+    }
+
+    #[test]
+    fn android_forward_protection_toggle_invokes_action_8_after_unlock_and_vpn_is_noop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct MockFwd {
+            calls: AtomicUsize,
+            last_enabled: AtomicBool,
+            vpn_mode: AtomicBool,
+            fail_next: AtomicBool,
+            status_payload: Mutex<String>,
+        }
+        unsafe extern "C" fn mock_cb(
+            owner: *mut std::ffi::c_void,
+            action: u32,
+            arg: u32,
+            _payload: ProductBytes,
+            reply: ControlReplySink,
+            sink_context: *mut std::ffi::c_void,
+        ) {
+            let st = unsafe { &*(owner as *const MockFwd) };
+            let body = if action == 8 {
+                st.calls.fetch_add(1, Ordering::SeqCst);
+                st.last_enabled.store(arg != 0, Ordering::SeqCst);
+                if st.fail_next.load(Ordering::SeqCst) {
+                    r#"{"outcome":"error","error":{"code":"forward_hook_update_failed","message":"simulated ip6tables failure"}}"#
+                        .to_string()
+                } else if st.vpn_mode.load(Ordering::SeqCst) {
+                    r#"{"outcome":"ok","result":{"forward_hook_state":"not_applicable_in_vpn_mode"}}"#
+                        .to_string()
+                } else if arg != 0 {
+                    r#"{"outcome":"ok","result":{"forward_hook_state":"active"}}"#.to_string()
+                } else {
+                    r#"{"outcome":"ok","result":{"forward_hook_state":"disabled"}}"#.to_string()
+                }
+            } else {
+                st.status_payload.lock().unwrap().clone()
+            };
+            unsafe {
+                reply(
+                    sink_context,
+                    ProductBytes {
+                        data: body.as_ptr(),
+                        length: body.len() as u32,
+                    },
+                );
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("s378-android-fwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let policy = Arc::new(Mutex::new(
+            PolicyAuthority::open(root.join("canonical-policy.json"), root.join("skimg2"))
+                .expect("open policy"),
+        ));
+        let slot = Arc::new(ActiveSessionSlot::<ProductCore>::new(root.join("obs.json")));
+        let root_status = ipc::ControlRuntimeStatus {
+            platform: ipc::Platform::Android,
+            profile: ipc::RuntimeProfile::Root,
+            state: ipc::RuntimeState::Running,
+            generation: 9,
+            health: "running".into(),
+            core_ready: true,
+            adapter_available: true,
+            protection_running: true,
+            policy_active_revision: Some(1),
+            policy_effective_rules: Some(0),
+            logical_hits: Some(0),
+            actual_drops: Some(0),
+            ct_fastpath: None,
+            forward_protection_enabled: None,
+            forward_hook_state: None,
+            error_code: None,
+            error_message: None,
+        };
+        let state = Box::new(MockFwd {
+            calls: AtomicUsize::new(0),
+            last_enabled: AtomicBool::new(false),
+            vpn_mode: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
+            status_payload: Mutex::new(
+                serde_json::to_string(&ControlReplyRef::Ok {
+                    result: &root_status,
+                })
+                .unwrap(),
+            ),
+        });
+        let foreign = ForeignControl {
+            owner: (&*state as *const MockFwd as *mut MockFwd).cast(),
+            call: mock_cb,
+            slot: Arc::clone(&slot),
+            policy: Arc::clone(&policy),
+            ct_fastpath: Arc::new(Mutex::new(None)),
+            cached_catalog: Arc::new(Mutex::new(Vec::new())),
+            forward_hook_state: Arc::new(Mutex::new("inactive".into())),
+            forward_hook_lock: Arc::new(Mutex::new(())),
+        };
+
+        // Default OFF, truthful pre-attach hook state is "inactive".
+        let st0 = (&foreign).dispatch(ipc::ControlRequest::Status).unwrap();
+        assert_eq!(st0["forward_protection_enabled"], false);
+        assert_eq!(st0["forward_hook_state"], "inactive");
+
+        let export0 = (&foreign).dispatch(ipc::ControlRequest::RulesExport).unwrap();
+        let rev0 = export0["saved_revision"].as_u64().unwrap();
+
+        // Hook failure on explicit toggle MUST roll back persisted forward_protection_enabled
+        // and return an error (no split-brain).
+        state.fail_next.store(true, Ordering::SeqCst);
+        let err_rep = (&foreign)
+            .dispatch(ipc::ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev0,
+                enabled: true,
+            })
+            .expect_err("hook failure must fail explicit toggle");
+        assert_eq!(err_rep.code, "forward_hook_update_failed");
+        let st_degraded = (&foreign).dispatch(ipc::ControlRequest::Status).unwrap();
+        assert_eq!(st_degraded["forward_protection_enabled"], false);
+        assert!(
+            st_degraded["forward_hook_state"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("degraded:forward_hook_update_failed"),
+            "degraded state must surface: {st_degraded:?}"
+        );
+
+        // Retry after recovery succeeds even when target equals rolled-back state or flips to true.
+        state.fail_next.store(false, Ordering::SeqCst);
+        let rev_after_rb = (&foreign)
+            .dispatch(ipc::ControlRequest::RulesExport)
+            .unwrap()["saved_revision"]
+            .as_u64()
+            .unwrap();
+        let rep1 = (&foreign)
+            .dispatch(ipc::ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev_after_rb,
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(rep1["result"], 0);
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        assert!(state.last_enabled.load(Ordering::SeqCst));
+        let st1 = (&foreign).dispatch(ipc::ControlRequest::Status).unwrap();
+        assert_eq!(st1["forward_protection_enabled"], true);
+        assert_eq!(st1["forward_hook_state"], "active");
+
+        // Disable -> invokes action=8 with arg=0
+        let rev1 = rep1["saved_revision"].as_u64().unwrap();
+        let rep2 = (&foreign)
+            .dispatch(ipc::ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev1,
+                enabled: false,
+            })
+            .unwrap();
+        assert_eq!(rep2["result"], 0);
+        assert_eq!(state.calls.load(Ordering::SeqCst), 3);
+        assert!(!state.last_enabled.load(Ordering::SeqCst));
+
+        // VPN mode status reports not_applicable_in_vpn_mode cleanly
+        let mut vpn_status = root_status;
+        vpn_status.profile = ipc::RuntimeProfile::Vpn;
+        *state.status_payload.lock().unwrap() = serde_json::to_string(&ControlReplyRef::Ok {
+            result: &vpn_status,
+        })
+        .unwrap();
+        state.vpn_mode.store(true, Ordering::SeqCst);
+        let rev2 = rep2["saved_revision"].as_u64().unwrap();
+        let rep3 = (&foreign)
+            .dispatch(ipc::ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev2,
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(rep3["result"], 0);
+        let st_vpn = (&foreign).dispatch(ipc::ControlRequest::Status).unwrap();
+        assert_eq!(st_vpn["forward_protection_enabled"], true);
+        assert_eq!(st_vpn["forward_hook_state"], "not_applicable_in_vpn_mode");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

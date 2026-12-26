@@ -51,6 +51,27 @@ java -cp "$out_dir" com.sakamoto.snort.androidruntime.RuntimeEvidenceFormatterTe
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.RootFaultEventContractTest
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.RootFaultDeliveryContractTest
 java -cp "$out_dir" com.sakamoto.snort.androidruntime.ApplicationCatalogSnapshotTest
+mkdir -p "$out_dir/stubs/android/os" "$out_dir/stubs/android/util"
+cat >"$out_dir/stubs/android/os/SystemClock.java" <<'JAVA'
+package android.os;
+public final class SystemClock {
+    public static long elapsedRealtime() { return System.nanoTime() / 1000000L; }
+}
+JAVA
+cat >"$out_dir/stubs/android/util/Log.java" <<'JAVA'
+package android.util;
+public final class Log {
+    public static int w(String tag, String msg, Throwable tr) { return 0; }
+    public static int w(String tag, String msg) { return 0; }
+    public static int i(String tag, String msg) { return 0; }
+}
+JAVA
+javac -source 8 -target 8 -cp "$out_dir" -d "$out_dir" \
+  "$out_dir/stubs/android/os/SystemClock.java" \
+  "$out_dir/stubs/android/util/Log.java" \
+  "$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RootNfqueueFirewallController.java" \
+  "$repo_root/tests/android/RootNfqueueFirewallControllerTest.java"
+java -cp "$out_dir" com.sakamoto.snort.androidruntime.RootNfqueueFirewallControllerTest
 python3 "$repo_root/tests/android/s332_runner_ownership_test.py"
 
 echo "android runtime contract seam: PASS"

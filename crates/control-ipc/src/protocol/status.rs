@@ -88,6 +88,10 @@ pub struct ControlRuntimeStatus {
     pub actual_drops: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ct_fastpath: Option<CtFastpathStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_protection_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_hook_state: Option<String>,
 }
 
 impl ControlRuntimeStatus {
@@ -108,6 +112,8 @@ impl ControlRuntimeStatus {
             logical_hits: None,
             actual_drops: None,
             ct_fastpath: None,
+            forward_protection_enabled: None,
+            forward_hook_state: None,
         }
     }
 }

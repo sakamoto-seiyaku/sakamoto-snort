@@ -117,6 +117,8 @@ static int product_root_dns_adapter_start(vlib_main_t *vm,u64 gen,unsigned owner
  assert(vm && gen==product_packet_graph_main.generation && owners==product_packet_graph_main.owner_count);return 1;
 }
 static void product_root_dns_adapter_stop(vlib_main_t *vm){assert(vm);}
+static void product_linux_sock_diag_start(u64 gen){(void)gen;}
+static void product_linux_sock_diag_stop(void){}
 static void product_dns_bridge_changed(void){}
 '''
 graph_prefix = '#define TEST_PRODUCTION_HANDOFF_CREDITS ' + re.search(r'^#define PRODUCT_GRAPH_HANDOFF_CREDITS (\d+)$', graph_source, re.M).group(1) + '\n' + graph_prefix

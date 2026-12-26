@@ -13,7 +13,7 @@ use sakamoto_product_core_lib::{PolicyAuthority, ProductCore};
 use std::ffi::c_int;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -121,7 +121,87 @@ struct LinuxBackend {
     ct_fastpath: Option<CtFastpathCoordinator>,
     ct_fastpath_state_path: PathBuf,
     nfqueue_hooks_bin: PathBuf,
+    sock_diag_exe_map_path: PathBuf,
+    sock_diag_discovered_path: PathBuf,
+    sock_diag_discovered_sig: Option<(u64, i64, i64, u64)>,
+    forward_hook_state: String,
+    #[cfg(test)]
+    forward_hook_override: Option<Box<dyn FnMut(bool) -> Result<(), String>>>,
     app_catalog: crate::app_catalog::LinuxAppCatalog,
+}
+
+/// Apply live `FORWARD` hook state through `sakamoto-nfqueue-hooks set-forward on|off`
+/// inside an isolated process group with a bounded deadline.
+fn hooks_set_forward(
+    hooks_bin: &Path,
+    state_path: &Path,
+    enabled: bool,
+    pending: &mut PendingHooks,
+) -> Result<(), String> {
+    pending.reap();
+    let mode = if enabled { "on" } else { "off" };
+    let mut cmd = Command::new(hooks_bin);
+    cmd.arg("set-forward")
+        .arg(mode)
+        .env("SAKAMOTO_CT_FASTPATH_STATE_FILE", state_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", hooks_bin.display()))?;
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut limited = io::Read::take(pipe, 64 * 1024);
+            let mut buf = String::new();
+            let _ = io::Read::read_to_string(&mut limited, &mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + START_LIMIT;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("wait set-forward {mode}: {e}"))?
+        {
+            break status;
+        }
+        let timed_out = Instant::now() >= deadline;
+        if timed_out || (enabled && TERMINATE.load(Ordering::Relaxed)) {
+            let reason = if timed_out {
+                format!("set-forward {mode} timed out after 8s")
+            } else {
+                format!("control daemon began shutdown during set-forward {mode}")
+            };
+            let _ = unsafe { kill(-(child.id() as c_int), SIGKILL) };
+            let reap_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < reap_deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(WAKE);
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                pending.0.push(child);
+            }
+            drop(stderr_handle);
+            return Err(reason);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "set-forward {mode} exited {:?}: {}",
+            status.code(),
+            stderr.trim()
+        ))
+    }
 }
 
 /// Apply a kernel `ct-fastpath` epoch through `sakamoto-nfqueue-hooks set-epoch N`
@@ -274,12 +354,28 @@ impl LinuxBackend {
             })
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/libexec/sakamoto/sakamoto-nfqueue-hooks"));
+        let runtime_dir = ct_fastpath_state_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/run/sakamoto/vpp"));
+        let sock_diag_exe_map_path = std::env::var_os("SAKAMOTO_LINUX_SOCK_DIAG_EXE_MAP")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runtime_dir.join("sock-diag-exe-map.tsv"));
+        let sock_diag_discovered_path = std::env::var_os("SAKAMOTO_LINUX_SOCK_DIAG_DISCOVERED")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runtime_dir.join("sock-diag-discovered.tsv"));
+        let forward_enabled = policy.forward_protection_enabled();
+        let mut state = ControlRuntimeStatus::stopped(Platform::Linux, RuntimeProfile::LinuxHost, 0);
+        state.forward_protection_enabled = Some(forward_enabled);
+        state.forward_hook_state = Some("inactive".into());
         Ok(Self {
             vpp: options.vpp.clone(),
             store: options.store.clone(),
             policy,
             core: None,
-            state: ControlRuntimeStatus::stopped(Platform::Linux, RuntimeProfile::LinuxHost, 0),
+            state,
             next_generation: options.generation.or(options.start.as_ref().map(|_| 1)),
             start_command: options.start.clone(),
             stop_command: options.stop.clone(),
@@ -288,8 +384,99 @@ impl LinuxBackend {
             ct_fastpath: None,
             ct_fastpath_state_path,
             nfqueue_hooks_bin,
+            sock_diag_exe_map_path,
+            sock_diag_discovered_path,
+            sock_diag_discovered_sig: None,
+            forward_hook_state: "inactive".into(),
+            #[cfg(test)]
+            forward_hook_override: None,
             app_catalog: crate::app_catalog::LinuxAppCatalog::default(),
         })
+    }
+
+    fn refresh_forward_status_fields(&mut self) {
+        self.state.forward_protection_enabled = Some(self.policy.forward_protection_enabled());
+        self.state.forward_hook_state = Some(if self.core.is_some() {
+            self.forward_hook_state.clone()
+        } else {
+            "inactive".into()
+        });
+    }
+
+    fn publish_exe_subject_map_file(&mut self) {
+        let exe_map = self.app_catalog.exe_subject_map();
+        if let Err(err) =
+            crate::app_catalog::write_exe_subject_map_file(&self.sock_diag_exe_map_path, &exe_map)
+        {
+            eprintln!(
+                "linux control: failed to write sock_diag exe map {}: {err}",
+                self.sock_diag_exe_map_path.display()
+            );
+        }
+    }
+
+    fn sync_discovered_subjects_into_core(&mut self, force: bool) {
+        let sig = fs::symlink_metadata(&self.sock_diag_discovered_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.len()));
+        if !force && (sig.is_none() || sig == self.sock_diag_discovered_sig) {
+            return;
+        }
+        let discovered =
+            crate::app_catalog::read_discovered_subjects_file(&self.sock_diag_discovered_path);
+        self.sock_diag_discovered_sig = sig;
+        if discovered.is_empty() {
+            return;
+        }
+        if let Some(core) = self.core.as_ref() {
+            core.register_observation_subjects(discovered, Vec::new());
+        }
+    }
+
+    fn sync_forward_hook(&mut self) -> Result<(), String> {
+        let enabled = self.policy.forward_protection_enabled();
+        #[cfg(test)]
+        if let Some(callback) = self.forward_hook_override.as_mut() {
+            let outcome = callback(enabled);
+            match &outcome {
+                Ok(()) => {
+                    self.forward_hook_state =
+                        if enabled { "active" } else { "disabled" }.into();
+                }
+                Err(err) => {
+                    self.forward_hook_state = format!("degraded:{err}");
+                }
+            }
+            self.refresh_forward_status_fields();
+            return outcome;
+        }
+        let has_active_hooks =
+            self.ct_fastpath.is_some() || self.ct_fastpath_state_path.exists();
+        if !has_active_hooks {
+            self.forward_hook_state = if enabled {
+                "unattached".into()
+            } else {
+                "disabled".into()
+            };
+            self.refresh_forward_status_fields();
+            return Ok(());
+        }
+        let hooks_bin = self.nfqueue_hooks_bin.clone();
+        let state_path = self.ct_fastpath_state_path.clone();
+        let outcome =
+            hooks_set_forward(&hooks_bin, &state_path, enabled, &mut self.pending_hooks);
+        match &outcome {
+            Ok(()) => {
+                self.forward_hook_state = if enabled { "active" } else { "disabled" }.into();
+            }
+            Err(err) => {
+                eprintln!("linux control: forward hook sync (enabled={enabled}) failed: {err}");
+                self.forward_hook_state = format!("degraded:{err}");
+            }
+        }
+        self.refresh_forward_status_fields();
+        outcome
     }
 
     fn fail(&mut self, error: ControlError) -> ControlError {
@@ -305,9 +492,11 @@ impl LinuxBackend {
         // writer before any read of committed history.
         self.core.take();
         self.ct_fastpath = None;
+        self.forward_hook_state = "inactive".into();
         self.state = ControlRuntimeStatus::stopped(
             Platform::Linux, RuntimeProfile::LinuxHost, self.state.generation,
         );
+        self.refresh_forward_status_fields();
         self.fail(ControlError::new(
             "product_core_query_failed",
             format!("VPP query failed (native code {})", error.code().raw()),
@@ -317,7 +506,7 @@ impl LinuxBackend {
     fn connect(&mut self, launch: bool) -> Result<(), ControlError> {
         let vpp = self
             .vpp
-            .as_deref()
+            .clone()
             .ok_or_else(|| ControlError::new("unsupported", "no VPP socket configured"))?;
         let generation = self.next_generation.ok_or_else(|| {
             ControlError::new(
@@ -330,15 +519,21 @@ impl LinuxBackend {
             self.next_generation = generation.checked_add(1);
             self.state.generation = generation;
             self.managed_start = true;
+            self.publish_exe_subject_map_file();
             if let Some(command) = &self.start_command {
                 run_hook(
                     command,
-                    vpp,
+                    vpp.as_path(),
                     generation,
                     false,
                     Some((
                         self.policy.skimg2_dir(),
                         self.policy.current_skimg_filename(),
+                    )),
+                    self.policy.forward_protection_enabled(),
+                    Some((
+                        self.sock_diag_exe_map_path.as_path(),
+                        self.sock_diag_discovered_path.as_path(),
                     )),
                     &mut self.pending_hooks,
                 )?;
@@ -352,7 +547,7 @@ impl LinuxBackend {
                     "control daemon is stopping",
                 ));
             }
-            match ProductCore::connect(vpp, generation) {
+            match ProductCore::connect(&vpp, generation) {
                 Ok((mut core, status)) => {
                     self.next_generation = generation.checked_add(1);
                     self.state.generation = generation;
@@ -368,6 +563,7 @@ impl LinuxBackend {
                         .sync_to_live(&mut core)
                         .map_err(|error| ControlError::new("policy_sync_failed", error))?;
                     let catalog_items = self.app_catalog.all_items();
+                    self.publish_exe_subject_map_file();
                     let policy_known = self.policy.known_subject_map();
                     let prioritized: std::collections::HashSet<u64> =
                         policy_known.keys().copied().collect();
@@ -386,10 +582,15 @@ impl LinuxBackend {
                         if item.subject_id != 0 && !item.subject.is_empty() {
                             known_subjects.push((item.subject_id, item.subject.clone()));
                         }
-                        if !item.subject.is_empty() {
+                        if item.uid != u32::MAX && !item.subject.is_empty() {
                             known_uids.push((item.uid, item.subject.clone()));
                         }
                     }
+                    known_subjects.extend(
+                        crate::app_catalog::read_discovered_subjects_file(
+                            &self.sock_diag_discovered_path,
+                        ),
+                    );
                     let mut ct_fastpath = fs::read_to_string(&self.ct_fastpath_state_path)
                         .ok()
                         .map(|text| CtFastpathCoordinator::from_state_text(&text));
@@ -430,6 +631,7 @@ impl LinuxBackend {
                     self.state.error_message = None;
                     self.state.ct_fastpath = self.ct_fastpath.as_ref().map(|c| c.status());
                     update_core_status(&mut self.state, &live_status);
+                    let _ = self.sync_forward_hook();
                     return Ok(());
                 }
                 Err(error)
@@ -467,16 +669,23 @@ impl LinuxBackend {
             self.state.generation,
             shutdown,
             None,
+            false,
+            Some((
+                self.sock_diag_exe_map_path.as_path(),
+                self.sock_diag_discovered_path.as_path(),
+            )),
             &mut self.pending_hooks,
         )?;
         self.managed_start = false;
         self.core.take();
         self.ct_fastpath = None;
+        self.forward_hook_state = "inactive".into();
         self.state = ControlRuntimeStatus::stopped(
             Platform::Linux,
             RuntimeProfile::LinuxHost,
             self.state.generation,
         );
+        self.refresh_forward_status_fields();
         Ok(())
     }
 
@@ -509,6 +718,7 @@ impl ControlBackend for LinuxBackend {
                 Err(error) => self.retire_failed_session(error),
             }
         }
+        self.refresh_forward_status_fields();
         Ok(self.state.clone())
     }
 
@@ -562,6 +772,8 @@ impl ControlBackend for LinuxBackend {
             RuntimeProfile::LinuxHost,
             self.state.generation,
         );
+        self.forward_hook_state = "inactive".into();
+        self.refresh_forward_status_fields();
         self.status()
     }
 
@@ -586,10 +798,16 @@ impl ControlBackend for LinuxBackend {
         if let ControlRequest::AppsCatalog(params) = request {
             let reply = self.app_catalog(&params)?;
             let all_items = self.app_catalog.all_items();
+            self.publish_exe_subject_map_file();
             let prioritized: std::collections::HashSet<u64> =
                 self.policy.known_subject_map().into_keys().collect();
-            let (entries, subjects, uid_subjects, digest) =
+            let (entries, mut subjects, uid_subjects, digest) =
                 sakamoto_product_core_lib::vapi::build_subject_map_entries(&all_items, &prioritized);
+            subjects.extend(
+                crate::app_catalog::read_discovered_subjects_file(
+                    &self.sock_diag_discovered_path,
+                ),
+            );
             if let Some(core) = self.core.as_mut() {
                 core.register_observation_subjects(subjects, uid_subjects);
                 if core.subject_map_digest_changed(digest) {
@@ -616,13 +834,22 @@ impl ControlBackend for LinuxBackend {
                 .map_err(|error| ControlError::new("internal_error", error.to_string()));
         }
         if matches!(request, ControlRequest::ActivityPage(_)) {
+            self.sync_discovered_subjects_into_core(false);
             return dispatch_management(request, self.core.as_mut(), &mut self.policy, &self.store);
         }
         let observation = matches!(request, ControlRequest::Observations(_));
+        if observation {
+            self.sync_discovered_subjects_into_core(false);
+        }
+        let prev_forward_enabled = self.policy.forward_protection_enabled();
         let policy_mutating = matches!(
             request,
-            ControlRequest::RulesImport { .. } | ControlRequest::RulesSetNetworkGate { .. }
+            ControlRequest::RulesImport { .. }
+                | ControlRequest::RulesSetNetworkGate { .. }
+                | ControlRequest::RulesSetForwardProtection { .. }
         );
+        let is_explicit_forward_toggle =
+            matches!(request, ControlRequest::RulesSetForwardProtection { .. });
         let hooks_bin = self.nfqueue_hooks_bin.clone();
         let state_path = self.ct_fastpath_state_path.clone();
         let pending_hooks = &mut self.pending_hooks;
@@ -640,7 +867,16 @@ impl ControlBackend for LinuxBackend {
                 )
             }),
         );
-        if policy_mutating && result.is_ok() {
+        let mutation_committed = match &result {
+            Ok(value) => {
+                !matches!(
+                    value.get("stage").and_then(|v| v.as_str()),
+                    Some("prepare" | "transport")
+                ) && value.get("result").and_then(|v| v.as_i64()) == Some(0)
+            }
+            Err(_) => false,
+        };
+        if policy_mutating && mutation_committed {
             if let Some(core) = self.core.as_mut() {
                 let policy_known = self.policy.known_subject_map();
                 let prioritized: std::collections::HashSet<u64> =
@@ -670,6 +906,81 @@ impl ControlBackend for LinuxBackend {
             }
         }
         self.state.ct_fastpath = self.ct_fastpath.as_ref().map(|c| c.status());
+        let new_forward_enabled = self.policy.forward_protection_enabled();
+        let expected_hook_state = if new_forward_enabled {
+            "active"
+        } else {
+            "disabled"
+        };
+        let hook_needs_sync = new_forward_enabled != prev_forward_enabled
+            || is_explicit_forward_toggle
+            || (policy_mutating && self.forward_hook_state != expected_hook_state);
+        if mutation_committed && hook_needs_sync {
+            let live_hooks = {
+                #[cfg(test)]
+                {
+                    self.core.is_some()
+                        || (self.state.state == RuntimeState::Running
+                            && self.forward_hook_override.is_some())
+                }
+                #[cfg(not(test))]
+                {
+                    self.core.is_some()
+                }
+            };
+            if live_hooks {
+                if let Err(err) = self.sync_forward_hook() {
+                    if is_explicit_forward_toggle {
+                        if new_forward_enabled != prev_forward_enabled {
+                            let rollback_rev = self.policy.saved_revision();
+                            let rb = match (self.core.as_mut(), self.ct_fastpath.as_mut()) {
+                                (Some(core), Some(coord)) => {
+                                    let hooks_bin = self.nfqueue_hooks_bin.clone();
+                                    let state_path = self.ct_fastpath_state_path.clone();
+                                    let pending_hooks = &mut self.pending_hooks;
+                                    let mut rb_apply_epoch = |epoch: u32| {
+                                        hooks_set_epoch(
+                                            &hooks_bin,
+                                            &state_path,
+                                            epoch,
+                                            pending_hooks,
+                                        )
+                                    };
+                                    coord.with_policy_swap(core, &mut rb_apply_epoch, |vpp| {
+                                        self.policy.set_forward_protection(
+                                            rollback_rev,
+                                            prev_forward_enabled,
+                                            Some(vpp),
+                                        )
+                                    })
+                                }
+                                (core, _) => self.policy.set_forward_protection(
+                                    rollback_rev,
+                                    prev_forward_enabled,
+                                    core,
+                                ),
+                            };
+                            if rb.result != 0 {
+                                eprintln!(
+                                    "linux control: failed to roll back forward_protection_enabled: result={}",
+                                    rb.result
+                                );
+                            }
+                            self.state.ct_fastpath = self.ct_fastpath.as_ref().map(|c| c.status());
+                        }
+                        self.refresh_forward_status_fields();
+                        return Err(ControlError::new(
+                            "forward_hook_update_failed",
+                            format!("failed to update Linux FORWARD hook: {err}"),
+                        ));
+                    }
+                }
+            } else {
+                self.refresh_forward_status_fields();
+            }
+        } else {
+            self.refresh_forward_status_fields();
+        }
         let probe = match &result {
             Ok(value) if observation => value["vpp"].get("error").is_some()
                 || value["current_flows"].get("error").is_some()
@@ -731,6 +1042,8 @@ fn run_hook(
     generation: u64,
     shutdown: bool,
     boot_policy: Option<(&Path, &str)>,
+    forward_protection_enabled: bool,
+    sock_diag_paths: Option<(&Path, &Path)>,
     pending: &mut PendingHooks,
 ) -> Result<(), ControlError> {
     let report = |e: io::Error| ControlError::new("vpp_hook_failed", e.to_string());
@@ -738,7 +1051,11 @@ fn run_hook(
     cmd.arg("-c")
         .arg(command)
         .env("SAKAMOTO_VPP_SOCKET", path)
-        .env("SAKAMOTO_GENERATION", generation.to_string());
+        .env("SAKAMOTO_GENERATION", generation.to_string())
+        .env(
+            "SAKAMOTO_FORWARD_PROTECTION",
+            if forward_protection_enabled { "1" } else { "0" },
+        );
     if let Some((skimg2_dir, boot_name)) = boot_policy {
         cmd.env("SAKAMOTO_PRODUCT_SKIMG2_DIR", skimg2_dir)
             .env("SAKAMOTO_PRODUCT_SKIMG2_BOOT_PATH", boot_name)
@@ -746,6 +1063,10 @@ fn run_hook(
                 "SAKAMOTO_PRODUCT_DNS_BOOT_PATH",
                 sakamoto_product_core_lib::policy::DNS_BOOT_FILENAME,
             );
+    }
+    if let Some((exe_map, discovered)) = sock_diag_paths {
+        cmd.env("SAKAMOTO_LINUX_SOCK_DIAG_EXE_MAP", exe_map)
+            .env("SAKAMOTO_LINUX_SOCK_DIAG_DISCOVERED", discovered);
     }
     let mut child = cmd.process_group(0).spawn().map_err(report)?;
     let deadline = Instant::now() + START_LIMIT;
@@ -867,6 +1188,7 @@ fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     while !TERMINATE.load(Ordering::Relaxed) {
         backend.pending_hooks.reap();
+        backend.sync_discovered_subjects_into_core(false);
         if let Ok((request, reply)) = receive.recv_timeout(WAKE) {
             if TERMINATE.load(Ordering::Relaxed) {
                 break;
@@ -999,6 +1321,248 @@ mod tests {
                 Some("product_core_query_failed")
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_backend_forward_protection_default_off_and_toggle_syncs_hook() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-linux-ctrl-forward-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let store = root.join("overall.json");
+
+        let mut backend = LinuxBackend::new(&test_options(store)).expect("init backend");
+        let calls: std::sync::Arc<std::sync::Mutex<Vec<bool>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_ref = std::sync::Arc::clone(&calls);
+        backend.forward_hook_override = Some(Box::new(move |enabled| {
+            calls_ref.lock().unwrap().push(enabled);
+            Ok(())
+        }));
+
+        // Default must be false (opt-in only).
+        let st0 = backend.status().expect("status");
+        assert_eq!(st0.forward_protection_enabled, Some(false));
+        assert_eq!(st0.forward_hook_state.as_deref(), Some("inactive"));
+
+        // Offline toggle false -> true -> false persists cleanly via PolicyAuthority.
+        let export0 = backend
+            .management(ControlRequest::RulesExport)
+            .expect("export 0");
+        assert_eq!(
+            export0["document_v2"]["forward_protection_enabled"]
+                .as_bool()
+                .unwrap_or(false),
+            false
+        );
+        let rev0 = export0["saved_revision"].as_u64().unwrap();
+
+        let rep1 = backend
+            .management(ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev0,
+                enabled: true,
+            })
+            .expect("enable forward");
+        assert_eq!(rep1["result"], 0);
+        let rev1 = rep1["saved_revision"].as_u64().unwrap();
+        assert_eq!(backend.status().unwrap().forward_protection_enabled, Some(true));
+        // Offline session must not call live kernel hook.
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Simulate live session hook sync on enable and disable.
+        backend.sync_forward_hook().expect("sync enable");
+        assert_eq!(*calls.lock().unwrap(), vec![true]);
+        assert_eq!(backend.forward_hook_state, "active");
+
+        let rep2 = backend
+            .management(ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev1,
+                enabled: false,
+            })
+            .expect("disable forward");
+        assert_eq!(rep2["result"], 0);
+        backend.sync_forward_hook().expect("sync disable");
+        assert_eq!(*calls.lock().unwrap(), vec![true, false]);
+        assert_eq!(backend.forward_hook_state, "disabled");
+        assert_eq!(backend.status().unwrap().forward_protection_enabled, Some(false));
+
+        let export2 = backend
+            .management(ControlRequest::RulesExport)
+            .expect("export 2");
+        assert_eq!(
+            export2["document_v2"]["forward_protection_enabled"]
+                .as_bool()
+                .unwrap_or(false),
+            false
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_backend_forward_hook_failure_rolls_back_and_recovers_on_retry() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-linux-ctrl-forward-rollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let store = root.join("overall.json");
+
+        let mut backend = LinuxBackend::new(&test_options(store)).expect("init backend");
+        let fail_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls: std::sync::Arc<std::sync::Mutex<Vec<bool>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_ref = std::sync::Arc::clone(&fail_next);
+        let calls_ref = std::sync::Arc::clone(&calls);
+        backend.forward_hook_override = Some(Box::new(move |enabled| {
+            calls_ref.lock().unwrap().push(enabled);
+            if fail_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("simulated_ip6tables_failure".into())
+            } else {
+                Ok(())
+            }
+        }));
+
+        // Simulate active live session where kernel hooks are mounted.
+        backend.state.state = RuntimeState::Running;
+        backend.forward_hook_state = "disabled".to_string();
+
+        let rev0 = backend.policy.saved_revision();
+        let err = backend
+            .management(ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev0,
+                enabled: true,
+            })
+            .expect_err("hook failure must fail explicit toggle");
+        assert_eq!(err.code, "forward_hook_update_failed");
+        // Persisted policy MUST have been rolled back to false (zero split-brain!).
+        assert_eq!(backend.policy.forward_protection_enabled(), false);
+        assert_eq!(backend.status().unwrap().forward_protection_enabled, Some(false));
+        assert!(
+            backend.forward_hook_state.starts_with("degraded:"),
+            "state={}",
+            backend.forward_hook_state
+        );
+        assert_eq!(*calls.lock().unwrap(), vec![true]);
+
+        // Retry with hook now succeeding: even though persisted value is false, retrying
+        // explicit false from degraded state MUST re-sync hook and recover!
+        fail_next.store(false, std::sync::atomic::Ordering::SeqCst);
+        let rev_after_rollback = backend.policy.saved_revision();
+        let ok_recover = backend
+            .management(ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev_after_rollback,
+                enabled: false,
+            })
+            .expect("retry from degraded state must recover");
+        assert_eq!(ok_recover["result"], 0);
+        assert_eq!(backend.forward_hook_state, "disabled");
+        assert_eq!(*calls.lock().unwrap(), vec![true, false]);
+
+        // Now enabling succeeds cleanly.
+        let rev_ok = ok_recover["saved_revision"].as_u64().unwrap();
+        let ok_enable = backend
+            .management(ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: rev_ok,
+                enabled: true,
+            })
+            .expect("enable succeeds after recovery");
+        assert_eq!(ok_enable["result"], 0);
+        assert_eq!(backend.forward_hook_state, "active");
+        assert_eq!(backend.policy.forward_protection_enabled(), true);
+        assert_eq!(*calls.lock().unwrap(), vec![true, false, true]);
+
+        // Stale expected_saved_revision conflict MUST return conflict receipt (result != 0)
+        // without touching the kernel hook callback or clobbering forward_hook_state!
+        let stale_rev = ok_enable["saved_revision"].as_u64().unwrap() + 99;
+        let conflict = backend
+            .management(ControlRequest::RulesSetForwardProtection {
+                expected_saved_revision: stale_rev,
+                enabled: false,
+            })
+            .expect("conflict returns Ok receipt with non-zero result");
+        assert_ne!(conflict["result"], 0, "stale revision must return non-zero conflict code");
+        assert_eq!(backend.policy.forward_protection_enabled(), true);
+        assert_eq!(backend.forward_hook_state, "active");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![true, false, true],
+            "stale revision conflict MUST NOT invoke forward_hook callback"
+        );
+
+        // Malformed RulesImport (Prepare stage failure, no `result` field) while degraded
+        // MUST NOT be treated as committed or invoke forward_hook callback!
+        backend.forward_hook_state = "degraded:simulated".to_string();
+        let bad_import = backend
+            .management(ControlRequest::RulesImport {
+                expected_saved_revision: ok_enable["saved_revision"].as_u64().unwrap(),
+                document: serde_json::json!({"schema_version": 999, "invalid": true}),
+            })
+            .expect("invalid import returns Prepare failure receipt");
+        assert_eq!(bad_import["stage"], "prepare");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![true, false, true],
+            "Prepare-stage failure MUST NOT invoke forward_hook callback"
+        );
+        assert_eq!(backend.forward_hook_state, "degraded:simulated");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovered_subjects_sync_resolves_in_observation_store() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-linux-ctrl-discovered-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("overall.json");
+        let disc_path = root.join("sock-diag-discovered.tsv");
+
+        let curl_sid = sakamoto_control_ipc::subject_id("linux.app:curl");
+        fs::write(&disc_path, format!("{curl_sid:016x}\tlinux.app:curl\n")).unwrap();
+        let pairs = crate::app_catalog::read_discovered_subjects_file(&disc_path);
+        assert_eq!(pairs, vec![(curl_sid, "linux.app:curl".to_string())]);
+
+        let mut db = ObservationStore::open(&store_path).expect("open store");
+        db.register_subjects(pairs);
+        db.consume(
+            &[FlowRecord {
+                generation: 1,
+                slot: 1,
+                incarnation: 1,
+                sequence: 1,
+                uid: 1000,
+                subject_id: curl_sid,
+                activity_utc_us: 1_700_000_000_000_000,
+                first_seen: 1,
+                last_seen: 1,
+                packets: [2, 2],
+                bytes: [128, 256],
+                ended: true,
+                ..Default::default()
+            }],
+            1_700_000_000_000_000,
+        )
+        .expect("consume flow");
+        db.flush().expect("flush");
+
+        let page = db.query_activity_page(
+            &sakamoto_product_core_lib::observation::activity::ActivityPageParams {
+                limit: 10,
+                ..Default::default()
+            },
+            "test",
+        );
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].subject, "linux.app:curl");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -47,9 +47,34 @@ final class RootNfqueueFirewallController {
     private static final String TAG = "SakamotoRootFirewall";
     static final int ROOT_COMMAND_UNAVAILABLE = -125;
 
+    interface RootCommandRunner {
+        boolean isRootAvailable();
+        int runStatus(String command, long timeoutSeconds);
+        String runOutput(String command, long timeoutSeconds);
+    }
+
+    private static final RootCommandRunner DEFAULT_RUNNER = new RootCommandRunner() {
+        @Override
+        public boolean isRootAvailable() {
+            return rootCommandAvailable();
+        }
+
+        @Override
+        public int runStatus(String command, long timeoutSeconds) {
+            return runRootCommandStatus(command, timeoutSeconds);
+        }
+
+        @Override
+        public String runOutput(String command, long timeoutSeconds) {
+            return runRootCommandOutput(command, timeoutSeconds);
+        }
+    };
+
     private final int uid;
     private final Consumer<String> log;
-    private final boolean enableForwardHook;
+    private final RootCommandRunner runner;
+    private volatile boolean forwardProtectionEnabled;
+    private volatile boolean hooksInstalled;
     private final Object ctFastpathLock = new Object();
     private volatile boolean ctFastpathRequested = true;
     private volatile CtFastpathSlot activeCtFastpathSlot =
@@ -91,13 +116,31 @@ final class RootNfqueueFirewallController {
     }
 
     RootNfqueueFirewallController(int uid, Consumer<String> log) {
-        this(uid, log, false);
+        this(uid, log, false, DEFAULT_RUNNER);
     }
 
     RootNfqueueFirewallController(int uid, Consumer<String> log, boolean enableForwardHook) {
+        this(uid, log, enableForwardHook, DEFAULT_RUNNER);
+    }
+
+    RootNfqueueFirewallController(int uid, Consumer<String> log, boolean enableForwardHook,
+            RootCommandRunner runner) {
         this.uid = uid;
         this.log = log;
-        this.enableForwardHook = enableForwardHook;
+        this.forwardProtectionEnabled = enableForwardHook;
+        this.runner = runner == null ? DEFAULT_RUNNER : runner;
+    }
+
+    boolean isForwardProtectionEnabled() {
+        return forwardProtectionEnabled;
+    }
+
+    boolean isHooksInstalled() {
+        return hooksInstalled;
+    }
+
+    void setForwardProtectionEnabled(boolean enabled) {
+        this.forwardProtectionEnabled = enabled;
     }
 
     void setCtFastpathRequested(boolean enabled) {
@@ -110,19 +153,25 @@ final class RootNfqueueFirewallController {
 
     /** The caller must establish that cross-generation cleanup is authorized. */
     boolean productRootNfqueueResidueClean() {
-        if (!rootCommandAvailable()) {
-            log.accept("product_root_nfqueue_cleanup=root_authorization_required");
-            return false;
+        synchronized (ctFastpathLock) {
+            if (!runner.isRootAvailable()) {
+                log.accept("product_root_nfqueue_cleanup=root_authorization_required");
+                return false;
+            }
+            boolean clean = runner.runStatus(cleanupRules(), 5L) == 0;
+            if (clean) {
+                hooksInstalled = false;
+            }
+            log.accept("product_root_nfqueue_cleanup=" + (clean ? "clean" : "failed"));
+            return clean;
         }
-        boolean clean = runRootCommandStatus(cleanupRules(), 5L) == 0;
-        log.accept("product_root_nfqueue_cleanup=" + (clean ? "clean" : "failed"));
-        return clean;
     }
 
     private static String cleanupRules() {
         StringBuilder command = new StringBuilder("set +e; " + REQUIRE_ROOT);
         for (String tool : new String[] {"iptables", "ip6tables"}) {
             command.append(productRootDnsTcpCleanup(tool))
+                    .append(removeJumpOnly(tool, "filter", "FORWARD", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
                     .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
                     .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
                     .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
@@ -164,12 +213,141 @@ final class RootNfqueueFirewallController {
                 + "case $? in 1) ;; *) failed=1;; esac; else failed=1; fi; ";
     }
 
+    private static String removeJumpOnly(String tool, String table, String hook, String chain) {
+        String tableCommand = tool + " -w -t " + table + " ";
+        return "while " + tableCommand + "-D " + hook + " -j " + chain
+                + " >/dev/null 2>&1; do :; done; ";
+    }
+
     private static String removeChain(String tool, String table, String hook, String chain) {
         String tableCommand = tool + " -w -t " + table + " ";
         return "while " + tableCommand + "-D " + hook + " -j " + chain
                 + " >/dev/null 2>&1; do :; done; "
-                + tableCommand + "-F " + chain + " >/dev/null 2>&1; "
-                + tableCommand + "-X " + chain + " >/dev/null 2>&1; ";
+                + tableCommand + "-F " + chain + " >/dev/null 2>&1 || true; "
+                + tableCommand + "-X " + chain + " >/dev/null 2>&1 || true; ";
+    }
+
+    private static String productRootForwardRemoveCommands(String tool) {
+        return removeChain(tool, "mangle", "FORWARD", PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN)
+                + removeJumpOnly(tool, "filter", "FORWARD", PRODUCT_ROOT_REJECT_LATCH_CHAIN);
+    }
+
+    /**
+     * Installs filter FORWARD -> SAKAMOTO_PRODUCT_REJECT jump. Uses explicit `&&`
+     * chaining (never relies on `set -e` alone, which POSIX disables inside `if`).
+     */
+    private static String productRootForwardFilterRejectJump(String tool) {
+        String filter = tool + " -w -t filter ";
+        return "{ " + removeJumpOnly(tool, "filter", "FORWARD", PRODUCT_ROOT_REJECT_LATCH_CHAIN)
+                + filter + "-L " + PRODUCT_ROOT_REJECT_LATCH_CHAIN + " >/dev/null 2>&1 && "
+                + filter + "-I FORWARD 1 -j " + PRODUCT_ROOT_REJECT_LATCH_CHAIN + " && "
+                + filter + "-C FORWARD -j " + PRODUCT_ROOT_REJECT_LATCH_CHAIN + "; }";
+    }
+
+    /**
+     * Live online toggle of opt-in hotspot/gateway `FORWARD` NFQUEUE hooks
+     * (default OFF). When hooks are not yet installed, only updates the
+     * persisted desired flag for the next {@link #installProductRootNfqueueHook}.
+     * When hooks are installed, idempotently short-circuits if already matching
+     * verified rules, otherwise updates `forwardProtectionEnabled` ONLY after
+     * the dual-stack shell command succeeds (with IPv4 rollback if IPv6 fails).
+     */
+    boolean applyProductRootForwardProtection(boolean enabled) {
+        synchronized (ctFastpathLock) {
+            if (!hooksInstalled) {
+                this.forwardProtectionEnabled = enabled;
+                log.accept("product_root_forward_protection=deferred enabled=" + enabled);
+                return true;
+            }
+            if (!runner.isRootAvailable()) {
+                log.accept("product_root_forward_protection=root_authorization_required");
+                return false;
+            }
+            if (this.forwardProtectionEnabled == enabled
+                    && runner.runStatus(buildVerifyInstalledRulesCommand(enabled), 5L) == 0) {
+                log.accept("product_root_forward_protection=already_synced enabled=" + enabled);
+                return true;
+            }
+            String command = buildForwardToggleCommand(enabled);
+            boolean ok = runner.runStatus(command, 5L) == 0;
+            if (ok) {
+                this.forwardProtectionEnabled = enabled;
+            }
+            log.accept("product_root_forward_protection=" + (ok ? "ok" : "failed")
+                    + " enabled=" + enabled);
+            return ok;
+        }
+    }
+
+    static String buildForwardToggleCommand(boolean enabled) {
+        if (enabled) {
+            String v4Install = productRootForwardHook("iptables", "176:177")
+                    + " && " + productRootForwardFilterRejectJump("iptables");
+            String v6Install = productRootForwardHook("ip6tables", "178:179")
+                    + " && " + productRootForwardFilterRejectJump("ip6tables");
+            String v4Rollback = productRootForwardRemoveCommands("iptables");
+            String v6Rollback = productRootForwardRemoveCommands("ip6tables");
+            return "set -e; " + REQUIRE_ROOT
+                    + "if ! ( " + v4Install + " ); then "
+                    + "set +e; " + v4Rollback + "exit 1; fi; "
+                    + "if ! ( " + v6Install + " ); then "
+                    + "set +e; " + v6Rollback + v4Rollback + "exit 1; fi";
+        }
+        StringBuilder cmd = new StringBuilder("set +e; " + REQUIRE_ROOT);
+        cmd.append(productRootForwardRemoveCommands("iptables"))
+                .append(productRootForwardRemoveCommands("ip6tables"))
+                .append("failed=0; ")
+                .append(verifyAbsent("iptables -w -t mangle -S",
+                        chainPattern(PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN)))
+                .append(verifyAbsent("ip6tables -w -t mangle -S",
+                        chainPattern(PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN)))
+                .append(verifyAbsent("iptables -w -t filter -S FORWARD",
+                        chainPattern(PRODUCT_ROOT_REJECT_LATCH_CHAIN)))
+                .append(verifyAbsent("ip6tables -w -t filter -S FORWARD",
+                        chainPattern(PRODUCT_ROOT_REJECT_LATCH_CHAIN)))
+                .append("exit \"$failed\"");
+        return cmd.toString();
+    }
+
+    /**
+     * Health inspection verifying that installed mangle + filter hooks match the
+     * current `forwardProtectionEnabled` expectation (INPUT + OUTPUT always present;
+     * mangle FORWARD + filter FORWARD reject jump present iff enabled, absent iff disabled).
+     */
+    boolean verifyInstalledRules() {
+        synchronized (ctFastpathLock) {
+            if (!hooksInstalled || !runner.isRootAvailable()) {
+                return false;
+            }
+            return runner.runStatus(
+                    buildVerifyInstalledRulesCommand(forwardProtectionEnabled), 5L) == 0;
+        }
+    }
+
+    static String buildVerifyInstalledRulesCommand(boolean expectForward) {
+        StringBuilder cmd = new StringBuilder("set +e; " + REQUIRE_ROOT + "failed=0; ");
+        for (String tool : new String[] {"iptables", "ip6tables"}) {
+            String mangle = tool + " -w -t mangle ";
+            String filter = tool + " -w -t filter ";
+            cmd.append(mangle).append("-C INPUT -j ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN)
+                    .append(" >/dev/null 2>&1 || failed=1; ");
+            cmd.append(mangle).append("-C OUTPUT -j ").append(PRODUCT_ROOT_NFQUEUE_CHAIN)
+                    .append(" >/dev/null 2>&1 || failed=1; ");
+            if (expectForward) {
+                cmd.append(mangle).append("-C FORWARD -j ")
+                        .append(PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN)
+                        .append(" >/dev/null 2>&1 || failed=1; ");
+                cmd.append(filter).append("-C FORWARD -j ")
+                        .append(PRODUCT_ROOT_REJECT_LATCH_CHAIN)
+                        .append(" >/dev/null 2>&1 || failed=1; ");
+            } else {
+                cmd.append(verifyAbsent(tool + " -w -t mangle -S",
+                        chainPattern(PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN)));
+                cmd.append(verifyAbsent(tool + " -w -t filter -S FORWARD",
+                        chainPattern(PRODUCT_ROOT_REJECT_LATCH_CHAIN)));
+            }
+        }
+        return cmd.append("exit \"$failed\"").toString();
     }
 
     enum InstallResult {
@@ -177,55 +355,84 @@ final class RootNfqueueFirewallController {
     }
 
     InstallResult installProductRootNfqueueHook(int ownerCount, long generation) {
-        if (!rootCommandAvailable()) {
-            return InstallResult.AUTHORIZATION_REQUIRED;
-        }
-        String ownerUid = Integer.toString(uid);
-        String command = "set -e; " + REQUIRE_ROOT
-                + productRootFamilyHooks("iptables", PRODUCT_ROOT_NFQUEUE_CHAIN,
-                        PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "176:177", ownerCount)
-                + productRootFamilyHooks("ip6tables", PRODUCT_ROOT_NFQUEUE_CHAIN,
-                        PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "178:179", ownerCount);
-        if (enableForwardHook) {
-            command += productRootForwardHook("iptables", "176:177")
-                    + productRootForwardHook("ip6tables", "178:179");
-        }
-        for (int attempt = 1; attempt <= PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS;
-                attempt++) {
-            long began = SystemClock.elapsedRealtime();
-            int hookResult = runRootCommandStatus(command, 5L);
-            log.accept("product_root_nfqueue_hook_result attempt=" + attempt + " code=" + hookResult
-                    + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
-            if (hookResult == 0) {
-                if (!installRejectAndCtFastpathLatch()) {
-                    log.accept("product_root_nfqueue_hook_install=latch_failed attempt=" + attempt);
-                    if (!rootCommandAvailable()) return InstallResult.AUTHORIZATION_REQUIRED;
+        synchronized (ctFastpathLock) {
+            if (!runner.isRootAvailable()) {
+                return InstallResult.AUTHORIZATION_REQUIRED;
+            }
+            boolean wantForward = this.forwardProtectionEnabled;
+            String ownerUid = Integer.toString(uid);
+            StringBuilder commandBuilder = new StringBuilder("set -e; " + REQUIRE_ROOT)
+                    .append(productRootFamilyHooks("iptables", PRODUCT_ROOT_NFQUEUE_CHAIN,
+                            PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "176:177", ownerCount))
+                    .append(productRootFamilyHooks("ip6tables", PRODUCT_ROOT_NFQUEUE_CHAIN,
+                            PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "178:179", ownerCount));
+            if (wantForward) {
+                commandBuilder.append(productRootForwardHook("iptables", "176:177")).append("; ")
+                        .append(productRootForwardHook("ip6tables", "178:179")).append("; ");
+            } else {
+                // Actively clear any stale FORWARD hook residue when disabled.
+                commandBuilder.append(productRootForwardRemoveCommands("iptables"))
+                        .append(productRootForwardRemoveCommands("ip6tables"));
+            }
+            String command = commandBuilder.toString();
+            for (int attempt = 1; attempt <= PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS;
+                    attempt++) {
+                long began = SystemClock.elapsedRealtime();
+                int hookResult = runner.runStatus(command, 5L);
+                log.accept("product_root_nfqueue_hook_result attempt=" + attempt + " code="
+                        + hookResult + " forward=" + wantForward
+                        + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
+                if (hookResult == 0) {
+                    if (!installRejectAndCtFastpathLatchLocked()) {
+                        log.accept("product_root_nfqueue_hook_install=latch_failed attempt="
+                                + attempt);
+                        if (!runner.isRootAvailable()) {
+                            return InstallResult.AUTHORIZATION_REQUIRED;
+                        }
+                        if (!productRootNfqueueResidueClean()) {
+                            return runner.isRootAvailable()
+                                    ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
+                        }
+                        continue;
+                    }
+                    if (wantForward) {
+                        String fwdRejectCmd = "set -e; " + REQUIRE_ROOT
+                                + productRootForwardFilterRejectJump("iptables") + " && "
+                                + productRootForwardFilterRejectJump("ip6tables");
+                        if (runner.runStatus(fwdRejectCmd, 5L) != 0) {
+                            log.accept("product_root_nfqueue_hook_install=forward_reject_failed attempt="
+                                    + attempt);
+                            if (!productRootNfqueueResidueClean()) {
+                                return runner.isRootAvailable()
+                                        ? InstallResult.FAILED
+                                        : InstallResult.AUTHORIZATION_REQUIRED;
+                            }
+                            continue;
+                        }
+                    }
+                    hooksInstalled = true;
+                    log.accept("product_root_nfqueue_hook_install=installed generation="
+                            + generation + " forward=" + wantForward + " attempt=" + attempt);
+                    return InstallResult.INSTALLED;
+                }
+                log.accept("product_root_nfqueue_hook_install=failed attempt=" + attempt);
+                if (!runner.isRootAvailable()) return InstallResult.AUTHORIZATION_REQUIRED;
+                if (attempt < PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS) {
                     if (!productRootNfqueueResidueClean()) {
-                        return rootCommandAvailable()
+                        return runner.isRootAvailable()
                                 ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
                     }
-                    continue;
-                }
-                log.accept("product_root_nfqueue_hook_install=installed generation=" + generation
-                        + " attempt=" + attempt);
-                return InstallResult.INSTALLED;
-            }
-            log.accept("product_root_nfqueue_hook_install=failed attempt=" + attempt);
-            if (!rootCommandAvailable()) return InstallResult.AUTHORIZATION_REQUIRED;
-            if (attempt < PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS) {
-                if (!productRootNfqueueResidueClean()) {
-                    return rootCommandAvailable() ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
-                }
-                try {
-                    Thread.sleep(PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS * attempt);
-                } catch (InterruptedException error) {
-                    Thread.currentThread().interrupt();
-                    return InstallResult.FAILED;
+                    try {
+                        Thread.sleep(PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS * attempt);
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        return InstallResult.FAILED;
+                    }
                 }
             }
+            log.accept("product_root_nfqueue_hook_install=failed");
+            return InstallResult.FAILED;
         }
-        log.accept("product_root_nfqueue_hook_install=failed");
-        return InstallResult.FAILED;
     }
 
     /**
@@ -237,68 +444,66 @@ final class RootNfqueueFirewallController {
      * slot starts at epoch 0 (no CT RETURN rule); the control server arms epoch 1 only after
      * clearing stale conntrack slot bits and syncing VPP.
      */
-    private boolean installRejectAndCtFastpathLatch() {
-        synchronized (ctFastpathLock) {
-            if (runRootCommandStatus(productRootLatchChainInstallCommands(), 5L) != 0) {
-                log.accept("product_root_latch_chains=failed");
-                return false;
-            }
-            CtFastpathSlot selected;
-            if (!ctFastpathRequested) {
-                selected = CtFastpathSlot.disabled(0, 0, "disabled_by_config");
-            } else {
-                String scanCmd = "set +e; " + REQUIRE_ROOT
-                        + "rc=0; "
-                        + "for t in raw mangle nat filter; do "
-                        + "iptables -w -t \"$t\" -S 2>/dev/null || rc=1; "
-                        + "done; "
-                        + "for t in raw mangle filter; do "
-                        + "ip6tables -w -t \"$t\" -S 2>/dev/null || rc=1; "
-                        + "done; "
-                        + "nat6_err=$(ip6tables -w -t nat -S 2>&1); nat6_rc=$?; "
-                        + "if [ $nat6_rc -eq 0 ]; then printf '%s\\n' \"$nat6_err\"; "
-                        + "else case \"$nat6_err\" in *'does not exist'*|*'can'\"'\"'t initialize'*|*'Table does not exist'*) ;; *) rc=1 ;; esac; fi; "
-                        + "exit $rc";
-                String iptRules = runRootCommandOutput(scanCmd, 5L);
-                String nftRules = runRootCommandOutput(
-                        "set +e; " + REQUIRE_ROOT
-                                + "if command -v nft >/dev/null 2>&1; then nft list ruleset 2>/dev/null; else exit 0; fi",
-                        3L);
-                if (iptRules == null || nftRules == null) {
-                    selected = CtFastpathSlot.disabled(0, 0, "external_rule_scan_failed");
-                } else {
-                    int[] iptMasks = parseExternalIptablesMasks(iptRules);
-                    int[] nftMasks = parseExternalNftMasks(nftRules);
-                    selected = selectAndroidCtFastpathSlot(
-                            iptMasks[0] | nftMasks[0], iptMasks[1] | nftMasks[1]);
-                }
-            }
-
-            if (selected.enabled) {
-                if (applyEpochCommandsLocked(selected.slotMask, selected.shift, selected.epoch)) {
-                    activeCtFastpathSlot = selected;
-                    log.accept(String.format(
-                            "product_root_ct_fastpath_slot=enabled slot_mask=0x%08x shift=%d width=%d epoch=%d max_epoch=%d ext_ct=0x%08x ext_skb=0x%08x",
-                            selected.slotMask, selected.shift, selected.width,
-                            selected.epoch, selected.maxEpoch,
-                            selected.externalCtMask, selected.externalSkbMask));
-                    return true;
-                }
-                selected = CtFastpathSlot.disabled(
-                        selected.externalCtMask, selected.externalSkbMask,
-                        "kernel_ct_mark_unsupported");
-            }
-
-            // Fail-closed: ct-fastpath disabled, but filter latch MUST still host REJECT +
-            // defensive 0x10000000 clear so local REJECT works even when ct-fastpath degrades.
-            boolean latchOk = applyEpochCommandsLocked(0, 0, 0);
-            activeCtFastpathSlot = selected;
-            log.accept(String.format(
-                    "product_root_ct_fastpath_slot=disabled reason=%s ext_ct=0x%08x ext_skb=0x%08x latch=%s",
-                    selected.degradedReason, selected.externalCtMask, selected.externalSkbMask,
-                    latchOk ? "ok" : "failed"));
-            return latchOk;
+    private boolean installRejectAndCtFastpathLatchLocked() {
+        if (runner.runStatus(productRootLatchChainInstallCommands(), 5L) != 0) {
+            log.accept("product_root_latch_chains=failed");
+            return false;
         }
+        CtFastpathSlot selected;
+        if (!ctFastpathRequested) {
+            selected = CtFastpathSlot.disabled(0, 0, "disabled_by_config");
+        } else {
+            String scanCmd = "set +e; " + REQUIRE_ROOT
+                    + "rc=0; "
+                    + "for t in raw mangle nat filter; do "
+                    + "iptables -w -t \"$t\" -S 2>/dev/null || rc=1; "
+                    + "done; "
+                    + "for t in raw mangle filter; do "
+                    + "ip6tables -w -t \"$t\" -S 2>/dev/null || rc=1; "
+                    + "done; "
+                    + "nat6_err=$(ip6tables -w -t nat -S 2>&1); nat6_rc=$?; "
+                    + "if [ $nat6_rc -eq 0 ]; then printf '%s\\n' \"$nat6_err\"; "
+                    + "else case \"$nat6_err\" in *'does not exist'*|*'can'\"'\"'t initialize'*|*'Table does not exist'*) ;; *) rc=1 ;; esac; fi; "
+                    + "exit $rc";
+            String iptRules = runner.runOutput(scanCmd, 5L);
+            String nftRules = runner.runOutput(
+                    "set +e; " + REQUIRE_ROOT
+                            + "if command -v nft >/dev/null 2>&1; then nft list ruleset 2>/dev/null; else exit 0; fi",
+                    3L);
+            if (iptRules == null || nftRules == null) {
+                selected = CtFastpathSlot.disabled(0, 0, "external_rule_scan_failed");
+            } else {
+                int[] iptMasks = parseExternalIptablesMasks(iptRules);
+                int[] nftMasks = parseExternalNftMasks(nftRules);
+                selected = selectAndroidCtFastpathSlot(
+                        iptMasks[0] | nftMasks[0], iptMasks[1] | nftMasks[1]);
+            }
+        }
+
+        if (selected.enabled) {
+            if (applyEpochCommandsLocked(selected.slotMask, selected.shift, selected.epoch)) {
+                activeCtFastpathSlot = selected;
+                log.accept(String.format(
+                        "product_root_ct_fastpath_slot=enabled slot_mask=0x%08x shift=%d width=%d epoch=%d max_epoch=%d ext_ct=0x%08x ext_skb=0x%08x",
+                        selected.slotMask, selected.shift, selected.width,
+                        selected.epoch, selected.maxEpoch,
+                        selected.externalCtMask, selected.externalSkbMask));
+                return true;
+            }
+            selected = CtFastpathSlot.disabled(
+                    selected.externalCtMask, selected.externalSkbMask,
+                    "kernel_ct_mark_unsupported");
+        }
+
+        // Fail-closed: ct-fastpath disabled, but filter latch MUST still host REJECT +
+        // defensive 0x10000000 clear so local REJECT works even when ct-fastpath degrades.
+        boolean latchOk = applyEpochCommandsLocked(0, 0, 0);
+        activeCtFastpathSlot = selected;
+        log.accept(String.format(
+                "product_root_ct_fastpath_slot=disabled reason=%s ext_ct=0x%08x ext_skb=0x%08x latch=%s",
+                selected.degradedReason, selected.externalCtMask, selected.externalSkbMask,
+                latchOk ? "ok" : "failed"));
+        return latchOk;
     }
 
     /**
@@ -316,7 +521,7 @@ final class RootNfqueueFirewallController {
                         + " enabled=" + slot.enabled + " max_epoch=" + slot.maxEpoch);
                 return false;
             }
-            if (!rootCommandAvailable()) {
+            if (!runner.isRootAvailable()) {
                 log.accept("product_root_ct_fastpath_epoch=root_authorization_required");
                 return false;
             }
@@ -338,18 +543,18 @@ final class RootNfqueueFirewallController {
                 + productRootCtFastpathEpochCommands("ip6tables", slotMask, shift, epoch);
         if (epoch <= 0) {
             // Best-effort full dual-stack revoke: never let an IPv4 failure skip IPv6 revoke.
-            boolean v4Ok = runRootCommandStatus(v4Cmd, 5L) == 0;
-            boolean v6Ok = runRootCommandStatus(v6Cmd, 5L) == 0;
+            boolean v4Ok = runner.runStatus(v4Cmd, 5L) == 0;
+            boolean v6Ok = runner.runStatus(v6Cmd, 5L) == 0;
             return v4Ok && v6Ok;
         }
-        if (runRootCommandStatus(v4Cmd, 5L) != 0) {
+        if (runner.runStatus(v4Cmd, 5L) != 0) {
             return false;
         }
-        if (runRootCommandStatus(v6Cmd, 5L) != 0) {
+        if (runner.runStatus(v6Cmd, 5L) != 0) {
             // Roll back IPv4 so half-armed fastpath rules cannot remain active.
             String v4Rollback = "set -e; " + REQUIRE_ROOT
                     + productRootCtFastpathEpochCommands("iptables", slotMask, shift, 0);
-            runRootCommandStatus(v4Rollback, 5L);
+            runner.runStatus(v4Rollback, 5L);
             return false;
         }
         return true;
@@ -860,20 +1065,36 @@ final class RootNfqueueFirewallController {
         return commands.toString();
     }
 
-    /** Transit shares the family queues, without local owner or DNS redirect rules. */
+    /**
+     * Opt-in transit `FORWARD` chain shares the family NFQUEUE lanes, exempts
+     * loopback & REJECT-marked packets, and intentionally installs no
+     * `ct-fastpath` bypass rules (ADR-0012 V3). Uses explicit `&&` chaining
+     * after cleanup so failures abort even inside a POSIX `if` condition.
+     */
     private static String productRootForwardHook(String tool, String range) {
         String chain = PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN;
         String table = tool + " -w -t mangle ";
         String echo = "ip6tables".equals(tool) ? "ipv6-icmp --icmpv6-type " : "icmp --icmp-type ";
-        StringBuilder commands = new StringBuilder(table).append("-N ").append(chain).append("; ");
+        StringBuilder commands = new StringBuilder("{ ")
+                .append(removeChain(tool, "mangle", "FORWARD", chain))
+                .append(table).append("-N ").append(chain);
+        for (String exempt : new String[] {
+                " -i lo -j RETURN",
+                " -o lo -j RETURN",
+                " -m mark --mark " + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT"
+        }) {
+            commands.append(" && ").append(table).append("-A ").append(chain).append(exempt)
+                    .append(" && ").append(table).append("-C ").append(chain).append(exempt);
+        }
         for (String match : new String[] {"udp", "tcp", echo + "echo-request", echo + "echo-reply"}) {
             String rule = chain + " -p " + match + " -j NFQUEUE --queue-balance "
-                    + range + " --queue-bypass; ";
-            commands.append(table).append("-A ").append(rule)
-                    .append(table).append("-C ").append(rule);
+                    + range + " --queue-bypass";
+            commands.append(" && ").append(table).append("-A ").append(rule)
+                    .append(" && ").append(table).append("-C ").append(rule);
         }
-        return commands.append(table).append("-I FORWARD -j ").append(chain).append("; ")
-                .append(table).append("-C FORWARD -j ").append(chain).append("; ").toString();
+        return commands.append(" && ").append(table).append("-I FORWARD 1 -j ").append(chain)
+                .append(" && ").append(table).append("-C FORWARD -j ").append(chain)
+                .append("; }").toString();
     }
 
     /** Each family's TCP/UDP/Echo INPUT and OUTPUT share Q2. Kernel queue
