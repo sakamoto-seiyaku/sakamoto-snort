@@ -42,6 +42,14 @@ function(product_register_batch_fixtures)
   get_filename_component(host "${scripts}/../.." ABSOLUTE)
   set(out "${CMAKE_CURRENT_BINARY_DIR}/generated/batch")
   set(graph_header "${PRODUCT_VPP_DIR}/product_packet_graph.h")
+  set(graph_all
+    "${PRODUCT_VPP_DIR}/product_packet_graph_internal.h"
+    ${PRODUCT_PACKET_GRAPH_SOURCE}
+    "${PRODUCT_VPP_DIR}/graph/product_graph_lifecycle.c"
+    "${PRODUCT_VPP_DIR}/flow/product_flow_evaluate.c"
+    "${PRODUCT_VPP_DIR}/flow/product_flow_scope.c"
+    "${PRODUCT_VPP_DIR}/dns/product_dns_datapath.c"
+    "${PRODUCT_VPP_DIR}/diagnostics/product_graph_status.c")
   set(mark "${host}/product_root_dns_mark_fixture.py"
            "${PRODUCT_ROOT}/adapters/root/product_root_dns_tcp_mark.h")
   set(root ${PRODUCT_ROOT_NFQUEUE_SOURCE} ${mark})
@@ -71,7 +79,7 @@ function(product_register_batch_fixtures)
   endif()
   get_filename_component(native "${native}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
   product_batch_generate(external_batch INPUT "${native}"
-    DEPENDS ${PRODUCT_PACKET_GRAPH_SOURCE} "${graph_header}" "${PRODUCT_VPP_DIR}/pinned-vpp-revision.txt")
+    DEPENDS ${graph_all} "${graph_header}" "${PRODUCT_VPP_DIR}/pinned-vpp-revision.txt")
   add_library(sakamoto-external-batch-env OBJECT ${topology_env})
   target_compile_definitions(sakamoto-external-batch-env PRIVATE getenv=topology_getenv)
   target_compile_options(sakamoto-external-batch-env PRIVATE -std=gnu11 -Wall -Wextra -Werror -UNDEBUG)
@@ -85,7 +93,7 @@ function(product_register_batch_fixtures)
 
   # P10 off has neither verdict macro. P11 default enables verdict batching
   # but leaves the mode selection to the production preprocessor block.
-  product_batch_generate(packet_batch DEPENDS ${PRODUCT_PACKET_GRAPH_SOURCE}
+  product_batch_generate(packet_batch DEPENDS ${graph_all}
     "${PRODUCT_VPP_DIR}/graph/product_packet_batch_admit.inc"
     "${PRODUCT_VPP_DIR}/graph/product_packet_batch_completion.inc" ${PRODUCT_PACKET_SOURCE}
     ${tun} "${PRODUCT_ROOT}/adapters/vpn/product_vpn_tun_adapter.h")
@@ -114,7 +122,7 @@ function(product_register_batch_fixtures)
   product_batch_generate(root_defaults_startup DEPENDS ${root} "${scripts}/root_io.py")
   product_batch_fixture(root-defaults-startup-as gnu11 root_defaults_startup
     COMPILE_OPTIONS ${asan} -Wno-unused-parameter LINK_OPTIONS ${asan_link})
-  product_batch_generate(root_defaults_graph DEPENDS ${PRODUCT_PACKET_GRAPH_SOURCE}
+  product_batch_generate(root_defaults_graph DEPENDS ${graph_all}
     "${PRODUCT_ROOT}/adapters/root/product_root_defaults.h")
   product_batch_fixture(root-defaults-graph c11 root_defaults_graph ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES})
 
@@ -148,11 +156,11 @@ function(product_register_batch_fixtures)
   product_batch_generate(vpn_capture DEPENDS ${tun}
     "${PRODUCT_ROOT}/adapters/vpn/product_vpn_tun_adapter.h"
     "${PRODUCT_ROOT}/adapters/vpn/product_vpn_flow_stack.c"
-    "${graph_header}" ${PRODUCT_PACKET_GRAPH_SOURCE})
+    "${graph_header}" ${graph_all})
   product_batch_generate(vpn_return DEPENDS ${tun}
     "${PRODUCT_ROOT}/adapters/vpn/product_vpn_tun_adapter.h"
     "${PRODUCT_ROOT}/bridge/product_dns_bridge.h"
-    "${graph_header}" ${PRODUCT_PACKET_GRAPH_SOURCE})
+    "${graph_header}" ${graph_all})
   foreach(tcp IN ITEMS 0 1)
     product_batch_fixture(vpn-capture-${tcp} gnu11 vpn_capture
       ${topology_env} ${PRODUCT_TOPOLOGY_SOURCES} "${PRODUCT_VPP_DIR}/product_linux_tun_vnet.c"

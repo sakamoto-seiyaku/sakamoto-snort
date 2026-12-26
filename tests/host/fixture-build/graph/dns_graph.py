@@ -7,10 +7,10 @@ wire bounds, context projection and snapshot fact handoff for both Adapters.
 """
 from pathlib import Path
 import sys
-from common import ROOT, write
+from common import ROOT, read_packet_graph_sources, write
 import re
 
-SOURCE = (ROOT / 'src/product/vpp/product_packet_graph.c').read_text()
+SOURCE = read_packet_graph_sources(ROOT)
 ADAPTER_HEADER = (ROOT / 'src/product/bridge/product_dns_bridge.h').read_text()
 
 

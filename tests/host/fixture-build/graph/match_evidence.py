@@ -2,13 +2,17 @@
 import argparse
 from pathlib import Path
 import re
-from common import ROOT, write
+from common import ROOT, read_packet_graph_sources, write
 
 parser = argparse.ArgumentParser()
 parser.add_argument("directory", type=Path)
 parser.add_argument("--source", type=Path, required=True)
 args = parser.parse_args()
-source = args.source.read_text()
+default_graph = (ROOT / "src/product/vpp/product_packet_graph.c").resolve()
+if args.source.resolve() == default_graph:
+    source = read_packet_graph_sources(ROOT)
+else:
+    source = args.source.read_text()
 marker = "#define PRODUCT_PACKET_GRAPH_L4_EVIDENCE_FNV_OFFSET"
 legacy = marker in source
 
@@ -35,9 +39,13 @@ def function(name):
 if "product_skimg2_access_to_policy_action" in source:
     end = source.index("static inline u8\nproduct_skimg2_access_to_policy_action")
 elif "product_packet_graph_skimg2_evaluate" in source:
-    end = source.index("static product_l4_policy_status_t\nproduct_packet_graph_skimg2_evaluate")
+    m_end = re.search(r"(?m)^(?:static )?product_l4_policy_status_t\nproduct_packet_graph_skimg2_evaluate", source)
+    assert m_end
+    end = m_end.start()
 else:
-    end = source.index("static product_l4_policy_status_t\nproduct_packet_graph_l4_view_evaluate")
+    m_end = re.search(r"(?m)^(?:static )?product_l4_policy_status_t\nproduct_packet_graph_l4_view_evaluate", source)
+    assert m_end
+    end = m_end.start()
 if legacy:
     functions = "".join(function(n) for n in (
         "product_packet_graph_l4_direction_from_platform",

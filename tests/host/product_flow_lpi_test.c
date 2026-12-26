@@ -231,7 +231,12 @@ static void quic_header_failures (void)
     assert (product_flow_entry_identify(pool,observation.slot,13,observation.entry->incarnation,
                                       &facts,initial,length)==0);
     assert (product_flow_lpi(observation.entry)->available==(scenario<2));
-    assert (product_flow_lpi(observation.entry)->protocols==(scenario<2?product_protocol_bit(1004):0));
+    uint64_t expected_quic = scenario == 0
+      ? product_protocol_bit (1004)
+      : scenario == 1
+        ? (product_protocol_bit (1004) | PRODUCT_PROTOCOL_FLAG_QUIC_V2_SEEN)
+        : 0;
+    assert (product_flow_lpi(observation.entry)->protocols==expected_quic);
     product_flow_runtime_destroy(pool);
   }
 }

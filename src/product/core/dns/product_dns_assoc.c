@@ -1,43 +1,84 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-#include "product_dns_assoc.h"
+#include "product_dns_assoc_internal.h"
 #include "../memory/product_vmem.h"
 #include "../recognition/product_text.h"
 #include <string.h>
 
-typedef struct {
-  char name[256];
-  uint8_t address[16], family, via_cname;
-  uint64_t expires, refreshed;
-  product_dns_assoc_source_t source;
-  uint8_t used;
-} assoc_entry_t;
-
-_Static_assert (PRODUCT_DNS_ASSOC_ENTRIES % 64U == 0,
-                "PRODUCT_DNS_ASSOC_ENTRIES must be a multiple of 64");
-
-struct product_dns_assoc {
-  assoc_entry_t entries[PRODUCT_DNS_ASSOC_ENTRIES];
-  uint64_t used_bitmap[PRODUCT_DNS_ASSOC_ENTRIES / 64U];
-  uint64_t min_expires;
-  uint8_t min_expires_valid;
-  product_dns_assoc_stats_t stats;
-};
-
-static inline void assoc_mark_used (product_dns_assoc_t *table, unsigned i, uint64_t expires)
+static inline void assoc_cpu_relax (void)
 {
-  table->used_bitmap[i >> 6] |= UINT64_C (1) << (i & 63U);
-  if (!table->min_expires_valid || expires < table->min_expires)
-    {
-      table->min_expires = expires;
-      table->min_expires_valid = 1;
-    }
+#if defined(__aarch64__)
+  __asm__ __volatile__ ("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+  __asm__ __volatile__ ("pause" ::: "memory");
+#endif
 }
 
-static inline void assoc_mark_free (product_dns_assoc_t *table, unsigned i, uint64_t old_expires)
+static inline void assoc_slot_load (assoc_slot_t *dst, const assoc_slot_t *src)
 {
-  table->used_bitmap[i >> 6] &= ~(UINT64_C (1) << (i & 63U));
-  if (table->min_expires_valid && old_expires == table->min_expires)
-    table->min_expires_valid = 0;
+  const size_t nwords = sizeof (assoc_slot_t) / sizeof (uint64_t);
+  for (size_t i = 0; i < nwords; ++i)
+    dst->words[i] = __atomic_load_n (&src->words[i], __ATOMIC_RELAXED);
+}
+
+static inline void assoc_slot_store (assoc_slot_t *dst, const assoc_slot_t *src)
+{
+  const size_t nwords = sizeof (assoc_slot_t) / sizeof (uint64_t);
+  for (size_t i = 0; i < nwords; ++i)
+    __atomic_store_n (&dst->words[i], src->words[i], __ATOMIC_RELAXED);
+}
+
+static inline void assoc_slot_zero (assoc_slot_t *dst)
+{
+  const size_t nwords = sizeof (assoc_slot_t) / sizeof (uint64_t);
+  for (size_t i = 0; i < nwords; ++i)
+    __atomic_store_n (&dst->words[i], UINT64_C (0), __ATOMIC_RELAXED);
+}
+
+static inline void bucket_write_begin (assoc_bucket_t *b)
+{
+  while (__atomic_exchange_n (&b->write_lock, 1U, __ATOMIC_ACQUIRE) != 0U)
+    assoc_cpu_relax ();
+  uint32_t seq = __atomic_load_n (&b->seq, __ATOMIC_RELAXED);
+  __atomic_store_n (&b->seq, seq + 1U, __ATOMIC_RELEASE);
+  __atomic_thread_fence (__ATOMIC_ACQ_REL);
+}
+
+static inline void bucket_write_end (assoc_bucket_t *b)
+{
+  uint32_t seq = __atomic_load_n (&b->seq, __ATOMIC_RELAXED);
+  __atomic_store_n (&b->seq, seq + 1U, __ATOMIC_RELEASE);
+  __atomic_store_n (&b->write_lock, 0U, __ATOMIC_RELEASE);
+}
+
+static inline void stat_inc64 (uint64_t *p, uint64_t delta)
+{
+  __atomic_fetch_add (p, delta, __ATOMIC_RELAXED);
+}
+
+static inline void stat_count_inc (product_dns_assoc_t *table)
+{
+  uint32_t c = __atomic_add_fetch (&table->stats.count, 1U, __ATOMIC_RELEASE);
+  uint32_t hw = __atomic_load_n (&table->stats.high_water, __ATOMIC_RELAXED);
+  while (c > hw && !__atomic_compare_exchange_n (&table->stats.high_water, &hw, c,
+                                                 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    {}
+}
+
+static inline void stat_count_dec (product_dns_assoc_t *table)
+{
+  __atomic_sub_fetch (&table->stats.count, 1U, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t atomic_max_u64 (uint64_t *slot, uint64_t val)
+{
+  uint64_t cur = __atomic_load_n (slot, __ATOMIC_ACQUIRE);
+  while (val > cur)
+    {
+      if (__atomic_compare_exchange_n (slot, &cur, val, 1,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return val;
+    }
+  return cur;
 }
 
 size_t product_dns_assoc_bytes (void) { return sizeof (product_dns_assoc_t); }
@@ -46,36 +87,59 @@ product_dns_assoc_t *product_dns_assoc_open (void)
 {
   return (product_dns_assoc_t *) product_flow_vmem_alloc (sizeof (product_dns_assoc_t));
 }
+
 void product_dns_assoc_close (product_dns_assoc_t *table)
 {
   product_flow_vmem_free (table, sizeof (*table));
 }
+
 void product_dns_assoc_clear (product_dns_assoc_t *table)
 {
   if (!table) return;
-  if (table->stats.count || table->stats.admitted)
+  __atomic_store_n (&table->max_network_revision, UINT64_C (0), __ATOMIC_RELEASE);
+  __atomic_store_n (&table->max_route_revision, UINT64_C (0), __ATOMIC_RELEASE);
+  for (unsigned i = 0; i < PRODUCT_DNS_ASSOC_BUCKETS; ++i)
     {
-      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
+      assoc_bucket_t *b = &table->buckets[i];
+      bucket_write_begin (b);
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
         {
-          uint64_t mask = table->used_bitmap[w];
-          while (mask)
+          assoc_slot_t cur;
+          assoc_slot_load (&cur, &b->ways[w]);
+          if (cur.entry.used)
             {
-              unsigned bit = (unsigned) __builtin_ctzll (mask);
-              memset (&table->entries[(w << 6) + bit], 0, sizeof (table->entries[0]));
-              mask &= mask - 1;
+              assoc_slot_zero (&b->ways[w]);
+              stat_count_dec (table);
             }
-          table->used_bitmap[w] = 0;
         }
+      bucket_write_end (b);
     }
-  table->min_expires = 0;
-  table->min_expires_valid = 0;
-  table->stats.count = 0;
 }
 
 static unsigned u16 (const uint8_t *p) { return ((unsigned) p[0] << 8) | p[1]; }
 
-static int same_view (const product_dns_assoc_source_t *s, uint64_t network, uint64_t route)
-{ return s->network_revision == network && (!s->route_revision || !route || s->route_revision == route); }
+/* Strict view isolation: both network_revision and route_revision must be non-zero
+ * and match the active view exactly (route_revision == 0 is never admitted or matched). */
+static inline int same_view (const product_dns_assoc_source_t *s, uint64_t network, uint64_t route)
+{
+  return network != 0 && route != 0 &&
+         s->network_revision == network && s->route_revision == route;
+}
+
+static inline int entry_strictly_newer (const product_dns_assoc_source_t *entry_src,
+                                        const product_dns_assoc_source_t *writer_src)
+{
+  return entry_src->network_revision > writer_src->network_revision ||
+         entry_src->route_revision > writer_src->route_revision;
+}
+
+static inline int entry_strictly_older (const product_dns_assoc_source_t *entry_src,
+                                        const product_dns_assoc_source_t *writer_src)
+{
+  return (entry_src->network_revision < writer_src->network_revision ||
+          entry_src->route_revision < writer_src->route_revision) &&
+         !entry_strictly_newer (entry_src, writer_src);
+}
 
 /* Decode one possibly compressed name into lower-case dotted form without a
  * trailing dot ("" is the root). The codec already accepted this message; the
@@ -127,41 +191,6 @@ static int usable (unsigned family, const uint8_t *a)
 
 typedef struct { uint8_t address[16], family, name_index; } found_t;
 
-static unsigned entry_slot (product_dns_assoc_t *table, uint64_t now, int *evicted)
-{
-  unsigned oldest = 0;
-  *evicted = 0;
-  if (table->stats.count < PRODUCT_DNS_ASSOC_ENTRIES)
-    {
-      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
-        {
-          uint64_t free_bits = ~table->used_bitmap[w];
-          if (free_bits) return (w << 6) | (unsigned) __builtin_ctzll (free_bits);
-        }
-    }
-  for (unsigned i = 0; i < PRODUCT_DNS_ASSOC_ENTRIES; ++i)
-    {
-      assoc_entry_t *e = &table->entries[i];
-      if (!e->used) return i;
-      if (e->expires <= now)
-        {
-          uint64_t old_exp = e->expires;
-          memset (e, 0, sizeof (*e));
-          assoc_mark_free (table, i, old_exp);
-          --table->stats.count; ++table->stats.expired;
-          return i;
-        }
-      if (e->expires < table->entries[oldest].expires) oldest = i;
-    }
-  {
-    uint64_t old_exp = table->entries[oldest].expires;
-    memset (&table->entries[oldest], 0, sizeof (table->entries[oldest]));
-    assoc_mark_free (table, oldest, old_exp);
-  }
-  --table->stats.count; ++table->stats.evicted; *evicted = 1;
-  return oldest;
-}
-
 unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wire, size_t length,
   const product_dns_response_t *response, const product_dns_assoc_source_t *source, uint64_t now_us,
   product_dns_assoc_admission_t *result)
@@ -170,10 +199,11 @@ unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wir
   if (result) *result = none;
   if (!table || !wire || !response || !source) return 0;
   if (length < 12 || response->rcode != 0 || response->chain_status || !response->name_count ||
+      response->name_count > (sizeof (response->names) / sizeof (response->names[0])) ||
       response->correlation != PRODUCT_DNS_CORRELATED || (u16 (wire + 2) & 0x0200) ||
-      u16 (wire + 4) != 1)
+      u16 (wire + 4) != 1 || !source->network_revision || !source->route_revision)
     {
-      ++table->stats.rejected;
+      stat_inc64 (&table->stats.rejected, 1U);
       if (result) result->reason = PRODUCT_DNS_ASSOC_NOT_ELIGIBLE;
       return 0;
     }
@@ -181,7 +211,7 @@ unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wir
   char name[256];
   if (!wire_name (wire, length, &at, name) || length - at < 4)
     {
-      ++table->stats.rejected;
+      stat_inc64 (&table->stats.rejected, 1U);
       if (result) result->reason = PRODUCT_DNS_ASSOC_NOT_ELIGIBLE;
       return 0;
     }
@@ -207,7 +237,7 @@ unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wir
       if (!usable (family, wire + data)) { ++unusable; continue; }
       if (found_count == PRODUCT_DNS_ASSOC_PER_ANSWER || pairs + (unsigned) index + 1 > PRODUCT_DNS_ASSOC_PER_ANSWER)
         {
-          ++table->stats.rejected;
+          stat_inc64 (&table->stats.rejected, 1U);
           if (result) result->reason = PRODUCT_DNS_ASSOC_OVER_LIMIT;
           return 0;
         }
@@ -224,102 +254,263 @@ unsigned product_dns_assoc_admit (product_dns_assoc_t *table, const uint8_t *wir
           result->reason = addresses ? PRODUCT_DNS_ASSOC_UNUSABLE_ONLY : PRODUCT_DNS_ASSOC_NO_ADDRESS;
           result->skipped = unusable > 255 ? 255 : (uint8_t) unusable;
         }
-      table->stats.skipped += unusable;
+      if (unusable) stat_inc64 (&table->stats.skipped, unusable);
       return 0;
     }
+
+  /* Advance monotonic high-water marks only after packet & limit validation passes,
+   * and symmetrically reject lagging workers whose (network, route) view is behind. */
+  uint64_t high_net = atomic_max_u64 (&table->max_network_revision, source->network_revision);
+  uint64_t high_route = atomic_max_u64 (&table->max_route_revision, source->route_revision);
+  if (source->network_revision < high_net || source->route_revision < high_route)
+    {
+      stat_inc64 (&table->stats.rejected, 1U);
+      if (result) result->reason = PRODUCT_DNS_ASSOC_NOT_ELIGIBLE;
+      return 0;
+    }
+
+  /* Precompute normalized lowercase chain names on stack before acquiring any
+   * bucket seqlock write window so odd-seq critical sections stay minimal. */
+  char lowered_chain[sizeof (response->names) / sizeof (response->names[0])][256];
+  size_t lowered_len[sizeof (response->names) / sizeof (response->names[0])];
+  for (unsigned n = 0; n < response->name_count; ++n)
+    {
+      const char *chain = response->names[n].name;
+      size_t chain_length = strlen (chain);
+      if (!strcmp (chain, ".")) chain_length = 0;
+      else if (chain_length && chain[chain_length - 1] == '.') --chain_length;
+      if (chain_length > 255U) chain_length = 255U;
+      for (size_t k = 0; k < chain_length; ++k)
+        lowered_chain[n][k] = (char) (chain[k] >= 'A' && chain[k] <= 'Z' ? chain[k] + ('a' - 'A') : chain[k]);
+      lowered_chain[n][chain_length] = 0;
+      lowered_len[n] = chain_length;
+    }
+
   unsigned touched = 0;
+  int lagging_abort = 0;
   for (unsigned f = 0; f < found_count; ++f)
-    /* The chain is linear: an address owned by names[k] is reached from every
-     * name before it (QName first), and from nothing after it. */
-    for (unsigned n = 0; n <= found[f].name_index; ++n)
-      {
-        const char *chain = response->names[n].name;
-        size_t chain_length = strlen (chain);
-        if (!strcmp (chain, ".")) chain_length = 0;
-        else if (chain_length && chain[chain_length - 1] == '.') --chain_length;
-        char lowered[256];
-        for (size_t k = 0; k < chain_length; ++k)
-          lowered[k] = (char) (chain[k] >= 'A' && chain[k] <= 'Z' ? chain[k] + ('a' - 'A') : chain[k]);
-        lowered[chain_length] = 0;
-        assoc_entry_t *entry = NULL;
-        unsigned entry_index = 0;
-        if (table->stats.count)
-          {
-            for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U && !entry; ++w)
-              for (uint64_t m = table->used_bitmap[w]; m; m &= m - 1)
+    {
+      assoc_bucket_t *b = &table->buckets[assoc_bucket_index (found[f].family, found[f].address)];
+      bucket_write_begin (b);
+      /* Load bucket ways once via atomic 64-bit word ops so writers never mix
+       * plain and atomic accesses on shared slots. */
+      assoc_slot_t local_ways[PRODUCT_DNS_ASSOC_WAYS];
+      uint8_t way_dirty[PRODUCT_DNS_ASSOC_WAYS] = {0};
+      int count_delta = 0;
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+        assoc_slot_load (&local_ways[w], &b->ways[w]);
+
+      /* The chain is linear: an address owned by names[k] is reached from every
+       * name before it (QName first), and from nothing after it. */
+      for (unsigned n = 0; n <= found[f].name_index; ++n)
+        {
+          const char *lowered = lowered_chain[n];
+          size_t chain_length = lowered_len[n];
+
+          int match_way = -1;
+          for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+            {
+              const assoc_entry_t *e = &local_ways[w].entry;
+              if (e->used && e->family == found[f].family &&
+                  !memcmp (e->address, found[f].address, 16))
                 {
-                  unsigned i = (w << 6) | (unsigned) __builtin_ctzll (m);
-                  assoc_entry_t *e = &table->entries[i];
-                  if (e->used && e->expires > now_us && e->family == found[f].family &&
-                      !memcmp (e->address, found[f].address, 16) && !strcmp (e->name, lowered))
-                    { entry = e; entry_index = i; break; }
+                  match_way = (int) w;
+                  break;
                 }
-          }
-        int fresh = !entry, evicted = 0;
-        uint64_t prev_expires = fresh ? 0 : entry->expires;
-        if (fresh)
-          {
-            entry_index = entry_slot (table, now_us, &evicted);
-            entry = &table->entries[entry_index];
-            entry->used = 1;
-            memcpy (entry->name, lowered, chain_length + 1);
-            memcpy (entry->address, found[f].address, 16);
-            entry->family = found[f].family;
-            if (++table->stats.count > table->stats.high_water) table->stats.high_water = table->stats.count;
-            ++table->stats.admitted;
-          }
-        else ++table->stats.refreshed;
-        entry->via_cname = response->names[n].source;
-        entry->source = *source;
-        entry->refreshed = now_us; entry->expires = now_us + PRODUCT_DNS_ASSOC_WINDOW_US;
-        if (!fresh && table->min_expires_valid && prev_expires == table->min_expires)
-          table->min_expires_valid = 0;
-        assoc_mark_used (table, entry_index, entry->expires);
-        ++touched;
-        if (result)
-          {
-            if (fresh) { if (result->admitted < 255) ++result->admitted; }
-            else if (result->refreshed < 255) ++result->refreshed;
-            if (evicted && result->evicted < 255) ++result->evicted;
-          }
-      }
+            }
+
+          int fresh = 0, evicted = 0;
+          unsigned target_way = 0;
+          if (match_way >= 0)
+            {
+              target_way = (unsigned) match_way;
+              assoc_entry_t *entry = &local_ways[target_way].entry;
+              if (entry->expires <= now_us)
+                {
+                  stat_inc64 (&table->stats.expired, 1U);
+                  --count_delta;
+                  memset (&local_ways[target_way], 0, sizeof (local_ways[target_way]));
+                  fresh = 1;
+                }
+              else if (!same_view (&entry->source, source->network_revision, source->route_revision))
+                {
+                  if (entry_strictly_newer (&entry->source, source))
+                    {
+                      /* Secondary bucket-lock guard: never let a lagging worker clobber
+                       * a newer-view entry (including sticky ambiguous entries). */
+                      stat_inc64 (&table->stats.rejected, 1U);
+                      lagging_abort = 1;
+                      break;
+                    }
+                  stat_inc64 (&table->stats.view_dropped, 1U);
+                  --count_delta;
+                  memset (&local_ways[target_way], 0, sizeof (local_ways[target_way]));
+                  fresh = 1;
+                }
+              else if (!strcmp (entry->name, lowered))
+                {
+                  /* Same IP, same active view, same QName: refresh while preserving sticky ambiguous. */
+                  entry->via_cname = response->names[n].source;
+                  entry->source = *source;
+                  entry->refreshed = now_us;
+                  entry->expires = now_us + PRODUCT_DNS_ASSOC_WINDOW_US;
+                  way_dirty[target_way] = 1U;
+                  stat_inc64 (&table->stats.refreshed, 1U);
+                  if (result && result->refreshed < 255) ++result->refreshed;
+                  ++touched;
+                  continue;
+                }
+              else
+                {
+                  /* Same IP, same active view, distinct QName: mark sticky ambiguous so shared
+                   * CDN/edge IPs can never collapse back to ONE_CANDIDATE via way eviction. */
+                  entry->ambiguous = 1U;
+                  if (entry->candidate_count < UINT32_MAX)
+                    ++entry->candidate_count;
+                  if (entry->candidate_count < 2U)
+                    entry->candidate_count = 2U;
+                  entry->refreshed = now_us;
+                  if (now_us + PRODUCT_DNS_ASSOC_WINDOW_US > entry->expires)
+                    entry->expires = now_us + PRODUCT_DNS_ASSOC_WINDOW_US;
+                  way_dirty[target_way] = 1U;
+                  stat_inc64 (&table->stats.admitted, 1U);
+                  if (result && result->admitted < 255) ++result->admitted;
+                  ++touched;
+                  continue;
+                }
+            }
+          else
+            {
+              /* Pick free way -> expired way -> strictly-older-view way ->
+               * soonest-to-expire non-newer way. Never evict a strictly newer view. */
+              unsigned chosen = 0;
+              int found_slot = 0;
+              for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+                if (!local_ways[w].entry.used) { chosen = w; found_slot = 1; break; }
+              if (!found_slot)
+                for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+                  if (local_ways[w].entry.expires <= now_us)
+                    {
+                      chosen = w; found_slot = 1;
+                      stat_inc64 (&table->stats.expired, 1U);
+                      --count_delta;
+                      break;
+                    }
+              if (!found_slot)
+                for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+                  if (entry_strictly_older (&local_ways[w].entry.source, source))
+                    {
+                      chosen = w; found_slot = 1;
+                      stat_inc64 (&table->stats.view_dropped, 1U);
+                      --count_delta;
+                      break;
+                    }
+              if (!found_slot)
+                {
+                  int victim = -1;
+                  for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+                    {
+                      if (entry_strictly_newer (&local_ways[w].entry.source, source))
+                        continue;
+                      if (victim < 0 || local_ways[w].entry.expires < local_ways[victim].entry.expires)
+                        victim = (int) w;
+                    }
+                  if (victim < 0)
+                    {
+                      stat_inc64 (&table->stats.rejected, 1U);
+                      lagging_abort = 1;
+                      break;
+                    }
+                  chosen = (unsigned) victim;
+                  stat_inc64 (&table->stats.evicted, 1U);
+                  --count_delta;
+                  evicted = 1;
+                }
+              target_way = chosen;
+              memset (&local_ways[target_way], 0, sizeof (local_ways[target_way]));
+              fresh = 1;
+            }
+
+          if (fresh)
+            {
+              assoc_entry_t *entry = &local_ways[target_way].entry;
+              entry->used = 1U;
+              entry->ambiguous = 0U;
+              entry->candidate_count = 1U;
+              memcpy (entry->name, lowered, chain_length + 1);
+              memcpy (entry->address, found[f].address, 16);
+              entry->family = found[f].family;
+              entry->via_cname = response->names[n].source;
+              entry->source = *source;
+              entry->refreshed = now_us;
+              entry->expires = now_us + PRODUCT_DNS_ASSOC_WINDOW_US;
+              way_dirty[target_way] = 1U;
+              ++count_delta;
+              stat_inc64 (&table->stats.admitted, 1U);
+              if (result)
+                {
+                  if (result->admitted < 255) ++result->admitted;
+                  if (evicted && result->evicted < 255) ++result->evicted;
+                }
+              ++touched;
+            }
+        }
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+        if (way_dirty[w])
+          assoc_slot_store (&b->ways[w], &local_ways[w]);
+      for (; count_delta > 0; --count_delta)
+        stat_count_inc (table);
+      for (; count_delta < 0; ++count_delta)
+        stat_count_dec (table);
+      bucket_write_end (b);
+    }
+  if (!touched && lagging_abort && result)
+    result->reason = PRODUCT_DNS_ASSOC_NOT_ELIGIBLE;
   if (result) result->skipped = unusable > 255 ? 255 : (uint8_t) unusable;
-  table->stats.skipped += unusable;
+  if (unusable) stat_inc64 (&table->stats.skipped, unusable);
   return touched;
 }
 
 void product_dns_assoc_advance (product_dns_assoc_t *table, uint64_t now_us,
   uint64_t network_revision, uint64_t route_revision)
 {
-  if (!table || !table->stats.count) return;
-  uint64_t next_min = UINT64_MAX;
-  for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
-    for (uint64_t m = table->used_bitmap[w]; m; m &= m - 1)
-      {
-        unsigned i = (w << 6) | (unsigned) __builtin_ctzll (m);
-        assoc_entry_t *e = &table->entries[i];
-        if (!e->used) { table->used_bitmap[w] &= ~(UINT64_C (1) << (i & 63U)); continue; }
-        if (e->expires <= now_us) ++table->stats.expired;
-        else if (!same_view (&e->source, network_revision, route_revision))
-          ++table->stats.view_dropped;
-        else
-          {
-            if (e->expires < next_min) next_min = e->expires;
-            continue;
-          }
-        memset (e, 0, sizeof (*e));
-        table->used_bitmap[w] &= ~(UINT64_C (1) << (i & 63U));
-        --table->stats.count;
-      }
-  if (table->stats.count && next_min != UINT64_MAX)
+  if (!table) return;
+  uint64_t high_net = network_revision
+    ? atomic_max_u64 (&table->max_network_revision, network_revision)
+    : __atomic_load_n (&table->max_network_revision, __ATOMIC_ACQUIRE);
+  uint64_t high_route = route_revision
+    ? atomic_max_u64 (&table->max_route_revision, route_revision)
+    : __atomic_load_n (&table->max_route_revision, __ATOMIC_ACQUIRE);
+  if (!__atomic_load_n (&table->stats.count, __ATOMIC_ACQUIRE)) return;
+  int lagging = !network_revision || !route_revision ||
+                network_revision < high_net || route_revision < high_route;
+  for (unsigned i = 0; i < PRODUCT_DNS_ASSOC_BUCKETS; ++i)
     {
-      table->min_expires = next_min;
-      table->min_expires_valid = 1;
-    }
-  else
-    {
-      table->min_expires = 0;
-      table->min_expires_valid = 0;
+      assoc_bucket_t *b = &table->buckets[i];
+      int dirty = 0;
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+        {
+          assoc_slot_t peek;
+          assoc_slot_load (&peek, &b->ways[w]);
+          if (peek.entry.used) { dirty = 1; break; }
+        }
+      if (!dirty) continue;
+      bucket_write_begin (b);
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+        {
+          assoc_slot_t cur;
+          assoc_slot_load (&cur, &b->ways[w]);
+          if (!cur.entry.used) continue;
+          if (cur.entry.expires <= now_us) stat_inc64 (&table->stats.expired, 1U);
+          else if (!lagging &&
+                   (cur.entry.source.network_revision < high_net ||
+                    cur.entry.source.route_revision < high_route))
+            stat_inc64 (&table->stats.view_dropped, 1U);
+          else continue;
+          assoc_slot_zero (&b->ways[w]);
+          stat_count_dec (table);
+        }
+      bucket_write_end (b);
     }
 }
 
@@ -329,29 +520,76 @@ void product_dns_assoc_qualify (const product_dns_assoc_t *table, uint64_t now_u
 {
   if (!out) return;
   memset (out, 0, sizeof (*out));
-  if (!table || !table->stats.count || !address || (family != 4 && family != 6)) return;
-  const assoc_entry_t *first = NULL;
-  for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_ENTRIES / 64U; ++w)
-    for (uint64_t m = table->used_bitmap[w]; m; m &= m - 1)
-      {
-        unsigned i = (w << 6) | (unsigned) __builtin_ctzll (m);
-        const assoc_entry_t *e = &table->entries[i];
-        if (!e->used || e->expires <= now_us || e->family != family ||
-            !same_view (&e->source, network_revision, route_revision) ||
-            memcmp (e->address, address, 16)) continue;
-        if (!first) first = e;
-        ++out->candidates;
-      }
-  out->status = !out->candidates ? PRODUCT_DNS_ASSOC_NO_CANDIDATE :
-    out->candidates == 1 ? PRODUCT_DNS_ASSOC_ONE_CANDIDATE : PRODUCT_DNS_ASSOC_MANY_CANDIDATES;
-  if (out->candidates == 1)
+  if (!table || !address || (family != 4 && family != 6) ||
+      !network_revision || !route_revision)
+    return;
+  uint8_t norm_addr[16] = {0};
+  memcpy (norm_addr, address, family == 4 ? 4U : 16U);
+  const assoc_bucket_t *b = &table->buckets[assoc_bucket_index (family, norm_addr)];
+  assoc_slot_t snap;
+  int found = 0;
+  int consistent = 0;
+  for (unsigned attempt = 0; attempt < PRODUCT_DNS_ASSOC_SEQLOCK_MAX_RETRIES; ++attempt)
     {
-      memcpy (out->name, first->name, sizeof (out->name));
-      out->caller = first->source.caller; out->delivery = first->source.delivery;
-      out->via_cname = first->via_cname;
-      out->expires_us = first->expires; out->refreshed_us = first->refreshed;
+      uint32_t s1 = __atomic_load_n (&b->seq, __ATOMIC_ACQUIRE);
+      if (s1 & 1U)
+        {
+          assoc_cpu_relax ();
+          continue;
+        }
+      found = 0;
+      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+        {
+          assoc_slot_t cand;
+          assoc_slot_load (&cand, &b->ways[w]);
+          if (cand.entry.used && cand.entry.family == family &&
+              !memcmp (cand.entry.address, norm_addr, 16))
+            {
+              snap = cand;
+              found = 1;
+              break;
+            }
+        }
+      __atomic_thread_fence (__ATOMIC_ACQUIRE);
+      uint32_t s2 = __atomic_load_n (&b->seq, __ATOMIC_RELAXED);
+      if (s1 == s2)
+        {
+          consistent = 1;
+          break;
+        }
+      assoc_cpu_relax ();
     }
+  if (!consistent || !found || !snap.entry.used || snap.entry.expires <= now_us ||
+      !same_view (&snap.entry.source, network_revision, route_revision))
+    return;
+  if (snap.entry.ambiguous || snap.entry.candidate_count > 1U)
+    {
+      out->status = PRODUCT_DNS_ASSOC_MANY_CANDIDATES;
+      out->candidates = snap.entry.candidate_count >= 2U ? snap.entry.candidate_count : 2U;
+      return;
+    }
+  out->status = PRODUCT_DNS_ASSOC_ONE_CANDIDATE;
+  out->candidates = 1U;
+  memcpy (out->name, snap.entry.name, sizeof (out->name));
+  out->caller = snap.entry.source.caller;
+  out->delivery = snap.entry.source.delivery;
+  out->via_cname = snap.entry.via_cname;
+  out->expires_us = snap.entry.expires;
+  out->refreshed_us = snap.entry.refreshed;
 }
 
 product_dns_assoc_stats_t product_dns_assoc_stats (const product_dns_assoc_t *table)
-{ return table ? table->stats : (product_dns_assoc_stats_t) {0}; }
+{
+  product_dns_assoc_stats_t out = {0};
+  if (!table) return out;
+  out.admitted = __atomic_load_n (&table->stats.admitted, __ATOMIC_RELAXED);
+  out.refreshed = __atomic_load_n (&table->stats.refreshed, __ATOMIC_RELAXED);
+  out.expired = __atomic_load_n (&table->stats.expired, __ATOMIC_RELAXED);
+  out.evicted = __atomic_load_n (&table->stats.evicted, __ATOMIC_RELAXED);
+  out.view_dropped = __atomic_load_n (&table->stats.view_dropped, __ATOMIC_RELAXED);
+  out.skipped = __atomic_load_n (&table->stats.skipped, __ATOMIC_RELAXED);
+  out.rejected = __atomic_load_n (&table->stats.rejected, __ATOMIC_RELAXED);
+  out.count = __atomic_load_n (&table->stats.count, __ATOMIC_ACQUIRE);
+  out.high_water = __atomic_load_n (&table->stats.high_water, __ATOMIC_RELAXED);
+  return out;
+}

@@ -168,6 +168,8 @@ typedef struct
   uint64_t snapshot_hash;
   uint64_t rule_id;
   uint32_t reason_id;
+  uint32_t scope_id;
+  uint8_t scope_drop_reason;
 } product_packet_graph_policy_evaluation_t;
 
 /* Bounded worker-local FlowEntry evidence; this is deliberately not ABI data. */

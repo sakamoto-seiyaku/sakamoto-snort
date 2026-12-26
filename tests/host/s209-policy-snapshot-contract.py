@@ -3,7 +3,15 @@
 from pathlib import Path
 import re
 ROOT=Path(__file__).resolve().parents[2]
-graph=(ROOT/'src/product/vpp/product_packet_graph.c').read_text()
+graph="\n".join((ROOT/p).read_text() for p in (
+    'src/product/vpp/product_packet_graph_internal.h',
+    'src/product/vpp/product_packet_graph.c',
+    'src/product/vpp/graph/product_graph_lifecycle.c',
+    'src/product/vpp/flow/product_flow_evaluate.c',
+    'src/product/vpp/flow/product_flow_scope.c',
+    'src/product/vpp/dns/product_dns_datapath.c',
+    'src/product/vpp/diagnostics/product_graph_status.c',
+))
 entry=(ROOT/'src/product/runtime/flow/product_flow_entry.c').read_text()
 header=(ROOT/'src/product/runtime/flow/product_flow_entry.h').read_text()
 plugin=(ROOT/'src/product/vpp/product_core_plugin.c').read_text()

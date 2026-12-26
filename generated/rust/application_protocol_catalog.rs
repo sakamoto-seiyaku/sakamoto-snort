@@ -1,6 +1,13 @@
 // Generated from resources/application-protocol-catalog/catalog.tsv.
 
 pub const APPLICATION_PROTOCOL_CATALOG_VERSION: u32 = 1;
+pub const APPLICATION_PROTOCOL_BIT_ECH_SEEN: u32 = 43;
+pub const APPLICATION_PROTOCOL_BIT_QUIC_V2_SEEN: u32 = 44;
+pub const APPLICATION_PROTOCOL_BIT_GRPC_SEEN: u32 = 45;
+pub const APPLICATION_PROTOCOL_ID_ECH_SEEN: u32 = 3001;
+pub const APPLICATION_PROTOCOL_ID_QUIC_V2_SEEN: u32 = 3002;
+pub const APPLICATION_PROTOCOL_ID_GRPC_SEEN: u32 = 3003;
+pub const APPLICATION_PROTOCOL_BITMAP_BITS: u32 = 46;
 
 pub const APPLICATION_PROTOCOL_ID_RESERVED_1000: u32 = 1000;
 pub const APPLICATION_PROTOCOL_ID_DNS: u32 = 1001;
@@ -23,6 +30,29 @@ pub const APPLICATION_PROTOCOL_ID_RTP: u32 = 1017;
 pub const APPLICATION_PROTOCOL_ID_RTCP: u32 = 1018;
 pub const APPLICATION_PROTOCOL_ID_SIP: u32 = 1019;
 pub const APPLICATION_PROTOCOL_ID_DTLS: u32 = 1020;
+pub const APPLICATION_PROTOCOL_ID_MQTT: u32 = 2001;
+pub const APPLICATION_PROTOCOL_ID_HTTP2: u32 = 2002;
+pub const APPLICATION_PROTOCOL_ID_REDIS: u32 = 2003;
+pub const APPLICATION_PROTOCOL_ID_MYSQL: u32 = 2004;
+pub const APPLICATION_PROTOCOL_ID_POSTGRESQL: u32 = 2005;
+pub const APPLICATION_PROTOCOL_ID_SMB: u32 = 2006;
+pub const APPLICATION_PROTOCOL_ID_NTP: u32 = 2007;
+pub const APPLICATION_PROTOCOL_ID_BGP: u32 = 2008;
+pub const APPLICATION_PROTOCOL_ID_MODBUS: u32 = 2009;
+pub const APPLICATION_PROTOCOL_ID_BITTORRENT: u32 = 2010;
+pub const APPLICATION_PROTOCOL_ID_LDAP: u32 = 2011;
+pub const APPLICATION_PROTOCOL_ID_SNMP: u32 = 2012;
+pub const APPLICATION_PROTOCOL_ID_SYSLOG: u32 = 2013;
+pub const APPLICATION_PROTOCOL_ID_MEMCACHED: u32 = 2014;
+pub const APPLICATION_PROTOCOL_ID_AMQP: u32 = 2015;
+pub const APPLICATION_PROTOCOL_ID_IRC: u32 = 2016;
+pub const APPLICATION_PROTOCOL_ID_IMAP: u32 = 2017;
+pub const APPLICATION_PROTOCOL_ID_POP3: u32 = 2018;
+pub const APPLICATION_PROTOCOL_ID_KERBEROS: u32 = 2019;
+pub const APPLICATION_PROTOCOL_ID_TFTP: u32 = 2020;
+pub const APPLICATION_PROTOCOL_ID_DHCP: u32 = 2021;
+pub const APPLICATION_PROTOCOL_ID_RTSP: u32 = 2022;
+pub const APPLICATION_PROTOCOL_ID_WEBSOCKET: u32 = 2023;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ApplicationProtocolEntry {
@@ -54,4 +84,27 @@ pub const APPLICATION_PROTOCOL_CATALOG: &[ApplicationProtocolEntry] = &[
     ApplicationProtocolEntry { id: 1018, key: "rtcp", status: "active", category: "realtime" },
     ApplicationProtocolEntry { id: 1019, key: "sip", status: "active", category: "realtime" },
     ApplicationProtocolEntry { id: 1020, key: "dtls", status: "active", category: "realtime" },
+    ApplicationProtocolEntry { id: 2001, key: "mqtt", status: "active", category: "messaging" },
+    ApplicationProtocolEntry { id: 2002, key: "http2", status: "active", category: "web-extended" },
+    ApplicationProtocolEntry { id: 2003, key: "redis", status: "active", category: "database" },
+    ApplicationProtocolEntry { id: 2004, key: "mysql", status: "active", category: "database" },
+    ApplicationProtocolEntry { id: 2005, key: "postgresql", status: "active", category: "database" },
+    ApplicationProtocolEntry { id: 2006, key: "smb", status: "active", category: "file-transfer" },
+    ApplicationProtocolEntry { id: 2007, key: "ntp", status: "active", category: "infrastructure" },
+    ApplicationProtocolEntry { id: 2008, key: "bgp", status: "active", category: "network" },
+    ApplicationProtocolEntry { id: 2009, key: "modbus", status: "active", category: "industrial" },
+    ApplicationProtocolEntry { id: 2010, key: "bittorrent", status: "active", category: "p2p" },
+    ApplicationProtocolEntry { id: 2011, key: "ldap", status: "active", category: "directory" },
+    ApplicationProtocolEntry { id: 2012, key: "snmp", status: "active", category: "network" },
+    ApplicationProtocolEntry { id: 2013, key: "syslog", status: "active", category: "infrastructure" },
+    ApplicationProtocolEntry { id: 2014, key: "memcached", status: "active", category: "database" },
+    ApplicationProtocolEntry { id: 2015, key: "amqp", status: "active", category: "messaging" },
+    ApplicationProtocolEntry { id: 2016, key: "irc", status: "active", category: "messaging" },
+    ApplicationProtocolEntry { id: 2017, key: "imap", status: "active", category: "mail" },
+    ApplicationProtocolEntry { id: 2018, key: "pop3", status: "active", category: "mail" },
+    ApplicationProtocolEntry { id: 2019, key: "kerberos", status: "active", category: "directory" },
+    ApplicationProtocolEntry { id: 2020, key: "tftp", status: "active", category: "file-transfer" },
+    ApplicationProtocolEntry { id: 2021, key: "dhcp", status: "active", category: "infrastructure" },
+    ApplicationProtocolEntry { id: 2022, key: "rtsp", status: "active", category: "realtime" },
+    ApplicationProtocolEntry { id: 2023, key: "websocket", status: "active", category: "web-extended" },
 ];

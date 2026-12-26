@@ -782,9 +782,22 @@ vl_api_product_core_flow_query_t_handler (vl_api_product_core_flow_query_t *mp)
                 b->declared_action = a->declared_action;
                 b->actual_action = a->actual_action;
                 b->mode = a->mode; b->valid = a->valid;
+                _Static_assert (sizeof (*b) == sizeof (*a),
+                                "VPP API attribution layout must match product_observation_attribution_t");
+                _Static_assert (offsetof (product_observation_attribution_t, scope_id) == 140,
+                                "scope_id offset must match API padding[4]");
+                _Static_assert (offsetof (product_observation_attribution_t, scope_drop_reason) == 153,
+                                "scope_drop_reason offset must match API protocol_padding[0]");
                 memcpy (b->name, a->name, sizeof b->name);
                 b->protocol_set = clib_host_to_net_u64 (a->protocol_set);
                 b->protocols_available = a->protocols_available;
+                u8 *raw = (u8 *) b;
+                raw[140] = (u8) (a->scope_id & 0xFFU);
+                raw[141] = (u8) ((a->scope_id >> 8) & 0xFFU);
+                raw[142] = (u8) ((a->scope_id >> 16) & 0xFFU);
+                raw[143] = (u8) ((a->scope_id >> 24) & 0xFFU);
+                raw[153] = a->scope_drop_reason;
+                memset (raw + 154, 0, 6);
               }
           }
       }

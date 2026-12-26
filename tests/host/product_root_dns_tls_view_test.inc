@@ -41,12 +41,18 @@ static void tls_view_replacement(void)
   assert(records[record_count-1].tls_state==PRODUCT_DNS_TLS_AUTHENTICATED);
   finish(0,0);
   assert(!product_dns_proxy_resources(root_dns_owners[0].proxy).active);
-  assert(!product_root_dns_io_status(root_dns_owners[0].io).tls_connections);
+  {
+   product_root_dns_io_status_t st=product_root_dns_io_status(root_dns_owners[0].io);
+   assert(st.tls_connections==st.tls_idle&&st.tls_idle<=1);
+  }
   ++bank.dns_revision;snapshot.identity.revision=bank.dns_revision;
   root_dns_sync(&root_dns_owners[0],now_us);
   assert(root_dns_owners[0].generation==322&&root_dns_owner_current(&root_dns_owners[0],bank.dns_revision,network.revision));
   root_dns_file_read(&old_file);root_dns_file_write(&old_file);
-  assert(!product_root_dns_io_status(root_dns_owners[0].io).sockets);
+  {
+   product_root_dns_io_status_t st=product_root_dns_io_status(root_dns_owners[0].io);
+   assert(!st.sockets&&!st.tls_connections&&!st.tls_idle);
+  }
   assert(!product_dns_proxy_resources(root_dns_owners[0].proxy).active&&!pending()&&!watches);
  }
  close_owner();assert(raw_created==raw_closed);

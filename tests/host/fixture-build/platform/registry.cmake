@@ -56,7 +56,7 @@ function(product_register_platform_fixtures)
   set(platform_bridge ${PRODUCT_NATIVE_SOURCES})
   list(FILTER platform_bridge INCLUDE REGEX "/sakamoto_product_vapi[.]c$")
 
-  platform_generate(stop-before-start product_stop_before_start "${PRODUCT_PACKET_GRAPH_SOURCE}")
+  platform_generate(stop-before-start product_stop_before_start "${PRODUCT_VPP_DIR}/graph/product_graph_lifecycle.c")
   platform_fixture(stop-before-start SOURCES "${platform_gen}/stop-before-start.c"
     COMPILE_OPTIONS ${platform_c11})
   platform_generate(s242-packet-identity s242_packet_identity "${PRODUCT_ROOT_NFQUEUE_SOURCE}")

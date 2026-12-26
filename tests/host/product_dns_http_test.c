@@ -39,7 +39,7 @@ static void request_has_exact_shape(void)
   uint8_t out[512];
   size_t n=product_dns_http_build_request(out,sizeof(out),"dns.test",443,"/dns-query",dns,sizeof(dns));
   static const char head[]="POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\n"
-    "Accept: application/dns-message\r\nContent-Length: 40\r\nConnection: close\r\n\r\n";
+    "Accept: application/dns-message\r\nContent-Length: 40\r\nConnection: keep-alive\r\n\r\n";
   assert(n==sizeof(head)-1+sizeof(dns)&&!memcmp(out,head,sizeof(head)-1)&&!memcmp(out+sizeof(head)-1,dns,sizeof(dns)));
   n=product_dns_http_build_request(out,sizeof(out),"2001:db8::53",8443,"/q?dns=1",dns,sizeof(dns));
   assert(n&&memmem(out,n,"Host: [2001:db8::53]:8443\r\n",26));

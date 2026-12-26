@@ -52,6 +52,29 @@ public final class ApplicationProtocolCatalog {
     public static final int ID_RTCP = 1018;
     public static final int ID_SIP = 1019;
     public static final int ID_DTLS = 1020;
+    public static final int ID_MQTT = 2001;
+    public static final int ID_HTTP2 = 2002;
+    public static final int ID_REDIS = 2003;
+    public static final int ID_MYSQL = 2004;
+    public static final int ID_POSTGRESQL = 2005;
+    public static final int ID_SMB = 2006;
+    public static final int ID_NTP = 2007;
+    public static final int ID_BGP = 2008;
+    public static final int ID_MODBUS = 2009;
+    public static final int ID_BITTORRENT = 2010;
+    public static final int ID_LDAP = 2011;
+    public static final int ID_SNMP = 2012;
+    public static final int ID_SYSLOG = 2013;
+    public static final int ID_MEMCACHED = 2014;
+    public static final int ID_AMQP = 2015;
+    public static final int ID_IRC = 2016;
+    public static final int ID_IMAP = 2017;
+    public static final int ID_POP3 = 2018;
+    public static final int ID_KERBEROS = 2019;
+    public static final int ID_TFTP = 2020;
+    public static final int ID_DHCP = 2021;
+    public static final int ID_RTSP = 2022;
+    public static final int ID_WEBSOCKET = 2023;
 
     private static final Entry[] ENTRIES = new Entry[] {
         new Entry(1000, "reserved-1000", "reserved", "", "Reserved tombstone for removed prerelease placeholder"),
@@ -75,6 +98,29 @@ public final class ApplicationProtocolCatalog {
         new Entry(1018, "rtcp", "active", "realtime", "RTCP"),
         new Entry(1019, "sip", "active", "realtime", "SIP"),
         new Entry(1020, "dtls", "active", "realtime", "DTLS"),
+        new Entry(2001, "mqtt", "active", "messaging", "MQTT"),
+        new Entry(2002, "http2", "active", "web-extended", "HTTP/2"),
+        new Entry(2003, "redis", "active", "database", "Redis"),
+        new Entry(2004, "mysql", "active", "database", "MySQL"),
+        new Entry(2005, "postgresql", "active", "database", "PostgreSQL"),
+        new Entry(2006, "smb", "active", "file-transfer", "SMB"),
+        new Entry(2007, "ntp", "active", "infrastructure", "NTP"),
+        new Entry(2008, "bgp", "active", "network", "BGP"),
+        new Entry(2009, "modbus", "active", "industrial", "Modbus"),
+        new Entry(2010, "bittorrent", "active", "p2p", "BitTorrent"),
+        new Entry(2011, "ldap", "active", "directory", "LDAP"),
+        new Entry(2012, "snmp", "active", "network", "SNMP"),
+        new Entry(2013, "syslog", "active", "infrastructure", "Syslog"),
+        new Entry(2014, "memcached", "active", "database", "Memcached"),
+        new Entry(2015, "amqp", "active", "messaging", "AMQP"),
+        new Entry(2016, "irc", "active", "messaging", "IRC"),
+        new Entry(2017, "imap", "active", "mail", "IMAP"),
+        new Entry(2018, "pop3", "active", "mail", "POP3"),
+        new Entry(2019, "kerberos", "active", "directory", "Kerberos"),
+        new Entry(2020, "tftp", "active", "file-transfer", "TFTP"),
+        new Entry(2021, "dhcp", "active", "infrastructure", "DHCP"),
+        new Entry(2022, "rtsp", "active", "realtime", "RTSP"),
+        new Entry(2023, "websocket", "active", "web-extended", "WebSocket"),
     };
 
     private static final Map<String, Entry> BY_KEY = buildByKey();
@@ -122,6 +168,8 @@ public final class ApplicationProtocolCatalog {
         aliases.put("secure-shell", BY_KEY.get("ssh"));
         aliases.put("multicast-dns", BY_KEY.get("mdns"));
         aliases.put("ftp", BY_KEY.get("ftp-control"));
+        aliases.put("resp", BY_KEY.get("redis"));
+        aliases.put("postgres", BY_KEY.get("postgresql"));
         return Collections.unmodifiableMap(aliases);
     }
 
@@ -148,19 +196,49 @@ public final class ApplicationProtocolCatalog {
         aliases.put("sakamoto:rtcp", BY_KEY.get("rtcp"));
         aliases.put("sakamoto:sip", BY_KEY.get("sip"));
         aliases.put("sakamoto:dtls", BY_KEY.get("dtls"));
+        aliases.put("sakamoto:mqtt", BY_KEY.get("mqtt"));
+        aliases.put("sakamoto:http2", BY_KEY.get("http2"));
+        aliases.put("sakamoto:redis", BY_KEY.get("redis"));
+        aliases.put("sakamoto:mysql", BY_KEY.get("mysql"));
+        aliases.put("sakamoto:postgresql", BY_KEY.get("postgresql"));
+        aliases.put("sakamoto:smb", BY_KEY.get("smb"));
+        aliases.put("sakamoto:ntp", BY_KEY.get("ntp"));
+        aliases.put("sakamoto:bgp", BY_KEY.get("bgp"));
+        aliases.put("sakamoto:modbus", BY_KEY.get("modbus"));
+        aliases.put("sakamoto:bittorrent", BY_KEY.get("bittorrent"));
+        aliases.put("sakamoto:ldap", BY_KEY.get("ldap"));
+        aliases.put("sakamoto:snmp", BY_KEY.get("snmp"));
+        aliases.put("sakamoto:syslog", BY_KEY.get("syslog"));
+        aliases.put("sakamoto:memcached", BY_KEY.get("memcached"));
+        aliases.put("sakamoto:amqp", BY_KEY.get("amqp"));
+        aliases.put("sakamoto:irc", BY_KEY.get("irc"));
+        aliases.put("sakamoto:imap", BY_KEY.get("imap"));
+        aliases.put("sakamoto:pop3", BY_KEY.get("pop3"));
+        aliases.put("sakamoto:kerberos", BY_KEY.get("kerberos"));
+        aliases.put("sakamoto:tftp", BY_KEY.get("tftp"));
+        aliases.put("sakamoto:dhcp", BY_KEY.get("dhcp"));
+        aliases.put("sakamoto:rtsp", BY_KEY.get("rtsp"));
+        aliases.put("sakamoto:websocket", BY_KEY.get("websocket"));
         return Collections.unmodifiableMap(aliases);
     }
 
     private static Map<String, List<Integer>> buildCategories() {
         Map<String, List<Integer>> categories = new LinkedHashMap<String, List<Integer>>();
-        categories.put("file-transfer", immutableIds(new int[] {1008, 1009, 1010}));
-        categories.put("infrastructure", immutableIds(new int[] {1001, 1006}));
-        categories.put("mail", immutableIds(new int[] {1007}));
+        categories.put("database", immutableIds(new int[] {2003, 2004, 2005, 2014}));
+        categories.put("directory", immutableIds(new int[] {2011, 2019}));
+        categories.put("file-transfer", immutableIds(new int[] {1008, 1009, 1010, 2006, 2020}));
+        categories.put("industrial", immutableIds(new int[] {2009}));
+        categories.put("infrastructure", immutableIds(new int[] {1001, 1006, 2007, 2013, 2021}));
+        categories.put("mail", immutableIds(new int[] {1007, 2017, 2018}));
+        categories.put("messaging", immutableIds(new int[] {2001, 2015, 2016}));
+        categories.put("network", immutableIds(new int[] {2008, 2012}));
+        categories.put("p2p", immutableIds(new int[] {2010}));
         categories.put("proxy", immutableIds(new int[] {1013, 1014}));
-        categories.put("realtime", immutableIds(new int[] {1016, 1017, 1018, 1019, 1020}));
+        categories.put("realtime", immutableIds(new int[] {1016, 1017, 1018, 1019, 1020, 2022}));
         categories.put("remote-access", immutableIds(new int[] {1005, 1015}));
         categories.put("vpn", immutableIds(new int[] {1011, 1012}));
         categories.put("web", immutableIds(new int[] {1002, 1003, 1004}));
+        categories.put("web-extended", immutableIds(new int[] {2002, 2023}));
         return Collections.unmodifiableMap(categories);
     }
 

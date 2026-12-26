@@ -393,7 +393,7 @@ void product_dns_proxy_advance (product_dns_proxy_t *proxy, uint64_t now, uint64
   proxy->network_revision = network; proxy->route_revision = route; proxy->view_known = 1;
   /* Cached answers and association facts can outlive the last waiter. */
   if (proxy->cache.count) product_dns_cache_prune (&proxy->cache, now, network, route);
-  if (proxy->assoc && product_dns_assoc_stats (proxy->assoc).count)
+  if (proxy->assoc)
     product_dns_assoc_advance (proxy->assoc, now, network, route);
   if (!proxy->resources.active && !proxy->resources.exchanges) return;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_WAITERS; ++i)

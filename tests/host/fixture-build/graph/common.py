@@ -10,6 +10,20 @@ if not __debug__:
 FIXTURE_BUILD = Path(__file__).resolve().parents[1]
 HOST = FIXTURE_BUILD.parent
 ROOT = HOST.parents[1]
+
+PACKET_GRAPH_FILES = (
+    "src/product/vpp/product_packet_graph_internal.h",
+    "src/product/vpp/product_packet_graph.c",
+    "src/product/vpp/graph/product_graph_lifecycle.c",
+    "src/product/vpp/flow/product_flow_evaluate.c",
+    "src/product/vpp/flow/product_flow_scope.c",
+    "src/product/vpp/dns/product_dns_datapath.c",
+    "src/product/vpp/diagnostics/product_graph_status.c",
+)
+
+
+def read_packet_graph_sources(root=ROOT):
+    return "\n".join((root / rel).read_text() for rel in PACKET_GRAPH_FILES)
 for _entry in (str(FIXTURE_BUILD), str(HOST)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)

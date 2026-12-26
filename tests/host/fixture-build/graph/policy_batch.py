@@ -9,11 +9,11 @@ it does not claim native queue, real socket or FlowRuntime qualification.
 """
 from pathlib import Path
 import sys
-from common import ROOT, write
+from common import ROOT, read_packet_graph_sources, write
 from product_root_dns_mark_fixture import mark_fixture
 import re
 
-GRAPH = (ROOT / "src/product/vpp/product_packet_graph.c").read_text()
+GRAPH = read_packet_graph_sources(ROOT)
 MATCH_EVIDENCE = (ROOT / "src/product/core/graph/product_match_evidence.c").read_text()
 FIXTURES = (ROOT / "tests/host/fixtures/product_packet_graph_host_fixtures.inc").read_text()
 EVIDENCE = (ROOT / "tests/host/fixtures/product_packet_graph_host_evidence.c").read_text()
@@ -63,7 +63,7 @@ snapshot_functions = (
     function(GRAPH, "product_skimg2_main_slot", "static inline u32")
     + function(GRAPH, "product_skimg2_pin_slot", "static inline const product_skimg2_handle_t *")
     + function(GRAPH, "product_skimg2_unpin_slot", "static inline void")
-    + function(GRAPH, "product_dns_bank_readers_total", "static u32")
+    + function(GRAPH, "product_dns_bank_readers_total", "static inline u32")
     + "".join(function(GRAPH, name, "static inline void") for name in (
         "product_policy_snapshot_acquire_dns_slot",
         "product_policy_snapshot_acquire_dns_only",
@@ -76,6 +76,7 @@ snapshot_functions = (
 publisher = "".join(function(GRAPH, name, result) for name, result in (
     ("product_packet_graph_policy_writer_lock", "static void"),
     ("product_packet_graph_policy_writer_unlock", "static void"),
+    ("product_packet_graph_dns_assoc_toggle_invalidate", "void"),
     ("product_packet_graph_publish_dns_config", "product_packet_result_t")))
 projection = (
     function(GRAPH, "product_skimg2_access_to_policy_action", "static inline u8")
@@ -287,6 +288,12 @@ static u32 http_capture_calls;
 static u32 http_restore_calls;
 static u32 obs_observed_calls;
 static u8 controlled_identify_done;
+static u32 ct_fastpath_reset_calls;
+void product_flow_runtime_reset_ct_fastpath(product_flow_runtime_t *pool) {
+  (void)pool;
+  ct_fastpath_reset_calls++;
+  controlled_entry.http.ct_fastpath_promoted = 0;
+}
 int product_flow_entry_mark_ct_fastpath_promoted(
   product_flow_runtime_t *pool, uint32_t slot, uint64_t incarnation) {
   (void)pool; (void)slot;
@@ -350,7 +357,7 @@ void product_dns_commit_response_reply(product_dns_owner_t *owner,
     response->reply_commit = PRODUCT_DNS_REPLY_COMMIT_NONE;
   }
 }
-static int root_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
+static int product_packet_graph_root_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
  const product_policy_snapshot_t *snapshot,const product_flow_entry_observation_t *flow) {
  (void)vm;(void)index;(void)snapshot;(void)flow;
  if(lease->platform.provenance==PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE &&
@@ -360,7 +367,7 @@ static int root_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t
  }
  return 0;
 }
-static int vpn_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
+static int product_packet_graph_vpn_dns_tcp_capture(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
  const product_policy_snapshot_t *snapshot,const product_flow_entry_observation_t *flow) {
  (void)vm;(void)index;(void)lease;(void)flow;
  /* The extracted policy/completion operations explicitly keep replacement OFF. */
@@ -389,7 +396,13 @@ static u32 tracked_claim(u32 *p, u32 value, int order) {
   }
   return __atomic_fetch_add(p, value, order);
 }
-#define __atomic_load_n(p,o) tracked_load((p),(o))
+static u8 tracked_load_u8(const u8 *p, int order) {
+  return __atomic_load_n(p, order);
+}
+#define __atomic_load_n(p,o) _Generic((p), \
+  u8 *: tracked_load_u8, \
+  const u8 *: tracked_load_u8, \
+  default: tracked_load)((p), (o))
 #define __atomic_fetch_add(p,v,o) tracked_claim((p),(v),(o))
 '''
 
@@ -400,14 +413,14 @@ snapshot_code = snapshot_functions + "\n#undef __atomic_fetch_add\n"
 stubs = r'''
 static unsigned tcp_fixture_mode;
 static unsigned dns_prepare_test_mode;
-static int root_dns_intercept(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
+static int product_packet_graph_root_dns_intercept(vlib_main_t *vm,u32 index,product_packet_lease_t *lease,
   const product_policy_snapshot_t *snapshot,const product_flow_entry_observation_t *flow) {
   (void)vm;(void)index;(void)flow;assert(!snapshot->dns_bank->dns.enabled);
   if (!dns_prepare_test_mode)
     assert(lease->facts.protocol!=17 || lease->facts.destination_port!=53);
   return 0;
 }
-static void root_dns_return_policy(vlib_main_t *vm,u32 index,const product_packet_lease_t *lease,
+static void product_packet_graph_root_dns_return_policy(vlib_main_t *vm,u32 index,const product_packet_lease_t *lease,
   const product_packet_graph_policy_evaluation_t *evaluation) {
   (void)vm;(void)index;(void)evaluation;assert(lease->platform.provenance!=PRODUCT_PACKET_PROVENANCE_ROOT_DNS_RETURN);
 }
@@ -447,6 +460,14 @@ static void product_packet_graph_dns_associate(vlib_main_t *vm,const product_pac
   assert(tcp_fixture_mode==4);
   dns_assoc_calls++;
   if(result) result->admitted=1;
+}
+static int product_packet_graph_dns_assoc_qualify_fallback(
+  vlib_main_t *vm,const product_packet_graph_main_t *graph,
+  const product_packet_lease_t *lease,const product_policy_snapshot_t *snapshot,
+  product_dns_assoc_qualification_t *out) {
+  (void)vm;(void)graph;(void)lease;(void)snapshot;
+  if(out) memset(out,0,sizeof(*out));
+  return 0;
 }
 static product_dns_identity_t product_packet_graph_dns_identity(vlib_main_t *vm,
   const product_packet_lease_t *lease) {
@@ -3180,6 +3201,8 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
 
     /* 17a: Default disabled (root_ct_fastpath_enabled == 0) MUST NOT promote */
     g->root_ct_fastpath_enabled = 0;
+    g->root_ct_fastpath_slot_mask = 0;
+    g->root_ct_fastpath_degraded = 0;
     memset(&ev_fp, 0, sizeof(ev_fp));
     assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_h
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
@@ -3378,7 +3401,88 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
       product_skimg2_window_unpin(&g->skimg2_slot, 0);
     }
 
+    /* 17m (Phase A P0-1): ASSOC_ENFORCEMENT runtime flag gating and toggle invalidation.
+     * Enabling reserved2 bit 0 MUST:
+     *   1) invalidate existing flow_plans and reset ct_fastpath_promoted on live flows;
+     *   2) refuse both flow_plans write/hit and root_ct_fastpath_promote while enabled.
+     * Disabling reserved2 bit 0 (1 -> 0) MUST invalidate flow_plans/ct_fastpath again
+     * and allow normal promotion afterward. */
+    {
+      product_skimg2_handle_t *fp_assoc = pb_build_scoped_skimg2(205, 0, 0, 0, 0, 0);
+      assert(product_skimg2_slot_publish(&g->skimg2_slot, fp_assoc) == PRODUCT_SKIMG_OK);
+      const product_skimg2_handle_t *fp_assoc_pin = product_skimg2_window_pin(&g->skimg2_slot, 0);
+      assert(fp_assoc_pin != NULL);
+      g->root_ct_fastpath_enabled = 1;
+      g->root_ct_fastpath_slot_mask = 0xf0000000U;
+      g->root_ct_fastpath_degraded = 0;
+      memset(plan_slots, 0, sizeof(plan_slots));
+      controlled_slot = 0;
+      current_lookup_slot = 0;
+      controlled_entry.http.ct_fastpath_promoted = 0;
+      controlled_entry.incarnation = 962; controlled_inc = 962;
+      /* Establish flow_plan + ct_fastpath promotion while ASSOC_ENFORCEMENT == 0. */
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_assoc_pin
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+      assert(plan_slots[0].dir[0].valid == 1);
+      assert(ev_fp.root_ct_fastpath_promote == 1 && controlled_entry.http.ct_fastpath_promoted == 1);
+
+      /* Toggle ASSOC_ENFORCEMENT 0 -> 1 via real product_packet_graph_publish_dns_config. */
+      u64 prev_resets = g->root_ct_fastpath_resets;
+      u32 prev_reset_calls = ct_fastpath_reset_calls;
+      u64 next_dns_rev = g->dns_banks[g->dns_active_bank].dns_revision + 1U;
+      sakamoto_product_dns_config_t dns_on;
+      memset(&dns_on, 0, sizeof(dns_on));
+      dns_on.reserved2 = SAKAMOTO_DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT;
+      u64 active_rev = 0;
+      product_policy_snapshot_release(g, &acq);
+      assert(product_packet_graph_publish_dns_config(7, next_dns_rev, &dns_on, &active_rev)
+             == PRODUCT_PACKET_OK);
+      product_policy_snapshot_acquire(g, &acq);
+      assert(plan_slots[0].dir[0].valid == 0);
+      assert(controlled_entry.http.ct_fastpath_promoted == 0);
+      assert(ct_fastpath_reset_calls == prev_reset_calls + 1U);
+      assert(g->root_ct_fastpath_resets == prev_resets + 1U);
+
+      /* While ASSOC_ENFORCEMENT == 1: MUST refuse both flow_plans write AND ct_fastpath promotion. */
+      u64 ph_before = g->skimg2_plan_hits;
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_assoc_pin
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(ev_fp.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+      assert(g->skimg2_plan_hits == ph_before);
+      assert(plan_slots[0].dir[0].valid == 0);
+      assert(ev_fp.root_ct_fastpath_promote == 0 && controlled_entry.http.ct_fastpath_promoted == 0);
+
+      /* Toggle ASSOC_ENFORCEMENT 1 -> 0: MUST invalidate again and re-enable plan + fastpath. */
+      sakamoto_product_dns_config_t dns_off;
+      memset(&dns_off, 0, sizeof(dns_off));
+      product_policy_snapshot_release(g, &acq);
+      assert(product_packet_graph_publish_dns_config(7, next_dns_rev + 1U, &dns_off, &active_rev)
+             == PRODUCT_PACKET_OK);
+      product_policy_snapshot_acquire(g, &acq);
+      assert(g->root_ct_fastpath_resets == prev_resets + 2U);
+      memset(&ev_fp, 0, sizeof(ev_fp));
+      assert(product_packet_graph_policy_on_owner(&vm, 0, &l_fp, &ev_fp, 0, fp_assoc_pin
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+        , &acq
+#endif
+        ) == PRODUCT_PACKET_OK);
+      assert(plan_slots[0].dir[0].valid == 1);
+      assert(ev_fp.root_ct_fastpath_promote == 1 && controlled_entry.http.ct_fastpath_promoted == 1);
+      product_skimg2_window_unpin(&g->skimg2_slot, 0);
+    }
+
     g->root_ct_fastpath_enabled = 0;
+    g->root_ct_fastpath_slot_mask = 0;
+    g->root_ct_fastpath_degraded = 0;
     controlled_http_mode = 0;
     controlled_identify_done = 0; controlled_proto = 0;
     controlled_ct_state = PRODUCT_CT_NEW;

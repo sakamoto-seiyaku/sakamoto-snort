@@ -22,7 +22,7 @@ typedef struct {
 } udp_request_t;
 typedef struct {
   product_dns_proxy_key_t key;
-  uint64_t cookie, deadline, progress_due;
+  uint64_t cookie, deadline, progress_due, idle_since;
   int fd;
   struct sockaddr_storage resolver;
   socklen_t resolver_length;
@@ -31,8 +31,14 @@ typedef struct {
   size_t output_length, output_at, input_length, input_at, header_at;
   product_dns_tls_t *tls;
   product_dns_http_response_t *http; /* DoH response parser; body lands in input */
-  uint8_t transport, verified;
+  uint8_t transport, verified, resolver_id;
+  uint8_t idle_keepalive, reused_attempt, response_started;
+  uint16_t requests_served;
   uint8_t bootstrap, bootstrap_type, bootstrap_retried;
+  uint8_t bootstrap_resolved_family;
+  uint16_t bootstrap_resolved_port;
+  uint32_t bootstrap_resolved_ifindex;
+  uint8_t bootstrap_resolved_address[16];
   uint8_t bootstrap_address_count, bootstrap_address_at;
   product_dns_bootstrap_address_t bootstrap_addresses[PRODUCT_DNS_BOOTSTRAP_ADDRESSES];
   uint64_t bootstrap_retry;
@@ -103,9 +109,23 @@ static void allocation (product_root_dns_io_t *io, size_t bytes)
     io->status.high_water_bytes = io->status.allocated_bytes;
 }
 
+static void close_tcp (product_root_dns_io_t *io, tcp_socket_t *tcp);
+static int evict_idle_tcp (product_root_dns_io_t *io)
+{
+  tcp_socket_t *oldest = NULL;
+  for (unsigned i = 0; i < PRODUCT_ROOT_DNS_TCP_SOCKETS; ++i)
+    if (io->tcp[i].fd >= 0 && io->tcp[i].idle_keepalive &&
+        (!oldest || io->tcp[i].idle_since < oldest->idle_since))
+      oldest = &io->tcp[i];
+  if (!oldest) return 0;
+  close_tcp (io, oldest);
+  return 1;
+}
+
 static int new_socket (product_root_dns_io_t *io, unsigned family, unsigned type, uint64_t *cookie)
 {
-  if (io->status.sockets >= ROOT_DNS_UPSTREAM_SOCKETS) { ++io->status.capacity; return -2; }
+  if (io->status.sockets >= ROOT_DNS_UPSTREAM_SOCKETS && !evict_idle_tcp (io))
+    { ++io->status.capacity; return -2; }
   if (*io->sequence == (UINT64_C(1) << 42) - 1) return -1;
   int fd = socket (family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
@@ -208,6 +228,8 @@ static int start_bootstrap(product_root_dns_io_t *io,tcp_socket_t *tcp,unsigned 
   }
   tcp->progress.bootstrap_family=network.family;tcp->progress.bootstrap_port=network.port;
   tcp->progress.bootstrap_ifindex=network.ifindex;memcpy(tcp->progress.bootstrap_address,network.address,16);
+  tcp->bootstrap_resolved_family=network.family;tcp->bootstrap_resolved_port=network.port;
+  tcp->bootstrap_resolved_ifindex=network.ifindex;memcpy(tcp->bootstrap_resolved_address,network.address,16);
   tcp->bootstrap=1;
   if(!bootstrap_question(io,tcp,type))return -1;
   return open_tcp_socket(io,tcp,SOCK_DGRAM);
@@ -256,6 +278,8 @@ static void close_udp (product_root_dns_io_t *io, udp_socket_t *channel, int fai
     ? PRODUCT_ROOT_DNS_UDP_IDLE : PRODUCT_ROOT_DNS_UDP_FAILED;
 }
 
+static int evict_idle_tcp (product_root_dns_io_t *io);
+
 static udp_socket_t *open_udp (product_root_dns_io_t *io, const struct sockaddr_storage *resolver,
   socklen_t length, uint64_t now, int *result)
 {
@@ -269,8 +293,10 @@ static udp_socket_t *open_udp (product_root_dns_io_t *io, const struct sockaddr_
       for (unsigned i = 0; i < ROOT_DNS_UPSTREAM_SOCKETS; ++i)
         if (io->channels[i].fd >= 0 && !udp_busy (io, i) &&
             (!oldest || io->channels[i].last_activity < oldest->last_activity)) oldest = &io->channels[i];
-      if (!oldest) { ++io->status.capacity; *result = 0; return NULL; }
-      close_udp (io, oldest, 0);
+      if (oldest)
+        close_udp (io, oldest, 0);
+      else if (!evict_idle_tcp (io))
+        { ++io->status.capacity; *result = 0; return NULL; }
     }
   udp_socket_t *channel = NULL;
   for (unsigned i = 0; i < ROOT_DNS_UPSTREAM_SOCKETS; ++i)
@@ -330,7 +356,8 @@ void product_root_dns_io_cancel (product_root_dns_io_t *io, const product_dns_pr
       { io->status.allocated_bytes -= io->udp[i].length; io->pending_bytes -= io->udp[i].length; free (io->udp[i].pending);
         memset (&io->udp[i], 0, sizeof (io->udp[i])); --io->status.requests; }
   for (unsigned i = 0; i < PRODUCT_ROOT_DNS_TCP_SOCKETS; ++i)
-    if (io->tcp[i].fd >= 0 && same_key (&io->tcp[i].key, key)) close_tcp (io, &io->tcp[i]);
+    if (io->tcp[i].fd >= 0 && !io->tcp[i].idle_keepalive && same_key (&io->tcp[i].key, key))
+      close_tcp (io, &io->tcp[i]);
 }
 
 void product_root_dns_io_close (product_root_dns_io_t *io)
@@ -406,37 +433,124 @@ int product_root_dns_io_send (product_root_dns_io_t *io, const product_dns_proxy
   }
   tcp_socket_t *tcp = NULL;
   for (unsigned i = 0; i < PRODUCT_ROOT_DNS_TCP_SOCKETS; ++i)
-    if (io->tcp[i].fd >= 0 && same_key (&io->tcp[i].key, key)) return 1;
-  for (unsigned i = 0; i < PRODUCT_ROOT_DNS_TCP_SOCKETS; ++i)
-    if (io->tcp[i].fd < 0) { tcp = &io->tcp[i]; break; }
-  if (!tcp) { ++io->status.capacity; return 0; }
+    if (io->tcp[i].fd >= 0 && !io->tcp[i].idle_keepalive && same_key (&io->tcp[i].key, key)) return 1;
+  uint8_t *built_output = NULL;
+  size_t built_length = 0;
   if (transport == PRODUCT_DNS_PROXY_DOH)
     {
-      /* HTTP request replaces the 2-byte DNS TCP framing; the target is the
-       * configured "host NUL path" identity and one exchange owns the connection. */
       const char *host = (const char *) endpoint->identity;
       const char *path = host + strlen (host) + 1;
       size_t capacity = length + 2048;
-      tcp->output = malloc (capacity);
-      if (!tcp->output) return -1;
-      size_t built = product_dns_http_build_request (tcp->output, capacity, host, endpoint->port, path, wire, length);
-      if (!built) { free (tcp->output); tcp->output = NULL; return -1; }
-      /* Owned bytes are accounted exactly: release the unused build headroom. */
-      uint8_t *exact = realloc (tcp->output, built);
-      if (exact) tcp->output = exact;
-      else { free (tcp->output); tcp->output = NULL; return -1; }
-      tcp->output_length = built; allocation (io, built);
+      built_output = malloc (capacity);
+      if (!built_output) return -1;
+      built_length = product_dns_http_build_request (built_output, capacity, host, endpoint->port, path, wire, length);
+      if (!built_length) { free (built_output); return -1; }
+      uint8_t *exact = realloc (built_output, built_length);
+      if (!exact) { free (built_output); return -1; }
+      built_output = exact;
     }
   else
     {
-      tcp->output = malloc (length + 2);
-      if (!tcp->output) return -1;
-      tcp->output_length = length + 2; allocation (io, length + 2);
-      tcp->output[0] = length >> 8; tcp->output[1] = length;
-      memcpy (tcp->output + 2, wire, length);
+      built_output = malloc (length + 2);
+      if (!built_output) return -1;
+      built_length = length + 2;
+      built_output[0] = length >> 8; built_output[1] = length;
+      memcpy (built_output + 2, wire, length);
     }
+  if (encrypted_transport (transport))
+    {
+      struct sockaddr_storage target_resolver = {0};
+      socklen_t target_len = 0;
+      int have_target = endpoint->family != 0 && selected_address (io, key, &target_resolver, &target_len);
+      for (;;)
+        {
+          tcp_socket_t *best = NULL;
+          for (unsigned i = 0; i < PRODUCT_ROOT_DNS_TCP_SOCKETS; ++i)
+            {
+              tcp_socket_t *cand = &io->tcp[i];
+              if (cand->fd < 0 || !cand->idle_keepalive || !cand->verified || !cand->tls) continue;
+              if (cand->transport != transport || cand->resolver_id != key->resolver_id) continue;
+              if (!endpoint->family && !cand->bootstrap_resolved_family) continue;
+              if (cand->requests_served >= PRODUCT_ROOT_DNS_KEEPALIVE_MAX_REQUESTS) continue;
+              if (cand->deadline <= now) { close_tcp (io, cand); continue; }
+              if (have_target && !same_address (&cand->resolver, cand->resolver_length, &target_resolver, target_len))
+                continue;
+              if (!best || cand->idle_since > best->idle_since) best = cand;
+            }
+          if (!best) break;
+          uint8_t probe = 0;
+          ssize_t peek;
+          do
+            peek = recv (best->fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+          while (peek < 0 && errno == EINTR);
+          if (!(peek < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+            {
+              close_tcp (io, best);
+              continue;
+            }
+          best->idle_keepalive = 0;
+          best->reused_attempt = 1;
+          best->response_started = 0;
+          best->key = *key;
+          best->deadline = deadline;
+          best->output = built_output;
+          best->output_length = built_length;
+          best->output_at = 0;
+          best->header_at = 0;
+          best->input_at = 0;
+          allocation (io, built_length);
+          best->progress = (product_dns_proxy_io_event_t) {
+            .trust_source = io->callbacks.trust_directory ? 2 : 1,
+            .authorization = PRODUCT_DNS_AUTHORIZATION_GRANTED,
+            .tls = PRODUCT_DNS_TLS_AUTHENTICATED,
+            .alpn = transport == PRODUCT_DNS_PROXY_DOH ? (uint8_t) product_dns_tls_alpn_state (best->tls) : 0,
+            .bootstrap = endpoint->family ? PRODUCT_DNS_BOOTSTRAP_NONE : PRODUCT_DNS_BOOTSTRAP_RESOLVED,
+            .connection_family = endpoint->family,
+            .connection_port = endpoint->port,
+          };
+          if (endpoint->family)
+            memcpy (best->progress.connection_address, endpoint->address, 16);
+          else
+            {
+              best->progress.bootstrap_family = best->bootstrap_resolved_family;
+              best->progress.bootstrap_port = best->bootstrap_resolved_port;
+              best->progress.bootstrap_ifindex = best->bootstrap_resolved_ifindex;
+              memcpy (best->progress.bootstrap_address, best->bootstrap_resolved_address, 16);
+              if (best->resolver.ss_family == AF_INET)
+                {
+                  best->progress.connection_family = 4;
+                  best->progress.connection_port = ntohs (((const struct sockaddr_in *) &best->resolver)->sin_port);
+                  memcpy (best->progress.connection_address, &((const struct sockaddr_in *) &best->resolver)->sin_addr, 4);
+                }
+              else if (best->resolver.ss_family == AF_INET6)
+                {
+                  best->progress.connection_family = 6;
+                  best->progress.connection_port = ntohs (((const struct sockaddr_in6 *) &best->resolver)->sin6_port);
+                  memcpy (best->progress.connection_address, &((const struct sockaddr_in6 *) &best->resolver)->sin6_addr, 16);
+                }
+            }
+          if (!io->callbacks.watch (io->context, best->fd, PRODUCT_ROOT_DNS_READ | PRODUCT_ROOT_DNS_WRITE, best->cookie))
+            {
+              close_tcp (io, best);
+              return -1;
+            }
+          ++io->status.tls_reused;
+          progress (io, best);
+          return 1;
+        }
+    }
+  for (unsigned i = 0; i < PRODUCT_ROOT_DNS_TCP_SOCKETS; ++i)
+    if (io->tcp[i].fd < 0) { tcp = &io->tcp[i]; break; }
+  if (!tcp && evict_idle_tcp (io))
+    for (unsigned i = 0; i < PRODUCT_ROOT_DNS_TCP_SOCKETS; ++i)
+      if (io->tcp[i].fd < 0) { tcp = &io->tcp[i]; break; }
+  if (!tcp) { free (built_output); ++io->status.capacity; return 0; }
+  tcp->output = built_output;
+  tcp->output_length = built_length;
+  allocation (io, built_length);
   tcp->key = *key; tcp->deadline = deadline;
   tcp->transport=transport;
+  tcp->resolver_id=(uint8_t)key->resolver_id;
   if(endpoint){
     tcp->progress.trust_source=io->callbacks.trust_directory?2:1;
     if(!endpoint->family){
@@ -526,6 +640,75 @@ static int next_bootstrap_address(product_root_dns_io_t *io,tcp_socket_t *tcp)
 
 static void tcp_failed (product_root_dns_io_t *io, tcp_socket_t *tcp, uint64_t now)
 {
+  if (tcp->reused_attempt && !tcp->response_started && !tcp->idle_keepalive &&
+      tcp->progress.error != -ENOMEM &&
+      encrypted_transport (tcp->transport) && tcp->deadline > now && tcp->output && tcp->output_length)
+    {
+      uint8_t *saved_output = tcp->output;
+      size_t saved_output_length = tcp->output_length;
+      product_dns_proxy_key_t saved_key = tcp->key;
+      uint64_t saved_deadline = tcp->deadline;
+      uint8_t saved_transport = tcp->transport;
+      uint8_t saved_resolver_id = tcp->resolver_id;
+      struct sockaddr_storage saved_resolver = tcp->resolver;
+      socklen_t saved_resolver_length = tcp->resolver_length;
+      uint8_t saved_bs_family = tcp->bootstrap_resolved_family;
+      uint16_t saved_bs_port = tcp->bootstrap_resolved_port;
+      uint32_t saved_bs_ifindex = tcp->bootstrap_resolved_ifindex;
+      uint8_t saved_bs_address[16];
+      memcpy (saved_bs_address, tcp->bootstrap_resolved_address, sizeof (saved_bs_address));
+      tcp->output = NULL;
+      tcp->output_length = 0;
+      close_tcp (io, tcp);
+      tcp->output = saved_output;
+      tcp->output_length = saved_output_length;
+      tcp->key = saved_key;
+      tcp->deadline = saved_deadline;
+      tcp->transport = saved_transport;
+      tcp->resolver_id = saved_resolver_id;
+      tcp->resolver = saved_resolver;
+      tcp->resolver_length = saved_resolver_length;
+      tcp->bootstrap_resolved_family = saved_bs_family;
+      tcp->bootstrap_resolved_port = saved_bs_port;
+      tcp->bootstrap_resolved_ifindex = saved_bs_ifindex;
+      memcpy (tcp->bootstrap_resolved_address, saved_bs_address, sizeof (saved_bs_address));
+      tcp->reused_attempt = 0;
+      tcp->response_started = 0;
+      tcp->progress.trust_source = io->callbacks.trust_directory ? 2 : 1;
+      if (saved_resolver_id && saved_resolver_id <= io->route.endpoint_count)
+        {
+          const sakamoto_product_dns_endpoint_t *ep = &io->route.endpoints[saved_resolver_id - 1];
+          if (ep->family)
+            {
+              tcp->progress.connection_family = ep->family;
+              tcp->progress.connection_port = ep->port;
+              memcpy (tcp->progress.connection_address, ep->address, 16);
+            }
+          else if (saved_bs_family &&
+                   (saved_resolver.ss_family == AF_INET || saved_resolver.ss_family == AF_INET6))
+            {
+              tcp->progress.bootstrap = PRODUCT_DNS_BOOTSTRAP_RESOLVED;
+              tcp->progress.bootstrap_family = saved_bs_family;
+              tcp->progress.bootstrap_port = saved_bs_port;
+              tcp->progress.bootstrap_ifindex = saved_bs_ifindex;
+              memcpy (tcp->progress.bootstrap_address, saved_bs_address, 16);
+              if (saved_resolver.ss_family == AF_INET)
+                {
+                  tcp->progress.connection_family = 4;
+                  tcp->progress.connection_port = ntohs (((const struct sockaddr_in *) &saved_resolver)->sin_port);
+                  memcpy (tcp->progress.connection_address, &((const struct sockaddr_in *) &saved_resolver)->sin_addr, 4);
+                }
+              else
+                {
+                  tcp->progress.connection_family = 6;
+                  tcp->progress.connection_port = ntohs (((const struct sockaddr_in6 *) &saved_resolver)->sin6_port);
+                  memcpy (tcp->progress.connection_address, &((const struct sockaddr_in6 *) &saved_resolver)->sin6_addr, 16);
+                }
+            }
+        }
+      ++io->status.tls_stale_retries;
+      if (open_tcp_socket (io, tcp, SOCK_STREAM) > 0) return;
+    }
   product_dns_proxy_key_t key = tcp->key;
   if(encrypted_transport(tcp->transport)&&!tcp->bootstrap&&!tcp->verified&&tcp->deadline>now&&
      tcp->bootstrap_address_count){
@@ -649,16 +832,50 @@ static void doh_failed(product_root_dns_io_t *io,tcp_socket_t *tcp,int http_resu
   tcp->progress.error=http_result<0?0:tls_error;
   tcp_failed(io,tcp,now);
 }
+static void park_or_close_encrypted(product_root_dns_io_t *io,tcp_socket_t *tcp,int reusable,uint64_t now)
+{
+  if(!reusable||!tcp->tls||!tcp->verified||tcp->fd<0||
+     (unsigned)tcp->requests_served+1U>=PRODUCT_ROOT_DNS_KEEPALIVE_MAX_REQUESTS||
+     product_dns_tls_pending(tcp->tls)){
+    close_tcp(io,tcp);
+    return;
+  }
+  io->status.allocated_bytes-=tcp->output_length;
+  free(tcp->output);tcp->output=NULL;tcp->output_length=tcp->output_at=0;
+  reset_input(io,tcp);
+  if(tcp->http){
+    io->status.allocated_bytes-=sizeof(*tcp->http);
+    free(tcp->http);tcp->http=NULL;
+  }
+  ++tcp->requests_served;
+  tcp->idle_keepalive=1;
+  tcp->reused_attempt=0;
+  tcp->response_started=0;
+  tcp->idle_since=now;
+  tcp->deadline=now+PRODUCT_ROOT_DNS_KEEPALIVE_IDLE_US;
+  tcp->progress_due=0;
+  tcp->bootstrap=0;tcp->bootstrap_address_count=0;tcp->bootstrap_address_at=0;tcp->bootstrap_retry=0;
+  memset(&tcp->key,0,sizeof(tcp->key));
+  memset(&tcp->progress,0,sizeof(tcp->progress));
+  if(!io->callbacks.watch(io->context,tcp->fd,PRODUCT_ROOT_DNS_READ,tcp->cookie))
+    close_tcp(io,tcp);
+}
 static void doh_deliver(product_root_dns_io_t *io,tcp_socket_t *tcp,uint64_t now)
 {
+  product_dns_proxy_key_t key=tcp->key;
+  size_t answer_len=tcp->http->body_at;
+  int reusable=product_dns_http_reusable(tcp->http);
   tcp->progress.http_status=tcp->http->status;tcp->progress.http_age=tcp->http->age;
   progress(io,tcp);
   ++io->status.tcp_received;
-  io->callbacks.answer(io->context,&tcp->key,PRODUCT_DNS_PROXY_DOH,tcp->input,tcp->http->body_at,now);
+  memcpy(io->received,tcp->input,answer_len);
+  park_or_close_encrypted(io,tcp,reusable,now);
+  io->callbacks.answer(io->context,&key,PRODUCT_DNS_PROXY_DOH,io->received,answer_len,now);
 }
-/* HTTP/1.1 response read: the first complete response is the only exchange on this
- * connection. A connection-delimited body is complete only after TLS close_notify;
- * a bare TCP end or any parser failure is a failed attempt, never a partial answer. */
+/* HTTP/1.1 Keep-Alive response read: Content-Length and Transfer-Encoding: chunked
+ * responses delimit each exchange without closing TLS so healthy connections park in
+ * idle_keepalive; close-delimited bodies complete only after TLS close_notify and are
+ * never reused. Any bare TCP EOF, smuggling bytes, or parser failure fails closed. */
 static void doh_read(product_root_dns_io_t *io,tcp_socket_t *tcp,uint64_t now)
 {
   unsigned wanted=0;
@@ -680,6 +897,7 @@ static void doh_read(product_root_dns_io_t *io,tcp_socket_t *tcp,uint64_t now)
       if(result==PRODUCT_DNS_HTTP_DONE){doh_deliver(io,tcp,now);return;}
       doh_failed(io,tcp,result,error,now);return;
     }
+    tcp->response_started=1;
     io->status.tcp_read_bytes+=received;
     size_t consumed=0;
     int result=product_dns_http_feed(tcp->http,buffer,(size_t)received,&consumed);
@@ -719,6 +937,7 @@ static void tls_ready(product_root_dns_io_t *io,tcp_socket_t *tcp,uint64_t now)
     ssize_t received=product_dns_tls_read(tcp->tls,destination,remaining,&wanted);
     if(received==-2){(void)tls_watch(io,tcp,wanted,now);return;}
     if(received<=0){tcp->progress.error=product_dns_tls_error(tcp->tls);tcp_failed(io,tcp,now);return;}
+    tcp->response_started=1;
     io->status.tcp_read_bytes+=received;
     if(tcp->header_at<2){
       tcp->header_at+=received;
@@ -731,9 +950,13 @@ static void tls_ready(product_root_dns_io_t *io,tcp_socket_t *tcp,uint64_t now)
     }else{
       tcp->input_at+=received;
       if(tcp->input_at==tcp->input_length){
+        product_dns_proxy_key_t key=tcp->key;
+        size_t answer_len=tcp->input_length;
         ++io->status.tcp_received;
-        io->callbacks.answer(io->context,&tcp->key,PRODUCT_DNS_PROXY_DOT,tcp->input,tcp->input_length,now);
-        return; /* The callback may cancel this exact socket. */
+        memcpy(io->received,tcp->input,answer_len);
+        park_or_close_encrypted(io,tcp,1,now);
+        io->callbacks.answer(io->context,&key,PRODUCT_DNS_PROXY_DOT,io->received,answer_len,now);
+        return;
       }
     }
   }
@@ -745,6 +968,12 @@ static void tls_ready(product_root_dns_io_t *io,tcp_socket_t *tcp,uint64_t now)
 
 static void tcp_ready (product_root_dns_io_t *io, tcp_socket_t *tcp, unsigned events, uint64_t now)
 {
+  if (tcp->idle_keepalive)
+    {
+      if (tcp->deadline <= now || (events & (PRODUCT_ROOT_DNS_READ | PRODUCT_ROOT_DNS_ERROR)))
+        close_tcp (io, tcp);
+      return;
+    }
   if (tcp->deadline <= now || (events & PRODUCT_ROOT_DNS_ERROR))
     { tcp->progress.error=tcp->deadline<=now?-ETIMEDOUT:-EIO;tcp_failed (io, tcp, now); return; }
   if(!tcp->authorized)return;
@@ -891,7 +1120,10 @@ product_root_dns_io_status_t product_root_dns_io_status (const product_root_dns_
   status.tls_rejected=tls.rejected;status.tls_authenticated=tls.authenticated;
   status.trust_certificates=tls.trust_certificates;
   status.allocated_bytes+=tls.bytes;status.high_water_bytes+=tls.high_water_bytes;
-  for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_SOCKETS;++i)status.tls_connections+=!!io->tcp[i].tls;
+  for(unsigned i=0;i<PRODUCT_ROOT_DNS_TCP_SOCKETS;++i){
+    status.tls_connections+=!!io->tcp[i].tls;
+    status.tls_idle+=io->tcp[i].fd>=0&&io->tcp[i].idle_keepalive;
+  }
   for (unsigned i = 0; i < ROOT_DNS_UPSTREAM_SOCKETS; ++i)
     {
       status.authorizing += io->channels[i].fd >= 0 && !io->channels[i].authorized;

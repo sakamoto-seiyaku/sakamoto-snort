@@ -10,10 +10,10 @@ from pathlib import Path
 import sys
 import re
 
-from batch_common import ROOT, write_fixture
+from batch_common import ROOT, read_packet_graph_sources, write_fixture
 
 PRODUCT = ROOT / "src/product"
-graph = (PRODUCT / "vpp/product_packet_graph.c").read_text()
+graph = read_packet_graph_sources(ROOT)
 admit = (PRODUCT / "vpp/graph/product_packet_batch_admit.inc").read_text()
 completion = (PRODUCT / "vpp/graph/product_packet_batch_completion.inc").read_text()
 

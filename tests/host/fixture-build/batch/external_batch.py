@@ -12,7 +12,7 @@ import sys
 import re
 import hashlib
 
-from batch_common import ROOT, write_fixture
+from batch_common import ROOT, read_packet_graph_sources, write_fixture
 
 SOURCE = ROOT / "src/product/vpp/product_packet_graph.c"
 HEADER = ROOT / "src/product/vpp/product_packet_graph.h"
@@ -20,12 +20,12 @@ HEADER = ROOT / "src/product/vpp/product_packet_graph.h"
 
 def function(source: str, name: str) -> str:
     """Keep the complete actual function, including its preprocessor branches."""
-    match = re.search(r"\n(?:static )?(?:void|int|u32)\s+" + re.escape(name)
-                      + r"\s*\(", source)
+    match = re.search(r"\n(?:static (?:inline )?)?(?:void|int|u32)\s+" + re.escape(name)
+                      + r"\s*\([^;]*?\n\{", source, re.S)
     if match is None:
         raise RuntimeError(f"Missing production function: {name}")
     begin = match.start() + 1
-    opening = source.index("{", match.end())
+    opening = source.index("{", match.end() - 1)
     depth = 1
     end = opening + 1
     while depth:
@@ -37,7 +37,7 @@ def function(source: str, name: str) -> str:
     return source[begin:end] + "\n"
 
 
-source = SOURCE.read_text()
+source = read_packet_graph_sources(ROOT)
 header = HEADER.read_text()
 metadata_begin = source.index("enum\n{\n  PRODUCT_META_ADMITTED")
 metadata_end = source.index("_Static_assert (sizeof (product_packet_completion_frame_t)", metadata_begin)
@@ -96,6 +96,9 @@ typedef struct {
   u8 vpn_multi_queue;
   u8 window_credit;
   u32 enabled, accepting, lifecycle_buffers, lifecycle_obligations, owner_count;
+  u8 root_ct_fastpath_enabled, root_ct_fastpath_degraded;
+  u32 root_ct_fastpath_slot_mask;
+  int (*ct_netlink_clear_override_fn) (uint32_t, uint32_t *);
   product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
   int skimg2_slot;

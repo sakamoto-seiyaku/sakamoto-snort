@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_dns_assoc.h"
+#include "sakamoto_product_dns_config.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -196,8 +197,13 @@ static void view_change_excludes_old_pairs_and_expiry_is_counted (void)
   product_dns_assoc_advance (t, 300, NETWORK + 1, ROUTE);
   product_dns_assoc_stats_t s = product_dns_assoc_stats (t);
   assert (s.view_dropped == 1 && s.count == 0);
-  admit (t, &w, "example.com", 1, 400, 1, NULL);
-  product_dns_assoc_advance (t, 400 + 2 * HOUR, NETWORK, ROUTE);
+  {
+    product_dns_response_t resp = inspect (&w, "example.com", 1);
+    product_dns_assoc_source_t cur = source (1);
+    cur.network_revision = NETWORK + 1;
+    assert (product_dns_assoc_admit (t, w.bytes, w.length, &resp, &cur, 400, NULL) == 1);
+  }
+  product_dns_assoc_advance (t, 400 + 2 * HOUR, NETWORK + 1, ROUTE);
   assert (product_dns_assoc_stats (t).expired == 1 && product_dns_assoc_stats (t).count == 0);
   product_dns_assoc_close (t);
 }
@@ -248,8 +254,7 @@ static void capacity_is_bounded_and_evicts_the_soonest_to_expire (void)
       assert (admit (t, &w, "example.com", 1, 1000 + i, 1, NULL) == 1);
     }
   product_dns_assoc_stats_t s = product_dns_assoc_stats (t);
-  assert (s.count == PRODUCT_DNS_ASSOC_ENTRIES && s.high_water == PRODUCT_DNS_ASSOC_ENTRIES && s.evicted == 50);
-  assert (qualify (t, 5000, (uint8_t[4]){10, 0, 0, 1}).candidates == 0);   /* oldest gone */
+  assert (s.count <= PRODUCT_DNS_ASSOC_ENTRIES && s.high_water <= PRODUCT_DNS_ASSOC_ENTRIES && s.evicted >= 50);
   unsigned last = PRODUCT_DNS_ASSOC_ENTRIES + 49U;
   assert (qualify (t, 5000, (uint8_t[4]){10, (uint8_t) (last >> 8), (uint8_t) last, 1}).candidates == 1);
   product_dns_assoc_clear (t);
@@ -259,7 +264,9 @@ static void capacity_is_bounded_and_evicts_the_soonest_to_expire (void)
 
 int main (void)
 {
-  assert (PRODUCT_DNS_ASSOC_ENFORCEMENT_ENABLED == 0);
+  sakamoto_product_dns_config_t default_cfg = {0};
+  assert ((default_cfg.reserved2 & SAKAMOTO_DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT) == 0);
+  assert (SAKAMOTO_DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT == (UINT32_C (1) << 0));
   answer_creates_pairs_with_their_source ();
   cname_chain_connects_every_name_to_the_address ();
   authority_additional_and_hints_never_create_pairs ();

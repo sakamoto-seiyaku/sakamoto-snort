@@ -280,7 +280,24 @@ static vapi_error_e flow_reply (vapi_ctx_t context, void *opaque, vapi_error_e r
     for (unsigned side = 0; side < 2; side++) {
       const vapi_type_product_flow_query_attribution *a = &in->attribution[side];
       product_observation_attribution_t *b = &entry->attribution[side];
-      if (a->valid > 1 || a->protocols_available > 1
+      _Static_assert (sizeof (*a) == sizeof (*b),
+                      "VAPI attribution wire layout must match product_observation_attribution_t");
+      _Static_assert (offsetof (product_observation_attribution_t, scope_id) == 140,
+                      "scope_id offset must match VAPI attribution padding[4]");
+      _Static_assert (offsetof (product_observation_attribution_t, scope_drop_reason) == 153,
+                      "scope_drop_reason offset must match VAPI attribution protocol_padding[0]");
+      const uint8_t *raw = (const uint8_t *) a;
+      uint32_t scope_id = (uint32_t) raw[140]
+        | ((uint32_t) raw[141] << 8)
+        | ((uint32_t) raw[142] << 16)
+        | ((uint32_t) raw[143] << 24);
+      uint8_t scope_drop_reason = raw[153];
+      uint8_t tail_nz = 0;
+      for (unsigned p = 154; p < 160; p++)
+        tail_nz |= raw[p];
+      if (a->valid > 1 || a->protocols_available > 1 || tail_nz
+          || scope_drop_reason > PRODUCT_SCOPE_DROP_INVALID
+          || (!scope_drop_reason && scope_id)
           || (!a->protocols_available && a->protocol_set)
           || !memchr (a->name, 0, sizeof a->name)) {
         call->invalid = true; return VAPI_OK;
@@ -295,8 +312,10 @@ static vapi_error_e flow_reply (vapi_ctx_t context, void *opaque, vapi_error_e r
       b->actual_action = a->actual_action;
       b->mode = a->mode; b->valid = a->valid;
       memcpy (b->name, a->name, sizeof b->name);
+      b->scope_id = scope_id;
       b->protocol_set = a->protocol_set;
       b->protocols_available = a->protocols_available;
+      b->scope_drop_reason = scope_drop_reason;
     }
   }
   call->code = SAKAMOTO_PRODUCT_OK;

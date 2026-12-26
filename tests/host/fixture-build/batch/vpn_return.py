@@ -8,14 +8,14 @@ from pathlib import Path
 import sys
 import re
 
-from batch_common import ROOT, write_fixture
+from batch_common import ROOT, read_packet_graph_sources, write_fixture
 
 PRODUCT = ROOT / "src/product"
 source = (PRODUCT / "adapters/vpn/product_vpn_tun_adapter.c").read_text()
 tun_header = (PRODUCT / "adapters/vpn/product_vpn_tun_adapter.h").read_text()
 adapter_header = (PRODUCT / "bridge/product_dns_bridge.h").read_text()
 graph_header = (PRODUCT / "vpp/product_packet_graph.h").read_text()
-graph = (PRODUCT / "vpp/product_packet_graph.c").read_text()
+graph = read_packet_graph_sources(ROOT)
 
 
 def adapter_declaration(name):

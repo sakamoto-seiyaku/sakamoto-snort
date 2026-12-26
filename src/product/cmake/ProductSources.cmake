@@ -139,6 +139,11 @@ set(PRODUCT_NATIVE_SOURCES
 set(PRODUCT_PACKET_GRAPH_SOURCE "${PRODUCT_ROOT}/vpp/product_packet_graph.c")
 set(PRODUCT_VPP_FAULT_UNITS
   ${PRODUCT_PACKET_GRAPH_SOURCE}
+  "${PRODUCT_ROOT}/vpp/graph/product_graph_lifecycle.c"
+  "${PRODUCT_ROOT}/vpp/flow/product_flow_evaluate.c"
+  "${PRODUCT_ROOT}/vpp/flow/product_flow_scope.c"
+  "${PRODUCT_ROOT}/vpp/dns/product_dns_datapath.c"
+  "${PRODUCT_ROOT}/vpp/diagnostics/product_graph_status.c"
   "${PRODUCT_ROOT}/vpp/flow/product_flow_end.c"
   "${PRODUCT_ROOT}/vpp/flow/product_flow_expiry.c")
 set(PRODUCT_VPP_SOURCES

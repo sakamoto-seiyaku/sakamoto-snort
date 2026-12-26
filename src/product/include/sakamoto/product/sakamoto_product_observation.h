@@ -39,6 +39,15 @@ enum {
   PRODUCT_DNS_DELIVERY_SOCKET_QUEUED,
 };
 
+typedef enum {
+  PRODUCT_SCOPE_DROP_NONE = 0,
+  PRODUCT_SCOPE_DROP_RATE_LIMITED = 1,
+  PRODUCT_SCOPE_DROP_QUOTA_EXCEEDED = 2,
+  PRODUCT_SCOPE_DROP_MAX_CONNS = 3,
+  PRODUCT_SCOPE_DROP_RETIRED = 4,
+  PRODUCT_SCOPE_DROP_INVALID = 5,
+} product_scope_drop_reason_t;
+
 /* Direction-local provenance; no pointers, source conditions or packet bytes.
  * A segment starts at the counters immediately preceding its first packet. */
 typedef struct {
@@ -46,13 +55,16 @@ typedef struct {
   uint64_t policy_generation, policy_revision, policy_hash, winner;
   uint32_t uid, network;
   uint8_t declared_action, actual_action, mode, valid;
-  uint8_t name[64], padding[4];
+  uint8_t name[64];
+  uint32_t scope_id;
   /* Stable catalog bits at the time this segment's packets were counted.
    * Availability distinguishes no published label from no recognition fact. */
   uint64_t protocol_set;
-  uint8_t protocols_available, protocol_padding[7];
+  uint8_t protocols_available, scope_drop_reason, protocol_padding[6];
 } product_observation_attribution_t;
 _Static_assert (sizeof (product_observation_attribution_t) == 160, "attribution ABI");
+_Static_assert (offsetof (product_observation_attribution_t, scope_id) == 140, "scope_id offset");
+_Static_assert (offsetof (product_observation_attribution_t, scope_drop_reason) == 153, "scope_drop_reason offset");
 
 /* Facts belong to the sampled cumulative boundary, independent of policy segments.
  * No request timeline or DNS association is represented here. */

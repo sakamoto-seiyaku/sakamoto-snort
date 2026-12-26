@@ -28,6 +28,7 @@ typedef struct {
   /* Extensions are owner-local; never serialized as catalog bits. */
   uint32_t extended_protocols; /* 2001 + bit */
   uint8_t last_evidence_tier, ech_seen, grpc_seen, tls_record_sides;
+  uint8_t quic_v2_seen;
   uint32_t bytes;
   uint8_t attempts, available, stop_reason, last_outcome;
   uint32_t payload_packets[2];

@@ -44,7 +44,8 @@ static inline int product_dns_route_doh_path_valid (const uint8_t *path, size_t 
 
 static inline int product_dns_route_valid (const sakamoto_product_dns_config_t *config)
 {
-  if (!config || config->enabled > 1 || config->reserved || config->reserved2 ||
+  if (!config || config->enabled > 1 || config->reserved ||
+      (config->reserved2 & ~SAKAMOTO_DNS_CONFIG_KNOWN_FLAGS_MASK) ||
       config->endpoint_count > SAKAMOTO_DNS_MAX_ENDPOINTS || config->route_count > SAKAMOTO_DNS_MAX_ROUTES ||
       config->exception_count > SAKAMOTO_DNS_MAX_EXCEPTIONS) return 0;
   for (unsigned i = 0; i < SAKAMOTO_DNS_MAX_ENDPOINTS; ++i) {

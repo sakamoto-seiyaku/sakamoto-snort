@@ -16,6 +16,7 @@ while depth:
 callback = 'static void\n' + source[begin:end]
 code = r'''
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 typedef struct { int thread_index; } vlib_main_t;
@@ -25,6 +26,9 @@ typedef struct { unsigned codec_live_bytes, active_operations; } product_dns_res
 typedef struct { unsigned pairs; } product_dns_assoc_t;
 typedef struct {
   unsigned accepting, enabled, generation;
+  uint8_t root_ct_fastpath_enabled, root_ct_fastpath_degraded;
+  uint32_t root_ct_fastpath_slot_mask;
+  int (*ct_netlink_clear_override_fn) (uint32_t, uint32_t *);
   product_dns_owner_t dns_requests[2];
   product_dns_tcp_owner_t dns_tcp[2];
   void *dns_tcp_deferred[2];
@@ -51,7 +55,7 @@ static void product_root_dns_adapter_stop(vlib_main_t *vm) {
   assert(vm && workers_ready); ++dns_adapter_stops;
 }
 static void product_observation_quiesce(void) { ++calls; }
-static void product_fragment_abort(void) { ++calls; }
+static void product_packet_graph_fragment_abort(void) { ++calls; }
 static int product_packet_graph_buffer_debt(void) { ++calls; return debt; }
 static void clib_panic(const char *s) { (void)s; assert(!"live carrier stop"); }
 static void product_packet_graph_policy_writer_lock(product_packet_graph_main_t *g) { (void)g; ++calls; }

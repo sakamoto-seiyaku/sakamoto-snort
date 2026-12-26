@@ -154,10 +154,42 @@ target_link_libraries(sakamoto-product-dns-assoc-test PRIVATE sakamoto_product_d
 target_include_directories(sakamoto-product-dns-assoc-test PRIVATE ${PRODUCT_INCLUDE_DIRS})
 target_compile_options(sakamoto-product-dns-assoc-test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME sakamoto-product-dns-assoc-test COMMAND sakamoto-product-dns-assoc-test)
+set(PHASE_A_DNS_VPP_INC "${CMAKE_CURRENT_BINARY_DIR}/generated/graph/phase_a_dns_vpp.inc")
+add_custom_command(
+  OUTPUT "${PHASE_A_DNS_VPP_INC}"
+  COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/phase_a_vpp.py"
+    dns "${PHASE_A_DNS_VPP_INC}"
+  DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/phase_a_vpp.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/common.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/policy_batch.py"
+    "${PRODUCT_ROOT}/vpp/dns/product_dns_datapath.c"
+    "${PRODUCT_ROOT}/vpp/graph/product_graph_lifecycle.c"
+  VERBATIM)
+add_executable(sakamoto-product-dns-assoc-multiworker-test
+  tests/host/product_dns_assoc_multiworker_test.c
+  "${PHASE_A_DNS_VPP_INC}")
+target_link_libraries(sakamoto-product-dns-assoc-multiworker-test PRIVATE
+  sakamoto_product_dns sakamoto_product_packet sakamoto_product_flow_entry pthread)
+target_include_directories(sakamoto-product-dns-assoc-multiworker-test PRIVATE
+  ${PRODUCT_INCLUDE_DIRS}
+  "${PRODUCT_ROOT}/core/dns"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/graph")
+target_compile_definitions(sakamoto-product-dns-assoc-multiworker-test PRIVATE
+  SAKAMOTO_PRODUCT_HOST_EVIDENCE=1)
+target_compile_options(sakamoto-product-dns-assoc-multiworker-test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME sakamoto-product-dns-assoc-multiworker-test COMMAND sakamoto-product-dns-assoc-multiworker-test)
 add_executable(sakamoto-product-dns-http-test tests/host/product_dns_http_test.c)
 target_link_libraries(sakamoto-product-dns-http-test PRIVATE sakamoto_product_dns)
 target_compile_options(sakamoto-product-dns-http-test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME sakamoto-product-dns-http-test COMMAND sakamoto-product-dns-http-test)
+add_executable(sakamoto-product-dns-http-keepalive-test tests/host/product_dns_http_keepalive_test.c)
+target_link_libraries(sakamoto-product-dns-http-keepalive-test PRIVATE sakamoto_product_root_dns_io sakamoto_product_dns)
+target_include_directories(sakamoto-product-dns-http-keepalive-test PRIVATE ${PRODUCT_INCLUDE_DIRS})
+target_compile_options(sakamoto-product-dns-http-keepalive-test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME sakamoto-product-dns-http-keepalive-test COMMAND python3
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/product_dns_http_keepalive_test.py"
+  $<TARGET_FILE:sakamoto-product-dns-http-keepalive-test>)
 add_executable(sakamoto-product-dns-doh-io-test tests/host/product_dns_doh_io_test.c)
 target_link_libraries(sakamoto-product-dns-doh-io-test PRIVATE sakamoto_product_root_dns_io)
 target_compile_options(sakamoto-product-dns-doh-io-test PRIVATE -Wall -Wextra -Werror)
@@ -653,6 +685,30 @@ target_compile_options(sakamoto-product-flow-lpi-test PRIVATE -Wall -Wextra -Wer
 target_link_libraries(sakamoto-product-flow-lpi-test PRIVATE
   sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types)
 add_test(NAME sakamoto-product-flow-lpi-test COMMAND sakamoto-product-flow-lpi-test)
+set(PHASE_A_SCOPE_VPP_INC "${CMAKE_CURRENT_BINARY_DIR}/generated/graph/phase_a_scope_vpp.inc")
+add_custom_command(
+  OUTPUT "${PHASE_A_SCOPE_VPP_INC}"
+  COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/phase_a_vpp.py"
+    scope "${PHASE_A_SCOPE_VPP_INC}"
+  DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/phase_a_vpp.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/common.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/fixture-build/graph/policy_batch.py"
+    "${PRODUCT_ROOT}/vpp/flow/product_flow_scope.c"
+  VERBATIM)
+add_executable(sakamoto-product-protocol-catalog-46bit-test
+  tests/host/product_protocol_catalog_46bit_test.c
+  "${PHASE_A_SCOPE_VPP_INC}")
+target_compile_options(sakamoto-product-protocol-catalog-46bit-test PRIVATE -Wall -Wextra -Werror)
+target_compile_definitions(sakamoto-product-protocol-catalog-46bit-test PRIVATE
+  SAKAMOTO_PRODUCT_HOST_EVIDENCE=1)
+target_include_directories(sakamoto-product-protocol-catalog-46bit-test PRIVATE
+  ${PRODUCT_INCLUDE_DIRS}
+  "${PRODUCT_ROOT}/core/recognition"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/graph")
+target_link_libraries(sakamoto-product-protocol-catalog-46bit-test PRIVATE
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types sakamoto_product_skimg2)
+add_test(NAME sakamoto-product-protocol-catalog-46bit-test COMMAND sakamoto-product-protocol-catalog-46bit-test)
 add_test(NAME sakamoto-product-protocol-catalog-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/catalog/application_protocol_catalog_contract_test.py")
 

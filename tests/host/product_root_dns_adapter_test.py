@@ -22,7 +22,10 @@ CASES = (
 PROJECTION_INPUTS = (
     "tests/host/fixture-build/safe_io.py",
     "tests/host/fixture-build/graph/common.py", "tests/host/fixture-build/graph/registry.cmake",
-    "tests/host/fixture-build/graph/root_dns.py", "src/product/vpp/product_packet_graph.c",
+    "tests/host/fixture-build/graph/root_dns.py",
+    "src/product/vpp/product_packet_graph_internal.h",
+    "src/product/vpp/product_packet_graph.c",
+    "src/product/vpp/dns/product_dns_datapath.c",
     "src/product/bridge/product_dns_bridge.h", "src/product/vpp/dns/product_dns_owner.inc",
     "tests/host/product_root_dns_tls_view_test.inc",
 )

@@ -17,6 +17,14 @@ function(product_register_graph_fixtures)
   set(out "${CMAKE_CURRENT_BINARY_DIR}/generated/graph")
   set(common "${gen}/common.py" "${gen}/../safe_io.py" "${gen}/registry.cmake")
   set(graph ${PRODUCT_PACKET_GRAPH_SOURCE})
+  set(graph_all
+    "${PRODUCT_VPP_DIR}/product_packet_graph_internal.h"
+    ${PRODUCT_PACKET_GRAPH_SOURCE}
+    "${PRODUCT_VPP_DIR}/graph/product_graph_lifecycle.c"
+    "${PRODUCT_VPP_DIR}/flow/product_flow_evaluate.c"
+    "${PRODUCT_VPP_DIR}/flow/product_flow_scope.c"
+    "${PRODUCT_VPP_DIR}/dns/product_dns_datapath.c"
+    "${PRODUCT_VPP_DIR}/diagnostics/product_graph_status.c")
   set(bridge "${PRODUCT_ROOT}/bridge/product_dns_bridge.h")
   set(mark "${host}/product_root_dns_mark_fixture.py")
   set(owner "${PRODUCT_VPP_DIR}/dns/product_dns_owner.inc")
@@ -54,13 +62,13 @@ function(product_register_graph_fixtures)
   # P02/P03. DNS -> policy exports the configured batch ABI to its consumers.
   add_custom_command(OUTPUT "${out}/dns-graph.c"
     COMMAND python3 -B "${gen}/dns_graph.py" "${out}/dns-graph.c"
-    DEPENDS ${common} "${gen}/dns_graph.py" ${graph} ${bridge} VERBATIM)
+    DEPENDS ${common} "${gen}/dns_graph.py" ${graph_all} ${bridge} VERBATIM)
   product_graph_fixture(sakamoto-fixture-dns-graph ON
     SOURCES "${out}/dns-graph.c" $<TARGET_OBJECTS:sakamoto_graph_dns_units_obj>)
 
   add_custom_command(OUTPUT "${out}/dns-tcp-graph.c"
     COMMAND python3 -B "${gen}/dns_tcp_graph.py" "${out}/dns-tcp-graph.c"
-    DEPENDS ${common} "${gen}/dns_tcp_graph.py" ${graph} ${mark} ${owner} VERBATIM)
+    DEPENDS ${common} "${gen}/dns_tcp_graph.py" ${graph_all} ${mark} ${owner} VERBATIM)
   product_graph_fixture(sakamoto-fixture-dns-tcp-graph ON
     SOURCES "${out}/dns-tcp-graph.c" $<TARGET_OBJECTS:sakamoto_graph_dns_units_obj> ${tcp}
     LIBRARIES ${dns} m)
@@ -72,7 +80,7 @@ function(product_register_graph_fixtures)
     set(headers "${dir}/root_dns_projection.inc" "${dir}/vlib/vlib.h" "${dir}/vlib/file.h")
     add_custom_command(OUTPUT ${headers}
       COMMAND python3 -B "${gen}/root_dns.py" "${dir}"
-      DEPENDS ${common} "${gen}/root_dns.py" ${graph} ${bridge} ${owner}
+      DEPENDS ${common} "${gen}/root_dns.py" ${graph_all} ${bridge} ${owner}
         "${host}/product_root_dns_tls_view_test.inc" VERBATIM)
     if(variant STREQUAL "adapter")
       set(units "${host}/product_root_dns_adapter_test.c"
@@ -117,7 +125,7 @@ function(product_register_graph_fixtures)
   endif()
   add_custom_command(OUTPUT ${units} "${dir}/source.path"
     COMMAND python3 -B "${gen}/match_evidence.py" "${dir}" --source "${source}"
-    DEPENDS ${common} "${gen}/match_evidence.py" "${source}" ${inputs} VERBATIM)
+    DEPENDS ${common} "${gen}/match_evidence.py" "${source}" ${graph_all} ${inputs} VERBATIM)
   product_graph_fixture(sakamoto-fixture-l4-match-evidence-as OFF
     SOURCES ${units} GENERATED_INPUTS "${dir}/source.path"
     COMPILE_OPTIONS -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie
@@ -125,7 +133,7 @@ function(product_register_graph_fixtures)
 
   # P06/P07: the shared policy generator owns the VPP seam, evidence and
   # qualification macros. Only availability changes the proxy implementation.
-  set(policy_inputs ${common} "${gen}/policy_batch.py" ${graph} ${PRODUCT_ROOT_NFQUEUE_SOURCE}
+  set(policy_inputs ${common} "${gen}/policy_batch.py" ${graph_all} ${PRODUCT_ROOT_NFQUEUE_SOURCE}
     ${mark} "${PRODUCT_ROOT}/adapters/root/product_root_dns_tcp_mark.h" ${proxy}
     "${PRODUCT_ROOT}/core/graph/product_match_evidence.c"
     "${host}/fixtures/product_packet_graph_host_fixtures.inc"
@@ -205,7 +213,7 @@ function(product_register_graph_fixtures)
   # V3 Cut 2-4 prebuilt host fixtures (zero runtime compilation under B10).
   add_custom_command(OUTPUT "${out}/consumer-terminal.c"
     COMMAND python3 -B "${gen}/consumer_terminal.py" "${out}/consumer-terminal.c"
-    DEPENDS ${common} "${gen}/consumer_terminal.py" ${graph}
+    DEPENDS ${common} "${gen}/consumer_terminal.py" ${graph_all}
       "${PRODUCT_VPP_DIR}/graph/product_packet_batch_admit.inc" VERBATIM)
   product_graph_fixture(sakamoto-fixture-consumer-terminal ON
     SOURCES "${out}/consumer-terminal.c" ${PRODUCT_PACKET_SOURCE}
@@ -223,7 +231,7 @@ function(product_register_graph_fixtures)
 
   add_custom_command(OUTPUT "${out}/flow-pools-lifecycle.c"
     COMMAND python3 -B "${gen}/flow_pools_lifecycle.py" "${out}/flow-pools-lifecycle.c"
-    DEPENDS ${common} "${gen}/flow_pools_lifecycle.py" ${graph} VERBATIM)
+    DEPENDS ${common} "${gen}/flow_pools_lifecycle.py" ${graph_all} VERBATIM)
   product_graph_fixture(sakamoto-fixture-flow-pools-lifecycle OFF
     SOURCES "${out}/flow-pools-lifecycle.c"
     COMPILE_OPTIONS -O1 -g -fno-pie -fsanitize=address,undefined -fno-omit-frame-pointer

@@ -2,9 +2,9 @@
 from pathlib import Path
 import re
 import sys
-from common import ROOT, write
+from common import ROOT, read_packet_graph_sources, write
 
-GRAPH = (ROOT / 'src/product/vpp/product_packet_graph.c').read_text()
+GRAPH = read_packet_graph_sources(ROOT)
 
 
 def function(name, result):

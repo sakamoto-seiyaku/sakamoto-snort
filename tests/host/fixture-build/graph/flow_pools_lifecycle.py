@@ -6,28 +6,35 @@ from __future__ import annotations
 import pathlib
 import sys
 
-from common import ROOT, write
+from common import ROOT, read_packet_graph_sources, write
 
 GRAPH_C = ROOT / "src/product/vpp/product_packet_graph.c"
+_GRAPH_TEXT = read_packet_graph_sources(ROOT)
 
 
 def extract_function(path: pathlib.Path, name: str, prefix: str) -> str:
-    text = path.read_text()
+    text = _GRAPH_TEXT if path == GRAPH_C else path.read_text()
+    prefixes = [prefix]
+    if prefix.startswith("static "):
+        prefixes.append(prefix[len("static "):])
     start = -1
-    for sep in ("\n", " "):
-        marker = f"{prefix}{sep}{name} ("
-        pos = 0
-        while True:
-            idx = text.find(marker, pos)
-            if idx < 0:
+    for pfx in prefixes:
+        for sep in ("\n", " "):
+            marker = f"{pfx}{sep}{name} ("
+            pos = 0
+            while True:
+                idx = text.find(marker, pos)
+                if idx < 0:
+                    break
+                close_paren = text.find(")", idx)
+                next_semi = text.find(";", close_paren)
+                next_brace = text.find("{", close_paren)
+                if next_brace >= 0 and (next_semi < 0 or next_brace < next_semi):
+                    start = idx
+                    break
+                pos = idx + len(marker)
+            if start >= 0:
                 break
-            close_paren = text.find(")", idx)
-            next_semi = text.find(";", close_paren)
-            next_brace = text.find("{", close_paren)
-            if next_brace >= 0 and (next_semi < 0 or next_brace < next_semi):
-                start = idx
-                break
-            pos = idx + len(marker)
         if start >= 0:
             break
     if start < 0:
@@ -41,7 +48,10 @@ def extract_function(path: pathlib.Path, name: str, prefix: str) -> str:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return text[start : idx + 1]
+                body = text[start : idx + 1]
+                if prefix.startswith("static ") and not body.startswith("static "):
+                    body = "static " + body
+                return body
     raise RuntimeError(f"unterminated {name}")
 
 
@@ -379,7 +389,7 @@ int main (void)
   assert(product_packet_graph_flow_pools_reset(&g) == 1);
   for (u32 w = 0; w < 4; ++w) {
     assert(g.flow_pools[w] && g.flow_scopes[w] && g.flow_plans[w]);
-    assert(g.http_txn_scratch[w] && g.dns_assoc[w]);
+    assert(g.http_txn_scratch[w] && (w == 0 ? g.dns_assoc[0] != NULL : g.dns_assoc[w] == NULL));
     g.flow_scopes[w][15].bindings[0].active = 1;
   }
   product_packet_graph_flow_pools_flush(&g);

@@ -30,7 +30,7 @@ packet=(root/'src/product/core/packet/product_packet.c').read_text()
 assert len(re.findall(r'^product_owner_assign \(',packet,re.M))==1
 admit=packet[packet.index('product_packet_admit ('):packet.index('product_packet_owner_guard (')]
 assert admit.count('product_owner_assign (')==1
-restore=(root/'src/product/vpp/product_packet_graph.c').read_text().split('product_lease_from_metadata (',1)[1].split('invalid_span:',1)[0]
+restore=(root/'src/product/vpp/product_packet_graph_internal.h').read_text().split('product_lease_from_metadata (',1)[1].split('invalid_span:',1)[0]
 assert not re.search(r'\b(?:product_owner_assign|endpoint_compare|hash_bytes|memcmp)\s*\(',restore)
 print('S207 single assignment interface and removed-domain audit: PASS')
 PY_AUDIT

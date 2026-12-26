@@ -27,21 +27,51 @@
         "rtp",
         "rtcp",
         "sip",
-        "dtls"
+        "dtls",
+        "mqtt",
+        "http2",
+        "redis",
+        "mysql",
+        "postgresql",
+        "smb",
+        "ntp",
+        "bgp",
+        "modbus",
+        "bittorrent",
+        "ldap",
+        "snmp",
+        "syslog",
+        "memcached",
+        "amqp",
+        "irc",
+        "imap",
+        "pop3",
+        "kerberos",
+        "tftp",
+        "dhcp",
+        "rtsp",
+        "websocket"
       ],
       "description": "Stable ApplicationProtocolKey used by authoring/import/export/API."
     },
     "category": {
       "type": "string",
       "enum": [
+        "database",
+        "directory",
         "file-transfer",
+        "industrial",
         "infrastructure",
         "mail",
+        "messaging",
+        "network",
+        "p2p",
         "proxy",
         "realtime",
         "remote-access",
         "vpn",
-        "web"
+        "web",
+        "web-extended"
       ],
       "description": "Authoring/presentation selector expanded to exact protocol IDs at Apply."
     }

@@ -7,6 +7,11 @@
 #define SAKAMOTO_DNS_MAX_ROUTES 8U
 #define SAKAMOTO_DNS_MAX_EXCEPTIONS 32U
 
+/* Runtime flags carried in sakamoto_product_dns_config_t.reserved2 (offset 44).
+ * Unknown bits are rejected Fail-Closed; default is 0 (disabled). */
+#define SAKAMOTO_DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT UINT32_C(0x1)
+#define SAKAMOTO_DNS_CONFIG_KNOWN_FLAGS_MASK UINT32_C(0x1)
+
 typedef struct {
     uint32_t transport, family, port, reserved;
     uint8_t address[16], identity[256];

@@ -2,6 +2,12 @@
 
 #define PRODUCT_HOST_FIXTURE_WORKERS 2
 
+static const char *const product_vector_names[PRODUCT_GRAPH_VECTOR_COUNT] = {
+  "ipv4-tcp-forward", "ipv4-tcp-reverse", "ipv4-udp-forward",
+  "ipv4-udp-reverse", "ipv6-tcp-forward", "ipv6-tcp-reverse",
+  "ipv6-udp-forward", "ipv6-udp-reverse",
+};
+
 /* Private Host fixtures; included in the graph's original translation unit. */
 static u32
 product_ipv4_fixture (u8 *packet, u8 protocol, u32 source, u16 source_port,

@@ -878,8 +878,8 @@ static void root_dns_sync (root_dns_owner_t *owner, u64 now)
     owner->io = product_root_dns_io_open (owner->generation, &route, owner->profile == 2 ? 0 : PRODUCT_ROOT_DNS_SOCKET_MARK,
       &owner->socket_sequence, &io_callbacks, owner, now);
   if (owner->io) owner->proxy = product_dns_proxy_open (owner->generation, &route, &root_dns_proxy_callbacks, owner);
-  /* The owner's association table outlives this proxy and every DNS reconfiguration. */
-  if (owner->proxy) product_dns_proxy_association (owner->proxy, product_packet_graph_main.dns_assoc[owner - root_dns_owners]);
+  /* All workers share the process-wide lock-free seqlock association table at dns_assoc[0]. */
+  if (owner->proxy) product_dns_proxy_association (owner->proxy, product_packet_graph_main.dns_assoc[0]);
   if (owner->proxy) {
     product_dns_proxy_resources_t baseline = product_dns_proxy_resources (owner->proxy);
     owner->proxy_baseline_bytes = baseline.owned_bytes;
@@ -1617,7 +1617,7 @@ void product_dns_bridge_vpn_invalidate (void *execution, uint64_t generation, ui
   if (owner->profile != 2 || generation != owner->generation || owner->stopping) return;
   for (unsigned i = 0; i < PRODUCT_DNS_PROXY_SOCKETS; ++i)
     if (owner->vpn_bindings[i].epoch == epoch) {
-      product_dns_proxy_advance (owner->proxy, root_dns_now (vm), owner->network_revision + 1, owner->route_revision);
+      product_dns_proxy_stop (owner->proxy, root_dns_now (vm));
       product_dns_proxy_close (owner->proxy); owner->proxy = NULL;
       product_root_dns_io_close (owner->io); owner->io = NULL;
       __atomic_store_n (&owner->ready, 0, __ATOMIC_RELEASE); owner->retry_at = 0;
@@ -1821,8 +1821,13 @@ static clib_error_t *root_dns_status_cli (vlib_main_t *vm, unformat_input_t *inp
         (unsigned long long)core.cache_bytes,(unsigned long long)core.cache_high_water_bytes,
         (unsigned long long)core.cache_hits,(unsigned long long)core.cache_misses,
         (unsigned long long)core.cache_evictions,(unsigned long long)core.cache_skipped);
-      const product_dns_assoc_t *table = i < PRODUCT_GRAPH_WORKERS ? product_packet_graph_main.dns_assoc[i] : NULL;
+      const product_dns_assoc_t *table = product_packet_graph_main.dns_assoc[0];
       product_dns_assoc_stats_t assoc = product_dns_assoc_stats (table);
+      product_policy_snapshot_t assoc_snap;
+      product_policy_snapshot_acquire_dns_only (&product_packet_graph_main, &assoc_snap);
+      unsigned assoc_enforced =
+        (assoc_snap.dns_bank->dns.reserved2 & SAKAMOTO_DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT) ? 1U : 0U;
+      product_policy_snapshot_release (&product_packet_graph_main, &assoc_snap);
       vlib_cli_output(vm,"dns.assoc owner=%u generation=%llu route_revision=%llu network_revision=%llu entries=%u entry_limit=%u high_water=%u bytes=%llu window_us=%llu admitted=%llu refreshed=%llu expired=%llu evicted=%llu view_dropped=%llu skipped=%llu rejected=%llu enforcement=%u",
         i,(unsigned long long)owner->generation,(unsigned long long)owner->route_revision,
         (unsigned long long)owner->network_revision,assoc.count,PRODUCT_DNS_ASSOC_ENTRIES,assoc.high_water,
@@ -1830,14 +1835,15 @@ static clib_error_t *root_dns_status_cli (vlib_main_t *vm, unformat_input_t *inp
         (unsigned long long)assoc.admitted,(unsigned long long)assoc.refreshed,
         (unsigned long long)assoc.expired,(unsigned long long)assoc.evicted,
         (unsigned long long)assoc.view_dropped,(unsigned long long)assoc.skipped,
-        (unsigned long long)assoc.rejected,(unsigned)PRODUCT_DNS_ASSOC_ENFORCEMENT_ENABLED);
+        (unsigned long long)assoc.rejected,assoc_enforced);
       product_root_dns_io_status_t io = product_root_dns_io_status (owner->io);
-      vlib_cli_output(vm,"dns.tls owner=%u generation=%llu connections=%u connection_limit=%u authenticated=%u started=%llu verified=%llu failed=%llu bytes=%llu high_water_bytes=%llu trust_certificates=%u trust_certificate_limit=%u trust_byte_limit=%u owner_byte_limit=%u connection_byte_limit=%u rejected=%llu",
+      vlib_cli_output(vm,"dns.tls owner=%u generation=%llu connections=%u connection_limit=%u authenticated=%u started=%llu verified=%llu failed=%llu bytes=%llu high_water_bytes=%llu trust_certificates=%u trust_certificate_limit=%u trust_byte_limit=%u owner_byte_limit=%u connection_byte_limit=%u rejected=%llu reused=%llu stale_retries=%llu idle=%u",
         i,(unsigned long long)owner->generation,io.tls_connections,PRODUCT_ROOT_DNS_TCP_SOCKETS,
         io.tls_authenticated,(unsigned long long)io.tls_started,(unsigned long long)io.tls_verified,
         (unsigned long long)io.tls_failed,(unsigned long long)io.tls_bytes,(unsigned long long)io.tls_high_water_bytes,
         io.trust_certificates,PRODUCT_DNS_TLS_TRUST_CERTIFICATES,PRODUCT_DNS_TLS_TRUST_BYTES,
-        PRODUCT_DNS_TLS_OWNER_BYTES,PRODUCT_DNS_TLS_CONNECTION_BYTES,(unsigned long long)io.tls_rejected);
+        PRODUCT_DNS_TLS_OWNER_BYTES,PRODUCT_DNS_TLS_CONNECTION_BYTES,(unsigned long long)io.tls_rejected,
+        (unsigned long long)io.tls_reused,(unsigned long long)io.tls_stale_retries,io.tls_idle);
       const sakamoto_product_network_snapshot_t *original = product_network_snapshot_current ();
       vlib_cli_output(vm,"dns.bootstrap owner=%u generation=%llu started=%llu received=%llu failed=%llu original_network_revision=%llu original_dns_count=%u original_dns_ifindex=%u address_limit=%u",
         i,(unsigned long long)owner->generation,(unsigned long long)io.bootstrap_started,

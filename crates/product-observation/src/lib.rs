@@ -9,20 +9,36 @@ use serde::{Deserialize, Serialize};
 mod protocol_catalog;
 
 pub fn protocol_label(bit: u32) -> Option<(u32, &'static str)> {
-    protocol_catalog::APPLICATION_PROTOCOL_CATALOG
-        .iter()
-        .filter(|entry| entry.status == "active")
-        .nth(bit as usize)
-        .map(|entry| (entry.id, entry.key))
+    match bit {
+        protocol_catalog::APPLICATION_PROTOCOL_BIT_ECH_SEEN => {
+            Some((protocol_catalog::APPLICATION_PROTOCOL_ID_ECH_SEEN, "ech-seen"))
+        }
+        protocol_catalog::APPLICATION_PROTOCOL_BIT_QUIC_V2_SEEN => {
+            Some((protocol_catalog::APPLICATION_PROTOCOL_ID_QUIC_V2_SEEN, "quic-v2-seen"))
+        }
+        protocol_catalog::APPLICATION_PROTOCOL_BIT_GRPC_SEEN => {
+            Some((protocol_catalog::APPLICATION_PROTOCOL_ID_GRPC_SEEN, "grpc-seen"))
+        }
+        _ => protocol_catalog::APPLICATION_PROTOCOL_CATALOG
+            .iter()
+            .filter(|entry| entry.status == "active")
+            .nth(bit as usize)
+            .map(|entry| (entry.id, entry.key)),
+    }
 }
 
 /// Stored windows retain released identities even after a later catalog
 /// marks an ID reserved. Live bit positions still use active entries only.
 pub fn historical_protocol_label(id: u32) -> Option<&'static str> {
-    protocol_catalog::APPLICATION_PROTOCOL_CATALOG
-        .iter()
-        .find(|entry| entry.id == id)
-        .map(|entry| entry.key)
+    match id {
+        protocol_catalog::APPLICATION_PROTOCOL_ID_ECH_SEEN => Some("ech-seen"),
+        protocol_catalog::APPLICATION_PROTOCOL_ID_QUIC_V2_SEEN => Some("quic-v2-seen"),
+        protocol_catalog::APPLICATION_PROTOCOL_ID_GRPC_SEEN => Some("grpc-seen"),
+        _ => protocol_catalog::APPLICATION_PROTOCOL_CATALOG
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.key),
+    }
 }
 
 pub fn protocol_mask() -> u64 {
@@ -30,7 +46,11 @@ pub fn protocol_mask() -> u64 {
         .iter()
         .filter(|entry| entry.status == "active")
         .count();
-    if count == 64 { u64::MAX } else { (1u64 << count) - 1 }
+    let catalog_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
+    catalog_mask
+        | (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_ECH_SEEN)
+        | (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_QUIC_V2_SEEN)
+        | (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_GRPC_SEEN)
 }
 
 #[repr(C)]
@@ -164,10 +184,11 @@ pub struct LiveFlowAttribution {
     pub mode: u8,
     pub valid: u8,
     pub name: [u8; 64],
-    pub padding: [u8; 4],
+    pub scope_id: u32,
     pub protocol_set: u64,
     pub protocols_available: u8,
-    pub protocol_padding: [u8; 7],
+    pub scope_drop_reason: u8,
+    pub protocol_padding: [u8; 6],
 }
 
 impl Default for LiveFlowAttribution {
@@ -175,8 +196,8 @@ impl Default for LiveFlowAttribution {
         segment:0,start_packets:0,start_bytes:0,activity_utc_us:0,
         policy_generation:0,policy_revision:0,policy_hash:0,winner:0,
         uid:0,network:0,declared_action:0,actual_action:0,mode:0,valid:0,
-        name:[0;64],padding:[0;4],protocol_set:0,protocols_available:0,
-        protocol_padding:[0;7],
+        name:[0;64],scope_id:0,protocol_set:0,protocols_available:0,
+        scope_drop_reason:0,protocol_padding:[0;6],
     }}
 }
 
@@ -204,6 +225,8 @@ impl LiveFlowAttribution {
             "protocols_available":self.protocols_available != 0,
             "protocol_set":self.protocol_set.to_string(),
             "protocol_labels":published_labels(self.protocol_set),
+            "scope_id":self.scope_id,
+            "scope_drop_reason":self.scope_drop_reason,
         })
     }
 }
@@ -314,6 +337,10 @@ pub struct Attribution {
     pub protocol_set: u64,
     #[serde(default)]
     pub protocols_available: bool,
+    #[serde(default)]
+    pub scope_id: u32,
+    #[serde(default)]
+    pub scope_drop_reason: u8,
 }
 
 /// A retained latest fact, not a complete request history or delivery assertion.
@@ -427,10 +454,13 @@ fn decode_attribution(data: &[u8], offset: usize) -> Option<Attribution> {
     let u64_at = |n| u64::from_le_bytes(data[n..n + 8].try_into().unwrap());
     let name = &data[offset + 76..offset + 140];
     let end = name.iter().position(|b| *b == 0)?;
+    let scope_id = u32_at(offset + 140);
+    let scope_drop_reason = data[offset + 153];
     if name[end..].iter().any(|b| *b != 0)
-        || data[offset + 140..offset + 144] != [0; 4]
+        || scope_drop_reason > 5
+        || (scope_drop_reason == 0 && scope_id != 0)
         || data[offset + 152] > 1
-        || data[offset + 153..offset + 160] != [0; 7]
+        || data[offset + 154..offset + 160] != [0; 6]
         || data[offset + 75] > 1 { return None; }
     Some(Attribution {
         segment: u64_at(offset), start_packets: u64_at(offset + 8),
@@ -442,6 +472,7 @@ fn decode_attribution(data: &[u8], offset: usize) -> Option<Attribution> {
         mode: data[offset + 74], valid: data[offset + 75] != 0,
         name: std::str::from_utf8(&name[..end]).ok()?.into(),
         protocol_set: u64_at(offset + 144), protocols_available: data[offset + 152] != 0,
+        scope_id, scope_drop_reason,
     })
 }
 impl TargetNames {
@@ -513,7 +544,7 @@ impl FlowRecord {
                 && self
                     .attribution
                     .iter()
-                    .all(|a| !a.valid || (matches!(a.actual_action, 2 | 3) && a.winner != 0)))
+                    .all(|a| !a.valid || (matches!(a.actual_action, 2 | 3) && (a.winner != 0 || a.scope_drop_reason != 0))))
     }
 
     pub fn decode(data: &[u8]) -> Option<Self> {

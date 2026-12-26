@@ -5,8 +5,8 @@
 #include "product_svi.h"
 #include <string.h>
 
-_Static_assert (PRODUCT_PROTOCOL_CATALOG_COUNT <= PRODUCT_RECOGNITION_RESULTS,
-                "recognition sequence holds every mapped catalog result");
+_Static_assert (PRODUCT_LPI_MAX_ATTEMPTS <= PRODUCT_RECOGNITION_RESULTS,
+                "recognition sequence holds bounded per-attempt results");
 
 _Static_assert (PRODUCT_LPI_MAX_ATTEMPTS <= UINT8_MAX / 2, "Compact payload ordinal");
 
@@ -17,6 +17,7 @@ static void record_result (product_lpi_state_t *state, uint32_t id, unsigned sid
   unsigned bit = (unsigned) __builtin_ctzll (mask);
   for (unsigned i = 0; i < state->result_count; ++i)
     if (state->sequence[i].bit == bit) return;
+  if (state->result_count >= PRODUCT_RECOGNITION_RESULTS) return;
   unsigned i = state->result_count++;
   state->sequence[i].bit = (uint8_t) bit;
   state->sequence[i].packet_side = (uint8_t) (state->attempts * 2U + side);
@@ -318,6 +319,7 @@ product_flow_entry_status_t product_flow_entry_identify (
   uint32_t prev_ext_protocols = state->extended_protocols;
   uint8_t prev_available = state->available;
   uint8_t prev_ech = state->ech_seen;
+  uint8_t prev_quic_v2 = state->quic_v2_seen;
   uint8_t prev_grpc = state->grpc_seen;
   uint64_t previous = product_flow_scheduled_deadline (entry);
   product_flow_sni_observe (entry, facts, payload, length);
@@ -372,20 +374,32 @@ product_flow_entry_status_t product_flow_entry_identify (
   state->last_evidence_tier = verified.evidence_tier;
   if (id && id != 1003 && (verified.status == SVI_PENDING || id != verified.protocol_id))
     state->last_evidence_tier = 4;
-  if (verified.detail_flags & SVI_ECH) state->ech_seen = 1;
-  if (verified.detail_flags & SVI_GRPC) state->grpc_seen = 1;
+  uint64_t feature_flags = 0;
+  if (verified.detail_flags & SVI_ECH) {
+    state->ech_seen = 1;
+    feature_flags |= PRODUCT_PROTOCOL_FLAG_ECH_SEEN;
+  }
+  if (verified.detail_flags & SVI_QUIC_V2) {
+    state->quic_v2_seen = 1;
+    feature_flags |= PRODUCT_PROTOCOL_FLAG_QUIC_V2_SEEN;
+  }
+  if (verified.detail_flags & SVI_GRPC) {
+    state->grpc_seen = 1;
+    feature_flags |= PRODUCT_PROTOCOL_FLAG_GRPC_SEEN;
+  }
   if (id >= 2001 && id <= 2023) state->extended_protocols |= UINT32_C (1) << (id - 2001);
   unsigned companion = id == 1010 ? 1003 : id == 2023 ? 1002 : 0;
   record_result (state, id, side);
   record_result (state, companion, side);
   uint64_t result = product_protocol_bit (id) | product_protocol_bit (companion)
-                  | product_protocol_bit (sni_id);
+                  | product_protocol_bit (sni_id) | feature_flags;
   state->last_outcome = result ? PRODUCT_LPI_MAPPED : id ? PRODUCT_LPI_UNMAPPED : PRODUCT_LPI_MISS;
   state->protocols |= result;
   state->available = state->protocols != 0;
   if (state->protocols != prev_protocols || state->available != prev_available
       || state->extended_protocols != prev_ext_protocols
-      || state->ech_seen != prev_ech || state->grpc_seen != prev_grpc)
+      || state->ech_seen != prev_ech || state->quic_v2_seen != prev_quic_v2
+      || state->grpc_seen != prev_grpc)
     entry->policy_recog_rev = (uint8_t) ((entry->policy_recog_rev + 1U) & 0x7FU);
   if (state->attempts == PRODUCT_LPI_MAX_ATTEMPTS)
     state->stop_reason = PRODUCT_LPI_STOP_PACKET_BUDGET;

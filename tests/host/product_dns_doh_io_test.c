@@ -139,6 +139,8 @@ int main(int argc,char **argv)
   }
   assert(product_root_dns_io_status(io).allocated_bytes<=product_root_dns_io_reservation());
   product_root_dns_io_cancel(io,&key);
+  if(!strcmp(expect,"answer"))
+    product_root_dns_io_expire(io,monotonic_us()+PRODUCT_ROOT_DNS_KEEPALIVE_IDLE_US+1);
   assert_released(io,baseline);
   assert(product_root_dns_io_status(io).tls_bytes-opened.tls_bytes<=4096);
   product_root_dns_io_close(io);

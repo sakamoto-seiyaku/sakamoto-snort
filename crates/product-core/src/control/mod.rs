@@ -239,13 +239,17 @@ pub fn dispatch_management_with_ct_fastpath(
     // ADR-0011: All policy queries and edits are owned by the privileged Rust
     // `PolicyAuthority` and work both offline (stopped/paused, active_revision=0)
     // and online (atomic save -> SKIMG002 compile -> live VPP publish).
-    // ADR-0012: Live SKIMG002 policy mutations run inside the three-phase
-    // zero-escape `ct-fastpath` protocol (freeze/epoch -> publish -> resume).
-    let mutating_skimg2 = matches!(
+    // ADR-0012 / ADR-0014: Live policy and DNS config mutations run inside the
+    // three-phase zero-escape `ct-fastpath` protocol (freeze/epoch -> publish -> resume).
+    let mutating_live_policy = matches!(
         request,
-        RulesImport { .. } | RulesClear { .. } | RulesSetNetworkGate { .. }
+        RulesImport { .. }
+            | RulesClear { .. }
+            | RulesSetNetworkGate { .. }
+            | RulesSetDns { .. }
+            | RulesSetDnsSpec { .. }
     );
-    if mutating_skimg2 {
+    if mutating_live_policy {
         if let (Some(live_core), Some((coord, apply_epoch))) =
             (core.as_deref_mut(), ct_fastpath.as_mut())
         {

@@ -44,7 +44,7 @@ size_t product_dns_http_build_request(uint8_t *out, size_t capacity, const char 
   char head[PRODUCT_DNS_HTTP_PATH_BYTES+PRODUCT_DNS_HTTP_HOST_BYTES+256];
   written=snprintf(head,sizeof(head),
     "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/dns-message\r\n"
-    "Accept: application/dns-message\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+    "Accept: application/dns-message\r\nContent-Length: %zu\r\nConnection: keep-alive\r\n\r\n",
     path,authority,dns_length);
   if(written<=0||(size_t)written>=sizeof(head)||(size_t)written+dns_length>capacity)return 0;
   memcpy(out,head,(size_t)written);memcpy(out+written,dns,dns_length);
@@ -55,6 +55,22 @@ void product_dns_http_init(product_dns_http_response_t *r, uint8_t *body, size_t
 {
   memset(r,0,sizeof(*r));
   r->body=body;r->body_cap=capacity;r->state=S_STATUS;
+}
+
+void product_dns_http_reset(product_dns_http_response_t *r)
+{
+  if(!r)return;
+  uint8_t *body=r->body;
+  size_t cap=r->body_cap;
+  product_dns_http_init(r,body,cap);
+}
+
+int product_dns_http_reusable(const product_dns_http_response_t *r)
+{
+  if(!r||r->state!=S_DONE)return 0;
+  if(r->close_delimited||r->connection_close)return 0;
+  if(r->http_10&&!r->connection_keep_alive)return 0;
+  return 1;
 }
 
 static int fail(product_dns_http_response_t *r,int code){r->state=S_FAILED;return code;}
@@ -92,6 +108,7 @@ static int status_line(product_dns_http_response_t *r)
 {
   char *line=r->line;
   if(strncmp(line,"HTTP/1.1 ",9)&&strncmp(line,"HTTP/1.0 ",9))return fail(r,PRODUCT_DNS_HTTP_FRAMING);
+  r->http_10=strncmp(line,"HTTP/1.0 ",9)==0;
   const char *code=line+9;
   if(!(code[0]>='0'&&code[0]<='9'&&code[1]>='0'&&code[1]<='9'&&code[2]>='0'&&code[2]<='9')||
      (code[3]&&code[3]!=' '))return fail(r,PRODUCT_DNS_HTTP_FRAMING);
@@ -153,6 +170,7 @@ static int header_line(product_dns_http_response_t *r,int trailer)
     r->age_seen=1;r->age=(uint32_t)age;
   }else if(!product_ascii_compare(line,"connection")){
     if(has_token(value,"close"))r->connection_close=1;
+    if(has_token(value,"keep-alive"))r->connection_keep_alive=1;
   }
   return PRODUCT_DNS_HTTP_MORE;
 }

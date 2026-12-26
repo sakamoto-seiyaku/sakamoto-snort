@@ -28,13 +28,14 @@ typedef struct {
   uint64_t segment, start_packets, start_bytes, activity_utc_us;
   uint64_t policy_generation, policy_revision, policy_hash, winner;
   uint32_t uid, network;
-  uint8_t declared_action, actual_action, mode, valid, padding[4];
+  uint8_t declared_action, actual_action, mode, valid;
+  uint32_t scope_id;
   uint64_t protocol_set;
-  uint8_t protocols_available, protocol_padding[7];
+  uint8_t protocols_available, scope_drop_reason, protocol_padding[6];
 } observation_attribution_t;
 
 enum { RULE_NAME_BYTES = sizeof (((product_observation_attribution_t *) 0)->name) };
-_Static_assert (offsetof (observation_attribution_t, padding) ==
+_Static_assert (offsetof (observation_attribution_t, scope_id) ==
                 offsetof (product_observation_attribution_t, name) &&
                 offsetof (observation_attribution_t, protocol_set) + RULE_NAME_BYTES ==
                 offsetof (product_observation_attribution_t, protocol_set) &&
@@ -101,11 +102,11 @@ copy_attribution (const observation_owner_t *o, const observation_slot_t *s,
 {
   for (unsigned side = 0; side < 2; ++side) {
     const observation_attribution_t *a = &s->attribution[side];
-    memcpy (&out[side], a, offsetof (observation_attribution_t, padding));
+    memcpy (&out[side], a, offsetof (observation_attribution_t, scope_id));
     memcpy (out[side].name, rule_name (o, s, side), RULE_NAME_BYTES);
-    memcpy ((uint8_t *) &out[side] + offsetof (product_observation_attribution_t, padding),
-            (const uint8_t *) a + offsetof (observation_attribution_t, padding),
-            sizeof (*a) - offsetof (observation_attribution_t, padding));
+    memcpy ((uint8_t *) &out[side] + offsetof (product_observation_attribution_t, scope_id),
+            (const uint8_t *) a + offsetof (observation_attribution_t, scope_id),
+            sizeof (*a) - offsetof (observation_attribution_t, scope_id));
   }
 }
 
@@ -342,9 +343,10 @@ same_attribution (const observation_owner_t *o, const observation_slot_t *s, uns
   size_t first = offsetof (observation_attribution_t, policy_generation);
   return a->protocol_set == lpi->protocols &&
     a->protocols_available == lpi->available &&
+    a->scope_id == context->scope_id &&
+    a->scope_drop_reason == context->scope_drop_reason &&
     !memcmp ((const uint8_t *) a + first, (const uint8_t *) context + first,
-             offsetof (observation_attribution_t, padding) - first) &&
-    !memcmp (a->padding, context->padding, sizeof a->padding) &&
+             offsetof (observation_attribution_t, scope_id) - first) &&
     !memcmp (a->protocol_padding, context->protocol_padding, sizeof a->protocol_padding) &&
     !memcmp (rule_name (o, s, side), context->name, RULE_NAME_BYTES);
 }
@@ -354,8 +356,9 @@ set_attribution (observation_owner_t *o, observation_slot_t *s, unsigned side,
                  const product_observation_attribution_t *context)
 {
   observation_attribution_t *a = &s->attribution[side];
-  memcpy (a, context, offsetof (observation_attribution_t, padding));
-  memcpy (a->padding, context->padding, sizeof a->padding);
+  memcpy (a, context, offsetof (observation_attribution_t, scope_id));
+  a->scope_id = context->scope_id;
+  a->scope_drop_reason = context->scope_drop_reason;
   memcpy (a->protocol_padding, context->protocol_padding, sizeof a->protocol_padding);
   static const uint8_t empty[RULE_NAME_BYTES];
   int named = memcmp (context->name, empty, sizeof empty) != 0;

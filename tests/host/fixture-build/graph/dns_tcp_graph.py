@@ -6,11 +6,11 @@ The Product functions and record producer are extracted unchanged at build time.
 """
 from pathlib import Path
 import sys
-from common import ROOT, write
+from common import ROOT, read_packet_graph_sources, write
 from product_root_dns_mark_fixture import tcp_selected_fixture
 import re
 
-SOURCE = (ROOT / 'src/product/vpp/product_packet_graph.c').read_text()
+SOURCE = read_packet_graph_sources(ROOT)
 
 def function(name, result):
     match = re.search(r'\n(?:void )?' + name + r'\s*\([^;]*?\n\{', SOURCE, re.S)

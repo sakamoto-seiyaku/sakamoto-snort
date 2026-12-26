@@ -195,7 +195,7 @@ def main():
             assert request["fields"]["host"] == f"{host}:{port}", request
             assert request["fields"]["content-type"] == "application/dns-message", request
             assert request["fields"]["accept"] == "application/dns-message", request
-            assert request["fields"]["connection"] == "close", request
+            assert request["fields"]["connection"] == "keep-alive", request
             assert request["fields"]["content-length"] == str(len(QUESTION)), request
             assert request["body"] == QUESTION.hex(), request
             for banned in ("accept-encoding", "authorization", "cookie", "proxy-connection"):

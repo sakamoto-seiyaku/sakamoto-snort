@@ -831,7 +831,8 @@ def sources():
 
 
 FAULT = {"product_" + name + ".c" for name in """
-packet_graph flow_end flow_expiry flow_fast_aging_hook blocked_observation
+packet_graph graph_lifecycle flow_evaluate flow_scope dns_datapath graph_status
+flow_end flow_expiry flow_fast_aging_hook blocked_observation
 root_nfqueue_adapter vpn_tun_mode vpn_tun_adapter vpn_flow_stack vpn_socket_broker""".split()}
 
 

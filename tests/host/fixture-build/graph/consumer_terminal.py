@@ -11,10 +11,10 @@ from pathlib import Path
 import re
 import sys
 
-from common import ROOT, write
+from common import ROOT, read_packet_graph_sources, write
 
 PRODUCT = ROOT / "src/product/vpp"
-graph = (PRODUCT / "product_packet_graph.c").read_text()
+graph = read_packet_graph_sources(ROOT)
 admit = (PRODUCT / "graph/product_packet_batch_admit.inc").read_text()
 
 

@@ -8,6 +8,8 @@
  * only this bit, so platform route selection may retain its own lower bits. */
 #define PRODUCT_ROOT_DNS_SOCKET_MARK UINT32_C(0x40000000)
 #define PRODUCT_ROOT_DNS_IDLE_US UINT64_C(30000000)
+#define PRODUCT_ROOT_DNS_KEEPALIVE_IDLE_US UINT64_C(15000000)
+#define PRODUCT_ROOT_DNS_KEEPALIVE_MAX_REQUESTS 64U
 enum { PRODUCT_ROOT_DNS_READ=1, PRODUCT_ROOT_DNS_WRITE=2, PRODUCT_ROOT_DNS_ERROR=4 };
 typedef enum {
   PRODUCT_ROOT_DNS_UDP_NONE = 0,
@@ -45,7 +47,8 @@ typedef struct {
   uint8_t udp_ready;
   product_root_dns_udp_state_t udp_state;
   uint64_t tls_started, tls_verified, tls_failed, tls_bytes, tls_high_water_bytes, tls_rejected;
-  uint32_t tls_connections, tls_authenticated, trust_certificates;
+  uint64_t tls_reused, tls_stale_retries;
+  uint32_t tls_connections, tls_authenticated, tls_idle, trust_certificates;
   uint64_t bootstrap_started, bootstrap_received, bootstrap_failed;
 } product_root_dns_io_status_t;
 

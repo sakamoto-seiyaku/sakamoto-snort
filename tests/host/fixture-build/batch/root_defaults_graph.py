@@ -3,11 +3,11 @@ from pathlib import Path
 import sys
 import re
 
-from batch_common import ROOT, write_fixture
+from batch_common import ROOT, read_packet_graph_sources, write_fixture
 
 # Exercise the real shared startup method, not only its selector, so Root
 # defaults cannot leak into VPN or survive a diagnostic change on restart.
-graph_source = (ROOT/'src/product/vpp/product_packet_graph.c').read_text()
+graph_source = read_packet_graph_sources(ROOT)
 def graph_function(name):
     match=re.search(r'(?m)^'+re.escape(name)+r'\s*\(',graph_source)
     begin=graph_source.rfind('\n',0,match.start()-1)+1
@@ -88,8 +88,8 @@ static u64 product_packet_batch_stats[3];
 static unsigned calls,flow_end_debt,vpn_mode,policy_ready=1;
 static unsigned product_flow_end_buffer_debt(void){return flow_end_debt;}
 static u32 vlib_num_workers(void){return vpn_mode?3:2;}
-static int product_fragment_start(vlib_main_t *vm){assert(vm);calls++;return 1;}
-static void product_fragment_abort(void){calls++;}
+static int product_packet_graph_fragment_start(vlib_main_t *vm){assert(vm);calls++;return 1;}
+static void product_packet_graph_fragment_abort(void){calls++;}
 static unsigned product_vpn_tun_product_mode(void){return vpn_mode;}
 static unsigned ring_ready=1,ring_slots[2];
 static void product_capacity_set_empty_ring(u32 queue,u32 slots){assert(queue<2 && ring_ready);ring_slots[queue]=slots;}

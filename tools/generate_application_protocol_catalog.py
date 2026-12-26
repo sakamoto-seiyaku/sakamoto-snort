@@ -245,19 +245,44 @@ def write_c(entries: list[Entry], out_root: Path) -> None:
              "#ifndef PRODUCT_PROTOCOL_CATALOG_H", "#define PRODUCT_PROTOCOL_CATALOG_H",
              "#include <stdint.h>", "#include <string.h>",
              f"#define PRODUCT_PROTOCOL_CATALOG_COUNT {len(values)}U",
+             "#define PRODUCT_PROTOCOL_BIT_ECH_SEEN 43U",
+             "#define PRODUCT_PROTOCOL_BIT_QUIC_V2_SEEN 44U",
+             "#define PRODUCT_PROTOCOL_BIT_GRPC_SEEN 45U",
+             "#define PRODUCT_PROTOCOL_ID_ECH_SEEN 3001U",
+             "#define PRODUCT_PROTOCOL_ID_QUIC_V2_SEEN 3002U",
+             "#define PRODUCT_PROTOCOL_ID_GRPC_SEEN 3003U",
+             "#define PRODUCT_PROTOCOL_FLAG_ECH_SEEN (UINT64_C (1) << PRODUCT_PROTOCOL_BIT_ECH_SEEN)",
+             "#define PRODUCT_PROTOCOL_FLAG_QUIC_V2_SEEN (UINT64_C (1) << PRODUCT_PROTOCOL_BIT_QUIC_V2_SEEN)",
+             "#define PRODUCT_PROTOCOL_FLAG_GRPC_SEEN (UINT64_C (1) << PRODUCT_PROTOCOL_BIT_GRPC_SEEN)",
+             "#define PRODUCT_PROTOCOL_BITMAP_BITS 46U",
+             "#define PRODUCT_PROTOCOL_BITMAP_MASK ((UINT64_C (1) << PRODUCT_PROTOCOL_BITMAP_BITS) - 1U)",
              "static inline uint64_t product_protocol_bit (uint32_t id)", "{", "  switch (id) {"]
     for bit, entry in enumerate(values):
         lines.append(f"    case {entry.id}: return UINT64_C (1) << {bit};")
-    lines += ["    default: return 0;", "  }", "}",
-              "static inline const char *product_protocol_key (uint32_t id)", "{", "  switch (id) {"]
+    lines += [
+        "    case PRODUCT_PROTOCOL_ID_ECH_SEEN: return PRODUCT_PROTOCOL_FLAG_ECH_SEEN;",
+        "    case PRODUCT_PROTOCOL_ID_QUIC_V2_SEEN: return PRODUCT_PROTOCOL_FLAG_QUIC_V2_SEEN;",
+        "    case PRODUCT_PROTOCOL_ID_GRPC_SEEN: return PRODUCT_PROTOCOL_FLAG_GRPC_SEEN;",
+        "    default: return 0;", "  }", "}",
+        "static inline const char *product_protocol_key (uint32_t id)", "{", "  switch (id) {",
+    ]
     for entry in values:
         lines.append(f'    case {entry.id}: return "{entry.key}";')
-    lines += ['    default: return "";', "  }", "}",
-              "static inline uint32_t product_protocol_id_at (unsigned bit)", "{",
-              "  static const uint32_t ids[] = { " + ", ".join(str(e.id) for e in values) + " };",
-              "  return bit < PRODUCT_PROTOCOL_CATALOG_COUNT ? ids[bit] : 0;", "}",
-              "static inline uint32_t product_protocol_provider_id (const char *alias)", "{",
-              "  if (!alias) return 0;"]
+    lines += [
+        '    case PRODUCT_PROTOCOL_ID_ECH_SEEN: return "ech-seen";',
+        '    case PRODUCT_PROTOCOL_ID_QUIC_V2_SEEN: return "quic-v2-seen";',
+        '    case PRODUCT_PROTOCOL_ID_GRPC_SEEN: return "grpc-seen";',
+        '    default: return "";', "  }", "}",
+        "static inline uint32_t product_protocol_id_at (unsigned bit)", "{",
+        "  static const uint32_t ids[] = { " + ", ".join(str(e.id) for e in values) + " };",
+        "  if (bit < PRODUCT_PROTOCOL_CATALOG_COUNT) return ids[bit];",
+        "  if (bit == PRODUCT_PROTOCOL_BIT_ECH_SEEN) return PRODUCT_PROTOCOL_ID_ECH_SEEN;",
+        "  if (bit == PRODUCT_PROTOCOL_BIT_QUIC_V2_SEEN) return PRODUCT_PROTOCOL_ID_QUIC_V2_SEEN;",
+        "  if (bit == PRODUCT_PROTOCOL_BIT_GRPC_SEEN) return PRODUCT_PROTOCOL_ID_GRPC_SEEN;",
+        "  return 0;", "}",
+        "static inline uint32_t product_protocol_provider_id (const char *alias)", "{",
+        "  if (!alias) return 0;",
+    ]
     for entry in values:
         for alias in entry.provider_aliases:
             lines.append(f'  if (!strcmp (alias, "{alias}")) return {entry.id};')
@@ -272,6 +297,13 @@ def write_rust(entries: list[Entry], out_root: Path) -> None:
         "// Generated from resources/application-protocol-catalog/catalog.tsv.",
         "",
         "pub const APPLICATION_PROTOCOL_CATALOG_VERSION: u32 = 1;",
+        "pub const APPLICATION_PROTOCOL_BIT_ECH_SEEN: u32 = 43;",
+        "pub const APPLICATION_PROTOCOL_BIT_QUIC_V2_SEEN: u32 = 44;",
+        "pub const APPLICATION_PROTOCOL_BIT_GRPC_SEEN: u32 = 45;",
+        "pub const APPLICATION_PROTOCOL_ID_ECH_SEEN: u32 = 3001;",
+        "pub const APPLICATION_PROTOCOL_ID_QUIC_V2_SEEN: u32 = 3002;",
+        "pub const APPLICATION_PROTOCOL_ID_GRPC_SEEN: u32 = 3003;",
+        "pub const APPLICATION_PROTOCOL_BITMAP_BITS: u32 = 46;",
         "",
     ]
     for entry in entries:
