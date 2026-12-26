@@ -29,6 +29,7 @@ class ReferenceNamingTest(unittest.TestCase):
             "docs/adr/0011-control-rust-canonical-policy-authority-and-skimg2-cutover.md",
             "docs/adr/0012-datapath-root-ct-fastpath-and-local-reject.md",
             "docs/adr/0013-platform-windows-wintun-baseline-and-windivert-extension.md",
+            "docs/adr/0014-control-cross-platform-subject-config-v2-and-v3-capability-alignment.md",
         )
         for name in mainline_docs:
             text = (ROOT / name).read_text()

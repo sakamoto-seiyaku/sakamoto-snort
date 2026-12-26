@@ -19,7 +19,7 @@ The Linux endpoint deployment delivering host traffic to the shared packet runti
 _Avoid_: gateway mode, outbound-only firewall, Android Runtime Profile
 
 **VPP Packet Runtime**:
-The single supervised packet dataplane owning packet processing, per-owner flow state, authoritative rule configuration, and active compiled snapshots.
+The single supervised packet dataplane owning packet processing, per-owner flow state, and read-only execution of active compiled Runtime Snapshots published by the privileged Rust control plane ([ADR-0009](docs/adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md), [ADR-0011](docs/adr/0011-control-rust-canonical-policy-authority-and-skimg2-cutover.md)).
 _Avoid_: native daemon, sucre-snortd, compatibility runtime
 
 **Packet Capture Adapter**:
@@ -45,8 +45,8 @@ _Avoid_: WebView shell, Product Activity, Android Runtime Supervisor
 ### Subjects & Network Contexts
 
 **Application Subject**:
-The logical application targeted by policy—a platform-resolved application identity or Unknown Application—determined without holding packets.
-_Avoid_: untagged appId, package name alone, owner UID, app selector, packet hold
+The cross-platform canonical policy target identity—a readable namespaced string (`android.app:<pkg>`, `android.uid:<uid>`, `linux.app:<id>`, `linux.svc:<unit>`, `linux.uid:<uid>`, reserved `win.*`, and in opt-in hotspot/gateway forwarding scenarios downstream `device.ip:<ip>` or `subnet:<cidr>`) paired with a deterministic 64-bit `subject_id` (or Unknown Application)—determined without holding packets ([ADR-0009](docs/adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md), [ADR-0013](docs/adr/0013-platform-windows-wintun-baseline-and-windivert-extension.md), [ADR-0014](docs/adr/0014-control-cross-platform-subject-config-v2-and-v3-capability-alignment.md)).
+_Avoid_: untagged appId, package name alone, owner UID, bare `u32 uid`, app selector, packet hold
 
 **Network Context**:
 The platform-classified category of the actual interface carrying a packet (`Wi-Fi`, `Mobile`, `Wired`, or `VPN`).
@@ -83,11 +83,15 @@ The `enforce` or `observe` mode on a binding controlling whether a match enforce
 _Avoid_: Rule execution mode, wouldDrop/wouldRuleId
 
 **RuleConfiguration**:
-The VPP-owned source of truth for saved rules, groups, domain lists, and bindings, managed through the unified control interface in [ADR-0003](docs/adr/0003-control-unified-rule-priority-and-ownership.md).
+The privileged Rust control plane's single canonical source of truth for saved rules, groups, domain lists, IP/CIDR lists, resource scopes, and bindings, persisted and exchanged as structured `sakamoto-config-v2` documents and compiled offline into immutable Runtime Snapshots ([ADR-0003](docs/adr/0003-control-unified-rule-priority-and-ownership.md), [ADR-0011](docs/adr/0011-control-rust-canonical-policy-authority-and-skimg2-cutover.md), [ADR-0014](docs/adr/0014-control-cross-platform-subject-config-v2-and-v3-capability-alignment.md)).
 _Avoid_: Runtime Snapshot, frontend database
 
+**sakamoto-config-v2**:
+The single-track structured JSON canonical policy schema and cross-platform export/import document format carrying `Application Subject` bindings, named/inline domain (including `SniAbsent`) and IP/CIDR selectors, `Application Protocol` and `ECH` predicates, `Resource Scope` limits, `Device Packet Direction` (including optional `FORWARD`), and opt-in DNS/forwarding switches while preserving foreign-platform subjects as inactive ([ADR-0014](docs/adr/0014-control-cross-platform-subject-config-v2-and-v3-capability-alignment.md)).
+_Avoid_: legacy 16-field text rule format, dual-track v1/v2 runtime policy engine
+
 **Runtime Snapshot**:
-An immutable compiled policy image atomically published by VPP from RuleConfiguration.
+An immutable compiled policy image (`SKIMG002`) compiled offline by the privileged Rust control plane from `RuleConfiguration` and atomically published for read-only mapping by the `VPP Packet Runtime` ([ADR-0010](docs/adr/0010-control-immutable-skimg-mmap-and-resource-scope.md), [ADR-0011](docs/adr/0011-control-rust-canonical-policy-authority-and-skimg2-cutover.md)).
 _Avoid_: RuleConfiguration, Network Context snapshot, Checkpoint
 
 **Policy Verdict**:
@@ -109,7 +113,7 @@ The bounded, FlowOwner-private record holding counters, protocol state, domain/p
 _Avoid_: global shared conntrack table, Unified CT entry, accepted-flow ledger
 
 **Device Packet Direction**:
-The packet-local `INPUT` or `OUTPUT` direction relative to the endpoint.
+The packet-local `INPUT`, `OUTPUT`, or opt-in hotspot/gateway `FORWARD` direction relative to the endpoint ([ADR-0009](docs/adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md), [ADR-0014](docs/adr/0014-control-cross-platform-subject-config-v2-and-v3-capability-alignment.md)).
 _Avoid_: Flow Direction, canonical endpoint order
 
 **Flow Direction**:
@@ -125,7 +129,7 @@ The optional product-managed DNS path across Root and VPN using configured plain
 _Avoid_: VPN DNS Relay, automatic system-resolver replacement, domain allowlist
 
 **Domain-IP Association**:
-Bounded, network-scoped evidence linking a DNS-resolved domain to returned IPs for unambiguous connection fallback attribution.
+Bounded, network/route-view scoped evidence shared across workers linking a DNS-resolved domain to returned IPs for unambiguous connection fallback attribution; stale entries invalidate immediately on network or DNS route revision changes, and opt-in runtime enforcement (default off) is shared across local application subjects within the active view strictly when direct domain facts are absent and a unique candidate matches ([ADR-0007](docs/adr/0007-dns-application-filtering-and-proxy.md), [ADR-0014](docs/adr/0014-control-cross-platform-subject-config-v2-and-v3-capability-alignment.md)).
 _Avoid_: ip-leak, Resolved-IP Policy, reverse DNS enforcement
 
 ### Observability & Diagnostics
@@ -135,7 +139,7 @@ Bounded asynchronous records emitted by the packet runtime for admitted flows, D
 _Avoid_: Flow Telemetry ring, ActivityAccumulator, vNext stream
 
 **Activity Store**:
-The bounded local observation store in the Local Product Backend holding connection history, DNS observations, and traffic windows.
+The bounded local SQLite observation store in the Local Product Backend holding connection history, DNS observations, decoded SVI `Application Protocol` and `ECH` facts, `Resource Scope` drop attribution, and traffic windows keyed by `Application Subject` ([ADR-0004](docs/adr/0004-control-sqlite-bounded-observation.md), [ADR-0014](docs/adr/0014-control-cross-platform-subject-config-v2-and-v3-capability-alignment.md)).
 _Avoid_: dataplane-written analytics database, Product Activity
 
 **Runtime Health**:
