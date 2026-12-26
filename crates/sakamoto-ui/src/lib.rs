@@ -17,7 +17,7 @@ mod shared {
     pub(crate) mod widgets;
 }
 
-pub use app::{app_root, App};
+pub use app::{app_root, app_root_with_setup, App};
 pub use context::*;
 use nsh_core::prelude::*;
 

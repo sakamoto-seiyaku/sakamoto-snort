@@ -33,6 +33,11 @@ pub fn validate_import_json_preserving(
     Ok(doc)
 }
 
+/// Format a `RuleDocumentV2` as pretty-printed readable `sakamoto-config-v2` JSON.
+pub(crate) fn format_v2_export_json(doc: &RuleDocumentV2) -> String {
+    serde_json::to_string_pretty(doc).unwrap_or_else(|_| "{}".to_string())
+}
+
 impl Store {
     pub(super) fn export_json_config(self, app: Coordinator) {
         if !app.begin_rules() {
@@ -44,10 +49,19 @@ impl Store {
             match app.context().export_rules().await {
                 Ok(snap) => {
                     let count = snap.document_v2.rules.len();
+                    let foreign = snap.foreign_rule_count();
                     let rev = snap.saved_revision;
-                    app.apply_rules_snapshot(snap, true);
+                    let pretty = format_v2_export_json(&snap.document_v2);
+                    app.apply_rules_snapshot(snap, false);
+                    self.json_buffer.set(pretty);
+                    self.json_dirty.set(false);
+                    let foreign_note = if foreign > 0 {
+                        format!("，含 {foreign} 条非当前平台保留规则")
+                    } else {
+                        String::new()
+                    };
                     self.json_feedback.set(Some(format!(
-                        "已导出 sakamoto-config-v2（{count} 条规则，saved_revision={rev}）"
+                        "已导出 sakamoto-config-v2（{count} 条规则{foreign_note}，saved_revision={rev}）"
                     )));
                 }
                 Err(err) => {
@@ -65,7 +79,7 @@ impl Store {
         }
         let Some(expected_rev) = app.saved_revision() else {
             self.json_error.set(Some(
-                "权威规则快照尚未加载，请先点击“从 VPP 导出当前配置”后再导入".into(),
+                "权威规则快照尚未加载，请先点击“导出 JSON”后再导入".into(),
             ));
             self.json_feedback.set(None);
             return;
@@ -73,7 +87,7 @@ impl Store {
         let raw = self.json_buffer.get_untracked();
         let current_forward_protection = app
             .rules_snapshot()
-            .is_some_and(|snap| snap.document_v2.forward_protection_enabled);
+            .is_some_and(|snap| snap.forward_protection_enabled);
         let doc = match validate_import_json_preserving(&raw, current_forward_protection) {
             Ok(doc) => doc,
             Err(err) => {
@@ -96,11 +110,20 @@ impl Store {
             match app.context().import_rules_v2(expected_rev, doc).await {
                 Ok(updated) => {
                     let count = updated.document_v2.rules.len();
+                    let foreign = updated.foreign_rule_count();
                     let rev = updated.saved_revision;
+                    let pretty = format_v2_export_json(&updated.document_v2);
                     app.apply_rules_snapshot(updated, true);
+                    self.json_buffer.set(pretty);
+                    self.json_dirty.set(false);
                     self.json_error.set(None);
+                    let foreign_note = if foreign > 0 {
+                        format!("（其中 {foreign} 条非当前平台规则已完整保留且未激活）")
+                    } else {
+                        String::new()
+                    };
                     self.json_feedback.set(Some(format!(
-                        "导入成功（{count} 条规则，saved_revision={rev}）"
+                        "导入成功（{count} 条规则，saved_revision={rev}）{foreign_note}"
                     )));
                     app.refresh_status();
                 }
@@ -117,6 +140,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sakamoto_control_ipc::{PolicyRuleV2, CONFIG_FORMAT_V2};
+
     #[test]
     fn validate_import_json_reports_error_index() {
         let bad = serde_json::json!({
@@ -168,5 +193,24 @@ mod tests {
             !imported_v2.forward_protection_enabled,
             "explicit v2 import must honor its own forward_protection_enabled"
         );
+    }
+
+    #[test]
+    fn v2_export_is_pretty_and_import_preserves_foreign_platform_rules() {
+        let mut doc = RuleDocumentV2::empty();
+        let mut r = PolicyRuleV2::new("cross-platform-keep", "user");
+        r.subject = Some(match TargetPlatform::current() {
+            TargetPlatform::Linux => "android.app:com.example.mail".into(),
+            TargetPlatform::Android => "linux.app:org.mozilla.firefox".into(),
+        });
+        doc.rules.push(r);
+
+        let pretty = format_v2_export_json(&doc);
+        assert!(pretty.contains('\n'), "exported JSON should be pretty-printed");
+        assert!(pretty.contains(CONFIG_FORMAT_V2));
+
+        let imported = validate_import_json(&pretty).unwrap();
+        assert_eq!(imported.rules.len(), 1);
+        assert!(imported.rules[0].foreign_platform_inactive);
     }
 }

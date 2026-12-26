@@ -12,6 +12,7 @@ pub(crate) struct Store {
     pub(super) dns_saved: Signal<DnsUpstreamState>,
     pub(super) dns_active: Signal<DnsUpstreamState>,
     pub(super) dns_saved_spec: Signal<Option<DnsConfigSpec>>,
+    pub(super) dns_assoc_enforcement: Signal<bool>,
     pub(super) dns_spec_applied: Signal<bool>,
     pub(super) dns_spec_digest: Signal<Option<String>>,
     pub(super) dns_preset_id: Signal<String>,
@@ -20,6 +21,9 @@ pub(crate) struct Store {
     pub(super) dns_spec_dirty: Signal<bool>,
     pub(super) dns_dirty: Signal<bool>,
     pub(super) dns_feedback: Signal<Option<String>>,
+    pub(super) forward_protection_enabled: Signal<bool>,
+    pub(super) forward_feedback: Signal<Option<String>>,
+    pub(super) forward_error: Signal<Option<String>>,
     pub(super) json_buffer: Signal<String>,
     pub(super) json_dirty: Signal<bool>,
     pub(super) json_feedback: Signal<Option<String>>,
@@ -36,6 +40,7 @@ impl Store {
             dns_saved: signal(DnsUpstreamState::default()),
             dns_active: signal(DnsUpstreamState::default()),
             dns_saved_spec: signal(None),
+            dns_assoc_enforcement: signal(false),
             dns_spec_applied: signal(false),
             dns_spec_digest: signal(None),
             dns_preset_id: signal("cloudflare".to_string()),
@@ -44,6 +49,9 @@ impl Store {
             dns_spec_dirty: signal(false),
             dns_dirty: signal(false),
             dns_feedback: signal(None),
+            forward_protection_enabled: signal(false),
+            forward_feedback: signal(None),
+            forward_error: signal(None),
             json_buffer: signal(String::new()),
             json_dirty: signal(false),
             json_feedback: signal(None),
@@ -79,8 +87,12 @@ impl Store {
             .dns_saved_spec
             .with_untracked(|prev| prev.as_ref() != snap.dns_spec.as_ref());
         self.dns_saved_spec.set(snap.dns_spec.clone());
+        self.dns_assoc_enforcement
+            .set(snap.dns_assoc_enforcement_enabled);
         self.dns_spec_applied.set(snap.dns_spec_applied);
         self.dns_spec_digest.set(snap.dns_spec_digest.clone());
+        self.forward_protection_enabled
+            .set(snap.forward_protection_enabled);
         if let Some(spec) = &snap.dns_spec {
             if force_sync_editors || saved_spec_changed {
                 if let Some((preset_id, mode)) = detect_dns_preset(spec) {

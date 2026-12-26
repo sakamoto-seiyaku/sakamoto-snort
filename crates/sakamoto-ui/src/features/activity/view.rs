@@ -1,15 +1,34 @@
 //! Tab 3 (`活动记录`): Bounded SQLite paginated Connections/DNS view via
-//! `observations.activity_page`, keyword filter, prev/next pagination, refresh,
-//! and one-click ALLOW / DROP quick rule creation.
+//! `observations.activity_page`, canonical Application Subject rendering,
+//! L7 SVI protocol + ECH + Resource Scope drop reason badges, L7 protocol
+//! filtering, quick rule actions, and one-click "以此创建规则" prefill into Tab 3.
 
 use super::Store;
 use crate::app::{Coordinator, QuickRuleAction};
+use crate::shared::formatting::{
+    format_bytes_human, format_l7_protocol_badge, format_scope_drop_reason, valid_uid,
+};
 use crate::shared::widgets::{
-    card, chip_button, danger_button, primary_button, secondary_button, styled_input,
+    badge, card, chip_button, danger_button, primary_button, secondary_button, styled_input,
+    BadgeTone,
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
-use sakamoto_control_ipc::ActivityKind;
+use sakamoto_control_ipc::{ActivityItem, ActivityKind};
+
+const ACTIVITY_QUICK_L7_CHIPS: &[(&str, &str)] = &[
+    ("", "全部协议"),
+    ("tls", "TLS"),
+    ("quic", "QUIC"),
+    ("http", "HTTP"),
+    ("http2", "HTTP/2"),
+    ("dns", "DNS"),
+    ("ech", "ECH"),
+    ("wireguard", "WireGuard"),
+    ("ssh", "SSH"),
+    ("websocket", "WebSocket"),
+    ("bittorrent", "BitTorrent"),
+];
 
 pub fn activity_tab(store: Store, app: Coordinator) -> impl IntoElement {
     scroll().flex_1().child(
@@ -22,12 +41,23 @@ pub fn activity_tab(store: Store, app: Coordinator) -> impl IntoElement {
 }
 
 fn filter_and_pagination_card(store: Store, app: Coordinator) -> impl IntoElement {
+    let mut l7_chips = view().flex_row().flex_wrap().gap_1();
+    for &(key, label) in ACTIVITY_QUICK_L7_CHIPS {
+        l7_chips = l7_chips.child(chip_button(
+            label,
+            move || store.activity_l7_filter.with(|cur| cur.trim().eq_ignore_ascii_case(key)),
+            move || store.set_l7_filter(app, key),
+        ));
+    }
+
     card()
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
+                .gap_2()
                 .child(
                     text("活动记录 (SQLite 分页)")
                         .text_base()
@@ -55,6 +85,7 @@ fn filter_and_pagination_card(store: Store, app: Coordinator) -> impl IntoElemen
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .gap_2()
                 .child(chip_button(
                     "连接记录 (Connections)",
@@ -91,6 +122,26 @@ fn filter_and_pagination_card(store: Store, app: Coordinator) -> impl IntoElemen
                     move || store.activity_busy.get(),
                     move || store.clear_activity_search(app),
                 )),
+        )
+        // L7 protocol filter row (chips + custom SVI protocol input)
+        .child(
+            view()
+                .gap_1()
+                .child(
+                    text("按 L7 协议筛选")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(l7_chips)
+                .child(
+                    styled_input(
+                        move || store.activity_l7_filter.get(),
+                        "自定义 L7 协议名（如 postgres / mqtt / ech / grpc，回车筛选）",
+                        move |v: &str| store.activity_l7_filter.set(v.to_owned()),
+                    )
+                    .on_submit(move |_: &str| store.apply_activity_search(app)),
+                ),
         )
         .child(
             view()
@@ -135,6 +186,23 @@ fn filter_and_pagination_card(store: Store, app: Coordinator) -> impl IntoElemen
         ))
 }
 
+pub(crate) fn format_activity_action_badge(action: &str) -> (String, BadgeTone) {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "allow" | "pass" | "permit" => ("放行 ALLOW".to_string(), BadgeTone::Accent),
+        "reject" => ("本地拒绝 REJECT".to_string(), BadgeTone::Danger),
+        "drop" | "block" | "deny" => ("阻断 DROP".to_string(), BadgeTone::Danger),
+        "observe" | "shadow" => ("观察命中 OBSERVE".to_string(), BadgeTone::Warning),
+        other if !other.is_empty() => (other.to_ascii_uppercase(), BadgeTone::Neutral),
+        _ => ("默认".to_string(), BadgeTone::Neutral),
+    }
+}
+
+pub(crate) fn format_activity_subject(item: &ActivityItem, app: Coordinator) -> String {
+    let raw_uid = item.raw_uid.or_else(|| valid_uid(Some(item.uid)));
+    let subject = (!item.subject.trim().is_empty()).then_some(item.subject.as_str());
+    app.subject_display_inline(subject, raw_uid)
+}
+
 fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
     let items = computed(move || {
         store
@@ -153,8 +221,35 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
         ))
         .child(each(
             move || items.get(),
-            |item| item.id.clone(),
+            |item| {
+                format!(
+                    "{}:{}:{}:{}:{}:{}:{:?}",
+                    item.id,
+                    item.action,
+                    item.l7_protocols.join(","),
+                    item.ech_seen,
+                    item.quic_v2_seen,
+                    item.grpc_seen,
+                    item.scope_drop_reason
+                )
+            },
             move |item_sig, _| {
+                let snapshot = item_sig.get_untracked();
+                let (action_label, action_tone) = format_activity_action_badge(&snapshot.action);
+                let l7_badges: Vec<String> = snapshot
+                    .l7_protocols
+                    .iter()
+                    .map(|k| format_l7_protocol_badge(k))
+                    .collect();
+                let ech_seen = snapshot.ech_seen;
+                let quic_v2_seen = snapshot.quic_v2_seen;
+                let grpc_seen = snapshot.grpc_seen;
+                let scope_drop_badge = snapshot
+                    .scope_drop_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(format_scope_drop_reason);
+
                 view()
                     .p_3()
                     .gap_2()
@@ -162,6 +257,7 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                     .border_1()
                     .border_color(move || theme().border)
                     .bg(move || theme().background)
+                    // Primary endpoint / domain header
                     .child(
                         text(move || {
                             let item = item_sig.get();
@@ -179,16 +275,48 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                     )
+                    // Badges: action, L7 protocols, ECH / QUIC v2 / gRPC, Resource Scope drop reason
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(badge(action_label, action_tone))
+                            .children(
+                                l7_badges
+                                    .iter()
+                                    .cloned()
+                                    .map(|lbl| badge(lbl, BadgeTone::Accent)),
+                            )
+                            .child(when(
+                                move || ech_seen,
+                                move || badge("ECH 加密握手", BadgeTone::Warning),
+                            ))
+                            .child(when(
+                                move || quic_v2_seen,
+                                move || badge("QUIC v2", BadgeTone::Accent),
+                            ))
+                            .child(when(
+                                move || grpc_seen,
+                                move || badge("gRPC", BadgeTone::Accent),
+                            ))
+                            .children(
+                                scope_drop_badge
+                                    .clone()
+                                    .into_iter()
+                                    .map(|reason| badge(reason, BadgeTone::Danger)),
+                            ),
+                    )
+                    // Subject + flow details (never leaks UID 4294967295)
                     .child(
                         text(move || {
                             let item = item_sig.get();
-                            let uid_text = app.uid_display_label(item.uid);
+                            let subject_text = format_activity_subject(&item, app);
                             let rule_text = item
                                 .rule_name
                                 .as_deref()
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or("默认策略");
-                            let action_upper = item.action.to_ascii_uppercase();
                             let proto_label = match item.protocol {
                                 6 => "TCP".to_string(),
                                 17 => "UDP".to_string(),
@@ -198,8 +326,9 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                                 other => format!("PROTO({other})"),
                             };
                             let dir_label = match item.direction {
-                                1 => "IN",
-                                3 => "OUT",
+                                1 => "IN (入站)",
+                                2 => "FWD (转发)",
+                                3 => "OUT (出站)",
                                 _ => "ANY",
                             };
                             let total_packets = item.packets[0].saturating_add(item.packets[1]);
@@ -210,25 +339,26 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                                 ""
                             };
                             format!(
-                                "{} | {} | {} | 动作:{} | 规则:{} | {} pkts / {} B{}",
-                                proto_label,
-                                uid_text,
-                                dir_label,
-                                action_upper,
-                                rule_text,
-                                total_packets,
-                                total_bytes,
-                                fastpath_tag
+                                "{proto_label} | {subject_text} | {dir_label} | 规则:{rule_text} | {total_packets} pkts / {}{fastpath_tag}",
+                                format_bytes_human(total_bytes),
                             )
                         })
                         .text_xs()
                         .text_color(move || theme().muted_foreground),
                     )
+                    // Action buttons: one-click prefill into Tab 3 V3 rule builder + quick actions
                     .child(
                         view()
                             .flex_row()
                             .flex_wrap()
                             .gap_2()
+                            .child(primary_button(
+                                "以此创建规则",
+                                move || app.rules_busy(),
+                                move || {
+                                    store.open_rule_builder_from_item(app, item_sig.get_untracked())
+                                },
+                            ))
                             .child(secondary_button(
                                 "允许 (ALLOW)",
                                 move || app.rules_busy(),

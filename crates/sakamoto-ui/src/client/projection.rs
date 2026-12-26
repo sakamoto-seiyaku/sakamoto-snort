@@ -164,9 +164,40 @@ pub struct RulesSnapshot {
     pub export_error: Option<String>,
     pub dns: Option<DnsUpstreamState>,
     pub dns_spec: Option<DnsConfigSpec>,
+    pub dns_assoc_enforcement_enabled: bool,
     pub dns_spec_applied: bool,
     pub dns_spec_digest: Option<String>,
+    pub forward_protection_enabled: bool,
     pub active_dns: Option<DnsUpstreamState>,
+}
+
+impl RulesSnapshot {
+    /// Rules that belong to the current platform (active candidates).
+    pub fn active_rule_count(&self) -> usize {
+        self.document_v2
+            .rules
+            .iter()
+            .filter(|r| !r.foreign_platform_inactive && r.enabled)
+            .count()
+    }
+
+    /// Rules preserved from another platform (inactive on this host).
+    pub fn foreign_rule_count(&self) -> usize {
+        self.document_v2
+            .rules
+            .iter()
+            .filter(|r| r.foreign_platform_inactive)
+            .count()
+    }
+
+    /// Active rules configured with a Resource Scope (rate limit / quota / max_conns).
+    pub fn resource_scope_rule_count(&self) -> usize {
+        self.document_v2
+            .rules
+            .iter()
+            .filter(|r| !r.foreign_platform_inactive && r.enabled && r.resource_scope.is_some())
+            .count()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +224,7 @@ pub(super) fn snapshot_from_document_reply(
         .unwrap_or_else(sakamoto_control_ipc::RuleDocumentV2::empty);
     let document = document_v2.to_v1_compat();
     let raw_json = serde_json::to_string_pretty(&document_v2).unwrap_or_default();
+    let forward_protection_enabled = vpp.forward_protection_enabled;
     Ok(RulesSnapshot {
         generation: vpp.generation,
         saved_revision: vpp.saved_revision,
@@ -203,8 +235,10 @@ pub(super) fn snapshot_from_document_reply(
         export_error: vpp.export_error.clone(),
         dns: vpp.dns.clone(),
         dns_spec: vpp.dns_spec.clone(),
+        dns_assoc_enforcement_enabled: vpp.dns_assoc_enforcement_enabled,
         dns_spec_applied: vpp.dns_spec_applied,
         dns_spec_digest: vpp.dns_spec_digest.clone(),
+        forward_protection_enabled,
         active_dns: vpp.active_dns.clone(),
     })
 }

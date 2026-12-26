@@ -1,18 +1,19 @@
-//! Tab 4 (`设置`): ADR-0007 DNS configuration (system default + optional proxy),
-//! `sakamoto-config-v1` JSON export / paste-validate-import with `error_index`,
-//! and `health.ping` + endpoint diagnostics.
+//! Tab 4 (`设置`): ADR-0007 encrypted DNS + DNS-IP association enforcement toggle,
+//! Hotspot/Gateway Forward Protection toggle, `sakamoto-config-v2` (and legacy v1)
+//! JSON export/import, and `health.ping` + endpoint diagnostics.
 
+use super::forward::is_vpn_mode_forward_unavailable;
 use super::Store;
 use crate::app::Coordinator;
 use crate::client::DnsUpstreamState;
+use crate::shared::formatting::format_forward_hook_state;
 use crate::shared::widgets::{
-    card, chip_button, diag_block, info_row, primary_button, secondary_button, styled_input,
+    badge, card, chip_button, diag_block, info_row, primary_button, secondary_button, styled_input,
+    BadgeTone,
 };
 use nsh_base::{switch, theme};
 use nsh_core::prelude::*;
-use sakamoto_control_ipc::{
-    summarize_dns_config_spec, DnsPresetMode, BUILTIN_DNS_PRESETS,
-};
+use sakamoto_control_ipc::{summarize_dns_config_spec, DnsPresetMode, BUILTIN_DNS_PRESETS};
 
 pub fn settings_tab(store: Store, app: Coordinator) -> impl IntoElement {
     scroll().flex_1().child(
@@ -20,6 +21,7 @@ pub fn settings_tab(store: Store, app: Coordinator) -> impl IntoElement {
             .p_4()
             .gap_3()
             .child(dns_settings_card(store, app))
+            .child(forward_protection_card(store, app))
             .child(config_import_export_card(store, app))
             .child(diagnostics_card(store, app)),
     )
@@ -76,6 +78,52 @@ fn dns_settings_card(store: Store, app: Coordinator) -> impl IntoElement {
                 (false, None) => format!("未激活 ({active_fallback})"),
             }
         }))
+        // DNS-IP association enforcement toggle (default OFF)
+        .child(
+            view()
+                .p_3()
+                .gap_1()
+                .rounded(move || theme().radius)
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text("DNS-IP 关联执法（实验性增强）")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            switch()
+                                .checked(move || store.dns_assoc_enforcement.get())
+                                .disabled(move || app.rules_busy())
+                                .on_change(move |val: &bool| {
+                                    store.toggle_dns_assoc_enforcement(app, *val);
+                                })
+                                .accessibility_label("DNS-IP 关联执法")
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .track_class(
+                                    "w-10 h-6 rounded-full bg-input checked:bg-primary p-0.5",
+                                )
+                                .thumb_class(
+                                    "w-5 h-5 rounded-full bg-background checked:translate-x-4",
+                                ),
+                        ),
+                )
+                .child(
+                    text("对无明文 SNI 的直连流量，按本机 DNS 代理近期唯一解析记录执行域名规则（默认关闭）。")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
         .child(
             text("一键加密 DNS 预设")
                 .text_sm()
@@ -211,6 +259,81 @@ fn dns_settings_card(store: Store, app: Coordinator) -> impl IntoElement {
         .child(crate::shared::feedback::feedback(store.dns_feedback))
 }
 
+fn forward_protection_card(store: Store, app: Coordinator) -> impl IntoElement {
+    let runtime_forward_info = computed(move || {
+        app.status_snapshot()
+            .and_then(|snap| snap.runtime)
+            .map(|rt| {
+                (
+                    Some(rt.profile),
+                    rt.forward_protection_enabled,
+                    rt.forward_hook_state,
+                )
+            })
+            .unwrap_or((None, None, None))
+    });
+
+    card()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text("热点 / 网关转发防护")
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    switch()
+                        .checked(move || store.forward_protection_enabled.get())
+                        .disabled(move || app.rules_busy())
+                        .on_change(move |val: &bool| {
+                            store.toggle_forward_protection(app, *val);
+                        })
+                        .accessibility_label("热点 / 网关转发防护")
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary p-0.5")
+                        .thumb_class("w-5 h-5 rounded-full bg-background checked:translate-x-4"),
+                ),
+        )
+        .child(
+            text("接管经本机热点或网关转发的下游设备流量；Linux 开启后将挂载 FORWARD 转发链（默认关闭以免影响 Docker/虚拟机网桥）。")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(info_row("实时转发钩子状态", move || {
+            let (profile, rt_enabled, hook_state) = runtime_forward_info.get();
+            let enabled = rt_enabled.unwrap_or_else(|| store.forward_protection_enabled.get());
+            format_forward_hook_state(enabled, hook_state.as_deref(), profile)
+        }))
+        .child(when(
+            move || {
+                let (profile, _, hook_state) = runtime_forward_info.get();
+                is_vpn_mode_forward_unavailable(profile, hook_state.as_deref())
+            },
+            move || {
+                badge(
+                    "仅 Root / 系统级模式支持热点转发接管（当前为 VPN 模式）",
+                    BadgeTone::Warning,
+                )
+            },
+        ))
+        .child(crate::shared::feedback::feedback(store.forward_feedback))
+        .child(when(
+            move || store.forward_error.with(Option::is_some),
+            move || {
+                text(move || store.forward_error.get().unwrap_or_default())
+                    .text_xs()
+                    .text_color(move || theme().destructive)
+            },
+        ))
+}
+
 fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement {
     card()
         .child(
@@ -221,7 +344,7 @@ fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement
         )
         .child(
             text(
-                "从 VPP 导出权威配置 JSON，或粘贴修改后的 sakamoto-config-v2（兼容 v1）JSON 进行校验并导入。",
+                "默认导出格式化可读的 sakamoto-config-v2 JSON；导入无缝兼容 sakamoto-config-v2 与旧版 sakamoto-config-v1（自动保留非本机平台规则）。",
             )
             .text_xs()
             .text_color(move || theme().muted_foreground),

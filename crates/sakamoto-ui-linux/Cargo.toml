@@ -8,7 +8,8 @@ publish = false
 
 [features]
 default = []
-desktop-gtk = ["dep:nsh-platform-linux", "dep:sakamoto-ui"]
+tray-shell = ["dep:gio", "dep:nsh-core", "dep:sakamoto-ui"]
+desktop-gtk = ["tray-shell", "dep:nsh-platform-linux"]
 
 [lib]
 path = "src/endpoint.rs"
@@ -19,5 +20,7 @@ path = "src/main.rs"
 required-features = ["desktop-gtk"]
 
 [dependencies]
+gio = { version = "0.22", optional = true }
 sakamoto-ui = { optional = true, path = "../sakamoto-ui" }
+nsh-core = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
 nsh-platform-linux = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }

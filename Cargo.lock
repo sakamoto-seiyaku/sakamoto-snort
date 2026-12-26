@@ -2725,6 +2725,8 @@ dependencies = [
 name = "sakamoto-ui-linux"
 version = "0.1.0"
 dependencies = [
+ "gio",
+ "nsh-core",
  "nsh-platform-linux",
  "sakamoto-ui",
 ]

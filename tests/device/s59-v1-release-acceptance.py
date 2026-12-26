@@ -14,7 +14,7 @@ APK installed via in-place `adb install -r` (never `adb uninstall`):
    - Tab 2: apply standard preset (`sakamoto-standard-v1`), bind ad rule to app UID,
      and add custom TCP DROP rule for host port 18082.
    - Tab 4: configure optional DNS proxy to host UDP DNS peer (`<endpoint>:15353`),
-     export JSON (`sakamoto-config-v1`), and run `health.ping`.
+     export JSON (`sakamoto-config-v2`), and run `health.ping`.
    - Real traffic from installed package UID (+ inet gid 3003): allowed HTTP succeeds,
      blocked domain (`ads.doubleclick.net`) HTTP fails, blocked port (18082) TCP fails,
      allowed DNS (`allowed.s59.test`) answers NOERROR via host peer, blocked DNS
@@ -1404,11 +1404,18 @@ class Acceptance:
         self.fill_input_by_hint("上游 DNS IP", self.args.endpoint)
         self.fill_input_by_hint("上游 DNS 端口", str(self.args.dns_port))
         self.tap_text("保存 DNS 配置")
+        endpoint_port = f"{self.args.endpoint}:{self.args.dns_port}"
+        expected_dns_labels = (
+            f"自定义 UDP {endpoint_port}",
+            f"代理 {endpoint_port}",
+        )
         self.transport.wait_text_on_device(
-            text_contains=f"代理 {self.args.endpoint}:{self.args.dns_port}", timeout=15.0
+            text_contains=endpoint_port, timeout=15.0
         )
         self.wait_ui(
-            lambda _r, ts: any(f"代理 {self.args.endpoint}:{self.args.dns_port}" in t for t in ts),
+            lambda _r, ts: any(
+                any(lbl in t for lbl in expected_dns_labels) for t in ts
+            ),
             timeout=15,
             save_as=f"{label}-tab4-dns",
         )
@@ -1422,15 +1429,27 @@ class Acceptance:
         if not self.transport.text_exists_on_device(text="导出 JSON"):
             self.tap_tab("设置")
         self.tap_text("导出 JSON")
-        self.transport.wait_text_on_device(text_contains="sakamoto-config-v1", timeout=15.0)
+        self.transport.wait_text_on_device(text_contains="S59Block18082", timeout=15.0)
         _, _, export_texts = self.wait_ui(
-            lambda _r, ts: any("sakamoto-config-v1" in t and "S59Block18082" in t for t in ts),
+            lambda _r, ts: any(
+                t.lstrip().startswith("{")
+                and '"sakamoto-config-v2"' in t
+                and "S59Block18082" in t
+                for t in ts
+            ),
             timeout=15,
             save_as=f"{label}-tab4-export",
         )
-        exported_json_str = next(t for t in export_texts if "sakamoto-config-v1" in t)
+        exported_json_str = next(
+            t
+            for t in export_texts
+            if t.lstrip().startswith("{")
+            and '"sakamoto-config-v2"' in t
+            and "S59Block18082" in t
+        )
         exported_doc = json.loads(exported_json_str)
-        assert exported_doc.get("format") == "sakamoto-config-v1", exported_doc
+        assert exported_doc.get("format") == "sakamoto-config-v2", exported_doc
+        assert exported_doc.get("schema") == 4, exported_doc
         assert any(r.get("name") == "S59Block18082" for r in exported_doc.get("rules", [])), exported_doc
 
         self.tap_text("运行健康检查 (health.ping)")

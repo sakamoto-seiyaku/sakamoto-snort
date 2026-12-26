@@ -89,7 +89,20 @@ pub fn merge_quick_rule_from_activity_action_v2(
     {
         let normalized_domain = domain.trim_end_matches('.').to_ascii_lowercase();
         if !normalized_domain.is_empty() && normalized_domain.is_ascii() {
-            let list_name = quick_domain_list_name(quick_action, &normalized_domain);
+            let base_list_name = quick_domain_list_name(quick_action, &normalized_domain);
+            let mut list_name = base_list_name.clone();
+            let mut suffix = 1u32;
+            while next
+                .domain_lists
+                .iter()
+                .any(|l| l.name == list_name && l.source != QUICK_RULE_SOURCE)
+            {
+                let tag = format!("-q{suffix}");
+                let max_prefix = 63usize.saturating_sub(tag.len());
+                let prefix = truncate_utf8(&base_list_name, max_prefix);
+                list_name = format!("{prefix}{tag}");
+                suffix = suffix.saturating_add(1);
+            }
             let entry_text = format!("descendants {normalized_domain}");
             if let Some(pos) = next
                 .domain_lists
@@ -297,7 +310,20 @@ pub fn merge_quick_rule_from_activity_action(
     {
         let normalized_domain = domain.trim_end_matches('.').to_ascii_lowercase();
         if !normalized_domain.is_empty() && normalized_domain.is_ascii() {
-            let list_name = quick_domain_list_name(quick_action, &normalized_domain);
+            let base_list_name = quick_domain_list_name(quick_action, &normalized_domain);
+            let mut list_name = base_list_name.clone();
+            let mut suffix = 1u32;
+            while next
+                .lists
+                .iter()
+                .any(|l| l.name == list_name && l.source != QUICK_RULE_SOURCE)
+            {
+                let tag = format!("-q{suffix}");
+                let max_prefix = 63usize.saturating_sub(tag.len());
+                let prefix = truncate_utf8(&base_list_name, max_prefix);
+                list_name = format!("{prefix}{tag}");
+                suffix = suffix.saturating_add(1);
+            }
             let entry_text = format!("descendants {normalized_domain}");
             let list_idx = if let Some(pos) = next
                 .lists

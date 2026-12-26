@@ -1,3 +1,7 @@
+#[cfg(feature = "tray-shell")]
+pub mod desktop_shell;
+pub mod tray_policy;
+
 use std::path::{Path, PathBuf};
 
 /// Default Linux daemon control socket path.

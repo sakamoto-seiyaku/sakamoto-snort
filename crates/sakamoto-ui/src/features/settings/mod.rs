@@ -1,5 +1,6 @@
 mod diagnostics;
 mod dns;
+mod forward;
 mod import_export;
 mod state;
 mod view;

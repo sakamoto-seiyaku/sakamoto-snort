@@ -341,13 +341,30 @@ fn flow_matches_l7(baseline: &Baseline, filter_lower: &str) -> bool {
     if bitmap == 0 {
         return false;
     }
-    let (l7s, ech, qv2, grpc) = decode_protocol_bitmap_labels(bitmap);
-    if l7s.iter().any(|l| l.eq_ignore_ascii_case(filter_lower)) {
+    let trimmed = filter_lower.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    (ech && matches!(filter_lower, "ech" | "ech-seen" | "ech_seen"))
-        || (qv2 && matches!(filter_lower, "quic-v2" | "quic_v2" | "quic-v2-seen" | "quic_v2_seen"))
-        || (grpc && matches!(filter_lower, "grpc" | "grpc-seen" | "grpc_seen"))
+    let canonical = match trimmed {
+        "postgres" | "pg" | "pgsql" => "postgresql",
+        "http/2" | "h2" => "http2",
+        "ws" | "wss" => "websocket",
+        "wg" => "wireguard",
+        other => sakamoto_product_observation::canonical_protocol_key_from_name(other)
+            .unwrap_or(other),
+    };
+    let (l7s, ech, qv2, grpc) = decode_protocol_bitmap_labels(bitmap);
+    if l7s.iter().any(|l| {
+        l.eq_ignore_ascii_case(canonical)
+            || l.eq_ignore_ascii_case(trimmed)
+            || (canonical == "ftp"
+                && matches!(l.as_str(), "ftp-control" | "ftp-data" | "ftps"))
+    }) {
+        return true;
+    }
+    (ech && matches!(canonical, "ech" | "ech-seen" | "ech_seen"))
+        || (qv2 && matches!(canonical, "quic-v2" | "quic_v2" | "quic-v2-seen" | "quic_v2_seen"))
+        || (grpc && matches!(canonical, "grpc" | "grpc-seen" | "grpc_seen"))
 }
 
 fn select_activity_page<'a, T>(
@@ -663,4 +680,43 @@ pub(super) fn activity_matches(item: &sakamoto_product_observation::activity::Ac
             .rule_name
             .as_deref()
             .is_some_and(|r| r.to_ascii_lowercase().contains(keyword))
+}
+
+#[cfg(test)]
+mod l7_filter_tests {
+    use super::*;
+
+    #[test]
+    fn flow_matches_l7_normalizes_postgres_and_ftp_aliases() {
+        let pg_bit = sakamoto_product_observation::protocol_bit_from_name("postgresql").unwrap();
+        let ftp_bit = sakamoto_product_observation::protocol_bit_from_name("ftp-control").unwrap();
+
+        let make_baseline = |bitmap: u64| {
+            let mut rec = FlowRecord::default();
+            rec.attribution[0] = Attribution {
+                valid: true,
+                protocols_available: true,
+                protocol_set: bitmap,
+                ..Attribution::default()
+            };
+            Baseline {
+                record: rec,
+                subject: None,
+                first_end_us: Some(1),
+                first_end_clock: None,
+            }
+        };
+
+        let pg_flow = make_baseline(1u64 << pg_bit);
+        assert!(flow_matches_l7(&pg_flow, "postgresql"));
+        assert!(flow_matches_l7(&pg_flow, "postgres"));
+        assert!(flow_matches_l7(&pg_flow, "pg"));
+        assert!(!flow_matches_l7(&pg_flow, "mysql"));
+
+        let ftp_flow = make_baseline(1u64 << ftp_bit);
+        assert!(flow_matches_l7(&ftp_flow, "ftp-control"));
+        assert!(flow_matches_l7(&ftp_flow, "ftp_control"));
+        assert!(flow_matches_l7(&ftp_flow, "ftp"));
+        assert!(!flow_matches_l7(&ftp_flow, "ssh"));
+    }
 }

@@ -1,4 +1,5 @@
 use super::{actions::Lifecycle, Store};
+use crate::shared::formatting::format_forward_hook_state;
 use crate::shared::widgets::{
     card, chip_button, danger_button, info_row, primary_button, secondary_button,
 };
@@ -16,6 +17,7 @@ pub fn status_tab(store: Store, app: Coordinator) -> impl IntoElement {
         .gap_3()
         .child(fault_alert_banner(store, app))
         .child(runtime_health_card(store, app))
+        .child(v3_posture_overview_card(store, app))
         .child(lifecycle_controls_card(store, app))
         .child(standard_mode_quick_card(app));
     if let Some(selector) = app.context().capabilities.selector {
@@ -217,23 +219,127 @@ fn runtime_health_card(store: Store, app: Coordinator) -> impl IntoElement {
                     .unwrap_or_else(|| "-".to_string())
             })
         }))
-        .child(info_row("加密 DNS 状态", move || {
+        .child(info_row("加密 DNS 状态", move || match app.rules_snapshot() {
+            Some(snap) => {
+                let summary = snap
+                    .dns_spec
+                    .as_ref()
+                    .map(summarize_dns_config_spec)
+                    .unwrap_or_else(|| summarize_dns_config_spec(&DnsConfigSpec::Off));
+                let applied = if snap.dns_spec_applied {
+                    "已生效"
+                } else {
+                    "已保存/待启动"
+                };
+                format!("{summary} ({applied})")
+            }
+            None => "-".to_string(),
+        }))
+}
+
+fn v3_posture_overview_card(store: Store, app: Coordinator) -> impl IntoElement {
+    card()
+        .child(
+            text("V3 运行态势概览")
+                .text_base()
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(info_row("活跃规则与标准防护包", move || {
             match app.rules_snapshot() {
                 Some(snap) => {
-                    let summary = snap
-                        .dns_spec
-                        .as_ref()
-                        .map(summarize_dns_config_spec)
-                        .unwrap_or_else(|| summarize_dns_config_spec(&DnsConfigSpec::Off));
-                    let applied = if snap.dns_spec_applied {
-                        "已生效"
+                    let active = snap.active_rule_count();
+                    let foreign = snap.foreign_rule_count();
+                    let std_summary = inspect_standard_mode_v2(&snap.document_v2);
+                    let std_text = if std_summary.enabled {
+                        format!(
+                            "标准包已启用（{} · {} 条域名）",
+                            std_summary
+                                .installed_action
+                                .map(StandardRuleAction::label)
+                                .unwrap_or("已启用"),
+                            std_summary.installed_domains
+                        )
                     } else {
-                        "已保存/待启动"
+                        "标准包未启用".to_string()
                     };
-                    format!("{summary} ({applied})")
+                    if foreign > 0 {
+                        format!("活跃 {active} 条（异平台保留 {foreign} 条）· {std_text}")
+                    } else {
+                        format!("活跃 {active} 条 · {std_text}")
+                    }
+                }
+                None => "等待规则快照…".to_string(),
+            }
+        }))
+        .child(info_row("加密 DNS 连接复用 / 关联执法", move || {
+            match app.rules_snapshot() {
+                Some(snap) => {
+                    let transport_summary = match snap.dns_spec.as_ref() {
+                        Some(DnsConfigSpec::Program { endpoints, .. }) => {
+                            let has_encrypted = endpoints.iter().any(|e| {
+                                matches!(
+                                    e.transport,
+                                    sakamoto_control_ipc::DnsTransport::Dot
+                                        | sakamoto_control_ipc::DnsTransport::Doh
+                                )
+                            });
+                            match (has_encrypted, snap.dns_spec_applied) {
+                                (true, true) => "DoT/DoH 长连接复用已激活",
+                                (true, false) => "DoT/DoH 已配置（待启动生效）",
+                                (false, true) => "自定义多上游 DNS 代理已激活",
+                                (false, false) => "自定义多上游 DNS 已配置（待启动生效）",
+                            }
+                        }
+                        Some(DnsConfigSpec::SimpleUdp { .. }) => {
+                            if snap.dns_spec_applied {
+                                "自定义 UDP DNS 代理已激活"
+                            } else {
+                                "自定义 UDP DNS 已配置（待启动）"
+                            }
+                        }
+                        Some(DnsConfigSpec::Off) | None => "系统默认解析器",
+                    };
+                    let assoc = if snap.dns_assoc_enforcement_enabled {
+                        "DNS-IP 关联执法：已开启"
+                    } else {
+                        "DNS-IP 关联执法：默认关闭"
+                    };
+                    format!("{transport_summary} · {assoc}")
                 }
                 None => "-".to_string(),
             }
+        }))
+        .child(info_row("热点 / 网关转发防护", move || {
+            let (profile, rt_enabled, hook_state) = store.status.with(|s| {
+                s.as_ref()
+                    .and_then(|snap| snap.runtime.as_ref())
+                    .map(|rt| {
+                        (
+                            Some(rt.profile),
+                            rt.forward_protection_enabled,
+                            rt.forward_hook_state.clone(),
+                        )
+                    })
+                    .unwrap_or((None, None, None))
+            });
+            let enabled = rt_enabled
+                .or_else(|| app.rules_snapshot().map(|s| s.forward_protection_enabled))
+                .unwrap_or(false);
+            format_forward_hook_state(enabled, hook_state.as_deref(), profile)
+        }))
+        .child(info_row("Resource Scope 限速与配额", move || {
+            let scope_rules = app
+                .rules_snapshot()
+                .map(|s| s.resource_scope_rule_count())
+                .unwrap_or(0);
+            let drops = store.status.with(|s| {
+                s.as_ref()
+                    .and_then(|snap| snap.runtime.as_ref())
+                    .and_then(|rt| rt.actual_drops)
+                    .unwrap_or(0)
+            });
+            format!("活跃限流规则 {scope_rules} 条 · 运行期累计拦截 {drops} 次")
         }))
 }
 
@@ -447,6 +553,7 @@ fn profile_card(store: Store, selector: ProfileSelector) -> impl IntoElement {
         )
         .child(choices)
 }
+
 fn refresh_controls_card(store: Store, app: Coordinator) -> impl IntoElement {
     card()
         .child(

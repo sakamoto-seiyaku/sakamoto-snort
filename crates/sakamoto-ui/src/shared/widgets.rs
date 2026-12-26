@@ -161,6 +161,46 @@ pub fn info_row(label: &'static str, value: impl Fn() -> String + 'static) -> im
         )
 }
 
+/// Compact pill badge used for L7 protocol tags, ECH/SNI flags, directions, and status pills.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BadgeTone {
+    Neutral,
+    Accent,
+    Warning,
+    Danger,
+}
+
+pub fn badge(label: impl IntoReactive<SharedString>, tone: BadgeTone) -> impl IntoElement {
+    view()
+        .px_2()
+        .py_0p5()
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || match tone {
+            BadgeTone::Neutral => theme().border,
+            BadgeTone::Accent => theme().primary,
+            BadgeTone::Warning => theme().muted_foreground,
+            BadgeTone::Danger => theme().destructive,
+        })
+        .bg(move || match tone {
+            BadgeTone::Neutral => theme().secondary,
+            BadgeTone::Accent => theme().primary,
+            BadgeTone::Warning => theme().background,
+            BadgeTone::Danger => theme().destructive,
+        })
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || match tone {
+                    BadgeTone::Neutral => theme().secondary_foreground,
+                    BadgeTone::Accent => theme().primary_foreground,
+                    BadgeTone::Warning => theme().foreground,
+                    BadgeTone::Danger => theme().primary_foreground,
+                }),
+        )
+}
+
 /// Vertical key-value diagnostic block that wraps long paths/messages without right-edge clipping.
 pub fn diag_block(label: &'static str, value: impl Fn() -> String + 'static) -> impl IntoElement {
     view()

@@ -6,6 +6,7 @@ use sakamoto_control_ipc::{ActivityKind, ActivityPageResponse};
 pub(crate) struct Store {
     pub(super) activity_kind: Signal<ActivityKind>,
     pub(super) activity_keyword: Signal<String>,
+    pub(super) activity_l7_filter: Signal<String>,
     pub(super) activity_offset: Signal<usize>,
     pub(super) activity_limit: Signal<usize>,
     pub(super) activity_page: Signal<Option<ActivityPageResponse>>,
@@ -19,6 +20,7 @@ impl Store {
         Self {
             activity_kind: signal(ActivityKind::Connections),
             activity_keyword: signal(String::new()),
+            activity_l7_filter: signal(String::new()),
             activity_offset: signal(0),
             activity_limit: signal(20),
             activity_page: signal(None),

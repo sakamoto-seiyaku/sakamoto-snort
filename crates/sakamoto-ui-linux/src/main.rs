@@ -2,13 +2,24 @@
 //!
 //! Connects exclusively to the decoupled Linux daemon over Unix Domain Socket
 //! (`SAKAMOTO_CONTROL_SOCKET`, default `/run/sakamoto/control.sock`).
+//!
+//! Window lifecycle (ADR-0002):
+//! - Registers a `StatusNotifierItem` system tray icon with "打开主界面" and
+//!   "退出界面（后台防护继续运行）" menu items.
+//! - Intercepts the window close (`X`) button: hides the main window to the
+//!   tray when an active `org.kde.StatusNotifierWatcher` tray host is present
+//!   on the session D-Bus, and safely exits the UI process when no tray host
+//!   exists (e.g. vanilla GNOME without AppIndicator, headless sessions).
+//! - Keeps `io.sakamoto.firewall` D-Bus single-instance activation enabled so
+//!   re-launching from the desktop menu restores and focuses a hidden window.
 
 use sakamoto_ui_linux as endpoint;
+use sakamoto_ui_linux::desktop_shell::linux_desktop_shell;
 
-use nsh_platform_linux::{AppOptions, AppSource, run_app};
+use nsh_platform_linux::{run_app, AppOptions, AppSource};
 use sakamoto_ui::{
     ControlClient, HostAction, HostActionError, HostActionResult, HostActions, Timeouts,
-    UiCapabilities, UiContext, app_root,
+    UiCapabilities, UiContext,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +67,7 @@ fn main() {
     options.app_id = "io.sakamoto.firewall".to_string();
     options.title = "Sakamoto 防火墙".to_string();
     options.size = (1040, 740);
+    options.single_instance = true;
 
-    run_app(AppSource::Rust(app_root(context)), options);
+    run_app(AppSource::Rust(linux_desktop_shell(context)), options);
 }

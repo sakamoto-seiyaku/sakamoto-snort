@@ -7,6 +7,7 @@ use nsh_core::element::{AnyValue, PropError, PropSpec, Root, TsTypes};
 use nsh_core::prelude::*;
 use sakamoto_control_ipc::{
     ActivityItem, AppCatalogItem, AppsCatalogParams, AppsCatalogReply, StandardRuleAction,
+    TargetPlatform,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -43,27 +44,56 @@ impl QuickRuleAction {
 /// Bind the context to this root, not to the thread that happens to mount it.
 pub fn app_root(context: UiContext) -> Root {
     let context = Arc::new(context);
-    Root::new::<HostRoot>(move || HostProps(Some(context.clone())))
+    Root::new::<HostRoot>(move || HostProps {
+        context: Some(context.clone()),
+        setup: None,
+    })
+}
+
+/// Bind the context to this root and invoke a host setup callback on the NSH
+/// engine thread when the root component mounts (for example, Linux desktop
+/// tray registration and window-close interception).
+pub fn app_root_with_setup(
+    context: UiContext,
+    setup: Arc<dyn Fn() + Send + Sync>,
+) -> Root {
+    let context = Arc::new(context);
+    Root::new::<HostRoot>(move || HostProps {
+        context: Some(context.clone()),
+        setup: Some(setup.clone()),
+    })
 }
 
 // NSH initializes props before applying the factory's value. This Rust-only
 // payload has no script-visible fields or slots.
 #[derive(Clone)]
-struct HostProps(Option<Arc<UiContext>>);
+struct HostProps {
+    context: Option<Arc<UiContext>>,
+    setup: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl PartialEq for HostProps {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        let ctx_eq = match (&self.context, &other.context) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
-        }
+        };
+        let setup_eq = match (&self.setup, &other.setup) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        ctx_eq && setup_eq
     }
 }
 
 impl Props for HostProps {
     fn initial() -> Self {
-        Self(None)
+        Self {
+            context: None,
+            setup: None,
+        }
     }
     fn spec(_: &mut TsTypes) -> Vec<PropSpec> {
         Vec::new()
@@ -85,8 +115,11 @@ impl Component for HostRoot {
     type Event = NoEvent;
 
     fn view(props: HostProps, _: Scope<NoEvent>) -> impl IntoElement {
-        let context = props.0.expect("app_root must supply a UI context");
+        let context = props.context.expect("app_root must supply a UI context");
         provide_context(context.as_ref().clone());
+        if let Some(setup) = props.setup.as_ref() {
+            setup();
+        }
         app()
     }
 }
@@ -371,30 +404,29 @@ impl Coordinator {
             .with(|opt| opt.as_ref().map_or(0, |reply| reply.total))
     }
 
-    pub(crate) fn uid_display_label(self, uid: u32) -> String {
-        if uid == u32::MAX {
-            return "UID *".to_string();
-        }
-        let found = self.apps_catalog.with(|opt| {
-            opt.as_ref().and_then(|reply| {
-                reply
-                    .items
-                    .iter()
-                    .find(|item| item.uid == uid)
-                    .map(|item| {
-                        let name = item.label.trim();
-                        let pkg = item.package.as_deref().unwrap_or("");
-                        if !name.is_empty() && name != pkg {
-                            format!("{name} (UID {uid})")
-                        } else if !pkg.is_empty() {
-                            format!("{pkg} (UID {uid})")
-                        } else {
-                            format!("UID {uid}")
-                        }
-                    })
-            })
-        });
-        found.unwrap_or_else(|| format!("UID {uid}"))
+    pub(crate) fn apps_catalog_snapshot(self) -> Option<AppsCatalogReply> {
+        self.apps_catalog.get()
+    }
+
+    pub(crate) fn subject_display_inline(
+        self,
+        subject: Option<&str>,
+        raw_uid: Option<u32>,
+    ) -> String {
+        let catalog = self.apps_catalog.get();
+        crate::shared::formatting::format_subject_inline(subject, raw_uid, catalog.as_ref())
+    }
+
+    pub(crate) fn subject_gate_label(self, subject: &str) -> String {
+        let catalog = self.apps_catalog.get();
+        crate::shared::formatting::format_network_gate_subject_label(subject, catalog.as_ref())
+    }
+
+    pub(crate) fn open_rule_editor_from_activity(self, item: ActivityItem) {
+        let prefill = rules::RulePrefill::from_activity(&item, TargetPlatform::current());
+        let stores = self.stores.get();
+        stores.rules.open_prefilled_rule_editor(prefill);
+        self.select_tab(AppTab::Rules);
     }
 
     pub(crate) fn create_quick_rule_action(

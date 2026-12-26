@@ -1,6 +1,9 @@
 mod actions;
+mod editor_view;
 mod form;
+mod gate_view;
 mod preset;
+pub(crate) mod protocols;
 mod quick_rule;
 mod state;
 mod view;
@@ -10,7 +13,7 @@ pub(crate) use view::rules_tab;
 
 pub use form::{
     delete_rule, delete_rule_v2, extract_network_gates, upsert_rule, upsert_rule_v2,
-    NetworkGateSummary, RuleForm, USER_RULE_SOURCE,
+    NetworkGateSummary, QuotaUnit, RateUnit, RuleForm, RulePrefill, USER_RULE_SOURCE,
 };
 pub use preset::{
     disable_standard_pack, inspect_standard_mode, merge_standard_pack, merge_standard_preset,

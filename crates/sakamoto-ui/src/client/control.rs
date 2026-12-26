@@ -7,7 +7,7 @@ use nsh_core::prelude::blocking;
 use sakamoto_control_ipc::{
     ActivityPageParams, ActivityPageResponse, AppsCatalogParams, AppsCatalogReply,
     ControlRuntimeStatus, DnsConfigSpec, NetworkContext, RuleDocument, RuleDocumentV2,
-    RuntimeProfile, TargetPlatform,
+    RuntimeProfile,
 };
 
 impl UiContext {
@@ -103,15 +103,14 @@ impl UiContext {
         outcome_from_mutation_reply(reply)
     }
 
-    pub(crate) async fn set_network_gate(
+    pub(crate) async fn set_network_gate_subject(
         &self,
         expected_saved_revision: u64,
-        uid: u32,
+        subject: String,
         network_context: NetworkContext,
         blocked: bool,
     ) -> Result<RuleMutationOutcome, IpcError> {
         let client = self.client.clone();
-        let subject = TargetPlatform::current().uid_subject(uid);
         let reply = blocking(move || {
             client.rules_set_network_gate_reply(
                 expected_saved_revision,
@@ -148,17 +147,38 @@ impl UiContext {
         outcome_from_mutation_reply(reply)
     }
 
-    pub(crate) async fn set_dns_config_spec(
+    pub(crate) async fn set_dns_config_spec_with_assoc(
         &self,
         expected_saved_revision: u64,
         spec: DnsConfigSpec,
+        assoc_enforcement_enabled: Option<bool>,
     ) -> Result<RuleMutationOutcome, IpcError> {
         let client = self.client.clone();
-        let reply =
-            blocking(move || client.rules_set_dns_spec_reply(expected_saved_revision, spec))
-                .await
-                .map_err(join_err)?
-                .map_err(IpcError::from)?;
+        let reply = blocking(move || {
+            client.rules_set_dns_spec_with_assoc_reply(
+                expected_saved_revision,
+                spec,
+                assoc_enforcement_enabled,
+            )
+        })
+        .await
+        .map_err(join_err)?
+        .map_err(IpcError::from)?;
+        outcome_from_mutation_reply(reply)
+    }
+
+    pub(crate) async fn set_forward_protection(
+        &self,
+        expected_saved_revision: u64,
+        enabled: bool,
+    ) -> Result<RuleMutationOutcome, IpcError> {
+        let client = self.client.clone();
+        let reply = blocking(move || {
+            client.rules_set_forward_protection_reply(expected_saved_revision, enabled)
+        })
+        .await
+        .map_err(join_err)?
+        .map_err(IpcError::from)?;
         outcome_from_mutation_reply(reply)
     }
 

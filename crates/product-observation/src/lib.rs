@@ -41,6 +41,45 @@ pub fn historical_protocol_label(id: u32) -> Option<&'static str> {
     }
 }
 
+/// Normalize a user-supplied L7 protocol name or common alias to its canonical
+/// active catalog key (from the single generated `APPLICATION_PROTOCOL_CATALOG`).
+pub fn canonical_protocol_key_from_name(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
+    let alias = match normalized.as_str() {
+        "ssl" => "tls",
+        "postgres" | "pg" | "pgsql" => "postgresql",
+        "ws" | "wss" => "websocket",
+        "http1" | "http-1" | "http1.1" => "http",
+        "http2" | "http-2" | "h2" => "http2",
+        "http3" | "http-3" | "h3" => "quic",
+        "smb2" | "smb3" => "smb",
+        "wire-guard" | "wg" => "wireguard",
+        "open-vpn" => "openvpn",
+        other => other,
+    };
+    protocol_catalog::APPLICATION_PROTOCOL_CATALOG
+        .iter()
+        .filter(|entry| entry.status == "active")
+        .find(|entry| entry.key.eq_ignore_ascii_case(alias))
+        .map(|entry| entry.key)
+}
+
+/// Resolve an active L7 protocol name or alias to its 0-based bit position in
+/// `Attribution::protocol_set`.
+pub fn protocol_bit_from_name(name: &str) -> Option<u32> {
+    let key = canonical_protocol_key_from_name(name)?;
+    protocol_catalog::APPLICATION_PROTOCOL_CATALOG
+        .iter()
+        .filter(|entry| entry.status == "active")
+        .enumerate()
+        .find(|(_, entry)| entry.key == key)
+        .map(|(idx, _)| idx as u32)
+}
+
 pub const SUBJECT_ID_UNRESOLVED: u64 = 0;
 pub const SUBJECT_KIND_ANY: u8 = 0;
 pub const SUBJECT_KIND_APP: u8 = 1;

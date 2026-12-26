@@ -4,6 +4,23 @@ use sakamoto_control_ipc::{
     build_dns_preset, format_dns_config_spec, parse_dns_config_spec, summarize_dns_config_spec,
     DnsConfigSpec,
 };
+#[cfg(test)]
+use sakamoto_control_ipc::ControlRequest;
+
+/// Build the exact `RulesSetDnsSpec` control request used when flipping the
+/// `DNS-IP 关联执法` toggle while preserving the current DNS spec.
+#[cfg(test)]
+pub(crate) fn build_dns_assoc_toggle_request(
+    expected_saved_revision: u64,
+    current_spec: Option<DnsConfigSpec>,
+    assoc_enforcement_enabled: bool,
+) -> ControlRequest {
+    ControlRequest::RulesSetDnsSpec {
+        expected_saved_revision,
+        spec: current_spec.unwrap_or(DnsConfigSpec::Off),
+        assoc_enforcement_enabled: Some(assoc_enforcement_enabled),
+    }
+}
 
 impl Store {
     pub(super) fn apply_dns_preset(self, app: Coordinator) {
@@ -43,17 +60,84 @@ impl Store {
         self.submit_dns_spec(app, spec, format!("已保存高级 DNS 策略: {label}"));
     }
 
+    pub(super) fn toggle_dns_assoc_enforcement(self, app: Coordinator, desired: bool) {
+        if app.rules_busy() || !app.begin_rules() {
+            return;
+        }
+        let previous = self.dns_assoc_enforcement.get_untracked();
+        self.dns_assoc_enforcement.set(desired);
+        self.dns_feedback.set(Some(if desired {
+            "正在开启 DNS-IP 关联执法…".into()
+        } else {
+            "正在关闭 DNS-IP 关联执法…".into()
+        }));
+
+        app.spawn_task(async move {
+            let (expected_rev, current_spec, authoritative_prev) =
+                match app.context().export_rules().await {
+                    Ok(snap) => {
+                        let rev = snap.saved_revision;
+                        let spec = snap.dns_spec.clone().unwrap_or(DnsConfigSpec::Off);
+                        let auth_assoc = snap.dns_assoc_enforcement_enabled;
+                        app.apply_rules_snapshot(snap, false);
+                        // Preserve optimistic toggle state while request is in flight.
+                        self.dns_assoc_enforcement.set(desired);
+                        (rev, spec, auth_assoc)
+                    }
+                    Err(err) => {
+                        self.dns_assoc_enforcement.set(previous);
+                        self.dns_feedback.set(Some(format!(
+                            "读取权威规则版本失败，已恢复原开关状态: {}",
+                            err.display_text()
+                        )));
+                        app.finish_rules();
+                        return;
+                    }
+                };
+
+            match app
+                .context()
+                .set_dns_config_spec_with_assoc(expected_rev, current_spec, Some(desired))
+                .await
+            {
+                Ok(outcome) => {
+                    match app.context().export_rules().await {
+                        Ok(snap) => app.apply_rules_snapshot(snap, false),
+                        Err(_) => {
+                            self.dns_assoc_enforcement.set(desired);
+                        }
+                    }
+                    let state_text = if desired { "已开启" } else { "已关闭" };
+                    self.dns_feedback.set(Some(format!(
+                        "DNS-IP 关联执法{state_text} (saved_revision={})",
+                        outcome.saved_revision
+                    )));
+                    app.refresh_status();
+                }
+                Err(err) => {
+                    self.dns_assoc_enforcement.set(authoritative_prev);
+                    self.dns_feedback.set(Some(format!(
+                        "更新 DNS-IP 关联执法失败，已恢复原开关状态: {}",
+                        err.display_text()
+                    )));
+                }
+            }
+            app.finish_rules();
+        });
+    }
+
     fn submit_dns_spec(self, app: Coordinator, spec: DnsConfigSpec, success_prefix: String) {
         if app.rules_busy() || !app.begin_rules() {
             return;
         }
         self.dns_feedback.set(Some("正在提交加密 DNS 策略…".into()));
         app.spawn_task(async move {
-            let expected_rev = match app.context().export_rules().await {
+            let (expected_rev, assoc_enforcement) = match app.context().export_rules().await {
                 Ok(s) => {
                     let rev = s.saved_revision;
+                    let assoc = s.dns_assoc_enforcement_enabled;
                     app.apply_rules_snapshot(s, false);
-                    rev
+                    (rev, assoc)
                 }
                 Err(err) => {
                     self.dns_feedback.set(Some(format!(
@@ -66,7 +150,7 @@ impl Store {
             };
             match app
                 .context()
-                .set_dns_config_spec(expected_rev, spec.clone())
+                .set_dns_config_spec_with_assoc(expected_rev, spec.clone(), Some(assoc_enforcement))
                 .await
             {
                 Ok(outcome) => {
@@ -87,16 +171,18 @@ impl Store {
                             } else {
                                 " · 已保存（启动防护后即时生效）".to_string()
                             };
-                            app.apply_rules_snapshot(snap, true);
+                            app.apply_rules_snapshot(snap, false);
                             hint
                         }
                         Err(err) => {
-                            // Keep local editor state aligned with the just-committed spec and
-                            // clear stale runtime verification digest until a fresh export succeeds.
                             self.dns_saved_spec.set(Some(spec.clone()));
-                            self.dns_spec_text.set(format_dns_config_spec(&spec));
-                            self.dns_enabled
-                                .set(matches!(spec, DnsConfigSpec::SimpleUdp { .. }));
+                            if !self.dns_spec_dirty.get_untracked() {
+                                self.dns_spec_text.set(format_dns_config_spec(&spec));
+                            }
+                            if !self.dns_dirty.get_untracked() {
+                                self.dns_enabled
+                                    .set(matches!(spec, DnsConfigSpec::SimpleUdp { .. }));
+                            }
                             self.dns_spec_applied.set(false);
                             self.dns_spec_digest.set(None);
                             format!(
@@ -195,7 +281,6 @@ impl Store {
                         self.dns_active.set(dns);
                     }
                     self.dns_dirty.set(false);
-                    self.dns_spec_dirty.set(false);
                     let mode_desc = if enabled {
                         "已启用可选自定义 UDP DNS 代理"
                     } else {
@@ -203,12 +288,14 @@ impl Store {
                     };
                     let sync_hint = match app.context().export_rules().await {
                         Ok(snap) => {
-                            app.apply_rules_snapshot(snap, true);
+                            app.apply_rules_snapshot(snap, false);
                             String::new()
                         }
                         Err(err) => {
                             if let Some(spec) = submitted_spec {
-                                self.dns_spec_text.set(format_dns_config_spec(&spec));
+                                if !self.dns_spec_dirty.get_untracked() {
+                                    self.dns_spec_text.set(format_dns_config_spec(&spec));
+                                }
                                 self.dns_saved_spec.set(Some(spec));
                             } else {
                                 self.dns_saved_spec.set(None);
@@ -231,5 +318,43 @@ impl Store {
             }
             app.finish_rules();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sakamoto_control_ipc::{build_dns_preset, DnsPresetMode};
+
+    #[test]
+    fn dns_assoc_toggle_request_preserves_existing_spec_and_cas_revision() {
+        let spec = build_dns_preset("cloudflare", DnsPresetMode::Dot).unwrap();
+        let req = build_dns_assoc_toggle_request(42, Some(spec.clone()), true);
+        match req {
+            ControlRequest::RulesSetDnsSpec {
+                expected_saved_revision,
+                spec: s,
+                assoc_enforcement_enabled,
+            } => {
+                assert_eq!(expected_saved_revision, 42);
+                assert_eq!(s, spec);
+                assert_eq!(assoc_enforcement_enabled, Some(true));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let off_req = build_dns_assoc_toggle_request(7, None, false);
+        match off_req {
+            ControlRequest::RulesSetDnsSpec {
+                expected_saved_revision,
+                spec: s,
+                assoc_enforcement_enabled,
+            } => {
+                assert_eq!(expected_saved_revision, 7);
+                assert_eq!(s, DnsConfigSpec::Off);
+                assert_eq!(assoc_enforcement_enabled, Some(false));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 }

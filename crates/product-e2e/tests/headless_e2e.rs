@@ -308,6 +308,15 @@ impl ControlBackend for MockBackend {
         }
         g.status.policy_active_revision = Some(g.policy.saved_revision());
         g.status.policy_effective_rules = Some(g.policy.config().saved_rule_count() as u32);
+        let fwd_enabled = g.policy.forward_protection_enabled();
+        g.status.forward_protection_enabled = Some(fwd_enabled);
+        g.status.forward_hook_state = Some(if matches!(g.status.profile, RuntimeProfile::Vpn) {
+            "not_applicable_in_vpn_mode".to_string()
+        } else if fwd_enabled {
+            "active".to_string()
+        } else {
+            "inactive".to_string()
+        });
         res
     }
 }
@@ -854,4 +863,550 @@ fn slice4_dns_preset_initial_sync_and_lifecycle_refreshes_applied_state() {
         .expect("stopping runtime refreshes dns_spec_applied back to 待启动");
 
     let _ = fs::remove_dir_all(&db_dir);
+}
+
+#[test]
+fn slice5_phase_d_v3_rules_activity_prefill_settings_and_status() {
+    use sakamoto_control_ipc::protocol_catalog::{
+        l7_protocol_catalog_bit, l7_protocol_id_from_name, PROTOCOL_ID_ECH_SEEN,
+    };
+    use sakamoto_control_ipc::{PolicyRuleV2, RuleActionV2, RuleDirectionV2};
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = SharedBackendState::new(Platform::Linux, RuntimeProfile::LinuxHost);
+
+    // Seed a foreign-platform (Android) rule so we verify cross-platform preservation across UI edits.
+    {
+        let mut g = state.inner.lock().unwrap();
+        let mut doc = g
+            .policy
+            .export_document(None)
+            .vpp()
+            .unwrap()
+            .configuration
+            .clone()
+            .expect("initial v2 doc");
+        let mut foreign = PolicyRuleV2::new("android_only_keep", "user");
+        foreign.subject = Some("android.app:com.example.keep".into());
+        foreign.direction = RuleDirectionV2::Outbound;
+        foreign.action = RuleActionV2::Block;
+        foreign.foreign_platform_inactive = true;
+        doc.rules.push(foreign);
+        let rev = g.policy.saved_revision();
+        let text = serde_json::to_string(&doc).expect("serialize v2");
+        let reply = g.policy.import_document(&text, rev, None);
+        assert!(
+            reply.vpp().unwrap().saved_revision > rev,
+            "seed foreign rule: {reply:?}"
+        );
+        g.status.policy_active_revision = Some(g.policy.saved_revision());
+        g.status.policy_effective_rules = Some(g.policy.config().saved_rule_count() as u32);
+    }
+
+    // Seed V3 activity records: one Forward TLS+ECH rate-limited LAN flow (uid=u32::MAX) + one plain HTTP flow.
+    let db_dir = make_trusted_test_dir();
+    let db_path = db_dir.join("obs-v3.json");
+    {
+        let mut store = ObservationStore::open(&db_path).expect("open obs store");
+        store.begin_generation(9).expect("begin generation");
+        let base_us = 1_710_000_000_000_000u64;
+        let tls_bit = l7_protocol_catalog_bit(l7_protocol_id_from_name("tls").unwrap()).unwrap();
+        let http_bit = l7_protocol_catalog_bit(l7_protocol_id_from_name("http").unwrap()).unwrap();
+        let ech_bit = l7_protocol_catalog_bit(PROTOCOL_ID_ECH_SEEN).unwrap();
+
+        let mut tn_tls = TargetNames::default();
+        tn_tls.available = true;
+        tn_tls.sni.name = Some("ech-edge.example.org".into());
+
+        let mut tn_http = TargetNames::default();
+        tn_http.available = true;
+        tn_http.sni.name = Some("plain.example.net".into());
+
+        let flows = vec![
+            FlowRecord {
+                generation: 9,
+                slot: 1,
+                incarnation: 1,
+                sequence: 1,
+                activity_utc_us: base_us + 2000,
+                first_seen: 1,
+                last_seen: 2,
+                packets: [8, 4],
+                bytes: [1600, 800],
+                ended: true,
+                blocked: false,
+                end_reason: 1,
+                uid: u32::MAX,
+                network: 1,
+                family: 4,
+                protocol: 6,
+                origin_device_direction: 2, // FORWARD
+                ports: [51234, 443],
+                addresses: vec![192, 168, 43, 10, 93, 184, 216, 34],
+                subject_id: sakamoto_control_ipc::subject::subject_id("device.ip:192.168.43.10"),
+                subject_kind: 3, // SUBJECT_KIND_DEVICE
+                attribution: [
+                    Attribution {
+                        valid: true,
+                        segment: 1,
+                        activity_utc_us: base_us + 2000,
+                        policy_generation: 9,
+                        policy_revision: 1,
+                        policy_hash: 22,
+                        uid: u32::MAX,
+                        winner: 65538,
+                        name: "lan_rate_cap".into(),
+                        declared_action: 2,
+                        actual_action: 2,
+                        protocol_set: (1u64 << tls_bit) | (1u64 << ech_bit),
+                        protocols_available: true,
+                        scope_id: 7,
+                        scope_drop_reason: 1, // rate_limited
+                        subject_kind: 3, // SUBJECT_KIND_DEVICE
+                        ..Default::default()
+                    },
+                    Attribution::default(),
+                ],
+                target_names: Some(tn_tls),
+                ..Default::default()
+            },
+            FlowRecord {
+                generation: 9,
+                slot: 2,
+                incarnation: 1,
+                sequence: 1,
+                activity_utc_us: base_us + 1000,
+                first_seen: 1,
+                last_seen: 2,
+                packets: [4, 2],
+                bytes: [400, 200],
+                ended: true,
+                blocked: false,
+                end_reason: 1,
+                uid: 10080,
+                network: 1,
+                family: 4,
+                protocol: 6,
+                origin_device_direction: 3, // OUTBOUND
+                ports: [40001, 80],
+                addresses: vec![10, 0, 0, 2, 93, 184, 216, 35],
+                attribution: [
+                    Attribution {
+                        valid: true,
+                        segment: 1,
+                        activity_utc_us: base_us + 1000,
+                        policy_generation: 9,
+                        policy_revision: 1,
+                        policy_hash: 22,
+                        uid: 10080,
+                        winner: 65537,
+                        name: "allow_http".into(),
+                        declared_action: 1,
+                        actual_action: 1,
+                        protocol_set: 1u64 << http_bit,
+                        protocols_available: true,
+                        ..Default::default()
+                    },
+                    Attribution::default(),
+                ],
+                target_names: Some(tn_http),
+                ..Default::default()
+            },
+        ];
+        store.consume(&flows, base_us + 10_000).unwrap();
+        store.flush().unwrap();
+        store.close().unwrap();
+    }
+
+    let harness = SocketHarness::start(MockBackend::new(state.clone(), db_path));
+    let mut app = start_headless_app(desktop_context(&harness.sock, 3));
+    app.wait_for_within("Unix Socket 已连接", Duration::from_secs(5))
+        .expect("connected");
+
+    // 1. Tab 1 Status: V3 posture overview card renders
+    app.wait_for_within("V3 运行态势概览", Duration::from_secs(5))
+        .expect("V3 posture card visible on Tab 1");
+    app.wait_for_within("text:/DNS-IP 关联执法：默认关闭/", Duration::from_secs(5))
+        .expect("DNS-IP assoc default off visible on Tab 1");
+
+    // 2. Tab 2 Activity: L7/ECH/scope_drop_reason/FWD rendered, zero 4294967295, L7 filter + one-click prefill
+    app.press("活动记录").expect("switch to activity tab");
+    app.wait_for_within("text:/共 2 条/", Duration::from_secs(5))
+        .expect("2 V3 flows loaded");
+    app.wait_for_within("text:/ech-edge\\.example\\.org/", Duration::from_secs(5))
+        .expect("ECH flow visible");
+    app.wait_for_within("text:/限速丢包/", Duration::from_secs(2))
+        .expect("Activity row must display 限速丢包 badge");
+    app.wait_for_within("text:/FWD/", Duration::from_secs(2))
+        .expect("Activity row must display FWD direction");
+    assert!(app.shows("TLS"), "TLS visible");
+    assert!(app.shows("ECH"), "ECH visible");
+    assert!(
+        !app.shows("text:/4294967295/"),
+        "u32::MAX sentinel 4294967295 must never leak into Activity UI"
+    );
+
+    // Filter by L7 protocol chip (TLS) -> narrows from 2 to 1
+    app.press("TLS").expect("press TLS L7 filter chip");
+    app.wait_for_within("text:/共 1 条/", Duration::from_secs(5))
+        .expect("L7 TLS filter narrowed results to 1");
+
+    // One-click "以此创建规则" prefills Tab 3 V3 rule editor and switches to Tab 3
+    app.press("以此创建规则")
+        .expect("open prefilled V3 rule editor from activity");
+    app.wait_for_within("text:/新增 V3 规则/", Duration::from_secs(5))
+        .expect("switched to Tab 3 with V3 editor open");
+    app.wait_for_within("text:/当前未开启热点\\/网关转发防护/", Duration::from_secs(5))
+        .expect("Forward direction hint visible when forward protection is off");
+
+    // Save the pre-filled V3 rule
+    app.press("保存规则").expect("save prefilled V3 rule");
+    app.wait_for_within("text:/规则已保存并编译/", Duration::from_secs(5))
+        .expect("prefilled V3 rule saved");
+
+    // Verify backend persisted Forward + TLS + ECH AND preserved foreign Android rule untouched!
+    let created_rule_name = {
+        let g = state.inner.lock().unwrap();
+        let exported = g.policy.export_document(None);
+        let doc = exported
+            .vpp()
+            .unwrap()
+            .configuration
+            .as_ref()
+            .expect("exported v2 doc");
+        assert_eq!(doc.rules.len(), 2, "foreign rule + prefilled V3 rule");
+        assert!(
+            doc.rules
+                .iter()
+                .any(|r| r.name == "android_only_keep" && r.foreign_platform_inactive),
+            "foreign platform rule must be preserved untouched"
+        );
+        let created = doc
+            .rules
+            .iter()
+            .find(|r| r.name != "android_only_keep")
+            .expect("created V3 rule");
+        assert_eq!(created.direction, RuleDirectionV2::Forward);
+        assert!(created.l7_protocols.iter().any(|p| p == "tls"));
+        assert!(created.ech_only);
+        created.name.clone()
+    };
+    app.wait_for_within("非当前平台（已保留未激活）", Duration::from_secs(5))
+        .expect("foreign rule clearly annotated on Tab 3");
+
+    // 3. Non-UID canonical subject network gate (linux.svc:sshd)
+    app.type_text(
+        "目标应用主体或 UID（如 linux.app:org.mozilla.firefox / linux.svc:sshd / 10042）",
+        "linux.svc:sshd",
+    )
+    .expect("type canonical linux.svc subject");
+    app.press("阻止 Wi-Fi")
+        .expect("block Wi-Fi for linux.svc:sshd");
+    app.wait_for_within("text:/linux\\.svc:sshd.*Wi-Fi 已阻止/", Duration::from_secs(5))
+        .expect("non-UID canonical subject network gate saved");
+
+    // 4. Tab 4 Settings: toggle DNS-IP assoc enforcement & Forward Protection, verify export v2
+    app.press("设置").expect("switch to Settings tab");
+    app.wait_for_within("热点 / 网关转发防护", Duration::from_secs(5))
+        .expect("Forward protection card visible on Tab 4");
+
+    app.press("label:DNS-IP 关联执法")
+        .expect("enable DNS-IP association enforcement");
+    app.wait_for_within("text:/DNS-IP 关联执法已开启/", Duration::from_secs(5))
+        .expect("DNS-IP assoc enforcement enabled");
+    assert!(
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .policy
+            .export_document(None)
+            .vpp()
+            .unwrap()
+            .dns_assoc_enforcement_enabled,
+        "backend must persist dns_assoc_enforcement_enabled=true"
+    );
+
+    app.press("label:热点 / 网关转发防护")
+        .expect("enable forward protection");
+    app.wait_for_within("text:/热点 \\/ 网关转发防护已开启/", Duration::from_secs(5))
+        .expect("forward protection enabled");
+    assert!(
+        state.inner.lock().unwrap().policy.forward_protection_enabled(),
+        "backend must persist forward_protection_enabled=true"
+    );
+
+    // Export sakamoto-config-v2 JSON and verify actual JSON body (not card title!)
+    app.press("导出 JSON").expect("export config-v2");
+    app.wait_for_within("text:/\"schema\": 4/", Duration::from_secs(5))
+        .expect("exported JSON body must contain \"schema\": 4");
+    app.wait_for_within("text:/android_only_keep/", Duration::from_secs(5))
+        .expect("exported JSON body must retain foreign rule");
+    app.wait_for_within(&format!("text:/{created_rule_name}/"), Duration::from_secs(5))
+        .expect("exported JSON body must contain saved V3 rule");
+
+    // Back to Tab 1 Status -> verify DNS-IP assoc & Forward Protection status updated live!
+    app.press("状态开关").expect("switch back to Status tab");
+    app.wait_for_within("text:/DNS-IP 关联执法：已开启/", Duration::from_secs(5))
+        .expect("Tab 1 updated DNS-IP assoc status");
+    app.wait_for_within("text:/已开启/", Duration::from_secs(5))
+        .expect("Tab 1 updated forward protection status");
+
+    let _ = fs::remove_dir_all(&db_dir);
+}
+
+#[test]
+fn policy_authority_resource_scope_by_id_edit_and_disable_roundtrip() {
+    use sakamoto_control_ipc::{ResourceScopeRefV2, RulesDocumentReply, TargetPlatform};
+    use sakamoto_ui::rules::{upsert_rule_v2, RateUnit, RuleForm};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sakamoto-scope-rt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let mut authority =
+        PolicyAuthority::open(tmp_dir.join("canonical-policy.json"), tmp_dir.join("skimg2"))
+            .expect("open PolicyAuthority");
+
+    let export_v2 = |auth: &PolicyAuthority| -> (u64, sakamoto_control_ipc::RuleDocumentV2) {
+        match auth.export_document(None) {
+            RulesDocumentReply::Vpp(vpp) => (vpp.saved_revision, vpp.configuration.unwrap()),
+            other => panic!("expected Vpp export reply, got {other:?}"),
+        }
+    };
+
+    let (rev0, initial_doc) = export_v2(&authority);
+
+    // 1. Create a rule with inline Resource Scope via RuleForm.
+    let mut create_form = RuleForm::default();
+    create_form.name = "scoped-rate-rule".into();
+    create_form.dport_text = "443".into();
+    create_form.set_scope_enabled(true);
+    create_form.scope_rate_unit = RateUnit::Kbps;
+    create_form.scope_rate_text = "512".into();
+    create_form.scope_burst_text = "128".into();
+    create_form.scope_quota_text = "100".into();
+    create_form.scope_max_conns_text = "64".into();
+
+    let created_doc =
+        upsert_rule_v2(&initial_doc, None, &create_form, TargetPlatform::Linux).unwrap();
+    let created_json = created_doc.to_pretty_json().unwrap();
+    let rev1 = match authority.import_document(&created_json, rev0, None) {
+        RulesDocumentReply::Vpp(vpp) => {
+            assert_eq!(
+                vpp.result, 0,
+                "initial inline resource scope must persist cleanly: save_error={}",
+                vpp.save_error
+            );
+            vpp.saved_revision
+        }
+        other => panic!("initial import failed: {other:?}"),
+    };
+
+    // 2. Backend exports persisted rule as top-level `doc.scopes` + `ResourceScopeRefV2::ById`.
+    let (_, exported1) = export_v2(&authority);
+    assert_eq!(exported1.rules.len(), 1);
+    assert_eq!(exported1.scopes.len(), 1);
+    assert!(matches!(
+        exported1.rules[0].resource_scope,
+        Some(ResourceScopeRefV2::ById { .. })
+    ));
+
+    // 3. Re-open rule in RuleForm -> exact rate/burst/quota/max_conns must backfill!
+    let mut edit_form =
+        RuleForm::from_v2_rule_in_doc_for_platform(&exported1, 0, TargetPlatform::Linux).unwrap();
+    assert!(edit_form.scope_enabled);
+    assert_eq!(edit_form.scope_id, None);
+    assert_eq!(edit_form.scope_named_id, None);
+    assert_eq!(edit_form.scope_rate_text, "512");
+    assert_eq!(edit_form.scope_burst_text, "128");
+    assert_eq!(edit_form.scope_quota_text, "100");
+    assert_eq!(edit_form.scope_max_conns_text, "64");
+
+    // 4. Modify rate limit (512 -> 1024 KB/s) and save back through PolicyAuthority.
+    edit_form.scope_rate_text = "1024".into();
+    let modified_doc =
+        upsert_rule_v2(&exported1, Some(0), &edit_form, TargetPlatform::Linux).unwrap();
+    let modified_json = modified_doc.to_pretty_json().unwrap();
+    let rev2 = match authority.import_document(&modified_json, rev1, None) {
+        RulesDocumentReply::Vpp(vpp) => {
+            assert_eq!(
+                vpp.result, 0,
+                "re-saving edited ById resource scope must NOT fail with scope_id conflict: save_error={}",
+                vpp.save_error
+            );
+            vpp.saved_revision
+        }
+        other => panic!("re-save failed: {other:?}"),
+    };
+
+    let (_, exported2) = export_v2(&authority);
+    assert_eq!(
+        exported2.scopes.len(),
+        1,
+        "must not leak orphaned scopes after re-save"
+    );
+    assert_eq!(exported2.scopes[0].rate_bps, 1024 * 1024);
+    assert_eq!(exported2.scopes[0].quota_bytes, 100 * 1024 * 1024);
+    assert_eq!(exported2.scopes[0].max_conns, 64);
+
+    // 5. Re-open and disable Resource Scope -> saves cleanly with zero orphan scopes.
+    let mut disable_form =
+        RuleForm::from_v2_rule_in_doc_for_platform(&exported2, 0, TargetPlatform::Linux).unwrap();
+    disable_form.set_scope_enabled(false);
+    let disabled_doc =
+        upsert_rule_v2(&exported2, Some(0), &disable_form, TargetPlatform::Linux).unwrap();
+    let disabled_json = disabled_doc.to_pretty_json().unwrap();
+    match authority.import_document(&disabled_json, rev2, None) {
+        RulesDocumentReply::Vpp(vpp) => {
+            assert_eq!(
+                vpp.result, 0,
+                "disabling previously persisted resource scope must succeed: save_error={}",
+                vpp.save_error
+            );
+        }
+        other => panic!("disable scope failed: {other:?}"),
+    }
+
+    let (_, exported3) = export_v2(&authority);
+    assert!(exported3.rules[0].resource_scope.is_none());
+    assert!(
+        exported3.scopes.is_empty(),
+        "disabling sole-owner scope must leave zero orphan scopes"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn policy_authority_shared_by_id_scope_roundtrip() {
+    use sakamoto_control_ipc::{
+        PolicyRuleV2, ResourceScopeRefV2, RulesDocumentReply, ScopeEntry, TargetPlatform,
+    };
+    use sakamoto_ui::rules::{delete_rule_v2, upsert_rule_v2, RuleForm};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sakamoto-shared-scope-rt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let mut authority =
+        PolicyAuthority::open(tmp_dir.join("canonical-policy.json"), tmp_dir.join("skimg2"))
+            .expect("open PolicyAuthority");
+
+    let export_v2 = |auth: &PolicyAuthority| -> (u64, sakamoto_control_ipc::RuleDocumentV2) {
+        match auth.export_document(None) {
+            RulesDocumentReply::Vpp(vpp) => (vpp.saved_revision, vpp.configuration.unwrap()),
+            other => panic!("expected Vpp export reply, got {other:?}"),
+        }
+    };
+
+    let (rev0, mut doc) = export_v2(&authority);
+    doc.scopes.push(ScopeEntry {
+        scope_id: 11,
+        mode: 0,
+        flags: 0,
+        rate_bps: 256 * 1024,
+        burst_bytes: 64 * 1024,
+        quota_bytes: 20 * 1024 * 1024,
+        max_conns: 32,
+    });
+    let mut r0 = PolicyRuleV2::new("shared-alpha", "user");
+    r0.resource_scope = Some(ResourceScopeRefV2::ById { scope_id: 11 });
+    let mut r1 = PolicyRuleV2::new("shared-beta", "user");
+    r1.resource_scope = Some(ResourceScopeRefV2::ById { scope_id: 11 });
+    doc.rules.push(r0);
+    doc.rules.push(r1);
+
+    let rev1 = match authority.import_document(&doc.to_pretty_json().unwrap(), rev0, None) {
+        RulesDocumentReply::Vpp(vpp) => {
+            assert_eq!(vpp.result, 0, "seed shared scope doc: {}", vpp.save_error);
+            vpp.saved_revision
+        }
+        other => panic!("seed shared scope failed: {other:?}"),
+    };
+
+    // 1. Rename rule #0 without detaching -> preserves shared ById reference on both rules.
+    let (_, exported1) = export_v2(&authority);
+    let shared_id = match exported1.rules[0].resource_scope {
+        Some(ResourceScopeRefV2::ById { scope_id }) => scope_id,
+        ref other => panic!("expected ById on rule #0, got {other:?}"),
+    };
+    let mut rename_form =
+        RuleForm::from_v2_rule_in_doc_for_platform(&exported1, 0, TargetPlatform::Linux).unwrap();
+    assert_eq!(rename_form.scope_named_id, Some(shared_id));
+    assert_eq!(rename_form.scope_shared_ref_count, 2);
+    rename_form.name = "shared-alpha-renamed".into();
+    let renamed_doc =
+        upsert_rule_v2(&exported1, Some(0), &rename_form, TargetPlatform::Linux).unwrap();
+    let rev2 = match authority.import_document(&renamed_doc.to_pretty_json().unwrap(), rev1, None) {
+        RulesDocumentReply::Vpp(vpp) => {
+            assert_eq!(vpp.result, 0, "rename preserving ById: {}", vpp.save_error);
+            vpp.saved_revision
+        }
+        other => panic!("rename failed: {other:?}"),
+    };
+    let (_, exported2) = export_v2(&authority);
+    assert_eq!(exported2.scopes.len(), 1);
+    assert_eq!(
+        exported2.rules[0].resource_scope,
+        exported2.rules[1].resource_scope
+    );
+
+    // 2. Detach rule #0 to an independent inline scope -> rule #1 keeps original shared scope.
+    let mut detach_form =
+        RuleForm::from_v2_rule_in_doc_for_platform(&exported2, 0, TargetPlatform::Linux).unwrap();
+    detach_form.detach_shared_scope_to_inline();
+    detach_form.scope_rate_text = "1024".into();
+    let detached_doc =
+        upsert_rule_v2(&exported2, Some(0), &detach_form, TargetPlatform::Linux).unwrap();
+    let rev3 = match authority.import_document(&detached_doc.to_pretty_json().unwrap(), rev2, None)
+    {
+        RulesDocumentReply::Vpp(vpp) => {
+            assert_eq!(
+                vpp.result, 0,
+                "detach shared scope to independent inline: {}",
+                vpp.save_error
+            );
+            vpp.saved_revision
+        }
+        other => panic!("detach failed: {other:?}"),
+    };
+    let (_, exported3) = export_v2(&authority);
+    assert_eq!(
+        exported3.scopes.len(),
+        2,
+        "detached rule and remaining rule should now have two distinct scopes"
+    );
+    assert_ne!(
+        exported3.rules[0].resource_scope,
+        exported3.rules[1].resource_scope
+    );
+
+    // 3. Delete both rules -> both scopes are pruned with zero leaks.
+    let after_del0 = delete_rule_v2(&exported3, 0).unwrap();
+    let after_del1 = delete_rule_v2(&after_del0, 0).unwrap();
+    match authority.import_document(&after_del1.to_pretty_json().unwrap(), rev3, None) {
+        RulesDocumentReply::Vpp(vpp) => {
+            assert_eq!(vpp.result, 0, "delete both rules: {}", vpp.save_error);
+        }
+        other => panic!("delete both failed: {other:?}"),
+    }
+    let (_, exported4) = export_v2(&authority);
+    assert!(exported4.rules.is_empty());
+    assert!(
+        exported4.scopes.is_empty(),
+        "deleting all referencing rules must leave zero orphan scopes"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -1,3 +1,4 @@
+use super::form::{parse_gate_subject_input, RulePrefill};
 use super::Store;
 use super::{
     delete_rule_v2, upsert_rule_v2, RuleForm, StandardRuleAction, STANDARD_PACK_VERSION,
@@ -37,26 +38,46 @@ impl Store {
     }
 
     pub(super) fn open_new_rule_editor(self) {
+        if self.rules_busy.get_untracked() {
+            return;
+        }
+        self.bump_editor_session();
         self.editor_index.set(None);
         self.form.set(RuleForm::default());
+        self.editor_lan_draft.set(String::new());
+        self.editor_l7_filter.set(String::new());
         self.editor_open.set(true);
         self.rules_feedback.set(None);
+        self.rules_error.set(None);
+    }
+
+    pub(crate) fn open_prefilled_rule_editor(self, prefill: RulePrefill) {
+        self.bump_editor_session();
+        self.editor_index.set(None);
+        self.form.set(RuleForm::from_prefill(&prefill));
+        self.editor_lan_draft.set(String::new());
+        self.editor_l7_filter.set(String::new());
+        self.editor_open.set(true);
+        self.rules_error.set(None);
+        self.rules_feedback
+            .set(Some("已从活动记录预填规则条件，可调整后点击“保存规则”。".into()));
     }
 
     pub(super) fn open_edit_rule_editor(self, index: usize) {
+        if self.rules_busy.get_untracked() {
+            return;
+        }
         let Some(snap) = self.rules.get_untracked() else {
             return;
         };
-        let res = snap
-            .document_v2
-            .rules
-            .get(index)
-            .ok_or_else(|| format!("规则索引 #{index} 不存在"))
-            .and_then(RuleForm::from_v2_rule);
+        let res = RuleForm::from_v2_rule_in_doc(&snap.document_v2, index);
         match res {
             Ok(form) => {
+                self.bump_editor_session();
                 self.editor_index.set(Some(index));
                 self.form.set(form);
+                self.editor_lan_draft.set(String::new());
+                self.editor_l7_filter.set(String::new());
                 self.editor_open.set(true);
                 self.rules_error.set(None);
             }
@@ -68,6 +89,7 @@ impl Store {
     }
 
     pub(super) fn close_rule_editor(self) {
+        self.bump_editor_session();
         self.editor_open.set(false);
         self.editor_index.set(None);
     }
@@ -102,6 +124,7 @@ impl Store {
                 }
             };
 
+        let editor_seq = self.editor_session_seq.get_untracked();
         self.rules_busy.set(true);
         self.rules_error.set(None);
         self.rules_feedback.set(Some("正在提交规则至 VPP…".into()));
@@ -110,8 +133,7 @@ impl Store {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
                     app.apply_rules_snapshot(updated, false);
-                    self.editor_open.set(false);
-                    self.editor_index.set(None);
+                    self.close_editor_if_session(editor_seq);
                     self.rules_feedback
                         .set(Some(format!("规则已保存并编译 (saved_revision={rev})")));
                     app.refresh_status();
@@ -140,13 +162,14 @@ impl Store {
             }
         };
         let expected_rev = snap.saved_revision;
+        let editor_seq = self.editor_session_seq.get_untracked();
         self.rules_busy.set(true);
         self.rules_error.set(None);
         app.spawn_task(async move {
             match app.context().import_rules_v2(expected_rev, next_doc).await {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
-                    self.close_rule_editor();
+                    self.close_editor_if_session(editor_seq);
                     app.apply_rules_snapshot(updated, false);
                     self.rules_feedback
                         .set(Some(format!("已删除规则 (saved_revision={rev})")));
@@ -175,23 +198,29 @@ impl Store {
             return;
         };
         let expected_rev = snap.saved_revision;
+        let editor_seq = self.editor_session_seq.get_untracked();
         self.rules_busy.set(true);
         self.rules_error.set(None);
         self.rules_feedback.set(Some("正在清空 VPP 规则…".into()));
         app.spawn_task(async move {
             match app.context().clear_rules(expected_rev).await {
                 Ok(outcome) => {
-                    self.close_rule_editor();
-                    self.rules_feedback.set(Some(format!(
-                        "已清空全部规则 (saved_revision={})",
-                        outcome.saved_revision
-                    )));
-                    // Re-export authoritative state after clear
+                    self.close_editor_if_session(editor_seq);
                     match app.context().export_rules().await {
                         Ok(snap) => {
                             app.apply_rules_snapshot(snap, false);
+                            self.rules_feedback.set(Some(format!(
+                                "已清空全部规则 (saved_revision={})",
+                                outcome.saved_revision
+                            )));
                         }
-                        Err(err) => self.rules_error.set(Some(err)),
+                        Err(err) => {
+                            self.rules_error.set(Some(err));
+                            self.rules_feedback.set(Some(format!(
+                                "已清空全部规则 (saved_revision={})",
+                                outcome.saved_revision
+                            )));
+                        }
                     }
                     app.refresh_status();
                 }
@@ -208,6 +237,7 @@ impl Store {
         if self.rules_busy.get_untracked() {
             return;
         }
+        let editor_seq = self.editor_session_seq.get_untracked();
         self.standard_action.set(action);
         self.rules_busy.set(true);
         self.rules_error.set(None);
@@ -252,7 +282,7 @@ impl Store {
             {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
-                    self.close_rule_editor();
+                    self.close_editor_if_session(editor_seq);
                     app.apply_rules_snapshot(updated, false);
                     self.rules_feedback.set(Some(format!(
                         "标准规则模式已启用（v{STANDARD_PACK_VERSION} · {} · {} 条域名，saved_revision={rev}）",
@@ -274,6 +304,7 @@ impl Store {
         if self.rules_busy.get_untracked() {
             return;
         }
+        let editor_seq = self.editor_session_seq.get_untracked();
         self.rules_busy.set(true);
         self.rules_error.set(None);
         self.rules_feedback
@@ -315,7 +346,7 @@ impl Store {
             {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
-                    self.close_rule_editor();
+                    self.close_editor_if_session(editor_seq);
                     app.apply_rules_snapshot(updated, false);
                     self.rules_feedback.set(Some(format!(
                         "已关闭标准规则模式，自定义规则与域名列表完整保留 (saved_revision={rev})"
@@ -334,18 +365,17 @@ impl Store {
     pub(super) fn apply_network_gate(
         self,
         app: Coordinator,
-        uid_raw: String,
+        subject_raw: String,
         ctx: NetworkContext,
         blocked: bool,
     ) {
         if self.rules_busy.get_untracked() {
             return;
         }
-        let uid = match uid_raw.trim().parse::<u32>() {
-            Ok(u) if u != u32::MAX => u,
-            _ => {
-                self.gate_feedback
-                    .set(Some("请输入有效的应用 UID（非负整数）".into()));
+        let canonical = match parse_gate_subject_input(&subject_raw, TargetPlatform::current()) {
+            Ok(s) => s,
+            Err(msg) => {
+                self.gate_feedback.set(Some(msg));
                 return;
             }
         };
@@ -365,22 +395,26 @@ impl Store {
         self.rules_error.set(None);
         self.gate_feedback
             .set(Some("正在更新应用级网络门控…".into()));
+        let display_label = app.subject_gate_label(&canonical);
         app.spawn_task(async move {
             match app
                 .context()
-                .set_network_gate(expected_rev, uid, ctx, blocked)
+                .set_network_gate_subject(expected_rev, canonical, ctx, blocked)
                 .await
             {
                 Ok(outcome) => {
                     let verb = if blocked { "已阻止" } else { "已放行" };
-                    self.gate_feedback.set(Some(format!(
-                        "UID {uid} {} {} (saved_revision={})",
+                    let success_msg = format!(
+                        "{display_label} {} {} (saved_revision={})",
                         crate::shared::formatting::network_context_label(ctx),
                         verb,
                         outcome.saved_revision
-                    )));
+                    );
                     match app.context().export_rules().await {
-                        Ok(snap) => app.apply_rules_snapshot(snap, false),
+                        Ok(snap) => {
+                            app.apply_rules_snapshot(snap, false);
+                            self.gate_feedback.set(Some(success_msg));
+                        }
                         Err(err) => {
                             self.gate_feedback.set(Some(format!(
                                 "门控已提交但刷新规则快照失败: {}",
